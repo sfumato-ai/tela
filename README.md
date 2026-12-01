@@ -32,18 +32,18 @@ Beats ComfyUI 0.45 (`SageAttention` + `comfy-aimdo`) on every modality in 100% m
 | <img src="docs/assets/cli-hud-live.gif" width="400" alt="RTX 4090 still Kitty HUD"> | <img src="docs/assets/cli-hud-crush-video.gif" width="400" alt="RTX 4090 video mini-GIF Kitty HUD"> |
 | 25-step base Euler (`DiT 6.7 s · dec 0.8 s`) snapping to sharp Kitty photo | 94-frame live mini-GIF during steps `1/6→6/6` snapping to sharp Kitty frame (`dec 1.4 s`) |
 
-- **100% measured apples-to-apples vs ComfyUI 0.45 (RTX 4090, `n=5` warm runs ± `1σ`, Dense `--spark off` on both, zero estimates):** `tela` `INT8` beats ComfyUI 0.45 on every single workload (**`1.22×`** 16.82 MP `H3-Image`, **`1.24×`** Ref2VA 3 s, **`1.28×`** I2V 3 s, **`1.36×`** T2V 3 s, **`2.44×–3.23×`** faster cold boot), while flagship calibrated **`W4A8`** stays faster than ComfyUI INT8 at **`−27%` to `−43%` peak VRAM** (`13.3–17.2 GiB` vs `23.3–23.5 GiB` — fits comfortably on **16 GB GPUs**). Enabling `--spark on` adds another `1.25–1.5×` on video & 16 MP stills.
+- **100% measured vs ComfyUI 0.45 (`v0.3.1` on RTX 4090, zero DiT W4A4):** `tela v0.3.1` beats ComfyUI 0.45 on every single workload — **`1.55×`** 3 s (`31.2 s` W4A8 Spark / `1.24×` `39.2 s` INT8 Dense), **`1.57×`** 5 s (`59.8 s`, **`−26.1%`** vs `v0.3.0`), **`2.02×`** 10 s (`123.0 s` W4A8 Spark / `1.64×` `151.6 s` INT8 Spark, **`−2.52 GiB`** VRAM vs `v0.3.0`), **`1.36×`** T2V 3 s, **`1.28×`** I2V 3 s, **`1.22×`** 16.82 MP `H3-Image`, **`2.44×–3.23×`** faster cold boot, **`3.0×–17.8×`** faster `Qwen3-VL` prompt encode (`2.8–4.0 s`), and **`1.49×` faster `1344×768 · 129f` Video VAE round trip on RTX 4090 (`8.54 s`) than ComfyUI on an RTX 5090 (`12.7 s`)** — all at **`−27%` to `−43%` peak VRAM** (`13.3–17.2 GiB` vs `23.2–23.5 GiB`, flat `17.2 GiB` to 10 s with `0` parks and `0/50` streamed blocks).
 - **Three canonical `11.8 GB` Full-Hessian INT4 checkpoints (`Ref2VA`, `FL2VA`, `H3-Image`) on [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4):** Each loads in `1.37 s` (0 s runtime calibration) and drives both **`--quant dit=w4a8`** (flagship quality, 8-bit activations) and **`--quant dit=int4`** (`W4A4`, fastest). `FL2VA` uses Audio+Video balanced Hessians (`−68.7%` audio error); `H3-Image` uses native `8–16 MP` T2I+`--ref` Hessians (`−59.7%` Hessian error vs uncalibrated, 4/4 held-out 16.82 MP wins).
 - **Native `MiniMax-H3-Image` 16.82 MP (`3552×4736`) stills + Ostris default 2D Image VAE:** Auto-detects 6-step PDD sigmas, `euler`, `cfg=1.0`, and `16 MP` default (`16.0 s` DiT in W4A8 / `12.4 s` INT8 / `10.3 s` W4A4 + **`0.80 s`** decode on RTX 4090, `13.1 GiB` peak VRAM). `--image-vae auto` prefers `ostris_h3_image_vae_fp16` (`−85%` to `−100%` `16 px` ViT patch-seam excess at `0.00 s` extra decode) with automatic fallback to official `minimax_h3_image_vae_fp16`.
 - **`--qkv-chunk auto` (`−3.86 GiB` VRAM @ 15.1 s FL2VA), 6 GB streaming, 60 s+ MultiDiffusion & Civitai Kohya LoRAs:** Single-pass chunked QKV trims peak VRAM from `20.96 → 17.10 GiB` on 15.1 s video with faster DiT (`−6.5 s`), MultiDiffusion holds flat O(1) VRAM to 60 s (`1,433 f`), native `lora/stack.cpp` loads both ComfyUI and Civitai Kohya (`lora_unet_*`) LoRAs, and `~/.tela/models` works out of the box with zero env vars.
-- **Zero-leak production hardened (RTX 4090 `sm_89` + RTX 3090 `sm_86`):** 0 compiler warnings across all 252 targets, **31/31** CPU CTests PASS under ASan+UBSan+LSan, `h3-validate` 3/3 PASS (`INT8` / `W4A8` / `W4A4`), `compute-sanitizer` 0 errors / 0 hazards, 0 register spills across all CUDA kernels, and inline **Kitty Graphics Protocol** final preview.
+- **Zero-leak production hardened (`v0.3.1` · RTX 4090 `sm_89` + RTX 3090 `sm_86`):** **`0`** compiler warnings across all targets, **`0`** `scripts/perf_lint.py` violations (zero baseline exemptions), **31/31** CPU CTests + **16/16** GPU L0 tests PASS, `compute-sanitizer` 0 errors / 0 hazards, 0 register spills across all CUDA kernels, and inline **Kitty Graphics Protocol** final preview.
 
 <p align="center">
-  <img src="docs/assets/fig_speedup_vs_comfyui.png" alt="ComfyUI 0.45 vs tela v0.3.0 Speed and Peak VRAM Across Modalities (INT8 and Calibrated W4A8, RTX 4090)" width="100%">
+  <img src="docs/assets/fig_speedup_vs_comfyui.png" alt="ComfyUI 0.45 vs tela v0.3.1 Speed and Peak VRAM Across Modalities (INT8 and Calibrated W4A8, RTX 4090)" width="100%">
 </p>
 
 <p align="center">
-  <img src="docs/assets/fig_ref2va_scaling.png" alt="Ref2VA Duration Scaling 3s 5s 10s on RTX 4090 (ComfyUI 0.45 INT8 vs tela INT8 vs tela Calibrated W4A8)" width="100%">
+  <img src="docs/assets/fig_ref2va_scaling.png" alt="Long-Clip Duration Scaling 3s 5s 10s on RTX 4090 (ComfyUI 0.45 INT8 vs tela v0.3.1 INT8 vs tela v0.3.1 Calibrated W4A8)" width="100%">
 </p>
 
 ---
@@ -496,14 +496,6 @@ Measured apples-to-apples on an idle RTX 4090 (24 GB) comparing `v0.3.0` vs `v0.
 | **10 s (`243 f`) T2V + Audio** | `W4A8` Spark (`:branch`) | 108.8 s | **98.8 s (−9.2%)** | 16.2 s | **4.0 s** *(4.0×)* | 19.76 → **17.24 GiB (−2.52 GiB)** | 139.7 s → **123.0 s (−12.0%)** |
 
 > *Notes: `DiT` is denoising compute time; `Encode` is Qwen3-VL 32B prompt encoding time; `End-to-End Wall` includes cold CLI launch, weight load, prompt encode, denoising, Video+Audio VAE decode, and MP4 muxing. On `10 s` `W4A8` with `:branch` LoRA, keeping `qkv_chunk`, `attn_gate`, and `mlp_gate` fused cuts peak VRAM by **2.52 GiB** (`0/50` streamed blocks, `0` heap parks).*
-
-<p align="center">
-  <img src="docs/assets/fig_v031_speedup.png" alt="tela v0.3.0 vs v0.3.1 End-to-End Wall Time and Qwen3-VL Prompt Encode Speedup on RTX 4090" width="100%">
-</p>
-
-<p align="center">
-  <img src="docs/assets/fig_vae_4090_vs_5090.png" alt="MiniMax-H3 Video VAE 1344x768 129-frame Encode and Decode: tela on RTX 4090 vs ComfyUI on RTX 5090" width="100%">
-</p>
 
 <p align="center">
   <img src="docs/assets/fig2_memory_streaming.png" alt="Figure 2: Zero-OOM VRAM Budget Streaming (6-24 GB), 10-Render 0 MiB Soak, and Cold-Load Breakdown" width="100%">
