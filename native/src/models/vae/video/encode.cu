@@ -161,7 +161,7 @@ EncodeTap capture_tap(const std::string& name, const __half* dev, conv::Shape s,
   const std::size_t elems = std::size_t(s.d) * s.h * s.w * s.c;
   std::vector<__half> tmp(elems);
   CUDA_CHECK(cudaMemcpyAsync(tmp.data(), dev, elems * sizeof(__half), cudaMemcpyDeviceToHost, stream));
-  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: diagnostic tap D2H readback
+  gpu::sync_diagnostic(stream);
   return {.name = name, .c = s.c, .t = s.d, .h = s.h, .w = s.w, .values = ndhwc_to_cdhw(tmp.data(), s.d, s.h, s.w, s.c)};
 }
 
@@ -477,7 +477,7 @@ struct Encoder::Impl {
       }
       CUDA_CHECK(cudaMemcpyAsync(host_chunk_out, ws.buf_chunk_out, chunk_lat_elems * sizeof(__half),
                                  cudaMemcpyDeviceToHost, stream));
-      CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: per-chunk D2H before host tile stitch
+      gpu::sync_download(stream);
       for (int ti = 0; ti < total_tiles; ++ti)
         raw_tiles[std::size_t(ti)] = ndhwc_to_cdhw(host_chunk_out + std::size_t(ti) * per_tile_lat, out_s.d, out_s.h, out_s.w, 48);
       stitch_chunk(raw_tiles, p, ch, d_lat_chunk, total_lat_t, latents_mean, latents_std, latent);

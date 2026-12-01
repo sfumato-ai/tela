@@ -60,7 +60,7 @@ constexpr std::size_t k_w4_layer_slot_bytes = 274600000ULL;
 constexpr std::size_t k_i8_layer_slot_bytes = 487920000ULL;
 
 std::size_t effective_budget_bytes(std::size_t explicit_budget_bytes) {
-  return explicit_budget_bytes > 0 ? explicit_budget_bytes : parse::default_vram_budget();
+  return explicit_budget_bytes > 0 ? explicit_budget_bytes : parse::default_vram_budget_bytes();
 }
 
 struct PassPlan {
@@ -270,7 +270,7 @@ Layout lay_out(const Host& host, const Stack& s, int cached_rows, const PassPlan
   l.slots[Layout::attn_l40] = lm(attn_bytes);
   l.slots[Layout::rope] = lm(s.rope.size() * sizeof(float2));
   l.slots[Layout::indices] = all(index_bytes(s));
-  l.placed = place(l.slots);
+  l.placed = arena::pack_slots(l.slots);
   return l;
 }
 
@@ -282,7 +282,7 @@ struct PassOut {
 template <class RunLayerFn>
 void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream_t compute, RunLayerFn&& run_layer_fn) {
   const std::size_t slot_bytes = e.host.pieces.slot_bytes;
-  if (!e.bounce_stage || e.bounce_stage->size() < 2 * slot_bytes) e.bounce_stage = std::make_unique<Pinned>(2 * slot_bytes);  // perf-lint-ok: fixed 2-slot single-layer bounce stage (~1 GiB max)
+  if (!e.bounce_stage || e.bounce_stage->size() < 2 * slot_bytes) e.bounce_stage = try_pin(2 * slot_bytes);
   std::byte* bounce[2] = {e.bounce_stage->data(), e.bounce_stage->data() + slot_bytes};
   std::byte* dev[2] = {ring_device, ring_device + slot_bytes};
 
@@ -292,7 +292,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
     cudaStream_t copy = nullptr;
     cudaEvent_t start = nullptr, copied[2]{}, freed[2]{};
     ~CudaState() {
-      if (copy) cudaStreamSynchronize(copy);  // perf-lint-ok: drain async layer copy stream in destructor
+      gpu::drain_teardown(copy);
       if (start) cudaEventDestroy(start);
       for (int i = 0; i < 2; ++i) {
         if (copied[i]) cudaEventDestroy(copied[i]);
@@ -528,13 +528,13 @@ PassOut readback_pass_outputs(const Encoder& e, Arena& arena, const Layout& l, c
     std::byte *d2h_states = e.d2h_stage->data(), *d2h_kv = d2h_states + states_bytes;
     CUDA_CHECK(cudaMemcpyAsync(d2h_states, final_out, states_bytes, cudaMemcpyDeviceToHost, stream));
     if (kv_bytes > 0) CUDA_CHECK(cudaMemcpyAsync(d2h_kv, kv_ptr, kv_bytes, cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: final encoder pass D2H readback
+    gpu::sync_download(stream);
     std::memcpy(out.states.data(), d2h_states, states_bytes);
     if (kv_bytes > 0) std::memcpy(prefix_kv.data(), d2h_kv, kv_bytes);
   } else {
     CUDA_CHECK(cudaMemcpyAsync(out.states.data(), final_out, states_bytes, cudaMemcpyDeviceToHost, stream));
     if (kv_bytes > 0) CUDA_CHECK(cudaMemcpyAsync(prefix_kv.data(), kv_ptr, kv_bytes, cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: final encoder pass D2H readback
+    gpu::sync_download(stream);
   }
   return out;
 }
@@ -593,7 +593,7 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
     ds2_host.resize(elems);
     CUDA_CHECK(cudaMemcpyAsync(ds1_host.data(), vout.deepstack[1], elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(ds2_host.data(), vout.deepstack[2], elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: low-VRAM deepstack D2H offload
+    gpu::sync_download(stream);
   }
 
   AttnCapture cap;

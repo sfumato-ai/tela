@@ -1,5 +1,6 @@
 #include "core/check.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "kernels/attn/common/ptx.cuh"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/buffers.h"
@@ -51,10 +52,7 @@ Dims validate(const Source& src, const SparkArgs& a) {
 }
 
 int head_group_size(int heads) {
-  static const int env_group = [] {
-    const char* env = std::getenv("H3_SPARK_GROUP");  // perf-lint-ok: cached once
-    return (env && *env) ? std::atoi(env) : 0;
-  }();
+  static const int env_group = env::integer_or("H3_SPARK_GROUP", 0);
   return env_group > 0 ? std::min(heads, env_group) : heads;
 }
 
@@ -128,12 +126,8 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
 
 void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t* order, void* workspace, __nv_bfloat16* out,
                        cudaStream_t stream) {
-  static const int env_fp8 = [] {
-    const char* env = std::getenv("H3_SPARK_FP8");  // perf-lint-ok: cached once
-    return env ? (std::atoi(env) != 0 ? 1 : 0) : -1;
-  }();
-  const Path path = env_fp8 >= 0 ? (env_fp8 ? Path::mma_fp8 : Path::mma_int8)
-                                 : (ptx::device_has_fp8() ? Path::mma_fp8 : Path::mma_int8);
+  static const std::optional<bool> env_fp8 = env::flag("H3_SPARK_FP8");
+  const Path path = env_fp8.value_or(ptx::device_has_fp8()) ? Path::mma_fp8 : Path::mma_int8;
   run_spark_ordered(src, a, order, workspace, out, path, stream);
 }
 

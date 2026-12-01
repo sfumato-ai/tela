@@ -268,7 +268,7 @@ struct Encoder {
 
 void tap(std::vector<Stage>* stages, const char* name, const Act& act, cudaStream_t stream) {
   if (!stages) return;
-  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: diagnostic tap D2H
+  gpu::sync_diagnostic(stream);
   Stage stage{name, act.rows, act.cols, std::vector<float>(std::size_t(streams) * act.rows * act.cols)};
   for (int s = 0; s < streams; ++s)
     CUDA_CHECK(cudaMemcpy(&stage.values[std::size_t(s) * act.rows * act.cols], act.at(s),
@@ -278,7 +278,7 @@ void tap(std::vector<Stage>* stages, const char* name, const Act& act, cudaStrea
 
 void run_conv_chunk(const Encoder& net, const Wave& wave, Crop crop, int s0, int s1, bool single_chunk,
                     std::vector<float>& samples, std::vector<Stage>* stages) {
-  if (s0 > 0) CUDA_CHECK(cudaStreamSynchronize(net.stream));  // perf-lint-ok: per-chunk H2D staging reuse
+  if (s0 > 0) gpu::sync_download(net.stream);
   const int lo = single_chunk ? 0 : std::max(0, s0 - k_chunk_halo_steps);
   const int hi = single_chunk ? crop.steps : std::min(crop.steps, s1 + k_chunk_halo_steps);
   const int c_steps = hi - lo, c_len = c_steps * step_samples;
@@ -396,7 +396,7 @@ std::vector<float> encode_device(const Layout& model, const float* device, const
 
   std::vector<float> latent(std::size_t(channels) * rows);
   CUDA_CHECK(cudaMemcpyAsync(latent.data(), b.latent, latent.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
-  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: final audio latent D2H readback
+  gpu::sync_download(stream);
   return latent;
 }
 

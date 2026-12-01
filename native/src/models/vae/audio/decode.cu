@@ -350,7 +350,7 @@ void run_decode_chunk(const BigVganRunner& net, const float* src_lat, int chunk_
   const std::size_t keep_floats = std::size_t(keep_steps) * step_samples * streams;
   CUDA_CHECK(cudaMemcpyAsync(pcm_dst, net.buf.pcm + src_off, keep_floats * sizeof(float), cudaMemcpyDeviceToHost,
                              net.stream));
-  CUDA_CHECK(cudaStreamSynchronize(net.stream));  // perf-lint-ok: per-chunk PCM D2H before reusing device scratch
+  gpu::sync_download(net.stream);
 }
 
 }

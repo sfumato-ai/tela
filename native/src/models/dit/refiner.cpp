@@ -98,7 +98,7 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
         const linear::Weight fc2 = stage_weight(block.fc2, d_lin);
         const linear::Coded coded = linear::quantize(format, path, linear::Input::swiglu, b.fc1, n, fc2.cols, b.codes_fc2, stream, &fc2);
         linear::multiply(format, path, coded, fc2, out, stream);
-        if (!block.branch[3].empty())  // perf-lint-ok: refiner BF16 branch delta
+        if (lora::active(block.branch[3]))
           lora::branch(block.branch[3], linear::Input::swiglu, b.fc1, n, fc2.cols, out, b.branch_scratch, stream);
       }
     }

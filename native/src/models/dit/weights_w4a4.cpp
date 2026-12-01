@@ -243,7 +243,7 @@ int load_cached_w4a4_blocks(Model& model, detail::Load& l, Heap& scratch, const 
       },
       [](int) {});
   detail::drain_uploader(l);
-  CUDA_CHECK(cudaStreamSynchronize(l.stream));  // perf-lint-ok: cold load-time W4A4 weight upload drain
+  gpu::sync_setup(l.stream);
   const double secs = std::chrono::duration<double>(Clock::now() - (target.load_from_self ? t_load_start : t_w4)).count();
   const double gb = double(std::filesystem::file_size(target.cache_path)) / 1e9;
   log("w4a4", target.load_from_self
@@ -279,7 +279,7 @@ void write_export_refiner_linears(detail::Load& l, const lora::Stack& stack, con
                               dev_out, l.stream);
       const std::size_t bytes = std::size_t(lin.rows) * lin.cols * sizeof(bf16);
       CUDA_CHECK(cudaMemcpyAsync(host_ref_buf.data(), dev_out.codes, bytes, cudaMemcpyDeviceToHost, l.stream));
-      CUDA_CHECK(cudaStreamSynchronize(l.stream));  // perf-lint-ok: offline export D2H after refiner LoRA fold
+      gpu::sync_download(l.stream);
       writer.write_host(host_ref_buf.data(), bytes);
     }
   }
@@ -348,7 +348,7 @@ int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem
       });
   writer.finish();
   drain_uploader(l);
-  CUDA_CHECK(cudaStreamSynchronize(l.stream));  // perf-lint-ok: cold load-time W4A4 calibration drain
+  gpu::sync_setup(l.stream);
   const double secs = std::chrono::duration<double>(Clock::now() - t_w4).count();
   const double gb = double(std::filesystem::file_size(target.cache_path)) / 1e9;
   log("w4a4", std::format("calibrated & cached (key={} · {:.1f} GB · {:.2f} s · {})", target.cache_key, gb, secs, target.cache_path.string()));
@@ -521,7 +521,7 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
         log("w4a4", std::format("exporting [{}/{}] ({:.1f} s)", i + 1, block_count, elapsed_ms / 1000.0));
       }
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: offline export calibration drain
+    gpu::sync_setup(stream);
   }
 
   writer.finish();

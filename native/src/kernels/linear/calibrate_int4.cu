@@ -288,21 +288,13 @@ struct HsvdConfig {
 const HsvdConfig& hsvd_config() {
   static const HsvdConfig cfg = [] {
     HsvdConfig c;
-    auto env_int = [](const char* name, int def) {
-      if (const char* v = std::getenv(name); v && *v) return std::atoi(v);  // perf-lint-ok: one-time static init for calibration env
-      return def;
-    };
-    auto env_flt = [](const char* name, float def) {
-      if (const char* v = std::getenv(name); v && *v) return std::strtof(v, nullptr);  // perf-lint-ok: one-time static init for calibration env
-      return def;
-    };
-    c.mid_rank = env_int("H3_HSVD_RANK", default_rank);
-    c.boundary_rank = env_int("H3_HSVD_BOUNDARY_RANK", c.mid_rank);
-    c.boundary_blocks = env_int("H3_HSVD_BOUNDARY_BLOCKS", 4);
-    c.gamma = env_flt("H3_HSVD_GAMMA", 0.f);
-    c.iters = env_int("H3_HSVD_ITERS", 0);
-    c.clip_w = env_flt("H3_HSVD_CLIP", 0.90f);
-    c.grp = env_int("H3_HSVD_GROUP", group_size);
+    c.mid_rank = env::integer_or("H3_HSVD_RANK", default_rank);
+    c.boundary_rank = env::integer_or("H3_HSVD_BOUNDARY_RANK", c.mid_rank);
+    c.boundary_blocks = env::integer_or("H3_HSVD_BOUNDARY_BLOCKS", 4);
+    c.gamma = env::floating_or("H3_HSVD_GAMMA", 0.f);
+    c.iters = env::integer_or("H3_HSVD_ITERS", 0);
+    c.clip_w = env::floating_or("H3_HSVD_CLIP", 0.90f);
+    c.grp = env::integer_or("H3_HSVD_GROUP", group_size);
     return c;
   }();
   return cfg;
@@ -483,7 +475,7 @@ void Calibrator::orthonormalize(const float* m_in, int rows, float* q_out, SvdSc
   const int q = s.q;
   sgemm_rm(true, false, q, q, rows, 1.f, m_in, q, m_in, q, 0.f, s.d_gram, q, false, d_blas_ws_, blas_ws_bytes_, stream);
   CUDA_CHECK(cudaMemcpyAsync(s.h_gram.data(), s.d_gram, std::size_t(q) * q * sizeof(float), cudaMemcpyDeviceToHost, stream));
-  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: offline calibration D2H of qxq Gram matrix for host Jacobi eigensolve
+  gpu::sync_download(stream);
   for (int i = 0; i < q; ++i)
     for (int j = 0; j < q; ++j) s.a_f64[i * q + j] = 0.5 * (double(s.h_gram[i * q + j]) + double(s.h_gram[j * q + i]));
   jacobi_sym_f64(s.a_f64, s.v_f64, s.evals, q);
@@ -525,7 +517,7 @@ void Calibrator::run_randomized_svd(float* w_fp32, __nv_bfloat16* up_dev, int la
   sgemm_rm(true, false, q, k, n, 1.f, d_q_, q, w_fp32, k, 0.f, d_b_, k, false, d_blas_ws_, blas_ws_bytes_, stream);
   sgemm_rm(false, true, q, q, k, 1.f, d_b_, k, d_b_, k, 0.f, s.d_gram, q, false, d_blas_ws_, blas_ws_bytes_, stream);
   CUDA_CHECK(cudaMemcpyAsync(s.h_gram.data(), s.d_gram, std::size_t(q) * q * sizeof(float), cudaMemcpyDeviceToHost, stream));
-  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: offline calibration D2H of qxq B*B^T Gram matrix for host Jacobi SVD
+  gpu::sync_download(stream);
 
   for (int i = 0; i < q; ++i)
     for (int j = 0; j < q; ++j) s.a_f64[i * q + j] = 0.5 * (double(s.h_gram[i * q + j]) + double(s.h_gram[j * q + i]));
@@ -760,7 +752,7 @@ void W4A4StreamWriter::write_dev(const void* dev_ptr, std::size_t bytes, cudaStr
     host_stage_bytes_ = host_stage_->size();
   }
   CUDA_CHECK(cudaMemcpyAsync(host_stage_->data(), dev_ptr, bytes, cudaMemcpyDeviceToHost, stream));
-  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: offline calibration D2H staging before disk fwrite
+  gpu::sync_download(stream);
   if (std::fwrite(host_stage_->data(), 1, bytes, fp_) != bytes)
     throw std::runtime_error("w4a4 writer: device write failed on " + tmp_path_.string());
   bytes_written_ += bytes;

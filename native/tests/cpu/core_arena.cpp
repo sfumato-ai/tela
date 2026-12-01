@@ -57,7 +57,7 @@ int main() {
         slot.first = draw(0, 20);
         slot.last = draw(slot.first, 20);
       }
-      check_placement(slots, h3::place(slots), set);
+      check_placement(slots, h3::arena::pack_slots(slots), set);
     }
     for (int set = 0; set < 1000; ++set) {
       const std::size_t bytes = 256 * draw(1, 40);
@@ -67,7 +67,7 @@ int main() {
         slot.first = draw(0, 20);
         slot.last = draw(slot.first, 20);
       }
-      const h3::Placement placement = h3::place(slots);
+      const h3::Placement placement = h3::arena::pack_slots(slots);
       check_placement(slots, placement, set);
       require(placement.peak == most_alive(slots), "equal sizes: peak is not the most bytes alive, set " + std::to_string(set));
     }

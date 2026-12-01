@@ -114,7 +114,7 @@ struct RestoreReblock {
   std::vector<std::unique_ptr<plan::ReblockCache>> per_win;
   cudaStream_t stream = nullptr;
   ~RestoreReblock() {
-    if (stream) cudaStreamSynchronize(stream);  // perf-lint-ok: drain stream before freeing per-window ReblockCache in destructor
+    gpu::drain_teardown(stream);
     if (slot) slot->sync();
     for (auto& c : per_win) if (c) c->sync();
     per_win.clear();
@@ -354,13 +354,13 @@ WindowContext prepare_window_tables(Model& model, const Request& base, std::span
       ctx.win_refined_text[wi].resize(std::size_t(t_rows) * hidden);
       CUDA_CHECK(cudaMemcpyAsync(ctx.win_refined_text[wi].data(), b.text,
                                  ctx.win_refined_text[wi].size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
-      CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: per-window text refiner D2H setup
+      gpu::sync_download(stream);
     }
     upload(b.positions, w0.layout.positions, stream);
     embed::build_rope(b.positions, w0.layout.rows, model.weights.inv_freq, b.rope, stream);
     upload(b.text, ctx.win_refined_text[0], stream);
   }
-  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: per-window text refiner D2H setup
+  gpu::sync_download(stream);
   ctx.refiner_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   return ctx;
 }
@@ -464,7 +464,7 @@ Result render_sequential_windows(Model& model, const Request& base, std::span<co
     CUDA_CHECK(cudaMemcpyAsync(win_x_v.data(), b.x, ctx.win_v_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
     if (!ctx.audio_forced && ctx.win_a_floats > 0)
       CUDA_CHECK(cudaMemcpyAsync(win_x_a.data(), b.x + ctx.win_v_floats, ctx.win_a_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: per-window latent D2H readback
+    gpu::sync_download(stream);
 
     const int vs = std::clamp(win.pin_video_t, 0, ctx.win_t);
     copy_video(win_x_v.data(), ctx.win_t, vs, out_v.data(), base.video_t, win.video_begin + vs, ctx.win_t - vs, ctx.hw);
@@ -476,7 +476,7 @@ Result render_sequential_windows(Model& model, const Request& base, std::span<co
 
   plan::sync(model.plan);
   if (model.ref_lora) model.ref_lora->sync();
-  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: final windowed latent D2H readback
+  gpu::sync_download(stream);
   result.video = std::move(out_v);
   result.audio = ctx.audio_forced ? base.clean_audio : std::move(out_a);
   return result;
@@ -632,7 +632,7 @@ Result render_blended_windows(Model& model, const Request& base, std::span<const
 
   plan::sync(model.plan);
   if (model.ref_lora) model.ref_lora->sync();
-  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: final windowed latent D2H readback
+  gpu::sync_download(stream);
   result.video = std::move(x_video);
   result.audio = std::move(x_audio);
   return result;

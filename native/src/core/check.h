@@ -15,3 +15,14 @@ inline void check(cudaError_t error, const char* expr, const char* file, int lin
 }
 
 #define CUDA_CHECK(expr) ::h3::check((expr), #expr, __FILE__, __LINE__)
+
+namespace h3::gpu {
+
+inline void sync_download(cudaStream_t stream) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
+inline void sync_setup(cudaStream_t stream) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
+inline void sync_diagnostic(cudaStream_t stream) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
+inline void drain_teardown(cudaStream_t stream) noexcept {
+  if (stream) cudaStreamSynchronize(stream);
+}
+
+}

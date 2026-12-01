@@ -693,7 +693,7 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
   launch_finalize_frames(ws.dev_canvas, 1, p.H, p.W, ws.dev_out_u8, nullptr, stream);
   std::vector<std::uint8_t> out_u8(std::size_t(p.H) * p.W * k_rgb_channels);
   CUDA_CHECK(cudaMemcpyAsync(out_u8.data(), ws.dev_out_u8, out_u8.size(), cudaMemcpyDeviceToHost, stream));
-  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: final image D2H readback
+  gpu::sync_download(stream);
   return out_u8;
 }
 

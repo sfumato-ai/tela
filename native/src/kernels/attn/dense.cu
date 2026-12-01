@@ -4,6 +4,7 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "core/os.h"
 
 #include <cuda_fp16.h>
 
@@ -531,10 +532,7 @@ void dispatch(const Params& p, Shape shape, cudaStream_t stream) {
 
 void run_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
                Shape shape, __nv_bfloat16* out, cudaStream_t stream) {
-  static const std::optional<float> env_pv_tau = []() -> std::optional<float> {
-    if (const char* env = std::getenv("H3_ATTN_PV_TAU"); env && *env) return std::strtof(env, nullptr);  // perf-lint-ok: cached once
-    return std::nullopt;
-  }();
+  static const std::optional<float> env_pv_tau = env::floating("H3_ATTN_PV_TAU");
   auto make_params = [&](float default_tau) {
     const float pv_tau = env_pv_tau.value_or(default_tau);
     const float pv_eps = pv_tau > -120.f ? std::exp2(pv_tau) : 0.f;

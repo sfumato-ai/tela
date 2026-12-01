@@ -4,6 +4,7 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "core/os.h"
 
 #include <cuda_fp16.h>
 
@@ -580,10 +581,7 @@ void launch_exact(const Dims& dims, const Buffers& b, const ExactParams& pm, boo
 
 void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
                __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8) {
-  static const float pv_tau = [] {
-    const char* env = std::getenv("H3_ATTN_PV_TAU");  // perf-lint-ok: cached once
-    return (env && *env) ? std::strtof(env, nullptr) : -11.0f;
-  }();
+  static const float pv_tau = env::floating_or("H3_ATTN_PV_TAU", -11.0f);
   const bool use_fp8 = (path == Path::mma_fp8) && ptx::device_has_fp8();
   const ExactParams pm{b.q, b.q_scale, b.k, b.k_scale, b.v_t, b.v_scale, b.keys, b.key_count,
                        b.summary_k, b.summary_scale, b.summary_v, b.unrouted, query_permutation, order,
@@ -598,12 +596,8 @@ void run_exact(const Dims& dims, const std::int32_t* query_permutation, const st
 
 void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
                __nv_bfloat16* out, cudaStream_t stream) {
-  static const int env_fp8 = [] {
-    const char* env = std::getenv("H3_SPARK_FP8");  // perf-lint-ok: cached once
-    return env ? (std::atoi(env) != 0 ? 1 : 0) : -1;
-  }();
-  const Path path = env_fp8 >= 0 ? (env_fp8 ? Path::mma_fp8 : Path::mma_int8)
-                                 : (ptx::device_has_fp8() ? Path::mma_fp8 : Path::mma_int8);
+  static const std::optional<bool> env_fp8 = env::flag("H3_SPARK_FP8");
+  const Path path = env_fp8.value_or(ptx::device_has_fp8()) ? Path::mma_fp8 : Path::mma_int8;
   run_exact(dims, query_permutation, order, b, out, path, stream, false);
 }
 

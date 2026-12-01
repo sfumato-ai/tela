@@ -286,7 +286,7 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
                                 is_patched ? std::optional<std::uint64_t>(lora::seed_of(lin.key)) : std::nullopt,
                                 dev_out, l.stream);
         CUDA_CHECK(cudaMemcpyAsync(dst, dev_out.codes, bytes, cudaMemcpyDeviceToHost, l.stream));
-        CUDA_CHECK(cudaStreamSynchronize(l.stream));  // perf-lint-ok: cold load-time refiner D2H after LoRA fold
+        gpu::sync_download(l.stream);
       }
       *weight = wrap_weight(dst, Format::bf16, lin.rows, lin.cols);
     }
@@ -444,7 +444,7 @@ void finish_block(Model& model, Load& l, int i, std::byte* stage_buf) {
   if (l.block_stage) {
     CUDA_CHECK(cudaMemcpyAsync(model.heap.host_mut_at(w.block_offset[i]), stage_buf, w.block_bytes[i],
                                cudaMemcpyDeviceToHost, l.stream));
-    CUDA_CHECK(cudaStreamSynchronize(l.stream));  // perf-lint-ok: cold load-time streamed block D2H staging drain
+    gpu::sync_download(l.stream);
     w.blocks[i] = rebase_block(w.blocks[i], std::uintptr_t(stage_buf), model.heap.base_address() + w.block_offset[i]);
     l.block_stage = nullptr;
   }
@@ -817,7 +817,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   w.condition.bias = detail::upload<bf16>(l, "condition_proj.bias", {hidden});
 
   if (scratch.used() > 0) {
-    CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: cold load-time sync before freeing refiner scratch
+    gpu::sync_setup(stream);
     scratch.reset();
     l.values = nullptr, l.stage = nullptr, l.factors = nullptr;
   }
@@ -831,7 +831,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
                                        w4a4.adapter_overlay.filename().string()));
   }
   uploader.drain();
-  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: cold load-time final weight upload drain
+  gpu::sync_setup(stream);
 }
 
 void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream) {
@@ -870,7 +870,7 @@ void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream
     for (int j = 0; j < 4; ++j) w.refiner[i].branch[j] = span_at(idx++);
   w.condition_branch = span_at(idx++);
 
-  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: cold load-time LoRA branch upload drain
+  gpu::sync_setup(stream);
   if (!w.branch_factors.empty()) {
     log("lora_branch", std::format("attached {} factor pairs ({:.1f} MiB VRAM)", w.branch_factors.size(),
                                    double(total_bytes) / (1024.0 * 1024.0)));

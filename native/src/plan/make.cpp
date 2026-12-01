@@ -33,8 +33,8 @@ struct AdaptiveBoundary {
       h30.reset();
       return;
     }
-    if (!h24 || h24->size() < boundary_bytes) h24 = std::make_unique<Pinned>(boundary_bytes);  // perf-lint-ok: bounded above
-    if (!h30 || h30->size() < boundary_bytes) h30 = std::make_unique<Pinned>(boundary_bytes);  // perf-lint-ok: bounded above
+    if (!h24 || h24->size() < boundary_bytes) h24 = try_pin(boundary_bytes);
+    if (!h30 || h30->size() < boundary_bytes) h30 = try_pin(boundary_bytes);
     bytes = copy_bytes;
   }
 };
@@ -183,7 +183,7 @@ void close(Resources& resources) {
 }
 
 void sync(const Resources& resources) {
-  if (resources.cache) CUDA_CHECK(cudaStreamSynchronize(resources.cache->copy_stream()));  // perf-lint-ok: explicit sync API
+  if (resources.cache) gpu::sync_download(resources.cache->copy_stream());
   if (resources.reblock_cache) resources.reblock_cache->sync();
 }
 

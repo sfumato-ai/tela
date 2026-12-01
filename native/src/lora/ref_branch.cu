@@ -194,7 +194,7 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, fl
 }
 
 RefBranch::~RefBranch() {
-  if (copy_stream_) cudaStreamSynchronize(copy_stream_);  // perf-lint-ok: drain copy stream in destructor
+  gpu::drain_teardown(copy_stream_);
   if (start_ev_) cudaEventDestroy(start_ev_);
   for (cudaEvent_t e : copied_) if (e) cudaEventDestroy(e);
   for (cudaEvent_t e : freed_) if (e) cudaEventDestroy(e);
@@ -236,7 +236,7 @@ RefBlock RefBranch::acquire(int block, void* scratch, cudaStream_t compute) {
   const int idx = piece_index_[block];
   auto* ring_base = static_cast<std::byte*>(scratch);
   if (ring_base_ != ring_base || idx != ring_next_ || compute_ != compute) {
-    if (issued_ > released_) CUDA_CHECK(cudaStreamSynchronize(copy_stream_));  // perf-lint-ok: cold ring reset on scratch/stream switch
+    if (issued_ > released_) gpu::sync_setup(copy_stream_);
     CUDA_CHECK(cudaEventRecord(start_ev_, compute));
     CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, start_ev_));
     ring_base_ = ring_base; compute_ = compute; ring_start_ = idx; ring_next_ = idx; issued_ = 0; released_ = 0;
@@ -257,7 +257,7 @@ RefBlock RefBranch::acquire(int block, void* scratch, cudaStream_t compute) {
 }
 
 void RefBranch::sync() const {
-  if (copy_stream_) CUDA_CHECK(cudaStreamSynchronize(copy_stream_));  // perf-lint-ok: explicit cold drain before teardown/reuse
+  if (copy_stream_) gpu::sync_setup(copy_stream_);
   ring_next_ = -1; issued_ = 0; released_ = 0;
 }
 

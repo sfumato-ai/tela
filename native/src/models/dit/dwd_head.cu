@@ -737,7 +737,7 @@ struct SolH3DWDHead::Impl {
                                  std::size_t(block_frames) * frame_bytes, cudaMemcpyDeviceToHost, stream));
       f_cursor += block_frames;
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: final DWD RGB D2H readback
+    gpu::sync_download(stream);
     return out;
   }
 };
@@ -771,7 +771,7 @@ std::unique_ptr<SolH3DWDHead> SolH3DWDHead::open(const std::filesystem::path& pa
   impl->blocks.resize(num_layers);
   impl->weights_arena.resize(measure_dwd_weights(st, num_layers));
   impl->upload_weights(st, num_layers, stream);
-  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: cold load-time weight upload sync
+  gpu::sync_setup(stream);
   log("dwd_head", std::format("loaded SolH3DWDHead layers={} format={} weights_mib={:.1f}",
                               num_layers, impl->any_int8 ? "int8_convrot" : "bf16",
                               double(impl->weights_arena.capacity()) / (1024.0 * 1024.0)));

@@ -50,13 +50,17 @@ void residency::ensure_vram(std::size_t need_bytes, cudaStream_t stream);
              "cublasLtMatmul");
   ```
 - **Check every CUDA call and kernel launch.** Wrap CUDA runtime APIs in `CUDA_CHECK(...)` and cuBLASLt calls in `check_blas(...)`. After `<<<...>>>` launches, call `CUDA_CHECK(cudaGetLastError())` — it is asynchronous (zero GPU sync) and catches invalid grid/SMEM configs immediately. Never swallow `cudaGetLastError()`.
-- **Explicit `// perf-lint-ok:` guards.** `perf_lint` enforces every rule strictly across `native/src/` and `native/apps/` with zero file-level exemptions (`native/tests/` and `tools/` are not scanned). Any unavoidable cold-path sync/alloc (VMM teardown, init, offline calibration) must either be refactored to RAII `Arena`/`Bump` or state why inline:
+- **Cold-Path Primitives Over Inline Linter Pragmas.** `perf_lint` enforces every rule strictly across `native/src/` and `native/apps/` with zero file-level exemptions (`native/tests/` and `tools/` are not scanned). Never sprinkle `// perf-lint-ok:` or `// NOLINT` tags in hot model, kernel, plan, or LoRA files for routine cold-path operations. Instead, route legitimate cold-path operations through explicit semantic helpers in `core/`:
+  - **One-time env reads:** `h3::env::str(name)`, `h3::env::flag(name)`, `h3::env::integer_or(name, fallback)`, `h3::env::floating_or(name, fallback)` inside `static const` initializers (`core/os.h`).
+  - **Cold-path stream drains:** `h3::gpu::sync_download(stream)` (host D2H readback), `h3::gpu::sync_setup(stream)` (weight load / resize / reset), `h3::gpu::sync_diagnostic(stream)` (diagnostic tap), and `h3::gpu::drain_teardown(stream)` (`noexcept` RAII destructor drain) in `core/check.h`.
+  - **Bounded host/device allocations:** `h3::Arena` + `h3::Bump` for device scratch and `h3::try_pin(bytes)` after an explicit host-RAM budget check (`core/ring.h`).
+  - **Irreducible raw barriers only:** Reserve inline `// perf-lint-ok: <reason>` strictly for genuinely irreducible raw device barriers (`cudaDeviceSynchronize()` in VMM unmap teardown `core/heap.cu` or standalone microbenchmark timing fences in `native/apps/bench/`).
   ```cpp
-  // BAD (core/heap.cu: unchecked sync, invisible to audit)
-  cudaDeviceSynchronize();
+  // BAD (raw sync + pragma clutter in hot model file)
+  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: final D2H readback
 
-  // GOOD (checked + auditable cold-path guard)
-  CUDA_CHECK(cudaDeviceSynchronize());  // perf-lint-ok: cold VMM teardown before cuMemUnmap
+  // GOOD (self-documenting semantic cold-path primitive, zero pragma)
+  gpu::sync_download(stream);
   ```
 - **Zero silent fallbacks — emit `[tela:perf]` once.** Every degraded path (VRAM staging skip, INT8 fallback on FP8 GPU, cuBLASLt fallback) must emit one structured `[tela:perf]` line stating reason and impact. Latch per render (`bool` flag) or per process (`std::call_once`) so inner loops never spam stderr:
   ```cpp
@@ -100,9 +104,9 @@ void residency::ensure_vram(std::size_t need_bytes, cudaStream_t stream);
 
 ## 5. Comments & Pre-Merge Unslop
 
-- **Delete every comment that restates C++ or drifts from code.** Names and types explain *what*.
-- **Keep ONLY three categories of comments (1–3 lines, verified against the code below):**
-  1. **Mandatory hardware / PTX / compiler invariants:** Every `asm volatile`, MMA fragment lane map (`m16n8k32`/`m16n8k64`), SMEM bank-conflict swizzle, and `cp.async` pipeline depth **must** state the invariant and what breaks if removed:
+- **Zero explanatory prose comments.** Code must be self-documenting via crisp names (`namespace::verb`) and types. Delete every comment that narrates C++ or drifts from code.
+- **Keep ONLY rare, verified non-obvious invariants (1–2 lines, verified against the code below):**
+  1. **Super-cryptic hardware / PTX / MMA / compiler-spill invariants:** Every `asm volatile`, MMA fragment lane map (`m16n8k32`/`m16n8k64`), SMEM bank-conflict swizzle, and `cp.async` pipeline depth states the invariant and what breaks if removed:
      ```cpp
      // KEEP (int4_gemm.cu: verified ptxas spill barrier)
      // Zero-instruction dependency stops ptxas hoisting all 4 ni2 fb[4][4] sets (0 spills).
@@ -112,6 +116,5 @@ void residency::ensure_vram(std::size_t need_bytes, cudaStream_t stream);
      // d[0..3] = 2x2 s32 output per lane (rows t/4, t/4+8; cols (t%4)*2+{0,1}); a[0..3] = 4x s8x4.
      asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 ...");
      ```
-  2. **Non-obvious math or model contracts:** e.g., ComfyUI BF16 LoRA rounding order, cuBLASLt column-major transpose identity, or `17n + 5` latent frame stride.
-  3. **Lint guards:** `// perf-lint-ok: <reason>`.
-- **Pre-merge `unslop` checklist:** Before merging, audit your diff for: (1) stale/restating comments, (2) vague or stuttering names, (3) unchecked CUDA/cuBLAS calls or unguarded sync/allocs, (4) silent fallbacks missing `[tela:perf]`, (5) duplicated kernel/host boilerplate, and (6) net LOC reduction where possible.
+  2. **Irreducible raw barrier guards:** `// perf-lint-ok: <reason>` strictly for `cudaDeviceSynchronize()` in VMM unmap teardown (`core/heap.cu`) or benchmark timing fences (`native/apps/bench/`).
+- **Pre-merge `unslop` checklist:** Before merging, audit your diff for: (1) stale/restating comments, (2) vague or stuttering names, (3) unchecked CUDA/cuBLAS calls or raw sync/allocs outside `core/` helpers, (4) silent fallbacks missing `[tela:perf]`, (5) duplicated kernel/host boilerplate, and (6) net LOC reduction where possible.

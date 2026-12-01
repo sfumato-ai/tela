@@ -22,10 +22,6 @@ Placement pack_slots(std::span<const Slot> slots, std::size_t align_bytes = 256)
 
 }
 
-inline Placement place(std::span<const Slot> slots, std::size_t align_bytes = 256) {
-  return arena::pack_slots(slots, align_bytes);
-}
-
 class Arena {
  public:
   Arena() = default;

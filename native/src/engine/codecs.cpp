@@ -244,10 +244,16 @@ struct Codecs::Impl {
     return ensure_slot(audio_dec, [&] { return std::make_unique<audio_vae::DecoderHostModel>(paths.audio_vae, audio_vae::Math::fp32); });
   }
 
-  void evict_video_enc() const {
+  void release_transient_video_enc() const {
     if (can_keep_resident()) return;
     std::lock_guard<std::mutex> lock(state_mu);
     video_enc.reset();
+  }
+
+  void release_transient_audio() {
+    if (can_keep_resident()) return;
+    std::lock_guard<std::mutex> lock(state_mu);
+    audio.reset();
   }
 
   void release_text_scratch() const {
@@ -350,7 +356,7 @@ void Codecs::finish_encode() {
     const bool had_text = impl_->text != nullptr;
     impl_->set_text(nullptr);
     impl_->video_enc.reset();
-    impl_->audio.reset();  // perf-lint-ok: gated by !can_keep_resident() for low-RAM hosts
+    impl_->audio.reset();
     if (had_text) {
       perf::state().text_evictions.fetch_add(1, std::memory_order_relaxed);
       log("codecs", "evicted text_encoder after encode");
@@ -505,7 +511,7 @@ Guide Codecs::encode_guide(const h3_inputs& in, const Geometry& g, Arena& arena,
   ensure_arena(arena, enc.scratch_bytes(g.guide_frames, g.guide_height, g.guide_width));
   std::vector<float> latent = enc.encode_guide(rgb.data(), g.guide_frames, g.guide_height, g.guide_width,
                                                arena.at(0), arena.capacity(), stream);
-  impl_->evict_video_enc();  // perf-lint-ok: gated by !can_keep_resident() for low-RAM hosts
+  impl_->release_transient_video_enc();
   return Guide{std::move(latent), vae::Encoder::latent_frames(g.guide_frames), g.guide_height / 16, g.guide_width / 16, {}, {}};
 }
 
@@ -522,10 +528,7 @@ Sound Codecs::encode_sound(const h3_inputs& in, const Geometry& g, Arena& arena,
   const audio_vae::Crop ref_crop{g.reference_offset, g.reference_t}, tgt_crop{0, g.audio_t};
   ensure_arena(arena, audio_vae::scratch_bytes(aud, std::max(ref_crop.steps, tgt_crop.steps)));
   std::vector<std::vector<float>> latents = audio_vae::encode(aud, wave, {ref_crop, tgt_crop}, arena.at(0), stream);
-  if (!impl_->can_keep_resident()) {
-    std::lock_guard<std::mutex> lock(impl_->state_mu);
-    impl_->audio.reset();  // perf-lint-ok: gated by !can_keep_resident() for low-RAM hosts
-  }
+  impl_->release_transient_audio();
   return Sound{std::move(latents[0]), std::move(latents[1]), ref_crop.steps, tgt_crop.steps};
 }
 
@@ -568,7 +571,7 @@ std::size_t Codecs::guide_scratch_bytes(const Geometry& g) const {
 
 std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, AudioMode audio_mode) const {
   impl_->release_text_scratch();
-  impl_->evict_video_enc();  // perf-lint-ok: gated by !can_keep_resident() for low-RAM hosts
+  impl_->release_transient_video_enc();
   std::size_t need = impl_->use_image_vae(t)
                          ? impl_->ensure_image_dec().scratch_bytes(h, w)
                          : impl_->ensure_video_dec().scratch_bytes(t, h, w);
@@ -580,7 +583,7 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
 Decoded Codecs::decode(const model::Result& result, const model::Request& request, const h3_inputs& in,
                        const Geometry& g, Arena& arena, cudaStream_t stream, AudioMode audio_mode) const {
   impl_->release_text_scratch();
-  impl_->evict_video_enc();  // perf-lint-ok: gated by !can_keep_resident() for low-RAM hosts
+  impl_->release_transient_video_enc();
   Decoded out;
   if (!result.dwd_frames.empty()) {
     out.frame_count = result.dwd_frame_count;

@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <memory>
 #include <vector>
 
 namespace h3 {
@@ -25,6 +26,10 @@ class Pinned {
   std::byte* data_ = nullptr;
   std::size_t size_ = 0;
 };
+
+inline std::unique_ptr<Pinned> try_pin(std::size_t bytes) {
+  return bytes > 0 ? std::make_unique<Pinned>(bytes) : nullptr;
+}
 
 struct Pieces {
   std::vector<std::vector<Copy>> copies;

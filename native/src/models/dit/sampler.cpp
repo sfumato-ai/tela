@@ -117,9 +117,9 @@ class Slots {
     slots_.push_back({count * sizeof(std::conditional_t<std::is_void_v<T>, std::byte, T>), first, last});
     targets_.push_back([&pointer](std::byte* at) { pointer = static_cast<T*>(static_cast<void*>(at)); });
   }
-  std::size_t peak() const { return place(slots_).peak; }
+  std::size_t peak() const { return arena::pack_slots(slots_).peak; }
   void place_into(Arena& arena, std::size_t floor) const {
-    const Placement placement = place(slots_);
+    const Placement placement = arena::pack_slots(slots_);
     arena.resize(std::max(placement.peak, floor));
     for (std::size_t i = 0; i < slots_.size(); ++i) targets_[i](arena.at(placement.offsets[i]));
   }
@@ -581,7 +581,7 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   const bool needs_full_y = !gate_fast || !linear::is_quantized(format);
   int h2_rows = linear::is_quantized(format) ? text : std::max(text, chunk);
   for (const Block& block : model.weights.blocks) {
-    if (!block.branch[2].empty()) h2_rows = std::max(h2_rows, chunk);  // perf-lint-ok: sizing b.h2 for fc1 branch LoRA
+    if (lora::active(block.branch[2])) h2_rows = std::max(h2_rows, chunk);
     if (format == linear::Format::int4 &&
         !(((block.fc1.group_size == 256 && block.fc1.rank == 32) ||
            (precision.linear != linear::Path::w4a8 && block.fc1.group_size == 128 && block.fc1.rank == 64)) &&
@@ -631,7 +631,7 @@ void allocate_dit_heap(Model& model, const Request& request, const plan::Setting
     if (model.heap.mapped() != keep_bytes) {
       model.arena.release();
       model.heap.set_resident(keep_bytes, stream);
-      CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: setup heap resize
+      gpu::sync_setup(stream);
     }
     slots.place_into(model.arena, floor_bytes);
   };
@@ -832,7 +832,7 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
     CUDA_CHECK(cudaMemcpyAsync(result.audio.data(), b.x + video_floats, result.audio.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
   plan::sync(model.plan);
   if (model.ref_lora) model.ref_lora->sync();
-  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: final render output D2H
+  gpu::sync_download(stream);
 
   if (has_dwd && dwd_capture.video_h != nullptr)
     run_dwd_head(model, request, extra, dwd_capture, cfg, result, stream);

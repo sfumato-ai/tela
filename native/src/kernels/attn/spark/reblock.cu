@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "kernels/attn/rows.cuh"
 
 #include <cuda_fp16.h>
@@ -1030,10 +1031,7 @@ void launch_level(const __nv_bfloat16* kp, std::int32_t* perm, const std::int32_
 }
 
 int head_group_size(int heads) {
-  static const int env_group = [] {
-    const char* env = std::getenv("H3_REBLOCK_GROUP");  // perf-lint-ok: cached once
-    return (env && *env) ? std::atoi(env) : 0;
-  }();
+  static const int env_group = env::integer_or("H3_REBLOCK_GROUP", 0);
   return env_group > 0 ? std::min(heads, env_group) : heads;
 }
 

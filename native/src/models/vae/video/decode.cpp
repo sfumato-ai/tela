@@ -80,7 +80,7 @@ struct CudaEvent {
 struct CopyStream {
   cudaStream_t s = nullptr;
   CopyStream() { CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking)); }
-  ~CopyStream() { if (s) { cudaStreamSynchronize(s); cudaStreamDestroy(s); } }  // perf-lint-ok: RAII destructor drains copy stream
+  ~CopyStream() { if (s) { gpu::drain_teardown(s); cudaStreamDestroy(s); } }
   CopyStream(const CopyStream&) = delete;
   CopyStream& operator=(const CopyStream&) = delete;
 };
@@ -88,7 +88,7 @@ struct CopyStream {
 struct StreamSyncGuard {
   cudaStream_t s = nullptr;
   bool synced = false;
-  ~StreamSyncGuard() { if (!synced && s) cudaStreamSynchronize(s); }  // perf-lint-ok: RAII unwind drains stream before teardown
+  ~StreamSyncGuard() { if (!synced) gpu::drain_teardown(s); }
 };
 
 struct LayerWeights {
@@ -196,7 +196,7 @@ struct W4WeightConverter {
     CUDA_CHECK(cudaMemcpyAsync(const_cast<__half*>(w.w_scale), dev_s4,
                                std::size_t(w.cols / w.group_size) * w.rows * sizeof(__half),
                                cudaMemcpyDeviceToHost, stream.s));
-    CUDA_CHECK(cudaStreamSynchronize(stream.s));  // perf-lint-ok: cold load-time W4A4 weight conversion sync
+    gpu::sync_setup(stream.s);
   }
 };
 
@@ -755,7 +755,7 @@ void run_vit_batch(Ring* ring, const CudaEvent* layer_ready, bool is_int4, int p
 
     if (tap) {
       CUDA_CHECK(cudaMemcpyAsync(tap_row_h.data(), ws.buf_x, tap_row_h.size() * sizeof(__half), cudaMemcpyDeviceToHost, stream));
-      CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: diagnostic tap per-layer D2H readback
+      gpu::sync_diagnostic(stream);
       float* dst = tap->blocks.data() + std::size_t(l) * rows_per_tile * k_dec_dim;
       for (std::size_t i = 0; i < tap_row_h.size(); ++i) dst[i] = __half2float(tap_row_h[i]);
     }
@@ -771,7 +771,7 @@ void run_vit_batch(Ring* ring, const CudaEvent* layer_ready, bool is_int4, int p
     launch_unpatchify_tile_f32(buf_proj, sw.proj_out_b, T, H_lat, W_lat, dev_px, stream);
     tap->pixels.resize(px_elems);
     CUDA_CHECK(cudaMemcpyAsync(tap->pixels.data(), dev_px, px_elems * sizeof(float), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: diagnostic tap final pixel D2H readback
+    gpu::sync_diagnostic(stream);
     return;
   }
 
@@ -1192,9 +1192,9 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
   for (int ch = 0; ch < p.num_chunks; ++ch) impl_->run_decode_chunk(state, ch, latent, t, h_lat, w_lat, stream);
 
   stager.flush_all();
-  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: final video D2H readback before returning host frames
+  gpu::sync_download(stream);
   stream_guard.synced = true;
-  if (copy_stream) CUDA_CHECK(cudaStreamSynchronize(copy_stream->s));  // perf-lint-ok: drain resident layer copy stream before return
+  if (copy_stream) gpu::sync_download(copy_stream->s);
   return out_u8;
 }
 

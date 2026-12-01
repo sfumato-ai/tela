@@ -111,7 +111,6 @@ inline std::filesystem::path default_cache_dir() {
 }
 
 inline std::size_t default_vram_budget_bytes() { return parse_byte_env("TELA_VRAM_BUDGET", "H3_VRAM_BUDGET"); }
-inline std::size_t default_vram_budget() { return default_vram_budget_bytes(); }
 
 inline bool default_preload_codecs() {
   return parse_bool_env("TELA_PRELOAD_CODECS", "H3_PRELOAD_CODECS").value_or(false);

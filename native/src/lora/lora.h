@@ -61,6 +61,8 @@ void norm_slice(const linear::Norm& norm, __nv_bfloat16* h, int row_begin, int r
 void swiglu_strip(const __nv_bfloat16* fc1, int row_begin, int row_count, int cols, __nv_bfloat16* out,
                   cudaStream_t stream);
 
+inline bool active(std::span<const Factors> factors) noexcept { return !factors.empty(); }
+
 std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows);
 void branch(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
             __nv_bfloat16* y, void* scratch, cudaStream_t stream);

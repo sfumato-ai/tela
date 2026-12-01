@@ -117,7 +117,7 @@ ReuseCache::ReuseCache() {
 }
 
 ReuseCache::~ReuseCache() {
-  if (copy_) cudaStreamSynchronize(copy_);  // perf-lint-ok: teardown
+  gpu::drain_teardown(copy_);
   destroy_events({ready_, done_, step_sync_, h_ready_, h_done_});
   if (copy_) cudaStreamDestroy(copy_);
 }
@@ -149,7 +149,7 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, void* ring_de
     log("reuse_cache", std::format("capped blocks={}/{} need_gib={:.2f} cap_gib={:.2f}", fit, blocks,
                                    double(need) / (1024.0 * 1024.0 * 1024.0), double(cap) / (1024.0 * 1024.0 * 1024.0)));
     if (fit == 0) {
-      CUDA_CHECK(cudaStreamSynchronize(copy_));  // perf-lint-ok: setup resize
+      gpu::sync_setup(copy_);
       pinned_.reset();
       blocks_ = 0, slot_ = nullptr, copy_bytes_ = slot_bytes_ = h_bytes_ = 0;
       return;
@@ -159,8 +159,8 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, void* ring_de
     capped = true;
   }
   if (!pinned_ || (capped ? pinned_->size() != need : pinned_->size() < need)) {
-    CUDA_CHECK(cudaStreamSynchronize(copy_));  // perf-lint-ok: setup resize
-    pinned_ = std::make_unique<Pinned>(need);  // perf-lint-ok: bounded by host_pin_budget_bytes
+    gpu::sync_setup(copy_);
+    pinned_ = try_pin(need);
   }
   blocks_ = blocks;
   slot_ = static_cast<std::byte*>(ring_device);
@@ -236,13 +236,13 @@ ReblockCache::ReblockCache() {
 }
 
 ReblockCache::~ReblockCache() {
-  if (copy_) cudaStreamSynchronize(copy_);  // perf-lint-ok: teardown
+  gpu::drain_teardown(copy_);
   destroy_events({ready_, done_, d2h_done_});
   if (copy_) cudaStreamDestroy(copy_);
 }
 
 void ReblockCache::prepare(int blocks, int sparse, int heads, bool use_stage) {
-  CUDA_CHECK(cudaStreamSynchronize(copy_));  // perf-lint-ok: setup resize
+  gpu::sync_setup(copy_);
   perm_bytes_ = std::size_t(heads) * sparse * sizeof(std::int32_t);
   slot_stride_ = round_up(perm_bytes_, 256);
   const std::size_t need = std::size_t(blocks) * slot_stride_;
@@ -256,7 +256,7 @@ void ReblockCache::prepare(int blocks, int sparse, int heads, bool use_stage) {
     return;
   }
   if (need > 0 && (!pinned_ || pinned_->size() < need))
-    pinned_ = std::make_unique<Pinned>(need);  // perf-lint-ok: bounded by host_pin_budget_bytes
+    pinned_ = try_pin(need);
   if (!use_stage) {
     dev_stage_.release();
   } else if (perm_bytes_ > dev_stage_.capacity()) {
@@ -322,7 +322,7 @@ void ReblockCache::load_async(int block, std::int32_t* dev_perm, cudaStream_t co
 }
 
 void ReblockCache::sync() const {
-  if (copy_) CUDA_CHECK(cudaStreamSynchronize(copy_));  // perf-lint-ok: explicit sync API
+  if (copy_) gpu::sync_download(copy_);
 }
 
 }

@@ -3,7 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -80,5 +82,30 @@ std::FILE* popen_cmd(const char* cmd, const char* mode) noexcept;
 int pclose_cmd(std::FILE* pipe) noexcept;
 
 int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin_data, std::size_t stdin_bytes);
+
+}
+
+namespace h3::env {
+
+inline std::string str(const char* name) { return os::env_var(name); }
+
+inline std::optional<int> integer(const char* name) {
+  const std::string v = os::env_var(name);
+  return v.empty() ? std::nullopt : std::optional<int>(std::atoi(v.c_str()));
+}
+
+inline std::optional<float> floating(const char* name) {
+  const std::string v = os::env_var(name);
+  return v.empty() ? std::nullopt : std::optional<float>(std::strtof(v.c_str(), nullptr));
+}
+
+inline int integer_or(const char* name, int fallback) { return integer(name).value_or(fallback); }
+inline float floating_or(const char* name, float fallback) { return floating(name).value_or(fallback); }
+
+inline std::optional<bool> flag(const char* name) {
+  const std::string v = os::env_var(name);
+  if (v.empty()) return std::nullopt;
+  return std::atoi(v.c_str()) != 0;
+}
 
 }
