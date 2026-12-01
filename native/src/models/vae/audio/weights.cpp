@@ -2,10 +2,12 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "core/safetensors.h"
 
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -13,13 +15,14 @@ namespace h3::audio_vae {
 
 namespace {
 
-constexpr std::size_t alignment = 64;
+constexpr std::size_t k_align_elems = 64;
 
 class Packer {
  public:
   explicit Packer(const std::filesystem::path& file) : file_(file) {}
 
   const std::vector<float>& host() const { return host_; }
+  std::vector<float> take() { return std::move(host_); }
 
   Offset vector(const std::string& name, std::size_t count) {
     const Offset offset = reserve(count);
@@ -101,7 +104,7 @@ class Packer {
  private:
   Offset reserve(std::size_t count) {
     const Offset offset = host_.size();
-    host_.resize(offset + round_up(count, alignment));
+    host_.resize(offset + round_up(count, k_align_elems));
     return offset;
   }
 
@@ -114,17 +117,17 @@ std::vector<float> pack_layout(const std::filesystem::path& checkpoint, Layout& 
   Packer pack(checkpoint);
   out.stem = pack.layer("encoder.block.0", 64, 1, 7);
   int width = 64;
-  const int strides[5] = {2, 4, 4, 5, 5}, dilations[3] = {1, 3, 9};
+  constexpr int k_strides[5] = {2, 4, 4, 5, 5}, k_dilations[3] = {1, 3, 9};
   for (int b = 0; b < 5; ++b) {
     const std::string block = "encoder.block." + std::to_string(b + 1) + ".block.";
-    out.blocks[b].stride = strides[b];
+    out.blocks[b].stride = k_strides[b];
     for (int u = 0; u < 3; ++u) {
       const std::string unit = block + std::to_string(u) + ".block.";
       out.blocks[b].units[u] = {pack.vector(unit + "0.alpha", width), pack.vector(unit + "2.alpha", width),
-                                pack.layer(unit + "1", width, width, 7), pack.layer(unit + "3", width, width, 1), dilations[u]};
+                                pack.layer(unit + "1", width, width, 7), pack.layer(unit + "3", width, width, 1), k_dilations[u]};
     }
     out.blocks[b].alpha = pack.vector(block + "3.alpha", width);
-    out.blocks[b].down = pack.layer(block + "4", 2 * width, width, 2 * strides[b]);
+    out.blocks[b].down = pack.layer(block + "4", 2 * width, width, 2 * k_strides[b]);
     width *= 2;
   }
   out.alpha = pack.vector("encoder.block.6.alpha", width);
@@ -143,7 +146,7 @@ std::vector<float> pack_layout(const std::filesystem::path& checkpoint, Layout& 
   out.latents_mean = pack.vector("latents_mean", channels);
   out.latents_std = pack.vector("latents_std", channels);
   out.weight_bytes = pack.host().size() * sizeof(float);
-  return pack.host();
+  return pack.take();
 }
 
 std::vector<float> pack_decoder_layout(const std::filesystem::path& checkpoint, DecoderLayout& out, Math math) {
@@ -152,22 +155,22 @@ std::vector<float> pack_decoder_layout(const std::filesystem::path& checkpoint, 
   out.dec_in_proj = pack.layer("dec_in_proj", 2048, channels, 1);
   out.conv_pre = pack.layer("decoder.conv_pre", 1024, 2048, 7);
 
-  constexpr int up_rates[7] = {5, 5, 2, 2, 2, 2, 2};
-  constexpr int up_kernels[7] = {9, 9, 4, 4, 4, 4, 4};
-  constexpr int res_kernels[3] = {3, 7, 11};
+  constexpr int k_up_rates[7] = {5, 5, 2, 2, 2, 2, 2};
+  constexpr int k_up_kernels[7] = {9, 9, 4, 4, 4, 4, 4};
+  constexpr int k_res_kernels[3] = {3, 7, 11};
   int ch = 1024;
   for (int i = 0; i < 7; ++i) {
     const int next_ch = ch / 2;
-    out.stages[i].stride = up_rates[i];
-    out.stages[i].up = pack.layer_transposed("decoder.ups." + std::to_string(i) + ".0", ch, next_ch, up_kernels[i]);
+    out.stages[i].stride = k_up_rates[i];
+    out.stages[i].up = pack.layer_transposed("decoder.ups." + std::to_string(i) + ".0", ch, next_ch, k_up_kernels[i]);
     for (int j = 0; j < 3; ++j) {
       const std::string rb = "decoder.resblocks." + std::to_string(i * 3 + j);
       AmpBlock& blk = out.stages[i].resblocks[j];
-      blk.kernel = res_kernels[j];
+      blk.kernel = k_res_kernels[j];
       for (int a = 0; a < 6; ++a) blk.acts[a] = pack.anti_alias_act(rb + ".activations." + std::to_string(a), next_ch);
       for (int m = 0; m < 3; ++m) {
-        blk.convs1[m] = pack.layer(rb + ".convs1." + std::to_string(m), next_ch, next_ch, res_kernels[j]);
-        blk.convs2[m] = pack.layer(rb + ".convs2." + std::to_string(m), next_ch, next_ch, res_kernels[j]);
+        blk.convs1[m] = pack.layer(rb + ".convs1." + std::to_string(m), next_ch, next_ch, k_res_kernels[j]);
+        blk.convs2[m] = pack.layer(rb + ".convs2." + std::to_string(m), next_ch, next_ch, k_res_kernels[j]);
       }
     }
     ch = next_ch;
@@ -177,45 +180,36 @@ std::vector<float> pack_decoder_layout(const std::filesystem::path& checkpoint, 
   out.latents_mean = pack.vector("latents_mean", channels);
   out.latents_std = pack.vector("latents_std", channels);
   out.weight_bytes = pack.host().size() * sizeof(float);
-  return pack.host();
+  return pack.take();
 }
 
-float* upload_weights(const std::vector<float>& host) {
-  struct DeviceGuard {
-    float* ptr = nullptr;
-    ~DeviceGuard() {
-      if (ptr) cudaFree(ptr);
-    }
-  } guard;
-  const std::size_t bytes = host.size() * sizeof(float);
-  CUDA_CHECK(cudaMalloc(&guard.ptr, bytes));
-  CUDA_CHECK(cudaMemcpy(guard.ptr, host.data(), bytes, cudaMemcpyHostToDevice));
-  return std::exchange(guard.ptr, nullptr);
+std::unique_ptr<Pinned> pin_weights(const std::vector<float>& host, std::size_t bytes) {
+  const std::size_t avail_bytes = os::host_mem_available_bytes();
+  if (avail_bytes > 0 && bytes > avail_bytes) {
+    throw std::runtime_error("audio_vae: pinned weights need " + std::to_string(bytes >> 20) + " MiB but only " +
+                             std::to_string(avail_bytes >> 20) + " MiB host RAM is available");
+  }
+  auto pinned = std::make_unique<Pinned>(bytes);
+  std::memcpy(pinned->data(), host.data(), bytes);
+  return pinned;
 }
 
 }
 
-Model::Model(const std::filesystem::path& checkpoint, Math math_) {
-  const std::vector<float> host = pack_layout(checkpoint, *this, math_);
-  device = upload_weights(host);
+Model::Model(const std::filesystem::path& checkpoint, Math math_mode) {
+  const std::vector<float> host = pack_layout(checkpoint, *this, math_mode);
+  device_arena_.resize(weight_bytes);
+  CUDA_CHECK(cudaMemcpy(device_arena_.at(0), host.data(), weight_bytes, cudaMemcpyHostToDevice));
 }
 
-Model::~Model() { cudaFree(device); }
-
-HostModel::HostModel(const std::filesystem::path& checkpoint, Math math_) {
-  const std::vector<float> host = pack_layout(checkpoint, *this, math_);
-  pinned = std::make_unique<Pinned>(weight_bytes);
-  std::memcpy(pinned->data(), host.data(), weight_bytes);
+HostModel::HostModel(const std::filesystem::path& checkpoint, Math math_mode) {
+  const std::vector<float> host = pack_layout(checkpoint, *this, math_mode);
+  pinned = pin_weights(host, weight_bytes);
 }
 
-HostModel::~HostModel() = default;
-
-DecoderHostModel::DecoderHostModel(const std::filesystem::path& checkpoint, Math math_) {
-  const std::vector<float> host = pack_decoder_layout(checkpoint, *this, math_);
-  pinned = std::make_unique<Pinned>(weight_bytes);
-  std::memcpy(pinned->data(), host.data(), weight_bytes);
+DecoderHostModel::DecoderHostModel(const std::filesystem::path& checkpoint, Math math_mode) {
+  const std::vector<float> host = pack_decoder_layout(checkpoint, *this, math_mode);
+  pinned = pin_weights(host, weight_bytes);
 }
-
-DecoderHostModel::~DecoderHostModel() = default;
 
 }
