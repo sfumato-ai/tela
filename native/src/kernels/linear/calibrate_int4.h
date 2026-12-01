@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/arena.h"
+#include "core/ring.h"
 #include "kernels/linear/linear.h"
 
 #include <cuda_bf16.h>
@@ -10,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -45,7 +48,7 @@ std::filesystem::path find_act_scales(const std::filesystem::path& preferred);
 class Calibrator {
  public:
   Calibrator(int max_n, int max_k, int rank = default_rank);
-  ~Calibrator();
+  ~Calibrator() = default;
   Calibrator(const Calibrator&) = delete;
   Calibrator& operator=(const Calibrator&) = delete;
 
@@ -60,18 +63,15 @@ class Calibrator {
                                const Weight& heap_out, cudaStream_t stream);
 
  private:
+  struct SvdScratch;
+  void orthonormalize(const float* m_in, int rows, float* q_out, SvdScratch& s, cudaStream_t stream);
+  void run_randomized_svd(float* w_fp32, __nv_bfloat16* up_dev, int layer_idx, int niter, std::uint64_t seed_salt,
+                          SvdScratch& s, cudaStream_t stream);
+
+  Arena scratch_;
   int max_n_ = 0, max_k_ = 0, rank_ = 64, q_ = 80;
-  float* d_r_ = nullptr;
-  float* d_y_ = nullptr;
-  float* d_q_ = nullptr;
-  float* d_z_ = nullptr;
-  float* d_b_ = nullptr;
-  float* d_small_ = nullptr;
-  float* d_up_f32_ = nullptr;
-  float* d_dn_f32_ = nullptr;
-  float* d_wrms_ = nullptr;
-  float* d_hweight_ = nullptr;
-  float* d_rnorm_ = nullptr;
+  float *d_r_ = nullptr, *d_y_ = nullptr, *d_q_ = nullptr, *d_z_ = nullptr, *d_b_ = nullptr, *d_small_ = nullptr;
+  float *d_up_f32_ = nullptr, *d_dn_f32_ = nullptr, *d_wrms_ = nullptr, *d_hweight_ = nullptr, *d_rnorm_ = nullptr;
   __half* d_wscale_nk_ = nullptr;
   __nv_bfloat16* d_dn_raw_ = nullptr;
   void* d_blas_ws_ = nullptr;
@@ -120,7 +120,7 @@ class W4A4StreamWriter {
   std::uint64_t bytes_written_ = 0;
   std::FILE* fp_ = nullptr;
   std::vector<char> io_buf_;
-  void* host_stage_ = nullptr;
+  std::unique_ptr<Pinned> host_stage_;
   std::size_t host_stage_bytes_ = 0;
   bool finished_ = false;
 

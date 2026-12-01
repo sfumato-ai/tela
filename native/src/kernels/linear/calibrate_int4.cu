@@ -1,12 +1,12 @@
 #include "kernels/linear/calibrate_int4.h"
 
+#include "core/bump.h"
 #include "core/check.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "kernels/linear/blas.h"
 
-#include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -215,57 +215,6 @@ void jacobi_sym_f64(std::vector<double>& a, std::vector<double>& v, std::vector<
   for (int i = 0; i < q; ++i) evals[i] = a[i * q + i];
 }
 
-void sgemm_rm(bool trans_a, bool trans_b, int m, int n, int k, float alpha, const float* a, int lda, const float* b,
-              int ldb, float beta, float* c, int ldc, bool fast_tf32, void* ws, std::size_t ws_bytes,
-              cudaStream_t stream) {
-  cublasLtMatmulDesc_t op = nullptr;
-  cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
-  cublasLtMatmulPreference_t pref = nullptr;
-
-  auto cleanup = [&] {
-    if (pref) cublasLtMatmulPreferenceDestroy(pref);
-    if (lc) cublasLtMatrixLayoutDestroy(lc);
-    if (lb) cublasLtMatrixLayoutDestroy(lb);
-    if (la) cublasLtMatrixLayoutDestroy(la);
-    if (op) cublasLtMatmulDescDestroy(op);
-  };
-
-  try {
-    const cublasComputeType_t compute = fast_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
-    check_blas(cublasLtMatmulDescCreate(&op, compute, CUDA_R_32F), "sgemm_rm desc");
-    const cublasOperation_t op_a_cm = trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
-    const cublasOperation_t op_b_cm = trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
-    check_blas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &op_a_cm, sizeof(op_a_cm)), "TRANSA");
-    check_blas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &op_b_cm, sizeof(op_b_cm)), "TRANSB");
-
-    const int b_cm_rows = trans_b ? k : n;
-    const int b_cm_cols = trans_b ? n : k;
-    const int a_cm_rows = trans_a ? m : k;
-    const int a_cm_cols = trans_a ? k : m;
-    check_blas(cublasLtMatrixLayoutCreate(&la, CUDA_R_32F, b_cm_rows, b_cm_cols, ldb), "layout B");
-    check_blas(cublasLtMatrixLayoutCreate(&lb, CUDA_R_32F, a_cm_rows, a_cm_cols, lda), "layout A");
-    check_blas(cublasLtMatrixLayoutCreate(&lc, CUDA_R_32F, n, m, ldc), "layout C");
-
-    check_blas(cublasLtMatmulPreferenceCreate(&pref), "pref");
-    if (ws && ws_bytes > 0)
-      check_blas(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
-                                                      sizeof(ws_bytes)),
-                 "pref ws");
-
-    cublasLtMatmulHeuristicResult_t pick{};
-    int found = 0;
-    check_blas(cublasLtMatmulAlgoGetHeuristic(blas_handle(), op, la, lb, lc, lc, pref, 1, &pick, &found), "heuristic");
-    if (found == 0) throw std::runtime_error("calibrate_int4: cuBLASLt found no sgemm_rm algo");
-    check_blas(cublasLtMatmul(blas_handle(), op, &alpha, b, la, a, lb, &beta, c, lc, c, lc, &pick.algo, ws, ws_bytes,
-                              stream),
-               "sgemm_rm matmul");
-  } catch (...) {
-    cleanup();
-    throw;
-  }
-  cleanup();
-}
-
 __global__ void col_rms_kernel(const float* __restrict__ w, float* __restrict__ w_rms, int n, int k) {
   const int col = blockIdx.x * blockDim.x + threadIdx.x;
   if (col >= k) return;
@@ -336,23 +285,26 @@ struct HsvdConfig {
   int grp = group_size;
 };
 
-HsvdConfig hsvd_config() {
-  HsvdConfig cfg;
-  auto env_int = [](const char* name, int def) {
-    if (const char* v = std::getenv(name); v && *v) return std::atoi(v);
-    return def;
-  };
-  auto env_flt = [](const char* name, float def) {
-    if (const char* v = std::getenv(name); v && *v) return std::strtof(v, nullptr);
-    return def;
-  };
-  cfg.mid_rank = env_int("H3_HSVD_RANK", default_rank);
-  cfg.boundary_rank = env_int("H3_HSVD_BOUNDARY_RANK", cfg.mid_rank);
-  cfg.boundary_blocks = env_int("H3_HSVD_BOUNDARY_BLOCKS", 4);
-  cfg.gamma = env_flt("H3_HSVD_GAMMA", 0.f);
-  cfg.iters = env_int("H3_HSVD_ITERS", 0);
-  cfg.clip_w = env_flt("H3_HSVD_CLIP", 0.90f);
-  cfg.grp = env_int("H3_HSVD_GROUP", group_size);
+const HsvdConfig& hsvd_config() {
+  static const HsvdConfig cfg = [] {
+    HsvdConfig c;
+    auto env_int = [](const char* name, int def) {
+      if (const char* v = std::getenv(name); v && *v) return std::atoi(v);  // perf-lint-ok: one-time static init for calibration env
+      return def;
+    };
+    auto env_flt = [](const char* name, float def) {
+      if (const char* v = std::getenv(name); v && *v) return std::strtof(v, nullptr);  // perf-lint-ok: one-time static init for calibration env
+      return def;
+    };
+    c.mid_rank = env_int("H3_HSVD_RANK", default_rank);
+    c.boundary_rank = env_int("H3_HSVD_BOUNDARY_RANK", c.mid_rank);
+    c.boundary_blocks = env_int("H3_HSVD_BOUNDARY_BLOCKS", 4);
+    c.gamma = env_flt("H3_HSVD_GAMMA", 0.f);
+    c.iters = env_int("H3_HSVD_ITERS", 0);
+    c.clip_w = env_flt("H3_HSVD_CLIP", 0.90f);
+    c.grp = env_int("H3_HSVD_GROUP", group_size);
+    return c;
+  }();
   return cfg;
 }
 
@@ -490,192 +442,163 @@ std::filesystem::path find_act_scales(const std::filesystem::path& preferred) {
   throw std::runtime_error("w4a4 auto-calibration requires h3-act-scales.safetensors (not found)");
 }
 
+struct Calibrator::SvdScratch {
+  int n = 0, k = 0, rank = 0, q = 0;
+  bool use_hessian = false;
+  float* d_gram = nullptr;
+  float* d_u_sc = nullptr;
+  float* d_v_sc = nullptr;
+  std::vector<float> h_gram, h_t;
+  std::vector<double> a_f64, v_f64, evals;
+};
+
 Calibrator::Calibrator(int max_n, int max_k, int rank)
     : max_n_(max_n), max_k_(max_k), rank_(rank), q_(std::min(rank + 16, std::min(max_n, max_k))) {
   const int max_nk = std::max(max_n_, max_k_);
-  try {
-    CUDA_CHECK(cudaMalloc(&d_r_, std::size_t(max_nk) * q_ * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_y_, std::size_t(max_n_) * q_ * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_q_, std::size_t(max_n_) * q_ * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_z_, std::size_t(max_k_) * q_ * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_b_, std::size_t(q_) * max_k_ * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_small_, std::size_t(q_ * q_ + q_ * rank_ + rank_ * q_) * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_up_f32_, std::size_t(max_n_) * rank_ * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_dn_f32_, std::size_t(rank_) * max_k_ * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_wrms_, std::size_t(max_k_) * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_hweight_, std::size_t(max_k_) * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_rnorm_, std::size_t(rank_) * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_wscale_nk_, std::size_t(max_n_) * (max_k_ / 64) * sizeof(__half)));
-    CUDA_CHECK(cudaMalloc(&d_dn_raw_, std::size_t(rank_) * max_k_ * sizeof(__nv_bfloat16)));
-    blas_ws_bytes_ = 32ull << 20;
-    CUDA_CHECK(cudaMalloc(&d_blas_ws_, blas_ws_bytes_));
-  } catch (...) {
-    cudaFree(d_blas_ws_);
-    cudaFree(d_dn_raw_);
-    cudaFree(d_wscale_nk_);
-    cudaFree(d_rnorm_);
-    cudaFree(d_hweight_);
-    cudaFree(d_wrms_);
-    cudaFree(d_dn_f32_);
-    cudaFree(d_up_f32_);
-    cudaFree(d_small_);
-    cudaFree(d_b_);
-    cudaFree(d_z_);
-    cudaFree(d_q_);
-    cudaFree(d_y_);
-    cudaFree(d_r_);
-    throw;
-  }
+  blas_ws_bytes_ = 32ull << 20;
+  auto layout = [&](Bump& b) {
+    d_r_ = b.alloc<float>(std::size_t(max_nk) * q_);
+    d_y_ = b.alloc<float>(std::size_t(max_n_) * q_);
+    d_q_ = b.alloc<float>(std::size_t(max_n_) * q_);
+    d_z_ = b.alloc<float>(std::size_t(max_k_) * q_);
+    d_b_ = b.alloc<float>(std::size_t(q_) * max_k_);
+    d_small_ = b.alloc<float>(std::size_t(q_ * q_ + q_ * rank_ + rank_ * q_));
+    d_up_f32_ = b.alloc<float>(std::size_t(max_n_) * rank_);
+    d_dn_f32_ = b.alloc<float>(std::size_t(rank_) * max_k_);
+    d_wrms_ = b.alloc<float>(std::size_t(max_k_));
+    d_hweight_ = b.alloc<float>(std::size_t(max_k_));
+    d_rnorm_ = b.alloc<float>(std::size_t(rank_));
+    d_wscale_nk_ = b.alloc<__half>(std::size_t(max_n_) * (max_k_ / 64));
+    d_dn_raw_ = b.alloc<__nv_bfloat16>(std::size_t(rank_) * max_k_);
+    d_blas_ws_ = b.alloc<std::byte>(blas_ws_bytes_);
+  };
+  Bump measure = Bump::measure();
+  layout(measure);
+  scratch_.resize(measure.bytes());
+  Bump bump = Bump::over(scratch_.at(0), scratch_.capacity());
+  layout(bump);
 }
 
-Calibrator::~Calibrator() {
-  cudaFree(d_blas_ws_);
-  cudaFree(d_dn_raw_);
-  cudaFree(d_wscale_nk_);
-  cudaFree(d_rnorm_);
-  cudaFree(d_hweight_);
-  cudaFree(d_wrms_);
-  cudaFree(d_dn_f32_);
-  cudaFree(d_up_f32_);
-  cudaFree(d_small_);
-  cudaFree(d_b_);
-  cudaFree(d_z_);
-  cudaFree(d_q_);
-  cudaFree(d_y_);
-  cudaFree(d_r_);
+void Calibrator::orthonormalize(const float* m_in, int rows, float* q_out, SvdScratch& s, cudaStream_t stream) {
+  const int q = s.q;
+  sgemm_rm(true, false, q, q, rows, 1.f, m_in, q, m_in, q, 0.f, s.d_gram, q, false, d_blas_ws_, blas_ws_bytes_, stream);
+  CUDA_CHECK(cudaMemcpyAsync(s.h_gram.data(), s.d_gram, std::size_t(q) * q * sizeof(float), cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: offline calibration D2H of qxq Gram matrix for host Jacobi eigensolve
+  for (int i = 0; i < q; ++i)
+    for (int j = 0; j < q; ++j) s.a_f64[i * q + j] = 0.5 * (double(s.h_gram[i * q + j]) + double(s.h_gram[j * q + i]));
+  jacobi_sym_f64(s.a_f64, s.v_f64, s.evals, q);
+  double max_ev = 0.0;
+  for (double ev : s.evals) max_ev = std::max(max_ev, ev);
+  const double cutoff = std::max(max_ev * 1e-12, 1e-30);
+  for (int i = 0; i < q; ++i) {
+    for (int j = 0; j < q; ++j) {
+      const double inv = s.evals[j] > cutoff ? (1.0 / std::sqrt(s.evals[j])) : 0.0;
+      s.h_t[i * q + j] = static_cast<float>(s.v_f64[i * q + j] * inv);
+    }
+  }
+  CUDA_CHECK(cudaMemcpyAsync(s.d_gram, s.h_t.data(), std::size_t(q) * q * sizeof(float), cudaMemcpyHostToDevice, stream));
+  sgemm_rm(false, false, rows, q, q, 1.f, m_in, q, s.d_gram, q, 0.f, q_out, q, false, d_blas_ws_, blas_ws_bytes_, stream);
+}
+
+void Calibrator::run_randomized_svd(float* w_fp32, __nv_bfloat16* up_dev, int layer_idx, int niter,
+                                    std::uint64_t seed_salt, SvdScratch& s, cudaStream_t stream) {
+  const int n = s.n, k = s.k, rank = s.rank, q = s.q;
+  if (s.use_hessian) {
+    scale_cols_kernel<<<blocks_for(std::size_t(n) * k, 256), 256, 0, stream>>>(w_fp32, d_hweight_, n, k, false);
+  }
+  const std::size_t count = std::size_t(k) * q;
+  fill_gaussian_kernel<<<blocks_for((count + 1) / 2, 256), 256, 0, stream>>>(
+      d_r_, count, 0x9e3779b97f4a7c15ull * std::uint64_t(layer_idx + 1) + seed_salt);
+  CUDA_CHECK(cudaGetLastError());
+
+  sgemm_rm(false, false, n, q, k, 1.f, w_fp32, k, d_r_, q, 0.f, d_y_, q, true, d_blas_ws_, blas_ws_bytes_, stream);
+  orthonormalize(d_y_, n, d_q_, s, stream);
+  for (int it = 0; it < niter; ++it) {
+    sgemm_rm(true, false, k, q, n, 1.f, w_fp32, k, d_q_, q, 0.f, d_z_, q, true, d_blas_ws_, blas_ws_bytes_, stream);
+    orthonormalize(d_z_, k, d_r_, s, stream);
+    sgemm_rm(false, false, n, q, k, 1.f, w_fp32, k, d_r_, q, 0.f, d_y_, q, true, d_blas_ws_, blas_ws_bytes_, stream);
+    orthonormalize(d_y_, n, d_q_, s, stream);
+  }
+  orthonormalize(d_q_, n, d_y_, s, stream);
+  std::swap(d_q_, d_y_);
+
+  sgemm_rm(true, false, q, k, n, 1.f, d_q_, q, w_fp32, k, 0.f, d_b_, k, false, d_blas_ws_, blas_ws_bytes_, stream);
+  sgemm_rm(false, true, q, q, k, 1.f, d_b_, k, d_b_, k, 0.f, s.d_gram, q, false, d_blas_ws_, blas_ws_bytes_, stream);
+  CUDA_CHECK(cudaMemcpyAsync(s.h_gram.data(), s.d_gram, std::size_t(q) * q * sizeof(float), cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: offline calibration D2H of qxq B*B^T Gram matrix for host Jacobi SVD
+
+  for (int i = 0; i < q; ++i)
+    for (int j = 0; j < q; ++j) s.a_f64[i * q + j] = 0.5 * (double(s.h_gram[i * q + j]) + double(s.h_gram[j * q + i]));
+  jacobi_sym_f64(s.a_f64, s.v_f64, s.evals, q);
+
+  std::vector<int> order(q);
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [&](int i, int j) { return s.evals[i] > s.evals[j]; });
+
+  std::vector<float> h_u_sc(std::size_t(q) * rank), h_v_sc(std::size_t(rank) * q);
+  for (int r = 0; r < rank; ++r) {
+    const int idx = order[r];
+    const double sv = std::sqrt(std::max(s.evals[idx], 0.0));
+    const double sq = std::sqrt(sv);
+    const double inv_sq = sv > 1e-12 ? (1.0 / sq) : 0.0;
+    for (int j = 0; j < q; ++j) {
+      h_u_sc[j * rank + r] = static_cast<float>(s.v_f64[j * q + idx] * sq);
+      h_v_sc[r * q + j] = static_cast<float>(s.v_f64[j * q + idx] * inv_sq);
+    }
+  }
+  CUDA_CHECK(cudaMemcpyAsync(s.d_u_sc, h_u_sc.data(), h_u_sc.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(s.d_v_sc, h_v_sc.data(), h_v_sc.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+
+  sgemm_rm(false, false, n, rank, q, 1.f, d_q_, q, s.d_u_sc, rank, 0.f, d_up_f32_, rank, false, d_blas_ws_,
+           blas_ws_bytes_, stream);
+  sgemm_rm(false, false, rank, k, q, 1.f, s.d_v_sc, q, d_b_, k, 0.f, d_dn_f32_, k, false, d_blas_ws_, blas_ws_bytes_,
+           stream);
+
+  if (s.use_hessian) {
+    scale_cols_kernel<<<blocks_for(std::size_t(n) * k, 256), 256, 0, stream>>>(w_fp32, d_hweight_, n, k, true);
+    scale_cols_kernel<<<blocks_for(std::size_t(rank) * k, 256), 256, 0, stream>>>(d_dn_f32_, d_hweight_, rank, k, true);
+    factor_norms_kernel<<<rank, 256, 0, stream>>>(d_up_f32_, d_dn_f32_, d_rnorm_, n, k, rank);
+    apply_balance_up_kernel<<<blocks_for(std::size_t(n) * rank, 256), 256, 0, stream>>>(d_up_f32_, d_rnorm_, n, rank);
+    apply_balance_dn_kernel<<<blocks_for(std::size_t(rank) * k, 256), 256, 0, stream>>>(d_dn_f32_, d_rnorm_, rank, k);
+  }
+
+  f32_to_bf16_roundtrip_kernel<<<blocks_for(std::size_t(n) * rank, 256), 256, 0, stream>>>(
+      d_up_f32_, up_dev, d_up_f32_, std::size_t(n) * rank);
+  f32_to_bf16_roundtrip_kernel<<<blocks_for(std::size_t(rank) * k, 256), 256, 0, stream>>>(
+      d_dn_f32_, d_dn_raw_, d_dn_f32_, std::size_t(rank) * k);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 Calibrator::RawDeviceOut Calibrator::calibrate_layer(float* w_fp32, const __nv_bfloat16* x_rms_bf16, int n, int k,
                                                      int layer_idx, const Weight& heap_out, cudaStream_t stream) {
-  const HsvdConfig cfg = hsvd_config();
+  const HsvdConfig& cfg = hsvd_config();
   const int rank = heap_out.rank > 0 ? heap_out.rank : rank_;
   if (rank > rank_) throw std::runtime_error("calibrate_int4: layer rank exceeds calibrator max rank");
   const int q = std::min(rank + 16, std::min(n, k));
-  float* d_gram = d_small_;
-  float* d_u_sc = d_gram + q * q;
-  float* d_v_sc = d_u_sc + q * rank;
 
   auto* smooth_dev = const_cast<__nv_bfloat16*>(heap_out.smooth_scale);
-  col_rms_kernel<<<(k + 255) / 256, 256, 0, stream>>>(w_fp32, d_wrms_, n, k);
-  build_smooth_kernel<<<(k + 255) / 256, 256, 0, stream>>>(x_rms_bf16, d_wrms_, smooth_dev, k);
-  {
-    const std::size_t total = std::size_t(n) * k;
-    apply_smooth_weight_kernel<<<static_cast<unsigned int>((total + 255) / 256), 256, 0, stream>>>(w_fp32, smooth_dev, n,
-                                                                                                   k);
-  }
+  col_rms_kernel<<<blocks_for(k, 256), 256, 0, stream>>>(w_fp32, d_wrms_, n, k);
+  build_smooth_kernel<<<blocks_for(k, 256), 256, 0, stream>>>(x_rms_bf16, d_wrms_, smooth_dev, k);
+  apply_smooth_weight_kernel<<<blocks_for(std::size_t(n) * k, 256), 256, 0, stream>>>(w_fp32, smooth_dev, n, k);
   const bool use_hessian = cfg.gamma > 0.f;
-  if (use_hessian) {
-    build_hessian_weight_kernel<<<(k + 255) / 256, 256, 0, stream>>>(x_rms_bf16, smooth_dev, d_hweight_, k, cfg.gamma);
-  }
+  if (use_hessian)
+    build_hessian_weight_kernel<<<blocks_for(k, 256), 256, 0, stream>>>(x_rms_bf16, smooth_dev, d_hweight_, k, cfg.gamma);
   CUDA_CHECK(cudaGetLastError());
 
-  std::vector<float> h_gram(std::size_t(q) * q);
-  std::vector<double> a_f64(std::size_t(q) * q), v_f64, evals;
-  std::vector<float> h_t(std::size_t(q) * q);
-
-  auto orthonormalize = [&](const float* m_in, int rows, float* q_out) {
-    sgemm_rm(true, false, q, q, rows, 1.f, m_in, q, m_in, q, 0.f, d_gram, q, false, d_blas_ws_, blas_ws_bytes_, stream);
-    CUDA_CHECK(cudaMemcpyAsync(h_gram.data(), d_gram, std::size_t(q) * q * sizeof(float), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    for (int i = 0; i < q; ++i)
-      for (int j = 0; j < q; ++j) a_f64[i * q + j] = 0.5 * (double(h_gram[i * q + j]) + double(h_gram[j * q + i]));
-    jacobi_sym_f64(a_f64, v_f64, evals, q);
-    double max_ev = 0.0;
-    for (double ev : evals) max_ev = std::max(max_ev, ev);
-    const double cutoff = std::max(max_ev * 1e-12, 1e-30);
-    for (int i = 0; i < q; ++i) {
-      for (int j = 0; j < q; ++j) {
-        const double inv = evals[j] > cutoff ? (1.0 / std::sqrt(evals[j])) : 0.0;
-        h_t[i * q + j] = static_cast<float>(v_f64[i * q + j] * inv);
-      }
-    }
-    CUDA_CHECK(cudaMemcpyAsync(d_gram, h_t.data(), std::size_t(q) * q * sizeof(float), cudaMemcpyHostToDevice, stream));
-    sgemm_rm(false, false, rows, q, q, 1.f, m_in, q, d_gram, q, 0.f, q_out, q, false, d_blas_ws_, blas_ws_bytes_, stream);
-  };
-
+  SvdScratch s{.n = n,
+               .k = k,
+               .rank = rank,
+               .q = q,
+               .use_hessian = use_hessian,
+               .d_gram = d_small_,
+               .d_u_sc = d_small_ + q * q,
+               .d_v_sc = d_small_ + q * q + q * rank,
+               .h_gram = std::vector<float>(std::size_t(q) * q),
+               .h_t = std::vector<float>(std::size_t(q) * q),
+               .a_f64 = std::vector<double>(std::size_t(q) * q)};
   auto* up_dev = const_cast<__nv_bfloat16*>(heap_out.lora_up);
 
-  auto run_svd = [&](int niter, std::uint64_t seed_salt) {
-    if (use_hessian) {
-      const std::size_t total = std::size_t(n) * k;
-      scale_cols_kernel<<<static_cast<unsigned int>((total + 255) / 256), 256, 0, stream>>>(
-          w_fp32, d_hweight_, n, k, false);
-    }
-    {
-      const std::size_t count = std::size_t(k) * q;
-      const std::size_t pairs = (count + 1) / 2;
-      fill_gaussian_kernel<<<static_cast<unsigned int>((pairs + 255) / 256), 256, 0, stream>>>(
-          d_r_, count, 0x9e3779b97f4a7c15ull * std::uint64_t(layer_idx + 1) + seed_salt);
-      CUDA_CHECK(cudaGetLastError());
-    }
-    sgemm_rm(false, false, n, q, k, 1.f, w_fp32, k, d_r_, q, 0.f, d_y_, q, true, d_blas_ws_, blas_ws_bytes_, stream);
-    orthonormalize(d_y_, n, d_q_);
-    for (int it = 0; it < niter; ++it) {
-      sgemm_rm(true, false, k, q, n, 1.f, w_fp32, k, d_q_, q, 0.f, d_z_, q, true, d_blas_ws_, blas_ws_bytes_, stream);
-      orthonormalize(d_z_, k, d_r_);
-      sgemm_rm(false, false, n, q, k, 1.f, w_fp32, k, d_r_, q, 0.f, d_y_, q, true, d_blas_ws_, blas_ws_bytes_, stream);
-      orthonormalize(d_y_, n, d_q_);
-    }
-    orthonormalize(d_q_, n, d_y_);
-    std::swap(d_q_, d_y_);
-
-    sgemm_rm(true, false, q, k, n, 1.f, d_q_, q, w_fp32, k, 0.f, d_b_, k, false, d_blas_ws_, blas_ws_bytes_, stream);
-    sgemm_rm(false, true, q, q, k, 1.f, d_b_, k, d_b_, k, 0.f, d_gram, q, false, d_blas_ws_, blas_ws_bytes_, stream);
-    CUDA_CHECK(cudaMemcpyAsync(h_gram.data(), d_gram, std::size_t(q) * q * sizeof(float), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-
-    for (int i = 0; i < q; ++i)
-      for (int j = 0; j < q; ++j) a_f64[i * q + j] = 0.5 * (double(h_gram[i * q + j]) + double(h_gram[j * q + i]));
-    jacobi_sym_f64(a_f64, v_f64, evals, q);
-
-    std::vector<int> order(q);
-    std::iota(order.begin(), order.end(), 0);
-    std::sort(order.begin(), order.end(), [&](int i, int j) { return evals[i] > evals[j]; });
-
-    std::vector<float> h_u_sc(std::size_t(q) * rank), h_v_sc(std::size_t(rank) * q);
-    for (int r = 0; r < rank; ++r) {
-      const int idx = order[r];
-      const double sv = std::sqrt(std::max(evals[idx], 0.0));
-      const double sq = std::sqrt(sv);
-      const double inv_sq = sv > 1e-12 ? (1.0 / sq) : 0.0;
-      for (int j = 0; j < q; ++j) {
-        h_u_sc[j * rank + r] = static_cast<float>(v_f64[j * q + idx] * sq);
-        h_v_sc[r * q + j] = static_cast<float>(v_f64[j * q + idx] * inv_sq);
-      }
-    }
-    CUDA_CHECK(cudaMemcpyAsync(d_u_sc, h_u_sc.data(), h_u_sc.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_v_sc, h_v_sc.data(), h_v_sc.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
-
-    sgemm_rm(false, false, n, rank, q, 1.f, d_q_, q, d_u_sc, rank, 0.f, d_up_f32_, rank, false, d_blas_ws_,
-             blas_ws_bytes_, stream);
-    sgemm_rm(false, false, rank, k, q, 1.f, d_v_sc, q, d_b_, k, 0.f, d_dn_f32_, k, false, d_blas_ws_, blas_ws_bytes_,
-             stream);
-
-    if (use_hessian) {
-      const std::size_t total = std::size_t(n) * k;
-      scale_cols_kernel<<<static_cast<unsigned int>((total + 255) / 256), 256, 0, stream>>>(
-          w_fp32, d_hweight_, n, k, true);
-      const std::size_t dn_tot = std::size_t(rank) * k;
-      scale_cols_kernel<<<static_cast<unsigned int>((dn_tot + 255) / 256), 256, 0, stream>>>(
-          d_dn_f32_, d_hweight_, rank, k, true);
-      factor_norms_kernel<<<rank, 256, 0, stream>>>(d_up_f32_, d_dn_f32_, d_rnorm_, n, k, rank);
-      const std::size_t up_tot = std::size_t(n) * rank;
-      apply_balance_up_kernel<<<static_cast<unsigned int>((up_tot + 255) / 256), 256, 0, stream>>>(
-          d_up_f32_, d_rnorm_, n, rank);
-      apply_balance_dn_kernel<<<static_cast<unsigned int>((dn_tot + 255) / 256), 256, 0, stream>>>(
-          d_dn_f32_, d_rnorm_, rank, k);
-    }
-
-    const std::size_t c_up = std::size_t(n) * rank;
-    f32_to_bf16_roundtrip_kernel<<<static_cast<unsigned int>((c_up + 255) / 256), 256, 0, stream>>>(
-        d_up_f32_, up_dev, d_up_f32_, c_up);
-    const std::size_t c_dn = std::size_t(rank) * k;
-    f32_to_bf16_roundtrip_kernel<<<static_cast<unsigned int>((c_dn + 255) / 256), 256, 0, stream>>>(
-        d_dn_f32_, d_dn_raw_, d_dn_f32_, c_dn);
-    CUDA_CHECK(cudaGetLastError());
-  };
-
-  run_svd(4, 0);
+  run_randomized_svd(w_fp32, up_dev, layer_idx, 4, 0, s, stream);
   sgemm_rm(false, false, n, k, rank, -1.f, d_up_f32_, rank, d_dn_f32_, k, 1.f, w_fp32, k, false, d_blas_ws_,
            blas_ws_bytes_, stream);
 
@@ -683,12 +606,11 @@ Calibrator::RawDeviceOut Calibrator::calibrate_layer(float* w_fp32, const __nv_b
   if (cfg.iters <= 0) {
     quantize_residual_weight(w_fp32, n, k, cfg.clip_w, qw_dev, d_wscale_nk_, stream, cfg.grp);
   } else {
-
     for (int t = 0; t < cfg.iters; ++t) {
       quantize_residual_weight_err(w_fp32, n, k, cfg.clip_w, qw_dev, d_wscale_nk_, stream, cfg.grp);
       sgemm_rm(false, false, n, k, rank, 1.f, d_up_f32_, rank, d_dn_f32_, k, 1.f, w_fp32, k, false, d_blas_ws_,
                blas_ws_bytes_, stream);
-      run_svd(3, std::uint64_t(t + 1) * 0x517cc1b727220a95ull);
+      run_randomized_svd(w_fp32, up_dev, layer_idx, 3, std::uint64_t(t + 1) * 0x517cc1b727220a95ull, s, stream);
       if (t + 1 < cfg.iters) {
         add_dequant_residual_weight(w_fp32, n, k, qw_dev, d_wscale_nk_, stream, cfg.grp);
         sgemm_rm(false, false, n, k, rank, -1.f, d_up_f32_, rank, d_dn_f32_, k, 1.f, w_fp32, k, false, d_blas_ws_,
@@ -698,7 +620,6 @@ Calibrator::RawDeviceOut Calibrator::calibrate_layer(float* w_fp32, const __nv_b
   }
 
   prepare_weight(d_wscale_nk_, d_dn_raw_, smooth_dev, heap_out, stream);
-
   return RawDeviceOut{.q_weight = qw_dev,
                       .w_scale_nk = d_wscale_nk_,
                       .lora_up = up_dev,
@@ -812,7 +733,6 @@ void W4A4StreamWriter::init_stream(const std::vector<RawTensorSpec>& prefix_tens
 }
 
 W4A4StreamWriter::~W4A4StreamWriter() {
-  if (host_stage_) cudaFreeHost(host_stage_);
   if (fp_) std::fclose(fp_);
   if (!finished_ && !tmp_path_.empty()) {
     std::error_code ec;
@@ -829,19 +749,19 @@ void W4A4StreamWriter::write_host(const void* host_ptr, std::size_t bytes) {
 
 void W4A4StreamWriter::write_dev(const void* dev_ptr, std::size_t bytes, cudaStream_t stream) {
   if (bytes == 0) return;
-  if (!host_stage_) {
+  if (!host_stage_ || bytes > host_stage_->size()) {
     const std::size_t alloc_bytes = std::max(host_stage_bytes_, bytes);
-    CUDA_CHECK(cudaMallocHost(&host_stage_, alloc_bytes));
-    host_stage_bytes_ = alloc_bytes;
-  } else if (bytes > host_stage_bytes_) {
-    CUDA_CHECK(cudaFreeHost(host_stage_));
-    host_stage_ = nullptr;
-    CUDA_CHECK(cudaMallocHost(&host_stage_, bytes));
-    host_stage_bytes_ = bytes;
+    const std::size_t avail = os::host_mem_available_bytes();
+    if (avail > 0 && alloc_bytes > avail / 2)
+      throw std::runtime_error("w4a4 writer: staging buffer (" + std::to_string(alloc_bytes) +
+                               " B) exceeds safe host memory budget (" + std::to_string(avail) + " B available)");
+    host_stage_.reset();
+    host_stage_ = std::make_unique<Pinned>(alloc_bytes);
+    host_stage_bytes_ = host_stage_->size();
   }
-  CUDA_CHECK(cudaMemcpyAsync(host_stage_, dev_ptr, bytes, cudaMemcpyDeviceToHost, stream));
-  CUDA_CHECK(cudaStreamSynchronize(stream));
-  if (std::fwrite(host_stage_, 1, bytes, fp_) != bytes)
+  CUDA_CHECK(cudaMemcpyAsync(host_stage_->data(), dev_ptr, bytes, cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: offline calibration D2H staging before disk fwrite
+  if (std::fwrite(host_stage_->data(), 1, bytes, fp_) != bytes)
     throw std::runtime_error("w4a4 writer: device write failed on " + tmp_path_.string());
   bytes_written_ += bytes;
 }
