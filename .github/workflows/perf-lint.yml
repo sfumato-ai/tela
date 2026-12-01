@@ -4,20 +4,21 @@ on:
   pull_request:
     paths:
       - "native/src/**"
+      - "native/apps/**"
       - "scripts/perf_lint.py"
-      - "scripts/perf_lint_baseline.json"
       - ".github/workflows/perf-lint.yml"
   push:
     branches: [main]
     paths:
       - "native/src/**"
+      - "native/apps/**"
       - "scripts/perf_lint.py"
-      - "scripts/perf_lint_baseline.json"
+      - ".github/workflows/perf-lint.yml"
 
 jobs:
   perf-lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Run static perf-lint (strict)
+      - name: Run static perf-lint
         run: python3 scripts/perf_lint.py --strict

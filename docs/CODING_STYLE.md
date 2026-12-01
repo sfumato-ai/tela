@@ -50,7 +50,7 @@ void residency::ensure_vram(std::size_t need_bytes, cudaStream_t stream);
              "cublasLtMatmul");
   ```
 - **Check every CUDA call and kernel launch.** Wrap CUDA runtime APIs in `CUDA_CHECK(...)` and cuBLASLt calls in `check_blas(...)`. After `<<<...>>>` launches, call `CUDA_CHECK(cudaGetLastError())` — it is asynchronous (zero GPU sync) and catches invalid grid/SMEM configs immediately. Never swallow `cudaGetLastError()`.
-- **Explicit `// perf-lint-ok:` guards.** `perf_lint` enforces the sync/alloc ban strictly on `native/src/` (`native/tests/` and `tools/` are exempt). Any unavoidable cold-path sync/alloc (VMM teardown, init, offline calibration) must state why on the same line:
+- **Explicit `// perf-lint-ok:` guards.** `perf_lint` enforces every rule strictly across `native/src/` and `native/apps/` with zero file-level exemptions (`native/tests/` and `tools/` are not scanned). Any unavoidable cold-path sync/alloc (VMM teardown, init, offline calibration) must either be refactored to RAII `Arena`/`Bump` or state why inline:
   ```cpp
   // BAD (core/heap.cu: unchecked sync, invisible to audit)
   cudaDeviceSynchronize();

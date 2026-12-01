@@ -8,23 +8,20 @@ Before editing `native/src/` or `native/apps/`, follow both core engineering gui
 
 ## Performance Engineering & Verification Tools
 
-Every PR touching `native/src/` must verify runtime telemetry and pass static perf-lint.
+Every PR touching `native/src/` or `native/apps/` must verify runtime telemetry and pass static perf-lint.
 
 ### 1. Static Perf-Lint (`scripts/perf_lint.py`)
 
 ```bash
-# Inspect all known performance debt (exits 0)
+# CI gate (default & --strict) — fails (exit 1) on ANY unannotated violation (zero exemptions)
+python3 scripts/perf_lint.py
+
+# Full breakdown by rule and file (exits 0)
 python3 scripts/perf_lint.py --report
-
-# Strict CI gate — fails (exit 1) on any NEW un-annotated violation
-python3 scripts/perf_lint.py --strict
-
-# Update baseline after fixing existing debt
-python3 scripts/perf_lint.py --update-baseline
 ```
 
-**Red flags (blocked by `--strict` unless justified with `// perf-lint: allow (<reason>)` or `// perf-lint-ok: <reason>`):**
-- `cudaDeviceSynchronize()` anywhere in `native/src/`.
+**Red flags (blocked unless refactored or justified inline with `// perf-lint-ok: <reason>`):**
+- `cudaDeviceSynchronize()` anywhere in `native/src/` or `native/apps/`.
 - Hot-loop `cudaStreamSynchronize()`, `cudaMalloc()`, or `cudaFree()` in `models/`, `kernels/`, `lora/`, or `plan/`.
 - Uncached `cublasLtMatmulAlgoGetHeuristic()` outside `kernels/linear/blas.cpp`.
 - Uncached `std::getenv()` inside hot kernel/model paths.

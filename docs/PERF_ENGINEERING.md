@@ -48,23 +48,20 @@ When `<nvtx3/nvToolsExt.h>` is present at build time (standard CUDA Toolkit, hea
 
 ## 2. Static Perf-Lint (`scripts/perf_lint.py`)
 
-Stdlib-only Python static analyzer scanning `native/src/` in < 0.2 s.
+Stdlib-only Python static analyzer scanning `native/src/` and `native/apps/` in < 0.2 s with **zero file-level exemptions**.
 
 ```bash
-# List all current known performance debt with file:line (exits 0)
+# CI gate (default & --strict): fail (exit 1) on ANY unannotated violation
+python3 scripts/perf_lint.py
+
+# Full breakdown by rule and file (exits 0)
 python3 scripts/perf_lint.py --report
-
-# CI gate: fail (exit 1) on any NEW un-baselined, un-annotated violation
-python3 scripts/perf_lint.py --strict
-
-# Refresh baseline after fixing debt (shrinks scripts/perf_lint_baseline.json)
-python3 scripts/perf_lint.py --update-baseline
 ```
 
 ### Rules Checked
 
-- `device-sync`: `cudaDeviceSynchronize()` anywhere in `native/src/`.
-- `hot-path-sync-alloc`: `cudaStreamSynchronize()`, `cudaMalloc()`, or `cudaFree()` in runtime hot-path files (`models/`, `kernels/`, `lora/`, `plan/`).
+- `device-sync`: `cudaDeviceSynchronize()` anywhere in `native/src/` or `native/apps/`.
+- `hot-path-sync-alloc`: `cudaStreamSynchronize()`, `cudaMalloc()`, or `cudaFree()` in runtime hot-path directories (`models/`, `kernels/`, `lora/`, `plan/`).
 - `uncached-lt-heuristic`: `cublasLtMatmulAlgoGetHeuristic()` outside `blas.cpp`.
 - `hot-getenv`: uncached `std::getenv()` in kernel/model hot paths.
 - `unbounded-pin`: `Pinned` / `cudaHostRegister` without a nearby `host_mem_available_bytes()` check.
@@ -74,14 +71,13 @@ python3 scripts/perf_lint.py --update-baseline
 
 ### Annotating Justified Exceptions
 
-If a flagged line is genuinely required (for example, a one-time init sync), place a reason on the same line or the line directly above it:
+Every real cold-path sync or allocation must either be refactored to RAII `Arena`/`Bump` or explicitly justified inline on the same line (or the line directly above it):
 
 ```cpp
-CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint: allow (final host download before return)
-// or: // perf-lint-ok: final host download before return
+CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: final host download before return
 ```
 
-GitHub Actions runs `python3 scripts/perf_lint.py --strict` automatically on every PR touching `native/src/` via `.github/workflows/perf-lint.yml`.
+GitHub Actions runs `python3 scripts/perf_lint.py --strict` automatically on every PR touching `native/src/` or `native/apps/` via `.github/workflows/perf-lint.yml`.
 
 ---
 
