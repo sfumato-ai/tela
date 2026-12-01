@@ -1,61 +1,133 @@
-// Reference-row K/V cache: pinned host store (h3::Pinned), single-slot device staging buffer, copy stream and events.
+// Reference-row K/V cache, Spark reblock permutation cache, and GPU step-cache / PDD blend kernels.
 #include "plan/cache.h"
 
 #include "core/check.h"
 #include "core/config.h"
+#include "core/log.h"
 #include "core/math.h"
+#include "core/os.h"
 
+#include <algorithm>
+#include <cmath>
+#include <format>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace h3::plan {
-
 namespace {
+
+constexpr double k_max_host_pin_fraction = 0.35;
+
 std::size_t raw_kv_bytes(int reusable_rows, int heads) {
   return 2 * std::size_t(reusable_rows) * std::size_t(heads) * model::head_dim * sizeof(__nv_bfloat16);
 }
+
+std::size_t host_pin_budget(std::size_t current_owned) {
+  const std::size_t avail = os::host_mem_available_bytes();
+  return avail > 0 ? std::size_t(double(avail + current_owned) * k_max_host_pin_fraction)
+                   : std::numeric_limits<std::size_t>::max();
+}
+
+void destroy_events(std::initializer_list<cudaEvent_t> events) {
+  for (cudaEvent_t e : events)
+    if (e) cudaEventDestroy(e);
+}
+
+__global__ void rel_l1_accum_kernel(const float* curr, const float* prev, std::size_t count, double* out_pair) {
+  __shared__ double s_diff[256], s_ref[256];
+  double d = 0.0, r = 0.0;
+  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += std::size_t(gridDim.x) * blockDim.x) {
+    const double p = double(prev[i]);
+    d += fabs(double(curr[i]) - p);
+    r += fabs(p);
+  }
+  s_diff[threadIdx.x] = d;
+  s_ref[threadIdx.x] = r;
+  __syncthreads();
+  for (int w = 128; w > 0; w >>= 1) {
+    if (threadIdx.x < w) s_diff[threadIdx.x] += s_diff[threadIdx.x + w], s_ref[threadIdx.x] += s_ref[threadIdx.x + w];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) atomicAdd(out_pair, s_diff[0]), atomicAdd(out_pair + 1, s_ref[0]);
+}
+
+__global__ void forecast_x0_kernel(const float* prev, const float* prev2, float* out, std::size_t count, double w1, double w2) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < count) out[i] = float(w1 * double(prev[i]) + w2 * double(prev2[i]));
+}
+
+struct PddWeights {
+  float w[64];
+  int count;
+};
+
+template <class T>
+__global__ void blend_pdd_kernel(const T* bank, std::size_t stride, int start, PddWeights pw, T* out) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= stride) return;
+  float acc = 0.f;
+  for (int k = 0; k < pw.count; ++k) {
+    const T v = bank[std::size_t(start + k) * stride + i];
+    acc += pw.w[k] * (std::is_same_v<T, __nv_bfloat16> ? __bfloat162float(v) : float(v));
+  }
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) out[i] = __float2bfloat16_rn(acc);
+  else out[i] = acc;
+}
+
 }  // namespace
+
+void rel_l1_accum_gpu(const float* curr, const float* prev, std::size_t count, double* out_pair, cudaStream_t stream) {
+  CUDA_CHECK(cudaMemsetAsync(out_pair, 0, 2 * sizeof(double), stream));
+  if (count == 0) return;
+  rel_l1_accum_kernel<<<std::min<unsigned>(256u, blocks_for(count, 256)), 256, 0, stream>>>(curr, prev, count, out_pair);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void forecast_x0_gpu(const float* prev, const float* prev2, float* out, std::size_t count, float alpha, cudaStream_t stream) {
+  if (count == 0) return;
+  forecast_x0_kernel<<<blocks_for(count, 256), 256, 0, stream>>>(prev, prev2, out, count, 1.0 + double(alpha), -double(alpha));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void blend_pdd_head_gpu(const __nv_bfloat16* head_bank, const float* bias_bank, std::size_t one_w, std::size_t one_b,
+                        int start, int count, const float* host_weights, __nv_bfloat16* out_w, float* out_b,
+                        cudaStream_t stream) {
+  if (count <= 0 || count > 64) throw std::runtime_error("blend_pdd_head_gpu: span count out of range [1, 64]");
+  PddWeights pw{};
+  pw.count = count;
+  for (int k = 0; k < count; ++k) pw.w[k] = host_weights[k];
+  blend_pdd_kernel<<<blocks_for(one_w, 256), 256, 0, stream>>>(head_bank, one_w, start, pw, out_w);
+  CUDA_CHECK(cudaGetLastError());
+  blend_pdd_kernel<<<blocks_for(one_b, 256), 256, 0, stream>>>(bias_bank, one_b, start, pw, out_b);
+  CUDA_CHECK(cudaGetLastError());
+}
 
 ReuseCache::ReuseCache() {
   try {
     CUDA_CHECK(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking));
-    CUDA_CHECK(cudaEventCreateWithFlags(&ready_, cudaEventDisableTiming));
-    CUDA_CHECK(cudaEventCreateWithFlags(&done_, cudaEventDisableTiming));
-    CUDA_CHECK(cudaEventCreateWithFlags(&step_sync_, cudaEventDisableTiming));
-    CUDA_CHECK(cudaEventCreateWithFlags(&h_ready_, cudaEventDisableTiming));
-    CUDA_CHECK(cudaEventCreateWithFlags(&h_done_, cudaEventDisableTiming));
+    for (cudaEvent_t* e : {&ready_, &done_, &step_sync_, &h_ready_, &h_done_})
+      CUDA_CHECK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
   } catch (...) {
-    if (ready_) cudaEventDestroy(ready_);
-    if (done_) cudaEventDestroy(done_);
-    if (step_sync_) cudaEventDestroy(step_sync_);
-    if (h_ready_) cudaEventDestroy(h_ready_);
-    if (h_done_) cudaEventDestroy(h_done_);
+    destroy_events({ready_, done_, step_sync_, h_ready_, h_done_});
     if (copy_) cudaStreamDestroy(copy_);
     throw;
   }
 }
 
 ReuseCache::~ReuseCache() {
-  if (copy_) cudaStreamSynchronize(copy_);
-  if (ready_) cudaEventDestroy(ready_);
-  if (done_) cudaEventDestroy(done_);
-  if (step_sync_) cudaEventDestroy(step_sync_);
-  if (h_ready_) cudaEventDestroy(h_ready_);
-  if (h_done_) cudaEventDestroy(h_done_);
+  if (copy_) cudaStreamSynchronize(copy_);  // perf-lint-ok: teardown
+  destroy_events({ready_, done_, step_sync_, h_ready_, h_done_});
   if (copy_) cudaStreamDestroy(copy_);
 }
 
 std::size_t ReuseCache::slot_bytes(int reusable_rows, int heads) {
-  if (reusable_rows <= 0 || heads <= 0) return 0;
-  return round_up(raw_kv_bytes(reusable_rows, heads), 256);
+  return (reusable_rows > 0 && heads > 0) ? round_up(raw_kv_bytes(reusable_rows, heads), 256) : 0;
 }
 
-// One device staging slot suffices for full overlap: fill_reuse_qkv consumes the slot before attention starts,
-// releasing it so H2D(block + 1) hides behind the rest of the block's compute while halving VRAM vs a 2-slot ring.
-
 std::size_t ReuseCache::boundary_bytes(int reusable_rows) {
-  if (reusable_rows <= 0) return 0;
-  return round_up(std::size_t(reusable_rows) * model::hidden * sizeof(__nv_bfloat16), 256);
+  return reusable_rows > 0 ? round_up(std::size_t(reusable_rows) * model::hidden * sizeof(__nv_bfloat16), 256) : 0;
 }
 
 void ReuseCache::prepare(int blocks, int reusable_rows, int heads, void* ring_device, cudaStream_t compute) {
@@ -68,10 +140,27 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, void* ring_de
   copy_bytes_ = raw_kv_bytes(reusable_rows, heads);
   slot_bytes_ = slot_bytes(reusable_rows, heads);
   h_bytes_ = std::size_t(reusable_rows) * model::hidden * sizeof(__nv_bfloat16);
-  const std::size_t need = std::size_t(blocks) * slot_bytes_ + boundary_bytes(reusable_rows);
-  if (!pinned_ || pinned_->size() < need) {
-    CUDA_CHECK(cudaStreamSynchronize(copy_));
-    pinned_ = std::make_unique<Pinned>(need);
+  const std::size_t b_bytes = boundary_bytes(reusable_rows);
+  std::size_t need = std::size_t(blocks) * slot_bytes_ + b_bytes;
+  const std::size_t cap = host_pin_budget(pinned_ ? pinned_->size() : 0);
+  bool capped = false;
+  if (need > cap) {
+    const int fit = (cap > b_bytes && slot_bytes_ > 0) ? std::min(blocks, int((cap - b_bytes) / slot_bytes_)) : 0;
+    log("reuse_cache", std::format("capped blocks={}/{} need_gib={:.2f} cap_gib={:.2f}", fit, blocks,
+                                   double(need) / (1024.0 * 1024.0 * 1024.0), double(cap) / (1024.0 * 1024.0 * 1024.0)));
+    if (fit == 0) {
+      CUDA_CHECK(cudaStreamSynchronize(copy_));  // perf-lint-ok: setup resize
+      pinned_.reset();
+      blocks_ = 0, slot_ = nullptr, copy_bytes_ = slot_bytes_ = h_bytes_ = 0;
+      return;
+    }
+    blocks = fit;
+    need = std::size_t(blocks) * slot_bytes_ + b_bytes;
+    capped = true;
+  }
+  if (!pinned_ || (capped ? pinned_->size() != need : pinned_->size() < need)) {
+    CUDA_CHECK(cudaStreamSynchronize(copy_));  // perf-lint-ok: setup resize
+    pinned_ = std::make_unique<Pinned>(need);  // perf-lint-ok: bounded by host_pin_budget
   }
   blocks_ = blocks;
   slot_ = static_cast<std::byte*>(ring_device);
@@ -114,8 +203,6 @@ void ReuseCache::issue_prefetch(int block) {
 
 void ReuseCache::begin_load_step(cudaStream_t compute) {
   if (blocks_ <= 0) return;
-  // Wait for `compute` to finish any prior use of `slot_`; `copy_` is FIFO, so every anchor-step D2H has
-  // already landed in host memory before prefetch(0) reads host_slot(0).
   CUDA_CHECK(cudaEventRecord(step_sync_, compute));
   CUDA_CHECK(cudaStreamWaitEvent(copy_, step_sync_));
   issue_prefetch(0);
@@ -136,61 +223,56 @@ void ReuseCache::release_load(int block, cudaStream_t compute, bool prefetch_nex
   }
 }
 
-
 ReblockCache::ReblockCache() {
   try {
     CUDA_CHECK(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking));
-    CUDA_CHECK(cudaEventCreateWithFlags(&ready_, cudaEventDisableTiming));
-    CUDA_CHECK(cudaEventCreateWithFlags(&done_, cudaEventDisableTiming));
-    CUDA_CHECK(cudaEventCreateWithFlags(&d2h_done_, cudaEventDisableTiming));
+    for (cudaEvent_t* e : {&ready_, &done_, &d2h_done_})
+      CUDA_CHECK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
   } catch (...) {
-    if (ready_) cudaEventDestroy(ready_);
-    if (done_) cudaEventDestroy(done_);
-    if (d2h_done_) cudaEventDestroy(d2h_done_);
+    destroy_events({ready_, done_, d2h_done_});
     if (copy_) cudaStreamDestroy(copy_);
     throw;
   }
 }
 
 ReblockCache::~ReblockCache() {
-  if (copy_) cudaStreamSynchronize(copy_);
+  if (copy_) cudaStreamSynchronize(copy_);  // perf-lint-ok: teardown
   if (dev_stage_) cudaFree(dev_stage_);
-  if (ready_) cudaEventDestroy(ready_);
-  if (done_) cudaEventDestroy(done_);
-  if (d2h_done_) cudaEventDestroy(d2h_done_);
+  destroy_events({ready_, done_, d2h_done_});
   if (copy_) cudaStreamDestroy(copy_);
 }
 
 void ReblockCache::prepare(int blocks, int sparse, int heads, bool use_stage) {
-  CUDA_CHECK(cudaStreamSynchronize(copy_));
+  auto free_stage = [&] {
+    if (!dev_stage_) return;
+    cudaFree(dev_stage_);
+    dev_stage_ = nullptr, dev_stage_bytes_ = 0;
+  };
+  CUDA_CHECK(cudaStreamSynchronize(copy_));  // perf-lint-ok: setup resize
   perm_bytes_ = std::size_t(heads) * sparse * sizeof(std::int32_t);
   slot_stride_ = round_up(perm_bytes_, 256);
   const std::size_t need = std::size_t(blocks) * slot_stride_;
-  if (need > 0 && (!pinned_ || pinned_->size() < need)) pinned_ = std::make_unique<Pinned>(need);
-  if (!use_stage) {
-    if (dev_stage_) {
-      cudaFree(dev_stage_);
-      dev_stage_ = nullptr;
-      dev_stage_bytes_ = 0;
-    }
-  } else if (perm_bytes_ > dev_stage_bytes_) {
-    if (dev_stage_) {
-      cudaFree(dev_stage_);
-      dev_stage_ = nullptr;
-      dev_stage_bytes_ = 0;
-    }
-    if (cudaMalloc(&dev_stage_, perm_bytes_) == cudaSuccess) {
-      dev_stage_bytes_ = perm_bytes_;
-    } else {
-      cudaGetLastError();  // graceful fallback to direct compute-stream H2D if VRAM is completely tight
-    }
+  const std::size_t cap = host_pin_budget(pinned_ ? pinned_->size() : 0);
+  if (need > cap) {
+    log("reblock_cache", std::format("disabled need_gib={:.2f} cap_gib={:.2f}",
+                                     double(need) / (1024.0 * 1024.0 * 1024.0), double(cap) / (1024.0 * 1024.0 * 1024.0)));
+    pinned_.reset();
+    free_stage();
+    blocks_ = sparse_ = heads_ = 0, cached_step_.clear(), prefetched_block_ = -1, d2h_pending_ = false;
+    return;
   }
-  blocks_ = blocks;
-  sparse_ = sparse;
-  heads_ = heads;
+  if (need > 0 && (!pinned_ || pinned_->size() < need))
+    pinned_ = std::make_unique<Pinned>(need);  // perf-lint-ok: bounded by host_pin_budget
+  if (!use_stage) {
+    free_stage();
+  } else if (perm_bytes_ > dev_stage_bytes_) {
+    free_stage();
+    if (cudaMalloc(&dev_stage_, perm_bytes_) == cudaSuccess) dev_stage_bytes_ = perm_bytes_;  // perf-lint-ok: one-time 5.8 MiB stage
+    else cudaGetLastError();
+  }
+  blocks_ = blocks, sparse_ = sparse, heads_ = heads;
   cached_step_.assign(blocks, -1);
-  prefetched_block_ = -1;
-  d2h_pending_ = false;
+  prefetched_block_ = -1, d2h_pending_ = false;
 }
 
 void ReblockCache::wait_d2h(cudaStream_t compute) {
@@ -216,20 +298,14 @@ void ReblockCache::store_async(int block, int step, const std::int32_t* dev_perm
   CUDA_CHECK(cudaEventRecord(ready_, compute));
   CUDA_CHECK(cudaStreamWaitEvent(copy_, ready_));
   CUDA_CHECK(cudaMemcpyAsync(slot(block), dev_perm, perm_bytes_, cudaMemcpyDeviceToHost, copy_));
-  cached_step_[block] = step;
-  prefetched_block_ = -1;
+  cached_step_[block] = step, prefetched_block_ = -1;
   CUDA_CHECK(cudaEventRecord(d2h_done_, copy_));
   d2h_pending_ = true;
-  // On the last block of an even Spark step, immediately prefetch block 0's permutation into dev_stage_
-  // on copy_ (FIFO after D2H) so even block 0 of the next odd Spark step starts with zero H2D bubble.
-  if (dev_stage_ && block == blocks_ - 1 && blocks_ > 0 && cached_step_[0] == step) {
-    issue_prefetch_unlocked(0);
-  }
+  if (dev_stage_ && block == blocks_ - 1 && blocks_ > 0 && cached_step_[0] == step) issue_prefetch_unlocked(0);
 }
 
 void ReblockCache::load_async(int block, int step, std::int32_t* dev_perm, cudaStream_t compute) {
   if (dev_stage_ && prefetched_block_ == block) {
-    // H2D into dev_stage_ already overlapped behind the previous block's attend+MLP+QKV; fast D2D copy (~6 us).
     CUDA_CHECK(cudaStreamWaitEvent(compute, done_));
     CUDA_CHECK(cudaMemcpyAsync(dev_perm, dev_stage_, perm_bytes_, cudaMemcpyDeviceToDevice, compute));
     prefetched_block_ = -1;
@@ -248,7 +324,7 @@ void ReblockCache::load_async(int block, std::int32_t* dev_perm, cudaStream_t co
 }
 
 void ReblockCache::sync() const {
-  if (copy_) CUDA_CHECK(cudaStreamSynchronize(copy_));
+  if (copy_) CUDA_CHECK(cudaStreamSynchronize(copy_));  // perf-lint-ok: explicit sync API
 }
 
 }  // namespace h3::plan

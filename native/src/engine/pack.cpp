@@ -297,6 +297,13 @@ PackedSequence pack_sequence(const SequenceSlice& s) {
   const bool has_pcrg_keep = s.has_guide && s.pcrg_active && count_kept(s.pcrg_keep) > 0;
   const bool has_pcrg_cache = s.has_guide && s.pcrg_active && count_kept(s.pcrg_cache) > 0;
 
+  const auto guide_tail = [&]() -> std::span<const std::uint8_t> {
+    if (!s.has_guide) return {};
+    if (s.pcrg_active) return has_pcrg_cache ? s.pcrg_cache : std::span<const std::uint8_t>{};
+    return s.guide_keep;
+  }();
+  const bool emit_guide_tail = s.has_guide && (!s.pcrg_active || has_pcrg_cache);
+
   if (has_pcrg_keep) seq.video_sparse(Kind::cond, s.guide_t, s.guide, ref_cursor, s.pcrg_keep, false);
   for (const Sheet& sh : s.sheets) {
     seq.video_sparse(Kind::ref_img, 1, frame_of(sh.h, sh.w), cursor, sh.keep);
@@ -306,13 +313,7 @@ PackedSequence pack_sequence(const SequenceSlice& s) {
     const Frame& audio_ref_frame = s.has_guide ? s.guide : s.target;
     seq.audio(Kind::ref_audio, s.ref_audio_t, ref_cursor, audio_ref_frame.col_at.front(), audio_ref_frame.col_at.back());
   }
-  if (s.has_guide) {
-    if (s.pcrg_active) {
-      if (has_pcrg_cache) seq.video_sparse(Kind::ref_img, s.guide_t, s.guide, ref_cursor, s.pcrg_cache, true);
-    } else {
-      seq.video_sparse(Kind::ref_img, s.guide_t, s.guide, ref_cursor, s.guide_keep);
-    }
-  }
+  if (emit_guide_tail) seq.video_sparse(Kind::ref_img, s.guide_t, s.guide, ref_cursor, guide_tail, s.pcrg_active);
   const double target_cursor =
       ref_cursor + std::max(s.has_ref_audio ? double(s.ref_audio_t) : 0.0, s.has_guide ? time_span(s.guide_t) : 0.0);
   if (s.audio_t > 0) seq.audio(Kind::audio, s.audio_t, target_cursor, s.target.col_at.front(), s.target.col_at.back());
@@ -322,13 +323,7 @@ PackedSequence pack_sequence(const SequenceSlice& s) {
   out.layout = layout::regroup(seq.segments, seq.positions, s.prompt_tags);
   if (has_pcrg_keep) append_filtered(out.cond_video, s.guide_rows, s.pcrg_keep);
   for (std::size_t si = 0; si < s.sheets.size(); ++si) append_filtered(out.cond_video, s.sheet_rows[si], s.sheets[si].keep);
-  if (s.has_guide) {
-    if (s.pcrg_active) {
-      if (has_pcrg_cache) append_filtered(out.cond_video, s.guide_rows, s.pcrg_cache);
-    } else {
-      append_filtered(out.cond_video, s.guide_rows, s.guide_keep);
-    }
-  }
+  if (emit_guide_tail) append_filtered(out.cond_video, s.guide_rows, guide_tail);
   return out;
 }
 
@@ -465,19 +460,11 @@ WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audi
                         int window_frames, int window_overlap, std::size_t effective_vram_budget,
                         int video_h, int video_w) {
   auto single = [&] {
-    WindowPlan plan;
-    plan.window_t = total_video_t;
-    plan.stride_t = total_video_t;
-    plan.overlap_t = 0;
-    Window w;
-    w.video_begin = 0, w.video_len = total_video_t;
-    w.audio_begin = 0, w.audio_len = total_audio_t;
-    w.ref_audio_begin = 0, w.ref_audio_len = total_ref_audio_t;
-    w.time_origin = 0.0;
-    w.video_weights = pyramid_weights(total_video_t, true, true);
-    w.audio_weights = pyramid_weights(total_audio_t, true, true);
-    plan.windows.push_back(std::move(w));
-    return plan;
+    Window w{.video_begin = 0, .video_len = total_video_t, .audio_begin = 0, .audio_len = total_audio_t,
+             .ref_audio_begin = 0, .ref_audio_len = total_ref_audio_t, .time_origin = 0.0,
+             .video_weights = pyramid_weights(total_video_t, true, true),
+             .audio_weights = pyramid_weights(total_audio_t, true, true)};
+    return WindowPlan{.window_t = total_video_t, .stride_t = total_video_t, .overlap_t = 0, .windows = {std::move(w)}};
   };
 
   if (total_video_t < 12 || (total_video_t - 2) % 5 != 0) return single();
@@ -489,12 +476,17 @@ WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audi
     win_t = snap_window_tokens(window_frames);
     if (total_video_t <= win_t) return single();
   } else {
-    // Analytical single-pass DiT VRAM estimate (~400 MiB base + ~132 KiB per latent token per 2x2 spatial patch +
-    // ~2.5 GiB non-block weights/ring/margin; dit_stream streams blocks when weights + arena exceed VRAM).
-    // Never window when single-pass fits inside effective_vram_budget; window only on explicit --window-frames or OOM.
+    // Estimate single-pass DiT VRAM (~400 MiB base + ~78 KiB/row across video, guide, audio, sheet, and text tokens +
+    // ~2.5 GiB non-block weights/ring/margin). Window only on explicit --window-frames or when single-pass exceeds VRAM.
     const std::size_t patches = std::size_t(std::max(1, video_h / patch)) * std::size_t(std::max(1, video_w / patch));
-    const std::size_t est_arena = (std::size_t(400) << 20) + std::size_t(total_video_t) * patches * (std::size_t(132) << 10);
-    const std::size_t overhead = std::size_t(2560) << 20;  // non-block weights + ring + safety margin
+    const std::size_t video_tokens = std::size_t(total_video_t) * patches;
+    const std::size_t guide_tokens = total_ref_audio_t > 0 ? video_tokens : 0;
+    const std::size_t sheet_tokens = patches;
+    const std::size_t audio_tokens = std::size_t(audio_streams) * std::size_t(total_audio_t + total_ref_audio_t);
+    constexpr std::size_t text_tokens = 256;
+    const std::size_t total_tokens = video_tokens + guide_tokens + sheet_tokens + audio_tokens + text_tokens;
+    const std::size_t est_arena = (std::size_t(400) << 20) + total_tokens * (std::size_t(78) << 10);
+    const std::size_t overhead = std::size_t(2560) << 20;
     est_single_pass_bytes = est_arena + overhead;
     const bool fits_vram = (effective_vram_budget == 0) || (est_single_pass_bytes <= effective_vram_budget);
     if (fits_vram) return single();

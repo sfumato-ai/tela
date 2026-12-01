@@ -1,5 +1,4 @@
-// The sampler's step noise count, arena placement, and single-window render loop (step kernels: sampler.cu;
-// overlapping MultiDiffusion: windowed.cpp).
+// Sampler arena placement, VRAM budgeting, and single-window render loop (step kernels: sampler.cu).
 #include "models/dit/sampler_internal.h"
 
 #include "core/bump.h"
@@ -13,7 +12,6 @@
 #include "plan/cache.h"
 
 #include <algorithm>
-#include <chrono>
 #include <format>
 #include <functional>
 #include <limits>
@@ -23,14 +21,19 @@
 #include <type_traits>
 #include <utility>
 
+namespace h3::plan {
+void rel_l1_accum_gpu(const float* curr, const float* prev, std::size_t count, double* out_pair, cudaStream_t stream);
+void forecast_x0_gpu(const float* prev, const float* prev2, float* out, std::size_t count, float alpha, cudaStream_t stream);
+}  // namespace h3::plan
+
 namespace h3::model {
 
 int noise_count_for(StepKind kind, int steps) {
   if (steps < 1) throw std::runtime_error("sampler: steps must be at least 1, got " + std::to_string(steps));
   switch (kind) {
-    case StepKind::lcm: return steps - 1;  // the last sigma is 0: that step draws no noise
+    case StepKind::lcm: return steps - 1;
     case StepKind::euler:
-    case StepKind::piflow: return 0;       // deterministic FlowMatch ODE: draws no step noise
+    case StepKind::piflow: return 0;
   }
   throw std::runtime_error("sampler: unknown step kind");
 }
@@ -52,16 +55,25 @@ bool is_all(const std::vector<float>& values, float value) {
   return std::all_of(values.begin(), values.end(), [&](float v) { return v == value; });
 }
 
+void init_text_tables(Model& model, int n_text, cudaStream_t stream) {
+  Buffers& b = model.buffers;
+  CUDA_CHECK(cudaMemsetAsync(b.positions, 0, std::size_t(n_text) * 3 * sizeof(double), stream));
+  embed::build_rope(b.positions, n_text, model.weights.inv_freq, b.text_rope, stream);
+  std::vector<std::int32_t> order(std::size_t(heads) * n_text);
+  for (int head = 0; head < heads; ++head)
+    std::iota(order.begin() + std::size_t(head) * n_text, order.begin() + std::size_t(head + 1) * n_text, 0);
+  upload(b.text_order, order, stream);
+  upload(b.text_range, std::vector<norm::Range>{{0, n_text, 0}}, stream);
+}
+
 void init_render_tables(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
   const layout::Layout& layout = request.layout;
-  const int text = text_rows(request);
   const int steps = int(request.sigmas.size()) - 1;
   Buffers& b = model.buffers;
 
   upload(b.positions, layout.positions, stream);
   embed::build_rope(b.positions, layout.rows, model.weights.inv_freq, b.rope, stream);
-  CUDA_CHECK(cudaMemsetAsync(b.positions, 0, std::size_t(text) * 3 * sizeof(double), stream));
-  embed::build_rope(b.positions, text, model.weights.inv_freq, b.text_rope, stream);
+  init_text_tables(model, text_rows(request), stream);
 
   std::vector<float> t(std::size_t(steps) * b.timesteps, 0.f);
   std::vector<norm::Range> ranges(std::size_t(steps) * b.range_count);
@@ -73,12 +85,6 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
   upload(b.curve_t, t, stream);
   embed::sample_curve(model.weights.curve_table, b.curve_t, int(t.size()), b.curve, stream);
   upload(b.ranges, ranges, stream);
-
-  std::vector<std::int32_t> order(std::size_t(heads) * text);
-  for (int head = 0; head < heads; ++head)
-    std::iota(order.begin() + std::size_t(head) * text, order.begin() + std::size_t(head + 1) * text, 0);
-  upload(b.text_order, order, stream);
-  upload(b.text_range, std::vector<norm::Range>{{0, text, 0}}, stream);
   CUDA_CHECK(cudaMemsetAsync(b.zeros, 0, hidden * sizeof(float), stream));
   upload(b.ones, std::vector<float>(hidden, 1.f), stream);
   plan::begin(attention, layout, heads, model.plan, b.plan_state, stream);
@@ -103,12 +109,8 @@ void run_step(StepKind kind, const Request& request, const Latents& latents, int
   }
 }
 
-// The render's phases in order. Every step runs inputs -> (attention_in, attend, attention_out, mlp) per block -> head;
-// the refiner runs inputs -> the block phases once before step 0.
 enum Phase : int { setup, inputs, attention_in, attend, attention_out, mlp, head };
 
-// Each buffer is declared once, with its size, its phases and the pointer it fills, so its size and where it
-// lands can never disagree; place() packs them by lifetime and the pointers are set from the offsets.
 class Slots {
  public:
   template <class T>
@@ -128,7 +130,6 @@ class Slots {
   std::vector<std::function<void(std::byte*)>> targets_;
 };
 
-// The largest branch scratch any linear asks for, at the rows it runs on (qkv and out on every row, the MLP per chunk).
 std::size_t branch_bytes(const Weights& w, int rows, int text) {
   const int chunk = std::min(mlp_rows, rows);
   std::size_t bytes = 0;
@@ -141,6 +142,37 @@ std::size_t branch_bytes(const Weights& w, int rows, int text) {
   for (const RefinerBlock& block : w.refiner)
     for (int i = 0; i < 4; ++i) need(block.branch[i], i < 2 ? text : chunk);
   return bytes;
+}
+
+std::size_t refiner_stage_bytes(const Model& model, int text) {
+  if (!model.refiner_pinned) return 0;
+  const std::size_t n1 = round_up(std::size_t(hidden) * sizeof(__nv_bfloat16), 256);
+  const std::size_t qk = round_up(std::size_t(head_dim) * sizeof(__nv_bfloat16), 256);
+  std::size_t max_lin = 0, max_mlp_pair = 0;
+  for (const RefinerBlock& block : model.weights.refiner) {
+    const std::size_t fc1 = round_up(linear::weight_bytes(linear::Format::bf16, block.fc1.rows, block.fc1.cols), 256);
+    const std::size_t fc2 = round_up(linear::weight_bytes(linear::Format::bf16, block.fc2.rows, block.fc2.cols), 256);
+    max_mlp_pair = std::max(max_mlp_pair, fc1 + fc2);
+    for (const linear::Weight* lw : {&block.qkv, &block.out, &block.fc1, &block.fc2})
+      max_lin = std::max(max_lin, linear::weight_bytes(linear::Format::bf16, lw->rows, lw->cols));
+  }
+  return 2 * n1 + 2 * qk + (text > mlp_rows ? max_mlp_pair : max_lin);
+}
+
+int video_segment_rows(const layout::Layout& layout) {
+  const auto it = std::find_if(layout.segments.begin(), layout.segments.end(),
+                               [](const layout::Segment& s) { return s.kind == layout::Kind::video; });
+  return it != layout.segments.end() ? (it->end - it->begin) : 0;
+}
+
+std::size_t dwd_capture_bytes(const layout::Layout& layout, bool enabled) {
+  if (!enabled) return 0;
+  const int v_rows = video_segment_rows(layout);
+  if (v_rows <= 0) return 0;
+  Bump dm = Bump::measure();
+  dm.alloc<__nv_bfloat16>(std::size_t(v_rows) * hidden, 256);
+  dm.alloc<float>(curve_dim, 256);
+  return dm.bytes();
 }
 
 struct EventPair {
@@ -210,6 +242,34 @@ void carve_cfg_arena(Bump& b, CfgState& cfg, std::size_t floats, int text_u, int
   cfg.plan_state = b.alloc<std::byte>(plan_state_bytes, 256);
 }
 
+std::size_t measure_cfg_arena(const Request& u_req, const plan::Settings& attention, int steps, int text_u,
+                              std::size_t floats, int& range_count_out, std::size_t& state_bytes_out) {
+  range_count_out = 0;
+  for (int step = 0; step < steps; ++step)
+    range_count_out = std::max(range_count_out, int(assign_modulation(u_req, u_req.sigmas[step]).ranges.size()));
+  state_bytes_out = plan::state_bytes(attention, u_req.layout, heads);
+  CfgState probe;
+  probe.range_count = range_count_out;
+  Bump cm = Bump::measure();
+  carve_cfg_arena(cm, probe, floats, text_u, u_req.layout.rows, steps, state_bytes_out);
+  return cm.bytes();
+}
+
+std::size_t cfg_vram_bytes(const Request& request, const plan::Settings& attention, int steps, std::size_t floats) {
+  if (!has_request_cfg(request)) return 0;
+  Request u_req = request;
+  u_req.layout = request.layout_uncond;
+  int range_count = 0;
+  std::size_t u_state = 0;
+  const std::size_t arena_b =
+      measure_cfg_arena(u_req, attention, steps, int(request.text_uncond.size() / text_dim), floats, range_count, u_state);
+  const std::size_t u_reblock_stage =
+      (attention.variant == plan::Variant::spark && plan::scratch_bytes(attention, u_req.layout, heads) > 0)
+          ? std::size_t(heads) * plan::spark_sparse_rows(u_req.layout) * sizeof(std::int32_t)
+          : 0;
+  return arena_b + u_reblock_stage;
+}
+
 void prepare_cfg_state(Model& model, const Request& request, const RenderExtra& extra, const plan::Settings& attention,
                        int steps, int text_u, std::size_t floats, CfgState& cfg, cudaStream_t stream) {
   using detail::upload;
@@ -218,13 +278,8 @@ void prepare_cfg_state(Model& model, const Request& request, const RenderExtra& 
   cfg.req.text.assign(extra.text_uncond.begin(), extra.text_uncond.end());
   const layout::Layout& u_layout = cfg.req.layout;
 
-  for (int step = 0; step < steps; ++step)
-    cfg.range_count = std::max(cfg.range_count, int(assign_modulation(cfg.req, request.sigmas[step]).ranges.size()));
-
-  const std::size_t u_plan_state_bytes = plan::state_bytes(attention, u_layout, heads);
-  Bump cm = Bump::measure();
-  carve_cfg_arena(cm, cfg, floats, text_u, u_layout.rows, steps, u_plan_state_bytes);
-  cfg.arena.resize(cm.bytes());
+  std::size_t u_plan_state_bytes = 0;
+  cfg.arena.resize(measure_cfg_arena(cfg.req, attention, steps, text_u, floats, cfg.range_count, u_plan_state_bytes));
   Bump ca = Bump::over(cfg.arena.at(0), cfg.arena.capacity());
   carve_cfg_arena(ca, cfg, floats, text_u, u_layout.rows, steps, u_plan_state_bytes);
 
@@ -246,37 +301,38 @@ void upload_request_inputs(Model& model, const Request& request, StepKind step_k
   Buffers& b = model.buffers;
   const Latents& latents = b.latents;
   const std::size_t video_floats = latents.video_floats, floats = latents.floats;
-  upload(b.x, request.video, stream);
-  if (floats > video_floats) upload(b.x + video_floats, request.audio, stream);
-  upload(latents.noise, request.noise_video, stream);
-  if (floats > video_floats) upload(latents.noise + video_floats, request.noise_audio, stream);
-  upload(latents.clean, request.clean_video, stream);
-  if (floats > video_floats) upload(latents.clean + video_floats, request.clean_audio, stream);
+  auto upload_va = [&](float* dst, const std::vector<float>& v, const std::vector<float>& a) {
+    upload(dst, v, stream);
+    if (floats > video_floats) upload(dst + video_floats, a, stream);
+  };
+  upload_va(b.x, request.video, request.audio);
+  upload_va(latents.noise, request.noise_video, request.noise_audio);
+  upload_va(latents.clean, request.clean_video, request.clean_audio);
   if (latents.mask != nullptr) {
-    upload(latents.mask, request.mask_video.empty() ? std::vector<float>(video_floats, 1.f) : request.mask_video, stream);
-    if (floats > video_floats) {
-      upload(latents.mask + video_floats,
-             request.mask_audio.empty() ? std::vector<float>(floats - video_floats, 1.f) : request.mask_audio, stream);
-    }
+    upload_va(latents.mask,
+              request.mask_video.empty() ? std::vector<float>(video_floats, 1.f) : request.mask_video,
+              request.mask_audio.empty() ? std::vector<float>(floats - video_floats, 1.f) : request.mask_audio);
   }
   const int needed_noises = noise_count_for(step_kind, steps);
   for (int i = 0; i < needed_noises && std::size_t(i) < request.step_noise_video.size(); ++i) {
-    upload(latents.step_noise + std::size_t(i) * floats, request.step_noise_video[i], stream);
-    if (floats > video_floats && std::size_t(i) < request.step_noise_audio.size())
-      upload(latents.step_noise + std::size_t(i) * floats + video_floats, request.step_noise_audio[i], stream);
+    const std::vector<float> empty_a;
+    upload_va(latents.step_noise + std::size_t(i) * floats, request.step_noise_video[i],
+              std::size_t(i) < request.step_noise_audio.size() ? request.step_noise_audio[i] : empty_a);
   }
   upload(b.text_states, request.text, stream);
   upload(b.cond_video, request.cond_video, stream);
   upload(b.cond_audio, request.cond_audio, stream);
 }
 
+// GPU-resident TeaCache / TaylorSeer step cache: zero per-step syncs and zero full-latent host transfers.
 struct StepCacheRunner {
   bool use_tea = false, use_taylor = false, active = false, cache_audio = false;
   float* prev_dev = nullptr;
   float* prev2_dev = nullptr;
-  std::size_t video_floats = 0, audio_floats = 0, video_bytes = 0;
-  std::vector<float> h_curr, h_prev, h_prev2, h_audio_prev, h_audio_prev2, h_audio_curr;
-  bool have_prev = false, have_prev2 = false, have_metric = false;
+  double* sums_dev = nullptr;
+  double h_sums[4] = {};
+  std::size_t video_floats = 0, audio_floats = 0, active_floats = 0;
+  bool have_prev = false, have_prev2 = false, have_metric = false, pending_metric = false;
   int consec_skips = 0;
   float last_rel_l1 = std::numeric_limits<float>::infinity();
   float last_audio_rel_l1 = 0.f;
@@ -288,8 +344,8 @@ struct StepCacheRunner {
     if (!active) return;
 
     video_floats = model.buffers.latents.video_floats;
-    audio_floats = model.buffers.latents.floats - video_floats;
-    video_bytes = video_floats * sizeof(float);
+    const std::size_t total_floats = model.buffers.latents.floats;
+    audio_floats = total_floats - video_floats;
     prev_dev = model.plan.step_cache.prev_denoised;
     prev2_dev = use_taylor ? model.plan.step_cache.prev2_denoised : nullptr;
     if (!prev_dev || model.plan.step_cache.video_floats != video_floats)
@@ -297,16 +353,10 @@ struct StepCacheRunner {
     if (use_taylor && !prev2_dev)
       throw std::runtime_error("sampler: taylor prev2 device buffer was not prepared");
 
-    h_curr.resize(video_floats);
-    h_prev.resize(video_floats);
-    if (use_taylor) h_prev2.resize(video_floats);
+    sums_dev = reinterpret_cast<double*>(prev_dev + round_up(total_floats, std::size_t(2)));
     const bool audio_forced = !request.mask_audio.empty() && detail::is_all(request.mask_audio, 0.f);
     cache_audio = !audio_forced && audio_floats > 0;
-    if (cache_audio) {
-      h_audio_prev.resize(audio_floats);
-      h_audio_prev2.resize(audio_floats);
-      h_audio_curr.resize(audio_floats);
-    }
+    active_floats = cache_audio ? total_floats : video_floats;
   }
 
   bool should_skip(const plan::Settings& attention, int step, int steps) const {
@@ -317,21 +367,9 @@ struct StepCacheRunner {
   void run_cached_step(const plan::Settings& attention, StepKind step_kind, const Request& request, Buffers& b,
                        int step, cudaStream_t stream) {
     if (use_tea) {
-      CUDA_CHECK(cudaMemcpyAsync(b.denoised, prev_dev, video_bytes, cudaMemcpyDeviceToDevice, stream));
-      if (cache_audio)
-        CUDA_CHECK(cudaMemcpyAsync(b.denoised + video_floats, h_audio_prev.data(), audio_floats * sizeof(float),
-                                   cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(b.denoised, prev_dev, active_floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
     } else {
-      CUDA_CHECK(cudaMemcpyAsync(h_prev.data(), prev_dev, video_bytes, cudaMemcpyDeviceToHost, stream));
-      CUDA_CHECK(cudaMemcpyAsync(h_prev2.data(), prev2_dev, video_bytes, cudaMemcpyDeviceToHost, stream));
-      CUDA_CHECK(cudaStreamSynchronize(stream));
-      plan::forecast_x0(h_prev.data(), h_prev2.data(), h_curr.data(), video_floats, attention.taylor_alpha);
-      CUDA_CHECK(cudaMemcpyAsync(b.denoised, h_curr.data(), video_bytes, cudaMemcpyHostToDevice, stream));
-      if (cache_audio) {
-        plan::forecast_x0(h_audio_prev.data(), h_audio_prev2.data(), h_audio_curr.data(), audio_floats, attention.taylor_alpha);
-        CUDA_CHECK(cudaMemcpyAsync(b.denoised + video_floats, h_audio_curr.data(), audio_floats * sizeof(float),
-                                   cudaMemcpyHostToDevice, stream));
-      }
+      plan::forecast_x0_gpu(prev_dev, prev2_dev, b.denoised, active_floats, attention.taylor_alpha, stream);
     }
     mask_output(b.latents, b.denoised, stream);
     run_step(step_kind, request, b.latents, step, b.denoised, b.x, stream);
@@ -340,36 +378,28 @@ struct StepCacheRunner {
 
   void snapshot(const Buffers& b, cudaStream_t stream) {
     if (!active) return;
-    if (cache_audio) {
-      auto& adst = have_prev ? h_audio_curr : h_audio_prev;
-      CUDA_CHECK(cudaMemcpyAsync(adst.data(), b.denoised + video_floats, audio_floats * sizeof(float),
-                                 cudaMemcpyDeviceToHost, stream));
-      CUDA_CHECK(cudaStreamSynchronize(stream));
-      if (have_prev) {
-        last_audio_rel_l1 = plan::rel_l1_distance(h_audio_curr.data(), h_audio_prev.data(), audio_floats);
-        if (use_taylor) h_audio_prev2 = h_audio_prev;
-        h_audio_prev.swap(h_audio_curr);
-      }
-    }
-    auto& dst = have_prev ? h_curr : h_prev;
-    CUDA_CHECK(cudaMemcpyAsync(dst.data(), b.denoised, video_bytes, cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    if (use_tea) {
-      CUDA_CHECK(cudaMemcpyAsync(prev_dev, b.denoised, video_bytes, cudaMemcpyDeviceToDevice, stream));
-    } else {
-      if (have_prev) {
+    if (have_prev) {
+      plan::rel_l1_accum_gpu(b.denoised, prev_dev, video_floats, sums_dev, stream);
+      if (cache_audio)
+        plan::rel_l1_accum_gpu(b.denoised + video_floats, prev_dev + video_floats, audio_floats, sums_dev + 2, stream);
+      CUDA_CHECK(cudaMemcpyAsync(h_sums, sums_dev, (cache_audio ? 4 : 2) * sizeof(double), cudaMemcpyDeviceToHost, stream));
+      pending_metric = true;
+      if (use_taylor) {
         std::swap(prev_dev, prev2_dev);
         have_prev2 = true;
       }
-      CUDA_CHECK(cudaMemcpyAsync(prev_dev, b.denoised, video_bytes, cudaMemcpyDeviceToDevice, stream));
-    }
-    if (have_prev) {
-      last_rel_l1 = plan::rel_l1_distance(h_curr.data(), h_prev.data(), video_floats);
-      have_metric = true;
-      h_prev.swap(h_curr);
     } else {
       have_prev = true;
     }
+    CUDA_CHECK(cudaMemcpyAsync(prev_dev, b.denoised, active_floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+  }
+
+  void finish_snapshot() {
+    if (!pending_metric) return;
+    last_rel_l1 = float(h_sums[0] / (h_sums[1] + 1e-8));
+    if (cache_audio) last_audio_rel_l1 = float(h_sums[2] / (h_sums[3] + 1e-8));
+    have_metric = true;
+    pending_metric = false;
   }
 
   void log_step(const plan::Settings& attention, int step, int steps, bool skip, double ms) const {
@@ -458,9 +488,6 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
   b.qkv_cfg_branch = 0;
   b.qkv_stats_valid.fill(false);
 
-  // One combined attention scratch holds [prefix | tail].
-  // Unchunked: prefix holds h1 + codes_qkv (before attend) and dense/Spark operands (during attend); tail holds full qkv.
-  // Chunked:   prefix holds dense/Spark operands (kept live across chunks!); tail holds tiny chunked [h1 | codes_qkv | qkv].
   const int qkv_rows = qkv_chunk > 0 ? std::max(qkv_chunk, text) : rows;
   const std::size_t qkv_bytes = std::size_t(qkv_rows) * 3 * inner * sizeof(__nv_bfloat16);
   const std::size_t h1_bytes = round_up(std::size_t(qkv_rows) * hidden * sizeof(__nv_bfloat16), 256);
@@ -518,9 +545,9 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
 
   model.plan.step_cache = {};
   if (attention.step_cache == plan::StepCache::tea || attention.step_cache == plan::StepCache::taylor) {
-    slots.add(model.plan.step_cache.prev_denoised, video_floats, setup, head);
+    slots.add(model.plan.step_cache.prev_denoised, round_up(floats, std::size_t(2)) + 8, setup, head);
     if (attention.step_cache == plan::StepCache::taylor)
-      slots.add(model.plan.step_cache.prev2_denoised, video_floats, setup, head);
+      slots.add(model.plan.step_cache.prev2_denoised, floats, setup, head);
     model.plan.step_cache.video_floats = video_floats;
   }
 
@@ -539,12 +566,11 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
                      linear::coded_bytes(bf16, plain, text, inner)),
             attention_out, attention_out);
 
-  const bool large_l2 = model.profile.facts.l2 >= (32ull << 20);
-  const bool gate_fast = large_l2 || format == linear::Format::int4;
+  const bool gate_fast = model.profile.facts.l2 >= (32ull << 20) || format == linear::Format::int4;
   const bool needs_full_y = !gate_fast || !linear::is_quantized(format);
   int h2_rows = linear::is_quantized(format) ? text : std::max(text, chunk);
   for (const Block& block : model.weights.blocks) {
-    if (!block.branch[2].empty()) h2_rows = std::max(h2_rows, chunk);
+    if (!block.branch[2].empty()) h2_rows = std::max(h2_rows, chunk);  // perf-lint-ok: sizing b.h2 for fc1 branch LoRA
     if (format == linear::Format::int4 &&
         !(((block.fc1.group_size == 256 && block.fc1.rank == 32) ||
            (precision.linear != linear::Path::w4a8 && block.fc1.group_size == 128 && block.fc1.rank == 64)) &&
@@ -571,34 +597,45 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
   slots.add(b.head_adaln, std::size_t(timesteps) * 2 * hidden, head, head);
   slots.add(b.head_rows, std::max(std::size_t(video_floats), request.audio.size()), head, head);
 
-  // Decide full-resident vs partial-streaming by real free VRAM: short clips keep all 50 blocks resident;
-  // tight-budget or long clips evict tail blocks [R..49] and stream them through a 2-slot Ring.
-  const std::size_t dit_peak = slots.peak();
+  // Budget VRAM including CFG arena/plan, DWD capture buffer, and offloaded-refiner staging before sizing resident blocks.
+  const std::size_t ref_stage = refiner_stage_bytes(model, text);
+  const std::size_t dit_peak = slots.peak() + round_up(ref_stage, std::size_t(256));
+  const std::size_t extra_vram =
+      cfg_vram_bytes(request, attention, steps, floats) + dwd_capture_bytes(layout, !request.dwd_adapter.empty());
   std::size_t free_vram = 0, total_vram = 0;
   CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
   const std::size_t hw_budget = free_vram + model.arena.capacity() + model.heap.mapped();
   constexpr std::size_t ctx_overhead = std::size_t(450) << 20;
   const std::size_t fixed_vram = ctx_overhead + model.branch_heap.mapped();
   const std::size_t cap = model.vram_budget > fixed_vram ? model.vram_budget - fixed_vram : 0;
-  const std::size_t budget = model.vram_budget > 0 ? std::min(hw_budget, cap) : hw_budget;
+  const std::size_t raw_budget = model.vram_budget > 0 ? std::min(hw_budget, cap) : hw_budget;
+  const std::size_t budget = raw_budget > extra_vram ? raw_budget - extra_vram : 0;
   constexpr std::size_t safety = std::size_t(512) << 20;
   const std::size_t heap_used = model.heap.used();
 
+  auto commit_resident = [&](std::size_t keep_bytes, std::size_t floor_bytes) {
+    if (model.heap.mapped() != keep_bytes) {
+      model.arena.release();
+      model.heap.set_resident(keep_bytes, stream);
+      CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: setup heap resize
+    }
+    slots.place_into(model.arena, floor_bytes);
+  };
   const bool fits_with_stage = heap_used == 0 || heap_used + std::max(dit_peak, stage_bytes) + safety <= budget;
   if (fits_with_stage || heap_used + dit_peak + safety <= budget) {
     model.resident_blocks = block_count;
     model.stream_pieces = {};
-    if (model.heap.mapped() < heap_used) {
-      model.arena.release();
-      model.heap.set_resident(heap_used, stream);
-      CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (ref_stage > 0) {
+      const std::size_t slot_b = round_up(ref_stage, std::size_t(512)) / 2;
+      slots.add(b.stream_ring, 2 * slot_b, setup, head);
+      model.stream_pieces.slot_bytes = slot_b;
     }
-    slots.place_into(model.arena, fits_with_stage ? stage_bytes : 0);
+    commit_resident(heap_used, fits_with_stage ? stage_bytes : 0);
   } else {
     const Weights& w = model.weights;
     std::size_t max_block = 0;
     for (int i = 0; i < block_count; ++i) max_block = std::max(max_block, w.block_bytes[i]);
-    const std::size_t slot_bytes = round_up(max_block, 256);
+    const std::size_t slot_bytes = std::max(round_up(max_block, std::size_t(256)), round_up(ref_stage, std::size_t(512)) / 2);
     const std::size_t ring_bytes = 2 * slot_bytes;
     slots.add(b.stream_ring, ring_bytes, setup, head);
     const std::size_t arena_bytes = slots.peak();
@@ -616,10 +653,7 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
                       double(safety) / (1024.0 * 1024.0), double(budget) / (1024.0 * 1024.0)));
     }
     model.resident_blocks = resident;
-    model.arena.release();
-    model.heap.set_resident(keep_bytes, stream);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    slots.place_into(model.arena, 0);
+    commit_resident(keep_bytes, 0);
 
     model.stream_pieces.slot_bytes = slot_bytes;
     model.stream_pieces.copies.clear();
@@ -666,15 +700,25 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
   const int text_u = has_cfg ? int(extra.text_uncond.size() / text_dim) : 0;
   const bool has_dwd = extra.dwd_head != nullptr || !extra.dwd_adapter.empty();
 
-  // Re-prepare for max(layout, u_layout) whenever render_ext receives CFG fields not already sized by prepare().
   const bool cfg_unsized = has_cfg && (!has_request_cfg(request) ||
                                        request.layout_uncond.rows != extra.layout_uncond->rows ||
                                        int(request.text_uncond.size() / text_dim) != text_u);
-  if (cfg_unsized) {
+  bool dwd_unsized = false;
+  if (has_dwd && request.dwd_adapter.empty()) {
+    const std::size_t need_dwd = dwd_capture_bytes(layout, true);
+    std::size_t free_b = 0, total_b = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    dwd_unsized = free_b < need_dwd + (std::size_t(256) << 20);
+  }
+  if (cfg_unsized || dwd_unsized) {
     Request sized = request;
-    sized.cfg_scale = extra.cfg_scale;
-    sized.layout_uncond = *extra.layout_uncond;
-    sized.text_uncond.assign(extra.text_uncond.begin(), extra.text_uncond.end());
+    if (has_cfg) {
+      sized.cfg_scale = extra.cfg_scale;
+      sized.layout_uncond = *extra.layout_uncond;
+      sized.text_uncond.assign(extra.text_uncond.begin(), extra.text_uncond.end());
+    }
+    if (has_dwd && sized.dwd_adapter.empty())
+      sized.dwd_adapter = extra.dwd_adapter.empty() ? std::filesystem::path("dwd") : extra.dwd_adapter;
     prepare(model, sized, attention, 0, stream);
   }
 
@@ -703,15 +747,7 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
   result.refiner_ms = elapsed([&] {
     run_refiner(model, b.text_states, text, b.text, stream);
     if (has_cfg) {
-      if (text_u != text) {
-        CUDA_CHECK(cudaMemsetAsync(b.positions, 0, std::size_t(text_u) * 3 * sizeof(double), stream));
-        embed::build_rope(b.positions, text_u, model.weights.inv_freq, b.text_rope, stream);
-        std::vector<std::int32_t> order_u(std::size_t(heads) * text_u);
-        for (int head = 0; head < heads; ++head)
-          std::iota(order_u.begin() + std::size_t(head) * text_u, order_u.begin() + std::size_t(head + 1) * text_u, 0);
-        upload(b.text_order, order_u, stream);
-        upload(b.text_range, std::vector<norm::Range>{{0, text_u, 0}}, stream);
-      }
+      if (text_u != text) detail::init_text_tables(model, text_u, stream);
       CUDA_CHECK(cudaMemcpyAsync(b.text_states, extra.text_uncond.data(),
                                  extra.text_uncond.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
       run_refiner(model, b.text_states, text_u, cfg.text, stream);
@@ -720,9 +756,7 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
 
   Arena dwd_cap_arena;
   DwdCapture dwd_capture{};
-  const auto vid_seg = std::find_if(layout.segments.begin(), layout.segments.end(),
-                                    [](const layout::Segment& s) { return s.kind == layout::Kind::video; });
-  const int dwd_video_rows = (vid_seg != layout.segments.end()) ? (vid_seg->end - vid_seg->begin) : 0;
+  const int dwd_video_rows = video_segment_rows(layout);
 
   StepCacheRunner cache;
   cache.init(model, request, attention);
@@ -738,10 +772,7 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
       mask_input(request, b.latents, step, b.x, b.x_in, stream);
       const DwdCapture* cap_ptr = nullptr;
       if (has_dwd && step == steps - 1 && dwd_video_rows > 0) {
-        Bump dm = Bump::measure();
-        dm.alloc<__nv_bfloat16>(std::size_t(dwd_video_rows) * hidden, 256);
-        dm.alloc<float>(curve_dim, 256);
-        dwd_cap_arena.resize(dm.bytes());
+        dwd_cap_arena.resize(dwd_capture_bytes(layout, true));
         Bump da = Bump::over(dwd_cap_arena.at(0), dwd_cap_arena.capacity());
         dwd_capture.video_h = da.alloc<__nv_bfloat16>(std::size_t(dwd_video_rows) * hidden, 256);
         dwd_capture.t_emb = da.alloc<float>(curve_dim, 256);
@@ -760,6 +791,7 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
       run_step(step_kind, request, b.latents, step, b.denoised, b.x, stream);
       cache.consec_skips = 0;
     }));
+    cache.finish_snapshot();
     if (model.progress && model.progress->on_step_x0) {
       model.progress->on_step_x0(model.progress->ctx, step, steps, b.denoised, true,
                                  request.video_t, request.video_h, request.video_w, result.step_ms.back(), stream);
@@ -774,7 +806,7 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
     CUDA_CHECK(cudaMemcpyAsync(result.audio.data(), b.x + video_floats, result.audio.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
   plan::sync(model.plan);
   if (model.ref_lora) model.ref_lora->sync();
-  CUDA_CHECK(cudaStreamSynchronize(stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: final render output D2H
 
   if (has_dwd && dwd_capture.video_h != nullptr)
     run_dwd_head(model, request, extra, dwd_capture, cfg, result, stream);

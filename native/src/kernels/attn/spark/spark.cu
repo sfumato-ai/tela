@@ -54,12 +54,12 @@ Dims validate(const Source& src, const SparkArgs& a) {
   return dims;
 }
 
-int pick_spark_head_group(int heads) {
-  if (const char* env = std::getenv("H3_SPARK_GROUP"); env && *env) {
-    const int g = std::atoi(env);
-    if (g > 0) return std::min(heads, g);
-  }
-  return heads;
+int head_group_size(int heads) {
+  static const int env_group = [] {
+    const char* env = std::getenv("H3_SPARK_GROUP");  // perf-lint-ok: cached once
+    return (env && *env) ? std::atoi(env) : 0;
+  }();
+  return env_group > 0 ? std::min(heads, env_group) : heads;
 }
 
 }  // namespace
@@ -116,7 +116,7 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
   const bool is_fp8_v = (path == Path::mma_fp8) && ptx::device_has_fp8();
   if (src.input == Input::qkv) {
     CUDA_CHECK(cudaMemsetAsync(b.v_scale, 0, std::size_t(dims.heads) * head_dim * sizeof(float), stream));
-    const int group = pick_spark_head_group(dims.heads);
+    const int group = head_group_size(dims.heads);
     for (int h0 = 0; h0 < dims.heads; h0 += group) {
       const int g_heads = std::min(group, dims.heads - h0);
       quantize_qkv_fast(src, dims, a.query_permutation, order, b, h0, g_heads, stream);
@@ -132,8 +132,12 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
 
 void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t* order, void* workspace, __nv_bfloat16* out,
                        cudaStream_t stream) {
-  Path path = ptx::device_has_fp8() ? Path::mma_fp8 : Path::mma_int8;
-  if (const char* env = std::getenv("H3_SPARK_FP8")) path = std::atoi(env) != 0 ? Path::mma_fp8 : Path::mma_int8;
+  static const int env_fp8 = [] {
+    const char* env = std::getenv("H3_SPARK_FP8");  // perf-lint-ok: cached once
+    return env ? (std::atoi(env) != 0 ? 1 : 0) : -1;
+  }();
+  const Path path = env_fp8 >= 0 ? (env_fp8 ? Path::mma_fp8 : Path::mma_int8)
+                                 : (ptx::device_has_fp8() ? Path::mma_fp8 : Path::mma_int8);
   run_spark_ordered(src, a, order, workspace, out, path, stream);
 }
 

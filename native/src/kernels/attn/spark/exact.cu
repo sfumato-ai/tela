@@ -353,8 +353,15 @@ __device__ __forceinline__ void store_epilogue(const ExactParams& pm, int h, int
   }
 }
 
-// 12-warp (192-row) CTA for Spark's dense/sink query tiles (q_block >= sink_first): every sink tile attends to all
-// key tiles 0..tiles-1 with no summaries, sharing each K/V tile across 192 query rows.
+template <bool use_fp8>
+__device__ __forceinline__ void zero_accum(float (&o_acc)[out_tiles][4], uint32_t (&o16)[out_tiles][2]) {
+#pragma unroll
+  for (int nt = 0; nt < out_tiles; ++nt) {
+    o_acc[nt][0] = 0.f, o_acc[nt][1] = 0.f, o_acc[nt][2] = 0.f, o_acc[nt][3] = 0.f;
+    if constexpr (use_fp8) o16[nt][0] = 0u, o16[nt][1] = 0u;
+  }
+}
+
 template <bool use_fp8, int d_warps>
 __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_kernel(const ExactParams pm) {
   constexpr int d_threads = d_warps * 32;
@@ -390,11 +397,7 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_kernel(const Exac
   float o_acc[out_tiles][4];
   uint32_t o16[out_tiles][2];
   int acc_n = 0;
-#pragma unroll
-  for (int nt = 0; nt < out_tiles; ++nt) {
-    o_acc[nt][0] = 0.f, o_acc[nt][1] = 0.f, o_acc[nt][2] = 0.f, o_acc[nt][3] = 0.f;
-    if constexpr (use_fp8) o16[nt][0] = 0u, o16[nt][1] = 0u;
-  }
+  zero_accum<use_fp8>(o_acc, o16);
   float m_r[2] = {neg, neg}, l_r[2] = {0.f, 0.f}, c_r[2] = {neg, neg};
 
   auto stage_tile = [&](int kb, int buf) {
@@ -471,11 +474,7 @@ __global__ void __launch_bounds__(threads, min_blocks) exact_sparse_kernel(const
   float o_acc[out_tiles][4];
   uint32_t o16[out_tiles][2];
   int acc_n = 0;
-#pragma unroll
-  for (int nt = 0; nt < out_tiles; ++nt) {
-    o_acc[nt][0] = 0.f, o_acc[nt][1] = 0.f, o_acc[nt][2] = 0.f, o_acc[nt][3] = 0.f;
-    if constexpr (use_fp8) o16[nt][0] = 0u, o16[nt][1] = 0u;
-  }
+  zero_accum<use_fp8>(o_acc, o16);
   float m_r[2] = {neg, neg}, l_r[2] = {0.f, 0.f}, c_r[2] = {neg, neg};
 
   const uint32_t k_off = ptx::swizzle_xor8(tid >> 3, tid & 7, k_row);
@@ -560,18 +559,18 @@ template <bool use_fp8>
 void launch_exact(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_already_fp8, cudaStream_t stream) {
   if constexpr (use_fp8) {
     if (!v_already_fp8) {
-    const std::size_t v_u4 = std::size_t(dims.heads) * dims.tiles * tile_bytes / 16;
-    const std::size_t sv_u4 = std::size_t(dims.heads) * (dims.padded / tile) * tile_bytes / 16;
-    const int grid_v = int(std::min<std::size_t>((v_u4 + 255) / 256, 65535));
-    const int grid_sv = int(std::min<std::size_t>((sv_u4 + 255) / 256, 65535));
-    if (v_u4 > 0) {
-      convert_v_to_e4m3<<<grid_v, 256, 0, stream>>>(b.v_t, v_u4);
-      CUDA_CHECK(cudaGetLastError());
-    }
-    if (sv_u4 > 0) {
-      convert_v_to_e4m3<<<grid_sv, 256, 0, stream>>>(b.summary_v, sv_u4);
-      CUDA_CHECK(cudaGetLastError());
-    }
+      const std::size_t v_u4 = std::size_t(dims.heads) * dims.tiles * tile_bytes / 16;
+      const std::size_t sv_u4 = std::size_t(dims.heads) * (dims.padded / tile) * tile_bytes / 16;
+      const int grid_v = int(std::min<std::size_t>((v_u4 + 255) / 256, 65535));
+      const int grid_sv = int(std::min<std::size_t>((sv_u4 + 255) / 256, 65535));
+      if (v_u4 > 0) {
+        convert_v_to_e4m3<<<grid_v, 256, 0, stream>>>(b.v_t, v_u4);
+        CUDA_CHECK(cudaGetLastError());
+      }
+      if (sv_u4 > 0) {
+        convert_v_to_e4m3<<<grid_sv, 256, 0, stream>>>(b.summary_v, sv_u4);
+        CUDA_CHECK(cudaGetLastError());
+      }
     }
   }
   const int dense_rows = dims.rows - dims.sink_first * tile;
@@ -591,8 +590,10 @@ void launch_exact(const Dims& dims, const Buffers& b, const ExactParams& pm, boo
 
 void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
                __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8) {
-  float pv_tau = -11.0f;
-  if (const char* env = std::getenv("H3_ATTN_PV_TAU")) pv_tau = std::strtof(env, nullptr);
+  static const float pv_tau = [] {
+    const char* env = std::getenv("H3_ATTN_PV_TAU");  // perf-lint-ok: cached once
+    return (env && *env) ? std::strtof(env, nullptr) : -11.0f;
+  }();
   const bool use_fp8 = (path == Path::mma_fp8) && ptx::device_has_fp8();
   const ExactParams pm{b.q, b.q_scale, b.k, b.k_scale, b.v_t, b.v_scale, b.keys, b.key_count,
                        b.summary_k, b.summary_scale, b.summary_v, b.unrouted, query_permutation, order,
@@ -607,8 +608,12 @@ void run_exact(const Dims& dims, const std::int32_t* query_permutation, const st
 
 void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
                __nv_bfloat16* out, cudaStream_t stream) {
-  Path path = ptx::device_has_fp8() ? Path::mma_fp8 : Path::mma_int8;
-  if (const char* env = std::getenv("H3_SPARK_FP8")) path = std::atoi(env) != 0 ? Path::mma_fp8 : Path::mma_int8;
+  static const int env_fp8 = [] {
+    const char* env = std::getenv("H3_SPARK_FP8");  // perf-lint-ok: cached once
+    return env ? (std::atoi(env) != 0 ? 1 : 0) : -1;
+  }();
+  const Path path = env_fp8 >= 0 ? (env_fp8 ? Path::mma_fp8 : Path::mma_int8)
+                                 : (ptx::device_has_fp8() ? Path::mma_fp8 : Path::mma_int8);
   run_exact(dims, query_permutation, order, b, out, path, stream, false);
 }
 

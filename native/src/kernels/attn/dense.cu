@@ -11,6 +11,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdlib>
+#include <optional>
 #include <stdexcept>
 
 namespace h3::attn {
@@ -21,26 +22,15 @@ constexpr float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;  // 1/s
 
 using namespace h3::attn::ptx;
 
-// P·V format policies: what differs between the dense paths, everything else is the one tile engine below.
-// - is_lazy: P is formed against a stale running max and checked afterwards (step), or the tile's max comes first.
-// - is_tile_max: P is quantized against each tile's own max (Spark's u8 rule); accumulate then rescales o itself.
-// - has_tile_v: V's scale is per (tile, channel), staged with the tile, applied as each tile joins o.
-// - limit / slack: the lazy check's bound on a thread's 16 P of a row, or how far the max may lag before a rescale.
-// - shift: P is scaled by 2^shift before its cast.
-
-// mma_int8_f16: P in FP16 (2^15 keeps every P in range), V rows [key][dim] in FP16, FP32 accumulation.
+// P·V format policies: mma_int8_f16 (lazy FP16), mma_fp8 (E4M3 + FP16 4-tile flush), mma_int8 (u8 x s8 per-tile peak).
 struct PvF16 {
   static constexpr float pv_tau = -11.0f;
   static constexpr int v_bytes = tile * head_dim * 2;
   static constexpr bool is_lazy = true, is_tile_max = false, has_tile_v = false, has_f16_buf = false;
   static constexpr float limit = 32768.f;
 
-  // where thread tid's first 16-byte chunk of the V tile goes (16 chunks per 256-byte key row); with a multiple of 128
-  // threads its later chunks keep the same swizzle, 16 * threads bytes apart
   __device__ static uint32_t v_dst(int tid) { return swizzle_xor8(tid >> 4, tid & 15, 256); }
 
-  // o += P V for the warp's 16 rows: P comes in the score layout ([key n-tile][4]) and is already the MMA's A operand
-  // once packed; each ldmatrix.trans brings V for 16 keys x 16 dims, two MMAs.
   __device__ static void accumulate_packed(const uint32_t (&a)[4][4], uint32_t v, int lane, float (&o)[16][4]) {
     const int key = ((lane >> 3) & 1) * 8 + (lane & 7), half = lane >> 4;
     uint32_t b[2][4];
@@ -62,10 +52,6 @@ struct PvF16 {
   __device__ static float2 v_scale2(const DenseOperands&, int, int) { return make_float2(1.f, 1.f); }
 };
 
-// mma_fp8: P in E4M3 scaled by 2^8 (P-Cast), so weights down to 2^-17 of the max stay above E4M3's smallest
-// code; P * 2^8 must stay under 448, so the max may lag by log2(448 / 256) at most and is taken before P. V^T [dim][key]
-// in E4M3 with one scale per channel (applied to o at the end), K rows in key_slot order so each lane's two score
-// n-tiles hold the 4 consecutive keys the 8-bit A operand wants. One ldmatrix gives a dim n-tile both 32-key halves.
 struct PvFp8 {
   static constexpr int v_bytes = tile * head_dim;
   static constexpr bool is_lazy = false, is_tile_max = false, has_tile_v = false, has_f16_buf = true;
@@ -74,8 +60,6 @@ struct PvFp8 {
 
   __device__ static uint32_t v_dst(int tid) { return swizzle64(tid >> 2, tid & 3); }
 
-  // Full-rate f16.e4m3 P·V (660 TFLOPS on sm_89) accumulating directly into o16[16][2] across up to 4 KV tiles
-  // before flushing to FP32 o, cutting HADD2.F32 + FADD unpack overhead by 4x and saturating QMMA back-to-back.
   __device__ static void accumulate_f16(const float (&p)[8][4], uint32_t v, int lane, uint32_t (&o16)[16][2]) {
     uint32_t a[2][4];
 #pragma unroll
@@ -251,8 +235,18 @@ __device__ __forceinline__ void scores_ex2_pack_f16(uint32_t kt, const float2* k
   }
 }
 
-// Tile row max + SpargeAttn Stage-2 online softmax PV-skip: returns false when every live row in the warp has
-// top <= m + pv_tau (weight <= 2^pv_tau), letting the warp skip exp2, P-pack and P·V MMA completely for this KV tile.
+__device__ __forceinline__ void apply_max_rescale(const float (&top)[2], const bool (&up)[2], float (&m)[2],
+                                                  float (&l)[2], float (&o)[16][4]) {
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    const float alpha = up[r] ? ex2(m[r] - top[r]) : 1.f;
+    m[r] = up[r] ? top[r] : m[r];
+    l[r] *= alpha;
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) o[nt][2 * r] *= alpha, o[nt][2 * r + 1] *= alpha;
+  }
+}
+
 template <class Pv>
 __device__ __forceinline__ bool track_max_or_skip(const float (&t)[8][4], const float (&qs)[2], unsigned live_q, float pv_tau,
                                                   float (&m)[2], float (&l)[2], float (&o)[16][4], uint32_t (&o16)[16][2],
@@ -274,23 +268,12 @@ __device__ __forceinline__ bool track_max_or_skip(const float (&t)[8][4], const 
     return false;
   if (!__any_sync(0xffffffffu, up[0] || up[1])) return true;
   if constexpr (Pv::has_f16_buf) {
-    if (acc_n > 0) {
-      flush_f16(o16, o);
-      acc_n = 0;
-    }
+    if (acc_n > 0) flush_f16(o16, o), acc_n = 0;
   }
-#pragma unroll
-  for (int r = 0; r < 2; ++r) {
-    const float alpha = up[r] ? ex2(m[r] - top[r]) : 1.f;
-    m[r] = up[r] ? top[r] : m[r];
-    l[r] *= alpha;
-#pragma unroll
-    for (int nt = 0; nt < 16; ++nt) o[nt][2 * r] *= alpha, o[nt][2 * r + 1] *= alpha;
-  }
+  apply_max_rescale(top, up, m, l, o);
   return true;
 }
 
-// Rare slow path for lazy PvF16 (<1% of tiles): streams tile max without allocating float t[8][4], updates m/l/o.
 __device__ __forceinline__ void scores_track_max(uint32_t kt, const float2* ks, const uint32_t (&qa)[4][4],
                                                  const float (&qs)[2], float (&m)[2], float (&l)[2], float (&o)[16][4],
                                                  int lane) {
@@ -319,15 +302,7 @@ __device__ __forceinline__ void scores_track_max(uint32_t kt, const float2* ks, 
     top[r] = fmaxf(top[r], __shfl_xor_sync(0xffffffffu, top[r], 2)) * qs[r];
     up[r] = top[r] > m[r];
   }
-  if (!__any_sync(0xffffffffu, up[0] || up[1])) return;
-#pragma unroll
-  for (int r = 0; r < 2; ++r) {
-    const float alpha = up[r] ? ex2(m[r] - top[r]) : 1.f;
-    m[r] = up[r] ? top[r] : m[r];
-    l[r] *= alpha;
-#pragma unroll
-    for (int nt = 0; nt < 16; ++nt) o[nt][2 * r] *= alpha, o[nt][2 * r + 1] *= alpha;
-  }
+  if (__any_sync(0xffffffffu, up[0] || up[1])) apply_max_rescale(top, up, m, l, o);
 }
 
 // One 64-key tile: fused QK + smem key scales, then Stage-2 PV-skip + the policy's softmax and P·V.
@@ -579,12 +554,13 @@ void dispatch(const Params& p, Shape shape, cudaStream_t stream) {
 
 void run_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
                Shape shape, __nv_bfloat16* out, cudaStream_t stream) {
+  static const std::optional<float> env_pv_tau = []() -> std::optional<float> {
+    if (const char* env = std::getenv("H3_ATTN_PV_TAU"); env && *env) return std::strtof(env, nullptr);  // perf-lint-ok: cached once
+    return std::nullopt;
+  }();
   auto make_params = [&](float default_tau) {
-    float pv_tau = default_tau;
-    if (const char* env = std::getenv("H3_ATTN_PV_TAU")) pv_tau = std::strtof(env, nullptr);
+    const float pv_tau = env_pv_tau.value_or(default_tau);
     const float pv_eps = pv_tau > -120.f ? std::exp2(pv_tau) : 0.f;
-    // Reverse KV tile order (arXiv:2606.06521): high-logit text/sink tiles at the end of the sequence set the
-    // running max m on tile 0, cutting rescaling flushes and maximizing Stage-2 online-softmax PV-skip accuracy & rate.
     return Params{src, order, ops, rows, div_up(rows, tile), heads, out, pv_tau, pv_eps, true};
   };
   switch (path) {
