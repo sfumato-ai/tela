@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/sfumato-ai/tela/releases"><strong>Release v0.3.0</strong></a>
+  <a href="https://github.com/sfumato-ai/tela/releases"><strong>Release v0.3.1</strong></a>
   &nbsp;·&nbsp;
   <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><strong>Weights (Ref2VA · FL2VA · H3-Image INT4/W4A8)</strong></a>
   &nbsp;·&nbsp;
@@ -498,6 +498,14 @@ Measured apples-to-apples on an idle RTX 4090 (24 GB) comparing `v0.3.0` vs `v0.
 > *Notes: `DiT` is denoising compute time; `Encode` is Qwen3-VL 32B prompt encoding time; `End-to-End Wall` includes cold CLI launch, weight load, prompt encode, denoising, Video+Audio VAE decode, and MP4 muxing. On `10 s` `W4A8` with `:branch` LoRA, keeping `qkv_chunk`, `attn_gate`, and `mlp_gate` fused cuts peak VRAM by **2.52 GiB** (`0/50` streamed blocks, `0` heap parks).*
 
 <p align="center">
+  <img src="docs/assets/fig_v031_speedup.png" alt="tela v0.3.0 vs v0.3.1 End-to-End Wall Time and Qwen3-VL Prompt Encode Speedup on RTX 4090" width="100%">
+</p>
+
+<p align="center">
+  <img src="docs/assets/fig_vae_4090_vs_5090.png" alt="MiniMax-H3 Video VAE 1344x768 129-frame Encode and Decode: tela on RTX 4090 vs ComfyUI on RTX 5090" width="100%">
+</p>
+
+<p align="center">
   <img src="docs/assets/fig2_memory_streaming.png" alt="Figure 2: Zero-OOM VRAM Budget Streaming (6-24 GB), 10-Render 0 MiB Soak, and Cold-Load Breakdown" width="100%">
 </p>
 
@@ -683,4 +691,4 @@ Every paper, algorithm, model, and open-source reference implemented or used in 
 
 ## License
 
-Licensed under the **Apache License 2.0** — see [`LICENSE`](LICENSE). Built by **Sfumato AI** ([`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)). MiniMax-H3 base weights remain subject to the MiniMax-H3 Community License Agreement.
+Licensed under the **Sfumato Source-Available Community License v1.0** — see [`LICENSE`](LICENSE). Free for personal use, academic/non-profit research, and organizations with less than **$1,000,000 USD** in annual gross revenue and less than **$1,000,000 USD** in total external funding. Commercial entities at or above `$1M` require a commercial license — contact **francesco@sfumato.ai**. Built by **Sfumato AI** ([`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)). MiniMax-H3 base weights remain subject to the MiniMax-H3 Community License Agreement.
