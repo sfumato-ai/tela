@@ -1,8 +1,9 @@
-// Shared cuBLASLt handle and RAII-guarded row-major dense GEMM.
+// Shared cuBLASLt handle, thread-local heuristic cache, and RAII-guarded row-major dense GEMM.
 #include "kernels/linear/blas.h"
 
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 namespace h3::linear {
 namespace {
@@ -23,6 +24,36 @@ struct Descs {
   Descs(const Descs&) = delete;
   Descs& operator=(const Descs&) = delete;
 };
+
+struct AlgoKey {
+  int device, m, n, k, batches;
+  std::int64_t ldx, ldy, stride_x, stride_y;
+  int ab_type, cd_type, compute;
+  std::uint32_t min_align;
+  std::size_t ws_bytes;
+  bool has_bias, has_beta;
+  bool operator==(const AlgoKey&) const = default;
+};
+
+struct AlgoKeyHash {
+  std::size_t operator()(const AlgoKey& a) const noexcept {
+    std::size_t h = 14695981039346656037ull;
+    auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    mix(std::uint64_t(a.device));
+    mix(std::uint64_t(a.m) | (std::uint64_t(a.n) << 32));
+    mix(std::uint64_t(a.k) | (std::uint64_t(a.batches) << 32));
+    mix(std::uint64_t(a.ldx));
+    mix(std::uint64_t(a.ldy));
+    mix(std::uint64_t(a.stride_x));
+    mix(std::uint64_t(a.stride_y));
+    mix((std::uint64_t(a.ab_type) << 16) | (std::uint64_t(a.cd_type) << 8) | std::uint64_t(a.compute));
+    mix((std::uint64_t(a.min_align) << 2) | (std::uint64_t(a.has_bias) << 1) | std::uint64_t(a.has_beta));
+    mix(std::uint64_t(a.ws_bytes));
+    return h;
+  }
+};
+
+constexpr std::size_t k_max_cached_algos = 1024;
 
 }  // namespace
 
@@ -75,29 +106,44 @@ void dense_gemm(const DenseGemm& g, cudaStream_t stream) {
   make_layout(&d.x, g.ab_type, g.k, g.m, ldx, g.stride_x);
   make_layout(&d.y, g.cd_type, g.n, g.m, ldy, g.stride_y);
 
-  check_blas(cublasLtMatmulPreferenceCreate(&d.pref), "cublasLtMatmulPreferenceCreate");
-  if (g.workspace != nullptr && g.workspace_bytes > 0) {
-    check_blas(cublasLtMatmulPreferenceSetAttribute(d.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                                    &g.workspace_bytes, sizeof(g.workspace_bytes)),
-               "PREF_WORKSPACE");
-  }
-  if (g.min_align > 0) {
-    for (auto attr : {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
-                      CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES}) {
-      check_blas(cublasLtMatmulPreferenceSetAttribute(d.pref, attr, &g.min_align, sizeof(g.min_align)), "PREF_ALIGNMENT");
+  int device = 0;
+  cudaGetDevice(&device);
+  const std::size_t ws_bytes = g.workspace != nullptr ? g.workspace_bytes : 0;
+  const AlgoKey key{device, g.m, g.n, g.k, g.batches, ldx, ldy, g.stride_x, g.stride_y, int(g.ab_type), int(g.cd_type),
+                    int(g.compute), g.min_align, ws_bytes, g.bias != nullptr, g.beta != 0.f};
+
+  thread_local std::unordered_map<AlgoKey, cublasLtMatmulAlgo_t, AlgoKeyHash> algo_cache;
+  cublasLtMatmulAlgo_t algo{};
+  if (const auto it = algo_cache.find(key); it != algo_cache.end()) {
+    algo = it->second;
+  } else {
+    check_blas(cublasLtMatmulPreferenceCreate(&d.pref), "cublasLtMatmulPreferenceCreate");
+    if (ws_bytes > 0) {
+      check_blas(cublasLtMatmulPreferenceSetAttribute(d.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                      &ws_bytes, sizeof(ws_bytes)),
+                 "PREF_WORKSPACE");
     }
+    if (g.min_align > 0) {
+      for (auto attr : {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
+                        CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES}) {
+        check_blas(cublasLtMatmulPreferenceSetAttribute(d.pref, attr, &g.min_align, sizeof(g.min_align)), "PREF_ALIGNMENT");
+      }
+    }
+    cublasLtMatmulHeuristicResult_t pick{};
+    int found = 0;
+    check_blas(cublasLtMatmulAlgoGetHeuristic(blas_handle(), d.op, d.w, d.x, d.y, d.y, d.pref, 1, &pick, &found),
+               "cublasLtMatmulAlgoGetHeuristic");
+    if (found == 0)
+      throw std::runtime_error("dense_gemm: cuBLASLt has no algorithm for " + std::to_string(g.m) + " x " +
+                               std::to_string(g.n) + " x " + std::to_string(g.k));
+    algo = pick.algo;
+    if (algo_cache.size() >= k_max_cached_algos) algo_cache.clear();
+    algo_cache.emplace(key, algo);
   }
 
-  cublasLtMatmulHeuristicResult_t pick{};
-  int found = 0;
-  check_blas(cublasLtMatmulAlgoGetHeuristic(blas_handle(), d.op, d.w, d.x, d.y, d.y, d.pref, 1, &pick, &found),
-             "cublasLtMatmulAlgoGetHeuristic");
-  if (found == 0)
-    throw std::runtime_error("dense_gemm: cuBLASLt has no algorithm for " + std::to_string(g.m) + " x " +
-                             std::to_string(g.n) + " x " + std::to_string(g.k));
   const float alpha = 1.f;
-  check_blas(cublasLtMatmul(blas_handle(), d.op, &alpha, g.w, d.w, g.x, d.x, &g.beta, g.y, d.y, g.y, d.y, &pick.algo,
-                            g.workspace, g.workspace_bytes, stream),
+  check_blas(cublasLtMatmul(blas_handle(), d.op, &alpha, g.w, d.w, g.x, d.x, &g.beta, g.y, d.y, g.y, d.y, &algo,
+                            g.workspace, ws_bytes, stream),
              "cublasLtMatmul");
 }
 

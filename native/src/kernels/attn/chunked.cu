@@ -48,6 +48,32 @@ __device__ __forceinline__ float e4m3_to_s8_unit(std::int8_t b) {
   return __half2float(__half(hr)) * (127.0f / spark::fp8_v_max);
 }
 
+__device__ __forceinline__ void unpack_s8x4(uint32_t w, float sc, float (&x)[4]) {
+  x[0] = float(static_cast<std::int8_t>(w & 0xffu)) * sc;
+  x[1] = float(static_cast<std::int8_t>((w >> 8) & 0xffu)) * sc;
+  x[2] = float(static_cast<std::int8_t>((w >> 16) & 0xffu)) * sc;
+  x[3] = float(static_cast<std::int8_t>(w >> 24)) * sc;
+}
+
+__device__ __forceinline__ void store_vt_tile(const uint32_t* vt, void* dst, int tid) {
+  auto* out = static_cast<unsigned char*>(dst);
+  const int c_sub = tid >> 2, q4 = tid & 3;
+#pragma unroll
+  for (int rep = 0; rep < 2; ++rep) {
+    const int ch = rep * 64 + c_sub;
+    const uint32_t* p = vt + ch * vt_stride + q4 * 4;
+    *reinterpret_cast<uint4*>(out + ch * tile + q4 * 16) = make_uint4(p[0], p[1], p[2], p[3]);
+  }
+}
+
+__device__ __forceinline__ float reduce_max128(float* s, int tid) {
+  for (int w = head_dim / 2; w; w >>= 1) {
+    if (tid < w) s[tid] = fmaxf(s[tid], s[tid + w]);
+    __syncthreads();
+  }
+  return s[0];
+}
+
 __device__ __forceinline__ float warp_absmax4(const float (&x)[4]) {
   float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
 #pragma unroll
@@ -253,10 +279,10 @@ __global__ void __launch_bounds__(warps * 32)
 #pragma unroll
     for (int c = 0; c < 4; ++c) top[c] = fmaxf(top[c], fabsf(v[c]));
     if constexpr (fast_v) {
-      const uint32_t w = static_cast<uint32_t>(dense_v_code(Path::mma_fp8, v[0] * inv_vs.x)) |
-                         (static_cast<uint32_t>(dense_v_code(Path::mma_fp8, v[1] * inv_vs.y)) << 8) |
-                         (static_cast<uint32_t>(dense_v_code(Path::mma_fp8, v[2] * inv_vs.z)) << 16) |
-                         (static_cast<uint32_t>(dense_v_code(Path::mma_fp8, v[3] * inv_vs.w)) << 24);
+      const uint32_t w = static_cast<uint32_t>(dense_v_code(path, v[0] * inv_vs.x)) |
+                         (static_cast<uint32_t>(dense_v_code(path, v[1] * inv_vs.y)) << 8) |
+                         (static_cast<uint32_t>(dense_v_code(path, v[2] * inv_vs.z)) << 16) |
+                         (static_cast<uint32_t>(dense_v_code(path, v[3] * inv_vs.w)) << 24);
       unsigned char* dst = static_cast<unsigned char*>(ops.v) + ((std::size_t(h) * tiles + t) * tile + key) * head_dim + 4 * lane;
       *reinterpret_cast<uint32_t*>(dst) = w;
     } else {
@@ -356,25 +382,18 @@ __global__ void __launch_bounds__(warps * 32)
       for (int g = 0; g < tile / 4; ++g) smem.vt[tid * vt_stride + g] = vq[g];
     }
     __syncthreads();
-    unsigned char* v_dst = static_cast<unsigned char*>(ops.v) + (std::size_t(h) * tiles + t) * (head_dim * tile);
-    const int c_sub = tid >> 2, q4 = tid & 3;
-#pragma unroll
-    for (int rep = 0; rep < 2; ++rep) {
-      const int ch = rep * 64 + c_sub;
-      const uint32_t* p = smem.vt + ch * vt_stride + q4 * 4;
-      *reinterpret_cast<uint4*>(v_dst + ch * tile + q4 * 16) = make_uint4(p[0], p[1], p[2], p[3]);
-    }
+    store_vt_tile(smem.vt, static_cast<unsigned char*>(ops.v) + (std::size_t(h) * tiles + t) * (head_dim * tile), tid);
   }
 }
 
-// In-place 64x128 -> 128x64 byte transpose for one E4M3 V tile (fast single-pass dense).
+// In-place 64x128 -> 128x64 byte transpose for one 8-bit V tile (E4M3 or INT8); fills per-tile v_peak when mma_int8.
 __global__ void __launch_bounds__(warps * 32)
-    dense_transpose_v_inplace_kernel(unsigned char* v_buf, int rows, int tiles) {
+    dense_transpose_v_inplace_kernel(unsigned char* v_buf, int rows, int tiles, float* tile_v_peak, const float* v_scale) {
   const int h = blockIdx.x, t = blockIdx.y;
   const int tid = threadIdx.x;
   const int len = min(tile, rows - t * tile);
-  __shared__ __align__(16) unsigned char s_in[tile * head_dim];  // 8,192 B
-  __shared__ __align__(16) uint32_t s_vt[head_dim * vt_stride];  // 8,704 B
+  __shared__ __align__(16) unsigned char s_in[tile * head_dim];
+  __shared__ __align__(16) uint32_t s_vt[head_dim * vt_stride];
 
   unsigned char* tile_ptr = v_buf + (std::size_t(h) * tiles + t) * (tile * head_dim);
 #pragma unroll
@@ -386,6 +405,7 @@ __global__ void __launch_bounds__(warps * 32)
   }
   __syncthreads();
   if (tid < head_dim) {
+    if (tile_v_peak) tile_v_peak[(std::size_t(h) * tiles + t) * head_dim + tid] = v_scale[h * head_dim + tid] * 127.f;
 #pragma unroll
     for (int g = 0; g < tile / 4; ++g) {
       const uint32_t b0 = s_in[(g * 4 + 0) * head_dim + tid];
@@ -396,13 +416,7 @@ __global__ void __launch_bounds__(warps * 32)
     }
   }
   __syncthreads();
-  const int c_sub = tid >> 2, q4 = tid & 3;
-#pragma unroll
-  for (int rep = 0; rep < 2; ++rep) {
-    const int ch = rep * 64 + c_sub;
-    const uint32_t* p = s_vt + ch * vt_stride + q4 * 4;
-    *reinterpret_cast<uint4*>(tile_ptr + ch * tile + q4 * 16) = make_uint4(p[0], p[1], p[2], p[3]);
-  }
+  store_vt_tile(s_vt, tile_ptr, tid);
 }
 
 // =====================================================================================================================
@@ -578,12 +592,7 @@ __global__ void __launch_bounds__(threads)
         const int e = spark::map_row(t0 + s, key_perm, order, dims.rows, dims.video_tokens, h);
         if (lane == 0) e_row[s] = e;
         const std::size_t src_row = std::size_t(e) * dims.heads + h;
-        const float sc = k_scale_eng[src_row];
-        const uint32_t w = *reinterpret_cast<const uint32_t*>(k_eng + src_row * head_dim + 4 * lane);
-        x[0] = float(static_cast<std::int8_t>(w & 0xffu)) * sc;
-        x[1] = float(static_cast<std::int8_t>((w >> 8) & 0xffu)) * sc;
-        x[2] = float(static_cast<std::int8_t>((w >> 16) & 0xffu)) * sc;
-        x[3] = float(static_cast<std::int8_t>(w >> 24)) * sc;
+        unpack_s8x4(*reinterpret_cast<const uint32_t*>(k_eng + src_row * head_dim + 4 * lane), k_scale_eng[src_row], x);
         *reinterpret_cast<uint2*>(smem.bf16 + s * head_dim + 4 * lane) = pack_bf16x4(x);
         float diff[4] = {x[0] - k_mean_s[4 * lane + 0], x[1] - k_mean_s[4 * lane + 1],
                          x[2] - k_mean_s[4 * lane + 2], x[3] - k_mean_s[4 * lane + 3]};
@@ -592,12 +601,9 @@ __global__ void __launch_bounds__(threads)
         if (lane == 0) b.k_scale[k_first + p] = make_float2(ksc, 0.f);
         *reinterpret_cast<uint32_t*>(b.k + (k_first + p) * head_dim + spark::permute_dim(4 * lane)) = kw;
       } else {
-        const float sc = b.k_scale[k_first + p].x;
-        const uint32_t w = *reinterpret_cast<const uint32_t*>(b.k + (k_first + p) * head_dim + spark::permute_dim(4 * lane));
-        x[0] = float(static_cast<std::int8_t>(w & 0xffu)) * sc + k_mean_s[4 * lane + 0];
-        x[1] = float(static_cast<std::int8_t>((w >> 8) & 0xffu)) * sc + k_mean_s[4 * lane + 1];
-        x[2] = float(static_cast<std::int8_t>((w >> 16) & 0xffu)) * sc + k_mean_s[4 * lane + 2];
-        x[3] = float(static_cast<std::int8_t>(w >> 24)) * sc + k_mean_s[4 * lane + 3];
+        unpack_s8x4(*reinterpret_cast<const uint32_t*>(b.k + (k_first + p) * head_dim + spark::permute_dim(4 * lane)),
+                    b.k_scale[k_first + p].x, x);
+        for (int c = 0; c < 4; ++c) x[c] += k_mean_s[4 * lane + c];
         *reinterpret_cast<uint2*>(smem.bf16 + s * head_dim + 4 * lane) = pack_bf16x4(x);
       }
     } else {
@@ -658,32 +664,18 @@ __global__ void __launch_bounds__(threads)
   __syncthreads();
 
   float px = 0.f;
-  if (tid < head_dim) {
-    px = pm_acc / float(len) - km_d;
-    reduce[tid] = fabsf(px);
-  }
+  if (tid < head_dim) { px = pm_acc / float(len) - km_d; reduce[tid] = fabsf(px); }
   __syncthreads();
-  for (int width = head_dim / 2; width; width >>= 1) {
-    if (tid < width) reduce[tid] = fmaxf(reduce[tid], reduce[tid + width]);
-    __syncthreads();
-  }
-  const float pscale = fmaxf(reduce[0] / 127.0f, 1e-12f);
+  const float pscale = fmaxf(reduce_max128(reduce, tid) / 127.0f, 1e-12f);
   if (tid == 0) b.pool_scale[std::size_t(h) * dims.padded + kb] = pscale;
   if (tid < head_dim)
     b.pool_k[(std::size_t(h) * dims.padded + kb) * head_dim + spark::permute_dim(tid)] = spark::to_int8(px, 1.f / pscale);
   __syncthreads();
 
   float xk = 0.f;
-  if (tid < head_dim) {
-    xk = __bfloat162float(sk_bf) - km_d;
-    reduce[tid] = fabsf(xk);
-  }
+  if (tid < head_dim) { xk = __bfloat162float(sk_bf) - km_d; reduce[tid] = fabsf(xk); }
   __syncthreads();
-  for (int width = head_dim / 2; width; width >>= 1) {
-    if (tid < width) reduce[tid] = fmaxf(reduce[tid], reduce[tid + width]);
-    __syncthreads();
-  }
-  const float k_scale = fmaxf(reduce[0] / 127.f, 1e-8f);
+  const float k_scale = fmaxf(reduce_max128(reduce, tid) / 127.f, 1e-8f);
   const int physical = (kb / tile) * tile + slot_of(kb % tile);
   if (tid < head_dim)
     b.summary_k[(std::size_t(h) * dims.padded + physical) * head_dim + spark::permute_dim(tid)] =
@@ -745,13 +737,7 @@ __global__ void __launch_bounds__(threads)
     for (int g = 0; g < tile / 4; ++g) smem.vt[tid * vt_stride + g] = vq[g];
   }
   __syncthreads();
-  const int c_sub = tid >> 2, q4 = tid & 3;
-#pragma unroll
-  for (int rep = 0; rep < 2; ++rep) {
-    const int ch = rep * 64 + c_sub;
-    const uint32_t* p = smem.vt + ch * vt_stride + q4 * 4;
-    *reinterpret_cast<uint4*>(v_tile + ch * tile + q4 * 16) = make_uint4(p[0], p[1], p[2], p[3]);
-  }
+  store_vt_tile(smem.vt, v_tile, tid);
 }
 
 __global__ void __launch_bounds__(head_dim)
@@ -864,12 +850,8 @@ __global__ void __launch_bounds__(threads)
     const uint32_t w = *reinterpret_cast<const uint32_t*>(q_eng + src_row * head_dim + pd4);
     *reinterpret_cast<uint32_t*>(b.q + dst_row * head_dim + pd4) = w;
     if (lane == 0) b.q_scale[dst_row] = sc;
-    float qx[4] = {
-        float(static_cast<std::int8_t>(w & 0xffu)) * sc,
-        float(static_cast<std::int8_t>((w >> 8) & 0xffu)) * sc,
-        float(static_cast<std::int8_t>((w >> 16) & 0xffu)) * sc,
-        float(static_cast<std::int8_t>(w >> 24)) * sc,
-    };
+    float qx[4];
+    unpack_s8x4(w, sc, qx);
     *reinterpret_cast<uint2*>(staged + t * head_dim + 4 * lane) = pack_bf16x4(qx);
   }
   __syncthreads();
@@ -881,11 +863,7 @@ __global__ void __launch_bounds__(threads)
     scratch[tid] = fabsf(c);
   }
   __syncthreads();
-  for (int w = 64; w; w >>= 1) {
-    if (tid < w) scratch[tid] = fmaxf(scratch[tid], scratch[tid + w]);
-    __syncthreads();
-  }
-  const float cscale = fmaxf(scratch[0] / 127.0f, 1e-8f);
+  const float cscale = fmaxf(reduce_max128(scratch, tid) / 127.0f, 1e-8f);
   __syncthreads();
   char* bytes = reinterpret_cast<char*>(scratch);
   if (tid < head_dim) bytes[spark::permute_dim(tid)] = static_cast<char>(spark::to_int8(c, 1.f / cscale));
@@ -912,11 +890,45 @@ void dispatch_bool(bool flag, Fn&& fn) {
   else fn(std::false_type{});
 }
 
-}  // namespace
+template <bool is_tail>
+void launch_dense_scatter(const DenseCtx& ctx, const __nv_bfloat16* src_a, const __nv_bfloat16* src_b,
+                          int start_row, int count, cudaStream_t stream) {
+  const dim3 grid(div_up(count, tile), ctx.heads);
+  dispatch_dense_path(ctx.path, [&](auto tag) {
+    constexpr Path P = decltype(tag)::value;
+    auto run = [&](auto fast_v) {
+      dense_scatter_kernel<P, decltype(fast_v)::value, is_tail><<<grid, warps * 32, 0, stream>>>(
+          src_a, src_b, is_tail ? nullptr : ctx.q_norm, is_tail ? nullptr : ctx.k_norm, is_tail ? nullptr : ctx.rope,
+          is_tail ? 0.f : ctx.eps, start_row, count, ctx.rows, ctx.queries, ctx.heads, ctx.tiles, ctx.dense_inv,
+          ctx.ops, ctx.v_bf16_tmp, ctx.v_peak_next);
+    };
+    if constexpr (is_8bit(P)) dispatch_bool(ctx.fast_lagged, run);
+    else run(std::false_type{});
+  });
+  CUDA_CHECK(cudaGetLastError());
+}
 
-// =====================================================================================================================
-// HOST API
-// =====================================================================================================================
+template <bool is_tail>
+void launch_spark_consume(const SparkCtx& ctx, const __nv_bfloat16* src_a, const __nv_bfloat16* src_b,
+                          int start_row, int count, cudaStream_t stream) {
+  const dim3 grid(div_up(count, tile), ctx.dims.heads);
+  dispatch_bool(ctx.is_fp8_v, [&](auto fp8) {
+    if (ctx.odd_cached) {
+      spark_odd_scatter_kernel<decltype(fp8)::value, is_tail><<<grid, warps * 32, 0, stream>>>(
+          src_a, src_b, is_tail ? nullptr : ctx.q_norm, is_tail ? nullptr : ctx.k_norm, is_tail ? nullptr : ctx.rope,
+          is_tail ? 0.f : ctx.eps, start_row, count, ctx.dims, ctx.inv_q, ctx.inv_k, ctx.b, ctx.v_peak_next);
+    } else {
+      spark_even_pack_kernel<decltype(fp8)::value, is_tail><<<grid, warps * 32, 0, stream>>>(
+          src_a, src_b, is_tail ? nullptr : ctx.q_norm, is_tail ? nullptr : ctx.k_norm, is_tail ? nullptr : ctx.rope,
+          is_tail ? 0.f : ctx.eps, start_row, count, ctx.dims.queries, ctx.dims.heads, ctx.sample_slot,
+          ctx.lagged_v_peak, ctx.q_eng, ctx.q_scale_eng, ctx.q_samples_bf16, ctx.k_eng, ctx.k_scale_eng, ctx.v_eng,
+          ctx.v_peak_next);
+    }
+  });
+  CUDA_CHECK(cudaGetLastError());
+}
+
+}  // namespace
 
 std::size_t dense_workspace_bytes(Path path, int rows, int heads) {
   const std::size_t base = round_up(dense_bytes(path, rows, heads), 256);
@@ -960,33 +972,22 @@ DenseCtx dense_begin(Path path, int rows, int queries, int heads, bool has_lagge
                      const std::int32_t* dense_order, const std::int32_t* dense_inv, const __nv_bfloat16* q_norm,
                      const __nv_bfloat16* k_norm, const __nv_bfloat16* rope, float eps, __nv_bfloat16* attn_buf,
                      float* lagged_k_mean, float* lagged_v_peak, float* v_peak_next, cudaStream_t stream) {
-  DenseCtx ctx;
-  ctx.path = path;
-  ctx.rows = rows;
-  ctx.queries = queries;
-  ctx.heads = heads;
-  ctx.tiles = div_up(rows, tile);
-  ctx.fast_lagged = has_lagged && (path == Path::mma_fp8);
-  ctx.ops = carve_dense(path, workspace, rows, heads);
+  const bool reuse_prev_step_kv_stats = has_lagged && is_8bit(path);
+  DenseCtx ctx{
+      .path = path, .rows = rows, .queries = queries, .heads = heads, .tiles = div_up(rows, tile),
+      .fast_lagged = reuse_prev_step_kv_stats, .ops = carve_dense(path, workspace, rows, heads),
+      .dense_order = dense_order, .dense_inv = dense_inv, .q_norm = q_norm, .k_norm = k_norm, .rope = rope,
+      .eps = eps, .v_bf16_tmp = attn_buf, .lagged_k_mean = lagged_k_mean, .lagged_v_peak = lagged_v_peak,
+      .v_peak_next = v_peak_next,
+  };
   char* tail = static_cast<char*>(workspace) + round_up(dense_bytes(path, rows, heads), 256);
   ctx.ops.q = reinterpret_cast<std::int8_t*>(tail);
-  tail += round_up(std::size_t(heads) * rows * head_dim, 256);
-  ctx.ops.q_scale = reinterpret_cast<float*>(tail);
-  ctx.dense_order = dense_order;
-  ctx.dense_inv = dense_inv;
-  ctx.q_norm = q_norm;
-  ctx.k_norm = k_norm;
-  ctx.rope = rope;
-  ctx.eps = eps;
-  ctx.v_bf16_tmp = attn_buf;
-  ctx.lagged_k_mean = lagged_k_mean;
-  ctx.lagged_v_peak = lagged_v_peak;
-  ctx.v_peak_next = v_peak_next;
+  ctx.ops.q_scale = reinterpret_cast<float*>(tail + round_up(std::size_t(heads) * rows * head_dim, 256));
 
   CUDA_CHECK(cudaMemsetAsync(v_peak_next, 0, std::size_t(heads) * head_dim * sizeof(float), stream));
-  if (ctx.fast_lagged) {
+  if (reuse_prev_step_kv_stats) {
     init_stats_from_lagged_kernel<<<heads, head_dim, 0, stream>>>(lagged_k_mean, lagged_v_peak, ctx.ops.k_mean,
-                                                                  ctx.ops.v_scale, dense_v_max(Path::mma_fp8), v_headroom);
+                                                                  ctx.ops.v_scale, dense_v_max(path), v_headroom);
     CUDA_CHECK(cudaGetLastError());
   }
   return ctx;
@@ -1004,38 +1005,14 @@ void dense_consume_chunk(const DenseCtx& ctx, const __nv_bfloat16* qkv_chunk, in
                                                                nullptr, nullptr, 1.f, 1.f);
     CUDA_CHECK(cudaGetLastError());
   }
-  const dim3 grid(div_up(chunk_len, tile), ctx.heads);
-  if (ctx.fast_lagged) {
-    dense_scatter_kernel<Path::mma_fp8, true, false><<<grid, warps * 32, 0, stream>>>(
-        qkv_chunk, nullptr, ctx.q_norm, ctx.k_norm, ctx.rope, ctx.eps, chunk_r0, chunk_len, ctx.rows, ctx.queries,
-        ctx.heads, ctx.tiles, ctx.dense_inv, ctx.ops, ctx.v_bf16_tmp, ctx.v_peak_next);
-  } else {
-    dispatch_dense_path(ctx.path, [&](auto tag) {
-      dense_scatter_kernel<decltype(tag)::value, false, false><<<grid, warps * 32, 0, stream>>>(
-          qkv_chunk, nullptr, ctx.q_norm, ctx.k_norm, ctx.rope, ctx.eps, chunk_r0, chunk_len, ctx.rows, ctx.queries,
-          ctx.heads, ctx.tiles, ctx.dense_inv, ctx.ops, ctx.v_bf16_tmp, ctx.v_peak_next);
-    });
-  }
-  CUDA_CHECK(cudaGetLastError());
+  launch_dense_scatter<false>(ctx, qkv_chunk, nullptr, chunk_r0, chunk_len, stream);
 }
 
 void dense_consume_reuse_tail(const DenseCtx& ctx, const __nv_bfloat16* reuse_kv, cudaStream_t stream) {
   const int reusable = ctx.rows - ctx.queries;
   if (reusable <= 0) return;
-  const __nv_bfloat16* v_in = reuse_kv + std::size_t(reusable) * ctx.heads * head_dim;
-  const dim3 grid(div_up(reusable, tile), ctx.heads);
-  if (ctx.fast_lagged) {
-    dense_scatter_kernel<Path::mma_fp8, true, true><<<grid, warps * 32, 0, stream>>>(
-        reuse_kv, v_in, nullptr, nullptr, nullptr, 0.f, ctx.queries, reusable, ctx.rows, ctx.queries, ctx.heads,
-        ctx.tiles, ctx.dense_inv, ctx.ops, ctx.v_bf16_tmp, ctx.v_peak_next);
-  } else {
-    dispatch_dense_path(ctx.path, [&](auto tag) {
-      dense_scatter_kernel<decltype(tag)::value, false, true><<<grid, warps * 32, 0, stream>>>(
-          reuse_kv, v_in, nullptr, nullptr, nullptr, 0.f, ctx.queries, reusable, ctx.rows, ctx.queries, ctx.heads,
-          ctx.tiles, ctx.dense_inv, ctx.ops, ctx.v_bf16_tmp, ctx.v_peak_next);
-    });
-  }
-  CUDA_CHECK(cudaGetLastError());
+  launch_dense_scatter<true>(ctx, reuse_kv, reuse_kv + std::size_t(reusable) * ctx.heads * head_dim,
+                             ctx.queries, reusable, stream);
 }
 
 void dense_finish_and_run(const DenseCtx& ctx, Shape shape, __nv_bfloat16* out, cudaStream_t stream) {
@@ -1052,7 +1029,8 @@ void dense_finish_and_run(const DenseCtx& ctx, Shape shape, __nv_bfloat16* out, 
 
   if (ctx.fast_lagged) {
     dense_transpose_v_inplace_kernel<<<dim3(ctx.heads, ctx.tiles), warps * 32, 0, stream>>>(
-        static_cast<unsigned char*>(ctx.ops.v), ctx.rows, ctx.tiles);
+        static_cast<unsigned char*>(ctx.ops.v), ctx.rows, ctx.tiles,
+        ctx.path == Path::mma_int8 ? ctx.ops.v_peak : nullptr, ctx.ops.v_scale);
   } else {
     const dim3 grid(ctx.heads, ctx.tiles);
     dispatch_dense_path(ctx.path, [&](auto tag) {
@@ -1075,28 +1053,15 @@ SparkCtx spark_begin(Path path, int rows, int queries, int heads, int video_toke
                      std::int32_t* query_perm, std::int32_t* key_perm, const __nv_bfloat16* q_norm,
                      const __nv_bfloat16* k_norm, const __nv_bfloat16* rope, float eps, float* lagged_k_mean,
                      float* lagged_v_peak, float* v_peak_next, cudaStream_t stream) {
-  SparkCtx ctx;
-  ctx.path = path;
-  ctx.is_fp8_v = (path == Path::mma_fp8) && ptx::device_has_fp8();
-  ctx.odd_cached = odd_cached;
-  ctx.has_lagged = has_lagged;
-  ctx.dims = spark::make_dims(rows, queries, heads, video_tokens, topk);
-  ctx.b = spark::carve(workspace, ctx.dims);
-  ctx.workspace = workspace;
-  ctx.order = order;
-  ctx.q_samples = q_samples;
-  ctx.sample_slot = sample_slot;
-  ctx.sample_count = sample_count;
-  ctx.query_perm = query_perm;
-  ctx.key_perm = key_perm;
-  ctx.q_norm = q_norm;
-  ctx.k_norm = k_norm;
-  ctx.rope = rope;
-  ctx.eps = eps;
-  ctx.lagged_k_mean = lagged_k_mean;
-  ctx.lagged_v_peak = lagged_v_peak;
-  ctx.v_peak_next = v_peak_next;
-
+  const spark::Dims dims = spark::make_dims(rows, queries, heads, video_tokens, topk);
+  SparkCtx ctx{
+      .path = path, .is_fp8_v = (path == Path::mma_fp8) && ptx::device_has_fp8(),
+      .odd_cached = odd_cached, .has_lagged = has_lagged, .dims = dims, .b = spark::carve(workspace, dims),
+      .workspace = workspace, .order = order, .q_samples = q_samples, .sample_slot = sample_slot,
+      .sample_count = sample_count, .query_perm = query_perm, .key_perm = key_perm,
+      .q_norm = q_norm, .k_norm = k_norm, .rope = rope, .eps = eps,
+      .lagged_k_mean = lagged_k_mean, .lagged_v_peak = lagged_v_peak, .v_peak_next = v_peak_next,
+  };
   CUDA_CHECK(cudaMemsetAsync(v_peak_next, 0, std::size_t(heads) * head_dim * sizeof(float), stream));
 
   if (odd_cached) {
@@ -1147,40 +1112,14 @@ void spark_consume_chunk(const SparkCtx& ctx, const __nv_bfloat16* qkv_chunk, in
                                  cudaMemcpyDeviceToDevice, stream));
     }
   }
-  const dim3 grid(div_up(chunk_len, tile), ctx.dims.heads);
-  dispatch_bool(ctx.is_fp8_v, [&](auto fp8) {
-    if (ctx.odd_cached) {
-      spark_odd_scatter_kernel<decltype(fp8)::value, false><<<grid, warps * 32, 0, stream>>>(
-          qkv_chunk, nullptr, ctx.q_norm, ctx.k_norm, ctx.rope, ctx.eps, chunk_r0, chunk_len, ctx.dims, ctx.inv_q,
-          ctx.inv_k, ctx.b, ctx.v_peak_next);
-    } else {
-      spark_even_pack_kernel<decltype(fp8)::value, false><<<grid, warps * 32, 0, stream>>>(
-          qkv_chunk, nullptr, ctx.q_norm, ctx.k_norm, ctx.rope, ctx.eps, chunk_r0, chunk_len, ctx.dims.queries,
-          ctx.dims.heads, ctx.sample_slot, ctx.lagged_v_peak, ctx.q_eng, ctx.q_scale_eng, ctx.q_samples_bf16,
-          ctx.k_eng, ctx.k_scale_eng, ctx.v_eng, ctx.v_peak_next);
-    }
-  });
-  CUDA_CHECK(cudaGetLastError());
+  launch_spark_consume<false>(ctx, qkv_chunk, nullptr, chunk_r0, chunk_len, stream);
 }
 
 void spark_consume_reuse_tail(const SparkCtx& ctx, const __nv_bfloat16* reuse_kv, cudaStream_t stream) {
   const int reusable = ctx.dims.rows - ctx.dims.queries;
   if (reusable <= 0) return;
-  const __nv_bfloat16* v_in = reuse_kv + std::size_t(reusable) * ctx.dims.heads * head_dim;
-  const dim3 grid(div_up(reusable, tile), ctx.dims.heads);
-  dispatch_bool(ctx.is_fp8_v, [&](auto fp8) {
-    if (ctx.odd_cached) {
-      spark_odd_scatter_kernel<decltype(fp8)::value, true><<<grid, warps * 32, 0, stream>>>(
-          reuse_kv, v_in, nullptr, nullptr, nullptr, 0.f, ctx.dims.queries, reusable, ctx.dims, ctx.inv_q, ctx.inv_k,
-          ctx.b, ctx.v_peak_next);
-    } else {
-      spark_even_pack_kernel<decltype(fp8)::value, true><<<grid, warps * 32, 0, stream>>>(
-          reuse_kv, v_in, nullptr, nullptr, nullptr, 0.f, ctx.dims.queries, reusable, ctx.dims.queries, ctx.dims.heads,
-          ctx.sample_slot, ctx.lagged_v_peak, ctx.q_eng, ctx.q_scale_eng, ctx.q_samples_bf16, ctx.k_eng,
-          ctx.k_scale_eng, ctx.v_eng, ctx.v_peak_next);
-    }
-  });
-  CUDA_CHECK(cudaGetLastError());
+  launch_spark_consume<true>(ctx, reuse_kv, reuse_kv + std::size_t(reusable) * ctx.dims.heads * head_dim,
+                             ctx.dims.queries, reusable, stream);
 }
 
 void spark_even_reblock(const SparkCtx& ctx, cudaStream_t stream) {
