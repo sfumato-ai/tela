@@ -53,6 +53,34 @@ void park_heaps(h3_engine& e) {
   if (e.model.branch_heap.used() > 0 && !e.model.branch_heap.is_parked()) e.model.branch_heap.park(e.stream);
 }
 
+// Frees VRAM for a codec stage only when mapped DiT weights + need + headroom exceed budget.
+// Trims tail DiT blocks via set_resident() at a VMM block boundary instead of full park so restore only copies the tail.
+void ensure_vram(h3_engine& e, std::size_t need_bytes, std::size_t headroom_bytes) {
+  const std::size_t budget = effective_budget_bytes(e);
+  const std::size_t mapped = e.model.heap.mapped() + e.model.branch_heap.mapped();
+  if (mapped + need_bytes + headroom_bytes <= budget) {
+    if (e.model.arena.capacity() > need_bytes) e.model.arena.release();
+    return;
+  }
+  e.model.arena.release();
+  const std::size_t keep_budget = budget > need_bytes + headroom_bytes ? budget - need_bytes - headroom_bytes : 0;
+  if (e.model.branch_heap.mapped() > 0 && mapped > keep_budget && !e.model.branch_heap.is_parked())
+    e.model.branch_heap.park(e.stream);
+  const std::size_t branch_mapped = e.model.branch_heap.mapped();
+  const std::size_t heap_budget = keep_budget > branch_mapped ? keep_budget - branch_mapped : 0;
+  if (e.model.heap.mapped() <= heap_budget) return;
+
+  const auto& w = e.model.weights;
+  std::size_t keep_bytes = 0;
+  if (heap_budget > 0 && e.model.heap.used() > 0) {
+    for (int r = model::block_count - 1; r >= 1; --r) {
+      if (w.block_offset[r] > 0 && w.block_offset[r] <= heap_budget) { keep_bytes = w.block_offset[r]; break; }
+    }
+    if (keep_bytes == 0 && w.non_block_bytes > 0 && w.non_block_bytes <= heap_budget) keep_bytes = w.non_block_bytes;
+  }
+  e.model.heap.set_resident(keep_bytes, e.stream);
+}
+
 template <class Fn>
 struct ScopeGuard {
   Fn fn;
@@ -248,7 +276,14 @@ Codecs& ensure_codecs(h3_engine& e) {
 
 Cache make_cache(h3_engine& e) {
   Encoders encoders{
-      .prepare = [&e](const h3_inputs& in, const Geometry& g, bool ng, bool ns) { ensure_codecs(e).start_prep(in, g, ng, ns); },
+      .prepare = [&e](const h3_inputs& in, const Geometry& g, bool np, bool nsh, bool ng, bool ns) {
+        Codecs& codecs = ensure_codecs(e);
+        const int pf = (e.active_prompt_frames > 0) ? std::min(g.guide_frames, e.active_prompt_frames) : g.guide_frames;
+        const std::size_t need = codecs.encode_scratch_bytes(g, np, nsh, ng, ns);
+        const std::size_t floor = np ? ((std::size_t(2200) << 20) + std::size_t(pf / 24) * (std::size_t(40) << 20)) : 0;
+        ensure_vram(e, std::max(need, floor), std::size_t(512) << 20);
+        codecs.start_prep(in, g, ng, ns);
+      },
       .prompt = [&e](const h3_inputs& in, const Geometry& g) {
         const bool cap = (e.active_prompt_frames == 0) && (e.options.codec_opsd.mode == RefTokensMode::pcrg);
         Geometry pg = g;
@@ -500,6 +535,12 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
   const std::size_t eff_budget = effective_budget_bytes(e);
   s.wplan = plan_windows(s.geometry.video_t, s.geometry.audio_t, s.geometry.reference_t, e.options.window_frames,
                          e.options.window_overlap, eff_budget, s.geometry.height / 16, s.geometry.width / 16);
+  if (s.wplan.is_windowed() && s.eff.cfg_scale > 1.0f)
+    throw std::runtime_error("pack_windows: CFG (--cfg > 1.0) is not supported with windowed MultiDiffusion; use --cfg 1.0 or increase --window-frames");
+  if (s.wplan.is_windowed() && !e.options.dwd_adapter.empty())
+    throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
+
+  ScopeGuard finish_codecs{[&] { e.active_gazes = nullptr; e.active_prompt_frames = 0; codecs.finish_encode(); }};
 
   auto mark = Clock::now();
   std::optional<GazeSet> gazes;
@@ -511,23 +552,9 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     gaze_ms = since_ms(g0);
   }
 
-  const int prompt_frames = s.wplan.is_windowed() ? std::min(s.geometry.guide_frames, window_pixel_frames(s.wplan.window_t)) : s.geometry.guide_frames;
-  const std::size_t codec_vram = std::max({
-      codecs.guide_scratch_bytes(s.geometry),
-      (std::size_t(2200) << 20) + std::size_t(prompt_frames / 24) * (std::size_t(40) << 20),
-      (s.eff.audio && s.geometry.audio_t > 0) ? (std::size_t(750) << 20) : 0,
-  });
-  if (!e.model.heap.is_parked() &&
-      (s.geometry.guide_frames > 80 || e.model.heap.mapped() + e.model.branch_heap.mapped() + codec_vram + (std::size_t(512) << 20) > eff_budget)) {
-    park_heaps(e);
-  }
-
   e.active_gazes = (gazes && e.options.codec_opsd.is_vlm_drop) ? &*gazes : nullptr;
   e.active_prompt_frames = s.wplan.is_windowed() ? window_pixel_frames(s.wplan.window_t) : 0;
-  Cache::Result encoded = [&] {
-    ScopeGuard cleanup{[&] { e.active_gazes = nullptr; e.active_prompt_frames = 0; codecs.clear_prep(); }};
-    return e.cache.refresh(s.eff, s.geometry, !e.options.is_cache);
-  }();
+  Cache::Result encoded = e.cache.refresh(s.eff, s.geometry, !e.options.is_cache);
   out.encode_ms = since_ms(mark), out.is_cache_hit = encoded.is_hit;
   if (s.relay.fn) { s.relay.base.encode_ms = out.encode_ms; s.relay.emit(H3_STAGE_ENCODE_DONE, out.encode_ms); }
   s.prompt_ms = encoded.prompt_ms, s.sheet_ms = encoded.sheet_ms, s.guide_ms = encoded.guide_ms, s.sound_ms = encoded.sound_ms;
@@ -540,6 +567,7 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     neg_in.prompt = s.eff.prompt_neg ? s.eff.prompt_neg : "";
     Geometry neg_geom = s.geometry;
     if (s.wplan.is_windowed()) neg_geom.guide_frames = std::min(neg_geom.guide_frames, window_pixel_frames(s.wplan.window_t));
+    ensure_vram(e, codecs.encode_scratch_bytes(neg_geom, true, false, false, false), std::size_t(512) << 20);
     enc_cfg = encoded.encoded;
     enc_cfg->prompt_neg = codecs.encode_prompt(
         neg_in, neg_geom, e.model.arena, e.stream, /*use_prefix_cache=*/e.options.is_cache,
@@ -587,6 +615,7 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
         win_prompts.reserve(split_texts.size());
         Geometry wp_geom = s.geometry;
         wp_geom.guide_frames = std::min(wp_geom.guide_frames, window_pixel_frames(s.wplan.window_t));
+        ensure_vram(e, codecs.encode_scratch_bytes(wp_geom, true, false, false, false), std::size_t(512) << 20);
         for (const std::string& wp_str : split_texts) {
           h3_inputs wp_in = s.eff;
           wp_in.prompt = wp_str.c_str();
@@ -689,10 +718,8 @@ void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out) {
       e.result.dwd_frames.empty()
           ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t, s.eff_pack.audio_mode)
           : ((s.eff_pack.audio_mode == AudioMode::generate && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
-  if (decode_scratch > e.model.arena.capacity() &&
-      e.model.heap.mapped() + e.model.branch_heap.mapped() + decode_scratch + (std::size_t(256) << 20) > effective_budget_bytes(e)) {
-    park_heaps(e);
-  }
+  if (decode_scratch > e.model.arena.capacity())
+    ensure_vram(e, decode_scratch, std::size_t(256) << 20);
   if (s.relay.fn) {
     s.relay.base.dit_ms = e.result.refiner_ms + std::accumulate(e.result.step_ms.begin(), e.result.step_ms.end(), 0.0);
     s.relay.emit(H3_STAGE_DECODE_START);

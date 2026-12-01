@@ -126,6 +126,15 @@ const TensorView& Safetensors::at(std::string_view name) const {
   return found->second;
 }
 
+void Safetensors::advise_dontneed(const std::byte* data, std::size_t bytes) const noexcept {
+  const auto* mapped = static_cast<const os::MappedFile*>(map_);
+  if (!mapped || mapped->empty()) return;
+  if (!data) { mapped->advise_dontneed(); return; }
+  const std::byte* base = mapped->data();
+  if (data < base || data >= base + mapped->size()) return;
+  mapped->advise_dontneed(static_cast<std::size_t>(data - base), bytes);
+}
+
 void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors) {
   // Wide dtypes go first and the header is padded to a multiple of 8, so every tensor starts aligned for its
   // own element size while the offsets stay contiguous, as the format demands. Same order rule as the Python writer.

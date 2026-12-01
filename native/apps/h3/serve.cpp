@@ -211,7 +211,12 @@ nlohmann::json execute_render(ServerState& st, const RenderJob& job) {
   for (const SheetRef& s : refs.sheets) sheet_imgs.push_back(engine::read_picture(s.path));
   for (std::size_t i = 0; i < refs.sheets.size(); ++i)
     sheet_views.push_back({sheet_imgs[i].rgb.data(), sheet_imgs[i].width, sheet_imgs[i].height, refs.sheets[i].mp});
-  const engine::Clip clip = refs.guide.empty() ? engine::Clip{} : engine::read_clip(refs.guide);
+  int max_clip_frames = 0;
+  if (frames > 0) {
+    max_clip_frames = std::max(5, frames);
+    while (max_clip_frames % 17 != 5) ++max_clip_frames;
+  }
+  const engine::Clip clip = refs.guide.empty() ? engine::Clip{} : engine::read_clip(refs.guide, max_clip_frames);
   const engine::Pcm sound = refs.audio.empty() ? engine::Pcm{} : engine::read_pcm(refs.audio);
   const double io_in_ms = since_ms(io_in_t0);
 

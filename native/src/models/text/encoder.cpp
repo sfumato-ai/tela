@@ -15,10 +15,15 @@
 #include "models/text/weights.h"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace h3::text_encoder {
 
@@ -36,6 +41,7 @@ struct Encoder {
   Tokenizer tokenizer;
   Host host;
   std::size_t vram_budget = 0;
+  Arena arena;                                   // reused across CFG / multi-beat prompts; released before DiT
   mutable std::unique_ptr<Pinned> d2h_stage;
   mutable std::unique_ptr<Pinned> bounce_stage;  // 2-slot pinned bounce buffer used only when !host.is_pinned()
   Encoder(const std::filesystem::path& checkpoint, const std::filesystem::path& dir, WeightPrecision precision)
@@ -284,70 +290,109 @@ struct PassOut {
   std::vector<float> attn_l24, attn_l40;
 };
 
-// Stream LM layers from pageable host RAM through a 2-slot pinned bounce buffer so CPU memcpy + PCIe H2D DMA
-// overlap GPU layer compute without ever pinning the full 15-26 GB checkpoint in physical RAM.
+// Async double-buffered pinned uploader for mmap/pageable weights: stages each layer into a 2-slot pinned bounce
+// buffer on a background thread and issues one contiguous H2D DMA, eliminating main-thread memcpy and 50x sync stalls.
 template <class RunLayerFn>
 void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream_t compute, RunLayerFn&& run_layer_fn) {
   const std::size_t slot_bytes = e.host.pieces.slot_bytes;
-  const std::size_t need_bounce = std::size_t(2) * slot_bytes;
-  if (!e.bounce_stage || e.bounce_stage->size() < need_bounce) e.bounce_stage = std::make_unique<Pinned>(need_bounce);
+  if (!e.bounce_stage || e.bounce_stage->size() < 2 * slot_bytes) e.bounce_stage = std::make_unique<Pinned>(2 * slot_bytes);
   std::byte* bounce[2] = {e.bounce_stage->data(), e.bounce_stage->data() + slot_bytes};
   std::byte* dev[2] = {ring_device, ring_device + slot_bytes};
 
-  cudaStream_t copy_stream = nullptr;
-  CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
-  cudaEvent_t copied[2] = {}, freed[2] = {}, start = nullptr;
-  CUDA_CHECK(cudaEventCreateWithFlags(&start, cudaEventDisableTiming));
-  for (int i = 0; i < 2; ++i) {
-    CUDA_CHECK(cudaEventCreateWithFlags(&copied[i], cudaEventDisableTiming));
-    CUDA_CHECK(cudaEventCreateWithFlags(&freed[i], cudaEventDisableTiming));
-  }
-  CUDA_CHECK(cudaEventRecord(start, compute));
-  CUDA_CHECK(cudaStreamWaitEvent(copy_stream, start));
-
-  const auto stage_piece = [&](int layer, int slot_idx) {
-    const auto& copies = e.host.pieces.copies[e.host.vision_piece_count + layer];
-    for (const Copy& c : copies) {
-      std::memcpy(bounce[slot_idx] + c.offset, c.host, c.bytes);
-      CUDA_CHECK(cudaMemcpyAsync(dev[slot_idx] + c.offset, bounce[slot_idx] + c.offset, c.bytes, cudaMemcpyHostToDevice, copy_stream));
-    }
-    CUDA_CHECK(cudaEventRecord(copied[slot_idx], copy_stream));
-  };
-
-  try {
-    stage_piece(0, 0);
-    for (int layer = 0; layer < layers; ++layer) {
-      const int cur = layer & 1, nxt = cur ^ 1;
-      CUDA_CHECK(cudaStreamWaitEvent(compute, copied[cur]));
-      run_layer_fn(layer, dev[cur]);
-      CUDA_CHECK(cudaEventRecord(freed[cur], compute));
-
-      if (layer + 1 < layers) {
-        if (layer >= 1) {
-          CUDA_CHECK(cudaEventSynchronize(copied[nxt]));
-          CUDA_CHECK(cudaStreamWaitEvent(copy_stream, freed[nxt]));
-        }
-        stage_piece(layer + 1, nxt);
+  int cuda_dev = 0;
+  CUDA_CHECK(cudaGetDevice(&cuda_dev));
+  struct CudaState {
+    cudaStream_t copy = nullptr;
+    cudaEvent_t start = nullptr, copied[2]{}, freed[2]{};
+    ~CudaState() {
+      if (copy) cudaStreamSynchronize(copy);
+      if (start) cudaEventDestroy(start);
+      for (int i = 0; i < 2; ++i) {
+        if (copied[i]) cudaEventDestroy(copied[i]);
+        if (freed[i]) cudaEventDestroy(freed[i]);
       }
+      if (copy) cudaStreamDestroy(copy);
     }
-    CUDA_CHECK(cudaStreamSynchronize(copy_stream));
-  } catch (...) {
-    cudaStreamSynchronize(copy_stream);
-    cudaEventDestroy(start);
-    for (int i = 0; i < 2; ++i) {
-      cudaEventDestroy(copied[i]);
-      cudaEventDestroy(freed[i]);
-    }
-    cudaStreamDestroy(copy_stream);
-    throw;
-  }
-
-  CUDA_CHECK(cudaEventDestroy(start));
+  } cu;
+  CUDA_CHECK(cudaStreamCreateWithFlags(&cu.copy, cudaStreamNonBlocking));
+  CUDA_CHECK(cudaEventCreateWithFlags(&cu.start, cudaEventDisableTiming));
   for (int i = 0; i < 2; ++i) {
-    CUDA_CHECK(cudaEventDestroy(copied[i]));
-    CUDA_CHECK(cudaEventDestroy(freed[i]));
+    CUDA_CHECK(cudaEventCreateWithFlags(&cu.copied[i], cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&cu.freed[i], cudaEventDisableTiming));
   }
-  CUDA_CHECK(cudaStreamDestroy(copy_stream));
+  CUDA_CHECK(cudaEventRecord(cu.start, compute));
+  CUDA_CHECK(cudaStreamWaitEvent(cu.copy, cu.start));
+
+  std::mutex mu;
+  std::condition_variable cv;
+  int enqueued = 0, released = 0;
+  bool stop = false;
+  std::exception_ptr err;
+
+  std::jthread uploader([&] {
+    try {
+      CUDA_CHECK(cudaSetDevice(cuda_dev));
+      for (int layer = 0; layer < layers; ++layer) {
+        const int s = layer & 1;
+        if (layer >= 2) {
+          std::unique_lock<std::mutex> lk(mu);
+          cv.wait(lk, [&] { return released > layer - 2 || stop; });
+          if (stop) return;
+          lk.unlock();
+          CUDA_CHECK(cudaEventSynchronize(cu.copied[s]));
+          CUDA_CHECK(cudaStreamWaitEvent(cu.copy, cu.freed[s]));
+        }
+        std::size_t piece_end = 0;
+        struct Chunk { std::byte* dst; const std::byte* src; std::size_t len; };
+        std::vector<Chunk> chunks;
+        constexpr std::size_t k_slice = std::size_t(16) << 20;
+        for (const Copy& c : e.host.pieces.copies[e.host.vision_piece_count + layer]) {
+          piece_end = std::max(piece_end, c.offset + c.bytes);
+          for (std::size_t off = 0; off < c.bytes; off += k_slice)
+            chunks.push_back({bounce[s] + c.offset + off, c.host + off, std::min(k_slice, c.bytes - off)});
+        }
+        std::atomic<std::size_t> next_c{0};
+        auto copy_loop = [&] {
+          for (std::size_t idx; (idx = next_c.fetch_add(1, std::memory_order_relaxed)) < chunks.size();)
+            std::memcpy(chunks[idx].dst, chunks[idx].src, chunks[idx].len);
+        };
+        if (chunks.size() >= 4) {
+          std::jthread h1(copy_loop), h2(copy_loop), h3(copy_loop);
+          copy_loop();
+        } else {
+          copy_loop();
+        }
+        if (piece_end > 0) CUDA_CHECK(cudaMemcpyAsync(dev[s], bounce[s], piece_end, cudaMemcpyHostToDevice, cu.copy));
+        CUDA_CHECK(cudaEventRecord(cu.copied[s], cu.copy));
+        { std::lock_guard<std::mutex> lk(mu); enqueued = layer + 1; }
+        cv.notify_all();
+      }
+    } catch (...) {
+      { std::lock_guard<std::mutex> lk(mu); err = std::current_exception(); stop = true; }
+      cv.notify_all();
+    }
+  });
+
+  struct StopGuard {
+    std::mutex& mu; std::condition_variable& cv; bool& stop;
+    ~StopGuard() { { std::lock_guard<std::mutex> lk(mu); stop = true; } cv.notify_all(); }
+  } guard{mu, cv, stop};
+
+  for (int layer = 0; layer < layers; ++layer) {
+    const int s = layer & 1;
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      cv.wait(lk, [&] { return enqueued > layer || err != nullptr; });
+      if (err) std::rethrow_exception(err);
+    }
+    CUDA_CHECK(cudaStreamWaitEvent(compute, cu.copied[s]));
+    run_layer_fn(layer, dev[s]);
+    CUDA_CHECK(cudaEventRecord(cu.freed[s], compute));
+    { std::lock_guard<std::mutex> lk(mu); released = layer + 1; }
+    cv.notify_all();
+  }
+  uploader.join();
+  if (err) std::rethrow_exception(err);
 }
 
 std::uint64_t sheet_pixel_digest(std::span<const Picture> sheets) {
@@ -383,7 +428,7 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
                                        need_kv, effective_budget(e.vram_budget), total_vram);
 
   const Layout l = lay_out(e.host, s, cached_rows, plan);
-  arena.resize(l.placed.peak);
+  if (arena.capacity() < l.placed.peak) arena.resize(l.placed.peak);
   const auto at = [&](int id) { return arena.at(l.placed.offsets[id]); };
   const auto bf = [&](int id) { return reinterpret_cast<__nv_bfloat16*>(at(id)); };
 
@@ -593,6 +638,7 @@ std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, co
 }
 
 void set_vram_budget(Encoder& encoder, std::size_t bytes) { encoder.vram_budget = bytes; }
+void release_scratch(Encoder& encoder) { encoder.arena.release(); }
 
 std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_rows, int cached_rows,
                                 std::size_t vram_budget, bool save_prefix) {
@@ -664,7 +710,6 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
   const std::byte* table = embed_view.data;
   const std::size_t step = any_capture ? 1 : clips_per_pass(e, out.prefix.rows, widest, clips.size(), save_prefix);
 
-  Arena arena;
   for (std::size_t first = 0; first < clips.size(); first += step) {
     const bool computes_prefix = first == 0 && !is_cached;
     Stack s;
@@ -686,7 +731,7 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
       s.capture_clip_rows = int(clip_tags[first].size());
     }
     const bool need_kv = save_prefix || (first + step < clips.size());
-    const PassOut pass = run_pass(e, arena, s, out.prefix.rows, out.prefix.kv, need_kv, stream);
+    const PassOut pass = run_pass(e, e.arena, s, out.prefix.rows, out.prefix.kv, need_kv, stream);
     if (computes_prefix) out.prefix.states.assign(pass.states.begin(), pass.states.begin() + std::size_t(s.prefix_rows) * hidden);
     for (std::size_t c = first, k = 0; c < std::min(first + step, clips.size()); ++c, ++k) {
       Prompt p; p.states = out.prefix.states; p.tags = out.prefix.tags;

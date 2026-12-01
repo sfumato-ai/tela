@@ -51,8 +51,7 @@ struct W4Job {
   int rows, cols;
 };
 
-// Pin only when the checkpoint fits within 60% of physical RAM (and leaves >= 2 GiB available), so 16-32 GB
-// consumer desktops never OOM-kill inside cudaHostRegister; H3_HOST_PIN_LIMIT_MB overrides the ceiling for testing.
+// Pin only when host RAM leaves >= 40 GiB headroom (for parked DiT + VAEs + OS); H3_HOST_PIN_LIMIT_MB overrides.
 bool should_pin_host(std::size_t bytes) {
   if (const std::string env = os::env_var("H3_HOST_PIN_LIMIT_MB"); !env.empty()) {
     const long long mb = std::strtoll(env.c_str(), nullptr, 10);
@@ -61,28 +60,34 @@ bool should_pin_host(std::size_t bytes) {
   const std::size_t total = os::host_mem_total_bytes();
   const std::size_t available = os::host_mem_available_bytes();
   if (total == 0) return true;
-  const std::size_t cap = (total / 100) * 60;
-  if (bytes > cap) return false;
-  if (available > 0 && bytes + (std::size_t(2) << 30) > available) return false;
-  return true;
+  constexpr std::size_t k_reserve = std::size_t(40) << 30;
+  return total > bytes + k_reserve && (available == 0 || available > bytes + (std::size_t(8) << 30));
 }
 
 class Placer {
  public:
   Placer(std::vector<std::byte*> bases, const Safetensors* checkpoint = nullptr)
-      : bases_(std::move(bases)), ends_(bases_.size(), 0), checkpoint_(checkpoint) {}
+      : bases_(std::move(bases)), ends_(bases_.size(), 0), checkpoint_(checkpoint), copies_(bases_.size()) {}
 
   std::byte* operator()(int slot, const std::string& name, std::size_t bytes, Dtype dtype) {
     const std::size_t at = round_up(ends_[slot], align);
     ends_[slot] = at + bytes;
-    if (!bases_[slot]) return nullptr;
-    std::byte* to = bases_[slot] + at;
+    std::byte* to = bases_[slot] ? bases_[slot] + at : nullptr;
     if (checkpoint_) {
       const TensorView& tensor = checkpoint_->at(name);
       if (tensor.dtype != dtype || tensor.bytes != bytes)
         throw std::runtime_error(name + ": got " + dtype_name(tensor.dtype) + " (" + std::to_string(tensor.bytes) +
                                  " bytes), expected " + dtype_name(dtype) + " (" + std::to_string(bytes) + " bytes)");
-      jobs_.push_back({to, tensor.data, bytes});
+      if (to) {
+        jobs_.push_back({to, tensor.data, bytes});
+      } else {
+        auto& list = copies_[slot];
+        if (!list.empty() && list.back().host + list.back().bytes == tensor.data &&
+            list.back().offset + list.back().bytes == at)
+          list.back().bytes += bytes;
+        else
+          list.push_back({tensor.data, at, bytes});
+      }
     }
     return to;
   }
@@ -94,12 +99,14 @@ class Placer {
   const Safetensors* checkpoint() const { return checkpoint_; }
   std::size_t end(int slot) const { return ends_[slot]; }
   const std::vector<Job>& jobs() const { return jobs_; }
+  std::vector<std::vector<Copy>> take_copies() { return std::move(copies_); }
 
  private:
   std::vector<std::byte*> bases_;
   std::vector<std::size_t> ends_;
   const Safetensors* checkpoint_;
   std::vector<Job> jobs_;
+  std::vector<std::vector<Copy>> copies_;
 };
 
 const __nv_bfloat16* bf16s(Placer& at, int slot, const std::string& name, std::size_t count) {
@@ -422,7 +429,7 @@ struct AllocatedHost {
 };
 
 template <class WalkLayer>
-AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&& walk_layer_fn) {
+AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&& walk_layer_fn, bool allow_pageable = true) {
   const int total_pieces = v_pieces + layers;
   Placer sizing(std::vector<std::byte*>(total_pieces, nullptr));
   walk_vision(sizing, v_pieces);
@@ -442,16 +449,18 @@ AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&&
     try {
       out.host.region = std::make_unique<Pinned>(out.total);
     } catch (const std::exception& ex) {
-      log("text_weights", std::format("pinned alloc failed ({}), falling back to pageable host RAM", ex.what()));
+      log("text_weights", std::format("pinned alloc failed ({}), falling back to {}",
+                                      ex.what(), allow_pageable ? "pageable host RAM" : "zero-copy mmap"));
     }
   }
-  if (!out.host.region) {
+  if (!out.host.region && allow_pageable) {
     out.host.pageable = std::make_unique<Pageable>(out.total);
     log("text_weights", std::format("host=pageable gb={:.2f} slot_mb={:.1f} (using pinned bounce staging)",
                                     double(out.total) / 1e9, double(out.host.pieces.slot_bytes) / 1048576.0));
   }
 
   std::byte* const base = out.host.data();
+  if (!base) return out;
   out.bases.resize(total_pieces);
   out.host.pieces.copies.resize(total_pieces);
   for (int p = 0; p < total_pieces; ++p) {
@@ -498,8 +507,22 @@ Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2) 
 }
 
 Host load(const Safetensors& checkpoint) {
-  AllocatedHost alloc =
-      allocate_host(WeightPrecision::int8, vision_pieces, [](Placer& p, int slot) { walk_layer(p, slot, ""); });
+  AllocatedHost alloc = allocate_host(
+      WeightPrecision::int8, vision_pieces, [](Placer& p, int slot) { walk_layer(p, slot, ""); },
+      /*allow_pageable=*/false);
+  if (!alloc.host.is_pinned()) {
+    // Zero-copy mmap: stream directly from the Safetensors file mapping via pinned bounce staging (~0 anon RAM).
+    Placer view(std::vector<std::byte*>(vision_pieces + layers, nullptr), &checkpoint);
+    walk_vision(view, vision_pieces);
+    for (int layer = 0; layer < layers; ++layer)
+      walk_layer(view, vision_pieces + layer, "model.layers." + std::to_string(layer) + ".");
+    alloc.host.pieces.copies = view.take_copies();
+    log("text_weights", std::format("host=mmap gb={:.2f} slot_mb={:.1f} pieces={}",
+                                    double(alloc.total) / 1e9, double(alloc.host.pieces.slot_bytes) / 1048576.0,
+                                    alloc.host.pieces.copies.size()));
+    return std::move(alloc.host);
+  }
+
   Placer loading(alloc.bases, &checkpoint);
   walk_vision(loading, vision_pieces);
   for (int layer = 0; layer < layers; ++layer)
@@ -512,9 +535,14 @@ Host load(const Safetensors& checkpoint) {
     threads.reserve(copy_threads);
     for (int t = 0; t < copy_threads; ++t)
       threads.emplace_back([&] {
-        for (std::size_t i; (i = next++) < jobs.size();) std::memcpy(jobs[i].to, jobs[i].from, jobs[i].bytes);
+        for (std::size_t i; (i = next++) < jobs.size();) {
+          std::memcpy(jobs[i].to, jobs[i].from, jobs[i].bytes);
+          // Drop already-copied mmap pages so host RAM never double-buffers to 51.8 GB.
+          checkpoint.advise_dontneed(jobs[i].from, jobs[i].bytes);
+        }
       });
   }
+  checkpoint.advise_dontneed();
   return std::move(alloc.host);
 }
 
@@ -553,6 +581,7 @@ Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
         });
       }
     }
+    checkpoint.advise_dontneed();
     try_save_w4_cache(cache, alloc.host.data(), alloc.total, ckpt_size, ckpt_mtime);
   }
 
