@@ -6,6 +6,7 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "core/perf.h"
 #include "engine/banner.h"
 #include "engine/pack.h"
 #include "engine/request.h"
@@ -47,10 +48,12 @@ std::size_t effective_budget_bytes(const h3_engine& e) {
   return std::min(hw, e.options.vram_budget > ctx_overhead ? e.options.vram_budget - ctx_overhead : 0);
 }
 
-void park_heaps(h3_engine& e) {
+void park_heaps(h3_engine& e, const char* reason = nullptr) {
   e.model.arena.release();
-  if (e.model.heap.used() > 0 && !e.model.heap.is_parked()) e.model.heap.park(e.stream);
-  if (e.model.branch_heap.used() > 0 && !e.model.branch_heap.is_parked()) e.model.branch_heap.park(e.stream);
+  bool parked = false;
+  if (e.model.heap.used() > 0 && !e.model.heap.is_parked()) { e.model.heap.park(e.stream); parked = true; }
+  if (e.model.branch_heap.used() > 0 && !e.model.branch_heap.is_parked()) { e.model.branch_heap.park(e.stream); parked = true; }
+  if (parked && reason) perf::state().record_heap_park(reason);
 }
 
 template <class Fn>
@@ -480,6 +483,7 @@ struct RenderState {
 };
 
 void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
+  perf::Range nvtx_encode("encode");
   if (s.eff.request) {
     s.request = read_request(s.eff.request);
     s.name = fs::path(s.eff.request).parent_path().filename().string();
@@ -517,9 +521,10 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
       (std::size_t(2200) << 20) + std::size_t(prompt_frames / 24) * (std::size_t(40) << 20),
       (s.eff.audio && s.geometry.audio_t > 0) ? (std::size_t(750) << 20) : 0,
   });
+  const bool force_guide_park = s.geometry.guide_frames > 80;
   if (!e.model.heap.is_parked() &&
-      (s.geometry.guide_frames > 80 || e.model.heap.mapped() + e.model.branch_heap.mapped() + codec_vram + (std::size_t(512) << 20) > eff_budget)) {
-    park_heaps(e);
+      (force_guide_park || e.model.heap.mapped() + e.model.branch_heap.mapped() + codec_vram + (std::size_t(512) << 20) > eff_budget)) {
+    park_heaps(e, force_guide_park ? "guide_frames>80" : "encode_vram");
   }
 
   e.active_gazes = (gazes && e.options.codec_opsd.is_vlm_drop) ? &*gazes : nullptr;
@@ -691,14 +696,17 @@ void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out) {
           : ((s.eff_pack.audio_mode == AudioMode::generate && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
   if (decode_scratch > e.model.arena.capacity() &&
       e.model.heap.mapped() + e.model.branch_heap.mapped() + decode_scratch + (std::size_t(256) << 20) > effective_budget_bytes(e)) {
-    park_heaps(e);
+    park_heaps(e, "decode_vram");
   }
   if (s.relay.fn) {
     s.relay.base.dit_ms = e.result.refiner_ms + std::accumulate(e.result.step_ms.begin(), e.result.step_ms.end(), 0.0);
     s.relay.emit(H3_STAGE_DECODE_START);
   }
   const auto mark = Clock::now();
-  e.decoded = codecs.decode(e.result, s.request, s.eff, s.geometry, e.model.arena, e.stream, s.eff_pack.audio_mode);
+  {
+    perf::Range nvtx_vae("vae_decode");
+    e.decoded = codecs.decode(e.result, s.request, s.eff, s.geometry, e.model.arena, e.stream, s.eff_pack.audio_mode);
+  }
   out.decode_ms = since_ms(mark);
   if (s.relay.fn) {
     s.relay.base.decode_ms = out.decode_ms;
@@ -804,6 +812,7 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   CUDA_CHECK(cudaSetDevice(e.options.device));
   const auto start = Clock::now();
   out = {};
+  perf::state().reset();
 
   RenderState s;
   s.eff = in, s.eff_pack = e.options.pack, s.eff_attn = effective_attention(e.options);
@@ -848,6 +857,8 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
                   .total_s = total_ms / 1000, .dit_s = dit_ms / 1000, .encode_s = {}, .decode_s = {}, .joules = {}, .frames = frames};
   if (!in.request) line.encode_s = out.encode_ms / 1000, line.decode_s = out.decode_ms / 1000, line.vae = e.decoded.vae_label;
   write_text(render_line(line));
+  perf::state().emit(model::block_count - e.model.resident_blocks, model::block_count,
+                     in.request ? 0.0 : out.encode_ms, dit_ms, in.request ? 0.0 : out.decode_ms, total_ms);
 }
 
 void free_vram(h3_engine& e) {

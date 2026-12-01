@@ -6,6 +6,7 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "core/perf.h"
 #include "models/text/encoder.h"
 #include "models/vae/audio/audio_vae.h"
 #include "models/vae/video/image_vae.h"
@@ -426,6 +427,7 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
   if (!impl_->should_keep_resident()) {
     std::lock_guard<std::mutex> lock(impl_->state_mu);
     impl_->text.reset();
+    perf::state().text_evictions.fetch_add(1, std::memory_order_relaxed);
     log("codecs", "evicted text_encoder after encode_prompt");
   }
 

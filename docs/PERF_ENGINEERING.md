@@ -1,0 +1,110 @@
+# Performance Engineering & Observability
+
+`tela` ships three lightweight tools so silent fusion fallbacks, GPU pipeline stalls, and host-RAM evictions never go unnoticed:
+
+1. **Runtime `[tela:perf]` telemetry + NVTX3 ranges** — printed automatically on every render.
+2. **Static `scripts/perf_lint.py`** — sub-second CI/local analyzer catching hot-path syncs, allocs, fallbacks, and empty-vector traps.
+3. **1-command `scripts/profile_nsys.sh`** — NVIDIA Nsight Systems timeline capture + plain-English summary tables.
+
+---
+
+## 1. Runtime Fast-Path Telemetry (`[tela:perf]`)
+
+Every generation run writes one structured summary line to `stderr` right after the render line:
+
+```text
+[tela:perf] qkv_chunk=OFF(rows<=32k) quant_norm=ON attn_gate=ON swiglu_quant=ON mlp_gate=ON text_evictions=1 heap_parks=0 streamed_blocks=0/50 overlap_encode=OFF enc=1.42s dit=0.85s vae=0.21s total=2.55s
+[tela:perf:warn] text_evictions=1 (text_encoder evicted after encode_prompt)
+```
+
+### Fields
+
+| Field | Meaning |
+|---|---|
+| `qkv_chunk`, `quant_norm`, `attn_gate`, `swiglu_quant`, `mlp_gate` | Status of the 5 DiT block fusions: `ON`, `OFF(<reason>)` (e.g. `branch_lora`, `ref_lora`, `bf16`, `mode`, `small_l2`, `group_rank`, `rows<=32k`), or `N/A`. |
+| `text_evictions` | Number of times `text_encoder` was evicted after `encode_prompt()` (`0` is ideal; `> 0` reloads 25.9 GB on repeat/CFG/windowed prompts). |
+| `heap_parks` | Mid-render DiT weight evictions to host RAM (`0` is ideal; `> 0` triggers a multi-second D2H/H2D roundtrip). |
+| `streamed_blocks` | DiT blocks streamed over PCIe per step (`0/50` = all 50 blocks resident in VRAM). |
+| `overlap_encode` | `ON` when prompt encoding overlapped with Video/Audio VAE encoding on a separate CUDA stream. |
+| `enc`, `dit`, `vae`, `total` | Wall-clock stage durations in seconds (lower is better). |
+
+Whenever any fusion unexpectedly drops to `OFF`, `text_evictions > 0`, `heap_parks > 0`, or a fallback note fires, `tela` emits a `[tela:perf:warn]` line explaining why.
+
+### Adding a New Fallback Hook
+
+Include `"core/perf.h"` and add one line on the slow path (zero cost on the fast path; guard with `#ifndef TELA_W4A4_BUILDING_SHARED` inside files compiled into standalone `libtela_w4a4`):
+
+```cpp
+#include "core/perf.h"
+
+perf::state().note("my_fallback_tag", "plain-English reason this slow path ran");
+```
+
+### NVTX3 Ranges
+
+When `<nvtx3/nvToolsExt.h>` is present at build time (standard CUDA Toolkit, header-only), `perf::Range` automatically labels `encode`, `dit_step`, `attention`, `linear`, and `vae_decode` in Nsight Systems timelines with zero overhead when no profiler is attached.
+
+---
+
+## 2. Static Perf-Lint (`scripts/perf_lint.py`)
+
+Stdlib-only Python static analyzer scanning `native/src/` in < 0.2 s.
+
+```bash
+# List all current known performance debt with file:line (exits 0)
+python3 scripts/perf_lint.py --report
+
+# CI gate: fail (exit 1) on any NEW un-baselined, un-annotated violation
+python3 scripts/perf_lint.py --strict
+
+# Refresh baseline after fixing debt (shrinks scripts/perf_lint_baseline.json)
+python3 scripts/perf_lint.py --update-baseline
+```
+
+### Rules Checked
+
+- `device-sync`: `cudaDeviceSynchronize()` anywhere in `native/src/`.
+- `hot-path-sync-alloc`: `cudaStreamSynchronize()`, `cudaMalloc()`, or `cudaFree()` in runtime hot-path files (`models/`, `kernels/`, `lora/`, `plan/`).
+- `uncached-lt-heuristic`: `cublasLtMatmulAlgoGetHeuristic()` outside `blas.cpp`.
+- `hot-getenv`: uncached `std::getenv()` in kernel/model hot paths.
+- `unbounded-pin`: `Pinned` / `cudaHostRegister` without a nearby `host_mem_available_bytes()` check.
+- `silent-fusion-bypass` / `branch-fusion-fallback`: DiT fusion gates (`branch[i].empty()`, `can_swiglu`, `can_fuse_*`, `can_chunk_qkv`) missing telemetry or still bypassing fusions.
+- `magic-eviction-heuristic` / `per-encode-eviction`: hardcoded frame thresholds (e.g. `guide_frames > 80`) and per-encode codec evictions (`codecs.cpp`).
+- `unguarded-optional-data`: passing `.data()` of optional request vectors (`noise_video`, `clean_audio`, etc.) to `slice_*` / `memcpy` without checking `.empty()` / `.size()`.
+
+### Annotating Justified Exceptions
+
+If a flagged line is genuinely required (for example, a one-time init sync), place a reason on the same line or the line directly above it:
+
+```cpp
+CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint: allow (final host download before return)
+// or: // perf-lint-ok: final host download before return
+```
+
+GitHub Actions runs `python3 scripts/perf_lint.py --strict` automatically on every PR touching `native/src/` via `.github/workflows/perf-lint.yml`.
+
+---
+
+## 3. 1-Command Nsight Systems Profiler (`scripts/profile_nsys.sh`)
+
+Wraps any `tela` command with `nsys profile` (`cuda,nvtx,osrt` + CUDA memory tracking) and prints summary tables for GPU kernels, H2D/D2H memory copy stalls, and NVTX stages:
+
+```bash
+# Install Nsight Systems CLI on Debian/Ubuntu if not present
+sudo apt install nsight-systems-cli
+
+# Profile a quick 1-step still
+scripts/profile_nsys.sh -o /tmp/tela_still -- \
+  ./build/h3 render --prompt "a red apple on a wooden table" --frames 1 --steps 1 -o /tmp/out.png
+
+# Profile a video render
+scripts/profile_nsys.sh -o /tmp/tela_video -- \
+  tela render --prompt "ocean waves at sunset" --frames 22 --steps 4 -o /tmp/out.mp4
+```
+
+### Reading the Output
+
+1. **`nvtx_sum`** — Wall time spent in `encode`, `dit_step`, `attention`, `linear`, and `vae_decode`. Look for unexpected gaps where `dit_step` is much larger than `attention + linear`.
+2. **`cuda_gpu_kern_sum`** — Top GPU kernels by total time (`%`). Watch for naive/unfused fallback kernels (`small_gemm_bf16_kernel`, generic `quantize_act_*`) climbing into the top 10.
+3. **`cuda_gpu_mem_time_sum`** — Host↔Device copy stalls (`HtoD`, `DtoH`). Unexpected large transfers point to block streaming, pageable RAM copies, or `heap_parks`.
+4. Open `<output>.nsys-rep` in the Nsight Systems GUI to inspect GPU idle bubbles and stream concurrency visually.

@@ -5,6 +5,7 @@
 #include "core/arena.h"
 #include "core/bump.h"
 #include "core/check.h"
+#include "core/perf.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "models/text/config.h"
@@ -288,6 +289,7 @@ struct PassOut {
 // overlap GPU layer compute without ever pinning the full 15-26 GB checkpoint in physical RAM.
 template <class RunLayerFn>
 void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream_t compute, RunLayerFn&& run_layer_fn) {
+  perf::state().note("text_pageable", "text encoder in pageable RAM; synchronous per-layer memcpy");
   const std::size_t slot_bytes = e.host.pieces.slot_bytes;
   const std::size_t need_bounce = std::size_t(2) * slot_bytes;
   if (!e.bounce_stage || e.bounce_stage->size() < need_bounce) e.bounce_stage = std::make_unique<Pinned>(need_bounce);

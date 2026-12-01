@@ -1,0 +1,56 @@
+# `tela` Agent Instructions
+
+## Performance Engineering & Verification Tools
+
+Every PR touching `native/src/` must verify runtime telemetry and pass static perf-lint. See [docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md) for full details.
+
+### 1. Static Perf-Lint (`scripts/perf_lint.py`)
+
+```bash
+# Inspect all known performance debt (exits 0)
+python3 scripts/perf_lint.py --report
+
+# Strict CI gate — fails (exit 1) on any NEW un-annotated violation
+python3 scripts/perf_lint.py --strict
+
+# Update baseline after fixing existing debt
+python3 scripts/perf_lint.py --update-baseline
+```
+
+**Red flags (blocked by `--strict` unless justified with `// perf-lint: allow (<reason>)` or `// perf-lint-ok: <reason>`):**
+- `cudaDeviceSynchronize()` anywhere in `native/src/`.
+- Hot-loop `cudaStreamSynchronize()`, `cudaMalloc()`, or `cudaFree()` in `models/`, `kernels/`, `lora/`, or `plan/`.
+- Uncached `cublasLtMatmulAlgoGetHeuristic()` outside `kernels/linear/blas.cpp`.
+- Uncached `std::getenv()` inside hot kernel/model paths.
+- Unbounded `Pinned(` / `make_unique<Pinned>(` / `cudaHostRegister(` allocations without checking `host_mem_available_bytes()`.
+- Unlogged `branch[i].empty()` / `can_swiglu` / `can_fuse_*` fusion bypasses in `models/dit/`.
+- Hardcoded magic eviction thresholds (e.g. `guide_frames > 80`) or per-encode codec evictions (`codecs.cpp`).
+- Unguarded optional-vector `.data()` reads (`base.noise_video.data()`, `base.clean_audio.data()`, etc.) without `.empty()`/`.size()` checks.
+
+### 2. Runtime Fast-Path Telemetry (`[tela:perf]`)
+
+Printed automatically to `stderr` at the end of every `tela render` run:
+
+```text
+[tela:perf] qkv_chunk=OFF(rows<=32k) quant_norm=ON attn_gate=ON swiglu_quant=ON mlp_gate=ON text_evictions=0 heap_parks=0 streamed_blocks=0/50 overlap_encode=ON enc=1.42s dit=0.85s vae=0.21s total=2.55s
+```
+
+**Red flags to investigate immediately:**
+- Any fusion (`qkv_chunk`, `quant_norm`, `attn_gate`, `swiglu_quant`, `mlp_gate`) showing `OFF(<reason>)` unexpectedly (especially `branch_lora`, `group_rank`, `mode`, `ref_lora`).
+- `text_evictions > 0` (25.9 GB text encoder evicted after `encode_prompt`, causing cold reloads on CFG/multi-beat prompts).
+- `heap_parks > 0` (mid-render DiT weight eviction to host RAM).
+- `streamed_blocks > 0/50` on a GPU where the model should fit resident.
+- Any `[tela:perf:warn]` line (including `perf::state().note(...)` fallback alerts such as `w4a8_unfused_quant`, `lora_scalar_gemm`, or `text_pageable`).
+
+### 3. 1-Command Nsight Systems Profiler (`scripts/profile_nsys.sh`)
+
+```bash
+./scripts/profile_nsys.sh -o /tmp/tela_profile -- \
+  ./build/h3 render --prompt "a red apple on a wooden table" --frames 1 --steps 1 -o /tmp/out.png
+```
+
+**Red flags in `nsys stats` / GUI timeline:**
+- GPU idle gaps **> 50 ms** between kernels (CPU sync stalls, pageable H2D/D2H transfers, or `cudaStreamSynchronize` barriers).
+- `nvtx_sum`: `dit_step` significantly larger than `attention + linear`, or unexpected spikes in `encode` / `vae_decode`.
+- `cuda_gpu_kern_sum`: naive/unfused fallback kernels (`small_gemm_bf16_kernel`, generic `quantize_act_*`) appearing near the top.
+- `cuda_gpu_mem_time_sum`: large unexpected `Host-to-Device` or `Device-to-Host` copy stalls during DiT steps.

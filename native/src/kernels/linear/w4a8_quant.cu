@@ -2,6 +2,9 @@
 // prepass, plus generic g=256/128/64 and SwiGLU paths. Quantizes Walsh-Hadamard-rotated activations to symmetric
 // signed INT8 [-127, 127] with per-group FP16 scales, sharing the exact same SVDQuant int4 Weight as W4A4.
 #include "kernels/linear/int4_common.cuh"
+#ifndef TELA_W4A4_BUILDING_SHARED
+#include "core/perf.h"
+#endif
 
 #include <stdexcept>
 #include <string>
@@ -441,6 +444,10 @@ Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, const We
           const_cast<__nv_bfloat16*>(x), w.smooth_scale, w.lora_down, codes, s_x, lora_t, dummy, 0, rows, cols, stride);
       CUDA_CHECK(cudaGetLastError());
     } else {
+#ifndef TELA_W4A4_BUILDING_SHARED
+      if (input == Input::plain && w.lora_down != nullptr)
+        perf::state().note("w4a8_unfused_quant", "group/rank mismatch; unfused quant + cublasLt lora_down");
+#endif
       if (grp == 256) {
         if (input == Input::swiglu)
           quantize_act_w4a8_kernel<true, 256>
@@ -500,6 +507,10 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
             x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride);
       CUDA_CHECK(cudaGetLastError());
     } else {
+#ifndef TELA_W4A4_BUILDING_SHARED
+      if (w.lora_down != nullptr)
+        perf::state().note("w4a8_unfused_quant_norm", "group/rank mismatch; unfused quant_norm + cublasLt lora_down");
+#endif
       const int groups = cols / grp;
       const int grps_per_blk = (grp == 256) ? kFWarpsPerBlock : ((grp == 128) ? kHWarpsPerBlock : kQWarpsPerBlock);
       const int passes = (groups + grps_per_blk - 1) / grps_per_blk;

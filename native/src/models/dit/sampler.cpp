@@ -6,6 +6,7 @@
 #include "core/check.h"
 #include "core/log.h"
 #include "core/math.h"
+#include "core/perf.h"
 #include "kernels/attn/attn.h"
 #include "kernels/attn/chunked.h"
 #include "kernels/embed/embed.h"
@@ -397,8 +398,10 @@ void run_dwd_head(Model& model, const Request& request, const RenderExtra& extra
   const bool tight_dwd =
       (model.vram_budget > 0 && model.vram_budget <= (std::size_t(12) << 30)) || (free_b < (std::size_t(4) << 30));
   if (tight_dwd) {
-    if (model.heap.used() > 0 && !model.heap.is_parked()) model.heap.park(stream);
-    if (model.branch_heap.used() > 0 && !model.branch_heap.is_parked()) model.branch_heap.park(stream);
+    bool parked = false;
+    if (model.heap.used() > 0 && !model.heap.is_parked()) { model.heap.park(stream); parked = true; }
+    if (model.branch_heap.used() > 0 && !model.branch_heap.is_parked()) { model.branch_heap.park(stream); parked = true; }
+    if (parked) perf::state().record_heap_park("dwd_vram");
   }
   std::unique_ptr<SolH3DWDHead> owned_head;
   const SolH3DWDHead* head = extra.dwd_head;
@@ -729,6 +732,7 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
   cache.init(model, request, attention);
 
   for (int step = 0; step < steps; ++step) {
+    perf::Range nvtx_step("dit_step");
     const bool skip = cache.should_skip(attention, step, steps);
     result.step_ms.push_back(elapsed([&] {
       if (skip) {

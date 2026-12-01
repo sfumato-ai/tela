@@ -4,6 +4,7 @@
 #include "lora/lora_internal.cuh"
 
 #include "core/check.h"
+#include "core/perf.h"
 #include "core/config.h"
 #include "core/math.h"
 #include "kernels/linear/blas.h"
@@ -238,6 +239,7 @@ void bf16_gemm(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* y,
     return;
   }
 
+  perf::state().note("lora_scalar_gemm", "cublasLt heuristic missed; scalar small_gemm_bf16_kernel");
   const std::size_t total = std::size_t(m) * n;
   small_gemm_bf16_kernel<<<blocks_for(total, 256), 256, 0, stream>>>(x, w, y, m, n, k, ldx, ldy, alpha, beta);
   CUDA_CHECK(cudaGetLastError());

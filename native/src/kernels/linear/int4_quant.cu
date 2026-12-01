@@ -1,6 +1,9 @@
 // W4A4 weight preparation, residual weight quantization, and activation quantization (fused 32-row g128 + r=64
 // lora_down + single-CTA AdaLN/residual prepass, plus generic g64 / SwiGLU / non-r64 paths).
 #include "kernels/linear/int4_common.cuh"
+#ifndef TELA_W4A4_BUILDING_SHARED
+#include "core/perf.h"
+#endif
 
 #include <stdexcept>
 #include <string>
@@ -759,6 +762,10 @@ Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, const We
           const_cast<__nv_bfloat16*>(x), w.smooth_scale, w.lora_down, codes, s_x, lora_t, dummy, 0, rows, cols, stride);
       CUDA_CHECK(cudaGetLastError());
     } else {
+#ifndef TELA_W4A4_BUILDING_SHARED
+      if (input == Input::plain && w.lora_down != nullptr)
+        perf::state().note("int4_unfused_quant", "group/rank mismatch; unfused quant + cublasLt lora_down");
+#endif
       auto launch_act = [&]<int G>() {
         if (input == Input::swiglu)
           quantize_act_int4_kernel<true, G><<<rows, kWarpsQuant * 32, 0, stream>>>(x, w.smooth_scale, codes, s_x, swiglu_buf, rows, cols, stride);
@@ -814,6 +821,10 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
             x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride);
       CUDA_CHECK(cudaGetLastError());
     } else {
+#ifndef TELA_W4A4_BUILDING_SHARED
+      if (w.lora_down != nullptr)
+        perf::state().note("int4_unfused_quant_norm", "group/rank mismatch; unfused quant_norm + cublasLt lora_down");
+#endif
       const int groups = cols / grp;
       const int grps_per_blk = (grp == 256) ? kFWarpsPerBlock : ((grp == 128) ? kHWarpsPerBlock : kQWarpsPerBlock);
       const int passes = (groups + grps_per_blk - 1) / grps_per_blk;

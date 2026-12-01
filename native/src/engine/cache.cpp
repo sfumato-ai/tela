@@ -2,6 +2,7 @@
 #include "engine/cache.h"
 
 #include "core/log.h"
+#include "core/perf.h"
 #include "engine/codecs.h"
 
 #include <cuda_runtime.h>
@@ -162,6 +163,7 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
   };
 
   if (run_overlap) {
+    perf::state().overlap_encode = true;
     if (!encoders_.prompt) throw std::runtime_error("cache: prompt encoder is not bound");
     int dev = 0;
     const bool has_dev = (cudaGetDevice(&dev) == cudaSuccess);

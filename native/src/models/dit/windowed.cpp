@@ -5,6 +5,7 @@
 #include "core/check.h"
 #include "core/log.h"
 #include "core/math.h"
+#include "core/perf.h"
 #include "kernels/embed/embed.h"
 #include "plan/cache.h"
 
@@ -464,6 +465,7 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
       if (!restore_reblock.per_win.empty()) model.plan.reblock_cache = std::move(restore_reblock.per_win[wi]);
 
       for (int step = 0; step < steps; ++step) {
+        perf::Range nvtx_step("dit_step");
         const auto step_t0 = std::chrono::steady_clock::now();
         CUDA_CHECK(cudaMemcpyAsync(b.x, win_x_v.data(), win_v_floats * sizeof(float), cudaMemcpyHostToDevice, stream));
         if (win_a_floats > 0)
@@ -545,6 +547,7 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
   }
 
   for (int step = 0; step < steps; ++step) {
+    perf::Range nvtx_step("dit_step");
     const auto step_t0 = std::chrono::steady_clock::now();
     std::fill(acc_video.begin(), acc_video.end(), 0.f);
     std::fill(w_video.begin(), w_video.end(), 0.f);
