@@ -1,4 +1,3 @@
-// RoPE builder, patch embedding, LayerNorm, unpatchify, spatial/temporal blend, and finalize CUDA kernels.
 #include "models/vae/video/decode_common.cuh"
 
 #include "core/check.h"
@@ -9,8 +8,6 @@
 namespace h3::vae {
 namespace {
 
-// Same 256-wide ConvRot Hadamard H = (H4/2)^{x4} as kernels/linear/int8.cu, allowing RMSNorm and INT8
-// activation quantization to fuse into one register-resident pass over the 2048-wide hidden state (8 warps x 256).
 __device__ __forceinline__ void rotate_group_256(float (&x)[8]) {
 #pragma unroll
   for (int b = 0; b < 2; ++b) {
@@ -35,7 +32,6 @@ __device__ __forceinline__ void rotate_group_256(float (&x)[8]) {
   }
 }
 
-// Fused RMSNorm(v, norm_w) -> 256-wide ConvRot -> per-row symmetric INT8 quantization (256 threads = 8 warps x 8 regs).
 __device__ __forceinline__ void rms_norm_rotate_quantize(float (&v)[8], float ss, const float* __restrict__ norm_w,
                                                          std::int8_t* __restrict__ dst_row,
                                                          float* __restrict__ scale_out, float (&wbuf_ss)[8],
@@ -114,7 +110,7 @@ __global__ void build_rope_kernel(int B, int T, int H, int W, float2* __restrict
 }
 
 __global__ void __launch_bounds__(256)
-embed_and_norm0_quant_kernel(const float* __restrict__ z, int /*B*/, int T, int H, int W, bool apply_post_quant,
+embed_and_norm0_quant_kernel(const float* __restrict__ z, int  , int T, int H, int W, bool apply_post_quant,
                              StaticWeights sw, __half* __restrict__ x_out, std::int8_t* __restrict__ q_codes,
                              float* __restrict__ q_scale) {
   const int num_patches = T * H * W, rows_per_tile = num_patches + k_dec_suffix_tokens;
@@ -162,7 +158,7 @@ embed_and_norm0_quant_kernel(const float* __restrict__ z, int /*B*/, int T, int 
 
 template <int GroupSize>
 __global__ void __launch_bounds__(256)
-embed_and_norm0_quant_int4_kernel(const float* __restrict__ z, int /*B*/, int T, int H, int W, bool apply_post_quant,
+embed_and_norm0_quant_int4_kernel(const float* __restrict__ z, int  , int T, int H, int W, bool apply_post_quant,
                                   StaticWeights sw, __half* __restrict__ x_out, std::uint8_t* __restrict__ q_codes,
                                   __half* __restrict__ q_scale_gn, int scale_stride) {
   constexpr int kLanes = GroupSize / 8;
@@ -369,10 +365,6 @@ __global__ void denorm_pack_tiles_kernel(const float* __restrict__ latent, const
   dev_z[idx] = fmaf(val, stdv[c], mean[c]);
 }
 
-
-// Unified TileShare transition after layer k-1: lock-free weighted FP32 accumulation across tile groups
-// [tg, tg+B). Single-pass (tg==0 && is_last) skips x_accum_f32; multi-pass low-VRAM accumulates exact FP32 in the same
-// ascending tile order so 1 GiB low-VRAM matches 24 GB bit-for-bit, fusing RMSNorm + H_128 + INT4 quant on is_last.
 __global__ void __launch_bounds__(256)
 tileshare_blend_x_norm_quant_int4_kernel(const __half* __restrict__ x_tile, const int* __restrict__ ts_offsets,
                                          const TileCover* __restrict__ ts_covers, int tg, int B, int T, int h_lat,
@@ -476,7 +468,7 @@ tileshare_blend_x_norm_quant_int4_kernel(const __half* __restrict__ x_tile, cons
   if (lane_in_grp == 0) q_scale_gn[std::size_t(grp) * scale_stride + row_s] = sh;
 }
 
-}  // namespace
+}
 
 void launch_build_rope(int B, int T, int H, int W, float2* rope, std::int32_t* segs, cudaStream_t stream) {
   const std::size_t total_rows = std::size_t(B) * (T * H * W + k_dec_suffix_tokens);
@@ -494,7 +486,7 @@ void launch_embed_norm0_quant(const float* z, int B, int T, int H, int W, bool a
 }
 
 void launch_embed_norm0_quant_int4(const float* z, int B, int T, int H, int W, bool apply_post_quant,
-                                   const StaticWeights& sw, int /*group*/, __half* x_out, std::uint8_t* q_codes,
+                                   const StaticWeights& sw, int  , __half* x_out, std::uint8_t* q_codes,
                                    __half* q_scale_gn, int scale_stride, cudaStream_t stream) {
   const int total_rows = B * (T * H * W + k_dec_suffix_tokens);
   embed_and_norm0_quant_int4_kernel<128><<<total_rows, 256, 0, stream>>>(
@@ -573,4 +565,4 @@ void launch_denorm_pack_tiles(const float* latent, const float* mean, const floa
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace h3::vae
+}

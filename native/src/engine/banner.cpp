@@ -10,7 +10,7 @@
 namespace h3::engine {
 namespace {
 
-constexpr int label_width = 9;  // "attention"
+constexpr int label_width = 9;
 constexpr int mark_rows = 5;
 
 std::string scale_text(double scale) {
@@ -30,7 +30,6 @@ std::string join(const std::vector<Item>& items, std::string_view sep, auto&& te
 
 std::string gb(std::size_t bytes) { return std::format("{:.1f} GB", double(bytes) / 1e9); }
 
-// 5-row x 10-col pure-monochrome Bayer dither-to-solid square matching sfumato-mark-dark.svg (1:1 visual aspect).
 std::string bayer_row_colour(int row) {
   if ((row & 1) == 0) {
     return std::format("  {}\xc2\xb7 {}\xe2\x96\x91 {}\xe2\x96\x92 {}\xe2\x96\x93{}\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88{}   ",
@@ -45,7 +44,7 @@ std::string_view bayer_row_ascii(int row) {
   return (row & 1) == 0 ? std::string_view("  . : = +###   ") : std::string_view("   : = +####   ");
 }
 
-}  // namespace
+}
 
 bool has_colour(int fd) { return os::is_tty(fd) && os::env_var("NO_COLOR").empty(); }
 
@@ -87,7 +86,7 @@ std::string banner(const Banner& b) {
       {"memory", memory},
   }};
 
-  constexpr std::string_view blank = "               ";  // 15 spaces
+  constexpr std::string_view blank = "               ";
   auto gutter = [&](int row) -> std::string {
     if (row >= mark_rows) return std::string(blank);
     return b.is_colour ? bayer_row_colour(row) : std::string(bayer_row_ascii(row));
@@ -133,4 +132,4 @@ std::string render_line(const RenderLine& r) {
   return line;
 }
 
-}  // namespace h3::engine
+}

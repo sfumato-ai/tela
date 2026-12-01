@@ -1,4 +1,3 @@
-// Cross-platform OS boundary (Linux + Windows): all OS-specific headers stay inside this translation unit.
 #include "core/os.h"
 
 #include <algorithm>
@@ -38,7 +37,6 @@ namespace fs = std::filesystem;
 
 constexpr std::size_t kHugePage = std::size_t(2) << 20;
 
-// H3_HOST_RAM_MB overrides reported host RAM so low-RAM streaming paths can be tested on larger machines.
 std::size_t host_mem_override_bytes() noexcept {
   const std::string env = env_var("H3_HOST_RAM_MB");
   if (env.empty()) return 0;
@@ -106,8 +104,6 @@ std::wstring utf8_to_wide(const std::string& s) {
   return out;
 }
 
-// Windows CreateProcessW passes a single command line parsed by CommandLineToArgvW; quoting per Microsoft CRT
-// rules preserves spaces, tabs, quotes, and trailing backslashes without invoking cmd.exe.
 std::wstring quote_win_arg(const std::wstring& arg) {
   if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) return arg;
   std::wstring out = L"\"";
@@ -132,9 +128,7 @@ std::wstring quote_win_arg(const std::wstring& arg) {
 }
 #endif
 
-}  // namespace
-
-// ---- MappedFile -----------------------------------------------------------------------------------------------------
+}
 
 MappedFile::MappedFile(const fs::path& path) {
 #ifdef _WIN32
@@ -189,7 +183,7 @@ MappedFile::MappedFile(const fs::path& path) {
   }
   void* view = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
   const int err = errno;
-  ::close(fd);  // the mapping outlives the file descriptor
+  ::close(fd);
   if (view == MAP_FAILED) {
     size_ = 0;
     throw std::runtime_error(path.string() + ": cannot map: " + std::strerror(err));
@@ -273,8 +267,6 @@ void MappedFile::advise_dontneed(std::size_t offset, std::size_t bytes) const no
 #endif
 }
 
-// ---- Process --------------------------------------------------------------------------------------------------------
-
 Process::Process(const std::vector<std::string>& args, bool pipe_stdin, bool pipe_stdout, bool merge_stderr) {
   if (args.empty()) throw std::invalid_argument("os::Process: empty argv");
   name_ = args[0];
@@ -337,7 +329,6 @@ Process::Process(const std::vector<std::string>& args, bool pipe_stdin, bool pip
   for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
   argv.push_back(nullptr);
 
-  // Use posix_spawnp (vfork-based) instead of fork() to avoid CUDA page-table COW stalls.
   posix_spawn_file_actions_t actions;
   if (posix_spawn_file_actions_init(&actions) != 0) {
     close_pipes();
@@ -470,13 +461,10 @@ int Process::finish() {
 #endif
 }
 
-// ---- Hugepage-aligned host RAM --------------------------------------------------------------------------------------
-
 void* alloc_hugepage(std::size_t bytes) {
   if (bytes == 0) throw std::invalid_argument("alloc_hugepage: size must be nonzero");
 #ifdef _WIN32
-  // VirtualAlloc returns 64 KiB-aligned addresses; adding kHugePage (2 MiB) guarantees at least 64 KiB of
-  // headroom before the 2 MiB-aligned start so the original base pointer can be stashed at start[-1] for VirtualFree.
+
   const std::size_t span = bytes + kHugePage;
   void* raw = VirtualAlloc(nullptr, span, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
   if (!raw) throw std::runtime_error("alloc_hugepage: VirtualAlloc of " + std::to_string(span) + " bytes failed");
@@ -485,8 +473,7 @@ void* alloc_hugepage(std::size_t bytes) {
   reinterpret_cast<void**>(start)[-1] = raw;
   return reinterpret_cast<void*>(start);
 #else
-  // Map one huge page more than needed and trim both page-aligned ends so the region starts on a 2 MiB
-  // boundary and Linux transparent hugepages can back it cleanly (fewer faults and faster cudaHostRegister).
+
   const std::size_t mapped = round_up_page(bytes);
   const std::size_t span = mapped + kHugePage;
   void* raw = ::mmap(nullptr, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -512,8 +499,6 @@ void free_hugepage(void* ptr, std::size_t bytes) noexcept {
   ::munmap(ptr, round_up_page(bytes));
 #endif
 }
-
-// ---- Host memory, TTY, paths, env, process --------------------------------------------------------------------------
 
 std::size_t host_mem_total_bytes() noexcept {
   if (const std::size_t over = host_mem_override_bytes(); over > 0) return over;
@@ -681,4 +666,4 @@ int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin
   return proc.finish();
 }
 
-}  // namespace h3::os
+}

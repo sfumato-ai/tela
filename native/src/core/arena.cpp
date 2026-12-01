@@ -1,4 +1,3 @@
-// Render-lifetime device memory: placement by lifetime and the one allocation behind it.
 #include "core/arena.h"
 
 #include <cuda_runtime.h>
@@ -15,7 +14,7 @@ namespace {
 
 bool is_overlapping(const Slot& a, const Slot& b) { return a.first <= b.last && b.first <= a.last; }
 
-}  // namespace
+}
 
 Placement place(std::span<const Slot> slots, std::size_t align) {
   if (align == 0 || (align & (align - 1)) != 0) throw std::invalid_argument("place: alignment must be a power of two");
@@ -32,8 +31,7 @@ Placement place(std::span<const Slot> slots, std::size_t align) {
   result.offsets.assign(slots.size(), 0);
   std::vector<std::size_t> placed;
   for (std::size_t i : order) {
-    // Walk the byte ranges of the placed slots that are alive at the same time, lowest first, and take the first
-    // gap that holds this slot: the lowest aligned offset that overlaps none of them.
+
     std::vector<std::size_t> rivals;
     for (std::size_t j : placed)
       if (is_overlapping(slots[i], slots[j])) rivals.push_back(j);
@@ -57,7 +55,7 @@ Arena::~Arena() {
 
 void Arena::resize(std::size_t bytes) {
   if (bytes == capacity_) return;
-  release();  // free first: the old buffer's room is available to the new one
+  release();
   if (bytes == 0) return;
   void* memory = nullptr;
   CUDA_CHECK(cudaMalloc(&memory, bytes));
@@ -71,4 +69,4 @@ void Arena::release() {
   capacity_ = 0;
 }
 
-}  // namespace h3
+}

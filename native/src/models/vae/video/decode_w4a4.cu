@@ -1,4 +1,3 @@
-// Fused W4A4 ViT3D decoder GEMM kernels (DualSwiGLU+H_128+INT4 quant and GEMM+bias+scaled residual add).
 #include "models/vae/video/decode_common.cuh"
 #include "kernels/attn/common/ptx.cuh"
 
@@ -12,31 +11,29 @@ namespace {
 namespace ptx = h3::attn::ptx;
 namespace w4 = h3::linear::int4::detail;
 
-
 // BM=64, BN=256 (128 gate + 128 up), BK=128, 2-stage (41.2 KB -> 2 CTAs/SM with 100 KB carveout, 0 spills):
-// Hoists fa0[2][4] + fa1[2][4] once outside ni2, uses __frcp_rn for SwiGLU, and fuses H_128 + INT4 quant directly in smem
-// so w2 runs at GroupSize=128 (2x IMMA per dequant, zero [M,16384] HBM roundtrip).
+
 struct DecW4Swi128Smem {
   union {
     struct {
-      alignas(128) std::uint8_t A[2][64 * 64];     // 8 KB
-      alignas(128) std::uint8_t B[2][256 * 64];    // 32 KB
-      alignas(128) __half sA[2][64];               // 256 B
-      alignas(128) __half sB[2][256];              // 1024 B
+      alignas(128) std::uint8_t A[2][64 * 64];
+      alignas(128) std::uint8_t B[2][256 * 64];
+      alignas(128) __half sA[2][64];
+      alignas(128) __half sB[2][256];
     } main;
-    alignas(128) float epi[64][132];               // 33.8 KB
+    alignas(128) float epi[64][132];
   };
 };
 
 struct DecW4ResSmem {
   union {
     struct {
-      alignas(128) std::uint8_t A[2][128 * 64];    // 16 KB
-      alignas(128) std::uint8_t B[2][128 * 64];    // 16 KB
-      alignas(128) __half sA[2][2][128];           // 1 KB
-      alignas(128) __half sB[2][2][128];           // 1 KB
+      alignas(128) std::uint8_t A[2][128 * 64];
+      alignas(128) std::uint8_t B[2][128 * 64];
+      alignas(128) __half sA[2][2][128];
+      alignas(128) __half sB[2][2][128];
     } main;
-    alignas(128) __half epi_h[128][136];           // 34.8 KB
+    alignas(128) __half epi_h[128][136];
   };
 };
 
@@ -92,7 +89,7 @@ gemm_dec_w4a4_swiglu_quant_kernel(const std::uint8_t* __restrict__ q_x, const __
 
   issue_stage(0, 0);
 
-  float acc[2][16][4] = {};  // [mi=0..1][ni=0..7 gate, 8..15 up][4]
+  float acc[2][16][4] = {};
 
   for (int kt = 0; kt < num_k; ++kt) {
     ptx::cp_wait<0>();
@@ -177,7 +174,6 @@ gemm_dec_w4a4_swiglu_quant_kernel(const std::uint8_t* __restrict__ q_x, const __
   }
 }
 
-// Fused W4A4 (group 64 or 128, rank 0) GEMM + bias + scaled residual add into FP16 x_inout [M, N],
 // using dynamic smem (34.8 KB) + 100 KB carveout -> 2 CTAs/SM, hoisted fa0/fa1 in GroupSize=128, 0 spills.
 template <int GroupSize>
 __global__ void __launch_bounds__(128, 2)
@@ -365,7 +361,7 @@ gemm_dec_w4a4_res_kernel(const std::uint8_t* __restrict__ q_x, const __half* __r
   }
 }
 
-}  // namespace
+}
 
 void launch_dec_w4a4_swiglu_quant(const std::uint8_t* q_x, const __half* s_x, int s_x_stride,
                                   const std::uint8_t* q_w, const __half* s_w, const __nv_bfloat16* bias,
@@ -402,4 +398,4 @@ void launch_dec_w4a4_res(const std::uint8_t* q_x, const __half* s_x, int s_x_str
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace h3::vae
+}

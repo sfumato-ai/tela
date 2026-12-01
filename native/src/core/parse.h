@@ -1,4 +1,3 @@
-// Shared parsing, string, GPU-name, and default-path helpers used across engine, CLI, doctor, and serve.
 #pragma once
 
 #include "core/os.h"
@@ -19,12 +18,10 @@
 
 namespace h3::parse {
 
-// Every error of every seam reads "key=value: reason", so the user always sees which setting was wrong.
 [[noreturn]] inline void fail(std::string_view key, std::string_view value, const std::string& why) {
   throw std::runtime_error(std::string(key) + "=" + std::string(value) + ": " + why);
 }
 
-// One number read from `text`, the whole value or one piece of it (`value` is what the error shows). A float must be finite.
 template <class T>
 T number(std::string_view key, std::string_view value, std::string_view text) {
   T parsed{};
@@ -37,8 +34,6 @@ T number(std::string_view key, std::string_view value, std::string_view text) {
   return parsed;
 }
 
-// An enum's names live in one table next to the enum, as {text, choice} pairs. `named` reads the table to parse
-// (`text` is the whole value, or one piece of it), `name_of` reads it to print, so the two can never disagree.
 template <class T, std::size_t N>
 T named(std::string_view key, std::string_view value, const std::pair<std::string_view, T> (&names)[N],
         std::optional<std::string_view> text = std::nullopt) {
@@ -94,7 +89,6 @@ inline std::string clean_gpu_name(std::string_view raw) {
   return std::string(raw);
 }
 
-// Resolution order: explicit --models -> $TELA_MODELS -> $H3_MODELS -> ~/.tela/models -> ~/ComfyUI/models.
 inline std::filesystem::path resolve_models_dir(const std::filesystem::path& explicit_dir = {}) {
   namespace fs = std::filesystem;
   if (!explicit_dir.empty()) return explicit_dir;
@@ -122,4 +116,4 @@ inline bool default_preload_codecs() {
   return parse_bool_env("TELA_PRELOAD_CODECS", "H3_PRELOAD_CODECS").value_or(false);
 }
 
-}  // namespace h3::parse
+}

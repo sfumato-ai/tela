@@ -1,4 +1,3 @@
-// The video VAE 3D causal CNN encoder: tiled RGB24 (or FP16 model_in) to normalized [24, T_lat, H/16, W/16] latents.
 #include "models/vae/video/config.h"
 #include "models/vae/video/vae.h"
 
@@ -28,7 +27,7 @@ constexpr int k_time_down[k_levels] = {1, 2, 2, 1, 1, 1};
 
 struct ConvSpec {
   std::string name;
-  int k = 0, c = 0, t = 0, r = 0, s = 0, level = -1;  // -1 conv_in, 0..5 down[level], 6 conv_out/quant_conv
+  int k = 0, c = 0, t = 0, r = 0, s = 0, level = -1;
   bool is_1x1 = false;
   std::size_t weight_off = 0, bias_off = 0;
 };
@@ -77,7 +76,6 @@ EncodeScratch carve_encode(Bump& b, const EncodePlan& p, std::size_t weights_byt
   EncodeScratch s;
   s.weights = b.alloc<std::byte>(weights_bytes);
 
-  // Raw FP16 weight staging runs before activation buffers are used, so it overlaps the activation arena.
   Bump stage = b.fork();
   s.staging = stage.alloc<std::byte>(max_raw_conv_bytes);
 
@@ -87,8 +85,7 @@ EncodeScratch carve_encode(Bump& b, const EncodePlan& p, std::size_t weights_byt
   s.buf_b = act.alloc<__half>(ab_elems);
   const conv::Shape s0{p.batch_max, p.d_chunk, p.th, p.tw, 128};
   const conv::Pad p0{p.single ? 0 : 2, 1, 1, 1, 1};
-  // nin_shortcut only runs at levels >= 1 (down0 has cin==cout==128), where conv::prepare needs at most half
-  // of level-0's buf_prep. Placing buf_short in the tail of buf_prep past level >= 1's prep footprint saves 136-272 MiB.
+
   const std::size_t prep_lvl0 = std::max({
       conv::prepared_bytes(f0, s0, p0, 128),
       conv::prepared_bytes(conv::Format::int8_rot, s0, p0, 128),
@@ -110,7 +107,7 @@ EncodeScratch carve_encode(Bump& b, const EncodePlan& p, std::size_t weights_byt
   s.buf_stats = reinterpret_cast<float*>(act.alloc<std::byte>(conv::stats_bytes(s0, k_groups)));
   s.buf_moments = reinterpret_cast<float*>(act.alloc<std::byte>(conv::moments_bytes(p.batch_max * p.d_chunk, k_groups)));
   s.buf_tile_in = act.alloc<__half>(std::size_t(p.batch_max) * p.d_chunk * p.th * p.tw * k_rgb_channels);
-  // Always reserve the larger FP16 chunk input so scratch_bytes() covers both RGB24 and model_in callers.
+
   s.buf_chunk_in = act.alloc<std::byte>(std::size_t(p.d_chunk) * p.height * p.width * k_rgb_channels * sizeof(__half));
   s.buf_coords = act.alloc<TileCoord>(std::size_t(p.ny) * p.nx);
   const int d_lat_c = p.single ? 1 : 5;
@@ -121,7 +118,6 @@ EncodeScratch carve_encode(Bump& b, const EncodePlan& p, std::size_t weights_byt
   return s;
 }
 
-// Matches MiniMaxH3VideoVAE._normalize_pixels in FP16: x.add(1.0).mul_(0.5).sub_(mean).div_(std).
 __device__ __forceinline__ __half normalize_fp16(__half x, int c) {
   constexpr float mean[3] = {k_imagenet_mean[0], k_imagenet_mean[1], k_imagenet_mean[2]};
   constexpr float stdv[3] = {k_imagenet_std[0], k_imagenet_std[1], k_imagenet_std[2]};
@@ -168,7 +164,6 @@ EncodeTap capture_tap(const std::string& name, const __half* dev, conv::Shape s,
   return {.name = name, .c = s.c, .t = s.d, .h = s.h, .w = s.w, .values = ndhwc_to_cdhw(tmp.data(), s.d, s.h, s.w, s.c)};
 }
 
-// Matches MiniMaxH3VideoVAE.blend in FP16 along dim=-2 or dim=-1 on [C, T, H, W].
 void blend_tile_y(const std::vector<__half>& prev, std::vector<__half>& cur, int C, int T, int H_prev, int H_cur,
                   int W, int overlap) {
   const int ext = std::min({H_prev, H_cur, overlap});
@@ -255,7 +250,7 @@ void stitch_chunk(const std::vector<std::vector<__half>>& raw_tiles, const Encod
   }
 }
 
-}  // namespace
+}
 
 struct Encoder::Impl {
   EncodePrecision precision = EncodePrecision::fp16;
@@ -268,7 +263,7 @@ struct Encoder::Impl {
   int down_conv[k_levels]{};
   std::array<float, k_latent_channels> latents_mean{}, latents_std{};
   std::unique_ptr<Pinned> pinned;
-  // Reusable page-locked staging buffers for Video VAE encoder H2D chunk upload and D2H tile readback.
+
   struct PinnedBuf {
     std::unique_ptr<Pinned> mem;
     std::size_t cap = 0;
@@ -286,8 +281,7 @@ struct Encoder::Impl {
 
   conv::Format format_of(const ConvSpec& s) const {
     if (precision == EncodePrecision::int8_levels01 && s.level >= 0 && s.level <= 5 && !s.is_1x1) {
-      // down0.block0.conv1 has extreme spatial outliers (pix_norm max/rms = 16.9x); keep it FP16 and run all
-      // remaining 3x3x3 convs across levels 0-5 in block-256 ConvRot INT8.
+
       if (s.name == "encoder.down.0.block.0.conv1") return conv::Format::fp16;
       return conv::Format::int8_rot;
     }
@@ -312,8 +306,6 @@ struct Encoder::Impl {
     return b.bytes();
   }
 
-  // Pick the largest spatial tile batch fitting within `limit` (0 = unlimited default: B=2 guide, B=16 sheet).
-  // Stepping guide B=2 -> B=1 drops scratch from ~2,189 MiB to <= 1,250 MiB with bit-identical latents.
   EncodePlan select_plan(int count, int height, int width, std::size_t limit) const {
     const EncodePlan full = make_encode_plan(count, height, width);
     if (limit == 0 || measure_plan(full) <= limit) return full;
@@ -362,7 +354,7 @@ struct Encoder::Impl {
                             std::vector<EncodeTap>* taps) const {
     const int front = cur.d == 1 ? 0 : 2;
     const conv::Pad pad_same{front, 1, 1, 1, 1}, pad_down{front, 0, 1, 0, 1}, pad_zero{};
-    // Restrict fused FP32 atomic GroupNorm moments and FP16-acc Conv3D to int8_levels01 so fp16 stays bit-stable.
+
     const bool fast_mode = (precision == EncodePrecision::int8_levels01);
 
     run_conv(dc[conv_in_idx], x_in, cur, nullptr, pad_same, 1, 1, nullptr, ws.buf_a, ws, stream, false, fast_mode, fast_mode);
@@ -567,4 +559,4 @@ std::vector<float> Encoder::encode_model_in(const __half* model_in, int count, i
   return impl_->encode_impl<true>(model_in, count, height, width, scratch, scratch_size, stream, taps);
 }
 
-}  // namespace h3::vae
+}

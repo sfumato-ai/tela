@@ -1,4 +1,3 @@
-// The checkpoint's names for the model's linears: what LoRA keys are checked against and what the load walks.
 #include "core/config.h"
 #include "models/dit/model.h"
 
@@ -8,7 +7,6 @@ namespace h3::model {
 
 namespace {
 
-// The token refiner's linears have the blocks' shapes: heads * head_dim wide attention, FC1 writing both SwiGLU halves.
 void add_block_linears(std::vector<lora::Linear>& out, const std::string& prefix) {
   constexpr int attention = heads * head_dim;
   out.push_back({prefix + "attn.qkv_proj", 3 * attention, hidden});
@@ -17,7 +15,7 @@ void add_block_linears(std::vector<lora::Linear>& out, const std::string& prefix
   out.push_back({prefix + "mlp.fc2", hidden, ffn});
 }
 
-}  // namespace
+}
 
 std::vector<lora::Linear> linears() {
   std::vector<lora::Linear> out;
@@ -28,4 +26,4 @@ std::vector<lora::Linear> linears() {
   return out;
 }
 
-}  // namespace h3::model
+}

@@ -1,5 +1,3 @@
-// The encoders' pictures: PyTorch's "area" resize and Pillow's 8-bit Lanczos, ported operation for operation so the
-// result equals the reference's bytes.
 #include "models/vae/video/config.h"
 #include "models/vae/video/vae.h"
 
@@ -14,7 +12,7 @@
 namespace h3::vae {
 namespace {
 
-constexpr int k_precision_bits = 32 - 8 - 2;  // Pillow's fixed point for 8-bit images
+constexpr int k_precision_bits = 32 - 8 - 2;
 
 template <class F>
 void parallel_for(int n, F&& body) {
@@ -40,12 +38,9 @@ void run_rows(int n, bool parallel, F&& body) {
 double sinc(double x) { return x == 0.0 ? 1.0 : std::sin(x * std::numbers::pi) / (x * std::numbers::pi); }
 double lanczos(double x) { return -3.0 <= x && x < 3.0 ? sinc(x) * sinc(x / 3) : 0.0; }
 
-// Pillow's precompute_coeffs + normalize_coeffs_8bpc (Resample.c) for one axis: output pixel i reads `count[i]`
-// inputs from `first[i]` with integer weights in 2^22ths. The window's ends are truncated toward zero as C's (int) cast
-// does, and the weights are normalised in doubles before the rounding to fixed point, so every weight is Pillow's.
 struct Taps {
   int size = 0;
-  std::vector<int> first, count, weight;  // weight: [out, size]
+  std::vector<int> first, count, weight;
 };
 
 Taps make_taps(int in, int out) {
@@ -72,7 +67,6 @@ Taps make_taps(int in, int out) {
 
 std::uint8_t clip8(int v) { return static_cast<std::uint8_t>(std::clamp(v >> k_precision_bits, 0, 255)); }
 
-// Horizontal pass of Pillow's two-pass RGB24 Lanczos resize.
 void resample_rows(const std::uint8_t* in, int in_w, int rows, const Taps& t, int out_w, std::uint8_t* out, bool parallel) {
   run_rows(rows, parallel, [&](int y) {
     const std::uint8_t* src = in + std::size_t(y) * in_w * k_rgb_channels;
@@ -88,7 +82,6 @@ void resample_rows(const std::uint8_t* in, int in_w, int rows, const Taps& t, in
   });
 }
 
-// Vertical pass of Pillow's two-pass RGB24 Lanczos resize.
 void resample_columns(const std::uint8_t* in, int w, const Taps& t, int out_h, std::uint8_t* out, bool parallel) {
   run_rows(out_h, parallel, [&](int y) {
     const int* k = &t.weight[std::size_t(y) * t.size];
@@ -101,9 +94,6 @@ void resample_columns(const std::uint8_t* in, int w, const Taps& t, int out_h, s
   });
 }
 
-// Image.resize(..., LANCZOS) on an RGB image: two passes, each rounding to 8 bit; an axis already at its size is
-// skipped. Pillow (Resample.c, ImagingResampleInner) runs the columns first only when the height shrinks by more pixels
-// than twice the width does; the order matters: the other one moves the guide's pixels by up to 9 levels.
 struct LanczosPlan {
   int width = 0, height = 0, w = 0, h = 0;
   bool rows_first = true;
@@ -135,10 +125,6 @@ void lanczos_into(const std::uint8_t* rgb, const LanczosPlan& p, std::uint8_t* o
   }
 }
 
-// torch.nn.functional.interpolate(mode="area") is adaptive average pooling: output i averages inputs
-// [floor(i * in / out), ceil((i + 1) * in / out)). PyTorch's CPU kernel sums the window in FP32 row by row and divides by
-// its height, then by its width; the frames are FP32 u / 255 and go back to 8 bit as numpy's clip(255 * x).astype(uint8),
-// which truncates. Doing the same operations in the same order gives the same bytes.
 void area_into(const std::uint8_t* rgb, int width, int height, int w, int h, std::uint8_t* out, bool parallel) {
   run_rows(h, parallel, [&](int oy) {
     const int y0 = oy * height / h, y1 = ((oy + 1) * height + h - 1) / h;
@@ -162,7 +148,7 @@ void check_dims(int width, int height, int w, int h, const char* what) {
                              std::to_string(height) + " -> " + std::to_string(w) + "x" + std::to_string(h));
 }
 
-}  // namespace
+}
 
 std::vector<std::uint8_t> fit_guide(const std::uint8_t* frames, int count, int width, int height, int feed_w, int feed_h,
                                     int w, int h) {
@@ -189,8 +175,8 @@ std::vector<std::uint8_t> fit_sheet(const std::uint8_t* rgb, int width, int heig
   check_dims(width, height, w, h, "sheet");
   const LanczosPlan plan = make_lanczos_plan(width, height, w, h);
   std::vector<std::uint8_t> out(std::size_t(h) * w * k_rgb_channels), mid;
-  lanczos_into(rgb, plan, out.data(), mid, /*parallel=*/true);
+  lanczos_into(rgb, plan, out.data(), mid,  true);
   return out;
 }
 
-}  // namespace h3::vae
+}

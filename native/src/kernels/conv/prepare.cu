@@ -1,5 +1,3 @@
-// The encoder's per-frame GroupNorm statistics and the pass that writes a convolution's padded input (normalised,
-// activated, reflected, zero-filled, coded in FP16 or INT8), Path::base.
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/conv/conv.h"
@@ -12,8 +10,8 @@ namespace h3::conv {
 namespace {
 
 constexpr int block_threads = 256;
-constexpr int vector_width = 8;      // channels per 16-byte FP16 load
-constexpr int rows_per_thread = 32;  // rows one thread visits in a block of the statistics, magnitude and write passes
+constexpr int vector_width = 8;
+constexpr int rows_per_thread = 32;
 constexpr int max_channels = block_threads * vector_width;
 constexpr std::size_t alignment = 256;
 constexpr float int8_max = 127.f;
@@ -32,8 +30,6 @@ __device__ Floats8 unpack(uint4 raw) {
   return out;
 }
 
-// A pixel's channels from `first`: one 16-byte load when the row is a multiple of 8 channels wide, else element
-// by element with zeros past the end (conv_in's 3 channels).
 __device__ Floats8 load(const __half* pixel, int vector, int channels) {
   if (channels % vector_width == 0) return unpack(reinterpret_cast<const uint4*>(pixel)[vector]);
   Floats8 out;
@@ -44,7 +40,6 @@ __device__ Floats8 load(const __half* pixel, int vector, int channels) {
   return out;
 }
 
-// What a pass over one frame needs per channel: silu((x - mean) * scale + beta), scale = rstd * gamma.
 struct Affine {
   float mean[vector_width], scale[vector_width], beta[vector_width];
 };
@@ -66,18 +61,11 @@ __device__ __forceinline__ float activate(const Affine& a, int i, float x) {
 
 __device__ int reflect(int i, int n) { return i < 0 ? -i : i >= n ? 2 * n - 2 - i : i; }
 
-// What the passes share, as kernel parameters. `rows` is one frame's h * w.
 struct Job {
   int d, h, w, c, groups, channels;
   Pad pad;
 };
 
-// ---- statistics -------------------------------------------------------------------------------------------------
-
-// A block reads `rows_per_thread` rows per thread of one frame and keeps each channel as a running Welford mean
-// and sum of squared deviations (the count stays under 32, so the FP32 state is accurate to a few ulp). Then the
-// threads that hold the same channel merge (Chan), the channels of a group merge, and the block writes one (mean, M2)
-// per group. The variance is always taken about the mean: no E[x^2] - E[x]^2.
 __global__ void __launch_bounds__(block_threads)
 partial_kernel(const uint4* __restrict__ x, int rows, int vectors, int groups, float2* __restrict__ partial) {
   __shared__ float mean_of[max_channels], m2_of[max_channels];
@@ -99,7 +87,6 @@ partial_kernel(const uint4* __restrict__ x, int rows, int vectors, int groups, f
   for (int i = 0; i < vector_width; ++i) mean_of[threadIdx.x * vector_width + i] = mean[i], m2_of[threadIdx.x * vector_width + i] = m2[i];
   __syncthreads();
 
-  // The thread j of a row-set holds channel `channel` at (j * vectors + lane) * 8 + i; its count is the rows it visited.
   const int chunk_rows = last - first;
   float channel_mean[max_channels / block_threads], channel_m2[max_channels / block_threads];
 #pragma unroll
@@ -127,7 +114,6 @@ partial_kernel(const uint4* __restrict__ x, int rows, int vectors, int groups, f
   }
   __syncthreads();
 
-  // Every channel of a group has seen the same `chunk_rows` rows, so merging k channels with one more is a 1/(k+1) step.
   const int group = threadIdx.x, per_group = channels / groups;
   if (group < groups) {
     float merged_mean = mean_of[group * per_group], merged_m2 = m2_of[group * per_group];
@@ -140,7 +126,6 @@ partial_kernel(const uint4* __restrict__ x, int rows, int vectors, int groups, f
   }
 }
 
-// One block per frame; a thread per (group, slice of chunks), the slices merged by the first one, all in FP64.
 __global__ void finalize_kernel(const float2* __restrict__ partial, int rows, int chunks, int chunk_rows, int groups,
                                 int per_group, float eps, float2* __restrict__ stats) {
   __shared__ double mean_of[block_threads], m2_of[block_threads], n_of[block_threads];
@@ -168,10 +153,6 @@ __global__ void finalize_kernel(const float2* __restrict__ partial, int rows, in
   stats[frame * groups + group] = make_float2(float(mean), float(1.0 / sqrt(m2 / n + double(eps))));
 }
 
-// ---- prepare ----------------------------------------------------------------------------------------------------
-
-// Normalized block Walsh-Hadamard along channels (block width = min(C, 256) so C=512,1024 stay warp-local):
-// 3 in-register stages over the thread's 8 channels, then log2(rot_vecs) warp-shuffle stages within each warp.
 __device__ __forceinline__ Floats8 hadamard(Floats8 v, int lane, int vectors) {
 #pragma unroll
   for (int i = 0; i < vector_width; i += 2) {
@@ -208,8 +189,6 @@ __device__ __forceinline__ Floats8 hadamard(Floats8 v, int lane, int vectors) {
   return v;
 }
 
-// The largest |value| of the item, over the frames the next convolution reads (padding repeats or zeroes them).
-// A non-negative float orders like its bits, so one atomic max per block on the bits is a float max.
 template <bool is_rot, int row_stride = 1>
 __global__ void __launch_bounds__(block_threads)
 magnitude_kernel(Job job, const __half* __restrict__ x, const float2* __restrict__ stats, const __half* __restrict__ gamma,
@@ -258,9 +237,6 @@ __device__ __forceinline__ uint2 pack_int8(const Floats8& v, float inverse) {
   return make_uint2(word[0], word[1]);
 }
 
-// One thread per output pixel vector, rows strided by the block's row-sets so a thread keeps its channels (and so
-// its statistics, held in registers) for the whole walk. The scale of an item is written by that item's first block, from
-// the same amax every block reads, so no block waits for another.
 template <bool is_int8, bool is_rot>
 __global__ void __launch_bounds__(block_threads)
 write_kernel(Job job, const __half* __restrict__ x, const float2* __restrict__ stats, const __half* __restrict__ gamma,
@@ -301,8 +277,6 @@ write_kernel(Job job, const __half* __restrict__ x, const float2* __restrict__ s
   }
 }
 
-// ---- host -------------------------------------------------------------------------------------------------------
-
 [[noreturn]] void unknown(Path path) {
   throw std::invalid_argument("conv: no prepare kernels for path " + std::to_string(int(path)));
 }
@@ -315,7 +289,6 @@ void require_aligned(const void* pointer, const char* name) {
   require(reinterpret_cast<std::uintptr_t>(pointer) % 16 == 0, (std::string(name) + " needs a 16-byte aligned pointer").c_str());
 }
 
-// The vectors per row the kernels walk with one 256-thread block: they must tile it.
 int vectors_of(int channels) {
   require(channels > 0, "channels must be positive");
   const int vectors = div_up(channels, vector_width);
@@ -323,7 +296,6 @@ int vectors_of(int channels) {
   return vectors;
 }
 
-// The chunks of rows one frame's statistics are cut into, one block each.
 struct Chunks {
   int rows, vectors, chunk_rows, count;
 };
@@ -348,7 +320,7 @@ std::size_t codes_bytes(Format format, Shape x, Pad pad, int channels) {
   return round_up(std::size_t(y.n) * y.d * y.h * y.w * y.c * (format == Format::fp16 ? sizeof(__half) : sizeof(std::int8_t)), alignment);
 }
 
-}  // namespace
+}
 
 std::size_t stats_bytes(Shape x, int groups) {
   const Chunks chunks = chunks_of(x, groups);
@@ -379,7 +351,7 @@ void stats(Path path, const __half* x, Shape shape, int groups, float eps, float
 }
 
 std::size_t prepared_bytes(Format format, Shape x, Pad pad, int channels) {
-  const std::size_t scales = is_int8_format(format) ? 2 * std::size_t(x.n) * sizeof(float) : 0;  // the scale and the amax it comes from
+  const std::size_t scales = is_int8_format(format) ? 2 * std::size_t(x.n) * sizeof(float) : 0;
   return codes_bytes(format, x, pad, channels) + scales;
 }
 
@@ -450,4 +422,4 @@ Input prepare(Path path, Format format, const __half* x, Shape shape, const floa
   unknown(path);
 }
 
-}  // namespace h3::conv
+}

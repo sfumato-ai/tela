@@ -1,5 +1,3 @@
-// The encoder's 3D convolution: CUTLASS's implicit-GEMM mainloop (iterators, multistage pipeline, tensor-core warp math)
-// with a shared-memory coalesced FP32 epilogue, runtime tile selection, and load-time weight codes.
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/conv/conv.h"
@@ -35,8 +33,6 @@ int device_sms() {
   return sms;
 }
 
-// ---- the operands of each format ----
-
 template <Format format, bool Fp16Acc = false>
 struct Operands;
 
@@ -48,7 +44,6 @@ struct Operands<Format::fp16, false> {
   using Math = cutlass::arch::OpMultiplyAdd;
 };
 
-// Full-rate FP16-accum MMA (mma.f16.f16.f16.f16 -> 2x Tensor Core throughput on GeForce sm_86/sm_89) for Path::fast.
 template <>
 struct Operands<Format::fp16, true> {
   using Element = cutlass::half_t;
@@ -65,25 +60,22 @@ struct Operands<Format::int8, false> {
   using Math = cutlass::arch::OpMultiplyAddSaturate;
 };
 
-// What the epilogue reads and writes. fp16 passes null scales; y [rows, k] is the NDHWC output seen as a matrix.
 struct Epilogue {
   const float* x_scale;
   const float* w_scale;
   const float* bias;
   const __half* residual;
   __half* y;
-  float* out_moments;  // optional [frames, out_groups, 2] FP32 (sum, sum_sq)
+  float* out_moments;
   int rows_per_item, rows_per_frame, rows, k, out_groups;
 };
 
-// One tile configuration: the threadblock's and each warp's share of the GEMM, and the pipeline depth.
 template <Format format, bool Fp16Acc, int block_m, int block_n, int block_k, int warp_m, int warp_n, int stages>
 struct Tile {
   using Element = typename Operands<format, Fp16Acc>::Element;
   using Accumulator = typename Operands<format, Fp16Acc>::Accumulator;
   using Layout = cutlass::layout::TensorNDHWC;
 
-  // The output element type and its epilogue are placeholders: the kernel below runs its own epilogue.
   using Output = cutlass::epilogue::thread::LinearCombination<cutlass::half_t, 8, Accumulator, float>;
   using Kernel = typename cutlass::conv::kernel::DefaultConv3dFprop<
       Element, Layout, Element, Layout, cutlass::half_t, Layout, Accumulator, cutlass::arch::OpClassTensorOp,
@@ -97,11 +89,8 @@ struct Tile {
   static_assert(Kernel::WarpCount::kK == 1, "the epilogue reads one K partition per accumulator");
 };
 
-// CUTLASS's own epilogue takes one bias vector and cannot apply per-item x_scale + per-channel w_scale.
-// Direct per-lane stores from MMA accumulators write only 16 bytes per row per transaction (half-coalesced), which
-// bottlenecks 1x1x1 and INT8 layers. After __syncthreads() the mainloop's shared memory is free, so each warp stages
 // one 16 x warp_n FP32 slice there (padded by +4 floats per row to avoid bank conflicts), then all 32 lanes read the
-// optional residual and write y via 128-bit coalesced uint4 accesses with a single rounding to FP16.
+
 template <Format format, class Tile, bool EmitMoments>
 __global__ void __launch_bounds__(Tile::threads) convolve_kernel(typename Tile::Kernel::Params params, Epilogue epilogue) {
   using Kernel = typename Tile::Kernel;
@@ -162,8 +151,6 @@ __global__ void __launch_bounds__(Tile::threads) convolve_kernel(typename Tile::
   const int global_col = warp_col0 + local_c;
   const bool col_valid = global_col < epilogue.k;
 
-  // When EmitMoments is enabled, accumulate FP32 (sum, sum_sq) per lane over all rows in a frame, warp-reduce
-  // across lanes sharing the same output group, and emit one FP32 atomicAdd per group per warp (zero FP64 throughput hit).
   int cur_frame = -1;
   float sum0 = 0.f, sq0 = 0.f, sum1 = 0.f, sq1 = 0.f;
   const int per_group = EmitMoments ? (epilogue.k / epilogue.out_groups) : 8;
@@ -172,7 +159,7 @@ __global__ void __launch_bounds__(Tile::threads) convolve_kernel(typename Tile::
   auto flush_moments = [&]() {
     if constexpr (EmitMoments) {
       if (cur_frame >= 0) {
-        // Reduce across rows_per_step lanes that share identical local_c (stride = vecs_per_row).
+
         const unsigned active = __activemask();
         if (active == 0xffffffffu) {
           if constexpr (vecs_per_row <= 16) {
@@ -348,7 +335,6 @@ void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const 
   CUDA_CHECK(cudaGetLastError());
 }
 
-// Runtime tile selection from (M, k, c, taps, stride_hw) and SM count (no architecture #if).
 template <Format format, bool Fp16Acc = false>
 void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, const __half* residual, __half* y,
               float* out_moments, int out_groups, cudaStream_t stream) {
@@ -411,10 +397,6 @@ void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, cons
   run.template operator()<128, 256, 64, 64, 3>();
 }
 
-// ---- weight codes ----
-
-// One block per output channel: its largest magnitude over the kept taps, then the codes (int8) or a plain copy (fp16),
-// laid out KTRSC with the channels past `c` zero.
 template <Format format>
 __global__ void prepare_weight_kernel(const __half* w, const __half* bias, int c, int t_all, int t_begin, Weight out) {
   using Element = std::conditional_t<format == Format::int8, std::int8_t, __half>;
@@ -450,8 +432,6 @@ __global__ void prepare_weight_kernel(const __half* w, const __half* bias, int c
   }
 }
 
-// ConvRot weight preparation: applies normalized block Walsh-Hadamard (block_c = min(c, 256)) along input
-// channels per spatial-temporal tap before per-output-channel INT8 quantization, matching prepare.cu for C <= 1024.
 __global__ void prepare_weight_rot_kernel(const __half* w, const __half* bias, int c, int t_all, int t_begin, Weight out) {
   __shared__ float buf[256];
   __shared__ float peak[8];
@@ -522,7 +502,7 @@ __global__ void finalize_moments_kernel(const float* __restrict__ moments, int g
 
 constexpr bool is_int8_format(Format format) { return format == Format::int8 || format == Format::int8_rot; }
 
-}  // namespace
+}
 
 std::size_t weight_bytes(Format format, int k, int t, int r, int s, int c) {
   const bool is_int8 = is_int8_format(format);
@@ -583,4 +563,4 @@ void convolve(Path path, Format format, const Input& x, const Weight& w, int str
     dispatch<Format::fp16, false>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
 }
 
-}  // namespace h3::conv
+}

@@ -1,4 +1,3 @@
-// Spatial tile partitioning shared by the video VAE encoder (overlap 64), video decoder (overlap 32), and image decoder (overlap 64).
 #include "models/vae/video/vae.h"
 
 #include <stdexcept>
@@ -39,4 +38,4 @@ Tiles split_tiles(int input_len, int tile_overlap_min, int tile_size, int vae_ra
           .overlap = std::move(overlaps)};
 }
 
-}  // namespace h3::vae
+}

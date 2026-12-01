@@ -1,4 +1,3 @@
-// Quantized D=64 video VAE decoder FlashAttention (INT8 QK + FP8 f16.e4m3 PV on sm_89+ / INT8 u8xs8 PV on sm_86).
 #include "models/vae/video/decode_common.cuh"
 #include "kernels/attn/common/ptx.cuh"
 
@@ -14,7 +13,7 @@ namespace ptx = h3::attn::ptx;
 
 constexpr int k_attn_tile = 64;
 constexpr float k_log2_e = 1.4426950408889634f;
-constexpr float k_dec_attn_scale_log2 = 0.125f * k_log2_e;  // 1/sqrt(64) * log2(e)
+constexpr float k_dec_attn_scale_log2 = 0.125f * k_log2_e;
 constexpr float k_fp8_v_scale = 4.0f;
 constexpr float k_fp8_v_inv_scale = 0.25f;
 
@@ -76,9 +75,6 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
   const int q_patches = gather.T * m_own;
   const int s_q = voronoi_q ? (q_patches + k_dec_suffix_tokens) : S;
 
-  // Single pass over [Q_h | K_h | V_h] per row keeps all 3 contiguous 128B lines hot in L1 and reads single-tile
-  // rope once. In Voronoi-Q TileShare mode, K/V cover the full tile (r_seg < S) while Q compacts only tile-owned queries
-  // (r_seg < s_q), eliminating duplicate overlap Q attention work without shrinking the K/V receptive field.
   float w_kmax = 0.f;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
@@ -204,7 +200,7 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
     const float v0 = __bfloat162float(sm_v[k0][d]), v1 = __bfloat162float(sm_v[k1][d]);
     std::uint8_t* dst = bufs.vt_q + (vt_tile_base + d) * k_attn_tile;
     if constexpr (IsFp8) {
-      // Fixed 0.25f e4m3 scaling covers [-1792, +1792] -> zero v_scale reduction/storage and direct FP16 PV accum.
+
       reinterpret_cast<std::uint16_t*>(dst)[lane] = ptx::pack_e4m3x2(v0 * k_fp8_v_inv_scale, v1 * k_fp8_v_inv_scale);
     } else {
       float peak = fmaxf(fabsf(v0), fabsf(v1));
@@ -226,8 +222,8 @@ __global__ void __launch_bounds__(256, 2)
 attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_out, __half* __restrict__ s_out,
                         int s_out_stride, TileShareGather gather) {
   constexpr int kStages = 3;
-  constexpr int kTileBytes = k_attn_tile * k_dec_head_dim;  // 4096 B
-  __shared__ __align__(128) std::uint8_t kv_smem[kStages * 2 * kTileBytes];  // 24,576 B
+  constexpr int kTileBytes = k_attn_tile * k_dec_head_dim;
+  __shared__ __align__(128) std::uint8_t kv_smem[kStages * 2 * kTileBytes];
   __shared__ float vs_smem[IsFp8 ? 1 : kStages][IsFp8 ? 1 : k_dec_head_dim];
 
   const int q_block = blockIdx.x, bh = blockIdx.y;
@@ -300,7 +296,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
 
   float m[2] = {-3e38f, -3e38f};
   float l[2] = {0.f, 0.f};
-  // On sm_89+ (IsFp8), accumulate PV directly in FP16 o_h[8][2] (zero H2F/FFMA inside KV loop, 16 fewer regs).
+
   std::uint32_t o_h[IsFp8 ? 8 : 1][2] = {};
   float o_f[IsFp8 ? 1 : 8][4] = {};
 
@@ -411,7 +407,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
         ptx::mma_e4m3_f16(o_h[nt], a[1], breg[cur][2], breg[cur][3]);
       }
     } else {
-      constexpr float kU8Shift = 7.99435344f;  // log2(255) - eps
+      constexpr float kU8Shift = 7.99435344f;
       const bool up0 = top[0] > m[0], up1 = top[1] > m[1];
       if (__any_sync(k_all_lanes, up0 || up1)) {
         const float nm0 = up0 ? top[0] : m[0], nm1 = up1 ? top[1] : m[1];
@@ -488,8 +484,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
   const float inv_l1 = l[1] > 0.f ? (out_scale / l[1]) : 0.f;
 
   {
-    // Fused H_64 + INT4 quantization directly from warp output fragments into q_out [M, 1024] + s_out [32, s_stride],
-    // reusing kv_smem (24.6 KB -> 64x68 floats = 17.4 KB) in two warp-local 8-row halves (zero BF16 HBM roundtrip).
+
     __syncthreads();
     float* epi_w = reinterpret_cast<float*>(kv_smem) + warp * (8 * 68);
     const int gid = lane >> 2;
@@ -544,7 +539,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
   }
 }
 
-}  // namespace
+}
 
 std::size_t dec_attn_workspace_bytes(int B, int S) {
   const int num_tiles = div_up(S, k_attn_tile), s_pad = num_tiles * k_attn_tile;
@@ -575,4 +570,4 @@ void launch_dec_attend_quant(const __nv_bfloat16* qkv, const float2* rope, int B
   }
 }
 
-}  // namespace h3::vae
+}

@@ -1,4 +1,3 @@
-// Cross-platform OS primitives (Linux + Windows): mmap, 2 MiB hugepage RAM, host RAM queries, TTY, subprocess, paths.
 #pragma once
 
 #include <cstddef>
@@ -38,7 +37,6 @@ class MappedFile {
 #endif
 };
 
-// Direct argv child process without a shell, with optional stdin/stdout pipes.
 class Process {
  public:
   Process(const std::vector<std::string>& args, bool pipe_stdin, bool pipe_stdout, bool merge_stderr = false);
@@ -63,7 +61,6 @@ class Process {
 #endif
 };
 
-// 2 MiB-aligned anonymous host RAM (MADV_HUGEPAGE on Linux, VirtualAlloc on Windows).
 void* alloc_hugepage(std::size_t bytes);
 void free_hugepage(void* ptr, std::size_t bytes) noexcept;
 
@@ -82,7 +79,6 @@ bool is_executable(const std::filesystem::path& path) noexcept;
 std::FILE* popen_cmd(const char* cmd, const char* mode) noexcept;
 int pclose_cmd(std::FILE* pipe) noexcept;
 
-// Direct argv subprocess without a shell, piping `stdin_data` to child stdin and returning its exit code (-1 on signal).
 int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin_data, std::size_t stdin_bytes);
 
-}  // namespace h3::os
+}

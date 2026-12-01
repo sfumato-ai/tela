@@ -1,4 +1,3 @@
-// Integer rounding helpers for sizes, alignments, launch grids and pointer overlap checks.
 #pragma once
 
 #include <cstddef>
@@ -16,7 +15,6 @@ constexpr T round_up(T value, U multiple) {
   return div_up(value, multiple) * T(multiple);
 }
 
-// Blocks of `per_block` threads (or items) that cover `items`.
 constexpr unsigned blocks_for(std::size_t items, int per_block) { return unsigned(div_up(items, per_block)); }
 
 inline bool overlaps(const void* a, std::size_t ab, const void* b, std::size_t bb) {
@@ -24,4 +22,4 @@ inline bool overlaps(const void* a, std::size_t ab, const void* b, std::size_t b
   return a0 < b0 + bb && b0 < a0 + ab;
 }
 
-}  // namespace h3
+}

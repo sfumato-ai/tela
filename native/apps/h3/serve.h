@@ -1,4 +1,3 @@
-// Shared CLI/serve request parsing, ref/size/prompt helpers, and local HTTP/JSON daemon interface.
 #pragma once
 
 #include "core/parse.h"
@@ -86,7 +85,6 @@ inline bool read_integer(std::string_view text, T& out) {
   return ec == std::errc{} && stop == text.data() + text.size();
 }
 
-// Match only explicit <float>mp or <int>x<int> so colons inside file paths stay intact.
 inline std::optional<SizeSpec> parse_size(std::string_view text) {
   if (text.size() > 2 && ascii_lower(text.substr(text.size() - 2)) == "mp") {
     const std::string_view num = text.substr(0, text.size() - 2);
@@ -167,7 +165,6 @@ inline void apply_size_spec(const std::string& value, int& width, int& height, s
   }
 }
 
-// CLI-only prompt loader: resolves @file (or an existing regular file path) capped at 1 MiB. Never call on HTTP JSON.
 inline std::string resolve_prompt_text(const std::string& value) {
   constexpr std::size_t k_max_prompt_bytes = 1u << 20;
   auto read_file = [&](const std::filesystem::path& file) {
@@ -387,4 +384,4 @@ inline RenderJob parse_render_json(std::string_view json_body) {
 
 int run_serve(const ServeConfig& cfg);
 
-}  // namespace h3::cli
+}

@@ -1,4 +1,3 @@
-// The engine's row order for a packed sequence.
 #include "layout/layout.h"
 
 #include <algorithm>
@@ -11,7 +10,6 @@ namespace h3::layout {
 
 namespace {
 
-// The engine's groups in row order; the guide and the sheet are both ref_img segments, told apart by their frame count.
 enum class Group { text, audio, video, guide, cond, cond_audio, sheet, ref_audio };
 constexpr int group_count = 8;
 
@@ -31,9 +29,6 @@ Group group_of(const Segment& segment) {
 bool has_grid(Kind kind) { return kind == Kind::cond || kind == Kind::ref_img || kind == Kind::video; }
 bool is_audio(Kind kind) { return kind == Kind::cond_audio || kind == Kind::ref_audio || kind == Kind::audio; }
 
-// PackedLayout builds one shape of sequence: the text, the keyframe rows (cond, cond_audio), the references
-// (ref_img, ref_audio) in any order, then the target audio and the target video, so the kinds come in that order of
-// phases. Anything else is a list this model never sees, and the engine would run it wrong, so it is refused here.
 int phase_of(Kind kind) {
   switch (kind) {
     case Kind::text: return 0;
@@ -77,7 +72,7 @@ void check_layout(std::span<const Segment> segments, std::span<const double> pos
     throw std::runtime_error("layout: a text tag is 1 (text) or 0 (vision pad)");
 }
 
-}  // namespace
+}
 
 Layout regroup(std::span<const Segment> segments, std::span<const double> positions, std::span<const std::uint8_t> tags) {
   check_layout(segments, positions, tags);
@@ -86,8 +81,6 @@ Layout regroup(std::span<const Segment> segments, std::span<const double> positi
   layout.segments.assign(segments.begin(), segments.end());
   layout.tags.assign(tags.begin(), tags.end());
 
-  // Each group starts where the groups before it end. Walking the segments in ComfyUI's order and filling its
-  // group from the front keeps ComfyUI's order inside every group, so the move is stable.
   std::array<int, group_count> next{};
   for (const Segment& s : segments) next[int(group_of(s))] += s.end - s.begin;
   const int guide_n = next[int(Group::guide)], sheet_n = next[int(Group::sheet)];
@@ -101,7 +94,7 @@ Layout regroup(std::span<const Segment> segments, std::span<const double> positi
     layout.ref_video_begin = next[int(Group::guide)];
     layout.ref_video_end = layout.ref_video_begin + guide_n + sheet_n;
   } else if (has_sparse_cond && guide_n == 0 && cond_a == 0) {
-    // PCRG 3-tier: KEEP guide sits in Group::cond immediately before Group::sheet (CACHE-KV + sheet).
+
     layout.ref_video_begin = next[int(Group::cond)];
     layout.ref_video_end = layout.ref_video_begin + cond_v + sheet_n;
   } else if (guide_n == 0) {
@@ -124,4 +117,4 @@ Layout regroup(std::span<const Segment> segments, std::span<const double> positi
   return layout;
 }
 
-}  // namespace h3::layout
+}

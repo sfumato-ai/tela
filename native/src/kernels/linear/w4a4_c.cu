@@ -1,5 +1,3 @@
-// Pure-C CUDA ABI for standalone Sfumato/Tela W4A4 & W4A8 kernels (zero libtorch / zero Python / zero nvcc for ComfyUI).
-// Standalone link set: w4a4_c.cu + int4_quant.cu + int4_gemm.cu + w4a8_quant.cu + w4a8_gemm.cu + blas.cpp (+ cudart + cublasLt).
 #include "h3/w4a4_c.h"
 
 #include "core/check.h"
@@ -53,7 +51,6 @@ void check_aligned(const char* fn, std::initializer_list<std::pair<const char*, 
   }
 }
 
-// Fallback quantizer when tela_w4a4_quantize_down receives three separate device pointers rather than a
 // contiguous Bump buffer; shares exact Walsh-Hadamard + CVT-free IEEE-754 s4 packing with int4_quant.cu (0 spills).
 template <int GroupSize>
 __global__ void __launch_bounds__(256)
@@ -173,7 +170,7 @@ int linear_impl(const void* x_bf16, const void* smooth_bf16, const void* lora_do
   }
 }
 
-}  // namespace
+}
 
 extern "C" {
 
@@ -302,4 +299,4 @@ int tela_w4a8_linear(const void* x_bf16, const void* smooth_bf16, const void* lo
                            scratch, scratch_bytes, m, n, k, rank, group_size, cuda_stream);
 }
 
-}  // extern "C"
+}

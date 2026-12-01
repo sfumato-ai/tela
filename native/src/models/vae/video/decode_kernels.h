@@ -1,4 +1,3 @@
-// Internal CUDA kernel launch wrappers and architecture constants for the video VAE ViT3D decoder.
 #pragma once
 
 #include "models/vae/video/config.h"
@@ -12,11 +11,11 @@
 namespace h3::vae {
 
 inline constexpr int k_dec_layers = 36, k_dec_heads = 32, k_dec_head_dim = 64;
-inline constexpr int k_dec_dim = k_dec_heads * k_dec_head_dim;       // 2048
-inline constexpr int k_dec_qkv_dim = k_dec_dim * 3;                  // 6144
-inline constexpr int k_dec_ff_dim = k_dec_dim * 4;                   // 8192
-inline constexpr int k_dec_ff_w1_dim = k_dec_ff_dim * 2;             // 16384
-inline constexpr int k_dec_proj_out_dim = k_rgb_channels * k_vae_ratio_t * k_vae_ratio * k_vae_ratio;  // 3072
+inline constexpr int k_dec_dim = k_dec_heads * k_dec_head_dim;
+inline constexpr int k_dec_qkv_dim = k_dec_dim * 3;
+inline constexpr int k_dec_ff_dim = k_dec_dim * 4;
+inline constexpr int k_dec_ff_w1_dim = k_dec_ff_dim * 2;
+inline constexpr int k_dec_proj_out_dim = k_rgb_channels * k_vae_ratio_t * k_vae_ratio * k_vae_ratio;
 inline constexpr int k_dec_reg_tokens = 4, k_dec_suffix_tokens = k_dec_reg_tokens + 1;
 inline constexpr int k_dec_rope_pairs = 24;
 inline constexpr float k_dec_rope_theta = 100.f, k_dec_eps = 1e-5f;
@@ -36,17 +35,14 @@ void launch_embed_norm0_quant(const float* z, int B, int T, int H, int W, bool a
 void launch_add_scaled_norm_quant(int rows, __half* x, const __nv_bfloat16* y, const float* scale,
                                   const float* next_norm, std::int8_t* q_codes, float* q_scale, cudaStream_t stream);
 
-// W4A4 (group 64 or 128, rank 0) decoder kernels matching kernels/linear/int4_common.cuh Walsh-Hadamard & nibble layout.
 void launch_quantize_weight_w4a4(const float* w_f32, int rows, int cols, int group, std::uint8_t* q_out,
                                  __half* s_out_gn, cudaStream_t stream);
 void launch_embed_norm0_quant_int4(const float* z, int B, int T, int H, int W, bool apply_post_quant,
                                    const StaticWeights& sw, int group, __half* x_out, std::uint8_t* q_codes,
                                    __half* q_scale_gn, int scale_stride, cudaStream_t stream);
 
-// Quantized D=64 decoder FlashAttention: single-pass RMSNorm + 3D RoPE + INT8 Q/K + V^T (FP8 E4M3 on sm_89+,
-// INT8 u8xs8 on sm_86), runtime-dispatched by compute capability.
 std::size_t dec_attn_workspace_bytes(int B, int S);
-// Optional TileShare gather map for prepare_qkv: maps local (b, r_seg) directly to compact shared QKV rows.
+
 struct TileShareGather {
   const int* tile_yx = nullptr;
   const int* owned_counts = nullptr;
@@ -56,7 +52,6 @@ struct TileShareGather {
   int T = 0, h_lat = 0, w_lat = 0, th_lat = 0, tw_lat = 0;
 };
 
-// One covering tile contribution to a unique global spatial patch (y, x) for lock-free TileShare blending.
 struct alignas(8) TileCover {
   std::int16_t tile;
   std::int16_t local_yx;
@@ -67,24 +62,18 @@ void launch_dec_attend_quant(const __nv_bfloat16* qkv, const float2* rope, int B
                              std::uint8_t* q_out, __half* s_out, int s_out_stride, cudaStream_t stream,
                              TileShareGather gather = {});
 
-// Fused W4A4 (group=128, rank=0) 64x256x128 2-stage w1 GEMM + bias + SwiGLU + Walsh-Hadamard H_128 + INT4 quantize
-// for w2, eliminating the [M, 16384] BF16 intermediate write/read.
 void launch_dec_w4a4_swiglu_quant(const std::uint8_t* q_x, const __half* s_x, int s_x_stride,
                                   const std::uint8_t* q_w, const __half* s_w, const __nv_bfloat16* bias,
                                   int M, int N_half, int K, std::uint8_t* q_out, __half* s_out, int s_out_stride,
                                   cudaStream_t stream);
 
-// Fused W4A4 (group 64 or 128, rank 0) GEMM + bias + scaled residual add directly into FP16 x
-// (x[r,c] = fp16(x[r,c] + fp16((y[r,c] + bias[c]) * scale[c]))), eliminating [M, 2048] BF16 roundtrips for out & w2.
 void launch_dec_w4a4_res(const std::uint8_t* q_x, const __half* s_x, int s_x_stride,
                          const std::uint8_t* q_w, const __half* s_w, const __nv_bfloat16* bias,
                          const float* scale, int M, int N, int K, int group, __half* x_inout, cudaStream_t stream);
 
-// Read-only FP16 x -> RMSNorm -> Walsh-Hadamard H_128 -> packed INT4 + transposed FP16 scales.
 void launch_rms_norm_quant_int4(int rows, int group, const __half* x, const float* norm_w,
                                 std::uint8_t* q_codes, __half* q_scale_gn, int scale_stride, cudaStream_t stream);
 
-// GPU latent denormalization + tile extraction directly into dev_z (eliminates CPU denorm/pack + H2D stalls).
 void launch_denorm_pack_tiles(const float* latent, const float* mean, const float* stdv,
                               const int* tile_yx, int B, int t_src, int t0_lat, int ct,
                               int h_lat, int w_lat, int th_lat, int tw_lat, float* dev_z, cudaStream_t stream);
@@ -109,10 +98,10 @@ void launch_finalize_frames(const __half* src, int F, int H, int W, std::uint8_t
                             cudaStream_t stream);
 
 struct Tiles;
-// Shared 2D cosine-feathered tile stitcher (defined in decode.cpp, reused by image_vae.cu).
+
 void blend_tiles_2d(const Tiles& ty, const Tiles& tx, int th, int tw, int H, int W, int fc,
                     __half* canvas, __half* left, __half*& strip, __half*& new_strip,
                     int& out_y, int& out_x, __half* tiles_px, int first_tile, int batch_tiles,
                     cudaStream_t stream);
 
-}  // namespace h3::vae
+}

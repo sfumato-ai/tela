@@ -1,5 +1,3 @@
-// Qwen2 byte-level BPE + H3 added tokens: split added tokens longest-first, NFC-normalize via unicode.inc, run the
-// 7-alternative Qwen2 pre-tokenizer over code points, map bytes to GPT-2's unicode alphabet, merge by rank, look up ids.
 #include "models/text/tokenizer.h"
 
 #include <nlohmann/json.hpp>
@@ -34,7 +32,6 @@ std::string read_file(const std::filesystem::path& path) {
   return out;
 }
 
-// SAX parser streams vocab.json's 151K {token: id} pairs directly into vocab_, avoiding 300K DOM node allocations.
 struct VocabSax : nlohmann::json::json_sax_t {
   std::unordered_map<std::string, std::int32_t>& vocab;
   int depth = 0;
@@ -165,7 +162,7 @@ std::uint8_t combining_class(std::uint32_t cp) {
 }
 
 void decompose_cp(std::uint32_t cp, std::vector<std::uint32_t>& out) {
-  // Algorithmic Hangul NFD decomposition (SBase=0xAC00, LBase=0x1100, VBase=0x1161, TBase=0x11A7).
+
   if (cp >= 0xAC00 && cp <= 0xD7A3) {
     const std::uint32_t s = cp - 0xAC00;
     out.push_back(0x1100 + s / 588);
@@ -229,7 +226,6 @@ std::vector<std::uint32_t> nfc(std::string_view piece) {
   nfd.reserve(raw.size() * 2);
   for (std::uint32_t cp : raw) decompose_cp(cp, nfd);
 
-  // Canonical ordering: sort each contiguous run of combining marks (ccc > 0) stably by ccc.
   for (std::size_t i = 0; i < nfd.size();) {
     if (combining_class(nfd[i]) == 0) {
       ++i;
@@ -250,7 +246,6 @@ std::vector<std::uint32_t> nfc(std::string_view piece) {
     i = j;
   }
 
-  // Canonical composition (UAX #15).
   std::size_t starter_idx = std::size_t(-1);
   std::uint8_t last_ccc = 0;
   for (std::uint32_t cp : nfd) {
@@ -272,7 +267,6 @@ std::vector<std::uint32_t> nfc(std::string_view piece) {
   return out;
 }
 
-// GPT-2's bytes_to_unicode mapping precomputed for all 256 byte values as 1- or 2-byte UTF-8 sequences.
 struct ByteUtf8Table {
   std::array<std::array<char, 2>, 256> bytes{};
   std::array<std::uint8_t, 256> len{};
@@ -300,14 +294,12 @@ inline constexpr ByteUtf8Table byte_table = make_byte_table();
 
 std::uint32_t ascii_lower(std::uint32_t cp) { return (cp >= 'A' && cp <= 'Z') ? cp + 32 : cp; }
 
-// Hand state machine over NFC code points matching Qwen2's 7-alternative regex:
-//   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
 template <class Emit>
 void pretokenize(std::span<const std::uint32_t> cps, Emit&& emit) {
   const std::size_t n = cps.size();
   std::size_t i = 0;
   while (i < n) {
-    // Alternative 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+
     if (cps[i] == '\'' && i + 1 < n) {
       const std::uint32_t c1 = ascii_lower(cps[i + 1]);
       if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
@@ -325,7 +317,6 @@ void pretokenize(std::span<const std::uint32_t> cps, Emit&& emit) {
       }
     }
 
-    // Alternative 2: [^\r\n\p{L}\p{N}]?\p{L}+
     if (is_letter(cps[i])) {
       std::size_t j = i + 1;
       while (j < n && is_letter(cps[j])) ++j;
@@ -341,14 +332,12 @@ void pretokenize(std::span<const std::uint32_t> cps, Emit&& emit) {
       continue;
     }
 
-    // Alternative 3: \p{N} (single digit/number code point)
     if (is_number(cps[i])) {
       emit(cps.subspan(i, 1));
       ++i;
       continue;
     }
 
-    // Alternative 4:  ?[^\s\p{L}\p{N}]+[\r\n]*
     const auto is_punct = [](std::uint32_t cp) { return !is_space(cp) && !is_letter(cp) && !is_number(cp); };
     if (is_punct(cps[i]) || (cps[i] == ' ' && i + 1 < n && is_punct(cps[i + 1]))) {
       std::size_t j = (cps[i] == ' ') ? i + 2 : i + 1;
@@ -359,7 +348,6 @@ void pretokenize(std::span<const std::uint32_t> cps, Emit&& emit) {
       continue;
     }
 
-    // Alternatives 5, 6, 7 all start with \s (which includes \r and \n). Scan the full \s run once.
     std::size_t k = i;
     std::size_t last_nl = std::size_t(-1);
     while (k < n && is_space(cps[k])) {
@@ -367,14 +355,12 @@ void pretokenize(std::span<const std::uint32_t> cps, Emit&& emit) {
       ++k;
     }
 
-    // Alternative 5: \s*[\r\n]+ (greedy \s* consumes up to the last \r/\n in the whitespace run)
     if (last_nl != std::size_t(-1)) {
       emit(cps.subspan(i, last_nl + 1 - i));
       i = last_nl + 1;
       continue;
     }
 
-    // Alternative 6: \s+(?!\S) (run up to EOF, or all but the last \s before a non-space \S)
     if (k == n) {
       emit(cps.subspan(i, k - i));
       i = k;
@@ -386,7 +372,6 @@ void pretokenize(std::span<const std::uint32_t> cps, Emit&& emit) {
       continue;
     }
 
-    // Alternative 7: \s+
     emit(cps.subspan(i, k - i));
     i = k;
   }
@@ -449,7 +434,7 @@ void encode_chunk(std::string_view chunk, const std::unordered_map<std::string, 
   pretokenize(cps, [&](std::span<const std::uint32_t> tok) { bpe_encode(tok, vocab, ranks, out); });
 }
 
-}  // namespace
+}
 
 Tokenizer::Tokenizer(const std::filesystem::path& dir) {
   vocab_.reserve(550000);
@@ -525,4 +510,4 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text) const {
   return out;
 }
 
-}  // namespace h3::text_encoder
+}

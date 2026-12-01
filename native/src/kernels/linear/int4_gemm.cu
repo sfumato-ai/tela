@@ -12,26 +12,25 @@ namespace {
 
 using namespace detail;
 
-// Each StageBuf is 17,408 B (>= 16,384 B for T[128,64] BF16); total SMEM is 34,816 B -> 2 CTAs/SM.
 struct StageBuf {
-  alignas(128) std::uint8_t A[kBM * (kBK / 2)];  // 8,192 B
-  alignas(128) std::uint8_t B[kBN * (kBK / 2)];  // 8,192 B
-  alignas(128) __half sA[2][kBM];                // 512 B
-  alignas(128) __half sB[2][kBN];                // 512 B
+  alignas(128) std::uint8_t A[kBM * (kBK / 2)];
+  alignas(128) std::uint8_t B[kBN * (kBK / 2)];
+  alignas(128) __half sA[2][kBM];
+  alignas(128) __half sB[2][kBN];
 };
 
 struct SmemMainloop {
-  StageBuf st[kStages];  // 34,816 B
+  StageBuf st[kStages];
 };
 
 struct SmemSvd {
-  alignas(128) __nv_bfloat16 T[kBM * kRankTile];    // 16,384 B
-  alignas(128) __nv_bfloat16 Lup[kBN * kRankTile];  // 16,384 B
+  alignas(128) __nv_bfloat16 T[kBM * kRankTile];
+  alignas(128) __nv_bfloat16 Lup[kBN * kRankTile];
 };
 
 struct SmemEpilogue {
   // +8 BF16 row padding eliminates 4-way SMEM bank conflicts on both m16n8 bf162 stores and uint4 loads.
-  alignas(128) __nv_bfloat16 plain[kBM * (kBN + 8)];  // 34,816 B
+  alignas(128) __nv_bfloat16 plain[kBM * (kBN + 8)];
 };
 
 union SmemUnion {
@@ -65,8 +64,8 @@ __global__ void __launch_bounds__(kThreads, 2)
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int wm = warp >> 1;  // 0..1 (WM = 64 -> 4 m16 tiles)
-  const int wn = warp & 1;   // 0..1 (WN = 64 -> 8 n8 tiles)
+  const int wm = warp >> 1;
+  const int wn = warp & 1;
   const int gid = lane >> 2;
   const int t4 = lane & 3;
 
@@ -153,8 +152,6 @@ __global__ void __launch_bounds__(kThreads, 2)
     for (int ni = 0; ni < 8; ++ni)
       acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.f;
 
-  // Single-barrier double-buffered pipeline: prologue fills stage 0, each K-tile prefetches kt+1, computes kt,
-  // then waits and syncs once per K-tile.
   if (num_k_tiles > 0) {
     issue_stage(0, 0);
     cp_async_wait<0>();
@@ -280,7 +277,6 @@ __global__ void __launch_bounds__(kThreads, 2)
     __syncthreads();
   }
 
-  // Unified SVD loop keeps SASS under the 32 KB L1 I-cache budget (avoids unrolled HMMA codegen bloat).
   if (rank > 0 && lora_t != nullptr && lora_up != nullptr) {
     std::uint8_t* sT_ptr = reinterpret_cast<std::uint8_t*>(sm.svd.T);
     std::uint8_t* sL_ptr = reinterpret_cast<std::uint8_t*>(sm.svd.Lup);
@@ -343,8 +339,6 @@ __global__ void __launch_bounds__(kThreads, 2)
     }
   }
 
-  // launch_gemm guarantees N % 8 == 0 (N % 16 == 0 for DualSwiGLU), so every valid row segment is 16-byte
-  // uint4 aligned; omitting scalar tails keeps SASS inside the 32 KB L1 I-cache.
   if constexpr (Epilogue == EpilogueKind::DualSwiGLU) {
     constexpr int kLD = 72;
     __nv_bfloat16* sC = sm.epi.plain;
@@ -422,8 +416,6 @@ __global__ void __launch_bounds__(kThreads, 2)
   }
 }
 
-
-// Group-256 W4A4 GEMM: BM=256, BN=128, BK=256, 8 warps (4x2 -> WM=64, WN=64), 2 stages = 99,840 B SMEM
 // (<= 101,376 B on sm_86/sm_89). Accumulates 4x mma.m16n8k64 per group-256 scale (keeping
 // live registers <= 255 with 0 spills on both sm_86 and sm_89) while cutting L2 traffic by 25% and halving barriers.
 __device__ __forceinline__ __half2 i32x2_to_h2(std::int32_t a, std::int32_t b) {
@@ -441,31 +433,29 @@ constexpr int kBM256 = 256;
 constexpr int kBN256 = 128;
 
 struct StageBuf256 {
-  alignas(128) std::uint8_t A[kBM256 * 128];  // 32,768 B
-  alignas(128) std::uint8_t B[kBN256 * 128];  // 16,384 B
-  alignas(128) __half sA[kBM256];             //    512 B
-  alignas(128) __half sB[kBN256];             //    256 B
-};  // 49,920 B
+  alignas(128) std::uint8_t A[kBM256 * 128];
+  alignas(128) std::uint8_t B[kBN256 * 128];
+  alignas(128) __half sA[kBM256];
+  alignas(128) __half sB[kBN256];
+};
 
 struct SmemSvd256 {
-  alignas(128) __nv_bfloat16 T[kBM256 * kRankTile];    // 32,768 B
-  alignas(128) __nv_bfloat16 Lup[kBN256 * kRankTile];  // 16,384 B
+  alignas(128) __nv_bfloat16 T[kBM256 * kRankTile];
+  alignas(128) __nv_bfloat16 Lup[kBN256 * kRankTile];
 };
 
 struct SmemEpi256 {
-  alignas(128) __nv_bfloat16 plain[kBM256 * (kBN256 + 8)];  // 69,632 B
+  alignas(128) __nv_bfloat16 plain[kBM256 * (kBN256 + 8)];
 };
 
 union SmemUnion256 {
-  StageBuf256 st[2];  // 99,840 B
-  SmemSvd256 svd;     // 49,152 B
-  SmemEpi256 epi;     // 69,632 B
+  StageBuf256 st[2];
+  SmemSvd256 svd;
+  SmemEpi256 epi;
 };
 constexpr std::size_t kSmemBytes256 = sizeof(SmemUnion256);
 static_assert(kSmemBytes256 == 99840 && kSmemBytes256 <= 101376);
 
-// Pack g=256 kernel parameters into a constant-memory struct so epilogue pointers (lora_t, lora_up, bias, y,
-// gate) consume zero live registers during the INT4 K-loop, allowing full fa[4][4][4] + fb[4][4] + __half2 acc_h2[4][8][2]
 // in <= 255 regs with 0 spills on both sm_86 and sm_89 (lifting 4090 QKV to ~1,000 TOPS / 69% IMMA).
 struct Gemm256Args {
   const std::uint8_t* q_x;
@@ -500,8 +490,8 @@ __global__ void __launch_bounds__(256, 1)
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int wm = warp >> 1;  // 0..3 (WM = 64 -> 4 m16 tiles)
-  const int wn = warp & 1;   // 0..1 (WN = 64 -> 8 n8 tiles)
+  const int wm = warp >> 1;
+  const int wn = warp & 1;
   const int gid = lane >> 2;
   const int t4 = lane & 3;
   const int k_bytes = a.K >> 1;
@@ -549,7 +539,6 @@ __global__ void __launch_bounds__(256, 1)
     cp_async_commit();
   };
 
-  // 1/64-scaled __half2 accumulator (64 regs vs 128 for FP32, range +/-4.2e6): caches full fa[4][4][4] (64 regs)
   // across all 4 ni2 tiles and full fb[4][4] (16 regs) across all 4 mi tiles with 0 spills on sm_86 and sm_89.
   __half2 acc_h2[4][8][2];
   const __half2 h2_zero = __floats2half2_rn(0.f, 0.f);
@@ -637,7 +626,6 @@ __global__ void __launch_bounds__(256, 1)
     __syncthreads();
   }
 
-  // Unpack 1/64-scaled __half2 accumulators back to FP32 for BF16 SVD epilogue, bias, and gated residual.
   float acc[4][8][4];
 #pragma unroll
   for (int mi = 0; mi < 4; ++mi) {
@@ -854,7 +842,7 @@ void dispatch_gemm_group(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate
   dispatch_gemm_impl<Epilogue, GroupSize, false>(x, w, y, gate, stream);
 }
 
-}  // namespace
+}
 
 namespace detail {
 
@@ -905,7 +893,7 @@ template void launch_gemm<EpilogueKind::Plain>(const Coded&, const Weight&, __nv
 template void launch_gemm<EpilogueKind::Gate>(const Coded&, const Weight&, __nv_bfloat16*, Gate, cudaStream_t);
 template void launch_gemm<EpilogueKind::DualSwiGLU>(const Coded&, const Weight&, __nv_bfloat16*, Gate, cudaStream_t);
 
-}  // namespace detail
+}
 
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   detail::launch_gemm<detail::EpilogueKind::Plain>(x, w, y, Gate{}, stream);
@@ -915,4 +903,4 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
   detail::launch_gemm<detail::EpilogueKind::Gate>(x, w, nullptr, gate, stream);
 }
 
-}  // namespace h3::linear::int4
+}

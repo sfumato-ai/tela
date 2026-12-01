@@ -46,8 +46,7 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
     freed_.assign(pieces.copies.size(), nullptr);
     for (auto* events : {&copied_, &freed_})
       for (cudaEvent_t& event : *events) CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
-    // The caller may have used this device memory on the compute stream just before (an arena reused between
-    // passes), so the first copy waits for everything already queued there.
+
     CUDA_CHECK(cudaEventCreateWithFlags(&start, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventRecord(start, compute_));
     CUDA_CHECK(cudaStreamWaitEvent(copy_, start));
@@ -71,9 +70,6 @@ Ring::~Ring() {
   cudaStreamDestroy(copy_);
 }
 
-// Enqueue every next piece whose slot is free: the first `slots` pieces at once, piece q after the compute
-// stream's release of q - slots. A piece whose release has not been called yet is left for the release call, because
-// waiting on an event that was never recorded waits for nothing and the copy would overwrite a slot still in use.
 void Ring::issue() {
   const int count = int(pieces_.copies.size());
   for (; issued_ < count && issued_ < released_ + slots_; ++issued_) {
@@ -102,4 +98,4 @@ void Ring::release(int piece) {
   issue();
 }
 
-}  // namespace h3
+}

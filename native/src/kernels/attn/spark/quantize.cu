@@ -1,5 +1,3 @@
-// Spark's first producer stage: exact bit-identical Input::normed path for L0 dumps, and fused Input::qkv fast path
-// (quantize_q + exact sequential V peak + sampled shift-invariant K center, with pool_k fused into summarize.cu).
 #include "kernels/attn/spark/buffers.h"
 #include "kernels/attn/spark/layout.cuh"
 
@@ -11,9 +9,9 @@
 namespace h3::attn::spark {
 namespace {
 
-constexpr int threads = head_dim;  // 4 warps (128 threads) for 1-thread-per-channel reductions
-constexpr int gather_warps = 8, gather_threads = gather_warps * 32;  // 256 threads: hides strided QKV gather latency
-constexpr int k_sample_target = 32;  // evenly spaced tiles sampled for softmax-shift-invariant k_mean
+constexpr int threads = head_dim;
+constexpr int gather_warps = 8, gather_threads = gather_warps * 32;
+constexpr int k_sample_target = 32;
 
 template <bool is_qkv>
 __global__ void __launch_bounds__(gather_threads)
@@ -32,8 +30,8 @@ __global__ void __launch_bounds__(gather_threads)
     pool_mean[(std::size_t(h) * padded + n) * head_dim + tid] = sum / static_cast<float>(len);
     atomicMax(reinterpret_cast<unsigned int*>(&v_scale[h * head_dim + tid]), __float_as_uint(peak));
   } else {
-    __shared__ __align__(16) __nv_bfloat16 staged_k[tile * head_dim];  // 16,384 B
-    __shared__ float v_peak[4][head_dim];                              // 2,048 B -> total 18,432 B (5 CTAs/SM!)
+    __shared__ __align__(16) __nv_bfloat16 staged_k[tile * head_dim];
+    __shared__ float v_peak[4][head_dim];
     const int warp = tid >> 5, lane = tid & 31;
     float top[4] = {0.f, 0.f, 0.f, 0.f};
     for (int i = warp; i < len; i += gather_warps) {
@@ -71,8 +69,8 @@ template <bool is_qkv>
 __global__ void __launch_bounds__(gather_threads)
     quantize_q(const Source src, Buffers b, const std::int32_t* query_permutation, const std::int32_t* order,
                int rows, int queries, int padded, int video_tokens) {
-  __shared__ __align__(16) __nv_bfloat16 staged[tile * head_dim];  // 16,384 B
-  __shared__ __align__(16) float scratch[head_dim];                // 512 B -> total 16,896 B (5 CTAs/SM!)
+  __shared__ __align__(16) __nv_bfloat16 staged[tile * head_dim];
+  __shared__ __align__(16) float scratch[head_dim];
   const int qb = blockIdx.x, h = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int t0 = qb * tile, len = min(tile, rows - t0);
@@ -156,17 +154,14 @@ __global__ void quantize_pool(const float* pool_mean, const float* k_mean, std::
   pool_k[(std::size_t(h) * padded + n) * head_dim + permute_dim(d)] = is_live ? to_int8(x, 1.f / scale) : std::int8_t(0);
 }
 
-// Fused production Input::qkv kernel: combines quantize_q (100% exact) + exact per-head V peak in sequential
-// engine-row order (permutation-invariant max, zero perm/order lookup!) + 32-tile sampled K center (reusing e_q &
-// L1-hot rope[e_q]). Eliminates the entire reduce_kv K read (435 MB/blk) and rope L2 miss (652 MB/blk on 3090).
 template <bool is_qkv>
 __global__ void __launch_bounds__(gather_threads)
     quantize_q_vpeak_samplek_kernel(const Source src, Buffers b, const std::int32_t* query_permutation,
                                     const std::int32_t* order, int rows, int queries, int tiles, int padded,
                                     int video_tokens, int h0, int k_stride) {
-  __shared__ __align__(16) __nv_bfloat16 staged[tile * head_dim];  // 16,384 B
-  __shared__ float v_peak[4][head_dim];                            //  2,048 B
-  __shared__ __align__(16) float scratch[head_dim];                //    512 B -> 18,944 B (5 CTAs/SM = 40 warps/SM!)
+  __shared__ __align__(16) __nv_bfloat16 staged[tile * head_dim];
+  __shared__ float v_peak[4][head_dim];
+  __shared__ __align__(16) float scratch[head_dim];
 
   const int qb = blockIdx.x, h = h0 + blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -200,7 +195,6 @@ __global__ void __launch_bounds__(gather_threads)
     *reinterpret_cast<uint32_t*>(b.q + (std::size_t(h) * rows + (t0 + t)) * head_dim + permute_dim(4 * lane)) =
         pack_clamped_s8x4(x[0], x[1], x[2], x[3], inv);
 
-    // Exact permutation-invariant V peak in sequential engine-row order (t0 + t visits every row 0..rows-1 once).
     float v[4];
     unpack_bf16x4(
         *reinterpret_cast<const uint2*>(src.v + std::size_t(t0 + t) * src.row_stride + h * src.head_stride + 4 * lane), v);
@@ -222,7 +216,6 @@ __global__ void __launch_bounds__(gather_threads)
     }
   }
 
-  // Reduce V peak across 8 warps via 4-slot smem.
   if (warp < 4) {
 #pragma unroll
     for (int c = 0; c < 4; ++c) v_peak[warp][4 * lane + c] = top[c];
@@ -238,7 +231,6 @@ __global__ void __launch_bounds__(gather_threads)
     atomicMax(reinterpret_cast<unsigned int*>(&b.v_scale[h * head_dim + tid]), __float_as_uint(peak));
   }
 
-  // Sampled K center: reuse v_peak smem after sync on the ~32 sampled tiles.
   if (do_k) {
     __syncthreads();
     if (warp < 4) {
@@ -258,7 +250,6 @@ __global__ void __launch_bounds__(gather_threads)
     }
   }
 
-  // Exact Q centroid from staged BF16 rows.
   float c = 0.f;
   if (tid < head_dim) {
 #pragma unroll 4
@@ -298,14 +289,13 @@ __global__ void reduce_anchor_kmean_vscale(Buffers b, int tiles, int video_token
   }
   b.anchor[h * head_dim + d] = qsum / static_cast<float>(video_tokens);
 
-  // Zero padding tiles [tiles, padded) for pool_k and pool_scale (live tiles are written by quantize_summarize_kv).
   for (int n = tiles; n < padded; ++n) {
     b.pool_k[(std::size_t(h) * padded + n) * head_dim + d] = 0;
     if (d == 0) b.pool_scale[std::size_t(h) * padded + n] = 0.f;
   }
 }
 
-}  // namespace
+}
 
 void quantize(const Source& src, const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* key_permutation,
               const std::int32_t* order, const Buffers& b, cudaStream_t stream) {
@@ -350,4 +340,4 @@ void quantize_qkv_fast(const Source& src, const Dims& dims, const std::int32_t* 
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace h3::attn::spark
+}

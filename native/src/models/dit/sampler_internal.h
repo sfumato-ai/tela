@@ -1,4 +1,3 @@
-// Internal helpers shared between sampler.cpp and windowed.cpp.
 #pragma once
 
 #include "core/check.h"
@@ -20,7 +19,6 @@ void upload(T* to, const std::vector<T>& from, cudaStream_t stream) {
   CUDA_CHECK(cudaMemcpyAsync(to, from.data(), from.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
 }
 
-// Uploads per-render RoPE, AdaLN curve/range tables, identity refiner tables, and calls plan::begin().
 void init_render_tables(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);
 
-}  // namespace h3::model::detail
+}

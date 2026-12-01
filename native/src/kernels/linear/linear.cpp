@@ -1,4 +1,3 @@
-// Clean 4-way dispatch of linear entry points across bf16, int8, int4 (W4A4), and w4a8.
 #include "kernels/linear/linear.h"
 
 #include "core/math.h"
@@ -27,9 +26,8 @@ constexpr Kind kind_of(Format format, Path path) {
   unreachable();
 }
 
-}  // namespace
+}
 
-// The heap hands out 256-byte aligned pieces: codes first, then the scales (and SVDQuant tables for int4).
 std::size_t weight_bytes(Format format, int rows, int cols) {
   const std::size_t codes = std::size_t(rows) * cols;
   switch (format) {
@@ -125,4 +123,4 @@ void dequantize_weight(Format format, const Weight& w, float* out, cudaStream_t 
   }
 }
 
-}  // namespace h3::linear
+}

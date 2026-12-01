@@ -1,4 +1,3 @@
-// In-engine C++/CUDA SVDQuant W4A4 auto-calibration + SHA-256 hash cache (zero Python, zero cuSOLVER).
 #include "kernels/linear/calibrate_int4.h"
 
 #include "core/check.h"
@@ -25,10 +24,6 @@
 
 namespace h3::linear::int4 {
 namespace {
-
-// ---------------------------------------------------------------------------
-// Minimal self-contained SHA-256 (FIPS 180-4, zero external dependencies)
-// ---------------------------------------------------------------------------
 
 class Sha256 {
  public:
@@ -169,11 +164,6 @@ void hash_file_full(Sha256& sha, const std::filesystem::path& path) {
   if (f.bad()) throw std::runtime_error("calibrate_int4: read error on " + path.string());
 }
 
-// ---------------------------------------------------------------------------
-// FP64 Cyclic Jacobi Symmetric Eigensolver for small q x q (q <= 80)
-// Solves A = V diag(evals) V^T (A symmetric, row-major; V columns = eigenvectors).
-// ---------------------------------------------------------------------------
-
 void jacobi_sym_f64(std::vector<double>& a, std::vector<double>& v, std::vector<double>& evals, int q) {
   v.assign(std::size_t(q) * q, 0.0);
   for (int i = 0; i < q; ++i) v[i * q + i] = 1.0;
@@ -225,11 +215,6 @@ void jacobi_sym_f64(std::vector<double>& a, std::vector<double>& v, std::vector<
   for (int i = 0; i < q; ++i) evals[i] = a[i * q + i];
 }
 
-// ---------------------------------------------------------------------------
-// Row-major cuBLASLt FP32 / TF32 GEMM helper
-// C [m, n] = alpha * opA(A) [m, k] * opB(B) [k, n] + beta * C [m, n]
-// ---------------------------------------------------------------------------
-
 void sgemm_rm(bool trans_a, bool trans_b, int m, int n, int k, float alpha, const float* a, int lda, const float* b,
               int ldb, float beta, float* c, int ldc, bool fast_tf32, void* ws, std::size_t ws_bytes,
               cudaStream_t stream) {
@@ -253,7 +238,6 @@ void sgemm_rm(bool trans_a, bool trans_b, int m, int n, int k, float alpha, cons
     check_blas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &op_a_cm, sizeof(op_a_cm)), "TRANSA");
     check_blas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &op_b_cm, sizeof(op_b_cm)), "TRANSB");
 
-    // Column-major C^T [n, m] = op_a_cm(B^T) [n, k] * op_b_cm(A^T) [k, m].
     const int b_cm_rows = trans_b ? k : n;
     const int b_cm_cols = trans_b ? n : k;
     const int a_cm_rows = trans_a ? m : k;
@@ -281,10 +265,6 @@ void sgemm_rm(bool trans_a, bool trans_b, int m, int n, int k, float alpha, cons
   }
   cleanup();
 }
-
-// ---------------------------------------------------------------------------
-// Calibration CUDA kernels (RMS SmoothQuant, deterministic Gaussian, BF16 cast)
-// ---------------------------------------------------------------------------
 
 __global__ void col_rms_kernel(const float* __restrict__ w, float* __restrict__ w_rms, int n, int k) {
   const int col = blockIdx.x * blockDim.x + threadIdx.x;
@@ -442,11 +422,7 @@ __global__ void apply_balance_dn_kernel(float* __restrict__ dn, const float* __r
   dn[idx] /= alpha[idx / std::size_t(k)];
 }
 
-}  // namespace
-
-// ---------------------------------------------------------------------------
-// Cache Key & Path Resolution
-// ---------------------------------------------------------------------------
+}
 
 int calibration_group_size() { return hsvd_config().grp; }
 
@@ -471,7 +447,6 @@ std::string compute_cache_key(const CacheKeyInputs& in) {
   }
   hash_file_head_tail(sha, in.checkpoint);
 
-  // Preserve exact fold order (BF16 LoRA folding is non-commutative) and hash file content when path is readable.
   for (const auto& e : in.fold_loras) {
     sha.update_str("|lora=");
     if (!e.path.empty() && std::filesystem::exists(e.path)) {
@@ -514,10 +489,6 @@ std::filesystem::path find_act_scales(const std::filesystem::path& preferred) {
     if (std::filesystem::is_regular_file(p, ec)) return p;
   throw std::runtime_error("w4a4 auto-calibration requires h3-act-scales.safetensors (not found)");
 }
-
-// ---------------------------------------------------------------------------
-// Calibrator: Randomized Truncated SVD + Walsh-Hadamard H_g + per-group INT4
-// ---------------------------------------------------------------------------
 
 Calibrator::Calibrator(int max_n, int max_k, int rank)
     : max_n_(max_n), max_k_(max_k), rank_(rank), q_(std::min(rank + 16, std::min(max_n, max_k))) {
@@ -584,7 +555,6 @@ Calibrator::RawDeviceOut Calibrator::calibrate_layer(float* w_fp32, const __nv_b
   float* d_u_sc = d_gram + q * q;
   float* d_v_sc = d_u_sc + q * rank;
 
-  // Step A: RMS SmoothQuant (alpha=0.5, clamped [1e-3, 1e3], rounded to BF16 before multiplying W).
   auto* smooth_dev = const_cast<__nv_bfloat16*>(heap_out.smooth_scale);
   col_rms_kernel<<<(k + 255) / 256, 256, 0, stream>>>(w_fp32, d_wrms_, n, k);
   build_smooth_kernel<<<(k + 255) / 256, 256, 0, stream>>>(x_rms_bf16, d_wrms_, smooth_dev, k);
@@ -599,7 +569,6 @@ Calibrator::RawDeviceOut Calibrator::calibrate_layer(float* w_fp32, const __nv_b
   }
   CUDA_CHECK(cudaGetLastError());
 
-  // Spectral orthonormalization helper: Q [rows, q] = M [rows, q] * (V diag(1/sqrt(lambda))) via FP64 Jacobi.
   std::vector<float> h_gram(std::size_t(q) * q);
   std::vector<double> a_f64(std::size_t(q) * q), v_f64, evals;
   std::vector<float> h_t(std::size_t(q) * q);
@@ -706,7 +675,6 @@ Calibrator::RawDeviceOut Calibrator::calibrate_layer(float* w_fp32, const __nv_b
     CUDA_CHECK(cudaGetLastError());
   };
 
-  // Initial low-rank extraction removes weight outliers before Hadamard quantization.
   run_svd(4, 0);
   sgemm_rm(false, false, n, k, rank, -1.f, d_up_f32_, rank, d_dn_f32_, k, 1.f, w_fp32, k, false, d_blas_ws_,
            blas_ws_bytes_, stream);
@@ -715,8 +683,7 @@ Calibrator::RawDeviceOut Calibrator::calibrate_layer(float* w_fp32, const __nv_b
   if (cfg.iters <= 0) {
     quantize_residual_weight(w_fp32, n, k, cfg.clip_w, qw_dev, d_wscale_nk_, stream, cfg.grp);
   } else {
-    // Coupled alternating HSVDQuant: quantize R = W_sm - L^(t) in H_g domain, form exact total residual
-    // W_sm - W_q^(t) in-place (zero extra VRAM), then refit rank-r Hessian-weighted BF16 factors L^(t+1).
+
     for (int t = 0; t < cfg.iters; ++t) {
       quantize_residual_weight_err(w_fp32, n, k, cfg.clip_w, qw_dev, d_wscale_nk_, stream, cfg.grp);
       sgemm_rm(false, false, n, k, rank, 1.f, d_up_f32_, rank, d_dn_f32_, k, 1.f, w_fp32, k, false, d_blas_ws_,
@@ -738,10 +705,6 @@ Calibrator::RawDeviceOut Calibrator::calibrate_layer(float* w_fp32, const __nv_b
                       .lora_down_raw = d_dn_raw_,
                       .smooth_scale = smooth_dev};
 }
-
-// ---------------------------------------------------------------------------
-// Streaming Atomic .safetensors Writer (<200 MB host RAM)
-// ---------------------------------------------------------------------------
 
 W4A4StreamWriter::W4A4StreamWriter(const std::filesystem::path& final_path, const std::vector<LayerSpec>& layers,
                                    int rank)
@@ -823,7 +786,7 @@ void W4A4StreamWriter::init_stream(const std::vector<RawTensorSpec>& prefix_tens
   expected_bytes_ = off;
   bytes_written_ = 0;
   hdr += "}";
-  // Pad header to 8-byte alignment with spaces (standard safetensors convention).
+
   while (hdr.size() % 8 != 0) hdr.push_back(' ');
 
   try {
@@ -836,8 +799,6 @@ void W4A4StreamWriter::init_stream(const std::vector<RawTensorSpec>& prefix_tens
     if (std::fwrite(&hdr_len, 8, 1, fp_) != 1 || std::fwrite(hdr.data(), 1, hdr.size(), fp_) != hdr.size())
       throw std::runtime_error("w4a4 writer: failed writing header to " + tmp_path_.string());
 
-    // Stage size remembered here; pinned host memory is allocated lazily in write_dev() so CPU-only
-    // callers using write_host() never touch the CUDA runtime.
     host_stage_bytes_ = max_tensor;
   } catch (...) {
     if (fp_) {
@@ -910,4 +871,4 @@ void W4A4StreamWriter::finish() {
   finished_ = true;
 }
 
-}  // namespace h3::linear::int4
+}

@@ -1,4 +1,3 @@
-// Live terminal preview HUD: 3x24 latent-to-RGB projection, half-block ANSI / Kitty encoder, and telemetry.
 #pragma once
 
 #include "h3/engine.h"
@@ -18,7 +17,6 @@
 
 namespace h3::cli {
 
-// Ridge-fitted linear projection from normalized MiniMax-H3 24-ch keyframe latent (t_lat = 0) to RGB24 [0, 255].
 inline constexpr float kLatentToRgb[3][24] = {
     {-1.835213f, -3.177103f, +52.738117f, +19.085371f, +12.508756f, +15.373006f, +3.237653f, +4.915442f,
      +0.801089f, +27.720369f, -8.543862f, -5.024215f, +1.531772f, -1.665910f, -0.918495f, +0.659245f,
@@ -140,4 +138,4 @@ class PreviewHud {
   std::size_t anim_idx_ = 0;
 };
 
-}  // namespace h3::cli
+}

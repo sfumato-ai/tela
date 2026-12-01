@@ -1,6 +1,3 @@
-// MiniMaxH3ImageVAE 2D ViT decoder: normalized [24, 1, H_lat, W_lat] latents to RGB24 stills via 24L x 1024d FP16
-// transformer blocks (16 heads, 2D split-half RoPE over half the head, overlap-64 spatial tiling). Zero persistent VRAM:
-// weights live in pinned host memory and execute resident in caller-borrowed scratch (or 2-slot Ring when budget is tight).
 #include "models/vae/video/image_vae.h"
 
 #include "core/bump.h"
@@ -32,21 +29,20 @@ namespace {
 constexpr int k_img_dim = 1024;
 constexpr int k_img_heads = 16;
 constexpr int k_img_head_dim = 64;
-constexpr int k_img_qkv_dim = k_img_dim * 3;      // 3072
-constexpr int k_img_ff_dim = k_img_dim * 4;       // 4096
-constexpr int k_img_ff_w1_dim = k_img_ff_dim * 2; // 8192
-constexpr int k_img_proj_dim = 3 * 16 * 16;       // 768
+constexpr int k_img_qkv_dim = k_img_dim * 3;
+constexpr int k_img_ff_dim = k_img_dim * 4;
+constexpr int k_img_ff_w1_dim = k_img_ff_dim * 2;
+constexpr int k_img_proj_dim = 3 * 16 * 16;
 constexpr int k_img_reg_tokens = 4;
-constexpr int k_img_suffix_tokens = k_img_reg_tokens + 1;  // 5
-constexpr int k_img_rope_pairs = 16;              // 8 Y + 8 X (rope_dim_ratio = 0.5, rope_dims = 2)
-constexpr int k_img_tile_overlap = 64;            // MiniMaxH3ImageVAE default tile_overlap_min
+constexpr int k_img_suffix_tokens = k_img_reg_tokens + 1;
+constexpr int k_img_rope_pairs = 16;
+constexpr int k_img_tile_overlap = 64;
 constexpr float k_img_rope_theta = 100.f;
 constexpr float k_img_eps = 1e-5f;
 constexpr int k_max_tile_batch = 32;
 constexpr int k_ring_slots = 2;
 constexpr std::size_t k_blas_ws_bytes = 4 * 1024 * 1024;
 
-// Exact LATENTS_MEAN and LATENTS_STD from ComfyUI/comfy/ldm/minimax/vae.py.
 constexpr std::array<float, k_latent_channels> k_default_latents_mean = {
     0.858090341091156f,   -0.9606591463088989f, 1.0661640167236328f,  -0.5090325474739075f,
     -0.2727581858634949f, -1.3675414323806763f, -0.2553254961967468f, -0.26907554268836975f,
@@ -66,32 +62,32 @@ constexpr std::array<float, k_latent_channels> k_default_latents_std = {
 };
 
 struct ImageStatic {
-  float* latents_mean = nullptr;  // [24]
-  float* latents_std = nullptr;   // [24]
-  float* post_q_w = nullptr;      // [24, 24]
-  float* post_q_b = nullptr;      // [24]
-  float* x_emb_w = nullptr;       // [1024, 24]
-  float* x_emb_b = nullptr;       // [1024]
-  float* reg_tokens = nullptr;    // [4, 1024]
-  float* norm1 = nullptr;         // [L, 1024]
-  float* scale1 = nullptr;        // [L, 1024]
-  float* norm2 = nullptr;         // [L, 1024]
-  float* scale2 = nullptr;        // [L, 1024]
-  float* norm_out_w = nullptr;    // [1024]
-  float* norm_out_b = nullptr;    // [1024]
-  __half* proj_out_w = nullptr;   // [768, 1024]
-  __half* proj_out_b = nullptr;   // [768]
+  float* latents_mean = nullptr;
+  float* latents_std = nullptr;
+  float* post_q_w = nullptr;
+  float* post_q_b = nullptr;
+  float* x_emb_w = nullptr;
+  float* x_emb_b = nullptr;
+  float* reg_tokens = nullptr;
+  float* norm1 = nullptr;
+  float* scale1 = nullptr;
+  float* norm2 = nullptr;
+  float* scale2 = nullptr;
+  float* norm_out_w = nullptr;
+  float* norm_out_b = nullptr;
+  __half* proj_out_w = nullptr;
+  __half* proj_out_b = nullptr;
 };
 
 struct ImageLayer {
-  __half* qkv_w = nullptr;  // [3072, 1024]
-  __half* qkv_b = nullptr;  // [3072]
-  __half* out_w = nullptr;  // [1024, 1024]
-  __half* out_b = nullptr;  // [1024]
-  __half* w1_w = nullptr;   // [8192, 1024]
-  __half* w1_b = nullptr;   // [8192]
-  __half* w2_w = nullptr;   // [1024, 4096]
-  __half* w2_b = nullptr;   // [1024]
+  __half* qkv_w = nullptr;
+  __half* qkv_b = nullptr;
+  __half* out_w = nullptr;
+  __half* out_b = nullptr;
+  __half* w1_w = nullptr;
+  __half* w1_b = nullptr;
+  __half* w2_w = nullptr;
+  __half* w2_b = nullptr;
 };
 
 ImageStatic carve_static(Bump& b, int layers) {
@@ -128,9 +124,6 @@ ImageLayer carve_layer(Bump& b) {
   };
 }
 
-// ---- CUDA kernels ---------------------------------------------------------------------------------------------------
-
-// 2D RoPE table [B * S, 16] (cos, sin) and segment offsets [B + 1] for flash::attend.
 __global__ void build_rope_2d_kernel(int B, int H, int W, float2* __restrict__ rope, std::int32_t* __restrict__ segs) {
   const int num_patches = H * W;
   const int S = num_patches + k_img_suffix_tokens;
@@ -156,7 +149,6 @@ __global__ void build_rope_2d_kernel(int B, int H, int W, float2* __restrict__ r
   }
 }
 
-// post_quant_conv (24->24) + x_embedder (24->1024) + 4 register tokens + 1 zero token -> x [B * S, 1024] FP16.
 __global__ void embed_image_tiles_kernel(const float* __restrict__ z, int B, int H, int W,
                                          const float* __restrict__ post_q_w, const float* __restrict__ post_q_b,
                                          const float* __restrict__ x_emb_w, const float* __restrict__ x_emb_b,
@@ -167,7 +159,7 @@ __global__ void embed_image_tiles_kernel(const float* __restrict__ z, int B, int
   if (row >= B * S) return;
   const int b = row / S;
   const int local_r = row % S;
-  const int tid = int(threadIdx.x);  // 0..255 (handles 4 channels each -> 1024)
+  const int tid = int(threadIdx.x);
 
   __shared__ float tok24[k_latent_channels];
   if (local_r < num_patches && tid < k_latent_channels) {
@@ -204,7 +196,6 @@ __global__ void embed_image_tiles_kernel(const float* __restrict__ z, int B, int
   }
 }
 
-// Per-row RMSNorm (FP16 -> FP16) with FP32 weight, D = 1024 (256 threads x 4 elems).
 __global__ void rms_norm_f16_kernel(const __half* __restrict__ x, const float* __restrict__ weight, int rows,
                                     __half* __restrict__ out) {
   const int row = int(blockIdx.x);
@@ -229,7 +220,6 @@ __global__ void rms_norm_f16_kernel(const __half* __restrict__ x, const float* _
   }
 }
 
-// In-place vectorized FP16 <-> BF16 conversion to feed Tensor Core flash::attend without an extra copy buffer.
 __global__ void f16_to_bf16_inplace_kernel(void* buf, std::size_t pairs) {
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= pairs) return;
@@ -246,7 +236,6 @@ __global__ void bf16_to_f16_inplace_kernel(void* buf, std::size_t pairs) {
   reinterpret_cast<__half2*>(buf)[idx] = __float22half2_rn(f);
 }
 
-// Scaled residual update: x[r, c] = fp16(x[r, c] + y[r, c] * scale[c]).
 __global__ void add_scaled_f16_kernel(__half* __restrict__ x, const __half* __restrict__ y,
                                       const float* __restrict__ scale, int rows) {
   const std::size_t total = std::size_t(rows) * k_img_dim;
@@ -256,7 +245,6 @@ __global__ void add_scaled_f16_kernel(__half* __restrict__ x, const __half* __re
   x[idx] = __float2half_rn(fmaf(__half2float(y[idx]), scale[c], __half2float(x[idx])));
 }
 
-// SwiGLU: w1_out [M, 8192] -> mid [M, 4096] FP16 (silu(gate) * up, gate half first).
 __global__ void swiglu_f16_kernel(const __half* __restrict__ in, int rows, __half* __restrict__ out) {
   const std::size_t total = std::size_t(rows) * k_img_ff_dim;
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -269,7 +257,6 @@ __global__ void swiglu_f16_kernel(const __half* __restrict__ in, int rows, __hal
   out[idx] = __float2half_rn((gate / (1.f + expf(-gate))) * up);
 }
 
-// LayerNorm over the first `num_patches` rows of each tile -> compact [B * num_patches, 1024] FP16.
 __global__ void layernorm_patches_f16_kernel(const __half* __restrict__ x, int total_patches, int num_patches,
                                              int rows_per_tile, const float* __restrict__ weight,
                                              const float* __restrict__ bias, __half* __restrict__ out) {
@@ -304,7 +291,6 @@ __global__ void layernorm_patches_f16_kernel(const __half* __restrict__ x, int t
   }
 }
 
-// Unpatchify proj [B * th_lat * tw_lat, 768] FP16 -> tiles_px [B, 3, th, tw] FP16.
 __global__ void unpatchify_image_tiles_kernel(const __half* __restrict__ proj, int B, int th_lat, int tw_lat,
                                               __half* __restrict__ tiles_px) {
   const int th = th_lat * k_vae_ratio;
@@ -323,8 +309,6 @@ __global__ void unpatchify_image_tiles_kernel(const __half* __restrict__ proj, i
   const int col = (c * k_vae_ratio + py) * k_vae_ratio + px;
   tiles_px[idx] = proj[patch_row * k_img_proj_dim + col];
 }
-
-// ---- Plan & workspace sizing ----------------------------------------------------------------------------------------
 
 struct ImagePlan {
   int h_lat = 0, w_lat = 0;
@@ -347,8 +331,8 @@ struct ImageWorkspace {
   std::int32_t* dev_segs = nullptr;
   __half* dev_x = nullptr;
   __half* dev_norm = nullptr;
-  __half* dev_qkv_w1 = nullptr;  // aliased: [M, 3072] qkv OR [M, 8192] w1 OR [B * num_patches, 768] proj
-  __half* dev_mid = nullptr;     // aliased: [M, 1024] attn_out OR [M, 4096] swiglu_mid
+  __half* dev_qkv_w1 = nullptr;
+  __half* dev_mid = nullptr;
   __half* dev_tiles_px = nullptr;
   __half* dev_canvas = nullptr;
   __half* dev_strip = nullptr;
@@ -473,7 +457,7 @@ int count_decoder_layers(const Safetensors& st) {
   return n;
 }
 
-}  // namespace
+}
 
 struct ImageDecoder::Impl {
   int layers = 0;
@@ -594,12 +578,10 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
                              " < required " + std::to_string(need));
   }
 
-  // Copy exact static (+ resident layer) bytes — never impl_->pinned->size(), which Pinned rounds up to 2 MiB.
   const std::size_t up_bytes =
       p.resident ? (impl_->static_bytes + std::size_t(impl_->layers) * impl_->layer_bytes) : impl_->static_bytes;
   CUDA_CHECK(cudaMemcpyAsync(ws.dev_weights, impl_->pinned->data(), up_bytes, cudaMemcpyHostToDevice, stream));
 
-  // Upload latent [24, 1, h_lat, w_lat] and tile (y0_lat, x0_lat) coordinates.
   const std::size_t lat_bytes = std::size_t(k_latent_channels) * h_lat * w_lat * sizeof(float);
   CUDA_CHECK(cudaMemcpyAsync(ws.dev_latent, latent, lat_bytes, cudaMemcpyHostToDevice, stream));
   std::vector<int> tile_yx(std::size_t(p.total_tiles) * 2);
@@ -612,13 +594,11 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
   }
   CUDA_CHECK(cudaMemcpyAsync(ws.dev_tile_yx, tile_yx.data(), tile_yx.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
 
-  // Build 2D RoPE table + segment offsets once for B_max tiles (shorter trailing batch reads first B segments).
   const int max_rows = p.B_max * p.S;
   build_rope_2d_kernel<<<blocks_for(std::size_t(max_rows) + 1, 256), 256, 0, stream>>>(
       p.B_max, p.th_lat, p.tw_lat, ws.dev_rope, ws.dev_segs);
   CUDA_CHECK(cudaGetLastError());
 
-  // Sequential tile-blending state across batches (exact match to ComfyUI MiniMaxH3VideoVAE.tiled_decode).
   int out_y = 0, out_x = 0;
   __half *strip = ws.dev_strip, *new_strip = ws.dev_new_strip;
 
@@ -626,14 +606,12 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
     const int B = std::min(p.B_max, p.total_tiles - tg);
     const int M = B * p.S;
 
-    // 1. Denormalize + extract tiles [B, 24, 1, th_lat, tw_lat] -> embed -> x [M, 1024] FP16.
     launch_denorm_pack_tiles(ws.dev_latent, ws.sw.latents_mean, ws.sw.latents_std, ws.dev_tile_yx + tg * 2, B,
-                             /*t_src=*/1, /*t0_lat=*/0, /*ct=*/1, h_lat, w_lat, p.th_lat, p.tw_lat, ws.dev_z, stream);
+                              1,  0,  1, h_lat, w_lat, p.th_lat, p.tw_lat, ws.dev_z, stream);
     embed_image_tiles_kernel<<<M, 256, 0, stream>>>(ws.dev_z, B, p.th_lat, p.tw_lat, ws.sw.post_q_w, ws.sw.post_q_b,
                                                     ws.sw.x_emb_w, ws.sw.x_emb_b, ws.sw.reg_tokens, ws.dev_x);
     CUDA_CHECK(cudaGetLastError());
 
-    // 2. Transformer blocks.
     std::unique_ptr<Ring> ring;
     if (!p.resident) {
       ring = std::make_unique<Ring>(impl_->ring_pieces, k_ring_slots, ws.dev_weights + impl_->static_bytes, stream);
@@ -648,7 +626,6 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
       const ImageLayer lw = carve_layer(lb);
       const std::size_t v_off = std::size_t(l) * k_img_dim;
 
-      // Attention: norm1 -> to_qkv -> Tensor Core flash::attend (RMSNorm + 2D RoPE) -> to_out -> scaled residual.
       rms_norm_f16_kernel<<<M, 256, 0, stream>>>(ws.dev_x, ws.sw.norm1 + v_off, M, ws.dev_norm);
       CUDA_CHECK(cudaGetLastError());
       gemm_f16(lw.qkv_w, ws.dev_norm, ws.dev_qkv_w1, lw.qkv_b, M, k_img_qkv_dim, k_img_dim, ws.dev_blas_ws, stream);
@@ -669,7 +646,6 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
           ws.dev_x, ws.dev_norm, ws.sw.scale1 + v_off, M);
       CUDA_CHECK(cudaGetLastError());
 
-      // FFN: norm2 -> w1 -> swiglu -> w2 -> scaled residual.
       rms_norm_f16_kernel<<<M, 256, 0, stream>>>(ws.dev_x, ws.sw.norm2 + v_off, M, ws.dev_norm);
       CUDA_CHECK(cudaGetLastError());
       gemm_f16(lw.w1_w, ws.dev_norm, ws.dev_qkv_w1, lw.w1_b, M, k_img_ff_w1_dim, k_img_dim, ws.dev_blas_ws, stream);
@@ -684,7 +660,6 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
       if (ring) ring->release(l);
     }
 
-    // 3. norm_out -> proj_out [768, 1024] -> unpatchify [B, 3, th, tw] FP16.
     const int total_patches = B * p.num_patches;
     layernorm_patches_f16_kernel<<<total_patches, 256, 0, stream>>>(
         ws.dev_x, total_patches, p.num_patches, p.S, ws.sw.norm_out_w, ws.sw.norm_out_b, ws.dev_norm);
@@ -695,17 +670,15 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
         ws.dev_qkv_w1, B, p.th_lat, p.tw_lat, ws.dev_tiles_px);
     CUDA_CHECK(cudaGetLastError());
 
-    // 4. Blend each tile in this batch sequentially into dev_canvas.
     blend_tiles_2d(p.y_tiles, p.x_tiles, p.th, p.tw, p.H, p.W, k_rgb_channels,
                    ws.dev_canvas, ws.dev_left_tail, strip, new_strip, out_y, out_x, ws.dev_tiles_px, tg, B, stream);
   }
 
-  // 5. ImageNet un-normalize, clamp [0, 1], round to RGB24 -> host vector.
-  launch_finalize_frames(ws.dev_canvas, /*F=*/1, p.H, p.W, ws.dev_out_u8, nullptr, stream);
+  launch_finalize_frames(ws.dev_canvas,  1, p.H, p.W, ws.dev_out_u8, nullptr, stream);
   std::vector<std::uint8_t> out_u8(std::size_t(p.H) * p.W * k_rgb_channels);
   CUDA_CHECK(cudaMemcpyAsync(out_u8.data(), ws.dev_out_u8, out_u8.size(), cudaMemcpyDeviceToHost, stream));
   CUDA_CHECK(cudaStreamSynchronize(stream));
   return out_u8;
 }
 
-}  // namespace h3::vae
+}

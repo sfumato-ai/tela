@@ -1,5 +1,3 @@
-// The audio VAE's BigVGAN decoder on the GPU (FP32/TF32): dec_in_proj -> conv_pre -> 7 upsample stages x 3 AMPBlock1
-// (anti-aliased SnakeBeta + dilated Conv1d) -> activation_post -> conv_post -> interleaved 32 kHz stereo PCM.
 #include "models/vae/audio/audio_vae.h"
 
 #include "core/bump.h"
@@ -15,17 +13,15 @@ namespace h3::audio_vae {
 namespace {
 
 constexpr int block = 256;
-constexpr int halo = 32;  // widest padding is 25 (k11, dilation 5)
-// Exact BigVGAN receptive field across conv_pre + 7 AMP stages + conv_post is 30.8 latent steps (< 32).
-// Chunking into 256-step (6.4 s) cores with 32-step halos keeps GPU VRAM flat <= 421 MiB even at 60 s with zero seam error.
+constexpr int halo = 32;
+
 constexpr int dec_chunk_core_steps = 256;
 constexpr int dec_chunk_halo_steps = 32;
-constexpr int max_dec_chunk_steps = dec_chunk_core_steps + 2 * dec_chunk_halo_steps;  // 320 steps (8.0 s)
+constexpr int max_dec_chunk_steps = dec_chunk_core_steps + 2 * dec_chunk_halo_steps;
 constexpr std::size_t workspace_bytes = std::size_t(32) << 20;
 constexpr std::size_t weights_align = 256;
 constexpr std::uint32_t gemm_align = 16;
 
-// Two mono streams of `rows` rows, each surrounded by `pad` zero rows: [pad | s0 | pad | s1 | pad].
 struct Act {
   float* data = nullptr;
   int rows = 0, cols = 0, pad = 0;
@@ -57,7 +53,7 @@ std::size_t max_up_floats(int steps) {
 
 struct DecodeBuffers {
   float *latent, *z_unnorm, *pcm;
-  float *a, *b, *c, *d, *e, *up;  // 5 padded activation buffers + 2x anti-alias scratch
+  float *a, *b, *c, *d, *e, *up;
   std::size_t act_floats;
   void* workspace;
   std::size_t bytes;
@@ -80,7 +76,6 @@ DecodeBuffers carve_decode(Bump& bump, int steps) {
   return buf;
 }
 
-// Unnormalize [32, 2, steps] -> [2, steps, 32] row-major stereo.
 __global__ void unnorm_kernel(const float* latent, const float* mean, const float* stddev, float* out, int steps) {
   const std::size_t i = std::size_t(blockIdx.x) * block + threadIdx.x;
   const std::size_t total = std::size_t(streams) * steps * channels;
@@ -92,8 +87,6 @@ __global__ void unnorm_kernel(const float* latent, const float* mean, const floa
   out[i] = v * stddev[c] + mean[c];
 }
 
-// Fused UpSample1d(ratio=2, k=12, replicate pad=5, slice [15:-15]) + SnakeBeta(x) = x + sin^2(alpha*x)/beta.
-// Writes contiguous [2, 2 * x.rows, x.cols] into `up`.
 __global__ void upsample_snake_kernel(Act x, const float* filter, const float* alpha, const float* inv_beta, float* up) {
   const int out_rows = x.rows * 2;
   const std::size_t total = std::size_t(streams) * out_rows * x.cols;
@@ -125,7 +118,6 @@ __global__ void upsample_snake_kernel(Act x, const float* filter, const float* a
   up[i] = val + (sn * sn) * inv_beta[c];
 }
 
-// DownSample1d(ratio=2, k=12, replicate pad_left=5, pad_right=6, stride=2): [2, 2*L, C] -> Act y [L, C].
 __global__ void downsample_kernel(const float* up, const float* filter, Act y) {
   const int up_rows = y.rows * 2;
   const std::size_t total = std::size_t(streams) * y.rows * y.cols;
@@ -164,7 +156,6 @@ __global__ void scale_act_kernel(Act x, float scale, Act y) {
   y.at(s, t)[c] = x.at(s, t)[c] * scale;
 }
 
-// Final conv_post (8 -> 1, k=7, pad=3, no bias), clamped to [-1, 1], written as interleaved stereo [length, 2].
 __global__ void conv_post_kernel(Act x, const float* weight, float* pcm) {
   const std::size_t total = std::size_t(streams) * x.rows;
   const std::size_t i = std::size_t(blockIdx.x) * block + threadIdx.x;
@@ -226,8 +217,6 @@ struct BigVganRunner {
     }
   }
 
-  // ConvTranspose1d(stride=u, padding=(k-u)/2): each kernel tap j maps to a fixed output phase r = (j - p) mod u
-  // and input shift delta = floor((j - p) / u), writing strided output rows (ldy = u * out) with one GEMM per tap.
   void convolve_transpose(const Layer& layer, int stride, const Act& x, const Act& y) const {
     const int pad = (layer.taps - stride) / 2;
     bool phase_seen[8] = {};
@@ -263,7 +252,7 @@ struct BigVganRunner {
   }
 };
 
-}  // namespace
+}
 
 std::size_t decode_scratch_bytes(const DecoderHostModel& model, int steps) {
   if (steps < 1) throw std::invalid_argument("audio_vae::decode_scratch_bytes: steps must be positive");
@@ -312,7 +301,6 @@ std::vector<float> decode(const DecoderHostModel& model, const float* latent, in
         buf.latent, net.at(model.latents_mean), net.at(model.latents_std), buf.z_unnorm, c_steps);
     CUDA_CHECK(cudaGetLastError());
 
-    // dec_in_proj: [2, c_steps, 32] -> [2, c_steps, 2048] into Act a.
     Act cur{buf.a, c_steps, 2048, halo};
     net.zero(cur);
     linear::dense_gemm({.w = net.at(model.dec_in_proj.weight),
@@ -334,7 +322,6 @@ std::vector<float> decode(const DecoderHostModel& model, const float* latent, in
                         .workspace_bytes = workspace_bytes},
                        stream);
 
-    // conv_pre: [2, c_steps, 2048] -> [2, c_steps, 1024] into Act b.
     Act next{buf.b, c_steps, 1024, halo};
     net.zero(next);
     net.convolve(model.conv_pre, cur, 1, 3, next, false);
@@ -380,7 +367,7 @@ std::vector<float> decode(const DecoderHostModel& model, const float* latent, in
           CUDA_CHECK(cudaGetLastError());
         }
       }
-      // Average the 3 resblock outputs into up_out (halos already zeroed on up_out).
+
       scale_act_kernel<<<blocks_for(elems, block), block, 0, stream>>>(acc, 1.f / 3.f, up_out);
       CUDA_CHECK(cudaGetLastError());
       cur = up_out;
@@ -388,7 +375,6 @@ std::vector<float> decode(const DecoderHostModel& model, const float* latent, in
       cur_cols = next_cols;
     }
 
-    // Final activation_post + conv_post (8 -> 1, k=7, pad=3, clamp [-1, 1], interleaved stereo).
     Act post{buf.d, cur_rows, cur_cols, halo};
     net.zero(post);
     net.activation(model.act_post, cur, post);
@@ -407,4 +393,4 @@ std::vector<float> decode(const DecoderHostModel& model, const float* latent, in
   return pcm;
 }
 
-}  // namespace h3::audio_vae
+}

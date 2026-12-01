@@ -1,5 +1,3 @@
-// The LM layer on stacked rows (layer.h): RMSNorm → qkv (INT8/W4) → FlashAttention (prefix write, then clipped causal
-// segments reading prefix) → o → residual → RMSNorm → chunked DualSwiGLU gate_up → down → residual.
 #include "models/text/layer.h"
 
 #include "kernels/flash/flash.h"
@@ -66,8 +64,6 @@ void attend_common(int kv_slot_index, int real_index, const __nv_bfloat16* q_nor
   }
 }
 
-// Unpacks qkv/o W4 weights once outside the row-chunk loop (zero extra HBM traffic) while allowing attention,
-// MLP gate_up, and MLP down to alias non-overlapping sub-phase scratch inside one lm_work buffer.
 template <class LayerT>
 void run_layer_budgeted_impl(int index, const LayerT& w, const Rows& r, const Scratch& attn_s, const Scratch& gate_s,
                              const Scratch& down_s, int attn_chunk, int mlp_chunk_rows, bool is_single_kv_slot,
@@ -95,7 +91,6 @@ void run_layer_budgeted_impl(int index, const LayerT& w, const Rows& r, const Sc
     add_residual(attn_s.h + std::size_t(begin) * hidden, attn_s.out, std::size_t(n) * hidden, stream);
   }
 
-  // DualSwiGLU computes silu(gate)*up in gate_up's epilogue, halving intermediate MLP HBM traffic & VRAM on INT8 and W4.
   for (int begin = 0; begin < r.rows; begin += m_step) {
     const int n = std::min(m_step, r.rows - begin);
     rms_norm_bf16(gate_s.h + std::size_t(begin) * hidden, w.ln2, n, eps, gate_s.normed, stream);
@@ -105,7 +100,7 @@ void run_layer_budgeted_impl(int index, const LayerT& w, const Rows& r, const Sc
   }
 }
 
-}  // namespace
+}
 
 void run_layer_budgeted(int index, const Layer& w, const Rows& r, const Scratch& attn_s, const Scratch& gate_s,
                         const Scratch& down_s, int attn_chunk, int mlp_chunk_rows, bool is_single_kv_slot, cudaStream_t stream) {
@@ -125,4 +120,4 @@ void run_layer_w4(int index, const LayerW4& w, const Rows& r, const Scratch& s, 
   run_layer_budgeted_impl(index, w, r, s, s, s, std::max(r.rows, 1), mlp_chunk, false, stream);
 }
 
-}  // namespace h3::text_encoder
+}

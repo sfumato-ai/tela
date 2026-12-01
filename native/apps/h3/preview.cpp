@@ -1,4 +1,3 @@
-// Live terminal preview HUD: latent/RGB/Kitty/ANSI formatting and async GPU progress runtime (POSIX + Windows).
 #include "preview.h"
 
 #include "core/check.h"
@@ -138,7 +137,7 @@ void launch_host_event(cudaStream_t stream, Payload payload) {
   if (err != cudaSuccess) { delete box; CUDA_CHECK(err); }
 }
 
-}  // namespace
+}
 
 bool is_preview_enabled(int mode, bool is_tty, const char* term) {
   if (mode == H3_PREVIEW_ON) return true;
@@ -651,7 +650,7 @@ void PreviewHud::write_tty(std::string_view data) {
 void PreviewHud::restore_terminal() {
   if (has_cal_line_ && !has_drawn_) { write_tty("\n"); has_cal_line_ = false; }
   if (has_drawn_) write_tty("\x1b[?25h");
-  // Restore STDERR_FILENO BEFORE restore_signal_handlers() so g_hud_tty_fd never points to /dev/null or a closed fd.
+
   if (saved_stderr_fd_ >= 0) { std::fflush(stderr); H3_DUP2(saved_stderr_fd_, k_stderr_fd); }
   restore_signal_handlers();
   if (tty_) { std::fclose(tty_); tty_ = nullptr; }
@@ -908,4 +907,4 @@ void PreviewHud::worker_loop() {
   }
 }
 
-}  // namespace h3::cli
+}

@@ -1,4 +1,3 @@
-// Options parsing and validation: "key=value" pairs, preset files, and zero-boilerplate preset/checkpoint discovery.
 #include "engine/options.h"
 
 #include "core/parse.h"
@@ -71,7 +70,6 @@ void clear_default_ref_lora(Options& options, const ParseState& state) {
     options.codec_opsd.lora.clear();
 }
 
-// Parse vram_budget=<auto|0|<GiB>gb|<MiB>mb> into bytes (0 = auto).
 std::size_t parse_vram_budget(std::string_view key, std::string_view value) {
   const std::string low = ascii_lower(value);
   if (low == "auto" || low == "0" || low == "off" || low == "none") return 0;
@@ -108,7 +106,6 @@ int parse_nonneg_int(std::string_view key, std::string_view value) {
   return n;
 }
 
-// Knots are the sigma schedule's corner points, noisy to clean, strictly falling from at most 1 to at least 0.
 std::vector<float> parse_knots(std::string_view key, std::string_view value) {
   std::vector<float> out;
   for (const std::string_view piece : split(value, ',')) out.push_back(number<float>(key, value, piece));
@@ -153,7 +150,6 @@ void read_preset(Options& options, std::string_view value, ParseState& state) {
   state.has_knots = saved_has_knots;
 }
 
-// Unified precision selector: repeatable quant=<part>=<type> (case-insensitive).
 void apply_quant(Options& options, std::string_view value) {
   const std::size_t eq = value.find('=');
   if (eq == std::string_view::npos || eq == 0 || eq + 1 == value.size() || value.find('=', eq + 1) != std::string_view::npos)
@@ -191,7 +187,6 @@ void apply_quant(Options& options, std::string_view value) {
   }
 }
 
-// Orthogonal reference-token selector: full | codec[:drop|threshold] | pcrg[:drop[:sigma]].
 void apply_ref_tokens(Options& options, std::string_view key, std::string_view value, const ParseState& state) {
   if (value.empty()) fail(key, value, "wanted full, codec[:drop], or pcrg[:drop[:sigma]]");
   const std::vector<std::string_view> parts = split(value, ':');
@@ -386,7 +381,7 @@ void apply_pair(Options& options, std::string_view pair, ParseState& state) {
   apply(options, pair.substr(0, equals), equals == std::string_view::npos ? "" : pair.substr(equals + 1), state);
 }
 
-}  // namespace
+}
 
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir) {
   namespace fs = std::filesystem;
@@ -475,4 +470,4 @@ void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> 
   if (!has_audio && !options.has_explicit_megapixels) options.pack.megapixels = 16.0;
 }
 
-}  // namespace h3::engine
+}

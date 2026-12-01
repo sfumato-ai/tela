@@ -81,7 +81,6 @@ __device__ __forceinline__ void mma_bf16(float (&d)[4], const std::uint32_t (&a)
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// Full-rate FP8xFP8->FP16 MMA (sm_89+); runtime cc dispatch keeps this off sm_86.
 __device__ __forceinline__ void mma_e4m3_f16(std::uint32_t (&d)[2], const std::uint32_t (&a)[4], std::uint32_t b0,
                                              std::uint32_t b1) {
 #if __CUDA_ARCH__ >= 890
@@ -103,7 +102,6 @@ __device__ __forceinline__ float ex2(float x) {
   return y;
 }
 
-// Four values in [0, 255] as u8 codes, rounded to nearest, first value in the lowest byte.
 __device__ __forceinline__ std::uint32_t pack_u8(float a, float b, float c, float d) {
   std::uint32_t qa, qb, qc, qd, hi, packed;
   asm("cvt.rni.s32.f32 %0, %1;" : "=r"(qa) : "f"(a));
@@ -138,7 +136,6 @@ __device__ __forceinline__ std::uint16_t pack_e4m3x2(float a, float b) {
 #endif
 }
 
-// Four values as E4M3 codes, first value in the lowest byte.
 __device__ __forceinline__ std::uint32_t pack_e4m3(float a, float b, float c, float d) {
 #if __CUDA_ARCH__ >= 890
   const std::uint16_t lo = pack_e4m3x2(a, b);
@@ -214,4 +211,4 @@ inline void configure_smem(int dyn_bytes) {
   }
 }
 
-}  // namespace h3::attn::ptx
+}

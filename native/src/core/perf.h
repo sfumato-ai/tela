@@ -1,4 +1,3 @@
-// Zero-overhead per-render fast-path telemetry and optional NVTX3 stage ranges.
 #pragma once
 
 #include <atomic>
@@ -49,7 +48,7 @@ struct State {
 
   void reset();
   void record_heap_park(const char* reason);
-  void note(const char* tag, const char* reason);  // fallback-only audit note (zero cost on fast path)
+  void note(const char* tag, const char* reason);
   void emit(int streamed_blocks, int total_blocks, double enc_ms, double dit_ms, double vae_ms, double total_ms) const;
 };
 
@@ -66,4 +65,4 @@ struct Range {
   Range& operator=(const Range&) = delete;
 };
 
-}  // namespace h3::perf
+}

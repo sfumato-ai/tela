@@ -1,4 +1,3 @@
-// The extern "C" ABI boundary for libh3 / libtela: translates every C++ exception into h3_error().
 #include "engine/engine_internal.h"
 
 #include <exception>
@@ -7,7 +6,7 @@
 
 namespace {
 
-thread_local std::string open_error;  // h3_error(NULL): this thread's last h3_open / h3_quantize_checkpoint
+thread_local std::string open_error;
 
 template <class Call>
 int guarded(std::string& error, Call&& call) {
@@ -23,7 +22,7 @@ int guarded(std::string& error, Call&& call) {
   return 1;
 }
 
-}  // namespace
+}
 
 extern "C" {
 
@@ -78,4 +77,4 @@ int h3_quantize_checkpoint(const char* const* options, int count, const char* ou
   return guarded(open_error, [&] { h3::engine::detail::quantize_checkpoint(options, count, out_path, fn, ctx); });
 }
 
-}  // extern "C"
+}

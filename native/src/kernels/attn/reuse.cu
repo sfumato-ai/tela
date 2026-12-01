@@ -1,4 +1,3 @@
-// Reference-row reuse kernels: post-RoPE K/V tail extraction, in-place post-RoPE qkv assembly, and query compaction.
 #include "kernels/attn/reuse.h"
 #include "kernels/attn/rows.cuh"
 
@@ -8,10 +7,8 @@
 namespace h3::attn {
 namespace {
 
-constexpr int warps = 8;  // one warp per (row, head), 8 heads per CTA
+constexpr int warps = 8;
 
-// Anchor step: only the reusable tail [active_rows, rows) is read and packed as post-RoPE BF16 K
-// and BF16 V so the live step's K-mean and V-scale quantization can be applied cleanly on reuse steps.
 __global__ void __launch_bounds__(warps * 32)
     extract_kv_kernel(const Source src, int active_rows, int heads, __nv_bfloat16* k_out,
                       __nv_bfloat16* v_out) {
@@ -26,10 +23,6 @@ __global__ void __launch_bounds__(warps * 32)
       *reinterpret_cast<const uint2*>(src.v + e * src.row_stride + h * src.head_stride + 4 * lane);
 }
 
-// Reuse step: active rows [0, active_rows) stay raw Input::qkv (zero in-place rewrite!); tail rows [active_rows, rows)
-// receive zero Q (so reblock never sees uninitialized memory) and cached post-RoPE K/V from reuse_kv.
-// Consumers read through Source{.input = Input::qkv, .reuse_tail = true}, norming+roping active rows on the fly
-// and reading cached post-RoPE tail rows directly.
 __global__ void __launch_bounds__(warps * 32)
     fill_qkv_tail_kernel(int active_rows, int heads, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
                          __nv_bfloat16* qkv) {
@@ -44,9 +37,6 @@ __global__ void __launch_bounds__(warps * 32)
   *reinterpret_cast<uint2*>(qkv + row_base + 2 * width) = *reinterpret_cast<const uint2*>(v_in + src_at);
 }
 
-// One CTA per head stably partitions key_permutation[h, 0..sparse_rows) into active rows first and
-// inactive rows last. Two passes over ~26K int32s per head keep order within each partition so Spark query
-// tiles stay coherent and all-inactive query tiles group contiguously at the tail.
 __global__ void __launch_bounds__(256)
     compact_perm_kernel(const std::int32_t* key_perm, const std::int32_t* order, int rows, int sparse_rows,
                         int active_rows, std::int32_t* query_perm) {
@@ -96,7 +86,7 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-}  // namespace
+}
 
 void extract_reuse_kv(const Source& src, int active_rows, int rows, int heads, __nv_bfloat16* reuse_kv,
                       cudaStream_t stream) {
@@ -127,4 +117,4 @@ void compact_query_permutation(const std::int32_t* key_permutation, const std::i
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace h3::attn
+}

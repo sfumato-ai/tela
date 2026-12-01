@@ -1,4 +1,3 @@
-// SolH3DWDHead: Lakonik/pi-H3 direct pixel decoder (MiniMaxH3DWDNormOut + 8-block NonCausalViT3DDecoder).
 #include "models/dit/dwd_head.h"
 
 #include "core/bump.h"
@@ -29,24 +28,21 @@ namespace {
 
 constexpr int k_dit_hidden = 5376, k_t_dim = 8;
 constexpr int k_dim = 2048, k_heads = 32, k_head_dim = 64;
-constexpr int k_qkv_dim = k_dim * 3;   // 6144
-constexpr int k_ff_dim = k_dim * 4;    // 8192
-constexpr int k_ff_w1 = k_ff_dim * 2;  // 16384
+constexpr int k_qkv_dim = k_dim * 3;
+constexpr int k_ff_dim = k_dim * 4;
+constexpr int k_ff_w1 = k_ff_dim * 2;
 constexpr int k_expand_dim = 4 * k_dim;
 constexpr int k_patch = 16, k_patch_t = 4, k_first_t = 1;
-constexpr int k_first_proj_dim = 3 * k_first_t * k_patch * k_patch;  // 768
-constexpr int k_proj_dim = 3 * k_patch_t * k_patch * k_patch;        // 3072
+constexpr int k_first_proj_dim = 3 * k_first_t * k_patch * k_patch;
+constexpr int k_proj_dim = 3 * k_patch_t * k_patch * k_patch;
 constexpr int k_reg_tokens = 4, k_global = k_reg_tokens + 1;
 constexpr int k_block_t = 5, k_window = 16, k_time_shift = 2, k_ring = 2;
-constexpr int k_rope_pairs = 24;  // 8 per axis (t, y, x)
+constexpr int k_rope_pairs = 24;
 constexpr float k_rope_theta = 100.f, k_dit_norm_eps = 1e-5f, k_dec_eps = 1e-5f;
 constexpr std::string_view k_convrot_quant = R"({"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256})";
 
-// Sol's affine RGB color codec: raw * std + mean -> [-1, 1] (sol_h3.py).
 __device__ __constant__ float k_color_mean[3] = {-0.03f, -0.088f, -0.188f};
 __device__ __constant__ float k_color_std[3] = {0.458f, 0.448f, 0.45f};
-
-// ---- Device kernels ------------------------------------------------------------------------------------------------
 
 __device__ __forceinline__ float block_reduce_sum_8(float val, float* s_buf) {
   for (int off = 16; off > 0; off >>= 1) val += __shfl_xor_sync(0xffffffffu, val, off);
@@ -61,7 +57,6 @@ __device__ __forceinline__ float block_reduce_sum_8(float val, float* s_buf) {
   return s_buf[0];
 }
 
-// Compute (scale[0..D-1], shift[0..D-1]) = linear(silu(t_emb[0..7])).
 __global__ void dwd_norm_out_params_kernel(const float* __restrict__ t_emb, const float* __restrict__ w,
                                            const float* __restrict__ b, float* __restrict__ out) {
   const int col = blockIdx.x * blockDim.x + threadIdx.x;
@@ -75,7 +70,6 @@ __global__ void dwd_norm_out_params_kernel(const float* __restrict__ t_emb, cons
   out[col] = __double2float_rn(acc);
 }
 
-// Affine-free LayerNorm modulated by (scale, shift) matching MiniMaxH3DWDNormOut.
 __global__ void dwd_norm_out_apply_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ scale_shift,
                                           int rows, __nv_bfloat16* __restrict__ out) {
   const int row = blockIdx.x;
@@ -102,7 +96,6 @@ __global__ void dwd_norm_out_apply_kernel(const __nv_bfloat16* __restrict__ x, c
   }
 }
 
-// Permute feature_expand output [n_b, ph, pw, 2, 2, D] -> block rows [n_b, 2*ph, 2*pw, D].
 __global__ void expand_permute_kernel(const __nv_bfloat16* __restrict__ src, int n_b, int ph, int pw,
                                       __nv_bfloat16* __restrict__ dst) {
   const int H = ph * 2, W = pw * 2;
@@ -120,7 +113,6 @@ __global__ void expand_permute_kernel(const __nv_bfloat16* __restrict__ src, int
   dst[idx] = src[src_row * k_expand_dim + src_col];
 }
 
-// Per-row RMSNorm (BF16 -> BF16) with FP32 weight.
 __global__ void rms_norm_bf16_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ weight, int rows,
                                      __nv_bfloat16* __restrict__ out) {
   const int row = blockIdx.x;
@@ -138,7 +130,6 @@ __global__ void rms_norm_bf16_kernel(const __nv_bfloat16* __restrict__ x, const 
     yr[c] = __float2bfloat16_rn(__bfloat162float(xr[c]) * inv * weight[c]);
 }
 
-// Residual update: x[r, c] += scale[c] * y[r, c].
 __global__ void add_scaled_bf16_kernel(__nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ y,
                                        const float* __restrict__ scale, int rows) {
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -146,8 +137,6 @@ __global__ void add_scaled_bf16_kernel(__nv_bfloat16* __restrict__ x, const __nv
   x[idx] = __float2bfloat16_rn(__bfloat162float(x[idx]) + scale[idx % k_dim] * __bfloat162float(y[idx]));
 }
 
-// Build window-local 3D RoPE table (cos, sin) for one block [0..len_b) of shift (s, st).
-// Global rows [n_b*H*W .. len_b) receive identity (cos=1, sin=0).
 __global__ void build_block_rope_kernel(int t0, int n_b, int H, int W, int shift_s, int shift_t,
                                         float2* __restrict__ rope) {
   const int tok_rows = n_b * H * W;
@@ -167,7 +156,6 @@ __global__ void build_block_rope_kernel(int t0, int n_b, int H, int W, int shift
   rope[idx] = make_float2(c, s);
 }
 
-// Split QKV [rows, 32, 3*64] into Q, K, V [rows, 32, 64] in ring slot, applying per-head affine-free RMSNorm + 3D split-half RoPE.
 __global__ void split_rms_rope_qkv_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __restrict__ rope,
                                           int rows, __nv_bfloat16* __restrict__ q_dst, __nv_bfloat16* __restrict__ k_dst,
                                           __nv_bfloat16* __restrict__ v_dst) {
@@ -218,7 +206,7 @@ struct WindowDesc {
 };
 
 // Rectangular indexed FlashAttention-2 (head_dim=64, 4 warps/CTA, ~9 KB SMEM, 0 spills): handles both
-// spatial-temporal windows (Nq <= 1280, Nk = Nq + 5..10) and global tokens (Nq = 5, Nk = block_rows) in one kernel.
+
 __global__ void __launch_bounds__(128)
 dwd_indexed_attn_kernel(const __nv_bfloat16* __restrict__ q_ring, const __nv_bfloat16* __restrict__ k_ring,
                         const __nv_bfloat16* __restrict__ v_ring, const int* __restrict__ q_idx,
@@ -296,7 +284,6 @@ dwd_indexed_attn_kernel(const __nv_bfloat16* __restrict__ q_ring, const __nv_bfl
   }
 }
 
-// LayerNorm with affine (weight, bias) for SolH3DWDHead::norm_out.
 __global__ void layer_norm_bf16_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ w,
                                        const float* __restrict__ b, int rows, __nv_bfloat16* __restrict__ out) {
   const int row = blockIdx.x;
@@ -318,7 +305,6 @@ __global__ void layer_norm_bf16_kernel(const __nv_bfloat16* __restrict__ x, cons
     yr[c] = __float2bfloat16_rn((__bfloat162float(xr[c]) - mean) * inv * w[c] + b[c]);
 }
 
-// Unpatchify [n_lat, H, W, 3, pt, 16, 16] BF16 -> RGB24 [n_lat * pt, 16*H, 16*W, 3] with Sol color decode.
 __global__ void unpatchify_sol_rgb_kernel(const __nv_bfloat16* __restrict__ patches, int n_lat, int H, int W, int pt,
                                           std::uint8_t* __restrict__ rgb_out) {
   const int img_h = H * k_patch, img_w = W * k_patch;
@@ -338,8 +324,6 @@ __global__ void unpatchify_sol_rgb_kernel(const __nv_bfloat16* __restrict__ patc
   }
 }
 
-// ---- Geometry builder mirroring NonCausalViT3DDecoder._build_geometry ----------------------------------------------
-
 struct ShiftSchedule {
   int shift_s = 0, shift_t = 0;
   struct BlockStep {
@@ -351,7 +335,7 @@ struct ShiftSchedule {
 
 struct DwdGeometry {
   int T = 0, H = 0, W = 0, nb = 0, slot_rows = 0, total_rows = 0;
-  std::vector<int> row_start;  // [nb + 1]
+  std::vector<int> row_start;
   std::array<ShiftSchedule, 2> shifts;
 };
 
@@ -473,7 +457,7 @@ DwdScratch carve_dwd_scratch(Bump& b, int total_rows, int dit_rows, int max_bloc
   };
 }
 
-}  // namespace
+}
 
 struct SolH3DWDHead::Impl {
   struct BlockWeights {
@@ -485,7 +469,7 @@ struct SolH3DWDHead::Impl {
 
   Arena weights_arena;
   float *dwd_norm_w = nullptr, *dwd_norm_b = nullptr;
-  __nv_bfloat16* reg_tokens = nullptr;  // [4, 2048]
+  __nv_bfloat16* reg_tokens = nullptr;
   linear::Weight feature_expand, first_proj_out, proj_out;
   linear::Format feature_expand_fmt = linear::Format::bf16;
   linear::Format first_proj_out_fmt = linear::Format::bf16;
@@ -542,7 +526,6 @@ std::unique_ptr<SolH3DWDHead> SolH3DWDHead::open(const std::filesystem::path& pa
     if (st.has(prefix + ".bias")) b.alloc<__nv_bfloat16>(rows, 256);
   };
 
-  // Pass 1: measure total device weight bytes (exact format match with Pass 2).
   Bump measure = Bump::measure();
   measure.alloc<float>(std::size_t(2) * k_dit_hidden * k_t_dim, 256);
   measure.alloc<float>(std::size_t(2) * k_dit_hidden, 256);
@@ -562,7 +545,6 @@ std::unique_ptr<SolH3DWDHead> SolH3DWDHead::open(const std::filesystem::path& pa
   }
   impl->weights_arena.resize(measure.bytes());
 
-  // Pass 2: validate exact sizes and upload weights into arena.
   Bump alloc = Bump::over(impl->weights_arena.at(0), impl->weights_arena.capacity());
   auto put_f32 = [&](const std::string& key, std::size_t expected) -> float* {
     const std::vector<float> host = read_as<float>(st, key);
@@ -691,14 +673,12 @@ DwdOutput SolH3DWDHead::decode(const __nv_bfloat16* video_h, const float* t_emb,
     linear::multiply(fmt, linear::Path::base, c, w, out, stream);
   };
 
-  // 1. MiniMaxH3DWDNormOut
   dwd_norm_out_params_kernel<<<blocks_for(2 * k_dit_hidden, 256), 256, 0, stream>>>(
       t_emb, impl_->dwd_norm_w, impl_->dwd_norm_b, s.scale_shift);
   CUDA_CHECK(cudaGetLastError());
   dwd_norm_out_apply_kernel<<<dit_rows, 256, 0, stream>>>(video_h, s.scale_shift, dit_rows, s.normed_h);
   CUDA_CHECK(cudaGetLastError());
 
-  // 2. SolH3DWDHead::expand
   for (int b = 0; b < geo.nb; ++b) {
     const int t0 = b * k_block_t, n_b = std::min(k_block_t, T - t0);
     const int r0 = geo.row_start[b], r1 = geo.row_start[b + 1];
@@ -714,7 +694,6 @@ DwdOutput SolH3DWDHead::decode(const __nv_bfloat16* video_h, const float* t_emb,
                                std::size_t(k_dim) * sizeof(__nv_bfloat16), stream));
   }
 
-  // 3. SolH3DWDHead::refine (8 NonCausalViT3DDecoder layers, ring = 2)
   for (int li = 0; li < int(impl_->blocks.size()); ++li) {
     const auto& blk = impl_->blocks[li];
     const auto& sched = geo.shifts[li & 1];
@@ -765,7 +744,6 @@ DwdOutput SolH3DWDHead::decode(const __nv_bfloat16* video_h, const float* t_emb,
     }
   }
 
-  // 4. norm_out + first_frame_proj_out / proj_out + Sol color decode -> RGB24
   DwdOutput out;
   out.frame_count = total_frames;
   out.width = out_w;
@@ -802,4 +780,4 @@ DwdOutput SolH3DWDHead::decode(const __nv_bfloat16* video_h, const float* t_emb,
   return out;
 }
 
-}  // namespace h3::model
+}

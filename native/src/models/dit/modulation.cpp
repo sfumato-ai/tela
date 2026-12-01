@@ -1,4 +1,3 @@
-// Each step's timesteps and modulation rows per row range (_forward's seg_t / unique_t / t_row / tag runs).
 #include "models/dit/model.h"
 
 #include <algorithm>
@@ -10,11 +9,8 @@ namespace h3::model {
 
 namespace {
 
-// The timestep a fully preserved row is clamped at, as MiniMaxH3Model (VISUAL_COND_TIMESTEP, AUDIO_COND_TIMESTEP). The
-// condition rows themselves sit at the request's own values.
 constexpr float visual_pin = 0.999f, audio_pin = 1.f;
 
-// AdaLN modality tag of a segment (SEG_TAG): video 0, text 1, audio 2.
 int tag_of(layout::Kind kind) {
   switch (kind) {
     case layout::Kind::text: return 1;
@@ -28,10 +24,6 @@ int tag_of(layout::Kind kind) {
   throw std::runtime_error("modulation: unknown segment kind");
 }
 
-// A denoise mask value m puts a frame at sigma m * stream_sigma, labelled 1 - that, clamped at the pin.
-// Within any single latent frame (video [C, T, H, W] or audio [C, T]), every channel/pixel must produce the same
-// timestep label (spatial per-pixel masks are not supported); distinct contiguous temporal runs (e.g., pinned prefix
-// mask=0 followed by denoised suffix mask=1) split cleanly into separate modulation ranges.
 std::vector<float> frame_timesteps(std::span<const float> mask, int frames, std::size_t channels, float stream_t,
                                    float sigma, float pin) {
   if (frames <= 0 || mask.empty()) return {};
@@ -64,7 +56,7 @@ float active_stream_timestep(std::span<const float> per_frame, float stream_t) {
   return per_frame.front();
 }
 
-}  // namespace
+}
 
 float shift_sigma(float sigma, float from, float to) {
   const float base = sigma / (from + sigma * (1.f - from));
@@ -110,7 +102,6 @@ Modulation assign_modulation(const Request& request, float sigma) {
   mod.video_t = row_of(video);
   mod.audio_t = row_of(audio);
 
-  // One range per contiguous timestep/tag run, in engine rows. Sorting by begin puts the ranges in row order.
   auto emit_frame_runs = [&](int first, int total_rows, std::span<const float> per_frame, int tag) {
     const int frames = int(per_frame.size());
     const int rows_per_frame = total_rows / frames;
@@ -136,7 +127,7 @@ Modulation assign_modulation(const Request& request, float sigma) {
         mod.ranges.push_back({first, first + count, row_of(audio_frames_t.front()) * modalities + tag_of(segment.kind)});
         continue;
       }
-      // Audio rows are laid out channel-first: stream s in [0, audio_streams) owns [first + s * audio_t, +audio_t).
+
       const int frames = int(audio_frames_t.size());
       const int streams = (frames > 0 && count % frames == 0) ? (count / frames) : 1;
       for (int s = 0; s < streams; ++s) emit_frame_runs(first + s * frames, frames, audio_frames_t, tag_of(segment.kind));
@@ -157,4 +148,4 @@ Modulation assign_modulation(const Request& request, float sigma) {
   return mod;
 }
 
-}  // namespace h3::model
+}

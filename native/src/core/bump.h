@@ -1,4 +1,3 @@
-// Monotonic aligned sub-allocator over a caller-owned byte buffer, or a zero-allocation sizer when base is null.
 #pragma once
 
 #include "core/math.h"
@@ -39,4 +38,4 @@ struct Bump {
   std::size_t bytes(std::size_t align = 256) const { return round_up(offset, align); }
 };
 
-}  // namespace h3
+}

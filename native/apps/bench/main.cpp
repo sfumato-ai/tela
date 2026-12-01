@@ -1,7 +1,3 @@
-// h3-bench: stage times, SM clock, watts and joules per render of a captured request, as JSON; --coverage lists vendored kernels.
-//   h3-bench --request r.safetensors [--runs 3] [--build <hash>] [--option key=value ...]   N renders after one warm-up
-//   h3-bench --load <seconds> [--hz n]                                                      a synthetic load, sampled
-//   h3-bench --coverage
 #include "core/check.h"
 #include "gpu/profile.h"
 #include "h3/engine.h"
@@ -25,14 +21,13 @@ using Clock = std::chrono::steady_clock;
 
 struct Options {
   bool is_coverage = false;
-  double load_seconds = 0;  // > 0: sample a synthetic GPU load this long
+  double load_seconds = 0;
   int sample_hz = 10;
   std::string request, build = "unknown";
   int runs = 3;
-  std::vector<std::string> engine;  // "key=value" pairs for h3_open
+  std::vector<std::string> engine;
 };
 
-// The vendored file list is written by CMake at configure time (a glob of native/third_party), so it cannot drift from the tree.
 const std::vector<std::string_view> vendored = {
 #include "vendored.inc"
 };
@@ -43,20 +38,19 @@ void nvml_check(nvmlReturn_t result, const char* expr) {
 #define NVML_CHECK(expr) nvml_check((expr), #expr)
 
 struct Sample {
-  double seconds;  // since the first sample
+  double seconds;
   unsigned sm_mhz;
   double watts;
   unsigned celsius;
-  unsigned used_mib;  // the whole card's memory in use
+  unsigned used_mib;
 };
 
 struct Trace {
   std::vector<Sample> samples;
-  double joules;  // the card's own energy counter over the window: NVML refreshes power about every 0.5 s, so the 10 Hz
-                  // samples undercount short windows and their trapezoid is only a cross-check
+  double joules;
+
 };
 
-// Samples the card the CUDA runtime is using. start() takes the first sample and stop() the last on the calling thread, so the trace spans exactly the measured window; the thread only fills in between, on a fixed schedule so a slow read never shifts later samples. A sampler can be started again after stop(), one window per render.
 class Sampler {
  public:
   explicit Sampler(int hz) : period_(std::chrono::duration<double>(1.0 / hz)) {
@@ -114,7 +108,7 @@ class Sampler {
 
   Sample read(Clock::time_point at) const {
     Sample s{std::chrono::duration<double>(at - t0_).count(), 0, 0, 0, 0};
-    // nvmlDeviceGetPowerUsage is a 1 s average on Ampere, which smears a load's ramps; the instant field is the card's present draw.
+
     nvmlFieldValue_t power{};
     power.fieldId = NVML_FI_DEV_POWER_INSTANT;
     power.scopeId = NVML_POWER_SCOPE_GPU;
@@ -140,7 +134,6 @@ class Sampler {
   std::vector<Sample> samples_;
 };
 
-// Trapezoid rule: between two samples the power is taken as the straight line joining them, so a ramp counts half.
 double trapezoid(const std::vector<Sample>& samples) {
   double sum = 0;
   for (size_t i = 1; i < samples.size(); ++i)
@@ -166,7 +159,6 @@ Stats stats_of(const Trace& trace) {
   return stats;
 }
 
-// A memory-bound load written with the runtime API alone (memset of a 1 GiB buffer), so the bench needs no kernel of its own to draw power.
 void run_load(double seconds) {
   void* buffer = nullptr;
   CUDA_CHECK(cudaMalloc(&buffer, size_t{1} << 30));
@@ -191,8 +183,6 @@ void print_load(const Sampler& sampler, const Trace& trace) {
   std::printf("]}\n");
 }
 
-// The engine's time per stage comes from h3_outputs; the card's clocks, watts, joules and memory come from the sampler's
-// window around the same render. A request render has no encode or decode, so its window is the DiT plus the upload.
 void run_renders(const Options& options, Sampler& sampler) {
   std::vector<const char*> pairs;
   for (const std::string& pair : options.engine) pairs.push_back(pair.c_str());
@@ -208,7 +198,7 @@ void run_renders(const Options& options, Sampler& sampler) {
       throw std::runtime_error(message);
     }
   };
-  render();  // the warm-up: first-use allocation, module loading and clocks settle outside the measured renders
+  render();
   const double warmup_ms = out.sample_ms;
 
   std::string renders;
@@ -261,7 +251,7 @@ Options parse(int argc, char** argv) {
   return options;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
   try {

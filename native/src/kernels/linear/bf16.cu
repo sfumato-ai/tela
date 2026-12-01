@@ -1,4 +1,3 @@
-// BF16 rows: the BF16 GEMM (cuBLASLt) and FP32 <-> BF16 weight conversion.
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/linear/blas.h"
@@ -12,7 +11,7 @@ namespace h3::linear {
 namespace {
 
 constexpr int block = 256;
-constexpr std::uint32_t alignment = 16;  // bytes every operand must start on, for the tensor-core kernels cuBLASLt picks
+constexpr std::uint32_t alignment = 16;
 
 __global__ void swiglu_kernel(const __nv_bfloat16* x, __nv_bfloat16* out, int rows, int cols) {
   const std::size_t i = std::size_t(blockIdx.x) * block + threadIdx.x;
@@ -34,7 +33,7 @@ void require_aligned(const void* pointer, const char* what) {
     throw std::invalid_argument(std::string("bf16 multiply: ") + what + " is not 16-byte aligned");
 }
 
-}  // namespace
+}
 
 namespace bf16 {
 
@@ -63,8 +62,6 @@ void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t st
              stream);
 }
 
-// ComfyUI's comfy.float.stochastic_rounding turns BF16 targets into a plain cast: the generator it seeds is only
-// read for FP8. So BF16 takes no seed and the weight rounds to nearest even, exactly as the reference does.
 void quantize_weight(const float* w, const Weight& out, cudaStream_t stream) {
   const std::size_t n = std::size_t(out.rows) * out.cols;
   round_kernel<<<blocks_for(n, block), block, 0, stream>>>(w, static_cast<__nv_bfloat16*>(out.codes), n);
@@ -77,5 +74,5 @@ void dequantize_weight(const Weight& w, float* out, cudaStream_t stream) {
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace bf16
-}  // namespace h3::linear
+}
+}

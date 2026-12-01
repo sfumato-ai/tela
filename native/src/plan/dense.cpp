@@ -1,4 +1,3 @@
-// Dense plan: every key tile, in ComfyUI's packed order.
 #include "plan/plan.h"
 
 #include <algorithm>
@@ -10,8 +9,7 @@ namespace h3::plan {
 std::vector<std::int32_t> dense_order(const layout::Layout& layout, int heads) {
   const std::size_t rows = layout.rows;
   if (layout.engine_row.size() != rows) throw std::runtime_error("layout: engine_row has " + std::to_string(layout.engine_row.size()) + " rows, the layout " + std::to_string(rows));
-  // Kernel row r is ComfyUI row r, so its engine row is engine_row[r]; the inverse is filled from the same table,
-  // and a repeated or out-of-range engine row (not a permutation) would send the kernel to a wrong row, so it throws.
+
   std::vector<std::int32_t> order(layout.engine_row), inverse(rows, -1);
   for (std::size_t r = 0; r < rows; ++r) {
     const std::int32_t engine = order[r];
@@ -34,4 +32,4 @@ attn::Plan make_dense(const Position& at, const attn::Args& args, void* state) {
   return plan;
 }
 
-}  // namespace h3::plan
+}

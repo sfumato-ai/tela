@@ -1,4 +1,3 @@
-// Resamples clip audio to 32 kHz (Kaiser-windowed FIR) and computes the reference crop.
 #include "models/vae/audio/audio_vae.h"
 #include "core/math.h"
 
@@ -12,10 +11,6 @@ namespace h3::audio_vae {
 
 Crop reference_crop(int count) { return {(count % step_samples) / 2, count / step_samples}; }
 
-// torchaudio's polyphase sinc: with the rates reduced by their gcd (48000 -> 32000 is 3 -> 2), output j of every
-// `neu` outputs is a dot product of 2 * width + orig input samples with its own windowed-sinc row, and the input window
-// moves by `orig` per group. The rows are built in FP32 with torchaudio's own order of operations, so their rounding
-// matches; the dot products run in double and round once.
 Wave resample(const float* pcm, int count, int channel_count, int rate) {
   if (channel_count < 1 || channel_count > 2) throw std::invalid_argument("resample: the sound needs one or two channels");
   if (rate <= 0 || count <= 0) throw std::invalid_argument("resample: the sound needs a sample rate and samples");
@@ -59,4 +54,4 @@ Wave resample(const float* pcm, int count, int channel_count, int rate) {
   return out;
 }
 
-}  // namespace h3::audio_vae
+}

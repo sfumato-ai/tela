@@ -1,4 +1,3 @@
-// Public entry of the attention module: routes a call by its Plan to the dense tile engine or Spark, checking the workspace.
 #include "kernels/attn/attn.h"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/buffers.h"
@@ -12,9 +11,6 @@
 
 namespace h3::attn {
 namespace {
-
-// Routed Spark reads raw qkv directly through plan.order and runs inside [args.workspace, args.workspace + spark_bytes),
-// disjoint from qkv and args.out (written directly by exact_kernel's epilogue).
 
 void attend_routed(const Args& args, const Plan& plan, const Source& src, cudaStream_t stream) {
   if (args.path != Path::mma_int8 && args.path != Path::mma_fp8)
@@ -32,7 +28,7 @@ void attend_routed(const Args& args, const Plan& plan, const Source& src, cudaSt
   spark::run_spark_ordered(src, spark, plan.order, args.workspace, args.out, args.path, stream);
 }
 
-}  // namespace
+}
 
 Source source(const Args& args, int queries) {
   const long long width = 1LL * args.heads * head_dim;
@@ -40,7 +36,6 @@ Source source(const Args& args, int queries) {
           .input = Input::qkv, .q_norm = args.q_norm, .k_norm = args.k_norm, .rope = args.rope, .eps = args.eps, .queries = queries};
 }
 
-// mma_int8 serves both the dense INT8 variant and Spark's call, so its workspace covers the larger of the two.
 std::size_t workspace_bytes(Path path, int rows, int heads) {
   const std::size_t dense = dense_bytes(path, rows, heads);
   return (path == Path::mma_int8 || path == Path::mma_fp8) ? std::max(dense, spark_bytes(rows, heads)) : dense;
@@ -51,7 +46,7 @@ void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
     throw std::runtime_error("attend: active_rows " + std::to_string(plan.rows.active_rows) + " outside [1, " +
                              std::to_string(args.rows) + "]");
   Source src = source(args, plan.rows.active_rows);
-  if (plan.rows.reuse == Reuse::load) src.reuse_tail = true;  // reuse: tail [active_rows, rows) has cached post-RoPE K/V
+  if (plan.rows.reuse == Reuse::load) src.reuse_tail = true;
   switch (plan.keys) {
     case Keys::routed: return attend_routed(args, plan, src, stream);
     case Keys::listed: throw std::runtime_error("attend: listed key tiles are not implemented yet");
@@ -70,4 +65,4 @@ void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
   run_dense(args.path, src, plan.order, args.rows, args.heads, ops, pick_shape(args.path, args.device), args.out, stream);
 }
 
-}  // namespace h3::attn
+}

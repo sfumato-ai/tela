@@ -1,5 +1,3 @@
-// W4A4 weight preparation, residual weight quantization, and activation quantization (fused 32-row g128 + r=64
-// lora_down + single-CTA AdaLN/residual prepass, plus generic g64 / SwiGLU / non-r64 paths).
 #include "kernels/linear/int4_common.cuh"
 #ifndef TELA_W4A4_BUILDING_SHARED
 #include "core/perf.h"
@@ -14,9 +12,9 @@ namespace {
 using namespace detail;
 
 constexpr int kWarpsQuant = 7;
-constexpr int kQWarpsPerBlock = kWarpsQuant * 4;  // 28 quarter-warps (8 lanes = group-64)
-constexpr int kHWarpsPerBlock = kWarpsQuant * 2;  // 14 half-warps (16 lanes = group-128)
-constexpr int kFWarpsPerBlock = kWarpsQuant;      // 7 full warps (32 lanes = group-256)
+constexpr int kQWarpsPerBlock = kWarpsQuant * 4;
+constexpr int kHWarpsPerBlock = kWarpsQuant * 2;
+constexpr int kFWarpsPerBlock = kWarpsQuant;
 constexpr int kMaxNormPasses = 8;
 
 struct NormArgs {
@@ -138,7 +136,7 @@ __global__ void __launch_bounds__(256)
 }
 
 // 32 rows/CTA fills 128-SM GPUs cleanly on 6144-row MLP chunks, stages L_down in 16.4 KB SMEM (0 spills),
-// and fuses the RMS/residual prepass into the same CTA so the 32 rows stay hot in L1/L2 between passes.
+
 template <bool HasNorm, bool HasResidual>
 __global__ void __launch_bounds__(256, 3)
     fused_q128_lora_down_kernel(__nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,
@@ -152,15 +150,15 @@ __global__ void __launch_bounds__(256, 3)
   const int tid = threadIdx.x;
   const int wid = tid >> 5;
   const int lane = tid & 31;
-  const int hw = tid >> 4;   // 0..15 (16 half-warps -> 2 rows each)
-  const int t16 = tid & 15;  // 0..15 (16 lanes x 8 elems = 128)
-  const int wm = wid >> 2;   // 0..1 (WM = 16)
-  const int wn = wid & 3;    // 0..3 (WN = 16 -> 2 n8 tiles each)
+  const int hw = tid >> 4;
+  const int t16 = tid & 15;
+  const int wm = wid >> 2;
+  const int wn = wid & 3;
   const int num_g = cols / kBKQ;
 
-  __shared__ __nv_bfloat16 sX[2][kBMQ * 64];  // 8 KB
-  __shared__ __nv_bfloat16 sL[kR * 64];       // 8 KB
-  __shared__ __half sSc[kBMQ];                // 64 B
+  __shared__ __nv_bfloat16 sX[2][kBMQ * 64];
+  __shared__ __nv_bfloat16 sL[kR * 64];
+  __shared__ __half sSc[kBMQ];
 
   float inv_rms_row[2];
   std::size_t mod_off_row[2];
@@ -315,9 +313,6 @@ __global__ void __launch_bounds__(256, 3)
   }
 }
 
-
-// Fused 16-row g=256 (H_256 full-warp) + r=32 lora_down + single-CTA AdaLN/residual prepass.
-// Uses kBMQ=16 (2 rows/warp, 2x CTA count so 6144-row FC1 chunks fill 3.0 exact waves on 128-SM GPUs),
 // loads all 32x256 of L_down in one cp.async batch (2 barriers/group vs 5), and runs split-K (wk x wn) HMMA
 // in 24.6 KB SMEM (4 CTAs/SM, 0 spills on sm_86/sm_89).
 template <bool HasNorm, bool HasResidual>
@@ -331,15 +326,15 @@ __global__ void __launch_bounds__(256, 4)
   if (bm >= rows) return;
 
   const int tid = threadIdx.x;
-  const int wid = tid >> 5;   // 0..7 (8 full warps -> 2 rows each, 32 lanes x 8 elems = 256 cols)
-  const int lane = tid & 31;  // 0..31
-  const int wk = wid >> 2;    // 0..1 (split-K across quarters [0,1] vs [2,3])
-  const int wn = wid & 3;     // 0..3 (WN = 8 -> 1 n8 tile per warp, covering rank=32)
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const int wk = wid >> 2;
+  const int wn = wid & 3;
   const int num_g = cols / kBKQ;
 
-  __shared__ __nv_bfloat16 sX[4][kBMQ * 64];  //  8 KB (16 x 256 BF16; final 2 KB reused as float sRed[16*32])
-  __shared__ __nv_bfloat16 sL[4][kR * 64];    // 16 KB (full 32 x 256 BF16 L_down tile)
-  __shared__ __half sSc[kBMQ];                //  32 B
+  __shared__ __nv_bfloat16 sX[4][kBMQ * 64];
+  __shared__ __nv_bfloat16 sL[4][kR * 64];
+  __shared__ __half sSc[kBMQ];
 
   float inv_rms_row[2] = {0.f, 0.f};
   std::size_t mod_off_row[2] = {0, 0};
@@ -354,7 +349,6 @@ __global__ void __launch_bounds__(256, 4)
     if (v0) mod_off_row[0] = std::size_t(find_mod(norm_a.ranges, norm_a.count, row0)) * norm_a.stride;
     if (v1) mod_off_row[1] = std::size_t(find_mod(norm_a.ranges, norm_a.count, row1)) * norm_a.stride;
 
-    // Interleave both rows per warp in the same g-loop to double DRAM memory-level parallelism.
     float sum0 = 0.f, sum1 = 0.f;
     for (int g = 0; g < num_g; ++g) {
       const int col = g * kBKQ + lane * 8;
@@ -411,7 +405,6 @@ __global__ void __launch_bounds__(256, 4)
   for (int g = 0; g < num_g; ++g) {
     const int k0 = g * kBKQ;
 
-    // Issue all 4 quarters of L_down [32, 256] (16 KB) concurrently with quantizing 16 rows.
 #pragma unroll
     for (int q = 0; q < 4; ++q)
       cp_async_cg_16(&sL[q][swz_bf16_64(l_r, l_c)], l_down + std::size_t(l_r) * cols + k0 + q * 64 + l_c, true);
@@ -492,7 +485,6 @@ __global__ void __launch_bounds__(256, 4)
     __syncthreads();
   }
 
-  // Final split-K reduction between wk=0 and wk=1 via sRed aliasing sX (2 KB).
   float* sRed = reinterpret_cast<float*>(&sX[0][0]);
   const int gid = lane >> 2, t4 = lane & 3;
   const int lr0 = gid, lr1 = gid + 8;
@@ -667,7 +659,7 @@ void launch_quantize_norm_generic(int passes, NormArgs a, bool has_residual, __n
   }
 }
 
-}  // namespace
+}
 
 std::size_t weight_bytes(int rows, int cols, int rank, int group) {
   if (group != 64 && group != 128 && group != 256) throw std::runtime_error("int4: unsupported group_size " + std::to_string(group));
@@ -855,7 +847,7 @@ void dispatch_residual_groups(int rows, int cols, int group, const char* op, Lau
   else launch.template operator()<64>((total + 31) / 32);
   CUDA_CHECK(cudaGetLastError());
 }
-}  // namespace
+}
 
 void quantize_residual_weight(const float* residual, int rows, int cols, float clip_ratio, std::uint8_t* q_weight,
                               __half* w_scale_nk, cudaStream_t stream, int group) {
@@ -878,4 +870,4 @@ void add_dequant_residual_weight(float* residual, int rows, int cols, const std:
   });
 }
 
-}  // namespace h3::linear::int4
+}

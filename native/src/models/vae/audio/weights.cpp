@@ -1,5 +1,3 @@
-// The audio VAE's encoder and BigVGAN decoder weights: FP32 tensors repacked for the kernels into pinned host memory
-// or one device allocation.
 #include "models/vae/audio/audio_vae.h"
 
 #include "core/check.h"
@@ -15,9 +13,8 @@ namespace h3::audio_vae {
 
 namespace {
 
-constexpr std::size_t alignment = 64;  // floats: every tensor starts on 256 bytes
+constexpr std::size_t alignment = 64;
 
-// Appends tensors to one host buffer and hands back their offsets.
 class Packer {
  public:
   explicit Packer(const std::filesystem::path& file) : file_(file) {}
@@ -30,7 +27,6 @@ class Packer {
     return offset;
   }
 
-  // A Conv1d weight [out, in, taps] as PyTorch stores it, repacked to [taps, out, in].
   Offset weight(const std::string& name, int out, int in, int taps) {
     const std::size_t count = std::size_t(out) * in * taps;
     const Offset offset = reserve(count);
@@ -47,7 +43,6 @@ class Packer {
     return offset;
   }
 
-  // A ConvTranspose1d weight [in, out, taps] as PyTorch stores it, repacked to [taps, out, in] for dense_gemm.
   Offset weight_transposed(const std::string& name, int in, int out, int taps) {
     const std::size_t count = std::size_t(in) * out * taps;
     const Offset offset = reserve(count);
@@ -68,8 +63,6 @@ class Packer {
     return {weight_transposed(prefix + ".weight", in, out, taps), vector(prefix + ".bias", out), out, in, taps};
   }
 
-  // SnakeBeta stores log(alpha) and log(beta); precompute exp(alpha) and 1 / (exp(beta) + 1e-9) at load time
-  // so every Activation1d call avoids two expf() evaluations per channel.
   AntiAliasAct anti_alias_act(const std::string& prefix, int ch) {
     AntiAliasAct a;
     a.alpha = vector(prefix + ".act.alpha", ch);
@@ -87,7 +80,6 @@ class Packer {
     return {vector(prefix + ".weight", width), vector(prefix + ".bias", width)};
   }
 
-  // Two linear layers of one shape packed directly back to back: the first one's rows, then the second one's.
   Layer stack(const std::string& first, const std::string& second, int out, int in) {
     const std::size_t wcount = std::size_t(out) * in;
     Layer both{reserve(2 * wcount), reserve(std::size_t(2) * out), 2 * out, in, 1};
@@ -98,7 +90,6 @@ class Packer {
     return both;
   }
 
-  // The attention's qkv layer, whose bias is the three vectors the reference concatenates: q, zeros for k, v.
   Layer qkv(const std::string& prefix, int width) {
     Layer l{weight(prefix + ".qkv.weight", 3 * width, width, 1), reserve(std::size_t(3) * width), 3 * width, width, 1};
     const char* parts[3] = {".q_bias", ".zero_k_bias", ".v_bias"};
@@ -202,7 +193,7 @@ float* upload_weights(const std::vector<float>& host) {
   return std::exchange(guard.ptr, nullptr);
 }
 
-}  // namespace
+}
 
 Model::Model(const std::filesystem::path& checkpoint, Math math_) {
   const std::vector<float> host = pack_layout(checkpoint, *this, math_);
@@ -227,4 +218,4 @@ DecoderHostModel::DecoderHostModel(const std::filesystem::path& checkpoint, Math
 
 DecoderHostModel::~DecoderHostModel() = default;
 
-}  // namespace h3::audio_vae
+}

@@ -1,4 +1,3 @@
-// Internal C++ engine handle and entry points shared between engine.cpp (orchestration) and c_api.cpp (extern "C" ABI).
 #pragma once
 
 #include "engine/cache.h"
@@ -14,20 +13,20 @@
 #include <string>
 
 struct h3_engine {
-  h3::engine::Options options;  // paths resolved against `models`
+  h3::engine::Options options;
   h3::model::Model model;
   h3::lora::Stack stack;
   cudaStream_t stream = nullptr;
-  std::unique_ptr<h3::engine::Codecs> codecs;  // lazily opened on the first raw-file render (!in.request)
+  std::unique_ptr<h3::engine::Codecs> codecs;
   h3::engine::Cache cache;
-  const h3::engine::GazeSet* active_gazes = nullptr;  // non-null during encode_prompt when CodecOPSD VLM drop is active
-  int active_prompt_frames = 0;                       // >0 caps encode_prompt guide frames for O(1) windowed renders
+  const h3::engine::GazeSet* active_gazes = nullptr;
+  int active_prompt_frames = 0;
   bool is_ready = false;
   std::string gpu_name;
   h3_progress_fn progress_fn = nullptr;
   void* progress_ctx = nullptr;
   std::string error;
-  h3::model::Result result;  // the last render's, which h3_outputs points into
+  h3::model::Result result;
   h3::engine::Decoded decoded;
 
   h3_engine() = default;
@@ -47,4 +46,4 @@ void free_vram(h3_engine& e);
 void quantize_checkpoint(const char* const* options, int count, const char* out_path,
                          h3_progress_fn fn, void* ctx);
 
-}  // namespace h3::engine::detail
+}

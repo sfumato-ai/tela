@@ -1,6 +1,3 @@
-// The video VAE ViT3D decoder: normalized [24, T, H_lat, W_lat] latents to RGB24 frames via 36 ViT layers (INT8 ConvRot
-// or W4A4: g=128 qkv/w1/w2, g=64 out), kept resident in caller-borrowed scratch when capacity allows (with Ring fallback), using
-// overlap-32 spatial tiling and temporal chunk blending.
 #include "models/vae/video/config.h"
 #include "models/vae/video/decode_kernels.h"
 #include "models/vae/video/vae.h"
@@ -29,19 +26,16 @@ namespace h3::vae {
 namespace {
 
 constexpr int k_tile_overlap = 32;
-constexpr int k_frame_pre_padding = 3;                            // (-17) % 4
-constexpr int k_tokens_chunk_size = 5;                            // ceil(17 / 4)
-constexpr int k_token_overlap = 2;                                // (-3) % 5
-constexpr int k_frame_overlap = 5;                                // 2 * 4 - 3
-constexpr int k_chunk_dec = k_tokens_chunk_size * k_vae_ratio_t;  // 20
+constexpr int k_frame_pre_padding = 3;
+constexpr int k_tokens_chunk_size = 5;
+constexpr int k_token_overlap = 2;
+constexpr int k_frame_overlap = 5;
+constexpr int k_chunk_dec = k_tokens_chunk_size * k_vae_ratio_t;
 constexpr int k_ring_slots = 2, k_max_tile_batch = 24, k_ff_tile_slice = 24;
 constexpr int k_w4_group = 128, k_w4_out_group = 64;
-// TileShare (arXiv:2610.32233): layers 0..5 run per-tile; layers 6..35 share unique spatial tokens with
-// full-tile K/V and Voronoi-owned Q so attention writes directly into compact shared INT4 buffers with 0 seam drift.
+
 constexpr int k_tileshare_start = 6;
 
-// On large-L2 GPUs (>= 32 MiB, e.g. RTX 4090 72 MiB L2), batching quantized decoder attention in 4-tile slices
-// keeps the ~45 MiB prepare_qkv -> attend workspace hot in L2 and cuts peak 24 GB scratch by ~215 MiB (bit-exact).
 int attn_micro_batch(int b_max) {
   int dev = 0, l2 = 0;
   if (cudaGetDevice(&dev) == cudaSuccess &&
@@ -148,7 +142,6 @@ CodedInt4Buf coded_int4_at(void* memory, int rows, int cols, int group) {
   return {base, reinterpret_cast<__half*>(base + code_bytes), rows, cols, stride, group};
 }
 
-// Temporary GPU staging to un-rotate ConvRot-256 INT8 checkpoint weights and quantize to Walsh-Hadamard W4A4 (~25 ms, 0 persistent VRAM).
 struct W4WeightConverter {
   std::vector<std::int8_t> host_i8;
   std::vector<float> host_s8;
@@ -308,7 +301,7 @@ DecodeScratch carve_decode(Bump& b, const DecodePlan& p, std::size_t static_byte
                            bool resident_layers, bool is_int4, bool need_f32) {
   DecodeScratch s;
   s.dev_static = b.alloc<std::byte>(static_bytes);
-  // Keep all 36 layers resident inside caller-borrowed scratch when capacity allows; else fall back to 2-slot Ring.
+
   if (resident_layers) s.dev_layers = b.alloc<std::byte>(std::size_t(k_dec_layers) * slot_bytes);
   else s.dev_ring = b.alloc<std::byte>(std::size_t(k_ring_slots) * slot_bytes);
   s.dev_blas_ws = b.alloc<std::byte>(k_blas_ws_bytes);
@@ -321,7 +314,7 @@ DecodeScratch carve_decode(Bump& b, const DecodePlan& p, std::size_t static_byte
     s.dev_tile_yx = b.alloc<int>(std::size_t(p.total_tiles) * 2);
     s.dev_mean = b.alloc<float>(k_latent_channels);
     s.dev_std = b.alloc<float>(k_latent_channels);
-    // Hold only the active temporal chunk's latent slice (<= T_chunk frames) so GPU VRAM stays O(1) for 60s+ clips.
+
     s.dev_latent = b.alloc<float>(std::size_t(k_latent_channels) * p.T_chunk * p.h_lat * p.w_lat);
   }
   s.dev_z = b.alloc<float>(std::size_t(p.B_max) * k_latent_channels * p.T_chunk * p.th_lat * p.tw_lat);
@@ -332,8 +325,7 @@ DecodeScratch carve_decode(Bump& b, const DecodePlan& p, std::size_t static_byte
     s.dev_ts_covers = b.alloc<TileCover>(std::size_t(p.total_tiles) * p.th_lat * p.tw_lat);
     s.dev_ts_owned_counts = b.alloc<int>(std::size_t(p.total_tiles));
     s.dev_ts_owned_lyx = b.alloc<std::int16_t>(std::size_t(p.total_tiles) * p.th_lat * p.tw_lat);
-    // TileShare keeps unique shared activations alive across both the ViT pass (p1) and final proj_out/unpatchify (p2),
-    // eliminating dev_tiles_px and pixel-space blend strips.
+
     s.buf_x_shared = b.alloc<__half>(std::size_t(p.n_shared) * k_dec_dim);
 
     const bool micro_batch = (p.B_max < p.total_tiles);
@@ -346,8 +338,7 @@ DecodeScratch carve_decode(Bump& b, const DecodePlan& p, std::size_t static_byte
     std::size_t qkv_b = std::size_t(max_rows) * k_dec_qkv_dim * sizeof(__nv_bfloat16);
     const std::size_t qkv_tile_b = round_up(std::size_t(p.total_rows) * k_dec_qkv_dim * sizeof(__nv_bfloat16), std::size_t(256));
     if (micro_batch) {
-      // Exact FP32 accumulator for micro-batched layer k-1 -> k transition lives at the unused tail of buf_qkv
-      // (layers 0..k-1 only touch [0, qkv_tile_b)), giving 100% bit-exact 1 GiB vs 24 GB parity at 0 extra VRAM.
+
       qkv_b = std::max(qkv_b, qkv_tile_b + std::size_t(p.n_shared) * k_dec_dim * sizeof(float));
     }
     std::byte* qkv_raw = p1.alloc<std::byte>(qkv_b);
@@ -375,8 +366,6 @@ DecodeScratch carve_decode(Bump& b, const DecodePlan& p, std::size_t static_byte
   if (!p.single_tile)
     s.dev_tiles_px = b.alloc<__half>(std::size_t(p.total_tiles) * p.kept_max * k_rgb_channels * p.th * p.tw);
 
-  // Fork both phase-1 (ViT batch) and phase-2 (tile stitch/finalize) from the same base offset so they overlap
-  // in scratch; their GPU lifetimes are strictly serialized on `stream`. Size each buffer to the active precision only.
   Bump p1 = b.fork();
   s.buf_x = p1.alloc<__half>(std::size_t(p.total_rows) * k_dec_dim);
   std::size_t coded_b = is_int4
@@ -426,8 +415,6 @@ struct DecodeChoice {
   std::size_t bytes = 0;
 };
 
-// Select the fastest (resident/ring, tile micro-batch B, FFN slice) configuration fitting within `limit`
-// (0 = unlimited 24 GB fast path). Resident weights are preferred while B >= 4; tighter budgets drop to 2-slot Ring.
 DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t static_bytes, std::size_t slot_bytes,
                                   bool is_int4, std::size_t limit, bool need_f32) {
   const bool want_ts = is_int4;
@@ -447,8 +434,7 @@ DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t stati
 
   DecodeChoice choice{};
   if (want_ts && full.tileshare) {
-    // Prefer TileShare across all budgets down to ~750 MiB (including 1 GiB low-VRAM) so default and 1 GiB
-    // execute the exact same TileShare math; only ultra-tight budgets (<750 MiB, e.g. 600 MiB) fall back to standard B=1.
+
     const std::size_t ts_cap = (limit <= (std::size_t(1024) << 20)) ? std::min(limit, std::size_t(800) << 20) : limit;
     auto try_ts = [&](bool resident, int b_lim, int ff_lim, int proj_t) -> bool {
       const DecodePlan p = make_decode_plan(t, h_lat, w_lat, false, b_lim, ff_lim, true, proj_t);
@@ -563,8 +549,6 @@ void run_layer_int4(int l, const StaticWeights& sw, const LayerWeights& lw, cons
   launch_rms_norm_quant_int4(total_rows, k_w4_group, ws.buf_x, sw.norm2 + vec_off,
                              cur4.codes, cur4.scale, cur4.stride, stream);
 
-  // Round FFN row slice down to a multiple of 8 so scale slice pointers (cur4.scale + r0, alt4.scale + r0)
-  // remain 16-byte aligned for cp.async.cg.shared.global in decode_w4a4.cu (rows_per_tile is 5 mod 8).
   const int raw_ff = std::min(ff_slice, B) * rows_per_tile;
   const int ff_cap = (raw_ff >= total_rows) ? total_rows : std::max(8, (raw_ff / 8) * 8);
   for (int r0 = 0; r0 < total_rows; r0 += ff_cap) {
@@ -618,7 +602,6 @@ void run_layer_int8(int l, const StaticWeights& sw, const LayerWeights& lw, cons
   }
 }
 
-
 void run_layer_int4_tileshare(int l, const StaticWeights& sw, const LayerWeights& lw, const DecodeScratch& ws,
                               std::byte* buf_cur, std::byte* buf_alt, const DecodePlan& p, int ct, int rows_per_tile,
                               int n_shared, cudaStream_t stream) {
@@ -628,8 +611,6 @@ void run_layer_int4_tileshare(int l, const StaticWeights& sw, const LayerWeights
   const CodedInt4Buf out4 = coded_int4_at(buf_cur, n_shared, k_dec_dim, k_w4_out_group);
   const CodedInt4Buf alt4 = coded_int4_at(buf_alt, n_shared, k_dec_dim, k_w4_group);
 
-  // TileShare layers k..35: QKV, Out-proj, Norm2, and SwiGLU run once on unique shared rows (~38.5% fewer tokens);
-  // attention runs exact per-tile FlashAttention with direct QKV gather + Voronoi-owned Q write fused with H_64 quant.
   linear::int4::multiply(cur4.view(), lw.qkv, ws.buf_qkv, stream);
 
   const int tile_hw = p.th_lat * p.tw_lat;
@@ -652,8 +633,6 @@ void run_layer_int4_tileshare(int l, const StaticWeights& sw, const LayerWeights
   launch_rms_norm_quant_int4(n_shared, k_w4_group, ws.buf_x_shared, sw.norm2 + vec_off,
                              cur4.codes, cur4.scale, cur4.stride, stream);
 
-  // Round FFN row slice down to a multiple of 8 so scale slice pointers (cur4.scale + r0, alt4.scale + r0)
-  // remain 16-byte aligned for cp.async.cg.shared.global in decode_w4a4.cu.
   const int raw_ff = std::min(p.ff_rows, std::max(p.total_rows, p.n_shared));
   const int ff_cap = (raw_ff >= n_shared) ? n_shared : std::max(8, (raw_ff / 8) * 8);
   for (int r0 = 0; r0 < n_shared; r0 += ff_cap) {
@@ -708,7 +687,7 @@ void run_chunk_tileshare(Ring* ring, const CudaEvent* layer_ready, int ch, int& 
       Bump lb = Bump::over(layer_ptr, slot_bytes);
       const LayerWeights lw = carve_layer(lb, true);
       run_layer_int4(l, sw, lw, ws, buf_cur, buf_alt, B, p.ff_slice, rows_per_tile, total_rows, stream,
-                     /*quant_next=*/(l + 1 < k_split), p.attn_batch);
+                      (l + 1 < k_split), p.attn_batch);
       if (ring) ring->release(piece);
       std::swap(buf_cur, buf_alt);
     }
@@ -816,7 +795,6 @@ void run_vit_batch(Ring* ring, const CudaEvent* layer_ready, bool is_int4, int p
   }
 }
 
-// Double-buffered pinned D2H staging lets chunk ch's host memcpy overlap with chunk ch+1's GPU compute.
 class D2hStager {
  public:
   explicit D2hStager(std::byte* pinned_base) : base_(pinned_base) {}
@@ -859,9 +837,8 @@ class D2hStager {
   int slot_ = 0;
 };
 
-}  // namespace
+}
 
-// Shared 2D overlap tile blender used by both Decoder (video) and ImageDecoder (2D still).
 void blend_tiles_2d(const Tiles& ty, const Tiles& tx, int th, int tw, int H, int W, int fc,
                     __half* canvas, __half* left, __half*& strip, __half*& new_strip,
                     int& out_y, int& out_x, __half* tiles_px, int first_tile, int batch_tiles,
@@ -1014,7 +991,7 @@ std::size_t Decoder::scratch_bytes(int t, int h, int w) const {
 
 DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, void* scratch, std::size_t scratch_size,
                                cudaStream_t stream) const {
-  const DecodePlan p = make_decode_plan(t, h, w, /*single_tile=*/true);
+  const DecodePlan p = make_decode_plan(t, h, w,  true);
   const std::size_t limit = impl_->vram_budget > 0 ? std::min(impl_->vram_budget, scratch_size) : scratch_size;
   const bool resident =
       limit >= measure_decode(p, impl_->static_bytes, impl_->slot_bytes, true, impl_->is_int4, false);
@@ -1073,7 +1050,6 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
 
   if (p.tileshare) build_tileshare_tables(p, ws, stream);
 
-  // Upload all 36 layers on a separate copy stream during pass 0 so chunk 0 overlaps H2D with compute and chunks 1..N-1 pay zero H2D.
   CudaEvent start_ev;
   std::array<CudaEvent, k_dec_layers> layer_ready;
   std::unique_ptr<CopyStream> copy_stream;
@@ -1096,7 +1072,6 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
     ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, ws.dev_ring, stream);
   }
 
-  // Defer 211 MB host output allocation until chunk 0 kernels are queued on GPU so page faults overlap GPU compute.
   const std::size_t total_out_bytes = std::size_t(out_f) * p.H * p.W * k_rgb_channels;
   std::vector<std::uint8_t> out_u8;
   StreamSyncGuard stream_guard{stream};
@@ -1143,8 +1118,7 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
       for (int k = 0; k < cf.part0; ++k) kept_host[kept_count++] = k_frame_pre_padding + k;
       for (int k = 0; k < cf.part1; ++k) kept_host[kept_count++] = k_chunk_dec + k_frame_pre_padding + k;
     }
-    // Stage this chunk's [24, t_slice, h_lat, w_lat] slice and kept_frames table through a 2-slot pinned buffer
-    // so both H2D transfers stay truly async and dev_latent stays O(1) across 60s+ videos.
+
     const int t_start = std::min(t0_lat, t - 1);
     const int t_slice = std::min(ct, t - t_start);
     if (lat_slot_busy[lat_slot]) CUDA_CHECK(cudaEventSynchronize(lat_slot_ev[lat_slot].ev));
@@ -1216,4 +1190,4 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
   return out_u8;
 }
 
-}  // namespace h3::vae
+}

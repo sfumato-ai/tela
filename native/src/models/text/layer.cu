@@ -1,6 +1,3 @@
-// The LM's small kernels over the FP32 residual stream: scatter (embeds, merged vision, DeepStack), single-read
-// FP32->BF16 RMSNorm, FP32 += BF16 residual add, final FP32->BF16 conversion, W4G32->INT8 weight unpack, and PCRG
-// prompt-to-reference attention reduction.
 #include "models/text/layer.h"
 
 #include "core/check.h"
@@ -105,15 +102,13 @@ __global__ void to_bf16_kernel(const float* h, __nv_bfloat16* out, std::size_t v
   reinterpret_cast<uint2*>(out)[i] = packed;
 }
 
-// Coalesced group-32 asymmetric uint4 -> INT8 unpack: each thread unpacks 8 consecutive weights (4B read -> 8B write);
-// 4 consecutive threads share one packed {int8 lo, uint8 span} parameter word in L1 cache.
 __global__ void __launch_bounds__(block_threads)
     unpack_w4g32_kernel(const std::uint32_t* __restrict__ codes, const std::uint16_t* __restrict__ params,
                         std::size_t chunks, uint2* __restrict__ out) {
   const std::size_t tid = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
   if (tid >= chunks) return;
   const std::uint32_t packed = codes[tid];
-  const std::uint16_t prm = params[tid >> 2];  // 4 chunks * 8 weights = 32 weights/group
+  const std::uint16_t prm = params[tid >> 2];
   const float lo = float(static_cast<std::int8_t>(prm & 0xFFu));
   const float step = float(prm >> 8) * (1.0f / 15.0f);
 
@@ -178,7 +173,7 @@ __global__ void __launch_bounds__(head_dim)
   }
 }
 
-}  // namespace
+}
 
 void scatter(Scatter op, float* h, const __nv_bfloat16* features, const std::int32_t* rows, int count,
              cudaStream_t stream) {
@@ -222,7 +217,7 @@ void reduce_prompt_attn(const __nv_bfloat16* clip_qkv, const __nv_bfloat16* pref
                         int prompt_begin, float* out_attn, cudaStream_t stream) {
   const int prompt_len = clip_rows - prompt_begin;
   if (prompt_len <= 0 || !out_attn) return;
-  // Uniformly sample up to 64 prompt query tokens so saliency capture stays <15 ms even on 900-token prompts.
+
   const int q_stride = div_up(prompt_len, 64);
   const int q_samples = (prompt_len + q_stride - 1) / q_stride;
   dim3 grid(q_samples, q_heads);
@@ -231,4 +226,4 @@ void reduce_prompt_attn(const __nv_bfloat16* clip_qkv, const __nv_bfloat16* pref
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace h3::text_encoder
+}

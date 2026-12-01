@@ -1,4 +1,3 @@
-// The sampler's device steps: the denoise masks around a model call and the lcm step, elementwise on the packed latents.
 #include "core/check.h"
 #include "core/math.h"
 #include "models/dit/sampler.h"
@@ -12,13 +11,8 @@ namespace {
 
 constexpr int threads = 256;
 
-// Every product and sum is its own rounded operation, never a fused multiply-add, in the order of ComfyUI's tensor
-// ops. On the same inputs the result then matches the reference's float32 math instead of depending on how the compiler
-// contracts a * p + b * q.
 __device__ float blend(float a, float p, float b, float q) { return __fadd_rn(__fmul_rn(a, p), __fmul_rn(b, q)); }
 
-// x·m + injected·(1−m), where the injected latent is what scale_latent_inpaint gives: video = the clean latent at the
-// condition strength (aug·clean + (1−aug)·noise); audio = the clean latent times the carry factor.
 __global__ void mask_input_kernel(const float* x, const float* noise, const float* clean, const float* mask, float* x_in,
                                   std::size_t video_floats, std::size_t floats, float aug, float audio_factor) {
   const std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
@@ -32,14 +26,11 @@ __global__ void mask_output_kernel(const float* clean, const float* mask, float*
   if (i < floats) denoised[i] = blend(denoised[i], mask[i], clean[i], 1.f - mask[i]);
 }
 
-// noise_scaling(sigma_next, noise, denoised) = sigma_next · noise + (1 − sigma_next) · denoised.
 __global__ void step_lcm_kernel(const float* denoised, const float* noise, float* x, std::size_t floats, float sigma_next) {
   const std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
   if (i < floats) x[i] = blend(sigma_next, noise[i], 1.f - sigma_next, denoised[i]);
 }
 
-// FlowMatch Euler (ComfyUI k_diffusion sample_euler): v = (x - denoised) / sigma, x_next = x + dt * v.
-// Uses explicit non-FMA IEEE-754 float32 ops matching PyTorch tensor ops.
 __global__ void step_euler_kernel(const float* denoised, float* x, std::size_t floats, float sigma, float dt) {
   const std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
   if (i < floats) {
@@ -48,7 +39,6 @@ __global__ void step_euler_kernel(const float* denoised, float* x, std::size_t f
   }
 }
 
-// Classifier-Free Guidance: out = uncond + cfg_scale * (cond - uncond).
 __global__ void cfg_combine_kernel(float* cond, const float* uncond, float cfg_scale, std::size_t floats) {
   const std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
   if (i < floats) {
@@ -56,7 +46,6 @@ __global__ void cfg_combine_kernel(float* cond, const float* uncond, float cfg_s
     cond[i] = __fadd_rn(uncond[i], __fmul_rn(cfg_scale, diff));
   }
 }
-
 
 float sigma_at(const Request& request, int index) {
   if (index < 0 || std::size_t(index) >= request.sigmas.size())
@@ -69,13 +58,12 @@ void copy_floats(const float* from, float* to, std::size_t floats, cudaStream_t 
   if (from != to) CUDA_CHECK(cudaMemcpyAsync(to, from, floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
 }
 
-}  // namespace
+}
 
 void mask_input(const Request& request, const Latents& latents, int step, const float* x, float* x_in, cudaStream_t stream) {
   if (latents.mask == nullptr) return copy_floats(x, x_in, latents.floats, stream);
   const float sigma = sigma_at(request, step);
-  // The audio is carried on the video schedule, so the clean audio is brought to the sigma this step carries it at:
-  // (sigma_v / sigma_a) / audio_scale, as MiniMaxH3.scale_latent_inpaint.
+
   float audio_factor = 1.f;
   if (request.audio_scale != 1.f) {
     const float sigma_v = std::max(sigma, 1e-6f);
@@ -95,7 +83,7 @@ void mask_output(const Latents& latents, float* denoised, cudaStream_t stream) {
 
 void step_lcm(const Request& request, const Latents& latents, int step, const float* denoised, float* x, cudaStream_t stream) {
   const float sigma_next = sigma_at(request, step + 1);
-  // The last sigma is 0: the step ends on the denoised latent and draws no noise (sample_lcm's sigmas[i + 1] > 0).
+
   if (sigma_next <= 0.f) return copy_floats(denoised, x, latents.floats, stream);
   if (step < 0 || std::size_t(step) >= request.step_noise_video.size())
     throw std::runtime_error("step_lcm: step " + std::to_string(step) + " has no step noise (the request has " +
@@ -121,4 +109,4 @@ void cfg_combine(float* cond_in_out, const float* uncond, float cfg_scale, std::
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace h3::model
+}

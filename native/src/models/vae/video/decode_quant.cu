@@ -1,4 +1,3 @@
-// INT8/INT4 RMSNorm + rotation + activation/weight quantization kernels for the video VAE decoder.
 #include "models/vae/video/decode_common.cuh"
 
 #include "core/check.h"
@@ -10,7 +9,7 @@ namespace h3::vae {
 namespace {
 
 // 16-elem/lane ConvRot H=(H4/2)^x4 using 2 zero-bank-conflict smem transposes (matches kernels/linear/int8.cu),
-// enabling 128-bit coalesced uint4 loads/stores in add_scaled_rms_norm_quant_kernel (4 warps = 8 half-warps = 2048 cols).
+
 __device__ __forceinline__ void rotate_group16(float (&v)[16], float* sm, int t, unsigned half_mask) {
 #pragma unroll
   for (int r = 0; r < 16; ++r) sm[t * 17 + r] = v[r];
@@ -59,7 +58,6 @@ __device__ __forceinline__ void load_f4x4(const float* p, float (&dst)[16]) {
   }
 }
 
-// Vectorized fused residual add + RMSNorm + ConvRot-256 + INT8 quantize (128 threads = 8 half-warps x 16 cols).
 __global__ void __launch_bounds__(128)
 add_scaled_rms_norm_quant_kernel(__half* __restrict__ x, const __nv_bfloat16* __restrict__ y,
                                  const float* __restrict__ scale, const float* __restrict__ next_norm,
@@ -132,8 +130,6 @@ add_scaled_rms_norm_quant_kernel(__half* __restrict__ x, const __nv_bfloat16* __
   reinterpret_cast<uint4*>(q_codes + std::size_t(row) * k_dec_dim)[tid] = packed;
 }
 
-// Load-time weight quantization: Walsh-Hadamard H_{GroupSize} + per-group MSE-optimal clip search in registers,
-// writing packed uint8 [rows, cols/2] and transposed FP16 scales [cols/GroupSize, rows] for kernels/linear/int4.cu.
 template <int GroupSize>
 __global__ void __launch_bounds__(256)
 quantize_weight_w4a4_kernel(const float* __restrict__ w, int rows, int cols, std::uint8_t* __restrict__ q_out,
@@ -166,7 +162,6 @@ quantize_weight_w4a4_kernel(const float* __restrict__ w, int rows, int cols, std
   }
   const float s_base = fmaxf(pmax * (1.f / 7.f), nmax * (1.f / 8.f));
 
-  // MSE-optimal clip search over 6 ratios in registers (zero extra HBM traffic).
   constexpr float kClips[6] = {0.75f, 0.80f, 0.85f, 0.90f, 0.95f, 1.00f};
   float best_err = 1e38f;
   __half best_sh = __float2half_rn(fminf(fmaxf(s_base, 1e-7f), 65504.f));
@@ -232,7 +227,7 @@ rms_norm_quant_int4_kernel(const __half* __restrict__ x, const float* __restrict
   if (lane_in_grp == 0) q_scale_gn[std::size_t(grp) * scale_stride + row] = sh;
 }
 
-}  // namespace
+}
 
 void launch_add_scaled_norm_quant(int rows, __half* x, const __nv_bfloat16* y, const float* scale,
                                   const float* next_norm, std::int8_t* q_codes, float* q_scale, cudaStream_t stream) {
@@ -250,10 +245,10 @@ void launch_quantize_weight_w4a4(const float* w_f32, int rows, int cols, int gro
   CUDA_CHECK(cudaGetLastError());
 }
 
-void launch_rms_norm_quant_int4(int rows, int /*group*/, const __half* x, const float* norm_w,
+void launch_rms_norm_quant_int4(int rows, int  , const __half* x, const float* norm_w,
                                 std::uint8_t* q_codes, __half* q_scale_gn, int scale_stride, cudaStream_t stream) {
   rms_norm_quant_int4_kernel<128><<<rows, 256, 0, stream>>>(x, norm_w, q_codes, q_scale_gn, scale_stride);
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace h3::vae
+}

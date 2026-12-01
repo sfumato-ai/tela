@@ -1,4 +1,3 @@
-// Shared Video VAE constants (3D causal CNN encoder and ViT3D decoder).
 #pragma once
 
 namespace h3::vae {
@@ -14,4 +13,4 @@ inline constexpr int k_rgb_channels = 3;
 inline constexpr float k_imagenet_mean[3] = {0.485f, 0.456f, 0.406f};
 inline constexpr float k_imagenet_std[3] = {0.229f, 0.224f, 0.225f};
 
-}  // namespace h3::vae
+}

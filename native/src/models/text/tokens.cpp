@@ -1,5 +1,3 @@
-// The H3 presentation: text segments + vision spans become token ids, AdaLN tags, MRoPE positions and the interleaved
-// cos/sin table, mirroring MiniMaxH3Tokenizer, token_tags_from_embeds_info, qwen2vl_mrope_position_ids and precompute_freqs_cis.
 #include "models/text/tokens.h"
 
 #include "models/text/config.h"
@@ -18,7 +16,6 @@ namespace h3::text_encoder {
 
 namespace {
 
-// Mirrors comfy/text_encoders/qwen_vl.py::smart_resize (factor = 32, min_pixels = 3136, max_pixels = 12845056).
 std::pair<int, int> smart_resize(int height, int width) {
   if (height <= 0 || width <= 0) throw std::runtime_error("tokens: picture dimensions must be positive");
   constexpr int factor = patch * merge;
@@ -38,7 +35,6 @@ std::pair<int, int> smart_resize(int height, int width) {
   return {h_bar, w_bar};
 }
 
-// Mirrors ComfyUI's escape_important + unescape_important when disable_weights=True ("\\(" -> "(", "\\)" -> ")").
 std::string unescape_parens(std::string_view text) {
   std::string out;
   out.reserve(text.size());
@@ -77,8 +73,6 @@ void append_vision(Tokens& out, const Picture& pic, std::vector<std::pair<int, i
   out.tags.push_back(0);
 }
 
-// Mirrors qwen2vl_mrope_position_ids line by line, starting from prefix_position at global row prefix_rows
-// (offset = prefix_position - prefix_rows) so a clip's positions match a single concatenated presentation.
 void fill_positions(Tokens& out, const std::vector<std::pair<int, int>>& spans, int prefix_rows, float prefix_position) {
   const int rows = int(out.ids.size());
   out.positions.resize(std::size_t(3) * rows);
@@ -129,7 +123,7 @@ void fill_positions(Tokens& out, const std::vector<std::pair<int, int>>& spans, 
   }
 }
 
-}  // namespace
+}
 
 Tokens present(const Tokenizer& tokenizer, std::span<const Picture> sheets, std::string_view picture_label) {
   Tokens out;
@@ -192,4 +186,4 @@ std::vector<float2> rope(const Tokens& tokens) {
   return out;
 }
 
-}  // namespace h3::text_encoder
+}

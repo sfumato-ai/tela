@@ -1,6 +1,3 @@
-// Fused K/V quantize + summary + pool_k + V^T transpose (+ direct E4M3 V conversion on FP8 GPUs): one 8-warp CTA per
-// (key tile, head) reads K once and V once through (key_permutation o order), caches mapped row ids in smem, keeps
-// <= 18.5 KB smem (5 CTAs/SM = 40 warps/SM), and writes contiguous 8 KB V^T tiles.
 #include "kernels/attn/common/ptx.cuh"
 #include "kernels/attn/spark/buffers.h"
 #include "kernels/attn/spark/layout.cuh"
@@ -10,7 +7,7 @@
 namespace h3::attn::spark {
 namespace {
 
-constexpr int warps = 8, threads = warps * 32;  // 256 threads: 8 warps hide strided QKV gather latency
+constexpr int warps = 8, threads = warps * 32;
 constexpr int vt_stride = tile / 4 + 1;         // 17 uint32 words per channel: bank-conflict-free transpose in smem
 
 __device__ __forceinline__ std::int8_t s8_to_e4m3(std::int8_t q) {
@@ -29,8 +26,8 @@ __global__ void __launch_bounds__(threads)
     quantize_summarize_kv_kernel(const Source src, Buffers b, const std::int32_t* key_permutation,
                                  const std::int32_t* order, int rows, int tiles, int padded, int video_tokens, int h0) {
   __shared__ __align__(16) union {
-    __nv_bfloat16 bf16[tile * head_dim];  // 64 * 128 * 2 = 16,384 B (compact -> 5 CTAs/SM)
-    uint32_t vt[head_dim * vt_stride];    // 128 * 17 * 4 = 8,704 B
+    __nv_bfloat16 bf16[tile * head_dim];
+    uint32_t vt[head_dim * vt_stride];
   } smem;
   __shared__ float scores[tile];
   __shared__ int e_row[tile];
@@ -53,7 +50,6 @@ __global__ void __launch_bounds__(threads)
   }
   __syncthreads();
 
-  // ---- Phase 1: 8 warps load K once, cache e_row, quantize b.k + b.k_scale, stage logical K in smem ----
   const std::size_t k_first = std::size_t(h) * tiles * tile + std::size_t(kb) * tile;
   for (int p = warp; p < tile; p += warps) {
     const int s = key_of(p);
@@ -89,7 +85,6 @@ __global__ void __launch_bounds__(threads)
   }
   __syncthreads();
 
-  // ---- Phase 2: 8 warps score staged K against anchor, softmax weights, weighted K summary (+ fused pool_k) ----
   for (int i = warp; i < len; i += warps) {
     float dot = 0.f;
     const __nv_bfloat16* row = smem.bf16 + i * head_dim;
@@ -140,7 +135,7 @@ __global__ void __launch_bounds__(threads)
   __syncthreads();
 
   if constexpr (fuse_pool) {
-    // Fused pool_k + pool_scale directly from smem-staged K (eliminates pool_mean HBM round-trip & quantize_pool).
+
     float px = 0.f;
     if (tid < head_dim) {
       px = pm_acc / static_cast<float>(len) - km_d;
@@ -175,7 +170,6 @@ __global__ void __launch_bounds__(threads)
   if (tid == 0) b.summary_scale[std::size_t(h) * padded + physical] = make_float2(k_scale, slm);
   __syncthreads();
 
-  // ---- Phase 3: 8 warps load V once using cached e_row, compute summary_v + quantized V^T (INT8 or fused E4M3) ----
   for (int i = warp; i < len; i += warps) {
     const int e = e_row[i];
     *reinterpret_cast<uint2*>(smem.bf16 + i * head_dim + 4 * lane) =
@@ -199,7 +193,7 @@ __global__ void __launch_bounds__(threads)
           word |= q << (j * 8);
         }
       }
-      // Bit-exact register-level s8 -> E4M3 conversion eliminates convert_v_to_e4m3 (388 MB/blk + 100 launches/step).
+
       if constexpr (is_fp8_v) word = s8x4_to_e4m3x4(word);
       vq[g] = word;
     }
@@ -209,7 +203,7 @@ __global__ void __launch_bounds__(threads)
     if constexpr (is_fp8_v) sv_q = s8_to_e4m3(sv_q);
     std::int8_t* sv_row = b.summary_v + ((std::size_t(h) * (padded / tile) + (kb / tile)) * head_dim + tid) * tile;
     sv_row[kb % tile] = sv_q;
-    // Zero trailing columns of the final summary group so FP8 E4M3 MMA never multiplies 0.0 by Arena NaN (0x7F/0xFF).
+
     if (kb == tiles - 1) {
       const int rem = tiles % tile;
       if (rem != 0) {
@@ -225,7 +219,6 @@ __global__ void __launch_bounds__(threads)
   }
   __syncthreads();
 
-  // All 256 threads blast contiguous 8 KB uint4 stores to b.v_t (2 stores per thread!).
   std::int8_t* v_dst = b.v_t + (std::size_t(h) * tiles + kb) * (head_dim * tile);
   const int c_sub = tid >> 2, q4 = tid & 3;
 #pragma unroll
@@ -244,7 +237,7 @@ void launch_summarize(const Source& src, const Dims& dims, const std::int32_t* k
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace
+}
 
 void quantize_and_summarize_kv(const Source& src, const Dims& dims, const std::int32_t* key_permutation,
                                const std::int32_t* order, const Buffers& b, cudaStream_t stream,
@@ -270,4 +263,4 @@ void quantize_and_summarize_kv(const Source& src, const Dims& dims, const std::i
   }
 }
 
-}  // namespace h3::attn::spark
+}

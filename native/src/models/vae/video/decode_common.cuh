@@ -1,4 +1,3 @@
-// Shared device helpers for the video VAE ViT3D decoder CUDA translation units.
 #pragma once
 
 #include "kernels/linear/int4_common.cuh"
@@ -35,4 +34,4 @@ __device__ __forceinline__ std::uint32_t pack_int4_group(const float (&v)[8], fl
   return h3::linear::int4::detail::quantize_group_pack<GroupSize>(v, clip, scale_out);
 }
 
-}  // namespace h3::vae
+}

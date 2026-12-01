@@ -1,4 +1,3 @@
-// Structured [tela:perf] telemetry output for every generation run.
 #include "core/perf.h"
 
 #include <cstdio>
@@ -20,7 +19,7 @@ void write_stderr(std::string_view line) {
   std::fwrite(out.data(), 1, out.size(), stderr);
 }
 
-}  // namespace
+}
 
 State& state() {
   static State s;
@@ -81,4 +80,4 @@ void State::emit(int streamed_blocks, int total_blocks, double enc_ms, double di
   if (!warns.empty()) write_stderr("[tela:perf:warn] " + warns);
 }
 
-}  // namespace h3::perf
+}

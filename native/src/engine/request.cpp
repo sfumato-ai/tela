@@ -1,4 +1,3 @@
-// request.safetensors: read and write the DiT's input, one tensor per model::Request field under the field's name.
 #include "engine/request.h"
 
 #include "core/parse.h"
@@ -20,7 +19,7 @@ using layout::Kind;
 using model::Request;
 using Shape = std::vector<std::int64_t>;
 
-constexpr std::int64_t any = -1;  // in an expected shape: the first dimension is whatever the file holds
+constexpr std::int64_t any = -1;
 using model::audio_in;
 using model::audio_streams;
 using model::latent_channels;
@@ -38,7 +37,6 @@ std::string show(const Shape& shape) {
   return out + "]";
 }
 
-// The rows ComfyUI fills from the condition tensors: the keyframe and reference rows of a modality.
 int rows_of(const Request& r, Kind a, Kind b) {
   int rows = 0;
   for (const auto& s : r.layout.segments)
@@ -46,8 +44,6 @@ int rows_of(const Request& r, Kind a, Kind b) {
   return rows;
 }
 
-// The checks that need the whole request, run after a read and before a write so both sides refuse the same
-// requests: the latent grid must be the video and audio segments' grid, and the step noises must be the sampler's.
 void check_request(const Request& r) {
   const auto fail = [](const std::string& what) { throw std::runtime_error("request: " + what); };
   const int rows = r.layout.rows;
@@ -78,7 +74,6 @@ class Reader {
  public:
   explicit Reader(const std::filesystem::path& file) : file_(file), tensors_(file) {}
 
-  // The tensor `name` as a vector of T, after checking its dtype and shape; an empty tensor ([0]) is allowed where asked.
   template <class T>
   std::vector<T> take(const char* name, Dtype dtype, const Shape& expected, bool is_empty_ok = false) const {
     const TensorView& view = tensors_.at(name);
@@ -120,7 +115,6 @@ std::vector<layout::Segment> read_segments(const Reader& in) {
   return segments;
 }
 
-// The stacked step noises [count, latent...] as one vector per step.
 std::vector<std::vector<float>> read_step_noise(const Reader& in, const char* name, const Shape& latent) {
   Shape expected = latent;
   expected.insert(expected.begin(), any);
@@ -146,14 +140,12 @@ std::vector<float> stack(const std::vector<std::vector<float>>& noises) {
   return out;
 }
 
-}  // namespace
+}
 
 model::Request read_request(const std::filesystem::path& file) {
   const Reader in(file);
   Request r;
 
-  // ComfyUI's order comes off the file; regroup moves the positions into the engine's order, and nothing else
-  // moves: the text, the condition rows and the latents keep the order the file has.
   const auto segments = read_segments(in);
   const auto positions = in.take<double>("positions", Dtype::f64, {any, 3});
   const auto tags = in.take<std::uint8_t>("tags", Dtype::u8, {any});
@@ -197,7 +189,7 @@ void write_request(const model::Request& r, const std::filesystem::path& file) {
   const std::string_view sampler = parse::name_of(model::sampler_names, r.sampler);
   std::vector<std::int32_t> segments;
   for (const auto& s : r.layout.segments) segments.insert(segments.end(), {s.begin, s.end, int(s.kind), s.t, s.h, s.w});
-  // The inverse of regroup for the positions: ComfyUI's row i sits at engine row engine_row[i].
+
   std::vector<double> positions(r.layout.positions.size());
   for (int row = 0; row < r.layout.rows; ++row)
     std::copy_n(r.layout.positions.begin() + std::size_t(r.layout.engine_row[row]) * 3, 3, positions.begin() + std::size_t(row) * 3);
@@ -239,4 +231,4 @@ void write_request(const model::Request& r, const std::filesystem::path& file) {
   write_safetensors(file, tensors);
 }
 
-}  // namespace h3::engine
+}

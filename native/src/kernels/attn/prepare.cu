@@ -1,5 +1,3 @@
-// Phase A of the dense paths: each head's K mean, K as INT8 with one scale per tile, V in the path's P·V format, all in
-// kernel row order.
 #include "kernels/attn/rows.cuh"
 #include "kernels/attn/phases.h"
 
@@ -18,13 +16,11 @@ namespace {
 
 constexpr int warps = 8, rows_per_warp = tile / warps;
 constexpr int vt_stride = tile / 4 + 1;  // 17 uint32 words per channel: bank-conflict-free V^T transpose in smem
-constexpr int k_sample_target = 31;      // evenly spaced tiles sampled for softmax-shift-invariant k_mean
+constexpr int k_sample_target = 31;
 
-// The 8-bit P·V paths store V^T per tile with one scale per channel and K's rows in key_slot order.
 __host__ __device__ constexpr bool is_8bit(Path path) { return path != Path::mma_int8_f16; }
 std::size_t v_bytes(Path path) { return is_8bit(path) ? 1 : 2; }
-// V codes: E4M3 bounded by 0.98 (with P <= 2^8 = 256, 4 tiles * 64 * 256 * 0.98 = 64,225 < 65,504 FP16 max
-// for 4-tile two-level f16.e4m3 -> f32 accumulation with zero overflow, per arXiv:2606.06521) or INT8 bounded by 127.
+
 __host__ __device__ constexpr float v_max(Path path) { return path == Path::mma_fp8 ? 0.98f : 127.f; }
 __device__ __forceinline__ std::uint8_t v_code(Path path, float x) {
   if (path == Path::mma_fp8) return __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3);
@@ -35,11 +31,6 @@ __device__ __forceinline__ void load_v(const Source& src, int e, int h, int lane
   unpack_bf16x4(*reinterpret_cast<const uint2*>(src.v + e * src.row_stride + h * src.head_stride + 4 * lane), v);
 }
 
-// ---- Path::mma_int8 (RTX 3090 dense): 31-tile K-center sample + single-pass fused K/V quantize + bank-free V^T ----
-
-// Samples <= 31 evenly spaced tiles of K (6.5% DRAM vs full K pass) to compute a constant per-head center
-// (exact 31-tile median/mean; softmax(Q (K - c)^T) is algebraically invariant to any per-head constant c).
-// Grid is dim3(heads, n_samples) so all heads of a tile run together and share rope in L2.
 __global__ void __launch_bounds__(warps * 32)
     sample_k_int8(const Source src, const std::int32_t* order, int rows, int tiles, int n_samples, DenseOperands ops) {
   const int h = blockIdx.x, s_idx = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -121,17 +112,15 @@ __global__ void reduce_tiles_int8(int rows, int tiles, int n_samples, DenseOpera
   ops.k_mean[h * head_dim + d] = center;
 }
 
-// Single-pass K+V quantization for mma_int8: reads K once and V once (skipping the entire second K pass),
-// launches as dim3(heads, tiles) so all heads of tile t share src.rope in 3090's 6 MiB L2, and transposes V^T
 // via bank-conflict-free uint32 smem (18.9 KB total -> 5 CTAs/SM = 40 warps/SM, zero 32-way bank conflicts).
 __global__ void __launch_bounds__(warps * 32)
     prepare_kv_int8(const Source src, const std::int32_t* order, int rows, int tiles, bool is_centred, DenseOperands ops) {
   __shared__ __align__(16) union {
-    __nv_bfloat16 sv[tile * head_dim];   // 16,384 B
-    uint32_t vt[head_dim * vt_stride];   //  8,704 B
+    __nv_bfloat16 sv[tile * head_dim];
+    uint32_t vt[head_dim * vt_stride];
   } smem;
-  __shared__ float peak[4][head_dim];    //  2,048 B
-  __shared__ float inv_u_s[head_dim];    //    512 B -> 18,944 B total (5 CTAs/SM!)
+  __shared__ float peak[4][head_dim];
+  __shared__ float inv_u_s[head_dim];
 
   const int h = blockIdx.x, t = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -216,10 +205,6 @@ __global__ void __launch_bounds__(warps * 32)
   }
 }
 
-// ---- Path::mma_fp8 & Path::mma_int8_f16: head-grouped L2 reuse + sampled K mean + bank-free V^T ----
-
-// On mma_fp8, sample K every `k_stride` tiles (~32 tiles = 6.5% DRAM) for shift-invariant k_mean
-// while scanning 100% of V for exact per-channel v_scale (zero outlier clipping), launched across all heads.
 template <Path path>
 __global__ void __launch_bounds__(warps * 32, 4)
     sum_k(const Source src, const std::int32_t* order, int rows, int tiles, int h0, int k_stride, DenseOperands ops) {
@@ -393,7 +378,7 @@ void prepare(const Source& src, const std::int32_t* order, int rows, int heads, 
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace
+}
 
 std::size_t dense_bytes(Path path, int rows, int heads) {
   const std::size_t tiles = div_up(rows, tile), rows_p = tiles * tile, h = heads, eight = is_8bit(path);
@@ -431,4 +416,4 @@ void prepare_dense(Path path, const Source& src, const std::int32_t* order, int 
   }
 }
 
-}  // namespace h3::attn
+}

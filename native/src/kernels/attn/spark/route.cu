@@ -1,6 +1,3 @@
-// Spark's routing: each query tile scores every key tile through its centroid against the pooled keys, then keeps the
-// `topk` best video key tiles, plus every sink tile. Query tiles of the sink (the video's last tile and all other rows)
-// keep every key tile. What a query tile does not keep, it reads as summaries (the `unrouted` bitmap).
 #include "kernels/attn/spark/buffers.h"
 #include "kernels/attn/spark/layout.cuh"
 
@@ -12,13 +9,10 @@
 namespace h3::attn::spark {
 namespace {
 
-constexpr int score_threads = 128;  // 4 warps of 16 centroids
+constexpr int score_threads = 128;
 constexpr int select_threads = 256, select_warps = select_threads / 32;
-constexpr int cached_codes_max = 2048;  // 4 KB smem: holds ordered(scores) for up to 131,072 video rows
+constexpr int cached_codes_max = 2048;
 
-// One CTA scores 64 query tiles of one head against all key tiles, 64 key tiles at a time on the INT8 MMA. The
-// scores are written as FP16 over the row of `keys` the list will later occupy: select_keys consumes every score of the
-// row before it writes the list.
 __global__ void __launch_bounds__(score_threads)
     score_keys(const std::int8_t* centroid, const float* centroid_scale, const std::int8_t* pool_k, const float* pool_scale,
                std::uint16_t* keys, int tiles, int padded) {
@@ -78,18 +72,11 @@ __global__ void __launch_bounds__(score_threads)
   }
 }
 
-// FP16 scores as unsigned codes that order like the numbers (finite values only), so two 256-bin histograms find the
-// exact k-th score.
 __device__ __forceinline__ std::uint16_t ordered(__half x) {
   const std::uint16_t u = __half_as_ushort(x);
   return (u & 0x8000u) ? std::uint16_t(~u) : std::uint16_t(u ^ 0x8000u);
 }
 
-// One CTA per (query tile, head). Finds the exact k-th largest score of non-sink key tiles via two 256-bin
-// histograms (caching ordered(scores) in smem so global scores are read once), then selects tiles in parallel across all
-// 256 threads in chunks of 256 using warp ballots + prefix sums: strictly ascending exact list, exact lowest-index tie
-// breaking, and one __ballot_sync per 32-bit unrouted bitmap word. Aliasing between `scores` and `out` is safe because
-// each chunk reads all 256 scores before any write and out_offset + rank <= chunk_base + tid for every chunk.
 __global__ void select_keys(std::uint16_t* keys, std::int32_t* key_count, std::uint32_t* unrouted, int tiles, int topk,
                             int sink_first) {
   __shared__ std::uint16_t s_codes[cached_codes_max];
@@ -123,7 +110,7 @@ __global__ void select_keys(std::uint16_t* keys, std::int32_t* key_count, std::u
 
   for (int kb = tid; kb < sink_first; kb += select_threads) atomicAdd(&hist[get_code(kb) >> 8], 1u);
   __syncthreads();
-  // Parallel 256-thread descending scan across histogram bins: replaces two 256-step serial thread-0 loops.
+
   auto find_bin = [&](int base_above, auto on_hit) {
     const int bin = 255 - tid;
     const int n = int(hist[bin]);
@@ -215,7 +202,7 @@ __global__ void select_keys(std::uint16_t* keys, std::int32_t* key_count, std::u
   if (tid == 0) key_count[qs] = out_offset;
 }
 
-}  // namespace
+}
 
 void route(const Dims& dims, const Buffers& b, cudaStream_t stream) {
   score_keys<<<dim3(div_up(dims.tiles, tile), dims.heads), score_threads, 0, stream>>>(
@@ -226,4 +213,4 @@ void route(const Dims& dims, const Buffers& b, cudaStream_t stream) {
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace h3::attn::spark
+}

@@ -1,4 +1,3 @@
-// Fused FC1 DualSwiGLU -> FC2 smooth + H_{128,256} + INT4 quantize + lora_down kernels and multiply_swiglu* entry points.
 #include "kernels/linear/int4_common.cuh"
 
 #include <atomic>
@@ -10,11 +9,11 @@ namespace {
 using namespace detail;
 
 struct StageBuf128 {
-  alignas(128) std::uint8_t A[kBM * (kBK / 2)];  // 8,192 B
-  alignas(128) std::uint8_t B[kBN * (kBK / 2)];  // 8,192 B
-  alignas(128) __half sA[kBM];                   // 256 B
-  alignas(128) __half sB[kBN];                   // 256 B
-};  // 16,896 B
+  alignas(128) std::uint8_t A[kBM * (kBK / 2)];
+  alignas(128) std::uint8_t B[kBN * (kBK / 2)];
+  alignas(128) __half sA[kBM];
+  alignas(128) __half sB[kBN];
+};
 
 struct SwiGLUQuantArgs {
   const std::uint8_t* q_x;
@@ -32,7 +31,6 @@ struct SwiGLUQuantArgs {
   bool n_serpentine;
 };
 
-// 2 * StageBuf128 (33,792 B) + sX0[128*64] BF16 (16,384 B) = 50,176 B -> 2 CTAs/SM on sm_86 & sm_89 with
 // 0 spills. Sub-tile 0 writes SwiGLU into sX0; sub-tile 1 writes sX1 at offset 0, then quantizes + runs fc2.lora_down.
 constexpr std::size_t kSwiGLUQuantSmem = 2 * sizeof(StageBuf128) + kBM * 64 * sizeof(__nv_bfloat16);
 static_assert(kSwiGLUQuantSmem == 50176);
@@ -339,20 +337,16 @@ __global__ void __launch_bounds__(kThreads, 2)
   }
 }
 
-// Group-256 / rank-32 fused FC1 DualSwiGLU -> FC2 smooth + H_256 + INT4 quantize + r=32 lora_down.
-// Half-N double-buffered B + full BK=256 + SMEM sA/sB:
-//   SMEM: A[2][128*128] (32 KB) + B[2][128*128] (32 KB) + sA[2][128] (512 B) + sB[2][128] (512 B)
-//         + sX0[128*128] BF16 (32 KB) + sSc[128] FP16 (256 B) = 99,584 B (<= 101,376 B).
 constexpr int kBM_SQ256 = 128;
 constexpr int kThreadsSQ256 = 256;
 constexpr int kRank32 = 32;
 
 struct MainSmemSQ256 {
-  alignas(128) std::uint8_t A[2][kBM_SQ256 * 128];  // 32,768 B
-  alignas(128) std::uint8_t B[2][128 * 128];        // 32,768 B (B[0]=gate, B[1]=up)
-  alignas(128) __half sA[2][kBM_SQ256];             //    512 B
-  alignas(128) __half sB[2][128];                   //    512 B
-};  // 66,560 B
+  alignas(128) std::uint8_t A[2][kBM_SQ256 * 128];
+  alignas(128) std::uint8_t B[2][128 * 128];
+  alignas(128) __half sA[2][kBM_SQ256];
+  alignas(128) __half sB[2][128];
+};
 
 constexpr std::size_t kSwiGLUQuant256Smem =
     sizeof(MainSmemSQ256) + kBM_SQ256 * 128 * sizeof(__nv_bfloat16) + kBM_SQ256 * sizeof(__half);
@@ -381,8 +375,8 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int wm = warp >> 2;  // 0..1 (WM = 64 -> 4 m16)
-  const int wn = warp & 3;   // 0..3 (WN = 64 -> 4 gate + 4 up n8)
+  const int wm = warp >> 2;
+  const int wn = warp & 3;
   const int gid = lane >> 2;
   const int t4 = lane & 3;
   const int N = a.N_half * 2;
@@ -674,7 +668,7 @@ __global__ void cast_f32_to_bf16_kernel(const float* __restrict__ src, __nv_bflo
   }
 }
 
-}  // namespace
+}
 
 namespace detail {
 
@@ -684,7 +678,7 @@ void launch_reduce_lora_t_r32(const float* partials, __nv_bfloat16* dst, int row
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace detail
+}
 
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   detail::launch_gemm<detail::EpilogueKind::DualSwiGLU>(x, w, y, Gate{}, stream);
@@ -759,4 +753,4 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
   return Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, fc2.rank, grp};
 }
 
-}  // namespace h3::linear::int4
+}

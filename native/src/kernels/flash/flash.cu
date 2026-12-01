@@ -1,4 +1,3 @@
-// BF16 FlashAttention-2 forward with strided in-place prepare (RMSNorm + split-half RoPE + optional KV cache write).
 #include "kernels/attn/common/ptx.cuh"
 #include "kernels/flash/flash.h"
 
@@ -20,7 +19,6 @@ constexpr float log2_e = 1.4426950408889634f;
 
 using namespace h3::attn::ptx;
 
-// head_dim 72 is padded to 80 in MMA registers and stored at a 176-byte (11-chunk) smem row stride: 176/4 = 44
 // = 12 mod 32 banks, so 8 consecutive rows hit all 8 distinct 4-bank groups with zero bank conflicts and no XOR wrap.
 // Power-of-two head dims (64, 128) use classic XOR swizzle at zero byte overhead.
 template <int D>
@@ -38,7 +36,6 @@ __device__ __forceinline__ uint32_t swizzle(int r, int c) {
   }
 }
 
-// ---- Prepare phase: in-place per-head RMSNorm + split-half RoPE on q and k, plus optional head-major K/V cache write.
 template <int D>
 __device__ __forceinline__ void copy_head(__nv_bfloat16* dst, const __nv_bfloat16* src, int lane,
                                           __nv_bfloat16* dst2 = nullptr) {
@@ -59,8 +56,6 @@ __device__ __forceinline__ void copy_head(__nv_bfloat16* dst, const __nv_bfloat1
   }
 }
 
-// 8 warps per CTA; when q_heads == kv_heads and kv_out == nullptr (VAE decoder / vision), adjacent warps pair
-// Q[h] and K[h] of the same row and head so interleaved [q|k|v] cache lines are touched once instead of twice.
 template <int D>
 __global__ void prepare_kernel(Args a) {
   constexpr int warps = 8;
@@ -81,7 +76,7 @@ __global__ void prepare_kernel(Args a) {
     is_q = (slot & 1) == 0;
     h = slot >> 1;
   } else if (slot >= a.q_heads + a.kv_heads) {
-    // V copy into head-major kv_out[1, kv_h, r, :]
+
     h = slot - a.q_heads - a.kv_heads;
     const __nv_bfloat16* src = a.v + std::size_t(r) * a.row_stride + std::size_t(h) * a.head_stride;
     __nv_bfloat16* dst = a.kv_out + (std::size_t(a.kv_heads + h) * a.rows + r) * D;
@@ -103,7 +98,6 @@ __global__ void prepare_kernel(Args a) {
     return;
   }
 
-  // Coalesced 32-lane load for D=64 (128B/warp) and D=128 (256B/warp); 9x16B for D=72
   float ss = 0.f;
   if constexpr (D == 64) {
     const __nv_bfloat162 v2 = reinterpret_cast<const __nv_bfloat162*>(ptr)[lane];
@@ -212,7 +206,6 @@ __global__ void prepare_kernel(Args a) {
   copy_head<D>(ptr, bmem[warp], lane, kv_dst);
 }
 
-// ---- Shared compute helpers for FlashAttention-2 forward.
 template <int D, int k_iters>
 __device__ __forceinline__ void compute_qk(uint32_t k_smem, const uint32_t (&qa)[k_iters][4], int k_key_in_16,
                                            int k_chunk_half, float (&s)[8][4]) {
@@ -300,9 +293,6 @@ __device__ __forceinline__ void accumulate_pv(uint32_t v_smem, const uint32_t (&
   }
 }
 
-// Two pipeline modes chosen by shared-memory footprint:
-// - D <= 72: full (K,V) multi-stage ring (3 stages = 48 KB for D=64; 2 stages = 44 KB for D=72), 1 __syncthreads() per
-//   tile, 8 warps (Br=128) x 2 CTAs/SM = 16 warps/SM.
 // - D == 128: 3-slot half-tile ring (48 KB), 4 warps (Br=64) x 2 CTAs/SM = 8 warps/SM, zero register spill.
 template <int D, int warps>
 constexpr int kv_stages_for = (D == 64) ? 3 : (D == 72 ? 2 : 0);
@@ -372,7 +362,6 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   const int seg_len = seg_end - seg_begin;
   const uint32_t base = to_smem(smem);
 
-  // ---- Stage Q tile [Br, D_pad] into smem, then load warp's [16, D_pad] slice into registers qa[k_iters][4].
   const __nv_bfloat16* q_seg = a.q + std::size_t(seg_begin) * a.row_stride + std::size_t(h) * a.head_stride;
   {
     constexpr int q_chunks = Br * chunks;
@@ -493,7 +482,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   };
 
   if constexpr (stages > 0) {
-    // ---- Full (K, V) multi-stage pipeline: 1 __syncthreads() per tile (D=64: 3 stages; D=72: 2 stages)
+
     constexpr int stage_bytes = 2 * half_bytes;
 #pragma unroll
     for (int st = 0; st < stages - 1; ++st) {
@@ -527,7 +516,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     }
     cp_wait<0>();
   } else {
-    // ---- 3-slot half-tile ring for D=128 (48 KB -> 2 CTAs/SM)
+
     if (total_tiles > 0) issue_half(0, false, base);
     cp_commit();
     if (total_tiles > 0) issue_half(0, true, base + half_bytes);
@@ -560,7 +549,6 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     cp_wait<0>();
   }
 
-  // ---- Finalize O / l and write BF16 [rows, q_heads * head_dim]
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1);
@@ -618,7 +606,6 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
   }
 
-  // Pick warp count from SM shared-memory budget: 8 warps (Br=128) doubles K/V reuse for head_dim <= 72 when
   // 2 CTAs fit in SMEM; head_dim 128 uses 4 warps (Br=64) so 2 CTAs fit in 100 KB SMEM with zero register spill.
   if constexpr (D <= 72) {
     if (smem_per_sm_for_current_device() >= 2 * smem_bytes_for<D, 8> + 1024) {
@@ -631,7 +618,7 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
   else launch_attend<D, 4, false>(a, stream);
 }
 
-}  // namespace
+}
 
 void attend(const Args& args, cudaStream_t stream) {
   if (args.rows <= 0) return;
@@ -653,4 +640,4 @@ void attend(const Args& args, cudaStream_t stream) {
   throw std::invalid_argument("flash::attend: unsupported head_dim " + std::to_string(args.head_dim));
 }
 
-}  // namespace h3::flash
+}

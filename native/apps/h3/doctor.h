@@ -1,4 +1,3 @@
-// `tela doctor`: 1-second monochrome Sfumato environment diagnostic (GPU, VRAM, resident blocks, models, W4A4 cache, ffmpeg).
 #pragma once
 
 #include "core/os.h"
@@ -47,7 +46,6 @@ struct DoctorReport {
   }
 };
 
-// Matches weights.cpp pick_resident_blocks math for W4A4 DiT (50 blocks x ~212 MiB; refiner pinned on <= 16 GB).
 inline int estimate_resident_blocks(int budget_gb) {
   constexpr std::int64_t mib = 1024ll * 1024ll, block_bytes = 212ll * mib;
   const std::int64_t eff = std::int64_t(budget_gb) * 1024ll * mib - 450ll * mib;
@@ -67,7 +65,7 @@ inline std::string probe_command_line(const char* cmd) {
     line = buf;
     while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
   }
-  while (std::fgets(buf, sizeof(buf), fp)) {}  // drain pipe so ffmpeg does not exit via SIGPIPE
+  while (std::fgets(buf, sizeof(buf), fp)) {}
   return os::pclose_cmd(fp) == 0 ? line : std::string{};
 }
 
@@ -278,4 +276,4 @@ inline int run_doctor(const std::vector<std::string>& args) {
   return report.is_healthy() ? 0 : 1;
 }
 
-}  // namespace h3::cli
+}
