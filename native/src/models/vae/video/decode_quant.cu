@@ -8,7 +8,7 @@
 namespace h3::vae {
 namespace {
 
-// 16-elem/lane ConvRot H=(H4/2)^x4 using 2 zero-bank-conflict smem transposes (matches kernels/linear/int8.cu),
+// Stride-17 SMEM pad (gcd(17, 32) = 1) eliminates bank conflicts in both 16x16 half-warp ConvRot transposes.
 
 __device__ __forceinline__ void rotate_group16(float (&v)[16], float* sm, int t, unsigned half_mask) {
 #pragma unroll

@@ -22,7 +22,7 @@ struct Tiles {
   std::vector<int> length;
   std::vector<int> overlap;
 };
-Tiles split_tiles(int input_len, int tile_overlap_min, int tile_size = 256, int vae_ratio = 16);
+Tiles split_tiles(int input_len, int tile_overlap_min, int tile_px = 256, int spatial_ratio = 16);
 
 enum class EncodePrecision : std::uint8_t {
   fp16,
@@ -48,14 +48,14 @@ class Encoder {
   std::size_t scratch_bytes(int frames, int height, int width) const;
 
   std::vector<float> encode_sheet(const std::uint8_t* rgb, int height, int width,
-                                  void* scratch, std::size_t scratch_size, cudaStream_t stream) const;
+                                  void* scratch, std::size_t scratch_bytes, cudaStream_t stream) const;
 
   std::vector<float> encode_guide(const std::uint8_t* frames, int count, int height, int width,
-                                  void* scratch, std::size_t scratch_size, cudaStream_t stream,
+                                  void* scratch, std::size_t scratch_bytes, cudaStream_t stream,
                                   std::vector<EncodeTap>* taps = nullptr) const;
 
   std::vector<float> encode_model_in(const __half* model_in, int count, int height, int width,
-                                     void* scratch, std::size_t scratch_size, cudaStream_t stream,
+                                     void* scratch, std::size_t scratch_bytes, cudaStream_t stream,
                                      std::vector<EncodeTap>* taps = nullptr) const;
 
  private:
@@ -85,11 +85,11 @@ class Decoder {
   std::size_t scratch_bytes(int t, int h, int w) const;
 
   std::vector<std::uint8_t> decode(const float* latent, int t, int h, int w,
-                                   void* scratch, std::size_t scratch_size, cudaStream_t stream,
+                                   void* scratch, std::size_t scratch_bytes, cudaStream_t stream,
                                    std::vector<float>* frames_f32 = nullptr) const;
 
   DecodeTap decode_tile(const float* post_quant_z, int t, int h, int w,
-                        void* scratch, std::size_t scratch_size, cudaStream_t stream) const;
+                        void* scratch, std::size_t scratch_bytes, cudaStream_t stream) const;
 
  private:
   struct Impl;

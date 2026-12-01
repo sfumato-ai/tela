@@ -11,7 +11,7 @@ namespace {
 namespace ptx = h3::attn::ptx;
 namespace w4 = h3::linear::int4::detail;
 
-// BM=64, BN=256 (128 gate + 128 up), BK=128, 2-stage (41.2 KB -> 2 CTAs/SM with 100 KB carveout, 0 spills):
+// 2-stage BM=64 BN=256 BK=128 union (41.25 KB) overlays epilogue on main to fit 2 CTAs/SM at 100 KB carveout with 0 spills.
 
 struct DecW4Swi128Smem {
   union {
@@ -174,7 +174,7 @@ gemm_dec_w4a4_swiglu_quant_kernel(const std::uint8_t* __restrict__ q_x, const __
   }
 }
 
-// using dynamic smem (34.8 KB) + 100 KB carveout -> 2 CTAs/SM, hoisted fa0/fa1 in GroupSize=128, 0 spills.
+// Dynamic SMEM union (34 KB) fits 2 CTAs/SM at 100 KB carveout; GroupSize=128 hoists fa0/fa1 and GroupSize=64 avoids unrolling sub for 0 spills.
 template <int GroupSize>
 __global__ void __launch_bounds__(128, 2)
 gemm_dec_w4a4_res_kernel(const std::uint8_t* __restrict__ q_x, const __half* __restrict__ s_x, int s_x_stride,

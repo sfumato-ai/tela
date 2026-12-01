@@ -27,7 +27,7 @@ class ImageDecoder {
   std::size_t scratch_bytes(int h_lat, int w_lat) const;
 
   std::vector<std::uint8_t> decode(const float* latent, int h_lat, int w_lat,
-                                   void* scratch, std::size_t scratch_size, cudaStream_t stream) const;
+                                   void* scratch, std::size_t scratch_bytes, cudaStream_t stream) const;
 
  private:
   struct Impl;

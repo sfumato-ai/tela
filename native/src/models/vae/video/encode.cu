@@ -4,6 +4,7 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
 #include "kernels/conv/conv.h"
@@ -160,7 +161,7 @@ EncodeTap capture_tap(const std::string& name, const __half* dev, conv::Shape s,
   const std::size_t elems = std::size_t(s.d) * s.h * s.w * s.c;
   std::vector<__half> tmp(elems);
   CUDA_CHECK(cudaMemcpyAsync(tmp.data(), dev, elems * sizeof(__half), cudaMemcpyDeviceToHost, stream));
-  CUDA_CHECK(cudaStreamSynchronize(stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: diagnostic tap D2H readback
   return {.name = name, .c = s.c, .t = s.d, .h = s.h, .w = s.w, .values = ndhwc_to_cdhw(tmp.data(), s.d, s.h, s.w, s.c)};
 }
 
@@ -198,7 +199,7 @@ void blend_tile_x(const std::vector<__half>& prev, std::vector<__half>& cur, int
 
 void run_conv(const DevConv& dc, const __half* x, conv::Shape shape, const DevNorm* norm, conv::Pad pad, int stride_t,
               int stride_hw, const __half* residual, __half* y, const EncodeScratch& ws, cudaStream_t stream,
-              bool has_stats = false, bool emit_next_stats = false, bool fast_fp16 = false) {
+              bool has_stats = false, bool emit_next_stats = false, bool use_fast_conv_path = false) {
   const bool is_int8 = dc.format == conv::Format::int8_rot;
   const bool needs_prep = norm != nullptr || is_int8 || pad.front > 0 || pad.top > 0 ||
                           pad.bottom > 0 || pad.left > 0 || pad.right > 0 || dc.w.c != shape.c;
@@ -209,8 +210,8 @@ void run_conv(const DevConv& dc, const __half* x, conv::Shape shape, const DevNo
                        norm ? norm->gamma : nullptr, norm ? norm->beta : nullptr, k_groups, pad, dc.w.c, ws.buf_prep,
                        stream);
   }
-  conv::convolve(fast_fp16 ? conv::Path::fast : conv::Path::base, dc.format, in, dc.w, stride_t, stride_hw, residual, y, stream,
-                 emit_next_stats ? ws.buf_moments : nullptr, emit_next_stats ? k_groups : 0);
+  conv::convolve(use_fast_conv_path ? conv::Path::fast : conv::Path::base, dc.format, in, dc.w, stride_t, stride_hw,
+                 residual, y, stream, emit_next_stats ? ws.buf_moments : nullptr, emit_next_stats ? k_groups : 0);
   if (emit_next_stats) {
     const int oz = (in.shape.d - dc.w.t) / stride_t + 1;
     const int op = (in.shape.h - dc.w.r) / stride_hw + 1;
@@ -250,11 +251,20 @@ void stitch_chunk(const std::vector<std::vector<__half>>& raw_tiles, const Encod
   }
 }
 
+std::unique_ptr<Pinned> alloc_pinned(std::size_t bytes, const char* label) {
+  const std::size_t avail = os::host_mem_available_bytes();
+  if (avail > 0 && bytes > avail) {
+    throw std::runtime_error(std::string(label) + ": need " + std::to_string(bytes) +
+                             " pinned host bytes, only " + std::to_string(avail) + " available");
+  }
+  return std::make_unique<Pinned>(bytes);
+}
+
 }
 
 struct Encoder::Impl {
   EncodePrecision precision = EncodePrecision::fp16;
-  std::size_t vram_budget = 0;
+  std::size_t vram_budget_bytes = 0;
   std::vector<ConvSpec> convs;
   std::vector<NormSpec> norms;
   int conv_in_idx = -1, conv_out_idx = -1, quant_conv_idx = -1, norm_out_idx = -1;
@@ -266,22 +276,23 @@ struct Encoder::Impl {
 
   struct PinnedBuf {
     std::unique_ptr<Pinned> mem;
-    std::size_t cap = 0;
+    std::size_t cap_bytes = 0;
   };
   mutable PinnedBuf pinned_chunk, pinned_batch, pinned_coords;
   std::size_t max_raw_conv_bytes = 0, norms_bytes = 0;
 
   static void* ensure_pinned(PinnedBuf& buf, std::size_t bytes) {
-    if (!buf.mem || buf.cap < bytes) {
-      buf.mem = std::make_unique<Pinned>(bytes);
-      buf.cap = bytes;
+    if (!buf.mem || buf.cap_bytes < bytes) {
+      buf.mem.reset();
+      buf.cap_bytes = 0;
+      buf.mem = alloc_pinned(bytes, "vae encoder");
+      buf.cap_bytes = bytes;
     }
     return buf.mem->data();
   }
 
   conv::Format format_of(const ConvSpec& s) const {
     if (precision == EncodePrecision::int8_levels01 && s.level >= 0 && s.level <= 5 && !s.is_1x1) {
-
       if (s.name == "encoder.down.0.block.0.conv1") return conv::Format::fp16;
       return conv::Format::int8_rot;
     }
@@ -355,9 +366,10 @@ struct Encoder::Impl {
     const int front = cur.d == 1 ? 0 : 2;
     const conv::Pad pad_same{front, 1, 1, 1, 1}, pad_down{front, 0, 1, 0, 1}, pad_zero{};
 
-    const bool fast_mode = (precision == EncodePrecision::int8_levels01);
+    const bool use_int8_path = (precision == EncodePrecision::int8_levels01);
 
-    run_conv(dc[conv_in_idx], x_in, cur, nullptr, pad_same, 1, 1, nullptr, ws.buf_a, ws, stream, false, fast_mode, fast_mode);
+    run_conv(dc[conv_in_idx], x_in, cur, nullptr, pad_same, 1, 1, nullptr, ws.buf_a, ws, stream, false, use_int8_path,
+             use_int8_path);
     cur.c = 128;
     if (taps) taps->push_back(capture_tap("conv_in", ws.buf_a, cur, stream));
 
@@ -365,22 +377,26 @@ struct Encoder::Impl {
     for (int lvl = 0; lvl < k_levels; ++lvl) {
       for (int blk = 0; blk < k_blocks; ++blk) {
         const int c1 = block_conv1[lvl][blk], c2 = block_conv2[lvl][blk], sc = block_short[lvl][blk];
-        run_conv(dc[c1], x, cur, &dn[block_norm1[lvl][blk]], pad_same, 1, 1, nullptr, h, ws, stream, fast_mode, fast_mode, fast_mode);
+        run_conv(dc[c1], x, cur, &dn[block_norm1[lvl][blk]], pad_same, 1, 1, nullptr, h, ws, stream, use_int8_path,
+                 use_int8_path, use_int8_path);
         conv::Shape mid = cur;
         mid.c = dc[c1].w.k;
         const __half* residual = x;
         if (sc >= 0) {
-          run_conv(dc[sc], x, cur, nullptr, pad_zero, 1, 1, nullptr, ws.buf_short, ws, stream, false, false, fast_mode);
+          run_conv(dc[sc], x, cur, nullptr, pad_zero, 1, 1, nullptr, ws.buf_short, ws, stream, false, false,
+                   use_int8_path);
           residual = ws.buf_short;
         }
-        const bool c2_feeds_norm = fast_mode && ((blk + 1 < k_blocks) || (down_conv[lvl] < 0));
-        run_conv(dc[c2], h, mid, &dn[block_norm2[lvl][blk]], pad_same, 1, 1, residual, x, ws, stream, fast_mode, c2_feeds_norm, fast_mode);
+        const bool c2_feeds_norm = use_int8_path && ((blk + 1 < k_blocks) || (down_conv[lvl] < 0));
+        run_conv(dc[c2], h, mid, &dn[block_norm2[lvl][blk]], pad_same, 1, 1, residual, x, ws, stream, use_int8_path,
+                 c2_feeds_norm, use_int8_path);
         cur = mid;
         if (taps) taps->push_back(capture_tap("down" + std::to_string(lvl) + ".block" + std::to_string(blk), x, cur, stream));
       }
       if (down_conv[lvl] >= 0) {
         const int ds = down_conv[lvl], st = k_time_down[lvl], shw = k_space_down[lvl];
-        run_conv(dc[ds], x, cur, nullptr, shw == 2 ? pad_down : conv::Pad{front, 0, 0, 0, 0}, st, shw, nullptr, h, ws, stream, false, fast_mode, fast_mode);
+        run_conv(dc[ds], x, cur, nullptr, shw == 2 ? pad_down : conv::Pad{front, 0, 0, 0, 0}, st, shw, nullptr, h, ws,
+                 stream, false, use_int8_path, use_int8_path);
         cur.d = (cur.d + front - dc[ds].w.t) / st + 1;
         cur.h = (cur.h + (shw == 2 ? 1 : 0) - dc[ds].w.r) / shw + 1;
         cur.w = (cur.w + (shw == 2 ? 1 : 0) - dc[ds].w.s) / shw + 1;
@@ -389,7 +405,7 @@ struct Encoder::Impl {
       }
     }
 
-    run_conv(dc[conv_out_idx], x, cur, &dn[norm_out_idx], pad_same, 1, 1, nullptr, h, ws, stream, fast_mode, false);
+    run_conv(dc[conv_out_idx], x, cur, &dn[norm_out_idx], pad_same, 1, 1, nullptr, h, ws, stream, use_int8_path, false);
     cur.c = 48;
     if (taps) taps->push_back(capture_tap("conv_out", h, cur, stream));
     run_conv(dc[quant_conv_idx], h, cur, nullptr, pad_zero, 1, 1, nullptr, ws.buf_a, ws, stream);
@@ -399,10 +415,10 @@ struct Encoder::Impl {
 
   template <bool IsModelIn>
   std::vector<float> encode_impl(const void* src, int count, int height, int width, void* scratch,
-                                 std::size_t scratch_size, cudaStream_t stream, std::vector<EncodeTap>* taps) const {
-    const std::size_t limit = vram_budget > 0 ? std::min(vram_budget, scratch_size) : scratch_size;
+                                 std::size_t scratch_bytes, cudaStream_t stream, std::vector<EncodeTap>* taps) const {
+    const std::size_t limit = vram_budget_bytes > 0 ? std::min(vram_budget_bytes, scratch_bytes) : scratch_bytes;
     const EncodePlan p = select_plan(count, height, width, limit);
-    Bump b = Bump::over(scratch, scratch_size);
+    Bump b = Bump::over(scratch, scratch_bytes);
     const EncodeScratch ws = carve_encode(b, p, prepared_weights_bytes(p.single), max_raw_conv_bytes, format_of(convs[block_conv1[0][0]]));
 
     std::vector<DevConv> dev_convs;
@@ -461,7 +477,7 @@ struct Encoder::Impl {
       }
       CUDA_CHECK(cudaMemcpyAsync(host_chunk_out, ws.buf_chunk_out, chunk_lat_elems * sizeof(__half),
                                  cudaMemcpyDeviceToHost, stream));
-      CUDA_CHECK(cudaStreamSynchronize(stream));
+      CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: per-chunk D2H before host tile stitch
       for (int ti = 0; ti < total_tiles; ++ti)
         raw_tiles[std::size_t(ti)] = ndhwc_to_cdhw(host_chunk_out + std::size_t(ti) * per_tile_lat, out_s.d, out_s.h, out_s.w, 48);
       stitch_chunk(raw_tiles, p, ch, d_lat_chunk, total_lat_t, latents_mean, latents_std, latent);
@@ -517,7 +533,7 @@ Encoder::Encoder(const std::filesystem::path& checkpoint, EncodePrecision precis
     s.bias_off = hb.bytes(256);   hb.alloc<__half>(s.k, 256);
   }
 
-  impl_->pinned = std::make_unique<Pinned>(hb.bytes(256));
+  impl_->pinned = alloc_pinned(hb.bytes(256), "vae encoder weights");
   std::byte* host = impl_->pinned->data();
   for (const NormSpec& n : impl_->norms) {
     read_into(st, n.name + ".weight", reinterpret_cast<__half*>(host + n.gamma_off), n.c);
@@ -531,7 +547,7 @@ Encoder::Encoder(const std::filesystem::path& checkpoint, EncodePrecision precis
 
 Encoder::~Encoder() = default;
 
-void Encoder::set_vram_budget(std::size_t bytes) { impl_->vram_budget = bytes; }
+void Encoder::set_vram_budget(std::size_t bytes) { impl_->vram_budget_bytes = bytes; }
 
 int Encoder::latent_frames(int frames) {
   if (frames <= 0) throw std::invalid_argument("vae encoder: frame count must be positive");
@@ -539,24 +555,24 @@ int Encoder::latent_frames(int frames) {
 }
 
 std::size_t Encoder::scratch_bytes(int frames, int height, int width) const {
-  return impl_->measure_plan(impl_->select_plan(frames, height, width, impl_->vram_budget));
+  return impl_->measure_plan(impl_->select_plan(frames, height, width, impl_->vram_budget_bytes));
 }
 
 std::vector<float> Encoder::encode_sheet(const std::uint8_t* rgb, int height, int width, void* scratch,
-                                         std::size_t scratch_size, cudaStream_t stream) const {
-  return impl_->encode_impl<false>(rgb, 1, height, width, scratch, scratch_size, stream, nullptr);
+                                         std::size_t scratch_bytes, cudaStream_t stream) const {
+  return impl_->encode_impl<false>(rgb, 1, height, width, scratch, scratch_bytes, stream, nullptr);
 }
 
 std::vector<float> Encoder::encode_guide(const std::uint8_t* frames, int count, int height, int width, void* scratch,
-                                         std::size_t scratch_size, cudaStream_t stream,
+                                         std::size_t scratch_bytes, cudaStream_t stream,
                                          std::vector<EncodeTap>* taps) const {
-  return impl_->encode_impl<false>(frames, count, height, width, scratch, scratch_size, stream, taps);
+  return impl_->encode_impl<false>(frames, count, height, width, scratch, scratch_bytes, stream, taps);
 }
 
 std::vector<float> Encoder::encode_model_in(const __half* model_in, int count, int height, int width, void* scratch,
-                                            std::size_t scratch_size, cudaStream_t stream,
+                                            std::size_t scratch_bytes, cudaStream_t stream,
                                             std::vector<EncodeTap>* taps) const {
-  return impl_->encode_impl<true>(model_in, count, height, width, scratch, scratch_size, stream, taps);
+  return impl_->encode_impl<true>(model_in, count, height, width, scratch, scratch_bytes, stream, taps);
 }
 
 }
