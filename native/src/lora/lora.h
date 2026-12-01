@@ -67,9 +67,19 @@ std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_v
 void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream);
 std::uint32_t seed_of(std::string_view key);  // CRC32, as comfy.utils.string_to_seed
 
-// y += Σ scale · (in(x) · Aᵀ) · Bᵀ, with in(x) read by linear::read_input (SwiGLU for fc2).
+// Shared chunk helpers for fused LoRA dispatch:
+// norm_slice: optional in-place residual (h += y * gate) + RMSNorm(h) * (1 + scale) + shift on [row_begin, row_begin + row_count).
+void norm_slice(const linear::Norm& norm, __nv_bfloat16* h, int row_begin, int row_count, int width,
+                __nv_bfloat16* out, cudaStream_t stream);
+// swiglu_strip: silu(gate) * up on fc1 rows [row_begin, row_begin + row_count) into [row_count, cols] BF16.
+void swiglu_strip(const __nv_bfloat16* fc1, int row_begin, int row_count, int cols, __nv_bfloat16* out,
+                  cudaStream_t stream);
+
+// y += sum scale * (in(x) * A^T) * B^T, and gated variant gate.h[gate.begin..] += (sum scale * (in(x) * A^T) * B^T) * gate[mod].
 std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows);
 void branch(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
             __nv_bfloat16* y, void* scratch, cudaStream_t stream);
+void branch_gate(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
+                 const linear::Gate& gate, void* scratch, cudaStream_t stream);
 
 }  // namespace h3::lora
