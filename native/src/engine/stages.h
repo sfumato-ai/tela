@@ -145,6 +145,7 @@ class Codecs {
   // Kick off pure-CPU guide resize (fit_guide) and audio resample on worker threads while GPU runs encode_prompt.
   void start_prep(const h3_inputs& inputs, const Geometry& geometry, bool need_guide, bool need_sound);
   void clear_prep();
+  void finish_encode();
   Prompt encode_prompt(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream,
                        bool use_prefix_cache = true, const GazeSet* gazes = nullptr, bool capture_saliency = false,
                        std::string_view picture_label = "<Picture %d>: ");
@@ -153,6 +154,8 @@ class Codecs {
   Guide encode_guide(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   Sound encode_sound(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
 
+  std::size_t encode_scratch_bytes(const Geometry& geometry, bool need_prompt, bool need_sheet, bool need_guide,
+                                   bool need_sound) const;
   std::size_t guide_scratch_bytes(const Geometry& geometry) const;
   std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced) const;
   Decoded decode(const model::Result& result, const model::Request& request, const h3_inputs& inputs,

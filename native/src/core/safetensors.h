@@ -38,6 +38,7 @@ class Safetensors {
   const TensorView& at(std::string_view name) const;  // throws "<file>: no tensor <name>"
   const std::vector<std::string>& names() const { return names_; }
   const std::unordered_map<std::string, std::string>& metadata() const { return metadata_; }
+  void advise_dontneed(const std::byte* data = nullptr, std::size_t bytes = 0) const noexcept;
 
  private:
   std::filesystem::path file_;

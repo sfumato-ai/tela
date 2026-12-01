@@ -1,4 +1,4 @@
-// The encoder cache: a piece is reused when the bytes it was made from are the same, compared byte for byte.
+// The encoder cache: a piece is reused when the SHA-256 digest of its inputs matches.
 #include "engine/cache.h"
 
 #include "core/log.h"
@@ -8,38 +8,117 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
+#include <cstring>
 #include <exception>
 #include <future>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace h3::engine {
-
 namespace {
 
 using Clock = std::chrono::steady_clock;
+using Digest = std::array<std::uint8_t, 32>;
 
-// Bytes in a row: what a piece's encoder reads, so two keys are equal only when every input and every size is.
-class Key {
+// Minimal FIPS 180-4 SHA-256 streaming hasher (zero heap allocations, 32-byte digest).
+class Sha256 {
  public:
-  void reserve(std::size_t bytes) { bytes_.reserve(bytes); }
   template <class T>
-  Key& put(const T& value) {
-    return put(&value, sizeof value);
-  }
-  Key& put(const void* data, std::size_t bytes) {
-    if (!bytes) return *this;
+  Sha256& put(const T& v) { return put(&v, sizeof(v)); }
+
+  Sha256& put(const std::string& s) { return put(s.size()).put(s.data(), s.size()); }
+
+  Sha256& put(const void* data, std::size_t bytes) {
     const auto* p = static_cast<const std::uint8_t*>(data);
-    bytes_.insert(bytes_.end(), p, p + bytes);
+    total_ += bytes;
+    if (len_ > 0) {
+      const std::size_t take = std::min(bytes, 64 - len_);
+      std::memcpy(buf_ + len_, p, take);
+      len_ += take, p += take, bytes -= take;
+      if (len_ == 64) compress(buf_), len_ = 0;
+    }
+    while (bytes >= 64) compress(p), p += 64, bytes -= 64;
+    if (bytes > 0) std::memcpy(buf_, p, bytes), len_ = bytes;
     return *this;
   }
-  Key& put(const std::string& text) { return put(text.size()).put(text.data(), text.size()); }
-  std::vector<std::uint8_t> take() { return std::move(bytes_); }
+
+  Digest finish() {
+    const std::uint64_t bits = total_ * 8;
+    buf_[len_++] = 0x80;
+    if (len_ > 56) {
+      std::memset(buf_ + len_, 0, 64 - len_);
+      compress(buf_);
+      len_ = 0;
+    }
+    std::memset(buf_ + len_, 0, 56 - len_);
+    for (int i = 0; i < 8; ++i) buf_[56 + i] = static_cast<std::uint8_t>(bits >> (56 - 8 * i));
+    compress(buf_);
+    Digest out;
+    for (int i = 0; i < 8; ++i)
+      for (int b = 0; b < 4; ++b) out[i * 4 + b] = static_cast<std::uint8_t>(h_[i] >> (24 - 8 * b));
+    return out;
+  }
 
  private:
-  std::vector<std::uint8_t> bytes_;
+  void compress(const std::uint8_t block[64]) {
+    static constexpr std::uint32_t k[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    };
+    std::uint32_t w[64];
+    for (int i = 0; i < 16; ++i)
+      w[i] = (std::uint32_t(block[i * 4]) << 24) | (std::uint32_t(block[i * 4 + 1]) << 16) |
+             (std::uint32_t(block[i * 4 + 2]) << 8) | std::uint32_t(block[i * 4 + 3]);
+    for (int i = 16; i < 64; ++i) {
+      const std::uint32_t s0 = std::rotr(w[i - 15], 7) ^ std::rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      const std::uint32_t s1 = std::rotr(w[i - 2], 17) ^ std::rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    std::uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3], e = h_[4], f = h_[5], g = h_[6], h = h_[7];
+    for (int i = 0; i < 64; ++i) {
+      const std::uint32_t s1 = std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25);
+      const std::uint32_t t1 = h + s1 + ((e & f) ^ (~e & g)) + k[i] + w[i];
+      const std::uint32_t s0 = std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22);
+      const std::uint32_t t2 = s0 + ((a & b) ^ (a & c) ^ (b & c));
+      h = g, g = f, f = e, e = d + t1, d = c, c = b, b = a, a = t1 + t2;
+    }
+    h_[0] += a, h_[1] += b, h_[2] += c, h_[3] += d, h_[4] += e, h_[5] += f, h_[6] += g, h_[7] += h;
+  }
+
+  std::uint32_t h_[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  std::uint8_t buf_[64]{};
+  std::size_t len_ = 0;
+  std::uint64_t total_ = 0;
 };
+
+void hash_bulk(Sha256& out, const void* data, std::size_t bytes) {
+  if (bytes < (std::size_t(4) << 20)) { out.put(data, bytes); return; }
+  constexpr int k_threads = 8;
+  const auto* p = static_cast<const std::uint8_t*>(data);
+  std::array<Digest, k_threads> parts{};
+  const std::size_t stride = (bytes + k_threads - 1) / k_threads;
+  {
+    std::vector<std::jthread> pool;
+    pool.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+      const std::size_t off = std::min(bytes, std::size_t(t) * stride);
+      const std::size_t len = std::min(stride, bytes - off);
+      pool.emplace_back([&, t, off, len] { Sha256 h; h.put(p + off, len); parts[t] = h.finish(); });
+    }
+  }
+  out.put(bytes);
+  for (const Digest& d : parts) out.put(d);
+}
 
 std::size_t picture_bytes(int width, int height) { return std::size_t(width) * height * 3; }
 
@@ -54,81 +133,64 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
     if (!pics[i].rgb || pics[i].width <= 0 || pics[i].height <= 0)
       throw std::runtime_error("cache: every input sheet needs RGB pixels and positive size");
 
-  // When is_bypass (--encode-cache off), skip constructing 200+ MB byte keys altogether (saves ~380 ms on 3s
-  // clips and ~1.3 s on 10s clips). When caching is active, share sheet/guide key buffers with PromptKey via shared_ptr
-  // so prompt never duplicates the guide RGB bytes a second time.
   std::array<bool, piece_count> cached{};
-  PromptKey wanted_prompt;
-  std::array<Bytes, piece_count> wanted_bytes;
-
+  std::array<Digest, piece_count> wanted{};
   if (!is_bypass) {
-    std::size_t sheet_cap = identity_.size() + 64;
-    for (const h3_picture& pic : pics) sheet_cap += 32 + picture_bytes(pic.width, pic.height);
-    Key sheet_key, guide_key, sound_key;
-    sheet_key.reserve(sheet_cap);
-    sheet_key.put(identity_).put(pics.size());
-    for (std::size_t i = 0; i < pics.size(); ++i)
-      sheet_key.put(g.sheets[i].width).put(g.sheets[i].height)
-               .put(g.sheets[i].vision_width).put(g.sheets[i].vision_height)
-               .put(pics[i].width).put(pics[i].height)
-               .put(pics[i].rgb, picture_bytes(pics[i].width, pics[i].height));
+    Sha256 sh, gd, sd;
+    sh.put(identity_).put(pics.size());
+    for (std::size_t i = 0; i < pics.size(); ++i) {
+      sh.put(g.sheets[i].width).put(g.sheets[i].height).put(g.sheets[i].vision_width).put(g.sheets[i].vision_height)
+        .put(pics[i].width).put(pics[i].height);
+      hash_bulk(sh, pics[i].rgb, picture_bytes(pics[i].width, pics[i].height));
+    }
+    wanted[sheet] = sh.finish();
 
     const std::size_t guide_rgb_bytes =
         (g.guide_frames > 0 && in.guide) ? std::size_t(g.guide_frames) * picture_bytes(in.guide_width, in.guide_height) : 0;
-    guide_key.reserve(identity_.size() + 64 + guide_rgb_bytes);
-    guide_key.put(identity_).put(g.guide_frames).put(g.guide_feed_width).put(g.guide_feed_height)
-             .put(g.guide_width).put(g.guide_height).put(in.guide_width).put(in.guide_height);
-    if (guide_rgb_bytes > 0) guide_key.put(in.guide, guide_rgb_bytes);
+    gd.put(identity_).put(g.guide_frames).put(g.guide_feed_width).put(g.guide_feed_height)
+      .put(g.guide_width).put(g.guide_height).put(in.guide_width).put(in.guide_height);
+    if (guide_rgb_bytes > 0) hash_bulk(gd, in.guide, guide_rgb_bytes);
+    wanted[guide] = gd.finish();
 
     const std::size_t audio_bytes =
         (in.audio && g.sound_cut > 0) ? std::size_t(g.sound_cut) * std::max(0, in.audio_channels) * sizeof(float) : 0;
-    sound_key.reserve(identity_.size() + 64 + audio_bytes);
-    sound_key.put(identity_).put(g.audio_t).put(g.reference_t).put(g.reference_offset).put(g.sound_cut)
-             .put(in.audio_rate).put(in.audio_channels);
-    if (audio_bytes > 0) sound_key.put(in.audio, audio_bytes);
-
-    wanted_bytes[sheet] = std::make_shared<const std::vector<std::uint8_t>>(sheet_key.take());
-    wanted_bytes[guide] = std::make_shared<const std::vector<std::uint8_t>>(guide_key.take());
-    wanted_bytes[sound] = std::make_shared<const std::vector<std::uint8_t>>(sound_key.take());
+    sd.put(identity_).put(g.audio_t).put(g.reference_t).put(g.reference_offset).put(g.sound_cut)
+      .put(in.audio_rate).put(in.audio_channels);
+    if (audio_bytes > 0) hash_bulk(sd, in.audio, audio_bytes);
+    wanted[sound] = sd.finish();
 
     const std::uint8_t has_soundtrack = (in.audio != nullptr && g.sound_cut > 0) ? 1 : 0;
-    Key prompt_hdr;
-    prompt_hdr.put(identity_).put(std::string(in.prompt)).put(has_soundtrack).put(g.width).put(g.height).put(g.frames);
-    wanted_prompt = PromptKey{prompt_hdr.take(), wanted_bytes[sheet], wanted_bytes[guide]};
+    Sha256 pr;
+    pr.put(identity_).put(std::string(in.prompt)).put(has_soundtrack).put(g.width).put(g.height).put(g.frames)
+      .put(wanted[sheet]).put(wanted[guide]);
+    wanted[prompt] = pr.finish();
 
-    cached[prompt] = !prompt_key_.empty() && prompt_key_.matches(wanted_prompt);
-    for (int p_idx : {sheet, guide, sound})
-      cached[p_idx] = keys_[p_idx] && *keys_[p_idx] == *wanted_bytes[p_idx];
+    for (int p = 0; p < piece_count; ++p) cached[p] = keys_[p] && *keys_[p] == wanted[p];
   }
 
-  if (encoders_.prepare) encoders_.prepare(in, g, !cached[guide], !cached[sound]);
-
-  const std::array<const char*, piece_count> names = {"prompt", "sheet", "guide", "sound"};
-  std::array<double, piece_count> piece_ms{};
-  std::string line;
-  bool is_hit = true;
-
-  // On GPUs with ample VRAM headroom (>= 7.5 GiB free, >= 18 GiB budget), overlap Qwen3-VL prompt encode
-  // on its dedicated non-blocking CUDA stream concurrently with Video/Audio VAE encode on the main stream so VAE
-  // kernels fill Qwen3-VL's H2D weight-streaming idle bubbles. Only enabled when encoders_.prepare is bound (real
-  // GPU codecs, never CPU mock unit tests).
   const bool has_sheets = !pics.empty();
   const bool has_guide = g.guide_frames > 0 && in.guide != nullptr;
   const bool has_sound = in.audio != nullptr && g.sound_cut > 0;
   const bool need_piece[piece_count] = {true, has_sheets, has_guide, has_sound};
-  const bool has_vae_miss = (has_sheets && !cached[sheet]) || (has_guide && !cached[guide]) || (has_sound && !cached[sound]);
-  const bool run_overlap = encoders_.prepare && !cached[prompt] && has_vae_miss && should_overlap_encode();
+  const bool miss_prompt = !cached[prompt];
+  const bool miss_sheet = has_sheets && !cached[sheet];
+  const bool miss_guide = has_guide && !cached[guide];
+  const bool miss_sound = has_sound && !cached[sound];
+  const bool any_miss = miss_prompt || miss_sheet || miss_guide || miss_sound;
+
+  // Only prepare VRAM and async CPU staging when at least one piece missed (never park DiT on a cache hit).
+  if (any_miss && encoders_.prepare)
+    encoders_.prepare(in, g, miss_prompt, miss_sheet, miss_guide, miss_sound);
+
+  const bool run_overlap =
+      encoders_.prepare && miss_prompt && (miss_sheet || miss_guide || miss_sound) && should_overlap_encode();
 
   auto commit_piece = [&](int piece) {
-    if (is_bypass) {
-      if (piece == prompt) prompt_key_ = {};
-      else keys_[piece].reset();
-    } else {
-      if (piece == prompt) prompt_key_ = wanted_prompt;
-      else keys_[piece] = wanted_bytes[piece];
-    }
+    if (is_bypass) keys_[piece].reset();
+    else keys_[piece] = wanted[piece];
   };
 
+  std::array<double, piece_count> piece_ms{};
   auto encode_piece = [&](int piece) {
     const auto t0 = Clock::now();
     switch (piece) {
@@ -201,6 +263,10 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
     for (int piece = 0; piece < piece_count; ++piece)
       if (!cached[piece]) encode_piece(piece);
   }
+
+  const std::array<const char*, piece_count> names = {"prompt", "sheet", "guide", "sound"};
+  std::string line;
+  bool is_hit = true;
   for (int piece = 0; piece < piece_count; ++piece) {
     is_hit = is_hit && cached[piece];
     line += std::string(piece ? " " : "") + names[piece] + "=" + (cached[piece] ? "hit" : "miss");

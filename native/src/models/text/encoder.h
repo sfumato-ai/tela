@@ -82,6 +82,7 @@ std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, co
 // clip's Prompt is bit-identical alone, in any batch, and with a cached or a fresh prefix. A single render is a batch
 // of one.
 void set_vram_budget(Encoder& encoder, std::size_t bytes);
+void release_scratch(Encoder& encoder);
 
 // Analytical peak GPU arena bytes for one pass (budget-aware; requires no loaded weights).
 std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_rows, int cached_rows,

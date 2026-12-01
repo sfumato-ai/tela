@@ -87,18 +87,14 @@ CUmemAllocationProp device_prop(int device) {
   return prop;
 }
 
-// Physical pages for `size` bytes mapped read-write at `address`. If any step fails the pages made so far are
-// given back, so a failed call leaves the range exactly as it was.
+// Maps `size` physical device pages read-write at `address`, rolling back on failure.
 CUmemGenericAllocationHandle map_pages(std::uintptr_t address, std::size_t size, int device) {
   const Driver& cu = driver();
   const CUmemAllocationProp prop = device_prop(device);
   CUmemGenericAllocationHandle handle = 0;
   check_driver(cu.mem_create(&handle, size, &prop, 0), "physical allocation");
   CUresult result = cu.mem_map(CUdeviceptr(address), size, 0, handle, 0);
-  if (result != CUDA_SUCCESS) {
-    cu.mem_release(handle);
-    check_driver(result, "map");
-  }
+  if (result != CUDA_SUCCESS) { cu.mem_release(handle); check_driver(result, "map"); }
   CUmemAccessDesc access{};
   access.location = prop.location;
   access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
@@ -111,8 +107,6 @@ CUmemGenericAllocationHandle map_pages(std::uintptr_t address, std::size_t size,
   return handle;
 }
 
-// Pieces sit back to back from `base`, so each one's address is the sum of the sizes before it. Waiting for the
-// device first means no kernel is still reading what is unmapped.
 void unmap_pages(std::uintptr_t base, std::vector<unsigned long long>& handles, const std::vector<std::size_t>& sizes) {
   if (handles.empty()) return;
   const Driver& cu = driver();
@@ -246,9 +240,7 @@ std::byte* Heap::host_mut_at(std::size_t offset) {
   return host_->data() + offset;
 }
 
-// Maps or unmaps whole tail VMM chunks so [0, keep_bytes) stays resident at its original virtual addresses.
-// Snapshots [0, mapped_) to pinned host RAM once on the first unmap (preserving any direct-to-host tail already in host_);
-// subsequent parks/shrinks skip D2H completely.
+// Maps or unmaps whole tail VMM chunks so [0, keep_bytes) stays resident; snapshots [0, mapped_) once on first shrink.
 void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream) {
   if (used_ == 0) {
     is_parked_ = false;
@@ -269,13 +261,12 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream) {
         throw std::logic_error("Heap: cannot snapshot partially unmapped heap");
       ensure_host(used_);
       const std::size_t snap_bytes = std::min(mapped_, used_);
-      if (snap_bytes > 0) {
+      if (snap_bytes > 0)
         CUDA_CHECK(cudaMemcpyAsync(host_->data(), reinterpret_cast<void*>(base_), snap_bytes, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-      }
       host_valid_ = true;
     }
-    cudaDeviceSynchronize();
+    // Wait for `stream` (both pending kernels reading `base_` and the optional D2H snapshot) without stalling other streams.
+    CUDA_CHECK(cudaStreamSynchronize(stream));
     std::size_t at = target_mapped;
     for (std::size_t i = keep_chunks; i < cur; ++i) {
       cu.mem_unmap(CUdeviceptr(base_ + at), sizes_[i]);

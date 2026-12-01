@@ -309,13 +309,21 @@ void render_clips(const Cli& cli) {
   const std::vector<fs::path> files = outputs_of(cli);
   const std::size_t run_count = std::max<std::size_t>(1, cli.guides.size());
 
+  auto clip_limit = [](int frames) {
+    if (frames <= 0) return 0;
+    int n = std::max(5, frames);
+    while (n % 17 != 5) ++n;
+    return n;
+  };
+  const int max_clip_frames = clip_limit(cli.frames);
+
   struct InitialMedia { std::vector<engine::Picture> sheets; engine::Pcm sound; engine::Clip first_clip; };
   auto init_fut = std::async(std::launch::async, [&] {
     InitialMedia m;
     m.sheets.reserve(cli.sheets.size());
     for (const cli::SheetRef& s : cli.sheets) m.sheets.push_back(engine::read_picture(s.path));
     if (!cli.audio.empty()) m.sound = engine::read_pcm(cli.audio);
-    if (!cli.guides.empty()) m.first_clip = engine::read_clip(cli.guides[0]);
+    if (!cli.guides.empty()) m.first_clip = engine::read_clip(cli.guides[0], max_clip_frames);
     return m;
   });
 
@@ -340,7 +348,9 @@ void render_clips(const Cli& cli) {
       const engine::Clip clip = (i == 0) ? std::move(init.first_clip) : next_clip_fut.get();
       if (i + 1 < cli.guides.size()) {
         const fs::path next_guide = cli.guides[i + 1];
-        next_clip_fut = std::async(std::launch::async, [next_guide] { return engine::read_clip(next_guide); });
+        next_clip_fut = std::async(std::launch::async, [next_guide, max_clip_frames] {
+          return engine::read_clip(next_guide, max_clip_frames);
+        });
       }
       const int eff_frames = (cli.frames == 0 && cli::is_image_output_ext(files[i])) ? 1 : cli.frames;
       const h3_inputs inputs = cli::build_inputs(clip, sheet_views, cli.prompt, !cli.audio.empty(), init.sound,

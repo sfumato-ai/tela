@@ -4,6 +4,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -93,8 +94,10 @@ std::vector<int> pick_frames(int source_frames, double fps) {
   return picked;
 }
 
-std::vector<std::uint8_t> read_rgb(const fs::path& file, int width, int height, int* count) {
-  std::vector<std::uint8_t> rgb = capture(ffmpeg(file, {"-f", "rawvideo", "-pix_fmt", "rgb24"}));
+std::vector<std::uint8_t> read_rgb(const fs::path& file, int width, int height, int* count, int max_source_frames = 0) {
+  Args opts = {"-f", "rawvideo", "-pix_fmt", "rgb24"};
+  if (max_source_frames > 0) opts.insert(opts.end(), {"-frames:v", std::to_string(max_source_frames)});
+  std::vector<std::uint8_t> rgb = capture(ffmpeg(file, opts));
   const std::size_t frame = std::size_t(width) * height * 3;
   if (rgb.empty() || rgb.size() % frame) fail(file.string() + ": ffmpeg gave " + std::to_string(rgb.size()) + " bytes, not whole " + std::to_string(width) + "x" + std::to_string(height) + " frames");
   *count = int(rgb.size() / frame);
@@ -151,7 +154,7 @@ ClipProbe probe_clip(const fs::path& file) {
 
 }  // namespace
 
-Clip read_clip(const fs::path& video) {
+Clip read_clip(const fs::path& video, int max_frames) {
   const ClipProbe info = probe_clip(video);
   Clip clip;
   clip.width = info.width;
@@ -162,9 +165,11 @@ Clip read_clip(const fs::path& video) {
   if (info.has_audio) {
     audio_fut = std::async(std::launch::async, [&] { return read_stereo_pcm(video); });
   }
+  const int src_limit = max_frames > 0 ? int(std::ceil(max_frames * info.fps / 24.0)) + 2 : 0;
   int source_frames = 0;
-  std::vector<std::uint8_t> source = read_rgb(video, clip.width, clip.height, &source_frames);
-  const std::vector<int> picked = pick_frames(source_frames, info.fps);
+  std::vector<std::uint8_t> source = read_rgb(video, clip.width, clip.height, &source_frames, src_limit);
+  std::vector<int> picked = pick_frames(source_frames, info.fps);
+  if (max_frames > 0 && int(picked.size()) > max_frames) picked.resize(static_cast<std::size_t>(max_frames));
   bool is_identity = int(picked.size()) == source_frames;
   for (int k = 0; is_identity && k < source_frames; ++k)
     if (picked[k] != k) is_identity = false;

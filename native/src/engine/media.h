@@ -27,7 +27,7 @@ struct Pcm {
   int count = 0, rate = 0;
 };
 
-Clip read_clip(const std::filesystem::path& video);
+Clip read_clip(const std::filesystem::path& video, int max_frames = 0);
 Picture read_picture(const std::filesystem::path& image);
 // A wav, or any file with audio, as stereo at its own rate; throws when it holds none.
 Pcm read_pcm(const std::filesystem::path& file);
