@@ -4,6 +4,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "core/perf.h"
 
 #include <algorithm>
 #include <atomic>
@@ -323,15 +324,15 @@ void pack_w4_rows(const W4Job& job, int row_begin, int row_end) {
 
 struct W4CacheHeader {
   char magic[8];
-  std::uint64_t version, total_bytes, ckpt_size, ckpt_mtime, pad[3];
+  std::uint64_t version, total_bytes, ckpt_bytes, ckpt_mtime, pad[3];
 };
 static_assert(sizeof(W4CacheHeader) == 64);
 
-fs::path w4_cache_path(const fs::path& ckpt_path, std::uint64_t& ckpt_size, std::uint64_t& ckpt_mtime) {
-  ckpt_size = ckpt_mtime = 0;
+fs::path w4_cache_path(const fs::path& ckpt_path, std::uint64_t& ckpt_bytes, std::uint64_t& ckpt_mtime) {
+  ckpt_bytes = ckpt_mtime = 0;
   std::error_code ec;
   if (ckpt_path.empty() || !fs::is_regular_file(ckpt_path, ec)) return {};
-  ckpt_size = fs::file_size(ckpt_path, ec);
+  ckpt_bytes = fs::file_size(ckpt_path, ec);
   if (ec) return {};
   const auto mt = fs::last_write_time(ckpt_path, ec);
   if (ec) return {};
@@ -339,10 +340,10 @@ fs::path w4_cache_path(const fs::path& ckpt_path, std::uint64_t& ckpt_size, std:
 
   const fs::path root = parse::default_cache_dir();
   if (root.empty()) return {};
-  return root / "text-w4a16" / (ckpt_path.stem().string() + "_w4g32_v4_" + std::to_string(ckpt_size) + ".bin");
+  return root / "text-w4a16" / (ckpt_path.stem().string() + "_w4g32_v4_" + std::to_string(ckpt_bytes) + ".bin");
 }
 
-bool try_load_w4_cache(const fs::path& path, std::byte* dst, std::size_t total, std::uint64_t ckpt_size,
+bool try_load_w4_cache(const fs::path& path, std::byte* dst, std::size_t total, std::uint64_t ckpt_bytes,
                        std::uint64_t ckpt_mtime) {
   std::error_code ec;
   if (path.empty() || !fs::is_regular_file(path, ec)) return false;
@@ -356,7 +357,7 @@ bool try_load_w4_cache(const fs::path& path, std::byte* dst, std::size_t total, 
   W4CacheHeader hdr{};
   std::memcpy(&hdr, mapped.data(), sizeof(hdr));
   if (std::memcmp(hdr.magic, k_w4_magic, 8) != 0 || hdr.version != k_w4_version ||
-      hdr.total_bytes != total || hdr.ckpt_size != ckpt_size || hdr.ckpt_mtime != ckpt_mtime)
+      hdr.total_bytes != total || hdr.ckpt_bytes != ckpt_bytes || hdr.ckpt_mtime != ckpt_mtime)
     return false;
 
   mapped.advise_sequential();
@@ -383,7 +384,7 @@ bool try_load_w4_cache(const fs::path& path, std::byte* dst, std::size_t total, 
   return true;
 }
 
-void try_save_w4_cache(const fs::path& path, const std::byte* src, std::size_t total, std::uint64_t ckpt_size,
+void try_save_w4_cache(const fs::path& path, const std::byte* src, std::size_t total, std::uint64_t ckpt_bytes,
                        std::uint64_t ckpt_mtime) {
   if (path.empty()) return;
   std::error_code ec;
@@ -398,7 +399,7 @@ void try_save_w4_cache(const fs::path& path, const std::byte* src, std::size_t t
     if (!out) return;
     W4CacheHeader hdr{};
     std::memcpy(hdr.magic, k_w4_magic, 8);
-    hdr.version = k_w4_version, hdr.total_bytes = total, hdr.ckpt_size = ckpt_size, hdr.ckpt_mtime = ckpt_mtime;
+    hdr.version = k_w4_version, hdr.total_bytes = total, hdr.ckpt_bytes = ckpt_bytes, hdr.ckpt_mtime = ckpt_mtime;
     auto write_all = [&](const void* buf, std::size_t len) {
       const auto* ptr = static_cast<const char*>(buf);
       while (len > 0) {
@@ -443,11 +444,16 @@ AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&&
 
   if (should_pin_host(out.total)) {
     try {
-      out.host.region = std::make_unique<Pinned>(out.total);
+      out.host.region = std::make_unique<Pinned>(out.total);  // perf-lint-ok: bounded by should_pin_host() -> host_mem_available_bytes()
     } catch (const std::exception& ex) {
-      log("text_weights", std::format("pinned alloc failed ({}), falling back to {}",
-                                      ex.what(), allow_pageable ? "pageable host RAM" : "zero-copy mmap"));
+      perf::state().note("text_weights_unpinned", allow_pageable ? "pinned_alloc_failed_pageable" : "pinned_alloc_failed_mmap");
+      log("[tela:perf]", std::format("event=text_weights_pin_fallback reason=pinned_alloc_failed impact={} err={}",
+                                     allow_pageable ? "pageable_bounce" : "mmap_stream", ex.what()));
     }
+  } else {
+    perf::state().note("text_weights_unpinned", allow_pageable ? "host_ram_budget_pageable" : "host_ram_budget_mmap");
+    log("[tela:perf]", std::format("event=text_weights_pin_fallback reason=host_ram_budget impact={}",
+                                   allow_pageable ? "pageable_bounce" : "mmap_stream"));
   }
   if (!out.host.region && allow_pageable) {
     out.host.pageable = std::make_unique<Pageable>(out.total);
@@ -547,9 +553,9 @@ Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
   AllocatedHost alloc =
       allocate_host(WeightPrecision::int4, vision_pieces_w4, [](Placer& p, int slot) { walk_layer_w4(p, slot, ""); });
 
-  std::uint64_t ckpt_size = 0, ckpt_mtime = 0;
-  const fs::path cache = w4_cache_path(checkpoint_path, ckpt_size, ckpt_mtime);
-  const bool hit = try_load_w4_cache(cache, alloc.host.data(), alloc.total, ckpt_size, ckpt_mtime);
+  std::uint64_t ckpt_bytes = 0, ckpt_mtime = 0;
+  const fs::path cache = w4_cache_path(checkpoint_path, ckpt_bytes, ckpt_mtime);
+  const bool hit = try_load_w4_cache(cache, alloc.host.data(), alloc.total, ckpt_bytes, ckpt_mtime);
   if (!hit) {
     Placer loading(alloc.bases, &checkpoint);
     std::vector<W4Job> w4_jobs;
@@ -578,7 +584,7 @@ Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
       }
     }
     checkpoint.advise_dontneed();
-    try_save_w4_cache(cache, alloc.host.data(), alloc.total, ckpt_size, ckpt_mtime);
+    try_save_w4_cache(cache, alloc.host.data(), alloc.total, ckpt_bytes, ckpt_mtime);
   }
 
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

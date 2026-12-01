@@ -59,24 +59,10 @@ std::pair<const __nv_bfloat16*, const float*> select_video_head(const Weights& w
   return {w.video_head_dyn, w.video_head_dyn_bias};
 }
 
-}
-
-void evaluate(Model& model, const Request& request, int step, const plan::Settings& attention, const float* x_in,
-              float* denoised, cudaStream_t stream) {
-  evaluate_with_capture(model, request, step, attention, x_in, denoised, nullptr, stream);
-}
-
-void evaluate_with_capture(Model& model, const Request& request, int step, const plan::Settings& attention,
-                           const float* x_in, float* denoised, const DwdCapture* capture, cudaStream_t stream) {
-  const Weights& w = model.weights;
-  const Buffers& b = model.buffers;
+void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& request, float sigma, const float* x_in,
+                         cudaStream_t stream) {
   const layout::Layout& layout = request.layout;
-  const float sigma = request.sigmas[step];
-  if (!w.has_audio && (request.audio_t > 0 || !request.cond_audio.empty()))
-    throw std::runtime_error("evaluate: image-only checkpoint has no audio stream (pass --frames 1 --audio none)");
-  const Modulation mod = assign_modulation(request, sigma);
   const float* x_audio = x_in + b.latents.video_floats;
-
   const float sigma_v = std::max(sigma, 1e-6f);
   const float carry =
       request.audio_scale == 1.f ? 1.f : shift_sigma(sigma_v, request.shift_video, request.shift_audio) / sigma_v;
@@ -116,7 +102,13 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
         break;
     }
   }
+}
 
+void run_dit_blocks(Model& model, const Request& request, int step, const Modulation& mod,
+                    const plan::Settings& attention, cudaStream_t stream) {
+  const Weights& w = model.weights;
+  const Buffers& b = model.buffers;
+  const layout::Layout& layout = request.layout;
   const int steps = int(request.sigmas.size()) - 1;
   std::optional<Ring> ring;
   if (model.resident_blocks < block_count) {
@@ -142,7 +134,12 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
       model.progress->on_block(model.progress->ctx, step, steps, block + 1, block_count, stream);
     }
   }
+}
 
+void capture_head_outputs(const Weights& w, const Buffers& b, const Request& request, int step, float sigma,
+                          const Modulation& mod, const float* x_in, float* denoised, const DwdCapture* capture,
+                          cudaStream_t stream) {
+  const layout::Layout& layout = request.layout;
   const auto video = std::find_if(layout.segments.begin(), layout.segments.end(),
                                   [](const layout::Segment& segment) { return segment.kind == layout::Kind::video; });
   const float* curve = b.curve + std::size_t(step) * b.timesteps * curve_dim;
@@ -163,23 +160,45 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
   embed::run_head(b.h + std::size_t(layout.engine_row[video->begin]) * hidden, video->end - video->begin,
                   w.head_norm, eps, shift, shift + hidden, vh_ptr, vb_ptr, video_in, b.head_rows, stream);
   embed::denoise(b.head_rows, request.video_t, request.video_h, request.video_w, x_in, sigma, denoised, stream);
-  if (request.audio_t > 0) {
-    const bool audio_forced =
-        !request.mask_audio.empty() && std::all_of(request.mask_audio.begin(), request.mask_audio.end(), [](float m) { return m == 0.f; });
-    if (audio_forced) {
-      CUDA_CHECK(cudaMemcpyAsync(denoised + b.latents.video_floats, x_audio,
-                                 (b.latents.floats - b.latents.video_floats) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-    } else {
-      const auto audio = std::find_if(layout.segments.begin(), layout.segments.end(),
-                                      [](const layout::Segment& segment) { return segment.kind == layout::Kind::audio; });
-      const float* ashift = b.head_adaln + std::size_t(mod.audio_t) * 2 * hidden;
-      embed::run_head(b.h + std::size_t(layout.engine_row[audio->begin]) * hidden, audio->end - audio->begin,
-                      w.head_norm, eps, ashift, ashift + hidden, w.audio_head, w.audio_head_bias, audio_in, b.head_rows, stream);
-      const float sigma_a = request.audio_scale == 1.f ? sigma_v : shift_sigma(sigma_v, request.shift_video, request.shift_audio);
-      embed::denoise_audio(b.head_rows, request.audio_t, x_audio, sigma, sigma_a, request.audio_scale,
-                           denoised + b.latents.video_floats, stream);
-    }
+  if (request.audio_t <= 0) return;
+
+  const float* x_audio = x_in + b.latents.video_floats;
+  const bool audio_forced =
+      !request.mask_audio.empty() && std::all_of(request.mask_audio.begin(), request.mask_audio.end(), [](float m) { return m == 0.f; });
+  if (audio_forced) {
+    CUDA_CHECK(cudaMemcpyAsync(denoised + b.latents.video_floats, x_audio,
+                               (b.latents.floats - b.latents.video_floats) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    return;
   }
+  const auto audio = std::find_if(layout.segments.begin(), layout.segments.end(),
+                                  [](const layout::Segment& segment) { return segment.kind == layout::Kind::audio; });
+  const float* ashift = b.head_adaln + std::size_t(mod.audio_t) * 2 * hidden;
+  embed::run_head(b.h + std::size_t(layout.engine_row[audio->begin]) * hidden, audio->end - audio->begin,
+                  w.head_norm, eps, ashift, ashift + hidden, w.audio_head, w.audio_head_bias, audio_in, b.head_rows, stream);
+  const float sigma_v = std::max(sigma, 1e-6f);
+  const float sigma_a = request.audio_scale == 1.f ? sigma_v : shift_sigma(sigma_v, request.shift_video, request.shift_audio);
+  embed::denoise_audio(b.head_rows, request.audio_t, x_audio, sigma, sigma_a, request.audio_scale,
+                       denoised + b.latents.video_floats, stream);
+}
+
+}
+
+void evaluate(Model& model, const Request& request, int step, const plan::Settings& attention, const float* x_in,
+              float* denoised, cudaStream_t stream) {
+  evaluate_with_capture(model, request, step, attention, x_in, denoised, nullptr, stream);
+}
+
+void evaluate_with_capture(Model& model, const Request& request, int step, const plan::Settings& attention,
+                           const float* x_in, float* denoised, const DwdCapture* capture, cudaStream_t stream) {
+  const Weights& w = model.weights;
+  const Buffers& b = model.buffers;
+  if (!w.has_audio && (request.audio_t > 0 || !request.cond_audio.empty()))
+    throw std::runtime_error("evaluate: image-only checkpoint has no audio stream (pass --frames 1 --audio none)");
+  const float sigma = request.sigmas[step];
+  const Modulation mod = assign_modulation(request, sigma);
+  embed_layout_inputs(w, b, request, sigma, x_in, stream);
+  run_dit_blocks(model, request, step, mod, attention, stream);
+  capture_head_outputs(w, b, request, step, sigma, mod, x_in, denoised, capture, stream);
 }
 
 }

@@ -97,12 +97,12 @@ void load_folded_fp32(const Load& l, const lora::Linear& linear);
 std::size_t block_header_bytes();
 void load_block_header(const Load& l, int i, Block& block);
 void finish_block(Model& model, Load& l, int i, std::byte* stage_buf);
-int pick_resident_blocks(std::size_t effective_budget, std::size_t non_block_bytes,
+int pick_resident_blocks(std::size_t effective_budget_bytes, std::size_t non_block_bytes,
                          const std::array<std::size_t, block_count>& aligned_block_bytes,
                          std::size_t max_block_raw, std::size_t scratch_full, std::size_t scratch_stream);
 
 template <class LinearBytesFn, class OnPlanFn, class LoadLinearFn, class OnBlockFn>
-int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_budget, std::size_t scratch_full,
+int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_budget_bytes, std::size_t scratch_full,
                     LinearBytesFn&& linear_bytes_fn, OnPlanFn&& on_plan_fn, LoadLinearFn&& load_linear_fn,
                     OnBlockFn&& on_block_fn) {
   Weights& w = model.weights;
@@ -117,7 +117,7 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
     aligned_bytes[i] = round_up(raw, gran);
     total_logical += aligned_bytes[i];
   }
-  const int resident = pick_resident_blocks(effective_budget, w.non_block_bytes, aligned_bytes, max_block_raw,
+  const int resident = pick_resident_blocks(effective_budget_bytes, w.non_block_bytes, aligned_bytes, max_block_raw,
                                             scratch_full, scratch_full + round_up(max_block_raw, gran));
   on_plan_fn(resident);
   std::byte* stage_buf = nullptr;
@@ -145,7 +145,7 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
 
 int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem::path& checkpoint,
                      bool self_contained, const W4A4LoadOptions& w4a4, const std::vector<lora::Linear>& linears,
-                     std::size_t effective_budget, std::size_t blk_value_bytes, std::size_t blk_stage_bytes,
+                     std::size_t effective_budget_bytes, std::size_t blk_value_bytes, std::size_t blk_stage_bytes,
                      std::size_t blk_factor_bytes, std::chrono::steady_clock::time_point t_load_start);
 
 }

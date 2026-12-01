@@ -19,6 +19,7 @@ void upload(T* to, const std::vector<T>& from, cudaStream_t stream) {
   CUDA_CHECK(cudaMemcpyAsync(to, from.data(), from.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
 }
 
+void init_text_tables(Model& model, int n_text, cudaStream_t stream);
 void init_render_tables(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);
 
 }

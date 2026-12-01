@@ -299,7 +299,7 @@ void gate_slice(const linear::Gate& gate, const __nv_bfloat16* delta, int row_be
 }
 
 void bf16_gemm(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* y, int m, int n, int k,
-               std::int64_t ldx, std::int64_t ldy, float alpha, float beta, void* ws, std::size_t ws_size,
+               std::int64_t ldx, std::int64_t ldy, float alpha, float beta, void* ws, std::size_t ws_bytes,
                cudaStream_t stream) {
   if (m == 0 || n == 0 || k == 0) return;
   const bool aligned16 = ((k * 2) % 16 == 0) && ((ldx * 2) % 16 == 0) && ((ldy * 2) % 16 == 0);
@@ -307,7 +307,7 @@ void bf16_gemm(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* y,
       .w = w, .x = x, .y = y, .m = m, .n = n, .k = k,
       .ab_type = CUDA_R_16BF, .cd_type = CUDA_R_16BF, .compute = CUBLAS_COMPUTE_32F,
       .ldx = ldx, .ldy = ldy, .alpha = alpha, .beta = beta,
-      .min_align = aligned16 ? 16u : 2u, .workspace = ws, .workspace_bytes = ws_size,
+      .min_align = aligned16 ? 16u : 2u, .workspace = ws, .workspace_bytes = ws_bytes,
   };
   if (linear::try_dense_gemm(g, stream)) return;
   perf::state().note("lora_scalar_gemm", "cublasLt heuristic missed; scalar small_gemm_bf16_kernel");
