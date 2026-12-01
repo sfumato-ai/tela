@@ -465,13 +465,9 @@ curl -s -X POST http://127.0.0.1:8765/free
 
 ---
 
-## Quantitative Benchmarks & Systems Plates
+## Quantitative Benchmarks
 
-The hero plots at the top of this README report conservative **Dense (`--spark off`)** `v0.3.0` apples-to-apples comparisons against ComfyUI 0.45 across all four modalities (`n=5` warm runs ± `1σ`, zero estimates). The systems plates below show **Spark-ON (`2d/20%`) Ref2VA throughput** across RTX 4090 (`sm_89`, 400 W) and RTX 3090 (`sm_86`, 300 W), **6–24 GB VRAM budget streaming**, and **custom zero-spill CUDA Tensor Core GEMM throughput** — all real wall-clock measurements with zero step-cache cheat.
-
-<p align="center">
-  <img src="docs/assets/fig1_pareto_ref2va.png" alt="Figure 1: Ref2VA Speed-VRAM Pareto Frontier (Spark 2d/20%) and Single-File Precision Retention" width="100%">
-</p>
+The hero plots at the top of this README report measured `v0.3.1` comparisons against ComfyUI 0.45 across all modalities on RTX 4090 (`sm_89`, 400 W). The tables below detail Spark-ON (`2d/20%`) Ref2VA throughput and zero-contention `v0.3.0` → `v0.3.1` (`Round 16`) improvements — all real wall-clock measurements with zero step-cache cheat.
 
 | Mode (`--quant` · Spark `2d/20%` · RTX 4090) | DiT VRAM | `crush-092mp` DiT (3 s · 0.92 MP) | Free-Run `rel_l2` ↓ | `swap_00270` DiT (8.71 s · 209 f) | Wall Flicker ↓ | Cold Load (4090 / 3090) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -496,23 +492,6 @@ Measured apples-to-apples on an idle RTX 4090 (24 GB) comparing `v0.3.0` vs `v0.
 | **10 s (`243 f`) T2V + Audio** | `W4A8` Spark (`:branch`) | 108.8 s | **98.8 s (−9.2%)** | 16.2 s | **4.0 s** *(4.0×)* | 19.76 → **17.24 GiB (−2.52 GiB)** | 139.7 s → **123.0 s (−12.0%)** |
 
 > *Notes: `DiT` is denoising compute time; `Encode` is Qwen3-VL 32B prompt encoding time; `End-to-End Wall` includes cold CLI launch, weight load, prompt encode, denoising, Video+Audio VAE decode, and MP4 muxing. On `10 s` `W4A8` with `:branch` LoRA, keeping `qkv_chunk`, `attn_gate`, and `mlp_gate` fused cuts peak VRAM by **2.52 GiB** (`0/50` streamed blocks, `0` heap parks).*
-
-<p align="center">
-  <img src="docs/assets/fig2_memory_streaming.png" alt="Figure 2: Zero-OOM VRAM Budget Streaming (6-24 GB), 10-Render 0 MiB Soak, and Cold-Load Breakdown" width="100%">
-</p>
-
-<p align="center">
-  <img src="docs/assets/fig3_kernels_architecture.png" alt="Figure 3: Custom W4A4/W4A8 CUDA Tensor Core GEMM Throughput and End-to-End Stage Breakdown" width="100%">
-</p>
-
-<details>
-<summary><strong>Historical Reference: <code>Ref2VA --frames 1</code> 2 MP &amp; 4 MP Video-VAE Still Benchmark vs Krea 2 Turbo</strong> <em>(superseded for general stills by native 16.82 MP <code>MiniMax-H3-Image</code> + Ostris 2D VAE in Chapter 3)</em></summary>
-
-<p align="center">
-  <img src="docs/assets/fig4_still_4mp_benchmark.png" alt="Historical Figure 4: Native 2 MP and 4 MP Ref2VA Video-VAE Still-Image Latency, Detail Sharpness, and 8px ViT3D VAE Grid 2D FFT Analysis" width="100%">
-</p>
-
-</details>
 
 ---
 
