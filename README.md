@@ -480,6 +480,23 @@ The hero plots at the top of this README report conservative **Dense (`--spark o
 | **★ `tela` `dit=w4a8` (W4A8 HQ)** | **11.9 GB (−43.9%)** | 33.43 s *(folded)* / 39.97 s *(`:branch`)* | **0.2772** | 132.5 s | **0.470 (−31.6%)** | **1.13 s** / **1.24 s** |
 | **`tela` `dit=int8` (INT8 Oracle)** | 21.0 GB | 27.89 s (34.60 s E2E, 1.40×) | 0.1795 | 116.6 s | 0.599 | **1.81 s** *(fresh load)* |
 
+#### `v0.3.1` (Round 16) Zero-Contention RTX 4090 Measurements (`INT8` & `W4A8` · `736×1312` `0.92 MP` · 6-step Pika LoRA + Stereo Audio)
+
+Measured apples-to-apples on an idle RTX 4090 (24 GB) comparing `v0.3.0` vs `v0.3.1` (`Round 16` — unified 3-stage `W4A8` GEMM, zero-copy `mmap` text weights, preserved DiT fusions under `:branch` LoRA, cached cuBLASLt plans):
+
+| Workload (`736×1312` · 6-step + Audio) | Precision / Mode | `v0.3.0` DiT | `v0.3.1` DiT | `v0.3.0` Encode | `v0.3.1` Encode | Peak VRAM (`v0.3.0` → `v0.3.1`) | End-to-End Wall (`v0.3.0` → `v0.3.1`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **3 s (`73 f`) T2V + Audio** | `INT8` Dense (`:fold`) | 19.5 s | **19.2 s** | 62.2 s | **3.5 s** *(17.8×)* | 21.87 → 23.11 GiB | 104.8 s → **94.9 s** *(bit-exact `PSNR = ∞`)* |
+| **3 s (`73 f`) T2V + Audio** | `INT8` Spark (`:fold`) | — | **15.1 s** | — | **6.2 s** | 23.12 GiB | **51.2 s** |
+| **3 s (`73 f`) T2V + Audio** | `W4A8` Dense (`:branch`) | — | **24.3 s** | — | **3.6 s** | **17.12 GiB** | **39.3 s** |
+| **3 s (`73 f`) T2V + Audio** | `W4A8` Spark (`:branch`) | — | **20.3 s** | — | **2.8 s** | **17.13 GiB** | **31.2 s** |
+| **5 s (`124 f`) T2V + Audio** | `INT8` Spark (`:fold`) | — | **30.6 s** | — | **2.8 s** | 23.12 GiB | 104.4 s |
+| **5 s (`124 f`) T2V + Audio** | `W4A8` Spark (`:branch`) | 44.0 s | **39.1 s (−11.1%)** | 23.4 s | **7.9 s** *(3.0×)* | **17.13 GiB** *(unchanged)* | 80.9 s → **59.8 s (−26.1%)** |
+| **10 s (`243 f`) T2V + Audio** | `INT8` Spark (`:fold`) | — | **81.8 s** | — | **3.4 s** | 22.80 GiB *(5/50 streamed)* | 151.6 s |
+| **10 s (`243 f`) T2V + Audio** | `W4A8` Spark (`:branch`) | 108.8 s | **98.8 s (−9.2%)** | 16.2 s | **4.0 s** *(4.0×)* | 19.76 → **17.24 GiB (−2.52 GiB)** | 139.7 s → **123.0 s (−12.0%)** |
+
+> *Notes: `DiT` is denoising compute time; `Encode` is Qwen3-VL 32B prompt encoding time; `End-to-End Wall` includes cold CLI launch, weight load, prompt encode, denoising, Video+Audio VAE decode, and MP4 muxing. On `10 s` `W4A8` with `:branch` LoRA, keeping `qkv_chunk`, `attn_gate`, and `mlp_gate` fused cuts peak VRAM by **2.52 GiB** (`0/50` streamed blocks, `0` heap parks).*
+
 <p align="center">
   <img src="docs/assets/fig2_memory_streaming.png" alt="Figure 2: Zero-OOM VRAM Budget Streaming (6-24 GB), 10-Render 0 MiB Soak, and Cold-Load Breakdown" width="100%">
 </p>
