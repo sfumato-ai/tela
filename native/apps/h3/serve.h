@@ -283,29 +283,28 @@ inline HttpRequest parse_http_request(std::string_view raw) {
   return req;
 }
 
-inline RenderJob parse_render_json(std::string_view json_body) {
-  nlohmann::json j;
-  try { j = nlohmann::json::parse(json_body); }
-  catch (const std::exception& e) { throw std::runtime_error(std::string("invalid JSON: ") + e.what()); }
-  if (!j.is_object()) throw std::runtime_error("render payload must be a JSON object");
+namespace detail {
 
-  auto field = [&](const char* key) -> const nlohmann::json* {
+struct JsonReader {
+  const nlohmann::json& j;
+
+  const nlohmann::json* field(const char* key) const {
     const auto it = j.find(key);
     return (it == j.end() || it->is_null()) ? nullptr : &*it;
-  };
-  auto req_str = [&](const char* key, const char* desc) -> std::string {
+  }
+  std::string req_str(const char* key, const char* desc) const {
     const auto* v = field(key);
     if (!v || !v->is_string() || v->get_ref<const std::string&>().empty())
       throw std::runtime_error(std::string("render payload requires non-empty '") + key + "' " + desc);
     return v->get<std::string>();
-  };
-  auto opt_str = [&](const char* key, const char* desc) -> std::optional<std::string> {
+  }
+  std::optional<std::string> opt_str(const char* key, const char* desc) const {
     const auto* v = field(key);
     if (!v) return std::nullopt;
     if (!v->is_string()) throw std::runtime_error(std::string("'") + key + "' must be " + desc);
     return v->get<std::string>();
-  };
-  auto opt_int = [&](const char* key, int min_v, int max_v) -> std::optional<int> {
+  }
+  std::optional<int> opt_int(const char* key, int min_v, int max_v) const {
     const auto* v = field(key);
     if (!v) return std::nullopt;
     if (!v->is_number_integer()) throw std::runtime_error(std::string("'") + key + "' must be an integer");
@@ -313,10 +312,11 @@ inline RenderJob parse_render_json(std::string_view json_body) {
                          ? (v->get<std::uint64_t>() < static_cast<std::uint64_t>(std::max(0, min_v)) ||
                             v->get<std::uint64_t>() > static_cast<std::uint64_t>(max_v))
                          : (v->get<std::int64_t>() < min_v || v->get<std::int64_t>() > max_v);
-    if (bad) throw std::runtime_error(std::string("'") + key + "' must be in [" + std::to_string(min_v) + ", " + std::to_string(max_v) + "]");
+    if (bad)
+      throw std::runtime_error(std::string("'") + key + "' must be in [" + std::to_string(min_v) + ", " + std::to_string(max_v) + "]");
     return v->is_number_unsigned() ? static_cast<int>(v->get<std::uint64_t>()) : static_cast<int>(v->get<std::int64_t>());
-  };
-  auto read_str_array = [&](const char* key, std::vector<std::string>& dst) {
+  }
+  void read_str_array(const char* key, std::vector<std::string>& dst) const {
     const auto* v = field(key);
     if (!v) return;
     if (!v->is_array()) throw std::runtime_error(std::string("'") + key + "' must be an array of strings");
@@ -325,54 +325,68 @@ inline RenderJob parse_render_json(std::string_view json_body) {
         throw std::runtime_error(std::string("each entry in '") + key + "' must be a non-empty string");
       dst.push_back(item.get<std::string>());
     }
-  };
-  auto fwd_str = [&](const char* key, const char* desc, std::vector<std::string>& opts) {
+  }
+  void fwd_str(const char* key, const char* desc, std::vector<std::string>& opts) const {
     if (const auto s = opt_str(key, desc); s && !s->empty()) opts.push_back(std::string(key) + "=" + *s);
-  };
+  }
+};
 
+inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
+  r.read_str_array("refs", job.refs);
+  r.fwd_str("dwd_adapter", "a path string", job.options);
+  r.fwd_str("image_vae", "\"auto\", \"off\", or a path string", job.options);
+  if (auto s = r.opt_str("size", "a string (e.g. \"0.92mp\" or \"736x1312\")")) job.size = std::move(*s);
+  if (auto v = r.opt_int("width", 0, INT_MAX)) job.width = *v;
+  if (auto v = r.opt_int("height", 0, INT_MAX)) job.height = *v;
+  if (auto v = r.opt_int("frames", 0, INT_MAX)) job.frames = *v;
+  if (auto s = r.opt_str("audio", "a string (forced|generate|none)")) {
+    if (!s->empty() && !is_audio_mode_word(*s))
+      throw std::runtime_error("'audio' must be forced, generate, or none, got '" + *s + "'");
+    job.audio = std::move(*s);
+  }
+  r.fwd_str("ref_mask", "a path string", job.options);
+  r.fwd_str("vram_budget", "a string (e.g. \"8gb\", \"auto\")", job.options);
+  if (auto v = r.opt_int("window_frames", 0, INT_MAX)) job.options.push_back("window_frames=" + std::to_string(*v));
+  if (auto v = r.opt_int("window_overlap", 0, INT_MAX)) job.options.push_back("window_overlap=" + std::to_string(*v));
+  r.fwd_str("window_rope", "\"local\" or \"global\"", job.options);
+  r.fwd_str("window_blend", "\"auto\", \"average\", or \"pin\"", job.options);
+}
+
+}
+
+inline RenderJob parse_render_json(std::string_view json_body) {
+  nlohmann::json j;
+  try { j = nlohmann::json::parse(json_body); }
+  catch (const std::exception& e) { throw std::runtime_error(std::string("invalid JSON: ") + e.what()); }
+  if (!j.is_object()) throw std::runtime_error("render payload must be a JSON object");
+
+  const detail::JsonReader r{j};
   RenderJob job;
-  read_str_array("refs", job.refs);
-  job.prompt = req_str("prompt", "string");
-  job.out = req_str("out", "path");
-  if (auto s = opt_str("prompt_neg", "a string")) job.prompt_neg = std::move(*s);
-  if (const auto* v = field("cfg")) {
+  job.prompt = r.req_str("prompt", "string");
+  job.out = r.req_str("out", "path");
+  if (auto s = r.opt_str("prompt_neg", "a string")) job.prompt_neg = std::move(*s);
+  if (const auto* v = r.field("cfg")) {
     if (!v->is_number() || !std::isfinite(v->get<double>()) || v->get<double>() < 0.0)
       throw std::runtime_error("'cfg' must be a finite number >= 0");
     job.cfg = static_cast<float>(v->get<double>());
   }
-  if (auto s = opt_str("sampler", "a non-empty string (lcm|euler|piflow)")) {
+  if (auto s = r.opt_str("sampler", "a non-empty string (lcm|euler|piflow)")) {
     const std::string low = ascii_lower(*s);
     if (low != "lcm" && low != "euler" && low != "piflow")
       throw std::runtime_error("'sampler' must be one of lcm, euler, or piflow, got '" + low + "'");
     job.sampler = low, job.options.push_back("sampler=" + job.sampler);
   }
-  fwd_str("dwd_adapter", "a path string", job.options);
-  fwd_str("image_vae", "\"auto\", \"off\", or a path string", job.options);
-  if (auto s = opt_str("size", "a string (e.g. \"0.92mp\" or \"736x1312\")")) job.size = std::move(*s);
-  if (auto v = opt_int("width", 0, INT_MAX)) job.width = *v;
-  if (auto v = opt_int("height", 0, INT_MAX)) job.height = *v;
-  if (auto v = opt_int("frames", 0, INT_MAX)) job.frames = *v;
-  if (auto v = opt_int("steps", 1, INT_MAX)) job.options.push_back("steps=" + std::to_string(*v));
-  if (const auto* v = field("seed")) {
+  if (auto v = r.opt_int("steps", 1, INT_MAX)) job.options.push_back("steps=" + std::to_string(*v));
+  if (const auto* v = r.field("seed")) {
     if (v->is_number_unsigned()) job.seed = v->get<std::uint64_t>();
     else if (v->is_number_integer() && v->get<std::int64_t>() == -1) job.seed = random_seed();
     else if (v->is_number_integer() && v->get<std::int64_t>() >= 0) job.seed = static_cast<std::uint64_t>(v->get<std::int64_t>());
     else throw std::runtime_error("'seed' must be >= 0 or -1 (random)");
   }
-  if (auto s = opt_str("audio", "a string (forced|generate|none)")) {
-    if (!s->empty() && !is_audio_mode_word(*s))
-      throw std::runtime_error("'audio' must be forced, generate, or none, got '" + *s + "'");
-    job.audio = std::move(*s);
-  }
-  fwd_str("ref_mask", "a path string", job.options);
-  fwd_str("vram_budget", "a string (e.g. \"8gb\", \"auto\")", job.options);
-  if (auto v = opt_int("window_frames", 0, INT_MAX)) job.options.push_back("window_frames=" + std::to_string(*v));
-  if (auto v = opt_int("window_overlap", 0, INT_MAX)) job.options.push_back("window_overlap=" + std::to_string(*v));
-  fwd_str("window_rope", "\"local\" or \"global\"", job.options);
-  fwd_str("window_blend", "\"auto\", \"average\", or \"pin\"", job.options);
+  detail::parse_media_fields(r, job);
 
   std::vector<std::string> extra;
-  read_str_array("options", extra);
+  r.read_str_array("options", extra);
   for (std::string& opt : extra) {
     std::string key = ascii_lower(std::string_view(opt).substr(0, opt.find('=')));
     std::replace(key.begin(), key.end(), '-', '_');

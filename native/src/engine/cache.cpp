@@ -25,11 +25,11 @@ using Digest = std::array<std::uint8_t, 32>;
 class Sha256 {
  public:
   template <class T>
-  Sha256& put(const T& v) { return put(&v, sizeof(v)); }
+  Sha256& update(const T& v) { return update(&v, sizeof(v)); }
 
-  Sha256& put(const std::string& s) { return put(s.size()).put(s.data(), s.size()); }
+  Sha256& update(const std::string& s) { return update(s.size()).update(s.data(), s.size()); }
 
-  Sha256& put(const void* data, std::size_t bytes) {
+  Sha256& update(const void* data, std::size_t bytes) {
     const auto* p = static_cast<const std::uint8_t*>(data);
     total_ += bytes;
     if (len_ > 0) {
@@ -100,7 +100,7 @@ class Sha256 {
 };
 
 void hash_bulk(Sha256& out, const void* data, std::size_t bytes) {
-  if (bytes < (std::size_t(4) << 20)) { out.put(data, bytes); return; }
+  if (bytes < (std::size_t(4) << 20)) { out.update(data, bytes); return; }
   constexpr int k_threads = 8;
   const auto* p = static_cast<const std::uint8_t*>(data);
   std::array<Digest, k_threads> parts{};
@@ -111,77 +111,55 @@ void hash_bulk(Sha256& out, const void* data, std::size_t bytes) {
     for (int t = 0; t < k_threads; ++t) {
       const std::size_t off = std::min(bytes, std::size_t(t) * stride);
       const std::size_t len = std::min(stride, bytes - off);
-      pool.emplace_back([&, t, off, len] { Sha256 h; h.put(p + off, len); parts[t] = h.finish(); });
+      pool.emplace_back([&, t, off, len] { Sha256 h; h.update(p + off, len); parts[t] = h.finish(); });
     }
   }
-  out.put(bytes);
-  for (const Digest& d : parts) out.put(d);
+  out.update(bytes);
+  for (const Digest& d : parts) out.update(d);
 }
 
 std::size_t picture_bytes(int width, int height) { return std::size_t(width) * height * 3; }
 
 }
 
-Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_bypass) {
-  const std::vector<h3_picture> pics = input_sheets(in);
-  if (!in.prompt) throw std::runtime_error("cache: the prompt is required");
-  if (g.guide_frames > 0 && !in.guide) throw std::runtime_error("cache: guide pixels are NULL with positive guide_frames");
-  if (pics.size() != g.sheets.size()) throw std::runtime_error("cache: sheet count does not match geometry");
-  for (std::size_t i = 0; i < pics.size(); ++i)
-    if (!pics[i].rgb || pics[i].width <= 0 || pics[i].height <= 0)
-      throw std::runtime_error("cache: every input sheet needs RGB pixels and positive size");
-
-  std::array<bool, piece_count> cached{};
+std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
+    const h3_inputs& in, const Geometry& g, const std::vector<h3_picture>& pics) const {
   std::array<Digest, piece_count> wanted{};
-  if (!is_bypass) {
-    Sha256 sh, gd, sd;
-    sh.put(identity_).put(pics.size());
-    for (std::size_t i = 0; i < pics.size(); ++i) {
-      sh.put(g.sheets[i].width).put(g.sheets[i].height).put(g.sheets[i].vision_width).put(g.sheets[i].vision_height)
-        .put(pics[i].width).put(pics[i].height);
-      hash_bulk(sh, pics[i].rgb, picture_bytes(pics[i].width, pics[i].height));
-    }
-    wanted[sheet] = sh.finish();
-
-    const std::size_t guide_rgb_bytes =
-        (g.guide_frames > 0 && in.guide) ? std::size_t(g.guide_frames) * picture_bytes(in.guide_width, in.guide_height) : 0;
-    gd.put(identity_).put(g.guide_frames).put(g.guide_feed_width).put(g.guide_feed_height)
-      .put(g.guide_width).put(g.guide_height).put(in.guide_width).put(in.guide_height);
-    if (guide_rgb_bytes > 0) hash_bulk(gd, in.guide, guide_rgb_bytes);
-    wanted[guide] = gd.finish();
-
-    const std::size_t audio_bytes =
-        (in.audio && g.sound_cut > 0) ? std::size_t(g.sound_cut) * std::max(0, in.audio_channels) * sizeof(float) : 0;
-    sd.put(identity_).put(g.audio_t).put(g.reference_t).put(g.reference_offset).put(g.sound_cut)
-      .put(in.audio_rate).put(in.audio_channels);
-    if (audio_bytes > 0) hash_bulk(sd, in.audio, audio_bytes);
-    wanted[sound] = sd.finish();
-
-    const std::uint8_t has_soundtrack = (in.audio != nullptr && g.sound_cut > 0) ? 1 : 0;
-    Sha256 pr;
-    pr.put(identity_).put(std::string(in.prompt)).put(has_soundtrack).put(g.width).put(g.height).put(g.frames)
-      .put(wanted[sheet]).put(wanted[guide]);
-    wanted[prompt] = pr.finish();
-
-    for (int p = 0; p < piece_count; ++p) cached[p] = keys_[p] && *keys_[p] == wanted[p];
+  Sha256 sh, gd, sd;
+  sh.update(identity_).update(pics.size());
+  for (std::size_t i = 0; i < pics.size(); ++i) {
+    sh.update(g.sheets[i].width).update(g.sheets[i].height).update(g.sheets[i].vision_width).update(g.sheets[i].vision_height)
+      .update(pics[i].width).update(pics[i].height);
+    hash_bulk(sh, pics[i].rgb, picture_bytes(pics[i].width, pics[i].height));
   }
+  wanted[sheet] = sh.finish();
 
-  const bool has_sheets = !pics.empty();
-  const bool has_guide = g.guide_frames > 0 && in.guide != nullptr;
-  const bool has_sound = in.audio != nullptr && g.sound_cut > 0;
-  const bool need_piece[piece_count] = {true, has_sheets, has_guide, has_sound};
-  const bool miss_prompt = !cached[prompt];
-  const bool miss_sheet = has_sheets && !cached[sheet];
-  const bool miss_guide = has_guide && !cached[guide];
-  const bool miss_sound = has_sound && !cached[sound];
-  const bool any_miss = miss_prompt || miss_sheet || miss_guide || miss_sound;
+  const std::size_t guide_rgb_bytes =
+      (g.guide_frames > 0 && in.guide) ? std::size_t(g.guide_frames) * picture_bytes(in.guide_width, in.guide_height) : 0;
+  gd.update(identity_).update(g.guide_frames).update(g.guide_feed_width).update(g.guide_feed_height)
+    .update(g.guide_width).update(g.guide_height).update(in.guide_width).update(in.guide_height);
+  if (guide_rgb_bytes > 0) hash_bulk(gd, in.guide, guide_rgb_bytes);
+  wanted[guide] = gd.finish();
 
-  if (any_miss && encoders_.prepare)
-    encoders_.prepare(in, g, miss_prompt, miss_sheet, miss_guide, miss_sound);
+  const std::size_t audio_bytes =
+      (in.audio && g.sound_cut > 0) ? std::size_t(g.sound_cut) * std::max(0, in.audio_channels) * sizeof(float) : 0;
+  sd.update(identity_).update(g.audio_t).update(g.reference_t).update(g.reference_offset).update(g.sound_cut)
+    .update(in.audio_rate).update(in.audio_channels);
+  if (audio_bytes > 0) hash_bulk(sd, in.audio, audio_bytes);
+  wanted[sound] = sd.finish();
 
-  const bool run_overlap =
-      encoders_.prepare && miss_prompt && (miss_sheet || miss_guide || miss_sound) && should_overlap_encode();
+  const std::uint8_t has_soundtrack = (in.audio != nullptr && g.sound_cut > 0) ? 1 : 0;
+  Sha256 pr;
+  pr.update(identity_).update(std::string(in.prompt)).update(has_soundtrack).update(g.width).update(g.height).update(g.frames)
+    .update(wanted[sheet]).update(wanted[guide]);
+  wanted[prompt] = pr.finish();
+  return wanted;
+}
 
+std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
+    const h3_inputs& in, const Geometry& g, const std::array<bool, piece_count>& need_piece,
+    const std::array<bool, piece_count>& cached, const std::array<Digest, piece_count>& wanted,
+    bool is_bypass, bool run_overlap) {
   auto commit_piece = [&](int piece) {
     if (is_bypass) keys_[piece].reset();
     else keys_[piece] = wanted[piece];
@@ -221,45 +199,79 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
     commit_piece(piece);
   };
 
-  if (run_overlap) {
-    perf::state().overlap_encode = true;
-    if (!encoders_.prompt) throw std::runtime_error("cache: prompt encoder is not bound");
-    int dev = 0;
-    const bool has_dev = (cudaGetDevice(&dev) == cudaSuccess);
-    struct OverlapGuard {
-      OverlapGuard() { set_encode_overlap(true); }
-      ~OverlapGuard() { set_encode_overlap(false); }
-    } guard;
-
-    double prompt_dur_ms = 0.0;
-    auto prompt_fut = std::async(std::launch::async, [&] {
-      if (has_dev) cudaSetDevice(dev);
-      const auto t0 = Clock::now();
-      Prompt res = encoders_.prompt(in, g);
-      prompt_dur_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-      return res;
-    });
-
-    std::exception_ptr vae_err;
-    try {
-      for (int piece : {sheet, guide, sound}) if (!cached[piece]) encode_piece(piece);
-    } catch (...) {
-      vae_err = std::current_exception();
-    }
-
-    try {
-      encoded_.prompt = prompt_fut.get();
-      piece_ms[prompt] = prompt_dur_ms;
-      commit_piece(prompt);
-    } catch (...) {
-      if (vae_err) std::rethrow_exception(vae_err);
-      throw;
-    }
-    if (vae_err) std::rethrow_exception(vae_err);
-  } else {
+  if (!run_overlap) {
     for (int piece = 0; piece < piece_count; ++piece)
       if (!cached[piece]) encode_piece(piece);
+    return piece_ms;
   }
+
+  perf::state().overlap_encode = true;
+  if (!encoders_.prompt) throw std::runtime_error("cache: prompt encoder is not bound");
+  int dev = 0;
+  const bool has_dev = (cudaGetDevice(&dev) == cudaSuccess);
+  struct OverlapGuard {
+    OverlapGuard() { set_encode_overlap(true); }
+    ~OverlapGuard() { set_encode_overlap(false); }
+  } guard;
+
+  double prompt_dur_ms = 0.0;
+  auto prompt_fut = std::async(std::launch::async, [&] {
+    if (has_dev) cudaSetDevice(dev);
+    const auto t0 = Clock::now();
+    Prompt res = encoders_.prompt(in, g);
+    prompt_dur_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    return res;
+  });
+
+  std::exception_ptr vae_err;
+  try {
+    for (int piece : {sheet, guide, sound}) if (!cached[piece]) encode_piece(piece);
+  } catch (...) {
+    vae_err = std::current_exception();
+  }
+
+  try {
+    encoded_.prompt = prompt_fut.get();
+    piece_ms[prompt] = prompt_dur_ms;
+    commit_piece(prompt);
+  } catch (...) {
+    if (vae_err) std::rethrow_exception(vae_err);
+    throw;
+  }
+  if (vae_err) std::rethrow_exception(vae_err);
+  return piece_ms;
+}
+
+Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_bypass) {
+  const std::vector<h3_picture> pics = input_sheets(in);
+  if (!in.prompt) throw std::runtime_error("cache: the prompt is required");
+  if (g.guide_frames > 0 && !in.guide) throw std::runtime_error("cache: guide pixels are NULL with positive guide_frames");
+  if (pics.size() != g.sheets.size()) throw std::runtime_error("cache: sheet count does not match geometry");
+  for (std::size_t i = 0; i < pics.size(); ++i)
+    if (!pics[i].rgb || pics[i].width <= 0 || pics[i].height <= 0)
+      throw std::runtime_error("cache: every input sheet needs RGB pixels and positive size");
+
+  std::array<bool, piece_count> cached{};
+  std::array<Digest, piece_count> wanted{};
+  if (!is_bypass) {
+    wanted = compute_piece_digests(in, g, pics);
+    for (int p = 0; p < piece_count; ++p) cached[p] = keys_[p] && *keys_[p] == wanted[p];
+  }
+
+  const bool has_sheets = !pics.empty();
+  const bool has_guide = g.guide_frames > 0 && in.guide != nullptr;
+  const bool has_sound = in.audio != nullptr && g.sound_cut > 0;
+  const std::array<bool, piece_count> need_piece = {true, has_sheets, has_guide, has_sound};
+  const bool miss_prompt = !cached[prompt];
+  const bool miss_sheet = has_sheets && !cached[sheet];
+  const bool miss_guide = has_guide && !cached[guide];
+  const bool miss_sound = has_sound && !cached[sound];
+  if ((miss_prompt || miss_sheet || miss_guide || miss_sound) && encoders_.prepare)
+    encoders_.prepare(in, g, miss_prompt, miss_sheet, miss_guide, miss_sound);
+
+  const bool run_overlap =
+      encoders_.prepare && miss_prompt && (miss_sheet || miss_guide || miss_sound) && should_overlap_encode();
+  const auto piece_ms = load_or_encode_pieces(in, g, need_piece, cached, wanted, is_bypass, run_overlap);
 
   const std::array<const char*, piece_count> names = {"prompt", "sheet", "guide", "sound"};
   std::string line;

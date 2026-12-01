@@ -31,8 +31,8 @@ const DtypeInfo& info(Dtype dtype) {
   throw std::runtime_error(file.string() + ": " + what);
 }
 
-bool byte_size_checked(const std::vector<std::int64_t>& shape, std::size_t elem_size, std::size_t& out) {
-  std::size_t bytes = elem_size;
+bool byte_size_checked(const std::vector<std::int64_t>& shape, std::size_t elem_bytes, std::size_t& out) {
+  std::size_t bytes = elem_bytes;
   for (std::int64_t dim : shape) {
     if (dim < 0) return false;
     const auto u = static_cast<std::size_t>(dim);

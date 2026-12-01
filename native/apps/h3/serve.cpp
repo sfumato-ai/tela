@@ -289,11 +289,19 @@ void handle_client(Socket client_fd, ServerState& st) {
   }
 }
 
-}
+struct WorkerPool {
+  std::mutex mu;
+  std::condition_variable cv;
+  int active = 0;
 
-int run_serve(const ServeConfig& cfg) {
+  void wait_idle() {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&] { return active == 0; });
+  }
+};
+
+void install_serve_signals() {
 #ifdef _WIN32
-  WsaGuard wsa_guard;
   g_stop.store(false, std::memory_order_release);
   ::SetConsoleCtrlHandler(win_ctrl, TRUE);
 #else
@@ -305,6 +313,62 @@ int run_serve(const ServeConfig& cfg) {
   sigaction(SIGTERM, &sa, nullptr);
   g_stop = 0;
 #endif
+}
+
+Socket open_listen_socket(const std::string& host, int port, std::string& bind_host) {
+  const Socket listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (listen_fd == k_invalid_sock) throw std::runtime_error("serve: socket() failed: " + sock_err());
+  SocketGuard fd_guard{listen_fd};
+  int reuse = 1;
+  ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+
+  bind_host = (ascii_lower(host) == "localhost") ? std::string("127.0.0.1") : host;
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET, addr.sin_port = htons(static_cast<std::uint16_t>(port));
+  if (::inet_pton(AF_INET, bind_host.c_str(), &addr.sin_addr) != 1)
+    throw std::runtime_error("serve: invalid IPv4 listen address '" + host + "'");
+  if (::bind(listen_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0)
+    throw std::runtime_error("serve: bind(" + bind_host + ":" + std::to_string(port) + ") failed: " + sock_err());
+  if (::listen(listen_fd, 64) != 0) throw std::runtime_error("serve: listen() failed: " + sock_err());
+  fd_guard.fd = k_invalid_sock;
+  return listen_fd;
+}
+
+void handle_http_client(Socket client_fd, ServerState& st, WorkerPool& pool) {
+  bool busy = false;
+  {
+    std::lock_guard<std::mutex> lk(pool.mu);
+    if (pool.active >= k_max_workers) busy = true;
+    else ++pool.active;
+  }
+  if (busy) {
+    set_sock_timeout(client_fd, SO_SNDTIMEO, 2);
+    send_json(client_fd, 503, "Service Unavailable", {{"ok", false}, {"error", "server busy"}});
+    close_sock(client_fd);
+    return;
+  }
+  try {
+    std::thread([client_fd, &st, &pool] {
+      try { handle_client(client_fd, st); } catch (...) {}
+      std::lock_guard<std::mutex> lk(pool.mu);
+      --pool.active;
+      pool.cv.notify_all();
+    }).detach();
+  } catch (...) {
+    close_sock(client_fd);
+    std::lock_guard<std::mutex> lk(pool.mu);
+    --pool.active;
+    pool.cv.notify_all();
+  }
+}
+
+}
+
+int run_serve(const ServeConfig& cfg) {
+#ifdef _WIN32
+  WsaGuard wsa_guard;
+#endif
+  install_serve_signals();
 
   const auto start = Clock::now();
   ServerState st;
@@ -327,29 +391,15 @@ int run_serve(const ServeConfig& cfg) {
   cudaDeviceProp props{};
   st.gpu_name = (cudaGetDeviceProperties(&props, cfg.device) == cudaSuccess) ? parse::clean_gpu_name(props.name) : "CUDA GPU";
 
-  const Socket listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (listen_fd == k_invalid_sock) throw std::runtime_error("serve: socket() failed: " + sock_err());
+  std::string bind_host;
+  const Socket listen_fd = open_listen_socket(cfg.host, cfg.port, bind_host);
   SocketGuard fd_guard{listen_fd};
-  int reuse = 1;
-  ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-
-  const std::string bind_host = (ascii_lower(cfg.host) == "localhost") ? std::string("127.0.0.1") : cfg.host;
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET, addr.sin_port = htons(static_cast<std::uint16_t>(cfg.port));
-  if (::inet_pton(AF_INET, bind_host.c_str(), &addr.sin_addr) != 1)
-    throw std::runtime_error("serve: invalid IPv4 listen address '" + cfg.host + "'");
-  if (::bind(listen_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0)
-    throw std::runtime_error("serve: bind(" + bind_host + ":" + std::to_string(cfg.port) + ") failed: " + sock_err());
-  if (::listen(listen_fd, 64) != 0) throw std::runtime_error("serve: listen() failed: " + sock_err());
 
   std::fprintf(stderr, "tela serve: listening on %s:%d gpu=%s ready_s=%.2f\n", bind_host.c_str(), cfg.port,
                st.gpu_name.c_str(), since_ms(start) / 1000.0);
   std::fflush(stderr);
 
-  std::mutex workers_mu;
-  std::condition_variable workers_cv;
-  int active_workers = 0;
-
+  WorkerPool pool;
   while (!stop_requested()) {
     fd_set rfds;
     FD_ZERO(&rfds);
@@ -364,34 +414,10 @@ int run_serve(const ServeConfig& cfg) {
       if (!sock_eintr() && !stop_requested()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
       continue;
     }
-    bool busy = false;
-    {
-      std::lock_guard<std::mutex> lk(workers_mu);
-      if (active_workers >= k_max_workers) busy = true;
-      else ++active_workers;
-    }
-    if (busy) {
-      set_sock_timeout(client_fd, SO_SNDTIMEO, 2);
-      send_json(client_fd, 503, "Service Unavailable", {{"ok", false}, {"error", "server busy"}});
-      close_sock(client_fd);
-      continue;
-    }
-    try {
-      std::thread([client_fd, &st, &workers_mu, &workers_cv, &active_workers] {
-        try { handle_client(client_fd, st); } catch (...) {}
-        std::lock_guard<std::mutex> lk(workers_mu);
-        --active_workers;
-        workers_cv.notify_all();
-      }).detach();
-    } catch (...) {
-      close_sock(client_fd);
-      std::lock_guard<std::mutex> lk(workers_mu);
-      --active_workers;
-      workers_cv.notify_all();
-    }
+    handle_http_client(client_fd, st, pool);
   }
 
-  { std::unique_lock<std::mutex> lk(workers_mu); workers_cv.wait(lk, [&] { return active_workers == 0; }); }
+  pool.wait_idle();
   std::fprintf(stderr, "tela serve: shutdown complete (renders=%llu)\n",
                static_cast<unsigned long long>(st.renders.load(std::memory_order_relaxed)));
   std::fflush(stderr);

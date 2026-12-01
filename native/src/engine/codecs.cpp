@@ -133,7 +133,7 @@ struct Codecs::Impl {
   explicit Impl(const CodecPaths& p)
       : paths(p),
         tokenizer_dir(find_tokenizer(p)),
-        vram_budget(p.vram_budget.value_or(parse::default_vram_budget())),
+        vram_budget(p.vram_budget.value_or(parse::default_vram_budget_bytes())),
         is_preload_codecs(p.is_preload_codecs.value_or(parse::default_preload_codecs())) {
     if (can_keep_resident()) preload_all();
   }

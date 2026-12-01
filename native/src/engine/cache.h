@@ -36,6 +36,13 @@ class Cache {
  private:
   enum Piece { prompt, sheet, guide, sound, piece_count };
   using Digest = std::array<std::uint8_t, 32>;
+  std::array<Digest, piece_count> compute_piece_digests(const h3_inputs& in, const Geometry& g,
+                                                        const std::vector<h3_picture>& pics) const;
+  std::array<double, piece_count> load_or_encode_pieces(const h3_inputs& in, const Geometry& g,
+                                                        const std::array<bool, piece_count>& need_piece,
+                                                        const std::array<bool, piece_count>& cached,
+                                                        const std::array<Digest, piece_count>& wanted,
+                                                        bool is_bypass, bool run_overlap);
   std::string identity_;
   Encoders encoders_;
   Encoded encoded_;

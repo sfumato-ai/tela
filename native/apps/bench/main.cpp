@@ -1,3 +1,4 @@
+#include "core/arena.h"
 #include "core/check.h"
 #include "gpu/profile.h"
 #include "h3/engine.h"
@@ -160,13 +161,13 @@ Stats stats_of(const Trace& trace) {
 }
 
 void run_load(double seconds) {
-  void* buffer = nullptr;
-  CUDA_CHECK(cudaMalloc(&buffer, size_t{1} << 30));
+  constexpr std::size_t k_load_bytes = std::size_t{1} << 30;
+  h3::Arena buffer;
+  buffer.resize(k_load_bytes);
   for (auto end = Clock::now() + std::chrono::duration<double>(seconds); Clock::now() < end;) {
-    for (int i = 0; i < 64; ++i) CUDA_CHECK(cudaMemsetAsync(buffer, i, size_t{1} << 30));
-    CUDA_CHECK(cudaDeviceSynchronize());
+    for (int i = 0; i < 64; ++i) CUDA_CHECK(cudaMemsetAsync(buffer.at(0), i, k_load_bytes));
+    CUDA_CHECK(cudaDeviceSynchronize());  // perf-lint-ok: benchmark timing barrier
   }
-  CUDA_CHECK(cudaFree(buffer));
 }
 
 void print_load(const Sampler& sampler, const Trace& trace) {
