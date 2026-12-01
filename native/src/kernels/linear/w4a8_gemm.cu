@@ -1,6 +1,5 @@
 #include "kernels/linear/int4_common.cuh"
 
-#include <atomic>
 #include <stdexcept>
 #include <string>
 
@@ -215,8 +214,7 @@ __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(GemmArgs a) {
 
 template <EpilogueKind Epilogue, int GroupSize, bool HasBias>
 void dispatch_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
-  static std::atomic<std::uint64_t> smem_mask{0};
-  const int dev = configure_smem(gemm_kernel<Epilogue, GroupSize, HasBias>, kSmemBytes, smem_mask);
+  const int dev = configure_smem<gemm_kernel<Epilogue, GroupSize, HasBias>>(kSmemBytes);
   const int m_tiles = (x.rows + kBM - 1) / kBM;
   const int n_tiles =
       (Epilogue == EpilogueKind::DualSwiGLU) ? (((w.rows / 2) + 127) / 128) : ((w.rows + kBN - 1) / kBN);

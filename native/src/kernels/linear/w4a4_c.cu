@@ -51,7 +51,7 @@ void check_aligned(const char* fn, std::initializer_list<std::pair<const char*, 
   }
 }
 
-// contiguous Bump buffer; shares exact Walsh-Hadamard + CVT-free IEEE-754 s4 packing with int4_quant.cu (0 spills).
+// Separate-buffer fallback when caller outputs do not form a contiguous Bump layout; matches int4_quant.cu s4 packing (0 spills).
 template <int GroupSize>
 __global__ void __launch_bounds__(256)
     quantize_separate_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,
@@ -115,7 +115,7 @@ size_t scratch_bytes_impl(int m, int k, int rank, int group_size) {
 }
 
 template <bool IsW4A8>
-int linear_impl(const void* x_bf16, const void* smooth_bf16, const void* lora_down_bf16,
+int run_quant_linear(const void* x_bf16, const void* smooth_bf16, const void* lora_down_bf16,
                 const void* w_u8, const void* w_scale_f16, const void* lora_up_bf16,
                 const void* bias_bf16, void* out_bf16, void* scratch, size_t scratch_bytes,
                 int m, int n, int k, int rank, int group_size, void* cuda_stream) {
@@ -287,16 +287,16 @@ int tela_w4a4_linear(const void* x_bf16, const void* smooth_bf16, const void* lo
                      const void* w_u8, const void* w_scale_f16, const void* lora_up_bf16,
                      const void* bias_bf16, void* out_bf16, void* scratch, size_t scratch_bytes,
                      int m, int n, int k, int rank, int group_size, void* cuda_stream) {
-  return linear_impl<false>(x_bf16, smooth_bf16, lora_down_bf16, w_u8, w_scale_f16, lora_up_bf16, bias_bf16, out_bf16,
-                            scratch, scratch_bytes, m, n, k, rank, group_size, cuda_stream);
+  return run_quant_linear<false>(x_bf16, smooth_bf16, lora_down_bf16, w_u8, w_scale_f16, lora_up_bf16, bias_bf16,
+                                 out_bf16, scratch, scratch_bytes, m, n, k, rank, group_size, cuda_stream);
 }
 
 int tela_w4a8_linear(const void* x_bf16, const void* smooth_bf16, const void* lora_down_bf16,
                      const void* w_u8, const void* w_scale_f16, const void* lora_up_bf16,
                      const void* bias_bf16, void* out_bf16, void* scratch, size_t scratch_bytes,
                      int m, int n, int k, int rank, int group_size, void* cuda_stream) {
-  return linear_impl<true>(x_bf16, smooth_bf16, lora_down_bf16, w_u8, w_scale_f16, lora_up_bf16, bias_bf16, out_bf16,
-                           scratch, scratch_bytes, m, n, k, rank, group_size, cuda_stream);
+  return run_quant_linear<true>(x_bf16, smooth_bf16, lora_down_bf16, w_u8, w_scale_f16, lora_up_bf16, bias_bf16,
+                                out_bf16, scratch, scratch_bytes, m, n, k, rank, group_size, cuda_stream);
 }
 
 }

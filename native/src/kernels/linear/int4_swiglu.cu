@@ -1,6 +1,5 @@
 #include "kernels/linear/int4_common.cuh"
 
-#include <atomic>
 #include <stdexcept>
 
 namespace h3::linear::int4 {
@@ -31,7 +30,7 @@ struct SwiGLUQuantArgs {
   bool n_serpentine;
 };
 
-// 0 spills. Sub-tile 0 writes SwiGLU into sX0; sub-tile 1 writes sX1 at offset 0, then quantizes + runs fc2.lora_down.
+// 50,176 B SMEM (0 spills): sub-tile 0 writes SwiGLU into sX0; sub-tile 1 reuses offset 0 for sX1 before quantize + fc2.lora_down.
 constexpr std::size_t kSwiGLUQuantSmem = 2 * sizeof(StageBuf128) + kBM * 64 * sizeof(__nv_bfloat16);
 static_assert(kSwiGLUQuantSmem == 50176);
 
@@ -733,8 +732,7 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
     };
     if (ok_128) {
       CUDA_CHECK(cudaMemsetAsync(lora_t_f32, 0, std::size_t(rows) * fc2.rank * sizeof(float), stream));
-      static std::atomic<std::uint64_t> smem_configured_mask{0};
-      const int dev = configure_smem(gemm_swiglu_quant128_kernel, kSwiGLUQuantSmem, smem_configured_mask);
+      const int dev = configure_smem<gemm_swiglu_quant128_kernel>(kSwiGLUQuantSmem);
       args.n_serpentine = use_n_serpentine_swizzle(dev);
       gemm_swiglu_quant128_kernel<<<grid, kThreads, kSwiGLUQuantSmem, stream>>>(args);
       CUDA_CHECK(cudaGetLastError());
@@ -742,8 +740,7 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
       cast_f32_to_bf16_kernel<<<((total + 1) / 2 + 255) / 256, 256, 0, stream>>>(lora_t_f32, lora_t, total);
       CUDA_CHECK(cudaGetLastError());
     } else {
-      static std::atomic<std::uint64_t> smem_configured_mask_256{0};
-      const int dev = configure_smem(gemm_swiglu_quant256_r32_kernel, kSwiGLUQuant256Smem, smem_configured_mask_256);
+      const int dev = configure_smem<gemm_swiglu_quant256_r32_kernel>(kSwiGLUQuant256Smem);
       args.n_serpentine = use_n_serpentine_swizzle(dev);
       gemm_swiglu_quant256_r32_kernel<<<grid, kThreadsSQ256, kSwiGLUQuant256Smem, stream>>>(args);
       CUDA_CHECK(cudaGetLastError());

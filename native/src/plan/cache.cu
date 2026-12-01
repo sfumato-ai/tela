@@ -5,6 +5,7 @@
 #include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/perf.h"
 
 #include <algorithm>
 #include <cmath>
@@ -23,7 +24,7 @@ std::size_t raw_kv_bytes(int reusable_rows, int heads) {
   return 2 * std::size_t(reusable_rows) * std::size_t(heads) * model::head_dim * sizeof(__nv_bfloat16);
 }
 
-std::size_t host_pin_budget(std::size_t current_owned) {
+std::size_t host_pin_budget_bytes(std::size_t current_owned) {
   const std::size_t avail = os::host_mem_available_bytes();
   return avail > 0 ? std::size_t(double(avail + current_owned) * k_max_host_pin_fraction)
                    : std::numeric_limits<std::size_t>::max();
@@ -141,7 +142,7 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, void* ring_de
   h_bytes_ = std::size_t(reusable_rows) * model::hidden * sizeof(__nv_bfloat16);
   const std::size_t b_bytes = boundary_bytes(reusable_rows);
   std::size_t need = std::size_t(blocks) * slot_bytes_ + b_bytes;
-  const std::size_t cap = host_pin_budget(pinned_ ? pinned_->size() : 0);
+  const std::size_t cap = host_pin_budget_bytes(pinned_ ? pinned_->size() : 0);
   bool capped = false;
   if (need > cap) {
     const int fit = (cap > b_bytes && slot_bytes_ > 0) ? std::min(blocks, int((cap - b_bytes) / slot_bytes_)) : 0;
@@ -159,7 +160,7 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, void* ring_de
   }
   if (!pinned_ || (capped ? pinned_->size() != need : pinned_->size() < need)) {
     CUDA_CHECK(cudaStreamSynchronize(copy_));  // perf-lint-ok: setup resize
-    pinned_ = std::make_unique<Pinned>(need);  // perf-lint-ok: bounded by host_pin_budget
+    pinned_ = std::make_unique<Pinned>(need);  // perf-lint-ok: bounded by host_pin_budget_bytes
   }
   blocks_ = blocks;
   slot_ = static_cast<std::byte*>(ring_device);
@@ -236,38 +237,35 @@ ReblockCache::ReblockCache() {
 
 ReblockCache::~ReblockCache() {
   if (copy_) cudaStreamSynchronize(copy_);  // perf-lint-ok: teardown
-  if (dev_stage_) cudaFree(dev_stage_);
   destroy_events({ready_, done_, d2h_done_});
   if (copy_) cudaStreamDestroy(copy_);
 }
 
 void ReblockCache::prepare(int blocks, int sparse, int heads, bool use_stage) {
-  auto free_stage = [&] {
-    if (!dev_stage_) return;
-    cudaFree(dev_stage_);
-    dev_stage_ = nullptr, dev_stage_bytes_ = 0;
-  };
   CUDA_CHECK(cudaStreamSynchronize(copy_));  // perf-lint-ok: setup resize
   perm_bytes_ = std::size_t(heads) * sparse * sizeof(std::int32_t);
   slot_stride_ = round_up(perm_bytes_, 256);
   const std::size_t need = std::size_t(blocks) * slot_stride_;
-  const std::size_t cap = host_pin_budget(pinned_ ? pinned_->size() : 0);
+  const std::size_t cap = host_pin_budget_bytes(pinned_ ? pinned_->size() : 0);
   if (need > cap) {
     log("reblock_cache", std::format("disabled need_gib={:.2f} cap_gib={:.2f}",
                                      double(need) / (1024.0 * 1024.0 * 1024.0), double(cap) / (1024.0 * 1024.0 * 1024.0)));
     pinned_.reset();
-    free_stage();
+    dev_stage_.release();
     blocks_ = sparse_ = heads_ = 0, cached_step_.clear(), prefetched_block_ = -1, d2h_pending_ = false;
     return;
   }
   if (need > 0 && (!pinned_ || pinned_->size() < need))
-    pinned_ = std::make_unique<Pinned>(need);  // perf-lint-ok: bounded by host_pin_budget
+    pinned_ = std::make_unique<Pinned>(need);  // perf-lint-ok: bounded by host_pin_budget_bytes
   if (!use_stage) {
-    free_stage();
-  } else if (perm_bytes_ > dev_stage_bytes_) {
-    free_stage();
-    if (cudaMalloc(&dev_stage_, perm_bytes_) == cudaSuccess) dev_stage_bytes_ = perm_bytes_;  // perf-lint-ok: one-time 5.8 MiB stage
-    else cudaGetLastError();
+    dev_stage_.release();
+  } else if (perm_bytes_ > dev_stage_.capacity()) {
+    if (dev_stage_.try_resize(perm_bytes_)) {
+      logged_stage_oom_ = false;
+    } else if (!logged_stage_oom_) {
+      logged_stage_oom_ = true;
+      perf::state().note("reblock_stage_fallback", "vram_oom; direct_h2d");
+    }
   }
   blocks_ = blocks, sparse_ = sparse, heads_ = heads;
   cached_step_.assign(blocks, -1);
@@ -287,7 +285,7 @@ bool ReblockCache::can_reuse(int block, int step, int sparse, int heads) const {
 }
 
 void ReblockCache::issue_prefetch_unlocked(int block) {
-  CUDA_CHECK(cudaMemcpyAsync(dev_stage_, slot(block), perm_bytes_, cudaMemcpyHostToDevice, copy_));
+  CUDA_CHECK(cudaMemcpyAsync(dev_stage_.at(0), slot(block), perm_bytes_, cudaMemcpyHostToDevice, copy_));
   CUDA_CHECK(cudaEventRecord(done_, copy_));
   prefetched_block_ = block;
 }
@@ -300,18 +298,19 @@ void ReblockCache::store_async(int block, int step, const std::int32_t* dev_perm
   cached_step_[block] = step, prefetched_block_ = -1;
   CUDA_CHECK(cudaEventRecord(d2h_done_, copy_));
   d2h_pending_ = true;
-  if (dev_stage_ && block == blocks_ - 1 && blocks_ > 0 && cached_step_[0] == step) issue_prefetch_unlocked(0);
+  if (dev_stage_.capacity() > 0 && block == blocks_ - 1 && blocks_ > 0 && cached_step_[0] == step)
+    issue_prefetch_unlocked(0);
 }
 
 void ReblockCache::load_async(int block, int step, std::int32_t* dev_perm, cudaStream_t compute) {
-  if (dev_stage_ && prefetched_block_ == block) {
+  if (dev_stage_.capacity() > 0 && prefetched_block_ == block) {
     CUDA_CHECK(cudaStreamWaitEvent(compute, done_));
-    CUDA_CHECK(cudaMemcpyAsync(dev_perm, dev_stage_, perm_bytes_, cudaMemcpyDeviceToDevice, compute));
+    CUDA_CHECK(cudaMemcpyAsync(dev_perm, dev_stage_.at(0), perm_bytes_, cudaMemcpyDeviceToDevice, compute));
     prefetched_block_ = -1;
   } else {
     CUDA_CHECK(cudaMemcpyAsync(dev_perm, slot(block), perm_bytes_, cudaMemcpyHostToDevice, compute));
   }
-  if (dev_stage_ && step >= 0 && block + 1 < blocks_ && can_reuse(block + 1, step, sparse_, heads_)) {
+  if (dev_stage_.capacity() > 0 && step >= 0 && block + 1 < blocks_ && can_reuse(block + 1, step, sparse_, heads_)) {
     CUDA_CHECK(cudaEventRecord(ready_, compute));
     CUDA_CHECK(cudaStreamWaitEvent(copy_, ready_));
     issue_prefetch_unlocked(block + 1);

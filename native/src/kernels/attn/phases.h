@@ -49,13 +49,6 @@ struct DenseOperands {
   float* q_scale = nullptr;
 };
 
-__host__ __device__ constexpr int key_of(int slot) {
-  return 16 * (slot >> 4) + 4 * ((slot & 7) >> 1) + 2 * ((slot >> 3) & 1) + (slot & 1);
-}
-__host__ __device__ constexpr int slot_of(int key) {
-  return 16 * (key >> 4) + 8 * ((key >> 1) & 1) + 4 * ((key >> 3) & 1) + 2 * ((key >> 2) & 1) + (key & 1);
-}
-
 struct Shape {
   int warps = 4, stages = 2;
 };

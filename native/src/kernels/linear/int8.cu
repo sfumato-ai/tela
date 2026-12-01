@@ -1,5 +1,7 @@
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/attn/common/ptx.cuh"
+#include "kernels/linear/blas.h"
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/linear.h"
 
@@ -10,7 +12,6 @@
 #include <cutlass/gemm/threadblock/threadblock_swizzle.h>
 #include <cutlass/epilogue/threadblock/fusion/visitors.hpp>
 
-#include <atomic>
 #include <stdexcept>
 #include <string>
 
@@ -454,22 +455,6 @@ struct GemmGate : GemmBase {
   using Adapter = AdapterFor<Epilogue, 8>;
 };
 
-// Cached per-device L2 cache size in bytes so runtime swizzle dispatch follows hardware facts without #ifs.
-std::size_t device_l2_bytes() {
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  static std::atomic<std::size_t> cache[32]{};
-  if (dev >= 0 && dev < 32) {
-    const std::size_t hit = cache[dev].load(std::memory_order_relaxed);
-    if (hit != 0) return hit;
-  }
-  int l2 = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev));
-  const std::size_t bytes = l2 > 0 ? std::size_t(l2) : 0;
-  if (dev >= 0 && dev < 32) cache[dev].store(bytes, std::memory_order_relaxed);
-  return bytes;
-}
-
 struct DualSwiGLU {
   using Tile = cutlass::gemm::GemmShape<128, 256, 64>;
   using WarpTile = cutlass::gemm::GemmShape<64, 64, 64>;
@@ -667,8 +652,7 @@ void launch_multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (x.rows == 0) return;
-  // Smaller-L2 GPUs (< 32 MiB, e.g. 3090 6 MiB) prefer Swizzle<4> on tall/large-M projections to avoid L2 thrash,
-  // while large-L2 GPUs (>= 32 MiB, e.g. 4090 72 MiB) saturate L2 reuse with Swizzle<8>. Numerically bit-identical.
+  // GPUs with < 32 MiB L2 use Swizzle<4> for tall M >= 8192 to avoid L2 thrash; bit-identical to Swizzle<8>.
   if (device_l2_bytes() < (32ull << 20) && x.rows >= 8192) launch_multiply<4>(x, w, y, stream);
   else launch_multiply<8>(x, w, y, stream);
 }
@@ -704,13 +688,7 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
   if (x.rows == 0) return;
   const int m = x.rows, h = w.rows / 2, k = w.cols;
   constexpr std::size_t smem_bytes = sizeof(DualSwiGLU::SharedStorage);
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  static std::atomic<std::uint64_t> configured_mask{0};
-  if (dev < 0 || dev >= 64 || ((configured_mask.load(std::memory_order_relaxed) >> dev) & 1ull) == 0) {
-    CUDA_CHECK(cudaFuncSetAttribute(dual_swiglu_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_bytes)));
-    if (dev >= 0 && dev < 64) configured_mask.fetch_or(1ull << dev, std::memory_order_relaxed);
-  }
+  h3::attn::ptx::configure_smem<dual_swiglu_kernel>(int(smem_bytes));
   DualSwiGLU::Swizzle swizzle;
   const cutlass::gemm::GemmCoord grid_shape = swizzle.get_tiled_shape({m, h, k}, {128, 128, 64}, 1);
   const dim3 grid = swizzle.get_grid_shape(grid_shape);

@@ -435,8 +435,7 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_kernel(const Exac
   store_epilogue<use_fp8>(pm, int(blockIdx.y), q_row0, lane, l_r, o_acc);
 }
 
-// 2 CTAs/SM = 8 warps/SM (255 regs/thread, 0 spills on sm_86/sm_89) with 2-level K_ACC=4 FP16->FP32
-
+// 4-warp CTA x 2 CTAs/SM = 8 warps/SM (255 regs/thread, 0 spills on sm_86/sm_89) with 4-tile FP16->FP32 accum flush.
 template <bool use_fp8, int min_blocks>
 __global__ void __launch_bounds__(threads, min_blocks) exact_sparse_kernel(const ExactParams pm) {
   const int tid = threadIdx.x, lane = tid & 31;

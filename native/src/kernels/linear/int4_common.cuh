@@ -2,13 +2,13 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/attn/common/ptx.cuh"
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/linear.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -39,15 +39,11 @@ struct Bump {
   }
 };
 
-template <class Kernel>
-inline int configure_smem(Kernel kernel, std::size_t bytes, std::atomic<std::uint64_t>& configured_mask) {
+template <auto Kernel>
+inline int configure_smem(std::size_t bytes) {
+  h3::attn::ptx::configure_smem<Kernel>(int(bytes));
   int dev = 0;
   CUDA_CHECK(cudaGetDevice(&dev));
-  const std::uint64_t bit = (dev >= 0 && dev < 64) ? (1ull << dev) : 0ull;
-  if (bit == 0 || (configured_mask.load(std::memory_order_relaxed) & bit) == 0) {
-    CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(bytes)));
-    if (bit != 0) configured_mask.fetch_or(bit, std::memory_order_relaxed);
-  }
   return dev;
 }
 
@@ -267,24 +263,23 @@ __device__ __forceinline__ int swz_bf16_128(int row, int col_bf16) {
   return row * 128 + ((c ^ (row & 7)) << 3);
 }
 
-__device__ __forceinline__ void map_cta_swizzle(int linear_cta, int m_tiles, int n_tiles, bool n_serpentine,
+__device__ __forceinline__ void map_cta_swizzle(int cta_tile_id, int m_tiles, int n_tiles, bool n_serpentine,
                                                        int& tile_m, int& tile_n) {
   if (n_serpentine) {
-
     const int group_ctas = kSwizzleGroup * m_tiles;
-    const int group_id = linear_cta / group_ctas;
+    const int group_id = cta_tile_id / group_ctas;
     const int first_n = group_id * kSwizzleGroup;
     const int gn = min(kSwizzleGroup, n_tiles - first_n);
-    const int in_group = linear_cta - group_id * group_ctas;
+    const int in_group = cta_tile_id - group_id * group_ctas;
     tile_n = first_n + (in_group % gn);
     tile_m = in_group / gn;
     if (group_id & 1) tile_m = m_tiles - 1 - tile_m;
   } else {
     const int group_ctas = kSwizzleGroup * n_tiles;
-    const int group_id = linear_cta / group_ctas;
+    const int group_id = cta_tile_id / group_ctas;
     const int first_m = group_id * kSwizzleGroup;
     const int gm = min(kSwizzleGroup, m_tiles - first_m);
-    const int in_group = linear_cta - group_id * group_ctas;
+    const int in_group = cta_tile_id - group_id * group_ctas;
     tile_m = first_m + (in_group % gm);
     tile_n = in_group / gm;
   }
@@ -382,13 +377,13 @@ __device__ __forceinline__ void unpack_store_16(std::uint32_t w0, std::uint32_t 
   *reinterpret_cast<uint4*>(dst) = u;
 }
 
-__device__ __forceinline__ void map_cta(int linear_cta, int m_tiles, int n_tiles, bool small_l2, int& tm, int& tn) {
+__device__ __forceinline__ void map_cta(int cta_tile_id, int m_tiles, int n_tiles, bool small_l2, int& tm, int& tn) {
   const int grp_n = small_l2 ? 4 : 8;
   const int group_ctas = grp_n * m_tiles;
-  const int gid = linear_cta / group_ctas;
+  const int gid = cta_tile_id / group_ctas;
   const int first_n = gid * grp_n;
   const int gn = min(grp_n, n_tiles - first_n);
-  const int in = linear_cta - gid * group_ctas;
+  const int in = cta_tile_id - gid * group_ctas;
   tn = first_n + (in % gn);
   tm = in / gn;
   if (gid & 1) tm = m_tiles - 1 - tm;

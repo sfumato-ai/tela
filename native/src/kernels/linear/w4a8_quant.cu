@@ -53,8 +53,7 @@ __device__ __forceinline__ uint2 quantize_group_s8_pack(const float (&v)[8], __h
   return make_uint2(lo, hi);
 }
 
-// Matches int4::fused_q256_lora_down_r32_kernel (24.6 KB SMEM, 4 CTAs/SM, 0 spills on sm_86/sm_89), storing 8B/lane
-
+// Matches int4::fused_q256_lora_down_r32_kernel (24.6 KB SMEM, 4 CTAs/SM, 0 spills on sm_86/sm_89), emitting 8 B/lane s8 codes.
 template <bool HasNorm, bool HasResidual>
 __global__ void __launch_bounds__(256, 4)
     fused_q256_w4a8_lora_down_r32_kernel(__nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,

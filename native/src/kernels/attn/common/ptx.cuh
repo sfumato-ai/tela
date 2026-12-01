@@ -1,4 +1,3 @@
-// Shared low-level PTX, MMA, packing, swizzle, and SMEM attribute primitives for attention and decoder kernels.
 #pragma once
 
 #include "core/check.h"

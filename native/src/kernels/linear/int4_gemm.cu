@@ -1,9 +1,6 @@
-// Native PTX s4xs4 m16n8k64 W4A4 GEMM with fused BF16 SVD branch, Plain/Bias/Gate/DualSwiGLU epilogues,
-// runtime L2 swizzle selection, cuBLASLt lora_down fallback, and multiply / multiply_gate dispatch.
 #include "kernels/linear/blas.h"
 #include "kernels/linear/int4_common.cuh"
 
-#include <atomic>
 #include <stdexcept>
 #include <string>
 
@@ -416,8 +413,6 @@ __global__ void __launch_bounds__(kThreads, 2)
   }
 }
 
-// (<= 101,376 B on sm_86/sm_89). Accumulates 4x mma.m16n8k64 per group-256 scale (keeping
-// live registers <= 255 with 0 spills on both sm_86 and sm_89) while cutting L2 traffic by 25% and halving barriers.
 __device__ __forceinline__ __half2 i32x2_to_h2(std::int32_t a, std::int32_t b) {
   return __halves2half2(__int2half_rn(a), __int2half_rn(b));
 }
@@ -456,7 +451,7 @@ union SmemUnion256 {
 constexpr std::size_t kSmemBytes256 = sizeof(SmemUnion256);
 static_assert(kSmemBytes256 == 99840 && kSmemBytes256 <= 101376);
 
-// in <= 255 regs with 0 spills on both sm_86 and sm_89 (lifting 4090 QKV to ~1,000 TOPS / 69% IMMA).
+// Group-256 256x128x256 tile: 99,840 B SMEM (<= 101,376 B), 4x mma.m16n8k64/group, <= 255 regs (0 spills on sm_86/sm_89).
 struct Gemm256Args {
   const std::uint8_t* q_x;
   const __half* s_x;
@@ -539,7 +534,7 @@ __global__ void __launch_bounds__(256, 1)
     cp_async_commit();
   };
 
-  // across all 4 ni2 tiles and full fb[4][4] (16 regs) across all 4 mi tiles with 0 spills on sm_86 and sm_89.
+  // Packed half2 accumulators (64 regs vs 128 f32) keep fa[4][4][4] + fb[4][4] live with 0 spills on sm_86/sm_89.
   __half2 acc_h2[4][8][2];
   const __half2 h2_zero = __floats2half2_rn(0.f, 0.f);
 #pragma unroll
@@ -802,8 +797,7 @@ __global__ void __launch_bounds__(256, 1)
 
 template <EpilogueKind Epilogue, bool HasBias>
 void dispatch_gemm_256(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
-  static std::atomic<std::uint64_t> smem_configured_mask{0};
-  const int dev = configure_smem(gemm_int4_g256_kernel<Epilogue, HasBias>, kSmemBytes256, smem_configured_mask);
+  const int dev = configure_smem<gemm_int4_g256_kernel<Epilogue, HasBias>>(kSmemBytes256);
   const int m_tiles = (x.rows + kBM256 - 1) / kBM256;
   const int n_tiles = (Epilogue == EpilogueKind::DualSwiGLU) ? (((w.rows / 2) + 63) / 64) : ((w.rows + kBN256 - 1) / kBN256);
   const int grid = m_tiles * n_tiles;
@@ -817,8 +811,7 @@ void dispatch_gemm_256(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate g
 
 template <EpilogueKind Epilogue, int GroupSize, bool HasBias>
 void dispatch_gemm_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
-  static std::atomic<std::uint64_t> smem_configured_mask{0};
-  const int dev = configure_smem(gemm_int4_kernel<Epilogue, GroupSize, HasBias>, kSmemBytes, smem_configured_mask);
+  const int dev = configure_smem<gemm_int4_kernel<Epilogue, GroupSize, HasBias>>(kSmemBytes);
   const int m_tiles = (x.rows + kBM - 1) / kBM;
   const int n_tiles = (Epilogue == EpilogueKind::DualSwiGLU) ? (((w.rows / 2) + 63) / 64) : ((w.rows + kBN - 1) / kBN);
   const int grid = m_tiles * n_tiles;
@@ -847,17 +840,7 @@ void dispatch_gemm_group(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate
 namespace detail {
 
 bool use_n_serpentine_swizzle(int dev) {
-  static std::atomic<std::uint64_t> queried_mask{0};
-  static std::atomic<std::uint64_t> small_l2_mask{0};
-  if (dev < 0 || dev >= 64) return false;
-  const std::uint64_t bit = 1ull << dev;
-  if ((queried_mask.load(std::memory_order_acquire) & bit) == 0) {
-    int l2 = 0;
-    CUDA_CHECK(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev));
-    if (l2 < (32 << 20)) small_l2_mask.fetch_or(bit, std::memory_order_relaxed);
-    queried_mask.fetch_or(bit, std::memory_order_release);
-  }
-  return (small_l2_mask.load(std::memory_order_acquire) & bit) != 0;
+  return dev >= 0 && dev < 64 && device_l2_bytes(dev) < (32ull << 20);
 }
 
 void run_lora_down(const __nv_bfloat16* x_bf16, const Weight& w, int rows, __nv_bfloat16* lora_t, cudaStream_t stream) {

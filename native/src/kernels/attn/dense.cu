@@ -151,7 +151,7 @@ struct Params {
   bool reverse_kv;
 };
 
-// of 64 registers, overlapping IADD3+FFMA with IMMA and enabling 12-warp (168 reg/thread) CTAs with zero spills.
+// Fused QK IMMA + smem key scale per n-tile keeps 4 s32 accs live instead of 64 regs, enabling 12-warp (168 reg/thread) 0-spill CTAs.
 __device__ __forceinline__ void scores_and_scale(uint32_t kt, const float2* ks, const uint32_t (&qa)[4][4], int lane,
                                                  float (&t)[8][4]) {
   const int c = 2 * (lane & 3);
@@ -187,7 +187,7 @@ __device__ __forceinline__ void exponentiate(float (&t)[8][4], const float (&qs)
     }
 }
 
-// directly with the 16 QK IMMAs and eliminates the 32-register float t[8][4] score tile so 12-warp CTAs compile with 0 spills.
+// Fused QK IMMA + ex2 + pack_f16 overlaps 32 MUFU.EX2 with 16 IMMAs and drops the 32-reg score tile so 12-warp CTAs compile at 0 spills.
 __device__ __forceinline__ void scores_ex2_pack_f16(uint32_t kt, const float2* ks, const uint32_t (&qa)[4][4],
                                                     const float (&qs)[2], const float (&m)[2], int lane,
                                                     uint32_t (&a)[4][4], float (&sum)[2]) {
@@ -407,14 +407,12 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
   qs[1] = fmaxf(qs[1], 0.f);
   if (!__syncthreads_or(any_query)) return;
 
-  // ---- key tiles 0..tiles-1, staged `stages` deep with cp.async; one barrier per tile
   const char* kg = reinterpret_cast<const char*>(p.ops.k) + std::size_t(h) * p.tiles * k_bytes;
   const char* vg = static_cast<const char*>(p.ops.v) + std::size_t(h) * p.tiles * Pv::v_bytes;
   const float2* ksg = p.ops.k_scale + std::size_t(h) * p.tiles * tile;
   const float* vpg = Pv::has_tile_v ? p.ops.v_peak + std::size_t(h) * p.tiles * head_dim : nullptr;
 
-  // start advance by multiples of 8, so the XOR swizzle is the same for all of them and every copy is a fixed offset
-  // from two per-thread addresses computed once: the issue loop is cp.async and nothing else.
+  // Multiple-of-128 threads advance copy rows by multiples of 8, keeping XOR swizzle invariant across cp.async iterations.
   static_assert(threads % 128 == 0, "the copy offsets assume a multiple of 128 threads");
   const uint32_t kdst = swizzle_xor8(tid >> 3, tid & 7, head_dim), vdst = k_bytes + Pv::v_dst(tid);
   const std::ptrdiff_t start_tile = p.reverse_kv ? (p.tiles - 1) : 0;
@@ -502,8 +500,7 @@ void launch(const Params& p, cudaStream_t stream) {
 
 }
 
-// 12-warp CTAs (3 warps/SMSP, 168 regs/thread, 0 spills) give +50% occupancy and 33% less K/V global bandwidth
-
+// 12-warp CTAs (168 regs/thread, 0 spills) fit PvF16 (12x3/12x2) and PvInt8 (12x2); PvFp8 uses 8x3/4x3 for L1/MMA balance.
 Shape pick_shape(Path path, const Device& device) {
   switch (path) {
     case Path::mma_int8_f16:

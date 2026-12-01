@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/ring.h"
 
 #include <cuda_bf16.h>
@@ -75,8 +76,7 @@ class ReblockCache {
 
   std::unique_ptr<Pinned> pinned_;
   std::vector<int> cached_step_;
-  std::int32_t* dev_stage_ = nullptr;
-  std::size_t dev_stage_bytes_ = 0;
+  Arena dev_stage_;
   cudaStream_t copy_ = nullptr;
   cudaEvent_t ready_ = nullptr;
   cudaEvent_t done_ = nullptr;
@@ -85,6 +85,7 @@ class ReblockCache {
   int blocks_ = 0, sparse_ = 0, heads_ = 0;
   int prefetched_block_ = -1;
   bool d2h_pending_ = false;
+  bool logged_stage_oom_ = false;
 };
 
 }

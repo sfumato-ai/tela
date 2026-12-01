@@ -112,7 +112,7 @@ __global__ void reduce_tiles_int8(int rows, int tiles, int n_samples, DenseOpera
   ops.k_mean[h * head_dim + d] = center;
 }
 
-// via bank-conflict-free uint32 smem (18.9 KB total -> 5 CTAs/SM = 40 warps/SM, zero 32-way bank conflicts).
+// Shared union (16 KB) + peak/inv_u_s (2.5 KB) = 18.9 KB smem -> 5 CTAs/SM (40 warps/SM) with bank-conflict-free uint32 V^T.
 __global__ void __launch_bounds__(warps * 32)
     prepare_kv_int8(const Source src, const std::int32_t* order, int rows, int tiles, bool is_centred, DenseOperands ops) {
   __shared__ __align__(16) union {
@@ -318,8 +318,7 @@ __global__ void __launch_bounds__(warps * 32)
     if (lane == 0) ops.k_scale[at] = r < rows ? make_float2(scale, -12582912.f * scale) : make_float2(0.f, -3e38f);
   }
   if constexpr (path == Path::mma_fp8) {
-    // Bank-conflict-free V^T transpose: 128 threads pack 4 keys/uint32 from smem.sv into vt[ch * 17 + g],
-    // then 256 threads blast coalesced uint4 stores (eliminating 32-way STS.8 bank conflicts).
+    // Bank-conflict-free V^T transpose: pack 4 keys/uint32 into vt[ch * 17 + g], then issue coalesced uint4 stores (avoids 32-way STS.8 conflicts).
     __syncthreads();
     uint32_t vq[tile / 4];
     if (tid < head_dim) {

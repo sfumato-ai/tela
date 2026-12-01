@@ -70,7 +70,7 @@ void clear_default_ref_lora(Options& options, const ParseState& state) {
     options.codec_opsd.lora.clear();
 }
 
-std::size_t parse_vram_budget(std::string_view key, std::string_view value) {
+std::size_t parse_vram_budget_bytes(std::string_view key, std::string_view value) {
   const std::string low = ascii_lower(value);
   if (low == "auto" || low == "0" || low == "off" || low == "none") return 0;
   std::size_t unit = 0;
@@ -254,14 +254,13 @@ void apply_lora(Options& options, std::string_view key, std::string_view value, 
   options.loras.push_back(file);
 }
 
-void apply(Options& options, std::string_view key, std::string_view value, ParseState& state) {
-  if (key == "preset") return read_preset(options, value, state);
+bool apply_model_option(Options& options, std::string_view key, std::string_view value, ParseState& state) {
+  if (key == "preset") { read_preset(options, value, state); return true; }
   if (key == "checkpoint") {
     const std::filesystem::path prev = options.checkpoint;
     set_path(options.checkpoint, key, value);
     if (options.checkpoint != prev && !state.has_knots) options.pack.knots.clear();
-  }
-  else if (key == "models") set_path(options.models, key, value);
+  } else if (key == "models") set_path(options.models, key, value);
   else if (key == "text_encoder" || key == "text-encoder") set_path(options.text_encoder, key, value);
   else if (key == "video_vae" || key == "video-vae") set_path(options.video_vae, key, value);
   else if (key == "video_vae_decode" || key == "video-vae-decode") { set_path(options.video_vae_decode, key, value); options.is_vae_decode_int4 = false; }
@@ -275,7 +274,15 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
   else if (key == "tokenizer") set_path(options.tokenizer, key, value);
   else if (key == "w4a4_weights" || key == "w4a4-weights") set_path(options.w4a4_weights, key, value);
   else if (key == "lora") apply_lora(options, key, value, state);
-  else if (key == "device") {
+  else if (key == "dwd_adapter" || key == "dwd-adapter") {
+    if (value == "off" || value == "none") options.dwd_adapter.clear();
+    else set_path(options.dwd_adapter, key, value);
+  } else return false;
+  return true;
+}
+
+bool apply_memory_option(Options& options, std::string_view key, std::string_view value) {
+  if (key == "device") {
     options.device = number<int>(key, value, value);
     if (options.device < 0) fail(key, value, "must be 0 or more");
   } else if (key == "encode_cache" || key == "encode-cache" || key == "cache") {
@@ -286,7 +293,7 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
     options.is_preload_codecs = parse_toggle(key, value);
     options.has_explicit_preload_codecs = true;
   } else if (key == "vram_budget" || key == "vram-budget") {
-    options.vram_budget = parse_vram_budget(key, value);
+    options.vram_budget = parse_vram_budget_bytes(key, value);
     options.has_explicit_vram_budget = true;
   } else if (key == "window_frames" || key == "window-frames") {
     options.window_frames = parse_nonneg_int(key, value);
@@ -309,16 +316,19 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
     else if (mode.empty() || mode == "on" || mode == "1" || mode == "true") options.preview = PreviewMode::on;
     else if (mode == "off" || mode == "0" || mode == "false") options.preview = PreviewMode::off;
     else fail(key, value, "wanted auto, on, or off");
-  } else if (key == "cfg" || key == "cfg_scale" || key == "cfg-scale") {
+  } else if (key == "residency") {
+    options.overrides.residency = named(key, value, gpu::residency_names);
+  } else return false;
+  return true;
+}
+
+bool apply_sampling_option(Options& options, std::string_view key, std::string_view value, ParseState& state) {
+  if (key == "cfg" || key == "cfg_scale" || key == "cfg-scale") {
     const float cfg = number<float>(key, value, value);
     if (cfg < 0.f) fail(key, value, "must be 0 or more");
-    options.cfg_scale = cfg;
-    options.has_explicit_cfg = true;
+    options.cfg_scale = cfg, options.has_explicit_cfg = true;
   } else if (key == "prompt_neg" || key == "prompt-neg") {
     options.prompt_neg = std::string(value);
-  } else if (key == "dwd_adapter" || key == "dwd-adapter") {
-    if (value == "off" || value == "none") options.dwd_adapter.clear();
-    else set_path(options.dwd_adapter, key, value);
   } else if (key == "audio") {
     const std::string mode = ascii_lower(value);
     if (mode == "forced") options.pack.audio_mode = AudioMode::forced;
@@ -331,27 +341,21 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
   else if (key == "linear") options.overrides.linear = named(key, value, linear::path_names);
   else if (key == "dense" || key == "sparse") {
     (key == "dense" ? options.overrides.dense : options.overrides.sparse) = named(key, value, attn::path_names);
-  } else if (key == "residency") options.overrides.residency = named(key, value, gpu::residency_names);
-  else if (key == "sampler") apply_sampler(options, key, value, state);
+  } else if (key == "sampler") apply_sampler(options, key, value, state);
   else if (key == "steps") {
     options.steps = number<int>(key, value, value);
     if (options.steps < 1) fail(key, value, "must be 1 or more");
-    options.pack.knots.clear();
-    state.has_knots = false;
-    options.has_explicit_knots = true;
+    options.pack.knots.clear(), state.has_knots = false, options.has_explicit_knots = true;
   } else if (key == "knots") {
     options.pack.knots = parse_knots(key, value);
-    options.steps = 0;
-    state.has_knots = true;
-    options.has_explicit_knots = true;
+    options.steps = 0, state.has_knots = true, options.has_explicit_knots = true;
   } else if (key == "shift") {
     const std::vector<std::string_view> parts = split(value, '/');
     if (parts.size() != 2) fail(key, value, "wanted video/audio");
     const float sv = positive(key, value, parts[0]), sa = positive(key, value, parts[1]);
     if ((sv != options.pack.shift_video || sa != options.pack.shift_audio) && !state.has_knots)
       options.pack.knots.clear();
-    options.pack.shift_video = sv;
-    options.pack.shift_audio = sa;
+    options.pack.shift_video = sv, options.pack.shift_audio = sa;
   } else if (key == "megapixels") { options.pack.megapixels = positive<double>(key, value, value); options.has_explicit_megapixels = true; }
   else if (key == "guide_megapixels" || key == "guide-megapixels") options.pack.guide_megapixels = positive<double>(key, value, value);
   else if (key == "sheet_megapixels" || key == "sheet-megapixels") options.pack.sheet_megapixels = positive<double>(key, value, value);
@@ -368,12 +372,22 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
     options.codec_opsd.is_vlm_drop = parse_toggle(key, value);
   } else if (key == "codec_opsd_strength" || key == "codec-opsd-strength") {
     options.codec_opsd.lora_strength = number<float>(key, value, value);
-  } else if (key == "reset") {
+  } else return false;
+  return true;
+}
+
+void apply(Options& options, std::string_view key, std::string_view value, ParseState& state) {
+  if (key == "reset") {
     if (value.empty() || value == "on" || value == "1" || value == "true") options = Options{}, state = {};
     else fail(key, value, "on");
-  } else if (!plan::set(options.attention, key, value)) {
-    throw std::runtime_error("unknown option '" + std::string(key) + "'");
+    return;
   }
+  if (apply_model_option(options, key, value, state) ||
+      apply_memory_option(options, key, value) ||
+      apply_sampling_option(options, key, value, state) ||
+      plan::set(options.attention, key, value))
+    return;
+  throw std::runtime_error("unknown option '" + std::string(key) + "'");
 }
 
 void apply_pair(Options& options, std::string_view pair, ParseState& state) {
@@ -441,7 +455,7 @@ std::filesystem::path find_default_image_vae(const std::filesystem::path& models
 
 void apply_env_defaults(Options& options) {
   options.models = parse::resolve_models_dir(options.models);
-  if (!options.has_explicit_vram_budget) options.vram_budget = parse::default_vram_budget();
+  if (!options.has_explicit_vram_budget) options.vram_budget = parse::default_vram_budget_bytes();
   if (!options.has_explicit_preload_codecs) options.is_preload_codecs = parse::default_preload_codecs();
 }
 

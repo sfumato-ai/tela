@@ -1,6 +1,5 @@
 #include "kernels/linear/int4_common.cuh"
 
-#include <atomic>
 #include <stdexcept>
 
 namespace h3::linear::w4a8 {
@@ -169,8 +168,7 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
   auto* lora_t = bump.take<__nv_bfloat16>(std::size_t(rows) * fc2.rank);
 
   if (rows > 0) {
-    static std::atomic<std::uint64_t> smem_mask{0};
-    const int dev = configure_smem(swiglu_quant256_r32_kernel, kSwiGLUSmem, smem_mask);
+    const int dev = configure_smem<swiglu_quant256_r32_kernel>(kSwiGLUSmem);
     auto* lora_t_f32 = static_cast<float*>(scratch_f32);
     const int m_tiles = (rows + kBM - 1) / kBM;
     const int g_tiles = cols / 256;

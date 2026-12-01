@@ -207,7 +207,7 @@ __global__ void __launch_bounds__(head_dim)
   if (dst_v_scale) dst_v_scale[idx] = fmaxf(lagged_v_peak[idx] * mult, 1e-6f) / v_div;
 }
 
-template <Path path, bool fast_v, bool is_tail>
+template <Path path, bool reuse_v_scale, bool is_tail>
 __global__ void __launch_bounds__(warps * 32)
     dense_scatter_kernel(const __nv_bfloat16* src_a, const __nv_bfloat16* src_b, const __nv_bfloat16* q_norm,
                          const __nv_bfloat16* k_norm, const __nv_bfloat16* rope, float eps, int start_row, int count,
@@ -220,7 +220,7 @@ __global__ void __launch_bounds__(warps * 32)
   const long long width = 1LL * heads * head_dim;
   const float4 mean = *reinterpret_cast<const float4*>(ops.k_mean + h * head_dim + 4 * lane);
   float4 inv_vs{};
-  if constexpr (fast_v) {
+  if constexpr (reuse_v_scale) {
     const float4 vs = *reinterpret_cast<const float4*>(ops.v_scale + h * head_dim + 4 * lane);
     inv_vs = make_float4(1.f / vs.x, 1.f / vs.y, 1.f / vs.z, 1.f / vs.w);
   }
@@ -268,7 +268,7 @@ __global__ void __launch_bounds__(warps * 32)
     unpack_bf16x4(vraw, v);
 #pragma unroll
     for (int c = 0; c < 4; ++c) top[c] = fmaxf(top[c], fabsf(v[c]));
-    if constexpr (fast_v) {
+    if constexpr (reuse_v_scale) {
       const uint32_t w = static_cast<uint32_t>(dense_v_code(path, v[0] * inv_vs.x)) |
                          (static_cast<uint32_t>(dense_v_code(path, v[1] * inv_vs.y)) << 8) |
                          (static_cast<uint32_t>(dense_v_code(path, v[2] * inv_vs.z)) << 16) |
@@ -872,8 +872,8 @@ void launch_dense_scatter(const DenseCtx& ctx, const __nv_bfloat16* src_a, const
   const dim3 grid(div_up(count, tile), ctx.heads);
   dispatch_dense_path(ctx.path, [&](auto tag) {
     constexpr Path P = decltype(tag)::value;
-    auto run = [&](auto fast_v) {
-      dense_scatter_kernel<P, decltype(fast_v)::value, is_tail><<<grid, warps * 32, 0, stream>>>(
+    auto run = [&](auto reuse_v_scale) {
+      dense_scatter_kernel<P, decltype(reuse_v_scale)::value, is_tail><<<grid, warps * 32, 0, stream>>>(
           src_a, src_b, is_tail ? nullptr : ctx.q_norm, is_tail ? nullptr : ctx.k_norm, is_tail ? nullptr : ctx.rope,
           is_tail ? 0.f : ctx.eps, start_row, count, ctx.rows, ctx.queries, ctx.heads, ctx.tiles, ctx.dense_inv,
           ctx.ops, ctx.v_bf16_tmp, ctx.v_peak_next);

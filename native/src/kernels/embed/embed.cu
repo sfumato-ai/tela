@@ -54,8 +54,7 @@ __global__ void denoise_kernel(const float* rows, int t, int h, int w, const flo
 
 constexpr int step_k = 16;
 
-// columns tx + 16j, so a warp reads shared memory without bank conflicts and writes consecutive columns. Every sum runs
-
+// 16x16 thread tile maps (tx, ty) to rows ty+16i / cols tx+16j with a_tile[step_k][BM+4] padding for bank-conflict-free smem reads.
 template <int BM, int BN, class LoadA>
 __device__ void multiply_tile(LoadA a, const __nv_bfloat16* w, int row0, int col0, int k, float (&acc)[BM / 16][BN / 16]) {
   __shared__ float a_tile[step_k][BM + 4];

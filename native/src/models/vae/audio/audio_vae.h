@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/ring.h"
 
 #include <cuda_runtime.h>
@@ -68,19 +69,20 @@ struct Layout {
 };
 
 struct Model : Layout {
-  float* device = nullptr;
-
   explicit Model(const std::filesystem::path& checkpoint, Math math = Math::fp32);
-  ~Model();
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
+
+  const float* device_data() const { return reinterpret_cast<const float*>(device_arena_.at(0)); }
+
+ private:
+  Arena device_arena_;
 };
 
 struct HostModel : Layout {
   std::unique_ptr<Pinned> pinned;
 
   explicit HostModel(const std::filesystem::path& checkpoint, Math math = Math::fp32);
-  ~HostModel();
   HostModel(const HostModel&) = delete;
   HostModel& operator=(const HostModel&) = delete;
 };
@@ -117,7 +119,6 @@ struct DecoderHostModel : DecoderLayout {
   std::unique_ptr<Pinned> pinned;
 
   explicit DecoderHostModel(const std::filesystem::path& checkpoint, Math math = Math::fp32);
-  ~DecoderHostModel();
   DecoderHostModel(const DecoderHostModel&) = delete;
   DecoderHostModel& operator=(const DecoderHostModel&) = delete;
 };

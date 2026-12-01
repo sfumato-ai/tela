@@ -165,15 +165,9 @@ void check_av(int err, const char* what) {
   av_strerror(err, buf, sizeof(buf));
   throw std::runtime_error(std::string("codecopsd: ") + what + ": " + buf);
 }
-#endif
 
-Signals decode_signals(const fs::path& mp4_path, int t, int h, int w) {
-#ifndef H3_HAVE_CODEC_GAZER
-  (void)mp4_path; (void)t; (void)h; (void)w;
-  throw std::runtime_error("codecopsd: built without patched FFmpeg 5.1 codec_gazer static libraries");
-#else
+int open_h264_decoder(const fs::path& mp4_path, AvSession& av) {
   av_log_set_level(AV_LOG_QUIET);
-  AvSession av;
   const std::string mp4_utf8 = mp4_path.string();
   check_av(avformat_open_input(&av.fmt, mp4_utf8.c_str(), nullptr, nullptr), "avformat_open_input");
   check_av(avformat_find_stream_info(av.fmt, nullptr), "avformat_find_stream_info");
@@ -195,6 +189,70 @@ Signals decode_signals(const fs::path& mp4_path, int t, int h, int w) {
   av.pkt = av_packet_alloc();
   av.frame = av_frame_alloc();
   if (!av.pkt || !av.frame) throw std::runtime_error("codecopsd: av_packet_alloc/av_frame_alloc failed");
+  return stream_idx;
+}
+
+void extract_luma_residuals(const AVFrame* frame, int mb_h, int mb_w, std::int32_t* res_dst) {
+  const std::uint8_t* y_plane = frame->data[0];
+  const int stride = frame->linesize[0];
+  for (int my = 0; my < mb_h; ++my) {
+    for (int mx = 0; mx < mb_w; ++mx) {
+      int sum = 0;
+      for (int dy = 0; dy < mb_px; ++dy) {
+        const std::uint8_t* row = y_plane + std::size_t(my * mb_px + dy) * stride + mx * mb_px;
+        for (int dx = 0; dx < mb_px; ++dx) sum += std::abs(int(row[dx]) - 128);
+      }
+      res_dst[std::size_t(my) * mb_w + mx] = sum;
+    }
+  }
+}
+
+void extract_motion_vectors(const AVFrame* frame, int mb_h, int mb_w, int grid_h, int grid_w,
+                            std::vector<std::int16_t>& mv_grid, std::int32_t* motion_dst, std::uint8_t* skip_dst) {
+  std::fill(mv_grid.begin(), mv_grid.end(), std::int16_t(0));
+  if (const AVFrameSideData* sd = av_frame_get_side_data(frame, AV_FRAME_DATA_MOTION_VECTORS)) {
+    const int mv_count = int(sd->size / sizeof(AVMotionVector));
+    const auto* mvs = reinterpret_cast<const AVMotionVector*>(sd->data);
+    for (int i = 0; i < mv_count; ++i) {
+      const AVMotionVector& mv = mvs[i];
+      if (mv.flags & 1) {
+        const int mx = int(mv.dst_x) / mb_px, my = int(mv.dst_y) / mb_px;
+        if (mx >= 0 && mx < mb_w && my >= 0 && my < mb_h) skip_dst[std::size_t(my) * mb_w + mx] = 1;
+      }
+      if (mv.source > 0) continue;
+      const int hw4 = int(mv.w) / 8, hh4 = int(mv.h) / 8, cx = int(mv.dst_x) / 4, cy = int(mv.dst_y) / 4;
+      const auto dx = static_cast<std::int16_t>(mv.src_x - mv.dst_x);
+      const auto dy = static_cast<std::int16_t>(mv.src_y - mv.dst_y);
+      for (int ox = -hw4; ox < hw4; ++ox) {
+        const int gx = cx + ox;
+        if (gx < 0 || gx >= grid_w) continue;
+        for (int oy = -hh4; oy < hh4; ++oy) {
+          const int gy = cy + oy;
+          if (gy < 0 || gy >= grid_h) continue;
+          const std::size_t cell = (std::size_t(gy) * grid_w + gx) * 2;
+          mv_grid[cell] = dx, mv_grid[cell + 1] = dy;
+        }
+      }
+    }
+  }
+  for (int gy = 0; gy < grid_h; ++gy) {
+    for (int gx = 0; gx < grid_w; ++gx) {
+      const std::size_t cell = (std::size_t(gy) * grid_w + gx) * 2;
+      const int dx = mv_grid[cell], dy = mv_grid[cell + 1];
+      std::int32_t& dst = motion_dst[std::size_t(gy / 4) * mb_w + (gx / 4)];
+      dst = std::max(dst, dx * dx + dy * dy);
+    }
+  }
+}
+#endif
+
+Signals decode_signals(const fs::path& mp4_path, int t, int h, int w) {
+#ifndef H3_HAVE_CODEC_GAZER
+  (void)mp4_path; (void)t; (void)h; (void)w;
+  throw std::runtime_error("codecopsd: built without patched FFmpeg 5.1 codec_gazer static libraries");
+#else
+  AvSession av;
+  const int stream_idx = open_h264_decoder(mp4_path, av);
 
   const int mb_h = h / mb_px, mb_w = w / mb_px, grid_h = h / 4, grid_w = w / 4;
   const std::size_t total_mb = std::size_t(t) * mb_h * mb_w;
@@ -210,52 +268,9 @@ Signals decode_signals(const fs::path& mp4_path, int t, int h, int w) {
       check_av(ret, "avcodec_receive_frame");
       if (frame_idx < t) {
         const std::size_t f_off = std::size_t(frame_idx) * mb_h * mb_w;
-        const std::uint8_t* y_plane = av.frame->data[0];
-        const int stride = av.frame->linesize[0];
-        for (int my = 0; my < mb_h; ++my) {
-          for (int mx = 0; mx < mb_w; ++mx) {
-            int sum = 0;
-            for (int dy = 0; dy < mb_px; ++dy) {
-              const std::uint8_t* row = y_plane + std::size_t(my * mb_px + dy) * stride + mx * mb_px;
-              for (int dx = 0; dx < mb_px; ++dx) sum += std::abs(int(row[dx]) - 128);
-            }
-            out.res[f_off + std::size_t(my) * mb_w + mx] = sum;
-          }
-        }
-        std::fill(mv_grid.begin(), mv_grid.end(), std::int16_t(0));
-        if (const AVFrameSideData* sd = av_frame_get_side_data(av.frame, AV_FRAME_DATA_MOTION_VECTORS)) {
-          const int mv_count = int(sd->size / sizeof(AVMotionVector));
-          const auto* mvs = reinterpret_cast<const AVMotionVector*>(sd->data);
-          for (int i = 0; i < mv_count; ++i) {
-            const AVMotionVector& mv = mvs[i];
-            if (mv.flags & 1) {
-              const int mx = int(mv.dst_x) / mb_px, my = int(mv.dst_y) / mb_px;
-              if (mx >= 0 && mx < mb_w && my >= 0 && my < mb_h) out.skip[f_off + std::size_t(my) * mb_w + mx] = 1;
-            }
-            if (mv.source > 0) continue;
-            const int hw4 = int(mv.w) / 8, hh4 = int(mv.h) / 8, cx = int(mv.dst_x) / 4, cy = int(mv.dst_y) / 4;
-            const auto dx = static_cast<std::int16_t>(mv.src_x - mv.dst_x);
-            const auto dy = static_cast<std::int16_t>(mv.src_y - mv.dst_y);
-            for (int ox = -hw4; ox < hw4; ++ox) {
-              const int gx = cx + ox;
-              if (gx < 0 || gx >= grid_w) continue;
-              for (int oy = -hh4; oy < hh4; ++oy) {
-                const int gy = cy + oy;
-                if (gy < 0 || gy >= grid_h) continue;
-                const std::size_t cell = (std::size_t(gy) * grid_w + gx) * 2;
-                mv_grid[cell] = dx, mv_grid[cell + 1] = dy;
-              }
-            }
-          }
-        }
-        for (int gy = 0; gy < grid_h; ++gy) {
-          for (int gx = 0; gx < grid_w; ++gx) {
-            const std::size_t cell = (std::size_t(gy) * grid_w + gx) * 2;
-            const int dx = mv_grid[cell], dy = mv_grid[cell + 1];
-            std::int32_t& dst = out.motion[f_off + std::size_t(gy / 4) * mb_w + (gx / 4)];
-            dst = std::max(dst, dx * dx + dy * dy);
-          }
-        }
+        extract_luma_residuals(av.frame, mb_h, mb_w, out.res.data() + f_off);
+        extract_motion_vectors(av.frame, mb_h, mb_w, grid_h, grid_w, mv_grid,
+                               out.motion.data() + f_off, out.skip.data() + f_off);
       }
       ++frame_idx;
       av_frame_unref(av.frame);

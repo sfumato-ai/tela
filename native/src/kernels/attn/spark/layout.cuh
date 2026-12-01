@@ -112,8 +112,6 @@ __device__ __forceinline__ void tile_qk(const std::int8_t* k_tile, const uint32_
   }
 }
 
-// ---- cp.async ----
-
 __device__ __forceinline__ void copy_async16_cached(void* dst, const void* src) {
   asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(uint32_t(__cvta_generic_to_shared(dst))), "l"(src));
 }

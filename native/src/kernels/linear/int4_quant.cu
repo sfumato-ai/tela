@@ -135,8 +135,7 @@ __global__ void __launch_bounds__(256)
   if (tg == 0) w_scale_nk[std::size_t(row) * groups + g] = s_h;
 }
 
-// 32 rows/CTA fills 128-SM GPUs cleanly on 6144-row MLP chunks, stages L_down in 16.4 KB SMEM (0 spills),
-
+// 32 rows/CTA, 16.4 KB SMEM (sX[2][32x64] + sL[64x64]), 3 CTAs/SM, 0 spills on sm_86/sm_89.
 template <bool HasNorm, bool HasResidual>
 __global__ void __launch_bounds__(256, 3)
     fused_q128_lora_down_kernel(__nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,
@@ -313,8 +312,7 @@ __global__ void __launch_bounds__(256, 3)
   }
 }
 
-// loads all 32x256 of L_down in one cp.async batch (2 barriers/group vs 5), and runs split-K (wk x wn) HMMA
-// in 24.6 KB SMEM (4 CTAs/SM, 0 spills on sm_86/sm_89).
+// Stages full 32x256 L_down in one cp.async batch (2 barriers/group) with split-K HMMA in 24.6 KB SMEM (4 CTAs/SM, 0 spills).
 template <bool HasNorm, bool HasResidual>
 __global__ void __launch_bounds__(256, 4)
     fused_q256_lora_down_r32_kernel(__nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,

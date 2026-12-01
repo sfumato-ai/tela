@@ -16,7 +16,15 @@ struct Placement {
   std::size_t peak = 0;
 };
 
-Placement place(std::span<const Slot> slots, std::size_t align = 256);
+namespace arena {
+
+Placement pack_slots(std::span<const Slot> slots, std::size_t align_bytes = 256);
+
+}
+
+inline Placement place(std::span<const Slot> slots, std::size_t align_bytes = 256) {
+  return arena::pack_slots(slots, align_bytes);
+}
 
 class Arena {
  public:
@@ -26,6 +34,7 @@ class Arena {
   Arena& operator=(const Arena&) = delete;
 
   void resize(std::size_t bytes);
+  bool try_resize(std::size_t bytes);
   void release();
   std::byte* at(std::size_t offset) const { return base_ + offset; }
   std::size_t capacity() const { return capacity_; }
