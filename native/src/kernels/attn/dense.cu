@@ -1,4 +1,3 @@
-// The dense kernel: INT8 QK, online softmax and P·V in the path's format, one tile engine for every dense path.
 #include "kernels/attn/common/ptx.cuh"
 #include "kernels/attn/rows.cuh"
 #include "kernels/attn/phases.h"
@@ -17,12 +16,11 @@
 namespace h3::attn {
 namespace {
 
-constexpr int k_bytes = tile * head_dim;                     // one INT8 K tile
-constexpr float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;  // 1/sqrt(128) * log2(e)
+constexpr int k_bytes = tile * head_dim;
+constexpr float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
 
 using namespace h3::attn::ptx;
 
-// P·V format policies: mma_int8_f16 (lazy FP16), mma_fp8 (E4M3 + FP16 4-tile flush), mma_int8 (u8 x s8 per-tile peak).
 struct PvF16 {
   static constexpr float pv_tau = -11.0f;
   static constexpr int v_bytes = tile * head_dim * 2;
@@ -55,7 +53,7 @@ struct PvF16 {
 struct PvFp8 {
   static constexpr int v_bytes = tile * head_dim;
   static constexpr bool is_lazy = false, is_tile_max = false, has_tile_v = false, has_f16_buf = true;
-  static constexpr int f16_flush_tiles = 4;  // 4 * 64 * 256 * 0.98 = 64,225 < 65,504 FP16 max
+  static constexpr int f16_flush_tiles = 4;
   static constexpr float slack = 0.f, shift = 8.f, pv_tau = -11.0f;
 
   __device__ static uint32_t v_dst(int tid) { return swizzle64(tid >> 2, tid & 3); }
@@ -85,16 +83,12 @@ struct PvFp8 {
   }
 };
 
-// mma_int8: u8 P x s8 V^T (one scale per channel), Spark's precision rules. P is quantized against the tile's own
-// max (floored 20 below the running max), so every tile keeps 8 bits; o and l are rescaled to the new reference as each
-// tile's INT32 P·V joins o in one FMA; l sums the very bytes the MMA multiplies, so numerator and denominator round alike.
 struct PvInt8 {
   static constexpr int v_bytes = tile * head_dim;
   static constexpr bool is_tile_max = true, has_tile_v = true, has_f16_buf = false;
-  static constexpr float shift = 7.99435344f, pv_tau = -12.5f;  // log2(255) hair under; tau=-12.5 keeps stress_sink12 in bar
+  static constexpr float shift = 7.99435344f, pv_tau = -12.5f;
   __device__ static uint32_t v_dst(int tid) { return PvFp8::v_dst(tid); }
 
-  // p: 255 * 2^(score - reference); alpha: the old reference's factor; l (per thread) and o rescaled here.
   __device__ static void accumulate(const float (&p)[8][4], uint32_t v, const float* vpeak, int lane, const float (&alpha)[2],
                                     float (&l)[2], float (&o)[16][4]) {
     uint32_t a[2][4];
@@ -121,7 +115,7 @@ struct PvInt8 {
       int d[4] = {0, 0, 0, 0};
       mma_u8s8(d, a[0], b[0], b[1]);
       mma_u8s8(d, a[1], b[2], b[3]);
-      const float2 unit = *reinterpret_cast<const float2*>(vpeak + nt * 8 + 2 * (lane & 3));  // this tile's peak per channel
+      const float2 unit = *reinterpret_cast<const float2*>(vpeak + nt * 8 + 2 * (lane & 3));
       const float f0 = __int_as_float(int(unsigned(d[0]) + 0x4B400000u)) - 12582912.f;
       const float f1 = __int_as_float(int(unsigned(d[1]) + 0x4B400000u)) - 12582912.f;
       const float f2 = __int_as_float(int(unsigned(d[2]) + 0x4B400000u)) - 12582912.f;
@@ -132,19 +126,17 @@ struct PvInt8 {
       o[nt][3] = fmaf(o[nt][3], alpha[1], f3 * unit.y);
     }
   }
-  __device__ static float2 v_scale2(const DenseOperands&, int, int) { return make_float2(1.f / 127.f, 1.f / 127.f); }  // codes were v / (peak / 127)
+  __device__ static float2 v_scale2(const DenseOperands&, int, int) { return make_float2(1.f / 127.f, 1.f / 127.f); }
 };
 
 template <class Pv, int stages>
 struct Smem {
   static constexpr int stage = k_bytes + Pv::v_bytes;
-  static constexpr int scales = stages * stage;                               // then per stage: the keys' 64 (scale, bias)
-  static constexpr int per_stage = tile * 8 + (Pv::has_tile_v ? head_dim * 4 : 0);  // pairs, and V's 128 channel peaks
+  static constexpr int scales = stages * stage;
+  static constexpr int per_stage = tile * 8 + (Pv::has_tile_v ? head_dim * 4 : 0);
   static constexpr int bytes = scales + stages * per_stage;
 };
 
-// Two CTAs per SM only when two fit in the 100 KB of shared memory that sm_86 and sm_89 both have and hold 8 warps
-// together: more warps than that would cap each thread below the ~200 registers the tile needs.
 template <class Pv, int warps, int stages>
 constexpr int min_ctas = 2 * (Smem<Pv, stages>::bytes + 1024) <= 100 * 1024 && 2 * warps <= 8 ? 2 : 1;
 
@@ -154,12 +146,11 @@ struct Params {
   DenseOperands ops;
   int rows, tiles, heads;
   __nv_bfloat16* out;
-  float pv_tau;      // log2 threshold for Stage-2 PV-skip (e.g. -11.f; -1e30f disables)
-  float pv_eps;      // 2^pv_tau for lazy PvF16
-  bool reverse_kv;   // iterate KV tiles high-to-low (arXiv:2606.06521)
+  float pv_tau;
+  float pv_eps;
+  bool reverse_kv;
 };
 
-// Fused S = Q K^T + smem key scale/bias per n-tile: keeps 4 int32 accumulators + 1 float4 scale live instead
 // of 64 registers, overlapping IADD3+FFMA with IMMA and enabling 12-warp (168 reg/thread) CTAs with zero spills.
 __device__ __forceinline__ void scores_and_scale(uint32_t kt, const float2* ks, const uint32_t (&qa)[4][4], int lane,
                                                  float (&t)[8][4]) {
@@ -182,7 +173,6 @@ __device__ __forceinline__ void scores_and_scale(uint32_t kt, const float2* ks, 
   }
 }
 
-// P = 2^(t * q scale - m + shift) and each thread's share of the two row sums.
 template <class Pv>
 __device__ __forceinline__ void exponentiate(float (&t)[8][4], const float (&qs)[2], const float (&m)[2], float (&sum)[2]) {
   const float ref[2] = {Pv::shift - m[0], Pv::shift - m[1]};
@@ -197,12 +187,6 @@ __device__ __forceinline__ void exponentiate(float (&t)[8][4], const float (&qs)
     }
 }
 
-// The running-max policies. On a lazy policy P is formed
-// against the running reference m without looking at the tile's max: softmax does not depend on the reference, only P's
-// range does, and a thread's 16 P of a row stay under the policy's limit only if each does, so that sum is the check.
-// When it fails (always on the first tile, where m is -inf, then only when a row's max jumps far above m), the tile is
-// redone the slow way: S again from the staged K, the row max, P again. Other policies take the max first.
-// Fused QK IMMA + smem key scale + MUFU.EX2 + FP16 pack for the lazy PvF16 fast path: overlaps 32 MUFU.EX2
 // directly with the 16 QK IMMAs and eliminates the 32-register float t[8][4] score tile so 12-warp CTAs compile with 0 spills.
 __device__ __forceinline__ void scores_ex2_pack_f16(uint32_t kt, const float2* ks, const uint32_t (&qa)[4][4],
                                                     const float (&qs)[2], const float (&m)[2], int lane,
@@ -305,7 +289,6 @@ __device__ __forceinline__ void scores_track_max(uint32_t kt, const float2* ks, 
   if (__any_sync(0xffffffffu, up[0] || up[1])) apply_max_rescale(top, up, m, l, o);
 }
 
-// One 64-key tile: fused QK + smem key scales, then Stage-2 PV-skip + the policy's softmax and P·V.
 template <class Pv>
 __device__ __forceinline__ void softmax_pv(uint32_t kt, const float2* ks, const float* vpeak, const uint32_t (&qa)[4][4],
                                            const float (&qs)[2], unsigned live_q, float pv_tau, float pv_eps, float (&m)[2], float (&c)[2],
@@ -323,7 +306,7 @@ __device__ __forceinline__ void softmax_pv(uint32_t kt, const float2* ks, const 
       top[r] = fmaxf(top[r], __shfl_xor_sync(0xffffffffu, top[r], 1));
       top[r] = fmaxf(top[r], __shfl_xor_sync(0xffffffffu, top[r], 2)) * qs[r];
     }
-    // SpargeAttn Stage-2 PV-skip: when every live row in the warp has top <= m + pv_tau, leave c/m/l/o untouched.
+
     if (!__any_sync(0xffffffffu, ((live_q & 1u) && top[0] > m[0] + pv_tau) ||
                                  ((live_q & 2u) && top[1] > m[1] + pv_tau)))
       return;
@@ -373,7 +356,6 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
   const int h = blockIdx.y, row0 = blockIdx.x * block_rows + warp * 16;
   const uint32_t base = to_smem(smem);
 
-  // ---- the warp's 16 query rows: normed, roped, INT8 with one scale per row, then the A fragments of S = Q K^T
   uint32_t qa[4][4];
   float qs[2];
   bool any_query = false;
@@ -423,14 +405,14 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
   const unsigned live_q = (qs[0] >= 0.f ? 1u : 0u) | (qs[1] >= 0.f ? 2u : 0u);
   qs[0] = fmaxf(qs[0], 0.f);
   qs[1] = fmaxf(qs[1], 0.f);
-  if (!__syncthreads_or(any_query)) return;  // reuse: skip CTAs with no active queries; also syncs before key stages
+  if (!__syncthreads_or(any_query)) return;
 
   // ---- key tiles 0..tiles-1, staged `stages` deep with cp.async; one barrier per tile
   const char* kg = reinterpret_cast<const char*>(p.ops.k) + std::size_t(h) * p.tiles * k_bytes;
   const char* vg = static_cast<const char*>(p.ops.v) + std::size_t(h) * p.tiles * Pv::v_bytes;
-  const float2* ksg = p.ops.k_scale + std::size_t(h) * p.tiles * tile;  // advanced by issue()
+  const float2* ksg = p.ops.k_scale + std::size_t(h) * p.tiles * tile;
   const float* vpg = Pv::has_tile_v ? p.ops.v_peak + std::size_t(h) * p.tiles * head_dim : nullptr;
-  // Thread tid copies chunks tid + n * threads of each tile. With a multiple of 128 threads the rows those chunks
+
   // start advance by multiples of 8, so the XOR swizzle is the same for all of them and every copy is a fixed offset
   // from two per-thread addresses computed once: the issue loop is cp.async and nothing else.
   static_assert(threads % 128 == 0, "the copy offsets assume a multiple of 128 threads");
@@ -488,7 +470,6 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
     if (acc_n > 0) flush_f16(o16, o);
   }
 
-  // ---- o / l, BF16, written to the engine rows of the warp's kernel rows
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1);
@@ -519,11 +500,10 @@ void launch(const Params& p, cudaStream_t stream) {
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace
+}
 
 // 12-warp CTAs (3 warps/SMSP, 168 regs/thread, 0 spills) give +50% occupancy and 33% less K/V global bandwidth
-// than 8-warp CTAs. PvF16 uses 3 stages (75.3 KB smem) to hide 2x larger FP16 V loads; PvInt8 uses 12x2 (33.8 KB smem)
-// and PvFp8 uses 8x3 to balance L1 headroom and MMA saturation.
+
 Shape pick_shape(Path path, const Device& device) {
   switch (path) {
     case Path::mma_int8_f16:
@@ -570,4 +550,4 @@ void run_dense(Path path, const Source& src, const std::int32_t* order, int rows
   }
 }
 
-}  // namespace h3::attn
+}

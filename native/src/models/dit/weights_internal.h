@@ -1,4 +1,3 @@
-// Internal load state and helpers shared between weights.cpp and weights_w4a4.cpp.
 #pragma once
 
 #include "core/math.h"
@@ -34,11 +33,10 @@ struct Load {
   const Safetensors* overlay = nullptr;
   std::string_view overlay_root = "";
   mutable std::size_t overlay_hits = 0;
-  float* values = nullptr;   // load scratch: one linear's values in FP32
-  void* stage = nullptr;     // load scratch: a stored linear that is folded or converted, before it becomes FP32
-  void* factors = nullptr;   // load scratch: the fold LoRA factors of one linear
-  // When loading an unmapped tail block i >= R, block_stage points to a single-block GPU staging buffer while
-  // heap.alloc_unmapped() reserves virtual addresses + pinned host tail without mapping physical GPU pages.
+  float* values = nullptr;
+  void* stage = nullptr;
+  void* factors = nullptr;
+
   std::byte* block_stage = nullptr;
   std::size_t block_base_offset = 0;
   std::size_t block_stage_bytes = 0;
@@ -73,7 +71,7 @@ void upload(const Load& l, void* to, const void* from, std::size_t bytes);
 void drain_uploader(const Load& l);
 
 template <class T>
-const T* put(const Load& l, const std::string& name, const std::vector<std::int64_t>& shape) {
+const T* upload(const Load& l, const std::string& name, const std::vector<std::int64_t>& shape) {
   constexpr Dtype target_dtype = std::is_same_v<T, float> ? Dtype::f32 : Dtype::bf16;
   const ResolvedTensor res = resolve_tensor(l, name);
   const TensorView& view = expect_float(*res.file, *res.path, res.name, shape);
@@ -91,8 +89,8 @@ const T* put(const Load& l, const std::string& name, const std::vector<std::int6
   return static_cast<const T*>(to);
 }
 
-const float* put_adaln_bias(const Load& l, const std::string& name, std::int64_t count);
-linear::Weight place(void* memory, linear::Format format, int rows, int cols);
+const float* upload_adaln_bias(const Load& l, const std::string& name, std::int64_t count);
+linear::Weight wrap_weight(void* memory, linear::Format format, int rows, int cols);
 linear::Format check_linear(const Load& l, const lora::Linear& linear);
 void check_counts(const Load& l);
 void load_folded_fp32(const Load& l, const lora::Linear& linear);
@@ -103,7 +101,6 @@ int pick_resident_blocks(std::size_t effective_budget, std::size_t non_block_byt
                          const std::array<std::size_t, block_count>& aligned_block_bytes,
                          std::size_t max_block_raw, std::size_t scratch_full, std::size_t scratch_stream);
 
-// Shared residency-planning + per-block resident/unmapped-staging loader for BF16/INT8, cached W4A4, and calibrated W4A4.
 template <class LinearBytesFn, class OnPlanFn, class LoadLinearFn, class OnBlockFn>
 int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_budget, std::size_t scratch_full,
                     LinearBytesFn&& linear_bytes_fn, OnPlanFn&& on_plan_fn, LoadLinearFn&& load_linear_fn,
@@ -151,4 +148,4 @@ int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem
                      std::size_t effective_budget, std::size_t blk_value_bytes, std::size_t blk_stage_bytes,
                      std::size_t blk_factor_bytes, std::chrono::steady_clock::time_point t_load_start);
 
-}  // namespace h3::model::detail
+}

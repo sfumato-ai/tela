@@ -1,4 +1,3 @@
-// Sampler arena placement, VRAM budgeting, and single-window render loop (step kernels: sampler.cu).
 #include "models/dit/sampler_internal.h"
 
 #include "core/bump.h"
@@ -24,7 +23,7 @@
 namespace h3::plan {
 void rel_l1_accum_gpu(const float* curr, const float* prev, std::size_t count, double* out_pair, cudaStream_t stream);
 void forecast_x0_gpu(const float* prev, const float* prev2, float* out, std::size_t count, float alpha, cudaStream_t stream);
-}  // namespace h3::plan
+}
 
 namespace h3::model {
 
@@ -90,7 +89,7 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
   plan::begin(attention, layout, heads, model.plan, b.plan_state, stream);
 }
 
-}  // namespace detail
+}
 
 int noise_count(Sampler sampler, int steps) { return noise_count_for(detail::step_kind_of(sampler), steps); }
 
@@ -324,7 +323,6 @@ void upload_request_inputs(Model& model, const Request& request, StepKind step_k
   upload(b.cond_audio, request.cond_audio, stream);
 }
 
-// GPU-resident TeaCache / TaylorSeer step cache: zero per-step syncs and zero full-latent host transfers.
 struct StepCacheRunner {
   bool use_tea = false, use_taylor = false, active = false, cache_audio = false;
   float* prev_dev = nullptr;
@@ -451,7 +449,7 @@ void run_dwd_head(Model& model, const Request& request, const RenderExtra& extra
   }
 }
 
-}  // namespace
+}
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
              cudaStream_t stream) {
@@ -597,7 +595,6 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
   slots.add(b.head_adaln, std::size_t(timesteps) * 2 * hidden, head, head);
   slots.add(b.head_rows, std::max(std::size_t(video_floats), request.audio.size()), head, head);
 
-  // Budget VRAM including CFG arena/plan, DWD capture buffer, and offloaded-refiner staging before sizing resident blocks.
   const std::size_t ref_stage = refiner_stage_bytes(model, text);
   const std::size_t dit_peak = slots.peak() + round_up(ref_stage, std::size_t(256));
   const std::size_t extra_vram =
@@ -813,4 +810,4 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
   return result;
 }
 
-}  // namespace h3::model
+}

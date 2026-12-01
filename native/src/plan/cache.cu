@@ -1,4 +1,3 @@
-// Reference-row K/V cache, Spark reblock permutation cache, and GPU step-cache / PDD blend kernels.
 #include "plan/cache.h"
 
 #include "core/check.h"
@@ -76,7 +75,7 @@ __global__ void blend_pdd_kernel(const T* bank, std::size_t stride, int start, P
   else out[i] = acc;
 }
 
-}  // namespace
+}
 
 void rel_l1_accum_gpu(const float* curr, const float* prev, std::size_t count, double* out_pair, cudaStream_t stream) {
   CUDA_CHECK(cudaMemsetAsync(out_pair, 0, 2 * sizeof(double), stream));
@@ -327,4 +326,4 @@ void ReblockCache::sync() const {
   if (copy_) CUDA_CHECK(cudaStreamSynchronize(copy_));  // perf-lint-ok: explicit sync API
 }
 
-}  // namespace h3::plan
+}

@@ -1,65 +1,5 @@
 [
   {
-    "file": "native/src/core/heap.cu",
-    "rule": "device-sync",
-    "code": "cudaDeviceSynchronize();"
-  },
-  {
-    "file": "native/src/core/heap.cu",
-    "rule": "device-sync",
-    "code": "cudaDeviceSynchronize();"
-  },
-  {
-    "file": "native/src/engine/codecs.cpp",
-    "rule": "per-encode-eviction",
-    "code": "impl_->text.reset();"
-  },
-  {
-    "file": "native/src/engine/codecs.cpp",
-    "rule": "per-encode-eviction",
-    "code": "impl_->evict_video_enc();"
-  },
-  {
-    "file": "native/src/engine/codecs.cpp",
-    "rule": "per-encode-eviction",
-    "code": "impl_->audio.reset();"
-  },
-  {
-    "file": "native/src/engine/engine.cpp",
-    "rule": "magic-eviction-heuristic",
-    "code": "const bool force_guide_park = s.geometry.guide_frames > 80;"
-  },
-  {
-    "file": "native/src/kernels/attn/dense.cu",
-    "rule": "hot-getenv",
-    "code": "if (const char* env = std::getenv(\"\")) pv_tau = std::strtof(env, nullptr);"
-  },
-  {
-    "file": "native/src/kernels/attn/spark/exact.cu",
-    "rule": "hot-getenv",
-    "code": "if (const char* env = std::getenv(\"\")) pv_tau = std::strtof(env, nullptr);"
-  },
-  {
-    "file": "native/src/kernels/attn/spark/exact.cu",
-    "rule": "hot-getenv",
-    "code": "if (const char* env = std::getenv(\"\")) path = std::atoi(env) != 0 ? Path::mma_fp8 : Path::mma_int8;"
-  },
-  {
-    "file": "native/src/kernels/attn/spark/reblock.cu",
-    "rule": "hot-getenv",
-    "code": "if (const char* env = std::getenv(\"\"); env && *env) {"
-  },
-  {
-    "file": "native/src/kernels/attn/spark/spark.cu",
-    "rule": "hot-getenv",
-    "code": "if (const char* env = std::getenv(\"\"); env && *env) {"
-  },
-  {
-    "file": "native/src/kernels/attn/spark/spark.cu",
-    "rule": "hot-getenv",
-    "code": "if (const char* env = std::getenv(\"\")) path = std::atoi(env) != 0 ? Path::mma_fp8 : Path::mma_int8;"
-  },
-  {
     "file": "native/src/kernels/linear/calibrate_int4.cu",
     "rule": "uncached-lt-heuristic",
     "code": "check_blas(cublasLtMatmulAlgoGetHeuristic(blas_handle(), op, la, lb, lc, lc, pref, 1, &pick, &found), \"\");"
@@ -75,117 +15,17 @@
     "code": "if (const char* v = std::getenv(name); v && *v) return std::strtof(v, nullptr);"
   },
   {
-    "file": "native/src/lora/branch.cu",
-    "rule": "uncached-lt-heuristic",
-    "code": "cublasLtMatmulAlgoGetHeuristic(linear::blas_handle(), d.op, d.a, d.b, d.c, d.c, d.pref, 1, &pick, &found);"
-  },
-  {
     "file": "native/src/lora/ref_branch.cu",
     "rule": "unbounded-pin",
     "code": "rb->pinned_ = std::make_unique<Pinned>(total_host);"
   },
   {
-    "file": "native/src/models/dit/block.cpp",
-    "rule": "branch-fusion-fallback",
-    "code": "const bool swiglu_ok = can_swiglu(format, fc1, fc2) && fc2_branch.empty();"
-  },
-  {
-    "file": "native/src/models/dit/block.cpp",
-    "rule": "branch-fusion-fallback",
-    "code": "if (out_gate != nullptr && fc2_branch.empty()) {"
-  },
-  {
-    "file": "native/src/models/dit/block.cpp",
-    "rule": "silent-fusion-bypass",
-    "code": "const bool swiglu_ok = can_swiglu(format, fc1, fc2) && fc1_branch.empty() && fc2_branch.empty();"
-  },
-  {
-    "file": "native/src/models/dit/block.cpp",
-    "rule": "branch-fusion-fallback",
-    "code": "const bool use_qkv_chunk = b.qkv_chunk > 0 && fused_quant && block.branch[0].empty();"
-  },
-  {
-    "file": "native/src/models/dit/block.cpp",
-    "rule": "branch-fusion-fallback",
-    "code": "const bool fuse_qnorm1 = fused_quant && block.branch[0].empty();"
-  },
-  {
-    "file": "native/src/models/dit/block.cpp",
-    "rule": "branch-fusion-fallback",
-    "code": "const bool fuse_attn_gate = gate_fast && fused_quant && block.branch[1].empty() && !ref_active;"
-  },
-  {
-    "file": "native/src/models/dit/block.cpp",
-    "rule": "branch-fusion-fallback",
-    "code": "const bool fuse_qnorm2 = fused_quant && block.branch[2].empty();"
-  },
-  {
-    "file": "native/src/models/dit/block.cpp",
-    "rule": "branch-fusion-fallback",
-    "code": "const bool fuse_out_gate = gate_fast && block.branch[3].empty() && !ref_mlp;"
-  },
-  {
     "file": "native/src/models/dit/dwd_head.cu",
     "rule": "hot-path-sync-alloc",
     "code": "CUDA_CHECK(cudaStreamSynchronize(stream));"
   },
   {
     "file": "native/src/models/dit/dwd_head.cu",
-    "rule": "hot-path-sync-alloc",
-    "code": "CUDA_CHECK(cudaStreamSynchronize(stream));"
-  },
-  {
-    "file": "native/src/models/dit/evaluate.cpp",
-    "rule": "hot-path-sync-alloc",
-    "code": "CUDA_CHECK(cudaStreamSynchronize(stream));"
-  },
-  {
-    "file": "native/src/models/dit/refiner.cpp",
-    "rule": "hot-path-sync-alloc",
-    "code": "if (stream) cudaStreamSynchronize(stream);"
-  },
-  {
-    "file": "native/src/models/dit/refiner.cpp",
-    "rule": "hot-path-sync-alloc",
-    "code": "cudaFree(ptr);"
-  },
-  {
-    "file": "native/src/models/dit/refiner.cpp",
-    "rule": "hot-path-sync-alloc",
-    "code": "CUDA_CHECK(cudaMalloc(&raw, stage_bytes));"
-  },
-  {
-    "file": "native/src/models/dit/sampler.cpp",
-    "rule": "hot-path-sync-alloc",
-    "code": "CUDA_CHECK(cudaStreamSynchronize(stream));"
-  },
-  {
-    "file": "native/src/models/dit/sampler.cpp",
-    "rule": "hot-path-sync-alloc",
-    "code": "CUDA_CHECK(cudaStreamSynchronize(stream));"
-  },
-  {
-    "file": "native/src/models/dit/sampler.cpp",
-    "rule": "hot-path-sync-alloc",
-    "code": "CUDA_CHECK(cudaStreamSynchronize(stream));"
-  },
-  {
-    "file": "native/src/models/dit/sampler.cpp",
-    "rule": "silent-fusion-bypass",
-    "code": "if (!blk.branch[0].empty()) can_chunk_qkv = false;"
-  },
-  {
-    "file": "native/src/models/dit/sampler.cpp",
-    "rule": "hot-path-sync-alloc",
-    "code": "CUDA_CHECK(cudaStreamSynchronize(stream));"
-  },
-  {
-    "file": "native/src/models/dit/sampler.cpp",
-    "rule": "hot-path-sync-alloc",
-    "code": "CUDA_CHECK(cudaStreamSynchronize(stream));"
-  },
-  {
-    "file": "native/src/models/dit/sampler.cpp",
     "rule": "hot-path-sync-alloc",
     "code": "CUDA_CHECK(cudaStreamSynchronize(stream));"
   },
@@ -197,7 +37,12 @@
   {
     "file": "native/src/models/dit/windowed.cpp",
     "rule": "hot-path-sync-alloc",
-    "code": "if (sync_stream) cudaStreamSynchronize(sync_stream);"
+    "code": "CUDA_CHECK(cudaStreamSynchronize(stream));"
+  },
+  {
+    "file": "native/src/models/dit/windowed.cpp",
+    "rule": "hot-path-sync-alloc",
+    "code": "CUDA_CHECK(cudaStreamSynchronize(stream));"
   },
   {
     "file": "native/src/models/dit/windowed.cpp",
@@ -211,68 +56,8 @@
   },
   {
     "file": "native/src/models/dit/windowed.cpp",
-    "rule": "unbounded-pin",
-    "code": "Pinned win_pinned(2 * slot_floats * sizeof(float));"
-  },
-  {
-    "file": "native/src/models/dit/windowed.cpp",
-    "rule": "unguarded-optional-data",
-    "code": "slice_video_window(base.noise_video.data(), base.video_t, hw, win.video_begin, win_t, chain_noise_v.data());"
-  },
-  {
-    "file": "native/src/models/dit/windowed.cpp",
-    "rule": "unguarded-optional-data",
-    "code": "slice_audio_window(base.clean_audio.data(), base.audio_t, win.audio_begin, win_audio_t, chain_clean_a.data());"
-  },
-  {
-    "file": "native/src/models/dit/windowed.cpp",
-    "rule": "unguarded-optional-data",
-    "code": "slice_audio_window(base.noise_audio.data(), base.audio_t, win.audio_begin, win_audio_t, chain_noise_a.data());"
-  },
-  {
-    "file": "native/src/models/dit/windowed.cpp",
     "rule": "hot-path-sync-alloc",
     "code": "CUDA_CHECK(cudaStreamSynchronize(stream));"
-  },
-  {
-    "file": "native/src/models/dit/windowed.cpp",
-    "rule": "unguarded-optional-data",
-    "code": "slice_video_window(base.step_noise_video[step].data(), base.video_t, hw, win.video_begin, win_t, step_nv.data());"
-  },
-  {
-    "file": "native/src/models/dit/windowed.cpp",
-    "rule": "unguarded-optional-data",
-    "code": "slice_audio_window(base.step_noise_audio[step].data(), base.audio_t, win.audio_begin, win_audio_t, step_na.data());"
-  },
-  {
-    "file": "native/src/models/dit/windowed.cpp",
-    "rule": "hot-path-sync-alloc",
-    "code": "CUDA_CHECK(cudaStreamSynchronize(stream));"
-  },
-  {
-    "file": "native/src/models/dit/windowed.cpp",
-    "rule": "unguarded-optional-data",
-    "code": "slice_audio_window(base.clean_audio.data(), base.audio_t, win.audio_begin, win_audio_t, sl.clean_a);"
-  },
-  {
-    "file": "native/src/models/dit/windowed.cpp",
-    "rule": "hot-path-sync-alloc",
-    "code": "CUDA_CHECK(cudaStreamSynchronize(stream));"
-  },
-  {
-    "file": "native/src/models/text/encoder.cpp",
-    "rule": "unbounded-pin",
-    "code": "if (!e.bounce_stage || e.bounce_stage->size() < need_bounce) e.bounce_stage = std::make_unique<Pinned>(need_bounce);"
-  },
-  {
-    "file": "native/src/models/text/encoder.cpp",
-    "rule": "hot-path-sync-alloc",
-    "code": "CUDA_CHECK(cudaStreamSynchronize(copy_stream));"
-  },
-  {
-    "file": "native/src/models/text/encoder.cpp",
-    "rule": "hot-path-sync-alloc",
-    "code": "cudaStreamSynchronize(copy_stream);"
   },
   {
     "file": "native/src/models/text/encoder.cpp",
@@ -462,71 +247,6 @@
   {
     "file": "native/src/plan/cache.cu",
     "rule": "hot-path-sync-alloc",
-    "code": "if (copy_) cudaStreamSynchronize(copy_);"
-  },
-  {
-    "file": "native/src/plan/cache.cu",
-    "rule": "hot-path-sync-alloc",
-    "code": "CUDA_CHECK(cudaStreamSynchronize(copy_));"
-  },
-  {
-    "file": "native/src/plan/cache.cu",
-    "rule": "unbounded-pin",
-    "code": "pinned_ = std::make_unique<Pinned>(need);"
-  },
-  {
-    "file": "native/src/plan/cache.cu",
-    "rule": "hot-path-sync-alloc",
-    "code": "if (copy_) cudaStreamSynchronize(copy_);"
-  },
-  {
-    "file": "native/src/plan/cache.cu",
-    "rule": "hot-path-sync-alloc",
-    "code": "if (dev_stage_) cudaFree(dev_stage_);"
-  },
-  {
-    "file": "native/src/plan/cache.cu",
-    "rule": "hot-path-sync-alloc",
-    "code": "CUDA_CHECK(cudaStreamSynchronize(copy_));"
-  },
-  {
-    "file": "native/src/plan/cache.cu",
-    "rule": "unbounded-pin",
-    "code": "if (need > 0 && (!pinned_ || pinned_->size() < need)) pinned_ = std::make_unique<Pinned>(need);"
-  },
-  {
-    "file": "native/src/plan/cache.cu",
-    "rule": "hot-path-sync-alloc",
     "code": "cudaFree(dev_stage_);"
-  },
-  {
-    "file": "native/src/plan/cache.cu",
-    "rule": "hot-path-sync-alloc",
-    "code": "cudaFree(dev_stage_);"
-  },
-  {
-    "file": "native/src/plan/cache.cu",
-    "rule": "hot-path-sync-alloc",
-    "code": "if (cudaMalloc(&dev_stage_, perm_bytes_) == cudaSuccess) {"
-  },
-  {
-    "file": "native/src/plan/cache.cu",
-    "rule": "hot-path-sync-alloc",
-    "code": "if (copy_) CUDA_CHECK(cudaStreamSynchronize(copy_));"
-  },
-  {
-    "file": "native/src/plan/make.cpp",
-    "rule": "unbounded-pin",
-    "code": "if (!h24 || h24->size() < boundary_bytes) h24 = std::make_unique<Pinned>(boundary_bytes);"
-  },
-  {
-    "file": "native/src/plan/make.cpp",
-    "rule": "unbounded-pin",
-    "code": "if (!h30 || h30->size() < boundary_bytes) h30 = std::make_unique<Pinned>(boundary_bytes);"
-  },
-  {
-    "file": "native/src/plan/make.cpp",
-    "rule": "hot-path-sync-alloc",
-    "code": "if (resources.cache) CUDA_CHECK(cudaStreamSynchronize(resources.cache->copy_stream()));"
   }
 ]

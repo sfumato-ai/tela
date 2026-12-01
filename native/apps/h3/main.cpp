@@ -1,4 +1,3 @@
-// tela / h3: the Sfumato inference engine CLI (render, serve, doctor, quantize).
 #include "core/log.h"
 #include "core/safetensors.h"
 #include "doctor.h"
@@ -215,7 +214,6 @@ struct Engine {
   }
 };
 
-// Declared AFTER `Engine` so unwinding detaches progress and drains CUDA stream work BEFORE ~Engine() destroys e.stream.
 struct HudDetachGuard {
   h3_engine* handle = nullptr;
   std::unique_ptr<cli::PreviewHud>& hud;
@@ -398,7 +396,7 @@ int run_quantize(const QuantizeCli& q) {
   return 0;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
   cli::install_cli_signal_handlers();

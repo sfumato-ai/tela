@@ -1,4 +1,3 @@
-// Shared SVDQuant W4A4 constants, Walsh-Hadamard + INT4 quantize helpers, PTX tensor-core primitives, and internal launch declarations.
 #pragma once
 
 #include "core/check.h"
@@ -18,9 +17,9 @@ namespace h3::linear::int4::detail {
 inline constexpr unsigned kAllLanes = 0xffffffffu;
 inline constexpr int kBM = 128;
 inline constexpr int kBN = 128;
-inline constexpr int kBK = 128;  // 64 bytes/row = 4 x 16B chunks (half of group-256, 1 group-128, or 2 group-64)
+inline constexpr int kBK = 128;
 inline constexpr int kStages = 2;
-inline constexpr int kThreads = 128;  // 4 warps: 2 along M (WM=64), 2 along N (WN=64); 2 CTAs/SM
+inline constexpr int kThreads = 128;
 inline constexpr int kRankTile = 64;
 inline constexpr int kSwizzleGroup = 8;
 
@@ -74,7 +73,7 @@ __device__ __forceinline__ unsigned subgroup_mask() {
 template <int GroupSize>
 __device__ __forceinline__ void walsh_hadamard(float (&v)[8], int lane_in_grp) {
   static_assert(GroupSize == 64 || GroupSize == 128 || GroupSize == 256);
-  // Bits 0..2 run in registers (0 shuffles); bits 3..5 (H_64), 3..6 (H_128), or 3..7 (H_256) via __shfl_xor_sync.
+
   hadamard_local8(v);
   const unsigned grp_mask = subgroup_mask<GroupSize>();
   constexpr int kMaxMask = (GroupSize == 256) ? 16 : ((GroupSize == 128) ? 8 : 4);
@@ -114,8 +113,6 @@ __device__ __forceinline__ std::uint32_t quantize_group_pack(const float (&v)[8]
   scale_out = s_h;
   const float inv_s = 1.f / __half2float(s_h);
 
-  // Bit-exact CVT-free IEEE-754 round-to-nearest-even via 1.5 * 2^23 (0x4B400000): low 4 bits of
-  // float(x + 12582912.0f) equal two's-complement s4(rint(x)) for x in [-8, 7], avoiding XU F2I stalls.
   std::uint32_t packed = 0;
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
@@ -242,7 +239,6 @@ __device__ __forceinline__ void mma_s8_m16n8k32_acc(std::int32_t& d0, std::int32
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-// 9-instruction SWAR signed 4-bit -> signed 8-bit unpack of 8 consecutive nibbles [n0..n7] into two uint32_t words.
 __device__ __forceinline__ void unpack_s4x8_to_s8x8(std::uint32_t w, std::uint32_t& out_lo, std::uint32_t& out_hi) {
   const std::uint32_t w_hi = w >> 4;
   const std::uint32_t even = w & 0x0F0F0F0Fu;
@@ -274,7 +270,7 @@ __device__ __forceinline__ int swz_bf16_128(int row, int col_bf16) {
 __device__ __forceinline__ void map_cta_swizzle(int linear_cta, int m_tiles, int n_tiles, bool n_serpentine,
                                                        int& tile_m, int& tile_n) {
   if (n_serpentine) {
-    // Small-L2 GPUs (6 MiB) prefer N-grouped serpentine order to keep B weights hot across M-tiles.
+
     const int group_ctas = kSwizzleGroup * m_tiles;
     const int group_id = linear_cta / group_ctas;
     const int first_n = group_id * kSwizzleGroup;
@@ -294,7 +290,6 @@ __device__ __forceinline__ void map_cta_swizzle(int linear_cta, int m_tiles, int
   }
 }
 
-// Shared rank-32 BF16 lora_down MMA epilogue writing deterministic split-K FP32 partials [tg, M, 32] (8 warps, BM=128).
 __device__ __forceinline__ void epilogue_lora_down_r32(const __nv_bfloat16* sX0, const __nv_bfloat16* sX1,
                                                        const __nv_bfloat16* sL0, const __nv_bfloat16* sL1,
                                                        float* fc2_lora_t_f32, int M, int bm, int tg, int warp,
@@ -346,7 +341,7 @@ void launch_reduce_lora_t_r32(const float* partials, __nv_bfloat16* dst, int row
 template <EpilogueKind Epilogue>
 void launch_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream);
 
-}  // namespace h3::linear::int4::detail
+}
 
 namespace h3::linear::w4a8::detail {
 
@@ -355,12 +350,11 @@ using namespace int4::detail;
 inline constexpr int kBM = 128;
 inline constexpr int kBN = 256;
 inline constexpr int kBK = 64;
-inline constexpr int kThreads = 256;  // 8 warps: 2 along M (WM=64), 4 along N (WN=64)
+inline constexpr int kThreads = 256;
 
-// 59,648 B <= 65,536 B: stays in the 64 KB SMEM / 64 KB L1 carveout on sm_89 and fits SwiGLU (+32.25 KB) in 92 KB.
 struct SmemMain {
   alignas(128) std::int8_t A[3][kBM * kBK];     // 24,576 B (3-stage cp.async, swizzle64_offset)
-  alignas(128) std::int8_t B_s8[2][kBN * kBK];  // 32,768 B (2-stage unpacked via interleaved LDG->SWAR->STS)
+  alignas(128) std::int8_t B_s8[2][kBN * kBK];
   alignas(128) __half sA[3][kBM];               //    768 B (3-stage cp.async activation group scales)
   alignas(128) __half sB[3][kBN];               //  1,536 B (3-stage cp.async weight group scales)
 };
@@ -377,7 +371,6 @@ __device__ __forceinline__ std::size_t wide_off(int row, int stride, int col) {
   return out;
 }
 
-// Bit-exact float(d) * (1/64) via IEEE-754 magic 1.5*2^17 (0x48400000): zero I2FP XU ops, max |d/64|=4064 << FP16 max.
 __device__ __forceinline__ float i32_div64(std::int32_t d) {
   return __uint_as_float(0x48400000u + static_cast<std::uint32_t>(d)) - 196608.0f;
 }
@@ -389,7 +382,6 @@ __device__ __forceinline__ void unpack_store_16(std::uint32_t w0, std::uint32_t 
   *reinterpret_cast<uint4*>(dst) = u;
 }
 
-// N-serpentine CTA order keeps B weights hot in L2 (4 N-tiles on 6 MiB sm_86, 8 N-tiles on 72 MiB sm_89).
 __device__ __forceinline__ void map_cta(int linear_cta, int m_tiles, int n_tiles, bool small_l2, int& tm, int& tn) {
   const int grp_n = small_l2 ? 4 : 8;
   const int group_ctas = grp_n * m_tiles;
@@ -426,7 +418,6 @@ __device__ __forceinline__ constexpr int b_ni2_delta(int ni2) {
   else return ni2 * 1024;
 }
 
-// Shared 3-stage W4A8 mainloop: no B_s4 SMEM, single barrier before ks=1, interleaved unpack, overlapped HFMA2 rescale.
 template <bool IsDualSwiGLU, int GroupSize>
 __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_x, const __half* s_x,
                                              const std::uint8_t* q_w, const __half* w_scale, int M, int N, int K,
@@ -540,12 +531,10 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
       const std::int8_t* sB = sm.B_s8[st_b];
       std::int8_t* dstB = sm.B_s8[st_b ^ 1];
 
-      // Issue A[kt+2] (and next group scales) at start of ks=0: st_a_iss has been free since the prior barrier.
       if (sub == 0 && g + 1 < num_groups) issue_scales(g + 1, sst_nxt);
       if (kt + 2 < num_k_tiles) issue_a(kt + 2, st_a_iss);
       else cp_async_commit();
 
-      // ks=0: 32 IMMAs with serpentine mi reuse, in-place reload for ks=1, and interleaved B_s4[kt+1] unpack.
 #pragma unroll
       for (int ni2 = 0; ni2 < 4; ++ni2) {
         const int n0 = ni2 * 2, n1 = n0 + 1;
@@ -581,7 +570,6 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
       const std::int8_t* sA_n = sm.A[st_a_nxt];
       const std::int8_t* sB_n = sm.B_s8[st_b ^ 1];
 
-      // ks=1: pure register IMMAs, in-place prefetch for next tile ks=0, and overlapped rescale on the last sub-tile.
       __half2 sx_p[4];
       if (sub == kTilesPerGroup - 1) {
 #pragma unroll
@@ -626,7 +614,6 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
     }
 }
 
-// Shared rank-32 BF16 SVD epilogue: acc += T[128, 32] @ Lup[256, 32]^T using first 24 KB of SMEM.
 template <bool IsDualSwiGLU>
 __device__ __forceinline__ void add_svd_r32(std::uint8_t* smem_raw, const __nv_bfloat16* lora_t,
                                             const __nv_bfloat16* lora_up, int M, int N, int bm, int bn,
@@ -683,4 +670,4 @@ __device__ __forceinline__ void add_svd_r32(std::uint8_t* smem_raw, const __nv_b
   __syncthreads();
 }
 
-}  // namespace h3::linear::w4a8::detail
+}

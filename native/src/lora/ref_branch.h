@@ -1,5 +1,3 @@
-// Ref-row-only double-buffered streamed branch LoRA (CodecOPSD): applies ONLY to visual reference rows [ref_begin, ref_end)
-// while streaming BF16 factors from pinned host RAM (0 MiB persistent VRAM, persistent 2-slot async staging in the DiT arena).
 #pragma once
 
 #include "core/config.h"
@@ -17,10 +15,9 @@
 
 namespace h3::lora {
 
-// Device pointers for one block's active ref-row LoRA weights inside a staging slot (null if absent).
 struct RefPair {
-  const __nv_bfloat16* a = nullptr;  // [rank, cols]
-  const __nv_bfloat16* b = nullptr;  // [rows, rank]
+  const __nv_bfloat16* a = nullptr;
+  const __nv_bfloat16* b = nullptr;
   int rows = 0, cols = 0, rank = 0;
   float scale = 0.f;
   explicit operator bool() const { return a != nullptr && b != nullptr && rank > 0; }
@@ -53,7 +50,6 @@ class RefBranch {
   void release(int block, cudaStream_t compute);
   void sync() const;
 
-  // Reference-row-only linear additions (never touch rows outside [ref_begin, ref_end)).
   void add_qkv(const RefBlock& blk, const linear::Norm& norm1, const __nv_bfloat16* h, int ref_begin, int ref_end,
                __nv_bfloat16* qkv, void* scratch, cudaStream_t stream, int qkv_row_offset = 0) const;
   void add_out(const RefBlock& blk, const __nv_bfloat16* attn, int ref_begin, int ref_end,
@@ -81,7 +77,7 @@ class RefBranch {
   };
   struct BlockMeta {
     std::size_t host_off = 0, bytes = 0;
-    std::array<SlotMeta, 6> slots{};  // 0:q, 1:k, 2:v, 3:out, 4:fc1, 5:fc2
+    std::array<SlotMeta, 6> slots{};
   };
 
   std::filesystem::path path_;
@@ -93,7 +89,6 @@ class RefBranch {
   std::size_t slot_bytes_ = 0, slot_stride_ = 0;
   int max_rank_ = 0;
 
-  // Persistent 2-slot async copy stream + 5 events reused across every step/window.
   cudaStream_t copy_stream_ = nullptr;
   cudaStream_t compute_ = nullptr;
   std::array<cudaEvent_t, 2> copied_{}, freed_{};
@@ -103,4 +98,4 @@ class RefBranch {
   mutable int ring_next_ = -1, issued_ = 0, released_ = 0;
 };
 
-}  // namespace h3::lora
+}

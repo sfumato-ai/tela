@@ -1,4 +1,3 @@
-// ffmpeg and ffprobe subprocesses, started without a shell so a path never needs quoting.
 #include "engine/media.h"
 
 #include "core/os.h"
@@ -65,18 +64,12 @@ std::vector<float> read_stereo_pcm(const fs::path& file) {
   return pcm;
 }
 
-// The sound at the file's own sample rate, as the reference loader gives it (the H3 node turns mono into stereo the same way).
 std::vector<float> read_stereo(const fs::path& file, int* rate) {
   *rate = std::atoi(probe(file, "a:0", "sample_rate").c_str());
   if (*rate <= 0) fail(file.string() + " has no audio sample rate");
   return read_stereo_pcm(file);
 }
 
-// The reference loads the guide with OpenCV and picks the 24 fps frames itself: it keeps a clock, grabs a source
-// frame whenever the clock is behind, and emits the current frame each time a 1/24 s step fits. On a 30 fps clip that
-// repeats and skips source frames in a pattern (0, 2, 3, 4, 5, 7, ...), which ffmpeg's fps filter orders differently on 19
-// of 74 frames. So ffmpeg decodes every source frame (its RGB conversion is OpenCV's, byte for byte) and this picks them by
-// the loader's own clock. `fps` is the stream's average frame rate, as OpenCV reads it.
 std::vector<int> pick_frames(int source_frames, double fps) {
   const double base = 1 / fps, step = 1 / 24.0;
   std::vector<int> picked;
@@ -111,7 +104,6 @@ struct ClipProbe {
   int audio_rate = 0;
 };
 
-// Single ffprobe invocation for video dimensions, frame rate, and optional audio sample rate.
 ClipProbe probe_clip(const fs::path& file) {
   if (!fs::exists(file)) fail("no such file " + file.string());
   const auto raw = capture({"ffprobe", "-v", "error", "-show_entries",
@@ -135,7 +127,7 @@ ClipProbe probe_clip(const fs::path& file) {
       section = val;
       if (val == "video" && !got_video) got_video = true;
       else if (val == "audio" && !got_audio) { got_audio = true; p.has_audio = true; }
-      else section.clear();  // only inspect v:0 and a:0
+      else section.clear();
     } else if (section == "video") {
       if (key == "width") p.width = std::atoi(val.c_str());
       else if (key == "height") p.height = std::atoi(val.c_str());
@@ -152,7 +144,7 @@ ClipProbe probe_clip(const fs::path& file) {
   return p;
 }
 
-}  // namespace
+}
 
 Clip read_clip(const fs::path& video, int max_frames) {
   const ClipProbe info = probe_clip(video);
@@ -160,7 +152,6 @@ Clip read_clip(const fs::path& video, int max_frames) {
   clip.width = info.width;
   clip.height = info.height;
 
-  // Overlap audio ffmpeg decode with video ffmpeg decode on a worker thread.
   std::future<std::vector<float>> audio_fut;
   if (info.has_audio) {
     audio_fut = std::async(std::launch::async, [&] { return read_stereo_pcm(video); });
@@ -213,8 +204,7 @@ Pcm read_pcm(const fs::path& file) {
 
 void write_clip(const h3_outputs& out, const fs::path& mp4) {
   if (out.frame_count <= 0 || out.width % 2 || out.height % 2) fail("the frames must be a positive, even size to encode as h264");
-  // ffmpeg reads the frames from its stdin and the sound from a file next to the output: two pipes into one ffmpeg
-  // can deadlock when it waits on one while this process blocks writing the other. The file goes when the encode ends.
+
   const fs::path sound = fs::path(mp4).concat(".f32");
   const bool is_sound = out.audio_samples > 0;
   Args args = {"ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", std::to_string(out.width) + "x" + std::to_string(out.height), "-r", "24", "-i", "-"};
@@ -262,4 +252,4 @@ void write_image(const h3_outputs& out, const fs::path& image) {
   if (rc != 0) fail("ffmpeg failed (status " + std::to_string(rc) + ")");
 }
 
-}  // namespace h3::engine
+}

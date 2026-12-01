@@ -1,4 +1,3 @@
-// The encoder cache: a piece is reused when the SHA-256 digest of its inputs matches.
 #include "engine/cache.h"
 
 #include "core/log.h"
@@ -23,7 +22,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using Digest = std::array<std::uint8_t, 32>;
 
-// Minimal FIPS 180-4 SHA-256 streaming hasher (zero heap allocations, 32-byte digest).
 class Sha256 {
  public:
   template <class T>
@@ -122,7 +120,7 @@ void hash_bulk(Sha256& out, const void* data, std::size_t bytes) {
 
 std::size_t picture_bytes(int width, int height) { return std::size_t(width) * height * 3; }
 
-}  // namespace
+}
 
 Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_bypass) {
   const std::vector<h3_picture> pics = input_sheets(in);
@@ -178,7 +176,6 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
   const bool miss_sound = has_sound && !cached[sound];
   const bool any_miss = miss_prompt || miss_sheet || miss_guide || miss_sound;
 
-  // Only prepare VRAM and async CPU staging when at least one piece missed (never park DiT on a cache hit).
   if (any_miss && encoders_.prepare)
     encoders_.prepare(in, g, miss_prompt, miss_sheet, miss_guide, miss_sound);
 
@@ -276,4 +273,4 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
   return {encoded_, is_hit, piece_ms[prompt], piece_ms[sheet], piece_ms[guide], piece_ms[sound]};
 }
 
-}  // namespace h3::engine
+}

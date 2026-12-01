@@ -1,4 +1,3 @@
-// Read the device facts; pick the profile; which paths a GPU supports; the precision class's name.
 #include "gpu/profile.h"
 
 #include "core/check.h"
@@ -13,8 +12,6 @@ std::string_view label(linear::Format format) { return parse::name_of(linear::fo
 std::string_view label(linear::Path path) { return parse::name_of(linear::path_names, path); }
 std::string_view label(attn::Path path) { return parse::name_of(attn::path_names, path); }
 
-// An override wins when this GPU supports it and otherwise stops the run naming the choice, so a forced path
-// never silently falls back to another one.
 template <class T>
 T choose(const char* key, const std::optional<T>& override_, T fallback, const Facts& facts) {
   if (!override_) return fallback;
@@ -24,7 +21,7 @@ T choose(const char* key, const std::optional<T>& override_, T fallback, const F
   return *override_;
 }
 
-}  // namespace
+}
 
 std::string name(const Precision& p) {
   return std::string(label(p.weights)) + "." + std::string(label(p.linear)) + "." + std::string(label(p.dense)) + "." +
@@ -41,7 +38,7 @@ Facts read(int device) {
   facts.smem_per_sm = props.sharedMemPerMultiprocessor;
   facts.smem = props.sharedMemPerBlockOptin;
   facts.vram = props.totalGlobalMem;
-  facts.has_fp8 = facts.cc >= 89;  // the one place this rule is written
+  facts.has_fp8 = facts.cc >= 89;
   return facts;
 }
 
@@ -63,4 +60,4 @@ bool supported(linear::Format, const Facts&) { return true; }
 bool supported(linear::Path, const Facts&) { return true; }
 bool supported(attn::Path path, const Facts& facts) { return path != attn::Path::mma_fp8 || facts.has_fp8; }
 
-}  // namespace h3::gpu
+}

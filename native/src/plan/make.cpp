@@ -1,4 +1,3 @@
-// Attention plan dispatch: dense vs Spark, reference-row reuse cache, and x0-space step-cache primitives.
 #include "plan/plan.h"
 
 #include "core/check.h"
@@ -49,8 +48,8 @@ constexpr int default_reuse_blocks = 30;
 constexpr int adaptive_step1_blocks = 24;
 constexpr int adaptive_step2_blocks = 30;
 constexpr int adaptive_max_blocks = 36;
-constexpr int spark_min_sparse_rows = 17 * attn::tile;  // root split needs >= 17 64-row blocks
-constexpr int spark_max_sparse_rows = 16 * 8192;        // level-1 sort limit: 16 children * 8,192 rows
+constexpr int spark_min_sparse_rows = 17 * attn::tile;
+constexpr int spark_max_sparse_rows = 16 * 8192;
 
 bool spark_rows_in_range(const layout::Layout& layout) {
   const int sparse = spark_sparse_rows(layout);
@@ -75,7 +74,7 @@ bool parse_on_off(std::string_view key, std::string_view value) {
   fail(key, value, "on or off");
 }
 
-}  // namespace
+}
 
 Resources::Resources() = default;
 Resources::~Resources() = default;
@@ -102,10 +101,8 @@ std::size_t dense_state_bytes(const layout::Layout& layout, int heads) {
   return 2 * std::size_t(heads) * layout.rows * sizeof(std::int32_t);
 }
 
-// Product in float matches Python/float settings so 0.2 * 5 is 1, not 1.0000000149 rounded up to 2.
 int warmup_steps(const Settings& settings, int steps) { return int(std::ceil(float(steps) * settings.warmup)); }
 
-// Without cond/cond_audio segments, guide precedes sheet + ref_audio as one contiguous reusable tail.
 int reusable_begin(const layout::Layout& layout) {
   int tail = layout.reusable_begin;
   for (const layout::Segment& s : layout.segments)
@@ -394,4 +391,4 @@ bool set(Settings& settings, std::string_view key, std::string_view value) {
   return true;
 }
 
-}  // namespace h3::plan
+}

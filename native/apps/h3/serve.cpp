@@ -1,4 +1,3 @@
-// tela serve: persistent local HTTP/JSON render daemon over raw TCP sockets (POSIX + Windows Winsock2).
 #include "serve.h"
 
 #include "engine/options.h"
@@ -220,7 +219,6 @@ nlohmann::json execute_render(ServerState& st, const RenderJob& job) {
   const engine::Pcm sound = refs.audio.empty() ? engine::Pcm{} : engine::read_pcm(refs.audio);
   const double io_in_ms = since_ms(io_in_t0);
 
-  // HTTP JSON prompts are always literal text (never @file paths).
   const h3_inputs inputs = build_inputs(clip, sheet_views, job.prompt, !refs.audio.empty(), sound,
                                         width, height, frames, job.seed, job.prompt_neg, job.cfg);
 
@@ -291,7 +289,7 @@ void handle_client(Socket client_fd, ServerState& st) {
   }
 }
 
-}  // namespace
+}
 
 int run_serve(const ServeConfig& cfg) {
 #ifdef _WIN32
@@ -400,4 +398,4 @@ int run_serve(const ServeConfig& cfg) {
   return 0;
 }
 
-}  // namespace h3::cli
+}

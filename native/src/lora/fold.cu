@@ -1,4 +1,3 @@
-// Fold LoRAs into a weight at load, in flag order, with ComfyUI's BF16 patch roundings.
 #include "core/check.h"
 #include "core/math.h"
 #include "lora/lora.h"
@@ -13,7 +12,6 @@ constexpr int lanes = 16, per_lane = 4, tile = lanes * per_lane, chunk = 32, thr
 
 __device__ float round_bf16(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 
-// Tiled B*A patch matching ComfyUI LowVramPatch: round(round(w) + round(scale * round(B*A))) in BF16.
 __global__ void __launch_bounds__(threads)
     patch(float* w, const __nv_bfloat16* a, const __nv_bfloat16* b, int rows, int cols, int rank, float scale) {
   __shared__ float shared_a[chunk][tile];
@@ -55,7 +53,7 @@ __global__ void __launch_bounds__(threads)
   }
 }
 
-}  // namespace
+}
 
 void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream) {
   for (const Factors& f : factors) {
@@ -66,7 +64,7 @@ void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaSt
 }
 
 std::uint32_t seed_of(std::string_view key) {
-  // Reflected CRC-32 matching comfy.utils.string_to_seed.
+
   std::uint32_t crc = 0xFFFFFFFFu;
   for (const char byte : key) {
     crc ^= static_cast<unsigned char>(byte);
@@ -75,4 +73,4 @@ std::uint32_t seed_of(std::string_view key) {
   return crc ^ 0xFFFFFFFFu;
 }
 
-}  // namespace h3::lora
+}

@@ -1,4 +1,3 @@
-// safetensors: mmap reader and writer.
 #include "core/safetensors.h"
 
 #include <nlohmann/json.hpp>
@@ -44,7 +43,7 @@ bool byte_size_checked(const std::vector<std::int64_t>& shape, std::size_t elem_
   return true;
 }
 
-}  // namespace
+}
 
 Safetensors::Safetensors(const std::filesystem::path& file) : file_(file) {
   auto mapped = std::make_unique<os::MappedFile>(file);
@@ -52,12 +51,11 @@ Safetensors::Safetensors(const std::filesystem::path& file) : file_(file) {
   map_bytes_ = mapped->size();
   const std::byte* bytes = mapped->data();
     std::uint64_t header_bytes;
-    std::memcpy(&header_bytes, bytes, 8);  // little-endian, as every machine we run on
+    std::memcpy(&header_bytes, bytes, 8);
     if (header_bytes > map_bytes_ - 8) fail(file, "header length " + std::to_string(header_bytes) + " runs past the file");
     const std::byte* data = bytes + 8 + header_bytes;
     const std::size_t data_bytes = map_bytes_ - 8 - header_bytes;
 
-    // ordered_json keeps the header's own key order, which is what names() returns.
     const auto header = nlohmann::ordered_json::parse(reinterpret_cast<const char*>(bytes + 8),
                                                       reinterpret_cast<const char*>(data), nullptr, false);
     if (!header.is_object()) fail(file, "malformed header");
@@ -99,7 +97,7 @@ Safetensors::Safetensors(const std::filesystem::path& file) : file_(file) {
       names_.push_back(name);
       tensors_.emplace(name, std::move(view));
     }
-  // Store heap-allocated os::MappedFile in the existing opaque map_ slot to avoid changing safetensors.h.
+
   map_ = mapped.release();
 }
 
@@ -136,8 +134,7 @@ void Safetensors::advise_dontneed(const std::byte* data, std::size_t bytes) cons
 }
 
 void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors) {
-  // Wide dtypes go first and the header is padded to a multiple of 8, so every tensor starts aligned for its
-  // own element size while the offsets stay contiguous, as the format demands. Same order rule as the Python writer.
+
   std::vector<const std::pair<std::string, TensorView>*> order;
   for (const auto& tensor : tensors) order.push_back(&tensor);
   std::stable_sort(order.begin(), order.end(),
@@ -175,7 +172,7 @@ const TensorView& require_elems(const Safetensors& file, std::string_view name, 
   return v;
 }
 
-}  // namespace
+}
 
 void read_into(const Safetensors& file, std::string_view name, float* dst, std::size_t count) {
   const TensorView& v = file.at(name);
@@ -238,5 +235,5 @@ void read_into(const Safetensors& file, std::string_view name, std::int8_t* dst,
   std::memcpy(dst, v.data, v.bytes);
 }
 
-}  // namespace h3
+}
 

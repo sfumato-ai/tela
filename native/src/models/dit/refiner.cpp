@@ -1,4 +1,3 @@
-// condition_proj and the token refiner: refines text encoder states once per render.
 #include "models/dit/model.h"
 
 #include "core/check.h"
@@ -86,7 +85,7 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
     if (!offloaded) {
       run_mlp(model, format, block.fc1, block.fc2, block.branch[2], block.branch[3], b.h2, rows, b.y, stream);
     } else if (avail_lin >= fc1_b + fc2_b) {
-      // Lift both MLP weight uploads outside the chunk loop so multi-chunk prompts never re-upload 441 MiB per chunk.
+
       const linear::Weight fc1 = stage_weight(block.fc1, d_lin);
       const linear::Weight fc2 = stage_weight(block.fc2, d_lin + fc1_b);
       run_mlp(model, format, fc1, fc2, block.branch[2], block.branch[3], b.h2, rows, b.y, stream);
@@ -108,4 +107,4 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
   norm::modulate(x, w.refiner_norm, eps, b.zeros, b.zeros, 0, b.text_range, 1, hidden, text, stream);
 }
 
-}  // namespace h3::model
+}

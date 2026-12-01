@@ -51,7 +51,6 @@ struct W4Job {
   int rows, cols;
 };
 
-// Pin only when host RAM leaves >= 40 GiB headroom (for parked DiT + VAEs + OS); H3_HOST_PIN_LIMIT_MB overrides.
 bool should_pin_host(std::size_t bytes) {
   if (const std::string env = os::env_var("H3_HOST_PIN_LIMIT_MB"); !env.empty()) {
     const long long mb = std::strtoll(env.c_str(), nullptr, 10);
@@ -224,8 +223,6 @@ Merger walk_merger(Placer& at, int slot, const std::string& p, int norm_width) {
           bf16s(at, slot, p + "norm.bias", norm_width)};
 }
 
-// INT8 uses 3 vision pieces (max V2 = 462 MiB <= 465 MiB INT8 LM layer). W4 splits vision into 5 balanced
-// pieces (241 / 231 / 231 / 204 / 229 MiB, all <= 262 MiB W4 LM layer) so vision never inflates Ring::slot_bytes.
 int vision_piece_for_block(int block, int v_pieces) {
   if (v_pieces == vision_pieces_w4) {
     if (block <= 7) return 0;
@@ -239,9 +236,9 @@ int vision_piece_for_block(int block, int v_pieces) {
 
 int vision_piece_for_deepstack(int tap, int v_pieces) {
   if (v_pieces == vision_pieces_w4) {
-    if (tap == 0) return 1;  // immediately after block 8 in piece 1
-    if (tap == 1) return 2;  // immediately after block 16 in piece 2
-    return 4;                // immediately after block 24 (end of piece 3), at start of piece 4
+    if (tap == 0) return 1;
+    if (tap == 1) return 2;
+    return 4;
   }
   return tap;
 }
@@ -273,7 +270,6 @@ Vision walk_vision(Placer& at, int v_pieces) {
   return v;
 }
 
-// Group-32 asymmetric uint4 [0..15] quantization with 2-ratio MSE clipping ({1.0, 0.92}).
 void pack_w4_rows(const W4Job& job, int row_begin, int row_end) {
   const int groups_per_row = job.cols / w4_group;
   constexpr float ratios[2] = {1.0f, 0.92f};
@@ -377,7 +373,7 @@ bool try_load_w4_cache(const fs::path& path, std::byte* dst, std::size_t total, 
           const std::size_t off = c * chunk;
           const std::size_t len = std::min(chunk, total - off);
           std::memcpy(dst + off, payload + off, len);
-          // Evict already-copied cache pages so 16 GB hosts do not accumulate 15 GB of page cache.
+
           mapped.advise_dontneed(sizeof(hdr) + off, len);
         }
       });
@@ -470,7 +466,7 @@ AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&&
   return out;
 }
 
-}  // namespace
+}
 
 Pageable::Pageable(std::size_t bytes) : size_(bytes) {
   if (bytes == 0) throw std::invalid_argument("Pageable: zero size");
@@ -509,9 +505,9 @@ Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2) 
 Host load(const Safetensors& checkpoint) {
   AllocatedHost alloc = allocate_host(
       WeightPrecision::int8, vision_pieces, [](Placer& p, int slot) { walk_layer(p, slot, ""); },
-      /*allow_pageable=*/false);
+       false);
   if (!alloc.host.is_pinned()) {
-    // Zero-copy mmap: stream directly from the Safetensors file mapping via pinned bounce staging (~0 anon RAM).
+
     Placer view(std::vector<std::byte*>(vision_pieces + layers, nullptr), &checkpoint);
     walk_vision(view, vision_pieces);
     for (int layer = 0; layer < layers; ++layer)
@@ -537,7 +533,7 @@ Host load(const Safetensors& checkpoint) {
       threads.emplace_back([&] {
         for (std::size_t i; (i = next++) < jobs.size();) {
           std::memcpy(jobs[i].to, jobs[i].from, jobs[i].bytes);
-          // Drop already-copied mmap pages so host RAM never double-buffers to 51.8 GB.
+
           checkpoint.advise_dontneed(jobs[i].from, jobs[i].bytes);
         }
       });
@@ -593,4 +589,4 @@ Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
   return std::move(alloc.host);
 }
 
-}  // namespace h3::text_encoder
+}

@@ -1,4 +1,3 @@
-// Runtime LoRA branch engine (plain and fused gated residual) plus shared norm_slice, swiglu_strip, and BF16 GEMM.
 #include "lora/lora.h"
 #include "lora/lora_internal.cuh"
 
@@ -15,17 +14,15 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 
 namespace h3::lora {
 namespace {
 
 constexpr std::size_t kAlign = 256;
-constexpr int kSwigluStrip = 1536;  // 1536 * (ffn + hidden) BF16 = 57.75 MiB: fits SwiGLU + gated delta in one buffer
-constexpr int kPlainStrip = 4096;   // keeps mid <= 3 MiB (L2-hot) and gated delta [4096, hidden] = 42 MiB <= act_bytes
+constexpr int kSwigluStrip = 1536;
+constexpr int kPlainStrip = 4096;
 constexpr int kNormThreads = 256, kWarp = 32, kVec = 8, kMaxNormVecs = 24;
 
 __device__ __forceinline__ int find_mod(const norm::Range* ranges, int count, int row) {
@@ -172,7 +169,6 @@ __global__ void __launch_bounds__(256)
   dst[dst_idx] = detail::pack8_bf16(yv);
 }
 
-// Fallback strided BF16 GEMM when cuBLASLt returns no heuristic for an unaligned shape.
 __global__ void __launch_bounds__(256)
     small_gemm_bf16_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
                            __nv_bfloat16* __restrict__ y, int m, int n, int k, std::int64_t ldx, std::int64_t ldy,
@@ -188,37 +184,6 @@ __global__ void __launch_bounds__(256)
   if (beta != 0.f) val += beta * __bfloat162float(dst);
   dst = __float2bfloat16_rn(val);
 }
-
-struct GemmKey {
-  int dev, m, n, k;
-  std::int64_t ldx, ldy;
-  bool has_ws;
-  bool operator==(const GemmKey&) const = default;
-};
-struct GemmKeyHash {
-  std::size_t operator()(const GemmKey& g) const noexcept {
-    std::size_t h = std::hash<int>{}(g.dev);
-    auto mix = [&](std::int64_t v) { h ^= std::hash<std::int64_t>{}(v) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); };
-    mix(g.m); mix(g.n); mix(g.k); mix(g.ldx); mix(g.ldy); mix(g.has_ws ? 1 : 0);
-    return h;
-  }
-};
-struct CachedAlgo { bool found = false; cublasLtMatmulAlgo_t algo{}; };
-std::mutex g_algo_mu;
-std::unordered_map<GemmKey, CachedAlgo, GemmKeyHash> g_algo_cache;
-
-struct LtDescs {
-  cublasLtMatmulDesc_t op = nullptr;
-  cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
-  cublasLtMatmulPreference_t pref = nullptr;
-  ~LtDescs() {
-    if (pref) cublasLtMatmulPreferenceDestroy(pref);
-    if (c) cublasLtMatrixLayoutDestroy(c);
-    if (b) cublasLtMatrixLayoutDestroy(b);
-    if (a) cublasLtMatrixLayoutDestroy(a);
-    if (op) cublasLtMatmulDescDestroy(op);
-  }
-};
 
 void apply_factor(const Factors& f, const __nv_bfloat16* x, int m, int cols, __nv_bfloat16* y, float beta,
                   const linear::Gate* gate, int gate_row, __nv_bfloat16* mid_buf, void* blas_ws, cudaStream_t stream) {
@@ -298,7 +263,7 @@ void run_branch(std::span<const Factors> factors, linear::Input input, const __n
   }
 }
 
-}  // namespace
+}
 
 void norm_slice(const linear::Norm& norm, __nv_bfloat16* h, int row_begin, int row_count, int width,
                 __nv_bfloat16* out, cudaStream_t stream) {
@@ -337,59 +302,20 @@ void bf16_gemm(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* y,
                std::int64_t ldx, std::int64_t ldy, float alpha, float beta, void* ws, std::size_t ws_size,
                cudaStream_t stream) {
   if (m == 0 || n == 0 || k == 0) return;
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-
-  LtDescs d;
-  linear::check_blas(cublasLtMatmulDescCreate(&d.op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "lora MatmulDescCreate");
-  const cublasOperation_t trans = CUBLAS_OP_T;
-  linear::check_blas(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans)), "lora TRANSA");
-  linear::check_blas(cublasLtMatrixLayoutCreate(&d.a, CUDA_R_16BF, k, n, k), "lora LayoutA");
-  linear::check_blas(cublasLtMatrixLayoutCreate(&d.b, CUDA_R_16BF, k, m, ldx), "lora LayoutB");
-  linear::check_blas(cublasLtMatrixLayoutCreate(&d.c, CUDA_R_16BF, n, m, ldy), "lora LayoutC");
-
-  const GemmKey key{dev, m, n, k, ldx, ldy, ws != nullptr && ws_size > 0};
-  CachedAlgo entry{};
-  bool cached = false;
-  {
-    std::lock_guard<std::mutex> lock(g_algo_mu);
-    if (const auto it = g_algo_cache.find(key); it != g_algo_cache.end()) { entry = it->second; cached = true; }
-  }
-  if (!cached) {
-    linear::check_blas(cublasLtMatmulPreferenceCreate(&d.pref), "lora PrefCreate");
-    if (ws && ws_size > 0)
-      linear::check_blas(cublasLtMatmulPreferenceSetAttribute(d.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                                              &ws_size, sizeof(ws_size)), "lora PrefWs");
-    auto align_of = [](std::int64_t elems) -> std::uint32_t { return (elems * 2) % 16 == 0 ? 16u : 2u; };
-    const std::pair<cublasLtMatmulPreferenceAttributes_t, std::uint32_t> aligns[4] = {
-        {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, align_of(k)},
-        {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, align_of(ldx)},
-        {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, align_of(ldy)},
-        {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, align_of(ldy)},
-    };
-    for (const auto& [attr, val] : aligns)
-      linear::check_blas(cublasLtMatmulPreferenceSetAttribute(d.pref, attr, &val, sizeof(val)), "lora PrefAlign");
-    cublasLtMatmulHeuristicResult_t pick{};
-    int found = 0;
-    const cublasStatus_t st =
-        cublasLtMatmulAlgoGetHeuristic(linear::blas_handle(), d.op, d.a, d.b, d.c, d.c, d.pref, 1, &pick, &found);
-    entry.found = (st == CUBLAS_STATUS_SUCCESS && found > 0);
-    if (entry.found) entry.algo = pick.algo;
-    std::lock_guard<std::mutex> lock(g_algo_mu);
-    g_algo_cache.emplace(key, entry);
-  }
-
-  if (entry.found) {
-    linear::check_blas(cublasLtMatmul(linear::blas_handle(), d.op, &alpha, w, d.a, x, d.b, &beta, y, d.c, y, d.c,
-                                      &entry.algo, ws, ws_size, stream), "lora Matmul");
-    return;
-  }
+  const bool aligned16 = ((k * 2) % 16 == 0) && ((ldx * 2) % 16 == 0) && ((ldy * 2) % 16 == 0);
+  const linear::DenseGemm g{
+      .w = w, .x = x, .y = y, .m = m, .n = n, .k = k,
+      .ab_type = CUDA_R_16BF, .cd_type = CUDA_R_16BF, .compute = CUBLAS_COMPUTE_32F,
+      .ldx = ldx, .ldy = ldy, .alpha = alpha, .beta = beta,
+      .min_align = aligned16 ? 16u : 2u, .workspace = ws, .workspace_bytes = ws_size,
+  };
+  if (linear::try_dense_gemm(g, stream)) return;
   perf::state().note("lora_scalar_gemm", "cublasLt heuristic missed; scalar small_gemm_bf16_kernel");
   small_gemm_bf16_kernel<<<blocks_for(std::size_t(m) * n, 256), 256, 0, stream>>>(x, w, y, m, n, k, ldx, ldy, alpha, beta);
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace detail
+}
 
 std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows) {
   if (factors.empty() || rows <= 0) return 0;
@@ -413,4 +339,4 @@ void branch_gate(std::span<const Factors> factors, linear::Input input, const __
   run_branch(factors, input, x, rows, cols, nullptr, &gate, scratch, stream);
 }
 
-}  // namespace h3::lora
+}

@@ -1,5 +1,3 @@
-// Pure C++ engine orchestration: option resolution, weight/LoRA/codec lifecycle, encode -> pack -> sample -> decode,
-// VRAM parking/eviction, and checkpoint quantization (extern "C" boundary lives in c_api.cpp).
 #include "engine/engine_internal.h"
 
 #include "core/check.h"
@@ -579,8 +577,8 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     ensure_vram(e, codecs.encode_scratch_bytes(neg_geom, true, false, false, false), std::size_t(512) << 20);
     enc_cfg = encoded.encoded;
     enc_cfg->prompt_neg = codecs.encode_prompt(
-        neg_in, neg_geom, e.model.arena, e.stream, /*use_prefix_cache=*/e.options.is_cache,
-        (gazes && e.options.codec_opsd.is_vlm_drop) ? &*gazes : nullptr, /*capture_saliency=*/false,
+        neg_in, neg_geom, e.model.arena, e.stream,  e.options.is_cache,
+        (gazes && e.options.codec_opsd.is_vlm_drop) ? &*gazes : nullptr,  false,
         picture_label_of(e));
     const double neg_ms = since_ms(neg_t0);
     s.prompt_ms += neg_ms, out.encode_ms += neg_ms, pack_src = &*enc_cfg;
@@ -629,8 +627,8 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
           h3_inputs wp_in = s.eff;
           wp_in.prompt = wp_str.c_str();
           win_prompts.push_back(codecs.encode_prompt(
-              wp_in, wp_geom, e.model.arena, e.stream, /*use_prefix_cache=*/e.options.is_cache,
-              (gazes && e.options.codec_opsd.is_vlm_drop) ? &*gazes : nullptr, /*capture_saliency=*/false,
+              wp_in, wp_geom, e.model.arena, e.stream,  e.options.is_cache,
+              (gazes && e.options.codec_opsd.is_vlm_drop) ? &*gazes : nullptr,  false,
               picture_label_of(e)));
         }
         const double sp_ms = since_ms(sp_t0);
@@ -757,7 +755,7 @@ void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out) {
   out.audio_samples = int(e.decoded.audio.size() / 2), out.audio_rate = e.decoded.audio_rate;
 }
 
-}  // namespace
+}
 
 h3_engine* open(const char* const* pairs, int count, h3_progress_fn progress_fn, void* progress_ctx) {
   const auto start = Clock::now();
@@ -925,4 +923,4 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
-}  // namespace h3::engine::detail
+}

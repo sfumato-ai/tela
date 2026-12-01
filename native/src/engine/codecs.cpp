@@ -1,4 +1,3 @@
-// The standalone encode and decode stages: Qwen3-VL text encoder, video VAE encoder/decoder, and transient audio VAE.
 #include "engine/codecs.h"
 #include "engine/stages.h"
 
@@ -39,7 +38,7 @@ namespace fs = std::filesystem;
 struct ResidencyPolicy {
   static constexpr std::size_t k_tight_vram = std::size_t(12) << 30;
   static constexpr std::size_t k_overlap_min_vram = std::size_t(18) << 30;
-  static constexpr std::size_t k_overlap_min_free = std::size_t(7680) << 20;  // 7.5 GiB
+  static constexpr std::size_t k_overlap_min_free = std::size_t(7680) << 20;
   static constexpr std::size_t k_resident_floor = std::size_t(8) << 30;
   static constexpr std::size_t k_overlap_headroom = std::size_t(512) << 20;
 };
@@ -87,7 +86,7 @@ void ensure_arena(Arena& arena, std::size_t need) {
 }
 
 template <class T, class Fallback>
-T take_or_run(std::optional<std::future<T>>& fut, Fallback&& fallback) {
+T await_or_run(std::optional<std::future<T>>& fut, Fallback&& fallback) {
   if (!fut) return fallback();
   T val = fut->get();
   fut.reset();
@@ -101,7 +100,7 @@ void drain_future(std::optional<std::future<T>>& fut) {
   fut.reset();
 }
 
-}  // namespace
+}
 
 struct Codecs::Impl {
   CodecPaths paths;
@@ -116,9 +115,8 @@ struct Codecs::Impl {
   mutable std::unique_ptr<vae::Decoder> video_dec;
   mutable std::unique_ptr<vae::ImageDecoder> image_dec;
   std::unique_ptr<audio_vae::HostModel> audio;
-  mutable std::unique_ptr<audio_vae::DecoderHostModel> audio_dec;  // lazily loaded on first --audio generate render
+  mutable std::unique_ptr<audio_vae::DecoderHostModel> audio_dec;
 
-  // Async CPU prep futures started right before encode_prompt so fit_guide and audio_vae::resample overlap GPU.
   std::optional<std::future<std::vector<std::uint8_t>>> prep_guide_rgb;
   std::optional<std::future<audio_vae::Wave>> prep_sound_wave;
 
@@ -161,7 +159,6 @@ struct Codecs::Impl {
     return prompt_stream;
   }
 
-  // INT8 text weights stream from mmap (~0 anon RAM); W4 buffers ~15 GiB in host RAM.
   bool can_keep_resident() const {
     if (!is_preload_codecs || (vram_budget > 0 && vram_budget <= ResidencyPolicy::k_tight_vram)) return false;
     const std::size_t avail = os::host_mem_available_bytes();
@@ -213,7 +210,7 @@ struct Codecs::Impl {
   }
 
   bool use_image_vae(int video_t) const {
-    // STRICT RULE: 2D MiniMaxH3ImageVAE is strictly for single-frame stills (frames == 1), never video.
+
     return video_t == 1 && !paths.image_vae.empty();
   }
 
@@ -291,7 +288,7 @@ struct Codecs::Impl {
 };
 
 bool should_overlap_encode() {
-  // Never overlap when text encoder is cold/unloaded (disk load would thrash against GPU VAE encode).
+
   if (g_resident_text_count.load(std::memory_order_acquire) <= 0) return false;
   if (parse::parse_bool_env("TELA_ENCODE_OVERLAP", "H3_ENCODE_OVERLAP") == false) return false;
   const std::size_t budget = g_active_vram_budget.load(std::memory_order_acquire);
@@ -353,7 +350,7 @@ void Codecs::finish_encode() {
     const bool had_text = impl_->text != nullptr;
     impl_->set_text(nullptr);
     impl_->video_enc.reset();
-    impl_->audio.reset();
+    impl_->audio.reset();  // perf-lint-ok: gated by !can_keep_resident() for low-RAM hosts
     if (had_text) {
       perf::state().text_evictions.fetch_add(1, std::memory_order_relaxed);
       log("codecs", "evicted text_encoder after encode");
@@ -385,8 +382,7 @@ GazeSet Codecs::gaze(const h3_inputs& in, const Geometry& g, const CodecOpsdSett
 Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream,
                              bool use_prefix_cache, const GazeSet* gazes, bool capture_saliency,
                              std::string_view picture_label) {
-  // When overlapped with Video/Audio VAE encode, DiT arena belongs to the VAE thread and text_encoder
-  // runs on its own non-blocking stream with its own internal temporary arena (~1.22 GiB).
+
   const bool overlapped = g_encode_overlap_count.load(std::memory_order_acquire) > 0;
   if (!overlapped) arena.release();
   cudaStream_t run_stream = overlapped ? impl_->ensure_prompt_stream() : stream;
@@ -403,7 +399,7 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
   std::vector<std::uint8_t> guide_rgb;
   int sampled_count = 0;
   if (g.guide_frames > 0 && in.guide) {
-    // Sample 24 fps guide at 2 fps (every 12th frame) before per-frame fit_guide (~10x lower CPU cost).
+
     const std::size_t raw_frame_bytes = std::size_t(in.guide_height) * in.guide_width * 3;
     std::vector<std::uint8_t> raw_sampled;
     raw_sampled.reserve(std::size_t((g.guide_frames + 11) / 12) * raw_frame_bytes);
@@ -500,7 +496,7 @@ Guide Codecs::encode_guide(const h3_inputs& in, const Geometry& g, Arena& arena,
     impl_->prep_guide_rgb.reset();
     return Guide{};
   }
-  const std::vector<std::uint8_t> rgb = take_or_run(impl_->prep_guide_rgb, [&] {
+  const std::vector<std::uint8_t> rgb = await_or_run(impl_->prep_guide_rgb, [&] {
     return vae::fit_guide(in.guide, g.guide_frames, in.guide_width, in.guide_height, g.guide_feed_width,
                           g.guide_feed_height, g.guide_width, g.guide_height);
   });
@@ -509,7 +505,7 @@ Guide Codecs::encode_guide(const h3_inputs& in, const Geometry& g, Arena& arena,
   ensure_arena(arena, enc.scratch_bytes(g.guide_frames, g.guide_height, g.guide_width));
   std::vector<float> latent = enc.encode_guide(rgb.data(), g.guide_frames, g.guide_height, g.guide_width,
                                                arena.at(0), arena.capacity(), stream);
-  impl_->evict_video_enc();
+  impl_->evict_video_enc();  // perf-lint-ok: gated by !can_keep_resident() for low-RAM hosts
   return Guide{std::move(latent), vae::Encoder::latent_frames(g.guide_frames), g.guide_height / 16, g.guide_width / 16, {}, {}};
 }
 
@@ -518,7 +514,7 @@ Sound Codecs::encode_sound(const h3_inputs& in, const Geometry& g, Arena& arena,
     impl_->prep_sound_wave.reset();
     return Sound{};
   }
-  const audio_vae::Wave wave = take_or_run(impl_->prep_sound_wave, [&] {
+  const audio_vae::Wave wave = await_or_run(impl_->prep_sound_wave, [&] {
     return audio_vae::resample(in.audio, g.sound_cut, in.audio_channels, in.audio_rate);
   });
   impl_->release_text_scratch();
@@ -528,7 +524,7 @@ Sound Codecs::encode_sound(const h3_inputs& in, const Geometry& g, Arena& arena,
   std::vector<std::vector<float>> latents = audio_vae::encode(aud, wave, {ref_crop, tgt_crop}, arena.at(0), stream);
   if (!impl_->can_keep_resident()) {
     std::lock_guard<std::mutex> lock(impl_->state_mu);
-    impl_->audio.reset();
+    impl_->audio.reset();  // perf-lint-ok: gated by !can_keep_resident() for low-RAM hosts
   }
   return Sound{std::move(latents[0]), std::move(latents[1]), ref_crop.steps, tgt_crop.steps};
 }
@@ -572,7 +568,7 @@ std::size_t Codecs::guide_scratch_bytes(const Geometry& g) const {
 
 std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, AudioMode audio_mode) const {
   impl_->release_text_scratch();
-  impl_->evict_video_enc();
+  impl_->evict_video_enc();  // perf-lint-ok: gated by !can_keep_resident() for low-RAM hosts
   std::size_t need = impl_->use_image_vae(t)
                          ? impl_->ensure_image_dec().scratch_bytes(h, w)
                          : impl_->ensure_video_dec().scratch_bytes(t, h, w);
@@ -584,7 +580,7 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
 Decoded Codecs::decode(const model::Result& result, const model::Request& request, const h3_inputs& in,
                        const Geometry& g, Arena& arena, cudaStream_t stream, AudioMode audio_mode) const {
   impl_->release_text_scratch();
-  impl_->evict_video_enc();
+  impl_->evict_video_enc();  // perf-lint-ok: gated by !can_keep_resident() for low-RAM hosts
   Decoded out;
   if (!result.dwd_frames.empty()) {
     out.frame_count = result.dwd_frame_count;
@@ -647,4 +643,4 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
   return out;
 }
 
-}  // namespace h3::engine
+}

@@ -1,4 +1,3 @@
-// geometry(): every size of a render, decided once from the inputs; the encoders and pack both read its answer.
 #include "engine/stages.h"
 
 #include <algorithm>
@@ -14,21 +13,16 @@ namespace {
 
 constexpr double fps = 24, audio_hz = 40;
 constexpr int canvas_multiple = 32, feed_multiple = 16;
-constexpr int canvas_short_edge = 768, canvas_max_pixels = 768 * 1344;  // the reference node's canvas for a video
+constexpr int canvas_short_edge = 768, canvas_max_pixels = 768 * 1344;
 constexpr int audio_vae_rate = 32000, samples_per_step = audio_vae_rate / int(audio_hz);
 
-// The workflow rounds with Python's round(), which sends a half to the even neighbour (11.5 → 12, 20.5 → 20);
-// std::nearbyint does the same in the default rounding mode, so a size that lands on a half comes out equal.
 int round_to(double value, int multiple) { return int(std::nearbyint(value / multiple)) * multiple; }
 
-// LabSize "from image": the guide's shape at a megapixel target (1 MP = 1024²), each side rounded to the multiple.
-std::pair<int, int> fit(int width, int height, double megapixels, int multiple) {
+std::pair<int, int> fit_mp(int width, int height, double megapixels, int multiple) {
   const double scale = std::sqrt(megapixels * 1024 * 1024 / (double(width) * height));
   return {round_to(width * scale, multiple), round_to(height * scale, multiple)};
 }
 
-// The reference node's canvas for a video: a 768 short edge capped at 768 x 1344 pixels, both sides rounded to 32. A feed
-// smaller than the canvas keeps its own size, rounded; a larger one is scaled to the canvas.
 std::pair<int, int> reference_canvas(int width, int height) {
   const double ratio = double(width) / height;
   double w = ratio >= 1 ? canvas_short_edge * ratio : canvas_short_edge, h = ratio >= 1 ? canvas_short_edge : canvas_short_edge / ratio;
@@ -42,10 +36,9 @@ std::pair<int, int> reference_canvas(int width, int height) {
   return {canvas_w, canvas_h};
 }
 
-// H3 clips are 17n + 5 frames: the video VAE packs 4 frames per latent after the first and the model's grid steps by 17.
 int clip_frames(int count) { return (count - 5) / 17 * 17 + 5; }
 
-}  // namespace
+}
 
 std::pair<int, int> size_short_edge(int width, int height, int low, int high) {
   if (width <= 0 || height <= 0 || low <= 0 || high < low)
@@ -104,31 +97,30 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings) {
       refuse("the output size " + std::to_string(in.width) + "x" + std::to_string(in.height) + " is not a positive multiple of 32");
     g.width = in.width, g.height = in.height;
   } else if (has_guide) {
-    std::tie(g.width, g.height) = fit(in.guide_width, in.guide_height, settings.megapixels, canvas_multiple);
+    std::tie(g.width, g.height) = fit_mp(in.guide_width, in.guide_height, settings.megapixels, canvas_multiple);
   } else if (!pics.empty()) {
-    std::tie(g.width, g.height) = fit(pics[0].width, pics[0].height, settings.megapixels, canvas_multiple);
+    std::tie(g.width, g.height) = fit_mp(pics[0].width, pics[0].height, settings.megapixels, canvas_multiple);
   } else if (g.frames == 1) {
-    std::tie(g.width, g.height) = fit(1, 1, settings.megapixels, canvas_multiple);
+    std::tie(g.width, g.height) = fit_mp(1, 1, settings.megapixels, canvas_multiple);
   } else {
-    std::tie(g.width, g.height) = fit(16, 9, settings.megapixels, canvas_multiple);
+    std::tie(g.width, g.height) = fit_mp(16, 9, settings.megapixels, canvas_multiple);
   }
   g.video_t = latent_frames(g.frames);
   g.audio_t = (g.frames == 1) ? 0 : int(std::nearbyint(g.frames / fps * audio_hz));
 
   if (has_guide && g.frames >= 5) {
     g.guide_frames = clip_frames(std::min(in.guide_frames, g.frames));
-    std::tie(g.guide_feed_width, g.guide_feed_height) = fit(in.guide_width, in.guide_height, settings.guide_megapixels, feed_multiple);
+    std::tie(g.guide_feed_width, g.guide_feed_height) = fit_mp(in.guide_width, in.guide_height, settings.guide_megapixels, feed_multiple);
     std::tie(g.guide_width, g.guide_height) = reference_canvas(g.guide_feed_width, g.guide_feed_height);
   }
 
-  // Each sheet is scaled down to its own megapixels, sheet_megapixels, or the output's pixel area, never up, rounded to 32.
   if (settings.sheet_megapixels && (!std::isfinite(*settings.sheet_megapixels) || *settings.sheet_megapixels <= 0))
     refuse("sheet_megapixels must be positive");
   const double default_pixels = settings.sheet_megapixels ? *settings.sheet_megapixels * 1024 * 1024 : double(g.width) * g.height;
   g.sheets.reserve(pics.size());
   for (const h3_picture& pic : pics) {
     if (settings.is_image_model && pic.megapixels <= 0 && !settings.sheet_megapixels) {
-      // ComfyUI MiniMaxH3ImageConditioning: Qwen3-VL sees short edge 1024; Image VAE clamps short edge to [1024, 2048].
+
       const auto [vw, vh] = size_short_edge(pic.width, pic.height, 1024, 2048);
       const auto [qw, qh] = size_short_edge(pic.width, pic.height, 1024, 1024);
       g.sheets.push_back({vw, vh, qw, qh});
@@ -143,10 +135,6 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings) {
   g.sheet_width = g.sheets.empty() ? 0 : g.sheets[0].width;
   g.sheet_height = g.sheets.empty() ? 0 : g.sheets[0].height;
 
-  // The H3 node cuts the clip's sound to the video's duration at its own rate (48 kHz: 146,000 samples for 73 frames),
-  // resamples it to the audio VAE's 32 kHz (the length rounds up: 97,334), and the VAE wrapper then keeps whole steps of it
-  // from the middle: 121 x 800 samples starting at (97,334 mod 800) / 2 = 267. The target is a different read of the same
-  // sound: audio_t steps from sample 0, so the encoders get both windows from this one answer.
   if (in.audio && g.audio_t > 0) {
     if (in.audio_rate <= 0 || in.audio_channels < 1 || in.audio_channels > 2) refuse("the sound needs a sample rate and one or two channels");
     g.sound_cut = int(std::min<double>(in.audio_samples, std::nearbyint(g.frames / fps * in.audio_rate)));
@@ -157,4 +145,4 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings) {
   return g;
 }
 
-}  // namespace h3::engine
+}

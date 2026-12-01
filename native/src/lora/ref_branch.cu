@@ -1,5 +1,3 @@
-// Ref-row-only double-buffered streamed branch LoRA (CodecOPSD).
-// Shares norm_slice, swiglu_strip, gate_slice, and bf16_gemm with branch.cu.
 #include "lora/ref_branch.h"
 #include "lora/lora.h"
 #include "lora/lora_internal.cuh"
@@ -29,8 +27,8 @@ using model::hidden;
 
 constexpr std::size_t align_bytes = 256;
 constexpr int strip_max = 1024;
-constexpr int inner_dim = heads * head_dim;  // 7168
-constexpr int qkv_dim = 3 * inner_dim;       // 21504
+constexpr int inner_dim = heads * head_dim;
+constexpr int qkv_dim = 3 * inner_dim;
 
 struct TargetSpec { const char* suffix; int out_rows, in_cols; };
 constexpr std::array<TargetSpec, 6> targets = {{
@@ -96,7 +94,7 @@ void run_fc2(const RefPair& fc2, const __nv_bfloat16* fc1_chunk, int chunk_begin
   }
 }
 
-}  // namespace
+}
 
 std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, float strength) {
   auto rb = std::unique_ptr<RefBranch>(new RefBranch());
@@ -186,7 +184,7 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, fl
 }
 
 RefBranch::~RefBranch() {
-  if (copy_stream_) cudaStreamSynchronize(copy_stream_);
+  if (copy_stream_) cudaStreamSynchronize(copy_stream_);  // perf-lint-ok: drain copy stream in destructor
   if (start_ev_) cudaEventDestroy(start_ev_);
   for (cudaEvent_t e : copied_) if (e) cudaEventDestroy(e);
   for (cudaEvent_t e : freed_) if (e) cudaEventDestroy(e);
@@ -228,7 +226,7 @@ RefBlock RefBranch::acquire(int block, void* scratch, cudaStream_t compute) {
   const int idx = piece_index_[block];
   auto* ring_base = static_cast<std::byte*>(scratch);
   if (ring_base_ != ring_base || idx != ring_next_ || compute_ != compute) {
-    if (issued_ > released_) CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
+    if (issued_ > released_) CUDA_CHECK(cudaStreamSynchronize(copy_stream_));  // perf-lint-ok: cold ring reset on scratch/stream switch
     CUDA_CHECK(cudaEventRecord(start_ev_, compute));
     CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, start_ev_));
     ring_base_ = ring_base; compute_ = compute; ring_start_ = idx; ring_next_ = idx; issued_ = 0; released_ = 0;
@@ -249,7 +247,7 @@ RefBlock RefBranch::acquire(int block, void* scratch, cudaStream_t compute) {
 }
 
 void RefBranch::sync() const {
-  if (copy_stream_) CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
+  if (copy_stream_) CUDA_CHECK(cudaStreamSynchronize(copy_stream_));  // perf-lint-ok: explicit cold drain before teardown/reuse
   ring_next_ = -1; issued_ = 0; released_ = 0;
 }
 
@@ -301,7 +299,7 @@ void RefBranch::add_fc1(const RefBlock& blk, const linear::Norm& norm2, const __
   Bump b = Bump::over(scratch, scratch_bytes(r_hi - r_lo));
   const ScratchView sv = carve_scratch(b, slot_stride_, max_rank_);
   linear::Norm no_res = norm2;
-  no_res.residual = std::nullopt;  // residual was already applied to h by quantize_norm / norm_slice
+  no_res.residual = std::nullopt;
   for (int r0 = r_lo; r0 < r_hi; r0 += strip_max) {
     const int m = std::min(strip_max, r_hi - r0);
     norm_slice(no_res, const_cast<__nv_bfloat16*>(h), r0, m, hidden, sv.act, stream);
@@ -330,4 +328,4 @@ void RefBranch::add_fc2_gate(const RefBlock& blk, const __nv_bfloat16* fc1_chunk
           carve_scratch(b, slot_stride_, max_rank_), stream, input);
 }
 
-}  // namespace h3::lora
+}

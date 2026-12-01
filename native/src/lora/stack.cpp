@@ -1,4 +1,3 @@
-// Open LoRA files, validate keys and shapes against the model, and upload one linear's factors.
 #include "core/check.h"
 #include "core/math.h"
 #include "lora/lora.h"
@@ -45,7 +44,6 @@ std::optional<float> metadata_alpha(const Safetensors& map, const std::filesyste
 
 bool is_factor_dtype(Dtype d) { return d == Dtype::bf16 || d == Dtype::f16 || d == Dtype::f32; }
 
-// Skip LakonLab pi-H3 DWD head and full-weight DiT overlay tensors bundled alongside LoRA factors.
 bool is_adapter_overlay_tensor(std::string_view name, const std::unordered_map<std::string, const Linear*>& by_key) {
   if (name.starts_with("dwd_")) return true;
   std::string_view bare = name;
@@ -92,7 +90,6 @@ bool has_any_down(const Safetensors& map, std::string_view raw_key) {
   return false;
 }
 
-// Pad runtime :branch ranks > 1 to multiples of 8 so cuBLASLt always matches Tensor Core kernels.
 int padded_rank(Apply apply, int rank) {
   return (apply == Apply::branch && rank > 1) ? int(round_up(std::size_t(rank), std::size_t(8))) : rank;
 }
@@ -117,7 +114,7 @@ void check_factors(const File& file, const Safetensors& map, const Linear& linea
                              std::to_string(linear.rows) + ", " + std::to_string(a.shape[0]) + "]");
 }
 
-}  // namespace
+}
 
 Stack open(std::span<const File> files, std::span<const Linear> linears) {
   std::unordered_map<std::string, const Linear*> by_key;
@@ -225,4 +222,4 @@ std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_v
   return factors;
 }
 
-}  // namespace h3::lora
+}

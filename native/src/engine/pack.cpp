@@ -1,4 +1,3 @@
-// pack(): the DiT's request from the encoded pieces: the packed sequence, the seeded noise and the sigma schedule.
 #include "engine/pack.h"
 
 #include "layout/layout.h"
@@ -23,14 +22,12 @@ using model::audio_streams;
 using model::latent_channels;
 using model::patch;
 
-constexpr int latent_pixels = 16;  // pixels of the output per latent cell
+constexpr int latent_pixels = 16;
 constexpr std::array<int, 5> frames_per_token = {1, 4, 4, 4, 4};
-constexpr double frame_rescale = 5.0 / 3.0;  // time-axis units per pixel frame; one per audio step
+constexpr double frame_rescale = 5.0 / 3.0;
 constexpr std::size_t row_floats = std::size_t(latent_channels) * patch * patch;
 
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error(what); }
-
-// ---- seeded counter-based RNG (Philox-4x32-10 + Box-Muller) ---------------------------------------------------------
 
 using Words = std::array<std::uint32_t, 4>;
 
@@ -65,8 +62,6 @@ std::vector<float> normal(std::size_t count, std::uint64_t seed, std::uint32_t s
   return out;
 }
 
-// ---- packed sequence ------------------------------------------------------------------------------------------------
-
 struct Frame {
   int rows = 0, cols = 0;
   std::vector<double> row_at, col_at;
@@ -100,7 +95,7 @@ int count_kept(std::span<const std::uint8_t> keep) {
 
 struct Sequence {
   std::vector<Segment> segments;
-  std::vector<double> positions;  // [rows, 3]
+  std::vector<double> positions;
   int rows = 0;
 
   void add(Kind kind, int n, int t, int h, int w, bool sparse = false) {
@@ -125,13 +120,13 @@ struct Sequence {
     add(kind, t * f.rows * f.cols, t, f.rows, f.cols);
     emit_video_positions(t, f, cursor, {});
   }
-  // Sparse reference grid (CodecOPSD / PCRG): keeps rows where keep[idx] != 0 with exact 3D RoPE.
+
   void video_sparse(Kind kind, int t, const Frame& f, double cursor, std::span<const std::uint8_t> keep, bool reusable_tail = false) {
     if (keep.empty()) return video(kind, t, f, cursor);
     if (keep.size() != std::size_t(t) * f.rows * f.cols) fail("pack: sparse keep mask size mismatch");
     const int kept = count_kept(keep);
     if (kept <= 0) fail("pack: sparse keep mask keeps 0 tokens");
-    // PCRG CACHE-KV guide tokens use t=1 (with h=t*rows) so layout::regroup places them in the contiguous reusable tail.
+
     add(kind, kept, reusable_tail ? 1 : t, reusable_tail ? t * f.rows : f.rows, f.cols, true);
     emit_video_positions(t, f, cursor, keep);
   }
@@ -141,8 +136,6 @@ struct Sequence {
       for (int k = 0; k < steps; ++k) positions.insert(positions.end(), {cursor + double(k), 0., w});
   }
 };
-
-// ---- rows & validation ----------------------------------------------------------------------------------------------
 
 std::vector<float> patchify(const std::vector<float>& latent, int t, int h, int w) {
   const int rows_h = h / patch, rows_w = w / patch, width = latent_channels * patch * patch;
@@ -287,7 +280,6 @@ struct PackedSequence {
   std::vector<float> cond_video;
 };
 
-// Shared sequence + cond_video builder for both full-sequence pack() (rope_shift=0) and MultiDiffusion windows.
 PackedSequence pack_sequence(const SequenceSlice& s) {
   const int text_rows = int(s.prompt_tags.size());
   Sequence seq;
@@ -376,7 +368,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   if (allow_cfg) set_cfg_fields(r, e, inputs.cfg_scale);
 }
 
-}  // namespace
+}
 
 model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSettings& settings) {
   const Geometry g = geometry(inputs, settings);
@@ -426,7 +418,7 @@ model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSetting
     r.cond_audio = audio_rows(e.sound.reference, e.sound.reference_t);
     augment(r.cond_audio, settings.audio_aug, seed, cond_audio_stream);
   }
-  init_request_noise(r, e, g, eff_audio, inputs, settings, /*allow_cfg=*/true);
+  init_request_noise(r, e, g, eff_audio, inputs, settings,  true);
   return r;
 }
 
@@ -476,8 +468,7 @@ WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audi
     win_t = snap_window_tokens(window_frames);
     if (total_video_t <= win_t) return single();
   } else {
-    // Estimate single-pass DiT VRAM (~400 MiB base + ~78 KiB/row across video, guide, audio, sheet, and text tokens +
-    // ~2.5 GiB non-block weights/ring/margin). Window only on explicit --window-frames or when single-pass exceeds VRAM.
+
     const std::size_t patches = std::size_t(std::max(1, video_h / patch)) * std::size_t(std::max(1, video_w / patch));
     const std::size_t video_tokens = std::size_t(total_video_t) * patches;
     const std::size_t guide_tokens = total_ref_audio_t > 0 ? video_tokens : 0;
@@ -492,22 +483,20 @@ WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audi
     if (fits_vram) return single();
 
     auto_windowed = true;
-    if (effective_vram_budget >= (std::size_t(14) << 30)) win_t = 42;       // 141 f (5.875 s), 235 ticks
-    else if (effective_vram_budget >= (std::size_t(9) << 30)) win_t = 27;  // 90 f (3.75 s), 150 ticks
-    else win_t = 22;                                                       // 73 f (3.04 s), 122 ticks
+    if (effective_vram_budget >= (std::size_t(14) << 30)) win_t = 42;
+    else if (effective_vram_budget >= (std::size_t(9) << 30)) win_t = 27;
+    else win_t = 22;
     if (total_video_t <= win_t) return single();
   }
 
-  // Enforce MiniMax-H3's 5-token (17-frame) phase alignment: stride must be a positive multiple of 5 so
-  // FRAME_PER_TOKEN = (1,4,4,4,4) never shifts phase; default presets pick S = 15 or 30 (exact 85 / 170 audio ticks).
   int stride_t = 0;
   if (window_overlap > 0) {
     const int want_o = std::clamp(int(std::nearbyint(double(window_overlap) * 5.0 / 17.0)), 5, win_t - 5);
     stride_t = std::clamp(((win_t - want_o + 2) / 5) * 5, 5, win_t - 5);
   } else if (win_t >= 27) {
-    stride_t = win_t - 12;  // O = 12 tokens (39 f): W=42 -> S=30, W=27 -> S=15
+    stride_t = win_t - 12;
   } else if (win_t == 22) {
-    stride_t = 15;          // O = 7 tokens (22 f): exact 85-tick audio stride
+    stride_t = 15;
   } else {
     stride_t = std::max(5, ((win_t - 7) / 5) * 5);
   }
@@ -515,7 +504,7 @@ WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audi
 
   std::vector<int> starts;
   for (int s = 0; s + win_t < total_video_t; s += stride_t) starts.push_back(s);
-  const int last_s = total_video_t - win_t;  // guaranteed multiple of 5 since both total_video_t and win_t are 5k+2
+  const int last_s = total_video_t - win_t;
   if (starts.empty() || starts.back() != last_s) starts.push_back(last_s);
 
   const int win_audio = total_audio_t > 0 ? std::min(total_audio_t, window_audio_ticks(win_t)) : 0;
@@ -563,8 +552,6 @@ std::vector<std::string> split_prompt_for_windows(std::string_view prompt, const
     return sv;
   };
 
-  // Explicit per-window delimiter (" || " anywhere, or " | " on single-paragraph prompts).
-  // Never rewrites or parses prompt prose behind the caller's back.
   const std::string_view sep = (prompt.find(" || ") != std::string_view::npos)
                                    ? std::string_view(" || ")
                                    : ((prompt.find('\n') == std::string_view::npos &&
@@ -610,8 +597,6 @@ WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const 
   const bool has_ref_audio = eff_audio != AudioMode::none && g.reference_t > 0;
   const std::uint64_t seed = inputs.seed;
 
-  // Pre-augment the full guide, sheets, and reference audio once so adjacent windows see bit-identical
-  // augmented condition rows on every overlap token.
   std::vector<float> full_guide_rows;
   if (has_guide) {
     full_guide_rows = patchify(e.guide.latent, e.guide.t, e.guide.h, e.guide.w);
@@ -662,8 +647,6 @@ WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const 
     if (plan.is_windowed() && has_guide && !win_keep.empty() && !pcrg.active && count_kept(win_keep) == 0)
       fail("pack_windows: non-uniform sparse guide dropping is not supported with windowed MultiDiffusion; pass --ref-tokens full or increase --window-frames");
 
-    // When is_window_rope_global is true, shift ref_cursor (guide + ref_audio) and target_cursor (video + audio)
-    // together by win.time_origin = time_span(video_begin) so overlapping tokens share identical global temporal RoPE.
     PackedSequence packed = pack_sequence({
         .prompt_tags = win_prompt.tags,
         .sheets = sheets,
@@ -694,7 +677,7 @@ WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const 
     pw.cond_video = std::move(packed.cond_video);
     if (!window_prompts.empty()) pw.text = win_prompt.states;
     if (has_ref_audio && win.ref_audio_len > 0) {
-      // audio_rows stores stream 0 [0..ref_t) then stream 1 [ref_t..2*ref_t), each row audio_in floats wide.
+
       pw.cond_audio.reserve(std::size_t(audio_streams) * win.ref_audio_len * audio_in);
       for (int st = 0; st < audio_streams; ++st) {
         const std::size_t off = (std::size_t(st) * e.sound.reference_t + win.ref_audio_begin) * audio_in;
@@ -706,7 +689,7 @@ WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const 
     ctx.windows.push_back(std::move(pw));
   }
 
-  init_request_noise(ctx.base_request, e, g, eff_audio, inputs, settings, /*allow_cfg=*/!plan.is_windowed());
+  init_request_noise(ctx.base_request, e, g, eff_audio, inputs, settings,  !plan.is_windowed());
   return ctx;
 }
 
@@ -752,7 +735,6 @@ std::vector<float> piflow_sigmas(int steps, float shift_video, float max_raw_t,
   if (min_raw_t < 0.f || max_raw_t > 1.f || min_raw_t >= max_raw_t)
     fail("piflow_sigmas: require 0 <= min_raw_t < max_raw_t <= 1");
 
-  // Matches Lakonik/ComfyUI-piFlow piflow_scheduler.py::get_piflow_schedule bit-for-bit.
   const float end_t = (max_raw_t - min_raw_t) * final_step_size_scale /
                           (float(steps - 1) + final_step_size_scale) +
                       min_raw_t;
@@ -771,4 +753,4 @@ std::vector<float> piflow_sigmas(int steps, float shift_video, float max_raw_t,
   return sigmas;
 }
 
-}  // namespace h3::engine
+}

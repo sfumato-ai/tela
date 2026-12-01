@@ -14,7 +14,6 @@
 namespace h3::model {
 namespace {
 
-// Ranges are sorted by begin; a block skipping the reusable tail touches a clean prefix.
 int count_ranges(const Modulation& mod, int rows) {
   return int(std::count_if(mod.ranges.begin(), mod.ranges.end(), [&](const norm::Range& r) { return r.begin < rows; }));
 }
@@ -44,7 +43,7 @@ linear::Coded run_fc1_swiglu(linear::Format format, linear::Path path, const lin
   return linear::quantize(format, path, linear::Input::plain, b.fc1, rows, fc2.cols, b.codes_fc2, stream, &fc2);
 }
 
-void run_mlp_norm(const Model& model, linear::Format format, const linear::Weight& fc1, const linear::Weight& fc2,
+void run_mlp_block(const Model& model, linear::Format format, const linear::Weight& fc1, const linear::Weight& fc2,
                   std::span<const lora::Factors> fc1_branch, std::span<const lora::Factors> fc2_branch,
                   const linear::Norm& norm, __nv_bfloat16* h, int rows, __nv_bfloat16* y,
                   const linear::Gate* out_gate, const lora::RefBlock* ref_blk, int ref_begin, int ref_end,
@@ -52,7 +51,7 @@ void run_mlp_norm(const Model& model, linear::Format format, const linear::Weigh
   const Buffers& b = model.buffers;
   const linear::Path path = model.profile.precision.linear;
   const bool fused_quant = linear::is_quantized(format);
-  const bool swiglu_ok = can_swiglu(format, fc1, fc2) && fc1_branch.empty();
+  const bool swiglu_ok = can_swiglu(format, fc1, fc2) && fc1_branch.empty();  // perf-lint-ok: fc1 branch LoRA adds delta pre-SwiGLU
   const bool has_ref_fc1 = ref_blk && bool(ref_blk->fc1);
   const bool has_ref_fc2 = ref_blk && bool(ref_blk->fc2);
   const int chunk = (swiglu_ok && !has_ref_fc1 && b.swiglu_chunk > 0) ? b.swiglu_chunk : mlp_rows;
@@ -60,7 +59,7 @@ void run_mlp_norm(const Model& model, linear::Format format, const linear::Weigh
   for (int begin = 0; begin < rows; begin += chunk) {
     const int n = std::min(chunk, rows - begin);
     linear::Coded fc1_in;
-    const bool use_fused_qnorm = fused_quant && fc1_branch.empty();
+    const bool use_fused_qnorm = fused_quant && fc1_branch.empty();  // perf-lint-ok: branch LoRA needs post-norm slice
     perf::state().quant_norm.hit(use_fused_qnorm, !fused_quant ? "bf16" : "branch_lora", !fused_quant);
     if (use_fused_qnorm) {
       fc1_in = linear::quantize_norm(format, path, norm, h, begin, n, fc1.cols, b.codes_fc1, stream, &fc1, b.h2);
@@ -76,7 +75,7 @@ void run_mlp_norm(const Model& model, linear::Format format, const linear::Weigh
     const __nv_bfloat16* fc2_in_ptr = b.fc1;
 
     if (swiglu_ok && !chunk_ref_fc1) {
-      if (fc2_branch.empty() && !chunk_ref_fc2) {
+      if (fc2_branch.empty() && !chunk_ref_fc2) {  // perf-lint-ok: fc2 branch LoRA needs BF16 SwiGLU activations
         bool fused_sq = false;
         coded = run_fc1_swiglu(format, path, fc1_in, fc1, fc2, b, n, stream, &fused_sq);
         perf::state().swiglu_quant.hit(fused_sq, format != linear::Format::int4 ? "mode" : "group_rank", format == linear::Format::int4);
@@ -97,7 +96,6 @@ void run_mlp_norm(const Model& model, linear::Format format, const linear::Weigh
       if (chunk_ref_fc1)
         model.ref_lora->add_fc1(*ref_blk, norm, h, begin, n, ref_begin, ref_end, b.fc1, b.ref_branch_scratch, stream);
       if (format == linear::Format::int4) {
-        // Materialize SwiGLU once into codes_fc2's reserved tail so fast plain quantize and fc2 LoRA share it.
         auto* sw = reinterpret_cast<__nv_bfloat16*>(
             static_cast<std::byte*>(b.codes_fc2) + linear::coded_bytes(format, linear::Input::plain, n, fc2.cols, path));
         lora::swiglu_strip(b.fc1, 0, n, fc2.cols, sw, stream);
@@ -113,7 +111,7 @@ void run_mlp_norm(const Model& model, linear::Format format, const linear::Weigh
       linear::Gate cg = *out_gate;
       cg.begin = begin;
       linear::multiply_gate(format, path, coded, fc2, cg, stream);
-      if (!fc2_branch.empty()) lora::branch_gate(fc2_branch, fc2_in_kind, fc2_in_ptr, n, fc2.cols, cg, b.branch_scratch, stream);
+      if (!fc2_branch.empty()) lora::branch_gate(fc2_branch, fc2_in_kind, fc2_in_ptr, n, fc2.cols, cg, b.branch_scratch, stream);  // perf-lint-ok: overlays gated LoRA onto fused multiply_gate
       if (chunk_ref_fc2) model.ref_lora->add_fc2_gate(*ref_blk, fc2_in_ptr, begin, n, ref_begin, ref_end, cg, b.ref_branch_scratch, stream, fc2_in_kind);
     } else {
       __nv_bfloat16* out = y + std::size_t(begin) * fc2.rows;
@@ -124,7 +122,7 @@ void run_mlp_norm(const Model& model, linear::Format format, const linear::Weigh
   }
 }
 
-}  // namespace
+}
 
 void run_linear(const Model& model, linear::Format format, const linear::Weight& w, std::span<const lora::Factors> branch,
                 const __nv_bfloat16* x, int rows, void* codes, __nv_bfloat16* y, cudaStream_t stream) {
@@ -201,7 +199,7 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
         const int len = std::min(b.qkv_chunk, n - r0);
         linear::Coded coded;
         perf::state().quant_norm.hit(block.branch[0].empty(), "branch_lora", false);
-        if (block.branch[0].empty()) {
+        if (block.branch[0].empty()) {  // perf-lint-ok: qkv_chunk stays fused; branch LoRA needs chunk norm slice
           coded = linear::quantize_norm(precision.weights, precision.linear, norm1, h, r0, len, hidden, b.codes_qkv, stream, &block.qkv, b.h1);
         } else {
           lora::norm_slice(norm1, h, r0, len, hidden, b.h1, stream);
@@ -277,7 +275,7 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
     perf::state().qkv_chunk.hit(false, b.qkv_chunk <= 0 ? "rows<=32k" : "bf16", false);
     {
       perf::Range nvtx_lin("linear");
-      const bool use_fused_qnorm = fused_quant && block.branch[0].empty();
+      const bool use_fused_qnorm = fused_quant && block.branch[0].empty();  // perf-lint-ok: branch LoRA needs post-norm slice
       perf::state().quant_norm.hit(use_fused_qnorm, !fused_quant ? "bf16" : "branch_lora", !fused_quant);
       if (use_fused_qnorm) {
         const linear::Coded coded = linear::quantize_norm(precision.weights, precision.linear, norm1, h, 0, n, hidden, b.codes_qkv, stream, &block.qkv, b.h1);
@@ -311,7 +309,7 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
           linear::quantize(precision.weights, precision.linear, linear::Input::plain, b.attn, n, block.out.cols, b.codes_out, stream, &block.out);
       const linear::Gate attn_gate{.h = h, .table = table + 2 * hidden, .stride = stride, .ranges = ranges, .count = count, .begin = 0};
       linear::multiply_gate(precision.weights, precision.linear, out_coded, block.out, attn_gate, stream);
-      if (!block.branch[1].empty()) lora::branch_gate(block.branch[1], linear::Input::plain, b.attn, n, block.out.cols, attn_gate, b.branch_scratch, stream);
+      if (!block.branch[1].empty()) lora::branch_gate(block.branch[1], linear::Input::plain, b.attn, n, block.out.cols, attn_gate, b.branch_scratch, stream);  // perf-lint-ok: overlays gated LoRA onto fused multiply_gate
       if (ref_active) model.ref_lora->add_out_gate(ref_blk, b.attn, ref_begin, ref_end, attn_gate, b.ref_branch_scratch, stream);
     } else {
       run_linear(model, precision.weights, block.out, block.branch[1], b.attn, n, b.codes_out, b.y, stream);
@@ -324,7 +322,7 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
     const linear::Gate mlp_gate{.h = h, .table = table + 5 * hidden, .stride = stride, .ranges = ranges, .count = count, .begin = 0};
     const bool ref_mlp = ref_active && ref_blk.has_mlp();
     perf::state().mlp_gate.hit(fuse_gate, gate_off, false);
-    run_mlp_norm(model, precision.weights, block.fc1, block.fc2, block.branch[2], block.branch[3], norm2, h, n, b.y,
+    run_mlp_block(model, precision.weights, block.fc1, block.fc2, block.branch[2], block.branch[3], norm2, h, n, b.y,
                  fuse_gate ? &mlp_gate : nullptr, ref_mlp ? &ref_blk : nullptr, ref_begin, ref_end, stream);
     if (!fuse_gate) norm::gate(h, b.y, table + 5 * hidden, stride, ranges, count, hidden, stream);
   }
@@ -336,4 +334,4 @@ void run_block(Model& model, const plan::Position& at, const Modulation& mod, co
   run_block(model, model.weights.blocks[at.block], at, mod, attention, h, stream);
 }
 
-}  // namespace h3::model
+}

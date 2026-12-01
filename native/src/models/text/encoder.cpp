@@ -1,5 +1,3 @@
-// The text encoder's entry points (encoder.h): open keeps tokenizer and host weights (INT8 or W4, pinned when RAM
-// allows else pageable + pinned bounce); encode runs a batch in streamed passes with budget-aware Ring/chunk sizing.
 #include "models/text/encoder.h"
 
 #include "core/arena.h"
@@ -28,7 +26,6 @@
 
 namespace h3::text_encoder {
 
-// Internal entry points implemented in vision.cpp and layer.cpp (keeps vision.h and layer.h signatures unchanged).
 std::size_t vision_bytes_budgeted(std::span<const Span> spans, int max_chunk_patches);
 void run_vision_pieces(Ring& ring, int v_pieces, std::span<const Span> spans, void* scratch, const VisionOut& out,
                        int max_chunk_patches, cudaStream_t stream);
@@ -42,9 +39,9 @@ struct Encoder {
   Tokenizer tokenizer;
   Host host;
   std::size_t vram_budget = 0;
-  Arena arena;                                   // reused across CFG / multi-beat prompts; released before DiT
+  Arena arena;
   mutable std::unique_ptr<Pinned> d2h_stage;
-  mutable std::unique_ptr<Pinned> bounce_stage;  // 2-slot pinned bounce buffer used only when !host.is_pinned()
+  mutable std::unique_ptr<Pinned> bounce_stage;
   Encoder(const std::filesystem::path& checkpoint, const std::filesystem::path& dir, WeightPrecision precision)
       : file(checkpoint),
         tokenizer(dir),
@@ -78,8 +75,6 @@ PassPlan make_pass_plan(WeightPrecision precision, int rows, int vision_rows, in
   const bool is_tight =
       (budget_bytes > 0 && budget_bytes <= k_tight_vram_bytes) || (budget_bytes == 0 && total_vram <= k_auto_tight_total_vram);
 
-  // W4 pieces are <= 262 MiB (~10.5 ms PCIe Gen4 vs ~14 ms compute), so a 2-slot Ring hides H2D at zero
-  // latency cost while saving 262 MiB on every GPU. INT8 uses 3 slots when ample VRAM and 2 slots under tight budget.
   if (precision == WeightPrecision::int4) p.ring_slots = 2;
   else p.ring_slots = is_tight ? 2 : slots;
 
@@ -107,8 +102,6 @@ PassPlan make_pass_plan(WeightPrecision precision, int rows, int vision_rows, in
     else if (total_patches > 16384) p.max_vision_patches = 8192;
   }
 
-  // On long clips (20-60 s, > 64 MiB per DeepStack buffer), stage ds1/ds2 to host after vision so LM phase
-  // keeps only one DeepStack GPU slot (~157 MiB vs 471 MiB at 60 s), cutting 60 s peak below 2,000 MiB bit-identically.
   const std::size_t ds_one_bytes = std::size_t(vision_rows) * row_bytes;
   p.offload_ds12 = (ds_one_bytes > (std::size_t(64) << 20)) && (is_tight || ds_one_bytes > (std::size_t(100) << 20));
   return p;
@@ -116,11 +109,11 @@ PassPlan make_pass_plan(WeightPrecision precision, int rows, int vision_rows, in
 
 struct Stack {
   int prefix_rows = 0, rows = 0;
-  std::vector<Span> spans;                 // vision spans in row order
-  std::vector<std::int32_t> segments;      // clip offsets counted from row prefix_rows
-  std::vector<std::int32_t> text, vision;  // stacked rows of text tokens and merged vision rows
-  std::vector<__nv_bfloat16> embeds;       // [text rows, 5120]
-  std::vector<float2> rope;                // [rows, 64]
+  std::vector<Span> spans;
+  std::vector<std::int32_t> segments;
+  std::vector<std::int32_t> text, vision;
+  std::vector<__nv_bfloat16> embeds;
+  std::vector<float2> rope;
   bool capture_saliency = false;
   int capture_prompt_begin = 0, capture_clip_rows = 0;
 };
@@ -140,8 +133,6 @@ void walk_tokens(const Tokens& t, std::span<const std::uint8_t> vision_keep, OnV
   }
 }
 
-// Appends kept rows into the LM stack while leaving s.spans unpruned so vision produces exact features; dropped vision
-// tokens get row index -1 in s.vision (skipped by scatter) while kept tokens retain their original MRoPE.
 void append_rows(Stack& s, const Tokens& t, std::span<const Picture> pictures, bool is_video,
                  const std::byte* embed_table, std::span<const std::uint8_t> vision_keep) {
   const int base = s.rows;
@@ -223,35 +214,29 @@ std::size_t index_bytes(const Stack& s) {
   return b.bytes();
 }
 
-// Carve non-overlapping attention, MLP gate_up, and MLP down scratch inside one shared lm_work region.
-// All three sub-phases are strictly sequential inside every layer, so qkv/attn never overlap gate_up/w_unpack(250 MiB).
 std::size_t measure_lm_work(WeightPrecision precision, int rows, int attn_chunk, int mlp_chunk_rows) {
   const bool w4 = precision == WeightPrecision::int4;
   Bump ba = Bump::measure();
   ba.alloc<__nv_bfloat16>(std::size_t(rows) * qkv_rows);
   ba.alloc<__nv_bfloat16>(std::size_t(rows) * q_heads * head_dim);
-  ba.alloc<__nv_bfloat16>(std::size_t(attn_chunk) * hidden);  // shared attn_normed / attn_out
+  ba.alloc<__nv_bfloat16>(std::size_t(attn_chunk) * hidden);
   ba.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::plain, attn_chunk, q_heads * head_dim));
-  if (w4) ba.alloc<std::int8_t>(std::size_t(qkv_rows) * hidden);  // max(qkv=50 MiB, o=40 MiB)
+  if (w4) ba.alloc<std::int8_t>(std::size_t(qkv_rows) * hidden);
 
-  // mlp_normed (5120 cols) aliases gate_up (25600 cols) at offset 0: quantize consumes normed into coded
-  // before multiply_swiglu writes gate_up. Likewise mlp_out aliases gate_up after down's quantize reads gate_up.
   Bump bg = Bump::measure();
-  bg.alloc<__nv_bfloat16>(std::size_t(mlp_chunk_rows) * ffn);  // offset 0: shared mlp_normed -> gate_up output
-  if (w4) bg.alloc<std::int8_t>(std::size_t(2) * ffn * hidden);  // 250 MiB gate_up unpack
+  bg.alloc<__nv_bfloat16>(std::size_t(mlp_chunk_rows) * ffn);
+  if (w4) bg.alloc<std::int8_t>(std::size_t(2) * ffn * hidden);
   bg.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::plain, mlp_chunk_rows, hidden));
 
   Bump bd = Bump::measure();
-  bd.alloc<__nv_bfloat16>(std::size_t(mlp_chunk_rows) * ffn);  // offset 0: gate_up input -> mlp_out after quantize
-  if (w4) bd.alloc<std::int8_t>(std::size_t(hidden) * ffn);    // 125 MiB down unpack
+  bd.alloc<__nv_bfloat16>(std::size_t(mlp_chunk_rows) * ffn);
+  if (w4) bd.alloc<std::int8_t>(std::size_t(hidden) * ffn);
   bd.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::swiglu, mlp_chunk_rows, ffn));
 
   const std::size_t out_bf16 = std::size_t(rows) * row_bytes;
   return std::max({ba.bytes(), bg.bytes(), bd.bytes(), out_bf16});
 }
 
-// Device memory of one pass, placed by lifetime in a local arena:
-// phase 0 = vision tower, phase 1 = scatter embeds+merged into h, phase 2 = 50 LM layers.
 struct Layout {
   enum Id {
     ring, prefix_kv, vision_scratch, merged, ds0, ds1, ds2, embeds, h, lm_work, attn_l24, attn_l40, rope, indices, count
@@ -294,7 +279,7 @@ struct PassOut {
 template <class RunLayerFn>
 void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream_t compute, RunLayerFn&& run_layer_fn) {
   const std::size_t slot_bytes = e.host.pieces.slot_bytes;
-  if (!e.bounce_stage || e.bounce_stage->size() < 2 * slot_bytes) e.bounce_stage = std::make_unique<Pinned>(2 * slot_bytes);
+  if (!e.bounce_stage || e.bounce_stage->size() < 2 * slot_bytes) e.bounce_stage = std::make_unique<Pinned>(2 * slot_bytes);  // perf-lint-ok: fixed 2-slot single-layer bounce stage (~1 GiB max)
   std::byte* bounce[2] = {e.bounce_stage->data(), e.bounce_stage->data() + slot_bytes};
   std::byte* dev[2] = {ring_device, ring_device + slot_bytes};
 
@@ -304,7 +289,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
     cudaStream_t copy = nullptr;
     cudaEvent_t start = nullptr, copied[2]{}, freed[2]{};
     ~CudaState() {
-      if (copy) cudaStreamSynchronize(copy);
+      if (copy) cudaStreamSynchronize(copy);  // perf-lint-ok: drain async layer copy stream in destructor
       if (start) cudaEventDestroy(start);
       for (int i = 0; i < 2; ++i) {
         if (copied[i]) cudaEventDestroy(copied[i]);
@@ -442,7 +427,7 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
   std::unique_ptr<Pieces> lm_only_pieces;
   int lm_piece_offset = e.host.vision_piece_count;
   if (s.spans.empty()) {
-    // Pure T2I/T2V (zero sheets, zero guide): skip vision tower and stream only LM layers.
+
     if (e.host.is_pinned()) {
       lm_only_pieces = std::make_unique<Pieces>(
           Pieces{{e.host.pieces.copies.begin() + e.host.vision_piece_count, e.host.pieces.copies.end()},
@@ -465,7 +450,6 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
                       plan.max_vision_patches, stream);
   }
 
-  // Stage ds1 and ds2 off-GPU on long clips so LM phase keeps only one DeepStack GPU slot.
   std::vector<__nv_bfloat16> ds1_host, ds2_host;
   if (plan.offload_ds12 && !s.vision.empty()) {
     const std::size_t elems = std::size_t(s.vision.size()) * hidden;
@@ -489,11 +473,9 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
   auto* const kv_ptr = bf(Layout::prefix_kv);
   const bool w4 = e.host.precision == WeightPrecision::int4;
 
-  // Phase 1: scatter text embeddings and merged vision features into FP32 residual stream h.
   scatter(Scatter::copy, h_ptr, upload(s.embeds, at(Layout::embeds), stream), text, int(s.text.size()), stream);
   if (!s.vision.empty()) scatter(Scatter::copy, h_ptr, vout.merged, vision, int(s.vision.size()), stream);
 
-  // Phase 2: carve non-overlapping sub-phase Scratch views over lm_work.
   const std::size_t lm_bytes = l.slots[Layout::lm_work].bytes;
   std::byte* const lm_base = at(Layout::lm_work);
 
@@ -505,7 +487,7 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
   attn_s.qkv = ba.alloc<__nv_bfloat16>(std::size_t(s.rows) * qkv_rows);
   attn_s.attn = ba.alloc<__nv_bfloat16>(std::size_t(s.rows) * q_heads * head_dim);
   attn_s.normed = ba.alloc<__nv_bfloat16>(std::size_t(plan.attn_chunk) * hidden);
-  attn_s.out = attn_s.normed;  // normed is dead before o_proj writes out
+  attn_s.out = attn_s.normed;
   attn_s.coded = ba.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::plain, plan.attn_chunk, q_heads * head_dim));
   attn_s.w_unpack = w4 ? ba.alloc<std::int8_t>(std::size_t(qkv_rows) * hidden) : nullptr;
 
@@ -513,15 +495,15 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
   Scratch gate_s{};
   gate_s.h = h_ptr;
   gate_s.gate_up = bg.alloc<__nv_bfloat16>(std::size_t(plan.mlp_chunk_rows) * ffn);
-  gate_s.normed = gate_s.gate_up;  // dead after quantize writes coded, before multiply_swiglu writes gate_up
+  gate_s.normed = gate_s.gate_up;
   gate_s.w_unpack = w4 ? bg.alloc<std::int8_t>(std::size_t(2) * ffn * hidden) : nullptr;
   gate_s.coded = bg.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::plain, plan.mlp_chunk_rows, hidden));
 
   Bump bd = Bump::over(lm_base, lm_bytes);
   Scratch down_s{};
   down_s.h = h_ptr;
-  down_s.gate_up = bd.alloc<__nv_bfloat16>(std::size_t(plan.mlp_chunk_rows) * ffn);  // same offset 0 as gate_s.gate_up
-  down_s.out = down_s.gate_up;  // dead after quantize reads gate_up into coded, before multiply writes out
+  down_s.gate_up = bd.alloc<__nv_bfloat16>(std::size_t(plan.mlp_chunk_rows) * ffn);
+  down_s.out = down_s.gate_up;
   down_s.w_unpack = w4 ? bd.alloc<std::int8_t>(std::size_t(hidden) * ffn) : nullptr;
   down_s.coded = bd.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::swiglu, plan.mlp_chunk_rows, ffn));
 
@@ -560,7 +542,6 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
   auto* const final_out = reinterpret_cast<__nv_bfloat16*>(lm_base);
   to_bf16(h_ptr, final_out, std::size_t(s.rows) * hidden, stream);
 
-  // Stage states (+ optional prefix_kv) through a reusable Pinned D2H buffer to avoid pageable page faults.
   const std::size_t states_bytes = std::size_t(s.rows) * hidden * sizeof(__nv_bfloat16);
   const std::size_t kv_bytes = (s.prefix_rows > 0 && need_kv) ? l.slots[Layout::prefix_kv].bytes : 0;
   const std::size_t need_d2h = states_bytes + kv_bytes;
@@ -617,7 +598,7 @@ std::size_t clips_per_pass(const Encoder& e, int prefix_rows, int clip_rows, std
   return std::clamp<std::size_t>((avail - fixed) / per_row / std::max(clip_rows, 1), 1, clips);
 }
 
-}  // namespace
+}
 
 WeightPrecision default_precision() {
   const std::string env = parse::ascii_lower(parse::env_var_any("TELA_TEXT_QUANT", "H3_TEXT_QUANT"));
@@ -757,4 +738,4 @@ Batch encode(Encoder& e, const Picture& sheet, std::span<const Clip> clips, std:
   return encode(e, std::span(&sheet, 1), clips, std::move(cached), stream, save_prefix, picture_label);
 }
 
-}  // namespace h3::text_encoder
+}

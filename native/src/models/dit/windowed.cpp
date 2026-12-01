@@ -1,5 +1,3 @@
-// Overlapping MultiDiffusion windowed rendering: per-step O(1)-VRAM window evaluation, double-buffered pinned H2D/D2H,
-// pyramid blending, GPU-resident sequential overlap pinning, and LCM/Euler stepping.
 #include "models/dit/sampler_internal.h"
 
 #include "core/check.h"
@@ -75,7 +73,6 @@ double overlap_rel_l1(const float* a, int a_beg, int a_len, const float* b, int 
   return mag > 1e-12 ? diff / mag : 0.0;
 }
 
-// Non-FMA float32 blend matching sampler.cu's __fadd_rn(__fmul_rn(a, p), __fmul_rn(b, q)).
 float blend_f32(float a, float p, float b, float q) {
   const volatile float t0 = a * p, t1 = b * q;
   return float(t0) + float(t1);
@@ -117,7 +114,7 @@ struct RestoreReblock {
   std::vector<std::unique_ptr<plan::ReblockCache>> per_win;
   cudaStream_t stream = nullptr;
   ~RestoreReblock() {
-    if (stream) cudaStreamSynchronize(stream);
+    if (stream) cudaStreamSynchronize(stream);  // perf-lint-ok: drain stream before freeing per-window ReblockCache in destructor
     if (slot) slot->sync();
     for (auto& c : per_win) if (c) c->sync();
     per_win.clear();
@@ -153,7 +150,7 @@ struct WinSlots {
   }
 };
 
-}  // namespace
+}
 
 Request make_window_request(const Request& base, const ContextWindow& win) {
   Request r;
@@ -297,7 +294,7 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
       restore_reblock.per_win[0] = std::move(begin_reblock);
       for (std::size_t wi = 1; wi < windows.size(); ++wi) {
         restore_reblock.per_win[wi] = std::make_unique<plan::ReblockCache>();
-        restore_reblock.per_win[wi]->prepare(block_count, sparse, heads, /*use_stage=*/false);
+        restore_reblock.per_win[wi]->prepare(block_count, sparse, heads,  false);
       }
     }
   }
@@ -363,8 +360,7 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
   };
 
   if (has_chain) {
-    // Sequential overlap pinning: keep each window's latents on GPU across all steps (GPU step_lcm/step_euler),
-    // downloading only the final denoised window once to pin into the next window's clean history.
+
     std::vector<float> win_x_v(win_v_floats), win_x_a(win_a_floats), out_v(total_v_floats, 0.f), out_a(total_a_floats, 0.f);
     std::vector<float> clean_v(win_v_floats, 0.f), noise_v(win_v_floats, 0.f), clean_a(win_a_floats, 0.f), noise_a(win_a_floats, 0.f);
     const StepKind win_kind = detail::step_kind_of(base.sampler);
@@ -474,7 +470,6 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
   const std::size_t den_a_slot = (!audio_forced) ? win_a_floats : 0;
   WinSlots slots(win_v_floats, win_a_floats, clean_a_slot, tail_cond_v, tail_cond_a, den_a_slot);
 
-  // Preserve per-window lagged chunked-QKV stats across steps instead of wiping on every window switch.
   const bool save_qkv_stats = b.qkv_chunk > 0 && b.qkv_stats != nullptr && windows.size() > 1;
   const std::size_t qkv_stat_floats = save_qkv_stats ? std::size_t(block_count * 2) * attn::chunked::stats_floats_per_slot(heads) : 0;
   std::vector<std::vector<float>> win_qkv_stats(save_qkv_stats ? windows.size() : 0, std::vector<float>(qkv_stat_floats, 0.f));
@@ -612,4 +607,4 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
   return result;
 }
 
-}  // namespace h3::model
+}

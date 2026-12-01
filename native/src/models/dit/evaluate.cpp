@@ -1,4 +1,3 @@
-// One model evaluation: patch projection, 50 blocks, final head, and denoised latents.
 #include "models/dit/sampler.h"
 
 #include "core/check.h"
@@ -14,7 +13,7 @@ namespace h3::plan {
 void blend_pdd_head_gpu(const __nv_bfloat16* head_bank, const float* bias_bank, std::size_t one_w, std::size_t one_b,
                         int start, int count, const float* host_weights, __nv_bfloat16* out_w, float* out_b,
                         cudaStream_t stream);
-}  // namespace h3::plan
+}
 
 namespace h3::model {
 namespace {
@@ -45,7 +44,7 @@ std::pair<const __nv_bfloat16*, const float*> select_video_head(const Weights& w
     return {w.video_head + std::size_t(span.start) * one_w,
             w.video_head_bias + std::size_t(span.start) * one_b};
   }
-  // bank[k] = raw[0] + raw[k], so the dt-weighted average of GPU bank[start..stop) equals blend_pdd_head with zero sync.
+
   const int count = span.stop - span.start;
   float weights[64];
   float dt_sum = 0.f;
@@ -60,7 +59,7 @@ std::pair<const __nv_bfloat16*, const float*> select_video_head(const Weights& w
   return {w.video_head_dyn, w.video_head_dyn_bias};
 }
 
-}  // namespace
+}
 
 void evaluate(Model& model, const Request& request, int step, const plan::Settings& attention, const float* x_in,
               float* denoised, cudaStream_t stream) {
@@ -183,4 +182,4 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
   }
 }
 
-}  // namespace h3::model
+}

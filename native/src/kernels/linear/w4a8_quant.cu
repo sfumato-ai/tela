@@ -1,6 +1,3 @@
-// W4A8 activation quantization: fused 16-row g=256 (H_256 full-warp) + r=32 lora_down + single-CTA AdaLN/residual
-// prepass, plus generic g=256/128/64 and SwiGLU paths. Quantizes Walsh-Hadamard-rotated activations to symmetric
-// signed INT8 [-127, 127] with per-group FP16 scales, sharing the exact same SVDQuant int4 Weight as W4A4.
 #include "kernels/linear/int4_common.cuh"
 #ifndef TELA_W4A4_BUILDING_SHARED
 #include "core/perf.h"
@@ -15,9 +12,9 @@ namespace {
 using namespace int4::detail;
 
 constexpr int kWarpsQuant = 7;
-constexpr int kQWarpsPerBlock = kWarpsQuant * 4;  // 28 quarter-warps (8 lanes = group-64)
-constexpr int kHWarpsPerBlock = kWarpsQuant * 2;  // 14 half-warps (16 lanes = group-128)
-constexpr int kFWarpsPerBlock = kWarpsQuant;      // 7 full warps (32 lanes = group-256)
+constexpr int kQWarpsPerBlock = kWarpsQuant * 4;
+constexpr int kHWarpsPerBlock = kWarpsQuant * 2;
+constexpr int kFWarpsPerBlock = kWarpsQuant;
 constexpr int kMaxNormPasses = 8;
 
 struct NormArgs {
@@ -43,8 +40,6 @@ __device__ __forceinline__ uint2 quantize_group_s8_pack(const float (&v)[8], __h
   scale_out = s_h;
   const float inv_s = 1.f / __half2float(s_h);
 
-  // Bit-exact CVT-free IEEE-754 round-to-nearest-even via 1.5 * 2^23 (0x4B400000): low 8 bits of
-  // float(x + 12582912.0f) equal two's-complement s8(rint(x)) for x in [-127, 127], avoiding XU F2I stalls.
   std::uint32_t lo = 0, hi = 0;
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
@@ -58,9 +53,8 @@ __device__ __forceinline__ uint2 quantize_group_s8_pack(const float (&v)[8], __h
   return make_uint2(lo, hi);
 }
 
-// Fused 16-row g=256 (H_256 full-warp) + per-group INT8 + r=32 lora_down + single-CTA AdaLN/residual prepass.
 // Matches int4::fused_q256_lora_down_r32_kernel (24.6 KB SMEM, 4 CTAs/SM, 0 spills on sm_86/sm_89), storing 8B/lane
-// coalesced int8 codes so the W4A8 GEMM reads s8 activations with zero extra cuBLASLt lora_down launch.
+
 template <bool HasNorm, bool HasResidual>
 __global__ void __launch_bounds__(256, 4)
     fused_q256_w4a8_lora_down_r32_kernel(__nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,
@@ -72,15 +66,15 @@ __global__ void __launch_bounds__(256, 4)
   if (bm >= rows) return;
 
   const int tid = threadIdx.x;
-  const int wid = tid >> 5;   // 0..7 (8 full warps -> 2 rows each, 32 lanes x 8 elems = 256 cols)
-  const int lane = tid & 31;  // 0..31
-  const int wk = wid >> 2;    // 0..1 (split-K across quarters [0,1] vs [2,3])
-  const int wn = wid & 3;     // 0..3 (WN = 8 -> 1 n8 tile per warp, covering rank=32)
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const int wk = wid >> 2;
+  const int wn = wid & 3;
   const int num_g = cols / kBKQ;
 
-  __shared__ __nv_bfloat16 sX[4][kBMQ * 64];  //  8 KB (16 x 256 BF16; final 2 KB reused as float sRed[16*32])
-  __shared__ __nv_bfloat16 sL[4][kR * 64];    // 16 KB (full 32 x 256 BF16 L_down tile)
-  __shared__ __half sSc[kBMQ];                //  32 B
+  __shared__ __nv_bfloat16 sX[4][kBMQ * 64];
+  __shared__ __nv_bfloat16 sL[4][kR * 64];
+  __shared__ __half sSc[kBMQ];
 
   float inv_rms_row[2] = {0.f, 0.f};
   std::size_t mod_off_row[2] = {0, 0};
@@ -411,7 +405,7 @@ void launch_quantize_norm_generic(int passes, NormArgs a, bool has_residual, __n
   }
 }
 
-}  // namespace
+}
 
 std::size_t coded_bytes(Input input, int rows, int cols, int rank, int group) {
   const int stride = align_stride(rows);
@@ -448,28 +442,17 @@ Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, const We
       if (input == Input::plain && w.lora_down != nullptr)
         perf::state().note("w4a8_unfused_quant", "group/rank mismatch; unfused quant + cublasLt lora_down");
 #endif
-      if (grp == 256) {
+      auto launch_act = [&]<int G>() {
         if (input == Input::swiglu)
-          quantize_act_w4a8_kernel<true, 256>
+          quantize_act_w4a8_kernel<true, G>
               <<<rows, kWarpsQuant * 32, 0, stream>>>(x, w.smooth_scale, codes, s_x, swiglu_buf, rows, cols, stride);
         else
-          quantize_act_w4a8_kernel<false, 256>
+          quantize_act_w4a8_kernel<false, G>
               <<<rows, kWarpsQuant * 32, 0, stream>>>(x, w.smooth_scale, codes, s_x, nullptr, rows, cols, stride);
-      } else if (grp == 128) {
-        if (input == Input::swiglu)
-          quantize_act_w4a8_kernel<true, 128>
-              <<<rows, kWarpsQuant * 32, 0, stream>>>(x, w.smooth_scale, codes, s_x, swiglu_buf, rows, cols, stride);
-        else
-          quantize_act_w4a8_kernel<false, 128>
-              <<<rows, kWarpsQuant * 32, 0, stream>>>(x, w.smooth_scale, codes, s_x, nullptr, rows, cols, stride);
-      } else {
-        if (input == Input::swiglu)
-          quantize_act_w4a8_kernel<true, 64>
-              <<<rows, kWarpsQuant * 32, 0, stream>>>(x, w.smooth_scale, codes, s_x, swiglu_buf, rows, cols, stride);
-        else
-          quantize_act_w4a8_kernel<false, 64>
-              <<<rows, kWarpsQuant * 32, 0, stream>>>(x, w.smooth_scale, codes, s_x, nullptr, rows, cols, stride);
-      }
+      };
+      if (grp == 256) launch_act.template operator()<256>();
+      else if (grp == 128) launch_act.template operator()<128>();
+      else launch_act.template operator()<64>();
       CUDA_CHECK(cudaGetLastError());
       run_lora_down(input == Input::swiglu ? swiglu_buf : x, w, rows, lora_t, stream);
     }
@@ -514,19 +497,17 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
       const int groups = cols / grp;
       const int grps_per_blk = (grp == 256) ? kFWarpsPerBlock : ((grp == 128) ? kHWarpsPerBlock : kQWarpsPerBlock);
       const int passes = (groups + grps_per_blk - 1) / grps_per_blk;
-      if (grp == 256)
-        launch_quantize_norm_generic<1, 256>(passes, args, norm.residual.has_value(), x, w.smooth_scale, begin, rows,
-                                             codes, s_x, smooth_out, cols, stride, stream);
-      else if (grp == 128)
-        launch_quantize_norm_generic<1, 128>(passes, args, norm.residual.has_value(), x, w.smooth_scale, begin, rows,
-                                             codes, s_x, smooth_out, cols, stride, stream);
-      else
-        launch_quantize_norm_generic<1, 64>(passes, args, norm.residual.has_value(), x, w.smooth_scale, begin, rows,
-                                            codes, s_x, smooth_out, cols, stride, stream);
+      auto launch_norm = [&]<int G>() {
+        launch_quantize_norm_generic<1, G>(passes, args, norm.residual.has_value(), x, w.smooth_scale, begin, rows,
+                                           codes, s_x, smooth_out, cols, stride, stream);
+      };
+      if (grp == 256) launch_norm.template operator()<256>();
+      else if (grp == 128) launch_norm.template operator()<128>();
+      else launch_norm.template operator()<64>();
       run_lora_down(smooth_out, w, rows, lora_t, stream);
     }
   }
   return Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, w.rank, grp};
 }
 
-}  // namespace h3::linear::w4a8
+}

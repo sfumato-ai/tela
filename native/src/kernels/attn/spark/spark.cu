@@ -1,5 +1,3 @@
-// Spark's call: validates the arguments, carves the workspace and runs the fused stages in dependency order.
-// docs/attention.md has the semantics.
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/attn/common/ptx.cuh"
@@ -18,7 +16,7 @@ namespace {
 using spark::Buffers;
 using spark::Dims;
 
-constexpr int max_tiles = 65535;  // the key tile ids are 16 bits
+constexpr int max_tiles = 65535;
 
 Dims dims_of(int rows, int heads) {
   Dims dims;
@@ -29,8 +27,6 @@ Dims dims_of(int rows, int heads) {
   return dims;
 }
 
-// Spark keeps topk * n of the n non-sink key tiles (n is the video's whole tiles), at least one and not all, with
-// Python's round (half to even), which is what std::nearbyint does in the default rounding mode.
 int count_topk(float topk, int video_tiles) {
   return std::max(0, std::min(video_tiles - 1, std::max(1, int(std::nearbyint(double(topk) * video_tiles)))));
 }
@@ -62,7 +58,7 @@ int head_group_size(int heads) {
   return env_group > 0 ? std::min(heads, env_group) : heads;
 }
 
-}  // namespace
+}
 
 namespace spark {
 
@@ -120,14 +116,14 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
     for (int h0 = 0; h0 < dims.heads; h0 += group) {
       const int g_heads = std::min(group, dims.heads - h0);
       quantize_qkv_fast(src, dims, a.query_permutation, order, b, h0, g_heads, stream);
-      quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v, /*fuse_pool=*/true, h0, g_heads);
+      quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v,  true, h0, g_heads);
     }
   } else {
     quantize(src, dims, a.query_permutation, a.key_permutation, order, b, stream);
-    quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v, /*fuse_pool=*/false, 0, dims.heads);
+    quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v,  false, 0, dims.heads);
   }
   route(dims, b, stream);
-  run_exact(dims, a.query_permutation, order, b, out, path, stream, /*v_already_fp8=*/is_fp8_v);
+  run_exact(dims, a.query_permutation, order, b, out, path, stream,  is_fp8_v);
 }
 
 void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t* order, void* workspace, __nv_bfloat16* out,
@@ -141,7 +137,7 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
   run_spark_ordered(src, a, order, workspace, out, path, stream);
 }
 
-}  // namespace spark
+}
 
 std::size_t spark_bytes(int rows, int heads) { return spark::carve(nullptr, dims_of(rows, heads)).bytes; }
 
@@ -149,4 +145,4 @@ void run_spark(const Source& src, const SparkArgs& a, void* workspace, __nv_bflo
   spark::run_spark_ordered(src, a, nullptr, workspace, out, stream);
 }
 
-}  // namespace h3::attn
+}

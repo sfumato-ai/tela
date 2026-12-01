@@ -1,8 +1,14 @@
 # `tela` Agent Instructions
 
+## Coding Style & Performance Engineering
+
+Before editing `native/src/` or `native/apps/`, follow both core engineering guides:
+- **[docs/CODING_STYLE.md](docs/CODING_STYLE.md)** — C++20/CUDA architecture, zero-stutter naming (`namespace = noun`, 1–2 word verb), RAII GPU resources, three-tier assertions, and comment/unslop discipline.
+- **[docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md)** — runtime `[tela:perf]` telemetry, static `perf_lint` CI rules, and Nsight Systems profiling.
+
 ## Performance Engineering & Verification Tools
 
-Every PR touching `native/src/` must verify runtime telemetry and pass static perf-lint. See [docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md) for full details.
+Every PR touching `native/src/` must verify runtime telemetry and pass static perf-lint.
 
 ### 1. Static Perf-Lint (`scripts/perf_lint.py`)
 

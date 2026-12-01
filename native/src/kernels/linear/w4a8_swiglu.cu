@@ -1,5 +1,3 @@
-// Fused W4A8 FC1 DualSwiGLU -> FC2 smooth + H_256 + symmetric INT8 quantize + r=32 lora_down.
-// Reuses the 3-stage single-barrier W4A8 mainloop (59.6 KB) + sX0[128*128] BF16 (32 KB) + sSc[128] FP16 (256 B) = 92,672 B.
 #include "kernels/linear/int4_common.cuh"
 
 #include <atomic>
@@ -150,7 +148,7 @@ __global__ void __launch_bounds__(kThreads, 1) swiglu_quant256_r32_kernel(SwiGLU
                          a.fc2_s_stride, bm, bn_grp, tg);
 }
 
-}  // namespace
+}
 
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& fc2, void* fc2_codes_mem,
                                void* scratch_f32, cudaStream_t stream) {
@@ -203,4 +201,4 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
   return Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, fc2.rank, 256};
 }
 
-}  // namespace h3::linear::w4a8
+}

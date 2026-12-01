@@ -1,6 +1,3 @@
-// The streamed load: every tensor of the checkpoint into model.heap (resident prefix [0..R-1]) and pinned host RAM
-// (streamed tail [R..49] + optional offloaded token_refiner), plus runtime :branch LoRA attachment.
-// W4A4 sidecar/self-contained loading and export live in weights_w4a4.cpp.
 #include "core/check.h"
 #include "core/log.h"
 #include "core/math.h"
@@ -29,10 +26,6 @@ namespace h3::model {
 
 namespace detail {
 
-// Double-buffered 2x64 MiB pinned host uploader with a 4-thread memcpy pool so mmap'd large safetensors
-// tensors stream at PCIe wire speed (CPU memcpy into slot s^1 overlaps with GPU DMA from slot s). Falls back
-// cleanly to direct cudaMemcpyAsync if pinned allocation fails. Always joins workers and drains in-flight events
-// in destructor before freeing host buffers.
 class PinnedUploader {
  public:
   static constexpr std::size_t kSlotBytes = std::size_t(64) << 20;
@@ -173,9 +166,8 @@ namespace {
 
 using linear::Format;
 
-// The block linears' INT8 rows are rotated by a 256-wide Hadamard, which is what the kernels undo; any other quant is refused.
 constexpr std::string_view quant_text = R"({"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256})";
-constexpr std::int64_t adaln_rows = 6 * modalities * hidden;  // six tables per modality
+constexpr std::int64_t adaln_rows = 6 * modalities * hidden;
 
 std::string shape_text(const std::vector<std::int64_t>& shape) {
   std::string text = "[";
@@ -205,19 +197,18 @@ linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format tar
   const Format stored = check_linear(l, linear);
   const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, linear.key) > 0;
   const bool is_copy = !is_patched && stored == target;
-  const linear::Weight in = place(is_copy ? l.alloc(linear::weight_bytes(stored, linear.rows, linear.cols)) : l.stage,
+  const linear::Weight in = wrap_weight(is_copy ? l.alloc(linear::weight_bytes(stored, linear.rows, linear.cols)) : l.stage,
                                   stored, linear.rows, linear.cols);
   upload_linear_stored(l, linear, stored, in);
   if (is_copy) return in;
   linear::dequantize_weight(stored, in, l.values, l.stream);
   const std::vector<lora::Factors> factors = lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream);
   lora::fold(l.values, linear.rows, linear.cols, factors, l.stream);
-  const linear::Weight out = place(l.alloc(linear::weight_bytes(target, linear.rows, linear.cols)), target, linear.rows, linear.cols);
+  const linear::Weight out = wrap_weight(l.alloc(linear::weight_bytes(target, linear.rows, linear.cols)), target, linear.rows, linear.cols);
   linear::quantize_weight(target, l.values, is_patched ? std::optional<std::uint64_t>(lora::seed_of(linear.key)) : std::nullopt, out, l.stream);
   return out;
 }
 
-// Load token_refiner's 2 BF16 blocks directly into pinned host RAM (frees 1,470 MiB GPU VRAM on <= 16 GB cards).
 void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Linear>& linears,
                          std::size_t& refiner_idx, void* out_stage) {
   using bf16 = __nv_bfloat16;
@@ -274,19 +265,19 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
         else read_into(*res.file, res.name, reinterpret_cast<bf16*>(dst), std::size_t(lin.rows) * lin.cols);
       } else {
         load_folded_fp32(l, lin);
-        const linear::Weight dev_out = place(out_stage, Format::bf16, lin.rows, lin.cols);
+        const linear::Weight dev_out = wrap_weight(out_stage, Format::bf16, lin.rows, lin.cols);
         linear::quantize_weight(Format::bf16, l.values,
                                 is_patched ? std::optional<std::uint64_t>(lora::seed_of(lin.key)) : std::nullopt,
                                 dev_out, l.stream);
         CUDA_CHECK(cudaMemcpyAsync(dst, dev_out.codes, bytes, cudaMemcpyDeviceToHost, l.stream));
         CUDA_CHECK(cudaStreamSynchronize(l.stream));
       }
-      *weight = place(dst, Format::bf16, lin.rows, lin.cols);
+      *weight = wrap_weight(dst, Format::bf16, lin.rows, lin.cols);
     }
   }
 }
 
-}  // namespace
+}
 
 std::string_view detect_root(const Safetensors& file) {
   if (file.has("adaln_t_table")) return "";
@@ -352,9 +343,7 @@ void drain_uploader(const Load& l) {
   if (l.uploader) l.uploader->drain();
 }
 
-// The AdaLN biases are FP16 in the checkpoint (or F16/BF16/F32 in overlays) and the reference holds them as BF16,
-// so each is rounded to BF16 and then widened to FP32, which is what the projection kernel adds.
-const float* put_adaln_bias(const Load& l, const std::string& name, std::int64_t count) {
+const float* upload_adaln_bias(const Load& l, const std::string& name, std::int64_t count) {
   const ResolvedTensor res = resolve_tensor(l, name);
   expect_float(*res.file, *res.path, res.name, {count});
   std::vector<float> values(static_cast<std::size_t>(count));
@@ -365,7 +354,7 @@ const float* put_adaln_bias(const Load& l, const std::string& name, std::int64_t
   return static_cast<const float*>(to);
 }
 
-linear::Weight place(void* memory, Format format, int rows, int cols) {
+linear::Weight wrap_weight(void* memory, Format format, int rows, int cols) {
   const std::size_t scales = linear::weight_bytes(format, rows, 0);
   const std::size_t codes = linear::weight_bytes(format, rows, cols) - scales;
   auto* bytes = static_cast<std::byte*>(memory);
@@ -374,7 +363,7 @@ linear::Weight place(void* memory, Format format, int rows, int cols) {
 
 Format check_linear(const Load& l, const lora::Linear& linear) {
   const std::string rel = strip_diffusion_prefix(linear.key);
-  const ResolvedTensor res = resolve_tensor(l, rel + ".weight", /*count_hit=*/false);
+  const ResolvedTensor res = resolve_tensor(l, rel + ".weight",  false);
   const std::string stem = res.name.substr(0, res.name.size() - std::string_view(".weight").size());
   const std::vector<std::int64_t> shape{linear.rows, linear.cols};
   const Dtype dtype = res.file->at(res.name).dtype;
@@ -403,7 +392,7 @@ void check_counts(const Load& l) {
 
 void load_folded_fp32(const Load& l, const lora::Linear& linear) {
   const Format stored = check_linear(l, linear);
-  const linear::Weight in = place(l.stage, stored, linear.rows, linear.cols);
+  const linear::Weight in = wrap_weight(l.stage, stored, linear.rows, linear.cols);
   upload_linear_stored(l, linear, stored, in);
   linear::dequantize_weight(stored, in, l.values, l.stream);
   const std::vector<lora::Factors> factors = lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream);
@@ -425,12 +414,12 @@ std::size_t block_header_bytes() {
 void load_block_header(const Load& l, int i, Block& block) {
   using bf16 = __nv_bfloat16;
   const std::string at = "blocks." + std::to_string(i) + ".";
-  block.norm1 = put<bf16>(l, at + "norm1.weight", {hidden});
-  block.norm2 = put<bf16>(l, at + "norm2.weight", {hidden});
-  block.q_norm = put<bf16>(l, at + "attn.q_norm.weight", {head_dim});
-  block.k_norm = put<bf16>(l, at + "attn.k_norm.weight", {head_dim});
-  block.adaln = put<bf16>(l, at + "adaln_proj.linear.weight", {adaln_rows, curve_dim});
-  block.adaln_bias = put_adaln_bias(l, at + "adaln_proj.linear.bias", adaln_rows);
+  block.norm1 = upload<bf16>(l, at + "norm1.weight", {hidden});
+  block.norm2 = upload<bf16>(l, at + "norm2.weight", {hidden});
+  block.q_norm = upload<bf16>(l, at + "attn.q_norm.weight", {head_dim});
+  block.k_norm = upload<bf16>(l, at + "attn.k_norm.weight", {head_dim});
+  block.adaln = upload<bf16>(l, at + "adaln_proj.linear.weight", {adaln_rows, curve_dim});
+  block.adaln_bias = upload_adaln_bias(l, at + "adaln_proj.linear.bias", adaln_rows);
 }
 
 void finish_block(Model& model, Load& l, int i, std::byte* stage_buf) {
@@ -467,7 +456,7 @@ int pick_resident_blocks(std::size_t effective_budget, std::size_t non_block_byt
   return resident;
 }
 
-}  // namespace detail
+}
 
 PddConfig parse_pdd_config(std::string_view config_json, std::int64_t video_out_rows) {
   PddConfig out;
@@ -525,8 +514,6 @@ PddSpan pdd_span(std::span<const float> grid, int pdd_steps, float sigma, float 
   return {start, stop};
 }
 
-// ComfyUI _pdd_head: block 0 is a full head and blocks 1..n-1 are offsets from block 0, so the dt-weighted
-// mean over [start, stop) simplifies to rows[0] + sum_{k=max(start,1)}^{stop-1} (dt_k / sum_dt) * rows[k].
 void blend_pdd_head(std::span<const float> raw, std::size_t stride, std::span<const float> grid,
                     int start, int stop, float* out) {
   if (start < 0 || stop <= start || stride == 0 || std::size_t(stop) * stride > raw.size() ||
@@ -623,8 +610,8 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   model.vram_budget = w4a4.vram_budget;
   const bool offload_refiner = effective_budget < (std::size_t(18) << 30);
 
-  w.curve_table = detail::put<float>(l, "adaln_t_table", {curve_rows, curve_dim});
-  w.inv_freq = detail::put<float>(l, "rope.inv_freq", {rope_freqs});
+  w.curve_table = detail::upload<float>(l, "adaln_t_table", {curve_rows, curve_dim});
+  w.inv_freq = detail::upload<float>(l, "rope.inv_freq", {rope_freqs});
   w.has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
   {
     const auto cfg_it = file.metadata().find("config");
@@ -636,21 +623,20 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
     w.pdd_steps = pdd.steps;
     w.pdd_sigmas = pdd.sigmas;
   }
-  w.video_patch = detail::put<bf16>(l, "video_patch_proj.weight", {hidden, video_in});
-  w.video_patch_bias = detail::put<float>(l, "video_patch_proj.bias", {hidden});
+  w.video_patch = detail::upload<bf16>(l, "video_patch_proj.weight", {hidden, video_in});
+  w.video_patch_bias = detail::upload<float>(l, "video_patch_proj.bias", {hidden});
   if (w.has_audio) {
-    w.audio_patch = detail::put<bf16>(l, "audio_patch_proj.weight", {hidden, audio_in});
-    w.audio_patch_bias = detail::put<float>(l, "audio_patch_proj.bias", {hidden});
+    w.audio_patch = detail::upload<bf16>(l, "audio_patch_proj.weight", {hidden, audio_in});
+    w.audio_patch_bias = detail::upload<float>(l, "audio_patch_proj.bias", {hidden});
   }
-  w.head_norm = detail::put<bf16>(l, "final_layer.norm.weight", {hidden});
-  w.head_adaln = detail::put<bf16>(l, "final_layer.adaln_proj.linear.weight", {2 * hidden, curve_dim});
-  w.head_adaln_bias = detail::put_adaln_bias(l, "final_layer.adaln_proj.linear.bias", 2 * hidden);
+  w.head_norm = detail::upload<bf16>(l, "final_layer.norm.weight", {hidden});
+  w.head_adaln = detail::upload<bf16>(l, "final_layer.adaln_proj.linear.weight", {2 * hidden, curve_dim});
+  w.head_adaln_bias = detail::upload_adaln_bias(l, "final_layer.adaln_proj.linear.bias", 2 * hidden);
   if (w.pdd_steps <= 1) {
-    w.video_head = detail::put<bf16>(l, "final_layer.video_out.weight", {video_in, hidden});
-    w.video_head_bias = detail::put<float>(l, "final_layer.video_out.bias", {video_in});
+    w.video_head = detail::upload<bf16>(l, "final_layer.video_out.weight", {video_in, hidden});
+    w.video_head_bias = detail::upload<float>(l, "final_layer.video_out.bias", {video_in});
   } else {
-    // Pre-sum each single-step PDD head in FP32 (rows[0] + rows[k] for k >= 1) and keep raw FP32 weights/bias
-    // on host so custom multi-interval schedules can blend exact dt-weighted heads into video_head_dyn on demand.
+
     const std::size_t one_w = std::size_t(video_in) * hidden;
     const std::size_t one_b = std::size_t(video_in);
     const std::size_t total_w = std::size_t(w.pdd_steps) * one_w;
@@ -687,10 +673,10 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
                            w.pdd_steps, w.pdd_sigmas.size(), w.has_audio ? "yes" : "no"));
   }
   if (w.has_audio) {
-    w.audio_head = detail::put<bf16>(l, "final_layer.audio_out.weight", {audio_in, hidden});
-    w.audio_head_bias = detail::put<float>(l, "final_layer.audio_out.bias", {audio_in});
+    w.audio_head = detail::upload<bf16>(l, "final_layer.audio_out.weight", {audio_in, hidden});
+    w.audio_head_bias = detail::upload<float>(l, "final_layer.audio_out.bias", {audio_in});
   }
-  w.refiner_norm = detail::put<bf16>(l, "token_refiner.final_norm.weight", {hidden});
+  w.refiner_norm = detail::upload<bf16>(l, "token_refiner.final_norm.weight", {hidden});
 
   const std::vector<lora::Linear> linears = model::linears();
   const std::size_t block_linear_count = std::size_t(block_count) * 4;
@@ -733,16 +719,16 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
     for (int i = 0; i < refiner_block_count; ++i) {
       const std::string at = "token_refiner.blocks." + std::to_string(i) + ".";
       RefinerBlock& block = w.refiner[i];
-      block.norm1 = detail::put<bf16>(l, at + "norm1.weight", {hidden});
-      block.norm2 = detail::put<bf16>(l, at + "norm2.weight", {hidden});
-      block.q_norm = detail::put<bf16>(l, at + "attn.q_norm.weight", {head_dim});
-      block.k_norm = detail::put<bf16>(l, at + "attn.k_norm.weight", {head_dim});
+      block.norm1 = detail::upload<bf16>(l, at + "norm1.weight", {hidden});
+      block.norm2 = detail::upload<bf16>(l, at + "norm2.weight", {hidden});
+      block.q_norm = detail::upload<bf16>(l, at + "attn.q_norm.weight", {head_dim});
+      block.k_norm = detail::upload<bf16>(l, at + "attn.k_norm.weight", {head_dim});
       for (linear::Weight* weight : {&block.qkv, &block.out, &block.fc1, &block.fc2})
         *weight = detail::load_linear(l, linears[refiner_idx++], Format::bf16);
     }
   }
   w.condition = detail::load_linear(l, linears[refiner_idx++], Format::bf16);
-  w.condition.bias = detail::put<bf16>(l, "condition_proj.bias", {hidden});
+  w.condition.bias = detail::upload<bf16>(l, "condition_proj.bias", {hidden});
 
   if (scratch.used() > 0) {
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -828,7 +814,6 @@ void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream
     total_bytes += bytes;
   }
 
-  // Assign spans AFTER w.branch_factors is fully populated so vector reallocation never invalidates spans.
   std::size_t idx = 0;
   auto span_at = [&](std::size_t k) -> std::span<const lora::Factors> {
     if (slices[k].count == 0) return {};
@@ -847,4 +832,4 @@ void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream
   }
 }
 
-}  // namespace h3::model
+}

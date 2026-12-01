@@ -1,4 +1,3 @@
-// Shared cuBLASLt handle, thread-local heuristic cache, and RAII-guarded row-major dense GEMM.
 #include "kernels/linear/blas.h"
 
 #include <stdexcept>
@@ -53,9 +52,14 @@ struct AlgoKeyHash {
   }
 };
 
+struct CachedAlgo {
+  bool found = false;
+  cublasLtMatmulAlgo_t algo{};
+};
+
 constexpr std::size_t k_max_cached_algos = 1024;
 
-}  // namespace
+}
 
 void check_blas(cublasStatus_t status, const char* what) {
   if (status != CUBLAS_STATUS_SUCCESS)
@@ -74,10 +78,8 @@ cublasLtHandle_t blas_handle() {
   return shared.value;
 }
 
-// cuBLASLt is column-major, so row-major y [m, n] = x [m, k] * W^T [k, n] computes column-major
-// y^T [n, m] = W^T_col [n, k] * x^T [k, m] with TRANSA = OP_T (row-major W [n, k] reads as column-major [k, n]).
-void dense_gemm(const DenseGemm& g, cudaStream_t stream) {
-  if (g.m == 0 || g.n == 0 || g.k == 0) return;
+bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
+  if (g.m == 0 || g.n == 0 || g.k == 0) return true;
 
   Descs d;
   check_blas(cublasLtMatmulDescCreate(&d.op, g.compute, CUDA_R_32F), "cublasLtMatmulDescCreate");
@@ -112,10 +114,10 @@ void dense_gemm(const DenseGemm& g, cudaStream_t stream) {
   const AlgoKey key{device, g.m, g.n, g.k, g.batches, ldx, ldy, g.stride_x, g.stride_y, int(g.ab_type), int(g.cd_type),
                     int(g.compute), g.min_align, ws_bytes, g.bias != nullptr, g.beta != 0.f};
 
-  thread_local std::unordered_map<AlgoKey, cublasLtMatmulAlgo_t, AlgoKeyHash> algo_cache;
-  cublasLtMatmulAlgo_t algo{};
+  thread_local std::unordered_map<AlgoKey, CachedAlgo, AlgoKeyHash> algo_cache;
+  CachedAlgo entry{};
   if (const auto it = algo_cache.find(key); it != algo_cache.end()) {
-    algo = it->second;
+    entry = it->second;
   } else {
     check_blas(cublasLtMatmulPreferenceCreate(&d.pref), "cublasLtMatmulPreferenceCreate");
     if (ws_bytes > 0) {
@@ -131,20 +133,25 @@ void dense_gemm(const DenseGemm& g, cudaStream_t stream) {
     }
     cublasLtMatmulHeuristicResult_t pick{};
     int found = 0;
-    check_blas(cublasLtMatmulAlgoGetHeuristic(blas_handle(), d.op, d.w, d.x, d.y, d.y, d.pref, 1, &pick, &found),
-               "cublasLtMatmulAlgoGetHeuristic");
-    if (found == 0)
-      throw std::runtime_error("dense_gemm: cuBLASLt has no algorithm for " + std::to_string(g.m) + " x " +
-                               std::to_string(g.n) + " x " + std::to_string(g.k));
-    algo = pick.algo;
+    const cublasStatus_t st =
+        cublasLtMatmulAlgoGetHeuristic(blas_handle(), d.op, d.w, d.x, d.y, d.y, d.pref, 1, &pick, &found);
+    entry.found = (st == CUBLAS_STATUS_SUCCESS && found > 0);
+    if (entry.found) entry.algo = pick.algo;
     if (algo_cache.size() >= k_max_cached_algos) algo_cache.clear();
-    algo_cache.emplace(key, algo);
+    algo_cache.emplace(key, entry);
   }
+  if (!entry.found) return false;
 
-  const float alpha = 1.f;
-  check_blas(cublasLtMatmul(blas_handle(), d.op, &alpha, g.w, d.w, g.x, d.x, &g.beta, g.y, d.y, g.y, d.y, &algo,
+  check_blas(cublasLtMatmul(blas_handle(), d.op, &g.alpha, g.w, d.w, g.x, d.x, &g.beta, g.y, d.y, g.y, d.y, &entry.algo,
                             g.workspace, ws_bytes, stream),
              "cublasLtMatmul");
+  return true;
 }
 
-}  // namespace h3::linear
+void dense_gemm(const DenseGemm& g, cudaStream_t stream) {
+  if (!try_dense_gemm(g, stream))
+    throw std::runtime_error("dense_gemm: cuBLASLt has no algorithm for " + std::to_string(g.m) + " x " +
+                             std::to_string(g.n) + " x " + std::to_string(g.k));
+}
+
+}

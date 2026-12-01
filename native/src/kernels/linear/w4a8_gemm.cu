@@ -1,4 +1,3 @@
-// Native PTX s8xs4 W4A8 GEMM (128x256x64 CTA, 59.6 KB SMEM <= 64 KB carveout, interleaved unpack, overlapped HFMA2 rescale).
 #include "kernels/linear/int4_common.cuh"
 
 #include <atomic>
@@ -11,13 +10,13 @@ namespace {
 using namespace detail;
 
 struct SmemSvd {
-  alignas(128) __nv_bfloat16 T[kBM * kRankTile];    // 16,384 B
-  alignas(128) __nv_bfloat16 Lup[kBN * kRankTile];  // 32,768 B
+  alignas(128) __nv_bfloat16 T[kBM * kRankTile];
+  alignas(128) __nv_bfloat16 Lup[kBN * kRankTile];
 };
 
 struct SmemEpilogue {
-  // 2-pass 64-row plain/gate staging (33,792 B) and 1-pass DualSwiGLU (34,816 B) keep SmemUnion <= 64 KB.
-  alignas(128) __nv_bfloat16 buf[kBM * 136];  // 34,816 B
+
+  alignas(128) __nv_bfloat16 buf[kBM * 136];
 };
 
 union SmemUnion {
@@ -264,7 +263,7 @@ void launch_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, c
   else dispatch_group<Epilogue, 64>(x, w, y, gate, stream);
 }
 
-}  // namespace
+}
 
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   launch_gemm<EpilogueKind::Plain>(x, w, y, Gate{}, stream);
@@ -278,4 +277,4 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
   launch_gemm<EpilogueKind::DualSwiGLU>(x, w, y, Gate{}, stream);
 }
 
-}  // namespace h3::linear::w4a8
+}

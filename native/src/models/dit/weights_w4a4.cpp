@@ -1,5 +1,3 @@
-// W4A4 SVDQuant weight loading (self-contained checkpoints, SHA-256 sidecar cache, on-the-fly GPU calibration)
-// and single-file self-contained W4A4 checkpoint export.
 #include "core/check.h"
 #include "core/log.h"
 #include "core/math.h"
@@ -97,7 +95,6 @@ std::vector<linear::int4::LayerSpec> build_calib_specs(const std::vector<lora::L
   return specs;
 }
 
-// Bare relative names of the 23 global + 300 block non-linear tensors copied during self-contained W4A4 export.
 std::vector<std::string> verbatim_non_block_rel_names() {
   std::vector<std::string> names = {
       "adaln_t_table",
@@ -135,7 +132,7 @@ std::vector<std::string> verbatim_non_block_rel_names() {
   return names;
 }
 
-}  // namespace
+}
 
 bool has_w4a4_blocks(const Safetensors& file) { return w4a4_block_prefix(file).has_value(); }
 
@@ -288,7 +285,7 @@ int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem
   return resident;
 }
 
-}  // namespace detail
+}
 
 void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const lora::Stack& stack,
                                 const std::filesystem::path& out_path, cudaStream_t stream,
@@ -443,7 +440,7 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
       }
     } else {
       detail::load_folded_fp32(l, lin);
-      const linear::Weight dev_out = detail::place(d_ref_out, Format::bf16, lin.rows, lin.cols);
+      const linear::Weight dev_out = detail::wrap_weight(d_ref_out, Format::bf16, lin.rows, lin.cols);
       linear::quantize_weight(Format::bf16, l.values,
                               is_patched ? std::optional<std::uint64_t>(lora::seed_of(lin.key)) : std::nullopt,
                               dev_out, stream);
@@ -506,4 +503,4 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
                           max_rank, secs, out_path.string()));
 }
 
-}  // namespace h3::model
+}
