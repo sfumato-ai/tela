@@ -19,8 +19,7 @@ constexpr float log2_e = 1.4426950408889634f;
 
 using namespace h3::attn::ptx;
 
-// = 12 mod 32 banks, so 8 consecutive rows hit all 8 distinct 4-bank groups with zero bank conflicts and no XOR wrap.
-// Power-of-two head dims (64, 128) use classic XOR swizzle at zero byte overhead.
+// D=72 pads to 176 B/row (44 banks = 12 mod 32) for conflict-free 8-row smem strides; D=64/128 use swizzle_xor8 at 0 byte overhead.
 template <int D>
 constexpr int k_pad = (D == 72) ? 80 : D;
 
@@ -293,7 +292,7 @@ __device__ __forceinline__ void accumulate_pv(uint32_t v_smem, const uint32_t (&
   }
 }
 
-// - D == 128: 3-slot half-tile ring (48 KB), 4 warps (Br=64) x 2 CTAs/SM = 8 warps/SM, zero register spill.
+// SMEM rings: D=64 uses 3 full stages (48 KB), D=72 uses 2 (44 KB), D=128 uses 3 half-tile slots (48 KB, 4 warps x 2 CTAs/SM, 0 spills).
 template <int D, int warps>
 constexpr int kv_stages_for = (D == 64) ? 3 : (D == 72 ? 2 : 0);
 
@@ -606,7 +605,7 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
   }
 
-  // 2 CTAs fit in SMEM; head_dim 128 uses 4 warps (Br=64) so 2 CTAs fit in 100 KB SMEM with zero register spill.
+  // D<=72 uses 8 warps (Br=128) when 2 CTAs fit in SMEM; D=128 uses 4 warps (Br=64) so 2 CTAs fit in 100 KB SMEM at 0 spills.
   if constexpr (D <= 72) {
     if (smem_per_sm_for_current_device() >= 2 * smem_bytes_for<D, 8> + 1024) {
       if (a.mask == Mask::causal) launch_attend<D, 8, true>(a, stream);

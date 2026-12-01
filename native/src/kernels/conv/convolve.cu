@@ -1,5 +1,6 @@
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/attn/common/ptx.cuh"
 #include "kernels/conv/conv.h"
 
 #include <cutlass/conv/conv3d_problem_size.h>
@@ -89,8 +90,7 @@ struct Tile {
   static_assert(Kernel::WarpCount::kK == 1, "the epilogue reads one K partition per accumulator");
 };
 
-// one 16 x warp_n FP32 slice there (padded by +4 floats per row to avoid bank conflicts), then all 32 lanes read the
-
+// Epilogue reuses freed mainloop smem as 16 x (warp_n + 4) FP32 slices (+4 float pad avoids bank conflicts) for coalesced uint4 FP16 stores.
 template <Format format, class Tile, bool EmitMoments>
 __global__ void __launch_bounds__(Tile::threads) convolve_kernel(typename Tile::Kernel::Params params, Epilogue epilogue) {
   using Kernel = typename Tile::Kernel;
@@ -316,22 +316,14 @@ void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const 
   }
   const Epilogue epilogue{x.scale, w.scale, w.bias, residual, y, out_moments, z * p * q, p * q, in.n * z * p * q, w.k, out_groups};
   constexpr int smem = int(sizeof(typename Kernel::SharedStorage));
-  if constexpr (smem > 49152) {
-    static std::atomic<unsigned> configured_mask{0};
-    int dev = 0;
-    CUDA_CHECK(cudaGetDevice(&dev));
-    const unsigned bit = (dev >= 0 && dev < 32) ? (1u << dev) : 0u;
-    if (bit == 0u || (configured_mask.load(std::memory_order_acquire) & bit) == 0u) {
-      CUDA_CHECK(cudaFuncSetAttribute(convolve_kernel<format, Tile, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-      CUDA_CHECK(cudaFuncSetAttribute(convolve_kernel<format, Tile, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-      if (bit != 0u) configured_mask.fetch_or(bit, std::memory_order_release);
-    }
-  }
   typename Kernel::ThreadblockSwizzle swizzle;
-  if (emit)
+  if (emit) {
+    if constexpr (smem > 49152) attn::ptx::configure_smem<convolve_kernel<format, Tile, true>>(smem);
     convolve_kernel<format, Tile, true><<<swizzle.get_grid_shape(params.grid_tiled_shape), Tile::threads, smem, stream>>>(params, epilogue);
-  else
+  } else {
+    if constexpr (smem > 49152) attn::ptx::configure_smem<convolve_kernel<format, Tile, false>>(smem);
     convolve_kernel<format, Tile, false><<<swizzle.get_grid_shape(params.grid_tiled_shape), Tile::threads, smem, stream>>>(params, epilogue);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -6,6 +6,13 @@
 
 namespace h3::attn {
 
+__host__ __device__ constexpr int key_of(int slot) {
+  return 16 * (slot >> 4) + 4 * ((slot & 7) >> 1) + 2 * ((slot >> 3) & 1) + (slot & 1);
+}
+__host__ __device__ constexpr int slot_of(int key) {
+  return 16 * (key >> 4) + 8 * ((key >> 1) & 1) + 4 * ((key >> 3) & 1) + 2 * ((key >> 2) & 1) + (key & 1);
+}
+
 __device__ __forceinline__ void unpack_bf16x4(uint2 u, float (&x)[4]) {
   x[0] = __uint_as_float(u.x << 16);
   x[1] = __uint_as_float(u.x & 0xffff0000u);
