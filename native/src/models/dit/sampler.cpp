@@ -453,11 +453,7 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
   b.timesteps = timesteps, b.range_count = range_count, b.swiglu_chunk = swiglu_chunk;
   b.latents.video_floats = video_floats, b.latents.floats = floats;
 
-  bool can_chunk_qkv = linear::is_quantized(format);
-  for (const Block& blk : model.weights.blocks) {
-    if (!blk.branch[0].empty()) can_chunk_qkv = false;
-  }
-  const int qkv_chunk = can_chunk_qkv ? plan::resolve_qkv_chunk(attention, rows, model.profile.facts.l2) : 0;
+  const int qkv_chunk = linear::is_quantized(format) ? plan::resolve_qkv_chunk(attention, rows, model.profile.facts.l2) : 0;
   b.qkv_chunk = qkv_chunk;
   b.qkv_cfg_branch = 0;
   b.qkv_stats_valid.fill(false);
@@ -544,19 +540,19 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
             attention_out, attention_out);
 
   const bool large_l2 = model.profile.facts.l2 >= (32ull << 20);
-  bool needs_full_y = !large_l2 || (format != linear::Format::int8 && format != linear::Format::int4) || model.ref_lora != nullptr;
-  bool needs_full_h2 = (format != linear::Format::int8 && format != linear::Format::int4);
+  const bool gate_fast = large_l2 || format == linear::Format::int4;
+  const bool needs_full_y = !gate_fast || !linear::is_quantized(format);
+  int h2_rows = linear::is_quantized(format) ? text : std::max(text, chunk);
   for (const Block& block : model.weights.blocks) {
-    if (!block.branch[1].empty() || !block.branch[2].empty() || !block.branch[3].empty()) needs_full_y = true;
-    if (!block.branch[2].empty()) needs_full_h2 = true;
+    if (!block.branch[2].empty()) h2_rows = std::max(h2_rows, chunk);
     if (format == linear::Format::int4 &&
         !(((block.fc1.group_size == 256 && block.fc1.rank == 32) ||
            (precision.linear != linear::Path::w4a8 && block.fc1.group_size == 128 && block.fc1.rank == 64)) &&
           block.fc1.lora_down != nullptr))
-      needs_full_h2 = true;
+      h2_rows = std::max(h2_rows, swiglu_chunk);
   }
   slots.add(b.y, std::size_t(needs_full_y ? rows : text) * hidden, attention_out, mlp);
-  slots.add(b.h2, std::size_t(needs_full_h2 ? rows : text) * hidden, mlp, mlp);
+  slots.add(b.h2, std::size_t(h2_rows) * hidden, mlp, mlp);
   slots.add(b.codes_fc1,
             std::max(linear::coded_bytes(format, plain, swiglu_chunk, hidden, precision.linear),
                      linear::coded_bytes(bf16, plain, chunk, hidden)),

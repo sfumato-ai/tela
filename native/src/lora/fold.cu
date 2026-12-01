@@ -1,4 +1,4 @@
-// Fold LoRAs into a weight at load, in flag order, with ComfyUI's patch roundings.
+// Fold LoRAs into a weight at load, in flag order, with ComfyUI's BF16 patch roundings.
 #include "core/check.h"
 #include "core/math.h"
 #include "lora/lora.h"
@@ -7,26 +7,17 @@
 #include <string>
 
 namespace h3::lora {
-
 namespace {
 
-constexpr int lanes = 16;                     // threads per side of a block
-constexpr int per_lane = 4;                   // each thread owns a 4 x 4 grid of the tile, spaced `lanes` apart
-constexpr int tile = lanes * per_lane;        // a block's output tile: tile x tile weights
-constexpr int chunk = 32;                     // rank values staged in shared memory at a time
-constexpr int threads = lanes * lanes;
+constexpr int lanes = 16, per_lane = 4, tile = lanes * per_lane, chunk = 32, threads = lanes * lanes;
 
 __device__ float round_bf16(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 
-// One LoRA on the weight, as ComfyUI's lowvram patch does it in BF16, for INT8 and BF16 weights alike (the BF16
-// refiner weights too: their goldens are bit-equal this way and not when the patch runs in FP32). The weight is rounded to
-// BF16 (it already is after an earlier patch), the product B.A is summed in FP32 and rounded to BF16 (what torch.mm returns),
-// scaled and rounded again, and added to the weight with a last rounding. The product is a small tiled matrix multiply
-// that stays in registers, so no weight-sized BF16 scratch is needed. `w` holds FP32 values that are BF16 after a patch.
+// Tiled B*A patch matching ComfyUI LowVramPatch: round(round(w) + round(scale * round(B*A))) in BF16.
 __global__ void __launch_bounds__(threads)
     patch(float* w, const __nv_bfloat16* a, const __nv_bfloat16* b, int rows, int cols, int rank, float scale) {
-  __shared__ float shared_a[chunk][tile];      // A [k, c] for this tile's columns
-  __shared__ float shared_b[chunk][tile + 1];  // B [r, k] for this tile's rows, stored [k][r]; the pad spreads the stores over the banks
+  __shared__ float shared_a[chunk][tile];
+  __shared__ float shared_b[chunk][tile + 1];  // +1 pads stores to avoid bank conflicts
   const int row0 = blockIdx.y * tile, col0 = blockIdx.x * tile, thread = threadIdx.y * lanes + threadIdx.x;
   float sum[per_lane][per_lane] = {};
   for (int k0 = 0; k0 < rank; k0 += chunk) {
@@ -75,8 +66,7 @@ void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaSt
 }
 
 std::uint32_t seed_of(std::string_view key) {
-  // CRC-32 as comfy.utils.string_to_seed writes it out bit by bit: reflected polynomial 0xEDB88320, start and end
-  // with all ones. The table-free loop is plenty for a few hundred short keys.
+  // Reflected CRC-32 matching comfy.utils.string_to_seed.
   std::uint32_t crc = 0xFFFFFFFFu;
   for (const char byte : key) {
     crc ^= static_cast<unsigned char>(byte);

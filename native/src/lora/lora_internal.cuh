@@ -1,5 +1,7 @@
-// Shared BF16 low-rank GEMM, SwiGLU strip materialization, and BF16 vector packing for branch.cu and ref_branch.cu.
+// Shared BF16 low-rank GEMM, gated residual slice, and BF16 packing for branch.cu and ref_branch.cu.
 #pragma once
+
+#include "kernels/linear/linear.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -19,9 +21,9 @@ __device__ __forceinline__ uint4 pack8_bf16(const float (&v)[8]) {
   return raw;
 }
 
-// Materializes silu(gate) * up for rows [row_begin, row_begin + row_count) into [row_count, cols] BF16.
-void swiglu_strip(const __nv_bfloat16* fc1, int row_begin, int row_count, int cols, __nv_bfloat16* out,
-                  cudaStream_t stream);
+// gate.h[row_begin + r] += delta[r] * gate.table[mod(row_begin + r)] for r in [0, row_count).
+void gate_slice(const linear::Gate& gate, const __nv_bfloat16* delta, int row_begin, int row_count, int width,
+                cudaStream_t stream);
 
 // Row-major y [m, n] (ldy) = alpha * x [m, k] (ldx) * w^T [k, n] + beta * y [m, n] in BF16 with FP32 accumulation.
 void bf16_gemm(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* y, int m, int n, int k,
