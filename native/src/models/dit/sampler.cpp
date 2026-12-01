@@ -193,6 +193,17 @@ struct EventPair {
   EventPair& operator=(const EventPair&) = delete;
 };
 
+template <class Fn>
+double elapsed_ms(EventPair& events, cudaStream_t stream, Fn&& work) {
+  CUDA_CHECK(cudaEventRecord(events.marks[0], stream));
+  work();
+  CUDA_CHECK(cudaEventRecord(events.marks[1], stream));
+  CUDA_CHECK(cudaEventSynchronize(events.marks[1]));
+  float ms = 0;
+  CUDA_CHECK(cudaEventElapsedTime(&ms, events.marks[0], events.marks[1]));
+  return double(ms);
+}
+
 struct CfgState {
   Arena arena;
   plan::Resources plan;
@@ -449,10 +460,13 @@ void run_dwd_head(Model& model, const Request& request, const RenderExtra& extra
   }
 }
 
-}
+struct PreparedLayout {
+  std::size_t attn_prefix_bytes = 0, h1_bytes = 0, codes_qkv_bytes = 0, ref_stage_bytes = 0, floats = 0;
+  int steps = 0;
+  bool has_mask = false;
+};
 
-void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
-             cudaStream_t stream) {
+PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan::Settings& attention, Slots& slots) {
   const layout::Layout& layout = request.layout;
   const bool req_cfg = has_request_cfg(request);
   const int rows = req_cfg ? std::max(layout.rows, request.layout_uncond.rows) : layout.rows;
@@ -494,26 +508,25 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
                          linear::coded_bytes(bf16, plain, text, hidden),
                          linear::coded_bytes(bf16, plain, text, text_dim)}),
                256);
-  std::size_t attn_prefix = 0;
+  std::size_t attn_prefix_bytes = 0;
   if (qkv_chunk > 0) {
-    attn_prefix = attn::chunked::dense_workspace_bytes(precision.dense, rows, heads);
+    attn_prefix_bytes = attn::chunked::dense_workspace_bytes(precision.dense, rows, heads);
     if (attention.variant == plan::Variant::spark) {
       const int sparse_n = req_cfg ? std::max(plan::spark_sparse_rows(layout), plan::spark_sparse_rows(request.layout_uncond))
                                    : plan::spark_sparse_rows(layout);
-      attn_prefix = std::max(attn_prefix, attn::chunked::spark_workspace_bytes(rows, sparse_n, heads));
+      attn_prefix_bytes = std::max(attn_prefix_bytes, attn::chunked::spark_workspace_bytes(rows, sparse_n, heads));
     }
-    attn_prefix = round_up(attn_prefix, 256);
-    b.attn_workspace_bytes = attn_prefix + h1_bytes + codes_qkv_bytes + qkv_bytes;
+    attn_prefix_bytes = round_up(attn_prefix_bytes, 256);
+    b.attn_workspace_bytes = attn_prefix_bytes + h1_bytes + codes_qkv_bytes + qkv_bytes;
   } else {
-    attn_prefix = std::max(attn::workspace_bytes(precision.dense, rows, heads), h1_bytes + codes_qkv_bytes);
+    attn_prefix_bytes = std::max(attn::workspace_bytes(precision.dense, rows, heads), h1_bytes + codes_qkv_bytes);
     if (attention.variant == plan::Variant::spark)
-      attn_prefix = std::max(attn_prefix, attn::workspace_bytes(precision.sparse, rows, heads));
-    attn_prefix = round_up(attn_prefix, 256);
-    b.attn_workspace_bytes = attn_prefix + qkv_bytes;
+      attn_prefix_bytes = std::max(attn_prefix_bytes, attn::workspace_bytes(precision.sparse, rows, heads));
+    attn_prefix_bytes = round_up(attn_prefix_bytes, 256);
+    b.attn_workspace_bytes = attn_prefix_bytes + qkv_bytes;
   }
   const bool has_mask = !request.mask_audio.empty() || !request.mask_video.empty();
 
-  Slots slots;
   slots.add(b.latents.noise, floats, setup, head);
   slots.add(b.latents.clean, floats, setup, head);
   slots.add(b.latents.mask, has_mask ? floats : 0, setup, head);
@@ -594,20 +607,24 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
   slots.add(b.ref_branch_scratch, model.ref_lora ? model.ref_lora->scratch_bytes(ref_rows) : 0, attention_in, mlp);
   slots.add(b.head_adaln, std::size_t(timesteps) * 2 * hidden, head, head);
   slots.add(b.head_rows, std::max(std::size_t(video_floats), request.audio.size()), head, head);
+  return {attn_prefix_bytes, h1_bytes, codes_qkv_bytes, refiner_stage_bytes(model, text), floats, steps, has_mask};
+}
 
-  const std::size_t ref_stage = refiner_stage_bytes(model, text);
-  const std::size_t dit_peak = slots.peak() + round_up(ref_stage, std::size_t(256));
+void allocate_dit_heap(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
+                       const PreparedLayout& pl, Slots& slots, cudaStream_t stream) {
+  Buffers& b = model.buffers;
+  const std::size_t dit_peak = slots.peak() + round_up(pl.ref_stage_bytes, std::size_t(256));
   const std::size_t extra_vram =
-      cfg_vram_bytes(request, attention, steps, floats) + dwd_capture_bytes(layout, !request.dwd_adapter.empty());
+      cfg_vram_bytes(request, attention, pl.steps, pl.floats) + dwd_capture_bytes(request.layout, !request.dwd_adapter.empty());
   std::size_t free_vram = 0, total_vram = 0;
   CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
-  const std::size_t hw_budget = free_vram + model.arena.capacity() + model.heap.mapped();
+  const std::size_t hw_budget_bytes = free_vram + model.arena.capacity() + model.heap.mapped();
   constexpr std::size_t ctx_overhead = std::size_t(450) << 20;
   const std::size_t fixed_vram = ctx_overhead + model.branch_heap.mapped();
   const std::size_t cap = model.vram_budget > fixed_vram ? model.vram_budget - fixed_vram : 0;
-  const std::size_t raw_budget = model.vram_budget > 0 ? std::min(hw_budget, cap) : hw_budget;
-  const std::size_t budget = raw_budget > extra_vram ? raw_budget - extra_vram : 0;
-  constexpr std::size_t safety = std::size_t(512) << 20;
+  const std::size_t raw_budget_bytes = model.vram_budget > 0 ? std::min(hw_budget_bytes, cap) : hw_budget_bytes;
+  const std::size_t budget_bytes = raw_budget_bytes > extra_vram ? raw_budget_bytes - extra_vram : 0;
+  constexpr std::size_t safety_bytes = std::size_t(512) << 20;
   const std::size_t heap_used = model.heap.used();
 
   auto commit_resident = [&](std::size_t keep_bytes, std::size_t floor_bytes) {
@@ -618,12 +635,12 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
     }
     slots.place_into(model.arena, floor_bytes);
   };
-  const bool fits_with_stage = heap_used == 0 || heap_used + std::max(dit_peak, stage_bytes) + safety <= budget;
-  if (fits_with_stage || heap_used + dit_peak + safety <= budget) {
+  const bool fits_with_stage = heap_used == 0 || heap_used + std::max(dit_peak, stage_bytes) + safety_bytes <= budget_bytes;
+  if (fits_with_stage || heap_used + dit_peak + safety_bytes <= budget_bytes) {
     model.resident_blocks = block_count;
     model.stream_pieces = {};
-    if (ref_stage > 0) {
-      const std::size_t slot_b = round_up(ref_stage, std::size_t(512)) / 2;
+    if (pl.ref_stage_bytes > 0) {
+      const std::size_t slot_b = round_up(pl.ref_stage_bytes, std::size_t(512)) / 2;
       slots.add(b.stream_ring, 2 * slot_b, setup, head);
       model.stream_pieces.slot_bytes = slot_b;
     }
@@ -632,7 +649,7 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
     const Weights& w = model.weights;
     std::size_t max_block = 0;
     for (int i = 0; i < block_count; ++i) max_block = std::max(max_block, w.block_bytes[i]);
-    const std::size_t slot_bytes = std::max(round_up(max_block, std::size_t(256)), round_up(ref_stage, std::size_t(512)) / 2);
+    const std::size_t slot_bytes = std::max(round_up(max_block, std::size_t(256)), round_up(pl.ref_stage_bytes, std::size_t(512)) / 2);
     const std::size_t ring_bytes = 2 * slot_bytes;
     slots.add(b.stream_ring, ring_bytes, setup, head);
     const std::size_t arena_bytes = slots.peak();
@@ -640,14 +657,14 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
     int resident = 0;
     for (int r = block_count - 1; r >= 0; --r) {
       const std::size_t keep = r > 0 ? w.block_offset[r] : w.non_block_bytes;
-      if (keep + arena_bytes + safety <= budget) { resident = r; break; }
+      if (keep + arena_bytes + safety_bytes <= budget_bytes) { resident = r; break; }
     }
     const std::size_t keep_bytes = resident > 0 ? w.block_offset[resident] : w.non_block_bytes;
-    if (keep_bytes + arena_bytes + safety > budget) {
+    if (keep_bytes + arena_bytes + safety_bytes > budget_bytes) {
       log("dit_stream",
           std::format("warning: tight VRAM even at resident=0 (keep_mib={:.1f} arena_mib={:.1f} safety_mib={:.1f} budget_mib={:.1f})",
                       double(keep_bytes) / (1024.0 * 1024.0), double(arena_bytes) / (1024.0 * 1024.0),
-                      double(safety) / (1024.0 * 1024.0), double(budget) / (1024.0 * 1024.0)));
+                      double(safety_bytes) / (1024.0 * 1024.0), double(budget_bytes) / (1024.0 * 1024.0)));
     }
     model.resident_blocks = resident;
     commit_resident(keep_bytes, 0);
@@ -663,46 +680,27 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
                     double(model.arena.capacity()) / (1024.0 * 1024.0), double(model.heap.mapped()) / (1024.0 * 1024.0)));
   }
   auto* ws = static_cast<std::byte*>(b.attn_workspace);
-  if (qkv_chunk > 0) {
-    b.h1 = reinterpret_cast<__nv_bfloat16*>(ws + attn_prefix);
-    b.codes_qkv = ws + attn_prefix + h1_bytes;
-    b.qkv = reinterpret_cast<__nv_bfloat16*>(ws + attn_prefix + h1_bytes + codes_qkv_bytes);
+  if (b.qkv_chunk > 0) {
+    b.h1 = reinterpret_cast<__nv_bfloat16*>(ws + pl.attn_prefix_bytes);
+    b.codes_qkv = ws + pl.attn_prefix_bytes + pl.h1_bytes;
+    b.qkv = reinterpret_cast<__nv_bfloat16*>(ws + pl.attn_prefix_bytes + pl.h1_bytes + pl.codes_qkv_bytes);
   } else {
     b.h1 = reinterpret_cast<__nv_bfloat16*>(ws);
-    b.codes_qkv = ws + h1_bytes;
-    b.qkv = reinterpret_cast<__nv_bfloat16*>(ws + attn_prefix);
+    b.codes_qkv = ws + pl.h1_bytes;
+    b.qkv = reinterpret_cast<__nv_bfloat16*>(ws + pl.attn_prefix_bytes);
   }
-  if (!has_mask) b.latents.mask = nullptr;
+  if (!pl.has_mask) b.latents.mask = nullptr;
 }
 
-Result render(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
-  RenderExtra extra;
-  if (has_request_cfg(request)) {
-    extra.text_uncond = request.text_uncond;
-    extra.layout_uncond = &request.layout_uncond;
-    extra.cfg_scale = request.cfg_scale;
-  }
-  if (!request.dwd_adapter.empty()) extra.dwd_adapter = request.dwd_adapter;
-  return render_ext(model, request, attention, extra, stream);
-}
-
-Result render_ext(Model& model, const Request& request, const plan::Settings& attention, const RenderExtra& extra,
-                  cudaStream_t stream) {
-  using detail::upload;
-  const layout::Layout& layout = request.layout;
-  const int text = detail::text_rows(request), steps = int(request.sigmas.size()) - 1;
-  const StepKind step_kind = extra.step_override.value_or(detail::step_kind_of(request.sampler));
-  const bool has_cfg =
-      extra.cfg_scale > 1.0f && !extra.text_uncond.empty() && extra.layout_uncond != nullptr && extra.layout_uncond->rows > 0;
-  const int text_u = has_cfg ? int(extra.text_uncond.size() / text_dim) : 0;
-  const bool has_dwd = extra.dwd_head != nullptr || !extra.dwd_adapter.empty();
-
+void init_sampler_state(Model& model, const Request& request, const RenderExtra& extra, const plan::Settings& attention,
+                        StepKind step_kind, bool has_cfg, int text_u, bool has_dwd, CfgState& cfg, cudaStream_t stream) {
+  const int steps = int(request.sigmas.size()) - 1;
   const bool cfg_unsized = has_cfg && (!has_request_cfg(request) ||
                                        request.layout_uncond.rows != extra.layout_uncond->rows ||
                                        int(request.text_uncond.size() / text_dim) != text_u);
   bool dwd_unsized = false;
   if (has_dwd && request.dwd_adapter.empty()) {
-    const std::size_t need_dwd = dwd_capture_bytes(layout, true);
+    const std::size_t need_dwd = dwd_capture_bytes(request.layout, true);
     std::size_t free_b = 0, total_b = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
     dwd_unsized = free_b < need_dwd + (std::size_t(256) << 20);
@@ -719,41 +717,20 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
     prepare(model, sized, attention, 0, stream);
   }
 
-  Buffers& b = model.buffers;
-  b.qkv_stats_valid.fill(false);
-  b.qkv_cfg_branch = 0;
-  const std::size_t video_floats = b.latents.video_floats, floats = b.latents.floats;
+  model.buffers.qkv_stats_valid.fill(false);
+  model.buffers.qkv_cfg_branch = 0;
   upload_request_inputs(model, request, step_kind, steps, stream);
   detail::init_render_tables(model, request, attention, stream);
+  if (has_cfg) prepare_cfg_state(model, request, extra, attention, steps, text_u, model.buffers.latents.floats, cfg, stream);
+}
 
-  Result result;
-  EventPair events;
-  auto elapsed = [&](auto&& work) {
-    CUDA_CHECK(cudaEventRecord(events.marks[0], stream));
-    work();
-    CUDA_CHECK(cudaEventRecord(events.marks[1], stream));
-    CUDA_CHECK(cudaEventSynchronize(events.marks[1]));
-    float ms = 0;
-    CUDA_CHECK(cudaEventElapsedTime(&ms, events.marks[0], events.marks[1]));
-    return double(ms);
-  };
-
-  CfgState cfg;
-  if (has_cfg) prepare_cfg_state(model, request, extra, attention, steps, text_u, floats, cfg, stream);
-
-  result.refiner_ms = elapsed([&] {
-    run_refiner(model, b.text_states, text, b.text, stream);
-    if (has_cfg) {
-      if (text_u != text) detail::init_text_tables(model, text_u, stream);
-      CUDA_CHECK(cudaMemcpyAsync(b.text_states, extra.text_uncond.data(),
-                                 extra.text_uncond.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
-      run_refiner(model, b.text_states, text_u, cfg.text, stream);
-    }
-  });
-
-  Arena dwd_cap_arena;
-  DwdCapture dwd_capture{};
-  const int dwd_video_rows = video_segment_rows(layout);
+void run_denoise_loop(Model& model, const Request& request, const RenderExtra& extra, const plan::Settings& attention,
+                      StepKind step_kind, bool has_cfg, bool has_dwd, CfgState& cfg, Arena& dwd_cap_arena,
+                      DwdCapture& dwd_capture, Result& result, EventPair& events, cudaStream_t stream) {
+  Buffers& b = model.buffers;
+  const int steps = int(request.sigmas.size()) - 1;
+  const int dwd_video_rows = video_segment_rows(request.layout);
+  const std::size_t floats = b.latents.floats;
 
   StepCacheRunner cache;
   cache.init(model, request, attention);
@@ -761,7 +738,7 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
   for (int step = 0; step < steps; ++step) {
     perf::Range nvtx_step("dit_step");
     const bool skip = cache.should_skip(attention, step, steps);
-    result.step_ms.push_back(elapsed([&] {
+    result.step_ms.push_back(elapsed_ms(events, stream, [&] {
       if (skip) {
         cache.run_cached_step(attention, step_kind, request, b, step, stream);
         return;
@@ -769,7 +746,7 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
       mask_input(request, b.latents, step, b.x, b.x_in, stream);
       const DwdCapture* cap_ptr = nullptr;
       if (has_dwd && step == steps - 1 && dwd_video_rows > 0) {
-        dwd_cap_arena.resize(dwd_capture_bytes(layout, true));
+        dwd_cap_arena.resize(dwd_capture_bytes(request.layout, true));
         Bump da = Bump::over(dwd_cap_arena.at(0), dwd_cap_arena.capacity());
         dwd_capture.video_h = da.alloc<__nv_bfloat16>(std::size_t(dwd_video_rows) * hidden, 256);
         dwd_capture.t_emb = da.alloc<float>(curve_dim, 256);
@@ -795,6 +772,58 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
     }
     cache.log_step(attention, step, steps, skip, result.step_ms.back());
   }
+}
+
+}
+
+void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
+             cudaStream_t stream) {
+  Slots slots;
+  const PreparedLayout pl = size_dit_buffers(model, request, attention, slots);
+  allocate_dit_heap(model, request, attention, stage_bytes, pl, slots, stream);
+}
+
+Result render(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
+  RenderExtra extra;
+  if (has_request_cfg(request)) {
+    extra.text_uncond = request.text_uncond;
+    extra.layout_uncond = &request.layout_uncond;
+    extra.cfg_scale = request.cfg_scale;
+  }
+  if (!request.dwd_adapter.empty()) extra.dwd_adapter = request.dwd_adapter;
+  return render_ext(model, request, attention, extra, stream);
+}
+
+Result render_ext(Model& model, const Request& request, const plan::Settings& attention, const RenderExtra& extra,
+                  cudaStream_t stream) {
+  const int text = detail::text_rows(request);
+  const StepKind step_kind = extra.step_override.value_or(detail::step_kind_of(request.sampler));
+  const bool has_cfg =
+      extra.cfg_scale > 1.0f && !extra.text_uncond.empty() && extra.layout_uncond != nullptr && extra.layout_uncond->rows > 0;
+  const int text_u = has_cfg ? int(extra.text_uncond.size() / text_dim) : 0;
+  const bool has_dwd = extra.dwd_head != nullptr || !extra.dwd_adapter.empty();
+
+  CfgState cfg;
+  init_sampler_state(model, request, extra, attention, step_kind, has_cfg, text_u, has_dwd, cfg, stream);
+
+  Buffers& b = model.buffers;
+  const std::size_t video_floats = b.latents.video_floats, floats = b.latents.floats;
+  Result result;
+  EventPair events;
+  result.refiner_ms = elapsed_ms(events, stream, [&] {
+    run_refiner(model, b.text_states, text, b.text, stream);
+    if (has_cfg) {
+      if (text_u != text) detail::init_text_tables(model, text_u, stream);
+      CUDA_CHECK(cudaMemcpyAsync(b.text_states, extra.text_uncond.data(),
+                                 extra.text_uncond.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+      run_refiner(model, b.text_states, text_u, cfg.text, stream);
+    }
+  });
+
+  Arena dwd_cap_arena;
+  DwdCapture dwd_capture{};
+  run_denoise_loop(model, request, extra, attention, step_kind, has_cfg, has_dwd, cfg, dwd_cap_arena, dwd_capture,
+                   result, events, stream);
 
   result.video.resize(video_floats);
   result.audio.resize(floats - video_floats);

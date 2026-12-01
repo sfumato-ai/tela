@@ -205,7 +205,7 @@ struct WindowDesc {
   int q_off, q_len, k_off, k_len;
 };
 
-// Rectangular indexed FlashAttention-2 (head_dim=64, 4 warps/CTA, ~9 KB SMEM, 0 spills): handles both
+// Rectangular indexed FlashAttention-2 (head_dim=64, 4 warps/CTA, ~9 KB SMEM, 0 spills): handles both window and global-token queries.
 
 __global__ void __launch_bounds__(128)
 dwd_indexed_attn_kernel(const __nv_bfloat16* __restrict__ q_ring, const __nv_bfloat16* __restrict__ k_ring,
@@ -432,12 +432,12 @@ struct DwdScratch {
   std::uint8_t* d_rgb;
 };
 
-DwdScratch carve_dwd_scratch(Bump& b, int total_rows, int dit_rows, int max_block_rows, std::size_t proj_buf_elems,
+DwdScratch carve_dwd_scratch(Bump& b, int total_rows, int rows, int max_block_rows, std::size_t proj_buf_elems,
                              std::size_t coded_max, std::size_t max_q_idx, std::size_t max_k_idx,
                              std::size_t max_descs, std::size_t max_tiles, std::size_t frame_bytes) {
   return {
       .x = b.alloc<__nv_bfloat16>(std::size_t(total_rows) * k_dim, 256),
-      .normed_h = b.alloc<__nv_bfloat16>(std::size_t(dit_rows) * k_dit_hidden, 256),
+      .normed_h = b.alloc<__nv_bfloat16>(std::size_t(rows) * k_dit_hidden, 256),
       .q_ring = b.alloc<__nv_bfloat16>(std::size_t(k_ring) * max_block_rows * k_dim, 256),
       .key_ring = b.alloc<__nv_bfloat16>(std::size_t(k_ring) * max_block_rows * k_dim, 256),
       .v_ring = b.alloc<__nv_bfloat16>(std::size_t(k_ring) * max_block_rows * k_dim, 256),
@@ -455,6 +455,86 @@ DwdScratch carve_dwd_scratch(Bump& b, int total_rows, int dit_rows, int max_bloc
       .d_descs = b.alloc<WindowDesc>(max_descs, 256),
       .d_rgb = b.alloc<std::uint8_t>(std::size_t(k_first_t + (k_block_t - 1) * k_patch_t) * frame_bytes, 256),
   };
+}
+
+bool is_int8_linear(const Safetensors& st, const std::string& prefix) {
+  if (!st.has(prefix + ".comfy_quant")) return false;
+  if (st.at(prefix + ".weight").dtype != Dtype::i8) return false;
+  const TensorView& cq = st.at(prefix + ".comfy_quant");
+  if (std::string_view(reinterpret_cast<const char*>(cq.data), cq.bytes) != k_convrot_quant)
+    throw std::runtime_error("dwd_head: " + prefix + ".comfy_quant is not ConvRot-256 int8_tensorwise");
+  return true;
+}
+
+std::size_t measure_dwd_weights(const Safetensors& st, int num_layers) {
+  auto measure_linear = [&](Bump& b, const std::string& prefix, int rows, int cols) {
+    if (is_int8_linear(st, prefix)) {
+      b.alloc<std::int8_t>(std::size_t(rows) * cols, 256);
+      b.alloc<float>(rows, 256);
+    } else {
+      b.alloc<__nv_bfloat16>(std::size_t(rows) * cols, 256);
+    }
+    if (st.has(prefix + ".bias")) b.alloc<__nv_bfloat16>(rows, 256);
+  };
+  Bump m = Bump::measure();
+  m.alloc<float>(std::size_t(2) * k_dit_hidden * k_t_dim, 256);
+  m.alloc<float>(std::size_t(2) * k_dit_hidden, 256);
+  m.alloc<__nv_bfloat16>(std::size_t(k_reg_tokens) * k_dim, 256);
+  measure_linear(m, "dwd_pixel_refiner.feature_expand", k_expand_dim, k_dit_hidden);
+  measure_linear(m, "dwd_pixel_refiner.first_frame_proj_out", k_first_proj_dim, k_dim);
+  measure_linear(m, "dwd_pixel_refiner.proj_out", k_proj_dim, k_dim);
+  m.alloc<float>(k_dim, 256);
+  m.alloc<float>(k_dim, 256);
+  for (int i = 0; i < num_layers; ++i) {
+    const std::string p = "dwd_pixel_refiner.blocks." + std::to_string(i) + ".";
+    for (int k = 0; k < 4; ++k) m.alloc<float>(k_dim, 256);
+    measure_linear(m, p + "attn.to_qkv", k_qkv_dim, k_dim);
+    measure_linear(m, p + "attn.to_out", k_dim, k_dim);
+    measure_linear(m, p + "ff.w1", k_ff_w1, k_dim);
+    measure_linear(m, p + "ff.w2", k_dim, k_ff_dim);
+  }
+  return m.bytes();
+}
+
+void run_dwd_linear(linear::Format fmt, linear::Input in_kind, const __nv_bfloat16* in, int rows,
+                    const linear::Weight& w, std::byte* coded, __nv_bfloat16* out, cudaStream_t stream) {
+  const linear::Coded c = linear::quantize(fmt, linear::Path::base, in_kind, in, rows, w.cols, coded, stream);
+  linear::multiply(fmt, linear::Path::base, c, w, out, stream);
+}
+
+DwdScratch alloc_dwd_scratch(const DwdGeometry& geo, int ph, int pw, Arena& scratch) {
+  const int rows = geo.T * ph * pw, HW = geo.H * geo.W;
+  const int max_block_rows = geo.slot_rows, max_block_rows_in = k_block_t * ph * pw;
+  const std::size_t frame_bytes = std::size_t(geo.H * k_patch) * (geo.W * k_patch) * 3;
+  std::size_t max_q_idx = 1, max_k_idx = 1, max_descs = 1, max_tiles = 1;
+  for (int si = 0; si < 2; ++si) {
+    for (const auto& step : geo.shifts[si].steps) {
+      max_q_idx = std::max(max_q_idx, step.q_idx.size());
+      max_k_idx = std::max(max_k_idx, step.k_idx.size());
+      max_descs = std::max(max_descs, step.descs.size());
+      max_tiles = std::max(max_tiles, step.tile_win.size());
+    }
+  }
+  const std::size_t coded_max = std::max({
+      linear::coded_bytes(linear::Format::bf16, linear::Input::plain, max_block_rows_in, k_dit_hidden),
+      linear::coded_bytes(linear::Format::int8, linear::Input::plain, max_block_rows_in, k_dit_hidden),
+      linear::coded_bytes(linear::Format::int8, linear::Input::plain, max_block_rows, k_dim),
+      linear::coded_bytes(linear::Format::int8, linear::Input::swiglu, max_block_rows, k_ff_dim),
+      linear::coded_bytes(linear::Format::bf16, linear::Input::swiglu, max_block_rows, k_ff_dim),
+  });
+  const std::size_t proj_buf_elems = std::max({
+      std::size_t(max_block_rows_in) * k_expand_dim,
+      std::size_t(max_block_rows) * k_qkv_dim,
+      std::size_t(max_block_rows) * k_ff_w1,
+      std::size_t(k_block_t * HW) * k_proj_dim,
+  });
+  Bump m = Bump::measure();
+  carve_dwd_scratch(m, geo.total_rows, rows, max_block_rows, proj_buf_elems, coded_max,
+                    max_q_idx, max_k_idx, max_descs, max_tiles, frame_bytes);
+  if (scratch.capacity() < m.bytes()) scratch.resize(m.bytes());
+  Bump a = Bump::over(scratch.at(0), scratch.capacity());
+  return carve_dwd_scratch(a, geo.total_rows, rows, max_block_rows, proj_buf_elems, coded_max,
+                           max_q_idx, max_k_idx, max_descs, max_tiles, frame_bytes);
 }
 
 }
@@ -477,6 +557,189 @@ struct SolH3DWDHead::Impl {
   float *norm_out_w = nullptr, *norm_out_b = nullptr;
   std::vector<BlockWeights> blocks;
   bool any_int8 = false;
+
+  void upload_weights(const Safetensors& st, int num_layers, cudaStream_t stream) {
+    Bump alloc = Bump::over(weights_arena.at(0), weights_arena.capacity());
+    auto upload_vec = [&]<class T>(const std::string& key, std::size_t expected) -> T* {
+      const std::vector<T> host = read_as<T>(st, key);
+      if (host.size() != expected)
+        throw std::runtime_error("dwd_head: " + key + " has " + std::to_string(host.size()) + " elements, expected " +
+                                 std::to_string(expected));
+      T* dev = alloc.alloc<T>(expected, 256);
+      CUDA_CHECK(cudaMemcpyAsync(dev, host.data(), expected * sizeof(T), cudaMemcpyHostToDevice, stream));
+      return dev;
+    };
+    auto upload_f32 = [&](const std::string& key, std::size_t n) { return upload_vec.template operator()<float>(key, n); };
+    auto upload_bf16 = [&](const std::string& key, std::size_t n) { return upload_vec.template operator()<__nv_bfloat16>(key, n); };
+    auto upload_linear = [&](const std::string& prefix, int rows, int cols, linear::Format& fmt_out) -> linear::Weight {
+      linear::Weight w{.rows = rows, .cols = cols};
+      const std::size_t elems = std::size_t(rows) * cols;
+      if (is_int8_linear(st, prefix)) {
+        fmt_out = linear::Format::int8;
+        any_int8 = true;
+        const TensorView& wt = st.at(prefix + ".weight");
+        if (wt.shape.size() != 2 || wt.shape[0] != rows || wt.shape[1] != cols || wt.bytes != elems)
+          throw std::runtime_error("dwd_head: " + prefix + ".weight shape/byte mismatch for INT8 linear");
+        const std::vector<float> sc = read_as<float>(st, prefix + ".weight_scale");
+        if (sc.size() != std::size_t(rows))
+          throw std::runtime_error("dwd_head: " + prefix + ".weight_scale has " + std::to_string(sc.size()) +
+                                   " elements, expected " + std::to_string(rows));
+        auto* codes = alloc.alloc<std::int8_t>(elems, 256);
+        auto* scale = alloc.alloc<float>(rows, 256);
+        CUDA_CHECK(cudaMemcpyAsync(codes, wt.data, elems, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(scale, sc.data(), std::size_t(rows) * sizeof(float), cudaMemcpyHostToDevice, stream));
+        w.codes = codes;
+        w.scale = scale;
+      } else {
+        fmt_out = linear::Format::bf16;
+        const TensorView& wt = st.at(prefix + ".weight");
+        if (wt.shape.size() != 2 || wt.shape[0] != rows || wt.shape[1] != cols)
+          throw std::runtime_error("dwd_head: " + prefix + ".weight shape mismatch for BF16 linear");
+        w.codes = upload_bf16(prefix + ".weight", elems);
+      }
+      if (st.has(prefix + ".bias")) w.bias = upload_bf16(prefix + ".bias", std::size_t(rows));
+      return w;
+    };
+
+    dwd_norm_w = upload_f32("dwd_norm_out.linear.weight", std::size_t(2) * k_dit_hidden * k_t_dim);
+    dwd_norm_b = upload_f32("dwd_norm_out.linear.bias", std::size_t(2) * k_dit_hidden);
+    reg_tokens = upload_bf16("dwd_pixel_refiner.register_tokens", std::size_t(k_reg_tokens) * k_dim);
+    feature_expand = upload_linear("dwd_pixel_refiner.feature_expand", k_expand_dim, k_dit_hidden, feature_expand_fmt);
+    first_proj_out = upload_linear("dwd_pixel_refiner.first_frame_proj_out", k_first_proj_dim, k_dim, first_proj_out_fmt);
+    proj_out = upload_linear("dwd_pixel_refiner.proj_out", k_proj_dim, k_dim, proj_out_fmt);
+    norm_out_w = upload_f32("dwd_pixel_refiner.norm_out.weight", k_dim);
+    norm_out_b = upload_f32("dwd_pixel_refiner.norm_out.bias", k_dim);
+
+    for (int i = 0; i < num_layers; ++i) {
+      const std::string p = "dwd_pixel_refiner.blocks." + std::to_string(i) + ".";
+      auto& blk = blocks[i];
+      blk.norm1 = upload_f32(p + "norm1.weight", k_dim);
+      blk.norm2 = upload_f32(p + "norm2.weight", k_dim);
+      blk.scale1 = upload_f32(p + "scale1", k_dim);
+      blk.scale2 = upload_f32(p + "scale2", k_dim);
+      blk.qkv = upload_linear(p + "attn.to_qkv", k_qkv_dim, k_dim, blk.qkv_fmt);
+      blk.out = upload_linear(p + "attn.to_out", k_dim, k_dim, blk.out_fmt);
+      blk.w1 = upload_linear(p + "ff.w1", k_ff_w1, k_dim, blk.w1_fmt);
+      blk.w2 = upload_linear(p + "ff.w2", k_dim, k_ff_dim, blk.w2_fmt);
+    }
+  }
+
+  void run_expand(const DwdGeometry& geo, const DwdScratch& s, const __nv_bfloat16* video_h, const float* t_emb,
+                  int ph, int pw, cudaStream_t stream) const {
+    const int rows = geo.T * ph * pw;
+    dwd_norm_out_params_kernel<<<blocks_for(2 * k_dit_hidden, 256), 256, 0, stream>>>(
+        t_emb, dwd_norm_w, dwd_norm_b, s.scale_shift);
+    CUDA_CHECK(cudaGetLastError());
+    dwd_norm_out_apply_kernel<<<rows, 256, 0, stream>>>(video_h, s.scale_shift, rows, s.normed_h);
+    CUDA_CHECK(cudaGetLastError());
+
+    for (int b = 0; b < geo.nb; ++b) {
+      const int t0 = b * k_block_t, n_b = std::min(k_block_t, geo.T - t0);
+      const int r0 = geo.row_start[b], r1 = geo.row_start[b + 1];
+      const __nv_bfloat16* src_b = s.normed_h + std::size_t(t0 * ph * pw) * k_dit_hidden;
+      run_dwd_linear(feature_expand_fmt, linear::Input::plain, src_b, n_b * ph * pw, feature_expand, s.coded, s.proj_buf, stream);
+      expand_permute_kernel<<<blocks_for(std::size_t(n_b) * geo.H * geo.W * k_dim, 256), 256, 0, stream>>>(
+          s.proj_buf, n_b, ph, pw, s.x + std::size_t(r0) * k_dim);
+      CUDA_CHECK(cudaGetLastError());
+      __nv_bfloat16* g_dst = s.x + std::size_t(r1 - k_global) * k_dim;
+      CUDA_CHECK(cudaMemcpyAsync(g_dst, reg_tokens, std::size_t(k_reg_tokens) * k_dim * sizeof(__nv_bfloat16),
+                                 cudaMemcpyDeviceToDevice, stream));
+      CUDA_CHECK(cudaMemsetAsync(g_dst + std::size_t(k_reg_tokens) * k_dim, 0,
+                                 std::size_t(k_dim) * sizeof(__nv_bfloat16), stream));
+    }
+  }
+
+  void run_blocks(const DwdGeometry& geo, const DwdScratch& s, cudaStream_t stream) const {
+    const int HW = geo.H * geo.W;
+    for (int li = 0; li < int(blocks.size()); ++li) {
+      const auto& blk = blocks[li];
+      const auto& sched = geo.shifts[li & 1];
+      for (int b = 0; b < geo.nb; ++b) {
+        const int r0 = geo.row_start[b], r1 = geo.row_start[b + 1];
+        const int len_b = r1 - r0, n_b = (len_b - k_global) / HW, s0 = (b % k_ring) * geo.slot_rows;
+
+        rms_norm_bf16_kernel<<<len_b, 256, 0, stream>>>(s.x + std::size_t(r0) * k_dim, blk.norm1, len_b, s.x_norm);
+        CUDA_CHECK(cudaGetLastError());
+        run_dwd_linear(blk.qkv_fmt, linear::Input::plain, s.x_norm, len_b, blk.qkv, s.coded, s.proj_buf, stream);
+
+        build_block_rope_kernel<<<blocks_for(len_b * k_rope_pairs, 256), 256, 0, stream>>>(
+            b * k_block_t, n_b, geo.H, geo.W, sched.shift_s, sched.shift_t, s.rope);
+        CUDA_CHECK(cudaGetLastError());
+        split_rms_rope_qkv_kernel<<<len_b * k_heads, 32, 0, stream>>>(
+            s.proj_buf, s.rope, len_b, s.q_ring + std::size_t(s0) * k_dim,
+            s.key_ring + std::size_t(s0) * k_dim, s.v_ring + std::size_t(s0) * k_dim);
+        CUDA_CHECK(cudaGetLastError());
+
+        const auto& step = sched.steps[b];
+        if (!step.tile_win.empty()) {
+          CUDA_CHECK(cudaMemcpyAsync(s.d_q_idx, step.q_idx.data(), step.q_idx.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
+          CUDA_CHECK(cudaMemcpyAsync(s.d_k_idx, step.k_idx.data(), step.k_idx.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
+          CUDA_CHECK(cudaMemcpyAsync(s.d_descs, step.descs.data(), step.descs.size() * sizeof(WindowDesc), cudaMemcpyHostToDevice, stream));
+          CUDA_CHECK(cudaMemcpyAsync(s.d_tile_win, step.tile_win.data(), step.tile_win.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
+          CUDA_CHECK(cudaMemcpyAsync(s.d_tile_q0, step.tile_q0.data(), step.tile_q0.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
+          const int total_tiles = int(step.tile_win.size());
+          dwd_indexed_attn_kernel<<<dim3(total_tiles, k_heads), 128, 0, stream>>>(
+              s.q_ring, s.key_ring, s.v_ring, s.d_q_idx, s.d_k_idx, s.d_descs, s.d_tile_win, s.d_tile_q0, total_tiles, s.out_ring);
+          CUDA_CHECK(cudaGetLastError());
+        }
+
+        for (int c_blk : step.blocks_done) {
+          const int c0 = geo.row_start[c_blk], len_c = geo.row_start[c_blk + 1] - c0;
+          const int cs = (c_blk % k_ring) * geo.slot_rows;
+          __nv_bfloat16* xc = s.x + std::size_t(c0) * k_dim;
+          run_dwd_linear(blk.out_fmt, linear::Input::plain, s.out_ring + std::size_t(cs) * k_dim, len_c, blk.out, s.coded, s.y_tmp, stream);
+          add_scaled_bf16_kernel<<<blocks_for(std::size_t(len_c) * k_dim, 256), 256, 0, stream>>>(xc, s.y_tmp, blk.scale1, len_c);
+          CUDA_CHECK(cudaGetLastError());
+          rms_norm_bf16_kernel<<<len_c, 256, 0, stream>>>(xc, blk.norm2, len_c, s.x_norm);
+          CUDA_CHECK(cudaGetLastError());
+          run_dwd_linear(blk.w1_fmt, linear::Input::plain, s.x_norm, len_c, blk.w1, s.coded, s.proj_buf, stream);
+          run_dwd_linear(blk.w2_fmt, linear::Input::swiglu, s.proj_buf, len_c, blk.w2, s.coded, s.y_tmp, stream);
+          add_scaled_bf16_kernel<<<blocks_for(std::size_t(len_c) * k_dim, 256), 256, 0, stream>>>(xc, s.y_tmp, blk.scale2, len_c);
+          CUDA_CHECK(cudaGetLastError());
+        }
+      }
+    }
+  }
+
+  DwdOutput project_rgb(const DwdGeometry& geo, const DwdScratch& s, cudaStream_t stream) const {
+    const int HW = geo.H * geo.W, out_h = geo.H * k_patch, out_w = geo.W * k_patch;
+    const int total_frames = SolH3DWDHead::output_frames(geo.T);
+    const std::size_t frame_bytes = std::size_t(out_h) * out_w * 3;
+    DwdOutput out;
+    out.frame_count = total_frames;
+    out.width = out_w;
+    out.height = out_h;
+    out.frames.resize(std::size_t(total_frames) * frame_bytes);
+
+    int f_cursor = 0;
+    for (int b = 0; b < geo.nb; ++b) {
+      const int r0 = geo.row_start[b], tok_rows = geo.row_start[b + 1] - r0 - k_global, n_b = tok_rows / HW;
+      layer_norm_bf16_kernel<<<tok_rows, 256, 0, stream>>>(
+          s.x + std::size_t(r0) * k_dim, norm_out_w, norm_out_b, tok_rows, s.x_norm);
+      CUDA_CHECK(cudaGetLastError());
+
+      run_dwd_linear(first_proj_out_fmt, linear::Input::plain, s.x_norm, HW, first_proj_out, s.coded, s.proj_buf, stream);
+      unpatchify_sol_rgb_kernel<<<blocks_for(std::size_t(out_h) * out_w, 256), 256, 0, stream>>>(
+          s.proj_buf, 1, geo.H, geo.W, k_first_t, s.d_rgb);
+      CUDA_CHECK(cudaGetLastError());
+      int block_frames = k_first_t;
+
+      if (n_b > 1) {
+        const int rem_f = (n_b - 1) * k_patch_t;
+        run_dwd_linear(proj_out_fmt, linear::Input::plain, s.x_norm + std::size_t(HW) * k_dim, (n_b - 1) * HW,
+                       proj_out, s.coded, s.proj_buf, stream);
+        unpatchify_sol_rgb_kernel<<<blocks_for(std::size_t(rem_f) * out_h * out_w, 256), 256, 0, stream>>>(
+            s.proj_buf, n_b - 1, geo.H, geo.W, k_patch_t, s.d_rgb + frame_bytes);
+        CUDA_CHECK(cudaGetLastError());
+        block_frames += rem_f;
+      }
+      CUDA_CHECK(cudaMemcpyAsync(out.frames.data() + std::size_t(f_cursor) * frame_bytes, s.d_rgb,
+                                 std::size_t(block_frames) * frame_bytes, cudaMemcpyDeviceToHost, stream));
+      f_cursor += block_frames;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: final DWD RGB D2H readback
+    return out;
+  }
 };
 
 SolH3DWDHead::SolH3DWDHead(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -506,116 +769,9 @@ std::unique_ptr<SolH3DWDHead> SolH3DWDHead::open(const std::filesystem::path& pa
 
   auto impl = std::make_unique<Impl>();
   impl->blocks.resize(num_layers);
-
-  auto is_int8_lin = [&](const std::string& prefix) {
-    if (!st.has(prefix + ".comfy_quant")) return false;
-    const TensorView& wt = st.at(prefix + ".weight");
-    if (wt.dtype != Dtype::i8) return false;
-    const TensorView& cq = st.at(prefix + ".comfy_quant");
-    if (std::string_view(reinterpret_cast<const char*>(cq.data), cq.bytes) != k_convrot_quant)
-      throw std::runtime_error("dwd_head: " + prefix + ".comfy_quant is not ConvRot-256 int8_tensorwise");
-    return true;
-  };
-  auto measure_lin = [&](Bump& b, const std::string& prefix, int rows, int cols) {
-    if (is_int8_lin(prefix)) {
-      b.alloc<std::int8_t>(std::size_t(rows) * cols, 256);
-      b.alloc<float>(rows, 256);
-    } else {
-      b.alloc<__nv_bfloat16>(std::size_t(rows) * cols, 256);
-    }
-    if (st.has(prefix + ".bias")) b.alloc<__nv_bfloat16>(rows, 256);
-  };
-
-  Bump measure = Bump::measure();
-  measure.alloc<float>(std::size_t(2) * k_dit_hidden * k_t_dim, 256);
-  measure.alloc<float>(std::size_t(2) * k_dit_hidden, 256);
-  measure.alloc<__nv_bfloat16>(std::size_t(k_reg_tokens) * k_dim, 256);
-  measure_lin(measure, "dwd_pixel_refiner.feature_expand", k_expand_dim, k_dit_hidden);
-  measure_lin(measure, "dwd_pixel_refiner.first_frame_proj_out", k_first_proj_dim, k_dim);
-  measure_lin(measure, "dwd_pixel_refiner.proj_out", k_proj_dim, k_dim);
-  measure.alloc<float>(k_dim, 256);
-  measure.alloc<float>(k_dim, 256);
-  for (int i = 0; i < num_layers; ++i) {
-    const std::string p = "dwd_pixel_refiner.blocks." + std::to_string(i) + ".";
-    for (int k = 0; k < 4; ++k) measure.alloc<float>(k_dim, 256);
-    measure_lin(measure, p + "attn.to_qkv", k_qkv_dim, k_dim);
-    measure_lin(measure, p + "attn.to_out", k_dim, k_dim);
-    measure_lin(measure, p + "ff.w1", k_ff_w1, k_dim);
-    measure_lin(measure, p + "ff.w2", k_dim, k_ff_dim);
-  }
-  impl->weights_arena.resize(measure.bytes());
-
-  Bump alloc = Bump::over(impl->weights_arena.at(0), impl->weights_arena.capacity());
-  auto put_f32 = [&](const std::string& key, std::size_t expected) -> float* {
-    const std::vector<float> host = read_as<float>(st, key);
-    if (host.size() != expected)
-      throw std::runtime_error("dwd_head: " + key + " has " + std::to_string(host.size()) + " elements, expected " +
-                               std::to_string(expected));
-    float* dev = alloc.alloc<float>(expected, 256);
-    CUDA_CHECK(cudaMemcpyAsync(dev, host.data(), expected * sizeof(float), cudaMemcpyHostToDevice, stream));
-    return dev;
-  };
-  auto put_bf16 = [&](const std::string& key, std::size_t expected) -> __nv_bfloat16* {
-    const std::vector<__nv_bfloat16> host = read_as<__nv_bfloat16>(st, key);
-    if (host.size() != expected)
-      throw std::runtime_error("dwd_head: " + key + " has " + std::to_string(host.size()) + " elements, expected " +
-                               std::to_string(expected));
-    __nv_bfloat16* dev = alloc.alloc<__nv_bfloat16>(expected, 256);
-    CUDA_CHECK(cudaMemcpyAsync(dev, host.data(), expected * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
-    return dev;
-  };
-  auto put_lin = [&](const std::string& prefix, int rows, int cols, linear::Format& fmt_out) -> linear::Weight {
-    linear::Weight w{.rows = rows, .cols = cols};
-    const std::size_t elems = std::size_t(rows) * cols;
-    if (is_int8_lin(prefix)) {
-      fmt_out = linear::Format::int8;
-      impl->any_int8 = true;
-      const TensorView& wt = st.at(prefix + ".weight");
-      if (wt.shape.size() != 2 || wt.shape[0] != rows || wt.shape[1] != cols || wt.bytes != elems)
-        throw std::runtime_error("dwd_head: " + prefix + ".weight shape/byte mismatch for INT8 linear");
-      const std::vector<float> sc = read_as<float>(st, prefix + ".weight_scale");
-      if (sc.size() != std::size_t(rows))
-        throw std::runtime_error("dwd_head: " + prefix + ".weight_scale has " + std::to_string(sc.size()) +
-                                 " elements, expected " + std::to_string(rows));
-      auto* codes = alloc.alloc<std::int8_t>(elems, 256);
-      auto* scale = alloc.alloc<float>(rows, 256);
-      CUDA_CHECK(cudaMemcpyAsync(codes, wt.data, elems, cudaMemcpyHostToDevice, stream));
-      CUDA_CHECK(cudaMemcpyAsync(scale, sc.data(), std::size_t(rows) * sizeof(float), cudaMemcpyHostToDevice, stream));
-      w.codes = codes;
-      w.scale = scale;
-    } else {
-      fmt_out = linear::Format::bf16;
-      const TensorView& wt = st.at(prefix + ".weight");
-      if (wt.shape.size() != 2 || wt.shape[0] != rows || wt.shape[1] != cols)
-        throw std::runtime_error("dwd_head: " + prefix + ".weight shape mismatch for BF16 linear");
-      w.codes = put_bf16(prefix + ".weight", elems);
-    }
-    if (st.has(prefix + ".bias")) w.bias = put_bf16(prefix + ".bias", std::size_t(rows));
-    return w;
-  };
-
-  impl->dwd_norm_w = put_f32("dwd_norm_out.linear.weight", std::size_t(2) * k_dit_hidden * k_t_dim);
-  impl->dwd_norm_b = put_f32("dwd_norm_out.linear.bias", std::size_t(2) * k_dit_hidden);
-  impl->reg_tokens = put_bf16("dwd_pixel_refiner.register_tokens", std::size_t(k_reg_tokens) * k_dim);
-  impl->feature_expand = put_lin("dwd_pixel_refiner.feature_expand", k_expand_dim, k_dit_hidden, impl->feature_expand_fmt);
-  impl->first_proj_out = put_lin("dwd_pixel_refiner.first_frame_proj_out", k_first_proj_dim, k_dim, impl->first_proj_out_fmt);
-  impl->proj_out = put_lin("dwd_pixel_refiner.proj_out", k_proj_dim, k_dim, impl->proj_out_fmt);
-  impl->norm_out_w = put_f32("dwd_pixel_refiner.norm_out.weight", k_dim);
-  impl->norm_out_b = put_f32("dwd_pixel_refiner.norm_out.bias", k_dim);
-
-  for (int i = 0; i < num_layers; ++i) {
-    const std::string p = "dwd_pixel_refiner.blocks." + std::to_string(i) + ".";
-    auto& blk = impl->blocks[i];
-    blk.norm1 = put_f32(p + "norm1.weight", k_dim);
-    blk.norm2 = put_f32(p + "norm2.weight", k_dim);
-    blk.scale1 = put_f32(p + "scale1", k_dim);
-    blk.scale2 = put_f32(p + "scale2", k_dim);
-    blk.qkv = put_lin(p + "attn.to_qkv", k_qkv_dim, k_dim, blk.qkv_fmt);
-    blk.out = put_lin(p + "attn.to_out", k_dim, k_dim, blk.out_fmt);
-    blk.w1 = put_lin(p + "ff.w1", k_ff_w1, k_dim, blk.w1_fmt);
-    blk.w2 = put_lin(p + "ff.w2", k_dim, k_ff_dim, blk.w2_fmt);
-  }
-  CUDA_CHECK(cudaStreamSynchronize(stream));
+  impl->weights_arena.resize(measure_dwd_weights(st, num_layers));
+  impl->upload_weights(st, num_layers, stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: cold load-time weight upload sync
   log("dwd_head", std::format("loaded SolH3DWDHead layers={} format={} weights_mib={:.1f}",
                               num_layers, impl->any_int8 ? "int8_convrot" : "bf16",
                               double(impl->weights_arena.capacity()) / (1024.0 * 1024.0)));
@@ -626,158 +782,12 @@ DwdOutput SolH3DWDHead::decode(const __nv_bfloat16* video_h, const float* t_emb,
                                int video_w_lat, Arena& scratch, cudaStream_t stream) const {
   if (video_t <= 0 || video_h_lat <= 0 || video_w_lat <= 0 || (video_h_lat % 2) || (video_w_lat % 2))
     throw std::runtime_error("dwd_head: video latent dimensions must be positive with even H, W");
-
   const int ph = video_h_lat / 2, pw = video_w_lat / 2;
-  const int T = video_t, H = video_h_lat, W = video_w_lat, HW = H * W;
-  const int dit_rows = T * ph * pw;
-  const DwdGeometry geo = build_geometry(T, H, W);
-  const int max_block_rows = geo.slot_rows, max_block_dit_rows = k_block_t * ph * pw;
-  const int total_frames = output_frames(T), out_h = H * k_patch, out_w = W * k_patch;
-  const std::size_t frame_bytes = std::size_t(out_h) * out_w * 3;
-
-  std::size_t max_q_idx = 1, max_k_idx = 1, max_descs = 1, max_tiles = 1;
-  for (int si = 0; si < 2; ++si) {
-    for (const auto& step : geo.shifts[si].steps) {
-      max_q_idx = std::max(max_q_idx, step.q_idx.size());
-      max_k_idx = std::max(max_k_idx, step.k_idx.size());
-      max_descs = std::max(max_descs, step.descs.size());
-      max_tiles = std::max(max_tiles, step.tile_win.size());
-    }
-  }
-
-  const std::size_t coded_max = std::max({
-      linear::coded_bytes(linear::Format::bf16, linear::Input::plain, max_block_dit_rows, k_dit_hidden),
-      linear::coded_bytes(linear::Format::int8, linear::Input::plain, max_block_dit_rows, k_dit_hidden),
-      linear::coded_bytes(linear::Format::int8, linear::Input::plain, max_block_rows, k_dim),
-      linear::coded_bytes(linear::Format::int8, linear::Input::swiglu, max_block_rows, k_ff_dim),
-      linear::coded_bytes(linear::Format::bf16, linear::Input::swiglu, max_block_rows, k_ff_dim),
-  });
-  const std::size_t proj_buf_elems = std::max({
-      std::size_t(max_block_dit_rows) * k_expand_dim,
-      std::size_t(max_block_rows) * k_qkv_dim,
-      std::size_t(max_block_rows) * k_ff_w1,
-      std::size_t(k_block_t * HW) * k_proj_dim,
-  });
-
-  Bump m = Bump::measure();
-  carve_dwd_scratch(m, geo.total_rows, dit_rows, max_block_rows, proj_buf_elems, coded_max,
-                    max_q_idx, max_k_idx, max_descs, max_tiles, frame_bytes);
-  if (scratch.capacity() < m.bytes()) scratch.resize(m.bytes());
-  Bump a = Bump::over(scratch.at(0), scratch.capacity());
-  const DwdScratch s = carve_dwd_scratch(a, geo.total_rows, dit_rows, max_block_rows, proj_buf_elems, coded_max,
-                                         max_q_idx, max_k_idx, max_descs, max_tiles, frame_bytes);
-
-  auto run_lin = [&](linear::Format fmt, linear::Input in_kind, const __nv_bfloat16* in, int rows,
-                     const linear::Weight& w, __nv_bfloat16* out) {
-    const linear::Coded c = linear::quantize(fmt, linear::Path::base, in_kind, in, rows, w.cols, s.coded, stream);
-    linear::multiply(fmt, linear::Path::base, c, w, out, stream);
-  };
-
-  dwd_norm_out_params_kernel<<<blocks_for(2 * k_dit_hidden, 256), 256, 0, stream>>>(
-      t_emb, impl_->dwd_norm_w, impl_->dwd_norm_b, s.scale_shift);
-  CUDA_CHECK(cudaGetLastError());
-  dwd_norm_out_apply_kernel<<<dit_rows, 256, 0, stream>>>(video_h, s.scale_shift, dit_rows, s.normed_h);
-  CUDA_CHECK(cudaGetLastError());
-
-  for (int b = 0; b < geo.nb; ++b) {
-    const int t0 = b * k_block_t, n_b = std::min(k_block_t, T - t0);
-    const int r0 = geo.row_start[b], r1 = geo.row_start[b + 1];
-    const __nv_bfloat16* src_b = s.normed_h + std::size_t(t0 * ph * pw) * k_dit_hidden;
-    run_lin(impl_->feature_expand_fmt, linear::Input::plain, src_b, n_b * ph * pw, impl_->feature_expand, s.proj_buf);
-    expand_permute_kernel<<<blocks_for(std::size_t(n_b) * H * W * k_dim, 256), 256, 0, stream>>>(
-        s.proj_buf, n_b, ph, pw, s.x + std::size_t(r0) * k_dim);
-    CUDA_CHECK(cudaGetLastError());
-    __nv_bfloat16* g_dst = s.x + std::size_t(r1 - k_global) * k_dim;
-    CUDA_CHECK(cudaMemcpyAsync(g_dst, impl_->reg_tokens, std::size_t(k_reg_tokens) * k_dim * sizeof(__nv_bfloat16),
-                               cudaMemcpyDeviceToDevice, stream));
-    CUDA_CHECK(cudaMemsetAsync(g_dst + std::size_t(k_reg_tokens) * k_dim, 0,
-                               std::size_t(k_dim) * sizeof(__nv_bfloat16), stream));
-  }
-
-  for (int li = 0; li < int(impl_->blocks.size()); ++li) {
-    const auto& blk = impl_->blocks[li];
-    const auto& sched = geo.shifts[li & 1];
-
-    for (int b = 0; b < geo.nb; ++b) {
-      const int r0 = geo.row_start[b], r1 = geo.row_start[b + 1];
-      const int len_b = r1 - r0, n_b = (len_b - k_global) / HW, s0 = (b % k_ring) * geo.slot_rows;
-
-      rms_norm_bf16_kernel<<<len_b, 256, 0, stream>>>(s.x + std::size_t(r0) * k_dim, blk.norm1, len_b, s.x_norm);
-      CUDA_CHECK(cudaGetLastError());
-      run_lin(blk.qkv_fmt, linear::Input::plain, s.x_norm, len_b, blk.qkv, s.proj_buf);
-
-      build_block_rope_kernel<<<blocks_for(len_b * k_rope_pairs, 256), 256, 0, stream>>>(
-          b * k_block_t, n_b, H, W, sched.shift_s, sched.shift_t, s.rope);
-      CUDA_CHECK(cudaGetLastError());
-      split_rms_rope_qkv_kernel<<<len_b * k_heads, 32, 0, stream>>>(
-          s.proj_buf, s.rope, len_b, s.q_ring + std::size_t(s0) * k_dim,
-          s.key_ring + std::size_t(s0) * k_dim, s.v_ring + std::size_t(s0) * k_dim);
-      CUDA_CHECK(cudaGetLastError());
-
-      const auto& step = sched.steps[b];
-      if (!step.tile_win.empty()) {
-        CUDA_CHECK(cudaMemcpyAsync(s.d_q_idx, step.q_idx.data(), step.q_idx.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(s.d_k_idx, step.k_idx.data(), step.k_idx.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(s.d_descs, step.descs.data(), step.descs.size() * sizeof(WindowDesc), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(s.d_tile_win, step.tile_win.data(), step.tile_win.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(s.d_tile_q0, step.tile_q0.data(), step.tile_q0.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
-        const int total_tiles = int(step.tile_win.size());
-        dwd_indexed_attn_kernel<<<dim3(total_tiles, k_heads), 128, 0, stream>>>(
-            s.q_ring, s.key_ring, s.v_ring, s.d_q_idx, s.d_k_idx, s.d_descs, s.d_tile_win, s.d_tile_q0, total_tiles, s.out_ring);
-        CUDA_CHECK(cudaGetLastError());
-      }
-
-      for (int c_blk : step.blocks_done) {
-        const int c0 = geo.row_start[c_blk], len_c = geo.row_start[c_blk + 1] - c0;
-        const int cs = (c_blk % k_ring) * geo.slot_rows;
-        __nv_bfloat16* xc = s.x + std::size_t(c0) * k_dim;
-        run_lin(blk.out_fmt, linear::Input::plain, s.out_ring + std::size_t(cs) * k_dim, len_c, blk.out, s.y_tmp);
-        add_scaled_bf16_kernel<<<blocks_for(std::size_t(len_c) * k_dim, 256), 256, 0, stream>>>(xc, s.y_tmp, blk.scale1, len_c);
-        CUDA_CHECK(cudaGetLastError());
-        rms_norm_bf16_kernel<<<len_c, 256, 0, stream>>>(xc, blk.norm2, len_c, s.x_norm);
-        CUDA_CHECK(cudaGetLastError());
-        run_lin(blk.w1_fmt, linear::Input::plain, s.x_norm, len_c, blk.w1, s.proj_buf);
-        run_lin(blk.w2_fmt, linear::Input::swiglu, s.proj_buf, len_c, blk.w2, s.y_tmp);
-        add_scaled_bf16_kernel<<<blocks_for(std::size_t(len_c) * k_dim, 256), 256, 0, stream>>>(xc, s.y_tmp, blk.scale2, len_c);
-        CUDA_CHECK(cudaGetLastError());
-      }
-    }
-  }
-
-  DwdOutput out;
-  out.frame_count = total_frames;
-  out.width = out_w;
-  out.height = out_h;
-  out.frames.resize(std::size_t(total_frames) * frame_bytes);
-
-  int f_cursor = 0;
-  for (int b = 0; b < geo.nb; ++b) {
-    const int r0 = geo.row_start[b], tok_rows = geo.row_start[b + 1] - r0 - k_global, n_b = tok_rows / HW;
-    layer_norm_bf16_kernel<<<tok_rows, 256, 0, stream>>>(
-        s.x + std::size_t(r0) * k_dim, impl_->norm_out_w, impl_->norm_out_b, tok_rows, s.x_norm);
-    CUDA_CHECK(cudaGetLastError());
-
-    run_lin(impl_->first_proj_out_fmt, linear::Input::plain, s.x_norm, HW, impl_->first_proj_out, s.proj_buf);
-    unpatchify_sol_rgb_kernel<<<blocks_for(std::size_t(out_h) * out_w, 256), 256, 0, stream>>>(
-        s.proj_buf, 1, H, W, k_first_t, s.d_rgb);
-    CUDA_CHECK(cudaGetLastError());
-    int block_frames = k_first_t;
-
-    if (n_b > 1) {
-      const int rem_f = (n_b - 1) * k_patch_t;
-      run_lin(impl_->proj_out_fmt, linear::Input::plain, s.x_norm + std::size_t(HW) * k_dim, (n_b - 1) * HW,
-              impl_->proj_out, s.proj_buf);
-      unpatchify_sol_rgb_kernel<<<blocks_for(std::size_t(rem_f) * out_h * out_w, 256), 256, 0, stream>>>(
-          s.proj_buf, n_b - 1, H, W, k_patch_t, s.d_rgb + frame_bytes);
-      CUDA_CHECK(cudaGetLastError());
-      block_frames += rem_f;
-    }
-    CUDA_CHECK(cudaMemcpyAsync(out.frames.data() + std::size_t(f_cursor) * frame_bytes, s.d_rgb,
-                               std::size_t(block_frames) * frame_bytes, cudaMemcpyDeviceToHost, stream));
-    f_cursor += block_frames;
-  }
-  CUDA_CHECK(cudaStreamSynchronize(stream));
-  return out;
+  const DwdGeometry geo = build_geometry(video_t, video_h_lat, video_w_lat);
+  const DwdScratch s = alloc_dwd_scratch(geo, ph, pw, scratch);
+  impl_->run_expand(geo, s, video_h, t_emb, ph, pw, stream);
+  impl_->run_blocks(geo, s, stream);
+  return impl_->project_rgb(geo, s, stream);
 }
 
 }

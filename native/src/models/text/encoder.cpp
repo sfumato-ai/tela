@@ -3,6 +3,8 @@
 #include "core/arena.h"
 #include "core/bump.h"
 #include "core/check.h"
+#include "core/log.h"
+#include "core/os.h"
 #include "core/perf.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
@@ -42,6 +44,7 @@ struct Encoder {
   Arena arena;
   mutable std::unique_ptr<Pinned> d2h_stage;
   mutable std::unique_ptr<Pinned> bounce_stage;
+  mutable bool logged_d2h_fallback = false;
   Encoder(const std::filesystem::path& checkpoint, const std::filesystem::path& dir, WeightPrecision precision)
       : file(checkpoint),
         tokenizer(dir),
@@ -56,8 +59,8 @@ constexpr std::size_t k_auto_tight_total_vram = std::size_t(13) << 30;
 constexpr std::size_t k_w4_layer_slot_bytes = 274600000ULL;
 constexpr std::size_t k_i8_layer_slot_bytes = 487920000ULL;
 
-std::size_t effective_budget(std::size_t explicit_budget) {
-  return explicit_budget > 0 ? explicit_budget : parse::default_vram_budget();
+std::size_t effective_budget_bytes(std::size_t explicit_budget_bytes) {
+  return explicit_budget_bytes > 0 ? explicit_budget_bytes : parse::default_vram_budget();
 }
 
 struct PassPlan {
@@ -402,80 +405,16 @@ std::vector<std::pair<int, int>> extract_grids(const Tokens& t) {
   return out;
 }
 
-PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows,
-                 std::vector<__nv_bfloat16>& prefix_kv, bool need_kv, cudaStream_t stream) {
-  int total_patches = 0;
-  for (const Span& sp : s.spans) total_patches += sp.grid.h * sp.grid.w;
-  std::size_t free_vram = 0, total_vram = 0;
-  CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
-  const PassPlan plan = make_pass_plan(e.host.precision, s.rows, int(s.vision.size()), total_patches, s.prefix_rows,
-                                       need_kv, effective_budget(e.vram_budget), total_vram);
-
-  const Layout l = lay_out(e.host, s, cached_rows, plan);
-  if (arena.capacity() < l.placed.peak) arena.resize(l.placed.peak);
+void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack& s, int cached_rows,
+                   const PassPlan& plan, const VisionOut& vout, const std::int32_t* segments,
+                   const std::int32_t* vision, const AttnCapture* cap,
+                   const std::vector<__nv_bfloat16>& ds1_host, const std::vector<__nv_bfloat16>& ds2_host,
+                   std::unique_ptr<Ring>& pinned_ring, int lm_piece_offset, cudaStream_t stream) {
   const auto at = [&](int id) { return arena.at(l.placed.offsets[id]); };
   const auto bf = [&](int id) { return reinterpret_cast<__nv_bfloat16*>(at(id)); };
-
-  Bump idx = Bump::over(at(Layout::indices), l.slots[Layout::indices].bytes);
-  const auto* segments = upload(s.segments, idx.alloc<std::int32_t>(s.segments.size()), stream);
-  const auto* text = upload(s.text, idx.alloc<std::int32_t>(s.text.size()), stream);
-  const auto* vision = upload(s.vision, idx.alloc<std::int32_t>(s.vision.size()), stream);
-  if (s.prefix_rows == 0 && cached_rows > 0) upload(prefix_kv, at(Layout::prefix_kv), stream);
-
-  const VisionOut vout{bf(Layout::merged), {bf(Layout::ds0), bf(Layout::ds1), bf(Layout::ds2)}};
-  std::unique_ptr<Ring> pinned_ring;
-  std::unique_ptr<Pieces> lm_only_pieces;
-  int lm_piece_offset = e.host.vision_piece_count;
-  if (s.spans.empty()) {
-
-    if (e.host.is_pinned()) {
-      lm_only_pieces = std::make_unique<Pieces>(
-          Pieces{{e.host.pieces.copies.begin() + e.host.vision_piece_count, e.host.pieces.copies.end()},
-                 e.host.pieces.slot_bytes});
-      pinned_ring = std::make_unique<Ring>(*lm_only_pieces, plan.ring_slots, at(Layout::ring), stream);
-      pinned_ring->prefetch();
-      lm_piece_offset = 0;
-    }
-  } else if (e.host.is_pinned()) {
-    pinned_ring = std::make_unique<Ring>(e.host.pieces, plan.ring_slots, at(Layout::ring), stream);
-    pinned_ring->prefetch();
-    run_vision_pieces(*pinned_ring, e.host.vision_piece_count, s.spans, at(Layout::vision_scratch), vout,
-                      plan.max_vision_patches, stream);
-  } else {
-    Pieces v_only{{e.host.pieces.copies.begin(), e.host.pieces.copies.begin() + e.host.vision_piece_count},
-                  e.host.pieces.slot_bytes};
-    Ring v_ring(v_only, plan.ring_slots, at(Layout::ring), stream);
-    v_ring.prefetch();
-    run_vision_pieces(v_ring, e.host.vision_piece_count, s.spans, at(Layout::vision_scratch), vout,
-                      plan.max_vision_patches, stream);
-  }
-
-  std::vector<__nv_bfloat16> ds1_host, ds2_host;
-  if (plan.offload_ds12 && !s.vision.empty()) {
-    const std::size_t elems = std::size_t(s.vision.size()) * hidden;
-    ds1_host.resize(elems);
-    ds2_host.resize(elems);
-    CUDA_CHECK(cudaMemcpyAsync(ds1_host.data(), vout.deepstack[1], elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(ds2_host.data(), vout.deepstack[2], elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-  }
-
-  AttnCapture cap;
-  if (s.capture_saliency) {
-    const std::size_t attn_bytes = l.slots[Layout::attn_l24].bytes;
-    cap = {s.capture_prompt_begin, s.capture_clip_rows, reinterpret_cast<float*>(at(Layout::attn_l24)),
-           reinterpret_cast<float*>(at(Layout::attn_l40))};
-    CUDA_CHECK(cudaMemsetAsync(cap.l24, 0, attn_bytes, stream));
-    CUDA_CHECK(cudaMemsetAsync(cap.l40, 0, attn_bytes, stream));
-  }
-
   auto* const h_ptr = reinterpret_cast<float*>(at(Layout::h));
   auto* const kv_ptr = bf(Layout::prefix_kv);
   const bool w4 = e.host.precision == WeightPrecision::int4;
-
-  scatter(Scatter::copy, h_ptr, upload(s.embeds, at(Layout::embeds), stream), text, int(s.text.size()), stream);
-  if (!s.vision.empty()) scatter(Scatter::copy, h_ptr, vout.merged, vision, int(s.vision.size()), stream);
-
   const std::size_t lm_bytes = l.slots[Layout::lm_work].bytes;
   std::byte* const lm_base = at(Layout::lm_work);
 
@@ -483,7 +422,7 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
   Scratch attn_s{};
   attn_s.h = h_ptr;
   attn_s.prefix_kv = kv_ptr;
-  attn_s.capture = s.capture_saliency ? &cap : nullptr;
+  attn_s.capture = cap;
   attn_s.qkv = ba.alloc<__nv_bfloat16>(std::size_t(s.rows) * qkv_rows);
   attn_s.attn = ba.alloc<__nv_bfloat16>(std::size_t(s.rows) * q_heads * head_dim);
   attn_s.normed = ba.alloc<__nv_bfloat16>(std::size_t(plan.attn_chunk) * hidden);
@@ -538,18 +477,39 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
   } else {
     stream_layers_pageable(e, at(Layout::ring), stream, exec_layer);
   }
+}
 
-  auto* const final_out = reinterpret_cast<__nv_bfloat16*>(lm_base);
+PassOut readback_pass_outputs(const Encoder& e, Arena& arena, const Layout& l, const Stack& s, int cached_rows,
+                              const AttnCapture& cap, std::vector<__nv_bfloat16>& prefix_kv, bool need_kv,
+                              cudaStream_t stream) {
+  const auto at = [&](int id) { return arena.at(l.placed.offsets[id]); };
+  auto* const h_ptr = reinterpret_cast<float*>(at(Layout::h));
+  auto* const kv_ptr = reinterpret_cast<__nv_bfloat16*>(at(Layout::prefix_kv));
+  auto* const final_out = reinterpret_cast<__nv_bfloat16*>(at(Layout::lm_work));
   to_bf16(h_ptr, final_out, std::size_t(s.rows) * hidden, stream);
 
   const std::size_t states_bytes = std::size_t(s.rows) * hidden * sizeof(__nv_bfloat16);
   const std::size_t kv_bytes = (s.prefix_rows > 0 && need_kv) ? l.slots[Layout::prefix_kv].bytes : 0;
   const std::size_t need_d2h = states_bytes + kv_bytes;
   if (!e.d2h_stage || e.d2h_stage->size() < need_d2h) {
-    try {
-      e.d2h_stage = std::make_unique<Pinned>(need_d2h);
-    } catch (const std::exception&) {
+    constexpr std::size_t k_pin_headroom_bytes = std::size_t(512) << 20;
+    const std::size_t avail_bytes = os::host_mem_available_bytes();
+    const char* fallback_reason = nullptr;
+    if (avail_bytes > 0 && need_d2h + k_pin_headroom_bytes > avail_bytes) {
       e.d2h_stage.reset();
+      fallback_reason = "low_host_ram";
+    } else {
+      try {
+        e.d2h_stage = std::make_unique<Pinned>(need_d2h);
+      } catch (const std::exception&) {
+        e.d2h_stage.reset();
+        fallback_reason = "pinned_alloc_failed";
+      }
+    }
+    if (fallback_reason && !e.logged_d2h_fallback) {
+      e.logged_d2h_fallback = true;
+      perf::state().note("text_d2h_pageable", fallback_reason);
+      log("[tela:perf]", std::string("event=text_d2h_fallback reason=") + fallback_reason + " impact=pageable_d2h");
     }
   }
 
@@ -568,21 +528,96 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
     std::byte *d2h_states = e.d2h_stage->data(), *d2h_kv = d2h_states + states_bytes;
     CUDA_CHECK(cudaMemcpyAsync(d2h_states, final_out, states_bytes, cudaMemcpyDeviceToHost, stream));
     if (kv_bytes > 0) CUDA_CHECK(cudaMemcpyAsync(d2h_kv, kv_ptr, kv_bytes, cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: final encoder pass D2H readback
     std::memcpy(out.states.data(), d2h_states, states_bytes);
     if (kv_bytes > 0) std::memcpy(prefix_kv.data(), d2h_kv, kv_bytes);
   } else {
     CUDA_CHECK(cudaMemcpyAsync(out.states.data(), final_out, states_bytes, cudaMemcpyDeviceToHost, stream));
     if (kv_bytes > 0) CUDA_CHECK(cudaMemcpyAsync(prefix_kv.data(), kv_ptr, kv_bytes, cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: final encoder pass D2H readback
   }
   return out;
+}
+
+PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows,
+                 std::vector<__nv_bfloat16>& prefix_kv, bool need_kv, cudaStream_t stream) {
+  int total_patches = 0;
+  for (const Span& sp : s.spans) total_patches += sp.grid.h * sp.grid.w;
+  std::size_t free_vram = 0, total_vram = 0;
+  CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+  const PassPlan plan = make_pass_plan(e.host.precision, s.rows, int(s.vision.size()), total_patches, s.prefix_rows,
+                                       need_kv, effective_budget_bytes(e.vram_budget), total_vram);
+
+  const Layout l = lay_out(e.host, s, cached_rows, plan);
+  if (arena.capacity() < l.placed.peak) arena.resize(l.placed.peak);
+  const auto at = [&](int id) { return arena.at(l.placed.offsets[id]); };
+  const auto bf = [&](int id) { return reinterpret_cast<__nv_bfloat16*>(at(id)); };
+
+  Bump idx = Bump::over(at(Layout::indices), l.slots[Layout::indices].bytes);
+  const auto* segments = upload(s.segments, idx.alloc<std::int32_t>(s.segments.size()), stream);
+  const auto* text = upload(s.text, idx.alloc<std::int32_t>(s.text.size()), stream);
+  const auto* vision = upload(s.vision, idx.alloc<std::int32_t>(s.vision.size()), stream);
+  if (s.prefix_rows == 0 && cached_rows > 0) upload(prefix_kv, at(Layout::prefix_kv), stream);
+
+  const VisionOut vout{bf(Layout::merged), {bf(Layout::ds0), bf(Layout::ds1), bf(Layout::ds2)}};
+  std::unique_ptr<Ring> pinned_ring;
+  std::unique_ptr<Pieces> lm_only_pieces;
+  int lm_piece_offset = e.host.vision_piece_count;
+  if (s.spans.empty()) {
+    if (e.host.is_pinned()) {
+      lm_only_pieces = std::make_unique<Pieces>(
+          Pieces{{e.host.pieces.copies.begin() + e.host.vision_piece_count, e.host.pieces.copies.end()},
+                 e.host.pieces.slot_bytes});
+      pinned_ring = std::make_unique<Ring>(*lm_only_pieces, plan.ring_slots, at(Layout::ring), stream);
+      pinned_ring->prefetch();
+      lm_piece_offset = 0;
+    }
+  } else if (e.host.is_pinned()) {
+    pinned_ring = std::make_unique<Ring>(e.host.pieces, plan.ring_slots, at(Layout::ring), stream);
+    pinned_ring->prefetch();
+    run_vision_pieces(*pinned_ring, e.host.vision_piece_count, s.spans, at(Layout::vision_scratch), vout,
+                      plan.max_vision_patches, stream);
+  } else {
+    Pieces v_only{{e.host.pieces.copies.begin(), e.host.pieces.copies.begin() + e.host.vision_piece_count},
+                  e.host.pieces.slot_bytes};
+    Ring v_ring(v_only, plan.ring_slots, at(Layout::ring), stream);
+    v_ring.prefetch();
+    run_vision_pieces(v_ring, e.host.vision_piece_count, s.spans, at(Layout::vision_scratch), vout,
+                      plan.max_vision_patches, stream);
+  }
+
+  std::vector<__nv_bfloat16> ds1_host, ds2_host;
+  if (plan.offload_ds12 && !s.vision.empty()) {
+    const std::size_t elems = std::size_t(s.vision.size()) * hidden;
+    ds1_host.resize(elems);
+    ds2_host.resize(elems);
+    CUDA_CHECK(cudaMemcpyAsync(ds1_host.data(), vout.deepstack[1], elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(ds2_host.data(), vout.deepstack[2], elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: low-VRAM deepstack D2H offload
+  }
+
+  AttnCapture cap;
+  if (s.capture_saliency) {
+    const std::size_t attn_bytes = l.slots[Layout::attn_l24].bytes;
+    cap = {s.capture_prompt_begin, s.capture_clip_rows, reinterpret_cast<float*>(at(Layout::attn_l24)),
+           reinterpret_cast<float*>(at(Layout::attn_l40))};
+    CUDA_CHECK(cudaMemsetAsync(cap.l24, 0, attn_bytes, stream));
+    CUDA_CHECK(cudaMemsetAsync(cap.l40, 0, attn_bytes, stream));
+  }
+
+  auto* const h_ptr = reinterpret_cast<float*>(at(Layout::h));
+  scatter(Scatter::copy, h_ptr, upload(s.embeds, at(Layout::embeds), stream), text, int(s.text.size()), stream);
+  if (!s.vision.empty()) scatter(Scatter::copy, h_ptr, vout.merged, vision, int(s.vision.size()), stream);
+
+  run_lm_layers(e, arena, l, s, cached_rows, plan, vout, segments, vision, s.capture_saliency ? &cap : nullptr,
+                ds1_host, ds2_host, pinned_ring, lm_piece_offset, stream);
+  return readback_pass_outputs(e, arena, l, s, cached_rows, cap, prefix_kv, need_kv, stream);
 }
 
 std::size_t clips_per_pass(const Encoder& e, int prefix_rows, int clip_rows, std::size_t clips, bool save_prefix) {
   std::size_t free_vram = 0, total_vram = 0;
   CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
-  const std::size_t budget = effective_budget(e.vram_budget);
+  const std::size_t budget = effective_budget_bytes(e.vram_budget);
   const std::size_t avail = budget > 0 ? std::min(free_vram, budget) : free_vram;
   const PassPlan p =
       make_pass_plan(e.host.precision, prefix_rows + clip_rows, prefix_rows + clip_rows, 0, prefix_rows,
@@ -626,7 +661,7 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
   if (cudaMemGetInfo(&free_vram, &total_vram) != cudaSuccess) total_vram = std::size_t(24) << 30;
   const int patches = std::max(vision_rows, 0) * (merge * merge);
   const PassPlan p =
-      make_pass_plan(precision, rows, vision_rows, patches, cached_rows, save_prefix, effective_budget(vram_budget), total_vram);
+      make_pass_plan(precision, rows, vision_rows, patches, cached_rows, save_prefix, effective_budget_bytes(vram_budget), total_vram);
   const std::size_t slot_bytes = precision == WeightPrecision::int4 ? k_w4_layer_slot_bytes : k_i8_layer_slot_bytes;
   const std::size_t ring_bytes = std::size_t(p.ring_slots) * slot_bytes;
   const std::size_t kv_bytes = std::size_t(p.is_single_kv_slot ? 1 : layers) * 2 * kv_heads * cached_rows * head_dim * 2;

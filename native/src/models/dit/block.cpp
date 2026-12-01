@@ -122,6 +122,175 @@ void run_mlp_block(const Model& model, linear::Format format, const linear::Weig
   }
 }
 
+struct BlockCtx {
+  const Block& block;
+  const plan::Position& at;
+  const plan::Settings& attention;
+  const attn::Rows& rows;
+  const lora::RefBlock& ref_blk;
+  __nv_bfloat16* h;
+  int n, ref_begin, ref_end;
+  bool ref_active;
+};
+
+void run_qkv_chunked_attn(Model& model, const BlockCtx& ctx, const linear::Norm& norm1, cudaStream_t stream) {
+  const gpu::Precision& precision = model.profile.precision;
+  Buffers& b = model.buffers;
+  const Block& block = ctx.block;
+  const plan::Position& at = ctx.at;
+  const int total_rows = at.layout->rows, stat_slot = at.block * 2 + b.qkv_cfg_branch;
+  float* lagged_k_mean = b.qkv_stats + std::size_t(stat_slot) * attn::chunked::stats_floats_per_slot(heads);
+  float* lagged_v_peak = lagged_k_mean + std::size_t(heads) * attn::head_dim;
+  const bool has_lagged = b.qkv_stats_valid[stat_slot];
+  const int tail_begin = plan::reusable_begin(*at.layout);
+
+  __nv_bfloat16* reuse_store = ctx.rows.reuse == attn::Reuse::store ? model.plan.cache->acquire_store(at.block, stream) : nullptr;
+  const __nv_bfloat16* reuse_load = ctx.rows.reuse == attn::Reuse::load ? model.plan.cache->acquire_load(at.block, stream) : nullptr;
+
+  auto feed_chunks = [&](auto&& consume_chunk, auto&& consume_tail) {
+    perf::Range nvtx_lin("linear");
+    for (int r0 = 0; r0 < ctx.n; r0 += b.qkv_chunk) {
+      const int len = std::min(b.qkv_chunk, ctx.n - r0);
+      linear::Coded coded;
+      perf::state().quant_norm.hit(block.branch[0].empty(), "branch_lora", false);
+      if (block.branch[0].empty()) {  // perf-lint-ok: qkv_chunk stays fused; branch LoRA needs chunk norm slice
+        coded = linear::quantize_norm(precision.weights, precision.linear, norm1, ctx.h, r0, len, hidden, b.codes_qkv, stream, &block.qkv, b.h1);
+      } else {
+        lora::norm_slice(norm1, ctx.h, r0, len, hidden, b.h1, stream);
+        coded = linear::quantize(precision.weights, precision.linear, linear::Input::plain, b.h1, len, hidden, b.codes_qkv, stream, &block.qkv);
+      }
+      linear::multiply(precision.weights, precision.linear, coded, block.qkv, b.qkv, stream);
+      if (!block.branch[0].empty()) lora::branch(block.branch[0], linear::Input::plain, b.h1, len, hidden, b.qkv, b.branch_scratch, stream);
+      if (ctx.ref_active) {
+        const int rb = std::max(ctx.ref_begin, r0), re = std::min(ctx.ref_end, r0 + len);
+        if (re > rb) model.ref_lora->add_qkv(ctx.ref_blk, norm1, ctx.h, rb, re, b.qkv, b.ref_branch_scratch, stream, r0);
+      }
+      if (reuse_store)
+        attn::chunked::extract_reuse_kv_chunk(b.qkv, block.k_norm, b.rope, eps, r0, len, tail_begin, total_rows, heads, reuse_store, stream);
+      consume_chunk(r0, len);
+    }
+    if (reuse_store) model.plan.cache->commit_store(at.block, stream);
+    if (reuse_load) {
+      consume_tail(reuse_load);
+      model.plan.cache->release_load(at.block, stream, at.block + 1 < plan::reuse_blocks_for_step(ctx.attention, at.step, at.steps));
+    }
+  };
+
+  perf::state().qkv_chunk.hit(true);
+  if (plan::is_dense_step(ctx.attention, at)) {
+    const auto* dense_order = static_cast<const std::int32_t*>(b.plan_state);
+    const auto* dense_inv = dense_order + std::size_t(heads) * total_rows;
+    const attn::chunked::DenseCtx dctx = attn::chunked::dense_begin(
+        precision.dense, total_rows, ctx.n, heads, has_lagged, b.attn_workspace, dense_order, dense_inv,
+        block.q_norm, block.k_norm, b.rope, eps, b.attn, lagged_k_mean, lagged_v_peak, b.qkv_v_peak_next, stream);
+    feed_chunks([&](int r0, int len) { attn::chunked::dense_consume_chunk(dctx, b.qkv, r0, len, stream); },
+                [&](const __nv_bfloat16* tail) { attn::chunked::dense_consume_reuse_tail(dctx, tail, stream); });
+    perf::Range nvtx_attn("attention");
+    attn::chunked::dense_finish_and_run(dctx, attn::pick_shape(precision.dense, gpu::device(model.profile.facts)), b.attn, stream);
+  } else {
+    const void* spark_state = static_cast<const char*>(b.plan_state) + plan::dense_state_bytes(*at.layout, heads);
+    const plan::SparkTables st = plan::spark_tables(*at.layout, heads, spark_state);
+    const std::size_t perm_stride = round_up(std::size_t(heads) * st.sparse_rows * 4, 256);
+    auto* query_perm = static_cast<std::int32_t*>(b.plan_scratch);
+    auto* key_perm = reinterpret_cast<std::int32_t*>(static_cast<char*>(b.plan_scratch) + perm_stride);
+
+    plan::ReblockCache* rb_cache = model.plan.reblock_cache.get();
+    if (rb_cache) rb_cache->wait_d2h(stream);
+    const int warmup = plan::warmup_steps(ctx.attention, at.steps), spark_idx = at.step - warmup;
+    const bool want_reuse = rb_cache && at.steps >= warmup + 2 && spark_idx > 0 &&
+                            rb_cache->can_reuse(at.block, at.step, st.sparse_rows, heads);
+    if (want_reuse) {
+      rb_cache->load_async(at.block, at.step, key_perm, stream);
+      if (ctx.rows.reuse == attn::Reuse::load)
+        attn::compact_query_permutation(key_perm, st.order, total_rows, st.sparse_rows, heads, ctx.n, query_perm, stream);
+      else
+        query_perm = key_perm;
+    }
+    attn::chunked::SparkCtx sctx = attn::chunked::spark_begin(
+        precision.sparse, total_rows, ctx.n, heads, st.sparse_rows, ctx.attention.topk, want_reuse, has_lagged,
+        b.attn_workspace, b.attn, st.order, st.q_samples, st.sample_slot, st.sample_count, query_perm, key_perm,
+        block.q_norm, block.k_norm, b.rope, eps, lagged_k_mean, lagged_v_peak, b.qkv_v_peak_next, stream);
+    feed_chunks([&](int r0, int len) { attn::chunked::spark_consume_chunk(sctx, b.qkv, r0, len, stream); },
+                [&](const __nv_bfloat16* tail) { attn::chunked::spark_consume_reuse_tail(sctx, tail, stream); });
+    perf::Range nvtx_attn("attention");
+    if (!want_reuse) {
+      attn::chunked::spark_even_reblock(sctx, stream);
+      if (rb_cache && at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps)
+        rb_cache->store_async(at.block, at.step, key_perm, stream);
+      if (ctx.rows.reuse == attn::Reuse::load)
+        attn::compact_query_permutation(key_perm, st.order, total_rows, st.sparse_rows, heads, ctx.n, query_perm, stream);
+      else
+        sctx.query_perm = key_perm;
+    }
+    attn::chunked::spark_finish_and_run(sctx, b.attn, stream);
+    if (rb_cache) rb_cache->wait_d2h(stream);
+  }
+  b.qkv_stats_valid[stat_slot] = true;
+}
+
+void run_full_attn(Model& model, const BlockCtx& ctx, const linear::Norm& norm1, bool fused_quant, cudaStream_t stream) {
+  const gpu::Precision& precision = model.profile.precision;
+  Buffers& b = model.buffers;
+  const Block& block = ctx.block;
+  perf::state().qkv_chunk.hit(false, b.qkv_chunk <= 0 ? "rows<=32k" : "bf16", false);
+  {
+    perf::Range nvtx_lin("linear");
+    const bool use_fused_qnorm = fused_quant && block.branch[0].empty();  // perf-lint-ok: branch LoRA needs post-norm slice
+    perf::state().quant_norm.hit(use_fused_qnorm, !fused_quant ? "bf16" : "branch_lora", !fused_quant);
+    if (use_fused_qnorm) {
+      const linear::Coded coded = linear::quantize_norm(precision.weights, precision.linear, norm1, ctx.h, 0, ctx.n, hidden, b.codes_qkv, stream, &block.qkv, b.h1);
+      linear::multiply(precision.weights, precision.linear, coded, block.qkv, b.qkv, stream);
+    } else {
+      lora::norm_slice(norm1, ctx.h, 0, ctx.n, hidden, b.h1, stream);
+      run_linear(model, precision.weights, block.qkv, block.branch[0], b.h1, ctx.n, b.codes_qkv, b.qkv, stream);
+    }
+    if (ctx.ref_active) model.ref_lora->add_qkv(ctx.ref_blk, norm1, ctx.h, ctx.ref_begin, ctx.ref_end, b.qkv, b.ref_branch_scratch, stream);
+  }
+
+  const auto ws_base = reinterpret_cast<std::uintptr_t>(b.attn_workspace), qkv_at = reinterpret_cast<std::uintptr_t>(b.qkv);
+  const std::size_t prefix_bytes = qkv_at > ws_base && qkv_at - ws_base < b.attn_workspace_bytes ? qkv_at - ws_base : b.attn_workspace_bytes;
+  attn::Args args{.qkv = b.qkv, .q_norm = block.q_norm, .k_norm = block.k_norm, .rope = b.rope, .eps = eps,
+                  .rows = ctx.at.layout->rows, .heads = heads, .device = gpu::device(model.profile.facts), .path = precision.dense,
+                  .workspace = b.attn_workspace, .workspace_bytes = prefix_bytes, .out = b.attn};
+  perf::Range nvtx_attn("attention");
+  const attn::Plan plan = plan::make(ctx.attention, ctx.at, ctx.rows, args, model.plan, b.plan_state, b.plan_scratch, stream);
+  if (plan.keys != attn::Keys::all) args.path = precision.sparse;
+  attn::attend(args, plan, stream);
+  plan::finish(ctx.attention, ctx.at, plan, model.plan, b.plan_state, b.attn, stream);
+}
+
+void run_ffn_phase(Model& model, const BlockCtx& ctx, const float* table, int stride, const norm::Range* ranges,
+                   int count, bool fused_quant, cudaStream_t stream) {
+  const gpu::Precision& precision = model.profile.precision;
+  Buffers& b = model.buffers;
+  const Block& block = ctx.block;
+  const bool fuse_gate = (model.profile.facts.l2 >= (32ull << 20) || precision.weights == linear::Format::int4) && fused_quant;
+  const char* gate_off = !fused_quant ? "bf16" : "small_l2";
+  perf::state().attn_gate.hit(fuse_gate, gate_off, false);
+  perf::Range nvtx_lin("linear");
+  if (fuse_gate) {
+    const linear::Coded out_coded =
+        linear::quantize(precision.weights, precision.linear, linear::Input::plain, b.attn, ctx.n, block.out.cols, b.codes_out, stream, &block.out);
+    const linear::Gate attn_gate{.h = ctx.h, .table = table + 2 * hidden, .stride = stride, .ranges = ranges, .count = count, .begin = 0};
+    linear::multiply_gate(precision.weights, precision.linear, out_coded, block.out, attn_gate, stream);
+    if (!block.branch[1].empty()) lora::branch_gate(block.branch[1], linear::Input::plain, b.attn, ctx.n, block.out.cols, attn_gate, b.branch_scratch, stream);  // perf-lint-ok: overlays gated LoRA onto fused multiply_gate
+    if (ctx.ref_active) model.ref_lora->add_out_gate(ctx.ref_blk, b.attn, ctx.ref_begin, ctx.ref_end, attn_gate, b.ref_branch_scratch, stream);
+  } else {
+    run_linear(model, precision.weights, block.out, block.branch[1], b.attn, ctx.n, b.codes_out, b.y, stream);
+    if (ctx.ref_active) model.ref_lora->add_out(ctx.ref_blk, b.attn, ctx.ref_begin, ctx.ref_end, b.y, b.ref_branch_scratch, stream);
+  }
+
+  linear::Norm norm2{.weight = block.norm2, .eps = eps, .shift = table + 3 * hidden, .scale = table + 4 * hidden,
+                     .stride = stride, .ranges = ranges, .count = count, .residual = std::nullopt};
+  if (!fuse_gate) norm2.residual = linear::Residual{.y = b.y, .gate = table + 2 * hidden};
+  const linear::Gate mlp_gate{.h = ctx.h, .table = table + 5 * hidden, .stride = stride, .ranges = ranges, .count = count, .begin = 0};
+  const bool ref_mlp = ctx.ref_active && ctx.ref_blk.has_mlp();
+  perf::state().mlp_gate.hit(fuse_gate, gate_off, false);
+  run_mlp_block(model, precision.weights, block.fc1, block.fc2, block.branch[2], block.branch[3], norm2, ctx.h, ctx.n, b.y,
+                fuse_gate ? &mlp_gate : nullptr, ref_mlp ? &ctx.ref_blk : nullptr, ctx.ref_begin, ctx.ref_end, stream);
+  if (!fuse_gate) norm::gate(ctx.h, b.y, table + 5 * hidden, stride, ranges, count, hidden, stream);
+}
+
 }
 
 void run_linear(const Model& model, linear::Format format, const linear::Weight& w, std::span<const lora::Factors> branch,
@@ -164,7 +333,6 @@ Block rebase_block(const Block& src, std::uintptr_t old_base, std::uintptr_t new
 
 void run_block(Model& model, const Block& block, const plan::Position& at, const Modulation& mod,
                const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream) {
-  const gpu::Precision& precision = model.profile.precision;
   Buffers& b = model.buffers;
   const attn::Rows rows = plan::begin_block(attention, at, model.plan, b.plan_state, h, stream);
   const int n = rows.active_rows, count = count_ranges(mod, n);
@@ -179,153 +347,12 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
   const float* table = b.adaln;
   const linear::Norm norm1{.weight = block.norm1, .eps = eps, .shift = table, .scale = table + hidden, .stride = stride,
                            .ranges = ranges, .count = count};
-  const bool fused_quant = linear::is_quantized(precision.weights);
+  const bool fused_quant = linear::is_quantized(model.profile.precision.weights);
+  const BlockCtx ctx{block, at, attention, rows, ref_blk, h, n, ref_begin, ref_end, ref_active};
 
-  const bool use_qkv_chunk = b.qkv_chunk > 0 && fused_quant;
-  if (use_qkv_chunk) {
-    perf::state().qkv_chunk.hit(true);
-    const int total_rows = at.layout->rows, stat_slot = at.block * 2 + b.qkv_cfg_branch;
-    float* lagged_k_mean = b.qkv_stats + std::size_t(stat_slot) * attn::chunked::stats_floats_per_slot(heads);
-    float* lagged_v_peak = lagged_k_mean + std::size_t(heads) * attn::head_dim;
-    const bool has_lagged = b.qkv_stats_valid[stat_slot];
-    const int tail_begin = plan::reusable_begin(*at.layout);
-
-    __nv_bfloat16* reuse_store = rows.reuse == attn::Reuse::store ? model.plan.cache->acquire_store(at.block, stream) : nullptr;
-    const __nv_bfloat16* reuse_load = rows.reuse == attn::Reuse::load ? model.plan.cache->acquire_load(at.block, stream) : nullptr;
-
-    auto feed_chunks = [&](auto&& consume_chunk, auto&& consume_tail) {
-      perf::Range nvtx_lin("linear");
-      for (int r0 = 0; r0 < n; r0 += b.qkv_chunk) {
-        const int len = std::min(b.qkv_chunk, n - r0);
-        linear::Coded coded;
-        perf::state().quant_norm.hit(block.branch[0].empty(), "branch_lora", false);
-        if (block.branch[0].empty()) {  // perf-lint-ok: qkv_chunk stays fused; branch LoRA needs chunk norm slice
-          coded = linear::quantize_norm(precision.weights, precision.linear, norm1, h, r0, len, hidden, b.codes_qkv, stream, &block.qkv, b.h1);
-        } else {
-          lora::norm_slice(norm1, h, r0, len, hidden, b.h1, stream);
-          coded = linear::quantize(precision.weights, precision.linear, linear::Input::plain, b.h1, len, hidden, b.codes_qkv, stream, &block.qkv);
-        }
-        linear::multiply(precision.weights, precision.linear, coded, block.qkv, b.qkv, stream);
-        if (!block.branch[0].empty()) lora::branch(block.branch[0], linear::Input::plain, b.h1, len, hidden, b.qkv, b.branch_scratch, stream);
-        if (ref_active) {
-          const int rb = std::max(ref_begin, r0), re = std::min(ref_end, r0 + len);
-          if (re > rb) model.ref_lora->add_qkv(ref_blk, norm1, h, rb, re, b.qkv, b.ref_branch_scratch, stream, r0);
-        }
-        if (reuse_store)
-          attn::chunked::extract_reuse_kv_chunk(b.qkv, block.k_norm, b.rope, eps, r0, len, tail_begin, total_rows, heads, reuse_store, stream);
-        consume_chunk(r0, len);
-      }
-      if (reuse_store) model.plan.cache->commit_store(at.block, stream);
-      if (reuse_load) {
-        consume_tail(reuse_load);
-        model.plan.cache->release_load(at.block, stream, at.block + 1 < plan::reuse_blocks_for_step(attention, at.step, at.steps));
-      }
-    };
-
-    if (plan::is_dense_step(attention, at)) {
-      const auto* dense_order = static_cast<const std::int32_t*>(b.plan_state);
-      const auto* dense_inv = dense_order + std::size_t(heads) * total_rows;
-      const attn::chunked::DenseCtx dctx = attn::chunked::dense_begin(
-          precision.dense, total_rows, n, heads, has_lagged, b.attn_workspace, dense_order, dense_inv,
-          block.q_norm, block.k_norm, b.rope, eps, b.attn, lagged_k_mean, lagged_v_peak, b.qkv_v_peak_next, stream);
-      feed_chunks([&](int r0, int len) { attn::chunked::dense_consume_chunk(dctx, b.qkv, r0, len, stream); },
-                  [&](const __nv_bfloat16* tail) { attn::chunked::dense_consume_reuse_tail(dctx, tail, stream); });
-      perf::Range nvtx_attn("attention");
-      attn::chunked::dense_finish_and_run(dctx, attn::pick_shape(precision.dense, gpu::device(model.profile.facts)), b.attn, stream);
-    } else {
-      const void* spark_state = static_cast<const char*>(b.plan_state) + plan::dense_state_bytes(*at.layout, heads);
-      const plan::SparkTables st = plan::spark_tables(*at.layout, heads, spark_state);
-      const std::size_t perm_stride = round_up(std::size_t(heads) * st.sparse_rows * 4, 256);
-      auto* query_perm = static_cast<std::int32_t*>(b.plan_scratch);
-      auto* key_perm = reinterpret_cast<std::int32_t*>(static_cast<char*>(b.plan_scratch) + perm_stride);
-
-      plan::ReblockCache* rb_cache = model.plan.reblock_cache.get();
-      if (rb_cache) rb_cache->wait_d2h(stream);
-      const int warmup = plan::warmup_steps(attention, at.steps), spark_idx = at.step - warmup;
-      const bool want_reuse = rb_cache && at.steps >= warmup + 2 && spark_idx > 0 &&
-                              rb_cache->can_reuse(at.block, at.step, st.sparse_rows, heads);
-      if (want_reuse) {
-        rb_cache->load_async(at.block, at.step, key_perm, stream);
-        if (rows.reuse == attn::Reuse::load)
-          attn::compact_query_permutation(key_perm, st.order, total_rows, st.sparse_rows, heads, n, query_perm, stream);
-        else
-          query_perm = key_perm;
-      }
-      attn::chunked::SparkCtx sctx = attn::chunked::spark_begin(
-          precision.sparse, total_rows, n, heads, st.sparse_rows, attention.topk, want_reuse, has_lagged,
-          b.attn_workspace, b.attn, st.order, st.q_samples, st.sample_slot, st.sample_count, query_perm, key_perm,
-          block.q_norm, block.k_norm, b.rope, eps, lagged_k_mean, lagged_v_peak, b.qkv_v_peak_next, stream);
-      feed_chunks([&](int r0, int len) { attn::chunked::spark_consume_chunk(sctx, b.qkv, r0, len, stream); },
-                  [&](const __nv_bfloat16* tail) { attn::chunked::spark_consume_reuse_tail(sctx, tail, stream); });
-      perf::Range nvtx_attn("attention");
-      if (!want_reuse) {
-        attn::chunked::spark_even_reblock(sctx, stream);
-        if (rb_cache && at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps)
-          rb_cache->store_async(at.block, at.step, key_perm, stream);
-        if (rows.reuse == attn::Reuse::load)
-          attn::compact_query_permutation(key_perm, st.order, total_rows, st.sparse_rows, heads, n, query_perm, stream);
-        else
-          sctx.query_perm = key_perm;
-      }
-      attn::chunked::spark_finish_and_run(sctx, b.attn, stream);
-      if (rb_cache) rb_cache->wait_d2h(stream);
-    }
-    b.qkv_stats_valid[stat_slot] = true;
-  } else {
-    perf::state().qkv_chunk.hit(false, b.qkv_chunk <= 0 ? "rows<=32k" : "bf16", false);
-    {
-      perf::Range nvtx_lin("linear");
-      const bool use_fused_qnorm = fused_quant && block.branch[0].empty();  // perf-lint-ok: branch LoRA needs post-norm slice
-      perf::state().quant_norm.hit(use_fused_qnorm, !fused_quant ? "bf16" : "branch_lora", !fused_quant);
-      if (use_fused_qnorm) {
-        const linear::Coded coded = linear::quantize_norm(precision.weights, precision.linear, norm1, h, 0, n, hidden, b.codes_qkv, stream, &block.qkv, b.h1);
-        linear::multiply(precision.weights, precision.linear, coded, block.qkv, b.qkv, stream);
-      } else {
-        lora::norm_slice(norm1, h, 0, n, hidden, b.h1, stream);
-        run_linear(model, precision.weights, block.qkv, block.branch[0], b.h1, n, b.codes_qkv, b.qkv, stream);
-      }
-      if (ref_active) model.ref_lora->add_qkv(ref_blk, norm1, h, ref_begin, ref_end, b.qkv, b.ref_branch_scratch, stream);
-    }
-
-    const auto ws_base = reinterpret_cast<std::uintptr_t>(b.attn_workspace), qkv_at = reinterpret_cast<std::uintptr_t>(b.qkv);
-    const std::size_t prefix_bytes = qkv_at > ws_base && qkv_at - ws_base < b.attn_workspace_bytes ? qkv_at - ws_base : b.attn_workspace_bytes;
-    attn::Args args{.qkv = b.qkv, .q_norm = block.q_norm, .k_norm = block.k_norm, .rope = b.rope, .eps = eps,
-                    .rows = at.layout->rows, .heads = heads, .device = gpu::device(model.profile.facts), .path = precision.dense,
-                    .workspace = b.attn_workspace, .workspace_bytes = prefix_bytes, .out = b.attn};
-    perf::Range nvtx_attn("attention");
-    const attn::Plan plan = plan::make(attention, at, rows, args, model.plan, b.plan_state, b.plan_scratch, stream);
-    if (plan.keys != attn::Keys::all) args.path = precision.sparse;
-    attn::attend(args, plan, stream);
-    plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
-  }
-
-  const bool fuse_gate = (model.profile.facts.l2 >= (32ull << 20) || precision.weights == linear::Format::int4) && fused_quant;
-  const char* gate_off = !fused_quant ? "bf16" : "small_l2";
-  perf::state().attn_gate.hit(fuse_gate, gate_off, false);
-  {
-    perf::Range nvtx_lin("linear");
-    if (fuse_gate) {
-      const linear::Coded out_coded =
-          linear::quantize(precision.weights, precision.linear, linear::Input::plain, b.attn, n, block.out.cols, b.codes_out, stream, &block.out);
-      const linear::Gate attn_gate{.h = h, .table = table + 2 * hidden, .stride = stride, .ranges = ranges, .count = count, .begin = 0};
-      linear::multiply_gate(precision.weights, precision.linear, out_coded, block.out, attn_gate, stream);
-      if (!block.branch[1].empty()) lora::branch_gate(block.branch[1], linear::Input::plain, b.attn, n, block.out.cols, attn_gate, b.branch_scratch, stream);  // perf-lint-ok: overlays gated LoRA onto fused multiply_gate
-      if (ref_active) model.ref_lora->add_out_gate(ref_blk, b.attn, ref_begin, ref_end, attn_gate, b.ref_branch_scratch, stream);
-    } else {
-      run_linear(model, precision.weights, block.out, block.branch[1], b.attn, n, b.codes_out, b.y, stream);
-      if (ref_active) model.ref_lora->add_out(ref_blk, b.attn, ref_begin, ref_end, b.y, b.ref_branch_scratch, stream);
-    }
-
-    linear::Norm norm2{.weight = block.norm2, .eps = eps, .shift = table + 3 * hidden, .scale = table + 4 * hidden,
-                       .stride = stride, .ranges = ranges, .count = count, .residual = std::nullopt};
-    if (!fuse_gate) norm2.residual = linear::Residual{.y = b.y, .gate = table + 2 * hidden};
-    const linear::Gate mlp_gate{.h = h, .table = table + 5 * hidden, .stride = stride, .ranges = ranges, .count = count, .begin = 0};
-    const bool ref_mlp = ref_active && ref_blk.has_mlp();
-    perf::state().mlp_gate.hit(fuse_gate, gate_off, false);
-    run_mlp_block(model, precision.weights, block.fc1, block.fc2, block.branch[2], block.branch[3], norm2, h, n, b.y,
-                 fuse_gate ? &mlp_gate : nullptr, ref_mlp ? &ref_blk : nullptr, ref_begin, ref_end, stream);
-    if (!fuse_gate) norm::gate(h, b.y, table + 5 * hidden, stride, ranges, count, hidden, stream);
-  }
+  if (b.qkv_chunk > 0 && fused_quant) run_qkv_chunked_attn(model, ctx, norm1, stream);
+  else run_full_attn(model, ctx, norm1, fused_quant, stream);
+  run_ffn_phase(model, ctx, table, stride, ranges, count, fused_quant, stream);
   if (ref_active) model.ref_lora->release(at.block, stream);
 }
 
