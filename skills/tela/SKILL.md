@@ -251,6 +251,25 @@ curl -fsS -X POST http://127.0.0.1:8765/free   # reclaim VRAM without stopping (
 - **Optional top-level JSON fields:** `refs`, `prompt_neg`, `cfg`, `sampler`, `steps`, `size`, `width`, `height`, `frames`, `seed`, `audio`, `vram_budget`, `image_vae`, `dwd_adapter`, `ref_mask`, `window_frames`, `window_overlap`, `window_rope`, `window_blend`, `options` (`checkpoint`, `quant`, `spark`, `lora`, `knots`, `shift`, `step_cache`, etc.; `reset` and `device` rejected).
 - **Responses:** `200` returns `{"ok": true, "out", "wall_ms", "dit_ms", "encode_ms", "pack_ms", "restore_ms", "sample_ms", "decode_ms", "io_ms", "cache_hit", "frames", "width", "height", "audio_samples", "audio_rate"}`; errors (`400`/`404`/`500`/`503`) return `{"ok": false, "error": "..."}`.
 
+## Task 9b: Blackwell Native `NVFP4` & `NVFP4A8` (`sm_120` / `sm_121`)
+
+Use `sfumato-ai/MiniMax-H3-NVFP4` on RTX 5090, RTX PRO 6000 (`sm_120`), or DGX Spark (`sm_121`). Omit `-o` to auto-save with `--name` (`%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%`, never overwrites).
+
+```bash
+# 1. Fastest Blackwell 16.82 MP still (auto-selects dit=nvfp4, 14.0 GiB VRAM)
+tela render \
+  --checkpoint minimax-h3-image-nvfp4.safetensors --lora none --image-vae auto \
+  --ref /abs/face.png:640x768 --size 3552x4736 --seed 303 \
+  --prompt "Candid 35mm direct-flash portrait of the woman from <Picture 1> in Milan."
+
+# 2. Higher-fidelity Blackwell Ref2VA swap with 8-bit MXFP8 activations (dit=nvfp4a8, same 12.5 GB file)
+tela render \
+  --checkpoint minimax-h3-ref2va-nvfp4.safetensors --quant dit=nvfp4a8 --quant vae-dec=int8 \
+  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --ref /abs/sheet.png:0.92mp --ref /abs/guide.mp4 --audio forced --seed 1489 \
+  --prompt "Replace the person in <Video 1> with the woman from <Picture 1>, matching motion and lighting."
+```
+
 ## Task 10: LoRAs (`:fold`, `:branch`, `:ref`, `--lora none`) & `tela quantize`
 
 - **Never run 6-step `lcm` with `--lora none`:** 6-step `lcm` requires a distilled 6-step LoRA; undistilled runs need `--sampler euler` + 25-step knots.
