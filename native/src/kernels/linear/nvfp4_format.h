@@ -230,9 +230,9 @@ H3_NVFP4_HD std::uint8_t choose_sf_weighted(const float (&v)[16], const float (&
   return best_sf;
 }
 
-inline int scale_row_stride(int rows) { return (rows + 3) & ~3; }
-inline int mxfp8_scale_stride(int rows) { return (rows + 7) & ~7; }
-inline int scale_k64_count(int cols) { return (cols + k_mma_k - 1) / k_mma_k; }
+H3_NVFP4_HD int scale_row_stride(int rows) { return (rows + 3) & ~3; }
+H3_NVFP4_HD int mxfp8_scale_stride(int rows) { return (rows + 7) & ~7; }
+H3_NVFP4_HD int scale_k64_count(int cols) { return (cols + k_mma_k - 1) / k_mma_k; }
 
 inline void pack_scales_host(const std::uint8_t* linear, std::uint8_t* packed, int rows, int cols) {
   const int blocks = cols / k_block_elems;
