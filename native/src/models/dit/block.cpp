@@ -95,7 +95,8 @@ void run_mlp_block(const Model& model, linear::Format format, const linear::Weig
         lora::branch(fc1_branch, linear::Input::plain, b.h2, n, fc1.cols, b.fc1, b.branch_scratch, stream);
       if (chunk_ref_fc1)
         model.ref_lora->add_fc1(*ref_blk, norm, h, begin, n, ref_begin, ref_end, b.fc1, b.ref_branch_scratch, stream);
-      if (format == linear::Format::int4) {
+      if (format == linear::Format::int4 ||
+          (format == linear::Format::nvfp4 && (lora::active(fc2_branch) || chunk_ref_fc2))) {
         auto* sw = reinterpret_cast<__nv_bfloat16*>(
             static_cast<std::byte*>(b.codes_fc2) + linear::coded_bytes(format, linear::Input::plain, n, fc2.cols, path));
         lora::swiglu_strip(b.fc1, 0, n, fc2.cols, sw, stream);

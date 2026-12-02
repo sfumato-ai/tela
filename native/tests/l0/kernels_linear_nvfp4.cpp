@@ -72,110 +72,117 @@ void test_gemm_shapes() {
       {"dit_qkv_slice", 145, 512, 5376, false},
   };
   Random rng{42};
-  for (const Case& c : cases) {
-    std::vector<float> w_f32(std::size_t(c.n) * c.k);
-    for (auto& v : w_f32) v = float(gaussian(rng) * 0.1);
-    std::vector<std::uint8_t> qw_h(std::size_t(c.n) * (c.k / 2));
-    std::vector<std::uint8_t> sw_h(std::size_t(c.n) * (c.k / 16));
-    float sw2_h = 1.0f;
-    linear::nvfp4::quantize_host(w_f32.data(), c.n, c.k, qw_h.data(), sw_h.data(), &sw2_h);
+  for (const int hadamard : {0, 16}) {
+    const bool use_h16 = (hadamard == 16);
+    for (const Case& c : cases) {
+      std::vector<float> w_f32(std::size_t(c.n) * c.k);
+      for (auto& v : w_f32) v = float(gaussian(rng) * 0.1);
+      std::vector<std::uint8_t> qw_h(std::size_t(c.n) * (c.k / 2));
+      std::vector<std::uint8_t> sw_h(std::size_t(c.n) * (c.k / 16));
+      float sw2_h = 1.0f;
+      linear::nvfp4::quantize_host(w_f32.data(), c.n, c.k, qw_h.data(), sw_h.data(), &sw2_h, use_h16, true);
 
-    Buffer<std::uint8_t> w_mem(linear::nvfp4::weight_bytes(c.n, c.k));
-    linear::Weight w_dev = linear::nvfp4::place_weight(w_mem.pointer, c.n, c.k);
-    Buffer<float> w_f32_dev(w_f32);
-    linear::nvfp4::quantize_weight(w_f32_dev.pointer, w_dev, 0);
+      Buffer<std::uint8_t> w_mem(linear::nvfp4::weight_bytes(c.n, c.k));
+      linear::Weight w_dev = linear::nvfp4::place_weight(w_mem.pointer, c.n, c.k, hadamard);
+      Buffer<float> w_f32_dev(w_f32);
+      linear::nvfp4::quantize_weight(w_f32_dev.pointer, w_dev, 0, true);
 
-    std::vector<__nv_bfloat16> bias_h;
-    Buffer<__nv_bfloat16> bias_dev(c.bias ? std::size_t(c.n) : std::size_t(1));
-    if (c.bias) {
-      bias_h.resize(c.n);
-      for (auto& v : bias_h) v = __float2bfloat16_rn(float(gaussian(rng) * 0.2));
-      CUDA_CHECK(cudaMemcpy(bias_dev.pointer, bias_h.data(), bias_h.size() * 2, cudaMemcpyHostToDevice));
-      w_dev.bias = bias_dev.pointer;
+      std::vector<__nv_bfloat16> bias_h;
+      Buffer<__nv_bfloat16> bias_dev(c.bias ? std::size_t(c.n) : std::size_t(1));
+      if (c.bias) {
+        bias_h.resize(c.n);
+        for (auto& v : bias_h) v = __float2bfloat16_rn(float(gaussian(rng) * 0.2));
+        CUDA_CHECK(cudaMemcpy(bias_dev.pointer, bias_h.data(), bias_h.size() * 2, cudaMemcpyHostToDevice));
+        w_dev.bias = bias_dev.pointer;
+      }
+
+      std::vector<__nv_bfloat16> x_bf16(std::size_t(c.m) * c.k);
+      std::vector<float> x_f32(x_bf16.size());
+      for (std::size_t i = 0; i < x_bf16.size(); ++i) {
+        x_bf16[i] = __float2bfloat16_rn(float(gaussian(rng)));
+        x_f32[i] = __bfloat162float(x_bf16[i]);
+      }
+      Buffer<__nv_bfloat16> x_dev(x_bf16);
+      Buffer<std::uint8_t> coded_mem(linear::nvfp4::coded_bytes(linear::Input::plain, c.m, c.k));
+      Buffer<__nv_bfloat16> y_dev(std::size_t(c.m) * c.n);
+
+      const linear::Coded coded = linear::quantize(linear::Format::nvfp4, linear::Path::base, linear::Input::plain,
+                                                   x_dev.pointer, c.m, c.k, coded_mem.pointer, 0, &w_dev);
+      linear::multiply(linear::Format::nvfp4, linear::Path::base, coded, w_dev, y_dev.pointer, 0);
+      CUDA_CHECK(cudaDeviceSynchronize());
+
+      std::vector<__nv_bfloat16> y_got(std::size_t(c.m) * c.n);
+      CUDA_CHECK(cudaMemcpy(y_got.data(), y_dev.pointer, y_got.size() * 2, cudaMemcpyDeviceToHost));
+
+      std::vector<std::uint8_t> qx_h(std::size_t(c.m) * (c.k / 2));
+      std::vector<std::uint8_t> sx_h(std::size_t(c.m) * (c.k / 16));
+      std::vector<float> sx2_h(c.m);
+      linear::nvfp4::quantize_rows_host(x_f32.data(), c.m, c.k, qx_h.data(), sx_h.data(), sx2_h.data(), use_h16, true);
+
+      std::vector<double> y_ref(std::size_t(c.m) * c.n);
+      linear::nvfp4::gemm_reference_host(qx_h.data(), sx_h.data(), sx2_h.data(), qw_h.data(), sw_h.data(), sw2_h, c.m,
+                                         c.n, c.k, y_ref.data());
+      if (c.bias) {
+        for (int mi = 0; mi < c.m; ++mi)
+          for (int ni = 0; ni < c.n; ++ni) y_ref[std::size_t(mi) * c.n + ni] += double(__bfloat162float(bias_h[ni]));
+      }
+      const double rel = rel_l2_bf16(y_got, y_ref);
+      std::printf("  [nvfp4 h=%-2d %-14s] m=%-4d n=%-4d k=%-4d rel_l2=%.3e\n", hadamard, c.name, c.m, c.n, c.k, rel);
+      require(rel < 5.0e-3, std::string("NVFP4 GEMM oracle mismatch on ") + c.name + ": rel_l2=" + std::to_string(rel));
     }
-
-    std::vector<__nv_bfloat16> x_bf16(std::size_t(c.m) * c.k);
-    std::vector<float> x_f32(x_bf16.size());
-    for (std::size_t i = 0; i < x_bf16.size(); ++i) {
-      x_bf16[i] = __float2bfloat16_rn(float(gaussian(rng)));
-      x_f32[i] = __bfloat162float(x_bf16[i]);
-    }
-    Buffer<__nv_bfloat16> x_dev(x_bf16);
-    Buffer<std::uint8_t> coded_mem(linear::nvfp4::coded_bytes(linear::Input::plain, c.m, c.k));
-    Buffer<__nv_bfloat16> y_dev(std::size_t(c.m) * c.n);
-
-    const linear::Coded coded = linear::quantize(linear::Format::nvfp4, linear::Path::base, linear::Input::plain,
-                                                 x_dev.pointer, c.m, c.k, coded_mem.pointer, 0, &w_dev);
-    linear::multiply(linear::Format::nvfp4, linear::Path::base, coded, w_dev, y_dev.pointer, 0);
-    CUDA_CHECK(cudaDeviceSynchronize());
-
-    std::vector<__nv_bfloat16> y_got(std::size_t(c.m) * c.n);
-    CUDA_CHECK(cudaMemcpy(y_got.data(), y_dev.pointer, y_got.size() * 2, cudaMemcpyDeviceToHost));
-
-    std::vector<std::uint8_t> qx_h(std::size_t(c.m) * (c.k / 2));
-    std::vector<std::uint8_t> sx_h(std::size_t(c.m) * (c.k / 16));
-    std::vector<float> sx2_h(c.m);
-    linear::nvfp4::quantize_rows_host(x_f32.data(), c.m, c.k, qx_h.data(), sx_h.data(), sx2_h.data());
-
-    std::vector<double> y_ref(std::size_t(c.m) * c.n);
-    linear::nvfp4::gemm_reference_host(qx_h.data(), sx_h.data(), sx2_h.data(), qw_h.data(), sw_h.data(), sw2_h, c.m,
-                                       c.n, c.k, y_ref.data());
-    if (c.bias) {
-      for (int mi = 0; mi < c.m; ++mi)
-        for (int ni = 0; ni < c.n; ++ni) y_ref[std::size_t(mi) * c.n + ni] += double(__bfloat162float(bias_h[ni]));
-    }
-    const double rel = rel_l2_bf16(y_got, y_ref);
-    std::printf("  [nvfp4 %-14s] m=%-4d n=%-4d k=%-4d rel_l2=%.3e\n", c.name, c.m, c.n, c.k, rel);
-    require(rel < 5.0e-3, std::string("NVFP4 GEMM oracle mismatch on ") + c.name + ": rel_l2=" + std::to_string(rel));
   }
 }
 
 void test_fused_swiglu() {
   Random rng{1337};
-  const int m = 133, n_half = 160, n = n_half * 2, k = 512;
-  std::vector<float> w_f32(std::size_t(n) * k);
-  for (auto& v : w_f32) v = float(gaussian(rng) * 0.1);
-  Buffer<float> w_f32_dev(w_f32);
-  Buffer<std::uint8_t> w_mem(linear::nvfp4::weight_bytes(n, k));
-  linear::Weight w_dev = linear::nvfp4::place_weight(w_mem.pointer, n, k);
-  linear::nvfp4::quantize_weight(w_f32_dev.pointer, w_dev, 0);
+  const int m = 133, n_half = 272, n = n_half * 2, k = 512;
+  for (const int hadamard : {0, 16}) {
+    std::vector<float> w_f32(std::size_t(n) * k);
+    for (auto& v : w_f32) v = float(gaussian(rng) * 0.1);
+    Buffer<float> w_f32_dev(w_f32);
+    Buffer<std::uint8_t> w_mem(linear::nvfp4::weight_bytes(n, k));
+    linear::Weight w_dev = linear::nvfp4::place_weight(w_mem.pointer, n, k, hadamard);
+    linear::nvfp4::quantize_weight(w_f32_dev.pointer, w_dev, 0, true);
 
-  std::vector<__nv_bfloat16> x_h(std::size_t(m) * k);
-  for (auto& v : x_h) v = __float2bfloat16_rn(float(gaussian(rng)));
-  Buffer<__nv_bfloat16> x_dev(x_h);
-  Buffer<std::uint8_t> cm(linear::nvfp4::coded_bytes(linear::Input::plain, m, k));
-  const linear::Coded coded = linear::quantize(linear::Format::nvfp4, linear::Path::base, linear::Input::plain,
-                                               x_dev.pointer, m, k, cm.pointer, 0, &w_dev);
+    std::vector<__nv_bfloat16> x_h(std::size_t(m) * k);
+    for (auto& v : x_h) v = __float2bfloat16_rn(float(gaussian(rng)));
+    Buffer<__nv_bfloat16> x_dev(x_h);
+    Buffer<std::uint8_t> cm(linear::nvfp4::coded_bytes(linear::Input::plain, m, k));
+    const linear::Coded coded = linear::quantize(linear::Format::nvfp4, linear::Path::base, linear::Input::plain,
+                                                 x_dev.pointer, m, k, cm.pointer, 0, &w_dev);
 
-  Buffer<__nv_bfloat16> y_full(std::size_t(m) * n), y_swi(std::size_t(m) * n_half);
-  linear::multiply(linear::Format::nvfp4, linear::Path::base, coded, w_dev, y_full.pointer, 0);
-  linear::multiply_swiglu(linear::Format::nvfp4, linear::Path::base, coded, w_dev, y_swi.pointer, 0);
-  CUDA_CHECK(cudaDeviceSynchronize());
+    Buffer<__nv_bfloat16> y_full(std::size_t(m) * n), y_swi(std::size_t(m) * n_half);
+    linear::multiply(linear::Format::nvfp4, linear::Path::base, coded, w_dev, y_full.pointer, 0);
+    linear::multiply_swiglu(linear::Format::nvfp4, linear::Path::base, coded, w_dev, y_swi.pointer, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
 
-  std::vector<__nv_bfloat16> full_h(std::size_t(m) * n), swi_h(std::size_t(m) * n_half);
-  CUDA_CHECK(cudaMemcpy(full_h.data(), y_full.pointer, full_h.size() * 2, cudaMemcpyDeviceToHost));
-  CUDA_CHECK(cudaMemcpy(swi_h.data(), y_swi.pointer, swi_h.size() * 2, cudaMemcpyDeviceToHost));
-  std::vector<double> swi_ref(std::size_t(m) * n_half);
-  for (int r = 0; r < m; ++r) {
-    for (int c = 0; c < n_half; ++c) {
-      const double g = __bfloat162float(full_h[std::size_t(r) * n + c]);
-      const double u = __bfloat162float(full_h[std::size_t(r) * n + n_half + c]);
-      swi_ref[std::size_t(r) * n_half + c] = (g / (1.0 + std::exp(-g))) * u;
+    std::vector<__nv_bfloat16> full_h(std::size_t(m) * n), swi_h(std::size_t(m) * n_half);
+    CUDA_CHECK(cudaMemcpy(full_h.data(), y_full.pointer, full_h.size() * 2, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(swi_h.data(), y_swi.pointer, swi_h.size() * 2, cudaMemcpyDeviceToHost));
+    std::vector<double> swi_ref(std::size_t(m) * n_half);
+    for (int r = 0; r < m; ++r) {
+      for (int c = 0; c < n_half; ++c) {
+        const double g = __bfloat162float(full_h[std::size_t(r) * n + c]);
+        const double u = __bfloat162float(full_h[std::size_t(r) * n + n_half + c]);
+        swi_ref[std::size_t(r) * n_half + c] = (g / (1.0 + std::exp(-g))) * u;
+      }
+    }
+    const double rel_swi = rel_l2_bf16(swi_h, swi_ref);
+    std::printf("  [nvfp4 h=%-2d DualSwiGLU ] m=%-4d n=%-4d k=%-4d rel_l2=%.3e\n", hadamard, m, n, k, rel_swi);
+    require(rel_swi < 5.0e-3, "NVFP4 DualSwiGLU mismatch: rel_l2=" + std::to_string(rel_swi));
+
+    if (hadamard == 0) {
+      Buffer<__nv_bfloat16> dummy_bias{std::size_t(n)};
+      w_dev.bias = dummy_bias.pointer;
+      bool threw_bias = false;
+      try {
+        linear::nvfp4::multiply_swiglu(coded, w_dev, y_swi.pointer, 0);
+      } catch (const std::invalid_argument&) {
+        threw_bias = true;
+      }
+      require(threw_bias, "DualSwiGLU must throw std::invalid_argument when w.bias != nullptr");
     }
   }
-  const double rel_swi = rel_l2_bf16(swi_h, swi_ref);
-  std::printf("  [nvfp4 DualSwiGLU     ] m=%-4d n=%-4d k=%-4d rel_l2=%.3e\n", m, n, k, rel_swi);
-  require(rel_swi < 5.0e-3, "NVFP4 DualSwiGLU mismatch: rel_l2=" + std::to_string(rel_swi));
-
-  Buffer<__nv_bfloat16> dummy_bias{std::size_t(n)};
-  w_dev.bias = dummy_bias.pointer;
-  bool threw_bias = false;
-  try {
-    linear::nvfp4::multiply_swiglu(coded, w_dev, y_swi.pointer, 0);
-  } catch (const std::invalid_argument&) {
-    threw_bias = true;
-  }
-  require(threw_bias, "DualSwiGLU must throw std::invalid_argument when w.bias != nullptr");
 }
 
 void test_multiply_gate() {
@@ -190,12 +197,12 @@ void test_multiply_gate() {
     std::vector<std::uint8_t> qw_h(std::size_t(n) * (k / 2));
     std::vector<std::uint8_t> sw_h(std::size_t(n) * (k / 16));
     float sw2_h = 1.0f;
-    linear::nvfp4::quantize_host(w_f32.data(), n, k, qw_h.data(), sw_h.data(), &sw2_h);
+    linear::nvfp4::quantize_host(w_f32.data(), n, k, qw_h.data(), sw_h.data(), &sw2_h, true, true);
 
     Buffer<float> w_f32_dev(w_f32);
     Buffer<std::uint8_t> w_mem(linear::nvfp4::weight_bytes(n, k));
-    linear::Weight w_dev = linear::nvfp4::place_weight(w_mem.pointer, n, k);
-    linear::nvfp4::quantize_weight(w_f32_dev.pointer, w_dev, 0);
+    linear::Weight w_dev = linear::nvfp4::place_weight(w_mem.pointer, n, k, 16);
+    linear::nvfp4::quantize_weight(w_f32_dev.pointer, w_dev, 0, true);
 
     std::vector<__nv_bfloat16> bias_h;
     Buffer<__nv_bfloat16> bias_dev(has_bias ? std::size_t(n) : std::size_t(1));
@@ -214,7 +221,8 @@ void test_multiply_gate() {
     }
     Buffer<__nv_bfloat16> x_dev(x_bf16);
     Buffer<std::uint8_t> coded_mem(linear::nvfp4::coded_bytes(linear::Input::plain, m, k));
-    const linear::Coded coded = linear::nvfp4::quantize(linear::Input::plain, x_dev.pointer, m, k, coded_mem.pointer, 0);
+    const linear::Coded coded =
+        linear::nvfp4::quantize(linear::Input::plain, x_dev.pointer, m, k, coded_mem.pointer, 0, 16);
 
     std::vector<__nv_bfloat16> h_init(std::size_t(total_rows) * n);
     for (auto& v : h_init) v = __float2bfloat16_rn(float(gaussian(rng) * 0.5));
@@ -243,7 +251,7 @@ void test_multiply_gate() {
     std::vector<std::uint8_t> qx_h(std::size_t(m) * (k / 2));
     std::vector<std::uint8_t> sx_h(std::size_t(m) * (k / 16));
     std::vector<float> sx2_h(m);
-    linear::nvfp4::quantize_rows_host(x_f32.data(), m, k, qx_h.data(), sx_h.data(), sx2_h.data());
+    linear::nvfp4::quantize_rows_host(x_f32.data(), m, k, qx_h.data(), sx_h.data(), sx2_h.data(), true, true);
     std::vector<double> y_ref(std::size_t(m) * n);
     linear::nvfp4::gemm_reference_host(qx_h.data(), sx_h.data(), sx2_h.data(), qw_h.data(), sw_h.data(), sw2_h, m, n,
                                        k, y_ref.data());
@@ -278,143 +286,149 @@ void test_quantize_norm() {
 
   for (const int cols : widths) {
     const int stride = cols + 16;
-    for (const bool has_residual : {false, true}) {
-      std::vector<__nv_bfloat16> x_init(std::size_t(total_rows) * cols);
-      std::vector<__nv_bfloat16> w_norm(cols);
-      std::vector<float> shift_h(std::size_t(num_mods) * stride);
-      std::vector<float> scale_h(std::size_t(num_mods) * stride);
-      std::vector<__nv_bfloat16> y_res(has_residual ? std::size_t(total_rows) * cols : std::size_t(1));
-      std::vector<float> gate_h(has_residual ? std::size_t(num_mods) * stride : std::size_t(1));
+    for (const int hadamard : {0, 16}) {
+      const bool use_h16 = (hadamard == 16);
+      for (const bool has_residual : {false, true}) {
+        std::vector<__nv_bfloat16> x_init(std::size_t(total_rows) * cols);
+        std::vector<__nv_bfloat16> w_norm(cols);
+        std::vector<float> shift_h(std::size_t(num_mods) * stride);
+        std::vector<float> scale_h(std::size_t(num_mods) * stride);
+        std::vector<__nv_bfloat16> y_res(has_residual ? std::size_t(total_rows) * cols : std::size_t(1));
+        std::vector<float> gate_h(has_residual ? std::size_t(num_mods) * stride : std::size_t(1));
 
-      for (auto& v : x_init) v = __float2bfloat16_rn(float(gaussian(rng)));
-      for (auto& v : w_norm) v = __float2bfloat16_rn(float(0.8 + 0.2 * gaussian(rng)));
-      for (auto& v : shift_h) v = float(0.1 * gaussian(rng));
-      for (auto& v : scale_h) v = float(0.2 * gaussian(rng));
-      if (has_residual) {
-        for (auto& v : y_res) v = __float2bfloat16_rn(float(0.5 * gaussian(rng)));
-        for (auto& v : gate_h) v = float(0.4 + 0.2 * gaussian(rng));
-      }
-
-      Buffer<__nv_bfloat16> x_dev(x_init), w_norm_dev(w_norm), y_res_dev(y_res);
-      Buffer<float> shift_dev(shift_h), scale_dev(scale_h), gate_dev(gate_h);
-      Buffer<norm::Range> ranges_dev(ranges);
-      Buffer<std::uint8_t> coded_mem(linear::nvfp4::coded_bytes(linear::Input::plain, rows, cols));
-
-      linear::Norm norm_cfg{};
-      norm_cfg.weight = w_norm_dev.pointer;
-      norm_cfg.eps = eps;
-      norm_cfg.shift = shift_dev.pointer;
-      norm_cfg.scale = scale_dev.pointer;
-      norm_cfg.stride = stride;
-      norm_cfg.ranges = ranges_dev.pointer;
-      norm_cfg.count = int(ranges.size());
-      if (has_residual) norm_cfg.residual = linear::Residual{y_res_dev.pointer, gate_dev.pointer};
-
-      const linear::Coded coded =
-          linear::nvfp4::quantize_norm(norm_cfg, x_dev.pointer, begin, rows, cols, coded_mem.pointer, 0);
-
-      std::vector<float> w_f32(std::size_t(n_out) * cols);
-      for (auto& v : w_f32) v = float(gaussian(rng) * 0.05);
-      std::vector<std::uint8_t> qw_h(std::size_t(n_out) * (cols / 2));
-      std::vector<std::uint8_t> sw_h(std::size_t(n_out) * (cols / 16));
-      float sw2_h = 1.0f;
-      linear::nvfp4::quantize_host(w_f32.data(), n_out, cols, qw_h.data(), sw_h.data(), &sw2_h);
-
-      Buffer<float> w_f32_dev(w_f32);
-      Buffer<std::uint8_t> w_mem(linear::nvfp4::weight_bytes(n_out, cols));
-      const linear::Weight w_dev = linear::nvfp4::place_weight(w_mem.pointer, n_out, cols);
-      linear::nvfp4::quantize_weight(w_f32_dev.pointer, w_dev, 0);
-
-      Buffer<__nv_bfloat16> y_dev(std::size_t(rows) * n_out);
-      linear::nvfp4::multiply(coded, w_dev, y_dev.pointer, 0);
-      CUDA_CHECK(cudaDeviceSynchronize());
-
-      std::vector<__nv_bfloat16> x_after(x_init.size());
-      CUDA_CHECK(cudaMemcpy(x_after.data(), x_dev.pointer, x_after.size() * 2, cudaMemcpyDeviceToHost));
-      std::vector<std::uint8_t> qx_got(std::size_t(rows) * (cols / 2));
-      std::vector<std::uint8_t> sx_got(std::size_t(rows) * (cols / 16));
-      std::vector<float> sx2_got(rows);
-      CUDA_CHECK(cudaMemcpy(qx_got.data(), coded.codes, qx_got.size(), cudaMemcpyDeviceToHost));
-      CUDA_CHECK(cudaMemcpy(sx_got.data(), coded.block_scale, sx_got.size(), cudaMemcpyDeviceToHost));
-      CUDA_CHECK(cudaMemcpy(sx2_got.data(), coded.scale, sx2_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
-      std::vector<__nv_bfloat16> y_got(std::size_t(rows) * n_out);
-      CUDA_CHECK(cudaMemcpy(y_got.data(), y_dev.pointer, y_got.size() * 2, cudaMemcpyDeviceToHost));
-
-      for (int r = 0; r < total_rows; ++r) {
-        if (has_residual && r >= begin && r < begin + rows) continue;
-        for (int c = 0; c < cols; ++c) {
-          const std::size_t idx = std::size_t(r) * cols + c;
-          require(std::memcmp(&x_after[idx], &x_init[idx], sizeof(__nv_bfloat16)) == 0,
-                  "quantize_norm unexpectedly modified x at row " + std::to_string(r));
+        for (auto& v : x_init) v = __float2bfloat16_rn(float(gaussian(rng)));
+        for (auto& v : w_norm) v = __float2bfloat16_rn(float(0.8 + 0.2 * gaussian(rng)));
+        for (auto& v : shift_h) v = float(0.1 * gaussian(rng));
+        for (auto& v : scale_h) v = float(0.2 * gaussian(rng));
+        if (has_residual) {
+          for (auto& v : y_res) v = __float2bfloat16_rn(float(0.5 * gaussian(rng)));
+          for (auto& v : gate_h) v = float(0.4 + 0.2 * gaussian(rng));
         }
-      }
 
-      std::vector<float> norm_ref_f32(std::size_t(rows) * cols);
-      std::vector<__nv_bfloat16> x_res_slice;
-      std::vector<double> x_res_ref;
-      if (has_residual) {
-        x_res_slice.resize(std::size_t(rows) * cols);
-        x_res_ref.resize(std::size_t(rows) * cols);
-      }
-      for (int r = 0; r < rows; ++r) {
-        const int row = begin + r;
-        const int mod = find_mod_host(ranges, row);
-        double sum_sq = 0.0;
-        std::vector<double> hv(cols);
-        for (int c = 0; c < cols; ++c) {
-          double v = double(__bfloat162float(x_init[std::size_t(row) * cols + c]));
-          if (has_residual) {
-            const double yv = double(__bfloat162float(y_res[std::size_t(row) * cols + c]));
-            const double gv = double(gate_h[std::size_t(mod) * stride + c]);
-            const __nv_bfloat16 upd = __float2bfloat16_rn(float(v + yv * gv));
-            v = double(__bfloat162float(upd));
-            x_res_ref[std::size_t(r) * cols + c] = v;
-            x_res_slice[std::size_t(r) * cols + c] = x_after[std::size_t(row) * cols + c];
+        Buffer<__nv_bfloat16> x_dev(x_init), w_norm_dev(w_norm), y_res_dev(y_res);
+        Buffer<float> shift_dev(shift_h), scale_dev(scale_h), gate_dev(gate_h);
+        Buffer<norm::Range> ranges_dev(ranges);
+        Buffer<std::uint8_t> coded_mem(linear::nvfp4::coded_bytes(linear::Input::plain, rows, cols));
+
+        linear::Norm norm_cfg{};
+        norm_cfg.weight = w_norm_dev.pointer;
+        norm_cfg.eps = eps;
+        norm_cfg.shift = shift_dev.pointer;
+        norm_cfg.scale = scale_dev.pointer;
+        norm_cfg.stride = stride;
+        norm_cfg.ranges = ranges_dev.pointer;
+        norm_cfg.count = int(ranges.size());
+        if (has_residual) norm_cfg.residual = linear::Residual{y_res_dev.pointer, gate_dev.pointer};
+
+        const linear::Coded coded =
+            linear::nvfp4::quantize_norm(norm_cfg, x_dev.pointer, begin, rows, cols, coded_mem.pointer, 0, hadamard);
+
+        std::vector<float> w_f32(std::size_t(n_out) * cols);
+        for (auto& v : w_f32) v = float(gaussian(rng) * 0.05);
+        std::vector<std::uint8_t> qw_h(std::size_t(n_out) * (cols / 2));
+        std::vector<std::uint8_t> sw_h(std::size_t(n_out) * (cols / 16));
+        float sw2_h = 1.0f;
+        linear::nvfp4::quantize_host(w_f32.data(), n_out, cols, qw_h.data(), sw_h.data(), &sw2_h, use_h16, true);
+
+        Buffer<float> w_f32_dev(w_f32);
+        Buffer<std::uint8_t> w_mem(linear::nvfp4::weight_bytes(n_out, cols));
+        const linear::Weight w_dev = linear::nvfp4::place_weight(w_mem.pointer, n_out, cols, hadamard);
+        linear::nvfp4::quantize_weight(w_f32_dev.pointer, w_dev, 0, true);
+
+        Buffer<__nv_bfloat16> y_dev(std::size_t(rows) * n_out);
+        linear::nvfp4::multiply(coded, w_dev, y_dev.pointer, 0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<__nv_bfloat16> x_after(x_init.size());
+        CUDA_CHECK(cudaMemcpy(x_after.data(), x_dev.pointer, x_after.size() * 2, cudaMemcpyDeviceToHost));
+        std::vector<std::uint8_t> qx_got(std::size_t(rows) * (cols / 2));
+        std::vector<std::uint8_t> sx_packed(std::size_t(linear::nvfp4::scale_k64_count(cols)) * coded.scale_stride * 4);
+        std::vector<std::uint8_t> sx_got(std::size_t(rows) * (cols / 16));
+        std::vector<float> sx2_got(rows);
+        CUDA_CHECK(cudaMemcpy(qx_got.data(), coded.codes, qx_got.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(sx_packed.data(), coded.block_scale, sx_packed.size(), cudaMemcpyDeviceToHost));
+        linear::nvfp4::unpack_scales_host(sx_packed.data(), sx_got.data(), rows, cols);
+        CUDA_CHECK(cudaMemcpy(sx2_got.data(), coded.scale, sx2_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        std::vector<__nv_bfloat16> y_got(std::size_t(rows) * n_out);
+        CUDA_CHECK(cudaMemcpy(y_got.data(), y_dev.pointer, y_got.size() * 2, cudaMemcpyDeviceToHost));
+
+        for (int r = 0; r < total_rows; ++r) {
+          if (has_residual && r >= begin && r < begin + rows) continue;
+          for (int c = 0; c < cols; ++c) {
+            const std::size_t idx = std::size_t(r) * cols + c;
+            require(std::memcmp(&x_after[idx], &x_init[idx], sizeof(__nv_bfloat16)) == 0,
+                    "quantize_norm unexpectedly modified x at row " + std::to_string(r));
           }
-          hv[c] = v;
-          sum_sq += v * v;
         }
-        const double inv_rms = 1.0 / std::sqrt(sum_sq / double(cols) + double(eps));
-        for (int c = 0; c < cols; ++c) {
-          const double wv = double(__bfloat162float(w_norm[c]));
-          const double sh = double(shift_h[std::size_t(mod) * stride + c]);
-          const double sc = double(scale_h[std::size_t(mod) * stride + c]);
-          const __nv_bfloat16 out_bf = __float2bfloat16_rn(float(hv[c] * inv_rms * wv * (1.0 + sc) + sh));
-          norm_ref_f32[std::size_t(r) * cols + c] = __bfloat162float(out_bf);
+
+        std::vector<float> norm_ref_f32(std::size_t(rows) * cols);
+        std::vector<__nv_bfloat16> x_res_slice;
+        std::vector<double> x_res_ref;
+        if (has_residual) {
+          x_res_slice.resize(std::size_t(rows) * cols);
+          x_res_ref.resize(std::size_t(rows) * cols);
         }
+        for (int r = 0; r < rows; ++r) {
+          const int row = begin + r;
+          const int mod = find_mod_host(ranges, row);
+          double sum_sq = 0.0;
+          std::vector<double> hv(cols);
+          for (int c = 0; c < cols; ++c) {
+            double v = double(__bfloat162float(x_init[std::size_t(row) * cols + c]));
+            if (has_residual) {
+              const double yv = double(__bfloat162float(y_res[std::size_t(row) * cols + c]));
+              const double gv = double(gate_h[std::size_t(mod) * stride + c]);
+              const __nv_bfloat16 upd = __float2bfloat16_rn(float(v + yv * gv));
+              v = double(__bfloat162float(upd));
+              x_res_ref[std::size_t(r) * cols + c] = v;
+              x_res_slice[std::size_t(r) * cols + c] = x_after[std::size_t(row) * cols + c];
+            }
+            hv[c] = v;
+            sum_sq += v * v;
+          }
+          const double inv_rms = 1.0 / std::sqrt(sum_sq / double(cols) + double(eps));
+          for (int c = 0; c < cols; ++c) {
+            const double wv = double(__bfloat162float(w_norm[c]));
+            const double sh = double(shift_h[std::size_t(mod) * stride + c]);
+            const double sc = double(scale_h[std::size_t(mod) * stride + c]);
+            const __nv_bfloat16 out_bf = __float2bfloat16_rn(float(hv[c] * inv_rms * wv * (1.0 + sc) + sh));
+            norm_ref_f32[std::size_t(r) * cols + c] = __bfloat162float(out_bf);
+          }
+        }
+
+        if (has_residual) {
+          const double rel_res = rel_l2_bf16(x_res_slice, x_res_ref);
+          require(rel_res < 1.0e-4, "quantize_norm residual update mismatch: rel_l2=" + std::to_string(rel_res));
+        }
+
+        std::vector<std::uint8_t> qx_ref(std::size_t(rows) * (cols / 2));
+        std::vector<std::uint8_t> sx_ref(std::size_t(rows) * (cols / 16));
+        std::vector<float> sx2_ref(rows);
+        linear::nvfp4::quantize_rows_host(norm_ref_f32.data(), rows, cols, qx_ref.data(), sx_ref.data(), sx2_ref.data(),
+                                          use_h16, true);
+
+        std::vector<float> deq_got(std::size_t(rows) * cols), deq_ref(std::size_t(rows) * cols);
+        for (int r = 0; r < rows; ++r) {
+          linear::nvfp4::dequantize_host(qx_got.data() + std::size_t(r) * (cols / 2),
+                                         sx_got.data() + std::size_t(r) * (cols / 16), sx2_got[r], 1, cols,
+                                         deq_got.data() + std::size_t(r) * cols, use_h16);
+          linear::nvfp4::dequantize_host(qx_ref.data() + std::size_t(r) * (cols / 2),
+                                         sx_ref.data() + std::size_t(r) * (cols / 16), sx2_ref[r], 1, cols,
+                                         deq_ref.data() + std::size_t(r) * cols, use_h16);
+        }
+        const double rel_q = rel_l2_f32(deq_got, deq_ref);
+
+        std::vector<double> y_ref(std::size_t(rows) * n_out);
+        linear::nvfp4::gemm_reference_host(qx_ref.data(), sx_ref.data(), sx2_ref.data(), qw_h.data(), sw_h.data(), sw2_h,
+                                           rows, n_out, cols, y_ref.data());
+        const double rel_y = rel_l2_bf16(y_got, y_ref);
+        std::printf("  [nvfp4 h=%-2d Norm res=%d ] rows=%-3d cols=%-5d rel_q=%.3e rel_y=%.3e\n", hadamard,
+                    has_residual ? 1 : 0, rows, cols, rel_q, rel_y);
+        require(rel_q < 5.0e-3, "NVFP4 quantize_norm coded mismatch at cols=" + std::to_string(cols) +
+                                    ": rel_q=" + std::to_string(rel_q));
+        require(rel_y < 5.0e-3, "NVFP4 quantize_norm GEMM mismatch at cols=" + std::to_string(cols) +
+                                    ": rel_y=" + std::to_string(rel_y));
       }
-
-      if (has_residual) {
-        const double rel_res = rel_l2_bf16(x_res_slice, x_res_ref);
-        require(rel_res < 1.0e-4, "quantize_norm residual update mismatch: rel_l2=" + std::to_string(rel_res));
-      }
-
-      std::vector<std::uint8_t> qx_ref(std::size_t(rows) * (cols / 2));
-      std::vector<std::uint8_t> sx_ref(std::size_t(rows) * (cols / 16));
-      std::vector<float> sx2_ref(rows);
-      linear::nvfp4::quantize_rows_host(norm_ref_f32.data(), rows, cols, qx_ref.data(), sx_ref.data(), sx2_ref.data());
-
-      std::vector<float> deq_got(std::size_t(rows) * cols), deq_ref(std::size_t(rows) * cols);
-      for (int r = 0; r < rows; ++r) {
-        linear::nvfp4::dequantize_host(qx_got.data() + std::size_t(r) * (cols / 2),
-                                       sx_got.data() + std::size_t(r) * (cols / 16), sx2_got[r], 1, cols,
-                                       deq_got.data() + std::size_t(r) * cols);
-        linear::nvfp4::dequantize_host(qx_ref.data() + std::size_t(r) * (cols / 2),
-                                       sx_ref.data() + std::size_t(r) * (cols / 16), sx2_ref[r], 1, cols,
-                                       deq_ref.data() + std::size_t(r) * cols);
-      }
-      const double rel_q = rel_l2_f32(deq_got, deq_ref);
-
-      std::vector<double> y_ref(std::size_t(rows) * n_out);
-      linear::nvfp4::gemm_reference_host(qx_ref.data(), sx_ref.data(), sx2_ref.data(), qw_h.data(), sw_h.data(), sw2_h,
-                                         rows, n_out, cols, y_ref.data());
-      const double rel_y = rel_l2_bf16(y_got, y_ref);
-      std::printf("  [nvfp4 Norm res=%d     ] rows=%-3d cols=%-5d rel_q=%.3e rel_y=%.3e\n", has_residual ? 1 : 0, rows,
-                  cols, rel_q, rel_y);
-      require(rel_q < 5.0e-3, "NVFP4 quantize_norm coded mismatch at cols=" + std::to_string(cols) +
-                                  ": rel_q=" + std::to_string(rel_q));
-      require(rel_y < 5.0e-3, "NVFP4 quantize_norm GEMM mismatch at cols=" + std::to_string(cols) +
-                                  ": rel_y=" + std::to_string(rel_y));
     }
   }
 }
@@ -422,50 +436,54 @@ void test_quantize_norm() {
 void test_quantize_swiglu() {
   Random rng{7777};
   const int m = 67, n = 128, k = 3072;
-  std::vector<__nv_bfloat16> x_dual(std::size_t(m) * 2 * k);
-  for (auto& v : x_dual) v = __float2bfloat16_rn(float(gaussian(rng)));
+  for (const int hadamard : {0, 16}) {
+    const bool use_h16 = (hadamard == 16);
+    std::vector<__nv_bfloat16> x_dual(std::size_t(m) * 2 * k);
+    for (auto& v : x_dual) v = __float2bfloat16_rn(float(gaussian(rng)));
 
-  std::vector<float> w_f32(std::size_t(n) * k);
-  for (auto& v : w_f32) v = float(gaussian(rng) * 0.05);
-  std::vector<std::uint8_t> qw_h(std::size_t(n) * (k / 2));
-  std::vector<std::uint8_t> sw_h(std::size_t(n) * (k / 16));
-  float sw2_h = 1.0f;
-  linear::nvfp4::quantize_host(w_f32.data(), n, k, qw_h.data(), sw_h.data(), &sw2_h);
+    std::vector<float> w_f32(std::size_t(n) * k);
+    for (auto& v : w_f32) v = float(gaussian(rng) * 0.05);
+    std::vector<std::uint8_t> qw_h(std::size_t(n) * (k / 2));
+    std::vector<std::uint8_t> sw_h(std::size_t(n) * (k / 16));
+    float sw2_h = 1.0f;
+    linear::nvfp4::quantize_host(w_f32.data(), n, k, qw_h.data(), sw_h.data(), &sw2_h, use_h16, true);
 
-  Buffer<float> w_f32_dev(w_f32);
-  Buffer<std::uint8_t> w_mem(linear::nvfp4::weight_bytes(n, k));
-  const linear::Weight w_dev = linear::nvfp4::place_weight(w_mem.pointer, n, k);
-  linear::nvfp4::quantize_weight(w_f32_dev.pointer, w_dev, 0);
+    Buffer<float> w_f32_dev(w_f32);
+    Buffer<std::uint8_t> w_mem(linear::nvfp4::weight_bytes(n, k));
+    const linear::Weight w_dev = linear::nvfp4::place_weight(w_mem.pointer, n, k, hadamard);
+    linear::nvfp4::quantize_weight(w_f32_dev.pointer, w_dev, 0, true);
 
-  Buffer<__nv_bfloat16> x_dev(x_dual);
-  Buffer<std::uint8_t> coded_mem(linear::nvfp4::coded_bytes(linear::Input::swiglu, m, k));
-  Buffer<__nv_bfloat16> y_dev(std::size_t(m) * n);
-  const linear::Coded coded = linear::nvfp4::quantize(linear::Input::swiglu, x_dev.pointer, m, k, coded_mem.pointer, 0);
-  linear::nvfp4::multiply(coded, w_dev, y_dev.pointer, 0);
-  CUDA_CHECK(cudaDeviceSynchronize());
+    Buffer<__nv_bfloat16> x_dev(x_dual);
+    Buffer<std::uint8_t> coded_mem(linear::nvfp4::coded_bytes(linear::Input::swiglu, m, k));
+    Buffer<__nv_bfloat16> y_dev(std::size_t(m) * n);
+    const linear::Coded coded =
+        linear::nvfp4::quantize(linear::Input::swiglu, x_dev.pointer, m, k, coded_mem.pointer, 0, hadamard);
+    linear::nvfp4::multiply(coded, w_dev, y_dev.pointer, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
 
-  std::vector<__nv_bfloat16> y_got(std::size_t(m) * n);
-  CUDA_CHECK(cudaMemcpy(y_got.data(), y_dev.pointer, y_got.size() * 2, cudaMemcpyDeviceToHost));
+    std::vector<__nv_bfloat16> y_got(std::size_t(m) * n);
+    CUDA_CHECK(cudaMemcpy(y_got.data(), y_dev.pointer, y_got.size() * 2, cudaMemcpyDeviceToHost));
 
-  std::vector<float> x_swi(std::size_t(m) * k);
-  for (int r = 0; r < m; ++r) {
-    for (int c = 0; c < k; ++c) {
-      const double g = __bfloat162float(x_dual[std::size_t(r) * 2 * k + c]);
-      const double u = __bfloat162float(x_dual[std::size_t(r) * 2 * k + k + c]);
-      x_swi[std::size_t(r) * k + c] = float((g / (1.0 + std::exp(-g))) * u);
+    std::vector<float> x_swi(std::size_t(m) * k);
+    for (int r = 0; r < m; ++r) {
+      for (int c = 0; c < k; ++c) {
+        const double g = __bfloat162float(x_dual[std::size_t(r) * 2 * k + c]);
+        const double u = __bfloat162float(x_dual[std::size_t(r) * 2 * k + k + c]);
+        x_swi[std::size_t(r) * k + c] = float((g / (1.0 + std::exp(-g))) * u);
+      }
     }
-  }
-  std::vector<std::uint8_t> qx_h(std::size_t(m) * (k / 2));
-  std::vector<std::uint8_t> sx_h(std::size_t(m) * (k / 16));
-  std::vector<float> sx2_h(m);
-  linear::nvfp4::quantize_rows_host(x_swi.data(), m, k, qx_h.data(), sx_h.data(), sx2_h.data());
+    std::vector<std::uint8_t> qx_h(std::size_t(m) * (k / 2));
+    std::vector<std::uint8_t> sx_h(std::size_t(m) * (k / 16));
+    std::vector<float> sx2_h(m);
+    linear::nvfp4::quantize_rows_host(x_swi.data(), m, k, qx_h.data(), sx_h.data(), sx2_h.data(), use_h16, true);
 
-  std::vector<double> y_ref(std::size_t(m) * n);
-  linear::nvfp4::gemm_reference_host(qx_h.data(), sx_h.data(), sx2_h.data(), qw_h.data(), sw_h.data(), sw2_h, m, n, k,
-                                     y_ref.data());
-  const double rel = rel_l2_bf16(y_got, y_ref);
-  std::printf("  [nvfp4 Input::swiglu  ] m=%-4d n=%-4d k=%-4d rel_l2=%.3e\n", m, n, k, rel);
-  require(rel < 5.0e-3, "NVFP4 quantize(Input::swiglu) mismatch: rel_l2=" + std::to_string(rel));
+    std::vector<double> y_ref(std::size_t(m) * n);
+    linear::nvfp4::gemm_reference_host(qx_h.data(), sx_h.data(), sx2_h.data(), qw_h.data(), sw_h.data(), sw2_h, m, n, k,
+                                       y_ref.data());
+    const double rel = rel_l2_bf16(y_got, y_ref);
+    std::printf("  [nvfp4 h=%-2d Input::swiglu] m=%-4d n=%-4d k=%-4d rel_l2=%.3e\n", hadamard, m, n, k, rel);
+    require(rel < 5.0e-3, "NVFP4 quantize(Input::swiglu) mismatch: rel_l2=" + std::to_string(rel));
+  }
 }
 
 void test_zero_roundtrip_and_guards() {
@@ -502,12 +520,22 @@ void test_zero_roundtrip_and_guards() {
     std::vector<std::uint8_t> qw_h(std::size_t(n) * (k / 2));
     std::vector<std::uint8_t> sw_h(std::size_t(n) * (k / 16));
     float sw2_h = 1.0f;
-    linear::nvfp4::quantize_host(w_f32.data(), n, k, qw_h.data(), sw_h.data(), &sw2_h);
+    linear::nvfp4::quantize_host(w_f32.data(), n, k, qw_h.data(), sw_h.data(), &sw2_h, false, true);
 
     Buffer<float> w_f32_dev(w_f32);
     Buffer<std::uint8_t> w_mem(linear::nvfp4::weight_bytes(n, k));
-    const linear::Weight w_dev = linear::nvfp4::place_weight(w_mem.pointer, n, k);
-    linear::nvfp4::quantize_weight(w_f32_dev.pointer, w_dev, 0);
+    const linear::Weight w_dev = linear::nvfp4::place_weight(w_mem.pointer, n, k, 0);
+    linear::nvfp4::quantize_weight(w_f32_dev.pointer, w_dev, 0, true);
+
+    Buffer<std::uint8_t> sw_lin_dev(std::size_t(n) * (k / 16));
+    Buffer<std::uint8_t> sw_pack_dev(std::size_t(linear::nvfp4::scale_k64_count(k)) *
+                                     linear::nvfp4::scale_row_stride(n) * 4);
+    linear::nvfp4::unpack_weight_scales(w_dev.block_scale, sw_lin_dev.pointer, n, k, 0);
+    linear::nvfp4::pack_weight_scales(sw_lin_dev.pointer, sw_pack_dev.pointer, n, k, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<std::uint8_t> sw_lin_got(sw_h.size());
+    CUDA_CHECK(cudaMemcpy(sw_lin_got.data(), sw_lin_dev.pointer, sw_lin_got.size(), cudaMemcpyDeviceToHost));
+    require(sw_lin_got == sw_h, "unpack_weight_scales disagrees with quantize_host");
 
     std::vector<__nv_bfloat16> x_h(std::size_t(m) * k, __float2bfloat16_rn(0.0f));
     std::vector<float> x_f32(x_h.size(), 0.0f);
@@ -525,7 +553,7 @@ void test_zero_roundtrip_and_guards() {
     Buffer<__nv_bfloat16> x_dev(x_h);
     Buffer<std::uint8_t> cm(linear::nvfp4::coded_bytes(linear::Input::plain, m, k));
     Buffer<__nv_bfloat16> y_dev(std::size_t(m) * n);
-    const linear::Coded coded = linear::nvfp4::quantize(linear::Input::plain, x_dev.pointer, m, k, cm.pointer, 0);
+    const linear::Coded coded = linear::nvfp4::quantize(linear::Input::plain, x_dev.pointer, m, k, cm.pointer, 0, 0);
     linear::nvfp4::multiply(coded, w_dev, y_dev.pointer, 0);
     CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -540,7 +568,7 @@ void test_zero_roundtrip_and_guards() {
     std::vector<std::uint8_t> qx_h(std::size_t(m) * (k / 2));
     std::vector<std::uint8_t> sx_h(std::size_t(m) * (k / 16));
     std::vector<float> sx2_h(m);
-    linear::nvfp4::quantize_rows_host(x_f32.data(), m, k, qx_h.data(), sx_h.data(), sx2_h.data());
+    linear::nvfp4::quantize_rows_host(x_f32.data(), m, k, qx_h.data(), sx_h.data(), sx2_h.data(), false, true);
     std::vector<double> y_ref(std::size_t(m) * n);
     linear::nvfp4::gemm_reference_host(qx_h.data(), sx_h.data(), sx2_h.data(), qw_h.data(), sw_h.data(), sw2_h, m, n,
                                        k, y_ref.data());
@@ -589,6 +617,10 @@ void test_zero_roundtrip_and_guards() {
     bad_x.rows = -1;
     expect_invalid([&] { linear::nvfp4::multiply(bad_x, w_dev, y_dev.pointer, 0); },
                    "negative x.rows must throw invalid_argument");
+    linear::Coded bad_h = coded;
+    bad_h.hadamard = 16;
+    expect_invalid([&] { linear::nvfp4::multiply(bad_h, w_dev, y_dev.pointer, 0); },
+                   "mismatched hadamard must throw invalid_argument");
   }
 }
 
@@ -608,8 +640,8 @@ void run_bench() {
     std::vector<float> wf(std::size_t(s.n) * s.k, 0.05f);
     Buffer<float> wf_dev(wf);
     Buffer<std::uint8_t> wm(linear::nvfp4::weight_bytes(s.n, s.k));
-    const linear::Weight w = linear::nvfp4::place_weight(wm.pointer, s.n, s.k);
-    linear::nvfp4::quantize_weight(wf_dev.pointer, w, 0);
+    const linear::Weight w = linear::nvfp4::place_weight(wm.pointer, s.n, s.k, 16);
+    linear::nvfp4::quantize_weight(wf_dev.pointer, w, 0, true);
     std::vector<__nv_bfloat16> xh(std::size_t(s.m) * s.k, __float2bfloat16_rn(0.5f));
     Buffer<__nv_bfloat16> x_dev(xh);
     Buffer<std::uint8_t> cm(linear::nvfp4::coded_bytes(linear::Input::plain, s.m, s.k));

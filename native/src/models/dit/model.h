@@ -191,6 +191,7 @@ struct W4A4LoadOptions {
   std::vector<lora::File> fold_loras;
   std::filesystem::path adapter_overlay;
   std::size_t vram_budget = 0;
+  bool nvfp4_hadamard = true;
   CalibrateProgress on_calibrate;
 };
 

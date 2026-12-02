@@ -51,6 +51,7 @@ struct Options {
   int steps = 0;
   std::filesystem::path dwd_adapter;
   linear::Format quantize_format = linear::Format::int4;
+  bool is_nvfp4_hadamard = true;
   bool has_explicit_audio_mode = false;
   bool has_explicit_knots = false;
   bool has_explicit_sampler = false;

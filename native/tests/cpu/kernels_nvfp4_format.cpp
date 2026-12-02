@@ -213,16 +213,17 @@ std::vector<double> eval_w4a8_g256_r32(const std::vector<float>& x, const std::v
   return y;
 }
 
-std::vector<double> eval_nvfp4_g16(const std::vector<float>& x, const std::vector<float>& w, int m, int n, int k) {
+std::vector<double> eval_nvfp4_g16(const std::vector<float>& x, const std::vector<float>& w, int m, int n, int k,
+                                   bool hadamard16 = false, bool search_4over6 = false) {
   std::vector<std::uint8_t> qw(std::size_t(n) * (k / 2));
   std::vector<std::uint8_t> sw(std::size_t(n) * (k / 16));
   float sw2 = 1.0f;
-  linear::nvfp4::quantize_host(w.data(), n, k, qw.data(), sw.data(), &sw2);
+  linear::nvfp4::quantize_host(w.data(), n, k, qw.data(), sw.data(), &sw2, hadamard16, search_4over6);
 
   std::vector<std::uint8_t> qx(std::size_t(m) * (k / 2));
   std::vector<std::uint8_t> sx(std::size_t(m) * (k / 16));
   std::vector<float> sx2(m);
-  linear::nvfp4::quantize_rows_host(x.data(), m, k, qx.data(), sx.data(), sx2.data());
+  linear::nvfp4::quantize_rows_host(x.data(), m, k, qx.data(), sx.data(), sx2.data(), hadamard16, search_4over6);
 
   std::vector<double> y(std::size_t(m) * n);
   linear::nvfp4::gemm_reference_host(qx.data(), sx.data(), sx2.data(), qw.data(), sw.data(), sw2, m, n, k, y.data());
@@ -332,6 +333,48 @@ void test_quant_dequant_and_sf_layout() {
   for (int c : a_seen) require(c == 1, "tidA=0 must cover each of 16 A rows once");
   for (int c : b_seen) require(c == 1, "tidB=0 must cover each of 8 B rows once");
   require(linear::nvfp4::pack_sf4(0x11, 0x22, 0x33, 0x44) == 0x44332211u, "pack_sf4 little-endian order");
+
+  for (const bool use_h16 : {false, true}) {
+    std::vector<std::uint8_t> qw2(std::size_t(n) * (k / 2)), sw2_blk(std::size_t(n) * (k / 16));
+    float w_g2 = 0.0f;
+    linear::nvfp4::quantize_host(w.data(), n, k, qw2.data(), sw2_blk.data(), &w_g2, use_h16, true);
+    std::vector<float> w_deq2(w.size());
+    linear::nvfp4::dequantize_host(qw2.data(), sw2_blk.data(), w_g2, n, k, w_deq2.data(), use_h16);
+    const Metrics wm2 = measure(w_ref, std::vector<double>(w_deq2.begin(), w_deq2.end()));
+    require(wm2.sqnr_db > 17.0, "NVFP4 H16/4over6 weight dequant SQNR too low");
+  }
+
+  float a16[16], b16[16], a16_orig[16];
+  double dot_before = 0.0;
+  for (int j = 0; j < 16; ++j) {
+    a16[j] = a16_orig[j] = float(rng.normal());
+    b16[j] = float(rng.normal());
+    dot_before += double(a16[j]) * double(b16[j]);
+  }
+  linear::nvfp4::hadamard16(a16);
+  linear::nvfp4::hadamard16(b16);
+  double dot_after = 0.0;
+  for (int j = 0; j < 16; ++j) dot_after += double(a16[j]) * double(b16[j]);
+  require(std::fabs(dot_after - dot_before) < 1e-4, "hadamard16 must preserve inner product");
+  linear::nvfp4::hadamard16(a16);
+  for (int j = 0; j < 16; ++j) require(std::fabs(a16[j] - a16_orig[j]) < 1e-5f, "hadamard16 must be self-inverse");
+
+  for (const auto [rows_p, cols_p] : std::array<std::pair<int, int>, 2>{{{17, 128}, {13, 80}}}) {
+    const int blocks = cols_p / 16;
+    std::vector<std::uint8_t> lin(std::size_t(rows_p) * blocks);
+    for (std::size_t i = 0; i < lin.size(); ++i) lin[i] = static_cast<std::uint8_t>((i * 37u + 11u) & 0x7Eu);
+    const int k64 = linear::nvfp4::scale_k64_count(cols_p);
+    const int stride = linear::nvfp4::scale_row_stride(rows_p);
+    std::vector<std::uint8_t> packed(std::size_t(k64) * stride * 4, 0x7Fu);
+    linear::nvfp4::pack_scales_host(lin.data(), packed.data(), rows_p, cols_p);
+    const auto* packed_u32 = reinterpret_cast<const std::uint32_t*>(packed.data());
+    for (int kk = 0; kk < k64; ++kk)
+      for (int p = rows_p; p < stride; ++p)
+        require(packed_u32[std::size_t(kk) * stride + p] == 0u, "pack_scales_host must zero-pad tail rows");
+    std::vector<std::uint8_t> unp(lin.size(), 0u);
+    linear::nvfp4::unpack_scales_host(packed.data(), unp.data(), rows_p, cols_p);
+    require(unp == lin, "pack_scales_host/unpack_scales_host round-trip mismatch");
+  }
 }
 
 void test_gpu_gating_and_options() {
@@ -356,10 +399,22 @@ void test_gpu_gating_and_options() {
 
   const std::vector<std::string_view> q_nv = {"quant=dit=nvfp4", "format=nvfp4"};
   const engine::Options o1 = engine::parse(q_nv);
-  require(o1.overrides.weights == linear::Format::nvfp4 && o1.quantize_format == linear::Format::nvfp4,
-          "options parse dit=nvfp4 and format=nvfp4");
+  require(o1.overrides.weights == linear::Format::nvfp4 && o1.quantize_format == linear::Format::nvfp4 &&
+              o1.is_nvfp4_hadamard,
+          "options parse dit=nvfp4, format=nvfp4, default hadamard=true");
+  const std::vector<std::string_view> q_noh = {"format=nvfp4", "no_hadamard=on"};
+  require(!engine::parse(q_noh).is_nvfp4_hadamard, "no_hadamard=on disables H_16");
+  const std::vector<std::string_view> q_hnone = {"format=nvfp4", "hadamard=none"};
+  require(!engine::parse(q_hnone).is_nvfp4_hadamard, "hadamard=none disables H_16");
+  const std::vector<std::string_view> q_h16 = {"format=nvfp4", "hadamard=16", "lora=pika_ref2va.safetensors:1.0"};
+  const engine::Options o_h16 = engine::parse(q_h16);
+  require(o_h16.is_nvfp4_hadamard && o_h16.loras.size() == 1 && o_h16.loras[0].apply == lora::Apply::fold &&
+              o_h16.loras[0].strength == 1.0f,
+          "hadamard=16 and default :fold LoRA parsed cleanly for quantize");
   const std::vector<std::string_view> q_bad = {"format=fp3"};
   require(!error_of([&] { engine::parse(q_bad); }).empty(), "invalid format must throw");
+  const std::vector<std::string_view> q_badh = {"hadamard=32"};
+  require(!error_of([&] { engine::parse(q_badh); }).empty(), "invalid hadamard must throw");
 }
 
 void test_safetensors_nvfp4_detection() {
@@ -421,13 +476,22 @@ void test_outlier_comparison() {
   const int m = 64, n = 256, k = 512;
   struct Case {
     const char* name;
+    bool swiglu_dist;
     float outlier_scale;
     int outlier_cols;
   };
-  for (const Case& c : {Case{"gaussian", 1.0f, 0}, Case{"swiglu_50x_outliers", 50.0f, 6}}) {
+  for (const Case& c : {Case{"gaussian", false, 1.0f, 0}, Case{"swiglu_heavy_tail", true, 1.0f, 0},
+                        Case{"swiglu_50x_outliers", false, 50.0f, 6}}) {
     Rng rng{2026};
     std::vector<float> x(std::size_t(m) * k), w(std::size_t(n) * k);
-    for (auto& v : x) v = float(rng.normal());
+    for (auto& v : x) {
+      if (c.swiglu_dist) {
+        const double g = rng.normal() * 2.0, u = rng.normal() * 2.0;
+        v = float((g / (1.0 + std::exp(-g))) * u);
+      } else {
+        v = float(rng.normal());
+      }
+    }
     for (auto& v : w) v = float(rng.normal() * 0.05);
     for (int r = 0; r < m; ++r)
       for (int col = 0; col < c.outlier_cols; ++col) x[std::size_t(r) * k + col * 17] *= c.outlier_scale;
@@ -441,13 +505,22 @@ void test_outlier_comparison() {
       }
 
     const std::vector<double> y_w4a8 = eval_w4a8_g256_r32(x, w, m, n, k);
-    const std::vector<double> y_nvfp4 = eval_nvfp4_g16(x, w, m, n, k);
+    const std::vector<double> y_v1 = eval_nvfp4_g16(x, w, m, n, k, false, false);
+    const std::vector<double> y_46 = eval_nvfp4_g16(x, w, m, n, k, false, true);
+    const std::vector<double> y_v2 = eval_nvfp4_g16(x, w, m, n, k, true, true);
     const Metrics m_w4a8 = measure(y_fp64, y_w4a8);
-    const Metrics m_nvfp4 = measure(y_fp64, y_nvfp4);
-    std::printf("  [accuracy %-20s] W4A8(g=256,r=32): rel_l2=%.5f SQNR=%.2f dB | NVFP4(g=16,UE4M3): rel_l2=%.5f SQNR=%.2f dB\n",
-                c.name, m_w4a8.rel_l2, m_w4a8.sqnr_db, m_nvfp4.rel_l2, m_nvfp4.sqnr_db);
-    require(m_w4a8.sqnr_db > 15.0 && m_nvfp4.sqnr_db > 12.0,
-            std::string("unexpectedly low SQNR on ") + c.name);
+    const Metrics m_v1 = measure(y_fp64, y_v1);
+    const Metrics m_46 = measure(y_fp64, y_46);
+    const Metrics m_v2 = measure(y_fp64, y_v2);
+    std::printf(
+        "  [accuracy %-20s] W4A8: %.2f dB | NVFP4 v1: %.2f dB | NVFP4 4/6: %.2f dB | NVFP4 v2(H16+4/6): %.2f dB (rel_l2=%.5f)\n",
+        c.name, m_w4a8.sqnr_db, m_v1.sqnr_db, m_46.sqnr_db, m_v2.sqnr_db, m_v2.rel_l2);
+    require(m_w4a8.sqnr_db > 15.0 && m_46.sqnr_db > m_v1.sqnr_db && m_v2.sqnr_db > 17.5,
+            std::string("NVFP4 v2 SQNR bar failed on ") + c.name);
+    if (c.outlier_cols == 0) {
+      require(m_v2.sqnr_db > m_v1.sqnr_db,
+              std::string("NVFP4 v2 (H16+4/6) must beat v1 on ") + c.name);
+    }
   }
 }
 

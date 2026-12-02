@@ -150,6 +150,8 @@ int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem
                      std::size_t effective_budget_bytes, std::size_t blk_value_bytes, std::size_t blk_stage_bytes,
                      std::size_t blk_factor_bytes, std::chrono::steady_clock::time_point t_load_start);
 
+int parse_nvfp4_hadamard(const Safetensors& file, const std::filesystem::path& path);
+
 int load_nvfp4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem::path& checkpoint,
                       const std::vector<lora::Linear>& linears, std::size_t effective_budget_bytes,
                       std::chrono::steady_clock::time_point t_load_start);

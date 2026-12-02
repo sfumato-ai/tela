@@ -175,6 +175,16 @@ bool is_self_contained_nvfp4(const Safetensors& file) {
 
 namespace detail {
 
+int parse_nvfp4_hadamard(const Safetensors& file, const std::filesystem::path& path) {
+  const auto it = file.metadata().find("hadamard");
+  if (it == file.metadata().end() || it->second.empty() || it->second == "none" || it->second == "0" ||
+      it->second == "false")
+    return 0;
+  if (it->second == "16") return linear::nvfp4::k_block_elems;
+  throw std::runtime_error(path.string() + ": unsupported NVFP4 hadamard metadata '" + it->second +
+                           "' (expected '16' or 'none')");
+}
+
 int load_nvfp4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem::path& checkpoint,
                       const std::vector<lora::Linear>& linears, std::size_t effective_budget_bytes,
                       Clock::time_point t_load_start) {
@@ -182,26 +192,33 @@ int load_nvfp4_blocks(Model& model, Load& l, Heap& scratch, const std::filesyste
   if (!pfx_opt)
     throw std::runtime_error(checkpoint.string() + ": missing NVFP4 block tensors (blocks.0.attn.qkv_proj.weight_scale_2)");
 
+  const int hadamard = parse_nvfp4_hadamard(l.file, checkpoint);
   const std::size_t block_linear_count = std::size_t(block_count) * 4;
   std::vector<Nvfp4LayerViews> views;
   views.reserve(block_linear_count);
-  for (std::size_t idx = 0; idx < block_linear_count; ++idx)
+  std::size_t max_ws_bytes = 0;
+  for (std::size_t idx = 0; idx < block_linear_count; ++idx) {
     views.push_back(inspect_nvfp4_layer(l.file, checkpoint, *pfx_opt, linears[idx]));
+    max_ws_bytes = std::max(max_ws_bytes, views.back().ws->bytes);
+  }
 
+  std::uint8_t* d_ws_raw = nullptr;
   const int resident = load_dit_blocks(
-      model, l, scratch, effective_budget_bytes, 0,
+      model, l, scratch, effective_budget_bytes, round_up(max_ws_bytes, std::size_t(256)),
       [&](int i, int j) {
         const lora::Linear& lin = linears[std::size_t(i) * 4 + j];
         return linear::nvfp4::weight_bytes(lin.rows, lin.cols);
       },
-      [](int) {},
+      [&](int) { d_ws_raw = static_cast<std::uint8_t*>(scratch.alloc(max_ws_bytes, 256)); },
       [&](int, int, std::size_t idx) {
         const lora::Linear& lin = linears[idx];
         const Nvfp4LayerViews& v = views[idx];
-        linear::Weight out =
-            linear::nvfp4::place_weight(l.alloc(linear::nvfp4::weight_bytes(lin.rows, lin.cols)), lin.rows, lin.cols);
+        linear::Weight out = linear::nvfp4::place_weight(
+            l.alloc(linear::nvfp4::weight_bytes(lin.rows, lin.cols)), lin.rows, lin.cols, hadamard);
         upload(l, out.codes, v.w->data, v.w->bytes);
-        upload(l, const_cast<std::uint8_t*>(out.block_scale), v.ws->data, v.ws->bytes);
+        upload(l, d_ws_raw, v.ws->data, v.ws->bytes);
+        linear::nvfp4::pack_weight_scales(d_ws_raw, const_cast<std::uint8_t*>(out.block_scale), lin.rows, lin.cols,
+                                          l.stream);
         upload(l, out.scale, v.ws2->data, v.ws2->bytes);
         return out;
       },
@@ -211,7 +228,8 @@ int load_nvfp4_blocks(Model& model, Load& l, Heap& scratch, const std::filesyste
   gpu::sync_setup(l.stream);
   const double secs = std::chrono::duration<double>(Clock::now() - t_load_start).count();
   const double gb = double(std::filesystem::file_size(checkpoint)) / 1e9;
-  log("nvfp4", std::format("loaded ({:.2f} GB · {:.2f} s · resident={}/{} · {})", gb, secs, resident, block_count,
+  log("nvfp4", std::format("loaded ({:.2f} GB · {:.2f} s · hadamard={} · resident={}/{} · {})", gb, secs,
+                           hadamard == linear::nvfp4::k_block_elems ? "16" : "none", resident, block_count,
                            checkpoint.filename().string()));
   return resident;
 }
@@ -248,7 +266,7 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
   const std::vector<lora::Linear> linears = model::linears();
   const std::size_t block_linear_count = std::size_t(block_count) * 4;
 
-  std::size_t max_value_bytes = 0, max_stage_bytes = 0, max_factor_bytes = 0, max_out_bytes = 0;
+  std::size_t max_value_bytes = 0, max_stage_bytes = 0, max_factor_bytes = 0, max_out_bytes = 0, max_ws_bytes = 0;
   bool needs_ref_gpu = false;
   for (std::size_t i = 0; i < linears.size(); ++i) {
     const lora::Linear& lin = linears[i];
@@ -261,6 +279,7 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
       max_stage_bytes = std::max(max_stage_bytes, sbytes);
       max_factor_bytes = std::max(max_factor_bytes, fbytes);
       max_out_bytes = std::max(max_out_bytes, linear::nvfp4::weight_bytes(lin.rows, lin.cols));
+      max_ws_bytes = std::max(max_ws_bytes, std::size_t(lin.rows) * (lin.cols / linear::nvfp4::k_block_elems));
     } else if (fbytes > 0 || stored != Format::bf16) {
       needs_ref_gpu = true;
       max_value_bytes = std::max(max_value_bytes, vbytes);
@@ -299,11 +318,14 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
     specs.push_back({base + ".weight_scale_2", "F32", {1}, sizeof(float)});
   }
 
+  const int hadamard = opts.nvfp4_hadamard ? linear::nvfp4::k_block_elems : 0;
   std::vector<std::pair<std::string, std::string>> meta = {
       {"format", "nvfp4"},
       {"self_contained", "true"},
       {"block_size", "16"},
       {"scale_dtype", "F8_E4M3"},
+      {"hadamard", hadamard == linear::nvfp4::k_block_elems ? "16" : "none"},
+      {"weight_scale_search", "4over6"},
   };
   if (const auto it = file.metadata().find("config"); it != file.metadata().end())
     meta.emplace_back("config", it->second);
@@ -319,6 +341,7 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
   l.stage = scratch.alloc(max_stage_bytes);
   if (max_factor_bytes > 0) l.factors = scratch.alloc(max_factor_bytes);
   void* d_out = scratch.alloc(max_out_bytes, 256);
+  auto* d_ws_linear = static_cast<std::uint8_t*>(scratch.alloc(max_ws_bytes, 256));
   std::vector<std::byte> host_stage;
 
   for (std::size_t i = block_linear_count; i < linears.size(); ++i) {
@@ -352,11 +375,12 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
     for (int j = 0; j < 4; ++j) {
       const lora::Linear& lin = linears[std::size_t(i) * 4 + j];
       detail::load_folded_fp32(l, lin);
-      const linear::Weight nv_w = linear::nvfp4::place_weight(d_out, lin.rows, lin.cols);
-      linear::nvfp4::quantize_weight(l.values, nv_w, stream);
+      const linear::Weight nv_w = linear::nvfp4::place_weight(d_out, lin.rows, lin.cols, hadamard);
+      linear::nvfp4::quantize_weight(l.values, nv_w, stream, true);
+      const std::size_t ws_bytes = std::size_t(lin.rows) * (lin.cols / linear::nvfp4::k_block_elems);
+      linear::nvfp4::unpack_weight_scales(nv_w.block_scale, d_ws_linear, lin.rows, lin.cols, stream);
       writer.write_dev(nv_w.codes, std::size_t(lin.rows) * (lin.cols / 2), host_stage, stream);
-      writer.write_dev(nv_w.block_scale, std::size_t(lin.rows) * (lin.cols / linear::nvfp4::k_block_elems), host_stage,
-                       stream);
+      writer.write_dev(d_ws_linear, ws_bytes, host_stage, stream);
       writer.write_dev(nv_w.scale, sizeof(float), host_stage, stream);
     }
     const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -369,7 +393,8 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
   writer.finish();
   const double secs = std::chrono::duration<double>(Clock::now() - t0).count();
   const double gb = double(std::filesystem::file_size(out_path)) / 1e9;
-  log("nvfp4", std::format("exported self-contained ({:.2f} GB · block-16 UE4M3 · {:.2f} s · {})", gb, secs,
+  log("nvfp4", std::format("exported self-contained ({:.2f} GB · block-16 UE4M3 · hadamard={} · 4/6 · folded_loras={} · {:.2f} s · {})",
+                           gb, hadamard == linear::nvfp4::k_block_elems ? "16" : "none", opts.fold_loras.size(), secs,
                            out_path.string()));
 }
 

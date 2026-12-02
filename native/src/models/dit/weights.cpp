@@ -3,6 +3,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "kernels/linear/nvfp4_format.h"
 #include "models/dit/weights_internal.h"
 
 #include <cuda_fp16.h>
@@ -183,14 +184,19 @@ std::string shape_text(const std::vector<std::int64_t>& shape) {
   return text + "]";
 }
 
-void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stored, const linear::Weight& dst) {
+void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stored, linear::Weight& dst) {
   const std::string rel = strip_diffusion_prefix(linear.key);
   const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
   const TensorView& codes = res.file->at(res.name);
   if (stored == Format::nvfp4) {
+    dst.hadamard = parse_nvfp4_hadamard(*res.file, *res.path);
     upload(l, dst.codes, codes.data, codes.bytes);
     const TensorView& bs = res.file->at(res.name + "_scale");
-    upload(l, const_cast<std::uint8_t*>(dst.block_scale), bs.data, bs.bytes);
+    std::vector<std::uint8_t> packed(std::size_t(linear::nvfp4::scale_k64_count(linear.cols)) *
+                                     linear::nvfp4::scale_row_stride(linear.rows) * sizeof(std::uint32_t));
+    linear::nvfp4::pack_scales_host(reinterpret_cast<const std::uint8_t*>(bs.data), packed.data(), linear.rows,
+                                    linear.cols);
+    upload(l, const_cast<std::uint8_t*>(dst.block_scale), packed.data(), packed.size());
     const TensorView& s2 = res.file->at(res.name + "_scale_2");
     upload(l, dst.scale, s2.data, s2.bytes);
     return;
@@ -213,7 +219,7 @@ linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format tar
   const Format stored = check_linear(l, linear);
   const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, linear.key) > 0;
   const bool is_copy = !is_patched && stored == target;
-  const linear::Weight in = wrap_weight(is_copy ? l.alloc(linear::weight_bytes(stored, linear.rows, linear.cols)) : l.stage,
+  linear::Weight in = wrap_weight(is_copy ? l.alloc(linear::weight_bytes(stored, linear.rows, linear.cols)) : l.stage,
                                   stored, linear.rows, linear.cols);
   upload_linear_stored(l, linear, stored, in);
   if (is_copy) return in;
@@ -379,7 +385,7 @@ const float* upload_adaln_bias(const Load& l, const std::string& name, std::int6
 }
 
 linear::Weight wrap_weight(void* memory, Format format, int rows, int cols) {
-  if (format == Format::nvfp4) return linear::nvfp4::place_weight(memory, rows, cols);
+  if (format == Format::nvfp4) return linear::nvfp4::place_weight(memory, rows, cols, linear::nvfp4::k_block_elems);
   const std::size_t scales = linear::weight_bytes(format, rows, 0);
   const std::size_t codes = linear::weight_bytes(format, rows, cols) - scales;
   auto* bytes = static_cast<std::byte*>(memory);
@@ -434,7 +440,7 @@ void check_counts(const Load& l) {
 
 void load_folded_fp32(const Load& l, const lora::Linear& linear) {
   const Format stored = check_linear(l, linear);
-  const linear::Weight in = wrap_weight(l.stage, stored, linear.rows, linear.cols);
+  linear::Weight in = wrap_weight(l.stage, stored, linear.rows, linear.cols);
   upload_linear_stored(l, linear, stored, in);
   linear::dequantize_weight(stored, in, l.values, l.stream);
   const std::vector<lora::Factors> factors = lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream);

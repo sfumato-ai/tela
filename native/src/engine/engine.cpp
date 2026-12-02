@@ -939,10 +939,17 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   ScopeGuard destroy_stream{[&] { if (stream) cudaStreamDestroy(stream); }};
   const bool dwd_has_dit = has_dit_adapter_tensors(opts.dwd_adapter);
   const std::vector<lora::File> eff_loras = effective_loras(opts, dwd_has_dit);
+  for (const lora::File& lf : eff_loras) {
+    if (lf.apply == lora::Apply::branch) {
+      throw std::runtime_error("tela quantize folds LoRAs into exported weights; drop ':branch' from --lora " +
+                               lf.path.filename().string());
+    }
+  }
   const lora::Stack stack = lora::open(eff_loras, model::linears());
   model::W4A4LoadOptions w4a4_opts{
       .w4a4_weights = opts.w4a4_weights, .act_scales = {}, .fold_loras = loras_with(eff_loras, lora::Apply::fold),
       .adapter_overlay = dwd_has_dit ? opts.dwd_adapter : fs::path{}, .vram_budget = opts.vram_budget,
+      .nvfp4_hadamard = opts.is_nvfp4_hadamard,
       .on_calibrate = make_calibrate_cb(fn, ctx, prop.major * 10 + prop.minor, parse::clean_gpu_name(prop.name),
                                         opts.vram_budget, stream, fs::path(out_path).filename().string()),
   };
