@@ -20,9 +20,23 @@ namespace h3::linear::nvfp4 {
 inline constexpr int k_block_elems = 16;
 inline constexpr int k_mxfp8_block = 32;
 inline constexpr int k_mma_k = 64;
+inline constexpr int k_default_rank = 32;
+inline constexpr int k_max_rank = 64;
 inline constexpr float k_e2m1_max = 6.0f;
 inline constexpr float k_ue4m3_max = 448.0f;
 inline constexpr float k_scale_min = 1e-12f;
+inline constexpr float k_smooth_min = 0.125f;
+inline constexpr float k_smooth_max = 16.0f;
+inline constexpr float k_hsvd_tikhonov_lambda = 0.01f;
+inline constexpr int k_hsvd_iters = 2;
+inline constexpr const char* k_calib_name_v2 = "hsvd_nvfp4_r32_v3";
+inline constexpr const char* k_calib_cache_tag_h0 = "h3_nvfp4_hsvd_r32_v3|hadamard=none|";
+inline constexpr const char* k_calib_cache_tag_h16 = "h3_nvfp4_hsvd_r32_v3|hadamard=16|";
+inline constexpr const char* k_calib_cache_tag = k_calib_cache_tag_h0;
+
+constexpr const char* calib_cache_tag(int hadamard) {
+  return hadamard == k_block_elems ? k_calib_cache_tag_h16 : k_calib_cache_tag_h0;
+}
 
 H3_NVFP4_HD float global_scale_from_amax(float amax) {
   if (!(amax > 0.0f)) return 1.0f;
@@ -203,20 +217,8 @@ H3_NVFP4_HD std::uint8_t choose_sf_4over6(const float (&v)[16], float blk_max, f
 }
 
 H3_NVFP4_HD std::uint8_t choose_sf_weighted(const float (&v)[16], const float (&a_sq)[16], float blk_max, float s2) {
-  constexpr float k_divs[3] = {6.0f, 5.0f, 4.0f};
-  std::uint8_t best_sf = encode_ue4m3(blk_max / (k_e2m1_max * s2));
-  float best_err = 3.4e38f;
-  std::uint8_t tried[3] = {0u, 0u, 0u};
-  int n_tried = 0;
-  H3_NVFP4_UNROLL
-  for (int c = 0; c < 3; ++c) {
-    const std::uint8_t sf = encode_ue4m3(blk_max / (k_divs[c] * s2));
-    bool seen = false;
-    for (int t = 0; t < n_tried; ++t) {
-      if (tried[t] == sf) seen = true;
-    }
-    if (seen) continue;
-    tried[n_tried++] = sf;
+  constexpr float k_divs[4] = {6.0f, 5.0f, 4.0f, 3.5f};
+  auto eval_sf = [&](std::uint8_t sf) {
     const float eff = decode_ue4m3(sf) * s2;
     const float inv = eff > 0.0f ? (1.0f / eff) : 0.0f;
     float err = 0.0f;
@@ -225,11 +227,27 @@ H3_NVFP4_HD std::uint8_t choose_sf_weighted(const float (&v)[16], const float (&
       const float d = decode_e2m1(encode_e2m1(v[j] * inv)) * eff - v[j];
       err += a_sq[j] * d * d;
     }
+    return err;
+  };
+  std::uint8_t best_sf = encode_ue4m3(blk_max / (k_e2m1_max * s2));
+  float best_err = 3.4e38f;
+  std::uint64_t seen_lo = 0ull, seen_hi = 0ull;
+  auto try_cand = [&](std::uint8_t sf) {
+    const std::uint64_t bit = 1ull << (sf & 63u);
+    std::uint64_t& word = (sf < 64u) ? seen_lo : seen_hi;
+    if ((word & bit) != 0ull) return;
+    word |= bit;
+    const float err = eval_sf(sf);
     if (err < best_err) {
       best_err = err;
       best_sf = sf;
     }
-  }
+  };
+  H3_NVFP4_UNROLL
+  for (int c = 0; c < 4; ++c) try_cand(encode_ue4m3(blk_max / (k_divs[c] * s2)));
+  const std::uint8_t center = best_sf;
+  if (center > 0u) try_cand(static_cast<std::uint8_t>(center - 1u));
+  if (center < 0x7Eu) try_cand(static_cast<std::uint8_t>(center + 1u));
   return best_sf;
 }
 
