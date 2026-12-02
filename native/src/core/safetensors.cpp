@@ -7,10 +7,24 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <io.h>
+#  include <windows.h>
+#else
+#  include <unistd.h>
+#endif
 
 namespace h3 {
 namespace {
@@ -171,13 +185,49 @@ void write_safetensors(const std::filesystem::path& file, std::span<const std::p
   if (!out) fail(file, "cannot write");
 }
 
+namespace {
+
+std::atomic<std::uint64_t> g_stream_writer_seq{0};
+
+void sync_file(std::FILE* fp, const std::filesystem::path& path) {
+#ifdef _WIN32
+  const int fd = ::_fileno(fp);
+  if (fd < 0 || ::_commit(fd) != 0) fail(path, "_commit failed");
+#else
+  const int fd = ::fileno(fp);
+  if (fd < 0 || ::fsync(fd) != 0) fail(path, "fsync failed");
+#endif
+}
+
+void publish_atomic(const std::filesystem::path& tmp_path, const std::filesystem::path& final_path) {
+#ifdef _WIN32
+  if (::MoveFileExW(tmp_path.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
+  const DWORD err = ::GetLastError();
+  std::error_code ec;
+  const bool race_err = err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION || err == ERROR_ALREADY_EXISTS;
+  if (race_err && std::filesystem::is_regular_file(final_path, ec) && std::filesystem::file_size(final_path, ec) >= 8 &&
+      !ec) {
+    std::filesystem::remove(tmp_path, ec);
+    return;
+  }
+  fail(tmp_path, "MoveFileExW failed (error " + std::to_string(err) + ")");
+#else
+  std::error_code ec;
+  std::filesystem::rename(tmp_path, final_path, ec);
+  if (ec) fail(tmp_path, "rename failed: " + ec.message());
+#endif
+}
+
+}
+
 SafetensorsStreamWriter::SafetensorsStreamWriter(const std::filesystem::path& final_path,
                                                  std::span<const TensorSpec> specs,
                                                  std::span<const std::pair<std::string, std::string>> metadata)
     : final_path_(final_path) {
   if (!final_path_.parent_path().empty()) std::filesystem::create_directories(final_path_.parent_path());
+  const std::uint64_t seq = g_stream_writer_seq.fetch_add(1, std::memory_order_relaxed) + 1;
   tmp_path_ = final_path_;
-  tmp_path_ += ".tmp." + std::to_string(os::process_id());
+  tmp_path_ += ".tmp." + std::to_string(os::process_id()) + "." + std::to_string(seq);
 
   nlohmann::ordered_json header = nlohmann::ordered_json::object();
   if (!metadata.empty()) {
@@ -242,12 +292,13 @@ void SafetensorsStreamWriter::finish() {
                         std::to_string(expected_bytes_) + ")");
   }
   if (std::fflush(fp_) != 0) fail(tmp_path_, "fflush failed");
+  sync_file(fp_, tmp_path_);
   if (std::fclose(fp_) != 0) {
     fp_ = nullptr;
     fail(tmp_path_, "fclose failed");
   }
   fp_ = nullptr;
-  std::filesystem::rename(tmp_path_, final_path_);
+  publish_atomic(tmp_path_, final_path_);
   finished_ = true;
 }
 

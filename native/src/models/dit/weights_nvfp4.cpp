@@ -1,24 +1,47 @@
 #include "core/check.h"
 #include "core/log.h"
+#include "core/os.h"
+#include "core/parse.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "models/dit/weights_internal.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <format>
+#include <fstream>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#else
+#  include <cerrno>
+#  include <csignal>
+#  include <sys/types.h>
+#endif
+
 namespace h3::model {
 namespace {
 
 using bf16 = __nv_bfloat16;
 using Clock = std::chrono::steady_clock;
+
+constexpr int k_nvfp4_cache_schema_version = 3;
+constexpr std::string_view k_nvfp4_calibration_name = "smoothquant_awq_4over6";
+constexpr std::string_view k_image_act_scales_file = "h3-image-act-scales.safetensors";
 
 bool is_nvfp4_probe_layer(const Safetensors& file, std::string_view pfx) {
   const std::string base = std::string(pfx) + "blocks.0.attn.qkv_proj";
@@ -44,6 +67,123 @@ int parse_nvfp4_hadamard(const Safetensors& file, const std::filesystem::path& p
   if (it->second == "16") return linear::nvfp4::k_block_elems;
   throw std::runtime_error(path.string() + ": unsupported NVFP4 hadamard metadata '" + it->second +
                            "' (expected '16' or 'none')");
+}
+
+bool is_image_checkpoint(const Safetensors& file, const detail::Load& l) {
+  if (detail::has_tensor(l, "audio_patch_proj.weight")) return false;
+  const auto cfg_it = file.metadata().find("config");
+  const std::string_view cfg_json =
+      cfg_it != file.metadata().end() ? std::string_view(cfg_it->second) : std::string_view{};
+  std::int64_t vh_rows = 0;
+  if (detail::has_tensor(l, "final_layer.video_out.weight")) {
+    const detail::ResolvedTensor vh_res = detail::resolve_tensor(l, "final_layer.video_out.weight", false);
+    const TensorView& vh_v = vh_res.file->at(vh_res.name);
+    if (vh_v.shape.size() == 2) vh_rows = vh_v.shape[0];
+  }
+  return parse_pdd_config(cfg_json, vh_rows).steps > 1;
+}
+
+bool is_readable_regular_file(const std::filesystem::path& path) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
+  std::ifstream f(path, std::ios::binary);
+  return bool(f);
+}
+
+std::optional<std::filesystem::path> probe_image_act_scales(const std::filesystem::path& checkpoint,
+                                                            const std::filesystem::path& ref2va_dir) {
+  std::vector<std::filesystem::path> cands;
+  if (!checkpoint.empty() && !checkpoint.parent_path().empty())
+    cands.push_back(checkpoint.parent_path() / k_image_act_scales_file);
+  if (const std::filesystem::path models_dir = parse::resolve_models_dir(); !models_dir.empty()) {
+    cands.push_back(models_dir / k_image_act_scales_file);
+    cands.push_back(models_dir / "diffusion_models" / k_image_act_scales_file);
+  }
+  if (const std::filesystem::path exe_dir = os::executable_dir(); !exe_dir.empty()) {
+    for (const char* rel : {"assets", "../assets", "../../assets", "../../../assets"})
+      cands.push_back(exe_dir / rel / k_image_act_scales_file);
+  }
+  if (!ref2va_dir.empty()) cands.push_back(ref2va_dir / k_image_act_scales_file);
+  cands.push_back(std::filesystem::path("native/assets") / k_image_act_scales_file);
+  cands.push_back(std::filesystem::path("assets") / k_image_act_scales_file);
+  for (const auto& p : cands) {
+    if (is_readable_regular_file(p)) return p;
+  }
+  return std::nullopt;
+}
+
+std::string read_interior_probes(const std::filesystem::path& path) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) throw std::runtime_error("nvfp4: cannot open checkpoint " + path.string());
+  f.seekg(0, std::ios::end);
+  const std::streampos end_pos = f.tellg();
+  if (end_pos < 0) throw std::runtime_error("nvfp4: cannot stat checkpoint " + path.string());
+  const std::uint64_t size_bytes = static_cast<std::uint64_t>(end_pos);
+  constexpr std::uint64_t k_head_tail_bytes = 65536;
+  constexpr std::size_t k_probe_count = 4;
+  constexpr std::size_t k_probe_bytes = 16384;
+  if (size_bytes <= 2 * k_head_tail_bytes) return {};
+  const std::uint64_t interior_bytes = size_bytes - 2 * k_head_tail_bytes;
+  const std::size_t chunk_bytes = static_cast<std::size_t>(std::min<std::uint64_t>(k_probe_bytes, interior_bytes));
+  const std::uint64_t span_bytes = interior_bytes > chunk_bytes ? (interior_bytes - chunk_bytes) : 0;
+  std::string out;
+  out.reserve(k_probe_count * chunk_bytes);
+  std::string buf(chunk_bytes, '\0');
+  for (std::size_t i = 0; i < k_probe_count; ++i) {
+    const std::uint64_t off = k_head_tail_bytes + (span_bytes * i) / (k_probe_count - 1);
+    f.seekg(static_cast<std::streamoff>(off), std::ios::beg);
+    if (!f.read(buf.data(), static_cast<std::streamsize>(chunk_bytes)))
+      throw std::runtime_error("nvfp4: interior probe read failed on " + path.string());
+    out.append(buf);
+  }
+  return out;
+}
+
+std::optional<std::uint64_t> parse_tmp_pid(std::string_view filename) {
+  constexpr std::string_view k_marker = ".tmp.";
+  const std::size_t pos = filename.rfind(k_marker);
+  if (pos == std::string_view::npos) return std::nullopt;
+  const std::string_view rest = filename.substr(pos + k_marker.size());
+  if (rest.empty()) return std::nullopt;
+  const std::size_t dot = rest.find('.');
+  const std::string_view pid_sv = dot == std::string_view::npos ? rest : rest.substr(0, dot);
+  if (pid_sv.empty()) return std::nullopt;
+  if (dot != std::string_view::npos) {
+    const std::string_view seq_sv = rest.substr(dot + 1);
+    if (seq_sv.empty()) return std::nullopt;
+    std::uint64_t seq = 0;
+    const auto [seq_end, seq_ec] = std::from_chars(seq_sv.data(), seq_sv.data() + seq_sv.size(), seq);
+    if (seq_ec != std::errc{} || seq_end != seq_sv.data() + seq_sv.size()) return std::nullopt;
+  }
+  std::uint64_t pid = 0;
+  const auto [pid_end, pid_ec] = std::from_chars(pid_sv.data(), pid_sv.data() + pid_sv.size(), pid);
+  if (pid_ec != std::errc{} || pid_end != pid_sv.data() + pid_sv.size() || pid == 0) return std::nullopt;
+  return pid;
+}
+
+bool is_process_alive(std::uint64_t pid) noexcept {
+  if (pid == 0) return true;
+  if (pid == os::process_id()) return true;
+#ifdef _WIN32
+  if (pid > std::numeric_limits<DWORD>::max()) return false;
+  HANDLE h = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+  if (!h) return ::GetLastError() == ERROR_ACCESS_DENIED;
+  DWORD code = 0;
+  const bool alive = ::GetExitCodeProcess(h, &code) != 0 && code == STILL_ACTIVE;
+  ::CloseHandle(h);
+  return alive;
+#else
+  if (pid > static_cast<std::uint64_t>(std::numeric_limits<pid_t>::max())) return false;
+  if (::kill(static_cast<pid_t>(pid), 0) == 0) return true;
+  return errno != ESRCH;
+#endif
+}
+
+void unlink_corrupt_cache(const std::filesystem::path& cache_path, std::string_view reason) noexcept {
+  log("nvfp4", std::format("warning: removing corrupt/stale cache {} ({}); recalibrating",
+                           cache_path.filename().string(), reason));
+  std::error_code ec;
+  std::filesystem::remove(cache_path, ec);
 }
 
 struct Nvfp4LayerViews {
@@ -84,6 +224,19 @@ Nvfp4LayerViews inspect_nvfp4_layer(const Safetensors& file, const std::filesyst
   return {&w, &ws, &ws2, sm};
 }
 
+std::vector<Nvfp4LayerViews> inspect_nvfp4_layers(const Safetensors& src_file, const std::filesystem::path& src_path,
+                                                  const std::vector<lora::Linear>& linears,
+                                                  std::size_t block_linear_count) {
+  const auto pfx_opt = nvfp4_block_prefix(src_file);
+  if (!pfx_opt)
+    throw std::runtime_error(src_path.string() + ": missing NVFP4 block tensors (blocks.0.attn.qkv_proj.weight_scale_2)");
+  std::vector<Nvfp4LayerViews> views;
+  views.reserve(block_linear_count);
+  for (std::size_t idx = 0; idx < block_linear_count; ++idx)
+    views.push_back(inspect_nvfp4_layer(src_file, src_path, *pfx_opt, linears[idx]));
+  return views;
+}
+
 void append_block_nvfp4_specs(std::vector<TensorSpec>& specs, const std::vector<lora::Linear>& linears,
                               std::size_t block_linear_count) {
   for (std::size_t i = 0; i < block_linear_count; ++i) {
@@ -97,16 +250,19 @@ void append_block_nvfp4_specs(std::vector<TensorSpec>& specs, const std::vector<
   }
 }
 
-std::vector<std::pair<std::string, std::string>> build_nvfp4_meta(int hadamard,
+std::vector<std::pair<std::string, std::string>> build_nvfp4_meta(int hadamard, int svd_rank,
+                                                                  std::string_view cache_tag,
                                                                   const std::filesystem::path& act_scales_path,
                                                                   bool self_contained) {
   return {
       {"format", "nvfp4"},
       {"self_contained", self_contained ? "true" : "false"},
-      {"block_size", "16"},
+      {"block_size", std::to_string(linear::nvfp4::k_block_elems)},
       {"scale_dtype", "F8_E4M3"},
       {"hadamard", hadamard == linear::nvfp4::k_block_elems ? "16" : "none"},
-      {"calibration", "smoothquant_awq_4over6"},
+      {"svd_rank", std::to_string(svd_rank)},
+      {"calibration", std::string(k_nvfp4_calibration_name)},
+      {"cache_tag", std::string(cache_tag)},
       {"weight_scale_search", "awq_4over6"},
       {"act_scales", act_scales_path.filename().string()},
   };
@@ -133,23 +289,12 @@ linear::Weight calibrate_and_write_nvfp4_linear(detail::Load& l, const lora::Lin
   return nv_w;
 }
 
-int load_nvfp4_from_file(Model& model, detail::Load& l, const Safetensors& src_file,
-                         const std::filesystem::path& src_path, Heap& scratch, const W4A4LoadOptions& opts,
-                         const std::vector<lora::Linear>& linears, std::size_t effective_budget_bytes,
-                         Clock::time_point t_load_start, std::string_view tag) {
-  const auto pfx_opt = nvfp4_block_prefix(src_file);
-  if (!pfx_opt)
-    throw std::runtime_error(src_path.string() + ": missing NVFP4 block tensors (blocks.0.attn.qkv_proj.weight_scale_2)");
-
-  const int hadamard = parse_nvfp4_hadamard(src_file, src_path);
-  const std::size_t block_linear_count = std::size_t(block_count) * 4;
-  std::vector<Nvfp4LayerViews> views;
-  views.reserve(block_linear_count);
+int load_nvfp4_views(Model& model, detail::Load& l, const std::filesystem::path& src_path, Heap& scratch,
+                     const W4A4LoadOptions& opts, const std::vector<lora::Linear>& linears,
+                     const std::vector<Nvfp4LayerViews>& views, int hadamard, std::size_t effective_budget_bytes,
+                     Clock::time_point t_load_start, std::string_view tag) {
   std::size_t max_ws_bytes = 0;
-  for (std::size_t idx = 0; idx < block_linear_count; ++idx) {
-    views.push_back(inspect_nvfp4_layer(src_file, src_path, *pfx_opt, linears[idx]));
-    max_ws_bytes = std::max(max_ws_bytes, views.back().ws->bytes);
-  }
+  for (const Nvfp4LayerViews& v : views) max_ws_bytes = std::max(max_ws_bytes, v.ws->bytes);
 
   std::uint8_t* d_ws_raw = nullptr;
   const std::string load_label = "load:" + src_path.filename().string();
@@ -193,6 +338,16 @@ int load_nvfp4_from_file(Model& model, detail::Load& l, const Safetensors& src_f
   return resident;
 }
 
+int load_nvfp4_from_file(Model& model, detail::Load& l, const Safetensors& src_file,
+                         const std::filesystem::path& src_path, Heap& scratch, const W4A4LoadOptions& opts,
+                         const std::vector<lora::Linear>& linears, std::size_t effective_budget_bytes,
+                         Clock::time_point t_load_start, std::string_view tag) {
+  const int hadamard = parse_nvfp4_hadamard(src_file, src_path);
+  const auto views = inspect_nvfp4_layers(src_file, src_path, linears, std::size_t(block_count) * 4);
+  return load_nvfp4_views(model, l, src_path, scratch, opts, linears, views, hadamard, effective_budget_bytes,
+                          t_load_start, tag);
+}
+
 }
 
 bool has_nvfp4_blocks(const Safetensors& file) { return nvfp4_block_prefix(file).has_value(); }
@@ -202,6 +357,106 @@ bool is_self_contained_nvfp4(const Safetensors& file) {
 }
 
 namespace detail {
+
+std::filesystem::path resolve_nvfp4_act_scales(const std::filesystem::path& explicit_path,
+                                               const std::filesystem::path& checkpoint, bool is_image_model,
+                                               bool* used_fallback) {
+  if (used_fallback) *used_fallback = false;
+  if (!explicit_path.empty()) {
+    if (!is_readable_regular_file(explicit_path)) {
+      throw std::runtime_error("nvfp4: explicit --act-scales file not found or unreadable: " + explicit_path.string());
+    }
+    return explicit_path;
+  }
+  if (is_image_model) {
+    if (const auto found = probe_image_act_scales(checkpoint, {}); found) return *found;
+    std::filesystem::path ref2va;
+    try {
+      ref2va = linear::int4::find_act_scales({});
+    } catch (const std::exception&) {
+      throw std::runtime_error(
+          "nvfp4 auto-calibration for H3-Image requires h3-image-act-scales.safetensors or h3-act-scales.safetensors "
+          "(pass --act-scales <path>)");
+    }
+    if (const auto found = probe_image_act_scales({}, ref2va.parent_path()); found) return *found;
+    if (used_fallback) *used_fallback = true;
+    log("nvfp4", std::format("warning: H3-Image checkpoint has no {}; falling back to Ref2VA {} (pass --act-scales <path>)",
+                             k_image_act_scales_file, ref2va.filename().string()));
+    return ref2va;
+  }
+  try {
+    return linear::int4::find_act_scales({});
+  } catch (const std::exception&) {
+    throw std::runtime_error("nvfp4 auto-calibration requires h3-act-scales.safetensors (pass --act-scales <path>)");
+  }
+}
+
+std::string nvfp4_cache_tag(int hadamard, int svd_rank, int schema_version, std::string_view calibration) {
+  return std::format("h3_nvfp4_v{}|blk={}|hadamard={}|svd_rank={}|cal={}|", schema_version,
+                     linear::nvfp4::k_block_elems, hadamard == linear::nvfp4::k_block_elems ? "16" : "none", svd_rank,
+                     calibration);
+}
+
+std::string build_nvfp4_cache_key(const std::filesystem::path& checkpoint, const lora::Stack& stack,
+                                  const std::filesystem::path& act_scales_path,
+                                  const std::filesystem::path& adapter_overlay, int hadamard, int svd_rank,
+                                  int schema_version, std::string_view calibration) {
+  std::string tag = nvfp4_cache_tag(hadamard, svd_rank, schema_version, calibration);
+  const std::string probes = read_interior_probes(checkpoint);
+  if (!probes.empty()) {
+    tag += "interior=";
+    tag += probes;
+    tag += '|';
+  }
+  return build_calib_cache_key(checkpoint, stack, act_scales_path, adapter_overlay, tag);
+}
+
+std::optional<Safetensors> try_open_nvfp4_cache(const std::filesystem::path& cache_path, int expected_hadamard,
+                                                std::string_view expected_cache_tag, std::size_t expected_tensors) {
+  if (!std::filesystem::exists(cache_path)) return std::nullopt;
+  std::optional<Safetensors> cached;
+  try {
+    cached.emplace(cache_path);
+    const auto& meta = cached->metadata();
+    const auto fmt_it = meta.find("format");
+    if (fmt_it == meta.end() || fmt_it->second != "nvfp4")
+      throw std::runtime_error("metadata format mismatch (expected 'nvfp4')");
+    const auto tag_it = meta.find("cache_tag");
+    if (tag_it == meta.end() || tag_it->second != expected_cache_tag)
+      throw std::runtime_error("metadata cache_tag mismatch");
+    const int cached_hadamard = parse_nvfp4_hadamard(*cached, cache_path);
+    if (cached_hadamard != expected_hadamard)
+      throw std::runtime_error("metadata hadamard mismatch");
+    if (cached->names().size() != expected_tensors) {
+      throw std::runtime_error(std::format("tensor count mismatch (got {}, expected {})", cached->names().size(),
+                                           expected_tensors));
+    }
+    if (expected_tensors >= 4 && !has_nvfp4_blocks(*cached))
+      throw std::runtime_error("missing NVFP4 probe tensors");
+    return cached;
+  } catch (const std::exception& err) {
+    cached.reset();
+    unlink_corrupt_cache(cache_path, err.what());
+    return std::nullopt;
+  }
+}
+
+std::size_t sweep_stale_nvfp4_temps(const std::filesystem::path& cache_dir) noexcept {
+  std::error_code ec;
+  if (cache_dir.empty() || !std::filesystem::is_directory(cache_dir, ec) || ec) return 0;
+  std::size_t removed = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(cache_dir, ec)) {
+    if (ec) break;
+    std::error_code file_ec;
+    if (!entry.is_regular_file(file_ec) || file_ec) continue;
+    const std::string name = entry.path().filename().string();
+    const auto pid_opt = parse_tmp_pid(name);
+    if (!pid_opt || is_process_alive(*pid_opt)) continue;
+    if (std::filesystem::remove(entry.path(), file_ec) && !file_ec) ++removed;
+  }
+  if (removed > 0) log("nvfp4", std::format("swept {} stale orphan .tmp file(s) from {}", removed, cache_dir.string()));
+  return removed;
+}
 
 int load_nvfp4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem::path& checkpoint,
                       bool self_contained, const W4A4LoadOptions& opts, const std::vector<lora::Linear>& linears,
@@ -214,18 +469,35 @@ int load_nvfp4_blocks(Model& model, Load& l, Heap& scratch, const std::filesyste
 
   const auto t_cal = Clock::now();
   const int hadamard = opts.nvfp4_hadamard ? linear::nvfp4::k_block_elems : 0;
-  const std::filesystem::path act_scales_path = linear::int4::find_act_scales(opts.act_scales);
-  const std::string_view tag =
-      hadamard == linear::nvfp4::k_block_elems ? "h3_nvfp4_sq_awq_4over6_v2|hadamard=16|" : "h3_nvfp4_sq_awq_4over6_v2|hadamard=none|";
-  const std::string cache_key = build_calib_cache_key(checkpoint, l.stack, act_scales_path, opts.adapter_overlay, tag);
+  constexpr int svd_rank = 0;
+  const bool is_image_model = !model.weights.has_audio && model.weights.pdd_steps > 1;
+  const std::filesystem::path act_scales_path =
+      resolve_nvfp4_act_scales(opts.act_scales, checkpoint, is_image_model, nullptr);
+  const std::string schema_tag =
+      nvfp4_cache_tag(hadamard, svd_rank, k_nvfp4_cache_schema_version, k_nvfp4_calibration_name);
+  const std::string cache_key = build_nvfp4_cache_key(checkpoint, l.stack, act_scales_path, opts.adapter_overlay,
+                                                      hadamard, svd_rank, k_nvfp4_cache_schema_version,
+                                                      k_nvfp4_calibration_name);
   const std::filesystem::path cache_path = linear::int4::default_cache_path(cache_key, "nvfp4");
-  if (std::filesystem::exists(cache_path)) {
-    const Safetensors cached(cache_path);
-    return load_nvfp4_from_file(model, l, cached, cache_path, scratch, opts, linears, effective_budget_bytes,
-                                t_load_start, "cache hit");
-  }
+  sweep_stale_nvfp4_temps(cache_path.parent_path());
 
   const std::size_t block_linear_count = std::size_t(block_count) * 4;
+  if (auto cached = try_open_nvfp4_cache(cache_path, hadamard, schema_tag, block_linear_count * 4); cached) {
+    std::vector<Nvfp4LayerViews> views;
+    bool views_ok = false;
+    try {
+      views = inspect_nvfp4_layers(*cached, cache_path, linears, block_linear_count);
+      views_ok = true;
+    } catch (const std::exception& err) {
+      cached.reset();
+      unlink_corrupt_cache(cache_path, err.what());
+    }
+    if (views_ok) {
+      return load_nvfp4_views(model, l, cache_path, scratch, opts, linears, views, hadamard, effective_budget_bytes,
+                              t_load_start, "cache hit");
+    }
+  }
+
   std::size_t max_ws_bytes = 0, max_k = 0;
   for (std::size_t i = 0; i < block_linear_count; ++i) {
     max_ws_bytes = std::max(max_ws_bytes, std::size_t(linears[i].rows) * (linears[i].cols / linear::nvfp4::k_block_elems));
@@ -234,7 +506,7 @@ int load_nvfp4_blocks(Model& model, Load& l, Heap& scratch, const std::filesyste
   std::vector<TensorSpec> specs;
   specs.reserve(block_linear_count * 4);
   append_block_nvfp4_specs(specs, linears, block_linear_count);
-  const auto meta = build_nvfp4_meta(hadamard, act_scales_path, false);
+  const auto meta = build_nvfp4_meta(hadamard, svd_rank, schema_tag, act_scales_path, false);
 
   const Safetensors act_file(act_scales_path);
   SafetensorsStreamWriter writer(cache_path, specs, meta);
@@ -303,7 +575,9 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
   Heap dummy_heap;
   detail::Load l = detail::make_load(checkpoint, file, stack, dummy_heap, stream, opts.adapter_overlay, overlay_owner);
 
-  const std::filesystem::path act_scales_path = linear::int4::find_act_scales(opts.act_scales);
+  const bool is_image_model = is_image_checkpoint(file, l);
+  const std::filesystem::path act_scales_path =
+      detail::resolve_nvfp4_act_scales(opts.act_scales, checkpoint, is_image_model, nullptr);
   const Safetensors act_file(act_scales_path);
 
   const std::vector<lora::Linear> linears = model::linears();
@@ -322,7 +596,10 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
   append_block_nvfp4_specs(prefix.specs, linears, block_linear_count);
 
   const int hadamard = opts.nvfp4_hadamard ? linear::nvfp4::k_block_elems : 0;
-  auto meta = build_nvfp4_meta(hadamard, act_scales_path, true);
+  constexpr int svd_rank = 0;
+  const std::string schema_tag =
+      detail::nvfp4_cache_tag(hadamard, svd_rank, k_nvfp4_cache_schema_version, k_nvfp4_calibration_name);
+  auto meta = build_nvfp4_meta(hadamard, svd_rank, schema_tag, act_scales_path, true);
   if (const auto it = file.metadata().find("config"); it != file.metadata().end())
     meta.emplace_back("config", it->second);
 
@@ -353,9 +630,11 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
   writer.finish();
   const double secs = std::chrono::duration<double>(Clock::now() - t0).count();
   const double gb = double(std::filesystem::file_size(out_path)) / 1e9;
+  const std::size_t folded_loras = static_cast<std::size_t>(std::count_if(
+      stack.files.begin(), stack.files.end(), [](const lora::File& lf) { return lf.apply == lora::Apply::fold; }));
   log("nvfp4", std::format("exported self-contained ({:.2f} GB · smoothquant+awq+4/6 · hadamard={} · act_scales={} · folded_loras={} · {:.2f} s · {})",
                            gb, hadamard == linear::nvfp4::k_block_elems ? "16" : "none",
-                           act_scales_path.filename().string(), opts.fold_loras.size(), secs, out_path.string()));
+                           act_scales_path.filename().string(), folded_loras, secs, out_path.string()));
 }
 
 }

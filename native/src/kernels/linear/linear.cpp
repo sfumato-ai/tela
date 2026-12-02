@@ -124,7 +124,9 @@ void quantize_weight(Format format, const float* w, std::optional<std::uint64_t>
     case Format::bf16: return bf16::quantize_weight(w, out, stream);
     case Format::int4:
       throw std::invalid_argument("int4 weights require SVDQuant calibration (calibrate_int4) or pre-calibrated checkpoint");
-    case Format::nvfp4: return nvfp4::quantize_weight(w, out, stream);
+    case Format::nvfp4:
+      throw std::invalid_argument(
+          "nvfp4 weights require SmoothQuant+AWQ calibration (nvfp4::calibrate_weight) or pre-calibrated checkpoint");
   }
 }
 
