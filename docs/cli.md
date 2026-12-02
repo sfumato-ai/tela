@@ -1,0 +1,327 @@
+# `tela` CLI, Server & Context-Window Reference
+
+This document covers full model layout, CLI recipes across every modality, multi-window long-video scripting, persistent HTTP server usage, and every CLI flag and environment variable.
+
+---
+
+## Model Directory & Weights
+
+`tela` looks for models in `~/.tela/models` by default and falls back to `~/ComfyUI/models` if `~/.tela/models` does not exist. The full resolution order is `--models <dir>`, `$TELA_MODELS`, `$H3_MODELS`, `~/.tela/models`, then `~/ComfyUI/models`. Existing ComfyUI users can symlink directly with `mkdir -p ~/.tela && ln -s ~/ComfyUI/models ~/.tela/models`.
+
+```text
+~/.tela/models/
+├── diffusion_models/
+│   ├── minimax-h3-ref2va-int4.safetensors                         # 11.77 GB Sfumato INT4 Ref2VA (use with dit=w4a8)
+│   ├── minimax-h3-fl2va-int4.safetensors                          # 11.78 GB Sfumato INT4 FL2VA Audio+Video balanced
+│   ├── minimax-h3-image-int4.safetensors                          # 11.79 GB Sfumato INT4 MiniMax-H3-Image 16 MP
+│   ├── minimax_h3_fl2va_pruned_int8_convrot.safetensors           # optional 21 GB FL2VA INT8 base (pure T2V & pi-H3)
+│   └── Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors # optional 21 GB Ref2VA INT8 oracle
+├── text_encoders/
+│   └── qwen3vl_32b_minimax_h3_int8_convrot.safetensors            # Qwen3-VL 32B multimodal encoder
+├── vae/
+│   ├── minimax_h3_video_vae_fp16.safetensors                      # 2.4B ViT3D Video VAE (encode & fallback)
+│   ├── minimax_h3_video_vae_int8_convrot.safetensors              # 2.4B ViT3D Video VAE INT8/INT4 decoder
+│   ├── ostris_h3_image_vae_fp16.safetensors                       # recommended 1.11 GB 2D Image VAE (default for stills)
+│   ├── minimax_h3_image_vae_fp16.safetensors                      # official 1.11 GB 2D Image VAE (automatic fallback)
+│   └── minimax_h3_audio_vae_fp32.safetensors                      # BigVGAN Audio VAE
+└── loras/
+    ├── pika_h3_flex_ref2va_v1_bf16.safetensors                    # 6-step Ref2VA LoRA
+    ├── minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors
+    └── pi_h3_{2,4}step_dwd_adapter_int8_convrot.safetensors       # optional Stanford pi-H3 DWD adapters
+```
+
+Download the required base stack, calibrated 11.8 GB checkpoints, 2D Image VAE, and optional adapters with `huggingface-cli`:
+
+```bash
+export TELA_MODELS="${TELA_MODELS:-$HOME/.tela/models}"
+mkdir -p "$TELA_MODELS"/{diffusion_models,text_encoders,vae,loras}
+
+# 1. Required base stack: Qwen3-VL 32B + Video VAE + BigVGAN Audio VAE
+huggingface-cli download Comfy-Org/MiniMax-H3 \
+  text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors \
+  vae/minimax_h3_video_vae_fp16.safetensors \
+  vae/minimax_h3_video_vae_int8_convrot.safetensors \
+  vae/minimax_h3_audio_vae_fp32.safetensors \
+  --local-dir "$TELA_MODELS"
+
+# 2. Calibrated 11.8 GB Sfumato INT4/W4A8 DiT checkpoints (0 s runtime calib, 1.37 s load)
+huggingface-cli download sfumato-ai/MiniMax-H3-INT4 \
+  dit/minimax-h3-ref2va-int4.safetensors \
+  dit/minimax-h3-fl2va-int4.safetensors \
+  dit/minimax-h3-image-int4.safetensors \
+  --local-dir /tmp/h3-dl
+mv /tmp/h3-dl/dit/minimax-h3-*.safetensors "$TELA_MODELS/diffusion_models/"
+
+# 2b. Optional 21 GB FL2VA INT8 oracle & LightX2V 8-step LoRA (also used as base for pi-H3)
+huggingface-cli download Comfy-Org/MiniMax-H3 \
+  diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  loras/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors \
+  --local-dir "$TELA_MODELS"
+
+# 3. 2D Image VAE (1.11 GB; required for MiniMax-H3-Image, auto-preferred for all stills)
+huggingface-cli download ostris/ostris_h3_image_vae \
+  ostris_h3_image_vae_fp16.safetensors \
+  --local-dir "$TELA_MODELS/vae"
+# Optional official MiniMax 2D Image VAE fallback
+huggingface-cli download Comfy-Org/MiniMax-H3-Image \
+  vae/minimax_h3_image_vae_fp16.safetensors \
+  --local-dir "$TELA_MODELS"
+
+# 4. Optional decoder-free Stanford pi-H3 DWD adapters (uses FL2VA INT8 from step 2b)
+huggingface-cli download Lakonik/pi-H3 \
+  pi_h3_4step_dwd_adapter_int8_convrot.safetensors \
+  pi_h3_2step_dwd_adapter_int8_convrot.safetensors \
+  --local-dir "$TELA_MODELS/loras"
+
+# 5. Verify GPU, residency plan, models, cache, and ffmpeg
+tela doctor
+```
+
+---
+
+## CLI Recipes
+
+Omit `-o` to auto-save timestamped files into `$TELA_OUTPUT_DIR`, which defaults to `~/tela-output/`. Pass `--seed -1` for a random seed, and add `--preview on` for the live terminal HUD and sharp Kitty Graphics preview.
+
+```bash
+# 1. Ref2VA Character Swap (W4A8 HQ, 11.9 GB DiT, forced guide audio)
+tela render \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
+  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --ref sheet.png:0.92mp --ref guide.mp4 --audio forced --seed 1489 \
+  --prompt "Replace the person in <Video 1> with the woman from <Picture 1>, matching exact camera motion, lighting, and lip-sync." \
+  -o swap.mp4
+
+# 2. Multi-Ref Compositional Video (<Picture 1> character + <Picture 2> prop + stereo audio)
+tela render \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
+  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --ref character.png:0.92mp --ref prop.png:512x512 --size 736x1024 --frames 73 --audio generate \
+  --prompt "The woman from <Picture 1> wears the sunglasses and lifts the espresso cup from <Picture 2> at a sunlit Milanese cafe." \
+  -o multiref.mp4
+
+# 3. Image-to-Video + BigVGAN Stereo Audio (W4A8 HQ, 21.0-22.2 s warm on RTX 4090)
+tela render \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
+  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --ref start_frame.png:736x1024 --size 736x1024 --frames 73 --audio generate \
+  --prompt "Animate <Picture 1>: gentle breeze moves her hair as she takes a slow sip of espresso, soft street chatter and porcelain clink." \
+  -o i2v.mp4
+
+# 4. Text-to-Video + BigVGAN Stereo Audio (FL2VA + LightX2V 8-step)
+tela render \
+  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors --quant dit=int8 --quant vae-dec=int8 \
+  --lora none --lora minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors:1.0 \
+  --sampler euler --cfg 1.0 --shift 6/3 \
+  --knots 1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0 \
+  --size 1280x704 --frames 73 --audio generate \
+  --prompt @t2v_prompt.txt -o t2v.mp4
+
+# 4b. 25-Step Base FL2VA T2V + Synchronized Speech (11.78 GB W4A8, 50/50 resident up to 25 s)
+tela render \
+  --checkpoint minimax-h3-fl2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
+  --spark on --spark-topk 0.15 --spark-warmup 0.12 \
+  --step-cache tea --step-cache-thresh 0.30 \
+  --lora none --sampler euler --cfg 1.0 --shift 6/3 \
+  --knots 1.0,0.986,0.972,0.957,0.940,0.923,0.905,0.885,0.864,0.842,0.818,0.792,0.765,0.735,0.702,0.667,0.628,0.585,0.538,0.486,0.429,0.364,0.290,0.207,0.111,0.0 \
+  --size 736x1312 --frames 362 --audio generate --seed 2026 \
+  --prompt @speech_15s_prompt.txt -o t2v_15s_fast.mp4
+
+# 5. Native 16.82 MP Stills with MiniMax-H3-Image (auto 6-step PDD, euler, cfg=1.0, 16 MP, Ostris VAE)
+tela render \
+  --checkpoint minimax-h3-image-int4.safetensors --quant dit=w4a8 --lora none --image-vae auto \
+  --ref face.png:640x768 --size 3552x4736 --seed -1 \
+  --prompt "Candid 35mm direct-flash portrait of the woman from <Picture 1> in Milan." \
+  -o portrait_16mp.png
+
+# 5b. Zero-Shot Ref-to-Image at 4 MP / 8.09 MP with Ref2VA INT8 (25-step Euler, --image-vae auto)
+tela render \
+  --checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
+  --quant dit=int8 --image-vae auto --lora none --sampler euler --cfg 1.0 \
+  --knots 1.0,0.986,0.972,0.957,0.940,0.923,0.905,0.885,0.864,0.842,0.818,0.792,0.765,0.735,0.702,0.667,0.628,0.585,0.538,0.486,0.429,0.364,0.290,0.207,0.111,0.0 \
+  --ref face.png:640x768 --size 2432x3328 --frames 1 --seed -1 \
+  --prompt "Candid 35mm direct-flash portrait of the woman from <Picture 1> in Milan." \
+  -o portrait_8mp.png
+
+# 6. Fast Text-to-Image (auto --frames 1 on .png/.jpg/.webp; 4.6 s at 2 MP, 7.1 s at 4 MP)
+tela render \
+  --checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
+  --quant dit=int8 --quant vae-dec=int8 \
+  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0 \
+  --size 1216x1664 --seed -1 --prompt "Candid sunlit Milanese sidewalk cafe portrait, 24mm f/1.8" -o cafe.png
+
+# 7. Stanford pi-H3 Decoding Without a Decoder (2 / 4 / 8 steps + 32 kHz Stereo Audio, 0 Video VAE)
+tela render \
+  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --sampler piflow --steps 4 --shift 12/3 --spark on --lora none \
+  --dwd-adapter pi_h3_4step_dwd_adapter_int8_convrot.safetensors \
+  --width 1280 --height 736 --frames 73 --cfg 1.0 --audio generate --seed 3003 \
+  --prompt "Golden-hour Amalfi Coast villas above turquoise Mediterranean swells, ocean surf audio" -o amalfi_dwd_4step.mp4
+
+# 8. 6 GB GPU Zero-OOM Streaming (5.5 GiB net peak VRAM, +0.0% DiT overhead vs resident W4A8)
+tela render --vram-budget 6gb \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
+  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --ref sheet.png:0.92mp --ref guide.mp4 --audio forced --prompt @prompt.txt -o swap_6gb.mp4
+
+# 9. 15 s to 60 s+ Long Video with Explicit MultiDiffusion Context Windows
+tela render --window-frames 141 --window-overlap 39 --window-blend auto --window-rope local \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
+  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --ref sheet.png:0.92mp --ref guide_10s.mp4 --audio forced --prompt @prompt.txt -o long_10s.mp4
+```
+
+---
+
+## Long Videos & Context Windows
+
+- **Single-pass by default:** `tela` fits the full clip in one pass whenever the DiT and attention arena fit inside your VRAM budget, with no arbitrary duration cap. On 24 GB GPUs, 15.1 s at `736×1312` runs single-pass automatically. Auto-windowing only activates if single-pass would overflow VRAM, logging why to `stderr`. Pass `--window-frames N` to force constant-VRAM windows at any length.
+- **Overlap blend modes via `--window-blend`:**
+  - `auto` is the default. It selects `pin` for unguided T2V and I2V to avoid speech or mouth ghosting across seams, and `average` for guided `--ref <guide.mp4>` V2V swaps where the guide already locks timing.
+  - `pin` runs windows sequentially, freezing the overlap frames from Window `k-1` with `mask = 0` as clean history while denoising only new frames, with a 75 ms linear audio seam crossfade.
+  - `average` runs MultiDiffusion pyramid-weighted averaging across overlapping windows for guided V2V swaps.
+- **Per-window prompt splitting:** Separate per-window beats with ` || ` for any prompt including multi-line text, or ` | ` for single-paragraph prompts. Extra windows repeat the last segment; prompts without a delimiter reuse the same prompt across windows without rewriting it.
+
+```bash
+# Example A: Explicit per-window beats using " || " with pinned seams
+tela render \
+  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors --quant dit=int8 --lora none \
+  --sampler euler --cfg 1.0 --shift 6/3 --size 576x1024 --frames 141 --audio generate \
+  --window-frames 90 --window-overlap 22 --window-blend pin \
+  --prompt "Handheld iPhone selfie in a sunlit room, woman speaking warmly: <d>[English] Today we finally closed our first deal.</d> || Handheld iPhone selfie in the same sunlit room, woman smiling excitedly: <d>[English] Two thousand dollars a month, all from cold outreach.</d>" \
+  -o talking_2win.mp4
+
+# Example B: Multi-window script file (@script_15s.txt with " || " delimiters) over 15 s
+tela render \
+  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors --quant dit=int8 --lora none \
+  --sampler euler --cfg 1.0 --shift 6/3 --size 736x1312 --frames 362 --audio generate \
+  --window-frames 141 --window-overlap 39 --window-blend auto \
+  --prompt @script_15s.txt -o timed_15s.mp4
+```
+
+---
+
+## Swapping Weights, Precision & LoRAs
+
+| Goal | Exact Flags | Notes |
+|---|---|---|
+| **Flagship Ref2VA · W4A8** | `--checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8` | 11.77 GB · `1.13 s` load · `−31.6%` flicker vs W4A4 |
+| **Native 16.82 MP Stills · W4A8** | `--checkpoint minimax-h3-image-int4.safetensors --quant dit=w4a8 --lora none --image-vae auto` | 11.79 GB · auto 6-step PDD · `13.1 GiB` peak VRAM |
+| **FL2VA Base T2V / Speech · W4A8** | `--checkpoint minimax-h3-fl2va-int4.safetensors --quant dit=w4a8` | 11.78 GB Audio+Video balanced · 50/50 resident up to 25 s |
+| **Full INT8 Oracle** | `--checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors --quant dit=int8 --quant vae-dec=int8` | 21.0 GB DiT; use `minimax_h3_fl2va_pruned_int8_convrot.safetensors` for FL2VA and `pi-H3` |
+| **LoRA on INT4 · `:branch`** | `--lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch` | Runtime BF16 branch with no re-quantization |
+| **LoRA on INT8 · `:fold`** | `--lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0` | `0 ms` runtime cost; `--lora none` clears preset defaults |
+| **Ref-Only CodecOPSD LoRA** | `--lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref --ref-tokens codec` | Prunes reference tokens to `18.9 s` DiT on RTX 4090 |
+| **Bake Custom Folded INT4** | `tela quantize --in base_int8.safetensors --lora pika.safetensors:1.0 -o my_int4.safetensors` | ~22 s on RTX 4090; `0 ms` LoRA cost and `1.02 s` load |
+
+---
+
+## Persistent Server · `tela serve`
+
+`tela serve` keeps DiT weights, codecs, and the Qwen3-VL `<Picture 1..N>` KV prefix cache warm across requests with `0 MiB` VRAM drift over 10 renders. `POST /free` reclaims `12.69 GiB` on demand and restores in `473 ms`. Requests execute serially on the bound GPU and return synchronous JSON.
+
+```bash
+tela serve \
+  --checkpoint minimax-h3-ref2va-int4.safetensors \
+  --quant dit=w4a8 --quant vae-dec=int8 \
+  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --listen 127.0.0.1:8765
+
+curl -s http://127.0.0.1:8765/health
+# -> {"ok":true,"ready":true,"abi_version":2,"gpu":"NVIDIA GeForce RTX 4090","vram_free_mb":12379,"vram_total_mb":24564,"preload_codecs":true,"renders":0}
+
+curl -s -X POST http://127.0.0.1:8765/render -H "Content-Type: application/json" -d '{
+  "refs": ["/abs/sheet.png:0.92mp", "/abs/guide.mp4"],
+  "prompt": "Replace the person in <Video 1> with the woman from <Picture 1>, preserving motion and lighting.",
+  "size": "0.92mp", "seed": -1, "audio": "forced", "out": "/abs/out.mp4"
+}'
+# -> {"ok":true,"out":"/abs/out.mp4","wall_ms":38940.0,"dit_ms":33560.0,"encode_ms":1820.0,"pack_ms":12.4,"restore_ms":0.0,"sample_ms":33560.0,"decode_ms":2730.0,"io_ms":818.0,"cache_hit":false,"frames":73,"width":736,"height":1312,"audio_samples":144000,"audio_rate":48000}
+
+curl -s -X POST http://127.0.0.1:8765/free
+# -> {"ok":true,"vram_free_mb":24100,"vram_total_mb":24564}
+```
+
+---
+
+## Subcommands
+
+- `tela render [flags]`: Run a single image or video render.
+- `tela serve [--listen host:port] [flags]`: Persistent HTTP/JSON server keeping weights and Qwen KV prefix cache warm.
+- `tela doctor [--json]`: Inspect GPU, `sm_arch`, 6 to 24 GB residency plan, model paths, cache, and `ffmpeg`.
+- `tela quantize --in <int8.safetensors> [--lora <spec>] -o <int4.safetensors>`: Bake a custom folded 11.77 GB INT4 checkpoint.
+
+---
+
+## Core Flags
+
+| Flag | Default | Values & Purpose |
+|---|---|---|
+| `--models <dir>` | `$TELA_MODELS` → `$H3_MODELS` → `~/.tela/models` → `~/ComfyUI/models` | Model root containing `diffusion_models/`, `text_encoders/`, `vae/`, `loras/` |
+| `--checkpoint <file>` | preset default | DiT `.safetensors` checkpoint, INT4 or INT8 |
+| `--ref <path[:size]>` | none, repeatable | Reference image `<Picture 1..N>` with optional `:WxH` or `:Xmp`, guide `<Video 1>`, or audio |
+| `--prompt <text\|@file>` | required | Positive prompt string or `@path/to/prompt.txt` |
+| `--prompt-neg <text\|@file>` | empty | Negative prompt, used when `--cfg > 1.0` |
+| `-o <path>` | auto in `$TELA_OUTPUT_DIR` | Output `.mp4`, `.png`, `.jpg`, `.webp`, or directory |
+| `--size <WxH\|Xmp>` | `0.92mp`, or `16mp` for `MiniMax-H3-Image` | Output resolution such as `1280x704`, `1728x2368`, `2432x3328`, `0.92mp`, `16mp` |
+| `--width <px>`, `--height <px>` | from `--size` | Explicit width and height in pixels, multiples of 32 |
+| `--frames <N>` | auto: `1` for image ext, guide length for video | Frame count: `1` for stills, `17k+5` such as `73`, `124`, `209`, `243` for video |
+| `--seed <N>` | `0` | Deterministic RNG seed; `-1` picks a cryptographic random seed |
+| `--sampler <name>` | `lcm` | `lcm`, `euler`, or `piflow` |
+| `--steps <N>` | schedule length | Step count for `piflow` such as `2`, `4`, or `8` |
+| `--knots <csv>` | Pika 6-step ladder | Comma-separated sigma schedule ending in `0.0` |
+| `--cfg <float>` | `1.0` | Classifier-free guidance scale; `>1.0` enables `--prompt-neg` |
+| `--shift <V/A>` | `12/3` | Dual-clock video/audio flow shift; `12/3` for default and `pi-H3`, `6/3` for LightX2V 8-step FL2VA |
+| `--dwd-adapter <path>` | off | Full LakonLab `pi-H3` `.safetensors`; loads all 544 tensors and bypasses the 2.4B Video VAE |
+| `--image-vae <mode\|path>` | `auto` | 2D FP16 `MiniMaxH3ImageVAE` for `--frames 1` stills only; `auto` prefers `ostris_h3_image_vae_fp16` and falls back to `minimax_h3_image_vae_fp16`; `off` forces 3D Video VAE |
+| `--quant <part>=<type>` | `dit=int8` (`w4a8` for INT4 ckpts), `vae-dec=int8, vae-enc=int8, text=int8` | Repeatable: `dit=bf16\|int8\|int4\|w4a8`, `dense=f16\|fp8\|int8`, `sparse=fp8\|int8`, `vae-enc=int8\|fp16`, `vae-dec=int4\|int8`, `text=int8\|int4` (`int4` W4A4 requires `sm_86`/`sm_89`) |
+| `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; supports Diffusers `.lora_A/.lora_B` and Civitai Kohya `lora_unet_*.lora_down/.lora_up`; pass `--lora none` first to clear preset |
+| `--audio <mode\|path>` | `forced` with guide, else `generate` | `forced`, `generate`, `none`, or path to external audio file |
+| `--spark <on\|off>` | `on`, `min_rows = 12288` | Toggle Spark-H3 block-sparse attention; tune with `--spark-topk`, `--spark-warmup`, `--spark-min-rows` |
+| `--ref-tokens <spec>` | `full` | `full`, `codec[:drop]`, or `pcrg[:drop[:sigma]]` reference-token pruning |
+| `--ref-mask <path>` | off | Optional foreground keep-mask video or image for reference pruning |
+| `--step-cache <mode>` | `off` | Opt-in step caching: `off`, `reuse`, `tea`, or `taylor`; use `--step-cache-thresh 0.30` for 25-step Euler |
+| `--vram-budget <tier>` | `auto` | Hard VRAM cap: `auto`, `6gb`, `8gb`, `12gb`, `16gb` |
+| `--qkv-chunk <mode>` | `auto` | Chunked QKV single-pass producer: `auto` uses `4096` above `32,768` tokens and `off` on short clips, or pass `off` or an explicit multiple of 64 |
+| `--window-frames <N>` | `0` | Temporal context window length such as `141`; `0` runs single-pass whenever VRAM allows |
+| `--window-overlap <N>` | `0` | Context window overlap frames such as `39` |
+| `--window-blend <mode>` | `auto` | Overlap blend mode: `auto` picks `pin` for T2V/I2V and `average` for guided V2V |
+| `--window-rope <mode>` | `local` | Window RoPE mode: `local` or `global` |
+| `--preview <mode>` | `auto` | Live CLI HUD: `auto` on TTY, `on`, or `off` |
+| `--device <idx>` | `0` | CUDA GPU index |
+
+---
+
+## Environment Variables
+
+All `TELA_*` variables take precedence over legacy `H3_*` aliases. Explicit CLI flags override environment variables.
+
+### Core Runtime & CLI
+
+| Variable | Legacy Alias | Default | Description |
+|---|---|---|---|
+| `TELA_MODELS` | `H3_MODELS` | `~/.tela/models`, fallback `~/ComfyUI/models` | Model root containing `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`. Overridden by `--models`. |
+| `TELA_CACHE` | `H3_CACHE` | `~/.cache/h3`, fallback `<tmp>/h3` | Cache root for auto-calibrated DiT weights in `w4a4/` and packed W4A16 text encoder weights in `text-w4a16/`. |
+| `TELA_OUTPUT_DIR` | — | `~/tela-output` | Output folder used when `-o` is omitted on `tela render`. |
+| `TELA_VRAM_BUDGET` | `H3_VRAM_BUDGET` | `auto` | VRAM ceiling for DiT, text encoder, and VAEs such as `6gb`, `8gb`, `12gb`, `16gb`, `7230mb`. Overridden by `--vram-budget`. |
+| `TELA_PRELOAD_CODECS` | `H3_PRELOAD_CODECS` | `off` | Set `1`, `true`, or `on` to keep Qwen3-VL and VAEs resident in host RAM when host RAM exceeds 40 GB and VRAM budget exceeds 12 GB. Overridden by `--preload-codecs`. |
+| `TELA_ENCODE_OVERLAP` | `H3_ENCODE_OVERLAP` | `on` | Set `0`, `false`, or `off` to disable concurrent Qwen3-VL and VAE encode overlap on 18+ GB GPUs. |
+| `TELA_PREVIEW_PROTO` | — | `auto` | Force terminal preview protocol: `auto`, `kitty`, or `ansi`. |
+| `NO_COLOR` | — | unset | Any non-empty value disables ANSI color and Kitty Graphics, falling back to 7-bit monochrome ASCII. |
+| `TERM`, `TERM_PROGRAM`, `KITTY_WINDOW_ID`, `TMUX`, `STY` | — | OS terminal | Terminal capability probes used by `--preview auto` and Kitty Graphics detection. |
+| `TMPDIR` | — | OS temp dir | Temp directory for transient CodecOPSD MP4 motion-vector extraction. |
+
+### Advanced Kernel, Calibration & Testing Overrides
+
+| Variable | Legacy Alias | Default | Description |
+|---|---|---|---|
+| `TELA_TEXT_QUANT` | `H3_TEXT_QUANT` | `int8` | Default standalone Qwen3-VL precision: `int8`, `int4`, `w4`, or `w4a16`. CLI uses `--quant text=...`. |
+| `H3_TEXT_RING_SLOTS` | — | auto: `2` or `3` | Force Qwen3-VL H2D weight-streaming ring slots from `2` to `3`. Auto uses `2` for W4 or `<= 12 GB` VRAM, else `3`. |
+| `H3_HOST_RAM_MB` | — | physical RAM | Override reported host RAM in MiB to test low-RAM streaming paths on larger machines. |
+| `H3_HOST_PIN_LIMIT_MB` | — | 60% RAM, `>= 2 GB` free | Override pinned host-memory ceiling in MiB for Qwen3-VL weights. |
+| `H3_CODEC_FFMPEG` | — | `$H3_DATA/tools/ffmpeg-7.0.2` → `ffmpeg` | Explicit path to pinned FFmpeg 7.0.2 binary for reproducible CodecOPSD x264 motion vectors. |
+| `H3_DATA` | — | unset | Optional auxiliary tools and fixtures root. |
+| `H3_ATTN_PV_TAU` | — | `-11.0` | Stage-2 online-softmax PV-skip `log2` threshold in dense and Spark attention kernels. |
+| `H3_SPARK_FP8` | — | `1` on `sm_89+`, `0` on `sm_86` | Force Spark attention MMA path: `1` for FP8, `0` for INT8. |
+| `H3_SPARK_GROUP` | — | all heads | Head-group chunk size for Spark attention dispatch. |
+| `H3_REBLOCK_GROUP` | — | all heads | Head-group chunk size for Spark spatial reblock tree. |
+| `H3_HSVD_RANK`, `H3_HSVD_BOUNDARY_RANK`, `H3_HSVD_BOUNDARY_BLOCKS`, `H3_HSVD_GAMMA`, `H3_HSVD_ITERS`, `H3_HSVD_CLIP`, `H3_HSVD_GROUP` | — | `32`, `rank`, `4`, `0.0`, `0`, `0.90`, `256` | SVDQuant and H-SVD calibration hyperparameters used by `tela quantize` and auto-calibration. |
