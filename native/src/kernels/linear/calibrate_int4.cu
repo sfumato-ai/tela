@@ -378,16 +378,20 @@ int calibration_rank_for_block(int block_idx, int total_blocks) {
   return cfg.mid_rank;
 }
 
-std::string compute_cache_key(const CacheKeyInputs& in) {
-  const HsvdConfig cfg = hsvd_config();
+std::string compute_cache_key(const CacheKeyInputs& in, std::string_view tag_override) {
   Sha256 sha;
-  if (cfg.mid_rank == 64 && cfg.boundary_rank == 64 && cfg.gamma == 0.f && cfg.iters == 0 &&
-      std::fabs(cfg.clip_w - 0.90f) < 1e-5f && cfg.grp == 128) {
-    sha.update_str("h3_svdquant_w4a4_v2_g128|rank=64|group=128|hadamard=walsh|sym8=true|alpha=0.5|stat=rms|clip_w=0.90|");
+  if (!tag_override.empty()) {
+    sha.update_str(tag_override);
   } else {
-    sha.update_str(std::format(
-        "h3_hsvdquant_w4a4_v3_g128|rmid={}|rbnd={}|bblk={}|gamma={:.3f}|iters={}|clip={:.3f}|group={}|hadamard=walsh|alpha=0.5|stat=rms|",
-        cfg.mid_rank, cfg.boundary_rank, cfg.boundary_blocks, cfg.gamma, cfg.iters, cfg.clip_w, cfg.grp));
+    const HsvdConfig cfg = hsvd_config();
+    if (cfg.mid_rank == 64 && cfg.boundary_rank == 64 && cfg.gamma == 0.f && cfg.iters == 0 &&
+        std::fabs(cfg.clip_w - 0.90f) < 1e-5f && cfg.grp == 128) {
+      sha.update_str("h3_svdquant_w4a4_v2_g128|rank=64|group=128|hadamard=walsh|sym8=true|alpha=0.5|stat=rms|clip_w=0.90|");
+    } else {
+      sha.update_str(std::format(
+          "h3_hsvdquant_w4a4_v3_g128|rmid={}|rbnd={}|bblk={}|gamma={:.3f}|iters={}|clip={:.3f}|group={}|hadamard=walsh|alpha=0.5|stat=rms|",
+          cfg.mid_rank, cfg.boundary_rank, cfg.boundary_blocks, cfg.gamma, cfg.iters, cfg.clip_w, cfg.grp));
+    }
   }
   hash_file_head_tail(sha, in.checkpoint);
 
@@ -409,10 +413,10 @@ std::string compute_cache_key(const CacheKeyInputs& in) {
   return sha.hex16();
 }
 
-std::filesystem::path default_cache_path(std::string_view key) {
+std::filesystem::path default_cache_path(std::string_view key, std::string_view subdir) {
   std::filesystem::path root = parse::default_cache_dir();
   if (root.empty()) root = std::filesystem::temp_directory_path() / "h3";
-  return root / "w4a4" / (std::string(key) + ".safetensors");
+  return root / subdir / (std::string(key) + ".safetensors");
 }
 
 std::filesystem::path find_act_scales(const std::filesystem::path& preferred) {
@@ -654,9 +658,10 @@ void W4A4StreamWriter::init_stream(const std::vector<RawTensorSpec>& prefix_tens
     return out;
   };
 
-  std::string hdr = "{\"__metadata__\":{\"clip_w\":\"0.9\",\"format\":\"" + json_escape(format) +
-                    "\",\"group_size\":\"" + std::to_string(group_size_) + "\",\"hadamard\":\"walsh\",\"rank\":\"" +
-                    std::to_string(rank_) + "\",\"smooth_alpha\":\"0.5\",\"smooth_stat\":\"rms\",\"symmetric_7\":\"False\"";
+  std::string hdr = "{\"__metadata__\":{\"clip_w\":\"" + std::format("{:.3g}", hsvd_config().clip_w) + "\",\"format\":\"" +
+                    json_escape(format) + "\",\"group_size\":\"" + std::to_string(group_size_) +
+                    "\",\"hadamard\":\"walsh\",\"rank\":\"" + std::to_string(rank_) +
+                    "\",\"smooth_alpha\":\"0.5\",\"smooth_stat\":\"rms\",\"symmetric_7\":\"False\"";
   if (self_contained) hdr += ",\"self_contained\":\"true\"";
   for (const auto& [k, v] : extra_meta)
     hdr += ",\"" + json_escape(k) + "\":\"" + json_escape(v) + "\"";

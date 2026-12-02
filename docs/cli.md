@@ -220,9 +220,9 @@ tela render \
 | **LoRA on INT4 · `:branch`** | `--lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch` | Runtime BF16 branch with no re-quantization |
 | **LoRA on INT8 · `:fold`** | `--lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0` | `0 ms` runtime cost; `--lora none` clears preset defaults |
 | **Ref-Only CodecOPSD LoRA** | `--lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref --ref-tokens codec` | Prunes reference tokens to `18.9 s` DiT on RTX 4090 |
-| **Blackwell NVFP4 (`sm_120`/`sm_121`)** | `--checkpoint minimax-h3-ref2va-nvfp4.safetensors` | 12.53 GB · auto-selects `dit=nvfp4` on Blackwell; faster than 21 GB INT8 at `−8 GiB` VRAM |
+| **Blackwell NVFP4 (`sm_120`/`sm_121`)** | `--checkpoint minimax-h3-ref2va-nvfp4.safetensors` | 12.53 GB · auto-selects `dit=nvfp4` on Blackwell; faster than 21 GB INT8 at `−7.9 GiB` VRAM; passing `--quant dit=nvfp4` on an INT8/BF16 checkpoint auto-calibrates via SmoothQuant+AWQ+4/6 and caches under `$TELA_CACHE/nvfp4/` |
 | **Bake Custom Folded INT4** | `tela quantize --in base_int8.safetensors --lora pika.safetensors:1.0 -o my_int4.safetensors` | ~22 s on RTX 4090; `0 ms` LoRA cost and `1.02 s` load |
-| **Bake Custom Folded NVFP4** | `tela quantize --format nvfp4 --in base_int8.safetensors --lora pika.safetensors:1.0 -o my_nvfp4.safetensors` | SmoothQuant + AWQ joint W4A4 ($\alpha$/clip search) + diagonal-Hessian weighted 4/6 calibration; stores `.smooth_scale` alongside `.weight`, `.weight_scale`, and `.weight_scale_2` (`--act-scales <path>` to override bundled scales; `--hadamard 16` opt-in) |
+| **Bake Custom Folded NVFP4** | `tela quantize --format nvfp4 --in base_int8.safetensors --lora pika.safetensors:1.0 -o my_nvfp4.safetensors` | Scale-invariant geometric-mean SmoothQuant + AWQ joint W4A4 search (`[0.25, 6.0]` clamp) + diagonal-Hessian weighted `{6, 5, 4}` calibration; stores `.smooth_scale` alongside `.weight`, `.weight_scale`, and `.weight_scale_2` (`--act-scales <path>` to override bundled scales; `--hadamard 16` opt-in) |
 
 ---
 

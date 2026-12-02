@@ -757,9 +757,10 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
     resident = detail::load_w4a4_blocks(model, l, scratch, checkpoint, self_contained_w4a4, w4a4, linears,
                                         plan.effective_budget_bytes, plan.blk_value_bytes, plan.blk_stage_bytes,
                                         plan.blk_factor_bytes, t_load_start);
-  } else if (model.profile.precision.weights == Format::nvfp4 && self_contained_nvfp4) {
-    resident = detail::load_nvfp4_blocks(model, l, scratch, checkpoint, linears, plan.effective_budget_bytes,
-                                         t_load_start);
+  } else if (model.profile.precision.weights == Format::nvfp4) {
+    resident = detail::load_nvfp4_blocks(model, l, scratch, checkpoint, self_contained_nvfp4, w4a4, linears,
+                                         plan.effective_budget_bytes, plan.blk_value_bytes, plan.blk_stage_bytes,
+                                         plan.blk_factor_bytes, t_load_start);
   } else {
     const Format target = model.profile.precision.weights;
     const std::size_t fold_scratch =

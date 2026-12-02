@@ -75,8 +75,13 @@ int main() {
     require(ka != kc, "cache key must change when LoRA strength changes");
     require(h3::linear::int4::compute_cache_key(d1) != h3::linear::int4::compute_cache_key(d2),
             "cache key must hash fold LoRA content when filename and size match");
-    // Must never collide with legacy v2_g128 key "e38f4820c0320894"
     require(ka != "e38f4820c0320894", "cache key must not collide with legacy v2_g128");
+    const std::string kn0 = h3::linear::int4::compute_cache_key(a, "h3_nvfp4_sq_awq_4over6_v2|hadamard=none|");
+    const std::string kn16 = h3::linear::int4::compute_cache_key(a, "h3_nvfp4_sq_awq_4over6_v2|hadamard=16|");
+    require(kn0.size() == 16 && kn16.size() == 16, "nvfp4 cache key must be 16 hex chars");
+    require(kn0 != ka && kn0 != kn16, "nvfp4 cache keys must be distinct from w4a4 and across hadamard modes");
+    require(h3::linear::int4::default_cache_path(kn0, "nvfp4").parent_path().filename() == "nvfp4",
+            "nvfp4 cache path must use nvfp4 subdirectory");
   } catch (...) {
     std::filesystem::remove_all(tmp_dir);
     throw;

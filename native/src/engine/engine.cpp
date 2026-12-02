@@ -346,10 +346,12 @@ void load_weights(h3_engine& e) {
   const std::vector<lora::File> fold_loras = loras_with(eff, lora::Apply::fold);
   model::W4A4LoadOptions w4a4_opts{
       .w4a4_weights = e.options.w4a4_weights, .act_scales = e.options.act_scales, .fold_loras = fold_loras,
-      .adapter_overlay = dwd_has_dit ? e.options.dwd_adapter : fs::path{}, .vram_budget = e.options.vram_budget, .on_calibrate = {},
+      .adapter_overlay = dwd_has_dit ? e.options.dwd_adapter : fs::path{}, .vram_budget = e.options.vram_budget,
+      .nvfp4_hadamard = e.options.is_nvfp4_hadamard, .on_calibrate = {},
   };
   if (dwd_has_dit) log("dwd_adapter", std::format("folding DiT adapter overlay + LoRA from {}", e.options.dwd_adapter.filename().string()));
-  if (e.progress_fn && e.model.profile.precision.weights == linear::Format::int4 && e.options.w4a4_weights.empty()) {
+  const auto dit_fmt = e.model.profile.precision.weights;
+  if (e.progress_fn && ((dit_fmt == linear::Format::int4 && e.options.w4a4_weights.empty()) || dit_fmt == linear::Format::nvfp4)) {
     w4a4_opts.on_calibrate = make_calibrate_cb(e.progress_fn, e.progress_ctx, e.model.profile.facts.cc, e.gpu_name,
                                                e.options.vram_budget, e.stream, {});
   }

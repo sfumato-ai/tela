@@ -39,9 +39,9 @@ struct CacheKeyInputs {
 int calibration_group_size();
 int calibration_rank_for_block(int block_idx, int total_blocks);
 
-std::string compute_cache_key(const CacheKeyInputs& in);
+std::string compute_cache_key(const CacheKeyInputs& in, std::string_view tag_override = {});
 
-std::filesystem::path default_cache_path(std::string_view key);
+std::filesystem::path default_cache_path(std::string_view key, std::string_view subdir = "w4a4");
 
 std::filesystem::path find_act_scales(const std::filesystem::path& preferred);
 
