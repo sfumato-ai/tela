@@ -358,6 +358,21 @@ int main() {
       expect_rejected("qkv-chunk", "bogus");
       expect_rejected("reuse-schedule", "random");
 
+      plan::Settings cg;
+      check::require(cg.cuda_graph == plan::CudaGraph::off, "cuda-graph defaults to off");
+      check::require(plan::set(cg, "cuda-graph", "on") && cg.cuda_graph == plan::CudaGraph::on &&
+                         plan::set(cg, "cuda_graph", "off") && cg.cuda_graph == plan::CudaGraph::off &&
+                         plan::set(cg, "cuda-graph", "auto") && cg.cuda_graph == plan::CudaGraph::auto_ &&
+                         plan::set(cg, "cuda-graph", "1") && cg.cuda_graph == plan::CudaGraph::on &&
+                         plan::set(cg, "cuda-graph", "0") && cg.cuda_graph == plan::CudaGraph::off &&
+                         plan::set(cg, "cuda-graph", "true") && cg.cuda_graph == plan::CudaGraph::on &&
+                         plan::set(cg, "cuda-graph", "false") && cg.cuda_graph == plan::CudaGraph::off &&
+                         plan::set(cg, "cuda-graph", "") && cg.cuda_graph == plan::CudaGraph::on &&
+                         plan::set(cg, "cuda-graph", "AUTO") && cg.cuda_graph == plan::CudaGraph::auto_,
+                     "cuda-graph parses on/off/auto aliases");
+      expect_rejected("cuda-graph", "maybe");
+      expect_rejected("cuda-graph", "2");
+
       // FP64 oracle verification of rel_l1_distance and forecast_x0 (< 1e-6 relative error).
       constexpr std::size_t n = 4096;
       std::vector<float> x_prev2(n), x_prev(n), x_curr(n), out(n);

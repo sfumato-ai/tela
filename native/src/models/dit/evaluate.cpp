@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "kernels/embed/embed.h"
+#include "models/dit/graph.h"
 
 #include <algorithm>
 #include <optional>
@@ -104,8 +105,8 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
   }
 }
 
-void run_dit_blocks(Model& model, const Request& request, int step, const Modulation& mod,
-                    const plan::Settings& attention, cudaStream_t stream) {
+void run_dit_blocks_eager(Model& model, const Request& request, int step, const Modulation& mod,
+                          const plan::Settings& attention, bool allow_block_progress, cudaStream_t stream) {
   const Weights& w = model.weights;
   const Buffers& b = model.buffers;
   const layout::Layout& layout = request.layout;
@@ -130,10 +131,32 @@ void run_dit_blocks(Model& model, const Request& request, int step, const Modula
       run_block(model, local, at, mod, attention, b.h, stream);
       ring->release(piece);
     }
-    if (model.progress && model.progress->on_block && (((block + 1) % 5 == 0) || block + 1 == block_count)) {
+    if (allow_block_progress && model.progress && model.progress->on_block &&
+        (((block + 1) % 5 == 0) || block + 1 == block_count)) {
       model.progress->on_block(model.progress->ctx, step, steps, block + 1, block_count, stream);
     }
   }
+}
+
+void run_dit_blocks(Model& model, const Request& request, int step, const Modulation& mod,
+                    const plan::Settings& attention, cudaStream_t stream) {
+  struct EagerCtx {
+    Model* model;
+    const Request* request;
+    int step;
+    const Modulation* mod;
+    const plan::Settings* attention;
+    cudaStream_t stream;
+  };
+  EagerCtx ctx{&model, &request, step, &mod, &attention, stream};
+  const int steps = int(request.sigmas.size()) - 1;
+  dispatch_dit_blocks(
+      model, request, step, steps, attention, stream,
+      [](void* raw, bool allow_block_progress) {
+        auto* c = static_cast<EagerCtx*>(raw);
+        run_dit_blocks_eager(*c->model, *c->request, c->step, *c->mod, *c->attention, allow_block_progress, c->stream);
+      },
+      &ctx);
 }
 
 void capture_head_outputs(const Weights& w, const Buffers& b, const Request& request, int step, float sigma,

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -33,12 +34,37 @@ struct Fusion {
   }
 };
 
+struct CudaGraphStats {
+  bool seen = false;
+  int captures = 0;
+  int replays = 0;
+  const char* off_reason = nullptr;
+  bool warn_off = false;
+
+  void record_off(const char* reason, bool is_warn = false) {
+    seen = true;
+    if (!off_reason || (is_warn && !warn_off)) {
+      off_reason = reason ? reason : "unknown";
+      warn_off = is_warn;
+    }
+  }
+  void record_capture() {
+    seen = true;
+    ++captures;
+  }
+  void record_replay() {
+    seen = true;
+    ++replays;
+  }
+};
+
 struct State {
   Fusion qkv_chunk;
   Fusion quant_norm;
   Fusion attn_gate;
   Fusion swiglu_quant;
   Fusion mlp_gate;
+  CudaGraphStats cuda_graph;
   std::atomic<int> text_evictions{0};
   std::atomic<int> heap_parks{0};
   const char* heap_park_reason = nullptr;
@@ -49,6 +75,7 @@ struct State {
   void reset();
   void record_heap_park(const char* reason);
   void note(const char* tag, const char* reason);
+  std::string cuda_graph_summary() const;
   void emit(int streamed_blocks, int total_blocks, double enc_ms, double dit_ms, double vae_ms, double total_ms) const;
 };
 

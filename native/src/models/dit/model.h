@@ -29,6 +29,8 @@
 
 namespace h3::model {
 
+struct DitGraphCache;
+
 enum class Sampler : std::uint8_t {
   lcm,
   euler,
@@ -154,6 +156,10 @@ struct Buffers {
   float* qkv_stats = nullptr;
   float* qkv_v_peak_next = nullptr;
   std::array<bool, block_count * 2> qkv_stats_valid{};
+  float* step_curve = nullptr;
+  norm::Range* step_ranges = nullptr;
+  int step_ranges_cap = 0;
+  bool use_step_staging = false;
 };
 
 struct Progress {
@@ -179,6 +185,12 @@ struct Model {
   Pieces stream_pieces;
   std::unique_ptr<Pinned> refiner_pinned;
   std::unique_ptr<lora::RefBranch> ref_lora;
+  std::unique_ptr<DitGraphCache> graph_cache;
+
+  Model();
+  ~Model();
+  Model(const Model&) = delete;
+  Model& operator=(const Model&) = delete;
 };
 
 std::vector<lora::Linear> linears();

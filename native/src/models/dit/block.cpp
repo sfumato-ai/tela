@@ -340,15 +340,17 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
                const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream) {
   Buffers& b = model.buffers;
   const attn::Rows rows = plan::begin_block(attention, at, model.plan, b.plan_state, h, stream);
-  const int n = rows.active_rows, count = count_ranges(mod, n);
+  const int n = rows.active_rows;
+  const int count = b.use_step_staging ? b.range_count : count_ranges(mod, n);
+  const int num_timesteps = b.use_step_staging ? b.timesteps : int(mod.timesteps.size());
   const int ref_begin = at.layout->ref_video_begin, ref_end = std::min(at.layout->ref_video_end, n);
   const bool ref_active = model.ref_lora != nullptr && ref_end > ref_begin && model.ref_lora->has_block(at.block);
   const lora::RefBlock ref_blk = ref_active ? model.ref_lora->acquire(at.block, b.ref_branch_scratch, stream) : lora::RefBlock{};
-  const norm::Range* ranges = b.ranges + std::size_t(at.step) * b.range_count;
-  const float* curve = b.curve + std::size_t(at.step) * b.timesteps * curve_dim;
+  const norm::Range* ranges = b.use_step_staging ? b.step_ranges : (b.ranges + std::size_t(at.step) * b.range_count);
+  const float* curve = b.use_step_staging ? b.step_curve : (b.curve + std::size_t(at.step) * b.timesteps * curve_dim);
 
   const int stride = 6 * hidden;
-  norm::project_adaln(curve, int(mod.timesteps.size()), block.adaln, block.adaln_bias, modalities * stride, b.adaln, stream);
+  norm::project_adaln(curve, num_timesteps, block.adaln, block.adaln_bias, modalities * stride, b.adaln, stream);
   const float* table = b.adaln;
   const linear::Norm norm1{.weight = block.norm1, .eps = eps, .shift = table, .scale = table + hidden, .stride = stride,
                            .ranges = ranges, .count = count};

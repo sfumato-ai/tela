@@ -116,4 +116,8 @@ inline bool default_preload_codecs() {
   return parse_bool_env("TELA_PRELOAD_CODECS", "H3_PRELOAD_CODECS").value_or(false);
 }
 
+inline std::string default_cuda_graph() {
+  return ascii_lower(env_var_any("TELA_CUDA_GRAPH", "H3_CUDA_GRAPH"));
+}
+
 }

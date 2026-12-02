@@ -28,6 +28,7 @@ State& state() {
 
 void State::reset() {
   qkv_chunk = quant_norm = attn_gate = swiglu_quant = mlp_gate = {};
+  cuda_graph = {};
   text_evictions.store(0, std::memory_order_relaxed);
   heap_parks.store(0, std::memory_order_relaxed);
   heap_park_reason = nullptr;
@@ -48,17 +49,27 @@ void State::note(const char* tag, const char* reason) {
   if (!entry.second) entry.second = reason;
 }
 
+std::string State::cuda_graph_summary() const {
+  if (!cuda_graph.seen) return "N/A";
+  if (cuda_graph.replays > 0) {
+    if (cuda_graph.off_reason)
+      return std::format("ON(replays={},partial={})", cuda_graph.replays, cuda_graph.off_reason);
+    return std::format("ON(replays={})", cuda_graph.replays);
+  }
+  return std::format("OFF({})", cuda_graph.off_reason ? cuda_graph.off_reason : "disabled");
+}
+
 void State::emit(int streamed_blocks, int total_blocks, double enc_ms, double dit_ms, double vae_ms,
                  double total_ms) const {
   const int text_ev = text_evictions.load(std::memory_order_relaxed);
   const int parks = heap_parks.load(std::memory_order_relaxed);
   write_stderr(std::format(
-      "[tela:perf] qkv_chunk={} quant_norm={} attn_gate={} swiglu_quant={} mlp_gate={} "
+      "[tela:perf] qkv_chunk={} quant_norm={} attn_gate={} swiglu_quant={} mlp_gate={} cuda_graph={} "
       "text_evictions={} heap_parks={} streamed_blocks={}/{} overlap_encode={} "
       "enc={:.2f}s dit={:.2f}s vae={:.2f}s total={:.2f}s",
       format_fusion(qkv_chunk), format_fusion(quant_norm), format_fusion(attn_gate),
-      format_fusion(swiglu_quant), format_fusion(mlp_gate), text_ev, parks, streamed_blocks, total_blocks,
-      overlap_encode ? "ON" : "OFF", enc_ms / 1000.0, dit_ms / 1000.0, vae_ms / 1000.0, total_ms / 1000.0));
+      format_fusion(swiglu_quant), format_fusion(mlp_gate), cuda_graph_summary(), text_ev, parks, streamed_blocks,
+      total_blocks, overlap_encode ? "ON" : "OFF", enc_ms / 1000.0, dit_ms / 1000.0, vae_ms / 1000.0, total_ms / 1000.0));
 
   std::string warns;
   auto add_warn = [&](std::string_view item) {
@@ -70,6 +81,8 @@ void State::emit(int streamed_blocks, int total_blocks, double enc_ms, double di
                                 std::pair{"mlp_gate", &mlp_gate}}) {
     if (f->warn_off) add_warn(std::format("{}=OFF({})", name, f->reason ? f->reason : "unknown"));
   }
+  if (cuda_graph.warn_off)
+    add_warn(std::format("cuda_graph=OFF({})", cuda_graph.off_reason ? cuda_graph.off_reason : "unknown"));
   if (text_ev > 0) add_warn(std::format("text_evictions={} (text_encoder evicted after encode_prompt)", text_ev));
   if (parks > 0) add_warn(std::format("heap_parks={} ({})", parks, heap_park_reason ? heap_park_reason : "vram"));
   {

@@ -20,6 +20,7 @@ struct AdaptiveBoundary;
 
 enum class Variant : std::uint8_t { dense, spark };
 enum class StepCache : std::uint8_t { off, reuse, tea, taylor };
+enum class CudaGraph : std::uint8_t { off, on, auto_ };
 
 struct Settings {
   Variant variant = Variant::dense;
@@ -35,6 +36,7 @@ struct Settings {
   float tea_threshold = 0.22f;
   float taylor_alpha = -0.15f;
   int qkv_chunk = -1;
+  CudaGraph cuda_graph = CudaGraph::off;
   bool operator==(const Settings&) const = default;
 };
 

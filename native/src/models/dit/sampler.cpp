@@ -8,6 +8,7 @@
 #include "kernels/attn/attn.h"
 #include "kernels/attn/chunked.h"
 #include "kernels/embed/embed.h"
+#include "models/dit/graph.h"
 #include "plan/cache.h"
 
 #include <algorithm>
@@ -191,6 +192,40 @@ struct EventPair {
   }
   EventPair(const EventPair&) = delete;
   EventPair& operator=(const EventPair&) = delete;
+};
+
+struct StepEventStrip {
+  std::vector<cudaEvent_t> marks;
+  explicit StepEventStrip(int count) {
+    marks.reserve(std::size_t(count));
+    try {
+      for (int i = 0; i < count; ++i) {
+        cudaEvent_t ev = nullptr;
+        CUDA_CHECK(cudaEventCreate(&ev));
+        marks.push_back(ev);
+      }
+    } catch (...) {
+      for (cudaEvent_t ev : marks) cudaEventDestroy(ev);
+      marks.clear();
+      throw;
+    }
+  }
+  ~StepEventStrip() {
+    for (cudaEvent_t ev : marks) cudaEventDestroy(ev);
+  }
+  StepEventStrip(const StepEventStrip&) = delete;
+  StepEventStrip& operator=(const StepEventStrip&) = delete;
+};
+
+struct CfgGraphGuard {
+  Model& model;
+  bool active = false;
+  CfgGraphGuard(Model& m, bool a) : model(m), active(a) {}
+  ~CfgGraphGuard() {
+    if (active && model.graph_cache) model.graph_cache->evict_branch(1);
+  }
+  CfgGraphGuard(const CfgGraphGuard&) = delete;
+  CfgGraphGuard& operator=(const CfgGraphGuard&) = delete;
 };
 
 template <class Fn>
@@ -430,6 +465,7 @@ struct StepCacheRunner {
 
 void run_dwd_head(Model& model, const Request& request, const RenderExtra& extra, const DwdCapture& capture,
                   CfgState& cfg, Result& result, cudaStream_t stream) {
+  if (model.graph_cache) model.graph_cache->clear();
   cfg.arena.release();
   model.arena.release();
   std::size_t free_b = 0, total_b = 0;
@@ -482,6 +518,13 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
     timesteps = std::max(timesteps, int(mod.timesteps.size()));
     range_count = std::max(range_count, int(mod.ranges.size()));
   }
+  int step_ranges_cap = range_count;
+  if (req_cfg) {
+    Request u_req = request;
+    u_req.layout = request.layout_uncond;
+    for (int step = 0; step < steps; ++step)
+      step_ranges_cap = std::max(step_ranges_cap, int(assign_modulation(u_req, request.sigmas[step]).ranges.size()));
+  }
 
   const linear::Format format = model.profile.precision.weights, bf16 = linear::Format::bf16;
   const linear::Input plain = linear::Input::plain, swiglu = linear::Input::swiglu;
@@ -492,7 +535,7 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   const gpu::Precision& precision = model.profile.precision;
   Buffers& b = model.buffers;
   b = {};
-  b.timesteps = timesteps, b.range_count = range_count, b.swiglu_chunk = swiglu_chunk;
+  b.timesteps = timesteps, b.range_count = range_count, b.step_ranges_cap = step_ranges_cap, b.swiglu_chunk = swiglu_chunk;
   b.latents.video_floats = video_floats, b.latents.floats = floats;
 
   const int qkv_chunk = linear::is_quantized(format) ? plan::resolve_qkv_chunk(attention, rows, model.profile.facts.l2) : 0;
@@ -543,6 +586,8 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   slots.add(b.rope, std::size_t(rows) * 3 * rope_freqs * 4, setup, head);
   slots.add(b.curve, std::size_t(steps) * timesteps * curve_dim, setup, head);
   slots.add(b.ranges, std::size_t(steps) * range_count, setup, head);
+  slots.add(b.step_curve, std::size_t(timesteps) * curve_dim, setup, head);
+  slots.add(b.step_ranges, std::size_t(step_ranges_cap), setup, head);
   slots.add(b.plan_state, plan::state_bytes(attention, layout, heads), setup, head);
   slots.add(b.text_rope, std::size_t(text) * 3 * rope_freqs * 4, setup, head);
   slots.add(b.text_order, std::size_t(heads) * text, setup, head);
@@ -629,6 +674,10 @@ void allocate_dit_heap(Model& model, const Request& request, const plan::Setting
   const std::size_t heap_used = model.heap.used();
 
   auto commit_resident = [&](std::size_t keep_bytes, std::size_t floor_bytes) {
+    const std::size_t need_arena = std::max(slots.peak(), floor_bytes);
+    if (model.graph_cache && (model.heap.mapped() != keep_bytes || model.arena.capacity() != need_arena)) {
+      model.graph_cache->clear();
+    }
     if (model.heap.mapped() != keep_bytes) {
       model.arena.release();
       model.heap.set_resident(keep_bytes, stream);
@@ -736,36 +785,58 @@ void run_denoise_loop(Model& model, const Request& request, const RenderExtra& e
   StepCacheRunner cache;
   cache.init(model, request, attention);
 
+  auto run_one_step = [&](int step, bool skip) {
+    if (skip) {
+      cache.run_cached_step(attention, step_kind, request, b, step, stream);
+      return;
+    }
+    mask_input(request, b.latents, step, b.x, b.x_in, stream);
+    const DwdCapture* cap_ptr = nullptr;
+    if (has_dwd && step == steps - 1 && dwd_video_rows > 0) {
+      dwd_cap_arena.resize(dwd_capture_bytes(request.layout, true));
+      Bump da = Bump::over(dwd_cap_arena.at(0), dwd_cap_arena.capacity());
+      dwd_capture.video_h = da.alloc<__nv_bfloat16>(std::size_t(dwd_video_rows) * hidden, 256);
+      dwd_capture.t_emb = da.alloc<float>(curve_dim, 256);
+      cap_ptr = &dwd_capture;
+    }
+    evaluate_with_capture(model, request, step, attention, b.x_in, b.denoised, cap_ptr, stream);
+    if (has_cfg) {
+      {
+        CfgSwapGuard guard(model, cfg);
+        evaluate(model, cfg.req, step, attention, b.x_in, cfg.denoised, stream);
+      }
+      cfg_combine(b.denoised, cfg.denoised, extra.cfg_scale, floats, stream);
+    }
+    mask_output(b.latents, b.denoised, stream);
+    if (step + 1 < steps) cache.snapshot(b, stream);
+    run_step(step_kind, request, b.latents, step, b.denoised, b.x, stream);
+    cache.consec_skips = 0;
+  };
+
+  const bool defer_sync = attention.cuda_graph != plan::CudaGraph::off && steps > 1 && !cache.active &&
+                          !(model.progress && model.progress->on_step_x0);
+  if (defer_sync) {
+    StepEventStrip strip(steps + 1);
+    CUDA_CHECK(cudaEventRecord(strip.marks[0], stream));
+    for (int step = 0; step < steps; ++step) {
+      perf::Range nvtx_step("dit_step");
+      run_one_step(step, false);
+      CUDA_CHECK(cudaEventRecord(strip.marks[std::size_t(step + 1)], stream));
+    }
+    CUDA_CHECK(cudaEventSynchronize(strip.marks[std::size_t(steps)]));
+    result.step_ms.reserve(std::size_t(steps));
+    for (int step = 0; step < steps; ++step) {
+      float ms = 0.f;
+      CUDA_CHECK(cudaEventElapsedTime(&ms, strip.marks[std::size_t(step)], strip.marks[std::size_t(step + 1)]));
+      result.step_ms.push_back(double(ms));
+    }
+    return;
+  }
+
   for (int step = 0; step < steps; ++step) {
     perf::Range nvtx_step("dit_step");
     const bool skip = cache.should_skip(attention, step, steps);
-    result.step_ms.push_back(elapsed_ms(events, stream, [&] {
-      if (skip) {
-        cache.run_cached_step(attention, step_kind, request, b, step, stream);
-        return;
-      }
-      mask_input(request, b.latents, step, b.x, b.x_in, stream);
-      const DwdCapture* cap_ptr = nullptr;
-      if (has_dwd && step == steps - 1 && dwd_video_rows > 0) {
-        dwd_cap_arena.resize(dwd_capture_bytes(request.layout, true));
-        Bump da = Bump::over(dwd_cap_arena.at(0), dwd_cap_arena.capacity());
-        dwd_capture.video_h = da.alloc<__nv_bfloat16>(std::size_t(dwd_video_rows) * hidden, 256);
-        dwd_capture.t_emb = da.alloc<float>(curve_dim, 256);
-        cap_ptr = &dwd_capture;
-      }
-      evaluate_with_capture(model, request, step, attention, b.x_in, b.denoised, cap_ptr, stream);
-      if (has_cfg) {
-        {
-          CfgSwapGuard guard(model, cfg);
-          evaluate(model, cfg.req, step, attention, b.x_in, cfg.denoised, stream);
-        }
-        cfg_combine(b.denoised, cfg.denoised, extra.cfg_scale, floats, stream);
-      }
-      mask_output(b.latents, b.denoised, stream);
-      if (step + 1 < steps) cache.snapshot(b, stream);
-      run_step(step_kind, request, b.latents, step, b.denoised, b.x, stream);
-      cache.consec_skips = 0;
-    }));
+    result.step_ms.push_back(elapsed_ms(events, stream, [&] { run_one_step(step, skip); }));
     cache.finish_snapshot();
     if (model.progress && model.progress->on_step_x0) {
       model.progress->on_step_x0(model.progress->ctx, step, steps, b.denoised, true,
@@ -805,6 +876,7 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
   const bool has_dwd = extra.dwd_head != nullptr || !extra.dwd_adapter.empty();
 
   CfgState cfg;
+  CfgGraphGuard cfg_graph_guard{model, has_cfg};
   init_sampler_state(model, request, extra, attention, step_kind, has_cfg, text_u, has_dwd, cfg, stream);
 
   Buffers& b = model.buffers;
