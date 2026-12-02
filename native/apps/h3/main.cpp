@@ -2,7 +2,10 @@
 #include "core/safetensors.h"
 #include "doctor.h"
 #include "engine/media.h"
+#include "engine/options.h"
+#include "gpu/profile.h"
 #include "h3/engine.h"
+#include "output_name.h"
 #include "preview.h"
 #include "serve.h"
 
@@ -10,12 +13,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <ctime>
 #include <fstream>
 #include <future>
 #include <memory>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -30,8 +31,8 @@ struct Cli {
   std::vector<fs::path> guides;
   std::vector<cli::SheetRef> sheets;
   fs::path audio, output;
-  std::string prompt, prompt_neg, request;
-  bool has_prompt = false;
+  std::string prompt, prompt_neg, request, name;
+  bool has_prompt = false, has_name = false;
   float cfg = 0.0f;
   std::uint64_t seed = 0;
   int width = 0, height = 0, frames = 0;
@@ -45,17 +46,17 @@ struct QuantizeCli {
 
 std::string usage_text() {
   return
-      "usage: tela render [--ref <path>[:<size>] ...] --prompt <text|@file> [--prompt-neg <text|@file>] [--cfg <float>] [--sampler <lcm|euler|piflow>] [--steps <n>] [--shift <vid/aud>] [--knots <csv>] [--size <0.92mp|WxH> | --width <w> --height <h>] [--audio forced|generate|none] [--lora none|file[:s[:fold|branch|ref]]] [--ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]]] [--ref-mask <path>] [--dwd-adapter <path>] [--image-vae auto|off|path] [--frames n] [--seed n|-1] [-o out.mp4|out.png|folder/] [--quant <part>=<type> ...] [--key value ...]\n"
+      "usage: tela render [--ref <path>[:<size>] ...] --prompt <text|@file> [--prompt-neg <text|@file>] [--cfg <float>] [--sampler <lcm|euler|piflow>] [--steps <n>] [--shift <vid/aud>] [--knots <csv>] [--size <0.92mp|WxH> | --width <w> --height <h>] [--audio forced|generate|none] [--lora none|file[:s[:fold|branch|ref]]] [--ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]]] [--ref-mask <path>] [--dwd-adapter <path>] [--image-vae auto|off|path] [--frames n] [--seed n|-1] [-o out.mp4|out.png|folder/] [--name <template>] [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--key value ...]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
       "       tela quantize --in <checkpoint> -o <out.safetensors> [--format int4|nvfp4] [--act-scales <file>] [--hadamard none|16] [--lora ...] [--models <dir>] [--device <n>]\n"
       "       tela --version\n"
       "quant: repeatable --quant <part>=<type> (dit=bf16|int8|int4|w4a8|nvfp4|nvfp4a8 [default: int8, w4a8 for INT4 checkpoints, nvfp4 for NVFP4 checkpoints], dense=f16|fp8|int8, sparse=fp8|int8, vae-enc=int8|fp16 [default: int8], vae-dec=int8|int4 [default: int8], text=int8|int4 [default: int8], audio=fp32)\n"
-      "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/)\n"
+      "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/) using --name / $TELA_OUTPUT_NAME; never overwrites unless TELA_OVERWRITE=1\n"
       "vram:  --vram-budget <auto|6gb|8gb|12gb|16gb|24gb|<MiB>mb|<GiB>gb> [--qkv-chunk <auto|off|N>] [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global] [--window-blend auto|average|pin]\n"
       "hud:   --preview <auto|on|off> (default auto: live monochrome Sfumato preview HUD on TTY stderr)\n"
-      "env:   TELA_MODELS (default ~/.tela/models, fallback ~/ComfyUI/models), TELA_CACHE (default ~/.cache/h3), TELA_OUTPUT_DIR (default ~/tela-output), TELA_VRAM_BUDGET, TELA_PRELOAD_CODECS, TELA_PREVIEW_PROTO (legacy H3_* aliases supported)";
+      "env:   TELA_MODELS (default ~/.tela/models, fallback ~/ComfyUI/models), TELA_CACHE (default ~/.cache/h3), TELA_OUTPUT_DIR (default ~/tela-output), TELA_OUTPUT_NAME, TELA_OVERWRITE, TELA_VRAM_BUDGET, TELA_PRELOAD_CODECS, TELA_PREVIEW_PROTO (legacy H3_* aliases supported)";
 }
 
 [[noreturn]] void usage(const std::string& problem) { throw std::runtime_error(problem + "\n" + usage_text()); }
@@ -141,6 +142,7 @@ Cli parse_render(const std::vector<std::string>& args) {
       if (cli::is_audio_mode_word(val)) cli.options.push_back("audio=" + cli::ascii_lower(val));
       else cli.audio = val;
     } else if (key == "output") cli.output = cur.need(key, eq);
+    else if (key == "name") { cli.name = cur.need(key, eq); cli.has_name = true; }
     else if (key == "request") cli.request = cur.need(key, eq);
     else if (key == "seed") {
       const std::string val = cur.need(key, eq);
@@ -163,6 +165,14 @@ Cli parse_render(const std::vector<std::string>& args) {
         cli.guides.push_back(line.substr(first, line.find_last_not_of(" \t\r") - first + 1));
   }
   if (cli.output.empty() && !cli.request.empty()) usage("-o is missing");
+  if (cli.has_name) {
+    if (cli.name.empty()) usage("--name must not be empty");
+    cli::output_name::validate_template(cli.name);
+  }
+  if (cli.request.empty()) {
+    const std::string eff_name = cli.has_name ? cli.name : cli::output_name::default_template();
+    cli::output_name::validate_output_spec(cli.output, eff_name);
+  }
   return cli;
 }
 
@@ -227,19 +237,52 @@ struct HudDetachGuard {
   }
 };
 
+struct HudRelay {
+  cli::PreviewHud* hud = nullptr;
+  const cli::output_name::Spec* spec = nullptr;
+  cli::output_name::Fields fields;
+
+  static void callback(void* ctx, const h3_progress_event* ev) {
+    if (!ctx || !ev) return;
+    auto* r = static_cast<HudRelay*>(ctx);
+    if (ev->stage == H3_STAGE_ENCODE_START && r->spec && ev->width > 0 && ev->height > 0) {
+      try {
+        r->fields.width = ev->width;
+        r->fields.height = ev->height;
+        r->fields.frames = ev->frames;
+        r->hud->set_output_name(cli::output_name::preview(*r->spec, r->fields).filename().string());
+      } catch (...) {}
+    }
+    cli::PreviewHud::callback(r->hud, ev);
+  }
+};
+
+struct RelayDetach {
+  h3_engine* handle = nullptr;
+  ~RelayDetach() { if (handle) h3_set_progress(handle, nullptr, nullptr); }
+};
+
 h3_outputs render_with_hud(const Engine& engine, const h3_inputs& inputs, const std::string& name,
-                           HudDetachGuard& open_guard, bool& had_preview) {
+                           HudDetachGuard& open_guard, bool& had_preview,
+                           const cli::output_name::Spec* out_spec = nullptr,
+                           const cli::output_name::Fields* preview_fields = nullptr) {
   if (open_guard.hud) {
     had_preview = true;
     open_guard.hud->set_output_name(name);
+    HudRelay relay{open_guard.hud.get(), out_spec, preview_fields ? *preview_fields : cli::output_name::Fields{}};
+    if (out_spec && preview_fields) h3_set_progress(engine.handle, HudRelay::callback, &relay);
+    const RelayDetach detach_relay{out_spec && preview_fields ? engine.handle : nullptr};
     const h3_outputs out = engine.render(inputs);
     open_guard.finish();
     return out;
   }
   std::unique_ptr<cli::PreviewHud> clip_hud;
+  HudRelay relay{nullptr, out_spec, preview_fields ? *preview_fields : cli::output_name::Fields{}};
   if (cli::is_preview_enabled(h3_preview_mode(engine.handle), 2)) {
     clip_hud = std::make_unique<cli::PreviewHud>(name);
-    h3_set_progress(engine.handle, cli::PreviewHud::callback, clip_hud.get());
+    relay.hud = clip_hud.get();
+    if (out_spec && preview_fields) h3_set_progress(engine.handle, HudRelay::callback, &relay);
+    else h3_set_progress(engine.handle, cli::PreviewHud::callback, clip_hud.get());
   }
   HudDetachGuard clip_guard{engine.handle, clip_hud};
   had_preview = clip_hud != nullptr;
@@ -263,41 +306,47 @@ void render_request(const Cli& cli) {
   write_safetensors(cli.output, std::vector<std::pair<std::string, TensorView>>{{"video", latent}});
 }
 
-std::vector<fs::path> outputs_of(const Cli& cli) {
-  const fs::path default_dir = [] {
-    if (const std::string env = os::env_var("TELA_OUTPUT_DIR"); !env.empty()) return fs::path(env);
-    const fs::path home = os::home_dir();
-    return home.empty() ? fs::path("tela-output") : (home / "tela-output");
-  }();
-  const fs::path out = cli.output.empty() ? default_dir : cli.output;
-  if (cli.guides.size() <= 1) {
-    const std::string raw = out.string();
-    const bool trailing_sep = !raw.empty() && (raw.back() == '/' || raw.back() == '\\');
-    if (cli.output.empty() || trailing_sep || fs::is_directory(out) || !out.has_extension()) {
-      fs::create_directories(out);
-      const std::time_t now = std::time(nullptr);
-      std::tm tm_buf{};
-#if defined(_WIN32)
-      localtime_s(&tm_buf, &now);
-#else
-      localtime_r(&now, &tm_buf);
-#endif
-      char buf[32]{};
-      std::strftime(buf, sizeof(buf), "%Y%m%d_%H%M%S", &tm_buf);
-      return {out / (std::string("tela_") + buf + "_s" + std::to_string(cli.seed) + (cli.frames == 1 ? ".png" : ".mp4"))};
+struct RenderMeta {
+  std::string model = "tela";
+  std::string quant = "int8";
+};
+
+RenderMeta resolve_render_meta(const std::vector<std::string>& options) {
+  RenderMeta meta;
+  try {
+    bool has_preset_or_ckpt = false;
+    for (const std::string& o : options) {
+      const std::string_view k = std::string_view(o).substr(0, o.find('='));
+      if (k == "preset" || k == "checkpoint") has_preset_or_ckpt = true;
     }
-    if (const fs::path parent = out.parent_path(); !parent.empty()) fs::create_directories(parent);
-    return {out};
-  }
-  std::vector<fs::path> files;
-  std::set<std::string> stems;
-  for (const fs::path& guide : cli.guides) {
-    if (!stems.insert(guide.stem().string()).second)
-      throw std::runtime_error("two guides are named " + guide.stem().string() + ": a batch names its files after them");
-    files.push_back(out / (guide.stem().string() + ".mp4"));
-  }
-  fs::create_directories(out);
-  return files;
+    std::string auto_preset;
+    if (!has_preset_or_ckpt) {
+      if (const fs::path p = engine::find_default_preset(os::executable_dir()); !p.empty())
+        auto_preset = "preset=" + p.string();
+    }
+    std::vector<std::string_view> view;
+    view.reserve(options.size() + 1);
+    if (!auto_preset.empty()) view.emplace_back(auto_preset);
+    for (const std::string& o : options) view.emplace_back(o);
+    engine::Options opts = engine::parse(view);
+    engine::apply_env_defaults(opts);
+    const gpu::Facts facts = gpu::read(opts.device);
+    if (opts.checkpoint.empty())
+      opts.checkpoint = engine::find_default_checkpoint(opts.models, facts.cc == 120 || facts.cc == 121);
+    if (!opts.checkpoint.empty() && opts.checkpoint.is_relative() && !opts.models.empty())
+      opts.checkpoint = opts.models / "diffusion_models" / opts.checkpoint;
+    if (!opts.w4a4_weights.empty() && !fs::exists(opts.w4a4_weights) && !opts.models.empty())
+      opts.w4a4_weights = opts.models / "diffusion_models" / opts.w4a4_weights;
+    if (!opts.checkpoint.empty()) meta.model = opts.checkpoint.stem().string();
+    const gpu::Precision prec = engine::pick_profile(facts, opts).precision;
+    switch (prec.weights) {
+      case linear::Format::int4: meta.quant = (prec.linear == linear::Path::w4a8) ? "w4a8" : "int4"; break;
+      case linear::Format::int8: meta.quant = "int8"; break;
+      case linear::Format::bf16: meta.quant = "bf16"; break;
+      case linear::Format::nvfp4: meta.quant = (prec.linear == linear::Path::w4a8) ? "nvfp4a8" : "nvfp4"; break;
+    }
+  } catch (...) {}
+  return meta;
 }
 
 void render_clips(const Cli& cli) {
@@ -305,8 +354,27 @@ void render_clips(const Cli& cli) {
   for (const fs::path& g : cli.guides) if (!fs::exists(g)) throw std::runtime_error("no such guide " + g.string());
   for (const cli::SheetRef& s : cli.sheets) if (!fs::exists(s.path)) throw std::runtime_error("no such reference image " + s.path.string());
   if (!cli.audio.empty() && !fs::exists(cli.audio)) throw std::runtime_error("no such audio " + cli.audio.string());
-  const std::vector<fs::path> files = outputs_of(cli);
   const std::size_t run_count = std::max<std::size_t>(1, cli.guides.size());
+  const bool is_batch = cli.guides.size() > 1;
+  const std::string eff_name = cli.has_name ? cli.name : cli::output_name::default_template();
+  const cli::output_name::Spec out_spec{cli.output, eff_name, {}, is_batch, cli::output_name::overwrite_enabled()};
+  const bool is_explicit_image = cli::output_name::has_explicit_image_ext(cli.output, eff_name, is_batch);
+  const int eff_frames = (cli.frames == 0 && is_explicit_image) ? 1 : cli.frames;
+  const std::string ref_stem = cli.sheets.empty() ? std::string{} : cli.sheets[0].path.stem().string();
+
+  auto make_fields = [&](std::size_t idx, const RenderMeta& meta, int w, int h, int frames) {
+    cli::output_name::Fields f;
+    f.prompt = cli.prompt;
+    if (idx < cli.guides.size()) f.guide = cli.guides[idx].stem().string();
+    f.ref = ref_stem;
+    f.model = meta.model;
+    f.quant = meta.quant;
+    f.seed = cli.seed;
+    f.width = w;
+    f.height = h;
+    f.frames = frames;
+    return f;
+  };
 
   auto clip_limit = [](int frames) {
     if (frames <= 0) return 0;
@@ -327,10 +395,13 @@ void render_clips(const Cli& cli) {
   });
 
   std::unique_ptr<cli::PreviewHud> open_hud;
-  if (cli::is_preview_enabled(requested_preview_mode(cli.options), 2))
-    open_hud = std::make_unique<cli::PreviewHud>(files[0].filename().string());
+  if (cli::is_preview_enabled(requested_preview_mode(cli.options), 2)) {
+    const fs::path init_preview = cli::output_name::preview(out_spec, make_fields(0, {}, cli.width, cli.height, eff_frames));
+    open_hud = std::make_unique<cli::PreviewHud>(init_preview.filename().string());
+  }
   const Engine engine(cli.options, open_hud ? cli::PreviewHud::callback : nullptr, open_hud.get());
   HudDetachGuard detach{engine.handle, open_hud};
+  const RenderMeta meta = resolve_render_meta(cli.options);
 
   InitialMedia init = init_fut.get();
   std::vector<h3_picture> sheet_views;
@@ -351,27 +422,35 @@ void render_clips(const Cli& cli) {
           return engine::read_clip(next_guide, max_clip_frames);
         });
       }
-      const int eff_frames = (cli.frames == 0 && cli::is_image_output_ext(files[i])) ? 1 : cli.frames;
+      const cli::output_name::Fields pre_fields = make_fields(i, meta, cli.width, cli.height, eff_frames);
+      const std::string hud_name = cli::output_name::preview(out_spec, pre_fields).filename().string();
       const h3_inputs inputs = cli::build_inputs(clip, sheet_views, cli.prompt, !cli.audio.empty(), init.sound,
                                                  cli.width, cli.height, eff_frames, cli.seed, cli.prompt_neg, cli.cfg);
       bool had_preview = false;
-      const h3_outputs out = render_with_hud(engine, inputs, files[i].filename().string(), detach, had_preview);
+      const h3_outputs out = render_with_hud(engine, inputs, hud_name, detach, had_preview, &out_spec, &pre_fields);
       flush_write();
-      if (files[i].has_parent_path()) fs::create_directories(files[i].parent_path());
+      const cli::output_name::Fields post_fields = make_fields(i, meta, out.width, out.height, out.frame_count);
+      auto reserved = std::make_shared<cli::output_name::ReservedPath>(cli::output_name::reserve(out_spec, post_fields));
+      const fs::path dst = reserved->path();
       if (i + 1 < run_count) {
         auto owned = std::make_shared<cli::OwnedOutput>(cli::copy_output(out));
-        const fs::path dst = files[i];
-        pending_write = std::async(std::launch::async, [owned, dst] { cli::write_output_media(owned->view(), dst); });
+        pending_write = std::async(std::launch::async, [owned, reserved] {
+          cli::write_output_media(owned->view(), reserved->path());
+          reserved->commit();
+        });
       } else {
-        cli::write_output_media(out, files[i]);
+        cli::write_output_media(out, dst);
+        reserved->commit();
       }
       if (!had_preview) {
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         const std::string guide_str = i < cli.guides.size() ? cli.guides[i].string() : "none";
         log("clip", "i=" + std::to_string(i + 1) + "/" + std::to_string(run_count) + " guide=" + guide_str +
-                        " out=" + files[i].string() + " hit=" + std::to_string(out.is_cache_hit) +
+                        " out=" + dst.string() + " hit=" + std::to_string(out.is_cache_hit) +
                         " encode_ms=" + std::to_string(out.encode_ms) + " sample_ms=" + std::to_string(out.sample_ms) +
                         " decode_ms=" + std::to_string(out.decode_ms) + " s=" + std::to_string(seconds));
+      } else {
+        log("saved", dst.string());
       }
     }
     flush_write();

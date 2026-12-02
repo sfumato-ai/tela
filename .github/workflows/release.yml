@@ -111,8 +111,8 @@ jobs:
           env -u LD_LIBRARY_PATH ./stage/bin/tela --help 2>&1 | grep -qi "usage:"
           env -u LD_LIBRARY_PATH ./stage/bin/h3 --help 2>&1 | grep -qi "usage:"
           ldd ./stage/bin/tela
-          if ldd ./stage/bin/tela | grep -E "not found"; then
-            echo "ERROR: tela binary has unresolved shared libraries" >&2
+          if ldd ./stage/bin/tela | grep -E "not found|/usr/local/cuda"; then
+            echo "ERROR: tela binary leaks host CUDA libs or has unresolved shared libraries" >&2
             exit 1
           fi
           ldd ./stage/lib/libtela_w4a4.so

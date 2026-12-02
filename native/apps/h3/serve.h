@@ -67,7 +67,7 @@ struct OwnedOutput {
 
 inline std::uint64_t random_seed() {
   std::random_device rd;
-  return (std::uint64_t(rd()) << 32) ^ std::uint64_t(rd());
+  return std::uniform_int_distribution<std::uint32_t>(1u, 0xFFFFFFFFu)(rd);
 }
 
 inline bool is_audio_mode_word(std::string_view value) {
