@@ -447,18 +447,29 @@ inline void gemm_a8_reference_host(const std::uint8_t* qx, const std::uint8_t* s
       double acc = 0.0;
       for (int b32 = 0; b32 < blocks32; ++b32) {
         const double sx_f = double(decode_ue8m0(xs_row[b32]));
+        const float f0 = decode_ue4m3(ws_row[b32 * 2]);
+        const float f1 = decode_ue4m3(ws_row[b32 * 2 + 1]);
+        const float fmax = std::max(f0, f1);
+        if (!(fmax > 0.0f)) continue;
+        const std::uint8_t e_sh =
+            encode_ue8m0_ceil(std::max(fmax * (k_e2m1_max / k_ue4m3_max), bits_to_float(0x00400000u)));
+        const float inv_sh = decode_ue8m0(static_cast<std::uint8_t>(254u - e_sh));
+        const double sw_sh = double(decode_ue8m0(e_sh));
+        const float m_arr[2] = {f0 * inv_sh, f1 * inv_sh};
+        double dot = 0.0;
         for (int h = 0; h < 2; ++h) {
           const int b16 = b32 * 2 + h;
-          const double sw_f = double(decode_ue4m3(ws_row[b16]));
-          double dot = 0.0;
+          const float mh = m_arr[h];
           for (int j = 0; j < 8; ++j) {
             const std::uint8_t wb = w_row[b16 * 8 + j];
             const int col = b16 * 16 + 2 * j;
-            dot += double(decode_e4m3(x_row[col])) * double(decode_e2m1(unpack_e2m1_lo(wb)));
-            dot += double(decode_e4m3(x_row[col + 1])) * double(decode_e2m1(unpack_e2m1_hi(wb)));
+            const float w0 = decode_e4m3(encode_e4m3(decode_e2m1(unpack_e2m1_lo(wb)) * mh));
+            const float w1 = decode_e4m3(encode_e4m3(decode_e2m1(unpack_e2m1_hi(wb)) * mh));
+            dot += double(decode_e4m3(x_row[col])) * double(w0);
+            dot += double(decode_e4m3(x_row[col + 1])) * double(w1);
           }
-          acc += dot * sx_f * sw_f;
         }
+        acc += dot * sx_f * sw_sh;
       }
       y_out[std::size_t(mi) * n + ni] = acc * double(sw2);
     }
