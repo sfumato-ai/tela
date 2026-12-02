@@ -1,5 +1,7 @@
 // gpu::read on the real card against nvidia-smi.
 #include "check.h"
+#include "core/check.h"
+#include "core/os.h"
 #include "gpu/profile.h"
 
 #include <cstdio>
@@ -26,9 +28,13 @@ int main() {
     pclose(pipe);
 #endif
 
-    int major = 0, minor = 0;
+    int major = 0, minor = 0, integrated = 0;
     unsigned long long mib = 0;
-    check::require(std::sscanf(line.c_str(), "%d.%d, %llu", &major, &minor, &mib) == 3, "cannot parse nvidia-smi output: " + line);
+    CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0));
+    const int fields = std::sscanf(line.c_str(), "%d.%d, %llu", &major, &minor, &mib);
+    // An integrated GPU (GB10) shares system RAM: nvidia-smi reports memory.total as [N/A], so the host total stands in.
+    if (fields != 2 || !integrated) check::require(fields == 3, "cannot parse nvidia-smi output: " + line);
+    const unsigned long long total = fields == 2 ? os::host_mem_total_bytes() : mib << 20;
 
     const gpu::Profile profile = gpu::pick(facts, {});
     std::cerr << "read cc=" << facts.cc << " sms=" << facts.sms << " l2=" << facts.l2 << " smem_per_sm=" << facts.smem_per_sm
@@ -38,7 +44,7 @@ int main() {
     check::require(facts.cc == major * 10 + minor, "cc matches compute_cap");
     check::require(facts.has_fp8 == (facts.cc >= 89), "has_fp8 is cc >= 8.9");
     // The driver reserves a slice of the card, so CUDA sees a little less than nvidia-smi's total.
-    check::require(facts.vram <= mib << 20 && facts.vram > (mib << 20) / 100 * 95, "vram matches memory.total within the driver reserve");
+    check::require(facts.vram <= total && facts.vram > total / 100 * 95, "vram matches memory.total within the driver reserve");
     check::require(facts.sms > 0 && facts.l2 > 0 && facts.smem_per_sm > 0 && facts.smem > 0, "every size is filled");
   });
 }

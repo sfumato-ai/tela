@@ -40,6 +40,14 @@
       "cacheVariables": {
         "CMAKE_CUDA_ARCHITECTURES": "120"
       }
+    },
+    {
+      "name": "sm121",
+      "inherits": "dev",
+      "displayName": "DGX Spark GB10 only (sm_121, unified LPDDR5X)",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "121"
+      }
     }
   ],
   "buildPresets": [
@@ -58,6 +66,10 @@
     {
       "name": "sm120",
       "configurePreset": "sm120"
+    },
+    {
+      "name": "sm121",
+      "configurePreset": "sm121"
     }
   ],
   "testPresets": [

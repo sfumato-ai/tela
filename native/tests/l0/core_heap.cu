@@ -25,6 +25,14 @@ std::size_t free_bytes() {
   return free;
 }
 
+// An integrated GPU (GB10) parks into pinned pages of the same DRAM, so the card's free memory cannot show the release.
+bool is_integrated() {
+  int device = 0, integrated = 0;
+  CUDA_CHECK(cudaGetDevice(&device));
+  CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device));
+  return integrated != 0;
+}
+
 struct Buffer {
   std::uint32_t* pointer;
   std::size_t words;
@@ -87,20 +95,22 @@ void test_park_restore_reset(std::mt19937& random) {
       fill(stream, buffers.back());
     }
   };
+  const bool counts_pages = !is_integrated();
   const std::size_t free_before = free_bytes();
   add_buffers(40);
   CUDA_CHECK(cudaStreamSynchronize(stream));
   const std::size_t used = heap.used(), mapped = heap.mapped(), free_held = free_bytes();
-  require(free_before - free_held >= mapped, "the heap's pages are not taken from the card");
+  if (counts_pages) require(free_before - free_held >= mapped, "the heap's pages are not taken from the card");
 
   heap.park(stream);
   require(heap.is_parked() && heap.used() == used, "park changed used() or did not set is_parked()");
   const std::size_t free_parked = free_bytes();
-  require(free_parked - free_held >= mapped - 64 * MiB, "park did not free the pages: only " + std::to_string((free_parked - free_held) / MiB) + " MiB came back of " + std::to_string(mapped / MiB));
+  if (counts_pages)
+    require(free_parked - free_held >= mapped - 64 * MiB, "park did not free the pages: only " + std::to_string((free_parked - free_held) / MiB) + " MiB came back of " + std::to_string(mapped / MiB));
   dirty_free_pages();
   heap.restore(stream);
   require(!heap.is_parked() && heap.used() == used, "restore changed used() or left is_parked()");
-  require(free_held - free_bytes() <= 64 * MiB, "restore did not take the pages back");
+  if (counts_pages) require(free_held - free_bytes() <= 64 * MiB, "restore did not take the pages back");
   for (std::size_t i = 0; i < buffers.size(); ++i) require_pattern(buffers[i], "after restore, buffer " + std::to_string(i));
 
   // A heap that grew since its first park needs a bigger pinned buffer for the next one.
