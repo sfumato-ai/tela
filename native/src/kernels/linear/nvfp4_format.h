@@ -170,6 +170,37 @@ H3_NVFP4_HD std::uint8_t choose_sf_4over6(const float (&v)[16], float blk_max, f
   return (block_mse(sf4) < block_mse(sf6)) ? sf4 : sf6;
 }
 
+H3_NVFP4_HD std::uint8_t choose_sf_weighted(const float (&v)[16], const float (&a_sq)[16], float blk_max, float s2) {
+  constexpr float k_divs[4] = {6.0f, 5.0f, 4.0f, 3.25f};
+  std::uint8_t best_sf = encode_ue4m3(blk_max / (k_e2m1_max * s2));
+  float best_err = 3.4e38f;
+  std::uint8_t tried[4] = {0u, 0u, 0u, 0u};
+  int n_tried = 0;
+  H3_NVFP4_UNROLL
+  for (int c = 0; c < 4; ++c) {
+    const std::uint8_t sf = encode_ue4m3(blk_max / (k_divs[c] * s2));
+    bool seen = false;
+    for (int t = 0; t < n_tried; ++t) {
+      if (tried[t] == sf) seen = true;
+    }
+    if (seen) continue;
+    tried[n_tried++] = sf;
+    const float eff = decode_ue4m3(sf) * s2;
+    const float inv = eff > 0.0f ? (1.0f / eff) : 0.0f;
+    float err = 0.0f;
+    H3_NVFP4_UNROLL
+    for (int j = 0; j < k_block_elems; ++j) {
+      const float d = decode_e2m1(encode_e2m1(v[j] * inv)) * eff - v[j];
+      err += a_sq[j] * d * d;
+    }
+    if (err < best_err) {
+      best_err = err;
+      best_sf = sf;
+    }
+  }
+  return best_sf;
+}
+
 inline int scale_row_stride(int rows) { return (rows + 3) & ~3; }
 inline int scale_k64_count(int cols) { return (cols + k_mma_k - 1) / k_mma_k; }
 

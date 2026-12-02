@@ -345,7 +345,7 @@ void load_weights(h3_engine& e) {
   e.model.vram_budget = e.options.vram_budget;
   const std::vector<lora::File> fold_loras = loras_with(eff, lora::Apply::fold);
   model::W4A4LoadOptions w4a4_opts{
-      .w4a4_weights = e.options.w4a4_weights, .act_scales = {}, .fold_loras = fold_loras,
+      .w4a4_weights = e.options.w4a4_weights, .act_scales = e.options.act_scales, .fold_loras = fold_loras,
       .adapter_overlay = dwd_has_dit ? e.options.dwd_adapter : fs::path{}, .vram_budget = e.options.vram_budget, .on_calibrate = {},
   };
   if (dwd_has_dit) log("dwd_adapter", std::format("folding DiT adapter overlay + LoRA from {}", e.options.dwd_adapter.filename().string()));
@@ -952,7 +952,7 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   }
   const lora::Stack stack = lora::open(eff_loras, model::linears());
   model::W4A4LoadOptions w4a4_opts{
-      .w4a4_weights = opts.w4a4_weights, .act_scales = {}, .fold_loras = loras_with(eff_loras, lora::Apply::fold),
+      .w4a4_weights = opts.w4a4_weights, .act_scales = opts.act_scales, .fold_loras = loras_with(eff_loras, lora::Apply::fold),
       .adapter_overlay = dwd_has_dit ? opts.dwd_adapter : fs::path{}, .vram_budget = opts.vram_budget,
       .nvfp4_hadamard = opts.is_nvfp4_hadamard,
       .on_calibrate = make_calibrate_cb(fn, ctx, prop.major * 10 + prop.minor, parse::clean_gpu_name(prop.name),

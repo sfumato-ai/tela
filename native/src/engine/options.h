@@ -32,6 +32,7 @@ struct Options {
   std::filesystem::path audio_vae = "minimax_h3_audio_vae_fp32.safetensors";
   std::filesystem::path tokenizer;
   std::filesystem::path w4a4_weights;
+  std::filesystem::path act_scales;
   std::vector<lora::File> loras;
   int device = 0;
   bool is_cache = true;

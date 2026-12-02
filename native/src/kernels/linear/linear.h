@@ -178,17 +178,18 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
 }
 
 namespace nvfp4 {
-std::size_t weight_bytes(int rows, int cols);
-Weight place_weight(void* memory, int rows, int cols, int hadamard = 0);
+std::size_t weight_bytes(int rows, int cols, bool has_smooth = false);
+Weight place_weight(void* memory, int rows, int cols, int hadamard = 0, bool has_smooth = false);
 std::size_t coded_bytes(Input input, int rows, int cols);
 Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* memory, cudaStream_t stream,
-               int hadamard = 0);
+               int hadamard = 0, const __nv_bfloat16* smooth_scale = nullptr);
 Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols, void* memory,
-                    cudaStream_t stream, int hadamard = 0);
+                    cudaStream_t stream, int hadamard = 0, const __nv_bfloat16* smooth_scale = nullptr);
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 void quantize_weight(const float* w, const Weight& out, cudaStream_t stream, bool search_4over6 = true);
+void calibrate_weight(const float* w, const __nv_bfloat16* x_rms, const Weight& out, cudaStream_t stream);
 void dequantize_weight(const Weight& w, float* out, cudaStream_t stream);
 void pack_weight_scales(const std::uint8_t* linear_nk16, std::uint8_t* packed_k64n4, int rows, int cols,
                         cudaStream_t stream);

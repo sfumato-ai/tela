@@ -1,6 +1,7 @@
 #include "core/check.h"
 #include "core/log.h"
 #include "core/os.h"
+#include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "models/dit/weights_internal.h"
 
@@ -44,6 +45,7 @@ struct Nvfp4LayerViews {
   const TensorView* w = nullptr;
   const TensorView* ws = nullptr;
   const TensorView* ws2 = nullptr;
+  const TensorView* sm = nullptr;
 };
 
 Nvfp4LayerViews inspect_nvfp4_layer(const Safetensors& file, const std::filesystem::path& path,
@@ -68,7 +70,13 @@ Nvfp4LayerViews inspect_nvfp4_layer(const Safetensors& file, const std::filesyst
       ws.shape != std::vector<std::int64_t>{lin.rows, lin.cols / linear::nvfp4::k_block_elems} ||
       !valid_s2_shape || ws2.bytes != sizeof(float))
     throw std::runtime_error(path.string() + ": NVFP4 tensor shape mismatch on " + pfx);
-  return {&w, &ws, &ws2};
+  const TensorView* sm = nullptr;
+  if (file.has(pfx + ".smooth_scale")) {
+    sm = &file.at(pfx + ".smooth_scale");
+    if (sm->dtype != Dtype::bf16 || sm->shape != std::vector<std::int64_t>{lin.cols})
+      throw std::runtime_error(path.string() + ": unexpected NVFP4 smooth_scale dtype/shape on " + pfx);
+  }
+  return {&w, &ws, &ws2, sm};
 }
 
 struct StreamSpec {
@@ -204,20 +212,23 @@ int load_nvfp4_blocks(Model& model, Load& l, Heap& scratch, const std::filesyste
   const int resident = load_dit_blocks(
       model, l, scratch, effective_budget_bytes, round_up(max_ws_bytes, std::size_t(256)),
       [&](int i, int j) {
-        const lora::Linear& lin = linears[std::size_t(i) * 4 + j];
-        return linear::nvfp4::weight_bytes(lin.rows, lin.cols);
+        const std::size_t idx = std::size_t(i) * 4 + j;
+        const lora::Linear& lin = linears[idx];
+        return linear::nvfp4::weight_bytes(lin.rows, lin.cols, views[idx].sm != nullptr);
       },
       [&](int) { d_ws_raw = static_cast<std::uint8_t*>(scratch.alloc(max_ws_bytes, 256)); },
       [&](int, int, std::size_t idx) {
         const lora::Linear& lin = linears[idx];
         const Nvfp4LayerViews& v = views[idx];
+        const bool has_sm = v.sm != nullptr;
         linear::Weight out = linear::nvfp4::place_weight(
-            l.alloc(linear::nvfp4::weight_bytes(lin.rows, lin.cols)), lin.rows, lin.cols, hadamard);
+            l.alloc(linear::nvfp4::weight_bytes(lin.rows, lin.cols, has_sm)), lin.rows, lin.cols, hadamard, has_sm);
         upload(l, out.codes, v.w->data, v.w->bytes);
         upload(l, d_ws_raw, v.ws->data, v.ws->bytes);
         linear::nvfp4::pack_weight_scales(d_ws_raw, const_cast<std::uint8_t*>(out.block_scale), lin.rows, lin.cols,
                                           l.stream);
         upload(l, out.scale, v.ws2->data, v.ws2->bytes);
+        if (has_sm) upload(l, const_cast<bf16*>(out.smooth_scale), v.sm->data, v.sm->bytes);
         return out;
       },
       [](int) {});
@@ -226,9 +237,10 @@ int load_nvfp4_blocks(Model& model, Load& l, Heap& scratch, const std::filesyste
   gpu::sync_setup(l.stream);
   const double secs = std::chrono::duration<double>(Clock::now() - t_load_start).count();
   const double gb = double(std::filesystem::file_size(checkpoint)) / 1e9;
-  log("nvfp4", std::format("loaded ({:.2f} GB · {:.2f} s · hadamard={} · resident={}/{} · {})", gb, secs,
-                           hadamard == linear::nvfp4::k_block_elems ? "16" : "none", resident, block_count,
-                           checkpoint.filename().string()));
+  const bool smoothed = !views.empty() && views[0].sm != nullptr;
+  log("nvfp4", std::format("loaded ({:.2f} GB · {:.2f} s · hadamard={} · smooth={} · resident={}/{} · {})", gb, secs,
+                           hadamard == linear::nvfp4::k_block_elems ? "16" : "none", smoothed ? "on" : "off", resident,
+                           block_count, checkpoint.filename().string()));
   return resident;
 }
 
@@ -261,10 +273,14 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
   };
   detail::check_counts(l);
 
+  const std::filesystem::path act_scales_path = linear::int4::find_act_scales(opts.act_scales);
+  const Safetensors act_file(act_scales_path);
+
   const std::vector<lora::Linear> linears = model::linears();
   const std::size_t block_linear_count = std::size_t(block_count) * 4;
 
-  std::size_t max_value_bytes = 0, max_stage_bytes = 0, max_factor_bytes = 0, max_out_bytes = 0, max_ws_bytes = 0;
+  std::size_t max_value_bytes = 0, max_stage_bytes = 0, max_factor_bytes = 0, max_out_bytes = 0, max_ws_bytes = 0,
+              max_k = 0;
   for (std::size_t i = 0; i < linears.size(); ++i) {
     const lora::Linear& lin = linears[i];
     const Format stored = detail::check_linear(l, lin);
@@ -275,8 +291,9 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
       max_value_bytes = std::max(max_value_bytes, vbytes);
       max_stage_bytes = std::max(max_stage_bytes, sbytes);
       max_factor_bytes = std::max(max_factor_bytes, fbytes);
-      max_out_bytes = std::max(max_out_bytes, linear::nvfp4::weight_bytes(lin.rows, lin.cols));
+      max_out_bytes = std::max(max_out_bytes, linear::nvfp4::weight_bytes(lin.rows, lin.cols, true));
       max_ws_bytes = std::max(max_ws_bytes, std::size_t(lin.rows) * (lin.cols / linear::nvfp4::k_block_elems));
+      max_k = std::max(max_k, std::size_t(lin.cols));
     } else if (fbytes > 0 || stored != Format::bf16) {
       max_value_bytes = std::max(max_value_bytes, vbytes);
       max_stage_bytes = std::max(max_stage_bytes, sbytes);
@@ -289,7 +306,7 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
   std::vector<detail::ResolvedTensor> verbatim_resolved;
   verbatim_resolved.reserve(verbatim_rel.size());
   std::vector<StreamSpec> specs;
-  specs.reserve(verbatim_rel.size() + (linears.size() - block_linear_count) + block_linear_count * 3);
+  specs.reserve(verbatim_rel.size() + (linears.size() - block_linear_count) + block_linear_count * 4);
 
   for (const std::string& rel : verbatim_rel) {
     detail::ResolvedTensor res = detail::resolve_tensor(l, rel);
@@ -312,6 +329,7 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
     specs.push_back({base + ".weight_scale", "F8_E4M3", {lin.rows, lin.cols / linear::nvfp4::k_block_elems},
                      std::uint64_t(lin.rows) * (lin.cols / linear::nvfp4::k_block_elems)});
     specs.push_back({base + ".weight_scale_2", "F32", {1}, sizeof(float)});
+    specs.push_back({base + ".smooth_scale", "BF16", {lin.cols}, std::uint64_t(lin.cols) * sizeof(bf16)});
   }
 
   const int hadamard = opts.nvfp4_hadamard ? linear::nvfp4::k_block_elems : 0;
@@ -321,7 +339,9 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
       {"block_size", "16"},
       {"scale_dtype", "F8_E4M3"},
       {"hadamard", hadamard == linear::nvfp4::k_block_elems ? "16" : "none"},
-      {"weight_scale_search", "4over6"},
+      {"calibration", "smoothquant_awq_4over6"},
+      {"weight_scale_search", "awq_4over6"},
+      {"act_scales", act_scales_path.filename().string()},
   };
   if (const auto it = file.metadata().find("config"); it != file.metadata().end())
     meta.emplace_back("config", it->second);
@@ -338,6 +358,7 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
   if (max_factor_bytes > 0) l.factors = scratch.alloc(max_factor_bytes);
   void* d_out = scratch.alloc(max_out_bytes, 256);
   auto* d_ws_linear = static_cast<std::uint8_t*>(scratch.alloc(max_ws_bytes, 256));
+  auto* d_x_rms = static_cast<bf16*>(scratch.alloc(max_k * sizeof(bf16), 256));
   std::vector<std::byte> host_stage;
 
   detail::write_export_refiner_linears(l, stack, linears, block_linear_count, d_out, host_stage,
@@ -348,13 +369,19 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
     for (int j = 0; j < 4; ++j) {
       const lora::Linear& lin = linears[std::size_t(i) * 4 + j];
       detail::load_folded_fp32(l, lin);
-      const linear::Weight nv_w = linear::nvfp4::place_weight(d_out, lin.rows, lin.cols, hadamard);
-      linear::nvfp4::quantize_weight(l.values, nv_w, stream, true);
+      const std::string pfx = detail::strip_diffusion_prefix(lin.key);
+      const TensorView& act_v = act_file.at(pfx);
+      if (act_v.dtype != Dtype::bf16 || act_v.shape != std::vector<std::int64_t>{lin.cols})
+        throw std::runtime_error(act_scales_path.string() + ": unexpected shape/dtype for " + pfx);
+      detail::upload(l, d_x_rms, act_v.data, act_v.bytes);
+      const linear::Weight nv_w = linear::nvfp4::place_weight(d_out, lin.rows, lin.cols, hadamard, true);
+      linear::nvfp4::calibrate_weight(l.values, d_x_rms, nv_w, stream);
       const std::size_t ws_bytes = std::size_t(lin.rows) * (lin.cols / linear::nvfp4::k_block_elems);
       linear::nvfp4::unpack_weight_scales(nv_w.block_scale, d_ws_linear, lin.rows, lin.cols, stream);
       writer.write_dev(nv_w.codes, std::size_t(lin.rows) * (lin.cols / 2), host_stage, stream);
       writer.write_dev(d_ws_linear, ws_bytes, host_stage, stream);
       writer.write_dev(nv_w.scale, sizeof(float), host_stage, stream);
+      writer.write_dev(nv_w.smooth_scale, std::size_t(lin.cols) * sizeof(bf16), host_stage, stream);
     }
     const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     if (opts.on_calibrate) opts.on_calibrate(i + 1, block_count, elapsed_ms, label);
@@ -366,9 +393,9 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
   writer.finish();
   const double secs = std::chrono::duration<double>(Clock::now() - t0).count();
   const double gb = double(std::filesystem::file_size(out_path)) / 1e9;
-  log("nvfp4", std::format("exported self-contained ({:.2f} GB · block-16 UE4M3 · hadamard={} · 4/6 · folded_loras={} · {:.2f} s · {})",
-                           gb, hadamard == linear::nvfp4::k_block_elems ? "16" : "none", opts.fold_loras.size(), secs,
-                           out_path.string()));
+  log("nvfp4", std::format("exported self-contained ({:.2f} GB · smoothquant+awq+4/6 · hadamard={} · act_scales={} · folded_loras={} · {:.2f} s · {})",
+                           gb, hadamard == linear::nvfp4::k_block_elems ? "16" : "none",
+                           act_scales_path.filename().string(), opts.fold_loras.size(), secs, out_path.string()));
 }
 
 }

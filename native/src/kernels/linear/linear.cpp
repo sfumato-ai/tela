@@ -62,7 +62,8 @@ Coded quantize(Format format, Path path, Input input, const __nv_bfloat16* x, in
     case Kind::w4a8:
       if (!w) throw std::invalid_argument("w4a8 quantize requires Weight (for smooth_scale and lora_down)");
       return w4a8::quantize(input, x, rows, cols, *w, memory, stream);
-    case Kind::nvfp4: return nvfp4::quantize(input, x, rows, cols, memory, stream, w ? w->hadamard : 0);
+    case Kind::nvfp4:
+      return nvfp4::quantize(input, x, rows, cols, memory, stream, w ? w->hadamard : 0, w ? w->smooth_scale : nullptr);
   }
   unreachable();
 }
@@ -79,7 +80,9 @@ Coded quantize_norm(Format format, Path path, const Norm& norm, __nv_bfloat16* x
     case Kind::w4a8:
       if (!w || !smooth_out) throw std::invalid_argument("w4a8 quantize_norm requires Weight and smooth_out scratch buffer");
       return w4a8::quantize_norm(norm, x, begin, rows, cols, *w, memory, smooth_out, stream);
-    case Kind::nvfp4: return nvfp4::quantize_norm(norm, x, begin, rows, cols, memory, stream, w ? w->hadamard : 0);
+    case Kind::nvfp4:
+      return nvfp4::quantize_norm(norm, x, begin, rows, cols, memory, stream, w ? w->hadamard : 0,
+                                  w ? w->smooth_scale : nullptr);
   }
   unreachable();
 }
