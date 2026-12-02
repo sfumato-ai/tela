@@ -95,43 +95,6 @@ std::vector<linear::int4::LayerSpec> build_calib_specs(const std::vector<lora::L
   return specs;
 }
 
-std::vector<std::string> verbatim_non_block_rel_names() {
-  std::vector<std::string> names = {
-      "adaln_t_table",
-      "rope.inv_freq",
-      "video_patch_proj.weight",
-      "video_patch_proj.bias",
-      "audio_patch_proj.weight",
-      "audio_patch_proj.bias",
-      "final_layer.norm.weight",
-      "final_layer.adaln_proj.linear.weight",
-      "final_layer.adaln_proj.linear.bias",
-      "final_layer.video_out.weight",
-      "final_layer.video_out.bias",
-      "final_layer.audio_out.weight",
-      "final_layer.audio_out.bias",
-      "token_refiner.final_norm.weight",
-      "condition_proj.bias",
-  };
-  for (int i = 0; i < refiner_block_count; ++i) {
-    const std::string at = "token_refiner.blocks." + std::to_string(i) + ".";
-    names.push_back(at + "norm1.weight");
-    names.push_back(at + "norm2.weight");
-    names.push_back(at + "attn.q_norm.weight");
-    names.push_back(at + "attn.k_norm.weight");
-  }
-  for (int i = 0; i < block_count; ++i) {
-    const std::string at = "blocks." + std::to_string(i) + ".";
-    names.push_back(at + "norm1.weight");
-    names.push_back(at + "norm2.weight");
-    names.push_back(at + "attn.q_norm.weight");
-    names.push_back(at + "attn.k_norm.weight");
-    names.push_back(at + "adaln_proj.linear.weight");
-    names.push_back(at + "adaln_proj.linear.bias");
-  }
-  return names;
-}
-
 struct W4CacheTarget {
   std::filesystem::path cache_path, act_scales_path;
   std::string cache_key;
@@ -298,6 +261,43 @@ bool is_self_contained_w4a4(const Safetensors& file) {
 
 namespace detail {
 
+std::vector<std::string> verbatim_non_block_rel_names() {
+  std::vector<std::string> names = {
+      "adaln_t_table",
+      "rope.inv_freq",
+      "video_patch_proj.weight",
+      "video_patch_proj.bias",
+      "audio_patch_proj.weight",
+      "audio_patch_proj.bias",
+      "final_layer.norm.weight",
+      "final_layer.adaln_proj.linear.weight",
+      "final_layer.adaln_proj.linear.bias",
+      "final_layer.video_out.weight",
+      "final_layer.video_out.bias",
+      "final_layer.audio_out.weight",
+      "final_layer.audio_out.bias",
+      "token_refiner.final_norm.weight",
+      "condition_proj.bias",
+  };
+  for (int i = 0; i < refiner_block_count; ++i) {
+    const std::string at = "token_refiner.blocks." + std::to_string(i) + ".";
+    names.push_back(at + "norm1.weight");
+    names.push_back(at + "norm2.weight");
+    names.push_back(at + "attn.q_norm.weight");
+    names.push_back(at + "attn.k_norm.weight");
+  }
+  for (int i = 0; i < block_count; ++i) {
+    const std::string at = "blocks." + std::to_string(i) + ".";
+    names.push_back(at + "norm1.weight");
+    names.push_back(at + "norm2.weight");
+    names.push_back(at + "attn.q_norm.weight");
+    names.push_back(at + "attn.k_norm.weight");
+    names.push_back(at + "adaln_proj.linear.weight");
+    names.push_back(at + "adaln_proj.linear.bias");
+  }
+  return names;
+}
+
 int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem::path& checkpoint,
                      bool self_contained, const W4A4LoadOptions& w4a4, const std::vector<lora::Linear>& linears,
                      std::size_t effective_budget_bytes, std::size_t blk_value_bytes, std::size_t blk_stage_bytes,
@@ -411,7 +411,7 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
     }
   }
 
-  const std::vector<std::string> verbatim_rel = verbatim_non_block_rel_names();
+  const std::vector<std::string> verbatim_rel = detail::verbatim_non_block_rel_names();
   std::vector<detail::ResolvedTensor> verbatim_resolved;
   verbatim_resolved.reserve(verbatim_rel.size());
   std::vector<linear::int4::RawTensorSpec> prefix_specs;

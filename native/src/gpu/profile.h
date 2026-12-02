@@ -20,6 +20,7 @@ struct Facts {
   std::size_t smem = 0;
   std::size_t vram = 0;
   bool has_fp8 = false;
+  bool has_fp4 = false;
 };
 
 enum class Support : std::uint8_t {

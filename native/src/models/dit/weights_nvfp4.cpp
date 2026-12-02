@@ -1,0 +1,376 @@
+#include "core/check.h"
+#include "core/log.h"
+#include "core/os.h"
+#include "kernels/linear/nvfp4_format.h"
+#include "models/dit/weights_internal.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <format>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace h3::model {
+namespace {
+
+using bf16 = __nv_bfloat16;
+using Clock = std::chrono::steady_clock;
+using linear::Format;
+
+bool is_nvfp4_probe_layer(const Safetensors& file, std::string_view pfx) {
+  const std::string base = std::string(pfx) + "blocks.0.attn.qkv_proj";
+  if (!file.has(base + ".weight") || !file.has(base + ".weight_scale") || !file.has(base + ".weight_scale_2"))
+    return false;
+  const TensorView& w = file.at(base + ".weight");
+  const TensorView& ws = file.at(base + ".weight_scale");
+  const TensorView& ws2 = file.at(base + ".weight_scale_2");
+  return w.dtype == Dtype::u8 && ws.dtype == Dtype::f8_e4m3 && ws2.dtype == Dtype::f32;
+}
+
+std::optional<std::string_view> nvfp4_block_prefix(const Safetensors& file) {
+  if (is_nvfp4_probe_layer(file, detail::root)) return detail::root;
+  if (is_nvfp4_probe_layer(file, "")) return std::string_view("");
+  return std::nullopt;
+}
+
+struct Nvfp4LayerViews {
+  const TensorView* w = nullptr;
+  const TensorView* ws = nullptr;
+  const TensorView* ws2 = nullptr;
+};
+
+Nvfp4LayerViews inspect_nvfp4_layer(const Safetensors& file, const std::filesystem::path& path,
+                                    std::string_view prefix, const lora::Linear& lin) {
+  const std::string pfx = std::string(prefix) + detail::strip_diffusion_prefix(lin.key);
+  if (file.has(pfx + ".comfy_quant")) {
+    const TensorView& cq = file.at(pfx + ".comfy_quant");
+    const std::string_view text(reinterpret_cast<const char*>(cq.data), cq.bytes);
+    if (text.find("nvfp4") != std::string_view::npos) {
+      throw std::runtime_error(path.string() + ": unsupported ComfyUI NVFP4 checkpoint (" + pfx +
+                               ".comfy_quant uses CUTLASS 128x4 swizzled scales; export linear ModelOpt scales via "
+                               "`tela quantize --format nvfp4`)");
+    }
+  }
+  const TensorView& w = file.at(pfx + ".weight");
+  const TensorView& ws = file.at(pfx + ".weight_scale");
+  const TensorView& ws2 = file.at(pfx + ".weight_scale_2");
+  if (w.dtype != Dtype::u8 || ws.dtype != Dtype::f8_e4m3 || ws2.dtype != Dtype::f32)
+    throw std::runtime_error(path.string() + ": unexpected NVFP4 dtype on " + pfx);
+  const bool valid_s2_shape = ws2.shape.empty() || (ws2.shape.size() == 1 && ws2.shape[0] == 1);
+  if (w.shape != std::vector<std::int64_t>{lin.rows, lin.cols / 2} ||
+      ws.shape != std::vector<std::int64_t>{lin.rows, lin.cols / linear::nvfp4::k_block_elems} ||
+      !valid_s2_shape || ws2.bytes != sizeof(float))
+    throw std::runtime_error(path.string() + ": NVFP4 tensor shape mismatch on " + pfx);
+  return {&w, &ws, &ws2};
+}
+
+struct StreamSpec {
+  std::string name;
+  const char* dtype;
+  std::vector<std::int64_t> shape;
+  std::uint64_t bytes = 0;
+};
+
+class Nvfp4FileWriter {
+ public:
+  Nvfp4FileWriter(const std::filesystem::path& final_path, const std::vector<StreamSpec>& specs,
+                  const std::vector<std::pair<std::string, std::string>>& meta)
+      : final_path_(final_path) {
+    if (!final_path_.parent_path().empty()) std::filesystem::create_directories(final_path_.parent_path());
+    tmp_path_ = final_path_;
+    tmp_path_ += ".tmp." + std::to_string(os::process_id());
+
+    nlohmann::ordered_json header = nlohmann::ordered_json::object();
+    nlohmann::ordered_json m = nlohmann::ordered_json::object();
+    for (const auto& [k, v] : meta) m[k] = v;
+    header["__metadata__"] = std::move(m);
+
+    std::uint64_t off = 0;
+    for (const auto& s : specs) {
+      header[s.name] = {{"dtype", s.dtype}, {"shape", s.shape}, {"data_offsets", {off, off + s.bytes}}};
+      off += s.bytes;
+    }
+    expected_bytes_ = off;
+    std::string text = header.dump();
+    text.resize((text.size() + 7) / 8 * 8, ' ');
+
+    fp_ = std::fopen(tmp_path_.string().c_str(), "wb");
+    if (!fp_) throw std::runtime_error("nvfp4 export: cannot open " + tmp_path_.string());
+    io_buf_.resize(4ull << 20);
+    std::setvbuf(fp_, io_buf_.data(), _IOFBF, io_buf_.size());
+    const std::uint64_t hdr_len = text.size();
+    if (std::fwrite(&hdr_len, 8, 1, fp_) != 1 || std::fwrite(text.data(), 1, text.size(), fp_) != text.size()) {
+      std::fclose(fp_);
+      fp_ = nullptr;
+      std::error_code ec;
+      std::filesystem::remove(tmp_path_, ec);
+      throw std::runtime_error("nvfp4 export: failed writing header to " + tmp_path_.string());
+    }
+  }
+
+  ~Nvfp4FileWriter() {
+    if (fp_) std::fclose(fp_);
+    if (!finished_ && !tmp_path_.empty()) {
+      std::error_code ec;
+      std::filesystem::remove(tmp_path_, ec);
+    }
+  }
+  Nvfp4FileWriter(const Nvfp4FileWriter&) = delete;
+  Nvfp4FileWriter& operator=(const Nvfp4FileWriter&) = delete;
+
+  void write_host(const void* data, std::size_t bytes) {
+    if (bytes == 0) return;
+    if (std::fwrite(data, 1, bytes, fp_) != bytes)
+      throw std::runtime_error("nvfp4 export: write failed on " + tmp_path_.string());
+    bytes_written_ += bytes;
+  }
+
+  void write_dev(const void* dev_ptr, std::size_t bytes, std::vector<std::byte>& stage, cudaStream_t stream) {
+    if (bytes == 0) return;
+    if (stage.size() < bytes) stage.resize(bytes);
+    CUDA_CHECK(cudaMemcpyAsync(stage.data(), dev_ptr, bytes, cudaMemcpyDeviceToHost, stream));
+    gpu::sync_download(stream);
+    write_host(stage.data(), bytes);
+  }
+
+  void finish() {
+    if (finished_) return;
+    if (bytes_written_ != expected_bytes_)
+      throw std::runtime_error("nvfp4 export: byte count mismatch (wrote " + std::to_string(bytes_written_) +
+                               ", expected " + std::to_string(expected_bytes_) + ")");
+    if (std::fflush(fp_) != 0 || std::fclose(fp_) != 0) {
+      fp_ = nullptr;
+      throw std::runtime_error("nvfp4 export: failed closing " + tmp_path_.string());
+    }
+    fp_ = nullptr;
+    std::filesystem::rename(tmp_path_, final_path_);
+    finished_ = true;
+  }
+
+ private:
+  std::filesystem::path final_path_, tmp_path_;
+  std::FILE* fp_ = nullptr;
+  std::vector<char> io_buf_;
+  std::uint64_t expected_bytes_ = 0;
+  std::uint64_t bytes_written_ = 0;
+  bool finished_ = false;
+};
+
+}
+
+bool has_nvfp4_blocks(const Safetensors& file) { return nvfp4_block_prefix(file).has_value(); }
+
+bool is_self_contained_nvfp4(const Safetensors& file) {
+  const std::string r(detail::detect_root(file));
+  return has_nvfp4_blocks(file) && file.has(r + "adaln_t_table") &&
+         file.has(r + "token_refiner.final_norm.weight") && file.has(r + "condition_proj.weight");
+}
+
+namespace detail {
+
+int load_nvfp4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem::path& checkpoint,
+                      const std::vector<lora::Linear>& linears, std::size_t effective_budget_bytes,
+                      Clock::time_point t_load_start) {
+  const auto pfx_opt = nvfp4_block_prefix(l.file);
+  if (!pfx_opt)
+    throw std::runtime_error(checkpoint.string() + ": missing NVFP4 block tensors (blocks.0.attn.qkv_proj.weight_scale_2)");
+
+  const std::size_t block_linear_count = std::size_t(block_count) * 4;
+  std::vector<Nvfp4LayerViews> views;
+  views.reserve(block_linear_count);
+  for (std::size_t idx = 0; idx < block_linear_count; ++idx)
+    views.push_back(inspect_nvfp4_layer(l.file, checkpoint, *pfx_opt, linears[idx]));
+
+  const int resident = load_dit_blocks(
+      model, l, scratch, effective_budget_bytes, 0,
+      [&](int i, int j) {
+        const lora::Linear& lin = linears[std::size_t(i) * 4 + j];
+        return linear::nvfp4::weight_bytes(lin.rows, lin.cols);
+      },
+      [](int) {},
+      [&](int, int, std::size_t idx) {
+        const lora::Linear& lin = linears[idx];
+        const Nvfp4LayerViews& v = views[idx];
+        linear::Weight out =
+            linear::nvfp4::place_weight(l.alloc(linear::nvfp4::weight_bytes(lin.rows, lin.cols)), lin.rows, lin.cols);
+        upload(l, out.codes, v.w->data, v.w->bytes);
+        upload(l, const_cast<std::uint8_t*>(out.block_scale), v.ws->data, v.ws->bytes);
+        upload(l, out.scale, v.ws2->data, v.ws2->bytes);
+        return out;
+      },
+      [](int) {});
+
+  drain_uploader(l);
+  gpu::sync_setup(l.stream);
+  const double secs = std::chrono::duration<double>(Clock::now() - t_load_start).count();
+  const double gb = double(std::filesystem::file_size(checkpoint)) / 1e9;
+  log("nvfp4", std::format("loaded ({:.2f} GB · {:.2f} s · resident={}/{} · {})", gb, secs, resident, block_count,
+                           checkpoint.filename().string()));
+  return resident;
+}
+
+}
+
+void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const lora::Stack& stack,
+                                 const std::filesystem::path& out_path, cudaStream_t stream,
+                                 const W4A4LoadOptions& opts) {
+  const auto t0 = Clock::now();
+  const Safetensors file(checkpoint);
+  if (has_w4a4_blocks(file))
+    throw std::runtime_error(checkpoint.string() + ": cannot export NVFP4 from a W4A4 checkpoint; pass an INT8 or BF16 checkpoint");
+  if (is_self_contained_nvfp4(file))
+    throw std::runtime_error(checkpoint.string() + ": checkpoint is already a self-contained NVFP4 model");
+
+  std::optional<Safetensors> overlay_owner;
+  if (!opts.adapter_overlay.empty()) overlay_owner.emplace(opts.adapter_overlay);
+
+  Heap dummy_heap;
+  detail::Load l{
+      .path = checkpoint,
+      .file = file,
+      .stack = stack,
+      .heap = dummy_heap,
+      .stream = stream,
+      .root = detail::detect_root(file),
+      .overlay_path = overlay_owner ? &opts.adapter_overlay : nullptr,
+      .overlay = overlay_owner ? &*overlay_owner : nullptr,
+      .overlay_root = overlay_owner ? detail::detect_overlay_root(*overlay_owner) : std::string_view(""),
+  };
+  detail::check_counts(l);
+
+  const std::vector<lora::Linear> linears = model::linears();
+  const std::size_t block_linear_count = std::size_t(block_count) * 4;
+
+  std::size_t max_value_bytes = 0, max_stage_bytes = 0, max_factor_bytes = 0, max_out_bytes = 0;
+  bool needs_ref_gpu = false;
+  for (std::size_t i = 0; i < linears.size(); ++i) {
+    const lora::Linear& lin = linears[i];
+    const Format stored = detail::check_linear(l, lin);
+    const std::size_t vbytes = std::size_t(lin.rows) * lin.cols * sizeof(float);
+    const std::size_t sbytes = linear::weight_bytes(stored, lin.rows, lin.cols);
+    const std::size_t fbytes = lora::factor_bytes(stack, lora::Apply::fold, lin.key);
+    if (i < block_linear_count) {
+      max_value_bytes = std::max(max_value_bytes, vbytes);
+      max_stage_bytes = std::max(max_stage_bytes, sbytes);
+      max_factor_bytes = std::max(max_factor_bytes, fbytes);
+      max_out_bytes = std::max(max_out_bytes, linear::nvfp4::weight_bytes(lin.rows, lin.cols));
+    } else if (fbytes > 0 || stored != Format::bf16) {
+      needs_ref_gpu = true;
+      max_value_bytes = std::max(max_value_bytes, vbytes);
+      max_stage_bytes = std::max(max_stage_bytes, sbytes);
+      max_factor_bytes = std::max(max_factor_bytes, fbytes);
+      max_out_bytes = std::max(max_out_bytes, std::size_t(lin.rows) * lin.cols * sizeof(bf16));
+    }
+  }
+
+  const std::vector<std::string> verbatim_rel = detail::verbatim_non_block_rel_names();
+  std::vector<detail::ResolvedTensor> verbatim_resolved;
+  verbatim_resolved.reserve(verbatim_rel.size());
+  std::vector<StreamSpec> specs;
+  specs.reserve(verbatim_rel.size() + (linears.size() - block_linear_count) + block_linear_count * 3);
+
+  for (const std::string& rel : verbatim_rel) {
+    detail::ResolvedTensor res = detail::resolve_tensor(l, rel);
+    if (!res.file->has(res.name) &&
+        (rel.starts_with("audio_patch_proj.") || rel.starts_with("final_layer.audio_out.")))
+      continue;
+    const TensorView& v = res.file->at(res.name);
+    specs.push_back({std::string(detail::root) + rel, dtype_name(v.dtype), v.shape, v.bytes});
+    verbatim_resolved.push_back(std::move(res));
+  }
+  for (std::size_t i = block_linear_count; i < linears.size(); ++i) {
+    const lora::Linear& lin = linears[i];
+    specs.push_back({"model." + lin.key + ".weight", "BF16", {lin.rows, lin.cols},
+                     std::uint64_t(lin.rows) * lin.cols * sizeof(bf16)});
+  }
+  for (std::size_t i = 0; i < block_linear_count; ++i) {
+    const lora::Linear& lin = linears[i];
+    const std::string base = "model." + lin.key;
+    specs.push_back({base + ".weight", "U8", {lin.rows, lin.cols / 2}, std::uint64_t(lin.rows) * (lin.cols / 2)});
+    specs.push_back({base + ".weight_scale", "F8_E4M3", {lin.rows, lin.cols / linear::nvfp4::k_block_elems},
+                     std::uint64_t(lin.rows) * (lin.cols / linear::nvfp4::k_block_elems)});
+    specs.push_back({base + ".weight_scale_2", "F32", {1}, sizeof(float)});
+  }
+
+  std::vector<std::pair<std::string, std::string>> meta = {
+      {"format", "nvfp4"},
+      {"self_contained", "true"},
+      {"block_size", "16"},
+      {"scale_dtype", "F8_E4M3"},
+  };
+  if (const auto it = file.metadata().find("config"); it != file.metadata().end())
+    meta.emplace_back("config", it->second);
+
+  Nvfp4FileWriter writer(out_path, specs, meta);
+  for (const detail::ResolvedTensor& res : verbatim_resolved) {
+    const TensorView& v = res.file->at(res.name);
+    writer.write_host(v.data, v.bytes);
+  }
+
+  Heap scratch;
+  l.values = static_cast<float*>(scratch.alloc(max_value_bytes));
+  l.stage = scratch.alloc(max_stage_bytes);
+  if (max_factor_bytes > 0) l.factors = scratch.alloc(max_factor_bytes);
+  void* d_out = scratch.alloc(max_out_bytes, 256);
+  std::vector<std::byte> host_stage;
+
+  for (std::size_t i = block_linear_count; i < linears.size(); ++i) {
+    const lora::Linear& lin = linears[i];
+    const Format stored = detail::check_linear(l, lin);
+    const std::string rel = detail::strip_diffusion_prefix(lin.key);
+    const bool is_patched = lora::factor_bytes(stack, lora::Apply::fold, lin.key) > 0;
+    if (!is_patched && stored == Format::bf16) {
+      const detail::ResolvedTensor res = detail::resolve_tensor(l, rel + ".weight");
+      const TensorView& v = res.file->at(res.name);
+      if (v.dtype == Dtype::bf16) {
+        writer.write_host(v.data, v.bytes);
+      } else {
+        const std::size_t count = std::size_t(lin.rows) * lin.cols;
+        std::vector<bf16> conv(count);
+        read_into(*res.file, res.name, conv.data(), count);
+        writer.write_host(conv.data(), count * sizeof(bf16));
+      }
+    } else if (needs_ref_gpu) {
+      detail::load_folded_fp32(l, lin);
+      const linear::Weight dev_out = detail::wrap_weight(d_out, Format::bf16, lin.rows, lin.cols);
+      linear::quantize_weight(Format::bf16, l.values,
+                              is_patched ? std::optional<std::uint64_t>(lora::seed_of(lin.key)) : std::nullopt,
+                              dev_out, stream);
+      writer.write_dev(dev_out.codes, std::size_t(lin.rows) * lin.cols * sizeof(bf16), host_stage, stream);
+    }
+  }
+
+  const std::string label = out_path.filename().string();
+  for (int i = 0; i < block_count; ++i) {
+    for (int j = 0; j < 4; ++j) {
+      const lora::Linear& lin = linears[std::size_t(i) * 4 + j];
+      detail::load_folded_fp32(l, lin);
+      const linear::Weight nv_w = linear::nvfp4::place_weight(d_out, lin.rows, lin.cols);
+      linear::nvfp4::quantize_weight(l.values, nv_w, stream);
+      writer.write_dev(nv_w.codes, std::size_t(lin.rows) * (lin.cols / 2), host_stage, stream);
+      writer.write_dev(nv_w.block_scale, std::size_t(lin.rows) * (lin.cols / linear::nvfp4::k_block_elems), host_stage,
+                       stream);
+      writer.write_dev(nv_w.scale, sizeof(float), host_stage, stream);
+    }
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    if (opts.on_calibrate) opts.on_calibrate(i + 1, block_count, elapsed_ms, label);
+    else if ((i + 1) % 10 == 0)
+      log("nvfp4", std::format("exporting [{}/{}] ({:.1f} s)", i + 1, block_count, elapsed_ms / 1000.0));
+  }
+
+  gpu::sync_setup(stream);
+  writer.finish();
+  const double secs = std::chrono::duration<double>(Clock::now() - t0).count();
+  const double gb = double(std::filesystem::file_size(out_path)) / 1e9;
+  log("nvfp4", std::format("exported self-contained ({:.2f} GB · block-16 UE4M3 · {:.2f} s · {})", gb, secs,
+                           out_path.string()));
+}
+
+}

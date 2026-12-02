@@ -119,19 +119,6 @@ __device__ __forceinline__ std::uint32_t quantize_group_pack(const float (&v)[8]
   return packed;
 }
 
-__device__ __forceinline__ void pack_bf16_8(const float (&v)[8], uint4& raw) {
-  __nv_bfloat162* pairs = reinterpret_cast<__nv_bfloat162*>(&raw);
-#pragma unroll
-  for (int i = 0; i < 4; ++i) pairs[i] = __floats2bfloat162_rn(v[2 * i], v[2 * i + 1]);
-}
-
-__device__ __forceinline__ void load_floats8(const float* p, float (&v)[8]) {
-  const float4 a = reinterpret_cast<const float4*>(p)[0];
-  const float4 b = reinterpret_cast<const float4*>(p)[1];
-  v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
-  v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
-}
-
 __device__ __forceinline__ int find_mod(const norm::Range* ranges, int count, int row) {
   for (int i = 0; i < count; ++i) {
     if (row >= ranges[i].begin && row < ranges[i].end) return ranges[i].mod;

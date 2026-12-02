@@ -209,6 +209,8 @@ void blend_pdd_head(std::span<const float> raw, std::size_t stride, std::span<co
 
 bool has_w4a4_blocks(const Safetensors& file);
 bool is_self_contained_w4a4(const Safetensors& file);
+bool has_nvfp4_blocks(const Safetensors& file);
+bool is_self_contained_nvfp4(const Safetensors& file);
 
 void load(Model& model, const std::filesystem::path& checkpoint, const lora::Stack& stack, cudaStream_t stream,
           const W4A4LoadOptions& w4a4 = {});
@@ -216,6 +218,10 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
 void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const lora::Stack& stack,
                                 const std::filesystem::path& out_path, cudaStream_t stream,
                                 const W4A4LoadOptions& w4a4 = {});
+
+void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const lora::Stack& stack,
+                                 const std::filesystem::path& out_path, cudaStream_t stream,
+                                 const W4A4LoadOptions& opts = {});
 
 void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream);
 

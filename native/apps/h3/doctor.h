@@ -82,6 +82,7 @@ inline bool is_dir_writable(const std::filesystem::path& dir) {
 
 inline std::string checkpoint_tag(std::string_view filename) {
   const std::string low = parse::ascii_lower(filename);
+  if (low.find("nvfp4") != std::string::npos || low.find("fp4") != std::string::npos) return "NVFP4";
   if (low.find("w4a4") != std::string::npos) return "W4A4";
   if (low.find("w4a8") != std::string::npos) return "W4A8";
   if (low.find("int4") != std::string::npos) return "INT4";

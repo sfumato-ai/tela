@@ -486,7 +486,7 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   const linear::Format format = model.profile.precision.weights, bf16 = linear::Format::bf16;
   const linear::Input plain = linear::Input::plain, swiglu = linear::Input::swiglu;
   const int chunk = std::min(mlp_rows, rows), inner = heads * head_dim;
-  const int swiglu_chunk = (format == linear::Format::int8 || format == linear::Format::int4)
+  const int swiglu_chunk = linear::is_quantized(format)
       ? std::min(rows, model.profile.facts.l2 >= (32ull << 20) ? 6144 : 8192)
       : chunk;
   const gpu::Precision& precision = model.profile.precision;
@@ -577,7 +577,8 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
                      linear::coded_bytes(bf16, plain, text, inner)),
             attention_out, attention_out);
 
-  const bool gate_fast = model.profile.facts.l2 >= (32ull << 20) || format == linear::Format::int4;
+  const bool gate_fast =
+      model.profile.facts.l2 >= (32ull << 20) || format == linear::Format::int4 || format == linear::Format::nvfp4;
   const bool needs_full_y = !gate_fast || !linear::is_quantized(format);
   int h2_rows = linear::is_quantized(format) ? text : std::max(text, chunk);
   for (const Block& block : model.weights.blocks) {

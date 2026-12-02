@@ -264,7 +264,10 @@ void run_ffn_phase(Model& model, const BlockCtx& ctx, const float* table, int st
   const gpu::Precision& precision = model.profile.precision;
   Buffers& b = model.buffers;
   const Block& block = ctx.block;
-  const bool fuse_gate = (model.profile.facts.l2 >= (32ull << 20) || precision.weights == linear::Format::int4) && fused_quant;
+  const bool fuse_gate =
+      (model.profile.facts.l2 >= (32ull << 20) || precision.weights == linear::Format::int4 ||
+       precision.weights == linear::Format::nvfp4) &&
+      fused_quant;
   const char* gate_off = !fused_quant ? "bf16" : "small_l2";
   perf::state().attn_gate.hit(fuse_gate, gate_off, false);
   perf::Range nvtx_lin("linear");
@@ -321,6 +324,7 @@ Block rebase_block(const Block& src, std::uintptr_t old_base, std::uintptr_t new
   auto shift = [delta]<class T>(T* p) -> T* { return p ? reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(p) + delta) : nullptr; };
   auto shift_w = [&](linear::Weight w) {
     w.codes = shift(w.codes); w.scale = shift(w.scale); w.bias = shift(w.bias); w.w_scale = shift(w.w_scale);
+    w.block_scale = shift(w.block_scale);
     w.lora_up = shift(w.lora_up); w.lora_down = shift(w.lora_down); w.smooth_scale = shift(w.smooth_scale);
     return w;
   };

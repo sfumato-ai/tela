@@ -18,14 +18,17 @@ enum class Format : std::uint8_t {
   int8,
   bf16,
   int4,
+  nvfp4,
 };
 inline constexpr std::pair<std::string_view, Format> format_names[] = {
-    {"int8", Format::int8}, {"bf16", Format::bf16}, {"int4", Format::int4}};
+    {"int8", Format::int8}, {"bf16", Format::bf16}, {"int4", Format::int4}, {"nvfp4", Format::nvfp4}};
 
 enum class Path : std::uint8_t { base, w4a8 };
 inline constexpr std::pair<std::string_view, Path> path_names[] = {{"base", Path::base}, {"w4a8", Path::w4a8}};
 
-inline constexpr bool is_quantized(Format format) { return format == Format::int8 || format == Format::int4; }
+inline constexpr bool is_quantized(Format format) {
+  return format == Format::int8 || format == Format::int4 || format == Format::nvfp4;
+}
 
 struct Weight {
   void* codes = nullptr;
@@ -39,6 +42,7 @@ struct Weight {
   const __nv_bfloat16* smooth_scale = nullptr;
   int rank = 0;
   int group_size = 0;
+  const std::uint8_t* block_scale = nullptr;
 };
 
 enum class Input : std::uint8_t {
@@ -56,6 +60,7 @@ struct Coded {
   int scale_stride = 0;
   int rank = 0;
   int group_size = 0;
+  const std::uint8_t* block_scale = nullptr;
 };
 
 struct Residual {
@@ -168,6 +173,19 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& fc2, void* fc2_codes_mem,
                                void* scratch_f32, cudaStream_t stream);
+}
+
+namespace nvfp4 {
+std::size_t weight_bytes(int rows, int cols);
+Weight place_weight(void* memory, int rows, int cols);
+std::size_t coded_bytes(Input input, int rows, int cols);
+Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* memory, cudaStream_t stream);
+Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols, void* memory, cudaStream_t stream);
+void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
+void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);
+void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
+void quantize_weight(const float* w, const Weight& out, cudaStream_t stream);
+void dequantize_weight(const Weight& w, float* out, cudaStream_t stream);
 }
 
 }

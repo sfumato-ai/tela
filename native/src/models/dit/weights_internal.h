@@ -143,9 +143,15 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
   return resident;
 }
 
+std::vector<std::string> verbatim_non_block_rel_names();
+
 int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem::path& checkpoint,
                      bool self_contained, const W4A4LoadOptions& w4a4, const std::vector<lora::Linear>& linears,
                      std::size_t effective_budget_bytes, std::size_t blk_value_bytes, std::size_t blk_stage_bytes,
                      std::size_t blk_factor_bytes, std::chrono::steady_clock::time_point t_load_start);
+
+int load_nvfp4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem::path& checkpoint,
+                      const std::vector<lora::Linear>& linears, std::size_t effective_budget_bytes,
+                      std::chrono::steady_clock::time_point t_load_start);
 
 }

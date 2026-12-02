@@ -162,7 +162,8 @@ void apply_quant(Options& options, std::string_view value) {
     else if (type == "int8") { options.overrides.weights = linear::Format::int8; options.overrides.linear = linear::Path::base; }
     else if (type == "int4" || type == "w4a4") { options.overrides.weights = linear::Format::int4; options.overrides.linear = linear::Path::base; }
     else if (type == "w4a8") { options.overrides.weights = linear::Format::int4; options.overrides.linear = linear::Path::w4a8; }
-    else fail("quant", value, "dit must be one of bf16 int8 int4 w4a8");
+    else if (type == "nvfp4" || type == "fp4") { options.overrides.weights = linear::Format::nvfp4; options.overrides.linear = linear::Path::base; }
+    else fail("quant", value, "dit must be one of bf16 int8 int4 w4a8 nvfp4");
   } else if (part == "dense") {
     if (type == "f16") options.overrides.dense = attn::Path::mma_int8_f16;
     else if (type == "fp8") options.overrides.dense = attn::Path::mma_fp8;
@@ -278,6 +279,11 @@ bool apply_model_option(Options& options, std::string_view key, std::string_view
   else if (key == "dwd_adapter" || key == "dwd-adapter") {
     if (value == "off" || value == "none") options.dwd_adapter.clear();
     else set_path(options.dwd_adapter, key, value);
+  } else if (key == "format") {
+    const std::string low = ascii_lower(value);
+    if (low == "int4" || low == "w4a4") options.quantize_format = linear::Format::int4;
+    else if (low == "nvfp4" || low == "fp4") options.quantize_format = linear::Format::nvfp4;
+    else fail(key, value, "must be one of int4 nvfp4");
   } else return false;
   return true;
 }
@@ -494,11 +500,17 @@ gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {
   gpu::Overrides overrides = options.overrides;
   if (!overrides.weights) {
     std::error_code ec;
-    const bool is_int4_checkpoint =
-        !options.w4a4_weights.empty() ||
-        (!options.checkpoint.empty() && std::filesystem::is_regular_file(options.checkpoint, ec) && !ec &&
-         model::is_self_contained_w4a4(Safetensors(options.checkpoint)));
-    if (is_int4_checkpoint) overrides.weights = linear::Format::int4;
+    if (!options.w4a4_weights.empty()) {
+      overrides.weights = linear::Format::int4;
+    } else if (!options.checkpoint.empty() && std::filesystem::is_regular_file(options.checkpoint, ec) && !ec) {
+      const Safetensors st(options.checkpoint);
+      if (model::is_self_contained_nvfp4(st)) {
+        overrides.weights = linear::Format::nvfp4;
+        if (!overrides.linear) overrides.linear = linear::Path::base;
+      } else if (model::is_self_contained_w4a4(st)) {
+        overrides.weights = linear::Format::int4;
+      }
+    }
   }
   return gpu::pick(facts, overrides);
 }

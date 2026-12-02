@@ -187,6 +187,14 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
   const std::string rel = strip_diffusion_prefix(linear.key);
   const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
   const TensorView& codes = res.file->at(res.name);
+  if (stored == Format::nvfp4) {
+    upload(l, dst.codes, codes.data, codes.bytes);
+    const TensorView& bs = res.file->at(res.name + "_scale");
+    upload(l, const_cast<std::uint8_t*>(dst.block_scale), bs.data, bs.bytes);
+    const TensorView& s2 = res.file->at(res.name + "_scale_2");
+    upload(l, dst.scale, s2.data, s2.bytes);
+    return;
+  }
   if (stored == Format::bf16 && codes.dtype != Dtype::bf16) {
     const std::size_t count = std::size_t(linear.rows) * linear.cols;
     std::vector<__nv_bfloat16> converted(count);
@@ -371,6 +379,7 @@ const float* upload_adaln_bias(const Load& l, const std::string& name, std::int6
 }
 
 linear::Weight wrap_weight(void* memory, Format format, int rows, int cols) {
+  if (format == Format::nvfp4) return linear::nvfp4::place_weight(memory, rows, cols);
   const std::size_t scales = linear::weight_bytes(format, rows, 0);
   const std::size_t codes = linear::weight_bytes(format, rows, cols) - scales;
   auto* bytes = static_cast<std::byte*>(memory);
@@ -386,6 +395,23 @@ Format check_linear(const Load& l, const lora::Linear& linear) {
   if (dtype == Dtype::bf16 || dtype == Dtype::f16 || dtype == Dtype::f32) {
     expect_float(*res.file, *res.path, res.name, shape);
     return Format::bf16;
+  }
+  if (dtype == Dtype::u8 && res.file->has(stem + ".weight_scale_2")) {
+    if (res.file->has(stem + ".comfy_quant")) {
+      const TensorView& cq = res.file->at(stem + ".comfy_quant");
+      if (std::string_view(reinterpret_cast<const char*>(cq.data), cq.bytes).find("nvfp4") != std::string_view::npos) {
+        throw std::runtime_error(res.path->string() + ": unsupported ComfyUI NVFP4 checkpoint (" + stem +
+                                 ".comfy_quant uses CUTLASS 128x4 swizzled scales; export linear ModelOpt scales via "
+                                 "`tela quantize --format nvfp4`)");
+      }
+    }
+    expect(*res.file, *res.path, res.name, Dtype::u8, {linear.rows, linear.cols / 2});
+    expect(*res.file, *res.path, stem + ".weight_scale", Dtype::f8_e4m3, {linear.rows, linear.cols / 16});
+    const TensorView& s2 = res.file->at(stem + ".weight_scale_2");
+    const bool valid_s2 = s2.dtype == Dtype::f32 && s2.bytes == sizeof(float) &&
+                          (s2.shape.empty() || (s2.shape.size() == 1 && s2.shape[0] == 1));
+    if (!valid_s2) throw std::runtime_error(res.path->string() + ": invalid " + stem + ".weight_scale_2");
+    return Format::nvfp4;
   }
   expect(*res.file, *res.path, res.name, Dtype::i8, shape);
   expect(*res.file, *res.path, stem + ".weight_scale", Dtype::f32, {linear.rows, 1});
@@ -563,19 +589,31 @@ struct ResidencyPlan {
   bool blk_needs_fold_or_convert = false;
 };
 
-void validate_w4a4_checkpoint(const std::filesystem::path& checkpoint, const Safetensors& file, const Model& model,
-                              const lora::Stack& stack, const W4A4LoadOptions& w4a4, bool self_contained) {
-  if (has_w4a4_blocks(file) && !self_contained) {
+void validate_quantized_checkpoint(const std::filesystem::path& checkpoint, const Safetensors& file, const Model& model,
+                                   const lora::Stack& stack, const W4A4LoadOptions& w4a4, bool self_contained_w4a4,
+                                   bool self_contained_nvfp4) {
+  if (has_w4a4_blocks(file) && !self_contained_w4a4) {
     throw std::runtime_error(
         checkpoint.string() +
         ": this file is a W4A4 block sidecar (missing non-block tensors such as model.diffusion_model.adaln_t_table); "
         "pass it via --w4a4-weights alongside the base checkpoint, or use a self-contained W4A4 checkpoint");
   }
-  if (!self_contained) return;
-  if (model.profile.precision.weights != linear::Format::int4) {
+  if (has_nvfp4_blocks(file) && !self_contained_nvfp4) {
+    throw std::runtime_error(
+        checkpoint.string() +
+        ": this file is an NVFP4 block sidecar (missing non-block tensors such as model.diffusion_model.adaln_t_table); "
+        "export a self-contained NVFP4 checkpoint via `tela quantize --format nvfp4`");
+  }
+  if (!self_contained_w4a4 && !self_contained_nvfp4) return;
+  if (self_contained_w4a4 && model.profile.precision.weights != linear::Format::int4) {
     throw std::runtime_error(
         checkpoint.string() +
         ": checkpoint is a pre-quantized self-contained INT4 model; pass --quant dit=w4a8 or --quant dit=int4");
+  }
+  if (self_contained_nvfp4 && model.profile.precision.weights != linear::Format::nvfp4) {
+    throw std::runtime_error(
+        checkpoint.string() +
+        ": checkpoint is a pre-quantized self-contained NVFP4 model; pass --quant dit=nvfp4");
   }
   std::string fold_name;
   for (const lora::File& lf : stack.files)
@@ -584,18 +622,19 @@ void validate_w4a4_checkpoint(const std::filesystem::path& checkpoint, const Saf
       break;
     }
   if (fold_name.empty() && !w4a4.fold_loras.empty()) fold_name = w4a4.fold_loras[0].path.filename().string();
+  const char* kind_name = self_contained_nvfp4 ? "NVFP4" : "W4A4";
   if (!fold_name.empty()) {
     throw std::runtime_error(
         checkpoint.string() +
-        ": :fold LoRAs cannot be applied to a pre-quantized self-contained W4A4 checkpoint; "
+        ": :fold LoRAs cannot be applied to a pre-quantized self-contained " + kind_name + " checkpoint; "
         "use :branch instead (e.g. --lora " +
         fold_name + ":1.0:branch) or pass an unquantized INT8/BF16 base checkpoint for :fold");
   }
   if (!w4a4.adapter_overlay.empty()) {
     throw std::runtime_error(
         checkpoint.string() +
-        ": adapter overlays (e.g. pi-H3 DWD) cannot be applied to a pre-quantized self-contained W4A4 checkpoint; "
-        "pass the unquantized INT8/BF16 base checkpoint (e.g. minimax_h3_fl2va_pruned_int8_convrot.safetensors)");
+        ": adapter overlays (e.g. pi-H3 DWD) cannot be applied to a pre-quantized self-contained " + kind_name +
+        " checkpoint; pass the unquantized INT8/BF16 base checkpoint");
   }
 }
 
@@ -702,15 +741,19 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
 }
 
 void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::filesystem::path& checkpoint,
-                       bool self_contained, const W4A4LoadOptions& w4a4, const std::vector<lora::Linear>& linears,
-                       const ResidencyPlan& plan, std::chrono::steady_clock::time_point t_load_start) {
+                       bool self_contained_w4a4, bool self_contained_nvfp4, const W4A4LoadOptions& w4a4,
+                       const std::vector<lora::Linear>& linears, const ResidencyPlan& plan,
+                       std::chrono::steady_clock::time_point t_load_start) {
   using linear::Format;
   Weights& w = model.weights;
   int resident = block_count;
   if (model.profile.precision.weights == Format::int4) {
-    resident = detail::load_w4a4_blocks(model, l, scratch, checkpoint, self_contained, w4a4, linears,
+    resident = detail::load_w4a4_blocks(model, l, scratch, checkpoint, self_contained_w4a4, w4a4, linears,
                                         plan.effective_budget_bytes, plan.blk_value_bytes, plan.blk_stage_bytes,
                                         plan.blk_factor_bytes, t_load_start);
+  } else if (model.profile.precision.weights == Format::nvfp4 && self_contained_nvfp4) {
+    resident = detail::load_nvfp4_blocks(model, l, scratch, checkpoint, linears, plan.effective_budget_bytes,
+                                         t_load_start);
   } else {
     const Format target = model.profile.precision.weights;
     const std::size_t fold_scratch =
@@ -760,8 +803,9 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
 
   const auto t_load_start = std::chrono::steady_clock::now();
   const Safetensors file(checkpoint);
-  const bool self_contained = is_self_contained_w4a4(file);
-  validate_w4a4_checkpoint(checkpoint, file, model, stack, w4a4, self_contained);
+  const bool self_contained_w4a4 = is_self_contained_w4a4(file);
+  const bool self_contained_nvfp4 = is_self_contained_nvfp4(file);
+  validate_quantized_checkpoint(checkpoint, file, model, stack, w4a4, self_contained_w4a4, self_contained_nvfp4);
 
   std::optional<Safetensors> overlay_owner;
   if (!w4a4.adapter_overlay.empty()) overlay_owner.emplace(w4a4.adapter_overlay);
@@ -786,7 +830,8 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   Weights& w = model.weights = {};
 
   const std::vector<lora::Linear> linears = model::linears();
-  const ResidencyPlan plan = plan_dit_residency(model, l, linears, stack, w4a4, self_contained);
+  const ResidencyPlan plan =
+      plan_dit_residency(model, l, linears, stack, w4a4, self_contained_w4a4 || self_contained_nvfp4);
   load_non_block_weights(file, l, w);
 
   Heap scratch;
@@ -825,7 +870,8 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   model.heap.align_granularity();
   w.non_block_bytes = model.heap.used();
 
-  stream_dit_blocks(model, l, scratch, checkpoint, self_contained, w4a4, linears, plan, t_load_start);
+  stream_dit_blocks(model, l, scratch, checkpoint, self_contained_w4a4, self_contained_nvfp4, w4a4, linears, plan,
+                    t_load_start);
   if (overlay_owner && l.overlay_hits > 0) {
     log("adapter_overlay", std::format("applied {} weight overrides from {}", l.overlay_hits,
                                        w4a4.adapter_overlay.filename().string()));

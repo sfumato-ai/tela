@@ -49,9 +49,9 @@ std::string usage_text() {
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--key value ...]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
-      "       tela quantize --in <checkpoint> -o <out.safetensors> [--lora ...] [--models <dir>] [--device <n>]\n"
+      "       tela quantize --in <checkpoint> -o <out.safetensors> [--format int4|nvfp4] [--lora ...] [--models <dir>] [--device <n>]\n"
       "       tela --version\n"
-      "quant: repeatable --quant <part>=<type> (dit=bf16|int8|int4|w4a8 [default: int8, or w4a8 for INT4 checkpoints], dense=f16|fp8|int8, sparse=fp8|int8, vae-enc=int8|fp16 [default: int8], vae-dec=int8|int4 [default: int8], text=int8|int4 [default: int8], audio=fp32)\n"
+      "quant: repeatable --quant <part>=<type> (dit=bf16|int8|int4|w4a8|nvfp4 [default: int8, w4a8 for INT4 checkpoints, nvfp4 for NVFP4 checkpoints], dense=f16|fp8|int8, sparse=fp8|int8, vae-enc=int8|fp16 [default: int8], vae-dec=int8|int4 [default: int8], text=int8|int4 [default: int8], audio=fp32)\n"
       "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/)\n"
       "vram:  --vram-budget <auto|6gb|8gb|12gb|16gb|24gb|<MiB>mb|<GiB>gb> [--qkv-chunk <auto|off|N>] [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global] [--window-blend auto|average|pin]\n"
       "hud:   --preview <auto|on|off> (default auto: live monochrome Sfumato preview HUD on TTY stderr)\n"
@@ -189,6 +189,7 @@ QuantizeCli parse_quantize(const std::vector<std::string>& args) {
     auto [key, eq] = cur.next();
     if (key == "in" || key == "checkpoint") { q.input = cur.need(key, eq); q.options.push_back("checkpoint=" + q.input.string()); }
     else if (key == "output") q.output = cur.need(key, eq);
+    else if (key == "format") q.options.push_back("format=" + cur.need(key, eq));
     else push_engine_opt(q.options, key, cur.opt(eq));
   }
   if (q.input.empty()) usage("quantize: --in <checkpoint> is missing");

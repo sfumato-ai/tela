@@ -15,7 +15,7 @@
 
 namespace h3 {
 
-enum class Dtype : std::uint8_t { f32, f16, bf16, i8, u8, i32, i64, f64 };
+enum class Dtype : std::uint8_t { f32, f16, bf16, i8, u8, i32, i64, f64, f8_e4m3 };
 const char* dtype_name(Dtype dtype);
 
 struct TensorView {
@@ -63,6 +63,7 @@ std::vector<T> read_as(const Safetensors& file, std::string_view name) {
   return out;
 }
 
-void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors);
+void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors,
+                       std::span<const std::pair<std::string, std::string>> metadata = {});
 
 }

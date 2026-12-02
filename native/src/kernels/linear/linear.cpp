@@ -15,13 +15,14 @@ namespace {
 #endif
 }
 
-enum class Kind : std::uint8_t { bf16, int8, int4, w4a8 };
+enum class Kind : std::uint8_t { bf16, int8, int4, w4a8, nvfp4 };
 
 constexpr Kind kind_of(Format format, Path path) {
   switch (format) {
     case Format::bf16: return Kind::bf16;
     case Format::int8: return Kind::int8;
     case Format::int4: return path == Path::w4a8 ? Kind::w4a8 : Kind::int4;
+    case Format::nvfp4: return Kind::nvfp4;
   }
   unreachable();
 }
@@ -34,6 +35,7 @@ std::size_t weight_bytes(Format format, int rows, int cols) {
     case Format::int8: return round_up(codes, 256) + round_up(std::size_t(rows) * sizeof(float), 256);
     case Format::bf16: return codes * sizeof(__nv_bfloat16);
     case Format::int4: return int4::weight_bytes(rows, cols, int4::default_rank, int4::default_group_size);
+    case Format::nvfp4: return nvfp4::weight_bytes(rows, cols);
   }
   unreachable();
 }
@@ -44,6 +46,7 @@ std::size_t coded_bytes(Format format, Input input, int rows, int cols, Path pat
     case Kind::int8: return int8::coded_bytes(input, rows, cols);
     case Kind::int4: return int4::coded_bytes(input, rows, cols);
     case Kind::w4a8: return w4a8::coded_bytes(input, rows, cols);
+    case Kind::nvfp4: return nvfp4::coded_bytes(input, rows, cols);
   }
   unreachable();
 }
@@ -59,6 +62,7 @@ Coded quantize(Format format, Path path, Input input, const __nv_bfloat16* x, in
     case Kind::w4a8:
       if (!w) throw std::invalid_argument("w4a8 quantize requires Weight (for smooth_scale and lora_down)");
       return w4a8::quantize(input, x, rows, cols, *w, memory, stream);
+    case Kind::nvfp4: return nvfp4::quantize(input, x, rows, cols, memory, stream);
   }
   unreachable();
 }
@@ -75,6 +79,7 @@ Coded quantize_norm(Format format, Path path, const Norm& norm, __nv_bfloat16* x
     case Kind::w4a8:
       if (!w || !smooth_out) throw std::invalid_argument("w4a8 quantize_norm requires Weight and smooth_out scratch buffer");
       return w4a8::quantize_norm(norm, x, begin, rows, cols, *w, memory, smooth_out, stream);
+    case Kind::nvfp4: return nvfp4::quantize_norm(norm, x, begin, rows, cols, memory, stream);
   }
   unreachable();
 }
@@ -85,6 +90,7 @@ void multiply(Format format, Path path, const Coded& x, const Weight& w, __nv_bf
     case Kind::int8: return int8::multiply(x, w, y, stream);
     case Kind::int4: return int4::multiply(x, w, y, stream);
     case Kind::w4a8: return w4a8::multiply(x, w, y, stream);
+    case Kind::nvfp4: return nvfp4::multiply(x, w, y, stream);
   }
 }
 
@@ -94,6 +100,7 @@ void multiply_gate(Format format, Path path, const Coded& x, const Weight& w, co
     case Kind::int8: return int8::multiply_gate(x, w, gate, stream);
     case Kind::int4: return int4::multiply_gate(x, w, gate, stream);
     case Kind::w4a8: return w4a8::multiply_gate(x, w, gate, stream);
+    case Kind::nvfp4: return nvfp4::multiply_gate(x, w, gate, stream);
   }
 }
 
@@ -103,6 +110,7 @@ void multiply_swiglu(Format format, Path path, const Coded& x, const Weight& w, 
     case Kind::int8: return int8::multiply_swiglu(x, w, y, stream);
     case Kind::int4: return int4::multiply_swiglu(x, w, y, stream);
     case Kind::w4a8: return w4a8::multiply_swiglu(x, w, y, stream);
+    case Kind::nvfp4: return nvfp4::multiply_swiglu(x, w, y, stream);
   }
 }
 
@@ -112,6 +120,7 @@ void quantize_weight(Format format, const float* w, std::optional<std::uint64_t>
     case Format::bf16: return bf16::quantize_weight(w, out, stream);
     case Format::int4:
       throw std::invalid_argument("int4 weights require SVDQuant calibration (calibrate_int4) or pre-calibrated checkpoint");
+    case Format::nvfp4: return nvfp4::quantize_weight(w, out, stream);
   }
 }
 
@@ -120,6 +129,7 @@ void dequantize_weight(Format format, const Weight& w, float* out, cudaStream_t 
     case Format::int8: return int8::dequantize_weight(w, out, stream);
     case Format::bf16: return bf16::dequantize_weight(w, out, stream);
     case Format::int4: throw std::invalid_argument("int4 dequantize_weight is not supported");
+    case Format::nvfp4: return nvfp4::dequantize_weight(w, out, stream);
   }
 }
 

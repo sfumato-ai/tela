@@ -19,9 +19,11 @@ struct DtypeInfo {
   const char* name;
   std::size_t size;
 };
-constexpr std::array<DtypeInfo, 8> kDtypes{{{Dtype::f32, "F32", 4}, {Dtype::f16, "F16", 2}, {Dtype::bf16, "BF16", 2},
-                                            {Dtype::i8, "I8", 1},   {Dtype::u8, "U8", 1},   {Dtype::i32, "I32", 4},
-                                            {Dtype::i64, "I64", 8}, {Dtype::f64, "F64", 8}}};
+constexpr std::array<DtypeInfo, 9> kDtypes{{{Dtype::f32, "F32", 4},   {Dtype::f16, "F16", 2},
+                                            {Dtype::bf16, "BF16", 2}, {Dtype::i8, "I8", 1},
+                                            {Dtype::u8, "U8", 1},     {Dtype::i32, "I32", 4},
+                                            {Dtype::i64, "I64", 8},   {Dtype::f64, "F64", 8},
+                                            {Dtype::f8_e4m3, "F8_E4M3", 1}}};
 
 const DtypeInfo& info(Dtype dtype) {
   return *std::find_if(kDtypes.begin(), kDtypes.end(), [&](const DtypeInfo& d) { return d.dtype == dtype; });
@@ -133,7 +135,8 @@ void Safetensors::advise_dontneed(const std::byte* data, std::size_t bytes) cons
   mapped->advise_dontneed(static_cast<std::size_t>(data - base), bytes);
 }
 
-void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors) {
+void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors,
+                       std::span<const std::pair<std::string, std::string>> metadata) {
 
   std::vector<const std::pair<std::string, TensorView>*> order;
   for (const auto& tensor : tensors) order.push_back(&tensor);
@@ -141,6 +144,11 @@ void write_safetensors(const std::filesystem::path& file, std::span<const std::p
                    [](auto* a, auto* b) { return info(a->second.dtype).size > info(b->second.dtype).size; });
 
   nlohmann::ordered_json header = nlohmann::ordered_json::object();
+  if (!metadata.empty()) {
+    nlohmann::ordered_json meta = nlohmann::ordered_json::object();
+    for (const auto& [k, v] : metadata) meta[k] = v;
+    header["__metadata__"] = std::move(meta);
+  }
   std::size_t offset = 0;
   for (const auto* tensor : order) {
     const auto& [name, view] = *tensor;

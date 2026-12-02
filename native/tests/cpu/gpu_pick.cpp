@@ -15,7 +15,8 @@ namespace fs = std::filesystem;
 namespace {
 
 gpu::Facts facts(int cc, int sms, std::size_t l2_mib, std::size_t vram_gib) {
-  return {.cc = cc, .sms = sms, .l2 = l2_mib << 20, .smem_per_sm = 100 << 10, .smem = 99 << 10, .vram = vram_gib << 30, .has_fp8 = cc >= 89};
+  return {.cc = cc, .sms = sms, .l2 = l2_mib << 20, .smem_per_sm = 100 << 10, .smem = 99 << 10, .vram = vram_gib << 30,
+          .has_fp8 = cc >= 89, .has_fp4 = cc == 120 || cc == 121};
 }
 
 void write_tiny_st(const fs::path& path, const std::vector<std::string>& names) {
@@ -36,6 +37,7 @@ int main() {
     const gpu::Facts rtx3090 = facts(86, 82, 6, 24);
     const gpu::Facts rtx4090 = facts(89, 128, 72, 24);
     const gpu::Facts h100 = facts(90, 132, 50, 80);
+    const gpu::Facts b200 = facts(100, 148, 128, 192);
     const gpu::Facts rtx5090 = facts(120, 170, 96, 32);
     const gpu::Facts gb10 = facts(121, 48, 24, 128);
 
@@ -114,6 +116,30 @@ int main() {
                        gpu::supported(linear::Format::int4, linear::Path::w4a8, rtx5090) &&
                        gpu::supported(linear::Format::int4, linear::Path::w4a8, gb10),
                    "supported(Format, Path) rejects W4A4 on sm_90+ and allows W4A8 everywhere");
+    check::require(!gpu::supported(linear::Format::nvfp4, linear::Path::base, rtx3090) &&
+                       !gpu::supported(linear::Format::nvfp4, linear::Path::base, rtx4090) &&
+                       !gpu::supported(linear::Format::nvfp4, linear::Path::base, h100) &&
+                       !gpu::supported(linear::Format::nvfp4, linear::Path::base, b200) &&
+                       gpu::supported(linear::Format::nvfp4, linear::Path::base, rtx5090) &&
+                       gpu::supported(linear::Format::nvfp4, linear::Path::base, gb10) &&
+                       !gpu::supported(linear::Format::nvfp4, linear::Path::w4a8, rtx5090) &&
+                       !gpu::supported(linear::Format::nvfp4, linear::Path::w4a8, gb10),
+                   "supported(Format::nvfp4, Path) allows base strictly on sm_120/sm_121");
+
+    const gpu::Overrides explicit_nvfp4{.weights = linear::Format::nvfp4};
+    check::require(gpu::name(gpu::pick(rtx5090, explicit_nvfp4).precision) == "nvfp4.base.mma_fp8.mma_fp8",
+                   "explicit dit=nvfp4 selects nvfp4.base on sm_120");
+    check::require(gpu::name(gpu::pick(gb10, explicit_nvfp4).precision) == "nvfp4.base.mma_fp8.mma_fp8",
+                   "explicit dit=nvfp4 selects nvfp4.base on sm_121");
+    for (const gpu::Facts& non_sm120 : {rtx3090, rtx4090, h100, b200}) {
+      const std::string err = check::error_of([&] { gpu::pick(non_sm120, explicit_nvfp4); });
+      check::require(err.find("weights=nvfp4") != std::string::npos,
+                     "explicit dit=nvfp4 must fail cleanly outside sm_120/sm_121, got: " + err);
+    }
+    check::require(!check::error_of([&] {
+                      gpu::pick(rtx5090, {.weights = linear::Format::nvfp4, .linear = linear::Path::w4a8});
+                    }).empty(),
+                   "nvfp4 + w4a8 must be rejected");
 
     const engine::Options default_opts{};
     check::require(!default_opts.is_vae_decode_int4 && !engine::CodecPaths{}.is_vae_decode_int4,
@@ -142,21 +168,55 @@ int main() {
     try {
       const fs::path int8_ckpt = scratch / "base_int8.safetensors";
       const fs::path int4_ckpt = scratch / "self_int4.safetensors";
+      const fs::path nvfp4_ckpt = scratch / "self_nvfp4.safetensors";
       write_tiny_st(int8_ckpt, {"model.diffusion_model.adaln_t_table", "model.diffusion_model.token_refiner.final_norm.weight",
                                 "model.diffusion_model.condition_proj.weight"});
       write_tiny_st(int4_ckpt, {"model.diffusion_model.adaln_t_table", "model.diffusion_model.token_refiner.final_norm.weight",
                                 "model.diffusion_model.condition_proj.weight", "blocks.0.attn.qkv_proj.q_weight"});
+      {
+        const std::vector<float> dummy_f32 = {1.0f, 2.0f};
+        const std::vector<std::uint8_t> dummy_u8(8, 0x25u);
+        const std::vector<std::uint8_t> dummy_sf(2, 0x38u);
+        const float s2 = 0.01f;
+        const std::vector<std::pair<std::string, TensorView>> views = {
+            {"model.diffusion_model.adaln_t_table",
+             {Dtype::f32, {2}, reinterpret_cast<const std::byte*>(dummy_f32.data()), 8}},
+            {"model.diffusion_model.token_refiner.final_norm.weight",
+             {Dtype::f32, {2}, reinterpret_cast<const std::byte*>(dummy_f32.data()), 8}},
+            {"model.diffusion_model.condition_proj.weight",
+             {Dtype::f32, {2}, reinterpret_cast<const std::byte*>(dummy_f32.data()), 8}},
+            {"model.diffusion_model.blocks.0.attn.qkv_proj.weight",
+             {Dtype::u8, {1, 8}, reinterpret_cast<const std::byte*>(dummy_u8.data()), dummy_u8.size()}},
+            {"model.diffusion_model.blocks.0.attn.qkv_proj.weight_scale",
+             {Dtype::f8_e4m3, {1, 2}, reinterpret_cast<const std::byte*>(dummy_sf.data()), dummy_sf.size()}},
+            {"model.diffusion_model.blocks.0.attn.qkv_proj.weight_scale_2",
+             {Dtype::f32, {1}, reinterpret_cast<const std::byte*>(&s2), sizeof(s2)}},
+        };
+        write_safetensors(nvfp4_ckpt, views);
+      }
 
       engine::Options opts_int8{};
       opts_int8.checkpoint = int8_ckpt;
       engine::Options opts_int4{};
       opts_int4.checkpoint = int4_ckpt;
+      engine::Options opts_nvfp4{};
+      opts_nvfp4.checkpoint = nvfp4_ckpt;
 
       for (const Row& row : rows) {
         check::require(gpu::name(engine::pick_profile(row.facts, opts_int8).precision) == row.default_precision,
                        std::string(row.gpu) + " INT8 checkpoint stays int8.base");
         check::require(gpu::name(engine::pick_profile(row.facts, opts_int4).precision) == row.int4_precision,
                        std::string(row.gpu) + " self-contained INT4 checkpoint auto-selects int4.w4a8");
+      }
+
+      check::require(gpu::name(engine::pick_profile(rtx5090, opts_nvfp4).precision) == "nvfp4.base.mma_fp8.mma_fp8",
+                     "self-contained NVFP4 checkpoint auto-selects nvfp4.base on sm_120");
+      check::require(gpu::name(engine::pick_profile(gb10, opts_nvfp4).precision) == "nvfp4.base.mma_fp8.mma_fp8",
+                     "self-contained NVFP4 checkpoint auto-selects nvfp4.base on sm_121");
+      for (const gpu::Facts& non_sm120 : {rtx3090, rtx4090, h100, b200}) {
+        check::require(check::error_of([&] { engine::pick_profile(non_sm120, opts_nvfp4); }).find("weights=nvfp4") !=
+                           std::string::npos,
+                       "self-contained NVFP4 checkpoint rejected outside sm_120/sm_121");
       }
 
       engine::Options opts_int4_w4a4 = opts_int4;

@@ -41,6 +41,7 @@ Facts read(int device) {
   facts.smem = props.sharedMemPerBlockOptin;
   facts.vram = props.totalGlobalMem;
   facts.has_fp8 = facts.cc >= 89;
+  facts.has_fp4 = facts.cc == 120 || facts.cc == 121;
   return facts;
 }
 
@@ -54,8 +55,12 @@ Profile pick(const Facts& facts, const Overrides& overrides) {
   const linear::Path default_linear = p.weights == linear::Format::int4 ? linear::Path::w4a8 : linear::Path::base;
   p.linear = choose("linear", overrides.linear, default_linear, facts);
   if (!supported(p.weights, p.linear, facts)) {
-    throw std::runtime_error("dit=int4 (W4A4) is unsupported on compute capability " + cc_label(facts.cc) +
-                             " (s4x4 MMA removed on sm_90+); use --quant dit=w4a8 for INT4 checkpoints or --quant dit=int8");
+    if (p.weights == linear::Format::int4 && p.linear == linear::Path::base) {
+      throw std::runtime_error("dit=int4 (W4A4) is unsupported on compute capability " + cc_label(facts.cc) +
+                               " (s4x4 MMA removed on sm_90+); use --quant dit=w4a8 for INT4 checkpoints or --quant dit=int8");
+    }
+    throw std::runtime_error("dit=" + std::string(label(p.weights)) + " with linear=" + std::string(label(p.linear)) +
+                             " is unsupported on compute capability " + cc_label(facts.cc));
   }
   p.dense = choose("dense", overrides.dense, facts.has_fp8 ? attn::Path::mma_fp8 : attn::Path::mma_int8, facts);
   p.sparse = choose("sparse", overrides.sparse, facts.has_fp8 ? attn::Path::mma_fp8 : attn::Path::mma_int8, facts);
@@ -63,9 +68,12 @@ Profile pick(const Facts& facts, const Overrides& overrides) {
   return profile;
 }
 
-bool supported(linear::Format, const Facts&) { return true; }
+bool supported(linear::Format format, const Facts& facts) {
+  return format != linear::Format::nvfp4 || facts.cc == 120 || facts.cc == 121;
+}
 bool supported(linear::Path, const Facts&) { return true; }
 bool supported(linear::Format format, linear::Path path, const Facts& facts) {
+  if (format == linear::Format::nvfp4) return path == linear::Path::base && (facts.cc == 120 || facts.cc == 121);
   return !(format == linear::Format::int4 && path == linear::Path::base && facts.cc >= 90);
 }
 bool supported(attn::Path path, const Facts& facts) { return path != attn::Path::mma_fp8 || facts.has_fp8; }

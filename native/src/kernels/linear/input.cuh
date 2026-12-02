@@ -25,6 +25,19 @@ __device__ inline void unpack_bf16(uint4 raw, float (&v)[8]) {
   }
 }
 
+__device__ __forceinline__ void pack_bf16_8(const float (&v)[8], uint4& raw) {
+  auto* pairs = reinterpret_cast<__nv_bfloat162*>(&raw);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) pairs[i] = __floats2bfloat162_rn(v[2 * i], v[2 * i + 1]);
+}
+
+__device__ __forceinline__ void load_floats8(const float* p, float (&v)[8]) {
+  const float4 a = reinterpret_cast<const float4*>(p)[0];
+  const float4 b = reinterpret_cast<const float4*>(p)[1];
+  v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+  v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+}
+
 __device__ inline void read_input8(Input input, const __nv_bfloat16* x, int row, int col, int cols, float (&v)[8]) {
   if (input == Input::plain) return unpack_bf16(*reinterpret_cast<const uint4*>(x + std::size_t(row) * cols + col), v);
   const __nv_bfloat16* r = x + std::size_t(row) * 2 * cols;

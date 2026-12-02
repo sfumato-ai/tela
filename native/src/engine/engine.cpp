@@ -392,6 +392,7 @@ const char* quant_label(const gpu::Precision& p) {
     case linear::Format::int4: return p.linear == linear::Path::w4a8 ? "W4A8" : "W4A4";
     case linear::Format::int8: return "W8A8";
     case linear::Format::bf16: return "BF16";
+    case linear::Format::nvfp4: return "NVFP4";
   }
   return "W4A4";
 }
@@ -619,7 +620,8 @@ void pack_dit_request(h3_engine& e, RenderState& s, Codecs& codecs, const Condit
   if (s.wplan.auto_windowed) {
     const double need_gb = double(s.wplan.est_single_pass_bytes) / double(std::size_t(1) << 30);
     const double bud_gb = double(eff_budget_bytes) / double(std::size_t(1) << 30);
-    const bool is_int4 = e.model.profile.precision.weights == linear::Format::int4;
+    const bool is_int4 = e.model.profile.precision.weights == linear::Format::int4 ||
+                         e.model.profile.precision.weights == linear::Format::nvfp4;
     std::fprintf(stderr,
                  "tela: context windowing enabled (single-pass needs ~%.1f GiB > %.1f GiB VRAM budget; %zu windows of %df, blend=%s).%s%s\n",
                  need_gb, bud_gb, s.wplan.windows.size(), window_pixel_frames(s.wplan.window_t),
@@ -944,7 +946,10 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
       .on_calibrate = make_calibrate_cb(fn, ctx, prop.major * 10 + prop.minor, parse::clean_gpu_name(prop.name),
                                         opts.vram_budget, stream, fs::path(out_path).filename().string()),
   };
-  model::export_self_contained_w4a4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
+  if (opts.quantize_format == linear::Format::nvfp4)
+    model::export_self_contained_nvfp4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
+  else
+    model::export_self_contained_w4a4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
   CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 

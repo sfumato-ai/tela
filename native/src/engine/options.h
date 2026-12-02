@@ -50,6 +50,7 @@ struct Options {
   std::string sampler_name = "lcm";
   int steps = 0;
   std::filesystem::path dwd_adapter;
+  linear::Format quantize_format = linear::Format::int4;
   bool has_explicit_audio_mode = false;
   bool has_explicit_knots = false;
   bool has_explicit_sampler = false;
