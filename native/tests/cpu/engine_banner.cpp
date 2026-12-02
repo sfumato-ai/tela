@@ -39,8 +39,8 @@ Banner short_banner() {
 
 Banner long_banner() {
   Banner b = short_banner();
-  b.gpu = "NVIDIA GeForce RTX 5090 Laptop GPU";
-  b.profile = h3::gpu::pick({.cc = 120, .sms = 170, .has_fp8 = true},
+  b.gpu = "NVIDIA H100 80GB HBM3";
+  b.profile = h3::gpu::pick({.cc = 90, .sms = 132, .has_fp8 = true},
                             {.dense = h3::attn::Path::mma_int8_f16, .residency = h3::gpu::Residency::park});
   b.power_limit_w.reset();
   b.loras = {};
@@ -103,7 +103,7 @@ void check_alignment() {
     for (std::size_t i = 1; i < 6; ++i)
       require(rows[i].compare(text_column + 9, 2, "  ") == 0 && rows[i][text_column + 11] != ' ',
               "the labelled values start at the same column, row " + std::to_string(i));
-  require(b[1].ends_with("(sm_120, 137.4 GB) untested: built, expected to work | int8.base.mma_int8_f16.mma_fp8"),
+  require(b[1].ends_with("(sm_90, 137.4 GB) untested: built, expected to work | int8.base.mma_int8_f16.mma_fp8"),
           "untested GPU, no power limit");
   require(b[2].ends_with("Singularity v1.3 INT8 | 20.9 GB parked"), "parked weights");
   require(b[3].ends_with("LoRAs      none"), "no LoRAs");

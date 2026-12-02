@@ -44,13 +44,21 @@ huggingface-cli download Comfy-Org/MiniMax-H3 \
   vae/minimax_h3_audio_vae_fp32.safetensors \
   --local-dir "$TELA_MODELS"
 
-# 2. Calibrated 11.8 GB Sfumato INT4/W4A8 DiT checkpoints (0 s runtime calib, 1.37 s load)
+# 2. Calibrated 11.8 GB Sfumato INT4/W4A8 DiT checkpoints (universal sm_86/sm_89/sm_120/sm_121, 1.37 s load)
 huggingface-cli download sfumato-ai/MiniMax-H3-INT4 \
   dit/minimax-h3-ref2va-int4.safetensors \
   dit/minimax-h3-fl2va-int4.safetensors \
   dit/minimax-h3-image-int4.safetensors \
   --local-dir /tmp/h3-dl
 mv /tmp/h3-dl/dit/minimax-h3-*.safetensors "$TELA_MODELS/diffusion_models/"
+
+# 2a. Optional Blackwell-only (sm_120 RTX 5090 / RTX PRO 6000 & sm_121 DGX Spark) 12.53 GB NVFP4 checkpoints
+huggingface-cli download sfumato-ai/MiniMax-H3-NVFP4 \
+  dit/minimax-h3-ref2va-nvfp4.safetensors \
+  dit/minimax-h3-fl2va-nvfp4.safetensors \
+  dit/minimax-h3-image-nvfp4.safetensors \
+  --local-dir /tmp/h3-nvfp4
+mv /tmp/h3-nvfp4/dit/minimax-h3-*.safetensors "$TELA_MODELS/diffusion_models/"
 
 # 2b. Optional 21 GB FL2VA INT8 oracle & LightX2V 8-step LoRA (also used as base for pi-H3)
 huggingface-cli download Comfy-Org/MiniMax-H3 \
@@ -212,7 +220,9 @@ tela render \
 | **LoRA on INT4 · `:branch`** | `--lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch` | Runtime BF16 branch with no re-quantization |
 | **LoRA on INT8 · `:fold`** | `--lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0` | `0 ms` runtime cost; `--lora none` clears preset defaults |
 | **Ref-Only CodecOPSD LoRA** | `--lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref --ref-tokens codec` | Prunes reference tokens to `18.9 s` DiT on RTX 4090 |
+| **Blackwell NVFP4 (`sm_120`/`sm_121`)** | `--checkpoint minimax-h3-ref2va-nvfp4.safetensors` | 12.53 GB · auto-selects `dit=nvfp4` on Blackwell; faster than 21 GB INT8 at `−8 GiB` VRAM |
 | **Bake Custom Folded INT4** | `tela quantize --in base_int8.safetensors --lora pika.safetensors:1.0 -o my_int4.safetensors` | ~22 s on RTX 4090; `0 ms` LoRA cost and `1.02 s` load |
+| **Bake Custom Folded NVFP4** | `tela quantize --format nvfp4 --in base_int8.safetensors --lora pika.safetensors:1.0 -o my_nvfp4.safetensors` | ~12 s on RTX PRO 6000 (`sm_120`); `4/6` scale search default (`--hadamard 16` opt-in) |
 
 ---
 
@@ -248,7 +258,7 @@ curl -s -X POST http://127.0.0.1:8765/free
 - `tela render [flags]`: Run a single image or video render.
 - `tela serve [--listen host:port] [flags]`: Persistent HTTP/JSON server keeping weights and Qwen KV prefix cache warm.
 - `tela doctor [--json]`: Inspect GPU, `sm_arch`, 6 to 24 GB residency plan, model paths, cache, and `ffmpeg`.
-- `tela quantize --in <int8.safetensors> [--lora <spec>] -o <int4.safetensors>`: Bake a custom folded 11.77 GB INT4 checkpoint.
+- `tela quantize --in <int8.safetensors> [--format int4|nvfp4] [--hadamard none|16] [--lora <spec>] -o <out.safetensors>`: Bake a custom folded 11.77 GB INT4 or 12.53 GB Blackwell NVFP4 checkpoint.
 
 ---
 
@@ -273,7 +283,7 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--shift <V/A>` | `12/3` | Dual-clock video/audio flow shift; `12/3` for default and `pi-H3`, `6/3` for LightX2V 8-step FL2VA |
 | `--dwd-adapter <path>` | off | Full LakonLab `pi-H3` `.safetensors`; loads all 544 tensors and bypasses the 2.4B Video VAE |
 | `--image-vae <mode\|path>` | `auto` | 2D FP16 `MiniMaxH3ImageVAE` for `--frames 1` stills only; `auto` prefers `ostris_h3_image_vae_fp16` and falls back to `minimax_h3_image_vae_fp16`; `off` forces 3D Video VAE |
-| `--quant <part>=<type>` | `dit=int8` (`w4a8` for INT4 ckpts), `vae-dec=int8, vae-enc=int8, text=int8` | Repeatable: `dit=bf16\|int8\|int4\|w4a8`, `dense=f16\|fp8\|int8`, `sparse=fp8\|int8`, `vae-enc=int8\|fp16`, `vae-dec=int4\|int8`, `text=int8\|int4` (`int4` W4A4 requires `sm_86`/`sm_89`) |
+| `--quant <part>=<type>` | `dit=int8` (`w4a8` for INT4 ckpts, `nvfp4` for NVFP4 ckpts), `vae-dec=int8, vae-enc=int8, text=int8` | Repeatable: `dit=bf16\|int8\|w4a8\|nvfp4\|int4`, `dense=f16\|fp8\|int8`, `sparse=fp8\|int8`, `vae-enc=int8\|fp16`, `vae-dec=int8\|int4`, `text=int8\|int4` (`nvfp4` requires `sm_120`/`sm_121`; `int4` W4A4 requires `sm_86`/`sm_89`) |
 | `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; supports Diffusers `.lora_A/.lora_B` and Civitai Kohya `lora_unet_*.lora_down/.lora_up`; pass `--lora none` first to clear preset |
 | `--audio <mode\|path>` | `forced` with guide, else `generate` | `forced`, `generate`, `none`, or path to external audio file |
 | `--spark <on\|off>` | `on`, `min_rows = 12288` | Toggle Spark-H3 block-sparse attention; tune with `--spark-topk`, `--spark-warmup`, `--spark-min-rows` |

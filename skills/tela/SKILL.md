@@ -1,11 +1,11 @@
 ---
 name: tela
-description: Run bare-metal MiniMax-H3 video, audio, and 16.82 MP image generation with the sfumato-ai/tela C++20/CUDA engine (Ref2VA, Multi-Ref, I2V+Audio, FL2VA T2V+Speech, MiniMax-H3-Image, pi-H3 DWD, MultiDiffusion long video, 6-24 GB VRAM streaming, LoRAs, tela quantize, and persistent tela serve HTTP daemon). Use whenever checking tela readiness, fetching MiniMax-H3 weights, choosing INT8 vs W4A8 precision, composing CLI renders, or driving tela serve over HTTP.
+description: Run bare-metal MiniMax-H3 video, audio, and 16.82 MP image generation with the sfumato-ai/tela C++20/CUDA engine (Ref2VA, Multi-Ref, I2V+Audio, FL2VA T2V+Speech, MiniMax-H3-Image, pi-H3 DWD, MultiDiffusion long video, 6-24 GB VRAM streaming, LoRAs, tela quantize for INT4/W4A8 and Blackwell NVFP4, and persistent tela serve HTTP daemon). Use whenever checking tela readiness, fetching MiniMax-H3 weights, choosing INT8 vs W4A8 vs Blackwell NVFP4 precision, composing CLI renders, or driving tela serve over HTTP.
 ---
 
 # `tela` — Bare-Metal MiniMax-H3 Inference Skill
 
-Zero-Python C++20/CUDA engine ([`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)) for **MiniMax-H3** (`Ref2VA`, `FL2VA`, `MiniMax-H3-Image`, `pi-H3`) on NVIDIA GPUs (**6–24 GB VRAM**, `sm_86` / `sm_89` / `sm_120`, Linux & Windows).
+Zero-Python C++20/CUDA engine ([`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)) for **MiniMax-H3** (`Ref2VA`, `FL2VA`, `MiniMax-H3-Image`, `pi-H3`) on NVIDIA GPUs (**6–96 GB VRAM**, `sm_86` / `sm_89` / `sm_120` / `sm_121`, Linux & Windows).
 
 ## Quick Orientation & Defaults
 
@@ -30,11 +30,17 @@ huggingface-cli download Comfy-Org/MiniMax-H3 \
   vae/minimax_h3_video_vae_fp16.safetensors vae/minimax_h3_video_vae_int8_convrot.safetensors \
   vae/minimax_h3_audio_vae_fp32.safetensors --local-dir "$TELA_MODELS"
 
-# Calibrated 11.8 GB Sfumato INT4/W4A8 DiT checkpoints (~1.1 s load, 0 s calib)
+# Calibrated 11.8 GB Sfumato INT4/W4A8 DiT checkpoints (universal sm_86/sm_89/sm_120/sm_121, ~1.1 s load)
 huggingface-cli download sfumato-ai/MiniMax-H3-INT4 \
   dit/minimax-h3-ref2va-int4.safetensors dit/minimax-h3-fl2va-int4.safetensors \
   dit/minimax-h3-image-int4.safetensors --local-dir /tmp/h3-dl
 mv /tmp/h3-dl/dit/minimax-h3-*.safetensors "$TELA_MODELS/diffusion_models/"
+
+# Optional: Blackwell-only (sm_120 RTX 5090 / RTX PRO 6000 & sm_121 DGX Spark) 12.53 GB NVFP4 checkpoints
+huggingface-cli download sfumato-ai/MiniMax-H3-NVFP4 \
+  dit/minimax-h3-ref2va-nvfp4.safetensors dit/minimax-h3-fl2va-nvfp4.safetensors \
+  dit/minimax-h3-image-nvfp4.safetensors --local-dir /tmp/h3-nvfp4
+mv /tmp/h3-nvfp4/dit/minimax-h3-*.safetensors "$TELA_MODELS/diffusion_models/"
 
 # 2D Image VAE (required for H3-Image, auto-preferred for all stills)
 huggingface-cli download ostris/ostris_h3_image_vae ostris_h3_image_vae_fp16.safetensors --local-dir "$TELA_MODELS/vae"
@@ -53,7 +59,7 @@ Put `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$TELA_MODELS/loras/` for 6-ste
 
 ### Defaults & Rules (Verified Against `main`)
 
-- **Precision:** `dit=int8` for INT8 checkpoints, **`dit=w4a8` automatically** for self-contained INT4 checkpoints (`minimax-h3-*-int4.safetensors`); `vae-dec=int8`, `vae-enc=int8`, `text=int8`, `audio=fp32`; `dense`/`sparse`=`fp8` on `sm_89+` (`int8` on `sm_86`). Do not use or recommend `dit=int4` (W4A4): `dit=int4` and `vae-dec=int4` (`s4x4` MMA) are rejected on `sm_90+`.
+- **Precision & checkpoint auto-selection:** `dit=int8` for INT8 checkpoints, **`dit=w4a8` automatically** for self-contained INT4 checkpoints (`minimax-h3-*-int4.safetensors`), and **`dit=nvfp4` automatically** on Blackwell (`sm_120` RTX 5090 / RTX PRO 6000, `sm_121` DGX Spark) for NVFP4 checkpoints (`minimax-h3-*-nvfp4.safetensors`). On Blackwell you can also pass `--quant dit=nvfp4` with an INT8/BF16 checkpoint to fold `:fold` LoRAs and quantize to NVFP4 on the fly at load time. Loading an NVFP4 checkpoint or passing `dit=nvfp4` outside `sm_120`/`sm_121` fails fast with an actionable error. `vae-dec=int8`, `vae-enc=int8`, `text=int8`, `audio=fp32`; `dense`/`sparse`=`fp8` on `sm_89+` (`int8` on `sm_86`). Do not use or recommend `dit=int4` (W4A4): `dit=int4` and `vae-dec=int4` (`s4x4` MMA) are rejected on `sm_90+`.
 - **Spark (`--spark on`):** Enabled in `presets/default.txt` only when `--checkpoint` and `--preset` are omitted. Passing `--checkpoint` skips `presets/default.txt` and leaves attention **dense**; always pass `--spark on` for video and `>= 8 MP` stills.
 - **Stills VAE (`--image-vae auto`):** On `--frames 1` stills, prefers `ostris_h3_image_vae_fp16.safetensors` (cuts 16 px ViT seams at 0 ms extra decode cost), falling back to `minimax_h3_image_vae_fp16.safetensors`, then 3D Video VAE. Video always uses 3D Video VAE.
 - **Frame grid & size:** Valid `--frames` are `1` (stills) or `17k + 5` (`5`, `22`, `39`, `56`, `73`, `90`, `124`, `141`, `243`, `362`, `481`, `597`; values `> 1` round up). Explicit `WxH` must be positive multiples of 32.
@@ -249,20 +255,27 @@ curl -fsS -X POST http://127.0.0.1:8765/free   # reclaim VRAM without stopping (
 
 - **Never run 6-step `lcm` with `--lora none`:** 6-step `lcm` requires a distilled 6-step LoRA; undistilled runs need `--sampler euler` + 25-step knots.
 - **Clear defaults first:** Pass `--lora none` before custom `--lora` flags. Both Diffusers (`.lora_A/.lora_B`) and Civitai Kohya (`lora_unet_*.lora_down/.lora_up`) load natively.
-- **Modes (`file[:strength[:fold|branch|ref]]`):** `:fold` (default, 0 ms cost, INT8/BF16 only; rejected on INT4 checkpoints), `:branch` (runtime BF16 branch, required on INT4 checkpoints), `:ref` (CodecOPSD ref-token-only branch).
+- **Modes (`file[:strength[:fold|branch|ref]]`):** `:fold` (default, 0 ms cost, INT8/BF16 only; rejected on pre-quantized INT4/NVFP4 checkpoints), `:branch` (runtime BF16 branch, required on pre-quantized INT4/NVFP4 checkpoints), `:ref` (CodecOPSD ref-token-only branch).
 
-Bake a custom LoRA into an 11.77 GB self-contained INT4/W4A8 checkpoint (0 ms LoRA cost, ~1 s load):
+Bake a custom LoRA into a self-contained INT4/W4A8 (`11.77 GB`, universal) or Blackwell NVFP4 (`12.53 GB`, `sm_120`/`sm_121`, `~12 s` export) checkpoint with `0 ms` runtime LoRA cost:
 
 ```bash
+# Universal INT4/W4A8 export
 tela quantize \
   --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
   --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0 \
   -o /abs/custom-int4.safetensors
+
+# Blackwell sm_120/sm_121 NVFP4 export (4/6 scale search default; add --hadamard 16 for opt-in H_16)
+tela quantize --format nvfp4 \
+  --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0 \
+  -o /abs/custom-nvfp4.safetensors
 ```
 
 ## Compact Flag & Env Quick-Reference
 
-**Subcommands:** `tela render [flags]` (or `--request req.safetensors -o latent.safetensors`) | `tela serve [--listen host:port | --port N] [flags]` | `tela doctor [--json] [--device N] [--models dir]` | `tela quantize --in ckpt -o out.safetensors [--lora ...]` | `tela --version` | `tela --help`
+**Subcommands:** `tela render [flags]` (or `--request req.safetensors -o latent.safetensors`) | `tela serve [--listen host:port | --port N] [flags]` | `tela doctor [--json] [--device N] [--models dir]` | `tela quantize --in ckpt [--format int4|nvfp4] [--hadamard none|16] -o out.safetensors [--lora ...]` | `tela --version` | `tela --help`
 
 | Flag | Default | Verified Values & Notes |
 |---|---|---|
@@ -276,7 +289,7 @@ tela quantize \
 | `--seed <N>` | `0` | Deterministic RNG seed; `-1` (or CLI `random`) for random |
 | `--audio <mode\|path>` | `forced` (guide) / `generate` | `forced`, `generate`, `none`, or audio file (`none` on stills/H3-Image) |
 | `--sampler`, `--steps`, `--knots`, `--cfg`, `--shift` | `lcm`, schedule, Pika 6-step, `1.0`, `12/3` | Samplers: `lcm\|euler\|piflow`; `--cfg-scale` alias; `--shift V/A` (`6/3` FL2VA) |
-| `--quant <part>=<type>` | `dit=int8` (`w4a8` INT4 ckpt), `vae-dec=int8`, `vae-enc=int8`, `text=int8` | Repeatable: `dit=bf16\|int8\|w4a8\|int4`, `dense=f16\|fp8\|int8`, `sparse=fp8\|int8`, `vae-enc=int8\|fp16`, `vae-dec=int8\|int4`, `text=int8\|int4`, `audio=fp32` (`int4` W4A4 rejected on `sm_90+`) |
+| `--quant <part>=<type>` | `dit=int8` (`w4a8` INT4 ckpt, `nvfp4` NVFP4 ckpt), `vae-dec=int8`, `vae-enc=int8`, `text=int8` | Repeatable: `dit=bf16\|int8\|w4a8\|nvfp4\|int4`, `dense=f16\|fp8\|int8`, `sparse=fp8\|int8`, `vae-enc=int8\|fp16`, `vae-dec=int8\|int4`, `text=int8\|int4`, `audio=fp32` (`nvfp4` requires `sm_120`/`sm_121`; `int4` W4A4 rejected on `sm_90+`) |
 | `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; `--lora none` clears preset |
 | `--dwd-adapter <path\|off>` | off | LakonLab `pi-H3` 544-tensor adapter (bypasses Video VAE Decoder) |
 | `--image-vae <auto\|off\|path>` | `auto` | Stills-only 2D FP16 VAE (`auto`: Ostris -> Official -> 3D Video VAE) |
