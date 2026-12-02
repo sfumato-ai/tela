@@ -409,7 +409,7 @@ __global__ void __launch_bounds__(k_quant_threads)
   if (col >= cols) return;
   const float xr = fmaxf(__bfloat162float(x_rms[col]), 1e-5f);
   const float wr = fmaxf(w_rms[col], 1e-5f);
-  const float raw = (alpha <= 0.0f) ? 1.0f : fminf(fmaxf(powf(xr, alpha) / powf(wr, 1.0f - alpha), 1e-3f), 1e3f);
+  const float raw = (alpha <= 0.0f) ? 1.0f : fminf(fmaxf(powf(xr, alpha) / powf(wr, 1.0f - alpha), 0.25f), 4.0f);
   const __nv_bfloat16 b = __float2bfloat16_rn(raw);
   const float sm = __bfloat162float(b);
   if (sm_bf16) sm_bf16[col] = b;
@@ -1069,11 +1069,11 @@ void calibrate_weight(const float* w, const __nv_bfloat16* x_rms, const Weight& 
   weight_col_rms_kernel<<<col_blocks, k_quant_threads, 0, stream>>>(w, d_wrms, rows, cols);
   CUDA_CHECK(cudaGetLastError());
 
-  constexpr std::array<float, 5> k_alphas = {0.0f, 0.25f, 0.50f, 0.65f, 0.75f};
-  constexpr std::array<float, 3> k_clips = {1.0f, 0.85f, 0.70f};
+  constexpr std::array<float, 4> k_alphas = {0.0f, 0.15f, 0.30f, 0.45f};
+  constexpr std::array<float, 2> k_clips = {1.0f, 0.95f};
   constexpr int k_sim_rows = 64;
 
-  float best_alpha = 0.50f;
+  float best_alpha = 0.0f;
   float best_s2 = 1.0f;
   double best_total = 1e300;
 
