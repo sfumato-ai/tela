@@ -257,7 +257,7 @@ curl -fsS -X POST http://127.0.0.1:8765/free   # reclaim VRAM without stopping (
 - **Clear defaults first:** Pass `--lora none` before custom `--lora` flags. Both Diffusers (`.lora_A/.lora_B`) and Civitai Kohya (`lora_unet_*.lora_down/.lora_up`) load natively.
 - **Modes (`file[:strength[:fold|branch|ref]]`):** `:fold` (default, 0 ms cost, INT8/BF16 only; rejected on pre-quantized INT4/NVFP4 checkpoints), `:branch` (runtime BF16 branch, required on pre-quantized INT4/NVFP4 checkpoints), `:ref` (CodecOPSD ref-token-only branch).
 
-Bake a custom LoRA into a self-contained INT4/W4A8 (`11.77 GB`, universal) or Blackwell NVFP4 (`12.53 GB`, `sm_120`/`sm_121`, `~12 s` export) checkpoint with `0 ms` runtime LoRA cost:
+Bake a custom LoRA into a self-contained INT4/W4A8 (`11.77 GB`, universal) or Blackwell NVFP4 (`12.53 GB`, `sm_120`/`sm_121`) checkpoint with `0 ms` runtime LoRA cost. `tela quantize --format nvfp4` performs **SmoothQuant + AWQ joint W4A4 ($\alpha$/clip search) + diagonal-Hessian weighted 4/6** calibration using bundled `h3-act-scales.safetensors` (override via `--act-scales <path>`) and stores `.smooth_scale` alongside `.weight`, `.weight_scale`, and `.weight_scale_2`:
 
 ```bash
 # Universal INT4/W4A8 export
@@ -266,7 +266,7 @@ tela quantize \
   --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0 \
   -o /abs/custom-int4.safetensors
 
-# Blackwell sm_120/sm_121 NVFP4 export (4/6 scale search default; add --hadamard 16 for opt-in H_16)
+# Blackwell sm_120/sm_121 NVFP4 export (SmoothQuant + AWQ W4A4 + diag-Hessian 4/6; --act-scales <path> to override, --hadamard 16 opt-in)
 tela quantize --format nvfp4 \
   --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
   --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0 \
@@ -275,7 +275,7 @@ tela quantize --format nvfp4 \
 
 ## Compact Flag & Env Quick-Reference
 
-**Subcommands:** `tela render [flags]` (or `--request req.safetensors -o latent.safetensors`) | `tela serve [--listen host:port | --port N] [flags]` | `tela doctor [--json] [--device N] [--models dir]` | `tela quantize --in ckpt [--format int4|nvfp4] [--hadamard none|16] -o out.safetensors [--lora ...]` | `tela --version` | `tela --help`
+**Subcommands:** `tela render [flags]` (or `--request req.safetensors -o latent.safetensors`) | `tela serve [--listen host:port | --port N] [flags]` | `tela doctor [--json] [--device N] [--models dir]` | `tela quantize --in ckpt [--format int4|nvfp4] [--act-scales path] [--hadamard none|16] -o out.safetensors [--lora ...]` | `tela --version` | `tela --help`
 
 | Flag | Default | Verified Values & Notes |
 |---|---|---|
@@ -290,6 +290,7 @@ tela quantize --format nvfp4 \
 | `--audio <mode\|path>` | `forced` (guide) / `generate` | `forced`, `generate`, `none`, or audio file (`none` on stills/H3-Image) |
 | `--sampler`, `--steps`, `--knots`, `--cfg`, `--shift` | `lcm`, schedule, Pika 6-step, `1.0`, `12/3` | Samplers: `lcm\|euler\|piflow`; `--cfg-scale` alias; `--shift V/A` (`6/3` FL2VA) |
 | `--quant <part>=<type>` | `dit=int8` (`w4a8` INT4 ckpt, `nvfp4` NVFP4 ckpt), `vae-dec=int8`, `vae-enc=int8`, `text=int8` | Repeatable: `dit=bf16\|int8\|w4a8\|nvfp4\|int4`, `dense=f16\|fp8\|int8`, `sparse=fp8\|int8`, `vae-enc=int8\|fp16`, `vae-dec=int8\|int4`, `text=int8\|int4`, `audio=fp32` (`nvfp4` requires `sm_120`/`sm_121`; `int4` W4A4 rejected on `sm_90+`) |
+| `--act-scales <path>` | bundled `h3-act-scales.safetensors` | Per-channel activation RMS scales for `tela quantize` (INT4/NVFP4) and auto-calibration |
 | `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; `--lora none` clears preset |
 | `--dwd-adapter <path\|off>` | off | LakonLab `pi-H3` 544-tensor adapter (bypasses Video VAE Decoder) |
 | `--image-vae <auto\|off\|path>` | `auto` | Stills-only 2D FP16 VAE (`auto`: Ostris -> Official -> 3D Video VAE) |

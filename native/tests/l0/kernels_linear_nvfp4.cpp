@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -624,6 +625,136 @@ void test_zero_roundtrip_and_guards() {
   }
 }
 
+void test_calibrated_smooth_gemm() {
+  Random rng{12345};
+  const int m = 64, n = 256, k = 512;
+  const float eps = 1e-6f;
+
+  const std::size_t plain_bytes = linear::nvfp4::weight_bytes(n, k, false);
+  const std::size_t smooth_bytes = linear::nvfp4::weight_bytes(n, k, true);
+  require(smooth_bytes >= plain_bytes + std::size_t(k) * sizeof(__nv_bfloat16),
+          "weight_bytes(n, k, true) must reserve smooth_scale storage");
+
+  Buffer<std::uint8_t> w_cal_mem(smooth_bytes);
+  Buffer<std::uint8_t> w_rtn_mem(plain_bytes);
+  const linear::Weight w_cal = linear::nvfp4::place_weight(w_cal_mem.pointer, n, k, 0, true);
+  const linear::Weight w_rtn = linear::nvfp4::place_weight(w_rtn_mem.pointer, n, k, 0, false);
+  require(w_cal.smooth_scale != nullptr && (reinterpret_cast<std::uintptr_t>(w_cal.smooth_scale) & 15u) == 0,
+          "place_weight(..., true) must set 16-byte-aligned smooth_scale");
+  require(w_rtn.smooth_scale == nullptr, "place_weight(..., false) must leave smooth_scale null");
+
+  std::vector<float> w_f32(std::size_t(n) * k);
+  for (auto& v : w_f32) v = float(gaussian(rng) * 0.05);
+
+  std::vector<__nv_bfloat16> x_in(std::size_t(m) * k);
+  for (auto& v : x_in) v = __float2bfloat16_rn(float(gaussian(rng)));
+
+  std::vector<__nv_bfloat16> w_norm(k);
+  std::vector<float> shift_h(k), scale_h(k);
+  for (int c = 0; c < k; ++c) {
+    w_norm[c] = __float2bfloat16_rn((c % 32) == 0 ? 40.0f : 1.0f);
+    shift_h[c] = float(0.05 * gaussian(rng));
+    scale_h[c] = float(0.1 * gaussian(rng));
+  }
+
+  std::vector<__nv_bfloat16> x_norm(std::size_t(m) * k);
+  for (int r = 0; r < m; ++r) {
+    double sum_sq = 0.0;
+    for (int c = 0; c < k; ++c) {
+      const double v = double(__bfloat162float(x_in[std::size_t(r) * k + c]));
+      sum_sq += v * v;
+    }
+    const double inv_rms = 1.0 / std::sqrt(sum_sq / double(k) + double(eps));
+    for (int c = 0; c < k; ++c) {
+      const double xv = double(__bfloat162float(x_in[std::size_t(r) * k + c]));
+      const double wv = double(__bfloat162float(w_norm[c]));
+      x_norm[std::size_t(r) * k + c] =
+          __float2bfloat16_rn(float(xv * inv_rms * wv * (1.0 + double(scale_h[c])) + double(shift_h[c])));
+    }
+  }
+
+  std::vector<__nv_bfloat16> x_rms(k);
+  for (int c = 0; c < k; ++c) {
+    double sum_sq = 0.0;
+    for (int r = 0; r < m; ++r) {
+      const double v = double(__bfloat162float(x_norm[std::size_t(r) * k + c]));
+      sum_sq += v * v;
+    }
+    x_rms[c] = __float2bfloat16_rn(std::max(float(std::sqrt(sum_sq / double(m))), 1e-5f));
+  }
+
+  std::vector<double> y_fp64(std::size_t(m) * n, 0.0);
+  for (int mi = 0; mi < m; ++mi) {
+    for (int ni = 0; ni < n; ++ni) {
+      double acc = 0.0;
+      for (int c = 0; c < k; ++c)
+        acc += double(__bfloat162float(x_norm[std::size_t(mi) * k + c])) * double(w_f32[std::size_t(ni) * k + c]);
+      y_fp64[std::size_t(mi) * n + ni] = acc;
+    }
+  }
+
+  Buffer<float> w_f32_dev(w_f32);
+  Buffer<__nv_bfloat16> x_rms_dev(x_rms), x_norm_dev(x_norm), x_in_dev(x_in), w_norm_dev(w_norm);
+  Buffer<float> shift_dev(shift_h), scale_dev(scale_h);
+  const std::vector<norm::Range> ranges = {{0, m, 0}};
+  Buffer<norm::Range> ranges_dev(ranges);
+  Buffer<std::uint8_t> coded_mem(linear::nvfp4::coded_bytes(linear::Input::plain, m, k));
+  Buffer<__nv_bfloat16> y_cal_dev(std::size_t(m) * n), y_norm_dev(std::size_t(m) * n), y_rtn_dev(std::size_t(m) * n);
+
+  linear::nvfp4::calibrate_weight(w_f32_dev.pointer, x_rms_dev.pointer, w_cal, 0);
+  linear::nvfp4::quantize_weight(w_f32_dev.pointer, w_rtn, 0, false);
+
+  const linear::Coded c_cal = linear::nvfp4::quantize(linear::Input::plain, x_norm_dev.pointer, m, k,
+                                                      coded_mem.pointer, 0, 0, w_cal.smooth_scale);
+  linear::nvfp4::multiply(c_cal, w_cal, y_cal_dev.pointer, 0);
+
+  linear::Norm norm_cfg{};
+  norm_cfg.weight = w_norm_dev.pointer;
+  norm_cfg.eps = eps;
+  norm_cfg.shift = shift_dev.pointer;
+  norm_cfg.scale = scale_dev.pointer;
+  norm_cfg.stride = k;
+  norm_cfg.ranges = ranges_dev.pointer;
+  norm_cfg.count = int(ranges.size());
+  const linear::Coded c_norm = linear::nvfp4::quantize_norm(norm_cfg, x_in_dev.pointer, 0, m, k, coded_mem.pointer, 0,
+                                                            0, w_cal.smooth_scale);
+  linear::nvfp4::multiply(c_norm, w_cal, y_norm_dev.pointer, 0);
+
+  const linear::Coded c_rtn =
+      linear::nvfp4::quantize(linear::Input::plain, x_norm_dev.pointer, m, k, coded_mem.pointer, 0, 0, nullptr);
+  linear::nvfp4::multiply(c_rtn, w_rtn, y_rtn_dev.pointer, 0);
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  std::vector<__nv_bfloat16> sm_got(k);
+  CUDA_CHECK(cudaMemcpy(sm_got.data(), w_cal.smooth_scale, sm_got.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+  for (int c = 0; c < k; ++c) {
+    const float s = __bfloat162float(sm_got[c]);
+    require(std::isfinite(s) && s > 0.0f, "smooth_scale must be finite and positive at col " + std::to_string(c));
+  }
+
+  std::vector<__nv_bfloat16> y_cal(std::size_t(m) * n), y_norm(std::size_t(m) * n), y_rtn(std::size_t(m) * n);
+  CUDA_CHECK(cudaMemcpy(y_cal.data(), y_cal_dev.pointer, y_cal.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(y_norm.data(), y_norm_dev.pointer, y_norm.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(y_rtn.data(), y_rtn_dev.pointer, y_rtn.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+  const double rel_cal = rel_l2_bf16(y_cal, y_fp64);
+  const double rel_norm = rel_l2_bf16(y_norm, y_fp64);
+  const double rel_rtn = rel_l2_bf16(y_rtn, y_fp64);
+
+  std::vector<double> y_cal_f64(y_cal.size());
+  for (std::size_t i = 0; i < y_cal.size(); ++i) y_cal_f64[i] = double(__bfloat162float(y_cal[i]));
+  const double rel_norm_vs_plain = rel_l2_bf16(y_norm, y_cal_f64);
+
+  std::printf("  [nvfp4 cal 40x-out   ] m=%-4d n=%-4d k=%-4d rtn=%.4f cal=%.4f norm=%.4f norm_vs_plain=%.3e\n", m, n, k,
+              rel_rtn, rel_cal, rel_norm, rel_norm_vs_plain);
+  require(rel_cal < 0.08, "calibrated NVFP4 GEMM rel_l2 too high: " + std::to_string(rel_cal));
+  require(rel_norm < 0.08, "calibrated NVFP4 quantize_norm GEMM rel_l2 too high: " + std::to_string(rel_norm));
+  require(rel_norm_vs_plain < 1.0e-2,
+          "calibrated NVFP4 quantize_norm disagrees with plain quantize: " + std::to_string(rel_norm_vs_plain));
+  require(rel_cal < rel_rtn && rel_norm < rel_rtn,
+          "calibrated NVFP4 must strictly beat uncalibrated RTN on 40x outliers");
+}
+
 void run_bench() {
   struct Shape {
     const char* name;
@@ -698,6 +829,7 @@ int main(int argc, char** argv) {
     test_quantize_norm();
     test_quantize_swiglu();
     test_zero_roundtrip_and_guards();
+    test_calibrated_smooth_gemm();
     if (bench) run_bench();
   });
 }

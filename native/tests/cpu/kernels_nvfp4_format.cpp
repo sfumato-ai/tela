@@ -417,6 +417,65 @@ void test_gpu_gating_and_options() {
   require(!error_of([&] { engine::parse(q_badh); }).empty(), "invalid hadamard must throw");
 }
 
+void test_act_scales_option() {
+  const std::vector<std::string_view> q_dash = {"format=nvfp4", "act-scales=/tmp/my-scales.safetensors"};
+  const engine::Options o_dash = engine::parse(q_dash);
+  require(o_dash.act_scales == "/tmp/my-scales.safetensors", "act-scales must populate opts.act_scales");
+
+  const std::vector<std::string_view> q_under = {"format=nvfp4", "act_scales=/tmp/my-scales.safetensors"};
+  const engine::Options o_under = engine::parse(q_under);
+  require(o_under.act_scales == "/tmp/my-scales.safetensors", "act_scales must populate opts.act_scales");
+
+  const std::vector<std::string_view> q_empty = {"act-scales="};
+  require(!error_of([&] { engine::parse(q_empty); }).empty(), "empty act-scales must throw");
+}
+
+void test_choose_sf_weighted() {
+  auto weighted_mse = [](const float (&v)[16], const float (&a_sq)[16], std::uint8_t sf, float s2) {
+    const float eff = linear::nvfp4::decode_ue4m3(sf) * s2;
+    const float inv = eff > 0.0f ? (1.0f / eff) : 0.0f;
+    double err = 0.0;
+    for (int j = 0; j < 16; ++j) {
+      const double d = double(linear::nvfp4::decode_e2m1(linear::nvfp4::encode_e2m1(v[j] * inv)) * eff - v[j]);
+      err += double(a_sq[j]) * d * d;
+    }
+    return err;
+  };
+
+  float v_det[16] = {5.0f, 6.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+                     1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+  float a_det[16];
+  for (int j = 0; j < 16; ++j) a_det[j] = (j == 0) ? 25.0f : 1.0f;
+  const std::uint8_t sf_46_det = linear::nvfp4::choose_sf_4over6(v_det, 6.0f, 1.0f);
+  const std::uint8_t sf_w_det = linear::nvfp4::choose_sf_weighted(v_det, a_det, 6.0f, 1.0f);
+  const double err_46_det = weighted_mse(v_det, a_det, sf_46_det, 1.0f);
+  const double err_w_det = weighted_mse(v_det, a_det, sf_w_det, 1.0f);
+  require(sf_w_det != sf_46_det && err_w_det < err_46_det,
+          "choose_sf_weighted must strictly beat choose_sf_4over6 when 1 channel has 25x weight");
+
+  Rng rng{2026};
+  double sum_46 = 0.0, sum_w = 0.0;
+  for (int trial = 0; trial < 64; ++trial) {
+    float v[16], a_sq[16];
+    float blk_max = 0.0f;
+    const int hot = trial % 16;
+    for (int j = 0; j < 16; ++j) {
+      v[j] = float(rng.normal() * 2.0);
+      blk_max = std::max(blk_max, std::fabs(v[j]));
+      a_sq[j] = (j == hot) ? 25.0f : 1.0f;
+    }
+    const float s2 = std::max(blk_max / (6.0f * 16.0f), 1e-6f);
+    const std::uint8_t sf_46 = linear::nvfp4::choose_sf_4over6(v, blk_max, s2);
+    const std::uint8_t sf_w = linear::nvfp4::choose_sf_weighted(v, a_sq, blk_max, s2);
+    const double e_46 = weighted_mse(v, a_sq, sf_46, s2);
+    const double e_w = weighted_mse(v, a_sq, sf_w, s2);
+    require(e_w <= e_46 + 1e-6, "choose_sf_weighted must never lose to choose_sf_4over6 on weighted MSE");
+    sum_46 += e_46;
+    sum_w += e_w;
+  }
+  require(sum_w < sum_46, "choose_sf_weighted aggregate weighted MSE must strictly beat choose_sf_4over6");
+}
+
 void test_safetensors_nvfp4_detection() {
   const fs::path dir = fs::temp_directory_path() / "h3_test_nvfp4_ckpt";
   std::error_code ec;
@@ -532,6 +591,8 @@ int main() {
     test_ue4m3_roundtrip();
     test_quant_dequant_and_sf_layout();
     test_gpu_gating_and_options();
+    test_act_scales_option();
+    test_choose_sf_weighted();
     test_safetensors_nvfp4_detection();
     test_outlier_comparison();
   });
