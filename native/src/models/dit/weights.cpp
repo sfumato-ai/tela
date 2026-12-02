@@ -765,6 +765,7 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
     const Format target = model.profile.precision.weights;
     const std::size_t fold_scratch =
         plan.blk_needs_fold_or_convert ? (plan.blk_value_bytes + plan.blk_stage_bytes + plan.blk_factor_bytes) : 0;
+    const std::string load_label = "load:" + checkpoint.filename().string();
     resident = detail::load_dit_blocks(
         model, l, scratch, plan.effective_budget_bytes, fold_scratch,
         [&](int i, int j) {
@@ -779,7 +780,12 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
           }
         },
         [&](int, int, std::size_t idx) { return detail::load_linear(l, linears[idx], target); },
-        [](int) {});
+        [&](int i) {
+          if (w4a4.on_calibrate) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load_start).count();
+            w4a4.on_calibrate(i + 1, block_count, ms, load_label);
+          }
+        });
   }
 
   model.resident_blocks = resident;

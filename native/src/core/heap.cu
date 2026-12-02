@@ -70,8 +70,13 @@ const Driver& driver() {
   return api;
 }
 
-void check_driver(CUresult result, const char* what) {
+void check_driver(CUresult result, const char* what, int device = -1) {
   if (result == CUDA_SUCCESS) return;
+  if (result == CUDA_ERROR_OUT_OF_MEMORY) {
+    int dev = device;
+    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); dev = 0; }
+    throw std::runtime_error(oom_message(dev, std::string("Heap: ") + what));
+  }
   const char* name = "unknown error";
   driver().get_error_name(result, &name);
   throw std::runtime_error(std::string("Heap: ") + what + " failed: " + name);
@@ -89,7 +94,7 @@ CUmemGenericAllocationHandle map_pages(std::uintptr_t address, std::size_t size,
   const Driver& cu = driver();
   const CUmemAllocationProp prop = device_prop(device);
   CUmemGenericAllocationHandle handle = 0;
-  check_driver(cu.mem_create(&handle, size, &prop, 0), "physical allocation");
+  check_driver(cu.mem_create(&handle, size, &prop, 0), "physical allocation", device);
   CUresult result = cu.mem_map(CUdeviceptr(address), size, 0, handle, 0);
   if (result != CUDA_SUCCESS) { cu.mem_release(handle); check_driver(result, "map"); }
   CUmemAccessDesc access{};

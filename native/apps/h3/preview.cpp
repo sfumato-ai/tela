@@ -439,18 +439,22 @@ std::string clip_ansi(std::string_view text, int max_cols) {
 
 std::string format_calibrate_line(int block, int blocks, double elapsed_s, std::string_view label,
                                   bool is_colour, int width) {
+  const bool is_load = label.starts_with("load:");
+  if (is_load) label.remove_prefix(5);
+  const std::string_view verb = is_load ? std::string_view("loading  ") : std::string_view("calibrate");
   const int total = std::max(1, blocks), done = std::clamp(block, 0, total);
   const float frac = float(done) / float(total);
   const std::string eta = (done > 0 && done < total && elapsed_s > 0.05)
                               ? std::format(" / ~{:.0f} s", std::max(elapsed_s, elapsed_s / double(frac)))
                               : std::string{};
-  const std::string_view suffix = !label.empty() ? label : (done >= total ? std::string_view("cached") : std::string_view{});
+  const std::string_view suffix =
+      !label.empty() ? label : (!is_load && done >= total ? std::string_view("cached") : std::string_view{});
   if (!is_colour) {
-    return std::format(".:=# calibrate  {}/{} blocks | {:.1f} s{}{}{}", done, total, elapsed_s, eta,
+    return std::format(".:=# {}  {}/{} blocks | {:.1f} s{}{}{}", verb, done, total, elapsed_s, eta,
                        suffix.empty() ? "" : " | ", suffix);
   }
-  std::string out = std::format("{} {}calibrate{}  {}   {}{}/{}{} {}blocks{} {}\xc2\xb7{} {}{:.1f} s{}{}{}{}",
-                                pal::sfumato_mark, pal::bone100, pal::reset, sfumato_bar(frac, width),
+  std::string out = std::format("{} {}{}{}  {}   {}{}/{}{} {}blocks{} {}\xc2\xb7{} {}{:.1f} s{}{}{}{}",
+                                pal::sfumato_mark, pal::bone100, verb, pal::reset, sfumato_bar(frac, width),
                                 pal::bone100, done, total, pal::reset, pal::smoke500, pal::reset, pal::smoke600,
                                 pal::reset, pal::bone100, elapsed_s, pal::reset, pal::smoke500, eta, pal::reset);
   if (!suffix.empty()) out += std::format(" {}\xc2\xb7{} {}{}{}", pal::smoke600, pal::reset, pal::smoke300, suffix, pal::reset);
@@ -582,6 +586,11 @@ PreviewHud::PreviewHud(std::string output_name) {
       H3_CLOSE(devnull);
     }
   }
+  std::string boot = std::format("{} {}loading{}    {}starting\xe2\x80\xa6{}", pal::sfumato_mark, pal::bone100, pal::reset,
+                                 pal::smoke500, pal::reset);
+  if (term_cols_ > 0) boot = clip_ansi(boot, term_cols_);
+  write_tty("\r" + boot + "\x1b[K");
+  has_cal_line_ = true;
 }
 
 PreviewHud::~PreviewHud() {
@@ -650,7 +659,10 @@ void PreviewHud::write_tty(std::string_view data) {
 }
 
 void PreviewHud::restore_terminal() {
-  if (has_cal_line_ && !has_drawn_) { write_tty("\n"); has_cal_line_ = false; }
+  if (has_cal_line_ && !has_drawn_) {
+    if (snap_.blocks > 0 && snap_.block >= snap_.blocks) write_tty("\n"), has_cal_line_ = false;
+    else clear_cal_line();
+  }
   if (has_drawn_) write_tty("\x1b[?25h");
 
   if (saved_stderr_fd_ >= 0) { std::fflush(stderr); H3_DUP2(saved_stderr_fd_, k_stderr_fd); }

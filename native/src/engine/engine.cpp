@@ -350,10 +350,10 @@ void load_weights(h3_engine& e) {
       .nvfp4_hadamard = e.options.is_nvfp4_hadamard, .on_calibrate = {},
   };
   if (dwd_has_dit) log("dwd_adapter", std::format("folding DiT adapter overlay + LoRA from {}", e.options.dwd_adapter.filename().string()));
-  const auto dit_fmt = e.model.profile.precision.weights;
-  if (e.progress_fn && ((dit_fmt == linear::Format::int4 && e.options.w4a4_weights.empty()) || dit_fmt == linear::Format::nvfp4)) {
+  if (e.progress_fn) {
     w4a4_opts.on_calibrate = make_calibrate_cb(e.progress_fn, e.progress_ctx, e.model.profile.facts.cc, e.gpu_name,
                                                e.options.vram_budget, e.stream, {});
+    w4a4_opts.on_calibrate(0, model::block_count, 0.0, "load:" + e.options.checkpoint.filename().string());
   }
   model::load(e.model, e.options.checkpoint, e.stack, e.stream, w4a4_opts);
   apply_pdd_defaults(e.options, e.model.weights.pdd_steps, e.model.weights.pdd_sigmas, e.model.weights.has_audio);
@@ -796,7 +796,8 @@ h3_engine* open(const char* const* pairs, int count, h3_progress_fn progress_fn,
   auto e = std::make_unique<h3_engine>();
   e->options = parse_options(pairs, count, {});
   e->progress_fn = progress_fn, e->progress_ctx = progress_ctx;
-  CUDA_CHECK(cudaSetDevice(e->options.device));
+  require_free_vram(e->options.device);
+  check_device_select(cudaSetDevice(e->options.device), e->options.device, "cudaSetDevice", __FILE__, __LINE__);
   e->gpu_name = short_gpu_name(e->options.device);
   e->model.profile = pick_profile(gpu::read(e->options.device), e->options);
   CUDA_CHECK(cudaStreamCreate(&e->stream));
@@ -809,7 +810,8 @@ h3_engine* open(const char* const* pairs, int count, h3_progress_fn progress_fn,
 
 void set(h3_engine& e, const char* const* pairs, int count) {
   const Options next = parse_options(pairs, count, e.options);
-  CUDA_CHECK(cudaSetDevice(next.device));
+  if (next.device != e.options.device) require_free_vram(next.device);
+  check_device_select(cudaSetDevice(next.device), next.device, "cudaSetDevice", __FILE__, __LINE__);
   const gpu::Profile profile = pick_profile(gpu::read(next.device), next);
 
   const std::vector<lora::File> next_eff = effective_loras(next, has_dit_adapter_tensors(next.dwd_adapter));
@@ -938,7 +940,8 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   check_file(opts.checkpoint, "checkpoint");
   for (const lora::File& lf : opts.loras) check_file(lf.path, "LoRA");
   if (!opts.dwd_adapter.empty()) check_file(opts.dwd_adapter, "DWD adapter");
-  CUDA_CHECK(cudaSetDevice(opts.device));
+  require_free_vram(opts.device);
+  check_device_select(cudaSetDevice(opts.device), opts.device, "cudaSetDevice", __FILE__, __LINE__);
   cudaDeviceProp prop{};
   CUDA_CHECK(cudaGetDeviceProperties(&prop, opts.device));
   cudaStream_t stream = nullptr;

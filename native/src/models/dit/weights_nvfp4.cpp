@@ -260,7 +260,12 @@ int load_nvfp4_from_file(Model& model, detail::Load& l, const Safetensors& src_f
         if (has_sm) detail::upload(l, const_cast<bf16*>(out.smooth_scale), v.sm->data, v.sm->bytes);
         return out;
       },
-      [](int) {});
+      [&](int i) {
+        if (opts.on_calibrate) {
+          const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t_load_start).count();
+          opts.on_calibrate(i + 1, block_count, ms, "load:" + src_path.filename().string());
+        }
+      });
 
   detail::drain_uploader(l);
   gpu::sync_setup(l.stream);

@@ -458,6 +458,11 @@ int main() {
                   cal_ascii == ".:=# calibrate  10/50 blocks | 2.0 s / ~10 s | deadbeef",
               "cal plain ASCII fallback: " + cal_ascii);
 
+      const std::string load_plain = strip_ansi(cli::format_calibrate_line(28, 50, 3.1, "load:model.safetensors", true, 24));
+      require(load_plain.starts_with("\xe2\x96\x91\xe2\x96\x92\xe2\x96\x93\xe2\x96\x88 loading    ") &&
+                  load_plain.find("28/50 blocks \xc2\xb7 3.1 s / ~6 s \xc2\xb7 model.safetensors") != std::string::npos,
+              "load bar: " + load_plain);
+
       cli::HudSnapshot cs;
       cs.phase = cli::HudPhase::calibrate;
       cs.block = 25;

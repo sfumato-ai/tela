@@ -2,15 +2,34 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace h3 {
 
-inline void check(cudaError_t error, const char* expr, const char* file, int line) {
-  if (error != cudaSuccess)
-    throw std::runtime_error(std::string(file) + ":" + std::to_string(line) + ": " + expr + ": " + cudaGetErrorString(error));
-}
+struct GpuProcess {
+  std::uint64_t pid = 0;
+  std::uint64_t used_mib = 0;
+  std::string name;
+};
+
+struct GpuVramSnapshot {
+  int device = 0;
+  std::string name;
+  std::uint64_t used_mib = 0;
+  std::uint64_t free_mib = 0;
+  std::uint64_t total_mib = 0;
+  std::vector<GpuProcess> processes;
+};
+
+std::string format_oom(const GpuVramSnapshot& snap, std::string_view detail = {}, std::uint64_t self_pid = 0);
+std::string oom_message(int device, std::string_view detail = {});
+void require_free_vram(int device, std::uint64_t min_free_mib = 4096);
+void check(cudaError_t error, const char* expr, const char* file, int line);
+void check_device_select(cudaError_t error, int device, const char* expr, const char* file, int line);
 
 }
 

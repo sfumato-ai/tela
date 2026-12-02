@@ -204,7 +204,12 @@ int load_cached_w4a4_blocks(Model& model, detail::Load& l, Heap& scratch, const 
         linear::int4::prepare_weight(d_wscale_tmp, d_dn_tmp, d_sm_tmp, out, l.stream);
         return out;
       },
-      [](int) {});
+      [&](int i) {
+        if (w4a4.on_calibrate) {
+          const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t_load_start).count();
+          w4a4.on_calibrate(i + 1, block_count, ms, "load:" + target.load_path.filename().string());
+        }
+      });
   detail::drain_uploader(l);
   gpu::sync_setup(l.stream);
   const double secs = std::chrono::duration<double>(Clock::now() - (target.load_from_self ? t_load_start : t_w4)).count();
