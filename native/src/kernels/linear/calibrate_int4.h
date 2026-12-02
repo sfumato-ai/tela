@@ -19,6 +19,20 @@ namespace h3::linear::int4 {
 
 using CalibrateProgress = std::function<void(int done, int total, double elapsed_ms, std::string_view key)>;
 
+struct CalibrateOptions {
+  int rank = default_rank;
+  int boundary_rank = default_rank;
+  int boundary_blocks = 4;
+  int group_size = default_group_size;
+  float gamma = 1.0f;
+  int iters = 3;
+  float damping = 0.01f;
+  float clip_w = 0.0f;
+  bool diag_gptq = true;
+  float alpha = 0.5f;
+  std::filesystem::path hessians_dir = {};
+};
+
 struct CacheLoraEntry {
   std::string name;
   float strength = 0.f;
@@ -33,11 +47,13 @@ struct CacheKeyInputs {
   std::filesystem::path adapter_overlay;
 };
 
+CalibrateOptions default_calibrate_options();
 int calibration_group_size();
 int calibration_rank_for_block(int block_idx, int total_blocks);
 float calibration_clip_w();
 
-std::string compute_cache_key(const CacheKeyInputs& in, std::string_view tag_override = {});
+std::string compute_cache_key(const CacheKeyInputs& in, std::string_view tag_override = {},
+                              const CalibrateOptions* opts_override = nullptr);
 
 std::filesystem::path default_cache_path(std::string_view key, std::string_view subdir = "w4a4");
 
@@ -45,7 +61,7 @@ std::filesystem::path find_act_scales(const std::filesystem::path& preferred);
 
 class Calibrator {
  public:
-  Calibrator(int max_n, int max_k, int rank = default_rank);
+  Calibrator(int max_n, int max_k, int rank = default_rank, CalibrateOptions opts = default_calibrate_options());
   ~Calibrator() = default;
   Calibrator(const Calibrator&) = delete;
   Calibrator& operator=(const Calibrator&) = delete;
@@ -60,20 +76,34 @@ class Calibrator {
   RawDeviceOut calibrate_layer(float* w_fp32, const __nv_bfloat16* x_rms_bf16, int n, int k, int layer_idx,
                                const Weight& heap_out, cudaStream_t stream);
 
+  const CalibrateOptions& options() const { return opts_; }
+  const std::vector<double>& last_iter_errors() const { return last_iter_errors_; }
+  double last_best_error() const { return last_best_error_; }
+
  private:
   struct SvdScratch;
   void orthonormalize(const float* m_in, int rows, float* q_out, SvdScratch& s, cudaStream_t stream);
   void run_randomized_svd(float* w_fp32, __nv_bfloat16* up_dev, int layer_idx, int niter, std::uint64_t seed_salt,
                           SvdScratch& s, cudaStream_t stream);
+  double compute_weighted_mse(const float* res_fp32, const float* hweight, int n, int k, cudaStream_t stream);
 
   Arena scratch_;
-  int max_n_ = 0, max_k_ = 0, rank_ = 64, q_ = 80;
+  CalibrateOptions opts_{};
+  int max_n_ = 0, max_k_ = 0, rank_ = default_rank, q_ = 64;
   float *d_r_ = nullptr, *d_y_ = nullptr, *d_q_ = nullptr, *d_z_ = nullptr, *d_b_ = nullptr, *d_small_ = nullptr;
   float *d_up_f32_ = nullptr, *d_dn_f32_ = nullptr, *d_wrms_ = nullptr, *d_hweight_ = nullptr, *d_rnorm_ = nullptr;
+  float* d_hinv_f32_ = nullptr;
+  double* d_err_ = nullptr;
   __half* d_wscale_nk_ = nullptr;
   __nv_bfloat16* d_dn_raw_ = nullptr;
+  std::uint8_t* d_best_qw_ = nullptr;
+  __half* d_best_ws_ = nullptr;
+  __nv_bfloat16* d_best_up_ = nullptr;
+  __nv_bfloat16* d_best_dn_ = nullptr;
   void* d_blas_ws_ = nullptr;
   std::size_t blas_ws_bytes_ = 0;
+  std::vector<double> last_iter_errors_;
+  double last_best_error_ = 0.0;
 };
 
 struct LayerSpec {

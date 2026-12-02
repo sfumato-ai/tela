@@ -10,6 +10,7 @@
 #include <array>
 #include <chrono>
 #include <format>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -97,19 +98,56 @@ std::vector<linear::int4::LayerSpec> build_calib_specs(const std::vector<lora::L
 }
 
 std::vector<std::pair<std::string, std::string>> build_w4a4_meta(int rank, int group_size, std::string_view format,
-                                                                 bool self_contained) {
+                                                                 bool self_contained,
+                                                                 const linear::int4::CalibrateOptions& opts,
+                                                                 const std::filesystem::path& act_scales_path) {
+  const bool active_diag_gptq = opts.diag_gptq && opts.gamma > 0.f && group_size == 256;
   std::vector<std::pair<std::string, std::string>> meta = {
-      {"clip_w", std::format("{:.3g}", linear::int4::calibration_clip_w())},
+      {"calibrator", active_diag_gptq ? "native_hsvd_diag_gptq" : "native_hsvd_rtn"},
+      {"clip_w", opts.clip_w <= 0.f ? "auto_10pt" : std::format("{:.3g}", opts.clip_w)},
+      {"damping", std::format("{:.3g}", opts.damping)},
+      {"diag_gptq", active_diag_gptq ? "true" : "false"},
       {"format", std::string(format)},
+      {"gamma", std::format("{:.3g}", opts.gamma)},
       {"group_size", std::to_string(group_size)},
       {"hadamard", "walsh"},
+      {"iters", std::to_string(opts.iters)},
       {"rank", std::to_string(rank)},
-      {"smooth_alpha", "0.5"},
+      {"smooth_alpha", std::format("{:.3g}", opts.alpha)},
       {"smooth_stat", "rms"},
       {"symmetric_7", "False"},
   };
+  if (!act_scales_path.empty()) meta.emplace_back("act_scales", act_scales_path.filename().string());
   if (self_contained) meta.emplace_back("self_contained", "true");
   return meta;
+}
+
+std::vector<std::pair<std::string, std::string>> build_sidecar_repack_meta(const Safetensors& sidecar,
+                                                                           const Safetensors& base_file, int max_rank,
+                                                                           int group_size) {
+  std::map<std::string, std::string> merged(sidecar.metadata().begin(), sidecar.metadata().end());
+  merged["format"] = "tela_w4a4_v1";
+  merged["self_contained"] = "true";
+  merged["group_size"] = std::to_string(group_size);
+  merged["rank"] = std::to_string(max_rank);
+  if (const auto it = base_file.metadata().find("config"); it != base_file.metadata().end())
+    merged["config"] = it->second;
+  return {merged.begin(), merged.end()};
+}
+
+void warn_if_image_ref2va_scales(const detail::Load& l, const std::filesystem::path& explicit_scales,
+                                 const std::filesystem::path& resolved_scales) {
+  if (detail::has_tensor(l, "audio_patch_proj.weight")) return;
+  if (!detail::has_tensor(l, "final_layer.video_out.weight")) return;
+  const detail::ResolvedTensor vh = detail::resolve_tensor(l, "final_layer.video_out.weight", false);
+  const TensorView& v = vh.file->at(vh.name);
+  const bool is_pdd = v.shape.size() == 2 && v.shape[0] > video_in;
+  if (!is_pdd) return;
+  if (explicit_scales.empty() || resolved_scales.filename() == "h3-act-scales.safetensors") {
+    log("w4a4",
+        "warning: calibrating H3-Image checkpoint with Ref2VA h3-act-scales.safetensors; "
+        "pass --act-scales <h3-image-act-scales.safetensors> for dedicated image scales");
+  }
 }
 
 void append_w4a4_specs(std::vector<TensorSpec>& specs, std::span<const linear::int4::LayerSpec> layers,
@@ -397,15 +435,18 @@ int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem
                                    max_k, t_load_start, t_w4);
   }
 
-  const int calib_grp = linear::int4::calibration_group_size();
-  const std::size_t calib_scratch = blk_value_bytes + blk_stage_bytes + blk_factor_bytes + (std::size_t(128) << 20);
+  const linear::int4::CalibrateOptions calib_opts = linear::int4::default_calibrate_options();
+  const int calib_grp = calib_opts.group_size;
+  warn_if_image_ref2va_scales(l, w4a4.act_scales, target.act_scales_path);
+  const std::size_t calib_scratch = blk_value_bytes + blk_stage_bytes + blk_factor_bytes + (std::size_t(384) << 20);
   const Safetensors act_file(target.act_scales_path);
   bf16* d_x_rms = nullptr;
-  linear::int4::Calibrator calibrator(max_n, max_k, max_rank);
+  linear::int4::Calibrator calibrator(max_n, max_k, max_rank, calib_opts);
   std::vector<TensorSpec> file_specs;
   file_specs.reserve(specs.size() * 5);
   append_w4a4_specs(file_specs, specs, max_rank, calib_grp);
-  const auto meta = build_w4a4_meta(max_rank, calib_grp, "h3_svdquant_w4a4_v1", false);
+  const auto meta =
+      build_w4a4_meta(max_rank, calib_grp, "h3_svdquant_w4a4_v1", false, calib_opts, target.act_scales_path);
   SafetensorsStreamWriter writer(target.cache_path, file_specs, meta);
 
   const int resident = load_dit_blocks(
@@ -472,7 +513,9 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
   std::vector<W4LayerViews> sidecar_views;
   std::vector<linear::int4::LayerSpec> specs;
   int max_n = 0, max_k = 0, max_rank = 0;
-  int group_size = linear::int4::calibration_group_size();
+  const linear::int4::CalibrateOptions calib_opts = linear::int4::default_calibrate_options();
+  int group_size = calib_opts.group_size;
+  std::filesystem::path act_scales_path;
 
   if (use_sidecar) {
     if (!w4a4.adapter_overlay.empty())
@@ -501,13 +544,18 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
     }
   } else {
     specs = build_calib_specs(linears, max_n, max_k, max_rank);
+    act_scales_path = linear::int4::find_act_scales(w4a4.act_scales);
+    warn_if_image_ref2va_scales(l, w4a4.act_scales, act_scales_path);
   }
 
   prefix.specs.reserve(prefix.specs.size() + specs.size() * 5);
   append_w4a4_specs(prefix.specs, specs, max_rank, group_size);
-  auto meta = build_w4a4_meta(max_rank, group_size, "tela_w4a4_v1", true);
-  if (const auto it = file.metadata().find("config"); it != file.metadata().end())
-    meta.emplace_back("config", it->second);
+  auto meta = use_sidecar ? build_sidecar_repack_meta(*sidecar_owner, file, max_rank, group_size)
+                          : build_w4a4_meta(max_rank, group_size, "tela_w4a4_v1", true, calib_opts, act_scales_path);
+  if (!use_sidecar) {
+    if (const auto it = file.metadata().find("config"); it != file.metadata().end())
+      meta.emplace_back("config", it->second);
+  }
   SafetensorsStreamWriter writer(out_path, prefix.specs, meta);
 
   Heap scratch;
@@ -534,14 +582,13 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
       if (w4a4.on_calibrate) w4a4.on_calibrate(i + 1, block_count, elapsed_ms, label);
     }
   } else {
-    const std::filesystem::path act_scales_path = linear::int4::find_act_scales(w4a4.act_scales);
     const Safetensors act_file(act_scales_path);
     auto* d_x_rms = static_cast<bf16*>(scratch.alloc(std::size_t(max_k) * sizeof(bf16)));
     std::size_t max_w4_bytes = 0;
     for (const auto& sp : specs)
       max_w4_bytes = std::max(max_w4_bytes, linear::int4::weight_bytes(sp.n, sp.k, sp.rank, group_size));
     void* d_w4_layer = scratch.alloc(max_w4_bytes, 256);
-    linear::int4::Calibrator calibrator(max_n, max_k, max_rank);
+    linear::int4::Calibrator calibrator(max_n, max_k, max_rank, calib_opts);
 
     for (int i = 0; i < block_count; ++i) {
       for (int j = 0; j < 4; ++j) {
