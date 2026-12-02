@@ -1,6 +1,7 @@
 #include "engine/options.h"
 
 #include "core/parse.h"
+#include "core/safetensors.h"
 #include "models/dit/model.h"
 
 #include <algorithm>
@@ -482,6 +483,24 @@ void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> 
   }
   options.pack.is_image_model = !has_audio;
   if (!has_audio && !options.has_explicit_megapixels) options.pack.megapixels = 16.0;
+}
+
+gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {
+  if (options.is_vae_decode_int4 && !gpu::supported(linear::Format::int4, linear::Path::base, facts)) {
+    throw std::runtime_error("vae-dec=int4 is unsupported on compute capability " +
+                             std::to_string(facts.cc / 10) + "." + std::to_string(facts.cc % 10) +
+                             " (s4x4 MMA removed on sm_90+); use --quant vae-dec=int8");
+  }
+  gpu::Overrides overrides = options.overrides;
+  if (!overrides.weights) {
+    std::error_code ec;
+    const bool is_int4_checkpoint =
+        !options.w4a4_weights.empty() ||
+        (!options.checkpoint.empty() && std::filesystem::is_regular_file(options.checkpoint, ec) && !ec &&
+         model::is_self_contained_w4a4(Safetensors(options.checkpoint)));
+    if (is_int4_checkpoint) overrides.weights = linear::Format::int4;
+  }
+  return gpu::pick(facts, overrides);
 }
 
 }

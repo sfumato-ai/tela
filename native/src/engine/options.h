@@ -36,7 +36,7 @@ struct Options {
   int device = 0;
   bool is_cache = true;
   bool is_vae_encode_int8 = true;
-  bool is_vae_decode_int4 = true;
+  bool is_vae_decode_int4 = false;
   bool is_text_int4 = false;
   bool is_preload_codecs = false;
   std::size_t vram_budget = 0;
@@ -75,5 +75,7 @@ void apply_env_defaults(Options& options);
 Options parse(std::span<const std::string_view> pairs, Options options = {});
 
 void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> pdd_sigmas, bool has_audio);
+
+gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options);
 
 }

@@ -66,7 +66,7 @@ std::string strip_ansi(const std::string& text) {
 void check_fixed_text() {
   const std::string expected =
       "  . : = +###   sfumato - tela v0.3.0  ready in 7.9 s\n"
-      "   : = +####   gpu        RTX 3090 (sm_86, 25.8 GB) | int4.base.mma_int8.mma_int8 | 300 W\n"
+      "   : = +####   gpu        RTX 3090 (sm_86, 25.8 GB) | int8.base.mma_int8.mma_int8 | 300 W\n"
       "  . : = +###   weights    Singularity v1.3 INT8 | 20.9 GB resident\n"
       "   : = +####   LoRAs      pika_h3_flex 1.0 fold | realism slider 1.5 fold\n"
       "  . : = +###   attention  Spark fidelity | top-k 20 % | 2 dense steps\n"
@@ -102,7 +102,7 @@ void check_alignment() {
     for (std::size_t i = 1; i < 6; ++i)
       require(rows[i].compare(text_column + 9, 2, "  ") == 0 && rows[i][text_column + 11] != ' ',
               "the labelled values start at the same column, row " + std::to_string(i));
-  require(b[1].ends_with("(sm_120, 137.4 GB) untested: built, expected to work | int4.base.mma_int8_f16.mma_fp8"),
+  require(b[1].ends_with("(sm_120, 137.4 GB) untested: built, expected to work | int8.base.mma_int8_f16.mma_fp8"),
           "untested GPU, no power limit");
   require(b[2].ends_with("Singularity v1.3 INT8 | 20.9 GB parked"), "parked weights");
   require(b[3].ends_with("LoRAs      none"), "no LoRAs");

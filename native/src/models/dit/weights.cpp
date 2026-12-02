@@ -575,7 +575,7 @@ void validate_w4a4_checkpoint(const std::filesystem::path& checkpoint, const Saf
   if (model.profile.precision.weights != linear::Format::int4) {
     throw std::runtime_error(
         checkpoint.string() +
-        ": checkpoint is a pre-quantized self-contained W4A4 model; pass --quant dit=int4");
+        ": checkpoint is a pre-quantized self-contained INT4 model; pass --quant dit=w4a8 or --quant dit=int4");
   }
   std::string fold_name;
   for (const lora::File& lf : stack.files)

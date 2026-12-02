@@ -582,7 +582,7 @@ Everything engineered from scratch in bare-metal C++20/CUDA inside `tela`.
 | `--shift <V/A>` | `12/3` | Dual-clock video/audio flow shift (`12/3` default & `pi-H3`; `6/3` for LightX2V 8-step FL2VA) |
 | `--dwd-adapter <path>` | off | Full LakonLab `pi-H3` `.safetensors` (loads all 544 DiT + `SolH3DWDHead` tensors; bypasses 2.4B Video VAE) |
 | `--image-vae <mode\|path>` | `auto` | 2D FP16 `MiniMaxH3ImageVAE` for `--frames 1` stills only (`auto` prefers `ostris_h3_image_vae_fp16` — eliminates the `16×16` ViT patch-boundary grid by −85% to −100% at 0 ms decode overhead — and falls back to official `minimax_h3_image_vae_fp16`; `off` forces 3D Video VAE; never used on video) |
-| `--quant <part>=<type>` | `dit=int4, vae-dec=int4, vae-enc=int8, text=int8` | Repeatable: `dit=bf16\|int8\|int4\|w4a8`, `dense=f16\|fp8\|int8`, `sparse=fp8\|int8`, `vae-enc=int8\|fp16`, `vae-dec=int4\|int8`, `text=int8\|int4` |
+| `--quant <part>=<type>` | `dit=int8` (`w4a8` for INT4 checkpoints), `vae-dec=int8`, `vae-enc=int8`, `text=int8` | Repeatable: `dit=bf16\|int8\|int4\|w4a8`, `dense=f16\|fp8\|int8`, `sparse=fp8\|int8`, `vae-enc=int8\|fp16`, `vae-dec=int8\|int4`, `text=int8\|int4` (`dit=int4`/`vae-dec=int4` require `sm_86`/`sm_89`) |
 | `--lora <spec>` | preset default | Repeatable: `file[:strength[:fold\|branch\|ref]]` (supports Diffusers `.lora_A/.lora_B` and Civitai Kohya `lora_unet_*.lora_down/.lora_up`); pass `--lora none` first to clear preset |
 | `--audio <mode\|path>` | `forced` (if guide) / `generate` | `forced`, `generate`, `none`, or path to external audio file |
 | `--spark <on\|off>` | `on` (`min_rows = 12288`) | Toggle Spark-H3 block-sparse attention (`--spark-topk 0.15`, `--spark-warmup 0.12`, `--spark-min-rows 0`) |

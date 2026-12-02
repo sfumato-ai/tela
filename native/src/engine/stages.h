@@ -111,7 +111,7 @@ struct CodecPaths {
   std::filesystem::path tokenizer;
   std::filesystem::path models;
   bool is_vae_encode_int8 = true;
-  bool is_vae_decode_int4 = true;
+  bool is_vae_decode_int4 = false;
   bool is_text_int4 = false;
   std::optional<std::size_t> vram_budget;
   std::optional<bool> is_preload_codecs;

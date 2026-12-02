@@ -96,7 +96,7 @@ Place community Ref2VA LoRA `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$TELA_
 
 ### Important Engine Defaults (Do Not Guess)
 
-- **Quantization default:** `--quant dit=int4 --quant vae-dec=int4 --quant vae-enc=int8 --quant text=int8`. When loading an **INT8** DiT checkpoint, pass `--quant dit=int8` explicitly or `tela` will auto-calibrate it to W4A4.
+- **Quantization default:** `--quant dit=int8` (automatically `--quant dit=w4a8` for self-contained INT4 checkpoints), `--quant vae-dec=int8`, `--quant vae-enc=int8`, `--quant text=int8`. Explicit `--quant dit=int4` / `--quant vae-dec=int4` (`W4A4`) require `sm_86`/`sm_89` and are rejected cleanly on `sm_90+` (Hopper/Blackwell).
 - **Seed default:** `--seed 0` (deterministic). Pass `--seed -1` for a random seed.
 - **Spark sparse attention (`--spark on`):** Passing `--checkpoint` or `--preset` skips `presets/default.txt`, leaving attention **dense** unless you pass `--spark on`. Always add `--spark on` for video and `≥ 8 MP` stills.
 - **Reference prompt tags:** Image `--ref` files map in order to `<Picture 1>`, `<Picture 2>`, …; a guide video `--ref` maps to `<Video 1>`.

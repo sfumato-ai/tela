@@ -789,7 +789,7 @@ h3_engine* open(const char* const* pairs, int count, h3_progress_fn progress_fn,
   e->progress_fn = progress_fn, e->progress_ctx = progress_ctx;
   CUDA_CHECK(cudaSetDevice(e->options.device));
   e->gpu_name = short_gpu_name(e->options.device);
-  e->model.profile = gpu::pick(gpu::read(e->options.device), e->options.overrides);
+  e->model.profile = pick_profile(gpu::read(e->options.device), e->options);
   CUDA_CHECK(cudaStreamCreate(&e->stream));
   e->model.plan = plan::open(effective_attention(e->options));
   load_weights(*e);
@@ -801,7 +801,7 @@ h3_engine* open(const char* const* pairs, int count, h3_progress_fn progress_fn,
 void set(h3_engine& e, const char* const* pairs, int count) {
   const Options next = parse_options(pairs, count, e.options);
   CUDA_CHECK(cudaSetDevice(next.device));
-  const gpu::Profile profile = gpu::pick(gpu::read(next.device), next.overrides);
+  const gpu::Profile profile = pick_profile(gpu::read(next.device), next);
 
   const std::vector<lora::File> next_eff = effective_loras(next, has_dit_adapter_tensors(next.dwd_adapter));
   const std::vector<lora::File> cur_eff = effective_loras(e.options, has_dit_adapter_tensors(e.options.dwd_adapter));

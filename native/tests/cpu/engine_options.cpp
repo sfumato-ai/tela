@@ -127,6 +127,8 @@ int main() {
     expect_rejected("encode-cache=nope", "encode-cache");
     require(base.is_vae_encode_int8 && loaded.is_vae_encode_int8 && engine::CodecPaths{}.is_vae_encode_int8,
             "vae_encode_int8 defaults to true (ConvRot INT8)");
+    require(!base.is_vae_decode_int4 && !loaded.is_vae_decode_int4 && !engine::CodecPaths{}.is_vae_decode_int4,
+            "vae_decode_int4 defaults to false (INT8)");
     require(!parse({"vae_encode_int8=off"}).is_vae_encode_int8 && !parse({"vae-encode-int8=0"}).is_vae_encode_int8 &&
                 !parse({"vae-encode-int8=false"}).is_vae_encode_int8 &&
                 parse({"vae_encode_int8=off", "vae_encode_int8"}).is_vae_encode_int8 &&

@@ -61,6 +61,7 @@ Profile pick(const Facts& facts, const Overrides& overrides);
 
 bool supported(linear::Format format, const Facts& facts);
 bool supported(linear::Path path, const Facts& facts);
+bool supported(linear::Format format, linear::Path path, const Facts& facts);
 bool supported(attn::Path path, const Facts& facts);
 
 }
