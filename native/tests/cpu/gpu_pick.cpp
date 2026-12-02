@@ -122,9 +122,13 @@ int main() {
                        !gpu::supported(linear::Format::nvfp4, linear::Path::base, b200) &&
                        gpu::supported(linear::Format::nvfp4, linear::Path::base, rtx5090) &&
                        gpu::supported(linear::Format::nvfp4, linear::Path::base, gb10) &&
-                       !gpu::supported(linear::Format::nvfp4, linear::Path::w4a8, rtx5090) &&
-                       !gpu::supported(linear::Format::nvfp4, linear::Path::w4a8, gb10),
-                   "supported(Format::nvfp4, Path) allows base strictly on sm_120/sm_121");
+                       !gpu::supported(linear::Format::nvfp4, linear::Path::w4a8, rtx3090) &&
+                       !gpu::supported(linear::Format::nvfp4, linear::Path::w4a8, rtx4090) &&
+                       !gpu::supported(linear::Format::nvfp4, linear::Path::w4a8, h100) &&
+                       !gpu::supported(linear::Format::nvfp4, linear::Path::w4a8, b200) &&
+                       gpu::supported(linear::Format::nvfp4, linear::Path::w4a8, rtx5090) &&
+                       gpu::supported(linear::Format::nvfp4, linear::Path::w4a8, gb10),
+                   "supported(Format::nvfp4, Path) allows base and w4a8 strictly on sm_120/sm_121");
 
     const gpu::Overrides explicit_nvfp4{.weights = linear::Format::nvfp4};
     check::require(gpu::name(gpu::pick(rtx5090, explicit_nvfp4).precision) == "nvfp4.base.mma_fp8.mma_fp8",
@@ -136,10 +140,14 @@ int main() {
       check::require(err.find("weights=nvfp4") != std::string::npos && err.find("Blackwell") != std::string::npos,
                      "explicit dit=nvfp4 must fail cleanly outside sm_120/sm_121, got: " + err);
     }
-    check::require(!check::error_of([&] {
-                      gpu::pick(rtx5090, {.weights = linear::Format::nvfp4, .linear = linear::Path::w4a8});
-                    }).empty(),
-                   "nvfp4 + w4a8 must be rejected");
+    check::require(
+        gpu::name(gpu::pick(rtx5090, {.weights = linear::Format::nvfp4, .linear = linear::Path::w4a8}).precision) ==
+            "nvfp4.w4a8.mma_fp8.mma_fp8",
+        "nvfp4 + w4a8 selects nvfp4.w4a8 on sm_120");
+    check::require(
+        gpu::name(gpu::pick(gb10, {.weights = linear::Format::nvfp4, .linear = linear::Path::w4a8}).precision) ==
+            "nvfp4.w4a8.mma_fp8.mma_fp8",
+        "nvfp4 + w4a8 selects nvfp4.w4a8 on sm_121");
 
     const engine::Options default_opts{};
     check::require(!default_opts.is_vae_decode_int4 && !engine::CodecPaths{}.is_vae_decode_int4,

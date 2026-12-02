@@ -107,9 +107,14 @@ jobs:
           set -euo pipefail
           cmake --install build --prefix stage
           cp -L /usr/local/cuda-12.8/targets/x86_64-linux/lib/libcudart.so.12 stage/lib/
+          cp -L /usr/local/cuda-12.8/targets/x86_64-linux/lib/libcublasLt.so.12 stage/lib/
           env -u LD_LIBRARY_PATH ./stage/bin/tela --help 2>&1 | grep -qi "usage:"
           env -u LD_LIBRARY_PATH ./stage/bin/h3 --help 2>&1 | grep -qi "usage:"
           ldd ./stage/bin/tela
+          if ldd ./stage/bin/tela | grep -E "not found"; then
+            echo "ERROR: tela binary has unresolved shared libraries" >&2
+            exit 1
+          fi
           ldd ./stage/lib/libtela_w4a4.so
           if ldd ./stage/lib/libtela_w4a4.so | grep -E "libtorch|libcudart\.so|libcuda\.so"; then
             echo "ERROR: libtela_w4a4.so has forbidden dynamic dependencies" >&2
@@ -131,6 +136,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           cmake --install build --prefix stage
           Copy-Item "$env:CUDA_PATH\bin\cudart64_12.dll" stage\bin\
+          Copy-Item "$env:CUDA_PATH\bin\cublasLt64_12.dll" stage\bin\
           $helpOut = (& .\stage\bin\tela.exe --help 2>&1 | Out-String)
           if ($helpOut -notmatch "usage:") { throw "tela.exe --help did not print usage" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null

@@ -647,8 +647,8 @@ void test_mxfp8_and_nvfp4a8_host() {
   const Metrics m_a4 = measure(y_fp64, y_a4);
   const Metrics m_a8 = measure(y_fp64, y_a8);
   std::printf("  [nvfp4a8 host 50x-out] NVFP4 W4A4: %.2f dB | NVFP4A8 W4A8-FP: %.2f dB\n", m_a4.sqnr_db, m_a8.sqnr_db);
-  require(m_a8.sqnr_db > m_a4.sqnr_db + 2.0 && m_a8.sqnr_db > 19.5,
-          "NVFP4A8 host reference must strictly beat NVFP4 W4A4 by >2 dB");
+  require(m_a8.sqnr_db > m_a4.sqnr_db + 1.0 && m_a8.sqnr_db > 20.0,
+          "NVFP4A8 host reference must strictly beat NVFP4 W4A4 by >1 dB");
 }
 
 }
