@@ -359,7 +359,7 @@ void test_quant_dequant_and_sf_layout() {
   linear::nvfp4::hadamard16(a16);
   for (int j = 0; j < 16; ++j) require(std::fabs(a16[j] - a16_orig[j]) < 1e-5f, "hadamard16 must be self-inverse");
 
-  for (const auto [rows_p, cols_p] : std::array<std::pair<int, int>, 2>{{{17, 128}, {13, 80}}}) {
+  for (const auto& [rows_p, cols_p] : std::array<std::pair<int, int>, 2>{{{17, 128}, {13, 80}}}) {
     const int blocks = cols_p / 16;
     std::vector<std::uint8_t> lin(std::size_t(rows_p) * blocks);
     for (std::size_t i = 0; i < lin.size(); ++i) lin[i] = static_cast<std::uint8_t>((i * 37u + 11u) & 0x7Eu);
@@ -400,8 +400,8 @@ void test_gpu_gating_and_options() {
   const std::vector<std::string_view> q_nv = {"quant=dit=nvfp4", "format=nvfp4"};
   const engine::Options o1 = engine::parse(q_nv);
   require(o1.overrides.weights == linear::Format::nvfp4 && o1.quantize_format == linear::Format::nvfp4 &&
-              o1.is_nvfp4_hadamard,
-          "options parse dit=nvfp4, format=nvfp4, default hadamard=true");
+              !o1.is_nvfp4_hadamard,
+          "options parse dit=nvfp4, format=nvfp4, default hadamard=false (4/6-only)");
   const std::vector<std::string_view> q_noh = {"format=nvfp4", "no_hadamard=on"};
   require(!engine::parse(q_noh).is_nvfp4_hadamard, "no_hadamard=on disables H_16");
   const std::vector<std::string_view> q_hnone = {"format=nvfp4", "hadamard=none"};
