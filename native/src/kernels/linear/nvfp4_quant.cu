@@ -402,14 +402,49 @@ __global__ void __launch_bounds__(k_quant_threads)
 }
 
 __global__ void __launch_bounds__(k_quant_threads)
-    build_smooth_cand_kernel(const __nv_bfloat16* __restrict__ x_rms, const float* __restrict__ w_rms, float alpha,
+    compute_inv_gmeans_kernel(const __nv_bfloat16* __restrict__ x_rms, const float* __restrict__ w_rms, int cols,
+                              float* __restrict__ inv_gmeans) {
+  __shared__ double dsmem[k_quant_warps];
+  double sum_lx = 0.0, sum_lw = 0.0;
+  for (int c = threadIdx.x; c < cols; c += k_quant_threads) {
+    sum_lx += log(double(fmaxf(__bfloat162float(x_rms[c]), 1e-5f)));
+    sum_lw += log(double(fmaxf(w_rms[c], 1e-5f)));
+  }
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  auto reduce = [&](double val) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) val += __shfl_xor_sync(k_all_lanes, val, off);
+    if (lane == 0) dsmem[warp] = val;
+    __syncthreads();
+    double out = (lane < k_quant_warps) ? dsmem[lane] : 0.0;
+    __syncthreads();
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) out += __shfl_xor_sync(k_all_lanes, out, off);
+    return out;
+  };
+  const double lx = reduce(sum_lx);
+  const double lw = reduce(sum_lw);
+  if (threadIdx.x == 0) {
+    inv_gmeans[0] = float(exp(-lx / double(cols)));
+    inv_gmeans[1] = float(exp(-lw / double(cols)));
+  }
+}
+
+__global__ void __launch_bounds__(k_quant_threads)
+    build_smooth_cand_kernel(const __nv_bfloat16* __restrict__ x_rms, const float* __restrict__ w_rms,
+                             const float* __restrict__ inv_gmeans, float alpha, float beta,
                              __nv_bfloat16* __restrict__ sm_bf16, float* __restrict__ sm_f32, float* __restrict__ a_eff,
                              int cols) {
   const int col = blockIdx.x * k_quant_threads + threadIdx.x;
   if (col >= cols) return;
   const float xr = fmaxf(__bfloat162float(x_rms[col]), 1e-5f);
   const float wr = fmaxf(w_rms[col], 1e-5f);
-  const float raw = (alpha <= 0.0f) ? 1.0f : fminf(fmaxf(powf(xr, alpha) / powf(wr, 1.0f - alpha), 0.25f), 4.0f);
+  const float xn = xr * inv_gmeans[0];
+  const float wn = wr * inv_gmeans[1];
+  const float raw = (alpha <= 0.0f && beta <= 0.0f)
+                        ? 1.0f
+                        : fminf(fmaxf(powf(xn, alpha) / powf(wn, beta), 0.25f), 6.0f);
   const __nv_bfloat16 b = __float2bfloat16_rn(raw);
   const float sm = __bfloat162float(b);
   if (sm_bf16) sm_bf16[col] = b;
@@ -1049,13 +1084,14 @@ void calibrate_weight(const float* w, const __nv_bfloat16* x_rms, const Weight& 
   const int col_blocks = static_cast<int>(div_up(std::size_t(cols), std::size_t(k_quant_threads)));
   const int amax_blocks = static_cast<int>(std::min<std::size_t>(256, div_up(total_blocks, std::size_t(k_quant_threads))));
 
-  float *d_wrms = nullptr, *d_sm = nullptr, *d_aeff = nullptr;
+  float *d_wrms = nullptr, *d_sm = nullptr, *d_aeff = nullptr, *d_inv_gm = nullptr;
   unsigned* d_amax = nullptr;
   double* d_err = nullptr;
   auto layout = [&](Bump& b) {
     d_wrms = b.alloc<float>(cols);
     d_sm = b.alloc<float>(cols);
     d_aeff = b.alloc<float>(cols);
+    d_inv_gm = b.alloc<float>(2);
     d_amax = b.alloc<unsigned>(1);
     d_err = b.alloc<double>(1);
   };
@@ -1067,19 +1103,31 @@ void calibrate_weight(const float* w, const __nv_bfloat16* x_rms, const Weight& 
   layout(bump);
 
   weight_col_rms_kernel<<<col_blocks, k_quant_threads, 0, stream>>>(w, d_wrms, rows, cols);
+  compute_inv_gmeans_kernel<<<1, k_quant_threads, 0, stream>>>(x_rms, d_wrms, cols, d_inv_gm);
   CUDA_CHECK(cudaGetLastError());
 
-  constexpr std::array<float, 4> k_alphas = {0.0f, 0.15f, 0.30f, 0.45f};
-  constexpr std::array<float, 2> k_clips = {1.0f, 0.95f};
+  struct SmoothCand {
+    float alpha;
+    float beta;
+  };
+  constexpr std::array<SmoothCand, 7> k_cands = {{
+      {0.0f, 0.0f},
+      {0.15f, 0.0f},
+      {0.30f, 0.0f},
+      {0.50f, 0.0f},
+      {0.15f, 0.15f},
+      {0.30f, 0.30f},
+      {0.50f, 0.50f},
+  }};
   constexpr int k_sim_rows = 64;
 
-  float best_alpha = 0.0f;
+  SmoothCand best_cand{0.0f, 0.0f};
   float best_s2 = 1.0f;
   double best_total = 1e300;
 
-  for (const float alpha : k_alphas) {
-    build_smooth_cand_kernel<<<col_blocks, k_quant_threads, 0, stream>>>(x_rms, d_wrms, alpha, nullptr, d_sm, d_aeff,
-                                                                         cols);
+  for (const SmoothCand cand : k_cands) {
+    build_smooth_cand_kernel<<<col_blocks, k_quant_threads, 0, stream>>>(x_rms, d_wrms, d_inv_gm, cand.alpha, cand.beta,
+                                                                         nullptr, d_sm, d_aeff, cols);
     CUDA_CHECK(cudaMemsetAsync(d_err, 0, sizeof(double), stream));
     if (h16)
       eval_act_mse_kernel<true><<<k_sim_rows, k_quant_threads, 0, stream>>>(d_aeff, d_wrms, d_sm, rows, cols,
@@ -1097,29 +1145,27 @@ void calibrate_weight(const float* w, const __nv_bfloat16* x_rms, const Weight& 
     CUDA_CHECK(cudaMemcpyAsync(&act_err, d_err, sizeof(double), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(&amax, d_amax, sizeof(float), cudaMemcpyDeviceToHost, stream));
     gpu::sync_download(stream);
-    const float base_s2 = (amax > 0.0f) ? fmaxf(amax / (k_e2m1_max * k_ue4m3_max), k_scale_min) : 1.0f;
+    const float s2 = (amax > 0.0f) ? fmaxf(amax / (k_e2m1_max * k_ue4m3_max), k_scale_min) : 1.0f;
 
-    for (const float clip : k_clips) {
-      const float s2 = fmaxf(base_s2 * clip, k_scale_min);
-      CUDA_CHECK(cudaMemsetAsync(d_err, 0, sizeof(double), stream));
-      if (h16)
-        eval_weight_mse_kernel<true><<<rows, k_quant_threads, 0, stream>>>(w, d_sm, d_aeff, s2, rows, cols, d_err);
-      else
-        eval_weight_mse_kernel<false><<<rows, k_quant_threads, 0, stream>>>(w, d_sm, d_aeff, s2, rows, cols, d_err);
-      double w_err = 0.0;
-      CUDA_CHECK(cudaMemcpyAsync(&w_err, d_err, sizeof(double), cudaMemcpyDeviceToHost, stream));
-      gpu::sync_download(stream);
-      const double total = act_err + w_err;
-      if (total < best_total) {
-        best_total = total;
-        best_alpha = alpha;
-        best_s2 = s2;
-      }
+    CUDA_CHECK(cudaMemsetAsync(d_err, 0, sizeof(double), stream));
+    if (h16)
+      eval_weight_mse_kernel<true><<<rows, k_quant_threads, 0, stream>>>(w, d_sm, d_aeff, s2, rows, cols, d_err);
+    else
+      eval_weight_mse_kernel<false><<<rows, k_quant_threads, 0, stream>>>(w, d_sm, d_aeff, s2, rows, cols, d_err);
+    double w_err = 0.0;
+    CUDA_CHECK(cudaMemcpyAsync(&w_err, d_err, sizeof(double), cudaMemcpyDeviceToHost, stream));
+    gpu::sync_download(stream);
+    const double total = act_err + w_err;
+    if (total < best_total) {
+      best_total = total;
+      best_cand = cand;
+      best_s2 = s2;
     }
   }
 
   build_smooth_cand_kernel<<<col_blocks, k_quant_threads, 0, stream>>>(
-      x_rms, d_wrms, best_alpha, const_cast<__nv_bfloat16*>(out.smooth_scale), d_sm, d_aeff, cols);
+      x_rms, d_wrms, d_inv_gm, best_cand.alpha, best_cand.beta, const_cast<__nv_bfloat16*>(out.smooth_scale), d_sm,
+      d_aeff, cols);
   CUDA_CHECK(cudaMemcpyAsync(out.scale, &best_s2, sizeof(float), cudaMemcpyHostToDevice, stream));
   auto* codes = static_cast<std::uint8_t*>(out.codes);
   auto* bs_u32 = reinterpret_cast<std::uint32_t*>(const_cast<std::uint8_t*>(out.block_scale));

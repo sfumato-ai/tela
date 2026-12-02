@@ -171,13 +171,13 @@ H3_NVFP4_HD std::uint8_t choose_sf_4over6(const float (&v)[16], float blk_max, f
 }
 
 H3_NVFP4_HD std::uint8_t choose_sf_weighted(const float (&v)[16], const float (&a_sq)[16], float blk_max, float s2) {
-  constexpr float k_divs[4] = {6.0f, 5.0f, 4.0f, 3.25f};
+  constexpr float k_divs[3] = {6.0f, 5.0f, 4.0f};
   std::uint8_t best_sf = encode_ue4m3(blk_max / (k_e2m1_max * s2));
   float best_err = 3.4e38f;
-  std::uint8_t tried[4] = {0u, 0u, 0u, 0u};
+  std::uint8_t tried[3] = {0u, 0u, 0u};
   int n_tried = 0;
   H3_NVFP4_UNROLL
-  for (int c = 0; c < 4; ++c) {
+  for (int c = 0; c < 3; ++c) {
     const std::uint8_t sf = encode_ue4m3(blk_max / (k_divs[c] * s2));
     bool seen = false;
     for (int t = 0; t < n_tried; ++t) {
