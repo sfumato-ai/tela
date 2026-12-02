@@ -265,7 +265,11 @@ if(H3_TESTS)
       string(REGEX MATCH "^[a-z]+" target ${name})
     endif()
     add_executable(test_${name} ${file})
-    target_link_libraries(test_${name} PRIVATE h3_${target} h3_gpu h3_engine)  # h3_engine: engine::read_request on captures
+    if(TARGET h3_${target})
+      target_link_libraries(test_${name} PRIVATE h3_${target} h3_gpu h3_engine)
+    else()
+      target_link_libraries(test_${name} PRIVATE h3_gpu h3_engine)
+    endif()
     target_include_directories(test_${name} PRIVATE tests apps/h3)
     target_include_directories(test_${name} SYSTEM PRIVATE third_party)  # nlohmann/json, to read bar files
     add_test(NAME ${name} COMMAND test_${name})
