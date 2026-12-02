@@ -32,7 +32,6 @@ int main() {
     unsigned long long mib = 0;
     CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0));
     const int fields = std::sscanf(line.c_str(), "%d.%d, %llu", &major, &minor, &mib);
-    // An integrated GPU (GB10) shares system RAM: nvidia-smi reports memory.total as [N/A], so the host total stands in.
     if (fields != 2 || !integrated) check::require(fields == 3, "cannot parse nvidia-smi output: " + line);
     const unsigned long long total = fields == 2 ? os::host_mem_total_bytes() : mib << 20;
 

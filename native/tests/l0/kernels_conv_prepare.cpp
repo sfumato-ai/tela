@@ -261,7 +261,6 @@ void check_speed(const Case& c, Format format, const Device& d, std::size_t prep
   CUDA_CHECK(cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, 0));
   CUDA_CHECK(cudaDeviceGetAttribute(&sm_khz, cudaDevAttrClockRate, 0));
   CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0));
-  // GDDR reports half its transfer rate; integrated LPDDR (GB10: 8533 MHz on 256 bits = 273 GB/s) reports all of it.
   const double peak = (integrated ? 1.0 : 2.0) * clock_khz * 1e3 * bus_bits / 8 / 1e9;
   const double x_bytes = double(c.values()) * sizeof(__half), passes = format == Format::int8 ? 3 : 2;
   const double gbps = (passes * x_bytes + double(prepared_bytes)) / (median(ms) * 1e-3) / 1e9;

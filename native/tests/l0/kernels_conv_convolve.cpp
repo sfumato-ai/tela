@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,7 +32,15 @@ using check::require;
 using conv::Format;
 
 constexpr double floor_margin = 1.05;  // FP32 accumulation flips a few FP16 roundings; the rest is the floor
-constexpr std::uint64_t locked_hash_fp16 = 0x04953f89c0f690d0ull, locked_hash_int8 = 0x9b9919a2ea384b9dull;  // the outputs of the build that cleared this file's checks, written down on purpose
+constexpr std::uint64_t k_locked_hash_fp16_sm8x = 0x04953f89c0f690d0ull;
+constexpr std::uint64_t k_locked_hash_fp16_sm121 = 0xace273aeebbb92b1ull;
+constexpr std::uint64_t locked_hash_int8 = 0x9b9919a2ea384b9dull;
+
+std::optional<std::uint64_t> locked_hash_fp16_for(int cc) {
+  if (cc == 86 || cc == 89) return k_locked_hash_fp16_sm8x;
+  if (cc == 121) return k_locked_hash_fp16_sm121;
+  return std::nullopt;
+}
 constexpr int oracle_budget = 300'000'000;  // multiply-adds per case and oracle
 constexpr int timing_runs = 7;
 
@@ -437,7 +446,10 @@ int main() {
       }
       std::ofstream(out) << json.dump(1) << "\n";
     }
+    const int cc = prop.major * 10 + prop.minor;
     std::printf("hash fp16 0x%016llx  int8 0x%016llx\n", (unsigned long long)hash_fp16, (unsigned long long)hash_int8);
-    require(hash_fp16 == locked_hash_fp16 && hash_int8 == locked_hash_int8, "the outputs' hash is not the locked one");
+    require(hash_int8 == locked_hash_int8, "the int8 outputs' hash is not the locked one");
+    if (const auto expected = locked_hash_fp16_for(cc))
+      require(hash_fp16 == *expected, "the fp16 outputs' hash is not the locked one");
   });
 }

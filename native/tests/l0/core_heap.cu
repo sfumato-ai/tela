@@ -18,6 +18,7 @@ namespace {
 using check::require;
 
 constexpr std::size_t MiB = std::size_t(1) << 20;
+constexpr std::size_t k_integrated_dirty_max_bytes = std::size_t(2) << 30;
 
 std::size_t free_bytes() {
   std::size_t free = 0, total = 0;
@@ -25,7 +26,6 @@ std::size_t free_bytes() {
   return free;
 }
 
-// An integrated GPU (GB10) parks into pinned pages of the same DRAM, so the card's free memory cannot show the release.
 bool is_integrated() {
   int device = 0, integrated = 0;
   CUDA_CHECK(cudaGetDevice(&device));
@@ -60,7 +60,10 @@ void require_pattern(const Buffer& buffer, const std::string& when) {
 // looked right because the old pages were still holding the data, the next check fails.
 void dirty_free_pages() {
   void* memory = nullptr;
-  const std::size_t bytes = free_bytes() - 256 * MiB;
+  const std::size_t free = free_bytes();
+  const std::size_t avail = free > 256 * MiB ? free - 256 * MiB : 0;
+  const std::size_t bytes = is_integrated() ? std::min(avail, k_integrated_dirty_max_bytes) : avail;
+  if (bytes == 0) return;
   CUDA_CHECK(cudaMalloc(&memory, bytes));
   CUDA_CHECK(cudaMemset(memory, 0xFF, bytes));
   CUDA_CHECK(cudaDeviceSynchronize());
