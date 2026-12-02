@@ -215,48 +215,12 @@ int load_cached_w4a4_blocks(Model& model, detail::Load& l, Heap& scratch, const 
   return resident;
 }
 
-void write_export_refiner_linears(detail::Load& l, const lora::Stack& stack, const std::vector<lora::Linear>& linears,
-                                  std::size_t block_linear_count, void* d_ref_out, std::vector<std::byte>& host_ref_buf,
-                                  linear::int4::W4A4StreamWriter& writer) {
-  for (std::size_t i = block_linear_count; i < linears.size(); ++i) {
-    const lora::Linear& lin = linears[i];
-    const Format stored = detail::check_linear(l, lin);
-    const std::string rel = strip_diffusion_prefix(lin.key);
-    const bool is_patched = lora::factor_bytes(stack, lora::Apply::fold, lin.key) > 0;
-    if (!is_patched && stored == Format::bf16) {
-      const detail::ResolvedTensor res = detail::resolve_tensor(l, rel + ".weight");
-      const TensorView& v = res.file->at(res.name);
-      if (v.dtype == Dtype::bf16) {
-        writer.write_host(v.data, v.bytes);
-      } else {
-        const std::size_t count = std::size_t(lin.rows) * lin.cols;
-        std::vector<bf16> conv(count);
-        read_into(*res.file, res.name, conv.data(), count);
-        writer.write_host(conv.data(), count * sizeof(bf16));
-      }
-    } else {
-      detail::load_folded_fp32(l, lin);
-      const linear::Weight dev_out = detail::wrap_weight(d_ref_out, Format::bf16, lin.rows, lin.cols);
-      linear::quantize_weight(Format::bf16, l.values,
-                              is_patched ? std::optional<std::uint64_t>(lora::seed_of(lin.key)) : std::nullopt,
-                              dev_out, l.stream);
-      const std::size_t bytes = std::size_t(lin.rows) * lin.cols * sizeof(bf16);
-      CUDA_CHECK(cudaMemcpyAsync(host_ref_buf.data(), dev_out.codes, bytes, cudaMemcpyDeviceToHost, l.stream));
-      gpu::sync_download(l.stream);
-      writer.write_host(host_ref_buf.data(), bytes);
-    }
-  }
-}
-
 }
 
 bool has_w4a4_blocks(const Safetensors& file) { return w4a4_block_prefix(file).has_value(); }
 
 bool is_self_contained_w4a4(const Safetensors& file) {
-  const std::string r(detail::detect_root(file));
-  return has_w4a4_blocks(file) && file.has(r + "adaln_t_table") &&
-         file.has(r + "token_refiner.final_norm.weight") &&
-         file.has(r + "condition_proj.weight");
+  return has_w4a4_blocks(file) && detail::has_non_block_tensors(file);
 }
 
 namespace detail {
@@ -485,7 +449,8 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
   }
   void* d_ref_out = needs_ref_gpu ? scratch.alloc(max_ref_bf16_bytes) : nullptr;
   std::vector<std::byte> host_ref_buf(needs_ref_gpu ? max_ref_bf16_bytes : 0);
-  write_export_refiner_linears(l, stack, linears, block_linear_count, d_ref_out, host_ref_buf, writer);
+  detail::write_export_refiner_linears(l, stack, linears, block_linear_count, d_ref_out, host_ref_buf,
+                                       [&](const void* p, std::size_t n) { writer.write_host(p, n); });
 
   const std::string label = out_path.filename().string();
   if (use_sidecar) {

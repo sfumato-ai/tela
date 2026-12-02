@@ -86,6 +86,20 @@ __device__ __forceinline__ void store_packed_sf4(std::uint8_t sf_code, int b, in
 }
 
 template <bool kHadamard16>
+__device__ __forceinline__ void load_block16(Input input, const __nv_bfloat16* x, int row, int col, int cols,
+                                             float (&v)[16]) {
+  float a[8], c[8];
+  read_input8(input, x, row, col, cols, a);
+  read_input8(input, x, row, col + 8, cols, c);
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    v[j] = a[j];
+    v[j + 8] = c[j];
+  }
+  if constexpr (kHadamard16) hadamard16(v);
+}
+
+template <bool kHadamard16>
 __global__ void __launch_bounds__(k_quant_threads)
     quantize_activations_kernel(Input input, const __nv_bfloat16* __restrict__ x, std::uint8_t* __restrict__ codes,
                                 std::uint32_t* __restrict__ packed_sfs, float* __restrict__ row_scale_2, int rows,
@@ -103,15 +117,7 @@ __global__ void __launch_bounds__(k_quant_threads)
     float v[16];
     float row_max = 0.0f;
     if (tid < blocks_per_row) {
-      float a[8], c[8];
-      read_input8(input, x, row, tid * 16, cols, a);
-      read_input8(input, x, row, tid * 16 + 8, cols, c);
-#pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        v[j] = a[j];
-        v[j + 8] = c[j];
-      }
-      if constexpr (kHadamard16) hadamard16(v);
+      load_block16<kHadamard16>(input, x, row, tid * 16, cols, v);
 #pragma unroll
       for (int j = 0; j < 16; ++j) row_max = fmaxf(row_max, fabsf(v[j]));
     }
@@ -128,15 +134,8 @@ __global__ void __launch_bounds__(k_quant_threads)
 
   float row_max = 0.0f;
   for (int b = tid; b < blocks_per_row; b += k_quant_threads) {
-    float a[8], c[8], v[16];
-    read_input8(input, x, row, b * 16, cols, a);
-    read_input8(input, x, row, b * 16 + 8, cols, c);
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      v[j] = a[j];
-      v[j + 8] = c[j];
-    }
-    if constexpr (kHadamard16) hadamard16(v);
+    float v[16];
+    load_block16<kHadamard16>(input, x, row, b * 16, cols, v);
 #pragma unroll
     for (int j = 0; j < 16; ++j) row_max = fmaxf(row_max, fabsf(v[j]));
   }
@@ -147,15 +146,8 @@ __global__ void __launch_bounds__(k_quant_threads)
   for (int b = tid; b < b_loop; b += k_quant_threads) {
     std::uint8_t sf = 0u;
     if (b < blocks_per_row) {
-      float a[8], c[8], v[16];
-      read_input8(input, x, row, b * 16, cols, a);
-      read_input8(input, x, row, b * 16 + 8, cols, c);
-#pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        v[j] = a[j];
-        v[j + 8] = c[j];
-      }
-      if constexpr (kHadamard16) hadamard16(v);
+      float v[16];
+      load_block16<kHadamard16>(input, x, row, b * 16, cols, v);
       sf = quantize_block16<true>(v, s2, row_codes + b * 8);
     }
     store_packed_sf4(sf, b, k64_blocks, row, rows, s_stride, packed_sfs);

@@ -11,7 +11,7 @@ Bare-metal C++20 and CUDA inference for MiniMax-H3 video, audio, and 16 MP still
 </h3>
 
 <p align="center">
-| <a href="#about"><b>Why tela</b></a> | <a href="#getting-started"><b>Quickstart</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#visual-showcase"><b>Showcase</b></a> | <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><b>INT4 / W4A8 Weights</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4"><b>Blackwell NVFP4 Weights</b></a> | <a href="skills/tela/SKILL.md"><b>Agent Skill</b></a> |
+| <a href="#about"><b>Why tela</b></a> | <a href="#getting-started"><b>Quickstart</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#visual-showcase"><b>Showcase</b></a> | <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><b>INT4 Weights</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4"><b>NVFP4 Weights</b></a> | <a href="skills/tela/SKILL.md"><b>Agent Skill</b></a> |
 </p>
 
 ---
@@ -26,10 +26,10 @@ Most open-source video and image generation still lives inside Python node graph
 
 `tela` is fast with:
 
+- **Pre-calibrated drop-in weights on HuggingFace:** ready-to-run 11.8 GB universal [`MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) (`dit=w4a8`, Full-Hessian [HSVDQuant](https://arxiv.org/abs/2610.11315) + Hadamard-[GPTQ](https://arxiv.org/abs/2210.17323), `0 s` calibration, `−22%` to `−43%` VRAM) and 12.5 GB Blackwell [`MiniMax-H3-NVFP4`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4) (`dit=nvfp4`, `1.12×` to `1.20×` faster than 21 GB INT8 at `−8.0 GiB` VRAM) — both auto-selected by `tela` on load
 - Faster than [ComfyUI](https://github.com/comfyanonymous/ComfyUI) 0.45 on every modality in identical dense INT8 mode on RTX 4090, plus `2.44×` to `3.23×` faster cold boot
 - Built-in SOTA optimizations out of the box: [Spark](https://arxiv.org/abs/2611.24256) sparse attention, [TeaCache](https://arxiv.org/abs/2411.19108) audio-safe step skipping, and [TileShare](https://arxiv.org/abs/2610.32233) VAE decoding, cutting 10 s Ref2VA INT8 from `229.3 s` dense down to `171.5 s`, or `1.45×` faster than ComfyUI Dense
-- Pre-calibrated 11.8 GB `W4A8` checkpoints via Full-Hessian [HSVDQuant](https://arxiv.org/abs/2610.11315) and Hadamard-[GPTQ](https://arxiv.org/abs/2210.17323) that stay faster than ComfyUI INT8 while cutting peak VRAM by 22% to 43%
-- Native Blackwell `NVFP4` (`sm_120` RTX 5090 / RTX PRO 6000 and `sm_121` DGX Spark) `E2M1` + `UE4M3` Tensor Core GEMMs hitting `1,265.5 TOPS` (`1.46×` faster than INT8 GEMM), cutting end-to-end DiT time `1.12×` to `1.20×` below 21 GB INT8 while saving `8.0 GiB` VRAM
+- Native Blackwell `NVFP4` (`sm_120` RTX 5090 / RTX PRO 6000 and `sm_121` DGX Spark) `E2M1` + `UE4M3` Tensor Core GEMMs hitting `1,265.5 TOPS` (`1.46×` faster than INT8 GEMM)
 - Custom zero-spill CUDA and PTX kernels: `NVFP4`, `W4A8` Tensor Core GEMMs, [SageAttention](https://arxiv.org/abs/2410.02367) FP8/INT8, [FlashAttention-2](https://arxiv.org/abs/2307.08691), and [SpargeAttn](https://arxiv.org/abs/2502.18137) PV-Skip
 - Decoder-free Stanford [pi-H3](https://huggingface.co/Lakonik/pi-H3) DWD bypassing the 2.4B Video VAE at `1.73×` the speed of PyTorch on RTX 3090
 - Native 16.82 MP still decoding via [Ostris 2D Image VAE](https://huggingface.co/ostris/ostris_h3_image_vae) in `0.80 s` on RTX 4090

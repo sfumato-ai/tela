@@ -168,9 +168,7 @@ class Nvfp4FileWriter {
 bool has_nvfp4_blocks(const Safetensors& file) { return nvfp4_block_prefix(file).has_value(); }
 
 bool is_self_contained_nvfp4(const Safetensors& file) {
-  const std::string r(detail::detect_root(file));
-  return has_nvfp4_blocks(file) && file.has(r + "adaln_t_table") &&
-         file.has(r + "token_refiner.final_norm.weight") && file.has(r + "condition_proj.weight");
+  return has_nvfp4_blocks(file) && detail::has_non_block_tensors(file);
 }
 
 namespace detail {
@@ -267,7 +265,6 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
   const std::size_t block_linear_count = std::size_t(block_count) * 4;
 
   std::size_t max_value_bytes = 0, max_stage_bytes = 0, max_factor_bytes = 0, max_out_bytes = 0, max_ws_bytes = 0;
-  bool needs_ref_gpu = false;
   for (std::size_t i = 0; i < linears.size(); ++i) {
     const lora::Linear& lin = linears[i];
     const Format stored = detail::check_linear(l, lin);
@@ -281,7 +278,6 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
       max_out_bytes = std::max(max_out_bytes, linear::nvfp4::weight_bytes(lin.rows, lin.cols));
       max_ws_bytes = std::max(max_ws_bytes, std::size_t(lin.rows) * (lin.cols / linear::nvfp4::k_block_elems));
     } else if (fbytes > 0 || stored != Format::bf16) {
-      needs_ref_gpu = true;
       max_value_bytes = std::max(max_value_bytes, vbytes);
       max_stage_bytes = std::max(max_stage_bytes, sbytes);
       max_factor_bytes = std::max(max_factor_bytes, fbytes);
@@ -344,31 +340,8 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
   auto* d_ws_linear = static_cast<std::uint8_t*>(scratch.alloc(max_ws_bytes, 256));
   std::vector<std::byte> host_stage;
 
-  for (std::size_t i = block_linear_count; i < linears.size(); ++i) {
-    const lora::Linear& lin = linears[i];
-    const Format stored = detail::check_linear(l, lin);
-    const std::string rel = detail::strip_diffusion_prefix(lin.key);
-    const bool is_patched = lora::factor_bytes(stack, lora::Apply::fold, lin.key) > 0;
-    if (!is_patched && stored == Format::bf16) {
-      const detail::ResolvedTensor res = detail::resolve_tensor(l, rel + ".weight");
-      const TensorView& v = res.file->at(res.name);
-      if (v.dtype == Dtype::bf16) {
-        writer.write_host(v.data, v.bytes);
-      } else {
-        const std::size_t count = std::size_t(lin.rows) * lin.cols;
-        std::vector<bf16> conv(count);
-        read_into(*res.file, res.name, conv.data(), count);
-        writer.write_host(conv.data(), count * sizeof(bf16));
-      }
-    } else if (needs_ref_gpu) {
-      detail::load_folded_fp32(l, lin);
-      const linear::Weight dev_out = detail::wrap_weight(d_out, Format::bf16, lin.rows, lin.cols);
-      linear::quantize_weight(Format::bf16, l.values,
-                              is_patched ? std::optional<std::uint64_t>(lora::seed_of(lin.key)) : std::nullopt,
-                              dev_out, stream);
-      writer.write_dev(dev_out.codes, std::size_t(lin.rows) * lin.cols * sizeof(bf16), host_stage, stream);
-    }
-  }
+  detail::write_export_refiner_linears(l, stack, linears, block_linear_count, d_out, host_stage,
+                                       [&](const void* p, std::size_t n) { writer.write_host(p, n); });
 
   const std::string label = out_path.filename().string();
   for (int i = 0; i < block_count; ++i) {
