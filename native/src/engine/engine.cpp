@@ -112,7 +112,12 @@ bool is_ref_lora_active(const CodecOpsdSettings& co) {
 
 Options resolved(Options options) {
   apply_env_defaults(options);
-  if (options.checkpoint.empty()) options.checkpoint = find_default_checkpoint(options.models);
+  if (options.checkpoint.empty()) {
+    cudaDeviceProp prop{};
+    const bool has_fp4 = cudaGetDeviceProperties(&prop, options.device) == cudaSuccess &&
+                         (prop.major * 10 + prop.minor == 120 || prop.major * 10 + prop.minor == 121);
+    options.checkpoint = find_default_checkpoint(options.models, has_fp4);
+  }
   if (options.checkpoint.empty()) throw std::runtime_error("the checkpoint is not set (--checkpoint, or a preset that names it)");
   options.checkpoint = resolve(options.checkpoint, options.models, "diffusion_models");
   options.text_encoder = resolve(options.text_encoder, options.models, "text_encoders");

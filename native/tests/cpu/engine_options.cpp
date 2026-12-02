@@ -479,6 +479,11 @@ int main() {
         std::ofstream(fake_models / "diffusion_models/minimax-h3-ref2va-w4a4.safetensors") << "x";
         require(engine::find_default_checkpoint(fake_models).filename() == "minimax-h3-ref2va-w4a4.safetensors",
                 "find_default_checkpoint prefers self-contained W4A4");
+        std::ofstream(fake_models / "diffusion_models/minimax-h3-ref2va-nvfp4.safetensors") << "x";
+        require(engine::find_default_checkpoint(fake_models, false).filename() == "minimax-h3-ref2va-w4a4.safetensors",
+                "find_default_checkpoint skips NVFP4 outside Blackwell");
+        require(engine::find_default_checkpoint(fake_models, true).filename() == "minimax-h3-ref2va-nvfp4.safetensors",
+                "find_default_checkpoint prefers NVFP4 on Blackwell");
 
         // Doctor resident block estimator & formatter
         const int r6 = cli::estimate_resident_blocks(6);

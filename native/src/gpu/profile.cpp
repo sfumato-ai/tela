@@ -4,6 +4,7 @@
 #include "core/parse.h"
 
 #include <stdexcept>
+#include <type_traits>
 
 namespace h3::gpu {
 namespace {
@@ -17,9 +18,16 @@ std::string cc_label(int cc) { return std::to_string(cc / 10) + "." + std::to_st
 template <class T>
 T choose(const char* key, const std::optional<T>& override_, T fallback, const Facts& facts) {
   if (!override_) return fallback;
-  if (!supported(*override_, facts))
+  if (!supported(*override_, facts)) {
+    if constexpr (std::is_same_v<T, linear::Format>) {
+      if (*override_ == linear::Format::nvfp4) {
+        throw std::runtime_error("weights=nvfp4 requires Blackwell (sm_120 RTX 5090 / RTX PRO 6000 or sm_121 DGX Spark; detected " +
+                                 cc_label(facts.cc) + "); use --quant dit=w4a8 for INT4 checkpoints or --quant dit=int8");
+      }
+    }
     throw std::runtime_error(std::string(key) + "=" + std::string(label(*override_)) + " is not supported on compute capability " +
                              cc_label(facts.cc));
+  }
   return *override_;
 }
 
@@ -48,7 +56,7 @@ Facts read(int device) {
 attn::Device device(const Facts& facts) { return {.sms = facts.sms, .smem_per_sm = facts.smem_per_sm, .l2 = facts.l2}; }
 
 Profile pick(const Facts& facts, const Overrides& overrides) {
-  const bool tested = facts.cc == 86 || facts.cc == 89;
+  const bool tested = facts.cc == 86 || facts.cc == 89 || facts.cc == 120 || facts.cc == 121;
   Profile profile{.facts = facts, .support = tested ? Support::tested : Support::untested};
   Precision& p = profile.precision;
   p.weights = choose("weights", overrides.weights, linear::Format::int8, facts);

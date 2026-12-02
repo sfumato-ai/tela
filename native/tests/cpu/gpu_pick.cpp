@@ -51,8 +51,8 @@ int main() {
     const std::vector<Row> rows = {
         {"3090", rtx3090, gpu::Support::tested, "int8.base.mma_int8.mma_int8", "int4.w4a8.mma_int8.mma_int8"},
         {"4090", rtx4090, gpu::Support::tested, "int8.base.mma_fp8.mma_fp8", "int4.w4a8.mma_fp8.mma_fp8"},
-        {"5090", rtx5090, gpu::Support::untested, "int8.base.mma_fp8.mma_fp8", "int4.w4a8.mma_fp8.mma_fp8"},
-        {"gb10", gb10, gpu::Support::untested, "int8.base.mma_fp8.mma_fp8", "int4.w4a8.mma_fp8.mma_fp8"},
+        {"5090", rtx5090, gpu::Support::tested, "int8.base.mma_fp8.mma_fp8", "int4.w4a8.mma_fp8.mma_fp8"},
+        {"gb10", gb10, gpu::Support::tested, "int8.base.mma_fp8.mma_fp8", "int4.w4a8.mma_fp8.mma_fp8"},
     };
     for (const Row& row : rows) {
       const gpu::Profile profile = gpu::pick(row.facts, {});
@@ -133,7 +133,7 @@ int main() {
                    "explicit dit=nvfp4 selects nvfp4.base on sm_121");
     for (const gpu::Facts& non_sm120 : {rtx3090, rtx4090, h100, b200}) {
       const std::string err = check::error_of([&] { gpu::pick(non_sm120, explicit_nvfp4); });
-      check::require(err.find("weights=nvfp4") != std::string::npos,
+      check::require(err.find("weights=nvfp4") != std::string::npos && err.find("Blackwell") != std::string::npos,
                      "explicit dit=nvfp4 must fail cleanly outside sm_120/sm_121, got: " + err);
     }
     check::require(!check::error_of([&] {

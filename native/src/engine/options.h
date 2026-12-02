@@ -68,7 +68,7 @@ struct Options {
 
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir = {});
 
-std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir);
+std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir, bool prefer_nvfp4 = false);
 
 std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir);
 

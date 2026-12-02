@@ -432,24 +432,31 @@ std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir) 
   return {};
 }
 
-std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir) {
+std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir, bool prefer_nvfp4) {
   namespace fs = std::filesystem;
   if (models_dir.empty()) return {};
   const fs::path dir = models_dir / "diffusion_models";
   std::error_code ec;
   if (!fs::is_directory(dir, ec)) return {};
-  std::vector<fs::path> w4a4, others;
+  std::vector<fs::path> nvfp4, w4a4, others;
   for (const auto& entry : fs::directory_iterator(dir, ec)) {
     std::error_code f_ec;
     if (!fs::is_regular_file(entry.path(), f_ec)) continue;
     const std::string name = ascii_lower(entry.path().filename().string());
     if (!name.ends_with(".safetensors")) continue;
     if (name.find("minimax") == std::string::npos || name.find("h3") == std::string::npos) continue;
-    if (name.find("w4a4") != std::string::npos || name.find("int4") != std::string::npos) w4a4.push_back(entry.path());
-    else others.push_back(entry.path());
+    if (name.find("nvfp4") != std::string::npos) {
+      if (prefer_nvfp4) nvfp4.push_back(entry.path());
+    } else if (name.find("w4a4") != std::string::npos || name.find("int4") != std::string::npos) {
+      w4a4.push_back(entry.path());
+    } else {
+      others.push_back(entry.path());
+    }
   }
+  std::sort(nvfp4.begin(), nvfp4.end());
   std::sort(w4a4.begin(), w4a4.end());
   std::sort(others.begin(), others.end());
+  if (!nvfp4.empty()) return nvfp4.front();
   if (!w4a4.empty()) return w4a4.front();
   if (!others.empty()) return others.front();
   return {};
