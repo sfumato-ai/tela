@@ -235,4 +235,38 @@ inline void gemm_a8_reference_host(const std::uint8_t* qx, const std::uint8_t* s
   }
 }
 
+inline void add_low_rank_host(const float* x, const float* lora_down, const float* lora_up, int m, int n, int k,
+                              int rank, double* y_out) {
+  for (int mi = 0; mi < m; ++mi) {
+    double t[k_max_rank] = {};
+    for (int r = 0; r < rank; ++r) {
+      double acc = 0.0;
+      for (int c = 0; c < k; ++c) acc += double(x[std::size_t(mi) * k + c]) * double(lora_down[std::size_t(r) * k + c]);
+      t[r] = acc;
+    }
+    for (int ni = 0; ni < n; ++ni) {
+      double acc = 0.0;
+      for (int r = 0; r < rank; ++r) acc += t[r] * double(lora_up[std::size_t(ni) * rank + r]);
+      y_out[std::size_t(mi) * n + ni] += acc;
+    }
+  }
+}
+
+inline void unpack_mxfp8_scales_host(const std::uint8_t* packed, std::uint8_t* linear, int rows, int cols,
+                                     int s_stride = 0) {
+  const int blocks32 = cols / k_mxfp8_block;
+  const int k64 = scale_k64_count(cols);
+  const int stride = s_stride > 0 ? s_stride : mxfp8_scale_stride(rows);
+  const auto* src = reinterpret_cast<const std::uint16_t*>(packed);
+  for (int r = 0; r < rows; ++r) {
+    std::uint8_t* row_dst = linear + std::size_t(r) * blocks32;
+    for (int k = 0; k < k64; ++k) {
+      const std::uint16_t w = src[std::size_t(k) * stride + r];
+      const int b0 = k * 2;
+      if (b0 < blocks32) row_dst[b0] = static_cast<std::uint8_t>(w & 0xFFu);
+      if (b0 + 1 < blocks32) row_dst[b0 + 1] = static_cast<std::uint8_t>((w >> 8) & 0xFFu);
+    }
+  }
+}
+
 }

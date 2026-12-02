@@ -296,6 +296,34 @@ void test_choose_sf_weighted() {
     sum_w += e_w;
   }
   require(sum_w < sum_46, "choose_sf_weighted aggregate weighted MSE must strictly beat choose_sf_4over6");
+
+  float v_clip[16] = {6.0f, 3.5f, 3.5f, 3.5f, 3.5f, 3.5f, 3.5f, 3.5f,
+                      3.5f, 3.5f, 3.5f, 3.5f, 3.5f, 3.5f, 3.5f, 3.5f};
+  float a_clip[16];
+  for (int j = 0; j < 16; ++j) a_clip[j] = (j == 0) ? 0.01f : 100.0f;
+  const std::uint8_t sf_clip = linear::nvfp4::choose_sf_weighted(v_clip, a_clip, 6.0f, 1.0f);
+  const double e_div4 = weighted_mse(v_clip, a_clip, linear::nvfp4::encode_ue4m3(6.0f / 4.0f), 1.0f);
+  const double e_div5 = weighted_mse(v_clip, a_clip, linear::nvfp4::encode_ue4m3(6.0f / 5.0f), 1.0f);
+  const double e_div6 = weighted_mse(v_clip, a_clip, linear::nvfp4::encode_ue4m3(6.0f / 6.0f), 1.0f);
+  const double e_best = weighted_mse(v_clip, a_clip, sf_clip, 1.0f);
+  require(e_best < std::min({e_div4, e_div5, e_div6}),
+          "choose_sf_weighted with {6,5,4,3.5}+/-1 ULP must strictly beat {6,5,4} grid");
+}
+
+void test_v2_schema_constants_and_oracles() {
+  require(linear::nvfp4::k_default_rank == 32 && linear::nvfp4::k_max_rank == 64, "v2 rank constants");
+  require(linear::nvfp4::k_smooth_min == 0.125f && linear::nvfp4::k_smooth_max == 16.0f, "widened smooth clamp");
+  require(linear::nvfp4::k_hsvd_tikhonov_lambda == 0.01f && linear::nvfp4::k_hsvd_iters == 2, "HSVD defaults");
+  require(std::string_view(linear::nvfp4::k_calib_cache_tag) == linear::nvfp4::calib_cache_tag(0), "h0 cache tag");
+  require(std::string_view(linear::nvfp4::calib_cache_tag(16)) != linear::nvfp4::calib_cache_tag(0),
+          "h0 and h16 cache tags must differ");
+
+  std::vector<float> x = {1.0f, 2.0f, 3.0f, 4.0f};
+  std::vector<float> ld = {1.0f, 0.0f, 0.5f, 0.0f, 0.0f, 1.0f, 0.0f, -0.5f};
+  std::vector<float> lu = {2.0f, -1.0f, 0.5f, 3.0f};
+  std::vector<double> y(2, 10.0);
+  linear::nvfp4::add_low_rank_host(x.data(), ld.data(), lu.data(), 1, 2, 4, 2, y.data());
+  require(std::fabs(y[0] - 15.0) < 1e-12 && std::fabs(y[1] - 11.25) < 1e-12, "add_low_rank_host exact check");
 }
 
 void test_safetensors_nvfp4_detection() {
@@ -426,6 +454,7 @@ int main() {
     test_options();
     test_act_scales_option();
     test_choose_sf_weighted();
+    test_v2_schema_constants_and_oracles();
     test_safetensors_nvfp4_detection();
     test_mxfp8_and_nvfp4a8_host();
     test_4over6_and_hadamard16();
