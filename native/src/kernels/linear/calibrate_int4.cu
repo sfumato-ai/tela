@@ -13,8 +13,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <fstream>
@@ -378,6 +376,8 @@ int calibration_rank_for_block(int block_idx, int total_blocks) {
   return cfg.mid_rank;
 }
 
+float calibration_clip_w() { return hsvd_config().clip_w; }
+
 std::string compute_cache_key(const CacheKeyInputs& in, std::string_view tag_override) {
   Sha256 sha;
   if (!tag_override.empty()) {
@@ -621,171 +621,6 @@ Calibrator::RawDeviceOut Calibrator::calibrate_layer(float* w_fp32, const __nv_b
                       .lora_up = up_dev,
                       .lora_down_raw = d_dn_raw_,
                       .smooth_scale = smooth_dev};
-}
-
-W4A4StreamWriter::W4A4StreamWriter(const std::filesystem::path& final_path, const std::vector<LayerSpec>& layers,
-                                   int rank)
-    : final_path_(final_path), rank_(rank), group_size_(calibration_group_size()) {
-  init_stream({}, layers, "h3_svdquant_w4a4_v1", false, {});
-}
-
-W4A4StreamWriter::W4A4StreamWriter(const std::filesystem::path& final_path,
-                                   const std::vector<RawTensorSpec>& prefix_tensors,
-                                   const std::vector<LayerSpec>& layers, int rank, int group_size,
-                                   std::string_view format, bool self_contained,
-                                   const std::vector<std::pair<std::string, std::string>>& extra_meta)
-    : final_path_(final_path), rank_(rank), group_size_(group_size) {
-  init_stream(prefix_tensors, layers, format, self_contained, extra_meta);
-}
-
-void W4A4StreamWriter::init_stream(const std::vector<RawTensorSpec>& prefix_tensors,
-                                   const std::vector<LayerSpec>& layers, std::string_view format,
-                                   bool self_contained,
-                                   const std::vector<std::pair<std::string, std::string>>& extra_meta) {
-  if (group_size_ != 64 && group_size_ != 128 && group_size_ != 256)
-    throw std::runtime_error("w4a4 writer: unsupported group_size " + std::to_string(group_size_));
-  if (!final_path_.parent_path().empty()) std::filesystem::create_directories(final_path_.parent_path());
-  tmp_path_ = final_path_;
-  tmp_path_ += ".tmp." + std::to_string(os::process_id());
-
-  auto json_escape = [](std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-      if (c == '"' || c == '\\') out.push_back('\\');
-      out.push_back(c);
-    }
-    return out;
-  };
-
-  std::string hdr = "{\"__metadata__\":{\"clip_w\":\"" + std::format("{:.3g}", hsvd_config().clip_w) + "\",\"format\":\"" +
-                    json_escape(format) + "\",\"group_size\":\"" + std::to_string(group_size_) +
-                    "\",\"hadamard\":\"walsh\",\"rank\":\"" + std::to_string(rank_) +
-                    "\",\"smooth_alpha\":\"0.5\",\"smooth_stat\":\"rms\",\"symmetric_7\":\"False\"";
-  if (self_contained) hdr += ",\"self_contained\":\"true\"";
-  for (const auto& [k, v] : extra_meta)
-    hdr += ",\"" + json_escape(k) + "\":\"" + json_escape(v) + "\"";
-  hdr += "}";
-
-  std::uint64_t off = 0;
-  auto add_tensor = [&](const std::string& name, const char* dtype, const std::vector<std::int64_t>& shape,
-                        std::uint64_t bytes) {
-    hdr += ",\"" + json_escape(name) + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
-    for (std::size_t i = 0; i < shape.size(); ++i) {
-      if (i > 0) hdr += ',';
-      hdr += std::to_string(shape[i]);
-    }
-    hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + bytes) + "]}";
-    off += bytes;
-  };
-
-  for (const auto& t : prefix_tensors) add_tensor(t.name, t.dtype, t.shape, t.bytes);
-
-  std::size_t max_tensor = 0;
-  for (const auto& l : layers) {
-    if (l.k % group_size_ != 0)
-      throw std::runtime_error("w4a4 writer: k (" + std::to_string(l.k) + ") not divisible by group_size " +
-                               std::to_string(group_size_));
-    const std::uint64_t b_qw = std::uint64_t(l.n) * (l.k / 2);
-    const std::uint64_t b_ws = std::uint64_t(l.n) * (l.k / group_size_) * 2;
-    const int lr = l.rank > 0 ? l.rank : rank_;
-    const std::uint64_t b_lu = std::uint64_t(l.n) * lr * 2;
-    const std::uint64_t b_ld = std::uint64_t(lr) * l.k * 2;
-    const std::uint64_t b_sm = std::uint64_t(l.k) * 2;
-    add_tensor(l.prefix + ".q_weight", "U8", {l.n, l.k / 2}, b_qw);
-    add_tensor(l.prefix + ".w_scale", "F16", {l.n, l.k / group_size_}, b_ws);
-    add_tensor(l.prefix + ".lora_up", "BF16", {l.n, lr}, b_lu);
-    add_tensor(l.prefix + ".lora_down", "BF16", {lr, l.k}, b_ld);
-    add_tensor(l.prefix + ".smooth_scale", "BF16", {l.k}, b_sm);
-    max_tensor = std::max({max_tensor, static_cast<std::size_t>(b_qw), static_cast<std::size_t>(b_ws),
-                           static_cast<std::size_t>(b_lu), static_cast<std::size_t>(b_ld),
-                           static_cast<std::size_t>(b_sm)});
-  }
-  expected_bytes_ = off;
-  bytes_written_ = 0;
-  hdr += "}";
-
-  while (hdr.size() % 8 != 0) hdr.push_back(' ');
-
-  try {
-    fp_ = std::fopen(tmp_path_.string().c_str(), "wb");
-    if (!fp_) throw std::runtime_error("w4a4 writer: cannot open for write: " + tmp_path_.string());
-    io_buf_.resize(4ull << 20);
-    std::setvbuf(fp_, io_buf_.data(), _IOFBF, io_buf_.size());
-
-    const std::uint64_t hdr_len = hdr.size();
-    if (std::fwrite(&hdr_len, 8, 1, fp_) != 1 || std::fwrite(hdr.data(), 1, hdr.size(), fp_) != hdr.size())
-      throw std::runtime_error("w4a4 writer: failed writing header to " + tmp_path_.string());
-
-    host_stage_bytes_ = max_tensor;
-  } catch (...) {
-    if (fp_) {
-      std::fclose(fp_);
-      fp_ = nullptr;
-    }
-    std::error_code ec;
-    std::filesystem::remove(tmp_path_, ec);
-    throw;
-  }
-}
-
-W4A4StreamWriter::~W4A4StreamWriter() {
-  if (fp_) std::fclose(fp_);
-  if (!finished_ && !tmp_path_.empty()) {
-    std::error_code ec;
-    std::filesystem::remove(tmp_path_, ec);
-  }
-}
-
-void W4A4StreamWriter::write_host(const void* host_ptr, std::size_t bytes) {
-  if (bytes == 0) return;
-  if (std::fwrite(host_ptr, 1, bytes, fp_) != bytes)
-    throw std::runtime_error("w4a4 writer: host write failed on " + tmp_path_.string());
-  bytes_written_ += bytes;
-}
-
-void W4A4StreamWriter::write_dev(const void* dev_ptr, std::size_t bytes, cudaStream_t stream) {
-  if (bytes == 0) return;
-  if (!host_stage_ || bytes > host_stage_->size()) {
-    const std::size_t alloc_bytes = std::max(host_stage_bytes_, bytes);
-    const std::size_t avail = os::host_mem_available_bytes();
-    if (avail > 0 && alloc_bytes > avail / 2)
-      throw std::runtime_error("w4a4 writer: staging buffer (" + std::to_string(alloc_bytes) +
-                               " B) exceeds safe host memory budget (" + std::to_string(avail) + " B available)");
-    host_stage_.reset();
-    host_stage_ = std::make_unique<Pinned>(alloc_bytes);
-    host_stage_bytes_ = host_stage_->size();
-  }
-  CUDA_CHECK(cudaMemcpyAsync(host_stage_->data(), dev_ptr, bytes, cudaMemcpyDeviceToHost, stream));
-  gpu::sync_download(stream);
-  if (std::fwrite(host_stage_->data(), 1, bytes, fp_) != bytes)
-    throw std::runtime_error("w4a4 writer: device write failed on " + tmp_path_.string());
-  bytes_written_ += bytes;
-}
-
-void W4A4StreamWriter::write_layer(const LayerSpec& spec, const Calibrator::RawDeviceOut& raw, cudaStream_t stream) {
-  write_dev(raw.q_weight, std::size_t(spec.n) * (spec.k / 2), stream);
-  write_dev(raw.w_scale_nk, std::size_t(spec.n) * (spec.k / group_size_) * 2, stream);
-  const int lr = spec.rank > 0 ? spec.rank : rank_;
-  write_dev(raw.lora_up, std::size_t(spec.n) * lr * 2, stream);
-  write_dev(raw.lora_down_raw, std::size_t(lr) * spec.k * 2, stream);
-  write_dev(raw.smooth_scale, std::size_t(spec.k) * 2, stream);
-}
-
-void W4A4StreamWriter::finish() {
-  if (finished_) return;
-  if (bytes_written_ != expected_bytes_) {
-    throw std::runtime_error("w4a4 writer: byte count mismatch on " + tmp_path_.string() + " (wrote " +
-                             std::to_string(bytes_written_) + ", expected " + std::to_string(expected_bytes_) + ")");
-  }
-  if (std::fflush(fp_) != 0) throw std::runtime_error("w4a4 writer: fflush failed on " + tmp_path_.string());
-  if (std::fclose(fp_) != 0) {
-    fp_ = nullptr;
-    throw std::runtime_error("w4a4 writer: fclose failed on " + tmp_path_.string());
-  }
-  fp_ = nullptr;
-  std::filesystem::rename(tmp_path_, final_path_);
-  finished_ = true;
 }
 
 }

@@ -5,11 +5,10 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/math.h"
-#include "core/os.h"
+#include "core/ring.h"
 #include "core/safetensors.h"
 
 #include <algorithm>
-#include <format>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -156,14 +155,7 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, fl
     throw std::runtime_error(file.string() + ": contains no MiniMax-H3 transformer_blocks LoRA weights");
 
   constexpr std::size_t k_pin_headroom_bytes = std::size_t(512) << 20;
-  const std::size_t avail_bytes = os::host_mem_available_bytes();
-  if (avail_bytes > 0 && total_host + k_pin_headroom_bytes > avail_bytes) {
-    throw std::runtime_error(std::format(
-        "{}: ref-row LoRA needs {:.1f} MiB pinned host RAM + {:.0f} MiB headroom, only {:.1f} MiB available",
-        file.string(), double(total_host) / (1024.0 * 1024.0), double(k_pin_headroom_bytes) / (1024.0 * 1024.0),
-        double(avail_bytes) / (1024.0 * 1024.0)));
-  }
-  rb->pinned_ = std::make_unique<Pinned>(total_host);
+  rb->pinned_ = pin_checked(total_host, (file.string() + ": ref-row LoRA").c_str(), k_pin_headroom_bytes);
   const int n_threads = std::min<int>(8, std::max<int>(1, int(std::thread::hardware_concurrency())));
   std::vector<std::thread> workers;
   std::mutex err_mu;

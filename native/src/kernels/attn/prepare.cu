@@ -31,6 +31,40 @@ __device__ __forceinline__ void load_v(const Source& src, int e, int h, int lane
   unpack_bf16x4(*reinterpret_cast<const uint2*>(src.v + e * src.row_stride + h * src.head_stride + 4 * lane), v);
 }
 
+template <Path path>
+__device__ __forceinline__ void transpose_store_v(const __nv_bfloat16* sv, uint32_t* vt, float inv_scale,
+                                                  void* v_out, int h, int t, int tiles, int tid) {
+  // Bank-conflict-free V^T transpose: pack 4 keys/uint32 into vt[ch * 17 + g], then issue coalesced uint4 stores (avoids 32-way STS.8 conflicts).
+  uint32_t vq[tile / 4];
+  if (tid < head_dim) {
+#pragma unroll
+    for (int g = 0; g < tile / 4; ++g) {
+      uint32_t word = 0u;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float vf = __bfloat162float(sv[(g * 4 + j) * head_dim + tid]);
+        const uint32_t q = static_cast<uint32_t>(v_code(path, vf * inv_scale));
+        word |= q << (j * 8);
+      }
+      vq[g] = word;
+    }
+  }
+  __syncthreads();
+  if (tid < head_dim) {
+#pragma unroll
+    for (int g = 0; g < tile / 4; ++g) vt[tid * vt_stride + g] = vq[g];
+  }
+  __syncthreads();
+  unsigned char* v_dst = static_cast<unsigned char*>(v_out) + (std::size_t(h) * tiles + t) * (head_dim * tile);
+  const int c_sub = tid >> 2, q4 = tid & 3;
+#pragma unroll
+  for (int rep = 0; rep < 2; ++rep) {
+    const int ch = rep * 64 + c_sub;
+    const uint32_t* p = vt + ch * vt_stride + q4 * 4;
+    *reinterpret_cast<uint4*>(v_dst + ch * tile + q4 * 16) = make_uint4(p[0], p[1], p[2], p[3]);
+  }
+}
+
 __global__ void __launch_bounds__(warps * 32)
     sample_k_int8(const Source src, const std::int32_t* order, int rows, int tiles, int n_samples, DenseOperands ops) {
   const int h = blockIdx.x, s_idx = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -172,37 +206,7 @@ __global__ void __launch_bounds__(warps * 32)
   }
   __syncthreads();
 
-  uint32_t vq[tile / 4];
-  if (tid < head_dim) {
-    const float inv_u = inv_u_s[tid];
-#pragma unroll
-    for (int g = 0; g < tile / 4; ++g) {
-      uint32_t word = 0u;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const float vf = __bfloat162float(smem.sv[(g * 4 + j) * head_dim + tid]);
-        const uint32_t q = static_cast<uint32_t>(v_code(Path::mma_int8, vf * inv_u));
-        word |= q << (j * 8);
-      }
-      vq[g] = word;
-    }
-  }
-  __syncthreads();
-
-  if (tid < head_dim) {
-#pragma unroll
-    for (int g = 0; g < tile / 4; ++g) smem.vt[tid * vt_stride + g] = vq[g];
-  }
-  __syncthreads();
-
-  unsigned char* v_dst = static_cast<unsigned char*>(ops.v) + (std::size_t(h) * tiles + t) * (head_dim * tile);
-  const int c_sub = tid >> 2, q4 = tid & 3;
-#pragma unroll
-  for (int rep = 0; rep < 2; ++rep) {
-    const int ch = rep * 64 + c_sub;
-    const uint32_t* p = smem.vt + ch * vt_stride + q4 * 4;
-    *reinterpret_cast<uint4*>(v_dst + ch * tile + q4 * 16) = make_uint4(p[0], p[1], p[2], p[3]);
-  }
+  transpose_store_v<Path::mma_int8>(smem.sv, smem.vt, tid < head_dim ? inv_u_s[tid] : 0.f, ops.v, h, t, tiles, tid);
 }
 
 template <Path path>
@@ -318,37 +322,9 @@ __global__ void __launch_bounds__(warps * 32)
     if (lane == 0) ops.k_scale[at] = r < rows ? make_float2(scale, -12582912.f * scale) : make_float2(0.f, -3e38f);
   }
   if constexpr (path == Path::mma_fp8) {
-    // Bank-conflict-free V^T transpose: pack 4 keys/uint32 into vt[ch * 17 + g], then issue coalesced uint4 stores (avoids 32-way STS.8 conflicts).
     __syncthreads();
-    uint32_t vq[tile / 4];
-    if (tid < head_dim) {
-      const float inv_v = 1.f / ops.v_scale[h * head_dim + tid];
-#pragma unroll
-      for (int g = 0; g < tile / 4; ++g) {
-        uint32_t word = 0u;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const float vf = __bfloat162float(smem.sv[(g * 4 + j) * head_dim + tid]);
-          const uint32_t q = static_cast<uint32_t>(v_code(Path::mma_fp8, vf * inv_v));
-          word |= q << (j * 8);
-        }
-        vq[g] = word;
-      }
-    }
-    __syncthreads();
-    if (tid < head_dim) {
-#pragma unroll
-      for (int g = 0; g < tile / 4; ++g) smem.vt[tid * vt_stride + g] = vq[g];
-    }
-    __syncthreads();
-    unsigned char* v_dst = static_cast<unsigned char*>(ops.v) + (std::size_t(h) * tiles + t) * (head_dim * tile);
-    const int c_sub = tid >> 2, q4 = tid & 3;
-#pragma unroll
-    for (int rep = 0; rep < 2; ++rep) {
-      const int ch = rep * 64 + c_sub;
-      const uint32_t* p = smem.vt + ch * vt_stride + q4 * 4;
-      *reinterpret_cast<uint4*>(v_dst + ch * tile + q4 * 16) = make_uint4(p[0], p[1], p[2], p[3]);
-    }
+    transpose_store_v<Path::mma_fp8>(smem.sv, smem.vt, tid < head_dim ? 1.f / ops.v_scale[h * head_dim + tid] : 0.f,
+                                     ops.v, h, t, tiles, tid);
   }
 }
 

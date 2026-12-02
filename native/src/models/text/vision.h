@@ -23,8 +23,11 @@ struct VisionOut {
 };
 
 std::size_t vision_bytes(std::span<const Span> spans);
+std::size_t vision_bytes_budgeted(std::span<const Span> spans, int max_chunk_patches);
 void patchify(std::span<const Span> spans, void* rgb_scratch, float* out, cudaStream_t stream);
 
 void run_vision(Ring& ring, std::span<const Span> spans, void* scratch, const VisionOut& out, cudaStream_t stream);
+void run_vision_pieces(Ring& ring, int v_pieces, std::span<const Span> spans, void* scratch, const VisionOut& out,
+                       int max_chunk_patches, cudaStream_t stream);
 
 }

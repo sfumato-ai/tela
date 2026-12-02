@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "kernels/attn/common/ptx.cuh"
 #include "kernels/attn/rows.cuh"
 
 #include <cuda_fp16.h>
@@ -220,27 +221,6 @@ __device__ void sort_keys(Key* keys, int size) {
   }
 }
 
-__device__ __forceinline__ void ldsm4(unsigned (&r)[4], const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(unsigned(__cvta_generic_to_shared(p))));
-}
-__device__ __forceinline__ void ldsm4_trans(unsigned (&r)[4], const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(unsigned(__cvta_generic_to_shared(p))));
-}
-__device__ __forceinline__ void mma_bf16(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-__device__ __forceinline__ void mma_f16(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-
 constexpr int tile_stride = head_dim + 8;
 
 template <class Row, class Store>
@@ -275,11 +255,11 @@ __device__ void score_tile(const Row& row, __half* tile, const __half* wanted, c
   __syncwarp();
   float low[4] = {}, high[4] = {};
   for (int k = 0; k < head_dim / 16; ++k) {
-    unsigned a[4], b[4];
-    ldsm4(a, &tile[((lane & 7) + ((lane >> 3) & 1) * 8) * tile_stride + k * 16 + (lane >> 4) * 8]);
-    ldsm4(b, &wanted[(((lane >> 4) & 1) * 8 + (lane & 7)) * tile_stride + k * 16 + ((lane >> 3) & 1) * 8]);
-    mma_f16(low, a, b[0], b[1]);
-    mma_f16(high, a, b[2], b[3]);
+    std::uint32_t a[4], b[4];
+    ptx::ldsm4(a, ptx::to_smem(&tile[((lane & 7) + ((lane >> 3) & 1) * 8) * tile_stride + k * 16 + (lane >> 4) * 8]));
+    ptx::ldsm4(b, ptx::to_smem(&wanted[(((lane >> 4) & 1) * 8 + (lane & 7)) * tile_stride + k * 16 + ((lane >> 3) & 1) * 8]));
+    ptx::mma_f16(low, a, b[0], b[1]);
+    ptx::mma_f16(high, a, b[2], b[3]);
   }
 
   const int g = lane >> 2, t = lane & 3;
@@ -561,15 +541,15 @@ __global__ void __launch_bounds__(project_threads, 2)
     __syncwarp();
     float c[16][4] = {};
     for (int ks = 0; ks < head_dim / 16; ++ks) {
-      unsigned af[4];
-      ldsm4(af, &a[warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8][ks * 16 + (lane >> 4) * 8]);
+      std::uint32_t af[4];
+      ptx::ldsm4(af, ptx::to_smem(&a[warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8][ks * 16 + (lane >> 4) * 8]));
       const int blk_base = (ks * (ks + 1)) / 2;
 #pragma unroll
       for (int pair = 0; pair <= ks; ++pair) {
-        unsigned bf[4];
-        ldsm4_trans(bf, &l_tri[blk_base + pair][((lane & 7) + ((lane >> 3) & 1) * 8) * 16 + (lane >> 4) * 8]);
-        mma_bf16(c[2 * pair], af, bf[0], bf[1]);
-        mma_bf16(c[2 * pair + 1], af, bf[2], bf[3]);
+        std::uint32_t bf[4];
+        ptx::ldsm4_t(bf, ptx::to_smem(&l_tri[blk_base + pair][((lane & 7) + ((lane >> 3) & 1) * 8) * 16 + (lane >> 4) * 8]));
+        ptx::mma_bf16(c[2 * pair], af, bf[0], bf[1]);
+        ptx::mma_bf16(c[2 * pair + 1], af, bf[2], bf[3]);
       }
     }
     __syncwarp();

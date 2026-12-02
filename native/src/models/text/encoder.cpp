@@ -28,14 +28,6 @@
 
 namespace h3::text_encoder {
 
-std::size_t vision_bytes_budgeted(std::span<const Span> spans, int max_chunk_patches);
-void run_vision_pieces(Ring& ring, int v_pieces, std::span<const Span> spans, void* scratch, const VisionOut& out,
-                       int max_chunk_patches, cudaStream_t stream);
-void run_layer_budgeted(int index, const Layer& w, const Rows& r, const Scratch& attn_s, const Scratch& gate_s,
-                        const Scratch& down_s, int attn_chunk, int mlp_chunk_rows, bool is_single_kv_slot, cudaStream_t stream);
-void run_layer_w4_budgeted(int index, const LayerW4& w, const Rows& r, const Scratch& attn_s, const Scratch& gate_s,
-                           const Scratch& down_s, int attn_chunk, int mlp_chunk_rows, bool is_single_kv_slot, cudaStream_t stream);
-
 struct Encoder {
   Safetensors file;
   Tokenizer tokenizer;

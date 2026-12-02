@@ -2,53 +2,12 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/linear/convrot.cuh"
 
 #include <cstddef>
 
 namespace h3::vae {
 namespace {
-
-// Stride-17 SMEM pad (gcd(17, 32) = 1) eliminates bank conflicts in both 16x16 half-warp ConvRot transposes.
-
-__device__ __forceinline__ void rotate_group16(float (&v)[16], float* sm, int t, unsigned half_mask) {
-#pragma unroll
-  for (int r = 0; r < 16; ++r) sm[t * 17 + r] = v[r];
-  __syncwarp(half_mask);
-#pragma unroll
-  for (int r = 0; r < 16; ++r) v[r] = sm[r * 17 + t];
-  __syncwarp(half_mask);
-#pragma unroll
-  for (int d2 = 0; d2 < 4; ++d2) {
-    const float a0 = v[d2], a1 = v[d2 + 4], a2 = v[d2 + 8], a3 = v[d2 + 12];
-    const float s = (a0 + a1) + (a2 + a3);
-    v[d2] = s - 2.f * a3, v[d2 + 4] = s - 2.f * a2, v[d2 + 8] = s - 2.f * a1, v[d2 + 12] = s - 2.f * a0;
-  }
-#pragma unroll
-  for (int q = 0; q < 16; q += 4) {
-    const float a0 = v[q], a1 = v[q + 1], a2 = v[q + 2], a3 = v[q + 3];
-    const float s = (a0 + a2) + (a1 + a3);
-    v[q] = s - 2.f * a3, v[q + 1] = s - 2.f * a2, v[q + 2] = s - 2.f * a1, v[q + 3] = s - 2.f * a0;
-  }
-#pragma unroll
-  for (int r = 0; r < 16; ++r) sm[t * 17 + r] = v[r];
-  __syncwarp(half_mask);
-#pragma unroll
-  for (int r = 0; r < 16; ++r) v[r] = sm[r * 17 + t];
-  __syncwarp(half_mask);
-#pragma unroll
-  for (int d0 = 0; d0 < 4; ++d0) {
-    const float a0 = v[d0], a1 = v[d0 + 4], a2 = v[d0 + 8], a3 = v[d0 + 12];
-    const float s = (a0 + a1) + (a2 + a3);
-    v[d0] = s - 2.f * a3, v[d0 + 4] = s - 2.f * a2, v[d0 + 8] = s - 2.f * a1, v[d0 + 12] = s - 2.f * a0;
-  }
-#pragma unroll
-  for (int q = 0; q < 16; q += 4) {
-    const float a0 = v[q], a1 = v[q + 1], a2 = v[q + 2], a3 = v[q + 3];
-    const float s = (a0 + a1) + (a2 + a3);
-    v[q] = (s - 2.f * a3) * 0.0625f, v[q + 1] = (s - 2.f * a2) * 0.0625f;
-    v[q + 2] = (s - 2.f * a1) * 0.0625f, v[q + 3] = (s - 2.f * a0) * 0.0625f;
-  }
-}
 
 __device__ __forceinline__ void load_f4x4(const float* p, float (&dst)[16]) {
 #pragma unroll
@@ -62,7 +21,7 @@ __global__ void __launch_bounds__(128)
 add_scaled_rms_norm_quant_kernel(__half* __restrict__ x, const __nv_bfloat16* __restrict__ y,
                                  const float* __restrict__ scale, const float* __restrict__ next_norm,
                                  std::int8_t* __restrict__ q_codes, float* __restrict__ q_scale) {
-  __shared__ float smem[8 * 16 * 17];
+  __shared__ float smem[8 * linear::k_convrot_group16_smem_stride];
   __shared__ float wbuf_ss[4], wbuf_peak[4];
   const int row = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int hw = tid >> 4, t = tid & 15;
@@ -109,7 +68,7 @@ add_scaled_rms_norm_quant_kernel(__half* __restrict__ x, const __nv_bfloat16* __
 #pragma unroll
   for (int i = 0; i < 16; ++i) v[i] *= rstd * nw[i];
 
-  rotate_group16(v, smem + hw * (16 * 17), t, half_mask);
+  linear::rotate_group16(v, smem + hw * linear::k_convrot_group16_smem_stride, t, half_mask);
 
   float peak = 0.f;
 #pragma unroll
@@ -245,7 +204,7 @@ void launch_quantize_weight_w4a4(const float* w_f32, int rows, int cols, int gro
   CUDA_CHECK(cudaGetLastError());
 }
 
-void launch_rms_norm_quant_int4(int rows, int  , const __half* x, const float* norm_w,
+void launch_rms_norm_quant_int4(int rows, int, const __half* x, const float* norm_w,
                                 std::uint8_t* q_codes, __half* q_scale_gn, int scale_stride, cudaStream_t stream) {
   rms_norm_quant_int4_kernel<128><<<rows, 256, 0, stream>>>(x, norm_w, q_codes, q_scale_gn, scale_stride);
   CUDA_CHECK(cudaGetLastError());

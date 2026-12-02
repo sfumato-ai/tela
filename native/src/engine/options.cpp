@@ -291,8 +291,6 @@ bool apply_model_option(Options& options, std::string_view key, std::string_view
     if (low.empty() || low == "16" || low == "on" || low == "1" || low == "true") options.is_nvfp4_hadamard = true;
     else if (low == "none" || low == "off" || low == "0" || low == "false") options.is_nvfp4_hadamard = false;
     else fail(key, value, "must be one of 16 none on off");
-  } else if (key == "no_hadamard" || key == "no-hadamard") {
-    options.is_nvfp4_hadamard = !parse_toggle(key, value);
   } else return false;
   return true;
 }

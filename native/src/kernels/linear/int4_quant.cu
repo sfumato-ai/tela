@@ -5,11 +5,12 @@
 
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
-namespace h3::linear::int4 {
+namespace h3::linear {
 namespace {
 
-using namespace detail;
+using namespace int4::detail;
 
 constexpr int kWarpsQuant = 7;
 constexpr int kQWarpsPerBlock = kWarpsQuant * 4;
@@ -25,6 +26,30 @@ struct NormArgs {
   int stride, count;
   const norm::Range* ranges;
 };
+
+template <bool ActS8, int GroupSize>
+__device__ __forceinline__ __half quantize_store_lane(
+    const float (&v)[8], std::conditional_t<ActS8, std::int8_t, std::uint8_t>* q_codes,
+    int row, int col, int cols, bool valid = true) {
+  __half s_h;
+  if constexpr (ActS8) {
+    const uint2 pk = quantize_group_s8_pack<GroupSize>(v, s_h);
+    if (valid) *reinterpret_cast<uint2*>(q_codes + std::size_t(row) * cols + col) = pk;
+  } else {
+    const std::uint32_t pk = quantize_group_pack<GroupSize>(v, 1.f, s_h);
+    if (valid) *reinterpret_cast<std::uint32_t*>(q_codes + std::size_t(row) * (cols >> 1) + (col >> 1)) = pk;
+  }
+  return s_h;
+}
+
+__device__ __forceinline__ void write_scale_with_tail(__half* s_x_gn, int g, int row, int rows,
+                                                      int scale_stride, __half s_h) {
+  s_x_gn[std::size_t(g) * scale_stride + row] = s_h;
+  if (row == rows - 1) {
+    for (int pad = rows; pad < scale_stride; ++pad)
+      s_x_gn[std::size_t(g) * scale_stride + pad] = __float2half(0.f);
+  }
+}
 
 __global__ void transpose_scale_kernel(const __half* __restrict__ src_nk, __half* __restrict__ dst_gn, int rows,
                                        int groups) {
@@ -313,10 +338,11 @@ __global__ void __launch_bounds__(256, 3)
 }
 
 // Stages full 32x256 L_down in one cp.async batch (2 barriers/group) with split-K HMMA in 24.6 KB SMEM (4 CTAs/SM, 0 spills).
-template <bool HasNorm, bool HasResidual>
+template <bool ActS8, bool HasNorm, bool HasResidual>
 __global__ void __launch_bounds__(256, 4)
     fused_q256_lora_down_r32_kernel(__nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,
-                                    const __nv_bfloat16* __restrict__ l_down, std::uint8_t* __restrict__ q_x,
+                                    const __nv_bfloat16* __restrict__ l_down,
+                                    std::conditional_t<ActS8, std::int8_t, std::uint8_t>* __restrict__ q_x,
                                     __half* __restrict__ s_x, __nv_bfloat16* __restrict__ t_out, NormArgs norm_a,
                                     int begin, int rows, int cols, int scale_stride) {
   constexpr int kBMQ = 16, kR = 32, kBKQ = 256;
@@ -454,12 +480,8 @@ __global__ void __launch_bounds__(256, 4)
 #pragma unroll
       for (int j = 0; j < 8; ++j) v[j] *= inv_sm[j];
       walsh_hadamard<256>(v, lane);
-      __half s_h;
-      const std::uint32_t pk = quantize_group_pack<256>(v, 1.f, s_h);
-      if (local_row < rows) {
-        *reinterpret_cast<std::uint32_t*>(q_x + std::size_t(local_row) * (cols >> 1) + (k0 >> 1) + lane * 4) = pk;
-        if (lane == 0) sSc[lr] = s_h;
-      }
+      const __half s_h = quantize_store_lane<ActS8, 256>(v, q_x, local_row, k0 + lane * 8, cols, local_row < rows);
+      if (local_row < rows && lane == 0) sSc[lr] = s_h;
     }
 
     cp_async_wait<0>();
@@ -505,11 +527,12 @@ __global__ void __launch_bounds__(256, 4)
   }
 }
 
-template <bool IsSwiGLU, int GroupSize>
+template <bool ActS8, bool IsSwiGLU, int GroupSize>
 __global__ void __launch_bounds__(kWarpsQuant * 32)
-    quantize_act_int4_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,
-                             std::uint8_t* __restrict__ q_codes, __half* __restrict__ s_x_gn,
-                             __nv_bfloat16* __restrict__ swiglu_out, int rows, int cols, int scale_stride) {
+    quantize_act_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,
+                        std::conditional_t<ActS8, std::int8_t, std::uint8_t>* __restrict__ q_codes,
+                        __half* __restrict__ s_x_gn, __nv_bfloat16* __restrict__ swiglu_out, int rows, int cols,
+                        int scale_stride) {
   constexpr int kLanesPerGrp = GroupSize / 8;
   constexpr int kGrpsPerBlock = (kWarpsQuant * 32) / kLanesPerGrp;
   const int row = blockIdx.x;
@@ -535,24 +558,18 @@ __global__ void __launch_bounds__(kWarpsQuant * 32)
       for (int j = 0; j < 8; ++j) v[j] /= sm[j];
     }
     walsh_hadamard<GroupSize>(v, tg);
-    __half s_h;
-    const std::uint32_t packed = quantize_group_pack<GroupSize>(v, 1.f, s_h);
-    *reinterpret_cast<std::uint32_t*>(q_codes + std::size_t(row) * (cols / 2) + col / 2) = packed;
-    if (tg == 0) {
-      s_x_gn[std::size_t(g) * scale_stride + row] = s_h;
-      if (row == rows - 1) {
-        for (int pad = rows; pad < scale_stride; ++pad)
-          s_x_gn[std::size_t(g) * scale_stride + pad] = __float2half(0.f);
-      }
-    }
+    const __half s_h = quantize_store_lane<ActS8, GroupSize>(v, q_codes, row, col, cols);
+    if (tg == 0) write_scale_with_tail(s_x_gn, g, row, rows, scale_stride, s_h);
   }
 }
 
-template <int Passes, bool HasResidual, int GroupSize>
+template <bool ActS8, int Passes, bool HasResidual, int GroupSize>
 __global__ void __launch_bounds__(kWarpsQuant * 32, 2)
-    quantize_norm_int4_kernel(NormArgs a, __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,
-                              int begin, std::uint8_t* __restrict__ q_codes, __half* __restrict__ s_x_gn,
-                              __nv_bfloat16* __restrict__ norm_out, int cols, int scale_stride) {
+    quantize_norm_kernel(NormArgs a, __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,
+                         int begin, int rows,
+                         std::conditional_t<ActS8, std::int8_t, std::uint8_t>* __restrict__ q_codes,
+                         __half* __restrict__ s_x_gn, __nv_bfloat16* __restrict__ norm_out, int cols,
+                         int scale_stride) {
   constexpr int kLanesPerGrp = GroupSize / 8;
   constexpr int kGrpsPerBlock = (kWarpsQuant * 32) / kLanesPerGrp;
   __shared__ float warp_sum[kWarpsQuant];
@@ -629,32 +646,197 @@ __global__ void __launch_bounds__(kWarpsQuant * 32, 2)
       for (int j = 0; j < 8; ++j) v[j] /= sm[j];
     }
     walsh_hadamard<GroupSize>(v, tg);
-    __half s_h;
-    const std::uint32_t packed = quantize_group_pack<GroupSize>(v, 1.f, s_h);
-    *reinterpret_cast<std::uint32_t*>(q_codes + std::size_t(local_row) * (cols / 2) + col / 2) = packed;
-    if (tg == 0) s_x_gn[std::size_t(g) * scale_stride + local_row] = s_h;
+    const __half s_h = quantize_store_lane<ActS8, GroupSize>(v, q_codes, local_row, col, cols);
+    if (tg == 0) write_scale_with_tail(s_x_gn, g, local_row, rows, scale_stride, s_h);
   }
 }
 
-template <int Passes, int GroupSize>
+template <bool ActS8, int Passes, int GroupSize>
 void launch_quantize_norm_generic(int passes, NormArgs a, bool has_residual, __nv_bfloat16* x,
-                                  const __nv_bfloat16* smooth_scale, int begin, int rows, std::uint8_t* codes,
-                                  __half* s_x, __nv_bfloat16* norm_out, int cols, int scale_stride,
-                                  cudaStream_t stream) {
+                                  const __nv_bfloat16* smooth_scale, int begin, int rows,
+                                  std::conditional_t<ActS8, std::int8_t, std::uint8_t>* codes, __half* s_x,
+                                  __nv_bfloat16* norm_out, int cols, int scale_stride, cudaStream_t stream) {
   if (passes == Passes) {
     if (has_residual)
-      quantize_norm_int4_kernel<Passes, true, GroupSize><<<rows, kWarpsQuant * 32, 0, stream>>>(
-          a, x, smooth_scale, begin, codes, s_x, norm_out, cols, scale_stride);
+      quantize_norm_kernel<ActS8, Passes, true, GroupSize><<<rows, kWarpsQuant * 32, 0, stream>>>(
+          a, x, smooth_scale, begin, rows, codes, s_x, norm_out, cols, scale_stride);
     else
-      quantize_norm_int4_kernel<Passes, false, GroupSize><<<rows, kWarpsQuant * 32, 0, stream>>>(
-          a, x, smooth_scale, begin, codes, s_x, norm_out, cols, scale_stride);
+      quantize_norm_kernel<ActS8, Passes, false, GroupSize><<<rows, kWarpsQuant * 32, 0, stream>>>(
+          a, x, smooth_scale, begin, rows, codes, s_x, norm_out, cols, scale_stride);
     CUDA_CHECK(cudaGetLastError());
   } else if constexpr (Passes < kMaxNormPasses) {
-    launch_quantize_norm_generic<Passes + 1, GroupSize>(passes, a, has_residual, x, smooth_scale, begin, rows, codes,
-                                                        s_x, norm_out, cols, scale_stride, stream);
+    launch_quantize_norm_generic<ActS8, Passes + 1, GroupSize>(passes, a, has_residual, x, smooth_scale, begin, rows,
+                                                               codes, s_x, norm_out, cols, scale_stride, stream);
   } else {
-    throw std::runtime_error("int4 quantize_norm: " + std::to_string(cols) + " cols exceed limit");
+    throw std::runtime_error(std::string(ActS8 ? "w4a8" : "int4") + " quantize_norm: " + std::to_string(cols) +
+                             " cols exceed limit");
   }
+}
+
+template <bool ActS8>
+std::size_t coded_bytes_impl(Input input, int rows, int cols, int rank, int group) {
+  const int stride = align_stride(rows);
+  const int grp = (group == 256) ? 256 : ((group == 128) ? 128 : 64);
+  const std::size_t code_bytes = ActS8 ? (std::size_t(rows) * cols) : (std::size_t(rows) * (cols / 2));
+  std::size_t off = 0;
+  off = round_up(off + code_bytes, std::size_t(128));
+  off = round_up(off + std::size_t(cols / grp) * stride * sizeof(__half), std::size_t(128));
+  off = round_up(off + std::size_t(rows) * rank * sizeof(__nv_bfloat16), std::size_t(128));
+  if (input == Input::swiglu) off = round_up(off + std::size_t(rows) * cols * sizeof(__nv_bfloat16), std::size_t(128));
+  return off;
+}
+
+template <bool ActS8>
+Coded quantize_impl(Input input, const __nv_bfloat16* x, int rows, int cols, const Weight& w, void* memory,
+                    cudaStream_t stream) {
+  using CodeT = std::conditional_t<ActS8, std::int8_t, std::uint8_t>;
+  constexpr const char* kTag = ActS8 ? "w4a8" : "int4";
+  const int grp = (w.group_size == 256) ? 256 : ((w.group_size == 128) ? 128 : 64);
+  if (cols % grp != 0) throw std::runtime_error(std::string(kTag) + " quantize: cols must be divisible by group_size");
+  const int stride = align_stride(rows);
+  int4::detail::Bump bump{static_cast<std::uint8_t*>(memory)};
+  auto* codes = bump.take<CodeT>(ActS8 ? (std::size_t(rows) * cols) : (std::size_t(rows) * (cols / 2)));
+  auto* s_x = bump.take<__half>(std::size_t(cols / grp) * stride);
+  auto* lora_t = bump.take<__nv_bfloat16>(std::size_t(rows) * w.rank);
+  __nv_bfloat16* swiglu_buf =
+      (input == Input::swiglu) ? bump.take<__nv_bfloat16>(std::size_t(rows) * cols) : nullptr;
+
+  if (rows > 0) {
+    const bool fused_128 = !ActS8 && input == Input::plain && grp == 128 && w.rank == 64 && w.lora_down != nullptr;
+    if (input == Input::plain && grp == 256 && w.rank == 32 && w.lora_down != nullptr) {
+      const int grid = (rows + 15) / 16;
+      NormArgs dummy{};
+      fused_q256_lora_down_r32_kernel<ActS8, false, false><<<grid, 256, 0, stream>>>(
+          const_cast<__nv_bfloat16*>(x), w.smooth_scale, w.lora_down, codes, s_x, lora_t, dummy, 0, rows, cols, stride);
+      CUDA_CHECK(cudaGetLastError());
+    } else if (fused_128) {
+      if constexpr (!ActS8) {
+        const int grid = (rows + 31) / 32;
+        NormArgs dummy{};
+        fused_q128_lora_down_kernel<false, false><<<grid, 256, 0, stream>>>(
+            const_cast<__nv_bfloat16*>(x), w.smooth_scale, w.lora_down, codes, s_x, lora_t, dummy, 0, rows, cols, stride);
+        CUDA_CHECK(cudaGetLastError());
+      }
+    } else {
+#ifndef TELA_W4A4_BUILDING_SHARED
+      if (input == Input::plain && w.lora_down != nullptr)
+        perf::state().note(ActS8 ? "w4a8_unfused_quant" : "int4_unfused_quant",
+                           "group/rank mismatch; unfused quant + cublasLt lora_down");
+#endif
+      auto launch_act = [&]<int G>() {
+        if (input == Input::swiglu)
+          quantize_act_kernel<ActS8, true, G><<<rows, kWarpsQuant * 32, 0, stream>>>(
+              x, w.smooth_scale, codes, s_x, swiglu_buf, rows, cols, stride);
+        else
+          quantize_act_kernel<ActS8, false, G><<<rows, kWarpsQuant * 32, 0, stream>>>(
+              x, w.smooth_scale, codes, s_x, nullptr, rows, cols, stride);
+      };
+      if (grp == 256) launch_act.template operator()<256>();
+      else if (grp == 128) launch_act.template operator()<128>();
+      else launch_act.template operator()<64>();
+      CUDA_CHECK(cudaGetLastError());
+      run_lora_down(input == Input::swiglu ? swiglu_buf : x, w, rows, lora_t, stream);
+    }
+  }
+  return Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, w.rank, grp};
+}
+
+template <bool ActS8>
+Coded quantize_norm_impl(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols, const Weight& w,
+                         void* memory, __nv_bfloat16* smooth_out, cudaStream_t stream) {
+  using CodeT = std::conditional_t<ActS8, std::int8_t, std::uint8_t>;
+  constexpr const char* kTag = ActS8 ? "w4a8" : "int4";
+  const int grp = (w.group_size == 256) ? 256 : ((w.group_size == 128) ? 128 : 64);
+  if (cols % grp != 0)
+    throw std::runtime_error(std::string(kTag) + " quantize_norm: cols must be divisible by group_size");
+  const int stride = align_stride(rows);
+  int4::detail::Bump bump{static_cast<std::uint8_t*>(memory)};
+  auto* codes = bump.take<CodeT>(ActS8 ? (std::size_t(rows) * cols) : (std::size_t(rows) * (cols / 2)));
+  auto* s_x = bump.take<__half>(std::size_t(cols / grp) * stride);
+  auto* lora_t = bump.take<__nv_bfloat16>(std::size_t(rows) * w.rank);
+
+  if (rows > 0) {
+    const NormArgs args{norm.weight,
+                        norm.eps,
+                        norm.shift,
+                        norm.scale,
+                        norm.residual ? norm.residual->gate : nullptr,
+                        norm.residual ? norm.residual->y : nullptr,
+                        norm.stride,
+                        norm.count,
+                        norm.ranges};
+    const bool has_res = norm.residual.has_value();
+    const bool fused_128 = !ActS8 && grp == 128 && w.rank == 64 && w.lora_down != nullptr;
+    if (grp == 256 && w.rank == 32 && w.lora_down != nullptr) {
+      const int grid = (rows + 15) / 16;
+      if (has_res)
+        fused_q256_lora_down_r32_kernel<ActS8, true, true><<<grid, 256, 0, stream>>>(
+            x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride);
+      else
+        fused_q256_lora_down_r32_kernel<ActS8, true, false><<<grid, 256, 0, stream>>>(
+            x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride);
+      CUDA_CHECK(cudaGetLastError());
+    } else if (fused_128) {
+      if constexpr (!ActS8) {
+        const int grid = (rows + 31) / 32;
+        if (has_res)
+          fused_q128_lora_down_kernel<true, true><<<grid, 256, 0, stream>>>(
+              x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride);
+        else
+          fused_q128_lora_down_kernel<true, false><<<grid, 256, 0, stream>>>(
+              x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride);
+        CUDA_CHECK(cudaGetLastError());
+      }
+    } else {
+#ifndef TELA_W4A4_BUILDING_SHARED
+      if (w.lora_down != nullptr)
+        perf::state().note(ActS8 ? "w4a8_unfused_quant_norm" : "int4_unfused_quant_norm",
+                           "group/rank mismatch; unfused quant_norm + cublasLt lora_down");
+#endif
+      const int groups = cols / grp;
+      const int grps_per_blk = (grp == 256) ? kFWarpsPerBlock : ((grp == 128) ? kHWarpsPerBlock : kQWarpsPerBlock);
+      const int passes = (groups + grps_per_blk - 1) / grps_per_blk;
+      auto launch_norm = [&]<int G>() {
+        launch_quantize_norm_generic<ActS8, 1, G>(passes, args, has_res, x, w.smooth_scale, begin, rows, codes, s_x,
+                                                  smooth_out, cols, stride, stream);
+      };
+      if (grp == 256) launch_norm.template operator()<256>();
+      else if (grp == 128) launch_norm.template operator()<128>();
+      else launch_norm.template operator()<64>();
+      run_lora_down(smooth_out, w, rows, lora_t, stream);
+    }
+  }
+  return Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, w.rank, grp};
+}
+
+template <class Launch>
+void dispatch_residual_groups(int rows, int cols, int group, const char* op, Launch&& launch) {
+  if (group != 64 && group != 128 && group != 256)
+    throw std::runtime_error("int4: unsupported group_size " + std::to_string(group));
+  if (cols % group != 0) throw std::runtime_error(std::string("int4 ") + op + ": cols must be divisible by group");
+  const int total = rows * (cols / group);
+  if (group == 256) launch.template operator()<256>((total + 7) / 8);
+  else if (group == 128) launch.template operator()<128>((total + 15) / 16);
+  else launch.template operator()<64>((total + 31) / 32);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+}
+
+namespace int4 {
+
+namespace detail {
+
+void launch_quantize_act(const __nv_bfloat16* x, const __nv_bfloat16* smooth_scale, std::uint8_t* codes, __half* s_x,
+                         int rows, int cols, int scale_stride, int group_size, cudaStream_t stream) {
+  auto launch = [&]<int G>() {
+    quantize_act_kernel<false, false, G><<<rows, kWarpsQuant * 32, 0, stream>>>(
+        x, smooth_scale, codes, s_x, nullptr, rows, cols, scale_stride);
+  };
+  if (group_size == 256) launch.template operator()<256>();
+  else if (group_size == 128) launch.template operator()<128>();
+  else launch.template operator()<64>();
+  CUDA_CHECK(cudaGetLastError());
 }
 
 }
@@ -674,7 +856,7 @@ std::size_t weight_bytes(int rows, int cols, int rank, int group) {
 
 Weight place_weight(void* memory, int rows, int cols, int rank, int group) {
   if (group != 64 && group != 128 && group != 256) throw std::runtime_error("int4: unsupported group_size " + std::to_string(group));
-  Bump bump{static_cast<std::uint8_t*>(memory)};
+  int4::detail::Bump bump{static_cast<std::uint8_t*>(memory)};
   Weight w;
   w.codes = bump.take<std::uint8_t>(std::size_t(rows) * (cols / 2));
   w.w_scale = bump.take<__half>(std::size_t(cols / group) * rows);
@@ -716,135 +898,17 @@ void prepare_weight(const __half* w_scale_nk, const __nv_bfloat16* lora_down_raw
 }
 
 std::size_t coded_bytes(Input input, int rows, int cols, int rank, int group) {
-  const int stride = align_stride(rows);
-  const int grp = (group == 256) ? 256 : ((group == 128) ? 128 : 64);
-  std::size_t off = 0;
-  off = round_up(off + std::size_t(rows) * (cols / 2), std::size_t(128));
-  off = round_up(off + std::size_t(cols / grp) * stride * sizeof(__half), std::size_t(128));
-  off = round_up(off + std::size_t(rows) * rank * sizeof(__nv_bfloat16), std::size_t(128));
-  if (input == Input::swiglu) off = round_up(off + std::size_t(rows) * cols * sizeof(__nv_bfloat16), std::size_t(128));
-  return off;
+  return coded_bytes_impl<false>(input, rows, cols, rank, group);
 }
 
 Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, const Weight& w, void* memory,
                cudaStream_t stream) {
-  const int grp = (w.group_size == 256) ? 256 : ((w.group_size == 128) ? 128 : 64);
-  if (cols % grp != 0) throw std::runtime_error("int4 quantize: cols must be divisible by group_size");
-  const int stride = align_stride(rows);
-  Bump bump{static_cast<std::uint8_t*>(memory)};
-  auto* codes = bump.take<std::uint8_t>(std::size_t(rows) * (cols / 2));
-  auto* s_x = bump.take<__half>(std::size_t(cols / grp) * stride);
-  auto* lora_t = bump.take<__nv_bfloat16>(std::size_t(rows) * w.rank);
-  __nv_bfloat16* swiglu_buf =
-      (input == Input::swiglu) ? bump.take<__nv_bfloat16>(std::size_t(rows) * cols) : nullptr;
-
-  if (rows > 0) {
-    if (input == Input::plain && grp == 256 && w.rank == 32 && w.lora_down != nullptr) {
-      const int grid = (rows + 15) / 16;
-      NormArgs dummy{};
-      fused_q256_lora_down_r32_kernel<false, false><<<grid, 256, 0, stream>>>(
-          const_cast<__nv_bfloat16*>(x), w.smooth_scale, w.lora_down, codes, s_x, lora_t, dummy, 0, rows, cols, stride);
-      CUDA_CHECK(cudaGetLastError());
-    } else if (input == Input::plain && grp == 128 && w.rank == 64 && w.lora_down != nullptr) {
-      const int grid = (rows + 31) / 32;
-      NormArgs dummy{};
-      fused_q128_lora_down_kernel<false, false><<<grid, 256, 0, stream>>>(
-          const_cast<__nv_bfloat16*>(x), w.smooth_scale, w.lora_down, codes, s_x, lora_t, dummy, 0, rows, cols, stride);
-      CUDA_CHECK(cudaGetLastError());
-    } else {
-#ifndef TELA_W4A4_BUILDING_SHARED
-      if (input == Input::plain && w.lora_down != nullptr)
-        perf::state().note("int4_unfused_quant", "group/rank mismatch; unfused quant + cublasLt lora_down");
-#endif
-      auto launch_act = [&]<int G>() {
-        if (input == Input::swiglu)
-          quantize_act_int4_kernel<true, G><<<rows, kWarpsQuant * 32, 0, stream>>>(x, w.smooth_scale, codes, s_x, swiglu_buf, rows, cols, stride);
-        else
-          quantize_act_int4_kernel<false, G><<<rows, kWarpsQuant * 32, 0, stream>>>(x, w.smooth_scale, codes, s_x, nullptr, rows, cols, stride);
-      };
-      if (grp == 256) launch_act.template operator()<256>();
-      else if (grp == 128) launch_act.template operator()<128>();
-      else launch_act.template operator()<64>();
-      CUDA_CHECK(cudaGetLastError());
-      run_lora_down(input == Input::swiglu ? swiglu_buf : x, w, rows, lora_t, stream);
-    }
-  }
-  return Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, w.rank, grp};
+  return quantize_impl<false>(input, x, rows, cols, w, memory, stream);
 }
 
 Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols, const Weight& w, void* memory,
                     __nv_bfloat16* smooth_out, cudaStream_t stream) {
-  const int grp = (w.group_size == 256) ? 256 : ((w.group_size == 128) ? 128 : 64);
-  if (cols % grp != 0) throw std::runtime_error("int4 quantize_norm: cols must be divisible by group_size");
-  const int stride = align_stride(rows);
-  Bump bump{static_cast<std::uint8_t*>(memory)};
-  auto* codes = bump.take<std::uint8_t>(std::size_t(rows) * (cols / 2));
-  auto* s_x = bump.take<__half>(std::size_t(cols / grp) * stride);
-  auto* lora_t = bump.take<__nv_bfloat16>(std::size_t(rows) * w.rank);
-
-  if (rows > 0) {
-    const NormArgs args{norm.weight,
-                        norm.eps,
-                        norm.shift,
-                        norm.scale,
-                        norm.residual ? norm.residual->gate : nullptr,
-                        norm.residual ? norm.residual->y : nullptr,
-                        norm.stride,
-                        norm.count,
-                        norm.ranges};
-    if (grp == 256 && w.rank == 32 && w.lora_down != nullptr) {
-      const int grid = (rows + 15) / 16;
-      if (norm.residual.has_value())
-        fused_q256_lora_down_r32_kernel<true, true><<<grid, 256, 0, stream>>>(
-            x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride);
-      else
-        fused_q256_lora_down_r32_kernel<true, false><<<grid, 256, 0, stream>>>(
-            x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride);
-      CUDA_CHECK(cudaGetLastError());
-    } else if (grp == 128 && w.rank == 64 && w.lora_down != nullptr) {
-      const int grid = (rows + 31) / 32;
-      if (norm.residual.has_value())
-        fused_q128_lora_down_kernel<true, true><<<grid, 256, 0, stream>>>(
-            x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride);
-      else
-        fused_q128_lora_down_kernel<true, false><<<grid, 256, 0, stream>>>(
-            x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride);
-      CUDA_CHECK(cudaGetLastError());
-    } else {
-#ifndef TELA_W4A4_BUILDING_SHARED
-      if (w.lora_down != nullptr)
-        perf::state().note("int4_unfused_quant_norm", "group/rank mismatch; unfused quant_norm + cublasLt lora_down");
-#endif
-      const int groups = cols / grp;
-      const int grps_per_blk = (grp == 256) ? kFWarpsPerBlock : ((grp == 128) ? kHWarpsPerBlock : kQWarpsPerBlock);
-      const int passes = (groups + grps_per_blk - 1) / grps_per_blk;
-      if (grp == 256)
-        launch_quantize_norm_generic<1, 256>(passes, args, norm.residual.has_value(), x, w.smooth_scale, begin, rows,
-                                             codes, s_x, smooth_out, cols, stride, stream);
-      else if (grp == 128)
-        launch_quantize_norm_generic<1, 128>(passes, args, norm.residual.has_value(), x, w.smooth_scale, begin, rows,
-                                             codes, s_x, smooth_out, cols, stride, stream);
-      else
-        launch_quantize_norm_generic<1, 64>(passes, args, norm.residual.has_value(), x, w.smooth_scale, begin, rows,
-                                            codes, s_x, smooth_out, cols, stride, stream);
-      run_lora_down(smooth_out, w, rows, lora_t, stream);
-    }
-  }
-  return Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, w.rank, grp};
-}
-
-namespace {
-template <class Launch>
-void dispatch_residual_groups(int rows, int cols, int group, const char* op, Launch&& launch) {
-  if (group != 64 && group != 128 && group != 256)
-    throw std::runtime_error("int4: unsupported group_size " + std::to_string(group));
-  if (cols % group != 0) throw std::runtime_error(std::string("int4 ") + op + ": cols must be divisible by group");
-  const int total = rows * (cols / group);
-  if (group == 256) launch.template operator()<256>((total + 7) / 8);
-  else if (group == 128) launch.template operator()<128>((total + 15) / 16);
-  else launch.template operator()<64>((total + 31) / 32);
-  CUDA_CHECK(cudaGetLastError());
-}
+  return quantize_norm_impl<false>(norm, x, begin, rows, cols, w, memory, smooth_out, stream);
 }
 
 void quantize_residual_weight(const float* residual, int rows, int cols, float clip_ratio, std::uint8_t* q_weight,
@@ -866,6 +930,26 @@ void add_dequant_residual_weight(float* residual, int rows, int cols, const std:
   dispatch_residual_groups(rows, cols, group, "add_dequant_residual_weight", [&]<int G>(int blocks) {
     add_dequant_residual_weight_kernel<G><<<blocks, 256, 0, stream>>>(residual, rows, cols, q_weight, w_scale_nk);
   });
+}
+
+}
+
+namespace w4a8 {
+
+std::size_t coded_bytes(Input input, int rows, int cols, int rank, int group) {
+  return coded_bytes_impl<true>(input, rows, cols, rank, group);
+}
+
+Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, const Weight& w, void* memory,
+               cudaStream_t stream) {
+  return quantize_impl<true>(input, x, rows, cols, w, memory, stream);
+}
+
+Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols, const Weight& w, void* memory,
+                    __nv_bfloat16* smooth_out, cudaStream_t stream) {
+  return quantize_norm_impl<true>(norm, x, begin, rows, cols, w, memory, smooth_out, stream);
+}
+
 }
 
 }

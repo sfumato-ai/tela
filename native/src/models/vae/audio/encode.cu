@@ -1,9 +1,9 @@
 #include "models/vae/audio/audio_vae.h"
+#include "models/vae/audio/audio_vae_internal.cuh"
 
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/math.h"
-#include "kernels/linear/blas.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,8 +14,6 @@ namespace h3::audio_vae {
 
 namespace {
 
-constexpr int k_block = 256;
-constexpr int k_halo = 32;
 constexpr int k_heads = 8, k_head_dim = 256, k_width = k_heads * k_head_dim;
 constexpr int k_stage_count = 6;
 constexpr int k_stage_divisor[k_stage_count] = {1, 2, 8, 32, 160, step_samples};
@@ -23,20 +21,7 @@ constexpr int k_stage_divisor[k_stage_count] = {1, 2, 8, 32, 160, step_samples};
 constexpr int k_chunk_core_steps = 200;
 constexpr int k_chunk_halo_steps = 12;
 constexpr int k_max_conv_steps = k_chunk_core_steps + 2 * k_chunk_halo_steps;
-constexpr std::size_t k_workspace_bytes = std::size_t(32) << 20;
-constexpr std::size_t k_weights_align_bytes = 256;
-constexpr std::uint32_t k_gemm_align_bytes = 16;
 constexpr float k_layer_norm_eps = 1e-5f;
-
-struct Act {
-  float* data = nullptr;
-  int rows = 0, cols = 0, pad = 0;
-  __host__ __device__ float* at(int stream, int row = 0) const {
-    return data + (std::size_t(pad) + std::size_t(stream) * (rows + pad) + row) * cols;
-  }
-  std::size_t stride() const { return std::size_t(rows + pad) * cols; }
-  std::size_t floats() const { return (std::size_t(streams) * rows + 3 * std::size_t(pad)) * cols; }
-};
 
 std::size_t max_stage_floats(int conv_steps) {
   const int length = conv_steps * step_samples;
@@ -212,9 +197,7 @@ struct Encoder {
   cudaStream_t stream;
 
   const float* at(Offset offset) const { return device + offset; }
-  cublasComputeType_t compute() const {
-    return model.math == Math::tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
-  }
+  cublasComputeType_t compute() const { return audio_vae::compute(model.math); }
 
   void snake(const Act& x, const Act& y, Offset alpha) const {
     snake_kernel<<<blocks_for(std::size_t(streams) * x.rows * x.cols, k_block), k_block, 0, stream>>>(x, y, at(alpha));
@@ -222,26 +205,7 @@ struct Encoder {
   }
 
   void convolve(const Layer& layer, const Act& x, int stride, int dilation, int pad, const Act& y, bool is_accumulating) const {
-    for (int tap = 0; tap < layer.taps; ++tap) {
-      linear::dense_gemm({.w = at(layer.weight) + std::size_t(tap) * layer.out * layer.in,
-                          .x = x.at(0) + std::ptrdiff_t(tap * dilation - pad) * x.cols,
-                          .y = y.at(0),
-                          .bias = tap == 0 ? at(layer.bias) : nullptr,
-                          .m = y.rows,
-                          .n = layer.out,
-                          .k = layer.in,
-                          .compute = compute(),
-                          .ldx = std::int64_t(stride) * x.cols,
-                          .stride_x = std::int64_t(x.stride()),
-                          .ldy = y.cols,
-                          .stride_y = std::int64_t(y.stride()),
-                          .batches = streams,
-                          .beta = tap > 0 || is_accumulating ? 1.f : 0.f,
-                          .min_align = k_gemm_align_bytes,
-                          .workspace = b.workspace,
-                          .workspace_bytes = k_workspace_bytes},
-                         stream);
-    }
+    audio_vae::convolve(device, model.math, b.workspace, layer, x, stride, dilation, pad, y, is_accumulating, stream);
   }
 
   void linear(const Layer& layer, const float* x, float* y, int rows, bool is_accumulating) const {

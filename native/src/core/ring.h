@@ -1,9 +1,13 @@
 #pragma once
 
+#include "core/os.h"
+
 #include <cuda_runtime.h>
 
 #include <cstddef>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace h3 {
@@ -29,6 +33,14 @@ class Pinned {
 
 inline std::unique_ptr<Pinned> try_pin(std::size_t bytes) {
   return bytes > 0 ? std::make_unique<Pinned>(bytes) : nullptr;
+}
+
+inline std::unique_ptr<Pinned> pin_checked(std::size_t bytes, const char* label, std::size_t headroom_bytes = 0) {
+  const std::size_t avail = os::host_mem_available_bytes();
+  if (avail > 0 && (bytes > avail || headroom_bytes > avail - bytes))
+    throw std::runtime_error(std::string(label) + ": need " + std::to_string(bytes + headroom_bytes) +
+                             " pinned host bytes, only " + std::to_string(avail) + " available");
+  return std::make_unique<Pinned>(bytes);
 }
 
 struct Pieces {

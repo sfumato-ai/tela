@@ -3,7 +3,6 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "kernels/linear/nvfp4_format.h"
 #include "models/dit/weights_internal.h"
 
 #include <cuda_fp16.h>
@@ -188,19 +187,6 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
   const std::string rel = strip_diffusion_prefix(linear.key);
   const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
   const TensorView& codes = res.file->at(res.name);
-  if (stored == Format::nvfp4) {
-    dst.hadamard = parse_nvfp4_hadamard(*res.file, *res.path);
-    upload(l, dst.codes, codes.data, codes.bytes);
-    const TensorView& bs = res.file->at(res.name + "_scale");
-    std::vector<std::uint8_t> packed(std::size_t(linear::nvfp4::scale_k64_count(linear.cols)) *
-                                     linear::nvfp4::scale_row_stride(linear.rows) * sizeof(std::uint32_t));
-    linear::nvfp4::pack_scales_host(reinterpret_cast<const std::uint8_t*>(bs.data), packed.data(), linear.rows,
-                                    linear.cols);
-    upload(l, const_cast<std::uint8_t*>(dst.block_scale), packed.data(), packed.size());
-    const TensorView& s2 = res.file->at(res.name + "_scale_2");
-    upload(l, dst.scale, s2.data, s2.bytes);
-    return;
-  }
   if (stored == Format::bf16 && codes.dtype != Dtype::bf16) {
     const std::size_t count = std::size_t(linear.rows) * linear.cols;
     std::vector<__nv_bfloat16> converted(count);
@@ -327,6 +313,26 @@ std::string strip_diffusion_prefix(std::string_view key) {
   return std::string(key.starts_with(pfx) ? key.substr(pfx.size()) : key);
 }
 
+Load make_load(const std::filesystem::path& checkpoint, const Safetensors& file, const lora::Stack& stack,
+               Heap& heap, cudaStream_t stream, const std::filesystem::path& adapter_overlay,
+               std::optional<Safetensors>& overlay_owner, PinnedUploader* uploader) {
+  if (!adapter_overlay.empty()) overlay_owner.emplace(adapter_overlay);
+  Load l{
+      .path = checkpoint,
+      .file = file,
+      .stack = stack,
+      .heap = heap,
+      .stream = stream,
+      .uploader = uploader,
+      .root = detect_root(file),
+      .overlay_path = overlay_owner ? &adapter_overlay : nullptr,
+      .overlay = overlay_owner ? &*overlay_owner : nullptr,
+      .overlay_root = overlay_owner ? detect_overlay_root(*overlay_owner) : std::string_view(""),
+  };
+  check_counts(l);
+  return l;
+}
+
 ResolvedTensor resolve_tensor(const Load& l, std::string_view rel_name, bool count_hit) {
   if (l.overlay != nullptr) {
     std::string oname = std::string(l.overlay_root) + std::string(rel_name);
@@ -385,7 +391,6 @@ const float* upload_adaln_bias(const Load& l, const std::string& name, std::int6
 }
 
 linear::Weight wrap_weight(void* memory, Format format, int rows, int cols) {
-  if (format == Format::nvfp4) return linear::nvfp4::place_weight(memory, rows, cols, linear::nvfp4::k_block_elems);
   const std::size_t scales = linear::weight_bytes(format, rows, 0);
   const std::size_t codes = linear::weight_bytes(format, rows, cols) - scales;
   auto* bytes = static_cast<std::byte*>(memory);
@@ -394,30 +399,13 @@ linear::Weight wrap_weight(void* memory, Format format, int rows, int cols) {
 
 Format check_linear(const Load& l, const lora::Linear& linear) {
   const std::string rel = strip_diffusion_prefix(linear.key);
-  const ResolvedTensor res = resolve_tensor(l, rel + ".weight",  false);
+  const ResolvedTensor res = resolve_tensor(l, rel + ".weight", false);
   const std::string stem = res.name.substr(0, res.name.size() - std::string_view(".weight").size());
   const std::vector<std::int64_t> shape{linear.rows, linear.cols};
   const Dtype dtype = res.file->at(res.name).dtype;
   if (dtype == Dtype::bf16 || dtype == Dtype::f16 || dtype == Dtype::f32) {
     expect_float(*res.file, *res.path, res.name, shape);
     return Format::bf16;
-  }
-  if (dtype == Dtype::u8 && res.file->has(stem + ".weight_scale_2")) {
-    if (res.file->has(stem + ".comfy_quant")) {
-      const TensorView& cq = res.file->at(stem + ".comfy_quant");
-      if (std::string_view(reinterpret_cast<const char*>(cq.data), cq.bytes).find("nvfp4") != std::string_view::npos) {
-        throw std::runtime_error(res.path->string() + ": unsupported ComfyUI NVFP4 checkpoint (" + stem +
-                                 ".comfy_quant uses CUTLASS 128x4 swizzled scales; export linear ModelOpt scales via "
-                                 "`tela quantize --format nvfp4`)");
-      }
-    }
-    expect(*res.file, *res.path, res.name, Dtype::u8, {linear.rows, linear.cols / 2});
-    expect(*res.file, *res.path, stem + ".weight_scale", Dtype::f8_e4m3, {linear.rows, linear.cols / 16});
-    const TensorView& s2 = res.file->at(stem + ".weight_scale_2");
-    const bool valid_s2 = s2.dtype == Dtype::f32 && s2.bytes == sizeof(float) &&
-                          (s2.shape.empty() || (s2.shape.size() == 1 && s2.shape[0] == 1));
-    if (!valid_s2) throw std::runtime_error(res.path->string() + ": invalid " + stem + ".weight_scale_2");
-    return Format::nvfp4;
   }
   expect(*res.file, *res.path, res.name, Dtype::i8, shape);
   expect(*res.file, *res.path, stem + ".weight_scale", Dtype::f32, {linear.rows, 1});
@@ -821,22 +809,9 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   validate_quantized_checkpoint(checkpoint, file, model, stack, w4a4, self_contained_w4a4, self_contained_nvfp4);
 
   std::optional<Safetensors> overlay_owner;
-  if (!w4a4.adapter_overlay.empty()) overlay_owner.emplace(w4a4.adapter_overlay);
-
   detail::PinnedUploader uploader;
-  detail::Load l{
-      .path = checkpoint,
-      .file = file,
-      .stack = stack,
-      .heap = model.heap,
-      .stream = stream,
-      .uploader = &uploader,
-      .root = detail::detect_root(file),
-      .overlay_path = overlay_owner ? &w4a4.adapter_overlay : nullptr,
-      .overlay = overlay_owner ? &*overlay_owner : nullptr,
-      .overlay_root = overlay_owner ? detail::detect_overlay_root(*overlay_owner) : std::string_view(""),
-  };
-  detail::check_counts(l);
+  detail::Load l =
+      detail::make_load(checkpoint, file, stack, model.heap, stream, w4a4.adapter_overlay, overlay_owner, &uploader);
   model.heap.reset();
   model.refiner_pinned.reset();
   model.vram_budget = w4a4.vram_budget;

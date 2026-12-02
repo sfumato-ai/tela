@@ -2,9 +2,11 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <span>
 #include <string>
@@ -65,5 +67,34 @@ std::vector<T> read_as(const Safetensors& file, std::string_view name) {
 
 void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors,
                        std::span<const std::pair<std::string, std::string>> metadata = {});
+
+struct TensorSpec {
+  std::string name;
+  const char* dtype = "BF16";
+  std::vector<std::int64_t> shape;
+  std::uint64_t bytes = 0;
+};
+
+class SafetensorsStreamWriter {
+ public:
+  SafetensorsStreamWriter(const std::filesystem::path& final_path, std::span<const TensorSpec> specs,
+                          std::span<const std::pair<std::string, std::string>> metadata = {});
+  ~SafetensorsStreamWriter();
+  SafetensorsStreamWriter(const SafetensorsStreamWriter&) = delete;
+  SafetensorsStreamWriter& operator=(const SafetensorsStreamWriter&) = delete;
+
+  void write_host(const void* data, std::size_t bytes);
+  void write_dev(const void* dev_ptr, std::size_t bytes, cudaStream_t stream);
+  void finish();
+
+ private:
+  std::filesystem::path final_path_, tmp_path_;
+  std::FILE* fp_ = nullptr;
+  std::vector<char> io_buf_;
+  std::vector<std::byte> dev_stage_;
+  std::uint64_t expected_bytes_ = 0;
+  std::uint64_t bytes_written_ = 0;
+  bool finished_ = false;
+};
 
 }

@@ -116,8 +116,4 @@ void run_layer(int index, const Layer& w, const Rows& r, const Scratch& s, cudaS
   run_layer_budgeted_impl(index, w, r, s, s, s, std::max(r.rows, 1), mlp_chunk, false, stream);
 }
 
-void run_layer_w4(int index, const LayerW4& w, const Rows& r, const Scratch& s, cudaStream_t stream) {
-  run_layer_budgeted_impl(index, w, r, s, s, s, std::max(r.rows, 1), mlp_chunk, false, stream);
-}
-
 }

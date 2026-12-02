@@ -170,7 +170,6 @@ endif()
 add_library(tela_w4a4 SHARED
   src/kernels/linear/int4_quant.cu
   src/kernels/linear/int4_gemm.cu
-  src/kernels/linear/w4a8_quant.cu
   src/kernels/linear/w4a8_gemm.cu
   src/kernels/linear/blas.cpp
   src/kernels/linear/w4a4_c.cu

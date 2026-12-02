@@ -38,6 +38,89 @@ union SmemUnion {
 
 constexpr std::size_t kSmemBytes = sizeof(SmemUnion);
 
+template <EpilogueKind Epilogue, bool HasBias, int Threads>
+__device__ __forceinline__ void epilogue_int4(const float (&acc)[4][8][4], __nv_bfloat16* sC,
+                                              const __nv_bfloat16* bias, __nv_bfloat16* y, Gate gate, int M, int N,
+                                              int bm, int bn) {
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31;
+  const int wm = warp >> 1, wn = warp & 1;
+  const int gid = lane >> 2, t4 = lane & 3;
+  if constexpr (Epilogue == EpilogueKind::DualSwiGLU) {
+    constexpr int kLD = 72;
+    const int n_out = N >> 1;
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+      const int r0 = wm * 64 + mi * 16 + gid, r1 = r0 + 8;
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        const float o0 = swiglu(acc[mi][ni][0], acc[mi][ni + 4][0]);
+        const float o1 = swiglu(acc[mi][ni][1], acc[mi][ni + 4][1]);
+        const float o2 = swiglu(acc[mi][ni][2], acc[mi][ni + 4][2]);
+        const float o3 = swiglu(acc[mi][ni][3], acc[mi][ni + 4][3]);
+        const int c = wn * 32 + ni * 8 + t4 * 2;
+        *reinterpret_cast<__nv_bfloat162*>(sC + r0 * kLD + c) = __floats2bfloat162_rn(o0, o1);
+        *reinterpret_cast<__nv_bfloat162*>(sC + r1 * kLD + c) = __floats2bfloat162_rn(o2, o3);
+      }
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (int it = 0; it < 8; ++it) {
+      const int idx = tid + it * Threads;
+      const int r = idx >> 3, c = (idx & 7) * 8;
+      const int g_row = bm + r, g_col = bn + c;
+      if (g_row < M && g_col < n_out)
+        *reinterpret_cast<uint4*>(y + std::size_t(g_row) * n_out + g_col) = *reinterpret_cast<const uint4*>(sC + r * kLD + c);
+    }
+  } else {
+    constexpr int kLD = kBN + 8;
+    const int warp_n = bn + wn * 64;
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+      const int r0 = wm * 64 + mi * 16 + gid, r1 = r0 + 8;
+#pragma unroll
+      for (int ni = 0; ni < 8; ++ni) {
+        float v0 = acc[mi][ni][0], v1 = acc[mi][ni][1], v2 = acc[mi][ni][2], v3 = acc[mi][ni][3];
+        if constexpr (HasBias) {
+          const int c0 = warp_n + ni * 8 + t4 * 2;
+          if (c0 + 1 < N) {
+            const float2 b01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(bias + c0));
+            v0 += b01.x; v1 += b01.y; v2 += b01.x; v3 += b01.y;
+          }
+        }
+        const int c = wn * 64 + ni * 8 + t4 * 2;
+        *reinterpret_cast<__nv_bfloat162*>(sC + r0 * kLD + c) = __floats2bfloat162_rn(v0, v1);
+        *reinterpret_cast<__nv_bfloat162*>(sC + r1 * kLD + c) = __floats2bfloat162_rn(v2, v3);
+      }
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (int it = 0; it < 16; ++it) {
+      const int idx = tid + it * Threads;
+      const int r = idx >> 4, c = (idx & 15) * 8;
+      const int g_row = bm + r, g_col = bn + c;
+      if (g_row >= M || g_col >= N) continue;
+      if constexpr (Epilogue == EpilogueKind::Plain) {
+        *reinterpret_cast<uint4*>(y + std::size_t(g_row) * N + g_col) = *reinterpret_cast<const uint4*>(sC + r * kLD + c);
+      } else {
+        const int h_row = gate.begin + g_row;
+        const int mod = find_mod(gate.ranges, gate.count, h_row);
+        const float* g_ptr = gate.table + std::size_t(mod) * gate.stride + g_col;
+        __nv_bfloat16* h_ptr = gate.h + std::size_t(h_row) * N + g_col;
+        float yv[8], hv[8], gv[8];
+        unpack_bf16(*reinterpret_cast<const uint4*>(sC + r * kLD + c), yv);
+        unpack_bf16(*reinterpret_cast<const uint4*>(h_ptr), hv);
+        load_floats8(g_ptr, gv);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) hv[k] += yv[k] * gv[k];
+        uint4 out_u;
+        pack_bf16_8(hv, out_u);
+        *reinterpret_cast<uint4*>(h_ptr) = out_u;
+      }
+    }
+  }
+}
+
 template <EpilogueKind Epilogue, int GroupSize, bool HasBias = false>
 __global__ void __launch_bounds__(kThreads, 2)
     gemm_int4_kernel(const std::uint8_t* __restrict__ q_x, const __half* __restrict__ s_x,
@@ -336,92 +419,7 @@ __global__ void __launch_bounds__(kThreads, 2)
     }
   }
 
-  if constexpr (Epilogue == EpilogueKind::DualSwiGLU) {
-    constexpr int kLD = 72;
-    __nv_bfloat16* sC = sm.epi.plain;
-    const int n_out = N_half;
-#pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-      const int r0 = wm * 64 + mi * 16 + gid, r1 = r0 + 8;
-#pragma unroll
-      for (int ni = 0; ni < 4; ++ni) {
-        const float o0 = swiglu(acc[mi][ni][0], acc[mi][ni + 4][0]);
-        const float o1 = swiglu(acc[mi][ni][1], acc[mi][ni + 4][1]);
-        const float o2 = swiglu(acc[mi][ni][2], acc[mi][ni + 4][2]);
-        const float o3 = swiglu(acc[mi][ni][3], acc[mi][ni + 4][3]);
-        const int c = wn * 32 + ni * 8 + t4 * 2;
-        *reinterpret_cast<__nv_bfloat162*>(sC + r0 * kLD + c) = __floats2bfloat162_rn(o0, o1);
-        *reinterpret_cast<__nv_bfloat162*>(sC + r1 * kLD + c) = __floats2bfloat162_rn(o2, o3);
-      }
-    }
-    __syncthreads();
-#pragma unroll
-    for (int it = 0; it < 8; ++it) {
-      const int idx = tid + it * kThreads;
-      const int r = idx >> 3, c = (idx & 7) * 8;
-      const int g_row = bm + r, g_col = bn + c;
-      if (g_row < M && g_col < n_out)
-        *reinterpret_cast<uint4*>(y + std::size_t(g_row) * n_out + g_col) = *reinterpret_cast<const uint4*>(sC + r * kLD + c);
-    }
-  } else {
-    constexpr int kLD = kBN + 8;
-    __nv_bfloat16* sC = sm.epi.plain;
-    const int warp_n = bn + wn * 64;
-#pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-      const int r0 = wm * 64 + mi * 16 + gid, r1 = r0 + 8;
-#pragma unroll
-      for (int ni = 0; ni < 8; ++ni) {
-        float v0 = acc[mi][ni][0], v1 = acc[mi][ni][1], v2 = acc[mi][ni][2], v3 = acc[mi][ni][3];
-        if constexpr (HasBias) {
-          const int c0 = warp_n + ni * 8 + t4 * 2;
-          if (c0 + 1 < N) {
-            const float2 b01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(bias + c0));
-            v0 += b01.x; v1 += b01.y; v2 += b01.x; v3 += b01.y;
-          }
-        }
-        const int c = wn * 64 + ni * 8 + t4 * 2;
-        *reinterpret_cast<__nv_bfloat162*>(sC + r0 * kLD + c) = __floats2bfloat162_rn(v0, v1);
-        *reinterpret_cast<__nv_bfloat162*>(sC + r1 * kLD + c) = __floats2bfloat162_rn(v2, v3);
-      }
-    }
-    __syncthreads();
-#pragma unroll
-    for (int it = 0; it < 16; ++it) {
-      const int idx = tid + it * kThreads;
-      const int r = idx >> 4, c = (idx & 15) * 8;
-      const int g_row = bm + r, g_col = bn + c;
-      if (g_row >= M || g_col >= N) continue;
-      if constexpr (Epilogue == EpilogueKind::Plain) {
-        *reinterpret_cast<uint4*>(y + std::size_t(g_row) * N + g_col) = *reinterpret_cast<const uint4*>(sC + r * kLD + c);
-      } else {
-        const int h_row = gate.begin + g_row;
-        const int mod = find_mod(gate.ranges, gate.count, h_row);
-        const float* g_ptr = gate.table + std::size_t(mod) * gate.stride + g_col;
-        __nv_bfloat16* h_ptr = gate.h + std::size_t(h_row) * N + g_col;
-        float yv[8], hv[8], gv[8];
-        unpack_bf16(*reinterpret_cast<const uint4*>(sC + r * kLD + c), yv);
-        unpack_bf16(*reinterpret_cast<const uint4*>(h_ptr), hv);
-        load_floats8(g_ptr, gv);
-#pragma unroll
-        for (int k = 0; k < 8; ++k) hv[k] += yv[k] * gv[k];
-        uint4 out_u;
-        pack_bf16_8(hv, out_u);
-        *reinterpret_cast<uint4*>(h_ptr) = out_u;
-      }
-    }
-  }
-}
-
-__device__ __forceinline__ __half2 i32x2_to_h2(std::int32_t a, std::int32_t b) {
-  return __halves2half2(__int2half_rn(a), __int2half_rn(b));
-}
-
-// 64-bit row*stride+col without hoisting 64-bit strides across the 255-reg IMMA K-loop (0 spills on sm_86/sm_89).
-__device__ __forceinline__ std::size_t wide_offset(int row, int stride, std::size_t col) {
-  std::size_t out;
-  asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(out) : "r"(static_cast<std::uint32_t>(row)), "r"(static_cast<std::uint32_t>(stride)), "l"(col));
-  return out;
+  epilogue_int4<Epilogue, HasBias, kThreads>(acc, sm.epi.plain, bias, y, gate, M, N, bm, bn);
 }
 
 constexpr int kBM256 = 256;
@@ -514,22 +512,22 @@ __global__ void __launch_bounds__(256, 1)
     for (int it = 0; it < 8; ++it) {
       const int r = r0 + it * 32;
       const int g_row = bm + r;
-      cp_async_cg_16(buf.A + swizzle128_offset(r, c), a.q_x + wide_offset(min(g_row, a.M - 1), k_bytes, col_off), g_row < a.M);
+      cp_async_cg_16(buf.A + swizzle128_offset(r, c), a.q_x + wide_off(min(g_row, a.M - 1), k_bytes, col_off), g_row < a.M);
     }
 #pragma unroll 1
     for (int it = 0; it < 4; ++it) {
       const int r = r0 + it * 32;
       const int g_row = global_n_row(r);
-      cp_async_cg_16(buf.B + swizzle128_offset(r, c), a.q_w + wide_offset(min(g_row, a.N - 1), k_bytes, col_off), valid_n_row(r));
+      cp_async_cg_16(buf.B + swizzle128_offset(r, c), a.q_w + wide_off(min(g_row, a.N - 1), k_bytes, col_off), valid_n_row(r));
     }
     if (tid < 32) {
       const int r = tid * 8, m_row = bm + r;
       const bool pred = (m_row < a.M);
-      cp_async_cg_16(&buf.sA[r], a.s_x + wide_offset(kt, a.s_x_stride, std::size_t(pred ? m_row : 0)), pred);
+      cp_async_cg_16(&buf.sA[r], a.s_x + wide_off(kt, a.s_x_stride, std::size_t(pred ? m_row : 0)), pred);
     } else if (tid < 48) {
       const int r = (tid - 32) * 8, n_row = global_n_row(r);
       const bool pred = valid_n_row(r);
-      cp_async_cg_16(&buf.sB[r], a.w_scale + wide_offset(kt, a.N, std::size_t(pred ? n_row : 0)), pred);
+      cp_async_cg_16(&buf.sB[r], a.w_scale + wide_off(kt, a.N, std::size_t(pred ? n_row : 0)), pred);
     }
     cp_async_commit();
   };
@@ -633,7 +631,6 @@ __global__ void __launch_bounds__(256, 1)
     }
   }
 
-  // Fused BF16 SVD epilogue (T[256, r] @ Lup[128, r]^T). Fast path for r=32 halves cp.async traffic.
   if (a.rank > 0 && a.lora_t != nullptr && a.lora_up != nullptr) {
     std::uint8_t* sT_ptr = reinterpret_cast<std::uint8_t*>(sm.svd.T);
     std::uint8_t* sL_ptr = reinterpret_cast<std::uint8_t*>(sm.svd.Lup);
@@ -718,81 +715,7 @@ __global__ void __launch_bounds__(256, 1)
     }
   }
 
-  if constexpr (Epilogue == EpilogueKind::DualSwiGLU) {
-    constexpr int kLD = 72;
-    __nv_bfloat16* sC = sm.epi.plain;
-    const int n_out = N_half;
-#pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-      const int r0 = wm * 64 + mi * 16 + gid, r1 = r0 + 8;
-#pragma unroll
-      for (int ni = 0; ni < 4; ++ni) {
-        const float o0 = swiglu(acc[mi][ni][0], acc[mi][ni + 4][0]);
-        const float o1 = swiglu(acc[mi][ni][1], acc[mi][ni + 4][1]);
-        const float o2 = swiglu(acc[mi][ni][2], acc[mi][ni + 4][2]);
-        const float o3 = swiglu(acc[mi][ni][3], acc[mi][ni + 4][3]);
-        const int c = wn * 32 + ni * 8 + t4 * 2;
-        *reinterpret_cast<__nv_bfloat162*>(sC + r0 * kLD + c) = __floats2bfloat162_rn(o0, o1);
-        *reinterpret_cast<__nv_bfloat162*>(sC + r1 * kLD + c) = __floats2bfloat162_rn(o2, o3);
-      }
-    }
-    __syncthreads();
-#pragma unroll 1
-    for (int it = 0; it < 8; ++it) {
-      const int idx = tid + it * 256;
-      const int r = idx >> 3, c = (idx & 7) * 8;
-      const int g_row = bm + r, g_col = bn + c;
-      if (g_row < a.M && g_col < n_out)
-        *reinterpret_cast<uint4*>(a.y + std::size_t(g_row) * n_out + g_col) = *reinterpret_cast<const uint4*>(sC + r * kLD + c);
-    }
-  } else {
-    constexpr int kLD = kBN256 + 8;
-    __nv_bfloat16* sC = sm.epi.plain;
-    const int warp_n = bn + wn * 64;
-#pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-      const int r0 = wm * 64 + mi * 16 + gid, r1 = r0 + 8;
-#pragma unroll
-      for (int ni = 0; ni < 8; ++ni) {
-        float v0 = acc[mi][ni][0], v1 = acc[mi][ni][1], v2 = acc[mi][ni][2], v3 = acc[mi][ni][3];
-        if constexpr (HasBias) {
-          const int c0 = warp_n + ni * 8 + t4 * 2;
-          if (c0 + 1 < a.N) {
-            const float2 b01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a.bias + c0));
-            v0 += b01.x; v1 += b01.y; v2 += b01.x; v3 += b01.y;
-          }
-        }
-        const int c = wn * 64 + ni * 8 + t4 * 2;
-        *reinterpret_cast<__nv_bfloat162*>(sC + r0 * kLD + c) = __floats2bfloat162_rn(v0, v1);
-        *reinterpret_cast<__nv_bfloat162*>(sC + r1 * kLD + c) = __floats2bfloat162_rn(v2, v3);
-      }
-    }
-    __syncthreads();
-#pragma unroll 1
-    for (int it = 0; it < 16; ++it) {
-      const int idx = tid + it * 256;
-      const int r = idx >> 4, c = (idx & 15) * 8;
-      const int g_row = bm + r, g_col = bn + c;
-      if (g_row >= a.M || g_col >= a.N) continue;
-      if constexpr (Epilogue == EpilogueKind::Plain) {
-        *reinterpret_cast<uint4*>(a.y + std::size_t(g_row) * a.N + g_col) = *reinterpret_cast<const uint4*>(sC + r * kLD + c);
-      } else {
-        const int h_row = a.gate.begin + g_row;
-        const int mod = find_mod(a.gate.ranges, a.gate.count, h_row);
-        const float* g_ptr = a.gate.table + std::size_t(mod) * a.gate.stride + g_col;
-        __nv_bfloat16* h_ptr = a.gate.h + std::size_t(h_row) * a.N + g_col;
-        float yv[8], hv[8], gv[8];
-        unpack_bf16(*reinterpret_cast<const uint4*>(sC + r * kLD + c), yv);
-        unpack_bf16(*reinterpret_cast<const uint4*>(h_ptr), hv);
-        load_floats8(g_ptr, gv);
-#pragma unroll
-        for (int k = 0; k < 8; ++k) hv[k] += yv[k] * gv[k];
-        uint4 out_u;
-        pack_bf16_8(hv, out_u);
-        *reinterpret_cast<uint4*>(h_ptr) = out_u;
-      }
-    }
-  }
+  epilogue_int4<Epilogue, HasBias, 256>(acc, sm.epi.plain, a.bias, a.y, a.gate, a.M, a.N, bm, bn);
 }
 
 template <EpilogueKind Epilogue, bool HasBias>

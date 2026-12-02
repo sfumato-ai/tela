@@ -56,7 +56,7 @@ Facts read(int device) {
 attn::Device device(const Facts& facts) { return {.sms = facts.sms, .smem_per_sm = facts.smem_per_sm, .l2 = facts.l2}; }
 
 Profile pick(const Facts& facts, const Overrides& overrides) {
-  const bool tested = facts.cc == 86 || facts.cc == 89 || facts.cc == 120 || facts.cc == 121;
+  const bool tested = facts.cc == 86 || facts.cc == 89 || facts.has_fp4;
   Profile profile{.facts = facts, .support = tested ? Support::tested : Support::untested};
   Precision& p = profile.precision;
   p.weights = choose("weights", overrides.weights, linear::Format::int8, facts);
@@ -77,12 +77,12 @@ Profile pick(const Facts& facts, const Overrides& overrides) {
 }
 
 bool supported(linear::Format format, const Facts& facts) {
-  return format != linear::Format::nvfp4 || facts.cc == 120 || facts.cc == 121;
+  return format != linear::Format::nvfp4 || facts.has_fp4;
 }
 bool supported(linear::Path, const Facts&) { return true; }
 bool supported(linear::Format format, linear::Path path, const Facts& facts) {
   if (format == linear::Format::nvfp4)
-    return (path == linear::Path::base || path == linear::Path::w4a8) && (facts.cc == 120 || facts.cc == 121);
+    return (path == linear::Path::base || path == linear::Path::w4a8) && facts.has_fp4;
   return !(format == linear::Format::int4 && path == linear::Path::base && facts.cc >= 90);
 }
 bool supported(attn::Path path, const Facts& facts) { return path != attn::Path::mma_fp8 || facts.has_fp8; }

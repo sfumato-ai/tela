@@ -1,7 +1,6 @@
 #pragma once
 
 #include "core/arena.h"
-#include "core/ring.h"
 #include "kernels/linear/linear.h"
 
 #include <cuda_bf16.h>
@@ -12,10 +11,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <memory>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace h3::linear::int4 {
@@ -38,6 +35,7 @@ struct CacheKeyInputs {
 
 int calibration_group_size();
 int calibration_rank_for_block(int block_idx, int total_blocks);
+float calibration_clip_w();
 
 std::string compute_cache_key(const CacheKeyInputs& in, std::string_view tag_override = {});
 
@@ -82,52 +80,6 @@ struct LayerSpec {
   std::string prefix;
   int n = 0, k = 0;
   int rank = default_rank;
-};
-
-struct RawTensorSpec {
-  std::string name;
-  const char* dtype = "BF16";
-  std::vector<std::int64_t> shape;
-  std::uint64_t bytes = 0;
-};
-
-class W4A4StreamWriter {
- public:
-
-  W4A4StreamWriter(const std::filesystem::path& final_path, const std::vector<LayerSpec>& layers,
-                   int rank = default_rank);
-
-  W4A4StreamWriter(const std::filesystem::path& final_path, const std::vector<RawTensorSpec>& prefix_tensors,
-                   const std::vector<LayerSpec>& layers, int rank, int group_size,
-                   std::string_view format = "tela_w4a4_v1", bool self_contained = true,
-                   const std::vector<std::pair<std::string, std::string>>& extra_meta = {});
-
-  ~W4A4StreamWriter();
-  W4A4StreamWriter(const W4A4StreamWriter&) = delete;
-  W4A4StreamWriter& operator=(const W4A4StreamWriter&) = delete;
-
-  void write_host(const void* host_ptr, std::size_t bytes);
-
-  void write_layer(const LayerSpec& spec, const Calibrator::RawDeviceOut& raw, cudaStream_t stream);
-
-  void finish();
-
- private:
-  std::filesystem::path final_path_, tmp_path_;
-  int rank_ = 32;
-  int group_size_ = default_group_size;
-  std::uint64_t expected_bytes_ = 0;
-  std::uint64_t bytes_written_ = 0;
-  std::FILE* fp_ = nullptr;
-  std::vector<char> io_buf_;
-  std::unique_ptr<Pinned> host_stage_;
-  std::size_t host_stage_bytes_ = 0;
-  bool finished_ = false;
-
-  void init_stream(const std::vector<RawTensorSpec>& prefix_tensors, const std::vector<LayerSpec>& layers,
-                   std::string_view format, bool self_contained,
-                   const std::vector<std::pair<std::string, std::string>>& extra_meta);
-  void write_dev(const void* dev_ptr, std::size_t bytes, cudaStream_t stream);
 };
 
 }

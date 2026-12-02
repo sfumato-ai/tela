@@ -351,16 +351,6 @@ constexpr std::size_t kSwiGLUQuant256Smem =
     sizeof(MainSmemSQ256) + kBM_SQ256 * 128 * sizeof(__nv_bfloat16) + kBM_SQ256 * sizeof(__half);
 static_assert(sizeof(MainSmemSQ256) == 66560 && kSwiGLUQuant256Smem == 99584 && kSwiGLUQuant256Smem <= 101376);
 
-__device__ __forceinline__ __half2 i32x2_to_h2_sq(std::int32_t a, std::int32_t b) {
-  return __halves2half2(__int2half_rn(a), __int2half_rn(b));
-}
-
-__device__ __forceinline__ std::size_t wide_off_sq(int row, int stride, std::size_t col) {
-  std::size_t out;
-  asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(out) : "r"(static_cast<std::uint32_t>(row)), "r"(static_cast<std::uint32_t>(stride)), "l"(col));
-  return out;
-}
-
 __global__ void __launch_bounds__(kThreadsSQ256, 1)
     gemm_swiglu_quant256_r32_kernel(SwiGLUQuantArgs a) {
   extern __shared__ std::uint8_t smem_raw[];
@@ -395,12 +385,12 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
         const int r = r0_ld + it * 32;
         const int ga = bm + r;
         cp_async_cg_16(main.A[st_a] + swizzle128_offset(r, c_ld),
-                       a.q_x + wide_off_sq(min(ga, a.M - 1), k_bytes, col_off), ga < a.M);
+                       a.q_x + wide_off(min(ga, a.M - 1), k_bytes, col_off), ga < a.M);
       }
       if (tid < 16) {
         const int r = tid * 8, m_row = bm + r;
         const bool pred = (m_row < a.M);
-        cp_async_cg_16(&main.sA[st_a][r], a.s_x + wide_off_sq(kt, a.s_x_stride, std::size_t(pred ? m_row : 0)), pred);
+        cp_async_cg_16(&main.sA[st_a][r], a.s_x + wide_off(kt, a.s_x_stride, std::size_t(pred ? m_row : 0)), pred);
       }
     };
     auto issue_b = [&](int kt, int is_up, int st_b) {
@@ -410,11 +400,11 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
       for (int it = 0; it < 4; ++it) {
         const int r = r0_ld + it * 32;
         cp_async_cg_16(main.B[st_b] + swizzle128_offset(r, c_ld),
-                       a.q_w + wide_off_sq(row_base + r, k_bytes, col_off), true);
+                       a.q_w + wide_off(row_base + r, k_bytes, col_off), true);
       }
       if (tid < 16) {
         const int r = tid * 8;
-        cp_async_cg_16(&main.sB[st_b][r], a.w_scale + wide_off_sq(kt, N, std::size_t(row_base + r)), true);
+        cp_async_cg_16(&main.sB[st_b][r], a.w_scale + wide_off(kt, N, std::size_t(row_base + r)), true);
       }
     };
 
@@ -476,8 +466,8 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
             for (int ks = 1; ks < 4; ++ks)
               mma_s4_m16n8k64_acc(d0, d1, d2, d3, fa[mi][ks][0], fa[mi][ks][1], fa[mi][ks][2], fa[mi][ks][3], fb[ks][0], fb[ks][1]);
             const int r0 = wm * 64 + mi * 16 + gid;
-            const __half2 s01 = __hmul2(__hmul2(i32x2_to_h2_sq(d0, d1), h2_inv64), sw0);
-            const __half2 s23 = __hmul2(__hmul2(i32x2_to_h2_sq(d2, d3), h2_inv64), sw0);
+            const __half2 s01 = __hmul2(__hmul2(i32x2_to_h2(d0, d1), h2_inv64), sw0);
+            const __half2 s23 = __hmul2(__hmul2(i32x2_to_h2(d2, d3), h2_inv64), sw0);
             acc_h2[mi][n0][0] = __hfma2(s01, __half2half2(main.sA[st_a][r0]), acc_h2[mi][n0][0]);
             acc_h2[mi][n0][1] = __hfma2(s23, __half2half2(main.sA[st_a][r0 + 8]), acc_h2[mi][n0][1]);
           }
@@ -491,8 +481,8 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
             for (int ks = 1; ks < 4; ++ks)
               mma_s4_m16n8k64_acc(e0, e1, e2, e3, fa[mi][ks][0], fa[mi][ks][1], fa[mi][ks][2], fa[mi][ks][3], fb[ks][2], fb[ks][3]);
             const int r0 = wm * 64 + mi * 16 + gid;
-            const __half2 s01 = __hmul2(__hmul2(i32x2_to_h2_sq(e0, e1), h2_inv64), sw1);
-            const __half2 s23 = __hmul2(__hmul2(i32x2_to_h2_sq(e2, e3), h2_inv64), sw1);
+            const __half2 s01 = __hmul2(__hmul2(i32x2_to_h2(e0, e1), h2_inv64), sw1);
+            const __half2 s23 = __hmul2(__hmul2(i32x2_to_h2(e2, e3), h2_inv64), sw1);
             acc_h2[mi][n1][0] = __hfma2(s01, __half2half2(main.sA[st_a][r0]), acc_h2[mi][n1][0]);
             acc_h2[mi][n1][1] = __hfma2(s23, __half2half2(main.sA[st_a][r0 + 8]), acc_h2[mi][n1][1]);
           }

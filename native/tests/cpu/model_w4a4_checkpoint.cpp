@@ -101,26 +101,31 @@ int main() {
       require(model::is_self_contained_w4a4(st), "self-contained prefixed must report is_self_contained_w4a4");
     }
 
-    // 5. W4A4StreamWriter self-contained round-trip (pure CPU via write_host, zero CUDA calls).
     {
       const fs::path p = tmp.dir / "streamed_self.safetensors";
       const std::vector<float> adaln = {1.5f, -2.5f, 3.25f, 4.75f};
       const std::vector<std::uint16_t> norm_bf16 = {0x3f80u, 0x4000u};
       const std::vector<std::uint16_t> cond_bf16 = {0x3f80u, 0xbf80u, 0x4000u, 0xc000u};
-      const std::vector<linear::int4::RawTensorSpec> prefix = {
-          {"model.diffusion_model.adaln_t_table", "F32", {4}, adaln.size() * sizeof(float)},
-          {"model.diffusion_model.token_refiner.final_norm.weight", "BF16", {2}, norm_bf16.size() * 2},
-          {"model.diffusion_model.condition_proj.weight", "BF16", {2, 2}, cond_bf16.size() * 2},
-      };
       const int n = 8, k = 256, r = 32, g = 256;
-      const std::vector<linear::int4::LayerSpec> layers = {{"blocks.0.attn.qkv_proj", n, k, r}};
       std::vector<std::uint8_t> qw(std::size_t(n) * (k / 2), 0x3Au);
       std::vector<std::uint16_t> ws(std::size_t(n) * (k / g), 0x3C00u);
       std::vector<std::uint16_t> lu(std::size_t(n) * r, 0x3F80u);
       std::vector<std::uint16_t> ld(std::size_t(r) * k, 0xBF80u);
       std::vector<std::uint16_t> sm(std::size_t(k), 0x3F80u);
-
-      linear::int4::W4A4StreamWriter writer(p, prefix, layers, r, g, "tela_w4a4_v1", true);
+      const std::vector<TensorSpec> specs = {
+          {"model.diffusion_model.adaln_t_table", "F32", {4}, adaln.size() * sizeof(float)},
+          {"model.diffusion_model.token_refiner.final_norm.weight", "BF16", {2}, norm_bf16.size() * 2},
+          {"model.diffusion_model.condition_proj.weight", "BF16", {2, 2}, cond_bf16.size() * 2},
+          {"blocks.0.attn.qkv_proj.q_weight", "U8", {n, k / 2}, qw.size()},
+          {"blocks.0.attn.qkv_proj.w_scale", "F16", {n, k / g}, ws.size() * 2},
+          {"blocks.0.attn.qkv_proj.lora_up", "BF16", {n, r}, lu.size() * 2},
+          {"blocks.0.attn.qkv_proj.lora_down", "BF16", {r, k}, ld.size() * 2},
+          {"blocks.0.attn.qkv_proj.smooth", "BF16", {k}, sm.size() * 2},
+      };
+      const std::vector<std::pair<std::string, std::string>> meta_in = {
+          {"format", "tela_w4a4_v1"}, {"self_contained", "true"}, {"group_size", "256"}, {"rank", "32"},
+      };
+      SafetensorsStreamWriter writer(p, specs, meta_in);
       writer.write_host(adaln.data(), adaln.size() * sizeof(float));
       writer.write_host(norm_bf16.data(), norm_bf16.size() * 2);
       writer.write_host(cond_bf16.data(), cond_bf16.size() * 2);
@@ -132,7 +137,7 @@ int main() {
       writer.finish();
 
       const Safetensors st(p);
-      require(model::is_self_contained_w4a4(st), "W4A4StreamWriter output must be detected as self-contained W4A4");
+      require(model::is_self_contained_w4a4(st), "SafetensorsStreamWriter output must be detected as self-contained W4A4");
       const auto meta = read_metadata(p);
       require(meta.at("format") == "tela_w4a4_v1", "metadata format mismatch");
       require(meta.at("self_contained") == "true", "metadata self_contained mismatch");
@@ -147,15 +152,14 @@ int main() {
               "q_weight bytes mismatch");
     }
 
-    // 6. Truncated stream must throw on finish() and leave no final file behind.
     {
       const fs::path p = tmp.dir / "truncated.safetensors";
-      const std::vector<linear::int4::RawTensorSpec> prefix = {
+      const std::vector<TensorSpec> specs = {
           {"model.diffusion_model.adaln_t_table", "F32", {4}, 16},
       };
       const std::string err = error_of([&] {
-        linear::int4::W4A4StreamWriter writer(p, prefix, {}, 32, 256, "tela_w4a4_v1", true);
-        writer.finish();  // wrote 0 of 16 bytes
+        SafetensorsStreamWriter writer(p, specs);
+        writer.finish();
       });
       require(err.find("byte count mismatch") != std::string::npos, "expected byte count mismatch error, got: " + err);
       require(!fs::exists(p), "failed finish() must not publish truncated file");

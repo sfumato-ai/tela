@@ -51,38 +51,6 @@ void check_aligned(const char* fn, std::initializer_list<std::pair<const char*, 
   }
 }
 
-// Separate-buffer fallback when caller outputs do not form a contiguous Bump layout; matches int4_quant.cu s4 packing (0 spills).
-template <int GroupSize>
-__global__ void __launch_bounds__(256)
-    quantize_separate_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,
-                             std::uint8_t* __restrict__ q_codes, __half* __restrict__ s_x_gn, int rows, int cols,
-                             int scale_stride) {
-  constexpr int kLanesPerGrp = GroupSize / 8;
-  constexpr int kGrpsPerBlock = 256 / kLanesPerGrp;
-  const int row = blockIdx.x;
-  if (row >= rows) return;
-  const int groups = cols / GroupSize;
-  const int gw = threadIdx.x / kLanesPerGrp;
-  const int tg = threadIdx.x & (kLanesPerGrp - 1);
-
-  for (int g = gw; g < groups; g += kGrpsPerBlock) {
-    const int col = g * GroupSize + tg * 8;
-    float v[8];
-    unpack_bf16(*reinterpret_cast<const uint4*>(x + std::size_t(row) * cols + col), v);
-    if (smooth_scale) {
-      float sm[8];
-      unpack_bf16(*reinterpret_cast<const uint4*>(smooth_scale + col), sm);
-#pragma unroll
-      for (int j = 0; j < 8; ++j) v[j] /= sm[j];
-    }
-    walsh_hadamard<GroupSize>(v, tg);
-    __half s_h;
-    const std::uint32_t packed = quantize_group_pack<GroupSize>(v, 1.f, s_h);
-    *reinterpret_cast<std::uint32_t*>(q_codes + std::size_t(row) * (cols / 2) + col / 2) = packed;
-    if (tg == 0) s_x_gn[std::size_t(g) * scale_stride + row] = s_h;
-  }
-}
-
 bool is_bump_layout(const void* q_u8, const void* x_scale_f16, const void* lora_t_bf16, int m, int k, int rank,
                     int group_size) {
   const auto* base = static_cast<const std::uint8_t*>(q_u8);
@@ -213,17 +181,9 @@ int tela_w4a4_quantize_down(const void* x_bf16, const void* smooth_bf16, const v
       return 0;
     }
 
-    const int stride = align_stride(m);
     const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
-    auto* codes = static_cast<std::uint8_t*>(q_u8);
-    auto* scales = static_cast<__half*>(x_scale_f16);
-    if (group_size == 256)
-      quantize_separate_kernel<256><<<m, 256, 0, stream>>>(x, w.smooth_scale, codes, scales, m, k, stride);
-    else if (group_size == 128)
-      quantize_separate_kernel<128><<<m, 256, 0, stream>>>(x, w.smooth_scale, codes, scales, m, k, stride);
-    else
-      quantize_separate_kernel<64><<<m, 256, 0, stream>>>(x, w.smooth_scale, codes, scales, m, k, stride);
-    CUDA_CHECK(cudaGetLastError());
+    launch_quantize_act(x, w.smooth_scale, static_cast<std::uint8_t*>(q_u8), static_cast<__half*>(x_scale_f16), m, k,
+                        align_stride(m), group_size, stream);
 
     if (rank > 0) run_lora_down(x, w, m, static_cast<__nv_bfloat16*>(lora_t_bf16), stream);
     return 0;

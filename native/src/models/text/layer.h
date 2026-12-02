@@ -50,6 +50,11 @@ void unpack_w4_to_i8(const std::uint8_t* codes, const std::uint16_t* params, int
 void reduce_prompt_attn(const __nv_bfloat16* clip_qkv, const __nv_bfloat16* prefix_k, int cached_rows, int clip_rows,
                         int prompt_begin, float* out_attn, cudaStream_t stream);
 void run_layer(int index, const Layer& w, const Rows& rows, const Scratch& s, cudaStream_t stream);
-void run_layer_w4(int index, const LayerW4& w, const Rows& rows, const Scratch& s, cudaStream_t stream);
+void run_layer_budgeted(int index, const Layer& w, const Rows& r, const Scratch& attn_s, const Scratch& gate_s,
+                        const Scratch& down_s, int attn_chunk, int mlp_chunk_rows, bool is_single_kv_slot,
+                        cudaStream_t stream);
+void run_layer_w4_budgeted(int index, const LayerW4& w, const Rows& r, const Scratch& attn_s, const Scratch& gate_s,
+                           const Scratch& down_s, int attn_chunk, int mlp_chunk_rows, bool is_single_kv_slot,
+                           cudaStream_t stream);
 
 }

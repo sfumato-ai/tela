@@ -153,7 +153,7 @@ struct Codecs::Impl {
     std::lock_guard<std::mutex> lock(state_mu);
     if (!prompt_stream) {
       int least = 0, greatest = 0;
-      cudaDeviceGetStreamPriorityRange(&least, &greatest);
+      CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
       CUDA_CHECK(cudaStreamCreateWithPriority(&prompt_stream, cudaStreamNonBlocking, greatest));
     }
     return prompt_stream;

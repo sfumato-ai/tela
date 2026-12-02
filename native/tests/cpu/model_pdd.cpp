@@ -255,16 +255,17 @@ int main() {
               "apply_pdd_defaults picks ostris_h3_image_vae_fp16 by default");
     }
 
-    // 6. W4A4StreamWriter preserves __metadata__["config"] (pdd_steps + pdd_sigmas) round-trip.
     {
       const TempDir tmp("pdd_meta");
       const fs::path p = tmp.dir / "pdd_w4a4.safetensors";
       const std::vector<float> dummy = {1.f, 2.f, 3.f, 4.f};
-      const std::vector<linear::int4::RawTensorSpec> prefix = {
+      const std::vector<TensorSpec> specs = {
           {"model.diffusion_model.adaln_t_table", "F32", {4}, dummy.size() * sizeof(float)},
       };
-      const std::vector<std::pair<std::string, std::string>> extra_meta = {{"config", k_h3_image_cfg}};
-      linear::int4::W4A4StreamWriter writer(p, prefix, {}, 32, 256, "tela_w4a4_v1", true, extra_meta);
+      const std::vector<std::pair<std::string, std::string>> meta = {
+          {"format", "tela_w4a4_v1"}, {"self_contained", "true"}, {"config", k_h3_image_cfg},
+      };
+      SafetensorsStreamWriter writer(p, specs, meta);
       writer.write_host(dummy.data(), dummy.size() * sizeof(float));
       writer.finish();
 

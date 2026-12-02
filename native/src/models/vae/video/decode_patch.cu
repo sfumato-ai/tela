@@ -110,7 +110,7 @@ __global__ void build_rope_kernel(int B, int T, int H, int W, float2* __restrict
 }
 
 __global__ void __launch_bounds__(256)
-embed_and_norm0_quant_kernel(const float* __restrict__ z, int  , int T, int H, int W, bool apply_post_quant,
+embed_and_norm0_quant_kernel(const float* __restrict__ z, int T, int H, int W, bool apply_post_quant,
                              StaticWeights sw, __half* __restrict__ x_out, std::int8_t* __restrict__ q_codes,
                              float* __restrict__ q_scale) {
   const int num_patches = T * H * W, rows_per_tile = num_patches + k_dec_suffix_tokens;
@@ -158,7 +158,7 @@ embed_and_norm0_quant_kernel(const float* __restrict__ z, int  , int T, int H, i
 
 template <int GroupSize>
 __global__ void __launch_bounds__(256)
-embed_and_norm0_quant_int4_kernel(const float* __restrict__ z, int  , int T, int H, int W, bool apply_post_quant,
+embed_and_norm0_quant_int4_kernel(const float* __restrict__ z, int T, int H, int W, bool apply_post_quant,
                                   StaticWeights sw, __half* __restrict__ x_out, std::uint8_t* __restrict__ q_codes,
                                   __half* __restrict__ q_scale_gn, int scale_stride) {
   constexpr int kLanes = GroupSize / 8;
@@ -481,16 +481,16 @@ void launch_embed_norm0_quant(const float* z, int B, int T, int H, int W, bool a
                               cudaStream_t stream) {
   const int total_rows = B * (T * H * W + k_dec_suffix_tokens);
   embed_and_norm0_quant_kernel<<<total_rows, 256, 0, stream>>>(
-      z, B, T, H, W, apply_post_quant, sw, x_out, q_codes, q_scale);
+      z, T, H, W, apply_post_quant, sw, x_out, q_codes, q_scale);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_embed_norm0_quant_int4(const float* z, int B, int T, int H, int W, bool apply_post_quant,
-                                   const StaticWeights& sw, int  , __half* x_out, std::uint8_t* q_codes,
+                                   const StaticWeights& sw, int, __half* x_out, std::uint8_t* q_codes,
                                    __half* q_scale_gn, int scale_stride, cudaStream_t stream) {
   const int total_rows = B * (T * H * W + k_dec_suffix_tokens);
   embed_and_norm0_quant_int4_kernel<128><<<total_rows, 256, 0, stream>>>(
-      z, B, T, H, W, apply_post_quant, sw, x_out, q_codes, q_scale_gn, scale_stride);
+      z, T, H, W, apply_post_quant, sw, x_out, q_codes, q_scale_gn, scale_stride);
   CUDA_CHECK(cudaGetLastError());
 }
 

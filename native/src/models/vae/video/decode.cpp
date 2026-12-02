@@ -6,7 +6,6 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/math.h"
-#include "core/os.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
 #include "kernels/flash/flash.h"
@@ -18,7 +17,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -40,25 +38,7 @@ constexpr int k_w4_group = 128, k_w4_out_group = 64;
 constexpr int k_tileshare_start = 6;
 
 int attn_micro_batch(int b_max) {
-  static std::array<std::atomic<int>, 64> l2_cache{};
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess) return b_max;
-  const bool in_cache = dev >= 0 && dev < int(l2_cache.size());
-  int l2 = in_cache ? l2_cache[std::size_t(dev)].load(std::memory_order_relaxed) : 0;
-  if (l2 == 0) {
-    int attr = 0;
-    l2 = (cudaDeviceGetAttribute(&attr, cudaDevAttrL2CacheSize, dev) == cudaSuccess && attr > 0) ? attr : -1;
-    if (in_cache) l2_cache[std::size_t(dev)].store(l2, std::memory_order_relaxed);
-  }
-  return l2 >= (32 << 20) ? std::min(4, b_max) : b_max;
-}
-
-std::unique_ptr<Pinned> alloc_pinned(std::size_t bytes, const char* label) {
-  const std::size_t avail = os::host_mem_available_bytes();
-  if (avail > 0 && bytes > avail)
-    throw std::runtime_error(std::string(label) + ": need " + std::to_string(bytes) +
-                             " pinned host bytes, only " + std::to_string(avail) + " available");
-  return std::make_unique<Pinned>(bytes);
+  return linear::device_l2_bytes() >= (std::size_t(32) << 20) ? std::min(4, b_max) : b_max;
 }
 
 float tile_weight_1d(int i, int n, int u, int len, int ov_prev, int ov_next) {
@@ -899,7 +879,7 @@ struct Decoder::Impl {
   std::size_t static_bytes = static_weights_bytes(), slot_bytes = 0, layers_base_off = 0;
   std::array<float, k_latent_channels> latents_mean{}, latents_std{};
   std::unique_ptr<Pinned> pinned;
-  std::unique_ptr<Pinned> pinned_io = alloc_pinned(k_pinned_io_bytes, "vae decoder io");
+  std::unique_ptr<Pinned> pinned_io = pin_checked(k_pinned_io_bytes, "vae decoder io");
   mutable std::unique_ptr<Pinned> pinned_latent;
   mutable std::size_t pinned_latent_bytes = 0;
 
@@ -907,7 +887,7 @@ struct Decoder::Impl {
     if (!pinned_latent || pinned_latent_bytes < bytes) {
       pinned_latent.reset();
       pinned_latent_bytes = 0;
-      pinned_latent = alloc_pinned(bytes, "vae decoder latent");
+      pinned_latent = pin_checked(bytes, "vae decoder latent");
       pinned_latent_bytes = bytes;
     }
     return reinterpret_cast<float*>(pinned_latent->data());
@@ -1044,8 +1024,8 @@ Decoder::Decoder(const std::filesystem::path& checkpoint, DecodePrecision precis
   read_into(st, "latents_std", impl_->latents_std.data(), k_latent_channels);
 
   impl_->layers_base_off = round_up(impl_->static_bytes, std::size_t(256));
-  impl_->pinned = alloc_pinned(impl_->layers_base_off + std::size_t(k_dec_layers) * impl_->slot_bytes,
-                               "vae decoder weights");
+  impl_->pinned = pin_checked(impl_->layers_base_off + std::size_t(k_dec_layers) * impl_->slot_bytes,
+                              "vae decoder weights");
   Bump sb = Bump::over(impl_->pinned->data(), impl_->static_bytes);
   const StaticWeights sw = carve_static(sb);
   read_into(st, "post_quant_conv.weight", sw.post_q_w, k_latent_channels * k_latent_channels);

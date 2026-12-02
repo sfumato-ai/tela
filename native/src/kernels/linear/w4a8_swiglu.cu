@@ -27,26 +27,6 @@ struct SwiGLUQuantArgs {
   bool n_serpentine;
 };
 
-__device__ __forceinline__ uint2 quantize_s8_pack_256(const float (&v)[8], __half& scale_out) {
-  float amax = 0.f;
-#pragma unroll
-  for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(v[j]));
-#pragma unroll
-  for (int mask = 1; mask <= 16; mask <<= 1) amax = fmaxf(amax, __shfl_xor_sync(kAllLanes, amax, mask));
-  const __half s_h = __float2half_rn(fminf(fmaxf(amax * (1.f / 127.f), 1e-7f), 65504.f));
-  scale_out = s_h;
-  const float inv_s = 1.f / __half2float(s_h);
-  std::uint32_t lo = 0, hi = 0;
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    const float c0 = fminf(fmaxf(v[j] * inv_s, -127.f), 127.f);
-    const float c1 = fminf(fmaxf(v[j + 4] * inv_s, -127.f), 127.f);
-    lo |= (__float_as_uint(__fadd_rn(c0, 12582912.0f)) & 0xFFu) << (8 * j);
-    hi |= (__float_as_uint(__fadd_rn(c1, 12582912.0f)) & 0xFFu) << (8 * j);
-  }
-  return make_uint2(lo, hi);
-}
-
 __device__ __noinline__ void quantize_and_lora_down(std::uint8_t* smem_raw, const __nv_bfloat16* fc2_smooth,
                                                     const __nv_bfloat16* fc2_lora_down, std::int8_t* fc2_codes,
                                                     __half* fc2_s_x, float* fc2_lora_t_f32, int M, int N_half,
@@ -82,7 +62,7 @@ __device__ __noinline__ void quantize_and_lora_down(std::uint8_t* smem_raw, cons
     for (int j = 0; j < 8; ++j) v[j] *= inv_sm[j];
     walsh_hadamard<256>(v, lane);
     __half s_h;
-    const uint2 pk = quantize_s8_pack_256(v, s_h);
+    const uint2 pk = quantize_group_s8_pack<256>(v, s_h);
     if (g_row < M) {
       *reinterpret_cast<uint2*>(fc2_codes + std::size_t(g_row) * N_half + bn_grp + lane * 8) = pk;
       if (lane == 0) sSc[lr] = s_h;

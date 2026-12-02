@@ -11,6 +11,7 @@
 #include <chrono>
 #include <format>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -95,6 +96,49 @@ std::vector<linear::int4::LayerSpec> build_calib_specs(const std::vector<lora::L
   return specs;
 }
 
+std::vector<std::pair<std::string, std::string>> build_w4a4_meta(int rank, int group_size, std::string_view format,
+                                                                 bool self_contained) {
+  std::vector<std::pair<std::string, std::string>> meta = {
+      {"clip_w", std::format("{:.3g}", linear::int4::calibration_clip_w())},
+      {"format", std::string(format)},
+      {"group_size", std::to_string(group_size)},
+      {"hadamard", "walsh"},
+      {"rank", std::to_string(rank)},
+      {"smooth_alpha", "0.5"},
+      {"smooth_stat", "rms"},
+      {"symmetric_7", "False"},
+  };
+  if (self_contained) meta.emplace_back("self_contained", "true");
+  return meta;
+}
+
+void append_w4a4_specs(std::vector<TensorSpec>& specs, std::span<const linear::int4::LayerSpec> layers,
+                       int default_rank, int group_size) {
+  if (group_size != 64 && group_size != 128 && group_size != 256)
+    throw std::runtime_error("w4a4 writer: unsupported group_size " + std::to_string(group_size));
+  for (const auto& l : layers) {
+    if (l.k % group_size != 0)
+      throw std::runtime_error("w4a4 writer: k (" + std::to_string(l.k) + ") not divisible by group_size " +
+                               std::to_string(group_size));
+    const int lr = l.rank > 0 ? l.rank : default_rank;
+    specs.push_back({l.prefix + ".q_weight", "U8", {l.n, l.k / 2}, std::uint64_t(l.n) * (l.k / 2)});
+    specs.push_back({l.prefix + ".w_scale", "F16", {l.n, l.k / group_size}, std::uint64_t(l.n) * (l.k / group_size) * 2});
+    specs.push_back({l.prefix + ".lora_up", "BF16", {l.n, lr}, std::uint64_t(l.n) * lr * 2});
+    specs.push_back({l.prefix + ".lora_down", "BF16", {lr, l.k}, std::uint64_t(lr) * l.k * 2});
+    specs.push_back({l.prefix + ".smooth_scale", "BF16", {l.k}, std::uint64_t(l.k) * 2});
+  }
+}
+
+void write_w4a4_layer(SafetensorsStreamWriter& writer, const linear::int4::LayerSpec& sp, int default_rank,
+                      int group_size, const linear::int4::Calibrator::RawDeviceOut& raw, cudaStream_t stream) {
+  const int lr = sp.rank > 0 ? sp.rank : default_rank;
+  writer.write_dev(raw.q_weight, std::size_t(sp.n) * (sp.k / 2), stream);
+  writer.write_dev(raw.w_scale_nk, std::size_t(sp.n) * (sp.k / group_size) * 2, stream);
+  writer.write_dev(raw.lora_up, std::size_t(sp.n) * lr * 2, stream);
+  writer.write_dev(raw.lora_down_raw, std::size_t(lr) * sp.k * 2, stream);
+  writer.write_dev(raw.smooth_scale, std::size_t(sp.k) * 2, stream);
+}
+
 struct W4CacheTarget {
   std::filesystem::path cache_path, act_scales_path;
   std::string cache_key;
@@ -123,47 +167,29 @@ W4CacheTarget resolve_w4_cache_target(const std::filesystem::path& checkpoint, b
       log("w4a4", "note: using explicit --w4a4-weights; fold --lora entries are not re-applied");
   } else {
     out.act_scales_path = linear::int4::find_act_scales(w4a4.act_scales);
-    linear::int4::CacheKeyInputs kin{
-        .checkpoint = checkpoint, .fold_loras = {}, .act_scales = out.act_scales_path, .adapter_overlay = w4a4.adapter_overlay};
-    for (const lora::File& lf : stack.files) {
-      if (lf.apply != lora::Apply::fold) continue;
-      const std::uint64_t fsz = std::filesystem::exists(lf.path) ? std::filesystem::file_size(lf.path) : 0;
-      kin.fold_loras.push_back({lf.path.filename().string(), lf.strength, fsz, lf.path});
-    }
-    out.cache_key = linear::int4::compute_cache_key(kin);
+    out.cache_key = detail::build_calib_cache_key(checkpoint, stack, out.act_scales_path, w4a4.adapter_overlay);
     out.cache_path = linear::int4::default_cache_path(out.cache_key);
   }
   return out;
 }
 
 linear::Weight calibrate_and_pack_layer(detail::Load& l, const lora::Linear& lin, const linear::int4::LayerSpec& sp,
-                                        int layer_idx, int group_size, const Safetensors& act_file,
+                                        int layer_idx, int default_rank, int group_size, const Safetensors& act_file,
                                         const std::filesystem::path& act_scales_path, bf16* d_x_rms, void* out_mem,
-                                        linear::int4::Calibrator& calibrator, linear::int4::W4A4StreamWriter& writer) {
+                                        linear::int4::Calibrator& calibrator, SafetensorsStreamWriter& writer) {
   detail::load_folded_fp32(l, lin);
   const TensorView& act_v = expect_act_scale(act_file, act_scales_path, sp);
   detail::upload(l, d_x_rms, act_v.data, act_v.bytes);
   linear::Weight out = linear::int4::place_weight(out_mem, sp.n, sp.k, sp.rank, group_size);
   const auto raw = calibrator.calibrate_layer(l.values, d_x_rms, sp.n, sp.k, layer_idx, out, l.stream);
-  writer.write_layer(sp, raw, l.stream);
+  write_w4a4_layer(writer, sp, default_rank, group_size, raw, l.stream);
   return out;
 }
 
-void calibrate_and_pack_block(detail::Load& l, int block_idx, int group_size, const std::vector<lora::Linear>& linears,
-                              const std::vector<linear::int4::LayerSpec>& specs, const Safetensors& act_file,
-                              const std::filesystem::path& act_scales_path, bf16* d_x_rms, void* d_w4_layer,
-                              linear::int4::Calibrator& calibrator, linear::int4::W4A4StreamWriter& writer) {
-  for (int j = 0; j < 4; ++j) {
-    const std::size_t idx = std::size_t(block_idx) * 4 + j;
-    calibrate_and_pack_layer(l, linears[idx], specs[idx], int(idx), group_size, act_file, act_scales_path, d_x_rms,
-                             d_w4_layer, calibrator, writer);
-  }
-}
-
 int load_cached_w4a4_blocks(Model& model, detail::Load& l, Heap& scratch, const std::filesystem::path& checkpoint,
-                            const W4CacheTarget& target, const std::vector<linear::int4::LayerSpec>& specs,
-                            std::size_t effective_budget_bytes, int max_n, int max_k, Clock::time_point t_load_start,
-                            Clock::time_point t_w4) {
+                            const W4A4LoadOptions& w4a4, const W4CacheTarget& target,
+                            const std::vector<linear::int4::LayerSpec>& specs, std::size_t effective_budget_bytes,
+                            int max_n, int max_k, Clock::time_point t_load_start, Clock::time_point t_w4) {
   std::optional<Safetensors> sidecar_owner;
   if (!target.load_from_self) sidecar_owner.emplace(target.cache_path);
   const Safetensors& w4_file = target.load_from_self ? l.file : *sidecar_owner;
@@ -180,6 +206,7 @@ int load_cached_w4a4_blocks(Model& model, detail::Load& l, Heap& scratch, const 
                                 std::size_t(max_k) * sizeof(bf16) + (std::size_t(8) << 20);
   __half* d_wscale_tmp = nullptr;
   bf16 *d_dn_tmp = nullptr, *d_sm_tmp = nullptr;
+  const std::string load_label = "load:" + target.cache_path.filename().string();
   const int resident = detail::load_dit_blocks(
       model, l, scratch, effective_budget_bytes, tmp_bytes,
       [&](int i, int j) {
@@ -207,7 +234,7 @@ int load_cached_w4a4_blocks(Model& model, detail::Load& l, Heap& scratch, const 
       [&](int i) {
         if (w4a4.on_calibrate) {
           const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t_load_start).count();
-          w4a4.on_calibrate(i + 1, block_count, ms, "load:" + target.load_path.filename().string());
+          w4a4.on_calibrate(i + 1, block_count, ms, load_label);
         }
       });
   detail::drain_uploader(l);
@@ -219,16 +246,6 @@ int load_cached_w4a4_blocks(Model& model, detail::Load& l, Heap& scratch, const 
                   : std::format("cache hit (key={} · {:.1f} GB · loaded in {:.2f} s · {})", target.cache_key, gb, secs, target.cache_path.filename().string()));
   return resident;
 }
-
-}
-
-bool has_w4a4_blocks(const Safetensors& file) { return w4a4_block_prefix(file).has_value(); }
-
-bool is_self_contained_w4a4(const Safetensors& file) {
-  return has_w4a4_blocks(file) && detail::has_non_block_tensors(file);
-}
-
-namespace detail {
 
 std::vector<std::string> verbatim_non_block_rel_names() {
   std::vector<std::string> names = {
@@ -267,6 +284,105 @@ std::vector<std::string> verbatim_non_block_rel_names() {
   return names;
 }
 
+}
+
+bool has_w4a4_blocks(const Safetensors& file) { return w4a4_block_prefix(file).has_value(); }
+
+bool is_self_contained_w4a4(const Safetensors& file) {
+  return has_w4a4_blocks(file) && detail::has_non_block_tensors(file);
+}
+
+namespace detail {
+
+std::string build_calib_cache_key(const std::filesystem::path& checkpoint, const lora::Stack& stack,
+                                  const std::filesystem::path& act_scales_path,
+                                  const std::filesystem::path& adapter_overlay, std::string_view tag_override) {
+  linear::int4::CacheKeyInputs kin{
+      .checkpoint = checkpoint, .fold_loras = {}, .act_scales = act_scales_path, .adapter_overlay = adapter_overlay};
+  for (const lora::File& lf : stack.files) {
+    if (lf.apply != lora::Apply::fold) continue;
+    const std::uint64_t fsz = std::filesystem::exists(lf.path) ? std::filesystem::file_size(lf.path) : 0;
+    kin.fold_loras.push_back({lf.path.filename().string(), lf.strength, fsz, lf.path});
+  }
+  return linear::int4::compute_cache_key(kin, tag_override);
+}
+
+ExportPrefix prepare_export_prefix(const Load& l, const std::vector<lora::Linear>& linears, bool inspect_blocks) {
+  ExportPrefix out;
+  const std::size_t block_linear_count = std::size_t(block_count) * 4;
+  for (std::size_t i = 0; i < linears.size(); ++i) {
+    if (!inspect_blocks && i < block_linear_count) continue;
+    const lora::Linear& lin = linears[i];
+    const Format stored = check_linear(l, lin);
+    const std::size_t vbytes = std::size_t(lin.rows) * lin.cols * sizeof(float);
+    const std::size_t sbytes = linear::weight_bytes(stored, lin.rows, lin.cols);
+    const std::size_t fbytes = lora::factor_bytes(l.stack, lora::Apply::fold, lin.key);
+    if (i < block_linear_count) {
+      out.max_value_bytes = std::max(out.max_value_bytes, vbytes);
+      out.max_stage_bytes = std::max(out.max_stage_bytes, sbytes);
+      out.max_factor_bytes = std::max(out.max_factor_bytes, fbytes);
+    } else if (fbytes > 0 || stored != Format::bf16) {
+      out.max_value_bytes = std::max(out.max_value_bytes, vbytes);
+      out.max_stage_bytes = std::max(out.max_stage_bytes, sbytes);
+      out.max_factor_bytes = std::max(out.max_factor_bytes, fbytes);
+      out.max_ref_bf16_bytes = std::max(out.max_ref_bf16_bytes, std::size_t(lin.rows) * lin.cols * sizeof(bf16));
+    }
+  }
+
+  const std::vector<std::string> verbatim_rel = verbatim_non_block_rel_names();
+  out.verbatim.reserve(verbatim_rel.size());
+  out.specs.reserve(verbatim_rel.size() + (linears.size() - block_linear_count));
+  for (const std::string& rel : verbatim_rel) {
+    ResolvedTensor res = resolve_tensor(l, rel);
+    if (!res.file->has(res.name) &&
+        (rel.starts_with("audio_patch_proj.") || rel.starts_with("final_layer.audio_out.")))
+      continue;
+    const TensorView& v = res.file->at(res.name);
+    out.specs.push_back({std::string(root) + rel, dtype_name(v.dtype), v.shape, v.bytes});
+    out.verbatim.push_back(std::move(res));
+  }
+  for (std::size_t i = block_linear_count; i < linears.size(); ++i) {
+    const lora::Linear& lin = linears[i];
+    out.specs.push_back({"model." + lin.key + ".weight", "BF16", {lin.rows, lin.cols},
+                         std::uint64_t(lin.rows) * lin.cols * sizeof(bf16)});
+  }
+  return out;
+}
+
+void write_export_prefix(Load& l, const std::vector<lora::Linear>& linears, const ExportPrefix& prefix,
+                         void* d_ref_out, SafetensorsStreamWriter& writer) {
+  for (const ResolvedTensor& res : prefix.verbatim) {
+    const TensorView& v = res.file->at(res.name);
+    writer.write_host(v.data, v.bytes);
+  }
+  const std::size_t block_linear_count = std::size_t(block_count) * 4;
+  for (std::size_t i = block_linear_count; i < linears.size(); ++i) {
+    const lora::Linear& lin = linears[i];
+    const Format stored = check_linear(l, lin);
+    const std::string rel = strip_diffusion_prefix(lin.key);
+    const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, lin.key) > 0;
+    if (!is_patched && stored == Format::bf16) {
+      const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
+      const TensorView& v = res.file->at(res.name);
+      if (v.dtype == Dtype::bf16) {
+        writer.write_host(v.data, v.bytes);
+      } else {
+        const std::size_t count = std::size_t(lin.rows) * lin.cols;
+        std::vector<bf16> conv(count);
+        read_into(*res.file, res.name, conv.data(), count);
+        writer.write_host(conv.data(), count * sizeof(bf16));
+      }
+    } else {
+      load_folded_fp32(l, lin);
+      const linear::Weight dev_out = wrap_weight(d_ref_out, Format::bf16, lin.rows, lin.cols);
+      linear::quantize_weight(Format::bf16, l.values,
+                              is_patched ? std::optional<std::uint64_t>(lora::seed_of(lin.key)) : std::nullopt,
+                              dev_out, l.stream);
+      writer.write_dev(dev_out.codes, std::size_t(lin.rows) * lin.cols * sizeof(bf16), l.stream);
+    }
+  }
+}
+
 int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem::path& checkpoint,
                      bool self_contained, const W4A4LoadOptions& w4a4, const std::vector<lora::Linear>& linears,
                      std::size_t effective_budget_bytes, std::size_t blk_value_bytes, std::size_t blk_stage_bytes,
@@ -277,8 +393,8 @@ int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem
   const std::vector<linear::int4::LayerSpec> specs = build_calib_specs(linears, max_n, max_k, max_rank);
 
   if (target.load_from_self || std::filesystem::exists(target.cache_path)) {
-    return load_cached_w4a4_blocks(model, l, scratch, checkpoint, target, specs, effective_budget_bytes, max_n, max_k,
-                                   t_load_start, t_w4);
+    return load_cached_w4a4_blocks(model, l, scratch, checkpoint, w4a4, target, specs, effective_budget_bytes, max_n,
+                                   max_k, t_load_start, t_w4);
   }
 
   const int calib_grp = linear::int4::calibration_group_size();
@@ -286,7 +402,11 @@ int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem
   const Safetensors act_file(target.act_scales_path);
   bf16* d_x_rms = nullptr;
   linear::int4::Calibrator calibrator(max_n, max_k, max_rank);
-  linear::int4::W4A4StreamWriter writer(target.cache_path, specs, max_rank);
+  std::vector<TensorSpec> file_specs;
+  file_specs.reserve(specs.size() * 5);
+  append_w4a4_specs(file_specs, specs, max_rank, calib_grp);
+  const auto meta = build_w4a4_meta(max_rank, calib_grp, "h3_svdquant_w4a4_v1", false);
+  SafetensorsStreamWriter writer(target.cache_path, file_specs, meta);
 
   const int resident = load_dit_blocks(
       model, l, scratch, effective_budget_bytes, calib_scratch,
@@ -307,8 +427,8 @@ int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem
       [&](int, int, std::size_t idx) {
         const auto& sp = specs[idx];
         void* out_mem = l.alloc(linear::int4::weight_bytes(sp.n, sp.k, sp.rank, calib_grp));
-        return calibrate_and_pack_layer(l, linears[idx], sp, int(idx), calib_grp, act_file, target.act_scales_path,
-                                        d_x_rms, out_mem, calibrator, writer);
+        return calibrate_and_pack_layer(l, linears[idx], sp, int(idx), max_rank, calib_grp, act_file,
+                                        target.act_scales_path, d_x_rms, out_mem, calibrator, writer);
       },
       [&](int i) {
         const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_w4).count();
@@ -331,6 +451,8 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
                                 const W4A4LoadOptions& w4a4) {
   const auto t0 = Clock::now();
   const Safetensors file(checkpoint);
+  if (has_nvfp4_blocks(file))
+    throw std::runtime_error(checkpoint.string() + ": cannot export W4A4 from an NVFP4 checkpoint; pass an INT8 or BF16 checkpoint");
   const bool file_self_contained = is_self_contained_w4a4(file);
   if (has_w4a4_blocks(file) && !file_self_contained)
     throw std::runtime_error(checkpoint.string() + ": cannot export from a W4A4 sidecar; pass the base INT8/BF16 checkpoint");
@@ -338,67 +460,13 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
     throw std::runtime_error(checkpoint.string() + ": checkpoint is already a self-contained W4A4 model");
 
   std::optional<Safetensors> overlay_owner;
-  if (!w4a4.adapter_overlay.empty()) overlay_owner.emplace(w4a4.adapter_overlay);
-
   Heap dummy_heap;
-  detail::Load l{
-      .path = checkpoint,
-      .file = file,
-      .stack = stack,
-      .heap = dummy_heap,
-      .stream = stream,
-      .root = detail::detect_root(file),
-      .overlay_path = overlay_owner ? &w4a4.adapter_overlay : nullptr,
-      .overlay = overlay_owner ? &*overlay_owner : nullptr,
-      .overlay_root = overlay_owner ? detail::detect_overlay_root(*overlay_owner) : std::string_view(""),
-  };
-  detail::check_counts(l);
+  detail::Load l = detail::make_load(checkpoint, file, stack, dummy_heap, stream, w4a4.adapter_overlay, overlay_owner);
 
   const std::vector<lora::Linear> linears = model::linears();
   const std::size_t block_linear_count = std::size_t(block_count) * 4;
   const bool use_sidecar = !w4a4.w4a4_weights.empty();
-
-  std::size_t max_value_bytes = 0, max_stage_bytes = 0, max_factor_bytes = 0, max_ref_bf16_bytes = 0;
-  bool needs_ref_gpu = false;
-  for (std::size_t i = 0; i < linears.size(); ++i) {
-    if (use_sidecar && i < block_linear_count) continue;
-    const lora::Linear& lin = linears[i];
-    const Format stored = detail::check_linear(l, lin);
-    const std::size_t vbytes = std::size_t(lin.rows) * lin.cols * sizeof(float);
-    const std::size_t sbytes = linear::weight_bytes(stored, lin.rows, lin.cols);
-    const std::size_t fbytes = lora::factor_bytes(stack, lora::Apply::fold, lin.key);
-    if (i < block_linear_count) {
-      max_value_bytes = std::max(max_value_bytes, vbytes);
-      max_stage_bytes = std::max(max_stage_bytes, sbytes);
-      max_factor_bytes = std::max(max_factor_bytes, fbytes);
-    } else if (fbytes > 0 || stored != Format::bf16) {
-      needs_ref_gpu = true;
-      max_value_bytes = std::max(max_value_bytes, vbytes);
-      max_stage_bytes = std::max(max_stage_bytes, sbytes);
-      max_factor_bytes = std::max(max_factor_bytes, fbytes);
-      max_ref_bf16_bytes = std::max(max_ref_bf16_bytes, std::size_t(lin.rows) * lin.cols * sizeof(bf16));
-    }
-  }
-
-  const std::vector<std::string> verbatim_rel = detail::verbatim_non_block_rel_names();
-  std::vector<detail::ResolvedTensor> verbatim_resolved;
-  verbatim_resolved.reserve(verbatim_rel.size());
-  std::vector<linear::int4::RawTensorSpec> prefix_specs;
-  prefix_specs.reserve(verbatim_rel.size() + (linears.size() - block_linear_count));
-  for (const std::string& rel : verbatim_rel) {
-    detail::ResolvedTensor res = detail::resolve_tensor(l, rel);
-    if (!res.file->has(res.name) &&
-        (rel.starts_with("audio_patch_proj.") || rel.starts_with("final_layer.audio_out.")))
-      continue;
-    const TensorView& v = res.file->at(res.name);
-    prefix_specs.push_back({std::string(detail::root) + rel, dtype_name(v.dtype), v.shape, v.bytes});
-    verbatim_resolved.push_back(std::move(res));
-  }
-  for (std::size_t i = block_linear_count; i < linears.size(); ++i) {
-    const lora::Linear& lin = linears[i];
-    prefix_specs.push_back({"model." + lin.key + ".weight", "BF16", {lin.rows, lin.cols},
-                            std::uint64_t(lin.rows) * lin.cols * sizeof(bf16)});
-  }
+  detail::ExportPrefix prefix = detail::prepare_export_prefix(l, linears, !use_sidecar);
 
   std::optional<Safetensors> sidecar_owner;
   std::vector<W4LayerViews> sidecar_views;
@@ -435,27 +503,21 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
     specs = build_calib_specs(linears, max_n, max_k, max_rank);
   }
 
-  std::vector<std::pair<std::string, std::string>> extra_meta;
+  prefix.specs.reserve(prefix.specs.size() + specs.size() * 5);
+  append_w4a4_specs(prefix.specs, specs, max_rank, group_size);
+  auto meta = build_w4a4_meta(max_rank, group_size, "tela_w4a4_v1", true);
   if (const auto it = file.metadata().find("config"); it != file.metadata().end())
-    extra_meta.emplace_back("config", it->second);
-  linear::int4::W4A4StreamWriter writer(out_path, prefix_specs, specs, max_rank, group_size, "tela_w4a4_v1", true,
-                                        extra_meta);
-
-  for (const detail::ResolvedTensor& res : verbatim_resolved) {
-    const TensorView& v = res.file->at(res.name);
-    writer.write_host(v.data, v.bytes);
-  }
+    meta.emplace_back("config", it->second);
+  SafetensorsStreamWriter writer(out_path, prefix.specs, meta);
 
   Heap scratch;
-  if (needs_ref_gpu || !use_sidecar) {
-    l.values = static_cast<float*>(scratch.alloc(max_value_bytes));
-    l.stage = scratch.alloc(max_stage_bytes);
-    if (max_factor_bytes > 0) l.factors = scratch.alloc(max_factor_bytes);
+  if (prefix.needs_ref_gpu() || !use_sidecar) {
+    l.values = static_cast<float*>(scratch.alloc(prefix.max_value_bytes));
+    l.stage = scratch.alloc(prefix.max_stage_bytes);
+    if (prefix.max_factor_bytes > 0) l.factors = scratch.alloc(prefix.max_factor_bytes);
   }
-  void* d_ref_out = needs_ref_gpu ? scratch.alloc(max_ref_bf16_bytes) : nullptr;
-  std::vector<std::byte> host_ref_buf(needs_ref_gpu ? max_ref_bf16_bytes : 0);
-  detail::write_export_refiner_linears(l, stack, linears, block_linear_count, d_ref_out, host_ref_buf,
-                                       [&](const void* p, std::size_t n) { writer.write_host(p, n); });
+  void* d_ref_out = prefix.needs_ref_gpu() ? scratch.alloc(prefix.max_ref_bf16_bytes) : nullptr;
+  detail::write_export_prefix(l, linears, prefix, d_ref_out, writer);
 
   const std::string label = out_path.filename().string();
   if (use_sidecar) {
@@ -482,8 +544,11 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
     linear::int4::Calibrator calibrator(max_n, max_k, max_rank);
 
     for (int i = 0; i < block_count; ++i) {
-      calibrate_and_pack_block(l, i, group_size, linears, specs, act_file, act_scales_path, d_x_rms, d_w4_layer,
-                               calibrator, writer);
+      for (int j = 0; j < 4; ++j) {
+        const std::size_t idx = std::size_t(i) * 4 + j;
+        calibrate_and_pack_layer(l, linears[idx], specs[idx], int(idx), max_rank, group_size, act_file,
+                                 act_scales_path, d_x_rms, d_w4_layer, calibrator, writer);
+      }
       const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
       if (w4a4.on_calibrate) {
         w4a4.on_calibrate(i + 1, block_count, elapsed_ms, label);

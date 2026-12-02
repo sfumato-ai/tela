@@ -89,12 +89,6 @@ constexpr int k_chunks = head_dim / 32;
 constexpr int score_tiles = tile / 8;
 constexpr int k_row = head_dim;
 
-__device__ __forceinline__ void mma_s8(std::int32_t (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
-  asm volatile("mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-}
-
 __device__ __forceinline__ void tile_qk(const std::int8_t* k_tile, const uint32_t (&qa)[k_chunks][4], int g, int qd,
                                         std::int32_t (&s_acc)[score_tiles][4]) {
 #pragma unroll
@@ -106,8 +100,7 @@ __device__ __forceinline__ void tile_qk(const std::int8_t* k_tile, const uint32_
 #pragma unroll
     for (int kc = 0; kc < k_chunks; ++kc) {
       const uint2 kb = *reinterpret_cast<const uint2*>(krow + (((kc * 2 + high) ^ swizzle) << 4));
-      const uint32_t b[2] = {kb.x, kb.y};
-      mma_s8(s_acc[nt], qa[kc], b);
+      ptx::mma_s8_sat(s_acc[nt], qa[kc], kb.x, kb.y);
     }
   }
 }

@@ -119,6 +119,43 @@ __device__ __forceinline__ std::uint32_t quantize_group_pack(const float (&v)[8]
   return packed;
 }
 
+template <int GroupSize>
+__device__ __forceinline__ uint2 quantize_group_s8_pack(const float (&v)[8], __half& scale_out) {
+  float amax = 0.f;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(v[j]));
+  const unsigned grp_mask = subgroup_mask<GroupSize>();
+  constexpr int kMaxMask = (GroupSize == 256) ? 16 : ((GroupSize == 128) ? 8 : 4);
+#pragma unroll
+  for (int mask = 1; mask <= kMaxMask; mask <<= 1) amax = fmaxf(amax, __shfl_xor_sync(grp_mask, amax, mask));
+  const __half s_h = __float2half_rn(fminf(fmaxf(amax * (1.f / 127.f), 1e-7f), 65504.f));
+  scale_out = s_h;
+  const float inv_s = 1.f / __half2float(s_h);
+
+  std::uint32_t lo = 0, hi = 0;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float c0 = fminf(fmaxf(v[j] * inv_s, -127.f), 127.f);
+    const float c1 = fminf(fmaxf(v[j + 4] * inv_s, -127.f), 127.f);
+    lo |= (__float_as_uint(__fadd_rn(c0, 12582912.0f)) & 0xFFu) << (8 * j);
+    hi |= (__float_as_uint(__fadd_rn(c1, 12582912.0f)) & 0xFFu) << (8 * j);
+  }
+  return make_uint2(lo, hi);
+}
+
+__device__ __forceinline__ __half2 i32x2_to_h2(std::int32_t a, std::int32_t b) {
+  return __halves2half2(__int2half_rn(a), __int2half_rn(b));
+}
+
+// 64-bit row*stride+col without hoisting 64-bit strides across the 255-reg IMMA K-loop (0 spills on sm_86/sm_89).
+__device__ __forceinline__ std::size_t wide_off(int row, int stride, std::size_t col) {
+  std::size_t out;
+  asm("mad.wide.u32 %0, %1, %2, %3;"
+      : "=l"(out)
+      : "r"(static_cast<std::uint32_t>(row)), "r"(static_cast<std::uint32_t>(stride)), "l"(col));
+  return out;
+}
+
 __device__ __forceinline__ int find_mod(const norm::Range* ranges, int count, int row) {
   for (int i = 0; i < count; ++i) {
     if (row >= ranges[i].begin && row < ranges[i].end) return ranges[i].mod;
@@ -319,6 +356,8 @@ __device__ __forceinline__ void epilogue_lora_down_r32(const __nv_bfloat16* sX0,
 bool use_n_serpentine_swizzle(int dev);
 void run_lora_down(const __nv_bfloat16* x_bf16, const Weight& w, int rows, __nv_bfloat16* lora_t, cudaStream_t stream);
 void launch_reduce_lora_t_r32(const float* partials, __nv_bfloat16* dst, int rows, int g_tiles, cudaStream_t stream);
+void launch_quantize_act(const __nv_bfloat16* x, const __nv_bfloat16* smooth_scale, std::uint8_t* codes, __half* s_x,
+                         int rows, int cols, int scale_stride, int group_size, cudaStream_t stream);
 
 template <EpilogueKind Epilogue>
 void launch_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream);
@@ -335,22 +374,16 @@ inline constexpr int kBK = 64;
 inline constexpr int kThreads = 256;
 
 struct SmemMain {
-  alignas(128) std::int8_t A[3][kBM * kBK];     // 24,576 B (3-stage cp.async, swizzle64_offset)
+  alignas(128) std::int8_t A[3][kBM * kBK];
   alignas(128) std::int8_t B_s8[2][kBN * kBK];
-  alignas(128) __half sA[3][kBM];               //    768 B (3-stage cp.async activation group scales)
-  alignas(128) __half sB[3][kBN];               //  1,536 B (3-stage cp.async weight group scales)
+  alignas(128) __half sA[3][kBM];
+  alignas(128) __half sB[3][kBN];
 };
 
 __device__ __forceinline__ void cp_async_l2(void* smem_ptr, const void* gmem_ptr, bool pred) {
   const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
   const int src_size = pred ? 16 : 0;
   asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n" ::"r"(addr), "l"(gmem_ptr), "r"(src_size));
-}
-
-__device__ __forceinline__ std::size_t wide_off(int row, int stride, int col) {
-  std::size_t out;
-  asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(out) : "r"(std::uint32_t(row)), "r"(std::uint32_t(stride)), "l"(std::size_t(col)));
-  return out;
 }
 
 __device__ __forceinline__ float i32_div64(std::int32_t d) {

@@ -64,7 +64,7 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
 }
 
 Ring::~Ring() {
-  cudaStreamSynchronize(copy_);
+  gpu::drain_teardown(copy_);
   for (auto* events : {&copied_, &freed_})
     for (cudaEvent_t event : *events) cudaEventDestroy(event);
   cudaStreamDestroy(copy_);

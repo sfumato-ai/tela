@@ -4,7 +4,6 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/math.h"
-#include "core/os.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
 #include "kernels/conv/conv.h"
@@ -251,15 +250,6 @@ void stitch_chunk(const std::vector<std::vector<__half>>& raw_tiles, const Encod
   }
 }
 
-std::unique_ptr<Pinned> alloc_pinned(std::size_t bytes, const char* label) {
-  const std::size_t avail = os::host_mem_available_bytes();
-  if (avail > 0 && bytes > avail) {
-    throw std::runtime_error(std::string(label) + ": need " + std::to_string(bytes) +
-                             " pinned host bytes, only " + std::to_string(avail) + " available");
-  }
-  return std::make_unique<Pinned>(bytes);
-}
-
 }
 
 struct Encoder::Impl {
@@ -285,7 +275,7 @@ struct Encoder::Impl {
     if (!buf.mem || buf.cap_bytes < bytes) {
       buf.mem.reset();
       buf.cap_bytes = 0;
-      buf.mem = alloc_pinned(bytes, "vae encoder");
+      buf.mem = pin_checked(bytes, "vae encoder");
       buf.cap_bytes = bytes;
     }
     return buf.mem->data();
@@ -533,7 +523,7 @@ Encoder::Encoder(const std::filesystem::path& checkpoint, EncodePrecision precis
     s.bias_off = hb.bytes(256);   hb.alloc<__half>(s.k, 256);
   }
 
-  impl_->pinned = alloc_pinned(hb.bytes(256), "vae encoder weights");
+  impl_->pinned = pin_checked(hb.bytes(256), "vae encoder weights");
   std::byte* host = impl_->pinned->data();
   for (const NormSpec& n : impl_->norms) {
     read_into(st, n.name + ".weight", reinterpret_cast<__half*>(host + n.gamma_off), n.c);
