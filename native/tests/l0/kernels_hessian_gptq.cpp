@@ -1,0 +1,610 @@
+#include "check.h"
+
+#include "core/arena.h"
+#include "core/check.h"
+#include "core/math.h"
+#include "core/os.h"
+#include "core/safetensors.h"
+#include "kernels/linear/hessian_gptq.h"
+#include "models/dit/hessian_capture.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <random>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+using namespace h3;
+using namespace h3::linear::hessian_gptq;
+namespace hess = h3::model::hessian;
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double elapsed_ms(Clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+std::vector<float> load_layer_weight_f32(const Safetensors& ckpt, const std::string& prefix,
+                                         const std::string& key_prefix, int& n_out, int& k_out) {
+  const std::string w_key = key_prefix + prefix + ".weight";
+  const TensorView& wv = ckpt.at(w_key);
+  check::require(wv.shape.size() == 2, w_key + ": expected 2D weight");
+  n_out = static_cast<int>(wv.shape[0]);
+  k_out = static_cast<int>(wv.shape[1]);
+  const std::size_t elems = std::size_t(n_out) * k_out;
+  std::vector<float> w(elems);
+
+  if (wv.dtype == Dtype::i8) {
+    const auto* raw = reinterpret_cast<const std::int8_t*>(wv.data);
+    const TensorView& sv = ckpt.at(key_prefix + prefix + ".weight_scale");
+    std::vector<float> sc(sv.bytes / (sv.dtype == Dtype::f32 ? 4 : 2));
+    read_into(ckpt, key_prefix + prefix + ".weight_scale", sc.data(), sc.size());
+    if (sc.size() == 1) {
+      const float s = sc[0];
+      for (std::size_t i = 0; i < elems; ++i) w[i] = static_cast<float>(raw[i]) * s;
+    } else if (sc.size() == std::size_t(n_out)) {
+      for (int r = 0; r < n_out; ++r) {
+        const float s = sc[r];
+        for (int c = 0; c < k_out; ++c) w[std::size_t(r) * k_out + c] = static_cast<float>(raw[std::size_t(r) * k_out + c]) * s;
+      }
+    } else {
+      throw std::runtime_error(w_key + ": unexpected weight_scale count");
+    }
+  } else {
+    read_into(ckpt, w_key, w.data(), elems);
+  }
+  return w;
+}
+
+void unpack_upper_to_full_f64_host(const std::vector<float>& tri, int dim, std::vector<double>& full) {
+  full.resize(std::size_t(dim) * dim);
+  std::size_t off = 0;
+  for (int r = 0; r < dim; ++r) {
+    for (int c = r; c < dim; ++c) {
+      const double v = static_cast<double>(tri[off++]);
+      full[std::size_t(r) * dim + c] = v;
+      full[std::size_t(c) * dim + r] = v;
+    }
+  }
+}
+
+void test_capture_and_av_scales(cudaStream_t stream) {
+  const std::filesystem::path out_dir = check::scratch("hessian-capture-test");
+  std::error_code ec;
+  std::filesystem::remove_all(out_dir, ec);
+
+  const int dim = 256;
+  const int rows_v = 192;
+  const int rows_a = 64;
+  const int total_rows = rows_v + rows_a;
+
+  hess::CaptureConfig cfg;
+  cfg.out_dir = out_dir;
+  cfg.layers = {hess::LayerSpec{.name = "blocks.0.attn.qkv_proj", .block = 0, .dim = dim}};
+  cfg.reservoir_tokens = 64;
+  cfg.save_safetensors = true;
+  cfg.clips = 1;
+
+  hess::Capture cap(cfg);
+  check::require(cap.vram_bytes() < (1ull << 30), "capture VRAM must be < 1 GB");
+
+  std::mt19937 rng(42);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<__nv_bfloat16> h_x(std::size_t(total_rows) * dim);
+  std::vector<double> ref_v_sq(dim, 0.0), ref_a_sq(dim, 0.0);
+  for (int r = 0; r < total_rows; ++r) {
+    const float scale = (r < rows_v) ? 1.0f : 3.5f;
+    for (int c = 0; c < dim; ++c) {
+      const __nv_bfloat16 b = __float2bfloat16_rn(dist(rng) * scale * (1.0f + 0.01f * float(c % 17)));
+      h_x[std::size_t(r) * dim + c] = b;
+      const double v = static_cast<double>(__bfloat162float(b));
+      if (r < rows_v) ref_v_sq[c] += v * v;
+      else ref_a_sq[c] += v * v;
+    }
+  }
+
+  Arena dev_buf;
+  dev_buf.resize(h_x.size() * sizeof(__nv_bfloat16));
+  auto* d_x = reinterpret_cast<__nv_bfloat16*>(dev_buf.at(0));
+  CUDA_CHECK(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+
+  layout::Layout lay;
+  lay.rows = total_rows;
+  lay.segments = {
+      layout::Segment{.begin = 0, .end = rows_v, .kind = layout::Kind::video},
+      layout::Segment{.begin = rows_v, .end = total_rows, .kind = layout::Kind::audio},
+  };
+
+  cap.record(0, d_x, 128, 0, lay, stream);
+  cap.record(0, d_x + std::size_t(128) * dim, total_rows - 128, 128, lay, stream);
+  cap.finalize();
+
+  const auto sv = cap.stats(0, hess::Modality::video);
+  const auto sa = cap.stats(0, hess::Modality::audio);
+  check::require(sv.tokens == std::uint64_t(rows_v), "video token count mismatch");
+  check::require(sa.tokens == std::uint64_t(rows_a), "audio token count mismatch");
+  check::require(sv.diag_rms_rel_err < 1e-4,
+                 "video diag_rms_rel_err too high: " + std::to_string(sv.diag_rms_rel_err));
+  check::require(sa.diag_rms_rel_err < 1e-4,
+                 "audio diag_rms_rel_err too high: " + std::to_string(sa.diag_rms_rel_err));
+  check::require(cap.reservoir_filled(0) == 64, "reservoir should hold 64 tokens");
+
+  const auto v_man = hess::read_manifest(out_dir / "video");
+  check::require(v_man.size() == 1 && v_man[0].dim == dim, "video manifest round-trip failed");
+  const auto tri_v = hess::load_upper_tri(out_dir / "video", v_man[0]);
+  std::vector<double> full_v;
+  unpack_upper_to_full_f64_host(tri_v, dim, full_v);
+  double max_diag_err = 0.0;
+  for (int c = 0; c < dim; ++c) {
+    const double h_rms = std::sqrt(std::max(full_v[std::size_t(c) * dim + c], 0.0));
+    const double ref_rms = std::sqrt(ref_v_sq[c] / double(rows_v));
+    max_diag_err = std::max(max_diag_err, std::fabs(h_rms - ref_rms) / std::max(ref_rms, 1e-7));
+  }
+  check::require(max_diag_err < 1e-4, "round-trip diag(H) vs FP64 x_rms err: " + std::to_string(max_diag_err));
+
+  std::vector<double> diag_v(dim), diag_a(dim);
+  for (int c = 0; c < dim; ++c) {
+    diag_v[c] = ref_v_sq[c] / double(rows_v);
+    diag_a[c] = ref_a_sq[c] / double(rows_a);
+  }
+  diag_a[0] = diag_v[0] * 100.0;
+  const auto av_sc = hess::build_av_act_scales(diag_v, diag_a, 0.15f, 4.0f);
+  const float rv0 = static_cast<float>(std::sqrt(diag_v[0]));
+  const float rav0 = __bfloat162float(av_sc[0]);
+  const float expected0 = std::sqrt(0.85f * rv0 * rv0 + 0.15f * (4.0f * rv0) * (4.0f * rv0));
+  check::require(std::fabs(rav0 - expected0) / expected0 < 0.01f, "build_av_act_scales ratio_cap mismatch");
+
+  {
+    const auto dit_layers = hess::default_dit_layers(50);
+    hess::CaptureConfig full_cfg{.out_dir = out_dir / "vram_probe", .layers = dit_layers, .reservoir_tokens = 256};
+    hess::Capture full_cap(full_cfg);
+    std::printf("[capture] 200-layer VRAM=%.2f MiB, diag_rms_rel_err(v)=%.2e, (a)=%.2e\n",
+                double(full_cap.vram_bytes()) / (1024.0 * 1024.0), sv.diag_rms_rel_err, sa.diag_rms_rel_err);
+    check::require(full_cap.vram_bytes() < (1ull << 30), "200-layer Capture VRAM must be < 1 GB");
+  }
+  std::filesystem::remove_all(out_dir, ec);
+}
+
+void test_cholesky_retry_and_real_block0(Engine& eng, const std::filesystem::path& hess_dir, cudaStream_t stream,
+                                         nlohmann::json& report) {
+  {
+    const int k = 512;
+    std::vector<double> h_indef(std::size_t(k) * k, 0.0);
+    for (int i = 0; i < k; ++i) h_indef[std::size_t(i) * k + i] = (i == 0) ? -0.02 : 1.0;
+    Arena buf;
+    buf.resize(2 * std::size_t(k) * k * sizeof(double));
+    auto* d_h = reinterpret_cast<double*>(buf.at(0));
+    auto* d_l = d_h + std::size_t(k) * k;
+    CUDA_CHECK(cudaMemcpyAsync(d_h, h_indef.data(), std::size_t(k) * k * sizeof(double), cudaMemcpyHostToDevice, stream));
+    const CholeskyResult r = eng.cholesky_lower_f64(d_h, d_l, k, 0.01, stream);
+    check::require(r.damping_used >= 0.029, "retry damping should have escalated above 0.01");
+  }
+
+  const auto manifest = hess::read_manifest(hess_dir);
+  std::unordered_map<std::string, hess::LoadedEntry> by_name;
+  for (const auto& e : manifest) by_name[e.name] = e;
+
+  const std::array<std::string, 3> names = {
+      "blocks.0.attn.qkv_proj",
+      "blocks.0.attn.out_proj",
+      "blocks.0.mlp.fc2",
+  };
+
+  Arena h_arena;
+  h_arena.resize(3 * std::size_t(14336) * 14336 * sizeof(double));
+  auto* d_h = reinterpret_cast<double*>(h_arena.at(0));
+  auto* d_l = d_h + std::size_t(14336) * 14336;
+  auto* d_inv = d_l + std::size_t(14336) * 14336;
+
+  report["cholesky_real"] = nlohmann::json::array();
+  for (const auto& name : names) {
+    const auto& entry = by_name.at(name);
+    const int k = entry.dim;
+    const auto tri = hess::load_upper_tri(hess_dir, entry);
+    std::vector<double> h_full;
+    unpack_upper_to_full_f64_host(tri, k, h_full);
+    double d_sum = 0.0;
+    for (int i = 0; i < k; ++i) d_sum += std::max(h_full[std::size_t(i) * k + i], 0.0);
+    const double d_mean = std::max(d_sum / double(k), 1e-12);
+    std::vector<double> h_damped = h_full;
+    for (int i = 0; i < k; ++i) h_damped[std::size_t(i) * k + i] += 0.01 * d_mean;
+
+    CUDA_CHECK(cudaMemcpyAsync(d_h, h_full.data(), std::size_t(k) * k * sizeof(double), cudaMemcpyHostToDevice, stream));
+    gpu::sync_setup(stream);
+
+    const auto t0 = Clock::now();
+    CholeskyResult ul_res = eng.cholesky_upper_ul_f64(d_h, d_l, k, 0.01, stream);
+    eng.trtri_upper_f64(d_l, k, stream);
+    gpu::sync_download(stream);
+    const double chol_trtri_ms = elapsed_ms(t0);
+
+    CholeskyResult inv_info;
+    eng.invert_spd_f64(d_h, d_inv, d_l, k, 0.01, inv_info, stream);
+    CUDA_CHECK(cudaMemcpyAsync(d_h, h_damped.data(), std::size_t(k) * k * sizeof(double), cudaMemcpyHostToDevice, stream));
+    const double rel_chol = eng.residual_cholesky_lower_f64(d_h, d_l, k, stream);
+    const double rel_inv = eng.residual_inverse_f64(d_h, d_inv, k, stream);
+
+    std::printf("[cholesky] %-24s K=%5d UL+trtri=%6.1f ms  rel_chol=%.2e  rel_inv=%.2e  damp=%.3g\n",
+                name.c_str(), k, chol_trtri_ms, rel_chol, rel_inv, ul_res.damping_used);
+    report["cholesky_real"].push_back({
+        {"name", name},
+        {"k", k},
+        {"ul_trtri_ms", chol_trtri_ms},
+        {"rel_chol", rel_chol},
+        {"rel_inv", rel_inv},
+    });
+    check::require(rel_chol < 1e-6, name + ": Cholesky residual >= 1e-6 (" + std::to_string(rel_chol) + ")");
+    check::require(rel_inv < 1e-6, name + ": H^-1 residual >= 1e-6 (" + std::to_string(rel_inv) + ")");
+  }
+}
+
+void test_16layer_parity_and_nvfp4_and_av(Engine& eng, const std::filesystem::path& ckpt_path,
+                                          const std::filesystem::path& act_path,
+                                          const std::filesystem::path& hess_dir,
+                                          const std::filesystem::path& audio_act_path, cudaStream_t stream,
+                                          nlohmann::json& report) {
+  Safetensors ckpt(ckpt_path);
+  const std::string key_prefix =
+      ckpt.has("model.diffusion_model.blocks.0.attn.qkv_proj.weight") ? "model.diffusion_model." : "";
+  Safetensors act_f(act_path);
+  const auto manifest = hess::read_manifest(hess_dir);
+  std::unordered_map<std::string, hess::LoadedEntry> by_name;
+  for (const auto& e : manifest) by_name[e.name] = e;
+
+  const std::array<int, 4> blocks = {0, 15, 30, 49};
+  const std::array<const char*, 4> kinds = {"attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"};
+
+  Arena io_arena;
+  io_arena.resize(std::size_t(28672) * 5376 * sizeof(float) + std::size_t(14336) * 14336 * sizeof(double) +
+                  std::size_t(14336) * sizeof(__nv_bfloat16) + 4096);
+  auto* d_w = reinterpret_cast<float*>(io_arena.at(0));
+  auto* d_h = reinterpret_cast<double*>(io_arena.at(round_up(std::size_t(28672) * 5376 * sizeof(float), 256)));
+  auto* d_xrms = reinterpret_cast<__nv_bfloat16*>(
+      io_arena.at(round_up(std::size_t(28672) * 5376 * sizeof(float), 256) +
+                  round_up(std::size_t(14336) * 14336 * sizeof(double), 256)));
+
+  Int4Config int4_cfg;
+  int4_cfg.rank = 32;
+  int4_cfg.group_size = 256;
+  int4_cfg.outer_iters = 3;
+  int4_cfg.damping = 0.01;
+  int4_cfg.group_actorder = true;
+  int4_cfg.compute_baseline = false;
+
+  Nvfp4Config nv_cfg;
+  nv_cfg.rank = 0;
+  nv_cfg.outer_iters = 1;
+  nv_cfg.damping = 0.01;
+  nv_cfg.use_smooth = false;
+  nv_cfg.hadamard16 = false;
+  nv_cfg.group_actorder = true;
+  nv_cfg.compute_baseline = true;
+
+  double int4_compute_ms = 0.0;
+  double int4_err_sum = 0.0;
+  double nv_rtn_sum = 0.0;
+  double nv_gptq_sum = 0.0;
+  double nv_rtn_sqnr_sum = 0.0;
+  double nv_gptq_sqnr_sum = 0.0;
+  double nv_compute_ms = 0.0;
+  int count = 0;
+
+  report["int4_16L"] = nlohmann::json::array();
+  report["nvfp4_16L"] = nlohmann::json::array();
+
+  for (int b : blocks) {
+    for (const char* suf : kinds) {
+      const std::string name = "blocks." + std::to_string(b) + "." + suf;
+      int n = 0, k = 0;
+      const auto w = load_layer_weight_f32(ckpt, name, key_prefix, n, k);
+      const auto x_rms = read_as<__nv_bfloat16>(act_f, name);
+      const auto tri = hess::load_upper_tri(hess_dir, by_name.at(name));
+      std::vector<double> h_full;
+      unpack_upper_to_full_f64_host(tri, k, h_full);
+
+      CUDA_CHECK(cudaMemcpyAsync(d_w, w.data(), w.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(d_h, h_full.data(), h_full.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(d_xrms, x_rms.data(), x_rms.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+      gpu::sync_setup(stream);
+
+      const auto t0 = Clock::now();
+      const auto int4_out = eng.calibrate_int4_layer(d_w, d_xrms, d_h, n, k, int4_cfg, stream);
+      const double dt_int4 = elapsed_ms(t0);
+      int4_compute_ms += dt_int4;
+      int4_err_sum += int4_out.final_rel_err;
+
+      const auto t1 = Clock::now();
+      const auto nv_out = eng.calibrate_nvfp4_layer(d_w, d_xrms, d_h, n, k, nv_cfg, stream);
+      const double dt_nv = elapsed_ms(t1);
+      nv_compute_ms += dt_nv;
+      nv_rtn_sum += nv_out.baseline_rtn_rel_err;
+      nv_gptq_sum += nv_out.final_rel_err;
+      nv_rtn_sqnr_sum += nv_out.baseline_sqnr_db;
+      nv_gptq_sqnr_sum += nv_out.final_sqnr_db;
+      ++count;
+
+      const double nv_red = (1.0 - nv_out.final_rel_err / nv_out.baseline_rtn_rel_err) * 100.0;
+      const double nv_db_gain = nv_out.final_sqnr_db - nv_out.baseline_sqnr_db;
+      std::printf("[%2d/16] %-24s INT4=%.5f (%5.0fms) | NVFP4 rtn=%.5f->gptq=%.5f (%+5.1f%%, %+.2fdB, %5.0fms)\n",
+                  count, name.c_str(), int4_out.final_rel_err, dt_int4, nv_out.baseline_rtn_rel_err,
+                  nv_out.final_rel_err, nv_red, nv_db_gain, dt_nv);
+
+      nlohmann::json j_i4;
+      j_i4["name"] = name;
+      j_i4["n"] = n;
+      j_i4["k"] = k;
+      j_i4["final_rel_err"] = int4_out.final_rel_err;
+      j_i4["iter_rel_errs"] = int4_out.iter_rel_errs;
+      j_i4["ms"] = dt_int4;
+      report["int4_16L"].push_back(std::move(j_i4));
+
+      nlohmann::json j_nv;
+      j_nv["name"] = name;
+      j_nv["n"] = n;
+      j_nv["k"] = k;
+      j_nv["rtn_rel_err"] = nv_out.baseline_rtn_rel_err;
+      j_nv["gptq_rel_err"] = nv_out.final_rel_err;
+      j_nv["rtn_sqnr_db"] = nv_out.baseline_sqnr_db;
+      j_nv["gptq_sqnr_db"] = nv_out.final_sqnr_db;
+      j_nv["sqnr_gain_db"] = nv_db_gain;
+      j_nv["err_reduction_pct"] = nv_red;
+      j_nv["ms"] = dt_nv;
+      report["nvfp4_16L"].push_back(std::move(j_nv));
+    }
+  }
+
+  const double mean_int4_err = int4_err_sum / double(count);
+  const double proj_200l_s = (int4_compute_ms / 1000.0) * (200.0 / double(count));
+  const double mean_nv_rtn = nv_rtn_sum / double(count);
+  const double mean_nv_gptq = nv_gptq_sum / double(count);
+  const double mean_nv_red_pct = (1.0 - mean_nv_gptq / mean_nv_rtn) * 100.0;
+  const double mean_nv_db_gain = (nv_gptq_sqnr_sum - nv_rtn_sqnr_sum) / double(count);
+
+  std::printf("\n[SUMMARY 16L] INT4 mean_err=%.5f  16L=%.2fs  proj_200L=%.1fs\n", mean_int4_err,
+              int4_compute_ms / 1000.0, proj_200l_s);
+  std::printf("[SUMMARY 16L] NVFP4 mean_rtn=%.5f -> mean_gptq=%.5f (%.2f%% cut, %+.2f dB SQNR, 16L=%.2fs)\n",
+              mean_nv_rtn, mean_nv_gptq, mean_nv_red_pct, mean_nv_db_gain, nv_compute_ms / 1000.0);
+
+  report["summary"] = {
+      {"int4_mean_rel_err", mean_int4_err},
+      {"int4_16l_s", int4_compute_ms / 1000.0},
+      {"int4_proj_200l_s", proj_200l_s},
+      {"nvfp4_mean_rtn_rel_err", mean_nv_rtn},
+      {"nvfp4_mean_gptq_rel_err", mean_nv_gptq},
+      {"nvfp4_err_reduction_pct", mean_nv_red_pct},
+      {"nvfp4_mean_sqnr_gain_db", mean_nv_db_gain},
+      {"nvfp4_16l_s", nv_compute_ms / 1000.0},
+  };
+
+  check::require(mean_int4_err <= 0.0367, "INT4 mean error exceeds 0.0367: " + std::to_string(mean_int4_err));
+  check::require(mean_int4_err <= 0.02637 * 1.005,
+                 "INT4 mean error exceeds 1.005x Python 0.02637: " + std::to_string(mean_int4_err));
+  check::require(proj_200l_s <= 60.0, "INT4 projected 200L time exceeds 60s: " + std::to_string(proj_200l_s));
+  check::require(mean_nv_red_pct >= 25.0,
+                 "NVFP4 Schur-Replay error reduction < 25%: " + std::to_string(mean_nv_red_pct));
+  check::require(mean_nv_db_gain >= 1.2,
+                 "NVFP4 Schur-Replay SQNR gain < +1.2 dB: " + std::to_string(mean_nv_db_gain));
+
+  if (std::filesystem::exists(audio_act_path)) {
+    Safetensors audio_f(audio_act_path);
+    const std::string name = "blocks.49.mlp.fc2";
+    int n = 0, k = 0;
+    const auto w = load_layer_weight_f32(ckpt, name, key_prefix, n, k);
+    const auto x_v = read_as<__nv_bfloat16>(act_f, name);
+    const auto x_a = read_as<__nv_bfloat16>(audio_f, name);
+    const auto tri_v = hess::load_upper_tri(hess_dir, by_name.at(name));
+    std::vector<double> h_v;
+    unpack_upper_to_full_f64_host(tri_v, k, h_v);
+
+    std::vector<double> ratio(k), diag_v(k), diag_a(k);
+    for (int i = 0; i < k; ++i) {
+      diag_v[i] = std::max(h_v[std::size_t(i) * k + i], 1e-10);
+      const double ra = std::max(double(__bfloat162float(x_a[i])), 1e-5);
+      diag_a[i] = ra * ra;
+      ratio[i] = ra / std::sqrt(diag_v[i]);
+    }
+    std::vector<double> h_a(std::size_t(k) * k);
+    for (int r = 0; r < k; ++r) {
+      for (int c = 0; c < k; ++c) {
+        h_a[std::size_t(r) * k + c] = h_v[std::size_t(r) * k + c] * ratio[r] * ratio[c];
+      }
+    }
+    std::vector<double> h_bal;
+    hess::blend_audio_video_hessian_f64(h_v, h_a, k, 0.15, h_bal, false);
+    const auto av_scales = hess::build_av_act_scales(diag_v, diag_a, 0.15f, 4.0f);
+
+    CUDA_CHECK(cudaMemcpyAsync(d_w, w.data(), w.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_xrms, x_v.data(), x_v.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_h, h_v.data(), h_v.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+    gpu::sync_setup(stream);
+
+    auto eval_audio_err = [&](const Int4LayerOut& q_out) {
+      std::vector<double> w_hat(std::size_t(n) * k, 0.0);
+      const int ng = k / 256;
+      const double inv_sqrt_g = 1.0 / std::sqrt(256.0);
+      std::vector<double> buf(256);
+      for (int r = 0; r < n; ++r) {
+        for (int g = 0; g < ng; ++g) {
+          const double sf = static_cast<double>(__half2float(q_out.w_scale[std::size_t(r) * ng + g]));
+          for (int j = 0; j < 256; j += 2) {
+            const std::uint8_t byte = q_out.q_weight[std::size_t(r) * (k / 2) + (g * 256 + j) / 2];
+            int lo = int(byte & 0xFu);
+            int hi = int((byte >> 4) & 0xFu);
+            if (lo >= 8) lo -= 16;
+            if (hi >= 8) hi -= 16;
+            buf[j] = double(lo) * sf;
+            buf[j + 1] = double(hi) * sf;
+          }
+          for (int s = 1; s < 256; s <<= 1) {
+            for (int i = 0; i < 256; i += 2 * s) {
+              for (int j = 0; j < s; ++j) {
+                const double a = buf[i + j], b = buf[i + j + s];
+                buf[i + j] = a + b;
+                buf[i + j + s] = a - b;
+              }
+            }
+          }
+          for (int j = 0; j < 256; ++j) w_hat[std::size_t(r) * k + g * 256 + j] = buf[j] * inv_sqrt_g;
+        }
+      }
+      for (int r = 0; r < n; ++r) {
+        for (int rk = 0; rk < 32; ++rk) {
+          const double u = static_cast<double>(__bfloat162float(q_out.lora_up[std::size_t(r) * 32 + rk]));
+          for (int c = 0; c < k; ++c) {
+            const double d = static_cast<double>(__bfloat162float(q_out.lora_down[std::size_t(rk) * k + c]));
+            w_hat[std::size_t(r) * k + c] += u * d;
+          }
+        }
+      }
+      double num = 0.0, den = 0.0;
+      for (int c = 0; c < k; ++c) {
+        const double sc = static_cast<double>(__bfloat162float(q_out.smooth_scale[c]));
+        const double ha_diag = diag_a[c];
+        for (int r = 0; r < n; ++r) {
+          const double wr = double(w[std::size_t(r) * k + c]);
+          const double wh = w_hat[std::size_t(r) * k + c] / sc;
+          const double diff = wr - wh;
+          num += diff * diff * ha_diag;
+          den += wr * wr * ha_diag;
+        }
+      }
+      return std::sqrt(num / std::max(den, 1e-12));
+    };
+
+    const auto vid_only = eng.calibrate_int4_layer(d_w, d_xrms, d_h, n, k, int4_cfg, stream);
+    const double err_a_vidonly = eval_audio_err(vid_only);
+
+    CUDA_CHECK(cudaMemcpyAsync(d_xrms, av_scales.data(), av_scales.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice,
+                               stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_h, h_bal.data(), h_bal.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+    gpu::sync_setup(stream);
+    const auto av_bal = eng.calibrate_int4_layer(d_w, d_xrms, d_h, n, k, int4_cfg, stream);
+    const double err_a_bal = eval_audio_err(av_bal);
+    const double audio_cut_pct = (1.0 - err_a_bal / err_a_vidonly) * 100.0;
+    std::printf("[AV-BAL] %s audio_err: vid_only=%.5f -> av_bal(lam=0.15)=%.5f (%.2f%% cut)\n",
+                name.c_str(), err_a_vidonly, err_a_bal, audio_cut_pct);
+    report["audio_balance"] = {
+        {"layer", name},
+        {"audio_err_vidonly", err_a_vidonly},
+        {"audio_err_avbal", err_a_bal},
+        {"audio_cut_pct", audio_cut_pct},
+    };
+    check::require(audio_cut_pct >= 60.0, "AV-BAL audio error reduction < 60%: " + std::to_string(audio_cut_pct));
+  }
+
+  {
+    const std::string name = "blocks.0.attn.qkv_proj";
+    int n = 0, k = 0;
+    const auto w = load_layer_weight_f32(ckpt, name, key_prefix, n, k);
+    const auto x_rms = read_as<__nv_bfloat16>(act_f, name);
+    std::mt19937 rng(7);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    const int m_cal = 128;
+    std::vector<__nv_bfloat16> x_cal(std::size_t(m_cal) * k);
+    for (int r = 0; r < m_cal; ++r) {
+      for (int c = 0; c < k; ++c) {
+        x_cal[std::size_t(r) * k + c] = __float2bfloat16_rn(dist(rng) * __bfloat162float(x_rms[c]));
+      }
+    }
+    Arena cal_arena;
+    cal_arena.resize(x_cal.size() * sizeof(__nv_bfloat16));
+    auto* d_xcal = reinterpret_cast<__nv_bfloat16*>(cal_arena.at(0));
+    CUDA_CHECK(cudaMemcpyAsync(d_w, w.data(), w.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_xrms, x_rms.data(), x_rms.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_xcal, x_cal.data(), x_cal.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+    gpu::sync_setup(stream);
+    const std::array<float, 5> alphas = {0.3f, 0.4f, 0.5f, 0.6f, 0.7f};
+    const auto ares = eng.search_smooth_alpha(d_w, d_xrms, d_xcal, m_cal, n, k, ActQuant::int8_h256, alphas, stream);
+    std::printf("[ALPHA-SEARCH] %s best_alpha=%.2f best_rel_mse=%.6f (mse@0.5=%.6f)\n",
+                name.c_str(), ares.best_alpha, ares.best_rel_mse, ares.rel_mses[2]);
+    check::require(std::isfinite(ares.best_rel_mse) && ares.best_rel_mse <= ares.rel_mses[2] + 1e-12,
+                   "alpha search failed");
+    nlohmann::json j_as;
+    j_as["layer"] = name;
+    j_as["best_alpha"] = ares.best_alpha;
+    j_as["best_rel_mse"] = ares.best_rel_mse;
+    j_as["alphas"] = ares.alphas;
+    j_as["rel_mses"] = ares.rel_mses;
+    report["alpha_search"] = std::move(j_as);
+  }
+}
+
+}
+
+int main() {
+  return check::run("kernels_hessian_gptq", [] {
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreate(&stream));
+
+    test_capture_and_av_scales(stream);
+
+    const std::filesystem::path hess_dir = "/home/lurenss/h3-engine-data/r10/calib/hessians";
+    const std::filesystem::path ckpt_path =
+        "/home/lurenss/ComfyUI/models/diffusion_models/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors";
+    const std::filesystem::path act_path = [] {
+      for (const char* p : {"/tmp/r18_s18_02/src/native/assets/h3-act-scales.safetensors",
+                            "/home/lurenss/tela/native/assets/h3-act-scales.safetensors",
+                            "native/assets/h3-act-scales.safetensors"}) {
+        if (std::filesystem::exists(p)) return std::filesystem::path(p);
+      }
+      return std::filesystem::path{};
+    }();
+    const std::filesystem::path audio_act_path =
+        "/home/lurenss/h3-overnight-r13-data/audio_hessians/h3-act-scales-fl2va-audio.safetensors";
+
+    nlohmann::json report;
+    if (std::filesystem::exists(hess_dir / "manifest.json") && std::filesystem::exists(ckpt_path) && !act_path.empty()) {
+      Engine eng(28672, 14336, 32);
+      std::printf("[engine] VRAM=%.2f GiB\n", double(eng.vram_bytes()) / (1024.0 * 1024.0 * 1024.0));
+      test_cholesky_retry_and_real_block0(eng, hess_dir, stream, report);
+      test_16layer_parity_and_nvfp4_and_av(eng, ckpt_path, act_path, hess_dir, audio_act_path, stream, report);
+    } else {
+      Engine eng(512, 512, 16);
+      const int n = 512, k = 512;
+      std::mt19937 rng(123);
+      std::normal_distribution<float> dist(0.0f, 1.0f);
+      std::vector<float> w(std::size_t(n) * k);
+      std::vector<__nv_bfloat16> xrms(k);
+      std::vector<double> h(std::size_t(k) * k, 0.0);
+      for (auto& v : w) v = dist(rng) * 0.05f;
+      for (int i = 0; i < k; ++i) {
+        xrms[i] = __float2bfloat16_rn(1.0f + 0.1f * float(i % 7));
+        h[std::size_t(i) * k + i] = 1.0 + 0.05 * double(i % 13);
+      }
+      Arena buf;
+      buf.resize(std::size_t(n) * k * sizeof(float) + std::size_t(k) * k * sizeof(double) +
+                 std::size_t(k) * sizeof(__nv_bfloat16) + 1024);
+      auto* d_w = reinterpret_cast<float*>(buf.at(0));
+      auto* d_h = reinterpret_cast<double*>(buf.at(round_up(std::size_t(n) * k * sizeof(float), 256)));
+      auto* d_x = reinterpret_cast<__nv_bfloat16*>(
+          buf.at(round_up(std::size_t(n) * k * sizeof(float), 256) + round_up(std::size_t(k) * k * sizeof(double), 256)));
+      CUDA_CHECK(cudaMemcpyAsync(d_w, w.data(), w.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(d_h, h.data(), h.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(d_x, xrms.data(), xrms.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+      gpu::sync_setup(stream);
+      Int4Config cfg;
+      cfg.rank = 16;
+      cfg.outer_iters = 2;
+      const auto out = eng.calibrate_int4_layer(d_w, d_x, d_h, n, k, cfg, stream);
+      check::require(out.final_rel_err < out.baseline_rtn_rel_err, "synthetic GPTQ must beat RTN");
+    }
+
+    if (const std::string json_out = os::env_var("H3_HESSIAN_BENCH_JSON"); !json_out.empty() && !report.empty()) {
+      std::ofstream jf(json_out);
+      if (jf) jf << report.dump(2) << "\n";
+    }
+
+    CUDA_CHECK(cudaStreamDestroy(stream));
+  });
+}
