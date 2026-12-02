@@ -163,7 +163,8 @@ void apply_quant(Options& options, std::string_view value) {
     else if (type == "int4" || type == "w4a4") { options.overrides.weights = linear::Format::int4; options.overrides.linear = linear::Path::base; }
     else if (type == "w4a8") { options.overrides.weights = linear::Format::int4; options.overrides.linear = linear::Path::w4a8; }
     else if (type == "nvfp4" || type == "fp4") { options.overrides.weights = linear::Format::nvfp4; options.overrides.linear = linear::Path::base; }
-    else fail("quant", value, "dit must be one of bf16 int8 int4 w4a8 nvfp4");
+    else if (type == "nvfp4a8" || type == "fp4a8" || type == "nvfp4-a8") { options.overrides.weights = linear::Format::nvfp4; options.overrides.linear = linear::Path::w4a8; }
+    else fail("quant", value, "dit must be one of bf16 int8 int4 w4a8 nvfp4 nvfp4a8");
   } else if (part == "dense") {
     if (type == "f16") options.overrides.dense = attn::Path::mma_int8_f16;
     else if (type == "fp8") options.overrides.dense = attn::Path::mma_fp8;

@@ -46,7 +46,7 @@ std::size_t coded_bytes(Format format, Input input, int rows, int cols, Path pat
     case Kind::int8: return int8::coded_bytes(input, rows, cols);
     case Kind::int4: return int4::coded_bytes(input, rows, cols);
     case Kind::w4a8: return w4a8::coded_bytes(input, rows, cols);
-    case Kind::nvfp4: return nvfp4::coded_bytes(input, rows, cols);
+    case Kind::nvfp4: return nvfp4::coded_bytes(input, rows, cols, path);
   }
   unreachable();
 }
@@ -63,7 +63,8 @@ Coded quantize(Format format, Path path, Input input, const __nv_bfloat16* x, in
       if (!w) throw std::invalid_argument("w4a8 quantize requires Weight (for smooth_scale and lora_down)");
       return w4a8::quantize(input, x, rows, cols, *w, memory, stream);
     case Kind::nvfp4:
-      return nvfp4::quantize(input, x, rows, cols, memory, stream, w ? w->hadamard : 0, w ? w->smooth_scale : nullptr);
+      return nvfp4::quantize(input, x, rows, cols, memory, stream, w ? w->hadamard : 0, w ? w->smooth_scale : nullptr,
+                             path);
   }
   unreachable();
 }
@@ -82,7 +83,7 @@ Coded quantize_norm(Format format, Path path, const Norm& norm, __nv_bfloat16* x
       return w4a8::quantize_norm(norm, x, begin, rows, cols, *w, memory, smooth_out, stream);
     case Kind::nvfp4:
       return nvfp4::quantize_norm(norm, x, begin, rows, cols, memory, stream, w ? w->hadamard : 0,
-                                  w ? w->smooth_scale : nullptr);
+                                  w ? w->smooth_scale : nullptr, path);
   }
   unreachable();
 }
@@ -93,7 +94,7 @@ void multiply(Format format, Path path, const Coded& x, const Weight& w, __nv_bf
     case Kind::int8: return int8::multiply(x, w, y, stream);
     case Kind::int4: return int4::multiply(x, w, y, stream);
     case Kind::w4a8: return w4a8::multiply(x, w, y, stream);
-    case Kind::nvfp4: return nvfp4::multiply(x, w, y, stream);
+    case Kind::nvfp4: return nvfp4::multiply(x, w, y, stream, path);
   }
 }
 
@@ -103,7 +104,7 @@ void multiply_gate(Format format, Path path, const Coded& x, const Weight& w, co
     case Kind::int8: return int8::multiply_gate(x, w, gate, stream);
     case Kind::int4: return int4::multiply_gate(x, w, gate, stream);
     case Kind::w4a8: return w4a8::multiply_gate(x, w, gate, stream);
-    case Kind::nvfp4: return nvfp4::multiply_gate(x, w, gate, stream);
+    case Kind::nvfp4: return nvfp4::multiply_gate(x, w, gate, stream, path);
   }
 }
 
@@ -113,7 +114,7 @@ void multiply_swiglu(Format format, Path path, const Coded& x, const Weight& w, 
     case Kind::int8: return int8::multiply_swiglu(x, w, y, stream);
     case Kind::int4: return int4::multiply_swiglu(x, w, y, stream);
     case Kind::w4a8: return w4a8::multiply_swiglu(x, w, y, stream);
-    case Kind::nvfp4: return nvfp4::multiply_swiglu(x, w, y, stream);
+    case Kind::nvfp4: return nvfp4::multiply_swiglu(x, w, y, stream, path);
   }
 }
 

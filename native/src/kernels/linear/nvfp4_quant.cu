@@ -70,6 +70,59 @@ __device__ __forceinline__ std::uint8_t quantize_block16(const float (&v)[16], f
   return sf_code;
 }
 
+__device__ __forceinline__ std::uint16_t pack_e4m3_pair(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  std::uint16_t out;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(out) : "f"(b), "f"(a));
+  return out;
+#else
+  return static_cast<std::uint16_t>(encode_e4m3(a)) | (static_cast<std::uint16_t>(encode_e4m3(b)) << 8);
+#endif
+}
+
+__device__ __forceinline__ uint4 pack_e4m3_16(const float (&v)[16], float inv) {
+  uint4 u;
+  u.x = std::uint32_t(pack_e4m3_pair(v[0] * inv, v[1] * inv)) | (std::uint32_t(pack_e4m3_pair(v[2] * inv, v[3] * inv)) << 16);
+  u.y = std::uint32_t(pack_e4m3_pair(v[4] * inv, v[5] * inv)) | (std::uint32_t(pack_e4m3_pair(v[6] * inv, v[7] * inv)) << 16);
+  u.z = std::uint32_t(pack_e4m3_pair(v[8] * inv, v[9] * inv)) | (std::uint32_t(pack_e4m3_pair(v[10] * inv, v[11] * inv)) << 16);
+  u.w = std::uint32_t(pack_e4m3_pair(v[12] * inv, v[13] * inv)) | (std::uint32_t(pack_e4m3_pair(v[14] * inv, v[15] * inv)) << 16);
+  return u;
+}
+
+__device__ __forceinline__ std::uint8_t quantize_block32_mxfp8(const float (&v0)[16], const float (&v1)[16],
+                                                               std::uint8_t* codes_dst) {
+  float blk_max = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    blk_max = fmaxf(blk_max, fabsf(v0[j]));
+    blk_max = fmaxf(blk_max, fabsf(v1[j]));
+  }
+  if (!(blk_max > 0.0f)) {
+    *reinterpret_cast<uint4*>(codes_dst) = make_uint4(0u, 0u, 0u, 0u);
+    *reinterpret_cast<uint4*>(codes_dst + 16) = make_uint4(0u, 0u, 0u, 0u);
+    return 127u;
+  }
+  const std::uint8_t sf = encode_ue8m0_ceil(fmaxf(blk_max * (1.0f / k_ue4m3_max), bits_to_float(0x00400000u)));
+  const float inv = decode_ue8m0(static_cast<std::uint8_t>(254u - sf));
+  *reinterpret_cast<uint4*>(codes_dst) = pack_e4m3_16(v0, inv);
+  *reinterpret_cast<uint4*>(codes_dst + 16) = pack_e4m3_16(v1, inv);
+  return sf;
+}
+
+__device__ __forceinline__ void store_packed_sf2_u16(std::uint8_t sf_code, int b, int k64_blocks2, int row, int rows,
+                                                     int s_stride, std::uint16_t* packed_sfs) {
+  const int lane = threadIdx.x & 31;
+  const auto sf1 = static_cast<std::uint8_t>(__shfl_down_sync(k_all_lanes, static_cast<unsigned>(sf_code), 1));
+  if ((lane & 1) == 0 && b < k64_blocks2) {
+    const int k64 = b >> 1;
+    packed_sfs[std::size_t(k64) * s_stride + row] =
+        static_cast<std::uint16_t>(sf_code) | (static_cast<std::uint16_t>(sf1) << 8);
+    if (row == rows - 1) {
+      for (int p = rows; p < s_stride; ++p) packed_sfs[std::size_t(k64) * s_stride + p] = 0x7F7Fu;
+    }
+  }
+}
+
 __device__ __forceinline__ void store_packed_sf4(std::uint8_t sf_code, int b, int k64_blocks, int row, int rows,
                                                  int s_stride, std::uint32_t* packed_sfs) {
   const int lane = threadIdx.x & 31;
@@ -355,6 +408,163 @@ __global__ void __launch_bounds__(k_quant_threads)
       sf = quantize_block16<true>(v, s2, row_codes + b * 8);
     }
     store_packed_sf4(sf, b, k64_blocks, index, rows, s_stride, packed_sfs);
+  }
+}
+
+template <bool kHadamard16>
+__global__ void __launch_bounds__(k_quant_threads)
+    quantize_mxfp8_kernel(Input input, const __nv_bfloat16* __restrict__ x,
+                          const __nv_bfloat16* __restrict__ smooth_scale, std::uint8_t* __restrict__ codes,
+                          std::uint16_t* __restrict__ packed_sfs, int rows, int cols, int s_stride) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int blocks32 = cols / k_mxfp8_block;
+  const int k64_blocks2 = scale_k64_count(cols) * 2;
+  const int b_loop = (k64_blocks2 + 31) & ~31;
+  std::uint8_t* row_codes = codes + std::size_t(row) * cols;
+
+  for (int b = tid; b < b_loop; b += k_quant_threads) {
+    std::uint8_t sf = 127u;
+    if (b < blocks32) {
+      float v0[16], v1[16];
+      load_block16<kHadamard16>(input, x, smooth_scale, row, b * 32, cols, v0);
+      load_block16<kHadamard16>(input, x, smooth_scale, row, b * 32 + 16, cols, v1);
+      sf = quantize_block32_mxfp8(v0, v1, row_codes + b * 32);
+    }
+    store_packed_sf2_u16(sf, b, k64_blocks2, row, rows, s_stride, packed_sfs);
+  }
+}
+
+template <bool HasResidual, bool kHadamard16>
+__global__ void __launch_bounds__(k_quant_threads)
+    quantize_norm_mxfp8_kernel(NormArgs a, __nv_bfloat16* __restrict__ x,
+                               const __nv_bfloat16* __restrict__ smooth_scale, int begin, int rows,
+                               std::uint8_t* __restrict__ codes, std::uint16_t* __restrict__ packed_sfs, int cols,
+                               int s_stride) {
+  __shared__ float smem[k_quant_warps];
+  const int index = blockIdx.x;
+  const int row = begin + index;
+  const int tid = threadIdx.x;
+  const int blocks32 = cols / k_mxfp8_block;
+  const int k64_blocks2 = scale_k64_count(cols) * 2;
+  const int b_loop = (k64_blocks2 + 31) & ~31;
+
+  int mod = 0;
+  for (int r = 0; r < a.count; ++r) {
+    if (row >= a.ranges[r].begin && row < a.ranges[r].end) mod = a.ranges[r].mod;
+  }
+  const std::size_t base = std::size_t(row) * cols;
+  const float* row_shift = a.shift + std::size_t(mod) * a.stride;
+  const float* row_scale = a.scale + std::size_t(mod) * a.stride;
+  const float* row_gate = HasResidual ? (a.gate + std::size_t(mod) * a.stride) : nullptr;
+  std::uint8_t* row_codes = codes + std::size_t(index) * cols;
+
+  auto norm_block16 = [&](int col, float inv_rms, float (&v)[16]) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int c = col + h * 8;
+      float wv[8], sh[8], sc[8], hv[8];
+      unpack_bf16(*reinterpret_cast<const uint4*>(a.weight + c), wv);
+      load_floats8(row_shift + c, sh);
+      load_floats8(row_scale + c, sc);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) hv[k] = fmaf(v[h * 8 + k] * inv_rms * wv[k], 1.0f + sc[k], sh[k]);
+      uint4 rounded;
+      pack_bf16_8(hv, rounded);
+      unpack_bf16(rounded, hv);
+      if (smooth_scale) {
+        float sv[8];
+        unpack_bf16(*reinterpret_cast<const uint4*>(smooth_scale + c), sv);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) hv[k] /= sv[k];
+      }
+#pragma unroll
+      for (int k = 0; k < 8; ++k) v[h * 8 + k] = hv[k];
+    }
+    if constexpr (kHadamard16) hadamard16(v);
+  };
+
+  if (blocks32 <= k_quant_threads) {
+    float v0[16], v1[16];
+    float sum_sq = 0.0f;
+    if (tid < blocks32) {
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        float (&vp)[16] = (p == 0) ? v0 : v1;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int col = tid * 32 + p * 16 + h * 8;
+          uint4 raw = *reinterpret_cast<const uint4*>(x + base + col);
+          float hv[8];
+          unpack_bf16(raw, hv);
+          if constexpr (HasResidual) {
+            float yv[8], gv[8];
+            unpack_bf16(*reinterpret_cast<const uint4*>(a.y + base + col), yv);
+            load_floats8(row_gate + col, gv);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) hv[k] = fmaf(yv[k], gv[k], hv[k]);
+            pack_bf16_8(hv, raw);
+            *reinterpret_cast<uint4*>(x + base + col) = raw;
+            unpack_bf16(raw, hv);
+          }
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            vp[h * 8 + k] = hv[k];
+            sum_sq = fmaf(hv[k], hv[k], sum_sq);
+          }
+        }
+      }
+    }
+    const float inv_rms = rsqrtf(block_reduce_sum(sum_sq, smem) / static_cast<float>(cols) + a.eps);
+    if (tid < b_loop) {
+      std::uint8_t sf = 127u;
+      if (tid < blocks32) {
+        norm_block16(tid * 32, inv_rms, v0);
+        norm_block16(tid * 32 + 16, inv_rms, v1);
+        sf = quantize_block32_mxfp8(v0, v1, row_codes + tid * 32);
+      }
+      store_packed_sf2_u16(sf, tid, k64_blocks2, index, rows, s_stride, packed_sfs);
+    }
+    return;
+  }
+
+  float sum_sq = 0.0f;
+  for (int b = tid; b < blocks32; b += k_quant_threads) {
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+      const int col = b * 32 + h * 8;
+      uint4 raw = *reinterpret_cast<const uint4*>(x + base + col);
+      float hv[8];
+      unpack_bf16(raw, hv);
+      if constexpr (HasResidual) {
+        float yv[8], gv[8];
+        unpack_bf16(*reinterpret_cast<const uint4*>(a.y + base + col), yv);
+        load_floats8(row_gate + col, gv);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) hv[k] = fmaf(yv[k], gv[k], hv[k]);
+        pack_bf16_8(hv, raw);
+        *reinterpret_cast<uint4*>(x + base + col) = raw;
+        unpack_bf16(raw, hv);
+      }
+#pragma unroll
+      for (int k = 0; k < 8; ++k) sum_sq = fmaf(hv[k], hv[k], sum_sq);
+    }
+  }
+  const float inv_rms = rsqrtf(block_reduce_sum(sum_sq, smem) / static_cast<float>(cols) + a.eps);
+
+  for (int b = tid; b < b_loop; b += k_quant_threads) {
+    std::uint8_t sf = 127u;
+    if (b < blocks32) {
+      float v0[16], v1[16];
+      unpack_bf16(*reinterpret_cast<const uint4*>(x + base + b * 32), v0);
+      unpack_bf16(*reinterpret_cast<const uint4*>(x + base + b * 32 + 8), v0 + 8);
+      unpack_bf16(*reinterpret_cast<const uint4*>(x + base + b * 32 + 16), v1);
+      unpack_bf16(*reinterpret_cast<const uint4*>(x + base + b * 32 + 24), v1 + 8);
+      norm_block16(b * 32, inv_rms, v0);
+      norm_block16(b * 32 + 16, inv_rms, v1);
+      sf = quantize_block32_mxfp8(v0, v1, row_codes + b * 32);
+    }
+    store_packed_sf2_u16(sf, b, k64_blocks2, index, rows, s_stride, packed_sfs);
   }
 }
 
@@ -864,10 +1074,10 @@ void validate_hadamard(int hadamard, const char* fn) {
 }
 
 void dispatch_gemm(detail::EpilogueKind epilogue, const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate,
-                   cudaStream_t stream) {
+                   cudaStream_t stream, Path path) {
   check_sm120_device();
 #if defined(H3_HAVE_SM120_ARCH)
-  detail::launch_gemm_120a(epilogue, x, w, y, gate, stream);
+  detail::launch_gemm_120a(epilogue, x, w, y, gate, stream, path);
 #else
   (void)epilogue;
   (void)x;
@@ -875,6 +1085,7 @@ void dispatch_gemm(detail::EpilogueKind epilogue, const Coded& x, const Weight& 
   (void)y;
   (void)gate;
   (void)stream;
+  (void)path;
   throw std::runtime_error("nvfp4 GEMM was built without sm_120/sm_121 CUDA architecture support");
 #endif
 }
@@ -911,7 +1122,17 @@ Weight place_weight(void* memory, int rows, int cols, int hadamard, bool has_smo
   return w;
 }
 
-std::size_t coded_bytes(Input input, int rows, int cols) {
+std::size_t coded_bytes(Input input, int rows, int cols, Path path) {
+  if (path == Path::w4a8) {
+    if (rows < 0 || cols < 0 || (cols % k_mxfp8_block) != 0)
+      throw std::invalid_argument("nvfp4a8 coded_bytes: cols must be non-negative multiple of 32");
+    const std::size_t codes = round_up(std::size_t(rows) * cols, std::size_t(256));
+    const std::size_t scales =
+        round_up(std::size_t(scale_k64_count(cols)) * mxfp8_scale_stride(rows) * sizeof(std::uint16_t), std::size_t(256));
+    const std::size_t swiglu_scratch =
+        (input == Input::swiglu) ? round_up(std::size_t(rows) * cols * sizeof(__nv_bfloat16), std::size_t(256)) : 0;
+    return codes + scales + swiglu_scratch;
+  }
   if (rows < 0 || cols < 0 || (cols % k_block_elems) != 0)
     throw std::invalid_argument("nvfp4 coded_bytes: cols must be non-negative multiple of 16");
   const std::size_t codes = round_up(std::size_t(rows) * (cols / 2), std::size_t(256));
@@ -924,17 +1145,43 @@ std::size_t coded_bytes(Input input, int rows, int cols) {
 }
 
 Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* memory, cudaStream_t stream,
-               int hadamard, const __nv_bfloat16* smooth_scale) {
-  if (rows < 0 || cols <= 0 || (cols % k_block_elems) != 0)
-    throw std::invalid_argument("nvfp4 quantize: rows must be >= 0 and cols must be a positive multiple of 16");
+               int hadamard, const __nv_bfloat16* smooth_scale, Path path) {
+  const int blk_align = (path == Path::w4a8) ? k_mxfp8_block : k_block_elems;
+  if (rows < 0 || cols <= 0 || (cols % blk_align) != 0)
+    throw std::invalid_argument("nvfp4 quantize: rows must be >= 0 and cols must be a positive multiple of block size");
   validate_hadamard(hadamard, "nvfp4 quantize");
   if (rows > 0) {
     if (!x || !memory) throw std::invalid_argument("nvfp4 quantize: null input or memory pointer");
     if (!is_aligned_16(x) || !is_aligned_16(memory) || (smooth_scale && !is_aligned_16(smooth_scale)))
       throw std::invalid_argument("nvfp4 quantize: x, memory, and smooth_scale must be 16-byte aligned");
   }
-  const int s_stride = scale_row_stride(rows);
   auto* base = static_cast<std::uint8_t*>(memory);
+  if (path == Path::w4a8) {
+    const int s_stride = mxfp8_scale_stride(rows);
+    const std::size_t codes_bytes = round_up(std::size_t(rows) * cols, std::size_t(256));
+    auto* codes = base;
+    auto* bs = base ? (base + codes_bytes) : nullptr;
+    if (rows > 0) {
+      auto* bs_u16 = reinterpret_cast<std::uint16_t*>(bs);
+      if (hadamard == k_block_elems)
+        quantize_mxfp8_kernel<true><<<rows, k_quant_threads, 0, stream>>>(input, x, smooth_scale, codes, bs_u16, rows,
+                                                                          cols, s_stride);
+      else
+        quantize_mxfp8_kernel<false><<<rows, k_quant_threads, 0, stream>>>(input, x, smooth_scale, codes, bs_u16, rows,
+                                                                           cols, s_stride);
+      CUDA_CHECK(cudaGetLastError());
+    }
+    Coded out{};
+    out.codes = codes;
+    out.block_scale = bs;
+    out.rows = rows;
+    out.cols = cols;
+    out.scale_stride = s_stride;
+    out.group_size = k_mxfp8_block;
+    out.hadamard = hadamard;
+    return out;
+  }
+  const int s_stride = scale_row_stride(rows);
   const std::size_t codes_bytes = round_up(std::size_t(rows) * (cols / 2), std::size_t(256));
   const std::size_t scales_bytes =
       round_up(std::size_t(scale_k64_count(cols)) * s_stride * sizeof(std::uint32_t), std::size_t(256));
@@ -964,8 +1211,9 @@ Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* me
 }
 
 Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols, void* memory,
-                    cudaStream_t stream, int hadamard, const __nv_bfloat16* smooth_scale) {
-  if (rows < 0 || begin < 0 || cols <= 0 || (cols % k_block_elems) != 0)
+                    cudaStream_t stream, int hadamard, const __nv_bfloat16* smooth_scale, Path path) {
+  const int blk_align = (path == Path::w4a8) ? k_mxfp8_block : k_block_elems;
+  if (rows < 0 || begin < 0 || cols <= 0 || (cols % blk_align) != 0)
     throw std::invalid_argument("nvfp4 quantize_norm: invalid shape or begin");
   validate_hadamard(hadamard, "nvfp4 quantize_norm");
   if ((norm.stride % 8) != 0)
@@ -989,8 +1237,48 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
         throw std::invalid_argument("nvfp4 quantize_norm: residual y and gate must be 16-byte aligned");
     }
   }
-  const int s_stride = scale_row_stride(rows);
   auto* base = static_cast<std::uint8_t*>(memory);
+  if (path == Path::w4a8) {
+    const int s_stride = mxfp8_scale_stride(rows);
+    const std::size_t codes_bytes = round_up(std::size_t(rows) * cols, std::size_t(256));
+    auto* codes = base;
+    auto* bs = base ? (base + codes_bytes) : nullptr;
+    if (rows > 0) {
+      NormArgs args{norm.weight, norm.eps, norm.shift, norm.scale, norm.residual ? norm.residual->gate : nullptr,
+                    norm.residual ? norm.residual->y : nullptr, norm.stride, norm.count, norm.ranges};
+      auto* bs_u16 = reinterpret_cast<std::uint16_t*>(bs);
+      if (norm.residual) {
+        if (hadamard == k_block_elems)
+          quantize_norm_mxfp8_kernel<true, true><<<rows, k_quant_threads, 0, stream>>>(args, x, smooth_scale, begin,
+                                                                                       rows, codes, bs_u16, cols,
+                                                                                       s_stride);
+        else
+          quantize_norm_mxfp8_kernel<true, false><<<rows, k_quant_threads, 0, stream>>>(args, x, smooth_scale, begin,
+                                                                                        rows, codes, bs_u16, cols,
+                                                                                        s_stride);
+      } else {
+        if (hadamard == k_block_elems)
+          quantize_norm_mxfp8_kernel<false, true><<<rows, k_quant_threads, 0, stream>>>(args, x, smooth_scale, begin,
+                                                                                        rows, codes, bs_u16, cols,
+                                                                                        s_stride);
+        else
+          quantize_norm_mxfp8_kernel<false, false><<<rows, k_quant_threads, 0, stream>>>(args, x, smooth_scale, begin,
+                                                                                         rows, codes, bs_u16, cols,
+                                                                                         s_stride);
+      }
+      CUDA_CHECK(cudaGetLastError());
+    }
+    Coded out{};
+    out.codes = codes;
+    out.block_scale = bs;
+    out.rows = rows;
+    out.cols = cols;
+    out.scale_stride = s_stride;
+    out.group_size = k_mxfp8_block;
+    out.hadamard = hadamard;
+    return out;
+  }
+  const int s_stride = scale_row_stride(rows);
   const std::size_t codes_bytes = round_up(std::size_t(rows) * (cols / 2), std::size_t(256));
   const std::size_t scales_bytes =
       round_up(std::size_t(scale_k64_count(cols)) * s_stride * sizeof(std::uint32_t), std::size_t(256));
@@ -1239,16 +1527,16 @@ void unpack_weight_scales(const std::uint8_t* packed_k64n4, std::uint8_t* linear
   CUDA_CHECK(cudaGetLastError());
 }
 
-void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
-  dispatch_gemm(detail::EpilogueKind::Plain, x, w, y, {}, stream);
+void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, Path path) {
+  dispatch_gemm(detail::EpilogueKind::Plain, x, w, y, {}, stream, path);
 }
 
-void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream) {
-  dispatch_gemm(detail::EpilogueKind::Gate, x, w, nullptr, gate, stream);
+void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream, Path path) {
+  dispatch_gemm(detail::EpilogueKind::Gate, x, w, nullptr, gate, stream, path);
 }
 
-void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
-  dispatch_gemm(detail::EpilogueKind::DualSwiGLU, x, w, y, {}, stream);
+void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, Path path) {
+  dispatch_gemm(detail::EpilogueKind::DualSwiGLU, x, w, y, {}, stream, path);
 }
 
 }

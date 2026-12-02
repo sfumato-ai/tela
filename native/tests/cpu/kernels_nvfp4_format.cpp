@@ -396,12 +396,27 @@ void test_gpu_gating_and_options() {
   require(error_of([&] { gpu::pick(b200, ov); }).find("weights=nvfp4") != std::string::npos, "sm_100 pick throws");
   require(gpu::pick(rtx5090, ov).precision.weights == linear::Format::nvfp4, "sm_120 pick selects nvfp4");
   require(gpu::pick(gb10, ov).precision.weights == linear::Format::nvfp4, "sm_121 pick selects nvfp4");
+  require(!gpu::supported(linear::Format::nvfp4, linear::Path::w4a8, rtx3090), "sm_86 must reject nvfp4a8");
+  require(!gpu::supported(linear::Format::nvfp4, linear::Path::w4a8, rtx4090), "sm_89 must reject nvfp4a8");
+  require(!gpu::supported(linear::Format::nvfp4, linear::Path::w4a8, b200), "sm_100 must reject nvfp4a8");
+  require(gpu::supported(linear::Format::nvfp4, linear::Path::w4a8, rtx5090), "sm_120 must allow nvfp4a8");
+  require(gpu::supported(linear::Format::nvfp4, linear::Path::w4a8, gb10), "sm_121 must allow nvfp4a8");
+  ov.linear = linear::Path::w4a8;
+  const gpu::Profile p_a8 = gpu::pick(rtx5090, ov);
+  require(p_a8.precision.weights == linear::Format::nvfp4 && p_a8.precision.linear == linear::Path::w4a8,
+          "sm_120 pick selects nvfp4.w4a8");
 
   const std::vector<std::string_view> q_nv = {"quant=dit=nvfp4", "format=nvfp4"};
   const engine::Options o1 = engine::parse(q_nv);
-  require(o1.overrides.weights == linear::Format::nvfp4 && o1.quantize_format == linear::Format::nvfp4 &&
-              !o1.is_nvfp4_hadamard,
+  require(o1.overrides.weights == linear::Format::nvfp4 && o1.overrides.linear == linear::Path::base &&
+              o1.quantize_format == linear::Format::nvfp4 && !o1.is_nvfp4_hadamard,
           "options parse dit=nvfp4, format=nvfp4, default hadamard=false (4/6-only)");
+  for (const std::string_view opt : {"quant=dit=nvfp4a8", "quant=dit=fp4a8", "quant=dit=nvfp4-a8"}) {
+    const std::vector<std::string_view> q_a8 = {opt};
+    const engine::Options oa8 = engine::parse(q_a8);
+    require(oa8.overrides.weights == linear::Format::nvfp4 && oa8.overrides.linear == linear::Path::w4a8,
+            std::string("options must parse ") + std::string(opt) + " to nvfp4 + w4a8");
+  }
   const std::vector<std::string_view> q_noh = {"format=nvfp4", "no_hadamard=on"};
   require(!engine::parse(q_noh).is_nvfp4_hadamard, "no_hadamard=on disables H_16");
   const std::vector<std::string_view> q_hnone = {"format=nvfp4", "hadamard=none"};
@@ -583,6 +598,59 @@ void test_outlier_comparison() {
   }
 }
 
+void test_mxfp8_and_nvfp4a8_host() {
+  for (int c = 0; c <= 0x7E; ++c) {
+    const float vp = linear::nvfp4::decode_e4m3(static_cast<std::uint8_t>(c));
+    const float vn = linear::nvfp4::decode_e4m3(static_cast<std::uint8_t>(c | 0x80));
+    require(vn == -vp, "E4M3 sign symmetry");
+    require(linear::nvfp4::encode_e4m3(vp) == static_cast<std::uint8_t>(c), "E4M3 + round-trip");
+    if (c > 0) require(linear::nvfp4::encode_e4m3(vn) == static_cast<std::uint8_t>(c | 0x80), "E4M3 - round-trip");
+  }
+  require(linear::nvfp4::encode_e4m3(-1000.0f) == 0xFEu, "E4M3 negative saturation");
+  require(linear::nvfp4::encode_e4m3(1000.0f) == 0x7Eu, "E4M3 positive saturation");
+
+  for (int e = 0; e <= 254; ++e) {
+    const float v = linear::nvfp4::decode_ue8m0(static_cast<std::uint8_t>(e));
+    const float inv = linear::nvfp4::decode_ue8m0(static_cast<std::uint8_t>(254 - e));
+    require(std::isfinite(v) && v > 0.0f, "UE8M0 positive finite");
+    require(linear::nvfp4::encode_ue8m0_ceil(v) == static_cast<std::uint8_t>(e), "UE8M0 exact pow2 round-trip");
+    if (e >= 1 && e <= 253) require(std::fabs(double(v) * double(inv) - 1.0) < 1e-6, "UE8M0 reciprocal");
+  }
+  require(linear::nvfp4::encode_ue8m0_ceil(0.0f) == 127u, "UE8M0 zero -> 1.0");
+  require(linear::nvfp4::encode_ue8m0_ceil(1.01f) == 128u, "UE8M0 ceil 1.01 -> 2.0");
+
+  Rng rng{777};
+  const int m = 32, n = 64, k = 256;
+  std::vector<float> x(std::size_t(m) * k), w(std::size_t(n) * k);
+  for (auto& v : x) v = float(rng.normal());
+  for (auto& v : w) v = float(rng.normal() * 0.1);
+  for (int r = 0; r < m; ++r) x[std::size_t(r) * k + 7] *= 50.0f;
+
+  std::vector<double> y_fp64(std::size_t(m) * n, 0.0);
+  for (int mi = 0; mi < m; ++mi)
+    for (int ni = 0; ni < n; ++ni) {
+      double acc = 0.0;
+      for (int c = 0; c < k; ++c) acc += double(x[std::size_t(mi) * k + c]) * double(w[std::size_t(ni) * k + c]);
+      y_fp64[std::size_t(mi) * n + ni] = acc;
+    }
+
+  std::vector<std::uint8_t> qw(std::size_t(n) * (k / 2)), sw(std::size_t(n) * (k / 16));
+  float sw2 = 1.0f;
+  linear::nvfp4::quantize_host(w.data(), n, k, qw.data(), sw.data(), &sw2, false, true);
+
+  std::vector<std::uint8_t> qx_a8(std::size_t(m) * k), sx_a8(std::size_t(m) * (k / 32));
+  linear::nvfp4::quantize_mxfp8_rows_host(x.data(), m, k, qx_a8.data(), sx_a8.data(), false);
+  std::vector<double> y_a8(std::size_t(m) * n);
+  linear::nvfp4::gemm_a8_reference_host(qx_a8.data(), sx_a8.data(), qw.data(), sw.data(), sw2, m, n, k, y_a8.data());
+
+  const std::vector<double> y_a4 = eval_nvfp4_g16(x, w, m, n, k, false, true);
+  const Metrics m_a4 = measure(y_fp64, y_a4);
+  const Metrics m_a8 = measure(y_fp64, y_a8);
+  std::printf("  [nvfp4a8 host 50x-out] NVFP4 W4A4: %.2f dB | NVFP4A8 W4A8-FP: %.2f dB\n", m_a4.sqnr_db, m_a8.sqnr_db);
+  require(m_a8.sqnr_db > m_a4.sqnr_db + 2.0 && m_a8.sqnr_db > 19.5,
+          "NVFP4A8 host reference must strictly beat NVFP4 W4A4 by >2 dB");
+}
+
 }
 
 int main() {
@@ -594,6 +662,7 @@ int main() {
     test_act_scales_option();
     test_choose_sf_weighted();
     test_safetensors_nvfp4_detection();
+    test_mxfp8_and_nvfp4a8_host();
     test_outlier_comparison();
   });
 }

@@ -21,6 +21,7 @@
 namespace h3::linear::nvfp4 {
 
 inline constexpr int k_block_elems = 16;
+inline constexpr int k_mxfp8_block = 32;
 inline constexpr int k_mma_k = 64;
 inline constexpr float k_e2m1_max = 6.0f;
 inline constexpr float k_ue4m3_max = 448.0f;
@@ -108,6 +109,34 @@ H3_NVFP4_HD std::uint8_t encode_ue4m3(float x) {
   std::uint32_t out = (static_cast<std::uint32_t>(fp32_exp + 7) << 3) | m3;
   out += round_up;
   return static_cast<std::uint8_t>(out > 0x7Eu ? 0x7Eu : out);
+}
+
+H3_NVFP4_HD float decode_e4m3(std::uint8_t code) {
+  const float mag = decode_ue4m3(static_cast<std::uint8_t>(code & 0x7Fu));
+  return (code & 0x80u) ? -mag : mag;
+}
+
+H3_NVFP4_HD std::uint8_t encode_e4m3(float x) {
+  const std::uint32_t bits = float_to_bits(x);
+  const std::uint8_t sign = static_cast<std::uint8_t>((bits >> 24) & 0x80u);
+  const float a = bits_to_float(bits & 0x7FFFFFFFu);
+  return static_cast<std::uint8_t>(sign | encode_ue4m3(a));
+}
+
+H3_NVFP4_HD std::uint8_t encode_ue8m0_ceil(float x) {
+  if (!(x > 0.0f)) return 127u;
+  const std::uint32_t bits = float_to_bits(x);
+  const std::uint32_t exp = (bits >> 23) & 0xFFu;
+  const std::uint32_t mant = bits & 0x7FFFFFu;
+  if (exp == 0u) return (mant > 0x400000u) ? 1u : 0u;
+  const std::uint32_t e = exp + (mant != 0u ? 1u : 0u);
+  return static_cast<std::uint8_t>(e > 254u ? 254u : e);
+}
+
+H3_NVFP4_HD float decode_ue8m0(std::uint8_t e) {
+  if (e == 255u) return bits_to_float(0x7fc00000u);
+  if (e == 0u) return bits_to_float(0x00400000u);
+  return bits_to_float(static_cast<std::uint32_t>(e) << 23);
 }
 
 H3_NVFP4_HD std::uint32_t pack_sf4(std::uint8_t s0, std::uint8_t s1, std::uint8_t s2, std::uint8_t s3) {
@@ -202,6 +231,7 @@ H3_NVFP4_HD std::uint8_t choose_sf_weighted(const float (&v)[16], const float (&
 }
 
 inline int scale_row_stride(int rows) { return (rows + 3) & ~3; }
+inline int mxfp8_scale_stride(int rows) { return (rows + 7) & ~7; }
 inline int scale_k64_count(int cols) { return (cols + k_mma_k - 1) / k_mma_k; }
 
 inline void pack_scales_host(const std::uint8_t* linear, std::uint8_t* packed, int rows, int cols) {
@@ -362,6 +392,75 @@ inline void gemm_reference_host(const std::uint8_t* qx, const std::uint8_t* sx, 
         acc += dot * double(decode_ue4m3(xs_row[b])) * double(decode_ue4m3(ws_row[b]));
       }
       y_out[std::size_t(mi) * n + ni] = acc * g_scale;
+    }
+  }
+}
+
+inline void quantize_mxfp8_rows_host(const float* src, int rows, int cols, std::uint8_t* codes,
+                                     std::uint8_t* block_scales, bool use_hadamard16 = false) {
+  const int blocks32 = cols / k_mxfp8_block;
+  for (int r = 0; r < rows; ++r) {
+    const float* row_src = src + std::size_t(r) * cols;
+    std::uint8_t* row_codes = codes + std::size_t(r) * cols;
+    std::uint8_t* row_scales = block_scales + std::size_t(r) * blocks32;
+    for (int b = 0; b < blocks32; ++b) {
+      float v0[k_block_elems], v1[k_block_elems];
+      for (int j = 0; j < k_block_elems; ++j) {
+        v0[j] = row_src[std::size_t(b) * k_mxfp8_block + j];
+        v1[j] = row_src[std::size_t(b) * k_mxfp8_block + k_block_elems + j];
+      }
+      if (use_hadamard16) {
+        hadamard16(v0);
+        hadamard16(v1);
+      }
+      float blk_max = 0.0f;
+      for (int j = 0; j < k_block_elems; ++j) {
+        blk_max = std::max(blk_max, std::fabs(v0[j]));
+        blk_max = std::max(blk_max, std::fabs(v1[j]));
+      }
+      std::uint8_t sf = 127u;
+      float inv = 0.0f;
+      if (blk_max > 0.0f) {
+        sf = encode_ue8m0_ceil(std::max(blk_max * (1.0f / k_ue4m3_max), bits_to_float(0x00400000u)));
+        inv = decode_ue8m0(static_cast<std::uint8_t>(254u - sf));
+      }
+      row_scales[b] = sf;
+      for (int j = 0; j < k_block_elems; ++j) {
+        row_codes[std::size_t(b) * k_mxfp8_block + j] = encode_e4m3(v0[j] * inv);
+        row_codes[std::size_t(b) * k_mxfp8_block + k_block_elems + j] = encode_e4m3(v1[j] * inv);
+      }
+    }
+  }
+}
+
+inline void gemm_a8_reference_host(const std::uint8_t* qx, const std::uint8_t* sx, const std::uint8_t* qw,
+                                   const std::uint8_t* sw, float sw2, int m, int n, int k, double* y_out) {
+  const int blocks32 = k / k_mxfp8_block;
+  const int blocks16 = k / k_block_elems;
+  const int k_bytes = k / 2;
+  for (int mi = 0; mi < m; ++mi) {
+    const std::uint8_t* x_row = qx + std::size_t(mi) * k;
+    const std::uint8_t* xs_row = sx + std::size_t(mi) * blocks32;
+    for (int ni = 0; ni < n; ++ni) {
+      const std::uint8_t* w_row = qw + std::size_t(ni) * k_bytes;
+      const std::uint8_t* ws_row = sw + std::size_t(ni) * blocks16;
+      double acc = 0.0;
+      for (int b32 = 0; b32 < blocks32; ++b32) {
+        const double sx_f = double(decode_ue8m0(xs_row[b32]));
+        for (int h = 0; h < 2; ++h) {
+          const int b16 = b32 * 2 + h;
+          const double sw_f = double(decode_ue4m3(ws_row[b16]));
+          double dot = 0.0;
+          for (int j = 0; j < 8; ++j) {
+            const std::uint8_t wb = w_row[b16 * 8 + j];
+            const int col = b16 * 16 + 2 * j;
+            dot += double(decode_e4m3(x_row[col])) * double(decode_e2m1(unpack_e2m1_lo(wb)));
+            dot += double(decode_e4m3(x_row[col + 1])) * double(decode_e2m1(unpack_e2m1_hi(wb)));
+          }
+          acc += dot * sx_f * sw_f;
+        }
+      }
+      y_out[std::size_t(mi) * n + ni] = acc * double(sw2);
     }
   }
 }

@@ -81,7 +81,8 @@ bool supported(linear::Format format, const Facts& facts) {
 }
 bool supported(linear::Path, const Facts&) { return true; }
 bool supported(linear::Format format, linear::Path path, const Facts& facts) {
-  if (format == linear::Format::nvfp4) return path == linear::Path::base && (facts.cc == 120 || facts.cc == 121);
+  if (format == linear::Format::nvfp4)
+    return (path == linear::Path::base || path == linear::Path::w4a8) && (facts.cc == 120 || facts.cc == 121);
   return !(format == linear::Format::int4 && path == linear::Path::base && facts.cc >= 90);
 }
 bool supported(attn::Path path, const Facts& facts) { return path != attn::Path::mma_fp8 || facts.has_fp8; }

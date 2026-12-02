@@ -619,7 +619,7 @@ void validate_quantized_checkpoint(const std::filesystem::path& checkpoint, cons
   if (self_contained_nvfp4 && model.profile.precision.weights != linear::Format::nvfp4) {
     throw std::runtime_error(
         checkpoint.string() +
-        ": checkpoint is a pre-quantized self-contained NVFP4 model; pass --quant dit=nvfp4");
+        ": checkpoint is a pre-quantized self-contained NVFP4 model; pass --quant dit=nvfp4 or --quant dit=nvfp4a8");
   }
   std::string fold_name;
   for (const lora::File& lf : stack.files)
