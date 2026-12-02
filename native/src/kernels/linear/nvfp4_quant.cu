@@ -555,11 +555,19 @@ __global__ void __launch_bounds__(k_quant_threads)
   for (int b = tid; b < b_loop; b += k_quant_threads) {
     std::uint8_t sf = 127u;
     if (b < blocks32) {
-      float v0[16], v1[16];
-      unpack_bf16(*reinterpret_cast<const uint4*>(x + base + b * 32), v0);
-      unpack_bf16(*reinterpret_cast<const uint4*>(x + base + b * 32 + 8), v0 + 8);
-      unpack_bf16(*reinterpret_cast<const uint4*>(x + base + b * 32 + 16), v1);
-      unpack_bf16(*reinterpret_cast<const uint4*>(x + base + b * 32 + 24), v1 + 8);
+      float v0[16], v1[16], tmp[8];
+      unpack_bf16(*reinterpret_cast<const uint4*>(x + base + b * 32), tmp);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) v0[k] = tmp[k];
+      unpack_bf16(*reinterpret_cast<const uint4*>(x + base + b * 32 + 8), tmp);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) v0[8 + k] = tmp[k];
+      unpack_bf16(*reinterpret_cast<const uint4*>(x + base + b * 32 + 16), tmp);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) v1[k] = tmp[k];
+      unpack_bf16(*reinterpret_cast<const uint4*>(x + base + b * 32 + 24), tmp);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) v1[8 + k] = tmp[k];
       norm_block16(b * 32, inv_rms, v0);
       norm_block16(b * 32 + 16, inv_rms, v1);
       sf = quantize_block32_mxfp8(v0, v1, row_codes + b * 32);
