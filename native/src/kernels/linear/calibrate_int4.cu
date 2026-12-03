@@ -760,6 +760,12 @@ std::string compute_cache_key(const CacheKeyInputs& in, std::string_view tag_ove
         "group={}|hadamard=walsh|alpha={:.3f}|stat=rms|",
         cfg.rank, cfg.boundary_rank, cfg.boundary_blocks, cfg.gamma, cfg.damping, cfg.iters, cfg.clip_w,
         cfg.diag_gptq ? 1 : 0, cfg.group_size, cfg.alpha));
+    if (!cfg.hessians_dir.empty()) {
+      sha.update_str("|hessians=");
+      const std::filesystem::path manifest = cfg.hessians_dir / "manifest.json";
+      if (std::filesystem::exists(manifest)) hash_file_full(sha, manifest);
+      else sha.update_str(cfg.hessians_dir.string());
+    }
   }
   hash_file_head_tail(sha, in.checkpoint);
 

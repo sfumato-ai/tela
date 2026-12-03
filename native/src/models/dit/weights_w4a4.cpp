@@ -2,6 +2,7 @@
 #include "core/log.h"
 #include "core/math.h"
 #include "kernels/linear/calibrate_int4.h"
+#include "kernels/linear/hessian_gptq.h"
 #include "models/dit/weights_internal.h"
 
 #include <cuda_fp16.h>
@@ -101,10 +102,12 @@ std::vector<std::pair<std::string, std::string>> build_w4a4_meta(int rank, int g
                                                                  bool self_contained,
                                                                  const linear::int4::CalibrateOptions& opts,
                                                                  const std::filesystem::path& act_scales_path) {
-  const bool active_diag_gptq = opts.diag_gptq && opts.gamma > 0.f && group_size == 256;
+  const bool full_hess = !opts.hessians_dir.empty();
+  const bool active_diag_gptq = !full_hess && opts.diag_gptq && opts.gamma > 0.f && group_size == 256;
   std::vector<std::pair<std::string, std::string>> meta = {
-      {"calibrator", active_diag_gptq ? "native_hsvd_diag_gptq" : "native_hsvd_rtn"},
-      {"clip_w", opts.clip_w <= 0.f ? "auto_10pt" : std::format("{:.3g}", opts.clip_w)},
+      {"calibrator", full_hess ? "native_full_hessian_gptq"
+                               : (active_diag_gptq ? "native_hsvd_diag_gptq" : "native_hsvd_rtn")},
+      {"clip_w", full_hess ? "gptq_10pt" : (opts.clip_w <= 0.f ? "auto_10pt" : std::format("{:.3g}", opts.clip_w))},
       {"damping", std::format("{:.3g}", opts.damping)},
       {"diag_gptq", active_diag_gptq ? "true" : "false"},
       {"format", std::string(format)},
@@ -117,6 +120,7 @@ std::vector<std::pair<std::string, std::string>> build_w4a4_meta(int rank, int g
       {"smooth_stat", "rms"},
       {"symmetric_7", "False"},
   };
+  if (full_hess) meta.emplace_back("group_actorder", "true");
   if (!act_scales_path.empty()) meta.emplace_back("act_scales", act_scales_path.filename().string());
   if (self_contained) meta.emplace_back("self_contained", "true");
   return meta;
@@ -135,19 +139,26 @@ std::vector<std::pair<std::string, std::string>> build_sidecar_repack_meta(const
   return {merged.begin(), merged.end()};
 }
 
-void warn_if_image_ref2va_scales(const detail::Load& l, const std::filesystem::path& explicit_scales,
-                                 const std::filesystem::path& resolved_scales) {
-  if (detail::has_tensor(l, "audio_patch_proj.weight")) return;
-  if (!detail::has_tensor(l, "final_layer.video_out.weight")) return;
+bool is_w4a4_image_checkpoint(const detail::Load& l) {
+  if (detail::has_tensor(l, "audio_patch_proj.weight")) return false;
+  if (!detail::has_tensor(l, "final_layer.video_out.weight")) return false;
   const detail::ResolvedTensor vh = detail::resolve_tensor(l, "final_layer.video_out.weight", false);
   const TensorView& v = vh.file->at(vh.name);
-  const bool is_pdd = v.shape.size() == 2 && v.shape[0] > video_in;
-  if (!is_pdd) return;
-  if (explicit_scales.empty() || resolved_scales.filename() == "h3-act-scales.safetensors") {
-    log("w4a4",
-        "warning: calibrating H3-Image checkpoint with Ref2VA h3-act-scales.safetensors; "
-        "pass --act-scales <h3-image-act-scales.safetensors> for dedicated image scales");
-  }
+  return v.shape.size() == 2 && v.shape[0] > video_in;
+}
+
+linear::int4::CalibrateOptions effective_int4_options(const W4A4LoadOptions& w4a4) {
+  linear::int4::CalibrateOptions opts = linear::int4::default_calibrate_options();
+  if (!w4a4.hessians_dir.empty()) opts.hessians_dir = w4a4.hessians_dir;
+  return opts;
+}
+
+void write_full_hessian_w4a4_layer(SafetensorsStreamWriter& writer, const linear::hessian_gptq::Int4LayerOut& out) {
+  writer.write_host(out.q_weight.data(), out.q_weight.size());
+  writer.write_host(out.w_scale.data(), out.w_scale.size() * sizeof(__half));
+  writer.write_host(out.lora_up.data(), out.lora_up.size() * sizeof(bf16));
+  writer.write_host(out.lora_down.data(), out.lora_down.size() * sizeof(bf16));
+  writer.write_host(out.smooth_scale.data(), out.smooth_scale.size() * sizeof(bf16));
 }
 
 void append_w4a4_specs(std::vector<TensorSpec>& specs, std::span<const linear::int4::LayerSpec> layers,
@@ -184,7 +195,8 @@ struct W4CacheTarget {
 };
 
 W4CacheTarget resolve_w4_cache_target(const std::filesystem::path& checkpoint, bool self_contained,
-                                      const W4A4LoadOptions& w4a4, const lora::Stack& stack) {
+                                      bool is_image_model, const W4A4LoadOptions& w4a4,
+                                      const linear::int4::CalibrateOptions& calib_opts, const lora::Stack& stack) {
   W4CacheTarget out;
   out.load_from_self = self_contained && w4a4.w4a4_weights.empty();
   out.cache_key = out.load_from_self ? "self_contained" : "explicit";
@@ -204,8 +216,9 @@ W4CacheTarget resolve_w4_cache_target(const std::filesystem::path& checkpoint, b
     if (has_fold || !w4a4.fold_loras.empty())
       log("w4a4", "note: using explicit --w4a4-weights; fold --lora entries are not re-applied");
   } else {
-    out.act_scales_path = linear::int4::find_act_scales(w4a4.act_scales);
-    out.cache_key = detail::build_calib_cache_key(checkpoint, stack, out.act_scales_path, w4a4.adapter_overlay);
+    out.act_scales_path = detail::resolve_nvfp4_act_scales(w4a4.act_scales, checkpoint, is_image_model, nullptr);
+    out.cache_key = detail::build_calib_cache_key(checkpoint, stack, out.act_scales_path, w4a4.adapter_overlay, {},
+                                                  &calib_opts);
     out.cache_path = linear::int4::default_cache_path(out.cache_key);
   }
   return out;
@@ -332,9 +345,51 @@ bool is_self_contained_w4a4(const Safetensors& file) {
 
 namespace detail {
 
+HessianSource HessianSource::open(const std::filesystem::path& dir) {
+  namespace fs = std::filesystem;
+  HessianSource src;
+  std::error_code ec;
+  if (fs::is_regular_file(dir / "manifest.json", ec) && !ec) {
+    src.video_dir = dir;
+  } else if (fs::is_regular_file(dir / "video/manifest.json", ec) && !ec) {
+    src.video_dir = dir / "video";
+    if (fs::is_regular_file(dir / "audio/manifest.json", ec) && !ec) src.audio_dir = dir / "audio";
+  } else {
+    throw std::runtime_error("hessians: missing manifest.json in " + dir.string() +
+                             " (expected block_00.bin..block_49.bin + manifest.json, or video/manifest.json)");
+  }
+  for (const auto& e : hessian::read_manifest(src.video_dir))
+    src.video_entries.emplace(strip_diffusion_prefix(e.name), e);
+  if (!src.audio_dir.empty()) {
+    for (const auto& e : hessian::read_manifest(src.audio_dir))
+      src.audio_entries.emplace(strip_diffusion_prefix(e.name), e);
+  }
+  return src;
+}
+
+std::vector<float> HessianSource::load_tri(std::string_view layer_prefix, int expected_dim) const {
+  const std::string key(layer_prefix);
+  const auto vit = video_entries.find(key);
+  if (vit == video_entries.end())
+    throw std::runtime_error("hessians: missing layer '" + key + "' in " + video_dir.string());
+  if (vit->second.dim != expected_dim) {
+    throw std::runtime_error("hessians: dim mismatch for '" + key + "' (got " + std::to_string(vit->second.dim) +
+                             ", expected " + std::to_string(expected_dim) + ")");
+  }
+  std::vector<float> v_tri = hessian::load_upper_tri(video_dir, vit->second);
+  if (const auto ait = audio_entries.find(key); ait != audio_entries.end() && ait->second.dim == expected_dim) {
+    const std::vector<float> a_tri = hessian::load_upper_tri(audio_dir, ait->second);
+    std::vector<float> blended;
+    hessian::blend_audio_video_hessian(v_tri, a_tri, expected_dim, 1.0f, blended, true);
+    return blended;
+  }
+  return v_tri;
+}
+
 std::string build_calib_cache_key(const std::filesystem::path& checkpoint, const lora::Stack& stack,
                                   const std::filesystem::path& act_scales_path,
-                                  const std::filesystem::path& adapter_overlay, std::string_view tag_override) {
+                                  const std::filesystem::path& adapter_overlay, std::string_view tag_override,
+                                  const linear::int4::CalibrateOptions* opts_override) {
   linear::int4::CacheKeyInputs kin{
       .checkpoint = checkpoint, .fold_loras = {}, .act_scales = act_scales_path, .adapter_overlay = adapter_overlay};
   for (const lora::File& lf : stack.files) {
@@ -342,7 +397,7 @@ std::string build_calib_cache_key(const std::filesystem::path& checkpoint, const
     const std::uint64_t fsz = std::filesystem::exists(lf.path) ? std::filesystem::file_size(lf.path) : 0;
     kin.fold_loras.push_back({lf.path.filename().string(), lf.strength, fsz, lf.path});
   }
-  return linear::int4::compute_cache_key(kin, tag_override);
+  return linear::int4::compute_cache_key(kin, tag_override, opts_override);
 }
 
 ExportPrefix prepare_export_prefix(const Load& l, const std::vector<lora::Linear>& linears, bool inspect_blocks) {
@@ -426,7 +481,9 @@ int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem
                      std::size_t effective_budget_bytes, std::size_t blk_value_bytes, std::size_t blk_stage_bytes,
                      std::size_t blk_factor_bytes, Clock::time_point t_load_start) {
   const auto t_w4 = Clock::now();
-  const W4CacheTarget target = resolve_w4_cache_target(checkpoint, self_contained, w4a4, l.stack);
+  const linear::int4::CalibrateOptions calib_opts = effective_int4_options(w4a4);
+  const bool is_image_model = !model.weights.has_audio && model.weights.pdd_steps > 1;
+  const W4CacheTarget target = resolve_w4_cache_target(checkpoint, self_contained, is_image_model, w4a4, calib_opts, l.stack);
   int max_n = 0, max_k = 0, max_rank = 0;
   const std::vector<linear::int4::LayerSpec> specs = build_calib_specs(linears, max_n, max_k, max_rank);
 
@@ -435,13 +492,28 @@ int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem
                                    max_k, t_load_start, t_w4);
   }
 
-  const linear::int4::CalibrateOptions calib_opts = linear::int4::default_calibrate_options();
   const int calib_grp = calib_opts.group_size;
-  warn_if_image_ref2va_scales(l, w4a4.act_scales, target.act_scales_path);
-  const std::size_t calib_scratch = blk_value_bytes + blk_stage_bytes + blk_factor_bytes + (std::size_t(384) << 20);
+  const bool use_hess = !calib_opts.hessians_dir.empty();
   const Safetensors act_file(target.act_scales_path);
   bf16* d_x_rms = nullptr;
-  linear::int4::Calibrator calibrator(max_n, max_k, max_rank, calib_opts);
+  float* d_tri_f32 = nullptr;
+  double* d_h_f64 = nullptr;
+  __half* d_ws_tmp = nullptr;
+  bf16 *d_dn_tmp = nullptr, *d_sm_tmp = nullptr;
+
+  std::optional<HessianSource> hess_src;
+  std::unique_ptr<linear::hessian_gptq::Engine> hess_eng;
+  std::unique_ptr<linear::int4::Calibrator> calibrator;
+  std::size_t calib_scratch = blk_value_bytes + blk_stage_bytes + blk_factor_bytes + (std::size_t(384) << 20);
+  if (use_hess) {
+    hess_src = HessianSource::open(calib_opts.hessians_dir);
+    hess_eng = std::make_unique<linear::hessian_gptq::Engine>(max_n, max_k, max_rank);
+    calib_scratch += hess_eng->vram_bytes() + hessian::upper_tri_elems(max_k) * sizeof(float) +
+                     std::size_t(max_k) * max_k * sizeof(double) + (std::size_t(128) << 20);
+  } else {
+    calibrator = std::make_unique<linear::int4::Calibrator>(max_n, max_k, max_rank, calib_opts);
+  }
+
   std::vector<TensorSpec> file_specs;
   file_specs.reserve(specs.size() * 5);
   append_w4a4_specs(file_specs, specs, max_rank, calib_grp);
@@ -457,19 +529,52 @@ int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem
       },
       [&](int r) {
         if (!w4a4.on_calibrate) {
-          log("w4a4", std::format("cache miss (key={}) · calibrating {} blocks (HSVDQuant r={} + Walsh-Had H_{} + group-{} INT4 · resident={}/{})...",
-                                  target.cache_key, block_count, max_rank, calib_grp, calib_grp, r, block_count));
+          log("w4a4", std::format("cache miss (key={}) · calibrating {} blocks ({} r={} + Walsh-Had H_{} + group-{} INT4 · resident={}/{})...",
+                                  target.cache_key, block_count, use_hess ? "Full-Hessian GPTQ" : "HSVDQuant DiagGPTQ",
+                                  max_rank, calib_grp, calib_grp, r, block_count));
         }
         l.values = static_cast<float*>(scratch.alloc(blk_value_bytes));
         l.stage = scratch.alloc(blk_stage_bytes);
         if (blk_factor_bytes > 0) l.factors = scratch.alloc(blk_factor_bytes);
         d_x_rms = static_cast<bf16*>(scratch.alloc(std::size_t(max_k) * sizeof(bf16)));
+        if (use_hess) {
+          d_tri_f32 = static_cast<float*>(scratch.alloc(hessian::upper_tri_elems(max_k) * sizeof(float), 256));
+          d_h_f64 = static_cast<double*>(scratch.alloc(std::size_t(max_k) * max_k * sizeof(double), 256));
+          d_ws_tmp = static_cast<__half*>(scratch.alloc(std::size_t(max_n) * (max_k / 64) * sizeof(__half)));
+          d_dn_tmp = static_cast<bf16*>(scratch.alloc(std::size_t(max_rank) * max_k * sizeof(bf16)));
+          d_sm_tmp = static_cast<bf16*>(scratch.alloc(std::size_t(max_k) * sizeof(bf16)));
+        }
       },
       [&](int, int, std::size_t idx) {
         const auto& sp = specs[idx];
         void* out_mem = l.alloc(linear::int4::weight_bytes(sp.n, sp.k, sp.rank, calib_grp));
-        return calibrate_and_pack_layer(l, linears[idx], sp, int(idx), max_rank, calib_grp, act_file,
-                                        target.act_scales_path, d_x_rms, out_mem, calibrator, writer);
+        if (!use_hess) {
+          return calibrate_and_pack_layer(l, linears[idx], sp, int(idx), max_rank, calib_grp, act_file,
+                                          target.act_scales_path, d_x_rms, out_mem, *calibrator, writer);
+        }
+        detail::load_folded_fp32(l, linears[idx]);
+        const TensorView& act_v = expect_act_scale(act_file, target.act_scales_path, sp);
+        detail::upload(l, d_x_rms, act_v.data, act_v.bytes);
+        const std::vector<float> tri = hess_src->load_tri(sp.prefix, sp.k);
+        detail::upload(l, d_tri_f32, tri.data(), tri.size() * sizeof(float));
+        hessian::unpack_upper_tri_f64_dev(d_tri_f32, d_h_f64, sp.k, l.stream);
+        linear::hessian_gptq::Int4Config hcfg;
+        hcfg.rank = sp.rank;
+        hcfg.group_size = calib_grp;
+        hcfg.outer_iters = calib_opts.iters;
+        hcfg.damping = calib_opts.damping;
+        hcfg.smooth_alpha = calib_opts.alpha;
+        hcfg.compute_baseline = false;
+        const auto res = hess_eng->calibrate_int4_layer(l.values, d_x_rms, d_h_f64, sp.n, sp.k, hcfg, l.stream);
+        write_full_hessian_w4a4_layer(writer, res);
+        linear::Weight out = linear::int4::place_weight(out_mem, sp.n, sp.k, sp.rank, calib_grp);
+        detail::upload(l, out.codes, res.q_weight.data(), res.q_weight.size());
+        detail::upload(l, const_cast<bf16*>(out.lora_up), res.lora_up.data(), res.lora_up.size() * sizeof(bf16));
+        detail::upload(l, d_ws_tmp, res.w_scale.data(), res.w_scale.size() * sizeof(__half));
+        detail::upload(l, d_dn_tmp, res.lora_down.data(), res.lora_down.size() * sizeof(bf16));
+        detail::upload(l, d_sm_tmp, res.smooth_scale.data(), res.smooth_scale.size() * sizeof(bf16));
+        linear::int4::prepare_weight(d_ws_tmp, d_dn_tmp, d_sm_tmp, out, l.stream);
+        return out;
       },
       [&](int i) {
         const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_w4).count();
@@ -513,7 +618,7 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
   std::vector<W4LayerViews> sidecar_views;
   std::vector<linear::int4::LayerSpec> specs;
   int max_n = 0, max_k = 0, max_rank = 0;
-  const linear::int4::CalibrateOptions calib_opts = linear::int4::default_calibrate_options();
+  const linear::int4::CalibrateOptions calib_opts = effective_int4_options(w4a4);
   int group_size = calib_opts.group_size;
   std::filesystem::path act_scales_path;
 
@@ -544,8 +649,7 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
     }
   } else {
     specs = build_calib_specs(linears, max_n, max_k, max_rank);
-    act_scales_path = linear::int4::find_act_scales(w4a4.act_scales);
-    warn_if_image_ref2va_scales(l, w4a4.act_scales, act_scales_path);
+    act_scales_path = detail::resolve_nvfp4_act_scales(w4a4.act_scales, checkpoint, is_w4a4_image_checkpoint(l), nullptr);
   }
 
   prefix.specs.reserve(prefix.specs.size() + specs.size() * 5);
@@ -581,6 +685,42 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
       const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
       if (w4a4.on_calibrate) w4a4.on_calibrate(i + 1, block_count, elapsed_ms, label);
     }
+  } else if (!calib_opts.hessians_dir.empty()) {
+    const detail::HessianSource hess_src = detail::HessianSource::open(calib_opts.hessians_dir);
+    const Safetensors act_file(act_scales_path);
+    auto* d_x_rms = static_cast<bf16*>(scratch.alloc(std::size_t(max_k) * sizeof(bf16)));
+    auto* d_tri_f32 = static_cast<float*>(scratch.alloc(hessian::upper_tri_elems(max_k) * sizeof(float), 256));
+    auto* d_h_f64 = static_cast<double*>(scratch.alloc(std::size_t(max_k) * max_k * sizeof(double), 256));
+    linear::hessian_gptq::Engine hess_eng(max_n, max_k, max_rank);
+
+    for (int i = 0; i < block_count; ++i) {
+      for (int j = 0; j < 4; ++j) {
+        const std::size_t idx = std::size_t(i) * 4 + j;
+        const auto& sp = specs[idx];
+        detail::load_folded_fp32(l, linears[idx]);
+        const TensorView& act_v = expect_act_scale(act_file, act_scales_path, sp);
+        detail::upload(l, d_x_rms, act_v.data, act_v.bytes);
+        const std::vector<float> tri = hess_src.load_tri(sp.prefix, sp.k);
+        detail::upload(l, d_tri_f32, tri.data(), tri.size() * sizeof(float));
+        hessian::unpack_upper_tri_f64_dev(d_tri_f32, d_h_f64, sp.k, l.stream);
+        linear::hessian_gptq::Int4Config hcfg;
+        hcfg.rank = sp.rank;
+        hcfg.group_size = group_size;
+        hcfg.outer_iters = calib_opts.iters;
+        hcfg.damping = calib_opts.damping;
+        hcfg.smooth_alpha = calib_opts.alpha;
+        hcfg.compute_baseline = false;
+        const auto res = hess_eng.calibrate_int4_layer(l.values, d_x_rms, d_h_f64, sp.n, sp.k, hcfg, l.stream);
+        write_full_hessian_w4a4_layer(writer, res);
+      }
+      const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+      if (w4a4.on_calibrate) {
+        w4a4.on_calibrate(i + 1, block_count, elapsed_ms, label);
+      } else if ((i + 1) % 10 == 0) {
+        log("w4a4", std::format("exporting Full-Hessian [{}/{}] ({:.1f} s)", i + 1, block_count, elapsed_ms / 1000.0));
+      }
+    }
+    gpu::sync_setup(stream);
   } else {
     const Safetensors act_file(act_scales_path);
     auto* d_x_rms = static_cast<bf16*>(scratch.alloc(std::size_t(max_k) * sizeof(bf16)));

@@ -71,7 +71,7 @@ All 18 calibration clips were encoded with `quant=text=int8` (Qwen3-VL 32B) and 
 
 ---
 
-## 3. Mathematical Formulation (`tools/calibrate_full_hessian.py`)
+## 3. Mathematical Formulation (`native/src/kernels/linear/hessian_gptq.cu`)
 
 For each of the 200 DiT linear projections $W \in \mathbb{R}^{N \times K}$ with empirical Hessian $H = \frac{1}{N_{\text{tok}}} X^T X \in \mathbb{R}^{K \times K}$ and BF16 activation RMS $x_{\text{rms}} \in \mathbb{R}^K$:
 
@@ -209,21 +209,30 @@ tela quantize \
   -o minimax-h3-pika-int4.safetensors
 ```
 
-### Offline Full-Hessian Coupled HSVDQuant + Hadamard-GPTQ (`tools/calibrate_full_hessian.py`, `~6.7 min` on RTX 4090)
+### Native C++ Full-Hessian Capture & Calibration (`tela render --capture-hessians` + `tela quantize --hessians`, zero Python)
 
-Given empirical Hessians (`block_00.bin .. block_49.bin` + `manifest.json`) and `native/assets/h3-act-scales.safetensors`:
+Capture empirical `[K, K]` Hessians (`block_00.bin .. block_49.bin` + `manifest.json` + `h3-act-scales.safetensors`) directly during normal `tela render` runs (`< 1 GB` extra VRAM, `~20-30 GB` disk, automatic multi-run accumulation and separate video/audio streams using the prompt sets in `docs/calibration/`):
 
 ```bash
-python3 tools/calibrate_full_hessian.py \
-  --checkpoint /path/to/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
-  --act-scales native/assets/h3-act-scales.safetensors \
-  --hessians /path/to/hessians \
-  --output minimax-h3-ref2va-int4.safetensors \
-  --metrics-out calib_gold_200L.json \
-  --rank 32 --group-size 256 --damping 0.01 --outer-iters 3 --group-actorder
+# Capture Hessians across calibration prompts (accumulates if directory exists)
+tela render --checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
+  --quant dit=int8 --capture-hessians ./calib_hessians \
+  --prompt @docs/calibration/video_audio_prompts.txt -o /tmp/calib_sample.mp4
+
+# Native C++ Full-Hessian INT4 export (~60 s on RTX 4090, zero Python)
+tela quantize \
+  --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
+  --format int4 --hessians ./calib_hessians \
+  -o minimax-h3-ref2va-int4.safetensors
+
+# Native C++ Full-Hessian NVFP4 v2 (+r=32 SVDQuant) export (Blackwell sm_120)
+tela quantize \
+  --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
+  --format nvfp4 --hessians ./calib_hessians \
+  -o minimax-h3-ref2va-nvfp4.safetensors
 ```
 
-To fold LoRAs during offline Full-Hessian calibration, pass repeatable `--lora path:strength` flags (and `--rescale-hessian` if matching rescaled diagonal scales).
+To fold LoRAs during native Full-Hessian calibration, pass repeatable `--lora path:strength:fold` flags.
 
 ### Running the Calibrated Checkpoints in `tela`
 

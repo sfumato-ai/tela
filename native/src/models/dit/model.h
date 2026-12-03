@@ -30,6 +30,7 @@
 namespace h3::model {
 
 struct DitGraphCache;
+namespace hessian { class Capture; }
 
 enum class Sampler : std::uint8_t {
   lcm,
@@ -182,6 +183,7 @@ struct Model {
   std::size_t vram_budget = 0;
   int resident_blocks = block_count;
   Progress* progress = nullptr;
+  hessian::Capture* hessian_capture = nullptr;
   Pieces stream_pieces;
   std::unique_ptr<Pinned> refiner_pinned;
   std::unique_ptr<lora::RefBranch> ref_lora;
@@ -200,6 +202,7 @@ using CalibrateProgress = std::function<void(int done, int total, double elapsed
 struct W4A4LoadOptions {
   std::filesystem::path w4a4_weights;
   std::filesystem::path act_scales;
+  std::filesystem::path hessians_dir;
   std::vector<lora::File> fold_loras;
   std::filesystem::path adapter_overlay;
   std::size_t vram_budget = 0;

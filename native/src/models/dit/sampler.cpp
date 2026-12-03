@@ -626,8 +626,11 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
       model.profile.facts.l2 >= (32ull << 20) || format == linear::Format::int4 || format == linear::Format::nvfp4;
   const bool needs_full_y = !gate_fast || !linear::is_quantized(format);
   int h2_rows = linear::is_quantized(format) ? text : std::max(text, chunk);
+  if (model.hessian_capture != nullptr) h2_rows = std::max(h2_rows, swiglu_chunk);
   for (const Block& block : model.weights.blocks) {
     if (lora::active(block.branch[2])) h2_rows = std::max(h2_rows, chunk);
+    if (format == linear::Format::nvfp4 && block.fc1.rank > 0)
+      h2_rows = std::max(h2_rows, swiglu_chunk);
     if (format == linear::Format::int4 &&
         !(((block.fc1.group_size == 256 && block.fc1.rank == 32) ||
            (precision.linear != linear::Path::w4a8 && block.fc1.group_size == 128 && block.fc1.rank == 64)) &&

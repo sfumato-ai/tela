@@ -70,8 +70,8 @@ Every single optimization, CUDA kernel technique, memory/PCIe streaming trick, q
 
 ## 2. Quantization, Calibration & Tri-Mode LoRA (11 tricks)
 
-17. **Full-Hessian Coupled HSVDQuant + Hadamard-Domain GPTQ + Group-ActOrder:** Computes damped Cholesky square roots `H_d = L Lᵀ`, rotates Hessians into the exact `H_256` Walsh-Hadamard domain, orders 256-col blocks by Hessian trace (Group-ActOrder), runs a 10-point Hessian-weighted `clip_w` search + block-wise GPTQ with lazy cuBLAS updates, and iterates `T=3` coupled rank-32 BF16 HSVD refits (−56.69% Hessian error, +3.13 dB OOD PSNR).
-    [`tools/calibrate_full_hessian.py:233-520`](../tools/calibrate_full_hessian.py#L233-L520) · [`docs/calibration.md:74-154`](calibration.md#L74-L154)
+17. **Full-Hessian Coupled HSVDQuant + Hadamard-Domain GPTQ + Group-ActOrder:** Computes damped Cholesky square roots `H_d = L Lᵀ`, rotates Hessians into the exact `H_256` Walsh-Hadamard domain, orders 256-col blocks by Hessian trace (Group-ActOrder), runs a 10-point Hessian-weighted `clip_w` search + block-wise GPTQ with lazy cuBLAS updates, and iterates coupled rank-32 BF16 HSVD refits (−56.69% Hessian error, +3.13 dB OOD PSNR) in native CUDA (`~60 s` for 200 layers on RTX 4090, zero Python / zero cuSOLVER).
+    [`native/src/kernels/linear/hessian_gptq.cu`](../native/src/kernels/linear/hessian_gptq.cu) · [`docs/calibration.md:74-154`](calibration.md#L74-L154)
 
 18. **Per-Modality Audio+Video Trace-Normalized Hessian Balancing (`H_bal` + `av15_c4`):** Combines trace-normalized video and pure-audio Hessians (`H_v/tr(H_v) + 0.15·H_a/tr(H_a)`) with ratio-capped `≤ 4×` activation scales to eliminate 25×–52× audio SwiGLU blind spots in `blocks.41..49.mlp.fc2` (−68.7% / 3.19× audio Hessian error).
     [`docs/calibration.md:157-172`](calibration.md#L157-L172)
@@ -89,7 +89,7 @@ Every single optimization, CUDA kernel technique, memory/PCIe streaming trick, q
     [`native/src/models/dit/weights_w4a4.cpp:293-500`](../native/src/models/dit/weights_w4a4.cpp#L293-L500)
 
 23. **Exact ConvRot-256 `(H_4/2)^⊗4` Unrotation & Dual Rotation Kernels (`rotate_group16` / `rotate_group8`):** Pairs a half-warp 16-elem/lane kernel with bank-conflict-free `16×17` SMEM transpose (halving LSU traffic) alongside a 7-warp × 3-group = 21 exact-fit kernel for MiniMax-H3's `hidden=5376` width.
-    [`native/src/kernels/linear/int8.cu:24-104`](../native/src/kernels/linear/int8.cu#L24-L104) · [`tools/calibrate_full_hessian.py:161-177`](../tools/calibrate_full_hessian.py#L161-L177)
+    [`native/src/kernels/linear/int8.cu:24-104`](../native/src/kernels/linear/int8.cu#L24-L104)
 
 24. **Zero-Scratch Tiled BF16-Exact LoRA Folding (`:fold`) + Deterministic CRC-32 Stochastic Rounding Seed:** Folds arbitrarily many LoRAs into base weights in-place with zero intermediate `[rows, cols]` allocation, matching ComfyUI's BF16 rounding, and seeds INT8 stochastic rounding deterministically from CRC-32 of the tensor key.
     [`native/src/lora/fold.cu:26-86`](../native/src/lora/fold.cu#L26-L86) · [`native/src/kernels/linear/int8.cu:131-136`](../native/src/kernels/linear/int8.cu#L131-L136)

@@ -33,6 +33,8 @@ struct Options {
   std::filesystem::path tokenizer;
   std::filesystem::path w4a4_weights;
   std::filesystem::path act_scales;
+  std::filesystem::path hessians;
+  std::filesystem::path capture_hessians;
   std::vector<lora::File> loras;
   int device = 0;
   bool is_cache = true;

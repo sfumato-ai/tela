@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/math.h"
+#include "kernels/linear/calibrate_int4.h"
+#include "models/dit/hessian_capture.h"
 #include "models/dit/model.h"
 
 #include <algorithm>
@@ -14,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace h3::model::detail {
@@ -167,10 +170,26 @@ ExportPrefix prepare_export_prefix(const Load& l, const std::vector<lora::Linear
 void write_export_prefix(Load& l, const std::vector<lora::Linear>& linears, const ExportPrefix& prefix,
                          void* d_ref_out, SafetensorsStreamWriter& writer);
 
+struct HessianSource {
+  std::filesystem::path video_dir;
+  std::filesystem::path audio_dir;
+  std::unordered_map<std::string, hessian::LoadedEntry> video_entries;
+  std::unordered_map<std::string, hessian::LoadedEntry> audio_entries;
+
+  static HessianSource open(const std::filesystem::path& dir);
+  std::vector<float> load_tri(std::string_view layer_prefix, int expected_dim) const;
+  bool has_audio() const { return !audio_entries.empty(); }
+};
+
+std::filesystem::path resolve_nvfp4_act_scales(const std::filesystem::path& explicit_path,
+                                               const std::filesystem::path& checkpoint, bool is_image_model,
+                                               bool* used_fallback = nullptr);
+
 std::string build_calib_cache_key(const std::filesystem::path& checkpoint, const lora::Stack& stack,
                                   const std::filesystem::path& act_scales_path,
                                   const std::filesystem::path& adapter_overlay,
-                                  std::string_view tag_override = {});
+                                  std::string_view tag_override = {},
+                                  const linear::int4::CalibrateOptions* opts_override = nullptr);
 
 int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem::path& checkpoint,
                      bool self_contained, const W4A4LoadOptions& w4a4, const std::vector<lora::Linear>& linears,

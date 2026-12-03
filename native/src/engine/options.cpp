@@ -277,6 +277,8 @@ bool apply_model_option(Options& options, std::string_view key, std::string_view
   else if (key == "tokenizer") set_path(options.tokenizer, key, value);
   else if (key == "w4a4_weights" || key == "w4a4-weights") set_path(options.w4a4_weights, key, value);
   else if (key == "act_scales" || key == "act-scales") set_path(options.act_scales, key, value);
+  else if (key == "hessians" || key == "hessians_dir" || key == "hessians-dir") set_path(options.hessians, key, value);
+  else if (key == "capture_hessians" || key == "capture-hessians") set_path(options.capture_hessians, key, value);
   else if (key == "lora") apply_lora(options, key, value, state);
   else if (key == "dwd_adapter" || key == "dwd-adapter") {
     if (value == "off" || value == "none") options.dwd_adapter.clear();

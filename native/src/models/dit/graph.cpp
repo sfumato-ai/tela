@@ -230,6 +230,7 @@ void DitGraphCache::clear() noexcept {
 GraphGate check_graph_gate(const Model& model, const Request& request, int step, int steps,
                            const plan::Settings& attention, cudaStream_t stream) {
   if (attention.cuda_graph == plan::CudaGraph::off) return {false, "disabled"};
+  if (model.hessian_capture != nullptr) return {false, "hessian_capture"};
   if (stream == nullptr) return {false, "default_stream"};
   if (model.resident_blocks < block_count) return {false, "streamed_blocks"};
 

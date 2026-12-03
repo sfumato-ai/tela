@@ -87,6 +87,7 @@ class Capture {
  private:
   struct ModAccum {
     std::uint64_t tokens = 0;
+    std::uint64_t prior_tokens = 0;
     double diag_rms_rel_err = 0.0;
     std::vector<double> sum_sq;
     bool file_initialized = false;
@@ -123,6 +124,7 @@ class Capture {
   std::vector<float> h_stage_;
   std::vector<float> h_disk_buf_;
   std::vector<double> h_sum_sq_;
+  int prior_clips_[2] = {0, 0};
   bool finalized_ = false;
 };
 

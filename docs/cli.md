@@ -258,7 +258,7 @@ curl -s -X POST http://127.0.0.1:8765/free
 - `tela render [flags]`: Run a single image or video render.
 - `tela serve [--listen host:port] [flags]`: Persistent HTTP/JSON server keeping weights and Qwen KV prefix cache warm.
 - `tela doctor [--json]`: Inspect GPU, `sm_arch`, 6 to 24 GB residency plan, model paths, cache, and `ffmpeg`.
-- `tela quantize --in <int8.safetensors> [--format int4|nvfp4] [--act-scales <path>] [--hadamard none|16] [--lora <spec>] -o <out.safetensors>`: Bake a custom folded 11.77 GB INT4 or 12.53 GB Blackwell NVFP4 checkpoint. With `--format nvfp4`, calibration runs SmoothQuant + AWQ joint W4A4 ($\alpha$/clip search) + diagonal-Hessian weighted 4/6 using bundled `h3-act-scales.safetensors` (or `--act-scales <path>`) and stores `.smooth_scale` alongside `.weight`, `.weight_scale`, and `.weight_scale_2`.
+- `tela quantize --in <int8.safetensors> [--format int4|nvfp4] [--act-scales <path>] [--hessians <dir>] [--hadamard none|16] [--lora <spec>] -o <out.safetensors>`: Bake a custom folded 11.77 GB INT4 or 12.8 GB Blackwell NVFP4 v2 (`r=32` BF16 SVDQuant) checkpoint natively in C++/CUDA. Without `--hessians`, INT4 runs Tikhonov-damped HSVD + 10-point weighted `clip_w` + Diagonal Hadamard-256 GPTQ, and NVFP4 runs SmoothQuant + AWQ + coupled `T=2` rank-32 HSVD + weighted `{6, 5, 4, 3.5} ± 1 ULP` scale search. With `--hessians <dir>`, both formats run native Full-Hessian GPU FP64 Cholesky + Group-ActOrder GPTQ. Bundled `h3-act-scales.safetensors` (video/audio) and `h3-image-act-scales.safetensors` (H3-Image) are auto-selected by modality.
 
 ---
 
@@ -284,7 +284,10 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--dwd-adapter <path>` | off | Full LakonLab `pi-H3` `.safetensors`; loads all 544 tensors and bypasses the 2.4B Video VAE |
 | `--image-vae <mode\|path>` | `auto` | 2D FP16 `MiniMaxH3ImageVAE` for `--frames 1` stills only; `auto` prefers `ostris_h3_image_vae_fp16` and falls back to `minimax_h3_image_vae_fp16`; `off` forces 3D Video VAE |
 | `--quant <part>=<type>` | `dit=int8` (`w4a8` for INT4 ckpts, `nvfp4` for NVFP4 ckpts), `vae-dec=int8, vae-enc=int8, text=int8` | Repeatable: `dit=bf16\|int8\|w4a8\|nvfp4\|int4`, `dense=f16\|fp8\|int8`, `sparse=fp8\|int8`, `vae-enc=int8\|fp16`, `vae-dec=int8\|int4`, `text=int8\|int4` (`nvfp4` requires `sm_120`/`sm_121`; `int4` W4A4 requires `sm_86`/`sm_89`) |
-| `--act-scales <path>` | bundled `h3-act-scales.safetensors` | Per-channel activation RMS scales `.safetensors` for `tela quantize` (INT4 and NVFP4) and on-the-fly auto-calibration |
+| `--act-scales <path>` | auto: bundled `h3-act-scales.safetensors` / `h3-image-act-scales.safetensors` | Per-channel activation RMS scales `.safetensors` for `tela quantize` (INT4 and NVFP4) and on-the-fly auto-calibration |
+| `--hessians <dir>` | off | Empirical Hessian directory (`block_00.bin`..`block_49.bin` + `manifest.json`, or `video/` + optional `audio/`) for native Full-Hessian GPTQ in `tela quantize` |
+| `--capture-hessians <dir>` | off | Stream empirical `[K × K]` DiT Hessians (`< 1 GB` extra VRAM, multi-run accumulative) to `<dir>` during `tela render` |
+| `--cuda-graph <mode>` | `off` | Opt-in static-shape DiT CUDA Graph capture: `off`, `on`, or `auto` (`<= 16,384` tokens); bit-exact with eager mode |
 | `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; supports Diffusers `.lora_A/.lora_B` and Civitai Kohya `lora_unet_*.lora_down/.lora_up`; pass `--lora none` first to clear preset |
 | `--audio <mode\|path>` | `forced` with guide, else `generate` | `forced`, `generate`, `none`, or path to external audio file |
 | `--spark <on\|off>` | `on`, `min_rows = 12288` | Toggle Spark-H3 block-sparse attention; tune with `--spark-topk`, `--spark-warmup`, `--spark-min-rows` |
@@ -317,6 +320,7 @@ All `TELA_*` variables take precedence over legacy `H3_*` aliases. Explicit CLI 
 | `TELA_OVERWRITE` | — | `0` | Set `1` to overwrite explicit `-o <file>` targets instead of auto-bumping (`file_00001.ext`). |
 | `TELA_VRAM_BUDGET` | `H3_VRAM_BUDGET` | `auto` | VRAM ceiling for DiT, text encoder, and VAEs such as `6gb`, `8gb`, `12gb`, `16gb`, `7230mb`. Overridden by `--vram-budget`. |
 | `TELA_PRELOAD_CODECS` | `H3_PRELOAD_CODECS` | `off` | Set `1`, `true`, or `on` to keep Qwen3-VL and VAEs resident in host RAM when host RAM exceeds 40 GB and VRAM budget exceeds 12 GB. Overridden by `--preload-codecs`. |
+| `TELA_CUDA_GRAPH` | `H3_CUDA_GRAPH` | `off` | Default CUDA Graph mode (`off`, `on`, `auto`) for static-shape DiT blocks. Overridden by `--cuda-graph`. |
 | `TELA_ENCODE_OVERLAP` | `H3_ENCODE_OVERLAP` | `on` | Set `0`, `false`, or `off` to disable concurrent Qwen3-VL and VAE encode overlap on 18+ GB GPUs. |
 | `TELA_PREVIEW_PROTO` | — | `auto` | Force terminal preview protocol: `auto`, `kitty`, or `ansi`. |
 | `NO_COLOR` | — | unset | Any non-empty value disables ANSI color and Kitty Graphics, falling back to 7-bit monochrome ASCII. |

@@ -10,6 +10,7 @@
 #include "engine/request.h"
 #include "engine/stages.h"
 #include "kernels/linear/calibrate_int4.h"
+#include "models/dit/hessian_capture.h"
 #include "models/dit/sampler.h"
 #include "models/vae/video/vae.h"
 
@@ -356,9 +357,9 @@ void load_weights(h3_engine& e) {
   e.model.vram_budget = e.options.vram_budget;
   const std::vector<lora::File> fold_loras = loras_with(eff, lora::Apply::fold);
   model::W4A4LoadOptions w4a4_opts{
-      .w4a4_weights = e.options.w4a4_weights, .act_scales = e.options.act_scales, .fold_loras = fold_loras,
-      .adapter_overlay = dwd_has_dit ? e.options.dwd_adapter : fs::path{}, .vram_budget = e.options.vram_budget,
-      .nvfp4_hadamard = e.options.is_nvfp4_hadamard, .on_calibrate = {},
+      .w4a4_weights = e.options.w4a4_weights, .act_scales = e.options.act_scales, .hessians_dir = e.options.hessians,
+      .fold_loras = fold_loras, .adapter_overlay = dwd_has_dit ? e.options.dwd_adapter : fs::path{},
+      .vram_budget = e.options.vram_budget, .nvfp4_hadamard = e.options.is_nvfp4_hadamard, .on_calibrate = {},
   };
   if (dwd_has_dit) log("dwd_adapter", std::format("folding DiT adapter overlay + LoRA from {}", e.options.dwd_adapter.filename().string()));
   if (e.progress_fn) {
@@ -726,6 +727,18 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
     e.model.progress = &dit_progress;
   };
   ScopeGuard detach_progress{[&] { e.model.progress = nullptr; }};
+  std::unique_ptr<model::hessian::Capture> hessian_cap;
+  if (!e.options.capture_hessians.empty()) {
+    model::hessian::CaptureConfig hcfg{
+        .out_dir = e.options.capture_hessians,
+        .layers = model::hessian::default_dit_layers(model::block_count),
+    };
+    hessian_cap = std::make_unique<model::hessian::Capture>(hcfg);
+    e.model.hessian_capture = hessian_cap.get();
+    log("hessian", std::format("capturing 200 DiT layers -> {} (vram={:.0f} MiB)",
+                               e.options.capture_hessians.string(), double(hessian_cap->vram_bytes()) / (1024.0 * 1024.0)));
+  }
+  ScopeGuard detach_hessian{[&] { e.model.hessian_capture = nullptr; }};
 
   if (!s.wplan.is_windowed()) {
     const std::size_t stage_bytes =
@@ -751,6 +764,11 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
     e.result = model::render_windowed(e.model, s.wpacked.base_request, s.ctx_windows, win_attn, e.stream);
   }
   out.sample_ms = since_ms(mark);
+  if (hessian_cap) {
+    CUDA_CHECK(cudaStreamSynchronize(e.stream));
+    hessian_cap->finalize();
+    log("hessian", std::format("finalized Hessians in {}", e.options.capture_hessians.string()));
+  }
   s.dit_peak_bytes = e.model.heap.mapped() + e.model.branch_heap.mapped() + e.model.arena.capacity();
 }
 
@@ -815,7 +833,8 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
   return !is_ready || next.checkpoint != cur.checkpoint || next.device != cur.device ||
          next.w4a4_weights != cur.w4a4_weights || next.dwd_adapter != cur.dwd_adapter ||
          next.vram_budget != cur.vram_budget || next.act_scales != cur.act_scales ||
-         next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard || next_precision.weights != cur_precision.weights ||
+         next.hessians != cur.hessians || next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard ||
+         next_precision.weights != cur_precision.weights ||
          !same(loras_with(next_eff, lora::Apply::fold), loras_with(cur_eff, lora::Apply::fold));
 }
 
@@ -965,7 +984,8 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   }
   const lora::Stack stack = lora::open(eff_loras, model::linears());
   model::W4A4LoadOptions w4a4_opts{
-      .w4a4_weights = opts.w4a4_weights, .act_scales = opts.act_scales, .fold_loras = loras_with(eff_loras, lora::Apply::fold),
+      .w4a4_weights = opts.w4a4_weights, .act_scales = opts.act_scales, .hessians_dir = opts.hessians,
+      .fold_loras = loras_with(eff_loras, lora::Apply::fold),
       .adapter_overlay = dwd_has_dit ? opts.dwd_adapter : fs::path{}, .vram_budget = opts.vram_budget,
       .nvfp4_hadamard = opts.is_nvfp4_hadamard,
       .on_calibrate = make_calibrate_cb(fn, ctx, prop.major * 10 + prop.minor, parse::clean_gpu_name(prop.name),

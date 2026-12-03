@@ -1,4 +1,5 @@
 #include "models/dit/model.h"
+#include "models/dit/hessian_capture.h"
 #include "core/math.h"
 #include "core/perf.h"
 
@@ -47,10 +48,11 @@ void run_mlp_block(const Model& model, linear::Format format, const linear::Weig
                   std::span<const lora::Factors> fc1_branch, std::span<const lora::Factors> fc2_branch,
                   const linear::Norm& norm, __nv_bfloat16* h, int rows, __nv_bfloat16* y,
                   const linear::Gate* out_gate, const lora::RefBlock* ref_blk, int ref_begin, int ref_end,
-                  cudaStream_t stream) {
+                  int block_idx, const layout::Layout* layout, cudaStream_t stream) {
   const Buffers& b = model.buffers;
   const linear::Path path = model.profile.precision.linear;
   const bool fused_quant = linear::is_quantized(format);
+  const bool capture_h = model.hessian_capture != nullptr && layout != nullptr && block_idx >= 0;
   const bool swiglu_ok = can_swiglu(format, fc1, fc2) && !lora::active(fc1_branch);
   const bool has_ref_fc1 = ref_blk && bool(ref_blk->fc1);
   const bool has_ref_fc2 = ref_blk && bool(ref_blk->fc2);
@@ -59,12 +61,13 @@ void run_mlp_block(const Model& model, linear::Format format, const linear::Weig
   for (int begin = 0; begin < rows; begin += chunk) {
     const int n = std::min(chunk, rows - begin);
     linear::Coded fc1_in;
-    const bool use_fused_qnorm = fused_quant && !lora::active(fc1_branch);
-    perf::state().quant_norm.hit(use_fused_qnorm, !fused_quant ? "bf16" : "branch_lora", !fused_quant);
+    const bool use_fused_qnorm = fused_quant && !lora::active(fc1_branch) && !capture_h;
+    perf::state().quant_norm.hit(use_fused_qnorm, !fused_quant ? "bf16" : (capture_h ? "hessian_capture" : "branch_lora"), !fused_quant);
     if (use_fused_qnorm) {
       fc1_in = linear::quantize_norm(format, path, norm, h, begin, n, fc1.cols, b.codes_fc1, stream, &fc1, b.h2);
     } else {
       lora::norm_slice(norm, h, begin, n, fc1.cols, b.h2, stream);
+      if (capture_h) model.hessian_capture->record(block_idx * 4 + 2, b.h2, n, begin, *layout, stream);
       fc1_in = linear::quantize(format, path, linear::Input::plain, b.h2, n, fc1.cols, b.codes_fc1, stream, &fc1);
     }
 
@@ -75,13 +78,14 @@ void run_mlp_block(const Model& model, linear::Format format, const linear::Weig
     const __nv_bfloat16* fc2_in_ptr = b.fc1;
 
     if (swiglu_ok && !chunk_ref_fc1) {
-      if (!lora::active(fc2_branch) && !chunk_ref_fc2) {
+      if (!lora::active(fc2_branch) && !chunk_ref_fc2 && !capture_h) {
         bool fused_sq = false;
         coded = run_fc1_swiglu(format, path, fc1_in, fc1, fc2, b, n, stream, &fused_sq);
         perf::state().swiglu_quant.hit(fused_sq, format != linear::Format::int4 ? "mode" : "group_rank", format == linear::Format::int4);
       } else {
-        perf::state().swiglu_quant.hit(false, !fc2_branch.empty() ? "branch_lora" : "ref_lora", false);
+        perf::state().swiglu_quant.hit(false, capture_h ? "hessian_capture" : (!fc2_branch.empty() ? "branch_lora" : "ref_lora"), false);
         linear::multiply_swiglu(format, path, fc1_in, fc1, b.fc1, stream);
+        if (capture_h) model.hessian_capture->record(block_idx * 4 + 3, b.fc1, n, begin, *layout, stream);
         coded = linear::quantize(format, path, linear::Input::plain, b.fc1, n, fc2.cols, b.codes_fc2, stream, &fc2);
         fc2_in_kind = linear::Input::plain;
       }
@@ -95,11 +99,12 @@ void run_mlp_block(const Model& model, linear::Format format, const linear::Weig
         lora::branch(fc1_branch, linear::Input::plain, b.h2, n, fc1.cols, b.fc1, b.branch_scratch, stream);
       if (chunk_ref_fc1)
         model.ref_lora->add_fc1(*ref_blk, norm, h, begin, n, ref_begin, ref_end, b.fc1, b.ref_branch_scratch, stream);
-      if (format == linear::Format::int4 ||
+      if (capture_h || format == linear::Format::int4 ||
           (format == linear::Format::nvfp4 && (lora::active(fc2_branch) || chunk_ref_fc2))) {
         auto* sw = reinterpret_cast<__nv_bfloat16*>(
             static_cast<std::byte*>(b.codes_fc2) + linear::coded_bytes(format, linear::Input::plain, n, fc2.cols, path));
         lora::swiglu_strip(b.fc1, 0, n, fc2.cols, sw, stream);
+        if (capture_h) model.hessian_capture->record(block_idx * 4 + 3, sw, n, begin, *layout, stream);
         coded = linear::quantize(format, path, linear::Input::plain, sw, n, fc2.cols, b.codes_fc2, stream, &fc2);
         fc2_in_kind = linear::Input::plain;
         fc2_in_ptr = sw;
@@ -153,11 +158,13 @@ void run_qkv_chunked_attn(Model& model, const BlockCtx& ctx, const linear::Norm&
     for (int r0 = 0; r0 < ctx.n; r0 += b.qkv_chunk) {
       const int len = std::min(b.qkv_chunk, ctx.n - r0);
       linear::Coded coded;
-      perf::state().quant_norm.hit(block.branch[0].empty(), "branch_lora", false);
-      if (!lora::active(block.branch[0])) {
+      const bool use_qnorm = !lora::active(block.branch[0]) && model.hessian_capture == nullptr;
+      perf::state().quant_norm.hit(use_qnorm, model.hessian_capture ? "hessian_capture" : "branch_lora", false);
+      if (use_qnorm) {
         coded = linear::quantize_norm(precision.weights, precision.linear, norm1, ctx.h, r0, len, hidden, b.codes_qkv, stream, &block.qkv, b.h1);
       } else {
         lora::norm_slice(norm1, ctx.h, r0, len, hidden, b.h1, stream);
+        if (model.hessian_capture) model.hessian_capture->record(at.block * 4 + 0, b.h1, len, r0, *at.layout, stream);
         coded = linear::quantize(precision.weights, precision.linear, linear::Input::plain, b.h1, len, hidden, b.codes_qkv, stream, &block.qkv);
       }
       linear::multiply(precision.weights, precision.linear, coded, block.qkv, b.qkv, stream);
@@ -236,13 +243,14 @@ void run_full_attn(Model& model, const BlockCtx& ctx, const linear::Norm& norm1,
   perf::state().qkv_chunk.hit(false, b.qkv_chunk <= 0 ? "rows<=32k" : "bf16", false);
   {
     perf::Range nvtx_lin("linear");
-    const bool use_fused_qnorm = fused_quant && !lora::active(block.branch[0]);
-    perf::state().quant_norm.hit(use_fused_qnorm, !fused_quant ? "bf16" : "branch_lora", !fused_quant);
+    const bool use_fused_qnorm = fused_quant && !lora::active(block.branch[0]) && model.hessian_capture == nullptr;
+    perf::state().quant_norm.hit(use_fused_qnorm, !fused_quant ? "bf16" : (model.hessian_capture ? "hessian_capture" : "branch_lora"), !fused_quant);
     if (use_fused_qnorm) {
       const linear::Coded coded = linear::quantize_norm(precision.weights, precision.linear, norm1, ctx.h, 0, ctx.n, hidden, b.codes_qkv, stream, &block.qkv, b.h1);
       linear::multiply(precision.weights, precision.linear, coded, block.qkv, b.qkv, stream);
     } else {
       lora::norm_slice(norm1, ctx.h, 0, ctx.n, hidden, b.h1, stream);
+      if (model.hessian_capture) model.hessian_capture->record(ctx.at.block * 4 + 0, b.h1, ctx.n, 0, *ctx.at.layout, stream);
       run_linear(model, precision.weights, block.qkv, block.branch[0], b.h1, ctx.n, b.codes_qkv, b.qkv, stream);
     }
     if (ctx.ref_active) model.ref_lora->add_qkv(ctx.ref_blk, norm1, ctx.h, ctx.ref_begin, ctx.ref_end, b.qkv, b.ref_branch_scratch, stream);
@@ -272,6 +280,7 @@ void run_ffn_phase(Model& model, const BlockCtx& ctx, const float* table, int st
   const char* gate_off = !fused_quant ? "bf16" : "small_l2";
   perf::state().attn_gate.hit(fuse_gate, gate_off, false);
   perf::Range nvtx_lin("linear");
+  if (model.hessian_capture) model.hessian_capture->record(ctx.at.block * 4 + 1, b.attn, ctx.n, 0, *ctx.at.layout, stream);
   if (fuse_gate) {
     const linear::Coded out_coded =
         linear::quantize(precision.weights, precision.linear, linear::Input::plain, b.attn, ctx.n, block.out.cols, b.codes_out, stream, &block.out);
@@ -291,7 +300,8 @@ void run_ffn_phase(Model& model, const BlockCtx& ctx, const float* table, int st
   const bool ref_mlp = ctx.ref_active && ctx.ref_blk.has_mlp();
   perf::state().mlp_gate.hit(fuse_gate, gate_off, false);
   run_mlp_block(model, precision.weights, block.fc1, block.fc2, block.branch[2], block.branch[3], norm2, ctx.h, ctx.n, b.y,
-                fuse_gate ? &mlp_gate : nullptr, ref_mlp ? &ctx.ref_blk : nullptr, ctx.ref_begin, ctx.ref_end, stream);
+                fuse_gate ? &mlp_gate : nullptr, ref_mlp ? &ctx.ref_blk : nullptr, ctx.ref_begin, ctx.ref_end,
+                ctx.at.block, ctx.at.layout, stream);
   if (!fuse_gate) norm::gate(ctx.h, b.y, table + 5 * hidden, stride, ranges, count, hidden, stream);
 }
 

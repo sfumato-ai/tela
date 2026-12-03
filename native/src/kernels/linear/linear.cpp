@@ -1,6 +1,8 @@
 #include "kernels/linear/linear.h"
 
 #include "core/math.h"
+#include "kernels/linear/nvfp4_format.h"
+#include "kernels/linear/nvfp4_internal.h"
 
 #include <stdexcept>
 
@@ -46,7 +48,7 @@ std::size_t coded_bytes(Format format, Input input, int rows, int cols, Path pat
     case Kind::int8: return int8::coded_bytes(input, rows, cols);
     case Kind::int4: return int4::coded_bytes(input, rows, cols);
     case Kind::w4a8: return w4a8::coded_bytes(input, rows, cols);
-    case Kind::nvfp4: return nvfp4::coded_bytes(input, rows, cols, path);
+    case Kind::nvfp4: return nvfp4::coded_bytes(input, rows, cols, path, nvfp4::k_default_rank);
   }
   unreachable();
 }
@@ -63,8 +65,8 @@ Coded quantize(Format format, Path path, Input input, const __nv_bfloat16* x, in
       if (!w) throw std::invalid_argument("w4a8 quantize requires Weight (for smooth_scale and lora_down)");
       return w4a8::quantize(input, x, rows, cols, *w, memory, stream);
     case Kind::nvfp4:
-      return nvfp4::quantize(input, x, rows, cols, memory, stream, w ? w->hadamard : 0, w ? w->smooth_scale : nullptr,
-                             path);
+      return w ? nvfp4::quantize(input, x, rows, cols, *w, memory, stream, path)
+               : nvfp4::quantize(input, x, rows, cols, memory, stream, 0, nullptr, path);
   }
   unreachable();
 }
@@ -82,8 +84,9 @@ Coded quantize_norm(Format format, Path path, const Norm& norm, __nv_bfloat16* x
       if (!w || !smooth_out) throw std::invalid_argument("w4a8 quantize_norm requires Weight and smooth_out scratch buffer");
       return w4a8::quantize_norm(norm, x, begin, rows, cols, *w, memory, smooth_out, stream);
     case Kind::nvfp4:
-      return nvfp4::quantize_norm(norm, x, begin, rows, cols, memory, stream, w ? w->hadamard : 0,
-                                  w ? w->smooth_scale : nullptr, path);
+      return w ? nvfp4::quantize_norm(norm, x, begin, rows, cols, *w, memory, w->rank > 0 ? smooth_out : nullptr,
+                                      stream, path)
+               : nvfp4::quantize_norm(norm, x, begin, rows, cols, memory, stream, 0, nullptr, path);
   }
   unreachable();
 }

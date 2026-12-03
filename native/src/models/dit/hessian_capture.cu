@@ -261,6 +261,33 @@ Capture::Capture(const CaptureConfig& cfg) : cfg_(cfg) {
 
   std::filesystem::create_directories(cfg_.out_dir / "video");
   std::filesystem::create_directories(cfg_.out_dir / "audio");
+
+  for (int m = 0; m < 2; ++m) {
+    const Modality mod = m == 0 ? Modality::video : Modality::audio;
+    const std::filesystem::path mdir = cfg_.out_dir / modality_dir_name(mod);
+    const std::filesystem::path mpath = mdir / "manifest.json";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(mpath, ec) || ec) continue;
+    std::ifstream mf(mpath);
+    if (!mf) continue;
+    const nlohmann::json j = nlohmann::json::parse(mf);
+    prior_clips_[m] = j.value("clips", 0);
+    if (!j.contains("layers")) continue;
+    for (const auto& item : j.at("layers")) {
+      const std::string name = item.value("name", std::string{});
+      const int dim = item.value("dim", 0);
+      const std::uint64_t off = item.value("offset", std::uint64_t(0));
+      const std::uint64_t toks = item.value("tokens", std::uint64_t(0));
+      for (std::size_t i = 0; i < cfg_.layers.size(); ++i) {
+        if (cfg_.layers[i].name == name && cfg_.layers[i].dim == dim && states_[i].block_offset_bytes == off &&
+            toks > 0 && std::filesystem::exists(block_bin_path(mod, cfg_.layers[i].block), ec)) {
+          states_[i].mod[m].prior_tokens = toks;
+          states_[i].mod[m].tokens = toks;
+          break;
+        }
+      }
+    }
+  }
 }
 
 std::filesystem::path Capture::block_bin_path(Modality mod, int block) const {
@@ -357,11 +384,24 @@ void Capture::flush_gram_to_disk(int layer_idx, Modality mod, cudaStream_t strea
 
     const std::streamoff byte_pos = static_cast<std::streamoff>(layer_off + base_elem * sizeof(float));
     const std::streamsize byte_cnt = static_cast<std::streamsize>(chunk_elems * sizeof(float));
-    if (st.mod[int(mod)].file_initialized) {
+    auto& acc = st.mod[int(mod)];
+    if (acc.file_initialized) {
       f.seekg(byte_pos, std::ios::beg);
       if (!f.read(reinterpret_cast<char*>(h_disk_buf_.data()), byte_cnt))
         throw std::runtime_error("hessian::Capture: read failed on " + fpath.string());
       for (std::size_t i = 0; i < chunk_elems; ++i) h_stage_[i] += h_disk_buf_[i];
+    } else if (acc.prior_tokens > 0) {
+      f.seekg(byte_pos, std::ios::beg);
+      if (!f.read(reinterpret_cast<char*>(h_disk_buf_.data()), byte_cnt))
+        throw std::runtime_error("hessian::Capture: prior read failed on " + fpath.string());
+      const double pt = static_cast<double>(acc.prior_tokens);
+      for (std::size_t i = 0; i < chunk_elems; ++i)
+        h_stage_[i] = static_cast<float>(double(h_stage_[i]) + double(h_disk_buf_[i]) * pt);
+      std::size_t local_off = 0;
+      for (int row = r; row < r_end; ++row) {
+        acc.sum_sq[row] += std::max(double(h_disk_buf_[local_off]), 0.0) * pt;
+        local_off += std::size_t(dim - row);
+      }
     }
     f.seekp(byte_pos, std::ios::beg);
     if (!f.write(reinterpret_cast<const char*>(h_stage_.data()), byte_cnt))
@@ -484,7 +524,7 @@ void Capture::finalize_modality(Modality mod) {
   if (!any_tokens) return;
 
   nlohmann::json manifest;
-  manifest["clips"] = cfg_.clips;
+  manifest["clips"] = prior_clips_[m] + cfg_.clips;
   manifest["blocks"] = max_block + 1;
   manifest["layers"] = nlohmann::json::array();
 
@@ -526,11 +566,16 @@ void Capture::finalize_modality(Modality mod) {
       f.seekg(byte_pos, std::ios::beg);
       if (!f.read(reinterpret_cast<char*>(h_stage_.data()), byte_cnt))
         throw std::runtime_error("hessian::Capture::finalize: read failed");
-      for (std::size_t j = 0; j < chunk_elems; ++j) h_stage_[j] = static_cast<float>(double(h_stage_[j]) * inv_n);
+      const bool needs_scale = acc.file_initialized;
+      if (needs_scale) {
+        for (std::size_t j = 0; j < chunk_elems; ++j) h_stage_[j] = static_cast<float>(double(h_stage_[j]) * inv_n);
+      }
 
       std::size_t local_off = 0;
       for (int row = r; row < r_end; ++row) {
-        const double h_rms = std::sqrt(std::max(double(h_stage_[local_off]), 0.0));
+        const double h_diag = std::max(double(h_stage_[local_off]), 0.0);
+        if (!needs_scale) acc.sum_sq[row] = h_diag * static_cast<double>(acc.tokens);
+        const double h_rms = std::sqrt(h_diag);
         const double ref_rms = std::sqrt(std::max(acc.sum_sq[row] * inv_n, 0.0));
         if (ref_rms > 1e-7) max_rel_err = std::max(max_rel_err, std::fabs(h_rms - ref_rms) / ref_rms);
         local_off += std::size_t(dim - row);
@@ -539,9 +584,11 @@ void Capture::finalize_modality(Modality mod) {
       if (cfg_.save_safetensors) {
         std::memcpy(full_tri.data() + base_elem, h_stage_.data(), chunk_elems * sizeof(float));
       }
-      f.seekp(byte_pos, std::ios::beg);
-      if (!f.write(reinterpret_cast<const char*>(h_stage_.data()), byte_cnt))
-        throw std::runtime_error("hessian::Capture::finalize: write failed");
+      if (needs_scale) {
+        f.seekp(byte_pos, std::ios::beg);
+        if (!f.write(reinterpret_cast<const char*>(h_stage_.data()), byte_cnt))
+          throw std::runtime_error("hessian::Capture::finalize: write failed");
+      }
       r = r_end;
     }
 

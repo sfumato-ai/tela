@@ -220,14 +220,15 @@ __global__ void __launch_bounds__(k_fast_threads, kBlocksPerThread == 1 ? 2 : 1)
   }
 }
 
-template <bool kHadamard16, bool kWriteSwiglu>
-__global__ void __launch_bounds__(k_fast_threads, 1)
-    quantize_activations_slow_kernel(Input input, const __nv_bfloat16* __restrict__ x,
+template <bool kHadamard16, bool kIsSwiglu, bool kWriteSwiglu>
+__global__ void __launch_bounds__(k_quant_threads, 1)
+    quantize_activations_slow_kernel(const __nv_bfloat16* __restrict__ x,
                                      const __nv_bfloat16* __restrict__ smooth_scale,
                                      __nv_bfloat16* __restrict__ swiglu_out, std::uint8_t* __restrict__ codes,
                                      std::uint32_t* __restrict__ packed_sfs, float* __restrict__ row_scale_2, int rows,
                                      int cols, int s_stride) {
-  __shared__ float smem[k_fast_warps];
+  constexpr Input kInput = kIsSwiglu ? Input::swiglu : Input::plain;
+  __shared__ float smem[k_quant_warps];
   const int row = blockIdx.x, tid = threadIdx.x;
   const int blocks_per_row = cols / k_block_elems;
   const int k64_blocks = scale_k64_count(cols) * 4;
@@ -235,19 +236,19 @@ __global__ void __launch_bounds__(k_fast_threads, 1)
   std::uint8_t* row_codes = codes + std::size_t(row) * (cols >> 1);
 
   float row_max = 0.0f;
-  for (int b = tid; b < blocks_per_row; b += k_fast_threads) {
+  for (int b = tid; b < blocks_per_row; b += k_quant_threads) {
     float v[16];
-    load_block16<kHadamard16, kWriteSwiglu>(input, x, smooth_scale, swiglu_out, row, b * 16, cols, v);
+    load_block16<kHadamard16, kWriteSwiglu>(kInput, x, smooth_scale, swiglu_out, row, b * 16, cols, v);
     row_max = block16_amax(v, row_max);
   }
-  const float s2 = global_scale_from_amax(block_reduce<k_fast_threads>(row_max, smem, MaxOp{}));
+  const float s2 = global_scale_from_amax(block_reduce<k_quant_threads>(row_max, smem, MaxOp{}));
   if (tid == 0) row_scale_2[row] = s2;
 
-  for (int b = tid; b < b_loop; b += k_fast_threads) {
+  for (int b = tid; b < b_loop; b += k_quant_threads) {
     std::uint8_t sf = 0u;
     if (b < blocks_per_row) {
       float v[16];
-      load_block16<kHadamard16, false>(input, x, smooth_scale, nullptr, row, b * 16, cols, v);
+      load_block16<kHadamard16, false>(kInput, x, smooth_scale, nullptr, row, b * 16, cols, v);
       sf = quantize_block16<true>(v, s2, row_codes + b * 8);
     }
     store_packed_sf4(sf, b, k64_blocks, row, rows, s_stride, packed_sfs);
@@ -1383,12 +1384,11 @@ void launch_quantize_activations_nvfp4(Input input, const __nv_bfloat16* x, cons
     if (blocks_per_row <= k_fast_threads) {
       quantize_activations_fast_kernel<H16, 1, WS><<<rows, k_fast_threads, 0, stream>>>(
           input, x, smooth_scale, swiglu_out, codes, packed_sfs, row_s2, rows, cols, s_stride);
-    } else if (blocks_per_row <= 2 * k_fast_threads) {
-      quantize_activations_fast_kernel<H16, 2, WS><<<rows, k_fast_threads, 0, stream>>>(
-          input, x, smooth_scale, swiglu_out, codes, packed_sfs, row_s2, rows, cols, s_stride);
     } else {
-      quantize_activations_slow_kernel<H16, WS><<<rows, k_fast_threads, 0, stream>>>(
-          input, x, smooth_scale, swiglu_out, codes, packed_sfs, row_s2, rows, cols, s_stride);
+      dispatch_bool(input == Input::swiglu, [&]<bool Swiglu>() {
+        quantize_activations_slow_kernel<H16, Swiglu, WS><<<rows, k_quant_threads, 0, stream>>>(
+            x, smooth_scale, swiglu_out, codes, packed_sfs, row_s2, rows, cols, s_stride);
+      });
     }
   });
 }

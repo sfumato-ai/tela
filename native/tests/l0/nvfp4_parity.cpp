@@ -178,6 +178,12 @@ std::array<std::uint8_t, 32> hash_block0_qkv_device(const model::Model& m, cudaS
   h.update(bs.data(), bs.size());
   h.update(s2.data(), s2.size());
   h.update(sm.data(), sm.size());
+  if (w.rank > 0) {
+    const auto lu = read_device(w.lora_up, std::size_t(w.rows) * w.rank * sizeof(__nv_bfloat16), stream);
+    const auto ld = read_device(w.lora_down, std::size_t(w.rank) * w.cols * sizeof(__nv_bfloat16), stream);
+    h.update(lu.data(), lu.size());
+    h.update(ld.data(), ld.size());
+  }
   return h.digest();
 }
 
@@ -233,15 +239,17 @@ int main() {
     require(model::is_self_contained_nvfp4(offline_st), "offline export must be self-contained NVFP4");
 
     std::vector<std::string> tensor_names;
-    tensor_names.reserve(block_linear_count * 4);
+    tensor_names.reserve(block_linear_count * 6);
     for (std::size_t i = 0; i < block_linear_count; ++i) {
       const std::string base = "model." + all_linears[i].key;
       tensor_names.push_back(base + ".weight");
       tensor_names.push_back(base + ".weight_scale");
       tensor_names.push_back(base + ".weight_scale_2");
       tensor_names.push_back(base + ".smooth_scale");
+      tensor_names.push_back(base + ".lora_up");
+      tensor_names.push_back(base + ".lora_down");
     }
-    require(tensor_names.size() == 800, "expected exactly 800 DiT block NVFP4 tensors");
+    require(tensor_names.size() == 1200, "expected exactly 1200 DiT block NVFP4 v2 tensors");
 
     std::vector<std::array<std::uint8_t, 32>> offline_hashes;
     offline_hashes.reserve(tensor_names.size());
@@ -268,10 +276,11 @@ int main() {
     const auto cache_mtime = fs::last_write_time(cache_file);
     {
       const Safetensors cache_st(cache_file);
-      require(cache_st.names().size() == 800,
-              "cached NVFP4 file must contain 800 tensors, got " + std::to_string(cache_st.names().size()));
+      require(cache_st.names().size() == 1200,
+              "cached NVFP4 v2 file must contain 1200 tensors, got " + std::to_string(cache_st.names().size()));
       require(cache_st.metadata().at("format") == "nvfp4", "cached format metadata mismatch");
       require(cache_st.metadata().at("hadamard") == "none", "cached hadamard metadata mismatch");
+      require(cache_st.metadata().at("svd_rank") == "32", "cached svd_rank metadata mismatch");
       require(!cache_st.metadata().at("cache_tag").empty(), "cached cache_tag metadata must be non-empty");
       for (std::size_t i = 0; i < tensor_names.size(); ++i) {
         const TensorView& v = cache_st.at(tensor_names[i]);
@@ -301,6 +310,6 @@ int main() {
               "dit=nvfp4a8 device weights must match dit=nvfp4 bit-exact");
     }
 
-    std::printf("nvfp4_parity: 800/800 tensors SHA-256 identical (offline == miss == hit == nvfp4a8)\n");
+    std::printf("nvfp4_parity: 1200/1200 tensors SHA-256 identical (offline == miss == hit == nvfp4a8)\n");
   });
 }

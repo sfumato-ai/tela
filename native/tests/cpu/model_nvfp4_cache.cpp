@@ -199,10 +199,10 @@ void test_act_scales_resolution(const fs::path& dir) {
   {
     EnvGuard g1("TELA_MODELS", empty_models.string());
     EnvGuard g2("H3_MODELS", empty_models.string());
-    fallback = false;
-    const fs::path got_fb = model::detail::resolve_nvfp4_act_scales({}, ckpt_no_img, true, &fallback);
-    require(got_fb.filename() == "h3-act-scales.safetensors" && fallback,
-            "H3-Image missing image scales must fall back to h3-act-scales.safetensors with warning flag");
+    fallback = true;
+    const fs::path got_img_bundled = model::detail::resolve_nvfp4_act_scales({}, ckpt_no_img, true, &fallback);
+    require(got_img_bundled.filename() == "h3-image-act-scales.safetensors" && !fallback,
+            "H3-Image missing adjacent scales must auto-resolve bundled h3-image-act-scales.safetensors");
 
     fallback = true;
     const fs::path got_vid = model::detail::resolve_nvfp4_act_scales({}, ckpt_with_img, false, &fallback);

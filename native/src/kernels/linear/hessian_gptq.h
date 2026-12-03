@@ -124,6 +124,7 @@ class Engine {
   void ozaki_syrk_sub_lower_f64(const double* a21_t, int m, int bs, double* a22_base, int ld_a, cudaStream_t stream);
   void ozaki_gemm_f64(const double* a, int lda, const double* b, int ldb, double* c, int ldc, int m, int n, int k,
                       double alpha, double beta, bool a_upper_tri, bool b_upper_tri, cudaStream_t stream);
+  bool factor_ul_inv_f32(const float* h_damped_f32, float* u_out_f32, float* uinv_out_f32, int k, cudaStream_t stream);
   void orthonormalize_f32(const float* m_in, int rows, int q, float* q_out, cudaStream_t stream);
   void run_hsvd_rp(const float* target_rp, const float* u_r_f32, const float* hinv_f32, int n, int k, int rank,
                    int group_size, const int* group_inv_perm_dev, bool use_hadamard, float act_noise_beta,
@@ -147,6 +148,7 @@ class Engine {
   __half* d_slices_a_ = nullptr;
   __half* d_slices_b_ = nullptr;
   float* d_tile_f32_ = nullptr;
+  double* d_tile_f64_ = nullptr;
   int* d_failed_ = nullptr;
   double* d_scalar_f64_ = nullptr;
 
