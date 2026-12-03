@@ -27,24 +27,40 @@ Pinned::Pinned(std::size_t bytes, bool allow_pageable) {
   if (bytes == 0) throw std::invalid_argument("Pinned: size must be nonzero");
   size_ = (bytes + huge_page - 1) / huge_page * huge_page;
   data_ = static_cast<std::byte*>(os::alloc_hugepage(size_));
-  if (!allow_pageable || within_pin_limit(size_)) {
-    const cudaError_t error = cudaHostRegister(data_, size_, cudaHostRegisterPortable);
-    if (error == cudaSuccess) {
-      is_pinned_ = true;
-      return;
-    }
-    if (!allow_pageable) {
-      os::free_hugepage(data_, size_);
-      data_ = nullptr;
-      throw std::runtime_error(std::string("Pinned: cudaHostRegister of ") + std::to_string(size_) + " bytes: " + cudaGetErrorString(error));
-    }
-    (void)cudaGetLastError();
+  if (allow_pageable) return;  // the owner pins the ranges it actually streams, through pin_range
+  const cudaError_t error = cudaHostRegister(data_, size_, cudaHostRegisterPortable);
+  if (error == cudaSuccess) {
+    ranges_.push_back({0, size_});
+    return;
   }
+  os::free_hugepage(data_, size_);
+  data_ = nullptr;
+  throw std::runtime_error(std::string("Pinned: cudaHostRegister of ") + std::to_string(size_) + " bytes: " + cudaGetErrorString(error));
+}
+
+bool Pinned::pin_range(std::size_t offset, std::size_t bytes) {
+  if (!data_ || bytes == 0 || offset >= size_) return false;
+  bytes = (bytes + huge_page - 1) / huge_page * huge_page;
+  bytes = std::min(bytes, size_ - offset);
+  if (bytes == 0 || !within_pin_limit(bytes)) return false;
+  const cudaError_t error = cudaHostRegister(data_ + offset, bytes, cudaHostRegisterPortable);
+  if (error != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  ranges_.push_back({offset, bytes});
+  return true;
+}
+
+bool Pinned::repin_range(std::size_t offset, std::size_t bytes) {
+  for (const Range& range : ranges_) cudaHostUnregister(data_ + range.offset);
+  ranges_.clear();
+  return pin_range(offset, bytes);
 }
 
 Pinned::~Pinned() {
   if (data_) {
-    if (is_pinned_) cudaHostUnregister(data_);
+    for (const Range& range : ranges_) cudaHostUnregister(data_ + range.offset);
     os::free_hugepage(data_, size_);
   }
 }

@@ -129,12 +129,14 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
   on_plan_fn(resident);
   std::byte* stage_buf = nullptr;
   if (resident < block_count) {
-    model.heap.reserve_host(total_logical);
     stage_buf = static_cast<std::byte*>(scratch.alloc(max_block_raw, 256));
   }
   for (int i = 0; i < block_count; ++i) {
     model.heap.align_granularity();
     w.block_offset[i] = model.heap.used();
+    // Reserve after the resident prefix is laid out, not before: the host shadow only page-locks the
+    // streamed tail, and its base is the device mapping size reached here.
+    if (i == resident) model.heap.reserve_host(total_logical);
     if (i >= resident) {
       l.block_stage = stage_buf;
       l.block_base_offset = w.block_offset[i];

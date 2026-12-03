@@ -16,11 +16,13 @@
 
 #include <algorithm>
 #include <cstring>
+#include <format>
 #include <new>
 #include <stdexcept>
 #include <string>
 
 #include "core/check.h"
+#include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
 
@@ -148,11 +150,28 @@ void Heap::ensure_reserved() {
 
 void Heap::ensure_host(std::size_t bytes) {
   if (host_ && bytes <= host_->size()) return;
+  // The host shadow spans [0, used_) because offsets mirror the device VA, but only the tail is streamed
+  // from host: everything below tail_start_ belongs to resident blocks whose bytes stay on the device and
+  // whose snapshot a later park may fill. Page-locking the whole shadow forces the driver to fault in and
+  // wire every page, including the head that usually never holds a byte, so pin the streamed tail alone and
+  // leave the head pageable (its pages cost nothing until touched).
+  const std::size_t pin_from = tail_start_ != k_no_tail ? tail_start_ : mapped_;
+  const std::size_t pin_bytes = pin_from < bytes ? bytes - pin_from : 0;
   const std::size_t avail = os::host_mem_available_bytes();
-  if (avail > 0 && bytes > avail)
-    throw std::runtime_error("Heap: need " + std::to_string(bytes) + " host bytes, only " + std::to_string(avail) + " available");
+  const bool try_pin = pin_bytes > 0 && (avail == 0 || pin_bytes <= avail);
   auto next = std::make_unique<Pinned>(bytes, true);
-  if (!next->is_pinned()) perf::state().note("heap_host_pageable", "cudaHostRegister_fallback");
+  const bool pinned = try_pin && next->pin_range(pin_from, pin_bytes);
+  log("heap_host", std::format("shadow={:.2f}GiB pinned_from={:.2f}GiB pinned={:.2f}GiB ok={} avail={:.2f}GiB",
+                               double(bytes) / 1073741824.0, double(pin_from) / 1073741824.0,
+                               double(pin_bytes) / 1073741824.0, pinned, double(avail) / 1073741824.0));
+  if (pinned) {
+    host_pin_from_ = pin_from;
+    host_pin_bytes_ = pin_bytes;
+    perf::state().note("heap_host_pinned", "stream_tail");
+  } else {
+    host_pin_from_ = host_pin_bytes_ = 0;
+    perf::state().note("heap_host_pageable", "cudaHostRegister_fallback");
+  }
   if (host_) {
     if (host_valid_ && used_ > 0) {
       std::memcpy(next->data(), host_->data(), used_);
@@ -165,6 +184,22 @@ void Heap::ensure_host(std::size_t bytes) {
 
 void Heap::reserve_host(std::size_t bytes) {
   if (bytes > 0) ensure_host(bytes);
+}
+
+void Heap::shrink_host_pin(std::size_t from) {
+  if (!host_ || host_pin_bytes_ == 0) return;
+  const std::size_t end = host_pin_from_ + host_pin_bytes_;
+  if (from <= host_pin_from_ || from >= end) return;
+  if (host_->repin_range(from, host_->size() - from)) {
+    host_pin_from_ = from;
+    host_pin_bytes_ = host_->size() - from;
+    log("heap_host", std::format("repin_from={:.2f}GiB pinned={:.2f}GiB ok=true",
+                                 double(host_pin_from_) / 1073741824.0, double(host_pin_bytes_) / 1073741824.0));
+    perf::state().note("heap_host_pin_shrunk", "runtime_resident");
+  } else {
+    host_pin_from_ = host_pin_bytes_ = 0;
+    perf::state().note("heap_host_pageable", "cudaHostRegister_fallback");
+  }
 }
 
 void* Heap::alloc(std::size_t bytes, std::size_t align) {
@@ -227,6 +262,10 @@ void Heap::reset() {
   tail_start_ = k_no_tail;
   is_parked_ = false;
   host_valid_ = false;
+  // Drop the shadow so the next load re-derives its pin range from the new tail instead of reusing a
+  // stale one, and so a reload does not keep a second multi-GiB allocation alive.
+  host_.reset();
+  host_pin_from_ = host_pin_bytes_ = 0;
 }
 
 const std::byte* Heap::host_at(std::size_t offset) const {

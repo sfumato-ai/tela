@@ -686,6 +686,9 @@ void allocate_dit_heap(Model& model, const Request& request, const plan::Setting
       model.heap.set_resident(keep_bytes, stream);
       gpu::sync_setup(stream);
     }
+    // The load-time plan pinned every streamed block; once the runtime residency is known, drop the lock on
+    // the blocks that just came back to the device and keep only the ones the ring still reads from host.
+    model.heap.shrink_host_pin(keep_bytes);
     slots.place_into(model.arena, floor_bytes);
   };
   const bool fits_with_stage = heap_used == 0 || heap_used + std::max(dit_peak, stage_bytes) + safety_bytes <= budget_bytes;

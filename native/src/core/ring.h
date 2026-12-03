@@ -25,12 +25,25 @@ class Pinned {
   Pinned& operator=(const Pinned&) = delete;
   std::byte* data() const { return data_; }
   std::size_t size() const { return size_; }
-  bool is_pinned() const { return is_pinned_; }
+  bool is_pinned() const { return !ranges_.empty(); }
+
+  // Page-locks [offset, offset+bytes) on demand. A caller that only streams part of the allocation (a DiT
+  // host shadow keeps resident blocks on the device) pins just that part, so the untouched head stays
+  // pageable and never commits physical memory. Returns false, leaving the range pageable, when the driver
+  // refuses; the allocation stays valid either way.
+  bool pin_range(std::size_t offset, std::size_t bytes);
+
+  // Replaces every registered range with [offset, offset+bytes). Used when the runtime residency turns out
+  // higher than the load-time plan, so the blocks that get restored to the device do not stay page-locked.
+  bool repin_range(std::size_t offset, std::size_t bytes);
 
  private:
+  struct Range {
+    std::size_t offset = 0, bytes = 0;
+  };
   std::byte* data_ = nullptr;
   std::size_t size_ = 0;
-  bool is_pinned_ = false;
+  std::vector<Range> ranges_;
 };
 
 inline std::unique_ptr<Pinned> try_pin(std::size_t bytes) {

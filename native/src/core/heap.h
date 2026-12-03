@@ -22,6 +22,9 @@ class Heap {
   void* alloc(std::size_t bytes, std::size_t align = 256);
   void* alloc_unmapped(std::size_t bytes, std::size_t align = 256);
   void reserve_host(std::size_t bytes);
+  // Shrinks the page-locked tail so it starts at `from`: blocks below it are resident on the device after
+  // the runtime re-plan, so their host bytes only need to be pageable for the restore copy.
+  void shrink_host_pin(std::size_t from);
   void align_granularity();
   void reset();
   void set_resident(std::size_t keep_bytes, cudaStream_t stream);
@@ -47,6 +50,7 @@ class Heap {
   std::vector<unsigned long long> handles_;
   std::vector<std::size_t> sizes_;
   std::unique_ptr<Pinned> host_;
+  std::size_t host_pin_from_ = 0, host_pin_bytes_ = 0;
   bool is_parked_ = false;
   bool host_valid_ = false;
 };
