@@ -33,7 +33,7 @@ Most open-source video and image generation still lives inside Python node graph
 
 `tela` is fast and built for production:
 
-- **Pre-calibrated drop-in weights on HuggingFace:** universal 11.8 GB [`MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) using Full-Hessian [HSVDQuant](https://arxiv.org/abs/2610.11315) + Hadamard-[GPTQ](https://arxiv.org/abs/2210.17323) and Blackwell 12.8 GB [`MiniMax-H3-NVFP4`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4) v2 using [SmoothQuant](https://arxiv.org/abs/2211.10438) + [AWQ](https://arxiv.org/abs/2306.00978) + rank-32 [SVDQuant](https://arxiv.org/abs/2411.05007) + Full-Hessian Schur-Replay [GPTQ](https://arxiv.org/abs/2210.17323) + [Four Over Six](https://arxiv.org/abs/2512.02010). Both auto-select their runtime precision on load, with optional `dit=nvfp4a8` for 8-bit MXFP8 activations on the same NVFP4 checkpoint.
+- **Pre-calibrated drop-in weights on HuggingFace:** universal 11.8 GB [`MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) using Full-Hessian [HSVDQuant](https://arxiv.org/abs/2610.11315) + Hadamard-[GPTQ](https://arxiv.org/abs/2210.17323) and Blackwell 12.8 GB [`MiniMax-H3-NVFP4`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4) using [SmoothQuant](https://arxiv.org/abs/2211.10438) + [AWQ](https://arxiv.org/abs/2306.00978) + rank-32 [SVDQuant](https://arxiv.org/abs/2411.05007) + Full-Hessian Schur-Replay [GPTQ](https://arxiv.org/abs/2210.17323) + [Four Over Six](https://arxiv.org/abs/2512.02010). Both auto-select their runtime precision on load, with optional `dit=nvfp4a8` for 8-bit MXFP8 activations on the same NVFP4 checkpoint.
 - **Faster than ComfyUI 0.45 across every modality:** 2.4× to 3.2× faster cold boot and faster dense INT8 inference on RTX 4090, plus built-in [Spark](https://arxiv.org/abs/2611.24256) sparse attention, [TeaCache](https://arxiv.org/abs/2411.19108), and [TileShare](https://arxiv.org/abs/2610.32233).
 - **Zero-spill CUDA/PTX kernels:** native Blackwell `NVFP4` and `NVFP4A8` (`sm_120`/`sm_121`), `W4A8` Tensor Core GEMMs, [SageAttention](https://arxiv.org/abs/2410.02367) FP8/INT8, [FlashAttention-2](https://arxiv.org/abs/2307.08691), and [SpargeAttn](https://arxiv.org/abs/2502.18137) PV-Skip.
 - **6 GB to 96 GB VRAM scaling & long video:** hugepage streaming down to 6 GB GPUs, flat-VRAM [MultiDiffusion](https://arxiv.org/abs/2302.08113) windowing up to 60 s+, decoder-free [pi-H3](https://huggingface.co/Lakonik/pi-H3) DWD, and native 16.82 MP stills via [Ostris 2D Image VAE](https://huggingface.co/ostris/ostris_h3_image_vae).
@@ -45,15 +45,15 @@ Most open-source video and image generation still lives inside Python node graph
 
 The hero chart above compares `tela` against ComfyUI 0.45 in identical dense mode (`--spark off`) on an idle RTX 4090 at 400 W. Below are the apples-to-apples **Blackwell `NVFP4` (`sm_120`)** modality benchmarks and **RTX 4090 duration scaling** curves.
 
-### Blackwell `NVFP4 v2` & `NVFP4A8` (`sm_120` / `sm_121`) on Rented RTX PRO 6000
+### Blackwell `NVFP4` & `NVFP4A8` (`sm_120` / `sm_121`) on Rented RTX PRO 6000
 
 <p align="center">
   <img src="docs/assets/fig_blackwell_nvfp4.png" alt="Blackwell RTX PRO 6000 Speed and Peak VRAM Across Modalities: INT8 vs W4A8 vs NVFP4" width="100%">
 </p>
 
-All Blackwell numbers below were measured on a rented **NVIDIA RTX PRO 6000 Blackwell Workstation Edition (`sm_120`, 96 GB, CUDA 12.9)** using identical inputs, prompts, and seeds. Raw logs live in [`metrics_r18_nvfp4_v2.json`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/metrics/metrics_r18_nvfp4_v2.json), [`metrics_rtx_pro_6000.json`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/metrics/metrics_rtx_pro_6000.json), and [`quant_eval_summary.json`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/metrics/quant_eval_summary.json). **NVFP4 v2** adds Full-Hessian Schur-Replay GPTQ and a rank-32 BF16 SVDQuant branch, lifting mean Ref2VA fidelity by **`+5.59 dB`** (`19.08` to **`24.67 dB`**) over v1 while keeping `0` register spills.
+All Blackwell numbers below were measured on a rented **NVIDIA RTX PRO 6000 Blackwell Workstation Edition (`sm_120`, 96 GB, CUDA 12.9)** using identical inputs, prompts, and seeds. Raw logs live in [`metrics_r18_nvfp4_v2.json`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/metrics/metrics_r18_nvfp4_v2.json), [`metrics_rtx_pro_6000.json`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/metrics/metrics_rtx_pro_6000.json), and [`quant_eval_summary.json`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/metrics/quant_eval_summary.json). **NVFP4** adds Full-Hessian Schur-Replay GPTQ and a rank-32 BF16 SVDQuant branch, reaching **`24.67 dB`** mean Ref2VA fidelity (`0.815` SSIM) while keeping `0` register spills.
 
-| Workload · Rented RTX PRO 6000 (`sm_120`) | INT8 DiT | NVFP4 v2 DiT | Speedup | INT8 VRAM | NVFP4 v2 VRAM | PSNR ↑ | SSIM ↑ |
+| Workload · Rented RTX PRO 6000 (`sm_120`) | INT8 DiT | NVFP4 DiT | Speedup | INT8 VRAM | NVFP4 VRAM | PSNR ↑ | SSIM ↑ |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | **Ref2VA `crush` (`736×1312` · 73 f)** | `19.56 s` | **`17.82 s`** | `1.10×` | `24.0 GiB` | **`16.4 GiB`** (`−7.6 GiB`) | **`21.58 dB`** | **`0.853`** |
 | **Ref2VA `steps-5s` (`736×1312` · 124 f)** | `39.87 s` | **`36.64 s`** | `1.09×` | `24.0 GiB` | **`16.4 GiB`** (`−7.6 GiB`) | **`22.23 dB`** | **`0.695`** |
@@ -62,7 +62,7 @@ All Blackwell numbers below were measured on a rented **NVIDIA RTX PRO 6000 Blac
 | **H3-Image `16.82 MP` Ref (avg 4)** | `9.12 s` | **`8.14 s`** | `1.12×` | `21.8 GiB` | **`14.3 GiB`** (`−7.5 GiB`) | `14.79 dB` | `0.713` |
 | **H3-Image `16.82 MP` Pure T2I** | `8.23 s` | **`7.33 s`** | `1.12×` | `21.6 GiB` | **`14.1 GiB`** (`−7.5 GiB`) | **`18.58 dB`** | **`0.824`** |
 
-Passing `--quant dit=nvfp4a8` on the exact same 12.83 GB NVFP4 v2 checkpoint swaps in 8-bit `MXFP8` activations (`W4A8-FP`), lifting the 4-clip Ref2VA mean from `24.67` to **`25.43 dB`** PSNR (`0.815` to **`0.839`** SSIM) and `H3-Image` Pure T2I from `18.58` to **`20.50 dB`** PSNR (`0.824` to **`0.853`** SSIM) at the same `14.1` to `16.4 GiB` VRAM (`24.7` to `25.8 s` 3 s Ref2VA DiT). On full-character Night Car swap, NVFP4 v2 reaches **`31.44 dB`** PSNR and **`0.959`** SSIM in `19.15 s` DiT at `16.57 GiB` VRAM.
+Passing `--quant dit=nvfp4a8` on the exact same 12.83 GB NVFP4 checkpoint swaps in 8-bit `MXFP8` activations (`W4A8-FP`), lifting the 4-clip Ref2VA mean from `24.67` to **`25.43 dB`** PSNR (`0.815` to **`0.839`** SSIM) and `H3-Image` Pure T2I from `18.58` to **`20.50 dB`** PSNR (`0.824` to **`0.853`** SSIM) at the same `14.1` to `16.4 GiB` VRAM (`24.7` to `25.8 s` 3 s Ref2VA DiT). On full-character Night Car swap, NVFP4 reaches **`31.44 dB`** PSNR and **`0.959`** SSIM in `19.15 s` DiT at `16.57 GiB` VRAM.
 
 ### RTX 4090 Duration Scaling & Built-In Spark `2d/20%`
 
@@ -95,7 +95,7 @@ Turning on built-in Spark sparse attention adds a large extra speedup on top of 
 
 Every row uses identical `dama_sheet_final.png` / `dama_sheet_dressed_2x.png`, motion guide `<Video 1>`, prompt, seed, and forced 48 kHz guide audio. The `INT8`, `W4A8`, and `6 GB Stream` columns were rendered on RTX 4090; the `NVFP4` column was rendered on a rented **NVIDIA RTX PRO 6000 (`sm_120`)** with PSNR measured against the same-GPU RTX PRO 6000 INT8 oracle.
 
-| Input Guide · `<Video 1>` | INT8 Oracle · 21 GB | W4A8 · 11.8 GB | 6 GB Stream | NVFP4 v2 · 12.8 GB (RTX PRO 6000) |
+| Input Guide · `<Video 1>` | INT8 Oracle · 21 GB | W4A8 · 11.8 GB | 6 GB Stream | NVFP4 · 12.8 GB (RTX PRO 6000) |
 |:---:|:---:|:---:|:---:|:---:|
 | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/guide-steps-5s.gif" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/guide-steps-5s.mp4)<br>**1 · Full-Body Steps**<br>5.17 s · 124 f | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_steps5s_int8.gif" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_steps5s_int8.mp4)<br>4090 · Oracle<br>DiT `55.9 s` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_steps5s_w4a8.gif" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_steps5s_w4a8.mp4)<br>4090 · **24.46 dB**<br>DiT `73.8 s` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_steps5s_6gb.gif" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_steps5s_6gb.mp4)<br>4090 · **21.50 dB**<br>Peak `6.0 GiB` · 0 OOM | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_steps5s_nvfp4_sm120.gif" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_steps5s_nvfp4_sm120.mp4)<br>PRO 6000 · **22.23 dB**<br>DiT `36.6 s` |
 | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/guide-crush-3s.gif" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/guide-crush-3s.mp4)<br>**2 · `crush`**<br>3.0 s · 73 f | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_crush_int8.gif" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_int8.mp4)<br>4090 · Oracle<br>DiT `27.5 s` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_crush_w4a8.gif" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_w4a8.mp4)<br>4090 · **20.85 dB**<br>DiT `33.6 s` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_crush_6gb.gif" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_6gb.mp4)<br>4090 · **20.56 dB**<br>Peak `5.4 GiB` · 0 OOM | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_crush_nvfp4_sm120.gif" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_nvfp4_sm120.mp4)<br>PRO 6000 · **21.58 dB**<br>DiT `17.8 s` |
@@ -129,9 +129,9 @@ Flat-VRAM MultiDiffusion scaling measured on RTX 4090 at 0.92 MP:
   <img src="docs/assets/fig_ostris_vs_official_1to1.png" alt="1:1 Cheek Zoom Proof: Official 2D Image VAE vs Ostris 2D Image VAE default" width="100%">
 </p>
 
-Rows 1 to 4 pass one raw face crop, [`cara-face.png`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/cara-face.png), via `--ref` with zero LoRA. Row 5 is pure T2I. Click any preview for the lossless PNG. The `NVFP4 v2` column was rendered on a rented **NVIDIA RTX PRO 6000 (`sm_120`)** in `7.3` to `8.2 s` DiT + `0.74 s` Ostris VAE decode at `14.1` to `14.3 GiB` VRAM (`−7.5 GiB` vs INT8).
+Rows 1 to 4 pass one raw face crop, [`cara-face.png`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/cara-face.png), via `--ref` with zero LoRA. Row 5 is pure T2I. Click any preview for the lossless PNG. The `NVFP4` column was rendered on a rented **NVIDIA RTX PRO 6000 (`sm_120`)** in `7.3` to `8.2 s` DiT + `0.74 s` Ostris VAE decode at `14.1` to `14.3 GiB` VRAM (`−7.5 GiB` vs INT8).
 
-| Scene | `Ref2VA` 4 MP · W4A8 | `H3-Image` 16.82 MP · INT8 | `H3-Image` 16.82 MP · W4A8 | `H3-Image` 16.82 MP · NVFP4 v2 (RTX PRO 6000) |
+| Scene | `Ref2VA` 4 MP · W4A8 | `H3-Image` 16.82 MP · INT8 | `H3-Image` 16.82 MP · W4A8 | `H3-Image` 16.82 MP · NVFP4 (RTX PRO 6000) |
 |:---:|:---:|:---:|:---:|:---:|
 | **1 · Retro Diner**<br>Cara ref | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_01_diner_cara_ref2va_w4a8_4mp.jpg" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_01_diner_cara_ref2va_w4a8_4mp.png)<br>4090 · 4.09 MP | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_01_diner_cara_h3image_int8_16mp.jpg" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_01_diner_cara_h3image_int8_16mp.png)<br>4090 · 16.82 MP Oracle<br>[Official VAE](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_01_diner_cara_h3image_int8_official_16mp.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_01_diner_cara_h3image_w4a8_16mp.jpg" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_01_diner_cara_h3image_w4a8_16mp.png)<br>4090 · **15.10 dB** · LPIPS `0.272`<br>[Official VAE](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_01_diner_cara_h3image_w4a8_official_16mp.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_01_diner_cara_h3image_nvfp4_16mp_sm120.jpg" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_01_diner_cara_h3image_nvfp4_16mp_sm120.png)<br>PRO 6000 · **14.46 dB** · SSIM `0.737` |
 | **2 · Matcha Café**<br>Cara ref | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_02_matcha_cafe_cara_ref2va_w4a8_4mp.jpg" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_02_matcha_cafe_cara_ref2va_w4a8_4mp.png)<br>4090 · 4.09 MP | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_02_matcha_cafe_cara_h3image_int8_16mp.jpg" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_02_matcha_cafe_cara_h3image_int8_16mp.png)<br>4090 · 16.82 MP Oracle<br>[Official VAE](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_02_matcha_cafe_cara_h3image_int8_official_16mp.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_02_matcha_cafe_cara_h3image_w4a8_16mp.jpg" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_02_matcha_cafe_cara_h3image_w4a8_16mp.png)<br>4090 · **18.09 dB** · LPIPS `0.193`<br>[Official VAE](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_02_matcha_cafe_cara_h3image_w4a8_official_16mp.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_02_matcha_cafe_cara_h3image_nvfp4_16mp_sm120.jpg" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_02_matcha_cafe_cara_h3image_nvfp4_16mp_sm120.png)<br>PRO 6000 · **17.68 dB** · SSIM `0.831` |
@@ -244,7 +244,7 @@ huggingface-cli download sfumato-ai/MiniMax-H3-INT4 \
   --local-dir /tmp/h3-dl
 mv /tmp/h3-dl/dit/minimax-h3-*.safetensors "$TELA_MODELS/diffusion_models/"
 
-# Optional: Blackwell-only (sm_120/sm_121) 12.8 GB NVFP4 v2 trio (auto-selected on Blackwell)
+# Optional: Blackwell-only (sm_120/sm_121) 12.8 GB NVFP4 trio (auto-selected on Blackwell)
 huggingface-cli download sfumato-ai/MiniMax-H3-NVFP4 \
   dit/minimax-h3-ref2va-nvfp4.safetensors \
   dit/minimax-h3-fl2va-nvfp4.safetensors \
@@ -292,7 +292,7 @@ tela render \
   --prompt "Smooth handheld transition as she raises the skincare bottle toward the camera." \
   -o transition.mp4
 
-# Blackwell: Ref2VA swap with 8-bit MXFP8 activations (dit=nvfp4a8) on the same 12.8 GB NVFP4 v2 checkpoint
+# Blackwell: Ref2VA swap with 8-bit MXFP8 activations (dit=nvfp4a8) on the same 12.8 GB NVFP4 checkpoint
 tela render \
   --checkpoint minimax-h3-ref2va-nvfp4.safetensors --quant dit=nvfp4a8 --quant vae-video-dec=int8 \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
@@ -337,9 +337,9 @@ curl -s -X POST http://127.0.0.1:8765/render -H "Content-Type: application/json"
 | [`minimax-h3-ref2va-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-ref2va-int4.safetensors) | `11.77 GB` | `dit=w4a8` | Full-Hessian HSVDQuant + Hadamard-GPTQ of `Singularity v1.3` for Ref2VA and I2V |
 | [`minimax-h3-fl2va-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-fl2va-int4.safetensors) | `11.78 GB` | `dit=w4a8` | Audio+Video balanced Full-Hessian quant of `FL2VA`; stays 50/50 resident on 24 GB up to 25 s |
 | [`minimax-h3-image-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-image-int4.safetensors) | `11.79 GB` | `dit=w4a8` | Native 8 to 16 MP T2I and `--ref` Full-Hessian quant; cuts Hessian error by 59.7% at `13.1 GiB` peak VRAM |
-| [`minimax-h3-ref2va-nvfp4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4/blob/main/dit/minimax-h3-ref2va-nvfp4.safetensors) | `12.83 GB` | `dit=nvfp4` | Blackwell (`sm_120`/`sm_121`) NVFP4 v2 Full-Hessian Schur-Replay + rank-32 SVDQuant Ref2VA (`24.67 dB` mean) |
-| [`minimax-h3-fl2va-nvfp4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4/blob/main/dit/minimax-h3-fl2va-nvfp4.safetensors) | `12.83 GB` | `dit=nvfp4` | Blackwell (`sm_120`/`sm_121`) NVFP4 v2 Full-Hessian Schur-Replay + rank-32 SVDQuant FL2VA for T2V, first/last-frame, and speech |
-| [`minimax-h3-image-nvfp4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4/blob/main/dit/minimax-h3-image-nvfp4.safetensors) | `12.84 GB` | `dit=nvfp4` | Blackwell (`sm_120`/`sm_121`) NVFP4 v2 Full-Hessian Schur-Replay + rank-32 SVDQuant H3-Image (`7.3` to `8.2 s` DiT at 16.82 MP) |
+| [`minimax-h3-ref2va-nvfp4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4/blob/main/dit/minimax-h3-ref2va-nvfp4.safetensors) | `12.83 GB` | `dit=nvfp4` | Blackwell (`sm_120`/`sm_121`) NVFP4 Full-Hessian Schur-Replay + rank-32 SVDQuant Ref2VA (`24.67 dB` mean) |
+| [`minimax-h3-fl2va-nvfp4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4/blob/main/dit/minimax-h3-fl2va-nvfp4.safetensors) | `12.83 GB` | `dit=nvfp4` | Blackwell (`sm_120`/`sm_121`) NVFP4 Full-Hessian Schur-Replay + rank-32 SVDQuant FL2VA for T2V, first/last-frame, and speech |
+| [`minimax-h3-image-nvfp4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4/blob/main/dit/minimax-h3-image-nvfp4.safetensors) | `12.84 GB` | `dit=nvfp4` | Blackwell (`sm_120`/`sm_121`) NVFP4 Full-Hessian Schur-Replay + rank-32 SVDQuant H3-Image (`7.3` to `8.2 s` DiT at 16.82 MP) |
 | [`minimax_h3_fl2va_pruned_int8_convrot.safetensors`](https://huggingface.co/Comfy-Org/MiniMax-H3) | `21.0 GB` | `dit=int8` | Official FL2VA INT8 oracle for pure T2V, LightX2V 8-step turbo, and decoder-free `pi-H3` |
 | `Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors` | `21.0 GB` | `dit=int8` | Ref2VA INT8 oracle for character swaps, I2V, and 25-step 4 to 16 MP stills |
 
@@ -359,7 +359,7 @@ Bundled activation scales live in `native/assets/` (`h3-act-scales.safetensors` 
 # Fast INT4/W4A8 (~30 s on RTX 4090)
 tela quantize --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors -o my-ref2va-int4.safetensors
 
-# Fast Blackwell NVFP4 v2 with rank-32 BF16 SVDQuant (~19 s on RTX PRO 6000)
+# Fast Blackwell NVFP4 with rank-32 BF16 SVDQuant (~19 s on RTX PRO 6000)
 tela quantize --format nvfp4 --in minimax_h3_image_pruned_int8_convrot.safetensors -o my-image-nvfp4.safetensors
 ```
 
@@ -386,7 +386,7 @@ Pass `--hessians <dir>` to `tela quantize` to run native zero-cuSOLVER GPU FP64 
 tela quantize --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
   --hessians ./calib_hessians -o my-ref2va-full-hessian-int4.safetensors
 
-# Full-Hessian Blackwell NVFP4 v2 with rank-32 BF16 SVDQuant
+# Full-Hessian Blackwell NVFP4 with rank-32 BF16 SVDQuant
 tela quantize --format nvfp4 --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
   --hessians ./calib_hessians -o my-ref2va-full-hessian-nvfp4.safetensors
 ```
