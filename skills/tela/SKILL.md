@@ -36,7 +36,7 @@ huggingface-cli download sfumato-ai/MiniMax-H3-INT4 \
   dit/minimax-h3-image-int4.safetensors --local-dir /tmp/h3-dl
 mv /tmp/h3-dl/dit/minimax-h3-*.safetensors "$TELA_MODELS/diffusion_models/"
 
-# Optional: Blackwell-only (sm_120 RTX 5090 / RTX PRO 6000 & sm_121 DGX Spark) 12.53 GB NVFP4 checkpoints
+# Optional: Blackwell-only (sm_120 RTX 5090 / RTX PRO 6000 & sm_121 DGX Spark) 12.83 GB NVFP4 v2 checkpoints
 huggingface-cli download sfumato-ai/MiniMax-H3-NVFP4 \
   dit/minimax-h3-ref2va-nvfp4.safetensors dit/minimax-h3-fl2va-nvfp4.safetensors \
   dit/minimax-h3-image-nvfp4.safetensors --local-dir /tmp/h3-nvfp4
@@ -59,7 +59,7 @@ Put `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$TELA_MODELS/loras/` for 6-ste
 
 ### Defaults & Rules (Verified Against `main`)
 
-- **Precision & checkpoint auto-selection:** `dit=int8` for INT8 checkpoints, **`dit=w4a8` automatically** for self-contained INT4 checkpoints (`minimax-h3-*-int4.safetensors`), and **`dit=nvfp4` automatically** on Blackwell (`sm_120` RTX 5090 / RTX PRO 6000, `sm_121` DGX Spark) for NVFP4 checkpoints (`minimax-h3-*-nvfp4.safetensors`). Pass **`--quant dit=nvfp4a8`** on the same `12.5 GB` NVFP4 checkpoint for 8-bit MXFP8 activations (`W4A8-FP`, higher fidelity). On Blackwell you can also pass `--quant dit=nvfp4` or `dit=nvfp4a8` with an INT8/BF16 checkpoint to fold `:fold` LoRAs and quantize on the fly at load time. Loading an NVFP4 checkpoint or passing `dit=nvfp4`/`dit=nvfp4a8` outside `sm_120`/`sm_121` fails fast with an actionable error. `vae-video-dec=int8`, `vae-video-enc=int8`, `text=int8`; `attn-dense`/`attn-sparse`=`fp8` on `sm_89+` (`int8` on `sm_86`, or set both via `attn=fp8|int8`). Do not use or recommend `dit=w4a4`: `dit=w4a4` and `vae-video-dec=int4` (`s4x4` MMA) are rejected on `sm_90+`.
+- **Precision & checkpoint auto-selection:** `dit=int8` for INT8 checkpoints, **`dit=w4a8` automatically** for self-contained INT4 checkpoints (`minimax-h3-*-int4.safetensors`), and **`dit=nvfp4` automatically** on Blackwell (`sm_120` RTX 5090 / RTX PRO 6000, `sm_121` DGX Spark) for NVFP4 v2 checkpoints (`minimax-h3-*-nvfp4.safetensors`, `12.83 GB`). Pass **`--quant dit=nvfp4a8`** on the same `12.83 GB` NVFP4 v2 checkpoint for 8-bit MXFP8 activations (`W4A8-FP`, higher fidelity). On Blackwell you can also pass `--quant dit=nvfp4` or `dit=nvfp4a8` with an INT8/BF16 checkpoint to fold `:fold` LoRAs and quantize on the fly at load time. Loading an NVFP4 checkpoint or passing `dit=nvfp4`/`dit=nvfp4a8` outside `sm_120`/`sm_121` fails fast with an actionable error. `vae-video-dec=int8`, `vae-video-enc=int8`, `text=int8`; `attn-dense`/`attn-sparse`=`fp8` on `sm_89+` (`int8` on `sm_86`, or set both via `attn=fp8|int8`). Do not use or recommend `dit=w4a4`: `dit=w4a4` and `vae-video-dec=int4` (`s4x4` MMA) are rejected on `sm_90+`.
 - **Spark (`--spark on`):** Enabled in `presets/default.txt` only when `--checkpoint` and `--preset` are omitted. Passing `--checkpoint` skips `presets/default.txt` and leaves attention **dense**; always pass `--spark on` for video and `>= 8 MP` stills.
 - **Stills VAE (`--image-vae auto`):** On `--frames 1` stills, prefers `ostris_h3_image_vae_fp16.safetensors` (cuts 16 px ViT seams at 0 ms extra decode cost), falling back to `minimax_h3_image_vae_fp16.safetensors`, then 3D Video VAE. Video always uses 3D Video VAE.
 - **Frame grid & size:** Valid `--frames` are `1` (stills) or `17k + 5` (`5`, `22`, `39`, `56`, `73`, `90`, `124`, `141`, `243`, `362`, `481`, `597`; values `> 1` round up). Explicit `WxH` must be positive multiples of 32.
@@ -127,7 +127,19 @@ tela render \
   --knots 1.0,0.986,0.972,0.957,0.940,0.923,0.905,0.885,0.864,0.842,0.818,0.792,0.765,0.735,0.702,0.667,0.628,0.585,0.538,0.486,0.429,0.364,0.290,0.207,0.111,0.0 \
   --size 736x1312 --frames 362 --audio generate --seed -1 \
   --prompt @/abs/speech_15s_prompt.txt -o /abs/t2v_speech_15s.mp4
+# 4c. FL2VA First/Last-Frame Keyframe Conditioning (first+last, seamless loop, first-only, or last-only)
+# Requires an FL2VA checkpoint and --frames >= 5; mutually exclusive with --ref images/video; infers canvas when --size is omitted.
+tela render \
+  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors --quant dit=int8 --quant vae-video-dec=int8 --spark on \
+  --lora none --lora minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors:1.0 \
+  --sampler euler --cfg 1.0 --shift 6/3 \
+  --knots 1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0 \
+  --first-frame /abs/start.png --last-frame /abs/end.png --frames 124 --audio generate --seed -1 \
+  --prompt "Smooth handheld camera move from the opening keyframe to the closing keyframe." \
+  -o /abs/fl2va_transition.mp4
 ```
+
+Pass the same image to `--first-frame` and `--last-frame` for a seamless loop (encoded once), omit `--last-frame` for first-frame I2V, or omit `--first-frame` for last-frame arrival.
 
 ## Task 5: Native 16.82 MP Stills (`MiniMax-H3-Image`) & 4–8 MP Stills
 
@@ -248,7 +260,7 @@ curl -fsS -X POST http://127.0.0.1:8765/free   # reclaim VRAM without stopping (
 **HTTP contract:**
 - **Required:** `"prompt"` (literal text only; never `@file`) and `"out"`. Explicit `Content-Length` required (no chunked transfer).
 - **Types:** `"seed"` must be integer (`-1` for random). Image `"out"` extensions auto-set `frames=1` and `audio=none`. Put `.wav`/`.mp3`/`.flac` in `"refs"`; `"audio"` only accepts `"forced"`, `"generate"`, or `"none"`.
-- **Optional top-level JSON fields:** `refs`, `prompt_neg`, `cfg`, `sampler`, `steps`, `size`, `width`, `height`, `frames`, `seed`, `audio`, `vram_budget`, `image_vae`, `dwd_adapter`, `ref_mask`, `window_frames`, `window_overlap`, `window_rope`, `window_blend`, `options` (`checkpoint`, `quant`, `spark`, `lora`, `knots`, `shift`, `step_cache`, etc.; `reset` and `device` rejected).
+- **Optional top-level JSON fields:** `refs`, `first_frame`, `last_frame`, `prompt_neg`, `cfg`, `sampler`, `steps`, `size`, `width`, `height`, `frames`, `seed`, `audio`, `vram_budget`, `image_vae`, `dwd_adapter`, `ref_mask`, `window_frames`, `window_overlap`, `window_rope`, `window_blend`, `options` (`checkpoint`, `quant`, `spark`, `lora`, `knots`, `shift`, `step_cache`, etc.; `reset` and `device` rejected).
 - **Responses:** `200` returns `{"ok": true, "out", "wall_ms", "dit_ms", "encode_ms", "pack_ms", "restore_ms", "sample_ms", "decode_ms", "io_ms", "cache_hit", "frames", "width", "height", "audio_samples", "audio_rate"}`; errors (`400`/`404`/`500`/`503`) return `{"ok": false, "error": "..."}`.
 
 ## Task 9b: Blackwell Native `NVFP4` & `NVFP4A8` (`sm_120` / `sm_121`)
@@ -262,7 +274,7 @@ tela render \
   --ref /abs/face.png:640x768 --size 3552x4736 --seed 303 \
   --prompt "Candid 35mm direct-flash portrait of the woman from <Picture 1> in Milan."
 
-# 2. Higher-fidelity Blackwell Ref2VA swap with 8-bit MXFP8 activations (dit=nvfp4a8, same 12.5 GB file)
+# 2. Higher-fidelity Blackwell Ref2VA swap with 8-bit MXFP8 activations (dit=nvfp4a8, same 12.83 GB file)
 tela render \
   --checkpoint minimax-h3-ref2va-nvfp4.safetensors --quant dit=nvfp4a8 --quant vae-video-dec=int8 \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
@@ -276,7 +288,7 @@ tela render \
 - **Clear defaults first:** Pass `--lora none` before custom `--lora` flags. Both Diffusers (`.lora_A/.lora_B`) and Civitai Kohya (`lora_unet_*.lora_down/.lora_up`) load natively.
 - **Modes (`file[:strength[:fold|branch|ref]]`):** `:fold` (default, 0 ms cost, INT8/BF16 only; rejected on pre-quantized INT4/NVFP4 checkpoints), `:branch` (runtime BF16 branch, required on pre-quantized INT4/NVFP4 checkpoints), `:ref` (CodecOPSD ref-token-only branch).
 
-Bake a custom LoRA into a self-contained INT4/W4A8 (`11.77 GB`, universal) or Blackwell NVFP4 (`12.53 GB`, `sm_120`/`sm_121`) checkpoint with `0 ms` runtime LoRA cost. `tela quantize --format nvfp4` runs **SmoothQuant + AWQ joint W4A4 alpha/clip search + diagonal-Hessian weighted 4/6** calibration using bundled `h3-act-scales.safetensors` (override via `--act-scales <path>`) and stores `.smooth_scale` alongside `.weight`, `.weight_scale`, and `.weight_scale_2`:
+Bake a custom LoRA into a self-contained INT4/W4A8 (`11.77 GB`, universal) or Blackwell NVFP4 v2 (`12.83 GB`, `sm_120`/`sm_121`) checkpoint with `0 ms` runtime LoRA cost. `tela quantize --format nvfp4` runs **SmoothQuant + AWQ joint W4A4 alpha/clip search + rank-32 BF16 SVDQuant + weighted 4/6** calibration using bundled `h3-act-scales.safetensors` (add `--hessians <dir>` for Full-Hessian Schur-Replay GPTQ, or override scales via `--act-scales <path>`) and stores `.smooth_scale`, `.lora_up`, `.lora_down` alongside `.weight`, `.weight_scale`, and `.weight_scale_2`:
 
 ```bash
 # Universal INT4/W4A8 export
@@ -301,6 +313,7 @@ tela quantize --format nvfp4 \
 | `--models <dir>` | auto-resolved | Root containing `diffusion_models/`, `text_encoders/`, `vae/`, `loras/` |
 | `--checkpoint <file>`, `--preset <file>` | `presets/default.txt` | Setting either skips `presets/default.txt` (attention becomes dense unless `--spark on`) |
 | `--ref <path[:size]>` | none (repeatable) | Image (`:WxH` or `:Xmp`), video (`:Xmp`), audio (`.wav`/`.mp3`/`.flac`/`.ogg`/`.m4a`); legacy `--guide`, `--guides`, `--sheet` |
+| `--first-frame <path>`, `--last-frame <path>` | off | FL2VA opening (`0`) and/or closing (`frames - 1`) keyframe images; requires `--frames >= 5`, mutually exclusive with `--ref` images/video; infers canvas when `--size` omitted |
 | `--prompt <text\|@file>`, `--prompt-neg <text\|@file>` | required, empty | `@file` CLI-only; `--prompt-neg` active when `--cfg > 1.0` |
 | `-o <path>` | `$TELA_OUTPUT_DIR` | Output `.mp4`, `.png`, `.jpg`, `.webp`, or directory |
 | `--size <WxH\|Xmp>`, `--width`, `--height` | `0.92mp` (`16mp` H3-Image) | Explicit `W`/`H` must be positive multiples of 32 |
