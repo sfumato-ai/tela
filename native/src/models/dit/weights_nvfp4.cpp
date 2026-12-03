@@ -2,6 +2,7 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "core/sha256.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/hessian_gptq.h"
 #include "kernels/linear/nvfp4_format.h"
@@ -578,12 +579,30 @@ int load_nvfp4_blocks(Model& model, Load& l, Heap& scratch, const std::filesyste
   const bool is_image_model = !model.weights.has_audio && model.weights.pdd_steps > 1;
   const std::filesystem::path act_scales_path =
       resolve_act_scales(opts.act_scales, checkpoint, is_image_model, nullptr);
+  const auto hess_tag = [&]() -> std::string {
+    if (!use_hess) return {};
+    Sha256 sha;
+    bool hashed = false;
+    auto feed = [&](std::string_view pfx, const std::filesystem::path& p) {
+      std::ifstream f(p, std::ios::binary);
+      if (!f) return;
+      sha.update_str(pfx);
+      char buf[16384];
+      while (f.read(buf, sizeof(buf)) || f.gcount() > 0)
+        sha.update(reinterpret_cast<const std::uint8_t*>(buf), static_cast<std::size_t>(f.gcount()));
+      hashed = true;
+    };
+    feed("f=", opts.hessians_dir / "manifest.json");
+    feed("|v=", opts.hessians_dir / "video" / "manifest.json");
+    feed("|a=", opts.hessians_dir / "audio" / "manifest.json");
+    return hashed ? sha.hex16() : opts.hessians_dir.string();
+  }();
   const std::string schema_tag =
       nvfp4_cache_tag(hadamard, svd_rank, k_nvfp4_cache_schema_version, cal_name) +
-      (use_hess ? ("hess=" + opts.hessians_dir.filename().string() + "|") : std::string{});
+      (use_hess ? ("hess=" + hess_tag + "|") : std::string{});
   const std::string cache_key = build_nvfp4_cache_key(checkpoint, l.stack, act_scales_path, opts.adapter_overlay,
                                                       hadamard, svd_rank, k_nvfp4_cache_schema_version,
-                                                      use_hess ? (std::string(cal_name) + ":" + opts.hessians_dir.string())
+                                                      use_hess ? (std::string(cal_name) + ":" + hess_tag)
                                                                : std::string(cal_name));
   const std::filesystem::path cache_path = linear::int4::default_cache_path(cache_key, "nvfp4");
   sweep_stale_nvfp4_temps(cache_path.parent_path());

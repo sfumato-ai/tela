@@ -222,7 +222,7 @@ while IFS= read -r p; do
     --prompt "$p" -o /tmp/calib_sample.mp4
 done < docs/calibration/video_audio_prompts.txt
 
-# Native C++ Full-Hessian INT4 export (~60 s on RTX 4090, zero Python)
+# Native C++ Full-Hessian INT4 export (~60 s compute / ~98 s wall on RTX 4090, zero Python)
 tela quantize \
   --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
   --format int4 --hessians ./calib_hessians \

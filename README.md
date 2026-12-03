@@ -325,10 +325,10 @@ Audio tokens make up roughly 1% of MiniMax-H3's joint sequence, so video-only ca
 Bundled activation scales live in `native/assets/` (`h3-act-scales.safetensors` for video/audio models and `h3-image-act-scales.safetensors` for `MiniMax-H3-Image`) and are selected automatically by checkpoint modality:
 
 ```bash
-# Fast INT4/W4A8 (~25 s on RTX 4090)
+# Fast INT4/W4A8 (~30 s on RTX 4090)
 tela quantize --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors -o my-ref2va-int4.safetensors
 
-# Fast Blackwell NVFP4 v2 with rank-32 BF16 SVDQuant (~11 s on RTX PRO 6000)
+# Fast Blackwell NVFP4 v2 with rank-32 BF16 SVDQuant (~19 s on RTX PRO 6000)
 tela quantize --format nvfp4 --in minimax_h3_image_pruned_int8_convrot.safetensors -o my-image-nvfp4.safetensors
 ```
 

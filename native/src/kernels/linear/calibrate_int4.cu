@@ -467,9 +467,14 @@ std::string compute_cache_key(const CacheKeyInputs& in, std::string_view tag_ove
         cfg.diag_gptq ? 1 : 0, cfg.group_size, cfg.alpha));
     if (!cfg.hessians_dir.empty()) {
       sha.update_str("|hessians=");
-      const std::filesystem::path manifest = cfg.hessians_dir / "manifest.json";
-      if (std::filesystem::exists(manifest)) hash_file_full(sha, manifest);
-      else sha.update_str(cfg.hessians_dir.string());
+      const std::filesystem::path m_flat = cfg.hessians_dir / "manifest.json";
+      const std::filesystem::path m_vid = cfg.hessians_dir / "video" / "manifest.json";
+      const std::filesystem::path m_aud = cfg.hessians_dir / "audio" / "manifest.json";
+      bool hashed = false;
+      if (std::filesystem::exists(m_flat)) { hash_file_full(sha, m_flat); hashed = true; }
+      if (std::filesystem::exists(m_vid)) { sha.update_str("|v="); hash_file_full(sha, m_vid); hashed = true; }
+      if (std::filesystem::exists(m_aud)) { sha.update_str("|a="); hash_file_full(sha, m_aud); hashed = true; }
+      if (!hashed) sha.update_str(cfg.hessians_dir.string());
     }
   }
   hash_file_head_tail(sha, in.checkpoint);

@@ -195,6 +195,51 @@ void test_capture_and_av_scales(cudaStream_t stream) {
   check::require(std::fabs(rav0 - expected0) / expected0 < 0.01f, "build_av_act_scales ratio_cap mismatch");
 
   {
+    const std::filesystem::path reg_dir = out_dir / "regrouped";
+    hess::CaptureConfig reg_cfg{
+        .out_dir = reg_dir,
+        .layers = {hess::LayerSpec{.name = "blocks.0.attn.qkv_proj", .block = 0, .dim = dim}},
+        .reservoir_tokens = 32};
+    hess::Capture reg_cap(reg_cfg);
+    std::vector<__nv_bfloat16> h_reg(std::size_t(total_rows) * dim);
+    std::memcpy(h_reg.data(), h_x.data() + std::size_t(rows_v) * dim, std::size_t(rows_a) * dim * sizeof(__nv_bfloat16));
+    std::memcpy(h_reg.data() + std::size_t(rows_a) * dim, h_x.data(), std::size_t(rows_v) * dim * sizeof(__nv_bfloat16));
+    CUDA_CHECK(cudaMemcpyAsync(d_x, h_reg.data(), h_reg.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+
+    layout::Layout reg_lay;
+    reg_lay.rows = total_rows;
+    reg_lay.segments = {
+        layout::Segment{.begin = 0, .end = rows_v, .kind = layout::Kind::video},
+        layout::Segment{.begin = rows_v, .end = total_rows, .kind = layout::Kind::audio},
+    };
+    reg_lay.engine_row.resize(total_rows);
+    for (int i = 0; i < rows_v; ++i) reg_lay.engine_row[i] = rows_a + i;
+    for (int i = 0; i < rows_a; ++i) reg_lay.engine_row[rows_v + i] = i;
+
+    reg_cap.record(0, d_x, 96, 0, reg_lay, stream);
+    reg_cap.record(0, d_x + std::size_t(96) * dim, total_rows - 96, 96, reg_lay, stream);
+    reg_cap.finalize();
+
+    const auto rsv = reg_cap.stats(0, hess::Modality::video);
+    const auto rsa = reg_cap.stats(0, hess::Modality::audio);
+    check::require(rsv.tokens == std::uint64_t(rows_v) && rsa.tokens == std::uint64_t(rows_a),
+                   "regrouped Ref2VA video/audio token count mismatch");
+    const auto rv_man = hess::read_manifest(reg_dir / "video");
+    const auto ra_man = hess::read_manifest(reg_dir / "audio");
+    std::vector<double> rv_full, ra_full;
+    unpack_upper_to_full_f64_host(hess::load_upper_tri(reg_dir / "video", rv_man[0]), dim, rv_full);
+    unpack_upper_to_full_f64_host(hess::load_upper_tri(reg_dir / "audio", ra_man[0]), dim, ra_full);
+    for (int c = 0; c < dim; ++c) {
+      const double vh = std::sqrt(std::max(rv_full[std::size_t(c) * dim + c], 0.0));
+      const double vr = std::sqrt(ref_v_sq[c] / double(rows_v));
+      const double ah = std::sqrt(std::max(ra_full[std::size_t(c) * dim + c], 0.0));
+      const double ar = std::sqrt(ref_a_sq[c] / double(rows_a));
+      check::require(std::fabs(vh - vr) / std::max(vr, 1e-7) < 1e-4, "regrouped video H mismatch");
+      check::require(std::fabs(ah - ar) / std::max(ar, 1e-7) < 1e-4, "regrouped audio H mismatch");
+    }
+  }
+
+  {
     const auto dit_layers = hess::default_dit_layers(50);
     hess::CaptureConfig full_cfg{.out_dir = out_dir / "vram_probe", .layers = dit_layers, .reservoir_tokens = 256};
     hess::Capture full_cap(full_cfg);

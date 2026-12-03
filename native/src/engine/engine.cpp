@@ -10,6 +10,7 @@
 #include "engine/request.h"
 #include "engine/stages.h"
 #include "kernels/linear/calibrate_int4.h"
+#include "models/dit/graph.h"
 #include "models/dit/hessian_capture.h"
 #include "models/dit/sampler.h"
 #include "models/vae/video/vae.h"
@@ -396,6 +397,7 @@ std::string short_gpu_name(int device) {
 
 void switch_device_and_plan(h3_engine& e, int from_device, int to_device, const plan::Settings& attn) {
   CUDA_CHECK(cudaSetDevice(from_device));
+  e.model.graph_cache.reset();
   e.codecs.reset();
   e.model.arena.release();
   plan::close(e.model.plan);

@@ -390,9 +390,10 @@ std::vector<float> HessianSource::load_tri(std::string_view layer_prefix, int ex
   }
   std::vector<float> v_tri = hessian::load_upper_tri(video_dir, vit->second);
   if (const auto ait = audio_entries.find(key); ait != audio_entries.end() && ait->second.dim == expected_dim) {
+    constexpr float k_av_hessian_lambda = 0.15f;
     const std::vector<float> a_tri = hessian::load_upper_tri(audio_dir, ait->second);
     std::vector<float> blended;
-    hessian::blend_audio_video_hessian(v_tri, a_tri, expected_dim, 1.0f, blended, true);
+    hessian::blend_audio_video_hessian(v_tri, a_tri, expected_dim, k_av_hessian_lambda, blended, true);
     return blended;
   }
   return v_tri;

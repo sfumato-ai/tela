@@ -475,8 +475,10 @@ void Capture::record(int layer_idx, const __nv_bfloat16* x_dev, int rows, int ro
     int mod_rows = 0;
     for (const auto& seg : layout.segments) {
       if (is_audio_kind(seg.kind) != (mod == Modality::audio)) continue;
-      const int b = std::max(seg.begin, row_offset);
-      const int e = std::min(seg.end, chunk_end);
+      const int sb = seg.begin < int(layout.engine_row.size()) ? layout.engine_row[seg.begin] : seg.begin;
+      const int se = sb + (seg.end - seg.begin);
+      const int b = std::max(sb, row_offset);
+      const int e = std::min(se, chunk_end);
       if (e <= b) continue;
       const int len = e - b;
       const __nv_bfloat16* sub_x = x_dev + std::size_t(b - row_offset) * dim;
