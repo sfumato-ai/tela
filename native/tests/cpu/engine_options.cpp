@@ -1,5 +1,3 @@
-// engine::parse on the real default preset and on every key it owns, plus the h3 CLI parser (--ref, --prompt, --size,
-// usage and backward compatibility). No CUDA call is made.
 #include "check.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -33,7 +31,6 @@ void expect_rejected(const char* pair, const char* key) {
   require(message.find(key) != std::string::npos, std::string(pair) + " must throw naming " + key + ", got \"" + message + "\"");
 }
 
-// What a preset file with this text makes parse do; the file is written and removed in the test's working folder.
 std::string preset_error(const std::string& text) {
   const std::string file = "engine_options_preset.txt";
   std::ofstream(file) << text;
@@ -74,11 +71,10 @@ void write_bmp32(const fs::path& path) {
   out.write(reinterpret_cast<const char*>(pixels.data()), pixels.size());
 }
 
-}  // namespace
+}
 
 int main() {
   return check::run("engine_options", [] {
-    // The default preset gives its values and leaves everything else at the structs' defaults.
     const fs::path preset = fs::path(__FILE__).parent_path() / "../../presets/default.txt";
     const engine::Options base{}, loaded = parse({"preset=" + preset.string()});
     require(loaded.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors", "preset checkpoint");
@@ -188,7 +184,6 @@ int main() {
             "step-cache=reuse keeps explicit reuse_blocks");
     require(parse({"step-cache=reuse", "step-cache=off"}).attention.reuse_blocks == 0,
             "step-cache=off resets reuse_blocks to 0");
-    // quant=text=int4|int8, --ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]], and --lora file[:strength]:ref.
     require(!base.is_text_int4 && parse({"quant=text=int4"}).is_text_int4 && !parse({"quant=text=int4", "quant=text=int8"}).is_text_int4,
             "quant=text=int4|int8 toggles text precision with int8 default");
     require(base.codec_opsd.mode == engine::RefTokensMode::full && !base.codec_opsd.is_enabled, "ref-tokens defaults to full");
@@ -241,7 +236,6 @@ int main() {
             "window-blend defaults to auto and accepts auto|average|pin");
     expect_rejected("window-blend=bogus", "window-blend");
 
-    // lora: in order, a call replaces the list it was given, and a call with no lora keeps it.
     const engine::Options two = parse({"lora=a", "lora=b:0.5:branch"});
     require(two.loras.size() == 2 && two.loras[0].path == "a" && two.loras[0].strength == 1.f && two.loras[0].apply == lora::Apply::fold &&
                 two.loras[1].path == "b" && two.loras[1].strength == 0.5f && two.loras[1].apply == lora::Apply::branch,
@@ -250,7 +244,6 @@ int main() {
     require(parse({"device=1"}, two).loras.size() == 2, "a call with no lora line keeps the list");
     require(parse({"preset=" + preset.string(), "lora=c"}).loras.size() == 2, "lora lines after a preset add to its list");
 
-    // Every key lands in its field.
     const engine::Options set = parse({"checkpoint=m.safetensors", "models=/m", "device=1", "quant=dit=bf16",
                                        "quant=attn-dense=fp8", "quant=attn-sparse=int8", "residency=park", "sampler=lcm",
                                        "knots=1,0.5,0", "shift=10/2", "megapixels=0.5", "guide-megapixels=0.4",
@@ -270,7 +263,6 @@ int main() {
     const engine::Options dashed = parse({"guide-megapixels=0.23", "sheet-megapixels=0.92"});
     require(dashed.pack.guide_megapixels == 0.23 && dashed.pack.sheet_megapixels == 0.92, "dashed ref megapixels keys");
 
-    // Every bad value, deleted legacy flag, or unknown key throws naming its key.
     expect_rejected("foo=1", "foo");
     expect_rejected("topk=0", "topk");
     expect_rejected("spark-topk=0", "spark-topk");
@@ -291,7 +283,6 @@ int main() {
     for (const char* knots : {"knots=0.5", "knots=1,1,0", "knots=1.5,0", "knots=1,-0.5", "knots=1,,0"}) expect_rejected(knots, "knots");
     require(check::error_of([&] { parse({"foo=1"}); }).find("unknown") != std::string::npos, "an unknown key says so");
 
-    // A preset: a missing file and a bad line are named, comments and blank lines are skipped, a preset cannot name a preset.
     expect_rejected("preset=/no/such/preset.txt", "preset");
     const std::string bad = preset_error("# a comment\n\nlora=a\nknots=1,2\n");
     require(bad.find("engine_options_preset.txt:4") != std::string::npos && bad.find("knots") != std::string::npos,
@@ -299,7 +290,6 @@ int main() {
     require(preset_error("preset=x\n").find("preset") != std::string::npos, "a preset cannot name a preset");
     require(preset_error("# only a comment\nlora=a\n").empty(), "comments and blank lines parse");
 
-    // Real h3 CLI tests: usage, --ref, --prompt, --size, errors, and backward compatibility.
 #ifdef _WIN32
     const fs::path h3_bin = h3::os::executable_dir() / "tela.exe";
 #else
@@ -454,7 +444,6 @@ int main() {
         expect_rejected("cfg=nan", "cfg");
         expect_rejected("sampler=bogus", "sampler");
 
-        // Auto-preset & auto-checkpoint discovery
         const fs::path fake_root = scratch / "auto_root";
         fs::create_directories(fake_root / "bin");
         fs::create_directories(fake_root / "presets");
@@ -478,7 +467,6 @@ int main() {
         require(engine::find_default_checkpoint(fake_models, true).filename() == "minimax-h3-ref2va-nvfp4.safetensors",
                 "find_default_checkpoint prefers NVFP4 on Blackwell");
 
-        // Doctor resident block estimator & formatter
         const int r6 = cli::estimate_resident_blocks(6);
         const int r8 = cli::estimate_resident_blocks(8);
         const int r12 = cli::estimate_resident_blocks(12);
@@ -505,7 +493,6 @@ int main() {
                 "doctor coloured text is monochrome Sfumato with zero cinnabar");
       }
 
-      // CLI: --version, --help, quantize error checks, 0-ref T2I/T2V allowed by CLI, --cfg/--prompt-neg/--sampler
       {
         const CliResult ver = run_h3(h3_bin, {"--version"});
         require(ver.code == 0 && ver.output.find("sfumato tela " H3_VERSION " (abi v2)") != std::string::npos,

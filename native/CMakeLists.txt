@@ -268,7 +268,6 @@ endforeach()
 file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/vendored.inc CONTENT "${h3_vendored_lines}" @ONLY)
 target_include_directories(h3-bench PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
-# ---- Portable install layout (`cmake --install`) --------------------------------------------------------------------
 install(TARGETS h3-cli RUNTIME DESTINATION bin)
 install(TARGETS h3 tela_w4a4
   RUNTIME DESTINATION bin
@@ -281,12 +280,10 @@ install(DIRECTORY presets/ DESTINATION presets)
 
 if(UNIX)
   install(CODE "
-    file(CREATE_LINK h3 \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/tela\" SYMBOLIC)
     file(CREATE_LINK libh3${CMAKE_SHARED_LIBRARY_SUFFIX} \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/lib/libtela${CMAKE_SHARED_LIBRARY_SUFFIX}\" SYMBOLIC)
   ")
 elseif(WIN32)
   install(CODE "
-    file(COPY_FILE \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/h3.exe\" \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/tela.exe\")
     file(COPY_FILE \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/h3.dll\" \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/tela.dll\")
   ")
 endif()

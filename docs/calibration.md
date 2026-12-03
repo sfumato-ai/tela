@@ -177,7 +177,7 @@ The resulting **`11.78 GB`** checkpoint ([`dit/minimax-h3-fl2va-int4.safetensors
 
 Even with optimal Full-Hessian 4-bit weights, 4-bit dynamic activation quantization (`A4`, 16 levels per `H_256` group) dominates fine-detail error during the final low-noise denoising steps (`Step 5` and `Step 6`).
 
-Passing `--quant dit=w4a8` executes the **exact same `11.77–11.78 GB` INT4 checkpoint** through `tela`'s native `s8×s4→s32` Tensor Core path (`w4a8_quant.cu` + `w4a8_gemm.cu`), quantizing post-Hadamard activations to symmetric **INT8 (`[-127, +127]`)** while keeping weights 4-bit in HBM:
+Passing `--quant dit=w4a8` executes the **exact same `11.77–11.78 GB` INT4 checkpoint** through `tela`'s native `s8×s4→s32` Tensor Core path (`int4_quant.cu` + `w4a8_gemm.cu`), quantizing post-Hadamard activations to symmetric **INT8 (`[-127, +127]`)** while keeping weights 4-bit in HBM:
 
 | Mode (`crush-092mp`, RTX 4090) | DiT VRAM | Free-Run `rel_l2` ↓ | TF Step 1 ↓ | TF Step 5 ↓ | TF Step 6 ↓ | `sample_ms` |
 |---|---:|---:|---:|---:|---:|---:|

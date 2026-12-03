@@ -99,8 +99,4 @@ void cfg_combine(float* cond_in_out, const float* uncond, float cfg_scale, std::
 
 }
 
-void cfg_combine(float* cond_in_out, const float* uncond, float cfg_scale, std::size_t floats, cudaStream_t stream) {
-  steps::cfg_combine(cond_in_out, uncond, cfg_scale, floats, stream);
-}
-
 }

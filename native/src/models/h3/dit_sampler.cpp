@@ -710,7 +710,7 @@ void run_denoise_loop(Model& model, const Request& request, const RenderExtra& e
         CfgSwapGuard guard(model, cfg);
         evaluate(model, cfg.req, step, attention, b.x_in, cfg.denoised, stream);
       }
-      cfg_combine(b.denoised, cfg.denoised, extra.cfg_scale, floats, stream);
+      steps::cfg_combine(b.denoised, cfg.denoised, extra.cfg_scale, floats, stream);
     }
     mask_output(b.latents, b.denoised, stream);
     if (step + 1 < steps) cache.snapshot(b, stream);

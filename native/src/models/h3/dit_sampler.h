@@ -39,7 +39,6 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
 void step_euler(const Request& request, const Latents& latents, int step, const float* denoised, float* x,
                 cudaStream_t stream);
 
-void cfg_combine(float* cond_in_out, const float* uncond, float cfg_scale, std::size_t floats, cudaStream_t stream);
 
 Result render_ext(Model& model, const Request& request, const plan::Settings& attention, const RenderExtra& extra,
                   cudaStream_t stream);

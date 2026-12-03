@@ -60,7 +60,7 @@ for (int i = 0; i < num_blocks; ++i) {
 }
 ```
 
-3. **Reuse `models/common/`** for CUDA Graph capture (`GraphCache`, `capture_or_replay`), quantization cache keys and activation scale resolution (`quant::*`), Hessian capture (`hessian::Capture`), tiling (`tile.h`), and samplers (`sampler.h`).
+3. **Reuse `models/common/`** for CUDA Graph capture (`GraphCache`, `capture_or_replay`), quantization cache keys and activation scale resolution (`quant::*`), Hessian capture (`hessian::Capture`), tiling (`fit.h`, `tile.cpp`), and samplers (`sampler.h`).
 4. **Register sources in `native/CMakeLists.txt`** and add an L0 parity test in `native/tests/l0/`.
 
 ## Build & Verification Commands
@@ -82,5 +82,5 @@ ctest --test-dir build --output-on-failure -L l1
 nvcc -O3 --ptxas-options=-v -std=c++20 -arch=sm_89 -Inative/src -c native/src/kernels/norm/norm.cu -o /tmp/norm.o
 
 # Memory and leak check on GPU tests
-compute-sanitizer --tool memcheck --leak-check full ./build/tests/l0/nn_primitives
+compute-sanitizer --tool memcheck --leak-check full ./build/test_nn_primitives
 ```

@@ -31,13 +31,13 @@ Every single optimization, CUDA kernel technique, memory/PCIe streaming trick, q
    [`native/src/core/ring.cpp:35-103`](../native/src/core/ring.cpp#L35-L103) · [`native/src/models/h3/dit.cpp`](../native/src/models/h3/dit.cpp)
 
 5. **Pointer-Rebasing Block Virtualization (`rebase_block`):** Streams arbitrary DiT blocks `[R..49]` into a 2-slot VRAM ring and rewrites all 10 block tensor pointers with a single `delta = slot - orig_va` arithmetic shift, avoiding per-block descriptor rebuilds.
-   [`native/src/models/h3/dit.cpp`](../native/src/models/h3/dit.cpp) · [`native/src/models/h3/dit.cpp`](../native/src/models/h3/dit.cpp)
+   [`native/src/models/h3/dit.cpp`](../native/src/models/h3/dit.cpp)
 
 6. **Direct-to-Host Unmapped Tail Loading (`alloc_unmapped` + Single-Block GPU Staging):** Loads/calibrates tail DiT blocks `[R..49]` into a single reusable GPU staging slot and drains them straight to pinned host RAM via `alloc_unmapped()`, letting 6–8 GB GPUs load 11.78–26.6 GB checkpoints without ever holding more than `R + 1` blocks in VRAM.
-   [`native/src/models/h3/dit_internal.h`](../native/src/models/h3/dit_internal.h) · [`native/src/models/h3/dit_internal.h`](../native/src/models/h3/dit_internal.h)
+   [`native/src/models/h3/dit_weights_internal.h`](../native/src/models/h3/dit_weights_internal.h)
 
 7. **Zero-OOM Dynamic Residency Planner (`pick_resident_blocks`) + Auto Token-Refiner Offload:** Computes resident block count `R ∈ [0..50]` dynamically from live `cudaMemGetInfo` and `--vram-budget` (accounting for 450 MiB CUDA context + 512 MiB safety margin) and automatically offloads `token_refiner` (1,470 MiB BF16) to hugepage pinned RAM below 18 GiB.
-   [`native/src/models/h3/dit_weights.cpp`](../native/src/models/h3/dit_weights.cpp) · [`native/src/models/h3/dit_weights.cpp`](../native/src/models/h3/dit_weights.cpp) · [`native/src/models/h3/dit_weights.cpp`](../native/src/models/h3/dit_weights.cpp) · [`native/src/models/h3/dit_sampler.cpp`](../native/src/models/h3/dit_sampler.cpp)
+   [`native/src/models/h3/dit_weights.cpp`](../native/src/models/h3/dit_weights.cpp) · [`native/src/models/h3/dit_sampler.cpp`](../native/src/models/h3/dit_sampler.cpp)
 
 8. **Idle `stream_ring` Reuse for Offloaded BF16 Token Refiner (0 MiB Extra VRAM):** When `token_refiner` is pinned in host RAM on 6–16 GB GPUs, `run_refiner()` streams each BF16 linear (max 294 MiB `fc1`) through the already-allocated idle `b.stream_ring` buffer at 0 MiB additional VRAM cost.
    [`native/src/models/h3/dit.cpp`](../native/src/models/h3/dit.cpp)
@@ -46,10 +46,10 @@ Every single optimization, CUDA kernel technique, memory/PCIe streaming trick, q
    [`native/src/engine/engine.cpp:50-54`](../native/src/engine/engine.cpp#L50-L54) · [`native/src/engine/engine.cpp:511-514`](../native/src/engine/engine.cpp#L511-L514) · [`native/src/engine/engine.cpp:681-684`](../native/src/engine/engine.cpp#L681-L684) · [`native/src/models/h3/dit_sampler.cpp`](../native/src/models/h3/dit_sampler.cpp)
 
 10. **Lifetime-Aware Interval-Coloring VRAM Arena Placer (`place`):** Packs all DiT activation buffers across 7 render phases (`setup..head`) using largest-first, `first`-ascending greedy interval coloring into one single `cudaMalloc` (freeing before reallocating on resize) to eliminate allocator fragmentation.
-    [`native/src/core/arena.cpp:20-66`](../native/src/core/arena.cpp#L20-L66) · [`native/src/models/h3/dit_sampler.cpp`](../native/src/models/h3/dit_sampler.cpp) · [`native/src/models/h3/dit_sampler.cpp`](../native/src/models/h3/dit_sampler.cpp)
+    [`native/src/core/arena.cpp:20-66`](../native/src/core/arena.cpp#L20-L66) · [`native/src/models/h3/dit_sampler.cpp`](../native/src/models/h3/dit_sampler.cpp)
 
 11. **Disjoint-Tail `attn_workspace` Aliasing & Text-Sized `b.y` / `b.h2` Shrinking:** Splits `attn_workspace` into `[prefix | tail]` so `b.h1`, `b.codes_qkv`, reblock scratch, dense operands, and Spark workspace all alias in `prefix` while keeping `b.qkv` disjoint in `tail`; shrinks `b.y` and `b.h2` from full `rows` down to `text`-only size on fused-gate + fused-quantize paths.
-    [`native/src/models/h3/dit_sampler.cpp`](../native/src/models/h3/dit_sampler.cpp) · [`native/src/models/h3/dit_sampler.cpp`](../native/src/models/h3/dit_sampler.cpp) · [`native/src/models/h3/dit_sampler.cpp`](../native/src/models/h3/dit_sampler.cpp)
+    [`native/src/models/h3/dit_sampler.cpp`](../native/src/models/h3/dit_sampler.cpp)
 
 12. **Zero-Drift Dual-Mode `Bump` Sizer/Allocator (`measure()` vs `over()` + `fork()`/`take_max()`):** Uses the exact same C++ layout function both to compute peak byte size and to carve runtime pointers — with `fork()`/`take_max()` for disjoint phase aliasing — making size-calculation bugs structurally impossible.
     [`native/src/core/bump.h:13-40`](../native/src/core/bump.h#L13-L40)
@@ -120,10 +120,10 @@ Every single optimization, CUDA kernel technique, memory/PCIe streaming trick, q
     [`native/src/kernels/linear/w4a8_gemm.cu:24-46`](../native/src/kernels/linear/w4a8_gemm.cu#L24-L46) · [`native/src/kernels/linear/w4a8_gemm.cu:71-92`](../native/src/kernels/linear/w4a8_gemm.cu#L71-L92) · [`native/src/kernels/linear/w4a8_gemm.cu:126-343`](../native/src/kernels/linear/w4a8_gemm.cu#L126-L343)
 
 32. **Mega-Fused `AdaLN + Residual + Smooth + H_256 + Quant + r=32 lora_down` (Split-K HMMA + SMEM Aliasing):** Processes 16 rows/CTA (2 interleaved rows/warp doubling DRAM MLP) in 24.6 KB SMEM (4 CTAs/SM, 0 spills), overlapping `cp.async` loads of `L_down` with quantization and running split-K HMMA with `sRed` aliasing `sX` for both W4A4 and W4A8.
-    [`native/src/kernels/linear/int4_quant.cu:316-513`](../native/src/kernels/linear/int4_quant.cu#L316-L513) · [`native/src/kernels/linear/w4a8_quant.cu:61-251`](../native/src/kernels/linear/w4a8_quant.cu#L61-L251)
+    [`native/src/kernels/linear/int4_quant.cu:342-529`](../native/src/kernels/linear/int4_quant.cu#L342-L529)
 
 33. **CVT-Free IEEE-754 Magic-Number Rounding (`+1.5 × 2²³`) & Register + Warp-Shuffle Walsh-Hadamard:** Computes rounded two's-complement `s4`/`s8` directly from the low bits of `__fadd_rn(clamped, 12582912.0f)` (avoiding XU `F2I` stalls) right after an 8-point zero-shuffle register butterfly (`hadamard_local8`) + `__shfl_xor_sync` `H_64/H_128/H_256`.
-    [`native/src/kernels/linear/int4_common.cuh:55-93`](../native/src/kernels/linear/int4_common.cuh#L55-L93) · [`native/src/kernels/linear/int4_common.cuh:117-126`](../native/src/kernels/linear/int4_common.cuh#L117-L126) · [`native/src/kernels/linear/w4a8_quant.cu:43-55`](../native/src/kernels/linear/w4a8_quant.cu#L43-L55)
+    [`native/src/kernels/linear/int4_common.cuh:50-89`](../native/src/kernels/linear/int4_common.cuh#L50-L89) · [`native/src/kernels/linear/int4_common.cuh:111-145`](../native/src/kernels/linear/int4_common.cuh#L111-L145)
 
 34. **L2-Cache-Adaptive CTA Swizzling (`sm_86` vs `sm_89`) & Adaptive MLP Chunking:** Automatically switches between N-serpentine / `Swizzle<4>` on `<32 MiB` L2 GPUs (e.g. RTX 3090 6 MiB) and M-grouped / `Swizzle<8>` on `≥32 MiB` L2 GPUs (e.g. RTX 4090 72 MiB), and tunes MLP `swiglu_chunk` (`6144` vs `8192`) to match L2 capacity.
     [`native/src/kernels/linear/int4_common.cuh:235-256`](../native/src/kernels/linear/int4_common.cuh#L235-L256) · [`native/src/kernels/linear/int4_gemm.cu:861-873`](../native/src/kernels/linear/int4_gemm.cu#L861-L873) · [`native/src/kernels/linear/w4a8_gemm.cu:94-110`](../native/src/kernels/linear/w4a8_gemm.cu#L94-L110) · [`native/src/models/h3/dit_sampler.cpp`](../native/src/models/h3/dit_sampler.cpp)
@@ -147,7 +147,7 @@ Every single optimization, CUDA kernel technique, memory/PCIe streaming trick, q
     [`native/src/kernels/flash/flash.cu:23-39`](../native/src/kernels/flash/flash.cu#L23-L39) · [`native/src/kernels/flash/flash.cu:62-213`](../native/src/kernels/flash/flash.cu#L62-L213) · [`native/src/kernels/flash/flash.cu:303-341`](../native/src/kernels/flash/flash.cu#L303-L341) · [`native/src/kernels/flash/flash.cu:495-561`](../native/src/kernels/flash/flash.cu#L495-L561)
 
 41. **Non-FMA IEEE-754 Sampler Kernels Matching PyTorch/ComfyUI Float32 Arithmetic Bit-for-Bit:** Uses explicit `__fadd_rn` / `__fmul_rn` / `__fsub_rn` / `__fdiv_rn` in denoise masking, LCM, Euler, and CFG kernels so compiler FMA contraction never introduces divergence from reference FP32 math.
-    [`native/src/models/h3/kernels/dit_kernels.cu`](../native/src/models/h3/kernels/dit_kernels.cu)
+    [`native/src/models/common/sampler.cu`](../native/src/models/common/sampler.cu)
 
 ---
 
@@ -222,7 +222,7 @@ Every single optimization, CUDA kernel technique, memory/PCIe streaming trick, q
     [`native/src/engine/pack.cpp:438-699`](../native/src/engine/pack.cpp#L438-L699) · [`native/src/models/h3/dit_windowed.cpp`](../native/src/models/h3/dit_windowed.cpp)
 
 62. **Shared Leading-Condition Prefix Upload (`shared_prefix_len`) & Isolated Per-Window `ReblockCache`s:** Detects identical leading conditioning tensors across windows (uploading `<Picture 1..N>` to GPU once instead of W times) and isolates per-window host `ReblockCache`s so MultiDiffusion windows never clobber each other's Spark permutations (0 extra GPU VRAM).
-    [`native/src/models/h3/dit_windowed.cpp`](../native/src/models/h3/dit_windowed.cpp) · [`native/src/models/h3/dit_windowed.cpp`](../native/src/models/h3/dit_windowed.cpp)
+    [`native/src/models/h3/dit_windowed.cpp`](../native/src/models/h3/dit_windowed.cpp)
 
 63. **Unified Joint Video+Audio+Ref 3D RoPE Packing (`{1,4,4,4,4}` Cadence, `40 Hz` Ticks) & 5-Stream Philox RNG:** Packs video, audio (`5/3` time rescale to 40 Hz ticks), and reference streams into one unified 3D aspect-normalized RoPE coordinate space with bit-exact `piflow_sigmas` and 5 independent Philox-4x32-10 + Box-Muller RNG streams.
     [`native/src/engine/pack.cpp:37-143`](../native/src/engine/pack.cpp#L37-L143) · [`native/src/engine/pack.cpp:756-782`](../native/src/engine/pack.cpp#L756-L782)
@@ -231,59 +231,59 @@ Every single optimization, CUDA kernel technique, memory/PCIe streaming trick, q
     [`native/src/engine/media.cpp:74-191`](../native/src/engine/media.cpp#L74-L191) · [`native/src/engine/media.cpp:211-238`](../native/src/engine/media.cpp#L211-L238)
 
 65. **Exact Pillow 22-Bit Fixed-Point Lanczos, PyTorch Area Resize & `torchaudio` Polyphase Sinc (`std::jthread` Parallel):** Ports Pillow's `Resample.c` (including its `rows_first` pass-order heuristic), PyTorch's `area` pool, and `torchaudio`'s GCD-reduced polyphase sinc resampler operation-for-operation in parallel C++20 with zero Python dependencies.
-    [`native/src/models/h3/video_vae_plan.cpp`](../native/src/models/h3/video_vae_plan.cpp) · [`native/src/models/common/resample.cpp`](../native/src/models/common/resample.cpp)
+    [`native/src/models/common/fit.cpp`](../native/src/models/common/fit.cpp) · [`native/src/models/common/resample.cpp`](../native/src/models/common/resample.cpp)
 
 ---
 
 ## 7. Video VAE, 2D Image VAE, `pi-H3` DWD, Audio VAE & Qwen3-VL (16 tricks)
 
 66. **TileShare (`k=6`) ViT3D Video VAE Decoder with Voronoi-Q Compaction & Zero-Extra-VRAM Tail-Aliased FP32 Blend:** Runs layers 0–5 per tile, then deduplicates overlapping spatial tokens across layers 6–35 (~38.5% fewer QKV/out/FFN tokens) while attention gathers full-tile K/V and computes only Voronoi-owned Q rows; in 1 GiB micro-batched mode, places the exact FP32 blend accumulator in the unused tail of `buf_qkv` (0 extra VRAM, bit-exact with 24 GB).
-    [`native/src/models/h3/video_vae.cpp`](../native/src/models/h3/video_vae.cpp) · [`native/src/models/h3/video_vae.cpp`](../native/src/models/h3/video_vae.cpp) · [`native/src/models/h3/video_vae.cpp`](../native/src/models/h3/video_vae.cpp) · [`native/src/models/h3/kernels/video_vae_patch.cu`](../native/src/models/h3/kernels/video_vae_patch.cu)
+    [`native/src/models/h3/video_vae.cpp`](../native/src/models/h3/video_vae.cpp) · [`native/src/models/h3/kernels/video_vae_patch.cu`](../native/src/models/h3/kernels/video_vae_patch.cu)
 
 67. **Video VAE Load-Time ConvRot INT8 → Walsh-Hadamard W4A4 Converter (~25 ms, 6-Ratio Register MSE Clip Search):** Dequantizes ConvRot-256 INT8 decoder weights on GPU at load time, applies Walsh-Hadamard `H_128`/`H_64`, and runs a 6-ratio `{0.75..1.00}` MSE-optimal clip search entirely in registers with 0 persistent VRAM.
     [`native/src/models/h3/video_vae.cpp`](../native/src/models/h3/video_vae.cpp) · [`native/src/models/h3/kernels/video_vae_quant.cu`](../native/src/models/h3/kernels/video_vae_quant.cu)
 
 68. **Video VAE Fused W4A4 `DualSwiGLU+H_128+Quant`, Fused Attention `H_64+Quant` & Direct FP16 PV (`0.25` E4M3 V-Scale):** Keeps DualSwiGLU outputs in SMEM (zero `[M, 16384]` HBM round-trip), fuses `H_64` + INT4 quant directly into `attend_dec_quant_kernel`'s epilogue reusing `kv_smem`, and uses fixed `0.25` E4M3 V scaling (`[-1792, +1792]`) + direct FP16 `o_h[8][2]` PV accumulation on `sm_89+` (zero `v_scale` storage, 16 fewer regs).
-    [`native/src/models/h3/kernels/video_vae_w4a4.cu`](../native/src/models/h3/kernels/video_vae_w4a4.cu) · [`native/src/models/h3/kernels/video_vae_attn.cu`](../native/src/models/h3/kernels/video_vae_attn.cu) · [`native/src/models/h3/kernels/video_vae_attn.cu`](../native/src/models/h3/kernels/video_vae_attn.cu) · [`native/src/models/h3/kernels/video_vae_attn.cu`](../native/src/models/h3/kernels/video_vae_attn.cu)
+    [`native/src/models/h3/kernels/video_vae_w4a4.cu`](../native/src/models/h3/kernels/video_vae_w4a4.cu) · [`native/src/models/h3/kernels/video_vae_attn.cu`](../native/src/models/h3/kernels/video_vae_attn.cu)
 
 69. **Video VAE L2-Adaptive 4-Tile Attention Micro-Batching, Disjoint Phase-1/2 `Bump::fork()` & Resident/Ring/FFN-Slice Planner:** Slices quantized decoder attention into 4-tile batches on `≥32 MiB` L2 GPUs (keeping the ~45 MiB attention workspace L2-hot and cutting 24 GB peak scratch by ~215 MiB), overlaps ViT and stitch/canvas scratch via `Bump::fork()`, holds only one temporal chunk's latent (`O(1)` VRAM for 60s+ clips), and degrades gracefully from resident 36L down to 2-slot Ring + `B=1` + `ff_slice=1`.
-    [`native/src/models/h3/video_vae.cpp`](../native/src/models/h3/video_vae.cpp) · [`native/src/models/h3/video_vae.cpp`](../native/src/models/h3/video_vae.cpp)
+    [`native/src/models/h3/video_vae.cpp`](../native/src/models/h3/video_vae.cpp)
 
 70. **Video VAE Encoder Outlier-Aware Mixed-Precision, Fused Moment Chaining & `buf_short` Tail Aliasing:** Keeps `encoder.down.0.block.0.conv1` in FP16 (`pix_norm max/rms = 16.9×`) while running all other 3×3×3 convs in ConvRot INT8, chains online GroupNorm moments from each conv directly into the next, aliases `nin_shortcut` (`buf_short`) inside level-0's `buf_prep` tail (saving 136–272 MiB), and adapts tile batching (`B=16→1` sheets, `B=2→1` guide).
-    [`native/src/models/h3/video_vae_enc.cu`](../native/src/models/h3/video_vae_enc.cu) · [`native/src/models/h3/video_vae_enc.cu`](../native/src/models/h3/video_vae_enc.cu) · [`native/src/models/h3/video_vae_enc.cu`](../native/src/models/h3/video_vae_enc.cu)
+    [`native/src/models/h3/video_vae_encode.cpp`](../native/src/models/h3/video_vae_encode.cpp)
 
 71. **Native 2D `MiniMaxH3ImageVAE` (0 Persistent VRAM, Resident/Ring Auto-Plan, In-Place `f16↔bf16` FlashAttention Bridge):** Decodes `--frames 1` stills via a 24L × 1024d FP16 ViT living in pinned host RAM (0 persistent VRAM, auto-choosing resident vs 2-slot Ring and `B_max ∈ {32..1}`), converting QKV/attn `f16↔bf16` *in place* to drive Tensor Core `flash::attend` with zero extra copy buffer (8.2–8.7× faster than 3D Video VAE, −68% 16 px grid).
-    [`native/src/models/h3/image_vae.cu`](../native/src/models/h3/image_vae.cu) · [`native/src/models/h3/image_vae.cu`](../native/src/models/h3/image_vae.cu) · [`native/src/models/h3/image_vae.cu`](../native/src/models/h3/image_vae.cu)
+    [`native/src/models/h3/image_vae.cpp`](../native/src/models/h3/image_vae.cpp) · [`native/src/models/h3/kernels/image_vae_kernels.cu`](../native/src/models/h3/kernels/image_vae_kernels.cu)
 
 72. **Decoder-Free Stanford `pi-H3` 544-Tensor Overlay Loader & `SolH3DWDHead` 2-Slot Temporal Ring Pixel Refiner:** Overlays full-rank DiT weights + folds rank-64 LoRAs automatically, then bypasses the 2.4B Video VAE entirely via an 8-block `NonCausalViT3DDecoder` running on a 2-slot temporal ring (`k_ring=2`, `k_block_t=5`, O(1) VRAM) with one unified 4-warp ~9 KB SMEM 0-spill rectangular indexed FlashAttention-2 kernel handling both shifted spatio-temporal windows and global/register tokens.
-    [`native/src/models/h3/dit_weights.cpp`](../native/src/models/h3/dit_weights.cpp) · [`native/src/models/h3/kernels/dwd_head_kernels.cu`](../native/src/models/h3/kernels/dwd_head_kernels.cu) · [`native/src/models/h3/kernels/dwd_head_kernels.cu`](../native/src/models/h3/kernels/dwd_head_kernels.cu) · [`native/src/models/h3/kernels/dwd_head_kernels.cu`](../native/src/models/h3/kernels/dwd_head_kernels.cu)
+    [`native/src/models/h3/dit_weights.cpp`](../native/src/models/h3/dit_weights.cpp) · [`native/src/models/h3/dwd_head.cpp`](../native/src/models/h3/dwd_head.cpp) · [`native/src/models/h3/kernels/dwd_kernels.cu`](../native/src/models/h3/kernels/dwd_kernels.cu)
 
 73. **Audio VAE Exact-Receptive-Field Halo Chunking (`≤ 421 MiB` Decode / `≤ 550 MiB` Encode at 60 s):** Exploits the exact BigVGAN decoder receptive field (30.8 steps → 256-step cores + 32-step halos) and DAC encoder receptive field (9,317 samples → 200-step cores + 12-step halos) to keep audio VRAM flat even on 60-second stereo tracks with zero seam error.
-    [`native/src/models/h3/audio_vae.cpp`](../native/src/models/h3/audio_vae.cpp) · [`native/src/models/h3/audio_vae.cpp`](../native/src/models/h3/audio_vae.cpp) · [`native/src/models/h3/audio_vae.cpp`](../native/src/models/h3/audio_vae.cpp) · [`native/src/models/h3/audio_vae.cpp`](../native/src/models/h3/audio_vae.cpp)
+    [`native/src/models/h3/audio_vae.cpp`](../native/src/models/h3/audio_vae.cpp)
 
 74. **Zero-Persistent-VRAM Borrowed-Scratch Audio VAE + `[taps, out, in]` GEMM Repacking + Precomputed `exp(alpha)`/`inv_beta`:** Holds audio encoder & BigVGAN weights in pinned RAM (0 persistent VRAM), repacks Conv1d/ConvTranspose1d into `[taps, out, in]` for strided batched cuBLASLt GEMMs, precomputes `exp(alpha)` & `1/(exp(beta)+1e-9)` at load time, fuses `UpSample1d + SnakeBeta`, and folds head-mean + 8-lane channel-pool directly into the encoder's causal attention kernel.
-    [`native/src/models/h3/audio_vae.cpp`](../native/src/models/h3/audio_vae.cpp) · [`native/src/models/h3/audio_vae.cpp`](../native/src/models/h3/audio_vae.cpp) · [`native/src/models/h3/audio_vae.cpp`](../native/src/models/h3/audio_vae.cpp) · [`native/src/models/h3/audio_vae.cpp`](../native/src/models/h3/audio_vae.cpp)
+    [`native/src/models/h3/audio_vae.cpp`](../native/src/models/h3/audio_vae.cpp)
 
 75. **Qwen3-VL 32B 50-Layer Truncation, Host-Side `mmap` Embed Gather & Pure-T2I/T2V Vision Tower Skip:** Stops at layer 50 (of 64), gathers `model.embed_tokens.weight` rows directly from `mmap` on host RAM (never uploading the ~1.5 GB embedding table to GPU), and skips streaming all vision tower pieces completely when rendering pure text prompts.
-    [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp) · [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp) · [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp)
+    [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp)
 
 76. **Qwen3-VL Balanced 3-Piece (INT8) vs 5-Piece (W4) Vision Splitting & Independent-Span Chunking:** Splits the 27-block ViT + 3 DeepStack mergers into 5 balanced pieces (`≤ 241 MiB`) in W4 mode so vision never inflates `Ring::slot_bytes` past the 262 MiB W4 LM layer, and partitions independent block-diagonal vision spans into `≤ 4096`/`8192`-patch chunks while keeping `b.x` resident so every weight piece streams once.
-    [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp) · [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp) · [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp)
+    [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp)
 
 77. **Qwen3-VL On-the-Fly Group-32 Asymmetric W4 Quantizer + Per-32 MiB `MADV_DONTNEED` Disk Cache + Once-Per-Layer Unpack:** Packs INT8 weights to `w4g32` (`{1.0, 0.92}` MSE clipping) across 12 CPU threads, evicts OS page cache every 32 MiB chunk on reload (`MADV_DONTNEED`) so 16 GB hosts never bloat, and unpacks 8 weights/thread into INT8 once outside the row-chunk loop.
-    [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp) · [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp) · [`native/src/models/qwen3vl/kernels/qwen3vl_kernels.cu`](../native/src/models/qwen3vl/kernels/qwen3vl_kernels.cu) · [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp)
+    [`native/src/models/qwen3vl/qwen3vl_weights.cpp`](../native/src/models/qwen3vl/qwen3vl_weights.cpp) · [`native/src/models/qwen3vl/kernels/qwen3vl_kernels.cu`](../native/src/models/qwen3vl/kernels/qwen3vl_kernels.cu) · [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp)
 
 78. **Qwen3-VL 60% Host-RAM Pin Guard + 2-Slot Pinned Bounce Streamer:** Refuses to pin the 15–26 GB text checkpoint if it exceeds 60% of host RAM or leaves `<2 GiB` available (preventing OOM-kills on 16–32 GB desktops), falling back automatically to hugepage `Pageable` RAM streamed through a 2-slot pinned bounce buffer overlapping `memcpy` + PCIe H2D with GPU layer compute.
-    [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp) · [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp)
+    [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp)
 
 79. **Qwen3-VL 3-Phase Disjoint `lm_work` Aliasing, Single-Slot KV Compression & Long-Clip `ds1`/`ds2` Offload:** Aliases attention, MLP `gate_up`, and MLP `down` scratch inside one `lm_work` region (plus `normed`/`out` aliasing `gate_up` at offset 0), shrinks `prefix_kv` from 50 layers to 1 slot when KV isn't cached across clips, and offloads DeepStack `ds1`/`ds2` buffers to host on 20–60 s clips (keeping 60 s peak `<2,000 MiB` bit-identically).
-    [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp) · [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp) · [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp)
+    [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp)
 
 80. **Qwen3-VL Sheet `<Picture 1..N>` KV Prefix Cache, Multi-Clip Packing & Subsampled 64-Query PCRG Saliency Capture:** Caches reference sheet KV prefixes keyed by pixel digest + grids + `vision_keep` (0.0 ms re-encode across prompts), packs multiple clips per 50-layer weight sweep via `clips_per_pass`, and captures L24+L40 PCRG saliency in `<15 ms` even on 900-token prompts by striding to `≤ 64` prompt queries.
-    [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp) · [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp) · [`native/src/models/qwen3vl/kernels/qwen3vl_kernels.cu`](../native/src/models/qwen3vl/kernels/qwen3vl_kernels.cu)
+    [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp) · [`native/src/models/qwen3vl/kernels/qwen3vl_kernels.cu`](../native/src/models/qwen3vl/kernels/qwen3vl_kernels.cu)
 
 81. **Zero-Dependency C++ Qwen2 BPE Tokenizer (Streaming SAX Parser, Pure C++ UAX #15 NFC & Hand-Written 7-Alt Regex FSM):** Streams 151K vocab entries via `VocabSax` (avoiding 300K DOM allocations), implements algorithmic Hangul + binary-searched Unicode NFC with an ASCII fast-path, and runs a hand-coded 7-alternative Qwen2 pre-tokenizer FSM + `constexpr` byte-to-UTF-8 table with zero ICU/Python/regex dependencies.
-    [`native/src/models/qwen3vl/tokenizer.cpp`](../native/src/models/qwen3vl/tokenizer.cpp) · [`native/src/models/qwen3vl/tokenizer.cpp`](../native/src/models/qwen3vl/tokenizer.cpp) · [`native/src/models/qwen3vl/tokenizer.cpp`](../native/src/models/qwen3vl/tokenizer.cpp)
+    [`native/src/models/common/tokenizer.cpp`](../native/src/models/common/tokenizer.cpp)
 
 ---
 
