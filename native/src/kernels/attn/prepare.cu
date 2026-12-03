@@ -356,7 +356,16 @@ void prepare(const Source& src, const std::int32_t* order, int rows, int heads, 
 }
 
 std::size_t dense_bytes(Path path, int rows, int heads) {
-  const std::size_t tiles = div_up(rows, tile), rows_p = tiles * tile, h = heads, eight = is_8bit(path);
+  const std::size_t tiles = div_up(rows, tile), rows_p = tiles * tile, h = heads;
+  if (path == Path::mma_fp4) {
+    return round_up(h * rows_p * (head_dim / 2), 256) + round_up(h * rows_p * head_dim, 256) +
+           round_up(h * rows_p * 8, 256) + round_up(h * tiles * 2 * tile * 4, 256) +
+           round_up(h * tiles * head_dim * 4, 256) + round_up(h * tiles * head_dim * 4, 256) +
+           round_up(h * head_dim * 4, 256) + round_up(h * tiles * head_dim * 4, 256) +
+           round_up(h * head_dim * 4, 256) + round_up(h * tiles * head_dim * 4, 256) +
+           round_up(h * head_dim * 4, 256);
+  }
+  const std::size_t eight = is_8bit(path);
   return round_up(h * rows_p * head_dim, 256) + round_up(h * rows_p * head_dim * v_bytes(path), 256) + round_up(h * rows_p * 8, 256) +
          round_up(h * tiles * head_dim * 4, 256) + round_up(h * head_dim * 4, 256) + eight * (round_up(h * tiles * head_dim * 4, 256) + round_up(h * head_dim * 4, 256));
 }
@@ -370,6 +379,20 @@ DenseOperands carve_dense(Path path, void* workspace, int rows, int heads) {
     return p;
   };
   DenseOperands ops;
+  if (path == Path::mma_fp4) {
+    ops.k = reinterpret_cast<std::int8_t*>(take(h * rows_p * (head_dim / 2)));
+    ops.v = take(h * rows_p * head_dim);
+    ops.k_scale = reinterpret_cast<float2*>(take(h * rows_p * 8));
+    ops.k_sf = reinterpret_cast<std::uint32_t*>(take(h * tiles * 2 * tile * 4));
+    ops.v_sf = reinterpret_cast<std::uint32_t*>(take(h * tiles * head_dim * 4));
+    ops.k_sum = reinterpret_cast<float*>(take(h * tiles * head_dim * 4));
+    ops.k_mean = reinterpret_cast<float*>(take(h * head_dim * 4));
+    ops.v_peak = reinterpret_cast<float*>(take(h * tiles * head_dim * 4));
+    ops.v_scale = reinterpret_cast<float*>(take(h * head_dim * 4));
+    ops.v_sum = reinterpret_cast<float*>(take(h * tiles * head_dim * 4));
+    ops.v_mean = reinterpret_cast<float*>(take(h * head_dim * 4));
+    return ops;
+  }
   ops.k = reinterpret_cast<std::int8_t*>(take(h * rows_p * head_dim));
   ops.v = take(h * rows_p * head_dim * v_bytes(path));
   ops.k_scale = reinterpret_cast<float2*>(take(h * rows_p * 8));
@@ -388,6 +411,7 @@ void prepare_dense(Path path, const Source& src, const std::int32_t* order, int 
     case Path::mma_int8_f16: return prepare<Path::mma_int8_f16>(src, order, rows, heads, ops, stream);
     case Path::mma_fp8: return prepare<Path::mma_fp8>(src, order, rows, heads, ops, stream);
     case Path::mma_int8: return prepare<Path::mma_int8>(src, order, rows, heads, ops, stream);
+    case Path::mma_fp4: return prepare_dense_fp4(fp4_use_full_pv(), src, order, rows, heads, ops, stream);
   }
 }
 

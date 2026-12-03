@@ -25,6 +25,12 @@ T choose(const char* key, const std::optional<T>& override_, T fallback, const F
                                  cc_label(facts.cc) + "); use --quant dit=w4a8 for INT4 checkpoints or --quant dit=int8");
       }
     }
+    if constexpr (std::is_same_v<T, attn::Path>) {
+      if (*override_ == attn::Path::mma_fp4) {
+        throw std::runtime_error(std::string(key) + "=mma_fp4 requires Blackwell (sm_120 / sm_121; detected " +
+                                 cc_label(facts.cc) + "); use --quant dense=fp8 or --quant dense=int8");
+      }
+    }
     throw std::runtime_error(std::string(key) + "=" + std::string(label(*override_)) + " is not supported on compute capability " +
                              cc_label(facts.cc));
   }
@@ -85,6 +91,9 @@ bool supported(linear::Format format, linear::Path path, const Facts& facts) {
     return (path == linear::Path::base || path == linear::Path::w4a8) && facts.has_fp4;
   return !(format == linear::Format::int4 && path == linear::Path::base && facts.cc >= 90);
 }
-bool supported(attn::Path path, const Facts& facts) { return path != attn::Path::mma_fp8 || facts.has_fp8; }
+bool supported(attn::Path path, const Facts& facts) {
+  if (path == attn::Path::mma_fp4) return facts.has_fp4;
+  return path != attn::Path::mma_fp8 || facts.has_fp8;
+}
 
 }

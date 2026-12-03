@@ -161,8 +161,13 @@ int main() {
                 q2.video_vae_decode == engine::vae_int8_file && !q2.is_vae_encode_int8,
             "incremental quant updates (h3_set path) and case-insensitivity");
     require(parse({"quant=dense=f16"}).overrides.dense == attn::Path::mma_int8_f16 &&
+                parse({"quant=dense=fp4"}).overrides.dense == attn::Path::mma_fp4 &&
+                parse({"quant=dense=nvfp4"}).overrides.dense == attn::Path::mma_fp4 &&
+                parse({"dense=fp4"}).overrides.dense == attn::Path::mma_fp4 &&
+                parse({"dense=nvfp4"}).overrides.dense == attn::Path::mma_fp4 &&
+                parse({"dense=mma_fp4"}).overrides.dense == attn::Path::mma_fp4 &&
                 parse({"quant=vae_dec=int4"}).is_vae_decode_int4,
-            "quant=dense=f16 and quant=vae_dec=int4");
+            "quant=dense=f16|fp4|nvfp4, dense=fp4|mma_fp4, and quant=vae_dec=int4");
     require(parse({"quant=dit=int4"}).overrides.weights == linear::Format::int4 &&
                 parse({"quant=DIT=INT4"}).overrides.weights == linear::Format::int4 &&
                 parse({"quant=dit=w4a8"}).overrides.weights == linear::Format::int4 &&
@@ -174,7 +179,7 @@ int main() {
             "quant=dit=int4/w4a8, weights=int4, and w4a4_weights parse cleanly");
     for (const char* bad_quant : {"quant=", "quant=on", "quant=dit=", "quant==int8", "quant=dit=int8=extra",
                                   "quant=foo=int8", "quant=vae-enc=fp4", "quant=vae-dec=fp4", "quant=vae-dec=fp16", "quant=dit=fp8",
-                                  "quant=dense=fp4", "quant=dense=bf16", "quant=sparse=f16",
+                                  "quant=dense=bf16", "quant=sparse=f16", "quant=sparse=fp4",
                                   "quant=text=fp16", "quant=audio=int8"}) {
       expect_rejected(bad_quant, "quant");
     }
@@ -284,7 +289,7 @@ int main() {
     expect_rejected("lora=x:abc", "lora");
     expect_rejected("knots=1,2", "knots");
     for (const char* pair : {"lora=", "lora=x:1:merge", "lora=x:1:fold:1", "lora=x:inf", "device=-1", "device=x", "weights=fp8", "linear=fast",
-                             "dense=sage", "sparse=sage", "residency=drop", "sampler=ddim", "shift=12",
+                             "dense=sage", "sparse=sage", "sparse=fp4", "sparse=nvfp4", "sparse=mma_fp4", "residency=drop", "sampler=ddim", "shift=12",
                              "shift=12/0", "shift=a/3", "megapixels=0", "megapixels=nan",
                              "guide_megapixels=0", "guide_megapixels=-0.5", "guide_megapixels=nan", "guide_megapixels=inf", "guide_megapixels=abc", "guide_megapixels=",
                              "sheet_megapixels=0", "sheet_megapixels=-1", "sheet_megapixels=nan", "sheet_megapixels=inf", "sheet_megapixels=abc", "sheet_megapixels=",

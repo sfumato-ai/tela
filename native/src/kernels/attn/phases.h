@@ -47,6 +47,12 @@ struct DenseOperands {
   float* v_scale = nullptr;
   std::int8_t* q = nullptr;
   float* q_scale = nullptr;
+
+  std::uint32_t* k_sf = nullptr;
+  std::uint32_t* v_sf = nullptr;
+  float* v_sum = nullptr;
+  float* v_mean = nullptr;
+  std::uint32_t* q_sf = nullptr;
 };
 
 struct Shape {
@@ -62,6 +68,13 @@ void prepare_dense(Path path, const Source& src, const std::int32_t* order, int 
                    cudaStream_t stream);
 void run_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
                Shape shape, __nv_bfloat16* out, cudaStream_t stream);
+
+bool fp4_use_full_pv();
+Shape pick_shape_fp4(const Device& device, bool full_pv);
+void prepare_dense_fp4(bool full_pv, const Source& src, const std::int32_t* order, int rows, int heads,
+                       const DenseOperands& ops, cudaStream_t stream);
+void run_dense_fp4(bool full_pv, const Source& src, const std::int32_t* order, int rows, int heads,
+                   const DenseOperands& ops, Shape shape, __nv_bfloat16* out, cudaStream_t stream);
 
 struct SparkArgs {
   int rows = 0, heads = 0;

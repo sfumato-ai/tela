@@ -3,6 +3,7 @@
 #include "kernels/attn/rows.cuh"
 #include "kernels/attn/spark/layout.cuh"
 #include "kernels/attn/spark/reblock.h"
+#include "kernels/linear/nvfp4_format.h"
 
 #include "core/check.h"
 #include "core/math.h"
@@ -21,14 +22,41 @@ constexpr int warps = 8, threads = warps * 32;
 constexpr int vt_stride = tile / 4 + 1;  // 17 uint32 words per channel: bank-conflict-free 64x128 transpose
 
 __host__ __device__ constexpr bool is_8bit(Path path) { return path != Path::mma_int8_f16; }
-__host__ __device__ constexpr float dense_v_max(Path path) { return path == Path::mma_fp8 ? spark::fp8_v_max : 127.f; }
+__host__ __device__ constexpr float dense_v_max(Path path, bool fp4_full_pv = true) {
+  if (path == Path::mma_fp4) return fp4_full_pv ? (6.f * 256.f) : spark::fp8_v_max;
+  return path == Path::mma_fp8 ? spark::fp8_v_max : 127.f;
+}
 
 __device__ __forceinline__ std::uint8_t dense_v_code(Path path, float x) {
-  if (path == Path::mma_fp8) {
+  if (path == Path::mma_fp8 || path == Path::mma_fp4) {
     const float clamped = fmaxf(-spark::fp8_v_max, fminf(spark::fp8_v_max, x));
     return __nv_cvt_float_to_fp8(clamped, __NV_SATFINITE, __NV_E4M3);
   }
   return std::uint8_t(std::int8_t(max(-127, min(127, __float2int_rn(x)))));
+}
+
+__device__ __forceinline__ void quantize_row_nvfp4_portable(const float (&x)[4], int lane, std::int8_t* dst_codes,
+                                                            std::uint32_t& sf0_out, std::uint32_t& sf1_out,
+                                                            float& s2_out) {
+  float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+  float bmax = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
+  bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 2));
+  float rmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 4));
+  rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 8));
+  rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 16));
+  const float s2 = fmaxf(rmax * (1.f / (6.f * 256.f)), 1e-12f);
+  s2_out = s2;
+  const std::uint8_t sf = linear::nvfp4::encode_ue4m3(bmax / (6.f * s2));
+  const float eff = linear::nvfp4::decode_ue4m3(sf) * s2;
+  const float inv = eff > 0.f ? (1.f / eff) : 0.f;
+  const std::uint32_t p0 = linear::nvfp4::pack_e2m1_pair(linear::nvfp4::encode_e2m1(x[0] * inv),
+                                                         linear::nvfp4::encode_e2m1(x[1] * inv));
+  const std::uint32_t p1 = linear::nvfp4::pack_e2m1_pair(linear::nvfp4::encode_e2m1(x[2] * inv),
+                                                         linear::nvfp4::encode_e2m1(x[3] * inv));
+  const std::uint32_t lo16 = p0 | (p1 << 8);
+  const std::uint32_t hi16 = __shfl_xor_sync(0xffffffffu, lo16, 1);
+  if ((lane & 1) == 0) *reinterpret_cast<std::uint32_t*>(dst_codes + 2 * lane) = lo16 | (hi16 << 16);
+  pack_nvfp4_warp_sf(static_cast<std::uint32_t>(sf), sf0_out, sf1_out);
 }
 
 __device__ __forceinline__ std::int8_t s8_to_e4m3(std::int8_t q) {
@@ -211,8 +239,8 @@ template <Path path, bool reuse_v_scale, bool is_tail>
 __global__ void __launch_bounds__(warps * 32)
     dense_scatter_kernel(const __nv_bfloat16* src_a, const __nv_bfloat16* src_b, const __nv_bfloat16* q_norm,
                          const __nv_bfloat16* k_norm, const __nv_bfloat16* rope, float eps, int start_row, int count,
-                         int rows, int queries, int heads, int tiles, const std::int32_t* dense_inv, DenseOperands ops,
-                         __nv_bfloat16* v_bf16_tmp, float* v_peak_next) {
+                         int rows, int queries, int heads, int tiles, bool fp4_full_pv, const std::int32_t* dense_inv,
+                         DenseOperands ops, __nv_bfloat16* v_bf16_tmp, float* v_peak_next) {
   __shared__ float v_smem[4][head_dim];
   const int blk_r0 = blockIdx.x * tile, h = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -231,17 +259,30 @@ __global__ void __launch_bounds__(warps * 32)
     const int e = start_row + local_r;
     const int r = dense_inv[std::size_t(h) * rows + e];
     const int t = r / tile, key = r % tile;
-    const int slot = is_8bit(path) ? slot_of(key) : key;
+    const int slot = (path == Path::mma_fp4) ? (fp4_full_pv ? slot_of_fp4(key) : slot_of(key))
+                                             : (is_8bit(path) ? slot_of(key) : key);
 
     if (!is_tail && e < queries) {
       float qx[4];
       load_chunk_qk(src_a, 0, local_r, e, h, heads, q_norm, rope, eps, lane, qx);
       rotate(qx, lane);
-      const float a = warp_absmax4(qx);
-      const float inv = a > 0.f ? 127.f / a : 0.f;
-      *reinterpret_cast<uint32_t*>(ops.q + (std::size_t(h) * rows + r) * head_dim + 4 * lane) =
-          pack_s8x4(qx[0] * inv, qx[1] * inv, qx[2] * inv, qx[3] * inv);
-      if (lane == 0) ops.q_scale[std::size_t(h) * rows + r] = a * (spark::scale_log2 / 127.f);
+      if constexpr (path == Path::mma_fp4) {
+        std::uint32_t sf0 = 0u, sf1 = 0u;
+        float s2 = 0.f;
+        const std::size_t q_row = std::size_t(h) * rows + r;
+        quantize_row_nvfp4_portable(qx, lane, ops.q + q_row * (head_dim / 2), sf0, sf1, s2);
+        if (lane == 0) {
+          ops.q_sf[q_row * 2 + 0] = sf0;
+          ops.q_sf[q_row * 2 + 1] = sf1;
+          ops.q_scale[q_row] = s2 * spark::scale_log2;
+        }
+      } else {
+        const float a = warp_absmax4(qx);
+        const float inv = a > 0.f ? 127.f / a : 0.f;
+        *reinterpret_cast<uint32_t*>(ops.q + (std::size_t(h) * rows + r) * head_dim + 4 * lane) =
+            pack_s8x4(qx[0] * inv, qx[1] * inv, qx[2] * inv, qx[3] * inv);
+        if (lane == 0) ops.q_scale[std::size_t(h) * rows + r] = a * (spark::scale_log2 / 127.f);
+      }
     } else if (lane == 0) {
       ops.q_scale[std::size_t(h) * rows + r] = -1.f;
     }
@@ -253,12 +294,24 @@ __global__ void __launch_bounds__(warps * 32)
       else load_chunk_qk(src_a, 1, local_r, e, h, heads, k_norm, rope, eps, lane, kx);
       kx[0] -= mean.x, kx[1] -= mean.y, kx[2] -= mean.z, kx[3] -= mean.w;
       rotate(kx, lane);
-      const float a = warp_absmax4(kx);
-      const float inv = a > 0.f ? 127.f / a : 0.f, scale = a / 127.f;
       const std::size_t at = (std::size_t(h) * tiles + t) * tile + slot;
-      *reinterpret_cast<uint32_t*>(ops.k + at * head_dim + 4 * lane) =
-          pack_s8x4(kx[0] * inv, kx[1] * inv, kx[2] * inv, kx[3] * inv);
-      if (lane == 0) ops.k_scale[at] = make_float2(scale, -12582912.f * scale);
+      if constexpr (path == Path::mma_fp4) {
+        std::uint32_t sf0 = 0u, sf1 = 0u;
+        float s2 = 0.f;
+        quantize_row_nvfp4_portable(kx, lane, ops.k + at * (head_dim / 2), sf0, sf1, s2);
+        if (lane == 0) {
+          const std::size_t sf_base = (std::size_t(h) * tiles + t) * (2 * tile);
+          ops.k_sf[sf_base + slot] = sf0;
+          ops.k_sf[sf_base + tile + slot] = sf1;
+          ops.k_scale[at] = make_float2(s2, 0.f);
+        }
+      } else {
+        const float a = warp_absmax4(kx);
+        const float inv = a > 0.f ? 127.f / a : 0.f, scale = a / 127.f;
+        *reinterpret_cast<uint32_t*>(ops.k + at * head_dim + 4 * lane) =
+            pack_s8x4(kx[0] * inv, kx[1] * inv, kx[2] * inv, kx[3] * inv);
+        if (lane == 0) ops.k_scale[at] = make_float2(scale, -12582912.f * scale);
+      }
     }
 
     const uint2 vraw = is_tail
@@ -283,35 +336,47 @@ __global__ void __launch_bounds__(warps * 32)
 }
 
 __global__ void __launch_bounds__(head_dim)
-    dense_save_stats_kernel(const float* src_k_mean, const float* v_peak_next, float* ops_v_scale,
+    dense_save_stats_kernel(const float* src_k_mean, const float* v_peak_next, float* ops_v_scale, float* ops_v_mean,
                             float* lagged_k_mean, float* lagged_v_peak, bool write_ops_vscale, float v_div) {
   const int h = blockIdx.x, d = threadIdx.x;
   const int idx = h * head_dim + d;
   if (lagged_k_mean && src_k_mean) lagged_k_mean[idx] = src_k_mean[idx];
   const float pk = v_peak_next[idx];
   if (lagged_v_peak) lagged_v_peak[idx] = pk;
-  if (write_ops_vscale && ops_v_scale) ops_v_scale[idx] = pk > 0.f ? pk / v_div : 1.f;
+  if (write_ops_vscale && ops_v_scale) ops_v_scale[idx] = pk > 0.f ? fmaxf(pk / v_div, 1e-12f) : 1.f;
+  if (ops_v_mean) ops_v_mean[idx] = 0.f;
 }
 
 template <Path path>
 __global__ void __launch_bounds__(warps * 32)
-    dense_pad_last_tile_kernel(int rows, int tiles, DenseOperands ops) {
+    dense_pad_last_tile_kernel(int rows, int tiles, bool fp4_full_pv, DenseOperands ops) {
   const int h = blockIdx.x;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int t = tiles - 1;
   const int rem = rows - t * tile;
   for (int key = rem + warp; key < tile; key += warps) {
-    const int slot = is_8bit(path) ? slot_of(key) : key;
+    const int slot = (path == Path::mma_fp4) ? (fp4_full_pv ? slot_of_fp4(key) : slot_of(key))
+                                             : (is_8bit(path) ? slot_of(key) : key);
     const std::size_t at = (std::size_t(h) * tiles + t) * tile + slot;
-    *reinterpret_cast<uint32_t*>(ops.k + at * head_dim + 4 * lane) = 0u;
-    if (lane == 0) ops.k_scale[at] = make_float2(0.f, -3e38f);
+    if constexpr (path == Path::mma_fp4) {
+      if ((lane & 1) == 0) *reinterpret_cast<uint32_t*>(ops.k + at * (head_dim / 2) + 2 * lane) = 0u;
+      if (lane == 0) {
+        const std::size_t sf_base = (std::size_t(h) * tiles + t) * (2 * tile);
+        ops.k_sf[sf_base + slot] = 0u;
+        ops.k_sf[sf_base + tile + slot] = 0u;
+        ops.k_scale[at] = make_float2(0.f, -3e38f);
+      }
+    } else {
+      *reinterpret_cast<uint32_t*>(ops.k + at * head_dim + 4 * lane) = 0u;
+      if (lane == 0) ops.k_scale[at] = make_float2(0.f, -3e38f);
+    }
   }
 }
 
 template <Path path>
 __global__ void __launch_bounds__(warps * 32)
     dense_quantize_v_from_bf16_kernel(const __nv_bfloat16* v_bf16_tmp, const std::int32_t* dense_order, int rows,
-                                      int heads, int tiles, DenseOperands ops) {
+                                      int heads, int tiles, bool fp4_full_pv, DenseOperands ops) {
   const int h = blockIdx.x, t = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int t0 = t * tile, len = min(tile, rows - t0);
@@ -341,10 +406,60 @@ __global__ void __launch_bounds__(warps * 32)
       *reinterpret_cast<uint2*>(smem.sv + key * head_dim + 4 * lane) = vraw;
     }
     __syncthreads();
+    if constexpr (path == Path::mma_fp4) {
+      if (fp4_full_pv) {
+        uint32_t vq[8];
+        if (tid < head_dim) {
+          const float vs2 = ops.v_scale[h * head_dim + tid];
+          const float inv_6s2 = 1.f / (6.f * vs2);
+          std::uint32_t sf_word = 0u;
+#pragma unroll
+          for (int b = 0; b < 4; ++b) {
+            float v[16];
+            float bmax = 0.f;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+              const int idx = b * 16 + j;
+              v[j] = idx < len ? __bfloat162float(smem.sv[idx * head_dim + tid]) : 0.f;
+              bmax = fmaxf(bmax, fabsf(v[j]));
+            }
+            const std::uint8_t sf = linear::nvfp4::encode_ue4m3(bmax * inv_6s2);
+            sf_word |= std::uint32_t(sf) << (8 * b);
+            const float eff = linear::nvfp4::decode_ue4m3(sf) * vs2;
+            const float inv = eff > 0.f ? (1.f / eff) : 0.f;
+            std::uint32_t w0 = 0u, w1 = 0u;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              w0 |= std::uint32_t(linear::nvfp4::pack_e2m1_pair(linear::nvfp4::encode_e2m1(v[2 * j] * inv),
+                                                                linear::nvfp4::encode_e2m1(v[2 * j + 1] * inv)))
+                    << (8 * j);
+              w1 |= std::uint32_t(linear::nvfp4::pack_e2m1_pair(linear::nvfp4::encode_e2m1(v[8 + 2 * j] * inv),
+                                                                linear::nvfp4::encode_e2m1(v[8 + 2 * j + 1] * inv)))
+                    << (8 * j);
+            }
+            vq[b * 2 + 0] = w0;
+            vq[b * 2 + 1] = w1;
+          }
+          ops.v_sf[(std::size_t(h) * tiles + t) * head_dim + tid] = sf_word;
+        }
+        __syncthreads();
+        constexpr int k_fp4_vt_stride = 9;
+        if (tid < head_dim) {
+#pragma unroll
+          for (int g = 0; g < 8; ++g) smem.vt[tid * k_fp4_vt_stride + g] = vq[g];
+        }
+        __syncthreads();
+        auto* out = static_cast<unsigned char*>(ops.v) + (std::size_t(h) * tiles + t) * (head_dim * (tile / 2));
+        const int ch = tid >> 1, half = tid & 1;
+        const uint32_t* p = smem.vt + ch * k_fp4_vt_stride + half * 4;
+        *reinterpret_cast<uint4*>(out + ch * (tile / 2) + half * 16) = make_uint4(p[0], p[1], p[2], p[3]);
+        return;
+      }
+    }
     uint32_t vq[tile / 4];
     if (tid < head_dim) {
       float inv_v;
-      if constexpr (path == Path::mma_fp8) {
+      if constexpr (path == Path::mma_fp8 || path == Path::mma_fp4) {
         inv_v = 1.f / ops.v_scale[h * head_dim + tid];
       } else {
         float peak = 0.f;
@@ -857,6 +972,7 @@ void dispatch_dense_path(Path path, Fn&& fn) {
     case Path::mma_fp8: fn(std::integral_constant<Path, Path::mma_fp8>{}); return;
     case Path::mma_int8: fn(std::integral_constant<Path, Path::mma_int8>{}); return;
     case Path::mma_int8_f16: fn(std::integral_constant<Path, Path::mma_int8_f16>{}); return;
+    case Path::mma_fp4: fn(std::integral_constant<Path, Path::mma_fp4>{}); return;
   }
 }
 
@@ -875,10 +991,10 @@ void launch_dense_scatter(const DenseCtx& ctx, const __nv_bfloat16* src_a, const
     auto run = [&](auto reuse_v_scale) {
       dense_scatter_kernel<P, decltype(reuse_v_scale)::value, is_tail><<<grid, warps * 32, 0, stream>>>(
           src_a, src_b, is_tail ? nullptr : ctx.q_norm, is_tail ? nullptr : ctx.k_norm, is_tail ? nullptr : ctx.rope,
-          is_tail ? 0.f : ctx.eps, start_row, count, ctx.rows, ctx.queries, ctx.heads, ctx.tiles, ctx.dense_inv,
-          ctx.ops, ctx.v_bf16_tmp, ctx.v_peak_next);
+          is_tail ? 0.f : ctx.eps, start_row, count, ctx.rows, ctx.queries, ctx.heads, ctx.tiles, ctx.fp4_full_pv,
+          ctx.dense_inv, ctx.ops, ctx.v_bf16_tmp, ctx.v_peak_next);
     };
-    if constexpr (is_8bit(P)) dispatch_bool(ctx.reuse_kv_stats, run);
+    if constexpr (is_8bit(P) && P != Path::mma_fp4) dispatch_bool(ctx.reuse_kv_stats, run);
     else run(std::false_type{});
   });
   CUDA_CHECK(cudaGetLastError());
@@ -908,9 +1024,11 @@ void launch_spark_consume(const SparkCtx& ctx, const __nv_bfloat16* src_a, const
 
 std::size_t dense_workspace_bytes(Path path, int rows, int heads) {
   const std::size_t base = round_up(dense_bytes(path, rows, heads), 256);
-  const std::size_t q_bytes = round_up(std::size_t(heads) * rows * head_dim, 256);
+  const std::size_t q_bytes =
+      round_up(std::size_t(heads) * rows * (path == Path::mma_fp4 ? (head_dim / 2) : head_dim), 256);
+  const std::size_t qsf_bytes = path == Path::mma_fp4 ? round_up(std::size_t(heads) * rows * 2 * 4, 256) : 0;
   const std::size_t qs_bytes = round_up(std::size_t(heads) * rows * sizeof(float), 256);
-  return base + q_bytes + qs_bytes;
+  return base + q_bytes + qsf_bytes + qs_bytes;
 }
 
 std::size_t spark_workspace_bytes(int rows, int sparse_rows, int heads) {
@@ -948,22 +1066,29 @@ DenseCtx dense_begin(Path path, int rows, int queries, int heads, bool has_lagge
                      const std::int32_t* dense_order, const std::int32_t* dense_inv, const __nv_bfloat16* q_norm,
                      const __nv_bfloat16* k_norm, const __nv_bfloat16* rope, float eps, __nv_bfloat16* attn_buf,
                      float* lagged_k_mean, float* lagged_v_peak, float* v_peak_next, cudaStream_t stream) {
-  const bool reuse_kv_stats = has_lagged && is_8bit(path);
+  const bool fp4_full_pv = (path == Path::mma_fp4) && fp4_use_full_pv();
+  const bool reuse_kv_stats = has_lagged && is_8bit(path) && path != Path::mma_fp4;
   DenseCtx ctx{
       .path = path, .rows = rows, .queries = queries, .heads = heads, .tiles = div_up(rows, tile),
-      .reuse_kv_stats = reuse_kv_stats, .ops = carve_dense(path, workspace, rows, heads),
+      .reuse_kv_stats = reuse_kv_stats, .fp4_full_pv = fp4_full_pv, .ops = carve_dense(path, workspace, rows, heads),
       .dense_order = dense_order, .dense_inv = dense_inv, .q_norm = q_norm, .k_norm = k_norm, .rope = rope,
       .eps = eps, .v_bf16_tmp = attn_buf, .lagged_k_mean = lagged_k_mean, .lagged_v_peak = lagged_v_peak,
       .v_peak_next = v_peak_next,
   };
   char* tail = static_cast<char*>(workspace) + round_up(dense_bytes(path, rows, heads), 256);
   ctx.ops.q = reinterpret_cast<std::int8_t*>(tail);
-  ctx.ops.q_scale = reinterpret_cast<float*>(tail + round_up(std::size_t(heads) * rows * head_dim, 256));
+  tail += round_up(std::size_t(heads) * rows * (path == Path::mma_fp4 ? (head_dim / 2) : head_dim), 256);
+  if (path == Path::mma_fp4) {
+    ctx.ops.q_sf = reinterpret_cast<std::uint32_t*>(tail);
+    tail += round_up(std::size_t(heads) * rows * 2 * 4, 256);
+  }
+  ctx.ops.q_scale = reinterpret_cast<float*>(tail);
 
   CUDA_CHECK(cudaMemsetAsync(v_peak_next, 0, std::size_t(heads) * head_dim * sizeof(float), stream));
   if (reuse_kv_stats) {
     init_stats_from_lagged_kernel<<<heads, head_dim, 0, stream>>>(lagged_k_mean, lagged_v_peak, ctx.ops.k_mean,
-                                                                  ctx.ops.v_scale, dense_v_max(path), v_headroom);
+                                                                  ctx.ops.v_scale, dense_v_max(path, fp4_full_pv),
+                                                                  v_headroom);
     CUDA_CHECK(cudaGetLastError());
   }
   return ctx;
@@ -994,13 +1119,15 @@ void dense_consume_reuse_tail(const DenseCtx& ctx, const __nv_bfloat16* reuse_kv
 void dense_finish_and_run(const DenseCtx& ctx, Shape shape, __nv_bfloat16* out, cudaStream_t stream) {
   if (ctx.rows < ctx.tiles * tile) {
     dispatch_dense_path(ctx.path, [&](auto tag) {
-      dense_pad_last_tile_kernel<decltype(tag)::value><<<ctx.heads, warps * 32, 0, stream>>>(ctx.rows, ctx.tiles, ctx.ops);
+      dense_pad_last_tile_kernel<decltype(tag)::value><<<ctx.heads, warps * 32, 0, stream>>>(
+          ctx.rows, ctx.tiles, ctx.fp4_full_pv, ctx.ops);
     });
     CUDA_CHECK(cudaGetLastError());
   }
   dense_save_stats_kernel<<<ctx.heads, head_dim, 0, stream>>>(
-      ctx.ops.k_mean, ctx.v_peak_next, ctx.ops.v_scale, ctx.lagged_k_mean, ctx.lagged_v_peak,
-      !ctx.reuse_kv_stats && ctx.path == Path::mma_fp8, dense_v_max(ctx.path));
+      ctx.ops.k_mean, ctx.v_peak_next, ctx.ops.v_scale, ctx.ops.v_mean, ctx.lagged_k_mean, ctx.lagged_v_peak,
+      !ctx.reuse_kv_stats && (ctx.path == Path::mma_fp8 || ctx.path == Path::mma_fp4),
+      dense_v_max(ctx.path, ctx.fp4_full_pv));
   CUDA_CHECK(cudaGetLastError());
 
   if (ctx.reuse_kv_stats) {
@@ -1011,7 +1138,7 @@ void dense_finish_and_run(const DenseCtx& ctx, Shape shape, __nv_bfloat16* out, 
     const dim3 grid(ctx.heads, ctx.tiles);
     dispatch_dense_path(ctx.path, [&](auto tag) {
       dense_quantize_v_from_bf16_kernel<decltype(tag)::value><<<grid, warps * 32, 0, stream>>>(
-          ctx.v_bf16_tmp, ctx.dense_order, ctx.rows, ctx.heads, ctx.tiles, ctx.ops);
+          ctx.v_bf16_tmp, ctx.dense_order, ctx.rows, ctx.heads, ctx.tiles, ctx.fp4_full_pv, ctx.ops);
     });
   }
   CUDA_CHECK(cudaGetLastError());

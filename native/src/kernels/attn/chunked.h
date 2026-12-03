@@ -26,6 +26,7 @@ struct DenseCtx {
   Path path = Path::mma_fp8;
   int rows = 0, queries = 0, heads = 0, tiles = 0;
   bool reuse_kv_stats = false;
+  bool fp4_full_pv = true;
   DenseOperands ops{};
   const std::int32_t* dense_order = nullptr;
   const std::int32_t* dense_inv = nullptr;

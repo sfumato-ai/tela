@@ -168,8 +168,9 @@ void apply_quant(Options& options, std::string_view value) {
   } else if (part == "dense") {
     if (type == "f16") options.overrides.dense = attn::Path::mma_int8_f16;
     else if (type == "fp8") options.overrides.dense = attn::Path::mma_fp8;
+    else if (type == "fp4" || type == "nvfp4") options.overrides.dense = attn::Path::mma_fp4;
     else if (type == "int8") options.overrides.dense = attn::Path::mma_int8;
-    else fail("quant", value, "dense must be one of f16 fp8 int8");
+    else fail("quant", value, "dense must be one of f16 fp8 fp4 int8");
   } else if (part == "sparse") {
     if (type == "int8") options.overrides.sparse = attn::Path::mma_int8;
     else if (type == "fp8") options.overrides.sparse = attn::Path::mma_fp8;
@@ -355,8 +356,15 @@ bool apply_sampling_option(Options& options, std::string_view key, std::string_v
   } else if (key == "quant") apply_quant(options, value);
   else if (key == "weights") options.overrides.weights = named(key, value, linear::format_names);
   else if (key == "linear") options.overrides.linear = named(key, value, linear::path_names);
-  else if (key == "dense" || key == "sparse") {
-    (key == "dense" ? options.overrides.dense : options.overrides.sparse) = named(key, value, attn::path_names);
+  else if (key == "dense") {
+    const std::string low = ascii_lower(value);
+    if (low == "fp4" || low == "nvfp4") options.overrides.dense = attn::Path::mma_fp4;
+    else options.overrides.dense = named(key, value, attn::path_names);
+  } else if (key == "sparse") {
+    const std::string low = ascii_lower(value);
+    if (low == "fp4" || low == "nvfp4" || low == "mma_fp4")
+      fail(key, value, "sparse attention only supports mma_int8 or mma_fp8");
+    options.overrides.sparse = named(key, value, attn::path_names);
   } else if (key == "sampler") apply_sampler(options, key, value, state);
   else if (key == "steps") {
     options.steps = number<int>(key, value, value);

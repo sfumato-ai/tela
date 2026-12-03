@@ -12,6 +12,18 @@ __host__ __device__ constexpr int key_of(int slot) {
 __host__ __device__ constexpr int slot_of(int key) {
   return 16 * (key >> 4) + 8 * ((key >> 1) & 1) + 4 * ((key >> 3) & 1) + 2 * ((key >> 2) & 1) + (key & 1);
 }
+// Involution mapping key [0..63] <-> QK^T m16n8k64 output slot so P registers pack directly into PV m16n8k64 A fragments.
+__host__ __device__ constexpr int slot_of_fp4(int key) {
+  return (key & 32) | ((key & 6) << 2) | ((key & 24) >> 2) | (key & 1);
+}
+__host__ __device__ constexpr int key_of_fp4(int slot) { return slot_of_fp4(slot); }
+
+__device__ __forceinline__ void pack_nvfp4_warp_sf(std::uint32_t sf, std::uint32_t& sf0, std::uint32_t& sf1) {
+  sf0 = __shfl_sync(0xffffffffu, sf, 0) | (__shfl_sync(0xffffffffu, sf, 4) << 8) |
+        (__shfl_sync(0xffffffffu, sf, 8) << 16) | (__shfl_sync(0xffffffffu, sf, 12) << 24);
+  sf1 = __shfl_sync(0xffffffffu, sf, 16) | (__shfl_sync(0xffffffffu, sf, 20) << 8) |
+        (__shfl_sync(0xffffffffu, sf, 24) << 16) | (__shfl_sync(0xffffffffu, sf, 28) << 24);
+}
 
 __device__ __forceinline__ void unpack_bf16x4(uint2 u, float (&x)[4]) {
   x[0] = __uint_as_float(u.x << 16);
