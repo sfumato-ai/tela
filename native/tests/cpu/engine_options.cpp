@@ -301,11 +301,11 @@ int main() {
 
     // Real h3 CLI tests: usage, --ref, --prompt, --size, errors, and backward compatibility.
 #ifdef _WIN32
-    const fs::path h3_bin = h3::os::executable_dir() / "h3.exe";
+    const fs::path h3_bin = h3::os::executable_dir() / "tela.exe";
 #else
-    const fs::path h3_bin = h3::os::executable_dir() / "h3";
+    const fs::path h3_bin = h3::os::executable_dir() / "tela";
 #endif
-    require(fs::exists(h3_bin), "missing h3 binary at " + h3_bin.string());
+    require(fs::exists(h3_bin), "missing tela binary at " + h3_bin.string());
 
     const CliResult help = run_h3(h3_bin, {});
     require(help.code == 1 && help.output.find("--ref <path>[:<size>]") != std::string::npos &&

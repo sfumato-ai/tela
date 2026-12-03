@@ -237,7 +237,7 @@ if(UNIX AND NOT APPLE)
 endif()
 
 add_executable(h3-cli apps/h3/main.cpp apps/h3/serve.cpp apps/h3/preview.cpp)
-set_target_properties(h3-cli PROPERTIES OUTPUT_NAME h3)
+set_target_properties(h3-cli PROPERTIES OUTPUT_NAME tela)
 target_include_directories(h3-cli PRIVATE apps/h3)
 target_include_directories(h3-cli SYSTEM PRIVATE third_party)
 if(WIN32)

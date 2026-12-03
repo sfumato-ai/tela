@@ -109,7 +109,6 @@ jobs:
           cp -L /usr/local/cuda-12.8/targets/x86_64-linux/lib/libcudart.so.12 stage/lib/
           cp -L /usr/local/cuda-12.8/targets/x86_64-linux/lib/libcublasLt.so.12 stage/lib/
           env -u LD_LIBRARY_PATH ./stage/bin/tela --help 2>&1 | grep -qi "usage:"
-          env -u LD_LIBRARY_PATH ./stage/bin/h3 --help 2>&1 | grep -qi "usage:"
           ldd ./stage/bin/tela
           if ldd ./stage/bin/tela | grep -E "not found|/usr/local/cuda"; then
             echo "ERROR: tela binary leaks host CUDA libs or has unresolved shared libraries" >&2

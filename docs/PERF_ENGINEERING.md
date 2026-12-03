@@ -91,7 +91,7 @@ sudo apt install nsight-systems-cli
 
 # Profile a quick 1-step still
 scripts/profile_nsys.sh -o /tmp/tela_still -- \
-  ./build/h3 render --prompt "a red apple on a wooden table" --frames 1 --steps 1 -o /tmp/out.png
+  ./build/tela render --prompt "a red apple on a wooden table" --frames 1 --steps 1 -o /tmp/out.png
 
 # Profile a video render
 scripts/profile_nsys.sh -o /tmp/tela_video -- \
