@@ -132,7 +132,13 @@ Options resolved(Options options) {
   }
   if (options.checkpoint.empty()) throw std::runtime_error("the checkpoint is not set (--checkpoint, or a preset that names it)");
   options.checkpoint = resolve(options.checkpoint, options.models, "diffusion_models");
-  options.text_encoder = resolve(options.text_encoder, options.models, "text_encoders");
+  if (options.text_encoder.empty()) {
+    options.text_encoder = find_default_text_encoder(options.models);
+    if (options.text_encoder.empty())
+      options.text_encoder = resolve(text_encoder_int8_file, options.models, "text_encoders");
+  } else {
+    options.text_encoder = resolve(options.text_encoder, options.models, "text_encoders");
+  }
   options.video_vae = resolve(options.video_vae, options.models, "vae");
   options.video_vae_decode = resolve(options.video_vae_decode, options.models, "vae");
   if (options.image_vae == "auto") options.image_vae = find_default_image_vae(options.models);
@@ -166,6 +172,8 @@ Options resolved(Options options) {
   return options;
 }
 
+}
+
 Options parse_options(const char* const* pairs, int count, const Options& base) {
   if (count < 0 || (count > 0 && !pairs)) throw std::runtime_error("options: a negative count or a missing list");
   int scan_from = 0;
@@ -192,6 +200,8 @@ Options parse_options(const char* const* pairs, int count, const Options& base) 
   if (scan_from == count && !auto_preset.empty()) view.emplace_back(auto_preset);
   return resolved(parse(view, base));
 }
+
+namespace {
 
 bool has_dit_adapter_tensors(const fs::path& path) {
   if (path.empty() || !fs::exists(path)) return false;

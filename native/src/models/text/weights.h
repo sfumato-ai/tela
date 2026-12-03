@@ -19,8 +19,9 @@ inline constexpr int slots = 3;
 inline constexpr int vision_pieces = 3;
 inline constexpr int vision_pieces_w4 = 5;
 inline constexpr int w4_group = 32;
+inline constexpr int nvfp4_group = 16;
 
-enum class WeightPrecision : std::uint8_t { int8, int4 };
+enum class WeightPrecision : std::uint8_t { int8, int4, nvfp4 };
 
 class Pageable {
  public:
@@ -42,6 +43,7 @@ struct Host {
   Pieces pieces;
   WeightPrecision precision = WeightPrecision::int8;
   int vision_piece_count = vision_pieces;
+  bool has_awq_pre_quant_scale = false;
 
   bool is_pinned() const { return region != nullptr; }
   std::byte* data() const { return region ? region->data() : pageable ? pageable->data() : nullptr; }
@@ -65,6 +67,19 @@ struct LayerW4 {
   const __nv_bfloat16 *ln1 = nullptr, *ln2 = nullptr, *q_norm = nullptr, *k_norm = nullptr;
 };
 
+struct Nvfp4Linear {
+  const std::uint8_t* codes = nullptr;
+  const std::uint8_t* block_scale = nullptr;
+  const float* scale_2 = nullptr;
+  const __nv_bfloat16* pre_quant_scale = nullptr;
+  int rows = 0, cols = 0;
+};
+
+struct LayerNvfp4 {
+  Nvfp4Linear q, k, v, o, gate, up, down;
+  const __nv_bfloat16 *ln1 = nullptr, *ln2 = nullptr, *q_norm = nullptr, *k_norm = nullptr;
+};
+
 struct VisionBlock {
   linear::Weight qkv, proj, fc1, fc2;
   const __nv_bfloat16 *norm1_w = nullptr, *norm1_b = nullptr, *norm2_w = nullptr, *norm2_b = nullptr;
@@ -80,10 +95,13 @@ struct Vision {
   Merger deepstack[3], merger;
 };
 
+bool is_nvfp4_checkpoint(const Safetensors& checkpoint);
 Host load(const Safetensors& checkpoint);
 Host load_w4(const Safetensors& checkpoint, const std::filesystem::path& checkpoint_path = {});
+Host load_nvfp4(const Safetensors& checkpoint);
 Layer layer_at(const std::byte* slot);
 LayerW4 layer_w4_at(const std::byte* slot);
+LayerNvfp4 layer_nvfp4_at(const std::byte* slot, bool has_pre_quant_scale = true);
 Vision vision_at(std::span<const std::byte* const> slot_ptrs);
 Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2);
 

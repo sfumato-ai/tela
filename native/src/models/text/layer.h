@@ -35,6 +35,8 @@ struct Scratch {
   void* coded;
   __nv_bfloat16* prefix_kv;
   std::int8_t* w_unpack = nullptr;
+  __nv_bfloat16* w_unpack_bf16 = nullptr;
+  __nv_bfloat16* up = nullptr;
   const AttnCapture* capture = nullptr;
 };
 
@@ -47,6 +49,11 @@ void add_residual(float* h, const __nv_bfloat16* delta, std::size_t count, cudaS
 void to_bf16(const float* h, __nv_bfloat16* out, std::size_t count, cudaStream_t stream);
 void unpack_w4_to_i8(const std::uint8_t* codes, const std::uint16_t* params, int rows, int cols, std::int8_t* out,
                      cudaStream_t stream);
+void unpack_nvfp4_to_bf16(const std::uint8_t* codes, const std::uint8_t* block_scale, const float* scale_2,
+                          int rows, int cols, __nv_bfloat16* out, cudaStream_t stream);
+void scale_rows_bf16(__nv_bfloat16* x, const __nv_bfloat16* scale, int rows, int cols, cudaStream_t stream);
+void swiglu_bf16(__nv_bfloat16* gate, const __nv_bfloat16* up, const __nv_bfloat16* pre_quant_scale,
+                 int rows, int cols, cudaStream_t stream);
 void reduce_prompt_attn(const __nv_bfloat16* clip_qkv, const __nv_bfloat16* prefix_k, int cached_rows, int clip_rows,
                         int prompt_begin, float* out_attn, cudaStream_t stream);
 void run_layer(int index, const Layer& w, const Rows& rows, const Scratch& s, cudaStream_t stream);
@@ -56,5 +63,8 @@ void run_layer_budgeted(int index, const Layer& w, const Rows& r, const Scratch&
 void run_layer_w4_budgeted(int index, const LayerW4& w, const Rows& r, const Scratch& attn_s, const Scratch& gate_s,
                            const Scratch& down_s, int attn_chunk, int mlp_chunk_rows, bool is_single_kv_slot,
                            cudaStream_t stream);
+void run_layer_nvfp4_budgeted(int index, const LayerNvfp4& w, const Rows& r, const Scratch& attn_s,
+                              const Scratch& mlp_s, int attn_chunk, int mlp_chunk_rows, bool is_single_kv_slot,
+                              cudaStream_t stream);
 
 }

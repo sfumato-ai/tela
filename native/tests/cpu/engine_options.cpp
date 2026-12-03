@@ -4,7 +4,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "doctor.h"
-#include "engine/options.h"
+#include "engine/engine_internal.h"
 #include "h3/engine.h" 
 
 #include <array>
@@ -100,11 +100,11 @@ int main() {
             "preset leaves the pack and plan settings at their defaults");
     require(base.attention.variant == plan::Variant::dense, "without the preset attention is dense");
     require(base.pack.guide_megapixels == 0.23 && !base.pack.sheet_megapixels, "default guide and sheet megapixels");
-    require(base.text_encoder == "qwen3vl_32b_minimax_h3_int8_convrot.safetensors" &&
+    require(base.text_encoder.empty() &&
                 base.video_vae == "minimax_h3_video_vae_fp16.safetensors" &&
                 base.video_vae_decode == "minimax_h3_video_vae_int8_convrot.safetensors" &&
                 base.audio_vae == "minimax_h3_audio_vae_fp32.safetensors" && base.tokenizer.empty() && base.is_cache,
-            "default codec filenames and cache=on");
+            "automatic text encoder, default codec filenames and cache=on");
     const engine::Options codecs = parse({"text_encoder=te.safetensors", "video_vae=enc.safetensors",
                                           "video_vae_decode=dec.safetensors", "audio_vae=aud.safetensors",
                                           "tokenizer=/tmp/tok", "cache=off"});
@@ -484,6 +484,28 @@ int main() {
                 "find_default_checkpoint skips NVFP4 outside Blackwell");
         require(engine::find_default_checkpoint(fake_models, true).filename() == "minimax-h3-ref2va-nvfp4.safetensors",
                 "find_default_checkpoint prefers NVFP4 on Blackwell");
+
+        const fs::path text_dir = fake_models / "text_encoders";
+        fs::create_directories(text_dir);
+        const fs::path int8_path = text_dir / engine::text_encoder_int8_file;
+        const fs::path nvfp4_path = text_dir / engine::text_encoder_nvfp4_file;
+        const fs::path missing_path = fs::absolute(text_dir) / "missing" / engine::text_encoder_int8_file;
+        const std::string model_option = "models=" + fake_models.string();
+        const std::string int8_option = "text_encoder=" + int8_path.filename().string();
+        const std::string missing_option = "text_encoder=" + missing_path.string();
+        const char* discover[] = {"checkpoint=stub.safetensors", model_option.c_str()};
+        const char* explicit_name[] = {discover[0], discover[1], int8_option.c_str()};
+        const char* explicit_path[] = {discover[0], discover[1], missing_option.c_str()};
+        std::ofstream(nvfp4_path) << "x";
+        require(engine::detail::parse_options(discover, 2, {}).text_encoder == nvfp4_path,
+                "omitting text_encoder discovers NVFP4 when INT8 is absent");
+        require(engine::detail::parse_options(explicit_name, 3, {}).text_encoder == int8_path,
+                "explicit missing INT8 filename is preserved");
+        require(engine::detail::parse_options(explicit_path, 3, {}).text_encoder == missing_path,
+                "explicit missing INT8 path is preserved");
+        std::ofstream(int8_path) << "x";
+        require(engine::detail::parse_options(discover, 2, {}).text_encoder == int8_path,
+                "omitting text_encoder prefers INT8 when both exist");
 
         // Doctor resident block estimator & formatter
         const int r6 = cli::estimate_resident_blocks(6);

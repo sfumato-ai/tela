@@ -38,6 +38,10 @@ static_assert((q_heads * head_dim * hidden / 2) % align == 0 && (kv_heads * head
 static_assert((q_heads * head_dim * (hidden / w4_group) * 2) % align == 0 &&
               (kv_heads * head_dim * (hidden / w4_group) * 2) % align == 0 &&
               (std::size_t(ffn) * (hidden / w4_group) * 2) % align == 0);
+static_assert((q_heads * head_dim) % 128 == 0 && (kv_heads * head_dim) % 128 == 0 &&
+              hidden % 128 == 0 && ffn % 128 == 0 &&
+              (hidden / nvfp4_group) % 4 == 0 && (q_heads * head_dim / nvfp4_group) % 4 == 0 &&
+              (ffn / nvfp4_group) % 4 == 0);
 
 struct Job {
   std::byte* to;
@@ -214,6 +218,35 @@ LayerW4 walk_layer_w4(Placer& at, int slot, const std::string& p, std::vector<W4
   }
 
   walk_layer_tail(at, slot, p, l);
+  return l;
+}
+
+Nvfp4Linear nvfp4_linear(Placer& at, int slot, const std::string& name, int rows, int cols, bool has_pre_quant_scale) {
+  Nvfp4Linear w{.rows = rows, .cols = cols};
+  w.codes = reinterpret_cast<const std::uint8_t*>(
+      at(slot, name + ".weight", std::size_t(rows) * (cols / 2), Dtype::u8));
+  w.block_scale = reinterpret_cast<const std::uint8_t*>(
+      at(slot, name + ".weight_scale", std::size_t(rows) * (cols / nvfp4_group), Dtype::f8_e4m3));
+  w.scale_2 = reinterpret_cast<const float*>(at(slot, name + ".weight_scale_2", sizeof(float), Dtype::f32));
+  if (has_pre_quant_scale) w.pre_quant_scale = bf16s(at, slot, name + ".pre_quant_scale", cols);
+  return w;
+}
+
+LayerNvfp4 walk_layer_nvfp4(Placer& at, int slot, const std::string& p, bool has_pre_quant_scale) {
+  constexpr int q = q_heads * head_dim, kv = kv_heads * head_dim;
+  const std::string a = p + "self_attn.", m = p + "mlp.";
+  LayerNvfp4 l;
+  l.q = nvfp4_linear(at, slot, a + "q_proj", q, hidden, false);
+  l.k = nvfp4_linear(at, slot, a + "k_proj", kv, hidden, false);
+  l.v = nvfp4_linear(at, slot, a + "v_proj", kv, hidden, false);
+  l.o = nvfp4_linear(at, slot, a + "o_proj", hidden, q, has_pre_quant_scale);
+  l.gate = nvfp4_linear(at, slot, m + "gate_proj", ffn, hidden, false);
+  l.up = nvfp4_linear(at, slot, m + "up_proj", ffn, hidden, false);
+  l.down = nvfp4_linear(at, slot, m + "down_proj", hidden, ffn, has_pre_quant_scale);
+  l.ln1 = bf16s(at, slot, p + "input_layernorm.weight", hidden);
+  l.ln2 = bf16s(at, slot, p + "post_attention_layernorm.weight", hidden);
+  l.q_norm = bf16s(at, slot, a + "q_norm.weight", head_dim);
+  l.k_norm = bf16s(at, slot, a + "k_norm.weight", head_dim);
   return l;
 }
 
@@ -493,6 +526,20 @@ LayerW4 layer_w4_at(const std::byte* slot) {
   return walk_layer_w4(view, 0, "");
 }
 
+LayerNvfp4 layer_nvfp4_at(const std::byte* slot, bool has_pre_quant_scale) {
+  Placer view({const_cast<std::byte*>(slot)});
+  return walk_layer_nvfp4(view, 0, "", has_pre_quant_scale);
+}
+
+bool is_nvfp4_checkpoint(const Safetensors& checkpoint) {
+  if (!checkpoint.has("model.layers.0.self_attn.q_proj.weight") ||
+      !checkpoint.has("model.layers.0.self_attn.q_proj.weight_scale") ||
+      !checkpoint.has("model.layers.0.self_attn.q_proj.weight_scale_2"))
+    return false;
+  return checkpoint.at("model.layers.0.self_attn.q_proj.weight").dtype == Dtype::u8 &&
+         checkpoint.at("model.layers.0.self_attn.q_proj.weight_scale").dtype == Dtype::f8_e4m3;
+}
+
 Vision vision_at(std::span<const std::byte* const> slot_ptrs) {
   const int n = int(slot_ptrs.size());
   if (n != vision_pieces && n != vision_pieces_w4)
@@ -593,6 +640,33 @@ Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
                              double(alloc.total) / 1e9, double(alloc.host.pieces.slot_bytes) / 1048576.0, sec,
                              cache.empty() ? "off" : cache.filename().string()));
   return std::move(alloc.host);
+}
+
+Host load_nvfp4(const Safetensors& checkpoint) {
+  const bool has_pqs = checkpoint.has("model.layers.0.self_attn.o_proj.pre_quant_scale") &&
+                       checkpoint.has("model.layers.0.mlp.down_proj.pre_quant_scale");
+  constexpr int v_pieces = vision_pieces_w4;
+  const int total_pieces = v_pieces + layers;
+  Placer view(std::vector<std::byte*>(total_pieces, nullptr), &checkpoint);
+  walk_vision(view, v_pieces);
+  for (int layer = 0; layer < layers; ++layer)
+    walk_layer_nvfp4(view, v_pieces + layer, "model.layers." + std::to_string(layer) + ".", has_pqs);
+
+  Host host;
+  host.precision = WeightPrecision::nvfp4;
+  host.vision_piece_count = v_pieces;
+  host.has_awq_pre_quant_scale = has_pqs;
+  std::size_t total = 0;
+  for (int p = 0; p < total_pieces; ++p) {
+    const std::size_t piece_bytes = round_up(view.end(p), align);
+    total += piece_bytes;
+    host.pieces.slot_bytes = std::max(host.pieces.slot_bytes, piece_bytes);
+  }
+  host.pieces.copies = view.take_copies();
+  log("text_weights", std::format("fmt=nvfp4 awq={} host=mmap gb={:.2f} slot_mb={:.1f} pieces={}",
+                                  has_pqs ? "on" : "off", double(total) / 1e9,
+                                  double(host.pieces.slot_bytes) / 1048576.0, host.pieces.copies.size()));
+  return host;
 }
 
 }

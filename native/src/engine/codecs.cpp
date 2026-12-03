@@ -6,6 +6,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
+#include "core/safetensors.h"
 #include "models/text/encoder.h"
 #include "models/vae/audio/audio_vae.h"
 #include "models/vae/video/image_vae.h"
@@ -129,6 +130,21 @@ struct Codecs::Impl {
   std::vector<std::vector<std::uint8_t>> prefix_vkeep;
   std::string prefix_picture_label;
   std::optional<text_encoder::Prefix> prefix;
+  mutable std::optional<text_encoder::WeightPrecision> text_prec;
+
+  text_encoder::WeightPrecision text_precision() const {
+    std::lock_guard<std::mutex> lock(state_mu);
+    if (!text_prec) {
+      std::error_code ec;
+      if (!paths.text_encoder.empty() && fs::is_regular_file(paths.text_encoder, ec) && !ec &&
+          text_encoder::is_nvfp4_checkpoint(Safetensors(paths.text_encoder))) {
+        text_prec = text_encoder::WeightPrecision::nvfp4;
+      } else {
+        text_prec = paths.is_text_int4 ? text_encoder::WeightPrecision::int4 : text_encoder::WeightPrecision::int8;
+      }
+    }
+    return *text_prec;
+  }
 
   explicit Impl(const CodecPaths& p)
       : paths(p),
@@ -555,7 +571,7 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
     const int guide_vtokens = ((sampled + 1) / 2) * (g.guide_height / 32) * (g.guide_width / 32);
     const int vision_rows = sheet_vtokens + guide_vtokens;
     const int cached_rows = sheet_vtokens > 0 ? sheet_vtokens + 16 : 0;
-    const auto prec = impl_->paths.is_text_int4 ? text_encoder::WeightPrecision::int4 : text_encoder::WeightPrecision::int8;
+    const auto prec = impl_->text_precision();
     text_need = text_encoder::estimate_vram_bytes(prec, vision_rows + 160, vision_rows, cached_rows, impl_->vram_budget, true);
   }
 

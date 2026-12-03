@@ -469,6 +469,18 @@ std::filesystem::path find_default_checkpoint(const std::filesystem::path& model
   return {};
 }
 
+std::filesystem::path find_default_text_encoder(const std::filesystem::path& models_dir) {
+  namespace fs = std::filesystem;
+  if (models_dir.empty()) return {};
+  const fs::path dir = models_dir / "text_encoders";
+  std::error_code ec;
+  for (const std::string_view name : {text_encoder_int8_file, text_encoder_nvfp4_file}) {
+    const fs::path cand = dir / name;
+    if (fs::is_regular_file(cand, ec)) return cand;
+  }
+  return {};
+}
+
 std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir) {
   namespace fs = std::filesystem;
   if (models_dir.empty()) return {};

@@ -40,7 +40,8 @@ struct Encoder {
   Encoder(const std::filesystem::path& checkpoint, const std::filesystem::path& dir, WeightPrecision precision)
       : file(checkpoint),
         tokenizer(dir),
-        host(precision == WeightPrecision::int4 ? load_w4(file, checkpoint) : load(file)) {}
+        host(is_nvfp4_checkpoint(file) ? load_nvfp4(file)
+             : (precision == WeightPrecision::int4 ? load_w4(file, checkpoint) : load(file))) {}
 };
 
 namespace {
@@ -70,7 +71,7 @@ PassPlan make_pass_plan(WeightPrecision precision, int rows, int vision_rows, in
   const bool is_tight =
       (budget_bytes > 0 && budget_bytes <= k_tight_vram_bytes) || (budget_bytes == 0 && total_vram <= k_auto_tight_total_vram);
 
-  if (precision == WeightPrecision::int4) p.ring_slots = 2;
+  if (precision == WeightPrecision::int4 || precision == WeightPrecision::nvfp4) p.ring_slots = 2;
   else p.ring_slots = is_tight ? 2 : slots;
 
   if (const std::string env = os::env_var("H3_TEXT_RING_SLOTS"); !env.empty()) {
@@ -91,6 +92,7 @@ PassPlan make_pass_plan(WeightPrecision precision, int rows, int vision_rows, in
     p.attn_chunk = std::min(clamped_rows, mlp_chunk);
     p.mlp_chunk_rows = std::min(clamped_rows, mlp_chunk);
   }
+  if (precision == WeightPrecision::nvfp4) p.mlp_chunk_rows = std::min(p.mlp_chunk_rows, is_tight ? 1024 : 2048);
 
   if (total_patches > 8192) {
     if (is_tight) p.max_vision_patches = 4096;
@@ -128,8 +130,31 @@ void walk_tokens(const Tokens& t, std::span<const std::uint8_t> vision_keep, OnV
   }
 }
 
+struct EmbedTable {
+  Dtype dtype = Dtype::bf16;
+  const std::byte* data = nullptr;
+  const float* scale = nullptr;
+  std::size_t vocab = 0;
+  bool scalar_scale = false;
+
+  void append_row(std::int32_t token_id, std::vector<__nv_bfloat16>& dst) const {
+    if (token_id < 0 || std::size_t(token_id) >= vocab)
+      throw std::runtime_error("text encoder: token id " + std::to_string(token_id) + " out of range");
+    if (dtype == Dtype::bf16) {
+      const auto* row = reinterpret_cast<const __nv_bfloat16*>(data + std::size_t(token_id) * row_bytes);
+      dst.insert(dst.end(), row, row + hidden);
+      return;
+    }
+    const auto* row = reinterpret_cast<const std::int8_t*>(data + std::size_t(token_id) * hidden);
+    const float s = scalar_scale ? scale[0] : scale[token_id];
+    const std::size_t base = dst.size();
+    dst.resize(base + hidden);
+    for (int i = 0; i < hidden; ++i) dst[base + i] = __float2bfloat16_rn(float(row[i]) * s);
+  }
+};
+
 void append_rows(Stack& s, const Tokens& t, std::span<const Picture> pictures, bool is_video,
-                 const std::byte* embed_table, std::span<const std::uint8_t> vision_keep) {
+                 const EmbedTable& embed_table, std::span<const std::uint8_t> vision_keep) {
   const int base = s.rows;
   const auto table = rope(t);
   constexpr std::size_t pairs = head_dim / 2;
@@ -143,8 +168,7 @@ void append_rows(Stack& s, const Tokens& t, std::span<const Picture> pictures, b
       },
       [&](std::size_t r) {
         s.text.push_back(base + kept++);
-        const auto* row = reinterpret_cast<const __nv_bfloat16*>(embed_table + std::size_t(t.ids[r]) * row_bytes);
-        s.embeds.insert(s.embeds.end(), row, row + hidden);
+        embed_table.append_row(t.ids[r], s.embeds);
         s.rope.insert(s.rope.end(), table.begin() + r * pairs, table.begin() + (r + 1) * pairs);
       });
   for (std::size_t g = 0; g < t.grids.size(); ++g) {
@@ -210,6 +234,22 @@ std::size_t index_bytes(const Stack& s) {
 }
 
 std::size_t measure_lm_work(WeightPrecision precision, int rows, int attn_chunk, int mlp_chunk_rows) {
+  if (precision == WeightPrecision::nvfp4) {
+    Bump ba = Bump::measure();
+    ba.alloc<__nv_bfloat16>(std::size_t(rows) * qkv_rows);
+    ba.alloc<__nv_bfloat16>(std::size_t(rows) * q_heads * head_dim);
+    ba.alloc<__nv_bfloat16>(std::size_t(attn_chunk) * hidden);
+    ba.alloc<__nv_bfloat16>(std::size_t(qkv_rows) * hidden);
+
+    Bump bm = Bump::measure();
+    bm.alloc<__nv_bfloat16>(std::size_t(mlp_chunk_rows) * hidden);
+    bm.alloc<__nv_bfloat16>(std::size_t(mlp_chunk_rows) * ffn);
+    bm.alloc<__nv_bfloat16>(std::size_t(mlp_chunk_rows) * ffn);
+    bm.alloc<__nv_bfloat16>(std::size_t(ffn) * hidden);
+
+    const std::size_t out_bf16 = std::size_t(rows) * row_bytes;
+    return std::max({ba.bytes(), bm.bytes(), out_bf16});
+  }
   const bool w4 = precision == WeightPrecision::int4;
   Bump ba = Bump::measure();
   ba.alloc<__nv_bfloat16>(std::size_t(rows) * qkv_rows);
@@ -407,6 +447,7 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
   auto* const h_ptr = reinterpret_cast<float*>(at(Layout::h));
   auto* const kv_ptr = bf(Layout::prefix_kv);
   const bool w4 = e.host.precision == WeightPrecision::int4;
+  const bool nvfp4 = e.host.precision == WeightPrecision::nvfp4;
   const std::size_t lm_bytes = l.slots[Layout::lm_work].bytes;
   std::byte* const lm_base = at(Layout::lm_work);
 
@@ -419,30 +460,45 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
   attn_s.attn = ba.alloc<__nv_bfloat16>(std::size_t(s.rows) * q_heads * head_dim);
   attn_s.normed = ba.alloc<__nv_bfloat16>(std::size_t(plan.attn_chunk) * hidden);
   attn_s.out = attn_s.normed;
-  attn_s.coded = ba.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::plain, plan.attn_chunk, q_heads * head_dim));
-  attn_s.w_unpack = w4 ? ba.alloc<std::int8_t>(std::size_t(qkv_rows) * hidden) : nullptr;
+  if (nvfp4) {
+    attn_s.w_unpack_bf16 = ba.alloc<__nv_bfloat16>(std::size_t(qkv_rows) * hidden);
+  } else {
+    attn_s.coded = ba.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::plain, plan.attn_chunk, q_heads * head_dim));
+    attn_s.w_unpack = w4 ? ba.alloc<std::int8_t>(std::size_t(qkv_rows) * hidden) : nullptr;
+  }
 
   Bump bg = Bump::over(lm_base, lm_bytes);
   Scratch gate_s{};
   gate_s.h = h_ptr;
-  gate_s.gate_up = bg.alloc<__nv_bfloat16>(std::size_t(plan.mlp_chunk_rows) * ffn);
-  gate_s.normed = gate_s.gate_up;
-  gate_s.w_unpack = w4 ? bg.alloc<std::int8_t>(std::size_t(2) * ffn * hidden) : nullptr;
-  gate_s.coded = bg.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::plain, plan.mlp_chunk_rows, hidden));
-
-  Bump bd = Bump::over(lm_base, lm_bytes);
   Scratch down_s{};
   down_s.h = h_ptr;
-  down_s.gate_up = bd.alloc<__nv_bfloat16>(std::size_t(plan.mlp_chunk_rows) * ffn);
-  down_s.out = down_s.gate_up;
-  down_s.w_unpack = w4 ? bd.alloc<std::int8_t>(std::size_t(hidden) * ffn) : nullptr;
-  down_s.coded = bd.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::swiglu, plan.mlp_chunk_rows, ffn));
+  if (nvfp4) {
+    gate_s.normed = bg.alloc<__nv_bfloat16>(std::size_t(plan.mlp_chunk_rows) * hidden);
+    gate_s.out = gate_s.normed;
+    gate_s.gate_up = bg.alloc<__nv_bfloat16>(std::size_t(plan.mlp_chunk_rows) * ffn);
+    gate_s.up = bg.alloc<__nv_bfloat16>(std::size_t(plan.mlp_chunk_rows) * ffn);
+    gate_s.w_unpack_bf16 = bg.alloc<__nv_bfloat16>(std::size_t(ffn) * hidden);
+  } else {
+    gate_s.gate_up = bg.alloc<__nv_bfloat16>(std::size_t(plan.mlp_chunk_rows) * ffn);
+    gate_s.normed = gate_s.gate_up;
+    gate_s.w_unpack = w4 ? bg.alloc<std::int8_t>(std::size_t(2) * ffn * hidden) : nullptr;
+    gate_s.coded = bg.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::plain, plan.mlp_chunk_rows, hidden));
+
+    Bump bd = Bump::over(lm_base, lm_bytes);
+    down_s.gate_up = bd.alloc<__nv_bfloat16>(std::size_t(plan.mlp_chunk_rows) * ffn);
+    down_s.out = down_s.gate_up;
+    down_s.w_unpack = w4 ? bd.alloc<std::int8_t>(std::size_t(hidden) * ffn) : nullptr;
+    down_s.coded = bd.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::swiglu, plan.mlp_chunk_rows, ffn));
+  }
 
   const Rows rows{.rows = s.rows, .prefix_rows = s.prefix_rows, .cached_rows = cached_rows, .segments = segments,
                   .clips = int(s.segments.size()) - 1, .rope = upload(s.rope, at(Layout::rope), stream)};
 
   const auto exec_layer = [&](int layer, const std::byte* slot) {
-    if (w4)
+    if (nvfp4)
+      run_layer_nvfp4_budgeted(layer, layer_nvfp4_at(slot, e.host.has_awq_pre_quant_scale), rows, attn_s, gate_s,
+                               plan.attn_chunk, plan.mlp_chunk_rows, plan.is_single_kv_slot, stream);
+    else if (w4)
       run_layer_w4_budgeted(layer, layer_w4_at(slot), rows, attn_s, gate_s, down_s, plan.attn_chunk, plan.mlp_chunk_rows,
                             plan.is_single_kv_slot, stream);
     else
@@ -615,10 +671,15 @@ std::size_t clips_per_pass(const Encoder& e, int prefix_rows, int clip_rows, std
       make_pass_plan(e.host.precision, prefix_rows + clip_rows, prefix_rows + clip_rows, 0, prefix_rows,
                      save_prefix || clips > 1, budget, total_vram);
   const std::size_t kv_layers = p.is_single_kv_slot ? 1 : layers;
-  const std::size_t unpack = e.host.precision == WeightPrecision::int4 ? std::size_t(2) * ffn * hidden : 0;
+  const std::size_t unpack = e.host.precision == WeightPrecision::int4 ? std::size_t(2) * ffn * hidden
+                           : e.host.precision == WeightPrecision::nvfp4 ? std::size_t(ffn) * hidden * sizeof(__nv_bfloat16)
+                           : 0;
+  const std::size_t mlp_per_row = e.host.precision == WeightPrecision::nvfp4
+                                      ? std::size_t(2 * ffn + hidden) * sizeof(__nv_bfloat16)
+                                      : std::size_t(ffn * 2 + hidden * 2 + hidden);
   const std::size_t fixed = std::size_t(p.ring_slots) * e.host.pieces.slot_bytes +
                             kv_layers * 2 * kv_heads * prefix_rows * head_dim * 2 +
-                            std::size_t(p.mlp_chunk_rows) * (ffn * 2 + hidden * 2 + hidden) + unpack + (std::size_t(256) << 20);
+                            std::size_t(p.mlp_chunk_rows) * mlp_per_row + unpack + (std::size_t(256) << 20);
   const std::size_t per_row =
       std::size_t(hidden) * sizeof(float) + std::size_t(qkv_rows + q_heads * head_dim) * 2 + 3 * row_bytes;
   if (avail <= fixed) return 1;
@@ -654,7 +715,8 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
   const int patches = std::max(vision_rows, 0) * (merge * merge);
   const PassPlan p =
       make_pass_plan(precision, rows, vision_rows, patches, cached_rows, save_prefix, effective_budget_bytes(vram_budget), total_vram);
-  const std::size_t slot_bytes = precision == WeightPrecision::int4 ? k_w4_layer_slot_bytes : k_i8_layer_slot_bytes;
+  const std::size_t slot_bytes =
+      (precision == WeightPrecision::int4 || precision == WeightPrecision::nvfp4) ? k_w4_layer_slot_bytes : k_i8_layer_slot_bytes;
   const std::size_t ring_bytes = std::size_t(p.ring_slots) * slot_bytes;
   const std::size_t kv_bytes = std::size_t(p.is_single_kv_slot ? 1 : layers) * 2 * kv_heads * cached_rows * head_dim * 2;
   const std::size_t ds_one = std::size_t(std::max(vision_rows, 0)) * row_bytes;
@@ -711,10 +773,24 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
     any_capture = any_capture || c.capture_saliency;
   }
   const TensorView& embed_view = e.file.at("model.embed_tokens.weight");
-  if (embed_view.dtype != Dtype::bf16)
-    throw std::runtime_error("text encoder: model.embed_tokens.weight must be BF16, got " +
+  EmbedTable table{};
+  if (embed_view.dtype == Dtype::bf16) {
+    if (embed_view.shape.size() != 2 || embed_view.shape[1] != hidden)
+      throw std::runtime_error("text encoder: model.embed_tokens.weight shape mismatch");
+    table = {Dtype::bf16, embed_view.data, nullptr, std::size_t(embed_view.shape[0]), false};
+  } else if (embed_view.dtype == Dtype::i8) {
+    if (embed_view.shape.size() != 2 || embed_view.shape[1] != hidden)
+      throw std::runtime_error("text encoder: model.embed_tokens.weight shape mismatch");
+    const TensorView& scale_view = e.file.at("model.embed_tokens.weight_scale");
+    const std::size_t vocab = std::size_t(embed_view.shape[0]);
+    const bool scalar = scale_view.bytes == sizeof(float);
+    if (scale_view.dtype != Dtype::f32 || (!scalar && scale_view.bytes != vocab * sizeof(float)))
+      throw std::runtime_error("text encoder: model.embed_tokens.weight_scale must be F32 [vocab, 1] or scalar");
+    table = {Dtype::i8, embed_view.data, reinterpret_cast<const float*>(scale_view.data), vocab, scalar};
+  } else {
+    throw std::runtime_error("text encoder: model.embed_tokens.weight must be BF16 or I8, got " +
                              std::string(dtype_name(embed_view.dtype)));
-  const std::byte* table = embed_view.data;
+  }
   const std::size_t step = any_capture ? 1 : clips_per_pass(e, out.prefix.rows, widest, clips.size(), save_prefix);
 
   for (std::size_t first = 0; first < clips.size(); first += step) {

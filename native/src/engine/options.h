@@ -14,6 +14,8 @@
 
 namespace h3::engine {
 
+inline constexpr std::string_view text_encoder_int8_file = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
+inline constexpr std::string_view text_encoder_nvfp4_file = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
 inline constexpr std::string_view vae_fp16_file = "minimax_h3_video_vae_fp16.safetensors";
 inline constexpr std::string_view vae_int8_file = "minimax_h3_video_vae_int8_convrot.safetensors";
 inline constexpr std::string_view ostris_image_vae_file = "ostris_h3_image_vae_fp16.safetensors";
@@ -25,7 +27,7 @@ enum class WindowBlend : std::uint8_t { auto_, average, pin };
 struct Options {
   std::filesystem::path checkpoint;
   std::filesystem::path models;
-  std::filesystem::path text_encoder = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
+  std::filesystem::path text_encoder;
   std::filesystem::path video_vae = vae_fp16_file;
   std::filesystem::path video_vae_decode = vae_int8_file;
   std::filesystem::path image_vae = "auto";
@@ -73,6 +75,8 @@ struct Options {
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir = {});
 
 std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir, bool prefer_nvfp4 = false);
+
+std::filesystem::path find_default_text_encoder(const std::filesystem::path& models_dir);
 
 std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir);
 

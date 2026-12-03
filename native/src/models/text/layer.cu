@@ -2,7 +2,10 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/linear/nvfp4_format.h"
 #include "models/text/config.h"
+
+#include <stdexcept>
 
 namespace h3::text_encoder {
 
@@ -123,6 +126,96 @@ __global__ void __launch_bounds__(block_threads)
   out[tid] = make_uint2(w0, w1);
 }
 
+__global__ void __launch_bounds__(block_threads)
+    unpack_nvfp4_kernel(const uint2* __restrict__ codes, const std::uint8_t* __restrict__ block_scale,
+                        const float* __restrict__ scale_2, int num_blocks, int n_col_blocks,
+                        std::size_t total_blocks, uint4* __restrict__ out) {
+  const std::size_t tid = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (tid >= total_blocks) return;
+
+  const int row = int(tid / num_blocks);
+  const int blk = int(tid - std::size_t(row) * num_blocks);
+  const int rb = row >> 7;
+  const int r_sub = (row >> 5) & 3;
+  const int r_32 = row & 31;
+  const int cb = blk >> 2;
+  const int c_4 = blk & 3;
+  // cuBLAS 128x4 blocked scale layout (comfy_kitchen from_blocked).
+  const std::size_t s_idx = (std::size_t(rb) * n_col_blocks + cb) * 512 + r_32 * 16 + r_sub * 4 + c_4;
+
+  const float scale = linear::nvfp4::decode_e4m3(block_scale[s_idx]) * (*scale_2);
+  const uint2 raw = codes[tid];
+
+  // Qwen3-VL NVFP4-AWQ packs high nibble before low nibble inside each byte.
+  auto unpack4 = [scale](std::uint32_t word) -> uint4 {
+    using linear::nvfp4::decode_e2m1;
+    uint4 packed;
+    auto* p = reinterpret_cast<__nv_bfloat162*>(&packed);
+    p[0] = __floats2bfloat162_rn(decode_e2m1(static_cast<std::uint8_t>(word >> 4)) * scale,
+                                 decode_e2m1(static_cast<std::uint8_t>(word)) * scale);
+    p[1] = __floats2bfloat162_rn(decode_e2m1(static_cast<std::uint8_t>(word >> 12)) * scale,
+                                 decode_e2m1(static_cast<std::uint8_t>(word >> 8)) * scale);
+    p[2] = __floats2bfloat162_rn(decode_e2m1(static_cast<std::uint8_t>(word >> 20)) * scale,
+                                 decode_e2m1(static_cast<std::uint8_t>(word >> 16)) * scale);
+    p[3] = __floats2bfloat162_rn(decode_e2m1(static_cast<std::uint8_t>(word >> 28)) * scale,
+                                 decode_e2m1(static_cast<std::uint8_t>(word >> 24)) * scale);
+    return packed;
+  };
+
+  out[2 * tid] = unpack4(raw.x);
+  out[2 * tid + 1] = unpack4(raw.y);
+}
+
+__global__ void __launch_bounds__(block_threads)
+    scale_rows_bf16_kernel(uint2* __restrict__ x, const uint2* __restrict__ scale, int vecs_per_row,
+                           std::size_t total_vecs) {
+  const std::size_t tid = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (tid >= total_vecs) return;
+  const int c = int(tid % vecs_per_row);
+  const uint2 xv = x[tid];
+  const uint2 sv = scale[c];
+  const auto* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+  const auto* sp = reinterpret_cast<const __nv_bfloat162*>(&sv);
+  const float2 x0 = __bfloat1622float2(xp[0]), x1 = __bfloat1622float2(xp[1]);
+  const float2 s0 = __bfloat1622float2(sp[0]), s1 = __bfloat1622float2(sp[1]);
+  uint2 packed;
+  auto* op = reinterpret_cast<__nv_bfloat162*>(&packed);
+  op[0] = __floats2bfloat162_rn(x0.x * s0.x, x0.y * s0.y);
+  op[1] = __floats2bfloat162_rn(x1.x * s1.x, x1.y * s1.y);
+  x[tid] = packed;
+}
+
+__global__ void __launch_bounds__(block_threads)
+    swiglu_bf16_kernel(uint2* __restrict__ gate, const uint2* __restrict__ up,
+                       const uint2* __restrict__ pre_quant_scale, int vecs_per_row, std::size_t total_vecs) {
+  const std::size_t tid = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (tid >= total_vecs) return;
+  const uint2 gv = gate[tid];
+  const uint2 uv = up[tid];
+  const auto* gp = reinterpret_cast<const __nv_bfloat162*>(&gv);
+  const auto* up_p = reinterpret_cast<const __nv_bfloat162*>(&uv);
+  const float2 g0 = __bfloat1622float2(gp[0]), g1 = __bfloat1622float2(gp[1]);
+  const float2 u0 = __bfloat1622float2(up_p[0]), u1 = __bfloat1622float2(up_p[1]);
+  auto silu_mul = [](float g, float u) -> float { return (g / (1.0f + expf(-g))) * u; };
+  float a0 = silu_mul(g0.x, u0.x), a1 = silu_mul(g0.y, u0.y);
+  float a2 = silu_mul(g1.x, u1.x), a3 = silu_mul(g1.y, u1.y);
+  if (pre_quant_scale) {
+    const int c = int(tid % vecs_per_row);
+    const uint2 sv = pre_quant_scale[c];
+    const auto* sp = reinterpret_cast<const __nv_bfloat162*>(&sv);
+    const float2 s0 = __bfloat1622float2(sp[0]), s1 = __bfloat1622float2(sp[1]);
+    a0 = __bfloat162float(__float2bfloat16_rn(a0)) * s0.x;
+    a1 = __bfloat162float(__float2bfloat16_rn(a1)) * s0.y;
+    a2 = __bfloat162float(__float2bfloat16_rn(a2)) * s1.x;
+    a3 = __bfloat162float(__float2bfloat16_rn(a3)) * s1.y;
+  }
+  uint2 packed;
+  auto* op = reinterpret_cast<__nv_bfloat162*>(&packed);
+  op[0] = __floats2bfloat162_rn(a0, a1);
+  op[1] = __floats2bfloat162_rn(a2, a3);
+  gate[tid] = packed;
+}
+
 __global__ void __launch_bounds__(head_dim)
     reduce_prompt_attn_kernel(const __nv_bfloat16* __restrict__ clip_qkv, const __nv_bfloat16* __restrict__ prefix_k,
                               int cached_rows, int prompt_begin, int q_stride, int q_samples,
@@ -210,6 +303,48 @@ void unpack_w4_to_i8(const std::uint8_t* codes, const std::uint16_t* params, int
   if (chunks == 0) return;
   unpack_w4g32_kernel<<<blocks_for(chunks, block_threads), block_threads, 0, stream>>>(
       reinterpret_cast<const std::uint32_t*>(codes), params, chunks, reinterpret_cast<uint2*>(out));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void unpack_nvfp4_to_bf16(const std::uint8_t* codes, const std::uint8_t* block_scale, const float* scale_2,
+                          int rows, int cols, __nv_bfloat16* out, cudaStream_t stream) {
+  if (rows < 0 || cols < 0 || cols % nvfp4_group != 0)
+    throw std::invalid_argument("unpack_nvfp4_to_bf16: invalid rows or cols");
+  const int num_blocks = cols / nvfp4_group;
+  const std::size_t total_blocks = std::size_t(rows) * num_blocks;
+  if (total_blocks == 0) return;
+  if (!codes || !block_scale || !scale_2 || !out)
+    throw std::invalid_argument("unpack_nvfp4_to_bf16: null pointer");
+  const int n_col_blocks = (num_blocks + 3) / 4;
+  unpack_nvfp4_kernel<<<blocks_for(total_blocks, block_threads), block_threads, 0, stream>>>(
+      reinterpret_cast<const uint2*>(codes), block_scale, scale_2, num_blocks, n_col_blocks, total_blocks,
+      reinterpret_cast<uint4*>(out));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void scale_rows_bf16(__nv_bfloat16* x, const __nv_bfloat16* scale, int rows, int cols, cudaStream_t stream) {
+  if (rows < 0 || cols < 0 || (cols & 3) != 0)
+    throw std::invalid_argument("scale_rows_bf16: invalid rows or cols");
+  const int vecs_per_row = cols / 4;
+  const std::size_t total_vecs = std::size_t(rows) * vecs_per_row;
+  if (total_vecs == 0 || !scale) return;
+  if (!x) throw std::invalid_argument("scale_rows_bf16: null x");
+  scale_rows_bf16_kernel<<<blocks_for(total_vecs, block_threads), block_threads, 0, stream>>>(
+      reinterpret_cast<uint2*>(x), reinterpret_cast<const uint2*>(scale), vecs_per_row, total_vecs);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void swiglu_bf16(__nv_bfloat16* gate, const __nv_bfloat16* up, const __nv_bfloat16* pre_quant_scale,
+                 int rows, int cols, cudaStream_t stream) {
+  if (rows < 0 || cols < 0 || (cols & 3) != 0)
+    throw std::invalid_argument("swiglu_bf16: invalid rows or cols");
+  const int vecs_per_row = cols / 4;
+  const std::size_t total_vecs = std::size_t(rows) * vecs_per_row;
+  if (total_vecs == 0) return;
+  if (!gate || !up) throw std::invalid_argument("swiglu_bf16: null pointer");
+  swiglu_bf16_kernel<<<blocks_for(total_vecs, block_threads), block_threads, 0, stream>>>(
+      reinterpret_cast<uint2*>(gate), reinterpret_cast<const uint2*>(up),
+      reinterpret_cast<const uint2*>(pre_quant_scale), vecs_per_row, total_vecs);
   CUDA_CHECK(cudaGetLastError());
 }
 

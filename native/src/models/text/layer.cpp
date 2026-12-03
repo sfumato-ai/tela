@@ -112,6 +112,52 @@ void run_layer_w4_budgeted(int index, const LayerW4& w, const Rows& r, const Scr
   run_layer_budgeted_impl(index, w, r, attn_s, gate_s, down_s, attn_chunk, mlp_chunk_rows, is_single_kv_slot, stream);
 }
 
+void run_layer_nvfp4_budgeted(int index, const LayerNvfp4& w, const Rows& r, const Scratch& attn_s,
+                              const Scratch& mlp_s, int attn_chunk, int mlp_chunk_rows, bool is_single_kv_slot,
+                              cudaStream_t stream) {
+  const int a_step = std::max(attn_chunk, 1);
+  const int m_step = std::max(mlp_chunk_rows, 1);
+  constexpr int q = q_heads * head_dim, kv = kv_heads * head_dim;
+
+  auto unpack = [&](const Nvfp4Linear& lin, __nv_bfloat16* dst) -> linear::Weight {
+    unpack_nvfp4_to_bf16(lin.codes, lin.block_scale, lin.scale_2, lin.rows, lin.cols, dst, stream);
+    return {.codes = dst, .rows = lin.rows, .cols = lin.cols};
+  };
+
+  unpack(w.q, attn_s.w_unpack_bf16);
+  unpack(w.k, attn_s.w_unpack_bf16 + std::size_t(q) * hidden);
+  unpack(w.v, attn_s.w_unpack_bf16 + std::size_t(q + kv) * hidden);
+  const linear::Weight qkv_w{.codes = attn_s.w_unpack_bf16, .rows = qkv_rows, .cols = hidden};
+  for (int begin = 0; begin < r.rows; begin += a_step) {
+    const int n = std::min(a_step, r.rows - begin);
+    rms_norm_bf16(attn_s.h + std::size_t(begin) * hidden, w.ln1, n, eps, attn_s.normed, stream);
+    linear::bf16::multiply({attn_s.normed, nullptr, n, hidden}, qkv_w, attn_s.qkv + std::size_t(begin) * qkv_rows, stream);
+  }
+
+  attend_common(is_single_kv_slot ? 0 : index, index, w.q_norm, w.k_norm, r, attn_s, stream);
+
+  const linear::Weight o_w = unpack(w.o, attn_s.w_unpack_bf16);
+  if (w.o.pre_quant_scale) scale_rows_bf16(attn_s.attn, w.o.pre_quant_scale, r.rows, q, stream);
+  for (int begin = 0; begin < r.rows; begin += a_step) {
+    const int n = std::min(a_step, r.rows - begin);
+    linear::bf16::multiply({attn_s.attn + std::size_t(begin) * q, nullptr, n, q}, o_w, attn_s.out, stream);
+    add_residual(attn_s.h + std::size_t(begin) * hidden, attn_s.out, std::size_t(n) * hidden, stream);
+  }
+
+  for (int begin = 0; begin < r.rows; begin += m_step) {
+    const int n = std::min(m_step, r.rows - begin);
+    rms_norm_bf16(mlp_s.h + std::size_t(begin) * hidden, w.ln2, n, eps, mlp_s.normed, stream);
+    const linear::Weight gate_w = unpack(w.gate, mlp_s.w_unpack_bf16);
+    linear::bf16::multiply({mlp_s.normed, nullptr, n, hidden}, gate_w, mlp_s.gate_up, stream);
+    const linear::Weight up_w = unpack(w.up, mlp_s.w_unpack_bf16);
+    linear::bf16::multiply({mlp_s.normed, nullptr, n, hidden}, up_w, mlp_s.up, stream);
+    swiglu_bf16(mlp_s.gate_up, mlp_s.up, w.down.pre_quant_scale, n, ffn, stream);
+    const linear::Weight down_w = unpack(w.down, mlp_s.w_unpack_bf16);
+    linear::bf16::multiply({mlp_s.gate_up, nullptr, n, ffn}, down_w, mlp_s.out, stream);
+    add_residual(mlp_s.h + std::size_t(begin) * hidden, mlp_s.out, std::size_t(n) * hidden, stream);
+  }
+}
+
 void run_layer(int index, const Layer& w, const Rows& r, const Scratch& s, cudaStream_t stream) {
   run_layer_budgeted_impl(index, w, r, s, s, s, std::max(r.rows, 1), mlp_chunk, false, stream);
 }

@@ -97,7 +97,7 @@ int main() {
     check::require(g.width == 736 && g.height == 1312 && g.frames == 73, "unexpected 0.92 MP crush geometry");
 
     const engine::CodecPaths paths{
-        .text_encoder = models / "text_encoders" / defaults.text_encoder,
+        .text_encoder = models / "text_encoders" / engine::text_encoder_int8_file,
         .video_vae = models / "vae" / defaults.video_vae,
         .video_vae_decode = models / "vae" / defaults.video_vae_decode,
         .audio_vae = models / "vae" / defaults.audio_vae,

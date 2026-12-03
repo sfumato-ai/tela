@@ -39,6 +39,7 @@ struct h3_engine {
 
 namespace h3::engine::detail {
 
+Options parse_options(const char* const* pairs, int count, const Options& base);
 h3_engine* open(const char* const* options, int count, h3_progress_fn fn, void* ctx);
 void set(h3_engine& e, const char* const* options, int count);
 void render(h3_engine& e, const h3_inputs& in, h3_outputs& out);

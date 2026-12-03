@@ -142,7 +142,7 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
              r.checkpoints);
     std::error_code ec;
     const engine::Options def{};
-    r.has_text_encoder = fs::is_regular_file(r.models_dir / "text_encoders" / def.text_encoder, ec);
+    r.has_text_encoder = !engine::find_default_text_encoder(r.models_dir).empty();
     r.has_video_vae_enc = fs::is_regular_file(r.models_dir / "vae" / def.video_vae, ec);
     r.has_video_vae_dec = fs::is_regular_file(r.models_dir / "vae" / def.video_vae_decode, ec);
     if (r.has_video_vae_dec) r.video_vae_dec_file = def.video_vae_decode.filename().string();

@@ -17,7 +17,8 @@ This document covers full model layout, CLI recipes across every modality, multi
 │   ├── minimax_h3_fl2va_pruned_int8_convrot.safetensors           # optional 21 GB FL2VA INT8 base (pure T2V & pi-H3)
 │   └── Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors # optional 21 GB Ref2VA INT8 oracle
 ├── text_encoders/
-│   └── qwen3vl_32b_minimax_h3_int8_convrot.safetensors            # Qwen3-VL 32B multimodal encoder
+│   ├── qwen3vl_32b_minimax_h3_int8_convrot.safetensors            # Preferred Qwen3-VL 32B multimodal encoder
+│   └── qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors               # Alternative ComfyUI Qwen3-VL 32B checkpoint
 ├── vae/
 │   ├── minimax_h3_video_vae_fp16.safetensors                      # 2.4B ViT3D Video VAE (encode & fallback)
 │   ├── minimax_h3_video_vae_int8_convrot.safetensors              # 2.4B ViT3D Video VAE INT8/INT4 decoder
@@ -29,6 +30,8 @@ This document covers full model layout, CLI recipes across every modality, multi
     ├── minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors
     └── pi_h3_{2,4}step_dwd_adapter_int8_convrot.safetensors       # optional Stanford pi-H3 DWD adapters
 ```
+
+When the INT8 encoder is absent, `tela` automatically discovers `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` in `text_encoders/`. Use `--text-encoder <file>` to select either checkpoint explicitly.
 
 Download the required base stack, calibrated 11.8 GB checkpoints, 2D Image VAE, and optional adapters with `huggingface-cli`:
 
