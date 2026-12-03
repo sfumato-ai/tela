@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <string_view>
 
 namespace h3::vae {
 
@@ -58,9 +59,26 @@ struct alignas(8) TileCover {
   float weight;
 };
 
+enum class DecAttnMode : std::uint8_t {
+  int8,
+  fp8,
+  bf16,
+};
+
+struct DecodeTuning {
+  DecAttnMode attn = DecAttnMode::bf16;
+  int tileshare_start = 0;
+};
+
+DecodeTuning parse_decode_tuning(std::string_view attn, std::string_view tileshare_start);
+
 void launch_dec_attend_quant(const __nv_bfloat16* qkv, const float2* rope, int B, int S, void* workspace,
                              std::uint8_t* q_out, __half* s_out, int s_out_stride, cudaStream_t stream,
                              TileShareGather gather = {});
+
+void launch_dec_attend_bf16(const __nv_bfloat16* qkv, const float2* rope, int B, int S, void* workspace,
+                            __nv_bfloat16* out, cudaStream_t stream, bool use_fp8 = false,
+                            TileShareGather gather = {});
 
 void launch_dec_w4a4_swiglu_quant(const std::uint8_t* q_x, const __half* s_x, int s_x_stride,
                                   const std::uint8_t* q_w, const __half* s_w, const __nv_bfloat16* bias,
@@ -86,6 +104,10 @@ void launch_tileshare_blend_x_norm_quant_int4(const __half* x_tile, const int* t
                                               int total_tiles, const float* norm_w, float* x_accum_f32, __half* x_shared,
                                               std::uint8_t* q_codes, __half* q_scale_gn, int scale_stride,
                                               cudaStream_t stream);
+void launch_tileshare_blend_x_norm_quant_int8(const __half* x_tile, const int* ts_offsets, const TileCover* ts_covers,
+                                              int tg, int B, int T, int h_lat, int w_lat, int tile_hw, int rows_per_tile,
+                                              int total_tiles, const float* norm_w, float* x_accum_f32, __half* x_shared,
+                                              std::int8_t* q_codes, float* q_scale, cudaStream_t stream);
 void launch_unpatchify_tile_f32(const float* proj, const float* bias, int T, int H, int W, float* out,
                                 cudaStream_t stream);
 void launch_blend_strip_y(const __half* strip, __half* tile, int FC, int th, int tw, int oy, int full_w, int x0,

@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/linear/convrot.cuh"
 
 #include <cstddef>
 
@@ -365,6 +366,111 @@ __global__ void denorm_pack_tiles_kernel(const float* __restrict__ latent, const
   dev_z[idx] = fmaf(val, stdv[c], mean[c]);
 }
 
+template <int Vecs>
+__device__ __forceinline__ bool tileshare_blend_row(
+    const __half* __restrict__ x_tile, const int* __restrict__ ts_offsets, const TileCover* __restrict__ ts_covers,
+    int tg, int B, int T, int h_lat, int w_lat, int tile_hw, int rows_per_tile, bool is_last,
+    float* __restrict__ x_accum_f32, __half* __restrict__ x_shared, int row_s, int col0,
+    float (&v)[Vecs * 8], float& ss_out) {
+  constexpr int kF4 = Vecs * 2;
+  const int sp_hw = h_lat * w_lat, n_unique = T * sp_hw;
+  const int tg_end = tg + B;
+
+  auto load_accum = [&] {
+    const float4* acc = reinterpret_cast<const float4*>(x_accum_f32 + std::size_t(row_s) * k_dec_dim + col0);
+#pragma unroll
+    for (int i = 0; i < kF4; ++i) {
+      const float4 a = acc[i];
+      v[4 * i] = a.x, v[4 * i + 1] = a.y, v[4 * i + 2] = a.z, v[4 * i + 3] = a.w;
+    }
+  };
+
+#pragma unroll
+  for (int i = 0; i < Vecs * 8; ++i) v[i] = 0.f;
+
+  if (row_s < n_unique) {
+    const int ft = row_s / sp_hw, yx = row_s - ft * sp_hw;
+    const int beg = ts_offsets[yx], end = ts_offsets[yx + 1];
+    if (tg > 0 && !is_last) {
+      bool has_hit = false;
+      for (int e = beg; e < end; ++e) {
+        const int bt = ts_covers[e].tile;
+        if (bt >= tg && bt < tg_end) { has_hit = true; break; }
+      }
+      if (!has_hit) return false;
+    }
+    if (tg > 0) load_accum();
+    for (int e = beg; e < end; ++e) {
+      const TileCover tc = ts_covers[e];
+      if (tc.tile < tg || tc.tile >= tg_end) continue;
+      const int tile_row = int(tc.tile - tg) * rows_per_tile + ft * tile_hw + int(tc.local_yx);
+      const uint4* src = reinterpret_cast<const uint4*>(x_tile + std::size_t(tile_row) * k_dec_dim + col0);
+      const float wt = tc.weight;
+#pragma unroll
+      for (int p = 0; p < Vecs; ++p) {
+        const uint4 raw = src[p];
+        const auto* h2 = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 f = __half22float2(h2[i]);
+          const int idx = p * 8 + 2 * i;
+          v[idx] = fmaf(wt, f.x, v[idx]);
+          v[idx + 1] = fmaf(wt, f.y, v[idx + 1]);
+        }
+      }
+    }
+  } else {
+    const int idx = row_s - n_unique;
+    const int b = idx / k_dec_suffix_tokens, s = idx - b * k_dec_suffix_tokens;
+    if (b >= tg && b < tg_end) {
+      const int tile_row = (b - tg) * rows_per_tile + T * tile_hw + s;
+      const uint4* src = reinterpret_cast<const uint4*>(x_tile + std::size_t(tile_row) * k_dec_dim + col0);
+#pragma unroll
+      for (int p = 0; p < Vecs; ++p) {
+        const uint4 raw = src[p];
+        const auto* h2 = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 f = __half22float2(h2[i]);
+          const int k = p * 8 + 2 * i;
+          v[k] = f.x, v[k + 1] = f.y;
+        }
+      }
+    } else if (is_last) {
+      load_accum();
+    } else {
+      return false;
+    }
+  }
+
+  if (!is_last) {
+    float4* acc = reinterpret_cast<float4*>(x_accum_f32 + std::size_t(row_s) * k_dec_dim + col0);
+#pragma unroll
+    for (int i = 0; i < kF4; ++i) acc[i] = make_float4(v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
+    return false;
+  }
+
+  uint4* x_dst = reinterpret_cast<uint4*>(x_shared + std::size_t(row_s) * k_dec_dim + col0);
+  float ss = 0.f;
+#pragma unroll
+  for (int p = 0; p < Vecs; ++p) {
+    uint4 ox;
+    auto* oh = reinterpret_cast<__half2*>(&ox);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int idx = p * 8 + 2 * i;
+      const __half2 nh2 = __float22half2_rn({v[idx], v[idx + 1]});
+      oh[i] = nh2;
+      const float2 nf = __half22float2(nh2);
+      v[idx] = nf.x, v[idx + 1] = nf.y;
+      ss += nf.x * nf.x + nf.y * nf.y;
+    }
+    x_dst[p] = ox;
+  }
+  ss_out = ss;
+  return true;
+}
+
 __global__ void __launch_bounds__(256)
 tileshare_blend_x_norm_quant_int4_kernel(const __half* __restrict__ x_tile, const int* __restrict__ ts_offsets,
                                          const TileCover* __restrict__ ts_covers, int tg, int B, int T, int h_lat,
@@ -375,97 +481,85 @@ tileshare_blend_x_norm_quant_int4_kernel(const __half* __restrict__ x_tile, cons
   constexpr int kGroup = 128, kLanes = kGroup / 8;
   const int row_s = blockIdx.x, tid = threadIdx.x;
   const int grp = tid / kLanes, lane_in_grp = tid & (kLanes - 1), col0 = tid * 8;
-  const int hw = h_lat * w_lat, n_unique = T * hw;
-  const int tg_end = tg + B;
 
-  float v[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-  if (row_s < n_unique) {
-    const int t = row_s / hw, yx = row_s - t * hw;
-    const int beg = ts_offsets[yx], end = ts_offsets[yx + 1];
-    if (tg > 0 && !is_last) {
-      bool has_hit = false;
-      for (int e = beg; e < end; ++e) {
-        const int bt = ts_covers[e].tile;
-        if (bt >= tg && bt < tg_end) { has_hit = true; break; }
-      }
-      if (!has_hit) return;
-    }
-    if (tg > 0) {
-      const float* acc_row = x_accum_f32 + std::size_t(row_s) * k_dec_dim + col0;
-      const float4 a0 = *reinterpret_cast<const float4*>(acc_row);
-      const float4 a1 = *reinterpret_cast<const float4*>(acc_row + 4);
-      v[0] = a0.x, v[1] = a0.y, v[2] = a0.z, v[3] = a0.w;
-      v[4] = a1.x, v[5] = a1.y, v[6] = a1.z, v[7] = a1.w;
-    }
-    for (int e = beg; e < end; ++e) {
-      const TileCover tc = ts_covers[e];
-      if (tc.tile < tg || tc.tile >= tg_end) continue;
-      const int tile_row = int(tc.tile - tg) * rows_per_tile + t * tile_hw + int(tc.local_yx);
-      const uint4 raw = reinterpret_cast<const uint4*>(x_tile + std::size_t(tile_row) * k_dec_dim)[tid];
-      const auto* h2 = reinterpret_cast<const __half2*>(&raw);
-      const float wt = tc.weight;
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const float2 f = __half22float2(h2[i]);
-        v[2 * i] = fmaf(wt, f.x, v[2 * i]);
-        v[2 * i + 1] = fmaf(wt, f.y, v[2 * i + 1]);
-      }
-    }
-  } else {
-    const int idx = row_s - n_unique;
-    const int b = idx / k_dec_suffix_tokens, s = idx - b * k_dec_suffix_tokens;
-    if (b >= tg && b < tg_end) {
-      const int tile_row = (b - tg) * rows_per_tile + T * tile_hw + s;
-      const uint4 raw = reinterpret_cast<const uint4*>(x_tile + std::size_t(tile_row) * k_dec_dim)[tid];
-      const auto* h2 = reinterpret_cast<const __half2*>(&raw);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const float2 f = __half22float2(h2[i]);
-        v[2 * i] = f.x, v[2 * i + 1] = f.y;
-      }
-    } else if (is_last) {
-      const float* acc_row = x_accum_f32 + std::size_t(row_s) * k_dec_dim + col0;
-      const float4 a0 = *reinterpret_cast<const float4*>(acc_row);
-      const float4 a1 = *reinterpret_cast<const float4*>(acc_row + 4);
-      v[0] = a0.x, v[1] = a0.y, v[2] = a0.z, v[3] = a0.w;
-      v[4] = a1.x, v[5] = a1.y, v[6] = a1.z, v[7] = a1.w;
-    } else {
-      return;
-    }
-  }
-
-  if (!is_last) {
-    float* acc_row = x_accum_f32 + std::size_t(row_s) * k_dec_dim + col0;
-    *reinterpret_cast<float4*>(acc_row) = make_float4(v[0], v[1], v[2], v[3]);
-    *reinterpret_cast<float4*>(acc_row + 4) = make_float4(v[4], v[5], v[6], v[7]);
+  float v[8], ss = 0.f;
+  if (!tileshare_blend_row<1>(x_tile, ts_offsets, ts_covers, tg, B, T, h_lat, w_lat, tile_hw, rows_per_tile, is_last,
+                              x_accum_f32, x_shared, row_s, col0, v, ss))
     return;
-  }
-
-  uint4 xvec;
-  auto* xh2 = reinterpret_cast<__half2*>(&xvec);
-  float ss = 0.f;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const __half2 h = __float22half2_rn({v[2 * i], v[2 * i + 1]});
-    xh2[i] = h;
-    const float2 qf = __half22float2(h);
-    v[2 * i] = qf.x, v[2 * i + 1] = qf.y;
-    ss += qf.x * qf.x + qf.y * qf.y;
-  }
-  reinterpret_cast<uint4*>(x_shared + std::size_t(row_s) * k_dec_dim)[tid] = xvec;
 
   __shared__ float wbuf[8];
   const float rstd = rsqrtf(block_reduce_sum_8(ss, wbuf) * (1.f / float(k_dec_dim)) + k_dec_eps);
-  const float4 n0 = *reinterpret_cast<const float4*>(norm_w + col0);
-  const float4 n1 = *reinterpret_cast<const float4*>(norm_w + col0 + 4);
-  const float nw[8] = {n0.x, n0.y, n0.z, n0.w, n1.x, n1.y, n1.z, n1.w};
+  const float4* nw4 = reinterpret_cast<const float4*>(norm_w + col0);
 #pragma unroll
-  for (int j = 0; j < 8; ++j) v[j] *= rstd * nw[j];
+  for (int i = 0; i < 2; ++i) {
+    const float4 nw = nw4[i];
+    v[4 * i] *= rstd * nw.x;
+    v[4 * i + 1] *= rstd * nw.y;
+    v[4 * i + 2] *= rstd * nw.z;
+    v[4 * i + 3] *= rstd * nw.w;
+  }
   walsh_hadamard_w4<kGroup>(v, lane_in_grp);
   __half sh;
   const std::uint32_t packed = pack_int4_group<kGroup>(v, 1.0f, sh);
   reinterpret_cast<std::uint32_t*>(q_codes + std::size_t(row_s) * (k_dec_dim / 2))[tid] = packed;
   if (lane_in_grp == 0) q_scale_gn[std::size_t(grp) * scale_stride + row_s] = sh;
+}
+
+__global__ void __launch_bounds__(128)
+tileshare_blend_x_norm_quant_int8_kernel(const __half* __restrict__ x_tile, const int* __restrict__ ts_offsets,
+                                         const TileCover* __restrict__ ts_covers, int tg, int B, int T, int h_lat,
+                                         int w_lat, int tile_hw, int rows_per_tile, bool is_last,
+                                         const float* __restrict__ norm_w, float* __restrict__ x_accum_f32,
+                                         __half* __restrict__ x_shared, std::int8_t* __restrict__ q_codes,
+                                         float* __restrict__ q_scale) {
+  __shared__ float smem[8 * linear::k_convrot_group16_smem_stride];
+  __shared__ float wbuf_ss[4], wbuf_peak[4];
+  const int row_s = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int hw = tid >> 4, t = tid & 15;
+  const unsigned half_mask = (lane < 16) ? 0x0000ffffu : 0xffff0000u;
+  const int col0 = tid * 16;
+
+  float v[16], ss = 0.f;
+  if (!tileshare_blend_row<2>(x_tile, ts_offsets, ts_covers, tg, B, T, h_lat, w_lat, tile_hw, rows_per_tile, is_last,
+                              x_accum_f32, x_shared, row_s, col0, v, ss))
+    return;
+
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(k_all_lanes, ss, off);
+  if (lane == 0) wbuf_ss[warp] = ss;
+  __syncthreads();
+  const float total_ss = wbuf_ss[0] + wbuf_ss[1] + wbuf_ss[2] + wbuf_ss[3];
+  const float rstd = rsqrtf(total_ss * (1.f / float(k_dec_dim)) + k_dec_eps);
+
+  const float4* nw4 = reinterpret_cast<const float4*>(norm_w + col0);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float4 nw = nw4[i];
+    v[4 * i] *= rstd * nw.x;
+    v[4 * i + 1] *= rstd * nw.y;
+    v[4 * i + 2] *= rstd * nw.z;
+    v[4 * i + 3] *= rstd * nw.w;
+  }
+
+  linear::rotate_group16(v, smem + hw * linear::k_convrot_group16_smem_stride, t, half_mask);
+
+  float peak = 0.f;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) peak = fmaxf(peak, fabsf(v[i]));
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) peak = fmaxf(peak, __shfl_xor_sync(k_all_lanes, peak, off));
+  if (lane == 0) wbuf_peak[warp] = peak;
+  __syncthreads();
+  const float row_peak = fmaxf(fmaxf(wbuf_peak[0], wbuf_peak[1]), fmaxf(wbuf_peak[2], wbuf_peak[3]));
+  const float top = fmaxf(row_peak, 1e-30f), inv = 127.f / top;
+  if (tid == 0) q_scale[row_s] = top / 127.f;
+
+  uint4 packed;
+  std::int8_t* dst = reinterpret_cast<std::int8_t*>(&packed);
+#pragma unroll
+  for (int i = 0; i < 16; ++i)
+    dst[i] = static_cast<std::int8_t>(fminf(127.f, fmaxf(-127.f, rintf(v[i] * inv))));
+  reinterpret_cast<uint4*>(q_codes + std::size_t(row_s) * k_dec_dim)[tid] = packed;
 }
 
 }
@@ -518,6 +612,18 @@ void launch_tileshare_blend_x_norm_quant_int4(const __half* x_tile, const int* t
   tileshare_blend_x_norm_quant_int4_kernel<<<n_shared, 256, 0, stream>>>(
       x_tile, ts_offsets, ts_covers, tg, B, T, h_lat, w_lat, tile_hw, rows_per_tile, is_last, norm_w, x_accum_f32,
       x_shared, q_codes, q_scale_gn, scale_stride);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_tileshare_blend_x_norm_quant_int8(const __half* x_tile, const int* ts_offsets, const TileCover* ts_covers,
+                                              int tg, int B, int T, int h_lat, int w_lat, int tile_hw, int rows_per_tile,
+                                              int total_tiles, const float* norm_w, float* x_accum_f32, __half* x_shared,
+                                              std::int8_t* q_codes, float* q_scale, cudaStream_t stream) {
+  const int n_shared = T * h_lat * w_lat + total_tiles * k_dec_suffix_tokens;
+  const bool is_last = (tg + B >= total_tiles);
+  tileshare_blend_x_norm_quant_int8_kernel<<<n_shared, 128, 0, stream>>>(
+      x_tile, ts_offsets, ts_covers, tg, B, T, h_lat, w_lat, tile_hw, rows_per_tile, is_last, norm_w, x_accum_f32,
+      x_shared, q_codes, q_scale);
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -5,6 +5,7 @@
 #include "core/math.h"
 
 #include <cstddef>
+#include <stdexcept>
 
 namespace h3::vae {
 namespace {
@@ -209,18 +210,30 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
       const float top = fmaxf(peak, 1e-30f);
       const float inv_v = 127.f / top;
       if (lane == 0) bufs.v_scale[vt_tile_base + d] = top * (1.f / 127.f);
-      reinterpret_cast<std::int8_t*>(dst)[2 * lane] =
-          static_cast<std::int8_t>(max(-127, min(127, __float2int_rn(v0 * inv_v))));
-      reinterpret_cast<std::int8_t*>(dst)[2 * lane + 1] =
-          static_cast<std::int8_t>(max(-127, min(127, __float2int_rn(v1 * inv_v))));
+      const int c0 = max(-127, min(127, __float2int_rn(v0 * inv_v)));
+      const int c1 = max(-127, min(127, __float2int_rn(v1 * inv_v)));
+      reinterpret_cast<std::uint16_t*>(dst)[lane] = std::uint16_t((c0 & 0xFF) | ((c1 & 0xFF) << 8));
     }
   }
 }
 
-template <bool IsFp8>
+__device__ __forceinline__ int resolve_out_row(int r_seg, int b, int S, bool voronoi_q, int m_own,
+                                               const TileShareGather& gather) {
+  if (!voronoi_q) return b * S + r_seg;
+  const int q_patches = gather.T * m_own;
+  if (r_seg < q_patches) {
+    const int t = r_seg / m_own;
+    const int lyx = gather.owned_lyx[b * (gather.th_lat * gather.tw_lat) + (r_seg - t * m_own)];
+    const int ly = lyx / gather.tw_lat, lx = lyx - ly * gather.tw_lat;
+    return (t * gather.h_lat + gather.tile_yx[2 * b] + ly) * gather.w_lat + gather.tile_yx[2 * b + 1] + lx;
+  }
+  return gather.T * gather.h_lat * gather.w_lat + (gather.tile_offset + b) * k_dec_suffix_tokens + (r_seg - q_patches);
+}
+
+template <bool IsFp8, bool OutputBf16>
 __global__ void __launch_bounds__(256, 2)
 attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_out, __half* __restrict__ s_out,
-                        int s_out_stride, TileShareGather gather) {
+                        int s_out_stride, __nv_bfloat16* __restrict__ bf16_out, TileShareGather gather) {
   constexpr int kStages = 3;
   constexpr int kTileBytes = k_attn_tile * k_dec_head_dim;
   __shared__ __align__(128) std::uint8_t kv_smem[kStages * 2 * kTileBytes];
@@ -483,8 +496,27 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
   const float inv_l0 = l[0] > 0.f ? (out_scale / l[0]) : 0.f;
   const float inv_l1 = l[1] > 0.f ? (out_scale / l[1]) : 0.f;
 
-  {
-
+  if constexpr (OutputBf16) {
+    const int r_segs[2] = {r0_seg, r1_seg};
+    const float inv_l[2] = {inv_l0, inv_l1};
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      if (r_segs[half] >= s_q) continue;
+      const int g_row = resolve_out_row(r_segs[half], b, S, voronoi_q, m_own, gather);
+      __nv_bfloat16* dst = bf16_out + std::size_t(g_row) * k_dec_dim + h * k_dec_head_dim + col_pair;
+      const float sc = inv_l[half];
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        float2 fv;
+        if constexpr (IsFp8) {
+          fv = __half22float2(*reinterpret_cast<const __half2*>(&o_h[nt][half]));
+        } else {
+          fv = {o_f[nt][half * 2], o_f[nt][half * 2 + 1]};
+        }
+        *reinterpret_cast<__nv_bfloat162*>(dst + nt * 8) = __floats2bfloat162_rn(fv.x * sc, fv.y * sc);
+      }
+    }
+  } else {
     __syncthreads();
     float* epi_w = reinterpret_cast<float*>(kv_smem) + warp * (8 * 68);
     const int gid = lane >> 2;
@@ -515,21 +547,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
           walsh_hadamard_w4<64>(v, l8);
           __half sh;
           const std::uint32_t packed = pack_int4_group<64>(v, 1.0f, sh);
-          int g_row;
-          if (voronoi_q) {
-            const int q_patches = gather.T * m_own;
-            if (r_seg < q_patches) {
-              const int t = r_seg / m_own;
-              const int lyx = gather.owned_lyx[b * (gather.th_lat * gather.tw_lat) + (r_seg - t * m_own)];
-              const int ly = lyx / gather.tw_lat, lx = lyx - ly * gather.tw_lat;
-              g_row = (t * gather.h_lat + gather.tile_yx[2 * b] + ly) * gather.w_lat + gather.tile_yx[2 * b + 1] + lx;
-            } else {
-              g_row = gather.T * gather.h_lat * gather.w_lat + (gather.tile_offset + b) * k_dec_suffix_tokens +
-                      (r_seg - q_patches);
-            }
-          } else {
-            g_row = b * S + r_seg;
-          }
+          const int g_row = resolve_out_row(r_seg, b, S, voronoi_q, m_own, gather);
           *reinterpret_cast<std::uint32_t*>(q_out + std::size_t(g_row) * (k_dec_dim / 2) + h * 32 + l8 * 4) = packed;
           if (l8 == 0) s_out[std::size_t(h) * s_out_stride + g_row] = sh;
         }
@@ -550,24 +568,42 @@ std::size_t dec_attn_workspace_bytes(int B, int S) {
          round_up(bh * num_tiles * k_dec_head_dim * sizeof(float), std::size_t(128));
 }
 
-void launch_dec_attend_quant(const __nv_bfloat16* qkv, const float2* rope, int B, int S, void* workspace,
-                             std::uint8_t* q_out, __half* s_out, int s_out_stride, cudaStream_t stream,
-                             TileShareGather gather) {
+namespace {
+
+template <bool OutputBf16>
+void launch_dec_attend_impl(const __nv_bfloat16* qkv, const float2* rope, int B, int S, void* workspace,
+                            std::uint8_t* q_out, __half* s_out, int s_out_stride, __nv_bfloat16* bf16_out,
+                            bool use_fp8, cudaStream_t stream, TileShareGather gather) {
+  if (B <= 0 || S <= 0) return;
   const DecAttnBufs bufs = carve_dec_attn(workspace, B, S);
   const int s_q_max = (gather.owned_counts != nullptr) ? (gather.T * gather.max_owned + k_dec_suffix_tokens) : S;
   const dim3 pgrid(unsigned(bufs.num_tiles), unsigned(B * k_dec_heads));
   const dim3 agrid(unsigned(div_up(s_q_max, 128)), unsigned(B * k_dec_heads));
-  if (ptx::device_has_fp8()) {
-    prepare_qkv_dec_quant_kernel<true><<<pgrid, 256, 0, stream>>>(qkv, rope, S, bufs, gather);
+  auto launch = [&]<bool IsFp8>() {
+    prepare_qkv_dec_quant_kernel<IsFp8><<<pgrid, 256, 0, stream>>>(qkv, rope, S, bufs, gather);
     CUDA_CHECK(cudaGetLastError());
-    attend_dec_quant_kernel<true><<<agrid, 256, 0, stream>>>(bufs, S, q_out, s_out, s_out_stride, gather);
+    attend_dec_quant_kernel<IsFp8, OutputBf16><<<agrid, 256, 0, stream>>>(
+        bufs, S, q_out, s_out, s_out_stride, bf16_out, gather);
     CUDA_CHECK(cudaGetLastError());
-  } else {
-    prepare_qkv_dec_quant_kernel<false><<<pgrid, 256, 0, stream>>>(qkv, rope, S, bufs, gather);
-    CUDA_CHECK(cudaGetLastError());
-    attend_dec_quant_kernel<false><<<agrid, 256, 0, stream>>>(bufs, S, q_out, s_out, s_out_stride, gather);
-    CUDA_CHECK(cudaGetLastError());
-  }
+  };
+  if (use_fp8) launch.template operator()<true>();
+  else launch.template operator()<false>();
+}
+
+}
+
+void launch_dec_attend_quant(const __nv_bfloat16* qkv, const float2* rope, int B, int S, void* workspace,
+                             std::uint8_t* q_out, __half* s_out, int s_out_stride, cudaStream_t stream,
+                             TileShareGather gather) {
+  launch_dec_attend_impl<false>(qkv, rope, B, S, workspace, q_out, s_out, s_out_stride, nullptr,
+                                ptx::device_has_fp8(), stream, gather);
+}
+
+void launch_dec_attend_bf16(const __nv_bfloat16* qkv, const float2* rope, int B, int S, void* workspace,
+                            __nv_bfloat16* out, cudaStream_t stream, bool use_fp8, TileShareGather gather) {
+  if (use_fp8 && !ptx::device_has_fp8())
+    throw std::runtime_error("TELA_VAE_ATTN_MODE=fp8 requires compute capability 8.9 or later");
+  launch_dec_attend_impl<true>(qkv, rope, B, S, workspace, nullptr, nullptr, 0, out, use_fp8, stream, gather);
 }
 
 }

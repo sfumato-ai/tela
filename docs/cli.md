@@ -329,8 +329,19 @@ All `TELA_*` variables take precedence over legacy `H3_*` aliases. Explicit CLI 
 
 ### Advanced Kernel, Calibration & Testing Overrides
 
+With `--quant vae-dec=int8`, the video VAE uses BF16 attention and processes tiles independently by default.
+Set `TELA_VAE_ATTN_MODE=int8` to try quantized attention, or use `fp8` on compute capability 8.9 or later.
+Set `TELA_VAE_TILESHARE_START=6` as well to blend overlapping tiles after the first six layers and share their tokens
+for the remaining layers. Both optimizations can change decoded pixels. The decoder reads these settings when it loads.
+
+```bash
+TELA_VAE_ATTN_MODE=int8 TELA_VAE_TILESHARE_START=6 tela render --quant vae-dec=int8 --prompt "Ocean waves at sunset" --frames 73 -o waves.mp4
+```
+
 | Variable | Legacy Alias | Default | Description |
 |---|---|---|---|
+| `TELA_VAE_ATTN_MODE` | — | `bf16` | Attention for the INT8 video VAE decoder: `bf16`, `int8`, or `fp8`. FP8 requires compute capability 8.9 or later. |
+| `TELA_VAE_TILESHARE_START` | — | `0` | Set `0` to disable TileShare or `1..35` to share tiles after that many decoder layers. Requires INT8 or FP8 VAE attention and multiple spatial tiles. The planner may use independent tiles under a tight VRAM budget. |
 | `TELA_TEXT_QUANT` | `H3_TEXT_QUANT` | `int8` | Default standalone Qwen3-VL precision: `int8`, `int4`, `w4`, or `w4a16`. CLI uses `--quant text=...`. |
 | `H3_TEXT_RING_SLOTS` | — | auto: `2` or `3` | Force Qwen3-VL H2D weight-streaming ring slots from `2` to `3`. Auto uses `2` for W4 or `<= 12 GB` VRAM, else `3`. |
 | `H3_HOST_RAM_MB` | — | physical RAM | Override reported host RAM in MiB to test low-RAM streaming paths on larger machines. |
