@@ -322,4 +322,4 @@ tela quantize --format nvfp4 \
 | `--text-encoder`, `--video-vae`, `--video-vae-decode`, `--audio-vae`, `--tokenizer` | standard names | Explicit file overrides; `--megapixels`, `--guide-megapixels`, `--sheet-megapixels` |
 
 **Environment variables** (CLI flags override env):
-`TELA_MODELS` (`~/.tela/models` -> `~/ComfyUI/models`), `TELA_CACHE` (`~/.cache/h3`), `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME`, `TELA_OVERWRITE`, `TELA_VRAM_BUDGET` (`auto`), `TELA_PRELOAD_CODECS` (`off`), `TELA_CUDA_GRAPH` (`off`), `TELA_ENCODE_OVERLAP` (`on`), `TELA_TEXT_QUANT` (`int8` or `int4`/`w4`/`w4a16`), `TELA_PREVIEW_PROTO` (`auto|kitty|ansi`), `NO_COLOR`.
+`TELA_MODELS` (`~/.tela/models` -> `~/ComfyUI/models`), `TELA_CACHE` (`~/.cache/h3`), `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME`, `TELA_OVERWRITE`, `TELA_VRAM_BUDGET` (`auto`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto|kitty|ansi`), `NO_COLOR`.

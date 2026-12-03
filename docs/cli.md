@@ -321,8 +321,6 @@ Explicit CLI flags override environment variables.
 | `TELA_OVERWRITE` | `0` | Set `1` to overwrite explicit `-o <file>` targets instead of auto-bumping (`file_00001.ext`). |
 | `TELA_VRAM_BUDGET` | `auto` | VRAM ceiling for DiT, text encoder, and VAEs such as `6gb`, `8gb`, `12gb`, `16gb`, `7230mb`. Overridden by `--vram-budget`. |
 | `TELA_PRELOAD_CODECS` | `off` | Set `1`, `true`, or `on` to keep Qwen3-VL and VAEs resident in host RAM when host RAM exceeds 40 GB and VRAM budget exceeds 12 GB. Overridden by `--preload-codecs`. |
-| `TELA_CUDA_GRAPH` | `off` | Default CUDA Graph mode (`off`, `on`, `auto`) for static-shape DiT blocks. Overridden by `--cuda-graph`. |
-| `TELA_ENCODE_OVERLAP` | `on` | Set `0`, `false`, or `off` to disable concurrent Qwen3-VL and VAE encode overlap on 18+ GB GPUs. |
 | `TELA_PREVIEW_PROTO` | `auto` | Force terminal preview protocol: `auto`, `kitty`, or `ansi`. |
 | `NO_COLOR` | unset | Any non-empty value disables ANSI color and Kitty Graphics, falling back to 7-bit monochrome ASCII. |
 | `TERM`, `TERM_PROGRAM`, `KITTY_WINDOW_ID`, `TMUX`, `STY` | OS terminal | Terminal capability probes used by `--preview auto` and Kitty Graphics detection. |
@@ -332,7 +330,6 @@ Explicit CLI flags override environment variables.
 
 | Variable | Default | Description |
 |---|---|---|
-| `TELA_TEXT_QUANT` | `int8` | Default standalone Qwen3-VL precision: `int8`, `int4`, `w4`, or `w4a16`. CLI uses `--quant text=...`. |
 | `H3_HOST_RAM_MB` | physical RAM | Override reported host RAM in MiB to test low-RAM streaming paths on larger machines. |
 | `H3_HOST_PIN_LIMIT_MB` | 60% RAM, `>= 2 GB` free | Override pinned host-memory ceiling in MiB for Qwen3-VL weights and host-pinned rings. |
 | `H3_CODEC_FFMPEG` | `$H3_DATA/tools/ffmpeg-7.0.2` → `ffmpeg` | Explicit path to pinned FFmpeg 7.0.2 binary for reproducible CodecOPSD x264 motion vectors. |

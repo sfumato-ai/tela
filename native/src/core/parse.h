@@ -109,6 +109,4 @@ inline std::size_t default_vram_budget_bytes() { return parse_byte_env("TELA_VRA
 
 inline bool default_preload_codecs() { return parse_bool_env("TELA_PRELOAD_CODECS").value_or(false); }
 
-inline std::string default_cuda_graph() { return ascii_lower(os::env_var("TELA_CUDA_GRAPH")); }
-
 }

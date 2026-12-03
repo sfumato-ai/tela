@@ -365,11 +365,6 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
     else fail(norm, value, "on");
     return;
   }
-  if (norm == "cuda-graph") {
-    plan::set(options.attention, norm, value);
-    options.has_explicit_cuda_graph = true;
-    return;
-  }
   if (apply_model_option(options, norm, value, state) ||
       apply_memory_option(options, norm, value) ||
       apply_sampling_option(options, norm, value, state) ||
@@ -452,12 +447,6 @@ void apply_env_defaults(Options& options) {
   options.models = parse::resolve_models_dir(options.models);
   if (!options.has_explicit_vram_budget) options.vram_budget = parse::default_vram_budget_bytes();
   if (!options.has_explicit_preload_codecs) options.is_preload_codecs = parse::default_preload_codecs();
-  if (!options.has_explicit_cuda_graph) {
-    if (const std::string env = parse::default_cuda_graph(); !env.empty()) {
-      if (env == "on" || env == "1" || env == "true" || env == "off" || env == "0" || env == "false" || env == "auto")
-        plan::set(options.attention, "cuda-graph", env);
-    }
-  }
 }
 
 Options parse(std::span<const std::string_view> pairs, Options options) {

@@ -622,11 +622,7 @@ std::size_t clips_per_pass(const Encoder& e, int prefix_rows, int clip_rows, std
 
 }
 
-WeightPrecision default_precision() {
-  const std::string env = parse::ascii_lower(os::env_var("TELA_TEXT_QUANT"));
-  if (env == "int4" || env == "w4" || env == "w4a16") return WeightPrecision::int4;
-  return WeightPrecision::int8;
-}
+WeightPrecision default_precision() { return WeightPrecision::int8; }
 
 void Close::operator()(Encoder* encoder) const { delete encoder; }
 
