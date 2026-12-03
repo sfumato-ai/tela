@@ -9,8 +9,6 @@
 
 namespace h3::engine {
 
-inline constexpr std::string_view k_default_ref_lora = "codecopsd_minimax_h3_ref2va.safetensors";
-
 enum class RefTokensMode : std::uint8_t {
   full,
   codec,
@@ -24,7 +22,7 @@ struct CodecOpsdSettings {
   std::optional<float> video_drop;
   float pcrg_sigma = 0.40f;
   std::filesystem::path ref_mask;
-  std::filesystem::path lora = k_default_ref_lora;
+  std::filesystem::path lora;
   float lora_strength = 1.f;
 };
 

@@ -197,12 +197,8 @@ int main() {
   return check::run("kernels_attn_spark", [] {
     const gpu::Facts facts = gpu::read(0);
     const bool is_bench = std::getenv("H3_BENCH") != nullptr;
-    const bool use_fp8 = facts.cc >= 89 && (!std::getenv("H3_SPARK_FP8") || std::atoi(std::getenv("H3_SPARK_FP8")) != 0);
-    const float pv_tau = std::getenv("H3_ATTN_PV_TAU") ? std::strtof(std::getenv("H3_ATTN_PV_TAU"), nullptr) : -11.0f;
-    const bool expect_bit_exact = !use_fp8 && pv_tau <= -100.f;
-    // Measured rel L2 bars vs dumped INT8 non-skip attn_core: FP8 E4M3 P·V (S=256, v_max=0.98) + PV-skip <= 2.5e-2,
-    // INT8 + PV-skip (tau=-11) <= 2.5e-3 (measured max 1.49e-3), INT8 non-skip = 0 (bit-exact).
-    const double rel_bar = expect_bit_exact ? 0.0 : (use_fp8 ? 2.5e-2 : 2.5e-3);
+    const bool use_fp8 = facts.cc >= 89;
+    const double rel_bar = use_fp8 ? 2.5e-2 : 2.5e-3;
     std::size_t differ = 0, over_bar = 0;
     double worst_rel = 0.0;
     int cases = 0;
@@ -319,7 +315,6 @@ int main() {
       bench(c);
       return;
     }
-    if (expect_bit_exact) require(differ == 0, "Spark INT8 non-skip output differs from the dumps");
     require(over_bar == 0, "Spark output exceeded rel L2 bar or failed ordered/partial/sentinel bit-exactness");
   });
 }

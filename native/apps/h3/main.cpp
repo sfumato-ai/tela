@@ -46,17 +46,27 @@ struct QuantizeCli {
 
 std::string usage_text() {
   return
-      "usage: tela render [--ref <path>[:<size>] ...] --prompt <text|@file> [--prompt-neg <text|@file>] [--cfg <float>] [--sampler <lcm|euler|piflow>] [--steps <n>] [--shift <vid/aud>] [--knots <csv>] [--size <0.92mp|WxH> | --width <w> --height <h>] [--audio forced|generate|none] [--lora none|file[:s[:fold|branch|ref]]] [--ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]]] [--ref-mask <path>] [--dwd-adapter <path>] [--image-vae auto|off|path] [--frames n] [--seed n|-1] [--cuda-graph off|on|auto] [--capture-hessians <dir>] [-o out.mp4|out.png|folder/] [--name <template>] [--quant <part>=<type> ...] [--key value ...]\n"
+      "usage: tela render [--ref <path>[:<size>] ...] --prompt <text|@file> [--prompt-neg <text|@file>]\n"
+      "                   [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n>] [--seed <n|-1>]\n"
+      "                   [--sampler <lcm|euler|piflow>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"
+      "                   [--audio forced|generate|none|<path>] [--lora none|file[:s[:fold|branch|ref]]]\n"
+      "                   [--quant <part>=<type> ...] [--dwd-adapter <path>] [--image-vae auto|off|<path>]\n"
+      "                   [--cuda-graph off|on|auto] [--capture-hessians <dir>] [-o out.mp4|out.png|folder/] [--name <template>]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--key value ...]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
       "       tela quantize --in <checkpoint> -o <out.safetensors> [--format int4|nvfp4] [--act-scales <file>] [--hessians <dir>] [--hadamard none|16] [--lora ...] [--models <dir>] [--device <n>]\n"
       "       tela --version\n"
-      "quant: repeatable --quant <part>=<type> (dit=bf16|int8|int4|w4a8|nvfp4|nvfp4a8 [default: int8, w4a8 for INT4 checkpoints, nvfp4 for NVFP4 checkpoints], dense=f16|fp8|int8, sparse=fp8|int8, vae-enc=int8|fp16 [default: int8], vae-dec=int8|int4 [default: int8], text=int8|int4 [default: int8], audio=fp32)\n"
+      "quant: repeatable --quant <part>=<type>:\n"
+      "       dit=bf16|int8|w4a4|w4a8|nvfp4|nvfp4a8  (default: int8; w4a8 for INT4 ckpts; nvfp4 for NVFP4 ckpts)\n"
+      "       attn=fp8|int8  attn-dense=f16|fp8|int8  attn-sparse=fp8|int8\n"
+      "       vae-video-enc=int8|fp16  vae-video-dec=int8|int4  text=int8|int4  (default: int8)\n"
+      "ref:   --ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]] [--ref-mask <path|off>] [--ref-vlm-drop on|off]\n"
+      "vram:  --vram-budget <auto|6gb|8gb|12gb|16gb|24gb|<MiB>mb|<GiB>gb> [--qkv-chunk <auto|off|N>] [--preload-codecs on|off]\n"
+      "       [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global] [--window-blend auto|average|pin]\n"
       "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/) using --name / $TELA_OUTPUT_NAME; never overwrites unless TELA_OVERWRITE=1\n"
-      "vram:  --vram-budget <auto|6gb|8gb|12gb|16gb|24gb|<MiB>mb|<GiB>gb> [--qkv-chunk <auto|off|N>] [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global] [--window-blend auto|average|pin]\n"
       "hud:   --preview <auto|on|off> (default auto: live monochrome Sfumato preview HUD on TTY stderr)\n"
-      "env:   TELA_MODELS (default ~/.tela/models, fallback ~/ComfyUI/models), TELA_CACHE (default ~/.cache/h3), TELA_OUTPUT_DIR (default ~/tela-output), TELA_OUTPUT_NAME, TELA_OVERWRITE, TELA_VRAM_BUDGET, TELA_PRELOAD_CODECS, TELA_PREVIEW_PROTO (legacy H3_* aliases supported)";
+      "env:   TELA_MODELS (default ~/.tela/models, fallback ~/ComfyUI/models), TELA_CACHE (default ~/.cache/h3), TELA_OUTPUT_DIR (default ~/tela-output), TELA_OUTPUT_NAME, TELA_OVERWRITE, TELA_VRAM_BUDGET, TELA_PRELOAD_CODECS, TELA_CUDA_GRAPH, TELA_PREVIEW_PROTO";
 }
 
 [[noreturn]] void usage(const std::string& problem) { throw std::runtime_error(problem + "\n" + usage_text()); }
@@ -110,7 +120,7 @@ int requested_preview_mode(const std::vector<std::string>& options) {
 }
 
 void push_engine_opt(std::vector<std::string>& opts, std::string key, const std::string& value) {
-  std::replace(key.begin(), key.end(), '-', '_');
+  std::replace(key.begin(), key.end(), '_', '-');
   opts.push_back(key + "=" + value);
 }
 
@@ -124,11 +134,11 @@ Cli parse_render(const std::vector<std::string>& args) {
       if (ref.kind == cli::RefKind::image) cli.sheets.push_back({ref.path, ref.mp});
       else if (ref.kind == cli::RefKind::video) {
         cli.guides.push_back(ref.path);
-        if (!ref.guide_mp_text.empty()) cli.options.push_back("guide_megapixels=" + ref.guide_mp_text);
+        if (!ref.guide_mp_text.empty()) cli.options.push_back("guide-megapixels=" + ref.guide_mp_text);
       } else cli.audio = ref.path;
     } else if (key == "prompt") { cli.prompt = cli::resolve_prompt_text(cur.need(key, eq)); cli.has_prompt = true; }
-    else if (key == "prompt-neg" || key == "prompt_neg") cli.prompt_neg = cli::resolve_prompt_text(cur.need(key, eq));
-    else if (key == "cfg" || key == "cfg-scale" || key == "cfg_scale") {
+    else if (key == "prompt-neg") cli.prompt_neg = cli::resolve_prompt_text(cur.need(key, eq));
+    else if (key == "cfg") {
       cli.cfg = parse_flag_float(key, cur.need(key, eq));
       if (cli.cfg < 0.f) usage("--cfg must be 0 or more");
     } else if (key == "size") {
@@ -335,12 +345,10 @@ RenderMeta resolve_render_meta(const std::vector<std::string>& options) {
       opts.checkpoint = engine::find_default_checkpoint(opts.models, facts.cc == 120 || facts.cc == 121);
     if (!opts.checkpoint.empty() && opts.checkpoint.is_relative() && !opts.models.empty())
       opts.checkpoint = opts.models / "diffusion_models" / opts.checkpoint;
-    if (!opts.w4a4_weights.empty() && !fs::exists(opts.w4a4_weights) && !opts.models.empty())
-      opts.w4a4_weights = opts.models / "diffusion_models" / opts.w4a4_weights;
     if (!opts.checkpoint.empty()) meta.model = opts.checkpoint.stem().string();
     const gpu::Precision prec = engine::pick_profile(facts, opts).precision;
     switch (prec.weights) {
-      case linear::Format::int4: meta.quant = (prec.linear == linear::Path::w4a8) ? "w4a8" : "int4"; break;
+      case linear::Format::int4: meta.quant = (prec.linear == linear::Path::w4a8) ? "w4a8" : "w4a4"; break;
       case linear::Format::int8: meta.quant = "int8"; break;
       case linear::Format::bf16: meta.quant = "bf16"; break;
       case linear::Format::nvfp4: meta.quant = (prec.linear == linear::Path::w4a8) ? "nvfp4a8" : "nvfp4"; break;

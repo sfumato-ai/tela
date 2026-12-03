@@ -425,25 +425,7 @@ void launch_weighted_clip_quant(float* residual, const float* hweight, int rows,
 
 }
 
-CalibrateOptions default_calibrate_options() {
-  static const CalibrateOptions cfg = [] {
-    CalibrateOptions c;
-    c.rank = env::integer_or("H3_HSVD_RANK", default_rank);
-    c.boundary_rank = env::integer_or("H3_HSVD_BOUNDARY_RANK", c.rank);
-    c.boundary_blocks = env::integer_or("H3_HSVD_BOUNDARY_BLOCKS", 4);
-    c.group_size = env::integer_or("H3_HSVD_GROUP", default_group_size);
-    c.gamma = env::floating_or("H3_HSVD_GAMMA", 1.0f);
-    c.iters = env::integer_or("H3_HSVD_ITERS", 3);
-    c.damping = env::floating_or("H3_HSVD_DAMPING", 0.01f);
-    c.clip_w = env::floating_or("H3_HSVD_CLIP", 0.0f);
-    if (const auto dg = env::flag("H3_HSVD_DIAG_GPTQ"); dg.has_value()) c.diag_gptq = *dg;
-    c.alpha = env::floating_or("H3_HSVD_ALPHA", 0.5f);
-    const std::string hdir = env::str("H3_HSVD_HESSIANS");
-    if (!hdir.empty()) c.hessians_dir = hdir;
-    return c;
-  }();
-  return cfg;
-}
+CalibrateOptions default_calibrate_options() { return CalibrateOptions{}; }
 
 int calibration_rank_for_block(int block_idx, int total_blocks) {
   const CalibrateOptions cfg = default_calibrate_options();

@@ -590,7 +590,7 @@ void validate_quantized_checkpoint(const std::filesystem::path& checkpoint, cons
     throw std::runtime_error(
         checkpoint.string() +
         ": this file is a W4A4 block sidecar (missing non-block tensors such as model.diffusion_model.adaln_t_table); "
-        "pass it via --w4a4-weights alongside the base checkpoint, or use a self-contained W4A4 checkpoint");
+        "export a self-contained INT4 checkpoint via `tela quantize --format int4`");
   }
   if (has_nvfp4_blocks(file) && !self_contained_nvfp4) {
     throw std::runtime_error(
@@ -602,7 +602,7 @@ void validate_quantized_checkpoint(const std::filesystem::path& checkpoint, cons
   if (self_contained_w4a4 && model.profile.precision.weights != linear::Format::int4) {
     throw std::runtime_error(
         checkpoint.string() +
-        ": checkpoint is a pre-quantized self-contained INT4 model; pass --quant dit=w4a8 or --quant dit=int4");
+        ": checkpoint is a pre-quantized self-contained INT4 model; pass --quant dit=w4a8 or --quant dit=w4a4");
   }
   if (self_contained_nvfp4 && model.profile.precision.weights != linear::Format::nvfp4) {
     throw std::runtime_error(

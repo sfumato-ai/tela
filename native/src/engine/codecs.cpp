@@ -296,7 +296,7 @@ struct Codecs::Impl {
 bool should_overlap_encode() {
 
   if (g_resident_text_count.load(std::memory_order_acquire) <= 0) return false;
-  if (parse::parse_bool_env("TELA_ENCODE_OVERLAP", "H3_ENCODE_OVERLAP") == false) return false;
+  if (parse::parse_bool_env("TELA_ENCODE_OVERLAP") == false) return false;
   const std::size_t budget = g_active_vram_budget.load(std::memory_order_acquire);
   if (budget > 0 && budget < ResidencyPolicy::k_overlap_min_vram) return false;
   std::size_t free_b = 0, total_b = 0;

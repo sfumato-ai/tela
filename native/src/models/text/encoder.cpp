@@ -73,11 +73,6 @@ PassPlan make_pass_plan(WeightPrecision precision, int rows, int vision_rows, in
   if (precision == WeightPrecision::int4) p.ring_slots = 2;
   else p.ring_slots = is_tight ? 2 : slots;
 
-  if (const std::string env = os::env_var("H3_TEXT_RING_SLOTS"); !env.empty()) {
-    const int forced = std::atoi(env.c_str());
-    if (forced >= 2 && forced <= slots) p.ring_slots = forced;
-  }
-
   p.is_single_kv_slot = (prefix_rows > 0 && !need_kv);
 
   const int clamped_rows = std::max(rows, 1);
@@ -628,7 +623,7 @@ std::size_t clips_per_pass(const Encoder& e, int prefix_rows, int clip_rows, std
 }
 
 WeightPrecision default_precision() {
-  const std::string env = parse::ascii_lower(parse::env_var_any("TELA_TEXT_QUANT", "H3_TEXT_QUANT"));
+  const std::string env = parse::ascii_lower(os::env_var("TELA_TEXT_QUANT"));
   if (env == "int4" || env == "w4" || env == "w4a16") return WeightPrecision::int4;
   return WeightPrecision::int8;
 }

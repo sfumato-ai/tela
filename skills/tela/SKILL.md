@@ -18,10 +18,10 @@ tela doctor --json   # GPU, sm_arch, VRAM, 6-24 GB residency, models, cache, ffm
 
 Prebuilt releases (`https://github.com/sfumato-ai/tela/releases`, needs NVIDIA CUDA 12.8+ driver, `ffmpeg`, `ffprobe`): `tar -xzf tela-linux-x86_64.tar.gz -C ~/.local && export PATH="$HOME/.local/bin:$PATH"`.
 
-`tela` never auto-downloads weights. Model root order: `--models <dir>` -> `$TELA_MODELS` -> `$H3_MODELS` -> `~/.tela/models` -> `~/ComfyUI/models` (ComfyUI symlink: `mkdir -p ~/.tela && ln -s ~/ComfyUI/models ~/.tela/models`).
+`tela` never auto-downloads weights. Model root order: `--models <dir>` -> `$TELA_MODELS` -> `~/.tela/models` -> `~/ComfyUI/models` (ComfyUI symlink: `mkdir -p ~/.tela && ln -s ~/ComfyUI/models ~/.tela/models`).
 
 ```bash
-export TELA_MODELS="${TELA_MODELS:-${H3_MODELS:-$HOME/.tela/models}}"
+export TELA_MODELS="${TELA_MODELS:-$HOME/.tela/models}"
 mkdir -p "$TELA_MODELS"/{diffusion_models,text_encoders,vae,loras}
 
 # Base stack (Qwen3-VL 32B + Video VAE FP16/INT8 + BigVGAN Audio VAE)
@@ -59,7 +59,7 @@ Put `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$TELA_MODELS/loras/` for 6-ste
 
 ### Defaults & Rules (Verified Against `main`)
 
-- **Precision & checkpoint auto-selection:** `dit=int8` for INT8 checkpoints, **`dit=w4a8` automatically** for self-contained INT4 checkpoints (`minimax-h3-*-int4.safetensors`), and **`dit=nvfp4` automatically** on Blackwell (`sm_120` RTX 5090 / RTX PRO 6000, `sm_121` DGX Spark) for NVFP4 checkpoints (`minimax-h3-*-nvfp4.safetensors`). Pass **`--quant dit=nvfp4a8`** on the same `12.5 GB` NVFP4 checkpoint for 8-bit MXFP8 activations (`W4A8-FP`, higher fidelity). On Blackwell you can also pass `--quant dit=nvfp4` or `dit=nvfp4a8` with an INT8/BF16 checkpoint to fold `:fold` LoRAs and quantize on the fly at load time. Loading an NVFP4 checkpoint or passing `dit=nvfp4`/`dit=nvfp4a8` outside `sm_120`/`sm_121` fails fast with an actionable error. `vae-dec=int8`, `vae-enc=int8`, `text=int8`, `audio=fp32`; `dense`/`sparse`=`fp8` on `sm_89+` (`int8` on `sm_86`). Do not use or recommend `dit=int4` (W4A4): `dit=int4` and `vae-dec=int4` (`s4x4` MMA) are rejected on `sm_90+`.
+- **Precision & checkpoint auto-selection:** `dit=int8` for INT8 checkpoints, **`dit=w4a8` automatically** for self-contained INT4 checkpoints (`minimax-h3-*-int4.safetensors`), and **`dit=nvfp4` automatically** on Blackwell (`sm_120` RTX 5090 / RTX PRO 6000, `sm_121` DGX Spark) for NVFP4 checkpoints (`minimax-h3-*-nvfp4.safetensors`). Pass **`--quant dit=nvfp4a8`** on the same `12.5 GB` NVFP4 checkpoint for 8-bit MXFP8 activations (`W4A8-FP`, higher fidelity). On Blackwell you can also pass `--quant dit=nvfp4` or `dit=nvfp4a8` with an INT8/BF16 checkpoint to fold `:fold` LoRAs and quantize on the fly at load time. Loading an NVFP4 checkpoint or passing `dit=nvfp4`/`dit=nvfp4a8` outside `sm_120`/`sm_121` fails fast with an actionable error. `vae-video-dec=int8`, `vae-video-enc=int8`, `text=int8`; `attn-dense`/`attn-sparse`=`fp8` on `sm_89+` (`int8` on `sm_86`, or set both via `attn=fp8|int8`). Do not use or recommend `dit=w4a4`: `dit=w4a4` and `vae-video-dec=int4` (`s4x4` MMA) are rejected on `sm_90+`.
 - **Spark (`--spark on`):** Enabled in `presets/default.txt` only when `--checkpoint` and `--preset` are omitted. Passing `--checkpoint` skips `presets/default.txt` and leaves attention **dense**; always pass `--spark on` for video and `>= 8 MP` stills.
 - **Stills VAE (`--image-vae auto`):** On `--frames 1` stills, prefers `ostris_h3_image_vae_fp16.safetensors` (cuts 16 px ViT seams at 0 ms extra decode cost), falling back to `minimax_h3_image_vae_fp16.safetensors`, then 3D Video VAE. Video always uses 3D Video VAE.
 - **Frame grid & size:** Valid `--frames` are `1` (stills) or `17k + 5` (`5`, `22`, `39`, `56`, `73`, `90`, `124`, `141`, `243`, `362`, `481`, `597`; values `> 1` round up). Explicit `WxH` must be positive multiples of 32.
@@ -70,7 +70,7 @@ Put `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$TELA_MODELS/loras/` for 6-ste
 
 ```bash
 tela render \
-  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 --spark on \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref /abs/sheet.png:0.92mp --ref /abs/guide.mp4 --audio forced --size 0.92mp --seed 1489 \
   --prompt "Replace the person in <Video 1> with the woman from <Picture 1>, preserving her facial structure, clothing, motion, and lighting." \
@@ -84,7 +84,7 @@ tela render \
 
 ```bash
 tela render \
-  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 --spark on \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref /abs/character.png:0.92mp --ref /abs/prop.png:512x512 \
   --size 736x1024 --frames 73 --audio generate --seed -1 \
@@ -96,7 +96,7 @@ tela render \
 
 ```bash
 tela render \
-  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 --spark on \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref /abs/start_frame.png:736x1024 --size 736x1024 --frames 73 --audio generate --seed -1 \
   --prompt "Animate <Picture 1>: subtle natural smile and gentle breeze in her hair, soft street ambience." \
@@ -110,7 +110,7 @@ Use `FL2VA` for zero-ref T2V and speech (reserve `Ref2VA` for `--ref` inputs). W
 ```bash
 # 4a. 8-Step Turbo T2V + Audio (FL2VA INT8 + LightX2V LoRA)
 tela render \
-  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors --quant dit=int8 --quant vae-dec=int8 --spark on \
+  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors --quant dit=int8 --quant vae-video-dec=int8 --spark on \
   --lora none --lora minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors:1.0 \
   --sampler euler --cfg 1.0 --shift 6/3 \
   --knots 1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0 \
@@ -121,7 +121,7 @@ tela render \
 # 4b. 25-Step Base FL2VA + Speech (11.78 GB W4A8, 50/50 resident up to 25 s on 24 GB + Spark + TeaCache)
 # TeaCache activates on steps >= 12 (protects 24% warmup + 20% cooldown for lip-sync, 0 extra VRAM)
 tela render \
-  --checkpoint minimax-h3-fl2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
+  --checkpoint minimax-h3-fl2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 \
   --spark on --spark-topk 0.15 --spark-warmup 0.12 --step-cache tea --step-cache-thresh 0.30 \
   --lora none --sampler euler --cfg 1.0 --shift 6/3 \
   --knots 1.0,0.986,0.972,0.957,0.940,0.923,0.905,0.885,0.864,0.842,0.818,0.792,0.765,0.735,0.702,0.667,0.628,0.585,0.538,0.486,0.429,0.364,0.290,0.207,0.111,0.0 \
@@ -170,7 +170,7 @@ Pass `--image-vae minimax_h3_image_vae_fp16.safetensors` for official VAE parity
 ```bash
 # Guided 10s-60s+ V2V swap (auto -> average)
 tela render \
-  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 --spark on \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --window-frames 141 --window-overlap 39 --window-blend auto --window-rope local \
   --ref /abs/sheet.png:0.92mp --ref /abs/guide_10s.mp4 --audio forced \
@@ -179,7 +179,7 @@ tela render \
 
 # Unguided talking-head with per-window " || " beats (auto -> pin)
 tela render \
-  --checkpoint minimax-h3-fl2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 --spark on \
+  --checkpoint minimax-h3-fl2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
   --lora none --sampler euler --cfg 1.0 --shift 6/3 \
   --knots 1.0,0.986,0.972,0.957,0.940,0.923,0.905,0.885,0.864,0.842,0.818,0.792,0.765,0.735,0.702,0.667,0.628,0.585,0.538,0.486,0.429,0.364,0.290,0.207,0.111,0.0 \
   --size 576x1024 --frames 141 --audio generate \
@@ -215,7 +215,7 @@ tela render \
 
 ```bash
 tela render --vram-budget 6gb \
-  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 --spark on \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref /abs/sheet.png:0.92mp --ref /abs/guide.mp4 --audio forced \
   --prompt "Replace the person in <Video 1> with the woman from <Picture 1>, preserving motion and lighting." \
@@ -228,7 +228,7 @@ Start once for 2+ renders to keep weights, codecs (`preload_codecs=on` by defaul
 
 ```bash
 tela serve \
-  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 --spark on \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --listen 127.0.0.1:8765
 
@@ -264,7 +264,7 @@ tela render \
 
 # 2. Higher-fidelity Blackwell Ref2VA swap with 8-bit MXFP8 activations (dit=nvfp4a8, same 12.5 GB file)
 tela render \
-  --checkpoint minimax-h3-ref2va-nvfp4.safetensors --quant dit=nvfp4a8 --quant vae-dec=int8 \
+  --checkpoint minimax-h3-ref2va-nvfp4.safetensors --quant dit=nvfp4a8 --quant vae-video-dec=int8 \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref /abs/sheet.png:0.92mp --ref /abs/guide.mp4 --audio forced --seed 1489 \
   --prompt "Replace the person in <Video 1> with the woman from <Picture 1>, matching motion and lighting."
@@ -307,19 +307,19 @@ tela quantize --format nvfp4 \
 | `--frames <N>` | `1` (image ext) / guide / `73` | `1` for stills; video rounds up to `17k + 5` |
 | `--seed <N>` | `0` | Deterministic RNG seed; `-1` (or CLI `random`) for random |
 | `--audio <mode\|path>` | `forced` (guide) / `generate` | `forced`, `generate`, `none`, or audio file (`none` on stills/H3-Image) |
-| `--sampler`, `--steps`, `--knots`, `--cfg`, `--shift` | `lcm`, schedule, Pika 6-step, `1.0`, `12/3` | Samplers: `lcm\|euler\|piflow`; `--cfg-scale` alias; `--shift V/A` (`6/3` FL2VA) |
-| `--quant <part>=<type>` | `dit=int8` (`w4a8` INT4 ckpt, `nvfp4` NVFP4 ckpt), `vae-dec=int8`, `vae-enc=int8`, `text=int8` | Repeatable: `dit=bf16\|int8\|w4a8\|nvfp4\|int4`, `dense=f16\|fp8\|int8`, `sparse=fp8\|int8`, `vae-enc=int8\|fp16`, `vae-dec=int8\|int4`, `text=int8\|int4`, `audio=fp32` (`nvfp4` requires `sm_120`/`sm_121`; `int4` W4A4 rejected on `sm_90+`) |
+| `--sampler`, `--steps`, `--knots`, `--cfg`, `--shift` | `lcm`, schedule, Pika 6-step, `1.0`, `12/3` | Samplers: `lcm\|euler\|piflow`; `--shift V/A` (`6/3` FL2VA) |
+| `--quant <part>=<type>` | `dit=int8` (`w4a8` INT4 ckpt, `nvfp4` NVFP4 ckpt), `vae-video-dec=int8`, `vae-video-enc=int8`, `text=int8` | Repeatable: `dit=bf16\|int8\|w4a4\|w4a8\|nvfp4\|nvfp4a8`, `attn=fp8\|int8`, `attn-dense=f16\|fp8\|int8`, `attn-sparse=fp8\|int8`, `vae-video-enc=int8\|fp16`, `vae-video-dec=int8\|int4`, `text=int8\|int4` (`nvfp4`/`nvfp4a8` require `sm_120`/`sm_121`; `w4a4` and `vae-video-dec=int4` rejected on `sm_90+`) |
 | `--act-scales <path>` | bundled `h3-act-scales.safetensors` | Per-channel activation RMS scales for `tela quantize` (INT4/NVFP4) and auto-calibration |
 | `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; `--lora none` clears preset |
 | `--dwd-adapter <path\|off>` | off | LakonLab `pi-H3` 544-tensor adapter (bypasses Video VAE Decoder) |
 | `--image-vae <auto\|off\|path>` | `auto` | Stills-only 2D FP16 VAE (`auto`: Ostris -> Official -> 3D Video VAE) |
 | `--spark <on\|off>` | `on` (default preset), `off` (explicit ckpt) | Tuning: `--spark-topk` (`0.2`), `--spark-warmup` (`0.2`), `--spark-min-rows` (`12288`), `--spark-tau` (`1.0`) |
 | `--step-cache <mode>` | `off` | `off\|reuse\|tea\|taylor\|reuse+tea\|reuse+taylor`; `--step-cache-thresh` (`0.22`), `--step-cache-alpha` (`-0.15`); `--reuse`, `--reuse-blocks`, `--reuse-anchor`, `--reuse-schedule <adaptive\|flat>` |
-| `--ref-tokens <spec>`, `--ref-mask <path\|off>` | `full`, off | `full`, `codec[:drop\|threshold]`, `pcrg[:drop[:sigma]]`; optional keep-mask |
+| `--ref-tokens <spec>`, `--ref-mask <path\|off>`, `--ref-vlm-drop <on\|off>` | `full`, off, `on` | `full`, `codec[:drop\|threshold]`, `pcrg[:drop[:sigma]]`; optional keep-mask and VLM drop toggle |
 | `--vram-budget <tier>`, `--qkv-chunk <mode>` | `auto`, `auto` | Budget: `auto\|6gb\|8gb\|12gb\|16gb\|24gb\|<N>mb\|<N>gb`; QKV: `auto\|off\|<mult-of-64>` |
 | `--window-frames`, `--window-overlap`, `--window-blend`, `--window-rope` | `0`, `0`, `auto`, `local` | Blend: `auto\|pin\|average`; RoPE: `local\|global` |
-| `--encode-cache`, `--preload-codecs`, `--preview`, `--device` | `on`, `off` (`on` serve), `auto`, `0` | `--cache` alias; `--preview auto\|on\|off`; `--device` CUDA GPU index |
+| `--encode-cache`, `--preload-codecs`, `--preview`, `--device` | `on`, `off` (`on` serve), `auto`, `0` | `--preview auto\|on\|off`; `--device` CUDA GPU index |
 | `--text-encoder`, `--video-vae`, `--video-vae-decode`, `--audio-vae`, `--tokenizer` | standard names | Explicit file overrides; `--megapixels`, `--guide-megapixels`, `--sheet-megapixels` |
 
-**Environment variables** (`TELA_*` overrides `H3_*`; CLI flags override env):
-`TELA_MODELS` (`~/.tela/models` -> `~/ComfyUI/models`), `TELA_CACHE` (`~/.cache/h3`), `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_VRAM_BUDGET` (`auto`), `TELA_PRELOAD_CODECS` (`off`), `TELA_ENCODE_OVERLAP` (`on`), `TELA_TEXT_QUANT` (`int8` or `int4`/`w4`/`w4a16`), `TELA_PREVIEW_PROTO` (`auto|kitty|ansi`), `NO_COLOR`.
+**Environment variables** (CLI flags override env):
+`TELA_MODELS` (`~/.tela/models` -> `~/ComfyUI/models`), `TELA_CACHE` (`~/.cache/h3`), `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME`, `TELA_OVERWRITE`, `TELA_VRAM_BUDGET` (`auto`), `TELA_PRELOAD_CODECS` (`off`), `TELA_CUDA_GRAPH` (`off`), `TELA_ENCODE_OVERLAP` (`on`), `TELA_TEXT_QUANT` (`int8` or `int4`/`w4`/`w4a16`), `TELA_PREVIEW_PROTO` (`auto|kitty|ansi`), `NO_COLOR`.

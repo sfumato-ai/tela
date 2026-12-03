@@ -51,11 +51,6 @@ Dims validate(const Source& src, const SparkArgs& a) {
   return dims;
 }
 
-int head_group_size(int heads) {
-  static const int env_group = env::integer_or("H3_SPARK_GROUP", 0);
-  return env_group > 0 ? std::min(heads, env_group) : heads;
-}
-
 }
 
 namespace spark {
@@ -110,24 +105,19 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
   const bool is_fp8_v = (path == Path::mma_fp8) && ptx::device_has_fp8();
   if (src.input == Input::qkv) {
     CUDA_CHECK(cudaMemsetAsync(b.v_scale, 0, std::size_t(dims.heads) * head_dim * sizeof(float), stream));
-    const int group = head_group_size(dims.heads);
-    for (int h0 = 0; h0 < dims.heads; h0 += group) {
-      const int g_heads = std::min(group, dims.heads - h0);
-      quantize_qkv_fast(src, dims, a.query_permutation, order, b, h0, g_heads, stream);
-      quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v,  true, h0, g_heads);
-    }
+    quantize_qkv_fast(src, dims, a.query_permutation, order, b, 0, dims.heads, stream);
+    quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v, true, 0, dims.heads);
   } else {
     quantize(src, dims, a.query_permutation, a.key_permutation, order, b, stream);
-    quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v,  false, 0, dims.heads);
+    quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v, false, 0, dims.heads);
   }
   route(dims, b, stream);
-  run_exact(dims, a.query_permutation, order, b, out, path, stream,  is_fp8_v);
+  run_exact(dims, a.query_permutation, order, b, out, path, stream, is_fp8_v);
 }
 
 void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t* order, void* workspace, __nv_bfloat16* out,
                        cudaStream_t stream) {
-  static const std::optional<bool> env_fp8 = env::flag("H3_SPARK_FP8");
-  const Path path = env_fp8.value_or(ptx::device_has_fp8()) ? Path::mma_fp8 : Path::mma_int8;
+  const Path path = ptx::device_has_fp8() ? Path::mma_fp8 : Path::mma_int8;
   run_spark_ordered(src, a, order, workspace, out, path, stream);
 }
 

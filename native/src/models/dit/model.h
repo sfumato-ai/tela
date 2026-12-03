@@ -200,7 +200,6 @@ std::vector<lora::Linear> linears();
 using CalibrateProgress = std::function<void(int done, int total, double elapsed_ms, std::string_view key)>;
 
 struct W4A4LoadOptions {
-  std::filesystem::path w4a4_weights;
   std::filesystem::path act_scales;
   std::filesystem::path hessians_dir;
   std::vector<lora::File> fold_loras;

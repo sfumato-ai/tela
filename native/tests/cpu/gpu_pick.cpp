@@ -73,23 +73,23 @@ int main() {
 
     const gpu::Overrides explicit_w4a4{.weights = linear::Format::int4, .linear = linear::Path::base};
     check::require(gpu::name(gpu::pick(rtx3090, explicit_w4a4).precision) == "int4.base.mma_int8.mma_int8",
-                   "explicit dit=int4 succeeds on sm_86");
+                   "explicit dit=w4a4 succeeds on sm_86");
     check::require(gpu::name(gpu::pick(rtx4090, explicit_w4a4).precision) == "int4.base.mma_fp8.mma_fp8",
-                   "explicit dit=int4 succeeds on sm_89");
+                   "explicit dit=w4a4 succeeds on sm_89");
     for (const std::pair<const char*, gpu::Facts>& sm90plus :
          std::vector<std::pair<const char*, gpu::Facts>>{{"9.0", h100}, {"12.0", rtx5090}, {"12.1", gb10}}) {
       const std::string err = check::error_of([&] { gpu::pick(sm90plus.second, explicit_w4a4); });
-      check::require(err.find("dit=int4") != std::string::npos && err.find(sm90plus.first) != std::string::npos &&
+      check::require(err.find("dit=w4a4") != std::string::npos && err.find(sm90plus.first) != std::string::npos &&
                          err.find("dit=w4a8") != std::string::npos,
-                     std::string("explicit dit=int4 must fail cleanly on ") + sm90plus.first + ", got: " + err);
+                     std::string("explicit dit=w4a4 must fail cleanly on ") + sm90plus.first + ", got: " + err);
     }
 
     gpu::Overrides overrides;
     overrides.dense = attn::Path::mma_int8_f16;
-    check::require(gpu::pick(rtx4090, overrides).precision.dense == attn::Path::mma_int8_f16, "dense=mma_int8_f16 wins on a 4090");
+    check::require(gpu::pick(rtx4090, overrides).precision.dense == attn::Path::mma_int8_f16, "attn-dense=f16 wins on a 4090");
     overrides = {};
     overrides.dense = attn::Path::mma_fp8;
-    check::require(gpu::pick(rtx5090, overrides).precision.dense == attn::Path::mma_fp8, "dense=mma_fp8 wins on a 5090");
+    check::require(gpu::pick(rtx5090, overrides).precision.dense == attn::Path::mma_fp8, "attn-dense=fp8 wins on a 5090");
     overrides = {};
     overrides.weights = linear::Format::bf16;
     overrides.sparse = attn::Path::mma_int8_f16;
@@ -102,7 +102,7 @@ int main() {
     overrides = {};
     overrides.dense = attn::Path::mma_fp8;
     const std::string message = check::error_of([&] { gpu::pick(rtx3090, overrides); });
-    check::require(message.find("dense=mma_fp8") != std::string::npos, "dense=mma_fp8 on 3090 facts throws naming it, got: " + message);
+    check::require(message.find("attn-dense=mma_fp8") != std::string::npos, "attn-dense=mma_fp8 on 3090 facts throws naming it, got: " + message);
 
     check::require(!gpu::supported(attn::Path::mma_fp8, rtx3090) && gpu::supported(attn::Path::mma_fp8, rtx4090) &&
                        gpu::supported(attn::Path::mma_int8_f16, rtx3090) && gpu::supported(attn::Path::mma_int8, rtx3090),
@@ -137,7 +137,7 @@ int main() {
                    "explicit dit=nvfp4 selects nvfp4.base on sm_121");
     for (const gpu::Facts& non_sm120 : {rtx3090, rtx4090, h100, b200}) {
       const std::string err = check::error_of([&] { gpu::pick(non_sm120, explicit_nvfp4); });
-      check::require(err.find("weights=nvfp4") != std::string::npos && err.find("Blackwell") != std::string::npos,
+      check::require(err.find("dit=nvfp4") != std::string::npos && err.find("Blackwell") != std::string::npos,
                      "explicit dit=nvfp4 must fail cleanly outside sm_120/sm_121, got: " + err);
     }
     check::require(
@@ -151,20 +151,20 @@ int main() {
 
     const engine::Options default_opts{};
     check::require(!default_opts.is_vae_decode_int4 && !engine::CodecPaths{}.is_vae_decode_int4,
-                   "vae-dec defaults to int8 in Options and CodecPaths");
+                   "vae-video-dec defaults to int8 in Options and CodecPaths");
 
     engine::Options vae_int4_opts{};
     vae_int4_opts.is_vae_decode_int4 = true;
     check::require(gpu::name(engine::pick_profile(rtx3090, vae_int4_opts).precision) == "int8.base.mma_int8.mma_int8",
-                   "vae-dec=int4 allowed on sm_86");
+                   "vae-video-dec=int4 allowed on sm_86");
     check::require(gpu::name(engine::pick_profile(rtx4090, vae_int4_opts).precision) == "int8.base.mma_fp8.mma_fp8",
-                   "vae-dec=int4 allowed on sm_89");
+                   "vae-video-dec=int4 allowed on sm_89");
     for (const std::pair<const char*, gpu::Facts>& sm90plus :
          std::vector<std::pair<const char*, gpu::Facts>>{{"9.0", h100}, {"12.0", rtx5090}, {"12.1", gb10}}) {
       const std::string err = check::error_of([&] { engine::pick_profile(sm90plus.second, vae_int4_opts); });
-      check::require(err.find("vae-dec=int4") != std::string::npos && err.find(sm90plus.first) != std::string::npos &&
-                         err.find("vae-dec=int8") != std::string::npos,
-                     std::string("vae-dec=int4 must fail cleanly on ") + sm90plus.first + ", got: " + err);
+      check::require(err.find("vae-video-dec=int4") != std::string::npos && err.find(sm90plus.first) != std::string::npos &&
+                         err.find("vae-video-dec=int8") != std::string::npos,
+                     std::string("vae-video-dec=int4 must fail cleanly on ") + sm90plus.first + ", got: " + err);
     }
 
     const fs::path scratch = fs::temp_directory_path() / ("tela_gpu_pick_" + std::to_string(os::process_id()));
@@ -222,7 +222,7 @@ int main() {
       check::require(gpu::name(engine::pick_profile(gb10, opts_nvfp4).precision) == "nvfp4.base.mma_fp8.mma_fp8",
                      "self-contained NVFP4 checkpoint auto-selects nvfp4.base on sm_121");
       for (const gpu::Facts& non_sm120 : {rtx3090, rtx4090, h100, b200}) {
-        check::require(check::error_of([&] { engine::pick_profile(non_sm120, opts_nvfp4); }).find("weights=nvfp4") !=
+        check::require(check::error_of([&] { engine::pick_profile(non_sm120, opts_nvfp4); }).find("dit=nvfp4") !=
                            std::string::npos,
                        "self-contained NVFP4 checkpoint rejected outside sm_120/sm_121");
       }
@@ -230,9 +230,9 @@ int main() {
       engine::Options opts_int4_w4a4 = opts_int4;
       opts_int4_w4a4.overrides = explicit_w4a4;
       check::require(gpu::name(engine::pick_profile(rtx4090, opts_int4_w4a4).precision) == "int4.base.mma_fp8.mma_fp8",
-                     "explicit dit=int4 on INT4 checkpoint works on sm_89");
-      check::require(check::error_of([&] { engine::pick_profile(rtx5090, opts_int4_w4a4); }).find("dit=int4") != std::string::npos,
-                     "explicit dit=int4 on INT4 checkpoint rejected on sm_120");
+                     "explicit dit=w4a4 on INT4 checkpoint works on sm_89");
+      check::require(check::error_of([&] { engine::pick_profile(rtx5090, opts_int4_w4a4); }).find("dit=w4a4") != std::string::npos,
+                     "explicit dit=w4a4 on INT4 checkpoint rejected on sm_120");
       cleanup();
     } catch (...) {
       cleanup();

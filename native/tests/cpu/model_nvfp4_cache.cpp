@@ -198,7 +198,6 @@ void test_act_scales_resolution(const fs::path& dir) {
 
   {
     EnvGuard g1("TELA_MODELS", empty_models.string());
-    EnvGuard g2("H3_MODELS", empty_models.string());
     fallback = true;
     const fs::path got_img_bundled = model::detail::resolve_act_scales({}, ckpt_no_img, true, &fallback);
     require(got_img_bundled.filename() == "h3-image-act-scales.safetensors" && !fallback,

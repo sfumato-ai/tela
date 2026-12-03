@@ -213,7 +213,7 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
   out += row(3, "host", r.ram_total_bytes > 0 ? std::format("{} / {} free RAM", fmt_gb(r.ram_avail_bytes), fmt_gb(r.ram_total_bytes)) : "unknown");
   out += row(4, "models",
              r.models_dir.empty()
-                 ? std::string("not found (create ~/.tela/models/{diffusion_models,text_encoders,vae,loras}, set TELA_MODELS/H3_MODELS, or pass --models <dir>)")
+                 ? std::string("not found (create ~/.tela/models/{diffusion_models,text_encoders,vae,loras}, set TELA_MODELS, or pass --models <dir>)")
                  : std::format("{}{}{} H3 checkpoints{}text={} vae_enc={} vae_dec={} image_vae={} audio={}",
                                r.models_dir.string(), sep, r.checkpoints.size(), sep,
                                r.has_text_encoder ? "ok" : "missing", r.has_video_vae_enc ? "ok" : "missing",

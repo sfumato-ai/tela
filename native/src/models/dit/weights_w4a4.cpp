@@ -11,7 +11,6 @@
 #include <array>
 #include <chrono>
 #include <format>
-#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -126,19 +125,6 @@ std::vector<std::pair<std::string, std::string>> build_w4a4_meta(int rank, int g
   return meta;
 }
 
-std::vector<std::pair<std::string, std::string>> build_sidecar_repack_meta(const Safetensors& sidecar,
-                                                                           const Safetensors& base_file, int max_rank,
-                                                                           int group_size) {
-  std::map<std::string, std::string> merged(sidecar.metadata().begin(), sidecar.metadata().end());
-  merged["format"] = "tela_w4a4_v1";
-  merged["self_contained"] = "true";
-  merged["group_size"] = std::to_string(group_size);
-  merged["rank"] = std::to_string(max_rank);
-  if (const auto it = base_file.metadata().find("config"); it != base_file.metadata().end())
-    merged["config"] = it->second;
-  return {merged.begin(), merged.end()};
-}
-
 linear::int4::CalibrateOptions effective_int4_options(const W4A4LoadOptions& w4a4) {
   linear::int4::CalibrateOptions opts = linear::int4::default_calibrate_options();
   if (!w4a4.hessians_dir.empty()) opts.hessians_dir = w4a4.hessians_dir;
@@ -210,23 +196,10 @@ W4CacheTarget resolve_w4_cache_target(const std::filesystem::path& checkpoint, b
                                       bool is_image_model, const W4A4LoadOptions& w4a4,
                                       const linear::int4::CalibrateOptions& calib_opts, const lora::Stack& stack) {
   W4CacheTarget out;
-  out.load_from_self = self_contained && w4a4.w4a4_weights.empty();
-  out.cache_key = out.load_from_self ? "self_contained" : "explicit";
-  if (!w4a4.w4a4_weights.empty() && !w4a4.adapter_overlay.empty()) {
-    throw std::runtime_error(
-        "w4a4: --w4a4-weights cannot be combined with an adapter overlay (--dwd-adapter); "
-        "omit --w4a4-weights to auto-calibrate with the overlay");
-  }
+  out.load_from_self = self_contained;
   if (out.load_from_self) {
+    out.cache_key = "self_contained";
     out.cache_path = checkpoint;
-  } else if (!w4a4.w4a4_weights.empty()) {
-    out.cache_path = w4a4.w4a4_weights;
-    if (!std::filesystem::exists(out.cache_path))
-      throw std::runtime_error("w4a4 weights not found: " + out.cache_path.string());
-    const bool has_fold = std::any_of(stack.files.begin(), stack.files.end(),
-                                      [](const lora::File& lf) { return lf.apply == lora::Apply::fold; });
-    if (has_fold || !w4a4.fold_loras.empty())
-      log("w4a4", "note: using explicit --w4a4-weights; fold --lora entries are not re-applied");
   } else {
     out.act_scales_path = detail::resolve_act_scales(w4a4.act_scales, checkpoint, is_image_model, nullptr);
     out.cache_key = detail::build_calib_cache_key(checkpoint, stack, out.act_scales_path, w4a4.adapter_overlay, {},
@@ -603,7 +576,7 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
   const bool file_self_contained = is_self_contained_w4a4(file);
   if (has_w4a4_blocks(file) && !file_self_contained)
     throw std::runtime_error(checkpoint.string() + ": cannot export from a W4A4 sidecar; pass the base INT8/BF16 checkpoint");
-  if (file_self_contained && w4a4.w4a4_weights.empty())
+  if (file_self_contained)
     throw std::runtime_error(checkpoint.string() + ": checkpoint is already a self-contained W4A4 model");
 
   std::optional<Safetensors> overlay_owner;
@@ -611,83 +584,31 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
   detail::Load l = detail::make_load(checkpoint, file, stack, dummy_heap, stream, w4a4.adapter_overlay, overlay_owner);
 
   const std::vector<lora::Linear> linears = model::linears();
-  const std::size_t block_linear_count = std::size_t(block_count) * 4;
-  const bool use_sidecar = !w4a4.w4a4_weights.empty();
-  detail::ExportPrefix prefix = detail::prepare_export_prefix(l, linears, !use_sidecar);
+  detail::ExportPrefix prefix = detail::prepare_export_prefix(l, linears, true);
 
-  std::optional<Safetensors> sidecar_owner;
-  std::vector<W4LayerViews> sidecar_views;
-  std::vector<linear::int4::LayerSpec> specs;
   int max_n = 0, max_k = 0, max_rank = 0;
   const linear::int4::CalibrateOptions calib_opts = effective_int4_options(w4a4);
-  int group_size = calib_opts.group_size;
-  std::filesystem::path act_scales_path;
-
-  if (use_sidecar) {
-    if (!w4a4.adapter_overlay.empty())
-      throw std::runtime_error("export_self_contained_w4a4: --w4a4-weights sidecar cannot be combined with an adapter overlay (--dwd-adapter)");
-    if (!std::filesystem::exists(w4a4.w4a4_weights))
-      throw std::runtime_error("export_self_contained_w4a4: w4a4 weights not found: " + w4a4.w4a4_weights.string());
-    sidecar_owner.emplace(w4a4.w4a4_weights);
-    const auto pfx_opt = w4a4_block_prefix(*sidecar_owner);
-    if (!pfx_opt) throw std::runtime_error(w4a4.w4a4_weights.string() + ": missing W4A4 block tensors");
-    specs.reserve(block_linear_count);
-    sidecar_views.reserve(block_linear_count);
-    group_size = 0;
-    for (std::size_t idx = 0; idx < block_linear_count; ++idx) {
-      linear::int4::LayerSpec sp{strip_diffusion_prefix(linears[idx].key), linears[idx].rows, linears[idx].cols, 0};
-      const W4LayerViews v = inspect_w4_layer(*sidecar_owner, w4a4.w4a4_weights, *pfx_opt, sp);
-      if (group_size == 0) group_size = v.grp;
-      else if (v.grp != group_size)
-        throw std::runtime_error(w4a4.w4a4_weights.string() + ": mixed W4A4 group sizes (" +
-                                 std::to_string(group_size) + " vs " + std::to_string(v.grp) + ")");
-      sp.rank = v.rank;
-      max_n = std::max(max_n, sp.n);
-      max_k = std::max(max_k, sp.k);
-      max_rank = std::max(max_rank, v.rank);
-      specs.push_back(std::move(sp));
-      sidecar_views.push_back(v);
-    }
-  } else {
-    specs = build_calib_specs(linears, max_n, max_k, max_rank);
-    act_scales_path =
-        detail::resolve_act_scales(w4a4.act_scales, checkpoint, detail::is_image_checkpoint(file, l), nullptr);
-  }
+  const int group_size = calib_opts.group_size;
+  const std::vector<linear::int4::LayerSpec> specs = build_calib_specs(linears, max_n, max_k, max_rank);
+  const std::filesystem::path act_scales_path =
+      detail::resolve_act_scales(w4a4.act_scales, checkpoint, detail::is_image_checkpoint(file, l), nullptr);
 
   prefix.specs.reserve(prefix.specs.size() + specs.size() * 5);
   append_w4a4_specs(prefix.specs, specs, max_rank, group_size);
-  auto meta = use_sidecar ? build_sidecar_repack_meta(*sidecar_owner, file, max_rank, group_size)
-                          : build_w4a4_meta(max_rank, group_size, "tela_w4a4_v1", true, calib_opts, act_scales_path);
-  if (!use_sidecar) {
-    if (const auto it = file.metadata().find("config"); it != file.metadata().end())
-      meta.emplace_back("config", it->second);
-  }
+  auto meta = build_w4a4_meta(max_rank, group_size, "tela_w4a4_v1", true, calib_opts, act_scales_path);
+  if (const auto it = file.metadata().find("config"); it != file.metadata().end())
+    meta.emplace_back("config", it->second);
   SafetensorsStreamWriter writer(out_path, prefix.specs, meta);
 
   Heap scratch;
-  if (prefix.needs_ref_gpu() || !use_sidecar) {
-    l.values = static_cast<float*>(scratch.alloc(prefix.max_value_bytes));
-    l.stage = scratch.alloc(prefix.max_stage_bytes);
-    if (prefix.max_factor_bytes > 0) l.factors = scratch.alloc(prefix.max_factor_bytes);
-  }
+  l.values = static_cast<float*>(scratch.alloc(prefix.max_value_bytes));
+  l.stage = scratch.alloc(prefix.max_stage_bytes);
+  if (prefix.max_factor_bytes > 0) l.factors = scratch.alloc(prefix.max_factor_bytes);
   void* d_ref_out = prefix.needs_ref_gpu() ? scratch.alloc(prefix.max_ref_bf16_bytes) : nullptr;
   detail::write_export_prefix(l, linears, prefix, d_ref_out, writer);
 
   const std::string label = out_path.filename().string();
-  if (use_sidecar) {
-    for (int i = 0; i < block_count; ++i) {
-      for (int j = 0; j < 4; ++j) {
-        const W4LayerViews& v = sidecar_views[std::size_t(i) * 4 + j];
-        writer.write_host(v.qw->data, v.qw->bytes);
-        writer.write_host(v.ws->data, v.ws->bytes);
-        writer.write_host(v.lu->data, v.lu->bytes);
-        writer.write_host(v.ld->data, v.ld->bytes);
-        writer.write_host(v.sm->data, v.sm->bytes);
-      }
-      const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-      if (w4a4.on_calibrate) w4a4.on_calibrate(i + 1, block_count, elapsed_ms, label);
-    }
-  } else if (!calib_opts.hessians_dir.empty()) {
+  if (!calib_opts.hessians_dir.empty()) {
     const detail::HessianSource hess_src = detail::HessianSource::open(calib_opts.hessians_dir);
     const Safetensors act_file(act_scales_path);
     auto* d_x_rms = static_cast<bf16*>(scratch.alloc(std::size_t(max_k) * sizeof(bf16)));

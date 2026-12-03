@@ -58,13 +58,8 @@ inline std::string ascii_lower(std::string_view text) {
   return out;
 }
 
-inline std::string env_var_any(const char* primary, const char* fallback = nullptr) {
-  if (const std::string v = os::env_var(primary); !v.empty()) return v;
-  return fallback ? os::env_var(fallback) : std::string{};
-}
-
-inline std::size_t parse_byte_env(const char* primary, const char* fallback = nullptr) {
-  const std::string s = ascii_lower(env_var_any(primary, fallback));
+inline std::size_t parse_byte_env(const char* name) {
+  const std::string s = ascii_lower(os::env_var(name));
   if (s.empty()) return 0;
   char* end = nullptr;
   const double val = std::strtod(s.c_str(), &end);
@@ -77,8 +72,8 @@ inline std::size_t parse_byte_env(const char* primary, const char* fallback = nu
   return static_cast<std::size_t>(val);
 }
 
-inline std::optional<bool> parse_bool_env(const char* primary, const char* fallback = nullptr) {
-  const std::string s = ascii_lower(env_var_any(primary, fallback));
+inline std::optional<bool> parse_bool_env(const char* name) {
+  const std::string s = ascii_lower(os::env_var(name));
   if (s == "1" || s == "true" || s == "on") return true;
   if (s == "0" || s == "false" || s == "off") return false;
   return std::nullopt;
@@ -92,7 +87,7 @@ inline std::string clean_gpu_name(std::string_view raw) {
 inline std::filesystem::path resolve_models_dir(const std::filesystem::path& explicit_dir = {}) {
   namespace fs = std::filesystem;
   if (!explicit_dir.empty()) return explicit_dir;
-  if (const std::string env = env_var_any("TELA_MODELS", "H3_MODELS"); !env.empty()) return fs::path(env);
+  if (const std::string env = os::env_var("TELA_MODELS"); !env.empty()) return fs::path(env);
   if (const fs::path home = os::home_dir(); !home.empty()) {
     std::error_code ec;
     const fs::path tela = home / ".tela" / "models";
@@ -105,19 +100,15 @@ inline std::filesystem::path resolve_models_dir(const std::filesystem::path& exp
 
 inline std::filesystem::path default_cache_dir() {
   namespace fs = std::filesystem;
-  if (const std::string env = env_var_any("TELA_CACHE", "H3_CACHE"); !env.empty()) return fs::path(env);
+  if (const std::string env = os::env_var("TELA_CACHE"); !env.empty()) return fs::path(env);
   if (const fs::path home = os::home_dir(); !home.empty()) return home / ".cache" / "h3";
   return fs::temp_directory_path() / "h3";
 }
 
-inline std::size_t default_vram_budget_bytes() { return parse_byte_env("TELA_VRAM_BUDGET", "H3_VRAM_BUDGET"); }
+inline std::size_t default_vram_budget_bytes() { return parse_byte_env("TELA_VRAM_BUDGET"); }
 
-inline bool default_preload_codecs() {
-  return parse_bool_env("TELA_PRELOAD_CODECS", "H3_PRELOAD_CODECS").value_or(false);
-}
+inline bool default_preload_codecs() { return parse_bool_env("TELA_PRELOAD_CODECS").value_or(false); }
 
-inline std::string default_cuda_graph() {
-  return ascii_lower(env_var_any("TELA_CUDA_GRAPH", "H3_CUDA_GRAPH"));
-}
+inline std::string default_cuda_graph() { return ascii_lower(os::env_var("TELA_CUDA_GRAPH")); }
 
 }

@@ -581,12 +581,12 @@ void launch_exact(const Dims& dims, const Buffers& b, const ExactParams& pm, boo
 
 void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
                __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8) {
-  static const float pv_tau = env::floating_or("H3_ATTN_PV_TAU", -11.0f);
+  constexpr float k_pv_tau = -11.0f;
   const bool use_fp8 = (path == Path::mma_fp8) && ptx::device_has_fp8();
   const ExactParams pm{b.q, b.q_scale, b.k, b.k_scale, b.v_t, b.v_scale, b.keys, b.key_count,
                        b.summary_k, b.summary_scale, b.summary_v, b.unrouted, query_permutation, order,
                        out, dims.video_tokens, dims.queries, dims.rows, dims.heads, dims.tiles, dims.padded, dims.sink_first,
-                       pv_tau};
+                       k_pv_tau};
   if (use_fp8) {
     launch_exact<true>(dims, b, pm, v_already_fp8, stream);
   } else {
@@ -596,8 +596,7 @@ void run_exact(const Dims& dims, const std::int32_t* query_permutation, const st
 
 void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
                __nv_bfloat16* out, cudaStream_t stream) {
-  static const std::optional<bool> env_fp8 = env::flag("H3_SPARK_FP8");
-  const Path path = env_fp8.value_or(ptx::device_has_fp8()) ? Path::mma_fp8 : Path::mma_int8;
+  const Path path = ptx::device_has_fp8() ? Path::mma_fp8 : Path::mma_int8;
   run_exact(dims, query_permutation, order, b, out, path, stream, false);
 }
 

@@ -118,9 +118,7 @@ std::string_view picture_label_of(const h3_engine& e) {
   return e.model.weights.has_audio ? "<Picture %d>: " : "Picture %d: ";
 }
 
-bool is_ref_lora_active(const CodecOpsdSettings& co) {
-  return !co.lora.empty() && (co.is_enabled || co.lora.filename() != k_default_ref_lora);
-}
+bool is_ref_lora_active(const CodecOpsdSettings& co) { return !co.lora.empty(); }
 
 Options resolved(Options options) {
   apply_env_defaults(options);
@@ -140,8 +138,6 @@ Options resolved(Options options) {
     options.image_vae = resolve(options.image_vae, options.models, "vae");
   options.audio_vae = resolve(options.audio_vae, options.models, "vae");
   if (!options.tokenizer.empty()) options.tokenizer = resolve(options.tokenizer, options.models, "text_encoders");
-  if (!options.w4a4_weights.empty() && !fs::exists(options.w4a4_weights))
-    options.w4a4_weights = resolve(options.w4a4_weights, options.models, "diffusion_models");
   if (!options.dwd_adapter.empty() && !fs::exists(options.dwd_adapter)) {
     const fs::path dm = resolve(options.dwd_adapter, options.models, "diffusion_models");
     options.dwd_adapter = fs::exists(dm) ? dm : resolve(options.dwd_adapter, options.models, "loras");
@@ -358,7 +354,7 @@ void load_weights(h3_engine& e) {
   e.model.vram_budget = e.options.vram_budget;
   const std::vector<lora::File> fold_loras = loras_with(eff, lora::Apply::fold);
   model::W4A4LoadOptions w4a4_opts{
-      .w4a4_weights = e.options.w4a4_weights, .act_scales = e.options.act_scales, .hessians_dir = e.options.hessians,
+      .act_scales = e.options.act_scales, .hessians_dir = e.options.hessians,
       .fold_loras = fold_loras, .adapter_overlay = dwd_has_dit ? e.options.dwd_adapter : fs::path{},
       .vram_budget = e.options.vram_budget, .nvfp4_hadamard = e.options.is_nvfp4_hadamard, .on_calibrate = {},
   };
@@ -833,7 +829,7 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
                          const gpu::Precision& next_precision, const std::vector<lora::File>& cur_eff,
                          const std::vector<lora::File>& next_eff) {
   return !is_ready || next.checkpoint != cur.checkpoint || next.device != cur.device ||
-         next.w4a4_weights != cur.w4a4_weights || next.dwd_adapter != cur.dwd_adapter ||
+         next.dwd_adapter != cur.dwd_adapter ||
          next.vram_budget != cur.vram_budget || next.act_scales != cur.act_scales ||
          next.hessians != cur.hessians || next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard ||
          next_precision.weights != cur_precision.weights ||
@@ -986,7 +982,7 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   }
   const lora::Stack stack = lora::open(eff_loras, model::linears());
   model::W4A4LoadOptions w4a4_opts{
-      .w4a4_weights = opts.w4a4_weights, .act_scales = opts.act_scales, .hessians_dir = opts.hessians,
+      .act_scales = opts.act_scales, .hessians_dir = opts.hessians,
       .fold_loras = loras_with(eff_loras, lora::Apply::fold),
       .adapter_overlay = dwd_has_dit ? opts.dwd_adapter : fs::path{}, .vram_budget = opts.vram_budget,
       .nvfp4_hadamard = opts.is_nvfp4_hadamard,

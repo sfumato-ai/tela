@@ -11,7 +11,7 @@ This document details the quantization mathematics, empirical activation/Hessian
 Each quantized weight file (`group_size = 256`, Walsh-Hadamard `H_256`, rank `r = 32`, signed INT4 `[-8, +7]`) runs **both** native `tela` kernels with zero conversion and `1.02–1.24 s` load time:
 
 - **`--quant dit=w4a8` (`W4A8` High Quality):** `s8×s4→s32` Tensor Core GEMM (`408–424 TOPS` on RTX 4090, `0` spills), closing **73–74%** of the remaining Step 5–6 fine-detail gap vs `INT8` and cutting static background temporal flicker by **`−31.6%`**
-- **`--quant dit=int4` (`W4A4` Fast):** `s4×s4→s32` Tensor Core GEMM (`1,003.8 TOPS` isolated on RTX 4090, `0` spills)
+- **`--quant dit=w4a4` (`W4A4` Fast):** `s4×s4→s32` Tensor Core GEMM (`1,003.8 TOPS` isolated on RTX 4090, `0` spills)
 
 ---
 
@@ -169,7 +169,7 @@ In MiniMax-H3's unified joint audio-video DiT, video and audio tokens share all 
 | Video-only Hessian `H_v` (`v2` scales) | `0.03511` | `0.10454` (`3.0×` worse) | Collapse (`+416.7 ms` lag, `4` bursts) | `11.78 GB` |
 | **Per-Modality Balanced `H_bal` (`λ = 0.15`, `av15_c4`)** | **`0.03622`** (`+3.2%`) | **`0.03272` (`−68.7%` / `3.19×`)** | **INT8-grade (`−32.8 ms` lag, `0` bursts, `+16%` FaceSharp)** | **`11.78 GB` (50/50 resident on 24 GB at 15–25 s)** |
 
-The resulting **`11.78 GB`** checkpoint ([`dit/minimax-h3-fl2va-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-fl2va-int4.safetensors)) drives **both** `--quant dit=w4a8` and `--quant dit=int4` with zero conversion, and the bundled `avbal` scales also improve `crush-05mp` Ref2VA W4A8 free-run `rel_l2` (`0.4859 → 0.4562`).
+The resulting **`11.78 GB`** checkpoint ([`dit/minimax-h3-fl2va-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-fl2va-int4.safetensors)) drives **both** `--quant dit=w4a8` and `--quant dit=w4a4` with zero conversion, and the bundled `avbal` scales also improve `crush-05mp` Ref2VA W4A8 free-run `rel_l2` (`0.4859 → 0.4562`).
 
 ---
 
@@ -183,7 +183,7 @@ Passing `--quant dit=w4a8` executes the **exact same `11.77–11.78 GB` INT4 che
 |---|---:|---:|---:|---:|---:|---:|
 | `dit=int8` (Oracle) | `21.0 GB` | `0.1795` | `0.00346` | `0.05045` | `0.03276` | `28.06 s` |
 | **`dit=w4a8` (Folded Gold)** | **`11.9 GB`** | **`0.2772`** | **`0.00581`** | **`0.05732`** | **`0.03881`** | `33.43 s` |
-| `dit=int4` (Folded Gold) | `11.9 GB` | `0.3111` | `0.00810` | `0.07565` | `0.05617` | `24.23 s` |
+| `dit=w4a4` (Folded Gold) | `11.9 GB` | `0.3111` | `0.00810` | `0.07565` | `0.05617` | `24.23 s` |
 
 On Step 5 and Step 6, `W4A8` eliminates **73–74%** of the gap between `W4A4` and `INT8` at the **identical `11.9 GB` VRAM footprint**, and on the `8.71 s` `swap_00270` Ref2VA benchmark it cuts static background temporal flicker by **`−31.6%`** (`0.470` vs `0.687` L1).
 
@@ -241,9 +241,9 @@ To fold LoRAs during native Full-Hessian calibration, pass repeatable `--lora pa
 
 ```bash
 # FL2VA 25-step Base T2V + Synchronized Speech (11.78 GB Audio+Video balanced; 50/50 resident at 15-25 s)
-# Use --quant dit=w4a8 (HQ) or --quant dit=int4 (W4A4 fast) on the exact same file!
+# Use --quant dit=w4a8 (HQ) or --quant dit=w4a4 (W4A4 fast) on the exact same file!
 tela render --checkpoint minimax-h3-fl2va-int4.safetensors \
-  --quant dit=w4a8 --quant vae-dec=int8 \
+  --quant dit=w4a8 --quant vae-video-dec=int8 \
   --spark on --spark-topk 0.15 --spark-warmup 0.12 \
   --step-cache tea --step-cache-thresh 0.30 \
   --lora none --sampler euler --cfg 1.0 --shift 6/3 \
@@ -255,7 +255,7 @@ tela render --checkpoint minimax-h3-ref2va-int4.safetensors \
   --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --lora MMH3-RealismSlider-V1.safetensors:1.5:branch \
   --ref face.png --ref guide.mp4 --prompt @prompt.txt \
-  --quant dit=int4 -o out_w4a4.mp4
+  --quant dit=w4a4 -o out_w4a4.mp4
 
 # Ref2VA High-Quality W4A8 (exact same checkpoint file!)
 tela render --checkpoint minimax-h3-ref2va-int4.safetensors \

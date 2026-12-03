@@ -226,11 +226,15 @@ void test_options() {
   require(o1.overrides.weights == linear::Format::nvfp4 && o1.overrides.linear == linear::Path::base &&
               o1.quantize_format == linear::Format::nvfp4 && !o1.is_nvfp4_hadamard,
           "options parse dit=nvfp4, format=nvfp4, default hadamard=false (4/6-only)");
-  for (const std::string_view opt : {"quant=dit=nvfp4a8", "quant=dit=fp4a8", "quant=dit=nvfp4-a8"}) {
-    const std::vector<std::string_view> q_a8 = {opt};
+  {
+    const std::vector<std::string_view> q_a8 = {"quant=dit=nvfp4a8"};
     const engine::Options oa8 = engine::parse(q_a8);
     require(oa8.overrides.weights == linear::Format::nvfp4 && oa8.overrides.linear == linear::Path::w4a8,
-            std::string("options must parse ") + std::string(opt) + " to nvfp4 + w4a8");
+            "options must parse quant=dit=nvfp4a8 to nvfp4 + w4a8");
+  }
+  for (const std::string_view bad : {"quant=dit=fp4", "quant=dit=fp4a8", "quant=dit=nvfp4-a8"}) {
+    require(!error_of([&] { (void)engine::parse(std::vector<std::string_view>{bad}); }).empty(),
+            std::string("legacy alias must throw: ") + std::string(bad));
   }
   const std::vector<std::string_view> q_hnone = {"format=nvfp4", "hadamard=none"};
   require(!engine::parse(q_hnone).is_nvfp4_hadamard, "hadamard=none disables H_16");

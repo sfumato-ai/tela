@@ -31,7 +31,6 @@ struct Options {
   std::filesystem::path image_vae = "auto";
   std::filesystem::path audio_vae = "minimax_h3_audio_vae_fp32.safetensors";
   std::filesystem::path tokenizer;
-  std::filesystem::path w4a4_weights;
   std::filesystem::path act_scales;
   std::filesystem::path hessians;
   std::filesystem::path capture_hessians;

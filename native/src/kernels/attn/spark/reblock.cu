@@ -1010,11 +1010,6 @@ void launch_level(const __nv_bfloat16* kp, std::int32_t* perm, const std::int32_
   CUDA_CHECK(cudaGetLastError());
 }
 
-int head_group_size(int heads) {
-  static const int env_group = env::integer_or("H3_REBLOCK_GROUP", 0);
-  return env_group > 0 ? std::min(heads, env_group) : heads;
-}
-
 }
 
 std::vector<std::int32_t> reblock_samples(std::array<int, 3> grid) {
@@ -1096,27 +1091,23 @@ void run_reblock(const Source& src, const __nv_bfloat16* q_samples, const std::i
   std::vector<Level> levels;
   walk(leaves, 0, levels);
 
-  const int group = head_group_size(heads);
-  for (int h0 = 0; h0 < heads; h0 += group) {
-    const int g_heads = std::min(group, heads - h0);
-    project_kernel<chunked><<<dim3(g_heads, div_up(tokens, project_rows * project_chunks)), project_threads, project_bytes, stream>>>(
-        src, k_int8, k_scale, domain, factor, kp, norms, h0);
-    CUDA_CHECK(cudaGetLastError());
+  project_kernel<chunked><<<dim3(heads, div_up(tokens, project_rows * project_chunks)), project_threads, project_bytes, stream>>>(
+      src, k_int8, k_scale, domain, factor, kp, norms, 0);
+  CUDA_CHECK(cudaGetLastError());
 
-    root_kernel<<<g_heads, root_threads, root_bytes, stream>>>(kp, norms, tokens, leaves, aside, dirs, h0);
-    CUDA_CHECK(cudaGetLastError());
+  root_kernel<<<heads, root_threads, root_bytes, stream>>>(kp, norms, tokens, leaves, aside, dirs, 0);
+  CUDA_CHECK(cudaGetLastError());
 
-    root_score_kernel<<<dim3(div_up(tokens, 16 * tile_warps), g_heads), tile_warps * 32, score_bytes, stream>>>(
-        kp, dirs, tokens, scores, h0);
-    CUDA_CHECK(cudaGetLastError());
+  root_score_kernel<<<dim3(div_up(tokens, 16 * tile_warps), heads), tile_warps * 32, score_bytes, stream>>>(
+      kp, dirs, tokens, scores, 0);
+  CUDA_CHECK(cudaGetLastError());
 
-    route_kernel<<<g_heads, root_threads, route_bytes, stream>>>(
-        scores, aside, teacher, route_tags, tokens, leaves, quant, key_permutation, margin, h0);
-    CUDA_CHECK(cudaGetLastError());
+  route_kernel<<<heads, root_threads, route_bytes, stream>>>(
+      scores, aside, teacher, route_tags, tokens, leaves, quant, key_permutation, margin, 0);
+  CUDA_CHECK(cudaGetLastError());
 
-    for (int level = 1; level < int(levels.size()); ++level)
-      launch_level(kp, key_permutation, teacher, scores, margin, tokens, leaves, level, levels[level], h0, g_heads, quant, stream);
-  }
+  for (int level = 1; level < int(levels.size()); ++level)
+    launch_level(kp, key_permutation, teacher, scores, margin, tokens, leaves, level, levels[level], 0, heads, quant, stream);
   if (query_permutation != key_permutation)
     CUDA_CHECK(cudaMemcpyAsync(query_permutation, key_permutation, std::size_t(heads) * tokens * sizeof(std::int32_t), cudaMemcpyDeviceToDevice, stream));
 }
