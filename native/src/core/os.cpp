@@ -248,6 +248,13 @@ void MappedFile::close() noexcept {
   size_ = 0;
 }
 
+void trim_working_set() noexcept {
+#ifdef _WIN32
+  // (SIZE_T)-1 for both limits trims now; clean file pages go to the standby list, not the pagefile.
+  (void)::SetProcessWorkingSetSize(::GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+#endif
+}
+
 void MappedFile::advise_sequential() const noexcept {
 #ifndef _WIN32
   if (data_ && size_ > 0) ::madvise(const_cast<std::byte*>(data_), size_, MADV_SEQUENTIAL);

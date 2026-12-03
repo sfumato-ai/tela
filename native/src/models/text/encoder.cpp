@@ -272,6 +272,8 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
   if (!e.bounce_stage || e.bounce_stage->size() < 2 * slot_bytes) e.bounce_stage = try_pin(2 * slot_bytes);
   std::byte* bounce[2] = {e.bounce_stage->data(), e.bounce_stage->data() + slot_bytes};
   std::byte* dev[2] = {ring_device, ring_device + slot_bytes};
+  // Mapping weights are read once per layer; leaving those pages resident evicts the D2H staging buffer.
+  const bool from_mapping = !e.host.region && !e.host.pageable;
 
   int cuda_dev = 0;
   CUDA_CHECK(cudaGetDevice(&cuda_dev));
@@ -338,6 +340,11 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
         }
         if (piece_end > 0) CUDA_CHECK(cudaMemcpyAsync(dev[s], bounce[s], piece_end, cudaMemcpyHostToDevice, cu.copy));
         CUDA_CHECK(cudaEventRecord(cu.copied[s], cu.copy));
+        if (from_mapping) {
+          const auto& copies = e.host.pieces.copies[e.host.vision_piece_count + layer];
+          for (const Copy& c : copies) e.file.advise_dontneed(c.host, c.bytes);
+          os::trim_working_set();
+        }
         { std::lock_guard<std::mutex> lk(mu); enqueued = layer + 1; }
         cv.notify_all();
       }
