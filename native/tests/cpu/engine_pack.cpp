@@ -9,7 +9,7 @@
 #include "engine/pack.h"
 
 #include <algorithm>
-
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -90,6 +90,137 @@ void expect_stats(const char* name, const std::vector<float>& noise, double mean
 
 int main() {
   return check::run("engine_pack", [] {
+    {
+      auto pos_of = [](const layout::Layout& lay, int row) -> std::array<double, 3> {
+        const double* p = lay.positions.data() + std::size_t(lay.engine_row[row]) * 3;
+        return {p[0], p[1], p[2]};
+      };
+      auto check_pos = [&](const std::array<double, 3>& got, const std::array<double, 3>& want, const char* what) {
+        check::require(got[0] == want[0] && got[1] == want[1] && got[2] == want[2],
+                       std::string(what) + ": got [" + std::to_string(got[0]) + "," + std::to_string(got[1]) + "," +
+                           std::to_string(got[2]) + "]");
+      };
+
+      constexpr int k_text = 40, k_w = 768, k_h = 1024, k_lh = 64, k_lw = 48, k_f = 73;
+      constexpr std::size_t k_kf_floats = std::size_t(24) * 1 * k_lh * k_lw;
+      std::vector<float> z_first(k_kf_floats), z_last(k_kf_floats);
+      for (std::size_t i = 0; i < k_kf_floats; ++i) {
+        z_first[i] = float(int(i % 29) - 14) * 0.05f;
+        z_last[i] = float(int(i % 37) - 18) * 0.04f;
+      }
+
+      engine::PackSettings fl_s;
+      fl_s.knots = {1.f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.f};
+      fl_s.audio_mode = engine::AudioMode::generate;
+
+      h3_inputs fl_in{};
+      fl_in.width = k_w, fl_in.height = k_h, fl_in.frames = k_f, fl_in.seed = 42;
+      fl_in.prompt = "fl2va oracle";
+
+      engine::Encoded fl_base;
+      fl_base.prompt.tags.assign(k_text, 1);
+      fl_base.prompt.states.resize(std::size_t(k_text) * model::text_dim);
+
+      constexpr std::array<double, 3> p_c0_first = {40.0, -2.475208614068027, 2.1435935394489807};
+      constexpr std::array<double, 3> p_c0_second = {40.0, -2.475208614068027, 3.298294077828232};
+      constexpr std::array<double, 3> p_c0_last = {40.0, 33.32050807568878, 28.70170592217177};
+      constexpr std::array<double, 3> p_c72_first = {160.0, -2.475208614068027, 2.1435935394489807};
+      constexpr std::array<double, 3> p_c72_last = {160.0, 33.32050807568878, 28.70170592217177};
+      constexpr std::array<double, 3> p_aud_first = {40.0, 0.0, 2.1435935394489807};
+      constexpr std::array<double, 3> p_aud_last = {161.0, 0.0, 28.70170592217177};
+      constexpr std::array<double, 3> p_vid_last = {155.00000000000006, 33.32050807568878, 28.70170592217177};
+
+      engine::Encoded e_first = fl_base;
+      e_first.keyframes = {{0, z_first, 1, k_lh, k_lw}};
+      const model::Request r_first = engine::pack(e_first, fl_in, fl_s);
+      check::require(r_first.layout.rows == 17948 && r_first.layout.segments.size() == 4, "first_only rows and segments");
+      check::require(r_first.layout.segments[1].kind == Kind::cond && r_first.layout.segments[1].begin == 40 &&
+                         r_first.layout.segments[1].end == 808 && r_first.layout.segments[2].kind == Kind::audio &&
+                         r_first.layout.segments[3].kind == Kind::video,
+                     "first_only segment layout");
+      check_pos(pos_of(r_first.layout, 40), p_c0_first, "first_only cond[0]");
+      check_pos(pos_of(r_first.layout, 41), p_c0_second, "first_only cond[1]");
+      check_pos(pos_of(r_first.layout, 807), p_c0_last, "first_only cond[-1]");
+      check_pos(pos_of(r_first.layout, 808), p_aud_first, "first_only audio[0]");
+      check_pos(pos_of(r_first.layout, 1051), p_aud_last, "first_only audio[-1]");
+      check_pos(pos_of(r_first.layout, 1052), p_c0_first, "first_only video[0]");
+      check_pos(pos_of(r_first.layout, 17947), p_vid_last, "first_only video[-1]");
+
+      engine::Encoded e_last = fl_base;
+      e_last.keyframes = {{72, z_last, 1, k_lh, k_lw}};
+      const model::Request r_last = engine::pack(e_last, fl_in, fl_s);
+      check::require(r_last.layout.rows == 17948 && r_last.layout.segments[1].kind == Kind::cond, "last_only rows");
+      check_pos(pos_of(r_last.layout, 40), p_c72_first, "last_only cond[0]");
+      check_pos(pos_of(r_last.layout, 807), p_c72_last, "last_only cond[-1]");
+      check_pos(pos_of(r_last.layout, 1052), p_c0_first, "last_only video[0]");
+      check_pos(pos_of(r_last.layout, 17947), p_vid_last, "last_only video[-1]");
+
+      engine::Encoded e_both = fl_base;
+      e_both.keyframes = {{0, z_first, 1, k_lh, k_lw}, {72, z_last, 1, k_lh, k_lw}};
+      const model::Request r_both = engine::pack(e_both, fl_in, fl_s);
+      check::require(r_both.layout.rows == 18716 && r_both.layout.segments.size() == 5, "first_and_last rows");
+      check::require(r_both.layout.segments[1].kind == Kind::cond && r_both.layout.segments[1].begin == 40 &&
+                         r_both.layout.segments[1].end == 808 && r_both.layout.segments[2].kind == Kind::cond &&
+                         r_both.layout.segments[2].begin == 808 && r_both.layout.segments[2].end == 1576 &&
+                         r_both.layout.segments[3].kind == Kind::audio && r_both.layout.segments[4].kind == Kind::video,
+                     "first_and_last segment spans");
+      check_pos(pos_of(r_both.layout, 40), p_c0_first, "first_and_last cond0[0]");
+      check_pos(pos_of(r_both.layout, 807), p_c0_last, "first_and_last cond0[-1]");
+      check_pos(pos_of(r_both.layout, 808), p_c72_first, "first_and_last cond1[0]");
+      check_pos(pos_of(r_both.layout, 1575), p_c72_last, "first_and_last cond1[-1]");
+      check_pos(pos_of(r_both.layout, 1576), p_aud_first, "first_and_last audio[0]");
+      check_pos(pos_of(r_both.layout, 1819), p_aud_last, "first_and_last audio[-1]");
+      check_pos(pos_of(r_both.layout, 1820), p_c0_first, "first_and_last video[0]");
+      check_pos(pos_of(r_both.layout, 18715), p_vid_last, "first_and_last video[-1]");
+      check::require(r_both.cond_video.size() == std::size_t(1536) * 96, "first_and_last cond_video rows");
+      check::require(std::memcmp(r_both.cond_video.data(), r_first.cond_video.data(), std::size_t(768) * 96 * sizeof(float)) == 0 &&
+                         std::memcmp(r_both.cond_video.data() + std::size_t(768) * 96, r_last.cond_video.data(),
+                                     std::size_t(768) * 96 * sizeof(float)) == 0,
+                     "first_and_last cond_video matches independent RNG restart per keyframe");
+
+      engine::Prompt neg_p;
+      neg_p.tags.assign(25, 1);
+      neg_p.states.resize(std::size_t(25) * model::text_dim);
+      const layout::Layout uncond = engine::pack_uncond_layout(r_both.layout, neg_p);
+      check::require(uncond.rows == 18716 - 40 + 25 && uncond.segments.size() == 5 &&
+                         uncond.segments[1].kind == Kind::cond && uncond.segments[2].kind == Kind::cond,
+                     "pack_uncond_layout preserves both cond segments");
+      check_pos(pos_of(uncond, 25), {25.0, p_c0_first[1], p_c0_first[2]}, "uncond cond0 shifted by delta_t");
+      check_pos(pos_of(uncond, 25 + 768), {145.0, p_c72_first[1], p_c72_first[2]}, "uncond cond1 shifted by delta_t");
+
+      h3_inputs fl_long = fl_in;
+      fl_long.frames = 175;
+      engine::Encoded e_long = fl_base;
+      e_long.keyframes = {{0, z_first, 1, k_lh, k_lw}, {174, z_last, 1, k_lh, k_lw}};
+      const engine::Geometry gl = engine::geometry(fl_long, fl_s);
+      const engine::WindowPlan wp2 = engine::plan_windows(gl.video_t, gl.audio_t, 0, 124, 73, 0, k_lh, k_lw);
+      check::require(wp2.windows.size() == 2 && wp2.window_t == 37, "175f W=37 -> 2 windows");
+      const engine::WindowPackContext wc2 = engine::pack_windows(e_long, fl_long, fl_s, wp2, false);
+      check::require(wc2.windows[0].layout.rows == 29638 && wc2.windows[1].layout.rows == 29638, "2-win rows match oracle");
+      check::require(pos_of(wc2.windows[0].layout, 40)[0] == 40.0 && pos_of(wc2.windows[1].layout, 40)[0] == 245.0,
+                     "2-win cond_t matches ComfyUI oracle (40.0 and 245.0)");
+
+      const engine::WindowPlan wp3 = engine::plan_windows(gl.video_t, gl.audio_t, 0, 73, 22, 0, k_lh, k_lw);
+      check::require(wp3.windows.size() == 3 && wp3.window_t == 22, "175f W=22 -> 3 windows");
+      const engine::WindowPackContext wc3_local = engine::pack_windows(e_long, fl_long, fl_s, wp3, false);
+      check::require(wc3_local.windows[0].layout.rows == 17948 && wc3_local.windows[1].layout.rows == 17180 &&
+                         wc3_local.windows[2].layout.rows == 17948,
+                     "3-win FL2VA variable rows match ComfyUI oracle (17948, 17180, 17948)");
+      check::require(wc3_local.windows[0].cond_video.size() == std::size_t(768) * 96 &&
+                         wc3_local.windows[1].cond_video.empty() &&
+                         wc3_local.windows[2].cond_video.size() == std::size_t(768) * 96,
+                     "3-win FL2VA per-window cond_video sizes");
+      check::require(pos_of(wc3_local.windows[0].layout, 40)[0] == 40.0 &&
+                         pos_of(wc3_local.windows[2].layout, 40)[0] == 160.0,
+                     "3-win local RoPE cond_t matches ComfyUI oracle");
+      const engine::WindowPackContext wc3_global = engine::pack_windows(e_long, fl_long, fl_s, wp3, true);
+      check::require(std::abs((pos_of(wc3_global.windows[2].layout, 40)[0] -
+                               pos_of(wc3_global.windows[2].layout, 40 + 768 + 244)[0]) -
+                              120.0) < 1e-12,
+                     "3-win global RoPE preserves cond_t - target_cursor invariant");
+      std::printf("fl2va oracle: first_only, last_only, first_and_last, CFG uncond, 2-win & 3-win exact 0.0 diff ok\n");
+    }
+
     const auto file = check::data("p01/crush-05mp/request.safetensors");
     const Safetensors captured(file);
     const model::Request ref = engine::read_request(file);

@@ -20,6 +20,7 @@ struct h3_engine {
   std::unique_ptr<h3::engine::Codecs> codecs;
   h3::engine::Cache cache;
   const h3::engine::GazeSet* active_gazes = nullptr;
+  const h3::engine::KeyframeInputs* active_keyframes = nullptr;
   int active_prompt_frames = 0;
   bool is_ready = false;
   std::string gpu_name;

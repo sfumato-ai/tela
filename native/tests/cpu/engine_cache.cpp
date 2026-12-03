@@ -144,6 +144,47 @@ void expect_log(const std::string& log, const std::string& line) {
 
 int main() {
   return check::run("engine_cache", [] {
+    {
+      std::vector<std::uint8_t> kf_a(std::size_t(64) * 64 * 3, 10), kf_b(std::size_t(64) * 64 * 3, 200);
+      h3_inputs kf_in{};
+      kf_in.prompt = "fl2va cache";
+      kf_in.width = 64, kf_in.height = 64, kf_in.frames = 5;
+      engine::PackSettings kf_s;
+      kf_s.audio_mode = engine::AudioMode::generate;
+      engine::KeyframeInputs kfi{.first = {kf_a.data(), 64, 64, 0.0}, .last = {kf_b.data(), 64, 64, 0.0}};
+      const engine::Geometry gk = engine::geometry(kf_in, kf_s, &kfi);
+
+      int prompt_calls = 0, kf_calls = 0;
+      engine::Encoders enc{};
+      enc.prompt = [&](const h3_inputs&, const engine::Geometry&) {
+        ++prompt_calls;
+        engine::Prompt p;
+        p.tags.assign(4, 1);
+        p.states.resize(std::size_t(4) * model::text_dim);
+        return p;
+      };
+      enc.keyframes = [&](const engine::KeyframeInputs&, const engine::Geometry& g) {
+        ++kf_calls;
+        const std::size_t n = std::size_t(24) * (g.height / 16) * (g.width / 16);
+        return std::vector<engine::Keyframe>{{0, std::vector<float>(n, 1.f), 1, g.height / 16, g.width / 16},
+                                             {g.frames - 1, std::vector<float>(n, 2.f), 1, g.height / 16, g.width / 16}};
+      };
+      engine::Cache kcache("fl2va-v1", std::move(enc));
+      bool is_hit = false;
+      std::string log = logged([&] { is_hit = kcache.refresh(kf_in, gk, false, &kfi).is_hit; });
+      check::require(!is_hit && prompt_calls == 1 && kf_calls == 1, "FL2VA cold cache encodes prompt and keyframes");
+      expect_log(log, "prompt=miss sheet=miss guide=miss sound=miss keyframes=miss");
+
+      log = logged([&] { is_hit = kcache.refresh(kf_in, gk, false, &kfi).is_hit; });
+      check::require(is_hit && prompt_calls == 1 && kf_calls == 1, "FL2VA warm cache hits prompt and keyframes");
+      expect_log(log, "prompt=hit sheet=hit guide=hit sound=hit keyframes=hit");
+
+      kf_b[100] ^= 1;
+      log = logged([&] { is_hit = kcache.refresh(kf_in, gk, false, &kfi).is_hit; });
+      check::require(!is_hit && prompt_calls == 2 && kf_calls == 2, "1-byte last_frame change busts prompt and keyframes");
+      expect_log(log, "prompt=miss sheet=hit guide=hit sound=hit keyframes=miss");
+    }
+
     const engine::Clip clip = engine::read_clip(check::data("S1-01/input/crush-guide-3s.mp4"));
     const fs::path sheet_file = check::data_root() / "S1-01/input/sheet.png";
     engine::Picture sheet;

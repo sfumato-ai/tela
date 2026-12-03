@@ -12,12 +12,14 @@
 namespace h3::engine {
 
 struct Encoders {
-  std::function<void(const h3_inputs&, const Geometry&, bool need_prompt, bool need_sheet, bool need_guide, bool need_sound)>
+  std::function<void(const h3_inputs&, const Geometry&, bool need_prompt, bool need_sheet, bool need_guide,
+                     bool need_sound, bool need_keyframes)>
       prepare;
   std::function<Prompt(const h3_inputs&, const Geometry&)> prompt;
   std::function<std::vector<Sheet>(const h3_inputs&, const Geometry&)> sheets;
   std::function<Guide(const h3_inputs&, const Geometry&)> guide;
   std::function<Sound(const h3_inputs&, const Geometry&)> sound;
+  std::function<std::vector<Keyframe>(const KeyframeInputs&, const Geometry&)> keyframes;
 };
 
 class Cache {
@@ -28,17 +30,20 @@ class Cache {
   struct Result {
     const Encoded& encoded;
     bool is_hit;
-    double prompt_ms = 0, sheet_ms = 0, guide_ms = 0, sound_ms = 0;
+    double prompt_ms = 0, sheet_ms = 0, guide_ms = 0, sound_ms = 0, keyframe_ms = 0;
   };
 
-  Result refresh(const h3_inputs& inputs, const Geometry& geometry, bool is_bypass = false);
+  Result refresh(const h3_inputs& inputs, const Geometry& geometry, bool is_bypass = false,
+                 const KeyframeInputs* keyframes = nullptr);
 
  private:
-  enum Piece { prompt, sheet, guide, sound, piece_count };
+  enum Piece { prompt, sheet, guide, sound, keyframes, piece_count };
   using Digest = std::array<std::uint8_t, 32>;
   std::array<Digest, piece_count> compute_piece_digests(const h3_inputs& in, const Geometry& g,
-                                                        const std::vector<h3_picture>& pics) const;
+                                                        const std::vector<h3_picture>& pics,
+                                                        const KeyframeInputs* kf) const;
   std::array<double, piece_count> load_or_encode_pieces(const h3_inputs& in, const Geometry& g,
+                                                        const KeyframeInputs* kf,
                                                         const std::array<bool, piece_count>& need_piece,
                                                         const std::array<bool, piece_count>& cached,
                                                         const std::array<Digest, piece_count>& wanted,

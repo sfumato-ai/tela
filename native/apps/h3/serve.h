@@ -345,6 +345,8 @@ inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
     job.audio = std::move(*s);
   }
   r.fwd_str("ref_mask", "a path string", job.options);
+  r.fwd_str("first_frame", "a path string", job.options);
+  r.fwd_str("last_frame", "a path string", job.options);
   r.fwd_str("vram_budget", "a string (e.g. \"8gb\", \"auto\")", job.options);
   if (auto v = r.opt_int("window_frames", 0, INT_MAX)) job.options.push_back("window_frames=" + std::to_string(*v));
   if (auto v = r.opt_int("window_overlap", 0, INT_MAX)) job.options.push_back("window_overlap=" + std::to_string(*v));

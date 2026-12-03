@@ -179,4 +179,28 @@ std::vector<std::uint8_t> fit_sheet(const std::uint8_t* rgb, int width, int heig
   return out;
 }
 
+std::vector<std::uint8_t> fit_cover(const std::uint8_t* rgb, int width, int height, int w, int h) {
+  check_dims(width, height, w, h, "cover");
+  const double old_aspect = double(width) / double(height);
+  const double new_aspect = double(w) / double(h);
+  int x = 0, y = 0;
+  if (old_aspect > new_aspect) {
+    x = int(std::nearbyint((double(width) - double(width) * (new_aspect / old_aspect)) / 2.0));
+  } else if (old_aspect < new_aspect) {
+    y = int(std::nearbyint((double(height) - double(height) * (old_aspect / new_aspect)) / 2.0));
+  }
+  x = std::clamp(x, 0, (width - 1) / 2);
+  y = std::clamp(y, 0, (height - 1) / 2);
+  if (x == 0 && y == 0) return fit_sheet(rgb, width, height, w, h);
+  const int cw = width - 2 * x, ch = height - 2 * y;
+  std::vector<std::uint8_t> cropped(std::size_t(ch) * cw * k_rgb_channels);
+  const std::size_t src_stride = std::size_t(width) * k_rgb_channels;
+  const std::size_t dst_stride = std::size_t(cw) * k_rgb_channels;
+  for (int row = 0; row < ch; ++row) {
+    const std::uint8_t* src = rgb + std::size_t(y + row) * src_stride + std::size_t(x) * k_rgb_channels;
+    std::copy_n(src, dst_stride, cropped.data() + std::size_t(row) * dst_stride);
+  }
+  return fit_sheet(cropped.data(), cw, ch, w, h);
+}
+
 }

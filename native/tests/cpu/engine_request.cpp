@@ -83,8 +83,33 @@ void check_round_trip(const fs::path& original_file, const fs::path& written_fil
 
 int main() {
   return check::run("engine_request", [] {
-    const fs::path crush = check::data("p01/crush-05mp/request.safetensors");
     const fs::path written_file = check::scratch("request.safetensors");
+    {
+      constexpr int k_text = 12, k_w = 128, k_h = 128, k_lh = 8, k_lw = 8, k_f = 5;
+      engine::PackSettings fl_s;
+      fl_s.knots = {1.f, 0.5f, 0.f};
+      fl_s.audio_mode = engine::AudioMode::generate;
+      h3_inputs fl_in{};
+      fl_in.width = k_w, fl_in.height = k_h, fl_in.frames = k_f, fl_in.seed = 7, fl_in.prompt = "fl2va req";
+      engine::Encoded enc;
+      enc.prompt.tags.assign(k_text, 1);
+      enc.prompt.states.resize(std::size_t(k_text) * model::text_dim);
+      std::vector<float> z0(std::size_t(24) * k_lh * k_lw, 0.25f), z1(std::size_t(24) * k_lh * k_lw, -0.5f);
+      for (const std::vector<engine::Keyframe>& kfs :
+           {std::vector<engine::Keyframe>{{0, z0, 1, k_lh, k_lw}},
+            std::vector<engine::Keyframe>{{4, z1, 1, k_lh, k_lw}},
+            std::vector<engine::Keyframe>{{0, z0, 1, k_lh, k_lw}, {4, z1, 1, k_lh, k_lw}}}) {
+        enc.keyframes = kfs;
+        const model::Request fl_req = engine::pack(enc, fl_in, fl_s);
+        engine::write_request(fl_req, written_file);
+        check::require(same(engine::read_request(written_file), fl_req),
+                       "FL2VA request with Kind::cond round-trips bit-for-bit");
+      }
+      fs::remove(written_file);
+      std::printf("fl2va request: Kind::cond round-trip bit-for-bit ok\n");
+    }
+
+    const fs::path crush = check::data("p01/crush-05mp/request.safetensors");
 
     // Every capture package 01 made, the 0.92 MP one too once it exists.
     int captures = 0;

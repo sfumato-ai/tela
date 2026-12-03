@@ -17,6 +17,8 @@ std::vector<std::uint8_t> fit_guide(const std::uint8_t* frames, int count, int w
 
 std::vector<std::uint8_t> fit_sheet(const std::uint8_t* rgb, int width, int height, int w, int h);
 
+std::vector<std::uint8_t> fit_cover(const std::uint8_t* rgb, int width, int height, int w, int h);
+
 struct Tiles {
   std::vector<int> start;
   std::vector<int> length;

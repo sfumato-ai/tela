@@ -89,6 +89,12 @@ double time_span(int frames) {
   return sum;
 }
 
+int pixel_frame_start(int latent_t) {
+  int sum = 0;
+  for (int k = 0; k < latent_t; ++k) sum += frames_per_token[k % 5];
+  return sum;
+}
+
 int count_kept(std::span<const std::uint8_t> keep) {
   return int(std::count_if(keep.begin(), keep.end(), [](std::uint8_t v) { return v != 0; }));
 }
@@ -243,6 +249,16 @@ void check_pieces(const Encoded& e, const Geometry& g, AudioMode audio_mode) {
     grid("the guide", e.guide.t, e.guide.h, e.guide.w, e.guide.latent.size(), latent_frames(g.guide_frames),
          g.guide_height / latent_pixels, g.guide_width / latent_pixels);
   }
+  for (std::size_t i = 0; i < e.keyframes.size(); ++i) {
+    const Keyframe& kf = e.keyframes[i];
+    if (kf.t <= 0) refuse("keyframe " + std::to_string(i + 1) + " has non-positive temporal length");
+    const int kf_frames = pixel_frame_start(kf.t);
+    if (kf.frame_index < 0 || kf.frame_index + kf_frames > g.frames)
+      refuse("keyframe " + std::to_string(i + 1) + " frame_index " + std::to_string(kf.frame_index) +
+             " is outside the video's " + std::to_string(g.frames) + " frames");
+    grid("keyframe " + std::to_string(i + 1), kf.t, kf.h, kf.w, kf.latent.size(), kf.t,
+         g.height / latent_pixels, g.width / latent_pixels);
+  }
   const AudioMode eff_audio = (g.audio_t <= 0) ? AudioMode::none : audio_mode;
   const auto latent_size = [](int steps) { return std::size_t(audio_in) * audio_streams * steps; };
   if (eff_audio == AudioMode::forced && g.reference_t <= 0)
@@ -255,8 +271,15 @@ void check_pieces(const Encoded& e, const Geometry& g, AudioMode audio_mode) {
     refuse("the sound's target has " + std::to_string(e.sound.target_t) + " audio steps, the target needs " + std::to_string(g.audio_t));
 }
 
+struct PackedKeyframe {
+  int frame_index = 0;
+  int t = 1;
+  std::span<const float> rows;
+};
+
 struct SequenceSlice {
   const std::vector<std::uint8_t>& prompt_tags;
+  std::span<const PackedKeyframe> keyframes;
   std::span<const Sheet> sheets;
   const std::vector<std::vector<float>>& sheet_rows;
   const Frame& target;
@@ -286,6 +309,8 @@ PackedSequence pack_sequence(const SequenceSlice& s) {
   double cursor = double(text_rows);
   seq.text(text_rows);
   const double ref_cursor = cursor + double(s.sheets.size()) + s.rope_shift;
+  const double target_cursor =
+      ref_cursor + std::max(s.has_ref_audio ? double(s.ref_audio_t) : 0.0, s.has_guide ? time_span(s.guide_t) : 0.0);
   const bool has_pcrg_keep = s.has_guide && s.pcrg_active && count_kept(s.pcrg_keep) > 0;
   const bool has_pcrg_cache = s.has_guide && s.pcrg_active && count_kept(s.pcrg_cache) > 0;
 
@@ -296,6 +321,8 @@ PackedSequence pack_sequence(const SequenceSlice& s) {
   }();
   const bool emit_guide_tail = s.has_guide && (!s.pcrg_active || has_pcrg_cache);
 
+  for (const PackedKeyframe& kf : s.keyframes)
+    seq.video(Kind::cond, kf.t, s.target, target_cursor + frame_rescale * double(kf.frame_index));
   if (has_pcrg_keep) seq.video_sparse(Kind::cond, s.guide_t, s.guide, ref_cursor, s.pcrg_keep, false);
   for (const Sheet& sh : s.sheets) {
     seq.video_sparse(Kind::ref_img, 1, frame_of(sh.h, sh.w), cursor, sh.keep);
@@ -306,26 +333,38 @@ PackedSequence pack_sequence(const SequenceSlice& s) {
     seq.audio(Kind::ref_audio, s.ref_audio_t, ref_cursor, audio_ref_frame.col_at.front(), audio_ref_frame.col_at.back());
   }
   if (emit_guide_tail) seq.video_sparse(Kind::ref_img, s.guide_t, s.guide, ref_cursor, guide_tail, s.pcrg_active);
-  const double target_cursor =
-      ref_cursor + std::max(s.has_ref_audio ? double(s.ref_audio_t) : 0.0, s.has_guide ? time_span(s.guide_t) : 0.0);
   if (s.audio_t > 0) seq.audio(Kind::audio, s.audio_t, target_cursor, s.target.col_at.front(), s.target.col_at.back());
   seq.video(Kind::video, s.video_t, s.target, target_cursor);
 
   PackedSequence out;
   out.layout = layout::regroup(seq.segments, seq.positions, s.prompt_tags);
+  for (const PackedKeyframe& kf : s.keyframes)
+    out.cond_video.insert(out.cond_video.end(), kf.rows.begin(), kf.rows.end());
   if (has_pcrg_keep) append_filtered(out.cond_video, s.guide_rows, s.pcrg_keep);
   for (std::size_t si = 0; si < s.sheets.size(); ++si) append_filtered(out.cond_video, s.sheet_rows[si], s.sheets[si].keep);
   if (emit_guide_tail) append_filtered(out.cond_video, s.guide_rows, guide_tail);
   return out;
 }
 
-std::vector<std::vector<float>> build_sheet_rows(std::span<const Sheet> sheets, float visual_aug, std::uint64_t seed) {
+template <class Item>
+std::vector<std::vector<float>> build_cond_rows(std::span<const Item> items, float visual_aug, std::uint64_t seed) {
   std::vector<std::vector<float>> out;
-  out.reserve(sheets.size());
-  for (const Sheet& s : sheets) {
-    std::vector<float> rows = patchify(s.latent, 1, s.h, s.w);
+  out.reserve(items.size());
+  for (const Item& item : items) {
+    int t = 1;
+    if constexpr (requires { item.t; }) t = item.t;
+    std::vector<float> rows = patchify(item.latent, t, item.h, item.w);
     augment(rows, visual_aug, seed, cond_video_stream);
     out.push_back(std::move(rows));
+  }
+  return out;
+}
+
+h3_inputs inputs_with_keyframe_canvas(const h3_inputs& inputs, const Encoded& e) {
+  h3_inputs out = inputs;
+  if (out.width == 0 && out.height == 0 && !e.keyframes.empty()) {
+    out.width = e.keyframes.front().w * latent_pixels;
+    out.height = e.keyframes.front().h * latent_pixels;
   }
   return out;
 }
@@ -371,7 +410,8 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
 }
 
 model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSettings& settings) {
-  const Geometry g = geometry(inputs, settings);
+  const h3_inputs eff_inputs = inputs_with_keyframe_canvas(inputs, e);
+  const Geometry g = geometry(eff_inputs, settings);
   check_pieces(e, g, settings.audio_mode);
   check_knots(settings.knots, "pack");
 
@@ -389,10 +429,16 @@ model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSetting
     guide_rows = patchify(e.guide.latent, e.guide.t, e.guide.h, e.guide.w);
     augment(guide_rows, settings.visual_aug, seed, cond_video_stream);
   }
-  const std::vector<std::vector<float>> sheet_rows = build_sheet_rows(sheets, settings.visual_aug, seed);
+  const std::vector<std::vector<float>> sheet_rows = build_cond_rows<Sheet>(sheets, settings.visual_aug, seed);
+  const std::vector<std::vector<float>> kf_rows = build_cond_rows<Keyframe>(e.keyframes, settings.visual_aug, seed);
+  std::vector<PackedKeyframe> packed_kfs;
+  packed_kfs.reserve(e.keyframes.size());
+  for (std::size_t i = 0; i < e.keyframes.size(); ++i)
+    packed_kfs.push_back({e.keyframes[i].frame_index, e.keyframes[i].t, kf_rows[i]});
 
   PackedSequence packed = pack_sequence({
       .prompt_tags = e.prompt.tags,
+      .keyframes = packed_kfs,
       .sheets = sheets,
       .sheet_rows = sheet_rows,
       .target = target,
@@ -494,6 +540,7 @@ struct WindowPackShared {
   const Geometry& g;
   std::span<const Sheet> sheets;
   const std::vector<std::vector<float>>& sheet_rows;
+  const std::vector<std::vector<float>>& keyframe_rows;
   const Frame& target;
   const Frame& guide;
   const PcrgGuideMasks& pcrg;
@@ -537,9 +584,18 @@ PackedWindow pack_single_window(const WindowPackShared& sh, const Window& win, c
   if (is_windowed && sh.has_guide && !win_keep.empty() && !sh.pcrg.active && count_kept(win_keep) == 0)
     fail("pack_windows: non-uniform sparse guide dropping is not supported with windowed MultiDiffusion; pass --ref-tokens full or increase --window-frames");
 
+  const int win_px_begin = pixel_frame_start(win.video_begin);
+  const int win_px_end = pixel_frame_start(win.video_begin + win.video_len);
+  std::vector<PackedKeyframe> win_keyframes;
+  for (std::size_t ki = 0; ki < sh.e.keyframes.size(); ++ki) {
+    const Keyframe& kf = sh.e.keyframes[ki];
+    if (kf.frame_index >= win_px_begin && kf.frame_index < win_px_end)
+      win_keyframes.push_back({kf.frame_index - win_px_begin, kf.t, sh.keyframe_rows[ki]});
+  }
+
   PackedSequence packed = pack_sequence({
-      .prompt_tags = win_prompt.tags, .sheets = sh.sheets, .sheet_rows = sh.sheet_rows, .target = sh.target,
-      .video_t = win.video_len, .audio_t = win.audio_len, .has_ref_audio = sh.has_ref_audio,
+      .prompt_tags = win_prompt.tags, .keyframes = win_keyframes, .sheets = sh.sheets, .sheet_rows = sh.sheet_rows,
+      .target = sh.target, .video_t = win.video_len, .audio_t = win.audio_len, .has_ref_audio = sh.has_ref_audio,
       .ref_audio_t = win.ref_audio_len, .has_guide = sh.has_guide, .guide = sh.guide, .guide_t = g_len,
       .guide_rows = win_guide_rows, .guide_keep = win_keep, .pcrg_active = sh.pcrg.active,
       .pcrg_keep = win_pcrg_keep, .pcrg_cache = win_pcrg_cache,
@@ -644,7 +700,8 @@ std::vector<std::string> split_prompt_for_windows(std::string_view prompt, const
 WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const PackSettings& settings,
                                const WindowPlan& plan, bool is_window_rope_global,
                                std::span<const Prompt> window_prompts) {
-  const Geometry g = geometry(inputs, settings);
+  const h3_inputs eff_inputs = inputs_with_keyframe_canvas(inputs, e);
+  const Geometry g = geometry(eff_inputs, settings);
   check_pieces(e, g, settings.audio_mode);
   check_knots(settings.knots, "pack_windows");
   if (plan.windows.empty()) fail("pack_windows: empty window plan");
@@ -667,22 +724,24 @@ WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const 
     full_guide_rows = patchify(e.guide.latent, e.guide.t, e.guide.h, e.guide.w);
     augment(full_guide_rows, settings.visual_aug, seed, cond_video_stream);
   }
-  const std::vector<std::vector<float>> sheet_rows_list = build_sheet_rows(sheets, settings.visual_aug, seed);
+  const std::vector<std::vector<float>> sheet_rows_list = build_cond_rows<Sheet>(sheets, settings.visual_aug, seed);
+  const std::vector<std::vector<float>> kf_rows_list = build_cond_rows<Keyframe>(e.keyframes, settings.visual_aug, seed);
   std::vector<float> full_ref_audio_rows;
   if (has_ref_audio) {
     full_ref_audio_rows = audio_rows(e.sound.reference, e.sound.reference_t);
     augment(full_ref_audio_rows, settings.audio_aug, seed, cond_audio_stream);
   }
 
-  const WindowPackShared shared{e, g, sheets, sheet_rows_list, target, guide, pcrg,
+  const WindowPackShared shared{e, g, sheets, sheet_rows_list, kf_rows_list, target, guide, pcrg,
                                 full_guide_rows, full_ref_audio_rows, has_guide, has_ref_audio};
+  const bool has_sparse_guide = has_guide && (!e.guide.keep.empty() || !e.guide.cache.empty());
   WindowPackContext ctx;
   ctx.windows.reserve(plan.windows.size());
   for (std::size_t wi = 0; wi < plan.windows.size(); ++wi) {
     const Prompt& win_prompt = window_prompts.empty() ? e.prompt : window_prompts[wi];
     PackedWindow pw = pack_single_window(shared, plan.windows[wi], win_prompt,
                                          plan.is_windowed(), is_window_rope_global, !window_prompts.empty());
-    if (plan.is_windowed() && !ctx.windows.empty() &&
+    if (plan.is_windowed() && has_sparse_guide && !ctx.windows.empty() &&
         (pw.cond_video.size() != ctx.windows.front().cond_video.size() ||
          (window_prompts.empty() && pw.layout.rows != ctx.windows.front().layout.rows)))
       fail("pack_windows: non-uniform sparse guide dropping is not supported with windowed MultiDiffusion; pass --ref-tokens full or increase --window-frames");

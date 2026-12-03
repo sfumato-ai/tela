@@ -67,6 +67,44 @@ engine::Encoded pieces_for(const engine::Geometry& g, int text_rows) {
 
 int main() {
   return check::run("engine_geometry", [] {
+    {
+      const std::uint8_t dummy[12]{};
+      engine::PackSettings s;
+      s.megapixels = 0.92;
+      h3_inputs kf_in{};
+      kf_in.frames = 74;
+      engine::KeyframeInputs kf_first{.first = {dummy, 736, 1312, 0.0}};
+      const engine::Geometry g_f = engine::geometry(kf_in, s, &kf_first);
+      check::require(g_f.width == 736 && g_f.height == 1312 && g_f.frames == 90 && g_f.video_t == 27 &&
+                         g_f.audio_t == 150 && g_f.has_first_frame && !g_f.has_last_frame,
+                     "first_frame infers canvas and snaps 74 -> 90 frames");
+
+      engine::KeyframeInputs kf_last{.last = {dummy, 1920, 1080, 0.0}};
+      kf_in.frames = 0;
+      const engine::Geometry g_l = engine::geometry(kf_in, s, &kf_last);
+      check::require(g_l.width == 1312 && g_l.height == 736 && g_l.frames == 73 &&
+                         !g_l.has_first_frame && g_l.has_last_frame,
+                     "last_frame-only infers 16:9 canvas at 0.92mp and 73 frames");
+
+      h3_inputs kf_explicit = kf_in;
+      kf_explicit.width = 768, kf_explicit.height = 1024;
+      engine::KeyframeInputs kf_both{.first = {dummy, 1280, 1721, 0.0}, .last = {dummy, 1440, 1653, 0.0}};
+      const engine::Geometry g_b = engine::geometry(kf_explicit, s, &kf_both);
+      check::require(g_b.width == 768 && g_b.height == 1024 && g_b.has_first_frame && g_b.has_last_frame,
+                     "explicit WxH overrides keyframe canvas inference");
+
+      h3_inputs img_mode = kf_in;
+      img_mode.frames = 1;
+      check::require(check::error_of([&] { (void)engine::geometry(img_mode, s, &kf_first); }).find("--frames >= 5") != std::string::npos,
+                     "keyframes reject --frames 1");
+
+      h3_inputs mixed = kf_in;
+      mixed.sheet = dummy, mixed.sheet_width = 512, mixed.sheet_height = 512;
+      check::require(check::error_of([&] { (void)engine::geometry(mixed, s, &kf_first); }).find("cannot be combined") != std::string::npos,
+                     "keyframes reject mixing with ref sheet");
+      std::printf("fl2va geometry: canvas inference, alignment, and mixing guards ok\n");
+    }
+
     const fs::path rows_file = fs::path(__FILE__).parent_path() / "../../../results/S1-01/rows.json";
     if (!fs::exists(rows_file)) throw check::Skip{"missing " + rows_file.string()};
     std::ifstream in(rows_file);

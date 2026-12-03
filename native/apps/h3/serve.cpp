@@ -198,7 +198,11 @@ nlohmann::json execute_render(ServerState& st, const RenderJob& job) {
     if (!job.audio.empty()) eff_options.push_back("audio=" + job.audio);
     eff_options.insert(eff_options.end(), job.options.begin(), job.options.end());
     std::vector<std::string_view> views(eff_options.begin(), eff_options.end());
-    (void)engine::parse(views);
+    const engine::Options parsed = engine::parse(views);
+    if ((!parsed.first_frame.empty() || !parsed.last_frame.empty()) && (!refs.sheets.empty() || !refs.guide.empty()))
+      throw std::runtime_error("first_frame/last_frame cannot be combined with ref images or guide video");
+    if ((!parsed.first_frame.empty() || !parsed.last_frame.empty()) && frames == 1)
+      throw std::runtime_error("first_frame/last_frame require video generation (frames >= 5)");
   } catch (const std::exception& e) {
     throw BadRequestError(e.what());
   }

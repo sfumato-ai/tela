@@ -31,9 +31,52 @@ bool same(const char* what, const std::vector<std::uint8_t>& ours, const std::ve
   return differ == 0;
 }
 
+bool check_fit_cover() {
+  constexpr int w_in = 160, h_in = 80, w_out = 64, h_out = 64;
+  std::vector<std::uint8_t> wide(std::size_t(h_in) * w_in * 3, 0);
+  for (int y = 0; y < h_in; ++y)
+    for (int x = 40; x < 120; ++x) {
+      wide[(std::size_t(y) * w_in + x) * 3 + 0] = 200;
+      wide[(std::size_t(y) * w_in + x) * 3 + 1] = 100;
+      wide[(std::size_t(y) * w_in + x) * 3 + 2] = 50;
+    }
+  const auto wide_out = h3::vae::fit_cover(wide.data(), w_in, h_in, w_out, h_out);
+  for (std::size_t i = 0; i < std::size_t(h_out) * w_out; ++i) {
+    if (wide_out[i * 3 + 0] != 200 || wide_out[i * 3 + 1] != 100 || wide_out[i * 3 + 2] != 50) {
+      std::printf("fit_cover wide crop leaked border pixel at %zu\n", i);
+      return false;
+    }
+  }
+
+  constexpr int tw = 80, th = 160;
+  std::vector<std::uint8_t> tall(std::size_t(th) * tw * 3, 0);
+  for (int y = 40; y < 120; ++y)
+    for (int x = 0; x < tw; ++x) {
+      tall[(std::size_t(y) * tw + x) * 3 + 0] = 30;
+      tall[(std::size_t(y) * tw + x) * 3 + 1] = 180;
+      tall[(std::size_t(y) * tw + x) * 3 + 2] = 90;
+    }
+  const auto tall_out = h3::vae::fit_cover(tall.data(), tw, th, w_out, h_out);
+  for (std::size_t i = 0; i < std::size_t(h_out) * w_out; ++i) {
+    if (tall_out[i * 3 + 0] != 30 || tall_out[i * 3 + 1] != 180 || tall_out[i * 3 + 2] != 90) {
+      std::printf("fit_cover tall crop leaked border pixel at %zu\n", i);
+      return false;
+    }
+  }
+  const auto eq_cover = h3::vae::fit_cover(tall_out.data(), w_out, h_out, w_out, h_out);
+  const auto eq_sheet = h3::vae::fit_sheet(tall_out.data(), w_out, h_out, w_out, h_out);
+  if (eq_cover != eq_sheet) {
+    std::printf("fit_cover equal aspect differed from fit_sheet\n");
+    return false;
+  }
+  std::printf("fit_cover: wide, tall, and equal-aspect center crops ok\n");
+  return true;
+}
+
 }  // namespace
 
 int main() {
+  if (!check_fit_cover()) return 1;
   if (!std::filesystem::exists(data() / "guide_fit.u8")) {
     std::printf("missing %s\n", data().string().c_str());
     return 77;

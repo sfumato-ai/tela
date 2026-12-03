@@ -385,7 +385,7 @@ GazeSet Codecs::gaze(const h3_inputs& in, const Geometry& g, const CodecOpsdSett
 
 Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream,
                              bool use_prefix_cache, const GazeSet* gazes, bool capture_saliency,
-                             std::string_view picture_label) {
+                             std::string_view picture_label, const KeyframeInputs* keyframes) {
 
   const bool overlapped = g_encode_overlap_count.load(std::memory_order_acquire) > 0;
   if (!overlapped) arena.release();
@@ -393,11 +393,21 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
 
   const std::vector<h3_picture> pics = checked_sheets(in, g, "encode_prompt");
   std::vector<Impl::PrefixSheet> fitted;
-  fitted.reserve(pics.size());
+  fitted.reserve(pics.size() + (g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0));
   for (std::size_t i = 0; i < pics.size(); ++i) {
     const int qw = g.sheets[i].vision_width > 0 ? g.sheets[i].vision_width : g.sheets[i].width;
     const int qh = g.sheets[i].vision_height > 0 ? g.sheets[i].vision_height : g.sheets[i].height;
     fitted.push_back({qw, qh, vae::fit_sheet(pics[i].rgb, pics[i].width, pics[i].height, qw, qh)});
+  }
+  if (g.has_first_frame) {
+    if (!keyframes || !keyframes->first.rgb) throw std::runtime_error("encode_prompt: first_frame pixels missing");
+    fitted.push_back({g.width, g.height,
+                      vae::fit_sheet(keyframes->first.rgb, keyframes->first.width, keyframes->first.height, g.width, g.height)});
+  }
+  if (g.has_last_frame) {
+    if (!keyframes || !keyframes->last.rgb) throw std::runtime_error("encode_prompt: last_frame pixels missing");
+    fitted.push_back({g.width, g.height,
+                      vae::fit_cover(keyframes->last.rgb, keyframes->last.width, keyframes->last.height, g.width, g.height)});
   }
 
   std::vector<std::uint8_t> guide_rgb;
@@ -430,8 +440,12 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
   std::vector<std::vector<std::uint8_t>> cur_vkeep;
   if (gazes) {
     cur_vkeep.reserve(fitted.size());
-    for (std::size_t i = 0; i < fitted.size(); ++i)
-      cur_vkeep.push_back(sheet_vlm_keep(gazes->sheets[i], fitted[i].height / 32, fitted[i].width / 32));
+    for (std::size_t i = 0; i < fitted.size(); ++i) {
+      if (i < gazes->sheets.size())
+        cur_vkeep.push_back(sheet_vlm_keep(gazes->sheets[i], fitted[i].height / 32, fitted[i].width / 32));
+      else
+        cur_vkeep.emplace_back();
+    }
     if (sampled_count > 0) {
       clip.vision_keep = guide_vlm_keep(gazes->guide, g.guide_frames, g.guide_height / 32, g.guide_width / 32,
                                         (sampled_count + 1) / 2, 24.0, 2.0);
@@ -495,6 +509,34 @@ Sheet Codecs::encode_sheet(const h3_inputs& in, const Geometry& g, Arena& arena,
   return encode_sheets(in, g, arena, stream).at(0);
 }
 
+std::vector<Keyframe> Codecs::encode_keyframes(const KeyframeInputs& keyframes, const Geometry& g, Arena& arena,
+                                               cudaStream_t stream) {
+  if (!g.has_first_frame && !g.has_last_frame) return {};
+  impl_->release_text_scratch();
+  vae::Encoder& enc = impl_->ensure_video_enc();
+  ensure_arena(arena, enc.scratch_bytes(1, g.height, g.width));
+  std::vector<Keyframe> out;
+  out.reserve((g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0));
+  std::vector<std::uint8_t> first_rgb;
+  if (g.has_first_frame) {
+    if (!keyframes.first.rgb) throw std::runtime_error("encode_keyframes: first_frame pixels missing");
+    first_rgb = vae::fit_sheet(keyframes.first.rgb, keyframes.first.width, keyframes.first.height, g.width, g.height);
+    std::vector<float> latent = enc.encode_sheet(first_rgb.data(), g.height, g.width, arena.at(0), arena.capacity(), stream);
+    out.push_back(Keyframe{0, std::move(latent), 1, g.height / 16, g.width / 16});
+  }
+  if (g.has_last_frame) {
+    if (!keyframes.last.rgb) throw std::runtime_error("encode_keyframes: last_frame pixels missing");
+    std::vector<std::uint8_t> last_rgb =
+        vae::fit_cover(keyframes.last.rgb, keyframes.last.width, keyframes.last.height, g.width, g.height);
+    std::vector<float> latent =
+        (!first_rgb.empty() && last_rgb == first_rgb)
+            ? out.front().latent
+            : enc.encode_sheet(last_rgb.data(), g.height, g.width, arena.at(0), arena.capacity(), stream);
+    out.push_back(Keyframe{g.frames - 1, std::move(latent), 1, g.height / 16, g.width / 16});
+  }
+  return out;
+}
+
 Guide Codecs::encode_guide(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream) {
   if (g.guide_frames <= 0 || !in.guide) {
     impl_->prep_guide_rgb.reset();
@@ -531,13 +573,17 @@ Sound Codecs::encode_sound(const h3_inputs& in, const Geometry& g, Arena& arena,
 }
 
 std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bool need_sheet, bool need_guide,
-                                         bool need_sound) const {
+                                         bool need_sound, bool need_keyframes) const {
   std::size_t vae_need = 0;
   if (need_guide && g.guide_frames > 0) {
     vae_need = impl_->ensure_video_enc().scratch_bytes(g.guide_frames, g.guide_height, g.guide_width);
-  } else if (need_sheet && !g.sheets.empty()) {
+  }
+  if (need_sheet && !g.sheets.empty()) {
     vae::Encoder& enc = impl_->ensure_video_enc();
     for (const SheetGeometry& s : g.sheets) vae_need = std::max(vae_need, enc.scratch_bytes(1, s.height, s.width));
+  }
+  if (need_keyframes && (g.has_first_frame || g.has_last_frame)) {
+    vae_need = std::max(vae_need, impl_->ensure_video_enc().scratch_bytes(1, g.height, g.width));
   }
   if (need_sound && g.audio_t > 0) vae_need = std::max(vae_need, std::size_t(750) << 20);
 
@@ -549,6 +595,8 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
       const int qh = s.vision_height > 0 ? s.vision_height : s.height;
       sheet_vtokens += (qh / 32) * (qw / 32);
     }
+    const int kf_count = (g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0);
+    sheet_vtokens += kf_count * (g.height / 32) * (g.width / 32);
     const int sampled = g.guide_frames > 0 ? (g.guide_frames + 11) / 12 : 0;
     const int guide_vtokens = ((sampled + 1) / 2) * (g.guide_height / 32) * (g.guide_width / 32);
     const int vision_rows = sheet_vtokens + guide_vtokens;
@@ -564,7 +612,8 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
 }
 
 std::size_t Codecs::guide_scratch_bytes(const Geometry& g) const {
-  return encode_scratch_bytes(g, true, !g.sheets.empty(), g.guide_frames > 0, false);
+  return encode_scratch_bytes(g, true, !g.sheets.empty(), g.guide_frames > 0, false,
+                              g.has_first_frame || g.has_last_frame);
 }
 
 std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, AudioMode audio_mode) const {

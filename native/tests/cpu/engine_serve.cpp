@@ -185,6 +185,17 @@ int main() {
       expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","options":["reset=on"]})"); }, "reset", "options reset rejected");
       expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","options":["device=1"]})"); }, "device", "options device rejected");
       expect_err([] { (void)cli::resolve_prompt_text("@/dev/zero"); }, "regular file", "resolve_prompt_text rejects /dev/zero");
+      {
+        const cli::RenderJob kf = cli::parse_render_json(
+            R"({"prompt":"transition","out":"/o.mp4","first_frame":"/a.png","last_frame":"/b.png","frames":73})");
+        check::require(kf.frames == 73 && kf.options.size() == 2 &&
+                           kf.options[0] == "first_frame=/a.png" && kf.options[1] == "last_frame=/b.png",
+                       "serve JSON forwards first_frame and last_frame");
+        expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","first_frame":123})"); },
+                   "first_frame", "non-string first_frame rejected");
+        expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","last_frame":["b.png"]})"); },
+                   "last_frame", "non-string last_frame rejected");
+      }
     }
   });
 }

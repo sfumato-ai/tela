@@ -65,7 +65,7 @@ std::vector<h3_picture> input_sheets(const h3_inputs& in) {
   return {h3_picture{in.sheet, in.sheet_width, in.sheet_height, 0.0}};
 }
 
-Geometry geometry(const h3_inputs& in, const PackSettings& settings) {
+Geometry geometry(const h3_inputs& in, const PackSettings& settings, const KeyframeInputs* keyframes) {
   const auto refuse = [](const std::string& what) { throw std::runtime_error("inputs: " + what); };
   const bool has_guide = in.guide != nullptr || in.guide_frames > 0 || in.guide_width > 0 || in.guide_height > 0;
   if (has_guide) {
@@ -74,6 +74,12 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings) {
     if (std::abs(in.guide_fps - fps) > 1e-3)
       refuse("the guide is " + std::to_string(in.guide_fps) + " fps, the engine renders at 24");
   }
+  const bool has_first = keyframes != nullptr && keyframes->has_first();
+  const bool has_last = keyframes != nullptr && keyframes->has_last();
+  if (has_first && std::min(keyframes->first.width, keyframes->first.height) <= 0)
+    refuse("first_frame has no pixels");
+  if (has_last && std::min(keyframes->last.width, keyframes->last.height) <= 0)
+    refuse("last_frame has no pixels");
   const std::vector<h3_picture> pics = input_sheets(in);
   for (std::size_t i = 0; i < pics.size(); ++i) {
     if (std::min(pics[i].width, pics[i].height) <= 0)
@@ -92,12 +98,20 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings) {
   } else {
     g.frames = has_guide ? clip_frames(in.guide_frames) : 73;
   }
+  if ((has_first || has_last) && g.frames < 5)
+    refuse("first_frame and last_frame require video generation (--frames >= 5)");
+  if ((has_first || has_last) && (has_guide || !pics.empty()))
+    refuse("first_frame and last_frame cannot be combined with ref images or guide video");
   if (in.width || in.height) {
     if (in.width % canvas_multiple || in.height % canvas_multiple || std::min(in.width, in.height) <= 0)
       refuse("the output size " + std::to_string(in.width) + "x" + std::to_string(in.height) + " is not a positive multiple of 32");
     g.width = in.width, g.height = in.height;
   } else if (has_guide) {
     std::tie(g.width, g.height) = fit_mp(in.guide_width, in.guide_height, settings.megapixels, canvas_multiple);
+  } else if (has_first) {
+    std::tie(g.width, g.height) = fit_mp(keyframes->first.width, keyframes->first.height, settings.megapixels, canvas_multiple);
+  } else if (has_last) {
+    std::tie(g.width, g.height) = fit_mp(keyframes->last.width, keyframes->last.height, settings.megapixels, canvas_multiple);
   } else if (!pics.empty()) {
     std::tie(g.width, g.height) = fit_mp(pics[0].width, pics[0].height, settings.megapixels, canvas_multiple);
   } else if (g.frames == 1) {
@@ -105,6 +119,8 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings) {
   } else {
     std::tie(g.width, g.height) = fit_mp(16, 9, settings.megapixels, canvas_multiple);
   }
+  g.has_first_frame = has_first;
+  g.has_last_frame = has_last;
   g.video_t = latent_frames(g.frames);
   g.audio_t = (g.frames == 1) ? 0 : int(std::nearbyint(g.frames / fps * audio_hz));
 

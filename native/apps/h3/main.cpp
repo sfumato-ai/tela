@@ -30,7 +30,7 @@ namespace {
 struct Cli {
   std::vector<fs::path> guides;
   std::vector<cli::SheetRef> sheets;
-  fs::path audio, output;
+  fs::path first_frame, last_frame, audio, output;
   std::string prompt, prompt_neg, request, name;
   bool has_prompt = false, has_name = false;
   float cfg = 0.0f;
@@ -46,7 +46,7 @@ struct QuantizeCli {
 
 std::string usage_text() {
   return
-      "usage: tela render [--ref <path>[:<size>] ...] --prompt <text|@file> [--prompt-neg <text|@file>]\n"
+      "usage: tela render [--ref <path>[:<size>] ...] [--first-frame <path>] [--last-frame <path>] --prompt <text|@file> [--prompt-neg <text|@file>]\n"
       "                   [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n>] [--seed <n|-1>]\n"
       "                   [--sampler <lcm|euler|piflow>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"
       "                   [--audio forced|generate|none|<path>] [--lora none|file[:s[:fold|branch|ref]]]\n"
@@ -144,6 +144,14 @@ Cli parse_render(const std::vector<std::string>& args) {
     } else if (key == "size") {
       try { cli::apply_size_spec(cur.need(key, eq), cli.width, cli.height, cli.options); }
       catch (const std::exception& e) { usage(e.what()); }
+    } else if (key == "first-frame") {
+      const std::string val = cur.need(key, eq);
+      cli.first_frame = (val == "off" || val == "none") ? fs::path{} : fs::path(val);
+      cli.options.push_back("first-frame=" + val);
+    } else if (key == "last-frame") {
+      const std::string val = cur.need(key, eq);
+      cli.last_frame = (val == "off" || val == "none") ? fs::path{} : fs::path(val);
+      cli.options.push_back("last-frame=" + val);
     } else if (key == "guide") cli.guides.push_back(cur.need(key, eq));
     else if (key == "guides") list.push_back(cur.need(key, eq));
     else if (key == "sheet") cli.sheets.push_back({cur.need(key, eq), 0});
@@ -361,6 +369,10 @@ void render_clips(const Cli& cli) {
   if (!cli.has_prompt || cli.prompt.empty()) usage("--prompt is missing");
   for (const fs::path& g : cli.guides) if (!fs::exists(g)) throw std::runtime_error("no such guide " + g.string());
   for (const cli::SheetRef& s : cli.sheets) if (!fs::exists(s.path)) throw std::runtime_error("no such reference image " + s.path.string());
+  if (!cli.first_frame.empty() && !fs::exists(cli.first_frame)) throw std::runtime_error("no such first frame " + cli.first_frame.string());
+  if (!cli.last_frame.empty() && !fs::exists(cli.last_frame)) throw std::runtime_error("no such last frame " + cli.last_frame.string());
+  if ((!cli.first_frame.empty() || !cli.last_frame.empty()) && (!cli.sheets.empty() || !cli.guides.empty()))
+    throw std::runtime_error("--first-frame/--last-frame cannot be combined with --ref images or video");
   if (!cli.audio.empty() && !fs::exists(cli.audio)) throw std::runtime_error("no such audio " + cli.audio.string());
   const std::size_t run_count = std::max<std::size_t>(1, cli.guides.size());
   const bool is_batch = cli.guides.size() > 1;
@@ -368,7 +380,10 @@ void render_clips(const Cli& cli) {
   const cli::output_name::Spec out_spec{cli.output, eff_name, {}, is_batch, cli::output_name::overwrite_enabled()};
   const bool is_explicit_image = cli::output_name::has_explicit_image_ext(cli.output, eff_name, is_batch);
   const int eff_frames = (cli.frames == 0 && is_explicit_image) ? 1 : cli.frames;
-  const std::string ref_stem = cli.sheets.empty() ? std::string{} : cli.sheets[0].path.stem().string();
+  const std::string ref_stem = !cli.sheets.empty()
+                                   ? cli.sheets[0].path.stem().string()
+                                   : (!cli.first_frame.empty() ? cli.first_frame.stem().string()
+                                                               : (!cli.last_frame.empty() ? cli.last_frame.stem().string() : std::string{}));
 
   auto make_fields = [&](std::size_t idx, const RenderMeta& meta, int w, int h, int frames) {
     cli::output_name::Fields f;

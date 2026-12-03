@@ -616,6 +616,28 @@ int main() {
         require(cli_override.vram_budget == 0 && !cli_override.is_preload_codecs,
                 "explicit --vram-budget auto and --preload-codecs off beat env vars");
       }
+      {
+        const engine::Options kf = parse({"first-frame=start.png", "last-frame=end.png"});
+        require(kf.first_frame == "start.png" && kf.last_frame == "end.png", "first-frame and last-frame parse");
+        const engine::Options kf_u = parse({"first_frame=a.png", "last_frame=b.png"});
+        require(kf_u.first_frame == "a.png" && kf_u.last_frame == "b.png", "underscore first_frame and last_frame parse");
+        const engine::Options kf_clr = parse({"first_frame=off", "last-frame=none"}, kf);
+        require(kf_clr.first_frame.empty() && kf_clr.last_frame.empty(), "first_frame=off and last-frame=none clear");
+        expect_rejected("first-frame=", "first-frame");
+        expect_rejected("last-frame=", "last-frame");
+        const CliResult hlp_kf = run_h3(h3_bin, {"--help"});
+        require(hlp_kf.output.find("--first-frame <path>") != std::string::npos &&
+                    hlp_kf.output.find("--last-frame <path>") != std::string::npos,
+                "--help lists --first-frame and --last-frame");
+        expect_cli(h3_bin, {"render", "--first-frame", "/no/such/start.png", "--prompt", "hi", "-o", "out.mp4"},
+                   {"no such first frame"});
+        expect_cli(h3_bin, {"render", "--last-frame", "/no/such/end.png", "--prompt", "hi", "-o", "out.mp4"},
+                   {"no such last frame"});
+        expect_cli(h3_bin,
+                   {"render", "--first-frame", sheet_bmp.string(), "--ref", sheet2_bmp.string(), "--prompt", "hi",
+                    "-o", (scratch / "out.mp4").string()},
+                   {"cannot be combined"});
+      }
       cleanup();
     } catch (...) {
       cleanup();

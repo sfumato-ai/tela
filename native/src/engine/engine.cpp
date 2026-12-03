@@ -6,6 +6,7 @@
 #include "core/parse.h"
 #include "core/perf.h"
 #include "engine/banner.h"
+#include "engine/media.h"
 #include "engine/pack.h"
 #include "engine/request.h"
 #include "engine/stages.h"
@@ -295,10 +296,10 @@ Codecs& ensure_codecs(h3_engine& e) {
 
 Cache make_cache(h3_engine& e) {
   Encoders encoders{
-      .prepare = [&e](const h3_inputs& in, const Geometry& g, bool np, bool nsh, bool ng, bool ns) {
+      .prepare = [&e](const h3_inputs& in, const Geometry& g, bool np, bool nsh, bool ng, bool ns, bool nkf) {
         Codecs& codecs = ensure_codecs(e);
         const int pf = (e.active_prompt_frames > 0) ? std::min(g.guide_frames, e.active_prompt_frames) : g.guide_frames;
-        const std::size_t need = codecs.encode_scratch_bytes(g, np, nsh, ng, ns);
+        const std::size_t need = codecs.encode_scratch_bytes(g, np, nsh, ng, ns, nkf);
         const std::size_t floor = np ? ((std::size_t(2200) << 20) + std::size_t(pf / 24) * (std::size_t(40) << 20)) : 0;
         ensure_vram(e, std::max(need, floor), std::size_t(512) << 20);
         codecs.start_prep(in, g, ng, ns);
@@ -307,11 +308,13 @@ Cache make_cache(h3_engine& e) {
         const bool cap = (e.active_prompt_frames == 0) && (e.options.codec_opsd.mode == RefTokensMode::pcrg);
         Geometry pg = g;
         if (e.active_prompt_frames > 0 && pg.guide_frames > e.active_prompt_frames) pg.guide_frames = e.active_prompt_frames;
-        return ensure_codecs(e).encode_prompt(in, pg, e.model.arena, e.stream, e.options.is_cache, e.active_gazes, cap, picture_label_of(e));
+        return ensure_codecs(e).encode_prompt(in, pg, e.model.arena, e.stream, e.options.is_cache, e.active_gazes, cap,
+                                              picture_label_of(e), e.active_keyframes);
       },
       .sheets = [&e](const h3_inputs& in, const Geometry& g) { return ensure_codecs(e).encode_sheets(in, g, e.model.arena, e.stream); },
       .guide = [&e](const h3_inputs& in, const Geometry& g) { return ensure_codecs(e).encode_guide(in, g, e.model.arena, e.stream); },
       .sound = [&e](const h3_inputs& in, const Geometry& g) { return ensure_codecs(e).encode_sound(in, g, e.model.arena, e.stream); },
+      .keyframes = [&e](const KeyframeInputs& kf, const Geometry& g) { return ensure_codecs(e).encode_keyframes(kf, g, e.model.arena, e.stream); },
   };
   return Cache(identity_of(e.options), std::move(encoders));
 }
@@ -523,8 +526,11 @@ struct RenderState {
   WindowPackContext wpacked;
   std::vector<model::ContextWindow> ctx_windows;
   ProgressRelay relay;
+  Picture first_frame_pic;
+  Picture last_frame_pic;
+  KeyframeInputs keyframes;
   std::string name = "render";
-  double prompt_ms = 0, sheet_ms = 0, guide_ms = 0, sound_ms = 0;
+  double prompt_ms = 0, sheet_ms = 0, guide_ms = 0, sound_ms = 0, keyframe_ms = 0;
   std::size_t dit_peak_bytes = 0;
 };
 
@@ -552,11 +558,13 @@ ConditioningResult encode_conditioning(h3_engine& e, RenderState& s, Codecs& cod
   }
 
   e.active_gazes = (cond.gazes && e.options.codec_opsd.is_vlm_drop) ? &*cond.gazes : nullptr;
+  e.active_keyframes = s.keyframes.empty() ? nullptr : &s.keyframes;
   e.active_prompt_frames = s.wplan.is_windowed() ? window_pixel_frames(s.wplan.window_t) : 0;
-  const Cache::Result encoded = e.cache.refresh(s.eff, s.geometry, !e.options.is_cache);
+  const Cache::Result encoded = e.cache.refresh(s.eff, s.geometry, !e.options.is_cache, e.active_keyframes);
   out.encode_ms = since_ms(mark), out.is_cache_hit = encoded.is_hit;
   if (s.relay.fn) { s.relay.base.encode_ms = out.encode_ms; s.relay.emit(H3_STAGE_ENCODE_DONE, out.encode_ms); }
-  s.prompt_ms = encoded.prompt_ms, s.sheet_ms = encoded.sheet_ms, s.guide_ms = encoded.guide_ms, s.sound_ms = encoded.sound_ms;
+  s.prompt_ms = encoded.prompt_ms, s.sheet_ms = encoded.sheet_ms, s.guide_ms = encoded.guide_ms, s.sound_ms = encoded.sound_ms,
+  s.keyframe_ms = encoded.keyframe_ms;
   cond.cached_encoded = &encoded.encoded;
 
   if (s.eff.cfg_scale > 1.0f) {
@@ -565,11 +573,12 @@ ConditioningResult encode_conditioning(h3_engine& e, RenderState& s, Codecs& cod
     neg_in.prompt = s.eff.prompt_neg ? s.eff.prompt_neg : "";
     Geometry neg_geom = s.geometry;
     if (s.wplan.is_windowed()) neg_geom.guide_frames = std::min(neg_geom.guide_frames, window_pixel_frames(s.wplan.window_t));
-    ensure_vram(e, codecs.encode_scratch_bytes(neg_geom, true, false, false, false), std::size_t(512) << 20);
+    ensure_vram(e, codecs.encode_scratch_bytes(neg_geom, true, false, false, false, false), std::size_t(512) << 20);
     cond.cfg_encoded = encoded.encoded;
     cond.cfg_encoded->prompt_neg = codecs.encode_prompt(
         neg_in, neg_geom, e.model.arena, e.stream, e.options.is_cache,
-        (cond.gazes && e.options.codec_opsd.is_vlm_drop) ? &*cond.gazes : nullptr, false, picture_label_of(e));
+        (cond.gazes && e.options.codec_opsd.is_vlm_drop) ? &*cond.gazes : nullptr, false, picture_label_of(e),
+        e.active_keyframes);
     const double neg_ms = since_ms(neg_t0);
     s.prompt_ms += neg_ms, out.encode_ms += neg_ms;
   }
@@ -588,13 +597,14 @@ std::vector<Prompt> encode_window_prompts(h3_engine& e, RenderState& s, Codecs& 
   win_prompts.reserve(split_texts.size());
   Geometry wp_geom = s.geometry;
   wp_geom.guide_frames = std::min(wp_geom.guide_frames, window_pixel_frames(s.wplan.window_t));
-  ensure_vram(e, codecs.encode_scratch_bytes(wp_geom, true, false, false, false), std::size_t(512) << 20);
+  ensure_vram(e, codecs.encode_scratch_bytes(wp_geom, true, false, false, false, false), std::size_t(512) << 20);
   for (const std::string& wp_str : split_texts) {
     h3_inputs wp_in = s.eff;
     wp_in.prompt = wp_str.c_str();
     win_prompts.push_back(codecs.encode_prompt(
         wp_in, wp_geom, e.model.arena, e.stream, e.options.is_cache,
-        (cond.gazes && e.options.codec_opsd.is_vlm_drop) ? &*cond.gazes : nullptr, false, picture_label_of(e)));
+        (cond.gazes && e.options.codec_opsd.is_vlm_drop) ? &*cond.gazes : nullptr, false, picture_label_of(e),
+        e.active_keyframes));
   }
   const double sp_ms = since_ms(sp_t0);
   s.prompt_ms += sp_ms, out.encode_ms += sp_ms;
@@ -669,7 +679,21 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     s.name = fs::path(s.eff.request).parent_path().filename().string();
     return;
   }
-  s.geometry = engine::geometry(s.eff, s.eff_pack);
+  if (!e.options.first_frame.empty()) {
+    check_file(e.options.first_frame, "first_frame");
+    s.first_frame_pic = read_picture(e.options.first_frame);
+    s.keyframes.first = {s.first_frame_pic.rgb.data(), s.first_frame_pic.width, s.first_frame_pic.height, 0.0};
+  }
+  if (!e.options.last_frame.empty()) {
+    check_file(e.options.last_frame, "last_frame");
+    if (!e.options.first_frame.empty() && same_file_path(e.options.first_frame, e.options.last_frame)) {
+      s.keyframes.last = s.keyframes.first;
+    } else {
+      s.last_frame_pic = read_picture(e.options.last_frame);
+      s.keyframes.last = {s.last_frame_pic.rgb.data(), s.last_frame_pic.width, s.last_frame_pic.height, 0.0};
+    }
+  }
+  s.geometry = engine::geometry(s.eff, s.eff_pack, s.keyframes.empty() ? nullptr : &s.keyframes);
   if (s.geometry.frames == 1) {
     s.eff_pack.audio_mode = AudioMode::none;
     s.eff.audio = nullptr, s.eff.audio_samples = 0, s.eff.audio_rate = 0, s.eff.audio_channels = 0;
@@ -689,7 +713,12 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
   if (s.wplan.is_windowed() && !e.options.dwd_adapter.empty())
     throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
 
-  ScopeGuard finish_codecs{[&] { e.active_gazes = nullptr; e.active_prompt_frames = 0; codecs.finish_encode(); }};
+  ScopeGuard finish_codecs{[&] {
+    e.active_gazes = nullptr;
+    e.active_keyframes = nullptr;
+    e.active_prompt_frames = 0;
+    codecs.finish_encode();
+  }};
   const ConditioningResult cond = encode_conditioning(e, s, codecs, out);
   pack_dit_request(e, s, codecs, cond, eff_budget_bytes, out);
 }
@@ -935,9 +964,9 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   const double dit_ms = e.result.refiner_ms + std::accumulate(e.result.step_ms.begin(), e.result.step_ms.end(), 0.0);
   const double total_ms = since_ms(start);
   if (!in.request && !s.relay.fn) {
-    log("stages", std::format("prompt_ms={:.1f} sheet_ms={:.1f} guide_ms={:.1f} sound_ms={:.1f} pack_ms={:.1f} "
+    log("stages", std::format("prompt_ms={:.1f} sheet_ms={:.1f} keyframe_ms={:.1f} guide_ms={:.1f} sound_ms={:.1f} pack_ms={:.1f} "
                               "restore_ms={:.1f} sample_ms={:.1f} decode_ms={:.1f}",
-                              s.prompt_ms, s.sheet_ms, s.guide_ms, s.sound_ms, out.pack_ms, out.restore_ms, out.sample_ms, out.decode_ms));
+                              s.prompt_ms, s.sheet_ms, s.keyframe_ms, s.guide_ms, s.sound_ms, out.pack_ms, out.restore_ms, out.sample_ms, out.decode_ms));
   }
   if (s.relay.fn) { s.relay.base.dit_ms = dit_ms; s.relay.emit(H3_STAGE_DONE, total_ms); }
 

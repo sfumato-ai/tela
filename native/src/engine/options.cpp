@@ -351,6 +351,12 @@ bool apply_sampling_option(Options& options, std::string_view key, std::string_v
   else if (key == "ref-mask") {
     if (value == "off" || value == "none") options.codec_opsd.ref_mask.clear();
     else set_path(options.codec_opsd.ref_mask, key, value);
+  } else if (key == "first-frame") {
+    if (value == "off" || value == "none") options.first_frame.clear();
+    else set_path(options.first_frame, key, value);
+  } else if (key == "last-frame") {
+    if (value == "off" || value == "none") options.last_frame.clear();
+    else set_path(options.last_frame, key, value);
   } else if (key == "ref-vlm-drop") {
     options.codec_opsd.is_vlm_drop = parse_toggle(key, value);
   } else return false;

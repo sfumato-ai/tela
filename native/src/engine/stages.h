@@ -47,6 +47,19 @@ struct Sound {
   std::vector<float> target;
   int reference_t = 0, target_t = 0;
 };
+struct Keyframe {
+  int frame_index = 0;
+  std::vector<float> latent;
+  int t = 1, h = 0, w = 0;
+};
+struct KeyframeInputs {
+  h3_picture first{};
+  h3_picture last{};
+
+  bool has_first() const { return first.rgb != nullptr || first.width > 0 || first.height > 0; }
+  bool has_last() const { return last.rgb != nullptr || last.width > 0 || last.height > 0; }
+  bool empty() const { return !has_first() && !has_last(); }
+};
 struct Encoded {
   Prompt prompt;
   Prompt prompt_neg;
@@ -54,6 +67,7 @@ struct Encoded {
   std::vector<Sheet> sheets;
   Guide guide;
   Sound sound;
+  std::vector<Keyframe> keyframes;
 };
 
 enum class AudioMode : std::uint8_t { forced, generate, none };
@@ -82,13 +96,15 @@ struct Geometry {
   int guide_feed_width = 0, guide_feed_height = 0;
   int sheet_width = 0, sheet_height = 0;
   std::vector<SheetGeometry> sheets;
+  bool has_first_frame = false;
+  bool has_last_frame = false;
   int sound_cut = 0, sound_samples = 0;
   int reference_t = 0, reference_offset = 0;
 };
 
 std::vector<h3_picture> input_sheets(const h3_inputs& inputs);
 
-Geometry geometry(const h3_inputs& inputs, const PackSettings& settings);
+Geometry geometry(const h3_inputs& inputs, const PackSettings& settings, const KeyframeInputs* keyframes = nullptr);
 
 std::pair<int, int> size_short_edge(int width, int height, int low, int high);
 
@@ -133,14 +149,17 @@ class Codecs {
   void finish_encode();
   Prompt encode_prompt(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream,
                        bool use_prefix_cache = true, const GazeSet* gazes = nullptr, bool capture_saliency = false,
-                       std::string_view picture_label = "<Picture %d>: ");
+                       std::string_view picture_label = "<Picture %d>: ",
+                       const KeyframeInputs* keyframes = nullptr);
   std::vector<Sheet> encode_sheets(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   Sheet encode_sheet(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
+  std::vector<Keyframe> encode_keyframes(const KeyframeInputs& keyframes, const Geometry& geometry, Arena& arena,
+                                         cudaStream_t stream);
   Guide encode_guide(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   Sound encode_sound(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
 
   std::size_t encode_scratch_bytes(const Geometry& geometry, bool need_prompt, bool need_sheet, bool need_guide,
-                                   bool need_sound) const;
+                                   bool need_sound, bool need_keyframes = false) const;
   std::size_t guide_scratch_bytes(const Geometry& geometry) const;
   std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced) const;
   Decoded decode(const model::Result& result, const model::Request& request, const h3_inputs& inputs,
