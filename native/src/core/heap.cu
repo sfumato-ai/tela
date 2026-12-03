@@ -168,10 +168,10 @@ void Heap::apply_pin_tail(std::size_t from_bytes, std::size_t end) {
 
 void Heap::ensure_host(std::size_t bytes, std::size_t pin_from_bytes) {
   if (!host_ || bytes > host_->size()) {
-    const std::size_t avail = os::host_mem_available_bytes();
-    if (avail > 0 && bytes > avail)
-      throw std::runtime_error("Heap: need " + std::to_string(bytes) + " host bytes, only " + std::to_string(avail) +
-                               " available");
+    // The shadow spans the whole model because offsets mirror the device VA, but only [pin_from, end) is ever
+    // page-locked: the head belongs to blocks that stay resident and never holds a byte. Charging the whole
+    // span against free RAM rejects hosts that pin the tail perfectly well, so let the allocation decide and
+    // leave the pin to apply_pin_tail(), which degrades to pageable when the pinned span does not fit.
     auto next = Pinned::unpinned(bytes);
     if (host_) {
       if (host_valid_ && used_ > 0) {
