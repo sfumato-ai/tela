@@ -181,9 +181,11 @@ struct HessianSource {
   bool has_audio() const { return !audio_entries.empty(); }
 };
 
-std::filesystem::path resolve_nvfp4_act_scales(const std::filesystem::path& explicit_path,
-                                               const std::filesystem::path& checkpoint, bool is_image_model,
-                                               bool* used_fallback = nullptr);
+bool is_image_checkpoint(const Safetensors& file, const Load& l);
+
+std::filesystem::path resolve_act_scales(const std::filesystem::path& explicit_path,
+                                         const std::filesystem::path& checkpoint, bool is_image_model,
+                                         bool* used_fallback = nullptr);
 
 std::string build_calib_cache_key(const std::filesystem::path& checkpoint, const lora::Stack& stack,
                                   const std::filesystem::path& act_scales_path,

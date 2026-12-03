@@ -222,7 +222,7 @@ tela render \
 | **Ref-Only CodecOPSD LoRA** | `--lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref --ref-tokens codec` | Prunes reference tokens to `18.9 s` DiT on RTX 4090 |
 | **Blackwell NVFP4 (`sm_120`/`sm_121`)** | `--checkpoint minimax-h3-ref2va-nvfp4.safetensors` | 12.53 GB · auto-selects `dit=nvfp4` (`W4A4-FP`, max speed) on Blackwell; add `--quant dit=nvfp4a8` (`W4A8-FP`, 8-bit MXFP8 activations) on the same checkpoint for higher fidelity (`+1.15 dB` PSNR / `−14%` LPIPS on Ref2VA); passing `--quant dit=nvfp4` or `dit=nvfp4a8` on an INT8/BF16 checkpoint auto-calibrates and caches under `$TELA_CACHE/nvfp4/` |
 | **Bake Custom Folded INT4** | `tela quantize --in base_int8.safetensors --lora pika.safetensors:1.0 -o my_int4.safetensors` | ~22 s on RTX 4090; `0 ms` LoRA cost and `1.02 s` load |
-| **Bake Custom Folded NVFP4** | `tela quantize --format nvfp4 --in base_int8.safetensors --lora pika.safetensors:1.0 -o my_nvfp4.safetensors` | Scale-invariant SmoothQuant + AWQ alpha/clip search + diagonal-Hessian weighted `{6, 5, 4}` calibration; stores `.smooth_scale`, `.weight`, `.weight_scale`, and `.weight_scale_2` (`--act-scales <path>` to override bundled scales; `--hadamard 16` opt-in) |
+| **Bake Custom Folded NVFP4** | `tela quantize --format nvfp4 --in base_int8.safetensors --lora pika.safetensors:1.0 -o my_nvfp4.safetensors` | SmoothQuant + AWQ alpha/clip search + coupled `T=2` rank-32 BF16 SVDQuant + weighted `{6, 5, 4, 3.5}` scale search; stores `.weight`, `.weight_scale`, `.weight_scale_2`, `.smooth_scale`, `.lora_up`, and `.lora_down`; add `--hessians <dir>` for Full-Hessian Schur-Replay GPTQ or `--hadamard 16` opt-in |
 
 ---
 
@@ -258,7 +258,7 @@ curl -s -X POST http://127.0.0.1:8765/free
 - `tela render [flags]`: Run a single image or video render.
 - `tela serve [--listen host:port] [flags]`: Persistent HTTP/JSON server keeping weights and Qwen KV prefix cache warm.
 - `tela doctor [--json]`: Inspect GPU, `sm_arch`, 6 to 24 GB residency plan, model paths, cache, and `ffmpeg`.
-- `tela quantize --in <int8.safetensors> [--format int4|nvfp4] [--act-scales <path>] [--hessians <dir>] [--hadamard none|16] [--lora <spec>] -o <out.safetensors>`: Bake a custom folded 11.77 GB INT4 or 12.8 GB Blackwell NVFP4 v2 (`r=32` BF16 SVDQuant) checkpoint natively in C++/CUDA. Without `--hessians`, INT4 runs Tikhonov-damped HSVD + 10-point weighted `clip_w` + Diagonal Hadamard-256 GPTQ, and NVFP4 runs SmoothQuant + AWQ + coupled `T=2` rank-32 HSVD + weighted `{6, 5, 4, 3.5} ± 1 ULP` scale search. With `--hessians <dir>`, both formats run native Full-Hessian GPU FP64 Cholesky + Group-ActOrder GPTQ. Bundled `h3-act-scales.safetensors` (video/audio) and `h3-image-act-scales.safetensors` (H3-Image) are auto-selected by modality.
+- `tela quantize --in <int8.safetensors> [--format int4|nvfp4] [--act-scales <path>] [--hessians <dir>] [--hadamard none|16] [--lora <spec>] -o <out.safetensors>`: Bake a self-contained INT4 or Blackwell NVFP4 v2 checkpoint natively in C++ and CUDA. Without `--hessians`, INT4 runs Tikhonov-damped HSVD, 10-point clip search, and Diagonal Hadamard-256 GPTQ, while NVFP4 runs SmoothQuant, AWQ, coupled `T=2` rank-32 SVDQuant, and weighted `{6, 5, 4, 3.5}` scale search. With `--hessians <dir>`, both formats run native Full-Hessian GPU FP64 Cholesky and Group-ActOrder GPTQ. Bundled `h3-act-scales.safetensors` and `h3-image-act-scales.safetensors` are selected automatically by checkpoint modality.
 
 ---
 
@@ -283,7 +283,7 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--shift <V/A>` | `12/3` | Dual-clock video/audio flow shift; `12/3` for default and `pi-H3`, `6/3` for LightX2V 8-step FL2VA |
 | `--dwd-adapter <path>` | off | Full LakonLab `pi-H3` `.safetensors`; loads all 544 tensors and bypasses the 2.4B Video VAE |
 | `--image-vae <mode\|path>` | `auto` | 2D FP16 `MiniMaxH3ImageVAE` for `--frames 1` stills only; `auto` prefers `ostris_h3_image_vae_fp16` and falls back to `minimax_h3_image_vae_fp16`; `off` forces 3D Video VAE |
-| `--quant <part>=<type>` | `dit=int8` (`w4a8` for INT4 ckpts, `nvfp4` for NVFP4 ckpts), `vae-dec=int8, vae-enc=int8, text=int8` | Repeatable: `dit=bf16\|int8\|w4a8\|nvfp4\|int4`, `dense=f16\|fp8\|int8`, `sparse=fp8\|int8`, `vae-enc=int8\|fp16`, `vae-dec=int8\|int4`, `text=int8\|int4` (`nvfp4` requires `sm_120`/`sm_121`; `int4` W4A4 requires `sm_86`/`sm_89`) |
+| `--quant <part>=<type>` | `dit=int8` (`w4a8` for INT4 ckpts, `nvfp4` for NVFP4 ckpts), `vae-dec=int8, vae-enc=int8, text=int8` | Repeatable: `dit=bf16\|int8\|w4a8\|nvfp4\|nvfp4a8\|int4`, `dense=f16\|fp8\|int8`, `sparse=fp8\|int8`, `vae-enc=int8\|fp16`, `vae-dec=int8\|int4`, `text=int8\|int4` (`nvfp4`/`nvfp4a8` require `sm_120`/`sm_121`; `int4` W4A4 requires `sm_86`/`sm_89`) |
 | `--act-scales <path>` | auto: bundled `h3-act-scales.safetensors` / `h3-image-act-scales.safetensors` | Per-channel activation RMS scales `.safetensors` for `tela quantize` (INT4 and NVFP4) and on-the-fly auto-calibration |
 | `--hessians <dir>` | off | Empirical Hessian directory (`block_00.bin`..`block_49.bin` + `manifest.json`, or `video/` + optional `audio/`) for native Full-Hessian GPTQ in `tela quantize` |
 | `--capture-hessians <dir>` | off | Stream empirical `[K × K]` DiT Hessians (`< 1 GB` extra VRAM, multi-run accumulative) to `<dir>` during `tela render` |
@@ -314,7 +314,7 @@ All `TELA_*` variables take precedence over legacy `H3_*` aliases. Explicit CLI 
 | Variable | Legacy Alias | Default | Description |
 |---|---|---|---|
 | `TELA_MODELS` | `H3_MODELS` | `~/.tela/models`, fallback `~/ComfyUI/models` | Model root containing `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`. Overridden by `--models`. |
-| `TELA_CACHE` | `H3_CACHE` | `~/.cache/h3`, fallback `<tmp>/h3` | Cache root for auto-calibrated DiT weights in `w4a4/` and packed W4A16 text encoder weights in `text-w4a16/`. |
+| `TELA_CACHE` | `H3_CACHE` | `~/.cache/h3`, fallback `<tmp>/h3` | Cache root for auto-calibrated DiT weights in `w4a4/` and `nvfp4/`, and packed W4A16 text encoder weights in `text-w4a16/`. |
 | `TELA_OUTPUT_DIR` | — | `~/tela-output` | Output folder used when `-o` is omitted on `tela render`. |
 | `TELA_OUTPUT_NAME` | — | `%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%` | Default ComfyUI-style filename template when `-o` is omitted or a directory. Overridden by `--name`. |
 | `TELA_OVERWRITE` | — | `0` | Set `1` to overwrite explicit `-o <file>` targets instead of auto-bumping (`file_00001.ext`). |
@@ -341,4 +341,4 @@ All `TELA_*` variables take precedence over legacy `H3_*` aliases. Explicit CLI 
 | `H3_SPARK_FP8` | — | `1` on `sm_89+`, `0` on `sm_86` | Force Spark attention MMA path: `1` for FP8, `0` for INT8. |
 | `H3_SPARK_GROUP` | — | all heads | Head-group chunk size for Spark attention dispatch. |
 | `H3_REBLOCK_GROUP` | — | all heads | Head-group chunk size for Spark spatial reblock tree. |
-| `H3_HSVD_RANK`, `H3_HSVD_BOUNDARY_RANK`, `H3_HSVD_BOUNDARY_BLOCKS`, `H3_HSVD_GAMMA`, `H3_HSVD_ITERS`, `H3_HSVD_CLIP`, `H3_HSVD_GROUP` | — | `32`, `rank`, `4`, `0.0`, `0`, `0.90`, `256` | SVDQuant and H-SVD calibration hyperparameters used by `tela quantize` and auto-calibration. |
+| `H3_HSVD_RANK`, `H3_HSVD_BOUNDARY_RANK`, `H3_HSVD_BOUNDARY_BLOCKS`, `H3_HSVD_GROUP`, `H3_HSVD_GAMMA`, `H3_HSVD_ITERS`, `H3_HSVD_DAMPING`, `H3_HSVD_CLIP`, `H3_HSVD_DIAG_GPTQ`, `H3_HSVD_ALPHA`, `H3_HSVD_HESSIANS` | — | `32`, `rank`, `4`, `256`, `1.0`, `3`, `0.01`, `0.0` (auto), `1`, `0.5`, unset | INT4 HSVDQuant and Full-Hessian calibration hyperparameters used by `tela quantize` and auto-calibration. |

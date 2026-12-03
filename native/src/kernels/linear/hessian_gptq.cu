@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/linear/blas.h"
+#include "kernels/linear/calib_common.cuh"
 #include "kernels/linear/nvfp4_format.h"
 
 #include <algorithm>
@@ -25,93 +26,24 @@ constexpr int k_ozaki_tile = 4096;
 constexpr int k_ozaki_k_chunk = 128;
 constexpr int k_threads = 256;
 constexpr std::size_t k_blas_ws_bytes = 32ull << 20;
-
-void jacobi_sym_f64(std::vector<double>& a, std::vector<double>& v, std::vector<double>& evals, int q) {
-  v.assign(std::size_t(q) * q, 0.0);
-  for (int i = 0; i < q; ++i) v[std::size_t(i) * q + i] = 1.0;
-
-  double diag_scale = 0.0;
-  for (int i = 0; i < q; ++i) diag_scale = std::max(diag_scale, std::fabs(a[std::size_t(i) * q + i]));
-  const double tol = std::max(diag_scale * 1e-13, 1e-30);
-
-  for (int sweep = 0; sweep < 25; ++sweep) {
-    double max_off = 0.0;
-    for (int p = 0; p < q - 1; ++p) {
-      for (int r = p + 1; r < q; ++r) {
-        const double apr = a[std::size_t(p) * q + r];
-        const double aabs = std::fabs(apr);
-        max_off = std::max(max_off, aabs);
-        if (aabs <= tol) continue;
-
-        const double app = a[std::size_t(p) * q + p];
-        const double arr = a[std::size_t(r) * q + r];
-        const double tau = (arr - app) / (2.0 * apr);
-        const double t = (tau >= 0.0 ? 1.0 : -1.0) / (std::fabs(tau) + std::sqrt(1.0 + tau * tau));
-        const double c = 1.0 / std::sqrt(1.0 + t * t);
-        const double s = t * c;
-
-        for (int k = 0; k < q; ++k) {
-          if (k == p || k == r) continue;
-          const double akp = a[std::size_t(k) * q + p];
-          const double akr = a[std::size_t(k) * q + r];
-          const double nkp = c * akp - s * akr;
-          const double nkr = s * akp + c * akr;
-          a[std::size_t(k) * q + p] = a[std::size_t(p) * q + k] = nkp;
-          a[std::size_t(k) * q + r] = a[std::size_t(r) * q + k] = nkr;
-        }
-        a[std::size_t(p) * q + p] = c * c * app - 2.0 * s * c * apr + s * s * arr;
-        a[std::size_t(r) * q + r] = s * s * app + 2.0 * s * c * apr + c * c * arr;
-        a[std::size_t(p) * q + r] = a[std::size_t(r) * q + p] = 0.0;
-
-        for (int k = 0; k < q; ++k) {
-          const double vkp = v[std::size_t(k) * q + p];
-          const double vkr = v[std::size_t(k) * q + r];
-          v[std::size_t(k) * q + p] = c * vkp - s * vkr;
-          v[std::size_t(k) * q + r] = s * vkp + c * vkr;
-        }
-      }
-    }
-    if (max_off <= tol) break;
-  }
-  evals.resize(std::size_t(q));
-  for (int i = 0; i < q; ++i) evals[i] = a[std::size_t(i) * q + i];
-}
-
-__device__ __forceinline__ std::uint32_t pcg32_dev(std::uint64_t key) {
-  std::uint32_t state = static_cast<std::uint32_t>(key ^ (key >> 32)) * 747796405u + 2891336453u;
-  std::uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-  return (word >> 22u) ^ word;
-}
-
-__global__ void fill_gaussian_f32_kernel(float* __restrict__ out, std::size_t count, std::uint64_t seed) {
-  const std::size_t pair = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t i0 = pair * 2;
-  if (i0 >= count) return;
-  const std::uint32_t r0 = pcg32_dev(seed + pair * 2 + 1);
-  const std::uint32_t r1 = pcg32_dev(seed + pair * 2 + 2);
-  const float u1 = fmaxf((float(r0 >> 8) + 0.5f) * 0x1.0p-24f, 1e-7f);
-  const float u2 = (float(r1 >> 8) + 0.5f) * 0x1.0p-24f;
-  const float rad = sqrtf(-2.f * logf(u1));
-  const float ang = 6.283185307179586f * u2;
-  out[i0] = rad * cosf(ang);
-  if (i0 + 1 < count) out[i0 + 1] = rad * sinf(ang);
-}
+constexpr double k_ozaki_inv_pow[k_ozaki_slices] = {
+    1.0,
+    1.0 / 256.0,
+    1.0 / 65536.0,
+    1.0 / 16777216.0,
+    1.0 / 4294967296.0,
+    1.0 / 1099511627776.0,
+};
 
 __global__ void diag_mean_f64_kernel(const double* __restrict__ a, int k, double* __restrict__ out) {
-  __shared__ double sh[k_threads];
   double acc = 0.0;
   for (int i = threadIdx.x; i < k; i += blockDim.x) {
     const double d = a[std::size_t(i) * k + i];
     acc += (d > 0.0) ? d : 0.0;
   }
-  sh[threadIdx.x] = acc;
-  __syncthreads();
-  for (int s = k_threads / 2; s > 0; s >>= 1) {
-    if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
-    __syncthreads();
-  }
+  const double total = calib::block_sum_256_f64(acc);
   if (threadIdx.x == 0) {
-    const double m = sh[0] / double(k);
+    const double m = total / double(k);
     *out = (m > 1e-12) ? m : 1.0;
   }
 }
@@ -137,37 +69,38 @@ __global__ void zero_upper_strict_f64_kernel(double* __restrict__ a, int k) {
   if (c > r) a[idx] = 0.0;
 }
 
-__global__ void reverse_sym_f64_kernel(const double* __restrict__ src, double* __restrict__ dst, int k) {
+template <class T>
+__global__ void reverse_sym_kernel(const T* __restrict__ src, T* __restrict__ dst, int k) {
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t total = std::size_t(k) * k;
-  if (idx >= total) return;
+  if (idx >= std::size_t(k) * k) return;
   const int r = static_cast<int>(idx / std::size_t(k));
   const int c = static_cast<int>(idx % std::size_t(k));
   dst[idx] = src[std::size_t(k - 1 - r) * k + (k - 1 - c)];
 }
 
-__global__ void lower_to_rev_upper_f64_kernel(const double* __restrict__ l_rev, double* __restrict__ u_out, int k) {
+template <class T>
+__global__ void lower_to_rev_upper_kernel(const T* __restrict__ l_rev, T* __restrict__ u_out, int k) {
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t total = std::size_t(k) * k;
-  if (idx >= total) return;
+  if (idx >= std::size_t(k) * k) return;
   const int r = static_cast<int>(idx / std::size_t(k));
   const int c = static_cast<int>(idx % std::size_t(k));
-  u_out[idx] = (c >= r) ? l_rev[std::size_t(k - 1 - r) * k + (k - 1 - c)] : 0.0;
+  u_out[idx] = (c >= r) ? l_rev[std::size_t(k - 1 - r) * k + (k - 1 - c)] : T(0);
 }
 
-__global__ void chol_panel_f64_kernel(double* __restrict__ a, int k, int jb, int bs, int* __restrict__ failed) {
+template <class T>
+__global__ void chol_panel_kernel(T* __restrict__ a, int k, int jb, int bs, int* __restrict__ failed) {
   __shared__ double sh_col[k_chol_block];
   __shared__ double sh_inv;
   const int tid = threadIdx.x;
   for (int j = 0; j < bs; ++j) {
     if (tid == 0) {
-      const double d = a[std::size_t(jb + j) * k + (jb + j)];
+      const double d = static_cast<double>(a[std::size_t(jb + j) * k + (jb + j)]);
       if (!(d > 0.0) || !isfinite(d)) {
         *failed = 1;
         sh_inv = 0.0;
       } else {
         const double s = sqrt(d);
-        a[std::size_t(jb + j) * k + (jb + j)] = s;
+        a[std::size_t(jb + j) * k + (jb + j)] = static_cast<T>(s);
         sh_inv = 1.0 / s;
       }
     }
@@ -177,8 +110,8 @@ __global__ void chol_panel_f64_kernel(double* __restrict__ a, int k, int jb, int
     const int rem = bs - j - 1;
     for (int off = tid; off < rem; off += blockDim.x) {
       const int i = j + 1 + off;
-      const double v = a[std::size_t(jb + i) * k + (jb + j)] * sh_inv;
-      a[std::size_t(jb + i) * k + (jb + j)] = v;
+      const double v = static_cast<double>(a[std::size_t(jb + i) * k + (jb + j)]) * sh_inv;
+      a[std::size_t(jb + i) * k + (jb + j)] = static_cast<T>(v);
       sh_col[i] = v;
     }
     __syncthreads();
@@ -191,32 +124,34 @@ __global__ void chol_panel_f64_kernel(double* __restrict__ a, int k, int jb, int
       const int ci = p - ri * (ri + 1) / 2;
       const int i = j + 1 + ri;
       const int c = j + 1 + ci;
-      a[std::size_t(jb + i) * k + (jb + c)] -= sh_col[i] * sh_col[c];
+      const double cur = static_cast<double>(a[std::size_t(jb + i) * k + (jb + c)]);
+      a[std::size_t(jb + i) * k + (jb + c)] = static_cast<T>(cur - sh_col[i] * sh_col[c]);
     }
     __syncthreads();
   }
 }
 
-__global__ void copy_panel_transpose_f64_kernel(const double* __restrict__ a, double* __restrict__ p_t, int k, int je,
-                                                int jb, int m, int bs) {
+template <class T>
+__global__ void copy_panel_transpose_kernel(const T* __restrict__ a, T* __restrict__ p_t, int k, int je, int jb, int m,
+                                            int bs) {
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t total = std::size_t(m) * bs;
-  if (idx >= total) return;
+  if (idx >= std::size_t(m) * bs) return;
   const int r = static_cast<int>(idx / std::size_t(bs));
   const int c = static_cast<int>(idx % std::size_t(bs));
   p_t[std::size_t(c) * m + r] = a[std::size_t(je + r) * k + (jb + c)];
 }
 
-__global__ void trsm_panel_f64_kernel(const double* __restrict__ a, double* __restrict__ p_t, int k, int jb, int m,
-                                      int bs, const int* __restrict__ failed) {
-  __shared__ double sh_lrow[k_chol_block];
+template <class T>
+__global__ void trsm_panel_kernel(const T* __restrict__ a, T* __restrict__ p_t, int k, int jb, int m, int bs,
+                                  const int* __restrict__ failed) {
+  __shared__ T sh_lrow[k_chol_block];
   if (*failed) return;
   const int r = blockIdx.x * blockDim.x + threadIdx.x;
   for (int j = 0; j < bs; ++j) {
     if (threadIdx.x <= j) sh_lrow[threadIdx.x] = a[std::size_t(jb + j) * k + (jb + threadIdx.x)];
     __syncthreads();
     if (r < m) {
-      double sum = p_t[std::size_t(j) * m + r];
+      T sum = p_t[std::size_t(j) * m + r];
       for (int p = 0; p < j; ++p) sum -= p_t[std::size_t(p) * m + r] * sh_lrow[p];
       p_t[std::size_t(j) * m + r] = sum / sh_lrow[j];
     }
@@ -381,7 +316,8 @@ __global__ void add_gemm_tile_f64_kernel(double* __restrict__ c, int ldc, const 
       scale_a[r] * scale_b[col] * alpha * (acc[idx] + static_cast<double>(tile[idx]));
 }
 
-__global__ void trtri_diag_blocks_upper_f64_kernel(double* __restrict__ u, int k) {
+template <class T>
+__global__ void trtri_diag_blocks_upper_kernel(T* __restrict__ u, int k) {
   __shared__ double sh_col[k_chol_block];
   __shared__ double sh_inv;
   const int b0 = blockIdx.x * k_chol_block;
@@ -389,25 +325,26 @@ __global__ void trtri_diag_blocks_upper_f64_kernel(double* __restrict__ u, int k
   const int tid = threadIdx.x;
   for (int j = 0; j < bs; ++j) {
     if (tid == 0) {
-      const double inv_d = 1.0 / u[std::size_t(b0 + j) * k + (b0 + j)];
-      u[std::size_t(b0 + j) * k + (b0 + j)] = inv_d;
+      const double inv_d = 1.0 / static_cast<double>(u[std::size_t(b0 + j) * k + (b0 + j)]);
+      u[std::size_t(b0 + j) * k + (b0 + j)] = static_cast<T>(inv_d);
       sh_inv = inv_d;
     }
     __syncthreads();
-    if (tid < j) sh_col[tid] = -u[std::size_t(b0 + tid) * k + (b0 + j)] * sh_inv;
+    if (tid < j) sh_col[tid] = -static_cast<double>(u[std::size_t(b0 + tid) * k + (b0 + j)]) * sh_inv;
     __syncthreads();
     double acc = 0.0;
     if (tid < j) {
-      for (int p = tid; p < j; ++p) acc += u[std::size_t(b0 + tid) * k + (b0 + p)] * sh_col[p];
+      for (int p = tid; p < j; ++p) acc += static_cast<double>(u[std::size_t(b0 + tid) * k + (b0 + p)]) * sh_col[p];
     }
     __syncthreads();
-    if (tid < j) u[std::size_t(b0 + tid) * k + (b0 + j)] = acc;
+    if (tid < j) u[std::size_t(b0 + tid) * k + (b0 + j)] = static_cast<T>(acc);
     __syncthreads();
   }
 }
 
-__global__ void transpose_f64_kernel(const double* __restrict__ src, double* __restrict__ dst, int rows, int cols) {
-  __shared__ double sh[16][17];
+template <class T>
+__global__ void transpose_kernel(const T* __restrict__ src, T* __restrict__ dst, int rows, int cols) {
+  __shared__ T sh[16][17];
   const int c = blockIdx.x * 16 + threadIdx.x;
   const int r = blockIdx.y * 16 + threadIdx.y;
   if (r < rows && c < cols) sh[threadIdx.y][threadIdx.x] = src[std::size_t(r) * cols + c];
@@ -417,110 +354,10 @@ __global__ void transpose_f64_kernel(const double* __restrict__ src, double* __r
   if (tr < cols && tc < rows) dst[std::size_t(tr) * rows + tc] = sh[threadIdx.x][threadIdx.y];
 }
 
-__global__ void cast_f64_to_f32_kernel(const double* __restrict__ src, float* __restrict__ dst, std::size_t count) {
+template <class Src, class Dst>
+__global__ void cast_kernel(const Src* __restrict__ src, Dst* __restrict__ dst, std::size_t count) {
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx < count) dst[idx] = static_cast<float>(src[idx]);
-}
-
-__global__ void cast_f32_to_f64_kernel(const float* __restrict__ src, double* __restrict__ dst, std::size_t count) {
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx < count) dst[idx] = static_cast<double>(src[idx]);
-}
-
-__global__ void transpose_f32_kernel(const float* __restrict__ src, float* __restrict__ dst, int rows, int cols) {
-  __shared__ float sh[16][17];
-  const int c = blockIdx.x * 16 + threadIdx.x;
-  const int r = blockIdx.y * 16 + threadIdx.y;
-  if (r < rows && c < cols) sh[threadIdx.y][threadIdx.x] = src[std::size_t(r) * cols + c];
-  __syncthreads();
-  const int tc = blockIdx.y * 16 + threadIdx.x;
-  const int tr = blockIdx.x * 16 + threadIdx.y;
-  if (tr < cols && tc < rows) dst[std::size_t(tr) * rows + tc] = sh[threadIdx.x][threadIdx.y];
-}
-
-__global__ void reverse_sym_f32_kernel(const float* __restrict__ src, float* __restrict__ dst, int k) {
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= std::size_t(k) * k) return;
-  const int r = static_cast<int>(idx / std::size_t(k));
-  const int c = static_cast<int>(idx % std::size_t(k));
-  dst[idx] = src[std::size_t(k - 1 - r) * k + (k - 1 - c)];
-}
-
-__global__ void lower_to_rev_upper_f32_kernel(const float* __restrict__ l_rev, float* __restrict__ u_out, int k) {
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= std::size_t(k) * k) return;
-  const int r = static_cast<int>(idx / std::size_t(k));
-  const int c = static_cast<int>(idx % std::size_t(k));
-  u_out[idx] = (c >= r) ? l_rev[std::size_t(k - 1 - r) * k + (k - 1 - c)] : 0.0f;
-}
-
-__global__ void chol_panel_f32_kernel(float* __restrict__ a, int k, int jb, int bs, int* __restrict__ failed) {
-  __shared__ double sh_col[k_chol_block];
-  __shared__ double sh_inv;
-  const int tid = threadIdx.x;
-  for (int j = 0; j < bs; ++j) {
-    if (tid == 0) {
-      const double d = static_cast<double>(a[std::size_t(jb + j) * k + (jb + j)]);
-      if (!(d > 0.0) || !isfinite(d)) {
-        *failed = 1;
-        sh_inv = 0.0;
-      } else {
-        const double s = sqrt(d);
-        a[std::size_t(jb + j) * k + (jb + j)] = static_cast<float>(s);
-        sh_inv = 1.0 / s;
-      }
-    }
-    __syncthreads();
-    if (sh_inv == 0.0) return;
-
-    const int rem = bs - j - 1;
-    for (int off = tid; off < rem; off += blockDim.x) {
-      const int i = j + 1 + off;
-      const double v = static_cast<double>(a[std::size_t(jb + i) * k + (jb + j)]) * sh_inv;
-      a[std::size_t(jb + i) * k + (jb + j)] = static_cast<float>(v);
-      sh_col[i] = v;
-    }
-    __syncthreads();
-
-    const int pairs = rem * (rem + 1) / 2;
-    for (int p = tid; p < pairs; p += blockDim.x) {
-      int ri = static_cast<int>((sqrt(double(8 * p + 1)) - 1.0) * 0.5);
-      while ((ri + 1) * (ri + 2) / 2 <= p) ++ri;
-      while (ri * (ri + 1) / 2 > p) --ri;
-      const int ci = p - ri * (ri + 1) / 2;
-      const int i = j + 1 + ri;
-      const int c = j + 1 + ci;
-      const double cur = static_cast<double>(a[std::size_t(jb + i) * k + (jb + c)]);
-      a[std::size_t(jb + i) * k + (jb + c)] = static_cast<float>(cur - sh_col[i] * sh_col[c]);
-    }
-    __syncthreads();
-  }
-}
-
-__global__ void copy_panel_transpose_f32_kernel(const float* __restrict__ a, float* __restrict__ p_t, int k, int je,
-                                                int jb, int m, int bs) {
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= std::size_t(m) * bs) return;
-  const int r = static_cast<int>(idx / std::size_t(bs));
-  const int c = static_cast<int>(idx % std::size_t(bs));
-  p_t[std::size_t(c) * m + r] = a[std::size_t(je + r) * k + (jb + c)];
-}
-
-__global__ void trsm_panel_f32_kernel(const float* __restrict__ a, float* __restrict__ p_t, int k, int jb, int m,
-                                      int bs, const int* __restrict__ failed) {
-  __shared__ float sh_lrow[k_chol_block];
-  if (*failed) return;
-  const int r = blockIdx.x * blockDim.x + threadIdx.x;
-  for (int j = 0; j < bs; ++j) {
-    if (threadIdx.x <= j) sh_lrow[threadIdx.x] = a[std::size_t(jb + j) * k + (jb + threadIdx.x)];
-    __syncthreads();
-    if (r < m) {
-      float sum = p_t[std::size_t(j) * m + r];
-      for (int p = 0; p < j; ++p) sum -= p_t[std::size_t(p) * m + r] * sh_lrow[p];
-      p_t[std::size_t(j) * m + r] = sum / sh_lrow[j];
-    }
-    __syncthreads();
-  }
+  if (idx < count) dst[idx] = static_cast<Dst>(src[idx]);
 }
 
 __global__ void write_panel_f32_kernel(const float* __restrict__ p_t, float* __restrict__ a, int k, int je, int jb,
@@ -532,68 +369,32 @@ __global__ void write_panel_f32_kernel(const float* __restrict__ p_t, float* __r
   a[std::size_t(je + r) * k + (jb + c)] = p_t[std::size_t(c) * m + r];
 }
 
-__global__ void trtri_diag_blocks_upper_f32_kernel(float* __restrict__ u, int k) {
-  __shared__ double sh_col[k_chol_block];
-  __shared__ double sh_inv;
-  const int b0 = blockIdx.x * k_chol_block;
-  const int bs = min(k_chol_block, k - b0);
-  const int tid = threadIdx.x;
-  for (int j = 0; j < bs; ++j) {
-    if (tid == 0) {
-      const double inv_d = 1.0 / static_cast<double>(u[std::size_t(b0 + j) * k + (b0 + j)]);
-      u[std::size_t(b0 + j) * k + (b0 + j)] = static_cast<float>(inv_d);
-      sh_inv = inv_d;
-    }
-    __syncthreads();
-    if (tid < j) sh_col[tid] = -static_cast<double>(u[std::size_t(b0 + tid) * k + (b0 + j)]) * sh_inv;
-    __syncthreads();
-    double acc = 0.0;
-    if (tid < j) {
-      for (int p = tid; p < j; ++p) acc += static_cast<double>(u[std::size_t(b0 + tid) * k + (b0 + p)]) * sh_col[p];
-    }
-    __syncthreads();
-    if (tid < j) u[std::size_t(b0 + tid) * k + (b0 + j)] = static_cast<float>(acc);
-    __syncthreads();
-  }
-}
-
-__global__ void frob_norm_sq_f64_kernel(const double* __restrict__ a, std::size_t count, double* __restrict__ out) {
-  __shared__ double sh[k_threads];
+template <class T>
+__global__ void frob_norm_sq_kernel(const T* __restrict__ a, std::size_t count, double* __restrict__ out) {
   double acc = 0.0;
   for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
        i += std::size_t(gridDim.x) * blockDim.x) {
-    const double v = a[i];
+    const double v = static_cast<double>(a[i]);
     acc += v * v;
   }
-  sh[threadIdx.x] = acc;
-  __syncthreads();
-  for (int s = k_threads / 2; s > 0; s >>= 1) {
-    if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) atomicAdd(out, sh[0]);
+  const double total = calib::block_sum_256_f64(acc);
+  if (threadIdx.x == 0) atomicAdd(out, total);
 }
 
-__global__ void frob_diff_sq_f64_kernel(const double* __restrict__ a, const double* __restrict__ b, std::size_t count,
-                                        double* __restrict__ out) {
-  __shared__ double sh[k_threads];
+template <class T>
+__global__ void frob_diff_sq_kernel(const T* __restrict__ a, const T* __restrict__ b, std::size_t count,
+                                    double* __restrict__ out) {
   double acc = 0.0;
   for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
        i += std::size_t(gridDim.x) * blockDim.x) {
-    const double d = a[i] - b[i];
+    const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
     acc += d * d;
   }
-  sh[threadIdx.x] = acc;
-  __syncthreads();
-  for (int s = k_threads / 2; s > 0; s >>= 1) {
-    if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) atomicAdd(out, sh[0]);
+  const double total = calib::block_sum_256_f64(acc);
+  if (threadIdx.x == 0) atomicAdd(out, total);
 }
 
 __global__ void frob_diff_eye_sq_f64_kernel(const double* __restrict__ a, int k, double* __restrict__ out) {
-  __shared__ double sh[k_threads];
   const std::size_t total = std::size_t(k) * k;
   double acc = 0.0;
   for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
@@ -603,41 +404,8 @@ __global__ void frob_diff_eye_sq_f64_kernel(const double* __restrict__ a, int k,
     const double d = a[i] - (r == c ? 1.0 : 0.0);
     acc += d * d;
   }
-  sh[threadIdx.x] = acc;
-  __syncthreads();
-  for (int s = k_threads / 2; s > 0; s >>= 1) {
-    if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) atomicAdd(out, sh[0]);
-}
-
-__global__ void frob_norm_sq_f32_kernel(const float* __restrict__ a, std::size_t count, double* __restrict__ out) {
-  __shared__ double sh[k_threads];
-  double acc = 0.0;
-  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-       i += std::size_t(gridDim.x) * blockDim.x) {
-    const double v = static_cast<double>(a[i]);
-    acc += v * v;
-  }
-  sh[threadIdx.x] = acc;
-  __syncthreads();
-  for (int s = k_threads / 2; s > 0; s >>= 1) {
-    if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) atomicAdd(out, sh[0]);
-}
-
-__global__ void col_rms_f32_kernel(const float* __restrict__ w, float* __restrict__ w_rms, int n, int k) {
-  const int col = blockIdx.x * blockDim.x + threadIdx.x;
-  if (col >= k) return;
-  double acc = 0.0;
-  for (int r = 0; r < n; ++r) {
-    const double v = static_cast<double>(w[std::size_t(r) * k + col]);
-    acc += v * v;
-  }
-  w_rms[col] = fmaxf(static_cast<float>(sqrt(acc / double(n))), 1e-5f);
+  const double block_total = calib::block_sum_256_f64(acc);
+  if (threadIdx.x == 0) atomicAdd(out, block_total);
 }
 
 __global__ void build_smooth_alpha_kernel(const __nv_bfloat16* __restrict__ x_rms, const float* __restrict__ w_rms,
@@ -657,21 +425,15 @@ __global__ void build_smooth_alpha_kernel(const __nv_bfloat16* __restrict__ x_rm
 
 __global__ void diag_mean_smooth_f64_kernel(const double* __restrict__ h, const __nv_bfloat16* __restrict__ smooth_bf16,
                                             int k, double* __restrict__ out) {
-  __shared__ double sh[k_threads];
   double acc = 0.0;
   for (int i = threadIdx.x; i < k; i += blockDim.x) {
     const double s = static_cast<double>(__bfloat162float(smooth_bf16[i]));
     const double d = h[std::size_t(i) * k + i] / (s * s);
     acc += (d > 0.0) ? d : 0.0;
   }
-  sh[threadIdx.x] = acc;
-  __syncthreads();
-  for (int s = k_threads / 2; s > 0; s >>= 1) {
-    if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
-    __syncthreads();
-  }
+  const double total = calib::block_sum_256_f64(acc);
   if (threadIdx.x == 0) {
-    const double m = sh[0] / double(k);
+    const double m = total / double(k);
     *out = (m > 1e-12) ? m : 1.0;
   }
 }
@@ -811,39 +573,6 @@ __global__ void scale_cols_deflate_kernel(const float* __restrict__ src, const f
   const int c = static_cast<int>(idx % std::size_t(cols));
   const float w = sqrtf(1.0f + beta / fmaxf(h_diag[c], 1e-6f));
   dst[idx] = invert ? (src[idx] / w) : (src[idx] * w);
-}
-
-__global__ void factor_norms_f32_kernel(const float* __restrict__ up, const float* __restrict__ dn,
-                                        float* __restrict__ alpha_out, int n, int k, int rank) {
-  const int r = blockIdx.x;
-  if (r >= rank) return;
-  double su = 0.0, sd = 0.0;
-  for (int i = threadIdx.x; i < n; i += blockDim.x) {
-    const double v = static_cast<double>(up[std::size_t(i) * rank + r]);
-    su += v * v;
-  }
-  for (int c = threadIdx.x; c < k; c += blockDim.x) {
-    const double v = static_cast<double>(dn[std::size_t(r) * k + c]);
-    sd += v * v;
-  }
-  __shared__ double sh_u[k_threads], sh_d[k_threads];
-  sh_u[threadIdx.x] = su;
-  sh_d[threadIdx.x] = sd;
-  __syncthreads();
-  for (int s = k_threads / 2; s > 0; s >>= 1) {
-    if (threadIdx.x < s) {
-      sh_u[threadIdx.x] += sh_u[threadIdx.x + s];
-      sh_d[threadIdx.x] += sh_d[threadIdx.x + s];
-    }
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) {
-    const double nu = sqrt(sh_u[0]);
-    const double nd = sqrt(sh_d[0]);
-    float a = 1.0f;
-    if (nu > 1e-12 && nd > 1e-12) a = fminf(fmaxf(static_cast<float>(sqrt(nd / nu)), 1e-3f), 1e3f);
-    alpha_out[r] = a;
-  }
 }
 
 __global__ void balance_bf16_up_kernel(float* __restrict__ up_f32, const float* __restrict__ alpha,
@@ -1264,24 +993,6 @@ __global__ void quant_dequant_act_mxfp8_kernel(float* __restrict__ x, int rows, 
   }
 }
 
-__global__ void diff_sq_f32_kernel(const float* __restrict__ a, const float* __restrict__ b, std::size_t count,
-                                   double* __restrict__ out) {
-  __shared__ double sh[k_threads];
-  double acc = 0.0;
-  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-       i += std::size_t(gridDim.x) * blockDim.x) {
-    const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
-    acc += d * d;
-  }
-  sh[threadIdx.x] = acc;
-  __syncthreads();
-  for (int s = k_threads / 2; s > 0; s >>= 1) {
-    if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) atomicAdd(out, sh[0]);
-}
-
 void f16_gemm_f32_rm(bool trans_a, bool trans_b, int m, int n, int k, float alpha, const __half* a, int lda,
                      const __half* b, int ldb, float beta, float* c, int ldc, void* ws, std::size_t ws_bytes,
                      cudaStream_t stream) {
@@ -1380,21 +1091,11 @@ Engine::Engine(int max_n, int max_k, int max_rank)
   layout(bump);
 }
 
-void Engine::ozaki_syrk_sub_lower_f64(const double* a21_t, int m, int bs, double* a22_base, int ld_a,
-                                      cudaStream_t stream) {
-  (void)a21_t;
+void Engine::ozaki_syrk_sub_lower_f64(int m, int bs, double* a22_base, int ld_a, cudaStream_t stream) {
   const int bs_pad = round_up(bs, 8);
   const int row_stride = k_ozaki_chol_slices * bs_pad;
   const int je = ld_a - m;
   const int num_tiles = div_up(m, k_ozaki_tile);
-  static constexpr double k_inv_pow[k_ozaki_slices] = {
-      1.0,
-      1.0 / 256.0,
-      1.0 / 65536.0,
-      1.0 / 16777216.0,
-      1.0 / 4294967296.0,
-      1.0 / 1099511627776.0,
-  };
 
   for (int ti = 0; ti < num_tiles; ++ti) {
     const int r0 = ti * k_ozaki_tile;
@@ -1412,7 +1113,7 @@ void Engine::ozaki_syrk_sub_lower_f64(const double* a21_t, int m, int bs, double
                         d_blas_ws_, blas_ws_bytes_, stream);
         if (d > 0) {
           accum_tile_f64_kernel<<<blocks_for(cnt, k_threads), k_threads, 0, stream>>>(
-              d_tile_f64_, d_tile_f32_, cnt, k_inv_pow[d], d == k_ozaki_chol_slices - 1);
+              d_tile_f64_, d_tile_f32_, cnt, k_ozaki_inv_pow[d], d == k_ozaki_chol_slices - 1);
         } else if (ti > tj) {
           sub_offdiag_tile_f64_kernel<<<blocks_for(cnt, k_threads), k_threads, 0, stream>>>(
               a22_base, d_tile_f64_, d_tile_f32_, d_scale_a_, ld_a, je, r0, c0, rm, cm);
@@ -1433,15 +1134,6 @@ void Engine::ozaki_gemm_f64(const double* a, int lda, const double* b, int ldb, 
     scale_c_f64_kernel<<<blocks_for(std::size_t(m) * n, k_threads), k_threads, 0, stream>>>(c, ldc, m, n, beta);
     CUDA_CHECK(cudaGetLastError());
   }
-
-  static constexpr double k_inv_pow[k_ozaki_slices] = {
-      1.0,
-      1.0 / 256.0,
-      1.0 / 65536.0,
-      1.0 / 16777216.0,
-      1.0 / 4294967296.0,
-      1.0 / 1099511627776.0,
-  };
 
   for (int kb = 0; kb < k; kb += k_ozaki_k_chunk) {
     const int k_len = std::min(k_ozaki_k_chunk, k - kb);
@@ -1472,7 +1164,7 @@ void Engine::ozaki_gemm_f64(const double* a, int lda, const double* b, int ldb, 
                           d_blas_ws_, blas_ws_bytes_, stream);
           if (d > 0) {
             accum_tile_f64_kernel<<<blocks_for(cnt, k_threads), k_threads, 0, stream>>>(
-                d_tile_f64_, d_tile_f32_, cnt, k_inv_pow[d], d == k_ozaki_slices - 1);
+                d_tile_f64_, d_tile_f32_, cnt, k_ozaki_inv_pow[d], d == k_ozaki_slices - 1);
           } else {
             add_gemm_tile_f64_kernel<<<blocks_for(cnt, k_threads), k_threads, 0, stream>>>(
                 c, ldc, d_tile_f64_, d_tile_f32_, d_scale_a_ + r0, d_scale_b_ + c_off, r0, c_begin + c_off, rm, cm,
@@ -1506,20 +1198,20 @@ CholeskyResult Engine::cholesky_lower_f64(const double* h_dev, double* l_dev, in
     for (int jb = 0; jb < k; jb += k_chol_block) {
       const int bs = std::min(k_chol_block, k - jb);
       const int je = jb + bs;
-      chol_panel_f64_kernel<<<1, k_threads, 0, stream>>>(l_dev, k, jb, bs, d_failed_);
+      chol_panel_kernel<double><<<1, k_threads, 0, stream>>>(l_dev, k, jb, bs, d_failed_);
       CUDA_CHECK(cudaGetLastError());
 
       if (je < k) {
         const int m = k - je;
         const int bs_pad = round_up(bs, 8);
-        copy_panel_transpose_f64_kernel<<<blocks_for(std::size_t(m) * bs, k_threads), k_threads, 0, stream>>>(
+        copy_panel_transpose_kernel<double><<<blocks_for(std::size_t(m) * bs, k_threads), k_threads, 0, stream>>>(
             l_dev, d_panel_f64_, k, je, jb, m, bs);
-        trsm_panel_f64_kernel<<<blocks_for(std::size_t(m), k_threads), k_threads, 0, stream>>>(
+        trsm_panel_kernel<double><<<blocks_for(std::size_t(m), k_threads), k_threads, 0, stream>>>(
             l_dev, d_panel_f64_, k, jb, m, bs, d_failed_);
         write_panel_and_ozaki_split_kernel<<<blocks_for(std::size_t(m), k_threads), k_threads, 0, stream>>>(
             d_panel_f64_, l_dev, d_slices_a_, d_slices_b_, d_scale_a_, k, je, jb, m, bs, bs_pad);
         CUDA_CHECK(cudaGetLastError());
-        ozaki_syrk_sub_lower_f64(d_panel_f64_, m, bs, l_dev, k, stream);
+        ozaki_syrk_sub_lower_f64(m, bs, l_dev, k, stream);
       }
     }
 
@@ -1541,15 +1233,17 @@ CholeskyResult Engine::cholesky_upper_ul_f64(const double* h_dev, double* u_dev,
     throw std::invalid_argument("hessian_gptq::cholesky_upper_ul_f64: invalid arguments");
   double* rev_h = (h_dev == d_mat0_f64_) ? d_mat1_f64_ : d_mat0_f64_;
   double* l_rev = (rev_h == d_mat1_f64_) ? d_mat0_f64_ : d_mat1_f64_;
-  reverse_sym_f64_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(h_dev, rev_h, k);
+  reverse_sym_kernel<double><<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(h_dev, rev_h, k);
   CUDA_CHECK(cudaGetLastError());
   const CholeskyResult res = cholesky_lower_f64(rev_h, l_rev, k, base_damping, stream);
   if (u_dev == l_rev) {
-    lower_to_rev_upper_f64_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(l_rev, rev_h, k);
+    lower_to_rev_upper_kernel<double><<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
+        l_rev, rev_h, k);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaMemcpyAsync(u_dev, rev_h, std::size_t(k) * k * sizeof(double), cudaMemcpyDeviceToDevice, stream));
   } else {
-    lower_to_rev_upper_f64_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(l_rev, u_dev, k);
+    lower_to_rev_upper_kernel<double><<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
+        l_rev, u_dev, k);
     CUDA_CHECK(cudaGetLastError());
   }
   return res;
@@ -1559,7 +1253,7 @@ void Engine::trtri_upper_f64(double* u_inout, int k, cudaStream_t stream) {
   if (!u_inout || k <= 0 || k > max_k_)
     throw std::invalid_argument("hessian_gptq::trtri_upper_f64: invalid arguments");
   const int diag_blocks = div_up(k, k_chol_block);
-  trtri_diag_blocks_upper_f64_kernel<<<diag_blocks, k_chol_block, 0, stream>>>(u_inout, k);
+  trtri_diag_blocks_upper_kernel<double><<<diag_blocks, k_chol_block, 0, stream>>>(u_inout, k);
   CUDA_CHECK(cudaGetLastError());
 
   double* scratch_t = (u_inout == d_mat0_f64_) ? d_mat1_f64_ : d_mat0_f64_;
@@ -1579,7 +1273,7 @@ void Engine::trtri_upper_f64(double* u_inout, int k, cudaStream_t stream) {
 bool Engine::factor_ul_inv_f32(const float* h_damped_f32, float* u_out_f32, float* uinv_out_f32, int k,
                                cudaStream_t stream) {
   const std::size_t kk = std::size_t(k) * k;
-  reverse_sym_f32_kernel<<<blocks_for(kk, k_threads), k_threads, 0, stream>>>(h_damped_f32, uinv_out_f32, k);
+  reverse_sym_kernel<float><<<blocks_for(kk, k_threads), k_threads, 0, stream>>>(h_damped_f32, uinv_out_f32, k);
   CUDA_CHECK(cudaMemsetAsync(d_failed_, 0, sizeof(int), stream));
   CUDA_CHECK(cudaGetLastError());
 
@@ -1587,13 +1281,13 @@ bool Engine::factor_ul_inv_f32(const float* h_damped_f32, float* u_out_f32, floa
   for (int jb = 0; jb < k; jb += k_chol_block) {
     const int bs = std::min(k_chol_block, k - jb);
     const int je = jb + bs;
-    chol_panel_f32_kernel<<<1, k_threads, 0, stream>>>(uinv_out_f32, k, jb, bs, d_failed_);
+    chol_panel_kernel<float><<<1, k_threads, 0, stream>>>(uinv_out_f32, k, jb, bs, d_failed_);
     CUDA_CHECK(cudaGetLastError());
     if (je < k) {
       const int m = k - je;
-      copy_panel_transpose_f32_kernel<<<blocks_for(std::size_t(m) * bs, k_threads), k_threads, 0, stream>>>(
+      copy_panel_transpose_kernel<float><<<blocks_for(std::size_t(m) * bs, k_threads), k_threads, 0, stream>>>(
           uinv_out_f32, p_t, k, je, jb, m, bs);
-      trsm_panel_f32_kernel<<<blocks_for(std::size_t(m), k_threads), k_threads, 0, stream>>>(
+      trsm_panel_kernel<float><<<blocks_for(std::size_t(m), k_threads), k_threads, 0, stream>>>(
           uinv_out_f32, p_t, k, jb, m, bs, d_failed_);
       write_panel_f32_kernel<<<blocks_for(std::size_t(m) * bs, k_threads), k_threads, 0, stream>>>(
           p_t, uinv_out_f32, k, je, jb, m, bs);
@@ -1609,9 +1303,9 @@ bool Engine::factor_ul_inv_f32(const float* h_damped_f32, float* u_out_f32, floa
   gpu::sync_download(stream);
   if (h_failed != 0) return false;
 
-  lower_to_rev_upper_f32_kernel<<<blocks_for(kk, k_threads), k_threads, 0, stream>>>(uinv_out_f32, u_out_f32, k);
+  lower_to_rev_upper_kernel<float><<<blocks_for(kk, k_threads), k_threads, 0, stream>>>(uinv_out_f32, u_out_f32, k);
   CUDA_CHECK(cudaMemcpyAsync(uinv_out_f32, u_out_f32, kk * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-  trtri_diag_blocks_upper_f32_kernel<<<div_up(k, k_chol_block), k_chol_block, 0, stream>>>(uinv_out_f32, k);
+  trtri_diag_blocks_upper_kernel<float><<<div_up(k, k_chol_block), k_chol_block, 0, stream>>>(uinv_out_f32, k);
   CUDA_CHECK(cudaGetLastError());
 
   auto* scratch = reinterpret_cast<float*>(d_mat1_f64_);
@@ -1639,10 +1333,10 @@ void Engine::invert_spd_f64(const double* h_dev, double* hinv_dev, double* l_out
   }
   const dim3 blk(16, 16);
   const dim3 grd(div_up(k, 16), div_up(k, 16));
-  transpose_f64_kernel<<<grd, blk, 0, stream>>>(d_mat0_f64_, d_mat1_f64_, k, k);
+  transpose_kernel<double><<<grd, blk, 0, stream>>>(d_mat0_f64_, d_mat1_f64_, k, k);
   CUDA_CHECK(cudaGetLastError());
   trtri_upper_f64(d_mat1_f64_, k, stream);
-  transpose_f64_kernel<<<grd, blk, 0, stream>>>(d_mat1_f64_, d_mat0_f64_, k, k);
+  transpose_kernel<double><<<grd, blk, 0, stream>>>(d_mat1_f64_, d_mat0_f64_, k, k);
   CUDA_CHECK(cudaGetLastError());
   ozaki_gemm_f64(d_mat1_f64_, k, d_mat0_f64_, k, hinv_dev, k, k, k, k, 1.0, 0.0, true, false, stream);
   symmetrize_f64_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(hinv_dev, k);
@@ -1655,14 +1349,14 @@ double Engine::residual_cholesky_lower_f64(const double* h_damped_dev, const dou
     throw std::invalid_argument("hessian_gptq::residual_cholesky_lower_f64: l_dev must not alias internal scratch");
   const dim3 blk(16, 16);
   const dim3 grd(div_up(k, 16), div_up(k, 16));
-  transpose_f64_kernel<<<grd, blk, 0, stream>>>(l_dev, d_mat0_f64_, k, k);
+  transpose_kernel<double><<<grd, blk, 0, stream>>>(l_dev, d_mat0_f64_, k, k);
   CUDA_CHECK(cudaGetLastError());
   ozaki_gemm_f64(l_dev, k, d_mat0_f64_, k, d_mat1_f64_, k, k, k, k, 1.0, 0.0, false, true, stream);
   const int red_blocks = std::min(1024, static_cast<int>(blocks_for(std::size_t(k) * k, k_threads)));
   CUDA_CHECK(cudaMemsetAsync(d_scalar_f64_, 0, 2 * sizeof(double), stream));
-  frob_diff_sq_f64_kernel<<<red_blocks, k_threads, 0, stream>>>(d_mat1_f64_, h_damped_dev, std::size_t(k) * k,
-                                                                d_scalar_f64_);
-  frob_norm_sq_f64_kernel<<<red_blocks, k_threads, 0, stream>>>(h_damped_dev, std::size_t(k) * k, d_scalar_f64_ + 1);
+  frob_diff_sq_kernel<double><<<red_blocks, k_threads, 0, stream>>>(d_mat1_f64_, h_damped_dev, std::size_t(k) * k,
+                                                                    d_scalar_f64_);
+  frob_norm_sq_kernel<double><<<red_blocks, k_threads, 0, stream>>>(h_damped_dev, std::size_t(k) * k, d_scalar_f64_ + 1);
   CUDA_CHECK(cudaGetLastError());
   double h_vals[2] = {0.0, 0.0};
   CUDA_CHECK(cudaMemcpyAsync(h_vals, d_scalar_f64_, sizeof(h_vals), cudaMemcpyDeviceToHost, stream));
@@ -1685,64 +1379,12 @@ double Engine::residual_inverse_f64(const double* h_damped_dev, const double* hi
 void Engine::orthonormalize_f32(const float* m_in, int rows, int q, float* q_out, cudaStream_t stream) {
   sgemm_rm(true, false, q, q, rows, 1.0f, m_in, q, m_in, q, 0.0f, d_svd_small_, q, false, d_blas_ws_, blas_ws_bytes_,
            stream);
-  std::vector<float> h_gram(std::size_t(q) * q);
+  std::vector<float> h_gram(std::size_t(q) * q), h_t;
   CUDA_CHECK(cudaMemcpyAsync(h_gram.data(), d_svd_small_, h_gram.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
   gpu::sync_download(stream);
 
-  std::vector<double> a(std::size_t(q) * q);
-  double max_diag = 0.0;
-  for (int i = 0; i < q; ++i) {
-    for (int j = 0; j < q; ++j)
-      a[std::size_t(i) * q + j] = 0.5 * (double(h_gram[std::size_t(i) * q + j]) + double(h_gram[std::size_t(j) * q + i]));
-    max_diag = std::max(max_diag, a[std::size_t(i) * q + i]);
-  }
-  const double chol_cut = std::max(max_diag * 1e-11, 1e-30);
-
-  std::vector<double> l(a);
-  bool spd = (max_diag > 1e-30);
-  for (int j = 0; j < q && spd; ++j) {
-    double s = l[std::size_t(j) * q + j];
-    for (int p = 0; p < j; ++p) s -= l[std::size_t(j) * q + p] * l[std::size_t(j) * q + p];
-    if (!(s > chol_cut)) {
-      spd = false;
-      break;
-    }
-    const double d = std::sqrt(s);
-    l[std::size_t(j) * q + j] = d;
-    const double inv_d = 1.0 / d;
-    for (int i = j + 1; i < q; ++i) {
-      double t = l[std::size_t(i) * q + j];
-      for (int p = 0; p < j; ++p) t -= l[std::size_t(i) * q + p] * l[std::size_t(j) * q + p];
-      l[std::size_t(i) * q + j] = t * inv_d;
-    }
-  }
-
-  std::vector<float> h_t(std::size_t(q) * q, 0.0f);
-  if (spd) {
-    std::vector<double> linv(std::size_t(q) * q, 0.0);
-    for (int i = 0; i < q; ++i) {
-      linv[std::size_t(i) * q + i] = 1.0 / l[std::size_t(i) * q + i];
-      for (int j = 0; j < i; ++j) {
-        double sum = 0.0;
-        for (int p = j; p < i; ++p) sum += l[std::size_t(i) * q + p] * linv[std::size_t(p) * q + j];
-        linv[std::size_t(i) * q + j] = -sum * linv[std::size_t(i) * q + i];
-      }
-    }
-    for (int i = 0; i < q; ++i)
-      for (int j = i; j < q; ++j) h_t[std::size_t(i) * q + j] = static_cast<float>(linv[std::size_t(j) * q + i]);
-  } else {
-    std::vector<double> v, evals;
-    jacobi_sym_f64(a, v, evals, q);
-    double max_ev = 0.0;
-    for (double ev : evals) max_ev = std::max(max_ev, ev);
-    const double cutoff = std::max(max_ev * 1e-12, 1e-30);
-    for (int i = 0; i < q; ++i) {
-      for (int j = 0; j < q; ++j) {
-        const double inv = (evals[j] > cutoff) ? (1.0 / std::sqrt(evals[j])) : 0.0;
-        h_t[std::size_t(i) * q + j] = static_cast<float>(v[std::size_t(i) * q + j] * inv);
-      }
-    }
-  }
+  std::vector<double> a, v, evals;
+  calib::gram_inv_sqrt_f32(h_gram, a, v, evals, h_t, q, true, 1e-11, 25);
   CUDA_CHECK(cudaMemcpyAsync(d_svd_small_, h_t.data(), h_t.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
   sgemm_rm(false, false, rows, q, q, 1.0f, m_in, q, d_svd_small_, q, 0.0f, q_out, q, false, d_blas_ws_, blas_ws_bytes_,
            stream);
@@ -1762,7 +1404,7 @@ void Engine::run_hsvd_rp(const float* target_rp, const float* u_r_f32, const flo
   }
 
   const std::size_t omega_cnt = std::size_t(k) * q;
-  fill_gaussian_f32_kernel<<<blocks_for((omega_cnt + 1) / 2, k_threads), k_threads, 0, stream>>>(
+  calib::fill_gaussian_f32_kernel<<<blocks_for((omega_cnt + 1) / 2, k_threads), k_threads, 0, stream>>>(
       d_svd_r_, omega_cnt, 0x9e3779b97f4a7c15ull * (seed + 1));
   CUDA_CHECK(cudaGetLastError());
 
@@ -1801,7 +1443,7 @@ void Engine::run_hsvd_rp(const float* target_rp, const float* u_r_f32, const flo
   for (int i = 0; i < q; ++i)
     for (int j = 0; j < q; ++j)
       a[std::size_t(i) * q + j] = 0.5 * (double(h_gram[std::size_t(i) * q + j]) + double(h_gram[std::size_t(j) * q + i]));
-  jacobi_sym_f64(a, v, evals, q);
+  calib::jacobi_sym_f64(a, v, evals, q);
 
   std::vector<int> order(static_cast<std::size_t>(q));
   std::iota(order.begin(), order.end(), 0);
@@ -1846,7 +1488,7 @@ void Engine::run_hsvd_rp(const float* target_rp, const float* u_r_f32, const flo
   }
   if (use_hadamard) launch_hadamard_rows<float>(d_dn_f32_, rank, k, group_size, stream);
 
-  factor_norms_f32_kernel<<<rank, k_threads, 0, stream>>>(up_f32, d_dn_f32_, d_rnorm_, n, k, rank);
+  calib::factor_norms_f32_kernel<true><<<rank, k_threads, 0, stream>>>(up_f32, d_dn_f32_, d_rnorm_, n, k, rank);
   balance_bf16_up_kernel<<<blocks_for(std::size_t(n) * rank, k_threads), k_threads, 0, stream>>>(
       up_f32, d_rnorm_, up_bf16, n, rank);
   balance_bf16_dn_kernel<<<blocks_for(std::size_t(rank) * k, k_threads), k_threads, 0, stream>>>(
@@ -1864,24 +1506,13 @@ void Engine::run_hsvd_rp(const float* target_rp, const float* u_r_f32, const flo
   }
 }
 
-void Engine::deflated_hessian_svd(const float* target_rp_dev, const float* u_r_f32_dev, const float* hinv_f32_dev,
-                                  int n, int k, int rank, int group_size, const int* group_inv_perm_dev,
-                                  float act_noise_beta, const float* h_diag_rp_dev, __nv_bfloat16* lora_up_bf16_dev,
-                                  __nv_bfloat16* lora_down_bf16_dev, float* lora_up_f32_dev,
-                                  float* lora_down_rp_f32_dev, int niter, int oversample, std::uint64_t seed,
-                                  cudaStream_t stream) {
-  run_hsvd_rp(target_rp_dev, u_r_f32_dev, hinv_f32_dev, n, k, rank, group_size, group_inv_perm_dev, true,
-              act_noise_beta, h_diag_rp_dev, lora_up_bf16_dev, lora_down_bf16_dev, lora_up_f32_dev,
-              lora_down_rp_f32_dev, niter, oversample, seed, stream);
-}
-
 double Engine::eval_hessian_rel_err_rp(const float* diff_rp, const float* u_r_f32, int n, int k, double ref_norm,
                                        cudaStream_t stream) {
   sgemm_rm(false, false, n, k, k, 1.0f, diff_rp, k, u_r_f32, k, 0.0f, d_res_rp_, k, true, d_blas_ws_, blas_ws_bytes_,
            stream);
   const int red_blocks = std::min(1024, static_cast<int>(blocks_for(std::size_t(n) * k, k_threads)));
   CUDA_CHECK(cudaMemsetAsync(d_scalar_f64_, 0, sizeof(double), stream));
-  frob_norm_sq_f32_kernel<<<red_blocks, k_threads, 0, stream>>>(d_res_rp_, std::size_t(n) * k, d_scalar_f64_);
+  frob_norm_sq_kernel<float><<<red_blocks, k_threads, 0, stream>>>(d_res_rp_, std::size_t(n) * k, d_scalar_f64_);
   CUDA_CHECK(cudaGetLastError());
   double sq = 0.0;
   CUDA_CHECK(cudaMemcpyAsync(&sq, d_scalar_f64_, sizeof(double), cudaMemcpyDeviceToHost, stream));
@@ -1889,44 +1520,34 @@ double Engine::eval_hessian_rel_err_rp(const float* diff_rp, const float* u_r_f3
   return std::sqrt(sq) / std::max(ref_norm, 1e-12);
 }
 
-Int4LayerOut Engine::calibrate_int4_layer(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev, int n,
-                                          int k, const Int4Config& cfg, cudaStream_t stream) {
-  if (!w_dev || !x_rms_dev || !h_dev || n <= 0 || k <= 0 || n > max_n_ || k > max_k_)
-    throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: invalid args");
-  const int grp = cfg.group_size;
-  if (grp != 64 && grp != 128 && grp != 256)
-    throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: unsupported group_size");
-  if (k % grp != 0) throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: k not divisible by group_size");
-  if (cfg.rank < 0 || cfg.rank > max_rank_)
-    throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: rank out of bounds");
-  if (cfg.clip_ratios.empty() || static_cast<int>(cfg.clip_ratios.size()) > k_max_clip_ratios)
-    throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: invalid clip_ratios");
-
-  const int ng = k / grp;
-  CUDA_CHECK(cudaMemcpyAsync(d_clip_ratios_, cfg.clip_ratios.data(), cfg.clip_ratios.size() * sizeof(float),
-                             cudaMemcpyHostToDevice, stream));
-
+CholeskyResult Engine::prepare_hessian_and_w(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev,
+                                             int n, int k, int grp, double damping, float smooth_alpha, bool use_smooth,
+                                             bool hadamard, bool group_actorder, cudaStream_t stream) {
   auto* h0_f32 = reinterpret_cast<float*>(d_mat0_f64_);
   auto* h1_f32 = reinterpret_cast<float*>(d_mat1_f64_);
-  col_rms_f32_kernel<<<blocks_for(std::size_t(k), k_threads), k_threads, 0, stream>>>(w_dev, d_w_rms_, n, k);
+  const int ng = k / grp;
+  if (use_smooth) {
+    calib::col_rms_f32_kernel<<<blocks_for(std::size_t(k), k_threads), k_threads, 0, stream>>>(w_dev, d_w_rms_, n, k);
+  }
   build_smooth_alpha_kernel<<<blocks_for(std::size_t(k), k_threads), k_threads, 0, stream>>>(
-      x_rms_dev, d_w_rms_, d_smooth_bf16_, k, cfg.smooth_alpha, true);
+      x_rms_dev ? x_rms_dev : d_smooth_bf16_, d_w_rms_, d_smooth_bf16_, k, smooth_alpha, use_smooth);
   diag_mean_smooth_f64_kernel<<<1, k_threads, 0, stream>>>(h_dev, d_smooth_bf16_, k, d_scalar_f64_);
   smooth_damp_hessian_f64_to_f32_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
-      h_dev, d_smooth_bf16_, h0_f32, k, cfg.damping, d_scalar_f64_);
-  launch_hadamard_rows<float>(h0_f32, k, k, grp, stream);
-  const dim3 tblk(16, 16);
-  const dim3 tgrd(div_up(k, 16), div_up(k, 16));
-  transpose_f32_kernel<<<tgrd, tblk, 0, stream>>>(h0_f32, h1_f32, k, k);
-  launch_hadamard_rows<float>(h1_f32, k, k, grp, stream);
-  transpose_f32_kernel<<<tgrd, tblk, 0, stream>>>(h1_f32, h0_f32, k, k);
+      h_dev, d_smooth_bf16_, h0_f32, k, damping, d_scalar_f64_);
+  if (hadamard) {
+    launch_hadamard_rows<float>(h0_f32, k, k, grp, stream);
+    const dim3 tblk(16, 16), tgrd(div_up(k, 16), div_up(k, 16));
+    transpose_kernel<float><<<tgrd, tblk, 0, stream>>>(h0_f32, h1_f32, k, k);
+    launch_hadamard_rows<float>(h1_f32, k, k, grp, stream);
+    transpose_kernel<float><<<tgrd, tblk, 0, stream>>>(h1_f32, h0_f32, k, k);
+  }
   extract_diag_f32_kernel<<<blocks_for(std::size_t(k), k_threads), k_threads, 0, stream>>>(h0_f32, d_h_diag_, k);
   CUDA_CHECK(cudaGetLastError());
 
   const float* h_use_f32 = h0_f32;
-  std::vector<int> h_perm(static_cast<std::size_t>(ng)), h_inv_perm(static_cast<std::size_t>(ng));
-  std::iota(h_perm.begin(), h_perm.end(), 0);
-  if (cfg.group_actorder) {
+  if (group_actorder) {
+    std::vector<int> h_perm(static_cast<std::size_t>(ng)), h_inv_perm(static_cast<std::size_t>(ng));
+    std::iota(h_perm.begin(), h_perm.end(), 0);
     std::vector<float> h_diag(static_cast<std::size_t>(k));
     CUDA_CHECK(cudaMemcpyAsync(h_diag.data(), d_h_diag_, h_diag.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     gpu::sync_download(stream);
@@ -1948,34 +1569,55 @@ Int4LayerOut Engine::calibrate_int4_layer(const float* w_dev, const __nv_bfloat1
   CholeskyResult chol_info{.damping_used = 0.0, .rel_residual = 0.0};
   if (!factor_ul_inv_f32(h_use_f32, d_u_f32_, d_hinv_f32_, k, stream)) {
     double* h_f64_dst = (h_use_f32 == h0_f32) ? d_mat1_f64_ : d_mat0_f64_;
-    cast_f32_to_f64_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
+    cast_kernel<float, double><<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
         h_use_f32, h_f64_dst, std::size_t(k) * k);
     chol_info = cholesky_upper_ul_f64(h_f64_dst, d_mat0_f64_, k, 0.0, stream);
-    cast_f64_to_f32_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
+    cast_kernel<double, float><<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
         d_mat0_f64_, d_u_f32_, std::size_t(k) * k);
     trtri_upper_f64(d_mat0_f64_, k, stream);
-    cast_f64_to_f32_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
+    cast_kernel<double, float><<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
         d_mat0_f64_, d_hinv_f32_, std::size_t(k) * k);
     CUDA_CHECK(cudaGetLastError());
   }
 
-  // Phase 2 begins: d_mat0_f64_ / d_mat1_f64_ are no longer referenced.
   smooth_copy_w_f32_kernel<<<blocks_for(std::size_t(n) * k, k_threads), k_threads, 0, stream>>>(
       w_dev, d_smooth_bf16_, d_res_rp_, n, k);
-  launch_hadamard_rows<float>(d_res_rp_, n, k, grp, stream);
-  if (cfg.group_actorder) {
+  if (hadamard) launch_hadamard_rows<float>(d_res_rp_, n, k, grp, stream);
+  if (group_actorder) {
     permute_cols_f32_kernel<<<blocks_for(std::size_t(n) * k, k_threads), k_threads, 0, stream>>>(
         d_res_rp_, d_w_rp_, d_perm_, n, k, grp);
   } else {
     CUDA_CHECK(cudaMemcpyAsync(d_w_rp_, d_res_rp_, std::size_t(n) * k * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   }
   CUDA_CHECK(cudaGetLastError());
+  return chol_info;
+}
+
+Int4LayerOut Engine::calibrate_int4_layer(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev, int n,
+                                          int k, const Int4Config& cfg, cudaStream_t stream) {
+  if (!w_dev || !x_rms_dev || !h_dev || n <= 0 || k <= 0 || n > max_n_ || k > max_k_)
+    throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: invalid args");
+  const int grp = cfg.group_size;
+  if (grp != 64 && grp != 128 && grp != 256)
+    throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: unsupported group_size");
+  if (k % grp != 0) throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: k not divisible by group_size");
+  if (cfg.rank < 0 || cfg.rank > max_rank_)
+    throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: rank out of bounds");
+  if (cfg.clip_ratios.empty() || static_cast<int>(cfg.clip_ratios.size()) > k_max_clip_ratios)
+    throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: invalid clip_ratios");
+
+  const int ng = k / grp;
+  CUDA_CHECK(cudaMemcpyAsync(d_clip_ratios_, cfg.clip_ratios.data(), cfg.clip_ratios.size() * sizeof(float),
+                             cudaMemcpyHostToDevice, stream));
+
+  const CholeskyResult chol_info = prepare_hessian_and_w(w_dev, x_rms_dev, h_dev, n, k, grp, cfg.damping,
+                                                         cfg.smooth_alpha, true, true, cfg.group_actorder, stream);
 
   sgemm_rm(false, false, n, k, k, 1.0f, d_w_rp_, k, d_u_f32_, k, 0.0f, d_res_rp_, k, true, d_blas_ws_, blas_ws_bytes_,
            stream);
   const int red_blocks = std::min(1024, static_cast<int>(blocks_for(std::size_t(n) * k, k_threads)));
   CUDA_CHECK(cudaMemsetAsync(d_scalar_f64_, 0, sizeof(double), stream));
-  frob_norm_sq_f32_kernel<<<red_blocks, k_threads, 0, stream>>>(d_res_rp_, std::size_t(n) * k, d_scalar_f64_);
+  frob_norm_sq_kernel<float><<<red_blocks, k_threads, 0, stream>>>(d_res_rp_, std::size_t(n) * k, d_scalar_f64_);
   CUDA_CHECK(cudaGetLastError());
   double ref_sq = 0.0;
   CUDA_CHECK(cudaMemcpyAsync(&ref_sq, d_scalar_f64_, sizeof(double), cudaMemcpyDeviceToHost, stream));
@@ -2093,83 +1735,16 @@ Nvfp4LayerOut Engine::calibrate_nvfp4_layer(const float* w_dev, const __nv_bfloa
   if (cfg.use_smooth && !x_rms_dev)
     throw std::invalid_argument("hessian_gptq::calibrate_nvfp4_layer: use_smooth requires x_rms_dev");
 
-  auto* h0_f32 = reinterpret_cast<float*>(d_mat0_f64_);
-  auto* h1_f32 = reinterpret_cast<float*>(d_mat1_f64_);
   const int nb = k / 16;
-  if (cfg.use_smooth) {
-    col_rms_f32_kernel<<<blocks_for(std::size_t(k), k_threads), k_threads, 0, stream>>>(w_dev, d_w_rms_, n, k);
-  }
-  build_smooth_alpha_kernel<<<blocks_for(std::size_t(k), k_threads), k_threads, 0, stream>>>(
-      x_rms_dev ? x_rms_dev : d_smooth_bf16_, d_w_rms_, d_smooth_bf16_, k, cfg.smooth_alpha, cfg.use_smooth);
-  diag_mean_smooth_f64_kernel<<<1, k_threads, 0, stream>>>(h_dev, d_smooth_bf16_, k, d_scalar_f64_);
-  smooth_damp_hessian_f64_to_f32_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
-      h_dev, d_smooth_bf16_, h0_f32, k, cfg.damping, d_scalar_f64_);
-  CUDA_CHECK(cudaGetLastError());
-
-  if (cfg.hadamard16) {
-    launch_hadamard_rows<float>(h0_f32, k, k, 16, stream);
-    const dim3 tblk(16, 16), tgrd(div_up(k, 16), div_up(k, 16));
-    transpose_f32_kernel<<<tgrd, tblk, 0, stream>>>(h0_f32, h1_f32, k, k);
-    launch_hadamard_rows<float>(h1_f32, k, k, 16, stream);
-    transpose_f32_kernel<<<tgrd, tblk, 0, stream>>>(h1_f32, h0_f32, k, k);
-    CUDA_CHECK(cudaGetLastError());
-  }
-
-  extract_diag_f32_kernel<<<blocks_for(std::size_t(k), k_threads), k_threads, 0, stream>>>(h0_f32, d_h_diag_, k);
-  CUDA_CHECK(cudaGetLastError());
-
-  const float* h_use_f32 = h0_f32;
-  std::vector<int> h_perm(static_cast<std::size_t>(nb)), h_inv_perm(static_cast<std::size_t>(nb));
-  std::iota(h_perm.begin(), h_perm.end(), 0);
-  if (cfg.group_actorder) {
-    std::vector<float> h_diag(static_cast<std::size_t>(k));
-    CUDA_CHECK(cudaMemcpyAsync(h_diag.data(), d_h_diag_, h_diag.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
-    gpu::sync_download(stream);
-    std::vector<double> blk_e(std::size_t(nb), 0.0);
-    for (int b = 0; b < nb; ++b)
-      for (int j = 0; j < 16; ++j) blk_e[b] += double(h_diag[std::size_t(b) * 16 + j]);
-    std::stable_sort(h_perm.begin(), h_perm.end(), [&](int a, int b) { return blk_e[a] > blk_e[b]; });
-    for (int b = 0; b < nb; ++b) h_inv_perm[h_perm[b]] = b;
-    CUDA_CHECK(cudaMemcpyAsync(d_perm_, h_perm.data(), h_perm.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_inv_perm_, h_inv_perm.data(), h_inv_perm.size() * sizeof(int), cudaMemcpyHostToDevice,
-                               stream));
-    permute_sym_groups_f32_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
-        h0_f32, h1_f32, d_perm_, k, 16);
-    extract_diag_f32_kernel<<<blocks_for(std::size_t(k), k_threads), k_threads, 0, stream>>>(h1_f32, d_h_diag_, k);
-    CUDA_CHECK(cudaGetLastError());
-    h_use_f32 = h1_f32;
-  }
-
-  CholeskyResult chol_info{.damping_used = 0.0, .rel_residual = 0.0};
-  if (!factor_ul_inv_f32(h_use_f32, d_u_f32_, d_hinv_f32_, k, stream)) {
-    double* h_f64_dst = (h_use_f32 == h0_f32) ? d_mat1_f64_ : d_mat0_f64_;
-    cast_f32_to_f64_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
-        h_use_f32, h_f64_dst, std::size_t(k) * k);
-    chol_info = cholesky_upper_ul_f64(h_f64_dst, d_mat0_f64_, k, 0.0, stream);
-    cast_f64_to_f32_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
-        d_mat0_f64_, d_u_f32_, std::size_t(k) * k);
-    trtri_upper_f64(d_mat0_f64_, k, stream);
-    cast_f64_to_f32_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
-        d_mat0_f64_, d_hinv_f32_, std::size_t(k) * k);
-    CUDA_CHECK(cudaGetLastError());
-  }
-
-  smooth_copy_w_f32_kernel<<<blocks_for(std::size_t(n) * k, k_threads), k_threads, 0, stream>>>(
-      w_dev, d_smooth_bf16_, d_res_rp_, n, k);
-  if (cfg.hadamard16) launch_hadamard_rows<float>(d_res_rp_, n, k, 16, stream);
-  if (cfg.group_actorder) {
-    permute_cols_f32_kernel<<<blocks_for(std::size_t(n) * k, k_threads), k_threads, 0, stream>>>(
-        d_res_rp_, d_w_rp_, d_perm_, n, k, 16);
-  } else {
-    CUDA_CHECK(cudaMemcpyAsync(d_w_rp_, d_res_rp_, std::size_t(n) * k * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-  }
-  CUDA_CHECK(cudaGetLastError());
+  const CholeskyResult chol_info =
+      prepare_hessian_and_w(w_dev, x_rms_dev, h_dev, n, k, 16, cfg.damping, cfg.smooth_alpha, cfg.use_smooth,
+                            cfg.hadamard16, cfg.group_actorder, stream);
 
   sgemm_rm(false, false, n, k, k, 1.0f, d_w_rp_, k, d_u_f32_, k, 0.0f, d_res_rp_, k, true, d_blas_ws_, blas_ws_bytes_,
            stream);
   const int red_blocks = std::min(1024, static_cast<int>(blocks_for(std::size_t(n) * k, k_threads)));
   CUDA_CHECK(cudaMemsetAsync(d_scalar_f64_, 0, sizeof(double), stream));
-  frob_norm_sq_f32_kernel<<<red_blocks, k_threads, 0, stream>>>(d_res_rp_, std::size_t(n) * k, d_scalar_f64_);
+  frob_norm_sq_kernel<float><<<red_blocks, k_threads, 0, stream>>>(d_res_rp_, std::size_t(n) * k, d_scalar_f64_);
   CUDA_CHECK(cudaMemsetAsync(d_failed_, 0, sizeof(float), stream));
   amax_f32_kernel<<<red_blocks, k_threads, 0, stream>>>(d_w_rp_, std::size_t(n) * k, reinterpret_cast<float*>(d_failed_));
   CUDA_CHECK(cudaGetLastError());
@@ -2320,8 +1895,8 @@ AlphaSearchResult Engine::search_smooth_alpha(const float* w_dev, const __nv_bfl
 
   const int red_blocks = std::min(1024, static_cast<int>(blocks_for(std::size_t(m_cal) * n, k_threads)));
   CUDA_CHECK(cudaMemsetAsync(d_scalar_f64_, 0, sizeof(double), stream));
-  frob_norm_sq_f32_kernel<<<red_blocks, k_threads, 0, stream>>>(y_ref, std::size_t(m_cal) * n, d_scalar_f64_);
-  col_rms_f32_kernel<<<blocks_for(std::size_t(k), k_threads), k_threads, 0, stream>>>(w_dev, d_w_rms_, n, k);
+  frob_norm_sq_kernel<float><<<red_blocks, k_threads, 0, stream>>>(y_ref, std::size_t(m_cal) * n, d_scalar_f64_);
+  calib::col_rms_f32_kernel<<<blocks_for(std::size_t(k), k_threads), k_threads, 0, stream>>>(w_dev, d_w_rms_, n, k);
   CUDA_CHECK(cudaGetLastError());
   double ref_sq = 0.0;
   CUDA_CHECK(cudaMemcpyAsync(&ref_sq, d_scalar_f64_, sizeof(double), cudaMemcpyDeviceToHost, stream));
@@ -2369,7 +1944,8 @@ AlphaSearchResult Engine::search_smooth_alpha(const float* w_dev, const __nv_bfl
     sgemm_rm(false, true, m_cal, n, k, 1.0f, x_buf, k, w_q, k, 0.0f, y_cur, n, false, d_blas_ws_, blas_ws_bytes_,
              stream);
     CUDA_CHECK(cudaMemsetAsync(d_scalar_f64_, 0, sizeof(double), stream));
-    diff_sq_f32_kernel<<<red_blocks, k_threads, 0, stream>>>(y_ref, y_cur, std::size_t(m_cal) * n, d_scalar_f64_);
+    frob_diff_sq_kernel<float><<<red_blocks, k_threads, 0, stream>>>(y_ref, y_cur, std::size_t(m_cal) * n,
+                                                                     d_scalar_f64_);
     CUDA_CHECK(cudaGetLastError());
     double diff_sq = 0.0;
     CUDA_CHECK(cudaMemcpyAsync(&diff_sq, d_scalar_f64_, sizeof(double), cudaMemcpyDeviceToHost, stream));

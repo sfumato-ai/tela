@@ -26,10 +26,6 @@ void fold_smooth_lora_down(const __nv_bfloat16* lora_down_raw, const __nv_bfloat
 void calibrate_weight(const float* w, const __nv_bfloat16* x_rms, const Weight& out, cudaStream_t stream,
                       __nv_bfloat16* lora_down_raw_out);
 
-std::size_t swiglu_quantize_a8_scratch_bytes(int rows, int fc2_cols, int fc2_rank = 0);
-Coded multiply_swiglu_quantize_a8(const Coded& x, const Weight& fc1, const Weight& fc2, void* fc2_codes_mem,
-                                  void* scratch_f32, cudaStream_t stream);
-
 namespace detail {
 
 enum class EpilogueKind : std::uint8_t { plain, gate, dual_swiglu };
@@ -38,10 +34,6 @@ inline bool is_aligned_16(const void* p) { return (reinterpret_cast<std::uintptr
 
 void launch_gemm_120a(EpilogueKind epilogue, const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate,
                       cudaStream_t stream, Path path = Path::base);
-
-void launch_swiglu_quantize_a8_120a(const Coded& x, const Weight& fc1, const Weight& fc2, std::uint8_t* fc2_codes,
-                                    std::uint16_t* fc2_s_x, int fc2_s_stride, float* fc2_lora_t_f32,
-                                    __nv_bfloat16* fc2_lora_t, cudaStream_t stream);
 
 }
 

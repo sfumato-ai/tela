@@ -765,7 +765,7 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
   }
   out.sample_ms = since_ms(mark);
   if (hessian_cap) {
-    CUDA_CHECK(cudaStreamSynchronize(e.stream));
+    gpu::sync_download(e.stream);
     hessian_cap->finalize();
     log("hessian", std::format("finalized Hessians in {}", e.options.capture_hessians.string()));
   }

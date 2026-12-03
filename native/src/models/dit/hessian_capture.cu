@@ -114,6 +114,46 @@ void blend_impl(std::span<const T> h_v, std::span<const T> h_a, int dim, double 
     out[i] = static_cast<T>(static_cast<double>(h_v[i]) * sv + static_cast<double>(h_a[i]) * sa);
 }
 
+struct TriChunk {
+  int row_end = 0;
+  std::size_t base_elem = 0;
+  std::size_t elems = 0;
+};
+
+TriChunk next_upper_tri_chunk(int r, int dim, std::size_t max_elems) {
+  TriChunk out;
+  out.base_elem = std::size_t(r) * dim - (std::size_t(r) * (r - 1)) / 2;
+  out.row_end = r;
+  while (out.row_end < dim && out.elems + std::size_t(dim - out.row_end) <= max_elems) {
+    out.elems += std::size_t(dim - out.row_end);
+    ++out.row_end;
+  }
+  return out;
+}
+
+void launch_gram_gemm(const __nv_bfloat16* x_dev, float* gram_dev, int dim, int rows, float beta, void* ws,
+                      std::size_t ws_bytes, cudaStream_t stream) {
+  linear::dense_gemm(linear::DenseGemm{.w = x_dev,
+                                       .x = x_dev,
+                                       .y = gram_dev,
+                                       .m = dim,
+                                       .n = dim,
+                                       .k = rows,
+                                       .ab_type = CUDA_R_16BF,
+                                       .cd_type = CUDA_R_32F,
+                                       .compute = CUBLAS_COMPUTE_32F,
+                                       .ldx = dim,
+                                       .ldy = dim,
+                                       .alpha = 1.0f,
+                                       .beta = beta,
+                                       .workspace = ws,
+                                       .workspace_bytes = ws_bytes,
+                                       .ldw = dim,
+                                       .trans_w = false,
+                                       .trans_x = true},
+                     stream);
+}
+
 }
 
 std::vector<LayerSpec> default_dit_layers(int block_count) {
@@ -177,12 +217,6 @@ std::vector<float> load_upper_tri(const std::filesystem::path& dir, const Loaded
 void unpack_upper_tri_f64_dev(const float* tri_dev, double* full_dev, int dim, cudaStream_t stream) {
   if (!tri_dev || !full_dev || dim <= 0) throw std::invalid_argument("unpack_upper_tri_f64_dev: invalid args");
   unpack_upper_tri_kernel<double><<<dim, k_threads, 0, stream>>>(tri_dev, full_dev, dim);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void unpack_upper_tri_f32_dev(const float* tri_dev, float* full_dev, int dim, cudaStream_t stream) {
-  if (!tri_dev || !full_dev || dim <= 0) throw std::invalid_argument("unpack_upper_tri_f32_dev: invalid args");
-  unpack_upper_tri_kernel<float><<<dim, k_threads, 0, stream>>>(tri_dev, full_dev, dim);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -370,35 +404,30 @@ void Capture::flush_gram_to_disk(int layer_idx, Modality mod, cudaStream_t strea
   const std::uint64_t layer_off = st.block_offset_bytes;
   int r = 0;
   while (r < dim) {
-    const std::size_t base_elem = std::size_t(r) * dim - (std::size_t(r) * (r - 1)) / 2;
-    int r_end = r;
-    std::size_t chunk_elems = 0;
-    while (r_end < dim && chunk_elems + std::size_t(dim - r_end) <= stage_floats_) {
-      chunk_elems += std::size_t(dim - r_end);
-      ++r_end;
-    }
-    pack_upper_tri_chunk_kernel<<<r_end - r, k_threads, 0, stream>>>(d_gram_, d_stage_, dim, r, r_end, base_elem);
+    const TriChunk ck = next_upper_tri_chunk(r, dim, stage_floats_);
+    pack_upper_tri_chunk_kernel<<<ck.row_end - r, k_threads, 0, stream>>>(d_gram_, d_stage_, dim, r, ck.row_end,
+                                                                          ck.base_elem);
     CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaMemcpyAsync(h_stage_.data(), d_stage_, chunk_elems * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(h_stage_.data(), d_stage_, ck.elems * sizeof(float), cudaMemcpyDeviceToHost, stream));
     gpu::sync_download(stream);
 
-    const std::streamoff byte_pos = static_cast<std::streamoff>(layer_off + base_elem * sizeof(float));
-    const std::streamsize byte_cnt = static_cast<std::streamsize>(chunk_elems * sizeof(float));
+    const std::streamoff byte_pos = static_cast<std::streamoff>(layer_off + ck.base_elem * sizeof(float));
+    const std::streamsize byte_cnt = static_cast<std::streamsize>(ck.elems * sizeof(float));
     auto& acc = st.mod[int(mod)];
     if (acc.file_initialized) {
       f.seekg(byte_pos, std::ios::beg);
       if (!f.read(reinterpret_cast<char*>(h_disk_buf_.data()), byte_cnt))
         throw std::runtime_error("hessian::Capture: read failed on " + fpath.string());
-      for (std::size_t i = 0; i < chunk_elems; ++i) h_stage_[i] += h_disk_buf_[i];
+      for (std::size_t i = 0; i < ck.elems; ++i) h_stage_[i] += h_disk_buf_[i];
     } else if (acc.prior_tokens > 0) {
       f.seekg(byte_pos, std::ios::beg);
       if (!f.read(reinterpret_cast<char*>(h_disk_buf_.data()), byte_cnt))
         throw std::runtime_error("hessian::Capture: prior read failed on " + fpath.string());
       const double pt = static_cast<double>(acc.prior_tokens);
-      for (std::size_t i = 0; i < chunk_elems; ++i)
+      for (std::size_t i = 0; i < ck.elems; ++i)
         h_stage_[i] = static_cast<float>(double(h_stage_[i]) + double(h_disk_buf_[i]) * pt);
       std::size_t local_off = 0;
-      for (int row = r; row < r_end; ++row) {
+      for (int row = r; row < ck.row_end; ++row) {
         acc.sum_sq[row] += std::max(double(h_disk_buf_[local_off]), 0.0) * pt;
         local_off += std::size_t(dim - row);
       }
@@ -406,7 +435,7 @@ void Capture::flush_gram_to_disk(int layer_idx, Modality mod, cudaStream_t strea
     f.seekp(byte_pos, std::ios::beg);
     if (!f.write(reinterpret_cast<const char*>(h_stage_.data()), byte_cnt))
       throw std::runtime_error("hessian::Capture: write failed on " + fpath.string());
-    r = r_end;
+    r = ck.row_end;
   }
   st.mod[int(mod)].file_initialized = true;
 }
@@ -417,25 +446,7 @@ void Capture::record_rows(int layer_idx, Modality mod, const __nv_bfloat16* x_de
   const int dim = cfg_.layers[layer_idx].dim;
   auto& acc = states_[layer_idx].mod[int(mod)];
 
-  linear::dense_gemm(linear::DenseGemm{.w = x_dev,
-                                       .x = x_dev,
-                                       .y = d_gram_,
-                                       .m = dim,
-                                       .n = dim,
-                                       .k = rows,
-                                       .ab_type = CUDA_R_16BF,
-                                       .cd_type = CUDA_R_32F,
-                                       .compute = CUBLAS_COMPUTE_32F,
-                                       .ldx = dim,
-                                       .ldy = dim,
-                                       .alpha = 1.0f,
-                                       .beta = 0.0f,
-                                       .workspace = d_blas_ws_,
-                                       .workspace_bytes = blas_ws_bytes_,
-                                       .ldw = dim,
-                                       .trans_w = false,
-                                       .trans_x = true},
-                     stream);
+  launch_gram_gemm(x_dev, d_gram_, dim, rows, 0.0f, d_blas_ws_, blas_ws_bytes_, stream);
   CUDA_CHECK(cudaMemsetAsync(d_sum_sq_, 0, std::size_t(dim) * sizeof(double), stream));
   accum_sum_sq_f64_kernel<<<blocks_for(std::size_t(dim), k_threads), k_threads, 0, stream>>>(x_dev, d_sum_sq_, rows,
                                                                                              dim);
@@ -472,25 +483,7 @@ void Capture::record(int layer_idx, const __nv_bfloat16* x_dev, int rows, int ro
       if (first) {
         CUDA_CHECK(cudaMemsetAsync(d_sum_sq_, 0, std::size_t(dim) * sizeof(double), stream));
       }
-      linear::dense_gemm(linear::DenseGemm{.w = sub_x,
-                                           .x = sub_x,
-                                           .y = d_gram_,
-                                           .m = dim,
-                                           .n = dim,
-                                           .k = len,
-                                           .ab_type = CUDA_R_16BF,
-                                           .cd_type = CUDA_R_32F,
-                                           .compute = CUBLAS_COMPUTE_32F,
-                                           .ldx = dim,
-                                           .ldy = dim,
-                                           .alpha = 1.0f,
-                                           .beta = first ? 0.0f : 1.0f,
-                                           .workspace = d_blas_ws_,
-                                           .workspace_bytes = blas_ws_bytes_,
-                                           .ldw = dim,
-                                           .trans_w = false,
-                                           .trans_x = true},
-                         stream);
+      launch_gram_gemm(sub_x, d_gram_, dim, len, first ? 0.0f : 1.0f, d_blas_ws_, blas_ws_bytes_, stream);
       accum_sum_sq_f64_kernel<<<blocks_for(std::size_t(dim), k_threads), k_threads, 0, stream>>>(sub_x, d_sum_sq_, len,
                                                                                                  dim);
       CUDA_CHECK(cudaGetLastError());
@@ -554,25 +547,19 @@ void Capture::finalize_modality(Modality mod) {
 
     int r = 0;
     while (r < dim) {
-      const std::size_t base_elem = std::size_t(r) * dim - (std::size_t(r) * (r - 1)) / 2;
-      int r_end = r;
-      std::size_t chunk_elems = 0;
-      while (r_end < dim && chunk_elems + std::size_t(dim - r_end) <= stage_floats_) {
-        chunk_elems += std::size_t(dim - r_end);
-        ++r_end;
-      }
-      const std::streamoff byte_pos = static_cast<std::streamoff>(st.block_offset_bytes + base_elem * sizeof(float));
-      const std::streamsize byte_cnt = static_cast<std::streamsize>(chunk_elems * sizeof(float));
+      const TriChunk ck = next_upper_tri_chunk(r, dim, stage_floats_);
+      const std::streamoff byte_pos = static_cast<std::streamoff>(st.block_offset_bytes + ck.base_elem * sizeof(float));
+      const std::streamsize byte_cnt = static_cast<std::streamsize>(ck.elems * sizeof(float));
       f.seekg(byte_pos, std::ios::beg);
       if (!f.read(reinterpret_cast<char*>(h_stage_.data()), byte_cnt))
         throw std::runtime_error("hessian::Capture::finalize: read failed");
       const bool needs_scale = acc.file_initialized;
       if (needs_scale) {
-        for (std::size_t j = 0; j < chunk_elems; ++j) h_stage_[j] = static_cast<float>(double(h_stage_[j]) * inv_n);
+        for (std::size_t j = 0; j < ck.elems; ++j) h_stage_[j] = static_cast<float>(double(h_stage_[j]) * inv_n);
       }
 
       std::size_t local_off = 0;
-      for (int row = r; row < r_end; ++row) {
+      for (int row = r; row < ck.row_end; ++row) {
         const double h_diag = std::max(double(h_stage_[local_off]), 0.0);
         if (!needs_scale) acc.sum_sq[row] = h_diag * static_cast<double>(acc.tokens);
         const double h_rms = std::sqrt(h_diag);
@@ -582,14 +569,14 @@ void Capture::finalize_modality(Modality mod) {
       }
 
       if (cfg_.save_safetensors) {
-        std::memcpy(full_tri.data() + base_elem, h_stage_.data(), chunk_elems * sizeof(float));
+        std::memcpy(full_tri.data() + ck.base_elem, h_stage_.data(), ck.elems * sizeof(float));
       }
       if (needs_scale) {
         f.seekp(byte_pos, std::ios::beg);
         if (!f.write(reinterpret_cast<const char*>(h_stage_.data()), byte_cnt))
           throw std::runtime_error("hessian::Capture::finalize: write failed");
       }
-      r = r_end;
+      r = ck.row_end;
     }
 
     acc.diag_rms_rel_err = max_rel_err;

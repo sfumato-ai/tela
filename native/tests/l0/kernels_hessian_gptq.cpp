@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/safetensors.h"
+#include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/hessian_gptq.h"
 #include "kernels/linear/linear.h"
 #include "models/dit/hessian_capture.h"
@@ -568,6 +569,84 @@ void test_16layer_parity_and_nvfp4_and_av(Engine& eng, const std::filesystem::pa
   }
 }
 
+void test_synthetic_engine_and_guards(cudaStream_t stream) {
+  const int n = 512, k = 512;
+  Engine eng(n, k, 32);
+
+  Arena buf;
+  const std::size_t w_bytes = round_up(std::size_t(n) * k * sizeof(float), std::size_t(256));
+  const std::size_t h_bytes = round_up(std::size_t(k) * k * sizeof(double), std::size_t(256));
+  const std::size_t l_bytes = h_bytes;
+  const std::size_t x_bytes = round_up(std::size_t(k) * sizeof(__nv_bfloat16), std::size_t(256));
+  buf.resize(w_bytes + h_bytes + l_bytes + x_bytes);
+  auto* d_w = reinterpret_cast<float*>(buf.at(0));
+  auto* d_h = reinterpret_cast<double*>(buf.at(w_bytes));
+  auto* d_l = reinterpret_cast<double*>(buf.at(w_bytes + h_bytes));
+  auto* d_x = reinterpret_cast<__nv_bfloat16*>(buf.at(w_bytes + h_bytes + l_bytes));
+
+  {
+    std::vector<double> h_indef(std::size_t(k) * k, 0.0);
+    for (int i = 0; i < k; ++i) h_indef[std::size_t(i) * k + i] = (i == 0) ? -0.02 : 1.0;
+    CUDA_CHECK(cudaMemcpyAsync(d_h, h_indef.data(), std::size_t(k) * k * sizeof(double), cudaMemcpyHostToDevice, stream));
+    const CholeskyResult r = eng.cholesky_lower_f64(d_h, d_l, k, 0.01, stream);
+    check::require(r.damping_used >= 0.029, "cholesky retry damping must escalate above 0.01");
+  }
+
+  std::mt19937 rng(123);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<float> w(std::size_t(n) * k);
+  std::vector<__nv_bfloat16> xrms(k);
+  std::vector<double> col_s(k);
+  for (auto& v : w) v = dist(rng) * 0.05f;
+  for (int c = 0; c < k; ++c) {
+    const double s = (c < 16) ? 35.0 : ((c < 64) ? 2.0 : 0.05);
+    col_s[c] = s;
+    xrms[c] = __float2bfloat16_rn(static_cast<float>(s));
+  }
+  std::vector<double> h(std::size_t(k) * k, 0.0);
+  for (int i = 0; i < k; ++i) {
+    h[std::size_t(i) * k + i] = col_s[i] * col_s[i];
+    if (i + 1 < k) {
+      const double cov = 0.35 * col_s[i] * col_s[i + 1];
+      h[std::size_t(i) * k + (i + 1)] = cov;
+      h[std::size_t(i + 1) * k + i] = cov;
+    }
+  }
+  CUDA_CHECK(cudaMemcpyAsync(d_w, w.data(), w.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(d_h, h.data(), h.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(d_x, xrms.data(), xrms.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+  gpu::sync_setup(stream);
+
+  Int4Config icfg;
+  icfg.rank = 16;
+  icfg.outer_iters = 2;
+  const auto iout = eng.calibrate_int4_layer(d_w, d_x, d_h, n, k, icfg, stream);
+  check::require(std::isfinite(iout.final_rel_err) && iout.final_rel_err < iout.baseline_rtn_rel_err,
+                 "synthetic INT4 Full-Hessian GPTQ must beat RTN");
+
+  Nvfp4Config ncfg;
+  ncfg.rank = 16;
+  ncfg.outer_iters = 2;
+  ncfg.use_smooth = true;
+  ncfg.smooth_alpha = 0.5f;
+  const auto nout = eng.calibrate_nvfp4_layer(d_w, d_x, d_h, n, k, ncfg, stream);
+  check::require(std::isfinite(nout.final_rel_err) && nout.final_rel_err < nout.baseline_rtn_rel_err,
+                 "synthetic NVFP4 Schur-Replay GPTQ must beat 4/6 RTN");
+
+  Int4Config bad_grp = icfg;
+  bad_grp.group_size = 96;
+  check::require(!check::error_of([&] { eng.calibrate_int4_layer(d_w, d_x, d_h, n, k, bad_grp, stream); }).empty(),
+                 "unsupported group_size=96 must throw");
+  Int4Config bad_rank = icfg;
+  bad_rank.rank = 64;
+  check::require(!check::error_of([&] { eng.calibrate_int4_layer(d_w, d_x, d_h, n, k, bad_rank, stream); }).empty(),
+                 "rank > max_rank must throw");
+  check::require(!check::error_of([&] { eng.calibrate_nvfp4_layer(d_w, nullptr, d_h, n, k, ncfg, stream); }).empty(),
+                 "NVFP4 use_smooth with null x_rms must throw");
+  check::require(!check::error_of([&] { hess::read_manifest(check::scratch("no_such_hessian_dir")); }).empty(),
+                 "missing manifest.json must throw");
+}
+
 }
 
 int main() {
@@ -576,56 +655,34 @@ int main() {
     CUDA_CHECK(cudaStreamCreate(&stream));
 
     test_capture_and_av_scales(stream);
+    test_synthetic_engine_and_guards(stream);
 
-    const std::filesystem::path hess_dir = "/home/lurenss/h3-engine-data/r10/calib/hessians";
-    const std::filesystem::path ckpt_path =
-        "/home/lurenss/ComfyUI/models/diffusion_models/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors";
-    const std::filesystem::path act_path = [] {
-      for (const char* p : {"/tmp/r18_s18_02/src/native/assets/h3-act-scales.safetensors",
-                            "/home/lurenss/tela/native/assets/h3-act-scales.safetensors",
-                            "native/assets/h3-act-scales.safetensors"}) {
-        if (std::filesystem::exists(p)) return std::filesystem::path(p);
+    const std::filesystem::path hess_dir = os::env_var("H3_HESSIANS_DIR");
+    const std::filesystem::path ckpt_path = [] {
+      if (const std::string env = os::env_var("H3_CHECKPOINT"); !env.empty()) return std::filesystem::path(env);
+      try {
+        return check::checkpoint();
+      } catch (...) {
+        return std::filesystem::path{};
       }
-      return std::filesystem::path{};
     }();
-    const std::filesystem::path audio_act_path =
-        "/home/lurenss/h3-overnight-r13-data/audio_hessians/h3-act-scales-fl2va-audio.safetensors";
+    const std::filesystem::path act_path = [] {
+      if (const std::string env = os::env_var("H3_ACT_SCALES"); !env.empty()) return std::filesystem::path(env);
+      try {
+        return linear::int4::find_act_scales({});
+      } catch (...) {
+        return std::filesystem::path{};
+      }
+    }();
+    const std::filesystem::path audio_act_path = os::env_var("H3_AUDIO_ACT_SCALES");
 
     nlohmann::json report;
-    if (std::filesystem::exists(hess_dir / "manifest.json") && std::filesystem::exists(ckpt_path) && !act_path.empty()) {
+    if (!hess_dir.empty() && std::filesystem::exists(hess_dir / "manifest.json") && std::filesystem::exists(ckpt_path) &&
+        !act_path.empty()) {
       Engine eng(28672, 14336, 32);
       std::printf("[engine] VRAM=%.2f GiB\n", double(eng.vram_bytes()) / (1024.0 * 1024.0 * 1024.0));
       test_cholesky_retry_and_real_block0(eng, hess_dir, stream, report);
       test_16layer_parity_and_nvfp4_and_av(eng, ckpt_path, act_path, hess_dir, audio_act_path, stream, report);
-    } else {
-      Engine eng(512, 512, 16);
-      const int n = 512, k = 512;
-      std::mt19937 rng(123);
-      std::normal_distribution<float> dist(0.0f, 1.0f);
-      std::vector<float> w(std::size_t(n) * k);
-      std::vector<__nv_bfloat16> xrms(k);
-      std::vector<double> h(std::size_t(k) * k, 0.0);
-      for (auto& v : w) v = dist(rng) * 0.05f;
-      for (int i = 0; i < k; ++i) {
-        xrms[i] = __float2bfloat16_rn(1.0f + 0.1f * float(i % 7));
-        h[std::size_t(i) * k + i] = 1.0 + 0.05 * double(i % 13);
-      }
-      Arena buf;
-      buf.resize(std::size_t(n) * k * sizeof(float) + std::size_t(k) * k * sizeof(double) +
-                 std::size_t(k) * sizeof(__nv_bfloat16) + 1024);
-      auto* d_w = reinterpret_cast<float*>(buf.at(0));
-      auto* d_h = reinterpret_cast<double*>(buf.at(round_up(std::size_t(n) * k * sizeof(float), 256)));
-      auto* d_x = reinterpret_cast<__nv_bfloat16*>(
-          buf.at(round_up(std::size_t(n) * k * sizeof(float), 256) + round_up(std::size_t(k) * k * sizeof(double), 256)));
-      CUDA_CHECK(cudaMemcpyAsync(d_w, w.data(), w.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
-      CUDA_CHECK(cudaMemcpyAsync(d_h, h.data(), h.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
-      CUDA_CHECK(cudaMemcpyAsync(d_x, xrms.data(), xrms.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
-      gpu::sync_setup(stream);
-      Int4Config cfg;
-      cfg.rank = 16;
-      cfg.outer_iters = 2;
-      const auto out = eng.calibrate_int4_layer(d_w, d_x, d_h, n, k, cfg, stream);
-      check::require(out.final_rel_err < out.baseline_rtn_rel_err, "synthetic GPTQ must beat RTN");
     }
 
     if (const std::string json_out = os::env_var("H3_HESSIAN_BENCH_JSON"); !json_out.empty() && !report.empty()) {

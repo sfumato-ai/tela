@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/linear/blas.h"
+#include "kernels/linear/calib_common.cuh"
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/int4_common.cuh"
 #include "kernels/linear/linear.h"
@@ -663,18 +664,6 @@ __global__ void __launch_bounds__(k_quant_threads)
 }
 
 __global__ void __launch_bounds__(k_quant_threads)
-    weight_col_rms_kernel(const float* __restrict__ w, float* __restrict__ w_rms, int rows, int cols) {
-  const int col = blockIdx.x * k_quant_threads + threadIdx.x;
-  if (col >= cols) return;
-  double sum_sq = 0.0;
-  for (int r = 0; r < rows; ++r) {
-    const double v = double(w[std::size_t(r) * cols + col]);
-    sum_sq += v * v;
-  }
-  w_rms[col] = fmaxf(static_cast<float>(sqrt(sum_sq / double(rows))), 1e-5f);
-}
-
-__global__ void __launch_bounds__(k_quant_threads)
     compute_inv_gmeans_kernel(const __nv_bfloat16* __restrict__ x_rms, const float* __restrict__ w_rms, int cols,
                               float* __restrict__ inv_gmeans) {
   __shared__ double dsmem[k_quant_warps];
@@ -738,59 +727,6 @@ __global__ void __launch_bounds__(k_quant_threads)
 }
 
 __global__ void __launch_bounds__(k_quant_threads)
-    scale_cols_kernel(float* __restrict__ mat, const float* __restrict__ h_wt, int rows, int cols, bool invert) {
-  const std::size_t idx = std::size_t(blockIdx.x) * k_quant_threads + threadIdx.x;
-  const std::size_t total = std::size_t(rows) * cols;
-  if (idx >= total) return;
-  const int col = static_cast<int>(idx % std::size_t(cols));
-  const float s = h_wt[col];
-  mat[idx] = invert ? (mat[idx] / s) : (mat[idx] * s);
-}
-
-__global__ void __launch_bounds__(k_quant_threads)
-    factor_norms_kernel(const float* __restrict__ up, const float* __restrict__ dn, float* __restrict__ ratio, int n,
-                        int k, int rank) {
-  __shared__ double dsmem[k_quant_warps];
-  const int r = blockIdx.x;
-  if (r >= rank) return;
-  double su = 0.0, sd = 0.0;
-  for (int i = threadIdx.x; i < n; i += k_quant_threads) {
-    const double v = double(up[std::size_t(i) * rank + r]);
-    su += v * v;
-  }
-  for (int j = threadIdx.x; j < k; j += k_quant_threads) {
-    const double v = double(dn[std::size_t(r) * k + j]);
-    sd += v * v;
-  }
-  const double nu = sqrt(block_reduce(su, dsmem, SumOp{}));
-  const double nd = sqrt(block_reduce(sd, dsmem, SumOp{}));
-  if (threadIdx.x == 0) ratio[r] = (nu > 1e-12 && nd > 1e-12) ? static_cast<float>(sqrt(nd / nu)) : 1.0f;
-}
-
-__global__ void __launch_bounds__(k_quant_threads)
-    apply_balance_up_kernel(float* __restrict__ up, const float* __restrict__ ratio, int n, int rank) {
-  const std::size_t idx = std::size_t(blockIdx.x) * k_quant_threads + threadIdx.x;
-  if (idx >= std::size_t(n) * rank) return;
-  up[idx] *= ratio[idx % std::size_t(rank)];
-}
-
-__global__ void __launch_bounds__(k_quant_threads)
-    apply_balance_dn_kernel(float* __restrict__ dn, const float* __restrict__ ratio, int rank, int k) {
-  const std::size_t idx = std::size_t(blockIdx.x) * k_quant_threads + threadIdx.x;
-  if (idx >= std::size_t(rank) * k) return;
-  dn[idx] /= ratio[idx / std::size_t(k)];
-}
-
-__global__ void __launch_bounds__(k_quant_threads)
-    f32_to_bf16_roundtrip_kernel(float* __restrict__ data, __nv_bfloat16* __restrict__ dst_bf16, std::size_t count) {
-  const std::size_t idx = std::size_t(blockIdx.x) * k_quant_threads + threadIdx.x;
-  if (idx >= count) return;
-  const __nv_bfloat16 b = __float2bfloat16_rn(data[idx]);
-  dst_bf16[idx] = b;
-  data[idx] = __bfloat162float(b);
-}
-
-__global__ void __launch_bounds__(k_quant_threads)
     reduce_f64_kernel(const double* __restrict__ src, int count, double scale, double* __restrict__ dst) {
   __shared__ double dsmem[k_quant_warps];
   double acc = 0.0;
@@ -806,10 +742,9 @@ __global__ void __launch_bounds__(k_quant_threads)
   __shared__ float smem[k_quant_warps];
   __shared__ double dsmem[k_quant_warps];
   const int r = blockIdx.x, tid = threadIdx.x, blocks_per_row = cols / k_block_elems;
-  // Round to warp width (32) so __shfl_xor_sync(k_all_lanes, ...) never diverges on partial warps (e.g. K=5376 -> 336 blocks).
+  // Pad to warp width (32) so __shfl_xor_sync(k_all_lanes, ...) never diverges on partial warps.
   const int b_loop = (blocks_per_row + 31) & ~31;
 
-  // Unit-variance Student-t(nu=4): Z / sqrt(Gamma(2, 1)) with Gamma(2, 1) = -ln(u_a) - ln(u_b).
   auto gen_block = [&](int b, float (&x0)[16]) {
     const int col = b * k_block_elems;
     const std::uint32_t k0 = static_cast<std::uint32_t>(r) * 0x9E3779B9u + 0x13579BDFu;
@@ -1132,47 +1067,6 @@ __global__ void __launch_bounds__(k_quant_threads)
   linear[idx] = static_cast<std::uint8_t>((w >> (8 * (b & 3))) & 0xFFu);
 }
 
-void jacobi_sym_f64(std::vector<double>& a, std::vector<double>& v, std::vector<double>& evals, int q) {
-  v.assign(std::size_t(q) * q, 0.0);
-  for (int i = 0; i < q; ++i) v[std::size_t(i) * q + i] = 1.0;
-  double diag_scale = 0.0;
-  for (int i = 0; i < q; ++i) diag_scale = std::max(diag_scale, std::fabs(a[std::size_t(i) * q + i]));
-  const double tol = std::max(diag_scale * 1e-13, 1e-30);
-
-  for (int sweep = 0; sweep < 20; ++sweep) {
-    double max_off = 0.0;
-    for (int p = 0; p < q - 1; ++p) {
-      for (int r = p + 1; r < q; ++r) {
-        const double apr = a[std::size_t(p) * q + r];
-        const double aabs = std::fabs(apr);
-        max_off = std::max(max_off, aabs);
-        if (aabs <= tol) continue;
-        const double app = a[std::size_t(p) * q + p], arr = a[std::size_t(r) * q + r];
-        const double tau = (arr - app) / (2.0 * apr);
-        const double t = (tau >= 0.0 ? 1.0 : -1.0) / (std::fabs(tau) + std::sqrt(1.0 + tau * tau));
-        const double c = 1.0 / std::sqrt(1.0 + t * t), s = t * c;
-        for (int k = 0; k < q; ++k) {
-          if (k == p || k == r) continue;
-          const double akp = a[std::size_t(k) * q + p], akr = a[std::size_t(k) * q + r];
-          a[std::size_t(k) * q + p] = a[std::size_t(p) * q + k] = c * akp - s * akr;
-          a[std::size_t(k) * q + r] = a[std::size_t(r) * q + k] = s * akp + c * akr;
-        }
-        a[std::size_t(p) * q + p] = c * c * app - 2.0 * s * c * apr + s * s * arr;
-        a[std::size_t(r) * q + r] = s * s * app + 2.0 * s * c * apr + c * c * arr;
-        a[std::size_t(p) * q + r] = a[std::size_t(r) * q + p] = 0.0;
-        for (int k = 0; k < q; ++k) {
-          const double vkp = v[std::size_t(k) * q + p], vkr = v[std::size_t(k) * q + r];
-          v[std::size_t(k) * q + p] = c * vkp - s * vkr;
-          v[std::size_t(k) * q + r] = s * vkp + c * vkr;
-        }
-      }
-    }
-    if (max_off <= tol) break;
-  }
-  evals.resize(q);
-  for (int i = 0; i < q; ++i) evals[i] = a[std::size_t(i) * q + i];
-}
-
 struct HsvdBufs {
   int rows, cols, rank, q;
   float *d_r, *d_y, *d_q, *d_z, *d_b;
@@ -1188,19 +1082,7 @@ void orthonormalize_f32(const float* m_in, int rows_m, float* q_out, HsvdBufs& s
            stream);
   CUDA_CHECK(cudaMemcpyAsync(s.h_gram.data(), s.d_gram, std::size_t(q) * q * sizeof(float), cudaMemcpyDeviceToHost, stream));
   gpu::sync_download(stream);
-  for (int i = 0; i < q; ++i)
-    for (int j = 0; j < q; ++j)
-      s.a_f64[std::size_t(i) * q + j] = 0.5 * (double(s.h_gram[std::size_t(i) * q + j]) + double(s.h_gram[std::size_t(j) * q + i]));
-  jacobi_sym_f64(s.a_f64, s.v_f64, s.evals, q);
-  double max_ev = 0.0;
-  for (double ev : s.evals) max_ev = std::max(max_ev, ev);
-  const double cutoff = std::max(max_ev * 1e-12, 1e-30);
-  for (int i = 0; i < q; ++i) {
-    for (int j = 0; j < q; ++j) {
-      const double inv = s.evals[j] > cutoff ? (1.0 / std::sqrt(s.evals[j])) : 0.0;
-      s.h_t[std::size_t(i) * q + j] = static_cast<float>(s.v_f64[std::size_t(i) * q + j] * inv);
-    }
-  }
+  calib::gram_inv_sqrt_f32(s.h_gram, s.a_f64, s.v_f64, s.evals, s.h_t, q, false, 1e-12, 20);
   CUDA_CHECK(cudaMemcpyAsync(s.d_gram, s.h_t.data(), std::size_t(q) * q * sizeof(float), cudaMemcpyHostToDevice, stream));
   sgemm_rm(false, false, rows_m, q, q, 1.0f, m_in, q, s.d_gram, q, 0.0f, q_out, q, false, s.d_blas_ws, k_blas_ws_bytes,
            stream);
@@ -1210,7 +1092,7 @@ void run_hsvd_f32(float* w_res, const float* d_hwt, __nv_bfloat16* up_bf16, __nv
                   std::uint32_t salt, HsvdBufs& s, cudaStream_t stream) {
   const int n = s.rows, k = s.cols, rank = s.rank, q = s.q;
   const int nk_blks = static_cast<int>(div_up(std::size_t(n) * k, std::size_t(k_quant_threads)));
-  scale_cols_kernel<<<nk_blks, k_quant_threads, 0, stream>>>(w_res, d_hwt, n, k, false);
+  calib::scale_cols_f32_kernel<<<nk_blks, k_quant_threads, 0, stream>>>(w_res, d_hwt, n, k, false);
   const std::size_t rq_count = std::size_t(k) * q;
   const int rq_blks = static_cast<int>(div_up(div_up(rq_count, std::size_t(4)), std::size_t(k_quant_threads)));
   fill_gaussian_philox_kernel<<<rq_blks, k_quant_threads, 0, stream>>>(
@@ -1236,7 +1118,7 @@ void run_hsvd_f32(float* w_res, const float* d_hwt, __nv_bfloat16* up_bf16, __nv
   for (int i = 0; i < q; ++i)
     for (int j = 0; j < q; ++j)
       s.a_f64[std::size_t(i) * q + j] = 0.5 * (double(s.h_gram[std::size_t(i) * q + j]) + double(s.h_gram[std::size_t(j) * q + i]));
-  jacobi_sym_f64(s.a_f64, s.v_f64, s.evals, q);
+  calib::jacobi_sym_f64(s.a_f64, s.v_f64, s.evals, q, 20);
 
   std::vector<int> order(q);
   std::iota(order.begin(), order.end(), 0);
@@ -1263,13 +1145,13 @@ void run_hsvd_f32(float* w_res, const float* d_hwt, __nv_bfloat16* up_bf16, __nv
 
   const int rk_blks = static_cast<int>(div_up(std::size_t(rank) * k, std::size_t(k_quant_threads)));
   const int nr_blks = static_cast<int>(div_up(std::size_t(n) * rank, std::size_t(k_quant_threads)));
-  scale_cols_kernel<<<nk_blks, k_quant_threads, 0, stream>>>(w_res, d_hwt, n, k, true);
-  scale_cols_kernel<<<rk_blks, k_quant_threads, 0, stream>>>(s.d_dn_f32, d_hwt, rank, k, true);
-  factor_norms_kernel<<<rank, k_quant_threads, 0, stream>>>(s.d_up_f32, s.d_dn_f32, s.d_rnorm, n, k, rank);
-  apply_balance_up_kernel<<<nr_blks, k_quant_threads, 0, stream>>>(s.d_up_f32, s.d_rnorm, n, rank);
-  apply_balance_dn_kernel<<<rk_blks, k_quant_threads, 0, stream>>>(s.d_dn_f32, s.d_rnorm, rank, k);
-  f32_to_bf16_roundtrip_kernel<<<nr_blks, k_quant_threads, 0, stream>>>(s.d_up_f32, up_bf16, std::size_t(n) * rank);
-  f32_to_bf16_roundtrip_kernel<<<rk_blks, k_quant_threads, 0, stream>>>(s.d_dn_f32, dn_raw_bf16, std::size_t(rank) * k);
+  calib::scale_cols_f32_kernel<<<nk_blks, k_quant_threads, 0, stream>>>(w_res, d_hwt, n, k, true);
+  calib::scale_cols_f32_kernel<<<rk_blks, k_quant_threads, 0, stream>>>(s.d_dn_f32, d_hwt, rank, k, true);
+  calib::factor_norms_f32_kernel<false><<<rank, k_quant_threads, 0, stream>>>(s.d_up_f32, s.d_dn_f32, s.d_rnorm, n, k, rank);
+  calib::apply_balance_up_kernel<<<nr_blks, k_quant_threads, 0, stream>>>(s.d_up_f32, s.d_rnorm, n, rank);
+  calib::apply_balance_dn_kernel<<<rk_blks, k_quant_threads, 0, stream>>>(s.d_dn_f32, s.d_rnorm, rank, k);
+  calib::f32_to_bf16_roundtrip_kernel<<<nr_blks, k_quant_threads, 0, stream>>>(s.d_up_f32, up_bf16, std::size_t(n) * rank);
+  calib::f32_to_bf16_roundtrip_kernel<<<rk_blks, k_quant_threads, 0, stream>>>(s.d_dn_f32, dn_raw_bf16, std::size_t(rank) * k);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1710,7 +1592,7 @@ void calibrate_weight(const float* w, const __nv_bfloat16* x_rms, const Weight& 
   Bump bump = Bump::over(scratch.at(0), scratch.capacity());
   layout(bump);
 
-  weight_col_rms_kernel<<<col_blocks, k_quant_threads, 0, stream>>>(w, d_wrms, rows, cols);
+  calib::col_rms_f32_kernel<<<col_blocks, k_quant_threads, 0, stream>>>(w, d_wrms, rows, cols);
   compute_inv_gmeans_kernel<<<1, k_quant_threads, 0, stream>>>(x_rms, d_wrms, cols, d_inv_gm);
   CUDA_CHECK(cudaMemsetAsync(d_amax, 0, std::size_t(k_num_cands) * sizeof(unsigned), stream));
   CUDA_CHECK(cudaGetLastError());
@@ -1888,39 +1770,6 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
 
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, Path path) {
   dispatch_gemm(detail::EpilogueKind::dual_swiglu, x, w, y, {}, stream, path);
-}
-
-std::size_t swiglu_quantize_a8_scratch_bytes(int rows, int fc2_cols, int fc2_rank) {
-  if (rows < 0 || fc2_cols < 0 || (fc2_cols % 128) != 0)
-    throw std::invalid_argument("nvfp4a8 swiglu_quantize_a8_scratch_bytes: invalid dims");
-  validate_rank(fc2_rank, "nvfp4a8 swiglu_quantize_a8_scratch_bytes");
-  if (fc2_rank == 0 || rows == 0) return 0;
-  const std::size_t n_tiles = std::size_t(fc2_cols / 128);
-  return round_up(n_tiles * std::size_t(rows) * std::size_t(fc2_rank) * sizeof(float), std::size_t(256));
-}
-
-Coded multiply_swiglu_quantize_a8(const Coded& x, const Weight& fc1, const Weight& fc2, void* fc2_codes_mem,
-                                  void* scratch_f32, cudaStream_t stream) {
-  check_sm120_device();
-  if (x.rows < 0 || fc2.cols <= 0 || (fc2.cols % 128) != 0)
-    throw std::invalid_argument("nvfp4a8 multiply_swiglu_quantize_a8: invalid shape");
-  validate_hadamard(fc2.hadamard, "nvfp4a8 multiply_swiglu_quantize_a8");
-  validate_rank(fc2.rank, "nvfp4a8 multiply_swiglu_quantize_a8");
-  if (x.rows > 0 && (!fc2_codes_mem || !is_aligned_16(fc2_codes_mem)))
-    throw std::invalid_argument("nvfp4a8 multiply_swiglu_quantize_a8: fc2_codes_mem must be 16-byte aligned");
-  const Coded out = layout_coded(fc2_codes_mem, Input::plain, x.rows, fc2.cols, fc2.hadamard, Path::w4a8, fc2.rank);
-  if (x.rows > 0) {
-#if defined(H3_HAVE_SM120_ARCH)
-    detail::launch_swiglu_quantize_a8_120a(
-        x, fc1, fc2, static_cast<std::uint8_t*>(const_cast<void*>(out.codes)),
-        reinterpret_cast<std::uint16_t*>(const_cast<std::uint8_t*>(out.block_scale)), out.scale_stride,
-        static_cast<float*>(scratch_f32), const_cast<__nv_bfloat16*>(out.lora_t), stream);
-#else
-    (void)fc1; (void)scratch_f32; (void)stream;
-    throw std::runtime_error("nvfp4a8 multiply_swiglu_quantize_a8 was built without sm_120/sm_121 support");
-#endif
-  }
-  return out;
 }
 
 }

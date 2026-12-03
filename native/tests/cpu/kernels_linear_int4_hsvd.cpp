@@ -93,6 +93,16 @@ int main() {
     require(int4::compute_cache_key(a, {}, &def_opts) != int4::compute_cache_key(a, {}, &fixed_clip),
             "cache key must change when clip_w changes");
 
+    const auto hess_dir = tmp_dir / "hessians";
+    std::filesystem::create_directories(hess_dir);
+    write_tmp(hess_dir, "manifest.json", R"({"layers":[{"name":"blocks.0.attn.qkv_proj","dim":5376}]})");
+    int4::CalibrateOptions with_hess = def_opts;
+    with_hess.hessians_dir = hess_dir;
+    const std::string kh1 = int4::compute_cache_key(a, {}, &with_hess);
+    require(kh1 != int4::compute_cache_key(a, {}, &def_opts), "hessians_dir must invalidate cache key");
+    write_tmp(hess_dir, "manifest.json", R"({"layers":[{"name":"blocks.0.attn.qkv_proj","dim":5376,"tokens":99}]})");
+    require(int4::compute_cache_key(a, {}, &with_hess) != kh1, "manifest.json edit must invalidate cache key");
+
     const std::string kn0 = int4::compute_cache_key(a, "h3_nvfp4_sq_awq_4over6_v2|hadamard=none|");
     const std::string kn16 = int4::compute_cache_key(a, "h3_nvfp4_sq_awq_4over6_v2|hadamard=16|");
     require(kn0.size() == 16 && kn16.size() == 16, "nvfp4 cache key must be 16 hex chars");

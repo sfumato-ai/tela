@@ -21,9 +21,9 @@
 #include <vector>
 
 namespace h3::model::detail {
-std::filesystem::path resolve_nvfp4_act_scales(const std::filesystem::path& explicit_path,
-                                               const std::filesystem::path& checkpoint, bool is_image_model,
-                                               bool* used_fallback = nullptr);
+std::filesystem::path resolve_act_scales(const std::filesystem::path& explicit_path,
+                                         const std::filesystem::path& checkpoint, bool is_image_model,
+                                         bool* used_fallback = nullptr);
 std::string nvfp4_cache_tag(int hadamard, int svd_rank, int schema_version, std::string_view calibration);
 std::string build_nvfp4_cache_key(const std::filesystem::path& checkpoint, const lora::Stack& stack,
                                   const std::filesystem::path& act_scales_path,
@@ -183,29 +183,29 @@ void test_act_scales_resolution(const fs::path& dir) {
   write_bytes(explicit_scales, {9, 10, 11, 12});
 
   const std::string miss_err = error_of([&] {
-    model::detail::resolve_nvfp4_act_scales(dir / "does_not_exist.safetensors", ckpt_with_img, false);
+    model::detail::resolve_act_scales(dir / "does_not_exist.safetensors", ckpt_with_img, false);
   });
   require(miss_err.find("--act-scales") != std::string::npos,
           "missing explicit --act-scales must throw actionable error, got: " + miss_err);
 
   bool fallback = true;
-  const fs::path got_explicit = model::detail::resolve_nvfp4_act_scales(explicit_scales, ckpt_no_img, true, &fallback);
+  const fs::path got_explicit = model::detail::resolve_act_scales(explicit_scales, ckpt_no_img, true, &fallback);
   require(got_explicit == explicit_scales && !fallback, "explicit --act-scales must resolve directly without fallback");
 
   fallback = true;
-  const fs::path got_img = model::detail::resolve_nvfp4_act_scales({}, ckpt_with_img, true, &fallback);
+  const fs::path got_img = model::detail::resolve_act_scales({}, ckpt_with_img, true, &fallback);
   require(got_img == img_scales && !fallback, "H3-Image must pick adjacent h3-image-act-scales.safetensors");
 
   {
     EnvGuard g1("TELA_MODELS", empty_models.string());
     EnvGuard g2("H3_MODELS", empty_models.string());
     fallback = true;
-    const fs::path got_img_bundled = model::detail::resolve_nvfp4_act_scales({}, ckpt_no_img, true, &fallback);
+    const fs::path got_img_bundled = model::detail::resolve_act_scales({}, ckpt_no_img, true, &fallback);
     require(got_img_bundled.filename() == "h3-image-act-scales.safetensors" && !fallback,
             "H3-Image missing adjacent scales must auto-resolve bundled h3-image-act-scales.safetensors");
 
     fallback = true;
-    const fs::path got_vid = model::detail::resolve_nvfp4_act_scales({}, ckpt_with_img, false, &fallback);
+    const fs::path got_vid = model::detail::resolve_act_scales({}, ckpt_with_img, false, &fallback);
     require(got_vid.filename() == "h3-act-scales.safetensors" && !fallback,
             "Ref2VA video model must use h3-act-scales.safetensors without image probe");
   }
@@ -410,6 +410,11 @@ void test_reload_and_guards() {
   next.is_nvfp4_hadamard = true;
   require(needs_weight_reload(true, cur, next, nv4, nv4, no_loras, no_loras),
           "changing is_nvfp4_hadamard must trigger reload");
+
+  next = cur;
+  next.hessians = "calib_hessians";
+  require(needs_weight_reload(true, cur, next, nv4, nv4, no_loras, no_loras),
+          "changing hessians dir must trigger reload");
 
   const std::vector<lora::File> fold_a = {{"a.safetensors", 1.0f, lora::Apply::fold}};
   const std::vector<lora::File> branch_a = {{"a.safetensors", 1.0f, lora::Apply::branch}};

@@ -309,14 +309,18 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
   const GraphPerfSnapshot saved_perf = take_perf_snapshot();
   set_perf_fusions({});
 
-  const cudaError_t begin_err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
-  if (begin_err != cudaSuccess) {
+  const auto fallback_eager = [&](const char* note, bool restore_perf) {
     (void)cudaGetLastError();
-    set_perf_fusions(saved_perf);
+    if (restore_perf) set_perf_fusions(saved_perf);
     const bool warn = attention.cuda_graph == plan::CudaGraph::on;
     perf::state().cuda_graph.record_off("capture_failed", warn);
-    if (warn) perf::state().note("cuda_graph", cudaGetErrorName(begin_err));
+    if (warn) perf::state().note("cuda_graph", note);
     run_eager(ctx, true);
+  };
+
+  const cudaError_t begin_err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+  if (begin_err != cudaSuccess) {
+    fallback_eager(cudaGetErrorName(begin_err), true);
     return;
   }
 
@@ -338,12 +342,7 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
       cudaGraph_t discarded = nullptr;
       end_err = cudaStreamEndCapture(stream, &discarded);
       if (discarded) cudaGraphDestroy(discarded);
-      (void)cudaGetLastError();
-      set_perf_fusions(saved_perf);
-      const bool warn = attention.cuda_graph == plan::CudaGraph::on;
-      perf::state().cuda_graph.record_off("capture_failed", warn);
-      if (warn) perf::state().note("cuda_graph", end_err != cudaSuccess ? cudaGetErrorName(end_err) : "capture_error");
-      run_eager(ctx, true);
+      fallback_eager(end_err != cudaSuccess ? cudaGetErrorName(end_err) : "capture_error", true);
       return;
     }
     cap_guard.disarm();
@@ -354,22 +353,14 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
   set_perf_fusions(saved_perf);
 
   if (end_err != cudaSuccess || captured.graph == nullptr) {
-    (void)cudaGetLastError();
-    const bool warn = attention.cuda_graph == plan::CudaGraph::on;
-    perf::state().cuda_graph.record_off("capture_failed", warn);
-    if (warn) perf::state().note("cuda_graph", cudaGetErrorName(end_err));
-    run_eager(ctx, true);
+    fallback_eager(cudaGetErrorName(end_err), false);
     return;
   }
 
   cudaGraphExec_t exec = nullptr;
   const cudaError_t inst_err = cudaGraphInstantiate(&exec, captured.graph, 0);
   if (inst_err != cudaSuccess || exec == nullptr) {
-    (void)cudaGetLastError();
-    const bool warn = attention.cuda_graph == plan::CudaGraph::on;
-    perf::state().cuda_graph.record_off("capture_failed", warn);
-    if (warn) perf::state().note("cuda_graph", cudaGetErrorName(inst_err));
-    run_eager(ctx, true);
+    fallback_eager(cudaGetErrorName(inst_err), false);
     return;
   }
 

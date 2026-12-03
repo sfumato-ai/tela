@@ -48,9 +48,7 @@ struct CacheKeyInputs {
 };
 
 CalibrateOptions default_calibrate_options();
-int calibration_group_size();
 int calibration_rank_for_block(int block_idx, int total_blocks);
-float calibration_clip_w();
 
 std::string compute_cache_key(const CacheKeyInputs& in, std::string_view tag_override = {},
                               const CalibrateOptions* opts_override = nullptr);

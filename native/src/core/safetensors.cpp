@@ -60,6 +60,15 @@ bool byte_size_checked(const std::vector<std::int64_t>& shape, std::size_t elem_
   return true;
 }
 
+const TensorView& require_elems(const Safetensors& file, std::string_view name, std::size_t count,
+                                std::size_t elem_bytes) {
+  const TensorView& v = file.at(name);
+  if (v.bytes != count * elem_bytes)
+    throw std::runtime_error(std::string(name) + ": got " + std::to_string(v.bytes) + " bytes, expected " +
+                             std::to_string(count * elem_bytes));
+  return v;
+}
+
 }
 
 Safetensors::Safetensors(const std::filesystem::path& file) : file_(file) {
@@ -300,18 +309,6 @@ void SafetensorsStreamWriter::finish() {
   fp_ = nullptr;
   publish_atomic(tmp_path_, final_path_);
   finished_ = true;
-}
-
-namespace {
-
-const TensorView& require_elems(const Safetensors& file, std::string_view name, std::size_t count, std::size_t elem_bytes) {
-  const TensorView& v = file.at(name);
-  if (v.bytes != count * elem_bytes)
-    throw std::runtime_error(std::string(name) + ": got " + std::to_string(v.bytes) + " bytes, expected " +
-                             std::to_string(count * elem_bytes));
-  return v;
-}
-
 }
 
 void read_into(const Safetensors& file, std::string_view name, float* dst, std::size_t count) {

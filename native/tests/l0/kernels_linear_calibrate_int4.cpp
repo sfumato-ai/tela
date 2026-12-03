@@ -19,7 +19,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -267,6 +266,38 @@ void test_monotonic_and_l2_ablation(cudaStream_t stream) {
   require(e_full < e_clip, "Diag-Hadamard-Block256 GPTQ must strictly beat weighted RTN on non-uniform channels");
 }
 
+void test_h3_width_and_guards(cudaStream_t stream) {
+  constexpr int k_n = 512, k_k = 5376;
+  Random rng(404);
+  std::vector<float> w(std::size_t(k_n) * k_k);
+  for (float& v : w) v = static_cast<float>(0.03 * gaussian(rng));
+  std::vector<__nv_bfloat16> x_rms(k_k);
+  for (int c = 0; c < k_k; ++c) x_rms[c] = __float2bfloat16_rn((c % 256 < 8) ? 18.0f : 0.4f);
+
+  int4::CalibrateOptions def_opts{};
+  const CalibHostOut out = run_calibrator(w, x_rms, k_n, k_k, def_opts, 3, stream);
+  check_finite_and_bounded(out, 50.f);
+  require(out.iter_errs.size() == 3 && out.iter_errs[2] <= out.iter_errs[0] * 1.001,
+          "H3-width K=5376 calibration must converge cleanly");
+
+  Buffer<float> d_w(std::vector<float>(std::size_t(256) * 512, 0.01f));
+  Buffer<__nv_bfloat16> d_x(std::vector<__nv_bfloat16>(512, __float2bfloat16_rn(1.0f)));
+  Buffer<std::byte> d_out(int4::weight_bytes(256, 512, 32, 256));
+  int4::Calibrator cal(256, 512, 32, def_opts);
+  Weight bad_rank = int4::place_weight(d_out.pointer, 256, 512, 32, 256);
+  bad_rank.rank = 64;
+  require(!check::error_of([&] { cal.calibrate_layer(d_w.pointer, d_x.pointer, 256, 512, 0, bad_rank, stream); }).empty(),
+          "rank > calibrator max rank must throw");
+  Weight bad_grp = int4::place_weight(d_out.pointer, 256, 512, 32, 256);
+  bad_grp.group_size = 96;
+  require(!check::error_of([&] { cal.calibrate_layer(d_w.pointer, d_x.pointer, 256, 512, 0, bad_grp, stream); }).empty(),
+          "unsupported group_size=96 must throw");
+  Weight ok_w = int4::place_weight(d_out.pointer, 256, 512, 32, 256);
+  require(!check::error_of([&] { cal.calibrate_layer(d_w.pointer, d_x.pointer, 256, 384, 0, ok_w, stream); }).empty(),
+          "k not divisible by group_size must throw");
+  std::printf("  h3_width_5376_and_guards: ok\n");
+}
+
 std::vector<float> load_int8_or_bf16_layer(const Safetensors& ckpt, const std::string& pfx, int& n, int& k,
                                            cudaStream_t stream) {
   std::string base = "model.diffusion_model." + pfx;
@@ -493,6 +524,7 @@ int main(int argc, char** argv) {
         test_blowup_regression(stream);
         test_rank_deficient_quasar(stream);
         test_monotonic_and_l2_ablation(stream);
+        test_h3_width_and_guards(stream);
       }
     } catch (...) {
       cudaStreamDestroy(stream);

@@ -5,16 +5,16 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "core/sha256.h"
 #include "kernels/linear/blas.h"
+#include "kernels/linear/calib_common.cuh"
 #include "kernels/linear/int4_common.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
-#include <cstring>
 #include <format>
 #include <fstream>
 #include <limits>
@@ -28,108 +28,6 @@ namespace {
 constexpr int k_svd_oversample = 32;
 constexpr int k_svd_niter = 6;
 constexpr int k_gptq_rows_per_cta = 16;
-
-class Sha256 {
- public:
-  Sha256() { reset(); }
-
-  void update(const void* data, std::size_t len) {
-    const auto* p = static_cast<const std::uint8_t*>(data);
-    total_bits_ += std::uint64_t(len) * 8;
-    while (len > 0) {
-      const std::size_t take = std::min(len, 64 - buf_len_);
-      std::memcpy(buf_ + buf_len_, p, take);
-      buf_len_ += take;
-      p += take;
-      len -= take;
-      if (buf_len_ == 64) {
-        transform(buf_);
-        buf_len_ = 0;
-      }
-    }
-  }
-
-  void update_str(std::string_view s) { update(s.data(), s.size()); }
-
-  std::array<std::uint8_t, 32> digest() {
-    buf_[buf_len_++] = 0x80;
-    if (buf_len_ > 56) {
-      std::memset(buf_ + buf_len_, 0, 64 - buf_len_);
-      transform(buf_);
-      buf_len_ = 0;
-    }
-    std::memset(buf_ + buf_len_, 0, 56 - buf_len_);
-    for (int i = 0; i < 8; ++i) buf_[56 + i] = static_cast<std::uint8_t>(total_bits_ >> (56 - 8 * i));
-    transform(buf_);
-    std::array<std::uint8_t, 32> out{};
-    for (int i = 0; i < 8; ++i) {
-      out[4 * i + 0] = static_cast<std::uint8_t>(h_[i] >> 24);
-      out[4 * i + 1] = static_cast<std::uint8_t>(h_[i] >> 16);
-      out[4 * i + 2] = static_cast<std::uint8_t>(h_[i] >> 8);
-      out[4 * i + 3] = static_cast<std::uint8_t>(h_[i]);
-    }
-    return out;
-  }
-
-  std::string hex16() {
-    const auto d = digest();
-    static constexpr char k_hex[] = "0123456789abcdef";
-    std::string out(16, 0);
-    for (int i = 0; i < 8; ++i) {
-      out[2 * i] = k_hex[d[i] >> 4];
-      out[2 * i + 1] = k_hex[d[i] & 0xF];
-    }
-    return out;
-  }
-
- private:
-  static std::uint32_t rotr(std::uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
-
-  void reset() {
-    h_ = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
-    buf_len_ = 0;
-    total_bits_ = 0;
-  }
-
-  void transform(const std::uint8_t block[64]) {
-    static constexpr std::uint32_t k[64] = {
-        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
-    std::uint32_t w[64];
-    for (int i = 0; i < 16; ++i)
-      w[i] = (std::uint32_t(block[4 * i]) << 24) | (std::uint32_t(block[4 * i + 1]) << 16) |
-             (std::uint32_t(block[4 * i + 2]) << 8) | std::uint32_t(block[4 * i + 3]);
-    for (int i = 16; i < 64; ++i) {
-      const std::uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-      const std::uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    std::uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3], e = h_[4], f = h_[5], g = h_[6], h = h_[7];
-    for (int i = 0; i < 64; ++i) {
-      const std::uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-      const std::uint32_t ch = (e & f) ^ ((~e) & g);
-      const std::uint32_t t1 = h + S1 + ch + k[i] + w[i];
-      const std::uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-      const std::uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-      const std::uint32_t t2 = S0 + maj;
-      h = g; g = f; f = e; e = d + t1;
-      d = c; c = b; b = a; a = t1 + t2;
-    }
-    h_[0] += a; h_[1] += b; h_[2] += c; h_[3] += d;
-    h_[4] += e; h_[5] += f; h_[6] += g; h_[7] += h;
-  }
-
-  std::array<std::uint32_t, 8> h_{};
-  std::uint8_t buf_[64]{};
-  std::size_t buf_len_ = 0;
-  std::uint64_t total_bits_ = 0;
-};
 
 void hash_file_head_tail(Sha256& sha, const std::filesystem::path& path) {
   std::ifstream f(path, std::ios::binary);
@@ -168,98 +66,6 @@ void hash_file_full(Sha256& sha, const std::filesystem::path& path) {
   if (f.bad()) throw std::runtime_error("calibrate_int4: read error on " + path.string());
 }
 
-void jacobi_sym_f64(std::vector<double>& a, std::vector<double>& v, std::vector<double>& evals, int q) {
-  v.assign(std::size_t(q) * q, 0.0);
-  for (int i = 0; i < q; ++i) v[std::size_t(i) * q + i] = 1.0;
-
-  double diag_scale = 0.0;
-  for (int i = 0; i < q; ++i) diag_scale = std::max(diag_scale, std::fabs(a[std::size_t(i) * q + i]));
-  const double tol = std::max(diag_scale * 1e-13, 1e-30);
-
-  for (int sweep = 0; sweep < 20; ++sweep) {
-    double max_off = 0.0;
-    for (int p = 0; p < q - 1; ++p) {
-      for (int r = p + 1; r < q; ++r) {
-        const double apr = a[std::size_t(p) * q + r];
-        const double aabs = std::fabs(apr);
-        max_off = std::max(max_off, aabs);
-        if (aabs <= tol) continue;
-
-        const double app = a[std::size_t(p) * q + p];
-        const double arr = a[std::size_t(r) * q + r];
-        const double tau = (arr - app) / (2.0 * apr);
-        const double t = (tau >= 0.0 ? 1.0 : -1.0) / (std::fabs(tau) + std::sqrt(1.0 + tau * tau));
-        const double c = 1.0 / std::sqrt(1.0 + t * t);
-        const double s = t * c;
-
-        for (int k = 0; k < q; ++k) {
-          if (k == p || k == r) continue;
-          const double akp = a[std::size_t(k) * q + p];
-          const double akr = a[std::size_t(k) * q + r];
-          const double nkp = c * akp - s * akr;
-          const double nkr = s * akp + c * akr;
-          a[std::size_t(k) * q + p] = a[std::size_t(p) * q + k] = nkp;
-          a[std::size_t(k) * q + r] = a[std::size_t(r) * q + k] = nkr;
-        }
-        a[std::size_t(p) * q + p] = c * c * app - 2.0 * s * c * apr + s * s * arr;
-        a[std::size_t(r) * q + r] = s * s * app + 2.0 * s * c * apr + c * c * arr;
-        a[std::size_t(p) * q + r] = a[std::size_t(r) * q + p] = 0.0;
-
-        for (int k = 0; k < q; ++k) {
-          const double vkp = v[std::size_t(k) * q + p];
-          const double vkr = v[std::size_t(k) * q + r];
-          v[std::size_t(k) * q + p] = c * vkp - s * vkr;
-          v[std::size_t(k) * q + r] = s * vkp + c * vkr;
-        }
-      }
-    }
-    if (max_off <= tol) break;
-  }
-  evals.resize(q);
-  for (int i = 0; i < q; ++i) evals[i] = a[std::size_t(i) * q + i];
-}
-
-bool cholesky_inv_upper_f64(const std::vector<double>& a, std::vector<double>& r_inv, int q) {
-  double max_diag = 0.0;
-  for (int i = 0; i < q; ++i) max_diag = std::max(max_diag, a[std::size_t(i) * q + i]);
-  const double cutoff = std::max(max_diag * 1e-12, 1e-30);
-  std::vector<double> r(std::size_t(q) * q, 0.0);
-  for (int i = 0; i < q; ++i) {
-    for (int j = i; j < q; ++j) {
-      double s = a[std::size_t(i) * q + j];
-      for (int p = 0; p < i; ++p) s -= r[std::size_t(p) * q + i] * r[std::size_t(p) * q + j];
-      if (i == j) {
-        if (!(s > cutoff)) return false;
-        r[std::size_t(i) * q + i] = std::sqrt(s);
-      } else {
-        r[std::size_t(i) * q + j] = s / r[std::size_t(i) * q + i];
-      }
-    }
-  }
-  r_inv.assign(std::size_t(q) * q, 0.0);
-  for (int i = 0; i < q; ++i) {
-    r_inv[std::size_t(i) * q + i] = 1.0 / r[std::size_t(i) * q + i];
-    for (int j = i + 1; j < q; ++j) {
-      double s = 0.0;
-      for (int p = i; p < j; ++p) s += r_inv[std::size_t(i) * q + p] * r[std::size_t(p) * q + j];
-      r_inv[std::size_t(i) * q + j] = -s / r[std::size_t(j) * q + j];
-    }
-  }
-  return true;
-}
-
-__global__ void col_rms_kernel(const float* __restrict__ w, float* __restrict__ w_rms, int n, int k) {
-  const int col = blockIdx.x * blockDim.x + threadIdx.x;
-  if (col >= k) return;
-  double sum_sq = 0.0;
-  for (int r = 0; r < n; ++r) {
-    const double v = double(w[std::size_t(r) * k + col]);
-    sum_sq += v * v;
-  }
-  const float rms = static_cast<float>(std::sqrt(sum_sq / double(n)));
-  w_rms[col] = fmaxf(rms, 1e-5f);
-}
-
 __global__ void build_smooth_kernel(const __nv_bfloat16* __restrict__ x_rms_bf16, const float* __restrict__ w_rms,
                                     __nv_bfloat16* __restrict__ smooth_bf16, int k, float alpha) {
   const int col = blockIdx.x * blockDim.x + threadIdx.x;
@@ -280,39 +86,9 @@ __global__ void apply_smooth_weight_kernel(float* __restrict__ w, const __nv_bfl
   w[idx] *= __bfloat162float(smooth_bf16[col]);
 }
 
-__device__ __forceinline__ std::uint32_t pcg32(std::uint64_t key) {
-  std::uint32_t state = static_cast<std::uint32_t>(key ^ (key >> 32)) * 747796405u + 2891336453u;
-  std::uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-  return (word >> 22u) ^ word;
-}
-
-__global__ void fill_gaussian_kernel(float* __restrict__ out, std::size_t count, std::uint64_t seed) {
-  const std::size_t pair = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t i0 = pair * 2;
-  if (i0 >= count) return;
-  const std::uint32_t r0 = pcg32(seed + pair * 2 + 1);
-  const std::uint32_t r1 = pcg32(seed + pair * 2 + 2);
-  const float u1 = fmaxf((float(r0 >> 8) + 0.5f) * 0x1.0p-24f, 1e-7f);
-  const float u2 = (float(r1 >> 8) + 0.5f) * 0x1.0p-24f;
-  const float rad = sqrtf(-2.f * logf(u1));
-  const float ang = 6.283185307179586f * u2;
-  out[i0] = rad * cosf(ang);
-  if (i0 + 1 < count) out[i0 + 1] = rad * sinf(ang);
-}
-
-__global__ void f32_to_bf16_roundtrip_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst_bf16,
-                                             float* __restrict__ dst_f32, std::size_t count) {
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= count) return;
-  const __nv_bfloat16 b = __float2bfloat16_rn(src[idx]);
-  dst_bf16[idx] = b;
-  if (dst_f32) dst_f32[idx] = __bfloat162float(b);
-}
-
 __global__ void build_hessian_weight_kernel(const __nv_bfloat16* __restrict__ x_rms_bf16,
                                             const __nv_bfloat16* __restrict__ smooth_bf16,
                                             float* __restrict__ hweight, int k, float gamma, float damping) {
-  __shared__ double sh_sum[256];
   const int tid = threadIdx.x;
   const bool is_unit_gamma = fabsf(gamma - 1.f) < 1e-6f;
   double local_sum = 0.0;
@@ -321,17 +97,10 @@ __global__ void build_hessian_weight_kernel(const __nv_bfloat16* __restrict__ x_
       const double xr = fmax(double(__bfloat162float(x_rms_bf16[col])), 1e-5);
       const double sm = fmax(double(__bfloat162float(smooth_bf16[col])), 1e-5);
       const double ratio = xr / sm;
-      const double h = is_unit_gamma ? (ratio * ratio) : pow(ratio, 2.0 * double(gamma));
-      local_sum += h;
+      local_sum += is_unit_gamma ? (ratio * ratio) : pow(ratio, 2.0 * double(gamma));
     }
   }
-  sh_sum[tid] = local_sum;
-  __syncthreads();
-  for (int s = 128; s > 0; s >>= 1) {
-    if (tid < s) sh_sum[tid] += sh_sum[tid + s];
-    __syncthreads();
-  }
-  const double mean_h = fmax(sh_sum[0] / double(k), 1e-30);
+  const double mean_h = fmax(calib::block_sum_256_f64(local_sum) / double(k), 1e-30);
   const double inv_mean = 1.0 / mean_h;
   const double lam = fmax(double(damping), 1e-6);
   for (int col = tid; col < k; col += 256) {
@@ -348,60 +117,6 @@ __global__ void build_hessian_weight_kernel(const __nv_bfloat16* __restrict__ x_
   }
 }
 
-__global__ void scale_cols_kernel(float* __restrict__ mat, const float* __restrict__ col_scale, int rows, int cols,
-                                  bool invert) {
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t total = std::size_t(rows) * cols;
-  if (idx >= total) return;
-  const float s = col_scale[idx % std::size_t(cols)];
-  mat[idx] = invert ? (mat[idx] / s) : (mat[idx] * s);
-}
-
-__global__ void factor_norms_kernel(const float* __restrict__ up, const float* __restrict__ dn, float* __restrict__ out,
-                                    int n, int k, int rank) {
-  const int r = blockIdx.x;
-  if (r >= rank) return;
-  double sum_up = 0.0, sum_dn = 0.0;
-  for (int i = threadIdx.x; i < n; i += blockDim.x) {
-    const double v = double(up[std::size_t(i) * rank + r]);
-    sum_up += v * v;
-  }
-  for (int c = threadIdx.x; c < k; c += blockDim.x) {
-    const double v = double(dn[std::size_t(r) * k + c]);
-    sum_dn += v * v;
-  }
-  __shared__ double sh_up[256], sh_dn[256];
-  sh_up[threadIdx.x] = sum_up;
-  sh_dn[threadIdx.x] = sum_dn;
-  __syncthreads();
-  for (int s = 128; s > 0; s >>= 1) {
-    if (threadIdx.x < s) {
-      sh_up[threadIdx.x] += sh_up[threadIdx.x + s];
-      sh_dn[threadIdx.x] += sh_dn[threadIdx.x + s];
-    }
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) {
-    const double nu = std::sqrt(sh_up[0]);
-    const double nd = std::sqrt(sh_dn[0]);
-    float alpha = 1.f;
-    if (nu > 1e-12 && nd > 1e-12) alpha = fminf(fmaxf(static_cast<float>(std::sqrt(nd / nu)), 1e-3f), 1e3f);
-    out[r] = alpha;
-  }
-}
-
-__global__ void apply_balance_up_kernel(float* __restrict__ up, const float* __restrict__ alpha, int n, int rank) {
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= std::size_t(n) * rank) return;
-  up[idx] *= alpha[idx % std::size_t(rank)];
-}
-
-__global__ void apply_balance_dn_kernel(float* __restrict__ dn, const float* __restrict__ alpha, int rank, int k) {
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= std::size_t(rank) * k) return;
-  dn[idx] /= alpha[idx / std::size_t(k)];
-}
-
 __global__ void weighted_mse_kernel(const float* __restrict__ res, const float* __restrict__ hweight, int n, int k,
                                     double* __restrict__ err_out) {
   const std::size_t total = std::size_t(n) * k;
@@ -412,14 +127,8 @@ __global__ void weighted_mse_kernel(const float* __restrict__ res, const float* 
     const double v = double(res[idx]) * w;
     acc += v * v;
   }
-  __shared__ double sh[256];
-  sh[threadIdx.x] = acc;
-  __syncthreads();
-  for (int s = 128; s > 0; s >>= 1) {
-    if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) atomicAdd(err_out, sh[0]);
+  const double block_total = calib::block_sum_256_f64(acc);
+  if (threadIdx.x == 0) atomicAdd(err_out, block_total);
 }
 
 template <int GroupSize>
@@ -736,8 +445,6 @@ CalibrateOptions default_calibrate_options() {
   return cfg;
 }
 
-int calibration_group_size() { return default_calibrate_options().group_size; }
-
 int calibration_rank_for_block(int block_idx, int total_blocks) {
   const CalibrateOptions cfg = default_calibrate_options();
   if (cfg.boundary_rank != cfg.rank &&
@@ -745,8 +452,6 @@ int calibration_rank_for_block(int block_idx, int total_blocks) {
     return cfg.boundary_rank;
   return cfg.rank;
 }
-
-float calibration_clip_w() { return default_calibrate_options().clip_w; }
 
 std::string compute_cache_key(const CacheKeyInputs& in, std::string_view tag_override,
                               const CalibrateOptions* opts_override) {
@@ -869,25 +574,7 @@ void Calibrator::orthonormalize(const float* m_in, int rows, float* q_out, SvdSc
   sgemm_rm(true, false, q, q, rows, 1.f, m_in, q, m_in, q, 0.f, s.d_gram, q, false, d_blas_ws_, blas_ws_bytes_, stream);
   CUDA_CHECK(cudaMemcpyAsync(s.h_gram.data(), s.d_gram, std::size_t(q) * q * sizeof(float), cudaMemcpyDeviceToHost, stream));
   gpu::sync_download(stream);
-  for (int i = 0; i < q; ++i)
-    for (int j = 0; j < q; ++j)
-      s.a_f64[std::size_t(i) * q + j] =
-          0.5 * (double(s.h_gram[std::size_t(i) * q + j]) + double(s.h_gram[std::size_t(j) * q + i]));
-
-  if (cholesky_inv_upper_f64(s.a_f64, s.v_f64, q)) {
-    for (std::size_t i = 0; i < std::size_t(q) * q; ++i) s.h_t[i] = static_cast<float>(s.v_f64[i]);
-  } else {
-    jacobi_sym_f64(s.a_f64, s.v_f64, s.evals, q);
-    double max_ev = 0.0;
-    for (double ev : s.evals) max_ev = std::max(max_ev, ev);
-    const double cutoff = std::max(max_ev * 1e-12, 1e-30);
-    for (int i = 0; i < q; ++i) {
-      for (int j = 0; j < q; ++j) {
-        const double inv = s.evals[j] > cutoff ? (1.0 / std::sqrt(s.evals[j])) : 0.0;
-        s.h_t[std::size_t(i) * q + j] = static_cast<float>(s.v_f64[std::size_t(i) * q + j] * inv);
-      }
-    }
-  }
+  calib::gram_inv_sqrt_f32(s.h_gram, s.a_f64, s.v_f64, s.evals, s.h_t, q, true, 1e-12, 20);
   CUDA_CHECK(cudaMemcpyAsync(s.d_gram, s.h_t.data(), std::size_t(q) * q * sizeof(float), cudaMemcpyHostToDevice, stream));
   sgemm_rm(false, false, rows, q, q, 1.f, m_in, q, s.d_gram, q, 0.f, q_out, q, false, d_blas_ws_, blas_ws_bytes_, stream);
 }
@@ -896,11 +583,12 @@ void Calibrator::run_randomized_svd(float* w_fp32, __nv_bfloat16* up_dev, int la
                                     std::uint64_t seed_salt, SvdScratch& s, cudaStream_t stream) {
   const int n = s.n, k = s.k, rank = s.rank, q = s.q;
   if (s.use_hessian) {
-    scale_cols_kernel<<<blocks_for(std::size_t(n) * k, 256), 256, 0, stream>>>(w_fp32, d_hweight_, n, k, false);
+    calib::scale_cols_f32_kernel<<<blocks_for(std::size_t(n) * k, 256), 256, 0, stream>>>(w_fp32, d_hweight_, n, k,
+                                                                                           false);
     CUDA_CHECK(cudaGetLastError());
   }
   const std::size_t count = std::size_t(k) * q;
-  fill_gaussian_kernel<<<blocks_for((count + 1) / 2, 256), 256, 0, stream>>>(
+  calib::fill_gaussian_f32_kernel<<<blocks_for((count + 1) / 2, 256), 256, 0, stream>>>(
       d_r_, count, 0x9e3779b97f4a7c15ull * std::uint64_t(layer_idx + 1) + seed_salt);
   CUDA_CHECK(cudaGetLastError());
 
@@ -924,7 +612,7 @@ void Calibrator::run_randomized_svd(float* w_fp32, __nv_bfloat16* up_dev, int la
     for (int j = 0; j < q; ++j)
       s.a_f64[std::size_t(i) * q + j] =
           0.5 * (double(s.h_gram[std::size_t(i) * q + j]) + double(s.h_gram[std::size_t(j) * q + i]));
-  jacobi_sym_f64(s.a_f64, s.v_f64, s.evals, q);
+  calib::jacobi_sym_f64(s.a_f64, s.v_f64, s.evals, q, 20);
 
   std::vector<int> order(q);
   std::iota(order.begin(), order.end(), 0);
@@ -952,17 +640,21 @@ void Calibrator::run_randomized_svd(float* w_fp32, __nv_bfloat16* up_dev, int la
            stream);
 
   if (s.use_hessian) {
-    scale_cols_kernel<<<blocks_for(std::size_t(n) * k, 256), 256, 0, stream>>>(w_fp32, d_hweight_, n, k, true);
-    scale_cols_kernel<<<blocks_for(std::size_t(rank) * k, 256), 256, 0, stream>>>(d_dn_f32_, d_hweight_, rank, k, true);
-    factor_norms_kernel<<<rank, 256, 0, stream>>>(d_up_f32_, d_dn_f32_, d_rnorm_, n, k, rank);
-    apply_balance_up_kernel<<<blocks_for(std::size_t(n) * rank, 256), 256, 0, stream>>>(d_up_f32_, d_rnorm_, n, rank);
-    apply_balance_dn_kernel<<<blocks_for(std::size_t(rank) * k, 256), 256, 0, stream>>>(d_dn_f32_, d_rnorm_, rank, k);
+    calib::scale_cols_f32_kernel<<<blocks_for(std::size_t(n) * k, 256), 256, 0, stream>>>(w_fp32, d_hweight_, n, k,
+                                                                                           true);
+    calib::scale_cols_f32_kernel<<<blocks_for(std::size_t(rank) * k, 256), 256, 0, stream>>>(d_dn_f32_, d_hweight_,
+                                                                                              rank, k, true);
+    calib::factor_norms_f32_kernel<true><<<rank, 256, 0, stream>>>(d_up_f32_, d_dn_f32_, d_rnorm_, n, k, rank);
+    calib::apply_balance_up_kernel<<<blocks_for(std::size_t(n) * rank, 256), 256, 0, stream>>>(d_up_f32_, d_rnorm_, n,
+                                                                                               rank);
+    calib::apply_balance_dn_kernel<<<blocks_for(std::size_t(rank) * k, 256), 256, 0, stream>>>(d_dn_f32_, d_rnorm_,
+                                                                                               rank, k);
   }
 
-  f32_to_bf16_roundtrip_kernel<<<blocks_for(std::size_t(n) * rank, 256), 256, 0, stream>>>(
-      d_up_f32_, up_dev, d_up_f32_, std::size_t(n) * rank);
-  f32_to_bf16_roundtrip_kernel<<<blocks_for(std::size_t(rank) * k, 256), 256, 0, stream>>>(
-      d_dn_f32_, d_dn_raw_, d_dn_f32_, std::size_t(rank) * k);
+  calib::f32_to_bf16_roundtrip_kernel<<<blocks_for(std::size_t(n) * rank, 256), 256, 0, stream>>>(
+      d_up_f32_, up_dev, std::size_t(n) * rank);
+  calib::f32_to_bf16_roundtrip_kernel<<<blocks_for(std::size_t(rank) * k, 256), 256, 0, stream>>>(
+      d_dn_f32_, d_dn_raw_, std::size_t(rank) * k);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -990,7 +682,7 @@ Calibrator::RawDeviceOut Calibrator::calibrate_layer(float* w_fp32, const __nv_b
   const int q = std::min(rank + k_svd_oversample, std::min(n, k));
 
   auto* smooth_dev = const_cast<__nv_bfloat16*>(heap_out.smooth_scale);
-  col_rms_kernel<<<blocks_for(k, 256), 256, 0, stream>>>(w_fp32, d_wrms_, n, k);
+  calib::col_rms_f32_kernel<<<blocks_for(k, 256), 256, 0, stream>>>(w_fp32, d_wrms_, n, k);
   build_smooth_kernel<<<blocks_for(k, 256), 256, 0, stream>>>(x_rms_bf16, d_wrms_, smooth_dev, k, opts_.alpha);
   apply_smooth_weight_kernel<<<blocks_for(std::size_t(n) * k, 256), 256, 0, stream>>>(w_fp32, smooth_dev, n, k);
   const bool use_hessian = opts_.gamma > 0.f;

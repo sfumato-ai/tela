@@ -703,85 +703,6 @@ void test_svd_rank32_gemm() {
   }
 }
 
-void test_fused_swiglu_quantize_a8() {
-  Random rng{98765};
-  constexpr int r32 = linear::nvfp4::k_default_rank;
-  const int m = 135, k_fc1 = 512, k_fc2 = 512, n_fc1 = k_fc2 * 2, n_fc2 = 256;
-
-  for (const int fc1_rank : {0, r32}) {
-    for (const int fc2_rank : {0, r32}) {
-      for (const int fc2_h : {0, 16}) {
-        Buffer<std::uint8_t> w1_mem(linear::nvfp4::weight_bytes(n_fc1, k_fc1, false, fc1_rank));
-        Buffer<std::uint8_t> w2_mem(linear::nvfp4::weight_bytes(n_fc2, k_fc2, true, fc2_rank));
-        linear::Weight fc1 = linear::nvfp4::place_weight(w1_mem.pointer, n_fc1, k_fc1, 0, false, fc1_rank);
-        linear::Weight fc2 = linear::nvfp4::place_weight(w2_mem.pointer, n_fc2, k_fc2, fc2_h, true, fc2_rank);
-
-        Buffer<float> w1_f(rand_f32(rng, std::size_t(n_fc1) * k_fc1, 0.08));
-        Buffer<float> w2_f(rand_f32(rng, std::size_t(n_fc2) * k_fc2, 0.08));
-        linear::nvfp4::quantize_weight(w1_f.pointer, fc1, 0, true);
-        linear::nvfp4::quantize_weight(w2_f.pointer, fc2, 0, true);
-
-        std::vector<__nv_bfloat16> sm2_h(k_fc2);
-        for (int c = 0; c < k_fc2; ++c) sm2_h[c] = __float2bfloat16_rn(0.5f + float(c % 7) * 0.4f);
-        CUDA_CHECK(cudaMemcpy(const_cast<__nv_bfloat16*>(fc2.smooth_scale), sm2_h.data(), sm2_h.size() * 2, cudaMemcpyHostToDevice));
-
-        if (fc1_rank > 0) {
-          const auto lu = rand_bf16(rng, std::size_t(n_fc1) * fc1_rank, 0.1);
-          const auto ld = rand_bf16(rng, std::size_t(fc1_rank) * k_fc1, 0.1);
-          CUDA_CHECK(cudaMemcpy(const_cast<__nv_bfloat16*>(fc1.lora_up), lu.data(), lu.size() * 2, cudaMemcpyHostToDevice));
-          CUDA_CHECK(cudaMemcpy(const_cast<__nv_bfloat16*>(fc1.lora_down), ld.data(), ld.size() * 2, cudaMemcpyHostToDevice));
-        }
-        if (fc2_rank > 0) {
-          const auto lu = rand_bf16(rng, std::size_t(n_fc2) * fc2_rank, 0.1);
-          const auto ld = rand_bf16(rng, std::size_t(fc2_rank) * k_fc2, 0.1);
-          CUDA_CHECK(cudaMemcpy(const_cast<__nv_bfloat16*>(fc2.lora_up), lu.data(), lu.size() * 2, cudaMemcpyHostToDevice));
-          CUDA_CHECK(cudaMemcpy(const_cast<__nv_bfloat16*>(fc2.lora_down), ld.data(), ld.size() * 2, cudaMemcpyHostToDevice));
-        }
-
-        Buffer<__nv_bfloat16> x_dev(rand_bf16(rng, std::size_t(m) * k_fc1));
-        Buffer<std::uint8_t> cm_x(linear::nvfp4::coded_bytes(linear::Input::plain, m, k_fc1, linear::Path::w4a8, fc1_rank));
-        const linear::Coded cx =
-            linear::nvfp4::quantize(linear::Input::plain, x_dev.pointer, m, k_fc1, fc1, cm_x.pointer, 0, linear::Path::w4a8);
-
-        Buffer<__nv_bfloat16> mid_bf16(std::size_t(m) * k_fc2);
-        Buffer<std::uint8_t> cm_ref(linear::nvfp4::coded_bytes(linear::Input::plain, m, k_fc2, linear::Path::w4a8, fc2_rank));
-        linear::nvfp4::multiply_swiglu(cx, fc1, mid_bf16.pointer, 0, linear::Path::w4a8);
-        const linear::Coded c_ref =
-            linear::nvfp4::quantize(linear::Input::plain, mid_bf16.pointer, m, k_fc2, fc2, cm_ref.pointer, 0, linear::Path::w4a8);
-
-        Buffer<std::uint8_t> cm_fused(linear::nvfp4::coded_bytes(linear::Input::plain, m, k_fc2, linear::Path::w4a8, fc2_rank));
-        const std::size_t sc_bytes = linear::nvfp4::swiglu_quantize_a8_scratch_bytes(m, k_fc2, fc2_rank);
-        Buffer<std::uint8_t> scratch(std::max<std::size_t>(sc_bytes, 256));
-        const linear::Coded c_fused = linear::nvfp4::multiply_swiglu_quantize_a8(
-            cx, fc1, fc2, cm_fused.pointer, fc2_rank > 0 ? scratch.pointer : nullptr, 0);
-
-        Buffer<__nv_bfloat16> y_ref(std::size_t(m) * n_fc2), y_fused(std::size_t(m) * n_fc2);
-        linear::nvfp4::multiply(c_ref, fc2, y_ref.pointer, 0, linear::Path::w4a8);
-        linear::nvfp4::multiply(c_fused, fc2, y_fused.pointer, 0, linear::Path::w4a8);
-        CUDA_CHECK(cudaDeviceSynchronize());
-
-        const std::size_t code_bytes = std::size_t(m) * k_fc2;
-        const std::size_t sf_bytes = std::size_t(linear::nvfp4::scale_k64_count(k_fc2)) * c_ref.scale_stride * 2;
-        std::vector<std::uint8_t> codes_ref(code_bytes), codes_fused(code_bytes), sf_ref(sf_bytes), sf_fused(sf_bytes);
-        CUDA_CHECK(cudaMemcpy(codes_ref.data(), c_ref.codes, code_bytes, cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(codes_fused.data(), c_fused.codes, code_bytes, cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(sf_ref.data(), c_ref.block_scale, sf_bytes, cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(sf_fused.data(), c_fused.block_scale, sf_bytes, cudaMemcpyDeviceToHost));
-        require(codes_fused == codes_ref, "multiply_swiglu_quantize_a8 MXFP8 codes must be bit-exact vs unfused");
-        require(sf_fused == sf_ref, "multiply_swiglu_quantize_a8 UE8M0 scales must be bit-exact vs unfused");
-
-        const auto y_ref_h = y_ref.download();
-        std::vector<double> y_ref_f64(y_ref_h.size());
-        for (std::size_t i = 0; i < y_ref_h.size(); ++i) y_ref_f64[i] = double(__bfloat162float(y_ref_h[i]));
-        const double rel_y = rel_l2_bf16(y_fused.download(), y_ref_f64);
-        std::printf("  [nvfp4a8 fused SwiGLU] r1=%-2d r2=%-2d h2=%-2d bit_exact_mxfp8=1 rel_y=%.3e\n", fc1_rank, fc2_rank,
-                    fc2_h, rel_y);
-        require(rel_y < 5.0e-3, "multiply_swiglu_quantize_a8 downstream GEMM mismatch: rel_y=" + std::to_string(rel_y));
-      }
-    }
-  }
-}
-
 void test_hsvd_calibration_r32() {
   Random rng{54321};
   constexpr int r32 = linear::nvfp4::k_default_rank;
@@ -932,41 +853,6 @@ void run_bench() {
       }
     }
   }
-
-  const int m = 6144, k1 = 5376, k2 = 14336, n1 = 28672, n2 = 5376;
-  for (const int rank : {0, r32}) {
-    const std::size_t wb1 = linear::nvfp4::weight_bytes(n1, k1, false, rank);
-    const std::size_t wb2 = linear::nvfp4::weight_bytes(n2, k2, true, rank);
-    Buffer<std::uint8_t> wm1(wb1);
-    Buffer<std::uint8_t> wm2(wb2);
-    const linear::Weight fc1 = linear::nvfp4::place_weight(wm1.pointer, n1, k1, 0, false, rank);
-    const linear::Weight fc2 = linear::nvfp4::place_weight(wm2.pointer, n2, k2, 0, true, rank);
-    CUDA_CHECK(cudaMemset(wm1.pointer, 0, wb1));
-    CUDA_CHECK(cudaMemset(wm2.pointer, 0, wb2));
-    const float one = 1.0f;
-    CUDA_CHECK(cudaMemcpy(fc1.scale, &one, sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(fc2.scale, &one, sizeof(float), cudaMemcpyHostToDevice));
-    Buffer<__nv_bfloat16> sm2_one(std::vector<__nv_bfloat16>(std::size_t(k2), __float2bfloat16_rn(1.0f)));
-    CUDA_CHECK(cudaMemcpy(const_cast<__nv_bfloat16*>(fc2.smooth_scale), sm2_one.pointer, std::size_t(k2) * 2,
-                          cudaMemcpyDeviceToDevice));
-    Buffer<__nv_bfloat16> x1(std::vector<__nv_bfloat16>(std::size_t(m) * k1, __float2bfloat16_rn(0.5f)));
-    Buffer<std::uint8_t> cm1(linear::nvfp4::coded_bytes(linear::Input::plain, m, k1, linear::Path::w4a8, rank));
-    Buffer<__nv_bfloat16> mid(std::size_t(m) * k2);
-    Buffer<std::uint8_t> cm2(linear::nvfp4::coded_bytes(linear::Input::plain, m, k2, linear::Path::w4a8, rank));
-    const std::size_t sc_b = linear::nvfp4::swiglu_quantize_a8_scratch_bytes(m, k2, rank);
-    Buffer<std::uint8_t> sc(std::max<std::size_t>(sc_b, 256));
-    const linear::Coded cx =
-        linear::nvfp4::quantize(linear::Input::plain, x1.pointer, m, k1, fc1, cm1.pointer, 0, linear::Path::w4a8);
-    const double unfused_ms = time_ms([&] {
-      linear::nvfp4::multiply_swiglu(cx, fc1, mid.pointer, 0, linear::Path::w4a8);
-      linear::nvfp4::quantize(linear::Input::plain, mid.pointer, m, k2, fc2, cm2.pointer, 0, linear::Path::w4a8);
-    });
-    const double fused_ms = time_ms([&] {
-      linear::nvfp4::multiply_swiglu_quantize_a8(cx, fc1, fc2, cm2.pointer, rank > 0 ? sc.pointer : nullptr, 0);
-    });
-    std::printf("  [bench nvfp4a8 SwiGLU->MXFP8 r=%-2d] unfused=%.3fms fused=%.3fms speedup=%.2fx (saved=%.3fms)\n", rank,
-                unfused_ms, fused_ms, unfused_ms / fused_ms, unfused_ms - fused_ms);
-  }
 }
 
 }
@@ -994,7 +880,6 @@ int main(int argc, char** argv) {
     test_zero_roundtrip_and_guards();
     test_calibrated_smooth_gemm();
     test_svd_rank32_gemm();
-    test_fused_swiglu_quantize_a8();
     test_hsvd_calibration_r32();
     if (bench) run_bench();
   });

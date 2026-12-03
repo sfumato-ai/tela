@@ -191,9 +191,9 @@ On Step 5 and Step 6, `W4A8` eliminates **73–74%** of the gap between `W4A4` a
 
 ## 7. Reproducible Calibration Commands
 
-### Fast Local Self-Contained Export (`tela quantize`, `~22 s` on RTX 4090)
+### Fast Local Self-Contained Export (`tela quantize`)
 
-Produces a ready-to-load `11.77–11.78 GB` self-contained INT4 checkpoint using the bundled Audio+Video balanced `avbal` activation scales (`native/assets/h3-act-scales.safetensors`) and fast GPU HSVDQuant, with optional LoRA folding:
+Produces a ready-to-load `11.77–11.78 GB` self-contained INT4 checkpoint in roughly 25 s on an RTX 4090 using the bundled Audio+Video balanced `avbal` activation scales (`native/assets/h3-act-scales.safetensors`), Tikhonov-damped HSVD, 10-point weighted clip search, and Diagonal Hadamard-256 GPTQ, with optional LoRA folding:
 
 ```bash
 # Pure base export (works with runtime :branch LoRAs)
@@ -201,7 +201,7 @@ tela quantize \
   --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
   -o minimax-h3-ref2va-int4.safetensors
 
-# Custom LoRA-folded export (~22 s on RTX 4090, ~850 MiB peak VRAM)
+# Custom LoRA-folded export
 tela quantize \
   --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
   --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0 \
@@ -209,15 +209,18 @@ tela quantize \
   -o minimax-h3-pika-int4.safetensors
 ```
 
-### Native C++ Full-Hessian Capture & Calibration (`tela render --capture-hessians` + `tela quantize --hessians`, zero Python)
+### Native C++ Full-Hessian Capture & Calibration (`--capture-hessians` + `--hessians`)
 
-Capture empirical `[K, K]` Hessians (`block_00.bin .. block_49.bin` + `manifest.json` + `h3-act-scales.safetensors`) directly during normal `tela render` runs (`< 1 GB` extra VRAM, `~20-30 GB` disk, automatic multi-run accumulation and separate video/audio streams using the prompt sets in `docs/calibration/`):
+Capture empirical `[K, K]` Hessians (`block_00.bin .. block_49.bin`, `manifest.json`, and `h3-act-scales.safetensors`) directly during `tela render` runs with zero Python dependencies. Capture uses less than 1 GB of extra VRAM, writes `20–30 GB` of packed FP32 upper triangles to disk, accumulates across runs, and separates video and audio streams automatically:
 
 ```bash
 # Capture Hessians across calibration prompts (accumulates if directory exists)
-tela render --checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
-  --quant dit=int8 --capture-hessians ./calib_hessians \
-  --prompt @docs/calibration/video_audio_prompts.txt -o /tmp/calib_sample.mp4
+while IFS= read -r p; do
+  [[ -z "$p" || "$p" == \#* ]] && continue
+  tela render --checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
+    --quant dit=int8 --capture-hessians ./calib_hessians \
+    --prompt "$p" -o /tmp/calib_sample.mp4
+done < docs/calibration/video_audio_prompts.txt
 
 # Native C++ Full-Hessian INT4 export (~60 s on RTX 4090, zero Python)
 tela quantize \

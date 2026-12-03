@@ -318,23 +318,23 @@ Audio tokens make up roughly 1% of MiniMax-H3's joint sequence, so video-only ca
 
 ## Calibration
 
-`tela` calibrates both **INT4/W4A8** (`sm_86`/`sm_89`/`sm_120`/`sm_121`) and **Blackwell NVFP4/NVFP4A8** (`sm_120`/`sm_121`, with rank-32 BF16 SVDQuant residuals) natively in C++/CUDA with zero Python dependencies.
+`tela` calibrates both **INT4/W4A8** (`sm_86`/`sm_89`/`sm_120`/`sm_121`) and **Blackwell NVFP4/NVFP4A8** (`sm_120`/`sm_121`, with rank-32 BF16 SVDQuant residuals) natively in C++ and CUDA with zero Python dependencies.
 
 ### 1. Fast Zero-Dataset Calibration (`tela quantize`)
 
-Bundled activation scales ship inside `native/assets/` (`h3-act-scales.safetensors` for video/audio models and `h3-image-act-scales.safetensors` for `MiniMax-H3-Image`) and are selected automatically by checkpoint modality:
+Bundled activation scales live in `native/assets/` (`h3-act-scales.safetensors` for video/audio models and `h3-image-act-scales.safetensors` for `MiniMax-H3-Image`) and are selected automatically by checkpoint modality:
 
 ```bash
-# Fast INT4/W4A8 (Tikhonov-damped HSVD + 10-pt clip search + Diagonal Hadamard-256 GPTQ, ~25 s on RTX 4090)
+# Fast INT4/W4A8 (~25 s on RTX 4090)
 tela quantize --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors -o my-ref2va-int4.safetensors
 
-# Fast Blackwell NVFP4 v2 (+rank-32 BF16 SVDQuant, ~11 s on RTX PRO 6000; supports dit=nvfp4 & dit=nvfp4a8)
+# Fast Blackwell NVFP4 v2 with rank-32 BF16 SVDQuant (~11 s on RTX PRO 6000)
 tela quantize --format nvfp4 --in minimax_h3_image_pruned_int8_convrot.safetensors -o my-image-nvfp4.safetensors
 ```
 
 ### 2. Capturing Your Own Full Hessians (`--capture-hessians`)
 
-To calibrate with exact empirical `[K × K]` activation Hessians `H = (1/N) X^T X`, run `tela render --capture-hessians <dir>` over a diverse prompt set (ready-to-use prompt lists ship in [`docs/calibration/video_audio_prompts.txt`](docs/calibration/video_audio_prompts.txt) and [`docs/calibration/image_prompts.txt`](docs/calibration/image_prompts.txt)):
+To calibrate with exact empirical `[K × K]` activation Hessians `H = (1/N) X^T X`, run `tela render --capture-hessians <dir>` over a prompt list. Starter prompt sets ship in [`docs/calibration/video_audio_prompts.txt`](docs/calibration/video_audio_prompts.txt) and [`docs/calibration/image_prompts.txt`](docs/calibration/image_prompts.txt):
 
 ```bash
 while IFS= read -r p; do
@@ -344,23 +344,23 @@ while IFS= read -r p; do
 done < docs/calibration/image_prompts.txt
 ```
 
-Capture adds **< 1 GB VRAM** (`~850 MiB` reusable GPU Gram arena), streams packed FP32 upper triangles directly to disk (**~20–30 GB** for all 200 DiT layers), accumulates seamlessly across repeated `tela render --capture-hessians <dir>` runs into the same directory, and partitions video and audio tokens automatically into `<dir>/video/` and `<dir>/audio/`.
+Capture adds less than 1 GB of VRAM via a reusable GPU Gram arena and streams packed FP32 upper triangles directly to disk (`20–30 GB` for all 200 DiT layers). Repeated runs against the same directory accumulate seamlessly, and video and audio tokens are partitioned automatically into `<dir>/video/` and `<dir>/audio/`.
 
 ### 3. Native Full-Hessian Calibration (`--hessians`)
 
-Pass `--hessians <dir>` to `tela quantize` to run native zero-cuSOLVER GPU FP64 Cholesky, coupled Full-Hessian HSVDQuant, and Group-ActOrder Hadamard-GPTQ (INT4) or Schur-Replay `4/6` NVFP4-GPTQ (NVFP4):
+Pass `--hessians <dir>` to `tela quantize` to run native zero-cuSOLVER GPU FP64 Cholesky, coupled Full-Hessian HSVDQuant, and Group-ActOrder Hadamard-GPTQ for INT4 or Schur-Replay `4/6` GPTQ for NVFP4:
 
 ```bash
-# Full-Hessian INT4/W4A8 (takes block_00.bin..block_49.bin + manifest.json, or split video/ + audio/ dirs)
+# Full-Hessian INT4/W4A8
 tela quantize --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
   --hessians ./calib_hessians -o my-ref2va-full-hessian-int4.safetensors
 
-# Full-Hessian Blackwell NVFP4 v2 (+rank-32 BF16 SVDQuant)
+# Full-Hessian Blackwell NVFP4 v2 with rank-32 BF16 SVDQuant
 tela quantize --format nvfp4 --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
   --hessians ./calib_hessians -o my-ref2va-full-hessian-nvfp4.safetensors
 ```
 
-`--hessians <dir>` accepts either a flat directory containing `block_00.bin`..`block_49.bin` + `manifest.json` or a captured root containing `video/` (+ optional `audio/`, blended automatically with equal trace-normalized audio/video balance).
+`--hessians <dir>` accepts either a flat directory containing `block_00.bin`..`block_49.bin` and `manifest.json`, or a captured root containing `video/` and optional `audio/`, which are blended automatically with trace-normalized audio/video balance.
 
 ---
 

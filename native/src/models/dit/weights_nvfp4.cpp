@@ -72,20 +72,6 @@ int parse_nvfp4_hadamard(const Safetensors& file, const std::filesystem::path& p
                            "' (expected '16' or 'none')");
 }
 
-bool is_image_checkpoint(const Safetensors& file, const detail::Load& l) {
-  if (detail::has_tensor(l, "audio_patch_proj.weight")) return false;
-  const auto cfg_it = file.metadata().find("config");
-  const std::string_view cfg_json =
-      cfg_it != file.metadata().end() ? std::string_view(cfg_it->second) : std::string_view{};
-  std::int64_t vh_rows = 0;
-  if (detail::has_tensor(l, "final_layer.video_out.weight")) {
-    const detail::ResolvedTensor vh_res = detail::resolve_tensor(l, "final_layer.video_out.weight", false);
-    const TensorView& vh_v = vh_res.file->at(vh_res.name);
-    if (vh_v.shape.size() == 2) vh_rows = vh_v.shape[0];
-  }
-  return parse_pdd_config(cfg_json, vh_rows).steps > 1;
-}
-
 bool is_readable_regular_file(const std::filesystem::path& path) {
   std::error_code ec;
   if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
@@ -299,16 +285,22 @@ std::vector<std::pair<std::string, std::string>> build_nvfp4_meta(int hadamard, 
   };
 }
 
-linear::Weight calibrate_and_write_nvfp4_linear(detail::Load& l, const lora::Linear& lin, const Safetensors& act_file,
-                                                const std::filesystem::path& act_scales_path, int hadamard,
-                                                int svd_rank, bf16* d_x_rms, std::uint8_t* d_ws_linear,
-                                                bf16* d_lora_down_raw, void* out_mem, SafetensorsStreamWriter& writer) {
+std::string prepare_layer_act(detail::Load& l, const lora::Linear& lin, const Safetensors& act_file,
+                              const std::filesystem::path& act_scales_path, bf16* d_x_rms) {
   detail::load_folded_fp32(l, lin);
   const std::string pfx = detail::strip_diffusion_prefix(lin.key);
   const TensorView& act_v = act_file.at(pfx);
   if (act_v.dtype != Dtype::bf16 || act_v.shape != std::vector<std::int64_t>{lin.cols})
     throw std::runtime_error(act_scales_path.string() + ": unexpected shape/dtype for " + pfx);
   detail::upload(l, d_x_rms, act_v.data, act_v.bytes);
+  return pfx;
+}
+
+linear::Weight calibrate_and_write_nvfp4_linear(detail::Load& l, const lora::Linear& lin, const Safetensors& act_file,
+                                                const std::filesystem::path& act_scales_path, int hadamard,
+                                                int svd_rank, bf16* d_x_rms, std::uint8_t* d_ws_linear,
+                                                bf16* d_lora_down_raw, void* out_mem, SafetensorsStreamWriter& writer) {
+  (void)prepare_layer_act(l, lin, act_file, act_scales_path, d_x_rms);
   const linear::Weight nv_w = linear::nvfp4::place_weight(out_mem, lin.rows, lin.cols, hadamard, true, svd_rank);
   linear::nvfp4::calibrate_weight(l.values, d_x_rms, nv_w, l.stream, svd_rank > 0 ? d_lora_down_raw : nullptr);
   const std::size_t ws_bytes = std::size_t(lin.rows) * (lin.cols / linear::nvfp4::k_block_elems);
@@ -331,12 +323,7 @@ linear::Weight calibrate_hessian_nvfp4_linear(detail::Load& l, const lora::Linea
                                               bf16* d_x_rms, float* d_tri_f32, double* d_h_f64,
                                               std::uint8_t* d_ws_linear, bf16* d_lora_down_raw, void* out_mem,
                                               bool populate_device, SafetensorsStreamWriter& writer) {
-  detail::load_folded_fp32(l, lin);
-  const std::string pfx = detail::strip_diffusion_prefix(lin.key);
-  const TensorView& act_v = act_file.at(pfx);
-  if (act_v.dtype != Dtype::bf16 || act_v.shape != std::vector<std::int64_t>{lin.cols})
-    throw std::runtime_error(act_scales_path.string() + ": unexpected shape/dtype for " + pfx);
-  detail::upload(l, d_x_rms, act_v.data, act_v.bytes);
+  const std::string pfx = prepare_layer_act(l, lin, act_file, act_scales_path, d_x_rms);
   const std::vector<float> tri = hess_src.load_tri(pfx, lin.cols);
   detail::upload(l, d_tri_f32, tri.data(), tri.size() * sizeof(float));
   hessian::unpack_upper_tri_f64_dev(d_tri_f32, d_h_f64, lin.cols, l.stream);
@@ -461,9 +448,23 @@ bool is_self_contained_nvfp4(const Safetensors& file) {
 
 namespace detail {
 
-std::filesystem::path resolve_nvfp4_act_scales(const std::filesystem::path& explicit_path,
-                                               const std::filesystem::path& checkpoint, bool is_image_model,
-                                               bool* used_fallback) {
+bool is_image_checkpoint(const Safetensors& file, const Load& l) {
+  if (has_tensor(l, "audio_patch_proj.weight")) return false;
+  const auto cfg_it = file.metadata().find("config");
+  const std::string_view cfg_json =
+      cfg_it != file.metadata().end() ? std::string_view(cfg_it->second) : std::string_view{};
+  std::int64_t vh_rows = 0;
+  if (has_tensor(l, "final_layer.video_out.weight")) {
+    const ResolvedTensor vh_res = resolve_tensor(l, "final_layer.video_out.weight", false);
+    const TensorView& vh_v = vh_res.file->at(vh_res.name);
+    if (vh_v.shape.size() == 2) vh_rows = vh_v.shape[0];
+  }
+  return parse_pdd_config(cfg_json, vh_rows).steps > 1;
+}
+
+std::filesystem::path resolve_act_scales(const std::filesystem::path& explicit_path,
+                                         const std::filesystem::path& checkpoint, bool is_image_model,
+                                         bool* used_fallback) {
   if (used_fallback) *used_fallback = false;
   if (!explicit_path.empty()) {
     if (!is_readable_regular_file(explicit_path)) {
@@ -576,9 +577,10 @@ int load_nvfp4_blocks(Model& model, Load& l, Heap& scratch, const std::filesyste
   const std::string_view cal_name = use_hess ? k_nvfp4_hessian_calibration_name : k_nvfp4_calibration_name;
   const bool is_image_model = !model.weights.has_audio && model.weights.pdd_steps > 1;
   const std::filesystem::path act_scales_path =
-      resolve_nvfp4_act_scales(opts.act_scales, checkpoint, is_image_model, nullptr);
-  std::string schema_tag = nvfp4_cache_tag(hadamard, svd_rank, k_nvfp4_cache_schema_version, cal_name);
-  if (use_hess) schema_tag += "hess=" + opts.hessians_dir.filename().string() + "|";
+      resolve_act_scales(opts.act_scales, checkpoint, is_image_model, nullptr);
+  const std::string schema_tag =
+      nvfp4_cache_tag(hadamard, svd_rank, k_nvfp4_cache_schema_version, cal_name) +
+      (use_hess ? ("hess=" + opts.hessians_dir.filename().string() + "|") : std::string{});
   const std::string cache_key = build_nvfp4_cache_key(checkpoint, l.stack, act_scales_path, opts.adapter_overlay,
                                                       hadamard, svd_rank, k_nvfp4_cache_schema_version,
                                                       use_hess ? (std::string(cal_name) + ":" + opts.hessians_dir.string())
@@ -707,9 +709,9 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
   Heap dummy_heap;
   detail::Load l = detail::make_load(checkpoint, file, stack, dummy_heap, stream, opts.adapter_overlay, overlay_owner);
 
-  const bool is_image_model = is_image_checkpoint(file, l);
+  const bool is_image_model = detail::is_image_checkpoint(file, l);
   const std::filesystem::path act_scales_path =
-      detail::resolve_nvfp4_act_scales(opts.act_scales, checkpoint, is_image_model, nullptr);
+      detail::resolve_act_scales(opts.act_scales, checkpoint, is_image_model, nullptr);
   const Safetensors act_file(act_scales_path);
 
   const std::vector<lora::Linear> linears = model::linears();
