@@ -66,15 +66,12 @@ void run_parallel(int num_threads, std::size_t count, Fn&& fn) {
 }
 
 bool should_pin_host(std::size_t bytes) {
-  if (const std::string env = os::env_var("H3_HOST_PIN_LIMIT_MB"); !env.empty()) {
-    const long long mb = std::strtoll(env.c_str(), nullptr, 10);
-    return mb > 0 && bytes <= (std::size_t(mb) << 20);
-  }
-  const std::size_t total = os::host_mem_total_bytes();
-  const std::size_t available = os::host_mem_available_bytes();
-  if (total == 0) return true;
+  if (bytes > os::host_pin_limit_bytes()) return false;
+  const os::HostMemInfo mem = os::host_mem_info();
+  if (mem.total_bytes == 0) return true;
+  const std::size_t available = mem.effective_available_bytes();
   constexpr std::size_t k_reserve = std::size_t(40) << 30;
-  return total > bytes + k_reserve && (available == 0 || available > bytes + (std::size_t(8) << 30));
+  return mem.total_bytes > bytes + k_reserve && (available == 0 || available > bytes + (std::size_t(8) << 30));
 }
 
 class Placer {
@@ -376,7 +373,7 @@ bool try_load_w4_cache(const fs::path& path, std::byte* dst, std::size_t total, 
   loader.read_host(dst, ByteSource{mapped.data() + sizeof(hdr), total, &mapped, sizeof(hdr)});
   if (was_warm) {
     mapped.advise_dontneed();
-    os::trim_working_set();
+    os::trim_working_set(std::size_t(256) << 20);
   }
   return true;
 }
@@ -415,8 +412,11 @@ void try_save_w4_cache(const fs::path& path, const std::byte* src, std::size_t t
     fs::remove(tmp, ec);
     return;
   }
-  fs::rename(tmp, path, ec);
-  if (ec) fs::remove(tmp, ec);
+  try {
+    os::atomic_replace(tmp, path);
+  } catch (...) {
+    fs::remove(tmp, ec);
+  }
 }
 
 struct AllocatedHost {
@@ -442,24 +442,33 @@ AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&&
     out.host.pieces.slot_bytes = std::max(out.host.pieces.slot_bytes, sizing.end(p));
   }
 
-  if (should_pin_host(out.total)) {
+  const std::size_t pin_headroom = os::host_pin_headroom_bytes();
+  if (allow_pageable) {
+    out.host.region = Pinned::unpinned(out.total);
+    if (should_pin_host(out.total)) {
+      if (!out.host.region->pin(0, out.total, pin_headroom, "text_weights_unpinned")) {
+        log("[tela:perf]", "event=text_weights_pin_fallback reason=pinned_alloc_failed impact=pageable_bounce");
+      }
+    } else {
+      perf::state().note("text_weights_unpinned", "host_ram_budget_pageable");
+      log("[tela:perf]", "event=text_weights_pin_fallback reason=host_ram_budget impact=pageable_bounce");
+    }
+    if (!out.host.is_pinned()) {
+      log("text_weights", std::format("host=pageable gb={:.2f} slot_mb={:.1f} (using pinned bounce staging)",
+                                        double(out.total) / 1e9, double(out.host.pieces.slot_bytes) / 1048576.0));
+    }
+  } else if (should_pin_host(out.total)) {
     try {
-      out.host.region = try_pin(out.total);
-      if (out.host.region && !out.host.region->is_pinned() && !allow_pageable) out.host.region.reset();
+      out.host.region = try_pin(out.total, pin_headroom);
+      if (out.host.region && !out.host.region->is_pinned()) out.host.region.reset();
     } catch (const std::exception& ex) {
-      perf::state().note("text_weights_unpinned", allow_pageable ? "pinned_alloc_failed_pageable" : "pinned_alloc_failed_mmap");
-      log("[tela:perf]", std::format("event=text_weights_pin_fallback reason=pinned_alloc_failed impact={} err={}",
-                                       allow_pageable ? "pageable_bounce" : "mmap_stream", ex.what()));
+      perf::state().note("text_weights_unpinned", "pinned_alloc_failed_mmap");
+      log("[tela:perf]", std::format("event=text_weights_pin_fallback reason=pinned_alloc_failed impact=mmap_stream err={}",
+                                       ex.what()));
     }
   } else {
-    perf::state().note("text_weights_unpinned", allow_pageable ? "host_ram_budget_pageable" : "host_ram_budget_mmap");
-    log("[tela:perf]", std::format("event=text_weights_pin_fallback reason=host_ram_budget impact={}",
-                                     allow_pageable ? "pageable_bounce" : "mmap_stream"));
-  }
-  if (!out.host.region && allow_pageable) {
-    out.host.region = Pinned::unpinned(out.total);
-    log("text_weights", std::format("host=pageable gb={:.2f} slot_mb={:.1f} (using pinned bounce staging)",
-                                      double(out.total) / 1e9, double(out.host.pieces.slot_bytes) / 1048576.0));
+    perf::state().note("text_weights_unpinned", "host_ram_budget_mmap");
+    log("[tela:perf]", "event=text_weights_pin_fallback reason=host_ram_budget impact=mmap_stream");
   }
 
   std::byte* const base = out.host.data();
@@ -541,7 +550,7 @@ Host load(const Safetensors& checkpoint) {
   loader.read_host_batch(copies);
   if (used_mmap) {
     checkpoint.advise_dontneed();
-    os::trim_working_set();
+    os::trim_working_set(std::size_t(256) << 20);
   }
   return std::move(alloc.host);
 }
@@ -576,6 +585,7 @@ Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
     run_parallel(k_pack_threads, slices.size(),
                  [&](std::size_t i) { pack_w4_rows(*slices[i].job, slices[i].row_begin, slices[i].row_end); });
     checkpoint.advise_dontneed();
+    os::trim_working_set(std::size_t(256) << 20);
     try_save_w4_cache(cache, alloc.host.data(), alloc.total, ckpt_bytes, ckpt_mtime);
   }
 

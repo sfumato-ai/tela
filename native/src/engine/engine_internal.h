@@ -15,7 +15,6 @@
 struct h3_engine {
   h3::engine::Options options;
   h3::model::Model model;
-  h3::lora::Stack stack;
   cudaStream_t stream = nullptr;
   std::unique_ptr<h3::engine::Codecs> codecs;
   h3::engine::Cache cache;

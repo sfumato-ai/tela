@@ -29,6 +29,7 @@ class ImageDecoder {
   int dim() const;
 
   void set_vram_budget(std::size_t bytes);
+  void release_gpu() const noexcept;
   std::size_t scratch_bytes(int h_lat, int w_lat) const;
 
   std::vector<std::uint8_t> decode(const float* latent, int h_lat, int w_lat,

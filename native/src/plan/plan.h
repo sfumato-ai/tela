@@ -69,6 +69,7 @@ struct Resources {
 
 Resources open(const Settings& settings);
 void close(Resources& resources);
+void release_caches(Resources& resources);
 void sync(const Resources& resources);
 
 int reusable_begin(const layout::Layout& layout);

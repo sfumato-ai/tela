@@ -172,6 +172,7 @@ class Codecs {
   void start_prep(const h3_inputs& inputs, const Geometry& geometry, bool need_guide, bool need_sound);
   void clear_prep();
   void finish_encode();
+  void finish_decode();
   Prompt encode_prompt(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream,
                        bool use_prefix_cache = true, const GazeSet* gazes = nullptr, bool capture_saliency = false,
                        std::string_view picture_label = "<Picture %d>: ",

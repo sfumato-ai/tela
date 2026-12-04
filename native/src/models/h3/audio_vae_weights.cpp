@@ -278,7 +278,7 @@ bool load_decoder_host_into(DecoderHostModel& out, const std::filesystem::path& 
 }
 
 std::unique_ptr<Pinned> pin_weights(const std::vector<float>& host, std::size_t bytes) {
-  auto pinned = try_pin(bytes);
+  auto pinned = try_pin(bytes, os::host_pin_headroom_bytes());
   std::memcpy(pinned->data(), host.data(), bytes);
   return pinned;
 }

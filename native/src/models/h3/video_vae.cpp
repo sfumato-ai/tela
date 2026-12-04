@@ -996,10 +996,10 @@ struct Decoder::Impl {
       : uploader("vae_dec_uploader", k_upload_slot_bytes, threads) {}
 
   void ensure_gpu_ready(bool resident) const {
-    if (!pinned_io) pinned_io = try_pin(k_pinned_io_bytes);
+    const std::size_t headroom = os::host_pin_headroom_bytes();
+    if (!pinned_io) pinned_io = try_pin(k_pinned_io_bytes, headroom);
     if (!resident && pinned && !pinned->is_pinned()) {
-      (void)pinned->pin(layers_base_off_bytes, std::size_t(k_dec_layers) * slot_bytes,
-                        std::size_t(512) << 20, "vae_dec_pin");
+      (void)pinned->pin(layers_base_off_bytes, std::size_t(k_dec_layers) * slot_bytes, headroom, "vae_dec_pin");
     }
   }
 
@@ -1237,6 +1237,7 @@ std::unique_ptr<Decoder> Decoder::load_host(const std::filesystem::path& checkpo
 Decoder::~Decoder() = default;
 
 void Decoder::set_vram_budget(std::size_t bytes) { impl_->vram_budget_bytes = bytes; }
+void Decoder::release_gpu() const noexcept { impl_->uploader.release_gpu(); }
 
 int Decoder::output_frames(int latent_t) {
   if (latent_t <= 0) throw std::invalid_argument("vae decoder: latent_t must be positive");
@@ -1276,6 +1277,7 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
   const bool resident =
       limit_bytes >= measure_decode(p, impl_->static_bytes, impl_->slot_bytes, true, impl_->is_int4, false);
   impl_->ensure_gpu_ready(resident);
+  Pinned::UnpinGuard unpin_guard(!resident ? impl_->pinned.get() : nullptr);
   gpu::StreamSyncGuard stream_guard{stream};
   PinnedUploader::DrainGuard drain_guard(impl_->uploader);
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
@@ -1318,6 +1320,7 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
     log("[tela:perf]", "event=vae_tileshare_fallback reason=vram_budget impact=independent_tiles");
   const bool resident = choice.resident;
   impl_->ensure_gpu_ready(resident);
+  Pinned::UnpinGuard unpin_guard(!resident ? impl_->pinned.get() : nullptr);
 
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
   const PersistentDecode pers =

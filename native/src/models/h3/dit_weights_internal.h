@@ -168,7 +168,7 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
     BlockStateGuard block_guard{l};
     model.heap.align_granularity();
     w.block_offset[i] = model.heap.used();
-    if (i == resident) model.heap.reserve_host(total_logical, w.block_offset[i]);
+    if (i == resident) model.heap.reserve_host(total_logical);
     if (i >= resident) {
       l.block_base_offset = w.block_offset[i];
       l.block_stage_bytes = max_block_raw;
@@ -203,6 +203,7 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
     finish_block(model, l, i, stage_buf);
     on_block_fn(i);
   }
+  model.heap.align_granularity();
   return resident;
 }
 

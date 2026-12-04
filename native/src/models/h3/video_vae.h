@@ -79,6 +79,7 @@ class Decoder {
                                             const std::atomic<bool>* cancel = nullptr);
 
   void set_vram_budget(std::size_t bytes);
+  void release_gpu() const noexcept;
   std::size_t scratch_bytes(int t, int h, int w) const;
 
   std::vector<std::uint8_t> decode(const float* latent, int t, int h, int w,

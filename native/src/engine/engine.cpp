@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdio>
 #include <format>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -59,11 +60,42 @@ std::size_t effective_budget_bytes(const h3_engine& e) {
   return std::min(hw, e.options.vram_budget > ctx_overhead ? e.options.vram_budget - ctx_overhead : 0);
 }
 
+bool host_ram_tight_for(std::size_t next_stage_bytes) noexcept {
+  const std::size_t avail = os::host_mem_info().effective_available_bytes();
+  const std::size_t headroom = os::host_pin_headroom_bytes();
+  if (avail > 0 && (next_stage_bytes > avail || headroom > avail - next_stage_bytes)) return true;
+  const std::size_t limit = os::host_pin_limit_bytes();
+  const std::size_t pinned = Pinned::total_pinned_bytes();
+  return limit < std::numeric_limits<std::size_t>::max() &&
+         (next_stage_bytes > limit || pinned > limit - next_stage_bytes);
+}
+
+void release_dit_host_pins(h3_engine& e) {
+  plan::release_caches(e.model.plan);
+  if (e.model.heap.host_is_pinned() || e.model.branch_heap.host_is_pinned()) {
+    gpu::sync_setup(e.stream);
+    e.model.heap.unpin_host();
+    e.model.branch_heap.unpin_host();
+  }
+}
+
 void park_heaps(h3_engine& e, const char* reason = nullptr) {
+  plan::release_caches(e.model.plan);
   e.model.arena.release();
   bool parked = false;
-  if (e.model.heap.used() > 0 && !e.model.heap.is_parked()) { e.model.heap.park(e.stream); parked = true; }
-  if (e.model.branch_heap.used() > 0 && !e.model.branch_heap.is_parked()) { e.model.branch_heap.park(e.stream); parked = true; }
+  if (e.model.heap.used() > 0 && !e.model.heap.is_parked()) {
+    e.model.heap.park(e.stream, HostPin::unpinned);
+    parked = true;
+  }
+  if (e.model.branch_heap.used() > 0 && !e.model.branch_heap.is_parked()) {
+    e.model.branch_heap.park(e.stream, HostPin::unpinned);
+    parked = true;
+  }
+  if (e.model.heap.host_is_pinned() || e.model.branch_heap.host_is_pinned()) {
+    gpu::sync_setup(e.stream);
+    e.model.heap.unpin_host();
+    e.model.branch_heap.unpin_host();
+  }
   if (parked && reason) perf::state().record_heap_park(reason);
 }
 
@@ -78,7 +110,7 @@ void ensure_vram(h3_engine& e, std::size_t need_bytes, std::size_t headroom_byte
   const std::size_t keep_budget_bytes = budget > need_bytes + headroom_bytes ? budget - need_bytes - headroom_bytes : 0;
   bool evicted = false;
   if (e.model.branch_heap.mapped() > 0 && mapped > keep_budget_bytes && !e.model.branch_heap.is_parked()) {
-    e.model.branch_heap.park(e.stream);
+    e.model.branch_heap.park(e.stream, HostPin::unpinned);
     evicted = true;
   }
   const std::size_t branch_mapped = e.model.branch_heap.mapped();
@@ -96,7 +128,7 @@ void ensure_vram(h3_engine& e, std::size_t need_bytes, std::size_t headroom_byte
     }
     if (keep_bytes == 0 && w.non_block_bytes > 0 && w.non_block_bytes <= heap_budget_bytes) keep_bytes = w.non_block_bytes;
   }
-  e.model.heap.set_resident(keep_bytes, e.stream);
+  e.model.heap.set_resident(keep_bytes, e.stream, HostPin::unpinned);
   if (reason) perf::state().record_heap_park(reason);
 }
 
@@ -370,7 +402,7 @@ void load_weights(h3_engine& e) {
   const bool dwd_has_dit = has_dit_adapter_tensors(e.options.dwd_adapter);
   const fs::path overlay = resolve_adapter_overlay(e.options);
   const std::vector<lora::File> eff = effective_loras(e.options, dwd_has_dit);
-  e.stack = lora::open(eff, model::linears());
+  const lora::Stack stack = lora::open(eff, model::linears());
   e.model.vram_budget = e.options.vram_budget;
   const std::vector<lora::File> fold_loras = loras_with(eff, lora::Apply::fold);
   model::W4A4LoadOptions w4a4_opts{
@@ -389,7 +421,7 @@ void load_weights(h3_engine& e) {
                                                quant_label(e.model.profile.precision), e.options.vram_budget, e.stream, {});
     w4a4_opts.on_calibrate(0, model::block_count, 0.0, "load:" + e.options.checkpoint.filename().string());
   }
-  model::load(e.model, e.options.checkpoint, e.stack, e.stream, w4a4_opts);
+  model::load(e.model, e.options.checkpoint, stack, e.stream, w4a4_opts);
   apply_pdd_defaults(e.options, e.model.weights.pdd_steps, e.model.weights.pdd_sigmas, e.model.weights.has_audio);
   if (e.model.weights.pdd_steps > 1) {
     log("pdd", std::format("active config: steps={} sampler={} cfg={:.1f} mp={:.2f} audio={} image_vae={}",
@@ -403,7 +435,7 @@ void load_weights(h3_engine& e) {
                  "(vae/minimax_h3_image_vae_fp16.safetensors)");
     }
   }
-  if (!loras_with(eff, lora::Apply::branch).empty()) model::attach_branches(e.model, e.stack, e.stream);
+  if (!loras_with(eff, lora::Apply::branch).empty()) model::attach_branches(e.model, stack, e.stream);
   else e.model.branch_heap.reset();
   load_ref_lora(e);
   e.cache = make_cache(e);
@@ -741,6 +773,8 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     e.active_prompt_frames = 0;
     codecs.finish_encode();
   }};
+  const std::size_t enc_host_need = e.options.is_text_int4 ? (std::size_t(16) << 30) : (std::size_t(3) << 30);
+  if (host_ram_tight_for(enc_host_need)) release_dit_host_pins(e);
   const ConditioningResult cond = encode_conditioning(e, s, codecs, out);
   pack_dit_request(e, s, codecs, cond, eff_budget_bytes, out);
 }
@@ -824,6 +858,8 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
 
 void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out) {
   Codecs& codecs = ensure_codecs(e);
+  ScopeGuard finish_decode{[&] { codecs.finish_decode(); }};
+  if (host_ram_tight_for(std::size_t(3) << 30)) release_dit_host_pins(e);
   const std::size_t decode_scratch =
       e.result.dwd_frames.empty()
           ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t, s.eff_pack.audio_mode)
@@ -927,7 +963,7 @@ void set(h3_engine& e, const char* const* pairs, int count) {
     if (is_reload) {
       load_weights(e);
     } else {
-      if (is_rebranch) { e.stack = lora::open(next_eff, model::linears()); model::attach_branches(e.model, e.stack, e.stream); }
+      if (is_rebranch) { const lora::Stack stack = lora::open(next_eff, model::linears()); model::attach_branches(e.model, stack, e.stream); }
       if (is_ref_lora_changed) load_ref_lora(e);
       if (is_recache) e.cache = make_cache(e);
     }

@@ -23,18 +23,23 @@ struct AdaptiveBoundary {
   std::unique_ptr<Pinned> h24, h30;
   std::size_t bytes = 0;
 
+  void release() noexcept {
+    h24.reset();
+    h30.reset();
+    bytes = 0;
+  }
+
   void prepare(std::size_t boundary_bytes, std::size_t copy_bytes) {
     bytes = 0;
     if (boundary_bytes == 0) return;
     const std::size_t owned = (h24 ? h24->size() : 0) + (h30 ? h30->size() : 0);
-    const std::size_t avail = os::host_mem_available_bytes();
-    if (avail > 0 && 2 * boundary_bytes > std::size_t(double(avail + owned) * 0.35)) {
-      h24.reset();
-      h30.reset();
+    if (2 * boundary_bytes > host_pin_budget_bytes(owned)) {
+      release();
       return;
     }
-    if (!h24 || h24->size() < boundary_bytes) h24 = try_pin(boundary_bytes);
-    if (!h30 || h30->size() < boundary_bytes) h30 = try_pin(boundary_bytes);
+    const std::size_t headroom = os::host_pin_headroom_bytes();
+    if (!h24 || h24->size() < boundary_bytes) h24 = try_pin(boundary_bytes, headroom);
+    if (!h30 || h30->size() < boundary_bytes) h30 = try_pin(boundary_bytes, headroom);
     bytes = copy_bytes;
   }
 };
@@ -180,6 +185,13 @@ void close(Resources& resources) {
   resources.adaptive_boundaries.reset();
   resources.reblock_cache.reset();
   resources.step_cache = {};
+}
+
+void release_caches(Resources& resources) {
+  sync(resources);
+  if (resources.cache) resources.cache->release();
+  if (resources.reblock_cache) resources.reblock_cache->release();
+  if (resources.adaptive_boundaries) resources.adaptive_boundaries->release();
 }
 
 void sync(const Resources& resources) {

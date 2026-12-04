@@ -33,7 +33,6 @@ using linear::Format;
 
 constexpr std::string_view k_quant_text = R"({"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256})";
 constexpr std::int64_t k_adaln_rows = 6 * modalities * hidden;
-constexpr std::size_t k_pin_headroom_bytes = std::size_t(512) << 20;
 
 void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stored, linear::Weight& dst) {
   const std::string rel = strip_diffusion_prefix(linear.key);
@@ -93,7 +92,7 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
     for (int j = 0; j < 4; ++j, ++idx)
       measure.alloc<std::byte>(linear::weight_bytes(Format::bf16, linears[idx].rows, linears[idx].cols));
   }
-  model.refiner_pinned = try_pin(measure.bytes(), k_pin_headroom_bytes);
+  model.refiner_pinned = Pinned::unpinned(measure.bytes());
   Bump host = Bump::over(model.refiner_pinned->data(), model.refiner_pinned->size());
   auto alloc_host = [&](std::size_t b) { return host.alloc<std::byte>(b); };
   std::vector<HostCopy> host_batch;
@@ -446,7 +445,6 @@ void finish_block(Model& model, Load& l, int i, std::byte* stage_buf) {
     l.block_d2h_ranges = nullptr;
     l.block_host_copies = nullptr;
   }
-  if (l.file.mapped().direct_align_bytes() == 0) os::trim_working_set();
 }
 
 int pick_resident_blocks(std::size_t effective_budget_bytes, std::size_t non_block_bytes,

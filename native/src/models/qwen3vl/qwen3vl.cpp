@@ -27,6 +27,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -37,7 +38,10 @@ namespace h3::text_encoder {
 
 
 struct Encoder {
-  Safetensors file;
+  std::optional<Safetensors> file;
+  std::filesystem::path checkpoint_path;
+  std::size_t embed_offset_bytes = 0;
+  std::size_t embed_vocab_rows = 0;
   Tokenizer tokenizer;
   Host host;
   std::size_t vram_budget = 0;
@@ -46,9 +50,19 @@ struct Encoder {
   mutable std::unique_ptr<PinnedUploader> uploader;
   mutable bool logged_d2h_fallback = false;
   Encoder(const std::filesystem::path& checkpoint, const std::filesystem::path& dir, WeightPrecision precision)
-      : file(checkpoint),
-        tokenizer(dir),
-        host(precision == WeightPrecision::int4 ? load_w4(file, checkpoint) : load(file)) {}
+      : checkpoint_path(checkpoint), tokenizer(dir) {
+    file.emplace(checkpoint);
+    const TensorView& embed_view = file->at("model.embed_tokens.weight");
+    if (embed_view.dtype != Dtype::bf16 || embed_view.shape.size() != 2 || embed_view.shape[1] != hidden)
+      throw std::runtime_error("text encoder: model.embed_tokens.weight must be BF16 [*, " + std::to_string(hidden) +
+                               "], got " + std::string(dtype_name(embed_view.dtype)));
+    const auto off = file->mapped().offset_of(embed_view.data, embed_view.bytes);
+    if (!off) throw std::runtime_error("text encoder: model.embed_tokens.weight not backed by checkpoint file");
+    embed_offset_bytes = *off;
+    embed_vocab_rows = static_cast<std::size_t>(embed_view.shape[0]);
+    host = (precision == WeightPrecision::int4 ? load_w4(*file, checkpoint) : load(*file));
+    if (host.region) file.reset();
+  }
 };
 
 namespace {
@@ -385,8 +399,42 @@ void walk_tokens(const Tokens& t, std::span<const std::uint8_t> vision_keep, OnV
   }
 }
 
+class EmbedReader {
+ public:
+  explicit EmbedReader(const Encoder& e) : vocab_rows_(e.embed_vocab_rows), base_offset_(e.embed_offset_bytes) {
+    if (e.file) {
+      mapped_ = e.file->at("model.embed_tokens.weight").data;
+    } else {
+      stream_.open(e.checkpoint_path, std::ios::binary);
+      if (!stream_) throw std::runtime_error("text encoder: cannot open " + e.checkpoint_path.string());
+    }
+  }
+
+  void append_row(std::int32_t token_id, std::vector<__nv_bfloat16>& dst) {
+    if (token_id < 0 || static_cast<std::size_t>(token_id) >= vocab_rows_)
+      throw std::out_of_range("text encoder: token id out of embed_tokens range");
+    const std::size_t at = dst.size();
+    dst.resize(at + hidden);
+    if (mapped_) {
+      std::memcpy(dst.data() + at, mapped_ + static_cast<std::size_t>(token_id) * k_row_bytes, k_row_bytes);
+      return;
+    }
+    const std::uint64_t pos =
+        static_cast<std::uint64_t>(base_offset_) + static_cast<std::uint64_t>(token_id) * k_row_bytes;
+    stream_.seekg(static_cast<std::streamoff>(pos));
+    stream_.read(reinterpret_cast<char*>(dst.data() + at), static_cast<std::streamsize>(k_row_bytes));
+    if (!stream_) throw std::runtime_error("text encoder: failed reading embed_tokens row");
+  }
+
+ private:
+  const std::byte* mapped_ = nullptr;
+  std::ifstream stream_;
+  std::size_t vocab_rows_ = 0;
+  std::size_t base_offset_ = 0;
+};
+
 void append_rows(Stack& s, const Tokens& t, std::span<const Picture> pictures, bool is_video,
-                 const std::byte* embed_table, std::span<const std::uint8_t> vision_keep) {
+                 EmbedReader& embeds, std::span<const std::uint8_t> vision_keep) {
   const int base = s.rows;
   const auto table = rope(t);
   constexpr std::size_t pairs = head_dim / 2;
@@ -403,8 +451,7 @@ void append_rows(Stack& s, const Tokens& t, std::span<const Picture> pictures, b
       },
       [&](std::size_t r) {
         s.text.push_back(base + kept++);
-        const auto* row = reinterpret_cast<const __nv_bfloat16*>(embed_table + std::size_t(t.ids[r]) * k_row_bytes);
-        s.embeds.insert(s.embeds.end(), row, row + hidden);
+        embeds.append_row(t.ids[r], s.embeds);
         s.rope.insert(s.rope.end(), table.begin() + r * pairs, table.begin() + (r + 1) * pairs);
       });
   for (std::size_t g = 0; g < t.grids.size(); ++g) {
@@ -572,7 +619,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
         batch.reserve(layer_copies.size());
         for (const Copy& c : layer_copies) {
           if (from_mmap) {
-            const ByteSource src = e.file.slice(c.host, c.bytes);
+            const ByteSource src = e.file->slice(c.host, c.bytes);
             if (!used_mmap &&
                 (!src.file || src.file->direct_align_bytes() == 0 || src.file->is_cached(src.offset_bytes, src.bytes)))
               used_mmap = true;
@@ -589,9 +636,9 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
         }
         cv.notify_all();
       }
-      if (used_mmap) {
-        e.file.advise_dontneed();
-        os::trim_working_set();
+      if (used_mmap && e.file) {
+        e.file->advise_dontneed();
+        os::trim_working_set(std::size_t(256) << 20);
       }
     } catch (...) {
       {
@@ -720,15 +767,15 @@ PassOut readback_pass_outputs(const Encoder& e, Arena& arena, const Layout& l, c
   const std::size_t kv_bytes = (s.prefix_rows > 0 && need_kv) ? l.slots[Layout::prefix_kv].bytes : 0;
   const std::size_t need_d2h = states_bytes + kv_bytes;
   if (!e.d2h_stage || e.d2h_stage->size() < need_d2h) {
-    constexpr std::size_t k_pin_headroom_bytes = std::size_t(512) << 20;
-    const std::size_t avail_bytes = os::host_mem_available_bytes();
+    const std::size_t headroom = os::host_pin_headroom_bytes();
+    const std::size_t avail_bytes = os::host_mem_info().effective_available_bytes();
     const char* fallback_reason = nullptr;
-    if (avail_bytes > 0 && need_d2h + k_pin_headroom_bytes > avail_bytes) {
+    if (avail_bytes > 0 && (need_d2h > avail_bytes || headroom > avail_bytes - need_d2h)) {
       e.d2h_stage.reset();
       fallback_reason = "low_host_ram";
     } else {
       try {
-        e.d2h_stage = std::make_unique<Pinned>(need_d2h);
+        e.d2h_stage = std::make_unique<Pinned>(need_d2h, headroom);
         if (!e.d2h_stage->is_pinned()) {
           e.d2h_stage.reset();
           fallback_reason = "pinned_alloc_failed";
@@ -1045,7 +1092,11 @@ std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, co
 }
 
 void set_vram_budget(Encoder& encoder, std::size_t bytes) { encoder.vram_budget = bytes; }
-void release_scratch(Encoder& encoder) { encoder.arena.release(); }
+void release_scratch(Encoder& encoder) {
+  encoder.arena.release();
+  if (encoder.uploader) encoder.uploader->release_gpu();
+  encoder.d2h_stage.reset();
+}
 
 std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_rows, int cached_rows,
                                 std::size_t vram_budget, bool save_prefix) {
@@ -1110,23 +1161,19 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
     widest = std::max(widest, int(clip_tags.back().size()));
     any_capture = any_capture || c.capture_saliency;
   }
-  const TensorView& embed_view = e.file.at("model.embed_tokens.weight");
-  if (embed_view.dtype != Dtype::bf16 || embed_view.shape.size() != 2 || embed_view.shape[1] != hidden)
-    throw std::runtime_error("text encoder: model.embed_tokens.weight must be BF16 [*, " + std::to_string(hidden) +
-                             "], got " + std::string(dtype_name(embed_view.dtype)));
-  const std::byte* table = embed_view.data;
+  EmbedReader embeds(e);
   const std::size_t step = any_capture ? 1 : clips_per_pass(e, out.prefix.rows, widest, clips.size(), save_prefix);
 
   for (std::size_t first = 0; first < clips.size(); first += step) {
     const bool computes_prefix = first == 0 && !is_cached;
     Stack s;
     if (computes_prefix) {
-      append_rows(s, head, sheets, false, table, prefix_vkeep);
+      append_rows(s, head, sheets, false, embeds, prefix_vkeep);
       s.prefix_rows = s.rows;
     }
     s.segments.push_back(0);
     for (std::size_t c = first; c < std::min(first + step, clips.size()); ++c) {
-      append_rows(s, tokens[c], clips[c].guide, true, table, clips[c].vision_keep);
+      append_rows(s, tokens[c], clips[c].guide, true, embeds, clips[c].vision_keep);
       s.segments.push_back(s.rows - s.prefix_rows);
     }
     std::vector<std::int32_t> clip_vrows;

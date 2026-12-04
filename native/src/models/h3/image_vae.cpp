@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/pinned_uploader.h"
+#include "core/os.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
 #include "models/h3/video_vae_config.h"
@@ -456,6 +457,7 @@ ImageDecoder::~ImageDecoder() = default;
 int ImageDecoder::num_layers() const { return impl_->layers; }
 int ImageDecoder::dim() const { return k_img_dim; }
 void ImageDecoder::set_vram_budget(std::size_t bytes) { impl_->vram_budget_bytes = bytes; }
+void ImageDecoder::release_gpu() const noexcept { impl_->uploader.release_gpu(); }
 
 std::size_t ImageDecoder::scratch_bytes(int h_lat, int w_lat) const {
   if (h_lat <= 0 || w_lat <= 0) throw std::invalid_argument("ImageDecoder::scratch_bytes: non-positive dimensions");
@@ -477,8 +479,9 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
 
   if (!p.resident && impl_->pinned && !impl_->pinned->is_pinned()) {
     (void)impl_->pinned->pin(impl_->static_bytes, std::size_t(impl_->layers) * impl_->layer_bytes,
-                             std::size_t(512) << 20, "image_vae_pin");
+                             os::host_pin_headroom_bytes(), "image_vae_pin");
   }
+  Pinned::UnpinGuard unpin_guard(!p.resident ? impl_->pinned.get() : nullptr);
 
   std::vector<std::uint8_t> out_u8(std::size_t(p.H) * p.W * k_rgb_channels);
   std::vector<int> tile_yx(std::size_t(p.total_tiles) * 2);

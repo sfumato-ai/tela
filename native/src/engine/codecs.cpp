@@ -215,16 +215,19 @@ struct Codecs::Impl {
 
   bool can_keep_resident() const {
     if (!is_preload_codecs || (vram_budget > 0 && vram_budget <= ResidencyPolicy::k_tight_vram)) return false;
-    const std::size_t avail = os::host_mem_available_bytes();
-    const std::size_t total = os::host_mem_total_bytes();
+    const os::HostMemInfo mem = os::host_mem_info();
+    const std::size_t avail = mem.effective_available_bytes();
+    const std::size_t total = mem.total_bytes;
     if (avail == 0 && total == 0) return true;
     bool any_resident = false;
     {
       std::lock_guard<std::mutex> lock(state_mu);
       any_resident = text || video_enc || video_dec || image_dec || audio || audio_dec;
     }
-    const std::size_t min_total = paths.is_text_int4 ? (std::size_t(40) << 30) : (std::size_t(24) << 30);
-    const std::size_t min_avail = (!any_resident && paths.is_text_int4) ? (std::size_t(24) << 30) : ResidencyPolicy::k_resident_floor;
+    const std::size_t min_total = paths.is_text_int4 ? (std::size_t(40) << 30) : (std::size_t(36) << 30);
+    const std::size_t min_avail =
+        !any_resident ? (paths.is_text_int4 ? (std::size_t(24) << 30) : (std::size_t(12) << 30))
+                      : ResidencyPolicy::k_resident_floor;
     return (total == 0 || total > min_total) && (avail == 0 || avail >= min_avail);
   }
 
@@ -408,6 +411,21 @@ void Codecs::finish_encode() {
       perf::state().text_evictions.fetch_add(1, std::memory_order_relaxed);
       log("codecs", "evicted text_encoder after encode");
     }
+  }
+}
+
+void Codecs::finish_decode() {
+  impl_->cancel_and_drain();
+  const bool keep = impl_->can_keep_resident();
+  std::lock_guard<std::mutex> lock(impl_->state_mu);
+  if (!keep) {
+    impl_->video_dec.reset();
+    impl_->image_dec.reset();
+    impl_->audio_dec.reset();
+  } else {
+    if (impl_->video_dec) impl_->video_dec->release_gpu();
+    if (impl_->image_dec) impl_->image_dec->release_gpu();
+    if (impl_->audio_dec) impl_->audio_dec->uploader.release_gpu();
   }
 }
 
@@ -694,7 +712,7 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
     else if (st == Stage::audio_dec) total_bytes += audio_vae::decode_weight_bytes();
   }
   constexpr std::size_t k_prefetch_headroom_bytes = std::size_t(4) << 30;
-  const std::size_t avail_bytes = os::host_mem_available_bytes();
+  const std::size_t avail_bytes = os::host_mem_info().effective_available_bytes();
   if (avail_bytes > 0 && avail_bytes < total_bytes + k_prefetch_headroom_bytes) return {};
 
   auto cancel = std::make_shared<std::atomic<bool>>(false);

@@ -12,6 +12,8 @@
 
 namespace h3::plan {
 
+std::size_t host_pin_budget_bytes(std::size_t current_owned) noexcept;
+
 class ReuseCache {
  public:
   ReuseCache();
@@ -23,6 +25,7 @@ class ReuseCache {
   static std::size_t boundary_bytes(int reusable_rows);
 
   void prepare(int blocks, int reusable_rows, int heads, void* slot_device, cudaStream_t compute);
+  void release() noexcept;
 
   __nv_bfloat16* acquire_store(int block, cudaStream_t compute);
   void commit_store(int block, cudaStream_t compute);
@@ -69,6 +72,7 @@ class ReblockCache {
   void load_async(int block, std::int32_t* dev_perm, cudaStream_t compute);
   void load_async(int block, int step, std::int32_t* dev_perm, cudaStream_t compute);
   void sync() const;
+  void release() noexcept;
 
  private:
   void* slot(int block) const { return pinned_->data() + std::size_t(block) * slot_stride_; }

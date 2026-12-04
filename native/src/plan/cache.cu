@@ -24,11 +24,7 @@ std::size_t raw_kv_bytes(int reusable_rows, int heads) {
   return 2 * std::size_t(reusable_rows) * std::size_t(heads) * model::head_dim * sizeof(__nv_bfloat16);
 }
 
-std::size_t host_pin_budget_bytes(std::size_t current_owned) {
-  const std::size_t avail = os::host_mem_available_bytes();
-  return avail > 0 ? std::size_t(double(avail + current_owned) * k_max_host_pin_fraction)
-                   : std::numeric_limits<std::size_t>::max();
-}
+
 
 void destroy_events(std::initializer_list<cudaEvent_t> events) {
   for (cudaEvent_t e : events)
@@ -78,6 +74,15 @@ __global__ void blend_pdd_kernel(const T* bank, std::size_t stride, int start, P
 
 }
 
+std::size_t host_pin_budget_bytes(std::size_t current_owned) noexcept {
+  const std::size_t avail = os::host_mem_info().effective_available_bytes();
+  if (avail == 0) return std::numeric_limits<std::size_t>::max();
+  constexpr std::size_t k_min_headroom = std::size_t(2) << 30;
+  const std::size_t pool = avail + current_owned;
+  if (pool <= k_min_headroom) return 0;
+  return std::min(pool - k_min_headroom, std::size_t(double(pool) * k_max_host_pin_fraction));
+}
+
 void rel_l1_accum_gpu(const float* curr, const float* prev, std::size_t count, double* out_pair, cudaStream_t stream) {
   CUDA_CHECK(cudaMemsetAsync(out_pair, 0, 2 * sizeof(double), stream));
   if (count == 0) return;
@@ -117,9 +122,17 @@ ReuseCache::ReuseCache() {
 }
 
 ReuseCache::~ReuseCache() {
-  gpu::drain_teardown(copy_);
+  release();
   destroy_events({ready_, done_, step_sync_, h_ready_, h_done_});
   if (copy_) cudaStreamDestroy(copy_);
+}
+
+void ReuseCache::release() noexcept {
+  gpu::drain_teardown(copy_);
+  pinned_.reset();
+  blocks_ = 0;
+  slot_ = nullptr;
+  copy_bytes_ = slot_bytes_ = h_bytes_ = 0;
 }
 
 std::size_t ReuseCache::slot_bytes(int reusable_rows, int heads) {
@@ -160,7 +173,7 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, void* ring_de
   }
   if (!pinned_ || (capped ? pinned_->size() != need : pinned_->size() < need)) {
     gpu::sync_setup(copy_);
-    pinned_ = try_pin(need);
+    pinned_ = try_pin(need, os::host_pin_headroom_bytes());
   }
   blocks_ = blocks;
   slot_ = static_cast<std::byte*>(ring_device);
@@ -236,9 +249,19 @@ ReblockCache::ReblockCache() {
 }
 
 ReblockCache::~ReblockCache() {
-  gpu::drain_teardown(copy_);
+  release();
   destroy_events({ready_, done_, d2h_done_});
   if (copy_) cudaStreamDestroy(copy_);
+}
+
+void ReblockCache::release() noexcept {
+  gpu::drain_teardown(copy_);
+  pinned_.reset();
+  dev_stage_.release();
+  blocks_ = sparse_ = heads_ = 0;
+  cached_step_.clear();
+  prefetched_block_ = -1;
+  d2h_pending_ = false;
 }
 
 void ReblockCache::prepare(int blocks, int sparse, int heads, bool use_stage) {
@@ -256,7 +279,7 @@ void ReblockCache::prepare(int blocks, int sparse, int heads, bool use_stage) {
     return;
   }
   if (need > 0 && (!pinned_ || pinned_->size() < need))
-    pinned_ = try_pin(need);
+    pinned_ = try_pin(need, os::host_pin_headroom_bytes());
   if (!use_stage) {
     dev_stage_.release();
   } else if (perm_bytes_ > dev_stage_.capacity()) {

@@ -433,8 +433,8 @@ void run_dwd_head(Model& model, const Request& request, const RenderExtra& extra
       (model.vram_budget > 0 && model.vram_budget <= (std::size_t(12) << 30)) || (free_b < (std::size_t(4) << 30));
   if (tight_dwd) {
     bool parked = false;
-    if (model.heap.used() > 0 && !model.heap.is_parked()) { model.heap.park(stream); parked = true; }
-    if (model.branch_heap.used() > 0 && !model.branch_heap.is_parked()) { model.branch_heap.park(stream); parked = true; }
+    if (model.heap.used() > 0 && !model.heap.is_parked()) { model.heap.park(stream, HostPin::unpinned); parked = true; }
+    if (model.branch_heap.used() > 0 && !model.branch_heap.is_parked()) { model.branch_heap.park(stream, HostPin::unpinned); parked = true; }
     if (parked) perf::state().record_heap_park("dwd_vram");
   }
   std::unique_ptr<SolH3DWDHead> owned_head;
@@ -594,7 +594,7 @@ void allocate_dit_heap(Model& model, const Request& request, const plan::Setting
     }
     if (residency_changed) {
       model.arena.release();
-      model.heap.set_resident(keep_bytes, stream);
+      model.heap.set_resident(keep_bytes, stream, HostPin::unpinned);
       gpu::sync_setup(stream);
     }
     model.heap.pin_host_tail(keep_bytes);
