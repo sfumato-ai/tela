@@ -58,24 +58,6 @@ std::size_t coalesce_span(std::span<const CopyT> copies, const std::vector<std::
   return j;
 }
 
-void run_slice(bool direct, std::byte* dst, const std::byte* src, const os::MappedFile* file, std::size_t file_off,
-               std::size_t bytes, std::size_t align, int tid, int nthreads) {
-  const std::size_t t = static_cast<std::size_t>(tid);
-  const std::size_t nt = static_cast<std::size_t>(nthreads);
-  if (direct) {
-    const std::size_t units = bytes / align;
-    const std::size_t begin = ((units * t) / nt) * align;
-    const std::size_t end = (tid + 1 == nthreads) ? bytes : ((units * (t + 1)) / nt) * align;
-    if (end > begin) file->read_direct(file_off + begin, dst + begin, end - begin);
-    return;
-  }
-  constexpr std::size_t k_line = 64;
-  const std::size_t units = (bytes + k_line - 1) / k_line;
-  const std::size_t begin = std::min(bytes, ((units * t) / nt) * k_line);
-  const std::size_t end = (tid + 1 == nthreads) ? bytes : std::min(bytes, ((units * (t + 1)) / nt) * k_line);
-  if (end > begin) os::copy_stream(dst + begin, src + begin, end - begin);
-}
-
 }
 
 PinnedUploader::PinnedUploader(const char* note_tag, std::size_t slot_bytes, int threads)
@@ -96,30 +78,39 @@ PinnedUploader::PinnedUploader(const char* note_tag, std::size_t slot_bytes, int
 PinnedUploader::~PinnedUploader() noexcept { release(); }
 
 bool PinnedUploader::ensure_gpu() {
-  if (gpu_init_attempted_) return ready_;
-  gpu_init_attempted_ = true;
+  if (ready_) return true;
   const std::size_t alloc_bytes = slot_bytes_ + 2 * k_direct_align_bytes;
-  const std::size_t avail_bytes = os::host_mem_available_bytes();
+  const std::size_t avail_bytes = os::host_mem_info().effective_available_bytes();
   if (avail_bytes > 0 && 2 * alloc_bytes + k_headroom_bytes > avail_bytes) {
-    perf::state().note(note_tag_.c_str(), "low_host_ram");
+    if (!logged_fallback_) {
+      perf::state().note(note_tag_.c_str(), "low_host_ram");
+      logged_fallback_ = true;
+    }
     return false;
   }
   try {
     for (int i = 0; i < 2; ++i) {
-      buf_[i] = std::make_unique<Pinned>(alloc_bytes);
+      buf_[i] = std::make_unique<Pinned>(alloc_bytes, k_headroom_bytes);
       if (!buf_[i]->is_pinned()) {
-        perf::state().note(note_tag_.c_str(), "pinned_alloc_failed");
+        if (!logged_fallback_) {
+          perf::state().note(note_tag_.c_str(), "pinned_alloc_failed");
+          logged_fallback_ = true;
+        }
         release_gpu();
         return false;
       }
       done_[i] = gpu::Event::create(cudaEventDisableTiming);
     }
   } catch (const std::exception&) {
-    perf::state().note(note_tag_.c_str(), "pinned_alloc_failed");
+    if (!logged_fallback_) {
+      perf::state().note(note_tag_.c_str(), "pinned_alloc_failed");
+      logged_fallback_ = true;
+    }
     release_gpu();
     return false;
   }
   ready_ = true;
+  logged_fallback_ = false;
   return true;
 }
 
@@ -171,6 +162,10 @@ void PinnedUploader::run_direct(std::byte* dst, const os::MappedFile* file, std:
   run_job({JobKind::read_direct, dst, nullptr, file, file_off, bytes, align});
 }
 
+void PinnedUploader::run_cached(std::byte* dst, const os::MappedFile* file, std::size_t file_off, std::size_t bytes) {
+  run_job({JobKind::read_cached, dst, nullptr, file, file_off, bytes, 64});
+}
+
 std::size_t PinnedUploader::fill_from_file(std::byte* dst, const os::MappedFile* file, std::size_t span_start,
                                            std::size_t span_bytes, std::size_t align) {
   if (align > 0) {
@@ -179,6 +174,10 @@ std::size_t PinnedUploader::fill_from_file(std::byte* dst, const os::MappedFile*
     run_direct(dst, file, aligned_off, read_len, align);
     return aligned_off;
   }
+  if (file->prefers_cached_read()) {
+    run_cached(dst, file, span_start, span_bytes);
+    return span_start;
+  }
   run_copy(dst, file->data() + span_start, span_bytes);
   return span_start;
 }
@@ -186,7 +185,8 @@ std::size_t PinnedUploader::fill_from_file(std::byte* dst, const os::MappedFile*
 void PinnedUploader::read_host_chunk(std::byte* dst, const os::MappedFile* file, std::size_t file_off,
                                      std::size_t bytes, std::size_t align) {
   if (align == 0) {
-    run_copy(dst, file->data() + file_off, bytes);
+    if (file->prefers_cached_read()) run_cached(dst, file, file_off, bytes);
+    else run_copy(dst, file->data() + file_off, bytes);
   } else if (can_direct_into(dst, file_off, bytes, align)) {
     run_direct(dst, file, file_off, bytes, align);
   } else {
@@ -256,7 +256,7 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
     const std::size_t span_bytes = span_end - span_start;
     const os::MappedFile* file = first.src.file;
     const std::size_t align = usable_direct_align(file, span_start, span_bytes);
-    if (align == 0 && span_bytes < k_min_chunk_bytes) {
+    if (align == 0 && !file->prefers_cached_read() && span_bytes < k_min_chunk_bytes) {
       for (std::size_t k = i; k < j; ++k) {
         const DevCopy& item = copies[order[k]];
         CUDA_CHECK(cudaMemcpyAsync(item.dst_dev, item.src.ptr(), item.src.bytes, cudaMemcpyHostToDevice, stream));
@@ -319,7 +319,7 @@ void PinnedUploader::read_host_batch(std::span<const HostCopy> copies) {
     const std::size_t align = usable_direct_align(file, span_start, span_bytes);
     if (j == i + 1) {
       read_host_chunk(static_cast<std::byte*>(first.dst_host), file, first.src.offset_bytes, first.src.bytes, align);
-    } else if (align == 0) {
+    } else if (align == 0 && !file->prefers_cached_read()) {
       for (std::size_t k = i; k < j; ++k) {
         const HostCopy& item = copies[order[k]];
         run_copy(static_cast<std::byte*>(item.dst_host), item.src.ptr(), item.src.bytes);
@@ -345,12 +345,30 @@ void PinnedUploader::drain() noexcept {
   }
 }
 
+void PinnedUploader::run_slice(const Job& j, int tid, int nthreads) {
+  const std::size_t t = static_cast<std::size_t>(tid);
+  const std::size_t nt = static_cast<std::size_t>(nthreads);
+  if (j.kind == JobKind::read_direct) {
+    const std::size_t units = j.bytes / j.align;
+    const std::size_t begin = ((units * t) / nt) * j.align;
+    const std::size_t end = (tid + 1 == nthreads) ? j.bytes : ((units * (t + 1)) / nt) * j.align;
+    if (end > begin) j.file->read_direct(j.file_off + begin, j.dst + begin, end - begin);
+    return;
+  }
+  constexpr std::size_t k_line = 64;
+  const std::size_t units = (j.bytes + k_line - 1) / k_line;
+  const std::size_t begin = std::min(j.bytes, ((units * t) / nt) * k_line);
+  const std::size_t end = (tid + 1 == nthreads) ? j.bytes : std::min(j.bytes, ((units * (t + 1)) / nt) * k_line);
+  if (end <= begin) return;
+  if (j.kind == JobKind::read_cached) j.file->read_cached(j.file_off + begin, j.dst + begin, end - begin);
+  else os::copy_stream(j.dst + begin, j.src + begin, end - begin);
+}
+
 void PinnedUploader::run_job(const Job& job) {
   if (job.bytes == 0) return;
-  const bool direct = (job.kind == JobKind::read_direct);
-  const std::size_t min_parallel = direct ? k_min_chunk_bytes : k_parallel_min_bytes;
+  const std::size_t min_parallel = (job.kind == JobKind::copy_warm) ? k_parallel_min_bytes : k_min_chunk_bytes;
   if (job.bytes < min_parallel || workers_.empty()) {
-    run_slice(direct, job.dst, job.src, job.file, job.file_off, job.bytes, job.align, 0, 1);
+    run_slice(job, 0, 1);
     return;
   }
   {
@@ -363,7 +381,7 @@ void PinnedUploader::run_job(const Job& job) {
   cv_.notify_all();
   std::exception_ptr main_err;
   try {
-    run_slice(direct, job.dst, job.src, job.file, job.file_off, job.bytes, job.align, 0, threads_);
+    run_slice(job, 0, threads_);
   } catch (...) {
     main_err = std::current_exception();
   }
@@ -390,7 +408,7 @@ void PinnedUploader::worker_loop(int tid) {
     }
     std::exception_ptr err;
     try {
-      run_slice(j.kind == JobKind::read_direct, j.dst, j.src, j.file, j.file_off, j.bytes, j.align, tid, threads_);
+      run_slice(j, tid, threads_);
     } catch (...) {
       err = std::current_exception();
     }

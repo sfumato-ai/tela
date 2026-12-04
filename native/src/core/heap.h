@@ -12,6 +12,8 @@
 
 namespace h3 {
 
+enum class HostPin : std::uint8_t { tail, unpinned };
+
 class Heap {
  public:
   static constexpr std::size_t k_no_tail = std::numeric_limits<std::size_t>::max();
@@ -25,10 +27,11 @@ class Heap {
   void* alloc_unmapped(std::size_t bytes, std::size_t align = 256);
   void reserve_host(std::size_t bytes, std::size_t pin_from_bytes = k_no_tail);
   void pin_host_tail(std::size_t from_bytes);
+  void unpin_host() noexcept;
   void align_granularity();
   void reset();
-  void set_resident(std::size_t keep_bytes, cudaStream_t stream);
-  void park(cudaStream_t stream);
+  void set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin = HostPin::tail);
+  void park(cudaStream_t stream, HostPin pin = HostPin::tail);
   void restore(cudaStream_t stream);
   std::size_t used() const { return used_; }
   std::size_t mapped() const { return mapped_; }
@@ -53,12 +56,14 @@ class Heap {
   std::size_t host_reserved_ = 0;
   std::size_t host_pin_from_ = k_no_tail;
   std::size_t host_pin_end_ = 0;
+  std::size_t host_pin_failed_span_ = k_no_tail;
   int device_ = 0;
   std::vector<unsigned long long> handles_;
   std::vector<std::size_t> sizes_;
   std::unique_ptr<Pinned> host_;
   bool is_parked_ = false;
   bool host_valid_ = false;
+  bool host_defer_pin_ = false;
 };
 
 }

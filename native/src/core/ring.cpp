@@ -5,7 +5,7 @@
 #include "core/perf.h"
 
 #include <algorithm>
-#include <cstdlib>
+#include <atomic>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -14,50 +14,98 @@
 namespace h3 {
 namespace {
 
-bool within_pin_limit(std::size_t bytes) {
-  const std::string env = os::env_var("H3_HOST_PIN_LIMIT_MB");
-  if (env.empty()) return true;
-  char* end = nullptr;
-  const long long mb = std::strtoll(env.c_str(), &end, 10);
-  if (end == env.c_str()) return true;
-  return mb > 0 && bytes <= (static_cast<std::size_t>(mb) << 20);
+std::atomic<std::size_t> g_pinned_bytes{0};
+
+std::size_t align_page_checked(std::size_t bytes) {
+  if (bytes == 0) throw std::invalid_argument("Pinned: size must be nonzero");
+  const std::size_t page = os::page_size_bytes();
+  if (bytes > std::numeric_limits<std::size_t>::max() - (page - 1)) throw std::bad_alloc();
+  return (bytes + page - 1) / page * page;
 }
 
 }
 
 Pinned::Pinned(std::size_t bytes, UnpinnedTag) {
-  if (bytes == 0) throw std::invalid_argument("Pinned: size must be nonzero");
-  const std::size_t page = os::page_size_bytes();
-  if (bytes > std::numeric_limits<std::size_t>::max() - (page - 1)) throw std::bad_alloc();
-  size_ = (bytes + page - 1) / page * page;
+  size_ = align_page_checked(bytes);
   data_ = static_cast<std::byte*>(os::alloc_host(size_));
+}
+
+Pinned::Pinned(std::size_t bytes, ReservedTag) : is_reserved_(true) {
+  size_ = align_page_checked(bytes);
+  data_ = static_cast<std::byte*>(os::reserve_host(size_));
 }
 
 std::unique_ptr<Pinned> Pinned::unpinned(std::size_t bytes) {
   return std::unique_ptr<Pinned>(new Pinned(bytes, UnpinnedTag{}));
 }
 
+std::unique_ptr<Pinned> Pinned::reserved(std::size_t bytes) {
+  return std::unique_ptr<Pinned>(new Pinned(bytes, ReservedTag{}));
+}
+
+std::size_t Pinned::total_pinned_bytes() noexcept { return g_pinned_bytes.load(std::memory_order_relaxed); }
+
 Pinned::Pinned(std::size_t bytes, std::size_t headroom_bytes) : Pinned(bytes, UnpinnedTag{}) {
   (void)pin(0, size_, headroom_bytes, "host_pin_pageable");
 }
 
+void Pinned::commit(std::size_t offset_bytes, std::size_t bytes) {
+  if (!data_ || !is_reserved_ || bytes == 0 || offset_bytes >= size_) return;
+  os::commit_host(data_, offset_bytes, std::min(bytes, size_ - offset_bytes));
+}
+
+void Pinned::decommit(std::size_t offset_bytes, std::size_t bytes) noexcept {
+  if (!data_ || !is_reserved_ || bytes == 0 || offset_bytes >= size_) return;
+  os::decommit_host(data_, offset_bytes, std::min(bytes, size_ - offset_bytes));
+}
+
 bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headroom_bytes, const char* perf_key) {
-  unpin();
-  if (!data_ || bytes == 0 || offset_bytes >= size_) return true;
+  if (!data_ || bytes == 0 || offset_bytes >= size_) {
+    unpin();
+    return true;
+  }
   const std::size_t clamped_bytes = std::min(bytes, size_ - offset_bytes);
   const std::size_t page = os::page_size_bytes();
   const std::size_t start = (offset_bytes / page) * page;
   const std::size_t end = std::min(size_, ((offset_bytes + clamped_bytes + page - 1) / page) * page);
   const std::size_t span = end - start;
-  if (span == 0) return true;
-  const std::size_t avail = os::host_mem_available_bytes();
-  if (avail > 0 && (span > avail || headroom_bytes > avail - span)) {
+  if (span == 0) {
+    unpin();
+    return true;
+  }
+  if (is_pinned_ && pinned_base_ == data_ + start && pinned_bytes_ == span) return true;
+
+  unpin();
+  const os::HostMemInfo mem = os::host_mem_info();
+  const std::size_t eff_headroom = headroom_bytes > 0 ? headroom_bytes : os::host_pin_headroom_bytes();
+  if (mem.available_bytes > 0 && (span > mem.available_bytes || eff_headroom > mem.available_bytes - span)) {
     if (perf_key) perf::state().note(perf_key, "low_host_ram");
     return false;
   }
-  if (!within_pin_limit(span)) {
-    if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
-    return false;
+
+  const std::size_t limit = os::host_pin_limit_bytes();
+  std::size_t cur = g_pinned_bytes.load(std::memory_order_relaxed);
+  for (;;) {
+    if (span > limit || cur > limit - span) {
+      if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
+      return false;
+    }
+    if (g_pinned_bytes.compare_exchange_weak(cur, cur + span, std::memory_order_acq_rel, std::memory_order_relaxed))
+      break;
+  }
+
+  const std::size_t raw_phys =
+      mem.available_bytes >= mem.reclaimable_ws_bytes ? (mem.available_bytes - mem.reclaimable_ws_bytes) : 0;
+  if (mem.reclaimable_ws_bytes > 0 && (span > raw_phys || eff_headroom > raw_phys - span)) {
+    os::trim_working_set(std::size_t(256) << 20);
+  }
+  if (is_reserved_) {
+    try {
+      os::commit_host(data_, start, span);
+    } catch (...) {
+      g_pinned_bytes.fetch_sub(span, std::memory_order_acq_rel);
+      throw;
+    }
   }
   const cudaError_t error = cudaHostRegister(data_ + start, span, cudaHostRegisterPortable);
   if (error == cudaSuccess) {
@@ -66,6 +114,7 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
     is_pinned_ = true;
     return true;
   }
+  g_pinned_bytes.fetch_sub(span, std::memory_order_acq_rel);
   (void)cudaGetLastError();
   if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
   return false;
@@ -74,6 +123,7 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
 void Pinned::unpin() noexcept {
   if (is_pinned_ && pinned_base_) {
     cudaHostUnregister(pinned_base_);
+    g_pinned_bytes.fetch_sub(pinned_bytes_, std::memory_order_acq_rel);
   }
   pinned_base_ = nullptr;
   pinned_bytes_ = 0;
@@ -82,7 +132,10 @@ void Pinned::unpin() noexcept {
 
 Pinned::~Pinned() noexcept {
   unpin();
-  if (data_) os::free_host(data_, size_);
+  if (data_) {
+    if (is_reserved_) os::release_host(data_, size_);
+    else os::free_host(data_, size_);
+  }
 }
 
 Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute)

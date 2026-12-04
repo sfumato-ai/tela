@@ -30,6 +30,7 @@
 #else
 #  include <cerrno>
 #  include <csignal>
+#  include <dlfcn.h>
 #  include <fstream>
 #  include <fcntl.h>
 #  include <spawn.h>
@@ -196,6 +197,137 @@ void ignore_sigpipe_once() noexcept {
   std::call_once(once, [] { std::signal(SIGPIPE, SIG_IGN); });
 }
 #else
+// NT ProcessVmCounters (3) VM_COUNTERS_EX2 ABI layout (x64 sizeof == 112).
+struct VmCountersEx2 {
+  SIZE_T peak_virtual_size;
+  SIZE_T virtual_size;
+  ULONG page_fault_count;
+  SIZE_T peak_working_set_size;
+  SIZE_T working_set_size;
+  SIZE_T quota_peak_paged_pool_usage;
+  SIZE_T quota_paged_pool_usage;
+  SIZE_T quota_peak_non_paged_pool_usage;
+  SIZE_T quota_non_paged_pool_usage;
+  SIZE_T pagefile_usage;
+  SIZE_T peak_pagefile_usage;
+  SIZE_T private_usage;
+  SIZE_T private_working_set_size;
+  ULONGLONG shared_commit_usage;
+};
+#  if defined(_M_X64) || defined(__x86_64__)
+static_assert(sizeof(VmCountersEx2) == 112);
+static_assert(offsetof(VmCountersEx2, working_set_size) == 32);
+static_assert(offsetof(VmCountersEx2, private_working_set_size) == 96);
+#  endif
+
+struct ProcessMemoryCountersEx {
+  DWORD cb;
+  DWORD page_fault_count;
+  SIZE_T peak_working_set_size;
+  SIZE_T working_set_size;
+  SIZE_T quota_peak_paged_pool_usage;
+  SIZE_T quota_paged_pool_usage;
+  SIZE_T quota_peak_non_paged_pool_usage;
+  SIZE_T quota_non_paged_pool_usage;
+  SIZE_T pagefile_usage;
+  SIZE_T peak_pagefile_usage;
+  SIZE_T private_usage;
+};
+
+std::size_t query_reclaimable_ws_bytes() noexcept {
+  constexpr std::size_t k_dll_allowance_bytes = std::size_t(64) << 20;
+  using NtQueryInfoProcFn = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+  static const NtQueryInfoProcFn nt_query = []() noexcept -> NtQueryInfoProcFn {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    return ntdll ? reinterpret_cast<NtQueryInfoProcFn>(GetProcAddress(ntdll, "NtQueryInformationProcess")) : nullptr;
+  }();
+  if (nt_query) {
+    VmCountersEx2 vm{};
+    ULONG ret_len = 0;
+    const LONG status = nt_query(GetCurrentProcess(), 3UL, &vm, static_cast<ULONG>(sizeof(vm)), &ret_len);
+    if (status >= 0 && ret_len >= offsetof(VmCountersEx2, private_working_set_size) + sizeof(SIZE_T)) {
+      const std::size_t shared =
+          vm.working_set_size > vm.private_working_set_size ? (vm.working_set_size - vm.private_working_set_size) : 0;
+      return shared > k_dll_allowance_bytes ? (shared - k_dll_allowance_bytes) : 0;
+    }
+  }
+  using K32GetMemInfoFn = BOOL(WINAPI*)(HANDLE, void*, DWORD);
+  static const K32GetMemInfoFn k32_mem = []() noexcept -> K32GetMemInfoFn {
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    return k32 ? reinterpret_cast<K32GetMemInfoFn>(GetProcAddress(k32, "K32GetProcessMemoryInfo")) : nullptr;
+  }();
+  if (k32_mem) {
+    ProcessMemoryCountersEx pmc{};
+    pmc.cb = static_cast<DWORD>(sizeof(pmc));
+    if (k32_mem(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+      const std::size_t shared = pmc.working_set_size > pmc.private_usage ? (pmc.working_set_size - pmc.private_usage) : 0;
+      return shared > k_dll_allowance_bytes ? (shared - k_dll_allowance_bytes) : 0;
+    }
+  }
+  return 0;
+}
+
+std::string win_alloc_error(const char* fn, std::size_t bytes) {
+  const DWORD err = GetLastError();
+  MEMORYSTATUSEX st{};
+  st.dwLength = sizeof(st);
+  const std::uint64_t avail_commit = GlobalMemoryStatusEx(&st) ? static_cast<std::uint64_t>(st.ullAvailPageFile) : 0;
+  return std::string(fn) + ": VirtualAlloc of " + std::to_string(bytes) + " bytes failed (win32 error " +
+         std::to_string(err) + ", avail_commit=" + std::to_string(avail_commit) + ")";
+}
+
+HANDLE thread_overlapped_event() {
+  struct ThreadEvent {
+    HANDLE handle = nullptr;
+    ~ThreadEvent() noexcept {
+      if (handle) CloseHandle(handle);
+    }
+  };
+  thread_local ThreadEvent ev{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+  if (!ev.handle) ev.handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  return ev.handle;
+}
+
+std::size_t read_overlapped(HANDLE h, const fs::path& path, const char* tag, std::size_t offset_bytes, void* dst,
+                            std::size_t req_bytes, std::size_t expected_bytes, std::size_t align,
+                            bool* invalid_param_out) {
+  HANDLE ev = thread_overlapped_event();
+  if (!ev) throw std::runtime_error(path.string() + ": CreateEventW failed");
+  constexpr std::size_t k_max_win_read = std::size_t(64) << 20;
+  std::size_t done = 0;
+  while (done < expected_bytes) {
+    const std::size_t req = std::min(req_bytes - done, k_max_win_read);
+    ResetEvent(ev);
+    OVERLAPPED ov{};
+    const std::uint64_t pos = static_cast<std::uint64_t>(offset_bytes + done);
+    ov.Offset = static_cast<DWORD>(pos & 0xFFFFFFFFULL);
+    ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
+    ov.hEvent = ev;
+    DWORD got = 0;
+    // Pass nullptr for lpNumberOfBytesRead with async OVERLAPPED; result is fetched via GetOverlappedResult.
+    const BOOL ok = ReadFile(h, static_cast<std::byte*>(dst) + done, static_cast<DWORD>(req), nullptr, &ov);
+    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    if (ok || err == ERROR_IO_PENDING) {
+      err = GetOverlappedResult(h, &ov, &got, TRUE) ? ERROR_SUCCESS : GetLastError();
+    }
+    if (err != ERROR_SUCCESS) {
+      if (err == ERROR_HANDLE_EOF && done + got >= expected_bytes) {
+        done += got;
+        break;
+      }
+      if (err == ERROR_INVALID_PARAMETER && invalid_param_out) {
+        *invalid_param_out = true;
+        return done;
+      }
+      throw std::runtime_error(path.string() + ": ReadFile " + tag + " failed (win32 error " + std::to_string(err) + ")");
+    }
+    if (got == 0) throw std::runtime_error(path.string() + ": unexpected short read in " + tag);
+    done += got;
+    if (align > 0 && done < expected_bytes && (done & (align - 1)) != 0) return done;
+  }
+  return done;
+}
+
 std::wstring utf8_to_wide(const std::string& s) {
   if (s.empty()) return {};
   const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -235,7 +367,9 @@ struct MappedFile::DirectState {
   std::once_flag open_once;
   std::atomic<std::size_t> align_bytes{0};
 #ifdef _WIN32
+  std::once_flag cached_open_once;
   void* direct_handle = nullptr;
+  void* cached_handle = nullptr;
   std::once_flag cache_once;
   bool warm_cached = false;
 #else
@@ -244,6 +378,7 @@ struct MappedFile::DirectState {
   ~DirectState() noexcept {
 #ifdef _WIN32
     if (direct_handle && direct_handle != INVALID_HANDLE_VALUE) CloseHandle(static_cast<HANDLE>(direct_handle));
+    if (cached_handle && cached_handle != INVALID_HANDLE_VALUE) CloseHandle(static_cast<HANDLE>(cached_handle));
 #else
     if (direct_fd >= 0) ::close(direct_fd);
 #endif
@@ -385,8 +520,7 @@ void MappedFile::advise_sequential() const noexcept {
 
 void MappedFile::advise_dontneed(std::size_t offset, std::size_t bytes) const noexcept {
 #ifdef _WIN32
-  (void)offset;
-  (void)bytes;
+  if (offset == 0 && bytes == 0) trim_working_set(std::size_t(256) << 20);
 #else
   if (!data_ || size_ == 0 || offset >= size_) return;
   const std::size_t pg = page_size_bytes();
@@ -427,9 +561,9 @@ bool MappedFile::is_cached(std::size_t offset_bytes, std::size_t bytes) const no
       (void)sink;
       const auto elapsed_ns = static_cast<std::uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
-      direct_->warm_cached = elapsed_ns * (std::size_t(1) << 20) < 600000ULL * probe_bytes;
+      direct_->warm_cached = elapsed_ns * (std::size_t(1) << 20) < 250000ULL * probe_bytes;
     } catch (...) {
-      direct_->warm_cached = true;
+      direct_->warm_cached = false;
     }
   });
   return direct_->warm_cached;
@@ -516,49 +650,14 @@ void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst
     fallback_copy(0);
     return;
   }
-  struct EventGuard {
-    HANDLE handle = nullptr;
-    ~EventGuard() noexcept {
-      if (handle) CloseHandle(handle);
-    }
-  } ev{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
-  if (!ev.handle) throw std::runtime_error(path_.string() + ": CreateEventW failed");
-
-  constexpr std::size_t k_max_win_read = std::size_t(64) << 20;
-  std::size_t done = 0;
-  while (done < expected) {
-    const std::size_t req = std::min(aligned_bytes - done, k_max_win_read);
-    ResetEvent(ev.handle);
-    OVERLAPPED ov{};
-    const std::uint64_t pos = static_cast<std::uint64_t>(aligned_offset_bytes + done);
-    ov.Offset = static_cast<DWORD>(pos & 0xFFFFFFFFULL);
-    ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
-    ov.hEvent = ev.handle;
-    DWORD got = 0;
-    const BOOL ok = ReadFile(h, static_cast<std::byte*>(aligned_dst) + done, static_cast<DWORD>(req), nullptr, &ov);
-    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
-    if (ok || err == ERROR_IO_PENDING) {
-      err = GetOverlappedResult(h, &ov, &got, TRUE) ? ERROR_SUCCESS : GetLastError();
-    }
-    if (err != ERROR_SUCCESS) {
-      if (err == ERROR_HANDLE_EOF && done + got >= expected) {
-        done += got;
-        break;
-      }
-      if (err == ERROR_INVALID_PARAMETER) {
-        direct_->align_bytes.store(0, std::memory_order_release);
-        fallback_copy(done);
-        return;
-      }
-      throw std::runtime_error(path_.string() + ": ReadFile NO_BUFFERING failed (win32 error " +
-                               std::to_string(err) + ")");
-    }
-    if (got == 0) throw std::runtime_error(path_.string() + ": unexpected short read in read_direct");
-    done += got;
-    if (done < expected && (done & (align - 1)) != 0) {
-      fallback_copy(done);
-      return;
-    }
+  bool invalid_param = false;
+  const std::size_t done = read_overlapped(h, path_, "NO_BUFFERING", aligned_offset_bytes, aligned_dst, aligned_bytes,
+                                           expected, align, &invalid_param);
+  if (invalid_param) {
+    direct_->align_bytes.store(0, std::memory_order_release);
+    fallback_copy(done);
+  } else if (done < expected) {
+    fallback_copy(done);
   }
 #else
   const int fd = direct_->direct_fd;
@@ -590,6 +689,36 @@ void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst
     throw std::runtime_error(path_.string() + ": pread O_DIRECT failed: " + std::strerror(errno));
   }
 #endif
+}
+
+bool MappedFile::prefers_cached_read() const noexcept {
+#ifdef _WIN32
+  return direct_ && size_ > 0 && !path_.empty();
+#else
+  return false;
+#endif
+}
+
+void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t bytes) const {
+  if (bytes == 0) return;
+  if (!dst) throw std::invalid_argument("MappedFile::read_cached: null dst");
+  if (!data_ || size_ == 0 || offset_bytes > size_ || bytes > size_ - offset_bytes)
+    throw std::out_of_range("MappedFile::read_cached: range past end");
+#ifdef _WIN32
+  if (direct_ && !path_.empty()) {
+    std::call_once(direct_->cached_open_once, [&] {
+      HANDLE h = CreateFileW(path_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                             FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+      if (h != INVALID_HANDLE_VALUE) direct_->cached_handle = h;
+    });
+    HANDLE h = static_cast<HANDLE>(direct_->cached_handle);
+    if (h && h != INVALID_HANDLE_VALUE) {
+      (void)read_overlapped(h, path_, "SEQUENTIAL_SCAN", offset_bytes, dst, bytes, bytes, 0, nullptr);
+      return;
+    }
+  }
+#endif
+  copy_stream(dst, data_ + offset_bytes, bytes);
 }
 
 Process::Process(const std::vector<std::string>& args, bool pipe_stdin, bool pipe_stdout, bool merge_stderr) {
@@ -790,7 +919,7 @@ void* alloc_host(std::size_t bytes) {
   if (bytes == 0) throw std::invalid_argument("alloc_host: size must be nonzero");
 #ifdef _WIN32
   void* ptr = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-  if (!ptr) throw std::runtime_error("alloc_host: VirtualAlloc of " + std::to_string(bytes) + " bytes failed");
+  if (!ptr) throw std::runtime_error(win_alloc_error("alloc_host", bytes));
   return ptr;
 #else
   const std::size_t mapped = round_up_page_checked(bytes);
@@ -814,6 +943,54 @@ void free_host(void* ptr, std::size_t bytes) noexcept {
   ::munmap(ptr, round_up_page(bytes));
 #endif
 }
+
+void* reserve_host(std::size_t bytes) {
+  if (bytes == 0) throw std::invalid_argument("reserve_host: size must be nonzero");
+#ifdef _WIN32
+  void* ptr = VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_NOACCESS);
+  if (!ptr) throw std::runtime_error(win_alloc_error("reserve_host", bytes));
+  return ptr;
+#else
+  return alloc_host(bytes);
+#endif
+}
+
+void commit_host(void* base, std::size_t offset_bytes, std::size_t bytes) {
+  if (!base || bytes == 0) return;
+#ifdef _WIN32
+  const std::size_t pg = page_size_bytes();
+  const std::size_t start = (offset_bytes / pg) * pg;
+  if (bytes > std::numeric_limits<std::size_t>::max() - offset_bytes) throw std::bad_alloc();
+  const std::size_t raw_end = offset_bytes + bytes;
+  if (raw_end > std::numeric_limits<std::size_t>::max() - (pg - 1)) throw std::bad_alloc();
+  const std::size_t end = ((raw_end + pg - 1) / pg) * pg;
+  if (!VirtualAlloc(static_cast<std::byte*>(base) + start, end - start, MEM_COMMIT, PAGE_READWRITE))
+    throw std::runtime_error(win_alloc_error("commit_host", end - start));
+#else
+  (void)base;
+  (void)offset_bytes;
+  (void)bytes;
+#endif
+}
+
+void decommit_host(void* base, std::size_t offset_bytes, std::size_t bytes) noexcept {
+  if (!base || bytes == 0) return;
+  const std::size_t pg = page_size_bytes();
+  if (offset_bytes > std::numeric_limits<std::size_t>::max() - (pg - 1)) return;
+  const std::size_t begin = ((offset_bytes + pg - 1) / pg) * pg;
+  const std::size_t raw_end = (bytes > std::numeric_limits<std::size_t>::max() - offset_bytes)
+                                  ? std::numeric_limits<std::size_t>::max()
+                                  : (offset_bytes + bytes);
+  const std::size_t end = (raw_end / pg) * pg;
+  if (begin >= end) return;
+#ifdef _WIN32
+  (void)VirtualFree(static_cast<std::byte*>(base) + begin, end - begin, MEM_DECOMMIT);
+#else
+  (void)::madvise(static_cast<std::byte*>(base) + begin, end - begin, MADV_DONTNEED);
+#endif
+}
+
+void release_host(void* ptr, std::size_t bytes) noexcept { free_host(ptr, bytes); }
 
 void copy_stream(void* dst, const void* src, std::size_t bytes) noexcept {
   if (bytes == 0 || dst == src) return;
@@ -846,34 +1023,141 @@ std::size_t page_size_bytes() noexcept {
   return page;
 }
 
-std::size_t host_mem_total_bytes() noexcept {
-  if (const std::size_t over = host_mem_override_bytes(); over > 0) return over;
+HostMemInfo host_mem_info() noexcept {
+  HostMemInfo info{};
 #ifdef _WIN32
   MEMORYSTATUSEX st{};
   st.dwLength = sizeof(st);
-  return GlobalMemoryStatusEx(&st) ? static_cast<std::size_t>(st.ullTotalPhys) : 0;
+  if (GlobalMemoryStatusEx(&st)) {
+    info.total_bytes = static_cast<std::size_t>(st.ullTotalPhys);
+    info.commit_available_bytes = static_cast<std::size_t>(st.ullAvailPageFile);
+    const std::size_t raw_avail = static_cast<std::size_t>(st.ullAvailPhys);
+    const std::size_t reclaim = query_reclaimable_ws_bytes();
+    const std::size_t capped_reclaim =
+        info.total_bytes > raw_avail ? std::min(reclaim, info.total_bytes - raw_avail) : 0;
+    info.reclaimable_ws_bytes = capped_reclaim;
+    info.available_bytes = raw_avail + capped_reclaim;
+  }
 #else
-  return read_proc_meminfo().total;
+  const LinuxMemInfo lm = read_proc_meminfo();
+  info.total_bytes = lm.total;
+  info.available_bytes = lm.available;
+  info.commit_available_bytes = lm.available;
+  info.reclaimable_ws_bytes = 0;
+#endif
+  if (const std::size_t over = host_mem_override_bytes(); over > 0) {
+    info.total_bytes = over;
+    info.available_bytes = info.available_bytes > 0 ? std::min(info.available_bytes, over) : over;
+    info.commit_available_bytes = info.commit_available_bytes > 0 ? std::min(info.commit_available_bytes, over) : over;
+    info.reclaimable_ws_bytes = std::min(info.reclaimable_ws_bytes, info.available_bytes);
+  }
+  return info;
+}
+
+std::size_t host_mem_total_bytes() noexcept { return host_mem_info().total_bytes; }
+
+std::size_t host_mem_available_bytes() noexcept { return host_mem_info().available_bytes; }
+
+std::size_t host_commit_available_bytes() noexcept { return host_mem_info().commit_available_bytes; }
+
+std::size_t host_pin_limit_bytes() noexcept {
+  if (const std::string env = env_var("H3_HOST_PIN_LIMIT_MB"); !env.empty()) {
+    char* end = nullptr;
+    const long long mb = std::strtoll(env.c_str(), &end, 10);
+    if (end != env.c_str()) return mb > 0 ? (static_cast<std::size_t>(mb) << 20) : 0;
+  }
+  const std::size_t total = host_mem_total_bytes();
+  if (total == 0) return std::numeric_limits<std::size_t>::max();
+  constexpr std::size_t k_os_reserve = std::size_t(4) << 30;
+#ifdef _WIN32
+  // WDDM pins share the 50% physical RAM non-paged / GPU lock ceiling.
+  return total > k_os_reserve ? std::min(total / 2, total - k_os_reserve) : total / 2;
+#else
+  return total > k_os_reserve ? std::min((total / 4) * 3, total - k_os_reserve) : total / 2;
 #endif
 }
 
-std::size_t host_mem_available_bytes() noexcept {
-  const std::size_t over = host_mem_override_bytes();
-  std::size_t avail = 0;
+std::size_t host_pin_headroom_bytes() noexcept {
+  const std::size_t total = host_mem_total_bytes();
+  if (total == 0) return 0;
+  constexpr std::size_t k_small_host = std::size_t(4) << 30;
+  if (total < k_small_host) return total / 4;
 #ifdef _WIN32
-  MEMORYSTATUSEX st{};
-  st.dwLength = sizeof(st);
-  if (GlobalMemoryStatusEx(&st)) avail = static_cast<std::size_t>(st.ullAvailPhys);
+  return std::clamp(total / 8, std::size_t(2) << 30, std::size_t(4) << 30);
 #else
-  avail = read_proc_meminfo().available;
+  return std::clamp(total / 16, std::size_t(1) << 30, std::size_t(2) << 30);
 #endif
-  if (over > 0) return avail > 0 ? std::min(avail, over) : over;
-  return avail;
 }
 
-void trim_working_set() noexcept {
+void trim_working_set(std::size_t min_reclaimable_bytes) noexcept {
 #ifdef _WIN32
+  if (min_reclaimable_bytes > 0 && query_reclaimable_ws_bytes() < min_reclaimable_bytes) return;
   (void)::SetProcessWorkingSetSize(::GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+#else
+  (void)min_reclaimable_bytes;
+#endif
+}
+
+std::FILE* open_file_write(const fs::path& path) noexcept {
+#ifdef _WIN32
+  return ::_wfopen(path.c_str(), L"wb");
+#else
+  return std::fopen(path.c_str(), "wb");
+#endif
+}
+
+void sync_file(std::FILE* fp, const fs::path& path) {
+  if (!fp) throw std::runtime_error(path.string() + ": null file handle");
+#ifdef _WIN32
+  const int fd = ::_fileno(fp);
+  if (fd < 0 || ::_commit(fd) != 0) throw std::runtime_error(path.string() + ": _commit failed");
+#else
+  const int fd = ::fileno(fp);
+  if (fd < 0 || ::fsync(fd) != 0) throw std::runtime_error(path.string() + ": fsync failed");
+#endif
+}
+
+void atomic_replace(const fs::path& tmp, const fs::path& final_path) {
+#ifdef _WIN32
+  if (::MoveFileExW(tmp.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
+  const DWORD err = ::GetLastError();
+  std::error_code ec;
+  const bool race_err = err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION || err == ERROR_ALREADY_EXISTS;
+  if (race_err && fs::is_regular_file(final_path, ec) && fs::file_size(final_path, ec) >= 8 && !ec) {
+    fs::remove(tmp, ec);
+    return;
+  }
+  throw std::runtime_error(tmp.string() + ": MoveFileExW failed (win32 error " + std::to_string(err) + ")");
+#else
+  std::error_code ec;
+  fs::rename(tmp, final_path, ec);
+  if (ec) throw std::runtime_error(tmp.string() + ": rename failed: " + ec.message());
+#endif
+}
+
+const char* cuda_driver_library_name() noexcept {
+#ifdef _WIN32
+  return "nvcuda.dll";
+#else
+  return "libcuda.so.1";
+#endif
+}
+
+void* load_library(const char* name) noexcept {
+  if (!name || !*name) return nullptr;
+#ifdef _WIN32
+  return static_cast<void*>(LoadLibraryA(name));
+#else
+  return ::dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+#endif
+}
+
+void* load_symbol(void* lib, const char* name) noexcept {
+  if (!lib || !name || !*name) return nullptr;
+#ifdef _WIN32
+  return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(lib), name));
+#else
+  return ::dlsym(lib, name);
 #endif
 }
 

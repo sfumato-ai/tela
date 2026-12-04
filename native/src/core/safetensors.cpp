@@ -14,19 +14,6 @@
 #include <mutex>
 #include <stdexcept>
 
-#ifdef _WIN32
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  ifndef NOMINMAX
-#    define NOMINMAX
-#  endif
-#  include <io.h>
-#  include <windows.h>
-#else
-#  include <unistd.h>
-#endif
-
 namespace h3 {
 namespace {
 
@@ -264,35 +251,6 @@ namespace {
 
 std::atomic<std::uint64_t> g_stream_writer_seq{0};
 
-void sync_file(std::FILE* fp, const std::filesystem::path& path) {
-#ifdef _WIN32
-  const int fd = ::_fileno(fp);
-  if (fd < 0 || ::_commit(fd) != 0) fail(path, "_commit failed");
-#else
-  const int fd = ::fileno(fp);
-  if (fd < 0 || ::fsync(fd) != 0) fail(path, "fsync failed");
-#endif
-}
-
-void publish_atomic(const std::filesystem::path& tmp_path, const std::filesystem::path& final_path) {
-#ifdef _WIN32
-  if (::MoveFileExW(tmp_path.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
-  const DWORD err = ::GetLastError();
-  std::error_code ec;
-  const bool race_err = err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION || err == ERROR_ALREADY_EXISTS;
-  if (race_err && std::filesystem::is_regular_file(final_path, ec) && std::filesystem::file_size(final_path, ec) >= 8 &&
-      !ec) {
-    std::filesystem::remove(tmp_path, ec);
-    return;
-  }
-  fail(tmp_path, "MoveFileExW failed (error " + std::to_string(err) + ")");
-#else
-  std::error_code ec;
-  std::filesystem::rename(tmp_path, final_path, ec);
-  if (ec) fail(tmp_path, "rename failed: " + ec.message());
-#endif
-}
-
 }
 
 SafetensorsStreamWriter::SafetensorsStreamWriter(const std::filesystem::path& final_path,
@@ -320,7 +278,7 @@ SafetensorsStreamWriter::SafetensorsStreamWriter(const std::filesystem::path& fi
   text.resize((text.size() + 7) / 8 * 8, ' ');
 
   try {
-    fp_ = std::fopen(tmp_path_.string().c_str(), "wb");
+    fp_ = os::open_file_write(tmp_path_);
     if (!fp_) fail(tmp_path_, "cannot open for write");
     io_buf_.resize(4ull << 20);
     std::setvbuf(fp_, io_buf_.data(), _IOFBF, io_buf_.size());
@@ -367,13 +325,13 @@ void SafetensorsStreamWriter::finish() {
                         std::to_string(expected_bytes_) + ")");
   }
   if (std::fflush(fp_) != 0) fail(tmp_path_, "fflush failed");
-  sync_file(fp_, tmp_path_);
+  os::sync_file(fp_, tmp_path_);
   if (std::fclose(fp_) != 0) {
     fp_ = nullptr;
     fail(tmp_path_, "fclose failed");
   }
   fp_ = nullptr;
-  publish_atomic(tmp_path_, final_path_);
+  os::atomic_replace(tmp_path_, final_path_);
   finished_ = true;
 }
 

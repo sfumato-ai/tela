@@ -2,29 +2,23 @@
 
 #include <cuda.h>
 
-#ifdef _WIN32
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  ifndef NOMINMAX
-#    define NOMINMAX
-#  endif
-#  include <windows.h>
-#else
-#  include <dlfcn.h>
-#endif
-
 #include <algorithm>
 #include <cstring>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include "core/check.h"
+#include "core/cuda_raii.h"
 #include "core/math.h"
+#include "core/os.h"
+#include "core/pinned_uploader.h"
 
 namespace h3 {
 namespace {
+
+constexpr std::size_t k_restore_uploader_min_bytes = std::size_t(64) << 20;
 
 struct Driver {
   CUresult(CUDAAPI* get_error_name)(CUresult, const char**) = nullptr;
@@ -40,21 +34,13 @@ struct Driver {
 
 const Driver& driver() {
   static const Driver api = [] {
-#ifdef _WIN32
-    HMODULE lib = LoadLibraryA("nvcuda.dll");
-    if (!lib) throw std::runtime_error("Heap: cannot load nvcuda.dll");
+    const char* lib_name = os::cuda_driver_library_name();
+    void* lib = os::load_library(lib_name);
+    if (!lib) throw std::runtime_error(std::string("Heap: cannot load ") + lib_name);
     auto load = [&](auto& fn, const char* sym) {
-      fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(GetProcAddress(lib, sym));
+      fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(os::load_symbol(lib, sym));
       if (!fn) throw std::runtime_error(std::string("Heap: missing CUDA driver symbol ") + sym);
     };
-#else
-    void* lib = ::dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (!lib) throw std::runtime_error("Heap: cannot load libcuda.so.1");
-    auto load = [&](auto& fn, const char* sym) {
-      fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(::dlsym(lib, sym));
-      if (!fn) throw std::runtime_error(std::string("Heap: missing CUDA driver symbol ") + sym);
-    };
-#endif
     Driver d;
     load(d.get_error_name, "cuGetErrorName");
     load(d.mem_create, "cuMemCreate");
@@ -148,59 +134,78 @@ void Heap::ensure_reserved() {
 }
 
 void Heap::apply_pin_tail(std::size_t from_bytes, std::size_t end) {
-  host_pin_from_ = k_no_tail;
-  host_pin_end_ = 0;
-  if (!host_->pin(from_bytes, end - from_bytes, 0, "heap_host_pageable")) return;
   host_pin_from_ = from_bytes;
   host_pin_end_ = end;
+  host_->commit(from_bytes, end - from_bytes);
+  if (host_->pin(from_bytes, end - from_bytes, 0, "heap_host_pageable")) {
+    host_pin_failed_span_ = k_no_tail;
+  } else {
+    host_pin_failed_span_ = std::min(host_pin_failed_span_, end - from_bytes);
+  }
+}
+
+void Heap::unpin_host() noexcept {
+  if (host_) host_->unpin();
+  host_pin_from_ = k_no_tail;
+  host_pin_end_ = 0;
+  host_pin_failed_span_ = k_no_tail;
 }
 
 void Heap::ensure_host(std::size_t bytes, std::size_t pin_from_bytes) {
   if (!host_ || bytes > host_->size()) {
-    auto next = Pinned::unpinned(bytes);
+    auto next = Pinned::reserved(bytes);
     if (host_) {
       if (host_valid_ && used_ > 0) {
+        next->commit(0, used_);
         std::memcpy(next->data(), host_->data(), used_);
       } else if (tail_start_ < used_) {
+        next->commit(tail_start_, used_ - tail_start_);
         std::memcpy(next->data() + tail_start_, host_->data() + tail_start_, used_ - tail_start_);
       }
     }
     host_ = std::move(next);
     host_pin_from_ = k_no_tail;
     host_pin_end_ = 0;
+    host_pin_failed_span_ = k_no_tail;
   }
   host_reserved_ = std::max(host_reserved_, bytes);
   if (pin_from_bytes == k_no_tail) return;
   const std::size_t target_end = std::max(used_, host_reserved_);
   if (pin_from_bytes >= target_end) {
-    host_->unpin();
-    host_pin_from_ = k_no_tail;
-    host_pin_end_ = 0;
+    unpin_host();
     return;
   }
-  if (host_pin_from_ != pin_from_bytes || host_pin_end_ < target_end) {
-    apply_pin_tail(pin_from_bytes, target_end);
+  if (host_pin_from_ == pin_from_bytes &&
+      (host_pin_end_ >= target_end ||
+       (!host_->is_pinned() && target_end - pin_from_bytes >= host_pin_failed_span_))) {
+    return;
   }
+  apply_pin_tail(pin_from_bytes, target_end);
 }
 
 void Heap::reserve_host(std::size_t bytes, std::size_t pin_from_bytes) {
+  host_defer_pin_ = (pin_from_bytes == k_no_tail);
   if (bytes > 0) ensure_host(bytes, pin_from_bytes);
 }
 
 void Heap::pin_host_tail(std::size_t from_bytes) {
+  host_defer_pin_ = false;
   if (!host_) {
     host_pin_from_ = k_no_tail;
     host_pin_end_ = 0;
+    host_pin_failed_span_ = k_no_tail;
     return;
   }
   const std::size_t end = used_ > 0 ? used_ : host_reserved_;
   if (from_bytes >= end) {
-    host_->unpin();
-    host_pin_from_ = k_no_tail;
-    host_pin_end_ = 0;
+    unpin_host();
     return;
   }
-  if (host_pin_from_ == from_bytes && host_pin_end_ == end) return;
+  if (host_->is_pinned() && host_pin_from_ == from_bytes && host_pin_end_ >= end &&
+      host_pin_end_ - end <= granularity_) {
+    return;
+  }
+  host_pin_failed_span_ = k_no_tail;
   apply_pin_tail(from_bytes, end);
 }
 
@@ -236,8 +241,9 @@ void* Heap::alloc_unmapped(std::size_t bytes, std::size_t align) {
   const std::size_t cur_used = starting_tail ? mapped_ : used_;
   const std::size_t offset = round_up(base_ + cur_used, align) - base_, end = offset + bytes;
   if (end > reserved_) throw std::bad_alloc();
-  const std::size_t pin_from = starting_tail ? mapped_ : tail_start_;
+  const std::size_t pin_from = host_defer_pin_ ? k_no_tail : (starting_tail ? mapped_ : tail_start_);
   ensure_host(end, pin_from);
+  host_->commit(offset, bytes);
   if (starting_tail) tail_start_ = mapped_;
   if (end > virtual_mapped_) {
     const std::size_t size = round_up(end - virtual_mapped_, granularity_);
@@ -277,8 +283,10 @@ void Heap::reset() {
   host_reserved_ = 0;
   host_pin_from_ = k_no_tail;
   host_pin_end_ = 0;
+  host_pin_failed_span_ = k_no_tail;
   is_parked_ = false;
   host_valid_ = false;
+  host_defer_pin_ = false;
 }
 
 const std::byte* Heap::host_at(std::size_t offset) const {
@@ -293,7 +301,7 @@ std::byte* Heap::host_mut_at(std::size_t offset) {
   return host_->data() + offset;
 }
 
-void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream) {
+void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin) {
   if (used_ == 0) {
     is_parked_ = false;
     return;
@@ -303,6 +311,10 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream) {
   while (keep_chunks < sizes_.size() && target_mapped < target) target_mapped += sizes_[keep_chunks++];
   const std::size_t cur = handles_.size();
   if (cur == keep_chunks) {
+    if (pin == HostPin::unpinned && host_ && host_->is_pinned()) {
+      gpu::sync_setup(stream);
+      unpin_host();
+    }
     is_parked_ = (mapped_ == 0 && used_ > 0);
     return;
   }
@@ -311,16 +323,18 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream) {
     if (!host_valid_) {
       if (cur < sizes_.size() && tail_start_ > mapped_)
         throw std::logic_error("Heap: cannot snapshot partially unmapped heap");
-      if (host_ != nullptr && host_->is_pinned()) CUDA_CHECK(cudaStreamSynchronize(stream));
-      ensure_host(used_, target_mapped);
+      if (host_ != nullptr && host_->is_pinned()) gpu::sync_setup(stream);
+      ensure_host(used_, k_no_tail);
       const std::size_t snap_bytes = std::min(mapped_, used_);
-      if (snap_bytes > 0)
+      if (snap_bytes > 0) {
+        host_->commit(0, snap_bytes);
         CUDA_CHECK(cudaMemcpyAsync(host_->data(), reinterpret_cast<void*>(base_), snap_bytes, cudaMemcpyDeviceToHost,
                                    stream));
+      }
       host_valid_ = true;
     }
 
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    gpu::sync_setup(stream);
     std::size_t at = target_mapped;
     for (std::size_t i = keep_chunks; i < cur; ++i) {
       cu.mem_unmap(CUdeviceptr(base_ + at), sizes_[i]);
@@ -329,7 +343,8 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream) {
     }
     handles_.resize(keep_chunks);
     mapped_ = target_mapped;
-    pin_host_tail(mapped_);
+    if (pin == HostPin::tail) pin_host_tail(mapped_);
+    else unpin_host();
   } else {
     const std::size_t old_mapped = mapped_;
     if (!host_ || (!host_valid_ && old_mapped < tail_start_))
@@ -352,21 +367,30 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream) {
     }
     mapped_ = at;
     const std::size_t copy_end = std::min(mapped_, used_);
-    if (copy_end > old_mapped) {
-      CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(base_ + old_mapped),
-                                 host_->data() + old_mapped, copy_end - old_mapped,
-                                 cudaMemcpyHostToDevice, stream));
+    const std::size_t copy_bytes = copy_end > old_mapped ? (copy_end - old_mapped) : 0;
+    if (copy_bytes > 0) {
+      if (!host_->is_pinned() && copy_bytes >= k_restore_uploader_min_bytes) {
+        PinnedUploader uploader("heap_restore", PinnedUploader::k_default_slot_bytes);
+        uploader.upload(reinterpret_cast<void*>(base_ + old_mapped), host_->data() + old_mapped, copy_bytes, stream);
+        uploader.drain();
+      } else {
+        CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(base_ + old_mapped), host_->data() + old_mapped, copy_bytes,
+                                   cudaMemcpyHostToDevice, stream));
+      }
     }
     if (host_) {
-      if (mapped_ >= used_) {
-        if (host_->is_pinned()) {
-          CUDA_CHECK(cudaStreamSynchronize(stream));
-          host_->unpin();
-        }
-        host_pin_from_ = k_no_tail;
-        host_pin_end_ = 0;
-      } else if (host_pin_from_ != mapped_ || host_pin_end_ != used_) {
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+      const bool need_unpin =
+          host_->is_pinned() && (mapped_ >= used_ || pin == HostPin::unpinned || host_pin_from_ < mapped_);
+      if (need_unpin || copy_bytes > 0) gpu::sync_setup(stream);
+      if (need_unpin) unpin_host();
+      if (copy_bytes > 0) {
+        host_->decommit(old_mapped, copy_bytes);
+        host_valid_ = false;
+        tail_start_ = (mapped_ < used_) ? mapped_ : k_no_tail;
+      }
+      if (mapped_ >= used_ || pin == HostPin::unpinned) {
+        unpin_host();
+      } else {
         pin_host_tail(mapped_);
       }
     }
@@ -374,7 +398,7 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream) {
   is_parked_ = (mapped_ == 0 && used_ > 0);
 }
 
-void Heap::park(cudaStream_t stream) { set_resident(0, stream); }
+void Heap::park(cudaStream_t stream, HostPin pin) { set_resident(0, stream, pin); }
 
 void Heap::restore(cudaStream_t stream) { set_resident(used_, stream); }
 

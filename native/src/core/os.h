@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -11,6 +12,19 @@
 #include <vector>
 
 namespace h3::os {
+
+struct HostMemInfo {
+  std::size_t total_bytes = 0;
+  std::size_t available_bytes = 0;
+  std::size_t commit_available_bytes = 0;
+  std::size_t reclaimable_ws_bytes = 0;
+
+  std::size_t effective_available_bytes() const noexcept {
+    if (available_bytes > 0 && commit_available_bytes > 0)
+      return std::min(available_bytes, commit_available_bytes);
+    return std::max(available_bytes, commit_available_bytes);
+  }
+};
 
 class MappedFile {
  public:
@@ -30,8 +44,10 @@ class MappedFile {
   void advise_dontneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
   std::optional<std::size_t> offset_of(const void* ptr, std::size_t bytes) const noexcept;
   bool is_cached(std::size_t offset_bytes, std::size_t bytes) const noexcept;
+  bool prefers_cached_read() const noexcept;
   std::size_t direct_align_bytes() const noexcept;
   void read_direct(std::size_t aligned_offset_bytes, void* aligned_dst, std::size_t aligned_bytes) const;
+  void read_cached(std::size_t offset_bytes, void* dst, std::size_t bytes) const;
 
  private:
   struct DirectState;
@@ -75,12 +91,28 @@ class Process {
 
 void* alloc_host(std::size_t bytes);
 void free_host(void* ptr, std::size_t bytes) noexcept;
+void* reserve_host(std::size_t bytes);
+void commit_host(void* base, std::size_t offset_bytes, std::size_t bytes);
+void decommit_host(void* base, std::size_t offset_bytes, std::size_t bytes) noexcept;
+void release_host(void* ptr, std::size_t bytes) noexcept;
 void copy_stream(void* dst, const void* src, std::size_t bytes) noexcept;
 std::size_t page_size_bytes() noexcept;
 
+HostMemInfo host_mem_info() noexcept;
 std::size_t host_mem_available_bytes() noexcept;
 std::size_t host_mem_total_bytes() noexcept;
-void trim_working_set() noexcept;
+std::size_t host_commit_available_bytes() noexcept;
+std::size_t host_pin_limit_bytes() noexcept;
+std::size_t host_pin_headroom_bytes() noexcept;
+void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
+
+std::FILE* open_file_write(const std::filesystem::path& path) noexcept;
+void sync_file(std::FILE* fp, const std::filesystem::path& path);
+void atomic_replace(const std::filesystem::path& tmp, const std::filesystem::path& final_path);
+const char* cuda_driver_library_name() noexcept;
+void* load_library(const char* name) noexcept;
+void* load_symbol(void* lib, const char* name) noexcept;
+
 bool is_tty(int fd) noexcept;
 int terminal_cols(int fd) noexcept;
 std::filesystem::path executable_dir();

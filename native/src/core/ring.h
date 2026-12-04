@@ -16,12 +16,29 @@ struct Copy {
 
 class Pinned {
  public:
+  class UnpinGuard {
+   public:
+    explicit UnpinGuard(Pinned* buf = nullptr) noexcept : buf_(buf) {}
+    ~UnpinGuard() noexcept {
+      if (buf_) buf_->unpin();
+    }
+    UnpinGuard(const UnpinGuard&) = delete;
+    UnpinGuard& operator=(const UnpinGuard&) = delete;
+
+   private:
+    Pinned* buf_ = nullptr;
+  };
   explicit Pinned(std::size_t bytes, std::size_t headroom_bytes = 0);
   ~Pinned() noexcept;
   Pinned(const Pinned&) = delete;
   Pinned& operator=(const Pinned&) = delete;
 
   static std::unique_ptr<Pinned> unpinned(std::size_t bytes);
+  static std::unique_ptr<Pinned> reserved(std::size_t bytes);
+  static std::size_t total_pinned_bytes() noexcept;
+
+  void commit(std::size_t offset_bytes, std::size_t bytes);
+  void decommit(std::size_t offset_bytes, std::size_t bytes) noexcept;
   bool pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headroom_bytes = 0,
            const char* perf_key = "host_pin_pageable");
   void unpin() noexcept;
@@ -36,13 +53,16 @@ class Pinned {
 
  private:
   struct UnpinnedTag {};
+  struct ReservedTag {};
   Pinned(std::size_t bytes, UnpinnedTag);
+  Pinned(std::size_t bytes, ReservedTag);
 
   std::byte* data_ = nullptr;
   std::size_t size_ = 0;
   std::byte* pinned_base_ = nullptr;
   std::size_t pinned_bytes_ = 0;
   bool is_pinned_ = false;
+  bool is_reserved_ = false;
 };
 
 inline std::unique_ptr<Pinned> try_pin(std::size_t bytes, std::size_t headroom_bytes = 0) {

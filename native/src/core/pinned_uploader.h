@@ -66,10 +66,11 @@ class PinnedUploader {
   void read_host(void* dst_host, const ByteSource& src);
   void read_host_batch(std::span<const HostCopy> copies);
   void drain() noexcept;
+  void release_gpu() noexcept;
   bool ready() const noexcept { return ready_; }
 
  private:
-  enum class JobKind : std::uint8_t { copy_warm, read_direct };
+  enum class JobKind : std::uint8_t { copy_warm, read_direct, read_cached };
   struct Job {
     JobKind kind = JobKind::copy_warm;
     std::byte* dst = nullptr;
@@ -92,10 +93,11 @@ class PinnedUploader {
   void run_copy(std::byte* dst, const std::byte* src, std::size_t bytes);
   void run_direct(std::byte* dst, const os::MappedFile* file, std::size_t file_off, std::size_t bytes,
                   std::size_t align);
+  void run_cached(std::byte* dst, const os::MappedFile* file, std::size_t file_off, std::size_t bytes);
+  static void run_slice(const Job& j, int tid, int nthreads);
   void run_job(const Job& job);
   void worker_loop(int tid);
   void stop_workers() noexcept;
-  void release_gpu() noexcept;
   void release() noexcept;
 
   std::string note_tag_;
@@ -105,7 +107,7 @@ class PinnedUploader {
   gpu::Event done_[2];
   bool in_flight_[2] = {false, false};
   int slot_ = 0;
-  bool gpu_init_attempted_ = false;
+  bool logged_fallback_ = false;
   bool ready_ = false;
   std::byte* host_bounce_ = nullptr;
   std::size_t host_bounce_alloc_bytes_ = 0;
