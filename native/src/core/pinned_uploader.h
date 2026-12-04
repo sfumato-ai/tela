@@ -109,7 +109,6 @@ class PinnedUploader {
   bool in_flight_[2] = {false, false};
   int slot_ = 0;
   bool gpu_init_attempted_ = false;
-  bool logged_fallback_ = false;
   bool ready_ = false;
   std::byte* host_bounce_ = nullptr;
   std::size_t host_bounce_alloc_bytes_ = 0;

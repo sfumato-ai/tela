@@ -70,8 +70,8 @@ bool should_pin_host(std::size_t bytes) {
   const os::HostMemInfo mem = os::host_mem_info();
   if (mem.total_bytes == 0) return true;
   const std::size_t available = mem.effective_available_bytes();
-  constexpr std::size_t k_reserve = std::size_t(40) << 30;
-  return mem.total_bytes > bytes + k_reserve && available > bytes + (std::size_t(8) << 30);
+  constexpr std::size_t k_reserve_bytes = std::size_t(40) << 30;
+  return mem.total_bytes > bytes + k_reserve_bytes && available > bytes + (std::size_t(8) << 30);
 }
 
 class Placer {

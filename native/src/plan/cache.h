@@ -12,7 +12,7 @@
 
 namespace h3::plan {
 
-std::size_t host_pin_budget_bytes(std::size_t current_owned) noexcept;
+std::size_t host_pin_budget_bytes(std::size_t current_owned_bytes) noexcept;
 
 class ReuseCache {
  public:

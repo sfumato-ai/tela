@@ -24,8 +24,6 @@ std::size_t raw_kv_bytes(int reusable_rows, int heads) {
   return 2 * std::size_t(reusable_rows) * std::size_t(heads) * model::head_dim * sizeof(__nv_bfloat16);
 }
 
-
-
 void destroy_events(std::initializer_list<cudaEvent_t> events) {
   for (cudaEvent_t e : events)
     if (e) cudaEventDestroy(e);
@@ -74,14 +72,14 @@ __global__ void blend_pdd_kernel(const T* bank, std::size_t stride, int start, P
 
 }
 
-std::size_t host_pin_budget_bytes(std::size_t current_owned) noexcept {
+std::size_t host_pin_budget_bytes(std::size_t current_owned_bytes) noexcept {
   const os::HostMemInfo mem = os::host_mem_info();
   if (mem.total_bytes == 0) return std::numeric_limits<std::size_t>::max();
   const std::size_t avail = mem.effective_available_bytes();
-  constexpr std::size_t k_min_headroom = std::size_t(2) << 30;
-  const std::size_t pool = avail + current_owned;
-  if (pool <= k_min_headroom) return 0;
-  return std::min(pool - k_min_headroom, std::size_t(double(pool) * k_max_host_pin_fraction));
+  constexpr std::size_t k_min_headroom_bytes = std::size_t(2) << 30;
+  const std::size_t pool = avail + current_owned_bytes;
+  if (pool <= k_min_headroom_bytes) return 0;
+  return std::min(pool - k_min_headroom_bytes, std::size_t(double(pool) * k_max_host_pin_fraction));
 }
 
 void rel_l1_accum_gpu(const float* curr, const float* prev, std::size_t count, double* out_pair, cudaStream_t stream) {

@@ -81,38 +81,25 @@ bool PinnedUploader::ensure_gpu() {
   if (gpu_init_attempted_) return ready_;
   gpu_init_attempted_ = true;
   const std::size_t alloc_bytes = slot_bytes_ + 2 * k_direct_align_bytes;
+  auto fail = [&](const char* reason, bool clear) {
+    perf::state().note(note_tag_.c_str(), reason);
+    if (clear) clear_gpu_buffers();
+    return false;
+  };
   const os::HostMemInfo mem = os::host_mem_info();
   const std::size_t avail_bytes = mem.effective_available_bytes();
-  if (mem.total_bytes > 0 && (2 * alloc_bytes > avail_bytes || k_headroom_bytes > avail_bytes - 2 * alloc_bytes)) {
-    if (!logged_fallback_) {
-      perf::state().note(note_tag_.c_str(), "low_host_ram");
-      logged_fallback_ = true;
-    }
-    return false;
-  }
+  if (mem.total_bytes > 0 && (2 * alloc_bytes > avail_bytes || k_headroom_bytes > avail_bytes - 2 * alloc_bytes))
+    return fail("low_host_ram", false);
   try {
     for (int i = 0; i < 2; ++i) {
       buf_[i] = std::make_unique<Pinned>(alloc_bytes, k_headroom_bytes);
-      if (!buf_[i]->is_pinned()) {
-        if (!logged_fallback_) {
-          perf::state().note(note_tag_.c_str(), "pinned_alloc_failed");
-          logged_fallback_ = true;
-        }
-        clear_gpu_buffers();
-        return false;
-      }
+      if (!buf_[i]->is_pinned()) return fail("pinned_alloc_failed", true);
       done_[i] = gpu::Event::create(cudaEventDisableTiming);
     }
   } catch (const std::exception&) {
-    if (!logged_fallback_) {
-      perf::state().note(note_tag_.c_str(), "pinned_alloc_failed");
-      logged_fallback_ = true;
-    }
-    clear_gpu_buffers();
-    return false;
+    return fail("pinned_alloc_failed", true);
   }
   ready_ = true;
-  logged_fallback_ = false;
   return true;
 }
 
@@ -432,7 +419,6 @@ void PinnedUploader::clear_gpu_buffers() noexcept {
 void PinnedUploader::release_gpu() noexcept {
   clear_gpu_buffers();
   gpu_init_attempted_ = false;
-  logged_fallback_ = false;
 }
 
 void PinnedUploader::stop_workers() noexcept {

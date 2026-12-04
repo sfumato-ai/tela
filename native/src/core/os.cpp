@@ -236,6 +236,10 @@ struct ProcessMemoryCountersEx {
 
 std::size_t query_reclaimable_ws_bytes() noexcept {
   constexpr std::size_t k_dll_allowance_bytes = std::size_t(64) << 20;
+  auto reclaim_above = [](std::size_t ws, std::size_t priv) noexcept -> std::size_t {
+    const std::size_t shared = ws > priv ? (ws - priv) : 0;
+    return shared > k_dll_allowance_bytes ? (shared - k_dll_allowance_bytes) : 0;
+  };
   using NtQueryInfoProcFn = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
   static const NtQueryInfoProcFn nt_query = []() noexcept -> NtQueryInfoProcFn {
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
@@ -245,11 +249,8 @@ std::size_t query_reclaimable_ws_bytes() noexcept {
     VmCountersEx2 vm{};
     ULONG ret_len = 0;
     const LONG status = nt_query(GetCurrentProcess(), 3UL, &vm, static_cast<ULONG>(sizeof(vm)), &ret_len);
-    if (status >= 0 && ret_len >= offsetof(VmCountersEx2, private_working_set_size) + sizeof(SIZE_T)) {
-      const std::size_t shared =
-          vm.working_set_size > vm.private_working_set_size ? (vm.working_set_size - vm.private_working_set_size) : 0;
-      return shared > k_dll_allowance_bytes ? (shared - k_dll_allowance_bytes) : 0;
-    }
+    if (status >= 0 && ret_len >= offsetof(VmCountersEx2, private_working_set_size) + sizeof(SIZE_T))
+      return reclaim_above(vm.working_set_size, vm.private_working_set_size);
   }
   using K32GetMemInfoFn = BOOL(WINAPI*)(HANDLE, void*, DWORD);
   static const K32GetMemInfoFn k32_mem = []() noexcept -> K32GetMemInfoFn {
@@ -259,10 +260,7 @@ std::size_t query_reclaimable_ws_bytes() noexcept {
   if (k32_mem) {
     ProcessMemoryCountersEx pmc{};
     pmc.cb = static_cast<DWORD>(sizeof(pmc));
-    if (k32_mem(GetCurrentProcess(), &pmc, pmc.cb)) {
-      const std::size_t shared = pmc.working_set_size > pmc.private_usage ? (pmc.working_set_size - pmc.private_usage) : 0;
-      return shared > k_dll_allowance_bytes ? (shared - k_dll_allowance_bytes) : 0;
-    }
+    if (k32_mem(GetCurrentProcess(), &pmc, pmc.cb)) return reclaim_above(pmc.working_set_size, pmc.private_usage);
   }
   return 0;
 }
@@ -293,10 +291,10 @@ std::size_t read_overlapped(HANDLE h, const fs::path& path, const char* tag, std
                             bool* invalid_param_out) {
   HANDLE ev = thread_overlapped_event();
   if (!ev) throw std::runtime_error(path.string() + ": CreateEventW failed");
-  constexpr std::size_t k_max_win_read = std::size_t(64) << 20;
+  constexpr std::size_t k_max_win_read_bytes = std::size_t(64) << 20;
   std::size_t done = 0;
   while (done < expected_bytes) {
-    const std::size_t req = std::min(req_bytes - done, k_max_win_read);
+    const std::size_t req = std::min(req_bytes - done, k_max_win_read_bytes);
     ResetEvent(ev);
     OVERLAPPED ov{};
     const std::uint64_t pos = static_cast<std::uint64_t>(offset_bytes + done);
@@ -653,12 +651,8 @@ void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst
   bool invalid_param = false;
   const std::size_t done = read_overlapped(h, path_, "NO_BUFFERING", aligned_offset_bytes, aligned_dst, aligned_bytes,
                                            expected, align, &invalid_param);
-  if (invalid_param) {
-    direct_->align_bytes.store(0, std::memory_order_release);
-    fallback_copy(done);
-  } else if (done < expected) {
-    fallback_copy(done);
-  }
+  if (invalid_param) direct_->align_bytes.store(0, std::memory_order_release);
+  if (invalid_param || done < expected) fallback_copy(done);
 #else
   const int fd = direct_->direct_fd;
   if (fd < 0) {
@@ -1068,20 +1062,20 @@ std::size_t host_pin_limit_bytes() noexcept {
   }
   const std::size_t total = host_mem_total_bytes();
   if (total == 0) return std::numeric_limits<std::size_t>::max();
-  constexpr std::size_t k_os_reserve = std::size_t(4) << 30;
+  constexpr std::size_t k_os_reserve_bytes = std::size_t(4) << 30;
 #ifdef _WIN32
   // WDDM pins share the 50% physical RAM non-paged / GPU lock ceiling.
-  return total > k_os_reserve ? std::min(total / 2, total - k_os_reserve) : total / 2;
+  return total > k_os_reserve_bytes ? std::min(total / 2, total - k_os_reserve_bytes) : total / 2;
 #else
-  return total > k_os_reserve ? std::min((total / 4) * 3, total - k_os_reserve) : total / 2;
+  return total > k_os_reserve_bytes ? std::min((total / 4) * 3, total - k_os_reserve_bytes) : total / 2;
 #endif
 }
 
 std::size_t host_pin_headroom_bytes() noexcept {
   const std::size_t total = host_mem_total_bytes();
   if (total == 0) return 0;
-  constexpr std::size_t k_small_host = std::size_t(4) << 30;
-  if (total < k_small_host) return total / 4;
+  constexpr std::size_t k_small_host_bytes = std::size_t(4) << 30;
+  if (total < k_small_host_bytes) return total / 4;
 #ifdef _WIN32
   return std::clamp(total / 8, std::size_t(2) << 30, std::size_t(4) << 30);
 #else

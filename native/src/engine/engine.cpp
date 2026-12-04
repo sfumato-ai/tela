@@ -770,8 +770,8 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     e.active_prompt_frames = 0;
     codecs.finish_encode();
   }};
-  const std::size_t enc_host_need = e.options.is_text_int4 ? (std::size_t(16) << 30) : (std::size_t(3) << 30);
-  if (host_ram_tight_for(enc_host_need)) release_dit_host_pins(e);
+  const std::size_t enc_host_need_bytes = e.options.is_text_int4 ? (std::size_t(16) << 30) : (std::size_t(3) << 30);
+  if (host_ram_tight_for(enc_host_need_bytes)) release_dit_host_pins(e);
   const ConditioningResult cond = encode_conditioning(e, s, codecs, out);
   pack_dit_request(e, s, codecs, cond, eff_budget_bytes, out);
 }

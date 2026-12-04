@@ -392,8 +392,6 @@ void test_tail_pinning_pr25(std::mt19937& random) {
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
-}
-
 std::size_t perf_note_count(const char* key) {
   std::lock_guard<std::mutex> lk(h3::perf::state().notes_mu);
   const auto it = h3::perf::state().notes.find(key);
@@ -539,6 +537,8 @@ void test_deferred_reserve_align_and_restore(std::mt19937& random) {
                     "deferred reserve tail chunk " + std::to_string(i));
   }
   CUDA_CHECK(cudaStreamDestroy(stream));
+}
+
 }
 
 int main() {

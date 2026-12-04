@@ -160,9 +160,7 @@ void Heap::ensure_host(std::size_t bytes, std::size_t pin_from_bytes) {
       }
     }
     host_ = std::move(next);
-    host_pin_from_ = k_no_tail;
-    host_pin_end_ = 0;
-    host_pin_failed_span_ = k_no_tail;
+    unpin_host();
   }
   host_reserved_ = std::max(host_reserved_, bytes);
   if (pin_from_bytes == k_no_tail) return;
@@ -187,9 +185,7 @@ void Heap::reserve_host(std::size_t bytes, std::size_t pin_from_bytes) {
 void Heap::pin_host_tail(std::size_t from_bytes) {
   host_defer_pin_ = false;
   if (!host_) {
-    host_pin_from_ = k_no_tail;
-    host_pin_end_ = 0;
-    host_pin_failed_span_ = k_no_tail;
+    unpin_host();
     return;
   }
   const std::size_t end = used_ > 0 ? used_ : host_reserved_;
@@ -281,9 +277,7 @@ void Heap::reset() {
   tail_start_ = k_no_tail;
   host_.reset();
   host_reserved_ = 0;
-  host_pin_from_ = k_no_tail;
-  host_pin_end_ = 0;
-  host_pin_failed_span_ = k_no_tail;
+  unpin_host();
   is_parked_ = false;
   host_valid_ = false;
   host_defer_pin_ = false;

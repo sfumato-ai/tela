@@ -401,7 +401,7 @@ void walk_tokens(const Tokens& t, std::span<const std::uint8_t> vision_keep, OnV
 
 class EmbedReader {
  public:
-  explicit EmbedReader(const Encoder& e) : vocab_rows_(e.embed_vocab_rows), base_offset_(e.embed_offset_bytes) {
+  explicit EmbedReader(const Encoder& e) : vocab_rows_(e.embed_vocab_rows), base_offset_bytes_(e.embed_offset_bytes) {
     if (e.file) {
       mapped_ = e.file->at("model.embed_tokens.weight").data;
     } else {
@@ -420,7 +420,7 @@ class EmbedReader {
       return;
     }
     const std::uint64_t pos =
-        static_cast<std::uint64_t>(base_offset_) + static_cast<std::uint64_t>(token_id) * k_row_bytes;
+        static_cast<std::uint64_t>(base_offset_bytes_) + static_cast<std::uint64_t>(token_id) * k_row_bytes;
     stream_.seekg(static_cast<std::streamoff>(pos));
     stream_.read(reinterpret_cast<char*>(dst.data() + at), static_cast<std::streamsize>(k_row_bytes));
     if (!stream_) throw std::runtime_error("text encoder: failed reading embed_tokens row");
@@ -430,7 +430,7 @@ class EmbedReader {
   const std::byte* mapped_ = nullptr;
   std::ifstream stream_;
   std::size_t vocab_rows_ = 0;
-  std::size_t base_offset_ = 0;
+  std::size_t base_offset_bytes_ = 0;
 };
 
 void append_rows(Stack& s, const Tokens& t, std::span<const Picture> pictures, bool is_video,
