@@ -70,7 +70,7 @@ struct OverlayMatch {
 
 template <class T>
 void swap_row_halves(T* data, int rows, std::size_t row_elems) {
-  if ((rows & 1) != 0) throw std::runtime_error("swap_row_halves: row count must be even");
+  if (rows < 0 || (rows & 1) != 0) throw std::runtime_error("swap_row_halves: row count must be even");
   const std::size_t half = std::size_t(rows / 2) * row_elems;
   std::rotate(data, data + half, data + 2 * half);
 }

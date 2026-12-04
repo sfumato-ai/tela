@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace h3::model {
@@ -38,31 +39,28 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
   const std::string rel = strip_diffusion_prefix(linear.key);
   const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
   const TensorView& codes = res.file->at(res.name);
-  if (stored == Format::bf16 && (codes.dtype != Dtype::bf16 || res.swap_row_halves)) {
+  auto upload_raw = [&](void* to, const TensorView& view) {
+    if (!res.swap_row_halves) {
+      upload(l, to, view.data, view.bytes);
+      return;
+    }
+    if (linear.rows <= 0 || view.bytes % std::size_t(linear.rows) != 0)
+      throw std::runtime_error("swap_row_halves: byte size not divisible by rows for " + res.name);
+    std::vector<std::byte> swapped(view.bytes);
+    std::memcpy(swapped.data(), view.data, view.bytes);
+    swap_row_halves(swapped.data(), linear.rows, view.bytes / std::size_t(linear.rows));
+    upload(l, to, swapped.data(), swapped.size());
+  };
+  if (stored == Format::bf16 && codes.dtype != Dtype::bf16) {
     const std::size_t count = std::size_t(linear.rows) * linear.cols;
     std::vector<__nv_bfloat16> converted(count);
     read_into(*res.file, res.name, converted.data(), count);
     if (res.swap_row_halves) swap_row_halves(converted.data(), linear.rows, std::size_t(linear.cols));
     upload(l, dst.codes, converted.data(), count * sizeof(__nv_bfloat16));
-  } else if (res.swap_row_halves) {
-    std::vector<std::byte> swapped(codes.bytes);
-    std::memcpy(swapped.data(), codes.data, codes.bytes);
-    swap_row_halves(swapped.data(), linear.rows, codes.bytes / std::size_t(linear.rows));
-    upload(l, dst.codes, swapped.data(), swapped.size());
   } else {
-    upload(l, dst.codes, codes.data, codes.bytes);
+    upload_raw(dst.codes, codes);
   }
-  if (dst.scale) {
-    const TensorView& scale = res.file->at(res.name + "_scale");
-    if (res.swap_row_halves) {
-      std::vector<std::byte> swapped(scale.bytes);
-      std::memcpy(swapped.data(), scale.data, scale.bytes);
-      swap_row_halves(swapped.data(), linear.rows, scale.bytes / std::size_t(linear.rows));
-      upload(l, dst.scale, swapped.data(), swapped.size());
-    } else {
-      upload(l, dst.scale, scale.data, scale.bytes);
-    }
-  }
+  if (dst.scale) upload_raw(dst.scale, res.file->at(res.name + "_scale"));
 }
 
 linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format target) {
@@ -220,18 +218,23 @@ std::optional<OverlayMatch> resolve_overlay_name(const Safetensors& overlay, std
     return check(alias, swap);
   };
 
-  if (tail == ".norm1.weight" || tail == ".norm2.weight" || tail == ".adaln_proj.linear.weight")
-    return try_block(tail, false);
-  if (tail == ".adaln_proj.linear.bias") {
-    if (auto hit = try_block(".adaln_proj.linear.bias", false)) return hit;
-    return try_block(".adaln_proj.folded_bias", false);
-  }
-  if (tail == ".attn.q_norm.weight") return try_block(".attn.norm_q.weight", false);
-  if (tail == ".attn.k_norm.weight") return try_block(".attn.norm_k.weight", false);
-  if (tail == ".attn.qkv_proj.weight") return try_block(".attn.to_qkv.weight", false);
-  if (tail == ".attn.out_proj.weight") return try_block(".attn.to_out.0.weight", false);
-  if (tail == ".mlp.fc1.weight") return try_block(".ff.net.0.proj.weight", true);
-  if (tail == ".mlp.fc2.weight") return try_block(".ff.net.2.weight", false);
+  struct TailAlias { std::string_view canonical, alias; bool swap; };
+  constexpr TailAlias k_block_tails[] = {
+      {".norm1.weight", ".norm1.weight", false},
+      {".norm2.weight", ".norm2.weight", false},
+      {".adaln_proj.linear.weight", ".adaln_proj.linear.weight", false},
+      {".adaln_proj.linear.bias", ".adaln_proj.linear.bias", false},
+      {".adaln_proj.linear.bias", ".adaln_proj.folded_bias", false},
+      {".attn.q_norm.weight", ".attn.norm_q.weight", false},
+      {".attn.k_norm.weight", ".attn.norm_k.weight", false},
+      {".attn.qkv_proj.weight", ".attn.to_qkv.weight", false},
+      {".attn.out_proj.weight", ".attn.to_out.0.weight", false},
+      {".mlp.fc1.weight", ".ff.net.0.proj.weight", true},
+      {".mlp.fc2.weight", ".ff.net.2.weight", false},
+  };
+  for (const TailAlias& t : k_block_tails)
+    if (tail == t.canonical)
+      if (auto hit = try_block(t.alias, t.swap)) return hit;
   return std::nullopt;
 }
 

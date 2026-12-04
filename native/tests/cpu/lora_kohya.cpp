@@ -1,4 +1,3 @@
-// CPU unit tests for Civitai Kohya LoRA key-alias and .lora_down/.lora_up + .alpha loading in lora/stack.cpp.
 #include "check.h"
 #include "core/math.h"
 #include "core/os.h"
@@ -12,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <utility>
@@ -86,7 +86,7 @@ std::size_t expected_pair_bytes(std::int64_t rows, std::int64_t cols, std::int64
          round_up(std::size_t(rows) * std::size_t(rank) * 2, std::size_t(256));
 }
 
-}  // namespace
+}
 
 int main() {
   return check::run("lora_kohya", [] {
@@ -94,25 +94,20 @@ int main() {
     const TempDir tmp("lora_kohya");
     const std::vector<lora::Linear> linears = model::linears();
 
-    // 1. Raw Civitai Kohya LoRA (blocks + token_refiner_blocks, .lora_down/.lora_up + scalar/.alpha).
     const fs::path kohya_path = tmp.dir / "instapic_kohya.safetensors";
     {
       constexpr std::int64_t r = 16;
       std::vector<TensorBuf> bufs;
-      // blocks.0.attn.qkv_proj [21504, 5376]
       add_bf16(bufs, "lora_unet_blocks_0_attn_qkv_proj.lora_down.weight", r, 5376);
       add_bf16(bufs, "lora_unet_blocks_0_attn_qkv_proj.lora_up.weight", 21504, r);
       add_alpha_f32(bufs, "lora_unet_blocks_0_attn_qkv_proj.alpha", 16.0f, true);
-      // blocks.0.attn.out_proj [5376, 7168]
       add_bf16(bufs, "lora_unet_blocks_0_attn_out_proj.lora_down.weight", r, 7168);
       add_bf16(bufs, "lora_unet_blocks_0_attn_out_proj.lora_up.weight", 5376, r);
       add_alpha_f32(bufs, "lora_unet_blocks_0_attn_out_proj.alpha", 8.0f, false);
-      // blocks.49.mlp.fc1 [28672, 5376] and fc2 [5376, 14336]
       add_bf16(bufs, "lora_unet_blocks_49_mlp_fc1.lora_down.weight", r, 5376);
       add_bf16(bufs, "lora_unet_blocks_49_mlp_fc1.lora_up.weight", 28672, r);
       add_bf16(bufs, "lora_unet_blocks_49_mlp_fc2.lora_down.weight", r, 14336);
       add_bf16(bufs, "lora_unet_blocks_49_mlp_fc2.lora_up.weight", 5376, r);
-      // token_refiner.blocks.1.attn.qkv_proj [21504, 5376]
       add_bf16(bufs, "lora_unet_token_refiner_blocks_1_attn_qkv_proj.lora_down.weight", r, 5376);
       add_bf16(bufs, "lora_unet_token_refiner_blocks_1_attn_qkv_proj.lora_up.weight", 21504, r);
       add_alpha_f32(bufs, "lora_unet_token_refiner_blocks_1_attn_qkv_proj.alpha", 16.0f, true);
@@ -141,7 +136,6 @@ int main() {
               "wrong Apply mode must report 0 bytes");
     }
 
-    // 2. Mixed stack: Diffusers (.lora_A/.lora_B) + Kohya (.lora_down/.lora_up) patching the same linear.
     const fs::path diffusers_path = tmp.dir / "diffusers.safetensors";
     {
       constexpr std::int64_t r_diff = 8;
@@ -160,7 +154,6 @@ int main() {
               "mixed Diffusers + Kohya stack sums factor_bytes");
     }
 
-    // 3. Error validation on malformed Kohya LoRAs.
     {
       const fs::path bad_key = tmp.dir / "bad_key.safetensors";
       std::vector<TensorBuf> bufs;
@@ -176,7 +169,7 @@ int main() {
     {
       const fs::path bad_shape = tmp.dir / "bad_shape.safetensors";
       std::vector<TensorBuf> bufs;
-      add_bf16(bufs, "lora_unet_blocks_0_mlp_fc2.lora_down.weight", 8, 5376);  // wrong cols (needs 14336)
+      add_bf16(bufs, "lora_unet_blocks_0_mlp_fc2.lora_down.weight", 8, 5376);
       add_bf16(bufs, "lora_unet_blocks_0_mlp_fc2.lora_up.weight", 5376, 8);
       write_tensors(bad_shape, bufs);
       const std::string err = error_of([&] {
@@ -208,7 +201,6 @@ int main() {
       require(err.find("has no lora_A or lora_down") != std::string::npos, "orphan alpha must throw, got: " + err);
     }
 
-    // 4. Diffusers pi-H3 LoRA keys, alpha=rank default, explicit alpha, and SwiGLU lora_B half-row swap.
     {
       const fs::path diff_pih3 = tmp.dir / "pih3_diffusers.safetensors";
       constexpr std::int64_t r = 8;

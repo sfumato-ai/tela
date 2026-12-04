@@ -1,5 +1,3 @@
-// CPU unit test for LakonLab pi-H3 DWD adapter loading: bare-prefix keys, F16 LoRA factors,
-// non-LoRA DWD + full-weight overlay tensor filtering, foreign-key refusal, and steps option parsing.
 #include "check.h"
 #include "core/safetensors.h"
 #include "engine/options.h"
@@ -32,14 +30,12 @@ TensorView view_of(Dtype dtype, std::vector<std::int64_t> shape, const std::vect
           .bytes = data.size() * sizeof(T)};
 }
 
-}  // namespace
+}
 
 int main() {
   return check::run("model_pih3_adapter", [] {
     const std::vector<lora::Linear> linears = model::linears();
 
-    // Build a synthetic LakonLab pi-H3 DWD adapter with bare `blocks.*` F16 LoRA factors,
-    // `dwd_*` tensors, `adaln_proj.*`, `final_layer.*`, and full-rank ConvRot INT8 block-46 override tensors.
     constexpr int rank = 8;
     constexpr int out_rows = 5376, out_cols = 7168;
     std::vector<__half> lora_a(std::size_t(rank) * out_cols, __float2half(0.25f));
@@ -84,7 +80,6 @@ int main() {
                    "full-rank block 46 override has 0 LoRA factor bytes");
     std::filesystem::remove(synth);
 
-    // Foreign non-adapter keys must still be refused.
     const std::filesystem::path bad = check::scratch("pih3_adapter_bad.safetensors");
     const Tensors bad_tensors{{"totally_foreign_tensor.weight", view_of(Dtype::f16, {16}, adaln_w)}};
     write_safetensors(bad, bad_tensors);
@@ -93,7 +88,6 @@ int main() {
     check::require(err.find("totally_foreign_tensor.weight") != std::string::npos,
                    "foreign non-adapter tensor must still be refused, got: " + err);
 
-    // steps option parsing & pi-Flow schedule generation.
     const std::vector<std::string_view> p8{"sampler=piflow", "steps=8", "shift=12/3"};
     const engine::Options opts = engine::parse(p8);
     check::require(opts.steps == 8 && opts.pack.knots.empty() && opts.pack.shift_video == 12.f,
@@ -104,7 +98,6 @@ int main() {
     check::require(!check::error_of([] { (void)engine::piflow_sigmas(4, 1e9f); }).empty(),
                    "piflow_sigmas rejects non-monotonic collapsed schedule");
 
-    // model.diffusion_model.* prefix stripping, F32 LoRA factors, and __metadata__.lora_alpha fallback.
     {
       const std::filesystem::path meta_st = check::scratch("pih3_meta_f32.safetensors");
       const std::size_t a_bytes = std::size_t(rank) * out_cols * sizeof(float);
@@ -134,7 +127,6 @@ int main() {
       std::filesystem::remove(meta_st);
     }
 
-    // Stale preset knots are cleared when switching sampler or shift, unless explicit knots= is passed.
     {
       const std::filesystem::path preset = check::scratch("stale_knots.preset");
       std::ofstream pf(preset);
@@ -156,7 +148,6 @@ int main() {
       std::filesystem::remove(preset);
     }
 
-    // If a real pi-H3 DWD adapter is present under $H3_MODELS, verify all 544 tensors open cleanly.
     const std::filesystem::path models_dir = check::models_dir();
     for (const std::filesystem::path& real_adapter : {
              models_dir.empty() ? std::filesystem::path{} : (models_dir / "loras/pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors"),
@@ -165,17 +156,16 @@ int main() {
       if (!std::filesystem::exists(real_adapter)) continue;
       const lora::Stack real_stack = lora::open(std::vector<lora::File>{{real_adapter, 1.f, lora::Apply::fold}}, linears);
       check::require(lora::factor_bytes(real_stack, lora::Apply::fold, "diffusion_model.blocks.0.attn.out_proj") ==
-                         (64 * 7168 + 5376 * 64) * 2,
+                         std::size_t(64 * 7168 + 5376 * 64) * 2,
                      "real pi-H3 block 0 out_proj rank-64 factor bytes");
       check::require(lora::factor_bytes(real_stack, lora::Apply::fold, "diffusion_model.blocks.45.mlp.fc2") ==
-                         (64 * 14336 + 5376 * 64) * 2,
+                         std::size_t(64 * 14336 + 5376 * 64) * 2,
                      "real pi-H3 block 45 mlp.fc2 rank-64 factor bytes");
       check::require(lora::factor_bytes(real_stack, lora::Apply::fold, "diffusion_model.blocks.46.attn.out_proj") == 0,
                      "real pi-H3 block 46 full-rank override has 0 LoRA bytes");
       break;
     }
 
-    // Synthetic Diffusers pi-H3 1.5 Video VAE adapter: all 57 non-LoRA overlay tensors + LoRAs + full-weight fc1 swap.
     {
       const std::filesystem::path diff_vae = check::scratch("pih3_1_5_vae_synth.safetensors");
       const std::filesystem::path plain_lora = check::scratch("plain_lora_only.safetensors");
@@ -286,7 +276,6 @@ int main() {
       std::filesystem::remove(comfy_dwd);
     }
 
-    // If a real Diffusers pi-H3 1.5 Video VAE adapter is present, verify all 357 tensors (300 LoRA + 57 overlay).
     for (const std::filesystem::path& real_vae_adapter : {
              std::filesystem::path("/tmp/pi_h3_1_5_4step_adapter.safetensors"),
              models_dir.empty() ? std::filesystem::path{} : (models_dir / "loras/pi_h3_1_5_4step_adapter.safetensors"),
@@ -300,13 +289,13 @@ int main() {
       for (int i = 0; i < model::block_count; ++i) {
         const std::string pfx = "diffusion_model.blocks." + std::to_string(i);
         check::require(lora::factor_bytes(vae_stack, lora::Apply::fold, pfx + ".attn.out_proj") ==
-                           (64 * 7168 + 5376 * 64) * 2,
+                           std::size_t(64 * 7168 + 5376 * 64) * 2,
                        "real pi-H3 1.5 VAE block out_proj LoRA bytes");
         check::require(lora::factor_bytes(vae_stack, lora::Apply::fold, pfx + ".mlp.fc1") ==
-                           (64 * 5376 + 28672 * 64) * 2,
+                           std::size_t(64 * 5376 + 28672 * 64) * 2,
                        "real pi-H3 1.5 VAE block fc1 LoRA bytes");
         check::require(lora::factor_bytes(vae_stack, lora::Apply::fold, pfx + ".mlp.fc2") ==
-                           (64 * 14336 + 5376 * 64) * 2,
+                           std::size_t(64 * 14336 + 5376 * 64) * 2,
                        "real pi-H3 1.5 VAE block fc2 LoRA bytes");
       }
       const Safetensors st_real(real_vae_adapter);

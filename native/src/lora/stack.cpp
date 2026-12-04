@@ -136,19 +136,21 @@ struct FileKey {
 };
 
 std::optional<FileKey> find_file_key(const Safetensors& map, std::string_view key) {
+  auto find_in = [&](std::span<const std::string> stems, bool swap) -> std::optional<FileKey> {
+    for (const std::string& stem : stems)
+      for (const SuffixPair& pair : suffix_pairs)
+        if (map.has(stem + std::string(pair.down))) return FileKey{stem, pair, swap};
+    return std::nullopt;
+  };
   const std::string_view bare = key.starts_with(dm_prefix) ? key.substr(dm_prefix.size()) : key;
   const std::string direct[4] = {
       std::string(key), std::string(model_prefix) + std::string(key), std::string(bare), kohya_key(key)};
-  for (const std::string& stem : direct)
-    for (const SuffixPair& pair : suffix_pairs)
-      if (map.has(stem + std::string(pair.down))) return FileKey{stem, pair, false};
+  if (auto hit = find_in(direct, false)) return hit;
   if (const auto dk = diffusers_key(key)) {
     const std::string diff[4] = {
         dk->stem, std::string(transformer_prefix) + dk->stem,
         std::string(dm_prefix) + dk->stem, std::string(model_prefix) + std::string(dm_prefix) + dk->stem};
-    for (const std::string& stem : diff)
-      for (const SuffixPair& pair : suffix_pairs)
-        if (map.has(stem + std::string(pair.down))) return FileKey{stem, pair, dk->swap_up_halves};
+    return find_in(diff, dk->swap_up_halves);
   }
   return std::nullopt;
 }
@@ -255,13 +257,9 @@ Stack open(std::span<const File> files, std::span<const Linear> linears) {
                                  "' is not <key>.lora_A/.lora_B.weight, <key>.lora_down/.lora_up.weight or <key>.alpha");
       }
       const std::string_view raw_key = sv.substr(0, sv.size() - suffix.size());
-      std::string_view canonical = raw_key;
-      if (canonical.starts_with(model_prefix)) canonical.remove_prefix(model_prefix.size());
-      if (canonical.starts_with(transformer_prefix)) canonical.remove_prefix(transformer_prefix.size());
+      const std::string_view canonical = strip_known_prefixes(raw_key);
       auto linear = by_key.find(std::string(canonical));
-      if (linear == by_key.end() && canonical.starts_with(dm_prefix))
-        linear = by_key.find(std::string(canonical.substr(dm_prefix.size())));
-      if (linear == by_key.end() && !canonical.starts_with(dm_prefix) && !canonical.starts_with(kohya_prefix))
+      if (linear == by_key.end() && !canonical.starts_with(kohya_prefix))
         linear = by_key.find(std::string(dm_prefix) + std::string(canonical));
       if (linear == by_key.end())
         throw std::runtime_error(file.path.string() + ": tensor '" + name + "' (key '" + std::string(raw_key) +

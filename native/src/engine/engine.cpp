@@ -210,6 +210,17 @@ bool is_dit_overlay_tensor_name(std::string_view name) {
          bare.starts_with("context_embedder.") || bare == "time_embedder.table";
 }
 
+template <class Pred>
+bool any_tensor_name(const fs::path& path, Pred&& pred) {
+  if (path.empty() || !fs::exists(path)) return false;
+  try {
+    const Safetensors st(path);
+    for (const std::string& name : st.names())
+      if (pred(std::string_view(name))) return true;
+  } catch (...) {}
+  return false;
+}
+
 bool same_file_path(const fs::path& a, const fs::path& b) {
   if (a == b) return true;
   std::error_code ec;
@@ -370,7 +381,8 @@ void load_weights(h3_engine& e) {
   if (dwd_has_dit) {
     log("dwd_adapter", std::format("folding DiT adapter overlay + LoRA from {}", e.options.dwd_adapter.filename().string()));
   } else if (!overlay.empty()) {
-    log("adapter_overlay", std::format("folding DiT adapter overlay + LoRA from {} (Video VAE mode)", overlay.filename().string()));
+    log("adapter_overlay", std::format("folding DiT adapter overlay + LoRA from {}{}", overlay.filename().string(),
+                                       e.options.dwd_adapter.empty() ? " (Video VAE mode)" : ""));
   }
   if (e.progress_fn) {
     w4a4_opts.on_calibrate = make_calibrate_cb(e.progress_fn, e.progress_ctx, e.model.profile.facts.cc, e.gpu_name,
@@ -1039,25 +1051,13 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
 }
 
 bool has_dit_overlay_tensors(const fs::path& path) {
-  if (path.empty() || !fs::exists(path)) return false;
-  try {
-    const Safetensors st(path);
-    for (const std::string& name : st.names())
-      if (is_dit_overlay_tensor_name(name)) return true;
-  } catch (...) {}
-  return false;
+  return any_tensor_name(path, is_dit_overlay_tensor_name);
 }
 
 bool has_dit_adapter_tensors(const fs::path& path) {
-  if (path.empty() || !fs::exists(path)) return false;
-  try {
-    const Safetensors st(path);
-    for (const std::string& name : st.names()) {
-      if (is_dit_overlay_tensor_name(name) || (!name.starts_with("dwd_") && is_lora_tensor_name(name)))
-        return true;
-    }
-  } catch (...) {}
-  return false;
+  return any_tensor_name(path, [](std::string_view name) {
+    return is_dit_overlay_tensor_name(name) || (!name.starts_with("dwd_") && is_lora_tensor_name(name));
+  });
 }
 
 fs::path resolve_adapter_overlay(const Options& options) {
