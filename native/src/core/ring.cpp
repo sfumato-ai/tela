@@ -195,7 +195,7 @@ Ring::~Ring() noexcept {
   if (copy_) cudaStreamDestroy(copy_);
 }
 
-void Ring::issue() {
+void Ring::issue() try {
   if (issue_error_) std::rethrow_exception(issue_error_);
   const int count = static_cast<int>(pieces_.copies.size());
   for (; issued_ < count && issued_ < released_ + slots_; ++issued_) {
@@ -208,6 +208,12 @@ void Ring::issue() {
     }
     CUDA_CHECK(cudaEventRecord(copied_[static_cast<std::size_t>(piece)], copy_));
   }
+} catch (...) {
+  if (uploader_) {
+    gpu::drain_teardown(copy_);
+    uploader_->release_staging();
+  }
+  throw;
 }
 
 const std::byte* Ring::acquire(int piece) {

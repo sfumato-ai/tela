@@ -425,9 +425,9 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
     const std::size_t copy_bytes = copy_end - old_mapped;
     const bool need_unpin =
         host_->is_pinned() && (target_mapped >= used_ || pin == HostPin::unpinned || host_pin_from_ < target_mapped);
-    handles_.reserve(keep_chunks);
     std::size_t at = old_mapped;
     try {
+      handles_.reserve(keep_chunks);
       for (std::size_t i = cur; i < keep_chunks; ++i) {
         handles_.push_back(map_pages(base_ + at, sizes_[i], device_));
         at += sizes_[i];
@@ -455,6 +455,7 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
         undo += sizes_[i];
       }
       handles_.resize(cur);
+      if (uploader_) uploader_->release_staging();
       throw;
     }
     mapped_ = at;
