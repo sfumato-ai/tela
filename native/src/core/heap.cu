@@ -18,8 +18,6 @@
 namespace h3 {
 namespace {
 
-// Grow before touching backing or publishing an allocation. Appending the prepared
-// records below cannot allocate, including when both tables grow in the same call.
 template <class T>
 void reserve_one(std::vector<T>& table) {
   if (table.size() == table.capacity()) table.reserve(std::max<std::size_t>(1, 2 * table.size()));

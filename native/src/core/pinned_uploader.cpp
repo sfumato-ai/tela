@@ -204,7 +204,6 @@ void PinnedUploader::upload_streamed(void* dst_dev, const Copy& copy, cudaStream
     return;
   }
 
-  // Pinning is optional. Keep reading the same checkpoint into bounded storage.
   auto* dst = static_cast<std::byte*>(dst_dev);
   auto* bounce = ensure_host_bounce();
   for (std::size_t off = 0; off < copy.bytes;) {

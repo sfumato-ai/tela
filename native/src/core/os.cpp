@@ -699,8 +699,6 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
   if (!data_ || size_ == 0 || offset_bytes > size_ || bytes > size_ - offset_bytes)
     throw std::out_of_range("MappedFile::read_cached: range past end");
 #ifdef _WIN32
-  // Both handles refer to the mapped file even if its pathname has been replaced.
-  // The primary handle supports positioned reads when the optional sequential handle is unavailable.
   std::call_once(direct_->cached_open_once, [&] {
     HANDLE h = ReOpenFile(file_handle_, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
                           FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN);
