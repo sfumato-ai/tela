@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/os.h"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -9,6 +11,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <initializer_list>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -38,6 +41,9 @@ class Safetensors {
 
   bool has(std::string_view name) const;
   const TensorView& at(std::string_view name) const;
+  const os::MappedFile& mapped() const noexcept { return map_; }
+  ByteSource slice(const TensorView& v) const noexcept;
+  ByteSource slice_from_ptr(const void* ptr, std::size_t bytes) const noexcept;
   const std::filesystem::path& path() const noexcept { return file_; }
   const std::vector<std::string>& names() const { return names_; }
   const std::unordered_map<std::string, std::string>& metadata() const { return metadata_; }
@@ -45,11 +51,37 @@ class Safetensors {
 
  private:
   std::filesystem::path file_;
-  void* map_ = nullptr;
-  std::size_t map_bytes_ = 0;
+  os::MappedFile map_;
   std::vector<std::string> names_;
   std::unordered_map<std::string, TensorView> tensors_;
   std::unordered_map<std::string, std::string> metadata_;
+};
+
+class Checkpoint {
+ public:
+  explicit Checkpoint(const std::filesystem::path& path);
+  ~Checkpoint();
+  Checkpoint(const Checkpoint&) = delete;
+  Checkpoint& operator=(const Checkpoint&) = delete;
+  Checkpoint(Checkpoint&& other) noexcept;
+  Checkpoint& operator=(Checkpoint&& other) noexcept;
+
+  bool has(std::string_view name) const;
+  const TensorView& at(std::string_view name) const;
+  ByteSource slice(std::string_view name) const;
+  const Safetensors& shard_of(std::string_view name) const;
+  const std::filesystem::path& path() const noexcept { return path_; }
+  const std::vector<std::string>& names() const noexcept { return names_; }
+
+ private:
+  const Safetensors& open_shard(const std::string& filename) const;
+
+  std::filesystem::path path_;
+  std::filesystem::path base_dir_;
+  std::unique_ptr<Safetensors> single_;
+  std::vector<std::string> names_;
+  std::unordered_map<std::string, std::string> weight_map_;
+  mutable std::unordered_map<std::string, std::unique_ptr<Safetensors>> shards_;
 };
 
 const TensorView& expect_tensor(const Safetensors& file, std::string_view name, Dtype dtype,

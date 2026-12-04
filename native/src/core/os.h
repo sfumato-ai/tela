@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -13,7 +14,7 @@ namespace h3::os {
 
 class MappedFile {
  public:
-  MappedFile() = default;
+  MappedFile() noexcept;
   explicit MappedFile(const std::filesystem::path& path);
   ~MappedFile();
   MappedFile(MappedFile&& other) noexcept;
@@ -24,11 +25,19 @@ class MappedFile {
   const std::byte* data() const noexcept { return data_; }
   std::size_t size() const noexcept { return size_; }
   bool empty() const noexcept { return size_ == 0; }
+  const std::filesystem::path& path() const noexcept { return path_; }
   void advise_sequential() const noexcept;
   void advise_dontneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
+  std::optional<std::size_t> offset_of(const void* ptr, std::size_t bytes) const noexcept;
+  bool is_cached(std::size_t offset_bytes, std::size_t bytes) const noexcept;
+  std::size_t direct_align_bytes() const noexcept;
+  void read_direct(std::size_t aligned_offset_bytes, void* aligned_dst, std::size_t aligned_bytes) const;
 
  private:
+  struct DirectState;
   void close() noexcept;
+
+  std::filesystem::path path_;
   const std::byte* data_ = nullptr;
   std::size_t size_ = 0;
 #ifdef _WIN32
@@ -37,6 +46,7 @@ class MappedFile {
 #else
   int fd_ = -1;
 #endif
+  std::unique_ptr<DirectState> direct_;
 };
 
 class Process {
@@ -63,8 +73,9 @@ class Process {
 #endif
 };
 
-void* alloc_hugepage(std::size_t bytes);
-void free_hugepage(void* ptr, std::size_t bytes) noexcept;
+void* alloc_host(std::size_t bytes);
+void free_host(void* ptr, std::size_t bytes) noexcept;
+void copy_stream(void* dst, const void* src, std::size_t bytes) noexcept;
 std::size_t page_size_bytes() noexcept;
 
 std::size_t host_mem_available_bytes() noexcept;
@@ -85,6 +96,17 @@ std::FILE* popen_cmd(const char* cmd, const char* mode) noexcept;
 int pclose_cmd(std::FILE* pipe) noexcept;
 
 int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin_data, std::size_t stdin_bytes);
+
+}
+
+namespace h3 {
+
+struct ByteSource {
+  const std::byte* data = nullptr;
+  std::size_t bytes = 0;
+  const os::MappedFile* file = nullptr;
+  std::size_t offset_bytes = 0;
+};
 
 }
 

@@ -481,11 +481,11 @@ AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&&
 
 Pageable::Pageable(std::size_t bytes) : size_(bytes) {
   if (bytes == 0) throw std::invalid_argument("Pageable: zero size");
-  data_ = static_cast<std::byte*>(os::alloc_hugepage(size_));
+  data_ = static_cast<std::byte*>(os::alloc_host(size_));
 }
 
 Pageable::~Pageable() {
-  if (data_) os::free_hugepage(data_, size_);
+  if (data_) os::free_host(data_, size_);
 }
 
 Layer layer_at(const std::byte* slot) {
