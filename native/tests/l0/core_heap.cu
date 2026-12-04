@@ -394,6 +394,95 @@ void test_tail_pinning_pr25(std::mt19937& random) {
 
 }
 
+std::size_t perf_note_count(const char* key) {
+  std::lock_guard<std::mutex> lk(h3::perf::state().notes_mu);
+  const auto it = h3::perf::state().notes.find(key);
+  return it == h3::perf::state().notes.end() ? 0 : it->second.first;
+}
+
+void test_tail_pin_idempotency_granularity(std::mt19937& random) {
+  h3::perf::state().reset();
+  cudaStream_t stream = nullptr;
+  CUDA_CHECK(cudaStreamCreate(&stream));
+  h3::Heap heap;
+  constexpr std::size_t k_blk = 3 * MiB;
+  for (int i = 0; i < 2; ++i) {
+    heap.align_granularity();
+    Buffer b{static_cast<std::uint32_t*>(heap.alloc(k_blk)), k_blk / 4, std::uint32_t(random())};
+    fill(stream, b);
+  }
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  heap.align_granularity();
+  const std::size_t tail_off = heap.used();
+  const std::size_t gran = heap.granularity();
+  const std::size_t total_est = tail_off + 2 * gran;
+  heap.reserve_host(total_est, tail_off);
+  require(heap.host_is_pinned() && heap.host_pinned_offset() == tail_off &&
+              heap.host_pinned_bytes() == total_est - tail_off,
+          "initial tail pin covers estimated logical tail");
+
+  (void)heap.alloc_unmapped(gran + gran / 2);
+  const std::size_t pinned_before = heap.host_pinned_bytes();
+  heap.pin_host_tail(tail_off);
+  require(heap.host_is_pinned() && heap.host_pinned_offset() == tail_off && heap.host_pinned_bytes() == pinned_before,
+          "pin_host_tail within granularity slack must be an idempotent no-op");
+  require(perf_note_count("heap_host_pageable") == 0, "idempotent tail pin emits zero notes");
+  CUDA_CHECK(cudaStreamDestroy(stream));
+}
+
+void test_failed_pin_retry_latch() {
+  EnvGuard pin_limit_guard("H3_HOST_PIN_LIMIT_MB");
+  EnvGuard ram_guard("H3_HOST_RAM_MB");
+  h3::os::unset_env("H3_HOST_RAM_MB");
+  h3::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
+  h3::perf::state().reset();
+
+  h3::Heap heap;
+  (void)heap.alloc(2 * MiB);
+  heap.align_granularity();
+  const std::size_t tail_off = heap.used();
+  heap.reserve_host(tail_off + 50 * 256 * 1024, tail_off);
+  for (int i = 0; i < 50; ++i) (void)heap.alloc_unmapped(256 * 1024);
+  require(!heap.host_is_pinned(), "H3_HOST_PIN_LIMIT_MB=0 keeps host tail pageable");
+  require(perf_note_count("heap_host_pageable") == 1,
+          "50x alloc_unmapped under failed pin must latch after 1 attempt, got " +
+              std::to_string(perf_note_count("heap_host_pageable")));
+}
+
+void test_unpinned_evict_park_restore(std::mt19937& random) {
+  cudaStream_t stream = nullptr;
+  CUDA_CHECK(cudaStreamCreate(&stream));
+  h3::Heap heap;
+  constexpr int k_blocks = 4;
+  std::vector<Buffer> blocks;
+  std::vector<std::size_t> offsets(k_blocks);
+  for (int i = 0; i < k_blocks; ++i) {
+    heap.align_granularity();
+    offsets[i] = heap.used();
+    const std::size_t words = (2 * MiB) / 4;
+    blocks.push_back({static_cast<std::uint32_t*>(heap.alloc(words * 4)), words, std::uint32_t(random())});
+    fill(stream, blocks.back());
+  }
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  heap.set_resident(offsets[2], stream, h3::HostPin::unpinned);
+  require(!heap.is_parked() && heap.mapped() == offsets[2] && !heap.host_is_pinned() && heap.host_pinned_bytes() == 0,
+          "set_resident(HostPin::unpinned) evicts without pinning host tail");
+  for (int i = 0; i < 2; ++i) require_pattern(blocks[i], "unpinned evict resident block " + std::to_string(i));
+
+  heap.park(stream, h3::HostPin::unpinned);
+  require(heap.is_parked() && heap.mapped() == 0 && !heap.host_is_pinned() && heap.host_pinned_bytes() == 0,
+          "park(HostPin::unpinned) parks with zero pinned bytes");
+  dirty_free_pages();
+
+  heap.restore(stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  require(!heap.is_parked() && !heap.host_is_pinned() && heap.host_pinned_bytes() == 0,
+          "restore after unpinned park clears parked state with zero pinned bytes");
+  for (int i = 0; i < k_blocks; ++i) require_pattern(blocks[i], "after unpinned park/restore block " + std::to_string(i));
+  CUDA_CHECK(cudaStreamDestroy(stream));
+}
+
 int main() {
   return check::run("core_heap", [] {
     int devices = 0;
@@ -405,5 +494,8 @@ int main() {
     test_tail_pinning_pr25(random);
     test_host_pin_budgets();
     test_pageable_host_fallback(random);
+    test_tail_pin_idempotency_granularity(random);
+    test_failed_pin_retry_latch();
+    test_unpinned_evict_park_restore(random);
   });
 }

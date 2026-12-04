@@ -52,6 +52,12 @@ OPT_VEC_DATA_RE = re.compile(
     r"\b(?:base|request)\.(noise_video|noise_audio|clean_video|clean_audio|mask_video|mask_audio"
     r"|step_noise_video(?:\[[^\]]+\])?|step_noise_audio(?:\[[^\]]+\])?)\.data\s*\(\)"
 )
+ZERO_HEADROOM_PIN_RE = re.compile(
+    r"(?:\btry_pin\s*\(\s*[^,()\n]+\s*\)|\btry_pin\s*\([^;\n]+,\s*0\s*\)|\bmake_unique\s*<\s*Pinned\s*>\s*\(\s*[^,()\n]+\s*\))"
+)
+BAD_TRIM_GATE_RE = re.compile(r"direct_align_bytes\s*\(\s*\)\s*==\s*0[^\n]*trim_working_set")
+ADVISE_DONTNEED_RE = re.compile(r"\.advise_dontneed\s*\(\s*\)")
+WIN32_NARROW_IO_RE = re.compile(r"(?:\b(?:std::|::)fopen\s*\(|\b(?:std::filesystem|fs)::rename\s*\()")
 
 
 class Finding(NamedTuple):
@@ -124,8 +130,17 @@ def scan_file(path: Path) -> list[Finding]:
                 out.append(Finding(rel, ln, "hot-getenv", "uncached std::getenv() in hot kernel/model path"))
         if is_pin and UNBOUNDED_PIN_RE.search(code):
             ctor = "explicit Pinned(" in code or code.lstrip().startswith(("Pinned(", "explicit "))
-            if not ctor and not has_nearby(lines, idx, ("host_mem_available_bytes", "try_pin"), 25):
-                out.append(Finding(rel, ln, "unbounded-pin", "Pinned host alloc without host_mem_available_bytes() check"))
+            if not ctor and not has_nearby(lines, idx, ("host_mem_available_bytes", "host_mem_info", "try_pin"), 25):
+                out.append(Finding(rel, ln, "unbounded-pin", "Pinned host alloc without host_mem_info()/host_mem_available_bytes() check"))
+        if is_pin and ZERO_HEADROOM_PIN_RE.search(code):
+            out.append(Finding(rel, ln, "zero-headroom-pin", "try_pin/Pinned without explicit headroom (use os::host_pin_headroom_bytes())"))
+        if BAD_TRIM_GATE_RE.search(code):
+            out.append(Finding(rel, ln, "bad-trim-gate", "trim_working_set() gated on direct_align_bytes() == 0"))
+        if (rel.startswith("native/src/models/") or rel.startswith("native/src/engine/")) and ADVISE_DONTNEED_RE.search(code):
+            if not has_nearby(lines, idx, ("trim_working_set",), 3):
+                out.append(Finding(rel, ln, "advise-without-trim", "advise_dontneed() without nearby os::trim_working_set()"))
+        if rel != "native/src/core/os.cpp" and WIN32_NARROW_IO_RE.search(code):
+            out.append(Finding(rel, ln, "win32-narrow-fopen-or-rename", "use os::open_file_write() / os::atomic_replace() instead of raw fopen/fs::rename"))
         if is_dit and FUSION_GATE_RE.search(code):
             nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
             if not (

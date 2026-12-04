@@ -234,11 +234,102 @@ void test_host_memory() {
   require(total > (std::size_t(64) << 20), "host_mem_total_bytes > 64 MiB");
   require(avail > 0 && avail <= total, "0 < host_mem_available_bytes <= total");
 
+  const os::HostMemInfo raw_info = os::host_mem_info();
+  require(raw_info.total_bytes == total, "host_mem_info().total_bytes matches total");
+  require(raw_info.available_bytes > 0 && raw_info.available_bytes <= raw_info.total_bytes,
+          "host_mem_info().available_bytes within total");
+  require(raw_info.commit_available_bytes > 0, "host_mem_info().commit_available_bytes > 0");
+  require(os::host_commit_available_bytes() > 0, "host_commit_available_bytes > 0");
+
+  EnvRestore pin_guard("H3_HOST_PIN_LIMIT_MB");
+  os::unset_env("H3_HOST_PIN_LIMIT_MB");
   os::set_env("H3_HOST_RAM_MB", "4096");
   constexpr std::size_t kOverride = std::size_t(4096) << 20;
   require(os::host_mem_total_bytes() == kOverride, "H3_HOST_RAM_MB overrides total");
   require(os::host_mem_available_bytes() > 0 && os::host_mem_available_bytes() <= kOverride,
           "H3_HOST_RAM_MB caps available");
+  require(os::host_commit_available_bytes() > 0 && os::host_commit_available_bytes() <= kOverride,
+          "H3_HOST_RAM_MB caps commit_available");
+  require(os::host_pin_limit_bytes() > 0 && os::host_pin_limit_bytes() <= kOverride,
+          "host_pin_limit_bytes bounded by total");
+  require(os::host_pin_headroom_bytes() > 0 && os::host_pin_headroom_bytes() < kOverride,
+          "host_pin_headroom_bytes positive and below total");
+
+  os::set_env("H3_HOST_RAM_MB", "10");
+  require(os::host_pin_limit_bytes() == (std::size_t(5) << 20), "small host pin limit scales to total / 2");
+  require(os::host_pin_headroom_bytes() == (std::size_t(10) << 20) / 4, "small host pin headroom scales to total / 4");
+
+  os::set_env("H3_HOST_PIN_LIMIT_MB", "128");
+  require(os::host_pin_limit_bytes() == (std::size_t(128) << 20), "H3_HOST_PIN_LIMIT_MB overrides pin limit");
+  os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
+  require(os::host_pin_limit_bytes() == 0, "H3_HOST_PIN_LIMIT_MB=0 sets pin limit to 0");
+  os::trim_working_set(std::size_t(256) << 20);
+}
+
+void test_reserved_host_va() {
+  constexpr std::size_t k_bytes = std::size_t(4) << 20;
+  const std::size_t pg = os::page_size_bytes();
+  void* base = os::reserve_host(k_bytes);
+  require(base != nullptr, "reserve_host non-null");
+  require(reinterpret_cast<std::uintptr_t>(base) % pg == 0, "reserve_host page aligned");
+
+  os::commit_host(base, std::size_t(1) << 20, std::size_t(2) << 20);
+  auto* p = static_cast<std::uint8_t*>(base);
+  std::memset(p + (std::size_t(1) << 20), 0x3c, std::size_t(2) << 20);
+  require(p[std::size_t(1) << 20] == 0x3c && p[(std::size_t(3) << 20) - 1] == 0x3c, "committed range writable");
+
+  os::decommit_host(base, std::size_t(1) << 20, std::size_t(1) << 20);
+  require(p[std::size_t(2) << 20] == 0x3c && p[(std::size_t(3) << 20) - 1] == 0x3c,
+          "decommit preserves untouched neighbor range");
+  os::commit_host(base, std::size_t(1) << 20, std::size_t(1) << 20);
+  p[std::size_t(1) << 20] = 0x7e;
+  require(p[std::size_t(1) << 20] == 0x7e, "recommitted range writable");
+  os::release_host(base, k_bytes);
+  os::release_host(nullptr, 0);
+  require(!check::error_of([] { (void)os::reserve_host(0); }).empty(), "reserve_host(0) throws");
+}
+
+void test_read_cached_and_atomic_replace() {
+  const fs::path dst = check::scratch("core_os_atomic_dst.bin");
+  const fs::path tmp = check::scratch("core_os_atomic_tmp.bin");
+  std::error_code ec;
+  fs::remove(dst, ec);
+  fs::remove(tmp, ec);
+
+  auto write_checked = [](const fs::path& path, const std::vector<std::uint8_t>& data) {
+    std::FILE* fp = os::open_file_write(path);
+    require(fp != nullptr, "open_file_write succeeded");
+    require(std::fwrite(data.data(), 1, data.size(), fp) == data.size(), "fwrite payload");
+    require(std::fflush(fp) == 0, "fflush payload");
+    os::sync_file(fp, path);
+    require(std::fclose(fp) == 0, "fclose payload");
+  };
+
+  std::vector<std::uint8_t> old_payload(65536, 0x11);
+  write_checked(dst, old_payload);
+
+  std::vector<std::uint8_t> new_payload((std::size_t(1) << 20) + 333);
+  for (std::size_t i = 0; i < new_payload.size(); ++i)
+    new_payload[i] = static_cast<std::uint8_t>((i * 197 + 23) & 0xff);
+  write_checked(tmp, new_payload);
+
+  os::atomic_replace(tmp, dst);
+  require(!fs::exists(tmp, ec) && fs::exists(dst, ec), "atomic_replace moved tmp onto existing dst");
+
+  os::MappedFile mf(dst);
+  require(mf.size() == new_payload.size(), "atomic_replace target size matches new payload");
+  std::vector<std::uint8_t> got(new_payload.size(), 0);
+  mf.read_cached(0, got.data(), got.size());
+  require(std::memcmp(got.data(), new_payload.data(), new_payload.size()) == 0, "read_cached full match");
+
+  std::vector<std::uint8_t> sub(13579, 0);
+  mf.read_cached(4123, sub.data(), sub.size());
+  require(std::memcmp(sub.data(), new_payload.data() + 4123, sub.size()) == 0, "read_cached unaligned slice match");
+  require(!check::error_of([&] { mf.read_cached(mf.size() - 4, sub.data(), 8); }).empty(),
+          "read_cached past EOF throws");
+
+  fs::remove(dst, ec);
+  fs::remove(tmp, ec);
 }
 
 void test_paths_env_tty() {
@@ -311,6 +402,8 @@ int main() {
     test_direct_io();
     test_sharded_checkpoint();
     test_host_memory();
+    test_reserved_host_va();
+    test_read_cached_and_atomic_replace();
     test_paths_env_tty();
     test_subprocess();
   });
