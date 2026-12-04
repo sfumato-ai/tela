@@ -26,7 +26,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <vector>
 
 namespace h3::vae {
@@ -320,7 +319,6 @@ ImagePlan make_plan(int h_lat, int w_lat, std::size_t static_bytes, std::size_t 
   return p;
 }
 
-
 struct ImageHeaderInfo {
   int layers = 0;
   std::size_t static_bytes = 0;
@@ -341,23 +339,6 @@ ImageHeaderInfo inspect_image_header(const Safetensors& st, const std::filesyste
   (void)carve_layer(ml);
   info.layer_bytes = ml.bytes(256);
   return info;
-}
-
-template <class T>
-void queue_or_convert(const Safetensors& st, std::string_view name, std::initializer_list<std::int64_t> shape, T* dst,
-                      std::vector<HostCopy>& batch) {
-  static_assert(std::is_same_v<T, float> || std::is_same_v<T, __half> || std::is_same_v<T, __nv_bfloat16>,
-                "queue_or_convert: unsupported float type");
-  constexpr Dtype target =
-      std::is_same_v<T, float> ? Dtype::f32 : (std::is_same_v<T, __half> ? Dtype::f16 : Dtype::bf16);
-  const TensorView& v = expect_float(st, name, shape);
-  if (v.dtype == target) {
-    batch.push_back({dst, st.slice(v)});
-  } else {
-    std::size_t count = 1;
-    for (std::int64_t d : v.shape) count *= static_cast<std::size_t>(d);
-    read_into(st, name, dst, count);
-  }
 }
 
 }
@@ -502,6 +483,7 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
   std::vector<std::uint8_t> out_u8(std::size_t(p.H) * p.W * k_rgb_channels);
   std::vector<int> tile_yx(std::size_t(p.total_tiles) * 2);
   gpu::StreamSyncGuard sync_guard(stream);
+  PinnedUploader::DrainGuard drain_guard(impl_->uploader);
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
   run_decode(c, p, impl_->static_bytes, impl_->layer_bytes, impl_->layers, impl_->pinned->data(), &impl_->ring_pieces,
              &impl_->uploader, latent, &tile_yx, &out_u8);

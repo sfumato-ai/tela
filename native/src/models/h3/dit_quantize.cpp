@@ -280,7 +280,7 @@ linear::Weight upload_layer(detail::Load& l, const Safetensors* src_file, const 
                             std::vector<HostCopy>* host_copies = nullptr, std::byte* host_blk = nullptr,
                             std::uintptr_t stage_base = 0) {
   auto slice = [&](std::span<const std::byte> span) {
-    return src_file ? src_file->slice_from_ptr(span.data(), span.size())
+    return src_file ? src_file->slice(span.data(), span.size())
                     : ByteSource{span.data(), span.size(), nullptr, 0};
   };
   std::vector<DevCopy> batch;

@@ -15,6 +15,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -43,7 +44,7 @@ class Safetensors {
   const TensorView& at(std::string_view name) const;
   const os::MappedFile& mapped() const noexcept { return map_; }
   ByteSource slice(const TensorView& v) const noexcept;
-  ByteSource slice_from_ptr(const void* ptr, std::size_t bytes) const noexcept;
+  ByteSource slice(const void* ptr, std::size_t bytes) const noexcept;
   const std::filesystem::path& path() const noexcept { return file_; }
   const std::vector<std::string>& names() const { return names_; }
   const std::unordered_map<std::string, std::string>& metadata() const { return metadata_; }
@@ -111,6 +112,29 @@ std::vector<T> read_as(const Safetensors& file, std::string_view name) {
   std::vector<T> out(count);
   read_into(file, name, out.data(), count);
   return out;
+}
+
+template <class T>
+void queue_or_convert(const Safetensors& file, std::string_view name, std::span<const std::int64_t> shape, T* dst,
+                      std::vector<HostCopy>& batch) {
+  static_assert(std::is_same_v<T, float> || std::is_same_v<T, __half> || std::is_same_v<T, __nv_bfloat16>,
+                "queue_or_convert: unsupported float type");
+  constexpr Dtype target =
+      std::is_same_v<T, float> ? Dtype::f32 : (std::is_same_v<T, __half> ? Dtype::f16 : Dtype::bf16);
+  const TensorView& v = expect_float(file, name, shape);
+  if (v.dtype == target) {
+    batch.push_back({dst, file.slice(v)});
+  } else {
+    std::size_t count = 1;
+    for (std::int64_t d : v.shape) count *= static_cast<std::size_t>(d);
+    read_into(file, name, dst, count);
+  }
+}
+
+template <class T>
+void queue_or_convert(const Safetensors& file, std::string_view name, std::initializer_list<std::int64_t> shape, T* dst,
+                      std::vector<HostCopy>& batch) {
+  queue_or_convert(file, name, std::span<const std::int64_t>(shape.begin(), shape.size()), dst, batch);
 }
 
 void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors,

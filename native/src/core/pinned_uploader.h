@@ -24,21 +24,32 @@ struct DevCopy {
   ByteSource src;
 };
 
-struct HostCopy {
-  void* dst_host = nullptr;
-  ByteSource src;
-};
-
 class PinnedUploader {
  public:
   static constexpr std::size_t k_default_slot_bytes = std::size_t(64) << 20;
   static constexpr std::size_t k_min_chunk_bytes = std::size_t(256) << 10;
   static constexpr std::size_t k_parallel_min_bytes = std::size_t(4) << 20;
   static constexpr std::size_t k_headroom_bytes = std::size_t(512) << 20;
-  static constexpr std::size_t k_direct_align = 4096;
+  static constexpr std::size_t k_direct_align_bytes = 4096;
   static constexpr std::size_t k_coalesce_gap_bytes = std::size_t(64) << 10;
   static constexpr std::size_t k_host_bounce_bytes = std::size_t(16) << 20;
   static constexpr int k_default_threads = 4;
+
+  class DrainGuard {
+   public:
+    explicit DrainGuard(PinnedUploader& up, gpu::Stream* copy_stream = nullptr) noexcept
+        : up_(&up), copy_(copy_stream) {}
+    ~DrainGuard() noexcept {
+      if (up_) up_->drain();
+      if (copy_ && *copy_) gpu::drain_teardown(*copy_);
+    }
+    DrainGuard(const DrainGuard&) = delete;
+    DrainGuard& operator=(const DrainGuard&) = delete;
+
+   private:
+    PinnedUploader* up_ = nullptr;
+    gpu::Stream* copy_ = nullptr;
+  };
 
   explicit PinnedUploader(const char* note_tag = "uploader_unpinned",
                           std::size_t slot_bytes = k_default_slot_bytes,
@@ -76,8 +87,14 @@ class PinnedUploader {
   void record_or_sync_slot(cudaStream_t stream) noexcept;
   std::size_t fill_from_file(std::byte* dst, const os::MappedFile* file, std::size_t span_start,
                              std::size_t span_bytes, std::size_t align);
+  void read_host_chunk(std::byte* dst, const os::MappedFile* file, std::size_t file_off, std::size_t bytes,
+                       std::size_t align);
+  void run_copy(std::byte* dst, const std::byte* src, std::size_t bytes);
+  void run_direct(std::byte* dst, const os::MappedFile* file, std::size_t file_off, std::size_t bytes,
+                  std::size_t align);
   void run_job(const Job& job);
   void worker_loop(int tid);
+  void stop_workers() noexcept;
   void release_gpu() noexcept;
   void release() noexcept;
 

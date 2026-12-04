@@ -572,7 +572,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
         batch.reserve(layer_copies.size());
         for (const Copy& c : layer_copies) {
           if (from_mmap) {
-            const ByteSource src = e.file.slice_from_ptr(c.host, c.bytes);
+            const ByteSource src = e.file.slice(c.host, c.bytes);
             if (!used_mmap &&
                 (!src.file || src.file->direct_align_bytes() == 0 || src.file->is_cached(src.offset_bytes, src.bytes)))
               used_mmap = true;

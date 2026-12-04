@@ -47,7 +47,7 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::size_t k_stream_min_bytes = std::size_t(256) << 10;
-constexpr std::size_t k_direct_min_align = 4096;
+constexpr std::size_t k_direct_align_min_bytes = 4096;
 
 std::size_t host_mem_override_bytes() noexcept {
   const std::string env = env_var("H3_HOST_RAM_MB");
@@ -448,15 +448,13 @@ bool MappedFile::is_cached(std::size_t offset_bytes, std::size_t bytes) const no
     return resident * 2 >= total_pgs;
   }
   std::size_t resident = 0;
-  std::size_t checked = 0;
   for (std::size_t i = 0; i < k_samples; ++i) {
     const std::size_t p = first_pg + (i * (total_pgs - 1)) / (k_samples - 1);
     unsigned char v = 0;
     if (::mincore(const_cast<std::byte*>(data_) + p * pg, pg, &v) != 0) return true;
     resident += (v & 1u);
-    ++checked;
   }
-  return checked > 0 && resident * 2 >= checked;
+  return resident * 2 >= k_samples;
 #else
   (void)offset_bytes;
   (void)bytes;
@@ -471,7 +469,7 @@ std::size_t MappedFile::direct_align_bytes() const noexcept {
     HANDLE h = CreateFileW(path_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                            FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
-      std::size_t align = k_direct_min_align;
+      std::size_t align = k_direct_align_min_bytes;
       FILE_STORAGE_INFO storage{};
       if (GetFileInformationByHandleEx(h, FileStorageInfo, &storage, sizeof(storage)) &&
           storage.LogicalBytesPerSector > align) {
@@ -485,7 +483,7 @@ std::size_t MappedFile::direct_align_bytes() const noexcept {
     const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
     if (fd >= 0) {
       direct_->direct_fd = fd;
-      direct_->align_bytes.store(k_direct_min_align, std::memory_order_release);
+      direct_->align_bytes.store(k_direct_align_min_bytes, std::memory_order_release);
     }
 #endif
   });

@@ -147,9 +147,9 @@ const TensorView& Safetensors::at(std::string_view name) const {
   return found->second;
 }
 
-ByteSource Safetensors::slice(const TensorView& v) const noexcept { return slice_from_ptr(v.data, v.bytes); }
+ByteSource Safetensors::slice(const TensorView& v) const noexcept { return slice(v.data, v.bytes); }
 
-ByteSource Safetensors::slice_from_ptr(const void* ptr, std::size_t bytes) const noexcept {
+ByteSource Safetensors::slice(const void* ptr, std::size_t bytes) const noexcept {
   ByteSource src{static_cast<const std::byte*>(ptr), bytes, nullptr, 0};
   if (const auto off = map_.offset_of(ptr, bytes)) {
     src.file = &map_;

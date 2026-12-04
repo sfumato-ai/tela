@@ -464,12 +464,7 @@ std::vector<float> decode(const DecoderHostModel& model, const float* latent, in
   const int chunk_steps_max = std::min(steps, k_max_dec_chunk_steps);
   std::vector<float> pcm(std::size_t(streams) * steps * step_samples);
   std::vector<float> chunk_lat(steps <= k_max_dec_chunk_steps ? 0 : std::size_t(channels) * streams * chunk_steps_max);
-  struct DrainGuard {
-    PinnedUploader* up;
-    ~DrainGuard() noexcept {
-      if (up) up->drain();
-    }
-  } drain_guard{&model.uploader};
+  PinnedUploader::DrainGuard drain_guard(model.uploader);
   gpu::StreamSyncGuard sync_guard(stream);
   nn::Ctx c = nn::Ctx::over(scratch, decode_scratch_bytes(model, steps), stream);
   run_decode(c, model, model.pinned->data(), &model.uploader, latent, steps, &chunk_lat, &pcm);

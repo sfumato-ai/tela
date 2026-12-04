@@ -32,7 +32,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <type_traits>
 #include <vector>
 
 namespace h3::vae {
@@ -61,21 +60,8 @@ float tile_weight_1d(int i, int n, int u, int len, int ov_prev, int ov_next) {
   return w;
 }
 
-template <class T>
-void queue_or_convert(const Safetensors& st, std::string_view name, std::initializer_list<std::int64_t> shape,
-                      T* dst, std::size_t count, std::vector<HostCopy>& batch) {
-  static_assert(std::is_same_v<T, float> || std::is_same_v<T, __half> || std::is_same_v<T, __nv_bfloat16>,
-                "queue_or_convert: unsupported float type");
-  constexpr Dtype target =
-      std::is_same_v<T, float> ? Dtype::f32 : (std::is_same_v<T, __half> ? Dtype::f16 : Dtype::bf16);
-  const TensorView& v = expect_float(st, name, shape);
-  if (v.dtype == target) batch.push_back({dst, st.slice(v)});
-  else read_into(st, name, dst, count);
-}
-
-void expect_scale_float(const Safetensors& st, std::string_view name, int rows) {
-  if (st.at(name).shape.size() == 2) expect_float(st, name, {rows, 1});
-  else expect_float(st, name, {rows});
+const TensorView& expect_scale_float(const Safetensors& st, std::string_view name, int rows) {
+  return st.at(name).shape.size() == 2 ? expect_float(st, name, {rows, 1}) : expect_float(st, name, {rows});
 }
 
 struct Layer {
@@ -1169,25 +1155,21 @@ struct Decoder::Impl {
     const Safetensors st(checkpoint);
     std::vector<HostCopy> batch;
     batch.reserve(96);
-    queue_or_convert(st, "latents_mean", {k_latent_channels}, latents_mean.data(), k_latent_channels, batch);
-    queue_or_convert(st, "latents_std", {k_latent_channels}, latents_std.data(), k_latent_channels, batch);
+    queue_or_convert(st, "latents_mean", {k_latent_channels}, latents_mean.data(), batch);
+    queue_or_convert(st, "latents_std", {k_latent_channels}, latents_std.data(), batch);
 
     Bump sb = Bump::over(pinned->data(), static_bytes);
     const StaticWeights sw = carve_static(sb);
-    queue_or_convert(st, "post_quant_conv.weight", {k_latent_channels, k_latent_channels, 1, 1, 1}, sw.post_q_w,
-                     std::size_t(k_latent_channels) * k_latent_channels, batch);
-    queue_or_convert(st, "post_quant_conv.bias", {k_latent_channels}, sw.post_q_b, k_latent_channels, batch);
+    queue_or_convert(st, "post_quant_conv.weight", {k_latent_channels, k_latent_channels, 1, 1, 1}, sw.post_q_w, batch);
+    queue_or_convert(st, "post_quant_conv.bias", {k_latent_channels}, sw.post_q_b, batch);
     std::vector<float> tmp_emb(std::size_t(k_dec_dim) * k_latent_channels);
-    queue_or_convert(st, "decoder.x_embedder.weight", {k_dec_dim, k_latent_channels}, tmp_emb.data(), tmp_emb.size(),
-                     batch);
-    queue_or_convert(st, "decoder.x_embedder.bias", {k_dec_dim}, sw.x_emb_b, k_dec_dim, batch);
-    queue_or_convert(st, "decoder.register_tokens", {1, k_dec_reg_tokens, k_dec_dim}, sw.reg_tokens,
-                     std::size_t(k_dec_reg_tokens) * k_dec_dim, batch);
-    queue_or_convert(st, "decoder.norm_out.weight", {k_dec_dim}, sw.norm_out_w, k_dec_dim, batch);
-    queue_or_convert(st, "decoder.norm_out.bias", {k_dec_dim}, sw.norm_out_b, k_dec_dim, batch);
-    queue_or_convert(st, "decoder.proj_out.weight", {k_dec_proj_out_dim, k_dec_dim}, sw.proj_out_w,
-                     std::size_t(k_dec_proj_out_dim) * k_dec_dim, batch);
-    queue_or_convert(st, "decoder.proj_out.bias", {k_dec_proj_out_dim}, sw.proj_out_b, k_dec_proj_out_dim, batch);
+    queue_or_convert(st, "decoder.x_embedder.weight", {k_dec_dim, k_latent_channels}, tmp_emb.data(), batch);
+    queue_or_convert(st, "decoder.x_embedder.bias", {k_dec_dim}, sw.x_emb_b, batch);
+    queue_or_convert(st, "decoder.register_tokens", {1, k_dec_reg_tokens, k_dec_dim}, sw.reg_tokens, batch);
+    queue_or_convert(st, "decoder.norm_out.weight", {k_dec_dim}, sw.norm_out_w, batch);
+    queue_or_convert(st, "decoder.norm_out.bias", {k_dec_dim}, sw.norm_out_b, batch);
+    queue_or_convert(st, "decoder.proj_out.weight", {k_dec_proj_out_dim, k_dec_dim}, sw.proj_out_w, batch);
+    queue_or_convert(st, "decoder.proj_out.bias", {k_dec_proj_out_dim}, sw.proj_out_b, batch);
     if (!batch.empty()) {
       uploader.read_host_batch(batch);
       batch.clear();
@@ -1202,24 +1184,22 @@ struct Decoder::Impl {
     for (int l = 0; l < k_dec_layers; ++l) {
       if (cancelled()) return false;
       const std::string p = "decoder.transformer_blocks." + std::to_string(l);
-      queue_or_convert(st, p + ".norm1.weight", {k_dec_dim}, sw.norm1 + std::size_t(l) * k_dec_dim, k_dec_dim, batch);
-      queue_or_convert(st, p + ".norm2.weight", {k_dec_dim}, sw.norm2 + std::size_t(l) * k_dec_dim, k_dec_dim, batch);
-      queue_or_convert(st, p + ".scale1", {k_dec_dim}, sw.scale1 + std::size_t(l) * k_dec_dim, k_dec_dim, batch);
-      queue_or_convert(st, p + ".scale2", {k_dec_dim}, sw.scale2 + std::size_t(l) * k_dec_dim, k_dec_dim, batch);
+      queue_or_convert(st, p + ".norm1.weight", {k_dec_dim}, sw.norm1 + std::size_t(l) * k_dec_dim, batch);
+      queue_or_convert(st, p + ".norm2.weight", {k_dec_dim}, sw.norm2 + std::size_t(l) * k_dec_dim, batch);
+      queue_or_convert(st, p + ".scale1", {k_dec_dim}, sw.scale1 + std::size_t(l) * k_dec_dim, batch);
+      queue_or_convert(st, p + ".scale2", {k_dec_dim}, sw.scale2 + std::size_t(l) * k_dec_dim, batch);
 
       Bump lb = Bump::over(pinned->data() + layers_base_off_bytes + std::size_t(l) * slot_bytes, slot_bytes);
       const Layer lw = carve_layer(lb, is_int4);
       auto load_lin = [&](const char* sub, const nn::Linear& lin) {
         const linear::Weight& w = lin.w;
         const std::string key = p + sub;
-        queue_or_convert(st, key + ".bias", {w.rows}, const_cast<__nv_bfloat16*>(w.bias),
-                         static_cast<std::size_t>(w.rows), batch);
+        queue_or_convert(st, key + ".bias", {w.rows}, const_cast<__nv_bfloat16*>(w.bias), batch);
         if (w4_conv) {
           w4_conv->load(st, key, w, uploader);
         } else {
           const TensorView& wv = expect_tensor(st, key + ".weight", Dtype::i8, {w.rows, w.cols});
-          expect_scale_float(st, key + ".weight_scale", w.rows);
-          const TensorView& sv = st.at(key + ".weight_scale");
+          const TensorView& sv = expect_scale_float(st, key + ".weight_scale", w.rows);
           batch.push_back({w.codes, st.slice(wv)});
           if (sv.dtype == Dtype::f32) batch.push_back({w.scale, st.slice(sv)});
           else read_into(st, key + ".weight_scale", w.scale, static_cast<std::size_t>(w.rows));
@@ -1297,14 +1277,7 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
       limit_bytes >= measure_decode(p, impl_->static_bytes, impl_->slot_bytes, true, impl_->is_int4, false);
   impl_->ensure_gpu_ready(resident);
   gpu::StreamSyncGuard stream_guard{stream};
-  struct DrainGuard {
-    PinnedUploader* up;
-    gpu::Stream* copy;
-    ~DrainGuard() noexcept {
-      if (up) up->drain();
-      if (copy && *copy) gpu::drain_teardown(*copy);
-    }
-  } drain_guard{&impl_->uploader, nullptr};
+  PinnedUploader::DrainGuard drain_guard(impl_->uploader);
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
   const PersistentDecode pers =
       carve_persistent(c, p, impl_->static_bytes, impl_->slot_bytes, resident, impl_->is_int4);
@@ -1357,14 +1330,7 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
   std::unique_ptr<Ring> ring;
   std::vector<std::uint8_t> out_u8;
   gpu::StreamSyncGuard stream_guard{stream};
-  struct DecodeDrainGuard {
-    PinnedUploader* up;
-    gpu::Stream* copy;
-    ~DecodeDrainGuard() noexcept {
-      if (up) up->drain();
-      if (copy && *copy) gpu::drain_teardown(*copy);
-    }
-  } drain_guard{&impl_->uploader, &copy_stream};
+  PinnedUploader::DrainGuard drain_guard(impl_->uploader, &copy_stream);
   impl_->upload_decode_inputs(p, pers, resident, copy_stream, start_ev, layer_ready, stream);
 
   if (!resident) {

@@ -473,6 +473,13 @@ AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&&
   return out;
 }
 
+std::vector<HostCopy> to_host_copies(const Safetensors& ckpt, const std::vector<Job>& jobs) {
+  std::vector<HostCopy> out;
+  out.reserve(jobs.size());
+  for (const Job& job : jobs) out.push_back({job.to, ckpt.slice(job.from, job.bytes)});
+  return out;
+}
+
 }
 
 Layer layer_at(const std::byte* slot) {
@@ -520,10 +527,7 @@ Host load(const Safetensors& checkpoint) {
   for (int layer = 0; layer < layers; ++layer)
     walk_layer(loading, vision_pieces + layer, "model.layers." + std::to_string(layer) + ".");
 
-  const std::vector<Job>& jobs = loading.jobs();
-  std::vector<HostCopy> copies;
-  copies.reserve(jobs.size());
-  for (const Job& job : jobs) copies.push_back({job.to, checkpoint.slice_from_ptr(job.from, job.bytes)});
+  const std::vector<HostCopy> copies = to_host_copies(checkpoint, loading.jobs());
   bool used_mmap = (checkpoint.mapped().direct_align_bytes() == 0);
   if (!used_mmap) {
     for (const HostCopy& c : copies) {
@@ -566,10 +570,7 @@ Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
     for (const W4Job& j : w4_jobs)
       for (int r = 0; r < j.rows; r += 1024) slices.push_back({&j, r, std::min(j.rows, r + 1024)});
 
-    const std::vector<Job>& copy_jobs = loading.jobs();
-    std::vector<HostCopy> copies;
-    copies.reserve(copy_jobs.size());
-    for (const Job& job : copy_jobs) copies.push_back({job.to, checkpoint.slice_from_ptr(job.from, job.bytes)});
+    const std::vector<HostCopy> copies = to_host_copies(checkpoint, loading.jobs());
     PinnedUploader loader("text_w4_pack");
     loader.read_host_batch(copies);
     run_parallel(k_pack_threads, slices.size(),

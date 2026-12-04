@@ -10,22 +10,15 @@
 namespace h3 {
 namespace {
 
-const std::byte* source_ptr(const ByteSource& src) noexcept {
-  if (src.data) return src.data;
-  if (src.file && src.offset_bytes <= src.file->size()) return src.file->data() + src.offset_bytes;
-  return nullptr;
-}
-
-bool is_aligned_val(std::size_t v, std::size_t align) noexcept { return (v & (align - 1)) == 0; }
-
-bool is_aligned_ptr(const void* p, std::size_t align) noexcept {
-  return (reinterpret_cast<std::uintptr_t>(p) & (align - 1)) == 0;
+bool can_direct_into(const void* dst, std::size_t off, std::size_t bytes, std::size_t align) noexcept {
+  const std::size_t mask = align - 1;
+  return ((reinterpret_cast<std::uintptr_t>(dst) | off | bytes) & mask) == 0;
 }
 
 std::size_t usable_direct_align(const os::MappedFile* file, std::size_t file_off, std::size_t bytes) noexcept {
   if (!file || bytes == 0) return 0;
   const std::size_t align = file->direct_align_bytes();
-  if (align == 0 || align > PinnedUploader::k_direct_align || (align & (align - 1)) != 0) return 0;
+  if (align == 0 || align > PinnedUploader::k_direct_align_bytes || (align & (align - 1)) != 0) return 0;
   if (file->is_cached(file_off, bytes)) return 0;
   return align;
 }
@@ -87,19 +80,13 @@ void run_slice(bool direct, std::byte* dst, const std::byte* src, const os::Mapp
 
 PinnedUploader::PinnedUploader(const char* note_tag, std::size_t slot_bytes, int threads)
     : note_tag_(note_tag ? note_tag : "uploader_unpinned"),
-      slot_bytes_(((slot_bytes > 0 ? slot_bytes : k_default_slot_bytes) + k_direct_align - 1) & ~(k_direct_align - 1)),
+      slot_bytes_(((slot_bytes > 0 ? slot_bytes : k_default_slot_bytes) + k_direct_align_bytes - 1) &
+                  ~(k_direct_align_bytes - 1)),
       threads_(threads > 0 ? threads : 1) {
   try {
     for (int t = 1; t < threads_; ++t) workers_.emplace_back([this, t] { worker_loop(t); });
   } catch (const std::exception&) {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      stop_ = true;
-    }
-    cv_.notify_all();
-    for (auto& w : workers_)
-      if (w.joinable()) w.join();
-    workers_.clear();
+    stop_workers();
     threads_ = 1;
     stop_ = false;
     perf::state().note(note_tag_.c_str(), "worker_thread_failed");
@@ -111,7 +98,7 @@ PinnedUploader::~PinnedUploader() noexcept { release(); }
 bool PinnedUploader::ensure_gpu() {
   if (gpu_init_attempted_) return ready_;
   gpu_init_attempted_ = true;
-  const std::size_t alloc_bytes = slot_bytes_ + 2 * k_direct_align;
+  const std::size_t alloc_bytes = slot_bytes_ + 2 * k_direct_align_bytes;
   const std::size_t avail_bytes = os::host_mem_available_bytes();
   if (avail_bytes > 0 && 2 * alloc_bytes + k_headroom_bytes > avail_bytes) {
     perf::state().note(note_tag_.c_str(), "low_host_ram");
@@ -138,7 +125,7 @@ bool PinnedUploader::ensure_gpu() {
 
 std::byte* PinnedUploader::ensure_host_bounce() {
   if (!host_bounce_) {
-    host_bounce_alloc_bytes_ = k_host_bounce_bytes + 2 * k_direct_align;
+    host_bounce_alloc_bytes_ = k_host_bounce_bytes + 2 * k_direct_align_bytes;
     host_bounce_ = static_cast<std::byte*>(os::alloc_host(host_bounce_alloc_bytes_));
   }
   return host_bounce_;
@@ -175,17 +162,38 @@ void PinnedUploader::submit_slot(cudaStream_t stream) {
   slot_ ^= 1;
 }
 
+void PinnedUploader::run_copy(std::byte* dst, const std::byte* src, std::size_t bytes) {
+  run_job({JobKind::copy_warm, dst, src, nullptr, 0, bytes, 64});
+}
+
+void PinnedUploader::run_direct(std::byte* dst, const os::MappedFile* file, std::size_t file_off, std::size_t bytes,
+                                std::size_t align) {
+  run_job({JobKind::read_direct, dst, nullptr, file, file_off, bytes, align});
+}
+
 std::size_t PinnedUploader::fill_from_file(std::byte* dst, const os::MappedFile* file, std::size_t span_start,
                                            std::size_t span_bytes, std::size_t align) {
   if (align > 0) {
     const std::size_t aligned_off = span_start & ~(align - 1);
-    const std::size_t head_pad = span_start - aligned_off;
-    const std::size_t read_len = (head_pad + span_bytes + align - 1) & ~(align - 1);
-    run_job({JobKind::read_direct, dst, nullptr, file, aligned_off, read_len, align});
+    const std::size_t read_len = ((span_start - aligned_off) + span_bytes + align - 1) & ~(align - 1);
+    run_direct(dst, file, aligned_off, read_len, align);
     return aligned_off;
   }
-  run_job({JobKind::copy_warm, dst, file->data() + span_start, nullptr, 0, span_bytes, 64});
+  run_copy(dst, file->data() + span_start, span_bytes);
   return span_start;
+}
+
+void PinnedUploader::read_host_chunk(std::byte* dst, const os::MappedFile* file, std::size_t file_off,
+                                     std::size_t bytes, std::size_t align) {
+  if (align == 0) {
+    run_copy(dst, file->data() + file_off, bytes);
+  } else if (can_direct_into(dst, file_off, bytes, align)) {
+    run_direct(dst, file, file_off, bytes, align);
+  } else {
+    std::byte* bounce = ensure_host_bounce();
+    const std::size_t base_off = fill_from_file(bounce, file, file_off, bytes, align);
+    run_copy(dst, bounce + (file_off - base_off), bytes);
+  }
 }
 
 void PinnedUploader::upload(void* dst_dev, const ByteSource& src, cudaStream_t stream) {
@@ -200,7 +208,7 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
   if (!ensure_gpu()) {
     for (std::size_t idx : order) {
       const DevCopy& c = copies[idx];
-      CUDA_CHECK(cudaMemcpyAsync(c.dst_dev, source_ptr(c.src), c.src.bytes, cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(c.dst_dev, c.src.ptr(), c.src.bytes, cudaMemcpyHostToDevice, stream));
     }
     return;
   }
@@ -216,7 +224,7 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
         for (std::size_t off = 0; off < first.src.bytes;) {
           const std::size_t chunk = std::min(slot_bytes_, first.src.bytes - off);
           std::byte* slot_buf = acquire_slot();
-          run_job({JobKind::copy_warm, slot_buf, src + off, nullptr, 0, chunk, 64});
+          run_copy(slot_buf, src + off, chunk);
           CUDA_CHECK(cudaMemcpyAsync(dst + off, slot_buf, chunk, cudaMemcpyHostToDevice, stream));
           submit_slot(stream);
           off += chunk;
@@ -251,7 +259,7 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
     if (align == 0 && span_bytes < k_min_chunk_bytes) {
       for (std::size_t k = i; k < j; ++k) {
         const DevCopy& item = copies[order[k]];
-        CUDA_CHECK(cudaMemcpyAsync(item.dst_dev, source_ptr(item.src), item.src.bytes, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(item.dst_dev, item.src.ptr(), item.src.bytes, cudaMemcpyHostToDevice, stream));
       }
     } else {
       std::byte* slot_buf = acquire_slot();
@@ -286,8 +294,7 @@ void PinnedUploader::read_host_batch(std::span<const HostCopy> copies) {
   for (std::size_t i = 0; i < order.size();) {
     const HostCopy& first = copies[order[i]];
     if (!first.src.file) {
-      run_job({JobKind::copy_warm, static_cast<std::byte*>(first.dst_host), first.src.data, nullptr, 0, first.src.bytes,
-               64});
+      run_copy(static_cast<std::byte*>(first.dst_host), first.src.data, first.src.bytes);
       ++i;
       continue;
     }
@@ -298,16 +305,7 @@ void PinnedUploader::read_host_batch(std::span<const HostCopy> copies) {
       for (std::size_t off = 0; off < first.src.bytes;) {
         const std::size_t chunk = std::min(k_host_bounce_bytes, first.src.bytes - off);
         const std::size_t file_off = first.src.offset_bytes + off;
-        const std::size_t align = usable_direct_align(file, file_off, chunk);
-        if (align == 0) {
-          run_job({JobKind::copy_warm, dst + off, file->data() + file_off, nullptr, 0, chunk, 64});
-        } else if (is_aligned_ptr(dst + off, align) && is_aligned_val(file_off, align) && is_aligned_val(chunk, align)) {
-          run_job({JobKind::read_direct, dst + off, nullptr, file, file_off, chunk, align});
-        } else {
-          std::byte* bounce = ensure_host_bounce();
-          const std::size_t base_off = fill_from_file(bounce, file, file_off, chunk, align);
-          run_job({JobKind::copy_warm, dst + off, bounce + (file_off - base_off), nullptr, 0, chunk, 64});
-        }
+        read_host_chunk(dst + off, file, file_off, chunk, usable_direct_align(file, file_off, chunk));
         off += chunk;
       }
       ++i;
@@ -319,23 +317,19 @@ void PinnedUploader::read_host_batch(std::span<const HostCopy> copies) {
     const std::size_t span_bytes = span_end - span_start;
     const os::MappedFile* file = first.src.file;
     const std::size_t align = usable_direct_align(file, span_start, span_bytes);
-    if (align == 0) {
+    if (j == i + 1) {
+      read_host_chunk(static_cast<std::byte*>(first.dst_host), file, first.src.offset_bytes, first.src.bytes, align);
+    } else if (align == 0) {
       for (std::size_t k = i; k < j; ++k) {
         const HostCopy& item = copies[order[k]];
-        run_job({JobKind::copy_warm, static_cast<std::byte*>(item.dst_host), source_ptr(item.src), nullptr, 0,
-                 item.src.bytes, 64});
+        run_copy(static_cast<std::byte*>(item.dst_host), item.src.ptr(), item.src.bytes);
       }
-    } else if (j == i + 1 && is_aligned_ptr(first.dst_host, align) && is_aligned_val(first.src.offset_bytes, align) &&
-               is_aligned_val(first.src.bytes, align)) {
-      run_job({JobKind::read_direct, static_cast<std::byte*>(first.dst_host), nullptr, file, first.src.offset_bytes,
-               first.src.bytes, align});
     } else {
       std::byte* bounce = ensure_host_bounce();
       const std::size_t base_off = fill_from_file(bounce, file, span_start, span_bytes, align);
       for (std::size_t k = i; k < j; ++k) {
         const HostCopy& item = copies[order[k]];
-        run_job({JobKind::copy_warm, static_cast<std::byte*>(item.dst_host),
-                 bounce + (item.src.offset_bytes - base_off), nullptr, 0, item.src.bytes, 64});
+        run_copy(static_cast<std::byte*>(item.dst_host), bounce + (item.src.offset_bytes - base_off), item.src.bytes);
       }
     }
     i = j;
@@ -415,7 +409,7 @@ void PinnedUploader::release_gpu() noexcept {
   ready_ = false;
 }
 
-void PinnedUploader::release() noexcept {
+void PinnedUploader::stop_workers() noexcept {
   {
     std::lock_guard<std::mutex> lock(mu_);
     stop_ = true;
@@ -424,6 +418,10 @@ void PinnedUploader::release() noexcept {
   for (auto& w : workers_)
     if (w.joinable()) w.join();
   workers_.clear();
+}
+
+void PinnedUploader::release() noexcept {
+  stop_workers();
   release_gpu();
   if (host_bounce_) {
     os::free_host(host_bounce_, host_bounce_alloc_bytes_);

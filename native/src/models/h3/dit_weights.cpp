@@ -88,13 +88,11 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
   std::vector<HostCopy> host_batch;
   auto copy_tensor_to_host = [&](const std::string& name, std::initializer_list<std::int64_t> shape) -> const bf16* {
     const ResolvedTensor res = resolve_tensor(l, name);
-    const TensorView& view = ::h3::expect_float(*res.file, res.name, shape);
     std::size_t count = 1;
     for (std::int64_t d : shape) count *= static_cast<std::size_t>(d);
-    std::byte* dst = alloc_host(count * sizeof(bf16));
-    if (view.dtype == Dtype::bf16) host_batch.push_back({dst, res.file->slice(view)});
-    else read_into(*res.file, res.name, reinterpret_cast<bf16*>(dst), count);
-    return reinterpret_cast<const bf16*>(dst);
+    auto* dst = reinterpret_cast<bf16*>(alloc_host(count * sizeof(bf16)));
+    queue_or_convert(*res.file, res.name, shape, dst, host_batch);
+    return dst;
   };
 
   for (int i = 0; i < refiner_block_count; ++i) {
@@ -189,11 +187,8 @@ bool has_tensor(const Load& l, std::string_view rel_name) {
 void upload(const Load& l, void* to, const ByteSource& src) {
   if (src.bytes == 0) return;
   if (l.block_host_direct) {
-    if (src.file && l.block_host_copies) {
-      l.block_host_copies->push_back({to, src});
-    } else {
-      os::copy_stream(to, src.data, src.bytes);
-    }
+    if (src.file && l.block_host_copies) l.block_host_copies->push_back({to, src});
+    else os::copy_stream(to, src.ptr(), src.bytes);
     return;
   }
   if (l.block_dev_copies && src.file) {
@@ -201,7 +196,7 @@ void upload(const Load& l, void* to, const ByteSource& src) {
     return;
   }
   if (l.uploader) l.uploader->upload(to, src, l.stream);
-  else CUDA_CHECK(cudaMemcpyAsync(to, src.data, src.bytes, cudaMemcpyHostToDevice, l.stream));
+  else CUDA_CHECK(cudaMemcpyAsync(to, src.ptr(), src.bytes, cudaMemcpyHostToDevice, l.stream));
 }
 
 void read_host_batch(const Load& l, std::span<const HostCopy> copies) {
@@ -211,9 +206,7 @@ void read_host_batch(const Load& l, std::span<const HostCopy> copies) {
     return;
   }
   for (const HostCopy& c : copies) {
-    if (c.src.bytes == 0) continue;
-    const void* ptr = c.src.data ? c.src.data : (c.src.file ? c.src.file->data() + c.src.offset_bytes : nullptr);
-    os::copy_stream(c.dst_host, ptr, c.src.bytes);
+    if (c.src.bytes > 0) os::copy_stream(c.dst_host, c.src.ptr(), c.src.bytes);
   }
 }
 
@@ -228,9 +221,7 @@ void upload_batch(const Load& l, std::span<const DevCopy> copies) {
     return;
   }
   for (const DevCopy& c : copies) {
-    if (c.src.bytes == 0) continue;
-    const void* ptr = c.src.data ? c.src.data : (c.src.file ? c.src.file->data() + c.src.offset_bytes : nullptr);
-    CUDA_CHECK(cudaMemcpyAsync(c.dst_dev, ptr, c.src.bytes, cudaMemcpyHostToDevice, l.stream));
+    if (c.src.bytes > 0) CUDA_CHECK(cudaMemcpyAsync(c.dst_dev, c.src.ptr(), c.src.bytes, cudaMemcpyHostToDevice, l.stream));
   }
 }
 

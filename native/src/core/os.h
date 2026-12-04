@@ -106,6 +106,16 @@ struct ByteSource {
   std::size_t bytes = 0;
   const os::MappedFile* file = nullptr;
   std::size_t offset_bytes = 0;
+
+  const std::byte* ptr() const noexcept {
+    if (data) return data;
+    return (file && offset_bytes <= file->size()) ? file->data() + offset_bytes : nullptr;
+  }
+};
+
+struct HostCopy {
+  void* dst_host = nullptr;
+  ByteSource src;
 };
 
 }

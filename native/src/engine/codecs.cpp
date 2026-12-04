@@ -178,21 +178,23 @@ struct Codecs::Impl {
     }
     PrefetchResult res = fut->get();
     std::lock_guard<std::mutex> lock(state_mu);
-    if (res.video_dec && !video_dec) {
-      res.video_dec->set_vram_budget(vram_budget);
-      video_dec = std::move(res.video_dec);
-      log("video_vae", std::format("loaded ViT3DDecoder file={} prec=int8",
-                                   paths.video_vae_decode.filename().string()));
-    }
-    if (res.image_dec && !image_dec) {
-      res.image_dec->set_vram_budget(vram_budget);
-      image_dec = std::move(res.image_dec);
-      log("image_vae", std::format("loaded MiniMaxH3ImageVAE file={} layers={} dim={} heads=16",
-                                   paths.image_vae.filename().string(), image_dec->num_layers(), image_dec->dim()));
-    }
-    if (res.audio_dec && !audio_dec) {
-      audio_dec = std::move(res.audio_dec);
-    }
+    if (res.video_dec && !video_dec) video_dec = init_video_dec(std::move(res.video_dec), false);
+    if (res.image_dec && !image_dec) image_dec = init_image_dec(std::move(res.image_dec));
+    if (res.audio_dec && !audio_dec) audio_dec = std::move(res.audio_dec);
+  }
+
+  std::unique_ptr<vae::Decoder> init_video_dec(std::unique_ptr<vae::Decoder> dec, bool is_int4) const {
+    dec->set_vram_budget(vram_budget);
+    log("video_vae", std::format("loaded ViT3DDecoder file={} prec={}",
+                                 paths.video_vae_decode.filename().string(), is_int4 ? "w4a4" : "int8"));
+    return dec;
+  }
+
+  std::unique_ptr<vae::ImageDecoder> init_image_dec(std::unique_ptr<vae::ImageDecoder> dec) const {
+    dec->set_vram_budget(vram_budget);
+    log("image_vae", std::format("loaded MiniMaxH3ImageVAE file={} layers={} dim={} heads=16",
+                                 paths.image_vae.filename().string(), dec->num_layers(), dec->dim()));
+    return dec;
   }
 
   void set_text(std::unique_ptr<text_encoder::Encoder, text_encoder::Close> next) {
@@ -269,25 +271,16 @@ struct Codecs::Impl {
   vae::Decoder& ensure_video_dec() const {
     consume_prefetch();
     return ensure_slot(video_dec, [&] {
-      auto loaded = std::make_unique<vae::Decoder>(
-          paths.video_vae_decode, paths.is_vae_decode_int4 ? vae::DecodePrecision::int4 : vae::DecodePrecision::int8);
-      loaded->set_vram_budget(vram_budget);
-      log("video_vae", std::format("loaded ViT3DDecoder file={} prec={}",
-                                   paths.video_vae_decode.filename().string(),
-                                   paths.is_vae_decode_int4 ? "w4a4" : "int8"));
-      return loaded;
+      return init_video_dec(std::make_unique<vae::Decoder>(
+                                paths.video_vae_decode,
+                                paths.is_vae_decode_int4 ? vae::DecodePrecision::int4 : vae::DecodePrecision::int8),
+                            paths.is_vae_decode_int4);
     });
   }
 
   vae::ImageDecoder& ensure_image_dec() const {
     consume_prefetch();
-    return ensure_slot(image_dec, [&] {
-      auto loaded = std::make_unique<vae::ImageDecoder>(paths.image_vae);
-      loaded->set_vram_budget(vram_budget);
-      log("image_vae", std::format("loaded MiniMaxH3ImageVAE file={} layers={} dim={} heads=16",
-                                   paths.image_vae.filename().string(), loaded->num_layers(), loaded->dim()));
-      return loaded;
-    });
+    return ensure_slot(image_dec, [&] { return init_image_dec(std::make_unique<vae::ImageDecoder>(paths.image_vae)); });
   }
 
   audio_vae::HostModel& ensure_audio() {

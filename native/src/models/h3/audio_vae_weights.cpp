@@ -216,45 +216,28 @@ bool load_decoder_host_into(DecoderHostModel& out, const std::filesystem::path& 
     return !is_cancelled(cancel);
   };
 
-  auto queue_tensor = [&](const std::string& name, std::span<const std::int64_t> shape, float* dst) {
-    const TensorView& v = expect_float(st, name, shape);
-    if (v.dtype == Dtype::f32) {
-      batch.push_back({dst, st.slice(v)});
-    } else {
-      std::size_t count = 1;
-      for (std::int64_t d : shape) count *= static_cast<std::size_t>(d);
-      read_into(st, name, dst, count);
-    }
-  };
-
   auto queue_conv = [&](const std::string& prefix, const Layer& layer, bool transposed) {
     const std::int64_t w_shape[3] = {transposed ? layer.in : layer.out, transposed ? layer.out : layer.in, layer.taps};
-    const std::int64_t b_shape[1] = {layer.out};
     if (!transposed && layer.taps == 1) {
-      queue_tensor(prefix + ".weight", w_shape, dst_f32 + layer.weight);
+      queue_or_convert(st, prefix + ".weight", w_shape, dst_f32 + layer.weight, batch);
     } else {
       const TensorView& v = expect_float(st, prefix + ".weight", w_shape);
       const std::size_t count = static_cast<std::size_t>(layer.out) * static_cast<std::size_t>(layer.in) *
                                 static_cast<std::size_t>(layer.taps);
       const std::size_t off = raw_3d.size();
       raw_3d.resize(off + count);
-      if (v.dtype == Dtype::f32) {
-        raw_batch.push_back({off, st.slice(v)});
-      } else {
-        read_into(st, prefix + ".weight", raw_3d.data() + off, count);
-      }
+      if (v.dtype == Dtype::f32) raw_batch.push_back({off, st.slice(v)});
+      else read_into(st, prefix + ".weight", raw_3d.data() + off, count);
       transposes.push_back({off, layer.weight, layer.out, layer.in, layer.taps, transposed});
     }
-    queue_tensor(prefix + ".bias", b_shape, dst_f32 + layer.bias);
+    queue_or_convert(st, prefix + ".bias", {layer.out}, dst_f32 + layer.bias, batch);
   };
 
   auto queue_act = [&](const std::string& prefix, const AntiAliasAct& a, int ch) {
-    const std::int64_t c_shape[1] = {ch};
-    const std::int64_t f_shape[3] = {1, 1, 12};
-    queue_tensor(prefix + ".act.alpha", c_shape, dst_f32 + a.alpha);
-    queue_tensor(prefix + ".act.beta", c_shape, dst_f32 + a.inv_beta);
-    queue_tensor(prefix + ".upsample.filter", f_shape, dst_f32 + a.up_filter);
-    queue_tensor(prefix + ".downsample.lowpass.filter", f_shape, dst_f32 + a.down_filter);
+    queue_or_convert(st, prefix + ".act.alpha", {ch}, dst_f32 + a.alpha, batch);
+    queue_or_convert(st, prefix + ".act.beta", {ch}, dst_f32 + a.inv_beta, batch);
+    queue_or_convert(st, prefix + ".upsample.filter", {1, 1, 12}, dst_f32 + a.up_filter, batch);
+    queue_or_convert(st, prefix + ".downsample.lowpass.filter", {1, 1, 12}, dst_f32 + a.down_filter, batch);
     acts.push_back({a.alpha, a.inv_beta, ch});
   };
 
@@ -288,11 +271,9 @@ bool load_decoder_host_into(DecoderHostModel& out, const std::filesystem::path& 
   }
 
   queue_act("decoder.activation_post", out.act_post, ch);
-  const std::int64_t post_shape[3] = {1, ch, 7};
-  const std::int64_t lat_shape[1] = {channels};
-  queue_tensor("decoder.conv_post.weight", post_shape, dst_f32 + out.conv_post_weight);
-  queue_tensor("latents_mean", lat_shape, dst_f32 + out.latents_mean);
-  queue_tensor("latents_std", lat_shape, dst_f32 + out.latents_std);
+  queue_or_convert(st, "decoder.conv_post.weight", {1, ch, 7}, dst_f32 + out.conv_post_weight, batch);
+  queue_or_convert(st, "latents_mean", {channels}, dst_f32 + out.latents_mean, batch);
+  queue_or_convert(st, "latents_std", {channels}, dst_f32 + out.latents_std, batch);
   return flush();
 }
 
