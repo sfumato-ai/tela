@@ -713,6 +713,10 @@ PassOut readback_pass_outputs(const Encoder& e, Arena& arena, const Layout& l, c
     } else {
       try {
         e.d2h_stage = std::make_unique<Pinned>(need_d2h);
+        if (!e.d2h_stage->is_pinned()) {
+          e.d2h_stage.reset();
+          fallback_reason = "pinned_alloc_failed";
+        }
       } catch (const std::exception&) {
         e.d2h_stage.reset();
         fallback_reason = "pinned_alloc_failed";

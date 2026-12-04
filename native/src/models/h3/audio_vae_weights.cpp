@@ -188,7 +188,7 @@ std::vector<float> pack_decoder_layout(const std::filesystem::path& checkpoint, 
 }
 
 std::unique_ptr<Pinned> pin_weights(const std::vector<float>& host, std::size_t bytes) {
-  auto pinned = pin_checked(bytes, "audio_vae");
+  auto pinned = try_pin(bytes);
   std::memcpy(pinned->data(), host.data(), bytes);
   return pinned;
 }

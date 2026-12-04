@@ -94,6 +94,9 @@ void test_hugepage() {
 }
 
 void test_host_memory() {
+  const std::size_t pg = os::page_size_bytes();
+  require(pg >= 4096 && (pg & (pg - 1)) == 0, "page_size_bytes >= 4096 and power of two");
+
   EnvRestore guard("H3_HOST_RAM_MB");
   os::unset_env("H3_HOST_RAM_MB");
   const std::size_t total = os::host_mem_total_bytes();

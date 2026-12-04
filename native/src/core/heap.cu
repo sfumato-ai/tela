@@ -22,7 +22,6 @@
 
 #include "core/check.h"
 #include "core/math.h"
-#include "core/perf.h"
 
 namespace h3 {
 namespace {
@@ -149,29 +148,15 @@ void Heap::ensure_reserved() {
 }
 
 void Heap::apply_pin_tail(std::size_t from_bytes, std::size_t end) {
-  host_->unpin();
   host_pin_from_ = k_no_tail;
   host_pin_end_ = 0;
-  const std::size_t want_bytes = end - from_bytes;
-  const std::size_t avail = os::host_mem_available_bytes();
-  if (avail > 0 && want_bytes > avail) {
-    perf::state().note("heap_host_pageable", "low_host_ram");
-    return;
-  }
-  if (!host_->pin(from_bytes, want_bytes)) {
-    perf::state().note("heap_host_pageable", "cudaHostRegister_fallback");
-    return;
-  }
+  if (!host_->pin(from_bytes, end - from_bytes, 0, "heap_host_pageable")) return;
   host_pin_from_ = from_bytes;
   host_pin_end_ = end;
 }
 
 void Heap::ensure_host(std::size_t bytes, std::size_t pin_from_bytes) {
   if (!host_ || bytes > host_->size()) {
-    const std::size_t avail = os::host_mem_available_bytes();
-    if (avail > 0 && bytes > avail)
-      throw std::runtime_error("Heap: need " + std::to_string(bytes) + " host bytes, only " + std::to_string(avail) +
-                               " available");
     auto next = Pinned::unpinned(bytes);
     if (host_) {
       if (host_valid_ && used_ > 0) {

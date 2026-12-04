@@ -22,6 +22,11 @@ PinnedUploader::PinnedUploader(const char* note_tag, std::size_t slot_bytes, int
   try {
     for (int i = 0; i < 2; ++i) {
       buf_[i] = std::make_unique<Pinned>(slot_bytes_);
+      if (!buf_[i]->is_pinned()) {
+        perf::state().note(tag, "pinned_alloc_failed");
+        release();
+        return;
+      }
       done_[i] = gpu::Event::create(cudaEventDisableTiming);
     }
   } catch (const std::exception&) {

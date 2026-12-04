@@ -4,6 +4,7 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/log.h"
+#include "core/os.h"
 #include "core/math.h"
 #include "core/pinned_uploader.h"
 #include "core/safetensors.h"
@@ -81,7 +82,7 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
     for (int j = 0; j < 4; ++j, ++idx)
       measure.alloc<std::byte>(linear::weight_bytes(Format::bf16, linears[idx].rows, linears[idx].cols));
   }
-  model.refiner_pinned = pin_checked(measure.bytes(), "dit_load: pinned refiner", k_pin_headroom_bytes);
+  model.refiner_pinned = try_pin(measure.bytes(), k_pin_headroom_bytes);
   Bump host = Bump::over(model.refiner_pinned->data(), model.refiner_pinned->size());
   auto alloc_host = [&](std::size_t b) { return host.alloc<std::byte>(b); };
   auto copy_tensor_to_host = [&](const std::string& name, std::initializer_list<std::int64_t> shape) -> const bf16* {

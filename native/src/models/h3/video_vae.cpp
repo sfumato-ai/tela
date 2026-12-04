@@ -1000,7 +1000,7 @@ struct Decoder::Impl {
   std::size_t static_bytes = static_weights_bytes(), slot_bytes = 0, layers_base_off_bytes = 0;
   std::array<float, k_latent_channels> latents_mean{}, latents_std{};
   std::unique_ptr<Pinned> pinned;
-  std::unique_ptr<Pinned> pinned_io = pin_checked(k_pinned_io_bytes, "vae decoder io");
+  std::unique_ptr<Pinned> pinned_io = try_pin(k_pinned_io_bytes);
   mutable PinnedUploader uploader{"vae_dec_uploader", k_upload_slot_bytes};
 
   Pieces build_tileshare_pieces(int chunks, int tile_groups, int k_split) const {
@@ -1153,8 +1153,7 @@ Decoder::Decoder(const std::filesystem::path& checkpoint, DecodePrecision precis
   load_float(st, "latents_std", {k_latent_channels}, impl_->latents_std.data(), k_latent_channels);
 
   impl_->layers_base_off_bytes = round_up(impl_->static_bytes, std::size_t(256));
-  impl_->pinned = pin_checked(impl_->layers_base_off_bytes + std::size_t(k_dec_layers) * impl_->slot_bytes,
-                              "vae decoder weights");
+  impl_->pinned = try_pin(impl_->layers_base_off_bytes + std::size_t(k_dec_layers) * impl_->slot_bytes);
   Bump sb = Bump::over(impl_->pinned->data(), impl_->static_bytes);
   const StaticWeights sw = carve_static(sb);
   load_float(st, "post_quant_conv.weight", {k_latent_channels, k_latent_channels, 1, 1, 1}, sw.post_q_w,

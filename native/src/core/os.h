@@ -65,6 +65,7 @@ class Process {
 
 void* alloc_hugepage(std::size_t bytes);
 void free_hugepage(void* ptr, std::size_t bytes) noexcept;
+std::size_t page_size_bytes() noexcept;
 
 std::size_t host_mem_available_bytes() noexcept;
 std::size_t host_mem_total_bytes() noexcept;

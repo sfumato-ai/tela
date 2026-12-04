@@ -283,7 +283,7 @@ struct Encoder::Impl {
     if (!pinned_out || pinned_out_bytes < bytes) {
       pinned_out.reset();
       pinned_out_bytes = 0;
-      pinned_out = pin_checked(bytes, "vae encoder");
+      pinned_out = try_pin(bytes);
       pinned_out_bytes = bytes;
     }
     return reinterpret_cast<__half*>(pinned_out->data());
@@ -562,7 +562,7 @@ Encoder::Encoder(const std::filesystem::path& checkpoint, EncodePrecision precis
     hb.alloc<__half>(s.k, 256);
   }
 
-  impl_->pinned = pin_checked(hb.bytes(256), "vae encoder weights");
+  impl_->pinned = try_pin(hb.bytes(256));
   std::byte* host = impl_->pinned->data();
   for (const NormSpec& n : impl_->norms) {
     load_float(st, n.name + ".weight", {n.c}, reinterpret_cast<__half*>(host + n.gamma_off_bytes), n.c);

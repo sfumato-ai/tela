@@ -2,21 +2,9 @@
 
 #include "core/check.h"
 #include "core/os.h"
-
-#ifdef _WIN32
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  ifndef NOMINMAX
-#    define NOMINMAX
-#  endif
-#  include <windows.h>
-#else
-#  include <unistd.h>
-#endif
+#include "core/perf.h"
 
 #include <algorithm>
-#include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -24,17 +12,6 @@
 namespace h3 {
 namespace {
 constexpr std::size_t k_huge_page = std::size_t(2) << 20;
-
-std::size_t host_page_size() noexcept {
-#ifdef _WIN32
-  SYSTEM_INFO info{};
-  GetSystemInfo(&info);
-  return info.dwPageSize > 0 ? std::size_t(info.dwPageSize) : std::size_t(4096);
-#else
-  const long sz = ::sysconf(_SC_PAGESIZE);
-  return sz > 0 ? std::size_t(sz) : std::size_t(4096);
-#endif
-}
 
 bool within_pin_limit(std::size_t bytes) {
   const std::string env = os::env_var("H3_HOST_PIN_LIMIT_MB");
@@ -56,35 +33,28 @@ std::unique_ptr<Pinned> Pinned::unpinned(std::size_t bytes) {
   return std::unique_ptr<Pinned>(new Pinned(bytes, UnpinnedTag{}));
 }
 
-Pinned::Pinned(std::size_t bytes, bool allow_pageable) : Pinned(bytes, UnpinnedTag{}) {
-  if (!allow_pageable || within_pin_limit(size_)) {
-    const cudaError_t error = cudaHostRegister(data_, size_, cudaHostRegisterPortable);
-    if (error == cudaSuccess) {
-      pinned_base_ = data_;
-      pinned_bytes_ = size_;
-      is_pinned_ = true;
-      return;
-    }
-    if (!allow_pageable) {
-      os::free_hugepage(data_, size_);
-      data_ = nullptr;
-      throw std::runtime_error(std::string("Pinned: cudaHostRegister of ") + std::to_string(size_) + " bytes: " +
-                               cudaGetErrorString(error));
-    }
-    (void)cudaGetLastError();
-  }
+Pinned::Pinned(std::size_t bytes, std::size_t headroom_bytes) : Pinned(bytes, UnpinnedTag{}) {
+  (void)pin(0, size_, headroom_bytes, "host_pin_pageable");
 }
 
-bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes) {
+bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headroom_bytes, const char* perf_key) {
   unpin();
   if (!data_ || bytes == 0 || offset_bytes >= size_) return true;
   const std::size_t clamped_bytes = std::min(bytes, size_ - offset_bytes);
-  const std::size_t page = host_page_size();
+  const std::size_t page = os::page_size_bytes();
   const std::size_t start = (offset_bytes / page) * page;
   const std::size_t end = std::min(size_, ((offset_bytes + clamped_bytes + page - 1) / page) * page);
   const std::size_t span = end - start;
   if (span == 0) return true;
-  if (!within_pin_limit(span)) return false;
+  const std::size_t avail = os::host_mem_available_bytes();
+  if (avail > 0 && (span > avail || headroom_bytes > avail - span)) {
+    if (perf_key) perf::state().note(perf_key, "low_host_ram");
+    return false;
+  }
+  if (!within_pin_limit(span)) {
+    if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
+    return false;
+  }
   const cudaError_t error = cudaHostRegister(data_ + start, span, cudaHostRegisterPortable);
   if (error == cudaSuccess) {
     pinned_base_ = data_ + start;
@@ -93,6 +63,7 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes) {
     return true;
   }
   (void)cudaGetLastError();
+  if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
   return false;
 }
 

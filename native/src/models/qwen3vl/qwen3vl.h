@@ -68,7 +68,7 @@ struct Host {
   WeightPrecision precision = WeightPrecision::int8;
   int vision_piece_count = vision_pieces;
 
-  bool is_pinned() const { return region != nullptr; }
+  bool is_pinned() const { return region && region->is_pinned(); }
   std::byte* data() const { return region ? region->data() : pageable ? pageable->data() : nullptr; }
   std::size_t size() const { return region ? region->size() : pageable ? pageable->size() : 0; }
 };

@@ -11,6 +11,7 @@
 #include "check.h"
 #include "core/check.h"
 #include "core/heap.h"
+#include "core/os.h"
 #include "core/perf.h"
 
 namespace {
@@ -182,52 +183,102 @@ void test_partial_residency(std::mt19937& random) {
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
-void set_env_var(const char* name, const char* value) {
-#ifdef _WIN32
-  _putenv_s(name, value ? value : "");
-#else
-  if (value) ::setenv(name, value, 1);
-  else ::unsetenv(name);
-#endif
+struct EnvGuard {
+  const char* name;
+  std::string prev;
+  explicit EnvGuard(const char* key) : name(key), prev(h3::os::env_var(key)) {}
+  ~EnvGuard() noexcept {
+    if (prev.empty()) h3::os::unset_env(name);
+    else h3::os::set_env(name, prev.c_str());
+  }
+  EnvGuard(const EnvGuard&) = delete;
+  EnvGuard& operator=(const EnvGuard&) = delete;
+};
+
+bool has_perf_note(const char* key, const char* reason = nullptr) {
+  std::lock_guard<std::mutex> lk(h3::perf::state().notes_mu);
+  const auto it = h3::perf::state().notes.find(key);
+  if (it == h3::perf::state().notes.end()) return false;
+  return !reason || (it->second.second && std::string_view(it->second.second) == reason);
 }
 
 void test_pageable_host_fallback(std::mt19937& random) {
-  const std::string prev = h3::os::env_var("H3_HOST_PIN_LIMIT_MB");
-  set_env_var("H3_HOST_PIN_LIMIT_MB", "0");
-  try {
-    h3::Pinned buf(4 * MiB, true);
-    require(!buf.is_pinned(), "H3_HOST_PIN_LIMIT_MB=0 must fall back to pageable host memory");
+  EnvGuard pin_limit_guard("H3_HOST_PIN_LIMIT_MB");
+  EnvGuard ram_guard("H3_HOST_RAM_MB");
+  h3::os::unset_env("H3_HOST_RAM_MB");
+  h3::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
 
-    cudaStream_t stream = nullptr;
-    CUDA_CHECK(cudaStreamCreate(&stream));
+  h3::perf::state().reset();
+  h3::Pinned buf(4 * MiB);
+  require(buf.data() != nullptr && !buf.is_pinned(), "H3_HOST_PIN_LIMIT_MB=0 must fall back to pageable host memory");
+  require(has_perf_note("host_pin_pageable", "cudaHostRegister_fallback"),
+          "H3_HOST_PIN_LIMIT_MB=0 must record cudaHostRegister_fallback note");
+
+  cudaStream_t stream = nullptr;
+  CUDA_CHECK(cudaStreamCreate(&stream));
+  h3::Heap heap;
+  constexpr std::size_t words = 2 * MiB / 4;
+  Buffer resident{static_cast<std::uint32_t*>(heap.alloc(words * 4)), words, std::uint32_t(random())};
+  fill(stream, resident);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  heap.align_granularity();
+  const std::size_t tail_off = heap.used();
+  (void)heap.alloc_unmapped(words * 4);
+  auto* tail_words = reinterpret_cast<std::uint32_t*>(heap.host_mut_at(tail_off));
+  const std::uint32_t tail_seed = std::uint32_t(random());
+  for (std::size_t i = 0; i < words; ++i) tail_words[i] = std::uint32_t(i) * 2654435761u + tail_seed;
+
+  heap.park(stream);
+  require(heap.is_parked(), "pageable heap park failed");
+  dirty_free_pages();
+  heap.restore(stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  require(!heap.is_parked(), "pageable heap restore failed");
+  require_pattern(resident, "after pageable park/restore resident");
+  require_pattern(Buffer{reinterpret_cast<std::uint32_t*>(heap.base_address() + tail_off), words, tail_seed},
+                  "after pageable park/restore unmapped tail");
+  CUDA_CHECK(cudaStreamDestroy(stream));
+}
+
+void test_host_pin_budgets() {
+  EnvGuard pin_limit_guard("H3_HOST_PIN_LIMIT_MB");
+  EnvGuard ram_guard("H3_HOST_RAM_MB");
+  h3::os::unset_env("H3_HOST_PIN_LIMIT_MB");
+
+  {
+    h3::perf::state().reset();
+    h3::os::set_env("H3_HOST_RAM_MB", "10");
     h3::Heap heap;
-    constexpr std::size_t words = 2 * MiB / 4;
-    Buffer resident{static_cast<std::uint32_t*>(heap.alloc(words * 4)), words, std::uint32_t(random())};
-    fill(stream, resident);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-
-    heap.align_granularity();
-    const std::size_t tail_off = heap.used();
-    (void)heap.alloc_unmapped(words * 4);
-    auto* tail_words = reinterpret_cast<std::uint32_t*>(heap.host_mut_at(tail_off));
-    const std::uint32_t tail_seed = std::uint32_t(random());
-    for (std::size_t i = 0; i < words; ++i) tail_words[i] = std::uint32_t(i) * 2654435761u + tail_seed;
-
-    heap.park(stream);
-    require(heap.is_parked(), "pageable heap park failed");
-    dirty_free_pages();
-    heap.restore(stream);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    require(!heap.is_parked(), "pageable heap restore failed");
-    require_pattern(resident, "after pageable park/restore resident");
-    require_pattern(Buffer{reinterpret_cast<std::uint32_t*>(heap.base_address() + tail_off), words, tail_seed},
-                    "after pageable park/restore unmapped tail");
-    CUDA_CHECK(cudaStreamDestroy(stream));
-  } catch (...) {
-    set_env_var("H3_HOST_PIN_LIMIT_MB", prev.empty() ? nullptr : prev.c_str());
-    throw;
+    heap.reserve_host(12 * MiB, 8 * MiB);
+    require(heap.has_host() && heap.host_is_pinned() && heap.host_pinned_offset() == 8 * MiB &&
+                heap.host_pinned_bytes() == 4 * MiB,
+            "reserve_host tail pin must succeed when only tail fits host RAM budget");
+    require(!has_perf_note("heap_host_pageable"), "tail pin within host RAM budget must emit zero pageable notes");
   }
-  set_env_var("H3_HOST_PIN_LIMIT_MB", prev.empty() ? nullptr : prev.c_str());
+
+  {
+    h3::perf::state().reset();
+    h3::os::set_env("H3_HOST_RAM_MB", "4");
+    h3::Pinned buf(6 * MiB, 0);
+    require(buf.data() != nullptr && !buf.is_pinned(), "Pinned over host RAM budget must fall back to pageable");
+    require(has_perf_note("host_pin_pageable", "low_host_ram"), "Pinned over host RAM budget must note low_host_ram");
+
+    h3::perf::state().reset();
+    h3::Pinned buf_hr(4 * MiB, 2 * MiB);
+    require(buf_hr.data() != nullptr && !buf_hr.is_pinned(), "Pinned headroom over host RAM budget must fall back");
+    require(has_perf_note("host_pin_pageable", "low_host_ram"), "Pinned headroom over host RAM must note low_host_ram");
+  }
+
+  {
+    h3::perf::state().reset();
+    h3::os::unset_env("H3_HOST_RAM_MB");
+    h3::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
+    h3::Pinned buf(4 * MiB);
+    require(buf.data() != nullptr && !buf.is_pinned(), "Pinned over pin limit must fall back to pageable");
+    require(has_perf_note("host_pin_pageable", "cudaHostRegister_fallback"),
+            "Pinned over pin limit must note cudaHostRegister_fallback");
+  }
 }
 
 
@@ -352,6 +403,7 @@ int main() {
     test_park_restore_reset(random);
     test_partial_residency(random);
     test_tail_pinning_pr25(random);
+    test_host_pin_budgets();
     test_pageable_host_fallback(random);
   });
 }

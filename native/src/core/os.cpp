@@ -48,16 +48,8 @@ std::size_t host_mem_override_bytes() noexcept {
 }
 
 #ifndef _WIN32
-std::size_t os_page_size() noexcept {
-  static const std::size_t page = [] {
-    const long sz = ::sysconf(_SC_PAGESIZE);
-    return sz > 0 ? static_cast<std::size_t>(sz) : std::size_t(4096);
-  }();
-  return page;
-}
-
 std::size_t round_up_page(std::size_t bytes) noexcept {
-  const std::size_t pg = os_page_size();
+  const std::size_t pg = page_size_bytes();
   return (bytes + pg - 1) / pg * pg;
 }
 
@@ -261,7 +253,7 @@ void MappedFile::advise_dontneed(std::size_t offset, std::size_t bytes) const no
   (void)bytes;
 #else
   if (!data_ || size_ == 0 || offset >= size_) return;
-  const std::size_t pg = os_page_size();
+  const std::size_t pg = page_size_bytes();
   const std::size_t begin = (offset + pg - 1) / pg * pg;
   const std::size_t end = (bytes == 0 || bytes > size_ - offset) ? size_ : offset + bytes;
   if (begin < end) ::madvise(const_cast<std::byte*>(data_) + begin, end - begin, MADV_DONTNEED);
@@ -499,6 +491,20 @@ void free_hugepage(void* ptr, std::size_t bytes) noexcept {
   if (bytes == 0) return;
   ::munmap(ptr, round_up_page(bytes));
 #endif
+}
+
+std::size_t page_size_bytes() noexcept {
+  static const std::size_t page = [] {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize > 0 ? static_cast<std::size_t>(info.dwPageSize) : std::size_t(4096);
+#else
+    const long sz = ::sysconf(_SC_PAGESIZE);
+    return sz > 0 ? static_cast<std::size_t>(sz) : std::size_t(4096);
+#endif
+  }();
+  return page;
 }
 
 std::size_t host_mem_total_bytes() noexcept {

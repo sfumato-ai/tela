@@ -155,7 +155,7 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, fl
     throw std::runtime_error(file.string() + ": contains no MiniMax-H3 transformer_blocks LoRA weights");
 
   constexpr std::size_t k_pin_headroom_bytes = std::size_t(512) << 20;
-  rb->pinned_ = pin_checked(total_host, (file.string() + ": ref-row LoRA").c_str(), k_pin_headroom_bytes);
+  rb->pinned_ = try_pin(total_host, k_pin_headroom_bytes);
   const int n_threads = std::min<int>(8, std::max<int>(1, int(std::thread::hardware_concurrency())));
   std::vector<std::thread> workers;
   std::mutex err_mu;

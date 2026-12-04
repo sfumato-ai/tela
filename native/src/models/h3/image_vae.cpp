@@ -352,7 +352,7 @@ struct ImageDecoder::Impl {
     (void)carve_layer(ml);
     layer_bytes = ml.bytes(256);
 
-    pinned = pin_checked(static_bytes + std::size_t(layers) * layer_bytes, "ImageDecoder");
+    pinned = try_pin(static_bytes + std::size_t(layers) * layer_bytes);
 
     Bump sb = Bump::over(pinned->data(), static_bytes);
     ImageStatic sw = carve_static(sb, layers);

@@ -449,6 +449,7 @@ AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&&
   if (should_pin_host(out.total)) {
     try {
       out.host.region = try_pin(out.total);
+      if (out.host.region && !out.host.region->is_pinned() && !allow_pageable) out.host.region.reset();
     } catch (const std::exception& ex) {
       perf::state().note("text_weights_unpinned", allow_pageable ? "pinned_alloc_failed_pageable" : "pinned_alloc_failed_mmap");
       log("[tela:perf]", std::format("event=text_weights_pin_fallback reason=pinned_alloc_failed impact={} err={}",
