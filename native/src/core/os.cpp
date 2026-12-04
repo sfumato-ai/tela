@@ -49,14 +49,23 @@ namespace fs = std::filesystem;
 
 constexpr std::size_t k_stream_min_bytes = std::size_t(256) << 10;
 constexpr std::size_t k_direct_align_min_bytes = 4096;
+constexpr std::size_t k_huge_page_bytes = std::size_t(2) << 20;
 
-std::size_t host_mem_override_bytes() noexcept {
-  const std::string env = env_var("H3_HOST_RAM_MB");
-  if (env.empty()) return 0;
+std::optional<std::size_t> parse_env_mb_bytes(const char* name) noexcept {
+  const std::string env = env_var(name);
+  if (env.empty()) return std::nullopt;
   char* end = nullptr;
   const long long mb = std::strtoll(env.c_str(), &end, 10);
-  if (end == env.c_str() || mb <= 0) return 0;
+  if (end == env.c_str() || *end != 0) return std::nullopt;
+  if (mb <= 0) return std::size_t(0);
+  constexpr std::size_t k_max_mb = std::numeric_limits<std::size_t>::max() >> 20;
+  if (static_cast<std::size_t>(mb) >= k_max_mb) return std::numeric_limits<std::size_t>::max();
   return static_cast<std::size_t>(mb) << 20;
+}
+
+std::size_t host_mem_override_bytes() noexcept {
+  const auto parsed = parse_env_mb_bytes("H3_HOST_RAM_MB");
+  return parsed && *parsed > 0 ? *parsed : 0;
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -180,6 +189,43 @@ LinuxMemInfo read_proc_meminfo() noexcept {
   }
   return info;
 }
+
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+std::size_t free_huge_buddy_bytes() noexcept {
+  const std::size_t pg = page_size_bytes();
+  if (pg == 0 || pg > k_huge_page_bytes) return 0;
+  std::size_t huge_order = 0;
+  while ((pg << huge_order) < k_huge_page_bytes) ++huge_order;
+  std::size_t total = 0;
+  try {
+    std::ifstream in("/proc/buddyinfo");
+    for (std::string line; std::getline(in, line);) {
+      const std::size_t z = line.find("zone");
+      if (z == std::string::npos) continue;
+      const char* p = line.c_str() + z + 4;
+      while (*p == ' ' || *p == '\t') ++p;
+      if (std::strncmp(p, "DMA", 3) == 0 && (p[3] == ' ' || p[3] == '\t')) continue;
+      while (*p && *p != ' ' && *p != '\t') ++p;
+      for (std::size_t order = 0; *p; ++order) {
+        char* end = nullptr;
+        const unsigned long long cnt = std::strtoull(p, &end, 10);
+        if (end == p) break;
+        if (order >= huge_order && cnt > 0) {
+          if (order >= sizeof(std::size_t) * 8 || pg > (std::numeric_limits<std::size_t>::max() >> order))
+            return std::numeric_limits<std::size_t>::max();
+          const std::size_t blk = pg << order;
+          if (static_cast<std::size_t>(cnt) > (std::numeric_limits<std::size_t>::max() - total) / blk)
+            return std::numeric_limits<std::size_t>::max();
+          total += static_cast<std::size_t>(cnt) * blk;
+        }
+        p = end;
+      }
+    }
+  } catch (...) {
+  }
+  return total;
+}
+#endif
 
 bool make_cloexec_pipe(int fds[2]) noexcept {
   if (::pipe(fds) != 0) return false;
@@ -372,6 +418,10 @@ struct MappedFile::DirectState {
   bool warm_cached = false;
 #else
   int direct_fd = -1;
+#  ifdef __linux__
+  std::once_flag cached_open_once;
+  int cached_fd = -1;
+#  endif
 #endif
   ~DirectState() noexcept {
 #ifdef _WIN32
@@ -379,6 +429,9 @@ struct MappedFile::DirectState {
     if (cached_handle && cached_handle != INVALID_HANDLE_VALUE) CloseHandle(static_cast<HANDLE>(cached_handle));
 #else
     if (direct_fd >= 0) ::close(direct_fd);
+#  ifdef __linux__
+    if (cached_fd >= 0) ::close(cached_fd);
+#  endif
 #endif
   }
 };
@@ -392,6 +445,12 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
                             FILE_ATTRIBUTE_NORMAL, nullptr);
   if (file == INVALID_HANDLE_VALUE)
     throw std::runtime_error(path.string() + ": cannot open (win32 error " + std::to_string(GetLastError()) + ")");
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(file, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+      GetFileType(file) != FILE_TYPE_DISK) {
+    CloseHandle(file);
+    throw std::runtime_error(path.string() + ": not a regular file");
+  }
   LARGE_INTEGER li{};
   if (!GetFileSizeEx(file, &li) || li.QuadPart < 0) {
     const DWORD err = GetLastError();
@@ -686,7 +745,7 @@ void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst
 }
 
 bool MappedFile::prefers_cached_read() const noexcept {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
   return direct_ && size_ > 0 && !path_.empty();
 #else
   return false;
@@ -708,6 +767,35 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
     HANDLE h = static_cast<HANDLE>(direct_->cached_handle);
     if (h && h != INVALID_HANDLE_VALUE) {
       (void)read_overlapped(h, path_, "SEQUENTIAL_SCAN", offset_bytes, dst, bytes, bytes, 0, nullptr);
+      return;
+    }
+  }
+#elif defined(__linux__)
+  if (direct_ && !path_.empty()) {
+    std::call_once(direct_->cached_open_once, [&] {
+      const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+      if (fd >= 0) {
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+        direct_->cached_fd = fd;
+      }
+    });
+    const int fd = direct_->cached_fd;
+    if (fd >= 0) {
+      auto* out = static_cast<std::byte*>(dst);
+      std::size_t rem = bytes;
+      std::size_t off = offset_bytes;
+      while (rem > 0) {
+        const std::size_t want = std::min<std::size_t>(rem, std::size_t(1) << 30);
+        const ssize_t got = ::pread(fd, out, want, static_cast<off_t>(off));
+        if (got < 0) {
+          if (errno == EINTR) continue;
+          throw std::runtime_error(path_.string() + ": pread cached failed: " + std::strerror(errno));
+        }
+        if (got == 0) throw std::runtime_error(path_.string() + ": unexpected EOF in read_cached");
+        out += got;
+        off += static_cast<std::size_t>(got);
+        rem -= static_cast<std::size_t>(got);
+      }
       return;
     }
   }
@@ -927,6 +1015,37 @@ void* alloc_host(std::size_t bytes) {
 #endif
 }
 
+void* alloc_host_huge(std::size_t bytes) {
+  if (bytes == 0) throw std::invalid_argument("alloc_host_huge: size must be nonzero");
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+  const std::size_t mapped = round_up_page_checked(bytes);
+  if (mapped < k_huge_page_bytes || mapped > std::numeric_limits<std::size_t>::max() - k_huge_page_bytes)
+    return alloc_host(mapped);
+  const std::size_t span = mapped + k_huge_page_bytes;
+  void* raw = ::mmap(nullptr, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (raw == MAP_FAILED) return alloc_host(mapped);
+  const auto base = reinterpret_cast<std::uintptr_t>(raw);
+  const auto start = (base + k_huge_page_bytes - 1) & ~(std::uintptr_t(k_huge_page_bytes) - 1);
+  if (start > base) ::munmap(raw, start - base);
+  if (base + span > start + mapped)
+    ::munmap(reinterpret_cast<void*>(start + mapped), (base + span) - (start + mapped));
+  void* ptr = reinterpret_cast<void*>(start);
+  // Gate MADV_HUGEPAGE on free >=2 MiB buddy blocks so defrag=[madvise] never triggers synchronous compact_stall.
+  constexpr std::size_t k_buddy_headroom_bytes = std::size_t(512) << 20;
+  const bool use_huge =
+      mapped <= std::numeric_limits<std::size_t>::max() - k_buddy_headroom_bytes &&
+      free_huge_buddy_bytes() >= mapped + k_buddy_headroom_bytes;
+#ifdef MADV_NOHUGEPAGE
+  ::madvise(ptr, mapped, use_huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+#else
+  if (use_huge) ::madvise(ptr, mapped, MADV_HUGEPAGE);
+#endif
+  return ptr;
+#else
+  return alloc_host(bytes);
+#endif
+}
+
 void free_host(void* ptr, std::size_t bytes) noexcept {
   if (!ptr) return;
 #ifdef _WIN32
@@ -1055,11 +1174,7 @@ std::size_t host_mem_available_bytes() noexcept { return host_mem_info().availab
 std::size_t host_commit_available_bytes() noexcept { return host_mem_info().commit_available_bytes; }
 
 std::size_t host_pin_limit_bytes() noexcept {
-  if (const std::string env = env_var("H3_HOST_PIN_LIMIT_MB"); !env.empty()) {
-    char* end = nullptr;
-    const long long mb = std::strtoll(env.c_str(), &end, 10);
-    if (end != env.c_str()) return mb > 0 ? (static_cast<std::size_t>(mb) << 20) : 0;
-  }
+  if (const auto parsed = parse_env_mb_bytes("H3_HOST_PIN_LIMIT_MB")) return *parsed;
   const std::size_t total = host_mem_total_bytes();
   if (total == 0) return std::numeric_limits<std::size_t>::max();
   constexpr std::size_t k_os_reserve_bytes = std::size_t(4) << 30;

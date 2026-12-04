@@ -76,6 +76,14 @@ void run_parity_case(const fs::path& path, const std::vector<std::uint8_t>& ref,
     for (std::size_t i = 0; i < mf.size(); i += 4096)
       acc = static_cast<std::uint8_t>(acc ^ static_cast<std::uint8_t>(mf.data()[i]));
     (void)acc;
+#if defined(__linux__)
+    require(mf.is_cached(0, mf.size()) && mf.prefers_cached_read(), "warm Linux path must exercise read_cached()");
+#endif
+  } else {
+#if defined(__linux__)
+    if (mf.direct_align_bytes() > 0)
+      require(!mf.is_cached(0, mf.size()), "cold Linux path must stay uncached for O_DIRECT");
+#endif
   }
 
   const std::size_t fsz = ref.size();
