@@ -91,7 +91,7 @@ tela doctor
 
 ## CLI Recipes
 
-Omit `-o` to auto-save into `$TELA_OUTPUT_DIR` (`~/tela-output/`) using the ComfyUI-style template `%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%` (never overwrites existing files — explicit `-o name.png` auto-bumps to `name_00001.png` if it already exists unless `TELA_OVERWRITE=1`). Customize naming with one flag: `--name "<template>"` (or `TELA_OUTPUT_NAME`), supporting `%date:yyyy-MM-dd%`, `%time:HHmmss%`, `%counter%`, `%prompt%`, `%guide%`, `%ref%`, `%seed%`, `%model%`, `%quant%`, `%w%`, `%h%`, `%frames%`, and `/` subfolders. Pass `--seed -1` for a clean 32-bit random seed, and `--preview on` for the live terminal HUD.
+Omit `-o` to auto-save into `$TELA_OUTPUT_DIR` (`~/tela-output/`) using the ComfyUI-style template `%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%` (never overwrites existing files — explicit `-o name.png` auto-bumps to `name_00001.png` if it already exists unless `TELA_OVERWRITE=1`). Customize naming with one flag: `--name "<template>"` (or `TELA_OUTPUT_NAME`), supporting `%date:yyyy-MM-dd%`, `%time:HHmmss%`, `%counter%`, `%prompt%`, `%guide%`, `%ref%`, `%seed%`, `%model%`, `%quant%`, `%w%`, `%h%`, `%frames%`, and `/` subfolders. `.mp4` output encodes with `libx264` at `--crf 16` (`yuv420p`) by default; tune quality with `--crf 0..51` (`0` = lossless, or `TELA_CRF`) and `--pix-fmt yuv444p` for full chroma. Pass `--seed -1` for a clean 32-bit random seed, and `--preview on` for the live terminal HUD.
 
 ```bash
 # 1. Ref2VA Character Swap (W4A8 HQ, 11.9 GB DiT, forced guide audio)
@@ -265,13 +265,15 @@ curl -s http://127.0.0.1:8765/health
 curl -s -X POST http://127.0.0.1:8765/render -H "Content-Type: application/json" -d '{
   "refs": ["/abs/sheet.png:0.92mp", "/abs/guide.mp4"],
   "prompt": "Replace the person in <Video 1> with the woman from <Picture 1>, preserving motion and lighting.",
-  "size": "0.92mp", "seed": -1, "audio": "forced", "out": "/abs/out.mp4"
+  "size": "0.92mp", "seed": -1, "audio": "forced", "crf": 16, "pix_fmt": "yuv420p", "out": "/abs/out.mp4"
 }'
 # -> {"ok":true,"out":"/abs/out.mp4","wall_ms":38940.0,"dit_ms":33560.0,"encode_ms":1820.0,"pack_ms":12.4,"restore_ms":0.0,"sample_ms":33560.0,"decode_ms":2730.0,"io_ms":818.0,"cache_hit":false,"frames":73,"width":736,"height":1312,"audio_samples":144000,"audio_rate":48000}
 
 curl -s -X POST http://127.0.0.1:8765/free
 # -> {"ok":true,"vram_free_mb":24100,"vram_total_mb":24564}
 ```
+
+`tela serve` accepts `--crf <0..51>` and `--pix-fmt <yuv420p|yuv444p>` as server-wide `.mp4` defaults (falling back to `$TELA_CRF` / `16` and `yuv420p`), overridable per request via top-level JSON `"crf"` and `"pix_fmt"`.
 
 ---
 
