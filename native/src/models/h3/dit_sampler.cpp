@@ -3,15 +3,14 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
-#include "core/cuda_raii.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/attn/attn.h"
 #include "kernels/attn/chunked.h"
-#include "models/h3/kernels/dit_embed.h"
-#include "models/h3/dit_graph.h"
 #include "models/common/sampler.h"
+#include "models/h3/dit_graph.h"
+#include "models/h3/kernels/dit_embed.h"
 #include "plan/cache.h"
 
 #include <algorithm>

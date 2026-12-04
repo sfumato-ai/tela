@@ -132,7 +132,7 @@ Every single optimization, CUDA kernel technique, memory/PCIe streaming trick, q
     [`native/src/kernels/linear/int8.cu:348-474`](../native/src/kernels/linear/int8.cu#L348-L474) · [`native/src/kernels/linear/int8.cu:492-626`](../native/src/kernels/linear/int8.cu#L492-L626) · [`native/src/models/h3/dit.cpp`](../native/src/models/h3/dit.cpp)
 
 36. **Persistent Resident-Block Single-Read AdaLN/RMSNorm + FP64 Curve Projection + Fused Final Head:** Keeps up to 6144-wide rows in 24 `uint4`s/lane for single-read RMSNorm+modulate, launches persistent `sms * max_active_blocks` grids with zero tail wave, hides FP64 AdaLN curve projection behind memory traffic, and fuses final RMSNorm+AdaLN+head GEMM.
-    [`native/src/kernels/norm/norm.cu:48-132`](../native/src/kernels/norm/norm.cu#L48-L132) · [`native/src/kernels/embed/embed.cu:121-165`](../native/src/kernels/embed/embed.cu#L121-L165)
+    [`native/src/kernels/norm/norm.cu:48-132`](../native/src/kernels/norm/norm.cu#L48-L132) · [`native/src/models/h3/kernels/dit_embed.cu:121-165`](../native/src/models/h3/kernels/dit_embed.cu#L121-L165)
 
 37. **Zero-Extra-Kernel Token-Refiner Reuse of Modulated Norm & Gate Kernels (Stride-0 Zeros/Ones):** Passes pre-allocated zero shift/scale and ones gate vectors at stride 0 so the unmodulated `token_refiner` reuses DiT's fused norm and gate kernels without any specialized kernels of its own.
     [`native/src/models/h3/dit.cpp`](../native/src/models/h3/dit.cpp)
