@@ -32,6 +32,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <type_traits>
 #include <vector>
 
 namespace h3::vae {
@@ -63,7 +64,10 @@ float tile_weight_1d(int i, int n, int u, int len, int ov_prev, int ov_next) {
 template <class T>
 void queue_or_convert(const Safetensors& st, std::string_view name, std::initializer_list<std::int64_t> shape,
                       T* dst, std::size_t count, std::vector<HostCopy>& batch) {
-  constexpr Dtype target = std::is_same_v<T, float> ? Dtype::f32 : Dtype::bf16;
+  static_assert(std::is_same_v<T, float> || std::is_same_v<T, __half> || std::is_same_v<T, __nv_bfloat16>,
+                "queue_or_convert: unsupported float type");
+  constexpr Dtype target =
+      std::is_same_v<T, float> ? Dtype::f32 : (std::is_same_v<T, __half> ? Dtype::f16 : Dtype::bf16);
   const TensorView& v = expect_float(st, name, shape);
   if (v.dtype == target) batch.push_back({dst, st.slice(v)});
   else read_into(st, name, dst, count);
@@ -1293,6 +1297,14 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
       limit_bytes >= measure_decode(p, impl_->static_bytes, impl_->slot_bytes, true, impl_->is_int4, false);
   impl_->ensure_gpu_ready(resident);
   gpu::StreamSyncGuard stream_guard{stream};
+  struct DrainGuard {
+    PinnedUploader* up;
+    gpu::Stream* copy;
+    ~DrainGuard() noexcept {
+      if (up) up->drain();
+      if (copy && *copy) gpu::drain_teardown(*copy);
+    }
+  } drain_guard{&impl_->uploader, nullptr};
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
   const PersistentDecode pers =
       carve_persistent(c, p, impl_->static_bytes, impl_->slot_bytes, resident, impl_->is_int4);
@@ -1345,6 +1357,14 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
   std::unique_ptr<Ring> ring;
   std::vector<std::uint8_t> out_u8;
   gpu::StreamSyncGuard stream_guard{stream};
+  struct DecodeDrainGuard {
+    PinnedUploader* up;
+    gpu::Stream* copy;
+    ~DecodeDrainGuard() noexcept {
+      if (up) up->drain();
+      if (copy && *copy) gpu::drain_teardown(*copy);
+    }
+  } drain_guard{&impl_->uploader, &copy_stream};
   impl_->upload_decode_inputs(p, pers, resident, copy_stream, start_ev, layer_ready, stream);
 
   if (!resident) {

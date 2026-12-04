@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace h3::vae {
@@ -345,7 +346,10 @@ ImageHeaderInfo inspect_image_header(const Safetensors& st, const std::filesyste
 template <class T>
 void queue_or_convert(const Safetensors& st, std::string_view name, std::initializer_list<std::int64_t> shape, T* dst,
                       std::vector<HostCopy>& batch) {
-  constexpr Dtype target = std::is_same_v<T, float> ? Dtype::f32 : Dtype::f16;
+  static_assert(std::is_same_v<T, float> || std::is_same_v<T, __half> || std::is_same_v<T, __nv_bfloat16>,
+                "queue_or_convert: unsupported float type");
+  constexpr Dtype target =
+      std::is_same_v<T, float> ? Dtype::f32 : (std::is_same_v<T, __half> ? Dtype::f16 : Dtype::bf16);
   const TensorView& v = expect_float(st, name, shape);
   if (v.dtype == target) {
     batch.push_back({dst, st.slice(v)});
