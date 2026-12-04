@@ -37,6 +37,14 @@ struct Factors {
   float scale = 0;
 };
 
+struct HostFactors {
+  std::vector<__nv_bfloat16> a;
+  std::vector<__nv_bfloat16> b;
+  int rank = 0;
+  int out_rows = 0;
+  float scale = 0;
+};
+
 struct Linear {
   std::string key;
   int rows = 0, cols = 0;
@@ -51,6 +59,7 @@ Stack open(std::span<const File> files, std::span<const Linear> linears);
 
 std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key);
 std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key, void* memory, cudaStream_t stream);
+std::vector<HostFactors> read_host(const Stack& stack, Apply apply, std::string_view key);
 
 void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream);
 std::uint32_t seed_of(std::string_view key);

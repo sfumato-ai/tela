@@ -5,7 +5,10 @@
 #include "engine/options.h"
 #include "engine/stages.h"
 #include "lora/lora.h"
+#include "engine/engine_internal.h"
 #include "models/h3/dit.h"
+#include "models/h3/dit_weights_internal.h"
+#include <unordered_set>
 
 #include <cuda_fp16.h>
 
@@ -169,6 +172,165 @@ int main() {
                      "real pi-H3 block 45 mlp.fc2 rank-64 factor bytes");
       check::require(lora::factor_bytes(real_stack, lora::Apply::fold, "diffusion_model.blocks.46.attn.out_proj") == 0,
                      "real pi-H3 block 46 full-rank override has 0 LoRA bytes");
+      break;
+    }
+
+    // Synthetic Diffusers pi-H3 1.5 Video VAE adapter: all 57 non-LoRA overlay tensors + LoRAs + full-weight fc1 swap.
+    {
+      const std::filesystem::path diff_vae = check::scratch("pih3_1_5_vae_synth.safetensors");
+      const std::filesystem::path plain_lora = check::scratch("plain_lora_only.safetensors");
+      const std::filesystem::path dwd_only = check::scratch("dwd_head_only.safetensors");
+      const std::filesystem::path comfy_dwd = check::scratch("comfy_dwd_synth.safetensors");
+      Tensors diff_t{
+          {"transformer_blocks.0.attn.to_out.0.lora_A.weight", view_of(Dtype::f16, {rank, out_cols}, lora_a)},
+          {"transformer_blocks.0.attn.to_out.0.lora_B.weight", view_of(Dtype::f16, {out_rows, rank}, lora_b)},
+          {"norm_out.norm.weight", view_of(Dtype::f16, {16}, adaln_w)},
+          {"norm_out.linear.weight", view_of(Dtype::f16, {16}, adaln_w)},
+          {"norm_out.linear.bias", view_of(Dtype::f16, {16}, adaln_w)},
+          {"proj_out.weight", view_of(Dtype::f16, {16}, adaln_w)},
+          {"proj_out.bias", view_of(Dtype::f16, {16}, adaln_w)},
+          {"audio_proj_out.weight", view_of(Dtype::f16, {16}, adaln_w)},
+          {"audio_proj_out.bias", view_of(Dtype::f16, {16}, adaln_w)},
+          {"transformer_blocks.48.ff.net.0.proj.weight", view_of(Dtype::f16, {16}, adaln_w)},
+      };
+      for (int i = 0; i < model::block_count; ++i)
+        diff_t.push_back({"transformer_blocks." + std::to_string(i) + ".adaln_proj.linear.weight",
+                          view_of(Dtype::f16, {16}, adaln_w)});
+      write_safetensors(diff_vae, diff_t);
+
+      write_safetensors(plain_lora, Tensors{
+                                        {"diffusion_model.blocks.0.attn.out_proj.lora_A.weight",
+                                         view_of(Dtype::f16, {rank, out_cols}, lora_a)},
+                                        {"diffusion_model.blocks.0.attn.out_proj.lora_B.weight",
+                                         view_of(Dtype::f16, {out_rows, rank}, lora_b)},
+                                    });
+      write_safetensors(dwd_only, Tensors{{"dwd_norm_out.linear.weight", view_of(Dtype::f32, {16}, dummy_f32)}});
+      write_safetensors(comfy_dwd, Tensors{
+                                       {"blocks.0.attn.out_proj.lora_A.weight", view_of(Dtype::f16, {rank, out_cols}, lora_a)},
+                                       {"blocks.0.attn.out_proj.lora_B.weight", view_of(Dtype::f16, {out_rows, rank}, lora_b)},
+                                       {"blocks.0.adaln_proj.linear.weight", view_of(Dtype::f16, {16}, adaln_w)},
+                                       {"final_layer.video_out.weight", view_of(Dtype::f16, {16}, adaln_w)},
+                                       {"dwd_norm_out.linear.weight", view_of(Dtype::f32, {16}, dummy_f32)},
+                                   });
+
+      const lora::Stack diff_stack = lora::open(std::vector<lora::File>{{diff_vae, 1.f, lora::Apply::fold}}, linears);
+      check::require(lora::factor_bytes(diff_stack, lora::Apply::fold, "diffusion_model.blocks.0.attn.out_proj") ==
+                         expected_bytes,
+                     "Diffusers pi-H3 Video VAE adapter opens cleanly and maps block 0 out_proj LoRA");
+
+      const Safetensors diff_st(diff_vae);
+      const std::string_view root = model::detail::detect_overlay_root(diff_st);
+      check::require(root.empty(), "bare Diffusers adapter has empty overlay_root");
+      const std::pair<std::string_view, std::string_view> head_expected[] = {
+          {"final_layer.norm.weight", "norm_out.norm.weight"},
+          {"final_layer.adaln_proj.linear.weight", "norm_out.linear.weight"},
+          {"final_layer.adaln_proj.linear.bias", "norm_out.linear.bias"},
+          {"final_layer.video_out.weight", "proj_out.weight"},
+          {"final_layer.video_out.bias", "proj_out.bias"},
+          {"final_layer.audio_out.weight", "audio_proj_out.weight"},
+          {"final_layer.audio_out.bias", "audio_proj_out.bias"},
+      };
+      for (const auto& [canonical, want] : head_expected) {
+        const auto m = model::detail::resolve_overlay_name(diff_st, root, canonical);
+        check::require(m.has_value() && m->name == want && !m->swap_row_halves,
+                       "Diffusers head overlay maps " + std::string(canonical) + " -> " + std::string(want));
+      }
+      for (int i = 0; i < model::block_count; ++i) {
+        const auto m = model::detail::resolve_overlay_name(
+            diff_st, root, "blocks." + std::to_string(i) + ".adaln_proj.linear.weight");
+        check::require(m.has_value() &&
+                           m->name == "transformer_blocks." + std::to_string(i) + ".adaln_proj.linear.weight" &&
+                           !m->swap_row_halves,
+                       "Diffusers block adaln_proj resolves for block " + std::to_string(i));
+      }
+      const auto fc1_ov = model::detail::resolve_overlay_name(diff_st, root, "blocks.48.mlp.fc1.weight");
+      check::require(fc1_ov.has_value() && fc1_ov->name == "transformer_blocks.48.ff.net.0.proj.weight" &&
+                         fc1_ov->swap_row_halves,
+                     "Diffusers full-weight ff.net.0.proj overlay flags swap_row_halves");
+
+      check::require(engine::detail::has_dit_overlay_tensors(diff_vae), "Diffusers pi-H3 adapter detected as DiT overlay");
+      check::require(engine::detail::has_dit_overlay_tensors(comfy_dwd), "ComfyUI DWD adapter detected as DiT overlay");
+      check::require(!engine::detail::has_dit_overlay_tensors(plain_lora), "normal LoRA must NOT trigger DiT overlay");
+      check::require(!engine::detail::has_dit_overlay_tensors(dwd_only), "dwd-only head must NOT trigger DiT overlay");
+
+      engine::Options vae_opts;
+      vae_opts.loras = {{plain_lora, 0.8f, lora::Apply::branch}, {diff_vae, 1.f, lora::Apply::fold}};
+      check::require(engine::detail::resolve_adapter_overlay(vae_opts) == diff_vae,
+                     "--lora pi-H3 adapter resolves adapter_overlay in Video VAE mode");
+
+      engine::Options dwd_via_lora;
+      dwd_via_lora.loras = {{comfy_dwd, 1.f, lora::Apply::fold}};
+      check::require(engine::detail::resolve_adapter_overlay(dwd_via_lora) == comfy_dwd,
+                     "--lora DWD adapter resolves adapter_overlay without enabling dwd_head");
+
+      engine::Options same_both;
+      same_both.dwd_adapter = comfy_dwd;
+      same_both.loras = {{comfy_dwd, 1.f, lora::Apply::fold}};
+      check::require(engine::detail::resolve_adapter_overlay(same_both) == comfy_dwd,
+                     "same file in --dwd-adapter and --lora does not conflict");
+
+      engine::Options branch_err;
+      branch_err.loras = {{diff_vae, 1.f, lora::Apply::branch}};
+      check::require(!check::error_of([&] { (void)engine::detail::resolve_adapter_overlay(branch_err); }).empty(),
+                     ":branch LoRA with DiT overlay must throw");
+
+      engine::Options conflict_err;
+      conflict_err.loras = {{diff_vae, 1.f, lora::Apply::fold}, {comfy_dwd, 1.f, lora::Apply::fold}};
+      check::require(check::error_of([&] { (void)engine::detail::resolve_adapter_overlay(conflict_err); })
+                             .find("conflicting") != std::string::npos,
+                     "multiple distinct DiT overlay files must throw");
+
+      std::filesystem::remove(diff_vae);
+      std::filesystem::remove(plain_lora);
+      std::filesystem::remove(dwd_only);
+      std::filesystem::remove(comfy_dwd);
+    }
+
+    // If a real Diffusers pi-H3 1.5 Video VAE adapter is present, verify all 357 tensors (300 LoRA + 57 overlay).
+    for (const std::filesystem::path& real_vae_adapter : {
+             std::filesystem::path("/tmp/pi_h3_1_5_4step_adapter.safetensors"),
+             models_dir.empty() ? std::filesystem::path{} : (models_dir / "loras/pi_h3_1_5_4step_adapter.safetensors"),
+             models_dir.empty() ? std::filesystem::path{}
+                                : (models_dir / "loras/pi_h3_1_5_4step_adapter/diffusion_pytorch_model.safetensors"),
+         }) {
+      if (real_vae_adapter.empty() || !std::filesystem::exists(real_vae_adapter)) continue;
+      check::require(engine::detail::has_dit_overlay_tensors(real_vae_adapter),
+                     "real pi-H3 1.5 Video VAE adapter detected as DiT overlay");
+      const lora::Stack vae_stack = lora::open(std::vector<lora::File>{{real_vae_adapter, 1.f, lora::Apply::fold}}, linears);
+      for (int i = 0; i < model::block_count; ++i) {
+        const std::string pfx = "diffusion_model.blocks." + std::to_string(i);
+        check::require(lora::factor_bytes(vae_stack, lora::Apply::fold, pfx + ".attn.out_proj") ==
+                           (64 * 7168 + 5376 * 64) * 2,
+                       "real pi-H3 1.5 VAE block out_proj LoRA bytes");
+        check::require(lora::factor_bytes(vae_stack, lora::Apply::fold, pfx + ".mlp.fc1") ==
+                           (64 * 5376 + 28672 * 64) * 2,
+                       "real pi-H3 1.5 VAE block fc1 LoRA bytes");
+        check::require(lora::factor_bytes(vae_stack, lora::Apply::fold, pfx + ".mlp.fc2") ==
+                           (64 * 14336 + 5376 * 64) * 2,
+                       "real pi-H3 1.5 VAE block fc2 LoRA bytes");
+      }
+      const Safetensors st_real(real_vae_adapter);
+      const std::string_view root = model::detail::detect_overlay_root(st_real);
+      std::unordered_set<std::string> resolved_non_lora;
+      for (const char* rel : {"final_layer.norm.weight", "final_layer.adaln_proj.linear.weight",
+                              "final_layer.adaln_proj.linear.bias", "final_layer.video_out.weight",
+                              "final_layer.video_out.bias", "final_layer.audio_out.weight",
+                              "final_layer.audio_out.bias"}) {
+        const auto m = model::detail::resolve_overlay_name(st_real, root, rel);
+        check::require(m.has_value(), std::string("real pi-H3 1.5 VAE overlay resolves ") + rel);
+        resolved_non_lora.insert(m->name);
+      }
+      for (int i = 0; i < model::block_count; ++i) {
+        const auto m = model::detail::resolve_overlay_name(
+            st_real, root, "blocks." + std::to_string(i) + ".adaln_proj.linear.weight");
+        check::require(m.has_value(), "real pi-H3 1.5 VAE overlay resolves block adaln_proj");
+        resolved_non_lora.insert(m->name);
+      }
+      std::size_t actual_non_lora = 0;
+      for (const std::string& n : st_real.names())
+        if (n.find(".lora_") == std::string::npos) ++actual_non_lora;
+      check::require(resolved_non_lora.size() == 57 && resolved_non_lora.size() == actual_non_lora,
+                     "all 57 non-LoRA tensors in real pi-H3 1.5 Video VAE adapter must map with zero ignored");
       break;
     }
   });

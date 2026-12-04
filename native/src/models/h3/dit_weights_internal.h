@@ -60,10 +60,25 @@ struct ResolvedTensor {
   const Safetensors* file = nullptr;
   const std::filesystem::path* path = nullptr;
   std::string name;
+  bool swap_row_halves = false;
 };
+
+struct OverlayMatch {
+  std::string name;
+  bool swap_row_halves = false;
+};
+
+template <class T>
+void swap_row_halves(T* data, int rows, std::size_t row_elems) {
+  if ((rows & 1) != 0) throw std::runtime_error("swap_row_halves: row count must be even");
+  const std::size_t half = std::size_t(rows / 2) * row_elems;
+  std::rotate(data, data + half, data + 2 * half);
+}
 
 std::string_view detect_root(const Safetensors& file);
 std::string_view detect_overlay_root(const Safetensors& file);
+std::optional<OverlayMatch> resolve_overlay_name(const Safetensors& overlay, std::string_view overlay_root,
+                                                 std::string_view rel_name);
 std::string strip_diffusion_prefix(std::string_view key);
 Load make_load(const std::filesystem::path& checkpoint, const Safetensors& file, const lora::Stack& stack,
                Heap& heap, cudaStream_t stream, const std::filesystem::path& adapter_overlay,

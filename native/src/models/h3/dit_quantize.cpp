@@ -865,12 +865,13 @@ void write_export_prefix(Load& l, const std::vector<lora::Linear>& linears, cons
     if (!is_patched && stored == linear::Format::bf16) {
       const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
       const TensorView& v = res.file->at(res.name);
-      if (v.dtype == Dtype::bf16) {
+      if (v.dtype == Dtype::bf16 && !res.swap_row_halves) {
         writer.write_host(v.data, v.bytes);
       } else {
         const std::size_t count = std::size_t(lin.rows) * lin.cols;
         std::vector<bf16> conv(count);
         read_into(*res.file, res.name, conv.data(), count);
+        if (res.swap_row_halves) swap_row_halves(conv.data(), lin.rows, std::size_t(lin.cols));
         writer.write_host(conv.data(), count * sizeof(bf16));
       }
     } else {

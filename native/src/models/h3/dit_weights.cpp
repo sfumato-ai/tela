@@ -38,17 +38,30 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
   const std::string rel = strip_diffusion_prefix(linear.key);
   const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
   const TensorView& codes = res.file->at(res.name);
-  if (stored == Format::bf16 && codes.dtype != Dtype::bf16) {
+  if (stored == Format::bf16 && (codes.dtype != Dtype::bf16 || res.swap_row_halves)) {
     const std::size_t count = std::size_t(linear.rows) * linear.cols;
     std::vector<__nv_bfloat16> converted(count);
     read_into(*res.file, res.name, converted.data(), count);
+    if (res.swap_row_halves) swap_row_halves(converted.data(), linear.rows, std::size_t(linear.cols));
     upload(l, dst.codes, converted.data(), count * sizeof(__nv_bfloat16));
+  } else if (res.swap_row_halves) {
+    std::vector<std::byte> swapped(codes.bytes);
+    std::memcpy(swapped.data(), codes.data, codes.bytes);
+    swap_row_halves(swapped.data(), linear.rows, codes.bytes / std::size_t(linear.rows));
+    upload(l, dst.codes, swapped.data(), swapped.size());
   } else {
     upload(l, dst.codes, codes.data, codes.bytes);
   }
   if (dst.scale) {
     const TensorView& scale = res.file->at(res.name + "_scale");
-    upload(l, dst.scale, scale.data, scale.bytes);
+    if (res.swap_row_halves) {
+      std::vector<std::byte> swapped(scale.bytes);
+      std::memcpy(swapped.data(), scale.data, scale.bytes);
+      swap_row_halves(swapped.data(), linear.rows, scale.bytes / std::size_t(linear.rows));
+      upload(l, dst.scale, swapped.data(), swapped.size());
+    } else {
+      upload(l, dst.scale, scale.data, scale.bytes);
+    }
   }
 }
 
@@ -113,8 +126,13 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
       if (!is_patched && stored == Format::bf16) {
         const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
         const TensorView& codes = res.file->at(res.name);
-        if (codes.dtype == Dtype::bf16) std::memcpy(dst, codes.data, codes.bytes);
-        else read_into(*res.file, res.name, reinterpret_cast<bf16*>(dst), std::size_t(lin.rows) * lin.cols);
+        if (codes.dtype == Dtype::bf16 && !res.swap_row_halves) {
+          std::memcpy(dst, codes.data, codes.bytes);
+        } else {
+          auto* out_bf16 = reinterpret_cast<bf16*>(dst);
+          read_into(*res.file, res.name, out_bf16, std::size_t(lin.rows) * lin.cols);
+          if (res.swap_row_halves) swap_row_halves(out_bf16, lin.rows, std::size_t(lin.cols));
+        }
       } else {
         load_folded_fp32(l, lin);
         const linear::Weight dev_out = wrap_weight(out_stage, Format::bf16, lin.rows, lin.cols);
@@ -139,8 +157,82 @@ std::string_view detect_overlay_root(const Safetensors& file) {
   for (const std::string& name : file.names()) {
     if (name.starts_with(detail::root)) return detail::root;
     if (name.starts_with("diffusion_model.")) return "diffusion_model.";
+    if (name.starts_with("transformer.")) return "transformer.";
   }
   return "";
+}
+
+std::optional<OverlayMatch> resolve_overlay_name(const Safetensors& overlay, std::string_view overlay_root,
+                                                 std::string_view rel_name) {
+  auto check = [&](std::string_view candidate, bool swap) -> std::optional<OverlayMatch> {
+    std::string full;
+    full.reserve(overlay_root.size() + candidate.size());
+    full.append(overlay_root).append(candidate);
+    if (overlay.has(full)) return OverlayMatch{std::move(full), swap};
+    return std::nullopt;
+  };
+  if (auto hit = check(rel_name, false)) return hit;
+
+  constexpr std::pair<std::string_view, std::string_view> k_basic_aliases[] = {
+      {"video_patch_proj.weight", "proj_in.weight"},
+      {"video_patch_proj.bias", "proj_in.bias"},
+      {"audio_patch_proj.weight", "audio_proj_in.weight"},
+      {"audio_patch_proj.bias", "audio_proj_in.bias"},
+      {"condition_proj.weight", "context_embedder.weight"},
+      {"condition_proj.bias", "context_embedder.bias"},
+      {"adaln_t_table", "time_embedder.table"},
+      {"final_layer.norm.weight", "norm_out.norm.weight"},
+      {"final_layer.adaln_proj.linear.weight", "norm_out.linear.weight"},
+      {"final_layer.adaln_proj.linear.bias", "norm_out.linear.bias"},
+      {"final_layer.adaln_proj.linear.bias", "norm_out.folded_bias"},
+      {"final_layer.video_out.weight", "proj_out.weight"},
+      {"final_layer.video_out.bias", "proj_out.bias"},
+      {"final_layer.audio_out.weight", "audio_proj_out.weight"},
+      {"final_layer.audio_out.bias", "audio_proj_out.bias"},
+  };
+  for (const auto& [canonical, alias] : k_basic_aliases) {
+    if (rel_name == canonical) {
+      if (auto hit = check(alias, false)) return hit;
+    }
+  }
+
+  std::string_view diff_prefix;
+  std::string_view rest;
+  if (rel_name.starts_with("blocks.")) {
+    diff_prefix = "transformer_blocks.";
+    rest = rel_name.substr(std::string_view("blocks.").size());
+  } else if (rel_name.starts_with("token_refiner.blocks.")) {
+    diff_prefix = "token_refiner.refiner_blocks.";
+    rest = rel_name.substr(std::string_view("token_refiner.blocks.").size());
+  } else {
+    return std::nullopt;
+  }
+
+  const std::size_t dot = rest.find('.');
+  if (dot == std::string_view::npos) return std::nullopt;
+  const std::string_view idx = rest.substr(0, dot);
+  const std::string_view tail = rest.substr(dot);
+
+  auto try_block = [&](std::string_view mapped_tail, bool swap) -> std::optional<OverlayMatch> {
+    std::string alias;
+    alias.reserve(diff_prefix.size() + idx.size() + mapped_tail.size());
+    alias.append(diff_prefix).append(idx).append(mapped_tail);
+    return check(alias, swap);
+  };
+
+  if (tail == ".norm1.weight" || tail == ".norm2.weight" || tail == ".adaln_proj.linear.weight")
+    return try_block(tail, false);
+  if (tail == ".adaln_proj.linear.bias") {
+    if (auto hit = try_block(".adaln_proj.linear.bias", false)) return hit;
+    return try_block(".adaln_proj.folded_bias", false);
+  }
+  if (tail == ".attn.q_norm.weight") return try_block(".attn.norm_q.weight", false);
+  if (tail == ".attn.k_norm.weight") return try_block(".attn.norm_k.weight", false);
+  if (tail == ".attn.qkv_proj.weight") return try_block(".attn.to_qkv.weight", false);
+  if (tail == ".attn.out_proj.weight") return try_block(".attn.to_out.0.weight", false);
+  if (tail == ".mlp.fc1.weight") return try_block(".ff.net.0.proj.weight", true);
+  if (tail == ".mlp.fc2.weight") return try_block(".ff.net.2.weight", false);
+  return std::nullopt;
 }
 
 std::string strip_diffusion_prefix(std::string_view key) {
@@ -170,17 +262,16 @@ Load make_load(const std::filesystem::path& checkpoint, const Safetensors& file,
 
 ResolvedTensor resolve_tensor(const Load& l, std::string_view rel_name, bool count_hit) {
   if (l.overlay != nullptr) {
-    std::string oname = std::string(l.overlay_root) + std::string(rel_name);
-    if (l.overlay->has(oname)) {
+    if (auto match = resolve_overlay_name(*l.overlay, l.overlay_root, rel_name)) {
       if (count_hit) ++l.overlay_hits;
-      return {l.overlay, l.overlay_path, std::move(oname)};
+      return {l.overlay, l.overlay_path, std::move(match->name), match->swap_row_halves};
     }
   }
-  return {&l.file, &l.path, std::string(l.root) + std::string(rel_name)};
+  return {&l.file, &l.path, std::string(l.root) + std::string(rel_name), false};
 }
 
 bool has_tensor(const Load& l, std::string_view rel_name) {
-  if (l.overlay != nullptr && l.overlay->has(std::string(l.overlay_root) + std::string(rel_name))) return true;
+  if (l.overlay != nullptr && resolve_overlay_name(*l.overlay, l.overlay_root, rel_name).has_value()) return true;
   return l.file.has(std::string(l.root) + std::string(rel_name));
 }
 

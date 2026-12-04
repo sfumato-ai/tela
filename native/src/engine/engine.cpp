@@ -190,19 +190,24 @@ Options parse_options(const char* const* pairs, int count, const Options& base) 
   return resolved(parse(view, base));
 }
 
-bool has_dit_adapter_tensors(const fs::path& path) {
-  if (path.empty() || !fs::exists(path)) return false;
-  try {
-    const Safetensors st(path);
-    for (const std::string& name : st.names()) {
-      if (name.starts_with("blocks.") || name.starts_with("diffusion_model.blocks.") ||
-          name.starts_with("model.diffusion_model.blocks.") || name.starts_with("final_layer.") ||
-          name.starts_with("model.diffusion_model.final_layer.")) {
-        return true;
-      }
-    }
-  } catch (...) {}
-  return false;
+bool is_lora_tensor_name(std::string_view sv) {
+  return sv.ends_with(".lora_A.weight") || sv.ends_with(".lora_B.weight") ||
+         sv.ends_with(".lora_down.weight") || sv.ends_with(".lora_up.weight") ||
+         sv.ends_with(".alpha");
+}
+
+bool is_dit_overlay_tensor_name(std::string_view name) {
+  if (name.starts_with("dwd_") || is_lora_tensor_name(name)) return false;
+  std::string_view bare = name;
+  if (bare.starts_with("model.")) bare.remove_prefix(std::string_view("model.").size());
+  if (bare.starts_with("diffusion_model.")) bare.remove_prefix(std::string_view("diffusion_model.").size());
+  if (bare.starts_with("transformer.")) bare.remove_prefix(std::string_view("transformer.").size());
+  return bare.starts_with("blocks.") || bare.starts_with("token_refiner.") || bare.starts_with("final_layer.") ||
+         bare.starts_with("video_patch_proj.") || bare.starts_with("audio_patch_proj.") ||
+         bare.starts_with("condition_proj.") || bare == "adaln_t_table" || bare == "rope.inv_freq" ||
+         bare.starts_with("transformer_blocks.") || bare.starts_with("norm_out.") || bare.starts_with("proj_out.") ||
+         bare.starts_with("audio_proj_out.") || bare.starts_with("proj_in.") || bare.starts_with("audio_proj_in.") ||
+         bare.starts_with("context_embedder.") || bare == "time_embedder.table";
 }
 
 bool same_file_path(const fs::path& a, const fs::path& b) {
@@ -352,16 +357,21 @@ void load_weights(h3_engine& e) {
   if (!e.options.dwd_adapter.empty()) check_file(e.options.dwd_adapter, "DWD adapter");
   e.is_ready = false;
   const bool dwd_has_dit = has_dit_adapter_tensors(e.options.dwd_adapter);
+  const fs::path overlay = resolve_adapter_overlay(e.options);
   const std::vector<lora::File> eff = effective_loras(e.options, dwd_has_dit);
   e.stack = lora::open(eff, model::linears());
   e.model.vram_budget = e.options.vram_budget;
   const std::vector<lora::File> fold_loras = loras_with(eff, lora::Apply::fold);
   model::W4A4LoadOptions w4a4_opts{
       .act_scales = e.options.act_scales, .hessians_dir = e.options.hessians,
-      .fold_loras = fold_loras, .adapter_overlay = dwd_has_dit ? e.options.dwd_adapter : fs::path{},
+      .fold_loras = fold_loras, .adapter_overlay = overlay,
       .vram_budget = e.options.vram_budget, .nvfp4_hadamard = e.options.is_nvfp4_hadamard, .on_calibrate = {},
   };
-  if (dwd_has_dit) log("dwd_adapter", std::format("folding DiT adapter overlay + LoRA from {}", e.options.dwd_adapter.filename().string()));
+  if (dwd_has_dit) {
+    log("dwd_adapter", std::format("folding DiT adapter overlay + LoRA from {}", e.options.dwd_adapter.filename().string()));
+  } else if (!overlay.empty()) {
+    log("adapter_overlay", std::format("folding DiT adapter overlay + LoRA from {} (Video VAE mode)", overlay.filename().string()));
+  }
   if (e.progress_fn) {
     w4a4_opts.on_calibrate = make_calibrate_cb(e.progress_fn, e.progress_ctx, e.model.profile.facts.cc, e.gpu_name,
                                                quant_label(e.model.profile.precision), e.options.vram_budget, e.stream, {});
@@ -859,7 +869,7 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
                          const gpu::Precision& next_precision, const std::vector<lora::File>& cur_eff,
                          const std::vector<lora::File>& next_eff) {
   return !is_ready || next.checkpoint != cur.checkpoint || next.device != cur.device ||
-         next.dwd_adapter != cur.dwd_adapter ||
+         next.dwd_adapter != cur.dwd_adapter || resolve_adapter_overlay(next) != resolve_adapter_overlay(cur) ||
          next.vram_budget != cur.vram_budget || next.act_scales != cur.act_scales ||
          next.hessians != cur.hessians || next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard ||
          next_precision.weights != cur_precision.weights ||
@@ -1003,6 +1013,7 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   CUDA_CHECK(cudaStreamCreate(&stream));
   ScopeGuard destroy_stream{[&] { if (stream) cudaStreamDestroy(stream); }};
   const bool dwd_has_dit = has_dit_adapter_tensors(opts.dwd_adapter);
+  const fs::path overlay = resolve_adapter_overlay(opts);
   const std::vector<lora::File> eff_loras = effective_loras(opts, dwd_has_dit);
   for (const lora::File& lf : eff_loras) {
     if (lf.apply == lora::Apply::branch) {
@@ -1014,7 +1025,7 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   model::W4A4LoadOptions w4a4_opts{
       .act_scales = opts.act_scales, .hessians_dir = opts.hessians,
       .fold_loras = loras_with(eff_loras, lora::Apply::fold),
-      .adapter_overlay = dwd_has_dit ? opts.dwd_adapter : fs::path{}, .vram_budget = opts.vram_budget,
+      .adapter_overlay = overlay, .vram_budget = opts.vram_budget,
       .nvfp4_hadamard = opts.is_nvfp4_hadamard,
       .on_calibrate = make_calibrate_cb(fn, ctx, prop.major * 10 + prop.minor, parse::clean_gpu_name(prop.name),
                                         opts.quantize_format == linear::Format::nvfp4 ? "NVFP4" : "W4A4",
@@ -1025,6 +1036,47 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   else
     model::export_self_contained_w4a4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
   CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+bool has_dit_overlay_tensors(const fs::path& path) {
+  if (path.empty() || !fs::exists(path)) return false;
+  try {
+    const Safetensors st(path);
+    for (const std::string& name : st.names())
+      if (is_dit_overlay_tensor_name(name)) return true;
+  } catch (...) {}
+  return false;
+}
+
+bool has_dit_adapter_tensors(const fs::path& path) {
+  if (path.empty() || !fs::exists(path)) return false;
+  try {
+    const Safetensors st(path);
+    for (const std::string& name : st.names()) {
+      if (is_dit_overlay_tensor_name(name) || (!name.starts_with("dwd_") && is_lora_tensor_name(name)))
+        return true;
+    }
+  } catch (...) {}
+  return false;
+}
+
+fs::path resolve_adapter_overlay(const Options& options) {
+  fs::path overlay;
+  if (has_dit_overlay_tensors(options.dwd_adapter)) overlay = options.dwd_adapter;
+  for (const lora::File& f : options.loras) {
+    if (!has_dit_overlay_tensors(f.path)) continue;
+    if (!overlay.empty() && same_file_path(overlay, f.path)) continue;
+    if (f.apply != lora::Apply::fold) {
+      throw std::runtime_error(f.path.filename().string() +
+                               ": contains DiT adapter weight overrides (such as pi-H3) and requires ':fold' on an INT8/BF16 base checkpoint");
+    }
+    if (!overlay.empty()) {
+      throw std::runtime_error("conflicting DiT adapter overlays: " + overlay.filename().string() + " and " +
+                               f.path.filename().string());
+    }
+    overlay = f.path;
+  }
+  return overlay;
 }
 
 }
