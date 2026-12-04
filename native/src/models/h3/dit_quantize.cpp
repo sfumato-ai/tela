@@ -275,29 +275,50 @@ std::vector<LayerPayload> inspect_layers(QuantConfig& cfg, const Safetensors& fi
   return views;
 }
 
-linear::Weight upload_layer(detail::Load& l, const QuantConfig& cfg, const quant::LinearSpec& sp, const LayerPayload& p,
-                            const StagingBufs& stage, void* out_mem) {
+linear::Weight upload_layer(detail::Load& l, const Safetensors* src_file, const QuantConfig& cfg,
+                            const quant::LinearSpec& sp, const LayerPayload& p, const StagingBufs& stage, void* out_mem,
+                            std::vector<HostCopy>* host_copies = nullptr, std::byte* host_blk = nullptr,
+                            std::uintptr_t stage_base = 0) {
+  auto slice = [&](std::span<const std::byte> span) {
+    return src_file ? src_file->slice_from_ptr(span.data(), span.size())
+                    : ByteSource{span.data(), span.size(), nullptr, 0};
+  };
+  std::vector<DevCopy> batch;
+  batch.reserve(6);
+  auto enqueue_codes = [&](void* dst_codes) {
+    if (host_copies && host_blk) {
+      const std::size_t codes_intra = reinterpret_cast<std::uintptr_t>(dst_codes) - stage_base;
+      host_copies->push_back({host_blk + codes_intra, slice(p.weight)});
+    } else {
+      batch.push_back({dst_codes, slice(p.weight)});
+    }
+  };
+
   if (!cfg.is_nvfp4()) {
     linear::Weight out = linear::int4::place_weight(out_mem, sp.rows, sp.cols, p.rank, p.group_size);
-    detail::upload(l, out.codes, p.weight.data(), p.weight.size());
-    detail::upload(l, const_cast<bf16*>(out.lora_up), p.lora_up.data(), p.lora_up.size());
-    detail::upload(l, stage.d_ws, p.scale.data(), p.scale.size());
-    detail::upload(l, stage.d_ld, p.lora_down.data(), p.lora_down.size());
-    detail::upload(l, stage.d_sm, p.smooth.data(), p.smooth.size());
+    enqueue_codes(out.codes);
+    batch.push_back({const_cast<bf16*>(out.lora_up), slice(p.lora_up)});
+    batch.push_back({stage.d_ws, slice(p.scale)});
+    batch.push_back({stage.d_ld, slice(p.lora_down)});
+    batch.push_back({stage.d_sm, slice(p.smooth)});
+    detail::upload_batch(l, batch);
     linear::int4::prepare_weight(static_cast<const __half*>(stage.d_ws), stage.d_ld, stage.d_sm, out, l.stream);
     return out;
   }
   const bool has_sm = !p.smooth.empty();
   linear::Weight out = linear::nvfp4::place_weight(out_mem, sp.rows, sp.cols, cfg.hadamard, has_sm, p.rank);
-  detail::upload(l, out.codes, p.weight.data(), p.weight.size());
-  detail::upload(l, stage.d_ws, p.scale.data(), p.scale.size());
+  enqueue_codes(out.codes);
+  batch.push_back({stage.d_ws, slice(p.scale)});
+  batch.push_back({out.scale, slice(p.scale2)});
+  if (has_sm) batch.push_back({const_cast<bf16*>(out.smooth_scale), slice(p.smooth)});
+  if (p.rank > 0) {
+    batch.push_back({const_cast<bf16*>(out.lora_up), slice(p.lora_up)});
+    batch.push_back({stage.d_ld, slice(p.lora_down)});
+  }
+  detail::upload_batch(l, batch);
   linear::nvfp4::pack_weight_scales(static_cast<const std::uint8_t*>(stage.d_ws),
                                     const_cast<std::uint8_t*>(out.block_scale), sp.rows, sp.cols, l.stream);
-  detail::upload(l, out.scale, p.scale2.data(), p.scale2.size());
-  if (has_sm) detail::upload(l, const_cast<bf16*>(out.smooth_scale), p.smooth.data(), p.smooth.size());
   if (p.rank > 0) {
-    detail::upload(l, const_cast<bf16*>(out.lora_up), p.lora_up.data(), p.lora_up.size());
-    detail::upload(l, stage.d_ld, p.lora_down.data(), p.lora_down.size());
     linear::nvfp4::fold_smooth_lora_down(stage.d_ld, out.smooth_scale, const_cast<bf16*>(out.lora_down), p.rank, sp.cols,
                                          l.stream);
   }
@@ -475,7 +496,7 @@ struct CalibSession {
   linear::Weight emit_host(detail::Load& l, const quant::LinearSpec& sp, const LayerPayload& payload, void* out_mem,
                            SafetensorsStreamWriter& writer) {
     write_host_payload(writer, cfg.format, payload);
-    return populate_device ? upload_layer(l, cfg, sp, payload, stage, out_mem) : linear::Weight{};
+    return populate_device ? upload_layer(l, nullptr, cfg, sp, payload, stage, out_mem) : linear::Weight{};
   }
 
   linear::Weight calibrate_hessian(detail::Load& l, const quant::LinearSpec& sp, void* out_mem,
@@ -586,10 +607,11 @@ std::optional<OpenedCache> try_open_cache(QuantConfig& cfg, const CachePlan& cac
   }
 }
 
-int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l, const std::filesystem::path& src_path,
-                    Heap& scratch, const W4A4LoadOptions& opts, std::span<const quant::LinearSpec> specs,
-                    std::span<const LayerPayload> views, std::size_t effective_budget_bytes,
-                    Clock::time_point t_load_start, std::string_view label, std::string_view cache_key) {
+int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l, const Safetensors& src_file,
+                    const std::filesystem::path& src_path, Heap& scratch, const W4A4LoadOptions& opts,
+                    std::span<const quant::LinearSpec> specs, std::span<const LayerPayload> views,
+                    std::size_t effective_budget_bytes, Clock::time_point t_load_start, std::string_view label,
+                    std::string_view cache_key) {
   StagingBufs stage;
   for (const LayerPayload& v : views) {
     stage.ws_bytes = std::max(stage.ws_bytes, v.scale.size());
@@ -598,6 +620,8 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l, const
   }
   const std::size_t tmp_bytes = stage.total_bytes() + (cfg.is_nvfp4() ? 0 : (std::size_t(8) << 20));
   const std::string progress_label = "load:" + src_path.filename().string();
+  std::vector<HostCopy> host_copies;
+  std::vector<std::pair<std::size_t, std::size_t>> d2h_ranges;
   const int resident = detail::load_dit_blocks(
       model, l, scratch, effective_budget_bytes, tmp_bytes,
       [&](int i, int j) {
@@ -605,10 +629,32 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l, const
         return layer_weight_bytes(cfg, specs[idx], views[idx].rank, views[idx].group_size, !views[idx].smooth.empty());
       },
       [&](int) { stage.alloc(scratch); },
-      [&](int, int, std::size_t idx) {
+      [&](int i, int j, std::size_t idx) {
         const LayerPayload& v = views[idx];
-        return upload_layer(l, cfg, specs[idx], v, stage,
-                            l.alloc(layer_weight_bytes(cfg, specs[idx], v.rank, v.group_size, !v.smooth.empty())));
+        if (l.block_stage && j == 0) {
+          host_copies.clear();
+          d2h_ranges.clear();
+          const std::size_t hdr_end = model.heap.used() - model.weights.block_offset[i];
+          if (hdr_end > 0) d2h_ranges.push_back({0, hdr_end});
+          l.block_host_copies = &host_copies;
+          l.block_d2h_ranges = &d2h_ranges;
+        }
+        const std::size_t lbytes = layer_weight_bytes(cfg, specs[idx], v.rank, v.group_size, !v.smooth.empty());
+        void* out_mem = l.alloc(lbytes);
+        std::byte* host_blk = l.block_stage ? model.heap.host_mut_at(model.weights.block_offset[i]) : nullptr;
+        const std::uintptr_t stage_base = l.block_stage ? reinterpret_cast<std::uintptr_t>(l.block_stage) : 0;
+        const linear::Weight out =
+            upload_layer(l, &src_file, cfg, specs[idx], v, stage, out_mem, l.block_stage ? &host_copies : nullptr,
+                         host_blk, stage_base);
+        if (l.block_stage) {
+          const std::size_t layer_intra = reinterpret_cast<std::uintptr_t>(out_mem) - stage_base;
+          const std::size_t codes_intra = reinterpret_cast<std::uintptr_t>(out.codes) - stage_base;
+          const std::size_t codes_end = codes_intra + v.weight.size();
+          const std::size_t layer_end = layer_intra + lbytes;
+          if (codes_intra > layer_intra) d2h_ranges.push_back({layer_intra, codes_intra - layer_intra});
+          if (layer_end > codes_end) d2h_ranges.push_back({codes_end, layer_end - codes_end});
+        }
+        return out;
       },
       [&](int i) {
         report_progress(opts.on_calibrate, cfg.tag, "loading", i + 1, block_count, t_load_start, progress_label, false);
@@ -893,7 +939,7 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
   const auto specs = build_block_specs(linears, cfg);
   if (self_contained) {
     const auto views = inspect_layers(cfg, l.file, checkpoint, specs);
-    return load_from_views(cfg, model, l, checkpoint, scratch, opts, specs, views, effective_budget_bytes, t_load_start,
+    return load_from_views(cfg, model, l, l.file, checkpoint, scratch, opts, specs, views, effective_budget_bytes, t_load_start,
                            cfg.is_nvfp4() ? "loaded" : "self-contained", {});
   }
 
@@ -905,7 +951,7 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
   quant::sweep_stale_temps(cache.path.parent_path(), cfg.tag);
 
   if (auto hit = try_open_cache(cfg, cache, specs); hit) {
-    return load_from_views(cfg, model, l, cache.path, scratch, opts, specs, hit->views, effective_budget_bytes,
+    return load_from_views(cfg, model, l, hit->file, cache.path, scratch, opts, specs, hit->views, effective_budget_bytes,
                            t_load_start, "cache hit", cache.key);
   }
 

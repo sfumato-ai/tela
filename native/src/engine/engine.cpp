@@ -953,6 +953,18 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   }
 
   encode_and_pack(e, s, out);
+  Codecs::PrefetchGuard prep_guard;
+  if (!in.request) {
+    std::vector<Stage> stages;
+    if (s.request.dwd_adapter.empty() && e.options.dwd_adapter.empty()) {
+      stages.push_back((s.request.video_t == 1 && !e.options.image_vae.empty()) ? Stage::image_dec : Stage::video_dec);
+    }
+    if (s.eff_pack.audio_mode == AudioMode::generate && s.request.audio_t > 0) stages.push_back(Stage::audio_dec);
+    if (!stages.empty()) {
+      const bool dit_streaming = e.model.resident_blocks < model::block_count;
+      prep_guard = ensure_codecs(e).prefetch(stages, dit_streaming ? 2 : 4);
+    }
+  }
   run_dit(e, s, in, out);
   if (!in.request) decode_outputs(e, s, out);
 

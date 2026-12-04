@@ -104,14 +104,6 @@ ImageLayer carve_layer(Bump& b) {
   };
 }
 
-template <class T>
-void load_tensor(const Safetensors& st, std::string_view name, std::initializer_list<std::int64_t> shape, T* dst) {
-  const TensorView& v = expect_float(st, name, shape);
-  std::size_t count = 1;
-  for (std::int64_t d : v.shape) count *= std::size_t(d);
-  read_into(st, name, dst, count);
-}
-
 struct ImagePlan {
   int h_lat = 0, w_lat = 0, H = 0, W = 0;
   Tiles y_tiles, x_tiles;
@@ -327,6 +319,43 @@ ImagePlan make_plan(int h_lat, int w_lat, std::size_t static_bytes, std::size_t 
   return p;
 }
 
+
+struct ImageHeaderInfo {
+  int layers = 0;
+  std::size_t static_bytes = 0;
+  std::size_t layer_bytes = 0;
+};
+
+ImageHeaderInfo inspect_image_header(const Safetensors& st, const std::filesystem::path& path) {
+  if (!st.has("decoder.proj_out.weight") || !st.has("decoder.x_embedder.weight") || !st.has("post_quant_conv.weight"))
+    throw std::runtime_error(path.string() + ": not a MiniMaxH3ImageVAE checkpoint");
+  (void)expect_float(st, "decoder.proj_out.weight", {k_img_proj_dim, k_img_dim});
+  ImageHeaderInfo info;
+  while (st.has("decoder.transformer_blocks." + std::to_string(info.layers) + ".norm1.weight")) ++info.layers;
+  if (info.layers <= 0) throw std::runtime_error(path.string() + ": no decoder.transformer_blocks found");
+  Bump ms = Bump::measure();
+  (void)carve_static(ms, info.layers);
+  info.static_bytes = ms.bytes(256);
+  Bump ml = Bump::measure();
+  (void)carve_layer(ml);
+  info.layer_bytes = ml.bytes(256);
+  return info;
+}
+
+template <class T>
+void queue_or_convert(const Safetensors& st, std::string_view name, std::initializer_list<std::int64_t> shape, T* dst,
+                      std::vector<HostCopy>& batch) {
+  constexpr Dtype target = std::is_same_v<T, float> ? Dtype::f32 : Dtype::f16;
+  const TensorView& v = expect_float(st, name, shape);
+  if (v.dtype == target) {
+    batch.push_back({dst, st.slice(v)});
+  } else {
+    std::size_t count = 1;
+    for (std::int64_t d : v.shape) count *= static_cast<std::size_t>(d);
+    read_into(st, name, dst, count);
+  }
+}
+
 }
 
 struct ImageDecoder::Impl {
@@ -334,63 +363,67 @@ struct ImageDecoder::Impl {
   std::size_t static_bytes = 0, layer_bytes = 0, vram_budget_bytes = 0;
   std::unique_ptr<Pinned> pinned;
   Pieces ring_pieces;
-  mutable PinnedUploader uploader{"image_vae_upload", k_upload_slot_bytes, 1};
+  mutable PinnedUploader uploader;
 
-  explicit Impl(const std::filesystem::path& path) {
+  explicit Impl(int threads = PinnedUploader::k_default_threads)
+      : uploader("image_vae_upload", k_upload_slot_bytes, threads) {}
+
+  bool populate_host(const std::filesystem::path& path, const std::atomic<bool>* cancel) {
+    auto cancelled = [&] { return cancel && cancel->load(std::memory_order_acquire); };
+    if (cancelled()) return false;
     const Safetensors st(path);
-    if (!st.has("decoder.proj_out.weight") || !st.has("decoder.x_embedder.weight") || !st.has("post_quant_conv.weight"))
-      throw std::runtime_error(path.string() + ": not a MiniMaxH3ImageVAE checkpoint");
-    (void)expect_float(st, "decoder.proj_out.weight", {k_img_proj_dim, k_img_dim});
-    while (st.has("decoder.transformer_blocks." + std::to_string(layers) + ".norm1.weight")) ++layers;
-    if (layers <= 0) throw std::runtime_error(path.string() + ": no decoder.transformer_blocks found");
+    const ImageHeaderInfo info = inspect_image_header(st, path);
+    layers = info.layers;
+    static_bytes = info.static_bytes;
+    layer_bytes = info.layer_bytes;
+    pinned = Pinned::unpinned(static_bytes + std::size_t(layers) * layer_bytes);
 
-    Bump ms = Bump::measure();
-    (void)carve_static(ms, layers);
-    static_bytes = ms.bytes(256);
-
-    Bump ml = Bump::measure();
-    (void)carve_layer(ml);
-    layer_bytes = ml.bytes(256);
-
-    pinned = try_pin(static_bytes + std::size_t(layers) * layer_bytes);
-
+    std::vector<HostCopy> batch;
+    batch.reserve(64);
     Bump sb = Bump::over(pinned->data(), static_bytes);
     ImageStatic sw = carve_static(sb, layers);
-    if (st.has("latents_mean")) load_tensor(st, "latents_mean", {k_latent_channels}, sw.latents_mean);
+    if (st.has("latents_mean")) queue_or_convert(st, "latents_mean", {k_latent_channels}, sw.latents_mean, batch);
     else std::memcpy(sw.latents_mean, k_default_latents_mean.data(), sizeof(k_default_latents_mean));
-    if (st.has("latents_std")) load_tensor(st, "latents_std", {k_latent_channels}, sw.latents_std);
+    if (st.has("latents_std")) queue_or_convert(st, "latents_std", {k_latent_channels}, sw.latents_std, batch);
     else std::memcpy(sw.latents_std, k_default_latents_std.data(), sizeof(k_default_latents_std));
 
-    load_tensor(st, "post_quant_conv.weight", {k_latent_channels, k_latent_channels, 1, 1}, sw.post_q_w);
-    load_tensor(st, "post_quant_conv.bias", {k_latent_channels}, sw.post_q_b);
-    load_tensor(st, "decoder.x_embedder.weight", {k_img_dim, k_latent_channels}, sw.x_emb_w);
-    load_tensor(st, "decoder.x_embedder.bias", {k_img_dim}, sw.x_emb_b);
-    load_tensor(st, "decoder.register_tokens", {1, k_img_reg_tokens, k_img_dim}, sw.reg_tokens);
-    load_tensor(st, "decoder.norm_out.weight", {k_img_dim}, sw.norm_out_w);
-    load_tensor(st, "decoder.norm_out.bias", {k_img_dim}, sw.norm_out_b);
-    load_tensor(st, "decoder.proj_out.weight", {k_img_proj_dim, k_img_dim}, sw.proj_out_w);
-    load_tensor(st, "decoder.proj_out.bias", {k_img_proj_dim}, sw.proj_out_b);
+    queue_or_convert(st, "post_quant_conv.weight", {k_latent_channels, k_latent_channels, 1, 1}, sw.post_q_w, batch);
+    queue_or_convert(st, "post_quant_conv.bias", {k_latent_channels}, sw.post_q_b, batch);
+    queue_or_convert(st, "decoder.x_embedder.weight", {k_img_dim, k_latent_channels}, sw.x_emb_w, batch);
+    queue_or_convert(st, "decoder.x_embedder.bias", {k_img_dim}, sw.x_emb_b, batch);
+    queue_or_convert(st, "decoder.register_tokens", {1, k_img_reg_tokens, k_img_dim}, sw.reg_tokens, batch);
+    queue_or_convert(st, "decoder.norm_out.weight", {k_img_dim}, sw.norm_out_w, batch);
+    queue_or_convert(st, "decoder.norm_out.bias", {k_img_dim}, sw.norm_out_b, batch);
+    queue_or_convert(st, "decoder.proj_out.weight", {k_img_proj_dim, k_img_dim}, sw.proj_out_w, batch);
+    queue_or_convert(st, "decoder.proj_out.bias", {k_img_proj_dim}, sw.proj_out_b, batch);
 
     for (int l = 0; l < layers; ++l) {
+      if (cancelled()) return false;
       const std::string p = "decoder.transformer_blocks." + std::to_string(l) + ".";
       const std::size_t off = std::size_t(l) * k_img_dim;
-      load_tensor(st, p + "norm1.weight", {k_img_dim}, sw.norm1 + off);
-      load_tensor(st, p + "scale1", {k_img_dim}, sw.scale1 + off);
-      load_tensor(st, p + "norm2.weight", {k_img_dim}, sw.norm2 + off);
-      load_tensor(st, p + "scale2", {k_img_dim}, sw.scale2 + off);
+      queue_or_convert(st, p + "norm1.weight", {k_img_dim}, sw.norm1 + off, batch);
+      queue_or_convert(st, p + "scale1", {k_img_dim}, sw.scale1 + off, batch);
+      queue_or_convert(st, p + "norm2.weight", {k_img_dim}, sw.norm2 + off, batch);
+      queue_or_convert(st, p + "scale2", {k_img_dim}, sw.scale2 + off, batch);
 
       Bump lb = Bump::over(pinned->data() + static_bytes + std::size_t(l) * layer_bytes, layer_bytes);
       ImageLayer lw = carve_layer(lb);
-      load_tensor(st, p + "attn.to_qkv.weight", {k_img_qkv_dim, k_img_dim}, lw.qkv_w);
-      load_tensor(st, p + "attn.to_qkv.bias", {k_img_qkv_dim}, lw.qkv_b);
-      load_tensor(st, p + "attn.to_out.weight", {k_img_dim, k_img_dim}, lw.out_w);
-      load_tensor(st, p + "attn.to_out.bias", {k_img_dim}, lw.out_b);
-      load_tensor(st, p + "ff.w1.weight", {k_img_ff_w1_dim, k_img_dim}, lw.w1_w);
-      load_tensor(st, p + "ff.w1.bias", {k_img_ff_w1_dim}, lw.w1_b);
-      load_tensor(st, p + "ff.w2.weight", {k_img_dim, k_img_ff_dim}, lw.w2_w);
-      load_tensor(st, p + "ff.w2.bias", {k_img_dim}, lw.w2_b);
+      queue_or_convert(st, p + "attn.to_qkv.weight", {k_img_qkv_dim, k_img_dim}, lw.qkv_w, batch);
+      queue_or_convert(st, p + "attn.to_qkv.bias", {k_img_qkv_dim}, lw.qkv_b, batch);
+      queue_or_convert(st, p + "attn.to_out.weight", {k_img_dim, k_img_dim}, lw.out_w, batch);
+      queue_or_convert(st, p + "attn.to_out.bias", {k_img_dim}, lw.out_b, batch);
+      queue_or_convert(st, p + "ff.w1.weight", {k_img_ff_w1_dim, k_img_dim}, lw.w1_w, batch);
+      queue_or_convert(st, p + "ff.w1.bias", {k_img_ff_w1_dim}, lw.w1_b, batch);
+      queue_or_convert(st, p + "ff.w2.weight", {k_img_dim, k_img_ff_dim}, lw.w2_w, batch);
+      queue_or_convert(st, p + "ff.w2.bias", {k_img_dim}, lw.w2_b, batch);
+
+      if (!batch.empty() && ((l + 1) % 4 == 0 || l + 1 == layers)) {
+        uploader.read_host_batch(batch);
+        batch.clear();
+      }
     }
     ring_pieces = Pieces::uniform(pinned->data() + static_bytes, layer_bytes, layers);
+    return !cancelled();
   }
 };
 
@@ -408,7 +441,32 @@ bool ImageDecoder::is_image_vae_file(const std::filesystem::path& path) {
   }
 }
 
-ImageDecoder::ImageDecoder(const std::filesystem::path& checkpoint) : impl_(std::make_unique<Impl>(checkpoint)) {}
+std::size_t ImageDecoder::host_bytes(const std::filesystem::path& checkpoint) {
+  const Safetensors st(checkpoint);
+  const ImageHeaderInfo info = inspect_image_header(st, checkpoint);
+  return info.static_bytes + std::size_t(info.layers) * info.layer_bytes;
+}
+
+std::size_t ImageDecoder::scratch_bytes(const std::filesystem::path& checkpoint, int h_lat, int w_lat,
+                                        std::size_t vram_budget) {
+  if (h_lat <= 0 || w_lat <= 0) throw std::invalid_argument("ImageDecoder::scratch_bytes: non-positive dimensions");
+  const Safetensors st(checkpoint);
+  const ImageHeaderInfo info = inspect_image_header(st, checkpoint);
+  return make_plan(h_lat, w_lat, info.static_bytes, info.layer_bytes, info.layers, vram_budget).scratch_bytes;
+}
+
+std::unique_ptr<ImageDecoder> ImageDecoder::load_host(const std::filesystem::path& checkpoint, int threads,
+                                                      const std::atomic<bool>* cancel) {
+  auto impl = std::make_unique<Impl>(threads);
+  if (!impl->populate_host(checkpoint, cancel)) return nullptr;
+  return std::unique_ptr<ImageDecoder>(new ImageDecoder(std::move(impl)));
+}
+
+ImageDecoder::ImageDecoder(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
+
+ImageDecoder::ImageDecoder(const std::filesystem::path& checkpoint) : impl_(std::make_unique<Impl>()) {
+  (void)impl_->populate_host(checkpoint, nullptr);
+}
 ImageDecoder::~ImageDecoder() = default;
 int ImageDecoder::num_layers() const { return impl_->layers; }
 int ImageDecoder::dim() const { return k_img_dim; }
@@ -430,6 +488,11 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
   if (p.scratch_bytes > scratch_bytes) {
     throw std::runtime_error("ImageDecoder::decode: scratch " + std::to_string(scratch_bytes) + " < required " +
                              std::to_string(p.scratch_bytes));
+  }
+
+  if (!p.resident && impl_->pinned && !impl_->pinned->is_pinned()) {
+    (void)impl_->pinned->pin(impl_->static_bytes, std::size_t(impl_->layers) * impl_->layer_bytes,
+                             std::size_t(512) << 20, "image_vae_pin");
   }
 
   std::vector<std::uint8_t> out_u8(std::size_t(p.H) * p.W * k_rgb_channels);

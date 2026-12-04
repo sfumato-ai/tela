@@ -117,8 +117,16 @@ struct Codecs::Impl {
   std::unique_ptr<audio_vae::HostModel> audio;
   mutable std::unique_ptr<audio_vae::DecoderHostModel> audio_dec;
 
+  struct PrefetchResult {
+    std::unique_ptr<vae::Decoder> video_dec;
+    std::unique_ptr<vae::ImageDecoder> image_dec;
+    std::unique_ptr<audio_vae::DecoderHostModel> audio_dec;
+  };
+
   std::optional<std::future<std::vector<std::uint8_t>>> prep_guide_rgb;
   std::optional<std::future<audio_vae::Wave>> prep_sound_wave;
+  mutable std::shared_ptr<std::atomic<bool>> prefetch_cancel;
+  mutable std::optional<std::future<PrefetchResult>> prefetch_fut;
 
   struct PrefixSheet {
     int width = 0, height = 0;
@@ -139,8 +147,41 @@ struct Codecs::Impl {
   }
 
   ~Impl() {
+    cancel_and_drain();
+    drain_future(prep_guide_rgb);
+    drain_future(prep_sound_wave);
     set_text(nullptr);
     if (prompt_stream) cudaStreamDestroy(prompt_stream);
+  }
+
+  void cancel_and_drain() const noexcept {
+    if (prefetch_cancel) prefetch_cancel->store(true, std::memory_order_release);
+    drain_future(prefetch_fut);
+    prefetch_cancel.reset();
+  }
+
+  void consume_prefetch() const {
+    if (!prefetch_fut) return;
+    std::future<PrefetchResult> fut = std::move(*prefetch_fut);
+    prefetch_fut.reset();
+    prefetch_cancel.reset();
+    PrefetchResult res = fut.get();
+    std::lock_guard<std::mutex> lock(state_mu);
+    if (res.video_dec && !video_dec) {
+      res.video_dec->set_vram_budget(vram_budget);
+      video_dec = std::move(res.video_dec);
+      log("video_vae", std::format("loaded ViT3DDecoder file={} prec=int8",
+                                   paths.video_vae_decode.filename().string()));
+    }
+    if (res.image_dec && !image_dec) {
+      res.image_dec->set_vram_budget(vram_budget);
+      image_dec = std::move(res.image_dec);
+      log("image_vae", std::format("loaded MiniMaxH3ImageVAE file={} layers={} dim={} heads=16",
+                                   paths.image_vae.filename().string(), image_dec->num_layers(), image_dec->dim()));
+    }
+    if (res.audio_dec && !audio_dec) {
+      audio_dec = std::move(res.audio_dec);
+    }
   }
 
   void set_text(std::unique_ptr<text_encoder::Encoder, text_encoder::Close> next) {
@@ -215,6 +256,7 @@ struct Codecs::Impl {
   }
 
   vae::Decoder& ensure_video_dec() const {
+    consume_prefetch();
     return ensure_slot(video_dec, [&] {
       auto loaded = std::make_unique<vae::Decoder>(
           paths.video_vae_decode, paths.is_vae_decode_int4 ? vae::DecodePrecision::int4 : vae::DecodePrecision::int8);
@@ -227,6 +269,7 @@ struct Codecs::Impl {
   }
 
   vae::ImageDecoder& ensure_image_dec() const {
+    consume_prefetch();
     return ensure_slot(image_dec, [&] {
       auto loaded = std::make_unique<vae::ImageDecoder>(paths.image_vae);
       loaded->set_vram_budget(vram_budget);
@@ -241,6 +284,7 @@ struct Codecs::Impl {
   }
 
   audio_vae::DecoderHostModel& ensure_audio_dec() const {
+    consume_prefetch();
     return ensure_slot(audio_dec, [&] { return std::make_unique<audio_vae::DecoderHostModel>(paths.audio_vae, audio_vae::Math::fp32); });
   }
 
@@ -270,6 +314,7 @@ struct Codecs::Impl {
   }
 
   void apply_budget(std::size_t budget, bool preload) {
+    cancel_and_drain();
     vram_budget = budget;
     is_preload_codecs = preload;
     {
@@ -616,14 +661,69 @@ std::size_t Codecs::guide_scratch_bytes(const Geometry& g) const {
                               g.has_first_frame || g.has_last_frame);
 }
 
+void Codecs::PrefetchGuard::cancel() noexcept {
+  if (codecs_ && codecs_->impl_) codecs_->impl_->cancel_and_drain();
+  codecs_ = nullptr;
+}
+
+Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int threads) const {
+  impl_->cancel_and_drain();
+  if (stages.empty()) return {};
+
+  std::vector<Stage> todo;
+  todo.reserve(stages.size());
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mu);
+    for (Stage st : stages) {
+      if (std::find(todo.begin(), todo.end(), st) != todo.end()) continue;
+      if (st == Stage::video_dec && !impl_->video_dec && !impl_->paths.is_vae_decode_int4) todo.push_back(st);
+      else if (st == Stage::image_dec && !impl_->image_dec && !impl_->paths.image_vae.empty()) todo.push_back(st);
+      else if (st == Stage::audio_dec && !impl_->audio_dec) todo.push_back(st);
+    }
+  }
+  if (todo.empty()) return {};
+
+  std::size_t total_bytes = 0;
+  for (Stage st : todo) {
+    if (st == Stage::video_dec) total_bytes += vae::Decoder::host_bytes(vae::DecodePrecision::int8);
+    else if (st == Stage::image_dec) total_bytes += vae::ImageDecoder::host_bytes(impl_->paths.image_vae);
+    else if (st == Stage::audio_dec) total_bytes += audio_vae::decode_weight_bytes();
+  }
+  constexpr std::size_t k_prefetch_headroom_bytes = std::size_t(4) << 30;
+  const std::size_t avail_bytes = os::host_mem_available_bytes();
+  if (avail_bytes > 0 && avail_bytes < total_bytes + k_prefetch_headroom_bytes) return {};
+
+  auto cancel = std::make_shared<std::atomic<bool>>(false);
+  impl_->prefetch_cancel = cancel;
+  impl_->prefetch_fut = std::async(
+      std::launch::async,
+      [todo = std::move(todo), paths = impl_->paths, threads, cancel]() -> Impl::PrefetchResult {
+        Impl::PrefetchResult res;
+        for (Stage st : todo) {
+          if (cancel->load(std::memory_order_acquire)) break;
+          if (st == Stage::video_dec)
+            res.video_dec = vae::Decoder::load_host(paths.video_vae_decode, vae::DecodePrecision::int8, threads, cancel.get());
+          else if (st == Stage::image_dec)
+            res.image_dec = vae::ImageDecoder::load_host(paths.image_vae, threads, cancel.get());
+          else if (st == Stage::audio_dec)
+            res.audio_dec = audio_vae::DecoderHostModel::load_host(paths.audio_vae, audio_vae::Math::fp32, threads, cancel.get());
+        }
+        return res;
+      });
+  return PrefetchGuard(this);
+}
+
 std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, AudioMode audio_mode) const {
   impl_->release_text_scratch();
   impl_->release_transient_video_enc();
   std::size_t need = impl_->use_image_vae(t)
-                         ? impl_->ensure_image_dec().scratch_bytes(h, w)
-                         : impl_->ensure_video_dec().scratch_bytes(t, h, w);
+                         ? vae::ImageDecoder::scratch_bytes(impl_->paths.image_vae, h, w, impl_->vram_budget)
+                         : vae::Decoder::scratch_bytes(
+                               t, h, w,
+                               impl_->paths.is_vae_decode_int4 ? vae::DecodePrecision::int4 : vae::DecodePrecision::int8,
+                               impl_->vram_budget);
   if (audio_mode == AudioMode::generate && audio_t > 0)
-    need = std::max(need, audio_vae::decode_scratch_bytes(impl_->ensure_audio_dec(), audio_t));
+    need = std::max(need, audio_vae::decode_scratch_bytes(audio_t));
   return need;
 }
 

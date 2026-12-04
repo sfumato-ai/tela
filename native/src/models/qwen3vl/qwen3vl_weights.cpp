@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/pinned_uploader.h"
 #include "core/parse.h"
 #include "core/perf.h"
 
@@ -26,7 +27,6 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::size_t k_align = 256;
-constexpr int k_copy_threads = 8;
 constexpr int k_pack_threads = 12;
 constexpr char k_w4_magic[8] = {'H', '3', 'T', 'E', 'W', '4', 'G', '3'};
 constexpr std::uint64_t k_w4_version = 4;
@@ -371,17 +371,13 @@ bool try_load_w4_cache(const fs::path& path, std::byte* dst, std::size_t total, 
       hdr.total_bytes != total || hdr.ckpt_bytes != ckpt_bytes || hdr.ckpt_mtime != ckpt_mtime)
     return false;
 
-  mapped.advise_sequential();
-  const std::byte* payload = mapped.data() + sizeof(hdr);
-  constexpr std::size_t k_chunk = std::size_t(32) << 20;
-  const std::size_t num_chunks = (total + k_chunk - 1) / k_chunk;
-  run_parallel(k_copy_threads, num_chunks, [&](std::size_t c) {
-    const std::size_t off = c * k_chunk;
-    const std::size_t len = std::min(k_chunk, total - off);
-    std::memcpy(dst + off, payload + off, len);
-    mapped.advise_dontneed(sizeof(hdr) + off, len);
-  });
-  mapped.advise_dontneed();
+  const bool was_warm = (mapped.direct_align_bytes() == 0 || mapped.is_cached(sizeof(hdr), total));
+  PinnedUploader loader("text_w4_cache");
+  loader.read_host(dst, ByteSource{mapped.data() + sizeof(hdr), total, &mapped, sizeof(hdr)});
+  if (was_warm) {
+    mapped.advise_dontneed();
+    os::trim_working_set();
+  }
   return true;
 }
 
@@ -461,7 +457,7 @@ AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&&
                                      allow_pageable ? "pageable_bounce" : "mmap_stream"));
   }
   if (!out.host.region && allow_pageable) {
-    out.host.pageable = std::make_unique<Pageable>(out.total);
+    out.host.region = Pinned::unpinned(out.total);
     log("text_weights", std::format("host=pageable gb={:.2f} slot_mb={:.1f} (using pinned bounce staging)",
                                       double(out.total) / 1e9, double(out.host.pieces.slot_bytes) / 1048576.0));
   }
@@ -477,15 +473,6 @@ AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&&
   return out;
 }
 
-}
-
-Pageable::Pageable(std::size_t bytes) : size_(bytes) {
-  if (bytes == 0) throw std::invalid_argument("Pageable: zero size");
-  data_ = static_cast<std::byte*>(os::alloc_host(size_));
-}
-
-Pageable::~Pageable() {
-  if (data_) os::free_host(data_, size_);
 }
 
 Layer layer_at(const std::byte* slot) {
@@ -534,11 +521,17 @@ Host load(const Safetensors& checkpoint) {
     walk_layer(loading, vision_pieces + layer, "model.layers." + std::to_string(layer) + ".");
 
   const std::vector<Job>& jobs = loading.jobs();
-  run_parallel(k_copy_threads, jobs.size(), [&](std::size_t i) {
-    std::memcpy(jobs[i].to, jobs[i].from, jobs[i].bytes);
-    checkpoint.advise_dontneed(jobs[i].from, jobs[i].bytes);
-  });
-  checkpoint.advise_dontneed();
+  std::vector<HostCopy> copies;
+  copies.reserve(jobs.size());
+  for (const Job& job : jobs) copies.push_back({job.to, checkpoint.slice_from_ptr(job.from, job.bytes)});
+  const bool was_warm =
+      (checkpoint.mapped().direct_align_bytes() == 0 || checkpoint.mapped().is_cached(0, checkpoint.mapped().size()));
+  PinnedUploader loader("text_load");
+  loader.read_host_batch(copies);
+  if (was_warm) {
+    checkpoint.advise_dontneed();
+    os::trim_working_set();
+  }
   return std::move(alloc.host);
 }
 
@@ -567,8 +560,11 @@ Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
       for (int r = 0; r < j.rows; r += 1024) slices.push_back({&j, r, std::min(j.rows, r + 1024)});
 
     const std::vector<Job>& copy_jobs = loading.jobs();
-    run_parallel(k_pack_threads, copy_jobs.size(),
-                 [&](std::size_t i) { std::memcpy(copy_jobs[i].to, copy_jobs[i].from, copy_jobs[i].bytes); });
+    std::vector<HostCopy> copies;
+    copies.reserve(copy_jobs.size());
+    for (const Job& job : copy_jobs) copies.push_back({job.to, checkpoint.slice_from_ptr(job.from, job.bytes)});
+    PinnedUploader loader("text_w4_pack");
+    loader.read_host_batch(copies);
     run_parallel(k_pack_threads, slices.size(),
                  [&](std::size_t i) { pack_w4_rows(*slices[i].job, slices[i].row_begin, slices[i].row_end); });
     checkpoint.advise_dontneed();

@@ -555,6 +555,9 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
   std::jthread uploader([&] {
     try {
       CUDA_CHECK(cudaSetDevice(cuda_dev));
+      const bool from_mmap = !e.host.region;
+      bool used_mmap = false;
+      std::vector<DevCopy> batch;
       for (int layer = 0; layer < layers; ++layer) {
         const int s = layer & 1;
         if (layer >= 2) {
@@ -564,18 +567,30 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
           lk.unlock();
           freed[s].wait_on(copy);
         }
-        const bool from_mmap = !e.host.region && !e.host.pageable;
-        for (const Copy& c : e.host.pieces.copies[e.host.vision_piece_count + layer]) {
-          e.uploader->upload(dev[s] + c.offset, c.host, c.bytes, copy);
-          if (from_mmap) e.file.advise_dontneed(c.host, c.bytes);
+        const auto& layer_copies = e.host.pieces.copies[static_cast<std::size_t>(e.host.vision_piece_count + layer)];
+        batch.clear();
+        batch.reserve(layer_copies.size());
+        for (const Copy& c : layer_copies) {
+          if (from_mmap) {
+            const ByteSource src = e.file.slice_from_ptr(c.host, c.bytes);
+            if (!src.file || src.file->direct_align_bytes() == 0 || src.file->is_cached(src.offset_bytes, src.bytes))
+              used_mmap = true;
+            batch.push_back({dev[s] + c.offset, src});
+          } else {
+            batch.push_back({dev[s] + c.offset, {c.host, c.bytes, nullptr, 0}});
+          }
         }
-        if (from_mmap) os::trim_working_set();
+        e.uploader->upload_batch(batch, copy);
         copied[s].record(copy);
         {
           std::lock_guard<std::mutex> lk(mu);
           enqueued = layer + 1;
         }
         cv.notify_all();
+      }
+      if (used_mmap) {
+        e.file.advise_dontneed();
+        os::trim_working_set();
       }
     } catch (...) {
       {

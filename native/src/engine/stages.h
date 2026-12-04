@@ -133,8 +133,31 @@ struct CodecPaths {
   std::optional<bool> is_preload_codecs;
 };
 
+enum class Stage : std::uint8_t { video_dec, image_dec, audio_dec };
+
 class Codecs {
  public:
+  class PrefetchGuard {
+   public:
+    PrefetchGuard() = default;
+    explicit PrefetchGuard(const Codecs* codecs) noexcept : codecs_(codecs) {}
+    ~PrefetchGuard() noexcept { cancel(); }
+    PrefetchGuard(const PrefetchGuard&) = delete;
+    PrefetchGuard& operator=(const PrefetchGuard&) = delete;
+    PrefetchGuard(PrefetchGuard&& other) noexcept : codecs_(std::exchange(other.codecs_, nullptr)) {}
+    PrefetchGuard& operator=(PrefetchGuard&& other) noexcept {
+      if (this != &other) {
+        cancel();
+        codecs_ = std::exchange(other.codecs_, nullptr);
+      }
+      return *this;
+    }
+
+   private:
+    void cancel() noexcept;
+    const Codecs* codecs_ = nullptr;
+  };
+
   explicit Codecs(const CodecPaths& paths);
   ~Codecs();
   Codecs(const Codecs&) = delete;
@@ -161,12 +184,14 @@ class Codecs {
   std::size_t encode_scratch_bytes(const Geometry& geometry, bool need_prompt, bool need_sheet, bool need_guide,
                                    bool need_sound, bool need_keyframes = false) const;
   std::size_t guide_scratch_bytes(const Geometry& geometry) const;
+  [[nodiscard]] PrefetchGuard prefetch(std::span<const Stage> stages, int threads = 4) const;
   std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced) const;
   Decoded decode(const model::Result& result, const model::Request& request, const h3_inputs& inputs,
                  const Geometry& geometry, Arena& arena, cudaStream_t stream,
                  AudioMode audio_mode = AudioMode::forced) const;
 
  private:
+  friend class PrefetchGuard;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

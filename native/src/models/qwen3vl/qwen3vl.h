@@ -47,30 +47,15 @@ inline constexpr int mlp_chunk = 4096;
 
 enum class WeightPrecision : std::uint8_t { int8, int4 };
 
-class Pageable {
- public:
-  explicit Pageable(std::size_t bytes);
-  ~Pageable();
-  Pageable(const Pageable&) = delete;
-  Pageable& operator=(const Pageable&) = delete;
-  std::byte* data() const { return data_; }
-  std::size_t size() const { return size_; }
-
- private:
-  std::byte* data_ = nullptr;
-  std::size_t size_ = 0;
-};
-
 struct Host {
   std::unique_ptr<Pinned> region;
-  std::unique_ptr<Pageable> pageable;
   Pieces pieces;
   WeightPrecision precision = WeightPrecision::int8;
   int vision_piece_count = vision_pieces;
 
   bool is_pinned() const { return region && region->is_pinned(); }
-  std::byte* data() const { return region ? region->data() : pageable ? pageable->data() : nullptr; }
-  std::size_t size() const { return region ? region->size() : pageable ? pageable->size() : 0; }
+  std::byte* data() const { return region ? region->data() : nullptr; }
+  std::size_t size() const { return region ? region->size() : 0; }
 };
 
 struct Layer {

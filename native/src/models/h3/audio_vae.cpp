@@ -410,12 +410,15 @@ std::size_t scratch_bytes(const HostModel& model, int steps) {
   return m.total_bytes();
 }
 
-std::size_t decode_scratch_bytes(const DecoderHostModel& model, int steps) {
+std::size_t decode_scratch_bytes(int steps) {
   if (steps < 1) throw std::invalid_argument("audio_vae::decode_scratch_bytes: steps must be positive");
+  const DecoderLayout layout = measure_decoder_layout();
   nn::Ctx m = nn::Ctx::measure();
-  run_decode(m, model, nullptr, nullptr, steps, nullptr, nullptr);
+  run_decode(m, layout, nullptr, nullptr, steps, nullptr, nullptr);
   return m.total_bytes();
 }
+
+std::size_t decode_scratch_bytes(const DecoderHostModel&, int steps) { return decode_scratch_bytes(steps); }
 
 std::vector<float> encode(const Model& model, const Wave& wave, Crop crop, void* scratch, cudaStream_t stream,
                           std::vector<Stage>* stages) {

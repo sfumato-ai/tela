@@ -132,8 +132,6 @@ nn::CodedTensor coded_view(bool is_int4, void* mem, int rows, int cols, int grou
 }
 
 struct W4WeightConverter {
-  static constexpr std::size_t k_max_elems = std::size_t(k_dec_ff_w1_dim) * k_dec_dim;
-  std::vector<std::int8_t> host_i8;
   std::vector<float> host_s8;
   Arena arena;
   gpu::Stream stream = gpu::Stream::create(true, true);
@@ -150,7 +148,7 @@ struct W4WeightConverter {
     dev_s4 = c.alloc<__half>(k_dec_dim / k_w4_out_group, k_dec_ff_w1_dim).data;
   }
 
-  W4WeightConverter() : host_i8(k_max_elems), host_s8(k_dec_ff_w1_dim) {
+  W4WeightConverter() : host_s8(k_dec_ff_w1_dim) {
     nn::Ctx m = nn::Ctx::measure();
     carve(m);
     arena.resize(m.total_bytes());
@@ -161,11 +159,10 @@ struct W4WeightConverter {
   void load(const Safetensors& st, const std::string& key_prefix, const linear::Weight& w,
             PinnedUploader& uploader) {
     const std::size_t elems = std::size_t(w.rows) * w.cols;
-    expect_tensor(st, key_prefix + ".weight", Dtype::i8, {w.rows, w.cols});
+    const TensorView& wv = expect_tensor(st, key_prefix + ".weight", Dtype::i8, {w.rows, w.cols});
     expect_scale_float(st, key_prefix + ".weight_scale", w.rows);
-    read_into(st, key_prefix + ".weight", host_i8.data(), elems);
     read_into(st, key_prefix + ".weight_scale", host_s8.data(), w.rows);
-    uploader.upload(dev_i8, host_i8.data(), elems, stream);
+    uploader.upload(dev_i8, st.slice(wv), stream);
     CUDA_CHECK(cudaMemcpyAsync(dev_s8, host_s8.data(), std::size_t(w.rows) * sizeof(float),
                                cudaMemcpyHostToDevice, stream));
     linear::int8::dequantize_weight({.codes = dev_i8, .scale = dev_s8, .rows = w.rows, .cols = w.cols},
@@ -1000,8 +997,19 @@ struct Decoder::Impl {
   std::size_t static_bytes = static_weights_bytes(), slot_bytes = 0, layers_base_off_bytes = 0;
   std::array<float, k_latent_channels> latents_mean{}, latents_std{};
   std::unique_ptr<Pinned> pinned;
-  std::unique_ptr<Pinned> pinned_io = try_pin(k_pinned_io_bytes);
-  mutable PinnedUploader uploader{"vae_dec_uploader", k_upload_slot_bytes};
+  mutable std::unique_ptr<Pinned> pinned_io;
+  mutable PinnedUploader uploader;
+
+  explicit Impl(int threads = PinnedUploader::k_default_threads)
+      : uploader("vae_dec_uploader", k_upload_slot_bytes, threads) {}
+
+  void ensure_gpu_ready(bool resident) const {
+    if (!pinned_io) pinned_io = try_pin(k_pinned_io_bytes);
+    if (!resident && pinned && !pinned->is_pinned()) {
+      (void)pinned->pin(layers_base_off_bytes, std::size_t(k_dec_layers) * slot_bytes,
+                        std::size_t(512) << 20, "vae_dec_pin");
+    }
+  }
 
   Pieces build_tileshare_pieces(int chunks, int tile_groups, int k_split) const {
     Pieces p;
@@ -1142,70 +1150,101 @@ struct Decoder::Impl {
                    new_strip, out_y, out_x, pers.dev_tiles_px, 0, p.total_tiles, c.stream);
     emit_chunk_temporal(c, st, ch, bb.canvas.data, part0_len, part1_len);
   }
+
+  bool populate_host(const std::filesystem::path& checkpoint, DecodePrecision precision,
+                     const std::atomic<bool>* cancel) {
+    auto cancelled = [&] { return cancel && cancel->load(std::memory_order_acquire); };
+    if (cancelled()) return false;
+    is_int4 = (precision == DecodePrecision::int4);
+    slot_bytes = layer_slot_bytes(is_int4);
+    layers_base_off_bytes = round_up(static_bytes, std::size_t(256));
+    const std::size_t total_bytes = layers_base_off_bytes + std::size_t(k_dec_layers) * slot_bytes;
+    pinned = Pinned::unpinned(total_bytes);
+
+    const Safetensors st(checkpoint);
+    load_float(st, "latents_mean", {k_latent_channels}, latents_mean.data(), k_latent_channels);
+    load_float(st, "latents_std", {k_latent_channels}, latents_std.data(), k_latent_channels);
+
+    Bump sb = Bump::over(pinned->data(), static_bytes);
+    const StaticWeights sw = carve_static(sb);
+    load_float(st, "post_quant_conv.weight", {k_latent_channels, k_latent_channels, 1, 1, 1}, sw.post_q_w,
+               std::size_t(k_latent_channels) * k_latent_channels);
+    load_float(st, "post_quant_conv.bias", {k_latent_channels}, sw.post_q_b, k_latent_channels);
+    {
+      std::vector<float> tmp_emb(std::size_t(k_dec_dim) * k_latent_channels);
+      load_float(st, "decoder.x_embedder.weight", {k_dec_dim, k_latent_channels}, tmp_emb.data(), tmp_emb.size());
+      for (int ch = 0; ch < k_dec_dim; ++ch)
+        for (int c = 0; c < k_latent_channels; ++c)
+          sw.x_emb_w[std::size_t(c) * k_dec_dim + ch] = tmp_emb[std::size_t(ch) * k_latent_channels + c];
+    }
+    load_float(st, "decoder.x_embedder.bias", {k_dec_dim}, sw.x_emb_b, k_dec_dim);
+    load_float(st, "decoder.register_tokens", {1, k_dec_reg_tokens, k_dec_dim}, sw.reg_tokens,
+               std::size_t(k_dec_reg_tokens) * k_dec_dim);
+    load_float(st, "decoder.norm_out.weight", {k_dec_dim}, sw.norm_out_w, k_dec_dim);
+    load_float(st, "decoder.norm_out.bias", {k_dec_dim}, sw.norm_out_b, k_dec_dim);
+    load_float(st, "decoder.proj_out.weight", {k_dec_proj_out_dim, k_dec_dim}, sw.proj_out_w,
+               std::size_t(k_dec_proj_out_dim) * k_dec_dim);
+    load_float(st, "decoder.proj_out.bias", {k_dec_proj_out_dim}, sw.proj_out_b, k_dec_proj_out_dim);
+
+    std::unique_ptr<W4WeightConverter> w4_conv;
+    if (is_int4) w4_conv = std::make_unique<W4WeightConverter>();
+
+    std::vector<HostCopy> batch;
+    batch.reserve(64);
+    for (int l = 0; l < k_dec_layers; ++l) {
+      if (cancelled()) return false;
+      const std::string p = "decoder.transformer_blocks." + std::to_string(l);
+      load_float(st, p + ".norm1.weight", {k_dec_dim}, sw.norm1 + std::size_t(l) * k_dec_dim, k_dec_dim);
+      load_float(st, p + ".norm2.weight", {k_dec_dim}, sw.norm2 + std::size_t(l) * k_dec_dim, k_dec_dim);
+      load_float(st, p + ".scale1", {k_dec_dim}, sw.scale1 + std::size_t(l) * k_dec_dim, k_dec_dim);
+      load_float(st, p + ".scale2", {k_dec_dim}, sw.scale2 + std::size_t(l) * k_dec_dim, k_dec_dim);
+
+      Bump lb = Bump::over(pinned->data() + layers_base_off_bytes + std::size_t(l) * slot_bytes, slot_bytes);
+      const Layer lw = carve_layer(lb, is_int4);
+      auto load_lin = [&](const char* sub, const nn::Linear& lin) {
+        const linear::Weight& w = lin.w;
+        const std::string key = p + sub;
+        const TensorView& bv = expect_float(st, key + ".bias", {w.rows});
+        if (bv.dtype == Dtype::bf16) batch.push_back({const_cast<__nv_bfloat16*>(w.bias), st.slice(bv)});
+        else read_into(st, key + ".bias", const_cast<__nv_bfloat16*>(w.bias), static_cast<std::size_t>(w.rows));
+        if (w4_conv) {
+          w4_conv->load(st, key, w, uploader);
+        } else {
+          const TensorView& wv = expect_tensor(st, key + ".weight", Dtype::i8, {w.rows, w.cols});
+          expect_scale_float(st, key + ".weight_scale", w.rows);
+          const TensorView& sv = st.at(key + ".weight_scale");
+          batch.push_back({w.codes, st.slice(wv)});
+          if (sv.dtype == Dtype::f32) batch.push_back({w.scale, st.slice(sv)});
+          else read_into(st, key + ".weight_scale", w.scale, static_cast<std::size_t>(w.rows));
+        }
+      };
+      load_lin(".attn.to_qkv", lw.qkv);
+      load_lin(".attn.to_out", lw.out);
+      load_lin(".ff.w1", lw.w1);
+      load_lin(".ff.w2", lw.w2);
+      if (!batch.empty() && ((l + 1) % 4 == 0 || l + 1 == k_dec_layers)) {
+        uploader.read_host_batch(batch);
+        batch.clear();
+      }
+    }
+    return !cancelled();
+  }
 };
+
+Decoder::Decoder(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
 Decoder::Decoder(const std::filesystem::path& checkpoint, DecodePrecision precision)
     : impl_(std::make_unique<Impl>()) {
-  impl_->is_int4 = (precision == DecodePrecision::int4);
-  impl_->slot_bytes = layer_slot_bytes(impl_->is_int4);
-  const Safetensors st(checkpoint);
-  load_float(st, "latents_mean", {k_latent_channels}, impl_->latents_mean.data(), k_latent_channels);
-  load_float(st, "latents_std", {k_latent_channels}, impl_->latents_std.data(), k_latent_channels);
+  (void)impl_->populate_host(checkpoint, precision, nullptr);
+}
 
-  impl_->layers_base_off_bytes = round_up(impl_->static_bytes, std::size_t(256));
-  impl_->pinned = try_pin(impl_->layers_base_off_bytes + std::size_t(k_dec_layers) * impl_->slot_bytes);
-  Bump sb = Bump::over(impl_->pinned->data(), impl_->static_bytes);
-  const StaticWeights sw = carve_static(sb);
-  load_float(st, "post_quant_conv.weight", {k_latent_channels, k_latent_channels, 1, 1, 1}, sw.post_q_w,
-             std::size_t(k_latent_channels) * k_latent_channels);
-  load_float(st, "post_quant_conv.bias", {k_latent_channels}, sw.post_q_b, k_latent_channels);
-  {
-    std::vector<float> tmp_emb(std::size_t(k_dec_dim) * k_latent_channels);
-    load_float(st, "decoder.x_embedder.weight", {k_dec_dim, k_latent_channels}, tmp_emb.data(), tmp_emb.size());
-    for (int ch = 0; ch < k_dec_dim; ++ch)
-      for (int c = 0; c < k_latent_channels; ++c)
-        sw.x_emb_w[std::size_t(c) * k_dec_dim + ch] = tmp_emb[std::size_t(ch) * k_latent_channels + c];
-  }
-  load_float(st, "decoder.x_embedder.bias", {k_dec_dim}, sw.x_emb_b, k_dec_dim);
-  load_float(st, "decoder.register_tokens", {1, k_dec_reg_tokens, k_dec_dim}, sw.reg_tokens,
-             std::size_t(k_dec_reg_tokens) * k_dec_dim);
-  load_float(st, "decoder.norm_out.weight", {k_dec_dim}, sw.norm_out_w, k_dec_dim);
-  load_float(st, "decoder.norm_out.bias", {k_dec_dim}, sw.norm_out_b, k_dec_dim);
-  load_float(st, "decoder.proj_out.weight", {k_dec_proj_out_dim, k_dec_dim}, sw.proj_out_w,
-             std::size_t(k_dec_proj_out_dim) * k_dec_dim);
-  load_float(st, "decoder.proj_out.bias", {k_dec_proj_out_dim}, sw.proj_out_b, k_dec_proj_out_dim);
-
-  std::unique_ptr<W4WeightConverter> w4_conv;
-  if (impl_->is_int4) w4_conv = std::make_unique<W4WeightConverter>();
-
-  for (int l = 0; l < k_dec_layers; ++l) {
-    const std::string p = "decoder.transformer_blocks." + std::to_string(l);
-    load_float(st, p + ".norm1.weight", {k_dec_dim}, sw.norm1 + std::size_t(l) * k_dec_dim, k_dec_dim);
-    load_float(st, p + ".norm2.weight", {k_dec_dim}, sw.norm2 + std::size_t(l) * k_dec_dim, k_dec_dim);
-    load_float(st, p + ".scale1", {k_dec_dim}, sw.scale1 + std::size_t(l) * k_dec_dim, k_dec_dim);
-    load_float(st, p + ".scale2", {k_dec_dim}, sw.scale2 + std::size_t(l) * k_dec_dim, k_dec_dim);
-
-    Bump lb = Bump::over(impl_->pinned->data() + impl_->layers_base_off_bytes + std::size_t(l) * impl_->slot_bytes,
-                         impl_->slot_bytes);
-    const Layer lw = carve_layer(lb, impl_->is_int4);
-    auto load_lin = [&](const char* sub, const nn::Linear& lin) {
-      const linear::Weight& w = lin.w;
-      const std::string key = p + sub;
-      load_float(st, key + ".bias", {w.rows}, const_cast<__nv_bfloat16*>(w.bias), w.rows);
-      if (w4_conv) {
-        w4_conv->load(st, key, w, impl_->uploader);
-      } else {
-        expect_tensor(st, key + ".weight", Dtype::i8, {w.rows, w.cols});
-        expect_scale_float(st, key + ".weight_scale", w.rows);
-        read_into(st, key + ".weight", static_cast<std::int8_t*>(w.codes), std::size_t(w.rows) * w.cols);
-        read_into(st, key + ".weight_scale", w.scale, w.rows);
-      }
-    };
-    load_lin(".attn.to_qkv", lw.qkv);
-    load_lin(".attn.to_out", lw.out);
-    load_lin(".ff.w1", lw.w1);
-    load_lin(".ff.w2", lw.w2);
-  }
+std::unique_ptr<Decoder> Decoder::load_host(const std::filesystem::path& checkpoint, DecodePrecision precision,
+                                            int threads, const std::atomic<bool>* cancel) {
+  if (precision == DecodePrecision::int4)
+    throw std::invalid_argument("vae::Decoder::load_host: int4 conversion requires GPU");
+  auto impl = std::make_unique<Impl>(threads);
+  if (!impl->populate_host(checkpoint, precision, cancel)) return nullptr;
+  return std::unique_ptr<Decoder>(new Decoder(std::move(impl)));
 }
 
 Decoder::~Decoder() = default;
@@ -1226,10 +1265,20 @@ int Decoder::output_frames(int latent_t) {
   return total + final_overlap - decode_temporal_pad_frames(z_len, pad);
 }
 
-std::size_t Decoder::scratch_bytes(int t, int h, int w) const {
-  return select_decode_choice(t, h, w, impl_->static_bytes, impl_->slot_bytes, impl_->is_int4,
-                              impl_->vram_budget_bytes, false)
+std::size_t Decoder::host_bytes(DecodePrecision precision) noexcept {
+  const bool is_int4 = (precision == DecodePrecision::int4);
+  return round_up(static_weights_bytes(), std::size_t(256)) + std::size_t(k_dec_layers) * layer_slot_bytes(is_int4);
+}
+
+std::size_t Decoder::scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget) {
+  const bool is_int4 = (precision == DecodePrecision::int4);
+  return select_decode_choice(t, h, w, static_weights_bytes(), layer_slot_bytes(is_int4), is_int4, vram_budget, false)
       .bytes;
+}
+
+std::size_t Decoder::scratch_bytes(int t, int h, int w) const {
+  return Decoder::scratch_bytes(t, h, w, impl_->is_int4 ? DecodePrecision::int4 : DecodePrecision::int8,
+                                impl_->vram_budget_bytes);
 }
 
 DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, void* scratch, std::size_t scratch_bytes,
@@ -1239,6 +1288,7 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
       impl_->vram_budget_bytes > 0 ? std::min(impl_->vram_budget_bytes, scratch_bytes) : scratch_bytes;
   const bool resident =
       limit_bytes >= measure_decode(p, impl_->static_bytes, impl_->slot_bytes, true, impl_->is_int4, false);
+  impl_->ensure_gpu_ready(resident);
   gpu::StreamSyncGuard stream_guard{stream};
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
   const PersistentDecode pers =
@@ -1280,6 +1330,7 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
   if (!p.tileshare && p.total_tiles > 1)
     log("[tela:perf]", "event=vae_tileshare_fallback reason=vram_budget impact=independent_tiles");
   const bool resident = choice.resident;
+  impl_->ensure_gpu_ready(resident);
 
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
   const PersistentDecode pers =
