@@ -7,12 +7,13 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #  include <immintrin.h>
-#  if defined(_MSC_VER)
+#  if defined(_MSC_VER) && !defined(__clang__)
 #    include <intrin.h>
 #  endif
 #endif
@@ -59,8 +60,10 @@ std::size_t host_mem_override_bytes() noexcept {
 
 #if defined(__x86_64__) || defined(_M_X64)
 bool detect_avx2() noexcept {
-#  if defined(_MSC_VER)
+#  if defined(_MSC_VER) && !defined(__clang__)
   int regs[4] = {};
+  __cpuid(regs, 0);
+  if (regs[0] < 7) return false;
   __cpuid(regs, 1);
   const bool osxsave = (regs[2] & (1 << 27)) != 0;
   const bool avx = (regs[2] & (1 << 28)) != 0;
@@ -74,7 +77,7 @@ bool detect_avx2() noexcept {
 #  endif
 }
 
-#  if defined(_MSC_VER)
+#  if defined(_MSC_VER) && !defined(__clang__)
 __declspec(noinline)
 #  else
 [[gnu::noinline, gnu::target("avx2")]]
@@ -149,6 +152,12 @@ void copy_nt_sse2(std::byte* d, const std::byte* s, std::size_t n) noexcept {
 #ifndef _WIN32
 std::size_t round_up_page(std::size_t bytes) noexcept {
   const std::size_t pg = page_size_bytes();
+  return (bytes + pg - 1) / pg * pg;
+}
+
+std::size_t round_up_page_checked(std::size_t bytes) {
+  const std::size_t pg = page_size_bytes();
+  if (bytes > std::numeric_limits<std::size_t>::max() - (pg - 1)) throw std::bad_alloc();
   return (bytes + pg - 1) / pg * pg;
 }
 
@@ -244,6 +253,7 @@ struct MappedFile::DirectState {
 MappedFile::MappedFile() noexcept = default;
 
 MappedFile::MappedFile(const fs::path& path) : path_(path) {
+  auto direct = std::make_unique<DirectState>();
 #ifdef _WIN32
   HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                             FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -304,7 +314,7 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
   data_ = static_cast<const std::byte*>(view);
   fd_ = -1;
 #endif
-  direct_ = std::make_unique<DirectState>();
+  direct_ = std::move(direct);
 }
 
 MappedFile::~MappedFile() { close(); }
@@ -417,7 +427,7 @@ bool MappedFile::is_cached(std::size_t offset_bytes, std::size_t bytes) const no
       (void)sink;
       const auto elapsed_ns = static_cast<std::uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
-      direct_->warm_cached = elapsed_ns * (std::size_t(1) << 20) < 250000ULL * probe_bytes;
+      direct_->warm_cached = elapsed_ns * (std::size_t(1) << 20) < 600000ULL * probe_bytes;
     } catch (...) {
       direct_->warm_cached = true;
     }
@@ -527,36 +537,30 @@ void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst
     ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
     ov.hEvent = ev.handle;
     DWORD got = 0;
-    const BOOL ok = ReadFile(h, static_cast<std::byte*>(aligned_dst) + done, static_cast<DWORD>(req), &got, &ov);
-    if (!ok) {
-      const DWORD err = GetLastError();
-      if (err == ERROR_IO_PENDING) {
-        if (!GetOverlappedResult(h, &ov, &got, TRUE)) {
-          const DWORD oerr = GetLastError();
-          if (oerr == ERROR_HANDLE_EOF && done + got >= expected) {
-            done += got;
-            break;
-          }
-          throw std::runtime_error(path_.string() + ": GetOverlappedResult failed (win32 error " +
-                                   std::to_string(oerr) + ")");
-        }
-      } else if (err == ERROR_HANDLE_EOF) {
-        if (done + got >= expected) {
-          done += got;
-          break;
-        }
-        throw std::runtime_error(path_.string() + ": unexpected EOF in read_direct");
-      } else if (err == ERROR_INVALID_PARAMETER) {
+    const BOOL ok = ReadFile(h, static_cast<std::byte*>(aligned_dst) + done, static_cast<DWORD>(req), nullptr, &ov);
+    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    if (ok || err == ERROR_IO_PENDING) {
+      err = GetOverlappedResult(h, &ov, &got, TRUE) ? ERROR_SUCCESS : GetLastError();
+    }
+    if (err != ERROR_SUCCESS) {
+      if (err == ERROR_HANDLE_EOF && done + got >= expected) {
+        done += got;
+        break;
+      }
+      if (err == ERROR_INVALID_PARAMETER) {
         direct_->align_bytes.store(0, std::memory_order_release);
         fallback_copy(done);
         return;
-      } else {
-        throw std::runtime_error(path_.string() + ": ReadFile NO_BUFFERING failed (win32 error " +
-                                 std::to_string(err) + ")");
       }
+      throw std::runtime_error(path_.string() + ": ReadFile NO_BUFFERING failed (win32 error " +
+                               std::to_string(err) + ")");
     }
     if (got == 0) throw std::runtime_error(path_.string() + ": unexpected short read in read_direct");
     done += got;
+    if (done < expected && (done & (align - 1)) != 0) {
+      fallback_copy(done);
+      return;
+    }
   }
 #else
   const int fd = direct_->direct_fd;
@@ -572,6 +576,10 @@ void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst
         ::pread(fd, static_cast<std::byte*>(aligned_dst) + done, req, static_cast<off_t>(aligned_offset_bytes + done));
     if (n > 0) {
       done += static_cast<std::size_t>(n);
+      if (done < expected && (done & (align - 1)) != 0) {
+        fallback_copy(done);
+        return;
+      }
       continue;
     }
     if (n == 0) throw std::runtime_error(path_.string() + ": unexpected EOF in read_direct");
@@ -787,7 +795,7 @@ void* alloc_host(std::size_t bytes) {
   if (!ptr) throw std::runtime_error("alloc_host: VirtualAlloc of " + std::to_string(bytes) + " bytes failed");
   return ptr;
 #else
-  const std::size_t mapped = round_up_page(bytes);
+  const std::size_t mapped = round_up_page_checked(bytes);
   void* ptr = ::mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (ptr == MAP_FAILED) throw std::runtime_error("alloc_host: mmap of " + std::to_string(mapped) + " bytes failed");
 #  ifdef MADV_NOHUGEPAGE

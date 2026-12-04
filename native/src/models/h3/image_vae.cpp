@@ -181,7 +181,7 @@ void run_decode(nn::Ctx& c, const ImagePlan& p, std::size_t static_bytes, std::s
     Bump sb = Bump::over(weights_base, static_bytes);
     sw = carve_static(sb, layers);
     const std::size_t up_bytes = p.resident ? (static_bytes + std::size_t(layers) * layer_bytes) : static_bytes;
-    CUDA_CHECK(cudaMemcpyAsync(weights_base, host_weights, up_bytes, cudaMemcpyHostToDevice, c.stream));
+    uploader->upload(weights_base, host_weights, up_bytes, c.stream);
     uploader->upload(dev_latent.data, latent, dev_latent.bytes(), c.stream);
     for (int i = 0; i < p.ny; ++i) {
       for (int j = 0; j < p.nx; ++j) {

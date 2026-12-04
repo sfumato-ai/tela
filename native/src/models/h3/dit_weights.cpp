@@ -128,10 +128,7 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
       *weight = wrap_weight(dst, Format::bf16, lin.rows, lin.cols);
     }
   }
-  if (!host_batch.empty()) {
-    if (l.uploader) l.uploader->read_host_batch(host_batch);
-    else for (const HostCopy& c : host_batch) os::copy_stream(c.dst_host, c.src.data, c.src.bytes);
-  }
+  if (!host_batch.empty()) read_host_batch(l, host_batch);
 }
 
 }
@@ -191,7 +188,7 @@ bool has_tensor(const Load& l, std::string_view rel_name) {
 
 void upload(const Load& l, void* to, const ByteSource& src) {
   if (src.bytes == 0) return;
-  if (l.block_host_dst) {
+  if (l.block_host_direct) {
     if (src.file && l.block_host_copies) {
       l.block_host_copies->push_back({to, src});
     } else {
@@ -199,8 +196,25 @@ void upload(const Load& l, void* to, const ByteSource& src) {
     }
     return;
   }
+  if (l.block_dev_copies && src.file) {
+    l.block_dev_copies->push_back({to, src});
+    return;
+  }
   if (l.uploader) l.uploader->upload(to, src, l.stream);
   else CUDA_CHECK(cudaMemcpyAsync(to, src.data, src.bytes, cudaMemcpyHostToDevice, l.stream));
+}
+
+void read_host_batch(const Load& l, std::span<const HostCopy> copies) {
+  if (copies.empty()) return;
+  if (l.uploader) {
+    l.uploader->read_host_batch(copies);
+    return;
+  }
+  for (const HostCopy& c : copies) {
+    if (c.src.bytes == 0) continue;
+    const void* ptr = c.src.data ? c.src.data : (c.src.file ? c.src.file->data() + c.src.offset_bytes : nullptr);
+    os::copy_stream(c.dst_host, ptr, c.src.bytes);
+  }
 }
 
 void upload(const Load& l, void* to, const void* from, std::size_t bytes) {
@@ -306,18 +320,20 @@ void load_block_header(const Load& l, int i, Block& block) {
 void finish_block(Model& model, Load& l, int i, std::byte* stage_buf) {
   Weights& w = model.weights;
   w.block_bytes[i] = model.heap.used() - w.block_offset[i];
-  auto flush_host_copies = [&] {
+  if (l.block_dev_copies && !l.block_dev_copies->empty()) {
+    upload_batch(l, *l.block_dev_copies);
+    l.block_dev_copies->clear();
+    l.block_dev_copies = nullptr;
+  }
+  if (l.block_host_direct) {
     if (l.block_host_copies && !l.block_host_copies->empty()) {
-      if (l.uploader) l.uploader->read_host_batch(*l.block_host_copies);
-      else for (const HostCopy& c : *l.block_host_copies) os::copy_stream(c.dst_host, c.src.data, c.src.bytes);
+      read_host_batch(l, *l.block_host_copies);
       l.block_host_copies->clear();
     }
-  };
-  if (l.block_host_dst) {
-    flush_host_copies();
-    w.blocks[i] =
-        rebase_block(w.blocks[i], std::uintptr_t(l.block_host_dst), model.heap.base_address() + w.block_offset[i]);
-    l.block_host_dst = nullptr;
+    std::byte* host_blk = model.heap.host_mut_at(w.block_offset[i]);
+    w.blocks[i] = rebase_block(w.blocks[i], reinterpret_cast<std::uintptr_t>(host_blk),
+                               model.heap.base_address() + w.block_offset[i]);
+    l.block_host_direct = false;
     l.block_host_copies = nullptr;
   } else if (l.block_stage) {
     std::byte* host_blk = model.heap.host_mut_at(w.block_offset[i]);
@@ -326,12 +342,21 @@ void finish_block(Model& model, Load& l, int i, std::byte* stage_buf) {
         if (len > 0) CUDA_CHECK(cudaMemcpyAsync(host_blk + off, stage_buf + off, len, cudaMemcpyDeviceToHost, l.stream));
       }
       l.block_d2h_ranges->clear();
-      flush_host_copies();
+      if (l.block_host_copies && !l.block_host_copies->empty()) {
+        try {
+          read_host_batch(l, *l.block_host_copies);
+        } catch (...) {
+          gpu::drain_teardown(l.stream);
+          throw;
+        }
+        l.block_host_copies->clear();
+      }
     } else {
       CUDA_CHECK(cudaMemcpyAsync(host_blk, stage_buf, w.block_bytes[i], cudaMemcpyDeviceToHost, l.stream));
     }
     gpu::sync_download(l.stream);
-    w.blocks[i] = rebase_block(w.blocks[i], std::uintptr_t(stage_buf), model.heap.base_address() + w.block_offset[i]);
+    w.blocks[i] = rebase_block(w.blocks[i], reinterpret_cast<std::uintptr_t>(stage_buf),
+                               model.heap.base_address() + w.block_offset[i]);
     l.block_stage = nullptr;
     l.block_d2h_ranges = nullptr;
     l.block_host_copies = nullptr;

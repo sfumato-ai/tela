@@ -37,7 +37,7 @@ class PinnedUploader {
   static constexpr std::size_t k_headroom_bytes = std::size_t(512) << 20;
   static constexpr std::size_t k_direct_align = 4096;
   static constexpr std::size_t k_coalesce_gap_bytes = std::size_t(64) << 10;
-  static constexpr std::size_t k_host_bounce_bytes = std::size_t(8) << 20;
+  static constexpr std::size_t k_host_bounce_bytes = std::size_t(16) << 20;
   static constexpr int k_default_threads = 4;
 
   explicit PinnedUploader(const char* note_tag = "uploader_unpinned",
@@ -59,15 +59,24 @@ class PinnedUploader {
 
  private:
   enum class JobKind : std::uint8_t { copy_warm, read_direct };
+  struct Job {
+    JobKind kind = JobKind::copy_warm;
+    std::byte* dst = nullptr;
+    const std::byte* src = nullptr;
+    const os::MappedFile* file = nullptr;
+    std::size_t file_off = 0;
+    std::size_t bytes = 0;
+    std::size_t align = 64;
+  };
 
   bool ensure_gpu();
   std::byte* ensure_host_bounce();
   std::byte* acquire_slot();
   void submit_slot(cudaStream_t stream);
+  void record_or_sync_slot(cudaStream_t stream) noexcept;
   std::size_t fill_from_file(std::byte* dst, const os::MappedFile* file, std::size_t span_start,
                              std::size_t span_bytes, std::size_t align);
-  void run_job(JobKind kind, std::byte* dst, const std::byte* src, const os::MappedFile* file,
-               std::size_t file_off, std::size_t bytes, std::size_t align);
+  void run_job(const Job& job);
   void worker_loop(int tid);
   void release_gpu() noexcept;
   void release() noexcept;
@@ -87,13 +96,7 @@ class PinnedUploader {
   std::mutex mu_;
   std::condition_variable cv_;
   std::condition_variable done_cv_;
-  JobKind job_kind_ = JobKind::copy_warm;
-  std::byte* job_dst_ = nullptr;
-  const std::byte* job_src_ = nullptr;
-  const os::MappedFile* job_file_ = nullptr;
-  std::size_t job_file_off_ = 0;
-  std::size_t job_bytes_ = 0;
-  std::size_t job_align_ = 64;
+  Job job_{};
   std::exception_ptr job_err_;
   std::uint64_t gen_ = 0;
   int pending_ = 0;

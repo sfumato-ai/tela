@@ -140,7 +140,7 @@ void verify_direct_file(const fs::path& dir, const char* label, bool expect_dire
   std::error_code ec;
   if (!fs::is_directory(dir, ec)) return;
   const fs::path file = dir / ("tela_core_os_direct_" + std::to_string(os::process_id()) + "_" + label + ".bin");
-  constexpr std::size_t k_file_bytes = 65536 + 137;
+  constexpr std::size_t k_file_bytes = (std::size_t(2) << 20) + 137;
   std::vector<std::uint8_t> payload(k_file_bytes);
   for (std::size_t i = 0; i < k_file_bytes; ++i) payload[i] = static_cast<std::uint8_t>((i * 73 + 9) & 0xff);
   {

@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 
@@ -26,6 +28,7 @@ bool within_pin_limit(std::size_t bytes) {
 Pinned::Pinned(std::size_t bytes, UnpinnedTag) {
   if (bytes == 0) throw std::invalid_argument("Pinned: size must be nonzero");
   const std::size_t page = os::page_size_bytes();
+  if (bytes > std::numeric_limits<std::size_t>::max() - (page - 1)) throw std::bad_alloc();
   size_ = (bytes + page - 1) / page * page;
   data_ = static_cast<std::byte*>(os::alloc_host(size_));
 }

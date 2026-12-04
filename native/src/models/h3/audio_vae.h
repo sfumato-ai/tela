@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "models/common/resample.h"
 
@@ -126,6 +127,7 @@ struct DecoderLayout {
 
 struct DecoderHostModel : DecoderLayout {
   std::unique_ptr<Pinned> pinned;
+  mutable PinnedUploader uploader;
 
   explicit DecoderHostModel(const std::filesystem::path& checkpoint, Math math = Math::fp32);
   DecoderHostModel(const DecoderHostModel&) = delete;
@@ -137,7 +139,8 @@ struct DecoderHostModel : DecoderLayout {
 
  private:
   struct EmptyTag {};
-  explicit DecoderHostModel(EmptyTag) noexcept {}
+  explicit DecoderHostModel(EmptyTag, int threads)
+      : uploader("audio_vae_upload", std::size_t(32) << 20, threads) {}
 };
 
 DecoderLayout measure_decoder_layout(Math math = Math::fp32) noexcept;

@@ -29,7 +29,7 @@ namespace fs = std::filesystem;
 constexpr std::size_t k_align = 256;
 constexpr int k_pack_threads = 12;
 constexpr char k_w4_magic[8] = {'H', '3', 'T', 'E', 'W', '4', 'G', '3'};
-constexpr std::uint64_t k_w4_version = 4;
+constexpr std::uint64_t k_w4_version = 5;
 
 static_assert(q_heads * head_dim * hidden % k_align == 0 && kv_heads * head_dim * hidden % k_align == 0 &&
               std::size_t(ffn) * hidden % k_align == 0 && q_heads * head_dim * 4 % k_align == 0 &&
@@ -335,9 +335,9 @@ void pack_w4_rows(const W4Job& job, int row_begin, int row_end) {
 
 struct W4CacheHeader {
   char magic[8];
-  std::uint64_t version, total_bytes, ckpt_bytes, ckpt_mtime, pad[3];
+  std::uint64_t version, total_bytes, ckpt_bytes, ckpt_mtime, pad[507];
 };
-static_assert(sizeof(W4CacheHeader) == 64);
+static_assert(sizeof(W4CacheHeader) == 4096);
 
 fs::path w4_cache_path(const fs::path& ckpt_path, std::uint64_t& ckpt_bytes, std::uint64_t& ckpt_mtime) {
   ckpt_bytes = ckpt_mtime = 0;
@@ -351,7 +351,7 @@ fs::path w4_cache_path(const fs::path& ckpt_path, std::uint64_t& ckpt_bytes, std
 
   const fs::path root = parse::default_cache_dir();
   if (root.empty()) return {};
-  return root / "text-w4a16" / (ckpt_path.stem().string() + "_w4g32_v4_" + std::to_string(ckpt_bytes) + ".bin");
+  return root / "text-w4a16" / (ckpt_path.stem().string() + "_w4g32_v5_" + std::to_string(ckpt_bytes) + ".bin");
 }
 
 bool try_load_w4_cache(const fs::path& path, std::byte* dst, std::size_t total, std::uint64_t ckpt_bytes,
@@ -524,11 +524,18 @@ Host load(const Safetensors& checkpoint) {
   std::vector<HostCopy> copies;
   copies.reserve(jobs.size());
   for (const Job& job : jobs) copies.push_back({job.to, checkpoint.slice_from_ptr(job.from, job.bytes)});
-  const bool was_warm =
-      (checkpoint.mapped().direct_align_bytes() == 0 || checkpoint.mapped().is_cached(0, checkpoint.mapped().size()));
+  bool used_mmap = (checkpoint.mapped().direct_align_bytes() == 0);
+  if (!used_mmap) {
+    for (const HostCopy& c : copies) {
+      if (!c.src.file || c.src.file->is_cached(c.src.offset_bytes, c.src.bytes)) {
+        used_mmap = true;
+        break;
+      }
+    }
+  }
   PinnedUploader loader("text_load");
   loader.read_host_batch(copies);
-  if (was_warm) {
+  if (used_mmap) {
     checkpoint.advise_dontneed();
     os::trim_working_set();
   }

@@ -155,17 +155,28 @@ struct Codecs::Impl {
   }
 
   void cancel_and_drain() const noexcept {
-    if (prefetch_cancel) prefetch_cancel->store(true, std::memory_order_release);
-    drain_future(prefetch_fut);
-    prefetch_cancel.reset();
+    std::shared_ptr<std::atomic<bool>> cancel;
+    std::optional<std::future<PrefetchResult>> fut;
+    {
+      std::lock_guard<std::mutex> lock(state_mu);
+      cancel = std::move(prefetch_cancel);
+      fut = std::move(prefetch_fut);
+      prefetch_fut.reset();
+    }
+    if (cancel) cancel->store(true, std::memory_order_release);
+    drain_future(fut);
   }
 
   void consume_prefetch() const {
-    if (!prefetch_fut) return;
-    std::future<PrefetchResult> fut = std::move(*prefetch_fut);
-    prefetch_fut.reset();
-    prefetch_cancel.reset();
-    PrefetchResult res = fut.get();
+    std::optional<std::future<PrefetchResult>> fut;
+    {
+      std::lock_guard<std::mutex> lock(state_mu);
+      if (!prefetch_fut) return;
+      fut = std::move(prefetch_fut);
+      prefetch_fut.reset();
+      prefetch_cancel.reset();
+    }
+    PrefetchResult res = fut->get();
     std::lock_guard<std::mutex> lock(state_mu);
     if (res.video_dec && !video_dec) {
       res.video_dec->set_vram_budget(vram_budget);
@@ -694,8 +705,7 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
   if (avail_bytes > 0 && avail_bytes < total_bytes + k_prefetch_headroom_bytes) return {};
 
   auto cancel = std::make_shared<std::atomic<bool>>(false);
-  impl_->prefetch_cancel = cancel;
-  impl_->prefetch_fut = std::async(
+  auto fut = std::async(
       std::launch::async,
       [todo = std::move(todo), paths = impl_->paths, threads, cancel]() -> Impl::PrefetchResult {
         Impl::PrefetchResult res;
@@ -710,6 +720,11 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
         }
         return res;
       });
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mu);
+    impl_->prefetch_cancel = std::move(cancel);
+    impl_->prefetch_fut = std::move(fut);
+  }
   return PrefetchGuard(this);
 }
 

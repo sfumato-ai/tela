@@ -357,13 +357,15 @@ void run_decode_chunk(nn::Ctx& c, const DecoderLayout& model, const float* devic
   }
 }
 
-void run_decode(nn::Ctx& c, const DecoderLayout& model, const std::byte* host_weights, const float* latent, int steps,
-                std::vector<float>* chunk_lat_host, std::vector<float>* pcm_out) {
+void run_decode(nn::Ctx& c, const DecoderLayout& model, const std::byte* host_weights, PinnedUploader* uploader,
+                const float* latent, int steps, std::vector<float>* chunk_lat_host, std::vector<float>* pcm_out) {
   const nn::Workspace w = c.alloc_ws(model.weight_bytes, k_weights_align_bytes);
   const nn::Workspace ws = c.alloc_ws(k_workspace_bytes);
   const auto* device = static_cast<const float*>(w.data);
-  if (!c.is_measuring())
-    CUDA_CHECK(cudaMemcpyAsync(w.data, host_weights, model.weight_bytes, cudaMemcpyHostToDevice, c.stream));
+  if (!c.is_measuring()) {
+    if (uploader) uploader->upload(w.data, host_weights, model.weight_bytes, c.stream);
+    else CUDA_CHECK(cudaMemcpyAsync(w.data, host_weights, model.weight_bytes, cudaMemcpyHostToDevice, c.stream));
+  }
 
   const int chunk_steps_max = std::min(steps, k_max_dec_chunk_steps);
   if (c.is_measuring()) {
@@ -414,7 +416,7 @@ std::size_t decode_scratch_bytes(int steps) {
   if (steps < 1) throw std::invalid_argument("audio_vae::decode_scratch_bytes: steps must be positive");
   const DecoderLayout layout = measure_decoder_layout();
   nn::Ctx m = nn::Ctx::measure();
-  run_decode(m, layout, nullptr, nullptr, steps, nullptr, nullptr);
+  run_decode(m, layout, nullptr, nullptr, nullptr, steps, nullptr, nullptr);
   return m.total_bytes();
 }
 
@@ -462,9 +464,16 @@ std::vector<float> decode(const DecoderHostModel& model, const float* latent, in
   const int chunk_steps_max = std::min(steps, k_max_dec_chunk_steps);
   std::vector<float> pcm(std::size_t(streams) * steps * step_samples);
   std::vector<float> chunk_lat(steps <= k_max_dec_chunk_steps ? 0 : std::size_t(channels) * streams * chunk_steps_max);
+  struct DrainGuard {
+    PinnedUploader* up;
+    ~DrainGuard() noexcept {
+      if (up) up->drain();
+    }
+  } drain_guard{&model.uploader};
   gpu::StreamSyncGuard sync_guard(stream);
   nn::Ctx c = nn::Ctx::over(scratch, decode_scratch_bytes(model, steps), stream);
-  run_decode(c, model, model.pinned->data(), latent, steps, &chunk_lat, &pcm);
+  run_decode(c, model, model.pinned->data(), &model.uploader, latent, steps, &chunk_lat, &pcm);
+  model.uploader.drain();
   sync_guard.dismiss();
   return pcm;
 }

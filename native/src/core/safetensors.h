@@ -80,8 +80,9 @@ class Checkpoint {
   std::filesystem::path base_dir_;
   std::unique_ptr<Safetensors> single_;
   std::vector<std::string> names_;
+  struct ShardCache;
   std::unordered_map<std::string, std::string> weight_map_;
-  mutable std::unordered_map<std::string, std::unique_ptr<Safetensors>> shards_;
+  std::unique_ptr<ShardCache> shards_;
 };
 
 const TensorView& expect_tensor(const Safetensors& file, std::string_view name, Dtype dtype,

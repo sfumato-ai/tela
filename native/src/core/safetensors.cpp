@@ -11,6 +11,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 
 #ifdef _WIN32
@@ -166,7 +167,12 @@ void Safetensors::advise_dontneed(const std::byte* data, std::size_t bytes) cons
   if (const auto off = map_.offset_of(data, bytes)) map_.advise_dontneed(*off, bytes);
 }
 
-Checkpoint::Checkpoint(const std::filesystem::path& path) : path_(path) {
+struct Checkpoint::ShardCache {
+  std::mutex mu;
+  std::unordered_map<std::string, std::unique_ptr<Safetensors>> map;
+};
+
+Checkpoint::Checkpoint(const std::filesystem::path& path) : path_(path), shards_(std::make_unique<ShardCache>()) {
   if (path.extension() == ".json") {
     std::ifstream in(path);
     if (!in) fail(path, "cannot open shard index");
@@ -195,11 +201,14 @@ bool Checkpoint::has(std::string_view name) const {
 }
 
 const Safetensors& Checkpoint::open_shard(const std::string& filename) const {
-  if (const auto it = shards_.find(filename); it != shards_.end()) return *it->second;
+  {
+    std::lock_guard<std::mutex> lock(shards_->mu);
+    if (const auto it = shards_->map.find(filename); it != shards_->map.end()) return *it->second;
+  }
   auto st = std::make_unique<Safetensors>(base_dir_ / filename);
-  const Safetensors& ref = *st;
-  shards_.emplace(filename, std::move(st));
-  return ref;
+  std::lock_guard<std::mutex> lock(shards_->mu);
+  auto [it, inserted] = shards_->map.emplace(filename, std::move(st));
+  return *it->second;
 }
 
 const Safetensors& Checkpoint::shard_of(std::string_view name) const {

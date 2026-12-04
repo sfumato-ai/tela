@@ -61,10 +61,12 @@ float tile_weight_1d(int i, int n, int u, int len, int ov_prev, int ov_next) {
 }
 
 template <class T>
-void load_float(const Safetensors& st, std::string_view name, std::initializer_list<std::int64_t> shape,
-                T* dst, std::size_t count) {
-  expect_float(st, name, shape);
-  read_into(st, name, dst, count);
+void queue_or_convert(const Safetensors& st, std::string_view name, std::initializer_list<std::int64_t> shape,
+                      T* dst, std::size_t count, std::vector<HostCopy>& batch) {
+  constexpr Dtype target = std::is_same_v<T, float> ? Dtype::f32 : Dtype::bf16;
+  const TensorView& v = expect_float(st, name, shape);
+  if (v.dtype == target) batch.push_back({dst, st.slice(v)});
+  else read_into(st, name, dst, count);
 }
 
 void expect_scale_float(const Safetensors& st, std::string_view name, int rows) {
@@ -1029,7 +1031,7 @@ struct Decoder::Impl {
   void upload_decode_inputs(DecodePlan& p, const PersistentDecode& pers, bool resident, gpu::Stream& copy_stream,
                             gpu::Event& start_ev, std::array<gpu::Event, k_dec_layers>& layer_ready,
                             cudaStream_t stream) const {
-    CUDA_CHECK(cudaMemcpyAsync(pers.dev_static, pinned->data(), static_bytes, cudaMemcpyHostToDevice, stream));
+    uploader.upload(pers.dev_static, pinned->data(), static_bytes, stream);
     CUDA_CHECK(cudaMemcpyAsync(pers.dev_mean, latents_mean.data(), k_latent_channels * sizeof(float),
                                cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(pers.dev_std, latents_std.data(), k_latent_channels * sizeof(float),
@@ -1051,9 +1053,8 @@ struct Decoder::Impl {
     const std::byte* host_layers = pinned->data() + layers_base_off_bytes;
     for (int l = 0; l < k_dec_layers; ++l) {
       layer_ready[l] = gpu::Event::create();
-      CUDA_CHECK(cudaMemcpyAsync(pers.dev_layers + std::size_t(l) * slot_bytes,
-                                 host_layers + std::size_t(l) * slot_bytes, slot_bytes,
-                                 cudaMemcpyHostToDevice, copy_stream));
+      uploader.upload(pers.dev_layers + std::size_t(l) * slot_bytes,
+                      host_layers + std::size_t(l) * slot_bytes, slot_bytes, copy_stream);
       layer_ready[l].record(copy_stream);
     }
   }
@@ -1162,51 +1163,53 @@ struct Decoder::Impl {
     pinned = Pinned::unpinned(total_bytes);
 
     const Safetensors st(checkpoint);
-    load_float(st, "latents_mean", {k_latent_channels}, latents_mean.data(), k_latent_channels);
-    load_float(st, "latents_std", {k_latent_channels}, latents_std.data(), k_latent_channels);
+    std::vector<HostCopy> batch;
+    batch.reserve(96);
+    queue_or_convert(st, "latents_mean", {k_latent_channels}, latents_mean.data(), k_latent_channels, batch);
+    queue_or_convert(st, "latents_std", {k_latent_channels}, latents_std.data(), k_latent_channels, batch);
 
     Bump sb = Bump::over(pinned->data(), static_bytes);
     const StaticWeights sw = carve_static(sb);
-    load_float(st, "post_quant_conv.weight", {k_latent_channels, k_latent_channels, 1, 1, 1}, sw.post_q_w,
-               std::size_t(k_latent_channels) * k_latent_channels);
-    load_float(st, "post_quant_conv.bias", {k_latent_channels}, sw.post_q_b, k_latent_channels);
-    {
-      std::vector<float> tmp_emb(std::size_t(k_dec_dim) * k_latent_channels);
-      load_float(st, "decoder.x_embedder.weight", {k_dec_dim, k_latent_channels}, tmp_emb.data(), tmp_emb.size());
-      for (int ch = 0; ch < k_dec_dim; ++ch)
-        for (int c = 0; c < k_latent_channels; ++c)
-          sw.x_emb_w[std::size_t(c) * k_dec_dim + ch] = tmp_emb[std::size_t(ch) * k_latent_channels + c];
+    queue_or_convert(st, "post_quant_conv.weight", {k_latent_channels, k_latent_channels, 1, 1, 1}, sw.post_q_w,
+                     std::size_t(k_latent_channels) * k_latent_channels, batch);
+    queue_or_convert(st, "post_quant_conv.bias", {k_latent_channels}, sw.post_q_b, k_latent_channels, batch);
+    std::vector<float> tmp_emb(std::size_t(k_dec_dim) * k_latent_channels);
+    queue_or_convert(st, "decoder.x_embedder.weight", {k_dec_dim, k_latent_channels}, tmp_emb.data(), tmp_emb.size(),
+                     batch);
+    queue_or_convert(st, "decoder.x_embedder.bias", {k_dec_dim}, sw.x_emb_b, k_dec_dim, batch);
+    queue_or_convert(st, "decoder.register_tokens", {1, k_dec_reg_tokens, k_dec_dim}, sw.reg_tokens,
+                     std::size_t(k_dec_reg_tokens) * k_dec_dim, batch);
+    queue_or_convert(st, "decoder.norm_out.weight", {k_dec_dim}, sw.norm_out_w, k_dec_dim, batch);
+    queue_or_convert(st, "decoder.norm_out.bias", {k_dec_dim}, sw.norm_out_b, k_dec_dim, batch);
+    queue_or_convert(st, "decoder.proj_out.weight", {k_dec_proj_out_dim, k_dec_dim}, sw.proj_out_w,
+                     std::size_t(k_dec_proj_out_dim) * k_dec_dim, batch);
+    queue_or_convert(st, "decoder.proj_out.bias", {k_dec_proj_out_dim}, sw.proj_out_b, k_dec_proj_out_dim, batch);
+    if (!batch.empty()) {
+      uploader.read_host_batch(batch);
+      batch.clear();
     }
-    load_float(st, "decoder.x_embedder.bias", {k_dec_dim}, sw.x_emb_b, k_dec_dim);
-    load_float(st, "decoder.register_tokens", {1, k_dec_reg_tokens, k_dec_dim}, sw.reg_tokens,
-               std::size_t(k_dec_reg_tokens) * k_dec_dim);
-    load_float(st, "decoder.norm_out.weight", {k_dec_dim}, sw.norm_out_w, k_dec_dim);
-    load_float(st, "decoder.norm_out.bias", {k_dec_dim}, sw.norm_out_b, k_dec_dim);
-    load_float(st, "decoder.proj_out.weight", {k_dec_proj_out_dim, k_dec_dim}, sw.proj_out_w,
-               std::size_t(k_dec_proj_out_dim) * k_dec_dim);
-    load_float(st, "decoder.proj_out.bias", {k_dec_proj_out_dim}, sw.proj_out_b, k_dec_proj_out_dim);
+    for (int ch = 0; ch < k_dec_dim; ++ch)
+      for (int c = 0; c < k_latent_channels; ++c)
+        sw.x_emb_w[std::size_t(c) * k_dec_dim + ch] = tmp_emb[std::size_t(ch) * k_latent_channels + c];
 
     std::unique_ptr<W4WeightConverter> w4_conv;
     if (is_int4) w4_conv = std::make_unique<W4WeightConverter>();
 
-    std::vector<HostCopy> batch;
-    batch.reserve(64);
     for (int l = 0; l < k_dec_layers; ++l) {
       if (cancelled()) return false;
       const std::string p = "decoder.transformer_blocks." + std::to_string(l);
-      load_float(st, p + ".norm1.weight", {k_dec_dim}, sw.norm1 + std::size_t(l) * k_dec_dim, k_dec_dim);
-      load_float(st, p + ".norm2.weight", {k_dec_dim}, sw.norm2 + std::size_t(l) * k_dec_dim, k_dec_dim);
-      load_float(st, p + ".scale1", {k_dec_dim}, sw.scale1 + std::size_t(l) * k_dec_dim, k_dec_dim);
-      load_float(st, p + ".scale2", {k_dec_dim}, sw.scale2 + std::size_t(l) * k_dec_dim, k_dec_dim);
+      queue_or_convert(st, p + ".norm1.weight", {k_dec_dim}, sw.norm1 + std::size_t(l) * k_dec_dim, k_dec_dim, batch);
+      queue_or_convert(st, p + ".norm2.weight", {k_dec_dim}, sw.norm2 + std::size_t(l) * k_dec_dim, k_dec_dim, batch);
+      queue_or_convert(st, p + ".scale1", {k_dec_dim}, sw.scale1 + std::size_t(l) * k_dec_dim, k_dec_dim, batch);
+      queue_or_convert(st, p + ".scale2", {k_dec_dim}, sw.scale2 + std::size_t(l) * k_dec_dim, k_dec_dim, batch);
 
       Bump lb = Bump::over(pinned->data() + layers_base_off_bytes + std::size_t(l) * slot_bytes, slot_bytes);
       const Layer lw = carve_layer(lb, is_int4);
       auto load_lin = [&](const char* sub, const nn::Linear& lin) {
         const linear::Weight& w = lin.w;
         const std::string key = p + sub;
-        const TensorView& bv = expect_float(st, key + ".bias", {w.rows});
-        if (bv.dtype == Dtype::bf16) batch.push_back({const_cast<__nv_bfloat16*>(w.bias), st.slice(bv)});
-        else read_into(st, key + ".bias", const_cast<__nv_bfloat16*>(w.bias), static_cast<std::size_t>(w.rows));
+        queue_or_convert(st, key + ".bias", {w.rows}, const_cast<__nv_bfloat16*>(w.bias),
+                         static_cast<std::size_t>(w.rows), batch);
         if (w4_conv) {
           w4_conv->load(st, key, w, uploader);
         } else {
@@ -1294,11 +1297,10 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
   const PersistentDecode pers =
       carve_persistent(c, p, impl_->static_bytes, impl_->slot_bytes, resident, impl_->is_int4);
 
-  CUDA_CHECK(cudaMemcpyAsync(pers.dev_static, impl_->pinned->data(), impl_->static_bytes, cudaMemcpyHostToDevice,
-                             stream));
+  impl_->uploader.upload(pers.dev_static, impl_->pinned->data(), impl_->static_bytes, stream);
   if (resident) {
-    CUDA_CHECK(cudaMemcpyAsync(pers.dev_layers, impl_->pinned->data() + impl_->layers_base_off_bytes,
-                               std::size_t(k_dec_layers) * impl_->slot_bytes, cudaMemcpyHostToDevice, stream));
+    impl_->uploader.upload(pers.dev_layers, impl_->pinned->data() + impl_->layers_base_off_bytes,
+                           std::size_t(k_dec_layers) * impl_->slot_bytes, stream);
   }
   const std::size_t z_bytes = std::size_t(k_latent_channels) * t * h * w * sizeof(float);
   impl_->uploader.upload(pers.dev_z, post_quant_z, z_bytes, stream);

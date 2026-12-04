@@ -22,6 +22,31 @@ constexpr int k_up_rates[7] = {5, 5, 2, 2, 2, 2, 2};
 constexpr int k_up_kernels[7] = {9, 9, 4, 4, 4, 4, 4};
 constexpr int k_res_kernels[3] = {3, 7, 11};
 
+void transpose_conv_3d(const float* src, float* dst, int out, int in, int taps, bool transposed) noexcept {
+  for (int o = 0; o < out; ++o)
+    for (int i = 0; i < in; ++i)
+      for (int t = 0; t < taps; ++t) {
+        const std::size_t src_idx =
+            transposed ? ((static_cast<std::size_t>(i) * static_cast<std::size_t>(out) + static_cast<std::size_t>(o)) *
+                              static_cast<std::size_t>(taps) +
+                          static_cast<std::size_t>(t))
+                       : ((static_cast<std::size_t>(o) * static_cast<std::size_t>(in) + static_cast<std::size_t>(i)) *
+                              static_cast<std::size_t>(taps) +
+                          static_cast<std::size_t>(t));
+        dst[(static_cast<std::size_t>(t) * static_cast<std::size_t>(out) + static_cast<std::size_t>(o)) *
+                static_cast<std::size_t>(in) +
+            static_cast<std::size_t>(i)] = src[src_idx];
+      }
+}
+
+void transform_anti_alias_act(float* dst_f32, Offset alpha, Offset inv_beta, int ch) noexcept {
+  for (int c = 0; c < ch; ++c) {
+    dst_f32[alpha + static_cast<std::size_t>(c)] = std::exp(dst_f32[alpha + static_cast<std::size_t>(c)]);
+    dst_f32[inv_beta + static_cast<std::size_t>(c)] =
+        1.f / (std::exp(dst_f32[inv_beta + static_cast<std::size_t>(c)]) + 1e-9f);
+  }
+}
+
 class Packer {
  public:
   explicit Packer(const std::filesystem::path& file) : file_(file) {}
@@ -57,20 +82,7 @@ class Packer {
     }
     std::vector<float> src(count);
     read_float(name, shape, src.data());
-    for (int o = 0; o < out; ++o)
-      for (int i = 0; i < in; ++i)
-        for (int t = 0; t < taps; ++t) {
-          const std::size_t src_idx =
-              transposed ? ((static_cast<std::size_t>(i) * static_cast<std::size_t>(out) + static_cast<std::size_t>(o)) *
-                                static_cast<std::size_t>(taps) +
-                            static_cast<std::size_t>(t))
-                         : ((static_cast<std::size_t>(o) * static_cast<std::size_t>(in) + static_cast<std::size_t>(i)) *
-                                static_cast<std::size_t>(taps) +
-                            static_cast<std::size_t>(t));
-          host_[offset + (static_cast<std::size_t>(t) * static_cast<std::size_t>(out) + static_cast<std::size_t>(o)) *
-                             static_cast<std::size_t>(in) +
-                static_cast<std::size_t>(i)] = src[src_idx];
-        }
+    transpose_conv_3d(src.data(), &host_[offset], out, in, taps, transposed);
     return offset;
   }
 
@@ -170,7 +182,7 @@ bool is_cancelled(const std::atomic<bool>* cancel) noexcept {
   return cancel && cancel->load(std::memory_order_acquire);
 }
 
-bool load_decoder_host_into(DecoderHostModel& out, const std::filesystem::path& checkpoint, Math math, int threads,
+bool load_decoder_host_into(DecoderHostModel& out, const std::filesystem::path& checkpoint, Math math,
                             const std::atomic<bool>* cancel) {
   if (is_cancelled(cancel)) return false;
   static_cast<DecoderLayout&>(out) = measure_decoder_layout(math);
@@ -178,7 +190,6 @@ bool load_decoder_host_into(DecoderHostModel& out, const std::filesystem::path& 
   float* const dst_f32 = reinterpret_cast<float*>(out.pinned->data());
 
   const Safetensors st(checkpoint);
-  PinnedUploader loader("audio_vae_load", PinnedUploader::k_default_slot_bytes, threads);
 
   struct RawCopy { std::size_t raw_off; ByteSource src; };
   std::vector<HostCopy> batch;
@@ -192,34 +203,13 @@ bool load_decoder_host_into(DecoderHostModel& out, const std::filesystem::path& 
     for (const RawCopy& r : raw_batch) batch.push_back({raw_3d.data() + r.raw_off, r.src});
     raw_batch.clear();
     if (!batch.empty()) {
-      loader.read_host_batch(batch);
+      out.uploader.read_host_batch(batch);
       batch.clear();
     }
     for (const TransposeJob& j : transposes) {
-      const float* src = raw_3d.data() + j.raw_off;
-      float* dst = dst_f32 + j.dst_off;
-      for (int o = 0; o < j.out; ++o)
-        for (int i = 0; i < j.in; ++i)
-          for (int t = 0; t < j.taps; ++t) {
-            const std::size_t src_idx =
-                j.transposed ? ((static_cast<std::size_t>(i) * static_cast<std::size_t>(j.out) + static_cast<std::size_t>(o)) *
-                                    static_cast<std::size_t>(j.taps) +
-                                static_cast<std::size_t>(t))
-                             : ((static_cast<std::size_t>(o) * static_cast<std::size_t>(j.in) + static_cast<std::size_t>(i)) *
-                                    static_cast<std::size_t>(j.taps) +
-                                static_cast<std::size_t>(t));
-            dst[(static_cast<std::size_t>(t) * static_cast<std::size_t>(j.out) + static_cast<std::size_t>(o)) *
-                    static_cast<std::size_t>(j.in) +
-                static_cast<std::size_t>(i)] = src[src_idx];
-          }
+      transpose_conv_3d(raw_3d.data() + j.raw_off, dst_f32 + j.dst_off, j.out, j.in, j.taps, j.transposed);
     }
-    for (const ActTransform& a : acts) {
-      for (int c = 0; c < a.ch; ++c) {
-        dst_f32[a.alpha + static_cast<std::size_t>(c)] = std::exp(dst_f32[a.alpha + static_cast<std::size_t>(c)]);
-        dst_f32[a.inv_beta + static_cast<std::size_t>(c)] =
-            1.f / (std::exp(dst_f32[a.inv_beta + static_cast<std::size_t>(c)]) + 1e-9f);
-      }
-    }
+    for (const ActTransform& a : acts) transform_anti_alias_act(dst_f32, a.alpha, a.inv_beta, a.ch);
     raw_3d.clear();
     transposes.clear();
     acts.clear();
@@ -371,14 +361,15 @@ HostModel::HostModel(const std::filesystem::path& checkpoint, Math math_mode) {
   pinned = pin_weights(host, weight_bytes);
 }
 
-DecoderHostModel::DecoderHostModel(const std::filesystem::path& checkpoint, Math math_mode) {
-  (void)load_decoder_host_into(*this, checkpoint, math_mode, PinnedUploader::k_default_threads, nullptr);
+DecoderHostModel::DecoderHostModel(const std::filesystem::path& checkpoint, Math math_mode)
+    : uploader("audio_vae_upload", std::size_t(32) << 20) {
+  (void)load_decoder_host_into(*this, checkpoint, math_mode, nullptr);
 }
 
 std::unique_ptr<DecoderHostModel> DecoderHostModel::load_host(const std::filesystem::path& checkpoint, Math math_mode,
                                                               int threads, const std::atomic<bool>* cancel) {
-  auto model = std::unique_ptr<DecoderHostModel>(new DecoderHostModel(EmptyTag{}));
-  if (!load_decoder_host_into(*model, checkpoint, math_mode, threads, cancel)) return nullptr;
+  auto model = std::unique_ptr<DecoderHostModel>(new DecoderHostModel(EmptyTag{}, threads));
+  if (!load_decoder_host_into(*model, checkpoint, math_mode, cancel)) return nullptr;
   return model;
 }
 
