@@ -32,7 +32,7 @@ struct Cli {
   std::vector<cli::SheetRef> sheets;
   fs::path first_frame, last_frame, audio, output;
   std::string prompt, prompt_neg, request, name;
-  bool has_prompt = false, has_name = false, has_crf = false;
+  bool has_prompt = false, has_name = false;
   float cfg = 0.0f;
   std::uint64_t seed = 0;
   int width = 0, height = 0, frames = 0;
@@ -126,8 +126,23 @@ void push_engine_opt(std::vector<std::string>& opts, std::string key, const std:
   opts.push_back(key + "=" + value);
 }
 
+bool parse_video_encode_flag(std::string_view key, const std::optional<std::string>& eq, FlagCursor& cur,
+                             engine::VideoEncodeOptions& opt, bool& has_crf) {
+  if (key == "crf") { opt.crf = parse_flag_int<int>(key, cur.need(key, eq)); has_crf = true; return true; }
+  if (key == "pix-fmt") { opt.pix_fmt = cli::ascii_lower(cur.need(key, eq)); return true; }
+  return false;
+}
+
+void resolve_video_encode(engine::VideoEncodeOptions& opt, bool has_crf) {
+  try {
+    if (!has_crf) opt.crf = engine::default_video_crf();
+    engine::validate_video_encode(opt);
+  } catch (const std::exception& e) { usage(e.what()); }
+}
+
 Cli parse_render(const std::vector<std::string>& args) {
   Cli cli;
+  bool has_crf = false;
   std::vector<fs::path> list;
   for (FlagCursor cur{args, 0, true}; !cur.done();) {
     auto [key, eq] = cur.next();
@@ -174,12 +189,8 @@ Cli parse_render(const std::vector<std::string>& args) {
     } else if (key == "frames") {
       cli.frames = parse_flag_int<int>(key, cur.need(key, eq));
       if (cli.frames < 0) usage("--frames must be 0 or more");
-    } else if (key == "crf") {
-      cli.video_encode.crf = parse_flag_int<int>(key, cur.need(key, eq));
-      cli.has_crf = true;
-    } else if (key == "pix-fmt") {
-      cli.video_encode.pix_fmt = cli::ascii_lower(cur.need(key, eq));
-    } else push_engine_opt(cli.options, key, cur.opt(eq));
+    } else if (!parse_video_encode_flag(key, eq, cur, cli.video_encode, has_crf))
+      push_engine_opt(cli.options, key, cur.opt(eq));
   }
   if ((cli.width == 0) != (cli.height == 0)) usage("--width and --height must both be set");
   for (const fs::path& file : list) {
@@ -197,10 +208,7 @@ Cli parse_render(const std::vector<std::string>& args) {
   if (cli.request.empty()) {
     const std::string eff_name = cli.has_name ? cli.name : cli::output_name::default_template();
     cli::output_name::validate_output_spec(cli.output, eff_name);
-    try {
-      if (!cli.has_crf) cli.video_encode.crf = engine::default_video_crf();
-      engine::validate_video_encode(cli.video_encode);
-    } catch (const std::exception& e) { usage(e.what()); }
+    resolve_video_encode(cli.video_encode, has_crf);
   }
   return cli;
 }
@@ -218,17 +226,10 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
       const std::string val = cur.need(key, eq);
       cfg.device = parse_flag_int<int>(key, val);
       cfg.engine_options.push_back("device=" + val);
-    } else if (key == "crf") {
-      cfg.video_encode.crf = parse_flag_int<int>(key, cur.need(key, eq));
-      has_crf = true;
-    } else if (key == "pix-fmt") {
-      cfg.video_encode.pix_fmt = cli::ascii_lower(cur.need(key, eq));
-    } else push_engine_opt(cfg.engine_options, key, cur.opt(eq));
+    } else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, has_crf))
+      push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
-  try {
-    if (!has_crf) cfg.video_encode.crf = engine::default_video_crf();
-    engine::validate_video_encode(cfg.video_encode);
-  } catch (const std::exception& e) { usage(e.what()); }
+  resolve_video_encode(cfg.video_encode, has_crf);
   return cfg;
 }
 

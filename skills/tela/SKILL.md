@@ -274,7 +274,7 @@ curl -fsS -X POST http://127.0.0.1:8765/free   # reclaim VRAM without stopping (
 **HTTP contract:**
 - **Required:** `"prompt"` (literal text only; never `@file`) and `"out"`. Explicit `Content-Length` required (no chunked transfer).
 - **Types:** `"seed"` must be integer (`-1` for random). Image `"out"` extensions auto-set `frames=1` and `audio=none`. Put `.wav`/`.mp3`/`.flac` in `"refs"`; `"audio"` only accepts `"forced"`, `"generate"`, or `"none"`.
-- **Optional top-level JSON fields:** `refs`, `first_frame`, `last_frame`, `prompt_neg`, `cfg`, `sampler`, `steps`, `size`, `width`, `height`, `frames`, `seed`, `audio`, `vram_budget`, `image_vae`, `dwd_adapter`, `ref_mask`, `window_frames`, `window_overlap`, `window_rope`, `window_blend`, `options` (`checkpoint`, `quant`, `spark`, `lora`, `knots`, `shift`, `step_cache`, etc.; `reset` and `device` rejected).
+- **Optional top-level JSON fields:** `refs`, `first_frame`, `last_frame`, `prompt_neg`, `cfg`, `sampler`, `steps`, `size`, `width`, `height`, `frames`, `seed`, `audio`, `crf`, `pix_fmt`, `vram_budget`, `image_vae`, `dwd_adapter`, `ref_mask`, `window_frames`, `window_overlap`, `window_rope`, `window_blend`, `options` (`checkpoint`, `quant`, `spark`, `lora`, `knots`, `shift`, `step_cache`, etc.; `reset` and `device` rejected).
 - **Responses:** `200` returns `{"ok": true, "out", "wall_ms", "dit_ms", "encode_ms", "pack_ms", "restore_ms", "sample_ms", "decode_ms", "io_ms", "cache_hit", "frames", "width", "height", "audio_samples", "audio_rate"}`; errors (`400`/`404`/`500`/`503`) return `{"ok": false, "error": "..."}`.
 
 ## Task 9b: Blackwell Native `NVFP4` & `NVFP4A8` (`sm_120` / `sm_121`)

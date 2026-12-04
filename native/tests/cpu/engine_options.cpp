@@ -520,7 +520,7 @@ int main() {
                 "--help updated flags: " + hlp.output);
         expect_cli(h3_bin, {"render", "--prompt=hi", "--crf=-1", "-o", "out.mp4"}, {"0..51"});
         expect_cli(h3_bin, {"render", "--prompt=hi", "--crf=52", "-o", "out.mp4"}, {"0..51"});
-        expect_cli(h3_bin, {"render", "--prompt=hi", "--pix-fmt=rgb24", "-o", "out.mp4"}, {"pix-fmt"});
+        expect_cli(h3_bin, {"render", "--prompt=hi", "--pix-fmt=rgb24", "-o", "out.mp4"}, {"pix-fmt", "rgb24"});
         expect_cli(h3_bin, {"render", "--prompt=a sunset", "--cfg=3.5", "--steps=4", "--seed=-1", "--size=0.5mp",
                             "--output=" + (scratch / "eq.png").string(), "--unknown-opt=1"},
                    {"unknown option 'unknown-opt'"});

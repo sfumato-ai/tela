@@ -207,7 +207,7 @@ void validate_video_encode(const VideoEncodeOptions& opt) {
   if (opt.crf < 0 || opt.crf > 51)
     fail("crf must be in 0..51 (0 = lossless), got " + std::to_string(opt.crf));
   if (opt.pix_fmt != "yuv420p" && opt.pix_fmt != "yuv444p")
-    fail("pix-fmt must be yuv420p or yuv444p, got  + opt.pix_fmt + ");
+    fail("pix-fmt must be yuv420p or yuv444p, got '" + opt.pix_fmt + "'");
 }
 
 int default_video_crf() {
@@ -216,7 +216,7 @@ int default_video_crf() {
   int crf = 0;
   const auto [stop, ec] = std::from_chars(env.data(), env.data() + env.size(), crf);
   if (ec != std::errc{} || stop != env.data() + env.size() || crf < 0 || crf > 51)
-    fail("TELA_CRF must be an integer in 0..51, got  + env + ");
+    fail("TELA_CRF must be an integer in 0..51, got '" + env + "'");
   return crf;
 }
 

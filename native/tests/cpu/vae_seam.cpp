@@ -1,7 +1,7 @@
 #include "check.h"
-#include "vae_seam_metric.h"
 #include "models/common/fit.h"
 #include "models/h3/video_vae.h"
+#include "vae_seam_metric.h"
 
 #include <algorithm>
 #include <cmath>
@@ -141,7 +141,7 @@ std::vector<std::uint8_t> stitch_feathered_2d(int H, int W) {
   return out;
 }
 
-}  // namespace
+}
 
 int main() {
   return check::run("vae_seam", [] {

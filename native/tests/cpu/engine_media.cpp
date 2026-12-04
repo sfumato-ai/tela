@@ -82,8 +82,9 @@ int main() {
         check::require(engine::default_video_crf() == 51, "TELA_CRF=51");
         for (const char* bad : {"-1", "52", "16x", "abc"}) {
           os::set_env("TELA_CRF", bad);
-          check::require(check::error_of([] { (void)engine::default_video_crf(); }).find("TELA_CRF") != std::string::npos,
-                         std::string("bad TELA_CRF not rejected: ") + bad);
+          const std::string err = check::error_of([] { (void)engine::default_video_crf(); });
+          check::require(err.find("TELA_CRF") != std::string::npos && err.find(bad) != std::string::npos,
+                         std::string("bad TELA_CRF not rejected with value: ") + bad + " -> " + err);
         }
       }
 
@@ -102,7 +103,8 @@ int main() {
 
       const fs::path def_mp4 = dir / "default-crf16.mp4";
       engine::write_clip(sout, def_mp4);
-      check::require(probe_pix_fmt(def_mp4) == "yuv420p", "default write_clip must emit yuv420p");
+      const std::string def_fmt = probe_pix_fmt(def_mp4);
+      check::require(def_fmt == "yuv420p", "default write_clip must emit yuv420p");
       const engine::Clip def_back = engine::read_clip(def_mp4);
       check::require(def_back.count == sf && def_back.width == sw && def_back.height == sh,
                      "default crf=16 clip shape mismatch");
@@ -115,7 +117,7 @@ int main() {
       const engine::Clip loss_back = engine::read_clip(loss_mp4);
       const double loss_psnr = psnr(synth.data(), loss_back.frames.data(), synth.size());
       std::printf("synth encode: default=%s crf0/yuv444p PSNR=%.1f dB\n",
-                  probe_pix_fmt(def_mp4).c_str(), loss_psnr);
+                  def_fmt.c_str(), loss_psnr);
       check::require(loss_back.count == sf && loss_psnr > 45.0, "crf=0 yuv444p PSNR too low");
 
       check::require(check::error_of([&] { engine::write_clip(sout, dir / "bad1.mp4", {-1, "yuv420p"}); }).find("0..51") != std::string::npos,
@@ -123,8 +125,9 @@ int main() {
       check::require(check::error_of([&] { engine::write_clip(sout, dir / "bad2.mp4", {52, "yuv420p"}); }).find("0..51") != std::string::npos,
                      "crf=52 must be rejected");
       for (const char* bad_fmt : {"rgb24", "yuv422p", "", "yuv420p;echo"}) {
-        check::require(check::error_of([&] { engine::write_clip(sout, dir / "bad3.mp4", {16, bad_fmt}); }).find("pix-fmt") != std::string::npos,
-                       std::string("bad pix_fmt must be rejected: ") + bad_fmt);
+        const std::string err = check::error_of([&] { engine::write_clip(sout, dir / "bad3.mp4", {16, bad_fmt}); });
+        check::require(err.find("pix-fmt") != std::string::npos && err.find(std::string("'") + bad_fmt + "'") != std::string::npos,
+                       std::string("bad pix_fmt not rejected with value: ") + bad_fmt + " -> " + err);
       }
     }
 

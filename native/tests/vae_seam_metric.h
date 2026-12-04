@@ -2,9 +2,9 @@
 
 #include "models/common/fit.h"
 
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 namespace h3::test {
