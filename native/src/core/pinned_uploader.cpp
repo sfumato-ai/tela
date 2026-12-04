@@ -99,7 +99,14 @@ bool PinnedUploader::ensure_gpu() {
   if (gpu_init_attempted_) return ready_;
   gpu_init_attempted_ = true;
   const std::size_t alloc_bytes = slot_bytes_ + 2 * k_direct_align_bytes;
-  const std::size_t avail_bytes = os::host_mem_available_bytes();
+  std::size_t avail_bytes = os::host_mem_available_bytes();
+  if (avail_bytes > 0 && 2 * alloc_bytes + k_headroom_bytes > avail_bytes) {
+    // Staging pages and an evicted-but-resident host shadow count against the process until the
+    // working set is trimmed, which is what makes a 32 MiB slot look unaffordable at the end of a
+    // multi-GiB render. Reclaim once before giving up on the pinned path.
+    os::trim_working_set();
+    avail_bytes = os::host_mem_available_bytes();
+  }
   if (avail_bytes > 0 && 2 * alloc_bytes + k_headroom_bytes > avail_bytes) {
     perf::state().note(note_tag_.c_str(), "low_host_ram");
     return false;

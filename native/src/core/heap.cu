@@ -148,6 +148,15 @@ void Heap::ensure_reserved() {
 }
 
 void Heap::apply_pin_tail(std::size_t from_bytes, std::size_t end) {
+  // A resident boundary that only moved up narrows the tail to a subset of the current
+  // registration. Keep that registration instead of paying an unregister/register pair: the pair
+  // can fail (or page the shadow back in) exactly while another loader (the VAE) is competing for
+  // host memory. decode_outputs() hands the whole registration back before the decoder starts.
+  if (host_pin_from_ != k_no_tail && from_bytes >= host_pin_from_ && end <= host_pin_end_) {
+    host_pin_from_ = from_bytes;
+    host_pin_end_ = end;
+    return;
+  }
   host_pin_from_ = k_no_tail;
   host_pin_end_ = 0;
   if (!host_->pin(from_bytes, end - from_bytes, 0, "heap_host_pageable")) return;
@@ -202,6 +211,13 @@ void Heap::pin_host_tail(std::size_t from_bytes) {
   }
   if (host_pin_from_ == from_bytes && host_pin_end_ == end) return;
   apply_pin_tail(from_bytes, end);
+}
+
+void Heap::unpin_host() noexcept {
+  if (!host_) return;
+  host_->unpin();
+  host_pin_from_ = k_no_tail;
+  host_pin_end_ = 0;
 }
 
 void* Heap::alloc(std::size_t bytes, std::size_t align) {

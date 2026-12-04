@@ -25,6 +25,9 @@ class Heap {
   void* alloc_unmapped(std::size_t bytes, std::size_t align = 256);
   void reserve_host(std::size_t bytes, std::size_t pin_from_bytes = k_no_tail);
   void pin_host_tail(std::size_t from_bytes);
+  // Drops the page lock without touching the shadow contents: once sampling is over nothing streams
+  // out of the shadow, so the VAE decoder can have the host pages it needs.
+  void unpin_host() noexcept;
   void align_granularity();
   void reset();
   void set_resident(std::size_t keep_bytes, cudaStream_t stream);
@@ -39,8 +42,13 @@ class Heap {
   bool is_parked() const { return is_parked_; }
   bool has_host() const noexcept { return host_ != nullptr; }
   bool host_is_pinned() const noexcept { return host_ && host_->is_pinned(); }
-  std::size_t host_pinned_bytes() const noexcept { return host_ ? host_->pinned_bytes() : 0; }
-  std::size_t host_pinned_offset() const noexcept { return host_ ? host_->pinned_offset() : 0; }
+  // Logical pinned tail. The CUDA registration may cover a superset: shrinking the tail keeps the
+  // existing registration instead of paying an unregister/register pair that can fail (or page the
+  // shadow back in) while another loader is competing for host memory.
+  std::size_t host_pinned_bytes() const noexcept {
+    return host_ && host_->is_pinned() && host_pin_from_ != k_no_tail ? host_pin_end_ - host_pin_from_ : 0;
+  }
+  std::size_t host_pinned_offset() const noexcept { return host_pinned_bytes() ? host_pin_from_ : 0; }
 
  private:
   void ensure_reserved();

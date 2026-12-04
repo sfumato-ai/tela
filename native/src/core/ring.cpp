@@ -23,6 +23,10 @@ bool within_pin_limit(std::size_t bytes) {
   return mb > 0 && bytes <= (static_cast<std::size_t>(mb) << 20);
 }
 
+bool short_on_host(std::size_t span, std::size_t headroom_bytes, std::size_t avail) {
+  return avail > 0 && (span > avail || headroom_bytes > avail - span);
+}
+
 }
 
 Pinned::Pinned(std::size_t bytes, UnpinnedTag) {
@@ -50,8 +54,15 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
   const std::size_t end = std::min(size_, ((offset_bytes + clamped_bytes + page - 1) / page) * page);
   const std::size_t span = end - start;
   if (span == 0) return true;
-  const std::size_t avail = os::host_mem_available_bytes();
-  if (avail > 0 && (span > avail || headroom_bytes > avail - span)) {
+  std::size_t avail = os::host_mem_available_bytes();
+  if (short_on_host(span, headroom_bytes, avail)) {
+    // Streaming fills the pageable host shadow with up to ~10 GiB of staging pages that no reader
+    // needs again. They count as resident until the working set is trimmed, which is what keeps a
+    // multi-GiB tail pin from finding room on a 32 GiB host.
+    os::trim_working_set();
+    avail = os::host_mem_available_bytes();
+  }
+  if (short_on_host(span, headroom_bytes, avail)) {
     if (perf_key) perf::state().note(perf_key, "low_host_ram");
     return false;
   }

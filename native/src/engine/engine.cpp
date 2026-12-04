@@ -830,6 +830,12 @@ void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out) {
           : ((s.eff_pack.audio_mode == AudioMode::generate && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
   if (decode_scratch > e.model.arena.capacity())
     ensure_vram(e, decode_scratch, std::size_t(256) << 20, "decode_vram");
+  // Sampling is over, so nothing streams out of the DiT host shadow any more. ensure_vram() above
+  // re-locks it, and on a 32 GiB host that multi-GiB lock is exactly what the VAE staging pin cannot
+  // get past: hand it back before the decoder asks for one of its own.
+  CUDA_CHECK(cudaStreamSynchronize(e.stream));
+  e.model.heap.unpin_host();
+  e.model.branch_heap.unpin_host();
   if (s.relay.fn) {
     s.relay.base.dit_ms = e.result.refiner_ms + std::accumulate(e.result.step_ms.begin(), e.result.step_ms.end(), 0.0);
     s.relay.emit(H3_STAGE_DECODE_START);
