@@ -222,7 +222,7 @@ int main() {
 
     // 5. Vision prefix: "Picture %d: " (MiniMax-H3-Image) vs "<Picture %d>: " (Ref2VA/FL2VA).
     {
-      const text_encoder::Tokenizer tok(tokenizer_dir());
+      const text_encoder::Tokenizer tok(tokenizer_dir(), text_encoder::h3_added_tokens());
       const text_encoder::Picture pic{nullptr, 512, 512, {}};
       const text_encoder::Tokens t_video = text_encoder::present(tok, pic);
       const text_encoder::Tokens t_image = text_encoder::present(tok, pic, "Picture %d: ");

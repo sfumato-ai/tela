@@ -31,8 +31,10 @@ PIN_DIRS = (
     "native/src/core/pinned_uploader.",
 )
 DIT_PREFIXES = ("native/src/models/h3/dit", "native/src/models/common/", "native/src/nn/")
+LAYER_BOUNDARY_DIRS = ("native/src/kernels/", "native/src/nn/")
 
 ALLOW_RE = re.compile(r"//\s*(?:perf-lint-ok:\s*(.+)|perf-lint:\s*allow\s*\(([^)]+)\))")
+INLINE_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/")
 STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 DEVICE_SYNC_RE = re.compile(r"\bcudaDeviceSynchronize\s*\(")
 HOT_SYNC_ALLOC_RE = re.compile(r"\b(cudaStreamSynchronize|cudaMalloc|cudaFree)\s*\(")
@@ -56,6 +58,19 @@ PIN_CALL_START_RE = re.compile(r"(?:\btry_pin|\bmake_unique\s*<\s*Pinned\s*>)\s*
 BAD_TRIM_GATE_RE = re.compile(r"direct_align_bytes\s*\(\s*\)\s*==\s*0[^\n]*trim_working_set")
 ADVISE_DONTNEED_RE = re.compile(r"(?:\.|->)advise_dontneed\s*\(")
 WIN32_NARROW_IO_RE = re.compile(r"(?:(?:\bstd::|(?<!\w)::)\s*fopen\s*\(|\b(?:std::filesystem|fs)::rename\s*\()")
+LAYER_INCLUDE_LEAK_RE = re.compile(r'#\s*include\s*["<](?:models/(?!common/)|engine/|h3/engine\.h)')
+MODEL_PRED_LEAK_RE = re.compile(
+    r"\bis_(?:h3|qwen\w*|pih3|dit|vae|minimax|wan\w*|flux\w*|magi\w*|hunyuan\w*|ltx\w*)\s*\(",
+    re.IGNORECASE,
+)
+MODEL_NAME_LEAK_RE = re.compile(
+    r"(?<![A-Za-z0-9])("
+    r"minimax|qwen\w*|pih3|pi_h3|ostris|bigvgan|vit3d|fl2va|ref2va|singularity|pika|taomate|"
+    r"wan\d\w*|flux\w*|magi\w*|h3-act-scales|transformer_blocks|diffusion_model|refiner_blocks|"
+    r"video_patch_proj|audio_patch_proj|adaln_t_table"
+    r")(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
 
 
 class Finding(NamedTuple):
@@ -118,6 +133,7 @@ def scan_file(path: Path) -> list[Finding]:
     out: list[Finding] = []
     in_block = in_encode = False
     is_hot, is_dit, is_pin = rel.startswith(HOT_DIRS), rel.startswith(DIT_PREFIXES), rel.startswith(PIN_DIRS)
+    is_layer_core = rel.startswith(LAYER_BOUNDARY_DIRS)
     is_codecs = rel == "native/src/engine/codecs.cpp"
 
     for idx, raw in enumerate(lines):
@@ -130,7 +146,8 @@ def scan_file(path: Path) -> list[Finding]:
             continue
         if not s or s.startswith("//"):
             continue
-        code = STRING_RE.sub('""', raw.split("//", 1)[0])
+        no_comment = INLINE_BLOCK_COMMENT_RE.sub("", raw.split("//", 1)[0])
+        code = STRING_RE.sub('""', no_comment)
         if not code.strip():
             continue
 
@@ -144,6 +161,13 @@ def scan_file(path: Path) -> list[Finding]:
             continue
 
         ln = idx + 1
+        if is_layer_core:
+            if m := LAYER_INCLUDE_LEAK_RE.search(no_comment):
+                out.append(Finding(rel, ln, "layer-include-leak", f"forbidden upper-layer include '{m.group(0).strip()}' in kernels/nn"))
+            if m := MODEL_PRED_LEAK_RE.search(no_comment):
+                out.append(Finding(rel, ln, "model-leak-identifier", f"model-specific predicate '{m.group(0).strip()}' in kernels/nn"))
+            elif m := MODEL_NAME_LEAK_RE.search(no_comment):
+                out.append(Finding(rel, ln, "model-leak-identifier", f"model-specific identifier/key '{m.group(1)}' in kernels/nn"))
         if DEVICE_SYNC_RE.search(code):
             out.append(Finding(rel, ln, "device-sync", "cudaDeviceSynchronize() stalls all GPU streams"))
         if is_hot:
@@ -198,6 +222,7 @@ def scan_tree() -> tuple[list[Finding], dict[str, int]]:
     counts = {
         "h3_dit_files": 0,
         "nn_files": 0,
+        "kernel_files": 0,
         "common_files": 0,
         "hot_files": 0,
         "pin_files": 0,
@@ -215,6 +240,8 @@ def scan_tree() -> tuple[list[Finding], dict[str, int]]:
                 counts["h3_dit_files"] += 1
             if rel.startswith("native/src/nn/"):
                 counts["nn_files"] += 1
+            if rel.startswith("native/src/kernels/"):
+                counts["kernel_files"] += 1
             if rel.startswith("native/src/models/common/"):
                 counts["common_files"] += 1
             if rel.startswith(HOT_DIRS):

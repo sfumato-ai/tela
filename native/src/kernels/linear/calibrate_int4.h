@@ -55,8 +55,6 @@ std::string compute_cache_key(const CacheKeyInputs& in, std::string_view tag_ove
 
 std::filesystem::path default_cache_path(std::string_view key, std::string_view subdir = "w4a4");
 
-std::filesystem::path find_act_scales(const std::filesystem::path& preferred);
-
 class Calibrator {
  public:
   Calibrator(int max_n, int max_k, int rank = default_rank, CalibrateOptions opts = default_calibrate_options());

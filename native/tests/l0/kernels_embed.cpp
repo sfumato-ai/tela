@@ -14,7 +14,7 @@
 #include "embed_test.h"
 #include "core/check.h"
 #include "core/safetensors.h"
-#include "kernels/embed/embed.h"
+#include "models/h3/kernels/dit_embed.h"
 
 namespace {
 

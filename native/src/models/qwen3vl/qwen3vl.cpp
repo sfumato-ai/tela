@@ -50,7 +50,7 @@ struct Encoder {
   mutable std::unique_ptr<PinnedUploader> uploader;
   mutable bool logged_d2h_fallback = false;
   Encoder(const std::filesystem::path& checkpoint, const std::filesystem::path& dir, WeightPrecision precision)
-      : checkpoint_path(checkpoint), tokenizer(dir) {
+      : checkpoint_path(checkpoint), tokenizer(dir, h3_added_tokens()) {
     file.emplace(checkpoint);
     const TensorView& embed_view = file->at("model.embed_tokens.weight");
     if (embed_view.dtype != Dtype::bf16 || embed_view.shape.size() != 2 || embed_view.shape[1] != hidden)

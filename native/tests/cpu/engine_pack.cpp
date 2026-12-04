@@ -56,7 +56,7 @@ Moments moments(const std::vector<float>& x) {
 }
 
 // A row of the patch grid reads (channel, dy, dx) down its 96 columns and (frame, y, x) across rows, the order the
-// model's own embed kernel patchifies in (kernels/embed). This is that order read backwards, to get from the capture's
+// model's own embed kernel patchifies in (models/h3/kernels/dit_embed.cu). This is that order read backwards, to get from the capture's
 // conditioning rows back to the latents an encoder hands over.
 std::vector<float> unpatchify(const float* rows, int t, int h, int w) {
   std::vector<float> latent(std::size_t(24) * t * h * w);

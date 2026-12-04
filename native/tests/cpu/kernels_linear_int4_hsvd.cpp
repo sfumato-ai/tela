@@ -102,6 +102,19 @@ int main() {
     require(kh1 != h3::linear::int4::compute_cache_key(a, {}, &def_opts), "hessians_dir must invalidate cache key");
     write_tmp(hess_dir, "manifest.json", R"({"layers":[{"name":"blocks.0.attn.qkv_proj","dim":5376,"tokens":99}]})");
     require(h3::linear::int4::compute_cache_key(a, {}, &with_hess) != kh1, "manifest.json edit must invalidate cache key");
+    const auto hess_av = tmp_dir / "hessians_av";
+    std::filesystem::create_directories(hess_av / "video");
+    std::filesystem::create_directories(hess_av / "audio");
+    write_tmp(hess_av / "video", "manifest.json", R"({"stream":"video"})");
+    write_tmp(hess_av / "audio", "manifest.json", R"({"stream":"audio"})");
+    h3::linear::int4::CalibrateOptions with_av = def_opts;
+    with_av.hessians_dir = hess_av;
+    const std::string kh_av = h3::linear::int4::compute_cache_key(a, {}, &with_av);
+    require(kh_av != kh1, "video/audio hessian subdirs must affect cache key");
+    std::filesystem::create_directories(hess_av / "extra");
+    write_tmp(hess_av / "extra", "manifest.json", R"({"stream":"extra"})");
+    require(h3::linear::int4::compute_cache_key(a, {}, &with_av) != kh_av,
+            "extra hessian subdir manifest.json must invalidate cache key");
 
     const std::string kn0 = h3::linear::int4::compute_cache_key(a, "h3_nvfp4_sq_awq_4over6_v2|hadamard=none|");
     const std::string kn16 = h3::linear::int4::compute_cache_key(a, "h3_nvfp4_sq_awq_4over6_v2|hadamard=16|");

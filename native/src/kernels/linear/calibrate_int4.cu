@@ -3,7 +3,6 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/math.h"
-#include "core/os.h"
 #include "core/parse.h"
 #include "core/sha256.h"
 #include "kernels/linear/blas.h"
@@ -20,6 +19,7 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace h3::linear::int4 {
@@ -456,6 +456,24 @@ std::string compute_cache_key(const CacheKeyInputs& in, std::string_view tag_ove
       if (std::filesystem::exists(m_flat)) { hash_file_full(sha, m_flat); hashed = true; }
       if (std::filesystem::exists(m_vid)) { sha.update_str("|v="); hash_file_full(sha, m_vid); hashed = true; }
       if (std::filesystem::exists(m_aud)) { sha.update_str("|a="); hash_file_full(sha, m_aud); hashed = true; }
+      std::error_code ec;
+      std::vector<std::pair<std::string, std::filesystem::path>> extra;
+      if (std::filesystem::is_directory(cfg.hessians_dir, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(cfg.hessians_dir, ec)) {
+          std::error_code entry_ec;
+          if (!entry.is_directory(entry_ec) || entry_ec) continue;
+          const std::string sub = entry.path().filename().string();
+          if (sub == "video" || sub == "audio") continue;
+          const std::filesystem::path m = entry.path() / "manifest.json";
+          if (std::filesystem::exists(m, entry_ec) && !entry_ec) extra.emplace_back(sub, m);
+        }
+      }
+      std::sort(extra.begin(), extra.end());
+      for (const auto& [sub, m] : extra) {
+        sha.update_str("|" + sub + "=");
+        hash_file_full(sha, m);
+        hashed = true;
+      }
       if (!hashed) sha.update_str(cfg.hessians_dir.string());
     }
   }
@@ -483,25 +501,6 @@ std::filesystem::path default_cache_path(std::string_view key, std::string_view 
   std::filesystem::path root = parse::default_cache_dir();
   if (root.empty()) root = std::filesystem::temp_directory_path() / "h3";
   return root / subdir / (std::string(key) + ".safetensors");
-}
-
-std::filesystem::path find_act_scales(const std::filesystem::path& preferred) {
-  std::vector<std::filesystem::path> cands;
-  if (!preferred.empty()) cands.push_back(preferred);
-  std::error_code ec;
-  if (const std::filesystem::path dir = os::executable_dir(); !dir.empty()) {
-    for (const char* rel : {"assets/h3-act-scales.safetensors", "../assets/h3-act-scales.safetensors",
-                            "../../assets/h3-act-scales.safetensors", "../../../assets/h3-act-scales.safetensors"})
-      cands.push_back(dir / rel);
-  }
-#ifdef H3_ASSETS_DIR
-  cands.push_back(std::filesystem::path(H3_ASSETS_DIR) / "h3-act-scales.safetensors");
-#endif
-  cands.emplace_back("native/assets/h3-act-scales.safetensors");
-  cands.emplace_back("assets/h3-act-scales.safetensors");
-  for (const auto& p : cands)
-    if (std::filesystem::is_regular_file(p, ec)) return p;
-  throw std::runtime_error("w4a4 auto-calibration requires h3-act-scales.safetensors (not found)");
 }
 
 struct Calibrator::SvdScratch {

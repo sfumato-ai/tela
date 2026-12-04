@@ -2,6 +2,7 @@
 // handling, and single-core construction + crush prompt encode timing.
 #include "check.h"
 #include "models/common/tokenizer.h"
+#include "models/qwen3vl/qwen3vl_tokens.h"
 
 #include <nlohmann/json.hpp>
 
@@ -41,6 +42,16 @@ void check_case(const h3::text_encoder::Tokenizer& tok, const std::string& label
 int main() {
   return check::run("text_encoder_tokenizer", [] {
     const std::filesystem::path asset_dir = repo("native/assets/qwen2-tokenizer");
+    {
+      const h3::text_encoder::Tokenizer base_tok(asset_dir);
+      const h3::text_encoder::Tokenizer h3_tok(asset_dir, h3::text_encoder::h3_added_tokens());
+      check::require(base_tok.encode("<d>") != std::vector<std::int32_t>{151669},
+                     "base Tokenizer must not hardcode H3 added tokens");
+      for (const auto& [text, id] : h3::text_encoder::h3_added_tokens()) {
+        check::require(h3_tok.encode(text) == std::vector<std::int32_t>{id},
+                       "h3_added_tokens entry mismatch for " + std::string(text));
+      }
+    }
     const std::filesystem::path golden_path = repo("results/R3-TE/tokenizer-goldens.json");
     if (!std::filesystem::exists(golden_path)) throw check::Skip{"missing " + golden_path.string()};
     std::ifstream in(golden_path);
@@ -52,7 +63,7 @@ int main() {
 
     // Measure cold Tokenizer construction + crush prompt encode on one core.
     const auto t0 = std::chrono::steady_clock::now();
-    const h3::text_encoder::Tokenizer tok(asset_dir);
+    const h3::text_encoder::Tokenizer tok(asset_dir, h3::text_encoder::h3_added_tokens());
     const auto t1 = std::chrono::steady_clock::now();
     const std::vector<std::int32_t> crush_got = tok.encode(crush_text);
     const auto t2 = std::chrono::steady_clock::now();

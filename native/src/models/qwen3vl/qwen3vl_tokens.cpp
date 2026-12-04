@@ -14,6 +14,19 @@
 
 namespace h3::text_encoder {
 
+std::span<const std::pair<std::string_view, std::int32_t>> h3_added_tokens() {
+  static constexpr std::array<std::pair<std::string_view, std::int32_t>, 7> k_tokens = {{
+      {"<d>", 151669},
+      {"</d>", 151670},
+      {"<|cutoff|>", 151671},
+      {"<|lyrics_start|>", 151672},
+      {"<|lyrics_end|>", 151673},
+      {"<|caption_start|>", 151674},
+      {"<|caption_end|>", 151675},
+  }};
+  return k_tokens;
+}
+
 namespace {
 
 std::pair<int, int> smart_resize(int height, int width) {

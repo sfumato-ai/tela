@@ -135,6 +135,7 @@ add_library(h3_dit STATIC
   src/models/h3/dit_sampler.cpp
   src/models/h3/dit_windowed.cpp
   src/models/h3/dwd_head.cpp
+  src/models/h3/kernels/dit_embed.cu
   src/models/h3/kernels/dwd_kernels.cu
 )
 target_link_libraries(h3_dit PUBLIC h3_common)
@@ -172,7 +173,6 @@ target_link_libraries(h3_engine PUBLIC h3_dit h3_video_vae h3_audio_vae h3_qwen3
 # PUBLIC on static h3_engine so c_api.cpp exports H3_API for h3.dll while static CLI/test targets resolve
 # h3_* directly without dllimport; external consumers linking shared `h3` do not inherit H3_BUILDING_SHARED.
 target_compile_definitions(h3_engine PUBLIC H3_BUILDING_SHARED)
-target_compile_definitions(h3_kernels PRIVATE H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 target_compile_definitions(h3_engine PRIVATE H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 target_compile_definitions(h3_common PRIVATE H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 
@@ -329,7 +329,7 @@ if(H3_TESTS)
       target_link_libraries(${t} PRIVATE h3_engine)
     endif()
   endforeach()
-  foreach(t test_lora_kohya test_nvfp4_parity test_kernels_embed_golden)
+  foreach(t test_lora_kohya test_nvfp4_parity test_kernels_embed test_kernels_embed_golden)
     if(TARGET ${t})
       target_link_libraries(${t} PRIVATE h3_dit)
     endif()

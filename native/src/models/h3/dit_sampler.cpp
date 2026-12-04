@@ -9,7 +9,7 @@
 #include "core/perf.h"
 #include "kernels/attn/attn.h"
 #include "kernels/attn/chunked.h"
-#include "kernels/embed/embed.h"
+#include "models/h3/kernels/dit_embed.h"
 #include "models/h3/dit_graph.h"
 #include "models/common/sampler.h"
 #include "plan/cache.h"

@@ -9,6 +9,7 @@
 #include "kernels/linear/hessian_gptq.h"
 #include "kernels/linear/linear.h"
 #include "models/common/hessian.h"
+#include "models/common/quantize.h"
 #include "models/h3/dit.h"
 
 #include <nlohmann/json.hpp>
@@ -712,10 +713,11 @@ int main() {
         return std::filesystem::path{};
       }
     }();
-    const std::filesystem::path act_path = [] {
+    const std::filesystem::path act_path = [&] {
       if (const std::string env = os::env_var("H3_ACT_SCALES"); !env.empty()) return std::filesystem::path(env);
       try {
-        return linear::int4::find_act_scales({});
+        return quant::resolve_act_scales({}, ckpt_path,
+                                         {.primary_filename = "h3-act-scales.safetensors", .fallback_filename = {}, .model_label = "H3"});
       } catch (...) {
         return std::filesystem::path{};
       }

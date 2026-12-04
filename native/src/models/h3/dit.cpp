@@ -10,7 +10,7 @@
 #include "kernels/attn/attn.h"
 #include "kernels/attn/chunked.h"
 #include "kernels/attn/reuse.h"
-#include "kernels/embed/embed.h"
+#include "models/h3/kernels/dit_embed.h"
 #include "nn/ctx.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"

@@ -17,7 +17,7 @@
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "embed_test.h"
-#include "kernels/embed/embed.h"
+#include "models/h3/kernels/dit_embed.h"
 #include "layout/layout.h"
 #include "models/h3/dit.h"
 #include "nlohmann/json.hpp"

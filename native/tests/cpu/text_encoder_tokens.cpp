@@ -140,7 +140,7 @@ void check_crush_case(const Tokenizer& tok, const std::string& name, const nlohm
 
 int main() {
   return check::run("text_encoder_tokens", [] {
-    const Tokenizer tok(repo("native/assets/qwen2-tokenizer"));
+    const Tokenizer tok(repo("native/assets/qwen2-tokenizer"), h3_added_tokens());
     const auto prompt_path = repo("eval/clips/crush-prompt.txt");
     const auto goldens_path = repo("results/R3-TE/tokens-goldens.json");
     if (!std::filesystem::exists(prompt_path)) throw check::Skip{"missing " + prompt_path.string()};

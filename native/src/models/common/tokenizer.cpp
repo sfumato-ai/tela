@@ -436,7 +436,8 @@ void encode_chunk(std::string_view chunk, const std::unordered_map<std::string, 
 
 }
 
-Tokenizer::Tokenizer(const std::filesystem::path& dir) {
+Tokenizer::Tokenizer(const std::filesystem::path& dir,
+                     std::span<const std::pair<std::string_view, std::int32_t>> extra_added) {
   vocab_.reserve(550000);
   {
     const std::string json_buf = read_file(dir / "vocab.json");
@@ -469,11 +470,7 @@ Tokenizer::Tokenizer(const std::filesystem::path& dir) {
       added_map.emplace(entry.at("content").get<std::string>(), std::int32_t(std::stoi(id_str)));
     }
   }
-  constexpr std::pair<const char*, std::int32_t> h3_extras[] = {
-      {"<d>", 151669},           {"</d>", 151670},          {"<|cutoff|>", 151671},      {"<|lyrics_start|>", 151672},
-      {"<|lyrics_end|>", 151673}, {"<|caption_start|>", 151674}, {"<|caption_end|>", 151675},
-  };
-  for (const auto& [tok, id] : h3_extras) added_map.try_emplace(tok, id);
+  for (const auto& [tok, id] : extra_added) added_map.try_emplace(std::string(tok), id);
 
   added_.assign(added_map.begin(), added_map.end());
   std::sort(added_.begin(), added_.end(), [](const auto& a, const auto& b) {

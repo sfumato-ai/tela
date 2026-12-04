@@ -6,7 +6,7 @@
 #include "engine/options.h"
 #include "gpu/profile.h"
 #include "h3/engine.h"
-#include "kernels/linear/calibrate_int4.h"
+#include "models/common/quantize.h"
 #include "serve.h"
 
 #include <cuda_runtime.h>
@@ -116,7 +116,10 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
   r.ffmpeg_ok = !r.ffmpeg_version.empty();
   r.ffprobe_ok = !probe_command_line("ffprobe -version 2>&1").empty();
   r.preset_path = engine::find_default_preset(os::executable_dir());
-  try { r.act_scales_path = linear::int4::find_act_scales({}); } catch (...) {}
+  try {
+    r.act_scales_path = quant::resolve_act_scales(
+        {}, {}, {.primary_filename = "h3-act-scales.safetensors", .fallback_filename = {}, .model_label = "H3"});
+  } catch (...) {}
 
   auto scan_dir = [](const fs::path& dir, auto&& filter, std::vector<DoctorFileEntry>& dst) {
     std::error_code ec;

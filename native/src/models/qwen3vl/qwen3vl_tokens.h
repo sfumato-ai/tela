@@ -8,10 +8,12 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace h3::text_encoder {
 
+std::span<const std::pair<std::string_view, std::int32_t>> h3_added_tokens();
 
 struct Tokens {
   std::vector<std::int32_t> ids;
