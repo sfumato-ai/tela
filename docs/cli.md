@@ -27,7 +27,8 @@ This document covers full model layout, CLI recipes across every modality, multi
 └── loras/
     ├── pika_h3_flex_ref2va_v1_bf16.safetensors                    # 6-step Ref2VA LoRA
     ├── minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors
-    └── pi_h3_1_5_{2,4}step_dwd_adapter_int8_convrot.safetensors   # optional Stanford pi-H3 1.5 DWD adapters
+    ├── pi_h3_1_5_{2,4}step_dwd_adapter_int8_convrot.safetensors   # optional Stanford pi-H3 1.5 DWD adapters
+    └── pi_h3_1_5_4step_adapter/diffusion_pytorch_model.safetensors # optional standalone pi-H3 1.5 Video VAE adapter
 ```
 
 Download the required base stack, calibrated 11.8 GB checkpoints, 2D Image VAE, and optional adapters with `huggingface-cli`:
@@ -75,10 +76,11 @@ huggingface-cli download Comfy-Org/MiniMax-H3-Image \
   vae/minimax_h3_image_vae_fp16.safetensors \
   --local-dir "$TELA_MODELS"
 
-# 4. Optional decoder-free Stanford pi-H3 1.5 DWD adapters (uses FL2VA INT8 from step 2b)
+# 4. Optional Stanford pi-H3 1.5 adapters (DWD and standalone Video VAE; uses FL2VA INT8 from step 2b)
 huggingface-cli download Lakonik/pi-H3 \
   pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors \
   pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors \
+  pi_h3_1_5_4step_adapter/diffusion_pytorch_model.safetensors \
   --local-dir "$TELA_MODELS/loras"
 
 # 5. Verify GPU, residency plan, models, cache, and ffmpeg
@@ -170,13 +172,21 @@ tela render \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0 \
   --size 1216x1664 --seed -1 --prompt "Candid sunlit Milanese sidewalk cafe portrait, 24mm f/1.8" -o cafe.png
 
-# 7. Stanford pi-H3 1.5 Decoding Without a Decoder (2 / 4 / 8 steps + 32 kHz Stereo Audio, 0 Video VAE)
+# 7a. Stanford pi-H3 1.5 DWD — decoder-free (2 / 4 / 8 steps + 32 kHz stereo audio, 0 Video VAE)
 tela render \
   --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --sampler piflow --steps 4 --shift 12/3 --spark on --lora none \
   --dwd-adapter pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors \
   --width 1280 --height 736 --frames 73 --cfg 1.0 --audio generate --seed 3003 \
   --prompt "Golden-hour Amalfi Coast villas above turquoise Mediterranean swells, ocean surf audio" -o amalfi_dwd_4step.mp4
+
+# 7b. Stanford pi-H3 1.5 Video VAE — pass the standalone adapter or DWD adapter via --lora (no --dwd-adapter)
+tela render \
+  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant vae-video-dec=int8 --sampler piflow --steps 4 --shift 12/3 --spark on \
+  --lora none --lora pi_h3_1_5_4step_adapter/diffusion_pytorch_model.safetensors \
+  --width 1280 --height 736 --frames 73 --cfg 1.0 --audio generate --seed 3003 \
+  --prompt "Golden-hour Amalfi Coast villas above turquoise Mediterranean swells, ocean surf audio" -o amalfi_vae_4step.mp4
 
 # 8. 6 GB GPU Zero-OOM Streaming (5.5 GiB net peak VRAM, +0.0% DiT overhead vs resident W4A8)
 tela render --vram-budget 6gb \
@@ -302,7 +312,7 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--hessians <dir>` | off | Empirical Hessian directory (`block_00.bin`..`block_49.bin` + `manifest.json`, or `video/` + optional `audio/`) for native Full-Hessian GPTQ in `tela quantize` |
 | `--capture-hessians <dir>` | off | Stream empirical `[K × K]` DiT Hessians (`< 1 GB` extra VRAM, multi-run accumulative) to `<dir>` during `tela render` |
 | `--cuda-graph <mode>` | `off` | Opt-in static-shape DiT CUDA Graph capture: `off`, `on`, or `auto` (`<= 16,384` tokens); bit-exact with eager mode |
-| `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; supports Diffusers `.lora_A/.lora_B` and Civitai Kohya `lora_unet_*.lora_down/.lora_up`; pass `--lora none` first to clear preset |
+| `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; supports Diffusers `.lora_A/.lora_B`, Civitai Kohya `lora_unet_*.lora_down/.lora_up`, and `pi-H3` adapters in Video VAE mode (auto-folds DiT overrides without DWD); pass `--lora none` first to clear preset |
 | `--audio <mode\|path>` | `forced` with guide, else `generate` | `forced`, `generate`, `none`, or path to external audio file |
 | `--spark <on\|off>` | `on`, `min_rows = 12288` | Toggle Spark-H3 block-sparse attention; tune with `--spark-topk`, `--spark-warmup`, `--spark-min-rows` |
 | `--ref-tokens <spec>` | `full` | `full`, `codec[:drop]`, or `pcrg[:drop[:sigma]]` reference-token pruning |

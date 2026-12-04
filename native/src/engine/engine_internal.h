@@ -46,5 +46,8 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out);
 void free_vram(h3_engine& e);
 void quantize_checkpoint(const char* const* options, int count, const char* out_path,
                          h3_progress_fn fn, void* ctx);
+bool has_dit_adapter_tensors(const std::filesystem::path& path);
+bool has_dit_overlay_tensors(const std::filesystem::path& path);
+std::filesystem::path resolve_adapter_overlay(const Options& options);
 
 }
