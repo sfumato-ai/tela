@@ -243,6 +243,41 @@ int main() {
     require(parse({"lora=c:2"}, two).loras.size() == 1, "a second call with one lora line leaves one");
     require(parse({"device=1"}, two).loras.size() == 2, "a call with no lora line keeps the list");
     require(parse({"preset=" + preset.string(), "lora=c"}).loras.size() == 2, "lora lines after a preset add to its list");
+    {
+      const engine::Options win1 = parse({R"(lora=E:\path\file.safetensors)"});
+      require(win1.loras.size() == 1 && win1.loras[0].path == R"(E:\path\file.safetensors)" &&
+                  win1.loras[0].strength == 1.f && win1.loras[0].apply == lora::Apply::fold,
+              "Windows drive-letter lora path without strength");
+      const engine::Options win2 = parse({R"(lora=E:\path\file.safetensors:0.8)"});
+      require(win2.loras.size() == 1 && win2.loras[0].path == R"(E:\path\file.safetensors)" &&
+                  win2.loras[0].strength == 0.8f && win2.loras[0].apply == lora::Apply::fold,
+              "Windows drive-letter lora path with strength");
+      const engine::Options win3 = parse({R"(lora=E:\path\file.safetensors:0.8:branch)"});
+      require(win3.loras.size() == 1 && win3.loras[0].path == R"(E:\path\file.safetensors)" &&
+                  win3.loras[0].strength == 0.8f && win3.loras[0].apply == lora::Apply::branch,
+              "Windows drive-letter lora path with strength and branch");
+      const engine::Options win4 = parse({"lora=E:/path/file.safetensors:0.5:ref"});
+      require(win4.loras.empty() && win4.codec_opsd.lora == "E:/path/file.safetensors" &&
+                  win4.codec_opsd.lora_strength == 0.5f,
+              "Windows drive-letter forward-slash lora path with ref mode");
+      const engine::Options win5 = parse({R"(lora=E:\path\file.safetensors::branch)"});
+      require(win5.loras.size() == 1 && win5.loras[0].path == R"(E:\path\file.safetensors)" &&
+                  win5.loras[0].strength == 1.f && win5.loras[0].apply == lora::Apply::branch,
+              "Windows drive-letter lora path with empty strength and branch");
+      const engine::Options win6 = parse({"lora=dir:1/file.safetensors:0.7:branch"});
+      require(win6.loras.size() == 1 && win6.loras[0].path == "dir:1/file.safetensors" &&
+                  win6.loras[0].strength == 0.7f && win6.loras[0].apply == lora::Apply::branch,
+              "directory colon lora path with strength and branch");
+      for (const char* bad_lora : {R"(lora=E:\)", R"(lora=E:\path\file.safetensors:bad)",
+                                   R"(lora=E:\path\file.safetensors:1.0:fold:extra)"})
+        expect_rejected(bad_lora, "lora");
+
+      const engine::Options def_vvae = parse({});
+      require(!def_vvae.has_explicit_video_vae, "default options leave has_explicit_video_vae false");
+      const engine::Options exp_vvae = parse({"video-vae=custom_vae.safetensors"});
+      require(exp_vvae.has_explicit_video_vae && exp_vvae.video_vae == "custom_vae.safetensors",
+              "explicit video-vae sets has_explicit_video_vae");
+    }
 
     const engine::Options set = parse({"checkpoint=m.safetensors", "models=/m", "device=1", "quant=dit=bf16",
                                        "quant=attn-dense=fp8", "quant=attn-sparse=int8", "residency=park", "sampler=lcm",
@@ -545,6 +580,21 @@ int main() {
           require(!h.is_healthy(), "missing video_vae_enc is unhealthy");
           h.has_video_vae_enc = true; h.has_video_vae_dec = false;
           require(!h.is_healthy(), "missing video_vae_dec is unhealthy");
+        }
+        {
+          const fs::path int8_only = scratch / "models_int8_vae_only";
+          fs::create_directories(int8_only / "diffusion_models");
+          fs::create_directories(int8_only / "text_encoders");
+          fs::create_directories(int8_only / "vae");
+          const engine::Options def{};
+          { std::ofstream(int8_only / "diffusion_models" / "minimax-h3-ref2va-int4.safetensors") << "x"; }
+          { std::ofstream(int8_only / "text_encoders" / def.text_encoder) << "x"; }
+          { std::ofstream(int8_only / "vae" / def.video_vae_decode) << "x"; }
+          cli::DoctorReport rep = cli::collect_doctor_report(0, int8_only);
+          require(rep.has_text_encoder && rep.has_video_vae_dec && rep.has_video_vae_enc,
+                  "doctor marks video_vae_enc ok when only int8_convrot decoder is present");
+          rep.cuda_ok = rep.ffmpeg_ok = rep.ffprobe_ok = true;
+          require(rep.is_healthy(), "doctor is healthy with int8_convrot-only video VAE");
         }
       }
 

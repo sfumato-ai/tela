@@ -118,7 +118,9 @@ inline bool has_ext(std::string_view ext, std::initializer_list<std::string_view
 inline ParsedRef parse_ref_spec(const std::string& spec) {
   std::string path_str = spec;
   std::optional<SizeSpec> size;
-  if (const std::size_t colon = spec.rfind(':'); colon != std::string::npos) {
+  const std::size_t sep = spec.find_last_of("/\\");
+  if (const std::size_t colon = spec.rfind(':');
+      colon != std::string::npos && (sep == std::string::npos || colon > sep)) {
     if ((size = parse_size(std::string_view(spec).substr(colon + 1)))) path_str = spec.substr(0, colon);
   }
   if (path_str.empty()) throw std::runtime_error("--ref is missing a file path in '" + spec + "'");

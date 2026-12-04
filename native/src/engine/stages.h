@@ -166,6 +166,7 @@ class Codecs {
   Codecs& operator=(const Codecs&) = delete;
 
   void configure(std::size_t vram_budget, bool is_preload_codecs);
+  void check_required(bool need_video_enc, bool need_video_dec, bool need_image_dec, bool need_audio) const;
 
   GazeSet gaze(const h3_inputs& inputs, const Geometry& geometry, const CodecOpsdSettings& settings) const;
 

@@ -228,10 +228,9 @@ For portable release fatbins, replace `-DCMAKE_CUDA_ARCHITECTURES=native` with `
 export TELA_MODELS="${TELA_MODELS:-$HOME/.tela/models}"
 mkdir -p "$TELA_MODELS"/{diffusion_models,text_encoders,vae,loras}
 
-# Base stack: Qwen3-VL 32B + Video VAE + BigVGAN Audio VAE
+# Base stack: Qwen3-VL 32B + Video VAE (INT8 convrot includes full encoder) + BigVGAN Audio VAE
 huggingface-cli download Comfy-Org/MiniMax-H3 \
   text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors \
-  vae/minimax_h3_video_vae_fp16.safetensors \
   vae/minimax_h3_video_vae_int8_convrot.safetensors \
   vae/minimax_h3_audio_vae_fp32.safetensors \
   --local-dir "$TELA_MODELS"
@@ -259,6 +258,8 @@ huggingface-cli download ostris/ostris_h3_image_vae \
 ```
 
 ### 3. Run via CLI or HTTP Server
+
+> **Prompting tip:** For production `Ref2VA` swaps and multi-reference videos, read the official MiniMax-H3 [Ref2VA prompting guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md) and [Base video prompting guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md), and pass full six-section prompts via `--prompt @prompt.txt`. Complete templates are in [`docs/cli.md#prompting-minimax-h3`](docs/cli.md#prompting-minimax-h3).
 
 ```bash
 # Native 16.82 MP still with zero-shot face reference

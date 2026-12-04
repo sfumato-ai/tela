@@ -163,6 +163,8 @@ Options resolved(Options options) {
   options.text_encoder = resolve(options.text_encoder, options.models, "text_encoders");
   options.video_vae = resolve(options.video_vae, options.models, "vae");
   options.video_vae_decode = resolve(options.video_vae_decode, options.models, "vae");
+  if (!options.has_explicit_video_vae && !fs::exists(options.video_vae) && fs::exists(options.video_vae_decode))
+    options.video_vae = options.video_vae_decode;
   if (options.image_vae == "auto") options.image_vae = find_default_image_vae(options.models);
   else if (!options.image_vae.empty() && !fs::exists(options.image_vae))
     options.image_vae = resolve(options.image_vae, options.models, "vae");
@@ -756,6 +758,15 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
   }
 
   Codecs& codecs = ensure_codecs(e);
+  const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.guide_frames > 0 ||
+                              s.geometry.has_first_frame || s.geometry.has_last_frame;
+  const bool use_dwd = !e.options.dwd_adapter.empty();
+  const bool use_img = !use_dwd && s.geometry.video_t == 1 && !e.options.image_vae.empty();
+  const bool need_video_dec = !use_dwd && !use_img;
+  const bool need_image_dec = use_img;
+  const bool need_audio = (s.eff.audio != nullptr && s.geometry.sound_cut > 0) ||
+                          (s.eff_pack.audio_mode == AudioMode::generate && s.geometry.audio_t > 0);
+  codecs.check_required(need_video_enc, need_video_dec, need_image_dec, need_audio);
   const std::size_t eff_budget_bytes = effective_budget_bytes(e);
   s.wplan = plan_windows(s.geometry.video_t, s.geometry.audio_t, s.geometry.reference_t, e.options.window_frames,
                          e.options.window_overlap, eff_budget_bytes, s.geometry.height / 16, s.geometry.width / 16);

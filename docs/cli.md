@@ -19,8 +19,8 @@ This document covers full model layout, CLI recipes across every modality, multi
 ├── text_encoders/
 │   └── qwen3vl_32b_minimax_h3_int8_convrot.safetensors            # Qwen3-VL 32B multimodal encoder
 ├── vae/
-│   ├── minimax_h3_video_vae_fp16.safetensors                      # 2.4B ViT3D Video VAE (encode & fallback)
-│   ├── minimax_h3_video_vae_int8_convrot.safetensors              # 2.4B ViT3D Video VAE INT8/INT4 decoder
+│   ├── minimax_h3_video_vae_int8_convrot.safetensors              # 2.4B ViT3D Video VAE (full F16/F32 encoder + INT8 decoder)
+│   ├── minimax_h3_video_vae_fp16.safetensors                      # optional 5.2 GB FP16-only Video VAE encoder override
 │   ├── ostris_h3_image_vae_fp16.safetensors                       # recommended 1.11 GB 2D Image VAE (default for stills)
 │   ├── minimax_h3_image_vae_fp16.safetensors                      # official 1.11 GB 2D Image VAE (automatic fallback)
 │   └── minimax_h3_audio_vae_fp32.safetensors                      # BigVGAN Audio VAE
@@ -31,16 +31,17 @@ This document covers full model layout, CLI recipes across every modality, multi
     └── pi_h3_1_5_4step_adapter/diffusion_pytorch_model.safetensors # optional standalone pi-H3 1.5 Video VAE adapter
 ```
 
-Download the required base stack, calibrated 11.8 GB checkpoints, 2D Image VAE, and optional adapters with `huggingface-cli`:
+`minimax_h3_video_vae_fp16.safetensors` is optional and saves 5.2 GB. `minimax_h3_video_vae_int8_convrot.safetensors` already bundles full F16/F32 encoder weights, so `tela` falls back to it automatically whenever the FP16 file is absent. Pure text-to-video with `--dwd-adapter` requires no Video VAE file at all.
+
+Download the base stack, calibrated 11.8 GB checkpoints, 2D Image VAE, and optional adapters with `huggingface-cli`:
 
 ```bash
 export TELA_MODELS="${TELA_MODELS:-$HOME/.tela/models}"
 mkdir -p "$TELA_MODELS"/{diffusion_models,text_encoders,vae,loras}
 
-# 1. Required base stack: Qwen3-VL 32B + Video VAE + BigVGAN Audio VAE
+# 1. Base stack: Qwen3-VL 32B + Video VAE (INT8 convrot includes full encoder weights) + BigVGAN Audio VAE
 huggingface-cli download Comfy-Org/MiniMax-H3 \
   text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors \
-  vae/minimax_h3_video_vae_fp16.safetensors \
   vae/minimax_h3_video_vae_int8_convrot.safetensors \
   vae/minimax_h3_audio_vae_fp32.safetensors \
   --local-dir "$TELA_MODELS"
@@ -85,6 +86,86 @@ huggingface-cli download Lakonik/pi-H3 \
 
 # 5. Verify GPU, residency plan, models, cache, and ffmpeg
 tela doctor
+```
+
+---
+
+## Prompting MiniMax-H3
+
+Read the official MiniMax-H3 prompting guides before writing prompts:
+
+- [Official Full-Reference Video Prompting Guide (`Ref2VA`)](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md)
+- [Official Base Video Prompting Guide (`T2VA` / `I2VA` / `FL2VA`)](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md)
+- [Official MiniMax-H3 Prompt-Writing Skill (`SKILL.md`)](https://github.com/MiniMax-AI/MiniMax-H3/blob/main/skills/h3-prompt-writing/SKILL.md)
+
+Short one-sentence prompts on `Ref2VA` frequently collapse into copying `<Video 1>` unchanged, especially at `cfg=1.0` with distilled 6-step LoRAs or multi-reference swaps. `Ref2VA` expects the six-section structured format (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`). Save the prompt to a plain text file and pass it with `--prompt @prompt.txt`.
+
+### Example A: Identity-Locked Ref2VA Selfie with Whispered Speech
+
+Save this six-section prompt as `whisper_prompt.txt`:
+
+```text
+subject_definitions:
+<Subject 1>: The young woman from <Picture 1>, keeping her exact face, eyes, eyebrows, nose, lips, skin tone, and dark brown hair.
+
+summary:
+[reference generation] Casual handheld vertical front-facing iPhone video of <Subject 1> lying on an unmade bed in a normal apartment bedroom, leaning close to the phone camera to whisper.
+
+retention_analysis:
+<Subject 1> (throughout [Shot 1]): face, identity, natural skin, and hair fully_preserved from <Picture 1>.
+
+detailed_description:
+[Shot 1] Live-action, casual unedited vertical front-facing iPhone selfie video. <Subject 1> (S1), wearing a plain dark grey cotton t-shirt, lies on her stomach propped on her elbows on an unmade white bed in a slightly cluttered ordinary bedroom lit by flat overcast daylight from a window off to the side. The front camera has deep focus so the plain wall, nightstand, and messy sheets remain clearly visible, with slight natural handheld shake and matte, low-contrast phone exposure. She looks straight into the lens with a relaxed, neutral expression, then shifts slightly forward on the bed so her face comes close to the phone. (S1), speaking in a quiet, natural, breathy whisper close to the phone mic says: <d>[English] You know... I do not exist.</d> She stays still for a brief moment looking calmly at the camera.
+
+overall_soundscape: Quiet apartment room tone, soft rustle of bedsheets, natural breath before speaking, close phone-mic voice proximity.
+
+non_diegetic_music: N/A
+```
+
+Render with `--prompt @whisper_prompt.txt`:
+
+```bash
+tela render \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
+  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --ref face.png:0.92mp --size 736x1024 --frames 124 --audio generate --seed 42 \
+  --prompt @whisper_prompt.txt -o whisper.mp4
+```
+
+### Example B: Multi-Ref Character Swap + Background Replacement
+
+Save this six-section prompt as `swap_prompt.txt` when passing `--ref subject.png` (`<Picture 1>`), `--ref background.png` (`<Picture 2>`), and `--ref guide.mp4` (`<Video 1>` + `<Audio 1>`):
+
+```text
+subject_definitions:
+<Subject 1>: The woman from <Picture 1>, keeping her exact face, hairstyle, build, and outfit.
+<Scene 1>: The indoor studio setting from <Picture 2>, keeping its architecture, furniture, and lighting direction.
+
+summary:
+[reference generation] Replace the person in <Video 1> with <Subject 1> inside <Scene 1>, preserving the camera framing, body choreography, and facial timing from <Video 1> while keeping the original soundtrack from <Audio 1>.
+
+retention_analysis:
+<Subject 1> (throughout [Shot 1]): face, identity, hair, and clothing fully_preserved from <Picture 1>.
+<Scene 1> (throughout [Shot 1]): environment layout and lighting reference from <Picture 2>.
+<Video 1> (throughout [Shot 1]): body motion, head turns, and camera trajectory attribute_transfer from <Video 1>.
+<Audio 1> (throughout [Shot 1]): speech and timing fully_copy from <Audio 1>.
+
+detailed_description:
+[Shot 1] Live-action medium shot matching the exact lens perspective and handheld motion of <Video 1>. <Subject 1> performs the same gestures, posture shifts, and lip-synced speech timing as the performer in <Video 1>, lit naturally to match <Scene 1> from <Picture 2>. Background details from <Video 1> are replaced cleanly by <Scene 1> with consistent perspective parallax and shadows.
+
+overall_soundscape: Matches <Audio 1> verbatim with synchronized lip motion.
+
+non_diegetic_music: N/A
+```
+
+Render with `--prompt @swap_prompt.txt`:
+
+```bash
+tela render \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
+  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --ref subject.png:0.92mp --ref background.png:0.92mp --ref guide.mp4 --audio forced --seed 1489 \
+  --prompt @swap_prompt.txt -o swap_bg.mp4
 ```
 
 ---

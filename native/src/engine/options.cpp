@@ -221,16 +221,19 @@ void apply_lora(Options& options, std::string_view key, std::string_view value, 
     state.has_loras = true;
     return;
   }
-  const std::vector<std::string_view> parts = split(value, ':');
-  if (parts[0].empty() || parts.size() > 3) fail(key, value, "wanted file[:strength[:fold|branch|ref]]");
-  const float strength = (parts.size() > 1 && !parts[1].empty()) ? number<float>(key, value, parts[1]) : 1.f;
-  if (parts.size() > 2 && ascii_lower(parts[2]) == "ref") {
-    options.codec_opsd.lora = std::filesystem::path(parts[0]);
+  const std::size_t sep = value.find_last_of("/\\");
+  const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;
+  const std::vector<std::string_view> tail = split(value.substr(base_start), ':');
+  if (tail[0].empty() || tail.size() > 3) fail(key, value, "wanted file[:strength[:fold|branch|ref]]");
+  const std::string_view path_sv = value.substr(0, base_start + tail[0].size());
+  const float strength = (tail.size() > 1 && !tail[1].empty()) ? number<float>(key, value, tail[1]) : 1.f;
+  if (tail.size() > 2 && ascii_lower(tail[2]) == "ref") {
+    options.codec_opsd.lora = std::filesystem::path(path_sv);
     options.codec_opsd.lora_strength = strength;
     return;
   }
-  lora::File file{.path = std::filesystem::path(parts[0]), .strength = strength};
-  if (parts.size() > 2) file.apply = named(key, value, lora::apply_names, parts[2]);
+  lora::File file{.path = std::filesystem::path(path_sv), .strength = strength};
+  if (tail.size() > 2) file.apply = named(key, value, lora::apply_names, tail[2]);
   if (!state.has_loras) options.loras.clear();
   state.has_loras = true;
   options.loras.push_back(file);
@@ -244,7 +247,7 @@ bool apply_model_option(Options& options, std::string_view key, std::string_view
     if (options.checkpoint != prev && !state.has_knots) options.pack.knots.clear();
   } else if (key == "models") set_path(options.models, key, value);
   else if (key == "text-encoder") set_path(options.text_encoder, key, value);
-  else if (key == "video-vae") set_path(options.video_vae, key, value);
+  else if (key == "video-vae") { set_path(options.video_vae, key, value); options.has_explicit_video_vae = true; }
   else if (key == "video-vae-decode") { set_path(options.video_vae_decode, key, value); options.is_vae_decode_int4 = false; }
   else if (key == "image-vae") {
     const std::string low = ascii_lower(value);

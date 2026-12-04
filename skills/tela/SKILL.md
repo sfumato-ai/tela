@@ -24,10 +24,11 @@ Prebuilt releases (`https://github.com/sfumato-ai/tela/releases`, needs NVIDIA C
 export TELA_MODELS="${TELA_MODELS:-$HOME/.tela/models}"
 mkdir -p "$TELA_MODELS"/{diffusion_models,text_encoders,vae,loras}
 
-# Base stack (Qwen3-VL 32B + Video VAE FP16/INT8 + BigVGAN Audio VAE)
+# Base stack (Qwen3-VL 32B + Video VAE INT8 convrot + BigVGAN Audio VAE)
+# minimax_h3_video_vae_fp16.safetensors is optional (5.2 GB saved): int8_convrot includes full encoder weights
 huggingface-cli download Comfy-Org/MiniMax-H3 \
   text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors \
-  vae/minimax_h3_video_vae_fp16.safetensors vae/minimax_h3_video_vae_int8_convrot.safetensors \
+  vae/minimax_h3_video_vae_int8_convrot.safetensors \
   vae/minimax_h3_audio_vae_fp32.safetensors --local-dir "$TELA_MODELS"
 
 # Calibrated 11.8 GB Sfumato INT4/W4A8 DiT checkpoints (universal sm_86/sm_89/sm_120/sm_121, ~1.1 s load)
@@ -66,6 +67,35 @@ Put `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$TELA_MODELS/loras/` for 6-ste
 - **Frame grid & size:** Valid `--frames` are `1` (stills) or `17k + 5` (`5`, `22`, `39`, `56`, `73`, `90`, `124`, `141`, `243`, `362`, `481`, `597`; values `> 1` round up). Explicit `WxH` must be positive multiples of 32.
 - **MP4 encoding & other defaults:** `.mp4` encodes with `libx264` at `--crf 16` (`$TELA_CRF`, `0..51`, `0` = lossless) and `--pix-fmt yuv420p` (`yuv420p|yuv444p`), settable on both `tela render` and `tela serve` (and per request via JSON `crf` / `pix_fmt`). `--step-cache off`, `--window-blend auto`, `--qkv-chunk auto`, `--vram-budget auto`, `--seed 0` (`-1` random). Image `--ref` maps to `<Picture 1..N>`, guide video `--ref` to `<Video 1>`.
 - **Agent hygiene:** Omit `-o` to auto-save in `$TELA_OUTPUT_DIR` (`~/tela-output/`) using `--name` / `TELA_OUTPUT_NAME` (default `%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%`, never overwrites unless `TELA_OVERWRITE=1`). Logs write to `stderr` (only `doctor`, `--version`, `--help` use `stdout`). `@/abs/file.txt` works on CLI only. Clean exit on `SIGINT` (130) / `SIGTERM` (143).
+
+### Prompting Rules (Read Official Guides First)
+
+Read the official MiniMax-H3 prompting guides before drafting prompts:
+- Ref2VA full-reference guide: `https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md`
+- Base T2VA / I2VA / FL2VA guide: `https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md`
+- Official prompt-writing skill: `https://github.com/MiniMax-AI/MiniMax-H3/blob/main/skills/h3-prompt-writing/SKILL.md`
+
+Never send a one-sentence prompt for `Ref2VA` swaps or multi-reference edits. At `cfg=1.0` with distilled LoRAs, short prompts often collapse into copying `<Video 1>` unchanged. Write the six-section structure to a file and pass `--prompt @/abs/prompt.txt`:
+
+```text
+subject_definitions:
+<Subject 1>: The young woman from <Picture 1>, keeping her exact face, eyes, eyebrows, nose, lips, skin tone, and dark brown hair.
+
+summary:
+[reference generation] Casual handheld vertical front-facing iPhone video of <Subject 1> lying on an unmade bed in a normal apartment bedroom, leaning close to the phone camera to whisper.
+
+retention_analysis:
+<Subject 1> (throughout [Shot 1]): face, identity, natural skin, and hair fully_preserved from <Picture 1>.
+
+detailed_description:
+[Shot 1] Live-action, casual unedited vertical front-facing iPhone selfie video. <Subject 1> (S1), wearing a plain dark grey cotton t-shirt, lies on her stomach propped on her elbows on an unmade white bed in a slightly cluttered ordinary bedroom lit by flat overcast daylight from a window off to the side. The front camera has deep focus so the plain wall, nightstand, and messy sheets remain clearly visible, with slight natural handheld shake and matte, low-contrast phone exposure. She looks straight into the lens with a relaxed, neutral expression, then shifts slightly forward on the bed so her face comes close to the phone. (S1), speaking in a quiet, natural, breathy whisper close to the phone mic says: <d>[English] You know... I do not exist.</d> She stays still for a brief moment looking calmly at the camera.
+
+overall_soundscape: Quiet apartment room tone, soft rustle of bedsheets, natural breath before speaking, close phone-mic voice proximity.
+
+non_diegetic_music: N/A
+```
+
+For multi-ref video swaps (`<Picture 1>` + `<Picture 2>` + `<Video 1>`), add explicit `retention_analysis` lines for every reference (`fully_preserved` for identity, `attribute_transfer` or `reference` for `<Video 1>` motion, `fully_copy` for `<Audio 1>`).
 
 ## Task 1: Ref2VA Character Swap (Video + Face Sheet)
 

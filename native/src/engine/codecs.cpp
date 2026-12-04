@@ -259,6 +259,7 @@ struct Codecs::Impl {
 
   vae::Encoder& ensure_video_enc() const {
     return ensure_slot(video_enc, [&] {
+      check_codec_file(paths.video_vae, "video VAE encoder");
       auto loaded = std::make_unique<vae::Encoder>(
           paths.video_vae, paths.is_vae_encode_int8 ? vae::EncodePrecision::int8_levels01 : vae::EncodePrecision::fp16);
       loaded->set_vram_budget(vram_budget);
@@ -267,13 +268,13 @@ struct Codecs::Impl {
   }
 
   bool use_image_vae(int video_t) const {
-
     return video_t == 1 && !paths.image_vae.empty();
   }
 
   vae::Decoder& ensure_video_dec() const {
     consume_prefetch();
     return ensure_slot(video_dec, [&] {
+      check_codec_file(paths.video_vae_decode, "video VAE decoder");
       return init_video_dec(std::make_unique<vae::Decoder>(
                                 paths.video_vae_decode,
                                 paths.is_vae_decode_int4 ? vae::DecodePrecision::int4 : vae::DecodePrecision::int8),
@@ -283,16 +284,25 @@ struct Codecs::Impl {
 
   vae::ImageDecoder& ensure_image_dec() const {
     consume_prefetch();
-    return ensure_slot(image_dec, [&] { return init_image_dec(std::make_unique<vae::ImageDecoder>(paths.image_vae)); });
+    return ensure_slot(image_dec, [&] {
+      check_codec_file(paths.image_vae, "image VAE");
+      return init_image_dec(std::make_unique<vae::ImageDecoder>(paths.image_vae));
+    });
   }
 
   audio_vae::HostModel& ensure_audio() {
-    return ensure_slot(audio, [&] { return std::make_unique<audio_vae::HostModel>(paths.audio_vae, audio_vae::Math::fp32); });
+    return ensure_slot(audio, [&] {
+      check_codec_file(paths.audio_vae, "audio VAE");
+      return std::make_unique<audio_vae::HostModel>(paths.audio_vae, audio_vae::Math::fp32);
+    });
   }
 
   audio_vae::DecoderHostModel& ensure_audio_dec() const {
     consume_prefetch();
-    return ensure_slot(audio_dec, [&] { return std::make_unique<audio_vae::DecoderHostModel>(paths.audio_vae, audio_vae::Math::fp32); });
+    return ensure_slot(audio_dec, [&] {
+      check_codec_file(paths.audio_vae, "audio VAE");
+      return std::make_unique<audio_vae::DecoderHostModel>(paths.audio_vae, audio_vae::Math::fp32);
+    });
   }
 
   void release_transient_video_enc() const {
@@ -315,9 +325,9 @@ struct Codecs::Impl {
 
   void preload_all() {
     ensure_text();
-    ensure_video_enc();
-    ensure_video_dec();
-    ensure_audio();
+    if (!paths.video_vae.empty() && fs::exists(paths.video_vae)) ensure_video_enc();
+    if (!paths.video_vae_decode.empty() && fs::exists(paths.video_vae_decode)) ensure_video_dec();
+    if (!paths.audio_vae.empty() && fs::exists(paths.audio_vae)) ensure_audio();
   }
 
   void apply_budget(std::size_t budget, bool preload) {
@@ -363,10 +373,7 @@ void set_encode_overlap(bool active) {
 
 Codecs::Codecs(const CodecPaths& paths) {
   check_codec_file(paths.text_encoder, "text encoder");
-  check_codec_file(paths.video_vae, "video VAE encoder");
-  check_codec_file(paths.video_vae_decode, "video VAE decoder");
   if (!paths.image_vae.empty()) check_codec_file(paths.image_vae, "image VAE");
-  check_codec_file(paths.audio_vae, "audio VAE");
   impl_ = std::make_unique<Impl>(paths);
   g_active_vram_budget.store(impl_->vram_budget, std::memory_order_release);
 }
@@ -376,6 +383,13 @@ Codecs::~Codecs() = default;
 void Codecs::configure(std::size_t vram_budget, bool is_preload_codecs) {
   g_active_vram_budget.store(vram_budget, std::memory_order_release);
   impl_->apply_budget(vram_budget, is_preload_codecs);
+}
+
+void Codecs::check_required(bool need_video_enc, bool need_video_dec, bool need_image_dec, bool need_audio) const {
+  if (need_video_enc) check_codec_file(impl_->paths.video_vae, "video VAE encoder");
+  if (need_video_dec) check_codec_file(impl_->paths.video_vae_decode, "video VAE decoder");
+  if (need_image_dec) check_codec_file(impl_->paths.image_vae, "image VAE");
+  if (need_audio) check_codec_file(impl_->paths.audio_vae, "audio VAE");
 }
 
 void Codecs::start_prep(const h3_inputs& in, const Geometry& g, bool need_guide, bool need_sound) {

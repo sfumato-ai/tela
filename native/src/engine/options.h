@@ -60,6 +60,7 @@ struct Options {
   bool has_explicit_knots = false;
   bool has_explicit_sampler = false;
   bool has_explicit_cfg = false;
+  bool has_explicit_video_vae = false;
   bool has_explicit_image_vae = false;
   bool has_explicit_megapixels = false;
   bool has_explicit_vram_budget = false;
