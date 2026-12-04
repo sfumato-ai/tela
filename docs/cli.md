@@ -296,6 +296,8 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--prompt <text\|@file>` | required | Positive prompt string or `@path/to/prompt.txt` |
 | `--prompt-neg <text\|@file>` | empty | Negative prompt, used when `--cfg > 1.0` |
 | `-o <path>` | auto in `$TELA_OUTPUT_DIR` | Output `.mp4`, `.png`, `.jpg`, `.webp`, or directory |
+| `--crf <0..51>` | `16` (or `$TELA_CRF`) | H.264 `libx264` CRF quality for `.mp4` output; `0` = lossless |
+| `--pix-fmt <fmt>` | `yuv420p` | H.264 pixel format for `.mp4` output: `yuv420p` or `yuv444p` |
 | `--size <WxH\|Xmp>` | `0.92mp`, or `16mp` for `MiniMax-H3-Image` | Output resolution such as `1280x704`, `1728x2368`, `2432x3328`, `0.92mp`, `16mp` |
 | `--width <px>`, `--height <px>` | from `--size` | Explicit width and height in pixels, multiples of 32 |
 | `--frames <N>` | auto: `1` for image ext, guide length for video | Frame count: `1` for stills, `17k+5` such as `73`, `124`, `209`, `243` for video |
@@ -343,6 +345,7 @@ Explicit CLI flags override environment variables.
 | `TELA_OUTPUT_DIR` | `~/tela-output` | Output folder used when `-o` is omitted on `tela render`. |
 | `TELA_OUTPUT_NAME` | `%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%` | Default ComfyUI-style filename template when `-o` is omitted or a directory. Overridden by `--name`. |
 | `TELA_OVERWRITE` | `0` | Set `1` to overwrite explicit `-o <file>` targets instead of auto-bumping (`file_00001.ext`). |
+| `TELA_CRF` | `16` | Default H.264 `libx264` CRF (`0..51`, `0` = lossless) for `.mp4` encoding. Overridden by `--crf`. |
 | `TELA_VRAM_BUDGET` | `auto` | VRAM ceiling for DiT, text encoder, and VAEs such as `6gb`, `8gb`, `12gb`, `16gb`, `7230mb`. Overridden by `--vram-budget`. |
 | `TELA_PRELOAD_CODECS` | `off` | Set `1`, `true`, or `on` to keep Qwen3-VL and VAEs resident in host RAM when host RAM exceeds 40 GB and VRAM budget exceeds 12 GB. Overridden by `--preload-codecs`. |
 | `TELA_PREVIEW_PROTO` | `auto` | Force terminal preview protocol: `auto`, `kitty`, or `ansi`. |

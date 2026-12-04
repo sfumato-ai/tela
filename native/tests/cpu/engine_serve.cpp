@@ -85,7 +85,7 @@ int main() {
       enc.prompt.states.assign(std::size_t(4) * model::text_dim, __nv_bfloat16(0.f));
       enc.sheet = {std::vector<float>(std::size_t(24) * 1 * 4 * 4, 0.f), 4, 4, {}};
       enc.guide = {std::vector<float>(std::size_t(24) * 2 * (g_noaud.guide_height / 16) * (g_noaud.guide_width / 16), 0.f),
-                   2, g_noaud.guide_height / 16, g_noaud.guide_width / 16, {}};
+                   2, g_noaud.guide_height / 16, g_noaud.guide_width / 16, {}, {}};
       const model::Request r_gen_silent = engine::pack(enc, in, ps);
       check::require(r_gen_silent.mask_audio.empty(), "generate mode must leave mask_audio empty");
       check::require(r_gen_silent.cond_audio.empty(), "silent generate mode must have empty cond_audio");
@@ -195,6 +195,18 @@ int main() {
                    "first_frame", "non-string first_frame rejected");
         expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","last_frame":["b.png"]})"); },
                    "last_frame", "non-string last_frame rejected");
+      }
+      {
+        const cli::RenderJob enc = cli::parse_render_json(
+            R"({"prompt":"x","out":"/o.mp4","crf":0,"pix_fmt":"YUV444P"})");
+        check::require(enc.crf.has_value() && *enc.crf == 0 && enc.pix_fmt.has_value() && *enc.pix_fmt == "yuv444p",
+                       "serve JSON parses crf and pix_fmt");
+        expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","crf":-1})"); },
+                   "crf", "crf=-1 rejected in JSON");
+        expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","crf":52})"); },
+                   "crf", "crf=52 rejected in JSON");
+        expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","pix_fmt":"rgb24"})"); },
+                   "pix-fmt", "invalid pix_fmt rejected in JSON");
       }
     }
   });

@@ -6,7 +6,6 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
-#include "core/log.h"
 #include "core/math.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
@@ -827,47 +826,29 @@ struct DecodeChoice {
 
 DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t static_bytes, std::size_t slot_bytes,
                                   bool is_int4, std::size_t limit_bytes, bool need_f32) {
-  const DecodePlan full = make_decode_plan(t, h_lat, w_lat, false, k_max_tile_batch, k_ff_tile_slice, true, 0);
+  const DecodePlan full = make_decode_plan(t, h_lat, w_lat, false, k_max_tile_batch, k_ff_tile_slice, false, 0);
   const std::size_t full_bytes = measure_decode(full, static_bytes, slot_bytes, true, is_int4, need_f32);
   if (limit_bytes == 0 || full_bytes <= limit_bytes) return {full, true, full_bytes};
 
-  auto try_cfg = [&](bool resident, int b_lim, int ff_lim, bool ts, int proj_t, DecodeChoice& out) -> bool {
-    const DecodePlan p = make_decode_plan(t, h_lat, w_lat, false, b_lim, ff_lim, ts, proj_t);
+  const std::size_t cap_bytes =
+      (limit_bytes <= (std::size_t(1024) << 20)) ? std::min(limit_bytes, std::size_t(800) << 20) : limit_bytes;
+  auto try_cfg = [&](bool resident, int b_lim, int ff_lim, DecodeChoice& out) -> bool {
+    const DecodePlan p = make_decode_plan(t, h_lat, w_lat, false, b_lim, ff_lim, false, 0);
     const std::size_t bytes = measure_decode(p, static_bytes, slot_bytes, resident, is_int4, need_f32);
-    if (bytes <= limit_bytes) { out = {p, resident, bytes}; return true; }
+    if (bytes <= cap_bytes) { out = {p, resident, bytes}; return true; }
     return false;
   };
 
   DecodeChoice choice{};
-  if (full.tileshare) {
-    const std::size_t ts_cap_bytes =
-        (limit_bytes <= (std::size_t(1024) << 20)) ? std::min(limit_bytes, std::size_t(800) << 20) : limit_bytes;
-    auto try_ts = [&](bool resident, int b_lim, int ff_lim, int proj_t) -> bool {
-      const DecodePlan p = make_decode_plan(t, h_lat, w_lat, false, b_lim, ff_lim, true, proj_t);
-      const std::size_t bytes = measure_decode(p, static_bytes, slot_bytes, resident, is_int4, need_f32);
-      if (bytes <= ts_cap_bytes) { choice = {p, resident, bytes}; return true; }
-      return false;
-    };
-    for (int b_cand : {full.B_max, 8, 4}) {
-      if (b_cand > full.B_max) continue;
-      if (try_ts(true, b_cand, k_ff_tile_slice, 0)) return choice;
-      if (try_ts(true, b_cand, std::min(b_cand, 4), 1)) return choice;
-    }
-    for (int b_cand : {full.B_max, 8, 4, 2, 1}) {
-      if (b_cand > full.B_max) continue;
-      if (try_ts(false, b_cand, std::min(b_cand, 4), 1)) return choice;
-    }
-  }
-
   for (int b_cand : {full.B_max, 8, 4}) {
     if (b_cand > full.B_max) continue;
-    if (try_cfg(true, b_cand, k_ff_tile_slice, false, 0, choice)) return choice;
+    if (try_cfg(true, b_cand, k_ff_tile_slice, choice)) return choice;
   }
   for (int b_cand : {full.B_max, 8, 4, 2, 1}) {
     if (b_cand > full.B_max) continue;
     const int ff_lim = (!is_int4 && b_cand > 4) ? 4 : k_ff_tile_slice;
-    if (try_cfg(false, b_cand, ff_lim, false, 0, choice)) return choice;
-    if (ff_lim > 4 && try_cfg(false, b_cand, 4, false, 0, choice)) return choice;
+    if (try_cfg(false, b_cand, ff_lim, choice)) return choice;
+    if (ff_lim > 4 && try_cfg(false, b_cand, 4, choice)) return choice;
   }
   const DecodePlan min_p = make_decode_plan(t, h_lat, w_lat, false, 1, 1, false, 0);
   return {min_p, false, measure_decode(min_p, static_bytes, slot_bytes, false, is_int4, need_f32)};
@@ -1319,8 +1300,6 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
   DecodeChoice choice = select_decode_choice(t, h_lat, w_lat, impl_->static_bytes, impl_->slot_bytes, impl_->is_int4,
                                              limit_bytes, need_f32);
   DecodePlan& p = choice.plan;
-  if (!p.tileshare && p.total_tiles > 1)
-    log("[tela:perf]", "event=vae_tileshare_fallback reason=vram_budget impact=independent_tiles");
   const bool resident = choice.resident;
   impl_->ensure_gpu_ready(resident);
   Pinned::UnpinGuard unpin_guard(!resident ? impl_->pinned.get() : nullptr);

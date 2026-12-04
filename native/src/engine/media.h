@@ -4,9 +4,17 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <string>
 #include <vector>
 
 namespace h3::engine {
+
+inline constexpr int k_default_video_crf = 16;
+
+struct VideoEncodeOptions {
+  int crf = k_default_video_crf;
+  std::string pix_fmt = "yuv420p";
+};
 
 struct Clip {
   std::vector<std::uint8_t> frames;
@@ -23,12 +31,16 @@ struct Pcm {
   int count = 0, rate = 0;
 };
 
+void validate_video_encode(const VideoEncodeOptions& opt);
+int default_video_crf();
+
 Clip read_clip(const std::filesystem::path& video, int max_frames = 0);
 Picture read_picture(const std::filesystem::path& image);
 
 Pcm read_pcm(const std::filesystem::path& file);
 
-void write_clip(const h3_outputs& outputs, const std::filesystem::path& mp4);
+void write_clip(const h3_outputs& outputs, const std::filesystem::path& mp4,
+                const VideoEncodeOptions& encode = {});
 
 void write_image(const h3_outputs& outputs, const std::filesystem::path& image);
 

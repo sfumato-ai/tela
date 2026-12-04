@@ -2,6 +2,7 @@
 // mp4 written from them reads back as the same clip, and a picture and a tone made with known values come back with those
 // values. Each failure the CLI can meet (no file, no sound track, an odd frame size) throws naming it.
 #include "check.h"
+#include "core/os.h"
 #include "engine/media.h"
 
 
@@ -25,14 +26,38 @@ void run(const std::string& command) {
 double psnr(const std::uint8_t* a, const std::uint8_t* b, std::size_t n) {
   double sum = 0;
   for (std::size_t i = 0; i < n; ++i) sum += (double(a[i]) - b[i]) * (double(a[i]) - b[i]);
-  return 10 * std::log10(255.0 * 255.0 * n / std::max(sum, 1e-9));
+  return 10 * std::log10(255.0 * 255.0 * double(n) / std::max(sum, 1e-9));
 }
 
 double rms(const float* x, std::size_t n) {
   double sum = 0;
   for (std::size_t i = 0; i < n; ++i) sum += double(x[i]) * x[i];
-  return std::sqrt(sum / n);
+  return std::sqrt(sum / double(n));
 }
+
+std::string probe_pix_fmt(const fs::path& mp4) {
+  os::Process proc({"ffprobe", "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=pix_fmt", "-of", "csv=p=0", mp4.string()},
+                   false, true);
+  const std::vector<std::uint8_t> out = proc.read_all();
+  check::require(proc.finish() == 0, "ffprobe failed on " + mp4.string());
+  std::string text(out.begin(), out.end());
+  while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ')) text.pop_back();
+  return text;
+}
+
+struct EnvGuard {
+  const char* name;
+  std::string prev;
+  bool had;
+  explicit EnvGuard(const char* n) : name(n), prev(os::env_var(n)), had(!prev.empty()) {}
+  ~EnvGuard() {
+    if (had) os::set_env(name, prev.c_str());
+    else os::unset_env(name);
+  }
+  EnvGuard(const EnvGuard&) = delete;
+  EnvGuard& operator=(const EnvGuard&) = delete;
+};
 
 }  // namespace
 
@@ -40,6 +65,68 @@ int main() {
   return check::run("engine_media", [] {
     const fs::path dir = check::scratch("media");
     fs::create_directories(dir);
+
+    {
+      const engine::VideoEncodeOptions def{};
+      check::require(def.crf == 16 && def.pix_fmt == "yuv420p", "default encode options are crf=16 yuv420p");
+
+      {
+        EnvGuard guard("TELA_CRF");
+        os::unset_env("TELA_CRF");
+        check::require(engine::default_video_crf() == 16, "unset TELA_CRF defaults to 16");
+        os::set_env("TELA_CRF", "0");
+        check::require(engine::default_video_crf() == 0, "TELA_CRF=0");
+        os::set_env("TELA_CRF", "12");
+        check::require(engine::default_video_crf() == 12, "TELA_CRF=12");
+        os::set_env("TELA_CRF", "51");
+        check::require(engine::default_video_crf() == 51, "TELA_CRF=51");
+        for (const char* bad : {"-1", "52", "16x", "abc"}) {
+          os::set_env("TELA_CRF", bad);
+          check::require(check::error_of([] { (void)engine::default_video_crf(); }).find("TELA_CRF") != std::string::npos,
+                         std::string("bad TELA_CRF not rejected: ") + bad);
+        }
+      }
+
+      constexpr int sw = 64, sh = 48, sf = 4;
+      std::vector<std::uint8_t> synth(std::size_t(sf) * sh * sw * 3);
+      for (int f = 0; f < sf; ++f)
+        for (int y = 0; y < sh; ++y)
+          for (int x = 0; x < sw; ++x) {
+            const std::size_t idx = ((std::size_t(f) * sh + y) * sw + x) * 3;
+            synth[idx + 0] = static_cast<std::uint8_t>(20 + x * 3 + f * 4);
+            synth[idx + 1] = static_cast<std::uint8_t>(20 + y * 4 + f * 2);
+            synth[idx + 2] = static_cast<std::uint8_t>(30 + x + y * 2 + f * 3);
+          }
+      h3_outputs sout{};
+      sout.frames = synth.data(), sout.frame_count = sf, sout.width = sw, sout.height = sh;
+
+      const fs::path def_mp4 = dir / "default-crf16.mp4";
+      engine::write_clip(sout, def_mp4);
+      check::require(probe_pix_fmt(def_mp4) == "yuv420p", "default write_clip must emit yuv420p");
+      const engine::Clip def_back = engine::read_clip(def_mp4);
+      check::require(def_back.count == sf && def_back.width == sw && def_back.height == sh,
+                     "default crf=16 clip shape mismatch");
+      check::require(psnr(synth.data(), def_back.frames.data(), synth.size()) > 35.0,
+                     "default crf=16 PSNR too low");
+
+      const fs::path loss_mp4 = dir / "lossless-yuv444p.mp4";
+      engine::write_clip(sout, loss_mp4, {0, "yuv444p"});
+      check::require(probe_pix_fmt(loss_mp4) == "yuv444p", "custom write_clip must emit yuv444p");
+      const engine::Clip loss_back = engine::read_clip(loss_mp4);
+      const double loss_psnr = psnr(synth.data(), loss_back.frames.data(), synth.size());
+      std::printf("synth encode: default=%s crf0/yuv444p PSNR=%.1f dB\n",
+                  probe_pix_fmt(def_mp4).c_str(), loss_psnr);
+      check::require(loss_back.count == sf && loss_psnr > 45.0, "crf=0 yuv444p PSNR too low");
+
+      check::require(check::error_of([&] { engine::write_clip(sout, dir / "bad1.mp4", {-1, "yuv420p"}); }).find("0..51") != std::string::npos,
+                     "crf=-1 must be rejected");
+      check::require(check::error_of([&] { engine::write_clip(sout, dir / "bad2.mp4", {52, "yuv420p"}); }).find("0..51") != std::string::npos,
+                     "crf=52 must be rejected");
+      for (const char* bad_fmt : {"rgb24", "yuv422p", "", "yuv420p;echo"}) {
+        check::require(check::error_of([&] { engine::write_clip(sout, dir / "bad3.mp4", {16, bad_fmt}); }).find("pix-fmt") != std::string::npos,
+                       std::string("bad pix_fmt must be rejected: ") + bad_fmt);
+      }
+    }
 
     // The crush clip: 93 frames at 30 fps become int(93 / 30 * 24) = 74 at 24 fps (the reference loader's count), 3.09 s of stereo sound at its own 48 kHz.
     const engine::Clip clip = engine::read_clip(check::data("S1-01/input/crush-guide-3s.mp4"));
@@ -77,7 +164,7 @@ int main() {
     const double sound_ratio = rms(back.audio.data(), back.audio.size()) / rms(clip.audio.data(), clip.audio.size());
     std::printf("mp4: %d frames, PSNR mean %.1f dB worst %.1f dB; sound %d samples, rms ratio %.3f\n", back.count, total / 73, worst, back.audio_samples, sound_ratio);
     check::require(back.count == 73 && back.width == clip.width && back.height == clip.height, "the mp4 reads back as another clip");
-    // A re-encode of a compressed clip at crf 19 keeps every frame above 30 dB; a shifted frame, swapped channels or a wrong colour range fall far under it.
+    // A re-encode of a compressed clip at crf 16 keeps every frame above 30 dB; a shifted frame, swapped channels or a wrong colour range fall far under it.
     check::require(worst > 30.0, "an mp4 frame is " + std::to_string(worst) + " dB from the original");
     check::require(std::abs(back.audio_samples - clip.audio_samples) < 4800 && back.audio_rate == clip.audio_rate && std::abs(sound_ratio - 1) < 0.1, "the sound changed in the mp4");
     // Without sound, no audio track is written.

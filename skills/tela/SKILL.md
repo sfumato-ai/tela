@@ -330,6 +330,7 @@ tela quantize --format nvfp4 \
 | `--first-frame <path>`, `--last-frame <path>` | off | FL2VA opening (`0`) and/or closing (`frames - 1`) keyframe images; requires `--frames >= 5`, mutually exclusive with `--ref` images/video; infers canvas when `--size` omitted |
 | `--prompt <text\|@file>`, `--prompt-neg <text\|@file>` | required, empty | `@file` CLI-only; `--prompt-neg` active when `--cfg > 1.0` |
 | `-o <path>` | `$TELA_OUTPUT_DIR` | Output `.mp4`, `.png`, `.jpg`, `.webp`, or directory |
+| `--crf <0..51>`, `--pix-fmt <fmt>` | `16` (`$TELA_CRF`), `yuv420p` | `.mp4` `libx264` CRF (`0` = lossless) and pixel format (`yuv420p\|yuv444p`) |
 | `--size <WxH\|Xmp>`, `--width`, `--height` | `0.92mp` (`16mp` H3-Image) | Explicit `W`/`H` must be positive multiples of 32 |
 | `--frames <N>` | `1` (image ext) / guide / `73` | `1` for stills; video rounds up to `17k + 5` |
 | `--seed <N>` | `0` | Deterministic RNG seed; `-1` (or CLI `random`) for random |
@@ -349,4 +350,4 @@ tela quantize --format nvfp4 \
 | `--text-encoder`, `--video-vae`, `--video-vae-decode`, `--audio-vae`, `--tokenizer` | standard names | Explicit file overrides; `--megapixels`, `--guide-megapixels`, `--sheet-megapixels` |
 
 **Environment variables** (CLI flags override env):
-`TELA_MODELS` (`~/.tela/models` -> `~/ComfyUI/models`), `TELA_CACHE` (`~/.cache/h3`), `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME`, `TELA_OVERWRITE`, `TELA_VRAM_BUDGET` (`auto`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto|kitty|ansi`), `NO_COLOR`.
+`TELA_MODELS` (`~/.tela/models` -> `~/ComfyUI/models`), `TELA_CACHE` (`~/.cache/h3`), `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME`, `TELA_OVERWRITE`, `TELA_CRF` (`16`), `TELA_VRAM_BUDGET` (`auto`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto|kitty|ansi`), `NO_COLOR`.

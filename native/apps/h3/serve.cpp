@@ -151,6 +151,7 @@ struct ServerState {
   bool preload_codecs = true;
   std::string gpu_name;
   std::vector<std::string> base_options, last_options;
+  engine::VideoEncodeOptions video_encode{};
   std::mutex render_mu;
   std::atomic<std::uint64_t> renders{0};
 };
@@ -189,7 +190,11 @@ nlohmann::json execute_render(ServerState& st, const RenderJob& job) {
   int width = job.width, height = job.height;
   const fs::path out_path(job.out);
   const int frames = (job.frames == 0 && is_image_output_ext(out_path)) ? 1 : job.frames;
+  engine::VideoEncodeOptions encode = st.video_encode;
+  if (job.crf) encode.crf = *job.crf;
+  if (job.pix_fmt) encode.pix_fmt = *job.pix_fmt;
   try {
+    engine::validate_video_encode(encode);
     refs = parse_refs(job.refs);
     eff_options.insert(eff_options.end(), refs.extra_options.begin(), refs.extra_options.end());
     if (!job.size.empty()) apply_size_spec(job.size, width, height, eff_options, "size");
@@ -250,7 +255,7 @@ nlohmann::json execute_render(ServerState& st, const RenderJob& job) {
   const auto io_out_t0 = Clock::now();
   if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path());
   const h3_outputs v = owned.view();
-  write_output_media(v, out_path);
+  write_output_media(v, out_path, encode);
   return {{"ok", true}, {"out", job.out}, {"wall_ms", since_ms(wall_t0)}, {"dit_ms", dit_ms},
           {"encode_ms", v.encode_ms}, {"pack_ms", v.pack_ms}, {"restore_ms", v.restore_ms},
           {"sample_ms", v.sample_ms}, {"decode_ms", v.decode_ms}, {"io_ms", io_in_ms + since_ms(io_out_t0)},
@@ -377,6 +382,7 @@ int run_serve(const ServeConfig& cfg) {
   const auto start = Clock::now();
   ServerState st;
   st.device = cfg.device;
+  st.video_encode = cfg.video_encode;
   st.base_options.push_back("preload_codecs=on");
   for (const std::string& opt : cfg.engine_options) {
     if (opt == "preload_codecs=off" || opt == "preload_codecs=0" || opt == "preload_codecs=false") st.preload_codecs = false;

@@ -31,6 +31,7 @@ struct ServeConfig {
   std::string host = "127.0.0.1";
   int port = 8765, device = 0;
   std::vector<std::string> engine_options;
+  engine::VideoEncodeOptions video_encode{};
 };
 
 struct HttpRequest {
@@ -45,6 +46,8 @@ struct RenderJob {
   float cfg = 0.0f;
   int width = 0, height = 0, frames = 0;
   std::uint64_t seed = 0;
+  std::optional<int> crf;
+  std::optional<std::string> pix_fmt;
 };
 
 struct SizeSpec { bool is_wh = false; double mp = 0; std::string mp_text; int w = 0, h = 0; };
@@ -197,9 +200,10 @@ inline bool is_image_output_ext(const std::filesystem::path& path) {
   return has_ext(ascii_lower(path.extension().string()), {".png", ".jpg", ".jpeg", ".webp"});
 }
 
-inline void write_output_media(const h3_outputs& outputs, const std::filesystem::path& path) {
+inline void write_output_media(const h3_outputs& outputs, const std::filesystem::path& path,
+                               const engine::VideoEncodeOptions& encode = {}) {
   if (is_image_output_ext(path)) engine::write_image(outputs, path);
-  else engine::write_clip(outputs, path);
+  else engine::write_clip(outputs, path, encode);
 }
 
 inline h3_inputs build_inputs(const engine::Clip& clip, const std::vector<h3_picture>& sheet_views,
@@ -352,6 +356,12 @@ inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
   if (auto v = r.opt_int("window_overlap", 0, INT_MAX)) job.options.push_back("window_overlap=" + std::to_string(*v));
   r.fwd_str("window_rope", "\"local\" or \"global\"", job.options);
   r.fwd_str("window_blend", "\"auto\", \"average\", or \"pin\"", job.options);
+  if (auto v = r.opt_int("crf", 0, 51)) job.crf = *v;
+  if (auto s = r.opt_str("pix_fmt", "\"yuv420p\" or \"yuv444p\"")) {
+    std::string fmt = ascii_lower(*s);
+    engine::validate_video_encode({engine::k_default_video_crf, fmt});
+    job.pix_fmt = std::move(fmt);
+  }
 }
 
 }

@@ -3,6 +3,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -202,7 +203,25 @@ Pcm read_pcm(const fs::path& file) {
   return pcm;
 }
 
-void write_clip(const h3_outputs& out, const fs::path& mp4) {
+void validate_video_encode(const VideoEncodeOptions& opt) {
+  if (opt.crf < 0 || opt.crf > 51)
+    fail("crf must be in 0..51 (0 = lossless), got " + std::to_string(opt.crf));
+  if (opt.pix_fmt != "yuv420p" && opt.pix_fmt != "yuv444p")
+    fail("pix-fmt must be yuv420p or yuv444p, got  + opt.pix_fmt + ");
+}
+
+int default_video_crf() {
+  const std::string env = os::env_var("TELA_CRF");
+  if (env.empty()) return k_default_video_crf;
+  int crf = 0;
+  const auto [stop, ec] = std::from_chars(env.data(), env.data() + env.size(), crf);
+  if (ec != std::errc{} || stop != env.data() + env.size() || crf < 0 || crf > 51)
+    fail("TELA_CRF must be an integer in 0..51, got  + env + ");
+  return crf;
+}
+
+void write_clip(const h3_outputs& out, const fs::path& mp4, const VideoEncodeOptions& encode) {
+  validate_video_encode(encode);
   if (out.frame_count <= 0 || out.width % 2 || out.height % 2) fail("the frames must be a positive, even size to encode as h264");
 
   const fs::path sound = fs::path(mp4).concat(".f32");
@@ -218,7 +237,7 @@ void write_clip(const h3_outputs& out, const fs::path& mp4) {
     }
     args.insert(args.end(), {"-f", "f32le", "-ar", std::to_string(out.audio_rate), "-ac", "2", "-i", sound.string(), "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k"});
   }
-  args.insert(args.end(), {"-c:v", "libx264", "-crf", "19", "-pix_fmt", "yuv420p", "-movflags", "+faststart", mp4.string()});
+  args.insert(args.end(), {"-c:v", "libx264", "-crf", std::to_string(encode.crf), "-pix_fmt", encode.pix_fmt, "-movflags", "+faststart", mp4.string()});
 
   try {
     const int rc = os::run_subprocess_stdin(args, out.frames, std::size_t(out.frame_count) * out.width * out.height * 3);

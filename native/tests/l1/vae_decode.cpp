@@ -1,6 +1,7 @@
 // L1 test & benchmark for the video VAE INT8 ConvRot ViT3D decoder: single-tile block-by-block check against S3-09's
 // FP64 oracle + INT8 reference, and full 73-frame PSNR/SSIM vs FP16 and INT8 references on crush 0.92 MP and 0.5 MP.
 #include "check.h"
+#include "vae_seam_metric.h"
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "models/h3/video_vae.h"
@@ -200,51 +201,6 @@ Quality compare_frames(const std::uint8_t* a, const std::uint8_t* b, int F, int 
 }
 
 
-// Compare mean gradient across tile/Voronoi 16-px boundaries against non-tile 16-px ViT patch boundaries
-// (normalizing out the native 16-px ViT patch grid so any real tile seam discontinuity shows up as ratio > ref + 0.08).
-double seam_grad_ratio(const std::uint8_t* frames, int F, int H, int W) {
-  const auto ty = vae::split_tiles(H, 32);
-  const auto tx = vae::split_tiles(W, 32);
-  std::vector<bool> is_tile_x(static_cast<std::size_t>(W), false), is_tile_y(static_cast<std::size_t>(H), false);
-  auto mark = [](std::vector<bool>& v, int pos) {
-    if (pos >= 16 && pos + 16 <= int(v.size())) v[static_cast<std::size_t>(pos)] = true;
-  };
-  for (std::size_t j = 0; j < tx.overlap.size(); ++j) {
-    mark(is_tile_x, tx.start[j + 1] + (tx.overlap[j] / 32) * 16);
-    mark(is_tile_x, tx.start[j + 1]);
-    mark(is_tile_x, tx.start[j] + tx.length[j]);
-  }
-  for (std::size_t i = 0; i < ty.overlap.size(); ++i) {
-    mark(is_tile_y, ty.start[i + 1] + (ty.overlap[i] / 32) * 16);
-    mark(is_tile_y, ty.start[i + 1]);
-    mark(is_tile_y, ty.start[i] + ty.length[i]);
-  }
-  double tile_sum = 0.0, other_sum = 0.0;
-  std::size_t tile_n = 0, other_n = 0;
-  for (int f = 0; f < F; f += 4) {
-    const std::uint8_t* fr = frames + std::size_t(f) * H * W * 3;
-    for (int x = 16; x <= W - 16; x += 16) {
-      double g = 0.0;
-      for (int y = 0; y < H; ++y) {
-        const std::uint8_t* row = fr + std::size_t(y) * W * 3;
-        for (int c = 0; c < 3; ++c) g += std::abs(int(row[x * 3 + c]) - int(row[(x - 1) * 3 + c]));
-      }
-      if (is_tile_x[static_cast<std::size_t>(x)]) { tile_sum += g; tile_n += std::size_t(H) * 3; }
-      else { other_sum += g; other_n += std::size_t(H) * 3; }
-    }
-    for (int y = 16; y <= H - 16; y += 16) {
-      const std::uint8_t* rm1 = fr + std::size_t(y - 1) * W * 3;
-      const std::uint8_t* r0 = fr + std::size_t(y) * W * 3;
-      double g = 0.0;
-      for (int i = 0; i < W * 3; ++i) g += std::abs(int(r0[i]) - int(rm1[i]));
-      if (is_tile_y[static_cast<std::size_t>(y)]) { tile_sum += g; tile_n += std::size_t(W) * 3; }
-      else { other_sum += g; other_n += std::size_t(W) * 3; }
-    }
-  }
-  if (tile_n == 0 || other_n == 0 || other_sum == 0.0) return 1.0;
-  return (tile_sum / double(tile_n)) / (other_sum / double(other_n));
-}
-
 std::filesystem::path find_vae_int8() {
   if (const std::string env = h3::os::env_var("H3_VAE_INT8"); !env.empty()) {
     if (std::filesystem::exists(env)) return env;
@@ -361,8 +317,8 @@ int main() {
         const Quality q_fp16 = compare_frames(frames.data(), r_fp16.data(), 73, H, W);
         const Quality q_int8 = compare_frames(frames.data(), r_int8.data(), 73, H, W);
         std::printf("[%s] 73x%dx%d  median=%.1f ms (min=%.1f, max=%.1f)\n", label, H, W, med, mn, mx);
-        const double seam_ours = seam_grad_ratio(frames.data(), 73, H, W);
-        const double seam_ref = seam_grad_ratio(r_fp16.data(), 73, H, W);
+        const double seam_ours = h3::test::seam_grad_ratio(frames.data(), 73, H, W);
+        const double seam_ref = h3::test::seam_grad_ratio(r_fp16.data(), 73, H, W);
         std::printf("  vs FP16 ref: PSNR mean=%.2f dB (min=%.2f)  SSIM mean=%.5f (min=%.5f)  MAE=%.3f  max_u8_diff=%d  seam=%.4f (ref=%.4f)\n",
                     q_fp16.psnr_mean, q_fp16.psnr_min, q_fp16.ssim_mean, q_fp16.ssim_min, q_fp16.mae, q_fp16.max_diff,
                     seam_ours, seam_ref);
@@ -370,7 +326,7 @@ int main() {
                     q_int8.psnr_mean, q_int8.psnr_min, q_int8.ssim_mean, q_int8.ssim_min, q_int8.mae, q_int8.max_diff, q_int8.pct_diff);
         check::require(q_fp16.psnr_mean >= psnr_bar, std::string(tag) + " " + label + ": PSNR vs FP16 below bar");
         check::require(q_fp16.ssim_mean >= ssim_bar, std::string(tag) + " " + label + ": SSIM vs FP16 below bar");
-        check::require(seam_ours <= seam_ref + 0.10, std::string(tag) + " " + label + ": tile seam discontinuity detected");
+        check::require(seam_ours <= seam_ref + 0.05, std::string(tag) + " " + label + ": tile seam discontinuity detected");
       };
       check_clip("c092", f92, 1312, 736, med92, min92, max92, ref92_fp16, ref92_int8);
       check_clip("c05", f05, 960, 544, med05, min05, max05, ref05_fp16, ref05_int8);
@@ -427,7 +383,7 @@ int main() {
       CUDA_CHECK(cudaFree(low_scratch));
     };
 
-    run_mode(vae::DecodePrecision::int8, "int8", 45.0, 0.9900, true);
+    run_mode(vae::DecodePrecision::int8, "int8", 57.5, 0.9985, true);
     run_mode(vae::DecodePrecision::int4, "int4", 38.0, 0.9800, false);
   });
 }
