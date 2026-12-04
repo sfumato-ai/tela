@@ -71,7 +71,7 @@ bool should_pin_host(std::size_t bytes) {
   if (mem.total_bytes == 0) return true;
   const std::size_t available = mem.effective_available_bytes();
   constexpr std::size_t k_reserve = std::size_t(40) << 30;
-  return mem.total_bytes > bytes + k_reserve && (available == 0 || available > bytes + (std::size_t(8) << 30));
+  return mem.total_bytes > bytes + k_reserve && available > bytes + (std::size_t(8) << 30);
 }
 
 class Placer {
@@ -386,7 +386,8 @@ void try_save_w4_cache(const fs::path& path, const std::byte* src, std::size_t t
   if (ec) return;
   const auto sp = fs::space(path.parent_path(), ec);
   if (ec || sp.available < total + (std::size_t(6) << 30)) return;
-  const fs::path tmp = path.string() + ".tmp." + std::to_string(os::process_id());
+  fs::path tmp = path;
+  tmp += ".tmp." + std::to_string(os::process_id());
   bool ok = false;
   {
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
@@ -413,7 +414,7 @@ void try_save_w4_cache(const fs::path& path, const std::byte* src, std::size_t t
     return;
   }
   try {
-    os::atomic_replace(tmp, path);
+    os::atomic_replace(tmp, path, true);
   } catch (...) {
     fs::remove(tmp, ec);
   }

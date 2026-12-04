@@ -75,8 +75,9 @@ __global__ void blend_pdd_kernel(const T* bank, std::size_t stride, int start, P
 }
 
 std::size_t host_pin_budget_bytes(std::size_t current_owned) noexcept {
-  const std::size_t avail = os::host_mem_info().effective_available_bytes();
-  if (avail == 0) return std::numeric_limits<std::size_t>::max();
+  const os::HostMemInfo mem = os::host_mem_info();
+  if (mem.total_bytes == 0) return std::numeric_limits<std::size_t>::max();
+  const std::size_t avail = mem.effective_available_bytes();
   constexpr std::size_t k_min_headroom = std::size_t(2) << 30;
   const std::size_t pool = avail + current_owned;
   if (pool <= k_min_headroom) return 0;

@@ -20,9 +20,7 @@ struct HostMemInfo {
   std::size_t reclaimable_ws_bytes = 0;
 
   std::size_t effective_available_bytes() const noexcept {
-    if (available_bytes > 0 && commit_available_bytes > 0)
-      return std::min(available_bytes, commit_available_bytes);
-    return std::max(available_bytes, commit_available_bytes);
+    return total_bytes > 0 ? std::min(available_bytes, commit_available_bytes) : 0;
   }
 };
 
@@ -108,7 +106,7 @@ void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
 
 std::FILE* open_file_write(const std::filesystem::path& path) noexcept;
 void sync_file(std::FILE* fp, const std::filesystem::path& path);
-void atomic_replace(const std::filesystem::path& tmp, const std::filesystem::path& final_path);
+void atomic_replace(const std::filesystem::path& tmp, const std::filesystem::path& final_path, bool accept_existing_on_race = false);
 const char* cuda_driver_library_name() noexcept;
 void* load_library(const char* name) noexcept;
 void* load_symbol(void* lib, const char* name) noexcept;

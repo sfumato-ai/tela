@@ -218,7 +218,7 @@ struct Codecs::Impl {
     const os::HostMemInfo mem = os::host_mem_info();
     const std::size_t avail = mem.effective_available_bytes();
     const std::size_t total = mem.total_bytes;
-    if (avail == 0 && total == 0) return true;
+    if (total == 0) return true;
     bool any_resident = false;
     {
       std::lock_guard<std::mutex> lock(state_mu);
@@ -228,7 +228,7 @@ struct Codecs::Impl {
     const std::size_t min_avail =
         !any_resident ? (paths.is_text_int4 ? (std::size_t(24) << 30) : (std::size_t(12) << 30))
                       : ResidencyPolicy::k_resident_floor;
-    return (total == 0 || total > min_total) && (avail == 0 || avail >= min_avail);
+    return total > min_total && avail >= min_avail;
   }
 
   template <class Ptr, class Loader>
@@ -712,8 +712,9 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
     else if (st == Stage::audio_dec) total_bytes += audio_vae::decode_weight_bytes();
   }
   constexpr std::size_t k_prefetch_headroom_bytes = std::size_t(4) << 30;
-  const std::size_t avail_bytes = os::host_mem_info().effective_available_bytes();
-  if (avail_bytes > 0 && avail_bytes < total_bytes + k_prefetch_headroom_bytes) return {};
+  const os::HostMemInfo mem = os::host_mem_info();
+  const std::size_t avail_bytes = mem.effective_available_bytes();
+  if (mem.total_bytes > 0 && avail_bytes < total_bytes + k_prefetch_headroom_bytes) return {};
 
   auto cancel = std::make_shared<std::atomic<bool>>(false);
   auto fut = std::async(

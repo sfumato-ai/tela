@@ -61,9 +61,10 @@ std::size_t effective_budget_bytes(const h3_engine& e) {
 }
 
 bool host_ram_tight_for(std::size_t next_stage_bytes) noexcept {
-  const std::size_t avail = os::host_mem_info().effective_available_bytes();
+  const os::HostMemInfo mem = os::host_mem_info();
+  const std::size_t avail = mem.effective_available_bytes();
   const std::size_t headroom = os::host_pin_headroom_bytes();
-  if (avail > 0 && (next_stage_bytes > avail || headroom > avail - next_stage_bytes)) return true;
+  if (mem.total_bytes > 0 && (next_stage_bytes > avail || headroom > avail - next_stage_bytes)) return true;
   const std::size_t limit = os::host_pin_limit_bytes();
   const std::size_t pinned = Pinned::total_pinned_bytes();
   return limit < std::numeric_limits<std::size_t>::max() &&
@@ -71,15 +72,14 @@ bool host_ram_tight_for(std::size_t next_stage_bytes) noexcept {
 }
 
 void release_dit_host_pins(h3_engine& e) {
+  if (e.stream) gpu::sync_setup(e.stream);
   plan::release_caches(e.model.plan);
-  if (e.model.heap.host_is_pinned() || e.model.branch_heap.host_is_pinned()) {
-    gpu::sync_setup(e.stream);
-    e.model.heap.unpin_host();
-    e.model.branch_heap.unpin_host();
-  }
+  e.model.heap.unpin_host();
+  e.model.branch_heap.unpin_host();
 }
 
 void park_heaps(h3_engine& e, const char* reason = nullptr) {
+  if (e.stream) gpu::sync_setup(e.stream);
   plan::release_caches(e.model.plan);
   e.model.arena.release();
   bool parked = false;
@@ -91,11 +91,8 @@ void park_heaps(h3_engine& e, const char* reason = nullptr) {
     e.model.branch_heap.park(e.stream, HostPin::unpinned);
     parked = true;
   }
-  if (e.model.heap.host_is_pinned() || e.model.branch_heap.host_is_pinned()) {
-    gpu::sync_setup(e.stream);
-    e.model.heap.unpin_host();
-    e.model.branch_heap.unpin_host();
-  }
+  e.model.heap.unpin_host();
+  e.model.branch_heap.unpin_host();
   if (parked && reason) perf::state().record_heap_park(reason);
 }
 

@@ -78,10 +78,12 @@ PinnedUploader::PinnedUploader(const char* note_tag, std::size_t slot_bytes, int
 PinnedUploader::~PinnedUploader() noexcept { release(); }
 
 bool PinnedUploader::ensure_gpu() {
-  if (ready_) return true;
+  if (gpu_init_attempted_) return ready_;
+  gpu_init_attempted_ = true;
   const std::size_t alloc_bytes = slot_bytes_ + 2 * k_direct_align_bytes;
-  const std::size_t avail_bytes = os::host_mem_info().effective_available_bytes();
-  if (avail_bytes > 0 && 2 * alloc_bytes + k_headroom_bytes > avail_bytes) {
+  const os::HostMemInfo mem = os::host_mem_info();
+  const std::size_t avail_bytes = mem.effective_available_bytes();
+  if (mem.total_bytes > 0 && (2 * alloc_bytes > avail_bytes || k_headroom_bytes > avail_bytes - 2 * alloc_bytes)) {
     if (!logged_fallback_) {
       perf::state().note(note_tag_.c_str(), "low_host_ram");
       logged_fallback_ = true;
@@ -96,7 +98,7 @@ bool PinnedUploader::ensure_gpu() {
           perf::state().note(note_tag_.c_str(), "pinned_alloc_failed");
           logged_fallback_ = true;
         }
-        release_gpu();
+        clear_gpu_buffers();
         return false;
       }
       done_[i] = gpu::Event::create(cudaEventDisableTiming);
@@ -106,7 +108,7 @@ bool PinnedUploader::ensure_gpu() {
       perf::state().note(note_tag_.c_str(), "pinned_alloc_failed");
       logged_fallback_ = true;
     }
-    release_gpu();
+    clear_gpu_buffers();
     return false;
   }
   ready_ = true;
@@ -418,13 +420,19 @@ void PinnedUploader::worker_loop(int tid) {
   }
 }
 
-void PinnedUploader::release_gpu() noexcept {
+void PinnedUploader::clear_gpu_buffers() noexcept {
   drain();
   for (int i = 0; i < 2; ++i) {
     done_[i].reset();
     buf_[i].reset();
   }
   ready_ = false;
+}
+
+void PinnedUploader::release_gpu() noexcept {
+  clear_gpu_buffers();
+  gpu_init_attempted_ = false;
+  logged_fallback_ = false;
 }
 
 void PinnedUploader::stop_workers() noexcept {

@@ -1237,7 +1237,10 @@ std::unique_ptr<Decoder> Decoder::load_host(const std::filesystem::path& checkpo
 Decoder::~Decoder() = default;
 
 void Decoder::set_vram_budget(std::size_t bytes) { impl_->vram_budget_bytes = bytes; }
-void Decoder::release_gpu() const noexcept { impl_->uploader.release_gpu(); }
+void Decoder::release_gpu() const noexcept {
+  impl_->uploader.release_gpu();
+  impl_->pinned_io.reset();
+}
 
 int Decoder::output_frames(int latent_t) {
   if (latent_t <= 0) throw std::invalid_argument("vae decoder: latent_t must be positive");

@@ -134,14 +134,10 @@ void Heap::ensure_reserved() {
 }
 
 void Heap::apply_pin_tail(std::size_t from_bytes, std::size_t end) {
+  const bool ok = host_->pin(from_bytes, end - from_bytes, 0, "heap_host_pageable");
   host_pin_from_ = from_bytes;
   host_pin_end_ = end;
-  host_->commit(from_bytes, end - from_bytes);
-  if (host_->pin(from_bytes, end - from_bytes, 0, "heap_host_pageable")) {
-    host_pin_failed_span_ = k_no_tail;
-  } else {
-    host_pin_failed_span_ = std::min(host_pin_failed_span_, end - from_bytes);
-  }
+  host_pin_failed_span_ = ok ? k_no_tail : std::min(host_pin_failed_span_, end - from_bytes);
 }
 
 void Heap::unpin_host() noexcept {
@@ -243,7 +239,7 @@ void* Heap::alloc_unmapped(std::size_t bytes, std::size_t align) {
   if (end > reserved_) throw std::bad_alloc();
   const std::size_t pin_from = host_defer_pin_ ? k_no_tail : (starting_tail ? mapped_ : tail_start_);
   ensure_host(end, pin_from);
-  host_->commit(offset, bytes);
+  host_->commit(cur_used, end - cur_used);
   if (starting_tail) tail_start_ = mapped_;
   if (end > virtual_mapped_) {
     const std::size_t size = round_up(end - virtual_mapped_, granularity_);
@@ -260,6 +256,10 @@ void Heap::align_granularity() {
     throw std::logic_error("Heap: align_granularity while partially unmapped");
   if (used_ == 0) return;
 
+  if (tail_start_ != k_no_tail && virtual_mapped_ > used_) {
+    ensure_host(virtual_mapped_, k_no_tail);
+    host_->commit(used_, virtual_mapped_ - used_);
+  }
   used_ = virtual_mapped_;
   if (tail_start_ == k_no_tail) host_valid_ = false;
 }
@@ -384,7 +384,7 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
       if (need_unpin || copy_bytes > 0) gpu::sync_setup(stream);
       if (need_unpin) unpin_host();
       if (copy_bytes > 0) {
-        host_->decommit(old_mapped, copy_bytes);
+        host_->decommit(0, mapped_ >= used_ ? host_->size() : copy_end);
         host_valid_ = false;
         tail_start_ = (mapped_ < used_) ? mapped_ : k_no_tail;
       }

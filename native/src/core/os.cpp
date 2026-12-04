@@ -259,7 +259,7 @@ std::size_t query_reclaimable_ws_bytes() noexcept {
   if (k32_mem) {
     ProcessMemoryCountersEx pmc{};
     pmc.cb = static_cast<DWORD>(sizeof(pmc));
-    if (k32_mem(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+    if (k32_mem(GetCurrentProcess(), &pmc, pmc.cb)) {
       const std::size_t shared = pmc.working_set_size > pmc.private_usage ? (pmc.working_set_size - pmc.private_usage) : 0;
       return shared > k_dll_allowance_bytes ? (shared - k_dll_allowance_bytes) : 0;
     }
@@ -1117,18 +1117,25 @@ void sync_file(std::FILE* fp, const fs::path& path) {
 #endif
 }
 
-void atomic_replace(const fs::path& tmp, const fs::path& final_path) {
+void atomic_replace(const fs::path& tmp, const fs::path& final_path, bool accept_existing_on_race) {
 #ifdef _WIN32
-  if (::MoveFileExW(tmp.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
-  const DWORD err = ::GetLastError();
+  DWORD err = ERROR_SUCCESS;
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    if (::MoveFileExW(tmp.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
+    err = ::GetLastError();
+    if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) break;
+    if (attempt + 1 < 4) ::Sleep(static_cast<DWORD>(25 * (attempt + 1)));
+  }
   std::error_code ec;
   const bool race_err = err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION || err == ERROR_ALREADY_EXISTS;
-  if (race_err && fs::is_regular_file(final_path, ec) && fs::file_size(final_path, ec) >= 8 && !ec) {
+  if (accept_existing_on_race && race_err && fs::is_regular_file(final_path, ec) &&
+      fs::file_size(final_path, ec) >= 8 && !ec) {
     fs::remove(tmp, ec);
     return;
   }
   throw std::runtime_error(tmp.string() + ": MoveFileExW failed (win32 error " + std::to_string(err) + ")");
 #else
+  (void)accept_existing_on_race;
   std::error_code ec;
   fs::rename(tmp, final_path, ec);
   if (ec) throw std::runtime_error(tmp.string() + ": rename failed: " + ec.message());

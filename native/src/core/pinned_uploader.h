@@ -97,6 +97,7 @@ class PinnedUploader {
   static void run_slice(const Job& j, int tid, int nthreads);
   void run_job(const Job& job);
   void worker_loop(int tid);
+  void clear_gpu_buffers() noexcept;
   void stop_workers() noexcept;
   void release() noexcept;
 
@@ -107,6 +108,7 @@ class PinnedUploader {
   gpu::Event done_[2];
   bool in_flight_[2] = {false, false};
   int slot_ = 0;
+  bool gpu_init_attempted_ = false;
   bool logged_fallback_ = false;
   bool ready_ = false;
   std::byte* host_bounce_ = nullptr;

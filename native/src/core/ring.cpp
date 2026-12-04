@@ -56,7 +56,21 @@ void Pinned::commit(std::size_t offset_bytes, std::size_t bytes) {
 
 void Pinned::decommit(std::size_t offset_bytes, std::size_t bytes) noexcept {
   if (!data_ || !is_reserved_ || bytes == 0 || offset_bytes >= size_) return;
-  os::decommit_host(data_, offset_bytes, std::min(bytes, size_ - offset_bytes));
+  const std::size_t req_end = offset_bytes + std::min(bytes, size_ - offset_bytes);
+  if (!is_pinned_ || !pinned_base_ || pinned_bytes_ == 0) {
+    os::decommit_host(data_, offset_bytes, req_end - offset_bytes);
+    return;
+  }
+  const std::size_t pin_start = static_cast<std::size_t>(pinned_base_ - data_);
+  const std::size_t pin_end = pin_start + pinned_bytes_;
+  if (offset_bytes < pin_start) {
+    const std::size_t lo_end = std::min(req_end, pin_start);
+    os::decommit_host(data_, offset_bytes, lo_end - offset_bytes);
+  }
+  if (req_end > pin_end) {
+    const std::size_t hi_start = std::max(offset_bytes, pin_end);
+    os::decommit_host(data_, hi_start, req_end - hi_start);
+  }
 }
 
 bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headroom_bytes, const char* perf_key) {
@@ -78,7 +92,8 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
   unpin();
   const os::HostMemInfo mem = os::host_mem_info();
   const std::size_t eff_headroom = headroom_bytes > 0 ? headroom_bytes : os::host_pin_headroom_bytes();
-  if (mem.available_bytes > 0 && (span > mem.available_bytes || eff_headroom > mem.available_bytes - span)) {
+  const std::size_t avail = is_reserved_ ? mem.effective_available_bytes() : mem.available_bytes;
+  if (mem.total_bytes > 0 && (span > avail || eff_headroom > avail - span)) {
     if (perf_key) perf::state().note(perf_key, "low_host_ram");
     return false;
   }

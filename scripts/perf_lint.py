@@ -52,12 +52,10 @@ OPT_VEC_DATA_RE = re.compile(
     r"\b(?:base|request)\.(noise_video|noise_audio|clean_video|clean_audio|mask_video|mask_audio"
     r"|step_noise_video(?:\[[^\]]+\])?|step_noise_audio(?:\[[^\]]+\])?)\.data\s*\(\)"
 )
-ZERO_HEADROOM_PIN_RE = re.compile(
-    r"(?:\btry_pin\s*\(\s*[^,()\n]+\s*\)|\btry_pin\s*\([^;\n]+,\s*0\s*\)|\bmake_unique\s*<\s*Pinned\s*>\s*\(\s*[^,()\n]+\s*\))"
-)
+PIN_CALL_START_RE = re.compile(r"(?:\btry_pin|\bmake_unique\s*<\s*Pinned\s*>)\s*\(")
 BAD_TRIM_GATE_RE = re.compile(r"direct_align_bytes\s*\(\s*\)\s*==\s*0[^\n]*trim_working_set")
-ADVISE_DONTNEED_RE = re.compile(r"\.advise_dontneed\s*\(\s*\)")
-WIN32_NARROW_IO_RE = re.compile(r"(?:\b(?:std::|::)fopen\s*\(|\b(?:std::filesystem|fs)::rename\s*\()")
+ADVISE_DONTNEED_RE = re.compile(r"(?:\.|->)advise_dontneed\s*\(")
+WIN32_NARROW_IO_RE = re.compile(r"(?:(?:\bstd::|(?<!\w)::)\s*fopen\s*\(|\b(?:std::filesystem|fs)::rename\s*\()")
 
 
 class Finding(NamedTuple):
@@ -65,6 +63,33 @@ class Finding(NamedTuple):
     line: int
     rule: str
     message: str
+
+
+def has_zero_headroom_pin(code: str) -> bool:
+    for m in PIN_CALL_START_RE.finditer(code):
+        i = m.end()
+        depth = 1
+        args: list[str] = []
+        start = i
+        while i < len(code) and depth > 0:
+            ch = code[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    args.append(code[start:i].strip())
+            elif ch == "," and depth == 1:
+                args.append(code[start:i].strip())
+                start = i + 1
+            i += 1
+        if depth != 0:
+            continue
+        if len(args) == 1 and args[0]:
+            return True
+        if len(args) >= 2 and re.fullmatch(r"0(?:u|ul|ull|l|ll)?", args[1], re.IGNORECASE):
+            return True
+    return False
 
 
 def is_allowed(lines: list[str], idx: int) -> bool:
@@ -132,7 +157,7 @@ def scan_file(path: Path) -> list[Finding]:
             ctor = "explicit Pinned(" in code or code.lstrip().startswith(("Pinned(", "explicit "))
             if not ctor and not has_nearby(lines, idx, ("host_mem_available_bytes", "host_mem_info", "try_pin"), 25):
                 out.append(Finding(rel, ln, "unbounded-pin", "Pinned host alloc without host_mem_info()/host_mem_available_bytes() check"))
-        if is_pin and ZERO_HEADROOM_PIN_RE.search(code):
+        if is_pin and has_zero_headroom_pin(code):
             out.append(Finding(rel, ln, "zero-headroom-pin", "try_pin/Pinned without explicit headroom (use os::host_pin_headroom_bytes())"))
         if BAD_TRIM_GATE_RE.search(code):
             out.append(Finding(rel, ln, "bad-trim-gate", "trim_working_set() gated on direct_align_bytes() == 0"))

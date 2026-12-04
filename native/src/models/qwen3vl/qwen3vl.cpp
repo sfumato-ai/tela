@@ -768,9 +768,10 @@ PassOut readback_pass_outputs(const Encoder& e, Arena& arena, const Layout& l, c
   const std::size_t need_d2h = states_bytes + kv_bytes;
   if (!e.d2h_stage || e.d2h_stage->size() < need_d2h) {
     const std::size_t headroom = os::host_pin_headroom_bytes();
-    const std::size_t avail_bytes = os::host_mem_info().effective_available_bytes();
+    const os::HostMemInfo mem = os::host_mem_info();
+    const std::size_t avail_bytes = mem.effective_available_bytes();
     const char* fallback_reason = nullptr;
-    if (avail_bytes > 0 && (need_d2h > avail_bytes || headroom > avail_bytes - need_d2h)) {
+    if (mem.total_bytes > 0 && (need_d2h > avail_bytes || headroom > avail_bytes - need_d2h)) {
       e.d2h_stage.reset();
       fallback_reason = "low_host_ram";
     } else {
