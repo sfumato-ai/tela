@@ -2,6 +2,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include "core/arena.h"
 #include <cuda_runtime.h>
 #include <random>
 #include <stdexcept>
@@ -11,6 +14,7 @@
 #include "check.h"
 #include "core/check.h"
 #include "core/heap.h"
+#include "core/pinned_uploader.h"
 #include "core/os.h"
 #include "core/perf.h"
 
@@ -539,6 +543,102 @@ void test_deferred_reserve_align_and_restore(std::mt19937& random) {
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
+void test_borrowed_tail() {
+  constexpr std::size_t chunk = 512 * 1024;
+  auto stream = h3::gpu::Stream::create(false, true);
+  h3::Heap heap;
+  void* prefix = heap.alloc(chunk);
+  CUDA_CHECK(cudaMemsetAsync(prefix, 0x37, chunk, stream));
+  heap.align_granularity();
+  const auto offset = heap.used();
+  heap.reserve_host(offset + 3 * chunk);
+
+  const auto path = check::scratch("heap_borrowed.bin");
+  {
+    std::ofstream out(path, std::ios::binary);
+    std::vector<char> data(chunk, 0x21);
+    out.write(data.data(), data.size());
+    std::fill(data.begin(), data.end(), 0x49);
+    out.write(data.data(), data.size());
+    require(out.good(), "write borrowed heap fixture");
+  }
+  auto file = std::make_shared<h3::os::MappedFile>(path);
+  std::weak_ptr<h3::os::MappedFile> lifetime = file;
+  auto* first = heap.alloc_unmapped(chunk, 256, file);
+  (void)heap.alloc_unmapped(chunk);
+  std::fill_n(heap.host_mut_at(offset + chunk), chunk, std::byte{0x63});
+  (void)heap.alloc_unmapped(chunk, 256, file, chunk);
+  file.reset();
+
+  heap.pin_host_tail(offset);
+  require(heap.host_pinned_bytes() == 0 && heap.borrowed_bytes() == 2 * chunk, "borrowed holes must stay unpinned");
+  h3::Pieces pieces;
+  pieces.slot_bytes = 3 * chunk;
+  const auto copies = heap.host_copies(offset, pieces.slot_bytes);
+  require(copies.size() == 3 && copies[0].file && !copies[1].file && copies[2].file,
+          "mixed tail must keep both borrowed spans and its owned middle");
+  pieces.copies.assign(3, copies);
+  h3::Arena slot;
+  slot.resize(pieces.slot_bytes);
+  std::vector<std::byte> got(pieces.slot_bytes);
+  require(check::error_of([&] { h3::Ring ring(pieces, 1, static_cast<std::byte*>(slot.at(0)), stream); })
+              .find("file-backed copy needs an uploader") != std::string::npos, "file-backed copies need staged reads");
+  auto verify = [&] {
+    for (const auto& copy : copies)
+      require(std::memcmp(got.data() + copy.offset, copy.host, copy.bytes) == 0, "mixed tail bytes differ");
+  };
+  EnvGuard pin_limit("H3_HOST_PIN_LIMIT_MB");
+  const auto pins_before = h3::Pinned::total_pinned_bytes();
+  h3::os::set_env("H3_HOST_PIN_LIMIT_MB", "256");
+  auto replay = [&](int count) {
+    h3::Ring ring(pieces, 1, static_cast<std::byte*>(slot.at(0)), stream, heap.stream_uploader());
+    for (int piece = 0; piece < count; ++piece) {
+      auto guard = ring.lease(piece);
+      CUDA_CHECK(cudaMemcpyAsync(got.data(), guard.ptr, got.size(), cudaMemcpyDeviceToHost, stream));
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      verify();
+    }
+  };
+
+  replay(1);
+  const auto slot_pins = heap.stream_uploader()->ready()
+                             ? 2 * (h3::PinnedUploader::k_default_slot_bytes + 2 * h3::PinnedUploader::k_direct_align_bytes)
+                             : 0;
+  require(h3::Pinned::total_pinned_bytes() == pins_before + slot_pins, "ring slot pin count");
+  if (slot_pins == 0) std::fputs("pinned replay unavailable; checking pageable replay and release\n", stderr);
+  heap.park(stream, h3::HostPin::unpinned);
+  require(h3::Pinned::total_pinned_bytes() == pins_before, "unmapped uploader pins survived park");
+  heap.set_resident(offset, stream, h3::HostPin::unpinned);
+  require(h3::Pinned::total_pinned_bytes() == pins_before, "partial restore retained staging under unpinned policy");
+  h3::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
+  replay(3);
+  require(h3::Pinned::total_pinned_bytes() == pins_before, "pageable replay unexpectedly pinned pages");
+  heap.unpin_host();
+  h3::os::set_env("H3_HOST_PIN_LIMIT_MB", "256");
+  replay(3);
+  require(h3::Pinned::total_pinned_bytes() == pins_before + slot_pins,
+          "released uploader did not restore its previous pin count");
+  heap.unpin_host();
+  require(h3::Pinned::total_pinned_bytes() == pins_before, "explicit host unpin retained staging");
+  heap.park(stream);
+  heap.restore(stream);
+  CUDA_CHECK(cudaMemcpy(got.data(), first, got.size(), cudaMemcpyDeviceToHost));
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    constexpr std::byte expected[] = {std::byte{0x21}, std::byte{0x63}, std::byte{0x49}};
+    require(got[i] == expected[i / chunk], "restore changed a borrowed or owned span");
+  }
+  heap.set_resident(offset, stream);
+  heap.park(stream);
+  heap.restore(stream);
+  CUDA_CHECK(cudaMemcpy(got.data(), prefix, chunk, cudaMemcpyDeviceToHost));
+  require(std::all_of(got.begin(), got.begin() + chunk, [](std::byte b) { return b == std::byte{0x37}; }),
+          "mixed backing corrupted the resident prefix");
+  heap.reset();
+  require(lifetime.expired(), "reset must release the source mapping");
+  require(h3::Pinned::total_pinned_bytes() == pins_before, "reset retained staging");
+  std::filesystem::remove(path);
+}
+
 }
 
 int main() {
@@ -551,6 +651,7 @@ int main() {
     test_partial_residency(random);
     test_tail_pinning_pr25(random);
     test_host_pin_budgets();
+    test_borrowed_tail();
     test_pageable_host_fallback(random);
     test_tail_pin_idempotency_granularity(random);
     test_failed_pin_retry_latch();

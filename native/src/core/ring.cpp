@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "core/pinned_uploader.h"
 
 #include <algorithm>
 #include <atomic>
@@ -153,14 +154,16 @@ Pinned::~Pinned() noexcept {
   }
 }
 
-Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute)
-    : pieces_(pieces), slots_(slots), device_(device), compute_(compute), copy_(nullptr) {
+Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader)
+    : pieces_(pieces), uploader_(uploader), slots_(slots), device_(device), compute_(compute), copy_(nullptr) {
   if (slots < 1 || pieces.copies.empty() || pieces.slot_bytes == 0)
     throw std::invalid_argument("Ring: needs slots, pieces and a slot size");
   for (const auto& copies : pieces.copies)
-    for (const Copy& copy : copies)
+    for (const Copy& copy : copies) {
+      if (copy.file && !uploader_) throw std::invalid_argument("Ring: file-backed copy needs an uploader");
       if (copy.offset > pieces.slot_bytes || copy.bytes > pieces.slot_bytes - copy.offset)
         throw std::invalid_argument("Ring: a copy does not fit its slot");
+    }
   cudaEvent_t start = nullptr;
   try {
     CUDA_CHECK(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking));
@@ -193,28 +196,17 @@ Ring::~Ring() noexcept {
 }
 
 void Ring::issue() {
+  if (issue_error_) std::rethrow_exception(issue_error_);
   const int count = static_cast<int>(pieces_.copies.size());
   for (; issued_ < count && issued_ < released_ + slots_; ++issued_) {
     const int piece = issued_;
     if (piece >= slots_) CUDA_CHECK(cudaStreamWaitEvent(copy_, freed_[static_cast<std::size_t>(piece - slots_)]));
     std::byte* dst = device_ + static_cast<std::size_t>(piece % slots_) * pieces_.slot_bytes;
-    for (const Copy& copy : pieces_.copies[static_cast<std::size_t>(piece)])
-      CUDA_CHECK(cudaMemcpyAsync(dst + copy.offset, copy.host, copy.bytes, cudaMemcpyHostToDevice, copy_));
+    for (const Copy& copy : pieces_.copies[static_cast<std::size_t>(piece)]) {
+      if (copy.file) uploader_->upload_streamed(dst + copy.offset, copy, copy_);
+      else CUDA_CHECK(cudaMemcpyAsync(dst + copy.offset, copy.host, copy.bytes, cudaMemcpyHostToDevice, copy_));
+    }
     CUDA_CHECK(cudaEventRecord(copied_[static_cast<std::size_t>(piece)], copy_));
-  }
-}
-
-void Ring::issue_nothrow() noexcept {
-  const int count = static_cast<int>(pieces_.copies.size());
-  for (; issued_ < count && issued_ < released_ + slots_; ++issued_) {
-    const int piece = issued_;
-    if (piece >= slots_ && cudaStreamWaitEvent(copy_, freed_[static_cast<std::size_t>(piece - slots_)]) != cudaSuccess)
-      return;
-    std::byte* dst = device_ + static_cast<std::size_t>(piece % slots_) * pieces_.slot_bytes;
-    for (const Copy& copy : pieces_.copies[static_cast<std::size_t>(piece)])
-      if (cudaMemcpyAsync(dst + copy.offset, copy.host, copy.bytes, cudaMemcpyHostToDevice, copy_) != cudaSuccess)
-        return;
-    if (cudaEventRecord(copied_[static_cast<std::size_t>(piece)], copy_) != cudaSuccess) return;
   }
 }
 
@@ -241,7 +233,7 @@ void Ring::release_nothrow(int piece) noexcept {
   if (piece != released_) return;
   if (cudaEventRecord(freed_[static_cast<std::size_t>(piece)], compute_) != cudaSuccess) return;
   ++released_;
-  issue_nothrow();
+  try { issue(); } catch (...) { issue_error_ = std::current_exception(); }
 }
 
 }

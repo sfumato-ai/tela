@@ -637,7 +637,7 @@ void allocate_dit_heap(Model& model, const Request& request, const plan::Setting
     model.stream_pieces.copies.clear();
     model.stream_pieces.copies.reserve(block_count - resident);
     for (int blk = resident; blk < block_count; ++blk)
-      model.stream_pieces.copies.push_back({Copy{.host = model.heap.host_at(w.block_offset[blk]), .offset = 0, .bytes = w.block_bytes[blk]}});
+      model.stream_pieces.copies.push_back(model.heap.host_copies(w.block_offset[blk], w.block_bytes[blk]));
     log("dit_stream",
         std::format("resident={}/{} streamed={} ring_mib={:.1f} arena_mib={:.1f} heap_mib={:.1f}",
                     resident, block_count, block_count - resident, double(ring_bytes) / (1024.0 * 1024.0),

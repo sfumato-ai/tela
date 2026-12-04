@@ -62,11 +62,13 @@ class PinnedUploader {
   void upload(void* dst_dev, const void* src_host, std::size_t bytes, cudaStream_t stream) {
     upload(dst_dev, ByteSource{static_cast<const std::byte*>(src_host), bytes, nullptr, 0}, stream);
   }
+  void upload_streamed(void* dst_dev, const Copy& copy, cudaStream_t stream);
   void upload_batch(std::span<const DevCopy> copies, cudaStream_t stream);
   void read_host(void* dst_host, const ByteSource& src);
   void read_host_batch(std::span<const HostCopy> copies);
   void drain() noexcept;
   void release_gpu() noexcept;
+  void release_staging() noexcept;
   bool ready() const noexcept { return ready_; }
 
  private:
@@ -90,6 +92,7 @@ class PinnedUploader {
                              std::size_t span_bytes, std::size_t align);
   void read_host_chunk(std::byte* dst, const os::MappedFile* file, std::size_t file_off, std::size_t bytes,
                        std::size_t align);
+  void upload_staged(void* dst_dev, const ByteSource& src, cudaStream_t stream);
   void run_copy(std::byte* dst, const std::byte* src, std::size_t bytes);
   void run_direct(std::byte* dst, const os::MappedFile* file, std::size_t file_off, std::size_t bytes,
                   std::size_t align);
