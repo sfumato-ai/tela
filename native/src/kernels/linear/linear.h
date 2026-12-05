@@ -198,7 +198,8 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
                     Path path = Path::base);
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, Path path = Path::base);
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream, Path path = Path::base);
-void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, Path path = Path::base);
+void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, Path path = Path::base,
+                     const SwiGLUBranch* branches = nullptr, int branch_count = 0);
 void quantize_weight(const float* w, const Weight& out, cudaStream_t stream, bool search_4over6 = true);
 void calibrate_weight(const float* w, const __nv_bfloat16* x_rms, const Weight& out, cudaStream_t stream);
 void dequantize_weight(const Weight& w, float* out, cudaStream_t stream);

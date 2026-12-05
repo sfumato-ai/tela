@@ -86,13 +86,51 @@ __device__ __forceinline__ void pack_block16_e2m1(const float (&v)[16], std::uin
   *reinterpret_cast<uint2*>(codes_dst) = make_uint2(w0, w1);
 }
 
+__device__ __forceinline__ uint2 encode_block16_e2m1_mse(const float (&v)[16], std::uint8_t sf_code, float s2,
+                                                         float& mse_out) {
+  const float eff = decode_ue4m3(sf_code) * s2;
+  const float inv = eff > 0.0f ? (1.0f / eff) : 0.0f;
+  std::uint32_t w0 = 0, w1 = 0;
+  float mse = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const std::uint8_t c0 = encode_e2m1(v[2 * j] * inv);
+    const std::uint8_t c1 = encode_e2m1(v[2 * j + 1] * inv);
+    const std::uint8_t c2 = encode_e2m1(v[8 + 2 * j] * inv);
+    const std::uint8_t c3 = encode_e2m1(v[8 + 2 * j + 1] * inv);
+    w0 |= std::uint32_t(pack_e2m1_pair(c0, c1)) << (8 * j);
+    w1 |= std::uint32_t(pack_e2m1_pair(c2, c3)) << (8 * j);
+    const float d0 = decode_e2m1(c0) * eff - v[2 * j];
+    const float d1 = decode_e2m1(c1) * eff - v[2 * j + 1];
+    const float d2 = decode_e2m1(c2) * eff - v[8 + 2 * j];
+    const float d3 = decode_e2m1(c3) * eff - v[8 + 2 * j + 1];
+    mse += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+  }
+  mse_out = mse;
+  return make_uint2(w0, w1);
+}
+
 template <bool kSearch4Over6>
 __device__ __forceinline__ std::uint8_t quantize_block16(const float (&v)[16], float s2, std::uint8_t* codes_dst) {
   const float blk_max = block16_amax(v);
-  const std::uint8_t sf_code =
-      kSearch4Over6 ? choose_sf_4over6(v, blk_max, s2) : encode_ue4m3(blk_max / (k_e2m1_max * s2));
-  pack_block16_e2m1(v, sf_code, s2, codes_dst);
-  return sf_code;
+  if constexpr (kSearch4Over6) {
+    const std::uint8_t sf6 = encode_ue4m3(blk_max / (k_e2m1_max * s2));
+    const std::uint8_t sf4 = encode_ue4m3(blk_max / (4.0f * s2));
+    if (sf4 == sf6) {
+      pack_block16_e2m1(v, sf6, s2, codes_dst);
+      return sf6;
+    }
+    float mse6 = 0.0f, mse4 = 0.0f;
+    const uint2 pk6 = encode_block16_e2m1_mse(v, sf6, s2, mse6);
+    const uint2 pk4 = encode_block16_e2m1_mse(v, sf4, s2, mse4);
+    const bool use4 = mse4 < mse6;
+    *reinterpret_cast<uint2*>(codes_dst) = use4 ? pk4 : pk6;
+    return use4 ? sf4 : sf6;
+  } else {
+    const std::uint8_t sf_code = encode_ue4m3(blk_max / (k_e2m1_max * s2));
+    pack_block16_e2m1(v, sf_code, s2, codes_dst);
+    return sf_code;
+  }
 }
 
 __device__ __forceinline__ std::uint16_t pack_e4m3_pair(float a, float b) {
@@ -197,14 +235,74 @@ __global__ void __launch_bounds__(k_fast_threads, kBlocksPerThread == 1 ? 2 : 1)
   const int b_loop = (k64_blocks + 31) & ~31;
   std::uint8_t* row_codes = codes + std::size_t(row) * (cols >> 1);
 
-  float v[kBlocksPerThread][16];
+  if constexpr (kBlocksPerThread == 1) {
+    float v[16];
+    float row_max = 0.0f;
+    if (tid < blocks_per_row) {
+      load_block16<kHadamard16, kWriteSwiglu>(input, x, smooth_scale, swiglu_out, row, tid * 16, cols, v);
+      row_max = block16_amax(v, row_max);
+    }
+    const float s2 = global_scale_from_amax(block_reduce<k_fast_threads>(row_max, smem, MaxOp{}));
+    if (tid == 0) row_scale_2[row] = s2;
+    if (tid < b_loop) {
+      const std::uint8_t sf =
+          (tid < blocks_per_row) ? quantize_block16<true>(v, s2, row_codes + tid * 8) : std::uint8_t(0u);
+      store_packed_sf4(sf, tid, k64_blocks, row, rows, s_stride, packed_sfs);
+    }
+    return;
+  }
+
+  // Pack cached BF16 pairs in uint4 (16 regs vs 32 f32 regs) to keep 2 CTAs/SM and 0 spills for K<=16384.
+  uint4 cached[kBlocksPerThread][2];
   float row_max = 0.0f;
 #pragma unroll
   for (int p = 0; p < kBlocksPerThread; ++p) {
     const int b = p * k_fast_threads + tid;
     if (b < blocks_per_row) {
-      load_block16<kHadamard16, kWriteSwiglu>(input, x, smooth_scale, swiglu_out, row, b * 16, cols, v[p]);
-      row_max = block16_amax(v[p], row_max);
+      const int col = b * 16;
+      float v[16];
+      if (input == Input::plain) {
+        const uint4 r0 = *reinterpret_cast<const uint4*>(x + std::size_t(row) * cols + col);
+        const uint4 r1 = *reinterpret_cast<const uint4*>(x + std::size_t(row) * cols + col + 8);
+        cached[p][0] = r0;
+        cached[p][1] = r1;
+        float a[8], c[8];
+        unpack_bf16(r0, a);
+        unpack_bf16(r1, c);
+        if (smooth_scale) {
+          float s0[8], s1[8];
+          unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col)), s0);
+          unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col + 8)), s1);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) { a[j] /= s0[j]; c[j] /= s1[j]; }
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { v[j] = a[j]; v[j + 8] = c[j]; }
+      } else {
+        float a[8], c[8];
+        read_input8(input, x, row, col, cols, a);
+        read_input8(input, x, row, col + 8, cols, c);
+        uint4 r0, r1;
+        pack_bf16_8(a, r0);
+        pack_bf16_8(c, r1);
+        cached[p][0] = r0;
+        cached[p][1] = r1;
+        if constexpr (kWriteSwiglu) {
+          *reinterpret_cast<uint4*>(swiglu_out + std::size_t(row) * cols + col) = r0;
+          *reinterpret_cast<uint4*>(swiglu_out + std::size_t(row) * cols + col + 8) = r1;
+        }
+        if (smooth_scale) {
+          float s0[8], s1[8];
+          unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col)), s0);
+          unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col + 8)), s1);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) { a[j] /= s0[j]; c[j] /= s1[j]; }
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { v[j] = a[j]; v[j + 8] = c[j]; }
+      }
+      if constexpr (kHadamard16) hadamard16(v);
+      row_max = block16_amax(v, row_max);
     }
   }
   const float s2 = global_scale_from_amax(block_reduce<k_fast_threads>(row_max, smem, MaxOp{}));
@@ -214,8 +312,24 @@ __global__ void __launch_bounds__(k_fast_threads, kBlocksPerThread == 1 ? 2 : 1)
   for (int p = 0; p < kBlocksPerThread; ++p) {
     const int b = p * k_fast_threads + tid;
     if (b < b_loop) {
-      const std::uint8_t sf =
-          (b < blocks_per_row) ? quantize_block16<true>(v[p], s2, row_codes + b * 8) : std::uint8_t(0u);
+      std::uint8_t sf = 0u;
+      if (b < blocks_per_row) {
+        const int col = b * 16;
+        float v[16], a[8], c[8];
+        unpack_bf16(cached[p][0], a);
+        unpack_bf16(cached[p][1], c);
+        if (smooth_scale) {
+          float s0[8], s1[8];
+          unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col)), s0);
+          unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col + 8)), s1);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) { a[j] /= s0[j]; c[j] /= s1[j]; }
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { v[j] = a[j]; v[j + 8] = c[j]; }
+        if constexpr (kHadamard16) hadamard16(v);
+        sf = quantize_block16<true>(v, s2, row_codes + b * 8);
+      }
       store_packed_sf4(sf, b, k64_blocks, row, rows, s_stride, packed_sfs);
     }
   }
@@ -1266,6 +1380,9 @@ void launch_quantize_activations_nvfp4(Input input, const __nv_bfloat16* x, cons
     if (blocks_per_row <= k_fast_threads) {
       quantize_activations_fast_kernel<H16, 1, WS><<<rows, k_fast_threads, 0, stream>>>(
           input, x, smooth_scale, swiglu_out, codes, packed_sfs, row_s2, rows, cols, s_stride);
+    } else if (blocks_per_row <= 2 * k_fast_threads) {
+      quantize_activations_fast_kernel<H16, 2, WS><<<rows, k_fast_threads, 0, stream>>>(
+          input, x, smooth_scale, swiglu_out, codes, packed_sfs, row_s2, rows, cols, s_stride);
     } else {
       dispatch_bool(input == Input::swiglu, [&]<bool Swiglu>() {
         quantize_activations_slow_kernel<H16, Swiglu, WS><<<rows, k_quant_threads, 0, stream>>>(
@@ -1295,12 +1412,13 @@ void launch_quantize_norm_nvfp4(const NormArgs& args, __nv_bfloat16* x, const __
 }
 
 void dispatch_gemm(detail::EpilogueKind epilogue, const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate,
-                   cudaStream_t stream, Path path) {
+                   cudaStream_t stream, Path path, const SwiGLUBranch* branches = nullptr, int branch_count = 0) {
   check_sm120_device();
 #if defined(H3_HAVE_SM120_ARCH)
-  detail::launch_gemm_120a(epilogue, x, w, y, gate, stream, path);
+  detail::launch_gemm_120a(epilogue, x, w, y, gate, stream, path, branches, branch_count);
 #else
   (void)epilogue; (void)x; (void)w; (void)y; (void)gate; (void)stream; (void)path;
+  (void)branches; (void)branch_count;
   throw std::runtime_error("nvfp4 GEMM was built without sm_120/sm_121 CUDA architecture support");
 #endif
 }
@@ -1768,8 +1886,9 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
   dispatch_gemm(detail::EpilogueKind::gate, x, w, nullptr, gate, stream, path);
 }
 
-void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, Path path) {
-  dispatch_gemm(detail::EpilogueKind::dual_swiglu, x, w, y, {}, stream, path);
+void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, Path path,
+                     const SwiGLUBranch* branches, int branch_count) {
+  dispatch_gemm(detail::EpilogueKind::dual_swiglu, x, w, y, {}, stream, path, branches, branch_count);
 }
 
 }
