@@ -621,7 +621,14 @@ void test_borrowed_tail() {
   heap.unpin_host();
   require(h3::Pinned::total_pinned_bytes() == pins_before, "explicit host unpin retained staging");
   heap.park(stream);
+  replay(1);
+  const auto pins_streaming = h3::Pinned::total_pinned_bytes();
+  require(pins_streaming == pins_before + slot_pins, "unexpected staging before full restore");
   heap.restore(stream);
+  const auto pins_restored = h3::Pinned::total_pinned_bytes();
+  std::fprintf(stderr, "full restore pinned bytes: before=%zu streaming=%zu restored=%zu\n",
+               pins_before, pins_streaming, pins_restored);
+  require(pins_restored == pins_before, "full restore retained uploader staging");
   CUDA_CHECK(cudaMemcpy(got.data(), first, got.size(), cudaMemcpyDeviceToHost));
   for (std::size_t i = 0; i < got.size(); ++i) {
     constexpr std::byte expected[] = {std::byte{0x21}, std::byte{0x63}, std::byte{0x49}};

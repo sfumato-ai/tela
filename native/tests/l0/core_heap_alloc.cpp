@@ -7,8 +7,6 @@
 #include <memory>
 #include <new>
 
-// Only this small test executable replaces new. Inject on the caller thread,
-// leaving CUDA and uploader workers alone and never consuming system memory.
 namespace {
 thread_local int fail_after = -1;
 }
@@ -49,13 +47,10 @@ int main() {
       const auto owned = heap.host_mut_at(start + 256);
       const auto refs = file.use_count();
       void* result = nullptr;
-      // The next byte grows both the sparse shadow and its metadata. Exercise
-      // every throwing allocation in sequence; retry each failure on the same heap.
       fail_after = failures;
       try {
         result = heap.alloc_unmapped(1, 256, file, 1);
       } catch (const std::bad_alloc&) {
-        // Disarm before assertions allocate their own strings.
       }
       fail_after = -1;
       if (result) break;

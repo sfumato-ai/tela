@@ -139,7 +139,6 @@ void run_parity_case(const fs::path& path, const std::vector<std::uint8_t>& ref,
     dev_batch.push_back({dev_buf.at(dst_off), {mf.data() + s.off, s.len, &mf, s.off}});
     dst_off += s.len;
   }
-  // An unaligned checkpoint span crosses the uploader slot boundary.
   const auto span = specs[2];
   dev_loader.upload_streamed(dev_buf.at(0), {mf.data() + span.off, 0, span.len, &mf}, stream.get());
   std::vector<std::byte> streamed(span.len);
@@ -268,7 +267,6 @@ void run_partial_upload_retry(const fs::path& path, const std::vector<std::uint8
 }
 
 void run_cached_retry(const fs::path& path, const std::vector<std::uint8_t>& ref) {
-  // Replace the pathname before the first cached read. Reads must still use the original file object.
   os::MappedFile file(path);
   const fs::path moved = path.wstring() + L".moved";
   fs::rename(path, moved);
@@ -294,7 +292,6 @@ void run_cached_retry(const fs::path& path, const std::vector<std::uint8_t>& ref
   auto upload = [&](std::size_t n) {
     up.upload_streamed(dev.at(0), {file.data() + off, 0, n, &file}, stream.get());
   };
-  // An exclusive byte lock rejects ReadFile from another handle. A mapped memcpy would succeed.
   {
     HANDLE raw = CreateFileW(moved.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);

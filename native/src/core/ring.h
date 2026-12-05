@@ -16,7 +16,7 @@ class PinnedUploader;
 struct Copy {
   const std::byte* host = nullptr;
   std::size_t offset = 0, bytes = 0;
-  const os::MappedFile* file = nullptr;  // Kept alive by the borrowed source owner.
+  const os::MappedFile* file = nullptr;
 };
 
 class Pinned {

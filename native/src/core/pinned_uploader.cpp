@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <stdexcept>
 #include <utility>
 
 namespace h3 {
@@ -125,7 +126,7 @@ void PinnedUploader::record_or_sync_slot(cudaStream_t stream) noexcept {
     in_flight_[slot_] = true;
     slot_ ^= 1;
   } catch (...) {
-    (void)cudaStreamSynchronize(stream);  // perf-lint-ok: failed event record must drain even the default stream
+    gpu::drain_stream(stream);
     in_flight_[slot_] = false;
   }
 }
@@ -134,7 +135,7 @@ void PinnedUploader::submit_slot(cudaStream_t stream) {
   try {
     done_[slot_].record(stream);
   } catch (...) {
-    (void)cudaStreamSynchronize(stream);  // perf-lint-ok: failed event record must drain even the default stream
+    gpu::drain_stream(stream);
     in_flight_[slot_] = false;
     throw;
   }
@@ -210,7 +211,7 @@ void PinnedUploader::upload_streamed(void* dst_dev, const Copy& copy, cudaStream
     const auto chunk = std::min(k_host_bounce_bytes, copy.bytes - off);
     run_cached(bounce, copy.file, *offset + off, chunk);
     CUDA_CHECK(cudaMemcpyAsync(dst + off, bounce, chunk, cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: finish before reusing the single pageable buffer
+    gpu::sync_setup(stream);
     off += chunk;
   }
 }

@@ -258,7 +258,7 @@ void* Heap::alloc_unmapped(std::size_t bytes, std::size_t align, std::shared_ptr
   if (starting_tail && handles_.size() < sizes_.size())
     throw std::logic_error("Heap: alloc_unmapped on partially unmapped heap");
   const std::size_t cur_used = starting_tail ? mapped_ : used_;
-  const std::size_t pad = (-(base_ + cur_used)) & (align - 1);
+  const std::size_t pad = (align - ((base_ + cur_used) & (align - 1))) & (align - 1);
   if (pad > reserved_ - cur_used || bytes > reserved_ - cur_used - pad) throw std::bad_alloc();
   const std::size_t offset = cur_used + pad, end = offset + bytes;
 
@@ -445,7 +445,7 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
       }
       if (need_unpin || copy_bytes > 0) gpu::sync_setup(stream);
     } catch (...) {
-      (void)cudaStreamSynchronize(stream);  // perf-lint-ok: drain even the default stream before VMM rollback
+      gpu::drain_stream(stream);
       std::size_t undo = old_mapped;
       for (std::size_t i = cur; i < handles_.size(); ++i) {
         cu.mem_unmap(CUdeviceptr(base_ + undo), sizes_[i]);
@@ -470,7 +470,7 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
     }
   }
   is_parked_ = (mapped_ == 0 && used_ > 0);
-  if (uploader_ && (is_parked_ || pin == HostPin::unpinned)) uploader_->release_staging();
+  if (uploader_ && (is_parked_ || mapped_ >= used_ || pin == HostPin::unpinned)) uploader_->release_staging();
 }
 
 void Heap::park(cudaStream_t stream, HostPin pin) { set_resident(0, stream, pin); }

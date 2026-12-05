@@ -62,14 +62,14 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
   if (dst.scale) upload_raw(dst.scale, res.file->at(res.name + "_scale"));
 }
 
-}  // namespace
+}
 
 linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format target) {
   const Format stored = check_linear(l, linear);
   const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, linear.key) > 0;
   const bool is_copy = !is_patched && stored == target;
   if (l.block_host_direct && is_copy && target == Format::bf16 && l.checkpoint_owner &&
-      l.checkpoint_owner->mapped().prefers_cached_read()) {
+      os::MappedFile::prefers_file_backed_tail()) {
     const ResolvedTensor res = resolve_tensor(l, strip_diffusion_prefix(linear.key) + ".weight", false);
     const TensorView& codes = res.file->at(res.name);
     if (res.file == l.checkpoint_owner.get() && !res.swap_row_halves && codes.dtype == Dtype::bf16) {
@@ -802,6 +802,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
       detail::make_load(checkpoint, file, stack, model.heap, stream, w4a4.adapter_overlay, overlay_owner, &uploader);
   if (model.graph_cache) model.graph_cache->clear();
   l.checkpoint_owner = std::move(owner);
+  model.stream_pieces = {};
   model.heap.reset();
   model.refiner_pinned.reset();
   model.vram_budget = w4a4.vram_budget;

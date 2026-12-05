@@ -38,7 +38,6 @@ void check_weights(const std::filesystem::path& base, const Safetensors* overlay
   model::detail::Load load{.path = base, .file = *owner, .stack = stack, .heap = heap, .stream = nullptr,
                            .checkpoint_owner = owner, .root = "", .overlay_path = overlay ? &overlay->path() : nullptr,
                            .overlay = overlay};
-  // The production block begins with private headers. Folded blocks use device staging.
   const std::size_t factors = lora::factor_bytes(stack, lora::Apply::fold, lin.key);
   if (!stack.files.empty()) check::require(factors > 0, "fold fixture must bind to the tested linear");
   load.block_host_direct = factors == 0;
@@ -66,7 +65,21 @@ void check_weights(const std::filesystem::path& base, const Safetensors* overlay
     check::require(result[i] == (i < elements / 2 ? first_half : second_half), "wrong BF16 output bytes");
 }
 
-}  // namespace
+void check_failed_reload(const std::filesystem::path& checkpoint) {
+  model::Model model;
+  auto file = std::make_shared<os::MappedFile>(checkpoint);
+  std::weak_ptr<os::MappedFile> owner = file;
+  model.heap.alloc_unmapped(1, 256, std::move(file));
+  model.stream_pieces.slot_bytes = 1;
+  model.stream_pieces.copies.push_back(model.heap.host_copies(0, 1));
+  const auto error = check::error_of([&] { model::load(model, checkpoint, {}, nullptr, {}); });
+  check::require(error.find("blocks.0.attn.qkv_proj.weight") != std::string::npos, error);
+  check::require(owner.expired() && model.heap.used() == 0, "reload must have reset the old heap");
+  check::require(model.stream_pieces.copies.empty() && model.stream_pieces.slot_bytes == 0,
+                 "failed reload retained old file-backed pieces");
+}
+
+}
 
 int main() {
   return check::run("model_weight_backing", [] {
@@ -77,9 +90,9 @@ int main() {
     const auto lora_path = check::scratch("backing_fold.safetensors");
     std::vector<std::uint16_t> data(elements, 0x3f80);  // BF16 1
     write_safetensors(base, Tensors{{key, view(data, Dtype::bf16, side, side)}});
+    check_failed_reload(base);
     check_weights(base, nullptr, {}, true, 0x3f80, 0x3f80);
 
-    // A Diffusers overlay uses the opposite gate/up row order.
     std::fill_n(data.begin(), elements / 2, 0x4000);  // BF16 2
     write_safetensors(alt, Tensors{{"transformer_blocks.0.ff.net.0.proj.weight", view(data, Dtype::bf16, side, side)}});
     {
@@ -87,7 +100,6 @@ int main() {
       check_weights(base, &overlay, {}, false, 0x3f80, 0x4000);
     }
 
-    // rank 8, A and B both 1: the folded matrix is exactly 1 + 8.
     const std::vector<std::uint16_t> ab(rank * side, 0x3f80);
     write_safetensors(lora_path, Tensors{{"blocks.0.mlp.fc1.lora_A.weight", view(ab, Dtype::bf16, rank, side)},
                                         {"blocks.0.mlp.fc1.lora_B.weight", view(ab, Dtype::bf16, side, rank)}});

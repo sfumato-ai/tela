@@ -685,6 +685,14 @@ void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst
 #endif
 }
 
+bool MappedFile::prefers_file_backed_tail() noexcept {
+#ifdef _WIN32
+  return true;
+#else
+  return false;
+#endif
+}
+
 bool MappedFile::prefers_cached_read() const noexcept {
 #ifdef _WIN32
   return direct_ && size_ > 0 && !path_.empty();
