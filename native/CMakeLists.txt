@@ -46,7 +46,26 @@ find_package(CUDAToolkit REQUIRED)
 # test runs it without the card), in an object library of its folder's target for that architecture alone.
 set(h3_has_120 -1)
 set(h3_120a_archs)
+# `native`, `all` and `all-major` name sets of architectures that nvcc expands only as it compiles: ask it which Blackwell
+# architecture it builds for, with a sentinel that fails on that one and names it in its diagnostic. A set without one
+# names none.
+set(h3_archs)
 foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+  if(NOT _arch MATCHES "^(native|all|all-major)$")
+    list(APPEND h3_archs ${_arch})
+    continue()
+  endif()
+  foreach(_cc 120 121)
+    try_compile(_compiled SOURCE_FROM_CONTENT sm_${_cc}.cu
+                "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == ${_cc}0\n#error h3: sm_${_cc} is built\n#endif\nint main() { return 0; }\n"
+                LOG_DESCRIPTION "Does ${_arch} build sm_${_cc}?"
+                CMAKE_FLAGS -DCMAKE_CUDA_ARCHITECTURES=${_arch} OUTPUT_VARIABLE _diagnostic)
+    if(_diagnostic MATCHES "h3: sm_${_cc} is built")
+      list(APPEND h3_archs ${_cc})
+    endif()
+  endforeach()
+endforeach()
+foreach(_arch IN LISTS h3_archs)
   if(_arch MATCHES "^(12[01])(a|f)?$")
     set(h3_has_120 1)
     list(APPEND h3_120a_archs ${CMAKE_MATCH_1}a)
@@ -315,7 +334,7 @@ if(H3_TESTS)
     else()
       target_link_libraries(test_${name} PRIVATE h3_gpu)
     endif()
-    target_include_directories(test_${name} PRIVATE tests apps/h3)
+    target_include_directories(test_${name} PRIVATE tests apps/h3 apps/bench)
     target_include_directories(test_${name} SYSTEM PRIVATE third_party)
     add_test(NAME ${name} COMMAND test_${name})
     set_tests_properties(${name} PROPERTIES LABELS ${label} SKIP_RETURN_CODE 77)

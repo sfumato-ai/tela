@@ -2,15 +2,16 @@
 #include "core/check.h"
 #include "gpu/profile.h"
 #include "h3/engine.h"
+#include "samples.h"
 
 #include <nvml.h>
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -38,19 +39,14 @@ void nvml_check(nvmlReturn_t result, const char* expr) {
 }
 #define NVML_CHECK(expr) nvml_check((expr), #expr)
 
-struct Sample {
-  double seconds;
-  unsigned sm_mhz;
-  double watts;
-  unsigned celsius;
-  unsigned used_mib;
-};
+// NVML_ERROR_NOT_SUPPORTED is a counter this device lacks, reported as absent: every other failure still throws.
+bool nvml_supported(const char* expr, nvmlReturn_t result) {
+  if (result == NVML_ERROR_NOT_SUPPORTED) return false;
+  nvml_check(result, expr);
+  return true;
+}
 
-struct Trace {
-  std::vector<Sample> samples;
-  double joules;
-
-};
+using namespace h3::bench;
 
 class Sampler {
  public:
@@ -94,9 +90,10 @@ class Sampler {
     unsigned limit_mw = 0;
     NVML_CHECK(nvmlDeviceGetName(device_, name, sizeof name));
     NVML_CHECK(nvmlSystemGetDriverVersion(driver, sizeof driver));
-    NVML_CHECK(nvmlDeviceGetEnforcedPowerLimit(device_, &limit_mw));
+    const bool has_limit = nvml_supported("nvmlDeviceGetEnforcedPowerLimit", nvmlDeviceGetEnforcedPowerLimit(device_, &limit_mw));
     char out[256];
-    std::snprintf(out, sizeof out, "\"gpu\": \"%s\", \"driver\": \"%s\", \"power_limit_w\": %.0f", name, driver, limit_mw / 1000.0);
+    std::snprintf(out, sizeof out, "\"gpu\": \"%s\", \"driver\": \"%s\", \"power_limit_w\": %s", name, driver,
+                  json_number(has_limit ? std::optional<double>(limit_mw / 1000.0) : std::nullopt).c_str());
     return out;
   }
 
@@ -108,7 +105,7 @@ class Sampler {
   }
 
   Sample read(Clock::time_point at) const {
-    Sample s{std::chrono::duration<double>(at - t0_).count(), 0, 0, 0, 0};
+    Sample s{std::chrono::duration<double>(at - t0_).count(), 0, 0, 0, {}};
 
     nvmlFieldValue_t power{};
     power.fieldId = NVML_FI_DEV_POWER_INSTANT;
@@ -119,10 +116,9 @@ class Sampler {
     nvmlTemperature_t temperature{nvmlTemperature_v1, NVML_TEMPERATURE_GPU, 0};
     NVML_CHECK(nvmlDeviceGetTemperatureV(device_, &temperature));
     nvmlMemory_t memory{};
-    NVML_CHECK(nvmlDeviceGetMemoryInfo(device_, &memory));
+    if (nvml_supported("nvmlDeviceGetMemoryInfo", nvmlDeviceGetMemoryInfo(device_, &memory))) s.used_mib = unsigned(memory.used >> 20);
     s.celsius = temperature.temperature;
     s.watts = power.value.uiVal / 1000.0;
-    s.used_mib = unsigned(memory.used >> 20);
     return s;
   }
 
@@ -140,24 +136,6 @@ double trapezoid(const std::vector<Sample>& samples) {
   for (size_t i = 1; i < samples.size(); ++i)
     sum += 0.5 * (samples[i - 1].watts + samples[i].watts) * (samples[i].seconds - samples[i - 1].seconds);
   return sum;
-}
-
-struct Stats {
-  double max_watts = 0, mean_mhz = 0;
-  unsigned min_mhz = ~0u, max_celsius = 0, peak_mib = 0;
-};
-
-Stats stats_of(const Trace& trace) {
-  Stats stats;
-  for (const Sample& s : trace.samples) {
-    stats.max_watts = std::max(stats.max_watts, s.watts);
-    stats.mean_mhz += s.sm_mhz;
-    stats.min_mhz = std::min(stats.min_mhz, s.sm_mhz);
-    stats.max_celsius = std::max(stats.max_celsius, s.celsius);
-    stats.peak_mib = std::max(stats.peak_mib, s.used_mib);
-  }
-  stats.mean_mhz /= trace.samples.size();
-  return stats;
 }
 
 void run_load(double seconds) {
@@ -217,10 +195,10 @@ void run_renders(const Options& options, Sampler& sampler) {
                   run ? "," : "", seconds, out.sample_ms, out.encode_ms, out.pack_ms, out.decode_ms);
     renders += line;
     std::snprintf(line, sizeof line,
-                  "%s], \"peak_bytes\": %zu, \"peak_mib\": %u, \"joules\": %.1f, \"trapezoid_joules\": %.1f, \"mean_watts\": %.1f,"
+                  "%s], \"peak_bytes\": %zu, \"peak_mib\": %s, \"joules\": %.1f, \"trapezoid_joules\": %.1f, \"mean_watts\": %.1f,"
                   " \"max_watts\": %.1f, \"mean_sm_mhz\": %.0f, \"min_sm_mhz\": %u, \"max_celsius\": %u}",
-                  steps.c_str(), out.peak_bytes, stats.peak_mib, trace.joules, trapezoid(trace.samples), trace.joules / seconds,
-                  stats.max_watts, stats.mean_mhz, stats.min_mhz, stats.max_celsius);
+                  steps.c_str(), out.peak_bytes, json_number(stats.peak_mib).c_str(), trace.joules, trapezoid(trace.samples),
+                  trace.joules / seconds, stats.max_watts, stats.mean_mhz, stats.min_mhz, stats.max_celsius);
     renders += line;
   }
   h3_close(engine);

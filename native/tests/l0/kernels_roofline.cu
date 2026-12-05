@@ -330,7 +330,7 @@ Ceilings measure_ceilings(cudaStream_t stream) {
   c.core_clock_mhz = core_khz / 1000;
   c.mem_clock_mhz = mem_khz / 1000;
   c.bus_bits = bus_bits;
-  c.theoretical_bw_gbps = 2.0 * double(mem_khz) * 1e3 * (double(bus_bits) / 8.0) / 1e9;
+  c.theoretical_bw_gbps = gpu::dram_peak_gbps(mem_khz, bus_bits, prop.integrated != 0);
 
   // STREAM HBM measurements
   const std::size_t read_bytes = 512ull << 20;

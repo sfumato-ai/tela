@@ -59,6 +59,12 @@ Facts read(int device) {
   return facts;
 }
 
+// Discrete GDDR and HBM report half their data rate as the memory clock; the integrated GB10 reports the data rate
+// itself (8533 MHz for LPDDR5X-8533), so doubling it there counts the bus twice.
+double dram_peak_gbps(int mem_clock_khz, int bus_bits, bool is_integrated) noexcept {
+  return (is_integrated ? 1.0 : 2.0) * double(mem_clock_khz) * 1e3 * (double(bus_bits) / 8.0) / 1e9;
+}
+
 attn::Device device(const Facts& facts) { return {.sms = facts.sms, .smem_per_sm = facts.smem_per_sm, .l2 = facts.l2}; }
 
 Profile pick(const Facts& facts, const Overrides& overrides) {

@@ -8,6 +8,7 @@
 // every output locks the build: a change that moves one bit fails until the new hash is written down on purpose.
 #include "check.h"
 #include "core/check.h"
+#include "gpu/profile.h"
 #include "kernels/conv/conv.h"
 
 #include <algorithm>
@@ -261,7 +262,7 @@ void check_speed(const Case& c, Format format, const Device& d, std::size_t prep
   CUDA_CHECK(cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, 0));
   CUDA_CHECK(cudaDeviceGetAttribute(&sm_khz, cudaDevAttrClockRate, 0));
   CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0));
-  const double peak = (integrated ? 1.0 : 2.0) * clock_khz * 1e3 * bus_bits / 8 / 1e9;
+  const double peak = gpu::dram_peak_gbps(clock_khz, bus_bits, integrated != 0);
   const double x_bytes = double(c.values()) * sizeof(__half), passes = format == Format::int8 ? 3 : 2;
   const double gbps = (passes * x_bytes + double(prepared_bytes)) / (median(ms) * 1e-3) / 1e9;
   std::printf("  speed %-10s %s: %.3f ms (min %.3f, max %.3f of %d), %.0f GB/s = %.1f %% of %.0f GB/s DRAM peak (SM clock cap %d MHz)\n", c.name,
