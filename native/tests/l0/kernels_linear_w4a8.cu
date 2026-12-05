@@ -124,6 +124,85 @@ void check_w4a8_vs_w4a4_accuracy_gain(Rng& rng) {
   require(rel8 < rel4 * 0.80, "W4A8 must have dramatically lower error than W4A4 vs FP32 unquantized reference");
 }
 
+
+void check_swiglu_quantize_branch(Rng& rng, int m, int k_fc1, int n_half, int n_fc2, int r_fc1,
+                                  const std::vector<int>& branch_ranks) {
+  const Int4DeviceWeight d_fc1(test_gpu::make_int4_weight(rng, 2 * n_half, k_fc1, r_fc1, 256));
+  const Int4DeviceWeight d_fc2(test_gpu::make_int4_weight(rng, n_fc2, n_half, 32, 256));
+  const DeviceBuf<__nv_bfloat16> x_dev(test_gpu::rand_bf16_g4(rng, sz(m, k_fc1), 0.4));
+  DeviceBuf<std::uint8_t> c1_mem(test_gpu::int4_coded_bytes(linear::Path::w4a8, m, k_fc1, r_fc1, 256));
+  const linear::Coded c1 = linear::quantize(linear::Format::int4, linear::Path::w4a8, linear::Input::plain, x_dev.ptr,
+                                            m, k_fc1, c1_mem.ptr, 0, &d_fc1.view);
+
+  std::vector<DeviceBuf<__nv_bfloat16>> d_mids, d_ups;
+  std::vector<std::vector<__nv_bfloat16>> h_mids, h_ups;
+  std::vector<linear::SwiGLUBranch> brs;
+  for (int r : branch_ranks) {
+    h_mids.push_back(test_gpu::rand_bf16_g4(rng, sz(m, r), 0.3));
+    h_ups.push_back(test_gpu::rand_bf16_g4(rng, sz(2 * n_half, r), 0.2));
+    d_mids.emplace_back(h_mids.back());
+    d_ups.emplace_back(h_ups.back());
+    brs.push_back({d_mids.back().ptr, d_ups.back().ptr, r});
+  }
+
+  DeviceBuf<__nv_bfloat16> fc1_base(sz(m, 2 * n_half));
+  linear::multiply(linear::Format::int4, linear::Path::w4a8, c1, d_fc1.view, fc1_base.ptr, 0);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const auto h_fc1 = fc1_base.download();
+
+  std::vector<__nv_bfloat16> h_act_ref(sz(m, n_half));
+  for (int row = 0; row < m; ++row) {
+    for (int col = 0; col < n_half; ++col) {
+      float g = __bfloat162float(h_fc1[sz(row, 2 * n_half) + col]);
+      float u = __bfloat162float(h_fc1[sz(row, 2 * n_half) + n_half + col]);
+      for (std::size_t bi = 0; bi < branch_ranks.size(); ++bi) {
+        const int r = branch_ranks[bi];
+        const auto& mid = h_mids[bi];
+        const auto& up = h_ups[bi];
+        float dg = 0.f, du = 0.f;
+        for (int k = 0; k < r; ++k) {
+          const float mv = __bfloat162float(mid[sz(row, r) + k]);
+          dg += mv * __bfloat162float(up[sz(col, r) + k]);
+          du += mv * __bfloat162float(up[sz(n_half + col, r) + k]);
+        }
+        g += dg;
+        u += du;
+      }
+      const float sw = (g / (1.f + std::exp(-g))) * u;
+      h_act_ref[sz(row, n_half) + col] = __float2bfloat16_rn(sw);
+    }
+  }
+
+  const DeviceBuf<__nv_bfloat16> d_act_ref(h_act_ref);
+  DeviceBuf<__nv_bfloat16> d_act_fus(sz(m, n_half)), y_ref(sz(m, n_fc2)), y_fus(sz(m, n_fc2));
+  DeviceBuf<std::uint8_t> c_ref_mem(test_gpu::int4_coded_bytes(linear::Path::w4a8, m, n_half, 32, 256));
+  DeviceBuf<std::uint8_t> c_fus_mem(test_gpu::int4_coded_bytes(linear::Path::w4a8, m, n_half, 32, 256));
+  DeviceBuf<float> scratch_f32(sz(m, n_half / 256) * 32);
+
+  const linear::Coded c_ref = linear::quantize(linear::Format::int4, linear::Path::w4a8, linear::Input::plain,
+                                               d_act_ref.ptr, m, n_half, c_ref_mem.ptr, 0, &d_fc2.view);
+  linear::multiply(linear::Format::int4, linear::Path::w4a8, c_ref, d_fc2.view, y_ref.ptr, 0);
+
+  const linear::Coded c_fus = linear::w4a8::multiply_swiglu_quantize(
+      c1, d_fc1.view, d_fc2.view, c_fus_mem.ptr, scratch_f32.ptr, 0, brs.data(), int(brs.size()), d_act_fus.ptr);
+  linear::multiply(linear::Format::int4, linear::Path::w4a8, c_fus, d_fc2.view, y_fus.ptr, 0);
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  const double act_rel = test_gpu::rel_l2(d_act_fus.download(), h_act_ref);
+  const double y_rel = test_gpu::rel_l2(y_fus.download(), y_ref.download());
+  std::printf("  [PASS] multiply_swiglu_quantize+branch M=%d n_br=%zu r_fc1=%d -> act_rel=%.3e y_rel=%.3e\n", m,
+              branch_ranks.size(), r_fc1, act_rel, y_rel);
+  DeviceBuf<std::uint8_t> c_fus_ref_mem(test_gpu::int4_coded_bytes(linear::Path::w4a8, m, n_half, 32, 256));
+  const linear::Coded c_fus_ref = linear::quantize(linear::Format::int4, linear::Path::w4a8, linear::Input::plain,
+                                                   d_act_fus.ptr, m, n_half, c_fus_ref_mem.ptr, 0, &d_fc2.view);
+  DeviceBuf<__nv_bfloat16> y_fus_ref(sz(m, n_fc2));
+  linear::multiply(linear::Format::int4, linear::Path::w4a8, c_fus_ref, d_fc2.view, y_fus_ref.ptr, 0);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const double quant_rel = test_gpu::rel_l2(y_fus.download(), y_fus_ref.download());
+  std::printf("    (quant_parity_rel=%.3e)\n", quant_rel);
+  require(act_rel < 5e-3 && quant_rel < 1e-3 && y_rel < 1.5e-2, "w4a8 multiply_swiglu_quantize+branch mismatch vs unfused reference");
+}
+
 void run_bench(Rng& rng) {
   struct Shape {
     const char* name;
@@ -187,6 +266,8 @@ int main(int argc, char** argv) {
       require(p.q_diffs == 0 && p.y_rel < 1e-3, "w4a8 multiply_swiglu_quantize mismatch");
     }
 
+    check_swiglu_quantize_branch(rng, 277, 512, 512, 256, 32, {32});
+    check_swiglu_quantize_branch(rng, 277, 512, 512, 256, 0, {16, 48});
     check_w4a8_vs_w4a4_accuracy_gain(rng);
     if (do_bench) run_bench(rng);
     std::printf("ALL kernels_linear_w4a8 CHECKS PASSED\n");
