@@ -81,22 +81,19 @@ __device__ __forceinline__ void load_latent_tok24(const float* __restrict__ z, i
   __syncthreads();
 }
 
-__global__ void build_rope_kernel(int B, int T, int H, int W, float2* __restrict__ rope,
-                                  std::int32_t* __restrict__ segs) {
+__global__ void build_rope_kernel(int T, int H, int W, float2* __restrict__ rope) {
   const int num_patches = T * H * W, rows_per_tile = num_patches + k_dec_suffix_tokens;
   const int row = int(blockIdx.x * blockDim.x + threadIdx.x);
-  if (row <= B) segs[row] = row * rows_per_tile;
-  if (row >= B * rows_per_tile) return;
+  if (row >= rows_per_tile) return;
 
-  const int local_r = row % rows_per_tile;
   float2* out = rope + std::size_t(row) * k_dec_rope_pairs;
-  if (local_r >= num_patches) {
+  if (row >= num_patches) {
     for (int j = 0; j < k_dec_rope_pairs; ++j) out[j] = float2{1.f, 0.f};
     return;
   }
-  const float coords[3] = {2.f * ((float(local_r / (H * W)) + 0.5f) / float(T)) - 1.f,
-                           2.f * ((float((local_r / W) % H) + 0.5f) / float(H)) - 1.f,
-                           2.f * ((float(local_r % W) + 0.5f) / float(W)) - 1.f};
+  const float coords[3] = {2.f * ((float(row / (H * W)) + 0.5f) / float(T)) - 1.f,
+                           2.f * ((float((row / W) % H) + 0.5f) / float(H)) - 1.f,
+                           2.f * ((float(row % W) + 0.5f) / float(W)) - 1.f};
   constexpr float two_pi = 6.2831853071795864769f;
 #pragma unroll
   for (int k = 0; k < 8; ++k) {
@@ -202,7 +199,7 @@ embed_and_norm0_quant_int4_kernel(const float* __restrict__ z, int T, int H, int
 
 __global__ void unpatchify_kept_fp16_kernel(const float* __restrict__ proj, const float* __restrict__ bias,
                                             const int* __restrict__ kept_frames, int kept_count, int n_tiles, int T,
-                                            int H, int W, __half* __restrict__ out, int t_off, int t_cnt) {
+                                            int H, int W, __half* __restrict__ out) {
   const int Hp = H * k_vae_ratio, Wp = W * k_vae_ratio;
   const std::size_t total = std::size_t(n_tiles) * kept_count * k_rgb_channels * Hp * Wp;
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -212,10 +209,7 @@ __global__ void unpatchify_kept_fp16_kernel(const float* __restrict__ proj, cons
   const int y = int(rem % Hp); rem /= Hp;
   const int c = int(rem % k_rgb_channels); rem /= k_rgb_channels;
   const int f = kept_frames[int(rem % kept_count)], b = int(rem / kept_count);
-  const int tf = f / k_vae_ratio_t;
-  if (t_cnt > 0 && (tf < t_off || tf >= t_off + t_cnt)) return;
-  const int local_t = (t_cnt > 0) ? (tf - t_off) : tf;
-  const int tok = (local_t * H + (y / k_vae_ratio)) * W + (x / k_vae_ratio);
+  const int tok = ((f / k_vae_ratio_t) * H + (y / k_vae_ratio)) * W + (x / k_vae_ratio);
   const int col = ((c * k_vae_ratio_t + (f % k_vae_ratio_t)) * k_vae_ratio + (y % k_vae_ratio)) * k_vae_ratio + (x % k_vae_ratio);
   out[idx] = __float2half_rn(proj[(std::size_t(b) * (T * H * W) + tok) * k_dec_proj_out_dim + col] + bias[col]);
 }
@@ -359,121 +353,6 @@ __global__ void denorm_pack_tiles_kernel(const float* __restrict__ latent, const
   dev_z[idx] = fmaf(val, stdv[c], mean[c]);
 }
 
-template <int Vecs>
-__device__ __forceinline__ bool tileshare_blend_row(const TileShareBlend& b, bool is_last, int row_s, int col0,
-                                                    float (&v)[Vecs * 8], float& ss_out) {
-  constexpr int kF4 = Vecs * 2;
-  const int sp_hw = b.h_lat * b.w_lat, n_unique = b.T * sp_hw;
-  const int tg_end = b.tg + b.B;
-
-  auto load_accum = [&] {
-    const float4* acc = reinterpret_cast<const float4*>(b.accum_f32 + std::size_t(row_s) * k_dec_dim + col0);
-#pragma unroll
-    for (int i = 0; i < kF4; ++i) {
-      const float4 a = acc[i];
-      v[4 * i] = a.x, v[4 * i + 1] = a.y, v[4 * i + 2] = a.z, v[4 * i + 3] = a.w;
-    }
-  };
-
-#pragma unroll
-  for (int i = 0; i < Vecs * 8; ++i) v[i] = 0.f;
-
-  if (row_s < n_unique) {
-    const int ft = row_s / sp_hw, yx = row_s - ft * sp_hw;
-    const int beg = b.offsets[yx], end = b.offsets[yx + 1];
-    if (b.tg > 0 && !is_last) {
-      bool has_hit = false;
-      for (int e = beg; e < end; ++e) {
-        const int bt = b.covers[e].tile;
-        if (bt >= b.tg && bt < tg_end) { has_hit = true; break; }
-      }
-      if (!has_hit) return false;
-    }
-    if (b.tg > 0) load_accum();
-    for (int e = beg; e < end; ++e) {
-      const TileCover tc = b.covers[e];
-      if (tc.tile < b.tg || tc.tile >= tg_end) continue;
-      const int tile_row = int(tc.tile - b.tg) * b.rows_per_tile + ft * b.tile_hw + int(tc.local_yx);
-      const uint4* src = reinterpret_cast<const uint4*>(b.x_tile + std::size_t(tile_row) * k_dec_dim + col0);
-      const float wt = tc.weight;
-#pragma unroll
-      for (int p = 0; p < Vecs; ++p) {
-        const uint4 raw = src[p];
-        const auto* h2 = reinterpret_cast<const __half2*>(&raw);
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const float2 f = __half22float2(h2[i]);
-          const int idx = p * 8 + 2 * i;
-          v[idx] = fmaf(wt, f.x, v[idx]);
-          v[idx + 1] = fmaf(wt, f.y, v[idx + 1]);
-        }
-      }
-    }
-  } else {
-    const int idx = row_s - n_unique;
-    const int tile = idx / k_dec_suffix_tokens, s = idx - tile * k_dec_suffix_tokens;
-    if (tile >= b.tg && tile < tg_end) {
-      const int tile_row = (tile - b.tg) * b.rows_per_tile + b.T * b.tile_hw + s;
-      const uint4* src = reinterpret_cast<const uint4*>(b.x_tile + std::size_t(tile_row) * k_dec_dim + col0);
-#pragma unroll
-      for (int p = 0; p < Vecs; ++p) {
-        const uint4 raw = src[p];
-        const auto* h2 = reinterpret_cast<const __half2*>(&raw);
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const float2 f = __half22float2(h2[i]);
-          const int k = p * 8 + 2 * i;
-          v[k] = f.x, v[k + 1] = f.y;
-        }
-      }
-    } else if (is_last) {
-      load_accum();
-    } else {
-      return false;
-    }
-  }
-
-  if (!is_last) {
-    float4* acc = reinterpret_cast<float4*>(b.accum_f32 + std::size_t(row_s) * k_dec_dim + col0);
-#pragma unroll
-    for (int i = 0; i < kF4; ++i) acc[i] = make_float4(v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
-    return false;
-  }
-
-  uint4* x_dst = reinterpret_cast<uint4*>(b.x_shared + std::size_t(row_s) * k_dec_dim + col0);
-  float ss = 0.f;
-#pragma unroll
-  for (int p = 0; p < Vecs; ++p) {
-    uint4 ox;
-    auto* oh = reinterpret_cast<__half2*>(&ox);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const int idx = p * 8 + 2 * i;
-      const __half2 nh2 = __float22half2_rn({v[idx], v[idx + 1]});
-      oh[i] = nh2;
-      const float2 nf = __half22float2(nh2);
-      v[idx] = nf.x, v[idx + 1] = nf.y;
-      ss += nf.x * nf.x + nf.y * nf.y;
-    }
-    x_dst[p] = ox;
-  }
-  ss_out = ss;
-  return true;
-}
-
-template <bool IsInt4>
-__global__ void __launch_bounds__(IsInt4 ? 256 : 128)
-tileshare_blend_norm_quant_kernel(TileShareBlend blend, bool is_last, std::uint8_t* __restrict__ q4,
-                                  __half* __restrict__ s4, int s4_stride, std::int8_t* __restrict__ q8,
-                                  float* __restrict__ s8) {
-  constexpr int kVecs = IsInt4 ? 1 : 2;
-  const int row_s = blockIdx.x, col0 = threadIdx.x * (kVecs * 8);
-  float v[kVecs * 8], ss = 0.f;
-  if (!tileshare_blend_row<kVecs>(blend, is_last, row_s, col0, v, ss)) return;
-  if constexpr (IsInt4) rms_norm_quant_int4_128(v, ss, row_s, blend.norm_w, q4, s4, s4_stride);
-  else rms_norm_convrot_quant_int8(v, ss, row_s, blend.norm_w, q8, s8);
-}
-
 __device__ __forceinline__ __half normalize_fp16(__half x, int c) {
   constexpr float mean[3] = {k_imagenet_mean[0], k_imagenet_mean[1], k_imagenet_mean[2]};
   constexpr float stdv[3] = {k_imagenet_std[0], k_imagenet_std[1], k_imagenet_std[2]};
@@ -509,9 +388,9 @@ __global__ void extract_tiles_kernel(const void* __restrict__ raw_src, int valid
 
 }
 
-void launch_build_rope(int B, int T, int H, int W, float2* rope, std::int32_t* segs, cudaStream_t stream) {
-  const std::size_t total_rows = std::size_t(B) * (T * H * W + k_dec_suffix_tokens);
-  build_rope_kernel<<<blocks_for(total_rows + 1, 256), 256, 0, stream>>>(B, T, H, W, rope, segs);
+void launch_build_rope(int T, int H, int W, float2* rope, cudaStream_t stream) {
+  const std::size_t rows = std::size_t(T) * H * W + k_dec_suffix_tokens;
+  build_rope_kernel<<<blocks_for(rows, 256), 256, 0, stream>>>(T, H, W, rope);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -534,26 +413,10 @@ void launch_embed_norm0_quant_int4(const float* z, int B, int T, int H, int W, b
 }
 
 void launch_unpatchify_kept(const float* proj, const float* bias, const int* kept_frames, int kept_count, int n_tiles,
-                            int T, int H, int W, __half* out, cudaStream_t stream, int t_off, int t_cnt) {
+                            int T, int H, int W, __half* out, cudaStream_t stream) {
   const std::size_t n = std::size_t(n_tiles) * kept_count * k_rgb_channels * (H * k_vae_ratio) * (W * k_vae_ratio);
   unpatchify_kept_fp16_kernel<<<blocks_for(n, 256), 256, 0, stream>>>(
-      proj, bias, kept_frames, kept_count, n_tiles, T, H, W, out, t_off, t_cnt);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void launch_tileshare_blend_norm_quant(const TileShareBlend& b, std::uint8_t* q_codes, __half* q_scale_gn,
-                                       int scale_stride, cudaStream_t stream) {
-  const int n_shared = b.T * b.h_lat * b.w_lat + b.total_tiles * k_dec_suffix_tokens;
-  tileshare_blend_norm_quant_kernel<true><<<n_shared, 256, 0, stream>>>(
-      b, b.tg + b.B >= b.total_tiles, q_codes, q_scale_gn, scale_stride, nullptr, nullptr);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void launch_tileshare_blend_norm_quant(const TileShareBlend& b, std::int8_t* q_codes, float* q_scale,
-                                       cudaStream_t stream) {
-  const int n_shared = b.T * b.h_lat * b.w_lat + b.total_tiles * k_dec_suffix_tokens;
-  tileshare_blend_norm_quant_kernel<false><<<n_shared, 128, 0, stream>>>(
-      b, b.tg + b.B >= b.total_tiles, nullptr, nullptr, 0, q_codes, q_scale);
+      proj, bias, kept_frames, kept_count, n_tiles, T, H, W, out);
   CUDA_CHECK(cudaGetLastError());
 }
 

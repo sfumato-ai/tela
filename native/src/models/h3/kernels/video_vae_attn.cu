@@ -56,7 +56,7 @@ DecAttnBufs carve_dec_attn(void* mem, int B, int S) {
 template <bool IsFp8>
 __global__ void __launch_bounds__(256)
 prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __restrict__ rope, int S,
-                             DecAttnBufs bufs, TileShareGather gather) {
+                             DecAttnBufs bufs) {
   __shared__ __nv_bfloat16 sm_k[64][68];
   __shared__ __nv_bfloat16 sm_v[64][68];
   __shared__ float sm_q[8][65];
@@ -65,15 +65,6 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
   const int b = bh / k_dec_heads, h = bh % k_dec_heads;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int tile_row0 = tile_id * k_attn_tile;
-  const int tile_hw = gather.th_lat * gather.tw_lat;
-  const int tile_patches = gather.T * tile_hw;
-  const int n_unique = gather.T * gather.h_lat * gather.w_lat;
-  const int tile_y0 = gather.tile_yx ? gather.tile_yx[2 * b] : 0;
-  const int tile_x0 = gather.tile_yx ? gather.tile_yx[2 * b + 1] : 0;
-  const bool voronoi_q = (gather.owned_counts != nullptr);
-  const int m_own = voronoi_q ? gather.owned_counts[b] : 0;
-  const int q_patches = gather.T * m_own;
-  const int s_q = voronoi_q ? (q_patches + k_dec_suffix_tokens) : S;
 
   float w_kmax = 0.f;
 #pragma unroll
@@ -82,24 +73,11 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
     const int r_seg = tile_row0 + r_loc;
     std::uint16_t* q_dst = reinterpret_cast<std::uint16_t*>(bufs.q_i8 + (std::size_t(bh) * bufs.s_pad + r_seg) * k_dec_head_dim);
     if (r_seg < S) {
-      int kv_row;
-      if (gather.tile_yx) {
-        if (r_seg < tile_patches) {
-          const int t = r_seg / tile_hw;
-          const int lyx = r_seg - t * tile_hw;
-          const int ly = lyx / gather.tw_lat;
-          const int lx = lyx - ly * gather.tw_lat;
-          kv_row = (t * gather.h_lat + tile_y0 + ly) * gather.w_lat + tile_x0 + lx;
-        } else {
-          kv_row = n_unique + (gather.tile_offset + b) * k_dec_suffix_tokens + (r_seg - tile_patches);
-        }
-      } else {
-        kv_row = b * S + r_seg;
-      }
-      const __nv_bfloat16* kv_base = qkv + std::size_t(kv_row) * k_dec_qkv_dim + std::size_t(h) * (3 * k_dec_head_dim);
-      const float2 kf = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(kv_base + k_dec_head_dim)[lane]);
+      const int row = b * S + r_seg;
+      const __nv_bfloat16* row_base = qkv + std::size_t(row) * k_dec_qkv_dim + std::size_t(h) * (3 * k_dec_head_dim);
+      const float2 kf = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(row_base + k_dec_head_dim)[lane]);
       *reinterpret_cast<__nv_bfloat162*>(&sm_v[r_loc][2 * lane]) =
-          reinterpret_cast<const __nv_bfloat162*>(kv_base + 2 * k_dec_head_dim)[lane];
+          reinterpret_cast<const __nv_bfloat162*>(row_base + 2 * k_dec_head_dim)[lane];
 
       float kss = kf.x * kf.x + kf.y * kf.y;
 #pragma unroll
@@ -119,52 +97,30 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
       *reinterpret_cast<__nv_bfloat162*>(&sm_k[r_loc][2 * lane]) = __floats2bfloat162_rn(k0, k1v);
       w_kmax = fmaxf(w_kmax, fmaxf(fabsf(k0), fabsf(k1v)));
 
-      if (r_seg < s_q) {
-        int q_row = kv_row;
-        int q_rope_r = r_seg;
-        if (voronoi_q) {
-          if (r_seg < q_patches) {
-            const int t = r_seg / m_own;
-            const int lyx = gather.owned_lyx[b * (gather.th_lat * gather.tw_lat) + (r_seg - t * m_own)];
-            const int ly = lyx / gather.tw_lat, lx = lyx - ly * gather.tw_lat;
-            q_row = (t * gather.h_lat + tile_y0 + ly) * gather.w_lat + tile_x0 + lx;
-            q_rope_r = t * tile_hw + lyx;
-          } else {
-            const int s_idx = r_seg - q_patches;
-            q_row = n_unique + (gather.tile_offset + b) * k_dec_suffix_tokens + s_idx;
-            q_rope_r = tile_patches + s_idx;
-          }
-        }
-        const __nv_bfloat16* q_base =
-            voronoi_q ? (qkv + std::size_t(q_row) * k_dec_qkv_dim + std::size_t(h) * (3 * k_dec_head_dim)) : kv_base;
-        const float2 qf = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(q_base)[lane]);
-        float qss = qf.x * qf.x + qf.y * qf.y;
+      const float2 qf = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(row_base)[lane]);
+      float qss = qf.x * qf.x + qf.y * qf.y;
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) qss += __shfl_xor_sync(k_all_lanes, qss, off);
-        const float qinv = rsqrtf(qss * (1.f / 64.f) + k_dec_eps);
-        sm_q[warp][2 * lane] = qf.x * qinv;
-        sm_q[warp][2 * lane + 1] = qf.y * qinv;
-        __syncwarp();
-        if (lane < k_dec_rope_pairs) {
-          const float2 cs = rope[std::size_t(q_rope_r) * k_dec_rope_pairs + lane];
-          const float q1 = sm_q[warp][lane], q2 = sm_q[warp][lane + k_dec_rope_pairs];
-          sm_q[warp][lane] = q1 * cs.x - q2 * cs.y;
-          sm_q[warp][lane + k_dec_rope_pairs] = q2 * cs.x + q1 * cs.y;
-        }
-        __syncwarp();
-        const float q0 = sm_q[warp][2 * lane], q1v = sm_q[warp][2 * lane + 1];
-        float peak = fmaxf(fabsf(q0), fabsf(q1v));
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) peak = fmaxf(peak, __shfl_xor_sync(k_all_lanes, peak, off));
-        const float top = fmaxf(peak, 1e-30f), inv_q = 127.f / top;
-        const int c0 = max(-127, min(127, __float2int_rn(q0 * inv_q)));
-        const int c1 = max(-127, min(127, __float2int_rn(q1v * inv_q)));
-        q_dst[lane] = std::uint16_t((c0 & 0xFF) | ((c1 & 0xFF) << 8));
-        if (lane == 0) bufs.q_scale[std::size_t(bh) * bufs.s_pad + r_seg] = top * (1.f / 127.f);
-      } else if (r_seg < ((s_q + 127) & ~127)) {
-        q_dst[lane] = 0;
-        if (lane == 0) bufs.q_scale[std::size_t(bh) * bufs.s_pad + r_seg] = 0.f;
+      for (int off = 16; off > 0; off >>= 1) qss += __shfl_xor_sync(k_all_lanes, qss, off);
+      const float qinv = rsqrtf(qss * (1.f / 64.f) + k_dec_eps);
+      sm_q[warp][2 * lane] = qf.x * qinv;
+      sm_q[warp][2 * lane + 1] = qf.y * qinv;
+      __syncwarp();
+      if (lane < k_dec_rope_pairs) {
+        const float2 cs = rope[std::size_t(r_seg) * k_dec_rope_pairs + lane];
+        const float q1 = sm_q[warp][lane], q2 = sm_q[warp][lane + k_dec_rope_pairs];
+        sm_q[warp][lane] = q1 * cs.x - q2 * cs.y;
+        sm_q[warp][lane + k_dec_rope_pairs] = q2 * cs.x + q1 * cs.y;
       }
+      __syncwarp();
+      const float q0 = sm_q[warp][2 * lane], q1v = sm_q[warp][2 * lane + 1];
+      float peak = fmaxf(fabsf(q0), fabsf(q1v));
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) peak = fmaxf(peak, __shfl_xor_sync(k_all_lanes, peak, off));
+      const float top = fmaxf(peak, 1e-30f), inv_q = 127.f / top;
+      const int c0 = max(-127, min(127, __float2int_rn(q0 * inv_q)));
+      const int c1 = max(-127, min(127, __float2int_rn(q1v * inv_q)));
+      q_dst[lane] = std::uint16_t((c0 & 0xFF) | ((c1 & 0xFF) << 8));
+      if (lane == 0) bufs.q_scale[std::size_t(bh) * bufs.s_pad + r_seg] = top * (1.f / 127.f);
     } else {
       q_dst[lane] = 0;
       if (lane == 0) bufs.q_scale[std::size_t(bh) * bufs.s_pad + r_seg] = 0.f;
@@ -216,23 +172,10 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
   }
 }
 
-__device__ __forceinline__ int resolve_out_row(int r_seg, int b, int S, bool voronoi_q, int m_own,
-                                               const TileShareGather& gather) {
-  if (!voronoi_q) return b * S + r_seg;
-  const int q_patches = gather.T * m_own;
-  if (r_seg < q_patches) {
-    const int t = r_seg / m_own;
-    const int lyx = gather.owned_lyx[b * (gather.th_lat * gather.tw_lat) + (r_seg - t * m_own)];
-    const int ly = lyx / gather.tw_lat, lx = lyx - ly * gather.tw_lat;
-    return (t * gather.h_lat + gather.tile_yx[2 * b] + ly) * gather.w_lat + gather.tile_yx[2 * b + 1] + lx;
-  }
-  return gather.T * gather.h_lat * gather.w_lat + (gather.tile_offset + b) * k_dec_suffix_tokens + (r_seg - q_patches);
-}
-
 template <bool IsFp8, bool OutputBf16>
 __global__ void __launch_bounds__(256, 2)
 attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_out, __half* __restrict__ s_out,
-                        int s_out_stride, __nv_bfloat16* __restrict__ bf16_out, TileShareGather gather) {
+                        int s_out_stride, __nv_bfloat16* __restrict__ bf16_out) {
   constexpr int kStages = 3;
   constexpr int kTileBytes = k_attn_tile * k_dec_head_dim;
   __shared__ __align__(128) std::uint8_t kv_smem[kStages * 2 * kTileBytes];
@@ -242,10 +185,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
   const int b = bh / k_dec_heads, h = bh % k_dec_heads;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int q_row0 = q_block * 128 + warp * 16;
-  const bool voronoi_q = (gather.owned_counts != nullptr);
-  const int m_own = voronoi_q ? gather.owned_counts[b] : 0;
-  const int s_q = voronoi_q ? (gather.T * m_own + k_dec_suffix_tokens) : S;
-  if (q_block * 128 >= s_q) return;
+  if (q_block * 128 >= S) return;
 
   const std::int8_t* q_head = bufs.q_i8 + std::size_t(bh) * bufs.s_pad * k_dec_head_dim;
   for (int it = 0; it < 2; ++it) {
@@ -272,8 +212,8 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
 
   const float* qsc_head = bufs.q_scale + std::size_t(bh) * bufs.s_pad;
   const int r0_seg = q_row0 + (lane >> 2), r1_seg = r0_seg + 8;
-  const float q_sc0 = (r0_seg < s_q ? qsc_head[r0_seg] : 0.f) * k_dec_attn_scale_log2;
-  const float q_sc1 = (r1_seg < s_q ? qsc_head[r1_seg] : 0.f) * k_dec_attn_scale_log2;
+  const float q_sc0 = (r0_seg < S ? qsc_head[r0_seg] : 0.f) * k_dec_attn_scale_log2;
+  const float q_sc1 = (r1_seg < S ? qsc_head[r1_seg] : 0.f) * k_dec_attn_scale_log2;
 
   const std::int8_t* k_head = bufs.k_i8 + std::size_t(bh) * bufs.s_pad * k_dec_head_dim;
   const std::uint8_t* vt_head = bufs.vt_q + std::size_t(bh) * bufs.s_pad * k_dec_head_dim;
@@ -501,8 +441,8 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
     const float inv_l[2] = {inv_l0, inv_l1};
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
-      if (r_segs[half] >= s_q) continue;
-      const int g_row = resolve_out_row(r_segs[half], b, S, voronoi_q, m_own, gather);
+      if (r_segs[half] >= S) continue;
+      const int g_row = b * S + r_segs[half];
       __nv_bfloat16* dst = bf16_out + std::size_t(g_row) * k_dec_dim + h * k_dec_head_dim + col_pair;
       const float sc = inv_l[half];
 #pragma unroll
@@ -535,14 +475,14 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
       for (int p = 0; p < 2; ++p) {
         const int r_loc = p * 4 + qw;
         const int r_seg = q_row0 + half * 8 + r_loc;
-        if (r_seg < s_q) {
+        if (r_seg < S) {
           const float4 a4 = *reinterpret_cast<const float4*>(&epi_w[r_loc * 68 + l8 * 8]);
           const float4 b4 = *reinterpret_cast<const float4*>(&epi_w[r_loc * 68 + l8 * 8 + 4]);
           float v[8] = {a4.x, a4.y, a4.z, a4.w, b4.x, b4.y, b4.z, b4.w};
           walsh_hadamard_w4<64>(v, l8);
           __half sh;
           const std::uint32_t packed = pack_int4_group<64>(v, 1.0f, sh);
-          const int g_row = resolve_out_row(r_seg, b, S, voronoi_q, m_own, gather);
+          const int g_row = b * S + r_seg;
           *reinterpret_cast<std::uint32_t*>(q_out + std::size_t(g_row) * (k_dec_dim / 2) + h * 32 + l8 * 4) = packed;
           if (l8 == 0) s_out[std::size_t(h) * s_out_stride + g_row] = sh;
         }
@@ -555,16 +495,15 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
 template <bool IsFp8, bool OutputBf16>
 void launch_dec_attend(const __nv_bfloat16* qkv, const float2* rope, int B, int S, void* workspace,
                        std::uint8_t* q_out, __half* s_out, int s_out_stride, __nv_bfloat16* bf16_out,
-                       cudaStream_t stream, TileShareGather gather) {
+                       cudaStream_t stream) {
   if (B <= 0 || S <= 0) return;
   const DecAttnBufs bufs = carve_dec_attn(workspace, B, S);
-  const int s_q_max = (gather.owned_counts != nullptr) ? (gather.T * gather.max_owned + k_dec_suffix_tokens) : S;
   const dim3 pgrid(unsigned(bufs.num_tiles), unsigned(B * k_dec_heads));
-  const dim3 agrid(unsigned(div_up(s_q_max, 128)), unsigned(B * k_dec_heads));
-  prepare_qkv_dec_quant_kernel<IsFp8><<<pgrid, 256, 0, stream>>>(qkv, rope, S, bufs, gather);
+  const dim3 agrid(unsigned(div_up(S, 128)), unsigned(B * k_dec_heads));
+  prepare_qkv_dec_quant_kernel<IsFp8><<<pgrid, 256, 0, stream>>>(qkv, rope, S, bufs);
   CUDA_CHECK(cudaGetLastError());
   attend_dec_quant_kernel<IsFp8, OutputBf16><<<agrid, 256, 0, stream>>>(
-      bufs, S, q_out, s_out, s_out_stride, bf16_out, gather);
+      bufs, S, q_out, s_out, s_out_stride, bf16_out);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -580,17 +519,16 @@ std::size_t dec_attn_workspace_bytes(int B, int S) {
 }
 
 void launch_dec_attend_quant(const __nv_bfloat16* qkv, const float2* rope, int B, int S, void* workspace,
-                             std::uint8_t* q_out, __half* s_out, int s_out_stride, cudaStream_t stream,
-                             TileShareGather gather) {
+                             std::uint8_t* q_out, __half* s_out, int s_out_stride, cudaStream_t stream) {
   if (ptx::device_has_fp8())
-    launch_dec_attend<true, false>(qkv, rope, B, S, workspace, q_out, s_out, s_out_stride, nullptr, stream, gather);
+    launch_dec_attend<true, false>(qkv, rope, B, S, workspace, q_out, s_out, s_out_stride, nullptr, stream);
   else
-    launch_dec_attend<false, false>(qkv, rope, B, S, workspace, q_out, s_out, s_out_stride, nullptr, stream, gather);
+    launch_dec_attend<false, false>(qkv, rope, B, S, workspace, q_out, s_out, s_out_stride, nullptr, stream);
 }
 
 void launch_dec_attend_bf16(const __nv_bfloat16* qkv, const float2* rope, int B, int S, void* workspace,
-                            __nv_bfloat16* out, cudaStream_t stream, TileShareGather gather) {
-  launch_dec_attend<false, true>(qkv, rope, B, S, workspace, nullptr, nullptr, 0, out, stream, gather);
+                            __nv_bfloat16* out, cudaStream_t stream) {
+  launch_dec_attend<false, true>(qkv, rope, B, S, workspace, nullptr, nullptr, 0, out, stream);
 }
 
 }

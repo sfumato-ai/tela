@@ -172,11 +172,10 @@ void apply_quant(Options& options, std::string_view value) {
     if (type == "int8" || type == "fp16") options.is_vae_encode_int8 = (type == "int8");
     else fail("quant", value, "vae-video-enc must be one of int8 fp16");
   } else if (part == "vae-video-dec") {
-    if (type == "int4" || type == "int8" || type == "int4:tile" || type == "int8:tile") {
+    if (type == "int4" || type == "int8") {
       options.video_vae_decode = vae_int8_file;
-      options.is_vae_decode_int4 = (type == "int4" || type == "int4:tile");
-      options.is_vae_decode_tileshare = (type == "int4:tile" || type == "int8:tile");
-    } else fail("quant", value, "vae-video-dec must be one of int8 int4 int8:tile int4:tile");
+      options.is_vae_decode_int4 = (type == "int4");
+    } else fail("quant", value, "vae-video-dec must be one of int8 int4");
   } else if (part == "text") {
     if (type == "int8" || type == "int4") options.is_text_int4 = (type == "int4");
     else fail("quant", value, "text must be one of int8 int4");
