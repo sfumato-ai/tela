@@ -84,11 +84,12 @@ __device__ float noise(std::uint64_t i, std::uint64_t seed) {
   return float(((word >> 22u) ^ word) >> 8) * 0x1.0p-24f;
 }
 
-template <int Passes, class Load>
-__global__ void __launch_bounds__(warps * 32)
+template <int Passes, int Warps = warps, class Load>
+__global__ void __launch_bounds__(Warps * 32)
     quantize_rows(Load load, std::int8_t* codes, float* scale, int cols, bool is_stochastic, std::uint64_t seed) {
-  __shared__ float warp_peak[warps];
-  __shared__ float scratch[half_warps * smem_group_stride];
+  constexpr int k_hw = Warps * 2;
+  __shared__ float warp_peak[Warps];
+  __shared__ float scratch[k_hw * smem_group_stride];
   const int row = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32, n_groups = cols / group;
   const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub;
   const unsigned half_mask = sub == 0 ? 0x0000ffffu : 0xffff0000u;
@@ -97,7 +98,7 @@ __global__ void __launch_bounds__(warps * 32)
   float peak = 0.f;
 #pragma unroll
   for (int p = 0; p < Passes; ++p) {
-    const int g = hw + p * half_warps;
+    const int g = hw + p * k_hw;
     if (g >= n_groups) continue;
     if constexpr (std::is_same_v<Load, Activations> && Passes > 4) load.template load_impl<false>(row, g * group + 16 * t, cols, v[p]);
     else load(row, g * group + 16 * t, cols, v[p]);
@@ -109,12 +110,12 @@ __global__ void __launch_bounds__(warps * 32)
   for (int offset = 16; offset > 0; offset >>= 1) peak = fmaxf(peak, __shfl_xor_sync(all_lanes, peak, offset));
   if (lane == 0) warp_peak[warp] = peak;
   __syncthreads();
-  for (int w = 0; w < warps; ++w) peak = fmaxf(peak, warp_peak[w]);
+  for (int w = 0; w < Warps; ++w) peak = fmaxf(peak, warp_peak[w]);
   const float top = fmaxf(peak, 1e-30f), inverse = 127.f / top;
   if (threadIdx.x == 0) scale[row] = top / 127.f;
 #pragma unroll
   for (int p = 0; p < Passes; ++p) {
-    const int g = hw + p * half_warps;
+    const int g = hw + p * k_hw;
     if (g >= n_groups) continue;
     const std::size_t at = std::size_t(row) * cols + g * group + 16 * t;
     std::int8_t out[16];
@@ -132,7 +133,7 @@ template <int Passes = 1, class Load>
 void launch_quantize_rows(int passes, Load load, std::int8_t* codes, float* scale, int rows, int cols, bool is_stochastic,
                           std::uint64_t seed, cudaStream_t stream) {
   if (passes <= Passes) {
-    quantize_rows<Passes><<<rows, warps * 32, 0, stream>>>(load, codes, scale, cols, is_stochastic, seed);
+    quantize_rows<Passes, warps><<<rows, warps * 32, 0, stream>>>(load, codes, scale, cols, is_stochastic, seed);
     CUDA_CHECK(cudaGetLastError());
   } else if constexpr (Passes < max_passes) {
     launch_quantize_rows<Passes + 1>(passes, load, codes, scale, rows, cols, is_stochastic, seed, stream);
@@ -146,6 +147,21 @@ void quantize_to(Load load, std::int8_t* codes, float* scale, int rows, int cols
   if (cols % group != 0) throw std::runtime_error("int8 rows: " + std::to_string(cols) + " columns are not a multiple of " + std::to_string(group));
   if (rows == 0) return;
   const int n_groups = cols / group;
+  if (n_groups == 8) {
+    quantize_rows<1, 4><<<rows, 4 * 32, 0, stream>>>(load, codes, scale, cols, is_stochastic, seed);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
+  if (n_groups == 16) {
+    quantize_rows<1, 8><<<rows, 8 * 32, 0, stream>>>(load, codes, scale, cols, is_stochastic, seed);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
+  if (n_groups == 32) {
+    quantize_rows<2, 8><<<rows, 8 * 32, 0, stream>>>(load, codes, scale, cols, is_stochastic, seed);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
   launch_quantize_rows(div_up(n_groups, half_warps), load, codes, scale, rows, cols, is_stochastic, seed, stream);
 }
 
@@ -1051,7 +1067,7 @@ dual_swiglu_kernel(int m, int h, int k,
                                       __fdividef(g1.y, 1.f + __expf(-g1.y)) * u1.y);
         po[3] = __floats2bfloat162_rn(__fdividef(g1.z, 1.f + __expf(-g1.z)) * u1.z,
                                       __fdividef(g1.w, 1.f + __expf(-g1.w)) * u1.w);
-        *reinterpret_cast<uint4*>(y + std::size_t(r_glob) * h + bn * 128 + col_vec) = vo;
+        l2::st16<l2::Evict::first>(y + std::size_t(r_glob) * h + bn * 128 + col_vec, vo, l2::policy<l2::Evict::first>());
       }
     }
     if (mi < 3) __syncthreads();

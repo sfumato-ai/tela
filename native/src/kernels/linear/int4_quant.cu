@@ -172,12 +172,12 @@ __global__ void __launch_bounds__(256)
 }
 
 // 32 rows/CTA, 16.4 KB SMEM (sX[2][32x64] + sL[64x64]), 3 CTAs/SM, 0 spills on sm_86/sm_89.
-template <bool HasNorm, bool HasResidual>
+template <bool HasNorm, bool HasResidual, bool EmitNorm = false>
 __global__ void __launch_bounds__(256, 3)
     fused_q128_lora_down_kernel(__nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,
                                 const __nv_bfloat16* __restrict__ l_down, std::uint8_t* __restrict__ q_x,
                                 __half* __restrict__ s_x, __nv_bfloat16* __restrict__ t_out, NormArgs norm_a, int begin,
-                                int rows, int cols, int scale_stride) {
+                                int rows, int cols, int scale_stride, __nv_bfloat16* __restrict__ norm_out = nullptr) {
   constexpr int kBMQ = 32, kR = 64, kBKQ = 128;
   const int bm = blockIdx.x * kBMQ;
   if (bm >= rows) return;
@@ -280,6 +280,9 @@ __global__ void __launch_bounds__(256, 3)
           for (int j = 0; j < 8; ++j) v[j] = v[j] * ir * wv[j] * (1.f + sc[j]) + sh[j];
           pack_bf16_8(v, raw);
           unpack_bf16(raw, v);
+          if constexpr (EmitNorm)
+            l2::st16<l2::Evict::first>(norm_out + std::size_t(local_row) * cols + k0 + t16 * 8, raw,
+                                       l2::policy<l2::Evict::first>());
         }
       } else {
 #pragma unroll
@@ -349,13 +352,14 @@ __global__ void __launch_bounds__(256, 3)
 }
 
 // Reuses one 32x256 L_down SMEM stage across 2x16-row tiles (24.6 KB SMEM, 4 CTAs/SM, 0 spills).
-template <bool ActS8, bool HasNorm, bool HasResidual>
+template <bool ActS8, bool HasNorm, bool HasResidual, bool EmitNorm = false>
 __global__ void __launch_bounds__(256, 4)
     fused_q256_lora_down_r32_kernel(__nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,
                                     const __nv_bfloat16* __restrict__ l_down,
                                     std::conditional_t<ActS8, std::int8_t, std::uint8_t>* __restrict__ q_x,
                                     __half* __restrict__ s_x, __nv_bfloat16* __restrict__ t_out, NormArgs norm_a,
-                                    int begin, int rows, int cols, int scale_stride) {
+                                    int begin, int rows, int cols, int scale_stride,
+                                    __nv_bfloat16* __restrict__ norm_out = nullptr) {
   constexpr int kInner = 1;
   constexpr int kOuter = HasNorm ? 1 : 2;
   constexpr int kTileM = 16, kStepM = kTileM * kInner, kBMQ = kStepM * kOuter, kR = 32, kBKQ = 256;
@@ -509,6 +513,8 @@ __global__ void __launch_bounds__(256, 4)
               pack_bf16_8(v, raw);
               unpack_bf16(raw, v);
               *reinterpret_cast<uint4*>(&sX[h_x][swz_bf16_64(lr, c_x)]) = raw;
+              if constexpr (EmitNorm)
+                l2::st16<l2::Evict::first>(norm_out + std::size_t(local_row) * cols + k0 + lane * 8, raw, pf);
             }
           } else {
 #pragma unroll
@@ -822,22 +828,34 @@ Coded quantize_norm_impl(const Norm& norm, __nv_bfloat16* x, int begin, int rows
     const bool fused_128 = !ActS8 && grp == 128 && w.rank == 64 && w.lora_down != nullptr;
     if (grp == 256 && w.rank == 32 && w.lora_down != nullptr) {
       const int grid = (rows + 15) / 16;
-      if (has_res)
-        fused_q256_lora_down_r32_kernel<ActS8, true, true><<<grid, 256, 0, stream>>>(
-            x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride);
-      else
-        fused_q256_lora_down_r32_kernel<ActS8, true, false><<<grid, 256, 0, stream>>>(
-            x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride);
+      auto launch_q256 = [&]<bool Res, bool Emit>() {
+        fused_q256_lora_down_r32_kernel<ActS8, true, Res, Emit><<<grid, 256, 0, stream>>>(
+            x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride,
+            Emit ? smooth_out : nullptr);
+      };
+      if (has_res) {
+        if (smooth_out) launch_q256.template operator()<true, true>();
+        else launch_q256.template operator()<true, false>();
+      } else {
+        if (smooth_out) launch_q256.template operator()<false, true>();
+        else launch_q256.template operator()<false, false>();
+      }
       CUDA_CHECK(cudaGetLastError());
     } else if (fused_128) {
       if constexpr (!ActS8) {
         const int grid = (rows + 31) / 32;
-        if (has_res)
-          fused_q128_lora_down_kernel<true, true><<<grid, 256, 0, stream>>>(
-              x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride);
-        else
-          fused_q128_lora_down_kernel<true, false><<<grid, 256, 0, stream>>>(
-              x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride);
+        auto launch_q128 = [&]<bool Res, bool Emit>() {
+          fused_q128_lora_down_kernel<true, Res, Emit><<<grid, 256, 0, stream>>>(
+              x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride,
+              Emit ? smooth_out : nullptr);
+        };
+        if (has_res) {
+          if (smooth_out) launch_q128.template operator()<true, true>();
+          else launch_q128.template operator()<true, false>();
+        } else {
+          if (smooth_out) launch_q128.template operator()<false, true>();
+          else launch_q128.template operator()<false, false>();
+        }
         CUDA_CHECK(cudaGetLastError());
       }
     } else {

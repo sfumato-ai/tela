@@ -100,9 +100,7 @@ int count_ranges(const Modulation& mod, int rows) {
 }
 
 bool should_fuse_gate(const gpu::Profile& profile) noexcept {
-  const linear::Format fmt = profile.precision.weights;
-  return linear::is_quantized(fmt) &&
-         (profile.facts.l2 >= (32ull << 20) || fmt == linear::Format::int4 || fmt == linear::Format::nvfp4);
+  return linear::is_quantized(profile.precision.weights);
 }
 
 nn::Linear make_linear(const linear::Weight& w, linear::Format format, linear::Path path,

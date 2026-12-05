@@ -699,4 +699,63 @@ __device__ __forceinline__ void add_svd_r32(std::uint8_t* smem_raw, const __nv_b
   __syncthreads();
 }
 
+template <bool IsDualSwiGLU>
+__device__ __noinline__ void add_lowrank_bf16(std::uint8_t* smem_raw, const __nv_bfloat16* mid,
+                                              const __nv_bfloat16* up, int M, int N, int R, int bm, int bn,
+                                              float (&acc)[4][8][4]) {
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31;
+  const int wm = warp >> 2, wn = warp & 3;
+  const int n_half = N >> 1;
+  std::uint8_t* sT = smem_raw;
+  std::uint8_t* sL = smem_raw + 8192;
+
+#pragma unroll 1
+  for (int rk = 0; rk < R; rk += 32) {
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = tid + it * kThreads, row = idx >> 2, chunk = idx & 3;
+      const int g_row = bm + row, col = rk + chunk * 8;
+      const bool pred = (g_row < M) && (col < R);
+      cp_async_cg_16(sT + swizzle64_offset(row, chunk),
+                     mid + std::size_t(min(g_row, M - 1)) * R + (pred ? col : 0), pred);
+    }
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+      const int idx = tid + it * kThreads, row = idx >> 2, chunk = idx & 3;
+      const int g_row = map_n_row<IsDualSwiGLU>(bn, n_half, row);
+      const int col = rk + chunk * 8;
+      const bool pred = valid_n_row<IsDualSwiGLU>(bn, N, n_half, row) && (col < R);
+      cp_async_cg_16(sL + swizzle64_offset(row, chunk),
+                     up + std::size_t(min(g_row, N - 1)) * R + (pred ? col : 0), pred);
+    }
+    cp_async_commit();
+    cp_async_wait<0>();
+    __syncthreads();
+
+#pragma unroll 1
+    for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+      for (int ni2 = 0; ni2 < 4; ++ni2) {
+        const int b_base = warp_n_base<IsDualSwiGLU>(wn, ni2 * 2);
+        const int br = b_base + (lane & 7) + ((lane & 16) >> 1);
+        std::uint32_t lb00, lb10, lb01, lb11;
+        ldmatrix_x4(lb00, lb10, lb01, lb11, sL + swizzle64_offset(br, ks * 2 + ((lane >> 3) & 1)));
+        const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+          std::uint32_t a0, a1, a2, a3;
+          const int ra = wm * 64 + mi * 16 + (lane & 15);
+          ldmatrix_x4(a0, a1, a2, a3, sT + swizzle64_offset(ra, ks * 2 + (lane >> 4)));
+          mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3],
+                            a0, a1, a2, a3, lb00, lb10);
+          mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3],
+                            a0, a1, a2, a3, lb01, lb11);
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
 }
