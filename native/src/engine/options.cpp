@@ -459,6 +459,12 @@ void apply_env_defaults(Options& options) {
   options.models = parse::resolve_models_dir(options.models);
   if (!options.has_explicit_vram_budget) options.vram_budget = parse::default_vram_budget_bytes();
   if (!options.has_explicit_preload_codecs) options.is_preload_codecs = parse::default_preload_codecs();
+  if (!options.attention.has_explicit_ref_cache) {
+    if (const std::string env = os::env_var("TELA_REF_CACHE"); !env.empty()) {
+      plan::set(options.attention, "ref-cache", env);
+      options.attention.has_explicit_ref_cache = false;
+    }
+  }
 }
 
 Options parse(std::span<const std::string_view> pairs, Options options) {

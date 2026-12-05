@@ -21,7 +21,8 @@ namespace {
 constexpr double k_max_host_pin_fraction = 0.35;
 
 std::size_t raw_kv_bytes(int reusable_rows, int heads) {
-  return 2 * std::size_t(reusable_rows) * std::size_t(heads) * model::head_dim * sizeof(__nv_bfloat16);
+  return std::size_t(reusable_rows) * std::size_t(heads) *
+         (2 * model::head_dim * sizeof(std::int8_t) + 2 * sizeof(float));
 }
 
 void destroy_events(std::initializer_list<cudaEvent_t> events) {
@@ -183,7 +184,12 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, void* ring_de
 __nv_bfloat16* ReuseCache::acquire_store(int block, cudaStream_t compute) {
   if (block < 0 || block >= blocks_)
     throw std::out_of_range("reuse cache: store block " + std::to_string(block) + " out of range");
-  if (block >= 1) CUDA_CHECK(cudaStreamWaitEvent(compute, done_));
+  if (block == 0) {
+    CUDA_CHECK(cudaEventRecord(step_sync_, compute));
+    CUDA_CHECK(cudaStreamWaitEvent(copy_, step_sync_));
+  } else {
+    CUDA_CHECK(cudaStreamWaitEvent(compute, done_));
+  }
   return reinterpret_cast<__nv_bfloat16*>(slot_);
 }
 

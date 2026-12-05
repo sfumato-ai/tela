@@ -136,9 +136,9 @@ void check_reuse_rows(const layout::Layout& layout, int expected_rows, int expec
   // state_bytes grows by the 2-slot device ring when reuse is on.
   const std::size_t base_state = plan::state_bytes(off, layout, heads);
   const std::size_t reuse_state = plan::state_bytes(on, layout, heads);
-  const std::size_t slot = ((2 * std::size_t(expected_reusable) * heads * 128 * 2 + 255) / 256) * 256;
+  const std::size_t slot = ((std::size_t(expected_reusable) * heads * (2 * 128 + 8) + 255) / 256) * 256;
   const std::size_t expected_state = ((base_state + 255) / 256) * 256 + slot;
-  check::require(reuse_state == expected_state, "reuse state_bytes must include the 2-slot K/V device ring");
+  check::require(reuse_state == expected_state, "reuse state_bytes must include the INT8+scale K/V device slot");
 }
 
 }  // namespace
@@ -372,6 +372,48 @@ int main() {
                      "cuda-graph parses on/off/auto aliases");
       expect_rejected("cuda-graph", "maybe");
       expect_rejected("cuda-graph", "2");
+
+      {
+        plan::Settings rc;
+        check::require(rc.ref_cache == plan::RefCache::off && !plan::ref_cache_active(rc, layout_092),
+                       "ref-cache defaults to off");
+        check::require(plan::set(rc, "ref-cache", "dna") && rc.ref_cache == plan::RefCache::on &&
+                           plan::ref_cache_active(rc, layout_092) && plan::reuse_max_blocks(rc, layout_092) == 50 &&
+                           plan::ref_cache_steps_label(rc, 6) == "0" && plan::ref_cache_steps_label(rc, 25) == "0,12",
+                       "ref-cache=dna enables all 50 blocks with {0} for <=8 steps and {0, steps/2} for >8 steps");
+        check::require(plan::decide_rows(rc, {0, 6, 49, &layout_092}).reuse == attn::Reuse::store &&
+                           plan::decide_rows(rc, {1, 6, 49, &layout_092}).reuse == attn::Reuse::load &&
+                           plan::decide_rows(rc, {3, 6, 49, &layout_092}).reuse == attn::Reuse::load &&
+                           plan::decide_rows(rc, {0, 25, 0, &layout_092}).reuse == attn::Reuse::store &&
+                           plan::decide_rows(rc, {12, 25, 0, &layout_092}).reuse == attn::Reuse::store &&
+                           plan::decide_rows(rc, {11, 25, 0, &layout_092}).reuse == attn::Reuse::load,
+                       "ref-cache=dna schedules store vs load steps");
+
+        plan::Settings rc_steps;
+        check::require(plan::set(rc_steps, "ref-cache", "dna:0,3") && rc_steps.ref_cache == plan::RefCache::steps &&
+                           plan::ref_cache_steps_label(rc_steps, 6) == "0,3" &&
+                           plan::ref_cache_mode_label(rc_steps) == "dna:0,3" &&
+                           plan::decide_rows(rc_steps, {0, 6, 0, &layout_092}).reuse == attn::Reuse::store &&
+                           plan::decide_rows(rc_steps, {1, 6, 0, &layout_092}).reuse == attn::Reuse::load &&
+                           plan::decide_rows(rc_steps, {3, 6, 0, &layout_092}).reuse == attn::Reuse::store &&
+                           plan::decide_rows(rc_steps, {4, 6, 0, &layout_092}).reuse == attn::Reuse::load,
+                       "ref-cache=dna:0,3 refreshes on steps 0 and 3");
+
+        plan::Settings rc_auto;
+        check::require(plan::set(rc_auto, "ref-cache", "auto") && rc_auto.ref_cache == plan::RefCache::auto_,
+                       "ref-cache=auto parses");
+        check::require(!plan::ref_cache_active(rc_auto, layout_092) &&
+                           plan::state_bytes(rc_auto, layout_092, heads) == plan::state_bytes({}, layout_092, heads),
+                       "ref-cache=auto stays off below 35% ref ratio (crush 0.92mp is 21.2%)");
+        layout::Layout heavy_ref = layout_092;
+        heavy_ref.reusable_begin = layout_092.rows / 2;
+        check::require(plan::ref_cache_active(rc_auto, heavy_ref) &&
+                           plan::reuse_max_blocks(rc_auto, heavy_ref) == 50 &&
+                           plan::decide_rows(rc_auto, {1, 6, 0, &heavy_ref}).reuse == attn::Reuse::load,
+                       "ref-cache=auto activates at >= 35% ref ratio");
+        for (const char* bad : {"bogus", "dna:", "dna:0,,3", "dna:-1", "dna:64", "dna:0,", "dna:,0", "off:0", "auto:0"})
+          expect_rejected("ref-cache", bad);
+      }
 
       // FP64 oracle verification of rel_l1_distance and forecast_x0 (< 1e-6 relative error).
       constexpr std::size_t n = 4096;

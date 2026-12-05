@@ -10,31 +10,30 @@ namespace {
 constexpr int warps = 8;
 
 __global__ void __launch_bounds__(warps * 32)
-    extract_kv_kernel(const Source src, int active_rows, int heads, __nv_bfloat16* k_out,
-                      __nv_bfloat16* v_out) {
+    extract_kv_kernel(const Source src, int active_rows, int heads, std::size_t rh, std::int8_t* base) {
   const int r = blockIdx.x, h = blockIdx.y * warps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (h >= heads) return;
   const int e = active_rows + r;
-  const std::size_t dst = (std::size_t(r) * heads + h) * head_dim + 4 * lane;
-  float x[4];
-  load_head_row(src.k, src.k_norm, src, e, h, lane, x);
-  *reinterpret_cast<uint2*>(k_out + dst) = pack_bf16x4(x);
-  *reinterpret_cast<uint2*>(v_out + dst) =
-      *reinterpret_cast<const uint2*>(src.v + e * src.row_stride + h * src.head_stride + 4 * lane);
+  float kx[4], vx[4];
+  load_head_row(src.k, src.k_norm, src, e, h, lane, kx);
+  unpack_bf16x4(*reinterpret_cast<const uint2*>(src.v + e * src.row_stride + h * src.head_stride + 4 * lane), vx);
+  store_reuse_kv_row(base, rh, std::size_t(r) * heads + h, lane, kx, vx);
 }
 
 __global__ void __launch_bounds__(warps * 32)
-    fill_qkv_tail_kernel(int active_rows, int heads, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
-                         __nv_bfloat16* qkv) {
+    fill_qkv_tail_kernel(int active_rows, int heads, std::size_t rh, const std::int8_t* base, __nv_bfloat16* qkv) {
   const int r = blockIdx.x, h = blockIdx.y * warps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (h >= heads) return;
   const int e = active_rows + r;
   const long long width = 1LL * heads * head_dim;
   const long long row_base = e * 3 * width + h * head_dim + 4 * lane;
-  const std::size_t src_at = (std::size_t(r) * heads + h) * head_dim + 4 * lane;
+  const std::size_t row_idx = std::size_t(r) * heads + h;
+  float kx[4], vx[4];
+  load_reuse_kv_part(base, rh, row_idx, 0, lane, kx);
+  load_reuse_kv_part(base, rh, row_idx, 1, lane, vx);
   *reinterpret_cast<uint2*>(qkv + row_base) = make_uint2(0u, 0u);
-  *reinterpret_cast<uint2*>(qkv + row_base + width) = *reinterpret_cast<const uint2*>(k_in + src_at);
-  *reinterpret_cast<uint2*>(qkv + row_base + 2 * width) = *reinterpret_cast<const uint2*>(v_in + src_at);
+  *reinterpret_cast<uint2*>(qkv + row_base + width) = pack_bf16x4(kx);
+  *reinterpret_cast<uint2*>(qkv + row_base + 2 * width) = pack_bf16x4(vx);
 }
 
 __global__ void __launch_bounds__(256)
@@ -92,9 +91,9 @@ void extract_reuse_kv(const Source& src, int active_rows, int rows, int heads, _
                       cudaStream_t stream) {
   const int reusable = rows - active_rows;
   if (reusable <= 0) return;
-  __nv_bfloat16* v_out = reuse_kv + std::size_t(reusable) * heads * head_dim;
-  extract_kv_kernel<<<dim3(reusable, div_up(heads, warps)), warps * 32, 0, stream>>>(src, active_rows, heads,
-                                                                                     reuse_kv, v_out);
+  const std::size_t rh = std::size_t(reusable) * heads;
+  extract_kv_kernel<<<dim3(reusable, div_up(heads, warps)), warps * 32, 0, stream>>>(
+      src, active_rows, heads, rh, reinterpret_cast<std::int8_t*>(reuse_kv));
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -102,9 +101,9 @@ void fill_reuse_qkv(const Source&, int active_rows, int rows, int heads, const _
                     __nv_bfloat16* qkv, cudaStream_t stream) {
   const int reusable = rows - active_rows;
   if (reusable <= 0) return;
-  const __nv_bfloat16* v_in = reuse_kv + std::size_t(reusable) * heads * head_dim;
-  fill_qkv_tail_kernel<<<dim3(reusable, div_up(heads, warps)), warps * 32, 0, stream>>>(active_rows, heads, reuse_kv,
-                                                                                        v_in, qkv);
+  const std::size_t rh = std::size_t(reusable) * heads;
+  fill_qkv_tail_kernel<<<dim3(reusable, div_up(heads, warps)), warps * 32, 0, stream>>>(
+      active_rows, heads, rh, reinterpret_cast<const std::int8_t*>(reuse_kv), qkv);
   CUDA_CHECK(cudaGetLastError());
 }
 

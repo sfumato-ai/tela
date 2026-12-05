@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -21,6 +22,7 @@ struct AdaptiveBoundary;
 enum class Variant : std::uint8_t { dense, spark };
 enum class StepCache : std::uint8_t { off, reuse, tea, taylor };
 enum class CudaGraph : std::uint8_t { off, on, auto_ };
+enum class RefCache : std::uint8_t { off, on, auto_, steps };
 
 struct Settings {
   Variant variant = Variant::dense;
@@ -37,6 +39,9 @@ struct Settings {
   float taylor_alpha = -0.15f;
   int qkv_chunk = -1;
   CudaGraph cuda_graph = CudaGraph::off;
+  RefCache ref_cache = RefCache::off;
+  std::uint64_t ref_cache_mask = 0;
+  bool has_explicit_ref_cache = false;
   bool operator==(const Settings&) const = default;
 };
 
@@ -74,9 +79,18 @@ void sync(const Resources& resources);
 
 int reusable_begin(const layout::Layout& layout);
 
+bool ref_cache_active(const Settings& settings, const layout::Layout& layout);
+bool ref_cache_is_full_step(const Settings& settings, int step, int steps);
+std::string ref_cache_steps_label(const Settings& settings, int steps);
+std::string ref_cache_mode_label(const Settings& settings);
+void record_ref_cache_perf(const Settings& settings, const layout::Layout& layout, int steps,
+                           const Resources& resources);
+
 int reuse_max_blocks(const Settings& settings);
+int reuse_max_blocks(const Settings& settings, const layout::Layout& layout);
 
 int reuse_blocks_for_step(const Settings& settings, int step, int steps);
+int reuse_blocks_for_step(const Settings& settings, const Position& at);
 
 attn::Rows decide_rows(const Settings& settings, const Position& at);
 
@@ -118,7 +132,8 @@ SparkOrder spark_order(const layout::Layout& layout);
 
 std::size_t spark_state_bytes(const layout::Layout& layout, int heads);
 std::size_t spark_scratch_bytes(const layout::Layout& layout, int heads);
-void begin_spark(const layout::Layout& layout, int heads, void* state, cudaStream_t stream);
+void begin_spark(const layout::Layout& layout, int heads, void* state, cudaStream_t stream,
+                 bool active_samples_only = false);
 struct SparkTables {
   const std::int32_t* order = nullptr;
   const std::int32_t* q_samples = nullptr;

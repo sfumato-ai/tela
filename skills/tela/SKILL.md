@@ -110,6 +110,7 @@ tela render \
 
 - Separate audio: `--ref /abs/guide.wav`. Silent guide video: use `--audio generate` or `--audio none`.
 - Opt-in reference-token pruning: add `--ref-tokens codec` and `--lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref`.
+- Opt-in [DnA](https://arxiv.org/abs/2612.06310) source-KV caching ([project page](https://cornell-vailab.github.io/DnA/)): add `--ref-cache auto` (activates when reusable ref tokens are `>= 35%`, e.g. 1:1 `--ref guide.mp4:0.92mp`), `--ref-cache dna` (`{0}` for `<= 8` steps, `{0, steps/2}` for `> 8` steps), or `--ref-cache dna:0,3`. Stacks with `--spark on` (`1.17×` DiT on 21% ref Crush, `1.45×–1.47×` DiT on 45–46% full-res Ref2VA on RTX 3090).
 
 ## Task 2: Multi-Ref Compositional Video (`<Picture 1>`, `<Picture 2>`, ...)
 
@@ -304,7 +305,7 @@ curl -fsS -X POST http://127.0.0.1:8765/free   # reclaim VRAM without stopping (
 **HTTP contract:**
 - **Required:** `"prompt"` (literal text only; never `@file`) and `"out"`. Explicit `Content-Length` required (no chunked transfer).
 - **Types:** `"seed"` must be integer (`-1` for random). Image `"out"` extensions auto-set `frames=1` and `audio=none`. Put `.wav`/`.mp3`/`.flac` in `"refs"`; `"audio"` only accepts `"forced"`, `"generate"`, or `"none"`.
-- **Optional top-level JSON fields:** `refs`, `first_frame`, `last_frame`, `prompt_neg`, `cfg`, `sampler`, `steps`, `size`, `width`, `height`, `frames`, `seed`, `audio`, `crf`, `pix_fmt`, `vram_budget`, `image_vae`, `dwd_adapter`, `ref_mask`, `window_frames`, `window_overlap`, `window_rope`, `window_blend`, `options` (`checkpoint`, `quant`, `spark`, `lora`, `knots`, `shift`, `step_cache`, etc.; `reset` and `device` rejected).
+- **Optional top-level JSON fields:** `refs`, `first_frame`, `last_frame`, `prompt_neg`, `cfg`, `sampler`, `steps`, `size`, `width`, `height`, `frames`, `seed`, `audio`, `crf`, `pix_fmt`, `vram_budget`, `image_vae`, `dwd_adapter`, `ref_mask`, `ref_cache`, `window_frames`, `window_overlap`, `window_rope`, `window_blend`, `options` (`checkpoint`, `quant`, `spark`, `lora`, `knots`, `shift`, `step_cache`, etc.; `reset` and `device` rejected).
 - **Responses:** `200` returns `{"ok": true, "out", "wall_ms", "dit_ms", "encode_ms", "pack_ms", "restore_ms", "sample_ms", "decode_ms", "io_ms", "cache_hit", "frames", "width", "height", "audio_samples", "audio_rate"}`; errors (`400`/`404`/`500`/`503`) return `{"ok": false, "error": "..."}`.
 
 ## Task 9b: Blackwell Native `NVFP4` & `NVFP4A8` (`sm_120` / `sm_121`)
@@ -374,10 +375,11 @@ tela quantize --format nvfp4 \
 | `--spark <on\|off>` | `on` (default preset), `off` (explicit ckpt) | Tuning: `--spark-topk` (`0.2`), `--spark-warmup` (`0.2`), `--spark-min-rows` (`12288`), `--spark-tau` (`1.0`) |
 | `--step-cache <mode>` | `off` | `off\|reuse\|tea\|taylor\|reuse+tea\|reuse+taylor`; `--step-cache-thresh` (`0.22`), `--step-cache-alpha` (`-0.15`); `--reuse`, `--reuse-blocks`, `--reuse-anchor`, `--reuse-schedule <adaptive\|flat>` |
 | `--ref-tokens <spec>`, `--ref-mask <path\|off>`, `--ref-vlm-drop <on\|off>` | `full`, off, `on` | `full`, `codec[:drop\|threshold]`, `pcrg[:drop[:sigma]]`; optional keep-mask and VLM drop toggle |
+| `--ref-cache <mode>` | `off` (`$TELA_REF_CACHE`) | [DnA](https://arxiv.org/abs/2612.06310) source-KV cache: `off\|auto\|dna\|dna:<steps>` (`auto` activates at `>= 35%` ref tokens; `dna` refreshes `{0}` for `<= 8` steps, `{0, steps/2}` for `> 8` steps) |
 | `--vram-budget <tier>`, `--qkv-chunk <mode>` | `auto`, `auto` | Budget: `auto\|6gb\|8gb\|12gb\|16gb\|24gb\|<N>mb\|<N>gb`; QKV: `auto\|off\|<mult-of-64>` |
 | `--window-frames`, `--window-overlap`, `--window-blend`, `--window-rope` | `0`, `0`, `auto`, `local` | Blend: `auto\|pin\|average`; RoPE: `local\|global` |
 | `--encode-cache`, `--preload-codecs`, `--preview`, `--device` | `on`, `off` (`on` serve), `auto`, `0` | `--preview auto\|on\|off`; `--device` CUDA GPU index |
 | `--text-encoder`, `--video-vae`, `--video-vae-decode`, `--audio-vae`, `--tokenizer` | standard names | Explicit file overrides; `--megapixels`, `--guide-megapixels`, `--sheet-megapixels` |
 
 **Environment variables** (CLI flags override env):
-`TELA_MODELS` (`~/.tela/models` -> `~/ComfyUI/models`), `TELA_CACHE` (`~/.cache/h3`), `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME`, `TELA_OVERWRITE`, `TELA_CRF` (`16`), `TELA_VRAM_BUDGET` (`auto`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto|kitty|ansi`), `NO_COLOR`.
+`TELA_MODELS` (`~/.tela/models` -> `~/ComfyUI/models`), `TELA_CACHE` (`~/.cache/h3`), `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME`, `TELA_OVERWRITE`, `TELA_CRF` (`16`), `TELA_VRAM_BUDGET` (`auto`), `TELA_PRELOAD_CODECS` (`off`), `TELA_REF_CACHE` (`off`), `TELA_PREVIEW_PROTO` (`auto|kitty|ansi`), `NO_COLOR`.

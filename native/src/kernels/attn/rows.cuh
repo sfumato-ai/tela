@@ -31,6 +31,43 @@ __device__ __forceinline__ uint32_t pack_s8x4(float a, float b, float c, float d
   return __byte_perm(lo, hi, 0x5410);
 }
 
+__device__ __forceinline__ float warp_absmax4(const float (&x)[4]) {
+  float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+#pragma unroll
+  for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+  return a;
+}
+
+__device__ __forceinline__ void unpack_s8x4(uint32_t w, float sc, float (&x)[4]) {
+  x[0] = float(static_cast<std::int8_t>(w & 0xffu)) * sc;
+  x[1] = float(static_cast<std::int8_t>((w >> 8) & 0xffu)) * sc;
+  x[2] = float(static_cast<std::int8_t>((w >> 16) & 0xffu)) * sc;
+  x[3] = float(static_cast<std::int8_t>(w >> 24)) * sc;
+}
+
+__device__ __forceinline__ void store_reuse_kv_row(std::int8_t* base, std::size_t rh, std::size_t row_idx, int lane,
+                                                   const float (&kx)[4], const float (&vx)[4]) {
+  std::int8_t* k_q = base;
+  std::int8_t* v_q = base + rh * head_dim;
+  float* k_s = reinterpret_cast<float*>(base + 2 * rh * head_dim);
+  float* v_s = k_s + rh;
+  const float ka = warp_absmax4(kx), kinv = ka > 0.f ? 127.f / ka : 0.f;
+  *reinterpret_cast<uint32_t*>(k_q + row_idx * head_dim + 4 * lane) =
+      pack_s8x4(kx[0] * kinv, kx[1] * kinv, kx[2] * kinv, kx[3] * kinv);
+  if (lane == 0) k_s[row_idx] = ka / 127.f;
+  const float va = warp_absmax4(vx), vinv = va > 0.f ? 127.f / va : 0.f;
+  *reinterpret_cast<uint32_t*>(v_q + row_idx * head_dim + 4 * lane) =
+      pack_s8x4(vx[0] * vinv, vx[1] * vinv, vx[2] * vinv, vx[3] * vinv);
+  if (lane == 0) v_s[row_idx] = va / 127.f;
+}
+
+__device__ __forceinline__ void load_reuse_kv_part(const std::int8_t* base, std::size_t rh, std::size_t row_idx,
+                                                   int part, int lane, float (&out)[4]) {
+  const std::size_t slot = std::size_t(part) * rh + row_idx;
+  const float sc = reinterpret_cast<const float*>(base + 2 * rh * head_dim)[slot];
+  unpack_s8x4(*reinterpret_cast<const uint32_t*>(base + slot * head_dim + 4 * lane), sc, out);
+}
+
 __device__ __forceinline__ void apply_norm_rope(float (&x)[4], const __nv_bfloat16* norm, const __nv_bfloat16* rope,
                                                 float eps, int e, int lane) {
   float ss = x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3];

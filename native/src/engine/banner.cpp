@@ -74,7 +74,9 @@ std::string banner(const Banner& b) {
       (a.variant == plan::Variant::spark
            ? std::format("Spark fidelity{}top-k {:.0f} %{}{} dense steps", sep, a.topk * 100, sep, b.dense_steps)
            : std::string("dense")) +
-      (a.reuse_blocks > 0 ? std::format("{}reuse blocks 0-{}", sep, a.reuse_blocks - 1) : "");
+      (a.ref_cache != plan::RefCache::off
+           ? std::format("{}ref-cache {}", sep, plan::ref_cache_mode_label(a))
+           : (a.reuse_blocks > 0 ? std::format("{}reuse blocks 0-{}", sep, a.reuse_blocks - 1) : ""));
   const std::string memory =
       std::format("{} of {} in use{}arena {}", gb(b.peak_bytes), gb(b.vram_bytes), sep, gb(b.arena_bytes));
 

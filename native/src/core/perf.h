@@ -58,6 +58,12 @@ struct CudaGraphStats {
   }
 };
 
+struct RefCacheStats {
+  bool active = false;
+  std::string steps;
+  int ref_pct = 0;
+};
+
 struct State {
   Fusion qkv_chunk;
   Fusion quant_norm;
@@ -65,6 +71,7 @@ struct State {
   Fusion swiglu_quant;
   Fusion mlp_gate;
   CudaGraphStats cuda_graph;
+  RefCacheStats ref_cache;
   std::atomic<int> text_evictions{0};
   std::atomic<int> heap_parks{0};
   const char* heap_park_reason = nullptr;
@@ -76,6 +83,7 @@ struct State {
   void record_heap_park(const char* reason);
   void note(const char* tag, const char* reason);
   std::string cuda_graph_summary() const;
+  std::string ref_cache_summary() const;
   void emit(int streamed_blocks, int total_blocks, double enc_ms, double dit_ms, double vae_ms, double total_ms) const;
 };
 

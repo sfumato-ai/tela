@@ -195,6 +195,12 @@ int main() {
                    "first_frame", "non-string first_frame rejected");
         expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","last_frame":["b.png"]})"); },
                    "last_frame", "non-string last_frame rejected");
+        const cli::RenderJob rc = cli::parse_render_json(
+            R"({"prompt":"swap","out":"/o.mp4","ref_cache":"dna:0,3"})");
+        check::require(rc.options.size() == 1 && rc.options[0] == "ref_cache=dna:0,3",
+                       "serve JSON forwards ref_cache");
+        expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","ref_cache":true})"); },
+                   "ref_cache", "non-string ref_cache rejected");
       }
       {
         const cli::RenderJob enc = cli::parse_render_json(

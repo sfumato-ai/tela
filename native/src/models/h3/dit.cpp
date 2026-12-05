@@ -205,8 +205,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
     if (reuse_store) model.plan.cache->commit_store(at.block, stream);
     if (reuse_load) {
       consume_tail(reuse_load);
-      model.plan.cache->release_load(at.block, stream,
-                                     at.block + 1 < plan::reuse_blocks_for_step(attention, at.step, at.steps));
+      model.plan.cache->release_load(at.block, stream, at.block + 1 < plan::reuse_blocks_for_step(attention, at));
     }
   };
 
