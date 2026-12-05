@@ -160,18 +160,21 @@ void apply_quant(Options& options, std::string_view value) {
     else if (type == "nvfp4a8") { options.overrides.weights = linear::Format::nvfp4; options.overrides.linear = linear::Path::w4a8; }
     else fail("quant", value, "dit must be one of bf16 int8 w4a4 w4a8 nvfp4 nvfp4a8");
   } else if (part == "attn") {
-    if (type == "fp8") options.overrides.dense = options.overrides.sparse = attn::Path::mma_fp8;
+    if (type == "fp4") options.overrides.dense = options.overrides.sparse = attn::Path::mma_fp4;
+    else if (type == "fp8") options.overrides.dense = options.overrides.sparse = attn::Path::mma_fp8;
     else if (type == "int8") options.overrides.dense = options.overrides.sparse = attn::Path::mma_int8;
-    else fail("quant", value, "attn must be one of fp8 int8");
+    else fail("quant", value, "attn must be one of fp4 fp8 int8");
   } else if (part == "attn-dense") {
     if (type == "f16") options.overrides.dense = attn::Path::mma_int8_f16;
+    else if (type == "fp4") options.overrides.dense = attn::Path::mma_fp4;
     else if (type == "fp8") options.overrides.dense = attn::Path::mma_fp8;
     else if (type == "int8") options.overrides.dense = attn::Path::mma_int8;
-    else fail("quant", value, "attn-dense must be one of f16 fp8 int8");
+    else fail("quant", value, "attn-dense must be one of f16 fp4 fp8 int8");
   } else if (part == "attn-sparse") {
     if (type == "int8") options.overrides.sparse = attn::Path::mma_int8;
+    else if (type == "fp4") options.overrides.sparse = attn::Path::mma_fp4;
     else if (type == "fp8") options.overrides.sparse = attn::Path::mma_fp8;
-    else fail("quant", value, "attn-sparse must be one of fp8 int8");
+    else fail("quant", value, "attn-sparse must be one of fp4 fp8 int8");
   } else if (part == "vae-video-enc") {
     if (type == "int8" || type == "fp16") options.is_vae_encode_int8 = (type == "int8");
     else fail("quant", value, "vae-video-enc must be one of int8 fp16");

@@ -602,8 +602,23 @@ void launch_exact(const Dims& dims, const Buffers& b, const ExactParams& pm, boo
 
 }
 
+#if !defined(H3_HAVE_SM120_ARCH)
+void run_spark_fp4_120a(const Source&, const Dims&, const std::int32_t*, const std::int32_t*, const std::int32_t*,
+                        const Buffers&, __nv_bfloat16*, Fp4PvMode, cudaStream_t) {
+  throw std::runtime_error("mma_fp4 Spark requires a build with Blackwell sm_120/sm_121 support");
+}
+void run_exact_fp4_from_int8_120a(const Dims&, const std::int32_t*, const std::int32_t*, const Buffers&, __nv_bfloat16*,
+                                  Fp4PvMode, cudaStream_t, bool) {
+  throw std::runtime_error("mma_fp4 Spark requires a build with Blackwell sm_120/sm_121 support");
+}
+#endif
+
 void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
                __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8) {
+  if (path == Path::mma_fp4) {
+    run_exact_fp4_from_int8_120a(dims, query_permutation, order, b, out, k_default_fp4_pv_mode, stream, v_already_fp8);
+    return;
+  }
   constexpr float k_pv_tau = -11.0f;
   const bool use_fp8 = (path == Path::mma_fp8) && ptx::device_has_fp8();
   const ExactParams pm{b.q, b.q_scale, b.k, b.k_scale, b.v_t, b.v_scale, b.keys, b.key_count,

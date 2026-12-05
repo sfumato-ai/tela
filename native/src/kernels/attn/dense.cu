@@ -501,6 +501,20 @@ void launch(const Params& p, cudaStream_t stream) {
 
 }
 
+#if !defined(H3_HAVE_SM120_ARCH)
+Shape pick_fp4_shape_120a(const Device&, Fp4PvMode) { return Shape{8, 3}; }
+void prepare_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Fp4PvMode, cudaStream_t) {
+  throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
+}
+void run_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Shape, Fp4PvMode,
+                        __nv_bfloat16*, cudaStream_t) {
+  throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
+}
+void repack_dense_int8_to_fp4_120a(const DenseOperands&, int, int, cudaStream_t) {
+  throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
+}
+#endif
+
 // 12-warp CTAs (168 regs/thread, 0 spills) fit PvF16 (12x3/12x2) and PvInt8 (12x2); PvFp8 uses 8x3/4x3 for L1/MMA balance.
 Shape pick_shape(Path path, const Device& device) {
   switch (path) {
@@ -510,6 +524,8 @@ Shape pick_shape(Path path, const Device& device) {
       return device.smem_per_sm >= Smem<PvFp8, 3>::bytes + 1024 ? Shape{8, 3} : Shape{4, 3};
     case Path::mma_int8:
       return device.smem_per_sm >= Smem<PvInt8, 2>::bytes + 1024 ? Shape{12, 2} : Shape{4, 3};
+    case Path::mma_fp4:
+      return pick_fp4_shape_120a(device, k_default_fp4_pv_mode);
   }
   return Shape{8, 3};
 }
@@ -540,6 +556,8 @@ void run_dense(Path path, const Source& src, const std::int32_t* order, int rows
     case Path::mma_int8_f16: return dispatch<PvF16>(make_params(PvF16::pv_tau), shape, stream);
     case Path::mma_fp8: return dispatch<PvFp8>(make_params(PvFp8::pv_tau), shape, stream);
     case Path::mma_int8: return dispatch<PvInt8>(make_params(PvInt8::pv_tau), shape, stream);
+    case Path::mma_fp4:
+      return run_dense_fp4_120a(src, order, rows, heads, ops, shape, k_default_fp4_pv_mode, out, stream);
   }
 }
 

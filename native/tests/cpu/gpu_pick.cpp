@@ -107,6 +107,19 @@ int main() {
     check::require(!gpu::supported(attn::Path::mma_fp8, rtx3090) && gpu::supported(attn::Path::mma_fp8, rtx4090) &&
                        gpu::supported(attn::Path::mma_int8_f16, rtx3090) && gpu::supported(attn::Path::mma_int8, rtx3090),
                    "supported(attn::Path) follows has_fp8");
+    check::require(!gpu::supported(attn::Path::mma_fp4, rtx3090) && !gpu::supported(attn::Path::mma_fp4, rtx4090) &&
+                       !gpu::supported(attn::Path::mma_fp4, h100) && !gpu::supported(attn::Path::mma_fp4, b200) &&
+                       gpu::supported(attn::Path::mma_fp4, rtx5090) && gpu::supported(attn::Path::mma_fp4, gb10),
+                   "supported(attn::Path::mma_fp4) allows strictly sm_120/sm_121");
+    const gpu::Overrides explicit_attn_fp4{.dense = attn::Path::mma_fp4, .sparse = attn::Path::mma_fp4};
+    check::require(gpu::name(gpu::pick(rtx5090, explicit_attn_fp4).precision) == "int8.base.mma_fp4.mma_fp4" &&
+                       gpu::name(gpu::pick(gb10, explicit_attn_fp4).precision) == "int8.base.mma_fp4.mma_fp4",
+                   "explicit attn=fp4 selects mma_fp4 on sm_120 and sm_121");
+    for (const gpu::Facts& non_sm120 : {rtx3090, rtx4090, h100, b200}) {
+      const std::string err = check::error_of([&] { gpu::pick(non_sm120, explicit_attn_fp4); });
+      check::require(err.find("attn-dense=fp4") != std::string::npos && err.find("Blackwell") != std::string::npos,
+                     "explicit attn=fp4 must fail cleanly outside sm_120/sm_121, got: " + err);
+    }
     check::require(gpu::supported(linear::Format::int4, linear::Path::base, rtx3090) &&
                        gpu::supported(linear::Format::int4, linear::Path::base, rtx4090) &&
                        !gpu::supported(linear::Format::int4, linear::Path::base, h100) &&

@@ -37,6 +37,14 @@ struct Buffers {
   std::uint16_t* keys = nullptr;
   std::int32_t* key_count = nullptr;
   std::uint32_t* unrouted = nullptr;
+  std::uint32_t* q_sf = nullptr;
+  std::uint32_t* k_sf = nullptr;
+  float* k_tile_s2 = nullptr;
+  std::uint32_t* v_sf = nullptr;
+  float* v_mean = nullptr;
+  std::uint32_t* summary_k_sf = nullptr;
+  float* summary_k_s2 = nullptr;
+  std::uint32_t* summary_v_sf = nullptr;
   std::size_t bytes = 0;
 };
 
@@ -61,5 +69,12 @@ void run_exact(const Dims& dims, const std::int32_t* query_permutation, const st
                __nv_bfloat16* out, cudaStream_t stream);
 void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& buffers,
                __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8 = false);
+
+void run_spark_fp4_120a(const Source& src, const Dims& dims, const std::int32_t* query_permutation,
+                        const std::int32_t* key_permutation, const std::int32_t* order, const Buffers& buffers,
+                        __nv_bfloat16* out, Fp4PvMode pv_mode, cudaStream_t stream);
+void run_exact_fp4_from_int8_120a(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order,
+                                  const Buffers& buffers, __nv_bfloat16* out, Fp4PvMode pv_mode, cudaStream_t stream,
+                                  bool v_already_fp8);
 
 }

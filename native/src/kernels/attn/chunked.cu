@@ -21,10 +21,12 @@ constexpr int warps = 8, threads = warps * 32;
 constexpr int vt_stride = tile / 4 + 1;  // 17 uint32 words per channel: bank-conflict-free 64x128 transpose
 
 __host__ __device__ constexpr bool is_8bit(Path path) { return path != Path::mma_int8_f16; }
-__host__ __device__ constexpr float dense_v_max(Path path) { return path == Path::mma_fp8 ? spark::fp8_v_max : 127.f; }
+__host__ __device__ constexpr float dense_v_max(Path path) {
+  return (path == Path::mma_fp8 || path == Path::mma_fp4) ? spark::fp8_v_max : 127.f;
+}
 
 __device__ __forceinline__ std::uint8_t dense_v_code(Path path, float x) {
-  if (path == Path::mma_fp8) {
+  if (path == Path::mma_fp8 || path == Path::mma_fp4) {
     const float clamped = fmaxf(-spark::fp8_v_max, fminf(spark::fp8_v_max, x));
     return __nv_cvt_float_to_fp8(clamped, __NV_SATFINITE, __NV_E4M3);
   }
@@ -861,7 +863,8 @@ __global__ void __launch_bounds__(threads)
 template <class Fn>
 void dispatch_dense_path(Path path, Fn&& fn) {
   switch (path) {
-    case Path::mma_fp8: fn(std::integral_constant<Path, Path::mma_fp8>{}); return;
+    case Path::mma_fp8:
+    case Path::mma_fp4: fn(std::integral_constant<Path, Path::mma_fp8>{}); return;
     case Path::mma_int8: fn(std::integral_constant<Path, Path::mma_int8>{}); return;
     case Path::mma_int8_f16: fn(std::integral_constant<Path, Path::mma_int8_f16>{}); return;
   }
@@ -1006,7 +1009,7 @@ void dense_finish_and_run(const DenseCtx& ctx, Shape shape, __nv_bfloat16* out, 
   }
   dense_save_stats_kernel<<<ctx.heads, head_dim, 0, stream>>>(
       ctx.ops.k_mean, ctx.v_peak_next, ctx.ops.v_scale, ctx.lagged_k_mean, ctx.lagged_v_peak,
-      !ctx.reuse_kv_stats && ctx.path == Path::mma_fp8, dense_v_max(ctx.path));
+      !ctx.reuse_kv_stats && (ctx.path == Path::mma_fp8 || ctx.path == Path::mma_fp4), dense_v_max(ctx.path));
   CUDA_CHECK(cudaGetLastError());
 
   if (ctx.reuse_kv_stats) {
@@ -1024,6 +1027,12 @@ void dense_finish_and_run(const DenseCtx& ctx, Shape shape, __nv_bfloat16* out, 
 
   Source src{};
   src.queries = ctx.queries;
+  if (ctx.path == Path::mma_fp4) {
+    repack_dense_int8_to_fp4_120a(ctx.ops, ctx.rows, ctx.heads, stream);
+    run_dense_fp4_120a(src, ctx.dense_order, ctx.rows, ctx.heads, ctx.ops,
+                       Shape{shape.warps > 8 ? 8 : shape.warps, 3}, Fp4PvMode::fp8, out, stream);
+    return;
+  }
   run_dense(ctx.path, src, ctx.dense_order, ctx.rows, ctx.heads, ctx.ops, shape, out, stream);
 }
 
@@ -1035,7 +1044,7 @@ SparkCtx spark_begin(Path path, int rows, int queries, int heads, int video_toke
                      float* lagged_v_peak, float* v_peak_next, cudaStream_t stream) {
   const spark::Dims dims = spark::make_dims(rows, queries, heads, video_tokens, topk);
   SparkCtx ctx{
-      .path = path, .is_fp8_v = (path == Path::mma_fp8) && ptx::device_has_fp8(),
+      .path = path, .is_fp8_v = (path == Path::mma_fp8 || path == Path::mma_fp4) && ptx::device_has_fp8(),
       .odd_cached = odd_cached, .has_lagged = has_lagged, .dims = dims, .b = spark::carve(workspace, dims),
       .workspace = workspace, .order = order, .q_samples = q_samples, .sample_slot = sample_slot,
       .sample_count = sample_count, .query_perm = query_perm, .key_perm = key_perm,

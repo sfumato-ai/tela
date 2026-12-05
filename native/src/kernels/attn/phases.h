@@ -47,7 +47,18 @@ struct DenseOperands {
   float* v_scale = nullptr;
   std::int8_t* q = nullptr;
   float* q_scale = nullptr;
+  float* k_tile_s2 = nullptr;
+  std::uint32_t* v_sf = nullptr;
+  float* v_mean = nullptr;
+  std::uint32_t* q_sf = nullptr;
 };
+
+enum class Fp4PvMode : std::uint8_t {
+  fp8,
+  fp4,
+};
+
+inline constexpr Fp4PvMode k_default_fp4_pv_mode = Fp4PvMode::fp4;
 
 struct Shape {
   int warps = 4, stages = 2;
@@ -62,6 +73,13 @@ void prepare_dense(Path path, const Source& src, const std::int32_t* order, int 
                    cudaStream_t stream);
 void run_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
                Shape shape, __nv_bfloat16* out, cudaStream_t stream);
+
+void prepare_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
+                            Fp4PvMode pv_mode, cudaStream_t stream);
+void run_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
+                        Shape shape, Fp4PvMode pv_mode, __nv_bfloat16* out, cudaStream_t stream);
+void repack_dense_int8_to_fp4_120a(const DenseOperands& ops, int rows, int heads, cudaStream_t stream);
+Shape pick_fp4_shape_120a(const Device& device, Fp4PvMode pv_mode);
 
 struct SparkArgs {
   int rows = 0, heads = 0;

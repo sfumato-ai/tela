@@ -145,6 +145,12 @@ int main() {
     const engine::Options qa = parse({"quant=attn=fp8"});
     require(qa.overrides.dense == attn::Path::mma_fp8 && qa.overrides.sparse == attn::Path::mma_fp8,
             "quant=attn=fp8 sets both dense and sparse");
+    const engine::Options qaf4 = parse({"quant=attn=fp4"});
+    require(qaf4.overrides.dense == attn::Path::mma_fp4 && qaf4.overrides.sparse == attn::Path::mma_fp4,
+            "quant=attn=fp4 sets both dense and sparse");
+    require(parse({"quant=attn-dense=fp4"}).overrides.dense == attn::Path::mma_fp4 &&
+                parse({"quant=attn-sparse=fp4"}).overrides.sparse == attn::Path::mma_fp4,
+            "quant=attn-dense=fp4 and quant=attn-sparse=fp4 parse cleanly");
     const engine::Options qai = parse({"quant=attn=int8"});
     require(qai.overrides.dense == attn::Path::mma_int8 && qai.overrides.sparse == attn::Path::mma_int8,
             "quant=attn=int8 sets both dense and sparse");
@@ -167,8 +173,8 @@ int main() {
                                   "quant=foo=int8", "quant=dit=int4", "quant=dit=fp4", "quant=dit=fp4a8", "quant=dit=nvfp4-a8",
                                   "quant=dense=fp8", "quant=sparse=fp8", "quant=vae-enc=fp16", "quant=vae-dec=int8",
                                   "quant=audio=fp32", "quant=attn=f16", "quant=vae-video-enc=fp4", "quant=vae-video-dec=fp4",
-                                  "quant=vae-video-dec=fp16", "quant=dit=fp8", "quant=attn-dense=fp4",
-                                  "quant=attn-dense=bf16", "quant=attn-sparse=f16", "quant=text=fp16"}) {
+                                  "quant=vae-video-dec=fp16", "quant=dit=fp8", "quant=attn-dense=bf16",
+                                  "quant=attn-sparse=f16", "quant=text=fp16"}) {
       expect_rejected(bad_quant, "quant");
     }
     require(preset_error("quant=vae-video-enc=fp16\nquant=attn-dense=int8\n").empty(), "quant works in preset files");

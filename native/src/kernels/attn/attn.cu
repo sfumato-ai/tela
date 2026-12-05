@@ -13,8 +13,8 @@ namespace h3::attn {
 namespace {
 
 void attend_routed(const Args& args, const Plan& plan, const Source& src, cudaStream_t stream) {
-  if (args.path != Path::mma_int8 && args.path != Path::mma_fp8)
-    throw std::runtime_error("attend: Spark plans run on mma_int8 or mma_fp8 only");
+  if (args.path != Path::mma_int8 && args.path != Path::mma_fp8 && args.path != Path::mma_fp4)
+    throw std::runtime_error("attend: Spark plans run on mma_int8, mma_fp8, or mma_fp4 only");
   const std::size_t need = spark_bytes(args.rows, args.heads);
   if (args.workspace_bytes < need) throw std::runtime_error("attend: workspace smaller than workspace_bytes()");
   const std::size_t qkv_bytes = std::size_t(args.rows) * 3 * args.heads * head_dim * 2;
@@ -38,7 +38,9 @@ Source source(const Args& args, int queries) {
 
 std::size_t workspace_bytes(Path path, int rows, int heads) {
   const std::size_t dense = dense_bytes(path, rows, heads);
-  return (path == Path::mma_int8 || path == Path::mma_fp8) ? std::max(dense, spark_bytes(rows, heads)) : dense;
+  return (path == Path::mma_int8 || path == Path::mma_fp8 || path == Path::mma_fp4)
+             ? std::max(dense, spark_bytes(rows, heads))
+             : dense;
 }
 
 void attend(const Args& args, const Plan& plan, cudaStream_t stream) {

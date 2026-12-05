@@ -357,8 +357,15 @@ void prepare(const Source& src, const std::int32_t* order, int rows, int heads, 
 
 std::size_t dense_bytes(Path path, int rows, int heads) {
   const std::size_t tiles = div_up(rows, tile), rows_p = tiles * tile, h = heads, eight = is_8bit(path);
-  return round_up(h * rows_p * head_dim, 256) + round_up(h * rows_p * head_dim * v_bytes(path), 256) + round_up(h * rows_p * 8, 256) +
-         round_up(h * tiles * head_dim * 4, 256) + round_up(h * head_dim * 4, 256) + eight * (round_up(h * tiles * head_dim * 4, 256) + round_up(h * head_dim * 4, 256));
+  std::size_t total = round_up(h * rows_p * head_dim, 256) + round_up(h * rows_p * head_dim * v_bytes(path), 256) +
+                      round_up(h * rows_p * 8, 256) + round_up(h * tiles * head_dim * 4, 256) +
+                      round_up(h * head_dim * 4, 256) +
+                      eight * (round_up(h * tiles * head_dim * 4, 256) + round_up(h * head_dim * 4, 256));
+  if (path == Path::mma_fp4) {
+    total += round_up(h * tiles * sizeof(float), 256) + round_up(h * tiles * head_dim * sizeof(std::uint32_t), 256) +
+             round_up(h * head_dim * sizeof(float), 256);
+  }
+  return total;
 }
 
 DenseOperands carve_dense(Path path, void* workspace, int rows, int heads) {
@@ -379,6 +386,11 @@ DenseOperands carve_dense(Path path, void* workspace, int rows, int heads) {
     ops.v_peak = reinterpret_cast<float*>(take(h * tiles * head_dim * 4));
     ops.v_scale = reinterpret_cast<float*>(take(h * head_dim * 4));
   }
+  if (path == Path::mma_fp4) {
+    ops.k_tile_s2 = reinterpret_cast<float*>(take(h * tiles * sizeof(float)));
+    ops.v_sf = reinterpret_cast<std::uint32_t*>(take(h * tiles * head_dim * sizeof(std::uint32_t)));
+    ops.v_mean = reinterpret_cast<float*>(take(h * head_dim * sizeof(float)));
+  }
   return ops;
 }
 
@@ -388,6 +400,8 @@ void prepare_dense(Path path, const Source& src, const std::int32_t* order, int 
     case Path::mma_int8_f16: return prepare<Path::mma_int8_f16>(src, order, rows, heads, ops, stream);
     case Path::mma_fp8: return prepare<Path::mma_fp8>(src, order, rows, heads, ops, stream);
     case Path::mma_int8: return prepare<Path::mma_int8>(src, order, rows, heads, ops, stream);
+    case Path::mma_fp4:
+      return prepare_dense_fp4_120a(src, order, rows, heads, ops, k_default_fp4_pv_mode, stream);
   }
 }
 

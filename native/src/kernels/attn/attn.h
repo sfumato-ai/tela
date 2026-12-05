@@ -16,9 +16,13 @@ enum class Path : std::uint8_t {
   mma_int8_f16,
   mma_fp8,
   mma_int8,
+  mma_fp4,
 };
 inline constexpr std::pair<std::string_view, Path> path_names[] = {
-    {"mma_int8_f16", Path::mma_int8_f16}, {"mma_fp8", Path::mma_fp8}, {"mma_int8", Path::mma_int8}};
+    {"mma_int8_f16", Path::mma_int8_f16},
+    {"mma_fp8", Path::mma_fp8},
+    {"mma_int8", Path::mma_int8},
+    {"mma_fp4", Path::mma_fp4}};
 
 enum class Keys : std::uint8_t {
   all,

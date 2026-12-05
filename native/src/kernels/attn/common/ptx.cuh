@@ -192,6 +192,29 @@ inline bool device_has_fp8() {
   return major * 10 + minor >= 89;
 }
 
+inline bool device_has_fp4() {
+  static std::atomic<std::uint64_t> checked{0}, has_mask{0};
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  if (dev >= 0 && dev < 64) {
+    const std::uint64_t bit = 1ull << dev;
+    if ((checked.load(std::memory_order_acquire) & bit) == 0) {
+      int major = 0, minor = 0;
+      CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+      CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+      const int cc = major * 10 + minor;
+      if (cc == 120 || cc == 121) has_mask.fetch_or(bit, std::memory_order_relaxed);
+      checked.fetch_or(bit, std::memory_order_release);
+    }
+    return (has_mask.load(std::memory_order_acquire) & bit) != 0;
+  }
+  int major = 0, minor = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+  const int cc = major * 10 + minor;
+  return cc == 120 || cc == 121;
+}
+
 template <auto Kernel, bool MaxCarveout = false>
 inline void configure_smem(int dyn_bytes) {
   static std::atomic<std::uint64_t> configured_mask{0};

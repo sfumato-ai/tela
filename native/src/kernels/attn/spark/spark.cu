@@ -102,6 +102,10 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
                        Path path, cudaStream_t stream) {
   const Dims dims = validate(src, a);
   const Buffers b = carve(workspace, dims);
+  if (path == Path::mma_fp4) {
+    run_spark_fp4_120a(src, dims, a.query_permutation, a.key_permutation, order, b, out, k_default_fp4_pv_mode, stream);
+    return;
+  }
   const bool is_fp8_v = (path == Path::mma_fp8) && ptx::device_has_fp8();
   if (src.input == Input::qkv) {
     CUDA_CHECK(cudaMemsetAsync(b.v_scale, 0, std::size_t(dims.heads) * head_dim * sizeof(float), stream));

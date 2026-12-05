@@ -35,7 +35,7 @@ Most open-source video and image generation still lives inside Python node graph
 
 - **Pre-calibrated drop-in weights on HuggingFace:** universal 11.8 GB [`MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) using Full-Hessian [HSVDQuant](https://arxiv.org/abs/2610.11315) + Hadamard-[GPTQ](https://arxiv.org/abs/2210.17323) and Blackwell 12.8 GB [`MiniMax-H3-NVFP4`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4) using [SmoothQuant](https://arxiv.org/abs/2211.10438) + [AWQ](https://arxiv.org/abs/2306.00978) + rank-32 [SVDQuant](https://arxiv.org/abs/2411.05007) + Full-Hessian Schur-Replay [GPTQ](https://arxiv.org/abs/2210.17323) + [Four Over Six](https://arxiv.org/abs/2512.02010). Both auto-select their runtime precision on load, with optional `dit=nvfp4a8` for 8-bit MXFP8 activations on the same NVFP4 checkpoint.
 - **Faster than ComfyUI 0.45 across every modality:** 2.4× to 3.2× faster cold boot and faster dense INT8 inference on RTX 4090, plus built-in [Spark](https://arxiv.org/abs/2611.24256) sparse attention and [TeaCache](https://arxiv.org/abs/2411.19108).
-- **Zero-spill CUDA/PTX kernels:** native Blackwell `NVFP4` and `NVFP4A8` (`sm_120`/`sm_121`), `W4A8` Tensor Core GEMMs, [SageAttention](https://arxiv.org/abs/2410.02367) FP8/INT8, [FlashAttention-2](https://arxiv.org/abs/2307.08691), and [SpargeAttn](https://arxiv.org/abs/2502.18137) PV-Skip.
+- **Zero-spill CUDA/PTX kernels:** native Blackwell `NVFP4` and `NVFP4A8` (`sm_120`/`sm_121`) GEMMs and [SageAttention3](https://arxiv.org/abs/2505.11594)-style micro-scaled NVFP4 attention, `W4A8` Tensor Core GEMMs, [SageAttention](https://arxiv.org/abs/2410.02367) FP8/INT8, [FlashAttention-2](https://arxiv.org/abs/2307.08691), and [SpargeAttn](https://arxiv.org/abs/2502.18137) PV-Skip.
 - **6 GB to 96 GB VRAM scaling & long video:** hugepage streaming down to 6 GB GPUs, flat-VRAM [MultiDiffusion](https://arxiv.org/abs/2302.08113) windowing up to 60 s+, decoder-free [pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) DWD, and native 16.82 MP stills via [Ostris 2D Image VAE](https://huggingface.co/ostris/ostris_h3_image_vae).
 - **Built for agents & real terminal UX:** single binary (`tela render`, `tela serve`, `tela doctor`, `tela quantize`), persistent HTTP server with warm [Qwen3-VL](https://huggingface.co/Qwen) KV prefix cache, Diffusers/Kohya LoRAs (`:fold`, `:branch`, `:ref`), ComfyUI-style `--name` zero-overwrite outputs, live [Kitty Graphics](https://sw.kovidgoyal.net/kitty/graphics-protocol/) HUD, and actionable GPU OOM process diagnostics.
 
@@ -63,6 +63,17 @@ All Blackwell numbers below were measured on a rented **NVIDIA RTX PRO 6000 Blac
 | **H3-Image `16.82 MP` Pure T2I** | `8.23 s` | **`7.33 s`** | `1.12×` | `21.6 GiB` | **`14.1 GiB`** (`−7.5 GiB`) | **`18.58 dB`** | **`0.824`** |
 
 Passing `--quant dit=nvfp4a8` on the exact same 12.83 GB NVFP4 checkpoint swaps in 8-bit `MXFP8` activations (`W4A8-FP`), lifting the 4-clip Ref2VA mean from `24.67` to **`25.43 dB`** PSNR (`0.815` to **`0.839`** SSIM) and `H3-Image` Pure T2I from `18.58` to **`20.50 dB`** PSNR (`0.824` to **`0.853`** SSIM) at the same `14.1` to `16.4 GiB` VRAM (`24.7` to `25.8 s` 3 s Ref2VA DiT). On full-character Night Car swap, NVFP4 reaches **`31.44 dB`** PSNR and **`0.959`** SSIM in `19.15 s` DiT at `16.57 GiB` VRAM.
+
+On Blackwell (`sm_120`/`sm_121`), passing `--quant attn=fp4` (or `attn-dense=fp4` / `attn-sparse=fp4`) replaces FP8 attention with micro-scaled NVFP4 `m16n8k64` kernels for both Dense and Spark-H3 Sparse attention. Each 128-dim head uses K/V channel centering, a 128-dim Hadamard rotation, and per-16-element `UE4M3` block scales with `0` register spills and `0 MiB` extra VRAM. Dense attention reaches **`837.3 TFLOPS`** (`1.44×` over `mma_fp8`, `31.7 ms` vs `45.6 ms` at 56 heads × 30,433 tokens), and Spark sparse attention drops from `20.7 ms` to **`15.9 ms`** (`1.30×`).
+
+Warm apples-to-apples **Ref2VA `crush` (`736×1312` · 73 f, `dit=nvfp4`, Pika `:branch`, RTX PRO 6000 Blackwell)**:
+
+| Attention Mode (`dit=nvfp4`) | DiT Time | Speedup | Wall Time | Peak VRAM | PSNR vs `fp8` ↑ | SSIM vs `fp8` ↑ |
+|---|---:|---:|---:|---:|---:|---:|
+| **Dense (`--spark off`) · `attn=fp8`** | `24.21 s` | `1.00×` | `30.11 s` | `18.16 GiB` | — | — |
+| **Dense (`--spark off`) · `attn=fp4`** | **`20.03 s`** | **`1.21×`** | **`25.76 s`** | **`18.16 GiB`** | **`23.10 dB`** | **`0.876`** |
+| **Spark (`--spark on`) · `attn=fp8`** | `19.60 s` | `1.00×` | `27.68 s` | `18.17 GiB` | — | — |
+| **Spark (`--spark on`) · `attn=fp4`** | **`17.39 s`** | **`1.13×`** | **`23.14 s`** | **`18.17 GiB`** | **`22.94 dB`** | **`0.875`** |
 
 ### RTX 4090 Duration Scaling & Built-In Spark `2d/20%`
 
