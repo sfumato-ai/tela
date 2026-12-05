@@ -709,9 +709,9 @@ __device__ __forceinline__ void add_svd_r32(std::uint8_t* smem_raw, const __nv_b
 }
 
 template <bool IsDualSwiGLU>
-__device__ __noinline__ void add_lowrank_bf16(std::uint8_t* smem_raw, const __nv_bfloat16* mid,
-                                              const __nv_bfloat16* up, int M, int N, int R, int bm, int bn,
-                                              float (&acc)[4][8][4]) {
+__device__ __forceinline__ void add_lowrank_bf16_inline(std::uint8_t* smem_raw, const __nv_bfloat16* mid,
+                                                        const __nv_bfloat16* up, int M, int N, int R, int bm, int bn,
+                                                        float (&acc)[4][8][4]) {
   const int tid = threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31;
   const int wm = warp >> 2, wn = warp & 3;
@@ -765,6 +765,13 @@ __device__ __noinline__ void add_lowrank_bf16(std::uint8_t* smem_raw, const __nv
     }
     __syncthreads();
   }
+}
+
+template <bool IsDualSwiGLU>
+__device__ __noinline__ void add_lowrank_bf16(std::uint8_t* smem_raw, const __nv_bfloat16* mid,
+                                              const __nv_bfloat16* up, int M, int N, int R, int bm, int bn,
+                                              float (&acc)[4][8][4]) {
+  add_lowrank_bf16_inline<IsDualSwiGLU>(smem_raw, mid, up, M, N, R, bm, bn, acc);
 }
 
 }

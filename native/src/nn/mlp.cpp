@@ -54,11 +54,12 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
       mlp.act == Activation::swiglu && linear::is_quantized(fc1.format) && fc1.format == fc2.format &&
       fc1.path == fc2.path && (fc2.in_features() % 128 == 0) &&
       (fc1.format == linear::Format::int8 || fc1.w.bias == nullptr);
+  constexpr int k_max_fused_branches = 4;
   auto branch_fusable = [](std::span<const lora::Factors> br) noexcept {
     int n_active = 0;
     for (const lora::Factors& f : br) {
       if (f.rank <= 0 || f.scale == 0.f) continue;
-      if (f.rank % 8 != 0 || ++n_active > 4) return false;
+      if (f.rank % 8 != 0 || ++n_active > k_max_fused_branches) return false;
     }
     return true;
   };
@@ -152,10 +153,10 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
     Tensor<const __nv_bfloat16> fc2_plain{};
     if (use_fused_sq) {
       if (c.record_perf) perf::state().swiglu_quant.hit(true);
-      linear::SwiGLUBranch sq_branches[4]{};
+      linear::SwiGLUBranch sq_branches[k_max_fused_branches]{};
       const int n_br = fc1.has_branch()
-                           ? lora::branch_down(fc1.branch, fc1_in.plain.data, n, in_cols, fc1_br_ws.data, sq_branches, 4,
-                                               c.stream)
+                           ? lora::branch_down(fc1.branch, fc1_in.plain.data, n, in_cols, fc1_br_ws.data, sq_branches,
+                                               k_max_fused_branches, c.stream)
                            : 0;
       __nv_bfloat16* sq_act_out = sq_emit_act ? act_buf.data : nullptr;
       fc2_in = (fc1.path == linear::Path::w4a8)
@@ -175,8 +176,9 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
             false, sq_reason, fc1.format == linear::Format::int4 && !c.tap.active() && (sq_256 || !fc2.has_branch()) && !chunk_post_fc2);
       }
       if (fc1.format == linear::Format::nvfp4 && fc1.has_branch()) {
-        linear::SwiGLUBranch br[4]{};
-        const int n_br = lora::branch_down(fc1.branch, fc1_in.plain.data, n, in_cols, fc1_br_ws.data, br, 4, c.stream);
+        linear::SwiGLUBranch br[k_max_fused_branches]{};
+        const int n_br = lora::branch_down(fc1.branch, fc1_in.plain.data, n, in_cols, fc1_br_ws.data, br,
+                                           k_max_fused_branches, c.stream);
         linear::nvfp4::multiply_swiglu(fc1_in.coded, fc1.w, act_buf.data, c.stream, fc1.path, br, n_br);
       } else {
         linear::multiply_swiglu(fc1.format, fc1.path, fc1_in.coded, fc1.w, act_buf.data, c.stream);

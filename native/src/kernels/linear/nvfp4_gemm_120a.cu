@@ -474,63 +474,16 @@ __device__ __forceinline__ void run_a8_mainloop(SmemA8Main& main, const std::uin
   __syncthreads();
 }
 
-template <bool IsDualSwiGLU>
-__device__ __forceinline__ void add_branch_bf16(std::uint8_t* smem_raw, const __nv_bfloat16* mid,
-                                                const __nv_bfloat16* up, int M, int N, int R, int bm, int bn,
-                                                float (&acc)[4][8][4]) {
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5, lane = tid & 31;
-  const int wm = warp >> 2, wn = warp & 3;
-  const int n_half = N >> 1;
-  std::uint8_t* sT = smem_raw;
-  std::uint8_t* sL = smem_raw + 8192;
-
-#pragma unroll 1
-  for (int rk = 0; rk < R; rk += 32) {
+template <bool IsDualSwiGLU, bool HasBranch>
+__device__ __forceinline__ void add_branches(std::uint8_t* smem_raw, const SwiGLUBranch (&branches)[k_max_branches],
+                                             int branch_count, int M, int N, int bm, int bn, float (&acc)[4][8][4]) {
+  if constexpr (HasBranch) {
 #pragma unroll
-    for (int it = 0; it < 2; ++it) {
-      const int idx = tid + it * k_threads, row = idx >> 2, chunk = idx & 3;
-      const int g_row = bm + row, col = rk + chunk * 8;
-      const bool pred = (g_row < M) && (col < R);
-      int4::detail::cp_async_cg_16(sT + int4::detail::swizzle64_offset(row, chunk),
-                                   mid + std::size_t(min(g_row, M - 1)) * R + (pred ? col : 0), pred);
+    for (int bi = 0; bi < k_max_branches; ++bi) {
+      if (bi < branch_count)
+        w4a8::detail::add_lowrank_bf16_inline<IsDualSwiGLU>(smem_raw, branches[bi].mid, branches[bi].up, M, N,
+                                                            branches[bi].rank, bm, bn, acc);
     }
-#pragma unroll
-    for (int it = 0; it < 4; ++it) {
-      const int idx = tid + it * k_threads, row = idx >> 2, chunk = idx & 3;
-      const int g_row = w4a8::detail::map_n_row<IsDualSwiGLU>(bn, n_half, row);
-      const int col = rk + chunk * 8;
-      const bool pred = w4a8::detail::valid_n_row<IsDualSwiGLU>(bn, N, n_half, row) && (col < R);
-      int4::detail::cp_async_cg_16(sL + int4::detail::swizzle64_offset(row, chunk),
-                                   up + std::size_t(min(g_row, N - 1)) * R + (pred ? col : 0), pred);
-    }
-    int4::detail::cp_async_commit();
-    int4::detail::cp_async_wait<0>();
-    __syncthreads();
-
-#pragma unroll 1
-    for (int ks = 0; ks < 2; ++ks) {
-#pragma unroll
-      for (int ni2 = 0; ni2 < 4; ++ni2) {
-        const int b_base = w4a8::detail::warp_n_base<IsDualSwiGLU>(wn, ni2 * 2);
-        const int br = b_base + (lane & 7) + ((lane & 16) >> 1);
-        std::uint32_t lb00, lb10, lb01, lb11;
-        int4::detail::ldmatrix_x4(lb00, lb10, lb01, lb11,
-                                  sL + int4::detail::swizzle64_offset(br, ks * 2 + ((lane >> 3) & 1)));
-        const int n0 = ni2 * 2, n1 = n0 + 1;
-#pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-          std::uint32_t a0, a1, a2, a3;
-          const int ra = wm * 64 + mi * 16 + (lane & 15);
-          int4::detail::ldmatrix_x4(a0, a1, a2, a3, sT + int4::detail::swizzle64_offset(ra, ks * 2 + (lane >> 4)));
-          int4::detail::mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3], a0, a1, a2,
-                                          a3, lb00, lb10);
-          int4::detail::mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3], a0, a1, a2,
-                                          a3, lb01, lb11);
-        }
-      }
-    }
-    __syncthreads();
   }
 }
 
@@ -747,14 +700,7 @@ __global__ void __launch_bounds__(k_threads, 1) nvfp4_gemm_kernel(GemmArgs a) {
   }
   if (a.rank == k_default_rank && a.lora_t != nullptr && a.lora_up != nullptr)
     w4a8::detail::add_svd_r32<k_dual>(smem_raw, a.lora_t, a.lora_up, a.M, a.N, bm, bn, acc);
-  if constexpr (HasBranch) {
-#pragma unroll
-    for (int bi = 0; bi < k_max_branches; ++bi) {
-      if (bi < a.branch_count)
-        add_branch_bf16<k_dual>(smem_raw, a.branches[bi].mid, a.branches[bi].up, a.M, a.N,
-                                a.branches[bi].rank, bm, bn, acc);
-    }
-  }
+  add_branches<k_dual, HasBranch>(smem_raw, a.branches, a.branch_count, a.M, a.N, bm, bn, acc);
 
   store_epilogue<Epilogue, HasBias>(sm.epi.buf, acc, a.bias, a.y, a.gate, a.M, a.N, bm, bn, tid, wm, wn, gid, t4);
 }
@@ -792,14 +738,7 @@ __global__ void __launch_bounds__(k_threads, 1) nvfp4a8_gemm_kernel(GemmA8Args a
 
   if (a.rank == k_default_rank && a.lora_t != nullptr && a.lora_up != nullptr)
     w4a8::detail::add_svd_r32<k_dual>(smem_raw, a.lora_t, a.lora_up, a.M, a.N, bm, bn, acc);
-  if constexpr (HasBranch) {
-#pragma unroll
-    for (int bi = 0; bi < k_max_branches; ++bi) {
-      if (bi < a.branch_count)
-        add_branch_bf16<k_dual>(smem_raw, a.branches[bi].mid, a.branches[bi].up, a.M, a.N,
-                                a.branches[bi].rank, bm, bn, acc);
-    }
-  }
+  add_branches<k_dual, HasBranch>(smem_raw, a.branches, a.branch_count, a.M, a.N, bm, bn, acc);
 
   store_epilogue<Epilogue, HasBias>(sm.epi.buf, acc, a.bias, a.y, a.gate, a.M, a.N, bm, bn, tid, wm, wn, gid, t4);
 }

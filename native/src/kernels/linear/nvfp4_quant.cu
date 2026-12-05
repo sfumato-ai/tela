@@ -195,6 +195,21 @@ __device__ __forceinline__ void store_packed_sf4(std::uint8_t sf_code, int b, in
   }
 }
 
+template <bool kHadamard16>
+__device__ __forceinline__ void apply_smooth_hadamard16(float (&a)[8], float (&c)[8],
+                                                        const __nv_bfloat16* smooth_scale, int col, float (&v)[16]) {
+  if (smooth_scale) {
+    float s0[8], s1[8];
+    unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col)), s0);
+    unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col + 8)), s1);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { a[j] /= s0[j]; c[j] /= s1[j]; }
+  }
+#pragma unroll
+  for (int j = 0; j < 8; ++j) { v[j] = a[j]; v[j + 8] = c[j]; }
+  if constexpr (kHadamard16) hadamard16(v);
+}
+
 template <bool kHadamard16, bool kWriteSwiglu = false>
 __device__ __forceinline__ void load_block16(Input input, const __nv_bfloat16* x,
                                              const __nv_bfloat16* smooth_scale, __nv_bfloat16* swiglu_out, int row,
@@ -209,16 +224,7 @@ __device__ __forceinline__ void load_block16(Input input, const __nv_bfloat16* x
     *reinterpret_cast<uint4*>(swiglu_out + std::size_t(row) * cols + col) = r0;
     *reinterpret_cast<uint4*>(swiglu_out + std::size_t(row) * cols + col + 8) = r1;
   }
-  if (smooth_scale) {
-    float s0[8], s1[8];
-    unpack_bf16(*reinterpret_cast<const uint4*>(smooth_scale + col), s0);
-    unpack_bf16(*reinterpret_cast<const uint4*>(smooth_scale + col + 8), s1);
-#pragma unroll
-    for (int j = 0; j < 8; ++j) { a[j] /= s0[j]; c[j] /= s1[j]; }
-  }
-#pragma unroll
-  for (int j = 0; j < 8; ++j) { v[j] = a[j]; v[j + 8] = c[j]; }
-  if constexpr (kHadamard16) hadamard16(v);
+  apply_smooth_hadamard16<kHadamard16>(a, c, smooth_scale, col, v);
 }
 
 template <bool kHadamard16, int kBlocksPerThread, bool kWriteSwiglu>
@@ -252,7 +258,7 @@ __global__ void __launch_bounds__(k_fast_threads, kBlocksPerThread == 1 ? 2 : 1)
     return;
   }
 
-  // Pack cached BF16 pairs in uint4 (16 regs vs 32 f32 regs) to keep 2 CTAs/SM and 0 spills for K<=16384.
+  // Pack cached BF16 pairs in uint4 (16 regs vs 32 f32 regs) to keep 0 spills for K<=16384.
   uint4 cached[kBlocksPerThread][2];
   float row_max = 0.0f;
 #pragma unroll
@@ -260,26 +266,15 @@ __global__ void __launch_bounds__(k_fast_threads, kBlocksPerThread == 1 ? 2 : 1)
     const int b = p * k_fast_threads + tid;
     if (b < blocks_per_row) {
       const int col = b * 16;
-      float v[16];
+      float v[16], a[8], c[8];
       if (input == Input::plain) {
         const uint4 r0 = *reinterpret_cast<const uint4*>(x + std::size_t(row) * cols + col);
         const uint4 r1 = *reinterpret_cast<const uint4*>(x + std::size_t(row) * cols + col + 8);
         cached[p][0] = r0;
         cached[p][1] = r1;
-        float a[8], c[8];
         unpack_bf16(r0, a);
         unpack_bf16(r1, c);
-        if (smooth_scale) {
-          float s0[8], s1[8];
-          unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col)), s0);
-          unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col + 8)), s1);
-#pragma unroll
-          for (int j = 0; j < 8; ++j) { a[j] /= s0[j]; c[j] /= s1[j]; }
-        }
-#pragma unroll
-        for (int j = 0; j < 8; ++j) { v[j] = a[j]; v[j + 8] = c[j]; }
       } else {
-        float a[8], c[8];
         read_input8(input, x, row, col, cols, a);
         read_input8(input, x, row, col + 8, cols, c);
         uint4 r0, r1;
@@ -291,17 +286,8 @@ __global__ void __launch_bounds__(k_fast_threads, kBlocksPerThread == 1 ? 2 : 1)
           *reinterpret_cast<uint4*>(swiglu_out + std::size_t(row) * cols + col) = r0;
           *reinterpret_cast<uint4*>(swiglu_out + std::size_t(row) * cols + col + 8) = r1;
         }
-        if (smooth_scale) {
-          float s0[8], s1[8];
-          unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col)), s0);
-          unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col + 8)), s1);
-#pragma unroll
-          for (int j = 0; j < 8; ++j) { a[j] /= s0[j]; c[j] /= s1[j]; }
-        }
-#pragma unroll
-        for (int j = 0; j < 8; ++j) { v[j] = a[j]; v[j + 8] = c[j]; }
       }
-      if constexpr (kHadamard16) hadamard16(v);
+      apply_smooth_hadamard16<kHadamard16>(a, c, smooth_scale, col, v);
       row_max = block16_amax(v, row_max);
     }
   }
@@ -318,16 +304,7 @@ __global__ void __launch_bounds__(k_fast_threads, kBlocksPerThread == 1 ? 2 : 1)
         float v[16], a[8], c[8];
         unpack_bf16(cached[p][0], a);
         unpack_bf16(cached[p][1], c);
-        if (smooth_scale) {
-          float s0[8], s1[8];
-          unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col)), s0);
-          unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col + 8)), s1);
-#pragma unroll
-          for (int j = 0; j < 8; ++j) { a[j] /= s0[j]; c[j] /= s1[j]; }
-        }
-#pragma unroll
-        for (int j = 0; j < 8; ++j) { v[j] = a[j]; v[j + 8] = c[j]; }
-        if constexpr (kHadamard16) hadamard16(v);
+        apply_smooth_hadamard16<kHadamard16>(a, c, smooth_scale, col, v);
         sf = quantize_block16<true>(v, s2, row_codes + b * 8);
       }
       store_packed_sf4(sf, b, k64_blocks, row, rows, s_stride, packed_sfs);
