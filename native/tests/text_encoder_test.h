@@ -1,5 +1,3 @@
-// What the text encoder's L1 tests share: R3-CAP's dumps of the reference encode (crush at 0.5 and 0.92 MP), te-4's
-// FP32 oracle and the reference's distance to it (the bars), and rel L2 by row group.
 #pragma once
 
 #include "check.h"
@@ -19,7 +17,6 @@ namespace te_test {
 
 inline const char* const cases[] = {"crush-05mp", "crush-092mp"};
 
-// The 32B checkpoint: $H3_TE_CHECKPOINT, else under models_dir(); a missing one skips the test.
 inline std::filesystem::path checkpoint() {
   if (const std::string path = h3::os::env_var("H3_TE_CHECKPOINT"); !path.empty()) {
     if (std::filesystem::exists(path)) return path;
@@ -28,13 +25,10 @@ inline std::filesystem::path checkpoint() {
   return check::model("text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors");
 }
 
-// Files of this source tree (the tokenizer assets, te-4's bar file, the eval prompts).
 inline std::filesystem::path repo(const std::filesystem::path& relative) {
   return std::filesystem::path(__FILE__).lexically_normal().parent_path().parent_path().parent_path() / relative;
 }
 
-// Bar file: per case, per test ("layer0", "layer1", "layer48", "layer49", "final"), the reference's rel
-// L2 to the FP32 oracle over all rows ("all"), the vision rows and the text rows.
 inline double bar(const std::string& name, const std::string& test, const std::string& group) {
   std::ifstream file(repo("results/R3-TE/reference-errors.json"));
   if (!file) throw check::Skip{"no results/R3-TE/reference-errors.json (te-4)"};
@@ -45,7 +39,6 @@ struct Distance {
   double all = 0, vision = 0, text = 0;
 };
 
-// rel L2 of got against want ([rows, width]), over all rows and split by the dump's vision mask.
 template <class A, class B>
 Distance rel_l2(const std::vector<A>& got, const std::vector<B>& want, const std::vector<std::uint8_t>& is_vision, int width) {
   double d[3] = {}, n[3] = {};

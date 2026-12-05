@@ -1,11 +1,3 @@
-// L1: one DiT block, teacher-forced on S1-01's dumps of the reference render (crush, 0.5 MP): a dumped x_in, the step's
-// curve rows and RoPE table in, our x_out out. Two references: the render as shipped (dense steps on Sage) and the same
-// render with dense attention on SDPA (S1-01's spread run). Weights as the render used them: the linears merged with Pika
-// and the Realism Slider (package 01's capture), norms and AdaLN from the checkpoint (no LoRA touches them).
-// The bar is L0's rule lifted to a block: our distance to the FP32 block oracle (tools/capture/block_oracle.py,
-// the same block in FP32 from the same input) must not exceed the reference's own. A distance between two
-// implementations is not a bar: two independent errors add, so a third implementation of the same quality sits about
-// sqrt(2) times one error from either. Every case is printed, the distance to the reference included, before the verdict.
 #include "check.h"
 #include "core/check.h"
 #include "core/safetensors.h"
@@ -25,10 +17,7 @@ namespace {
 
 using namespace h3;
 
-// Blocks with captured merged weights; per reference, its dump and the dense steps it holds.
 constexpr int tested_blocks[] = {0, 49};
-// The render as shipped (dense steps on Sage) is the reference the bar is taken from; the SDPA run gives a second input
-// and a more exact neighbour, printed for context.
 struct Reference {
   const char* name;
   const char* dump;
@@ -38,8 +27,6 @@ struct Reference {
 const Reference references[] = {{"sage", "S1-01/h5-dumps/crush05-dump/dump", {0, 1, 2, 5}, true},
                                 {"sdpa", "S1-01/h6-spread/B-sdpa/dump", {0}, false}};
 
-// The dumps hold rows in ComfyUI's packed order and the engine stores them grouped by kind; engine_row maps one
-// to the other, so each [rows, width] tensor is moved row by row on the way in and on the way out.
 template <class T>
 std::vector<T> reorder(const layout::Layout& layout, const std::vector<T>& rows, bool is_to_engine) {
   const std::size_t width = rows.size() / layout.rows;
@@ -122,7 +109,6 @@ int main() {
       for (const Reference& reference : references) {
         const std::filesystem::path dumps = check::data(reference.dump);
         for (int step : reference.steps) {
-          // The step's curve rows and RoPE table are the same in both references (identical inputs at these steps).
           const std::filesystem::path at = dumps / ("step" + std::to_string(step));
           const Safetensors dump(at / ("block" + std::to_string(block) + ".safetensors"));
           const Safetensors tables(tables_dump / ("step" + std::to_string(step)) / "step.safetensors");

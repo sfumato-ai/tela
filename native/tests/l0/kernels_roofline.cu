@@ -222,7 +222,6 @@ LtShapeResult bench_cublaslt_best16(cublasLtHandle_t lt, void* d_ws, std::size_t
   if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b)) != CUBLAS_STATUS_SUCCESS)
     std::abort();
 
-  // Column-major TN: A is (K, N) transposed -> (N, K), B is (K, M), C is (N, M).
   if (cublasLtMatrixLayoutCreate(&lay_a, ab_type, k, n, k) != CUBLAS_STATUS_SUCCESS) std::abort();
   if (cublasLtMatrixLayoutCreate(&lay_b, ab_type, k, m, k) != CUBLAS_STATUS_SUCCESS) std::abort();
   if (cublasLtMatrixLayoutCreate(&lay_c, cd_type, n, m, n) != CUBLAS_STATUS_SUCCESS) std::abort();
@@ -332,7 +331,6 @@ Ceilings measure_ceilings(cudaStream_t stream) {
   c.bus_bits = bus_bits;
   c.theoretical_bw_gbps = 2.0 * double(mem_khz) * 1e3 * (double(bus_bits) / 8.0) / 1e9;
 
-  // STREAM HBM measurements
   const std::size_t read_bytes = 512ull << 20;
   const std::size_t copy_bytes = 256ull << 20;
   DevMem d_buf0(read_bytes);
@@ -345,7 +343,6 @@ Ceilings measure_ceilings(cudaStream_t stream) {
   const int grid = c.sms * 16;
   Event ev0, ev1;
 
-  // Boost GPU clocks and measure float4 Read-Only (512 MiB)
   for (int i = 0; i < 20; ++i)
     stream_read_f4_kernel<<<grid, 256, 0, stream>>>(d_buf0.as<float4>(), read_bytes / sizeof(float4), d_sink.as<float>());
   CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -358,7 +355,6 @@ Ceilings measure_ceilings(cudaStream_t stream) {
   CUDA_CHECK(cudaEventElapsedTime(&ms, ev0.e, ev1.e));
   c.hbm_read_gbps = (double(read_bytes) * 30.0) / (double(ms) * 1e6);
 
-  // float4 Copy (256 MiB -> 256 MiB = 512 MiB moved)
   for (int i = 0; i < 20; ++i)
     stream_copy_f4_kernel<<<grid, 256, 0, stream>>>(d_buf0.as<float4>(), d_buf1.as<float4>(),
                                                     copy_bytes / sizeof(float4));
@@ -372,7 +368,6 @@ Ceilings measure_ceilings(cudaStream_t stream) {
   CUDA_CHECK(cudaEventElapsedTime(&ms, ev0.e, ev1.e));
   c.hbm_copy_gbps = (double(copy_bytes) * 2.0 * 30.0) / (double(ms) * 1e6);
 
-  // cudaMemcpyAsync D2D (256 MiB -> 256 MiB = 512 MiB moved)
   for (int i = 0; i < 20; ++i)
     CUDA_CHECK(cudaMemcpyAsync(d_buf1.ptr, d_buf0.ptr, copy_bytes, cudaMemcpyDeviceToDevice, stream));
   CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -384,11 +379,9 @@ Ceilings measure_ceilings(cudaStream_t stream) {
   CUDA_CHECK(cudaEventElapsedTime(&ms, ev0.e, ev1.e));
   c.hbm_d2d_gbps = (double(copy_bytes) * 2.0 * 30.0) / (double(ms) * 1e6);
 
-  // Release STREAM buffers before cuBLASLt buffers
   d_buf0 = DevMem();
   d_buf1 = DevMem();
 
-  // cuBLASLt top-16 heuristics at DiT shapes
   cublasLtHandle_t lt = nullptr;
   if (cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS) std::abort();
   const std::size_t ws_bytes = 64ull << 20;
@@ -408,7 +401,6 @@ Ceilings measure_ceilings(cudaStream_t stream) {
 
   for (const auto& s : shapes) {
     const int m = s[0], n = s[1], k = s[2];
-    // INT8 (INT32 acc)
     fill_pattern(d_a.ptr, std::size_t(n) * k, 0x10101010u, stream);
     fill_pattern(d_b.ptr, std::size_t(m) * k, 0x20202020u, stream);
     auto r_i8 = bench_cublaslt_best16(lt, d_ws.ptr, ws_bytes, d_a.ptr, d_b.ptr, d_c.ptr, stream, "INT8 (INT32 acc)", m,
@@ -416,7 +408,6 @@ Ceilings measure_ceilings(cudaStream_t stream) {
     c.tc_int8_tops = std::max(c.tc_int8_tops, r_i8.best_tflops);
     lt_rows.push_back(r_i8);
 
-    // FP16 (FP16 acc)
     fill_f16(d_a.ptr, std::size_t(n) * k, 0.25f, stream);
     fill_f16(d_b.ptr, std::size_t(m) * k, 0.25f, stream);
     auto r_f16_16 = bench_cublaslt_best16(lt, d_ws.ptr, ws_bytes, d_a.ptr, d_b.ptr, d_c.ptr, stream, "FP16 (FP16 acc)",
@@ -424,13 +415,11 @@ Ceilings measure_ceilings(cudaStream_t stream) {
     c.tc_fp16_16_tf = std::max(c.tc_fp16_16_tf, r_f16_16.best_tflops);
     lt_rows.push_back(r_f16_16);
 
-    // FP16 (FP32 acc)
     auto r_f16_32 = bench_cublaslt_best16(lt, d_ws.ptr, ws_bytes, d_a.ptr, d_b.ptr, d_c.ptr, stream, "FP16 (FP32 acc)",
                                           m, n, k, CUDA_R_16F, CUDA_R_16F, CUBLAS_COMPUTE_32F, CUDA_R_32F);
     c.tc_fp16_32_tf = std::max(c.tc_fp16_32_tf, r_f16_32.best_tflops);
     lt_rows.push_back(r_f16_32);
 
-    // BF16 (FP32 acc)
     fill_bf16(d_a.ptr, std::size_t(n) * k, 0.25f, stream);
     fill_bf16(d_b.ptr, std::size_t(m) * k, 0.25f, stream);
     auto r_bf16 = bench_cublaslt_best16(lt, d_ws.ptr, ws_bytes, d_a.ptr, d_b.ptr, d_c.ptr, stream, "BF16 (FP32 acc)", m,
@@ -438,7 +427,6 @@ Ceilings measure_ceilings(cudaStream_t stream) {
     c.tc_bf16_tf = std::max(c.tc_bf16_tf, r_bf16.best_tflops);
     lt_rows.push_back(r_bf16);
 
-    // TF32 (FP32)
     fill_f32(d_a.ptr, std::size_t(n) * k, 0.25f, stream);
     fill_f32(d_b.ptr, std::size_t(m) * k, 0.25f, stream);
     auto r_tf32 = bench_cublaslt_best16(lt, d_ws.ptr, ws_bytes, d_a.ptr, d_b.ptr, d_c.ptr, stream, "TF32 (FP32 acc)", m,
@@ -499,11 +487,9 @@ Timing3 measure_kernel_3way(int n_slots, cudaStream_t stream, const std::functio
   const int calls_per_graph = n_slots * 2;
   Event ev0, ev1;
 
-  // Warmup eager outside capture (initializes any lazy handles / smem attributes)
   for (int i = 0; i < std::min(n_slots, 4); ++i) launch(i % n_slots, stream);
   CUDA_CHECK(cudaStreamSynchronize(stream));
 
-  // Measure single-call ballpark to size timed repetitions (~40 ms target)
   CUDA_CHECK(cudaEventRecord(ev0.e, stream));
   launch(0, stream);
   CUDA_CHECK(cudaEventRecord(ev1.e, stream));
@@ -513,7 +499,6 @@ Timing3 measure_kernel_3way(int n_slots, cudaStream_t stream, const std::functio
   const double probe_graph_ms = std::max(0.05, double(probe_ms) * calls_per_graph);
   const int graph_reps = std::clamp(int(std::ceil(40.0 / probe_graph_ms)), 1, 12);
 
-  // 1. Cold-L2 CUDA Graph (rotating slots)
   cudaGraph_t g_cold = nullptr;
   cudaGraphExec_t exec_cold = nullptr;
   CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
@@ -537,7 +522,6 @@ Timing3 measure_kernel_3way(int n_slots, cudaStream_t stream, const std::functio
     t.graph_ok = false;
   }
 
-  // 2. Warm-L2 CUDA Graph (slot 0 repeated)
   const int warm_calls = std::min(calls_per_graph, 16);
   const int warm_reps = std::clamp(int(std::ceil(25.0 / std::max(0.05, double(probe_ms) * warm_calls))), 1, 12);
   cudaGraph_t g_warm = nullptr;
@@ -561,7 +545,6 @@ Timing3 measure_kernel_3way(int n_slots, cudaStream_t stream, const std::functio
     cudaGraphDestroy(g_warm);
   }
 
-  // 3. Eager Stream (rotating slots)
   const int eager_reps = std::min(graph_reps, 4);
   CUDA_CHECK(cudaEventRecord(ev0.e, stream));
   for (int r = 0; r < eager_reps; ++r)
@@ -671,11 +654,7 @@ int main(int argc, char** argv) {
     tc_rows.push_back(r);
   };
 
-  // =========================================================================
-  // HBM-BOUND KERNELS
-  // =========================================================================
 
-  // 1. norm::row_norm_bf16 (16384x2048, 16384x1024)
   for (int cols : {2048, 1024}) {
     const int rows = 16384;
     const std::string shape = std::to_string(rows) + "x" + std::to_string(cols);
@@ -693,7 +672,6 @@ int main(int argc, char** argv) {
     record_hbm(name, shape, 2ull * rows * cols * sizeof(__nv_bfloat16), t);
   }
 
-  // 2. norm::row_norm_f16 (16384x1024)
   if (want_kernel(filter, "norm::row_norm_f16")) {
     const int rows = 16384, cols = 1024;
     const std::size_t elem_bytes = align256(std::size_t(rows) * cols * sizeof(__half));
@@ -708,7 +686,6 @@ int main(int argc, char** argv) {
     record_hbm("norm::row_norm_f16", "16384x1024", 2ull * rows * cols * sizeof(__half), t);
   }
 
-  // 3. norm::modulate_bf16 (16384x5376)
   if (want_kernel(filter, "norm::modulate_bf16")) {
     const int rows = 16384, cols = 5376;
     const std::size_t elem_bytes = align256(std::size_t(rows) * cols * sizeof(__nv_bfloat16));
@@ -730,7 +707,6 @@ int main(int argc, char** argv) {
     record_hbm("norm::modulate_bf16", "16384x5376", 2ull * rows * cols * sizeof(__nv_bfloat16), t);
   }
 
-  // 4. norm::gate_bf16 (16384x5376)
   if (want_kernel(filter, "norm::gate_bf16")) {
     const int rows = 16384, cols = 5376;
     const std::size_t elem_bytes = align256(std::size_t(rows) * cols * sizeof(__nv_bfloat16));
@@ -749,7 +725,6 @@ int main(int argc, char** argv) {
     record_hbm("norm::gate_bf16", "16384x5376", 3ull * rows * cols * sizeof(__nv_bfloat16), t);
   }
 
-  // 5. norm::act_inplace_silu (16384x5376)
   if (want_kernel(filter, "norm::act_inplace_silu")) {
     const int rows = 16384, cols = 5376;
     const std::size_t count = std::size_t(rows) * cols;
@@ -763,7 +738,6 @@ int main(int argc, char** argv) {
     record_hbm("norm::act_inplace_silu", "16384x5376", 2ull * count * sizeof(__nv_bfloat16), t);
   }
 
-  // 6. norm::gate_broadcast (16384x5376)
   if (want_kernel(filter, "norm::gate_broadcast")) {
     const int rows = 16384, cols = 5376;
     const std::size_t elem_bytes = align256(std::size_t(rows) * cols * sizeof(__nv_bfloat16));
@@ -779,7 +753,6 @@ int main(int argc, char** argv) {
     record_hbm("norm::gate_broadcast", "16384x5376", 3ull * rows * cols * sizeof(__nv_bfloat16), t);
   }
 
-  // 7. bf16::swiglu (16384x14336)
   if (want_kernel(filter, "bf16::swiglu")) {
     const int rows = 16384, cols = 14336;
     const std::size_t in_bytes = align256(std::size_t(rows) * (2 * cols) * sizeof(__nv_bfloat16));
@@ -794,7 +767,6 @@ int main(int argc, char** argv) {
     record_hbm("bf16::swiglu", "16384x14336", 3ull * rows * cols * sizeof(__nv_bfloat16), t);
   }
 
-  // 8. linear::int8::quantize_rows (16384x5376, 16384x14336)
   for (int cols : {5376, 14336}) {
     const int rows = 16384;
     const std::string name = "linear::int8::quantize_rows";
@@ -812,7 +784,6 @@ int main(int argc, char** argv) {
     record_hbm(name, shape, std::size_t(rows) * cols * 3 + std::size_t(rows) * 4, t);
   }
 
-  // 9. linear::int8::quantize_norm_rows (16384x5376, no-residual & with-residual)
   for (bool has_res : {false, true}) {
     const int rows = 16384, cols = 5376;
     const std::string name = has_res ? "linear::int8::quantize_norm_rows(+res)" : "linear::int8::quantize_norm_rows";
@@ -850,7 +821,6 @@ int main(int argc, char** argv) {
     record_hbm(name, "16384x5376", bytes, t);
   }
 
-  // 10. linear::w4a8::fused_q256_lora_down_r32 (16384x5376)
   if (want_kernel(filter, "fused_q256_lora_down_r32")) {
     const int rows = 16384, cols = 5376, rank = 32, grp = 256;
     DevMem w_mem;
@@ -869,7 +839,6 @@ int main(int argc, char** argv) {
     record_hbm("linear::w4a8::fused_q256_lora_down_r32", "16384x5376", bytes, t);
   }
 
-  // 11. vae::swiglu_f16 (16384x4096)
   if (want_kernel(filter, "vae::swiglu_f16")) {
     const int rows = 16384, ff = 4096;
     const std::size_t in_bytes = align256(std::size_t(rows) * (2 * ff) * sizeof(__half));
@@ -883,7 +852,6 @@ int main(int argc, char** argv) {
     record_hbm("vae::swiglu_f16", "16384x4096", 3ull * rows * ff * sizeof(__half), t);
   }
 
-  // 12. vae::add_scaled_f16 (16384x1024)
   if (want_kernel(filter, "vae::add_scaled_f16")) {
     const int rows = 16384, cols = 1024;
     const std::size_t elem_bytes = align256(std::size_t(rows) * cols * sizeof(__half));
@@ -899,7 +867,6 @@ int main(int argc, char** argv) {
     record_hbm("vae::add_scaled_f16", "16384x1024", 3ull * rows * cols * sizeof(__half), t);
   }
 
-  // 13. vae::cast_fp16_bf16_inplace (16384x3072)
   if (want_kernel(filter, "vae::cast_fp16_bf16_inplace")) {
     const int rows = 16384, cols = 3072;
     const std::size_t count = std::size_t(rows) * cols;
@@ -913,7 +880,6 @@ int main(int argc, char** argv) {
     record_hbm("vae::cast_fp16_bf16_inplace", "16384x3072", 2ull * count * sizeof(__half), t);
   }
 
-  // 14. vae::add_scaled_rms_norm_quant (16384x2048)
   if (want_kernel(filter, "vae::add_scaled_rms_norm_quant")) {
     const int rows = 16384, cols = 2048;
     const std::size_t x_bytes = align256(std::size_t(rows) * cols * sizeof(__half));
@@ -935,7 +901,6 @@ int main(int argc, char** argv) {
     record_hbm("vae::add_scaled_rms_norm_quant", "16384x2048", std::size_t(rows) * cols * 7 + std::size_t(rows) * 4, t);
   }
 
-  // 15. qwen3vl::unpack_w4g32 (5120x14336)
   if (want_kernel(filter, "qwen3vl::unpack_w4g32")) {
     const int rows = 5120, cols = 14336;
     const std::size_t code_bytes = align256(std::size_t(rows) * cols / 2);
@@ -954,11 +919,7 @@ int main(int argc, char** argv) {
     record_hbm("qwen3vl::unpack_w4g32", "5120x14336", bytes, t);
   }
 
-  // =========================================================================
-  // COMPUTE-BOUND KERNELS
-  // =========================================================================
 
-  // 1. linear::int8::gemm (16384x5376x5376, 16384x14336x5376, 16384x5376x14336)
   const int int8_shapes[3][3] = {{16384, 5376, 5376}, {16384, 14336, 5376}, {16384, 5376, 14336}};
   for (const auto& sh : int8_shapes) {
     const int m = sh[0], n = sh[1], k = sh[2];
@@ -989,7 +950,6 @@ int main(int argc, char** argv) {
     record_tc("linear::int8::gemm", shape, 2.0 * double(m) * double(n) * double(k), t, "TC_INT8", ceil.tc_int8_tops);
   }
 
-  // 2. linear::int8::dual_swiglu (16384x14336x5376 DiT & 16384x8192x2048 Video VAE)
   const int swiglu_shapes[2][3] = {{16384, 14336, 5376}, {16384, 8192, 2048}};
   for (const auto& sh : swiglu_shapes) {
     const int m = sh[0], n_half = sh[1], k = sh[2];
@@ -1022,7 +982,6 @@ int main(int argc, char** argv) {
               ceil.tc_int8_tops);
   }
 
-  // 3. linear::w4a8::gemm (16384x5376x5376, 16384x5376x14336)
   const int w4a8_shapes[2][3] = {{16384, 5376, 5376}, {16384, 5376, 14336}};
   for (const auto& sh : w4a8_shapes) {
     const int m = sh[0], n = sh[1], k = sh[2], rank = 32, grp = 256;
@@ -1051,7 +1010,6 @@ int main(int argc, char** argv) {
     record_tc("linear::w4a8::gemm", shape, 2.0 * double(m) * double(n) * double(k), t, "TC_INT8", ceil.tc_int8_tops);
   }
 
-  // 4. linear::w4a8::swiglu_quant256_r32 (16384x14336x5376)
   if (want_kernel(filter, "linear::w4a8::swiglu_quant256_r32")) {
     const int m = 16384, n_half = 14336, k = 5376, rank = 32, grp = 256;
     const std::size_t x_bytes = align256(linear::w4a8::coded_bytes(linear::Input::plain, m, k, rank, grp));
@@ -1082,7 +1040,6 @@ int main(int argc, char** argv) {
               t, "TC_INT8", ceil.tc_int8_tops);
   }
 
-  // 5. linear::int4(w4a4)::gemm (16384x5376x5376)
   if (want_kernel(filter, "linear::int4(w4a4)::gemm")) {
     const int m = 16384, n = 5376, k = 5376, rank = 32, grp = 256;
     const std::size_t x_bytes = align256(linear::int4::coded_bytes(linear::Input::plain, m, k, rank, grp));
@@ -1109,7 +1066,6 @@ int main(int argc, char** argv) {
               "2xTC_INT8(INT4)", 2.0 * ceil.tc_int8_tops);
   }
 
-  // 6. linear::int4(w4a4)::swiglu (16384x14336x5376)
   if (want_kernel(filter, "linear::int4(w4a4)::swiglu")) {
     const int m = 16384, n_half = 14336, k = 5376, rank = 32, grp = 256;
     const std::size_t x_bytes = align256(linear::int4::coded_bytes(linear::Input::plain, m, k, rank, grp));
@@ -1136,7 +1092,6 @@ int main(int argc, char** argv) {
               "2xTC_INT8(INT4)", 2.0 * ceil.tc_int8_tops);
   }
 
-  // 7. linear::bf16::gemm (16384x5376x5376)
   if (want_kernel(filter, "linear::bf16::gemm")) {
     const int m = 16384, n = 5376, k = 5376;
     const std::size_t x_bytes = align256(std::size_t(m) * k * sizeof(__nv_bfloat16));
@@ -1158,7 +1113,6 @@ int main(int argc, char** argv) {
               ceil.tc_bf16_tf);
   }
 
-  // 8. attn::dense (PvInt8, S=16384, H=42, D=128)
   if (want_kernel(filter, "attn::dense")) {
     const int rows = 16384, heads = 42, dim = 128;
     const std::size_t qkv_bytes = align256(std::size_t(rows) * 3 * heads * dim * sizeof(__nv_bfloat16));
@@ -1204,7 +1158,6 @@ int main(int argc, char** argv) {
               t, "TC_INT8", ceil.tc_int8_tops);
   }
 
-  // 9. flash::attend (S=4096, H=16, D=128, full)
   if (want_kernel(filter, "flash::attend")) {
     const int rows = 4096, heads = 16, dim = 128;
     const std::size_t qkv_bytes = align256(std::size_t(rows) * 3 * heads * dim * sizeof(__nv_bfloat16));
@@ -1232,9 +1185,6 @@ int main(int argc, char** argv) {
               t, "TC_BF16", ceil.tc_bf16_tf);
   }
 
-  // =========================================================================
-  // RANKED MARKDOWN REPORTS
-  // =========================================================================
   std::sort(hbm_rows.begin(), hbm_rows.end(),
             [](const HbmRow& a, const HbmRow& b) { return a.pct_copy_sol < b.pct_copy_sol; });
   std::sort(tc_rows.begin(), tc_rows.end(),

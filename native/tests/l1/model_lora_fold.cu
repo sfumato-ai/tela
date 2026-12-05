@@ -1,21 +1,3 @@
-// L1: the load-time LoRA fold against the merged weights ComfyUI held in the capture render (crush, 0.5 MP, package 01): five
-// LoRA lists, blocks 0 and 49, refiner block 0 and condition_proj. Each linear goes through the load's recipe (stored weight
-// to FP32, fold, quantize with the key's seed) and is scored against every set's merged capture:
-//   - no LoRA leaves the stored bytes untouched;
-//   - a BF16 linear (the refiner) equals its own capture to the last bit but the product's summation order (99.9 % of the
-//     values; the fold of a different rounding chain reaches 98.8 %), and is closer to it than to any other set's;
-//   - an INT8 linear has the scale of its own capture on at least 80 % of its rows and is closer to it than to any other set's
-//     in scales. With the reference's rounding chain 89.6-91.6 % of the rows match (the others differ by one last-bit flip of
-//     a dequantized value); a chain that rounds differently gets 72 % over the sets and 24 % on the slider's linears;
-//   - in codes it is at least as close to its own capture as to any other requantized set's (the slider touches only the FC1
-//     and FC2 of blocks 25-49, so in block 49 the two orders differ and only a fold in flag order passes there). The "none"
-//     capture is the checkpoint's own codes, not a requantization, and a small patch leaves them as near ours as the
-//     capture's, so only the scales tell it apart;
-//   - in weights it is closer to its capture than the same fold requantized with another seed, which is what a different
-//     stochastic-rounding draw of the same merge costs.
-// Then the render's own chain (Pika, then the slider) drives the dumped inputs of blocks 0 and 49 through the folded linears:
-// each output is at least as close to ComfyUI's dumped output as the same fold with another seed is. The quantizer's noise
-// against the fold's FP32 values is printed for ours and for the capture, as information about the quantizer, not a bar.
 #include "check.h"
 #include "core/check.h"
 #include "core/safetensors.h"
@@ -59,7 +41,6 @@ std::vector<Set> sets() {
           {"slider_1.5+pika_1", {{slider, 1.5f}, {pika, 1.f}}}};
 }
 
-// A weight in device memory: codes (INT8, or BF16 bits) and, for INT8, one scale per row.
 struct Held {
   Format format;
   int rows, cols;
@@ -78,7 +59,6 @@ std::unique_ptr<Held> upload(Format format, const TensorView& codes, const Tenso
   return held;
 }
 
-// What a set's linears add up to, per format: elements and equal elements, rows and equal-scale rows, the worst scale difference.
 struct Totals {
   double int8_elements = 0, int8_same = 0, int8_rows = 0, int8_same_rows = 0, int8_scale_diff = 0, bf16_elements = 0, bf16_same = 0;
 };
@@ -89,9 +69,6 @@ struct Folded {
   float ms = 0;                           // the fold kernels alone
 };
 
-// The load's recipe for one linear, as DESIGN 5.4 states it: a linear no list patches is copied as stored; otherwise
-// the stored weight is dequantized to FP32, the factors are read into scratch and folded in flag order, and the result is
-// quantized with the key's seed (the salt changes the seed to draw the same merge again with other rounding noise).
 Folded fold_linear(const Held& stored, const lora::Stack& stack, const std::string& key, std::uint64_t salt, cudaStream_t stream) {
   const std::size_t bytes = lora::factor_bytes(stack, lora::Apply::fold, key);
   Folded out{std::make_unique<Held>(stored.format, stored.rows, stored.cols)};
@@ -117,7 +94,6 @@ Folded fold_linear(const Held& stored, const lora::Stack& stack, const std::stri
   return out;
 }
 
-// Over every element of two weights in one format: squared difference, squared norm of b, and how many are bit-equal.
 __global__ void compare_kernel(Format format, linear::Weight a, linear::Weight b, double* sums) {
   double diff = 0, norm = 0, same = 0;
   const std::size_t n = std::size_t(a.rows) * a.cols;
@@ -171,7 +147,6 @@ __global__ void l2_kernel(const float* a, const float* b, std::size_t n, double*
   if (threadIdx.x % 32 == 0) atomicAdd(sums, diff), atomicAdd(sums + 1, norm);
 }
 
-// Relative L2 between a quantized INT8 weight, dequantized, and FP32 values.
 double error_to(const Held& weight, const Buffer<float>& values, cudaStream_t stream) {
   Buffer<float> dequantized(values.count);
   linear::dequantize_weight(weight.format, weight.view(), dequantized.pointer, stream);
@@ -184,7 +159,6 @@ double error_to(const Held& weight, const Buffer<float>& values, cudaStream_t st
   return std::sqrt(host[0] / host[1]);
 }
 
-// The dumped tensors of a block's four linears (the ops capture's names).
 struct Op {
   const char* weight;
   const char* input;
@@ -194,7 +168,6 @@ struct Op {
 constexpr Op block_ops[] = {{"attn.qkv_proj", "h1", "qkv_out", false}, {"attn.out_proj", "attn_out", "attn_proj", false},
                             {"mlp.fc1", "h2", "fc1_out", false}, {"mlp.fc2", "fc1_out", "mlp_out", true}};
 
-// A linear's output on a dumped input, through the real INT8 quantize and multiply, rel L2 against the dumped output.
 double op_error(const Held& w, const TensorView& x, const TensorView& dumped, bool is_swiglu, cudaStream_t stream) {
   const int m = int(x.shape[0]);
   const linear::Input input = is_swiglu ? linear::Input::swiglu : linear::Input::plain;
@@ -214,7 +187,6 @@ double op_error(const Held& w, const TensorView& x, const TensorView& dumped, bo
   return std::sqrt(diff / norm);
 }
 
-// A file with an alpha tensor gives scale = strength * alpha / rank, and the device holds the file's bytes.
 void check_alpha(const Safetensors& pika_file, cudaStream_t stream) {
   const std::string key = "diffusion_model.blocks.0.attn.out_proj";
   const TensorView &a = pika_file.at(key + ".lora_A.weight"), &b = pika_file.at(key + ".lora_B.weight");

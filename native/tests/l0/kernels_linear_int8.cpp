@@ -9,7 +9,6 @@
 #include <cstdio>
 #include <optional>
 #include <string>
-#include <type_traits>
 #include <vector>
 
 namespace {
@@ -220,63 +219,6 @@ std::uint64_t lock_case() {
   return hash.value;
 }
 
-template <class T>
-void fill_random(DeviceBuf<T>& buffer, Rng& rng) {
-  const std::size_t pool = std::min<std::size_t>(buffer.count, std::size_t(1) << 22);
-  std::vector<T> host(pool);
-  for (T& v : host) {
-    if constexpr (std::is_same_v<T, __nv_bfloat16>) v = __float2bfloat16_rn(static_cast<float>(test_gpu::gaussian4(rng)));
-    else v = static_cast<T>(std::lround(std::clamp(30.0 * test_gpu::gaussian4(rng), -127.0, 127.0)));
-  }
-  for (std::size_t at = 0; at < buffer.count; at += pool)
-    CUDA_CHECK(cudaMemcpy(buffer.ptr + at, host.data(), std::min(pool, buffer.count - at) * sizeof(T), cudaMemcpyHostToDevice));
-}
-
-template <class Call>
-double sustained_ms(Call&& call, double seconds) {
-  const auto begin = gpu::Event::create(0), end = gpu::Event::create(0);
-  auto time_calls = [&](int count) {
-    begin.record(0);
-    for (int i = 0; i < count; ++i) call();
-    end.record(0);
-    end.sync();
-    float ms = 0.0f;
-    CUDA_CHECK(cudaEventElapsedTime(&ms, begin, end));
-    return static_cast<double>(ms);
-  };
-  time_calls(1);
-  const int count = std::max(1, static_cast<int>(5.0 / time_calls(1)));
-  std::vector<double> samples;
-  for (double total = 0.0; total < seconds * 1e3;) {
-    samples.push_back(time_calls(count) / static_cast<double>(count));
-    total += samples.back() * static_cast<double>(count);
-  }
-  const auto half = static_cast<std::ptrdiff_t>(samples.size() / 2u);
-  std::sort(samples.begin() + half, samples.end());
-  return samples[static_cast<std::size_t>(half) + (samples.size() - static_cast<std::size_t>(half)) / 2u];
-}
-
-void print_speed(Rng& rng) {
-  for (int m : {30310, 4096})
-    for (const Shape& shape : k_shapes) {
-      const int cols_in = shape.is_swiglu ? 2 * shape.k : shape.k;
-      const linear::Input input = shape.is_swiglu ? linear::Input::swiglu : linear::Input::plain;
-      DeviceBuf<__nv_bfloat16> x(sz(m, cols_in)), y(sz(m, shape.n));
-      DeviceBuf<std::int8_t> w(sz(shape.n, shape.k));
-      DeviceBuf<float> scale(sz(shape.n));
-      DeviceBuf<std::uint8_t> memory(linear::coded_bytes(linear::Format::int8, input, m, shape.k));
-      fill_random(x, rng);
-      fill_random(w, rng);
-      scale.zero();
-      const linear::Weight weight{.codes = w.ptr, .scale = scale.ptr, .rows = shape.n, .cols = shape.k};
-      linear::Coded coded;
-      const double q_ms = sustained_ms([&] { coded = linear::quantize(linear::Format::int8, linear::Path::base, input, x.ptr, m, shape.k, memory.ptr, 0); }, 0.5);
-      const double m_ms = sustained_ms([&] { linear::multiply(linear::Format::int8, linear::Path::base, coded, weight, y.ptr, 0); }, 2.5);
-      std::printf("  speed %-4s m=%-6d quantize %7.0f us   multiply %8.0f us  %6.1f TOPS\n", shape.name, m, q_ms * 1e3, m_ms * 1e3,
-                  2.0 * static_cast<double>(m) * shape.n * shape.k / (m_ms * 1e-3) / 1e12);
-    }
-}
-
 }
 
 int main() {
@@ -289,6 +231,5 @@ int main() {
     std::printf("  bit-lock %016llx\n", static_cast<unsigned long long>(hash));
     require(hash == k_locked_hash, "bit-lock: this build's outputs differ from the locked ones");
     test_linear(rng);
-    print_speed(rng);
   });
 }

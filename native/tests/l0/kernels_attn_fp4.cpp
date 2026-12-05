@@ -3,6 +3,7 @@
 #include "gpu/profile.h"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/buffers.h"
+#include "test_gpu_utils.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -11,7 +12,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <vector>
@@ -309,171 +309,16 @@ void test_spark_accuracy(int heads, int rows, int video_tokens) {
   CUDA_CHECK(cudaFree(dout));
 }
 
-void bench_shapes(const gpu::Facts& facts, int heads, int rows, int video_tokens) {
-  Rng rng;
-  std::vector<__nv_bfloat16> hq, hk, hv;
-  make_realistic_qkv(heads, rows, hq, hk, hv, rng);
-  const std::size_t qkv_elems = hq.size();
-  auto* dq = dev_alloc<__nv_bfloat16>(qkv_elems);
-  auto* dk = dev_alloc<__nv_bfloat16>(qkv_elems);
-  auto* dv = dev_alloc<__nv_bfloat16>(qkv_elems);
-  CUDA_CHECK(cudaMemcpy(dq, hq.data(), qkv_elems * 2, cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(dk, hk.data(), qkv_elems * 2, cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(dv, hv.data(), qkv_elems * 2, cudaMemcpyHostToDevice));
-
-  std::vector<std::int32_t> horder(std::size_t(heads) * rows);
-  for (int h = 0; h < heads; ++h)
-    for (int r = 0; r < rows; ++r) horder[std::size_t(h) * rows + r] = r;
-  auto* dorder = dev_alloc<std::int32_t>(horder.size());
-  CUDA_CHECK(cudaMemcpy(dorder, horder.data(), horder.size() * 4, cudaMemcpyHostToDevice));
-
-  std::vector<std::int32_t> hperm(std::size_t(heads) * video_tokens);
-  for (int h = 0; h < heads; ++h)
-    for (int i = 0; i < video_tokens; ++i) hperm[std::size_t(h) * video_tokens + i] = i;
-  auto* dperm = dev_alloc<std::int32_t>(hperm.size());
-  CUDA_CHECK(cudaMemcpy(dperm, hperm.data(), hperm.size() * 4, cudaMemcpyHostToDevice));
-
-  const std::size_t ws_bytes = std::max(attn::workspace_bytes(attn::Path::mma_fp8, rows, heads),
-                                        attn::workspace_bytes(attn::Path::mma_fp4, rows, heads));
-  auto* dws = dev_alloc<char>(ws_bytes);
-  auto* dout = dev_alloc<__nv_bfloat16>(qkv_elems);
-  const attn::Device dev{facts.sms, facts.smem_per_sm, facts.l2};
-  const double flops = 4.0 * double(rows) * double(rows) * attn::head_dim * heads;
-
-  cudaEvent_t e0, e1, e2;
-  CUDA_CHECK(cudaEventCreate(&e0));
-  CUDA_CHECK(cudaEventCreate(&e1));
-  CUDA_CHECK(cudaEventCreate(&e2));
-
-  const attn::Source dsrc{.q = dq,
-                          .k = dk,
-                          .v = dv,
-                          .row_stride = attn::head_dim,
-                          .head_stride = 1LL * rows * attn::head_dim,
-                          .input = attn::Input::normed,
-                          .queries = rows};
-
-  auto time_dense = [&](const char* label, auto&& prep_fn, auto&& kern_fn) {
-    for (int i = 0; i < 3; ++i) {
-      prep_fn();
-      kern_fn();
-    }
-    CUDA_CHECK(cudaDeviceSynchronize());
-    constexpr int iters = 10;
-    float prep_ms = 0.f, kern_ms = 0.f;
-    for (int i = 0; i < iters; ++i) {
-      CUDA_CHECK(cudaEventRecord(e0));
-      prep_fn();
-      CUDA_CHECK(cudaEventRecord(e1));
-      kern_fn();
-      CUDA_CHECK(cudaEventRecord(e2));
-      CUDA_CHECK(cudaEventSynchronize(e2));
-      float a = 0.f, b = 0.f;
-      CUDA_CHECK(cudaEventElapsedTime(&a, e0, e1));
-      CUDA_CHECK(cudaEventElapsedTime(&b, e1, e2));
-      prep_ms += a;
-      kern_ms += b;
-    }
-    prep_ms /= iters;
-    kern_ms /= iters;
-    const double tflops = flops / (double(kern_ms) * 1e-3) * 1e-12;
-    std::printf("  dense %-26s (heads=%d rows=%d): prep=%6.3f ms  kern=%6.3f ms  total=%6.3f ms  (%6.1f TFLOPS)\n",
-                label, heads, rows, prep_ms, kern_ms, prep_ms + kern_ms, tflops);
-  };
-
-  const attn::DenseOperands ops_fp8 = attn::carve_dense(attn::Path::mma_fp8, dws, rows, heads);
-  const attn::Shape sh_fp8 = attn::pick_shape(attn::Path::mma_fp8, dev);
-  time_dense(
-      "mma_fp8 (baseline)",
-      [&] { attn::prepare_dense(attn::Path::mma_fp8, dsrc, dorder, rows, heads, ops_fp8, nullptr); },
-      [&] { attn::run_dense(attn::Path::mma_fp8, dsrc, dorder, rows, heads, ops_fp8, sh_fp8, dout, nullptr); });
-
-  const attn::DenseOperands ops_fp4 = attn::carve_dense(attn::Path::mma_fp4, dws, rows, heads);
-  time_dense(
-      "mma_fp4_hybrid (8x3)",
-      [&] { attn::prepare_dense_fp4_120a(dsrc, dorder, rows, heads, ops_fp4, attn::Fp4PvMode::fp8, nullptr); },
-      [&] {
-        attn::run_dense_fp4_120a(dsrc, dorder, rows, heads, ops_fp4, attn::Shape{8, 3}, attn::Fp4PvMode::fp8, dout,
-                                 nullptr);
-      });
-  for (attn::Shape sh : std::vector<attn::Shape>{{8, 3}, {12, 3}, {12, 4}}) {
-    char name[64];
-    std::snprintf(name, sizeof(name), "mma_fp4_full (%dx%d)", sh.warps, sh.stages);
-    time_dense(
-        name, [&] { attn::prepare_dense_fp4_120a(dsrc, dorder, rows, heads, ops_fp4, attn::Fp4PvMode::fp4, nullptr); },
-        [&] { attn::run_dense_fp4_120a(dsrc, dorder, rows, heads, ops_fp4, sh, attn::Fp4PvMode::fp4, dout, nullptr); });
-  }
-
-  const attn::Source ssrc{.q = dq,
-                          .k = dk,
-                          .v = dv,
-                          .row_stride = 1LL * heads * attn::head_dim,
-                          .head_stride = attn::head_dim,
-                          .input = attn::Input::normed,
-                          .queries = rows};
-  const attn::SparkArgs sa{.rows = rows,
-                           .heads = heads,
-                           .video_tokens = video_tokens,
-                           .topk = 0.2f,
-                           .query_permutation = dperm,
-                           .key_permutation = dperm};
-  const attn::spark::Dims dims = attn::spark::make_dims(rows, rows, heads, video_tokens, 0.2f);
-  const attn::spark::Buffers bufs = attn::spark::carve(dws, dims);
-
-  auto time_spark = [&](const char* label, auto&& run_fn) {
-    for (int i = 0; i < 3; ++i) run_fn();
-    CUDA_CHECK(cudaDeviceSynchronize());
-    constexpr int iters = 10;
-    float total_ms = 0.f;
-    for (int i = 0; i < iters; ++i) {
-      CUDA_CHECK(cudaEventRecord(e0));
-      run_fn();
-      CUDA_CHECK(cudaEventRecord(e1));
-      CUDA_CHECK(cudaEventSynchronize(e1));
-      float a = 0.f;
-      CUDA_CHECK(cudaEventElapsedTime(&a, e0, e1));
-      total_ms += a;
-    }
-    total_ms /= iters;
-    std::printf("  spark %-26s (heads=%d rows=%d): total=%6.3f ms\n", label, heads, rows, total_ms);
-  };
-
-  time_spark("mma_fp8 (baseline)",
-             [&] { attn::spark::run_spark_ordered(ssrc, sa, nullptr, dws, dout, attn::Path::mma_fp8, nullptr); });
-  time_spark("mma_fp4_hybrid", [&] {
-    attn::spark::run_spark_fp4_120a(ssrc, dims, dperm, dperm, nullptr, bufs, dout, attn::Fp4PvMode::fp8, nullptr);
-  });
-  time_spark("mma_fp4_full", [&] {
-    attn::spark::run_spark_fp4_120a(ssrc, dims, dperm, dperm, nullptr, bufs, dout, attn::Fp4PvMode::fp4, nullptr);
-  });
-
-  CUDA_CHECK(cudaEventDestroy(e0));
-  CUDA_CHECK(cudaEventDestroy(e1));
-  CUDA_CHECK(cudaEventDestroy(e2));
-  CUDA_CHECK(cudaFree(dq));
-  CUDA_CHECK(cudaFree(dk));
-  CUDA_CHECK(cudaFree(dv));
-  CUDA_CHECK(cudaFree(dorder));
-  CUDA_CHECK(cudaFree(dperm));
-  CUDA_CHECK(cudaFree(dws));
-  CUDA_CHECK(cudaFree(dout));
-}
-
 }
 
 int main() {
-  const gpu::Facts facts = gpu::read(0);
-  if (!gpu::supported(attn::Path::mma_fp4, facts)) {
-    std::fprintf(stderr, "skipped: mma_fp4 requires Blackwell sm_120/sm_121 (detected sm_%d)\n", facts.cc);
-    return 77;
-  }
-  return check::run("kernels_attn_fp4", [&] {
+  return check::run("kernels_attn_fp4", [] {
+    test_gpu::require_cuda();
+    const gpu::Facts facts = gpu::read(0);
+    if (!gpu::supported(attn::Path::mma_fp4, facts))
+      throw check::Skip{"mma_fp4 requires Blackwell sm_120/sm_121 (detected sm_" + std::to_string(facts.cc) + ")"};
     test_dense_accuracy(facts, 8, 1024);
     test_dense_accuracy(facts, 8, 1053);
     test_spark_accuracy(8, 2077, 1920);
-    if (std::getenv("H3_BENCH")) {
-      bench_shapes(facts, 42, 24576, 20480);
-      bench_shapes(facts, 56, 30433, 26880);
-    }
   });
 }

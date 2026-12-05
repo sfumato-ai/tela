@@ -1,8 +1,8 @@
-// gpu::read on the real card against nvidia-smi.
 #include "check.h"
 #include "core/check.h"
 #include "core/os.h"
 #include "gpu/profile.h"
+#include "test_gpu_utils.h"
 
 #include <cstdio>
 #include <iostream>
@@ -12,6 +12,7 @@ using namespace h3;
 
 int main() {
   return check::run("gpu_read", [] {
+    test_gpu::require_cuda();
     const gpu::Facts facts = gpu::read(0);
 
     std::string line;
@@ -42,7 +43,6 @@ int main() {
 
     check::require(facts.cc == major * 10 + minor, "cc matches compute_cap");
     check::require(facts.has_fp8 == (facts.cc >= 89), "has_fp8 is cc >= 8.9");
-    // The driver reserves a slice of the card, so CUDA sees a little less than nvidia-smi's total.
     check::require(facts.vram <= total && facts.vram > total / 100 * 95, "vram matches memory.total within the driver reserve");
     check::require(facts.sms > 0 && facts.l2 > 0 && facts.smem_per_sm > 0 && facts.smem > 0, "every size is filled");
   });

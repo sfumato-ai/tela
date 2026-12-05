@@ -1,24 +1,15 @@
 #include "check.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
-#include "core/safetensors.h"
 #include "gpu/profile.h"
-#include "kernels/linear/blas.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/linear.h"
 #include "test_gpu_utils.h"
 
-#include <nlohmann/json.hpp>
-
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -227,170 +218,16 @@ void test_h3_width_and_guards(cudaStream_t stream) {
   std::printf("  h3_width_5376_and_guards: ok\n");
 }
 
-std::vector<float> load_int8_or_bf16_layer(const Safetensors& ckpt, const std::string& pfx, int& n, int& k,
-                                           cudaStream_t stream) {
-  std::string base = "model.diffusion_model." + pfx;
-  if (!ckpt.has(base + ".weight")) base = pfx;
-  const std::string key = base + ".weight";
-  const TensorView& v = ckpt.at(key);
-  n = static_cast<int>(v.shape[0]);
-  k = static_cast<int>(v.shape[1]);
-  const std::size_t count = sz(n, k);
-  std::vector<float> out(count);
-  if (v.dtype == Dtype::i8) {
-    const TensorView& sv = ckpt.at(key + "_scale");
-    bool convrot = false;
-    if (ckpt.has(base + ".comfy_quant")) {
-      const TensorView& cq = ckpt.at(base + ".comfy_quant");
-      const std::string cq_str(reinterpret_cast<const char*>(cq.data), cq.bytes);
-      convrot = cq_str.find("convrot") != std::string::npos && cq_str.find("true") != std::string::npos;
-    }
-    if (convrot) {
-      DeviceBuf<std::int8_t> d_codes(count);
-      DeviceBuf<float> d_scale(sv.bytes / sizeof(float)), d_out(count);
-      d_codes.upload(reinterpret_cast<const std::int8_t*>(v.data), count, stream);
-      d_scale.upload(reinterpret_cast<const float*>(sv.data), sv.bytes / sizeof(float), stream);
-      linear::int8::dequantize_weight({.codes = d_codes.ptr, .scale = d_scale.ptr, .rows = n, .cols = k}, d_out.ptr, stream);
-      return d_out.download(stream);
-    }
-    std::vector<float> sc(sv.bytes / sizeof(float));
-    std::memcpy(sc.data(), sv.data, sv.bytes);
-    const auto* q = reinterpret_cast<const std::int8_t*>(v.data);
-    for (int r = 0; r < n; ++r) {
-      const float s = sc.size() == 1u ? sc[0] : sc[sz(r)];
-      for (int c = 0; c < k; ++c) out[sz(r, k) + sz(c)] = static_cast<float>(q[sz(r, k) + sz(c)]) * s;
-    }
-  } else {
-    read_into(ckpt, key, out.data(), count);
-  }
-  return out;
 }
 
-std::vector<float> load_hessian_matrix(const std::filesystem::path& hess_dir, const nlohmann::json& entry, int& dim) {
-  dim = entry.at("dim").get<int>();
-  const std::size_t tri_len = sz(dim) * sz(dim + 1) / 2u;
-  std::ifstream f(hess_dir / entry.at("file").get<std::string>(), std::ios::binary);
-  require(bool(f), "cannot open hessian bin");
-  f.seekg(entry.at("offset").get<std::int64_t>());
-  std::vector<float> tri(tri_len), h(sz(dim, dim));
-  f.read(reinterpret_cast<char*>(tri.data()), static_cast<std::streamsize>(tri_len * sizeof(float)));
-  require(bool(f), "short read on hessian bin");
-  std::size_t idx = 0;
-  for (int i = 0; i < dim; ++i)
-    for (int j = i; j < dim; ++j) h[sz(i, dim) + sz(j)] = h[sz(j, dim) + sz(i)] = tri[idx++];
-  return h;
-}
-
-double full_hessian_rel_err_gpu(const std::vector<float>& w_orig, const std::vector<float>& h_raw,
-                                const CalibHostOut& out, int n, int k, int rank, int grp, void* blas_ws,
-                                std::size_t blas_ws_bytes, cudaStream_t stream) {
-  const auto w_hat = reconstruct_smoothed(out, n, k, rank, grp);
-  const std::size_t ks = sz(k), nk = sz(n, k);
-  std::vector<float> inv_s(ks), hs(ks * ks), ws(nk), err(nk);
-  for (std::size_t c = 0; c < ks; ++c) inv_s[c] = 1.f / __bfloat162float(out.sm[c]);
-  double diag_sum = 0.0;
-  for (std::size_t i = 0; i < ks; ++i) {
-    for (std::size_t j = 0; j < ks; ++j) hs[i * ks + j] = h_raw[i * ks + j] * inv_s[i] * inv_s[j];
-    diag_sum += std::max(static_cast<double>(hs[i * ks + i]), 0.0);
-  }
-  const float damp = static_cast<float>(0.01 * std::max(diag_sum / static_cast<double>(k), 1e-12));
-  for (std::size_t i = 0; i < ks; ++i) hs[i * ks + i] += damp;
-  for (int r = 0; r < n; ++r)
-    for (std::size_t c = 0; c < ks; ++c) {
-      const std::size_t idx = sz(r) * ks + c;
-      ws[idx] = w_orig[idx] * __bfloat162float(out.sm[c]);
-      err[idx] = ws[idx] - w_hat[idx];
-    }
-
-  const DeviceBuf<float> d_h(hs);
-  DeviceBuf<float> d_a(nk), d_b(nk);
-  auto quad = [&](const std::vector<float>& mat) {
-    d_a.upload(mat, stream);
-    sgemm_rm(false, false, n, k, k, 1.f, d_a.ptr, k, d_h.ptr, k, 0.f, d_b.ptr, k, false, blas_ws, blas_ws_bytes, stream);
-    const auto mh = d_b.download(stream);
-    double sum = 0.0;
-    for (std::size_t i = 0; i < mat.size(); ++i) sum += static_cast<double>(mat[i]) * static_cast<double>(mh[i]);
-    return sum;
-  };
-  return std::sqrt(std::max(quad(err), 0.0) / std::max(quad(ws), 1e-30));
-}
-
-void run_ablation(const std::filesystem::path& ckpt_path, const std::filesystem::path& scales_path,
-                  const std::filesystem::path& hess_dir, cudaStream_t stream) {
-  const Safetensors ckpt(ckpt_path), scales(scales_path);
-  std::ifstream mf(hess_dir / "manifest.json");
-  require(bool(mf), "cannot open manifest.json");
-  std::unordered_map<std::string, nlohmann::json> h_map;
-  for (const auto& entry : nlohmann::json::parse(mf).at("layers")) h_map[entry.at("name").get<std::string>()] = entry;
-
-  struct Mode {
-    const char* name;
-    h3::linear::int4::CalibrateOptions opts;
-  };
-  h3::linear::int4::CalibrateOptions m_base{}, m_l1{}, m_l1_clip{}, m_l2{};
-  m_base.gamma = 0.f;
-  m_base.iters = 0;
-  m_base.clip_w = 0.90f;
-  m_base.diag_gptq = false;
-  m_l1.clip_w = 0.90f;
-  m_l1.diag_gptq = false;
-  m_l1_clip.clip_w = 0.0f;
-  m_l1_clip.diag_gptq = false;
-  const std::vector<Mode> modes = {{"Baseline", m_base}, {"L1", m_l1}, {"L1+clip", m_l1_clip}, {"L1+clip+DiagGPTQ", m_l2}};
-
-  constexpr std::size_t k_ws_bytes = 32ull << 20;
-  DeviceBuf<std::byte> d_blas_ws(k_ws_bytes);
-  std::vector<double> sum_err(modes.size(), 0.0), sum_ms(modes.size(), 0.0);
-  int count = 0;
-
-  for (int b : {0, 15, 30, 49}) {
-    for (const char* p : {"attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"}) {
-      const std::string name = "blocks." + std::to_string(b) + "." + p;
-      int n = 0, k = 0, dim = 0;
-      const auto w_orig = load_int8_or_bf16_layer(ckpt, name, n, k, stream);
-      const auto x_rms = check::read<__nv_bfloat16>(scales, name);
-      const auto h_raw = load_hessian_matrix(hess_dir, h_map.at(name), dim);
-      require(dim == k, "hessian dim mismatch on " + name);
-      std::printf("%-28s", name.c_str());
-      for (std::size_t mi = 0; mi < modes.size(); ++mi) {
-        const auto t0 = std::chrono::steady_clock::now();
-        const auto out = run_calibrator(w_orig, x_rms, n, k, modes[mi].opts, count, stream);
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        const double err = full_hessian_rel_err_gpu(w_orig, h_raw, out, n, k, modes[mi].opts.rank,
-                                                    modes[mi].opts.group_size, d_blas_ws.ptr, k_ws_bytes, stream);
-        sum_err[mi] += err;
-        sum_ms[mi] += ms;
-        std::printf("  %s=%.5f(%.0fms)", modes[mi].name, err, ms);
-      }
-      std::printf("\n");
-      std::fflush(stdout);
-      ++count;
-    }
-  }
-
-  std::printf("\n=== 16-Layer Full-Hessian Summary ===\n");
-  const double base_mean = sum_err[0] / static_cast<double>(count);
-  for (std::size_t mi = 0; mi < modes.size(); ++mi) {
-    const double mean = sum_err[mi] / static_cast<double>(count);
-    std::printf("%-18s mean_err=%.5f  cut=%+5.2f%%  16layer_s=%.2f  est_200layer_s=%.1f\n", modes[mi].name, mean,
-                (1.0 - mean / base_mean) * 100.0, sum_ms[mi] / 1000.0,
-                (sum_ms[mi] / 1000.0) * (200.0 / static_cast<double>(count)));
-  }
-}
-
-}
-
-int main(int argc, char** argv) {
-  return check::run("kernels_linear_calibrate_int4", [&] {
+int main() {
+  return check::run("kernels_linear_calibrate_int4", [] {
+    test_gpu::require_cuda();
     if (!gpu::supported(Format::int4, gpu::read(0))) throw check::Skip{"unsupported GPU"};
     const auto stream = gpu::Stream::create(false);
-    if (argc >= 5 && std::string_view(argv[1]) == "--ablate") {
-      run_ablation(argv[2], argv[3], argv[4], stream);
-    } else {
-      test_blowup_regression(stream);
-      test_rank_deficient_quasar(stream);
-      test_monotonic_and_l2_ablation(stream);
-      test_h3_width_and_guards(stream);
-    }
+    test_blowup_regression(stream);
+    test_rank_deficient_quasar(stream);
+    test_monotonic_and_l2_ablation(stream);
+    test_h3_width_and_guards(stream);
   });
 }

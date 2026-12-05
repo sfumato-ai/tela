@@ -1,8 +1,3 @@
-// L0: the norm kernels against an FP64 oracle on seeded random tensors: 1 to 12 modulation rows, rows no range covers,
-// stride 0 (the refiner's plain RMSNorm and x += y), and 410,001 rows (more than 2^31 values). The bar is the rounding
-// floor of the output format: the error of rounding the oracle itself to BF16 (FP32 for the AdaLN vectors). No kernel
-// can beat it, and the reference lands above it because it rounds after every step. A hash of every output locks the
-// build: a change that moves one bit fails until the new hash is written down on purpose.
 #include "check.h"
 #include "core/check.h"
 #include "kernels/norm/norm.h"
@@ -62,7 +57,6 @@ std::vector<T> download(const T* device, std::size_t first, std::size_t count) {
 
 double rounded(double value) { return double(__bfloat162float(__float2bfloat16_rn(float(value)))); }
 
-// The sums of squares of (ours - oracle) and of (the oracle rounded to the output format - oracle), over the oracle's.
 struct Error {
   double ours = 0, floor = 0, norm = 0;
   void add(double got, double want, double rounded_want) {
@@ -78,8 +72,6 @@ struct Error {
 std::vector<bf16> bf16_values(Random& random, std::size_t count, float scale, bool is_outlier) {
   std::vector<bf16> out(count);
   for (std::size_t i = 0; i < count; ++i) {
-    // Every 97th channel is 40x larger, like the few huge channels of the real hidden state, so the sum of
-    // squares is dominated by them and a kernel that loses small values next to big ones shows.
     const float big = is_outlier && (i % width) % 97 == 0 ? 40.f : 1.f;
     out[i] = __float2bfloat16_rn(random.uniform() * scale * big);
   }
@@ -115,7 +107,6 @@ void check_project(int n, int outputs, std::uint64_t seed) {
   for (void* p : {static_cast<void*>(d_curve), static_cast<void*>(d_w), static_cast<void*>(d_bias), static_cast<void*>(d_out)}) CUDA_CHECK(cudaFree(p));
 }
 
-// Rows [0, rows) cut into one range per modulation row, a one-row gap after the first cut and three uncovered rows at the end.
 std::vector<norm::Range> make_ranges(Random& random, int rows, int mods) {
   std::vector<int> cuts{0};
   for (int i = 1; i < mods; ++i) cuts.push_back(1 + int(random.next() % std::uint64_t(rows - 4)));
@@ -135,7 +126,6 @@ const norm::Range* range_of(const std::vector<norm::Range>& ranges, int row) {
   return nullptr;
 }
 
-// Rows to compare: all of them below 20000, else every `stride`-th plus both ends and every range's edges.
 std::vector<int> sample(int rows, const std::vector<norm::Range>& ranges) {
   std::vector<int> picked;
   const int stride = rows <= 20000 ? 1 : 997;

@@ -1,5 +1,3 @@
-// L1: the sampler's steps on the captured render. Per step, the same inputs go through our mask_input, mask_output and
-// step_lcm and the result is compared with what ComfyUI held at that point (steps.safetensors).
 #include "check.h"
 #include "core/check.h"
 #include "core/safetensors.h"
@@ -15,9 +13,6 @@ using namespace h3::model;
 
 namespace {
 
-// Every op is elementwise float32 on the very inputs ComfyUI had, so the only difference left is rounding: a few
-// ulps (6e-8 each). The bar sits at 1e-6, far under the same-quality spread (0.37 % at step 1), because a wrong
-// condition strength or audio carry moves a latent by about 1e-3 and the spread's bar would let that through.
 constexpr double bar = 1e-6;
 
 
@@ -72,7 +67,6 @@ int main() {
     const Safetensors captured(check::data("p01/crush-05mp/request.safetensors"));
     const Safetensors steps(check::data("p01/crush-05mp/steps.safetensors"));
 
-    // The request fields the sampler reads, as the capture names them.
     Request request;
     request.sigmas = check::read<float>(captured, "sigmas");
     request.visual_aug = scalar_of(captured, "visual_aug");
@@ -87,7 +81,6 @@ int main() {
     check::require(step_video.size() == noises * video_floats, "step_noise_video does not hold noise_count steps");
     request.step_noise_video.resize(noises);
 
-    // render()'s mask: a missing video mask is all ones, the audio mask as captured.
     std::vector<float> mask_video = check::read<float>(captured, "mask_video");
     if (mask_video.empty()) mask_video.assign(video_floats, 1.f);
     const std::vector<float> mask_audio = check::read<float>(captured, "mask_audio");
@@ -124,9 +117,6 @@ int main() {
       expect("step_lcm", step, distance(next.get(), at("next")));
     }
 
-    // The capture's video mask is all ones, so its video injection never reaches x_in: the condition strength is
-    // checked against an FP64 oracle of the reference's formula with a mask of 0.25 on the video, on the captured latents of
-    // step 0. 0.999 is VISUAL_COND_TIMESTEP, written here on purpose: the request's value must be it.
     {
       std::vector<float> mixed(floats, 0.25f);
       std::copy(mask_audio.begin(), mask_audio.end(), mixed.begin() + video_floats);
@@ -150,7 +140,6 @@ int main() {
       expect("oracle out", 0, distance(got_out, want_out));
     }
 
-    // No mask: the model reads x as it is and the denoised latent is left alone.
     Latents unmasked{noise.data, clean.data, nullptr, step_noise.data, video_floats, floats};
     const std::vector<float> before = joined(check::read<float>(steps, "step0.x_video"), check::read<float>(steps, "step0.x_audio"));
     x.put(before);

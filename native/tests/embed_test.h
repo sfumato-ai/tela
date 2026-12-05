@@ -1,4 +1,3 @@
-// What the embed tests share: tensors read as doubles, device buffers that free themselves, the two error measures.
 #pragma once
 
 #include <cuda_bf16.h>
@@ -52,7 +51,6 @@ inline std::vector<double> values(const TensorView& view) {
 
 inline float scalar(const TensorView& view) { return float(values(view)[0]); }
 
-// Device memory that frees itself; `Device<T>(view)` is a copy of a tensor, `Device<T>(count)` an output.
 template <class T>
 struct Device {
   T* ptr = nullptr;
@@ -63,7 +61,6 @@ struct Device {
   }
   Device(const Device&) = delete;
   ~Device() { cudaFree(ptr); }
-  // The output as doubles, plus its raw bytes for the hash.
   std::vector<double> download(std::vector<unsigned char>& raw) const {
     CUDA_CHECK(cudaDeviceSynchronize());
     std::vector<T> host(count);

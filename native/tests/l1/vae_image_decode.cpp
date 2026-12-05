@@ -1,6 +1,3 @@
-// L1 GPU parity & latency test for native FP16/BF16 MiniMaxH3ImageVAE (24L x 1024d 2D ViT decoder).
-// Compares C++ decoded RGB24 pixels directly against frozen PyTorch FP16 reference PNGs at 8.09 MP and 16.15 MP
-// for BOTH official minimax_h3_image_vae_fp16.safetensors and ostris_h3_image_vae_fp16.safetensors.
 #include "check.h"
 #include "core/check.h"
 #include "core/safetensors.h"
@@ -74,7 +71,6 @@ int main() {
     const fs::path ab_dir = check::data("tmp/r11_degrid/ab_out");
     const fs::path official_vae = check::model("vae/minimax_h3_image_vae_fp16.safetensors");
     const fs::path ostris_vae = check::data("tmp/r11_degrid/ostris_h3_image_vae_fp16.safetensors");
-    if (!fs::is_regular_file(official_vae)) throw check::Skip{"missing " + official_vae.string()};
 
     struct ModelSpec {
       const char* tag;
@@ -109,7 +105,6 @@ int main() {
         void* scratch = nullptr;
         CUDA_CHECK(cudaMalloc(&scratch, sb));
 
-        // Warmup + timed run
         std::vector<std::uint8_t> rgb = dec.decode(z.data(), h_lat, w_lat, scratch, sb, stream);
         const auto t0 = std::chrono::steady_clock::now();
         rgb = dec.decode(z.data(), h_lat, w_lat, scratch, sb, stream);
@@ -126,7 +121,6 @@ int main() {
                     c.name, ref.width, ref.height, double(sb) / 1048576.0, dec_ms, q.psnr, q.mae, q.max_diff, q.pct_diff);
         require(q.psnr >= 45.0, std::string(ms.tag) + " " + c.name + ": PSNR below 45 dB gate");
 
-        // Verify low-VRAM 2-slot Ring streaming path on dama_8mp (600 MiB budget -> <= 450 MiB scratch)
         if (std::string(c.name) == "dama_8mp" && !ms.is_ostris) {
           dec.set_vram_budget(std::size_t(600) << 20);
           const std::size_t low_sb = dec.scratch_bytes(h_lat, w_lat);

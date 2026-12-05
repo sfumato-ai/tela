@@ -1,4 +1,3 @@
-// FP64 reference for H3's attention: the oracle every attention kernel's L0 test is judged against.
 #pragma once
 
 #include <algorithm>
@@ -28,10 +27,6 @@ std::vector<double> widen(const T* x, std::size_t count) {
   return out;
 }
 
-// o = softmax(scale * q kᵀ) v for one head: q, k, v are [rows, 128] row-major, any element type that converts to double.
-// Returns [n, 128], n = query_rows.size() (those rows of q, in that order), or rows when query_rows is empty.
-// Everything is double and the softmax is the textbook one (row max out, one division at the end), so no kernel's
-// rounding order is copied: the error of a kernel against this is the kernel's own.
 template <class T>
 std::vector<double> exact(const T* q, const T* k, const T* v, int rows, double scale, std::span<const int> query_rows = {}) {
   const auto keys = widen(k, std::size_t(rows) * head_dim);

@@ -1,6 +1,3 @@
-// L0: every embed kernel on tools/capture/embed_cases.py's inputs. Each output's error against the FP64 oracle must not
-// exceed the reference's own error (torch's ops on the same inputs); the data-movement kernels must equal the reference
-// bit for bit; denoise(patchify(L), 0, 1) must be bf16(L); and the outputs' hash must equal the recorded one.
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -34,9 +31,6 @@ struct Run {
   int failures = 0;
 };
 
-// Our error must not exceed the reference's error on the same inputs. A kernel that is exact (a permutation, a
-// rounding) must also equal the reference's output bit for bit, which a smaller error alone would not show: dropping
-// the reference's BF16 rounding lowers the error against the oracle.
 void judge(Run& run, const char* name, const std::vector<double>& got, const TensorView& ref_view, const TensorView& oracle_view,
            bool is_exact) {
   const auto ref = values(ref_view), oracle = values(oracle_view);
@@ -119,8 +113,6 @@ void test_denoise(Run& run, const h3::Safetensors& cases) {
   judge(run, "denoise", out.download(run.raw), cases.at("denoise.ref"), cases.at("denoise.oracle"), true);
 }
 
-// With x = 0 and sigma = 1 the update is 1 * bf16(rows) + 0, so a latent that goes through patchify and denoise
-// comes back as its own BF16 rounding: this fails if either kernel moves an element to the wrong place.
 void test_round_trip(const h3::Safetensors& cases) {
   const TensorView& in = cases.at("patchify1.in");
   const int t = int(in.shape[1]), h = int(in.shape[2]), w = int(in.shape[3]);

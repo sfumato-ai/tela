@@ -3,7 +3,6 @@
 #include "core/math.h"
 #include "core/safetensors.h"
 #include "kernels/linear/linear.h"
-#include "kernels/norm/norm.h"
 #include "test_gpu_utils.h"
 
 #include <cuda_bf16.h>
@@ -150,119 +149,17 @@ void test_real_checkpoint(const std::filesystem::path& ckpt_path, bool break_lor
   }
 }
 
-void run_bench(int grp) {
-  struct BenchShape {
-    const char* name;
-    int m, n, k;
-    bool swiglu;
-  };
-  constexpr int rank = 64;
-  double total_ms = 0.0, total_flops = 0.0;
-  std::printf("\n=== W4A4 SVDQuant (r=64, g=%d, H_%d) DiT 4-Shape Benchmark (M=30310) ===\n", grp, grp);
-  std::printf("%-10s %14s %9s %9s %9s %10s %10s\n", "layer", "shape", "quant_ms", "gemm_ms", "total_ms", "gemm_TOPS", "eff_TOPS");
-  Rng rng{77};
-  for (const auto& s : {BenchShape{"qkv_proj", 30310, 21504, 5376, false}, {"out_proj", 30310, 5376, 7168, false},
-                        {"mlp_fc1", 30310, 28672, 5376, true}, {"mlp_fc2", 30310, 5376, 14336, false}}) {
-    const Int4DeviceWeight dw(test_gpu::make_int4_weight(rng, s.n, s.k, rank, grp));
-    DeviceBuf<__nv_bfloat16> x_dev(sz(s.m, s.k)), y_dev(sz(s.m, s.swiglu ? s.n / 2 : s.n));
-    DeviceBuf<std::uint8_t> coded_mem(linear::int4::coded_bytes(linear::Input::plain, s.m, s.k, rank, grp));
-    x_dev.fill_byte(0x3c);
-    linear::Coded c{};
-    const double q_ms = test_gpu::bench_ms([&] {
-      c = linear::quantize(linear::Format::int4, linear::Path::base, linear::Input::plain, x_dev.ptr, s.m, s.k, coded_mem.ptr, 0, &dw.view);
-    }, 3, 15);
-    const double g_ms = test_gpu::bench_ms([&] {
-      if (s.swiglu) linear::multiply_swiglu(linear::Format::int4, linear::Path::base, c, dw.view, y_dev.ptr, 0);
-      else linear::multiply(linear::Format::int4, linear::Path::base, c, dw.view, y_dev.ptr, 0);
-    }, 3, 15);
-    const double tot = q_ms + g_ms, flops = 2.0 * static_cast<double>(s.m) * s.n * s.k;
-    total_ms += tot;
-    total_flops += flops;
-    char sh[32];
-    std::snprintf(sh, sizeof(sh), "%d->%d", s.k, s.n);
-    std::printf("%-10s %14s %9.3f %9.3f %9.3f %10.1f %10.1f\n", s.name, sh, q_ms, g_ms, tot, flops / (g_ms * 1e9), flops / (tot * 1e9));
-  }
-  std::printf("TOTAL 1 block = %.3f ms | 300 block calls (6 steps x 50 blks) = %.3f s | eff TOPS-eq = %.1f\n",
-              total_ms, total_ms * 0.3, total_flops / (total_ms * 1e9));
-}
-
-void run_block_pipeline_bench(int M, const char* tag) {
-  constexpr int rank = 64, grp = 128, hidden = 5376, attn_k = 7168, ffn = 14336, chunk = 6144;
-  Rng rng{88};
-  const Int4DeviceWeight w_qkv(test_gpu::make_int4_weight(rng, 21504, hidden, rank, grp));
-  const Int4DeviceWeight w_out(test_gpu::make_int4_weight(rng, hidden, attn_k, rank, grp));
-  const Int4DeviceWeight w_fc1(test_gpu::make_int4_weight(rng, 2 * ffn, hidden, rank, grp));
-  const Int4DeviceWeight w_fc2(test_gpu::make_int4_weight(rng, hidden, ffn, rank, grp));
-
-  DeviceBuf<__nv_bfloat16> h_dev(sz(M, hidden)), qkv_dev(sz(M, 21504)), attn_dev(sz(M, attn_k)), y_dev(sz(M, hidden));
-  DeviceBuf<__nv_bfloat16> fc1_buf(sz(chunk, ffn)), norm_w(sz(hidden));
-  DeviceBuf<float> mod_tbl(sz(6, hidden));
-  const DeviceBuf<norm::Range> ranges_dev(std::vector<norm::Range>{{0, M, 0}});
-  h_dev.fill_byte(0x3c);
-  attn_dev.fill_byte(0x3c);
-  norm_w.fill_byte(0x3f);
-  mod_tbl.zero();
-
-  DeviceBuf<std::uint8_t> c_qkv(linear::int4::coded_bytes(linear::Input::plain, M, hidden, rank, grp));
-  DeviceBuf<std::uint8_t> c_out(linear::int4::coded_bytes(linear::Input::plain, M, attn_k, rank, grp));
-  DeviceBuf<std::uint8_t> c_fc1(linear::int4::coded_bytes(linear::Input::plain, chunk, hidden, rank, grp));
-  DeviceBuf<std::uint8_t> c_fc2(linear::int4::coded_bytes(linear::Input::plain, chunk, ffn, rank, grp));
-
-  const linear::Norm norm1{norm_w.ptr, 1e-6f, mod_tbl.ptr, mod_tbl.ptr + hidden, 6 * hidden, ranges_dev.ptr, 1, std::nullopt};
-  const linear::Norm norm2{norm_w.ptr, 1e-6f, mod_tbl.ptr + 3 * hidden, mod_tbl.ptr + 4 * hidden, 6 * hidden, ranges_dev.ptr, 1, std::nullopt};
-  const linear::Gate gate1{h_dev.ptr, mod_tbl.ptr + 2 * hidden, 6 * hidden, ranges_dev.ptr, 1, 0};
-  const linear::Gate gate2{h_dev.ptr, mod_tbl.ptr + 5 * hidden, 6 * hidden, ranges_dev.ptr, 1, 0};
-
-  auto run_block = [&](bool fused) {
-    const linear::Coded cq = linear::quantize_norm(linear::Format::int4, linear::Path::base, norm1, h_dev.ptr, 0, M, hidden, c_qkv.ptr, 0, &w_qkv.view, y_dev.ptr);
-    linear::multiply(linear::Format::int4, linear::Path::base, cq, w_qkv.view, qkv_dev.ptr, 0);
-    const linear::Coded co = linear::quantize(linear::Format::int4, linear::Path::base, linear::Input::plain, attn_dev.ptr, M, attn_k, c_out.ptr, 0, &w_out.view);
-    if (fused) {
-      linear::multiply_gate(linear::Format::int4, linear::Path::base, co, w_out.view, gate1, 0);
-    } else {
-      linear::multiply(linear::Format::int4, linear::Path::base, co, w_out.view, y_dev.ptr, 0);
-      norm::gate(h_dev.ptr, y_dev.ptr, mod_tbl.ptr + 2 * hidden, 6 * hidden, ranges_dev.ptr, 1, hidden, 0);
-    }
-    for (int begin = 0; begin < M; begin += chunk) {
-      const int n = std::min(chunk, M - begin);
-      const linear::Coded cf1 = linear::quantize_norm(linear::Format::int4, linear::Path::base, norm2, h_dev.ptr, begin, n, hidden, c_fc1.ptr, 0, &w_fc1.view, y_dev.ptr);
-      if (fused) {
-        const linear::Coded cf2 = linear::int4::multiply_swiglu_quantize(cf1, w_fc1.view, w_fc2.view, c_fc2.ptr, fc1_buf.ptr, 0);
-        linear::Gate g2 = gate2;
-        g2.begin = begin;
-        linear::multiply_gate(linear::Format::int4, linear::Path::base, cf2, w_fc2.view, g2, 0);
-      } else {
-        linear::multiply_swiglu(linear::Format::int4, linear::Path::base, cf1, w_fc1.view, fc1_buf.ptr, 0);
-        const linear::Coded cf2 = linear::quantize(linear::Format::int4, linear::Path::base, linear::Input::plain, fc1_buf.ptr, n, ffn, c_fc2.ptr, 0, &w_fc2.view);
-        linear::multiply(linear::Format::int4, linear::Path::base, cf2, w_fc2.view, y_dev.ptr + sz(begin, hidden), 0);
-      }
-    }
-    if (!fused) norm::gate(h_dev.ptr, y_dev.ptr, mod_tbl.ptr + 5 * hidden, 6 * hidden, ranges_dev.ptr, 1, hidden, 0);
-  };
-
-  const double block_flops = 2.0 * static_cast<double>(M) *
-                             (21504.0 * hidden + static_cast<double>(hidden) * attn_k + 2.0 * ffn * hidden + static_cast<double>(hidden) * ffn);
-  const double ms_unfused = test_gpu::bench_ms([&] { run_block(false); }, 2, 8);
-  const double ms_fused = test_gpu::bench_ms([&] { run_block(true); }, 2, 8);
-  std::printf("\n=== DiT Full Block Linear Pipeline (%s, M=%d, chunk=%d) ===\n", tag, M, chunk);
-  std::printf("  Unfused (sep SwiGLU+Q+Gate): %7.3f ms/blk | 300 blks = %6.3f s | eff = %6.1f TOPS-eq\n",
-              ms_unfused, ms_unfused * 0.3, block_flops / (ms_unfused * 1e9));
-  std::printf("  Fused   (SwiGLUQuant+Gate ): %7.3f ms/blk | 300 blks = %6.3f s | eff = %6.1f TOPS-eq (delta = %+.3f ms/blk, %+.3f s/300blks)\n",
-              ms_fused, ms_fused * 0.3, block_flops / (ms_fused * 1e9), ms_fused - ms_unfused, (ms_fused - ms_unfused) * 0.3);
-}
-
 }
 
 int main(int argc, char** argv) {
   return check::run("kernels_linear_int4", [&] {
     test_gpu::require_cuda();
-    bool do_bench = false, break_lora = false, break_nibble = false, break_sq = false;
+    bool break_lora = false, break_nibble = false, break_sq = false;
     const char* ckpt_env = std::getenv("H3_W4A4_CKPT");
     std::filesystem::path ckpt_path = ckpt_env ? std::filesystem::path(ckpt_env) : std::filesystem::path{};
     for (int i = 1; i < argc; ++i) {
       const std::string arg(argv[i]);
-      if (arg == "--bench") do_bench = true;
-      else if (arg == "--break-lora") break_lora = true;
+      if (arg == "--break-lora") break_lora = true;
       else if (arg == "--break-nibble") break_nibble = true;
       else if (arg == "--break-swiglu-quant") break_sq = true;
       else if (arg == "--ckpt" && i + 1 < argc) ckpt_path = argv[++i];
@@ -273,10 +170,5 @@ int main(int argc, char** argv) {
     test_synthetic_shapes(break_lora, break_nibble);
     if (!break_lora && !break_nibble) test_fused_ops(break_sq);
     if (!ckpt_path.empty()) test_real_checkpoint(ckpt_path, break_lora, break_nibble);
-    if (do_bench) {
-      run_bench(128);
-      run_block_pipeline_bench(30310, "3s 0.92MP");
-      run_block_pipeline_bench(92641, "10.1s 0.92MP");
-    }
   });
 }

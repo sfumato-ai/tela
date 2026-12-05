@@ -1,6 +1,3 @@
-// Ring on the card with synthetic pieces: every copied byte lands in its slot (also while the compute is slower than
-// the copy, which is when a slot-reuse race shows), and a copy-bound and a compute-bound stream run in the time of the
-// slower side. The rate is printed; the real pieces' rate bar is in text_encoder_weights.
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -15,6 +12,7 @@
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/ring.h"
+#include "test_gpu_utils.h"
 
 namespace {
 
@@ -116,6 +114,7 @@ void check_overlap() {
 
 int main() {
   return check::run("core_ring", [] {
+    test_gpu::require_cuda();
     check_bytes(0);
     check_bytes(30);
     check_overlap();

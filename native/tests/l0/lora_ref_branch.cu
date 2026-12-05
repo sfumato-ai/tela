@@ -1,7 +1,4 @@
 #include "check.h"
-// L0 GPU unit test for lora::RefBranch: verifies real codecopsd_minimax_h3_ref2va.safetensors block 0 & block 49
-// against an independent FP32 CPU oracle, proves non-reference rows stay 100% bit-identical, proves block 49 leaves Q
-// untouched, and verifies double-buffered multi-block streaming.
 #include "core/check.h"
 #include "core/config.h"
 #include "core/safetensors.h"
@@ -121,7 +118,6 @@ int main() {
     void* d_scratch = nullptr;
     CUDA_CHECK(cudaMalloc(&d_scratch, scratch_b));
 
-    // Host inputs
     std::vector<float> h_f(std::size_t(rows) * hidden), norm_w_f(hidden), shift_f(stride), scale_f(stride);
     std::vector<float> qkv_f(std::size_t(rows) * qkv_w), attn_f(std::size_t(rows) * inner), y_f(std::size_t(rows) * hidden);
     std::vector<float> fc1_f(std::size_t(rows) * 2 * ffn);
@@ -138,7 +134,6 @@ int main() {
     const auto qkv_bf0 = to_bf16(qkv_f), attn_bf = to_bf16(attn_f), y_bf0 = to_bf16(y_f), fc1_bf0 = to_bf16(fc1_f);
     const std::vector<norm::Range> ranges = {{0, rows, 0}};
 
-    // Device allocations
     __nv_bfloat16 *d_h = nullptr, *d_nw = nullptr, *d_qkv = nullptr, *d_attn = nullptr, *d_y = nullptr, *d_fc1 = nullptr;
     float *d_shift = nullptr, *d_scale = nullptr;
     norm::Range* d_ranges = nullptr;
@@ -162,7 +157,6 @@ int main() {
     const linear::Norm norm_cfg{.weight = d_nw, .eps = eps, .shift = d_shift, .scale = d_scale, .stride = stride,
                                 .ranges = d_ranges, .count = 1};
 
-    // CPU normed reference rows [ref_begin, ref_end)
     std::vector<float> normed_ref(std::size_t(ref_rows) * hidden);
     for (int i = 0; i < ref_rows; ++i) {
       double ss = 0;
@@ -178,7 +172,6 @@ int main() {
       }
     }
 
-    // ---- Test Block 0 (all 6 projections) ----
     CUDA_CHECK(cudaMemcpy(d_qkv, qkv_bf0.data(), qkv_bf0.size() * 2, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_y, y_bf0.data(), y_bf0.size() * 2, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_fc1, fc1_bf0.data(), fc1_bf0.size() * 2, cudaMemcpyHostToDevice));
@@ -194,7 +187,6 @@ int main() {
     CUDA_CHECK(cudaMemcpy(y_got.data(), d_y, y_got.size() * 2, cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(fc1_got.data(), d_fc1, fc1_got.size() * 2, cudaMemcpyDeviceToHost));
 
-    // 1. Non-reference rows MUST be 100% bit-identical!
     check_bit_identical_rows(qkv_got, qkv_bf0, 0, ref_begin, qkv_w, "b0.qkv.pre");
     check_bit_identical_rows(qkv_got, qkv_bf0, ref_end, rows, qkv_w, "b0.qkv.post");
     check_bit_identical_rows(y_got, y_bf0, 0, ref_begin, hidden, "b0.out.pre");
@@ -202,7 +194,6 @@ int main() {
     check_bit_identical_rows(fc1_got, fc1_bf0, 0, ref_begin, 2 * ffn, "b0.fc1.pre");
     check_bit_identical_rows(fc1_got, fc1_bf0, ref_end, rows, 2 * ffn, "b0.fc1.post");
 
-    // 2. Reference rows must match FP32 CPU oracle
     std::vector<float> qkv_ref(std::size_t(ref_rows) * qkv_w);
     for (int i = 0; i < ref_rows; ++i)
       for (int c = 0; c < qkv_w; ++c) qkv_ref[std::size_t(i) * qkv_w + c] = bf(qkv_f[std::size_t(ref_begin + i) * qkv_w + c]);
@@ -229,7 +220,6 @@ int main() {
     check_close(from_bf16({fc1_got.begin() + std::size_t(ref_begin) * 2 * ffn, fc1_got.begin() + std::size_t(ref_end) * 2 * ffn}),
                 fc1_ref, "b0.fc1");
 
-    // Test fc2 on clean y_bf0 using fc1_bf0
     CUDA_CHECK(cudaMemcpy(d_y, y_bf0.data(), y_bf0.size() * 2, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_fc1, fc1_bf0.data(), fc1_bf0.size() * 2, cudaMemcpyHostToDevice));
     rb->add_fc2(b0, d_fc1, 0, rows, ref_begin, ref_end, d_y, d_scratch, stream);
@@ -252,7 +242,6 @@ int main() {
                 fc2_y_ref, "b0.fc2");
     rb->release(0, stream);
 
-    // ---- Test Block 49 (to_k and to_v ONLY: Q columns MUST stay 100% bit-identical!) ----
     CUDA_CHECK(cudaMemcpy(d_qkv, qkv_bf0.data(), qkv_bf0.size() * 2, cudaMemcpyHostToDevice));
     const lora::RefBlock b49 = rb->acquire(49, d_scratch, stream);
     if (b49.q || b49.out || b49.fc1 || b49.fc2 || !b49.k || !b49.v)
@@ -274,7 +263,6 @@ int main() {
     check_close(from_bf16({qkv_got.begin() + std::size_t(ref_begin) * qkv_w, qkv_got.begin() + std::size_t(ref_end) * qkv_w}),
                 qkv49_ref, "b49.kv");
 
-    // ---- Test double-buffered streaming across blocks 0..3 ----
     for (int blk = 0; blk < 4; ++blk) {
       const lora::RefBlock rb_blk = rb->acquire(blk, d_scratch, stream);
       rb->add_out(rb_blk, d_attn, ref_begin, ref_end, d_y, d_scratch, stream);

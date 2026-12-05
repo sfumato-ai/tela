@@ -1,6 +1,3 @@
-// The text encoder's real pieces: load fills the pinned region, and after Ring::acquire every tensor of every piece
-// sits in the slot at the view's address with the checkpoint's bytes; the 53 pieces stream at the rate of plain pinned
-// copies of the same sizes.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -19,7 +16,6 @@ using namespace h3;
 using namespace h3::text_encoder;
 using check::require;
 
-// One piece's slot as the card holds it, copied back to the host.
 struct Fetched {
   const std::byte* device;
   std::byte* host;
@@ -30,7 +26,6 @@ struct Compare {
   const Safetensors& checkpoint;
   Fetched piece;
 
-  // Tensors that must sit back to back from `at`, in this order.
   void parts(const void* at, std::initializer_list<std::string> names) const {
     const std::byte* p = static_cast<const std::byte*>(at);
     for (const std::string& name : names) {
@@ -132,7 +127,6 @@ int main() {
     std::byte* back[slots];
     for (std::byte*& b : back) CUDA_CHECK(cudaMallocHost(&b, host.pieces.slot_bytes));
 
-    // Bytes: the compute stream only copies the acquired slots back.
     {
       Ring ring(host.pieces, slots, device, stream);
       const auto fetch = [&](int piece, std::byte* to) {
@@ -154,7 +148,6 @@ int main() {
     }
     std::printf("bytes: all %d pieces equal the checkpoint\n", vision_pieces + layers);
 
-    // Rate: the ring against plain copies of the same pieces into one slot, interleaved, three rounds each.
     const auto plain = [&] {
       CUDA_CHECK(cudaStreamSynchronize(stream));
       const auto t = std::chrono::steady_clock::now();

@@ -1,5 +1,3 @@
-// L1 test & benchmark for the video VAE INT8 ConvRot ViT3D decoder: single-tile block-by-block check against S3-09's
-// FP64 oracle + INT8 reference, and full 73-frame PSNR/SSIM vs FP16 and INT8 references on crush 0.92 MP and 0.5 MP.
 #include "check.h"
 #include "vae_seam_metric.h"
 #include "core/check.h"
@@ -72,7 +70,6 @@ struct Quality {
   double pct_diff = 0;
 };
 
-// Multi-threaded separable 11x11 Gaussian SSIM (sigma=1.5, data_range=255) + PSNR on RGB24 frames [F, H, W, 3].
 Quality compare_frames(const std::uint8_t* a, const std::uint8_t* b, int F, int H, int W) {
   constexpr int K = 11, R = 5;
   double g[K], gsum = 0;
@@ -331,7 +328,6 @@ int main() {
       check_clip("c092", f92, 1312, 736, med92, min92, max92, ref92_fp16, ref92_int8);
       check_clip("c05", f05, 960, 544, med05, min05, max05, ref05_fp16, ref05_int8);
 
-      // Verify low-VRAM budget (1 GiB -> <= 800 MiB scratch) bit-exact quality and O(1) 60s scratch.
       dec.set_vram_budget(std::size_t(1024) << 20);
       const std::size_t low_sb = dec.scratch_bytes(22, 82, 46);
       const std::size_t low_sb_60s = dec.scratch_bytes(360, 82, 46);
@@ -367,7 +363,6 @@ int main() {
                      std::string(tag) + " low-VRAM: PSNR/SSIM drifted from default");
 
       if (prec == vae::DecodePrecision::int4) {
-        // 60 s multi-chunk temporal stress (t=360 -> 72 chunks, single spatial tile 256x256) inside low_scratch.
         std::vector<float> z_long(std::size_t(24) * 360 * 16 * 16, 0.f);
         for (std::size_t i = 0; i < z_long.size(); ++i) z_long[i] = z92[i % z92.size()];
         const auto ts0 = std::chrono::steady_clock::now();

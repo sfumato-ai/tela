@@ -11,6 +11,7 @@
 #include "models/common/hessian.h"
 #include "models/common/quantize.h"
 #include "models/h3/dit.h"
+#include "test_gpu_utils.h"
 
 #include <nlohmann/json.hpp>
 
@@ -698,6 +699,7 @@ void test_synthetic_engine_and_guards(cudaStream_t stream) {
 
 int main() {
   return check::run("kernels_hessian_gptq", [] {
+    test_gpu::require_cuda();
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreate(&stream));
 

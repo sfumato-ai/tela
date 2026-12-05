@@ -1,7 +1,3 @@
-// L1 standalone codecs integration test: drives engine::Codecs directly from raw media files (sheet.png,
-// crush-guide-3s.mp4, crush-prompt.txt) at 0.92 MP, checks every encoded piece (prompt, sheet, guide, sound) against
-// R3-CAP / FP64 / FP32 references, verifies TE cached-prefix bit-identity, packs a DiT request, and checks VAE decode +
-// stereo audio passthrough.
 #include "check.h"
 #include "core/arena.h"
 #include "core/check.h"
@@ -115,7 +111,6 @@ int main() {
     enc.guide = codecs.encode_guide(in, g, arena, stream);
     enc.sound = codecs.encode_sound(in, g, arena, stream);
 
-    // Check Sheet & Guide latents against R3-CAP captures.
     const Safetensors ref_sheet(check::data("r3cap/crush-092mp/sheet.safetensors"));
     const auto want_sheet = check::read<float>(ref_sheet, "Sheet.latent");
     check::require(enc.sheet.latent.size() == want_sheet.size(), "sheet latent size mismatch");
@@ -130,7 +125,6 @@ int main() {
     std::printf("guide rel_l2=%.4e (bar 5.0e-3)\n", guide_err);
     check::require(guide_err <= 5e-3, "guide latent rel_l2 exceeded bar");
 
-    // Check Sound latents against FP64 oracle & ComfyUI reference.
     const Safetensors aud_oracle(check::data("vae5/audio_oracle.safetensors"));
     const Safetensors aud_ref(check::data("vae5/audio_reference.safetensors"));
     const auto o_ref = check::read<double>(aud_oracle, "latent_ref");
@@ -144,7 +138,6 @@ int main() {
     std::printf("sound ref=%.3e (bar %.3e) tgt=%.3e (bar %.3e)\n", err_aref, bar_aref, err_atgt, bar_atgt);
     check::require(err_aref <= bar_aref && err_atgt <= bar_atgt, "audio VAE latent exceeded reference error");
 
-    // Check Prompt tags & states against R3-CAP + FP32 oracle when present, plus shape & finiteness always.
     check::require(enc.prompt.tags.size() == 2880 && enc.prompt.states.size() == 2880ull * text_encoder::hidden,
                    "unexpected crush-092mp prompt shape: tags=" + std::to_string(enc.prompt.tags.size()));
     for (const __nv_bfloat16 v : enc.prompt.states) check::require(std::isfinite(float(v)), "non-finite prompt state");
@@ -166,7 +159,6 @@ int main() {
       check::require(te_err <= 0.1456, "prompt states rel_l2 exceeded FP32 oracle bar");
     }
 
-    // Check TE sheet prefix KV cache bit-identity on a second clip (aqm) sharing the sheet.
     h3_inputs in_aqm = in;
     in_aqm.guide = aqm_clip.frames.data(), in_aqm.guide_frames = aqm_clip.count;
     in_aqm.guide_width = aqm_clip.width, in_aqm.guide_height = aqm_clip.height;
@@ -180,11 +172,9 @@ int main() {
                    "TE cached prefix produced different bits than fresh prefix");
     std::printf("prefix cache bit-identity: ok (%zu rows)\n", aqm_cached.tags.size());
 
-    // Pack real encoded pieces into a DiT request.
     const model::Request req = engine::pack(enc, in, defaults.pack);
     check::require(req.video_t == 22 && req.video_h == 82 && req.video_w == 46, "packed request shape mismatch");
 
-    // Check VAE decode + stereo audio passthrough on R3-CAP final latent.
     const Safetensors ref_fin(check::data("r3cap/crush-092mp/final_latent.safetensors"));
     model::Result res;
     res.video = check::read<float>(ref_fin, "video");
