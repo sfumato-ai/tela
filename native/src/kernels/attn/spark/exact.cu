@@ -409,14 +409,15 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_kernel(const Exac
       ptx::cp_async16(base + ss_off + (buf << 9) + int(threadIdx.x) * 16, pm.k_scale + b * tile + int(threadIdx.x) * 2);
   };
 
-  if (pm.tiles > 0) stage_tile(0, 0);
+  if (pm.tiles > 0) stage_tile(pm.tiles - 1, 0);
   commit_copies();
 #pragma unroll 1
-  for (int kb = 0; kb < pm.tiles; ++kb) {
-    const int cur = kb & 1;
+  for (int step = 0; step < pm.tiles; ++step) {
+    const int cur = step & 1;
     wait_copies<0>();
     __syncthreads();
-    if (kb + 1 < pm.tiles) stage_tile(kb + 1, cur ^ 1);
+    const int next_kb = pm.tiles - 2 - step;
+    if (next_kb >= 0) stage_tile(next_kb, cur ^ 1);
     commit_copies();
 
     const float2* ss = reinterpret_cast<const float2*>(smem + ss_off + (cur << 9));
@@ -518,29 +519,51 @@ __global__ void __launch_bounds__(threads, min_blocks) exact_sparse_kernel(const
   const std::uint32_t* my_bits = pm.unrouted + tile_of_head * words;
   const int groups = (pm.tiles + tile - 1) / tile;
   const std::size_t h_groups = std::size_t(h) * (pm.padded / tile);
+  auto find_summary = [&](int start) -> int {
+    for (int g = start; g < groups; ++g) {
+      const int sb = g * tile, word = g * 2;
+      std::uint32_t w0 = lane == 0 ? my_bits[word] : 0u;
+      std::uint32_t w1 = lane == 0 && sb + 32 < pm.tiles ? my_bits[word + 1] : 0u;
+      if (__shfl_sync(0xffffffffu, w0 | w1, 0) != 0u) return g;
+    }
+    return groups;
+  };
+  int group = find_summary(0);
+  if (group < groups) {
+    const std::size_t g_off = std::size_t(h) * pm.padded + group * tile;
+    copy_tile(pm.summary_k + g_off * head_dim, pm.summary_v + (h_groups + group) * tile_bytes,
+              pm.summary_scale + g_off, 0);
+  }
+  commit_copies();
+  int cur = 0;
 #pragma unroll 1
-  for (int group = 0; group < groups; ++group) {
-    const int sum_base = group * tile, word = group * 2;
-    std::uint32_t bits0 = lane == 0 ? my_bits[word] : 0u;
-    std::uint32_t bits1 = lane == 0 && sum_base + 32 < pm.tiles ? my_bits[word + 1] : 0u;
-    bits0 = __shfl_sync(0xffffffffu, bits0, 0);
-    bits1 = __shfl_sync(0xffffffffu, bits1, 0);
-    if (!(bits0 | bits1)) continue;
-
-    const std::size_t g_off = std::size_t(h) * pm.padded + sum_base;
-    copy_tile(pm.summary_k + g_off * head_dim, pm.summary_v + (h_groups + group) * tile_bytes, pm.summary_scale + g_off, 0);
-    commit_copies();
+  while (group < groups) {
     wait_copies<0>();
     __syncthreads();
+    const int n_group = find_summary(group + 1);
+    if (n_group < groups) {
+      const std::size_t g_off = std::size_t(h) * pm.padded + n_group * tile;
+      copy_tile(pm.summary_k + g_off * head_dim, pm.summary_v + (h_groups + n_group) * tile_bytes,
+                pm.summary_scale + g_off, cur ^ 1);
+    }
+    commit_copies();
 
-    const float2* ss = reinterpret_cast<const float2*>(smem + 2 * tile_bytes);
+    const int sum_base = group * tile, word = group * 2;
+    const std::uint32_t bits0 = __shfl_sync(0xffffffffu, lane == 0 ? my_bits[word] : 0u, 0);
+    const std::uint32_t bits1 =
+        __shfl_sync(0xffffffffu, (lane == 0 && sum_base + 32 < pm.tiles) ? my_bits[word + 1] : 0u, 0);
+    const uint32_t sbase = base + cur * stage_bytes;
+    const float2* ss = reinterpret_cast<const float2*>(smem + cur * stage_bytes + 2 * tile_bytes);
     float p[score_tiles][4];
     float bmax[2] = {use_fp8 ? neg : (m_r[0] - 20.f), use_fp8 ? neg : (m_r[1] - 20.f)};
     bool has[2] = {false, false};
-    tile_qk_summary_scores(base, qa, ss, qsc, lane, sum_base, pm.tiles, bits0, bits1, p, bmax, has);
-    tile_softmax_pv<true, true, use_fp8>(p, bmax, has, base + tile_bytes, lane, pm.pv_tau, m_r, l_r, c_r, o_acc, o16, acc_n);
-    __syncthreads();
+    tile_qk_summary_scores(sbase, qa, ss, qsc, lane, sum_base, pm.tiles, bits0, bits1, p, bmax, has);
+    tile_softmax_pv<true, true, use_fp8>(p, bmax, has, sbase + tile_bytes, lane, pm.pv_tau, m_r, l_r, c_r, o_acc, o16,
+                                         acc_n);
+    group = n_group;
+    cur ^= 1;
   }
+  wait_copies<0>();
 
   if constexpr (use_fp8) { if (acc_n > 0) ptx::flush_f16(o16, o_acc); }
   store_epilogue<use_fp8>(pm, h, q_row0, lane, l_r, o_acc);

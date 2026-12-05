@@ -355,14 +355,23 @@ __device__ __forceinline__ void epilogue_lora_down_r32(const __nv_bfloat16* sX0,
     }
   }
   float* part_base = fc2_lora_t_f32 + std::size_t(tg) * std::size_t(M) * kR32;
+  const std::uint64_t st_pol = l2::policy<l2::Evict::first>();
 #pragma unroll
   for (int mi = 0; mi < 2; ++mi) {
     const int r0 = bm + lwm * 32 + mi * 16 + gid, r1 = r0 + 8;
 #pragma unroll
     for (int ni = 0; ni < 2; ++ni) {
       const int c0 = lwn * 16 + ni * 8 + t4 * 2;
-      if (r0 < M) *reinterpret_cast<float2*>(part_base + std::size_t(r0) * kR32 + c0) = make_float2(lacc[mi][ni][0], lacc[mi][ni][1]);
-      if (r1 < M) *reinterpret_cast<float2*>(part_base + std::size_t(r1) * kR32 + c0) = make_float2(lacc[mi][ni][2], lacc[mi][ni][3]);
+      if (r0 < M) {
+        l2::st8<l2::Evict::first>(part_base + std::size_t(r0) * kR32 + c0,
+                                  make_uint2(__float_as_uint(lacc[mi][ni][0]), __float_as_uint(lacc[mi][ni][1])),
+                                  st_pol);
+      }
+      if (r1 < M) {
+        l2::st8<l2::Evict::first>(part_base + std::size_t(r1) * kR32 + c0,
+                                  make_uint2(__float_as_uint(lacc[mi][ni][2]), __float_as_uint(lacc[mi][ni][3])),
+                                  st_pol);
+      }
     }
   }
 }
@@ -412,7 +421,7 @@ __device__ __forceinline__ void unpack_store_16(std::uint32_t w0, std::uint32_t 
 }
 
 __device__ __forceinline__ void map_cta(int cta_tile_id, int m_tiles, int n_tiles, bool small_l2, int& tm, int& tn) {
-  const int grp_n = small_l2 ? 4 : 8;
+  const int grp_n = 8;
   const int group_ctas = grp_n * m_tiles;
   const int gid = cta_tile_id / group_ctas;
   const int first_n = gid * grp_n;

@@ -293,7 +293,7 @@ struct Codecs::Impl {
   audio_vae::HostModel& ensure_audio() {
     return ensure_slot(audio, [&] {
       check_codec_file(paths.audio_vae, "audio VAE");
-      return std::make_unique<audio_vae::HostModel>(paths.audio_vae, audio_vae::Math::fp32);
+      return std::make_unique<audio_vae::HostModel>(paths.audio_vae, audio_vae::Math::tf32);
     });
   }
 
@@ -301,7 +301,7 @@ struct Codecs::Impl {
     consume_prefetch();
     return ensure_slot(audio_dec, [&] {
       check_codec_file(paths.audio_vae, "audio VAE");
-      return std::make_unique<audio_vae::DecoderHostModel>(paths.audio_vae, audio_vae::Math::fp32);
+      return std::make_unique<audio_vae::DecoderHostModel>(paths.audio_vae, audio_vae::Math::tf32);
     });
   }
 
@@ -742,7 +742,7 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
           else if (st == Stage::image_dec)
             res.image_dec = vae::ImageDecoder::load_host(paths.image_vae, threads, cancel.get());
           else if (st == Stage::audio_dec)
-            res.audio_dec = audio_vae::DecoderHostModel::load_host(paths.audio_vae, audio_vae::Math::fp32, threads, cancel.get());
+            res.audio_dec = audio_vae::DecoderHostModel::load_host(paths.audio_vae, audio_vae::Math::tf32, threads, cancel.get());
         }
         return res;
       });

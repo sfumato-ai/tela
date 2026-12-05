@@ -117,7 +117,7 @@ struct ImagePlan {
 void gemm_f16(nn::Ctx& c, const __half* w, const __half* x, __half* y, const __half* bias, int m, int n, int k,
               const nn::Workspace& ws) {
   nn::dense_gemm(c, {.w = w, .x = x, .y = y, .bias = bias, .m = m, .n = n, .k = k,
-                     .ab_type = CUDA_R_16F, .cd_type = CUDA_R_16F, .compute = CUBLAS_COMPUTE_32F,
+                     .ab_type = CUDA_R_16F, .cd_type = CUDA_R_16F, .compute = CUBLAS_COMPUTE_16F,
                      .workspace = ws.data, .workspace_bytes = ws.bytes});
 }
 
@@ -132,17 +132,13 @@ void run_image_layer(nn::Ctx& c, int layer, const ImageLayer& lw, const ImageSta
     auto norm = nn::RmsNorm<__half, float>{vec(sw.norm1), k_img_eps}(c, x);
     auto qkv = c.alloc<__half>(rows, k_img_qkv_dim);
     gemm_f16(c, lw.qkv_w, norm.data, qkv.data, lw.qkv_b, rows, k_img_qkv_dim, k_img_dim, blas_ws);
-    if (!c.is_measuring()) launch_cast_fp16_bf16_inplace(qkv.data, std::size_t(rows) * (k_img_qkv_dim / 2), true, c.stream);
 
-    auto attn = c.alloc<__nv_bfloat16>(rows, k_img_dim);
-    auto qkv_bf16 = qkv.view_as<__nv_bfloat16>(rows, k_img_qkv_dim);
-    nn::attend(c, nn::interleaved_qkv(qkv_bf16, attn, k_img_heads, k_img_head_dim, rope, k_img_rope_pairs)
+    auto attn = c.alloc<__half>(rows, k_img_dim);
+    nn::attend(c, nn::interleaved_qkv(qkv, attn, k_img_heads, k_img_head_dim, rope, k_img_rope_pairs)
                       .qk_rms(k_img_eps)
                       .with_segments(segs, batch_tiles));
-    if (!c.is_measuring()) launch_cast_fp16_bf16_inplace(attn.data, std::size_t(rows) * (k_img_dim / 2), false, c.stream);
 
-    gemm_f16(c, lw.out_w, reinterpret_cast<const __half*>(attn.data), norm.data, lw.out_b, rows, k_img_dim, k_img_dim,
-             blas_ws);
+    gemm_f16(c, lw.out_w, attn.data, norm.data, lw.out_b, rows, k_img_dim, k_img_dim, blas_ws);
     if (!c.is_measuring()) launch_add_scaled_f16(x.data, norm.data, vec(sw.scale1), rows, c.stream);
   }
 

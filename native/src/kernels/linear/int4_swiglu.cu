@@ -659,13 +659,26 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
 
 __global__ void reduce_lora_t_r32_kernel(const float* __restrict__ partials, __nv_bfloat16* __restrict__ dst,
                                          int rows, int g_tiles) {
-  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  const int total = rows * kRank32;
-  if (idx >= total) return;
-  const std::size_t stride = std::size_t(rows) * kRank32;
-  float sum = 0.f;
-  for (int tg = 0; tg < g_tiles; ++tg) sum += partials[std::size_t(tg) * stride + idx];
-  dst[idx] = __float2bfloat16_rn(sum);
+  const int vidx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int total_v4 = rows * (kRank32 / 4);
+  if (vidx >= total_v4) return;
+  const std::size_t stride_v4 = std::size_t(rows) * (kRank32 / 4);
+  const auto* src = reinterpret_cast<const uint4*>(partials);
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+  for (int tg = 0; tg < g_tiles; ++tg) {
+    const uint4 raw = l2::ld_stream<l2::Evict::first>(src + std::size_t(tg) * stride_v4 + vidx, pol);
+    s0 += __uint_as_float(raw.x);
+    s1 += __uint_as_float(raw.y);
+    s2 += __uint_as_float(raw.z);
+    s3 += __uint_as_float(raw.w);
+  }
+  const __nv_bfloat162 b01 = __floats2bfloat162_rn(s0, s1);
+  const __nv_bfloat162 b23 = __floats2bfloat162_rn(s2, s3);
+  uint2 out;
+  out.x = *reinterpret_cast<const std::uint32_t*>(&b01);
+  out.y = *reinterpret_cast<const std::uint32_t*>(&b23);
+  l2::st8<l2::Evict::first>(reinterpret_cast<uint2*>(dst) + vidx, out, pol);
 }
 
 __global__ void cast_f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int n) {
@@ -682,8 +695,8 @@ __global__ void cast_f32_to_bf16_kernel(const float* __restrict__ src, __nv_bflo
 namespace detail {
 
 void launch_reduce_lora_t_r32(const float* partials, __nv_bfloat16* dst, int rows, int g_tiles, cudaStream_t stream) {
-  const int total = rows * kRank32;
-  reduce_lora_t_r32_kernel<<<(total + 255) / 256, 256, 0, stream>>>(partials, dst, rows, g_tiles);
+  const int total_v4 = rows * (kRank32 / 4);
+  reduce_lora_t_r32_kernel<<<(total_v4 + 255) / 256, 256, 0, stream>>>(partials, dst, rows, g_tiles);
   CUDA_CHECK(cudaGetLastError());
 }
 

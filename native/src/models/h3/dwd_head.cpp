@@ -120,7 +120,7 @@ DwdGeometry build_geometry(int t_dim, int h_dim, int w_dim) {
           step.k_idx.insert(step.k_idx.end(), gk.begin(), gk.end());
           const int win_id = int(step.descs.size());
           step.descs.push_back({q_off, q_len, k_off, int(step.k_idx.size()) - k_off});
-          for (int q0 = 0; q0 < q_len; q0 += 4) {
+          for (int q0 = 0; q0 < q_len; q0 += 64) {
             step.tile_win.push_back(win_id);
             step.tile_q0.push_back(q0);
           }
@@ -139,7 +139,7 @@ DwdGeometry build_geometry(int t_dim, int h_dim, int w_dim) {
       for (int r = 0; r < len_b; ++r) step.k_idx.push_back(s0 + r);
       const int win_id = int(step.descs.size());
       step.descs.push_back({q_off, k_global, k_off, len_b});
-      for (int q0 = 0; q0 < k_global; q0 += 4) {
+      for (int q0 = 0; q0 < k_global; q0 += 64) {
         step.tile_win.push_back(win_id);
         step.tile_q0.push_back(q0);
       }
@@ -300,6 +300,49 @@ struct SolH3DWDHead::Impl {
     auto v_ring = c.alloc<__nv_bfloat16>(ring_rows, k_dim);
     auto out_ring = c.alloc<__nv_bfloat16>(ring_rows, k_dim);
 
+    struct StepViews {
+      const int* q_idx = nullptr;
+      const int* k_idx = nullptr;
+      const WindowDesc* descs = nullptr;
+      const int* tile_win = nullptr;
+      const int* tile_q0 = nullptr;
+      int tiles = 0;
+    };
+    std::array<std::vector<StepViews>, 2> gpu_shifts;
+    for (int si = 0; si < 2; ++si) {
+      const auto& sched = geo.shifts[si];
+      gpu_shifts[si].resize(geo.nb);
+      std::vector<int> h_q, h_k, h_tw, h_tq;
+      std::vector<WindowDesc> h_d;
+      std::vector<std::array<std::size_t, 5>> offs(geo.nb);
+      for (int b = 0; b < geo.nb; ++b) {
+        const auto& st = sched.steps[b];
+        offs[b] = {h_q.size(), h_k.size(), h_d.size(), h_tw.size(), h_tq.size()};
+        h_q.insert(h_q.end(), st.q_idx.begin(), st.q_idx.end());
+        h_k.insert(h_k.end(), st.k_idx.begin(), st.k_idx.end());
+        h_d.insert(h_d.end(), st.descs.begin(), st.descs.end());
+        h_tw.insert(h_tw.end(), st.tile_win.begin(), st.tile_win.end());
+        h_tq.insert(h_tq.end(), st.tile_q0.begin(), st.tile_q0.end());
+      }
+      auto d_q = c.alloc<int>(int(h_q.size()), 1);
+      auto d_k = c.alloc<int>(int(h_k.size()), 1);
+      auto d_d = c.alloc<WindowDesc>(int(h_d.size()), 1);
+      auto d_tw = c.alloc<int>(int(h_tw.size()), 1);
+      auto d_tq = c.alloc<int>(int(h_tq.size()), 1);
+      if (!c.is_measuring()) {
+        copy_to_device(d_q.data, h_q, c.stream);
+        copy_to_device(d_k.data, h_k, c.stream);
+        copy_to_device(d_d.data, h_d, c.stream);
+        copy_to_device(d_tw.data, h_tw, c.stream);
+        copy_to_device(d_tq.data, h_tq, c.stream);
+      }
+      for (int b = 0; b < geo.nb; ++b) {
+        const auto& st = sched.steps[b];
+        gpu_shifts[si][b] = {d_q.data + offs[b][0], d_k.data + offs[b][1], d_d.data + offs[b][2],
+                             d_tw.data + offs[b][3], d_tq.data + offs[b][4], int(st.tile_win.size())};
+      }
+    }
+
     for (int li = 0; li < int(blocks.size()); ++li) {
       const auto& blk = blocks[li];
       const auto& sched = geo.shifts[li & 1];
@@ -323,23 +366,10 @@ struct SolH3DWDHead::Impl {
         }
 
         const auto& step = sched.steps[b];
-        if (!step.tile_win.empty()) {
-          auto s = c.scope();
-          auto d_q_idx = c.alloc<int>(int(step.q_idx.size()), 1);
-          auto d_k_idx = c.alloc<int>(int(step.k_idx.size()), 1);
-          auto d_descs = c.alloc<WindowDesc>(int(step.descs.size()), 1);
-          auto d_tile_win = c.alloc<int>(int(step.tile_win.size()), 1);
-          auto d_tile_q0 = c.alloc<int>(int(step.tile_q0.size()), 1);
-          if (!c.is_measuring()) {
-            copy_to_device(d_q_idx.data, step.q_idx, c.stream);
-            copy_to_device(d_k_idx.data, step.k_idx, c.stream);
-            copy_to_device(d_descs.data, step.descs, c.stream);
-            copy_to_device(d_tile_win.data, step.tile_win, c.stream);
-            copy_to_device(d_tile_q0.data, step.tile_q0, c.stream);
-            dwd::indexed_attend(q_ring.data, key_ring.data, v_ring.data, d_q_idx.data, d_k_idx.data,
-                                d_descs.data, d_tile_win.data, d_tile_q0.data,
-                                int(step.tile_win.size()), out_ring.data, c.stream);
-          }
+        const auto& view = gpu_shifts[li & 1][b];
+        if (view.tiles > 0 && !c.is_measuring()) {
+          dwd::indexed_attend(q_ring.data, key_ring.data, v_ring.data, view.q_idx, view.k_idx, view.descs,
+                              view.tile_win, view.tile_q0, view.tiles, out_ring.data, c.stream);
         }
 
         for (int c_blk : step.blocks_done) {

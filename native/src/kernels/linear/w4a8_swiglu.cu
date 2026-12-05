@@ -56,6 +56,7 @@ __device__ __noinline__ void quantize_and_lora_down(std::uint8_t* smem_raw, cons
   load_inv_smooth(fc2_smooth, bn_grp + lane * 8, inv_sm);
   const __nv_bfloat16* sX_src = (lane < 16) ? sX0 : sX1;
   const int c_x = (lane & 15) << 3;
+  const std::uint64_t st_pol = l2::policy<l2::Evict::first>();
 
 #pragma unroll 1
   for (int ri = 0; ri < 16; ++ri) {
@@ -64,18 +65,16 @@ __device__ __noinline__ void quantize_and_lora_down(std::uint8_t* smem_raw, cons
     float v[8];
     const uint4 raw = *reinterpret_cast<const uint4*>(sX_src + swz_bf16_128(lr, c_x));
     if constexpr (EmitAct) {
-      if (g_row < M)
-        l2::st16<l2::Evict::first>(act_out + std::size_t(g_row) * N_half + bn_grp + lane * 8, raw,
-                                   l2::policy<l2::Evict::first>());
+      if (g_row < M) l2::st16<l2::Evict::first>(act_out + std::size_t(g_row) * N_half + bn_grp + lane * 8, raw, st_pol);
     }
     unpack_bf16(raw, v);
 #pragma unroll
     for (int j = 0; j < 8; ++j) v[j] *= inv_sm[j];
-    walsh_hadamard<256>(v, lane);
+    walsh_hadamard_unscaled<256>(v, lane);
     __half s_h;
-    const uint2 pk = quantize_group_s8_pack<256>(v, s_h);
+    const uint2 pk = quantize_group_s8_pack<256, true>(v, s_h);
     if (g_row < M) {
-      *reinterpret_cast<uint2*>(fc2_codes + std::size_t(g_row) * N_half + bn_grp + lane * 8) = pk;
+      l2::st8<l2::Evict::first>(fc2_codes + std::size_t(g_row) * N_half + bn_grp + lane * 8, pk, st_pol);
       if (lane == 0) sSc[lr] = s_h;
     }
   }
