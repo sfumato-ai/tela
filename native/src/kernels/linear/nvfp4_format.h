@@ -109,6 +109,11 @@ H3_NVFP4_HD float decode_ue4m3(std::uint8_t code) {
 
 H3_NVFP4_HD std::uint8_t encode_ue4m3(float x) {
   if (!(x > 0.0f)) return 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  std::uint16_t out;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(out) : "f"(0.0f), "f"(x));
+  return static_cast<std::uint8_t>(out & 0x7Fu);
+#else
   if (x >= k_ue4m3_max) return 0x7Eu;
   const std::uint32_t bits = float_to_bits(x);
   const int fp32_exp = static_cast<int>((bits >> 23) & 0xFFu) - 127;
@@ -126,6 +131,7 @@ H3_NVFP4_HD std::uint8_t encode_ue4m3(float x) {
   std::uint32_t out = (static_cast<std::uint32_t>(fp32_exp + 7) << 3) | m3;
   out += round_up;
   return static_cast<std::uint8_t>(out > 0x7Eu ? 0x7Eu : out);
+#endif
 }
 
 H3_NVFP4_HD float decode_e4m3(std::uint8_t code) {

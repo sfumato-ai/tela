@@ -166,6 +166,29 @@ void test_fused_swiglu() {
       const double rel_swi = test_gpu::rel_l2(y_swi.download(), test_gpu::swiglu_host(y_full.download().data(), m, n_half), true);
       std::printf("  [%-7s h=%-2d DualSwiGLU ] m=%-4d n=%-4d k=%-4d rel_l2=%.3e\n", path_tag(path), hadamard, m, n, k, rel_swi);
       require(rel_swi < 5.0e-3, std::string(path_tag(path)) + " DualSwiGLU mismatch: rel_l2=" + std::to_string(rel_swi));
+      {
+        const int br_rank = 32;
+        const auto mid_h = test_gpu::rand_bf16(rng, sz(m, br_rank), 0.2);
+        const auto up_h = test_gpu::rand_bf16(rng, sz(n, br_rank), 0.2);
+        const DeviceBuf<__nv_bfloat16> mid_d(mid_h), up_d(up_h);
+        const linear::SwiGLUBranch br{mid_d.ptr, up_d.ptr, br_rank};
+        DeviceBuf<__nv_bfloat16> y_br(sz(m, n_half));
+        linear::nvfp4::multiply_swiglu(coded, w.dev, y_br.ptr, 0, path, &br, 1);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        auto full_h = test_gpu::to_f32(y_full.download());
+        const auto mid_f = test_gpu::to_f32(mid_h), up_f = test_gpu::to_f32(up_h);
+        std::vector<__nv_bfloat16> full_br(sz(m, n));
+        for (int r = 0; r < m; ++r) {
+          for (int c = 0; c < n; ++c) {
+            double acc = full_h[sz(r, n) + sz(c)];
+            for (int rk = 0; rk < br_rank; ++rk) acc += double(mid_f[sz(r, br_rank) + rk]) * double(up_f[sz(c, br_rank) + rk]);
+            full_br[sz(r, n) + sz(c)] = __float2bfloat16_rn(static_cast<float>(acc));
+          }
+        }
+        const double rel_br = test_gpu::rel_l2(y_br.download(), test_gpu::swiglu_host(full_br.data(), m, n_half), true);
+        std::printf("  [%-7s h=%-2d SwiGLU+Br  ] m=%-4d n=%-4d k=%-4d rel_l2=%.3e\n", path_tag(path), hadamard, m, n, k, rel_br);
+        require(rel_br < 5.0e-3, std::string(path_tag(path)) + " DualSwiGLU+branch mismatch: rel_l2=" + std::to_string(rel_br));
+      }
       if (hadamard == 0) {
         const DeviceBuf<__nv_bfloat16> dummy_bias(sz(n));
         w.dev.bias = dummy_bias.ptr;

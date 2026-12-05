@@ -12,7 +12,7 @@ Zero-Python C++20/CUDA engine ([`sfumato-ai/tela`](https://github.com/sfumato-ai
 ### Readiness, Install & Weights
 
 ```bash
-tela --version       # sfumato tela 0.4.9 (abi v2)
+tela --version       # sfumato tela 0.4.10 (abi v2)
 tela doctor --json   # GPU, sm_arch, VRAM, 6-24 GB residency, models, cache, ffmpeg/ffprobe
 ```
 

@@ -21,6 +21,7 @@ constexpr int k_bk = 128;
 constexpr int k_bk_bytes = k_bk / 2;
 constexpr int k_stages = 3;
 constexpr int k_threads = 256;
+constexpr int k_max_branches = 4;
 
 struct SmemMain {
   alignas(128) std::uint8_t A[k_stages][k_bm * k_bk_bytes];
@@ -67,6 +68,8 @@ struct GemmArgs {
   const __nv_bfloat16* bias;
   __nv_bfloat16* y;
   Gate gate;
+  SwiGLUBranch branches[k_max_branches];
+  int branch_count;
   int M, N, K, s_x_stride, s_w_stride, rank;
   bool small_l2;
 };
@@ -82,6 +85,8 @@ struct GemmA8Args {
   const __nv_bfloat16* bias;
   __nv_bfloat16* y;
   Gate gate;
+  SwiGLUBranch branches[k_max_branches];
+  int branch_count;
   int M, N, K, s_x_stride, s_w_stride, rank;
   bool small_l2;
 };
@@ -264,8 +269,9 @@ __device__ __forceinline__ void store_epilogue(__nv_bfloat16* sC, const float (&
         const int g_col = bn + c;
         if (g_row >= M || g_col >= N) continue;
         if constexpr (Epilogue == EpilogueKind::plain) {
-          *reinterpret_cast<uint4*>(y + std::size_t(g_row) * N + g_col) =
-              *reinterpret_cast<const uint4*>(sC + r * k_ld + c);
+          l2::st16<l2::Evict::first>(y + std::size_t(g_row) * N + g_col,
+                                     *reinterpret_cast<const uint4*>(sC + r * k_ld + c),
+                                     l2::policy<l2::Evict::first>());
         } else {
           const int h_row = gate.begin + g_row;
           const int mod = int4::detail::find_mod(gate.ranges, gate.count, h_row);
@@ -468,7 +474,20 @@ __device__ __forceinline__ void run_a8_mainloop(SmemA8Main& main, const std::uin
   __syncthreads();
 }
 
-template <EpilogueKind Epilogue, bool HasBias>
+template <bool IsDualSwiGLU, bool HasBranch>
+__device__ __forceinline__ void add_branches(std::uint8_t* smem_raw, const SwiGLUBranch (&branches)[k_max_branches],
+                                             int branch_count, int M, int N, int bm, int bn, float (&acc)[4][8][4]) {
+  if constexpr (HasBranch) {
+#pragma unroll
+    for (int bi = 0; bi < k_max_branches; ++bi) {
+      if (bi < branch_count)
+        w4a8::detail::add_lowrank_bf16_inline<IsDualSwiGLU>(smem_raw, branches[bi].mid, branches[bi].up, M, N,
+                                                            branches[bi].rank, bm, bn, acc);
+    }
+  }
+}
+
+template <EpilogueKind Epilogue, bool HasBias, bool HasBranch = false>
 __global__ void __launch_bounds__(k_threads, 1) nvfp4_gemm_kernel(GemmArgs a) {
   constexpr bool k_dual = (Epilogue == EpilogueKind::dual_swiglu);
   extern __shared__ std::uint8_t smem_raw[];
@@ -576,6 +595,25 @@ __global__ void __launch_bounds__(k_threads, 1) nvfp4_gemm_kernel(GemmArgs a) {
   const int sfa_lane = sf_a_row(lane);
   const int sfb_lane = sf_b_row(lane);
 
+  std::uint32_t fa[4][4];
+  std::uint32_t sfa[4];
+  std::uint32_t fb[4][4];
+  std::uint32_t sfb[4][2];
+
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi) {
+    int4::detail::ldmatrix_x4(fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], sm.main.A[0] + a_off0 + mi * 1024);
+    sfa[mi] = sm.main.sA[0][0][wm * 64 + mi * 16 + sfa_lane];
+  }
+#pragma unroll
+  for (int ni2 = 0; ni2 < 4; ++ni2) {
+    const int b_base = w4a8::detail::warp_n_base<k_dual>(wn, ni2 * 2);
+    int4::detail::ldmatrix_x4(fb[ni2][0], fb[ni2][1], fb[ni2][2], fb[ni2][3],
+                              sm.main.B[0] + b_off0 + w4a8::detail::b_ni2_delta<k_dual>(ni2));
+    sfb[ni2][0] = sm.main.sB[0][0][b_base + sfb_lane];
+    sfb[ni2][1] = sm.main.sB[0][0][b_base + 8 + sfb_lane];
+  }
+
   int st = 0;
 #pragma unroll 1
   for (int kt = 0; kt < num_k_tiles; ++kt) {
@@ -587,61 +625,59 @@ __global__ void __launch_bounds__(k_threads, 1) nvfp4_gemm_kernel(GemmArgs a) {
     const std::uint8_t* sA_ptr = sm.main.A[st];
     const std::uint8_t* sB_ptr = sm.main.B[st];
 
-    std::uint32_t fa[4][4];
-    std::uint32_t sfa[4];
-    std::uint32_t fb[2][4];
-    std::uint32_t sfb[2][2];
-
-    {
-      const int b_base0 = w4a8::detail::warp_n_base<k_dual>(wn, 0);
-      int4::detail::ldmatrix_x4(fb[0][0], fb[0][1], fb[0][2], fb[0][3], sB_ptr + b_off0);
-      sfb[0][0] = sm.main.sB[st][0][b_base0 + sfb_lane];
-      sfb[0][1] = sm.main.sB[st][0][b_base0 + 8 + sfb_lane];
-    }
 #pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-      int4::detail::ldmatrix_x4(fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], sA_ptr + a_off0 + mi * 1024);
-      sfa[mi] = sm.main.sA[st][0][wm * 64 + mi * 16 + sfa_lane];
-    }
-
+    for (int ni2 = 0; ni2 < 4; ++ni2) {
+      const int n0 = ni2 * 2;
+      const int n1 = n0 + 1;
 #pragma unroll
-    for (int k_sub = 0; k_sub < 2; ++k_sub) {
-      const int k_xor = k_sub * 32;
-#pragma unroll
-      for (int ni2 = 0; ni2 < 4; ++ni2) {
-        const int cur = ni2 & 1;
-        const int nxt = cur ^ 1;
-        if (ni2 < 3) {
-          const int b_base = w4a8::detail::warp_n_base<k_dual>(wn, (ni2 + 1) * 2);
-          int4::detail::ldmatrix_x4(fb[nxt][0], fb[nxt][1], fb[nxt][2], fb[nxt][3],
-                                    sB_ptr + (b_off0 ^ k_xor) + w4a8::detail::b_ni2_delta<k_dual>(ni2 + 1));
-          sfb[nxt][0] = sm.main.sB[st][k_sub][b_base + sfb_lane];
-          sfb[nxt][1] = sm.main.sB[st][k_sub][b_base + 8 + sfb_lane];
-        } else if (k_sub == 0) {
-          const int b_base = w4a8::detail::warp_n_base<k_dual>(wn, 0);
-          int4::detail::ldmatrix_x4(fb[nxt][0], fb[nxt][1], fb[nxt][2], fb[nxt][3], sB_ptr + (b_off0 ^ 32));
-          sfb[nxt][0] = sm.main.sB[st][1][b_base + sfb_lane];
-          sfb[nxt][1] = sm.main.sB[st][1][b_base + 8 + sfb_lane];
-        }
-        const int n0 = ni2 * 2;
-        const int n1 = n0 + 1;
-#pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-          const int m = (ni2 & 1) ? (3 - mi) : mi;
-          mma_nvfp4_m16n8k64(acc[m][n0][0], acc[m][n0][1], acc[m][n0][2], acc[m][n0][3],
-                             fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb[cur][0], fb[cur][1], sfa[m], sfb[cur][0]);
-          mma_nvfp4_m16n8k64(acc[m][n1][0], acc[m][n1][1], acc[m][n1][2], acc[m][n1][3],
-                             fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb[cur][2], fb[cur][3], sfa[m], sfb[cur][1]);
-          if (k_sub == 0 && ni2 == 3) {
-            int4::detail::ldmatrix_x4(fa[m][0], fa[m][1], fa[m][2], fa[m][3], sA_ptr + (a_off0 ^ 32) + m * 1024);
-            sfa[m] = sm.main.sA[st][1][wm * 64 + m * 16 + sfa_lane];
-          }
+      for (int mi = 0; mi < 4; ++mi) {
+        const int m = (ni2 & 1) ? (3 - mi) : mi;
+        mma_nvfp4_m16n8k64(acc[m][n0][0], acc[m][n0][1], acc[m][n0][2], acc[m][n0][3],
+                           fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb[ni2][0], fb[ni2][1], sfa[m], sfb[ni2][0]);
+        mma_nvfp4_m16n8k64(acc[m][n1][0], acc[m][n1][1], acc[m][n1][2], acc[m][n1][3],
+                           fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb[ni2][2], fb[ni2][3], sfa[m], sfb[ni2][1]);
+        if (ni2 == 3) {
+          int4::detail::ldmatrix_x4(fa[m][0], fa[m][1], fa[m][2], fa[m][3], sA_ptr + (a_off0 ^ 32) + m * 1024);
+          sfa[m] = sm.main.sA[st][1][wm * 64 + m * 16 + sfa_lane];
         }
       }
+      const int b_base = w4a8::detail::warp_n_base<k_dual>(wn, ni2 * 2);
+      int4::detail::ldmatrix_x4(fb[ni2][0], fb[ni2][1], fb[ni2][2], fb[ni2][3],
+                                sB_ptr + (b_off0 ^ 32) + w4a8::detail::b_ni2_delta<k_dual>(ni2));
+      sfb[ni2][0] = sm.main.sB[st][1][b_base + sfb_lane];
+      sfb[ni2][1] = sm.main.sB[st][1][b_base + 8 + sfb_lane];
     }
 
+    // All reads from stage `st` are in registers before this barrier, freeing `st` for kt+3.
     int4::detail::cp_async_wait<1>();
     __syncthreads();
+    const std::uint8_t* sA_n = sm.main.A[st_nxt];
+    const std::uint8_t* sB_n = sm.main.B[st_nxt];
+
+#pragma unroll
+    for (int ni2 = 0; ni2 < 4; ++ni2) {
+      const int n0 = ni2 * 2;
+      const int n1 = n0 + 1;
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        const int m = (ni2 & 1) ? (3 - mi) : mi;
+        mma_nvfp4_m16n8k64(acc[m][n0][0], acc[m][n0][1], acc[m][n0][2], acc[m][n0][3],
+                           fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb[ni2][0], fb[ni2][1], sfa[m], sfb[ni2][0]);
+        mma_nvfp4_m16n8k64(acc[m][n1][0], acc[m][n1][1], acc[m][n1][2], acc[m][n1][3],
+                           fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb[ni2][2], fb[ni2][3], sfa[m], sfb[ni2][1]);
+        if (ni2 == 3 && kt + 1 < num_k_tiles) {
+          int4::detail::ldmatrix_x4(fa[m][0], fa[m][1], fa[m][2], fa[m][3], sA_n + a_off0 + m * 1024);
+          sfa[m] = sm.main.sA[st_nxt][0][wm * 64 + m * 16 + sfa_lane];
+        }
+      }
+      if (kt + 1 < num_k_tiles) {
+        const int b_base = w4a8::detail::warp_n_base<k_dual>(wn, ni2 * 2);
+        int4::detail::ldmatrix_x4(fb[ni2][0], fb[ni2][1], fb[ni2][2], fb[ni2][3],
+                                  sB_n + b_off0 + w4a8::detail::b_ni2_delta<k_dual>(ni2));
+        sfb[ni2][0] = sm.main.sB[st_nxt][0][b_base + sfb_lane];
+        sfb[ni2][1] = sm.main.sB[st_nxt][0][b_base + 8 + sfb_lane];
+      }
+    }
     st = st_nxt;
   }
   int4::detail::cp_async_wait<0>();
@@ -664,11 +700,12 @@ __global__ void __launch_bounds__(k_threads, 1) nvfp4_gemm_kernel(GemmArgs a) {
   }
   if (a.rank == k_default_rank && a.lora_t != nullptr && a.lora_up != nullptr)
     w4a8::detail::add_svd_r32<k_dual>(smem_raw, a.lora_t, a.lora_up, a.M, a.N, bm, bn, acc);
+  add_branches<k_dual, HasBranch>(smem_raw, a.branches, a.branch_count, a.M, a.N, bm, bn, acc);
 
   store_epilogue<Epilogue, HasBias>(sm.epi.buf, acc, a.bias, a.y, a.gate, a.M, a.N, bm, bn, tid, wm, wn, gid, t4);
 }
 
-template <EpilogueKind Epilogue, bool HasBias>
+template <EpilogueKind Epilogue, bool HasBias, bool HasBranch = false>
 __global__ void __launch_bounds__(k_threads, 1) nvfp4a8_gemm_kernel(GemmA8Args a) {
   constexpr bool k_dual = (Epilogue == EpilogueKind::dual_swiglu);
   extern __shared__ std::uint8_t smem_raw[];
@@ -701,13 +738,14 @@ __global__ void __launch_bounds__(k_threads, 1) nvfp4a8_gemm_kernel(GemmA8Args a
 
   if (a.rank == k_default_rank && a.lora_t != nullptr && a.lora_up != nullptr)
     w4a8::detail::add_svd_r32<k_dual>(smem_raw, a.lora_t, a.lora_up, a.M, a.N, bm, bn, acc);
+  add_branches<k_dual, HasBranch>(smem_raw, a.branches, a.branch_count, a.M, a.N, bm, bn, acc);
 
   store_epilogue<Epilogue, HasBias>(sm.epi.buf, acc, a.bias, a.y, a.gate, a.M, a.N, bm, bn, tid, wm, wn, gid, t4);
 }
 
-template <EpilogueKind Epilogue, bool HasBias>
+template <EpilogueKind Epilogue, bool HasBias, bool HasBranch = false>
 void launch_typed(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, int s_x_stride, cudaStream_t stream,
-                  Path path) {
+                  Path path, const SwiGLUBranch* branches = nullptr, int branch_count = 0) {
   int dev = 0;
   CUDA_CHECK(cudaGetDevice(&dev));
   const int m_tiles = (x.rows + k_bm - 1) / k_bm;
@@ -717,23 +755,25 @@ void launch_typed(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, 
   if (grid <= 0) return;
 
   if (path == Path::w4a8) {
-    h3::attn::ptx::configure_smem<nvfp4a8_gemm_kernel<Epilogue, HasBias>, true>(int(k_smem_a8_bytes));
+    h3::attn::ptx::configure_smem<nvfp4a8_gemm_kernel<Epilogue, HasBias, HasBranch>, true>(int(k_smem_a8_bytes));
     GemmA8Args args{
         static_cast<const std::uint8_t*>(x.codes), reinterpret_cast<const std::uint16_t*>(x.block_scale),
         static_cast<const std::uint8_t*>(w.codes), reinterpret_cast<const std::uint32_t*>(w.block_scale), w.scale,
-        x.lora_t, w.lora_up, w.bias, y, gate, x.rows, w.rows, w.cols, s_x_stride, scale_row_stride(w.rows), w.rank,
-        int4::detail::use_n_serpentine_swizzle(dev),
+        x.lora_t, w.lora_up, w.bias, y, gate, {}, branch_count, x.rows, w.rows, w.cols, s_x_stride,
+        scale_row_stride(w.rows), w.rank, int4::detail::use_n_serpentine_swizzle(dev),
     };
-    nvfp4a8_gemm_kernel<Epilogue, HasBias><<<grid, k_threads, k_smem_a8_bytes, stream>>>(args);
+    for (int i = 0; i < branch_count; ++i) args.branches[i] = branches[i];
+    nvfp4a8_gemm_kernel<Epilogue, HasBias, HasBranch><<<grid, k_threads, k_smem_a8_bytes, stream>>>(args);
   } else {
-    h3::attn::ptx::configure_smem<nvfp4_gemm_kernel<Epilogue, HasBias>, true>(int(k_smem_bytes));
+    h3::attn::ptx::configure_smem<nvfp4_gemm_kernel<Epilogue, HasBias, HasBranch>, true>(int(k_smem_bytes));
     GemmArgs args{
         static_cast<const std::uint8_t*>(x.codes), reinterpret_cast<const std::uint32_t*>(x.block_scale), x.scale,
         static_cast<const std::uint8_t*>(w.codes), reinterpret_cast<const std::uint32_t*>(w.block_scale), w.scale,
-        x.lora_t, w.lora_up, w.bias, y, gate, x.rows, w.rows, w.cols, s_x_stride, scale_row_stride(w.rows), w.rank,
-        int4::detail::use_n_serpentine_swizzle(dev),
+        x.lora_t, w.lora_up, w.bias, y, gate, {}, branch_count, x.rows, w.rows, w.cols, s_x_stride,
+        scale_row_stride(w.rows), w.rank, int4::detail::use_n_serpentine_swizzle(dev),
     };
-    nvfp4_gemm_kernel<Epilogue, HasBias><<<grid, k_threads, k_smem_bytes, stream>>>(args);
+    for (int i = 0; i < branch_count; ++i) args.branches[i] = branches[i];
+    nvfp4_gemm_kernel<Epilogue, HasBias, HasBranch><<<grid, k_threads, k_smem_bytes, stream>>>(args);
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -749,9 +789,11 @@ void validate_rank_pair(const Coded& x, const Weight& w, const char* fn) {
 }
 
 void launch_gemm_120a(EpilogueKind epilogue, const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate,
-                      cudaStream_t stream, Path path) {
+                      cudaStream_t stream, Path path, const SwiGLUBranch* branches, int branch_count) {
   if (x.rows < 0 || w.rows < 0 || w.cols <= 0)
     throw std::invalid_argument("nvfp4 gemm: invalid dimensions");
+  if (branch_count < 0 || branch_count > k_max_branches || (branch_count > 0 && !branches))
+    throw std::invalid_argument("nvfp4 gemm: invalid branch count");
   if (x.cols != w.cols)
     throw std::runtime_error("nvfp4 gemm: activations have " + std::to_string(x.cols) + " cols, weight has " +
                              std::to_string(w.cols));
@@ -793,7 +835,10 @@ void launch_gemm_120a(EpilogueKind epilogue, const Coded& x, const Weight& w, __
     if (epilogue == EpilogueKind::dual_swiglu) {
       if ((w.rows % 16) != 0)
         throw std::runtime_error("nvfp4 gemm: DualSwiGLU rows (" + std::to_string(w.rows) + ") must be divisible by 16");
-      launch_typed<EpilogueKind::dual_swiglu, false>(x, w, y, gate, s_x_stride, stream, path);
+      if (branch_count > 0)
+        launch_typed<EpilogueKind::dual_swiglu, false, true>(x, w, y, gate, s_x_stride, stream, path, branches, branch_count);
+      else
+        launch_typed<EpilogueKind::dual_swiglu, false, false>(x, w, y, gate, s_x_stride, stream, path);
     } else {
       if (w.bias) launch_typed<EpilogueKind::plain, true>(x, w, y, gate, s_x_stride, stream, path);
       else launch_typed<EpilogueKind::plain, false>(x, w, y, gate, s_x_stride, stream, path);
