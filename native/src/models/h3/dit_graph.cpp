@@ -172,8 +172,9 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   if (model.resident_blocks < block_count) return {false, "streamed_blocks"};
 
   const layout::Layout& layout = request.layout;
-  if (plan::reuse_max_blocks(attention) > 0 && plan::reusable_begin(layout) < layout.rows &&
-      step >= attention.reuse_anchor) {
+  if (((plan::reuse_max_blocks(attention) > 0 && step >= attention.reuse_anchor) ||
+       plan::ref_cache_active(attention, layout)) &&
+      plan::reusable_begin(layout) < layout.rows) {
     return {false, "reuse_cache"};
   }
 

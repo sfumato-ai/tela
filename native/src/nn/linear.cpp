@@ -32,12 +32,14 @@ int effective_chunk(int rows, int chunk_rows) noexcept {
 void run_linear(const Linear& lin, Ctx& c, const LinearCall& call, const LinearHooks& hooks) {
   if (call.total_rows <= 0 || lin.in_features() <= 0) return;
   const bool fuse_qnorm = call.norm_mode == detail::NormMode::ada && call.ada->can_fuse_quant() &&
-                          linear::is_quantized(lin.format) && !lin.has_branch() && !c.tap.active() &&
-                          !(hooks.post && hooks.post_needs_input);
+                          linear::is_quantized(lin.format) &&
+                          (!lin.has_branch() || detail::can_emit_qnorm(lin.format, lin.path, lin.w)) &&
+                          !c.tap.active() && !(hooks.post && hooks.post_needs_input);
+  const bool emit_norm = fuse_qnorm && lin.has_branch();
   const bool need_norm_tmp =
       (call.norm_mode == detail::NormMode::rms) ||
       (call.norm_mode == detail::NormMode::ada &&
-       (!fuse_qnorm || detail::needs_qnorm_tmp(lin.format, lin.path, lin.w)));
+       (!fuse_qnorm || emit_norm || detail::needs_qnorm_tmp(lin.format, lin.path, lin.w)));
   const bool fuse_gate = (call.out_mode == detail::OutMode::add_gate) &&
                          linear::is_quantized(lin.format) && call.gate_out->is_ranged();
   const bool need_y_tmp =
@@ -89,6 +91,10 @@ bool is_fused_int4_qnorm(linear::Format format, linear::Path path, const linear:
          (path != linear::Path::w4a8 && w.group_size == 128 && w.rank == 64);
 }
 
+bool can_emit_qnorm(linear::Format format, linear::Path path, const linear::Weight& w) noexcept {
+  return is_fused_int4_qnorm(format, path, w);
+}
+
 bool needs_qnorm_tmp(linear::Format format, linear::Path path, const linear::Weight& w) noexcept {
   return (format == linear::Format::int4 && !is_fused_int4_qnorm(format, path, w)) ||
          (format == linear::Format::nvfp4 && w.rank > 0);
@@ -100,8 +106,8 @@ linear::Coded run_quantize_norm(linear::Format format, linear::Path path, const 
   const linear::Norm raw = norm.raw();
   if (is_fused_int4_qnorm(format, path, w)) {
     return path == linear::Path::w4a8
-               ? linear::w4a8::quantize_norm(raw, h.data, r0, n, h.cols, w, ws_mem, nullptr, stream)
-               : linear::int4::quantize_norm(raw, h.data, r0, n, h.cols, w, ws_mem, nullptr, stream);
+               ? linear::w4a8::quantize_norm(raw, h.data, r0, n, h.cols, w, ws_mem, norm_tmp, stream)
+               : linear::int4::quantize_norm(raw, h.data, r0, n, h.cols, w, ws_mem, norm_tmp, stream);
   }
   return linear::quantize_norm(format, path, raw, h.data, r0, n, h.cols, ws_mem, stream, &w, norm_tmp);
 }
@@ -141,9 +147,10 @@ PreparedInput prep_linear_in(const Linear& lin, Ctx& c, NormMode norm_mode,
       perf::state().quant_norm.hit(fuse_qnorm, reason, !linear::is_quantized(lin.format));
     }
     if (fuse_qnorm) {
+      const bool emit_plain = lin.has_branch() && can_emit_qnorm(lin.format, lin.path, lin.w);
       return {run_quantize_norm(lin.format, lin.path, *ada, h_mut, global_r0, n, lin.w, ws.data,
                                 norm_tmp.data, c.stream),
-              {}};
+              emit_plain ? Tensor<const __nv_bfloat16>(norm_tmp) : Tensor<const __nv_bfloat16>{}};
     }
     ada_norm_chunk(c, *ada, h_mut, global_r0, n, norm_tmp);
   } else if (norm_mode == NormMode::rms) {

@@ -14,6 +14,8 @@ struct StageBuf128 {
   alignas(128) __half sB[kBN];
 };
 
+constexpr int kMaxBranches = 4;
+
 struct SwiGLUQuantArgs {
   const std::uint8_t* q_x;
   const __half* s_x;
@@ -26,6 +28,9 @@ struct SwiGLUQuantArgs {
   std::uint8_t* fc2_codes;
   __half* fc2_s_x;
   float* fc2_lora_t_f32;
+  __nv_bfloat16* act_out;
+  SwiGLUBranch branches[kMaxBranches];
+  int branch_count;
   int M, N_half, K, s_x_stride, fc2_s_stride, fc1_rank;
   bool n_serpentine;
 };
@@ -351,6 +356,7 @@ constexpr std::size_t kSwiGLUQuant256Smem =
     sizeof(MainSmemSQ256) + kBM_SQ256 * 128 * sizeof(__nv_bfloat16) + kBM_SQ256 * sizeof(__half);
 static_assert(sizeof(MainSmemSQ256) == 66560 && kSwiGLUQuant256Smem == 99584 && kSwiGLUQuant256Smem <= 101376);
 
+template <bool HasBranch, bool EmitAct>
 __global__ void __launch_bounds__(kThreadsSQ256, 1)
     gemm_swiglu_quant256_r32_kernel(SwiGLUQuantArgs a) {
   extern __shared__ std::uint8_t smem_raw[];
@@ -569,6 +575,14 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
       }
       __syncthreads();
     }
+    if constexpr (HasBranch) {
+#pragma unroll
+      for (int bi = 0; bi < kMaxBranches; ++bi) {
+        if (bi < a.branch_count)
+          w4a8::detail::add_lowrank_bf16<true>(smem_raw, a.branches[bi].mid, a.branches[bi].up, a.M, N,
+                                               a.branches[bi].rank, bm, bn, acc);
+      }
+    }
 
     __nv_bfloat16* sX_dst = reinterpret_cast<__nv_bfloat16*>(smem_raw + (sub_out == 0 ? sizeof(MainSmemSQ256) : 0));
 #pragma unroll
@@ -616,7 +630,13 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
     const int lr = warp + ri * 8;
     const int g_row = bm + lr;
     float v[8];
-    unpack_bf16(*reinterpret_cast<const uint4*>(sX_src + swz_bf16_128(lr, c_x)), v);
+    const uint4 raw = *reinterpret_cast<const uint4*>(sX_src + swz_bf16_128(lr, c_x));
+    if constexpr (EmitAct) {
+      if (g_row < a.M)
+        l2::st16<l2::Evict::first>(a.act_out + std::size_t(g_row) * a.N_half + bn_grp + lane * 8, raw,
+                                   l2::policy<l2::Evict::first>());
+    }
+    unpack_bf16(raw, v);
 #pragma unroll
     for (int j = 0; j < 8; ++j) v[j] *= inv_sm[j];
     walsh_hadamard<256>(v, lane);
@@ -639,13 +659,26 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
 
 __global__ void reduce_lora_t_r32_kernel(const float* __restrict__ partials, __nv_bfloat16* __restrict__ dst,
                                          int rows, int g_tiles) {
-  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  const int total = rows * kRank32;
-  if (idx >= total) return;
-  const std::size_t stride = std::size_t(rows) * kRank32;
-  float sum = 0.f;
-  for (int tg = 0; tg < g_tiles; ++tg) sum += partials[std::size_t(tg) * stride + idx];
-  dst[idx] = __float2bfloat16_rn(sum);
+  const int vidx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int total_v4 = rows * (kRank32 / 4);
+  if (vidx >= total_v4) return;
+  const std::size_t stride_v4 = std::size_t(rows) * (kRank32 / 4);
+  const auto* src = reinterpret_cast<const uint4*>(partials);
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+  for (int tg = 0; tg < g_tiles; ++tg) {
+    const uint4 raw = l2::ld_stream<l2::Evict::first>(src + std::size_t(tg) * stride_v4 + vidx, pol);
+    s0 += __uint_as_float(raw.x);
+    s1 += __uint_as_float(raw.y);
+    s2 += __uint_as_float(raw.z);
+    s3 += __uint_as_float(raw.w);
+  }
+  const __nv_bfloat162 b01 = __floats2bfloat162_rn(s0, s1);
+  const __nv_bfloat162 b23 = __floats2bfloat162_rn(s2, s3);
+  uint2 out;
+  out.x = *reinterpret_cast<const std::uint32_t*>(&b01);
+  out.y = *reinterpret_cast<const std::uint32_t*>(&b23);
+  l2::st8<l2::Evict::first>(reinterpret_cast<uint2*>(dst) + vidx, out, pol);
 }
 
 __global__ void cast_f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int n) {
@@ -662,8 +695,8 @@ __global__ void cast_f32_to_bf16_kernel(const float* __restrict__ src, __nv_bflo
 namespace detail {
 
 void launch_reduce_lora_t_r32(const float* partials, __nv_bfloat16* dst, int rows, int g_tiles, cudaStream_t stream) {
-  const int total = rows * kRank32;
-  reduce_lora_t_r32_kernel<<<(total + 255) / 256, 256, 0, stream>>>(partials, dst, rows, g_tiles);
+  const int total_v4 = rows * (kRank32 / 4);
+  reduce_lora_t_r32_kernel<<<(total_v4 + 255) / 256, 256, 0, stream>>>(partials, dst, rows, g_tiles);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -674,7 +707,8 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
 }
 
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& fc2, void* fc2_codes_mem,
-                               void* scratch_f32, cudaStream_t stream) {
+                               void* scratch_f32, cudaStream_t stream,
+                               const SwiGLUBranch* branches, int branch_count, __nv_bfloat16* act_out) {
   if (x.cols != fc1.cols)
     throw std::runtime_error("int4 multiply_swiglu_quantize: x.cols != fc1.cols");
   const int grp = fc2.group_size;
@@ -712,6 +746,9 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
         .fc2_codes = codes,
         .fc2_s_x = s_x,
         .fc2_lora_t_f32 = lora_t_f32,
+        .act_out = act_out,
+        .branches = {},
+        .branch_count = branch_count,
         .M = rows,
         .N_half = cols,
         .K = fc1.cols,
@@ -720,7 +757,12 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
         .fc1_rank = fc1.rank,
         .n_serpentine = false,
     };
+    if (branch_count < 0 || branch_count > kMaxBranches)
+      throw std::runtime_error("int4 multiply_swiglu_quantize: branch_count out of range");
+    for (int i = 0; i < branch_count; ++i) args.branches[i] = branches[i];
     if (ok_128) {
+      if (branch_count > 0 || act_out != nullptr)
+        throw std::runtime_error("int4 multiply_swiglu_quantize: branch/act_out requires g=256");
       CUDA_CHECK(cudaMemsetAsync(lora_t_f32, 0, std::size_t(rows) * fc2.rank * sizeof(float), stream));
       const int dev = configure_smem<gemm_swiglu_quant128_kernel>(kSwiGLUQuantSmem);
       args.n_serpentine = use_n_serpentine_swizzle(dev);
@@ -730,9 +772,18 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
       cast_f32_to_bf16_kernel<<<((total + 1) / 2 + 255) / 256, 256, 0, stream>>>(lora_t_f32, lora_t, total);
       CUDA_CHECK(cudaGetLastError());
     } else {
-      const int dev = configure_smem<gemm_swiglu_quant256_r32_kernel>(kSwiGLUQuant256Smem);
-      args.n_serpentine = use_n_serpentine_swizzle(dev);
-      gemm_swiglu_quant256_r32_kernel<<<grid, kThreadsSQ256, kSwiGLUQuant256Smem, stream>>>(args);
+      auto launch = [&]<bool HasBr, bool EmitA>() {
+        const int dev = configure_smem<gemm_swiglu_quant256_r32_kernel<HasBr, EmitA>>(kSwiGLUQuant256Smem);
+        args.n_serpentine = use_n_serpentine_swizzle(dev);
+        gemm_swiglu_quant256_r32_kernel<HasBr, EmitA><<<grid, kThreadsSQ256, kSwiGLUQuant256Smem, stream>>>(args);
+      };
+      if (branch_count > 0) {
+        if (act_out) launch.template operator()<true, true>();
+        else launch.template operator()<true, false>();
+      } else {
+        if (act_out) launch.template operator()<false, true>();
+        else launch.template operator()<false, false>();
+      }
       CUDA_CHECK(cudaGetLastError());
       detail::launch_reduce_lora_t_r32(lora_t_f32, lora_t, rows, g_tiles, stream);
     }

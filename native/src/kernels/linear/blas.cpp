@@ -2,7 +2,11 @@
 
 #include "core/check.h"
 
+#include <cuda_fp16.h>
+
 #include <atomic>
+#include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -13,10 +17,8 @@ namespace {
 struct Descs {
   cublasLtMatmulDesc_t op = nullptr;
   cublasLtMatrixLayout_t w = nullptr, x = nullptr, y = nullptr;
-  cublasLtMatmulPreference_t pref = nullptr;
 
   ~Descs() {
-    if (pref) cublasLtMatmulPreferenceDestroy(pref);
     if (y) cublasLtMatrixLayoutDestroy(y);
     if (x) cublasLtMatrixLayoutDestroy(x);
     if (w) cublasLtMatrixLayoutDestroy(w);
@@ -25,6 +27,16 @@ struct Descs {
   Descs() = default;
   Descs(const Descs&) = delete;
   Descs& operator=(const Descs&) = delete;
+};
+
+struct PrefGuard {
+  cublasLtMatmulPreference_t pref = nullptr;
+  ~PrefGuard() {
+    if (pref) cublasLtMatmulPreferenceDestroy(pref);
+  }
+  PrefGuard() = default;
+  PrefGuard(const PrefGuard&) = delete;
+  PrefGuard& operator=(const PrefGuard&) = delete;
 };
 
 struct AlgoKey {
@@ -57,12 +69,112 @@ struct AlgoKeyHash {
   }
 };
 
-struct CachedAlgo {
+struct CachedEntry {
+  Descs d;
   bool found = false;
   cublasLtMatmulAlgo_t algo{};
 };
 
 constexpr std::size_t k_max_cached_algos = 1024;
+constexpr int k_max_heuristics = 16;
+
+int device_sm(int dev) {
+  static std::atomic<int> cache[64]{};
+  if (dev >= 0 && dev < 64) {
+    const int hit = cache[dev].load(std::memory_order_relaxed);
+    if (hit != 0) return hit;
+  }
+  int major = 0, minor = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+  const int sm = major * 10 + minor;
+  if (dev >= 0 && dev < 64) cache[dev].store(sm, std::memory_order_relaxed);
+  return sm;
+}
+
+bool is_fp8(cudaDataType t) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11080
+  return t == CUDA_R_8F_E4M3 || t == CUDA_R_8F_E5M2;
+#else
+  (void)t;
+  return false;
+#endif
+}
+
+bool try_pin_config(cublasLtHandle_t lt, const Descs& d, const cublasLtMatmulHeuristicResult_t* heur, int found,
+                    std::size_t ws_bytes, int tile, int stages, cublasLtMatmulAlgo_t& out) {
+  for (int i = 0; i < found; ++i) {
+    if (heur[i].state != CUBLAS_STATUS_SUCCESS) continue;
+    cublasLtMatmulAlgo_t cand = heur[i].algo;
+    if (tile >= 0 &&
+        cublasLtMatmulAlgoConfigSetAttribute(&cand, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile)) !=
+            CUBLAS_STATUS_SUCCESS)
+      continue;
+    if (stages >= 0 &&
+        cublasLtMatmulAlgoConfigSetAttribute(&cand, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stages, sizeof(stages)) !=
+            CUBLAS_STATUS_SUCCESS)
+      continue;
+    cublasLtMatmulHeuristicResult_t chk{};
+    if (cublasLtMatmulAlgoCheck(lt, d.op, d.w, d.x, d.y, d.y, &cand, &chk) == CUBLAS_STATUS_SUCCESS &&
+        chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= ws_bytes) {
+      out = cand;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool select_algo(cublasLtHandle_t lt, int sm, const DenseGemm& g, const Descs& d, std::size_t ws_bytes,
+                 cublasLtMatmulAlgo_t& out) {
+  PrefGuard pg;
+  check_blas(cublasLtMatmulPreferenceCreate(&pg.pref), "cublasLtMatmulPreferenceCreate");
+  if (ws_bytes > 0) {
+    check_blas(cublasLtMatmulPreferenceSetAttribute(pg.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
+                                                    sizeof(ws_bytes)),
+               "PREF_WORKSPACE");
+  }
+  if (g.min_align > 0) {
+    for (auto attr : {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
+                      CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES}) {
+      check_blas(cublasLtMatmulPreferenceSetAttribute(pg.pref, attr, &g.min_align, sizeof(g.min_align)),
+                 "PREF_ALIGNMENT");
+    }
+  }
+
+  cublasLtMatmulHeuristicResult_t heur[k_max_heuristics]{};
+  int found = 0;
+  const cublasStatus_t st =
+      cublasLtMatmulAlgoGetHeuristic(lt, d.op, d.w, d.x, d.y, d.y, pg.pref, k_max_heuristics, heur, &found);
+  if (st != CUBLAS_STATUS_SUCCESS || found <= 0) return false;
+
+  int first_ok = -1;
+  for (int i = 0; i < found; ++i) {
+    if (heur[i].state == CUBLAS_STATUS_SUCCESS && heur[i].workspaceSize <= ws_bytes) {
+      first_ok = i;
+      break;
+    }
+  }
+  if (first_ok < 0) return false;
+  out = heur[first_ok].algo;
+
+  const bool large = (g.m >= 1024 && g.n >= 1024 && g.k >= 1024 && g.batches == 1);
+  if (!large) return true;
+
+  if (sm == 86 && g.ab_type == CUDA_R_8I) {
+    if (try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_64x5, out))
+      return true;
+    if (try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_64x6, out))
+      return true;
+    try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_64x64, CUBLASLT_MATMUL_STAGES_128x5, out);
+  } else if (sm == 89) {
+    if (g.ab_type == CUDA_R_16BF) {
+      try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_32x5, out);
+    } else if (is_fp8(g.ab_type)) {
+      try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_64x3, out);
+    }
+  }
+  return true;
+}
 
 }
 
@@ -100,29 +212,6 @@ std::size_t device_l2_bytes(int dev) {
 bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
   if (g.m == 0 || g.n == 0 || g.k == 0) return true;
 
-  Descs d;
-  check_blas(cublasLtMatmulDescCreate(&d.op, g.compute, CUDA_R_32F), "cublasLtMatmulDescCreate");
-  const cublasOperation_t op_w = g.trans_w ? CUBLAS_OP_T : CUBLAS_OP_N;
-  const cublasOperation_t op_x = g.trans_x ? CUBLAS_OP_T : CUBLAS_OP_N;
-  check_blas(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_w, sizeof(op_w)), "TRANSA");
-  check_blas(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_x, sizeof(op_x)), "TRANSB");
-  if (g.bias != nullptr) {
-    const cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
-    check_blas(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)), "EPILOGUE");
-    check_blas(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &g.cd_type, sizeof(g.cd_type)), "BIAS_DATA_TYPE");
-    check_blas(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &g.bias, sizeof(g.bias)), "BIAS_POINTER");
-  }
-
-  const auto make_layout = [&](cublasLtMatrixLayout_t* out, cudaDataType dtype, int rows, int cols, std::int64_t ld,
-                               std::int64_t stride) {
-    check_blas(cublasLtMatrixLayoutCreate(out, dtype, rows, cols, ld), "cublasLtMatrixLayoutCreate");
-    if (g.batches > 1) {
-      check_blas(cublasLtMatrixLayoutSetAttribute(*out, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &g.batches, sizeof(g.batches)),
-                 "BATCH_COUNT");
-      check_blas(cublasLtMatrixLayoutSetAttribute(*out, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)),
-                 "BATCH_OFFSET");
-    }
-  };
   const int w_rows = g.trans_w ? g.k : g.n;
   const int w_cols = g.trans_w ? g.n : g.k;
   const int x_rows = g.trans_x ? g.m : g.k;
@@ -130,9 +219,6 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
   const std::int64_t ldw = g.ldw > 0 ? g.ldw : w_rows;
   const std::int64_t ldx = g.ldx > 0 ? g.ldx : x_rows;
   const std::int64_t ldy = g.ldy > 0 ? g.ldy : g.n;
-  make_layout(&d.w, g.ab_type, w_rows, w_cols, ldw, 0);
-  make_layout(&d.x, g.ab_type, x_rows, x_cols, ldx, g.stride_x);
-  make_layout(&d.y, g.cd_type, g.n, g.m, ldy, g.stride_y);
 
   int device = 0;
   CUDA_CHECK(cudaGetDevice(&device));
@@ -141,36 +227,71 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
                     int(g.cd_type), int(g.compute), g.min_align, ws_bytes, g.trans_w, g.trans_x, g.bias != nullptr,
                     g.beta != 0.f};
 
-  thread_local std::unordered_map<AlgoKey, CachedAlgo, AlgoKeyHash> algo_cache;
-  CachedAlgo entry{};
+  thread_local std::unordered_map<AlgoKey, std::unique_ptr<CachedEntry>, AlgoKeyHash> algo_cache;
+  CachedEntry* entry = nullptr;
   if (const auto it = algo_cache.find(key); it != algo_cache.end()) {
-    entry = it->second;
+    entry = it->second.get();
   } else {
-    check_blas(cublasLtMatmulPreferenceCreate(&d.pref), "cublasLtMatmulPreferenceCreate");
-    if (ws_bytes > 0) {
-      check_blas(cublasLtMatmulPreferenceSetAttribute(d.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                                      &ws_bytes, sizeof(ws_bytes)),
-                 "PREF_WORKSPACE");
+    auto created = std::make_unique<CachedEntry>();
+    Descs& d = created->d;
+    const int sm = device_sm(device);
+    const cudaDataType scale_type = (g.compute == CUBLAS_COMPUTE_16F) ? CUDA_R_16F : CUDA_R_32F;
+    check_blas(cublasLtMatmulDescCreate(&d.op, g.compute, scale_type), "cublasLtMatmulDescCreate");
+    const cublasOperation_t op_w = g.trans_w ? CUBLAS_OP_T : CUBLAS_OP_N;
+    const cublasOperation_t op_x = g.trans_x ? CUBLAS_OP_T : CUBLAS_OP_N;
+    check_blas(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_w, sizeof(op_w)), "TRANSA");
+    check_blas(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_x, sizeof(op_x)), "TRANSB");
+    if (sm == 89 && is_fp8(g.ab_type)) {
+      const std::int8_t fast_accum = 1;
+      check_blas(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)),
+                 "FAST_ACCUM");
     }
-    if (g.min_align > 0) {
-      for (auto attr : {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
-                        CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES}) {
-        check_blas(cublasLtMatmulPreferenceSetAttribute(d.pref, attr, &g.min_align, sizeof(g.min_align)), "PREF_ALIGNMENT");
-      }
+    if (g.bias != nullptr) {
+      const cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
+      check_blas(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)),
+                 "EPILOGUE");
+      check_blas(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &g.cd_type, sizeof(g.cd_type)),
+                 "BIAS_DATA_TYPE");
+      check_blas(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &g.bias, sizeof(g.bias)),
+                 "BIAS_POINTER");
     }
-    cublasLtMatmulHeuristicResult_t pick{};
-    int found = 0;
-    const cublasStatus_t st =
-        cublasLtMatmulAlgoGetHeuristic(blas_handle(), d.op, d.w, d.x, d.y, d.y, d.pref, 1, &pick, &found);
-    entry.found = (st == CUBLAS_STATUS_SUCCESS && found > 0);
-    if (entry.found) entry.algo = pick.algo;
-    if (algo_cache.size() >= k_max_cached_algos) algo_cache.clear();
-    algo_cache.emplace(key, entry);
-  }
-  if (!entry.found) return false;
 
-  check_blas(cublasLtMatmul(blas_handle(), d.op, &g.alpha, g.w, d.w, g.x, d.x, &g.beta, g.y, d.y, g.y, d.y, &entry.algo,
-                            g.workspace, ws_bytes, stream),
+    const auto make_layout = [&](cublasLtMatrixLayout_t* out, cudaDataType dtype, int rows, int cols, std::int64_t ld,
+                                 std::int64_t stride) {
+      check_blas(cublasLtMatrixLayoutCreate(out, dtype, rows, cols, ld), "cublasLtMatrixLayoutCreate");
+      if (g.batches > 1) {
+        check_blas(
+            cublasLtMatrixLayoutSetAttribute(*out, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &g.batches, sizeof(g.batches)),
+            "BATCH_COUNT");
+        check_blas(cublasLtMatrixLayoutSetAttribute(*out, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride,
+                                                    sizeof(stride)),
+                   "BATCH_OFFSET");
+      }
+    };
+    make_layout(&d.w, g.ab_type, w_rows, w_cols, ldw, 0);
+    make_layout(&d.x, g.ab_type, x_rows, x_cols, ldx, g.stride_x);
+    make_layout(&d.y, g.cd_type, g.n, g.m, ldy, g.stride_y);
+
+    created->found = select_algo(blas_handle(), sm, g, d, ws_bytes, created->algo);
+    if (algo_cache.size() >= k_max_cached_algos) algo_cache.clear();
+    entry = created.get();
+    algo_cache.emplace(key, std::move(created));
+  }
+
+  if (!entry->found) return false;
+  if (g.bias != nullptr) {
+    check_blas(cublasLtMatmulDescSetAttribute(entry->d.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &g.bias, sizeof(g.bias)),
+               "BIAS_POINTER");
+  }
+
+  const __half alpha_h = __float2half_rn(g.alpha);
+  const __half beta_h = __float2half_rn(g.beta);
+  const void* alpha_ptr = (g.compute == CUBLAS_COMPUTE_16F) ? static_cast<const void*>(&alpha_h)
+                                                            : static_cast<const void*>(&g.alpha);
+  const void* beta_ptr = (g.compute == CUBLAS_COMPUTE_16F) ? static_cast<const void*>(&beta_h)
+                                                           : static_cast<const void*>(&g.beta);
+  check_blas(cublasLtMatmul(blas_handle(), entry->d.op, alpha_ptr, g.w, entry->d.w, g.x, entry->d.x, beta_ptr, g.y,
+                            entry->d.y, g.y, entry->d.y, &entry->algo, g.workspace, ws_bytes, stream),
              "cublasLtMatmul");
   return true;
 }

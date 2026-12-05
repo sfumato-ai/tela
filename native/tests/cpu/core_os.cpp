@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -110,6 +111,24 @@ void test_alloc_host() {
   }
   os::free_host(nullptr, 0);
   require(!check::error_of([] { (void)os::alloc_host(0); }).empty(), "alloc_host(0) throws");
+
+  constexpr std::size_t k_2m = std::size_t(2) << 20;
+  for (std::size_t sz : {std::size_t(4096), k_2m, k_2m + pg, (std::size_t(4) << 20) + 123}) {
+    void* ptr = os::alloc_host_huge(sz);
+    require(ptr != nullptr, "alloc_host_huge non-null");
+#if defined(__linux__)
+    const std::size_t expected_align = sz >= k_2m ? k_2m : pg;
+#else
+    const std::size_t expected_align = pg;
+#endif
+    require(reinterpret_cast<std::uintptr_t>(ptr) % expected_align == 0, "alloc_host_huge aligned");
+    auto* bytes = static_cast<std::uint8_t*>(ptr);
+    bytes[0] = 0x55;
+    bytes[sz - 1] = 0xaa;
+    require(bytes[0] == 0x55 && bytes[sz - 1] == 0xaa, "alloc_host_huge readable/writable");
+    os::free_host(ptr, sz);
+  }
+  require(!check::error_of([] { (void)os::alloc_host_huge(0); }).empty(), "alloc_host_huge(0) throws");
 }
 
 void test_copy_stream() {
@@ -267,6 +286,13 @@ void test_host_memory() {
   require(os::host_pin_limit_bytes() == (std::size_t(128) << 20), "H3_HOST_PIN_LIMIT_MB overrides pin limit");
   os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
   require(os::host_pin_limit_bytes() == 0, "H3_HOST_PIN_LIMIT_MB=0 sets pin limit to 0");
+  os::set_env("H3_HOST_PIN_LIMIT_MB", "128abc");
+  require(os::host_pin_limit_bytes() == (std::size_t(5) << 20), "trailing garbage in H3_HOST_PIN_LIMIT_MB ignored");
+  os::set_env("H3_HOST_PIN_LIMIT_MB", "99999999999999999999");
+  require(os::host_pin_limit_bytes() == std::numeric_limits<std::size_t>::max(), "H3_HOST_PIN_LIMIT_MB overflow clamps");
+  os::unset_env("H3_HOST_PIN_LIMIT_MB");
+  os::set_env("H3_HOST_RAM_MB", "4096xyz");
+  require(os::host_mem_total_bytes() == total, "trailing garbage in H3_HOST_RAM_MB ignored");
   os::trim_working_set(std::size_t(256) << 20);
 }
 
@@ -322,6 +348,9 @@ void test_read_cached_and_atomic_replace() {
 
   os::MappedFile mf(dst);
   require(mf.size() == new_payload.size(), "atomic_replace target size matches new payload");
+#if defined(_WIN32) || defined(__linux__)
+  require(mf.prefers_cached_read(), "prefers_cached_read enabled on Win32 and Linux");
+#endif
   std::vector<std::uint8_t> got(new_payload.size(), 0);
   mf.read_cached(0, got.data(), got.size());
   require(std::memcmp(got.data(), new_payload.data(), new_payload.size()) == 0, "read_cached full match");

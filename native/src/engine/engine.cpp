@@ -163,6 +163,8 @@ Options resolved(Options options) {
   options.text_encoder = resolve(options.text_encoder, options.models, "text_encoders");
   options.video_vae = resolve(options.video_vae, options.models, "vae");
   options.video_vae_decode = resolve(options.video_vae_decode, options.models, "vae");
+  if (!options.has_explicit_video_vae && !fs::exists(options.video_vae) && fs::exists(options.video_vae_decode))
+    options.video_vae = options.video_vae_decode;
   if (options.image_vae == "auto") options.image_vae = find_default_image_vae(options.models);
   else if (!options.image_vae.empty() && !fs::exists(options.image_vae))
     options.image_vae = resolve(options.image_vae, options.models, "vae");
@@ -282,6 +284,7 @@ bool same_codecs(const Options& a, const Options& b) {
   return a.text_encoder == b.text_encoder && a.video_vae == b.video_vae && a.video_vae_decode == b.video_vae_decode &&
          a.image_vae == b.image_vae && a.audio_vae == b.audio_vae && a.tokenizer == b.tokenizer &&
          a.is_vae_encode_int8 == b.is_vae_encode_int8 && a.is_vae_decode_int4 == b.is_vae_decode_int4 &&
+         a.is_vae_decode_tileshare == b.is_vae_decode_tileshare &&
          a.is_text_int4 == b.is_text_int4 && a.vram_budget == b.vram_budget;
 }
 
@@ -313,6 +316,7 @@ std::string identity_of(const Options& o) {
                    o.audio_vae.string() + "|" + o.tokenizer.string();
   if (o.is_vae_encode_int8) id += "|vae_enc_int8=1";
   if (o.is_vae_decode_int4) id += "|vae_dec_int4=1";
+  if (o.is_vae_decode_tileshare) id += "|vae_dec_tile=1";
   if (o.is_text_int4) id += "|text_int4=1";
   if (o.window_frames != 0) id += "|wf=" + std::to_string(o.window_frames);
   if (o.window_overlap != 0) id += "|wo=" + std::to_string(o.window_overlap);
@@ -332,6 +336,7 @@ Codecs& ensure_codecs(h3_engine& e) {
         .video_vae_decode = e.options.video_vae_decode, .image_vae = e.options.image_vae,
         .audio_vae = e.options.audio_vae, .tokenizer = e.options.tokenizer, .models = e.options.models,
         .is_vae_encode_int8 = e.options.is_vae_encode_int8, .is_vae_decode_int4 = e.options.is_vae_decode_int4,
+        .is_vae_decode_tileshare = e.options.is_vae_decode_tileshare,
         .is_text_int4 = e.options.is_text_int4, .vram_budget = e.options.vram_budget,
         .is_preload_codecs = e.options.is_preload_codecs,
     });
@@ -756,6 +761,15 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
   }
 
   Codecs& codecs = ensure_codecs(e);
+  const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.guide_frames > 0 ||
+                              s.geometry.has_first_frame || s.geometry.has_last_frame;
+  const bool use_dwd = !e.options.dwd_adapter.empty();
+  const bool use_img = !use_dwd && s.geometry.video_t == 1 && !e.options.image_vae.empty();
+  const bool need_video_dec = !use_dwd && !use_img;
+  const bool need_image_dec = use_img;
+  const bool need_audio = (s.eff.audio != nullptr && s.geometry.sound_cut > 0) ||
+                          (s.eff_pack.audio_mode == AudioMode::generate && s.geometry.audio_t > 0);
+  codecs.check_required(need_video_enc, need_video_dec, need_image_dec, need_audio);
   const std::size_t eff_budget_bytes = effective_budget_bytes(e);
   s.wplan = plan_windows(s.geometry.video_t, s.geometry.audio_t, s.geometry.reference_t, e.options.window_frames,
                          e.options.window_overlap, eff_budget_bytes, s.geometry.height / 16, s.geometry.width / 16);

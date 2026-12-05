@@ -100,9 +100,7 @@ int count_ranges(const Modulation& mod, int rows) {
 }
 
 bool should_fuse_gate(const gpu::Profile& profile) noexcept {
-  const linear::Format fmt = profile.precision.weights;
-  return linear::is_quantized(fmt) &&
-         (profile.facts.l2 >= (32ull << 20) || fmt == linear::Format::int4 || fmt == linear::Format::nvfp4);
+  return linear::is_quantized(profile.precision.weights);
 }
 
 nn::Linear make_linear(const linear::Weight& w, linear::Format format, linear::Path path,
@@ -207,8 +205,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
     if (reuse_store) model.plan.cache->commit_store(at.block, stream);
     if (reuse_load) {
       consume_tail(reuse_load);
-      model.plan.cache->release_load(at.block, stream,
-                                     at.block + 1 < plan::reuse_blocks_for_step(attention, at.step, at.steps));
+      model.plan.cache->release_load(at.block, stream, at.block + 1 < plan::reuse_blocks_for_step(attention, at));
     }
   };
 

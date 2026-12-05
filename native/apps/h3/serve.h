@@ -118,7 +118,9 @@ inline bool has_ext(std::string_view ext, std::initializer_list<std::string_view
 inline ParsedRef parse_ref_spec(const std::string& spec) {
   std::string path_str = spec;
   std::optional<SizeSpec> size;
-  if (const std::size_t colon = spec.rfind(':'); colon != std::string::npos) {
+  const std::size_t sep = spec.find_last_of("/\\");
+  if (const std::size_t colon = spec.rfind(':');
+      colon != std::string::npos && (sep == std::string::npos || colon > sep)) {
     if ((size = parse_size(std::string_view(spec).substr(colon + 1)))) path_str = spec.substr(0, colon);
   }
   if (path_str.empty()) throw std::runtime_error("--ref is missing a file path in '" + spec + "'");
@@ -349,6 +351,7 @@ inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
     job.audio = std::move(*s);
   }
   r.fwd_str("ref_mask", "a path string", job.options);
+  r.fwd_str("ref_cache", "\"off\", \"auto\", \"dna\", or \"dna:<steps>\" (e.g. \"dna:0,3\")", job.options);
   r.fwd_str("first_frame", "a path string", job.options);
   r.fwd_str("last_frame", "a path string", job.options);
   r.fwd_str("vram_budget", "a string (e.g. \"8gb\", \"auto\")", job.options);

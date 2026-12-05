@@ -4,6 +4,8 @@
 #include "nn/ctx.h"
 #include "nn/tensor.h"
 
+#include <cuda_fp16.h>
+
 #include <cstddef>
 
 namespace h3::nn {
@@ -47,6 +49,14 @@ inline flash::Args interleaved_qkv(Tensor<__nv_bfloat16> qkv, Tensor<__nv_bfloat
   const std::size_t hd = std::size_t(head_dim);
   return detail::make_qkv_args(qkv, out, hd, 2 * hd, heads * 3 * head_dim, 3 * head_dim, heads,
                                heads, head_dim, rope, rope_pairs);
+}
+
+inline flash::Args interleaved_qkv(Tensor<__half> qkv, Tensor<__half> out, int heads,
+                                   int head_dim, const float2* rope = nullptr,
+                                   int rope_pairs = -1) noexcept {
+  auto qkv_b = qkv.view_as<__nv_bfloat16>(qkv.rows, qkv.cols);
+  auto out_b = out.view_as<__nv_bfloat16>(out.rows, out.cols);
+  return interleaved_qkv(qkv_b, out_b, heads, head_dim, rope, rope_pairs).as_fp16();
 }
 
 inline void attend(Ctx& c, const flash::Args& args) {

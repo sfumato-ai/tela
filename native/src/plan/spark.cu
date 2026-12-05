@@ -21,7 +21,26 @@ int sparse_rows(const layout::Layout& layout) {
   return n;
 }
 
-std::vector<std::int32_t> samples(const layout::Layout& layout) { return attn::reblock_samples({1, 1, sparse_rows(layout)}); }
+std::vector<std::int32_t> samples(const layout::Layout& layout, bool active_only) {
+  if (active_only) {
+    const int tail = reusable_begin(layout);
+    if (tail < layout.rows) {
+      const SparkOrder order = spark_order(layout);
+      const int leaves = order.sparse_rows / attn::tile;
+      std::vector<std::int32_t> active;
+      active.reserve(std::size_t(order.sparse_rows));
+      for (int idx = 0; idx < order.sparse_rows; ++idx)
+        if (layout.engine_row[order.rows[idx]] < tail) active.push_back(idx);
+      if (leaves > 0 && int(active.size()) >= leaves) {
+        std::vector<std::int32_t> out(static_cast<std::size_t>(leaves));
+        for (int i = 0; i < leaves; ++i)
+          out[std::size_t(i)] = active[std::size_t((std::int64_t(i) * int(active.size()) + active.size() / 2) / leaves)];
+        return out;
+      }
+    }
+  }
+  return attn::reblock_samples({1, 1, sparse_rows(layout)});
+}
 
 }
 
@@ -40,7 +59,7 @@ SparkOrder spark_order(const layout::Layout& layout) {
 int spark_sparse_rows(const layout::Layout& layout) { return sparse_rows(layout); }
 
 std::size_t spark_state_bytes(const layout::Layout& layout, int heads) {
-  return round_up(std::size_t(heads) * layout.rows * 4, 256) + round_up(samples(layout).size() * 4, 256) +
+  return round_up(std::size_t(heads) * layout.rows * 4, 256) + round_up(samples(layout, false).size() * 4, 256) +
          round_up(std::size_t(layout.rows) * 4, 256);
 }
 
@@ -49,12 +68,12 @@ std::size_t spark_scratch_bytes(const layout::Layout& layout, int heads) {
   return 2 * round_up(std::size_t(heads) * sparse * 4, 256);
 }
 
-void begin_spark(const layout::Layout& layout, int heads, void* state, cudaStream_t stream) {
+void begin_spark(const layout::Layout& layout, int heads, void* state, cudaStream_t stream, bool active_samples_only) {
   const SparkOrder order = spark_order(layout);
   std::vector<std::int32_t> table(std::size_t(heads) * layout.rows);
   for (int h = 0; h < heads; ++h)
     for (int r = 0; r < layout.rows; ++r) table[std::size_t(h) * layout.rows + r] = layout.engine_row[order.rows[r]];
-  const std::vector<std::int32_t> q_samples = samples(layout);
+  const std::vector<std::int32_t> q_samples = samples(layout, active_samples_only);
   std::vector<std::int32_t> sample_slot(std::size_t(layout.rows), -1);
   for (int i = 0; i < int(q_samples.size()); ++i) {
     const int e = layout.engine_row[order.rows[q_samples[i]]];

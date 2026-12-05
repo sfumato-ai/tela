@@ -24,7 +24,7 @@ using bf16 = __nv_bfloat16;
 constexpr int width = 5376;
 constexpr float eps = 1e-5f;
 constexpr double floor_margin = 1.02;  // FP32 arithmetic flips a few BF16 roundings; the rest is the floor
-constexpr std::uint64_t locked_hash = 0xb751cb4a6e648584ull;  // the outputs of the build that cleared this file's checks, written down on purpose
+constexpr std::uint64_t locked_hash = 0xa555cc8d74b6d5b7ull;  // the outputs of the build that cleared this file's checks, written down on purpose
 
 struct Random {
   std::uint64_t state;

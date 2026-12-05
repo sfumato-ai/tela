@@ -15,6 +15,7 @@
 namespace h3 {
 namespace {
 
+constexpr std::size_t k_huge_bytes = std::size_t(2) << 20;
 std::atomic<std::size_t> g_pinned_bytes{0};
 
 std::size_t align_page_checked(std::size_t bytes) {
@@ -28,12 +29,16 @@ std::size_t align_page_checked(std::size_t bytes) {
 
 Pinned::Pinned(std::size_t bytes, UnpinnedTag) {
   size_ = align_page_checked(bytes);
-  data_ = static_cast<std::byte*>(os::alloc_host(size_));
+  data_ = static_cast<std::byte*>(size_ >= k_huge_bytes ? os::alloc_host_huge(size_) : os::alloc_host(size_));
 }
 
 Pinned::Pinned(std::size_t bytes, ReservedTag) : is_reserved_(true) {
   size_ = align_page_checked(bytes);
+#ifdef __linux__
+  data_ = static_cast<std::byte*>(size_ >= k_huge_bytes ? os::alloc_host_huge(size_) : os::reserve_host(size_));
+#else
   data_ = static_cast<std::byte*>(os::reserve_host(size_));
+#endif
 }
 
 std::unique_ptr<Pinned> Pinned::unpinned(std::size_t bytes) {

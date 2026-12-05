@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/attn/common/ptx.cuh"
 
 #include <cmath>
 #include <cstddef>
@@ -74,8 +75,8 @@ __global__ void split_rms_rope_qkv_kernel(const __nv_bfloat16* __restrict__ qkv,
   const __nv_bfloat16* base = qkv + std::size_t(row) * k_qkv_dim + std::size_t(head) * (3 * k_head_dim);
   const std::size_t dst_off = std::size_t(rh) * k_head_dim;
 
-  v_dst[dst_off + lane] = base[2 * k_head_dim + lane];
-  v_dst[dst_off + lane + 32] = base[2 * k_head_dim + lane + 32];
+  reinterpret_cast<__nv_bfloat162*>(v_dst + dst_off)[lane] =
+      reinterpret_cast<const __nv_bfloat162*>(base + 2 * k_head_dim)[lane];
 
   const float2* rp = rope + std::size_t(row) * k_rope_pairs;
   for (int which = 0; which < 2; ++which) {
@@ -110,81 +111,205 @@ __global__ void split_rms_rope_qkv_kernel(const __nv_bfloat16* __restrict__ qkv,
   }
 }
 
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 2)
 indexed_attn_kernel(const __nv_bfloat16* __restrict__ q_ring, const __nv_bfloat16* __restrict__ k_ring,
                     const __nv_bfloat16* __restrict__ v_ring, const int* __restrict__ q_idx,
                     const int* __restrict__ k_idx, const WindowDesc* __restrict__ descs,
                     const int* __restrict__ tile_win, const int* __restrict__ tile_q0, int total_tiles,
                     __nv_bfloat16* __restrict__ out_ring) {
+  namespace ptx = h3::attn::ptx;
+  constexpr int k_tile = 64;
+  constexpr int k_row_bytes = k_head_dim * 2;
+  constexpr int k_half_bytes = k_tile * k_row_bytes;
+  constexpr int k_stage_bytes = 2 * k_half_bytes;
+  constexpr float k_scale_log2 = 0.125f * 1.4426950408889634f;
+
   const int tile = blockIdx.x, head = blockIdx.y;
   if (tile >= total_tiles) return;
 
   const WindowDesc desc = descs[tile_win[tile]];
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int q_local = tile_q0[tile] + warp;
-  const bool valid_q = q_local < desc.q_len;
+  const int q0 = tile_q0[tile];
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31;
+  const int gid = lane >> 2, t4 = lane & 3;
 
-  __shared__ float s_q[4][k_head_dim], s_p[4][32];
-  __shared__ __nv_bfloat16 s_k[32][k_head_dim], s_v[32][k_head_dim];
+  __shared__ __align__(128) unsigned char smem[2 * k_stage_bytes];
+  const std::uint32_t base = ptx::to_smem(smem);
 
-  const int q_slot = valid_q ? q_idx[desc.q_off + q_local] : 0;
-  if (valid_q) {
-    const __nv_bfloat16* qp = q_ring + (std::size_t(q_slot) * k_heads + head) * k_head_dim;
-    s_q[warp][lane] = __bfloat162float(qp[lane]);
-    s_q[warp][lane + 32] = __bfloat162float(qp[lane + 32]);
+#pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    const int idx = tid + it * 128;
+    const int r = idx >> 3, c = idx & 7;
+    const int ql = q0 + r;
+    const bool valid = ql < desc.q_len;
+    const std::size_t off = valid ? (std::size_t(q_idx[desc.q_off + ql]) * k_heads + head) * k_head_dim + c * 8 : 0;
+    ptx::cp_async16_z(base + ptx::swizzle_xor8(r, c, k_row_bytes), q_ring + off, valid ? 16 : 0);
   }
+  ptx::cp_commit();
+  ptx::cp_wait<0>();
+  __syncthreads();
 
-  float m_i = -1e30f, l_i = 0.f, o0 = 0.f, o1 = 0.f;
-  constexpr float k_scale = 0.125f;
-
-  for (int k0 = 0; k0 < desc.k_len; k0 += 32) {
-    const int k_rows = min(32, desc.k_len - k0);
-    for (int r = warp; r < k_rows; r += 4) {
-      const std::size_t off = (std::size_t(k_idx[desc.k_off + k0 + r]) * k_heads + head) * k_head_dim;
-      s_k[r][lane] = k_ring[off + lane];
-      s_k[r][lane + 32] = k_ring[off + lane + 32];
-      s_v[r][lane] = v_ring[off + lane];
-      s_v[r][lane + 32] = v_ring[off + lane + 32];
-    }
-    __syncthreads();
-
-    if (valid_q) {
-      float score = -1e30f;
-      if (lane < k_rows) {
-        float dot = 0.f;
-        const float* qr = s_q[warp];
-        const __nv_bfloat16* kr = s_k[lane];
-#pragma unroll 8
-        for (int d = 0; d < k_head_dim; ++d) dot = fmaf(qr[d], __bfloat162float(kr[d]), dot);
-        score = dot * k_scale;
-      }
-      float m_tile = score;
-      for (int off = 16; off > 0; off >>= 1) m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, off));
-      const float m_new = fmaxf(m_i, m_tile);
-      const float alpha = expf(m_i - m_new);
-      const float p = (lane < k_rows) ? expf(score - m_new) : 0.f;
-      s_p[warp][lane] = p;
-      float l_tile = p;
-      for (int off = 16; off > 0; off >>= 1) l_tile += __shfl_xor_sync(0xffffffffu, l_tile, off);
-      o0 *= alpha;
-      o1 *= alpha;
-      l_i = l_i * alpha + l_tile;
-      m_i = m_new;
-      __syncwarp();
-      for (int j = 0; j < k_rows; ++j) {
-        const float pj = s_p[warp][j];
-        o0 = fmaf(pj, __bfloat162float(s_v[j][lane]), o0);
-        o1 = fmaf(pj, __bfloat162float(s_v[j][lane + 32]), o1);
-      }
-    }
-    __syncthreads();
+  std::uint32_t qa[4][4];
+  {
+    const int row_in_16 = ((lane >> 3) & 1) * 8 + (lane & 7);
+    const int half = lane >> 4;
+#pragma unroll
+    for (int kc = 0; kc < 4; ++kc)
+      ptx::ldsm4(qa[kc], base + ptx::swizzle_xor8(warp * 16 + row_in_16, 2 * kc + half, k_row_bytes));
   }
+  __syncthreads();
 
-  if (valid_q) {
-    const float inv_l = l_i > 0.f ? 1.f / l_i : 0.f;
-    __nv_bfloat16* dst = out_ring + (std::size_t(q_slot) * k_heads + head) * k_head_dim;
-    dst[lane] = __float2bfloat16_rn(o0 * inv_l);
-    dst[lane + 32] = __float2bfloat16_rn(o1 * inv_l);
+  auto issue_kv = [&](int k0, int st) {
+    const std::uint32_t kbase = base + std::uint32_t(st * k_stage_bytes);
+    const std::uint32_t vbase = kbase + k_half_bytes;
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+      const int idx = tid + it * 128;
+      const int r = idx >> 3, c = idx & 7;
+      const int kl = k0 + r;
+      const bool valid = kl < desc.k_len;
+      const std::size_t off = valid ? (std::size_t(k_idx[desc.k_off + kl]) * k_heads + head) * k_head_dim + c * 8 : 0;
+      const std::uint32_t sw = ptx::swizzle_xor8(r, c, k_row_bytes);
+      ptx::cp_async16_z(kbase + sw, k_ring + off, valid ? 16 : 0);
+      ptx::cp_async16_z(vbase + sw, v_ring + off, valid ? 16 : 0);
+    }
+  };
+
+  const int n_tiles = (desc.k_len + k_tile - 1) >> 6;
+  if (n_tiles > 0) issue_kv(0, 0);
+  ptx::cp_commit();
+
+  float o[8][4];
+#pragma unroll
+  for (int nt = 0; nt < 8; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.f;
+  float m[2] = {-3e38f, -3e38f};
+  float l[2] = {0.f, 0.f};
+
+  const int k_key_in_16 = (lane >> 4) * 8 + (lane & 7);
+  const int k_chunk_half = (lane >> 3) & 1;
+  const int v_key_in_16 = ((lane >> 3) & 1) * 8 + (lane & 7);
+  const int v_chunk_half = lane >> 4;
+
+#pragma unroll 1
+  for (int t = 0; t < n_tiles; ++t) {
+    const int cur = t & 1;
+    ptx::cp_wait<0>();
+    __syncthreads();
+    if (t + 1 < n_tiles) issue_kv((t + 1) * k_tile, cur ^ 1);
+    ptx::cp_commit();
+
+    const std::uint32_t kbase = base + std::uint32_t(cur * k_stage_bytes);
+    float s[8][4];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
+#pragma unroll
+    for (int kc = 0; kc < 4; ++kc) {
+#pragma unroll
+      for (int nt2 = 0; nt2 < 4; ++nt2) {
+        std::uint32_t b[4];
+        ptx::ldsm4(b, kbase + ptx::swizzle_xor8(nt2 * 16 + k_key_in_16, 2 * kc + k_chunk_half, k_row_bytes));
+        ptx::mma_bf16(s[2 * nt2], qa[kc], b[0], b[1]);
+        ptx::mma_bf16(s[2 * nt2 + 1], qa[kc], b[2], b[3]);
+      }
+    }
+
+    const int k0 = t * k_tile;
+    if (k0 + k_tile > desc.k_len) {
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        const int c0 = k0 + nt * 8 + 2 * t4;
+        if (c0 >= desc.k_len) s[nt][0] = s[nt][2] = -INFINITY;
+        if (c0 + 1 >= desc.k_len) s[nt][1] = s[nt][3] = -INFINITY;
+      }
+    }
+
+    float top[2] = {-3e38f, -3e38f};
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      top[0] = fmaxf(top[0], fmaxf(s[nt][0], s[nt][1]));
+      top[1] = fmaxf(top[1], fmaxf(s[nt][2], s[nt][3]));
+    }
+    bool up[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      top[r] = fmaxf(top[r], __shfl_xor_sync(0xffffffffu, top[r], 1));
+      top[r] = fmaxf(top[r], __shfl_xor_sync(0xffffffffu, top[r], 2));
+      top[r] *= k_scale_log2;
+      up[r] = top[r] > m[r];
+    }
+    if (__any_sync(0xffffffffu, up[0] || up[1])) {
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const float alpha = up[r] ? ptx::ex2(m[r] - top[r]) : 1.f;
+        m[r] = up[r] ? top[r] : m[r];
+        l[r] *= alpha;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+          o[nt][2 * r] *= alpha;
+          o[nt][2 * r + 1] *= alpha;
+        }
+      }
+    }
+
+    std::uint32_t pa[4][4];
+    float sum[2] = {0.f, 0.f};
+    const float ref0 = -m[0], ref1 = -m[1];
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+      const int n0 = 2 * kk, n1 = n0 + 1;
+      const float p00 = ptx::ex2(fmaf(s[n0][0], k_scale_log2, ref0));
+      const float p01 = ptx::ex2(fmaf(s[n0][1], k_scale_log2, ref0));
+      const float p02 = ptx::ex2(fmaf(s[n0][2], k_scale_log2, ref1));
+      const float p03 = ptx::ex2(fmaf(s[n0][3], k_scale_log2, ref1));
+      const float p10 = ptx::ex2(fmaf(s[n1][0], k_scale_log2, ref0));
+      const float p11 = ptx::ex2(fmaf(s[n1][1], k_scale_log2, ref0));
+      const float p12 = ptx::ex2(fmaf(s[n1][2], k_scale_log2, ref1));
+      const float p13 = ptx::ex2(fmaf(s[n1][3], k_scale_log2, ref1));
+      sum[0] += p00 + p01 + p10 + p11;
+      sum[1] += p02 + p03 + p12 + p13;
+      pa[kk][0] = ptx::pack_f16(p00, p01);
+      pa[kk][1] = ptx::pack_f16(p02, p03);
+      pa[kk][2] = ptx::pack_f16(p10, p11);
+      pa[kk][3] = ptx::pack_f16(p12, p13);
+    }
+    l[0] += sum[0];
+    l[1] += sum[1];
+
+    auto bf16x2_to_f16x2 = [](std::uint32_t u) -> std::uint32_t {
+      const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u));
+      return ptx::pack_f16(f.x, f.y);
+    };
+    const std::uint32_t vbase = kbase + k_half_bytes;
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+#pragma unroll
+      for (int dp = 0; dp < 4; ++dp) {
+        std::uint32_t b[4];
+        ptx::ldsm4_t(b, vbase + ptx::swizzle_xor8(16 * kk + v_key_in_16, 2 * dp + v_chunk_half, k_row_bytes));
+        ptx::mma_f16(o[2 * dp], pa[kk], bf16x2_to_f16x2(b[0]), bf16x2_to_f16x2(b[1]));
+        ptx::mma_f16(o[2 * dp + 1], pa[kk], bf16x2_to_f16x2(b[2]), bf16x2_to_f16x2(b[3]));
+      }
+    }
+  }
+  ptx::cp_wait<0>();
+
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1);
+    l[r] += __shfl_xor_sync(0xffffffffu, l[r], 2);
+  }
+#pragma unroll
+  for (int rr = 0; rr < 2; ++rr) {
+    const int ql = q0 + warp * 16 + gid + 8 * rr;
+    if (ql >= desc.q_len) continue;
+    const int q_slot = q_idx[desc.q_off + ql];
+    const float inv = l[rr] > 0.f ? 1.f / l[rr] : 0.f;
+    __nv_bfloat16* dst = out_ring + (std::size_t(q_slot) * k_heads + head) * k_head_dim + 2 * t4;
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      *reinterpret_cast<__nv_bfloat162*>(dst + nt * 8) =
+          __floats2bfloat162_rn(o[nt][2 * rr] * inv, o[nt][2 * rr + 1] * inv);
+    }
   }
 }
 

@@ -87,6 +87,12 @@ struct Gate {
   int count = 0, begin = 0;
 };
 
+struct SwiGLUBranch {
+  const __nv_bfloat16* mid = nullptr;
+  const __nv_bfloat16* up = nullptr;
+  int rank = 0;
+};
+
 std::size_t weight_bytes(Format format, int rows, int cols);
 std::size_t coded_bytes(Format format, Input input, int rows, int cols, Path path = Path::base);
 Coded quantize(Format format, Path path, Input input, const __nv_bfloat16* x, int rows, int cols, void* memory,
@@ -153,7 +159,9 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& fc2, void* fc2_codes_mem,
-                               void* scratch_f32, cudaStream_t stream);
+                               void* scratch_f32, cudaStream_t stream,
+                               const SwiGLUBranch* branches = nullptr, int branch_count = 0,
+                               __nv_bfloat16* act_out = nullptr);
 
 void quantize_residual_weight(const float* residual, int rows, int cols, float clip_ratio, std::uint8_t* q_weight,
                               __half* w_scale_nk, cudaStream_t stream, int group = default_group_size);
@@ -174,7 +182,9 @@ void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t st
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& fc2, void* fc2_codes_mem,
-                               void* scratch_f32, cudaStream_t stream);
+                               void* scratch_f32, cudaStream_t stream,
+                               const SwiGLUBranch* branches = nullptr, int branch_count = 0,
+                               __nv_bfloat16* act_out = nullptr);
 }
 
 namespace nvfp4 {

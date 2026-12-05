@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/common/l2.cuh"
 
 #include <cstddef>
 
@@ -234,6 +235,32 @@ __global__ void unpatchify_tile_f32_kernel(const float* __restrict__ proj, const
   out[idx] = proj[std::size_t(tok) * k_dec_proj_out_dim + col] + bias[col];
 }
 
+__device__ __forceinline__ uint4 blend_f16x8(uint4 a_raw, uint4 b_raw, float wa, float wb) {
+  const auto* ap = reinterpret_cast<const __half2*>(&a_raw);
+  const auto* bp = reinterpret_cast<const __half2*>(&b_raw);
+  uint4 out;
+  auto* op = reinterpret_cast<__half2*>(&out);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float2 a = __half22float2(ap[k]), b = __half22float2(bp[k]);
+    op[k] = __float22half2_rn(make_float2(a.x * wa + b.x * wb, a.y * wa + b.y * wb));
+  }
+  return out;
+}
+
+__global__ void __launch_bounds__(256)
+blend_strip_y_vec8_kernel(const uint4* __restrict__ strip, uint4* __restrict__ tile, int FC, int th, int tw_v, int oy,
+                          int full_w_v, int x0_v) {
+  const int vx = int(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (vx >= tw_v) return;
+  const int y = int(blockIdx.y), fc = int(blockIdx.z);
+  const float wb = float(y) / float(oy), wa = 1.f - wb;
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  const uint4 a = l2::ld_stream<l2::Evict::first>(strip + (std::size_t(fc) * oy + y) * full_w_v + (x0_v + vx), pol);
+  uint4* dst = tile + (std::size_t(fc) * th + y) * tw_v + vx;
+  l2::st16<l2::Evict::first>(dst, blend_f16x8(a, l2::ld_rw<l2::Evict::first>(dst, pol), wa, wb), pol);
+}
+
 __global__ void blend_strip_y_kernel(const __half* __restrict__ strip, __half* __restrict__ tile, int FC, int th,
                                      int tw, int oy, int full_w, int x0) {
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -256,12 +283,36 @@ __global__ void blend_left_x_kernel(const __half* __restrict__ left_tail, __half
   *dst = __float2half_rn(a * wa + __half2float(*dst) * wb);
 }
 
+__global__ void __launch_bounds__(256)
+copy_rect_vec8_kernel(const uint4* __restrict__ src, int sh, int sw_v, int sy0, int sx0_v, uint4* __restrict__ dst,
+                      int dh, int dw_v, int dy0, int dx0_v, int FC, int h, int w_v) {
+  const int vx = int(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (vx >= w_v) return;
+  const int y = int(blockIdx.y), fc = int(blockIdx.z);
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  const uint4 v = l2::ld_stream<l2::Evict::first>(src + (std::size_t(fc) * sh + (sy0 + y)) * sw_v + (sx0_v + vx), pol);
+  l2::st16<l2::Evict::first>(dst + (std::size_t(fc) * dh + (dy0 + y)) * dw_v + (dx0_v + vx), v, pol);
+}
+
 __global__ void copy_rect_kernel(const __half* __restrict__ src, int sh, int sw, int sy0, int sx0,
                                  __half* __restrict__ dst, int dh, int dw, int dy0, int dx0, int FC, int h, int w) {
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= std::size_t(FC) * h * w) return;
   const int x = int(idx % w), y = int((idx / w) % h), fc = int((idx / w) / h);
   dst[(std::size_t(fc) * dh + (dy0 + y)) * dw + (dx0 + x)] = src[(std::size_t(fc) * sh + (sy0 + y)) * sw + (sx0 + x)];
+}
+
+__global__ void __launch_bounds__(256)
+blend_temporal_vec8_kernel(const uint4* __restrict__ prev, uint4* __restrict__ cur, int ext, int chw_v) {
+  const int vc = int(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (vc >= chw_v) return;
+  const int e = int(blockIdx.y);
+  const float wb = float(e) / float(ext), wa = 1.f - wb;
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  const std::size_t idx = std::size_t(e) * chw_v + vc;
+  const uint4 a = l2::ld_stream<l2::Evict::first>(prev + idx, pol);
+  const uint4 b = l2::ld_rw<l2::Evict::first>(cur + idx, pol);
+  l2::st16<l2::Evict::first>(cur + idx, blend_f16x8(a, b, wa, wb), pol);
 }
 
 __global__ void blend_temporal_kernel(const __half* __restrict__ prev, __half* __restrict__ cur, int ext, int CHW) {
@@ -515,7 +566,16 @@ void launch_unpatchify_tile_f32(const float* proj, const float* bias, int T, int
 
 void launch_blend_strip_y(const __half* strip, __half* tile, int FC, int th, int tw, int oy, int full_w, int x0,
                           cudaStream_t stream) {
-  blend_strip_y_kernel<<<blocks_for(std::size_t(FC) * oy * tw, 256), 256, 0, stream>>>(strip, tile, FC, th, tw, oy, full_w, x0);
+  const bool vec8 = (tw % 8 == 0) && (full_w % 8 == 0) && (x0 % 8 == 0) && (oy <= 65535) && (FC <= 65535) &&
+                    (reinterpret_cast<std::uintptr_t>(strip) % 16 == 0) &&
+                    (reinterpret_cast<std::uintptr_t>(tile) % 16 == 0);
+  if (vec8 && FC > 0 && oy > 0 && tw > 0) {
+    const dim3 grid(static_cast<unsigned>(blocks_for(tw >> 3, 256)), static_cast<unsigned>(oy), static_cast<unsigned>(FC));
+    blend_strip_y_vec8_kernel<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const uint4*>(strip), reinterpret_cast<uint4*>(tile), FC, th, tw >> 3, oy, full_w >> 3, x0 >> 3);
+  } else {
+    blend_strip_y_kernel<<<blocks_for(std::size_t(FC) * oy * tw, 256), 256, 0, stream>>>(strip, tile, FC, th, tw, oy, full_w, x0);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -526,12 +586,32 @@ void launch_blend_left_x(const __half* left_tail, __half* tile, int FC, int th, 
 
 void launch_copy_rect(const __half* src, int sh, int sw, int sy0, int sx0, __half* dst, int dh, int dw, int dy0,
                       int dx0, int FC, int h, int w, cudaStream_t stream) {
-  copy_rect_kernel<<<blocks_for(std::size_t(FC) * h * w, 256), 256, 0, stream>>>(src, sh, sw, sy0, sx0, dst, dh, dw, dy0, dx0, FC, h, w);
+  const bool vec8 = (w % 8 == 0) && (sw % 8 == 0) && (sx0 % 8 == 0) && (dw % 8 == 0) && (dx0 % 8 == 0) &&
+                    (h <= 65535) && (FC <= 65535) &&
+                    (reinterpret_cast<std::uintptr_t>(src) % 16 == 0) &&
+                    (reinterpret_cast<std::uintptr_t>(dst) % 16 == 0);
+  if (vec8 && FC > 0 && h > 0 && w > 0) {
+    const dim3 grid(static_cast<unsigned>(blocks_for(w >> 3, 256)), static_cast<unsigned>(h), static_cast<unsigned>(FC));
+    copy_rect_vec8_kernel<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const uint4*>(src), sh, sw >> 3, sy0, sx0 >> 3, reinterpret_cast<uint4*>(dst), dh, dw >> 3, dy0,
+        dx0 >> 3, FC, h, w >> 3);
+  } else {
+    copy_rect_kernel<<<blocks_for(std::size_t(FC) * h * w, 256), 256, 0, stream>>>(src, sh, sw, sy0, sx0, dst, dh, dw, dy0, dx0, FC, h, w);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_blend_temporal(const __half* prev, __half* cur, int ext, int CHW, cudaStream_t stream) {
-  blend_temporal_kernel<<<blocks_for(std::size_t(ext) * CHW, 256), 256, 0, stream>>>(prev, cur, ext, CHW);
+  const bool vec8 = (CHW % 8 == 0) && (ext <= 65535) &&
+                    (reinterpret_cast<std::uintptr_t>(prev) % 16 == 0) &&
+                    (reinterpret_cast<std::uintptr_t>(cur) % 16 == 0);
+  if (vec8 && ext > 0 && CHW > 0) {
+    const dim3 grid(static_cast<unsigned>(blocks_for(CHW >> 3, 256)), static_cast<unsigned>(ext));
+    blend_temporal_vec8_kernel<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const uint4*>(prev), reinterpret_cast<uint4*>(cur), ext, CHW >> 3);
+  } else {
+    blend_temporal_kernel<<<blocks_for(std::size_t(ext) * CHW, 256), 256, 0, stream>>>(prev, cur, ext, CHW);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 

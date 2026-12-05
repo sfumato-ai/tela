@@ -195,6 +195,12 @@ int main() {
                    "first_frame", "non-string first_frame rejected");
         expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","last_frame":["b.png"]})"); },
                    "last_frame", "non-string last_frame rejected");
+        const cli::RenderJob rc = cli::parse_render_json(
+            R"({"prompt":"swap","out":"/o.mp4","ref_cache":"dna:0,3"})");
+        check::require(rc.options.size() == 1 && rc.options[0] == "ref_cache=dna:0,3",
+                       "serve JSON forwards ref_cache");
+        expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","ref_cache":true})"); },
+                   "ref_cache", "non-string ref_cache rejected");
       }
       {
         const cli::RenderJob enc = cli::parse_render_json(
@@ -207,6 +213,28 @@ int main() {
                    "crf", "crf=52 rejected in JSON");
         expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","pix_fmt":"rgb24"})"); },
                    "pix-fmt", "invalid pix_fmt rejected in JSON");
+      }
+      {
+        const cli::ParsedRef r1 = cli::parse_ref_spec(R"(E:\path\img.png)");
+        check::require(r1.kind == cli::RefKind::image && r1.path == R"(E:\path\img.png)" && r1.mp == 0.0,
+                       "Windows drive-letter image ref without size");
+        const cli::ParsedRef r2 = cli::parse_ref_spec(R"(E:\path\img.png:0.92mp)");
+        check::require(r2.kind == cli::RefKind::image && r2.path == R"(E:\path\img.png)" &&
+                           std::abs(r2.mp - 0.92) < 1e-6,
+                       "Windows drive-letter image ref with mp size");
+        const cli::ParsedRef r3 = cli::parse_ref_spec(R"(E:\path\img.png:640x768)");
+        check::require(r3.kind == cli::RefKind::image && r3.path == R"(E:\path\img.png)" &&
+                           std::abs(r3.mp - (640.0 * 768.0 / (1024.0 * 1024.0))) < 1e-6,
+                       "Windows drive-letter image ref with WxH size");
+        const cli::ParsedRef r_dir = cli::parse_ref_spec(R"(E:\dir:640x768\img.png)");
+        check::require(r_dir.kind == cli::RefKind::image && r_dir.path == R"(E:\dir:640x768\img.png)" && r_dir.mp == 0.0,
+                       "directory colon is never parsed as ref size suffix");
+        const cli::ParsedRef r4 = cli::parse_ref_spec("E:/path/vid.mp4:0.23mp");
+        check::require(r4.kind == cli::RefKind::video && r4.path == "E:/path/vid.mp4" && r4.guide_mp_text == "0.23",
+                       "Windows forward-slash video ref with mp size");
+        const cli::ParsedRef r5 = cli::parse_ref_spec(R"(E:\path\aud.wav)");
+        check::require(r5.kind == cli::RefKind::audio && r5.path == R"(E:\path\aud.wav)",
+                       "Windows drive-letter audio ref");
       }
     }
   });

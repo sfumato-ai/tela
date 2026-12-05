@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/common/l2.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -112,6 +113,64 @@ unnorm_kernel(const float* __restrict__ latent, const float* __restrict__ mean, 
   out[i] = latent[(std::size_t(c) * streams + s) * steps + t] * stddev[c] + mean[c];
 }
 
+__device__ __forceinline__ float4 as_f4(uint4 u) {
+  return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
+}
+
+__device__ __forceinline__ uint4 as_u4(float4 f) {
+  return make_uint4(__float_as_uint(f.x), __float_as_uint(f.y), __float_as_uint(f.z), __float_as_uint(f.w));
+}
+
+__device__ __forceinline__ float snake_eval(float val, float a, float ib) {
+  const float sn = sinf(a * val);
+  return fmaf(sn * sn, ib, val);
+}
+
+__global__ void __launch_bounds__(k_audio_block)
+upsample_snake_vec4_kernel(Act x, const float* __restrict__ filter, const float* __restrict__ alpha,
+                           const float* __restrict__ inv_beta, float* __restrict__ up) {
+  const int vcols = x.cols >> 2;
+  const int out_rows = x.rows * 2;
+  const std::size_t vi = std::size_t(blockIdx.x) * k_audio_block + threadIdx.x;
+  if (vi >= std::size_t(streams) * out_rows * vcols) return;
+  const int vc = int(vi % vcols);
+  const std::size_t ru = vi / vcols;
+  const int u = int(ru % out_rows);
+  const int s = int(ru / out_rows);
+  const auto* base = reinterpret_cast<const uint4*>(x.at(s));
+  const int q = u >> 1;
+  float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
+  if ((u & 1) == 0) {
+#pragma unroll
+    for (int idx = 0; idx < 6; ++idx) {
+      const int f = 2 * idx + 1;
+      const float w = filter[f];
+      const int row = min(max(q + (5 - f) / 2, 0), x.rows - 1);
+      const float4 v = as_f4(__ldg(base + std::size_t(row) * vcols + vc));
+      sum.x = fmaf(v.x, w, sum.x);
+      sum.y = fmaf(v.y, w, sum.y);
+      sum.z = fmaf(v.z, w, sum.z);
+      sum.w = fmaf(v.w, w, sum.w);
+    }
+  } else {
+#pragma unroll
+    for (int idx = 0; idx < 6; ++idx) {
+      const float w = filter[2 * idx];
+      const int row = min(max(q + 3 - idx, 0), x.rows - 1);
+      const float4 v = as_f4(__ldg(base + std::size_t(row) * vcols + vc));
+      sum.x = fmaf(v.x, w, sum.x);
+      sum.y = fmaf(v.y, w, sum.y);
+      sum.z = fmaf(v.z, w, sum.z);
+      sum.w = fmaf(v.w, w, sum.w);
+    }
+  }
+  const float4 a = __ldg(reinterpret_cast<const float4*>(alpha) + vc);
+  const float4 ib = __ldg(reinterpret_cast<const float4*>(inv_beta) + vc);
+  const float4 out = make_float4(snake_eval(sum.x * 2.f, a.x, ib.x), snake_eval(sum.y * 2.f, a.y, ib.y),
+                                 snake_eval(sum.z * 2.f, a.z, ib.z), snake_eval(sum.w * 2.f, a.w, ib.w));
+  l2::st16<l2::Evict::first>(reinterpret_cast<uint4*>(up) + vi, as_u4(out), l2::policy<l2::Evict::first>());
+}
+
 __global__ void __launch_bounds__(k_audio_block)
 upsample_snake_kernel(Act x, const float* __restrict__ filter, const float* __restrict__ alpha,
                       const float* __restrict__ inv_beta, float* __restrict__ up) {
@@ -133,8 +192,32 @@ upsample_snake_kernel(Act x, const float* __restrict__ filter, const float* __re
     for (int idx = 0; idx < 6; ++idx)
       sum += base[std::size_t(min(max(q + 3 - idx, 0), x.rows - 1)) * x.cols + c] * filter[2 * idx];
   }
-  const float val = sum * 2.f, sn = sinf(alpha[c] * val);
-  up[i] = val + (sn * sn) * inv_beta[c];
+  up[i] = snake_eval(sum * 2.f, alpha[c], inv_beta[c]);
+}
+
+__global__ void __launch_bounds__(k_audio_block)
+downsample_vec4_kernel(const float* __restrict__ up, const float* __restrict__ filter, Act y) {
+  const int vcols = y.cols >> 2;
+  const int up_rows = y.rows * 2;
+  const std::size_t vi = std::size_t(blockIdx.x) * k_audio_block + threadIdx.x;
+  if (vi >= std::size_t(streams) * y.rows * vcols) return;
+  const int vc = int(vi % vcols);
+  const std::size_t rq = vi / vcols;
+  const int q = int(rq % y.rows);
+  const int s = int(rq / y.rows);
+  const auto* base = reinterpret_cast<const uint4*>(up + std::size_t(s) * up_rows * y.cols);
+  float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+  for (int f = 0; f < 12; ++f) {
+    const float w = filter[f];
+    const int row = min(max(2 * q + f - 5, 0), up_rows - 1);
+    const float4 v = as_f4(__ldg(base + std::size_t(row) * vcols + vc));
+    sum.x = fmaf(v.x, w, sum.x);
+    sum.y = fmaf(v.y, w, sum.y);
+    sum.z = fmaf(v.z, w, sum.z);
+    sum.w = fmaf(v.w, w, sum.w);
+  }
+  l2::st16<l2::Evict::first>(reinterpret_cast<uint4*>(y.at(s, q)) + vc, as_u4(sum), l2::policy<l2::Evict::first>());
 }
 
 __global__ void __launch_bounds__(k_audio_block)
@@ -151,6 +234,27 @@ downsample_kernel(const float* __restrict__ up, const float* __restrict__ filter
 }
 
 template <bool Add>
+__global__ void __launch_bounds__(k_audio_block) act_combine_vec4_kernel(Act x, float scale, Act y) {
+  const int vcols = y.cols >> 2;
+  const std::size_t vi = std::size_t(blockIdx.x) * k_audio_block + threadIdx.x;
+  if (vi >= std::size_t(streams) * y.rows * vcols) return;
+  const int vc = int(vi % vcols);
+  const std::size_t rt = vi / vcols;
+  const int t = int(rt % y.rows);
+  const int s = int(rt / y.rows);
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  const float4 xv = as_f4(l2::ld_stream<l2::Evict::first>(reinterpret_cast<const uint4*>(x.at(s, t)) + vc, pol));
+  float4 out;
+  if constexpr (Add) {
+    const float4 yv = as_f4(l2::ld_rw<l2::Evict::first>(reinterpret_cast<const uint4*>(y.at(s, t)) + vc, pol));
+    out = make_float4(yv.x + xv.x, yv.y + xv.y, yv.z + xv.z, yv.w + xv.w);
+  } else {
+    out = make_float4(xv.x * scale, xv.y * scale, xv.z * scale, xv.w * scale);
+  }
+  l2::st16<l2::Evict::first>(reinterpret_cast<uint4*>(y.at(s, t)) + vc, as_u4(out), pol);
+}
+
+template <bool Add>
 __global__ void __launch_bounds__(k_audio_block) act_combine_kernel(Act x, float scale, Act y) {
   const std::size_t i = std::size_t(blockIdx.x) * k_audio_block + threadIdx.x;
   if (i >= std::size_t(streams) * y.rows * y.cols) return;
@@ -158,6 +262,8 @@ __global__ void __launch_bounds__(k_audio_block) act_combine_kernel(Act x, float
   if constexpr (Add) y.at(s, t)[c] += x.at(s, t)[c];
   else y.at(s, t)[c] = x.at(s, t)[c] * scale;
 }
+
+inline bool aligned16(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u; }
 
 __global__ void __launch_bounds__(k_audio_block)
 conv_post_kernel(Act x, const float* __restrict__ weight, float* __restrict__ pcm) {
@@ -226,26 +332,46 @@ void launch_unnorm(const float* latent, const float* mean, const float* stddev, 
 
 void launch_upsample_snake(Act x, const float* filter, const float* alpha, const float* inv_beta, float* up,
                            cudaStream_t stream) {
-  upsample_snake_kernel<<<blocks_for(std::size_t(streams) * x.rows * 2 * x.cols, k_audio_block), k_audio_block, 0,
-                          stream>>>(x, filter, alpha, inv_beta, up);
+  if ((x.cols & 3) == 0 && aligned16(x.at(0)) && aligned16(alpha) && aligned16(inv_beta) && aligned16(up)) {
+    upsample_snake_vec4_kernel<<<blocks_for(std::size_t(streams) * x.rows * 2 * (x.cols >> 2), k_audio_block),
+                                 k_audio_block, 0, stream>>>(x, filter, alpha, inv_beta, up);
+  } else {
+    upsample_snake_kernel<<<blocks_for(std::size_t(streams) * x.rows * 2 * x.cols, k_audio_block), k_audio_block, 0,
+                            stream>>>(x, filter, alpha, inv_beta, up);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_downsample(const float* up, const float* filter, Act y, cudaStream_t stream) {
-  downsample_kernel<<<blocks_for(std::size_t(streams) * y.rows * y.cols, k_audio_block), k_audio_block, 0, stream>>>(
-      up, filter, y);
+  if ((y.cols & 3) == 0 && aligned16(up) && aligned16(y.at(0))) {
+    downsample_vec4_kernel<<<blocks_for(std::size_t(streams) * y.rows * (y.cols >> 2), k_audio_block), k_audio_block,
+                             0, stream>>>(up, filter, y);
+  } else {
+    downsample_kernel<<<blocks_for(std::size_t(streams) * y.rows * y.cols, k_audio_block), k_audio_block, 0, stream>>>(
+        up, filter, y);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_add_act(Act x, Act y, cudaStream_t stream) {
-  act_combine_kernel<true><<<blocks_for(std::size_t(streams) * y.rows * y.cols, k_audio_block), k_audio_block, 0,
-                             stream>>>(x, 1.f, y);
+  if ((y.cols & 3) == 0 && aligned16(x.at(0)) && aligned16(y.at(0))) {
+    act_combine_vec4_kernel<true><<<blocks_for(std::size_t(streams) * y.rows * (y.cols >> 2), k_audio_block),
+                                    k_audio_block, 0, stream>>>(x, 1.f, y);
+  } else {
+    act_combine_kernel<true><<<blocks_for(std::size_t(streams) * y.rows * y.cols, k_audio_block), k_audio_block, 0,
+                               stream>>>(x, 1.f, y);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_scale_act(Act x, float scale, Act y, cudaStream_t stream) {
-  act_combine_kernel<false><<<blocks_for(std::size_t(streams) * y.rows * y.cols, k_audio_block), k_audio_block, 0,
-                              stream>>>(x, scale, y);
+  if ((y.cols & 3) == 0 && aligned16(x.at(0)) && aligned16(y.at(0))) {
+    act_combine_vec4_kernel<false><<<blocks_for(std::size_t(streams) * y.rows * (y.cols >> 2), k_audio_block),
+                                     k_audio_block, 0, stream>>>(x, scale, y);
+  } else {
+    act_combine_kernel<false><<<blocks_for(std::size_t(streams) * y.rows * y.cols, k_audio_block), k_audio_block, 0,
+                                stream>>>(x, scale, y);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 

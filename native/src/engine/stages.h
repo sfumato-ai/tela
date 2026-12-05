@@ -130,6 +130,7 @@ struct CodecPaths {
   std::filesystem::path models;
   bool is_vae_encode_int8 = true;
   bool is_vae_decode_int4 = false;
+  bool is_vae_decode_tileshare = false;
   bool is_text_int4 = false;
   std::optional<std::size_t> vram_budget;
   std::optional<bool> is_preload_codecs;
@@ -166,6 +167,7 @@ class Codecs {
   Codecs& operator=(const Codecs&) = delete;
 
   void configure(std::size_t vram_budget, bool is_preload_codecs);
+  void check_required(bool need_video_enc, bool need_video_dec, bool need_image_dec, bool need_audio) const;
 
   GazeSet gaze(const h3_inputs& inputs, const Geometry& geometry, const CodecOpsdSettings& settings) const;
 

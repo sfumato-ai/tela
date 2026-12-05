@@ -183,14 +183,15 @@ __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(GemmArgs a) {
         }
       }
       __syncthreads();
+      const std::uint64_t st_pol = l2::policy<l2::Evict::first>();
 #pragma unroll
       for (int it = 0; it < 8; ++it) {
         const int idx = tid + it * kThreads, r = idx >> 5, c = (idx & 31) * 8;
         const int g_row = bm + half_m * 64 + r, g_col = bn + c;
         if (g_row >= a.M || g_col >= a.N) continue;
         if constexpr (Epilogue == EpilogueKind::Plain) {
-          *reinterpret_cast<uint4*>(a.y + std::size_t(g_row) * a.N + g_col) =
-              *reinterpret_cast<const uint4*>(sC + r * kLD + c);
+          l2::st16<l2::Evict::first>(a.y + std::size_t(g_row) * a.N + g_col,
+                                     *reinterpret_cast<const uint4*>(sC + r * kLD + c), st_pol);
         } else {
           const int h_row = a.gate.begin + g_row;
           const int mod = find_mod(a.gate.ranges, a.gate.count, h_row);

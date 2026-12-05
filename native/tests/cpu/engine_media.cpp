@@ -46,6 +46,16 @@ std::string probe_pix_fmt(const fs::path& mp4) {
   return text;
 }
 
+bool has_tool(const char* name) {
+  try {
+    os::Process proc({name, "-version"}, false, true);
+    (void)proc.read_all();
+    return proc.finish() == 0;
+  } catch (...) {
+    return false;
+  }
+}
+
 struct EnvGuard {
   const char* name;
   std::string prev;
@@ -101,6 +111,21 @@ int main() {
       h3_outputs sout{};
       sout.frames = synth.data(), sout.frame_count = sf, sout.width = sw, sout.height = sh;
 
+      check::require(check::error_of([&] { engine::write_clip(sout, dir / "bad1.mp4", {-1, "yuv420p"}); }).find("0..51") != std::string::npos,
+                     "crf=-1 must be rejected");
+      check::require(check::error_of([&] { engine::write_clip(sout, dir / "bad2.mp4", {52, "yuv420p"}); }).find("0..51") != std::string::npos,
+                     "crf=52 must be rejected");
+      for (const char* bad_fmt : {"rgb24", "yuv422p", "", "yuv420p;echo"}) {
+        const std::string err = check::error_of([&] { engine::write_clip(sout, dir / "bad3.mp4", {16, bad_fmt}); });
+        check::require(err.find("pix-fmt") != std::string::npos && err.find(std::string("'") + bad_fmt + "'") != std::string::npos,
+                       std::string("bad pix_fmt not rejected with value: ") + bad_fmt + " -> " + err);
+      }
+
+      if (!has_tool("ffmpeg") || !has_tool("ffprobe")) {
+        fs::remove_all(dir);
+        throw check::Skip{"ffmpeg/ffprobe not on PATH"};
+      }
+
       const fs::path def_mp4 = dir / "default-crf16.mp4";
       engine::write_clip(sout, def_mp4);
       const std::string def_fmt = probe_pix_fmt(def_mp4);
@@ -119,16 +144,6 @@ int main() {
       std::printf("synth encode: default=%s crf0/yuv444p PSNR=%.1f dB\n",
                   def_fmt.c_str(), loss_psnr);
       check::require(loss_back.count == sf && loss_psnr > 45.0, "crf=0 yuv444p PSNR too low");
-
-      check::require(check::error_of([&] { engine::write_clip(sout, dir / "bad1.mp4", {-1, "yuv420p"}); }).find("0..51") != std::string::npos,
-                     "crf=-1 must be rejected");
-      check::require(check::error_of([&] { engine::write_clip(sout, dir / "bad2.mp4", {52, "yuv420p"}); }).find("0..51") != std::string::npos,
-                     "crf=52 must be rejected");
-      for (const char* bad_fmt : {"rgb24", "yuv422p", "", "yuv420p;echo"}) {
-        const std::string err = check::error_of([&] { engine::write_clip(sout, dir / "bad3.mp4", {16, bad_fmt}); });
-        check::require(err.find("pix-fmt") != std::string::npos && err.find(std::string("'") + bad_fmt + "'") != std::string::npos,
-                       std::string("bad pix_fmt not rejected with value: ") + bad_fmt + " -> " + err);
-      }
     }
 
     // The crush clip: 93 frames at 30 fps become int(93 / 30 * 24) = 74 at 24 fps (the reference loader's count), 3.09 s of stereo sound at its own 48 kHz.

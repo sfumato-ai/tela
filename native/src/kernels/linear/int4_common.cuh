@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/attn/common/ptx.cuh"
+#include "kernels/common/l2.cuh"
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/linear.h"
 
@@ -67,7 +68,12 @@ __device__ __forceinline__ unsigned subgroup_mask() {
 }
 
 template <int GroupSize>
-__device__ __forceinline__ void walsh_hadamard(float (&v)[8], int lane_in_grp) {
+__device__ __forceinline__ constexpr float hadamard_norm() {
+  return (GroupSize == 256) ? 0.0625f : ((GroupSize == 128) ? 0.08838834764831845f : 0.125f);
+}
+
+template <int GroupSize>
+__device__ __forceinline__ void walsh_hadamard_unscaled(float (&v)[8], int lane_in_grp) {
   static_assert(GroupSize == 64 || GroupSize == 128 || GroupSize == 256);
 
   hadamard_local8(v);
@@ -82,7 +88,12 @@ __device__ __forceinline__ void walsh_hadamard(float (&v)[8], int lane_in_grp) {
       v[j] = neg ? (p - v[j]) : (v[j] + p);
     }
   }
-  constexpr float kNorm = (GroupSize == 256) ? 0.0625f : ((GroupSize == 128) ? 0.08838834764831845f : 0.125f);
+}
+
+template <int GroupSize>
+__device__ __forceinline__ void walsh_hadamard(float (&v)[8], int lane_in_grp) {
+  walsh_hadamard_unscaled<GroupSize>(v, lane_in_grp);
+  constexpr float kNorm = hadamard_norm<GroupSize>();
 #pragma unroll
   for (int j = 0; j < 8; ++j) v[j] *= kNorm;
 }
@@ -119,8 +130,19 @@ __device__ __forceinline__ std::uint32_t quantize_group_pack(const float (&v)[8]
   return packed;
 }
 
-template <int GroupSize>
+__device__ __forceinline__ std::uint32_t pack_s8x4_sat127(float a, float b, float c, float d) {
+  const std::uint32_t qa = static_cast<std::uint32_t>(__float2int_rn(fminf(fmaxf(a, -127.f), 127.f)));
+  const std::uint32_t qb = static_cast<std::uint32_t>(__float2int_rn(fminf(fmaxf(b, -127.f), 127.f)));
+  const std::uint32_t qc = static_cast<std::uint32_t>(__float2int_rn(fminf(fmaxf(c, -127.f), 127.f)));
+  const std::uint32_t qd = static_cast<std::uint32_t>(__float2int_rn(fminf(fmaxf(d, -127.f), 127.f)));
+  const std::uint32_t lo = __byte_perm(qa, qb, 0x0040);
+  const std::uint32_t hi = __byte_perm(qc, qd, 0x0040);
+  return __byte_perm(lo, hi, 0x5410);
+}
+
+template <int GroupSize, bool ApplyNorm = false>
 __device__ __forceinline__ uint2 quantize_group_s8_pack(const float (&v)[8], __half& scale_out) {
+  constexpr float kScale = ApplyNorm ? hadamard_norm<GroupSize>() : 1.f;
   float amax = 0.f;
 #pragma unroll
   for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(v[j]));
@@ -128,19 +150,11 @@ __device__ __forceinline__ uint2 quantize_group_s8_pack(const float (&v)[8], __h
   constexpr int kMaxMask = (GroupSize == 256) ? 16 : ((GroupSize == 128) ? 8 : 4);
 #pragma unroll
   for (int mask = 1; mask <= kMaxMask; mask <<= 1) amax = fmaxf(amax, __shfl_xor_sync(grp_mask, amax, mask));
-  const __half s_h = __float2half_rn(fminf(fmaxf(amax * (1.f / 127.f), 1e-7f), 65504.f));
+  const __half s_h = __float2half_rn(fminf(fmaxf(amax * (kScale / 127.f), 1e-7f), 65504.f));
   scale_out = s_h;
-  const float inv_s = 1.f / __half2float(s_h);
-
-  std::uint32_t lo = 0, hi = 0;
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    const float c0 = fminf(fmaxf(v[j] * inv_s, -127.f), 127.f);
-    const float c1 = fminf(fmaxf(v[j + 4] * inv_s, -127.f), 127.f);
-    lo |= (__float_as_uint(__fadd_rn(c0, 12582912.0f)) & 0xFFu) << (8 * j);
-    hi |= (__float_as_uint(__fadd_rn(c1, 12582912.0f)) & 0xFFu) << (8 * j);
-  }
-  return make_uint2(lo, hi);
+  const float inv_s = kScale * __frcp_rn(__half2float(s_h));
+  return make_uint2(pack_s8x4_sat127(v[0] * inv_s, v[1] * inv_s, v[2] * inv_s, v[3] * inv_s),
+                    pack_s8x4_sat127(v[4] * inv_s, v[5] * inv_s, v[6] * inv_s, v[7] * inv_s));
 }
 
 __device__ __forceinline__ __half2 i32x2_to_h2(std::int32_t a, std::int32_t b) {
@@ -166,9 +180,9 @@ __device__ __forceinline__ int find_mod(const norm::Range* ranges, int count, in
 __device__ __forceinline__ void load_inv_smooth(const __nv_bfloat16* __restrict__ smooth, int offset, float (&inv_sm)[8]) {
   if (smooth) {
     float sm[8];
-    unpack_bf16(*reinterpret_cast<const uint4*>(smooth + offset), sm);
+    unpack_bf16(l2::ld_cached<l2::Evict::last>(smooth + offset, l2::policy<l2::Evict::last>()), sm);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) inv_sm[j] = 1.f / sm[j];
+    for (int j = 0; j < 8; ++j) inv_sm[j] = __frcp_rn(sm[j]);
   } else {
 #pragma unroll
     for (int j = 0; j < 8; ++j) inv_sm[j] = 1.f;
@@ -341,14 +355,23 @@ __device__ __forceinline__ void epilogue_lora_down_r32(const __nv_bfloat16* sX0,
     }
   }
   float* part_base = fc2_lora_t_f32 + std::size_t(tg) * std::size_t(M) * kR32;
+  const std::uint64_t st_pol = l2::policy<l2::Evict::first>();
 #pragma unroll
   for (int mi = 0; mi < 2; ++mi) {
     const int r0 = bm + lwm * 32 + mi * 16 + gid, r1 = r0 + 8;
 #pragma unroll
     for (int ni = 0; ni < 2; ++ni) {
       const int c0 = lwn * 16 + ni * 8 + t4 * 2;
-      if (r0 < M) *reinterpret_cast<float2*>(part_base + std::size_t(r0) * kR32 + c0) = make_float2(lacc[mi][ni][0], lacc[mi][ni][1]);
-      if (r1 < M) *reinterpret_cast<float2*>(part_base + std::size_t(r1) * kR32 + c0) = make_float2(lacc[mi][ni][2], lacc[mi][ni][3]);
+      if (r0 < M) {
+        l2::st8<l2::Evict::first>(part_base + std::size_t(r0) * kR32 + c0,
+                                  make_uint2(__float_as_uint(lacc[mi][ni][0]), __float_as_uint(lacc[mi][ni][1])),
+                                  st_pol);
+      }
+      if (r1 < M) {
+        l2::st8<l2::Evict::first>(part_base + std::size_t(r1) * kR32 + c0,
+                                  make_uint2(__float_as_uint(lacc[mi][ni][2]), __float_as_uint(lacc[mi][ni][3])),
+                                  st_pol);
+      }
     }
   }
 }
@@ -398,7 +421,7 @@ __device__ __forceinline__ void unpack_store_16(std::uint32_t w0, std::uint32_t 
 }
 
 __device__ __forceinline__ void map_cta(int cta_tile_id, int m_tiles, int n_tiles, bool small_l2, int& tm, int& tn) {
-  const int grp_n = small_l2 ? 4 : 8;
+  const int grp_n = 8;
   const int group_ctas = grp_n * m_tiles;
   const int gid = cta_tile_id / group_ctas;
   const int first_n = gid * grp_n;
@@ -683,6 +706,65 @@ __device__ __forceinline__ void add_svd_r32(std::uint8_t* smem_raw, const __nv_b
     }
   }
   __syncthreads();
+}
+
+template <bool IsDualSwiGLU>
+__device__ __noinline__ void add_lowrank_bf16(std::uint8_t* smem_raw, const __nv_bfloat16* mid,
+                                              const __nv_bfloat16* up, int M, int N, int R, int bm, int bn,
+                                              float (&acc)[4][8][4]) {
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31;
+  const int wm = warp >> 2, wn = warp & 3;
+  const int n_half = N >> 1;
+  std::uint8_t* sT = smem_raw;
+  std::uint8_t* sL = smem_raw + 8192;
+
+#pragma unroll 1
+  for (int rk = 0; rk < R; rk += 32) {
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = tid + it * kThreads, row = idx >> 2, chunk = idx & 3;
+      const int g_row = bm + row, col = rk + chunk * 8;
+      const bool pred = (g_row < M) && (col < R);
+      cp_async_cg_16(sT + swizzle64_offset(row, chunk),
+                     mid + std::size_t(min(g_row, M - 1)) * R + (pred ? col : 0), pred);
+    }
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+      const int idx = tid + it * kThreads, row = idx >> 2, chunk = idx & 3;
+      const int g_row = map_n_row<IsDualSwiGLU>(bn, n_half, row);
+      const int col = rk + chunk * 8;
+      const bool pred = valid_n_row<IsDualSwiGLU>(bn, N, n_half, row) && (col < R);
+      cp_async_cg_16(sL + swizzle64_offset(row, chunk),
+                     up + std::size_t(min(g_row, N - 1)) * R + (pred ? col : 0), pred);
+    }
+    cp_async_commit();
+    cp_async_wait<0>();
+    __syncthreads();
+
+#pragma unroll 1
+    for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+      for (int ni2 = 0; ni2 < 4; ++ni2) {
+        const int b_base = warp_n_base<IsDualSwiGLU>(wn, ni2 * 2);
+        const int br = b_base + (lane & 7) + ((lane & 16) >> 1);
+        std::uint32_t lb00, lb10, lb01, lb11;
+        ldmatrix_x4(lb00, lb10, lb01, lb11, sL + swizzle64_offset(br, ks * 2 + ((lane >> 3) & 1)));
+        const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+          std::uint32_t a0, a1, a2, a3;
+          const int ra = wm * 64 + mi * 16 + (lane & 15);
+          ldmatrix_x4(a0, a1, a2, a3, sT + swizzle64_offset(ra, ks * 2 + (lane >> 4)));
+          mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3],
+                            a0, a1, a2, a3, lb00, lb10);
+          mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3],
+                            a0, a1, a2, a3, lb01, lb11);
+        }
+      }
+    }
+    __syncthreads();
+  }
 }
 
 }

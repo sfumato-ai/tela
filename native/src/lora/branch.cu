@@ -346,6 +346,40 @@ std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows, int
   return l.act_bytes + l.mid_bytes + detail::kBlasWsBytes;
 }
 
+std::size_t branch_down_scratch_bytes(std::span<const Factors> factors, int rows) {
+  if (factors.empty() || rows <= 0) return 0;
+  std::size_t mid_bytes = 0;
+  for (const Factors& f : factors) {
+    if (f.rank <= 0 || f.scale == 0.f) continue;
+    mid_bytes += round_up(std::size_t(rows) * std::size_t(f.rank) * sizeof(__nv_bfloat16), kAlign);
+  }
+  return mid_bytes > 0 ? (mid_bytes + detail::kBlasWsBytes) : 0;
+}
+
+int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
+                void* scratch, linear::SwiGLUBranch* out, int max_out, cudaStream_t stream) {
+  if (factors.empty() || rows <= 0) return 0;
+  std::size_t total_mid = 0;
+  for (const Factors& f : factors) {
+    if (f.rank <= 0 || f.scale == 0.f) continue;
+    total_mid += round_up(std::size_t(rows) * std::size_t(f.rank) * sizeof(__nv_bfloat16), kAlign);
+  }
+  if (total_mid == 0) return 0;
+  auto* base = static_cast<std::byte*>(scratch);
+  void* blas_ws = base + total_mid;
+  std::size_t off = 0;
+  int count = 0;
+  for (const Factors& f : factors) {
+    if (f.rank <= 0 || f.scale == 0.f) continue;
+    if (count >= max_out) throw std::runtime_error("lora branch_down: factor count exceeds limit");
+    auto* mid = reinterpret_cast<__nv_bfloat16*>(base + off);
+    off += round_up(std::size_t(rows) * std::size_t(f.rank) * sizeof(__nv_bfloat16), kAlign);
+    detail::bf16_gemm(x, f.a, mid, rows, f.rank, cols, cols, f.rank, f.scale, 0.f, blas_ws, detail::kBlasWsBytes, stream);
+    out[count++] = {.mid = mid, .up = f.b, .rank = f.rank};
+  }
+  return count;
+}
+
 void branch(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
             __nv_bfloat16* y, void* scratch, cudaStream_t stream) {
   run_branch(factors, input, x, rows, cols, y, nullptr, scratch, stream);

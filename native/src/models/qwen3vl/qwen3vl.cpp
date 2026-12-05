@@ -281,13 +281,16 @@ void forward_lm_layer_impl(nn::Ctx& c, int index, const LayerT& w, const Rows& r
     auto attn = c.alloc<__nv_bfloat16>(r.rows, q_heads * head_dim);
     {
       auto sc = c.scope();
-      nn::Linear qkv_proj{.w = materialize_weight(c, w.qkv), .format = linear::Format::int8, .chunk_rows = 0};
+      const linear::Weight iw = materialize_weight(c, w.qkv);
       for (int begin = 0; begin < r.rows; begin += a_step) {
         auto step = c.scope();
         const int n = std::min(a_step, r.rows - begin);
-        auto normed = c.alloc<__nv_bfloat16>(n, hidden);
-        if (!c.is_measuring()) rms_norm_bf16(h + std::size_t(begin) * hidden, w.ln1, n, eps, normed.data, c.stream);
-        qkv_proj.forward(c, normed, qkv.slice(begin, n));
+        auto coded_ws = c.alloc_ws(linear::int8::coded_bytes(linear::Input::plain, n, hidden));
+        if (!c.is_measuring()) {
+          const linear::Coded xq = rms_norm_quantize_int8(h + std::size_t(begin) * hidden, w.ln1, n, eps,
+                                                          coded_ws.data, c.stream);
+          linear::int8::multiply(xq, iw, qkv.slice(begin, n).data, c.stream);
+        }
       }
     }
     attend_lm(c, is_single_kv_slot ? 0 : index, index, w.q_norm, w.k_norm, r, qkv, attn, prefix_kv, capture);
@@ -308,14 +311,12 @@ void forward_lm_layer_impl(nn::Ctx& c, int index, const LayerT& w, const Rows& r
     auto act = c.alloc<__nv_bfloat16>(n, ffn);
     {
       auto gate_sc = c.scope();
-      auto normed = c.alloc<__nv_bfloat16>(n, hidden);
       const linear::Weight iw = materialize_weight(c, w.gate_up);
-      auto coded_ws = c.alloc_ws(linear::coded_bytes(linear::Format::int8, linear::Input::plain, n, hidden));
+      auto coded_ws = c.alloc_ws(linear::int8::coded_bytes(linear::Input::plain, n, hidden));
       if (!c.is_measuring()) {
-        rms_norm_bf16(h + std::size_t(begin) * hidden, w.ln2, n, eps, normed.data, c.stream);
-        const linear::Coded xq = linear::quantize(linear::Format::int8, linear::Path::base, linear::Input::plain,
-                                                  normed.data, n, iw.cols, coded_ws.data, c.stream);
-        linear::multiply_swiglu(linear::Format::int8, linear::Path::base, xq, iw, act.data, c.stream);
+        const linear::Coded xq = rms_norm_quantize_int8(h + std::size_t(begin) * hidden, w.ln2, n, eps,
+                                                        coded_ws.data, c.stream);
+        linear::int8::multiply_swiglu(xq, iw, act.data, c.stream);
       }
     }
     {

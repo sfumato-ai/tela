@@ -188,6 +188,8 @@ void scatter(Scatter op, float* h, const __nv_bfloat16* features, const std::int
              cudaStream_t stream);
 void rms_norm_bf16(const float* h, const __nv_bfloat16* weight, int rows, float eps, __nv_bfloat16* out,
                    cudaStream_t stream);
+linear::Coded rms_norm_quantize_int8(const float* h, const __nv_bfloat16* weight, int rows, float eps, void* memory,
+                                     cudaStream_t stream);
 void add_residual(float* h, const __nv_bfloat16* delta, std::size_t count, cudaStream_t stream);
 void to_bf16(const float* h, __nv_bfloat16* out, std::size_t count, cudaStream_t stream);
 void unpack_w4_to_i8(const std::uint8_t* codes, const std::uint16_t* params, int rows, int cols, std::int8_t* out,

@@ -97,6 +97,7 @@ struct PreparedInput {
 std::size_t coded_bytes_for(linear::Format format, linear::Path path, linear::Input input, int rows,
                             int cols, const linear::Weight& w);
 bool is_fused_int4_qnorm(linear::Format format, linear::Path path, const linear::Weight& w) noexcept;
+bool can_emit_qnorm(linear::Format format, linear::Path path, const linear::Weight& w) noexcept;
 bool needs_qnorm_tmp(linear::Format format, linear::Path path, const linear::Weight& w) noexcept;
 linear::Coded run_quantize_norm(linear::Format format, linear::Path path, const AdaNorm& norm,
                                 Tensor<__nv_bfloat16> h, int r0, int n, const linear::Weight& w,

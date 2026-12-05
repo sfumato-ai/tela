@@ -12,7 +12,7 @@ Zero-Python C++20/CUDA engine ([`sfumato-ai/tela`](https://github.com/sfumato-ai
 ### Readiness, Install & Weights
 
 ```bash
-tela --version       # sfumato tela 0.4.5 (abi v2)
+tela --version       # sfumato tela 0.4.9 (abi v2)
 tela doctor --json   # GPU, sm_arch, VRAM, 6-24 GB residency, models, cache, ffmpeg/ffprobe
 ```
 
@@ -24,10 +24,11 @@ Prebuilt releases (`https://github.com/sfumato-ai/tela/releases`, needs NVIDIA C
 export TELA_MODELS="${TELA_MODELS:-$HOME/.tela/models}"
 mkdir -p "$TELA_MODELS"/{diffusion_models,text_encoders,vae,loras}
 
-# Base stack (Qwen3-VL 32B + Video VAE FP16/INT8 + BigVGAN Audio VAE)
+# Base stack (Qwen3-VL 32B + Video VAE INT8 convrot + BigVGAN Audio VAE)
+# minimax_h3_video_vae_fp16.safetensors is optional (5.2 GB saved): int8_convrot includes full encoder weights
 huggingface-cli download Comfy-Org/MiniMax-H3 \
   text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors \
-  vae/minimax_h3_video_vae_fp16.safetensors vae/minimax_h3_video_vae_int8_convrot.safetensors \
+  vae/minimax_h3_video_vae_int8_convrot.safetensors \
   vae/minimax_h3_audio_vae_fp32.safetensors --local-dir "$TELA_MODELS"
 
 # Calibrated 11.8 GB Sfumato INT4/W4A8 DiT checkpoints (universal sm_86/sm_89/sm_120/sm_121, ~1.1 s load)
@@ -67,6 +68,35 @@ Put `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$TELA_MODELS/loras/` for 6-ste
 - **MP4 encoding & other defaults:** `.mp4` encodes with `libx264` at `--crf 16` (`$TELA_CRF`, `0..51`, `0` = lossless) and `--pix-fmt yuv420p` (`yuv420p|yuv444p`), settable on both `tela render` and `tela serve` (and per request via JSON `crf` / `pix_fmt`). `--step-cache off`, `--window-blend auto`, `--qkv-chunk auto`, `--vram-budget auto`, `--seed 0` (`-1` random). Image `--ref` maps to `<Picture 1..N>`, guide video `--ref` to `<Video 1>`.
 - **Agent hygiene:** Omit `-o` to auto-save in `$TELA_OUTPUT_DIR` (`~/tela-output/`) using `--name` / `TELA_OUTPUT_NAME` (default `%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%`, never overwrites unless `TELA_OVERWRITE=1`). Logs write to `stderr` (only `doctor`, `--version`, `--help` use `stdout`). `@/abs/file.txt` works on CLI only. Clean exit on `SIGINT` (130) / `SIGTERM` (143).
 
+### Prompting Rules (Read Official Guides First)
+
+Read the official MiniMax-H3 prompting guides before drafting prompts:
+- Ref2VA full-reference guide: `https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md`
+- Base T2VA / I2VA / FL2VA guide: `https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md`
+- Official prompt-writing skill: `https://github.com/MiniMax-AI/MiniMax-H3/blob/main/skills/h3-prompt-writing/SKILL.md`
+
+Never send a one-sentence prompt for `Ref2VA` swaps or multi-reference edits. At `cfg=1.0` with distilled LoRAs, short prompts often collapse into copying `<Video 1>` unchanged. Write the six-section structure to a file and pass `--prompt @/abs/prompt.txt`:
+
+```text
+subject_definitions:
+<Subject 1>: The young woman from <Picture 1>, keeping her exact face, eyes, eyebrows, nose, lips, skin tone, and dark brown hair.
+
+summary:
+[reference generation] Casual handheld vertical front-facing iPhone video of <Subject 1> lying on an unmade bed in a normal apartment bedroom, leaning close to the phone camera to whisper.
+
+retention_analysis:
+<Subject 1> (throughout [Shot 1]): face, identity, natural skin, and hair fully_preserved from <Picture 1>.
+
+detailed_description:
+[Shot 1] Live-action, casual unedited vertical front-facing iPhone selfie video. <Subject 1> (S1), wearing a plain dark grey cotton t-shirt, lies on her stomach propped on her elbows on an unmade white bed in a slightly cluttered ordinary bedroom lit by flat overcast daylight from a window off to the side. The front camera has deep focus so the plain wall, nightstand, and messy sheets remain clearly visible, with slight natural handheld shake and matte, low-contrast phone exposure. She looks straight into the lens with a relaxed, neutral expression, then shifts slightly forward on the bed so her face comes close to the phone. (S1), speaking in a quiet, natural, breathy whisper close to the phone mic says: <d>[English] You know... I do not exist.</d> She stays still for a brief moment looking calmly at the camera.
+
+overall_soundscape: Quiet apartment room tone, soft rustle of bedsheets, natural breath before speaking, close phone-mic voice proximity.
+
+non_diegetic_music: N/A
+```
+
+For multi-ref video swaps (`<Picture 1>` + `<Picture 2>` + `<Video 1>`), add explicit `retention_analysis` lines for every reference (`fully_preserved` for identity, `attribute_transfer` or `reference` for `<Video 1>` motion, `fully_copy` for `<Audio 1>`).
+
 ## Task 1: Ref2VA Character Swap (Video + Face Sheet)
 
 ```bash
@@ -80,6 +110,7 @@ tela render \
 
 - Separate audio: `--ref /abs/guide.wav`. Silent guide video: use `--audio generate` or `--audio none`.
 - Opt-in reference-token pruning: add `--ref-tokens codec` and `--lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref`.
+- Opt-in [DnA](https://arxiv.org/abs/2612.06310) source-KV caching ([project page](https://cornell-vailab.github.io/DnA/)): add `--ref-cache auto` (activates when reusable ref tokens are `>= 35%`, e.g. 1:1 `--ref guide.mp4:0.92mp`), `--ref-cache dna` (`{0}` for `<= 8` steps, `{0, steps/2}` for `> 8` steps), or `--ref-cache dna:0,3`. Stacks with `--spark on` (`1.17×` DiT on 21% ref Crush, `1.45×–1.47×` DiT on 45–46% full-res Ref2VA on RTX 3090).
 
 ## Task 2: Multi-Ref Compositional Video (`<Picture 1>`, `<Picture 2>`, ...)
 
@@ -274,7 +305,7 @@ curl -fsS -X POST http://127.0.0.1:8765/free   # reclaim VRAM without stopping (
 **HTTP contract:**
 - **Required:** `"prompt"` (literal text only; never `@file`) and `"out"`. Explicit `Content-Length` required (no chunked transfer).
 - **Types:** `"seed"` must be integer (`-1` for random). Image `"out"` extensions auto-set `frames=1` and `audio=none`. Put `.wav`/`.mp3`/`.flac` in `"refs"`; `"audio"` only accepts `"forced"`, `"generate"`, or `"none"`.
-- **Optional top-level JSON fields:** `refs`, `first_frame`, `last_frame`, `prompt_neg`, `cfg`, `sampler`, `steps`, `size`, `width`, `height`, `frames`, `seed`, `audio`, `crf`, `pix_fmt`, `vram_budget`, `image_vae`, `dwd_adapter`, `ref_mask`, `window_frames`, `window_overlap`, `window_rope`, `window_blend`, `options` (`checkpoint`, `quant`, `spark`, `lora`, `knots`, `shift`, `step_cache`, etc.; `reset` and `device` rejected).
+- **Optional top-level JSON fields:** `refs`, `first_frame`, `last_frame`, `prompt_neg`, `cfg`, `sampler`, `steps`, `size`, `width`, `height`, `frames`, `seed`, `audio`, `crf`, `pix_fmt`, `vram_budget`, `image_vae`, `dwd_adapter`, `ref_mask`, `ref_cache`, `window_frames`, `window_overlap`, `window_rope`, `window_blend`, `options` (`checkpoint`, `quant`, `spark`, `lora`, `knots`, `shift`, `step_cache`, etc.; `reset` and `device` rejected).
 - **Responses:** `200` returns `{"ok": true, "out", "wall_ms", "dit_ms", "encode_ms", "pack_ms", "restore_ms", "sample_ms", "decode_ms", "io_ms", "cache_hit", "frames", "width", "height", "audio_samples", "audio_rate"}`; errors (`400`/`404`/`500`/`503`) return `{"ok": false, "error": "..."}`.
 
 ## Task 9b: Blackwell Native `NVFP4` & `NVFP4A8` (`sm_120` / `sm_121`)
@@ -336,7 +367,7 @@ tela quantize --format nvfp4 \
 | `--seed <N>` | `0` | Deterministic RNG seed; `-1` (or CLI `random`) for random |
 | `--audio <mode\|path>` | `forced` (guide) / `generate` | `forced`, `generate`, `none`, or audio file (`none` on stills/H3-Image) |
 | `--sampler`, `--steps`, `--knots`, `--cfg`, `--shift` | `lcm`, schedule, Pika 6-step, `1.0`, `12/3` | Samplers: `lcm\|euler\|piflow` (`piflow` defaults to `pi-H3 1.5`; `--knots` overrides); `--shift V/A` (`6/3` FL2VA) |
-| `--quant <part>=<type>` | `dit=int8` (`w4a8` INT4 ckpt, `nvfp4` NVFP4 ckpt), `vae-video-dec=int8`, `vae-video-enc=int8`, `text=int8` | Repeatable: `dit=bf16\|int8\|w4a4\|w4a8\|nvfp4\|nvfp4a8`, `attn=fp8\|int8`, `attn-dense=f16\|fp8\|int8`, `attn-sparse=fp8\|int8`, `vae-video-enc=int8\|fp16`, `vae-video-dec=int8\|int4`, `text=int8\|int4` (`nvfp4`/`nvfp4a8` require `sm_120`/`sm_121`; `w4a4` and `vae-video-dec=int4` rejected on `sm_90+`) |
+| `--quant <part>=<type>` | `dit=int8` (`w4a8` INT4 ckpt, `nvfp4` NVFP4 ckpt), `vae-video-dec=int8`, `vae-video-enc=int8`, `text=int8` | Repeatable: `dit=bf16\|int8\|w4a4\|w4a8\|nvfp4\|nvfp4a8`, `attn=fp8\|int8`, `attn-dense=f16\|fp8\|int8`, `attn-sparse=fp8\|int8`, `vae-video-enc=int8\|fp16`, `vae-video-dec=int8\|int4\|int8:tile\|int4:tile`, `text=int8\|int4` (`nvfp4`/`nvfp4a8` require `sm_120`/`sm_121`; `w4a4` and `vae-video-dec=int4` rejected on `sm_90+`) |
 | `--act-scales <path>` | bundled `h3-act-scales.safetensors` | Per-channel activation RMS scales for `tela quantize` (INT4/NVFP4) and auto-calibration |
 | `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; auto-folds `pi-H3` DiT overrides in Video VAE mode; `--lora none` clears preset |
 | `--dwd-adapter <path\|off>` | off | LakonLab [`pi-H3 1.5`](https://huggingface.co/Lakonik/pi-H3) 544-tensor adapter (bypasses Video VAE Decoder) |
@@ -344,6 +375,7 @@ tela quantize --format nvfp4 \
 | `--spark <on\|off>` | `on` (default preset), `off` (explicit ckpt) | Tuning: `--spark-topk` (`0.2`), `--spark-warmup` (`0.2`), `--spark-min-rows` (`12288`), `--spark-tau` (`1.0`) |
 | `--step-cache <mode>` | `off` | `off\|reuse\|tea\|taylor\|reuse+tea\|reuse+taylor`; `--step-cache-thresh` (`0.22`), `--step-cache-alpha` (`-0.15`); `--reuse`, `--reuse-blocks`, `--reuse-anchor`, `--reuse-schedule <adaptive\|flat>` |
 | `--ref-tokens <spec>`, `--ref-mask <path\|off>`, `--ref-vlm-drop <on\|off>` | `full`, off, `on` | `full`, `codec[:drop\|threshold]`, `pcrg[:drop[:sigma]]`; optional keep-mask and VLM drop toggle |
+| `--ref-cache <mode>` | `off` | [DnA](https://arxiv.org/abs/2612.06310) source-KV cache: `off\|auto\|dna\|dna:<steps>` (`auto` activates at `>= 35%` ref tokens; `dna` refreshes `{0}` for `<= 8` steps, `{0, steps/2}` for `> 8` steps) |
 | `--vram-budget <tier>`, `--qkv-chunk <mode>` | `auto`, `auto` | Budget: `auto\|6gb\|8gb\|12gb\|16gb\|24gb\|<N>mb\|<N>gb`; QKV: `auto\|off\|<mult-of-64>` |
 | `--window-frames`, `--window-overlap`, `--window-blend`, `--window-rope` | `0`, `0`, `auto`, `local` | Blend: `auto\|pin\|average`; RoPE: `local\|global` |
 | `--encode-cache`, `--preload-codecs`, `--preview`, `--device` | `on`, `off` (`on` serve), `auto`, `0` | `--preview auto\|on\|off`; `--device` CUDA GPU index |

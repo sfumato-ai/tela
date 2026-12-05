@@ -280,6 +280,7 @@ WindowContext prepare_window_tables(Model& model, const Request& base, std::span
   ctx.win_attn = attention;
   ctx.win_attn.reuse_blocks = 0;
   ctx.win_attn.reuse_adaptive = false;
+  ctx.win_attn.ref_cache = plan::RefCache::off;
   if (ctx.win_attn.step_cache == plan::StepCache::reuse) ctx.win_attn.step_cache = plan::StepCache::off;
 
   ctx.win_reqs.reserve(windows.size());

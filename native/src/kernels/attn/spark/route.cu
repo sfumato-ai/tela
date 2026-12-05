@@ -1,5 +1,6 @@
 #include "kernels/attn/spark/buffers.h"
 #include "kernels/attn/spark/layout.cuh"
+#include "kernels/common/l2.cuh"
 
 #include "core/check.h"
 #include "core/math.h"
@@ -55,18 +56,49 @@ __global__ void __launch_bounds__(score_threads)
 
     std::int32_t s_acc[score_tiles][4];
     tile_qk(pooled, qa, g, qd, s_acc);
+    __syncthreads();
+    auto* s_out = reinterpret_cast<__half*>(pooled);
 #pragma unroll
     for (int nt = 0; nt < score_tiles; ++nt) {
       const int c0 = nt * 8 + qd * 2;
-      const float ks0 = pool_scale[std::size_t(h) * padded + gs + c0];
-      const float ks1 = pool_scale[std::size_t(h) * padded + gs + c0 + 1];
+      const float2 ks = *reinterpret_cast<const float2*>(pool_scale + std::size_t(h) * padded + gs + c0);
 #pragma unroll
       for (int rr = 0; rr < 2; ++rr) {
-        if (!is_live[rr]) continue;
-        __half* row = reinterpret_cast<__half*>(keys + (std::size_t(h) * tiles + qr[rr]) * tiles);
-        const int b0 = gs + c0;
-        if (b0 < tiles) row[b0] = __float2half_rn(static_cast<float>(s_acc[nt][rr * 2]) * qsc[rr] * ks0);
-        if (b0 + 1 < tiles) row[b0 + 1] = __float2half_rn(static_cast<float>(s_acc[nt][rr * 2 + 1]) * qsc[rr] * ks1);
+        const __half2 h2 = __floats2half2_rn(static_cast<float>(s_acc[nt][rr * 2]) * qsc[rr] * ks.x,
+                                             static_cast<float>(s_acc[nt][rr * 2 + 1]) * qsc[rr] * ks.y);
+        *reinterpret_cast<__half2*>(s_out + (warp * 16 + g + rr * 8) * tile + c0) = h2;
+      }
+    }
+    __syncthreads();
+    const int q_base = blockIdx.x * tile;
+    const bool vec16 = (gs + tile <= tiles) && ((tiles & 7) == 0) &&
+                       ((reinterpret_cast<std::uintptr_t>(keys) & 15u) == 0);
+    if (vec16) {
+      const std::uint64_t pol = l2::policy<l2::Evict::first>();
+#pragma unroll
+      for (int it = 0; it < 4; ++it) {
+        const int idx = tid + it * score_threads;
+        const int lr = idx >> 3, lc = (idx & 7) << 3;
+        const int gr = q_base + lr;
+        if (gr < tiles) {
+          l2::st16<l2::Evict::first>(keys + (std::size_t(h) * tiles + gr) * tiles + gs + lc,
+                                     *reinterpret_cast<const uint4*>(s_out + lr * tile + lc), pol);
+        }
+      }
+    } else {
+      const int rem = min(tile, tiles - gs);
+      for (int lr = warp; lr < tile; lr += 4) {
+        const int gr = q_base + lr;
+        if (gr >= tiles) continue;
+        __half* dst = reinterpret_cast<__half*>(keys + (std::size_t(h) * tiles + gr) * tiles + gs);
+        const __half* src = s_out + lr * tile;
+        const bool aligned4 = (reinterpret_cast<std::uintptr_t>(dst) & 3u) == 0;
+        if (aligned4 && (rem & 1) == 0) {
+          if (lane * 2 < rem) reinterpret_cast<__half2*>(dst)[lane] = reinterpret_cast<const __half2*>(src)[lane];
+        } else {
+          if (lane < rem) dst[lane] = src[lane];
+          if (lane + 32 < rem) dst[lane + 32] = src[lane + 32];
+        }
       }
     }
   }

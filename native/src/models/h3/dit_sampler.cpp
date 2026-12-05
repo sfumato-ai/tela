@@ -90,6 +90,7 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
   CUDA_CHECK(cudaMemsetAsync(b.zeros, 0, hidden * sizeof(float), stream));
   upload(b.ones, std::vector<float>(hidden, 1.f), stream);
   plan::begin(attention, layout, heads, model.plan, b.plan_state, stream);
+  plan::record_ref_cache_perf(attention, layout, steps, model.plan);
 }
 
 }

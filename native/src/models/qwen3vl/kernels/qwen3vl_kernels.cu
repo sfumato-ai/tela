@@ -2,6 +2,8 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/common/l2.cuh"
+#include "kernels/linear/convrot.cuh"
 #include "models/qwen3vl/qwen3vl.h"
 
 namespace h3::text_encoder {
@@ -73,6 +75,79 @@ rms_norm_kernel(const float* x, const __nv_bfloat16* weight, float eps, __nv_bfl
     op[1] = __floats2bfloat162_rn(vals[i].z * inv * w1.x, vals[i].w * inv * w1.y);
     row_out[idx] = packed;
   }
+}
+
+// 10 warps = 20 half-warps = hidden/256; single pass over FP32 h, 21.8 KB SMEM, 0 spills.
+__global__ void __launch_bounds__(320, 4)
+rms_norm_quantize_int8_kernel(const float* __restrict__ x, const __nv_bfloat16* __restrict__ weight, float eps,
+                              std::int8_t* __restrict__ codes, float* __restrict__ scale) {
+  static_assert(hidden == 20 * 256);
+  constexpr int k_warps = 10, k_hw = k_warps * 2;
+  __shared__ float warp_red[k_warps];
+  __shared__ float scratch[k_hw * linear::k_convrot_group16_smem_stride];
+
+  const int row = int(blockIdx.x);
+  const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+  const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub;
+  const unsigned half_mask = (sub == 0) ? 0x0000ffffu : 0xffff0000u;
+  const int col = hw * 256 + 16 * t;
+  const std::uint64_t pf = l2::policy<l2::Evict::first>();
+  const std::uint64_t pl = l2::policy<l2::Evict::last>();
+
+  const float* row_in = x + std::size_t(row) * hidden + col;
+  float v[16];
+  float ss = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint4 raw = l2::ld_stream<l2::Evict::first>(row_in + i * 4, pf);
+    const float4 f = *reinterpret_cast<const float4*>(&raw);
+    v[4 * i + 0] = f.x; v[4 * i + 1] = f.y; v[4 * i + 2] = f.z; v[4 * i + 3] = f.w;
+    ss = fmaf(f.x, f.x, ss);
+    ss = fmaf(f.y, f.y, ss);
+    ss = fmaf(f.z, f.z, ss);
+    ss = fmaf(f.w, f.w, ss);
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+  if (lane == 0) warp_red[warp] = ss;
+  __syncthreads();
+  float tot = 0.0f;
+#pragma unroll
+  for (int w = 0; w < k_warps; ++w) tot += warp_red[w];
+  const float inv = rsqrtf(tot * (1.0f / float(hidden)) + eps);
+
+  const uint4 w0 = l2::ld_cached<l2::Evict::last>(weight + col, pl);
+  const uint4 w1 = l2::ld_cached<l2::Evict::last>(weight + col + 8, pl);
+  const auto* wp0 = reinterpret_cast<const __nv_bfloat162*>(&w0);
+  const auto* wp1 = reinterpret_cast<const __nv_bfloat162*>(&w1);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 f0 = __bfloat1622float2(wp0[i]);
+    const float2 f1 = __bfloat1622float2(wp1[i]);
+    const float2 n0 = __bfloat1622float2(__floats2bfloat162_rn(v[2 * i] * inv * f0.x, v[2 * i + 1] * inv * f0.y));
+    const float2 n1 = __bfloat1622float2(__floats2bfloat162_rn(v[8 + 2 * i] * inv * f1.x, v[8 + 2 * i + 1] * inv * f1.y));
+    v[2 * i] = n0.x; v[2 * i + 1] = n0.y;
+    v[8 + 2 * i] = n1.x; v[8 + 2 * i + 1] = n1.y;
+  }
+
+  linear::rotate_group16(v, scratch + hw * linear::k_convrot_group16_smem_stride, t, half_mask);
+
+  float peak = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) peak = fmaxf(peak, fabsf(v[j]));
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, off));
+  if (lane == 0) warp_red[warp] = peak;
+  __syncthreads();
+#pragma unroll
+  for (int w = 0; w < k_warps; ++w) peak = fmaxf(peak, warp_red[w]);
+  const float top = fmaxf(peak, 1e-30f), inv_s = 127.0f / top;
+  if (tid == 0) scale[row] = top / 127.0f;
+
+  std::int8_t out[16];
+#pragma unroll
+  for (int j = 0; j < 16; ++j) out[j] = static_cast<std::int8_t>(fminf(127.0f, fmaxf(-127.0f, rintf(v[j] * inv_s))));
+  l2::st16<l2::Evict::first>(codes + std::size_t(row) * hidden + col, *reinterpret_cast<const uint4*>(out), pf);
 }
 
 __global__ void add_residual_bf16_kernel(float* h, const __nv_bfloat16* delta, std::size_t vecs) {
@@ -315,6 +390,16 @@ void rms_norm_bf16(const float* h, const __nv_bfloat16* weight, int rows, float 
   if (rows == 0) return;
   rms_norm_kernel<<<rows, k_block_threads, 0, stream>>>(h, weight, eps, out);
   CUDA_CHECK(cudaGetLastError());
+}
+
+linear::Coded rms_norm_quantize_int8(const float* h, const __nv_bfloat16* weight, int rows, float eps, void* memory,
+                                     cudaStream_t stream) {
+  const linear::int8::CodedBuf out = linear::int8::coded_at(memory, rows, hidden);
+  if (rows > 0) {
+    rms_norm_quantize_int8_kernel<<<rows, 320, 0, stream>>>(h, weight, eps, out.codes, out.scale);
+    CUDA_CHECK(cudaGetLastError());
+  }
+  return out.view();
 }
 
 void add_residual(float* h, const __nv_bfloat16* delta, std::size_t count, cudaStream_t stream) {

@@ -185,6 +185,23 @@ Anchor PSNR and SSIM below measure how closely the rendered start or end frame m
 |:---:|:---:|:---:|:---:|
 | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/fl2va_first_last_ugc.gif" width="180" alt="FL2VA First + Last">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/fl2va_first_last_ugc.mp4)<br>f0 **32.63 dB** (`0.916`) · f123 **37.02 dB** (`0.956`)<br>DiT `49.7 s` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/fl2va_idle_loop.gif" width="180" alt="FL2VA Seamless Loop">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/fl2va_idle_loop.mp4)<br>f0 **32.47 dB** (`0.914`) · f72 **32.54 dB** (`0.915`)<br>DiT `24.9 s` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/fl2va_first_only.gif" width="180" alt="FL2VA First-Only">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/fl2va_first_only.mp4)<br>f0 **32.61 dB** (`0.916`)<br>DiT `22.6 s` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/fl2va_last_only.gif" width="180" alt="FL2VA Last-Only">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/fl2va_last_only.mp4)<br>f72 **37.09 dB** (`0.956`)<br>DiT `21.9 s` |
 
+### 6 · Reference Cache (`--ref-cache`)
+
+Implements [Divide and Accelerate (DnA)](https://arxiv.org/abs/2612.06310) ([project page](https://cornell-vailab.github.io/DnA/)): caches reference-token KV across denoising steps and stacks directly on top of Spark-H3. Pass `--ref-cache dna` (or `--ref-cache dna:0,3` for custom refresh steps), or `--ref-cache auto` to trigger automatically when reference tokens are `>= 35%` of the sequence.
+
+| Default (`--spark on`) | `--ref-cache dna` |
+|:---:|:---:|
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dna_crush_fullref_spark.gif" width="260" alt="Crush 1:1 default">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dna_crush_fullref_spark.mp4)<br>**Crush 1:1** · DiT `151.9 s` · Wall `195.7 s` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dna_crush_fullref_refcache.gif" width="260" alt="Crush 1:1 DnA">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dna_crush_fullref_refcache.mp4)<br>**Crush 1:1** · DiT **`104.4 s`** (`1.45×`) · Wall **`154.8 s`** |
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dna_bridge_fullref_spark.gif" width="260" alt="Bridge 1:1 default">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dna_bridge_fullref_spark.mp4)<br>**Bridge 1:1** · DiT `147.1 s` · Wall `190.9 s` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dna_bridge_fullref_refcache.gif" width="260" alt="Bridge 1:1 DnA">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dna_bridge_fullref_refcache.mp4)<br>**Bridge 1:1** · DiT **`100.1 s`** (`1.47×`) · Wall **`150.0 s`** |
+
+Measured sequentially on RTX 3090 (`Ref2VA` INT8, 6-step Pika LoRA, `--spark on`, `736×1312`, 73 frames, 50/50 resident):
+
+| Scene | Ref Share | Default DiT | `--ref-cache dna` DiT | DiT Speedup | Default Wall | `--ref-cache dna` Wall | PSNR ↑ | SSIM ↑ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Crush** (`0.23mp` guide) | `21%` | `74.34 s` | **`63.72 s`** | **`1.17×`** | `110.7 s` | **`100.1 s`** | `21.14 dB` | `0.847` |
+| **Crush 1:1** (`0.92mp` guide) | `45%` | `151.90 s` | **`104.41 s`** | **`1.45×`** | `195.7 s` | **`154.8 s`** | `20.35 dB` | `0.838` |
+| **Bridge 1:1** (`0.92mp` guide) | `46%` | `147.12 s` | **`100.06 s`** | **`1.47×`** | `190.9 s` | **`150.0 s`** | **`22.11 dB`** | **`0.865`** |
+
 ---
 
 ## Getting Started
@@ -228,10 +245,9 @@ For portable release fatbins, replace `-DCMAKE_CUDA_ARCHITECTURES=native` with `
 export TELA_MODELS="${TELA_MODELS:-$HOME/.tela/models}"
 mkdir -p "$TELA_MODELS"/{diffusion_models,text_encoders,vae,loras}
 
-# Base stack: Qwen3-VL 32B + Video VAE + BigVGAN Audio VAE
+# Base stack: Qwen3-VL 32B + Video VAE (INT8 convrot includes full encoder) + BigVGAN Audio VAE
 huggingface-cli download Comfy-Org/MiniMax-H3 \
   text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors \
-  vae/minimax_h3_video_vae_fp16.safetensors \
   vae/minimax_h3_video_vae_int8_convrot.safetensors \
   vae/minimax_h3_audio_vae_fp32.safetensors \
   --local-dir "$TELA_MODELS"
@@ -259,6 +275,8 @@ huggingface-cli download ostris/ostris_h3_image_vae \
 ```
 
 ### 3. Run via CLI or HTTP Server
+
+> **Prompting tip:** For production `Ref2VA` swaps and multi-reference videos, read the official MiniMax-H3 [Ref2VA prompting guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md) and [Base video prompting guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md), and pass full six-section prompts via `--prompt @prompt.txt`. Complete templates are in [`docs/cli.md#prompting-minimax-h3`](docs/cli.md#prompting-minimax-h3).
 
 ```bash
 # Native 16.82 MP still with zero-shot face reference

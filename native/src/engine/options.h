@@ -39,6 +39,7 @@ struct Options {
   bool is_cache = true;
   bool is_vae_encode_int8 = true;
   bool is_vae_decode_int4 = false;
+  bool is_vae_decode_tileshare = false;
   bool is_text_int4 = false;
   bool is_preload_codecs = false;
   std::size_t vram_budget = 0;
@@ -60,6 +61,7 @@ struct Options {
   bool has_explicit_knots = false;
   bool has_explicit_sampler = false;
   bool has_explicit_cfg = false;
+  bool has_explicit_video_vae = false;
   bool has_explicit_image_vae = false;
   bool has_explicit_megapixels = false;
   bool has_explicit_vram_budget = false;

@@ -19,6 +19,11 @@ enum class Norm : std::uint8_t {
   rms_weight,
 };
 
+enum class Dtype : std::uint8_t {
+  bf16,
+  fp16,
+};
+
 struct Args {
   __nv_bfloat16* q = nullptr;
   __nv_bfloat16* k = nullptr;
@@ -32,6 +37,7 @@ struct Args {
   const float2* rope = nullptr;
   int rope_pairs = 0;
   Mask mask = Mask::causal;
+  Dtype dtype = Dtype::bf16;
 
   const std::int32_t* segments = nullptr;
   int segment_count = 1;
@@ -47,6 +53,10 @@ struct Args {
   }
   Args& full() noexcept {
     mask = Mask::full;
+    return *this;
+  }
+  Args& as_fp16() noexcept {
+    dtype = Dtype::fp16;
     return *this;
   }
   Args& qk_norm(const __nv_bfloat16* qw, const __nv_bfloat16* kw, float e) noexcept {
