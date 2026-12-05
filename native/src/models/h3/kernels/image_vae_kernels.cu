@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/common/l2.cuh"
 #include "models/h3/video_vae_config.h"
 
 #include <cuda_bf16.h>
@@ -13,6 +14,10 @@ namespace h3::vae {
 namespace {
 
 constexpr int k_img_block = 256;
+constexpr int k_f16_vec = 8;
+
+static_assert(k_img_dim == 1024 && k_img_ff_dim == 4096 && k_img_ff_w1_dim == 8192);
+static_assert(k_vae_ratio == 16 && k_img_proj_dim % k_f16_vec == 0);
 
 __global__ void __launch_bounds__(k_img_block)
 build_rope_2d_kernel(int batch_tiles, int h_lat, int w_lat, float2* __restrict__ rope,
@@ -99,21 +104,92 @@ __global__ void __launch_bounds__(k_img_block) cast_fp16_bf16_inplace_kernel(voi
 }
 
 __global__ void __launch_bounds__(k_img_block)
+add_scaled_f16_vec8_kernel(uint4* __restrict__ x, const uint4* __restrict__ y, const float4* __restrict__ scale,
+                           std::size_t n_vecs) {
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n_vecs) return;
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  const int vc = int(idx & 127u);
+  const uint4 x_raw = l2::ld_rw<l2::Evict::first>(x + idx, pol);
+  const uint4 y_raw = l2::ld_stream<l2::Evict::first>(y + idx, pol);
+  const float4 s0 = scale[vc * 2];
+  const float4 s1 = scale[vc * 2 + 1];
+  const float sv[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+  const auto* xp = reinterpret_cast<const __half2*>(&x_raw);
+  const auto* yp = reinterpret_cast<const __half2*>(&y_raw);
+  uint4 dst;
+  auto* op = reinterpret_cast<__half2*>(&dst);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float2 xv = __half22float2(xp[k]);
+    const float2 yv = __half22float2(yp[k]);
+    op[k] = __float22half2_rn(make_float2(fmaf(yv.x, sv[2 * k], xv.x), fmaf(yv.y, sv[2 * k + 1], xv.y)));
+  }
+  l2::st16<l2::Evict::first>(x + idx, dst, pol);
+}
+
+__global__ void __launch_bounds__(k_img_block)
 add_scaled_f16_kernel(__half* __restrict__ x, const __half* __restrict__ y, const float* __restrict__ scale,
                       int rows) {
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= std::size_t(rows) * k_img_dim) return;
-  x[idx] = __float2half_rn(fmaf(__half2float(y[idx]), scale[idx % k_img_dim], __half2float(x[idx])));
+  x[idx] = __float2half_rn(fmaf(__half2float(y[idx]), scale[idx & (k_img_dim - 1)], __half2float(x[idx])));
+}
+
+__global__ void __launch_bounds__(k_img_block)
+swiglu_f16_vec8_kernel(const uint4* __restrict__ in, std::size_t n_vecs, uint4* __restrict__ out) {
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n_vecs) return;
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  const std::size_t row = idx >> 9;
+  const std::size_t vc = idx & 511u;
+  const uint4* r = in + (row << 10);
+  const uint4 g_raw = l2::ld_stream<l2::Evict::first>(r + vc, pol);
+  const uint4 u_raw = l2::ld_stream<l2::Evict::first>(r + 512u + vc, pol);
+  const auto* gp = reinterpret_cast<const __half2*>(&g_raw);
+  const auto* up = reinterpret_cast<const __half2*>(&u_raw);
+  uint4 dst;
+  auto* op = reinterpret_cast<__half2*>(&dst);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float2 g = __half22float2(gp[k]);
+    const float2 u = __half22float2(up[k]);
+    const float r0 = (g.x / (1.f + __expf(-g.x))) * u.x;
+    const float r1 = (g.y / (1.f + __expf(-g.y))) * u.y;
+    op[k] = __float22half2_rn(make_float2(r0, r1));
+  }
+  l2::st16<l2::Evict::first>(out + idx, dst, pol);
 }
 
 __global__ void __launch_bounds__(k_img_block)
 swiglu_f16_kernel(const __half* __restrict__ in, int rows, __half* __restrict__ out) {
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= std::size_t(rows) * k_img_ff_dim) return;
-  const __half* r = in + (idx / k_img_ff_dim) * k_img_ff_w1_dim;
-  const int c = int(idx % k_img_ff_dim);
+  const __half* r = in + (idx >> 12) * k_img_ff_w1_dim;
+  const int c = int(idx & (k_img_ff_dim - 1));
   const float gate = __half2float(r[c]);
-  out[idx] = __float2half_rn((gate / (1.f + expf(-gate))) * __half2float(r[k_img_ff_dim + c]));
+  out[idx] = __float2half_rn((gate / (1.f + __expf(-gate))) * __half2float(r[k_img_ff_dim + c]));
+}
+
+__global__ void __launch_bounds__(k_img_block)
+unpatchify_image_tiles_vec8_kernel(const uint4* __restrict__ proj, int batch_tiles, int th_lat, int tw_lat,
+                                   uint4* __restrict__ tiles_px) {
+  constexpr int k_proj_vecs = k_img_proj_dim / k_f16_vec;
+  const int th = th_lat * k_vae_ratio, tw_vecs = tw_lat * 2;
+  const std::size_t hw_vecs = std::size_t(th) * tw_vecs;
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= std::size_t(batch_tiles) * k_rgb_channels * hw_vecs) return;
+
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  const int b = int(idx / (k_rgb_channels * hw_vecs));
+  const std::size_t rem = idx % (k_rgb_channels * hw_vecs);
+  const int c = int(rem / hw_vecs);
+  const std::size_t px_idx = rem % hw_vecs;
+  const int px_h = int(px_idx / tw_vecs), px_wv = int(px_idx % tw_vecs);
+  const std::size_t patch_row = (std::size_t(b) * th_lat + (px_h >> 4)) * tw_lat + (px_wv >> 1);
+  const int src_vec = (c * k_vae_ratio + (px_h & 15)) * 2 + (px_wv & 1);
+  l2::st16<l2::Evict::first>(tiles_px + idx,
+                             l2::ld_stream<l2::Evict::first>(proj + patch_row * k_proj_vecs + src_vec, pol), pol);
 }
 
 __global__ void __launch_bounds__(k_img_block)
@@ -160,23 +236,51 @@ void launch_cast_fp16_bf16_inplace(void* buf, std::size_t pairs, bool f16_to_bf1
 }
 
 void launch_add_scaled_f16(__half* x, const __half* y, const float* scale, int rows, cudaStream_t stream) {
-  add_scaled_f16_kernel<<<blocks_for(std::size_t(rows) * k_img_dim, k_img_block), k_img_block, 0, stream>>>(
-      x, y, scale, rows);
+  if (rows <= 0) return;
+  const bool aligned16 = (reinterpret_cast<std::uintptr_t>(x) % 16 == 0) &&
+                         (reinterpret_cast<std::uintptr_t>(y) % 16 == 0) &&
+                         (reinterpret_cast<std::uintptr_t>(scale) % 16 == 0);
+  if (aligned16) {
+    const std::size_t n_vecs = std::size_t(rows) * (k_img_dim / k_f16_vec);
+    add_scaled_f16_vec8_kernel<<<blocks_for(n_vecs, k_img_block), k_img_block, 0, stream>>>(
+        reinterpret_cast<uint4*>(x), reinterpret_cast<const uint4*>(y), reinterpret_cast<const float4*>(scale), n_vecs);
+  } else {
+    add_scaled_f16_kernel<<<blocks_for(std::size_t(rows) * k_img_dim, k_img_block), k_img_block, 0, stream>>>(
+        x, y, scale, rows);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_swiglu_f16(const __half* in, int rows, __half* out, cudaStream_t stream) {
-  swiglu_f16_kernel<<<blocks_for(std::size_t(rows) * k_img_ff_dim, k_img_block), k_img_block, 0, stream>>>(
-      in, rows, out);
+  if (rows <= 0) return;
+  const bool aligned16 = (reinterpret_cast<std::uintptr_t>(in) % 16 == 0) &&
+                         (reinterpret_cast<std::uintptr_t>(out) % 16 == 0);
+  if (aligned16) {
+    const std::size_t n_vecs = std::size_t(rows) * (k_img_ff_dim / k_f16_vec);
+    swiglu_f16_vec8_kernel<<<blocks_for(n_vecs, k_img_block), k_img_block, 0, stream>>>(
+        reinterpret_cast<const uint4*>(in), n_vecs, reinterpret_cast<uint4*>(out));
+  } else {
+    swiglu_f16_kernel<<<blocks_for(std::size_t(rows) * k_img_ff_dim, k_img_block), k_img_block, 0, stream>>>(
+        in, rows, out);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_unpatchify_image_tiles(const __half* proj, int batch_tiles, int th_lat, int tw_lat, __half* tiles_px,
                                    cudaStream_t stream) {
-  const std::size_t elems =
-      std::size_t(batch_tiles) * k_rgb_channels * (th_lat * k_vae_ratio) * (tw_lat * k_vae_ratio);
-  unpatchify_image_tiles_kernel<<<blocks_for(elems, k_img_block), k_img_block, 0, stream>>>(proj, batch_tiles, th_lat,
-                                                                                            tw_lat, tiles_px);
+  const bool aligned16 = (reinterpret_cast<std::uintptr_t>(proj) % 16 == 0) &&
+                         (reinterpret_cast<std::uintptr_t>(tiles_px) % 16 == 0);
+  if (aligned16) {
+    const std::size_t n_vecs =
+        std::size_t(batch_tiles) * k_rgb_channels * (th_lat * k_vae_ratio) * (tw_lat * 2);
+    unpatchify_image_tiles_vec8_kernel<<<blocks_for(n_vecs, k_img_block), k_img_block, 0, stream>>>(
+        reinterpret_cast<const uint4*>(proj), batch_tiles, th_lat, tw_lat, reinterpret_cast<uint4*>(tiles_px));
+  } else {
+    const std::size_t elems =
+        std::size_t(batch_tiles) * k_rgb_channels * (th_lat * k_vae_ratio) * (tw_lat * k_vae_ratio);
+    unpatchify_image_tiles_kernel<<<blocks_for(elems, k_img_block), k_img_block, 0, stream>>>(
+        proj, batch_tiles, th_lat, tw_lat, tiles_px);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 

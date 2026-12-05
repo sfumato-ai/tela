@@ -2,7 +2,9 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/common/l2.cuh"
 
+#include <algorithm>
 #include <atomic>
 #include <stdexcept>
 #include <string>
@@ -14,7 +16,6 @@ namespace {
 constexpr int warp_size = 32;
 constexpr int block_threads = 256;
 constexpr int vector_width = 8;
-constexpr int max_vectors = 24;
 
 struct Floats8 {
   float v[vector_width];
@@ -31,7 +32,9 @@ __device__ __forceinline__ T from_f32(float v) {
   else return __float2half_rn(v);
 }
 
-__device__ __forceinline__ float block_reduce_sum(float val, float* shared) {
+template <int Threads>
+__device__ __forceinline__ float block_reduce_sum_n(float val, float* shared) {
+  constexpr int n_warps = Threads / warp_size;
   const int lane = threadIdx.x & 31;
   const int wid = threadIdx.x >> 5;
 #pragma unroll
@@ -39,13 +42,17 @@ __device__ __forceinline__ float block_reduce_sum(float val, float* shared) {
   if (lane == 0) shared[wid] = val;
   __syncthreads();
   if (wid == 0) {
-    float total = (lane < (block_threads / warp_size)) ? shared[lane] : 0.f;
+    float total = (lane < n_warps) ? shared[lane] : 0.f;
 #pragma unroll
-    for (int offset = 4; offset > 0; offset >>= 1) total += __shfl_xor_sync(0xffffffffu, total, offset);
+    for (int offset = n_warps / 2; offset > 0; offset >>= 1) total += __shfl_xor_sync(0xffffffffu, total, offset);
     if (lane == 0) shared[0] = total;
   }
   __syncthreads();
   return shared[0];
+}
+
+__device__ __forceinline__ float block_reduce_sum(float val, float* shared) {
+  return block_reduce_sum_n<block_threads>(val, shared);
 }
 
 __device__ __forceinline__ int find_mod(const Range* ranges, int count, int row) {
@@ -54,9 +61,10 @@ __device__ __forceinline__ int find_mod(const Range* ranges, int count, int row)
   return 0;
 }
 
-__device__ Floats8 unpack(uint4 raw) {
+__device__ __forceinline__ Floats8 unpack(uint4 raw) {
   Floats8 out;
   const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
   for (int i = 0; i < 4; ++i) {
     const float2 pair = __bfloat1622float2(pairs[i]);
     out.v[2 * i] = pair.x;
@@ -65,16 +73,57 @@ __device__ Floats8 unpack(uint4 raw) {
   return out;
 }
 
-__device__ uint4 pack(const Floats8& in) {
+__device__ __forceinline__ uint4 pack(const Floats8& in) {
   uint4 raw;
   __nv_bfloat162* pairs = reinterpret_cast<__nv_bfloat162*>(&raw);
+#pragma unroll
   for (int i = 0; i < 4; ++i) pairs[i] = __floats2bfloat162_rn(in.v[2 * i], in.v[2 * i + 1]);
   return raw;
 }
 
-__device__ Floats8 load_floats(const float* p) {
+template <class T>
+__device__ __forceinline__ Floats8 unpack_16x8(uint4 raw) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    return unpack(raw);
+  } else {
+    Floats8 out;
+    const __half2* pairs = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 pair = __half22float2(pairs[i]);
+      out.v[2 * i] = pair.x;
+      out.v[2 * i + 1] = pair.y;
+    }
+    return out;
+  }
+}
+
+template <class T>
+__device__ __forceinline__ uint4 pack_16x8(const Floats8& in) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    return pack(in);
+  } else {
+    uint4 raw;
+    __half2* pairs = reinterpret_cast<__half2*>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) pairs[i] = __float22half2_rn(make_float2(in.v[2 * i], in.v[2 * i + 1]));
+    return raw;
+  }
+}
+
+__device__ __forceinline__ Floats8 load_floats(const float* p) {
   const float4 a = reinterpret_cast<const float4*>(p)[0], b = reinterpret_cast<const float4*>(p)[1];
   return {{a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w}};
+}
+
+template <class WeightT>
+__device__ __forceinline__ Floats8 load_param8(const WeightT* p, int vec_idx, float fallback) {
+  if (!p) return {{fallback, fallback, fallback, fallback, fallback, fallback, fallback, fallback}};
+  if constexpr (std::is_same_v<WeightT, float>) {
+    return load_floats(p + vec_idx * vector_width);
+  } else {
+    return unpack_16x8<WeightT>(reinterpret_cast<const uint4*>(p)[vec_idx]);
+  }
 }
 
 __global__ void project_kernel(const float* __restrict__ curve, int n, const uint4* __restrict__ w,
@@ -91,38 +140,57 @@ __global__ void project_kernel(const float* __restrict__ curve, int n, const uin
   }
 }
 
-__global__ void __launch_bounds__(block_threads)
-modulate_kernel(const uint4* __restrict__ x, const uint4* __restrict__ weight, float eps, const float* shift,
-                const float* scale, int stride, const Range* ranges, int count, int width, uint4* __restrict__ out) {
-  const int vectors = width / vector_width, lane = threadIdx.x % warp_size;
-  const int warp = blockIdx.x * (block_threads / warp_size) + threadIdx.x / warp_size;
-  const int warps = gridDim.x * (block_threads / warp_size);
+template <int Threads, int MaxPerThread>
+__global__ void __launch_bounds__(Threads)
+modulate_cta_kernel(const uint4* __restrict__ x, const uint4* __restrict__ weight, float eps, const float* shift,
+                    const float* scale, int stride, const Range* ranges, int count, int width,
+                    uint4* __restrict__ out) {
+  constexpr int n_warps = Threads / warp_size;
+  __shared__ float shared[2][n_warps];
+  const int vectors = width / vector_width;
+  const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  int buf = 0;
   for (int r = 0; r < count; ++r) {
     const Range range = ranges[r];
     const float* row_shift = shift + std::size_t(range.mod) * stride;
     const float* row_scale = scale + std::size_t(range.mod) * stride;
-    for (int row = range.begin + warp; row < range.end; row += warps) {
+    for (int row = range.begin + int(blockIdx.x); row < range.end; row += int(gridDim.x)) {
       const uint4* in = x + std::size_t(row) * vectors;
-      uint4 held[max_vectors];
+      uint4 held[MaxPerThread];
       float sum = 0.f;
 #pragma unroll
-      for (int i = 0; i < max_vectors; ++i) {
-        if (lane + i * warp_size >= vectors) continue;
-        held[i] = in[lane + i * warp_size];
-        const Floats8 a = unpack(held[i]);
-        for (int k = 0; k < vector_width; ++k) sum = fmaf(a.v[k], a.v[k], sum);
-      }
-      for (int offset = warp_size / 2; offset > 0; offset /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, offset);
-      const float inverse = rsqrtf(sum / float(width) + eps);
+      for (int i = 0; i < MaxPerThread; ++i) {
+        const int v = tid + i * Threads;
+        if (v < vectors) {
+          held[i] = l2::ld_stream<l2::Evict::first>(in + v, pol);
+          const Floats8 a = unpack(held[i]);
 #pragma unroll
-      for (int i = 0; i < max_vectors; ++i) {
-        const int v = lane + i * warp_size;
-        if (v >= vectors) continue;
-        const Floats8 a = unpack(held[i]), g = unpack(weight[v]);
-        const Floats8 sh = load_floats(row_shift + v * vector_width), sc = load_floats(row_scale + v * vector_width);
-        Floats8 result;
-        for (int k = 0; k < vector_width; ++k) result.v[k] = fmaf(a.v[k] * inverse * g.v[k], 1.f + sc.v[k], sh.v[k]);
-        out[std::size_t(row) * vectors + v] = pack(result);
+          for (int k = 0; k < vector_width; ++k) sum = fmaf(a.v[k], a.v[k], sum);
+        }
+      }
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+      if (lane == 0) shared[buf][warp] = sum;
+      __syncthreads();
+      float total_ss = 0.f;
+#pragma unroll
+      for (int w = 0; w < n_warps; ++w) total_ss += shared[buf][w];
+      buf ^= 1;
+      const float inverse = rsqrtf(total_ss / float(width) + eps);
+      uint4* dst = out + std::size_t(row) * vectors;
+#pragma unroll
+      for (int i = 0; i < MaxPerThread; ++i) {
+        const int v = tid + i * Threads;
+        if (v < vectors) {
+          const Floats8 a = unpack(held[i]), g = unpack(weight[v]);
+          const Floats8 sh = load_floats(row_shift + v * vector_width);
+          const Floats8 sc = load_floats(row_scale + v * vector_width);
+          Floats8 result;
+#pragma unroll
+          for (int k = 0; k < vector_width; ++k) result.v[k] = fmaf(a.v[k] * inverse * g.v[k], 1.f + sc.v[k], sh.v[k]);
+          l2::st16<l2::Evict::first>(dst + v, pack(result), pol);
+        }
       }
     }
   }
@@ -134,14 +202,89 @@ gate_kernel(uint4* __restrict__ x, const uint4* __restrict__ y, const float* gat
   const std::size_t vectors = width / vector_width;
   const std::size_t thread = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t threads = std::size_t(gridDim.x) * blockDim.x;
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
   for (int r = 0; r < count; ++r) {
     const Range range = ranges[r];
     const float* row_gate = gate + std::size_t(range.mod) * stride;
-    for (std::size_t i = std::size_t(range.begin) * vectors + thread; i < std::size_t(range.end) * vectors; i += threads) {
-      const Floats8 a = unpack(x[i]), b = unpack(y[i]), g = load_floats(row_gate + (i % vectors) * vector_width);
+    for (std::size_t i = std::size_t(range.begin) * vectors + thread; i < std::size_t(range.end) * vectors;
+         i += threads) {
+      const Floats8 a = unpack(l2::ld_rw<l2::Evict::first>(x + i, pol));
+      const Floats8 b = unpack(l2::ld_stream<l2::Evict::first>(y + i, pol));
+      const Floats8 g = load_floats(row_gate + (i % vectors) * vector_width);
       Floats8 result;
+#pragma unroll
       for (int k = 0; k < vector_width; ++k) result.v[k] = fmaf(b.v[k], g.v[k], a.v[k]);
-      x[i] = pack(result);
+      l2::st16<l2::Evict::first>(x + i, pack(result), pol);
+    }
+  }
+}
+
+template <class ActT, class WeightT, bool CenterMean, int Threads, int VecsPerThread>
+__global__ void __launch_bounds__(Threads)
+row_norm_vec8_kernel(const uint4* x, const WeightT* __restrict__ weight, const WeightT* __restrict__ bias,
+                     int rows, int cols, float eps, uint4* out) {
+  const int row = int(blockIdx.x);
+  if (row >= rows) return;
+  const int vectors = cols / vector_width;
+  const int tid = int(threadIdx.x);
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  const uint4* xr = x + std::size_t(row) * vectors;
+  uint4* yr = out + std::size_t(row) * vectors;
+  __shared__ float shared[Threads / warp_size];
+
+  uint4 held[VecsPerThread];
+  float sum = 0.f;
+  float ss = 0.f;
+#pragma unroll
+  for (int i = 0; i < VecsPerThread; ++i) {
+    const int v = tid + i * Threads;
+    if (v < vectors) {
+      held[i] = l2::ld_rw<l2::Evict::first>(xr + v, pol);
+      const Floats8 a = unpack_16x8<ActT>(held[i]);
+      if constexpr (CenterMean) {
+#pragma unroll
+        for (int k = 0; k < vector_width; ++k) sum += a.v[k];
+      } else {
+#pragma unroll
+        for (int k = 0; k < vector_width; ++k) ss = fmaf(a.v[k], a.v[k], ss);
+      }
+    }
+  }
+
+  float mean = 0.f;
+  if constexpr (CenterMean) {
+    mean = block_reduce_sum_n<Threads>(sum, shared) / float(cols);
+#pragma unroll
+    for (int i = 0; i < VecsPerThread; ++i) {
+      const int v = tid + i * Threads;
+      if (v < vectors) {
+        const Floats8 a = unpack_16x8<ActT>(held[i]);
+#pragma unroll
+        for (int k = 0; k < vector_width; ++k) {
+          const float d = a.v[k] - mean;
+          ss = fmaf(d, d, ss);
+        }
+      }
+    }
+  }
+  const float inv = rsqrtf(block_reduce_sum_n<Threads>(ss, shared) / float(cols) + eps);
+
+#pragma unroll
+  for (int i = 0; i < VecsPerThread; ++i) {
+    const int v = tid + i * Threads;
+    if (v < vectors) {
+      const Floats8 a = unpack_16x8<ActT>(held[i]);
+      const Floats8 w = load_param8<WeightT>(weight, v, 1.f);
+      Floats8 res;
+      if constexpr (CenterMean) {
+        const Floats8 b = load_param8<WeightT>(bias, v, 0.f);
+#pragma unroll
+        for (int k = 0; k < vector_width; ++k) res.v[k] = fmaf((a.v[k] - mean) * inv, w.v[k], b.v[k]);
+      } else {
+#pragma unroll
+        for (int k = 0; k < vector_width; ++k) res.v[k] = a.v[k] * inv * w.v[k];
+      }
+      l2::st16<l2::Evict::first>(yr + v, pack_16x8<ActT>(res), pol);
     }
   }
 }
@@ -179,6 +322,19 @@ row_norm_kernel(const ActT* x, const WeightT* __restrict__ weight, const WeightT
       yr[c] = from_f32<ActT>(to_f32(xr[c]) * inv * w);
     }
   }
+}
+
+__global__ void __launch_bounds__(block_threads)
+add_inplace_bf16_vec8_kernel(uint4* __restrict__ dst, const uint4* __restrict__ src, std::size_t n_vecs) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i >= n_vecs) return;
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  const Floats8 a = unpack(l2::ld_rw<l2::Evict::first>(dst + i, pol));
+  const Floats8 b = unpack(l2::ld_stream<l2::Evict::first>(src + i, pol));
+  Floats8 r;
+#pragma unroll
+  for (int k = 0; k < vector_width; ++k) r.v[k] = a.v[k] + b.v[k];
+  l2::st16<l2::Evict::first>(dst + i, pack(r), pol);
 }
 
 __global__ void __launch_bounds__(block_threads)
@@ -247,6 +403,32 @@ ada_norm_kernel(__nv_bfloat16* h, const __nv_bfloat16* __restrict__ res_y, const
 }
 
 __global__ void __launch_bounds__(block_threads)
+gate_broadcast_vec8_kernel(uint4* __restrict__ h, const uint4* __restrict__ y, const float* __restrict__ scale,
+                           int stride, const Range* __restrict__ ranges, int count, int row_begin, int rows,
+                           int vec_cols) {
+  const int vc = int(blockIdx.x) * block_threads + threadIdx.x;
+  if (vc >= vec_cols) return;
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  for (int local = int(blockIdx.y); local < rows; local += int(gridDim.y)) {
+    const std::size_t mod_off =
+        (ranges && count > 0) ? (std::size_t(find_mod(ranges, count, row_begin + local)) * stride) : 0;
+    const std::size_t idx = std::size_t(local) * vec_cols + vc;
+    const Floats8 hv = unpack(l2::ld_rw<l2::Evict::first>(h + idx, pol));
+    const Floats8 yv = unpack(l2::ld_stream<l2::Evict::first>(y + idx, pol));
+    Floats8 res;
+    if (scale) {
+      const Floats8 gv = load_floats(scale + mod_off + vc * vector_width);
+#pragma unroll
+      for (int k = 0; k < vector_width; ++k) res.v[k] = fmaf(yv.v[k], gv.v[k], hv.v[k]);
+    } else {
+#pragma unroll
+      for (int k = 0; k < vector_width; ++k) res.v[k] = yv.v[k] + hv.v[k];
+    }
+    l2::st16<l2::Evict::first>(h + idx, pack(res), pol);
+  }
+}
+
+__global__ void __launch_bounds__(block_threads)
 gate_broadcast_kernel(__nv_bfloat16* __restrict__ h, const __nv_bfloat16* __restrict__ y,
                       const float* __restrict__ scale, int stride, const Range* __restrict__ ranges, int count,
                       int row_begin, int rows, int cols) {
@@ -262,7 +444,7 @@ gate_broadcast_kernel(__nv_bfloat16* __restrict__ h, const __nv_bfloat16* __rest
 
 enum class ActKind : int { gelu_tanh, gelu_exact, silu };
 
-template <ActKind Kind>
+template <ActKind Kind, bool FastExp = false>
 __device__ __forceinline__ float apply_act(float x) {
   if constexpr (Kind == ActKind::gelu_tanh) {
     constexpr float k = 0.7978845608028654f;
@@ -271,7 +453,47 @@ __device__ __forceinline__ float apply_act(float x) {
     constexpr float inv_sqrt2 = 0.7071067811865475f;
     return 0.5f * x * (1.0f + erff(x * inv_sqrt2));
   } else {
-    return x / (1.0f + expf(-x));
+    if constexpr (FastExp) return x / (1.0f + __expf(-x));
+    else return x / (1.0f + expf(-x));
+  }
+}
+
+template <ActKind Kind>
+__global__ void __launch_bounds__(block_threads)
+act_inplace_bf16_vec8_kernel(__nv_bfloat16* __restrict__ x, std::size_t count) {
+  const std::size_t n_vecs = count >> 3;
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i < n_vecs) {
+    const std::uint64_t pol = l2::policy<l2::Evict::first>();
+    uint4* xv = reinterpret_cast<uint4*>(x);
+    Floats8 v = unpack(l2::ld_rw<l2::Evict::first>(xv + i, pol));
+#pragma unroll
+    for (int k = 0; k < vector_width; ++k) v.v[k] = apply_act<Kind, true>(v.v[k]);
+    l2::st16<l2::Evict::first>(xv + i, pack(v), pol);
+  } else if (i < n_vecs + (count & 7u)) {
+    const std::size_t idx = (n_vecs << 3) + (i - n_vecs);
+    x[idx] = __float2bfloat16_rn(apply_act<Kind, true>(__bfloat162float(x[idx])));
+  }
+}
+
+template <ActKind Kind>
+__global__ void __launch_bounds__(block_threads)
+act_inplace_f32_vec4_kernel(float* __restrict__ x, std::size_t count) {
+  const std::size_t n_vecs = count >> 2;
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i < n_vecs) {
+    const std::uint64_t pol = l2::policy<l2::Evict::first>();
+    uint4* xv = reinterpret_cast<uint4*>(x);
+    const uint4 raw = l2::ld_rw<l2::Evict::first>(xv + i, pol);
+    float4 v = *reinterpret_cast<const float4*>(&raw);
+    v.x = apply_act<Kind, false>(v.x);
+    v.y = apply_act<Kind, false>(v.y);
+    v.z = apply_act<Kind, false>(v.z);
+    v.w = apply_act<Kind, false>(v.w);
+    l2::st16<l2::Evict::first>(xv + i, *reinterpret_cast<const uint4*>(&v), pol);
+  } else if (i < n_vecs + (count & 3u)) {
+    const std::size_t idx = (n_vecs << 2) + (i - n_vecs);
+    x[idx] = apply_act<Kind, false>(x[idx]);
   }
 }
 
@@ -279,10 +501,10 @@ template <class T, ActKind Kind>
 __global__ void __launch_bounds__(block_threads)
 act_inplace_kernel(T* __restrict__ x, std::size_t count) {
   const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
-  if (i < count) x[i] = from_f32<T>(apply_act<Kind>(to_f32(x[i])));
+  if (i < count) x[i] = from_f32<T>(apply_act<Kind, std::is_same_v<T, __nv_bfloat16>>(to_f32(x[i])));
 }
 
-template <class Kernel>
+template <int Threads = block_threads, class Kernel>
 int resident_blocks_cached(Kernel kernel) {
   static std::atomic<int> cached[16]{};
   int device = 0;
@@ -293,7 +515,7 @@ int resident_blocks_cached(Kernel kernel) {
   }
   int sms = 0, per_sm = 0;
   CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
-  CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, reinterpret_cast<const void*>(kernel), block_threads, 0));
+  CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, reinterpret_cast<const void*>(kernel), Threads, 0));
   const int blocks = sms * (per_sm > 0 ? per_sm : 1);
   if (device >= 0 && device < 16) cached[device].store(blocks, std::memory_order_relaxed);
   return blocks;
@@ -308,6 +530,33 @@ template <bool CenterMean, class ActT, class WeightT>
 void launch_row_norm(const ActT* x, const WeightT* weight, const WeightT* bias, int rows, int cols,
                      float eps, ActT* out, cudaStream_t stream) {
   if (rows <= 0 || cols <= 0) return;
+  if constexpr (std::is_same_v<ActT, __nv_bfloat16> || std::is_same_v<ActT, __half>) {
+    const bool aligned16 = (cols % vector_width == 0) && (cols <= 8192) &&
+                           (reinterpret_cast<std::uintptr_t>(x) % 16 == 0) &&
+                           (reinterpret_cast<std::uintptr_t>(out) % 16 == 0) &&
+                           (!weight || reinterpret_cast<std::uintptr_t>(weight) % 16 == 0) &&
+                           (!bias || reinterpret_cast<std::uintptr_t>(bias) % 16 == 0);
+    if (aligned16) {
+      const int vecs = cols / vector_width;
+      const auto* xv = reinterpret_cast<const uint4*>(x);
+      auto* ov = reinterpret_cast<uint4*>(out);
+      if (vecs <= 128) {
+        row_norm_vec8_kernel<ActT, WeightT, CenterMean, 128, 1><<<rows, 128, 0, stream>>>(
+            xv, weight, bias, rows, cols, eps, ov);
+      } else if (vecs <= 256) {
+        row_norm_vec8_kernel<ActT, WeightT, CenterMean, 256, 1><<<rows, 256, 0, stream>>>(
+            xv, weight, bias, rows, cols, eps, ov);
+      } else if (vecs <= 512) {
+        row_norm_vec8_kernel<ActT, WeightT, CenterMean, 256, 2><<<rows, 256, 0, stream>>>(
+            xv, weight, bias, rows, cols, eps, ov);
+      } else {
+        row_norm_vec8_kernel<ActT, WeightT, CenterMean, 256, 4><<<rows, 256, 0, stream>>>(
+            xv, weight, bias, rows, cols, eps, ov);
+      }
+      CUDA_CHECK(cudaGetLastError());
+      return;
+    }
+  }
   row_norm_kernel<ActT, WeightT, CenterMean><<<rows, block_threads, 0, stream>>>(
       x, weight, bias, rows, cols, eps, out);
   CUDA_CHECK(cudaGetLastError());
@@ -316,6 +565,23 @@ void launch_row_norm(const ActT* x, const WeightT* weight, const WeightT* bias, 
 template <class T, ActKind Kind>
 void launch_act(T* x, std::size_t count, cudaStream_t stream) {
   if (count == 0) return;
+  if (reinterpret_cast<std::uintptr_t>(x) % 16 == 0) {
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+      if (count >= 8) {
+        const std::size_t total = (count >> 3) + (count & 7u);
+        act_inplace_bf16_vec8_kernel<Kind><<<blocks_for(total, block_threads), block_threads, 0, stream>>>(x, count);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+      }
+    } else if constexpr (std::is_same_v<T, float>) {
+      if (count >= 4) {
+        const std::size_t total = (count >> 2) + (count & 3u);
+        act_inplace_f32_vec4_kernel<Kind><<<blocks_for(total, block_threads), block_threads, 0, stream>>>(x, count);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+      }
+    }
+  }
   act_inplace_kernel<T, Kind><<<blocks_for(count, block_threads), block_threads, 0, stream>>>(x, count);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -339,11 +605,38 @@ void modulate(const __nv_bfloat16* x, const __nv_bfloat16* weight, float eps, co
   require_vectors(out, "out", width);
   require_vectors(shift, "shift", width);
   require_vectors(scale, "scale", width);
-  if (width > max_vectors * warp_size * vector_width)
+  const int vectors = width / vector_width;
+  if (vectors > 3 * block_threads)
     throw std::invalid_argument("norm: modulate holds rows up to 6144 wide");
-  modulate_kernel<<<resident_blocks_cached(modulate_kernel), block_threads, 0, stream>>>(
-      reinterpret_cast<const uint4*>(x), reinterpret_cast<const uint4*>(weight), eps, shift, scale,
-      stride, ranges, count, width, reinterpret_cast<uint4*>(out));
+  const auto* xv = reinterpret_cast<const uint4*>(x);
+  const auto* wv = reinterpret_cast<const uint4*>(weight);
+  auto* ov = reinterpret_cast<uint4*>(out);
+  constexpr int kNormThreads = 224;
+  if (width % 256 == 0) {
+    const int n_groups = width / 256;
+    if (n_groups <= 7) {
+      modulate_cta_kernel<kNormThreads, 1><<<resident_blocks_cached<kNormThreads>(modulate_cta_kernel<kNormThreads, 1>), kNormThreads, 0, stream>>>(
+          xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
+    } else if (n_groups <= 14) {
+      modulate_cta_kernel<kNormThreads, 2><<<resident_blocks_cached<kNormThreads>(modulate_cta_kernel<kNormThreads, 2>), kNormThreads, 0, stream>>>(
+          xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
+    } else if (n_groups <= 21) {
+      modulate_cta_kernel<kNormThreads, 3><<<resident_blocks_cached<kNormThreads>(modulate_cta_kernel<kNormThreads, 3>), kNormThreads, 0, stream>>>(
+          xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
+    } else {
+      modulate_cta_kernel<kNormThreads, 4><<<resident_blocks_cached<kNormThreads>(modulate_cta_kernel<kNormThreads, 4>), kNormThreads, 0, stream>>>(
+          xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
+    }
+  } else if (vectors <= block_threads) {
+    modulate_cta_kernel<block_threads, 1><<<resident_blocks_cached(modulate_cta_kernel<block_threads, 1>), block_threads, 0, stream>>>(
+        xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
+  } else if (vectors <= 2 * block_threads) {
+    modulate_cta_kernel<block_threads, 2><<<resident_blocks_cached(modulate_cta_kernel<block_threads, 2>), block_threads, 0, stream>>>(
+        xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
+  } else {
+    modulate_cta_kernel<block_threads, 3><<<resident_blocks_cached(modulate_cta_kernel<block_threads, 3>), block_threads, 0, stream>>>(
+        xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -387,14 +680,22 @@ H3_DEFINE_LAYER_NORM(float, float)
 
 void add_inplace(__nv_bfloat16* dst, const __nv_bfloat16* src, std::size_t count, cudaStream_t stream) {
   if (count == 0) return;
-  const bool aligned4 = (reinterpret_cast<std::uintptr_t>(dst) % 4 == 0) &&
-                        (reinterpret_cast<std::uintptr_t>(src) % 4 == 0) && ((count & 1u) == 0);
-  if (aligned4) {
-    const std::size_t pairs = count >> 1;
-    add_inplace_bf16_vec2_kernel<<<blocks_for(pairs, block_threads), block_threads, 0, stream>>>(
-        reinterpret_cast<__nv_bfloat162*>(dst), reinterpret_cast<const __nv_bfloat162*>(src), pairs);
+  const bool aligned16 = (reinterpret_cast<std::uintptr_t>(dst) % 16 == 0) &&
+                         (reinterpret_cast<std::uintptr_t>(src) % 16 == 0) && ((count & 7u) == 0);
+  if (aligned16) {
+    const std::size_t n_vecs = count >> 3;
+    add_inplace_bf16_vec8_kernel<<<blocks_for(n_vecs, block_threads), block_threads, 0, stream>>>(
+        reinterpret_cast<uint4*>(dst), reinterpret_cast<const uint4*>(src), n_vecs);
   } else {
-    add_inplace_bf16_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(dst, src, count);
+    const bool aligned4 = (reinterpret_cast<std::uintptr_t>(dst) % 4 == 0) &&
+                          (reinterpret_cast<std::uintptr_t>(src) % 4 == 0) && ((count & 1u) == 0);
+    if (aligned4) {
+      const std::size_t pairs = count >> 1;
+      add_inplace_bf16_vec2_kernel<<<blocks_for(pairs, block_threads), block_threads, 0, stream>>>(
+          reinterpret_cast<__nv_bfloat162*>(dst), reinterpret_cast<const __nv_bfloat162*>(src), pairs);
+    } else {
+      add_inplace_bf16_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(dst, src, count);
+    }
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -428,9 +729,22 @@ void layer_ada_broadcast(const __nv_bfloat16* x, const __nv_bfloat16* weight, fl
 void gate_broadcast(__nv_bfloat16* h, const __nv_bfloat16* y, const float* scale, int rows, int cols,
                     cudaStream_t stream, int stride, const Range* ranges, int count, int row_begin) {
   if (rows <= 0 || cols <= 0) return;
-  const std::size_t total = std::size_t(rows) * cols;
-  gate_broadcast_kernel<<<blocks_for(total, block_threads), block_threads, 0, stream>>>(
-      h, y, scale, stride, ranges, count, row_begin, rows, cols);
+  const bool aligned16 = (cols % vector_width == 0) &&
+                         (reinterpret_cast<std::uintptr_t>(h) % 16 == 0) &&
+                         (reinterpret_cast<std::uintptr_t>(y) % 16 == 0) &&
+                         (!scale || (reinterpret_cast<std::uintptr_t>(scale) % 16 == 0 && (stride % vector_width == 0)));
+  if (aligned16) {
+    const int vec_cols = cols / vector_width;
+    const dim3 grid(static_cast<unsigned>(blocks_for(vec_cols, block_threads)),
+                    static_cast<unsigned>(std::min(rows, 65535)));
+    gate_broadcast_vec8_kernel<<<grid, block_threads, 0, stream>>>(
+        reinterpret_cast<uint4*>(h), reinterpret_cast<const uint4*>(y), scale, stride, ranges, count, row_begin, rows,
+        vec_cols);
+  } else {
+    const std::size_t total = std::size_t(rows) * cols;
+    gate_broadcast_kernel<<<blocks_for(total, block_threads), block_threads, 0, stream>>>(
+        h, y, scale, stride, ranges, count, row_begin, rows, cols);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 

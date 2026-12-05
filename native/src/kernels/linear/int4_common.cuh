@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/attn/common/ptx.cuh"
+#include "kernels/common/l2.cuh"
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/linear.h"
 
@@ -67,7 +68,12 @@ __device__ __forceinline__ unsigned subgroup_mask() {
 }
 
 template <int GroupSize>
-__device__ __forceinline__ void walsh_hadamard(float (&v)[8], int lane_in_grp) {
+__device__ __forceinline__ constexpr float hadamard_norm() {
+  return (GroupSize == 256) ? 0.0625f : ((GroupSize == 128) ? 0.08838834764831845f : 0.125f);
+}
+
+template <int GroupSize>
+__device__ __forceinline__ void walsh_hadamard_unscaled(float (&v)[8], int lane_in_grp) {
   static_assert(GroupSize == 64 || GroupSize == 128 || GroupSize == 256);
 
   hadamard_local8(v);
@@ -82,7 +88,12 @@ __device__ __forceinline__ void walsh_hadamard(float (&v)[8], int lane_in_grp) {
       v[j] = neg ? (p - v[j]) : (v[j] + p);
     }
   }
-  constexpr float kNorm = (GroupSize == 256) ? 0.0625f : ((GroupSize == 128) ? 0.08838834764831845f : 0.125f);
+}
+
+template <int GroupSize>
+__device__ __forceinline__ void walsh_hadamard(float (&v)[8], int lane_in_grp) {
+  walsh_hadamard_unscaled<GroupSize>(v, lane_in_grp);
+  constexpr float kNorm = hadamard_norm<GroupSize>();
 #pragma unroll
   for (int j = 0; j < 8; ++j) v[j] *= kNorm;
 }
@@ -119,8 +130,19 @@ __device__ __forceinline__ std::uint32_t quantize_group_pack(const float (&v)[8]
   return packed;
 }
 
-template <int GroupSize>
+__device__ __forceinline__ std::uint32_t pack_s8x4_sat127(float a, float b, float c, float d) {
+  const std::uint32_t qa = static_cast<std::uint32_t>(__float2int_rn(fminf(fmaxf(a, -127.f), 127.f)));
+  const std::uint32_t qb = static_cast<std::uint32_t>(__float2int_rn(fminf(fmaxf(b, -127.f), 127.f)));
+  const std::uint32_t qc = static_cast<std::uint32_t>(__float2int_rn(fminf(fmaxf(c, -127.f), 127.f)));
+  const std::uint32_t qd = static_cast<std::uint32_t>(__float2int_rn(fminf(fmaxf(d, -127.f), 127.f)));
+  const std::uint32_t lo = __byte_perm(qa, qb, 0x0040);
+  const std::uint32_t hi = __byte_perm(qc, qd, 0x0040);
+  return __byte_perm(lo, hi, 0x5410);
+}
+
+template <int GroupSize, bool ApplyNorm = false>
 __device__ __forceinline__ uint2 quantize_group_s8_pack(const float (&v)[8], __half& scale_out) {
+  constexpr float kScale = ApplyNorm ? hadamard_norm<GroupSize>() : 1.f;
   float amax = 0.f;
 #pragma unroll
   for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(v[j]));
@@ -128,19 +150,11 @@ __device__ __forceinline__ uint2 quantize_group_s8_pack(const float (&v)[8], __h
   constexpr int kMaxMask = (GroupSize == 256) ? 16 : ((GroupSize == 128) ? 8 : 4);
 #pragma unroll
   for (int mask = 1; mask <= kMaxMask; mask <<= 1) amax = fmaxf(amax, __shfl_xor_sync(grp_mask, amax, mask));
-  const __half s_h = __float2half_rn(fminf(fmaxf(amax * (1.f / 127.f), 1e-7f), 65504.f));
+  const __half s_h = __float2half_rn(fminf(fmaxf(amax * (kScale / 127.f), 1e-7f), 65504.f));
   scale_out = s_h;
-  const float inv_s = 1.f / __half2float(s_h);
-
-  std::uint32_t lo = 0, hi = 0;
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    const float c0 = fminf(fmaxf(v[j] * inv_s, -127.f), 127.f);
-    const float c1 = fminf(fmaxf(v[j + 4] * inv_s, -127.f), 127.f);
-    lo |= (__float_as_uint(__fadd_rn(c0, 12582912.0f)) & 0xFFu) << (8 * j);
-    hi |= (__float_as_uint(__fadd_rn(c1, 12582912.0f)) & 0xFFu) << (8 * j);
-  }
-  return make_uint2(lo, hi);
+  const float inv_s = kScale * __frcp_rn(__half2float(s_h));
+  return make_uint2(pack_s8x4_sat127(v[0] * inv_s, v[1] * inv_s, v[2] * inv_s, v[3] * inv_s),
+                    pack_s8x4_sat127(v[4] * inv_s, v[5] * inv_s, v[6] * inv_s, v[7] * inv_s));
 }
 
 __device__ __forceinline__ __half2 i32x2_to_h2(std::int32_t a, std::int32_t b) {
@@ -166,9 +180,9 @@ __device__ __forceinline__ int find_mod(const norm::Range* ranges, int count, in
 __device__ __forceinline__ void load_inv_smooth(const __nv_bfloat16* __restrict__ smooth, int offset, float (&inv_sm)[8]) {
   if (smooth) {
     float sm[8];
-    unpack_bf16(*reinterpret_cast<const uint4*>(smooth + offset), sm);
+    unpack_bf16(l2::ld_cached<l2::Evict::last>(smooth + offset, l2::policy<l2::Evict::last>()), sm);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) inv_sm[j] = 1.f / sm[j];
+    for (int j = 0; j < 8; ++j) inv_sm[j] = __frcp_rn(sm[j]);
   } else {
 #pragma unroll
     for (int j = 0; j < 8; ++j) inv_sm[j] = 1.f;
