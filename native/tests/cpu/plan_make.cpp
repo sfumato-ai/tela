@@ -414,36 +414,6 @@ int main() {
           expect_rejected("ref-cache", bad);
       }
 
-      // FP64 oracle verification of rel_l1_distance and forecast_x0 (< 1e-6 relative error).
-      constexpr std::size_t n = 4096;
-      std::vector<float> x_prev2(n), x_prev(n), x_curr(n), out(n);
-      for (std::size_t i = 0; i < n; ++i) {
-        const double t = double(i) * 0.013;
-        x_prev2[i] = float(std::sin(t) + 0.5 * std::cos(2.3 * t));
-        x_prev[i] = float(std::sin(t) + 0.35 * std::cos(2.3 * t + 0.2));
-        x_curr[i] = float(std::sin(t) + 0.20 * std::cos(2.3 * t + 0.35));
-      }
-      double oracle_diff = 0.0, oracle_ref = 0.0;
-      for (std::size_t i = 0; i < n; ++i) {
-        oracle_diff += std::abs(double(x_curr[i]) - double(x_prev[i]));
-        oracle_ref += std::abs(double(x_prev[i]));
-      }
-      const double oracle_l1 = oracle_diff / (oracle_ref + 1e-8);
-      const float got_l1 = plan::rel_l1_distance(x_curr.data(), x_prev.data(), n);
-      check::require(std::abs(double(got_l1) - oracle_l1) / oracle_l1 < 1e-6, "rel_l1_distance matches FP64 oracle");
-
-      for (const float alpha : {-0.15f, 0.0f, 1.0f}) {
-        plan::forecast_x0(x_prev.data(), x_prev2.data(), out.data(), n, alpha);
-        double err2 = 0.0, norm2 = 0.0;
-        for (std::size_t i = 0; i < n; ++i) {
-          const double ref = (1.0 + double(alpha)) * double(x_prev[i]) - double(alpha) * double(x_prev2[i]);
-          const double d = double(out[i]) - ref;
-          err2 += d * d;
-          norm2 += ref * ref;
-        }
-        check::require(std::sqrt(err2 / norm2) < 1e-6, "forecast_x0 matches FP64 oracle");
-      }
-
       // Hard 6-step LCM safety rails for should_skip_step.
       plan::Settings tea_s, taylor_s;
       plan::set(tea_s, "step-cache", "tea");

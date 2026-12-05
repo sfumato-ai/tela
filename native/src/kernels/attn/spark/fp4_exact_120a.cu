@@ -34,7 +34,6 @@ constexpr int k_vt8_stride = tile / 4 + 1;
 constexpr int k_vt4_stride = tile / 8 + 1;
 constexpr int k_sample_target = 32;
 constexpr int k_fp8_flush_tiles = 4;
-constexpr float k_pv_tau = -11.0f;
 
 template <Fp4PvMode PvMode>
 struct SparkFp4Traits;
@@ -514,7 +513,7 @@ __global__ void __launch_bounds__(k_gather_threads)
       }
       vsf_tile[tid] = sf_pack;
       sv /= sden;
-      // Store centered summary V in b.k_scale (unused by FP4 exact; size >= heads * tiles * 512 B).
+      // b.k_scale is unused by FP4 exact and doubles as the summary V store: its carve must stay >= heads * tiles * 512 B.
       reinterpret_cast<float*>(b.k_scale)[(std::size_t(h) * tiles + kb) * head_dim + tid] =
           __bfloat162float(__float2bfloat16(sv)) - vm_d;
     }

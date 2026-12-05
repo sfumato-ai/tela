@@ -667,7 +667,6 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l, const
   return resident;
 }
 
-
 void validate_export_source(const std::filesystem::path& checkpoint, const Safetensors& file, quant::Format target) {
   const bool is_nvfp4 = target == quant::Format::nvfp4;
   if (is_nvfp4 ? has_w4a4_blocks(file) : has_nvfp4_blocks(file)) {

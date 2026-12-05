@@ -64,14 +64,10 @@ template struct RmsNorm<__nv_bfloat16, float>;
 template struct RmsNorm<__half, __half>;
 template struct RmsNorm<__half, float>;
 
-template struct LayerNorm<__nv_bfloat16, __nv_bfloat16>;
-template struct LayerNorm<__nv_bfloat16, __half>;
 template struct LayerNorm<__nv_bfloat16, float>;
-template struct LayerNorm<__half, __nv_bfloat16>;
 template struct LayerNorm<__half, __half>;
 template struct LayerNorm<__half, float>;
 template struct LayerNorm<float, __nv_bfloat16>;
-template struct LayerNorm<float, __half>;
 template struct LayerNorm<float, float>;
 
 void add_inplace(Ctx& c, Tensor<__nv_bfloat16> dst, Tensor<const __nv_bfloat16> src) {
@@ -109,13 +105,6 @@ void AdaNorm::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat1
   }
   norm::ada_norm_slice(const_cast<__nv_bfloat16*>(x.data), nullptr, nullptr, weight, eps, shift,
                        scale, stride, ranges, count, 0, x.rows, x.cols, center_mean, out.data, c.stream);
-}
-
-void AdaNorm::forward_with_residual(Ctx& c, Tensor<__nv_bfloat16> h, Tensor<__nv_bfloat16> out) const {
-  if (h.rows != out.rows || h.cols != out.cols)
-    throw std::invalid_argument("AdaNorm::forward_with_residual: shape mismatch");
-  if (h.empty() || c.is_measuring()) return;
-  detail::ada_norm_chunk(c, *this, h, 0, h.rows, out);
 }
 
 }

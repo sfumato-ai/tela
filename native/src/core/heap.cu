@@ -10,7 +10,6 @@
 #include <type_traits>
 
 #include "core/check.h"
-#include "core/cuda_raii.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/pinned_uploader.h"

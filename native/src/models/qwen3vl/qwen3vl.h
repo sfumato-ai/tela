@@ -55,7 +55,6 @@ struct Host {
 
   bool is_pinned() const { return region && region->is_pinned(); }
   std::byte* data() const { return region ? region->data() : nullptr; }
-  std::size_t size() const { return region ? region->size() : 0; }
 };
 
 struct Layer {
@@ -123,7 +122,6 @@ struct Prefix {
   std::vector<__nv_bfloat16> states;
   std::vector<std::uint8_t> tags;
   std::vector<__nv_bfloat16> kv;
-  float position = 0;
   std::vector<std::uint8_t> vision_keep;
   std::vector<std::pair<int, int>> grids;
   std::uint64_t pixel_digest = 0;

@@ -36,12 +36,6 @@ std::vector<std::string_view> split(std::string_view text, char separator) {
   }
 }
 
-std::string_view trim(std::string_view text) {
-  constexpr std::string_view blanks = " \t\r";
-  const std::size_t first = text.find_first_not_of(blanks);
-  return first == std::string_view::npos ? "" : text.substr(first, text.find_last_not_of(blanks) - first + 1);
-}
-
 void set_path(std::filesystem::path& target, std::string_view key, std::string_view value) {
   if (value.empty()) fail(key, value, "is empty");
   target = value;
@@ -53,10 +47,9 @@ bool parse_toggle(std::string_view key, std::string_view value, bool allow_true_
   fail(key, value, "on or off");
 }
 
-float parse_drop(std::string_view key, std::string_view value, std::string_view text,
-                 const char* err = "drop must be in (0, 1)") {
+float parse_drop(std::string_view key, std::string_view value, std::string_view text) {
   const float drop = number<float>(key, value, text);
-  if (!(drop > 0.f && drop < 1.f)) fail(key, value, err);
+  if (!(drop > 0.f && drop < 1.f)) fail(key, value, "drop must be in (0, 1)");
   return drop;
 }
 

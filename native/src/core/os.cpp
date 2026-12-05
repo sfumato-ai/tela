@@ -504,7 +504,6 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
     throw std::runtime_error(path.string() + ": cannot map: " + std::strerror(err));
   }
   data_ = static_cast<const std::byte*>(view);
-  fd_ = -1;
 #endif
   direct_ = std::move(direct);
 }
@@ -518,8 +517,6 @@ MappedFile::MappedFile(MappedFile&& other) noexcept
 #ifdef _WIN32
       file_handle_(std::exchange(other.file_handle_, nullptr)),
       map_handle_(std::exchange(other.map_handle_, nullptr)),
-#else
-      fd_(std::exchange(other.fd_, -1)),
 #endif
       direct_(std::move(other.direct_)) {
 }
@@ -533,8 +530,6 @@ MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
 #ifdef _WIN32
   file_handle_ = std::exchange(other.file_handle_, nullptr);
   map_handle_ = std::exchange(other.map_handle_, nullptr);
-#else
-  fd_ = std::exchange(other.fd_, -1);
 #endif
   direct_ = std::move(other.direct_);
   return *this;
@@ -559,10 +554,6 @@ void MappedFile::close() noexcept {
   if (data_) {
     ::munmap(const_cast<std::byte*>(data_), size_);
     data_ = nullptr;
-  }
-  if (fd_ >= 0) {
-    ::close(fd_);
-    fd_ = -1;
   }
 #endif
   size_ = 0;

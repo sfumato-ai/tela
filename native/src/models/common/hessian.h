@@ -2,9 +2,6 @@
 
 #include "core/arena.h"
 #include "layout/layout.h"
-#ifndef __CUDACC__
-#include "nn/ctx.h"
-#endif
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -90,10 +87,8 @@ class Capture {
 
   void record_spans(int layer_idx, const __nv_bfloat16* x_dev, int rows, int row_offset,
                     std::span<const GroupSpan> spans, cudaStream_t stream);
-  void record_group(int layer_idx, int group_idx, const __nv_bfloat16* x_dev, int rows, cudaStream_t stream);
   void record(int layer_idx, const __nv_bfloat16* x_dev, int rows, int row_offset, const layout::Layout& layout,
               cudaStream_t stream);
-  void record_rows(int layer_idx, Modality mod, const __nv_bfloat16* x_dev, int rows, cudaStream_t stream);
   void finalize();
 
   LayerStats stats(int layer_idx, int group_idx) const;
@@ -147,23 +142,5 @@ class Capture {
   std::vector<int> prior_clips_;
   bool finalized_ = false;
 };
-
-#ifndef __CUDACC__
-struct GroupTap {
-  Capture* capture = nullptr;
-  int group = 0;
-
-  nn::Tap tap(int slot_base = 0) noexcept {
-    if (!capture) return {};
-    return {&emit, this, slot_base};
-  }
-
- private:
-  static void emit(void* ctx, int slot, const __nv_bfloat16* x, int rows, int, cudaStream_t stream) {
-    auto* self = static_cast<GroupTap*>(ctx);
-    self->capture->record_group(slot, self->group, x, rows, stream);
-  }
-};
-#endif
 
 }

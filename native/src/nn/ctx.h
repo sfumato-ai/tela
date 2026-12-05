@@ -25,7 +25,6 @@ struct Tap {
   int slot_base = 0;
 
   constexpr bool active() const noexcept { return fn != nullptr; }
-  constexpr Tap shift(int delta) const noexcept { return {fn, ctx, slot_base + delta}; }
   void emit(int slot_offset, Tensor<const __nv_bfloat16> x, int row_begin,
             cudaStream_t stream) const {
     if (fn) fn(ctx, slot_base + slot_offset, x.data, x.rows, row_begin, stream);

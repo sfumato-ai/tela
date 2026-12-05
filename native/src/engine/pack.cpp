@@ -667,12 +667,6 @@ std::vector<std::string> split_prompt_for_windows(std::string_view prompt, const
   const std::size_t n_win = plan.windows.size();
   if (n_win <= 1 || prompt.empty()) return {};
 
-  auto trim = [](std::string_view sv) -> std::string_view {
-    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) sv.remove_prefix(1);
-    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) sv.remove_suffix(1);
-    return sv;
-  };
-
   const std::string_view sep = (prompt.find(" || ") != std::string_view::npos)
                                    ? std::string_view(" || ")
                                    : ((prompt.find('\n') == std::string_view::npos &&

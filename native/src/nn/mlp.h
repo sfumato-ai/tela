@@ -38,12 +38,6 @@ struct Mlp {
   void forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y,
                const MlpHooks& hooks = {}) const;
 
-  Tensor<__nv_bfloat16> operator()(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h,
-                                   const MlpHooks& hooks = {}) const {
-    auto y = c.alloc<__nv_bfloat16>(h.rows, fc2.out_features());
-    forward(c, norm, h, y, hooks);
-    return y;
-  }
   void forward(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h, Tensor<__nv_bfloat16> y,
                const MlpHooks& hooks = {}) const;
 

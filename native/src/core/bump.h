@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 
 namespace h3 {
 
@@ -21,9 +20,8 @@ struct Bump {
 
   template <class T = std::byte>
   T* alloc(std::size_t count, std::size_t align = 256) {
-    using Elem = std::conditional_t<std::is_void_v<T>, std::byte, T>;
     const std::size_t at = round_up(offset, align);
-    const std::size_t end = at + count * sizeof(Elem);
+    const std::size_t end = at + count * sizeof(T);
     if (base != nullptr && end > limit)
       throw std::runtime_error("bump: scratch overflow (need " + std::to_string(end) + " bytes, have " +
                                std::to_string(limit) + ")");

@@ -1,8 +1,9 @@
 #include "core/perf.h"
 
-#include <cstdio>
 #include <format>
 #include <string>
+
+#include "core/log.h"
 
 namespace h3::perf {
 namespace {
@@ -11,12 +12,6 @@ std::string format_fusion(const Fusion& f) {
   if (!f.seen) return "N/A";
   if (!f.off) return "ON";
   return std::format("OFF({})", f.reason ? f.reason : "unknown");
-}
-
-void write_stderr(std::string_view line) {
-  std::string out(line);
-  out += '\n';
-  std::fwrite(out.data(), 1, out.size(), stderr);
 }
 
 }
@@ -69,14 +64,14 @@ void State::emit(int streamed_blocks, int total_blocks, double enc_ms, double di
                  double total_ms) const {
   const int text_ev = text_evictions.load(std::memory_order_relaxed);
   const int parks = heap_parks.load(std::memory_order_relaxed);
-  write_stderr(std::format(
+  log(std::format(
       "[tela:perf] qkv_chunk={} quant_norm={} attn_gate={} swiglu_quant={} mlp_gate={} cuda_graph={} ref_cache={} "
       "text_evictions={} heap_parks={} streamed_blocks={}/{} overlap_encode={} "
       "enc={:.2f}s dit={:.2f}s vae={:.2f}s total={:.2f}s",
       format_fusion(qkv_chunk), format_fusion(quant_norm), format_fusion(attn_gate),
       format_fusion(swiglu_quant), format_fusion(mlp_gate), cuda_graph_summary(), ref_cache_summary(), text_ev, parks,
       streamed_blocks, total_blocks, overlap_encode ? "ON" : "OFF", enc_ms / 1000.0, dit_ms / 1000.0, vae_ms / 1000.0,
-      total_ms / 1000.0));
+      total_ms / 1000.0), {});
 
   std::string warns;
   auto add_warn = [&](std::string_view item) {
@@ -97,7 +92,7 @@ void State::emit(int streamed_blocks, int total_blocks, double enc_ms, double di
     for (const auto& [tag, info] : notes)
       add_warn(std::format("{}(x{}: {})", tag, info.first, info.second ? info.second : "fallback"));
   }
-  if (!warns.empty()) write_stderr("[tela:perf:warn] " + warns);
+  if (!warns.empty()) log("[tela:perf:warn] " + warns, {});
 }
 
 }

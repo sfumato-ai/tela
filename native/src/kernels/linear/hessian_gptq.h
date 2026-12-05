@@ -22,7 +22,6 @@ enum class ActQuant : std::uint8_t { int8_h256, int4_h256, nvfp4, mxfp8 };
 
 struct CholeskyResult {
   double damping_used = 0.0;
-  double rel_residual = 0.0;
 };
 
 struct Int4Config {
@@ -32,8 +31,6 @@ struct Int4Config {
   double damping = 0.01;
   float smooth_alpha = 0.5f;
   bool group_actorder = true;
-  bool deflated_svd = false;
-  float deflated_act_beta = 0.0f;
   bool compute_baseline = true;
   std::vector<float> clip_ratios = {0.76f, 0.80f, 0.84f, 0.87f, 0.90f, 0.92f, 0.94f, 0.96f, 0.98f, 1.00f};
 };
@@ -46,7 +43,6 @@ struct Int4LayerOut {
   std::vector<__nv_bfloat16> smooth_scale;
   double baseline_rtn_rel_err = 0.0;
   double final_rel_err = 0.0;
-  double damping_used = 0.0;
   std::vector<double> iter_rel_errs;
 };
 
@@ -58,7 +54,6 @@ struct Nvfp4Config {
   bool use_smooth = false;
   bool hadamard16 = false;
   bool group_actorder = true;
-  bool deflated_svd = false;
   float global_scale_headroom = 1.05f;
   bool compute_baseline = true;
 };
@@ -74,7 +69,6 @@ struct Nvfp4LayerOut {
   double final_rel_err = 0.0;
   double baseline_sqnr_db = 0.0;
   double final_sqnr_db = 0.0;
-  double damping_used = 0.0;
 };
 
 struct AlphaSearchResult {
@@ -124,9 +118,9 @@ class Engine {
                                        bool hadamard, bool group_actorder, cudaStream_t stream);
   void orthonormalize_f32(const float* m_in, int rows, int q, float* q_out, cudaStream_t stream);
   void run_hsvd_rp(const float* target_rp, const float* u_r_f32, const float* hinv_f32, int n, int k, int rank,
-                   int group_size, const int* group_inv_perm_dev, bool use_hadamard, float act_noise_beta,
-                   const float* h_diag_rp, __nv_bfloat16* up_bf16, __nv_bfloat16* dn_bf16, float* up_f32,
-                   float* dn_rp_f32, int niter, int oversample, std::uint64_t seed, cudaStream_t stream);
+                   int group_size, const int* group_inv_perm_dev, bool use_hadamard, __nv_bfloat16* up_bf16,
+                   __nv_bfloat16* dn_bf16, float* up_f32, float* dn_rp_f32, int niter, int oversample,
+                   std::uint64_t seed, cudaStream_t stream);
   double eval_hessian_rel_err_rp(const float* diff_rp, const float* u_r_f32, int n, int k, double ref_norm,
                                  cudaStream_t stream);
 

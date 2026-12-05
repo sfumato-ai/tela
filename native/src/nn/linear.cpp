@@ -304,25 +304,6 @@ void Linear::forward_slice(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h,
              hooks);
 }
 
-void Linear::forward(Ctx& c, const RmsNorm<__nv_bfloat16>& norm, Tensor<const __nv_bfloat16> x,
-                     Tensor<__nv_bfloat16> y, const LinearHooks& hooks) const {
-  if (x.rows != y.rows || x.cols != in_features() || y.cols != out_features())
-    throw std::invalid_argument("Linear::forward(RmsNorm): shape mismatch");
-  run_linear(*this, c,
-             {.norm_mode = detail::NormMode::rms, .rms = &norm, .x_in = x, .y_out = y,
-              .total_rows = x.rows},
-             hooks);
-}
-
-void Linear::add_to(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> h,
-                    const LinearHooks& hooks) const {
-  if (x.rows != h.rows || x.cols != in_features() || h.cols != out_features())
-    throw std::invalid_argument("Linear::add_to: shape mismatch");
-  run_linear(*this, c,
-             {.x_in = x, .out_mode = detail::OutMode::add_h, .h_out = h, .total_rows = x.rows},
-             hooks);
-}
-
 void Linear::add_to(Ctx& c, Tensor<const __nv_bfloat16> x, const Gate& gate,
                     const LinearHooks& hooks) const {
   if (x.cols != in_features() || gate.h.cols != out_features() || gate.begin < 0 ||
@@ -377,23 +358,6 @@ void Linear::forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y
   if (c.is_measuring()) return;
   detail::finish_linear_out(*this, c, detail::OutMode::write_y, x.view(), x.plain, x.plain_kind,
                             br_ws, y, {}, nullptr, {}, false, nullptr, nullptr, 0, 0, 0, 0, x.rows);
-}
-
-void Linear::add_coded_to(Ctx& c, const CodedTensor& x, const Gate& gate) const {
-  if (x.cols != in_features() || gate.h.cols != out_features() || gate.begin < 0 ||
-      gate.begin > gate.h.rows || x.rows > gate.h.rows - gate.begin ||
-      x.format != format || x.path != path)
-    throw std::invalid_argument("Linear::add_coded_to: shape, range, or format mismatch");
-  if (x.rows <= 0) return;
-  const bool fuse_gate = linear::is_quantized(format) && gate.is_ranged();
-  auto tmp = c.scope();
-  auto y_tmp = fuse_gate ? Tensor<__nv_bfloat16>{} : c.alloc<__nv_bfloat16>(x.rows, out_features());
-  auto br_ws = has_branch() ? c.alloc_ws(lora::branch_scratch_bytes(branch, x.rows, x.cols, x.plain_kind, fuse_gate))
-                            : Workspace{};
-  if (c.is_measuring()) return;
-  detail::finish_linear_out(*this, c, detail::OutMode::add_gate, x.view(), x.plain, x.plain_kind,
-                            br_ws, {}, {}, &gate, y_tmp, fuse_gate, nullptr, nullptr, 0, 0, 0,
-                            gate.begin, x.rows);
 }
 
 }

@@ -42,9 +42,8 @@ constexpr int k_tokens_chunk_size = 5;
 constexpr int k_token_overlap = 2;
 constexpr int k_frame_overlap = 5;
 constexpr int k_chunk_dec = k_tokens_chunk_size * k_vae_ratio_t;
-constexpr int k_ring_slots = 2, k_max_tile_batch = 24, k_ff_tile_slice = 24;
+constexpr int k_max_tile_batch = 24, k_ff_tile_slice = 24;
 constexpr int k_w4_group = 128, k_w4_out_group = 64, k_tileshare_start = 6;
-constexpr std::size_t k_blas_ws_bytes = 4 * 1024 * 1024;
 constexpr std::size_t k_pinned_io_bytes = 128 * 1024 * 1024;
 constexpr std::size_t k_upload_slot_bytes = std::size_t(32) << 20;
 

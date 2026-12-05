@@ -10,14 +10,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace h3::linear::int4 {
-
-using CalibrateProgress = std::function<void(int done, int total, double elapsed_ms, std::string_view key)>;
 
 struct CalibrateOptions {
   int rank = default_rank;
@@ -100,12 +97,6 @@ class Calibrator {
   std::size_t blas_ws_bytes_ = 0;
   std::vector<double> last_iter_errors_;
   double last_best_error_ = 0.0;
-};
-
-struct LayerSpec {
-  std::string prefix;
-  int n = 0, k = 0;
-  int rank = default_rank;
 };
 
 }

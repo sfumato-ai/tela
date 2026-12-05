@@ -47,7 +47,7 @@ struct HudSnapshot {
   std::string calibrate_label, output_name = "out.mp4", gpu_name = "GPU", quant = "W4A4";
   int cc = 0, frames = 0, width = 0, height = 0;
   int step = 0, steps = 6, block = 0, blocks = 50, packed_rows = 0, resident_blocks = 50, total_blocks = 50;
-  bool is_spark = true, has_encode = true, has_decode = true;
+  bool is_spark = true, has_decode = true;
   float spark_topk = 0.2f;
   std::size_t vram_used_bytes = 0, vram_total_bytes = 0, vram_budget_bytes = 0, stream_bytes = 0;
   double elapsed_s = 0.0, stage_elapsed_s = 0.0, last_step_ms = 0.0;
@@ -74,7 +74,6 @@ void encode_halfblock_row(const std::uint8_t* rgb, int w, int y0, int y1, std::s
 std::vector<std::uint8_t> sfumato_levels(float fraction, int width = 24);
 std::vector<std::uint8_t> sfumato_encode_levels(int width, double elapsed_s);
 std::string sfumato_glyphs(const std::vector<std::uint8_t>& levels);
-std::string sfumato_mark();
 std::string sfumato_bar_from_levels(const std::vector<std::uint8_t>& levels);
 std::string sfumato_bar(float fraction, int width = 24);
 double effective_tops(int packed_rows, double step_ms, bool is_dense_step = false, float spark_topk = 0.2f);

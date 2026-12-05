@@ -451,6 +451,7 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
         for (int ni2 = ni2_start; ni2 < ni2_start + 2; ++ni2) {
           const int b_base = wn * 32 + (ni2 - ni2_start) * 16;
           int br = b_base + (lane & 7) + ((lane & 16) >> 1);
+          // Zero-instruction dependency prevents ptxas from hoisting all 4 ni2 fb[4][4] sets simultaneously (0 spills).
           if (ni2 > 0) {
             std::uint32_t dep;
             memcpy(&dep, &acc_h2[3][ni2 * 2 - 1][1], sizeof(dep));

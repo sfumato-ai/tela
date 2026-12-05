@@ -625,7 +625,7 @@ PcrgAssignment pcrg_assign(std::span<const float> r_map, std::span<const float> 
   std::vector<std::uint8_t> active(n, 0);
   for (std::size_t i = 0; i < n; ++i) active[i] = (!red[i] && r_map[i] <= active_thresh) ? 1 : 0;
 
-  PcrgAssignment out{{}, std::vector<std::uint8_t>(n, 0), std::vector<std::uint8_t>(n, 0), ph, pw};
+  PcrgAssignment out{{}, std::vector<std::uint8_t>(n, 0), std::vector<std::uint8_t>(n, 0)};
   out.tiers.resize(n);
   for (int y = 0; y < ph; ++y) {
     for (int x = 0; x < pw; ++x) {

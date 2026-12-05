@@ -70,8 +70,6 @@ void norm_slice(const linear::Norm& norm, __nv_bfloat16* h, int row_begin, int r
 void swiglu_strip(const __nv_bfloat16* fc1, int row_begin, int row_count, int cols, __nv_bfloat16* out,
                   cudaStream_t stream);
 
-inline bool active(std::span<const Factors> factors) noexcept { return !factors.empty(); }
-
 void gate_slice(const linear::Gate& gate, const __nv_bfloat16* delta, int row_begin, int row_count, int width,
                 cudaStream_t stream);
 

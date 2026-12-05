@@ -21,7 +21,6 @@
 namespace h3::lora {
 namespace {
 
-constexpr std::size_t kAlign = 256;
 constexpr int kSwigluStrip = 1536;
 constexpr int kPlainStrip = 4096;
 constexpr int kNormThreads = 256, kWarp = 32, kVec = 8, kMaxNormVecs = 24;
@@ -239,9 +238,11 @@ BranchLayout plan_branch(std::span<const Factors> factors, int rows, int cols, l
   l.need_delta = (gated && !l.direct_gate_rank1);
   l.per_row_elems = (is_swiglu ? std::size_t(cols) : 0) + (l.need_delta ? std::size_t(l.out_rows) : 0);
   l.act_bytes = l.per_row_elems > 0
-                    ? round_up(std::size_t(std::min(rows, kSwigluStrip)) * l.per_row_elems * sizeof(__nv_bfloat16), kAlign)
+                    ? round_up(std::size_t(std::min(rows, kSwigluStrip)) * l.per_row_elems * sizeof(__nv_bfloat16),
+                               detail::kAlign)
                     : 0;
-  l.mid_bytes = round_up(std::size_t(std::min(rows, kPlainStrip)) * std::size_t(l.max_rank) * sizeof(__nv_bfloat16), kAlign);
+  l.mid_bytes = round_up(std::size_t(std::min(rows, kPlainStrip)) * std::size_t(l.max_rank) * sizeof(__nv_bfloat16),
+                         detail::kAlign);
   return l;
 }
 
@@ -348,22 +349,14 @@ std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows, int
 
 std::size_t branch_down_scratch_bytes(std::span<const Factors> factors, int rows) {
   if (factors.empty() || rows <= 0) return 0;
-  std::size_t mid_bytes = 0;
-  for (const Factors& f : factors) {
-    if (f.rank <= 0 || f.scale == 0.f) continue;
-    mid_bytes += round_up(std::size_t(rows) * std::size_t(f.rank) * sizeof(__nv_bfloat16), kAlign);
-  }
+  const std::size_t mid_bytes = detail::mid_bytes_for(factors, rows);
   return mid_bytes > 0 ? (mid_bytes + detail::kBlasWsBytes) : 0;
 }
 
 int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
                 void* scratch, linear::SwiGLUBranch* out, int max_out, cudaStream_t stream) {
   if (factors.empty() || rows <= 0) return 0;
-  std::size_t total_mid = 0;
-  for (const Factors& f : factors) {
-    if (f.rank <= 0 || f.scale == 0.f) continue;
-    total_mid += round_up(std::size_t(rows) * std::size_t(f.rank) * sizeof(__nv_bfloat16), kAlign);
-  }
+  const std::size_t total_mid = detail::mid_bytes_for(factors, rows);
   if (total_mid == 0) return 0;
   auto* base = static_cast<std::byte*>(scratch);
   void* blas_ws = base + total_mid;
@@ -373,7 +366,7 @@ int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int ro
     if (f.rank <= 0 || f.scale == 0.f) continue;
     if (count >= max_out) throw std::runtime_error("lora branch_down: factor count exceeds limit");
     auto* mid = reinterpret_cast<__nv_bfloat16*>(base + off);
-    off += round_up(std::size_t(rows) * std::size_t(f.rank) * sizeof(__nv_bfloat16), kAlign);
+    off += round_up(std::size_t(rows) * std::size_t(f.rank) * sizeof(__nv_bfloat16), detail::kAlign);
     detail::bf16_gemm(x, f.a, mid, rows, f.rank, cols, cols, f.rank, f.scale, 0.f, blas_ws, detail::kBlasWsBytes, stream);
     out[count++] = {.mid = mid, .up = f.b, .rank = f.rank};
   }

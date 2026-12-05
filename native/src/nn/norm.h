@@ -89,10 +89,6 @@ struct AdaNorm {
   bool center_mean = false;
   std::optional<linear::Residual> residual{};
 
-  static constexpr AdaNorm rms(const __nv_bfloat16* weight, float eps, const float* shift,
-                               const float* scale) noexcept {
-    return {weight, eps, shift, scale, 0, nullptr, 0, false, std::nullopt};
-  }
   static constexpr AdaNorm layer(const __nv_bfloat16* weight, float eps, const float* shift,
                                  const float* scale) noexcept {
     return {weight, eps, shift, scale, 0, nullptr, 0, true, std::nullopt};
@@ -111,7 +107,6 @@ struct AdaNorm {
     return out;
   }
   void forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> out) const;
-  void forward_with_residual(Ctx& c, Tensor<__nv_bfloat16> h, Tensor<__nv_bfloat16> out) const;
 };
 
 namespace detail {

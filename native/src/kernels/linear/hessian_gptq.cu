@@ -566,15 +566,6 @@ __global__ void sub_f32_kernel(const float* __restrict__ a, const float* __restr
   if (idx < count) dst[idx] = a[idx] - b[idx];
 }
 
-__global__ void scale_cols_deflate_kernel(const float* __restrict__ src, const float* __restrict__ h_diag,
-                                          float* __restrict__ dst, int rows, int cols, float beta, bool invert) {
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= std::size_t(rows) * cols) return;
-  const int c = static_cast<int>(idx % std::size_t(cols));
-  const float w = sqrtf(1.0f + beta / fmaxf(h_diag[c], 1e-6f));
-  dst[idx] = invert ? (src[idx] / w) : (src[idx] * w);
-}
-
 __global__ void balance_bf16_up_kernel(float* __restrict__ up_f32, const float* __restrict__ alpha,
                                        __nv_bfloat16* __restrict__ up_bf16, int n, int rank) {
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1221,7 +1212,7 @@ CholeskyResult Engine::cholesky_lower_f64(const double* h_dev, double* l_dev, in
     if (h_failed == 0) {
       zero_upper_strict_f64_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(l_dev, k);
       CUDA_CHECK(cudaGetLastError());
-      return CholeskyResult{.damping_used = damp, .rel_residual = 0.0};
+      return CholeskyResult{.damping_used = damp};
     }
   }
   throw std::runtime_error("hessian_gptq::cholesky_lower_f64: matrix not SPD after damping retries");
@@ -1391,17 +1382,10 @@ void Engine::orthonormalize_f32(const float* m_in, int rows, int q, float* q_out
 }
 
 void Engine::run_hsvd_rp(const float* target_rp, const float* u_r_f32, const float* hinv_f32, int n, int k, int rank,
-                         int group_size, const int* group_inv_perm_dev, bool use_hadamard, float act_noise_beta,
-                         const float* h_diag_rp, __nv_bfloat16* up_bf16, __nv_bfloat16* dn_bf16, float* up_f32,
-                         float* dn_rp_f32, int niter, int oversample, std::uint64_t seed, cudaStream_t stream) {
+                         int group_size, const int* group_inv_perm_dev, bool use_hadamard, __nv_bfloat16* up_bf16,
+                         __nv_bfloat16* dn_bf16, float* up_f32, float* dn_rp_f32, int niter, int oversample,
+                         std::uint64_t seed, cudaStream_t stream) {
   const int q = std::min(rank + oversample, std::min(n, k));
-  const float* eff_target = target_rp;
-  if (act_noise_beta > 0.0f && h_diag_rp) {
-    scale_cols_deflate_kernel<<<blocks_for(std::size_t(n) * k, k_threads), k_threads, 0, stream>>>(
-        target_rp, h_diag_rp, d_res_rp_, n, k, act_noise_beta, false);
-    CUDA_CHECK(cudaGetLastError());
-    eff_target = d_res_rp_;
-  }
 
   const std::size_t omega_cnt = std::size_t(k) * q;
   calib::fill_gaussian_f32_kernel<<<blocks_for((omega_cnt + 1) / 2, k_threads), k_threads, 0, stream>>>(
@@ -1410,12 +1394,12 @@ void Engine::run_hsvd_rp(const float* target_rp, const float* u_r_f32, const flo
 
   sgemm_rm(false, false, k, q, k, 1.0f, u_r_f32, k, d_svd_r_, q, 0.0f, d_svd_tmp_, q, true, d_blas_ws_,
            blas_ws_bytes_, stream);
-  sgemm_rm(false, false, n, q, k, 1.0f, eff_target, k, d_svd_tmp_, q, 0.0f, d_svd_y_, q, true, d_blas_ws_,
+  sgemm_rm(false, false, n, q, k, 1.0f, target_rp, k, d_svd_tmp_, q, 0.0f, d_svd_y_, q, true, d_blas_ws_,
            blas_ws_bytes_, stream);
   orthonormalize_f32(d_svd_y_, n, q, d_svd_q_, stream);
 
   for (int it = 0; it < niter; ++it) {
-    sgemm_rm(true, false, k, q, n, 1.0f, eff_target, k, d_svd_q_, q, 0.0f, d_svd_tmp_, q, true, d_blas_ws_,
+    sgemm_rm(true, false, k, q, n, 1.0f, target_rp, k, d_svd_q_, q, 0.0f, d_svd_tmp_, q, true, d_blas_ws_,
              blas_ws_bytes_, stream);
     sgemm_rm(true, false, k, q, k, 1.0f, u_r_f32, k, d_svd_tmp_, q, 0.0f, d_svd_z_, q, true, d_blas_ws_,
              blas_ws_bytes_, stream);
@@ -1423,12 +1407,12 @@ void Engine::run_hsvd_rp(const float* target_rp, const float* u_r_f32, const flo
 
     sgemm_rm(false, false, k, q, k, 1.0f, u_r_f32, k, d_svd_r_, q, 0.0f, d_svd_tmp_, q, true, d_blas_ws_,
              blas_ws_bytes_, stream);
-    sgemm_rm(false, false, n, q, k, 1.0f, eff_target, k, d_svd_tmp_, q, 0.0f, d_svd_y_, q, true, d_blas_ws_,
+    sgemm_rm(false, false, n, q, k, 1.0f, target_rp, k, d_svd_tmp_, q, 0.0f, d_svd_y_, q, true, d_blas_ws_,
              blas_ws_bytes_, stream);
     orthonormalize_f32(d_svd_y_, n, q, d_svd_q_, stream);
   }
 
-  sgemm_rm(true, false, q, k, n, 1.0f, d_svd_q_, q, eff_target, k, 0.0f, d_svd_tmp_, k, true, d_blas_ws_,
+  sgemm_rm(true, false, q, k, n, 1.0f, d_svd_q_, q, target_rp, k, 0.0f, d_svd_tmp_, k, true, d_blas_ws_,
            blas_ws_bytes_, stream);
   sgemm_rm(false, false, q, k, k, 1.0f, d_svd_tmp_, k, u_r_f32, k, 0.0f, d_svd_b_, k, true, d_blas_ws_,
            blas_ws_bytes_, stream);
@@ -1471,12 +1455,6 @@ void Engine::run_hsvd_rp(const float* target_rp, const float* u_r_f32, const flo
            blas_ws_bytes_, stream);
   sgemm_rm(false, false, rank, k, k, 1.0f, d_svd_tmp_, k, hinv_f32, k, 0.0f, dn_rp_f32, k, true, d_blas_ws_,
            blas_ws_bytes_, stream);
-
-  if (act_noise_beta > 0.0f && h_diag_rp) {
-    scale_cols_deflate_kernel<<<blocks_for(std::size_t(rank) * k, k_threads), k_threads, 0, stream>>>(
-        dn_rp_f32, h_diag_rp, dn_rp_f32, rank, k, act_noise_beta, true);
-    CUDA_CHECK(cudaGetLastError());
-  }
 
   if (group_inv_perm_dev) {
     permute_cols_f32_kernel<<<blocks_for(std::size_t(rank) * k, k_threads), k_threads, 0, stream>>>(
@@ -1566,7 +1544,7 @@ CholeskyResult Engine::prepare_hessian_and_w(const float* w_dev, const __nv_bflo
     h_use_f32 = h1_f32;
   }
 
-  CholeskyResult chol_info{.damping_used = 0.0, .rel_residual = 0.0};
+  CholeskyResult chol_info{.damping_used = 0.0};
   if (!factor_ul_inv_f32(h_use_f32, d_u_f32_, d_hinv_f32_, k, stream)) {
     double* h_f64_dst = (h_use_f32 == h0_f32) ? d_mat1_f64_ : d_mat0_f64_;
     cast_kernel<float, double><<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
@@ -1625,7 +1603,6 @@ Int4LayerOut Engine::calibrate_int4_layer(const float* w_dev, const __nv_bfloat1
   const double ref_norm = std::max(std::sqrt(ref_sq), 1e-12);
 
   Int4LayerOut out;
-  out.damping_used = cfg.damping + chol_info.damping_used;
   out.baseline_rtn_rel_err = -1.0;
 
   if (cfg.compute_baseline) {
@@ -1637,11 +1614,10 @@ Int4LayerOut Engine::calibrate_int4_layer(const float* w_dev, const __nv_bfloat1
   }
 
   const int* inv_perm_ptr = cfg.group_actorder ? d_inv_perm_ : nullptr;
-  const float deflate_beta = cfg.deflated_svd ? cfg.deflated_act_beta : 0.0f;
 
   if (cfg.rank > 0) {
-    run_hsvd_rp(d_w_rp_, d_u_f32_, d_hinv_f32_, n, k, cfg.rank, grp, inv_perm_ptr, true, deflate_beta, d_h_diag_,
-                d_up_bf16_, d_dn_bf16_, d_up_f32_, d_dn_rp_f32_, 3, 12, 0, stream);
+    run_hsvd_rp(d_w_rp_, d_u_f32_, d_hinv_f32_, n, k, cfg.rank, grp, inv_perm_ptr, true, d_up_bf16_, d_dn_bf16_,
+                d_up_f32_, d_dn_rp_f32_, 3, 12, 0, stream);
   }
 
   double best_err = std::numeric_limits<double>::infinity();
@@ -1683,8 +1659,8 @@ Int4LayerOut Engine::calibrate_int4_layer(const float* w_dev, const __nv_bfloat1
     CUDA_CHECK(cudaGetLastError());
 
     if (cfg.rank > 0) {
-      run_hsvd_rp(d_dq_rp_, d_u_f32_, d_hinv_f32_, n, k, cfg.rank, grp, inv_perm_ptr, true, deflate_beta, d_h_diag_,
-                  d_up_bf16_, d_dn_bf16_, d_up_f32_, d_dn_rp_f32_, 3, 12, std::uint64_t(it + 1), stream);
+      run_hsvd_rp(d_dq_rp_, d_u_f32_, d_hinv_f32_, n, k, cfg.rank, grp, inv_perm_ptr, true, d_up_bf16_, d_dn_bf16_,
+                  d_up_f32_, d_dn_rp_f32_, 3, 12, std::uint64_t(it + 1), stream);
       sgemm_rm(false, false, n, k, cfg.rank, -1.0f, d_up_f32_, cfg.rank, d_dn_rp_f32_, k, 1.0f, d_dq_rp_, k, true,
                d_blas_ws_, blas_ws_bytes_, stream);
     }
@@ -1756,7 +1732,6 @@ Nvfp4LayerOut Engine::calibrate_nvfp4_layer(const float* w_dev, const __nv_bfloa
   const double ref_norm = std::max(std::sqrt(ref_sq), 1e-12);
 
   Nvfp4LayerOut out;
-  out.damping_used = cfg.damping + chol_info.damping_used;
 
   const float s2_rtn = nvfp4::global_scale_from_amax(w_amax);
   if (cfg.compute_baseline) {
@@ -1771,9 +1746,8 @@ Nvfp4LayerOut Engine::calibrate_nvfp4_layer(const float* w_dev, const __nv_bfloa
 
   const int* inv_perm_ptr = cfg.group_actorder ? d_inv_perm_ : nullptr;
   if (cfg.rank > 0) {
-    run_hsvd_rp(d_w_rp_, d_u_f32_, d_hinv_f32_, n, k, cfg.rank, 16, inv_perm_ptr, cfg.hadamard16,
-                cfg.deflated_svd ? 0.05f : 0.0f, d_h_diag_, d_up_bf16_, d_dn_bf16_, d_up_f32_, d_dn_rp_f32_, 4, 16, 0,
-                stream);
+    run_hsvd_rp(d_w_rp_, d_u_f32_, d_hinv_f32_, n, k, cfg.rank, 16, inv_perm_ptr, cfg.hadamard16, d_up_bf16_,
+                d_dn_bf16_, d_up_f32_, d_dn_rp_f32_, 4, 16, 0, stream);
   }
 
   float s2 = nvfp4::global_scale_from_amax(w_amax * cfg.global_scale_headroom);
@@ -1829,9 +1803,8 @@ Nvfp4LayerOut Engine::calibrate_nvfp4_layer(const float* w_dev, const __nv_bfloa
         d_w_rp_, d_dq_rp_, d_dq_rp_, std::size_t(n) * k);
     CUDA_CHECK(cudaGetLastError());
     if (cfg.rank > 0) {
-      run_hsvd_rp(d_dq_rp_, d_u_f32_, d_hinv_f32_, n, k, cfg.rank, 16, inv_perm_ptr, cfg.hadamard16,
-                  cfg.deflated_svd ? 0.05f : 0.0f, d_h_diag_, d_up_bf16_, d_dn_bf16_, d_up_f32_, d_dn_rp_f32_, 4, 16,
-                  std::uint64_t(it + 1), stream);
+      run_hsvd_rp(d_dq_rp_, d_u_f32_, d_hinv_f32_, n, k, cfg.rank, 16, inv_perm_ptr, cfg.hadamard16, d_up_bf16_,
+                  d_dn_bf16_, d_up_f32_, d_dn_rp_f32_, 4, 16, std::uint64_t(it + 1), stream);
       sgemm_rm(false, false, n, k, cfg.rank, -1.0f, d_up_f32_, cfg.rank, d_dn_rp_f32_, k, 1.0f, d_dq_rp_, k, true,
                d_blas_ws_, blas_ws_bytes_, stream);
     }
