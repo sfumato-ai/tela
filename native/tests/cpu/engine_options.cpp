@@ -612,24 +612,11 @@ int main() {
       }
 
       {
-        struct EnvGuard {
-          const char* name;
-          std::string prev;
-          bool had;
-          explicit EnvGuard(const char* n) : name(n), prev(h3::os::env_var(n)), had(!prev.empty()) {}
-          ~EnvGuard() {
-            if (had) h3::os::set_env(name, prev.c_str());
-            else h3::os::unset_env(name);
-          }
-        };
         const fs::path fake_home = scratch / "fake_home";
         fs::create_directories(fake_home);
-        EnvGuard g_home("HOME"), g_up("USERPROFILE"), g_tm("TELA_MODELS"), g_tc("TELA_CACHE"),
-                 g_tv("TELA_VRAM_BUDGET"), g_tp("TELA_PRELOAD_CODECS");
-        h3::os::set_env("HOME", fake_home.string().c_str());
-        h3::os::set_env("USERPROFILE", fake_home.string().c_str());
-        for (const char* k : {"TELA_MODELS", "TELA_CACHE", "TELA_VRAM_BUDGET", "TELA_PRELOAD_CODECS"})
-          h3::os::unset_env(k);
+        check::EnvGuard g_home("HOME", fake_home.string()), g_up("USERPROFILE", fake_home.string()),
+                               g_tm("TELA_MODELS"), g_tc("TELA_CACHE"), g_tv("TELA_VRAM_BUDGET"),
+                               g_tp("TELA_PRELOAD_CODECS");
 
         require(h3::parse::resolve_models_dir().empty(), "empty models dir when none exist");
         const std::string miss_doc = cli::format_doctor_text(cli::DoctorReport{}, false);

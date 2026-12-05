@@ -1,5 +1,3 @@
-// What every test shares: a failed check throws its message, a missing input skips naming it, and run() turns the test
-// body into the exit code ctest reads (0 pass, 1 fail, 77 skip).
 #pragma once
 
 #include "core/os.h"
@@ -11,7 +9,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <stdexcept>
@@ -29,7 +26,6 @@ inline void require(bool is_ok, const std::string& message) {
   if (!is_ok) throw std::runtime_error(message);
 }
 
-// What a call throws, or "" when it returns.
 inline std::string error_of(auto&& call) {
   try {
     call();
@@ -39,13 +35,32 @@ inline std::string error_of(auto&& call) {
   return "";
 }
 
-// Optional $H3_DATA root (empty when unset).
+class EnvGuard {
+ public:
+  explicit EnvGuard(const char* name, std::string value = "") : name_(name) {
+    prev_ = h3::os::env_var(name);
+    had_prev_ = !prev_.empty();
+    if (value.empty()) h3::os::unset_env(name);
+    else h3::os::set_env(name, value.c_str());
+  }
+  ~EnvGuard() {
+    if (had_prev_) h3::os::set_env(name_.c_str(), prev_.c_str());
+    else h3::os::unset_env(name_.c_str());
+  }
+  EnvGuard(const EnvGuard&) = delete;
+  EnvGuard& operator=(const EnvGuard&) = delete;
+
+ private:
+  std::string name_;
+  std::string prev_;
+  bool had_prev_ = false;
+};
+
 inline std::filesystem::path data_root() {
   const std::string root = h3::os::env_var("H3_DATA");
   return root.empty() ? std::filesystem::path{} : std::filesystem::path(root);
 }
 
-// A file under $H3_DATA; unset $H3_DATA or a missing file skips the test, naming the path.
 inline std::filesystem::path data(const std::filesystem::path& relative) {
   const std::filesystem::path root = data_root();
   if (root.empty()) throw Skip{"H3_DATA is not set (needed " + relative.string() + ")"};
@@ -54,7 +69,11 @@ inline std::filesystem::path data(const std::filesystem::path& relative) {
   return path;
 }
 
-// Model root: $TELA_MODELS -> $H3_MODELS -> ~/.tela/models -> ~/ComfyUI/models.
+inline std::filesystem::path repo(const std::filesystem::path& relative) {
+  return std::filesystem::weakly_canonical(std::filesystem::path(__FILE__)).parent_path().parent_path().parent_path() /
+         relative;
+}
+
 inline std::filesystem::path models_dir() {
   namespace fs = std::filesystem;
   if (const std::string env = h3::os::env_var("TELA_MODELS"); !env.empty()) return fs::path(env);
@@ -67,7 +86,6 @@ inline std::filesystem::path models_dir() {
   return {};
 }
 
-// A file under models_dir(); a missing one skips the test.
 inline std::filesystem::path model(const std::filesystem::path& relative) {
   const std::filesystem::path root = models_dir();
   if (root.empty()) throw Skip{"models dir not found (set TELA_MODELS / H3_MODELS or populate ~/.tela/models; needed " + relative.string() + ")"};
@@ -76,7 +94,6 @@ inline std::filesystem::path model(const std::filesystem::path& relative) {
   return path;
 }
 
-// A tensor of a .safetensors file copied into a vector; its dtype must be T's.
 template <class T>
 std::vector<T> read(const h3::Safetensors& file, const std::string& name) {
   using h3::Dtype;
@@ -90,7 +107,6 @@ std::vector<T> read(const h3::Safetensors& file, const std::string& name) {
   return out;
 }
 
-// Scratch file for this test process: $H3_DATA/tmp when $H3_DATA is set, else temp_directory_path()/tela-test.
 inline std::filesystem::path scratch(const std::string& name) {
   const std::filesystem::path root = data_root();
   const std::filesystem::path dir = root.empty() ? (std::filesystem::temp_directory_path() / "tela-test") : (root / "tmp");
@@ -98,7 +114,23 @@ inline std::filesystem::path scratch(const std::string& name) {
   return dir / (std::to_string(h3::os::process_id()) + "-" + name);
 }
 
-// The DiT checkpoint: $H3_CHECKPOINT, else under models_dir(); a missing one skips the test.
+class ScratchDir {
+ public:
+  std::filesystem::path dir;
+
+  explicit ScratchDir(const std::string& suffix) : dir(scratch(suffix)) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+  }
+  ~ScratchDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  }
+  ScratchDir(const ScratchDir&) = delete;
+  ScratchDir& operator=(const ScratchDir&) = delete;
+};
+
 inline std::filesystem::path checkpoint() {
   if (const std::string env = h3::os::env_var("H3_CHECKPOINT"); !env.empty()) {
     const std::filesystem::path file(env);

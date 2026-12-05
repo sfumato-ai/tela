@@ -1,6 +1,5 @@
 #include "check.h"
 #include "core/math.h"
-#include "core/os.h"
 #include "core/safetensors.h"
 #include "lora/lora.h"
 #include "models/h3/dit.h"
@@ -21,29 +20,6 @@ namespace {
 
 using namespace h3;
 namespace fs = std::filesystem;
-
-struct TempDir {
-  fs::path dir;
-  explicit TempDir(const char* name) {
-    dir = fs::temp_directory_path() / (std::string("h3_test_") + name + "_" + std::to_string(os::process_id()));
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir);
-  }
-  ~TempDir() {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-  }
-};
-
-std::string error_of(auto&& fn) {
-  try {
-    fn();
-  } catch (const std::exception& e) {
-    return e.what();
-  }
-  return {};
-}
 
 struct TensorBuf {
   std::string name;
@@ -91,7 +67,7 @@ std::size_t expected_pair_bytes(std::int64_t rows, std::int64_t cols, std::int64
 int main() {
   return check::run("lora_kohya", [] {
     using check::require;
-    const TempDir tmp("lora_kohya");
+    const check::ScratchDir tmp("lora_kohya");
     const std::vector<lora::Linear> linears = model::linears();
 
     const fs::path kohya_path = tmp.dir / "instapic_kohya.safetensors";
@@ -160,7 +136,7 @@ int main() {
       add_bf16(bufs, "lora_unet_blocks_99_attn_qkv_proj.lora_down.weight", 8, 5376);
       add_bf16(bufs, "lora_unet_blocks_99_attn_qkv_proj.lora_up.weight", 21504, 8);
       write_tensors(bad_key, bufs);
-      const std::string err = error_of([&] {
+      const std::string err = check::error_of([&] {
         const std::vector<lora::File> f = {{bad_key, 1.0f, lora::Apply::fold}};
         (void)lora::open(f, linears);
       });
@@ -172,7 +148,7 @@ int main() {
       add_bf16(bufs, "lora_unet_blocks_0_mlp_fc2.lora_down.weight", 8, 5376);
       add_bf16(bufs, "lora_unet_blocks_0_mlp_fc2.lora_up.weight", 5376, 8);
       write_tensors(bad_shape, bufs);
-      const std::string err = error_of([&] {
+      const std::string err = check::error_of([&] {
         const std::vector<lora::File> f = {{bad_shape, 1.0f, lora::Apply::fold}};
         (void)lora::open(f, linears);
       });
@@ -183,7 +159,7 @@ int main() {
       std::vector<TensorBuf> bufs;
       add_bf16(bufs, "lora_unet_blocks_0_attn_qkv_proj.lora_down.weight", 8, 5376);
       write_tensors(missing_up, bufs);
-      const std::string err = error_of([&] {
+      const std::string err = check::error_of([&] {
         const std::vector<lora::File> f = {{missing_up, 1.0f, lora::Apply::fold}};
         (void)lora::open(f, linears);
       });
@@ -194,7 +170,7 @@ int main() {
       std::vector<TensorBuf> bufs;
       add_alpha_f32(bufs, "lora_unet_blocks_0_attn_qkv_proj.alpha", 16.0f, true);
       write_tensors(orphan_alpha, bufs);
-      const std::string err = error_of([&] {
+      const std::string err = check::error_of([&] {
         const std::vector<lora::File> f = {{orphan_alpha, 1.0f, lora::Apply::fold}};
         (void)lora::open(f, linears);
       });

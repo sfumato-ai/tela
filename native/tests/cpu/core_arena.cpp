@@ -1,9 +1,5 @@
-// place(): on random slot sets, no two slots alive at the same time share a byte, every offset is aligned, and with
-// equal sizes the peak is the most bytes alive at one phase.
 #include <algorithm>
-#include <cstdio>
 #include <random>
-#include <stdexcept>
 #include <string>
 
 #include "check.h"
@@ -72,7 +68,6 @@ int main() {
       require(placement.peak == most_alive(slots), "equal sizes: peak is not the most bytes alive, set " + std::to_string(set));
     }
 
-    // Bump: measure + fork/take_max matches over() pointers, alignment, and throws on overflow or null base.
     h3::Bump m = h3::Bump::measure();
     require(m.alloc<float>(3) == nullptr && m.offset == 12, "measure returns null and advances offset");
     h3::Bump ma = m.fork(), mb = m.fork();

@@ -1,9 +1,3 @@
-// The encoder cache on a real two-clip batch for one character: the crush clip and the same clip one frame later share the
-// sheet, the prompt text and the sound. The sheet is encoded once (the log shows the hit), the clip's own pieces are
-// encoded per clip, and the request packed from the batch's cached pieces equals, byte for byte, the one packed from a
-// fresh engine rendering that clip alone. The text encoder and the VAEs are not in the engine yet, so the encoders here are
-// stand-ins that make each piece a fixed function of the bytes it reads: a piece that was reused for other bytes, or
-// re-encoded for the same bytes, shows in the counts and in the request.
 #include "check.h"
 #include "engine/cache.h"
 #include "engine/media.h"
@@ -90,7 +84,6 @@ engine::Encoders stand_ins(Counts& counts) {
   return e;
 }
 
-// What a call writes to stderr, line by line.
 std::string logged(const std::function<void()>& call) {
   const fs::path file = check::scratch("cache.log");
 #ifdef _WIN32
@@ -201,7 +194,6 @@ int main() {
     check::require(clip.count == 74, "the crush clip decoded to " + std::to_string(clip.count) + " frames, not 74");
     const std::string prompt = "<Subject 1> is the woman of <Picture 1>.";
 
-    // Clip B is clip A one frame later: the same sheet, prompt and sound, a different guide.
     h3_inputs a{};
     a.guide = clip.frames.data(), a.guide_frames = 73, a.guide_width = clip.width, a.guide_height = clip.height, a.guide_fps = 24.f;
     a.sheet = sheet.rgb.data(), a.sheet_width = sheet.width, a.sheet_height = sheet.height;
@@ -233,7 +225,6 @@ int main() {
     const std::string batch_request = bytes_of(engine::pack(refresh(b).encoded, b, settings));
     expect_counts("clip B again (all cached)", batch, 2, 1, 2, 1);
 
-    // The same clip alone, in a fresh engine, packs the same request bit for bit.
     Counts alone;
     engine::Cache fresh("encoders-v1", stand_ins(alone));
     const std::string alone_request = bytes_of(engine::pack(fresh.refresh(b, g).encoded, b, settings));
@@ -245,7 +236,6 @@ int main() {
     expect_log(log, "prompt=hit sheet=hit guide=hit sound=hit");
     check::require(is_hit, "the same inputs again were not a full hit");
 
-    // What changes, re-encodes only what reads it.
     h3_inputs seed = b;
     seed.seed = 1002;
     log = logged([&] { is_hit = refresh(seed).is_hit; });
@@ -275,7 +265,6 @@ int main() {
     expect_log(log, "prompt=miss sheet=miss guide=miss sound=miss");
     check::require(!is_hit, "encoders with another identity hit the cache");
 
-    // An encoder that throws leaves the cache usable: the retry encodes only what is still missing.
     Counts flaky;
     engine::Cache survivor("encoders-v1", stand_ins(flaky));
     flaky.is_guide_broken = true;
@@ -284,7 +273,6 @@ int main() {
     survivor.refresh(a, g);
     expect_counts("after a failed guide encode", flaky, 1, 1, 2, 1);
 
-    // Multi-sheet cache: sheet 2 byte change busts sheet + prompt, keeps guide + sound hit; bypass forces full miss.
     {
       engine::Picture sheet2 = sheet;
       sheet2.rgb[0] ^= 0x5A;
@@ -308,7 +296,6 @@ int main() {
       expect_log(log, "prompt=hit sheet=hit guide=hit sound=hit");
       check::require(is_hit, "2-sheet repeat must hit");
 
-      // Changing 1 byte in sheet 2 busts sheet + prompt, keeps guide + sound hit.
       engine::Picture sheet2_mod = sheet2;
       sheet2_mod.rgb[picture_bytes(sheet2.width, sheet2.height) / 3] ^= 1;
       h3_picture pics_mod[2] = {pics[0], {sheet2_mod.rgb.data(), sheet2_mod.width, sheet2_mod.height, 0.25}};
@@ -319,8 +306,7 @@ int main() {
       expect_log(log, "prompt=miss sheet=miss guide=hit sound=hit");
       check::require(!is_hit, "sheet 2 change must bust cache");
 
-      // encode-cache off (is_bypass=true) forces fresh encode on all 4 pieces.
-      log = logged([&] { is_hit = mcache.refresh(m_mod, gm, /*is_bypass=*/true).is_hit; });
+      log = logged([&] { is_hit = mcache.refresh(m_mod, gm, true).is_hit; });
       expect_counts("2-sheet bypass (--encode-cache off)", mc, 3, 3, 2, 2);
       expect_log(log, "prompt=miss sheet=miss guide=miss sound=miss");
       check::require(!is_hit, "bypass must report miss");

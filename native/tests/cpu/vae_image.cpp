@@ -1,5 +1,3 @@
-// CPU unit tests for --image-vae CLI parsing, auto-discovery priority (Ostris > MiniMax > fallback),
-// serve JSON parsing, doctor reporting, and MiniMaxH3ImageVAE safetensors header detection.
 #include "check.h"
 #include "core/os.h"
 #include "core/safetensors.h"
@@ -7,8 +5,6 @@
 #include "engine/options.h"
 #include "models/h3/image_vae.h"
 #include "serve.h"
-
-#include <cuda_fp16.h>
 
 #include <filesystem>
 #include <fstream>
@@ -25,7 +21,6 @@ engine::Options parse_opts(std::vector<std::string_view> pairs, engine::Options 
 
 int main() {
   return check::run("vae_image", [] {
-    // 1. Default and explicit --image-vae option parsing
     {
       const engine::Options def{};
       require(def.image_vae == "auto", "default image_vae must be auto");
@@ -40,7 +35,6 @@ int main() {
       require(custom.image_vae == "custom_image_vae.safetensors", "explicit image_vae filename");
     }
 
-    // 2. serve JSON parsing for "image_vae"
     {
       const cli::RenderJob job = cli::parse_render_json(
           R"({"refs":[],"prompt":"a portrait","frames":1,"image_vae":"off","out":"/tmp/out.png"})");
@@ -55,7 +49,6 @@ int main() {
       require(bad.find("image_vae") != std::string::npos, "non-string image_vae must error: " + bad);
     }
 
-    // 3. Auto-discovery priority: Ostris > Official MiniMax > empty fallback
     const fs::path base = fs::temp_directory_path() / ("h3_test_img_vae_" + std::to_string(os::process_id()));
     struct Guard {
       fs::path p;
@@ -77,7 +70,6 @@ int main() {
     std::ofstream(ostris) << "x";
     require(engine::find_default_image_vae(base) == ostris, "auto prefers ostris over official minimax");
 
-    // 4. Doctor formatting & JSON output include image_vae
     {
       cli::DoctorReport r{};
       r.models_dir = base;
@@ -91,7 +83,6 @@ int main() {
       require(j["models"]["image_vae"] == "ostris_h3_image_vae_fp16.safetensors", "doctor JSON image_vae");
     }
 
-    // 5. Real safetensors metadata inspection (header-only)
     const fs::path default_models = check::models_dir();
     const fs::path real_official = default_models.empty() ? fs::path{} : (default_models / "vae" / engine::minimax_image_vae_file);
     if (fs::is_regular_file(real_official)) {

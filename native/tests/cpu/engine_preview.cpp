@@ -1,8 +1,5 @@
-// CPU unit tests for CLI live first-frame preview HUD (--preview on|off|auto, 3x24 latent-to-RGB matrix,
-// bilinear resize & aspect grid, half-block TrueColor ANSI encoder, Sfumato bar, and 5-line monochrome HUD).
 #include "check.h"
 #include "engine/options.h"
-// Single-file test target links h3_engine only; include preview.cpp directly to test real HUD code.
 #include "preview.cpp"
 
 #ifndef _WIN32
@@ -75,7 +72,6 @@ void test_preview_option_and_tty() {
   const std::string bad = check::error_of([] { (void)parse_opts({"preview=bogus"}); });
   require(bad.find("preview") != std::string::npos, "bad preview must name option: " + bad);
 
-  // Mode resolution (0=auto, 1=on, 2=off)
   require(cli::is_preview_enabled(0, true, "xterm-256color"), "auto on TTY -> enabled");
   require(!cli::is_preview_enabled(0, false, "xterm-256color"), "auto on pipe -> disabled");
   require(!cli::is_preview_enabled(0, true, "dumb"), "auto on TERM=dumb -> disabled");
@@ -97,14 +93,12 @@ void test_latent_to_rgb_matrix() {
   std::vector<float> z0(std::size_t(24) * HW, 0.0f);
   std::vector<std::uint8_t> rgb(std::size_t(HW) * 3, 0);
 
-  // Zero latent -> exact rounded bias (+145.88, +138.97, +130.38 -> 146, 139, 130)
   cli::project_latent_rgb(z0.data(), H, W, rgb.data());
   for (int i = 0; i < HW; ++i) {
     require(rgb[i * 3 + 0] == 146 && rgb[i * 3 + 1] == 139 && rgb[i * 3 + 2] == 130,
             "zero latent must match rounded kLatentToRgbBias");
   }
 
-  // Deterministic multi-channel latent covering all 24 channels + clamping extremes vs FP64 oracle
   for (int c = 0; c < 24; ++c) {
     for (int y = 0; y < H; ++y) {
       for (int x = 0; x < W; ++x) {
@@ -118,7 +112,6 @@ void test_latent_to_rgb_matrix() {
   }
   cli::project_latent_rgb(z0.data(), H, W, rgb.data());
 
-  // Independent FP64 oracle verification
   for (int idx = 0; idx < HW; ++idx) {
     for (int ch = 0; ch < 3; ++ch) {
       double acc = double(cli::kLatentToRgbBias[ch]);
@@ -155,7 +148,6 @@ void test_grid_and_resize() {
   const cli::PreviewGrid narrow = cli::preview_grid(82, 46, 74);
   require(narrow.cols + 2 + 56 <= 74, "narrow terminal shrinks preview to prevent wrap");
 
-  // Bilinear resize preserves constant image and interpolates midpoint
   std::vector<std::uint8_t> src = {
       0, 100, 200,  200, 100, 0,
       0, 100, 200,  200, 100, 0,
@@ -164,9 +156,7 @@ void test_grid_and_resize() {
   cli::resize_rgb(src.data(), 2, 2, dst.data(), 1, 1);
   require(dst[0] == 100 && dst[1] == 100 && dst[2] == 100, "bilinear midpoint exact");
 
-  // Gamma-accurate sRGB linear-light box-filter downsampling
   {
-    // 1. Constant color round-trips identically for every channel value
     std::vector<std::uint8_t> solid(16 * 16 * 3);
     for (int i = 0; i < 16 * 16; ++i) {
       solid[std::size_t(i) * 3 + 0] = 37;
@@ -182,7 +172,6 @@ void test_grid_and_resize() {
               "sRGB box downsample preserves constant color exactly");
     }
 
-    // 2. 50/50 black & white checkerboard averages to 0.5 linear light -> sRGB ~188 (NOT naive gamma-space 128!)
     std::vector<std::uint8_t> checker(4 * 4 * 3, 0);
     for (int y = 0; y < 4; ++y) {
       for (int x = 0; x < 4; ++x) {
@@ -196,7 +185,6 @@ void test_grid_and_resize() {
     require(avg[0] == 188 && avg[1] == 188 && avg[2] == 188,
             "sRGB linear-light 50% average must be 188, got " + std::to_string(avg[0]));
 
-    // 3. Sharp vertical split (left red, right blue) stays razor-sharp at exact boundary
     std::vector<std::uint8_t> split(16 * 8 * 3, 0);
     for (int y = 0; y < 8; ++y) {
       for (int x = 0; x < 16; ++x) {
@@ -271,7 +259,6 @@ void test_kitty_graphics() {
   require(cli::supports_kitty_graphics("kitty", "", "", "tmux-256color", "", "/tmp/tmux", ""),
           "TELA_PREVIEW_PROTO=kitty still overrides TMUX");
 
-  // Aspect-preserving max-256px Kitty bitmap sizing
   require(cli::kitty_preview_size(1088, 1472) == std::pair<int, int>(189, 256), "3:4 portrait -> 189x256");
   require(cli::kitty_preview_size(1280, 720) == std::pair<int, int>(256, 144), "16:9 landscape -> 256x144");
   require(cli::kitty_preview_size(1024, 1024) == std::pair<int, int>(256, 256), "square -> 256x256");
@@ -314,7 +301,6 @@ void test_kitty_graphics() {
 }
 
 void test_halfblock_ansi() {
-  // 2x2 RGB24 image: top row (10,20,30), (40,50,60); bottom row (70,80,90), (100,110,120)
   const std::vector<std::uint8_t> rgb = {
       10, 20, 30,   40, 50, 60,
       70, 80, 90,   100, 110, 120,
@@ -385,8 +371,8 @@ void test_full_hud_layout() {
   s.encode_ms = 1900.0;
   s.dit_ms = 12700.0;
 
-  const std::string first = cli::format_hud(s, ph.data(), grid.rows, grid.cols, 100, /*is_redraw=*/false);
-  const std::string redraw = cli::format_hud(s, ph.data(), grid.rows, grid.cols, 100, /*is_redraw=*/true);
+  const std::string first = cli::format_hud(s, ph.data(), grid.rows, grid.cols, 100, false);
+  const std::string redraw = cli::format_hud(s, ph.data(), grid.rows, grid.cols, 100, true);
   require(first.starts_with("\x1b[?25l"), "first frame hides cursor");
   require(redraw.starts_with("\x1b[" + std::to_string(grid.rows) + "A\r"), "redraw moves cursor up exact rows");
 
@@ -398,7 +384,6 @@ void test_full_hud_layout() {
   }
   require(plain.find("\xe2\x96\x91\xe2\x96\x92\xe2\x96\x93\xe2\x96\x88 tela  0.92 MP \xc2\xb7 73f \xc2\xb7 RTX 4090 (sm_89) \xc2\xb7 W4A4") != std::string::npos,
           "line 1 Sfumato tela lockup: " + plain);
-  // Warm monochrome Sfumato mark & bar tokens (ZERO cinnabar red)
   require(first.find("\x1b[38;2;132;127;122m\xe2\x96\x91") != std::string::npos, "HUD mark smoke-500");
   require(first.find("\x1b[38;2;244;239;231m\xe2\x96\x88") != std::string::npos, "HUD mark/bar bone-100");
   for (const char* cinnabar : {"238;75;43", "247;111;77", "204;54;30"}) {
@@ -410,7 +395,6 @@ void test_full_hud_layout() {
   require(plain.find("spark 20% · 3.5 s/step · 424 TOPS") != std::string::npos, "line 4 compute + live TOPS");
   require(plain.find("→ crush.mp4  (enc 1.9 s · dit 12.7 s · dec --)") != std::string::npos, "line 5 output + timings");
 
-  // Streaming ring mode + done phase + tight terminal width never wraps
   s.phase = cli::HudPhase::done;
   s.resident_blocks = 19;
   s.stream_bytes = std::size_t(7) * 1000 * 1000 * 1000;
@@ -438,9 +422,8 @@ int main() {
     test_halfblock_ansi();
     test_sfumato_bar();
     test_full_hud_layout();
-    // H3_STAGE_CALIBRATE formatting (warm monochrome Sfumato bar, ETA, cache key label, plain ASCII fallback)
     {
-      const std::string cal_col = cli::format_calibrate_line(28, 50, 5.2, "a1b2c3d4", /*is_colour=*/true, 24);
+      const std::string cal_col = cli::format_calibrate_line(28, 50, 5.2, "a1b2c3d4", true, 24);
       const std::string cal_plain = strip_ansi(cal_col);
       require(cal_plain.starts_with("\xe2\x96\x91\xe2\x96\x92\xe2\x96\x93\xe2\x96\x88 calibrate  "), "cal prefix: " + cal_plain);
       require(cal_plain.find("28/50 blocks \xc2\xb7 5.2 s / ~9 s \xc2\xb7 a1b2c3d4") != std::string::npos,
@@ -453,7 +436,7 @@ int main() {
       require(cal_done.find("50/50 blocks \xc2\xb7 9.1 s \xc2\xb7 cached") != std::string::npos,
               "cal done cached: " + cal_done);
 
-      const std::string cal_ascii = cli::format_calibrate_line(10, 50, 2.0, "deadbeef", /*is_colour=*/false, 24);
+      const std::string cal_ascii = cli::format_calibrate_line(10, 50, 2.0, "deadbeef", false, 24);
       require(cal_ascii.find('') == std::string::npos &&
                   cal_ascii == ".:=# calibrate  10/50 blocks | 2.0 s / ~10 s | deadbeef",
               "cal plain ASCII fallback: " + cal_ascii);

@@ -1,11 +1,7 @@
 #include "check.h"
-// vae::fit_guide and fit_sheet give the reference's bytes: crush's first 8 guide frames through ImageScale "area" and the
-// H3 node's Lanczos, and the sheet through the Lanczos, made by the reference's own code (native/tools/capture/vae_fit_golden.py, branch
-// r3vae) into $H3_DATA/r3vae/fit.
 #include "models/h3/video_vae.h"
 
 #include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -24,14 +20,14 @@ std::vector<std::uint8_t> load(const std::string& name) {
   return {std::istreambuf_iterator<char>(f), {}};
 }
 
-bool same(const char* what, const std::vector<std::uint8_t>& ours, const std::vector<std::uint8_t>& ref) {
+void same(const char* what, const std::vector<std::uint8_t>& ours, const std::vector<std::uint8_t>& ref) {
   std::size_t differ = ours.size() == ref.size() ? 0 : ref.size();
   for (std::size_t i = 0; i < ref.size() && i < ours.size(); ++i) differ += ours[i] != ref[i];
   std::printf("%s: %zu of %zu bytes differ\n", what, differ, ref.size());
-  return differ == 0;
+  check::require(differ == 0, what);
 }
 
-bool check_fit_cover() {
+void check_fit_cover() {
   constexpr int w_in = 160, h_in = 80, w_out = 64, h_out = 64;
   std::vector<std::uint8_t> wide(std::size_t(h_in) * w_in * 3, 0);
   for (int y = 0; y < h_in; ++y)
@@ -41,12 +37,9 @@ bool check_fit_cover() {
       wide[(std::size_t(y) * w_in + x) * 3 + 2] = 50;
     }
   const auto wide_out = h3::vae::fit_cover(wide.data(), w_in, h_in, w_out, h_out);
-  for (std::size_t i = 0; i < std::size_t(h_out) * w_out; ++i) {
-    if (wide_out[i * 3 + 0] != 200 || wide_out[i * 3 + 1] != 100 || wide_out[i * 3 + 2] != 50) {
-      std::printf("fit_cover wide crop leaked border pixel at %zu\n", i);
-      return false;
-    }
-  }
+  for (std::size_t i = 0; i < std::size_t(h_out) * w_out; ++i)
+    check::require(wide_out[i * 3 + 0] == 200 && wide_out[i * 3 + 1] == 100 && wide_out[i * 3 + 2] == 50,
+                   "fit_cover wide crop leaked border pixel at " + std::to_string(i));
 
   constexpr int tw = 80, th = 160;
   std::vector<std::uint8_t> tall(std::size_t(th) * tw * 3, 0);
@@ -57,33 +50,26 @@ bool check_fit_cover() {
       tall[(std::size_t(y) * tw + x) * 3 + 2] = 90;
     }
   const auto tall_out = h3::vae::fit_cover(tall.data(), tw, th, w_out, h_out);
-  for (std::size_t i = 0; i < std::size_t(h_out) * w_out; ++i) {
-    if (tall_out[i * 3 + 0] != 30 || tall_out[i * 3 + 1] != 180 || tall_out[i * 3 + 2] != 90) {
-      std::printf("fit_cover tall crop leaked border pixel at %zu\n", i);
-      return false;
-    }
-  }
+  for (std::size_t i = 0; i < std::size_t(h_out) * w_out; ++i)
+    check::require(tall_out[i * 3 + 0] == 30 && tall_out[i * 3 + 1] == 180 && tall_out[i * 3 + 2] == 90,
+                   "fit_cover tall crop leaked border pixel at " + std::to_string(i));
   const auto eq_cover = h3::vae::fit_cover(tall_out.data(), w_out, h_out, w_out, h_out);
   const auto eq_sheet = h3::vae::fit_sheet(tall_out.data(), w_out, h_out, w_out, h_out);
-  if (eq_cover != eq_sheet) {
-    std::printf("fit_cover equal aspect differed from fit_sheet\n");
-    return false;
-  }
+  check::require(eq_cover == eq_sheet, "fit_cover equal aspect differed from fit_sheet");
   std::printf("fit_cover: wide, tall, and equal-aspect center crops ok\n");
-  return true;
 }
 
 }  // namespace
 
 int main() {
-  if (!check_fit_cover()) return 1;
-  if (!std::filesystem::exists(data() / "guide_fit.u8")) {
-    std::printf("missing %s\n", data().string().c_str());
-    return 77;
-  }
-  const auto guide = load("guide_in.u8"), sheet = load("sheet_in.u8");
-  bool ok = same("guide feed (area)", h3::vae::fit_guide(guide.data(), 8, 720, 1280, 368, 656, 368, 656), load("guide_fed.u8"));
-  ok &= same("guide canvas (area, Lanczos)", h3::vae::fit_guide(guide.data(), 8, 720, 1280, 368, 656, 384, 640), load("guide_fit.u8"));
-  ok &= same("sheet canvas (Lanczos)", h3::vae::fit_sheet(sheet.data(), 2836, 3544, 864, 1088), load("sheet_fit.u8"));
-  return ok ? 0 : 1;
+  return check::run("vae_fit", [] {
+    check_fit_cover();
+    const std::filesystem::path guide_fit = data() / "guide_fit.u8";
+    if (!std::filesystem::exists(guide_fit)) throw check::Skip{"missing " + guide_fit.string()};
+    const auto guide = load("guide_in.u8"), sheet = load("sheet_in.u8");
+    same("guide feed (area)", h3::vae::fit_guide(guide.data(), 8, 720, 1280, 368, 656, 368, 656), load("guide_fed.u8"));
+    same("guide canvas (area, Lanczos)", h3::vae::fit_guide(guide.data(), 8, 720, 1280, 368, 656, 384, 640),
+         load("guide_fit.u8"));
+    same("sheet canvas (Lanczos)", h3::vae::fit_sheet(sheet.data(), 2836, 3544, 864, 1088), load("sheet_fit.u8"));
+  });
 }

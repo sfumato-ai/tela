@@ -36,36 +36,6 @@ using namespace h3;
 using check::error_of;
 using check::require;
 
-struct TempDir {
-  fs::path dir;
-  explicit TempDir(const char* suffix) {
-    dir = fs::temp_directory_path() / ("h3_test_" + std::string(suffix) + "_" + std::to_string(os::process_id()));
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir);
-  }
-  ~TempDir() {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-  }
-};
-
-struct EnvGuard {
-  std::string name;
-  std::string prev;
-  bool had_prev = false;
-  EnvGuard(std::string key, const std::string& val) : name(std::move(key)) {
-    prev = os::env_var(name.c_str());
-    had_prev = !prev.empty();
-    if (val.empty()) os::unset_env(name.c_str());
-    else os::set_env(name.c_str(), val.c_str());
-  }
-  ~EnvGuard() {
-    if (had_prev) os::set_env(name.c_str(), prev.c_str());
-    else os::unset_env(name.c_str());
-  }
-};
-
 void write_bytes(const fs::path& p, const std::vector<std::uint8_t>& data) {
   fs::create_directories(p.parent_path());
   std::ofstream f(p, std::ios::binary | std::ios::trunc);
@@ -192,7 +162,7 @@ void test_act_scales_resolution(const fs::path& dir) {
   require(got_img == img_scales && !fallback, "H3-Image must pick adjacent h3-image-act-scales.safetensors");
 
   {
-    EnvGuard g1("TELA_MODELS", empty_models.string());
+    check::EnvGuard g1("TELA_MODELS", empty_models.string());
     fallback = true;
     const fs::path got_img_bundled = quant::resolve_act_scales({}, ckpt_no_img, img_spec, &fallback);
     require(got_img_bundled.filename() == "h3-image-act-scales.safetensors" && !fallback,
@@ -438,7 +408,7 @@ void test_reload_and_guards() {
 
 int main() {
   return check::run("model_nvfp4_cache", [] {
-    TempDir tmp("nvfp4_cache");
+    check::ScratchDir tmp("nvfp4_cache");
     test_checkpoint_detection(tmp.dir);
     test_act_scales_resolution(tmp.dir);
     test_cache_key_sensitivity(tmp.dir);

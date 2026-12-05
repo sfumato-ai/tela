@@ -1,4 +1,3 @@
-// H3 presentation (present for sheet + clip, and rope) against ComfyUI's reference goldens on crush 0.5 MP and 0.92 MP.
 #include "check.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/common/tokenizer.h"
@@ -19,11 +18,6 @@
 namespace {
 
 using namespace h3::text_encoder;
-
-std::filesystem::path repo(const std::filesystem::path& relative) {
-  return std::filesystem::weakly_canonical(std::filesystem::path(__FILE__)).parent_path().parent_path().parent_path().parent_path() /
-         relative;
-}
 
 std::string read_text(const std::filesystem::path& path) {
   std::ifstream in(path);
@@ -59,7 +53,6 @@ void check_crush_case(const Tokenizer& tok, const std::string& name, const nlohm
   check::require(int(prefix.ids.size()) == ref_prefix_rows, name + ": prefix rows mismatch");
   check::require(int(prefix.ids.size() + tail.ids.size()) == ref_seq_len, name + ": total rows mismatch");
 
-  // Concatenate prefix + clip and compare ids, tags, grids, vision row indices, and MRoPE positions.
   const auto ref_ids = ref.at("ids").get<std::vector<std::int32_t>>();
   const auto ref_tags = ref.at("tags").get<std::vector<std::uint8_t>>();
   const auto ref_pos = ref.at("positions").get<std::vector<std::vector<int>>>();
@@ -103,9 +96,8 @@ void check_crush_case(const Tokenizer& tok, const std::string& name, const nlohm
     }
   }
 
-  // Check rope() against the 64 sampled rows: 63/64 pairs have identical inv_freq to PyTorch CPU and must
-  // match within 1 FP32 ULP; pair 19 differs by 1 ULP in inv_freq (glibc powf rounds 5e6^(38/128) to 97.4443665 vs
-  // PyTorch CPU SLEEF's 97.4443588, measured max abs diff 9.54e-7 across crush).
+  // Check rope(): 63/64 pairs must match within 1 FP32 ULP; pair 19 differs by 1 ULP in inv_freq (glibc powf rounds
+  // 5e6^(38/128) to 97.4443665 vs PyTorch CPU SLEEF's 97.4443588, measured max abs diff 9.54e-7 across crush).
   const std::vector<float2> p_rope = rope(prefix);
   const std::vector<float2> t_rope = rope(tail);
   constexpr int pairs = head_dim / 2;
@@ -140,9 +132,9 @@ void check_crush_case(const Tokenizer& tok, const std::string& name, const nlohm
 
 int main() {
   return check::run("text_encoder_tokens", [] {
-    const Tokenizer tok(repo("native/assets/qwen2-tokenizer"), h3_added_tokens());
-    const auto prompt_path = repo("eval/clips/crush-prompt.txt");
-    const auto goldens_path = repo("results/R3-TE/tokens-goldens.json");
+    const Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"), h3_added_tokens());
+    const auto prompt_path = check::repo("eval/clips/crush-prompt.txt");
+    const auto goldens_path = check::repo("results/R3-TE/tokens-goldens.json");
     if (!std::filesystem::exists(prompt_path)) throw check::Skip{"missing " + prompt_path.string()};
     if (!std::filesystem::exists(goldens_path)) throw check::Skip{"missing " + goldens_path.string()};
     const std::string crush_prompt = read_text(prompt_path);
@@ -152,7 +144,6 @@ int main() {
       check_crush_case(tok, name, goldens.at(name), crush_prompt);
     }
 
-    // Edge cases: soundtrack=false, escaped parens "\(" / "\)", and empty guide (omits "<Video 1>: ").
     const Tokens no_audio = present(tok, Clip{.prompt = R"(a \(test\) prompt)", .guide = {}, .has_soundtrack = false}, 10, 5.0f);
     const std::vector<std::int32_t> want_no_audio = tok.encode("a (test) prompt");
     check::require(no_audio.ids == want_no_audio, "has_soundtrack=false or escaped parens mismatch");
@@ -163,7 +154,6 @@ int main() {
       check::require(no_audio.positions[r] == 5.0f + float(r), "text-only clip position mismatch");
     }
 
-    // Multi-picture presentation: <Picture 1>: <span1><Picture 2>: <span2><Picture 3>: <span3> + clip MRoPE positions.
     {
       const Picture p1{nullptr, 128, 96};   // 8x6 patches -> 4x3 = 12 merged vision rows, len_max = 4
       const Picture p2{nullptr, 64, 160};   // 4x10 patches -> 2x5 = 10 merged vision rows, len_max = 5
@@ -226,7 +216,6 @@ int main() {
       got_ids.insert(got_ids.end(), tail.ids.begin(), tail.ids.end());
       check::require(got_ids == want_ids, "3-picture + clip ids mismatch");
 
-      // Reference qwen2vl_mrope_position_ids (mirrors comfy/text_encoders/qwen_vl.py directly).
       std::array<std::vector<float>, 3> ref_pos;
       for (auto& axis : ref_pos) axis.assign(total_rows, 0.f);
       for (int r = 0; r < all_spans[0].start; ++r) ref_pos[0][r] = ref_pos[1][r] = ref_pos[2][r] = float(r);

@@ -1,8 +1,3 @@
-// pack on package 01's real capture. The encoder outputs the capture holds (text states, the conditioning latents, the
-// sound) go in; the request that comes out must have the capture's layout and conditioning exactly, and noises that are
-// statistically ComfyUI's (the bits differ by design). The layout, positions, text, preserved audio, sigmas, scalars and
-// masks are compared byte for byte; the condition rows differ only by their noise augmentation (0.1 % noise), so their
-// distance is bounded from above (nothing else moved) and from below (the augmentation is there).
 #include "check.h"
 #include "core/safetensors.h"
 #include "engine/request.h"
@@ -55,9 +50,6 @@ Moments moments(const std::vector<float>& x) {
   return {mean, std::sqrt(m2), m4 / (m2 * m2) - 3.0};
 }
 
-// A row of the patch grid reads (channel, dy, dx) down its 96 columns and (frame, y, x) across rows, the order the
-// model's own embed kernel patchifies in (models/h3/kernels/dit_embed.cu). This is that order read backwards, to get from the capture's
-// conditioning rows back to the latents an encoder hands over.
 std::vector<float> unpatchify(const float* rows, int t, int h, int w) {
   std::vector<float> latent(std::size_t(24) * t * h * w);
   for (int c = 0; c < 24; ++c)
@@ -68,7 +60,6 @@ std::vector<float> unpatchify(const float* rows, int t, int h, int w) {
   return latent;
 }
 
-// A request as write_request puts it on disk: one comparison for every field at once.
 std::string bytes_of(const model::Request& request) {
   const std::filesystem::path file = check::scratch("pack.safetensors");
   engine::write_request(request, file);
@@ -225,7 +216,6 @@ int main() {
     const Safetensors captured(file);
     const model::Request ref = engine::read_request(file);
 
-    // The encoder outputs, as the capture holds them.
     engine::Encoded encoded;
     encoded.prompt = {ref.text, ref.layout.tags};
     const layout::Segment *sheet = nullptr, *guide = nullptr;
@@ -235,8 +225,6 @@ int main() {
     const int sheet_rows = sheet->end - sheet->begin;
     encoded.sheet = {unpatchify(ref.cond_video.data(), 1, sheet->h * 2, sheet->w * 2), sheet->h * 2, sheet->w * 2};
     encoded.guide = {unpatchify(ref.cond_video.data() + std::size_t(sheet_rows) * 96, guide->t, guide->h * 2, guide->w * 2), guide->t, guide->h * 2, guide->w * 2};
-    // The preserved audio is carried at audio_scale (4); the sound the encoder gives is the unscaled latent. The reference is
-    // a separate encode (the clip centre-cropped), so it comes from the capture's reference rows, [2 · steps, 32] back to [32, 2, steps].
     encoded.sound.target = check::read<float>(captured, "clean_audio");
     for (float& v : encoded.sound.target) v /= 4.f;
     encoded.sound.target_t = ref.audio_t;
@@ -246,7 +234,6 @@ int main() {
       for (int k = 0; k < encoded.sound.reference_t; ++k)
         for (int c = 0; c < 32; ++c) encoded.sound.reference[(std::size_t(c) * 2 + s) * encoded.sound.reference_t + k] = ref.cond_audio[(std::size_t(s) * encoded.sound.reference_t + k) * 32 + c];
 
-    // The crush clip as ffprobe reports it, a 2836x3544 sheet, and the 3 s of 48 kHz sound the H3 node reads.
     float sound_sample = 0;
     h3_inputs inputs{};
     inputs.guide_frames = 73, inputs.guide_width = 720, inputs.guide_height = 1280, inputs.guide_fps = 24.f;
@@ -259,7 +246,6 @@ int main() {
 
     const model::Request r = engine::pack(encoded, inputs, settings);
 
-    // The layout: segments, positions, tags, the engine's row order.
     check::require(r.layout.rows == ref.layout.rows && r.layout.reusable_begin == ref.layout.reusable_begin, "layout: rows or reusable_begin differ");
     check::require(r.layout.segments.size() == ref.layout.segments.size(), "layout: segment count differs");
     for (std::size_t i = 0; i < ref.layout.segments.size(); ++i) {
@@ -270,9 +256,7 @@ int main() {
     check::require(same(r.layout.tags, ref.layout.tags) && same(r.layout.engine_row, ref.layout.engine_row), "layout: tags or engine_row differ");
     std::printf("layout: %d rows, %zu segments, %zu positions equal the capture's bit for bit\n", r.layout.rows, r.layout.segments.size(), r.layout.positions.size() / 3);
 
-    // The conditioning.
     check::require(same(r.text, ref.text), "text differs");
-    // The reference rows are the reference latent as it is, and not the first steps of the target's: those are another encode, far from the capture's.
     check::require(same(r.cond_audio, ref.cond_audio), "cond_audio differs from the capture's reference rows");
     const std::vector<float> clean = check::read<float>(captured, "clean_audio");
     const int steps = encoded.sound.reference_t, total = ref.audio_t;
@@ -286,10 +270,8 @@ int main() {
     const double cond_distance = rel_l2(r.cond_video, ref.cond_video);
     std::printf("cond_video: %zu rows, rel L2 to the capture %.3e (augmentation noise 0.001 of unit noise on rows of rms 1.10)\n", r.cond_video.size() / 96, cond_distance);
     check::require(r.cond_video.size() == ref.cond_video.size(), "cond_video has another size than the capture's");
-    // Both are 0.999 · row + 0.001 · noise: the same row twice, and the capture's own noise taken for a part of the row, give 0.001 · sqrt(1 + 1/rms²) = 1.3e-3.
     check::require(cond_distance > 5e-4 && cond_distance < 2e-3, "cond_video: rel L2 " + std::to_string(cond_distance) + " is outside the noise-augmentation band (5e-4, 2e-3)");
 
-    // Everything else as the capture has it.
     check::require(r.visual_aug == ref.visual_aug && r.audio_aug == ref.audio_aug && r.audio_scale == ref.audio_scale, "scalars differ");
     check::require(r.video_t == ref.video_t && r.video_h == ref.video_h && r.video_w == ref.video_w && r.audio_t == ref.audio_t, "latent sizes differ");
     check::require(r.shift_video == ref.shift_video && r.shift_audio == ref.shift_audio && r.sampler == ref.sampler, "shifts or sampler differ");
@@ -301,14 +283,12 @@ int main() {
     check::require(r.step_noise_video.size() == ref.step_noise_video.size() && r.step_noise_audio.size() == ref.step_noise_audio.size(), "step noise counts differ");
     check::require(same(r.video, r.noise_video) && same(r.audio, r.noise_audio), "x0 is not the noise at sigma 1");
 
-    // The noises: same shape, ComfyUI's statistics. Independent unit noises sit sqrt(2) apart in relative L2.
     expect_stats("noise_video", r.noise_video, 0.005, 0.004, 0.03);
     expect_stats("noise_audio", r.noise_audio, 0.06, 0.04, 0.2);
     expect_stats("step_noise_video[4]", r.step_noise_video.back(), 0.005, 0.004, 0.03);
     const double video_distance = rel_l2(r.noise_video, ref.noise_video), step_distance = rel_l2(r.step_noise_video[0], ref.step_noise_video[0]);
     std::printf("noise_video rel L2 to the capture's %.4f, step 0 %.4f (independent unit noises: 1.4142)\n", video_distance, step_distance);
     check::require(std::abs(video_distance - std::sqrt(2.0)) < 0.01 && std::abs(step_distance - std::sqrt(2.0)) < 0.01, "the noise is not a unit normal like the capture's");
-    // No two draws share values: every pair of streams is uncorrelated to within 5 standard errors.
     const double bar = 5 / std::sqrt(double(r.noise_video.size()));
     double worst = std::abs(correlation(r.noise_video, r.step_noise_video[0]));
     for (std::size_t i = 0; i < r.step_noise_video.size(); ++i) {
@@ -318,7 +298,6 @@ int main() {
     std::printf("video streams: worst pairwise correlation %.4f (bar %.4f)\n", worst, bar);
     check::require(worst < bar, "two noise streams are correlated");
 
-    // The same inputs give the same request; another seed gives another noise on the same layout; and the file format accepts it.
     const std::string first = bytes_of(r);
     check::require(first == bytes_of(engine::pack(encoded, inputs, settings)), "the same inputs gave two different requests");
     h3_inputs other = inputs;
@@ -332,7 +311,6 @@ int main() {
     std::filesystem::remove(written);
     check::require(same(back.noise_video, r.noise_video) && same(back.cond_video, r.cond_video) && back.layout.rows == r.layout.rows, "write_request then read_request changed the request");
 
-    // Pieces that do not fit the inputs are refused, naming the piece.
     const auto error_with = [&](engine::Encoded e, const engine::PackSettings& s, h3_inputs in) { return check::error_of([&] { engine::pack(e, in, s); }); };
     engine::Encoded bad = encoded;
     bad.sheet.h -= 2, bad.sheet.latent.resize(std::size_t(24) * bad.sheet.h * bad.sheet.w);
@@ -348,7 +326,6 @@ int main() {
     silent.audio = nullptr;
     check::require(error_with(encoded, settings, silent).find("sound") != std::string::npos, "a render without the clip's sound is not refused");
 
-    // 1-sheet via Encoded::sheets + h3_inputs::sheets must be 100% bit-identical to legacy 1-sheet packing.
     {
       engine::Encoded enc_vec = encoded;
       enc_vec.sheets = {encoded.sheet};
@@ -361,7 +338,6 @@ int main() {
                      "1-sheet via sheets[] must be bit-identical to legacy 1-sheet");
     }
 
-    // 2-sheet packing: sequential ref_img segments at cursor, cursor+1, guide shifted by +1, independent noise aug.
     {
       const int s2_h = 32, s2_w = 32;  // 512x512 pixels -> 32x32 latents -> 16x16 = 256 patch rows
       engine::Sheet sheet2;
@@ -385,7 +361,6 @@ int main() {
       const int s2_rows = (s2_h / 2) * (s2_w / 2);
       const int guide_rows_n = encoded.guide.t * (encoded.guide.h / 2) * (encoded.guide.w / 2);
 
-      // Segments: text, ref_img(sheet1), ref_img(sheet2), ref_audio, ref_img(guide), audio, video.
       check::require(r_multi.layout.segments.size() == r.layout.segments.size() + 1, "2-sheet adds one ref_img segment");
       check::require(r_multi.layout.rows == r.layout.rows + s2_rows, "2-sheet total rows mismatch");
       check::require(r_multi.layout.segments[1].kind == Kind::ref_img && r_multi.layout.segments[1].t == 1 &&
@@ -405,26 +380,26 @@ int main() {
                                      req.layout.positions[std::size_t(er) * 3 + 2]};
       };
       for (int k = 0; k < s1_rows; ++k)
-        check::require(pos_of(r2, r2.layout.segments[1].begin + k)[0] == double(text_rows), "sheet 1 t coord");
+        check::require(pos_of(r_multi, r_multi.layout.segments[1].begin + k)[0] == double(text_rows), "sheet 1 t coord");
       for (int k = 0; k < s2_rows; ++k) {
-        const auto p = pos_of(r2, r2.layout.segments[2].begin + k);
+        const auto p = pos_of(r_multi, r_multi.layout.segments[2].begin + k);
         check::require(p[0] == double(text_rows) + 1.0, "sheet 2 t coord must be text_rows + 1");
         const int py = k / (s2_w / 2), px = k % (s2_w / 2);
         const double want_h = (double(py) * (1.0 / (s2_h / 2))) * 32.0;
         const double want_w = (double(px) * (1.0 / (s2_w / 2))) * 32.0;
         check::require(std::abs(p[1] - want_h) < 1e-12 && std::abs(p[2] - want_w) < 1e-12, "sheet 2 spatial coords");
       }
-      check::require(pos_of(r2, r2.layout.segments[3].begin)[0] == double(text_rows) + 2.0,
+      check::require(pos_of(r_multi, r_multi.layout.segments[3].begin)[0] == double(text_rows) + 2.0,
                      "ref_audio must start at text_rows + 2.0");
-      check::require(pos_of(r2, r2.layout.segments[4].begin)[0] == double(text_rows) + 2.0,
+      check::require(pos_of(r_multi, r_multi.layout.segments[4].begin)[0] == double(text_rows) + 2.0,
                      "guide must start at text_rows + 2.0");
-      check::require(pos_of(r2, r2.layout.segments[6].begin)[0] == pos_of(r, r.layout.segments[5].begin)[0] + 1.0,
+      check::require(pos_of(r_multi, r_multi.layout.segments[6].begin)[0] == pos_of(r, r.layout.segments[5].begin)[0] + 1.0,
                      "target video t must shift by +1.0 for 2 sheets");
 
-      check::require(r2.cond_video.size() == std::size_t(s1_rows + s2_rows + guide_rows_n) * 96, "cond_video size");
-      check::require(std::memcmp(r2.cond_video.data(), r.cond_video.data(), std::size_t(s1_rows) * 96 * sizeof(float)) == 0,
+      check::require(r_multi.cond_video.size() == std::size_t(s1_rows + s2_rows + guide_rows_n) * 96, "cond_video size");
+      check::require(std::memcmp(r_multi.cond_video.data(), r.cond_video.data(), std::size_t(s1_rows) * 96 * sizeof(float)) == 0,
                      "sheet 1 cond_video rows must match 1-sheet bit-for-bit");
-      check::require(std::memcmp(r2.cond_video.data() + std::size_t(s1_rows + s2_rows) * 96,
+      check::require(std::memcmp(r_multi.cond_video.data() + std::size_t(s1_rows + s2_rows) * 96,
                                  r.cond_video.data() + std::size_t(s1_rows) * 96,
                                  std::size_t(guide_rows_n) * 96 * sizeof(float)) == 0,
                      "guide cond_video rows must match 1-sheet bit-for-bit (independent RNG restart)");
@@ -442,9 +417,7 @@ int main() {
       std::printf("multi-sheet pack: 2 sheets (%d + %d rows), cursor=+1/+2, independent aug ok\n", s1_rows, s2_rows);
     }
 
-    // ---- Context-window temporal grid, Pyramid weights, and local vs global RoPE packing ----
     {
-      // Exact MiniMax-H3 5j+2 latent grid snapping
       check::require(engine::snap_window_tokens(39) == 12, "39f -> 12 tok");
       check::require(engine::snap_window_tokens(73) == 22, "73f -> 22 tok");
       check::require(engine::snap_window_tokens(90) == 27, "90f -> 27 tok");
@@ -453,7 +426,6 @@ int main() {
       check::require(engine::window_pixel_frames(42) == 141 && engine::window_audio_ticks(42) == 235, "W=42 AV-exact");
       check::require(engine::window_pixel_frames(27) == 90 && engine::window_audio_ticks(27) == 150, "W=27 AV-exact");
 
-      // Bypass on 3s (22 tok), 10.1s (72 tok), and 15.1s (107 tok) when 24 GiB available
       const std::size_t gb24 = std::size_t(23) << 30;
       const std::size_t gb12 = std::size_t(11) << 30;
       const std::size_t gb8 = std::size_t(7) << 30;
@@ -462,7 +434,6 @@ int main() {
       check::require(!engine::plan_windows(107, 604, 603, 0, 0, gb24, 46, 82).is_windowed(), "15.1s 24GB bypass");
       check::require(!engine::plan_windows(22, 122, 121, 0, 0, gb8, 46, 82).is_windowed(), "3s 8GB bypass");
 
-      // Auto-window 10.1s (72 tok) at 0.92 MP on 12 GB (W=27, S=15) and 8 GB (W=22, S=15)
       const engine::WindowPlan p12 = engine::plan_windows(72, 405, 404, 0, 0, gb12, 46, 82);
       check::require(p12.is_windowed() && p12.auto_windowed && p12.window_t == 27 && p12.stride_t == 15 && p12.overlap_t == 12,
                      "10.1s 12GB -> W=27 S=15 O=12");
@@ -470,7 +441,6 @@ int main() {
       check::require(p8.is_windowed() && p8.auto_windowed && p8.window_t == 22 && p8.stride_t == 15 && p8.overlap_t == 7,
                      "10.1s 8GB -> W=22 S=15 O=7");
 
-      // Auto-window 28s (202 tok, 685f) and 60s (422 tok, 1433f) on 24 GB -> W=42, S=30, O=12
       for (const auto& [tot_t, tot_a, tot_ra, want_wins] : std::array<std::array<int, 4>, 2>{
                {{202, 1142, 1141, 7}, {422, 2388, 2387, 14}}}) {
         const engine::WindowPlan pl = engine::plan_windows(tot_t, tot_a, tot_ra, 0, 0, gb24, 46, 82);
@@ -493,7 +463,6 @@ int main() {
         for (int a = 0; a < tot_a; ++a) check::require(cov_a[a] > 0.f, "every audio tick covered");
       }
 
-      // Verify split_prompt_for_windows on explicit " | " / " || " delimiters (never rewrites plain/structured prompts).
       const engine::WindowPlan p2 = engine::plan_windows(42, 235, 0, 90, 0, gb24, 46, 82);
       check::require(p2.windows.size() == 2, "141f with W=90 -> 2 windows");
       check::require(engine::split_prompt_for_windows("Plain unsplit prompt without delimiters", p2).empty(),
@@ -507,7 +476,6 @@ int main() {
       check::require(engine::split_prompt_for_windows("Line1\n(at 0.5 s) A | B\n(at 4.0 s) C", p2).empty(),
                      "multiline prompt without || is never silently rewritten");
 
-      // Pack a synthetic 52-token (175f) clip with W=27, S=15 (3 windows: 0, 15, 25) and verify both RoPE modes.
       const int long_f = 175, long_t = 52;
       h3_inputs lin = inputs;
       lin.guide_frames = long_f;
@@ -539,8 +507,6 @@ int main() {
         check::require(global_ctx.windows[wi].layout.rows == global_ctx.windows[0].layout.rows, "constant rows (global)");
       }
 
-      // Global RoPE: overlapping token t_glob = 15 (local 15 in w0, local 0 in w1) must share exact temporal RoPE coord,
-      // and Δt(target, guide) must stay invariant across windows.
       auto seg_t0 = [](const layout::Layout& lay, Kind k, int local_t, int spatial_cells) {
         for (const layout::Segment& seg : lay.segments) {
           if (seg.kind == k && (k != Kind::ref_img || seg.t > 1)) {
@@ -561,14 +527,12 @@ int main() {
                          seg_t0(global_ctx.windows[1].layout, Kind::ref_img, 0, gde_cells);
       check::require(std::abs(dt0 - dt1) < 1e-9, "global RoPE delta-t(target, guide) must stay invariant");
 
-      // Shared pre-augmented guide overlap rows must be bit-identical between w0 [15..27) and w1 [0..12).
       const std::size_t sheet_floats = std::size_t((lenc.sheet.h / 2) * (lenc.sheet.w / 2)) * 96;
       const std::size_t frame_floats = std::size_t(gde_cells) * 96;
       check::require(std::memcmp(local_ctx.windows[0].cond_video.data() + sheet_floats + 15 * frame_floats,
                                  local_ctx.windows[1].cond_video.data() + sheet_floats,
                                  12 * frame_floats * sizeof(float)) == 0,
                      "overlap augmented guide rows must be bit-identical");
-      // Windowed mode rejects unsupported CFG and non-uniform sparse guide dropping.
       {
         h3_inputs cfg_in = lin;
         cfg_in.cfg_scale = 2.0f;

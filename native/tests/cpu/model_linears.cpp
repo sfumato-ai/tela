@@ -1,5 +1,3 @@
-// The model's linear list against the checkpoint, lora::open's refusals, the factor sizes of the real LoRA files, and
-// seed_of against Python's comfy.utils.string_to_seed.
 #include "check.h"
 #include "lora/lora.h"
 #include "models/h3/dit.h"
@@ -19,7 +17,6 @@ const std::string key = "diffusion_model.blocks.0.attn.out_proj";  // A [128, 71
 
 using Tensors = std::vector<std::pair<std::string, TensorView>>;
 
-// What lora::open says about a file holding these tensors, or "" when it opens.
 std::string open_error(const std::string& file_name, const Tensors& tensors) {
   const std::filesystem::path file = check::scratch(file_name);
   write_safetensors(file, tensors);
@@ -47,7 +44,6 @@ int main() {
     for (const lora::Linear& linear : linears) keys.insert(linear.key);
     check::require(keys.size() == linears.size(), "linears(): a key appears twice");
 
-    // Every name exists in the checkpoint with its shape.
     const Safetensors checkpoint(check::checkpoint());
     for (const lora::Linear& linear : linears) {
       const std::string name = "model." + linear.key + ".weight";
@@ -68,7 +64,6 @@ int main() {
     for (const auto& path : {pika, slider})
       if (!std::filesystem::exists(path)) throw check::Skip{"missing " + path.string()};
 
-    // The real files open, and their factor sizes are the files' (both pieces are multiples of 256 bytes already).
     const lora::Stack stack = lora::open(std::vector<lora::File>{{pika, 1.f}, {slider, 1.5f}, {pika, 0.5f, lora::Apply::branch}}, linears);
     check::require(stack.files.size() == 3 && stack.maps.size() == 3, "open: one file and one map per --lora");
     const std::string qkv = "diffusion_model.blocks.0.attn.qkv_proj", fc1_49 = "diffusion_model.blocks.49.mlp.fc1";
@@ -78,7 +73,6 @@ int main() {
     check::require(lora::factor_bytes(stack, lora::Apply::fold, "diffusion_model.condition_proj") == 0, "no file patches condition_proj");
     check::require(lora::factor_bytes(lora::open(std::vector<lora::File>{{slider, 1.f}}, linears), lora::Apply::fold, qkv) == 0, "the slider has no block 0");
 
-    // The refusals, built from the Pika file's own factors.
     const Safetensors pika_file(pika);
     const TensorView &a = pika_file.at(key + ".lora_A.weight"), &b = pika_file.at(key + ".lora_B.weight");
     check::require(open_error("p10_ok.safetensors", {{key + ".lora_A.weight", a}, {key + ".lora_B.weight", b}}).empty(), "a valid factor pair was refused");
