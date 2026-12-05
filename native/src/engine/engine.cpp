@@ -870,13 +870,17 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
 void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out) {
   Codecs& codecs = ensure_codecs(e);
   ScopeGuard finish_decode{[&] { codecs.finish_decode(); }};
-  if (host_ram_tight_for(std::size_t(3) << 30)) release_dit_host_pins(e);
   const std::size_t decode_scratch =
       e.result.dwd_frames.empty()
           ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t, s.eff_pack.audio_mode)
           : ((s.eff_pack.audio_mode == AudioMode::generate && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
   if (decode_scratch > e.model.arena.capacity())
     ensure_vram(e, decode_scratch, std::size_t(256) << 20, "decode_vram");
+  // Sampling is over, and ensure_vram() above re-locks the DiT tail via set_resident(). Drop that lock
+  // unconditionally before the VAE staging needs the pages: the host shadow contents are untouched and
+  // the next sample re-pins through pin_host_tail(). A "tight" check here misses the common 32 GiB case,
+  // where ~11 GiB is still free at decode entry but the ~2.3 GiB VAE mirror plus staging then exhausts it.
+  release_dit_host_pins(e);
   if (s.relay.fn) {
     s.relay.base.dit_ms = e.result.refiner_ms + std::accumulate(e.result.step_ms.begin(), e.result.step_ms.end(), 0.0);
     s.relay.emit(H3_STAGE_DECODE_START);
