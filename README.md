@@ -20,7 +20,7 @@ Bare-metal C++20 and CUDA inference for MiniMax-H3 video, audio, and 16 MP still
 
 **Agents do not connect nodes with wires. They run code.**
 
-Most open-source video and image generation still lives inside Python node graphs designed for dragging wires by hand. `tela` is a zero-Python, single-binary C++20 and CUDA inference engine for the [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) model family (`Ref2VA`, `FL2VA`, [MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image), and [pi-H3](https://arxiv.org/abs/2611.22287)) with predictable CLI flags, a persistent HTTP server, and an [agent skill](skills/tela/SKILL.md).
+Most open-source video and image generation still lives inside Python node graphs designed for dragging wires by hand. `tela` is a zero-Python, single-binary C++20 and CUDA inference engine for the [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) model family (`Ref2VA`, `FL2VA`, `Viggle Remake`, [MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image), and [pi-H3](https://arxiv.org/abs/2611.22287)) with predictable CLI flags, a persistent HTTP server, and an [agent skill](skills/tela/SKILL.md).
 
 | Live RTX 4090 CLI HUD · Still | Live RTX 4090 CLI HUD · Video |
 |:---:|:---:|

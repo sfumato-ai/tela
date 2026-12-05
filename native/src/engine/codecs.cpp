@@ -397,6 +397,8 @@ void Codecs::start_prep(const h3_inputs& in, const Geometry& g, bool need_guide,
   clear_prep();
   if (need_guide && in.guide && g.guide_frames > 0) {
     impl_->prep_guide_rgb = std::async(std::launch::async, [=, guide = in.guide] {
+      if (g.is_remake)
+        return vae::fit_guide_cover(guide, g.guide_frames, in.guide_width, in.guide_height, g.guide_width, g.guide_height);
       return vae::fit_guide(guide, g.guide_frames, in.guide_width, in.guide_height,
                             g.guide_feed_width, g.guide_feed_height, g.guide_width, g.guide_height);
     });
@@ -474,6 +476,23 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
   cudaStream_t run_stream = overlapped ? impl_->ensure_prompt_stream() : stream;
 
   const std::vector<h3_picture> pics = checked_sheets(in, g, "encode_prompt");
+  if (g.is_remake) {
+    text_encoder::Clip clip;
+    clip.prompt = in.prompt;
+    clip.has_soundtrack = false;
+    clip.is_remake = true;
+    clip.remake_frames = g.frames;
+    clip.remake_sheets = int(pics.size());
+    log("text_encoder", "mode=remake_text_only");
+    text_encoder::Encoder& enc = impl_->ensure_text();
+    text_encoder::Batch batch =
+        text_encoder::encode(enc, std::span<const text_encoder::Picture>{}, std::span(&clip, 1), std::nullopt,
+                             run_stream, false, picture_label);
+    Prompt out;
+    out.states = std::move(batch.prompts[0].states);
+    out.tags = std::move(batch.prompts[0].tags);
+    return out;
+  }
   std::vector<Impl::PrefixSheet> fitted;
   fitted.reserve(pics.size() + (g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0));
   for (std::size_t i = 0; i < pics.size(); ++i) {
@@ -593,6 +612,30 @@ Sheet Codecs::encode_sheet(const h3_inputs& in, const Geometry& g, Arena& arena,
 
 std::vector<Keyframe> Codecs::encode_keyframes(const KeyframeInputs& keyframes, const Geometry& g, Arena& arena,
                                                cudaStream_t stream) {
+  if (g.is_remake) {
+    if (g.remake_pins.empty()) return {};
+    if (keyframes.pinned.size() != g.remake_pins.size())
+      throw std::runtime_error("encode_keyframes: remake pin count does not match reference sheet count");
+    impl_->release_text_scratch();
+    vae::Encoder& enc = impl_->ensure_video_enc();
+    ensure_arena(arena, enc.scratch_bytes(1, g.height, g.width));
+    std::vector<Keyframe> out;
+    out.reserve(g.remake_pins.size());
+    for (std::size_t i = 0; i < g.remake_pins.size(); ++i) {
+      const h3_picture& pic = keyframes.pinned[i];
+      if (!pic.rgb) throw std::runtime_error("encode_keyframes: pinned sheet pixels missing");
+      std::vector<std::uint8_t> rgb;
+      const std::uint8_t* ptr = pic.rgb;
+      if (pic.width != g.width || pic.height != g.height) {
+        rgb = (i == 0) ? vae::fit_sheet(pic.rgb, pic.width, pic.height, g.width, g.height)
+                       : vae::fit_cover(pic.rgb, pic.width, pic.height, g.width, g.height);
+        ptr = rgb.data();
+      }
+      std::vector<float> latent = enc.encode_sheet(ptr, g.height, g.width, arena.at(0), arena.capacity(), stream);
+      out.push_back(Keyframe{g.remake_pins[i], std::move(latent), 1, g.height / 16, g.width / 16});
+    }
+    return out;
+  }
   if (!g.has_first_frame && !g.has_last_frame) return {};
   impl_->release_text_scratch();
   vae::Encoder& enc = impl_->ensure_video_enc();
@@ -625,6 +668,8 @@ Guide Codecs::encode_guide(const h3_inputs& in, const Geometry& g, Arena& arena,
     return Guide{};
   }
   const std::vector<std::uint8_t> rgb = await_or_run(impl_->prep_guide_rgb, [&] {
+    if (g.is_remake)
+      return vae::fit_guide_cover(in.guide, g.guide_frames, in.guide_width, in.guide_height, g.guide_width, g.guide_height);
     return vae::fit_guide(in.guide, g.guide_frames, in.guide_width, in.guide_height, g.guide_feed_width,
                           g.guide_feed_height, g.guide_width, g.guide_height);
   });
@@ -638,6 +683,34 @@ Guide Codecs::encode_guide(const h3_inputs& in, const Geometry& g, Arena& arena,
 }
 
 Sound Codecs::encode_sound(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream) {
+  if (g.is_remake) {
+    if (g.audio_t <= 0 || g.sound_samples <= 0) {
+      impl_->prep_sound_wave.reset();
+      return Sound{};
+    }
+    audio_vae::Wave raw;
+    if (in.audio && g.sound_cut > 0) {
+      raw = await_or_run(impl_->prep_sound_wave, [&] {
+        return audio_vae::resample(in.audio, g.sound_cut, in.audio_channels, in.audio_rate);
+      });
+    } else {
+      impl_->prep_sound_wave.reset();
+    }
+    const int total_steps = g.sound_samples / audio_vae::step_samples;
+    impl_->release_text_scratch();
+    audio_vae::HostModel& aud = impl_->ensure_audio();
+    ensure_arena(arena, audio_vae::scratch_bytes(aud, total_steps));
+    std::vector<float> full = audio_vae::encode(aud, raw, {0, total_steps}, arena.at(0), stream);
+    impl_->release_transient_audio();
+    if (total_steps != g.audio_t) {
+      std::vector<float> sliced(std::size_t(audio_vae::channels) * audio_vae::streams * g.audio_t, 0.f);
+      const int keep_steps = std::min(total_steps, g.audio_t);
+      for (int c = 0; c < audio_vae::channels * audio_vae::streams; ++c)
+        std::copy_n(full.data() + std::size_t(c) * total_steps, keep_steps, sliced.data() + std::size_t(c) * g.audio_t);
+      full = std::move(sliced);
+    }
+    return Sound{{}, std::move(full), 0, g.audio_t};
+  }
   if (!in.audio || g.sound_cut <= 0) {
     impl_->prep_sound_wave.reset();
     return Sound{};
@@ -664,27 +737,31 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
     vae::Encoder& enc = impl_->ensure_video_enc();
     for (const SheetGeometry& s : g.sheets) vae_need = std::max(vae_need, enc.scratch_bytes(1, s.height, s.width));
   }
-  if (need_keyframes && (g.has_first_frame || g.has_last_frame)) {
+  if (need_keyframes && (g.has_first_frame || g.has_last_frame || !g.remake_pins.empty())) {
     vae_need = std::max(vae_need, impl_->ensure_video_enc().scratch_bytes(1, g.height, g.width));
   }
   if (need_sound && g.audio_t > 0) vae_need = std::max(vae_need, std::size_t(750) << 20);
 
   std::size_t text_need = 0;
   if (need_prompt) {
-    int sheet_vtokens = 0;
-    for (const SheetGeometry& s : g.sheets) {
-      const int qw = s.vision_width > 0 ? s.vision_width : s.width;
-      const int qh = s.vision_height > 0 ? s.vision_height : s.height;
-      sheet_vtokens += (qh / 32) * (qw / 32);
-    }
-    const int kf_count = (g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0);
-    sheet_vtokens += kf_count * (g.height / 32) * (g.width / 32);
-    const int sampled = g.guide_frames > 0 ? (g.guide_frames + 11) / 12 : 0;
-    const int guide_vtokens = ((sampled + 1) / 2) * (g.guide_height / 32) * (g.guide_width / 32);
-    const int vision_rows = sheet_vtokens + guide_vtokens;
-    const int cached_rows = sheet_vtokens > 0 ? sheet_vtokens + 16 : 0;
     const auto prec = impl_->paths.is_text_int4 ? text_encoder::WeightPrecision::int4 : text_encoder::WeightPrecision::int8;
-    text_need = text_encoder::estimate_vram_bytes(prec, vision_rows + 160, vision_rows, cached_rows, impl_->vram_budget, true);
+    if (g.is_remake) {
+      text_need = text_encoder::estimate_vram_bytes(prec, 512, 0, 0, impl_->vram_budget, false);
+    } else {
+      int sheet_vtokens = 0;
+      for (const SheetGeometry& s : g.sheets) {
+        const int qw = s.vision_width > 0 ? s.vision_width : s.width;
+        const int qh = s.vision_height > 0 ? s.vision_height : s.height;
+        sheet_vtokens += (qh / 32) * (qw / 32);
+      }
+      const int kf_count = (g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0);
+      sheet_vtokens += kf_count * (g.height / 32) * (g.width / 32);
+      const int sampled = g.guide_frames > 0 ? (g.guide_frames + 11) / 12 : 0;
+      const int guide_vtokens = ((sampled + 1) / 2) * (g.guide_height / 32) * (g.guide_width / 32);
+      const int vision_rows = sheet_vtokens + guide_vtokens;
+      const int cached_rows = sheet_vtokens > 0 ? sheet_vtokens + 16 : 0;
+      text_need = text_encoder::estimate_vram_bytes(prec, vision_rows + 160, vision_rows, cached_rows, impl_->vram_budget, true);
+    }
   }
 
   g_overlap_need_bytes.store(
@@ -695,7 +772,7 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
 
 std::size_t Codecs::guide_scratch_bytes(const Geometry& g) const {
   return encode_scratch_bytes(g, true, !g.sheets.empty(), g.guide_frames > 0, false,
-                              g.has_first_frame || g.has_last_frame);
+                              g.has_first_frame || g.has_last_frame || !g.remake_pins.empty());
 }
 
 void Codecs::PrefetchGuard::cancel() noexcept {

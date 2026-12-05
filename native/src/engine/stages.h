@@ -57,10 +57,12 @@ struct Keyframe {
 struct KeyframeInputs {
   h3_picture first{};
   h3_picture last{};
+  std::vector<h3_picture> pinned;
 
   bool has_first() const { return first.rgb != nullptr || first.width > 0 || first.height > 0; }
   bool has_last() const { return last.rgb != nullptr || last.width > 0 || last.height > 0; }
-  bool empty() const { return !has_first() && !has_last(); }
+  bool has_pinned() const { return !pinned.empty(); }
+  bool empty() const { return !has_first() && !has_last() && !has_pinned(); }
 };
 struct Encoded {
   Prompt prompt;
@@ -84,6 +86,11 @@ struct PackSettings {
   float visual_aug = 0.999f, audio_aug = 1.f;
   AudioMode audio_mode = AudioMode::forced;
   bool is_image_model = false;
+  bool is_remake = false;
+  int remake_short_edge = 480;
+  bool has_explicit_short_edge = false;
+  std::vector<int> remake_pins;
+  float remake_keyframe_until = 0.9f;
 };
 
 struct SheetGeometry {
@@ -100,6 +107,8 @@ struct Geometry {
   std::vector<SheetGeometry> sheets;
   bool has_first_frame = false;
   bool has_last_frame = false;
+  bool is_remake = false;
+  std::vector<int> remake_pins;
   int sound_cut = 0, sound_samples = 0;
   int reference_t = 0, reference_offset = 0;
 };

@@ -69,7 +69,20 @@ bool check_fit_cover() {
     std::printf("fit_cover equal aspect differed from fit_sheet\n");
     return false;
   }
-  std::printf("fit_cover: wide, tall, and equal-aspect center crops ok\n");
+  std::vector<std::uint8_t> multi_in;
+  std::vector<std::uint8_t> multi_want;
+  for (int f = 0; f < 4; ++f) {
+    std::vector<std::uint8_t> frame = wide;
+    for (std::uint8_t& px : frame) px = std::uint8_t((int(px) + f * 7) % 256);
+    multi_in.insert(multi_in.end(), frame.begin(), frame.end());
+    const auto want_f = h3::vae::fit_cover(frame.data(), w_in, h_in, w_out, h_out);
+    multi_want.insert(multi_want.end(), want_f.begin(), want_f.end());
+  }
+  if (h3::vae::fit_guide_cover(multi_in.data(), 4, w_in, h_in, w_out, h_out) != multi_want) {
+    std::printf("fit_guide_cover differed from per-frame fit_cover\n");
+    return false;
+  }
+  std::printf("fit_cover & fit_guide_cover: wide, tall, equal-aspect, and multi-frame bit-exact ok\n");
   return true;
 }
 

@@ -141,6 +141,45 @@ void check_crush_case(const Tokenizer& tok, const std::string& name, const nlohm
 int main() {
   return check::run("text_encoder_tokens", [] {
     const Tokenizer tok(repo("native/assets/qwen2-tokenizer"), h3_added_tokens());
+
+    {
+      auto check_remake = [&](int nf, std::span<const char* const> want_stamps) {
+        Clip rc{.prompt = "Replace subject in <Video 1> with <Picture 1> and <Picture 2>.",
+                .has_soundtrack = false,
+                .is_remake = true,
+                .remake_frames = nf,
+                .remake_sheets = 2};
+        const Tokens got = present(tok, rc, 0, 0.f);
+        std::vector<std::int32_t> want_ids;
+        auto push_seg = [&](std::string_view s) {
+          const auto ids = tok.encode(s);
+          want_ids.insert(want_ids.end(), ids.begin(), ids.end());
+        };
+        push_seg("<Video 1>: ");
+        for (const char* ts : want_stamps) push_seg(ts);
+        push_seg("<Picture 1>: ");
+        push_seg("<Picture 2>: ");
+        push_seg(rc.prompt);
+
+        check::require(got.ids == want_ids, "remake token ids mismatch for nf=" + std::to_string(nf));
+        check::require(got.vision.empty() && got.grids.empty(), "remake must emit zero vision spans");
+        check::require(got.tags.size() == want_ids.size() &&
+                           std::all_of(got.tags.begin(), got.tags.end(), [](std::uint8_t v) { return v == 1; }),
+                       "remake tags must all be 1");
+        const int rows = int(want_ids.size());
+        for (int axis = 0; axis < 3; ++axis)
+          for (int r = 0; r < rows; ++r)
+            check::require(got.positions[std::size_t(axis) * rows + r] == float(r), "remake 1D position mismatch");
+        check::require(got.next == float(rows), "remake next position mismatch");
+      };
+      static constexpr const char* k_stamps_90[] = {"<0.2 seconds>", "<1.2 seconds>", "<2.2 seconds>", "<3.2 seconds>"};
+      static constexpr const char* k_stamps_107[] = {
+          "<0.2 seconds>", "<1.2 seconds>", "<2.2 seconds>", "<3.2 seconds>", "<4.0 seconds>"};
+      check_remake(90, k_stamps_90);
+      check_remake(107, k_stamps_107);
+      std::printf("remake text-only tokens: 90f (even) and 107f (odd) exact stamps and 1D MRoPE ok\n");
+    }
+
     const auto prompt_path = repo("eval/clips/crush-prompt.txt");
     const auto goldens_path = repo("results/R3-TE/tokens-goldens.json");
     if (!std::filesystem::exists(prompt_path)) throw check::Skip{"missing " + prompt_path.string()};

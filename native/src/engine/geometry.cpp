@@ -38,6 +38,78 @@ std::pair<int, int> reference_canvas(int width, int height) {
 
 int clip_frames(int count) { return (count - 5) / 17 * 17 + 5; }
 
+[[noreturn]] void refuse(const std::string& what) { throw std::runtime_error("inputs: " + what); }
+
+Geometry remake_geometry(const h3_inputs& in, const PackSettings& settings, const std::vector<h3_picture>& pics,
+                         bool has_guide, bool has_first, bool has_last) {
+  if (!has_guide) refuse("remake mode requires a guide video (--ref <video.mp4>)");
+  if (pics.empty()) refuse("remake mode requires at least one reference image (--ref <image.png>)");
+  if (has_first || has_last) refuse("remake mode uses --pins instead of --first-frame/--last-frame");
+  if (in.frames == 1) refuse("remake mode requires video generation (--frames >= 5)");
+
+  Geometry g;
+  g.is_remake = true;
+  if (in.frames > 1) {
+    g.frames = std::max(5, in.frames);
+    while (g.frames % 17 != 5) ++g.frames;
+  } else {
+    g.frames = clip_frames(in.guide_frames);
+  }
+  if (g.frames < 5) refuse("remake mode requires at least 5 frames");
+  if (in.guide_frames < g.frames)
+    refuse("remake guide has " + std::to_string(in.guide_frames) + " frames, " + std::to_string(g.frames) + " needed");
+  if (!settings.remake_pins.empty() && settings.remake_pins.size() != pics.size())
+    refuse("remake --pins must specify one frame index per reference image or none (" +
+           std::to_string(settings.remake_pins.size()) + " pins for " + std::to_string(pics.size()) + " refs)");
+  for (int pin : settings.remake_pins)
+    if (pin < 0 || pin >= g.frames)
+      refuse("remake pin " + std::to_string(pin) + " must be in [0, " + std::to_string(g.frames) + ")");
+  g.remake_pins = settings.remake_pins;
+
+  const int se = settings.remake_short_edge;
+  if (se <= 0 || se % canvas_multiple != 0)
+    refuse("remake short_edge " + std::to_string(se) + " must be a positive multiple of 32");
+  if (in.width || in.height) {
+    if (in.width % canvas_multiple || in.height % canvas_multiple || std::min(in.width, in.height) <= 0)
+      refuse("the output size " + std::to_string(in.width) + "x" + std::to_string(in.height) +
+             " is not a positive multiple of 32");
+    g.width = in.width, g.height = in.height;
+  } else if (std::min(in.guide_width, in.guide_height) == se &&
+             in.guide_width % canvas_multiple == 0 && in.guide_height % canvas_multiple == 0) {
+    g.width = in.guide_width, g.height = in.guide_height;
+  } else {
+    const int long_edge = std::max(canvas_multiple, ((se * 16) / 9 / canvas_multiple) * canvas_multiple);
+    g.width = in.guide_width >= in.guide_height ? long_edge : se;
+    g.height = in.guide_width >= in.guide_height ? se : long_edge;
+  }
+
+  g.video_t = latent_frames(g.frames);
+  g.audio_t = int(std::nearbyint(g.frames / fps * audio_hz));
+  g.guide_frames = g.frames;
+  g.guide_width = g.guide_feed_width = g.width, g.guide_height = g.guide_feed_height = g.height;
+
+  const int se_sheet = (!settings.has_explicit_short_edge && (in.width || in.height)) ? std::min(g.width, g.height) : se;
+  g.sheets.reserve(pics.size());
+  for (const h3_picture& pic : pics) {
+    const int min_side = std::min(pic.width, pic.height);
+    g.sheets.push_back({std::max(canvas_multiple, round_to(double(pic.width) * se_sheet / min_side, canvas_multiple)),
+                        std::max(canvas_multiple, round_to(double(pic.height) * se_sheet / min_side, canvas_multiple)),
+                        0, 0});
+  }
+  g.sheet_width = g.sheets[0].width, g.sheet_height = g.sheets[0].height;
+
+  if (in.audio && g.audio_t > 0) {
+    if (in.audio_rate <= 0 || in.audio_channels < 1 || in.audio_channels > 2)
+      refuse("the sound needs a sample rate and one or two channels");
+    g.sound_cut = int(std::min<double>(in.audio_samples, std::nearbyint(g.frames / fps * in.audio_rate)));
+  }
+  if (settings.audio_mode == AudioMode::forced && g.audio_t > 0) {
+    const int target_32k = int(std::nearbyint(double(g.frames + 1) / fps * audio_vae_rate));
+    g.sound_samples = ((target_32k + samples_per_step - 1) / samples_per_step) * samples_per_step;
+  }
+  return g;
+}
+
 }
 
 std::pair<int, int> size_short_edge(int width, int height, int low, int high) {
@@ -66,7 +138,6 @@ std::vector<h3_picture> input_sheets(const h3_inputs& in) {
 }
 
 Geometry geometry(const h3_inputs& in, const PackSettings& settings, const KeyframeInputs* keyframes) {
-  const auto refuse = [](const std::string& what) { throw std::runtime_error("inputs: " + what); };
   const bool has_guide = in.guide != nullptr || in.guide_frames > 0 || in.guide_width > 0 || in.guide_height > 0;
   if (has_guide) {
     if (in.guide_frames < 5 || std::min(in.guide_width, in.guide_height) <= 0)
@@ -88,6 +159,8 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
       refuse("sheet " + std::to_string(i + 1) + " megapixels must be non-negative");
   }
   if (in.frames < 0) refuse("frames must be non-negative");
+
+  if (settings.is_remake) return remake_geometry(in, settings, pics, has_guide, has_first, has_last);
 
   Geometry g;
   if (in.frames == 1) {

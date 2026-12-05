@@ -280,6 +280,14 @@ tela render --window-frames 141 --window-overlap 39 --window-blend auto --window
   --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref sheet.png:0.92mp --ref guide_10s.mp4 --audio forced --prompt @prompt.txt -o long_10s.mp4
+
+# 10. Viggle Remake 6-Step Character Swap (text-only Qwen3-VL conditioning; auto-enabled on *viggle*remake* checkpoints)
+# Pass --pins "" for character turnaround sheets, or --pins 0 (with --keyframe-until 0.9) for painted keyframes.
+tela render \
+  --checkpoint viggle-remake-swap-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
+  --ref guide.mp4 --ref sheet_3view.png --ref sheet_front.png \
+  --pins "" --short-edge 480 --frames 90 --seed 104 \
+  --prompt @remake_prompt.txt -o remake_swap.mp4
 ```
 
 ---
@@ -376,6 +384,10 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--ref <path[:size]>` | none, repeatable | Reference image `<Picture 1..N>` with optional `:WxH` or `:Xmp`, guide `<Video 1>`, or audio |
 | `--first-frame <path>` | off | FL2VA opening keyframe image (`frame_index = 0`); requires video (`--frames >= 5`); infers canvas when `--size` is omitted; mutually exclusive with `--ref` images/video |
 | `--last-frame <path>` | off | FL2VA closing keyframe image (`frame_index = frames - 1`), center-cropped to canvas aspect; pass same file as `--first-frame` for a seamless loop; mutually exclusive with `--ref` images/video |
+| `--remake <on\|off>` | auto on `*viggle*remake*` ckpt or `--pins` | Enable Viggle Remake 6-step pipeline (text-only Qwen3-VL 2 fps timestamps, `[text, keyframes, guide, sheets, audio, video]` layout, held clean audio, Euler `cfg=1.0` default) |
+| `--short-edge <px>` | `480` | Viggle Remake canvas and reference sheet short edge, multiple of 32 (`480` -> `832x480`, `736` -> `1280x736` for 16:9) |
+| `--pins <csv>` | empty | Optional Viggle Remake output frame indices per reference image (e.g. `0` or `0,45`); empty `""` runs pure character-sheet swap |
+| `--keyframe-until <float>` | `0.9` | Drop `--pins` keyframes on steps where `sigma < keyframe_until` (`0.9` keeps steps 0..3 and releases steps 4..5) |
 | `--prompt <text\|@file>` | required | Positive prompt string or `@path/to/prompt.txt` |
 | `--prompt-neg <text\|@file>` | empty | Negative prompt, used when `--cfg > 1.0` |
 | `-o <path>` | auto in `$TELA_OUTPUT_DIR` | Output `.mp4`, `.png`, `.jpg`, `.webp`, or directory |

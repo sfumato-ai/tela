@@ -170,6 +170,7 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   if (model.hessian_capture != nullptr) return {false, "hessian_capture"};
   if (stream == nullptr) return {false, "default_stream"};
   if (model.resident_blocks < block_count) return {false, "streamed_blocks"};
+  if (request.layout_no_kf.rows > 0) return {false, "dynamic_layout"};
 
   const layout::Layout& layout = request.layout;
   if (((plan::reuse_max_blocks(attention) > 0 && step >= attention.reuse_anchor) ||

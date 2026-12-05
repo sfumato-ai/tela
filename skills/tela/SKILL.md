@@ -111,6 +111,7 @@ tela render \
 - Separate audio: `--ref /abs/guide.wav`. Silent guide video: use `--audio generate` or `--audio none`.
 - Opt-in reference-token pruning: add `--ref-tokens codec` and `--lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref`.
 - Opt-in [DnA](https://arxiv.org/abs/2612.06310) source-KV caching ([project page](https://cornell-vailab.github.io/DnA/)): add `--ref-cache auto` (activates when reusable ref tokens are `>= 35%`, e.g. 1:1 `--ref guide.mp4:0.92mp`), `--ref-cache dna` (`{0}` for `<= 8` steps, `{0, steps/2}` for `> 8` steps), or `--ref-cache dna:0,3`. Stacks with `--spark on` (`1.17×` DiT on 21% ref Crush, `1.45×–1.47×` DiT on 45–46% full-res Ref2VA on RTX 3090).
+- Viggle Remake 6-step swap: `*viggle*remake*` checkpoints or `--remake on` select `euler`, `cfg=1.0`, Remake knots, text-only 2 fps Qwen3-VL timestamps, `[guide, sheets]` ref order, and held clean audio. Pass `--pins ""` for character sheets or `--pins 0 --keyframe-until 0.9` for painted keyframes (`--short-edge 480|736`; JSON `/render`: `remake`, `pins`, `short_edge`, `keyframe_until`).
 
 ## Task 2: Multi-Ref Compositional Video (`<Picture 1>`, `<Picture 2>`, ...)
 

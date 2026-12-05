@@ -354,6 +354,20 @@ inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
   r.fwd_str("ref_cache", "\"off\", \"auto\", \"dna\", or \"dna:<steps>\" (e.g. \"dna:0,3\")", job.options);
   r.fwd_str("first_frame", "a path string", job.options);
   r.fwd_str("last_frame", "a path string", job.options);
+  if (const auto* v = r.field("remake")) {
+    if (v->is_boolean()) job.options.push_back(std::string("remake=") + (v->get<bool>() ? "on" : "off"));
+    else if (v->is_string()) job.options.push_back("remake=" + v->get<std::string>());
+    else throw std::runtime_error("'remake' must be a boolean or string");
+  }
+  if (const auto s = r.opt_str("pins", "a string of frame indices (e.g. \"\" or \"0,45\")"))
+    job.options.push_back("pins=" + *s);
+  if (auto v = r.opt_int("short_edge", 32, 4096))
+    job.options.push_back("short-edge=" + std::to_string(*v));
+  if (const auto* v = r.field("keyframe_until")) {
+    if (!v->is_number() || !std::isfinite(v->get<double>()))
+      throw std::runtime_error("'keyframe_until' must be a finite number in [0, 1]");
+    job.options.push_back("keyframe-until=" + std::to_string(v->get<double>()));
+  }
   r.fwd_str("vram_budget", "a string (e.g. \"8gb\", \"auto\")", job.options);
   if (auto v = r.opt_int("window_frames", 0, INT_MAX)) job.options.push_back("window_frames=" + std::to_string(*v));
   if (auto v = r.opt_int("window_overlap", 0, INT_MAX)) job.options.push_back("window_overlap=" + std::to_string(*v));

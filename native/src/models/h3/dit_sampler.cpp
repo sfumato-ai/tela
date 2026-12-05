@@ -69,7 +69,7 @@ void init_text_tables(Model& model, int n_text, cudaStream_t stream) {
 }
 
 void init_render_tables(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
-  const layout::Layout& layout = request.layout;
+  const layout::Layout& layout = request.active_layout(request.sigmas.front());
   const int steps = int(request.sigmas.size()) - 1;
   Buffers& b = model.buffers;
 
@@ -279,13 +279,14 @@ void prepare_cfg_state(Model& model, const Request& request, const RenderExtra& 
   using detail::upload;
   cfg.req = request;
   cfg.req.layout = *extra.layout_uncond;
+  cfg.req.layout_no_kf = request.layout_uncond_no_kf;
   cfg.req.text.assign(extra.text_uncond.begin(), extra.text_uncond.end());
-  const layout::Layout& u_layout = cfg.req.layout;
+  const layout::Layout& u_layout = cfg.req.active_layout(request.sigmas.front());
 
   std::size_t u_plan_state_bytes = 0;
   cfg.arena.resize(measure_cfg_arena(cfg.req, attention, steps, text_u, floats, cfg.range_count, u_plan_state_bytes));
   Bump ca = Bump::over(cfg.arena.at(0), cfg.arena.capacity());
-  carve_cfg_arena(ca, cfg, floats, text_u, u_layout.rows, steps, u_plan_state_bytes);
+  carve_cfg_arena(ca, cfg, floats, text_u, cfg.req.layout.rows, steps, u_plan_state_bytes);
 
   upload(model.buffers.positions, u_layout.positions, stream);
   embed::build_rope(model.buffers.positions, u_layout.rows, model.weights.inv_freq, cfg.rope, stream);
@@ -482,14 +483,20 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   if (req_cfg) {
     Request u_req = request;
     u_req.layout = request.layout_uncond;
+    u_req.layout_no_kf = request.layout_uncond_no_kf;
     for (int step = 0; step < steps; ++step)
       step_ranges_cap = std::max(step_ranges_cap, int(assign_modulation(u_req, request.sigmas[step]).ranges.size()));
   }
 
-  const int ref_rows = std::max(0, req_cfg
-                                       ? std::max(layout.ref_video_end - layout.ref_video_begin,
-                                                  request.layout_uncond.ref_video_end - request.layout_uncond.ref_video_begin)
-                                       : layout.ref_video_end - layout.ref_video_begin);
+  int ref_rows = std::max(0, req_cfg
+                                 ? std::max(layout.ref_video_end - layout.ref_video_begin,
+                                            request.layout_uncond.ref_video_end - request.layout_uncond.ref_video_begin)
+                                 : layout.ref_video_end - layout.ref_video_begin);
+  if (request.layout_no_kf.rows > 0) {
+    ref_rows = std::max(ref_rows, request.layout_no_kf.ref_video_end - request.layout_no_kf.ref_video_begin);
+    if (req_cfg && request.layout_uncond_no_kf.rows > 0)
+      ref_rows = std::max(ref_rows, request.layout_uncond_no_kf.ref_video_end - request.layout_uncond_no_kf.ref_video_begin);
+  }
   const detail::DitScratchBytes sc =
       detail::measure_dit_scratch(model, rows, text, ref_rows, attention, layout,
                                   req_cfg ? &request.layout_uncond : nullptr);
@@ -519,7 +526,8 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   slots.add(b.text_states, std::size_t(text) * text_dim, setup, inputs);
   slots.add(b.cond_video, request.cond_video.size(), setup, head);
   slots.add(b.cond_audio, request.cond_audio.size(), setup, head);
-  slots.add(b.positions, std::size_t(rows) * 3, setup, setup);
+  const bool has_dyn_layout = request.layout_no_kf.rows > 0;
+  slots.add(b.positions, std::size_t(rows) * 3, setup, has_dyn_layout ? head : setup);
   slots.add(b.curve_t, std::size_t(steps) * timesteps, setup, setup);
   slots.add(b.x, floats, setup, head);
   slots.add(b.x_in, floats, setup, head);
@@ -530,7 +538,11 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   slots.add(b.ranges, std::size_t(steps) * range_count, setup, head);
   slots.add(b.step_curve, std::size_t(timesteps) * curve_dim, setup, head);
   slots.add(b.step_ranges, std::size_t(step_ranges_cap), setup, head);
-  slots.add(b.plan_state, plan::state_bytes(attention, layout, heads), setup, head);
+  const std::size_t plan_state_n =
+      has_dyn_layout ? std::max(plan::state_bytes(attention, layout, heads),
+                                plan::state_bytes(attention, request.layout_no_kf, heads))
+                     : plan::state_bytes(attention, layout, heads);
+  slots.add(b.plan_state, plan_state_n, setup, head);
   slots.add(b.text_rope, std::size_t(text) * 3 * rope_freqs * 4, setup, head);
   slots.add(b.text_order, std::size_t(heads) * text, setup, head);
   slots.add(b.text_range, 1, setup, head);
@@ -553,9 +565,14 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   slots.add(b.video_rows, std::size_t(video_floats), inputs, inputs);
   slots.add(b.audio_rows, request.audio.size(), inputs, inputs);
   slots.add(b.adaln, std::size_t(timesteps) * modalities * 6 * hidden, attention_in, mlp);
-  const std::size_t plan_scratch_n = req_cfg
+  std::size_t plan_scratch_n = req_cfg
       ? std::max(plan::scratch_bytes(attention, layout, heads), plan::scratch_bytes(attention, request.layout_uncond, heads))
       : plan::scratch_bytes(attention, layout, heads);
+  if (has_dyn_layout) {
+    plan_scratch_n = std::max(plan_scratch_n, plan::scratch_bytes(attention, request.layout_no_kf, heads));
+    if (req_cfg && request.layout_uncond_no_kf.rows > 0)
+      plan_scratch_n = std::max(plan_scratch_n, plan::scratch_bytes(attention, request.layout_uncond_no_kf, heads));
+  }
   slots.add(b.plan_scratch, plan_scratch_n, attention_in, attend);
   slots.add(b.attn, std::size_t(rows) * inner, attend, attention_out);
   slots.add(b.y, std::size_t(sc.needs_full_y ? rows : text) * hidden, attention_out, mlp);
@@ -691,6 +708,18 @@ void run_denoise_loop(Model& model, const Request& request, const RenderExtra& e
   cache.init(model, request, attention);
 
   auto run_one_step = [&](int step, bool skip) {
+    if (step > 0 && request.use_no_kf_layout(request.sigmas[step]) != request.use_no_kf_layout(request.sigmas[step - 1])) {
+      auto rebind_layout = [&](const layout::Layout& lay, __nv_bfloat16* rope, plan::Resources& res, void* state) {
+        detail::upload(b.positions, lay.positions, stream);
+        embed::build_rope(b.positions, lay.rows, model.weights.inv_freq, rope, stream);
+        plan::release_caches(res);
+        plan::begin(attention, lay, heads, res, state, stream);
+      };
+      if (has_cfg && cfg.req.layout_no_kf.rows > 0)
+        rebind_layout(cfg.req.active_layout(request.sigmas[step]), cfg.rope, cfg.plan, cfg.plan_state);
+      rebind_layout(request.active_layout(request.sigmas[step]), b.rope, model.plan, b.plan_state);
+      b.qkv_stats_valid.fill(false);
+    }
     if (skip) {
       cache.run_cached_step(attention, step_kind, request, b, step, stream);
       return;
@@ -719,7 +748,7 @@ void run_denoise_loop(Model& model, const Request& request, const RenderExtra& e
   };
 
   const bool defer_sync = attention.cuda_graph != plan::CudaGraph::off && steps > 1 && !cache.active &&
-                          !(model.progress && model.progress->on_step_x0);
+                          request.layout_no_kf.rows == 0 && !(model.progress && model.progress->on_step_x0);
   if (defer_sync) {
     std::vector<gpu::Event> marks;
     marks.reserve(std::size_t(steps + 1));

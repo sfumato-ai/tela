@@ -159,6 +159,25 @@ Tokens present(const Tokenizer& tokenizer, const Picture& sheet, std::string_vie
 Tokens present(const Tokenizer& tokenizer, const Clip& clip, int prefix_rows, float prefix_position) {
   Tokens out;
   std::vector<std::pair<int, int>> spans;
+  if (clip.is_remake) {
+    append_text(out, tokenizer, "<Video 1>: ");
+    const int n = clip.remake_frames > 0 ? ((clip.remake_frames + 11) / 12) : 0;
+    const int padded = (n % 2 == 1) ? n + 1 : n;
+    for (int i = 0; i < padded; i += 2) {
+      const int tenths = (i + 1 < n) ? ((i / 2) * 10 + 2) : ((i / 2) * 10);
+      char ts_buf[32];
+      std::snprintf(ts_buf, sizeof(ts_buf), "<%d.%d seconds>", tenths / 10, tenths % 10);
+      append_text(out, tokenizer, ts_buf);
+    }
+    for (int s = 0; s < clip.remake_sheets; ++s) {
+      char pic_buf[32];
+      std::snprintf(pic_buf, sizeof(pic_buf), "<Picture %d>: ", s + 1);
+      append_text(out, tokenizer, pic_buf);
+    }
+    append_text(out, tokenizer, unescape_parens(clip.prompt));
+    fill_positions(out, spans, prefix_rows, prefix_position);
+    return out;
+  }
   if (clip.has_soundtrack) append_text(out, tokenizer, "<Audio 1>: ");
   if (!clip.guide.empty()) {
     append_text(out, tokenizer, "<Video 1>: ");

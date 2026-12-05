@@ -176,6 +176,14 @@ Options resolved(Options options) {
   }
   for (lora::File& file : options.loras) file.path = resolve(file.path, options.models, "loras");
   if (!options.codec_opsd.lora.empty()) options.codec_opsd.lora = resolve(options.codec_opsd.lora, options.models, "loras");
+  if (!options.has_explicit_remake) {
+    const std::string ckpt_low = parse::ascii_lower(options.checkpoint.filename().string());
+    options.pack.is_remake = is_remake_checkpoint(ckpt_low) || !options.pack.remake_pins.empty();
+  }
+  if (options.pack.is_remake) {
+    if (!options.has_explicit_sampler) options.pack.sampler = model::Sampler::euler, options.sampler_name = "euler";
+    if (!options.has_explicit_cfg) options.cfg_scale = 1.0f;
+  }
   if (options.pack.knots.empty()) {
     if (options.pack.sampler == model::Sampler::piflow) {
       options.pack.knots = piflow_sigmas(options.steps > 0 ? options.steps : 4, options.pack.shift_video);
@@ -187,6 +195,8 @@ Options resolved(Options options) {
         options.pack.knots.push_back((s * t) / (1.f + (s - 1.f) * t));
       }
       options.pack.knots.push_back(0.f);
+    } else if (options.pack.is_remake) {
+      options.pack.knots = {1.0f, 0.990476f, 0.965243f, 0.923077f, 0.8f, 0.631579f, 0.0f};
     } else {
       options.pack.knots = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
     }
@@ -325,6 +335,9 @@ std::string identity_of(const Options& o) {
   else if (o.codec_opsd.is_enabled) {
     id += "|codec_opsd=" + (o.codec_opsd.video_drop ? std::to_string(*o.codec_opsd.video_drop) : std::string("threshold"));
     id += o.codec_opsd.is_vlm_drop ? "|vlm=1" : "|vlm=0";
+  }
+  if (o.pack.is_remake) {
+    id += "|remake=1|se=" + std::to_string(o.pack.remake_short_edge);
   }
   return id;
 }
@@ -749,6 +762,9 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
       s.keyframes.last = {s.last_frame_pic.rgb.data(), s.last_frame_pic.width, s.last_frame_pic.height, 0.0};
     }
   }
+  if (s.eff_pack.is_remake && !s.eff_pack.remake_pins.empty()) {
+    s.keyframes.pinned = input_sheets(s.eff);
+  }
   s.geometry = engine::geometry(s.eff, s.eff_pack, s.keyframes.empty() ? nullptr : &s.keyframes);
   if (s.geometry.frames == 1) {
     s.eff_pack.audio_mode = AudioMode::none;
@@ -1012,7 +1028,7 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   if (s.eff.frames == 0 && (e.model.weights.pdd_steps > 1 || !e.model.weights.has_audio)) s.eff.frames = 1;
   if (s.eff.cfg_scale <= 0.f && e.options.cfg_scale > 0.f) s.eff.cfg_scale = e.options.cfg_scale;
   if (!s.eff.prompt_neg && !e.options.prompt_neg.empty()) s.eff.prompt_neg = e.options.prompt_neg.c_str();
-  if (s.eff_pack.audio_mode == AudioMode::forced && !s.eff.audio && !e.options.has_explicit_audio_mode) s.eff_pack.audio_mode = AudioMode::generate;
+  if (s.eff_pack.audio_mode == AudioMode::forced && !s.eff.audio && !e.options.has_explicit_audio_mode && !s.eff_pack.is_remake) s.eff_pack.audio_mode = AudioMode::generate;
   if (s.eff_pack.audio_mode == AudioMode::none) s.eff.audio = nullptr, s.eff.audio_samples = s.eff.audio_rate = s.eff.audio_channels = 0;
 
   if (e.progress_fn) {

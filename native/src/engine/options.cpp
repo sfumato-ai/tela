@@ -368,6 +368,32 @@ bool apply_sampling_option(Options& options, std::string_view key, std::string_v
     else set_path(options.last_frame, key, value);
   } else if (key == "ref-vlm-drop") {
     options.codec_opsd.is_vlm_drop = parse_toggle(key, value);
+  } else if (key == "remake") {
+    options.pack.is_remake = parse_toggle(key, value);
+    options.has_explicit_remake = true;
+  } else if (key == "short-edge") {
+    const int se = number<int>(key, value, value);
+    if (se <= 0 || se % 32 != 0) fail(key, value, "must be a positive multiple of 32 (e.g. 480 or 736)");
+    options.pack.remake_short_edge = se;
+    options.pack.has_explicit_short_edge = true;
+  } else if (key == "pins") {
+    options.pack.remake_pins.clear();
+    const std::string low = ascii_lower(trim(value));
+    if (!low.empty() && low != "none" && low != "off") {
+      std::string norm_pins(value);
+      std::replace(norm_pins.begin(), norm_pins.end(), ',', ' ');
+      for (const std::string_view tok : split(norm_pins, ' ')) {
+        const std::string_view t = trim(tok);
+        if (t.empty()) continue;
+        const int p = number<int>(key, value, t);
+        if (p < 0) fail(key, value, "pin frame indices must be 0 or more");
+        options.pack.remake_pins.push_back(p);
+      }
+    }
+  } else if (key == "keyframe-until") {
+    const float ku = number<float>(key, value, value);
+    if (!(ku >= 0.f && ku <= 1.f)) fail(key, value, "must be in [0, 1]");
+    options.pack.remake_keyframe_until = ku;
   } else return false;
   return true;
 }
@@ -427,8 +453,7 @@ std::filesystem::path find_default_checkpoint(const std::filesystem::path& model
     std::error_code f_ec;
     if (!fs::is_regular_file(entry.path(), f_ec)) continue;
     const std::string name = ascii_lower(entry.path().filename().string());
-    if (!name.ends_with(".safetensors")) continue;
-    if (name.find("minimax") == std::string::npos || name.find("h3") == std::string::npos) continue;
+    if (!name.ends_with(".safetensors") || !is_h3_family_checkpoint(name)) continue;
     if (name.find("nvfp4") != std::string::npos) {
       if (prefer_nvfp4) nvfp4.push_back(entry.path());
     } else if (name.find("w4a4") != std::string::npos || name.find("int4") != std::string::npos) {

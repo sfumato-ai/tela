@@ -213,6 +213,17 @@ int main() {
                    "crf", "crf=52 rejected in JSON");
         expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","pix_fmt":"rgb24"})"); },
                    "pix-fmt", "invalid pix_fmt rejected in JSON");
+        const cli::RenderJob rm = cli::parse_render_json(
+            R"({"refs":["/s.mp4","/r1.png"],"prompt":"swap","out":"/o.mp4","remake":true,"pins":"0","short_edge":736,"keyframe_until":0.9})");
+        check::require(rm.options.size() == 4 && rm.options[0] == "remake=on" && rm.options[1] == "pins=0" &&
+                           rm.options[2] == "short-edge=736" && rm.options[3].starts_with("keyframe-until=0.9"),
+                       "serve JSON parses remake, pins, short_edge, and keyframe_until");
+        expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","remake":123})"); },
+                   "remake", "invalid remake type rejected in JSON");
+        expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","pins":[0]})"); },
+                   "pins", "non-string pins rejected in JSON");
+        expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","keyframe_until":"high"})"); },
+                   "keyframe_until", "non-numeric keyframe_until rejected in JSON");
       }
       {
         const cli::ParsedRef r1 = cli::parse_ref_spec(R"(E:\path\img.png)");

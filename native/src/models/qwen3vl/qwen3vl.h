@@ -115,6 +115,9 @@ struct Clip {
   bool has_soundtrack = true;
   std::vector<std::uint8_t> vision_keep;
   bool capture_saliency = false;
+  bool is_remake = false;
+  int remake_frames = 0;
+  int remake_sheets = 0;
 };
 
 struct Prefix {

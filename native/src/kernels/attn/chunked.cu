@@ -881,14 +881,13 @@ void launch_dense_scatter(const DenseCtx& ctx, const __nv_bfloat16* src, int sta
                           cudaStream_t stream) {
   const dim3 grid(div_up(count, tile), ctx.heads);
   dispatch_dense_path(ctx.path, [&](auto tag) {
-    constexpr Path P = decltype(tag)::value;
     auto run = [&](auto reuse_v_scale) {
-      dense_scatter_kernel<P, decltype(reuse_v_scale)::value, is_tail><<<grid, warps * 32, 0, stream>>>(
+      dense_scatter_kernel<decltype(tag)::value, decltype(reuse_v_scale)::value, is_tail><<<grid, warps * 32, 0, stream>>>(
           src, is_tail ? nullptr : ctx.q_norm, is_tail ? nullptr : ctx.k_norm, is_tail ? nullptr : ctx.rope,
           is_tail ? 0.f : ctx.eps, start_row, count, ctx.rows, ctx.queries, ctx.heads, ctx.tiles, ctx.dense_inv,
           ctx.ops, ctx.v_bf16_tmp, ctx.v_peak_next);
     };
-    if constexpr (is_8bit(P)) dispatch_bool(ctx.reuse_kv_stats, run);
+    if constexpr (is_8bit(decltype(tag)::value)) dispatch_bool(ctx.reuse_kv_stats, run);
     else run(std::false_type{});
   });
   CUDA_CHECK(cudaGetLastError());

@@ -219,6 +219,86 @@ int main() {
                               120.0) < 1e-12,
                      "3-win global RoPE preserves cond_t - target_cursor invariant");
       std::printf("fl2va oracle: first_only, last_only, first_and_last, CFG uncond, 2-win & 3-win exact 0.0 diff ok\n");
+
+      {
+        const std::uint8_t dummy_px[12]{};
+        h3_picture rm_pics[2] = {{dummy_px, 736, 480, 0.0}, {dummy_px, 480, 736, 0.0}};
+        h3_inputs rm_in{};
+        rm_in.guide = dummy_px, rm_in.guide_frames = 90, rm_in.guide_width = 832, rm_in.guide_height = 480, rm_in.guide_fps = 24.f;
+        rm_in.sheets = rm_pics, rm_in.sheet_count = 2;
+        rm_in.frames = 90, rm_in.seed = 104, rm_in.prompt = "remake pack";
+
+        engine::PackSettings rm_s;
+        rm_s.is_remake = true;
+        rm_s.remake_short_edge = 480;
+        rm_s.sampler = model::Sampler::euler;
+        rm_s.knots = {1.0f, 0.990476f, 0.965243f, 0.923077f, 0.8f, 0.631579f, 0.0f};
+        const engine::Geometry rg = engine::geometry(rm_in, rm_s);
+
+        engine::Encoded rm_e;
+        rm_e.prompt.tags.assign(30, 1);
+        rm_e.prompt.states.assign(std::size_t(30) * model::text_dim, __nv_bfloat16(0.f));
+        rm_e.guide = {std::vector<float>(std::size_t(24) * rg.video_t * 30 * 52, 0.1f), rg.video_t, 30, 52, {}, {}};
+        rm_e.sheets = {
+            {std::vector<float>(std::size_t(24) * 30 * 46, 0.2f), 30, 46, {}},
+            {std::vector<float>(std::size_t(24) * 46 * 30, 0.3f), 46, 30, {}},
+        };
+        rm_e.sound.target_t = rg.audio_t;
+        rm_e.sound.target.assign(std::size_t(64) * rg.audio_t, 0.05f);
+
+        const model::Request r_sheet = engine::pack(rm_e, rm_in, rm_s);
+        check::require(r_sheet.layout_no_kf.rows == 0 && r_sheet.cond_audio.empty(), "remake sheet mode has no ref_audio or kf drop");
+        check::require(r_sheet.mask_audio.size() == std::size_t(64) * rg.audio_t &&
+                           std::all_of(r_sheet.mask_audio.begin(), r_sheet.mask_audio.end(), [](float m) { return m == 0.f; }),
+                       "remake silent input still holds target audio clean (mask_audio == 0)");
+        check::require(r_sheet.layout.segments.size() == 6 &&
+                           r_sheet.layout.segments[1].kind == Kind::ref_img && r_sheet.layout.segments[1].t == 27 &&
+                           r_sheet.layout.segments[2].kind == Kind::ref_img && r_sheet.layout.segments[2].t == 1 &&
+                           r_sheet.layout.segments[3].kind == Kind::ref_img && r_sheet.layout.segments[3].t == 1 &&
+                           r_sheet.layout.segments[4].kind == Kind::audio && r_sheet.layout.segments[5].kind == Kind::video,
+                       "remake packs [text, guide, sheet1, sheet2, audio, video]");
+        const double got_guide_t = pos_of(r_sheet.layout, r_sheet.layout.segments[1].begin)[0];
+        const double got_sh1_t = pos_of(r_sheet.layout, r_sheet.layout.segments[2].begin)[0];
+        const double got_sh2_t = pos_of(r_sheet.layout, r_sheet.layout.segments[3].begin)[0];
+        const double got_tgt_t = pos_of(r_sheet.layout, r_sheet.layout.segments[5].begin)[0];
+        check::require(got_guide_t == 30.0 && std::abs(got_sh1_t - (30.0 + 90.0 * 5.0 / 3.0)) < 1e-9 &&
+                           std::abs(got_sh2_t - (got_sh1_t + 1.0)) < 1e-9 &&
+                           std::abs(got_tgt_t - (got_sh1_t + 2.0)) < 1e-9,
+                       "remake RoPE temporal cursors match ComfyUI Viggle Remake");
+
+        rm_s.remake_pins = {0, 45};
+        rm_s.remake_keyframe_until = 0.9f;
+        rm_e.keyframes = {
+            {0, std::vector<float>(std::size_t(24) * 30 * 52, 0.4f), 1, 30, 52},
+            {45, std::vector<float>(std::size_t(24) * 30 * 52, 0.5f), 1, 30, 52},
+        };
+        const model::Request r_pin = engine::pack(rm_e, rm_in, rm_s);
+        const int kf_rows = 2 * 15 * 26;
+        check::require(r_pin.layout.rows == r_sheet.layout.rows + kf_rows &&
+                           r_pin.layout_no_kf.rows == r_sheet.layout.rows &&
+                           same(r_pin.layout_no_kf.positions, r_sheet.layout.positions) &&
+                           r_pin.cond_video_no_kf_rows == kf_rows,
+                       "remake layout_no_kf matches unpinned layout bit-for-bit and records cond_video_no_kf_rows");
+        check::require(!r_pin.use_no_kf_layout(0.923077f) && r_pin.use_no_kf_layout(0.8f),
+                       "remake keyframe_until=0.9 keeps keyframes on steps 0..3 and drops on steps 4..5");
+        check::require(std::memcmp(r_pin.cond_video.data() + std::size_t(kf_rows) * 96,
+                                   r_sheet.cond_video.data(),
+                                   r_sheet.cond_video.size() * sizeof(float)) == 0,
+                       "remake cond_video tail after keyframes matches unpinned cond_video bit-for-bit");
+        const model::Modulation m_hi = model::assign_modulation(r_pin, 0.923077f);
+        const model::Modulation m_lo = model::assign_modulation(r_pin, 0.8f);
+        check::require(m_hi.ranges.back().end == r_pin.layout.rows && m_lo.ranges.back().end == r_pin.layout_no_kf.rows,
+                       "assign_modulation switches between full and no-kf layouts across keyframe_until");
+
+        const auto req_path = check::scratch("remake-pin-roundtrip.safetensors");
+        engine::write_request(r_pin, req_path);
+        const model::Request r_pin_back = engine::read_request(req_path);
+        std::filesystem::remove(req_path);
+        check::require(r_pin_back.keyframe_until == 0.9f && r_pin_back.cond_video_no_kf_rows == kf_rows &&
+                           same(r_pin_back.layout_no_kf.positions, r_pin.layout_no_kf.positions),
+                       "write_request/read_request round-trips remake keyframe_until and layout_no_kf");
+        std::printf("remake pack: guide->sheets order, silent clean audio, pins & keyframe_until=0.9 round-trip ok\n");
+      }
     }
 
     const auto file = check::data("p01/crush-05mp/request.safetensors");

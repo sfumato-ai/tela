@@ -64,6 +64,17 @@ struct Request {
   layout::Layout layout_uncond;
   float cfg_scale = 0.f;
   std::filesystem::path dwd_adapter;
+  float keyframe_until = 0.f;
+  layout::Layout layout_no_kf;
+  layout::Layout layout_uncond_no_kf;
+  int cond_video_no_kf_rows = 0;
+
+  bool use_no_kf_layout(float sigma) const noexcept {
+    return layout_no_kf.rows > 0 && keyframe_until > 0.f && sigma < keyframe_until;
+  }
+  const layout::Layout& active_layout(float sigma) const noexcept {
+    return use_no_kf_layout(sigma) ? layout_no_kf : layout;
+  }
 };
 
 struct Result {

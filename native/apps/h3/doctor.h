@@ -122,13 +122,13 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
         {}, {}, {.primary_filename = "h3-act-scales.safetensors", .fallback_filename = {}, .model_label = "H3"});
   } catch (...) {}
 
-  auto scan_dir = [](const fs::path& dir, auto&& filter, std::vector<DoctorFileEntry>& dst) {
+  auto scan_dir = [](const std::filesystem::path& dir, auto&& filter, std::vector<DoctorFileEntry>& dst) {
     std::error_code ec;
-    if (!fs::is_directory(dir, ec)) return;
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    if (!std::filesystem::is_directory(dir, ec)) return;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
       std::error_code f_ec;
-      if (!fs::is_regular_file(entry.path(), f_ec)) continue;
-      if (auto item = filter(entry.path(), f_ec ? 0ull : std::uint64_t(fs::file_size(entry.path(), f_ec))))
+      if (!std::filesystem::is_regular_file(entry.path(), f_ec)) continue;
+      if (auto item = filter(entry.path(), f_ec ? 0ull : std::uint64_t(std::filesystem::file_size(entry.path(), f_ec))))
         dst.push_back(std::move(*item));
     }
     std::sort(dst.begin(), dst.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
@@ -139,8 +139,7 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
     scan_dir(r.models_dir / "diffusion_models",
              [](const fs::path& p, std::uint64_t sz) -> std::optional<DoctorFileEntry> {
                const std::string name = p.filename().string(), low = parse::ascii_lower(name);
-               if (!low.ends_with(".safetensors") || low.find("minimax") == std::string::npos || low.find("h3") == std::string::npos)
-                 return std::nullopt;
+               if (!low.ends_with(".safetensors") || !engine::is_h3_family_checkpoint(low)) return std::nullopt;
                return DoctorFileEntry{name, checkpoint_tag(name), sz};
              },
              r.checkpoints);

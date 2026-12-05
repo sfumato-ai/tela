@@ -715,6 +715,37 @@ int main() {
                    {"render", "--first-frame", sheet_bmp.string(), "--ref", sheet2_bmp.string(), "--prompt", "hi",
                     "-o", (scratch / "out.mp4").string()},
                    {"cannot be combined"});
+
+        const engine::Options rm = parse({"remake=on", "short-edge=736", "pins=0, 45", "keyframe-until=0.85"});
+        require(rm.pack.is_remake && rm.has_explicit_remake && rm.pack.remake_short_edge == 736 &&
+                    rm.pack.has_explicit_short_edge &&
+                    (rm.pack.remake_pins == std::vector<int>{0, 45}) && rm.pack.remake_keyframe_until == 0.85f,
+                "remake options parse");
+        const engine::Options rm_clr = parse({"remake=off", "pins=none", "short_edge=480", "keyframe_until=0.9"}, rm);
+        require(!rm_clr.pack.is_remake && rm_clr.pack.remake_pins.empty() && rm_clr.pack.remake_short_edge == 480 &&
+                    rm_clr.pack.remake_keyframe_until == 0.9f,
+                "remake underscore aliases and pin clearing");
+        require(parse({"pins="}, rm).pack.remake_pins.empty() &&
+                    (parse({"pins=12 190"}).pack.remake_pins == std::vector<int>{12, 190}),
+                "empty and space-separated pins parse");
+        expect_rejected("remake=maybe", "remake");
+        expect_rejected("short-edge=0", "short-edge");
+        expect_rejected("short-edge=500", "short-edge");
+        expect_rejected("pins=-1", "pins");
+        expect_rejected("pins=abc", "pins");
+        expect_rejected("keyframe-until=-0.1", "keyframe-until");
+        expect_rejected("keyframe-until=1.5", "keyframe-until");
+
+        const fs::path rm_models = scratch / "remake_models";
+        fs::create_directories(rm_models / "diffusion_models");
+        std::ofstream(rm_models / "diffusion_models/viggle-remake-swap-int4.safetensors") << "x";
+        require(engine::find_default_checkpoint(rm_models).filename() == "viggle-remake-swap-int4.safetensors",
+                "find_default_checkpoint discovers viggle-remake checkpoints");
+        require(hlp_kf.output.find("--remake") != std::string::npos &&
+                    hlp_kf.output.find("--short-edge") != std::string::npos &&
+                    hlp_kf.output.find("--pins") != std::string::npos &&
+                    hlp_kf.output.find("--keyframe-until") != std::string::npos,
+                "--help lists remake flags");
       }
       cleanup();
     } catch (...) {

@@ -116,11 +116,15 @@ class Sampler {
     NVML_CHECK(nvmlDeviceGetClockInfo(device_, NVML_CLOCK_SM, &s.sm_mhz));
     NVML_CHECK(nvmlDeviceGetFieldValues(device_, 1, &power));
     NVML_CHECK(power.nvmlReturn);
+#ifdef nvmlTemperature_v1
     nvmlTemperature_t temperature{nvmlTemperature_v1, NVML_TEMPERATURE_GPU, 0};
     NVML_CHECK(nvmlDeviceGetTemperatureV(device_, &temperature));
+    s.celsius = temperature.temperature;
+#else
+    NVML_CHECK(nvmlDeviceGetTemperature(device_, NVML_TEMPERATURE_GPU, &s.celsius));
+#endif
     nvmlMemory_t memory{};
     NVML_CHECK(nvmlDeviceGetMemoryInfo(device_, &memory));
-    s.celsius = temperature.temperature;
     s.watts = power.value.uiVal / 1000.0;
     s.used_mib = unsigned(memory.used >> 20);
     return s;
