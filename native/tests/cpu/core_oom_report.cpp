@@ -1,7 +1,6 @@
 #include "check.h"
 #include "core/check.h"
 
-#include <cstdio>
 #include <string>
 
 namespace {

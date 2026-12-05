@@ -57,8 +57,6 @@ class MappedFile {
 #ifdef _WIN32
   void* file_handle_ = nullptr;
   void* map_handle_ = nullptr;
-#else
-  int fd_ = -1;
 #endif
   std::unique_ptr<DirectState> direct_;
 };
@@ -148,30 +146,5 @@ struct HostCopy {
   void* dst_host = nullptr;
   ByteSource src;
 };
-
-}
-
-namespace h3::env {
-
-inline std::string str(const char* name) { return os::env_var(name); }
-
-inline std::optional<int> integer(const char* name) {
-  const std::string v = os::env_var(name);
-  return v.empty() ? std::nullopt : std::optional<int>(std::atoi(v.c_str()));
-}
-
-inline std::optional<float> floating(const char* name) {
-  const std::string v = os::env_var(name);
-  return v.empty() ? std::nullopt : std::optional<float>(std::strtof(v.c_str(), nullptr));
-}
-
-inline int integer_or(const char* name, int fallback) { return integer(name).value_or(fallback); }
-inline float floating_or(const char* name, float fallback) { return floating(name).value_or(fallback); }
-
-inline std::optional<bool> flag(const char* name) {
-  const std::string v = os::env_var(name);
-  if (v.empty()) return std::nullopt;
-  return std::atoi(v.c_str()) != 0;
-}
 
 }

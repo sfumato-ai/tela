@@ -12,7 +12,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <string>
 #include <vector>
 
@@ -25,41 +24,6 @@ using test_gpu::Int4DeviceWeight;
 using test_gpu::Int4HostWeight;
 using test_gpu::Rng;
 using test_gpu::sz;
-
-__device__ __forceinline__ std::uint32_t unpack_s4x4_to_s8x4_ref(std::uint32_t word, std::uint32_t perm_sel) {
-  const std::uint32_t dup = __byte_perm(word, 0u, perm_sel);
-  const std::uint32_t nibs = (dup & 0x000F000Fu) | ((dup >> 4) & 0x0F000F00u);
-  return (nibs & 0x08080808u) * 30u + nibs;
-}
-
-__global__ void test_unpack_all_nibbles_kernel(std::int8_t* out_lo, std::int8_t* out_hi) {
-  const int tid = threadIdx.x;
-  if (tid >= 16) return;
-  std::uint32_t word = 0;
-  for (int i = 0; i < 8; ++i) word |= static_cast<std::uint32_t>((tid + i) & 0xF) << (4 * i);
-  const std::uint32_t lo = unpack_s4x4_to_s8x4_ref(word, 0x1100u);
-  const std::uint32_t hi = unpack_s4x4_to_s8x4_ref(word, 0x3322u);
-  for (int i = 0; i < 4; ++i) {
-    out_lo[tid * 4 + i] = static_cast<std::int8_t>((lo >> (8 * i)) & 0xFFu);
-    out_hi[tid * 4 + i] = static_cast<std::int8_t>((hi >> (8 * i)) & 0xFFu);
-  }
-}
-
-void test_exhaustive_nibble_unpack() {
-  DeviceBuf<std::int8_t> d_lo(64), d_hi(64);
-  test_unpack_all_nibbles_kernel<<<1, 32>>>(d_lo.ptr, d_hi.ptr);
-  CUDA_CHECK(cudaGetLastError());
-  CUDA_CHECK(cudaDeviceSynchronize());
-  const auto h_lo = d_lo.download(), h_hi = d_hi.download();
-  for (int tid = 0; tid < 16; ++tid) {
-    for (int i = 0; i < 4; ++i) {
-      const int nib_lo = (tid + i) & 0xF, nib_hi = (tid + i + 4) & 0xF;
-      require(static_cast<int>(h_lo[sz(tid * 4 + i)]) == (nib_lo >= 8 ? nib_lo - 16 : nib_lo), "s4->s8 unpack lo nibble mismatch");
-      require(static_cast<int>(h_hi[sz(tid * 4 + i)]) == (nib_hi >= 8 ? nib_hi - 16 : nib_hi), "s4->s8 unpack hi nibble mismatch");
-    }
-  }
-  std::printf("  [PASS] exhaustive s4->s8 unpack (all 16 signed nibbles [-8..+7], lo/hi halves)\n");
-}
 
 void check_plain(Rng& rng, int m, int n, int k, int rank, int grp, bool with_bias, bool pattern = false) {
   const Int4HostWeight hw = test_gpu::make_int4_weight(rng, n, k, rank, grp, with_bias, pattern, 0.01, 0.04, 0.05, 0.3);
@@ -203,50 +167,12 @@ void check_swiglu_quantize_branch(Rng& rng, int m, int k_fc1, int n_half, int n_
   require(act_rel < 5e-3 && quant_rel < 1e-3 && y_rel < 1.5e-2, "w4a8 multiply_swiglu_quantize+branch mismatch vs unfused reference");
 }
 
-void run_bench(Rng& rng) {
-  struct Shape {
-    const char* name;
-    int m, n, k;
-    bool swiglu;
-  };
-  std::printf("\n=== W4A8 Isolated Benchmark (g=256, r=32) ===\n");
-  const Shape shapes[] = {
-      {"DiT-QKV  (3072->9216)", 27648, 9216, 3072, false}, {"DiT-Out  (3072->3072)", 27648, 3072, 3072, false},
-      {"DiT-FC1  (3072->16384)", 27648, 16384, 3072, false}, {"DiT-FC2  (8192->3072)", 27648, 3072, 8192, false},
-      {"H3-QKV   (5376->16128)", 30310, 16128, 5376, false}, {"H3-Out   (5376->5376)", 30310, 5376, 5376, false},
-      {"H3-FC1sw (5376->28672)", 6144, 28672, 5376, true}, {"H3-FC2   (14336->5376)", 6144, 5376, 14336, false},
-  };
-  for (const auto& s : shapes) {
-    const Int4DeviceWeight dw(test_gpu::make_int4_weight(rng, s.n, s.k, 32, 256, false, false, 0.01, 0.04, 0.05, 0.3));
-    DeviceBuf<__nv_bfloat16> dx(sz(s.m, s.k)), dy(sz(s.m, s.swiglu ? s.n / 2 : s.n));
-    DeviceBuf<std::uint8_t> cm(linear::coded_bytes(linear::Format::int4, linear::Input::plain, s.m, s.k, linear::Path::w4a8));
-    dx.fill_byte(0x3f);
-    linear::Coded coded{};
-    const double q_ms = test_gpu::bench_ms([&] {
-      coded = linear::quantize(linear::Format::int4, linear::Path::w4a8, linear::Input::plain, dx.ptr, s.m, s.k, cm.ptr, 0, &dw.view);
-    }, 5, 30);
-    const double g_ms = test_gpu::bench_ms([&] {
-      if (s.swiglu) linear::multiply_swiglu(linear::Format::int4, linear::Path::w4a8, coded, dw.view, dy.ptr, 0);
-      else linear::multiply(linear::Format::int4, linear::Path::w4a8, coded, dw.view, dy.ptr, 0);
-    }, 5, 30);
-    const double ops = 2.0 * static_cast<double>(s.m) * s.n * s.k;
-    std::printf("  %-24s M=%-5d  quant=%5.2f ms  gemm=%5.2f ms  (%6.1f TOPS gemm / %6.1f TOPS e2e)\n", s.name, s.m,
-                q_ms, g_ms, ops / (g_ms * 1e-3) / 1e12, ops / ((q_ms + g_ms) * 1e-3) / 1e12);
-  }
 }
 
-}
-
-int main(int argc, char** argv) {
-  return check::run("kernels_linear_w4a8", [&] {
+int main() {
+  return check::run("kernels_linear_w4a8", [] {
     test_gpu::require_cuda();
-    bool do_bench = false;
-    for (int i = 1; i < argc; ++i)
-      if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
-
     Rng rng(0x57413438ULL);
-    std::printf("L0 kernels_linear_w4a8:\n");
-    test_exhaustive_nibble_unpack();
     for (int m : {1, 17, 255, 513}) check_plain(rng, m, 256, 512, 32, 256, false, m == 17);
     check_plain(rng, 4096, 512, 512, 32, 256, true);
     check_plain(rng, 131, 9216, 3072, 32, 256, false);
@@ -269,7 +195,5 @@ int main(int argc, char** argv) {
     check_swiglu_quantize_branch(rng, 277, 512, 512, 256, 32, {32});
     check_swiglu_quantize_branch(rng, 277, 512, 512, 256, 0, {16, 48});
     check_w4a8_vs_w4a4_accuracy_gain(rng);
-    if (do_bench) run_bench(rng);
-    std::printf("ALL kernels_linear_w4a8 CHECKS PASSED\n");
   });
 }

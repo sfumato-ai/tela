@@ -1,6 +1,3 @@
-// geometry and the packed layout on S1-01's six real renders (crush, AQM, coffee at 0.5 and 0.92 MP): the guides and the
-// sheet are decoded from the real files by the media code, and the sizes the engine resolves must be the reference
-// workflow's (results/S1-01/rows.json: output size, latent grids, audio steps, sequence length and every segment).
 #include "check.h"
 #include "engine/media.h"
 #include "engine/stages.h"
@@ -36,7 +33,6 @@ void expect(bool is_ok, const std::string& what, const std::string& got, const s
 
 std::string pair(int a, int b) { return std::to_string(a) + "x" + std::to_string(b); }
 
-// What a kind is called in rows.json, to line the segments up with ours.
 const char* kind_name(layout::Kind kind) {
   using layout::Kind;
   switch (kind) {
@@ -51,7 +47,6 @@ const char* kind_name(layout::Kind kind) {
   return "?";
 }
 
-// The pieces pack reads, at the grids geometry asks for and with the text rows the reference had.
 engine::Encoded pieces_for(const engine::Geometry& g, int text_rows) {
   engine::Encoded e;
   e.prompt.states.assign(std::size_t(text_rows) * model::text_dim, __nv_bfloat16(0.f));
@@ -105,8 +100,7 @@ int main() {
       std::printf("fl2va geometry: canvas inference, alignment, and mixing guards ok\n");
     }
 
-    const fs::path rows_file = fs::path(__FILE__).parent_path() / "../../../results/S1-01/rows.json";
-    if (!fs::exists(rows_file)) throw check::Skip{"missing " + rows_file.string()};
+    const fs::path rows_file = check::data("S1-01/published/rows.json");
     std::ifstream in(rows_file);
     check::require(bool(in), "cannot read " + rows_file.string());
     const json rows = json::parse(in);
@@ -153,7 +147,6 @@ int main() {
              pair(g.guide_feed_width, g.guide_feed_height), pair(want.at("guide_feed_wh")[0], want.at("guide_feed_wh")[1]));
       expect(g.reference_t == video.at("ref_audio_t"), std::string(c.name) + " reference audio steps", std::to_string(g.reference_t), std::to_string(int(video.at("ref_audio_t"))));
 
-      // The packed layout built from pieces at those grids: every segment and the sequence length as the reference's.
       const int text_rows = want.at("text_len");
       engine::PackSettings knotted = settings;
       knotted.knots = {1.f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.f};
@@ -173,8 +166,6 @@ int main() {
       }
     }
 
-    // The H3 node's own numbers for the 3 s clip at 48 kHz: 146,000 samples cut, 97,334 at 32 kHz, 121 whole steps from 267.
-    // The clips decode at their own 48 kHz, so the loop above met the same numbers.
     {
       const engine::Clip& crush = clips.at("crush-guide-3s.mp4");
       std::vector<float> native(std::size_t(146000) * 2);
@@ -188,7 +179,6 @@ int main() {
                      "the 48 kHz sound's cut, resample and crop are not the H3 node's (146000, 97334, 121 steps from 267, 122)");
     }
 
-    // sheet_megapixels overrides the output-area cap (scaling down only, rounded to 32); guide_megapixels overrides the guide feed size.
     {
       const engine::Clip& crush = clips.at("crush-guide-3s.mp4");
       h3_inputs ref_in{};
@@ -233,7 +223,6 @@ int main() {
                      "guide_megapixels=0.5 changes guide feed and reference canvas");
     }
 
-    // Inputs no render can run are refused, naming the problem.
     const engine::Clip& clip = clips.begin()->second;
     h3_inputs inputs{};
     inputs.guide = clip.frames.data(), inputs.guide_frames = clip.count, inputs.guide_width = clip.width, inputs.guide_height = clip.height, inputs.guide_fps = 30.f;
@@ -250,7 +239,6 @@ int main() {
     check::require(check::error_of([&] { engine::geometry(inputs, bad_sheet); }).find("sheet_megapixels") != std::string::npos,
                    "non-positive sheet_megapixels is refused");
 
-    // Multi-picture geometry: per-sheet megapixels, fallback to sheet_megapixels / output area, never upscaled.
     {
       const engine::Clip& crush = clips.at("crush-guide-3s.mp4");
       h3_picture pics[3] = {
@@ -275,7 +263,6 @@ int main() {
       check::require(gm.sheets[1].width == 448 && gm.sheets[1].height == 576, "sheet 2 0.25mp size mismatch");
       check::require(gm.sheets[2].width == 512 && gm.sheets[2].height == 512, "sheet 3 must not upscale");
 
-      // 1-sheet via sheets[] matches legacy sheet field identically.
       h3_inputs one_new = multi;
       one_new.sheet_count = 1;
       h3_inputs one_old = multi;
@@ -286,7 +273,6 @@ int main() {
                          g1.sheets[0].width == g0.sheets[0].width && g1.sheets[0].height == g0.sheets[0].height,
                      "1-sheet via sheets[] must match legacy sheet field");
 
-      // Error handling for invalid multi-sheet inputs.
       h3_inputs bad = multi;
       bad.sheet_count = -1;
       check::require(!check::error_of([&] { engine::geometry(bad, s); }).empty(), "negative sheet_count refused");

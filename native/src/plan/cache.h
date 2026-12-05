@@ -69,7 +69,6 @@ class ReblockCache {
   void wait_d2h(cudaStream_t compute);
   bool can_reuse(int block, int step, int sparse, int heads) const;
   void store_async(int block, int step, const std::int32_t* dev_perm, cudaStream_t compute);
-  void load_async(int block, std::int32_t* dev_perm, cudaStream_t compute);
   void load_async(int block, int step, std::int32_t* dev_perm, cudaStream_t compute);
   void sync() const;
   void release() noexcept;

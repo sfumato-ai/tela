@@ -383,7 +383,7 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--pix-fmt <fmt>` | `yuv420p` | H.264 pixel format for `.mp4` output: `yuv420p` or `yuv444p` |
 | `--size <WxH\|Xmp>` | `0.92mp`, or `16mp` for `MiniMax-H3-Image` | Output resolution such as `1280x704`, `1728x2368`, `2432x3328`, `0.92mp`, `16mp` |
 | `--width <px>`, `--height <px>` | from `--size` | Explicit width and height in pixels, multiples of 32 |
-| `--frames <N>` | auto: `1` for image ext, guide length for video | Frame count: `1` for stills, `17k+5` such as `73`, `124`, `209`, `243` for video |
+| `--frames <N>` | auto: `1` for image ext, guide length for guided video, `73` otherwise | Frame count: `1` for stills, `17k+5` such as `73`, `124`, `209`, `243` for video |
 | `--seed <N>` | `0` | Deterministic RNG seed; `-1` picks a cryptographic random seed |
 | `--sampler <name>` | `lcm` | `lcm`, `euler`, or `piflow` (`piflow` defaults to the `pi-H3 1.5` schedule: `max_raw_t=1.0`, `final_step_size_scale=0.5`) |
 | `--steps <N>` | schedule length | Step count for `piflow` such as `2`, `4`, or `8` |
@@ -399,13 +399,13 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--cuda-graph <mode>` | `off` | Opt-in static-shape DiT CUDA Graph capture: `off`, `on`, or `auto` (`<= 16,384` tokens); bit-exact with eager mode |
 | `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; supports Diffusers `.lora_A/.lora_B`, Civitai Kohya `lora_unet_*.lora_down/.lora_up`, and `pi-H3` adapters in Video VAE mode (auto-folds DiT overrides without DWD); pass `--lora none` first to clear preset |
 | `--audio <mode\|path>` | `forced` with guide, else `generate` | `forced`, `generate`, `none`, or path to external audio file |
-| `--spark <on\|off>` | `on`, `min_rows = 12288` | Toggle Spark-H3 block-sparse attention; tune with `--spark-topk`, `--spark-warmup`, `--spark-min-rows` |
+| `--spark <on\|off>` | `on` via the default preset when neither `--preset` nor `--checkpoint` is given, else `off`; `min_rows = 12288` | Toggle Spark-H3 block-sparse attention; tune with `--spark-topk`, `--spark-warmup`, `--spark-min-rows` |
 | `--ref-tokens <spec>` | `full` | `full`, `codec[:drop]`, or `pcrg[:drop[:sigma]]` reference-token pruning |
 | `--ref-mask <path>` | off | Optional foreground keep-mask video or image for reference pruning |
 | `--ref-vlm-drop <on\|off>` | `on` | Toggle VLM-side reference token pruning when `--ref-tokens codec` is active |
 | `--ref-cache <mode>` | `off` | [DnA](https://arxiv.org/abs/2612.06310) source-KV caching ([project page](https://cornell-vailab.github.io/DnA/)): `off`, `auto` (enables at `>= 35%` reusable ref tokens), `dna` (`{0}` for `<= 8` steps, `{0, steps/2}` for `> 8` steps), or `dna:<steps>` such as `dna:0,3`; stacks with Spark-H3 |
 | `--step-cache <mode>` | `off` | Opt-in step caching: `off`, `reuse`, `tea`, or `taylor`; use `--step-cache-thresh 0.30` for 25-step Euler |
-| `--vram-budget <tier>` | `auto` | Hard VRAM cap: `auto`, `6gb`, `8gb`, `12gb`, `16gb` |
+| `--vram-budget <tier>` | `auto` | Hard VRAM cap: `auto`, or `<amount>mb`/`<amount>mib` (MiB) or `<amount>gb`/`<amount>gib` (GiB) such as `6gb`, `8gb`, `12gb`, `16gb`, `7230mb`, up to `1024 GiB` |
 | `--qkv-chunk <mode>` | `auto` | Chunked QKV single-pass producer: `auto` uses `4096` above `32,768` tokens and `off` on short clips, or pass `off` or an explicit multiple of 64 |
 | `--window-frames <N>` | `0` | Temporal context window length such as `141`; `0` runs single-pass whenever VRAM allows |
 | `--window-overlap <N>` | `0` | Context window overlap frames such as `39` |
@@ -431,7 +431,7 @@ Explicit CLI flags override environment variables.
 | `TELA_OVERWRITE` | `0` | Set `1` to overwrite explicit `-o <file>` targets instead of auto-bumping (`file_00001.ext`). |
 | `TELA_CRF` | `16` | Default H.264 `libx264` CRF (`0..51`, `0` = lossless) for `.mp4` encoding. Overridden by `--crf`. |
 | `TELA_VRAM_BUDGET` | `auto` | VRAM ceiling for DiT, text encoder, and VAEs such as `6gb`, `8gb`, `12gb`, `16gb`, `7230mb`. Overridden by `--vram-budget`. |
-| `TELA_PRELOAD_CODECS` | `off` | Set `1`, `true`, or `on` to keep Qwen3-VL and VAEs resident in host RAM when host RAM exceeds 40 GB and VRAM budget exceeds 12 GB. Overridden by `--preload-codecs`. |
+| `TELA_PRELOAD_CODECS` | `off` | Set `1`, `true`, or `on` to keep Qwen3-VL and VAEs resident in host RAM when host RAM exceeds 40 GB with `--quant text=int4` (36 GB with `text=int8`) and VRAM budget exceeds 12 GB. Overridden by `--preload-codecs`. |
 | `TELA_PREVIEW_PROTO` | `auto` | Force terminal preview protocol: `auto`, `kitty`, or `ansi`. |
 | `NO_COLOR` | unset | Any non-empty value disables ANSI color and Kitty Graphics, falling back to 7-bit monochrome ASCII. |
 | `TERM`, `TERM_PROGRAM`, `KITTY_WINDOW_ID`, `TMUX`, `STY` | OS terminal | Terminal capability probes used by `--preview auto` and Kitty Graphics detection. |
@@ -442,6 +442,6 @@ Explicit CLI flags override environment variables.
 | Variable | Default | Description |
 |---|---|---|
 | `H3_HOST_RAM_MB` | physical RAM | Override reported host RAM in MiB to test low-RAM streaming paths on larger machines. |
-| `H3_HOST_PIN_LIMIT_MB` | 60% RAM, `>= 2 GB` free | Override pinned host-memory ceiling in MiB for Qwen3-VL weights and host-pinned rings. |
+| `H3_HOST_PIN_LIMIT_MB` | `min(75% RAM, RAM - 4 GB)` on Linux, `min(50% RAM, RAM - 4 GB)` on Windows, `50% RAM` when RAM is `4 GB` or less | Override pinned host-memory ceiling in MiB for Qwen3-VL weights and host-pinned rings. |
 | `H3_CODEC_FFMPEG` | `$H3_DATA/tools/ffmpeg-7.0.2` → `ffmpeg` | Explicit path to pinned FFmpeg 7.0.2 binary for reproducible CodecOPSD x264 motion vectors. |
 | `H3_DATA` | unset | Optional auxiliary tools and test fixtures root. |

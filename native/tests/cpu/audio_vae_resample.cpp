@@ -1,5 +1,3 @@
-// The 32 kHz resample against torchaudio's on crush's own sound (48 kHz stereo, cut to 73 frames): the bar is FP32 noise,
-// relative L2 of 1e-6. A mono clip must come out as two equal channels.
 #include "check.h"
 #include "models/h3/audio_vae.h"
 

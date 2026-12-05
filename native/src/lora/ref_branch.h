@@ -27,7 +27,6 @@ struct RefPair {
 struct RefBlock {
   RefPair q, k, v, out, fc1, fc2;
   bool has_qkv() const { return bool(q) || bool(k) || bool(v); }
-  bool has_mlp() const { return bool(fc1) || bool(fc2); }
 };
 
 class RefBranch {
@@ -45,9 +44,6 @@ class RefBranch {
   bool has_fc2(int block) const {
     return block >= 0 && block < model::block_count && blocks_[block].slots[5].rank > 0;
   }
-  bool has_mlp(int block) const { return has_fc1(block) || has_fc2(block); }
-  const std::filesystem::path& path() const { return path_; }
-  float strength() const { return strength_; }
   std::size_t host_bytes() const { return pinned_ ? pinned_->size() : 0; }
 
   RefBlock acquire(int block, void* scratch, cudaStream_t compute);
@@ -84,8 +80,6 @@ class RefBranch {
     std::array<SlotMeta, 6> slots{};
   };
 
-  std::filesystem::path path_;
-  float strength_ = 1.f;
   std::unique_ptr<Pinned> pinned_;
   std::array<BlockMeta, model::block_count> blocks_{};
   std::array<int, model::block_count> piece_index_{};

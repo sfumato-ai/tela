@@ -1,8 +1,3 @@
-// L1: the vision tower on R3-CAP's dumps (crush 0.5 and 0.92 MP). Checks:
-//   1. patchify(8-bit RGB24 from pic<k>.pixels) vs vision<k>.pixels (FP32, max abs <= 8-bit quantization bound);
-//   2. exact-erf merger GELU vs std::erff (guards against tanh approximation in DeepStack / final mergers);
-//   3. merged and 3 DeepStack features vs te-4's FP32 oracle <= reference error, printed next to reference's distance;
-//   4. timing (median of 5 at 0.92 MP, ms and TFLOPS) with Ring V0/V1/V2 release overlap.
 #include "../text_encoder_test.h"
 #include "core/check.h"
 #include "core/ring.h"
@@ -113,7 +108,6 @@ void run_case(const char* name, const Host& host, cudaStream_t stream) {
     total_merged += (grid.h * grid.w) / 4;
   }
 
-  // 1. Patches check: patchify(8-bit RGB) vs vision<k>.pixels.
   const std::size_t scratch_sz = vision_bytes(spans);
   std::byte *d_scratch = nullptr, *d_ring = nullptr;
   float* d_patches = nullptr;
@@ -142,7 +136,6 @@ void run_case(const char* name, const Host& host, cudaStream_t stream) {
   std::printf("%s patches: max_abs=%.6f (1/255/0.5=%.6f)\n", name, max_patch_abs, 1.0 / 255.0 / 0.5);
   check::require(max_patch_abs <= 0.012, std::string(name) + ": patchify max_abs exceeded 8-bit rounding bound");
 
-  // 2. Vision tower forward through Ring (with LM layers queued behind V0/V1/V2).
   const VisionOut vout{d_merged, {d_ds[0], d_ds[1], d_ds[2]}};
   {
     Ring ring(host.pieces, slots, d_ring, stream);
@@ -190,7 +183,6 @@ void run_case(const char* name, const Host& host, cudaStream_t stream) {
   std::printf("%s vision total: ours to oracle %.5f | ref to oracle %.5f (json %.5f)\n", name, tot_ours, tot_ref, ref_bar);
   check::require(tot_ours <= ref_bar, std::string(name) + ": vision features farther from oracle than reference");
 
-  // 3. Timing at 0.92 MP: 1 warmup + 5 timed runs (GPU events, V0/V1/V2 streamed through Ring).
   if (std::string(name) == "crush-092mp") {
     const Pieces v_only{{host.pieces.copies[0], host.pieces.copies[1], host.pieces.copies[2]}, host.pieces.slot_bytes};
     cudaEvent_t t0, t1;

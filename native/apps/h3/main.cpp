@@ -297,11 +297,6 @@ struct HudRelay {
   }
 };
 
-struct RelayDetach {
-  h3_engine* handle = nullptr;
-  ~RelayDetach() { if (handle) h3_set_progress(handle, nullptr, nullptr); }
-};
-
 h3_outputs render_with_hud(const Engine& engine, const h3_inputs& inputs, const std::string& name,
                            HudDetachGuard& open_guard, bool& had_preview,
                            const cli::output_name::Spec* out_spec = nullptr,
@@ -311,7 +306,6 @@ h3_outputs render_with_hud(const Engine& engine, const h3_inputs& inputs, const 
     open_guard.hud->set_output_name(name);
     HudRelay relay{open_guard.hud.get(), out_spec, preview_fields ? *preview_fields : cli::output_name::Fields{}};
     if (out_spec && preview_fields) h3_set_progress(engine.handle, HudRelay::callback, &relay);
-    const RelayDetach detach_relay{out_spec && preview_fields ? engine.handle : nullptr};
     const h3_outputs out = engine.render(inputs);
     open_guard.finish();
     return out;
@@ -421,13 +415,7 @@ void render_clips(const Cli& cli) {
     return f;
   };
 
-  auto clip_limit = [](int frames) {
-    if (frames <= 0) return 0;
-    int n = std::max(5, frames);
-    while (n % 17 != 5) ++n;
-    return n;
-  };
-  const int max_clip_frames = clip_limit(cli.frames);
+  const int max_clip_frames = cli.frames <= 0 ? 0 : engine::round_up_frames(cli.frames);
 
   struct InitialMedia { std::vector<engine::Picture> sheets; engine::Pcm sound; engine::Clip first_clip; };
   auto init_fut = std::async(std::launch::async, [&] {

@@ -340,10 +340,6 @@ void ReblockCache::load_async(int block, int step, std::int32_t* dev_perm, cudaS
   }
 }
 
-void ReblockCache::load_async(int block, std::int32_t* dev_perm, cudaStream_t compute) {
-  load_async(block, -1, dev_perm, compute);
-}
-
 void ReblockCache::sync() const {
   if (copy_) gpu::sync_download(copy_);
 }

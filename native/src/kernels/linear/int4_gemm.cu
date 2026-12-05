@@ -413,17 +413,6 @@ __global__ void __launch_bounds__(kThreads, 2)
   }
 }
 
-__device__ __forceinline__ __half2 i32x2_to_h2(std::int32_t a, std::int32_t b) {
-  return __halves2half2(__int2half_rn(a), __int2half_rn(b));
-}
-
-// 64-bit row*stride+col without hoisting 64-bit strides across the 255-reg IMMA K-loop (0 spills on sm_86/sm_89).
-__device__ __forceinline__ std::size_t wide_offset(int row, int stride, std::size_t col) {
-  std::size_t out;
-  asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(out) : "r"(static_cast<std::uint32_t>(row)), "r"(static_cast<std::uint32_t>(stride)), "l"(col));
-  return out;
-}
-
 constexpr int kBM256 = 256;
 constexpr int kBN256 = 128;
 
@@ -514,22 +503,22 @@ __global__ void __launch_bounds__(256, 1)
     for (int it = 0; it < 8; ++it) {
       const int r = r0 + it * 32;
       const int g_row = bm + r;
-      cp_async_cg_16(buf.A + swizzle128_offset(r, c), a.q_x + wide_offset(min(g_row, a.M - 1), k_bytes, col_off), g_row < a.M);
+      cp_async_cg_16(buf.A + swizzle128_offset(r, c), a.q_x + wide_off(min(g_row, a.M - 1), k_bytes, col_off), g_row < a.M);
     }
 #pragma unroll 1
     for (int it = 0; it < 4; ++it) {
       const int r = r0 + it * 32;
       const int g_row = global_n_row(r);
-      cp_async_cg_16(buf.B + swizzle128_offset(r, c), a.q_w + wide_offset(min(g_row, a.N - 1), k_bytes, col_off), valid_n_row(r));
+      cp_async_cg_16(buf.B + swizzle128_offset(r, c), a.q_w + wide_off(min(g_row, a.N - 1), k_bytes, col_off), valid_n_row(r));
     }
     if (tid < 32) {
       const int r = tid * 8, m_row = bm + r;
       const bool pred = (m_row < a.M);
-      cp_async_cg_16(&buf.sA[r], a.s_x + wide_offset(kt, a.s_x_stride, std::size_t(pred ? m_row : 0)), pred);
+      cp_async_cg_16(&buf.sA[r], a.s_x + wide_off(kt, a.s_x_stride, std::size_t(pred ? m_row : 0)), pred);
     } else if (tid < 48) {
       const int r = (tid - 32) * 8, n_row = global_n_row(r);
       const bool pred = valid_n_row(r);
-      cp_async_cg_16(&buf.sB[r], a.w_scale + wide_offset(kt, a.N, std::size_t(pred ? n_row : 0)), pred);
+      cp_async_cg_16(&buf.sB[r], a.w_scale + wide_off(kt, a.N, std::size_t(pred ? n_row : 0)), pred);
     }
     cp_async_commit();
   };
@@ -633,7 +622,6 @@ __global__ void __launch_bounds__(256, 1)
     }
   }
 
-  // Fused BF16 SVD epilogue (T[256, r] @ Lup[128, r]^T). Fast path for r=32 halves cp.async traffic.
   if (a.rank > 0 && a.lora_t != nullptr && a.lora_up != nullptr) {
     std::uint8_t* sT_ptr = reinterpret_cast<std::uint8_t*>(sm.svd.T);
     std::uint8_t* sL_ptr = reinterpret_cast<std::uint8_t*>(sm.svd.Lup);

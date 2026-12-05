@@ -3,6 +3,7 @@
 #include "core/parse.h"
 #include "engine/media.h"
 #include "h3/engine.h"
+#include "output_name.h"
 
 #include <nlohmann/json.hpp>
 
@@ -199,7 +200,21 @@ inline std::string resolve_prompt_text(const std::string& value) {
 }
 
 inline bool is_image_output_ext(const std::filesystem::path& path) {
-  return has_ext(ascii_lower(path.extension().string()), {".png", ".jpg", ".jpeg", ".webp"});
+  return output_name::detail::is_image_ext(path.extension().string());
+}
+
+inline bool serves_preloaded_codecs(const std::vector<std::string>& engine_options) {
+  for (auto opt = engine_options.rbegin(); opt != engine_options.rend(); ++opt) {
+    const std::size_t eq = opt->find('=');
+    if (eq == std::string::npos) continue;
+    std::string key = opt->substr(0, eq);
+    std::replace(key.begin(), key.end(), '_', '-');
+    if (key == "preload-codecs") {
+      const std::string value = opt->substr(eq + 1);
+      return !(value == "off" || value == "0" || value == "false");
+    }
+  }
+  return true;
 }
 
 inline void write_output_media(const h3_outputs& outputs, const std::filesystem::path& path,

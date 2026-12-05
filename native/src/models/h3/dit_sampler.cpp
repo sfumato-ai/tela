@@ -508,8 +508,6 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   b.attn_ws_bytes = sc.attn_ws;
   b.latents.video_floats = video_floats;
   b.latents.floats = floats;
-  b.qkv_cfg_branch = 0;
-  b.qkv_stats_valid.fill(false);
 
   const bool has_mask = !request.mask_audio.empty() || !request.mask_video.empty();
   slots.add(b.latents.noise, floats, setup, head);

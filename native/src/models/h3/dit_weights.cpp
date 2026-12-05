@@ -637,22 +637,22 @@ void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weig
     const std::size_t total_w = std::size_t(w.pdd_steps) * one_w, total_b = std::size_t(w.pdd_steps) * one_b;
     const detail::ResolvedTensor rw = detail::resolve_tensor(l, "final_layer.video_out.weight");
     expect_float(*rw.file, rw.name, {std::int64_t(w.pdd_steps) * video_in, hidden});
-    w.video_head_raw_w.resize(total_w);
-    read_into(*rw.file, rw.name, w.video_head_raw_w.data(), total_w);
+    std::vector<float> video_head_raw_w(total_w);
+    read_into(*rw.file, rw.name, video_head_raw_w.data(), total_w);
     const detail::ResolvedTensor rb = detail::resolve_tensor(l, "final_layer.video_out.bias");
     expect_float(*rb.file, rb.name, {std::int64_t(w.pdd_steps) * video_in});
-    w.video_head_raw_b.resize(total_b);
-    read_into(*rb.file, rb.name, w.video_head_raw_b.data(), total_b);
+    std::vector<float> video_head_raw_b(total_b);
+    read_into(*rb.file, rb.name, video_head_raw_b.data(), total_b);
 
     std::vector<bf16> bank_w(total_w);
     std::vector<float> bank_b(total_b);
     for (int k = 0; k < w.pdd_steps; ++k) {
       for (std::size_t i = 0; i < one_w; ++i) {
-        const float val = k == 0 ? w.video_head_raw_w[i] : (w.video_head_raw_w[i] + w.video_head_raw_w[std::size_t(k) * one_w + i]);
+        const float val = k == 0 ? video_head_raw_w[i] : (video_head_raw_w[i] + video_head_raw_w[std::size_t(k) * one_w + i]);
         bank_w[std::size_t(k) * one_w + i] = __float2bfloat16_rn(val);
       }
       for (std::size_t i = 0; i < one_b; ++i)
-        bank_b[std::size_t(k) * one_b + i] = k == 0 ? w.video_head_raw_b[i] : (w.video_head_raw_b[i] + w.video_head_raw_b[std::size_t(k) * one_b + i]);
+        bank_b[std::size_t(k) * one_b + i] = k == 0 ? video_head_raw_b[i] : (video_head_raw_b[i] + video_head_raw_b[std::size_t(k) * one_b + i]);
     }
     void* dev_w = l.alloc(total_w * sizeof(bf16));
     void* dev_b = l.alloc(total_b * sizeof(float));

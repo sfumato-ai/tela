@@ -440,8 +440,6 @@ struct SolH3DWDHead::Impl {
 
 SolH3DWDHead::SolH3DWDHead(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 SolH3DWDHead::~SolH3DWDHead() = default;
-int SolH3DWDHead::num_layers() const { return int(impl_->blocks.size()); }
-bool SolH3DWDHead::is_int8() const { return impl_->any_int8; }
 
 int SolH3DWDHead::output_frames(int video_t) {
   if (video_t <= 0) return 0;

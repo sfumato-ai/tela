@@ -1,13 +1,7 @@
-// L0: the encoder's 3D convolution against an FP64 oracle on every shape of one tile-clip (and the sheet's single-frame
-// shapes), with random N(0, 1) activations and the checkpoint's real weights, in both formats, with and without a
-// residual. The oracle works at sampled output positions, every channel of each. The bar is the rounding floor of the
-// output format (the error of rounding the oracle itself to FP16): the kernel adds only FP32 accumulation on top. The int8
-// kernel is held to the same bar against the exact result of its own codes; its error against the FP16 values is reported
-// (the encode's bar is downstream). Timing per shape goes to the table and, when H3_CONV_JSON is set, to that file. A hash
-// of every output locks the build.
 #include "check.h"
 #include "core/check.h"
 #include "kernels/conv/conv.h"
+#include "test_gpu_utils.h"
 
 #include <nlohmann/json.hpp>
 
@@ -49,7 +43,6 @@ struct Case {
   int n, d, h, w, c, k, t, r, s, stride_t, stride_hw;
 };
 
-// One tile-clip's convolutions, input extents after prepare's padding (conv.h's table); the sheet runs the same list at d = 1.
 std::vector<Case> clip_cases() {
   const auto down = [](int level) { return "encoder.down." + std::to_string(level) + ".block."; };
   std::vector<Case> c = {
@@ -81,7 +74,6 @@ std::vector<Case> clip_cases() {
   return c;
 }
 
-// ---- seeded data, independent of thread count and of the standard library ----
 
 std::uint64_t mix(std::uint64_t z) {
   z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
@@ -133,9 +125,7 @@ std::uint64_t fold(std::uint64_t hash, const std::vector<__half>& values) {
   return hash;
 }
 
-// ---- one case on the host ----
 
-// A weight block laid out as conv.h's weight_bytes sizes it: codes, then (int8) the scales, then the biases, each at a multiple of 16 bytes.
 conv::Weight carve(Format format, void* block, int k, int t, int r, int s, int c) {
   const auto up = [](std::size_t n) { return (n + 15) / 16 * 16; };
   const std::size_t codes = std::size_t(k) * t * r * s * c * (format == Format::int8 ? 1 : 2);
@@ -199,7 +189,6 @@ Host make_host(const Case& c, const Safetensors& file, std::uint64_t seed) {
   return h;
 }
 
-// The positions the oracle computes: both corners and a seeded spread, every channel at each.
 std::vector<std::size_t> positions(const Host& h) {
   const std::size_t taps = std::size_t(h.c.t) * h.c.r * h.c.s * h.c.c;
   const std::size_t count = std::clamp<std::size_t>(oracle_budget / (std::size_t(h.c.k) * taps), 3, 48);
@@ -208,8 +197,6 @@ std::vector<std::size_t> positions(const Host& h) {
   return rows;
 }
 
-// What the kernel is held to at every sampled output: the exact value (FP64 over the FP16 values, or over the int8 codes
-// with their scales), with the residual.
 struct Oracle {
   std::vector<std::size_t> rows;
   std::vector<double> fp16, exact_int8;  // [rows.size(), k]
@@ -250,7 +237,6 @@ Oracle make_oracle(const Host& h, bool has_residual) {
   return o;
 }
 
-// The sums of squares of (ours - oracle) and of (the oracle rounded to FP16 - oracle), over the oracle's.
 struct Error {
   double ours = 0, floor = 0, norm = 0;
   void add(double got, double want) {
@@ -268,7 +254,6 @@ Error compare(const Host& h, const Oracle& o, const std::vector<double>& want, c
   return error;
 }
 
-// ---- one case on the device ----
 
 template <class T>
 std::vector<T> pad_channels(const std::vector<T>& x, int c, int padded) {
@@ -319,7 +304,6 @@ Result run(const Case& c, const Host& h, const Oracle& with, const Oracle& witho
   const std::string tag = c.name + (is_int8 ? " int8" : " fp16");
   const TensorView& view = file.at(c.weight + ".weight");
 
-  // the weight block, through the kernel's own prepare_weight
   const int t_all = int(view.shape[2]), channels = int(view.shape[1]);
   __half *d_stored = upload(std::vector<__half>(reinterpret_cast<const __half*>(view.data), reinterpret_cast<const __half*>(view.data) + std::size_t(c.k) * channels * t_all * c.r * c.s));
   __half* d_bias = upload(std::vector<__half>(reinterpret_cast<const __half*>(file.at(c.weight + ".bias").data), reinterpret_cast<const __half*>(file.at(c.weight + ".bias").data) + c.k));
@@ -339,7 +323,6 @@ Result run(const Case& c, const Host& h, const Oracle& with, const Oracle& witho
   const auto bias = download<float>(w.bias, c.k);
   for (int k = 0; k < c.k; ++k) require(bias[k] == h.bias[k], tag + ": bias");
 
-  // the input in the format, as prepare writes it
   conv::Input x;
   x.shape = {c.n, c.d, c.h, c.w, padded};
   void* d_x = is_int8 ? static_cast<void*>(upload(pad_channels(h.x_code, c.c, padded))) : static_cast<void*>(upload(pad_channels(h.x, c.c, padded)));
@@ -380,7 +363,6 @@ Result run(const Case& c, const Host& h, const Oracle& with, const Oracle& witho
     }
   }
 
-  // timing, no residual
   std::vector<float> ms;
   cudaEvent_t begin, end;
   CUDA_CHECK(cudaEventCreate(&begin)), CUDA_CHECK(cudaEventCreate(&end));
@@ -408,6 +390,7 @@ Result run(const Case& c, const Host& h, const Oracle& with, const Oracle& witho
 
 int main() {
   return check::run("kernels_conv_convolve", [] {
+    test_gpu::require_cuda();
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
     if (prop.major < 8) throw check::Skip{"needs compute capability 8.0"};

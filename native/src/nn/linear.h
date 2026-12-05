@@ -58,25 +58,12 @@ struct Linear {
   void forward_slice(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h, int r0, int n,
                      Tensor<__nv_bfloat16> y, const LinearHooks& hooks = {}) const;
 
-  Tensor<__nv_bfloat16> operator()(Ctx& c, const RmsNorm<__nv_bfloat16>& norm,
-                                   Tensor<const __nv_bfloat16> x,
-                                   const LinearHooks& hooks = {}) const {
-    auto y = c.alloc<__nv_bfloat16>(x.rows, out_features());
-    forward(c, norm, x, y, hooks);
-    return y;
-  }
-  void forward(Ctx& c, const RmsNorm<__nv_bfloat16>& norm, Tensor<const __nv_bfloat16> x,
-               Tensor<__nv_bfloat16> y, const LinearHooks& hooks = {}) const;
-
-  void add_to(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> h,
-              const LinearHooks& hooks = {}) const;
   void add_to(Ctx& c, Tensor<const __nv_bfloat16> x, const Gate& gate,
               const LinearHooks& hooks = {}) const;
 
   CodedTensor quantize(Ctx& c, Tensor<const __nv_bfloat16> x,
                        linear::Input input = linear::Input::plain) const;
   void forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y) const;
-  void add_coded_to(Ctx& c, const CodedTensor& x, const Gate& gate) const;
 };
 
 static_assert(std::is_trivially_copyable_v<Linear>);

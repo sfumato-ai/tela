@@ -183,7 +183,7 @@ Every single optimization, CUDA kernel technique, memory/PCIe streaming trick, q
 51. **Cross-Step Async `ReblockCache` (Halves Reblock Calls `4×→2×`):** Saves Spark reblock permutations on even Spark steps via async D2H to pinned RAM and prefetches odd steps into `dev_stage_` behind prior block compute, halving reblock work across steps at near-zero VRAM cost.
     [`native/src/plan/spark.cu:93-106`](../native/src/plan/spark.cu#L93-L106) · [`native/src/plan/cache.cu:140-253`](../native/src/plan/cache.cu#L140-L253)
 
-52. **Auto-Spark Token-Count Gate (`min_rows = 12,288`):** Automatically keeps `1.5–8.09 MP` stills on lossless dense SageAttention and engages Spark-H3 only once token count reaches `12,288` (e.g., `16.15 MP` stills at `16,248` tokens and multi-frame video).
+52. **Auto-Spark Token-Count Gate (`min_rows = 12,288`):** Automatically keeps `1.5–8.09 MP` stills on quantized dense SageAttention and engages Spark-H3 only once token count reaches `12,288` (e.g., `16.15 MP` stills at `16,248` tokens and multi-frame video).
     [`native/src/plan/make.cpp:46-48`](../native/src/plan/make.cpp#L46-L48)
 
 ---
@@ -273,7 +273,7 @@ Every single optimization, CUDA kernel technique, memory/PCIe streaming trick, q
 77. **Qwen3-VL On-the-Fly Group-32 Asymmetric W4 Quantizer + Per-32 MiB `MADV_DONTNEED` Disk Cache + Once-Per-Layer Unpack:** Packs INT8 weights to `w4g32` (`{1.0, 0.92}` MSE clipping) across 12 CPU threads, evicts OS page cache every 32 MiB chunk on reload (`MADV_DONTNEED`) so 16 GB hosts never bloat, and unpacks 8 weights/thread into INT8 once outside the row-chunk loop.
     [`native/src/models/qwen3vl/qwen3vl_weights.cpp`](../native/src/models/qwen3vl/qwen3vl_weights.cpp) · [`native/src/models/qwen3vl/kernels/qwen3vl_kernels.cu`](../native/src/models/qwen3vl/kernels/qwen3vl_kernels.cu) · [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp)
 
-78. **Qwen3-VL 60% Host-RAM Pin Guard + 2-Slot Pinned Bounce Streamer:** Refuses to pin the 15–26 GB text checkpoint if it exceeds 60% of host RAM or leaves `<2 GiB` available (preventing OOM-kills on 16–32 GB desktops), falling back automatically to hugepage `Pageable` RAM streamed through a 2-slot pinned bounce buffer overlapping `memcpy` + PCIe H2D with GPU layer compute.
+78. **Qwen3-VL Host-RAM Pin Guard + 2-Slot Pinned Bounce Streamer:** Refuses to pin the 15–26 GB text checkpoint if it exceeds the host pin limit (`75%` of RAM on Linux, `50%` on Windows, each capped to leave `4 GiB` free) or leaves `<8 GiB` available (preventing OOM-kills on 16–32 GB desktops), falling back automatically to hugepage `Pageable` RAM streamed through a 2-slot pinned bounce buffer overlapping `memcpy` + PCIe H2D with GPU layer compute.
     [`native/src/models/qwen3vl/qwen3vl.cpp`](../native/src/models/qwen3vl/qwen3vl.cpp)
 
 79. **Qwen3-VL 3-Phase Disjoint `lm_work` Aliasing, Single-Slot KV Compression & Long-Clip `ds1`/`ds2` Offload:** Aliases attention, MLP `gate_up`, and MLP `down` scratch inside one `lm_work` region (plus `normed`/`out` aliasing `gate_up` at offset 0), shrinks `prefix_kv` from 50 layers to 1 slot when KV isn't cached across clips, and offloads DeepStack `ds1`/`ds2` buffers to host on 20–60 s clips (keeping 60 s peak `<2,000 MiB` bit-identically).

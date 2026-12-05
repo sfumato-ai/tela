@@ -99,8 +99,6 @@ void run_fc2(const RefPair& fc2, const __nv_bfloat16* fc1_chunk, int chunk_begin
 
 std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, float strength) {
   auto rb = std::unique_ptr<RefBranch>(new RefBranch());
-  rb->path_ = file;
-  rb->strength_ = strength;
   rb->piece_index_.fill(-1);
 
   const Safetensors st(file);

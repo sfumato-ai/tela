@@ -1,13 +1,3 @@
-// L1: model::load on the real checkpoint, with no LoRA and with Pika + the realism slider (the capture's chain).
-//   - No LoRA: every block linear, refiner linear and condition_proj in the heap is the checkpoint's bytes, and so is every
-//     tensor the model reads as stored; the FP16 AdaLN biases are the checkpoint's rounded to BF16 and widened to FP32.
-//   - Pika + slider: block 0, block 49, refiner block 0 and condition_proj are bit-equal to the fold recipe run on its own
-//     (the code path package 10's test pins) and meet package 10's bars against the capture's merged weights (package 01):
-//     BF16 values 99.9 % equal; INT8 scales equal on 80 % of the rows and not farther from the capture than another seed's
-//     draw of the same merge.
-//   - Memory: heap.used() holds the checkpoint's tensors plus alignment, every one of them is read, and the free memory of the
-//     card after a load is the free memory before minus the heap's mapped bytes (the load scratch is gone).
-//   - A checkpoint with one shape changed (a linear, a table) fails naming that tensor.
 #include "check.h"
 #include "core/check.h"
 #include "gpu/profile.h"
@@ -39,7 +29,6 @@ constexpr const char* capture = "p01/crush-05mp/weights.safetensors";
 constexpr const char* render_set = "pika_1+slider_1.5";
 const std::string root = "model.diffusion_model.";
 
-// A weight's bytes on the host: codes, and one FP32 scale per row for INT8.
 struct Bytes {
   std::vector<std::byte> codes, scale;
 };
@@ -59,8 +48,6 @@ Bytes from_device(const linear::Weight& w, std::size_t code_bytes) {
 
 bool is_equal(const Bytes& a, const Bytes& b) { return a.codes == b.codes && a.scale == b.scale; }
 
-// The load's recipe on its own, as package 10's test runs it: stored weight to FP32, fold in flag order, quantize with
-// the key's seed (the salt draws the same merge again with other rounding noise).
 Bytes recipe(const Safetensors& checkpoint, const lora::Stack& stack, const lora::Linear& linear, Format format, std::uint64_t salt,
              cudaStream_t stream) {
   const std::string name = "model." + linear.key + ".weight";
@@ -87,8 +74,6 @@ float widen(unsigned short bits) {
   return value;
 }
 
-// How far a weight is from the capture's: the fraction of equal codes (BF16: values) and of equal row scales, and the relative
-// L2 of the values as stored (INT8: the rotated basis, which keeps norms).
 struct Distance {
   double same = 0, same_scale = 1, rel = 0;
 };
@@ -118,7 +103,6 @@ Distance distance(const Bytes& a, const Bytes& b, Format format, int rows, int c
   return out;
 }
 
-// The loaded linears in linears()' order: each block's qkv, out, fc1, fc2, then the refiner's, then condition_proj.
 std::vector<const linear::Weight*> in_order(const model::Weights& w) {
   std::vector<const linear::Weight*> out;
   for (const model::Block& b : w.blocks) out.insert(out.end(), {&b.qkv, &b.out, &b.fc1, &b.fc2});
@@ -139,7 +123,6 @@ std::vector<std::byte> download(const void* device, std::size_t bytes) {
   return host;
 }
 
-// What one load cost: seconds, heap bytes, and the card's free memory before and after (the heap is empty before).
 struct Cost {
   double seconds = 0;
   std::size_t used = 0, mapped = 0, free_before = 0, free_after = 0;
@@ -158,8 +141,6 @@ Cost timed_load(model::Model& model, const std::filesystem::path& file, const lo
   return cost;
 }
 
-// Every tensor of the checkpoint but the INT8 quant tags is read by the load, and an FP16 bias grows to FP32: the heap
-// holds exactly these bytes plus the 256-byte padding of each place, and the card lost exactly the heap's mapped pages.
 void check_memory(const Cost& cost, const Safetensors& checkpoint) {
   std::size_t bytes = 0, tensors = 0;
   for (const std::string& name : checkpoint.names()) {
@@ -174,7 +155,6 @@ void check_memory(const Cost& cost, const Safetensors& checkpoint) {
           "the card lost " + std::to_string(cost.free_before - cost.free_after) + " bytes, the heap mapped " + std::to_string(cost.mapped));
 }
 
-// Every tensor the model reads as stored, and the three FP16 biases it reads rounded, against the checkpoint.
 void check_small_tensors(const model::Weights& w, const Safetensors& checkpoint) {
   std::vector<std::pair<std::string, const void*>> as_stored, rounded;
   auto both = [&](const std::string& at, const auto& block) {
@@ -219,7 +199,6 @@ void check_no_lora(const model::Model& model, const Safetensors& checkpoint) {
   check_small_tensors(model.weights, checkpoint);
 }
 
-// The render's chain on the five spot linears' blocks: against the recipe alone (bit-equal) and against the capture's merge.
 std::string check_lora(const model::Model& model, const Safetensors& checkpoint, const Safetensors& merged, const lora::Stack& stack, cudaStream_t stream) {
   const std::vector<lora::Linear> linears = model::linears();
   const std::vector<const linear::Weight*> loaded = in_order(model.weights);
@@ -244,7 +223,6 @@ std::string check_lora(const model::Model& model, const Safetensors& checkpoint,
   return failures;
 }
 
-// A checkpoint with one tensor's shape changed: what load says about it. `tensors` already holds the others.
 using Tensors = std::vector<std::pair<std::string, TensorView>>;
 std::string load_error(model::Model& model, const Tensors& tensors, const lora::Stack& stack, cudaStream_t stream) {
   const std::filesystem::path file = check::scratch("changed.safetensors");
@@ -294,8 +272,6 @@ int main() {
     const lora::Stack none = lora::open(std::vector<lora::File>{}, linears);
     const lora::Stack chain = lora::open(std::vector<lora::File>{{pika, 1.f}, {slider, 1.5f}}, linears);
 
-    // The first use of a kernel makes the driver load its module, 2 MiB of the card's memory that stay. Two loads,
-    // plain then folded, are only timed and use every kernel; the memory equality is read on the loads after them.
     for (const lora::Stack* stack : {&none, &chain}) std::printf("%s, first load: %.1f s\n", stack == &none ? "no LoRA" : render_set, timed_load(model, file, *stack, stream).seconds);
     const Cost plain = timed_load(model, file, none, stream);
     std::printf("no LoRA, warm:      %.1f s, heap %.3f GiB (%zu bytes), mapped %.3f GiB\n", plain.seconds, double(plain.used) / (1 << 30), plain.used, double(plain.mapped) / (1 << 30));

@@ -148,8 +148,6 @@ std::string_view picture_label_of(const h3_engine& e) {
   return e.model.weights.has_audio ? "<Picture %d>: " : "Picture %d: ";
 }
 
-bool is_ref_lora_active(const CodecOpsdSettings& co) { return !co.lora.empty(); }
-
 Options resolved(Options options) {
   apply_env_defaults(options);
   if (options.checkpoint.empty()) {
@@ -306,10 +304,6 @@ std::vector<float> p95_norm(std::span<const float> x) {
   return out;
 }
 
-void check_file(const fs::path& file, const char* what) {
-  if (!fs::exists(file)) throw std::runtime_error(std::string(what) + " not found: " + file.string());
-}
-
 std::string identity_of(const Options& o) {
   std::string id = o.checkpoint.string() + "|" + o.models.string() + "|" + o.text_encoder.string() + "|" +
                    o.video_vae.string() + "|" + o.video_vae_decode.string() + "|" + o.image_vae.string() + "|" +
@@ -387,7 +381,7 @@ model::CalibrateProgress make_calibrate_cb(h3_progress_fn fn, void* ctx, int cc,
 
 void load_ref_lora(h3_engine& e) {
   std::unique_ptr<lora::RefBranch> next_ref;
-  if (is_ref_lora_active(e.options.codec_opsd)) {
+  if (!e.options.codec_opsd.lora.empty()) {
     check_file(e.options.codec_opsd.lora, "Ref LoRA");
     next_ref = lora::RefBranch::open(e.options.codec_opsd.lora, e.options.codec_opsd.lora_strength);
     log("codec_opsd", std::format("ref_lora={} pinned_mib={:.1f}", e.options.codec_opsd.lora.filename().string(),
@@ -876,10 +870,8 @@ void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out) {
           : ((s.eff_pack.audio_mode == AudioMode::generate && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
   if (decode_scratch > e.model.arena.capacity())
     ensure_vram(e, decode_scratch, std::size_t(256) << 20, "decode_vram");
-  // Sampling is over, and ensure_vram() above re-locks the DiT tail via set_resident(). Drop that lock
-  // unconditionally before the VAE staging needs the pages: the host shadow contents are untouched and
-  // the next sample re-pins through pin_host_tail(). A "tight" check here misses the common 32 GiB case,
-  // where ~11 GiB is still free at decode entry but the ~2.3 GiB VAE mirror plus staging then exhausts it.
+  // Drop the DiT tail pins unconditionally, not on host_ram_tight_for(): on a 32 GiB host ~11 GiB free at decode
+  // entry is exhausted by the ~2.3 GiB VAE mirror plus staging, so a gated check runs the host out of pages.
   release_dit_host_pins(e);
   if (s.relay.fn) {
     s.relay.base.dit_ms = e.result.refiner_ms + std::accumulate(e.result.step_ms.begin(), e.result.step_ms.end(), 0.0);

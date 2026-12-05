@@ -59,8 +59,7 @@ WarmShapeKey make_warm_shape_key(const Model& model, int rows) {
   return {rows, b.qkv_chunk, b.swiglu_chunk, p.weights, p.linear, p.dense, p.sparse};
 }
 
-GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool has_lagged, bool is_dense,
-                        cudaStream_t stream) {
+GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool has_lagged, cudaStream_t stream) {
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
   return {
@@ -71,7 +70,6 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .range_count = b.range_count,
       .cfg_branch = b.qkv_cfg_branch,
       .has_lagged = has_lagged,
-      .is_dense = is_dense,
       .weights = p.weights,
       .linear = p.linear,
       .dense = p.dense,
@@ -221,7 +219,7 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
     return;
   }
 
-  const GraphKey key = make_graph_key(model, layout, has_lagged, true, stream);
+  const GraphKey key = make_graph_key(model, layout, has_lagged, stream);
   const bool cached = cache.contains(key);
   if (!cached) {
     if (!cache.is_warmed(shape)) {

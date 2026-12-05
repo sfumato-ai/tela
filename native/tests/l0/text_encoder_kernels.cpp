@@ -35,7 +35,7 @@ void check_rms_norm_quantize_int8(Rng& rng, int rows) {
       linear::quantize(linear::Format::int8, linear::Path::base, linear::Input::plain, d_normed.ptr, rows, cols,
                        d_ref.ptr, 0);
   const linear::Coded fus = text_encoder::rms_norm_quantize_int8(d_x.ptr, d_w.ptr, rows, eps, d_fus.ptr, 0);
-  const linear::Coded fus2 = text_encoder::rms_norm_quantize_int8(d_x.ptr, d_w.ptr, rows, eps, d_fus2.ptr, 0);
+  text_encoder::rms_norm_quantize_int8(d_x.ptr, d_w.ptr, rows, eps, d_fus2.ptr, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
 
   require(fus.rows == rows && fus.cols == cols, "rms_norm_quantize_int8 shape mismatch");

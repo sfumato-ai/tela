@@ -1,4 +1,3 @@
-// Pure-CPU ABI contract and error-handling tests for native/include/h3/w4a4_c.h (W4A4 + W4A8, zero GPU required).
 #include "check.h"
 #include "h3/w4a4_c.h"
 #include "kernels/linear/linear.h"
@@ -14,7 +13,6 @@ int main() {
     require(tela_w4a4_abi_version() == TELA_W4A4_ABI_VERSION && TELA_W4A4_ABI_VERSION == 1u,
             "unexpected tela_w4a4_abi_version");
 
-    // ---- W4A4 scratch sizing & validation ----
     const std::size_t s256 = tela_w4a4_scratch_bytes(4096, 5376, 32, 256);
     const std::size_t e256 = linear::int4::coded_bytes(linear::Input::plain, 4096, 5376, 32, 256);
     require(s256 == e256 && s256 > 0, "w4a4 scratch_bytes mismatch for g=256/r=32");
@@ -47,7 +45,6 @@ int main() {
                           0, 64, 256, 32, 256, nullptr);
     require(rc == 0 && std::strlen(tela_w4a4_last_error()) == 0, "m=0 w4a4 linear must succeed and clear last_error");
 
-    // ---- W4A8 scratch sizing & validation ----
     const std::size_t a8_256 = tela_w4a8_scratch_bytes(4096, 5376, 32, 256);
     const std::size_t e8_256 = linear::w4a8::coded_bytes(linear::Input::plain, 4096, 5376, 32, 256);
     require(a8_256 == e8_256 && a8_256 > s256, "w4a8 scratch_bytes mismatch for g=256/r=32");

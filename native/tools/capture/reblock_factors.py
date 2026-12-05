@@ -1,4 +1,4 @@
-# The reference's own metric factors for the reblock planner's L1 test (tests/l1/plan_reblock.cpp), on the S1-01 dumps.
+# The reference's own metric factors for the reblock planner's L1 test (native/tests/l1/kernels_attn_reblock.cpp), on the S1-01 dumps.
 # Runs Spark-H3's code on the GPU the way comfyui_reblock_plan.py calls it: q at the Hilbert-midpoint rows, per head the
 # Cholesky factor of the ridged second moment. Writes, per case, under $H3_DATA/pS2-02-3/factors/:
 #   samples    int32 the sparse rows of the sample (an independent Python port of Spark's Hilbert midpoints)

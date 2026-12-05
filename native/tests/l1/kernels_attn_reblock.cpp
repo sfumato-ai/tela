@@ -1,17 +1,3 @@
-// L1: the reblock planner on S1-01's Spark dumps (crush, steps 2 and 5, blocks 0/1/24/49 at 0.5 MP and block 0 at 0.92 MP;
-// post-RoPE q and k in Spark's order, the dumped key_permutation).
-//   Metric: our Cholesky factor of q's second moment against FP64 -- the number of BF16 entries that round differently
-//     from the exact factor must not exceed the reference's (cuSOLVER's, run by tools/capture/reblock_factors.py on the same q).
-//   Teacher-forced: Spark's plan is chaotic -- one row flipped at a near-tie changes a node's landmarks and with them
-//     everything under it, and a flipped row moves the next cutoff by one row -- so every split is judged on the dump's own
-//     membership: the planner, fed the reference's factor and the dumped permutation as teacher, cuts each node's rows and
-//     notes the rows it sends the other way than the dump did.
-//       Root: at most 1 % of a head's rows, and each within one key quantum of its cutoff.
-//       Below the root: the same per-head share, but no margin bar and a head may fail it (at most 1 % of the heads of all
-//         cases do): a row far from its cutoff is cut the other way when a landmark-level tie of the node's proxy tree
-//         (a seed pair or a landmark order within FP32 rounding) falls the other way in Spark's own rounding.
-// The unforced plan is only reported. H3_FACTOR picks the reference's batch variant (factor8, the default, or factor56);
-// H3_BENCH=1 times the planner at 0.92 MP; H3_ONLY=<case name> runs one case.
 #include "check.h"
 #include "core/check.h"
 #include "core/safetensors.h"
@@ -60,7 +46,6 @@ std::vector<T> download(const T* device, std::size_t count) {
 
 float to_float(__nv_bfloat16 x) { return __bfloat162float(x); }
 
-// The exact factor of one head: the second moment of q at the sample in FP64, ridged like the reference, Cholesky in FP64.
 std::vector<double> exact_factor(const __nv_bfloat16* q, const std::vector<std::int32_t>& samples, int head) {
   std::vector<double> m(dim * dim, 0.0);
   std::vector<double> row(dim);
@@ -86,7 +71,6 @@ std::vector<double> exact_factor(const __nv_bfloat16* q, const std::vector<std::
   return m;
 }
 
-// BF16 entries of the lower triangle that round differently from the exact factor, per head.
 int flips(const __nv_bfloat16* factor, const std::vector<std::vector<double>>& exact) {
   int count = 0;
   for (int h = 0; h < heads; ++h)
@@ -105,7 +89,6 @@ struct Verdict {
   std::string off;  // unforced: the heads that are not identical, with their share of rows in the dumped block
 };
 
-// The unforced plan against the dumped one, per head: a row is moved when it sits in another 64-row block than in the dump.
 Verdict compare(const std::vector<std::int32_t>& mine, const std::vector<std::int32_t>& dumped, int tokens) {
   Verdict verdict;
   std::vector<int> block_of(tokens);
@@ -124,8 +107,6 @@ Verdict compare(const std::vector<std::int32_t>& mine, const std::vector<std::in
   return verdict;
 }
 
-// The teacher-forced run's notes: a row has a finite margin when a cutoff sent it the other way than the dump did. A head
-// is bad when over 1 % of its rows are such rows; the worst margin is kept for good heads and for bad ones apart.
 Verdict forced(const std::vector<float>& margin, int slot, int tokens) {
   Verdict verdict;
   for (int h = 0; h < heads; ++h) {
@@ -183,7 +164,6 @@ int main() {
       src.input = attn::Input::normed;
       const attn::Domain domain{d_rows.ptr, d_samples.ptr, tokens, heads};
 
-      // the metric against FP64
       Device<__nv_bfloat16> d_factor(std::size_t(heads) * dim * dim);
       attn::reblock_factor(src, domain, d_factor.ptr, stream);
       CUDA_CHECK(cudaDeviceSynchronize());
@@ -222,18 +202,6 @@ int main() {
                   "    unforced with our factor: %d/%d heads identical, worst head %.2f %%\n",
                   c.name.c_str(), our_flips, their_flips, root.moved_rows, root.worst_head, double(root.worst_margin), below.moved_rows, below.worst_head,
                   double(below.worst_margin), double(below.worst_bad_margin), unforced.identical_heads, heads, unforced.worst_head, unforced.off.c_str(), own.identical_heads, heads, own.worst_head);
-
-      if (std::getenv("H3_BENCH") && tokens == 26026) {
-        std::vector<double> ms;
-        for (int i = 0; i < 12; ++i) {
-          const auto begin = std::chrono::steady_clock::now();
-          attn::reblock(src, domain, nullptr, d_scratch.ptr, d_perm.ptr, d_perm.ptr, stream);
-          CUDA_CHECK(cudaDeviceSynchronize());
-          if (i) ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count());
-        }
-        std::sort(ms.begin(), ms.end());
-        std::printf("planner at 0.92 MP, 56 heads: %.3f ms (min %.3f, max %.3f)\n", ms[ms.size() / 2], ms.front(), ms.back());
-      }
     }
     const double quantum = 4.0 / double((std::int64_t(1) << 17) - 1);
     std::printf("metric flips over all cases: ours %d, reference %d | heads over 1 %% of rows cut the other way: root %d, below %d | worst margin of such a row in the other heads: root %.2e, below %.2e; in heads over 1 %%: %.2e (one key quantum %.2e)\n",

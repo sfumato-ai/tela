@@ -30,7 +30,6 @@ struct GraphKey {
   int range_count = 0;
   int cfg_branch = 0;
   bool has_lagged = false;
-  bool is_dense = true;
   linear::Format weights = linear::Format::int8;
   linear::Path linear = linear::Path::base;
   attn::Path dense = attn::Path::mma_int8;

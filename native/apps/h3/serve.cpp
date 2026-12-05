@@ -219,11 +219,7 @@ nlohmann::json execute_render(ServerState& st, const RenderJob& job) {
   for (const SheetRef& s : refs.sheets) sheet_imgs.push_back(engine::read_picture(s.path));
   for (std::size_t i = 0; i < refs.sheets.size(); ++i)
     sheet_views.push_back({sheet_imgs[i].rgb.data(), sheet_imgs[i].width, sheet_imgs[i].height, refs.sheets[i].mp});
-  int max_clip_frames = 0;
-  if (frames > 0) {
-    max_clip_frames = std::max(5, frames);
-    while (max_clip_frames % 17 != 5) ++max_clip_frames;
-  }
+  const int max_clip_frames = frames > 0 ? engine::round_up_frames(frames) : 0;
   const engine::Clip clip = refs.guide.empty() ? engine::Clip{} : engine::read_clip(refs.guide, max_clip_frames);
   const engine::Pcm sound = refs.audio.empty() ? engine::Pcm{} : engine::read_pcm(refs.audio);
   const double io_in_ms = since_ms(io_in_t0);
@@ -384,10 +380,7 @@ int run_serve(const ServeConfig& cfg) {
   st.device = cfg.device;
   st.video_encode = cfg.video_encode;
   st.base_options.push_back("preload_codecs=on");
-  for (const std::string& opt : cfg.engine_options) {
-    if (opt == "preload_codecs=off" || opt == "preload_codecs=0" || opt == "preload_codecs=false") st.preload_codecs = false;
-    else if (opt == "preload_codecs=on" || opt == "preload_codecs=1" || opt == "preload_codecs=true") st.preload_codecs = true;
-  }
+  st.preload_codecs = serves_preloaded_codecs(cfg.engine_options);
   st.base_options.insert(st.base_options.end(), cfg.engine_options.begin(), cfg.engine_options.end());
   st.last_options = st.base_options;
 

@@ -1,5 +1,3 @@
-// CPU unit tests for Round 10 S10-01: T2I (--frames 1, PNG/JPG/WebP), T2V (0 ref), I2V (1 ref), Multi-Ref Ref2VA,
-// CFG uncond layout shifting, FlowMatch Euler / pi-Flow schedule & noise counts, and SolH3DWDHead frame counts.
 #include "check.h"
 #include "engine/cache.h"
 #include "engine/media.h"
@@ -39,7 +37,6 @@ engine::Guide make_guide(int frames, int h_px, int w_px) {
 
 int main() {
   return check::run("engine_modalities_samplers", [] {
-    // 1. T2I pure (0 refs, 0 guide, frames=1)
     {
       h3_inputs in{};
       in.prompt = "cinematic monochrome portrait";
@@ -66,7 +63,6 @@ int main() {
                   g.width, g.height, g.frames, r.video_t, r.audio_t, r.layout.rows);
     }
 
-    // 2. T2I + 2 Subject Refs (image-conditioned editing, frames=1, 0 guide)
     {
       std::vector<std::uint8_t> rgb1(64 * 96 * 3, 128), rgb2(96 * 96 * 3, 64);
       h3_picture pics[2] = {{rgb1.data(), 64, 96, 0.0}, {rgb2.data(), 96, 96, 0.0}};
@@ -91,7 +87,6 @@ int main() {
                      "T2I multi-ref packed segments mismatch");
     }
 
-    // 3. T2V pure (0 refs, 0 guide, frames=0 -> default 73, 16:9) + windowed pack
     {
       h3_inputs in{};
       in.prompt = "ocean waves crashing at twilight";
@@ -114,7 +109,6 @@ int main() {
                          r.layout.segments[2].kind == layout::Kind::video,
                      "T2V layout must be [text, audio, video]");
 
-      // Also verify windowed T2V pack_windows (0 sheets, 0 guide)
       in.frames = 124;
       const engine::Geometry g124 = engine::geometry(in, s);
       const engine::WindowPlan wp = engine::plan_windows(g124.video_t, g124.audio_t, 0, 73, 0, 0,
@@ -127,7 +121,6 @@ int main() {
                   g.width, g.height, g.frames, g.audio_t, wctx.windows.size());
     }
 
-    // 4. I2V (1 sheet, 0 guide) + Cache with 0 guide / 0 sheets
     {
       std::vector<std::uint8_t> sheet_rgb(128 * 192 * 3, 200);
       h3_inputs in{};
@@ -162,7 +155,6 @@ int main() {
                      "I2V packed request mismatch");
     }
 
-    // 5. Multi-Ref Ref2VA (3 sheets + 1 guide)
     {
       std::vector<std::uint8_t> r1(64 * 64 * 3, 10), r2(64 * 64 * 3, 20), r3(64 * 64 * 3, 30);
       std::vector<std::uint8_t> guide_rgb(22 * 64 * 64 * 3, 40);
@@ -191,7 +183,6 @@ int main() {
       check::require(req.layout.segments.size() == 7, "Multi-Ref Ref2VA expects text + 3 sheets + guide + audio + video");
     }
 
-    // 6. CFG pack_uncond_layout temporal shift exactness
     {
       h3_inputs in{};
       in.prompt = "a detailed cinematic shot";
@@ -253,7 +244,6 @@ int main() {
                   s2[0], s2[1], s2[2], s4[0], s4[3]);
     }
 
-    // 8. media::write_image() lossless PNG + JPG + WebP round-trip
     try {
       const int w = 64, h = 48;
       std::vector<std::uint8_t> rgb(std::size_t(w) * h * 3);

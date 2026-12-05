@@ -1,10 +1,3 @@
-// L1: the INT8 linears on the reference render's own tensors (crush, 0.5 MP, the first dense step): each GEMM of blocks 0 and
-// 49 gets the dumped input and the merged weights the render used, and is scored against the dumped output. Two bars per
-// GEMM: on the rows the FP64 oracle checks, our error is at most the reference kernel's; and our output is within the
-// reference's own block spread of the dumped one (S1-01's spread-3090.json), widened where needed to the reference kernel's
-// own error against the oracle on that GEMM: a kernel as exact as ours cannot sit closer to the dump than the dump sits
-// to the truth, and the block spread (a block output, after the gated residual) is smaller than one GEMM's INT8 error.
-// The capture holds the weights of blocks 0 and 49 only, so block 1 is not tested.
 #include "check.h"
 #include "core/check.h"
 #include "core/safetensors.h"
@@ -91,7 +84,6 @@ int main() {
         CUDA_CHECK(cudaDeviceSynchronize());
         const std::vector<__nv_bfloat16> ours = y.download();
 
-        // Our output against the dumped one, over every row.
         const __nv_bfloat16* theirs = bf16(golden);
         double diff = 0, norm = 0;
         for (std::size_t i = 0; i < ours.size(); ++i) {
@@ -100,7 +92,6 @@ int main() {
         }
         const double to_reference = std::sqrt(diff / norm);
 
-        // Both against the FP64 oracle on a few rows.
         std::vector<std::vector<double>> rows;
         std::vector<double> got, ref;
         for (int i = 0; i < checked_rows; ++i) {

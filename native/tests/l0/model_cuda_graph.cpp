@@ -14,13 +14,13 @@
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit.h"
 #include "plan/plan.h"
+#include "test_gpu_utils.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -635,6 +635,7 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
 
 int main() {
   return check::run("model_cuda_graph", [] {
+    test_gpu::require_cuda();
     const gpu::Facts facts = gpu::read(0);
     Stream stream;
     verify_precision_parity(facts, "int8", linear::Format::int8, linear::Path::base, stream.handle);

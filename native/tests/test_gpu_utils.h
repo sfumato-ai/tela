@@ -201,8 +201,6 @@ inline std::vector<__nv_bfloat16> channel_rms_bf16(const std::vector<float>& x, 
 struct Parity {
   double max_abs = 0.0;
   double rel_l2 = 0.0;
-  double cosine = 1.0;
-  double psnr_db = 1e9;
 };
 
 template <class T>
@@ -214,23 +212,16 @@ inline double scalar_f64(const T& v) {
 
 template <class Got, class Ref>
 inline Parity compare_parity(const Got* got, const Ref* ref, std::size_t n, bool check_finite = false) {
-  double err2 = 0.0, ref2 = 0.0, got2 = 0.0, dot = 0.0, max_abs = 0.0, max_ref = 0.0;
+  double err2 = 0.0, ref2 = 0.0, max_abs = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
     const double g = scalar_f64(got[i]), r = scalar_f64(ref[i]);
     if (check_finite) check::require(std::isfinite(g), "non-finite output at index " + std::to_string(i));
     const double d = g - r;
     err2 += d * d;
     ref2 += r * r;
-    got2 += g * g;
-    dot += g * r;
     max_abs = std::max(max_abs, std::fabs(d));
-    max_ref = std::max(max_ref, std::fabs(r));
   }
-  const double denom = std::sqrt(got2 * ref2);
-  const double mse = n > 0 ? (err2 / static_cast<double>(n)) : 0.0;
-  const double peak = std::max(max_ref, 1e-12);
-  return {max_abs, std::sqrt(err2 / std::max(ref2, 1e-24)), denom > 0.0 ? (dot / denom) : (err2 == 0.0 ? 1.0 : 0.0),
-          mse > 0.0 ? (10.0 * std::log10((peak * peak) / mse)) : 1e9};
+  return {max_abs, std::sqrt(err2 / std::max(ref2, 1e-24))};
 }
 
 template <class Got, class Ref>

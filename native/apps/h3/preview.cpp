@@ -79,29 +79,15 @@ void query_term_size(int, int& cols, int& rows) {
 #else
 constexpr int k_stderr_fd = STDERR_FILENO;
 volatile sig_atomic_t g_hud_tty_fd = -1;
-bool g_cli_signals_installed = false, g_hud_signals_installed = false;
-struct sigaction g_prev_sigint {}, g_prev_sigterm {};
+bool g_cli_signals_installed = false;
 
 void hud_signal_handler(int sig) {
   if (const int fd = g_hud_tty_fd; fd >= 0) { const ssize_t r = ::write(fd, "\x1b[?25h\n", 7); (void)r; }
   ::_exit(128 + sig);
 }
-void install_signal_handlers(int tty_fd) {
-  g_hud_tty_fd = tty_fd;
-  if (g_hud_signals_installed || g_cli_signals_installed) return;
-  struct sigaction sa {};
-  sa.sa_handler = hud_signal_handler;
-  sigemptyset(&sa.sa_mask);
-  ::sigaction(SIGINT, &sa, &g_prev_sigint);
-  ::sigaction(SIGTERM, &sa, &g_prev_sigterm);
-  g_hud_signals_installed = true;
-}
+void install_signal_handlers(int tty_fd) { g_hud_tty_fd = tty_fd; }
 void restore_signal_handlers() {
   g_hud_tty_fd = (g_cli_signals_installed && os::is_tty(k_stderr_fd)) ? k_stderr_fd : -1;
-  if (!g_hud_signals_installed) return;
-  ::sigaction(SIGINT, &g_prev_sigint, nullptr);
-  ::sigaction(SIGTERM, &g_prev_sigterm, nullptr);
-  g_hud_signals_installed = false;
 }
 void query_term_size(int fd, int& cols, int& rows) {
   struct winsize ws {};
@@ -371,8 +357,6 @@ std::string sfumato_glyphs(const std::vector<std::uint8_t>& levels) {
   for (std::uint8_t lv : levels) out += kSfumatoGlyphs[std::min<std::size_t>(lv, 4)];
   return out;
 }
-
-std::string sfumato_mark() { return std::string(pal::sfumato_mark); }
 
 std::string sfumato_bar_from_levels(const std::vector<std::uint8_t>& levels) {
   static constexpr std::array<std::string_view, 5> tones = {
@@ -737,7 +721,7 @@ void PreviewHud::on_stage_start(const h3_progress_event& ev, bool is_encode) {
     snap_.phase = is_encode ? HudPhase::encode : HudPhase::sample;
     snap_.step = snap_.block = 0;
     if (is_encode || !running_) {
-      snap_.has_encode = snap_.has_decode = is_encode;
+      snap_.has_decode = is_encode;
       reset_grid_locked(ev.video_w, ev.video_h);
       render_t0_ = Clock::now();
     }

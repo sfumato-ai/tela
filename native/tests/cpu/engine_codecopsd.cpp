@@ -1,5 +1,3 @@
-// CPU unit test for native C++ CodecOPSD: bit-identical mask parity vs Python codecopsd_codec, VLM mapping,
-// sparse pack/layout/Spark compatibility, and option parsing.
 #include "check.h"
 #include "engine/codecopsd.h"
 #include "engine/options.h"
@@ -7,8 +5,6 @@
 #include "layout/layout.h"
 #include "plan/plan.h"
 
-#include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -21,6 +17,8 @@ using namespace h3::engine;
 
 namespace {
 
+using check::require;
+
 std::vector<std::uint8_t> read_bytes(const fs::path& p) {
   std::ifstream in(p, std::ios::binary | std::ios::ate);
   if (!in) throw std::runtime_error("cannot read " + p.string());
@@ -29,10 +27,6 @@ std::vector<std::uint8_t> read_bytes(const fs::path& p) {
   std::vector<std::uint8_t> buf(n);
   in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(n));
   return buf;
-}
-
-void require(bool cond, const std::string& msg) {
-  if (!cond) throw std::runtime_error("FAIL: " + msg);
 }
 
 void test_options() {
@@ -61,15 +55,9 @@ void test_options() {
 }
 
 void test_sparse_pack_and_spark() {
-  // Build a minimal synthetic Encoded (1 sheet 4x4 latent = 2x2 tokens, guide 7x4x4 = 7x2x2=28 tokens, 1 audio step)
-  // and verify sparse pruning keeps exact RoPE coordinates, leaves target timestamps untouched, produces contiguous
-  // [ref_video_begin, ref_video_end), and builds a valid Spark order.
   Encoded e;
   e.prompt.tags.assign(10, 1);
   e.prompt.states.resize(10 * model::text_dim);
-  e.sheet = {std::vector<float>(24 * 1 * 4 * 4, 0.25f), 4, 4, {}};
-  e.guide = {std::vector<float>(24 * 7 * 4 * 4, 0.5f), 7, 4, 4, {}};
-  e.sound = {std::vector<float>(32 * 2 * 10, 0.1f), std::vector<float>(32 * 2 * 10, 0.1f), 10, 10};
 
   h3_inputs in{};
   in.guide_frames = 22;  // latent_frames(22) = 7
@@ -92,7 +80,6 @@ void test_sparse_pack_and_spark() {
   ps.knots = {1.f, 0.5f, 0.f};
 
   const Geometry g = geometry(in, ps);
-  // Adjust e sizes to match geometry(in, ps) exactly.
   const int sh = g.sheets[0].height / 16, sw = g.sheets[0].width / 16;
   const int gh = g.guide_height / 16, gw = g.guide_width / 16, gt = latent_frames(g.guide_frames);
   e.sheet = {std::vector<float>(std::size_t(24) * sh * sw, 0.25f), sh, sw, {}};
@@ -102,7 +89,6 @@ void test_sparse_pack_and_spark() {
 
   const model::Request dense_req = pack(e, in, ps);
 
-  // Now prune: keep odd sheet tokens and every 3rd guide token (prime count!).
   const int s_tok = (sh / 2) * (sw / 2);
   const int g_tok = gt * (gh / 2) * (gw / 2);
   e.sheet.keep.assign(s_tok, 0);
@@ -120,7 +106,6 @@ void test_sparse_pack_and_spark() {
           "contiguous ref_video span");
   require(sparse_req.cond_video.size() == std::size_t(s_kept + g_kept) * 96, "filtered cond_video size");
 
-  // Target video RoPE timestamps must be 100% identical to dense!
   const auto find_video = [](const layout::Layout& l) {
     for (const auto& s : l.segments)
       if (s.kind == layout::Kind::video) return s;
@@ -137,33 +122,39 @@ void test_sparse_pack_and_spark() {
               "target video RoPE must stay unchanged");
   }
 
-  // Verify Spark-H3 order builds cleanly on sparse layout!
   const plan::SparkOrder spark = plan::spark_order(sparse_req.layout);
   require(int(spark.rows.size()) == sparse_req.layout.rows, "spark order covers all rows");
   require(spark.sparse_rows == (sv.end - sv.begin) + g_kept, "spark sparse_rows = target video + kept guide");
 }
 
 void test_golden_parity() {
-  fs::path golden_dir;
-  if (const std::string env = h3::os::env_var("H3_CODECOPSD_GOLDEN"); !env.empty()) golden_dir = env;
-  else if (const fs::path root = check::data_root(); !root.empty() && fs::exists(root / "S4-07/golden"))
-    golden_dir = root / "S4-07/golden";
+  const std::string env = h3::os::env_var("H3_CODECOPSD_GOLDEN");
+  const fs::path golden_dir = env.empty() ? check::data_root() / "S4-07/golden" : fs::path(env);
 
-  if (golden_dir.empty() || !fs::exists(golden_dir / "synth_vid.rgb")) {
-    std::printf("codecopsd golden dir not found; running synthetic self-check only\n");
+  {
     std::vector<std::uint8_t> rgb(std::size_t(17) * 64 * 64 * 3, 128);
     for (int f = 0; f < 17; ++f)
       for (int y = 0; y < 16; ++y)
         for (int x = 0; x < 16; ++x)
           rgb[((std::size_t(f) * 64 + y + (f % 4) * 8) * 64 + x + f * 2) * 3] = 250;
-    const Gaze g = codec_gaze(rgb.data(), 17, 64, 64, 0.70f, true);
+    const auto gaze = [&]() -> Gaze {
+      try {
+        return codec_gaze(rgb.data(), 17, 64, 64, 0.70f, true);
+      } catch (const std::exception& error) {
+        const std::string message = error.what();
+        if (message.find("codec_gazer") == std::string::npos && message.find("ffmpeg") == std::string::npos) throw;
+        throw check::Skip{message};
+      }
+    };
+    const Gaze g = gaze();
     require(g.t_tok == 5 && g.h_tok == 2 && g.w_tok == 2 && g.kept_count() >= 1, "synthetic gaze sanity");
-    return;
   }
 
-  // 1. Synthetic moving-square video + image
+  const fs::path synth_vid = golden_dir / "synth_vid.rgb";
+  if (!fs::exists(synth_vid)) throw check::Skip{"missing " + synth_vid.string()};
+
   {
-    const auto rgb = read_bytes(golden_dir / "synth_vid.rgb");
+    const auto rgb = read_bytes(synth_vid);
     const auto ref_drop = read_bytes(golden_dir / "synth_vid_drop07.bin");
     const auto ref_th = read_bytes(golden_dir / "synth_vid_thresh.bin");
     const Gaze g_drop = codec_gaze(rgb.data(), 17, 128, 128, 0.70f, true);
@@ -178,7 +169,6 @@ void test_golden_parity() {
     require(g_img.vlm_keep == ref_iv, "synth_img vlm_keep 100% bit-parity");
   }
 
-  // 2. Real reference sheet (1088x864)
   {
     const auto rgb = read_bytes(golden_dir / "soi_1088x864.rgb");
     const auto ref_k = read_bytes(golden_dir / "soi_keep.bin");
@@ -190,7 +180,6 @@ void test_golden_parity() {
     require(mapped == ref_v, "ref-sheet sheet_vlm_keep 100% bit-parity");
   }
 
-  // 3. Real crush-guide-3s.mp4 (73x640x384)
   {
     const auto rgb = read_bytes(golden_dir / "crush_73x640x384.rgb");
     const auto ref_k = read_bytes(golden_dir / "crush_drop07.bin");
@@ -200,12 +189,10 @@ void test_golden_parity() {
     const auto mapped = guide_vlm_keep(g, 73, 20, 12, 4, 24.0, 2.0);
     require(mapped == ref_vb, "crush guide vlm_blocks 100% bit-parity");
   }
-  std::printf("PASS: engine_codecopsd 100.00%% bit-identical on synth + ref-sheet + crush-guide + vlm_drop!\n");
 }
 
 
 void test_pcrg_three_tier() {
-  // 1. Synthetic [24, 3, 12, 12] latent -> 6x6 patch grid (four 3x3 blocks): left half static/smooth, right half moving/edged.
   const int lt = 7, lh = 12, lw = 12, ph = 6, pw = 6;
   std::vector<float> lat(std::size_t(24) * lt * lh * lw, 0.f);
   for (int c = 0; c < 24; ++c)
@@ -216,14 +203,10 @@ void test_pcrg_three_tier() {
   const std::vector<float> r_map = pcrg_redundancy_scores(lat, lt, lh, lw);
   require(int(r_map.size()) == ph * pw, "pcrg r_map size");
   const std::vector<std::uint8_t> red = pcrg_block_rank(r_map, ph, pw, 0.70f);
-  // Every 3x3 block keeps at least 3 cells (floor(0.7*9) = 6 redundant -> 3 kept * 4 blocks = 12 KEEP).
   int red_sum = 0;
   for (std::uint8_t v : red) red_sum += v;
   require(red_sum == 24, "3x3 block rank marks 6/9 cells redundant per block (24/36)");
 
-  // 2. General VLM saliency g_map + 1-cell geometric KEEP closing:
-  // Put a salient VLM peak in the smooth left half (row 1, col 1) and verify both VLM-salient cells AND
-  // smooth interior cells touching >= 2 active KEEP cells promote to CACHE-KV, while distant unsalient bg is PRUNE.
   std::vector<float> g_map(std::size_t(ph) * pw, 0.f);
   g_map[1 * pw + 1] = 0.85f;
   const PcrgAssignment asgn = pcrg_assign(r_map, g_map, ph, pw, 0.70f, 0.40f);
@@ -233,7 +216,6 @@ void test_pcrg_three_tier() {
   require(asgn.keep_mask[1 * pw + 1] == 1, "VLM-salient cell (1,1) is KEEP or CACHE-KV, never PRUNE");
   require(asgn.tiers[0 * pw + 0] == PcrgTier::prune || !red[0 * pw + 0], "distant unsalient redundant corner is PRUNE");
 
-  // 4. Pack + layout::regroup + plan::reusable_begin places KEEP before reusable_begin and CACHE-KV inside [reusable_begin, rows).
   Encoded enc;
   enc.prompt.tags.assign(16, 1);
   enc.prompt.states.resize(16 * model::text_dim);
@@ -264,7 +246,6 @@ void test_pcrg_three_tier() {
   require(req.layout.rows - reuse_at == expected_tail, "reusable tail holds exactly CACHE-KV guide + sheet");
   require(req.layout.ref_video_end - req.layout.ref_video_begin == lt * (asgn.keep_count + asgn.cache_count) + ph * pw,
           "ref_video span covers KEEP guide + CACHE-KV guide + sheet contiguously");
-  // 5. Generic --ref-mask downsampling: pixel > 127 marks overlapping patch cell 1, dark pixels stay 0.
   std::vector<std::uint8_t> mask_rgb(std::size_t(64) * 64 * 3, 0);
   for (int y = 0; y < 16; ++y)
     for (int x = 0; x < 16; ++x)
@@ -273,30 +254,15 @@ void test_pcrg_three_tier() {
   require(mgrid.size() == 8 && mgrid[0] == 1 && mgrid[1] == 0 && mgrid[2] == 0 && mgrid[3] == 0 &&
               mgrid[4] == 1 && mgrid[5] == 0,
           "ref_mask_from_rgb downsamples and broadcasts image mask cleanly");
-  std::printf("PASS: PCRG 3-tier redundancy, geometric closing, --ref-mask, and ReuseCache layout verified!\n");
 }
 
 }  // namespace
 
 int main() {
-  try {
+  const int core = check::run("engine_codecopsd", [] {
     test_options();
     test_sparse_pack_and_spark();
     test_pcrg_three_tier();
-  } catch (const std::exception& e) {
-    std::fprintf(stderr, "engine_codecopsd: %s\n", e.what());
-    return 1;
-  }
-  try {
-    test_golden_parity();
-  } catch (const std::exception& e) {
-    const std::string msg = e.what();
-    if (msg.find("codec_gazer") != std::string::npos || msg.find("ffmpeg") != std::string::npos) {
-      std::printf("codecopsd: skipping ffmpeg/codec_gazer test (%s)\n", e.what());
-      return 0;
-    }
-    std::fprintf(stderr, "engine_codecopsd: %s\n", e.what());
-    return 1;
-  }
-  return 0;
+  });
+  return core != 0 ? core : check::run("engine_codecopsd golden parity", [] { test_golden_parity(); });
 }

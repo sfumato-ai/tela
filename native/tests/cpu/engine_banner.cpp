@@ -1,10 +1,7 @@
-// banner() and render_line(): 5-row x 10-col pure-monochrome Sfumato Bayer dither-to-solid square (ZERO cinnabar),
-// plain 7-bit ASCII fallback when non-TTY, aligned columns across short and long values, and still-frame render_line().
 #ifndef _WIN32
 #include <unistd.h>
 #endif
 
-#include <cstdio>
 #include <regex>
 #include <string>
 
@@ -127,7 +124,6 @@ void check_colour_monochrome_doctrine() {
   require(text.find("\x1b[38;2;200;195;189m\xe2\x96\x93") != std::string::npos, "smoke-300 dark shade");
   require(text.find("\x1b[38;2;244;239;231m\xe2\x96\x88") != std::string::npos, "bone-100 solid block");
 
-  // Brand doctrine: ZERO cinnabar red anywhere on the brand mark or banner!
   for (const char* cinnabar : {"238;75;43", "247;111;77", "204;54;30"}) {
     require(text.find(cinnabar) == std::string::npos, std::string("forbidden cinnabar accent in banner: ") + cinnabar);
   }

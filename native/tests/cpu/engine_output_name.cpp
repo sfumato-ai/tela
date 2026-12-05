@@ -2,7 +2,6 @@
 #include "output_name.h"
 #include "serve.h"
 
-#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <set>

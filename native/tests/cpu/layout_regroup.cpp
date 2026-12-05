@@ -1,5 +1,3 @@
-// The engine's row order on real layouts: ComfyUI's segments from the capture and from S1-01's three sizes, every kind on a
-// small list, and the lists PackedLayout cannot produce.
 #include "check.h"
 #include "layout/layout.h"
 #include "core/safetensors.h"
@@ -44,7 +42,6 @@ Input make(const std::vector<Spec>& specs) {
 
 layout::Layout regroup(const Input& in) { return layout::regroup(in.segments, in.positions, in.tags); }
 
-// The contract's order of the groups, from the package: text, audio, video, guide, cond, cond_audio, sheet, ref_audio.
 int rank_of(const Segment& s) {
   switch (s.kind) {
     case Kind::text: return 0;
@@ -58,9 +55,6 @@ int rank_of(const Segment& s) {
   return -1;
 }
 
-// Every property of the regroup, against a sort by (group, ComfyUI index): each row has one engine row, a segment keeps its
-// rows together, the groups come in order with ComfyUI's order inside, positions move with their rows, the reusable tail
-// is the sheet and the reference audio.
 void check_regroup(const Input& in, const layout::Layout& out) {
   const auto& segments = in.segments;
   std::vector<int> order(segments.size());
@@ -89,7 +83,6 @@ void expect_throw(const char* what, const Input& in, const std::string& part) {
 
 int main() {
   return check::run("layout_regroup", [] {
-    // The capture's own request: the segments, positions and tags ComfyUI built for crush at 0.5 MP.
     const Safetensors request(check::data("p01/crush-05mp/request.safetensors"));
     Input real;
     const auto table = check::read<std::int32_t>(request, "segments");
@@ -99,13 +92,11 @@ int main() {
     real.tags = check::read<std::uint8_t>(request, "tags");
     const layout::Layout out = regroup(real);
     check_regroup(real, out);
-    // The engine rows of text, sheet, reference audio, guide, audio, video, written out from the row counts.
     const std::vector<int> begins = {0, 19206, 19706, 13926, 2462, 2706};
     for (std::size_t i = 0; i < begins.size(); ++i)
       check::require(out.engine_row[real.segments[i].begin] == begins[i], "crush segment " + std::to_string(i) + " starts at engine row " + std::to_string(begins[i]));
     check::require(out.rows == 19948 && out.reusable_begin == 19206, "crush: 19,948 rows, the tail starts at 19,206");
 
-    // S1-01's layouts at both sizes and both clips: the same checks on the segments as dumped.
     std::ifstream file(check::data("S1-01/published/rows.json"));
     const nlohmann::json sizes = nlohmann::json::parse(file);
     for (const auto& [name, size] : sizes.items()) {
@@ -130,13 +121,11 @@ int main() {
       check_regroup(in, regroup(in));
     }
 
-    // Every kind at once, two guides and two sheets, which real captures never have.
     const Input all = make({{Kind::text, 6}, {Kind::cond, 8, 2, 2, 2}, {Kind::cond_audio, 4}, {Kind::ref_img, 6, 1, 2, 3},
                             {Kind::ref_audio, 2}, {Kind::ref_img, 12, 3, 2, 2}, {Kind::ref_img, 4, 1, 2, 2}, {Kind::ref_img, 4, 2, 1, 2},
                             {Kind::audio, 4}, {Kind::video, 12, 3, 2, 2}});
     check_regroup(all, regroup(all));
 
-    // Lists PackedLayout cannot produce.
     const std::vector<Spec> valid = {{Kind::text, 4}, {Kind::ref_img, 4, 1, 2, 2}, {Kind::ref_audio, 2}, {Kind::audio, 2}, {Kind::video, 8, 2, 2, 2}};
     check_regroup(make(valid), regroup(make(valid)));
     Input in = make(valid);

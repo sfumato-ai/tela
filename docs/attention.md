@@ -56,7 +56,7 @@ Raw qkv in, with RMSNorm + RoPE + quantization inside `attend()`, fits SR-1: it 
   - `mma_int8_f16`: INT8 QK + FP16 P·V MMA: the dense parity path where Sage runs Triton (no `has_fp8`);
   - `mma_fp8`: INT8 QK + e4m3 P·V MMA (FP16 accumulate per tile): the dense parity path on `has_fp8` (Sage's sm_89 kernel);
   - `mma_int8`: INT8 QK + u8 × s8 P·V: Spark on every GPU, and the precision-class dense option if the owner takes it.
-  Dense picks `mma_fp8` if `has_fp8`, else `mma_int8_f16`; Spark always runs `mma_int8`.
+  Dense and Spark pick `mma_fp8` if `has_fp8`, else `mma_int8` (`mma_int8_f16` for dense through `--quant attn-dense=f16`); `--quant attn=fp4` selects `mma_fp4` for both on `sm_120`/`sm_121`.
 
 **Dense parity route (3090):** load Triton's compiled Sage cubin on day 1 (S1-02's proposal) — the right route. Byte identity with a
 Triton kernel depends on its codegen (the lane-reduction tree of `tl.sum`, how `exp2` and the final division lower, the fp16 HMMA chain
@@ -128,7 +128,7 @@ Spark's `sol_exact_kernel` on sm_86 (SASS census of the installed wheel): **949 
 - Phase C/D launch shapes swept by the `attn-3` package; no one-wave rounding (10⁴+ CTAs per call).
 
 ### SR-4 · the FP8 path where the 4090 wants it
-- Spark's P·V is u8 × s8 INT8, which runs at the FP8-with-FP16-accumulate rate on Ada: FP8 gives Spark no rate gain, so **Spark stays INT8 on both GPUs**, one format per GPU (DraftAttention2).
+- Spark's P·V is u8 × s8 INT8, which runs at the FP8-with-FP16-accumulate rate on Ada, so FP8 gives Spark no rate gain over INT8 (DraftAttention2). The code default is `mma_fp8` where `has_fp8` and `mma_int8` elsewhere; `--quant attn=fp4` selects `mma_fp4` on `sm_120`/`sm_121`.
 - The 4090's FP8 is its **dense mode** (warm-up steps): its ComfyUI baseline is Sage's FP8 P·V, so `PvFp8` is the parity path, with SageAttention2++'s FP16 accumulation and P-Cast's fixed 2⁸ scale.
 - Spark on FP8 only if S1-01's rate test shows INT8 IMMA slower than FP8 MMA on the 4090.
 

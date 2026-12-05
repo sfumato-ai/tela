@@ -1,5 +1,3 @@
-// L1 test & benchmark for the video VAE 3D causal CNN encoder (FP16 default + INT8 levels 0-1) against S3-09/r3cap
-// references and the FP64 guide-tile oracle.
 #include "check.h"
 #include "core/check.h"
 #include "core/safetensors.h"
@@ -179,11 +177,9 @@ int main() {
       const double guide_ms = bench_ms([&] { enc.encode_guide(g_px.data(), 73, 640, 384, scratch, sb, stream); });
       std::printf("timing [%s]: sheet=%.1f ms  guide=%.1f ms  total=%.1f ms\n", mode_names[m], sheet_ms, guide_ms,
                   sheet_ms + guide_ms);
-      std::fflush(stdout);
 
       CUDA_CHECK(cudaFree(scratch));
 
-      // Low-VRAM budget (< 2,000 MiB) drops guide tile batch B=2 -> B=1 (<= 1,250 MiB, O(1) at 60s, bit-identical).
       enc.set_vram_budget(std::size_t(1500) << 20);
       const std::size_t low_sb = enc.scratch_bytes(73, 640, 384);
       const std::size_t low_sb_60s = enc.scratch_bytes(1433, 640, 384);
@@ -211,14 +207,11 @@ int main() {
 
       if (modes[m] == vae::EncodePrecision::fp16) {
         fp16_guide_ms = guide_ms;
-        // FP16 must beat cuDNN reference oracle error (5.025e-4) and match full latents within 2e-3.
         check::require(e_mom_oracle.rel_l2 <= 5.025e-4, "fp16 quant_conv vs FP64 oracle exceeds reference cuDNN");
         check::require(e_s92.rel_l2 <= 0.002 && e_s92_u8.rel_l2 <= 0.002, "fp16 sheet c092 latent mismatch");
         check::require(e_s05.rel_l2 <= 0.002, "fp16 sheet c05 latent mismatch");
         check::require(e_g.rel_l2 <= 0.002 && e_g_u8.rel_l2 <= 0.002, "fp16 guide latent mismatch");
       } else {
-        // ConvRot INT8 levels 0-1 (with down0.b0.conv1 in FP16): drops quant_conv rel_l2 20x (1.29e-1 -> 6.41e-3) and
-        // guide rel_l2 12.8x (2.90e-1 -> 2.27e-2), while remaining above the 5.025e-4 FP16 oracle bar (so FP16 stays default).
         check::require(e_mom_oracle.rel_l2 <= 0.01, "int8_levels01 quant_conv vs FP64 oracle regressed");
         check::require(e_s92.rel_l2 <= 0.025 && e_s92_u8.rel_l2 <= 0.025, "int8_levels01 sheet c092 latent regressed");
         check::require(e_s05.rel_l2 <= 0.025, "int8_levels01 sheet c05 latent regressed");

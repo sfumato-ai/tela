@@ -1,9 +1,4 @@
 #include "check.h"
-// L1, end to end: text_encoder::encode on the reference's own inputs (R3-CAP: the sheet and the guide's 2-frame blocks
-// as the tokenizer received them, crush's prompt), at crush 0.5 and 0.92 MP. Checks, in order (fail-fast):
-//   tags identical to the reference's; layer-50 states vs te-4's FP32 50-layer run (full rel_l2, row_median, row_p99,
-//   and excluding Layer-43 sink bifurcation rows per results/R3-TE/oracle-audit.md); a clip bit-identical alone,
-//   second in a batch, and with the prefix from the cache; then times 1-clip, 2-clip, and 4-clip encodes.
 #include "../text_encoder_test.h"
 #include "core/check.h"
 #include "models/qwen3vl/qwen3vl.h"
@@ -21,7 +16,6 @@ namespace {
 using namespace h3;
 using namespace h3::text_encoder;
 
-// Pictures as the front end hands them: 8-bit RGB (the dump holds the node's 8-bit Lanczos output / 255, so this is exact).
 struct Frames {
   std::vector<std::vector<std::uint8_t>> rgb;
   int h = 0, w = 0;
@@ -72,8 +66,6 @@ RowStats row_stats(const std::vector<__nv_bfloat16>& got, const std::vector<floa
       nr += b * b;
     }
     per_row.push_back(std::sqrt(dr / nr));
-    // Layer-43 attention-sink bifurcation rows (results/R3-TE/oracle-audit.md): {65,151,248} on 0.92 MP,
-    // and {22} on 0.5 MP (where final.oracle inherited ComfyUI's 6.44% pic0[15] vision error).
     const bool is_sink = (case_name == "crush-092mp") ? (r == 65 || r == 151 || r == 248) : (r == 22);
     if (!is_sink) {
       d_all += dr;
@@ -92,8 +84,6 @@ RowStats row_stats(const std::vector<__nv_bfloat16>& got, const std::vector<floa
 void run_case(const char* name, Encoder& encoder, cudaStream_t stream) {
   const Safetensors dump(check::data(std::string("r3cap/") + name + "/text.safetensors"));
   const Frames sheet_frames = frames_of(dump, "pic0.pixels", 1);
-  // pic1-pic4 are the 2-frame blocks after the reference's odd-count pad: frames 0-6 of the 2 fps guide, the
-  // last block's second frame repeating the first, so the clip hands over the 7 real frames and the encoder pads again.
   std::vector<Frames> blocks;
   for (int k = 1; k <= 4; ++k) blocks.push_back(frames_of(dump, "pic" + std::to_string(k) + ".pixels", 2));
   const Picture sheet{sheet_frames.rgb[0].data(), sheet_frames.h, sheet_frames.w};
@@ -138,7 +128,6 @@ void run_case(const char* name, Encoder& encoder, cudaStream_t stream) {
                  std::string(name) + ": clip B differs between a fresh and a cached prefix");
   std::printf("%s batch: clip A bit-identical alone and first of 2; clip B bit-identical with a cached prefix\n", name);
 
-  // Timing: 5 single-clip encodes, 3 batches of 2 clips, and 3 batches of 4 clips (warm from checks above).
   std::vector<double> one, two, four;
   const Clip quad[] = {a, b, a, b};
   for (int i = 0; i < 5; ++i) one.push_back(seconds([&] { encode(encoder, sheet, std::span(&a, 1), std::nullopt, stream); }));

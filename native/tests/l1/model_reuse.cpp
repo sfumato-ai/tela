@@ -1,9 +1,3 @@
-// L1/L2: end-to-end step-cache verification on crush 0.5 MP through the C API:
-//   1. Anchor step 0 with reuse=on and step-cache=reuse is bit-identical to reuse=off.
-//   2. Full 6-step render with reuse=on moves within [0.18, 0.28] of reuse=off and matches S1-04's lab reuse latent.
-//   3. Adaptive step-cache=reuse (0/24/30/36/36/36), step-cache=tea (x0 skip), and step-cache=taylor (damped alpha=-0.15)
-//      all run cleanly; taylor(alpha=0) is bit-identical to tea (guarding the x0_hat cache), taylor(alpha=-0.15) beats
-//      naive taylor(alpha=+1.0), and returning to step-cache=off is bit-identical to baseline.
 #include "check.h"
 #include "core/safetensors.h"
 #include "engine/request.h"
@@ -73,7 +67,6 @@ int main() {
       ~Guard() { h3_close(e); }
     } guard{engine};
 
-    // Build a 1-step anchor request (step 0 only) in $H3_DATA/tmp.
     model::Request anchor_req = engine::read_request(req_path);
     anchor_req.sigmas = {anchor_req.sigmas[0], 0.f};
     anchor_req.step_noise_video.clear();
@@ -85,11 +78,9 @@ int main() {
     } rm{anchor_path};
     engine::write_request(anchor_req, anchor_path);
 
-    // 1. Baseline (step-cache=off).
     const RenderOut anchor_off = render_request(engine, anchor_path);
     const RenderOut full_off = render_request(engine, req_path);
 
-    // 2. Flat reuse=on: anchor step 0 bit-identical, 6-step matches S1-04 lab bar.
     set_opts(engine, {"reuse=on"});
     const RenderOut anchor_on = render_request(engine, anchor_path);
     check::require(anchor_off.latent.size() == anchor_on.latent.size() &&
@@ -121,10 +112,10 @@ int main() {
                          " failed closeness bar (<=0.19 and < lab_vs_base " + std::to_string(lab_vs_base) + ")");
     }
 
-    // 3. Adaptive step-cache=reuse (0/24/30/36/36/36): anchor step 0 bit-identical, 6-step within [0.15, 0.32].
     set_opts(engine, {"step-cache=off", "step-cache=reuse"});
     const RenderOut anchor_adapt = render_request(engine, anchor_path);
-    check::require(std::memcmp(anchor_off.latent.data(), anchor_adapt.latent.data(), anchor_off.latent.size() * sizeof(float)) == 0,
+    check::require(anchor_off.latent.size() == anchor_adapt.latent.size() &&
+                       std::memcmp(anchor_off.latent.data(), anchor_adapt.latent.data(), anchor_off.latent.size() * sizeof(float)) == 0,
                    "anchor step 0 with step-cache=reuse (adaptive) is not bit-identical to off");
     const RenderOut full_adapt = render_request(engine, req_path);
     const double adapt_vs_base = rel_l2(full_adapt.latent, full_off.latent);
@@ -132,7 +123,6 @@ int main() {
     check::require(adapt_vs_base >= 0.15 && adapt_vs_base <= 0.32,
                    "rel_l2(adaptive_reuse, base)=" + std::to_string(adapt_vs_base) + " outside [0.15, 0.32]");
 
-    // 4. LCM-safe x0-space step-cache=tea and step-cache=taylor (alpha=0, alpha=-0.15, negative control alpha=+1.0).
     set_opts(engine, {"step-cache=off", "step-cache=tea"});
     const RenderOut full_tea = render_request(engine, req_path);
     const double tea_vs_base = rel_l2(full_tea.latent, full_off.latent);
@@ -163,10 +153,10 @@ int main() {
     check::require(full_tea.sample_ms < full_off.sample_ms * 0.92 && full_taylor.sample_ms < full_off.sample_ms * 0.92,
                    "tea and taylor must be measurably faster than 6-step baseline (step 4 skipped)");
 
-    // 5. Returning to step-cache=off must be 100% bit-identical to baseline (no stale cache state).
     set_opts(engine, {"step-cache=off"});
     const RenderOut full_off2 = render_request(engine, req_path);
-    check::require(std::memcmp(full_off.latent.data(), full_off2.latent.data(), full_off.latent.size() * sizeof(float)) == 0,
+    check::require(full_off.latent.size() == full_off2.latent.size() &&
+                       std::memcmp(full_off.latent.data(), full_off2.latent.data(), full_off.latent.size() * sizeof(float)) == 0,
                    "returning to step-cache=off is not bit-identical to initial baseline");
   });
 }

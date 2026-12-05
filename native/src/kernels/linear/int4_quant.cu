@@ -82,43 +82,6 @@ __global__ void fold_smooth_lora_down_kernel(const __nv_bfloat16* __restrict__ l
 
 template <int GroupSize>
 __global__ void __launch_bounds__(256)
-    quantize_residual_weight_err_kernel(float* __restrict__ residual, int rows, int cols, float clip_ratio,
-                                        std::uint8_t* __restrict__ q_weight, __half* __restrict__ w_scale_nk) {
-  constexpr int kLanesPerGrp = GroupSize / 8;
-  constexpr int kGrpsPerBlock = 256 / kLanesPerGrp;
-  const int groups = cols / GroupSize;
-  const int grp_global = blockIdx.x * kGrpsPerBlock + (threadIdx.x / kLanesPerGrp);
-  if (grp_global >= rows * groups) return;
-  const int row = grp_global / groups;
-  const int g = grp_global % groups;
-  const int tg = threadIdx.x & (kLanesPerGrp - 1);
-  const int col = g * GroupSize + tg * 8;
-
-  float orig[8], v[8];
-  load_floats8(residual + std::size_t(row) * cols + col, orig);
-#pragma unroll
-  for (int j = 0; j < 8; ++j) v[j] = orig[j];
-  walsh_hadamard<GroupSize>(v, tg);
-  __half s_h;
-  const std::uint32_t packed = quantize_group_pack<GroupSize>(v, clip_ratio, s_h);
-  *reinterpret_cast<std::uint32_t*>(q_weight + std::size_t(row) * (cols / 2) + col / 2) = packed;
-  if (tg == 0) w_scale_nk[std::size_t(row) * groups + g] = s_h;
-
-  const float s_f = __half2float(s_h);
-  float dq[8];
-#pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    const int nib = static_cast<int>((packed >> (4 * j)) & 0xFu);
-    dq[j] = float(nib >= 8 ? (nib - 16) : nib) * s_f;
-  }
-  walsh_hadamard<GroupSize>(dq, tg);
-  float* dst = residual + std::size_t(row) * cols + col;
-  reinterpret_cast<float4*>(dst)[0] = make_float4(orig[0] - dq[0], orig[1] - dq[1], orig[2] - dq[2], orig[3] - dq[3]);
-  reinterpret_cast<float4*>(dst)[1] = make_float4(orig[4] - dq[4], orig[5] - dq[5], orig[6] - dq[6], orig[7] - dq[7]);
-}
-
-template <int GroupSize>
-__global__ void __launch_bounds__(256)
     add_dequant_residual_weight_kernel(float* __restrict__ residual, int rows, int cols,
                                        const std::uint8_t* __restrict__ q_weight,
                                        const __half* __restrict__ w_scale_nk) {
@@ -986,13 +949,6 @@ void quantize_residual_weight(const float* residual, int rows, int cols, float c
                               __half* w_scale_nk, cudaStream_t stream, int group) {
   dispatch_residual_groups(rows, cols, group, "quantize_residual_weight", [&]<int G>(int blocks) {
     quantize_residual_weight_kernel<G><<<blocks, 256, 0, stream>>>(residual, rows, cols, clip_ratio, q_weight, w_scale_nk);
-  });
-}
-
-void quantize_residual_weight_err(float* residual, int rows, int cols, float clip_ratio, std::uint8_t* q_weight,
-                                  __half* w_scale_nk, cudaStream_t stream, int group) {
-  dispatch_residual_groups(rows, cols, group, "quantize_residual_weight_err", [&]<int G>(int blocks) {
-    quantize_residual_weight_err_kernel<G><<<blocks, 256, 0, stream>>>(residual, rows, cols, clip_ratio, q_weight, w_scale_nk);
   });
 }
 

@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -112,6 +113,16 @@ std::pair<int, int> size_short_edge(int width, int height, int low, int high);
 
 int latent_frames(int frames);
 
+int round_up_frames(int frames);
+
+inline std::string_view trim(std::string_view text) {
+  constexpr std::string_view blanks = " \t\r\n";
+  const std::size_t first = text.find_first_not_of(blanks);
+  return first == std::string_view::npos ? "" : text.substr(first, text.find_last_not_of(blanks) - first + 1);
+}
+
+void check_file(const std::filesystem::path& file, const char* what);
+
 struct Decoded {
   std::vector<std::uint8_t> frames;
   int frame_count = 0, width = 0, height = 0;
@@ -188,7 +199,6 @@ class Codecs {
 
   std::size_t encode_scratch_bytes(const Geometry& geometry, bool need_prompt, bool need_sheet, bool need_guide,
                                    bool need_sound, bool need_keyframes = false) const;
-  std::size_t guide_scratch_bytes(const Geometry& geometry) const;
   [[nodiscard]] PrefetchGuard prefetch(std::span<const Stage> stages, int threads = 4) const;
   std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced) const;
   Decoded decode(const model::Result& result, const model::Request& request, const h3_inputs& inputs,

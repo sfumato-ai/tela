@@ -1,6 +1,3 @@
-// What the INT8 linear tests share: a reproducible generator, device buffers, and the FP64 oracle of y = x . W^T on INT8
-// weight codes. The oracle never rotates by the kernel's formula: it builds the 256 x 256 Hadamard matrix by Kronecker
-// power and multiplies by it.
 #pragma once
 
 #include <cuda_bf16.h>
@@ -17,7 +14,6 @@
 
 namespace oracle {
 
-// Platform-independent: integer steps and exact double sums only, so a bit-lock hash of generated data holds on any host.
 class Random {
  public:
   explicit Random(std::uint64_t seed) : state_(seed) {}
@@ -58,7 +54,6 @@ struct Buffer {
 
 constexpr int group = 256;
 
-// The rotation of one group: the Kronecker power of H4 / 2, entry (i, j) = the product over base-4 digits.
 inline const std::vector<double>& hadamard() {
   static const std::vector<double> h = [] {
     const double h4[4][4] = {{1, 1, 1, -1}, {1, 1, -1, 1}, {1, -1, 1, 1}, {-1, 1, 1, 1}};
@@ -86,22 +81,17 @@ inline std::vector<double> rotate(const std::vector<double>& row) {
   return out;
 }
 
-// The SwiGLU of an FC1 row [gate | up] in double.
 inline std::vector<double> swiglu(const std::vector<double>& row) {
   std::vector<double> out(row.size() / 2);
   for (std::size_t i = 0; i < out.size(); ++i) out[i] = row[i] / (1 + std::exp(-row[i])) * row[out.size() + i];
   return out;
 }
 
-// Per checked row and output column: the exact product, and the product when the row is quantized to INT8 the best way
-// there is (nearest, scale = largest magnitude / 127, all in double), rounded once to BF16 like the kernel output. The
-// first is the oracle, the second is the floor of any INT8 row quantizer.
 struct Products {
   int rows = 0, n = 0;
   std::vector<double> exact, floor;
 };
 
-// activations: the checked rows after any SwiGLU, k values each; w: [n, k] codes with one scale per row; bias: n values or empty.
 inline Products products(const std::vector<std::vector<double>>& activations, const std::int8_t* w, const float* scale, int n, int k,
                          const std::vector<double>& bias) {
   Products out;

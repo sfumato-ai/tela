@@ -1,7 +1,3 @@
-// L1: the embed kernels on the captured render (crush 0.5 MP), steps 0 and 2, fed the reference's own inputs. Embedded rows,
-// the RoPE table, the curve rows and the final-layer rows must each be within the same-quality spread of ComfyUI's (block
-// 0's output spread: both spread arms embed identically, so block 0 is the first place they differ); denoise on the
-// reference's own head rows must reproduce its denoised latent to the bit.
 #include <cuda_bf16.h>
 
 #include <cmath>
@@ -44,7 +40,6 @@ double spread_bar() {
   return nlohmann::json::parse(file)["kernel_only"]["data"]["L1_blocks"]["step0/block0"]["x_out_rel_l2"];
 }
 
-// Whether ours is within the bar of the reference's tensor; prints the distance and the share of equal elements.
 bool within(const std::string& what, const std::vector<double>& ours, const TensorView& reference, double bar) {
   const auto want = values(reference);
   require(ours.size() == want.size(), what + ": size differs from the reference's");
@@ -55,7 +50,6 @@ bool within(const std::string& what, const std::vector<double>& ours, const Tens
   return distance <= bar;
 }
 
-// The rows [begin, begin + n) of a BF16 tensor [rows, hidden], as a view of the same memory.
 TensorView rows_of(const TensorView& view, int begin, int n) {
   TensorView out = view;
   out.data += std::size_t(begin) * hidden * 2;
@@ -64,8 +58,6 @@ TensorView rows_of(const TensorView& view, int begin, int n) {
   return out;
 }
 
-// The AdaLN projection of the head's modulation row, prepared on the host in FP64: it belongs to the norm
-// package, and this test judges the final layer, so it takes the reference's own curve row (its t_emb) as given.
 std::vector<float> head_modulation(const Safetensors& model, const TensorView& curve, int row) {
   const auto w = values(model.at(std::string(prefix) + "final_layer.adaln_proj.linear.weight"));
   const auto bias = values(model.at(std::string(prefix) + "final_layer.adaln_proj.linear.bias"));
@@ -91,8 +83,6 @@ int test_step(const Safetensors& request, const Safetensors& steps, const Safete
   std::vector<unsigned char> unused;
   int failures = 0;
 
-  // Embedded rows: each segment's projection against ComfyUI's h at the segment's rows. The target video is the step's
-  // latent through patchify, the target audio goes through pack_audio with the carry, the conditions are the request's.
   const Device<__nv_bfloat16> video_w(model.at(weight("video_patch_proj.weight"))), audio_w(model.at(weight("audio_patch_proj.weight")));
   const Device<float> video_b(model.at(weight("video_patch_proj.bias"))), audio_b(model.at(weight("audio_patch_proj.bias")));
   const Device<float> latent(x_view), audio(steps.at(name + ".x_in_audio")), cond_video(request.at("cond_video")), cond_audio(request.at("cond_audio"));
@@ -121,7 +111,6 @@ int test_step(const Safetensors& request, const Safetensors& steps, const Safete
     failures += !within("rows " + std::to_string(begin) + ".." + std::to_string(begin + n), y.download(unused), rows_of(ops.at("h"), begin, n), bar);
   }
 
-  // The RoPE table from the request's positions, and the curve rows from the step's timesteps.
   const TensorView& positions_view = request.at("positions");
   const int rope_rows = int(positions_view.shape[0]);
   const Device<double> positions(positions_view);
@@ -137,7 +126,6 @@ int test_step(const Safetensors& request, const Safetensors& steps, const Safete
   embed::sample_curve(table.ptr, curve_t.ptr, int(t_floats.size()), curve.ptr, nullptr);
   failures += !within("curve rows", curve.download(unused), ops.at("t_emb"), bar);
 
-  // The final layer on the video rows of ComfyUI's last block output, read with the video segment's modulation row.
   const auto mod_segments = values(steps.at(name + ".mod_segments"));
   const int video_mod_row = int(mod_segments.back()) / 3;
   const int video_begin = int(segments[segments.size() - 6]), n = int(segments[segments.size() - 5]) - video_begin;
@@ -151,7 +139,6 @@ int test_step(const Safetensors& request, const Safetensors& steps, const Safete
   embed::run_head(x.ptr, n, norm_weight.ptr, eps, shift.ptr, scale.ptr, head_w.ptr, head_b.ptr, video_in, head_rows.ptr, nullptr);
   failures += !within("final layer rows", head_rows.download(unused), ops.at("final_video"), bar);
 
-  // denoise on the reference's own head rows: the same two roundings, so the same bits as its denoised latent.
   const Device<float> gold_rows(ops.at("final_video")), denoised(latent.count);
   embed::denoise(gold_rows.ptr, t, lat_h, lat_w, latent.ptr, sigma, denoised.ptr, nullptr);
   failures += !within("denoised (golden rows)", denoised.download(unused), steps.at(name + ".denoised_video"), 0.0);

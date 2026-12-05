@@ -149,14 +149,6 @@ void launch_gram_gemm(const __nv_bfloat16* x_dev, float* gram_dev, int dim, int 
                      stream);
 }
 
-std::vector<std::string> default_group_names(int group_count) {
-  if (group_count == 2) return {"video", "audio"};
-  std::vector<std::string> names;
-  names.reserve(std::size_t(std::max(group_count, 0)));
-  for (int g = 0; g < group_count; ++g) names.push_back(std::format("group_{}", g));
-  return names;
-}
-
 }
 
 bool is_audio_kind(layout::Kind kind) {
@@ -230,16 +222,6 @@ std::vector<__nv_bfloat16> build_av_act_scales(std::span<const double> diag_v, s
 }
 
 Capture::Capture(const CaptureConfig& cfg) : cfg_(cfg) { init(); }
-
-Capture::Capture(const std::filesystem::path& out_dir, std::vector<LayerSpec> layers, int max_dim, int group_count,
-                 int reservoir_tokens)
-    : cfg_{.out_dir = out_dir,
-           .layers = std::move(layers),
-           .reservoir_tokens = reservoir_tokens,
-           .group_names = default_group_names(group_count),
-           .max_dim = max_dim} {
-  init();
-}
 
 void Capture::init() {
   if (cfg_.layers.empty()) throw std::invalid_argument("hessian::Capture: empty layer list");
@@ -475,12 +457,6 @@ void Capture::record_spans(int layer_idx, const __nv_bfloat16* x_dev, int rows, 
   if (any_recorded) sample_reservoir(layer_idx, x_dev, rows, stream);
 }
 
-void Capture::record_group(int layer_idx, int group_idx, const __nv_bfloat16* x_dev, int rows, cudaStream_t stream) {
-  if (group_idx < 0 || group_idx >= group_count()) return;
-  const GroupSpan span{0, rows, group_idx};
-  record_spans(layer_idx, x_dev, rows, 0, std::span<const GroupSpan>(&span, 1), stream);
-}
-
 void Capture::record(int layer_idx, const __nv_bfloat16* x_dev, int rows, int row_offset, const layout::Layout& layout,
                      cudaStream_t stream) {
   std::vector<GroupSpan> spans;
@@ -491,10 +467,6 @@ void Capture::record(int layer_idx, const __nv_bfloat16* x_dev, int rows, int ro
     spans.push_back({sb, se, is_audio_kind(seg.kind) ? int(Modality::audio) : int(Modality::video)});
   }
   record_spans(layer_idx, x_dev, rows, row_offset, spans, stream);
-}
-
-void Capture::record_rows(int layer_idx, Modality mod, const __nv_bfloat16* x_dev, int rows, cudaStream_t stream) {
-  record_group(layer_idx, int(mod), x_dev, rows, stream);
 }
 
 void Capture::finalize_group(int group_idx) {

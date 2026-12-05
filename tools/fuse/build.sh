@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build opbench against a preset build of this tree: tools/fuse/build.sh <preset> [out] [nvcc flags...]
-# (preset sm86, sm89 or dev; out defaults to <build>/opbench; pass -DH3_HAS_QUANTIZE_NORM for the fused arms).
+# (preset sm86, sm89 or dev; out defaults to <build>/opbench).
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 native=$here/../../native

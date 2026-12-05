@@ -1,6 +1,3 @@
-// request I/O on package 01's real captures: read → write gives every tensor back byte for byte, the fields are what the
-// file holds (masks and audio_scale as captured, positions in engine order), and a missing field, a wrong shape or a
-// step-noise count the sampler does not need throws naming it.
 #include "check.h"
 #include "core/safetensors.h"
 #include "engine/request.h"
@@ -48,7 +45,6 @@ bool is_tensor_same(const TensorView& a, const TensorView& b) {
   return a.dtype == b.dtype && a.shape == b.shape && a.bytes == b.bytes && (a.bytes == 0 || std::memcmp(a.data, b.data, a.bytes) == 0);
 }
 
-// The file's tensors with `name` dropped, or replaced when a replacement is given.
 void write_variant(const Safetensors& original, const fs::path& out, const std::string& name, const std::optional<TensorView>& replacement = {}) {
   std::vector<std::pair<std::string, TensorView>> tensors;
   for (const std::string& n : original.names()) {
@@ -111,7 +107,6 @@ int main() {
 
     const fs::path crush = check::data("p01/crush-05mp/request.safetensors");
 
-    // Every capture package 01 made, the 0.92 MP one too once it exists.
     int captures = 0;
     for (const auto& dir : fs::directory_iterator(check::data("p01"))) {
       const fs::path file = dir.path() / "request.safetensors";
@@ -121,7 +116,6 @@ int main() {
     }
     std::printf("round trip on %d capture(s)\n", captures);
 
-    // The fields of crush as the capture holds them.
     const model::Request request = engine::read_request(crush);
     const Safetensors original(crush);
     check::require(request.audio_scale == 4.f, "audio_scale is 4");
@@ -140,20 +134,17 @@ int main() {
                                  positions.data + std::size_t(row) * 3 * sizeof(double), 3 * sizeof(double)) == 0,
                      "positions are in engine order: row " + std::to_string(row));
 
-    // Empty masks (generate everything) survive a round trip as empty.
     model::Request unmasked = request;
     unmasked.mask_video.clear();
     engine::write_request(unmasked, written_file);
     check::require(same(engine::read_request(written_file), unmasked), "empty mask_video round-trips as empty");
 
-    // A missing field throws naming it, for every field of the format.
     for (const std::string& name : original.names()) {
       write_variant(original, written_file, name);
       const std::string message = error_after_path(written_file).substr(written_file.string().size());
       check::require(message.find(name) != std::string::npos, "missing " + name + ": the error should name it, got \"" + message + "\"");
     }
 
-    // A step-noise count the sampler does not need, in either stack, or in the sigmas that set the steps.
     for (const char* name : {"step_noise_video", "step_noise_audio"}) {
       const TensorView& stack = original.at(name);
       std::vector<float> four(stack.bytes / sizeof(float) / 5 * 4);
@@ -171,7 +162,6 @@ int main() {
     write_variant(original, written_file, "sampler", TensorView{Dtype::u8, {4}, reinterpret_cast<const std::byte*>(ddim.data()), 4});
     expect_read_error(written_file, "unknown sampler", {"sampler=ddim"});
 
-    // A wrong shape names its tensor; the writer refuses a request whose counts or order do not add up.
     std::vector<float> short_audio(request.noise_audio.begin(), request.noise_audio.end() - 64);
     write_variant(original, written_file, "noise_audio",
                   TensorView{Dtype::f32, {32, 2, 121}, reinterpret_cast<const std::byte*>(short_audio.data()), short_audio.size() * sizeof(float)});

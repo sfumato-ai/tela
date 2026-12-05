@@ -1,5 +1,3 @@
-// opbench: the DiT block row ops (modulate, gate, the INT8 quantizers, MLP chunk sweep) at production rows, each timed
-// sustained against a plain stream kernel that moves the same bytes, plus a hash of every op output for bit-identity.
 // usage: opbench [--rows 30310] [--seconds 1.0] [--rounds 3] [--chunk 4096] [--ops a,b,...] [--once]
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
@@ -48,7 +46,6 @@ __global__ void fill_floats(float* x, std::size_t n, std::uint64_t seed, float s
     x[i] = scale * (2.f * uniform(seed + i) - 1.f);
 }
 
-// The floor: read `in` 16 bytes at a time, write `out` 16 bytes at a time, as many threads as the card holds.
 __global__ void stream(const uint4* in, std::size_t in_vectors, uint4* out, std::size_t out_vectors) {
   const std::size_t threads = std::size_t(gridDim.x) * blockDim.x, t = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
   uint4 acc{0, 0, 0, 0};
@@ -106,7 +103,7 @@ struct Op {
   std::string name;
   double read_bytes, write_bytes;
   std::function<void()> call;
-  std::function<std::uint64_t()> hash;  // of the op outputs after one call on fresh inputs
+  std::function<std::uint64_t()> hash;
 };
 
 }  // namespace
@@ -167,14 +164,12 @@ int main(int argc, char** argv) {
   CUDA_CHECK(cudaDeviceSynchronize());
 
   const double bf = 2.0, rowsd = double(rows);
-#ifdef H3_HAS_QUANTIZE_NORM
   auto norm_args = [&](bool has_residual, int first) {
     linear::Norm n{.weight = norm_w, .eps = 1e-5f, .shift = table + first * hidden, .scale = table + (first + 1) * hidden,
                    .stride = stride, .ranges = ranges, .count = count};
     if (has_residual) n.residual = linear::Residual{.y = y, .gate = table + 2 * hidden};
     return n;
   };
-#endif
   auto codes_hash = [&](int cols, int n) {
     const std::size_t at = (std::size_t(n) * cols + 255) / 256 * 256;
     return hash_bytes(codes, std::size_t(n) * cols) ^ (hash_bytes(static_cast<char*>(codes) + at, std::size_t(n) * 4) * 31);
@@ -238,7 +233,6 @@ int main(int argc, char** argv) {
          }
        },
        [&] { return std::uint64_t(0); }},
-#ifdef H3_HAS_QUANTIZE_NORM
       {"modq", rowsd * hidden * bf, rowsd * hidden,
        [&] { linear::quantize_norm(linear::Format::int8, linear::Path::base, norm_args(false, 0), h, 0, rows, hidden, codes, s); },
        [&] { return codes_hash(hidden, rows); }},
@@ -259,8 +253,6 @@ int main(int argc, char** argv) {
          }
        },
        [&] { return std::uint64_t(0); }},
-#endif
-#ifdef H3_HAS_MULTIPLY_GATE
       {"gemm_fc2_gate", 0, 0,
        [&] {
          const linear::Weight weight{.codes = w_fc2, .scale = w_scale, .rows = hidden, .cols = ffn};
@@ -273,7 +265,6 @@ int main(int argc, char** argv) {
          }
        },
        [&] { return hash_bytes(h, R * hidden * 2); }},
-#endif
   };
 
   for (Op& op : ops) {
@@ -284,7 +275,6 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaDeviceSynchronize());
     std::printf("{\"op\": \"%s\", \"rows\": %d, \"chunk\": %d, \"hash\": \"%016llx\"}\n", op.name.c_str(), rows, mlp_rows, (unsigned long long)op.hash());
   }
-#ifdef H3_HAS_QUANTIZE_NORM
   if (only.empty() || only.find(",gmq,") != std::string::npos) {
     const std::size_t at = (R * hidden + 255) / 256 * 256;
     CUDA_CHECK(cudaMemcpy(h, h_seed, R * hidden * 2, cudaMemcpyDeviceToDevice));
@@ -308,7 +298,6 @@ int main(int argc, char** argv) {
     }
     std::printf("{\"check\": \"gmq chunks of %d rows equal the full run\", \"pass\": %s}\n", mlp_rows, is_equal ? "true" : "false");
   }
-#endif
   if (is_once) {
     for (Op& op : ops)
       if (only.empty() || only.find("," + op.name + ",") != std::string::npos) op.call();

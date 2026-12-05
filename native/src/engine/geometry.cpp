@@ -55,6 +55,11 @@ int latent_frames(int frames) {
   return frames <= 5 ? 2 : (frames - 5) / 17 * 5 + 2;
 }
 
+int round_up_frames(int frames) {
+  while (frames % 17 != 5) ++frames;
+  return frames;
+}
+
 std::vector<h3_picture> input_sheets(const h3_inputs& in) {
   if (in.sheet_count < 0) throw std::runtime_error("inputs: sheet_count must not be negative");
   if (in.sheet_count > 0) {
@@ -93,8 +98,7 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
   if (in.frames == 1) {
     g.frames = 1;
   } else if (in.frames > 1) {
-    g.frames = std::max(5, in.frames);
-    while (g.frames % 17 != 5) ++g.frames;
+    g.frames = round_up_frames(in.frames);
   } else {
     g.frames = has_guide ? clip_frames(in.guide_frames) : 73;
   }

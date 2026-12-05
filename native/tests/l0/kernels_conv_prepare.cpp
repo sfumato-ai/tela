@@ -1,11 +1,3 @@
-// L0: the encoder's group-norm statistics and prepare pass against an FP64 oracle, on seeded random clips of the shapes
-// the encoder runs (level 0 down to level 5, a single-frame sheet, conv_in's 3 channels, batches of 1 and 2), in both
-// formats. The statistics must match the oracle's per frame and group. The fp16 output must land within the larger of
-// the output rounding floor (the error of rounding the oracle itself to FP16) and the reference kernel's own error from
-// results/R3-VAE/prepare-reference-errors.json when it exists; padding must be exact; the int8 scale must be the
-// oracle's and every code its round(value / scale) except where the value sits on a tie. Both passes must run at 70 %
-// of the card's DRAM bandwidth on the level-0 shape. `small` runs the cases under 4M values, for a sanitizer. A hash of
-// every output locks the build: a change that moves one bit fails until the new hash is written down on purpose.
 #include "check.h"
 #include "core/check.h"
 #include "kernels/conv/conv.h"
@@ -50,7 +42,6 @@ void lock(const void* bytes, std::size_t count) {
   for (std::size_t i = count / 8 * 8; i < count; ++i) hash = (hash ^ static_cast<const unsigned char*>(bytes)[i]) * 1099511628211ull;
 }
 
-// Runs body(i) for i in [0, n) on the machine's threads; each i writes only its own slot.
 void parallel_for(int n, const std::function<void(int)>& body) {
   const int threads = std::max(1, std::min<int>(n, static_cast<int>(std::thread::hardware_concurrency())));
   std::vector<std::jthread> pool;
@@ -66,7 +57,6 @@ std::uint64_t mix(std::uint64_t z) {
   return z ^ (z >> 31);
 }
 
-// A pure function of (seed, index), so a clip fills in parallel: uniform in [-1, 1), exact in FP32.
 double unit(std::uint64_t seed, std::uint64_t index) {
   return double(mix(seed + (index + 1) * 0x9E3779B97F4A7C15ull) >> 40) * (2.0 / 16777216.0) - 1.0;
 }
@@ -85,7 +75,6 @@ int channels_of(const Case& c, Format format) { return c.x.c == 3 ? (format == F
 
 int reflect(int i, int n) { return i < 0 ? -i : i >= n ? 2 * n - 2 - i : i; }
 
-// The oracle: the clip, its gamma and beta, and every per-frame statistic and per-item maximum in FP64.
 struct Oracle {
   Case c;
   std::vector<__half> x, gamma, beta;
@@ -94,9 +83,6 @@ struct Oracle {
   std::size_t rows() const { return std::size_t(c.x.h) * c.x.w; }
   int frames() const { return c.x.n * c.x.d; }
 
-  // Every channel has its own offset and spread (a few are far off zero), each frame its own gain, and one value
-  // in 4096 is an outlier that grows with the frame number: so the frames' groups differ in mean and variance, a
-  // statistic over the wrong frames or an E[x^2] - E[x]^2 shows, and the largest value of an item is not in its first frame.
   explicit Oracle(const Case& cs) : c(cs) {
     const int channels = c.x.c;
     x.resize(c.values()), gamma.resize(channels), beta.resize(channels);
@@ -142,7 +128,6 @@ struct Oracle {
     for (int f = 0; f < frames(); ++f) peak[f / c.x.d] = std::max(peak[f / c.x.d], frame_peak[f]);
   }
 
-  // What the next convolution reads at (frame, y, x, channel) of the unpadded clip.
   double value(int f, int y, int xx, int ch) const {
     const double v = double(__half2float(x[((std::size_t(f) * c.x.h + y) * c.x.w + xx) * c.x.c + ch]));
     if (!c.is_norm) return v;
@@ -168,7 +153,6 @@ std::vector<T> download(const void* device, std::size_t count) {
   return host;
 }
 
-// The reference kernel's rel L2 error against the oracle per case, from the lead's measurement; empty before it exists.
 std::vector<std::pair<std::string, double>> reference_errors() {
   const std::filesystem::path root = check::data_root();
   const std::filesystem::path file = root.empty() ? std::filesystem::path{} : (root / "refs/R3-VAE/prepare-reference-errors.json");
@@ -180,16 +164,11 @@ std::vector<std::pair<std::string, double>> reference_errors() {
   return out;
 }
 
-// What one frame of the compare adds up.
 struct Sums {
   double ours = 0, floor = 0, norm = 0, worst_tie = 0;
   long long bad_pad = 0, flips = 0, bad_codes = 0;
 };
 
-// One output frame of the padded tensor against the oracle. A padded position (a zero frame, a filled channel, a
-// reflected row or column) must be bit-equal to what it copies: zero, or our own output at the reflected source, so a
-// wrong reflect or a zero border fails here even where the oracle's error is small. In int8, ties are the one place a
-// code may differ from round(value / scale): within `tie_band` of a half, by one.
 template <class Code>
 Sums compare_frame(const Oracle& o, const Case& c, int channels, int fo, const Code* out, double scale) {
   const int frames_out = c.x.d + c.pad.front, item = fo / frames_out, t = fo % frames_out - c.pad.front;
@@ -234,9 +213,6 @@ double median(std::vector<double> v) {
   return v[v.size() / 2];
 }
 
-// Both passes back to back, timed with events over `runs` launches after a warm-up. The bytes are what each pass
-// moves through DRAM once: one read of x per pass (the statistics, the int8 maximum, the write) and the padded output
-// written; the reflected rows are re-reads that hit the cache.
 void check_speed(const Case& c, Format format, const Device& d, std::size_t prepared_bytes) {
   constexpr int runs = 7;
   const int channels = channels_of(c, format);
@@ -356,7 +332,6 @@ int main(int argc, char** argv) {
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) throw check::Skip{"no CUDA device"};
     const bool is_small = argc > 1 && std::string(argv[1]) == "small";
 
-    // The causal 3x3x3 pad (2 frames in front, 1 reflected on every side) and the downsample's (bottom and right only).
     constexpr Pad same{2, 1, 1, 1, 1}, down{2, 0, 1, 0, 1}, sheet{0, 1, 1, 1, 1};
     const std::vector<Case> cases = {
         {"tile", {2, 3, 20, 18, 64}, true, same, 11},

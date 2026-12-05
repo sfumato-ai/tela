@@ -220,7 +220,6 @@ struct ExportPrefix {
   std::size_t max_stage_bytes = 0;
   std::size_t max_factor_bytes = 0;
   std::size_t max_ref_bf16_bytes = 0;
-  bool needs_ref_gpu() const { return max_ref_bf16_bytes > 0; }
 };
 
 ExportPrefix prepare_export_prefix(const Load& l, const std::vector<lora::Linear>& linears, bool inspect_blocks);
@@ -235,7 +234,6 @@ struct HessianSource {
 
   static HessianSource open(const std::filesystem::path& dir);
   std::vector<float> load_tri(std::string_view layer_prefix, int expected_dim) const;
-  bool has_audio() const { return !audio_entries.empty(); }
 };
 
 bool is_image_checkpoint(const Safetensors& file, const Load& l);

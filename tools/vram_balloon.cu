@@ -1,6 +1,5 @@
 // Leak-proof sibling VRAM balloon for testing low-VRAM GPUs (8 GB / 12 GB / 16 GB) on a 24 GB card.
 // Build: nvcc -O2 tools/vram_balloon.cu -o vram_balloon
-// Usage: ./vram_balloon --leave-mib 7230 [--device 0]
 #include <cuda_runtime.h>
 
 #include <csignal>
@@ -21,7 +20,7 @@ void usage(const char* argv0) {
   std::exit(2);
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
   long long leave_mib = -1;

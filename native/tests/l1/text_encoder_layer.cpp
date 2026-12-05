@@ -1,9 +1,4 @@
 #include "check.h"
-// L1: one LM layer teacher-forced on R3-CAP's dumps of the reference encode: layers 0, 1, 48, 49 at crush 0.5 and 0.92 MP,
-// the layer's dumped input in, our output against te-4's FP32 oracle of the same layer on the same input.
-// The layer runs the engine's own path: the sheet's prefix as one causal call that stores its K/V, then the
-// clip's rows reading it, so the test also proves the split changes nothing the bar can see. The bar is the reference's
-// own distance to the oracle (te-4) + the measured BF16 GEMM-output floor (docs/text_encoder.md §5).
 #include "../text_encoder_test.h"
 #include "core/arena.h"
 #include "core/check.h"
@@ -80,8 +75,6 @@ void run_case(const char* name, const Host& host, cudaStream_t stream) {
     const auto ours = te_test::rel_l2(got, want, is_vision, hidden);
     const auto vs_ref = te_test::rel_l2(got, check::read<float>(dump, key + ".out"), is_vision, hidden);
     const double ref_err = te_test::bar(name, "layer" + std::to_string(layer), "all");
-    // Measured BF16 delta-output floor over ComfyUI's FP32 int8_mm output is ~1.0e-4 (layer0: 1.74e-3 vs 1.64e-3,
-    // layer48: 1.18e-3 vs 1.12e-3); allow +1.5e-4 spread per docs/text_encoder.md §5.
     const double limit = ref_err + 1.5e-4;
     const bool ok = ours.all <= limit;
     std::printf("%s layer %d: ours to oracle %.3e (vision %.3e, text %.3e) | ref %.3e (bar %.3e, ratio %.3f) | ours to ref %.3e  %s\n",

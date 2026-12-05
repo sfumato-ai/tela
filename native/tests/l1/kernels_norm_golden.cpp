@@ -1,7 +1,3 @@
-// L1: the norm kernels teacher-forced on the reference's own tensors (p01's goldens, crush 0.5 MP, blocks 0, 1 and 49 at
-// steps 0 and 2): each op reads the golden's inputs and its output is compared with the golden's. Two bars per output:
-// rel L2 to the golden within the reference's one-block spread (S1-01, spread-3090.json; block 1 has none, block 0's is
-// used), and an FP64 oracle on the same inputs, where our error must not exceed the golden's own.
 #include "check.h"
 #include "core/check.h"
 #include "core/safetensors.h"
@@ -66,7 +62,6 @@ double rel_l2_to(const std::vector<bf16>& got, const std::vector<double>& want) 
   return std::sqrt(diff / norm);
 }
 
-// One compared output: the bar to the golden, and ours against the golden's own distance from the oracle.
 void report(const std::string& what, double to_golden, double bar, double ours_to_oracle, double golden_to_oracle) {
   std::printf("  %-26s to golden %.3e (bar %.3e)  to FP64: ours %.3e, golden %.3e\n", what.c_str(), to_golden, bar,
               ours_to_oracle, golden_to_oracle);
@@ -86,7 +81,6 @@ struct Golden {
   std::vector<bf16> tensor(const std::string& name) const { return read<bf16>(ops, block + "." + name, Dtype::bf16); }
 };
 
-// RMSNorm of x with the weight, modulated by the table's rows, in FP64.
 std::vector<double> oracle_modulate(const Golden& g, const std::vector<bf16>& x, const std::vector<bf16>& weight, int shift, int scale) {
   std::vector<double> out(x.size());
   for (const norm::Range& range : g.ranges)
@@ -133,8 +127,6 @@ void check_gate(const Golden& g, const std::string& what, const std::vector<bf16
   CUDA_CHECK(cudaFree(d_x)), CUDA_CHECK(cudaFree(d_y));
 }
 
-// The AdaLN projection of the step's curve with the checkpoint's weight, against the six golden tables. The reference
-// adds a bias rounded to BF16 (its tables match ours bit for bit with it); the loader's contract is the exact FP16 bias.
 void check_project(const Golden& g, const Safetensors& checkpoint, const std::vector<float>& curve, int block) {
   const std::string prefix = "model.diffusion_model.blocks." + std::to_string(block) + ".adaln_proj.linear.";
   const std::vector<bf16> w = read<bf16>(checkpoint, prefix + "weight", Dtype::bf16);
@@ -173,8 +165,6 @@ void check_project(const Golden& g, const Safetensors& checkpoint, const std::ve
       std::printf("  %-34s to golden %.3e (bar %.3e)  to FP64: ours %.3e, golden %.3e\n", what.c_str(), std::sqrt(diff / norm), g.bar,
                   std::sqrt(ours_diff / norm), std::sqrt(golden_diff / norm));
       require(std::sqrt(diff / norm) <= g.bar, what + ": over the spread");
-      // With the reference's own bias the golden is near FP32 rounding and ours must be no farther from the oracle;
-      // with the exact FP16 bias the golden is the one off the oracle, so only the spread bar applies.
       if (is_reference_bias) require(std::sqrt(ours_diff / norm) <= std::sqrt(golden_diff / norm), what + ": farther from the oracle than the golden");
     }
     CUDA_CHECK(cudaFree(d_bias));

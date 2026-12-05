@@ -1,5 +1,3 @@
-// L0: oracle::exact against torch's FP64 SDPA on three shapes (a real head, random rows, a sink case with a query subset),
-// with float and bf16 inputs. The file comes from tools/capture/attn_goldens.py cases.
 #include "attn_oracle.h"
 
 #include <cuda_bf16.h>
@@ -63,7 +61,6 @@ int main() {
     const std::span<const int> subset(query_rows);
     const double as_double = rel_l2(h3::oracle::exact(q.data(), k.data(), v.data(), rows, scale, subset), want);
 
-    // The inputs are bf16 values held in double, so narrowing them loses nothing and the same answer must come out.
     std::vector<__nv_bfloat16> qb(n), kb(n), vb(n);
     for (std::size_t i = 0; i < n; ++i) {
       qb[i] = __float2bfloat16(float(q[i]));

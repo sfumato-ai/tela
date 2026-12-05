@@ -1,11 +1,11 @@
-"""Writes native/src/text_encoder/unicode.inc: the Unicode data the tokenizer needs, probed from the reference's own engine.
+"""Writes native/src/models/common/unicode.inc: the Unicode data the tokenizer needs, probed from the reference's own engine.
 
 The reference is HF tokenizers (Rust): its regex engine decides \\p{L}, \\p{N} and \\s, and its NFC normalizer decides
 composition. Python's regex and unicodedata are newer or older than it (4,644 letters differ), so every table here is
 read from tokenizers itself, one code point at a time; unicodedata only supplies the combining classes, which are checked
 against the reference's reordering before they are written.
 
-Run in ComfyUI's venv:  python native/tools/gen_unicode.py > native/src/text_encoder/unicode.inc
+Run in ComfyUI's venv:  python native/tools/gen_unicode.py > native/src/models/common/unicode.inc
 """
 import sys
 import unicodedata

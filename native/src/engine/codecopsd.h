@@ -41,7 +41,6 @@ struct PcrgAssignment {
   std::vector<PcrgTier> tiers;
   std::vector<std::uint8_t> keep_mask;
   std::vector<std::uint8_t> cache_mask;
-  int ph = 0, pw = 0;
   int keep_count = 0, cache_count = 0, prune_count = 0;
 };
 

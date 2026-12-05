@@ -1146,7 +1146,6 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
   out.prefix.rows = int(prefix_tags.size());
   out.prefix.ids = head.ids;
   out.prefix.tags = prefix_tags;
-  out.prefix.position = head.next;
   out.prefix.vision_keep = prefix_vkeep;
   out.prefix.grids = head_grids;
   out.prefix.pixel_digest = head_digest;

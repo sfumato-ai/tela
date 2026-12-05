@@ -219,7 +219,7 @@ Measured sequentially on RTX 3090 (`Ref2VA` INT8, 6-step Pika LoRA, `--spark on`
 
 ### 1. Install the Binary
 
-Prebuilt Linux and Windows releases ship as multi-arch fatbins for `sm_86`, `sm_89`, and `sm_120`. They require an NVIDIA driver supporting CUDA 12.8+ and `ffmpeg` on `PATH`.
+Prebuilt Linux and Windows releases ship as multi-arch fatbins for `sm_86`, `sm_89`, and `sm_120`. They require an NVIDIA driver supporting CUDA 12.8+ and `ffmpeg` and `ffprobe` on `PATH`.
 
 ```bash
 # Download tela-linux-x86_64.tar.gz or tela-windows-x86_64.zip from GitHub Releases
@@ -427,7 +427,7 @@ tela quantize --format nvfp4 --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8
 
 ## Architecture
 
-Everything in `tela` is written from scratch in C++20 and CUDA with zero register spills across all kernels, zero compiler warnings, zero `scripts/perf_lint.py` violations, and 47/47 CPU and GPU tests passing. For all 88 engineering techniques linked to exact `file:line` locations, see [`docs/tricks.md`](docs/tricks.md).
+Everything in `tela` is written from scratch in C++20 and CUDA with zero register spills across all kernels, zero compiler warnings, zero `scripts/perf_lint.py` violations, and 85 ctest targets (36 `cpu`, 27 `l0`, 22 `l1`) registered from `native/tests`. For all 88 engineering techniques linked to exact `file:line` locations, see [`docs/tricks.md`](docs/tricks.md).
 
 - **Memory & zero-OOM streaming:** 2 MiB hugepage-aligned pinned rings stream DiT blocks, Qwen3-VL, Video VAE, and `:ref` LoRAs at `26.9 GB/s` on RTX 4090 and `24.0 GB/s` on RTX 3090, fitting the 54B stack into 6 GB VRAM. A CUDA Driver VMM heap built on `cuMemAddressReserve` reclaims `12.69 GiB` on `POST /free` and restores in `473 ms`, while an interval-colored single-allocation arena packs all 7 DiT phases into one `cudaMalloc`.
 - **Quantization & tri-mode LoRA:** Full-Hessian [SVDQuant](https://arxiv.org/abs/2411.05007)-style rank-32 residuals, [QuaRot](https://arxiv.org/abs/2404.00456)/[SpinQuant](https://arxiv.org/abs/2405.16406) rotations, and Group-ActOrder GPTQ run natively alongside `:fold`, `:branch`, and `:ref` LoRAs plus a zero-dependency `tela quantize` calibrator.

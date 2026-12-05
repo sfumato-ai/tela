@@ -83,19 +83,17 @@ bool parse_on_off(std::string_view key, std::string_view value) {
 
 void parse_ref_cache(Settings& settings, std::string_view key, std::string_view value) {
   const std::string low = parse::ascii_lower(value);
+  settings.ref_cache_mask = 0;
   if (low == "off" || low == "false") {
     settings.ref_cache = RefCache::off;
-    settings.ref_cache_mask = 0;
     return;
   }
   if (low.empty() || low == "dna" || low == "on" || low == "true") {
     settings.ref_cache = RefCache::on;
-    settings.ref_cache_mask = 0;
     return;
   }
   if (low == "auto") {
     settings.ref_cache = RefCache::auto_;
-    settings.ref_cache_mask = 0;
     return;
   }
   std::string_view steps_sv = low;
@@ -243,20 +241,6 @@ attn::Rows decide_rows(const Settings& settings, const Position& at) {
     return {layout.rows, attn::Reuse::none};
   return at.step == settings.reuse_anchor ? attn::Rows{layout.rows, attn::Reuse::store}
                                           : attn::Rows{tail, attn::Reuse::load};
-}
-
-float rel_l1_distance(const float* curr, const float* prev, std::size_t count) {
-  double diff = 0.0, ref = 0.0;
-  for (std::size_t i = 0; i < count; ++i) {
-    diff += std::abs(double(curr[i]) - double(prev[i]));
-    ref += std::abs(double(prev[i]));
-  }
-  return float(diff / (ref + 1e-8));
-}
-
-void forecast_x0(const float* prev, const float* prev2, float* out, std::size_t count, float alpha) {
-  const double w1 = 1.0 + double(alpha), w2 = -double(alpha);
-  for (std::size_t i = 0; i < count; ++i) out[i] = float(w1 * double(prev[i]) + w2 * double(prev2[i]));
 }
 
 bool should_skip_step(const Settings& settings, int step, int steps, float last_rel_l1, bool have_metric,

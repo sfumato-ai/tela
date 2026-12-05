@@ -8,10 +8,7 @@
 
 #include <cuda_fp16.h>
 
-#include <climits>
 #include <cmath>
-#include <cstdlib>
-#include <optional>
 #include <stdexcept>
 
 namespace h3::attn {

@@ -4,8 +4,6 @@
 #include "kernels/attn/phases.h"
 #include "kernels/attn/rows.cuh"
 
-#include <cuda_bf16.h>
-
 #include <cstdint>
 
 namespace h3::attn::spark {
@@ -14,7 +12,7 @@ constexpr float neg = -3.0e38f;
 constexpr float fp8_v_max = 0.98f;
 constexpr float masked = -1.0e37f;
 constexpr float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
-constexpr int staged_stride = head_dim + 8;
+constexpr float k_pv_tau = -11.0f;
 
 __host__ __device__ __forceinline__ int permute_dim(int d) {
   const int chunk = d >> 5, rem = d & 31, half = rem >> 4, r2 = rem & 15;
@@ -67,22 +65,6 @@ __device__ __forceinline__ float max_of_block(float x, float* scratch) {
   const float result = scratch[0];
   __syncthreads();
   return result;
-}
-
-__device__ __forceinline__ float quantize_centroid(const __nv_bfloat16* staged, int len, float* scratch, std::int8_t* centroid,
-                                                   float* centroid_scale) {
-  const int d = threadIdx.x;
-  float c = 0.f;
-#pragma unroll 4
-  for (int t = 0; t < len; ++t) c += __bfloat162float(staged[t * staged_stride + d]);
-  c /= static_cast<float>(len);
-  const float scale = fmaxf(max_of_block(fabsf(c), scratch) / 127.0f, 1e-8f);
-  char* bytes = reinterpret_cast<char*>(scratch);
-  bytes[permute_dim(d)] = static_cast<char>(to_int8(c, 1.f / scale));
-  __syncthreads();
-  if (d < head_dim / 16) reinterpret_cast<uint4*>(centroid)[d] = reinterpret_cast<const uint4*>(bytes)[d];
-  if (d == 0) *centroid_scale = scale;
-  return c;
 }
 
 constexpr int k_chunks = head_dim / 32;

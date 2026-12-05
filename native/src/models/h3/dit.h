@@ -103,8 +103,6 @@ struct Weights {
   bool has_audio = true;
   int pdd_steps = 1;
   std::vector<float> pdd_sigmas;
-  std::vector<float> video_head_raw_w;
-  std::vector<float> video_head_raw_b;
   const __nv_bfloat16 *video_head = nullptr, *audio_head = nullptr;
   const float *video_head_bias = nullptr, *audio_head_bias = nullptr;
   __nv_bfloat16* video_head_dyn = nullptr;

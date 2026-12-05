@@ -17,14 +17,12 @@
 namespace h3::l2 {
 
 enum class Evict : std::uint8_t {
-  none,
   first,
-  normal,
   last,
 };
 
 template <Evict E>
-inline constexpr bool k_hinted = (TELA_L2_HINTS != 0) && (E != Evict::none);
+inline constexpr bool k_hinted = (TELA_L2_HINTS != 0);
 
 template <Evict E>
 __device__ __forceinline__ std::uint64_t policy() {
@@ -35,8 +33,6 @@ __device__ __forceinline__ std::uint64_t policy() {
       asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
     } else if constexpr (E == Evict::last) {
       asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
-    } else {
-      asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol));
     }
   }
 #endif
@@ -54,27 +50,6 @@ __device__ __forceinline__ uint4 ld_stream(const void* ptr, std::uint64_t pol) {
         : "l"(ptr), "l"(p));
   } else {
     asm("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
-        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-        : "l"(ptr));
-  }
-  return r;
-#else
-  (void)pol;
-  return __ldg(static_cast<const uint4*>(ptr));
-#endif
-}
-
-template <Evict E>
-__device__ __forceinline__ uint4 ld_stream_256b(const void* ptr, std::uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  uint4 r;
-  const auto p = static_cast<unsigned long long>(pol);
-  if constexpr (k_hinted<E>) {
-    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-        : "l"(ptr), "l"(p));
-  } else {
-    asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
         : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
         : "l"(ptr));
   }

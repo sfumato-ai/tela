@@ -70,10 +70,6 @@ fs::path find_tokenizer(const CodecPaths& paths) {
   throw std::runtime_error("tokenizer not found: pass --tokenizer <dir> pointing to qwen2-tokenizer");
 }
 
-void check_codec_file(const fs::path& file, const char* what) {
-  if (!fs::exists(file)) throw std::runtime_error(std::string(what) + " not found: " + file.string());
-}
-
 std::vector<h3_picture> checked_sheets(const h3_inputs& in, const Geometry& g, const char* stage) {
   std::vector<h3_picture> pics = input_sheets(in);
   if (pics.size() != g.sheets.size())
@@ -96,10 +92,14 @@ T await_or_run(std::optional<std::future<T>>& fut, Fallback&& fallback) {
 template <class T>
 void drain_future(std::optional<std::future<T>>& fut) {
   if (!fut) return;
-  try { fut->wait(); } catch (...) {}
+  fut->wait();
   fut.reset();
 }
 
+}
+
+void check_file(const fs::path& file, const char* what) {
+  if (!fs::exists(file)) throw std::runtime_error(std::string(what) + " not found: " + file.string());
 }
 
 struct Codecs::Impl {
@@ -260,7 +260,7 @@ struct Codecs::Impl {
 
   vae::Encoder& ensure_video_enc() const {
     return ensure_slot(video_enc, [&] {
-      check_codec_file(paths.video_vae, "video VAE encoder");
+      check_file(paths.video_vae, "video VAE encoder");
       auto loaded = std::make_unique<vae::Encoder>(
           paths.video_vae, paths.is_vae_encode_int8 ? vae::EncodePrecision::int8_levels01 : vae::EncodePrecision::fp16);
       loaded->set_vram_budget(vram_budget);
@@ -275,7 +275,7 @@ struct Codecs::Impl {
   vae::Decoder& ensure_video_dec() const {
     consume_prefetch();
     return ensure_slot(video_dec, [&] {
-      check_codec_file(paths.video_vae_decode, "video VAE decoder");
+      check_file(paths.video_vae_decode, "video VAE decoder");
       return init_video_dec(std::make_unique<vae::Decoder>(
                                 paths.video_vae_decode,
                                 paths.is_vae_decode_int4 ? vae::DecodePrecision::int4 : vae::DecodePrecision::int8),
@@ -286,14 +286,14 @@ struct Codecs::Impl {
   vae::ImageDecoder& ensure_image_dec() const {
     consume_prefetch();
     return ensure_slot(image_dec, [&] {
-      check_codec_file(paths.image_vae, "image VAE");
+      check_file(paths.image_vae, "image VAE");
       return init_image_dec(std::make_unique<vae::ImageDecoder>(paths.image_vae));
     });
   }
 
   audio_vae::HostModel& ensure_audio() {
     return ensure_slot(audio, [&] {
-      check_codec_file(paths.audio_vae, "audio VAE");
+      check_file(paths.audio_vae, "audio VAE");
       return std::make_unique<audio_vae::HostModel>(paths.audio_vae, audio_vae::Math::tf32);
     });
   }
@@ -301,7 +301,7 @@ struct Codecs::Impl {
   audio_vae::DecoderHostModel& ensure_audio_dec() const {
     consume_prefetch();
     return ensure_slot(audio_dec, [&] {
-      check_codec_file(paths.audio_vae, "audio VAE");
+      check_file(paths.audio_vae, "audio VAE");
       return std::make_unique<audio_vae::DecoderHostModel>(paths.audio_vae, audio_vae::Math::tf32);
     });
   }
@@ -373,8 +373,8 @@ void set_encode_overlap(bool active) {
 }
 
 Codecs::Codecs(const CodecPaths& paths) {
-  check_codec_file(paths.text_encoder, "text encoder");
-  if (!paths.image_vae.empty()) check_codec_file(paths.image_vae, "image VAE");
+  check_file(paths.text_encoder, "text encoder");
+  if (!paths.image_vae.empty()) check_file(paths.image_vae, "image VAE");
   impl_ = std::make_unique<Impl>(paths);
   g_active_vram_budget.store(impl_->vram_budget, std::memory_order_release);
 }
@@ -387,10 +387,10 @@ void Codecs::configure(std::size_t vram_budget, bool is_preload_codecs) {
 }
 
 void Codecs::check_required(bool need_video_enc, bool need_video_dec, bool need_image_dec, bool need_audio) const {
-  if (need_video_enc) check_codec_file(impl_->paths.video_vae, "video VAE encoder");
-  if (need_video_dec) check_codec_file(impl_->paths.video_vae_decode, "video VAE decoder");
-  if (need_image_dec) check_codec_file(impl_->paths.image_vae, "image VAE");
-  if (need_audio) check_codec_file(impl_->paths.audio_vae, "audio VAE");
+  if (need_video_enc) check_file(impl_->paths.video_vae, "video VAE encoder");
+  if (need_video_dec) check_file(impl_->paths.video_vae_decode, "video VAE decoder");
+  if (need_image_dec) check_file(impl_->paths.image_vae, "image VAE");
+  if (need_audio) check_file(impl_->paths.audio_vae, "audio VAE");
 }
 
 void Codecs::start_prep(const h3_inputs& in, const Geometry& g, bool need_guide, bool need_sound) {
@@ -691,11 +691,6 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
       (need_prompt && vae_need > 0) ? (vae_need + text_need + ResidencyPolicy::k_overlap_headroom) : 0,
       std::memory_order_release);
   return std::max(vae_need, text_need);
-}
-
-std::size_t Codecs::guide_scratch_bytes(const Geometry& g) const {
-  return encode_scratch_bytes(g, true, !g.sheets.empty(), g.guide_frames > 0, false,
-                              g.has_first_frame || g.has_last_frame);
 }
 
 void Codecs::PrefetchGuard::cancel() noexcept {

@@ -35,8 +35,6 @@ namespace {
 
 constexpr int k_img_tile_overlap = 64;
 constexpr int k_max_tile_batch = 32;
-constexpr int k_ring_slots = 2;
-constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
 constexpr std::size_t k_upload_slot_bytes = std::size_t(8) << 20;
 
 constexpr std::array<float, k_latent_channels> k_default_latents_mean = {

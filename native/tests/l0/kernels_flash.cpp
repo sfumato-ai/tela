@@ -1,11 +1,9 @@
 #include "check.h"
-// L0: BF16 FlashAttention-2 across all three users (LM causal+prefix d=128, vision segments d=72, VAE decoder d=64):
-// FP64 oracle accuracy (built-in + golden files), bit-exact segment isolation, prefix batch identity, regression
-// hashes, and H3_BENCH=1 timing.
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "gpu/profile.h"
 #include "kernels/flash/flash.h"
+#include "test_gpu_utils.h"
 
 #include <cuda_bf16.h>
 #include <nlohmann/json.hpp>
@@ -76,7 +74,6 @@ std::uint64_t fnv1a_bf16(const std::vector<__nv_bfloat16>& v) {
   return h;
 }
 
-// ---- Exact FP64 oracle for strided QKV with optional RMSNorm, split-half RoPE, prefix, and segments.
 void oracle_prepare_vec(std::vector<double>& vec, flash::Norm norm, const __nv_bfloat16* w, double eps,
                         const float2* rope_row, int rope_pairs) {
   const int d = int(vec.size());
@@ -348,25 +345,20 @@ void test_builtin_oracles() {
     double bar;
   };
   std::vector<Spec> specs;
-  // 1. LM causal GQA + rms_weight + RoPE (head_dim 128, non-multiple of 64)
   specs.push_back({"builtin_lm_causal_195",
                    make_random_case(101, 195, 64, 8, 128, false, flash::Norm::rms_weight, 1e-6f, 64, flash::Mask::causal, {0, 195}),
                    1.5e-2});
-  // 2. LM causal + prefix (partial prefix 75, segments including 1-row & partial tails)
   specs.push_back({"builtin_lm_prefix_segs",
                    make_random_case(102, 203, 64, 8, 128, false, flash::Norm::rms_weight, 1e-6f, 64, flash::Mask::causal,
                                     {0, 67, 68, 203}, 75),
                    1.5e-2});
-  // 3. Vision segments (head_dim 72, 16 heads, 1-row segment + non-multiple tails, Norm::none + 36 RoPE pairs)
   specs.push_back({"builtin_vision_72_1row",
                    make_random_case(103, 213, 16, 16, 72, false, flash::Norm::none, 0.f, 36, flash::Mask::full,
                                     {0, 1, 17, 81, 82, 213}),
                    1.5e-2});
-  // 4. VAE decoder (head_dim 64, 32 heads, interleaved [q|k|v], Norm::rms eps 1e-5, 24 RoPE pairs, partial tails)
   specs.push_back({"builtin_vae_64_rms_rope24",
                    make_random_case(104, 261, 32, 32, 64, true, flash::Norm::rms, 1e-5f, 24, flash::Mask::full, {0, 131, 132, 261}),
                    1.5e-2});
-  // 5. No-prepare fast path (Norm::none, rope=nullptr, kv_out=nullptr)
   specs.push_back({"builtin_noprep_64",
                    make_random_case(105, 133, 8, 8, 64, false, flash::Norm::none, 0.f, 0, flash::Mask::full, {0, 133}),
                    1.5e-2});
@@ -379,7 +371,6 @@ void test_builtin_oracles() {
     std::printf("  %-26s med=%.5e max=%.5e bar=%.2e hash=%016llx\n", sp.name, err.median, err.max, sp.bar,
                 (unsigned long long)hash);
     check_or_die(std::isfinite(err.max) && err.max <= sp.bar, std::string(sp.name) + " exceeded FP64 oracle bar");
-    // Regression bit-lock hashes per GPU (one causal, one vision, one decoder)
     const int cc = gpu::read(0).cc;
     if (cc == 86 || cc == 89) {
       if (std::strcmp(sp.name, "builtin_lm_causal_195") == 0)
@@ -395,14 +386,12 @@ void test_builtin_oracles() {
 void test_isolation_and_batch_identity() {
   std::printf("=== Bit-exact segment isolation & prefix batch identity ===\n");
 
-  // 1. LM 2880 split as prefix 926 + suffix 1954 vs single 2880 call, AND suffix alone vs 3rd of 4 clips (bit-exact!)
   {
     const int p_rows = 926, c_rows = 1954, full_rows = p_rows + c_rows;
     auto full = make_random_case(2026, full_rows, 64, 8, 128, false, flash::Norm::rms_weight, 1e-6f, 64, flash::Mask::causal,
                                  {0, full_rows});
     const auto out_full = run_gpu(full);
 
-    // Split call: prefix 926 -> kv_out, then suffix 1954 alone reading prefix
     HostCase split = full;
     split.rows = c_rows;
     split.prefix_rows = p_rows;
@@ -413,7 +402,6 @@ void test_isolation_and_batch_identity() {
     split.rope.assign(full.rope.begin() + std::size_t(p_rows) * 64, full.rope.end());
     const auto out_split_alone = run_gpu(split);
 
-    // Compare suffix of one-call vs split-call (both BF16)
     std::vector<double> full_suffix(std::size_t(c_rows) * 64 * 128);
     const std::size_t off = std::size_t(p_rows) * 64 * 128;
     for (std::size_t i = 0; i < full_suffix.size(); ++i) full_suffix[i] = double(float(out_full[off + i]));
@@ -421,7 +409,6 @@ void test_isolation_and_batch_identity() {
     std::printf("  LM split(926+1954) vs single(2880): med=%.5e max=%.5e\n", diff.median, diff.max);
     check_or_die(diff.max <= 5e-3, "LM prefix split diverged from single-call 2880");
 
-    // Place the exact same suffix clip as the 3rd of 4 clips (index 2) in a 4-clip batch!
     HostCase batch = split;
     batch.rows = 4 * c_rows;
     batch.segments = {0, c_rows, 2 * c_rows, 3 * c_rows, 4 * c_rows};
@@ -431,7 +418,6 @@ void test_isolation_and_batch_identity() {
     batch.rope.resize(std::size_t(batch.rows) * 64);
     for (int cl = 0; cl < 4; ++cl)
       std::copy(split.rope.begin(), split.rope.end(), batch.rope.begin() + std::size_t(cl) * c_rows * 64);
-    // Copy target clip into slot 2 (3rd clip)
     std::copy(split.qkv.begin(), split.qkv.end(), batch.qkv.begin() + std::size_t(2 * c_rows) * batch.row_stride);
     const auto out_batch = run_gpu(batch);
 
@@ -442,7 +428,6 @@ void test_isolation_and_batch_identity() {
     check_or_die(exact, "LM 4-clip batch clip 3 is NOT bit-identical to solo clip");
   }
 
-  // 2. VAE decoder isolation: 1 segment of 1797 rows alone vs segment 13 among 24 different segments
   {
     const int tile = 1797;
     auto solo = make_random_case(3030, tile, 32, 32, 64, true, flash::Norm::rms, 1e-5f, 24, flash::Mask::full, {0, tile});
@@ -469,7 +454,6 @@ void test_isolation_and_batch_identity() {
     check_or_die(exact, "VAE decoder 24-tile batch is NOT bit-identical to solo tile");
   }
 
-  // 3. Vision isolation: 960-row segment alone vs segment 2 inside [3672, 960, 960, 960, 960]
   {
     const int seg_len = 960;
     auto solo = make_random_case(4040, seg_len, 16, 16, 72, false, flash::Norm::none, 0.f, 36, flash::Mask::full, {0, seg_len});
@@ -593,136 +577,16 @@ void test_golden_files() {
   }
 }
 
-void run_benchmarks() {
-  std::printf("=== Speed benchmarks (median of 5 after 2 warm-ups) ===\n");
-  auto bench = [](const char* label, const flash::Args& a, const std::vector<__nv_bfloat16>& init_qkv, double flops) {
-    // Re-upload qkv before every call so in-place prepare never compounds across iterations
-    DevBuf<__nv_bfloat16> d_clean(init_qkv.size());
-    d_clean.upload(init_qkv.data(), init_qkv.size());
-    auto reset = [&] { CUDA_CHECK(cudaMemcpy(a.q, d_clean.ptr, init_qkv.size() * 2, cudaMemcpyDeviceToDevice)); };
-
-    cudaEvent_t s, e;
-    CUDA_CHECK(cudaEventCreate(&s));
-    CUDA_CHECK(cudaEventCreate(&e));
-    for (int i = 0; i < 2; ++i) {
-      reset();
-      flash::attend(a, nullptr);
-    }
-    CUDA_CHECK(cudaDeviceSynchronize());
-
-    std::vector<float> times(5);
-    for (int i = 0; i < 5; ++i) {
-      reset();
-      CUDA_CHECK(cudaDeviceSynchronize());
-      CUDA_CHECK(cudaEventRecord(s));
-      flash::attend(a, nullptr);
-      CUDA_CHECK(cudaEventRecord(e));
-      CUDA_CHECK(cudaEventSynchronize(e));
-      CUDA_CHECK(cudaEventElapsedTime(&times[i], s, e));
-    }
-    std::sort(times.begin(), times.end());
-    const float med_ms = times[2];
-    const double tflops = flops / (double(med_ms) * 1e9);
-    std::printf("  %-34s %7.3f ms   %7.2f TFLOPS\n", label, med_ms, tflops);
-    CUDA_CHECK(cudaEventDestroy(s));
-    CUDA_CHECK(cudaEventDestroy(e));
-  };
-
-  // 1. LM causal 2880 (64/8 x 128)
-  {
-    auto c = make_random_case(9001, 2880, 64, 8, 128, false, flash::Norm::rms_weight, 1e-6f, 64, flash::Mask::causal, {0, 2880});
-    DevBuf<__nv_bfloat16> dqkv(c.qkv.size()), dqn(128), dkn(128), dout(std::size_t(2880) * 64 * 128);
-    DevBuf<float2> drope(c.rope.size());
-    dqn.upload(c.q_norm.data(), 128);
-    dkn.upload(c.k_norm.data(), 128);
-    drope.upload(c.rope.data(), c.rope.size());
-    flash::Args a{.q = dqkv.ptr, .k = dqkv.ptr + c.k_offset, .v = dqkv.ptr + c.v_offset, .row_stride = c.row_stride,
-                  .head_stride = c.head_stride, .rows = 2880, .q_heads = 64, .kv_heads = 8, .head_dim = 128,
-                  .norm = flash::Norm::rms_weight, .q_norm = dqn.ptr, .k_norm = dkn.ptr, .eps = 1e-6f, .rope = drope.ptr,
-                  .rope_pairs = 64, .mask = flash::Mask::causal, .out = dout.ptr};
-    const double flops = 2.0 * 2880.0 * 2880.0 * 128.0 * 64.0;
-    bench("LM 2880 causal (prep+attn)", a, c.qkv, flops);
-    a.norm = flash::Norm::none;
-    a.rope = nullptr;
-    a.rope_pairs = 0;
-    bench("LM 2880 causal (attn only)", a, c.qkv, flops);
-  }
-
-  // 2. LM prefix 926 + 4 x 1954 clips
-  {
-    auto c = make_random_case(9002, 4 * 1954, 64, 8, 128, false, flash::Norm::rms_weight, 1e-6f, 64, flash::Mask::causal,
-                              {0, 1954, 3908, 5862, 7816}, 926);
-    DevBuf<__nv_bfloat16> dqkv(c.qkv.size()), dqn(128), dkn(128), dout(std::size_t(c.rows) * 64 * 128);
-    DevBuf<__nv_bfloat16> dprefix(std::size_t(2) * 8 * 926 * 128);
-    DevBuf<float2> drope(c.rope.size());
-    DevBuf<std::int32_t> dsegs(c.segments.size());
-    dqn.upload(c.q_norm.data(), 128);
-    dkn.upload(c.k_norm.data(), 128);
-    drope.upload(c.rope.data(), c.rope.size());
-    dsegs.upload(c.segments.data(), c.segments.size());
-    flash::Args a{.q = dqkv.ptr, .k = dqkv.ptr + c.k_offset, .v = dqkv.ptr + c.v_offset, .row_stride = c.row_stride,
-                  .head_stride = c.head_stride, .rows = c.rows, .q_heads = 64, .kv_heads = 8, .head_dim = 128,
-                  .norm = flash::Norm::rms_weight, .q_norm = dqn.ptr, .k_norm = dkn.ptr, .eps = 1e-6f, .rope = drope.ptr,
-                  .rope_pairs = 64, .mask = flash::Mask::causal, .segments = dsegs.ptr, .segment_count = 4,
-                  .prefix = dprefix.ptr, .prefix_rows = 926, .out = dout.ptr};
-    const double flops = 4.0 * (4.0 * 1954.0 * 926.0 + 2.0 * 1954.0 * 1954.0) * 128.0 * 64.0;
-    bench("LM prefix 926 + 4x1954 (prep+attn)", a, c.qkv, flops);
-  }
-
-  // 3. Vision segments [3672, 960, 960, 960, 960] (16 x 72)
-  {
-    auto c = make_random_case(9003, 7512, 16, 16, 72, false, flash::Norm::none, 0.f, 36, flash::Mask::full,
-                              {0, 3672, 4632, 5592, 6552, 7512});
-    DevBuf<__nv_bfloat16> dqkv(c.qkv.size()), dout(std::size_t(c.rows) * 16 * 72);
-    DevBuf<float2> drope(c.rope.size());
-    DevBuf<std::int32_t> dsegs(c.segments.size());
-    drope.upload(c.rope.data(), c.rope.size());
-    dsegs.upload(c.segments.data(), c.segments.size());
-    flash::Args a{.q = dqkv.ptr, .k = dqkv.ptr + c.k_offset, .v = dqkv.ptr + c.v_offset, .row_stride = c.row_stride,
-                  .head_stride = c.head_stride, .rows = c.rows, .q_heads = 16, .kv_heads = 16, .head_dim = 72,
-                  .norm = flash::Norm::none, .rope = drope.ptr, .rope_pairs = 36, .mask = flash::Mask::full,
-                  .segments = dsegs.ptr, .segment_count = 5, .out = dout.ptr};
-    const double flops = (4.0 * 3672.0 * 3672.0 + 4.0 * 4.0 * 960.0 * 960.0) * 72.0 * 16.0;
-    bench("Vision [3672,960x4] d=72 (prep+a)", a, c.qkv, flops);
-    a.rope = nullptr;
-    a.rope_pairs = 0;
-    bench("Vision [3672,960x4] d=72 (attn)", a, c.qkv, flops);
-  }
-
-  // 4. VAE decoder 24 x 1797 (32 x 64, interleaved [q|k|v], Norm::rms eps 1e-5, 24 RoPE pairs)
-  {
-    const int tile = 1797, batch = 24, rows = tile * batch;
-    std::vector<std::int32_t> segs(batch + 1);
-    for (int i = 0; i <= batch; ++i) segs[i] = i * tile;
-    auto c = make_random_case(9004, rows, 32, 32, 64, true, flash::Norm::rms, 1e-5f, 24, flash::Mask::full, segs);
-    DevBuf<__nv_bfloat16> dqkv(c.qkv.size()), dout(std::size_t(rows) * 32 * 64);
-    DevBuf<float2> drope(c.rope.size());
-    DevBuf<std::int32_t> dsegs(segs.size());
-    drope.upload(c.rope.data(), c.rope.size());
-    dsegs.upload(segs.data(), segs.size());
-    flash::Args a{.q = dqkv.ptr, .k = dqkv.ptr + c.k_offset, .v = dqkv.ptr + c.v_offset, .row_stride = c.row_stride,
-                  .head_stride = c.head_stride, .rows = rows, .q_heads = 32, .kv_heads = 32, .head_dim = 64,
-                  .norm = flash::Norm::rms, .eps = 1e-5f, .rope = drope.ptr, .rope_pairs = 24, .mask = flash::Mask::full,
-                  .segments = dsegs.ptr, .segment_count = batch, .out = dout.ptr};
-    const double flops = double(batch) * 4.0 * double(tile) * double(tile) * 64.0 * 32.0;
-    bench("VAE 24x1797 d=64 (prep+attn)", a, c.qkv, flops);
-    a.norm = flash::Norm::none;
-    a.rope = nullptr;
-    a.rope_pairs = 0;
-    bench("VAE 24x1797 d=64 (attn only)", a, c.qkv, flops);
-  }
-}
-
 }  // namespace
 
 int main() {
-  const auto facts = gpu::read(0);
-  std::printf("GPU cc=%d sms=%d smem_per_sm=%zu KB\n", facts.cc, facts.sms, facts.smem_per_sm / 1024);
+  return check::run("kernels_flash", [] {
+    test_gpu::require_cuda();
+    const auto facts = gpu::read(0);
+    std::printf("GPU cc=%d sms=%d smem_per_sm=%zu KB\n", facts.cc, facts.sms, facts.smem_per_sm / 1024);
 
-  test_builtin_oracles();
-  test_isolation_and_batch_identity();
-  test_golden_files();
-  if (std::getenv("H3_BENCH") && std::string(std::getenv("H3_BENCH")) == "1") run_benchmarks();
-  std::printf("PASS: kernels_flash\n");
-  return 0;
+    test_builtin_oracles();
+    test_isolation_and_batch_identity();
+    test_golden_files();
+  });
 }

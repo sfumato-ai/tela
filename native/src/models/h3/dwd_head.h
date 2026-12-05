@@ -28,9 +28,6 @@ class SolH3DWDHead {
   SolH3DWDHead(const SolH3DWDHead&) = delete;
   SolH3DWDHead& operator=(const SolH3DWDHead&) = delete;
 
-  int num_layers() const;
-  bool is_int8() const;
-
   DwdOutput decode(const __nv_bfloat16* video_h, const float* t_emb, int video_t, int video_h_lat, int video_w_lat,
                    Arena& scratch, cudaStream_t stream) const;
 

@@ -619,7 +619,6 @@ void run_exact(const Dims& dims, const std::int32_t* query_permutation, const st
     run_exact_fp4_from_int8_120a(dims, query_permutation, order, b, out, k_default_fp4_pv_mode, stream, v_already_fp8);
     return;
   }
-  constexpr float k_pv_tau = -11.0f;
   const bool use_fp8 = (path == Path::mma_fp8) && ptx::device_has_fp8();
   const ExactParams pm{b.q, b.q_scale, b.k, b.k_scale, b.v_t, b.v_scale, b.keys, b.key_count,
                        b.summary_k, b.summary_scale, b.summary_v, b.unrouted, query_permutation, order,
@@ -630,12 +629,6 @@ void run_exact(const Dims& dims, const std::int32_t* query_permutation, const st
   } else {
     launch_exact<false>(dims, b, pm, false, stream);
   }
-}
-
-void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
-               __nv_bfloat16* out, cudaStream_t stream) {
-  const Path path = ptx::device_has_fp8() ? Path::mma_fp8 : Path::mma_int8;
-  run_exact(dims, query_permutation, order, b, out, path, stream, false);
 }
 
 }

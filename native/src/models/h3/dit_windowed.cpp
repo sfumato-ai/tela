@@ -2,7 +2,6 @@
 
 #include "core/check.h"
 #include "core/cuda_raii.h"
-#include "core/cuda_raii.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
