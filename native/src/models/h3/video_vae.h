@@ -73,12 +73,14 @@ class Decoder {
 
   static int output_frames(int latent_t);
   static std::size_t host_bytes(DecodePrecision precision = DecodePrecision::int8) noexcept;
-  static std::size_t scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget = 0);
+  static std::size_t scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget = 0,
+                                   bool tileshare = false);
   static std::unique_ptr<Decoder> load_host(const std::filesystem::path& checkpoint,
                                             DecodePrecision precision = DecodePrecision::int8, int threads = 4,
                                             const std::atomic<bool>* cancel = nullptr);
 
   void set_vram_budget(std::size_t bytes);
+  void set_tileshare(bool enabled) noexcept;
   void release_gpu() const noexcept;
   std::size_t scratch_bytes(int t, int h, int w) const;
 

@@ -122,8 +122,15 @@ int main() {
     expect_rejected("encode-cache=maybe", "encode-cache");
     require(base.is_vae_encode_int8 && loaded.is_vae_encode_int8 && engine::CodecPaths{}.is_vae_encode_int8,
             "vae-video-enc defaults to int8");
-    require(!base.is_vae_decode_int4 && !loaded.is_vae_decode_int4 && !engine::CodecPaths{}.is_vae_decode_int4,
-            "vae-video-dec defaults to int8");
+    require(!base.is_vae_decode_int4 && !loaded.is_vae_decode_int4 && !engine::CodecPaths{}.is_vae_decode_int4 &&
+                !base.is_vae_decode_tileshare && !engine::CodecPaths{}.is_vae_decode_tileshare,
+            "vae-video-dec defaults to seam-free int8");
+    require(!parse({"quant=vae-video-dec=int8:tile"}).is_vae_decode_int4 &&
+                parse({"quant=vae-video-dec=int8:tile"}).is_vae_decode_tileshare &&
+                parse({"quant=vae-video-dec=int4:tile"}).is_vae_decode_int4 &&
+                parse({"quant=vae-video-dec=int4:tile"}).is_vae_decode_tileshare &&
+                !parse({"quant=vae-video-dec=int8:tile", "quant=vae-video-dec=int8"}).is_vae_decode_tileshare,
+            "quant=vae-video-dec supports opt-in int8:tile and int4:tile");
 
     require(!parse({"quant=vae-video-enc=fp16"}).is_vae_encode_int8 &&
                 !parse({"quant=VAE-VIDEO-ENC=FP16"}).is_vae_encode_int8 &&

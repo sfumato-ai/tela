@@ -284,6 +284,7 @@ bool same_codecs(const Options& a, const Options& b) {
   return a.text_encoder == b.text_encoder && a.video_vae == b.video_vae && a.video_vae_decode == b.video_vae_decode &&
          a.image_vae == b.image_vae && a.audio_vae == b.audio_vae && a.tokenizer == b.tokenizer &&
          a.is_vae_encode_int8 == b.is_vae_encode_int8 && a.is_vae_decode_int4 == b.is_vae_decode_int4 &&
+         a.is_vae_decode_tileshare == b.is_vae_decode_tileshare &&
          a.is_text_int4 == b.is_text_int4 && a.vram_budget == b.vram_budget;
 }
 
@@ -315,6 +316,7 @@ std::string identity_of(const Options& o) {
                    o.audio_vae.string() + "|" + o.tokenizer.string();
   if (o.is_vae_encode_int8) id += "|vae_enc_int8=1";
   if (o.is_vae_decode_int4) id += "|vae_dec_int4=1";
+  if (o.is_vae_decode_tileshare) id += "|vae_dec_tile=1";
   if (o.is_text_int4) id += "|text_int4=1";
   if (o.window_frames != 0) id += "|wf=" + std::to_string(o.window_frames);
   if (o.window_overlap != 0) id += "|wo=" + std::to_string(o.window_overlap);
@@ -334,6 +336,7 @@ Codecs& ensure_codecs(h3_engine& e) {
         .video_vae_decode = e.options.video_vae_decode, .image_vae = e.options.image_vae,
         .audio_vae = e.options.audio_vae, .tokenizer = e.options.tokenizer, .models = e.options.models,
         .is_vae_encode_int8 = e.options.is_vae_encode_int8, .is_vae_decode_int4 = e.options.is_vae_decode_int4,
+        .is_vae_decode_tileshare = e.options.is_vae_decode_tileshare,
         .is_text_int4 = e.options.is_text_int4, .vram_budget = e.options.vram_budget,
         .is_preload_codecs = e.options.is_preload_codecs,
     });

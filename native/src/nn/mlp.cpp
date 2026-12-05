@@ -70,11 +70,11 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                             fc1.w.group_size == fc2.w.group_size && fc2.w.lora_down != nullptr &&
                             fc1.w.bias == nullptr;
   const bool sq_capable = sq_format_ok && ((sq_128 && !fc1.has_branch()) || (sq_256 && branch_fusable(fc1.branch)));
-  const bool can_fuse_any_sq = sq_capable && !c.tap.active() && (sq_256 || !fc2.has_branch());
+  const bool sq_fusable = sq_capable && !c.tap.active() && (sq_256 || !fc2.has_branch());
 
   const int base_chunk = (mlp.chunk_rows > 0 && mlp.chunk_rows < total_rows) ? mlp.chunk_rows : total_rows;
   const int fused_step =
-      (swiglu_shape_ok && (!fc1.has_branch() || can_fuse_any_sq) && mlp.fused_chunk_rows > 0)
+      (swiglu_shape_ok && (!fc1.has_branch() || sq_fusable) && mlp.fused_chunk_rows > 0)
           ? std::min(mlp.fused_chunk_rows, total_rows)
           : base_chunk;
   const bool fuse_qnorm = norm_mode == detail::NormMode::ada && ada->can_fuse_quant() &&

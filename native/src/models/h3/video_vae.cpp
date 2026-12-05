@@ -825,15 +825,15 @@ struct DecodeChoice {
 };
 
 DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t static_bytes, std::size_t slot_bytes,
-                                  bool is_int4, std::size_t limit_bytes, bool need_f32) {
-  const DecodePlan full = make_decode_plan(t, h_lat, w_lat, false, k_max_tile_batch, k_ff_tile_slice, false, 0);
+                                  bool is_int4, std::size_t limit_bytes, bool need_f32, bool tileshare) {
+  const DecodePlan full = make_decode_plan(t, h_lat, w_lat, false, k_max_tile_batch, k_ff_tile_slice, tileshare, 0);
   const std::size_t full_bytes = measure_decode(full, static_bytes, slot_bytes, true, is_int4, need_f32);
   if (limit_bytes == 0 || full_bytes <= limit_bytes) return {full, true, full_bytes};
 
   const std::size_t cap_bytes =
       (limit_bytes <= (std::size_t(1024) << 20)) ? std::min(limit_bytes, std::size_t(800) << 20) : limit_bytes;
   auto try_cfg = [&](bool resident, int b_lim, int ff_lim, DecodeChoice& out) -> bool {
-    const DecodePlan p = make_decode_plan(t, h_lat, w_lat, false, b_lim, ff_lim, false, 0);
+    const DecodePlan p = make_decode_plan(t, h_lat, w_lat, false, b_lim, ff_lim, tileshare, 0);
     const std::size_t bytes = measure_decode(p, static_bytes, slot_bytes, resident, is_int4, need_f32);
     if (bytes <= cap_bytes) { out = {p, resident, bytes}; return true; }
     return false;
@@ -966,6 +966,7 @@ void blend_tiles_2d(const Tiles& ty, const Tiles& tx, int th, int tw, int H, int
 
 struct Decoder::Impl {
   bool is_int4 = false;
+  bool tileshare = false;
   std::size_t vram_budget_bytes = 0;
   std::size_t static_bytes = static_weights_bytes(), slot_bytes = 0, layers_base_off_bytes = 0;
   std::array<float, k_latent_channels> latents_mean{}, latents_std{};
@@ -1218,6 +1219,7 @@ std::unique_ptr<Decoder> Decoder::load_host(const std::filesystem::path& checkpo
 Decoder::~Decoder() = default;
 
 void Decoder::set_vram_budget(std::size_t bytes) { impl_->vram_budget_bytes = bytes; }
+void Decoder::set_tileshare(bool enabled) noexcept { impl_->tileshare = enabled; }
 void Decoder::release_gpu() const noexcept {
   impl_->uploader.release_gpu();
   impl_->pinned_io.reset();
@@ -1242,15 +1244,17 @@ std::size_t Decoder::host_bytes(DecodePrecision precision) noexcept {
   return round_up(static_weights_bytes(), std::size_t(256)) + std::size_t(k_dec_layers) * layer_slot_bytes(is_int4);
 }
 
-std::size_t Decoder::scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget) {
+std::size_t Decoder::scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget,
+                                   bool tileshare) {
   const bool is_int4 = (precision == DecodePrecision::int4);
-  return select_decode_choice(t, h, w, static_weights_bytes(), layer_slot_bytes(is_int4), is_int4, vram_budget, false)
+  return select_decode_choice(t, h, w, static_weights_bytes(), layer_slot_bytes(is_int4), is_int4, vram_budget, false,
+                              tileshare)
       .bytes;
 }
 
 std::size_t Decoder::scratch_bytes(int t, int h, int w) const {
   return Decoder::scratch_bytes(t, h, w, impl_->is_int4 ? DecodePrecision::int4 : DecodePrecision::int8,
-                                impl_->vram_budget_bytes);
+                                impl_->vram_budget_bytes, impl_->tileshare);
 }
 
 DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, void* scratch, std::size_t scratch_bytes,
@@ -1298,7 +1302,7 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
   const std::size_t limit_bytes =
       impl_->vram_budget_bytes > 0 ? std::min(impl_->vram_budget_bytes, scratch_bytes) : scratch_bytes;
   DecodeChoice choice = select_decode_choice(t, h_lat, w_lat, impl_->static_bytes, impl_->slot_bytes, impl_->is_int4,
-                                             limit_bytes, need_f32);
+                                             limit_bytes, need_f32, impl_->tileshare);
   DecodePlan& p = choice.plan;
   const bool resident = choice.resident;
   impl_->ensure_gpu_ready(resident);
