@@ -1,5 +1,3 @@
-// CPU unit tests for S5-06 production features: --audio forced|generate|none, --lora none, pack() audio modes,
-// and h3 serve HTTP/JSON request parsing & validation.
 #include "check.h"
 #include "engine/options.h"
 #include "engine/stages.h"
@@ -29,7 +27,6 @@ void expect_err(const std::function<void()>& fn, std::string_view needle, const 
 
 int main() {
   return check::run("engine_serve", [] {
-    // 1. --audio forced|generate|none & --lora none & --preload-codecs
     const fs::path preset = fs::path(__FILE__).parent_path() / "../../presets/default.txt";
     const engine::Options def{};
     check::require(def.pack.audio_mode == engine::AudioMode::forced, "default audio_mode must be forced");
@@ -45,7 +42,6 @@ int main() {
     check::require(forced.pack.audio_mode == engine::AudioMode::forced, "audio=forced overrides none");
     expect_err([] { (void)parse_opts({"audio=invalid"}); }, "audio", "bad audio mode");
 
-    // --lora none clears preset LoRAs cleanly
     const engine::Options with_preset = parse_opts({"preset=" + preset.string()});
     check::require(with_preset.loras.size() == 1, "preset has 1 lora");
     const engine::Options cleared = parse_opts({"preset=" + preset.string(), "lora=none"});
@@ -55,15 +51,17 @@ int main() {
                        cleared_then_added.loras[0].strength == 0.8f,
                    "--lora none followed by --lora keeps only new lora");
 
-    // reset=on reverts sticky per-request options cleanly (used by h3 serve)
     const engine::Options dirty = parse_opts({"audio=none", "megapixels=0.5"}, with_preset);
     const engine::Options reset_back = parse_opts({"reset=on", "preset=" + preset.string()}, dirty);
     check::require(reset_back.pack.audio_mode == engine::AudioMode::forced && reset_back.pack.megapixels == with_preset.pack.megapixels,
                    "reset=on must clear sticky per-request options");
     expect_err([] { (void)cli::parse_http_request("POST /render HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"); },
                "Transfer-Encoding", "reject chunked transfer encoding");
+    check::require(cli::serves_preloaded_codecs({"device=0"}), "codecs preload without a preload-codecs option");
+    check::require(!cli::serves_preloaded_codecs({"device=0", "preload-codecs=off"}), "preload-codecs=off reaches /health");
+    check::require(cli::serves_preloaded_codecs({"preload-codecs=off", "preload_codecs=0", "preload-codecs=on"}),
+                   "the last preload-codecs option reaches /health");
 
-    // 2. pack() under AudioMode::generate (with & without ref audio) and AudioMode::none
     {
       std::vector<std::uint8_t> guide_rgb(std::size_t(5) * 64 * 64 * 3, 128);
       std::vector<std::uint8_t> sheet_rgb(std::size_t(64) * 64 * 3, 64);
@@ -77,7 +75,6 @@ int main() {
       ps.knots = {1.f, 0.5f, 0.f};
       ps.audio_mode = engine::AudioMode::generate;
 
-      // Without input audio: ref_audio omitted, mask_audio empty (generate)
       const engine::Geometry g_noaud = engine::geometry(in, ps);
       check::require(g_noaud.reference_t == 0 && g_noaud.audio_t > 0, "geometry without audio still sets audio_t");
       engine::Encoded enc{};
@@ -91,17 +88,14 @@ int main() {
       check::require(r_gen_silent.cond_audio.empty(), "silent generate mode must have empty cond_audio");
       check::require(r_gen_silent.audio.size() == std::size_t(32) * 2 * g_noaud.audio_t, "target audio latent sized to audio_t");
 
-      // None mode with audio pointer still omits ref_audio and leaves mask_audio empty
       ps.audio_mode = engine::AudioMode::none;
       const model::Request r_none = engine::pack(enc, in, ps);
       check::require(r_none.mask_audio.empty() && r_none.cond_audio.empty(), "none mode omits ref_audio & mask_audio");
 
-      // Forced mode without audio must still reject
       ps.audio_mode = engine::AudioMode::forced;
       expect_err([&] { (void)engine::pack(enc, in, ps); }, "forced audio", "forced mode without audio rejects");
     }
 
-    // 3. h3 serve: parse_listen_addr, parse_http_request, parse_render_json
     {
       const auto [h1, p1] = cli::parse_listen_addr("127.0.0.1:8765");
       check::require(h1 == "127.0.0.1" && p1 == 8765, "host:port parse");
@@ -131,7 +125,6 @@ int main() {
 
       expect_err([] { (void)cli::parse_http_request("BADLINE\r\n\r\n"); }, "malformed", "bad HTTP request line");
       expect_err([] { (void)cli::parse_render_json("{bad json"); }, "invalid JSON", "bad JSON");
-      // Round 10: 0-ref T2I/T2V allowed (empty or omitted refs), plus cfg, prompt_neg, sampler, dwd_adapter, /free
       {
         const cli::RenderJob t2i = cli::parse_render_json(
             R"({"refs":[],"prompt":"a portrait","prompt_neg":"blurry","cfg":3.5,"sampler":"euler","frames":1,"out":"/o.png"})");
@@ -167,7 +160,6 @@ int main() {
       expect_err([] { (void)cli::parse_render_json(R"({"refs":["/a.png"],"prompt":"x","out":"/o.mp4","audio":"bogus"})"); }, "audio", "bad audio in JSON");
       expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","sampler":"bogus"})"); }, "sampler", "unknown sampler in JSON");
 
-      // Round 11 HTTP hardening: duplicate Content-Length, seed=-1, steps, rejected reset/device, int range, @file safety
       expect_err([] { (void)cli::parse_http_request("POST /render HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"); },
                  "duplicate Content-Length", "reject duplicate Content-Length");
       {
