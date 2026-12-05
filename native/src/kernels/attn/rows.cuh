@@ -45,20 +45,19 @@ __device__ __forceinline__ void unpack_s8x4(uint32_t w, float sc, float (&x)[4])
   x[3] = float(static_cast<std::int8_t>(w >> 24)) * sc;
 }
 
+__device__ __forceinline__ void store_reuse_kv_part(std::int8_t* base, std::size_t rh, std::size_t row_idx, int part,
+                                                    int lane, const float (&x)[4]) {
+  const std::size_t slot = std::size_t(part) * rh + row_idx;
+  const float a = warp_absmax4(x), inv = a > 0.f ? 127.f / a : 0.f;
+  *reinterpret_cast<uint32_t*>(base + slot * head_dim + 4 * lane) =
+      pack_s8x4(x[0] * inv, x[1] * inv, x[2] * inv, x[3] * inv);
+  if (lane == 0) reinterpret_cast<float*>(base + 2 * rh * head_dim)[slot] = a / 127.f;
+}
+
 __device__ __forceinline__ void store_reuse_kv_row(std::int8_t* base, std::size_t rh, std::size_t row_idx, int lane,
                                                    const float (&kx)[4], const float (&vx)[4]) {
-  std::int8_t* k_q = base;
-  std::int8_t* v_q = base + rh * head_dim;
-  float* k_s = reinterpret_cast<float*>(base + 2 * rh * head_dim);
-  float* v_s = k_s + rh;
-  const float ka = warp_absmax4(kx), kinv = ka > 0.f ? 127.f / ka : 0.f;
-  *reinterpret_cast<uint32_t*>(k_q + row_idx * head_dim + 4 * lane) =
-      pack_s8x4(kx[0] * kinv, kx[1] * kinv, kx[2] * kinv, kx[3] * kinv);
-  if (lane == 0) k_s[row_idx] = ka / 127.f;
-  const float va = warp_absmax4(vx), vinv = va > 0.f ? 127.f / va : 0.f;
-  *reinterpret_cast<uint32_t*>(v_q + row_idx * head_dim + 4 * lane) =
-      pack_s8x4(vx[0] * vinv, vx[1] * vinv, vx[2] * vinv, vx[3] * vinv);
-  if (lane == 0) v_s[row_idx] = va / 127.f;
+  store_reuse_kv_part(base, rh, row_idx, 0, lane, kx);
+  store_reuse_kv_part(base, rh, row_idx, 1, lane, vx);
 }
 
 __device__ __forceinline__ void load_reuse_kv_part(const std::int8_t* base, std::size_t rh, std::size_t row_idx,

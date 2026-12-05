@@ -133,7 +133,6 @@ void check_reuse_rows(const layout::Layout& layout, int expected_rows, int expec
   check::require(plan::decide_rows(anchor1, {1, 6, 0, &layout}).reuse == attn::Reuse::store, "anchor step 1 stores");
   check::require(plan::decide_rows(anchor1, {2, 6, 0, &layout}).reuse == attn::Reuse::load, "step after anchor loads");
 
-  // state_bytes grows by the 2-slot device ring when reuse is on.
   const std::size_t base_state = plan::state_bytes(off, layout, heads);
   const std::size_t reuse_state = plan::state_bytes(on, layout, heads);
   const std::size_t slot = ((std::size_t(expected_reusable) * heads * (2 * 128 + 8) + 255) / 256) * 256;

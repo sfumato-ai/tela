@@ -184,12 +184,7 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, void* ring_de
 __nv_bfloat16* ReuseCache::acquire_store(int block, cudaStream_t compute) {
   if (block < 0 || block >= blocks_)
     throw std::out_of_range("reuse cache: store block " + std::to_string(block) + " out of range");
-  if (block == 0) {
-    CUDA_CHECK(cudaEventRecord(step_sync_, compute));
-    CUDA_CHECK(cudaStreamWaitEvent(copy_, step_sync_));
-  } else {
-    CUDA_CHECK(cudaStreamWaitEvent(compute, done_));
-  }
+  CUDA_CHECK(cudaStreamWaitEvent(compute, done_));
   return reinterpret_cast<__nv_bfloat16*>(slot_);
 }
 

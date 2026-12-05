@@ -117,6 +117,26 @@ void parse_ref_cache(Settings& settings, std::string_view key, std::string_view 
   settings.ref_cache_mask = mask;
 }
 
+bool ref_cache_is_full_step(const Settings& settings, int step, int steps) {
+  if (settings.ref_cache == RefCache::off) return false;
+  if (step == 0) return true;
+  if (settings.ref_cache == RefCache::steps)
+    return step > 0 && step < 64 && ((settings.ref_cache_mask >> step) & 1ULL) != 0;
+  return steps > 8 && step == steps / 2;
+}
+
+std::string format_step_mask(std::uint64_t mask, int limit) {
+  std::string out = "0";
+  for (int s = 1; s < limit; ++s)
+    if ((mask >> s) & 1ULL) out += "," + std::to_string(s);
+  return out;
+}
+
+int step_reuse_max_blocks(const Settings& settings) {
+  if (settings.reuse_blocks <= 0) return 0;
+  return settings.reuse_adaptive ? std::min(adaptive_max_blocks, model::block_count) : settings.reuse_blocks;
+}
+
 }
 
 Resources::Resources() = default;
@@ -164,33 +184,18 @@ bool ref_cache_active(const Settings& settings, const layout::Layout& layout) {
   return true;
 }
 
-bool ref_cache_is_full_step(const Settings& settings, int step, int steps) {
-  if (settings.ref_cache == RefCache::off) return false;
-  if (step == 0) return true;
-  if (settings.ref_cache == RefCache::steps)
-    return step > 0 && step < 64 && ((settings.ref_cache_mask >> step) & 1ULL) != 0;
-  return steps > 8 && step == steps / 2;
-}
-
 std::string ref_cache_steps_label(const Settings& settings, int steps) {
   if (settings.ref_cache == RefCache::off) return {};
   if (settings.ref_cache != RefCache::steps)
     return steps > 8 ? ("0," + std::to_string(steps / 2)) : std::string("0");
-  const int limit = std::min(64, std::max(1, steps));
-  std::string out = "0";
-  for (int s = 1; s < limit; ++s)
-    if ((settings.ref_cache_mask >> s) & 1ULL) out += "," + std::to_string(s);
-  return out;
+  return format_step_mask(settings.ref_cache_mask, std::min(64, std::max(1, steps)));
 }
 
 std::string ref_cache_mode_label(const Settings& settings) {
   if (settings.ref_cache == RefCache::off) return "off";
   if (settings.ref_cache == RefCache::on) return "dna";
   if (settings.ref_cache == RefCache::auto_) return "auto";
-  std::string out = "dna:0";
-  for (int s = 1; s < 64; ++s)
-    if ((settings.ref_cache_mask >> s) & 1ULL) out += "," + std::to_string(s);
-  return out;
+  return "dna:" + format_step_mask(settings.ref_cache_mask, 64);
 }
 
 void record_ref_cache_perf(const Settings& settings, const layout::Layout& layout, int steps,
@@ -203,14 +208,12 @@ void record_ref_cache_perf(const Settings& settings, const layout::Layout& layou
 
 int reuse_max_blocks(const Settings& settings) {
   if (settings.ref_cache == RefCache::on || settings.ref_cache == RefCache::steps) return model::block_count;
-  if (settings.reuse_blocks <= 0) return 0;
-  return settings.reuse_adaptive ? std::min(adaptive_max_blocks, model::block_count) : settings.reuse_blocks;
+  return step_reuse_max_blocks(settings);
 }
 
 int reuse_max_blocks(const Settings& settings, const layout::Layout& layout) {
   if (ref_cache_active(settings, layout)) return model::block_count;
-  if (settings.reuse_blocks <= 0) return 0;
-  return settings.reuse_adaptive ? std::min(adaptive_max_blocks, model::block_count) : settings.reuse_blocks;
+  return step_reuse_max_blocks(settings);
 }
 
 int reuse_blocks_for_step(const Settings& settings, int step, int) {
