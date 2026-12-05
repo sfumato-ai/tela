@@ -56,6 +56,26 @@ Facts read(int device) {
   facts.vram = props.totalGlobalMem;
   facts.has_fp8 = facts.cc >= 89;
   facts.has_fp4 = facts.cc == 120 || facts.cc == 121;
+  int sm_clock_khz = 0;
+  if (cudaDeviceGetAttribute(&sm_clock_khz, cudaDevAttrClockRate, device) == cudaSuccess)
+    facts.sm_clock_khz = sm_clock_khz;
+  int mem_clock_khz = 0;
+  int bus_bits = 0;
+  int integrated = 0;
+  (void)cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device);
+  if (cudaDeviceGetAttribute(&mem_clock_khz, cudaDevAttrMemoryClockRate, device) == cudaSuccess &&
+      cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, device) == cudaSuccess &&
+      mem_clock_khz > 0 && bus_bits > 0) {
+    facts.mem_bw_gbps = dram_peak_gbps(mem_clock_khz, bus_bits, integrated != 0);
+  }
+  facts.has_pdl = facts.cc >= 90;
+#if CUDART_VERSION >= 13040
+  int runtime_ver = 0;
+  int driver_ver = 0;
+  if (cudaRuntimeGetVersion(&runtime_ver) == cudaSuccess && cudaDriverGetVersion(&driver_ver) == cudaSuccess) {
+    facts.has_l2_evict_first = (facts.cc >= 80 && runtime_ver >= 13040 && driver_ver >= 12040);
+  }
+#endif
   return facts;
 }
 

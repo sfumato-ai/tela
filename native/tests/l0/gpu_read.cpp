@@ -37,12 +37,15 @@ int main() {
 
     const gpu::Profile profile = gpu::pick(facts, {});
     std::cerr << "read cc=" << facts.cc << " sms=" << facts.sms << " l2=" << facts.l2 << " smem_per_sm=" << facts.smem_per_sm
-              << " smem=" << facts.smem << " vram=" << facts.vram << " has_fp8=" << facts.has_fp8
-              << " precision=" << gpu::name(profile.precision) << "  nvidia-smi: " << line << "\n";
+              << " smem=" << facts.smem << " vram=" << facts.vram << " mem_bw_gbps=" << facts.mem_bw_gbps
+              << " sm_clock_khz=" << facts.sm_clock_khz << " has_fp8=" << facts.has_fp8 << " has_pdl=" << facts.has_pdl
+              << " has_l2_evict_first=" << facts.has_l2_evict_first << " precision=" << gpu::name(profile.precision)
+              << "  nvidia-smi: " << line << "\n";
 
     check::require(facts.cc == major * 10 + minor, "cc matches compute_cap");
     check::require(facts.has_fp8 == (facts.cc >= 89), "has_fp8 is cc >= 8.9");
-    // The driver reserves a slice of the card, so CUDA sees a little less than nvidia-smi's total.
+    check::require(facts.has_pdl == (facts.cc >= 90), "has_pdl is cc >= 9.0");
+    check::require(facts.sm_clock_khz > 0 && facts.mem_bw_gbps > 0.0, "clock and DRAM bandwidth are populated");
     check::require(facts.vram <= total && facts.vram > total / 100 * 95, "vram matches memory.total within the driver reserve");
     check::require(facts.sms > 0 && facts.l2 > 0 && facts.smem_per_sm > 0 && facts.smem > 0, "every size is filled");
   });

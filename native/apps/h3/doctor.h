@@ -3,6 +3,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "engine/banner.h"
+#include "engine/codecopsd.h"
 #include "engine/options.h"
 #include "gpu/profile.h"
 #include "h3/engine.h"

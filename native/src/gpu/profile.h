@@ -21,6 +21,10 @@ struct Facts {
   std::size_t vram = 0;
   bool has_fp8 = false;
   bool has_fp4 = false;
+  double mem_bw_gbps = 0.0;
+  int sm_clock_khz = 0;
+  bool has_pdl = false;
+  bool has_l2_evict_first = false;
 };
 
 enum class Support : std::uint8_t {

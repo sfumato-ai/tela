@@ -4,6 +4,7 @@
 
 #include <cuda_runtime.h>
 
+#include <stdexcept>
 #include <utility>
 
 namespace h3::gpu {
@@ -11,11 +12,19 @@ namespace h3::gpu {
 class Stream {
  public:
   Stream() = default;
-  explicit Stream(bool non_blocking, bool drain_on_destroy = false) : drain_(drain_on_destroy) {
-    if (non_blocking)
+  explicit Stream(bool non_blocking, bool drain_on_destroy = false, bool high_priority = false)
+      : drain_(drain_on_destroy) {
+    if (high_priority) {
+      int least = 0;
+      int greatest = 0;
+      CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+      const unsigned flags = non_blocking ? cudaStreamNonBlocking : cudaStreamDefault;
+      CUDA_CHECK(cudaStreamCreateWithPriority(&stream_, flags, greatest));
+    } else if (non_blocking) {
       CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
-    else
+    } else {
       CUDA_CHECK(cudaStreamCreate(&stream_));
+    }
   }
   ~Stream() noexcept { reset(); }
   Stream(const Stream&) = delete;
@@ -30,8 +39,8 @@ class Stream {
     return *this;
   }
 
-  static Stream create(bool non_blocking = true, bool drain_on_destroy = false) {
-    return Stream(non_blocking, drain_on_destroy);
+  static Stream create(bool non_blocking = true, bool drain_on_destroy = false, bool high_priority = false) {
+    return Stream(non_blocking, drain_on_destroy, high_priority);
   }
 
   void reset() noexcept {
@@ -82,6 +91,14 @@ class Event {
   void sync() const { CUDA_CHECK(cudaEventSynchronize(event_)); }
   void sync_nothrow() const noexcept {
     if (event_) cudaEventSynchronize(event_);
+  }
+  bool query() const {
+    if (!event_) throw std::logic_error("gpu::Event::query: empty event");
+    const cudaError_t status = cudaEventQuery(event_);
+    if (status == cudaSuccess) return true;
+    if (status == cudaErrorNotReady) return false;
+    CUDA_CHECK(status);
+    return false;
   }
 
   cudaEvent_t get() const noexcept { return event_; }

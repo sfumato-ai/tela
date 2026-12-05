@@ -37,6 +37,7 @@ if(MSVC)
 else()
   add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wno-missing-field-initializers;-Wno-dangling-reference>")
 endif()
+add_compile_options("$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:--ptxas-options=--warn-on-local-memory-usage>")
 
 find_package(CUDAToolkit REQUIRED)
 
@@ -56,7 +57,7 @@ foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
     continue()
   endif()
   foreach(_cc 120 121)
-    try_compile(_compiled SOURCE_FROM_CONTENT sm_${_cc}.cu
+    try_compile(_compiled NO_CACHE SOURCE_FROM_CONTENT sm_${_cc}.cu
                 "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == ${_cc}0\n#error h3: sm_${_cc} is built\n#endif\nint main() { return 0; }\n"
                 LOG_DESCRIPTION "Does ${_arch} build sm_${_cc}?"
                 CMAKE_FLAGS -DCMAKE_CUDA_ARCHITECTURES=${_arch} OUTPUT_VARIABLE _diagnostic)
@@ -71,6 +72,9 @@ foreach(_arch IN LISTS h3_archs)
     list(APPEND h3_120a_archs ${CMAKE_MATCH_1}a)
   endif()
 endforeach()
+if(h3_120a_archs)
+  list(REMOVE_DUPLICATES h3_120a_archs)
+endif()
 # An sm_120a cubin does not load on sm_121 (GB10): without the 120f family target, build each listed arch's own.
 if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.31)
   set(h3_120_arch 120f)
@@ -270,6 +274,10 @@ foreach(app h3-cli h3-validate h3-bench)
     set_target_properties(${app} PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN/../lib;$ORIGIN")
   endif()
 endforeach()
+if(NOT WIN32 AND EXISTS "${PROJECT_SOURCE_DIR}/../tools/vram_balloon.cu")
+  add_executable(vram_balloon "${PROJECT_SOURCE_DIR}/../tools/vram_balloon.cu")
+  target_link_libraries(vram_balloon PRIVATE CUDA::cudart)
+endif()
 
 # h3-bench --coverage prints the vendored kernel sources: every source file under third_party/ except the libraries that
 # hold no kernels. The list is written at configure time (CONFIGURE_DEPENDS re-runs it when the tree changes).
@@ -336,8 +344,14 @@ if(H3_TESTS)
     endif()
     target_include_directories(test_${name} PRIVATE tests apps/h3 apps/bench)
     target_include_directories(test_${name} SYSTEM PRIVATE third_party)
+    if(label STREQUAL "l0" AND NOT MSVC)
+      target_compile_options(test_${name} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-fno-fast-math;-ffp-contract=off>")
+    endif()
     add_test(NAME ${name} COMMAND test_${name})
     set_tests_properties(${name} PROPERTIES LABELS ${label} SKIP_RETURN_CODE 77)
+    if(label STREQUAL "l0" OR label STREQUAL "l1")
+      set_tests_properties(${name} PROPERTIES RESOURCE_LOCK gpu)
+    endif()
   endforeach()
 
   foreach(t

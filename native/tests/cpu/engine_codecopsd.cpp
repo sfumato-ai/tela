@@ -292,7 +292,8 @@ int main() {
   } catch (const std::exception& e) {
     const std::string msg = e.what();
     const bool no_gazer = msg.find("codec_gazer") != std::string::npos || msg.find("ffmpeg") != std::string::npos;
-    if (no_gazer && h3::os::env_var("H3_REQUIRE_CODEC_GAZER").empty()) {
+    const std::string req_gazer = h3::os::env_var("H3_REQUIRE_CODEC_GAZER");
+    if (no_gazer && (req_gazer.empty() || req_gazer == "0")) {
       std::printf("codecopsd: skipping ffmpeg/codec_gazer test (%s)\n", e.what());
       return 77;
     }

@@ -39,7 +39,6 @@ void nvml_check(nvmlReturn_t result, const char* expr) {
 }
 #define NVML_CHECK(expr) nvml_check((expr), #expr)
 
-// NVML_ERROR_NOT_SUPPORTED is a counter this device lacks, reported as absent: every other failure still throws.
 bool nvml_supported(const char* expr, nvmlReturn_t result) {
   if (result == NVML_ERROR_NOT_SUPPORTED) return false;
   nvml_check(result, expr);

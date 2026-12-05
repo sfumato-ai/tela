@@ -1,6 +1,3 @@
-// Leak-proof sibling VRAM balloon for testing low-VRAM GPUs (8 GB / 12 GB / 16 GB) on a 24 GB card.
-// Build: nvcc -O2 tools/vram_balloon.cu -o vram_balloon
-// Usage: ./vram_balloon --leave-mib 7230 [--device 0]
 #include <cuda_runtime.h>
 
 #include <csignal>
@@ -16,12 +13,12 @@ volatile std::sig_atomic_t g_stop = 0;
 
 void on_signal(int) { g_stop = 1; }
 
-void usage(const char* argv0) {
+[[noreturn]] void usage(const char* argv0) {
   std::fprintf(stderr, "usage: %s --leave-mib <MiB> [--device <id>]\n", argv0);
   std::exit(2);
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
   long long leave_mib = -1;
@@ -43,6 +40,7 @@ int main(int argc, char** argv) {
   sa.sa_flags = 0;
   sigaction(SIGINT, &sa, nullptr);
   sigaction(SIGTERM, &sa, nullptr);
+  sigaction(SIGHUP, &sa, nullptr);
 
   cudaError_t err = cudaSetDevice(device);
   if (err != cudaSuccess) {
@@ -50,24 +48,25 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  std::size_t free_b = 0, total_b = 0;
+  std::size_t free_b = 0;
+  std::size_t total_b = 0;
   err = cudaMemGetInfo(&free_b, &total_b);
   if (err != cudaSuccess) {
     std::fprintf(stderr, "vram_balloon: cudaMemGetInfo: %s\n", cudaGetErrorString(err));
     return 1;
   }
 
-  constexpr std::size_t MiB = std::size_t(1) << 20;
-  const std::size_t leave_b = std::size_t(leave_mib) * MiB;
+  constexpr std::size_t k_mib = std::size_t{1} << 20;
+  const std::size_t leave_b = static_cast<std::size_t>(leave_mib) * k_mib;
   void* ptr = nullptr;
   std::size_t alloc_b = 0;
   if (free_b > leave_b) {
-    alloc_b = ((free_b - leave_b) / MiB) * MiB;
+    alloc_b = ((free_b - leave_b) / k_mib) * k_mib;
     for (int tries = 0; tries < 8 && alloc_b > 0; ++tries) {
       err = cudaMalloc(&ptr, alloc_b);
       if (err == cudaSuccess) break;
       ptr = nullptr;
-      alloc_b = alloc_b > 16 * MiB ? alloc_b - 16 * MiB : 0;
+      alloc_b = alloc_b > 16 * k_mib ? alloc_b - 16 * k_mib : 0;
     }
     if (alloc_b > 0 && ptr == nullptr) {
       std::fprintf(stderr, "vram_balloon: cudaMalloc failed: %s\n", cudaGetErrorString(err));
@@ -75,16 +74,17 @@ int main(int argc, char** argv) {
     }
   }
 
-  std::size_t after_free = 0, after_total = 0;
-  cudaMemGetInfo(&after_free, &after_total);
-  std::printf("READY free=%zu MiB allocated=%zu MiB total=%zu MiB\n",
-              after_free / MiB, alloc_b / MiB, after_total / MiB);
+  std::size_t after_free = 0;
+  std::size_t after_total = 0;
+  (void)cudaMemGetInfo(&after_free, &after_total);
+  std::printf("READY free=%zu MiB allocated=%zu MiB total=%zu MiB\n", after_free / k_mib, alloc_b / k_mib,
+              after_total / k_mib);
   std::fflush(stdout);
 
-  struct timespec ts{.tv_sec = 0, .tv_nsec = 100 * 1000 * 1000};
-  while (!g_stop) nanosleep(&ts, nullptr);
+  const struct timespec tick{0, 100L * 1000L * 1000L};
+  while (!g_stop) nanosleep(&tick, nullptr);
 
-  if (ptr != nullptr) cudaFree(ptr);
-  cudaDeviceReset();
+  if (ptr != nullptr) (void)cudaFree(ptr);
+  (void)cudaDeviceReset();
   return 0;
 }

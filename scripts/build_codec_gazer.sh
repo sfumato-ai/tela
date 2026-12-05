@@ -16,7 +16,7 @@ readonly PREFIX="$(mkdir -p "$1" && cd "$1" && pwd)"
 readonly BUILD="$(mktemp -d)"
 trap 'rm -rf "$BUILD"' EXIT
 
-curl -fsSL -o "$BUILD/ffmpeg.tar.bz2" "$URL"
+curl -fsSL --retry 5 --retry-delay 2 -o "$BUILD/ffmpeg.tar.bz2" "$URL"
 echo "$SHA256  $BUILD/ffmpeg.tar.bz2" | sha256sum -c - > /dev/null
 tar -xjf "$BUILD/ffmpeg.tar.bz2" -C "$BUILD"
 cd "$BUILD/ffmpeg-5.1"

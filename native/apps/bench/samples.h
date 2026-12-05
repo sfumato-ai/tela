@@ -1,4 +1,3 @@
-// A counter the sampled device does not have is absent, and prints as a JSON null.
 #pragma once
 
 #include <algorithm>
