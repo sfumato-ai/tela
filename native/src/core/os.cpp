@@ -442,7 +442,7 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
   auto direct = std::make_unique<DirectState>();
 #ifdef _WIN32
   HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                            FILE_ATTRIBUTE_NORMAL, nullptr);
+                            FILE_FLAG_OVERLAPPED, nullptr);
   if (file == INVALID_HANDLE_VALUE)
     throw std::runtime_error(path.string() + ": cannot open (win32 error " + std::to_string(GetLastError()) + ")");
   BY_HANDLE_FILE_INFORMATION info{};
@@ -744,6 +744,14 @@ void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst
 #endif
 }
 
+bool MappedFile::prefers_file_backed_tail() noexcept {
+#ifdef _WIN32
+  return true;
+#else
+  return false;
+#endif
+}
+
 bool MappedFile::prefers_cached_read() const noexcept {
 #if defined(_WIN32) || defined(__linux__)
   return direct_ && size_ > 0 && !path_.empty();
@@ -758,19 +766,15 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
   if (!data_ || size_ == 0 || offset_bytes > size_ || bytes > size_ - offset_bytes)
     throw std::out_of_range("MappedFile::read_cached: range past end");
 #ifdef _WIN32
-  if (direct_ && !path_.empty()) {
-    std::call_once(direct_->cached_open_once, [&] {
-      HANDLE h = CreateFileW(path_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                             FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-      if (h != INVALID_HANDLE_VALUE) direct_->cached_handle = h;
-    });
-    HANDLE h = static_cast<HANDLE>(direct_->cached_handle);
-    if (h && h != INVALID_HANDLE_VALUE) {
-      (void)read_overlapped(h, path_, "SEQUENTIAL_SCAN", offset_bytes, dst, bytes, bytes, 0, nullptr);
-      return;
-    }
-  }
-#elif defined(__linux__)
+  std::call_once(direct_->cached_open_once, [&] {
+    HANDLE h = ReOpenFile(file_handle_, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                          FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN);
+    if (h != INVALID_HANDLE_VALUE) direct_->cached_handle = h;
+  });
+  HANDLE h = direct_->cached_handle ? direct_->cached_handle : file_handle_;
+  (void)read_overlapped(h, path_, "cached", offset_bytes, dst, bytes, bytes, 0, nullptr);
+#else
+#ifdef __linux__
   if (direct_ && !path_.empty()) {
     std::call_once(direct_->cached_open_once, [&] {
       const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
@@ -801,6 +805,7 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
   }
 #endif
   copy_stream(dst, data_ + offset_bytes, bytes);
+#endif
 }
 
 Process::Process(const std::vector<std::string>& args, bool pipe_stdin, bool pipe_stdout, bool merge_stderr) {

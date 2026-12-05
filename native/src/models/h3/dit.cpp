@@ -377,7 +377,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, int step, const 
     if (b.stream_ring == nullptr ||
         model.stream_pieces.copies.size() != std::size_t(block_count - model.resident_blocks))
       throw std::logic_error("evaluate: stream_ring or stream_pieces not prepared for streamed blocks");
-    ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream);
+    ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, model.heap.stream_uploader());
     ring->prefetch();
   }
   for (int block = 0; block < block_count; ++block) {

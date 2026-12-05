@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/ring.h"
+#include "core/pinned_uploader.h"
 
 #include <cuda_runtime.h>
 
@@ -24,7 +24,11 @@ class Heap {
   Heap& operator=(const Heap&) = delete;
 
   void* alloc(std::size_t bytes, std::size_t align = 256);
-  void* alloc_unmapped(std::size_t bytes, std::size_t align = 256);
+  void* alloc_unmapped(std::size_t bytes, std::size_t align = 256, std::shared_ptr<const os::MappedFile> file = {},
+                       std::size_t file_offset = 0);
+  std::vector<Copy> host_copies(std::size_t offset, std::size_t bytes) const;
+  std::size_t borrowed_bytes() const noexcept;
+  PinnedUploader* stream_uploader() const noexcept { return uploader_.get(); }
   void reserve_host(std::size_t bytes, std::size_t pin_from_bytes = k_no_tail);
   void pin_host_tail(std::size_t from_bytes);
   void unpin_host() noexcept;
@@ -46,8 +50,18 @@ class Heap {
   std::size_t host_pinned_offset() const noexcept { return host_ ? host_->pinned_offset() : 0; }
 
  private:
+  struct Borrowed {
+    std::size_t offset, bytes;
+    std::shared_ptr<const os::MappedFile> file;
+    std::size_t file_offset;
+  };
+  std::vector<Borrowed> borrowed_;
+  std::unique_ptr<PinnedUploader> uploader_;
+  std::vector<Copy> sources(std::size_t offset, std::size_t bytes) const;
   void ensure_reserved();
-  void ensure_host(std::size_t bytes, std::size_t pin_from_bytes = k_no_tail);
+  void ensure_host(std::size_t bytes, std::size_t pin_from_bytes = k_no_tail,
+                   std::size_t commit_from = 0, std::size_t commit_bytes = 0);
+  void unpin_shadow() noexcept;
   void apply_pin_tail(std::size_t from_bytes, std::size_t end);
 
   std::uintptr_t base_ = 0;

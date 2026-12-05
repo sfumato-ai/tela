@@ -2,11 +2,13 @@
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "core/heap.h"
 #include "core/os.h"
 #include "core/pinned_uploader.h"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -15,7 +17,9 @@
 #include <string>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#  include <windows.h>
+#else
 #  include <fcntl.h>
 #  include <unistd.h>
 #endif
@@ -143,6 +147,12 @@ void run_parity_case(const fs::path& path, const std::vector<std::uint8_t>& ref,
     dev_batch.push_back({dev_buf.at(dst_off), {mf.data() + s.off, s.len, &mf, s.off}});
     dst_off += s.len;
   }
+  const auto span = specs[2];
+  dev_loader.upload_streamed(dev_buf.at(0), {mf.data() + span.off, 0, span.len, &mf}, stream.get());
+  std::vector<std::byte> streamed(span.len);
+  CUDA_CHECK(cudaMemcpyAsync(streamed.data(), dev_buf.at(0), span.len, cudaMemcpyDeviceToHost, stream.get()));
+  CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+  require(std::memcmp(streamed.data(), ref.data() + span.off, span.len) == 0, "streamed file upload mismatch");
   dev_loader.upload_batch(dev_batch, stream.get());
   dev_loader.drain();
 
@@ -189,7 +199,134 @@ void run_edge_cases(const fs::path& path, const std::vector<std::uint8_t>& ref) 
   CUDA_CHECK(cudaMemcpyAsync(back.data(), dev_buf.at(0), back.size(), cudaMemcpyDeviceToHost, stream.get()));
   CUDA_CHECK(cudaStreamSynchronize(stream.get()));
   require(std::memcmp(back.data(), ref.data() + 123, back.size()) == 0, "ready() == false fallback bit-exact");
+  low_ram_loader.upload_streamed(dev_buf.at(0), {mf.data() + 157, 0, copy.src.bytes, &mf}, stream.get());
+  CUDA_CHECK(cudaMemcpyAsync(back.data(), dev_buf.at(0), back.size(), cudaMemcpyDeviceToHost, stream.get()));
+  CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+  require(std::memcmp(back.data(), ref.data() + 157, back.size()) == 0, "pageable streamed fallback mismatch");
 }
+
+#ifdef _WIN32
+void run_partial_upload_retry(const fs::path& path, const std::vector<std::uint8_t>& ref) {
+  constexpr std::size_t off = 137, chunk = h3::PinnedUploader::k_default_slot_bytes;
+  const std::size_t len = ref.size() - off;
+  require(len > chunk, "fixture must cross a staging slot");
+  auto file = std::make_shared<os::MappedFile>(path);
+  auto stream = h3::gpu::Stream::create();
+  h3::Heap heap;
+  void* restored = heap.alloc_unmapped(len, 256, file, off);
+  auto* up = heap.stream_uploader();
+  const h3::Pieces pieces{{heap.host_copies(0, len)}, len};
+  h3::Arena dev;
+  dev.resize(len);
+  const auto baseline = h3::Pinned::total_pinned_bytes();
+  EnvRestore limit("H3_HOST_PIN_LIMIT_MB");
+  os::set_env("H3_HOST_PIN_LIMIT_MB", "256");
+  auto prime = [&] { up->upload_streamed(dev.at(0), {file->data() + off, 0, 1, file.get()}, stream.get()); };
+  prime();
+  if (!up->ready()) throw check::Skip{"two pinned staging slots unavailable"};
+  const auto pins = h3::Pinned::total_pinned_bytes();
+  require(pins - baseline == 2 * (chunk + 2 * h3::PinnedUploader::k_direct_align_bytes), "two pinned slots required");
+  constexpr std::uint8_t sentinel = 0xd3;
+  CUDA_CHECK(cudaMemsetAsync(dev.at(0), sentinel, len, stream.get()));
+  std::vector<std::uint8_t> back(len);
+  auto download = [&](const void* src) {
+    CUDA_CHECK(cudaMemcpyAsync(back.data(), src, len, cudaMemcpyDeviceToHost, stream.get()));
+    CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+  };
+
+  auto lease_and_read = [&] {
+    h3::Ring ring(pieces, 1, static_cast<std::byte*>(dev.at(0)), stream.get(), up);
+    auto lease = ring.lease(0);
+    download(lease.ptr);
+  };
+
+  HANDLE raw = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  require(raw != INVALID_HANDLE_VALUE, "open second-chunk lock handle");
+  std::unique_ptr<void, decltype(&CloseHandle)> handle(raw, CloseHandle);
+  OVERLAPPED lock{};
+  lock.Offset = static_cast<DWORD>(off + chunk);
+  require(LockFileEx(raw, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &lock),
+          "lock second chunk of streamed span");
+  const auto ring_error = check::error_of(lease_and_read);
+  require(ring_error.find("ReadFile cached") != std::string::npos, "lease must propagate the original read failure");
+  download(dev.at(0));
+  require(std::memcmp(back.data(), ref.data() + off, chunk) == 0, "first DMA missing on failed lease");
+  require(std::all_of(back.begin() + chunk, back.end(), [](auto b) { return b == sentinel; }),
+          "failed second chunk changed the device slot");
+  const auto after_ring = h3::Pinned::total_pinned_bytes();
+
+  prime();
+  require(up->ready() && h3::Pinned::total_pinned_bytes() == pins, "restore test needs pinned staging");
+  const auto restore_error = check::error_of([&] { heap.set_resident(len, stream.get(), h3::HostPin::unpinned); });
+  require(restore_error == ring_error && heap.mapped() == 0, "restore must roll back and propagate the read failure");
+  const auto after_restore = h3::Pinned::total_pinned_bytes();
+  require(UnlockFileEx(raw, 0, 1, 0, &lock), "unlock second chunk");
+
+  lease_and_read();
+  require(std::memcmp(back.data(), ref.data() + off, len) == 0, "retry returned different bytes");
+  heap.set_resident(len, stream.get(), h3::HostPin::unpinned);
+  download(restored);
+  require(std::memcmp(back.data(), ref.data() + off, len) == 0, "restore retry returned different bytes");
+  std::printf("partial DMA: %zu bytes copied, %zu sentinel; pins baseline=%zu ready=%zu ring_failure=%zu restore_failure=%zu retries=%zu bytes each\n",
+              chunk, len - chunk, baseline, pins, after_ring, after_restore, len);
+  require(after_ring == baseline && after_restore == baseline, "failed borrowed uploads retained staging pins");
+  require(h3::Pinned::total_pinned_bytes() == baseline, "unpinned restore retry retained staging pins");
+}
+
+void run_cached_retry(const fs::path& path, const std::vector<std::uint8_t>& ref) {
+  os::MappedFile file(path);
+  const fs::path moved = path.wstring() + L".moved";
+  fs::rename(path, moved);
+  struct Cleanup {
+    fs::path path;
+    ~Cleanup() { std::error_code ec; fs::remove(path, ec); }
+  } cleanup{moved};
+  {
+    std::ofstream replacement(path, std::ios::binary);
+    replacement.put('!');
+    require(bool(replacement), "replace test pathname");
+  }
+
+  EnvRestore guard("H3_HOST_RAM_MB");
+  os::set_env("H3_HOST_RAM_MB", "1");
+  h3::PinnedUploader up("test_streamed_pageable");
+  auto stream = h3::gpu::Stream::create();
+  constexpr std::size_t off = 137;
+  constexpr std::size_t len = h3::PinnedUploader::k_host_bounce_bytes + 513;
+  h3::Arena dev;
+  dev.resize(len);
+  const auto pinned = h3::Pinned::total_pinned_bytes();
+  auto upload = [&](std::size_t n) {
+    up.upload_streamed(dev.at(0), {file.data() + off, 0, n, &file}, stream.get());
+  };
+  {
+    HANDLE raw = CreateFileW(moved.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    require(raw != INVALID_HANDLE_VALUE, "open test lock handle");
+    std::unique_ptr<void, decltype(&CloseHandle)> handle(raw, CloseHandle);
+    OVERLAPPED lock{};
+    lock.Offset = static_cast<DWORD>(off);
+    require(LockFileEx(raw, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &lock),
+            "lock first byte of streamed span");
+    for (const std::size_t n : {std::size_t(19), len}) {
+      const auto error = check::error_of([&] { upload(n); });
+      require(error.find("ReadFile cached") != std::string::npos, "locked byte must fail via cached ReadFile");
+    }
+    require(UnlockFileEx(raw, 0, 1, 0, &lock), "unlock streamed span");
+  }
+
+  std::vector<std::byte> back(len);
+  for (int replay = 0; replay < 2; ++replay) {
+    upload(len);
+    CUDA_CHECK(cudaMemcpyAsync(back.data(), dev.at(0), len, cudaMemcpyDeviceToHost, stream.get()));
+    CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+    require(std::memcmp(back.data(), ref.data() + off, len) == 0, "pageable chunk retry read wrong file or offset");
+    require(!up.ready() && h3::Pinned::total_pinned_bytes() == pinned, "pageable retry acquired locked pages");
+    up.release_staging();
+  }
+}
+#endif
 
 }
 
@@ -212,6 +349,10 @@ int main() {
       run_parity_case(path, ref, false);
       run_parity_case(path, ref, true);
       run_edge_cases(path, ref);
+#ifdef _WIN32
+      run_partial_upload_retry(path, ref);
+      run_cached_retry(path, ref);
+#endif
     } catch (...) {
       std::error_code ec;
       fs::remove(path, ec);

@@ -62,10 +62,24 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
   if (dst.scale) upload_raw(dst.scale, res.file->at(res.name + "_scale"));
 }
 
+}
+
 linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format target) {
   const Format stored = check_linear(l, linear);
   const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, linear.key) > 0;
   const bool is_copy = !is_patched && stored == target;
+  if (l.block_host_direct && is_copy && target == Format::bf16 && l.checkpoint_owner &&
+      os::MappedFile::prefers_file_backed_tail()) {
+    const ResolvedTensor res = resolve_tensor(l, strip_diffusion_prefix(linear.key) + ".weight", false);
+    const TensorView& codes = res.file->at(res.name);
+    if (res.file == l.checkpoint_owner.get() && !res.swap_row_halves && codes.dtype == Dtype::bf16) {
+      const ByteSource src = res.file->slice(codes);
+      if (src.file) {
+        void* va = l.alloc(codes.bytes, 256, {l.checkpoint_owner, src.file}, src.offset_bytes);
+        return wrap_weight(va, target, linear.rows, linear.cols);
+      }
+    }
+  }
   linear::Weight in = wrap_weight(is_copy ? l.alloc(linear::weight_bytes(stored, linear.rows, linear.cols)) : l.stage,
                                   stored, linear.rows, linear.cols);
   upload_linear_stored(l, linear, stored, in);
@@ -78,6 +92,8 @@ linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format tar
                           out, l.stream);
   return out;
 }
+
+namespace {
 
 void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Linear>& linears,
                          std::size_t& refiner_idx, void* out_stage) {
@@ -755,14 +771,14 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
     model.stream_pieces.slot_bytes = round_up(max_blk, std::size_t(256));
     model.stream_pieces.copies.reserve(block_count - resident);
     for (int i = resident; i < block_count; ++i)
-      model.stream_pieces.copies.push_back({Copy{.host = model.heap.host_at(w.block_offset[i]), .offset = 0, .bytes = w.block_bytes[i]}});
+      model.stream_pieces.copies.push_back(model.heap.host_copies(w.block_offset[i], w.block_bytes[i]));
   }
   if (plan.offload_refiner || resident < block_count) {
     log("dit_load",
-        std::format("budget_mib={:.0f} refiner={} resident={}/{} heap_mapped_mib={:.1f} heap_used_mib={:.1f}",
+        std::format("budget_mib={:.0f} refiner={} resident={}/{} heap_mapped_mib={:.1f} heap_used_mib={:.1f} checkpoint_tail_bytes={}",
                     double(plan.effective_budget_bytes) / (1024.0 * 1024.0), plan.offload_refiner ? "pinned" : "gpu",
                     resident, block_count, double(model.heap.mapped()) / (1024.0 * 1024.0),
-                    double(model.heap.used()) / (1024.0 * 1024.0)));
+                    double(model.heap.used()) / (1024.0 * 1024.0), model.heap.borrowed_bytes()));
   }
 }
 
@@ -774,7 +790,8 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   using linear::Format;
 
   const auto t_load_start = std::chrono::steady_clock::now();
-  const Safetensors file(checkpoint);
+  auto owner = std::make_shared<Safetensors>(checkpoint);
+  const Safetensors& file = *owner;
   const bool self_contained_w4a4 = is_self_contained_w4a4(file);
   const bool self_contained_nvfp4 = is_self_contained_nvfp4(file);
   validate_quantized_checkpoint(checkpoint, file, model, stack, w4a4, self_contained_w4a4, self_contained_nvfp4);
@@ -784,6 +801,8 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   detail::Load l =
       detail::make_load(checkpoint, file, stack, model.heap, stream, w4a4.adapter_overlay, overlay_owner, &uploader);
   if (model.graph_cache) model.graph_cache->clear();
+  l.checkpoint_owner = std::move(owner);
+  model.stream_pieces = {};
   model.heap.reset();
   model.refiner_pinned.reset();
   model.vram_budget = w4a4.vram_budget;

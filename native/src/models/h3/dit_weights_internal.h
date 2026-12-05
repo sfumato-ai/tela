@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -34,6 +35,7 @@ struct Load {
   Heap& heap;
   cudaStream_t stream;
   ::h3::PinnedUploader* uploader = nullptr;
+  std::shared_ptr<const Safetensors> checkpoint_owner{};
   std::string_view root = detail::root;
   const std::filesystem::path* overlay_path = nullptr;
   const Safetensors* overlay = nullptr;
@@ -51,9 +53,10 @@ struct Load {
   std::size_t block_base_offset = 0;
   std::size_t block_stage_bytes = 0;
 
-  void* alloc(std::size_t bytes, std::size_t align = 256) const {
+  void* alloc(std::size_t bytes, std::size_t align = 256, std::shared_ptr<const os::MappedFile> mapping = {},
+              std::size_t file_offset = 0) const {
     if (!block_stage && !block_host_direct) return heap.alloc(bytes, align);
-    void* va = heap.alloc_unmapped(bytes, align);
+    void* va = heap.alloc_unmapped(bytes, align, std::move(mapping), file_offset);
     const std::size_t intra = reinterpret_cast<std::uintptr_t>(va) - (heap.base_address() + block_base_offset);
     if (intra + bytes > block_stage_bytes)
       throw std::runtime_error("model::load: unmapped block exceeds single-block staging buffer");
@@ -119,6 +122,7 @@ const T* upload(const Load& l, const std::string& name, const std::vector<std::i
 const float* upload_adaln_bias(const Load& l, const std::string& name, std::int64_t count);
 linear::Weight wrap_weight(void* memory, linear::Format format, int rows, int cols);
 linear::Format check_linear(const Load& l, const lora::Linear& linear);
+linear::Weight load_linear(const Load& l, const lora::Linear& linear, linear::Format target);
 void check_counts(const Load& l);
 void load_folded_fp32(const Load& l, const lora::Linear& linear);
 std::size_t block_header_bytes();

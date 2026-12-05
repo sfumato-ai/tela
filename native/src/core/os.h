@@ -42,6 +42,7 @@ class MappedFile {
   void advise_dontneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
   std::optional<std::size_t> offset_of(const void* ptr, std::size_t bytes) const noexcept;
   bool is_cached(std::size_t offset_bytes, std::size_t bytes) const noexcept;
+  static bool prefers_file_backed_tail() noexcept;
   bool prefers_cached_read() const noexcept;
   std::size_t direct_align_bytes() const noexcept;
   void read_direct(std::size_t aligned_offset_bytes, void* aligned_dst, std::size_t aligned_bytes) const;
