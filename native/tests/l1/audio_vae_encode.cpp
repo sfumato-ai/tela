@@ -163,9 +163,9 @@ int main() {
     check::require(sb_60s <= (std::size_t(800) << 20), "60s audio encode scratch exceeded 800 MiB");
 
     auto tile_wave = [&](int target_steps) {
-      const int target_samples = target_steps * audio_vae::step_samples;
-      audio_vae::Wave w{target_samples, std::vector<float>(std::size_t(audio_vae::streams) * target_samples)};
-      for (int s = 0; s < audio_vae::streams; ++s) {
+      const int target_samples = target_steps * audio_vae::k_step_samples;
+      audio_vae::Wave w{target_samples, std::vector<float>(std::size_t(audio_vae::k_streams) * target_samples)};
+      for (int s = 0; s < audio_vae::k_streams; ++s) {
         for (int i = 0; i < target_samples; ++i)
           w.samples[std::size_t(s) * target_samples + i] = wave.samples[std::size_t(s) * wave.count + (i % wave.count)];
       }
@@ -184,17 +184,17 @@ int main() {
 
       double diff = 0, norm = 0, max_abs = 0, seam_ctx_diff = 0, seam_ctx_norm = 0;
       constexpr int cmp_steps = 212;
-      for (int c = 0; c < audio_vae::channels; ++c) {
-        for (int s = 0; s < audio_vae::streams; ++s) {
+      for (int c = 0; c < audio_vae::k_channels; ++c) {
+        for (int s = 0; s < audio_vae::k_streams; ++s) {
           for (int t = 0; t < cmp_steps; ++t) {
-            const double a = lat_400[(std::size_t(c) * audio_vae::streams + s) * 400 + t];
-            const double b = lat_224[(std::size_t(c) * audio_vae::streams + s) * 224 + t];
+            const double a = lat_400[(std::size_t(c) * audio_vae::k_streams + s) * 400 + t];
+            const double b = lat_224[(std::size_t(c) * audio_vae::k_streams + s) * 224 + t];
             diff += (a - b) * (a - b);
             norm += b * b;
             max_abs = std::max(max_abs, std::abs(a - b));
           }
-          const double a199 = lat_400[(std::size_t(c) * audio_vae::streams + s) * 400 + 199];
-          const double b199 = lat_200[(std::size_t(c) * audio_vae::streams + s) * 200 + 199];
+          const double a199 = lat_400[(std::size_t(c) * audio_vae::k_streams + s) * 400 + 199];
+          const double b199 = lat_200[(std::size_t(c) * audio_vae::k_streams + s) * 200 + 199];
           seam_ctx_diff += (a199 - b199) * (a199 - b199);
           seam_ctx_norm += b199 * b199;
         }
@@ -211,7 +211,7 @@ int main() {
       const auto t60 = std::chrono::steady_clock::now();
       const auto lat_60 = audio_vae::encode(host_model, w60, {0, 2400}, long_scratch, stream);
       const double ms_60s = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t60).count();
-      check::require(lat_60.size() == std::size_t(audio_vae::channels) * audio_vae::streams * 2400, "60s latent shape");
+      check::require(lat_60.size() == std::size_t(audio_vae::k_channels) * audio_vae::k_streams * 2400, "60s latent shape");
       for (float v : lat_60) check::require(std::isfinite(v), "60s audio encode produced non-finite value");
       std::printf("60s audio encode (2400 steps, 1.92M samples): %.1f ms inside %.1f MiB scratch (OK)\n",
                   ms_60s, double(sb_60s) / 1048576.0);

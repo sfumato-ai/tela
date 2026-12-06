@@ -98,26 +98,8 @@ __device__ __forceinline__ std::uint32_t pack_e2m1x8(float f0, float f1, float f
 #endif
 }
 
-__device__ __forceinline__ std::uint8_t encode_ue4m3(float x) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-  if (!(x > 0.f)) return 0u;
-  std::uint16_t out;
-  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(out) : "f"(0.f), "f"(x));
-  return static_cast<std::uint8_t>(out & 0x7Fu);
-#else
-  return linear::nvfp4::encode_ue4m3(x);
-#endif
-}
-
-__device__ __forceinline__ float decode_ue4m3(std::uint8_t sf) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-  std::uint32_t h2;
-  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(static_cast<std::uint16_t>(sf & 0x7Fu)));
-  return __low2float(*reinterpret_cast<const __half2*>(&h2));
-#else
-  return linear::nvfp4::decode_ue4m3(sf);
-#endif
-}
+using linear::nvfp4::decode_ue4m3;
+using linear::nvfp4::encode_ue4m3;
 
 __device__ __forceinline__ float rcp_approx(float x) {
   float y;
@@ -220,34 +202,43 @@ __device__ __forceinline__ void store_row_64(std::uint8_t* dst, std::uint16_t q4
   if ((lane & 1) == 0) *reinterpret_cast<std::uint32_t*>(dst + 2 * lane) = std::uint32_t(q4) | (hi << 16);
 }
 
+__device__ __forceinline__ void accumulate_pv_fp4(const std::uint32_t (&a)[4], std::uint32_t (&vb)[2][4],
+                                                  std::uint32_t v_base, std::uint32_t v_off0,
+                                                  const std::uint32_t* vsf, std::uint8_t sf0_lo, std::uint8_t sf0_hi,
+                                                  std::uint8_t sf1_lo, std::uint8_t sf1_hi, int lane,
+                                                  float (&o)[16][4]) {
+  const int t4 = lane & 3;
+  const std::uint32_t my_lo = (t4 & 1) ? std::uint32_t(sf1_lo) : std::uint32_t(sf0_lo);
+  const std::uint32_t my_hi = (t4 & 1) ? std::uint32_t(sf1_hi) : std::uint32_t(sf0_hi);
+  const std::uint32_t ot_lo = __shfl_xor_sync(0xffffffffu, my_lo, 2);
+  const std::uint32_t ot_hi = __shfl_xor_sync(0xffffffffu, my_hi, 2);
+  const std::uint32_t b0 = (t4 & 2) ? ot_lo : my_lo;
+  const std::uint32_t b1 = (t4 & 2) ? my_lo : ot_lo;
+  const std::uint32_t b2 = (t4 & 2) ? ot_hi : my_hi;
+  const std::uint32_t b3 = (t4 & 2) ? my_hi : ot_hi;
+  const std::uint32_t sfa_p = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+
+  const int sfb_l = sf_b_row(lane);
+#pragma unroll
+  for (int ni2 = 0; ni2 < 8; ++ni2) {
+    const int cur = ni2 & 1;
+    if (ni2 + 1 < 8) ptx::ldsm4(vb[cur ^ 1], v_base + v_off0 + std::uint32_t((ni2 + 1) * 16 * k_vt_row_bytes));
+    const std::uint32_t sfb0 = vsf[ni2 * 16 + sfb_l];
+    const std::uint32_t sfb1 = vsf[ni2 * 16 + 8 + sfb_l];
+    mma_nvfp4(o[2 * ni2], a, vb[cur][0], vb[cur][1], sfa_p, sfb0);
+    mma_nvfp4(o[2 * ni2 + 1], a, vb[cur][2], vb[cur][3], sfa_p, sfb1);
+  }
+}
+
 __device__ __forceinline__ void unpack_row_128(const std::uint8_t* codes, std::uint32_t sf0, std::uint32_t sf1,
                                                float s2, int lane, float (&out)[4]) {
   const std::uint16_t w = *reinterpret_cast<const std::uint16_t*>(codes + 2 * lane);
   const int blk = lane >> 2;
   const std::uint8_t sf = static_cast<std::uint8_t>(((blk < 4 ? sf0 : sf1) >> ((blk & 3) * 8)) & 0xFFu);
   const float eff = decode_ue4m3(sf) * s2;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  std::uint32_t h0, h1;
-  asm("{\n"
-      ".reg .b8 b0, b1;\n"
-      "mov.b16 {b0, b1}, %2;\n"
-      "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-      "cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-      "}\n"
-      : "=r"(h0), "=r"(h1)
-      : "h"(w));
-  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
-  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
-  out[0] = f0.x * eff;
-  out[1] = f0.y * eff;
-  out[2] = f1.x * eff;
-  out[3] = f1.y * eff;
-#else
-  out[0] = linear::nvfp4::decode_e2m1(w & 0xFu) * eff;
-  out[1] = linear::nvfp4::decode_e2m1((w >> 4) & 0xFu) * eff;
-  out[2] = linear::nvfp4::decode_e2m1((w >> 8) & 0xFu) * eff;
-  out[3] = linear::nvfp4::decode_e2m1((w >> 12) & 0xFu) * eff;
-#endif
+  decode_e2m1x4(w, out);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) out[i] *= eff;
 }
 
 }

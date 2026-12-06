@@ -165,6 +165,10 @@ __device__ __forceinline__ void st8(void* ptr, uint2 v, std::uint64_t pol) {
 #endif
 }
 
+__device__ __forceinline__ void cp_async16(std::uint32_t dst, const void* gmem) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(gmem));
+}
+
 template <Evict E>
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, std::uint64_t pol) {
   const std::uint32_t dst = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem));
@@ -175,7 +179,7 @@ __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, std::ui
                  :: "r"(dst), "l"(gmem), "l"(p)
                  : "memory");
   } else {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(gmem) : "memory");
+    cp_async16(dst, gmem);
   }
 #else
   (void)pol;

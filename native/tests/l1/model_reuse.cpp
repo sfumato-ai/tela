@@ -67,7 +67,7 @@ int main() {
       ~Guard() { h3_close(e); }
     } guard{engine};
 
-    model::Request anchor_req = engine::read_request(req_path);
+    model::Request anchor_req = engine::request::read(req_path);
     anchor_req.sigmas = {anchor_req.sigmas[0], 0.f};
     anchor_req.step_noise_video.clear();
     anchor_req.step_noise_audio.clear();
@@ -76,7 +76,7 @@ int main() {
       fs::path p;
       ~Remove() { std::error_code ig; fs::remove(p, ig); }
     } rm{anchor_path};
-    engine::write_request(anchor_req, anchor_path);
+    engine::request::write(anchor_req, anchor_path);
 
     const RenderOut anchor_off = render_request(engine, anchor_path);
     const RenderOut full_off = render_request(engine, req_path);

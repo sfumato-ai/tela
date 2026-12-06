@@ -114,29 +114,34 @@ bool set(Settings& settings, std::string_view key, std::string_view value);
 
 int warmup_steps(const Settings& settings, int steps);
 
-std::vector<std::int32_t> dense_order(const layout::Layout& layout, int heads);
-attn::Plan make_dense(const Position& at, const attn::Args& args, void* state);
-int spark_sparse_rows(const layout::Layout& layout);
-attn::Plan make_spark(const Settings& settings, const Position& at, const attn::Rows& rows, const attn::Args& args,
-                      ReblockCache* reblock_cache, void* state, void* scratch, cudaStream_t stream);
+namespace dense {
+std::vector<std::int32_t> order(const layout::Layout& layout, int heads);
+attn::Plan make(const Position& at, const attn::Args& args, void* state);
+}
 
 struct SparkOrder {
   std::vector<std::int32_t> rows;
   int sparse_rows = 0;
 };
-SparkOrder spark_order(const layout::Layout& layout);
-
-std::size_t spark_state_bytes(const layout::Layout& layout, int heads);
-std::size_t spark_scratch_bytes(const layout::Layout& layout, int heads);
-void begin_spark(const layout::Layout& layout, int heads, void* state, cudaStream_t stream,
-                 bool active_samples_only = false);
 struct SparkTables {
   const std::int32_t* order = nullptr;
   const std::int32_t* q_samples = nullptr;
   const std::int32_t* sample_slot = nullptr;
   int sparse_rows = 0, sample_count = 0;
 };
-SparkTables spark_tables(const layout::Layout& layout, int heads, const void* spark_state);
+
+namespace spark {
+int sparse_rows(const layout::Layout& layout);
+SparkOrder order(const layout::Layout& layout);
+std::size_t state_bytes(const layout::Layout& layout, int heads);
+std::size_t scratch_bytes(const layout::Layout& layout, int heads);
+void begin(const layout::Layout& layout, int heads, void* state, cudaStream_t stream,
+           bool active_samples_only = false);
+SparkTables tables(const layout::Layout& layout, int heads, const void* spark_state);
+attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& rows, const attn::Args& args,
+                ReblockCache* reblock_cache, void* state, void* scratch, cudaStream_t stream);
+}
+
 bool is_dense_step(const Settings& settings, const Position& at);
 std::size_t dense_state_bytes(const layout::Layout& layout, int heads);
 

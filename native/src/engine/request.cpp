@@ -164,7 +164,9 @@ std::vector<float> stack(const std::vector<std::vector<float>>& noises) {
 
 }
 
-model::Request read_request(const std::filesystem::path& file) {
+namespace request {
+
+model::Request read(const std::filesystem::path& file) {
   const Reader in(file);
   Request r;
 
@@ -217,7 +219,7 @@ model::Request read_request(const std::filesystem::path& file) {
   return r;
 }
 
-void write_request(const model::Request& r, const std::filesystem::path& file) {
+void write(const model::Request& r, const std::filesystem::path& file) {
   check_request(r);
   const std::string_view sampler = parse::name_of(model::sampler_names, r.sampler);
   struct PackedLayout {
@@ -275,6 +277,8 @@ void write_request(const model::Request& r, const std::filesystem::path& file) {
   }
   if (r.layout_uncond_no_kf.rows > 0) emit_layout(r.layout_uncond_no_kf, "_uncond_no_kf", true, uncond_no_kf_lay);
   write_safetensors(file, tensors);
+}
+
 }
 
 }

@@ -180,47 +180,9 @@ __global__ void __launch_bounds__(k_gather_threads, 1)
     }
   }
 
-  if (do_k) {
-    __syncthreads();
-    if (warp < 4) {
-#pragma unroll
-      for (int c = 0; c < 4; ++c) v_red[warp][4 * lane + c] = ksum[c];
-    }
-    __syncthreads();
-    if (warp >= 4) {
-#pragma unroll
-      for (int c = 0; c < 4; ++c) v_red[warp - 4][4 * lane + c] += ksum[c];
-    }
-    __syncthreads();
-    if (tid < head_dim) {
-      const float sum = v_red[0][tid] + v_red[1][tid] + v_red[2][tid] + v_red[3][tid];
-      const int slot = (k_stride <= 1) ? qb : (qb / k_stride);
-      b.pool_mean[(std::size_t(h) * padded + slot) * head_dim + tid] = sum / static_cast<float>(len);
-    }
-  }
+  if (do_k) reduce_warp8_to_pool(v_red, ksum, warp, lane, tid, len, h, qb, k_stride, padded, b.pool_mean);
 
-  float c = 0.f;
-  if (tid < head_dim) {
-#pragma unroll 4
-    for (int t = 0; t < len; ++t) c += __bfloat162float(staged[t * head_dim + tid]);
-    c /= static_cast<float>(len);
-    scratch[tid] = fabsf(c);
-  }
-  __syncthreads();
-  for (int w = 64; w; w >>= 1) {
-    if (tid < w) scratch[tid] = fmaxf(scratch[tid], scratch[tid + w]);
-    __syncthreads();
-  }
-  const float cscale = fmaxf(scratch[0] / 127.0f, 1e-8f);
-  __syncthreads();
-  char* bytes = reinterpret_cast<char*>(scratch);
-  if (tid < head_dim) bytes[permute_dim(tid)] = static_cast<char>(to_int8(c, 1.f / cscale));
-  __syncthreads();
-  const std::size_t tile_of_head = std::size_t(h) * tiles + qb;
-  if (tid < head_dim / 16)
-    reinterpret_cast<uint4*>(b.centroid + tile_of_head * head_dim)[tid] = reinterpret_cast<const uint4*>(bytes)[tid];
-  if (tid == 0) b.centroid_scale[tile_of_head] = cscale;
-  if (tid < head_dim) b.centroid_mean[(std::size_t(h) * padded + qb) * head_dim + tid] = c;
+  store_tile_centroid(staged, scratch, len, tid, h, qb, tiles, padded, b);
 }
 
 template <Fp4PvMode PvMode>
@@ -242,18 +204,8 @@ __global__ void __launch_bounds__(head_dim)
     b.v_scale[h * head_dim + d] = fmaxf(vpeak / 127.0f, 1e-8f);
   }
 
-  float qsum = 0.f;
-  const int vtiles = (video_tokens + tile - 1) / tile;
-  for (int qb = 0; qb < vtiles; ++qb) {
-    const int len = min(tile, video_tokens - qb * tile);
-    qsum = fmaf(b.centroid_mean[(std::size_t(h) * padded + qb) * head_dim + d], static_cast<float>(len), qsum);
-  }
-  b.anchor[h * head_dim + d] = qsum / static_cast<float>(video_tokens);
-
-  for (int n = tiles; n < padded; ++n) {
-    b.pool_k[(std::size_t(h) * padded + n) * head_dim + d] = 0;
-    if (d == 0) b.pool_scale[std::size_t(h) * padded + n] = 0.f;
-  }
+  reduce_anchor(b.centroid_mean, b.anchor, h, d, video_tokens, padded);
+  zero_pool_pad(b, h, d, tiles, padded);
 }
 
 template <bool IsQkv, Fp4PvMode PvMode>
@@ -752,27 +704,7 @@ __device__ __forceinline__ void tile_softmax_pv_fp4(float (&p)[8][4], const floa
     l_r[0] += sum0;
     l_r[1] += sum1;
 
-    const std::uint32_t my_lo = (t4 & 1) ? std::uint32_t(sf1_lo) : std::uint32_t(sf0_lo);
-    const std::uint32_t my_hi = (t4 & 1) ? std::uint32_t(sf1_hi) : std::uint32_t(sf0_hi);
-    const std::uint32_t ot_lo = __shfl_xor_sync(0xffffffffu, my_lo, 2);
-    const std::uint32_t ot_hi = __shfl_xor_sync(0xffffffffu, my_hi, 2);
-    const std::uint32_t b0 = (t4 & 2) ? ot_lo : my_lo;
-    const std::uint32_t b1 = (t4 & 2) ? my_lo : ot_lo;
-    const std::uint32_t b2 = (t4 & 2) ? ot_hi : my_hi;
-    const std::uint32_t b3 = (t4 & 2) ? my_hi : ot_hi;
-    const std::uint32_t sfa_p = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-
-    const int sfb_l = fp4::sf_b_row(lane);
-#pragma unroll
-    for (int ni2 = 0; ni2 < 8; ++ni2) {
-      const int cur = ni2 & 1;
-      if (ni2 + 1 < 8)
-        ptx::ldsm4(vb[cur ^ 1], sv_base + v_off0 + std::uint32_t((ni2 + 1) * 16 * fp4::k_vt_row_bytes));
-      const std::uint32_t sfb0 = vsf[ni2 * 16 + sfb_l];
-      const std::uint32_t sfb1 = vsf[ni2 * 16 + 8 + sfb_l];
-      fp4::mma_nvfp4(o_acc[2 * ni2], pa, vb[cur][0], vb[cur][1], sfa_p, sfb0);
-      fp4::mma_nvfp4(o_acc[2 * ni2 + 1], pa, vb[cur][2], vb[cur][3], sfa_p, sfb1);
-    }
+    fp4::accumulate_pv_fp4(pa, vb, sv_base, v_off0, vsf, sf0_lo, sf0_hi, sf1_lo, sf1_hi, lane, o_acc);
   } else {
 
 #pragma unroll
@@ -1125,16 +1057,7 @@ __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_k
   const std::uint32_t* my_bits = pm.unrouted + tile_of_head * words;
   const int groups = (pm.tiles + tile - 1) / tile;
   const std::size_t h_groups = std::size_t(h) * (pm.padded / tile);
-  auto find_summary = [&](int start) -> int {
-    for (int g = start; g < groups; ++g) {
-      const int sb = g * tile, word = g * 2;
-      const std::uint32_t w0 = lane == 0 ? my_bits[word] : 0u;
-      const std::uint32_t w1 = lane == 0 && sb + 32 < pm.tiles ? my_bits[word + 1] : 0u;
-      if (__shfl_sync(0xffffffffu, w0 | w1, 0) != 0u) return g;
-    }
-    return groups;
-  };
-  int group = find_summary(0);
+  int group = next_summary_group(my_bits, 0, groups, pm.tiles, lane);
   if (group < groups) {
     copy_tile(pm.summary_k + (h_groups + group) * k_tile_slot_bytes,
               pm.summary_v + (h_groups + group) * k_tile_slot_bytes, 0);
@@ -1145,7 +1068,7 @@ __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_k
   while (group < groups) {
     wait_copies<0>();
     __syncthreads();
-    const int n_group = find_summary(group + 1);
+    const int n_group = next_summary_group(my_bits, group + 1, groups, pm.tiles, lane);
     if (n_group < groups) {
       copy_tile(pm.summary_k + (h_groups + n_group) * k_tile_slot_bytes,
                 pm.summary_v + (h_groups + n_group) * k_tile_slot_bytes, cur ^ 1);

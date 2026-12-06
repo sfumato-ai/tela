@@ -58,7 +58,7 @@ struct HudSnapshot {
 bool is_preview_enabled(int mode, bool is_tty, const char* term);
 bool is_preview_enabled(int mode, int fd);
 std::vector<int> select_keyframe_indices(int video_t, int max_frames = kMaxPreviewFrames);
-PreviewGrid preview_grid(int video_w, int video_h, int term_cols = 0, int term_rows = 0);
+PreviewGrid fit_preview_grid(int video_w, int video_h, int term_cols = 0, int term_rows = 0);
 void project_latent_rgb(const float* z0, int video_h, int video_w, std::uint8_t* rgb_out);
 void resize_rgb(const std::uint8_t* src, int src_w, int src_h, std::uint8_t* dst, int dst_w, int dst_h);
 void downsample_rgb_box(const std::uint8_t* src, int src_w, int src_h, std::uint8_t* dst, int dst_w, int dst_h);

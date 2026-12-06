@@ -3,6 +3,7 @@
 #include "kernels/attn/common/ptx.cuh"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/rows.cuh"
+#include "kernels/attn/spark/buffers.h"
 
 #include <cstdint>
 
@@ -172,6 +173,82 @@ __device__ __forceinline__ void summarize_tile_keys(const __nv_bfloat16* bf16, c
   }
   if (tid == 0) slm = smax + log2f(sden) - reduce[0] * k_scale_log2;
   __syncthreads();
+}
+
+__device__ __forceinline__ void reduce_warp8_to_pool(float (&v_red)[4][head_dim], const float (&ksum)[4], int warp,
+                                                     int lane, int tid, int len, int h, int qb, int k_stride,
+                                                     int padded, float* pool_mean) {
+  __syncthreads();
+  if (warp < 4) {
+#pragma unroll
+    for (int c = 0; c < 4; ++c) v_red[warp][4 * lane + c] = ksum[c];
+  }
+  __syncthreads();
+  if (warp >= 4) {
+#pragma unroll
+    for (int c = 0; c < 4; ++c) v_red[warp - 4][4 * lane + c] += ksum[c];
+  }
+  __syncthreads();
+  if (tid < head_dim) {
+    const float sum = v_red[0][tid] + v_red[1][tid] + v_red[2][tid] + v_red[3][tid];
+    const int slot = (k_stride <= 1) ? qb : (qb / k_stride);
+    pool_mean[(std::size_t(h) * padded + slot) * head_dim + tid] = sum / static_cast<float>(len);
+  }
+}
+
+__device__ __forceinline__ void store_tile_centroid(const __nv_bfloat16* staged, float* scratch, int len, int tid,
+                                                    int h, int qb, int tiles, int padded, const Buffers& b) {
+  float c = 0.f;
+  if (tid < head_dim) {
+#pragma unroll 4
+    for (int t = 0; t < len; ++t) c += __bfloat162float(staged[t * head_dim + tid]);
+    c /= static_cast<float>(len);
+    scratch[tid] = fabsf(c);
+  }
+  __syncthreads();
+  for (int w = 64; w; w >>= 1) {
+    if (tid < w) scratch[tid] = fmaxf(scratch[tid], scratch[tid + w]);
+    __syncthreads();
+  }
+  const float cscale = fmaxf(scratch[0] / 127.0f, 1e-8f);
+  __syncthreads();
+  char* bytes = reinterpret_cast<char*>(scratch);
+  if (tid < head_dim) bytes[permute_dim(tid)] = static_cast<char>(to_int8(c, 1.f / cscale));
+  __syncthreads();
+  const std::size_t tile_of_head = std::size_t(h) * tiles + qb;
+  if (tid < head_dim / 16)
+    reinterpret_cast<uint4*>(b.centroid + tile_of_head * head_dim)[tid] = reinterpret_cast<const uint4*>(bytes)[tid];
+  if (tid == 0) b.centroid_scale[tile_of_head] = cscale;
+  if (tid < head_dim) b.centroid_mean[(std::size_t(h) * padded + qb) * head_dim + tid] = c;
+}
+
+__device__ __forceinline__ int next_summary_group(const std::uint32_t* my_bits, int start, int groups, int tiles,
+                                                  int lane) {
+  for (int g = start; g < groups; ++g) {
+    const int sb = g * tile, word = g * 2;
+    const std::uint32_t w0 = lane == 0 ? my_bits[word] : 0u;
+    const std::uint32_t w1 = lane == 0 && sb + 32 < tiles ? my_bits[word + 1] : 0u;
+    if (__shfl_sync(0xffffffffu, w0 | w1, 0) != 0u) return g;
+  }
+  return groups;
+}
+
+__device__ __forceinline__ void reduce_anchor(const float* centroid_mean, float* anchor, int h, int d,
+                                              int video_tokens, int padded) {
+  float qsum = 0.f;
+  const int vtiles = (video_tokens + tile - 1) / tile;
+  for (int qb = 0; qb < vtiles; ++qb) {
+    const int len = min(tile, video_tokens - qb * tile);
+    qsum = fmaf(centroid_mean[(std::size_t(h) * padded + qb) * head_dim + d], static_cast<float>(len), qsum);
+  }
+  anchor[h * head_dim + d] = qsum / static_cast<float>(video_tokens);
+}
+
+__device__ __forceinline__ void zero_pool_pad(const Buffers& b, int h, int d, int tiles, int padded) {
+  for (int n = tiles; n < padded; ++n) {
+    b.pool_k[(std::size_t(h) * padded + n) * head_dim + d] = 0;
+    if (d == 0) b.pool_scale[std::size_t(h) * padded + n] = 0.f;
+  }
 }
 
 }

@@ -79,7 +79,7 @@ int main() {
       const std::string txt = cli::format_doctor_text(r, false);
       require(txt.find("image_vae=ostris_h3_image_vae_fp16.safetensors") != std::string::npos,
               "doctor text must report image_vae file: " + txt);
-      const auto j = cli::doctor_to_json(r);
+      const auto j = cli::doctor::to_json(r);
       require(j["models"]["image_vae"] == "ostris_h3_image_vae_fp16.safetensors", "doctor JSON image_vae");
     }
 

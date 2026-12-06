@@ -59,12 +59,12 @@ constexpr int spark_max_sparse_rows = 16 * 8192;
 constexpr double k_ref_cache_auto_ratio = 0.35;
 
 bool spark_rows_in_range(const layout::Layout& layout) {
-  const int sparse = spark_sparse_rows(layout);
+  const int sparse = spark::sparse_rows(layout);
   return sparse >= spark_min_sparse_rows && sparse <= spark_max_sparse_rows;
 }
 
 void log_spark_fallback(const layout::Layout& layout) {
-  log("plan", "spark_fallback=dense sparse_rows=" + std::to_string(spark_sparse_rows(layout)) +
+  log("plan", "spark_fallback=dense sparse_rows=" + std::to_string(spark::sparse_rows(layout)) +
                   " valid=[" + std::to_string(spark_min_sparse_rows) + "," + std::to_string(spark_max_sparse_rows) + "]");
 }
 
@@ -290,7 +290,7 @@ void sync(const Resources& resources) {
 
 std::size_t state_bytes(const Settings& settings, const layout::Layout& layout, int heads) {
   const bool use_spark = settings.variant == Variant::spark && spark_rows_in_range(layout);
-  std::size_t bytes = dense_state_bytes(layout, heads) + (use_spark ? spark_state_bytes(layout, heads) : 0);
+  std::size_t bytes = dense_state_bytes(layout, heads) + (use_spark ? spark::state_bytes(layout, heads) : 0);
   if (reuse_max_blocks(settings, layout) > 0) {
     const int reusable = layout.rows - reusable_begin(layout);
     if (reusable > 0) bytes = round_up(bytes, 256) + ReuseCache::slot_bytes(reusable, heads);
@@ -299,21 +299,21 @@ std::size_t state_bytes(const Settings& settings, const layout::Layout& layout, 
 }
 
 std::size_t scratch_bytes(const Settings& settings, const layout::Layout& layout, int heads) {
-  return (settings.variant == Variant::spark && spark_rows_in_range(layout)) ? spark_scratch_bytes(layout, heads) : 0;
+  return (settings.variant == Variant::spark && spark_rows_in_range(layout)) ? spark::scratch_bytes(layout, heads) : 0;
 }
 
 void begin(const Settings& settings, const layout::Layout& layout, int heads, Resources& resources, void* state,
            cudaStream_t stream) {
-  const std::vector<std::int32_t> tables = dense_order(layout, heads);
+  const std::vector<std::int32_t> tables = dense::order(layout, heads);
   CUDA_CHECK(cudaMemcpyAsync(state, tables.data(), tables.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
   std::size_t used = dense_state_bytes(layout, heads);
   const bool ref_active = ref_cache_active(settings, layout);
   if (settings.variant == Variant::spark) {
     if (spark_rows_in_range(layout)) {
-      begin_spark(layout, heads, static_cast<char*>(state) + used, stream, ref_active);
+      spark::begin(layout, heads, static_cast<char*>(state) + used, stream, ref_active);
       if (!resources.reblock_cache) resources.reblock_cache = std::make_unique<ReblockCache>();
-      resources.reblock_cache->prepare(model::block_count, spark_sparse_rows(layout), heads);
-      used += spark_state_bytes(layout, heads);
+      resources.reblock_cache->prepare(model::block_count, spark::sparse_rows(layout), heads);
+      used += spark::state_bytes(layout, heads);
     } else {
       log_spark_fallback(layout);
     }
@@ -396,10 +396,10 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
     resources.cache->release_load(at.block, stream, at.block + 1 < eff_depth);
   }
   attn::Plan plan = is_dense_step(settings, at)
-                        ? make_dense(at, args, state)
-                        : make_spark(settings, at, rows, args, resources.reblock_cache.get(),
-                                     static_cast<char*>(state) + dense_state_bytes(*at.layout, args.heads), scratch,
-                                     stream);
+                        ? dense::make(at, args, state)
+                        : spark::make(settings, at, rows, args, resources.reblock_cache.get(),
+                                      static_cast<char*>(state) + dense_state_bytes(*at.layout, args.heads), scratch,
+                                      stream);
   plan.rows = rows;
   return plan;
 }

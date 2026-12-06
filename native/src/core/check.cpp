@@ -303,7 +303,7 @@ void check(cudaError_t error, const char* expr, const char* file, int line) {
   throw std::runtime_error(std::string(file) + ":" + std::to_string(line) + ": " + expr + ": " + cudaGetErrorString(error));
 }
 
-void check_device_select(cudaError_t error, int device, const char* expr, const char* file, int line) {
+void verify_device_select(cudaError_t error, int device, const char* expr, const char* file, int line) {
   if (error == cudaSuccess) return;
   if (error == cudaErrorMemoryAllocation) throw std::runtime_error(oom_message(device, expr));
   throw std::runtime_error(std::string(file) + ":" + std::to_string(line) + ": " + expr + ": " + cudaGetErrorString(error));

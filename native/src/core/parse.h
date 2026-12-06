@@ -58,7 +58,7 @@ inline std::string ascii_lower(std::string_view text) {
   return out;
 }
 
-inline std::size_t parse_byte_env(const char* name) {
+inline std::size_t byte_env(const char* name) {
   const std::string s = ascii_lower(os::env_var(name));
   if (s.empty()) return 0;
   char* end = nullptr;
@@ -72,7 +72,7 @@ inline std::size_t parse_byte_env(const char* name) {
   return static_cast<std::size_t>(val);
 }
 
-inline std::optional<bool> parse_bool_env(const char* name) {
+inline std::optional<bool> bool_env(const char* name) {
   const std::string s = ascii_lower(os::env_var(name));
   if (s == "1" || s == "true" || s == "on") return true;
   if (s == "0" || s == "false" || s == "off") return false;
@@ -105,8 +105,8 @@ inline std::filesystem::path default_cache_dir() {
   return fs::temp_directory_path() / "h3";
 }
 
-inline std::size_t default_vram_budget_bytes() { return parse_byte_env("TELA_VRAM_BUDGET"); }
+inline std::size_t default_vram_budget_bytes() { return byte_env("TELA_VRAM_BUDGET"); }
 
-inline bool default_preload_codecs() { return parse_bool_env("TELA_PRELOAD_CODECS").value_or(false); }
+inline bool default_preload_codecs() { return bool_env("TELA_PRELOAD_CODECS").value_or(false); }
 
 }

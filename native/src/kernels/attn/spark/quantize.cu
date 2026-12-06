@@ -101,28 +101,7 @@ __global__ void __launch_bounds__(gather_threads)
         pack_clamped_s8x4(x[0], x[1], x[2], x[3], inv);
   }
   __syncthreads();
-  float c = 0.f;
-  if (tid < head_dim) {
-#pragma unroll 4
-    for (int t = 0; t < len; ++t) c += __bfloat162float(staged[t * head_dim + tid]);
-    c /= static_cast<float>(len);
-    scratch[tid] = fabsf(c);
-  }
-  __syncthreads();
-  for (int w = 64; w; w >>= 1) {
-    if (tid < w) scratch[tid] = fmaxf(scratch[tid], scratch[tid + w]);
-    __syncthreads();
-  }
-  const float cscale = fmaxf(scratch[0] / 127.0f, 1e-8f);
-  __syncthreads();
-  char* bytes = reinterpret_cast<char*>(scratch);
-  if (tid < head_dim) bytes[permute_dim(tid)] = static_cast<char>(to_int8(c, 1.f / cscale));
-  __syncthreads();
-  const std::size_t tile_of_head = std::size_t(h) * gridDim.x + qb;
-  if (tid < head_dim / 16)
-    reinterpret_cast<uint4*>(b.centroid + tile_of_head * head_dim)[tid] = reinterpret_cast<const uint4*>(bytes)[tid];
-  if (tid == 0) b.centroid_scale[tile_of_head] = cscale;
-  if (tid < head_dim) b.centroid_mean[(std::size_t(h) * padded + qb) * head_dim + tid] = c;
+  store_tile_centroid(staged, scratch, len, tid, h, qb, gridDim.x, padded, b);
 }
 
 __global__ void reduce_pool_and_anchor(const float* pool_mean, const float* centroid_mean, float* k_mean, float* v_scale,
@@ -132,14 +111,7 @@ __global__ void reduce_pool_and_anchor(const float* pool_mean, const float* cent
   for (int n = 0; n < tiles; ++n) ksum += pool_mean[(std::size_t(h) * padded + n) * head_dim + d];
   k_mean[h * head_dim + d] = ksum / static_cast<float>(tiles);
   v_scale[h * head_dim + d] = fmaxf(v_scale[h * head_dim + d] / 127.0f, 1e-8f);
-
-  float qsum = 0.f;
-  const int vtiles = (video_tokens + tile - 1) / tile;
-  for (int qb = 0; qb < vtiles; ++qb) {
-    const int len = min(tile, video_tokens - qb * tile);
-    qsum = fmaf(centroid_mean[(std::size_t(h) * padded + qb) * head_dim + d], static_cast<float>(len), qsum);
-  }
-  anchor[h * head_dim + d] = qsum / static_cast<float>(video_tokens);
+  reduce_anchor(centroid_mean, anchor, h, d, video_tokens, padded);
 }
 
 __global__ void quantize_pool(const float* pool_mean, const float* k_mean, std::int8_t* pool_k, float* pool_scale, int tiles,
@@ -231,47 +203,9 @@ __global__ void __launch_bounds__(gather_threads)
     atomicMax(reinterpret_cast<unsigned int*>(&b.v_scale[h * head_dim + tid]), __float_as_uint(peak));
   }
 
-  if (do_k) {
-    __syncthreads();
-    if (warp < 4) {
-#pragma unroll
-      for (int c = 0; c < 4; ++c) v_peak[warp][4 * lane + c] = ksum[c];
-    }
-    __syncthreads();
-    if (warp >= 4) {
-#pragma unroll
-      for (int c = 0; c < 4; ++c) v_peak[warp - 4][4 * lane + c] += ksum[c];
-    }
-    __syncthreads();
-    if (tid < head_dim) {
-      const float sum = v_peak[0][tid] + v_peak[1][tid] + v_peak[2][tid] + v_peak[3][tid];
-      const int slot = (k_stride <= 1) ? qb : (qb / k_stride);
-      b.pool_mean[(std::size_t(h) * padded + slot) * head_dim + tid] = sum / static_cast<float>(len);
-    }
-  }
+  if (do_k) reduce_warp8_to_pool(v_peak, ksum, warp, lane, tid, len, h, qb, k_stride, padded, b.pool_mean);
 
-  float c = 0.f;
-  if (tid < head_dim) {
-#pragma unroll 4
-    for (int t = 0; t < len; ++t) c += __bfloat162float(staged[t * head_dim + tid]);
-    c /= static_cast<float>(len);
-    scratch[tid] = fabsf(c);
-  }
-  __syncthreads();
-  for (int w = 64; w; w >>= 1) {
-    if (tid < w) scratch[tid] = fmaxf(scratch[tid], scratch[tid + w]);
-    __syncthreads();
-  }
-  const float cscale = fmaxf(scratch[0] / 127.0f, 1e-8f);
-  __syncthreads();
-  char* bytes = reinterpret_cast<char*>(scratch);
-  if (tid < head_dim) bytes[permute_dim(tid)] = static_cast<char>(to_int8(c, 1.f / cscale));
-  __syncthreads();
-  const std::size_t tile_of_head = std::size_t(h) * tiles + qb;
-  if (tid < head_dim / 16)
-    reinterpret_cast<uint4*>(b.centroid + tile_of_head * head_dim)[tid] = reinterpret_cast<const uint4*>(bytes)[tid];
-  if (tid == 0) b.centroid_scale[tile_of_head] = cscale;
-  if (tid < head_dim) b.centroid_mean[(std::size_t(h) * padded + qb) * head_dim + tid] = c;
+  store_tile_centroid(staged, scratch, len, tid, h, qb, tiles, padded, b);
 }
 
 __global__ void reduce_anchor_kmean_vscale(Buffers b, int tiles, int video_tokens, int padded, int h0, int n_samples) {
@@ -280,19 +214,8 @@ __global__ void reduce_anchor_kmean_vscale(Buffers b, int tiles, int video_token
   for (int s = 0; s < n_samples; ++s) ksum += b.pool_mean[(std::size_t(h) * padded + s) * head_dim + d];
   b.k_mean[h * head_dim + d] = ksum / static_cast<float>(n_samples);
   b.v_scale[h * head_dim + d] = fmaxf(b.v_scale[h * head_dim + d] / 127.0f, 1e-8f);
-
-  float qsum = 0.f;
-  const int vtiles = (video_tokens + tile - 1) / tile;
-  for (int qb = 0; qb < vtiles; ++qb) {
-    const int len = min(tile, video_tokens - qb * tile);
-    qsum = fmaf(b.centroid_mean[(std::size_t(h) * padded + qb) * head_dim + d], static_cast<float>(len), qsum);
-  }
-  b.anchor[h * head_dim + d] = qsum / static_cast<float>(video_tokens);
-
-  for (int n = tiles; n < padded; ++n) {
-    b.pool_k[(std::size_t(h) * padded + n) * head_dim + d] = 0;
-    if (d == 0) b.pool_scale[std::size_t(h) * padded + n] = 0.f;
-  }
+  reduce_anchor(b.centroid_mean, b.anchor, h, d, video_tokens, padded);
+  zero_pool_pad(b, h, d, tiles, padded);
 }
 
 }

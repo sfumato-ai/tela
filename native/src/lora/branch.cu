@@ -347,7 +347,7 @@ std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows, int
   return l.act_bytes + l.mid_bytes + detail::kBlasWsBytes;
 }
 
-std::size_t branch_down_scratch_bytes(std::span<const Factors> factors, int rows) {
+std::size_t down_scratch_bytes(std::span<const Factors> factors, int rows) {
   if (factors.empty() || rows <= 0) return 0;
   const std::size_t mid_bytes = detail::mid_bytes_for(factors, rows);
   return mid_bytes > 0 ? (mid_bytes + detail::kBlasWsBytes) : 0;

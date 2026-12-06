@@ -4,6 +4,7 @@
 #include <cstring>
 
 #if defined(__CUDACC__)
+#include <cuda_fp16.h>
 #define H3_NVFP4_HD __host__ __device__ __forceinline__
 #else
 #define H3_NVFP4_HD inline
@@ -99,12 +100,18 @@ H3_NVFP4_HD std::uint8_t unpack_e2m1_lo(std::uint8_t byte) { return static_cast<
 H3_NVFP4_HD std::uint8_t unpack_e2m1_hi(std::uint8_t byte) { return static_cast<std::uint8_t>((byte >> 4) & 0xFu); }
 
 H3_NVFP4_HD float decode_ue4m3(std::uint8_t code) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  std::uint32_t h2;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(static_cast<std::uint16_t>(code & 0x7Fu)));
+  return __low2float(*reinterpret_cast<const __half2*>(&h2));
+#else
   const std::uint8_t c = static_cast<std::uint8_t>(code & 0x7Fu);
   if (c == 0x7Fu) return bits_to_float(0x7fc00000u);
   const std::uint32_t exp = (c >> 3) & 0xFu;
   const std::uint32_t mant = c & 0x7u;
   if (exp == 0u) return static_cast<float>(mant) * (1.0f / 512.0f);
   return bits_to_float(((exp + 120u) << 23) | (mant << 20));
+#endif
 }
 
 H3_NVFP4_HD std::uint8_t encode_ue4m3(float x) {

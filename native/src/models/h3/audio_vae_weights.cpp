@@ -153,15 +153,15 @@ std::vector<float> pack_layout(const std::filesystem::path& checkpoint, Layout& 
   out.norm1 = pack.norm("pre_block.norm1", width);
   out.norm3 = pack.norm("pre_block.norm3", width);
   out.qkv = pack.qkv("pre_block.attn", width);
-  out.proj = pack.layer_linear("pre_block.proj", channels, width);
-  out.attn_proj = pack.layer_linear("pre_block.attn.proj", channels, channels);
-  out.norm2 = pack.norm("pre_block.norm2", channels);
-  out.norm_mlp = pack.norm("pre_block.mlp.norm", channels);
-  out.gate_up = pack.stack("pre_block.mlp.w0", "pre_block.mlp.w1", 2 * channels, channels);
-  out.down = pack.layer_linear("pre_block.mlp.w2", channels, 2 * channels);
-  out.mean_proj = pack.layer_conv("mean_proj", channels, channels, 1);
-  out.latents_mean = pack.tensor("latents_mean", {channels});
-  out.latents_std = pack.tensor("latents_std", {channels});
+  out.proj = pack.layer_linear("pre_block.proj", k_channels, width);
+  out.attn_proj = pack.layer_linear("pre_block.attn.proj", k_channels, k_channels);
+  out.norm2 = pack.norm("pre_block.norm2", k_channels);
+  out.norm_mlp = pack.norm("pre_block.mlp.norm", k_channels);
+  out.gate_up = pack.stack("pre_block.mlp.w0", "pre_block.mlp.w1", 2 * k_channels, k_channels);
+  out.down = pack.layer_linear("pre_block.mlp.w2", k_channels, 2 * k_channels);
+  out.mean_proj = pack.layer_conv("mean_proj", k_channels, k_channels, 1);
+  out.latents_mean = pack.tensor("latents_mean", {k_channels});
+  out.latents_std = pack.tensor("latents_std", {k_channels});
   out.weight_bytes = pack.host().size() * sizeof(float);
   return pack.take();
 }
@@ -272,8 +272,8 @@ bool load_decoder_host_into(DecoderHostModel& out, const std::filesystem::path& 
 
   queue_act("decoder.activation_post", out.act_post, ch);
   queue_or_convert(st, "decoder.conv_post.weight", {1, ch, 7}, dst_f32 + out.conv_post_weight, batch);
-  queue_or_convert(st, "latents_mean", {channels}, dst_f32 + out.latents_mean, batch);
-  queue_or_convert(st, "latents_std", {channels}, dst_f32 + out.latents_std, batch);
+  queue_or_convert(st, "latents_mean", {k_channels}, dst_f32 + out.latents_mean, batch);
+  queue_or_convert(st, "latents_std", {k_channels}, dst_f32 + out.latents_std, batch);
   return flush();
 }
 
@@ -303,7 +303,7 @@ DecoderLayout measure_decoder_layout(Math math) noexcept {
     return {reserve(static_cast<std::size_t>(ch)), reserve(static_cast<std::size_t>(ch)), reserve(12), reserve(12)};
   };
 
-  out.dec_in_proj = conv(2048, channels, 1);
+  out.dec_in_proj = conv(2048, k_channels, 1);
   out.conv_pre = conv(1024, 2048, 7);
   int ch = 1024;
   for (int i = 0; i < 7; ++i) {
@@ -323,8 +323,8 @@ DecoderLayout measure_decoder_layout(Math math) noexcept {
   }
   out.act_post = act(ch);
   out.conv_post_weight = reserve(static_cast<std::size_t>(ch) * 7);
-  out.latents_mean = reserve(static_cast<std::size_t>(channels));
-  out.latents_std = reserve(static_cast<std::size_t>(channels));
+  out.latents_mean = reserve(static_cast<std::size_t>(k_channels));
+  out.latents_std = reserve(static_cast<std::size_t>(k_channels));
   out.weight_bytes = elems * sizeof(float);
   return out;
 }

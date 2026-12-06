@@ -13,7 +13,7 @@ using namespace h3;
 
 int main() {
   return check::run("model_modulation", [] {
-    model::Request r = engine::read_request(check::data("p01/crush-05mp/request.safetensors"));
+    model::Request r = engine::request::read(check::data("p01/crush-05mp/request.safetensors"));
     const Safetensors steps(check::data("p01/crush-05mp/steps.safetensors"));
     const std::vector<layout::Segment>& segments = r.layout.segments;
 

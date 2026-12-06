@@ -55,7 +55,7 @@ void write_variant(const Safetensors& original, const fs::path& out, const std::
 }
 
 std::string error_after_path(const fs::path& file) {
-  const std::string message = check::error_of([&] { engine::read_request(file); });
+  const std::string message = check::error_of([&] { engine::request::read(file); });
   check::require(!message.empty(), "read_request accepted " + file.string());
   return message;
 }
@@ -67,12 +67,12 @@ void expect_read_error(const fs::path& file, const std::string& what, const std:
 }
 
 void check_round_trip(const fs::path& original_file, const fs::path& written_file, const model::Request& request) {
-  engine::write_request(request, written_file);
+  engine::request::write(request, written_file);
   const Safetensors original(original_file), written(written_file);
   check::require(original.names().size() == written.names().size(), original_file.string() + ": the written file has another set of tensors");
   for (const std::string& name : original.names())
     check::require(is_tensor_same(original.at(name), written.at(name)), original_file.string() + ": tensor " + name + " differs after write");
-  check::require(same(engine::read_request(written_file), request), original_file.string() + ": the fields differ after write → read");
+  check::require(same(engine::request::read(written_file), request), original_file.string() + ": the fields differ after write → read");
 }
 
 }  // namespace
@@ -97,8 +97,8 @@ int main() {
             std::vector<engine::Keyframe>{{0, z0, 1, k_lh, k_lw}, {4, z1, 1, k_lh, k_lw}}}) {
         enc.keyframes = kfs;
         const model::Request fl_req = engine::pack(enc, fl_in, fl_s);
-        engine::write_request(fl_req, written_file);
-        check::require(same(engine::read_request(written_file), fl_req),
+        engine::request::write(fl_req, written_file);
+        check::require(same(engine::request::read(written_file), fl_req),
                        "FL2VA request with Kind::cond round-trips bit-for-bit");
       }
       fl_s.keyframe_until = 0.9f;
@@ -108,20 +108,20 @@ int main() {
       h3_inputs fl_cfg = fl_in;
       fl_cfg.cfg_scale = 2.0f;
       const model::Request kf_req = engine::pack(enc, fl_cfg, fl_s);
-      engine::write_request(kf_req, written_file);
-      const model::Request kf_back = engine::read_request(written_file);
+      engine::request::write(kf_req, written_file);
+      const model::Request kf_back = engine::request::read(written_file);
       check::require(kf_back.keyframe_until == 0.9f && kf_back.cond_video_no_kf_rows == kf_req.cond_video_no_kf_rows &&
                          same(kf_back.layout_no_kf.positions, kf_req.layout_no_kf.positions) &&
                          same(kf_back.layout_uncond_no_kf.positions, kf_req.layout_uncond_no_kf.positions),
                      "layout_no_kf and layout_uncond_no_kf round-trip bit-for-bit");
       model::Request bad_neg = kf_req;
       bad_neg.cond_video_no_kf_rows = -1;
-      check::require(check::error_of([&] { engine::write_request(bad_neg, written_file); }).find("cond_video_no_kf_rows") !=
+      check::require(check::error_of([&] { engine::request::write(bad_neg, written_file); }).find("cond_video_no_kf_rows") !=
                          std::string::npos,
                      "negative cond_video_no_kf_rows rejected");
       model::Request bad_oob = kf_req;
       bad_oob.cond_video_no_kf_rows = int(bad_oob.cond_video.size() / model::video_in) + 1;
-      check::require(check::error_of([&] { engine::write_request(bad_oob, written_file); }).find("cond_video_no_kf_rows") !=
+      check::require(check::error_of([&] { engine::request::write(bad_oob, written_file); }).find("cond_video_no_kf_rows") !=
                          std::string::npos,
                      "out-of-bounds cond_video_no_kf_rows rejected");
       fs::remove(written_file);
@@ -134,12 +134,12 @@ int main() {
     for (const auto& dir : fs::directory_iterator(check::data("p01"))) {
       const fs::path file = dir.path() / "request.safetensors";
       if (!fs::exists(file)) continue;
-      check_round_trip(file, written_file, engine::read_request(file));
+      check_round_trip(file, written_file, engine::request::read(file));
       ++captures;
     }
     std::printf("round trip on %d capture(s)\n", captures);
 
-    const model::Request request = engine::read_request(crush);
+    const model::Request request = engine::request::read(crush);
     const Safetensors original(crush);
     check::require(request.audio_scale == 4.f, "audio_scale is 4");
     check::require(request.mask_video.size() == request.video.size() &&
@@ -159,8 +159,8 @@ int main() {
 
     model::Request unmasked = request;
     unmasked.mask_video.clear();
-    engine::write_request(unmasked, written_file);
-    check::require(same(engine::read_request(written_file), unmasked), "empty mask_video round-trips as empty");
+    engine::request::write(unmasked, written_file);
+    check::require(same(engine::request::read(written_file), unmasked), "empty mask_video round-trips as empty");
 
     for (const std::string& name : original.names()) {
       write_variant(original, written_file, name);
@@ -191,15 +191,15 @@ int main() {
     expect_read_error(written_file, "short noise_audio", {"noise_audio", "shape [32, 2, 121]"});
     model::Request broken = request;
     broken.step_noise_audio.pop_back();
-    check::require(check::error_of([&] { engine::write_request(broken, written_file); }).find("step_noise_audio") != std::string::npos,
+    check::require(check::error_of([&] { engine::request::write(broken, written_file); }).find("step_noise_audio") != std::string::npos,
                    "write names step_noise_audio when its count is wrong");
     broken = request;
     broken.noise_video.pop_back();
-    check::require(check::error_of([&] { engine::write_request(broken, written_file); }).find("noise_video") != std::string::npos,
+    check::require(check::error_of([&] { engine::request::write(broken, written_file); }).find("noise_video") != std::string::npos,
                    "write names noise_video when its size is wrong");
     broken = request;
     broken.layout.engine_row.pop_back();
-    check::require(!check::error_of([&] { engine::write_request(broken, written_file); }).empty(), "write refuses a layout without its engine rows");
+    check::require(!check::error_of([&] { engine::request::write(broken, written_file); }).empty(), "write refuses a layout without its engine rows");
 
     fs::remove(written_file);
   });

@@ -144,7 +144,7 @@ void check_reuse_rows(const layout::Layout& layout, int expected_rows, int expec
 
 int main() {
   return check::run("plan_make", [] {
-    const model::Request request = engine::read_request(check::data("p01/crush-05mp/request.safetensors"));
+    const model::Request request = engine::request::read(check::data("p01/crush-05mp/request.safetensors"));
     const layout::Layout& layout = request.layout;
     check::require(layout.rows == 19948, "crush has 19,948 rows");
     std::vector<std::int32_t> state(plan::state_bytes({}, layout, heads) / sizeof(std::int32_t));
@@ -180,7 +180,7 @@ int main() {
 
     // The dense order: kernel row r of every head is the engine row of ComfyUI row r, so the engine's positions gathered
     // through it are the capture's own, ComfyUI-ordered positions; the inverse undoes it.
-    const std::vector<std::int32_t> tables = plan::dense_order(layout, heads);
+    const std::vector<std::int32_t> tables = plan::dense::order(layout, heads);
     const std::size_t rows = layout.rows;
     check::require(tables.size() == state.size(), "dense_order fills exactly state_bytes");
     const Safetensors original(check::data("p01/crush-05mp/request.safetensors"));
@@ -204,11 +204,11 @@ int main() {
     check::require(first.order == state.data() && first.inverse == state.data() + std::size_t(heads) * rows, "the plan points into the state, order then inverse");
     layout::Layout repeated = layout;
     repeated.engine_row[1] = repeated.engine_row[0];
-    check::require(!check::error_of([&] { plan::dense_order(repeated, heads); }).empty(), "an engine order that is not a permutation throws");
+    check::require(!check::error_of([&] { plan::dense::order(repeated, heads); }).empty(), "an engine order that is not a permutation throws");
 
     // Spark's row order is the one Spark itself used on this render: S1-01's dumped permutation (ComfyUI row of each
     // Spark row), the guide and target video first.
-    const plan::SparkOrder spark_rows = plan::spark_order(layout);
+    const plan::SparkOrder spark_rows = plan::spark::order(layout);
     const Safetensors spark_layout(check::data("S1-01/published/spark-layout/crush-05mp.safetensors"));
     const auto* dumped = reinterpret_cast<const std::int32_t*>(spark_layout.at("permutation").data);
     check::require(spark_rows.sparse_rows == 16500 && std::equal(spark_rows.rows.begin(), spark_rows.rows.end(), dumped),

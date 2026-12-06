@@ -123,7 +123,7 @@ class Scratch {
 int main(int argc, char** argv) {
   try {
     const Options options = parse(argc, argv);
-    const model::Request base = engine::read_request(options.request);
+    const model::Request base = engine::request::read(options.request);
     const Safetensors reference(options.steps);
     const int steps = int(base.sigmas.size()) - 1;
     if (options.bar_step.size() != 1 && int(options.bar_step.size()) != steps) throw std::runtime_error("--bar-step takes one value or one per step (" + std::to_string(steps) + ")");
@@ -157,7 +157,7 @@ int main(int argc, char** argv) {
       forced.audio = take(reference, at + "x_audio", base.audio.size());
 
       forced.sigmas = {base.sigmas[step], 0.f};
-      engine::write_request(forced, scratch.path());
+      engine::request::write(forced, scratch.path());
       const Engine::Render render = engine.render(scratch.path());
       std::vector<float> next = render.video;
       const float sigma_next = base.sigmas[step + 1];

@@ -439,6 +439,6 @@ inline RenderJob parse_render_json(std::string_view json_body) {
   return job;
 }
 
-int run_serve(const ServeConfig& cfg);
+int serve(const ServeConfig& cfg);
 
 }

@@ -296,7 +296,7 @@ std::size_t cfg_vram_bytes(const Request& request, const plan::Settings& attenti
       measure_cfg_arena(u_req, attention, steps, int(request.text_uncond.size() / text_dim), floats, range_count, u_state);
   const std::size_t u_reblock_stage = max_over_layouts(u_req, false, [&](const layout::Layout& lay) {
     return (attention.variant == plan::Variant::spark && plan::scratch_bytes(attention, lay, heads) > 0)
-               ? std::size_t(heads) * plan::spark_sparse_rows(lay) * sizeof(std::int32_t)
+               ? std::size_t(heads) * plan::spark::sparse_rows(lay) * sizeof(std::int32_t)
                : std::size_t(0);
   });
   return arena_b + u_reblock_stage;

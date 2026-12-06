@@ -352,32 +352,9 @@ __device__ __forceinline__ void scores_nvfp4(std::uint32_t kt, const std::uint32
   }
 }
 
-__device__ __forceinline__ void accumulate_pv_fp8(const float (&p)[8][4], std::uint32_t v, int lane,
-                                                  std::uint32_t (&o16)[16][2]) {
-  std::uint32_t a[2][4];
-#pragma unroll
-  for (int kk = 0; kk < 2; ++kk) {
-    const int n = 4 * kk;
-    a[kk][0] = pack_e4m3(p[n][0], p[n][1], p[n + 1][0], p[n + 1][1]);
-    a[kk][1] = pack_e4m3(p[n][2], p[n][3], p[n + 1][2], p[n + 1][3]);
-    a[kk][2] = pack_e4m3(p[n + 2][0], p[n + 2][1], p[n + 3][0], p[n + 3][1]);
-    a[kk][3] = pack_e4m3(p[n + 2][2], p[n + 2][3], p[n + 3][2], p[n + 3][3]);
-  }
-  std::uint32_t b[2][4];
-  ldsm4(b[0], v + swizzle64(lane & 7, lane >> 3));
-#pragma unroll
-  for (int nt = 0; nt < 16; ++nt) {
-    const int cur = nt & 1;
-    if (nt + 1 < 16) ldsm4(b[cur ^ 1], v + swizzle64((nt + 1) * 8 + (lane & 7), lane >> 3));
-    mma_e4m3_f16(o16[nt], a[0], b[cur][0], b[cur][1]);
-    mma_e4m3_f16(o16[nt], a[1], b[cur][2], b[cur][3]);
-  }
-}
-
 __device__ __forceinline__ void softmax_and_pv_fp4(const float (&t)[8][4], const float (&q_eff)[2], unsigned live_q,
                                                    float pv_tau, std::uint32_t v, const std::uint32_t* vsf, int lane,
                                                    float (&m)[2], float (&l)[2], float (&o)[16][4]) {
-  const int t4 = lane & 3;
   float b0_lo = fmaxf(fmaxf(fmaxf(t[0][0], t[0][1]), fmaxf(t[1][0], t[1][1])),
                       fmaxf(fmaxf(t[2][0], t[2][1]), fmaxf(t[3][0], t[3][1])));
   float b0_hi = fmaxf(fmaxf(fmaxf(t[4][0], t[4][1]), fmaxf(t[5][0], t[5][1])),
@@ -451,26 +428,7 @@ __device__ __forceinline__ void softmax_and_pv_fp4(const float (&t)[8][4], const
   l[0] += sum0;
   l[1] += sum1;
 
-  const std::uint32_t my_lo = (t4 & 1) ? std::uint32_t(sf1_lo) : std::uint32_t(sf0_lo);
-  const std::uint32_t my_hi = (t4 & 1) ? std::uint32_t(sf1_hi) : std::uint32_t(sf0_hi);
-  const std::uint32_t ot_lo = __shfl_xor_sync(0xffffffffu, my_lo, 2);
-  const std::uint32_t ot_hi = __shfl_xor_sync(0xffffffffu, my_hi, 2);
-  const std::uint32_t b0 = (t4 & 2) ? ot_lo : my_lo;
-  const std::uint32_t b1 = (t4 & 2) ? my_lo : ot_lo;
-  const std::uint32_t b2 = (t4 & 2) ? ot_hi : my_hi;
-  const std::uint32_t b3 = (t4 & 2) ? my_hi : ot_hi;
-  const std::uint32_t sfa_p = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-
-  const int sfb_l = sf_b_row(lane);
-#pragma unroll
-  for (int ni2 = 0; ni2 < 8; ++ni2) {
-    const int cur = ni2 & 1;
-    if (ni2 + 1 < 8) ldsm4(vb[cur ^ 1], v + v_off0 + std::uint32_t((ni2 + 1) * 16 * k_vt_row_bytes));
-    const std::uint32_t sfb0 = vsf[ni2 * 16 + sfb_l];
-    const std::uint32_t sfb1 = vsf[ni2 * 16 + 8 + sfb_l];
-    mma_nvfp4(o[2 * ni2], a, vb[cur][0], vb[cur][1], sfa_p, sfb0);
-    mma_nvfp4(o[2 * ni2 + 1], a, vb[cur][2], vb[cur][3], sfa_p, sfb1);
-  }
+  accumulate_pv_fp4(a, vb, v, v_off0, vsf, sf0_lo, sf0_hi, sf1_lo, sf1_hi, lane, o);
 }
 
 template <Fp4PvMode PvMode, int Warps, int Stages>
@@ -708,32 +666,9 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
   if constexpr (T::has_f16_buf) {
     if (acc_n > 0) flush_f16(o16, o);
   }
-
-#pragma unroll
-  for (int r = 0; r < 2; ++r) {
-    l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1);
-    l[r] += __shfl_xor_sync(0xffffffffu, l[r], 2);
-  }
-#pragma unroll
-  for (int rr = 0; rr < 2; ++rr) {
-    const int r = row0 + gid + 8 * rr, e = r < p.rows ? p.order[std::size_t(h) * p.rows + r] : -1;
-    if (e < 0 || e >= p.src.queries) continue;
-    const float inv = 1.f / fmaxf(l[rr], 1e-30f);
-    __nv_bfloat16* dst = p.out + std::size_t(e) * (p.heads * head_dim) + h * head_dim + 2 * t4;
-#pragma unroll
-    for (int nt = 0; nt < 16; ++nt) {
-      const int d = nt * 8 + 2 * t4;
-      const float2 vs = *reinterpret_cast<const float2*>(p.ops.v_scale + h * head_dim + d);
-      float y0 = o[nt][2 * rr] * inv * vs.x;
-      float y1 = o[nt][2 * rr + 1] * inv * vs.y;
-      if constexpr (PvMode == Fp4PvMode::fp4) {
-        const float2 vm = *reinterpret_cast<const float2*>(p.ops.v_mean + h * head_dim + d);
-        y0 += vm.x;
-        y1 += vm.y;
-      }
-      *reinterpret_cast<__nv_bfloat162*>(dst + nt * 8) = __floats2bfloat162_rn(y0, y1);
-    }
-  }
+  store_dense_output<true, PvMode == Fp4PvMode::fp4>(
+      o, l, row0, gid, t4, h, p.rows, p.src.queries, p.heads, p.order, p.out,
+      [&](int d) { return *reinterpret_cast<const float2*>(p.ops.v_scale + h * head_dim + d); }, p.ops.v_mean);
 }
 
 template <Fp4PvMode PvMode, int Warps, int Stages>

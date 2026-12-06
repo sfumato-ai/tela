@@ -195,7 +195,7 @@ int main() {
       e.prompt = make_prompt(30);
       const model::Request r = engine::pack(e, in, s);
       const engine::Prompt neg = make_prompt(12);
-      const layout::Layout ul = engine::pack_uncond_layout(r.layout, neg);
+      const layout::Layout ul = engine::build_uncond_layout(r.layout, neg);
       check::require(ul.rows == r.layout.rows - 30 + 12, "CFG uncond layout row count mismatch");
       check::require(ul.segments[0].end == 12 && ul.segments[1].kind == layout::Kind::video,
                      "CFG uncond layout segments mismatch");

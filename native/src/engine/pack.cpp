@@ -194,8 +194,8 @@ std::span<const Sheet> encoded_sheets(const Encoded& e) {
 void set_cfg_fields(model::Request& r, const Encoded& e, float cfg_scale) {
   if (cfg_scale > 1.0f && !e.prompt_neg.states.empty()) {
     r.text_uncond = e.prompt_neg.states;
-    r.layout_uncond = pack_uncond_layout(r.layout, e.prompt_neg);
-    if (r.layout_no_kf.rows > 0) r.layout_uncond_no_kf = pack_uncond_layout(r.layout_no_kf, e.prompt_neg);
+    r.layout_uncond = build_uncond_layout(r.layout, e.prompt_neg);
+    if (r.layout_no_kf.rows > 0) r.layout_uncond_no_kf = build_uncond_layout(r.layout_no_kf, e.prompt_neg);
     r.cfg_scale = cfg_scale;
   }
 }
@@ -773,12 +773,12 @@ WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const 
   return ctx;
 }
 
-layout::Layout pack_uncond_layout(const layout::Layout& cond_layout, const Prompt& prompt_neg) {
+layout::Layout build_uncond_layout(const layout::Layout& cond_layout, const Prompt& prompt_neg) {
   if (cond_layout.segments.empty() || cond_layout.segments.front().kind != Kind::text)
-    fail("pack_uncond_layout: conditional layout must begin with a text segment");
+    fail("build_uncond_layout: conditional layout must begin with a text segment");
   const int neg_rows = int(prompt_neg.tags.size());
   if (neg_rows <= 0 || prompt_neg.states.size() != std::size_t(neg_rows) * model::text_dim)
-    fail("pack_uncond_layout: negative prompt needs positive rows and 5120-wide states");
+    fail("build_uncond_layout: negative prompt needs positive rows and 5120-wide states");
   const int cond_text_rows = cond_layout.segments.front().end - cond_layout.segments.front().begin;
   const double delta_t = double(neg_rows - cond_text_rows);
 

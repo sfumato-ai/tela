@@ -223,7 +223,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
                                         b.attn, stream);
   } else {
     const void* spark_state = static_cast<const char*>(b.plan_state) + plan::dense_state_bytes(*at.layout, heads);
-    const plan::SparkTables st = plan::spark_tables(*at.layout, heads, spark_state);
+    const plan::SparkTables st = plan::spark::tables(*at.layout, heads, spark_state);
     const std::size_t perm_stride = round_up(std::size_t(heads) * st.sparse_rows * 4, std::size_t(256));
     auto* query_perm = static_cast<std::int32_t*>(b.plan_scratch);
     auto* key_perm = reinterpret_cast<std::int32_t*>(static_cast<char*>(b.plan_scratch) + perm_stride);
@@ -488,8 +488,8 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
     out.attn_ws = attn::chunked::dense_workspace_bytes(precision.dense, rows, heads);
     if (attention.variant == plan::Variant::spark) {
       const int sparse_n = layout_uncond
-                               ? std::max(plan::spark_sparse_rows(layout), plan::spark_sparse_rows(*layout_uncond))
-                               : plan::spark_sparse_rows(layout);
+                               ? std::max(plan::spark::sparse_rows(layout), plan::spark::sparse_rows(*layout_uncond))
+                               : plan::spark::sparse_rows(layout);
       out.attn_ws = std::max(out.attn_ws, attn::chunked::spark_workspace_bytes(rows, sparse_n, heads));
     }
   } else {

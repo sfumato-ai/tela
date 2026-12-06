@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/check.h"
+#include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
 
 #include <cuda_bf16.h>
@@ -16,9 +17,7 @@ __device__ __forceinline__ std::uint32_t to_smem(const void* p) {
   return static_cast<std::uint32_t>(__cvta_generic_to_shared(p));
 }
 
-__device__ __forceinline__ void cp_async16(std::uint32_t dst, const void* src) {
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(src));
-}
+using h3::l2::cp_async16;
 
 __device__ __forceinline__ void cp_async16_z(std::uint32_t dst, const void* src, int src_bytes) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "r"(src_bytes));
@@ -172,48 +171,141 @@ __device__ __forceinline__ void flush_f16(std::uint32_t (&o16)[N][2], float (&o)
   }
 }
 
-inline bool device_has_fp8() {
+template <bool ClampDen, bool AddMean, class ScaleFn>
+__device__ __forceinline__ void store_dense_output(const float (&o)[16][4], float (&l)[2], int row0, int gid, int t4,
+                                                   int h, int rows, int queries, int heads, const std::int32_t* order,
+                                                   __nv_bfloat16* out, ScaleFn v_scale2, const float* v_mean = nullptr) {
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1);
+    l[r] += __shfl_xor_sync(0xffffffffu, l[r], 2);
+  }
+#pragma unroll
+  for (int rr = 0; rr < 2; ++rr) {
+    const int r = row0 + gid + 8 * rr, e = r < rows ? order[std::size_t(h) * rows + r] : -1;
+    if (e < 0 || e >= queries) continue;
+    const float inv = ClampDen ? (1.f / fmaxf(l[rr], 1e-30f)) : (1.f / l[rr]);
+    __nv_bfloat16* dst = out + std::size_t(e) * (heads * 128) + h * 128 + 2 * t4;
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+      const int d = nt * 8 + 2 * t4;
+      const float2 vs = v_scale2(d);
+      float y0 = o[nt][2 * rr] * inv * vs.x;
+      float y1 = o[nt][2 * rr + 1] * inv * vs.y;
+      if constexpr (AddMean) {
+        const float2 vm = *reinterpret_cast<const float2*>(v_mean + h * 128 + d);
+        y0 += vm.x;
+        y1 += vm.y;
+      }
+      *reinterpret_cast<__nv_bfloat162*>(dst + nt * 8) = __floats2bfloat162_rn(y0, y1);
+    }
+  }
+}
+
+__device__ __forceinline__ void accumulate_pv_fp8(const float (&p)[8][4], std::uint32_t v, int lane,
+                                                  std::uint32_t (&o16)[16][2]) {
+  std::uint32_t a[2][4];
+#pragma unroll
+  for (int kk = 0; kk < 2; ++kk) {
+    const int n = 4 * kk;
+    a[kk][0] = pack_e4m3(p[n][0], p[n][1], p[n + 1][0], p[n + 1][1]);
+    a[kk][1] = pack_e4m3(p[n][2], p[n][3], p[n + 1][2], p[n + 1][3]);
+    a[kk][2] = pack_e4m3(p[n + 2][0], p[n + 2][1], p[n + 3][0], p[n + 3][1]);
+    a[kk][3] = pack_e4m3(p[n + 2][2], p[n + 2][3], p[n + 3][2], p[n + 3][3]);
+  }
+  std::uint32_t b[2][4];
+  ldsm4(b[0], v + swizzle64(lane & 7, lane >> 3));
+#pragma unroll
+  for (int nt = 0; nt < 16; ++nt) {
+    const int cur = nt & 1;
+    if (nt + 1 < 16) ldsm4(b[cur ^ 1], v + swizzle64((nt + 1) * 8 + (lane & 7), lane >> 3));
+    mma_e4m3_f16(o16[nt], a[0], b[cur][0], b[cur][1]);
+    mma_e4m3_f16(o16[nt], a[1], b[cur][2], b[cur][3]);
+  }
+}
+
+template <int o_ntiles>
+__device__ __forceinline__ void online_softmax_rescale(const float (&s)[8][4], float scale_log2, float (&m)[2],
+                                                       float (&l)[2], float (&o)[o_ntiles][4]) {
+  float top[2] = {-3e38f, -3e38f};
+#pragma unroll
+  for (int nt = 0; nt < 8; ++nt) {
+    top[0] = fmaxf(top[0], fmaxf(s[nt][0], s[nt][1]));
+    top[1] = fmaxf(top[1], fmaxf(s[nt][2], s[nt][3]));
+  }
+  bool up[2];
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    top[r] = fmaxf(top[r], __shfl_xor_sync(0xffffffffu, top[r], 1));
+    top[r] = fmaxf(top[r], __shfl_xor_sync(0xffffffffu, top[r], 2));
+    top[r] *= scale_log2;
+    up[r] = top[r] > m[r];
+  }
+  if (__any_sync(0xffffffffu, up[0] || up[1])) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const float alpha = up[r] ? ex2(m[r] - top[r]) : 1.f;
+      m[r] = up[r] ? top[r] : m[r];
+      l[r] *= alpha;
+#pragma unroll
+      for (int nt = 0; nt < o_ntiles; ++nt) {
+        o[nt][2 * r] *= alpha;
+        o[nt][2 * r + 1] *= alpha;
+      }
+    }
+  }
+}
+
+template <auto Pack2>
+__device__ __forceinline__ void pack_p_chunk(const float (&s)[8][4], int kk, float scale_log2, float ref0, float ref1,
+                                             float (&sum)[2], std::uint32_t (&pa)[4]) {
+  const int n0 = 2 * kk, n1 = n0 + 1;
+  const float p00 = ex2(fmaf(s[n0][0], scale_log2, ref0));
+  const float p01 = ex2(fmaf(s[n0][1], scale_log2, ref0));
+  const float p02 = ex2(fmaf(s[n0][2], scale_log2, ref1));
+  const float p03 = ex2(fmaf(s[n0][3], scale_log2, ref1));
+  const float p10 = ex2(fmaf(s[n1][0], scale_log2, ref0));
+  const float p11 = ex2(fmaf(s[n1][1], scale_log2, ref0));
+  const float p12 = ex2(fmaf(s[n1][2], scale_log2, ref1));
+  const float p13 = ex2(fmaf(s[n1][3], scale_log2, ref1));
+  sum[0] += p00 + p01;
+  sum[0] += p10 + p11;
+  sum[1] += p02 + p03;
+  sum[1] += p12 + p13;
+  pa[0] = Pack2(p00, p01);
+  pa[1] = Pack2(p02, p03);
+  pa[2] = Pack2(p10, p11);
+  pa[3] = Pack2(p12, p13);
+}
+
+template <auto Pred>
+inline bool device_has_cap() {
   static std::atomic<std::uint64_t> checked{0}, has_mask{0};
   int dev = 0;
   CUDA_CHECK(cudaGetDevice(&dev));
+  auto query = [&]() {
+    int major = 0, minor = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+    return Pred(major * 10 + minor);
+  };
   if (dev >= 0 && dev < 64) {
     const std::uint64_t bit = 1ull << dev;
     if ((checked.load(std::memory_order_acquire) & bit) == 0) {
-      int major = 0, minor = 0;
-      CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-      CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-      if (major * 10 + minor >= 89) has_mask.fetch_or(bit, std::memory_order_relaxed);
+      if (query()) has_mask.fetch_or(bit, std::memory_order_relaxed);
       checked.fetch_or(bit, std::memory_order_release);
     }
     return (has_mask.load(std::memory_order_acquire) & bit) != 0;
   }
-  int major = 0, minor = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-  return major * 10 + minor >= 89;
+  return query();
+}
+
+inline bool device_has_fp8() {
+  return device_has_cap<[](int cc) { return cc >= 89; }>();
 }
 
 inline bool device_has_fp4() {
-  static std::atomic<std::uint64_t> checked{0}, has_mask{0};
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  if (dev >= 0 && dev < 64) {
-    const std::uint64_t bit = 1ull << dev;
-    if ((checked.load(std::memory_order_acquire) & bit) == 0) {
-      int major = 0, minor = 0;
-      CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-      CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-      const int cc = major * 10 + minor;
-      if (cc == 120 || cc == 121) has_mask.fetch_or(bit, std::memory_order_relaxed);
-      checked.fetch_or(bit, std::memory_order_release);
-    }
-    return (has_mask.load(std::memory_order_acquire) & bit) != 0;
-  }
-  int major = 0, minor = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-  const int cc = major * 10 + minor;
-  return cc == 120 || cc == 121;
+  return device_has_cap<[](int cc) { return cc == 120 || cc == 121; }>();
 }
 
 using h3::kernels::configure_smem;

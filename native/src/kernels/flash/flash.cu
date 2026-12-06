@@ -307,61 +307,6 @@ __device__ __forceinline__ void compute_qk(uint32_t k_smem, const uint32_t (&qa)
   }
 }
 
-template <int o_ntiles>
-__device__ __forceinline__ void online_softmax_rescale(const float (&s)[8][4], float scale_log2, float (&m)[2],
-                                                       float (&l)[2], float (&o)[o_ntiles][4]) {
-  float top[2] = {-3e38f, -3e38f};
-#pragma unroll
-  for (int nt = 0; nt < 8; ++nt) {
-    top[0] = fmaxf(top[0], fmaxf(s[nt][0], s[nt][1]));
-    top[1] = fmaxf(top[1], fmaxf(s[nt][2], s[nt][3]));
-  }
-  bool up[2];
-#pragma unroll
-  for (int r = 0; r < 2; ++r) {
-    top[r] = fmaxf(top[r], __shfl_xor_sync(0xffffffffu, top[r], 1));
-    top[r] = fmaxf(top[r], __shfl_xor_sync(0xffffffffu, top[r], 2));
-    top[r] *= scale_log2;
-    up[r] = top[r] > m[r];
-  }
-  if (__any_sync(0xffffffffu, up[0] || up[1])) {
-#pragma unroll
-    for (int r = 0; r < 2; ++r) {
-      const float alpha = up[r] ? ex2(m[r] - top[r]) : 1.f;
-      m[r] = up[r] ? top[r] : m[r];
-      l[r] *= alpha;
-#pragma unroll
-      for (int nt = 0; nt < o_ntiles; ++nt) {
-        o[nt][2 * r] *= alpha;
-        o[nt][2 * r + 1] *= alpha;
-      }
-    }
-  }
-}
-
-template <class T>
-__device__ __forceinline__ void pack_p_chunk(const float (&s)[8][4], int kk, float scale_log2, float ref0, float ref1,
-                                             float (&sum)[2], uint32_t (&pa)[4]) {
-  using Tr = Traits<T>;
-  const int n0 = 2 * kk, n1 = n0 + 1;
-  const float p00 = ex2(fmaf(s[n0][0], scale_log2, ref0));
-  const float p01 = ex2(fmaf(s[n0][1], scale_log2, ref0));
-  const float p02 = ex2(fmaf(s[n0][2], scale_log2, ref1));
-  const float p03 = ex2(fmaf(s[n0][3], scale_log2, ref1));
-  const float p10 = ex2(fmaf(s[n1][0], scale_log2, ref0));
-  const float p11 = ex2(fmaf(s[n1][1], scale_log2, ref0));
-  const float p12 = ex2(fmaf(s[n1][2], scale_log2, ref1));
-  const float p13 = ex2(fmaf(s[n1][3], scale_log2, ref1));
-  sum[0] += p00 + p01;
-  sum[0] += p10 + p11;
-  sum[1] += p02 + p03;
-  sum[1] += p12 + p13;
-  pa[0] = Tr::pack2(p00, p01);
-  pa[1] = Tr::pack2(p02, p03);
-  pa[2] = Tr::pack2(p10, p11);
-  pa[3] = Tr::pack2(p12, p13);
-}
-
 template <int D, int k_iters, int o_ntiles, class T>
 __device__ __forceinline__ void accumulate_pv_interleaved(uint32_t v_smem, const float (&s)[8][4], float scale_log2,
                                                           const float (&m)[2], float (&l)[2], int v_key_in_16,
@@ -388,7 +333,7 @@ __device__ __forceinline__ void accumulate_pv_interleaved(uint32_t v_smem, const
         ldsm4_t(b[bcur ^ 1], v_smem + swizzle<D>(16 * nkk + v_key_in_16, 2 * ndp + v_chunk_half));
       }
       if (dp == 0 && kk + 1 < 4) {
-        pack_p_chunk<T>(s, kk + 1, scale_log2, ref0, ref1, sum, pa[pcur ^ 1]);
+        pack_p_chunk<Traits<T>::pack2>(s, kk + 1, scale_log2, ref0, ref1, sum, pa[pcur ^ 1]);
       }
       Tr::mma(o[2 * dp], pa[pcur], b[bcur][0], b[bcur][1]);
       Tr::mma(o[2 * dp + 1], pa[pcur], b[bcur][2], b[bcur][3]);
@@ -624,7 +569,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
       online_softmax_rescale<o_ntiles>(s, scale_log2, m, l, o);
       uint32_t pa0[4];
       float sum[2] = {0.f, 0.f};
-      pack_p_chunk<T>(s, 0, scale_log2, -m[0], -m[1], sum, pa0);
+      pack_p_chunk<Traits<T>::pack2>(s, 0, scale_log2, -m[0], -m[1], sum, pa0);
       accumulate_pv_interleaved<D, k_iters, o_ntiles, T>(cur + half_bytes, s, scale_log2, m, l, v_key_in_16,
                                                          v_chunk_half, pa0, sum, o);
       slot = (slot + 1 == stages) ? 0 : (slot + 1);
@@ -649,7 +594,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
       online_softmax_rescale<o_ntiles>(s, scale_log2, m, l, o);
       uint32_t pa0[4];
       float sum[2] = {0.f, 0.f};
-      pack_p_chunk<T>(s, 0, scale_log2, -m[0], -m[1], sum, pa0);
+      pack_p_chunk<Traits<T>::pack2>(s, 0, scale_log2, -m[0], -m[1], sum, pa0);
 
       cp_wait<1>();
       __syncthreads();

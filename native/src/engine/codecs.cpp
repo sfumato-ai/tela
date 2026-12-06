@@ -708,14 +708,14 @@ Sound Codecs::encode_sound(const h3_inputs& in, const Geometry& g, Arena& arena,
     impl_->release_transient_audio();
     return Sound{std::move(latents[0]), std::move(latents[1]), ref_crop.steps, tgt_crop.steps};
   }
-  const int total_steps = g.sound_samples / audio_vae::step_samples;
+  const int total_steps = g.sound_samples / audio_vae::k_step_samples;
   ensure_arena(arena, audio_vae::scratch_bytes(aud, total_steps));
   std::vector<float> full = audio_vae::encode(aud, wave, {0, total_steps}, arena.at(0), stream);
   impl_->release_transient_audio();
   if (total_steps != g.audio_t) {
-    std::vector<float> sliced(std::size_t(audio_vae::channels) * audio_vae::streams * g.audio_t, 0.f);
+    std::vector<float> sliced(std::size_t(audio_vae::k_channels) * audio_vae::k_streams * g.audio_t, 0.f);
     const int keep_steps = std::min(total_steps, g.audio_t);
-    for (int c = 0; c < audio_vae::channels * audio_vae::streams; ++c)
+    for (int c = 0; c < audio_vae::k_channels * audio_vae::k_streams; ++c)
       std::copy_n(full.data() + std::size_t(c) * total_steps, keep_steps, sliced.data() + std::size_t(c) * g.audio_t);
     full = std::move(sliced);
   }
@@ -881,8 +881,8 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
     }
     ensure_arena(arena, audio_vae::decode_scratch_bytes(dec, request.audio_t));
     out.audio = audio_vae::decode(dec, z.data(), request.audio_t, arena.at(0), stream);
-    out.audio_rate = audio_vae::sample_rate;
-    const std::size_t target_samples = std::size_t(std::nearbyint(out.frame_count / 24.0 * audio_vae::sample_rate));
+    out.audio_rate = audio_vae::k_sample_rate;
+    const std::size_t target_samples = std::size_t(std::nearbyint(out.frame_count / 24.0 * audio_vae::k_sample_rate));
     if (out.audio.size() > target_samples * 2) out.audio.resize(target_samples * 2);
     return out;
   }

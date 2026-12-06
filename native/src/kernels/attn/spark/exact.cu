@@ -519,16 +519,7 @@ __global__ void __launch_bounds__(threads, min_blocks) exact_sparse_kernel(const
   const std::uint32_t* my_bits = pm.unrouted + tile_of_head * words;
   const int groups = (pm.tiles + tile - 1) / tile;
   const std::size_t h_groups = std::size_t(h) * (pm.padded / tile);
-  auto find_summary = [&](int start) -> int {
-    for (int g = start; g < groups; ++g) {
-      const int sb = g * tile, word = g * 2;
-      std::uint32_t w0 = lane == 0 ? my_bits[word] : 0u;
-      std::uint32_t w1 = lane == 0 && sb + 32 < pm.tiles ? my_bits[word + 1] : 0u;
-      if (__shfl_sync(0xffffffffu, w0 | w1, 0) != 0u) return g;
-    }
-    return groups;
-  };
-  int group = find_summary(0);
+  int group = next_summary_group(my_bits, 0, groups, pm.tiles, lane);
   if (group < groups) {
     const std::size_t g_off = std::size_t(h) * pm.padded + group * tile;
     copy_tile(pm.summary_k + g_off * head_dim, pm.summary_v + (h_groups + group) * tile_bytes,
@@ -540,7 +531,7 @@ __global__ void __launch_bounds__(threads, min_blocks) exact_sparse_kernel(const
   while (group < groups) {
     wait_copies<0>();
     __syncthreads();
-    const int n_group = find_summary(group + 1);
+    const int n_group = next_summary_group(my_bits, group + 1, groups, pm.tiles, lane);
     if (n_group < groups) {
       const std::size_t g_off = std::size_t(h) * pm.padded + n_group * tile;
       copy_tile(pm.summary_k + g_off * head_dim, pm.summary_v + (h_groups + n_group) * tile_bytes,

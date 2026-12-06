@@ -122,7 +122,7 @@ void test_sparse_pack_and_spark() {
               "target video RoPE must stay unchanged");
   }
 
-  const plan::SparkOrder spark = plan::spark_order(sparse_req.layout);
+  const plan::SparkOrder spark = plan::spark::order(sparse_req.layout);
   require(int(spark.rows.size()) == sparse_req.layout.rows, "spark order covers all rows");
   require(spark.sparse_rows == (sv.end - sv.begin) + g_kept, "spark sparse_rows = target video + kept guide");
 }

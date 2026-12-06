@@ -75,7 +75,7 @@ void gate_slice(const linear::Gate& gate, const __nv_bfloat16* delta, int row_be
 
 std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows, int cols,
                                  linear::Input input = linear::Input::plain, bool gated = true);
-std::size_t branch_down_scratch_bytes(std::span<const Factors> factors, int rows);
+std::size_t down_scratch_bytes(std::span<const Factors> factors, int rows);
 int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
                 void* scratch, linear::SwiGLUBranch* out, int max_out, cudaStream_t stream);
 void branch(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,

@@ -59,6 +59,6 @@ WindowPackContext pack_windows(const Encoded& encoded, const h3_inputs& inputs, 
                                const WindowPlan& plan, bool is_window_rope_global,
                                std::span<const Prompt> window_prompts = {});
 
-layout::Layout pack_uncond_layout(const layout::Layout& cond_layout, const Prompt& prompt_neg);
+layout::Layout build_uncond_layout(const layout::Layout& cond_layout, const Prompt& prompt_neg);
 
 }

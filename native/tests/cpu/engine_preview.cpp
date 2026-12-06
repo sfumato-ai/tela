@@ -125,27 +125,27 @@ void test_latent_to_rgb_matrix() {
 }
 
 void test_grid_and_resize() {
-  const cli::PreviewGrid portrait = cli::preview_grid(46, 82, 120, 34);
+  const cli::PreviewGrid portrait = cli::fit_preview_grid(46, 82, 120, 34);
   require(portrait.rows == 20 && portrait.cols >= 16 && portrait.cols <= 44, "wide portrait expands to 20 rows");
   const double p_ratio = double(portrait.px_w()) / double(portrait.px_h());
   require(std::abs(p_ratio - (46.0 / 82.0)) < 0.04, "portrait aspect preserved");
 
-  const cli::PreviewGrid dama = cli::preview_grid(68, 92, 96, 34);
+  const cli::PreviewGrid dama = cli::fit_preview_grid(68, 92, 96, 34);
   require(dama.rows == 20 && dama.cols == 30 && dama.cols + 2 + 56 <= 96, "3:4 portrait on 96x34 -> 30x40 px");
 
-  const cli::PreviewGrid square = cli::preview_grid(64, 64, 120, 34);
+  const cli::PreviewGrid square = cli::fit_preview_grid(64, 64, 120, 34);
   require(square.rows == 20 && square.cols == 40, "square on wide terminal -> 40x40 px");
 
-  const cli::PreviewGrid landscape = cli::preview_grid(82, 46, 120, 34);
+  const cli::PreviewGrid landscape = cli::fit_preview_grid(82, 46, 120, 34);
   require(landscape.rows >= 12 && landscape.rows <= 20 && landscape.cols >= 42 && landscape.cols <= 44,
           "wide landscape fits within 44 cols");
   const double l_ratio = double(landscape.px_w()) / double(landscape.px_h());
   require(std::abs(l_ratio - (82.0 / 46.0)) < 0.04, "landscape aspect preserved");
 
-  const cli::PreviewGrid compact = cli::preview_grid(46, 82, 80, 24);
+  const cli::PreviewGrid compact = cli::fit_preview_grid(46, 82, 80, 24);
   require(compact.rows <= 14 && compact.cols + 2 + 56 <= 80, "80x24 terminal stays compact");
 
-  const cli::PreviewGrid narrow = cli::preview_grid(82, 46, 74);
+  const cli::PreviewGrid narrow = cli::fit_preview_grid(82, 46, 74);
   require(narrow.cols + 2 + 56 <= 74, "narrow terminal shrinks preview to prevent wrap");
 
   std::vector<std::uint8_t> src = {
@@ -342,7 +342,7 @@ void test_full_hud_layout() {
   require(std::abs(cli::effective_tops(30310, 3500.0, false, 0.2f) - ((1168.0 + 1317.0 * 0.24) / 3.5)) < 1e-4, "effective Spark TOPS at 0.92 MP");
   require(std::abs(cli::effective_tops(30310, 5300.0, true, 0.2f) - ((1168.0 + 1317.0) / 5.3)) < 1e-4, "effective Dense TOPS at 0.92 MP");
 
-  const cli::PreviewGrid grid = cli::preview_grid(46, 82, 100);
+  const cli::PreviewGrid grid = cli::fit_preview_grid(46, 82, 100);
   const auto ph = cli::make_placeholder_rgb(grid.px_w(), grid.px_h());
 
   cli::HudSnapshot s;
@@ -400,7 +400,7 @@ void test_full_hud_layout() {
   s.stream_bytes = std::size_t(7) * 1000 * 1000 * 1000;
   s.vram_budget_bytes = std::size_t(8) << 30;
   s.decode_ms = 1300.0;
-  const cli::PreviewGrid tight = cli::preview_grid(46, 82, 74);
+  const cli::PreviewGrid tight = cli::fit_preview_grid(46, 82, 74);
   const auto ph_tight = cli::make_placeholder_rgb(tight.px_w(), tight.px_h());
   const std::string done_txt = strip_ansi(cli::format_hud(s, ph_tight.data(), tight.rows, tight.cols, 74, true));
   require(done_txt.find("done 6/6") != std::string::npos, "done label");

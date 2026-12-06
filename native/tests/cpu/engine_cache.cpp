@@ -118,7 +118,7 @@ std::string logged(const std::function<void()>& call) {
 
 std::string bytes_of(const model::Request& request) {
   const fs::path file = check::scratch("cache.safetensors");
-  engine::write_request(request, file);
+  engine::request::write(request, file);
   std::ifstream in(file, std::ios::binary);
   std::string bytes((std::istreambuf_iterator<char>(in)), {});
   fs::remove(file);

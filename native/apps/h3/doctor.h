@@ -173,7 +173,9 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
   return r;
 }
 
-inline nlohmann::json doctor_to_json(const DoctorReport& r) {
+namespace doctor {
+
+inline nlohmann::json to_json(const DoctorReport& r) {
   nlohmann::json res_map = nlohmann::json::object(), ckpts = nlohmann::json::array(), keys = nlohmann::json::array();
   for (const auto& [gb, blks] : r.resident_by_gb) res_map[std::to_string(gb) + "gb"] = blks;
   for (const auto& c : r.checkpoints) ckpts.push_back({{"name", c.name}, {"format", c.tag}, {"bytes", c.bytes}});
@@ -192,6 +194,8 @@ inline nlohmann::json doctor_to_json(const DoctorReport& r) {
                   {"video_vae_dec_file", r.video_vae_dec_file}, {"image_vae", r.image_vae_file}, {"audio_vae", r.has_audio_vae}}},
       {"cache", {{"dir", r.cache_dir.string()}, {"writable", r.cache_writable}, {"keys", keys}}},
   };
+}
+
 }
 
 inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
@@ -254,7 +258,9 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
   return out;
 }
 
-inline int run_doctor(const std::vector<std::string>& args) {
+namespace doctor {
+
+inline int run(const std::vector<std::string>& args) {
   bool as_json = false;
   int device = 0;
   std::filesystem::path models_dir;
@@ -279,9 +285,11 @@ inline int run_doctor(const std::vector<std::string>& args) {
     }
   }
   const DoctorReport report = collect_doctor_report(device, models_dir);
-  const std::string out = as_json ? (doctor_to_json(report).dump(2) + "\n") : format_doctor_text(report, engine::has_colour(1));
+  const std::string out = as_json ? (to_json(report).dump(2) + "\n") : format_doctor_text(report, engine::has_colour(1));
   std::fwrite(out.data(), 1, out.size(), stdout);
   return report.is_healthy() ? 0 : 1;
+}
+
 }
 
 }

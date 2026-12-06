@@ -27,7 +27,7 @@ struct Act {
     return data + (std::size_t(pad) + std::size_t(stream) * (rows + pad) + row) * cols;
   }
   std::size_t stride() const { return std::size_t(rows + pad) * cols; }
-  std::size_t floats() const { return (std::size_t(streams) * rows + 3 * std::size_t(pad)) * cols; }
+  std::size_t floats() const { return (std::size_t(k_streams) * rows + 3 * std::size_t(pad)) * cols; }
 };
 
 void launch_stem(const float* wave, int length, const float* weight, const float* bias, Act y, cudaStream_t stream);

@@ -151,7 +151,7 @@ std::vector<int> select_keyframe_indices(int video_t, int max_frames) {
   return out;
 }
 
-PreviewGrid preview_grid(int video_w, int video_h, int term_cols, int term_rows) {
+PreviewGrid fit_preview_grid(int video_w, int video_h, int term_cols, int term_rows) {
   const bool wide_term = (term_cols >= 92) && (term_rows == 0 || term_rows >= 28);
   int max_rows = wide_term ? 20 : 15;
   if (term_rows > 0) max_rows = std::clamp(std::min(max_rows, term_rows - 10), 12, 20);
@@ -597,7 +597,7 @@ void PreviewHud::clear_cal_line() {
 }
 
 void PreviewHud::reset_grid_locked(int video_w, int video_h) {
-  grid_ = preview_grid(video_w, video_h, term_cols_, term_rows_);
+  grid_ = fit_preview_grid(video_w, video_h, term_cols_, term_rows_);
   has_grid_ = true, has_decoded_rgb_ = false;
   decoded_preview_rgb_.clear(), kitty_apc_.clear(), preview_frames_.clear();
   preview_rgb_ = make_placeholder_rgb(grid_.px_w(), grid_.px_h());
@@ -770,7 +770,7 @@ void PreviewHud::on_decode_done(const h3_progress_event& ev) {
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (!has_grid_ && ev.decoded_w > 0 && ev.decoded_h > 0) {
-      grid_ = preview_grid(ev.decoded_w, ev.decoded_h, term_cols_, term_rows_);
+      grid_ = fit_preview_grid(ev.decoded_w, ev.decoded_h, term_cols_, term_rows_);
       has_grid_ = true;
     }
     g = grid_;
@@ -798,7 +798,7 @@ void PreviewHud::on_done(const h3_progress_event& ev) {
     std::lock_guard<std::mutex> lock(mu_);
     apply_common_locked(ev);
     if (!has_grid_ && ev.decoded_w > 0 && ev.decoded_h > 0) {
-      grid_ = preview_grid(ev.decoded_w, ev.decoded_h, term_cols_, term_rows_);
+      grid_ = fit_preview_grid(ev.decoded_w, ev.decoded_h, term_cols_, term_rows_);
       has_grid_ = true;
     }
     snap_.phase = HudPhase::done;

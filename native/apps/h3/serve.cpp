@@ -369,7 +369,7 @@ void handle_http_client(Socket client_fd, ServerState& st, WorkerPool& pool) {
 
 }
 
-int run_serve(const ServeConfig& cfg) {
+int serve(const ServeConfig& cfg) {
 #ifdef _WIN32
   WsaGuard wsa_guard;
 #endif

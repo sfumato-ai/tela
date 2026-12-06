@@ -19,10 +19,10 @@
 
 namespace h3::audio_vae {
 
-constexpr int sample_rate = 32000;
-constexpr int step_samples = 800;
-constexpr int streams = 2;
-constexpr int channels = 32;
+constexpr int k_sample_rate = 32000;
+constexpr int k_step_samples = 800;
+constexpr int k_streams = 2;
+constexpr int k_channels = 32;
 
 struct Wave {
   int count = 0;
@@ -32,7 +32,7 @@ struct Wave {
 inline Wave resample(const float* pcm, int count, int channel_count, int rate) {
   if (channel_count < 1 || channel_count > 2)
     throw std::invalid_argument("resample: the sound needs one or two channels");
-  media::ResampledAudio r = media::resample_polyphase(pcm, count, channel_count, rate, streams, sample_rate);
+  media::ResampledAudio r = media::resample_polyphase(pcm, count, channel_count, rate, k_streams, k_sample_rate);
   return {r.count, std::move(r.samples)};
 }
 
@@ -40,7 +40,7 @@ struct Crop {
   int first_sample = 0, steps = 0;
 };
 
-inline Crop reference_crop(int count) { return {(count % step_samples) / 2, count / step_samples}; }
+inline Crop reference_crop(int count) { return {(count % k_step_samples) / 2, count / k_step_samples}; }
 
 enum class Math : std::uint8_t { fp32, tf32 };
 

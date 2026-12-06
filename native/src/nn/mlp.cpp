@@ -124,7 +124,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
     auto fc1_br_ws =
         fc1.has_branch()
             ? c.alloc_ws((use_fused_sq || (use_fused_swiglu && nvfp4_br_swiglu))
-                             ? lora::branch_down_scratch_bytes(fc1.branch, n)
+                             ? lora::down_scratch_bytes(fc1.branch, n)
                              : lora::branch_scratch_bytes(fc1.branch, n, in_cols, linear::Input::plain, false))
             : Workspace{};
     auto fc1_out = (!use_fused_swiglu) ? c.alloc<__nv_bfloat16>(n, fc1.out_features()) : Tensor<__nv_bfloat16>{};

@@ -223,55 +223,13 @@ indexed_attn_kernel(const __nv_bfloat16* __restrict__ q_ring, const __nv_bfloat1
       }
     }
 
-    float top[2] = {-3e38f, -3e38f};
-#pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
-      top[0] = fmaxf(top[0], fmaxf(s[nt][0], s[nt][1]));
-      top[1] = fmaxf(top[1], fmaxf(s[nt][2], s[nt][3]));
-    }
-    bool up[2];
-#pragma unroll
-    for (int r = 0; r < 2; ++r) {
-      top[r] = fmaxf(top[r], __shfl_xor_sync(0xffffffffu, top[r], 1));
-      top[r] = fmaxf(top[r], __shfl_xor_sync(0xffffffffu, top[r], 2));
-      top[r] *= k_scale_log2;
-      up[r] = top[r] > m[r];
-    }
-    if (__any_sync(0xffffffffu, up[0] || up[1])) {
-#pragma unroll
-      for (int r = 0; r < 2; ++r) {
-        const float alpha = up[r] ? ptx::ex2(m[r] - top[r]) : 1.f;
-        m[r] = up[r] ? top[r] : m[r];
-        l[r] *= alpha;
-#pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
-          o[nt][2 * r] *= alpha;
-          o[nt][2 * r + 1] *= alpha;
-        }
-      }
-    }
+    ptx::online_softmax_rescale(s, k_scale_log2, m, l, o);
 
     std::uint32_t pa[4][4];
     float sum[2] = {0.f, 0.f};
     const float ref0 = -m[0], ref1 = -m[1];
 #pragma unroll
-    for (int kk = 0; kk < 4; ++kk) {
-      const int n0 = 2 * kk, n1 = n0 + 1;
-      const float p00 = ptx::ex2(fmaf(s[n0][0], k_scale_log2, ref0));
-      const float p01 = ptx::ex2(fmaf(s[n0][1], k_scale_log2, ref0));
-      const float p02 = ptx::ex2(fmaf(s[n0][2], k_scale_log2, ref1));
-      const float p03 = ptx::ex2(fmaf(s[n0][3], k_scale_log2, ref1));
-      const float p10 = ptx::ex2(fmaf(s[n1][0], k_scale_log2, ref0));
-      const float p11 = ptx::ex2(fmaf(s[n1][1], k_scale_log2, ref0));
-      const float p12 = ptx::ex2(fmaf(s[n1][2], k_scale_log2, ref1));
-      const float p13 = ptx::ex2(fmaf(s[n1][3], k_scale_log2, ref1));
-      sum[0] += p00 + p01 + p10 + p11;
-      sum[1] += p02 + p03 + p12 + p13;
-      pa[kk][0] = ptx::pack_f16(p00, p01);
-      pa[kk][1] = ptx::pack_f16(p02, p03);
-      pa[kk][2] = ptx::pack_f16(p10, p11);
-      pa[kk][3] = ptx::pack_f16(p12, p13);
-    }
+    for (int kk = 0; kk < 4; ++kk) ptx::pack_p_chunk<ptx::pack_f16>(s, kk, k_scale_log2, ref0, ref1, sum, pa[kk]);
     l[0] += sum[0];
     l[1] += sum[1];
 

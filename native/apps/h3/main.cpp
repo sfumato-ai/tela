@@ -530,8 +530,8 @@ int main(int argc, char** argv) {
     if (cmd == "--help" || cmd == "-h" || cmd == "help") { std::printf("sfumato tela %s (abi v%u)\n%s\n", H3_VERSION, h3_abi_version(), usage_text().c_str()); return 0; }
     const std::vector<std::string> rest(argv + 2, argv + argc);
     if (cmd == "render") { const Cli cli = parse_render(rest); cli.request.empty() ? render_clips(cli) : render_request(cli); return 0; }
-    if (cmd == "serve") return cli::run_serve(parse_serve(rest));
-    if (cmd == "doctor") return cli::run_doctor(rest);
+    if (cmd == "serve") return cli::serve(parse_serve(rest));
+    if (cmd == "doctor") return cli::doctor::run(rest);
     if (cmd == "quantize") return run_quantize(parse_quantize(rest));
     usage("the command is `render`, `serve`, `doctor`, or `quantize`");
   } catch (const std::exception& error) {

@@ -4,9 +4,9 @@
 
 #include <filesystem>
 
-namespace h3::engine {
+namespace h3::engine::request {
 
-model::Request read_request(const std::filesystem::path& file);
-void write_request(const model::Request& request, const std::filesystem::path& file);
+model::Request read(const std::filesystem::path& file);
+void write(const model::Request& request, const std::filesystem::path& file);
 
 }

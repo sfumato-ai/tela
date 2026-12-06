@@ -95,7 +95,7 @@ inline std::string default_template() {
   return env.empty() ? std::string(k_default_template) : env;
 }
 
-inline bool overwrite_enabled() { return parse::parse_bool_env("TELA_OVERWRITE").value_or(false); }
+inline bool overwrite_enabled() { return parse::bool_env("TELA_OVERWRITE").value_or(false); }
 inline bool has_tokens(std::string_view text) { return text.find('%') != std::string_view::npos; }
 
 inline std::tm now_local_time() {

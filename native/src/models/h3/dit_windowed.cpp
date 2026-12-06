@@ -314,7 +314,7 @@ WindowContext prepare_window_tables(Model& model, const Request& base, std::span
 
   std::unique_ptr<plan::ReblockCache> begin_reblock = std::move(model.plan.reblock_cache);
   if (ctx.win_attn.variant == plan::Variant::spark && ctx.steps >= 4) {
-    const int sparse = plan::spark_sparse_rows(w0.layout);
+    const int sparse = plan::spark::sparse_rows(w0.layout);
     const std::size_t per_win_bytes =
         std::size_t(block_count) * round_up(std::size_t(heads) * sparse * sizeof(std::int32_t), std::size_t(256));
     if (per_win_bytes > 0 && windows.size() * per_win_bytes <= (std::size_t(4) << 30)) {

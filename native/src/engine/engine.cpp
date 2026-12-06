@@ -727,7 +727,7 @@ void pack_dit_request(h3_engine& e, RenderState& s, Codecs& codecs, const Condit
 void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
   perf::Range nvtx_encode("encode");
   if (s.eff.request) {
-    s.request = read_request(s.eff.request);
+    s.request = request::read(s.eff.request);
     s.name = fs::path(s.eff.request).parent_path().filename().string();
     return;
   }
@@ -875,8 +875,6 @@ void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out) {
           : ((s.eff_pack.audio_mode == AudioMode::generate && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
   if (decode_scratch > e.model.arena.capacity())
     ensure_vram(e, decode_scratch, std::size_t(256) << 20, "decode_vram");
-  // Drop the DiT tail pins unconditionally, not on host_ram_tight_for(): on a 32 GiB host ~11 GiB free at decode
-  // entry is exhausted by the ~2.3 GiB VAE mirror plus staging, so a gated check runs the host out of pages.
   release_dit_host_pins(e);
   if (s.relay.fn) {
     s.relay.base.dit_ms = e.result.refiner_ms + std::accumulate(e.result.step_ms.begin(), e.result.step_ms.end(), 0.0);
@@ -914,7 +912,7 @@ h3_engine* open(const char* const* pairs, int count, h3_progress_fn progress_fn,
   e->options = parse_options(pairs, count, {});
   e->progress_fn = progress_fn, e->progress_ctx = progress_ctx;
   require_free_vram(e->options.device);
-  check_device_select(cudaSetDevice(e->options.device), e->options.device, "cudaSetDevice", __FILE__, __LINE__);
+  verify_device_select(cudaSetDevice(e->options.device), e->options.device, "cudaSetDevice", __FILE__, __LINE__);
   e->gpu_name = short_gpu_name(e->options.device);
   e->model.profile = pick_profile(gpu::read(e->options.device), e->options);
   CUDA_CHECK(cudaStreamCreate(&e->stream));
@@ -939,7 +937,7 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
 void set(h3_engine& e, const char* const* pairs, int count) {
   const Options next = parse_options(pairs, count, e.options);
   if (next.device != e.options.device) require_free_vram(next.device);
-  check_device_select(cudaSetDevice(next.device), next.device, "cudaSetDevice", __FILE__, __LINE__);
+  verify_device_select(cudaSetDevice(next.device), next.device, "cudaSetDevice", __FILE__, __LINE__);
   const gpu::Profile profile = pick_profile(gpu::read(next.device), next);
 
   const std::vector<lora::File> next_eff = effective_loras(next, has_dit_adapter_tensors(next.dwd_adapter));
@@ -1079,7 +1077,7 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   for (const lora::File& lf : opts.loras) check_file(lf.path, "LoRA");
   if (!opts.dwd_adapter.empty()) check_file(opts.dwd_adapter, "DWD adapter");
   require_free_vram(opts.device);
-  check_device_select(cudaSetDevice(opts.device), opts.device, "cudaSetDevice", __FILE__, __LINE__);
+  verify_device_select(cudaSetDevice(opts.device), opts.device, "cudaSetDevice", __FILE__, __LINE__);
   cudaDeviceProp prop{};
   CUDA_CHECK(cudaGetDeviceProperties(&prop, opts.device));
   cudaStream_t stream = nullptr;

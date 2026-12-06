@@ -62,7 +62,7 @@ std::vector<float> unpatchify(const float* rows, int t, int h, int w) {
 
 std::string bytes_of(const model::Request& request) {
   const std::filesystem::path file = check::scratch("pack.safetensors");
-  engine::write_request(request, file);
+  engine::request::write(request, file);
   std::ifstream in(file, std::ios::binary);
   std::string bytes((std::istreambuf_iterator<char>(in)), {});
   std::filesystem::remove(file);
@@ -172,7 +172,7 @@ int main() {
       engine::Prompt neg_p;
       neg_p.tags.assign(25, 1);
       neg_p.states.resize(std::size_t(25) * model::text_dim);
-      const layout::Layout uncond = engine::pack_uncond_layout(r_both.layout, neg_p);
+      const layout::Layout uncond = engine::build_uncond_layout(r_both.layout, neg_p);
       check::require(uncond.rows == 18716 - 40 + 25 && uncond.segments.size() == 5 &&
                          uncond.segments[1].kind == Kind::cond && uncond.segments[2].kind == Kind::cond,
                      "pack_uncond_layout preserves both cond segments");
@@ -297,7 +297,7 @@ int main() {
 
     const auto file = check::data("p01/crush-05mp/request.safetensors");
     const Safetensors captured(file);
-    const model::Request ref = engine::read_request(file);
+    const model::Request ref = engine::request::read(file);
 
     engine::Encoded encoded;
     encoded.prompt = {ref.text, ref.layout.tags};
@@ -389,8 +389,8 @@ int main() {
     check::require(same(r2.layout.positions, r.layout.positions) && same(r2.text, r.text) && same(r2.cond_audio, r.cond_audio), "a new seed changed more than the noise");
     check::require(std::abs(rel_l2(r2.noise_video, r.noise_video) - std::sqrt(2.0)) < 0.01, "a new seed did not give a new noise");
     const auto written = check::scratch("pack-roundtrip.safetensors");
-    engine::write_request(r, written);
-    const model::Request back = engine::read_request(written);
+    engine::request::write(r, written);
+    const model::Request back = engine::request::read(written);
     std::filesystem::remove(written);
     check::require(same(back.noise_video, r.noise_video) && same(back.cond_video, r.cond_video) && back.layout.rows == r.layout.rows, "write_request then read_request changed the request");
 

@@ -348,7 +348,7 @@ std::size_t read_overlapped(HANDLE h, const fs::path& path, const char* tag, std
     ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
     ov.hEvent = ev;
     DWORD got = 0;
-    // Pass nullptr for lpNumberOfBytesRead with async OVERLAPPED; result is fetched via GetOverlappedResult.
+    // Win32 async OVERLAPPED: lpNumberOfBytesRead must be nullptr (UB on pending I/O).
     const BOOL ok = ReadFile(h, static_cast<std::byte*>(dst) + done, static_cast<DWORD>(req), nullptr, &ov);
     DWORD err = ok ? ERROR_SUCCESS : GetLastError();
     if (ok || err == ERROR_IO_PENDING) {
@@ -1026,7 +1026,7 @@ void* alloc_host_huge(std::size_t bytes) {
   if (base + span > start + mapped)
     ::munmap(reinterpret_cast<void*>(start + mapped), (base + span) - (start + mapped));
   void* ptr = reinterpret_cast<void*>(start);
-  // Gate MADV_HUGEPAGE on free >=2 MiB buddy blocks so defrag=[madvise] never triggers synchronous compact_stall.
+  // Gate MADV_HUGEPAGE on free >=2 MiB buddy blocks so THP defrag=[madvise] never stalls.
   constexpr std::size_t k_buddy_headroom_bytes = std::size_t(512) << 20;
   const bool use_huge =
       mapped <= std::numeric_limits<std::size_t>::max() - k_buddy_headroom_bytes &&

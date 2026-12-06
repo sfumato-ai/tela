@@ -87,7 +87,7 @@ void put_block(Heap& heap, const Safetensors& merged, const Safetensors& checkpo
 int main() {
   return test_gpu::run("model_block", [] {
     const std::filesystem::path tables_dump = check::data(references[0].dump);
-    const model::Request request = engine::read_request(check::data("p01/crush-05mp/request.safetensors"));
+    const model::Request request = engine::request::read(check::data("p01/crush-05mp/request.safetensors"));
     const Safetensors merged(check::data("p01/crush-05mp/weights.safetensors")), checkpoint(check::checkpoint());
 
     model::Model model;
