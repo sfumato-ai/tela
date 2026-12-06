@@ -230,9 +230,9 @@ int main() {
       check::require(std::abs(s4_custom[0] - (12.f * 0.96f / (1.f + 11.f * 0.96f))) < 1e-6f,
                      "custom pi-Flow max_raw_t override mismatch");
 
-      check::require(model::noise_count_for(model::StepKind::lcm, 6) == 5, "LCM noise count");
-      check::require(model::noise_count_for(model::StepKind::euler, 20) == 0, "Euler noise count must be 0");
-      check::require(model::noise_count_for(model::StepKind::piflow, 4) == 0, "piFlow noise count must be 0");
+      check::require(model::noise_count(model::Sampler::lcm, 6) == 5, "LCM noise count");
+      check::require(model::noise_count(model::Sampler::euler, 20) == 0, "Euler noise count must be 0");
+      check::require(model::noise_count(model::Sampler::piflow, 4) == 0, "piFlow noise count must be 0");
 
       check::require(model::SolH3DWDHead::output_frames(1) == 1 &&
                          model::SolH3DWDHead::output_frames(2) == 5 &&

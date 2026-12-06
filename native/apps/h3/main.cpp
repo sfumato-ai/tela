@@ -3,7 +3,6 @@
 #include "doctor.h"
 #include "engine/media.h"
 #include "engine/options.h"
-#include "gpu/profile.h"
 #include "h3/engine.h"
 #include "output_name.h"
 #include "preview.h"
@@ -349,47 +348,6 @@ void render_request(const Cli& cli) {
   write_safetensors(cli.output, std::vector<std::pair<std::string, TensorView>>{{"video", latent}});
 }
 
-struct RenderMeta {
-  std::string model = "tela";
-  std::string quant = "int8";
-};
-
-RenderMeta resolve_render_meta(const std::vector<std::string>& options) {
-  RenderMeta meta;
-  try {
-    bool has_preset_or_ckpt = false;
-    for (const std::string& o : options) {
-      const std::string_view k = std::string_view(o).substr(0, o.find('='));
-      if (k == "preset" || k == "checkpoint") has_preset_or_ckpt = true;
-    }
-    std::string auto_preset;
-    if (!has_preset_or_ckpt) {
-      if (const fs::path p = engine::find_default_preset(os::executable_dir()); !p.empty())
-        auto_preset = "preset=" + p.string();
-    }
-    std::vector<std::string_view> view;
-    view.reserve(options.size() + 1);
-    if (!auto_preset.empty()) view.emplace_back(auto_preset);
-    for (const std::string& o : options) view.emplace_back(o);
-    engine::Options opts = engine::parse(view);
-    engine::apply_env_defaults(opts);
-    const gpu::Facts facts = gpu::read(opts.device);
-    if (opts.checkpoint.empty() && !opts.pack.is_remake)
-      opts.checkpoint = engine::find_default_checkpoint(opts.models, facts.cc == 120 || facts.cc == 121);
-    if (!opts.checkpoint.empty() && opts.checkpoint.is_relative() && !opts.models.empty())
-      opts.checkpoint = opts.models / "diffusion_models" / opts.checkpoint;
-    if (!opts.checkpoint.empty()) meta.model = opts.checkpoint.stem().string();
-    const gpu::Precision prec = engine::pick_profile(facts, opts).precision;
-    switch (prec.weights) {
-      case linear::Format::int4: meta.quant = (prec.linear == linear::Path::w4a8) ? "w4a8" : "w4a4"; break;
-      case linear::Format::int8: meta.quant = "int8"; break;
-      case linear::Format::bf16: meta.quant = "bf16"; break;
-      case linear::Format::nvfp4: meta.quant = (prec.linear == linear::Path::w4a8) ? "nvfp4a8" : "nvfp4"; break;
-    }
-  } catch (...) {}
-  return meta;
-}
-
 void render_clips(const Cli& cli) {
   if (!cli.has_prompt || cli.prompt.empty()) usage("--prompt is missing");
   for (const fs::path& g : cli.guides) if (!fs::exists(g)) throw std::runtime_error("no such guide " + g.string());
@@ -410,7 +368,7 @@ void render_clips(const Cli& cli) {
                                    : (!cli.first_frame.empty() ? cli.first_frame.stem().string()
                                                                : (!cli.last_frame.empty() ? cli.last_frame.stem().string() : std::string{}));
 
-  auto make_fields = [&](std::size_t idx, const RenderMeta& meta, int w, int h, int frames) {
+  auto make_fields = [&](std::size_t idx, const engine::RenderMeta& meta, int w, int h, int frames) {
     cli::output_name::Fields f;
     f.prompt = cli.prompt;
     if (idx < cli.guides.size()) f.guide = cli.guides[idx].stem().string();
@@ -443,7 +401,7 @@ void render_clips(const Cli& cli) {
   }
   const Engine engine(cli.options, open_hud ? cli::PreviewHud::callback : nullptr, open_hud.get());
   HudDetachGuard detach{engine.handle, open_hud};
-  const RenderMeta meta = resolve_render_meta(cli.options);
+  const engine::RenderMeta meta = engine::render_meta(engine.handle);
 
   InitialMedia init = init_fut.get();
   std::vector<h3_picture> sheet_views;

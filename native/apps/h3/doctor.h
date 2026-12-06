@@ -19,7 +19,6 @@
 #include <cstdio>
 #include <filesystem>
 #include <format>
-#include <fstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -73,8 +72,8 @@ inline std::string probe_command_line(const char* cmd) {
 inline bool is_dir_writable(const std::filesystem::path& dir) {
   std::error_code ec;
   const auto probe = dir / (".tela_probe_" + std::to_string(os::process_id()));
-  if (std::ofstream out(probe, std::ios::binary); out.is_open()) {
-    out.close();
+  if (std::FILE* out = os::open_file_write(probe)) {
+    std::fclose(out);
     std::filesystem::remove(probe, ec);
     return true;
   }

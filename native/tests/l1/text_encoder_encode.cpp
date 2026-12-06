@@ -87,11 +87,11 @@ void run_case(const char* name, Encoder& encoder, cudaStream_t stream) {
   std::vector<Frames> blocks;
   for (int k = 1; k <= 4; ++k) blocks.push_back(frames_of(dump, "pic" + std::to_string(k) + ".pixels", 2));
   const Picture sheet{sheet_frames.rgb[0].data(), sheet_frames.h, sheet_frames.w};
-  Clip a{.prompt = text_of(te_test::repo("eval/clips/crush-prompt.txt"))};
+  Clip a{.prompt = text_of(check::repo("eval/clips/crush-prompt.txt"))};
   for (const Frames& b : blocks)
     for (const auto& rgb : b.rgb) a.guide.push_back({rgb.data(), b.h, b.w});
   a.guide.pop_back();
-  Clip b{.prompt = text_of(te_test::repo("eval/clips/aqm-prompt.txt")), .guide = {a.guide.rbegin(), a.guide.rend()}};
+  Clip b{.prompt = text_of(check::repo("eval/clips/aqm-prompt.txt")), .guide = {a.guide.rbegin(), a.guide.rend()}};
 
   const Batch single = encode(encoder, sheet, std::span(&a, 1), std::nullopt, stream);
   const Prompt& got = single.prompts[0];
@@ -147,7 +147,7 @@ void run_case(const char* name, Encoder& encoder, cudaStream_t stream) {
 
 int main() {
   return test_gpu::run("text_encoder_encode", [] {
-    auto encoder = open(te_test::checkpoint(), te_test::repo("native/assets/qwen2-tokenizer"));
+    auto encoder = open(te_test::checkpoint(), check::repo("native/assets/qwen2-tokenizer"));
     cudaStream_t stream;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     for (const char* name : te_test::cases) run_case(name, *encoder, stream);

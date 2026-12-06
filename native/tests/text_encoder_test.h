@@ -25,12 +25,8 @@ inline std::filesystem::path checkpoint() {
   return check::model("text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors");
 }
 
-inline std::filesystem::path repo(const std::filesystem::path& relative) {
-  return std::filesystem::path(__FILE__).lexically_normal().parent_path().parent_path().parent_path() / relative;
-}
-
 inline double bar(const std::string& name, const std::string& test, const std::string& group) {
-  std::ifstream file(repo("results/R3-TE/reference-errors.json"));
+  std::ifstream file(check::repo("results/R3-TE/reference-errors.json"));
   if (!file) throw check::Skip{"no results/R3-TE/reference-errors.json (te-4)"};
   return nlohmann::json::parse(file).at(name).at(test).at(group).get<double>();
 }
@@ -50,12 +46,6 @@ Distance rel_l2(const std::vector<A>& got, const std::vector<B>& want, const std
       d[is_vision[r] ? 1 : 2] += e, n[is_vision[r] ? 1 : 2] += w;
     }
   return {std::sqrt(d[0] / n[0]), std::sqrt(d[1] / n[1]), std::sqrt(d[2] / n[2])};
-}
-
-inline std::vector<__nv_bfloat16> to_bf16(const std::vector<float>& x) {
-  std::vector<__nv_bfloat16> out(x.size());
-  for (std::size_t i = 0; i < x.size(); ++i) out[i] = __float2bfloat16(x[i]);
-  return out;
 }
 
 }  // namespace te_test

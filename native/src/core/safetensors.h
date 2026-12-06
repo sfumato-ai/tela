@@ -11,7 +11,6 @@
 #include <cstdio>
 #include <filesystem>
 #include <initializer_list>
-#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -58,34 +57,6 @@ class Safetensors {
   std::unordered_map<std::string, std::string> metadata_;
 };
 
-class Checkpoint {
- public:
-  explicit Checkpoint(const std::filesystem::path& path);
-  ~Checkpoint();
-  Checkpoint(const Checkpoint&) = delete;
-  Checkpoint& operator=(const Checkpoint&) = delete;
-  Checkpoint(Checkpoint&& other) noexcept;
-  Checkpoint& operator=(Checkpoint&& other) noexcept;
-
-  bool has(std::string_view name) const;
-  const TensorView& at(std::string_view name) const;
-  ByteSource slice(std::string_view name) const;
-  const Safetensors& shard_of(std::string_view name) const;
-  const std::filesystem::path& path() const noexcept { return path_; }
-  const std::vector<std::string>& names() const noexcept { return names_; }
-
- private:
-  const Safetensors& open_shard(const std::string& filename) const;
-
-  std::filesystem::path path_;
-  std::filesystem::path base_dir_;
-  std::unique_ptr<Safetensors> single_;
-  std::vector<std::string> names_;
-  struct ShardCache;
-  std::unordered_map<std::string, std::string> weight_map_;
-  std::unique_ptr<ShardCache> shards_;
-};
-
 const TensorView& expect_tensor(const Safetensors& file, std::string_view name, Dtype dtype,
                                 std::span<const std::int64_t> shape);
 inline const TensorView& expect_tensor(const Safetensors& file, std::string_view name, Dtype dtype,
@@ -102,7 +73,6 @@ inline const TensorView& expect_float(const Safetensors& file, std::string_view 
 void read_into(const Safetensors& file, std::string_view name, float* dst, std::size_t count);
 void read_into(const Safetensors& file, std::string_view name, __half* dst, std::size_t count);
 void read_into(const Safetensors& file, std::string_view name, __nv_bfloat16* dst, std::size_t count);
-void read_into(const Safetensors& file, std::string_view name, std::int8_t* dst, std::size_t count);
 
 template <class T>
 std::vector<T> read_as(const Safetensors& file, std::string_view name) {

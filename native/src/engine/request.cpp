@@ -19,7 +19,7 @@ using layout::Kind;
 using model::Request;
 using Shape = std::vector<std::int64_t>;
 
-constexpr std::int64_t any = -1;
+constexpr std::int64_t k_any = -1;
 using model::audio_in;
 using model::audio_streams;
 using model::latent_channels;
@@ -33,7 +33,7 @@ std::size_t floats_of(const Shape& shape) {
 
 std::string show(const Shape& shape) {
   std::string out = "[";
-  for (std::size_t i = 0; i < shape.size(); ++i) out += (i ? ", " : "") + (shape[i] == any ? std::string("n") : std::to_string(shape[i]));
+  for (std::size_t i = 0; i < shape.size(); ++i) out += (i ? ", " : "") + (shape[i] == k_any ? std::string("n") : std::to_string(shape[i]));
   return out + "]";
 }
 
@@ -44,7 +44,7 @@ int rows_of(const layout::Layout& lay, Kind a, Kind b) {
   return rows;
 }
 
-void check_request(const Request& r) {
+void validate(const Request& r) {
   const auto fail = [](const std::string& what) { throw std::runtime_error("request: " + what); };
   const auto check_layout = [&](const layout::Layout& lay, const char* label) {
     if (lay.engine_row.size() != std::size_t(lay.rows) || lay.positions.size() != std::size_t(lay.rows) * 3)
@@ -100,10 +100,10 @@ class Reader {
     if (view.dtype != dtype) fail(name, "has another dtype than the request format's");
     if (is_empty_ok && view.shape == Shape{0}) return {};
     const bool is_shape_ok = view.shape.size() == expected.size() &&
-                             std::equal(view.shape.begin(), view.shape.end(), expected.begin(), [](std::int64_t got, std::int64_t want) { return want == any || got == want; });
+                             std::equal(view.shape.begin(), view.shape.end(), expected.begin(), [](std::int64_t got, std::int64_t want) { return want == k_any || got == want; });
     if (!is_shape_ok) fail(name, "has shape " + show(view.shape) + ", expected " + show(expected));
     std::vector<T> out(view.bytes / sizeof(T));
-    std::memcpy(out.data(), view.data, view.bytes);
+    if (view.bytes > 0) std::memcpy(out.data(), view.data, view.bytes);
     return out;
   }
 
@@ -127,7 +127,7 @@ class Reader {
 };
 
 std::vector<layout::Segment> read_segments(const Reader& in, const char* name = "segments") {
-  const auto table = in.take<std::int32_t>(name, Dtype::i32, {any, 6});
+  const auto table = in.take<std::int32_t>(name, Dtype::i32, {k_any, 6});
   if (table.empty()) in.fail(name, "is empty");
   std::vector<layout::Segment> segments;
   for (std::size_t i = 0; i < table.size(); i += 6) {
@@ -139,7 +139,7 @@ std::vector<layout::Segment> read_segments(const Reader& in, const char* name = 
 
 std::vector<std::vector<float>> read_step_noise(const Reader& in, const char* name, const Shape& latent) {
   Shape expected = latent;
-  expected.insert(expected.begin(), any);
+  expected.insert(expected.begin(), k_any);
   const auto stacked = in.take<float>(name, Dtype::f32, expected);
   const std::size_t each = floats_of(latent);
   if (each == 0) return std::vector<std::vector<float>>(std::size_t(in.shape0(name)));
@@ -171,8 +171,8 @@ model::Request read(const std::filesystem::path& file) {
   Request r;
 
   const auto segments = read_segments(in);
-  const auto positions = in.take<double>("positions", Dtype::f64, {any, 3});
-  const auto tags = in.take<std::uint8_t>("tags", Dtype::u8, {any});
+  const auto positions = in.take<double>("positions", Dtype::f64, {k_any, 3});
+  const auto tags = in.take<std::uint8_t>("tags", Dtype::u8, {k_any});
   r.layout = layout::regroup(segments, positions, tags);
 
   r.text = in.take<__nv_bfloat16>("text", Dtype::bf16, {segments.front().end, model::text_dim});
@@ -199,8 +199,8 @@ model::Request read(const std::filesystem::path& file) {
   r.step_noise_video = read_step_noise(in, "step_noise_video", video);
   r.step_noise_audio = read_step_noise(in, "step_noise_audio", audio);
 
-  r.sigmas = in.take<float>("sigmas", Dtype::f32, {any});
-  const auto sampler = in.take<char>("sampler", Dtype::u8, {any});
+  r.sigmas = in.take<float>("sigmas", Dtype::f32, {k_any});
+  const auto sampler = in.take<char>("sampler", Dtype::u8, {k_any});
   r.sampler = parse::named("sampler", std::string_view(sampler.data(), sampler.size()), model::sampler_names);
   r.shift_video = in.scalar<float>("shift_video", Dtype::f32);
   r.shift_audio = in.scalar<float>("shift_audio", Dtype::f32);
@@ -208,19 +208,19 @@ model::Request read(const std::filesystem::path& file) {
     r.keyframe_until = in.scalar<float>("keyframe_until", Dtype::f32);
     r.cond_video_no_kf_rows = in.scalar<std::int32_t>("cond_video_no_kf_rows", Dtype::i32);
     r.layout_no_kf = layout::regroup(read_segments(in, "segments_no_kf"),
-                                     in.take<double>("positions_no_kf", Dtype::f64, {any, 3}), tags);
+                                     in.take<double>("positions_no_kf", Dtype::f64, {k_any, 3}), tags);
   }
   if (in.has("segments_uncond_no_kf") && in.has("positions_uncond_no_kf") && in.has("tags_uncond_no_kf")) {
     r.layout_uncond_no_kf = layout::regroup(read_segments(in, "segments_uncond_no_kf"),
-                                            in.take<double>("positions_uncond_no_kf", Dtype::f64, {any, 3}),
-                                            in.take<std::uint8_t>("tags_uncond_no_kf", Dtype::u8, {any}));
+                                            in.take<double>("positions_uncond_no_kf", Dtype::f64, {k_any, 3}),
+                                            in.take<std::uint8_t>("tags_uncond_no_kf", Dtype::u8, {k_any}));
   }
-  check_request(r);
+  validate(r);
   return r;
 }
 
 void write(const model::Request& r, const std::filesystem::path& file) {
-  check_request(r);
+  validate(r);
   const std::string_view sampler = parse::name_of(model::sampler_names, r.sampler);
   struct PackedLayout {
     std::vector<std::int32_t> segs;

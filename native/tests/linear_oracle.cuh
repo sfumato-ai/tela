@@ -7,17 +7,9 @@
 #include <cstddef>
 
 #include "core/check.h"
+#include "test_gpu_utils.h"
 
 namespace oracle {
-
-template <class T>
-struct Device {
-  T* pointer = nullptr;
-  explicit Device(std::size_t count) { CUDA_CHECK(cudaMalloc(&pointer, count * sizeof(T))); }
-  ~Device() { cudaFree(pointer); }
-  Device(const Device&) = delete;
-  Device& operator=(const Device&) = delete;
-};
 
 constexpr int groups = 8;    // the outputs' columns are split into this many groups, to measure how much an error moves between them
 constexpr int row_step = 4;  // the oracle checks every 4th row of x: an FP64 dot product per output is the slow part
@@ -52,13 +44,12 @@ __global__ void error_kernel(const __nv_bfloat16* x, const __nv_bfloat16* w, con
 
 inline Errors compare(const __nv_bfloat16* x, const __nv_bfloat16* w, const __nv_bfloat16* bias, const __nv_bfloat16* a,
                       const __nv_bfloat16* b, int m, int n, int k) {
-  Device<double> sums(groups * 3);
-  CUDA_CHECK(cudaMemset(sums.pointer, 0, groups * 3 * sizeof(double)));
+  test_gpu::DeviceBuf<double> sums(groups * 3);
+  sums.zero();
   const std::size_t warps = std::size_t((m + row_step - 1) / row_step) * n;
-  error_kernel<<<unsigned((warps * 32 + 255) / 256), 256>>>(x, w, bias, a, b, m, n, k, sums.pointer);
+  error_kernel<<<unsigned((warps * 32 + 255) / 256), 256>>>(x, w, bias, a, b, m, n, k, sums.ptr);
   CUDA_CHECK(cudaGetLastError());
-  double host[groups * 3];
-  CUDA_CHECK(cudaMemcpy(host, sums.pointer, sizeof host, cudaMemcpyDeviceToHost));
+  const std::vector<double> host = sums.download();
 
   Errors result;
   double total[3] = {0, 0, 0}, rel[2][groups];

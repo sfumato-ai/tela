@@ -146,7 +146,10 @@ GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache
     return {GraphReplay::hit, nullptr};
   }
   const cudaError_t begin_err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
-  if (begin_err != cudaSuccess) return {GraphReplay::fallback, cudaGetErrorName(begin_err)};
+  if (begin_err != cudaSuccess) {
+    (void)cudaGetLastError();
+    return {GraphReplay::fallback, cudaGetErrorName(begin_err)};
+  }
 
   detail::GraphHandle captured;
   cudaError_t end_err = cudaSuccess;
@@ -162,17 +165,23 @@ GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache
       cudaGraph_t discarded = nullptr;
       end_err = cudaStreamEndCapture(stream, &discarded);
       if (discarded) cudaGraphDestroy(discarded);
+      (void)cudaGetLastError();
       return {GraphReplay::fallback, end_err != cudaSuccess ? cudaGetErrorName(end_err) : "capture_error"};
     }
     cap_guard.disarm();
     end_err = cudaStreamEndCapture(stream, &captured.graph);
   }
-  if (end_err != cudaSuccess || captured.graph == nullptr) return {GraphReplay::fallback, cudaGetErrorName(end_err)};
+  if (end_err != cudaSuccess || captured.graph == nullptr) {
+    (void)cudaGetLastError();
+    return {GraphReplay::fallback, cudaGetErrorName(end_err)};
+  }
 
   detail::GraphExecHandle exec_guard;
   const cudaError_t inst_err = cudaGraphInstantiate(&exec_guard.exec, captured.graph, 0);
-  if (inst_err != cudaSuccess || exec_guard.exec == nullptr)
+  if (inst_err != cudaSuccess || exec_guard.exec == nullptr) {
+    (void)cudaGetLastError();
     return {GraphReplay::fallback, cudaGetErrorName(inst_err)};
+  }
 
   auto& inserted = cache.insert(key, exec_guard.exec, make_payload());
   const cudaGraphExec_t exec = exec_guard.release();

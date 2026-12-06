@@ -113,10 +113,11 @@ class Engine {
   void ozaki_gemm_f64(const double* a, int lda, const double* b, int ldb, double* c, int ldc, int m, int n, int k,
                       double alpha, double beta, bool a_upper_tri, bool b_upper_tri, cudaStream_t stream);
   bool factor_ul_inv_f32(const float* h_damped_f32, float* u_out_f32, float* uinv_out_f32, int k, cudaStream_t stream);
-  CholeskyResult prepare_hessian_and_w(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev, int n,
-                                       int k, int grp, double damping, float smooth_alpha, bool use_smooth,
-                                       bool hadamard, bool group_actorder, cudaStream_t stream);
-  void orthonormalize_f32(const float* m_in, int rows, int q, float* q_out, cudaStream_t stream);
+  void prepare_hessian_and_w(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev, int n, int k,
+                             int grp, double damping, float smooth_alpha, bool use_smooth, bool hadamard,
+                             bool group_actorder, cudaStream_t stream);
+  double compute_ref_norm_rp(int n, int k, float* w_amax_out, cudaStream_t stream);
+  std::vector<__nv_bfloat16> download_smooth_scale(int k, cudaStream_t stream);
   void run_hsvd_rp(const float* target_rp, const float* u_r_f32, const float* hinv_f32, int n, int k, int rank,
                    int group_size, const int* group_inv_perm_dev, bool use_hadamard, __nv_bfloat16* up_bf16,
                    __nv_bfloat16* dn_bf16, float* up_f32, float* dn_rp_f32, int niter, int oversample,

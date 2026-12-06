@@ -212,7 +212,6 @@ using CalibrateProgress = std::function<void(int done, int total, double elapsed
 struct W4A4LoadOptions {
   std::filesystem::path act_scales;
   std::filesystem::path hessians_dir;
-  std::vector<lora::File> fold_loras;
   std::filesystem::path adapter_overlay;
   std::size_t vram_budget = 0;
   bool nvfp4_hadamard = false;
@@ -229,8 +228,6 @@ struct PddSpan {
 };
 PddConfig parse_pdd_config(std::string_view config_json, std::int64_t video_out_rows = 0);
 PddSpan pdd_span(std::span<const float> grid, int pdd_steps, float sigma, float sigma_next);
-void blend_pdd_head(std::span<const float> raw, std::size_t stride, std::span<const float> grid,
-                    int start, int stop, float* out);
 
 bool has_w4a4_blocks(const Safetensors& file);
 bool is_self_contained_w4a4(const Safetensors& file);

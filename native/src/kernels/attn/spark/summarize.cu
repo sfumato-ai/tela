@@ -8,7 +8,7 @@ namespace h3::attn::spark {
 namespace {
 
 constexpr int warps = 8, threads = warps * 32;
-constexpr int vt_stride = tile / 4 + 1;         // 17 uint32 words per channel: bank-conflict-free transpose in smem
+constexpr int vt_stride = tile / 4 + 1;  // 17 uint32 words per channel: bank-conflict-free transpose in smem
 
 __device__ __forceinline__ std::int8_t s8_to_e4m3(std::int8_t q) {
 #if __CUDA_ARCH__ >= 890
@@ -24,14 +24,14 @@ __device__ __forceinline__ std::int8_t s8_to_e4m3(std::int8_t q) {
 template <bool is_qkv, bool is_fp8_v, bool fuse_pool>
 __global__ void __launch_bounds__(threads)
     quantize_summarize_kv_kernel(const Source src, Buffers b, const std::int32_t* key_permutation,
-                                 const std::int32_t* order, int rows, int tiles, int padded, int video_tokens, int h0) {
+                                 const std::int32_t* order, int rows, int tiles, int padded, int video_tokens) {
   __shared__ __align__(16) union {
     __nv_bfloat16 bf16[tile * head_dim];
     uint32_t vt[head_dim * vt_stride];
   } smem;
   __shared__ SummaryScratch sc;
 
-  const int kb = blockIdx.x, h = h0 + blockIdx.y;
+  const int kb = blockIdx.x, h = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int t0 = kb * tile, len = min(tile, rows - t0);
 
@@ -161,9 +161,9 @@ __global__ void __launch_bounds__(threads)
 
 template <bool is_qkv, bool is_fp8_v, bool fuse_pool>
 void launch_summarize(const Source& src, const Dims& dims, const std::int32_t* key_permutation,
-                      const std::int32_t* order, const Buffers& b, int h0, int g_heads, cudaStream_t stream) {
-  quantize_summarize_kv_kernel<is_qkv, is_fp8_v, fuse_pool><<<dim3(dims.tiles, g_heads), threads, 0, stream>>>(
-      src, b, key_permutation, order, dims.rows, dims.tiles, dims.padded, dims.video_tokens, h0);
+                      const std::int32_t* order, const Buffers& b, cudaStream_t stream) {
+  quantize_summarize_kv_kernel<is_qkv, is_fp8_v, fuse_pool><<<dim3(dims.tiles, dims.heads), threads, 0, stream>>>(
+      src, b, key_permutation, order, dims.rows, dims.tiles, dims.padded, dims.video_tokens);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -171,11 +171,10 @@ void launch_summarize(const Source& src, const Dims& dims, const std::int32_t* k
 
 void quantize_and_summarize_kv(const Source& src, const Dims& dims, const std::int32_t* key_permutation,
                                const std::int32_t* order, const Buffers& b, cudaStream_t stream,
-                               bool is_fp8_v, bool fuse_pool, int h0, int g_heads) {
-  if (g_heads <= 0) g_heads = dims.heads - h0;
+                               bool is_fp8_v, bool fuse_pool) {
   const bool qkv = (src.input == Input::qkv);
   auto run = [&]<bool Q, bool F, bool P>() {
-    launch_summarize<Q, F, P>(src, dims, key_permutation, order, b, h0, g_heads, stream);
+    launch_summarize<Q, F, P>(src, dims, key_permutation, order, b, stream);
   };
   auto run_fp = [&]<bool Q, bool F>() { fuse_pool ? run.template operator()<Q, F, true>() : run.template operator()<Q, F, false>(); };
   auto run_q = [&]<bool Q>() { is_fp8_v ? run_fp.template operator()<Q, true>() : run_fp.template operator()<Q, false>(); };

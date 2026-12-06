@@ -1,5 +1,4 @@
 #include "kernels/attn/common/ptx.cuh"
-#include "kernels/common/l2.cuh"
 #include "kernels/flash/flash.h"
 
 #include "core/check.h"

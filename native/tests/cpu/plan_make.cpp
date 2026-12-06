@@ -1,6 +1,7 @@
 // The plan seam's dispatch, dense order, Spark order, and reference-row reuse decision on real crush layouts
 // (0.5 MP capture and 0.92 MP rows.json). No CUDA call is made.
 #include "check.h"
+#include "core/math.h"
 #include "core/safetensors.h"
 #include "engine/request.h"
 #include "engine/stages.h"
@@ -140,10 +141,36 @@ void check_reuse_rows(const layout::Layout& layout, int expected_rows, int expec
   check::require(reuse_state == expected_state, "reuse state_bytes must include the INT8+scale K/V device slot");
 }
 
+void test_spark_state_bytes() {
+  for (const int video_rows : {512, 547, 16500, 16 * 8192}) {
+    layout::Layout lay;
+    constexpr int k_text = 128;
+    constexpr int k_guide = 96;
+    lay.rows = k_text + k_guide + video_rows;
+    lay.segments = {
+        {0, k_text, layout::Kind::text},
+        {k_text, k_text + k_guide, layout::Kind::ref_img, 2, 6, 8},
+        {k_text + k_guide, lay.rows, layout::Kind::video, 1, 1, video_rows},
+    };
+    const int sparse = plan::spark::sparse_rows(lay);
+    check::require(sparse == k_guide + video_rows, "spark::sparse_rows counts guide + video");
+    const std::size_t expected =
+        round_up(std::size_t(heads) * lay.rows * sizeof(std::int32_t), 256) +
+        round_up(std::size_t(sparse / attn::tile) * sizeof(std::int32_t), 256) +
+        round_up(std::size_t(lay.rows) * sizeof(std::int32_t), 256);
+    check::require(plan::spark::state_bytes(lay, heads) == expected,
+                   "spark::state_bytes matches exact sparse_rows / attn::tile formula");
+    const plan::SparkTables tbl = plan::spark::tables(lay, heads, reinterpret_cast<const void*>(std::uintptr_t(0x1000)));
+    check::require(tbl.sparse_rows == sparse && tbl.sample_count == sparse / attn::tile,
+                   "spark::tables sample_count matches state_bytes");
+  }
+}
+
 }  // namespace
 
 int main() {
   return check::run("plan_make", [] {
+    test_spark_state_bytes();
     const model::Request request = engine::request::read(check::data("p01/crush-05mp/request.safetensors"));
     const layout::Layout& layout = request.layout;
     check::require(layout.rows == 19948, "crush has 19,948 rows");

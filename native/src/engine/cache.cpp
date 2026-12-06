@@ -2,12 +2,12 @@
 
 #include "core/log.h"
 #include "core/perf.h"
+#include "core/sha256.h"
 #include "engine/codecs.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <bit>
 #include <chrono>
 #include <cstring>
 #include <exception>
@@ -22,83 +22,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using Digest = std::array<std::uint8_t, 32>;
 
-class Sha256 {
- public:
-  template <class T>
-  Sha256& update(const T& v) { return update(&v, sizeof(v)); }
-
-  Sha256& update(const std::string& s) { return update(s.size()).update(s.data(), s.size()); }
-
-  Sha256& update(const void* data, std::size_t bytes) {
-    const auto* p = static_cast<const std::uint8_t*>(data);
-    total_ += bytes;
-    if (len_ > 0) {
-      const std::size_t take = std::min(bytes, 64 - len_);
-      std::memcpy(buf_ + len_, p, take);
-      len_ += take, p += take, bytes -= take;
-      if (len_ == 64) compress(buf_), len_ = 0;
-    }
-    while (bytes >= 64) compress(p), p += 64, bytes -= 64;
-    if (bytes > 0) std::memcpy(buf_, p, bytes), len_ = bytes;
-    return *this;
-  }
-
-  Digest finish() {
-    const std::uint64_t bits = total_ * 8;
-    buf_[len_++] = 0x80;
-    if (len_ > 56) {
-      std::memset(buf_ + len_, 0, 64 - len_);
-      compress(buf_);
-      len_ = 0;
-    }
-    std::memset(buf_ + len_, 0, 56 - len_);
-    for (int i = 0; i < 8; ++i) buf_[56 + i] = static_cast<std::uint8_t>(bits >> (56 - 8 * i));
-    compress(buf_);
-    Digest out;
-    for (int i = 0; i < 8; ++i)
-      for (int b = 0; b < 4; ++b) out[i * 4 + b] = static_cast<std::uint8_t>(h_[i] >> (24 - 8 * b));
-    return out;
-  }
-
- private:
-  void compress(const std::uint8_t block[64]) {
-    static constexpr std::uint32_t k[64] = {
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    };
-    std::uint32_t w[64];
-    for (int i = 0; i < 16; ++i)
-      w[i] = (std::uint32_t(block[i * 4]) << 24) | (std::uint32_t(block[i * 4 + 1]) << 16) |
-             (std::uint32_t(block[i * 4 + 2]) << 8) | std::uint32_t(block[i * 4 + 3]);
-    for (int i = 16; i < 64; ++i) {
-      const std::uint32_t s0 = std::rotr(w[i - 15], 7) ^ std::rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-      const std::uint32_t s1 = std::rotr(w[i - 2], 17) ^ std::rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    std::uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3], e = h_[4], f = h_[5], g = h_[6], h = h_[7];
-    for (int i = 0; i < 64; ++i) {
-      const std::uint32_t s1 = std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25);
-      const std::uint32_t t1 = h + s1 + ((e & f) ^ (~e & g)) + k[i] + w[i];
-      const std::uint32_t s0 = std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22);
-      const std::uint32_t t2 = s0 + ((a & b) ^ (a & c) ^ (b & c));
-      h = g, g = f, f = e, e = d + t1, d = c, c = b, b = a, a = t1 + t2;
-    }
-    h_[0] += a, h_[1] += b, h_[2] += c, h_[3] += d, h_[4] += e, h_[5] += f, h_[6] += g, h_[7] += h;
-  }
-
-  std::uint32_t h_[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-  std::uint8_t buf_[64]{};
-  std::size_t len_ = 0;
-  std::uint64_t total_ = 0;
-};
-
 void hash_bulk(Sha256& out, const void* data, std::size_t bytes) {
   if (bytes < (std::size_t(4) << 20)) { out.update(data, bytes); return; }
   constexpr int k_threads = 8;
@@ -111,11 +34,11 @@ void hash_bulk(Sha256& out, const void* data, std::size_t bytes) {
     for (int t = 0; t < k_threads; ++t) {
       const std::size_t off = std::min(bytes, std::size_t(t) * stride);
       const std::size_t len = std::min(stride, bytes - off);
-      pool.emplace_back([&, t, off, len] { Sha256 h; h.update(p + off, len); parts[t] = h.finish(); });
+      pool.emplace_back([&, t, off, len] { parts[t] = Sha256::bytes(p + off, len); });
     }
   }
-  out.update(bytes);
-  for (const Digest& d : parts) out.update(d);
+  out.update_val(bytes);
+  for (const Digest& d : parts) out.update_val(d);
 }
 
 std::size_t picture_bytes(int width, int height) { return std::size_t(width) * height * 3; }
@@ -126,52 +49,54 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
     const h3_inputs& in, const Geometry& g, const std::vector<h3_picture>& pics, const KeyframeInputs* kf) const {
   std::array<Digest, piece_count> wanted{};
   Sha256 sh, gd, sd, kh;
-  sh.update(identity_).update(pics.size());
+  sh.update_len_str(identity_).update_val(pics.size());
   for (std::size_t i = 0; i < pics.size(); ++i) {
-    sh.update(g.sheets[i].width).update(g.sheets[i].height).update(g.sheets[i].vision_width).update(g.sheets[i].vision_height)
-      .update(pics[i].width).update(pics[i].height);
+    sh.update_val(g.sheets[i].width).update_val(g.sheets[i].height).update_val(g.sheets[i].vision_width)
+      .update_val(g.sheets[i].vision_height).update_val(pics[i].width).update_val(pics[i].height);
     hash_bulk(sh, pics[i].rgb, picture_bytes(pics[i].width, pics[i].height));
   }
-  wanted[sheet] = sh.finish();
+  wanted[sheet] = sh.digest();
 
   const std::uint8_t is_remake = g.is_remake ? 1 : 0;
   const std::size_t guide_rgb_bytes =
       (g.guide_frames > 0 && in.guide) ? std::size_t(g.guide_frames) * picture_bytes(in.guide_width, in.guide_height) : 0;
-  gd.update(identity_).update(is_remake).update(g.guide_frames).update(g.guide_feed_width).update(g.guide_feed_height)
-    .update(g.guide_width).update(g.guide_height).update(in.guide_width).update(in.guide_height);
+  gd.update_len_str(identity_).update_val(is_remake).update_val(g.guide_frames).update_val(g.guide_feed_width)
+    .update_val(g.guide_feed_height).update_val(g.guide_width).update_val(g.guide_height)
+    .update_val(in.guide_width).update_val(in.guide_height);
   if (guide_rgb_bytes > 0) hash_bulk(gd, in.guide, guide_rgb_bytes);
-  wanted[guide] = gd.finish();
+  wanted[guide] = gd.digest();
 
   const std::size_t audio_bytes =
       (in.audio && g.sound_cut > 0) ? std::size_t(g.sound_cut) * std::max(0, in.audio_channels) * sizeof(float) : 0;
-  sd.update(identity_).update(is_remake).update(g.audio_t).update(g.reference_t).update(g.reference_offset)
-    .update(g.sound_cut).update(g.sound_samples).update(in.audio_rate).update(in.audio_channels);
+  sd.update_len_str(identity_).update_val(is_remake).update_val(g.audio_t).update_val(g.reference_t)
+    .update_val(g.reference_offset).update_val(g.sound_cut).update_val(g.sound_samples)
+    .update_val(in.audio_rate).update_val(in.audio_channels);
   if (audio_bytes > 0) hash_bulk(sd, in.audio, audio_bytes);
-  wanted[sound] = sd.finish();
+  wanted[sound] = sd.digest();
 
   const std::uint8_t has_first = g.has_first_frame ? 1 : 0;
   const std::uint8_t has_last = g.has_last_frame ? 1 : 0;
-  kh.update(identity_).update(is_remake).update(g.width).update(g.height).update(g.frames)
-    .update(has_first).update(has_last).update(g.pins.size());
-  for (int pin : g.pins) kh.update(pin);
-  if (!g.pins.empty()) kh.update(wanted[sheet]);
+  kh.update_len_str(identity_).update_val(is_remake).update_val(g.width).update_val(g.height).update_val(g.frames)
+    .update_val(has_first).update_val(has_last).update_val(g.pins.size());
+  for (int pin : g.pins) kh.update_val(pin);
+  if (!g.pins.empty()) kh.update_val(wanted[sheet]);
   if (g.has_first_frame && kf && kf->first.rgb) {
-    kh.update(kf->first.width).update(kf->first.height);
+    kh.update_val(kf->first.width).update_val(kf->first.height);
     hash_bulk(kh, kf->first.rgb, picture_bytes(kf->first.width, kf->first.height));
   }
   if (g.has_last_frame && kf && kf->last.rgb) {
-    kh.update(kf->last.width).update(kf->last.height);
+    kh.update_val(kf->last.width).update_val(kf->last.height);
     hash_bulk(kh, kf->last.rgb, picture_bytes(kf->last.width, kf->last.height));
   }
-  wanted[keyframes] = kh.finish();
+  wanted[keyframes] = kh.digest();
 
   const std::uint8_t has_soundtrack = (!g.is_remake && in.audio != nullptr && g.sound_cut > 0) ? 1 : 0;
   Sha256 pr;
-  pr.update(identity_).update(is_remake).update(std::string(in.prompt)).update(has_soundtrack)
-    .update(g.width).update(g.height).update(g.frames);
-  if (g.is_remake) pr.update(pics.size());
-  else pr.update(wanted[sheet]).update(wanted[guide]).update(wanted[keyframes]);
-  wanted[prompt] = pr.finish();
+  pr.update_len_str(identity_).update_val(is_remake).update_len_str(in.prompt).update_val(has_soundtrack)
+    .update_val(g.width).update_val(g.height).update_val(g.frames);
+  if (g.is_remake) pr.update_val(pics.size());
+  else pr.update_val(wanted[sheet]).update_val(wanted[guide]).update_val(wanted[keyframes]);
+  wanted[prompt] = pr.digest();
   return wanted;
 }
 

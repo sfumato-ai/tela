@@ -127,9 +127,9 @@ int latent_frames(int frames);
 int round_up_frames(int frames);
 
 inline std::string_view trim(std::string_view text) {
-  constexpr std::string_view blanks = " \t\r\n";
-  const std::size_t first = text.find_first_not_of(blanks);
-  return first == std::string_view::npos ? "" : text.substr(first, text.find_last_not_of(blanks) - first + 1);
+  constexpr std::string_view k_blanks = " \t\r\n";
+  const std::size_t first = text.find_first_not_of(k_blanks);
+  return first == std::string_view::npos ? "" : text.substr(first, text.find_last_not_of(k_blanks) - first + 1);
 }
 
 void check_file(const std::filesystem::path& file, const char* what);
@@ -201,7 +201,6 @@ class Codecs {
                        std::string_view picture_label = "<Picture %d>: ",
                        const KeyframeInputs* keyframes = nullptr);
   std::vector<Sheet> encode_sheets(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
-  Sheet encode_sheet(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   std::vector<Keyframe> encode_keyframes(const KeyframeInputs& keyframes, const Geometry& geometry, Arena& arena,
                                          cudaStream_t stream);
   Guide encode_guide(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);

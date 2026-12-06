@@ -861,19 +861,6 @@ int main(int argc, char** argv) {
     record_hbm("vae::add_scaled_f16", "16384x1024", 3ull * rows * cols * sizeof(__half), t);
   }
 
-  if (want_kernel(filter, "vae::cast_fp16_bf16_inplace")) {
-    const int rows = 16384, cols = 3072;
-    const std::size_t count = std::size_t(rows) * cols;
-    const std::size_t elem_bytes = align256(count * sizeof(__half));
-    const int n_slots = choose_slots(elem_bytes, ceil.l2_bytes);
-    DevMem d_buf(elem_bytes * n_slots);
-    fill_f16(d_buf.ptr, (elem_bytes * n_slots) / 2, 0.5f, stream.s);
-    auto t = measure_kernel_3way(n_slots, stream.s, [&](int slot, cudaStream_t s) {
-      vae::launch_cast_fp16_bf16_inplace(d_buf.as<void>(slot * elem_bytes), count / 2, true, s);
-    });
-    record_hbm("vae::cast_fp16_bf16_inplace", "16384x3072", 2ull * count * sizeof(__half), t);
-  }
-
   if (want_kernel(filter, "vae::add_scaled_rms_norm_quant")) {
     const int rows = 16384, cols = 2048;
     const std::size_t x_bytes = align256(std::size_t(rows) * cols * sizeof(__half));

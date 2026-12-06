@@ -211,18 +211,13 @@ struct Parity {
   double rel_l2 = 0.0;
 };
 
-template <class T>
-inline double scalar_f64(const T& v) {
-  if constexpr (std::is_same_v<T, __nv_bfloat16>) return static_cast<double>(__bfloat162float(v));
-  else if constexpr (std::is_same_v<T, __half>) return static_cast<double>(__half2float(v));
-  else return static_cast<double>(v);
-}
+using check::scalar_f64;
 
 template <class Got, class Ref>
 inline Parity compare_parity(const Got* got, const Ref* ref, std::size_t n, bool check_finite = false) {
   double err2 = 0.0, ref2 = 0.0, max_abs = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
-    const double g = scalar_f64(got[i]), r = scalar_f64(ref[i]);
+    const double g = check::scalar_f64(got[i]), r = check::scalar_f64(ref[i]);
     if (check_finite) check::require(std::isfinite(g), "non-finite output at index " + std::to_string(i));
     const double d = g - r;
     err2 += d * d;

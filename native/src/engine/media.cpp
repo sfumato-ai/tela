@@ -8,7 +8,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <future>
 #include <sstream>
 #include <stdexcept>
@@ -229,9 +228,10 @@ void write_clip(const h3_outputs& out, const fs::path& mp4, const VideoEncodeOpt
   Args args = {"ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", std::to_string(out.width) + "x" + std::to_string(out.height), "-r", "24", "-i", "-"};
   if (is_sound) {
     const std::size_t audio_bytes = std::size_t(out.audio_samples) * 2 * sizeof(float);
-    std::ofstream file(sound, std::ios::binary);
-    if (!file || !file.write(reinterpret_cast<const char*>(out.audio), static_cast<std::streamsize>(audio_bytes))) {
-      file.close();
+    std::FILE* file = os::open_file_write(sound);
+    const bool ok = file != nullptr && std::fwrite(out.audio, 1, audio_bytes, file) == audio_bytes;
+    const bool closed = file == nullptr || std::fclose(file) == 0;
+    if (!ok || !closed) {
       fs::remove(sound);
       fail("cannot write " + sound.string());
     }

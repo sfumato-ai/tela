@@ -177,8 +177,8 @@ void project_latent_rgb(const float* z0, int video_h, int video_w, std::uint8_t*
   const std::size_t hw = std::size_t(video_h) * std::size_t(video_w);
   for (std::size_t idx = 0; idx < hw; ++idx) {
     for (int rgb = 0; rgb < 3; ++rgb) {
-      float v = kLatentToRgbBias[rgb];
-      for (int c = 0; c < 24; ++c) v += kLatentToRgb[rgb][c] * z0[std::size_t(c) * hw + idx];
+      float v = k_latent_to_rgb_bias[rgb];
+      for (int c = 0; c < 24; ++c) v += k_latent_to_rgb[rgb][c] * z0[std::size_t(c) * hw + idx];
       rgb_out[idx * 3 + rgb] = static_cast<std::uint8_t>(std::clamp(v, 0.0f, 255.0f) + 0.5f);
     }
   }
@@ -252,7 +252,7 @@ std::vector<std::uint8_t> make_placeholder_rgb(int w, int h) {
 }
 
 std::string base64_encode(const std::uint8_t* data, std::size_t len) {
-  static constexpr char kA[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  static constexpr char k_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   if (!data || len == 0) return {};
   std::string out;
   out.reserve(((len + 2) / 3) * 4);
@@ -260,10 +260,10 @@ std::string base64_encode(const std::uint8_t* data, std::size_t len) {
     const std::uint32_t t = (std::uint32_t(data[i]) << 16) |
                             ((i + 1 < len ? std::uint32_t(data[i + 1]) : 0u) << 8) |
                             (i + 2 < len ? std::uint32_t(data[i + 2]) : 0u);
-    out.push_back(kA[(t >> 18) & 0x3Fu]);
-    out.push_back(kA[(t >> 12) & 0x3Fu]);
-    out.push_back((i + 1 < len) ? kA[(t >> 6) & 0x3Fu] : '=');
-    out.push_back((i + 2 < len) ? kA[t & 0x3Fu] : '=');
+    out.push_back(k_b64[(t >> 18) & 0x3Fu]);
+    out.push_back(k_b64[(t >> 12) & 0x3Fu]);
+    out.push_back((i + 1 < len) ? k_b64[(t >> 6) & 0x3Fu] : '=');
+    out.push_back((i + 2 < len) ? k_b64[t & 0x3Fu] : '=');
   }
   return out;
 }
@@ -301,11 +301,11 @@ std::pair<int, int> kitty_preview_size(int decoded_w, int decoded_h, int max_edg
 std::string render_kitty_image(const std::uint8_t* rgb, int w, int h, int cols, int rows) {
   if (!rgb || w <= 0 || h <= 0 || cols <= 0 || rows <= 0) return {};
   const std::string b64 = base64_encode(rgb, std::size_t(w) * std::size_t(h) * 3);
-  constexpr std::size_t kChunk = 4096;
+  constexpr std::size_t k_chunk = 4096;
   std::string out;
-  out.reserve(b64.size() + (b64.size() / kChunk + 2) * 48);
-  for (std::size_t off = 0; off < b64.size(); off += kChunk) {
-    const std::size_t n = std::min(kChunk, b64.size() - off);
+  out.reserve(b64.size() + (b64.size() / k_chunk + 2) * 48);
+  for (std::size_t off = 0; off < b64.size(); off += k_chunk) {
+    const std::size_t n = std::min(k_chunk, b64.size() - off);
     const int more = (off + n < b64.size()) ? 1 : 0;
     out += (off == 0) ? std::format("\x1b_Ga=T,f=24,s={},v={},c={},r={},C=1,q=2,m={};", w, h, cols, rows, more)
                       : std::format("\x1b_Gm={};", more);
@@ -354,12 +354,12 @@ std::vector<std::uint8_t> sfumato_encode_levels(int width, double elapsed_s) {
 std::string sfumato_glyphs(const std::vector<std::uint8_t>& levels) {
   std::string out;
   out.reserve(levels.size() * 3);
-  for (std::uint8_t lv : levels) out += kSfumatoGlyphs[std::min<std::size_t>(lv, 4)];
+  for (std::uint8_t lv : levels) out += k_sfumato_glyphs[std::min<std::size_t>(lv, 4)];
   return out;
 }
 
 std::string sfumato_bar_from_levels(const std::vector<std::uint8_t>& levels) {
-  static constexpr std::array<std::string_view, 5> tones = {
+  static constexpr std::array<std::string_view, 5> k_tones = {
       pal::smoke700, pal::smoke600, pal::smoke500, pal::smoke300, pal::bone100,
   };
   std::string out;
@@ -367,8 +367,8 @@ std::string sfumato_bar_from_levels(const std::vector<std::uint8_t>& levels) {
   int prev = -1;
   for (std::uint8_t raw : levels) {
     const int lv = std::min<int>(raw, 4);
-    if (lv != prev) { out += tones[lv]; prev = lv; }
-    out += kSfumatoGlyphs[lv];
+    if (lv != prev) { out += k_tones[lv]; prev = lv; }
+    out += k_sfumato_glyphs[lv];
   }
   return out + std::string(pal::reset);
 }
@@ -484,15 +484,15 @@ std::array<std::string, 5> format_hud_lines(const HudSnapshot& s) {
   }
   std::string line2 = std::format("{}{:<10}{} {}   {}", pal::bone100, stage_lbl, pal::reset, bar, timing);
 
-  constexpr double gib = 1024.0 * 1024.0 * 1024.0;
-  const double cap_gb = double(s.vram_budget_bytes > 0 ? s.vram_budget_bytes : s.vram_total_bytes) / gib;
+  constexpr double k_gib = 1024.0 * 1024.0 * 1024.0;
+  const double cap_gb = double(s.vram_budget_bytes > 0 ? s.vram_budget_bytes : s.vram_total_bytes) / k_gib;
   const std::string ring = s.resident_blocks >= s.total_blocks
                                ? "ring idle"
                                : (s.last_step_ms > 0.0 && s.stream_bytes > 0
                                       ? std::format("ring {:.1f} GB/s", (double(s.stream_bytes) / 1e9) / (s.last_step_ms / 1000.0))
                                       : "ring active");
   std::string line3 = std::format("{}{:<10}{} {}{:.1f} / {:.1f} GB{}{}{}/{} res{}{}{}{}",
-                                  pal::smoke500, "vram", pal::reset, pal::bone100, double(s.vram_used_bytes) / gib, cap_gb,
+                                  pal::smoke500, "vram", pal::reset, pal::bone100, double(s.vram_used_bytes) / k_gib, cap_gb,
                                   sep, pal::smoke300, s.resident_blocks, s.total_blocks, sep, pal::smoke500, ring, pal::reset);
 
   const bool active_dense = !s.is_spark || (s.phase == HudPhase::sample && s.step < 2);
@@ -587,7 +587,7 @@ void PreviewHud::callback(void* ctx, const h3_progress_event* event) {
 
 void PreviewHud::sync_stream() {
   if (has_stream_work_ && last_stream_) {
-    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(last_stream_)));
+    gpu::sync_download(static_cast<cudaStream_t>(last_stream_));
     has_stream_work_ = false;
   }
 }
@@ -866,7 +866,7 @@ void PreviewHud::on_event(const h3_progress_event& ev) {
 void PreviewHud::worker_loop() {
   std::vector<float> local_z0;
   std::vector<std::uint8_t> full_rgb, placeholder, decoded;
-  constexpr auto kAnimPeriod = std::chrono::milliseconds(220);
+  constexpr auto k_anim_period = std::chrono::milliseconds(220);
   last_anim_t_ = Clock::now();
   while (true) {
     HudSnapshot snap;
@@ -877,7 +877,7 @@ void PreviewHud::worker_loop() {
       std::unique_lock<std::mutex> lock(mu_);
       cv_.wait_for(lock, std::chrono::milliseconds(80), [&] { return !running_ || dirty_; });
       if (!running_) break;
-      anim_tick = !has_decoded_rgb_ && preview_frames_.size() > 1 && (Clock::now() - last_anim_t_ >= kAnimPeriod);
+      anim_tick = !has_decoded_rgb_ && preview_frames_.size() > 1 && (Clock::now() - last_anim_t_ >= k_anim_period);
       const bool periodic = (snap_.phase == HudPhase::encode || snap_.phase == HudPhase::decode);
       if (!dirty_ && !periodic && !anim_tick) continue;
       dirty_ = false, snap = snap_, g = grid_;

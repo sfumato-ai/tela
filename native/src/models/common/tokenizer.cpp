@@ -290,7 +290,7 @@ constexpr ByteUtf8Table make_byte_table() {
   return t;
 }
 
-inline constexpr ByteUtf8Table byte_table = make_byte_table();
+inline constexpr ByteUtf8Table k_byte_table = make_byte_table();
 
 std::uint32_t ascii_lower(std::uint32_t cp) { return (cp >= 'A' && cp <= 'Z') ? cp + 32 : cp; }
 
@@ -385,7 +385,7 @@ void bpe_encode(std::span<const std::uint32_t> cps, const std::unordered_map<std
 
   std::vector<std::string> word;
   word.reserve(utf8.size());
-  for (unsigned char b : utf8) word.emplace_back(byte_table.bytes[b].data(), byte_table.len[b]);
+  for (unsigned char b : utf8) word.emplace_back(k_byte_table.bytes[b].data(), k_byte_table.len[b]);
 
   std::string pair_key;
   while (word.size() > 1) {

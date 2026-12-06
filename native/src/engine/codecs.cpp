@@ -383,7 +383,7 @@ bool should_overlap_encode() {
   const std::size_t budget = g_active_vram_budget.load(std::memory_order_acquire);
   if (budget > 0 && budget < ResidencyPolicy::k_overlap_min_vram) return false;
   std::size_t free_b = 0, total_b = 0;
-  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void)cudaGetLastError(); return false; }
   const std::size_t need = std::max(ResidencyPolicy::k_overlap_min_free,
                                     g_overlap_need_bytes.load(std::memory_order_acquire));
   return total_b >= ResidencyPolicy::k_overlap_min_vram && free_b >= need;
@@ -618,10 +618,6 @@ std::vector<Sheet> Codecs::encode_sheets(const h3_inputs& in, const Geometry& g,
     out.push_back(Sheet{std::move(latent), sh / 16, sw / 16, {}});
   }
   return out;
-}
-
-Sheet Codecs::encode_sheet(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream) {
-  return encode_sheets(in, g, arena, stream).at(0);
 }
 
 std::vector<Keyframe> Codecs::encode_keyframes(const KeyframeInputs& keyframes, const Geometry& g, Arena& arena,

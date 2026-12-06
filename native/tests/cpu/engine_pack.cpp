@@ -24,12 +24,6 @@ bool same(const std::vector<T>& a, const std::vector<T>& b) {
   return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
 }
 
-double rel_l2(const std::vector<float>& a, const std::vector<float>& b) {
-  double diff = 0, norm = 0;
-  for (std::size_t i = 0; i < a.size(); ++i) diff += (double(a[i]) - b[i]) * (double(a[i]) - b[i]), norm += double(b[i]) * b[i];
-  return std::sqrt(diff / norm);
-}
-
 double correlation(const std::vector<float>& a, const std::vector<float>& b) {
   double ab = 0, aa = 0, bb = 0;
   for (std::size_t i = 0; i < a.size(); ++i) ab += double(a[i]) * b[i], aa += double(a[i]) * a[i], bb += double(b[i]) * b[i];
@@ -347,10 +341,10 @@ int main() {
     for (int s = 0; s < 2; ++s)
       for (int k = 0; k < steps; ++k)
         for (int c = 0; c < 32; ++c) first_steps[(std::size_t(s) * steps + k) * 32 + c] = clean[(std::size_t(c) * 2 + s) * total + k] / 4.f;
-    const double wrong = rel_l2(first_steps, ref.cond_audio);
+    const double wrong = check::rel_l2(first_steps, ref.cond_audio);
     std::printf("cond_audio: %d rows equal the capture's reference rows; the first %d target steps would be rel L2 %.2f away\n", steps * 2, steps, wrong);
     check::require(wrong > 0.5, "the capture's reference rows are close to the first target steps: this test no longer tells the two apart");
-    const double cond_distance = rel_l2(r.cond_video, ref.cond_video);
+    const double cond_distance = check::rel_l2(r.cond_video, ref.cond_video);
     std::printf("cond_video: %zu rows, rel L2 to the capture %.3e (augmentation noise 0.001 of unit noise on rows of rms 1.10)\n", r.cond_video.size() / 96, cond_distance);
     check::require(r.cond_video.size() == ref.cond_video.size(), "cond_video has another size than the capture's");
     check::require(cond_distance > 5e-4 && cond_distance < 2e-3, "cond_video: rel L2 " + std::to_string(cond_distance) + " is outside the noise-augmentation band (5e-4, 2e-3)");
@@ -369,7 +363,7 @@ int main() {
     expect_stats("noise_video", r.noise_video, 0.005, 0.004, 0.03);
     expect_stats("noise_audio", r.noise_audio, 0.06, 0.04, 0.2);
     expect_stats("step_noise_video[4]", r.step_noise_video.back(), 0.005, 0.004, 0.03);
-    const double video_distance = rel_l2(r.noise_video, ref.noise_video), step_distance = rel_l2(r.step_noise_video[0], ref.step_noise_video[0]);
+    const double video_distance = check::rel_l2(r.noise_video, ref.noise_video), step_distance = check::rel_l2(r.step_noise_video[0], ref.step_noise_video[0]);
     std::printf("noise_video rel L2 to the capture's %.4f, step 0 %.4f (independent unit noises: 1.4142)\n", video_distance, step_distance);
     check::require(std::abs(video_distance - std::sqrt(2.0)) < 0.01 && std::abs(step_distance - std::sqrt(2.0)) < 0.01, "the noise is not a unit normal like the capture's");
     const double bar = 5 / std::sqrt(double(r.noise_video.size()));
@@ -387,7 +381,7 @@ int main() {
     other.seed = 1002;
     const model::Request r2 = engine::pack(encoded, other, settings);
     check::require(same(r2.layout.positions, r.layout.positions) && same(r2.text, r.text) && same(r2.cond_audio, r.cond_audio), "a new seed changed more than the noise");
-    check::require(std::abs(rel_l2(r2.noise_video, r.noise_video) - std::sqrt(2.0)) < 0.01, "a new seed did not give a new noise");
+    check::require(std::abs(check::rel_l2(r2.noise_video, r.noise_video) - std::sqrt(2.0)) < 0.01, "a new seed did not give a new noise");
     const auto written = check::scratch("pack-roundtrip.safetensors");
     engine::request::write(r, written);
     const model::Request back = engine::request::read(written);

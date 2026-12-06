@@ -235,12 +235,11 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
     ptx::cp_commit();
   };
 
-  const int n_tiles = bufs.num_tiles, active_tiles = n_tiles;
-  auto tile_at = [](int idx) -> int { return idx; };
+  const int n_tiles = bufs.num_tiles;
 
-  if (active_tiles > 0) load_stage(tile_at(0), 0);
-  if (active_tiles > 1) load_stage(tile_at(1), 1);
-  if (active_tiles > 1)
+  if (n_tiles > 0) load_stage(0, 0);
+  if (n_tiles > 1) load_stage(1, 1);
+  if (n_tiles > 1)
     ptx::cp_wait<1>();
   else
     ptx::cp_wait<0>();
@@ -257,9 +256,8 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
   const int col_pair = (lane & 3) * 2;
   const int tail_valid = S - (n_tiles - 1) * k_attn_tile;
 
-  for (int ti = 0; ti < active_tiles; ++ti) {
-    const int t = tile_at(ti);
-    const int stage = ti % kStages;
+  for (int t = 0; t < n_tiles; ++t) {
+    const int stage = t % kStages;
 
     const std::uint32_t k_smem = smem_base + stage * 2 * kTileBytes;
     const std::uint32_t v_smem = k_smem + kTileBytes;
@@ -416,9 +414,9 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
         o_f[nt][3] = fmaf(float(io[3]), vs2.y, o_f[nt][3]);
       }
     }
-    if (ti + 2 < active_tiles) load_stage(tile_at(ti + 2), (ti + 2) % kStages);
-    if (ti + 1 < active_tiles) {
-      if (ti + 2 < active_tiles)
+    if (t + 2 < n_tiles) load_stage(t + 2, (t + 2) % kStages);
+    if (t + 1 < n_tiles) {
+      if (t + 2 < n_tiles)
         ptx::cp_wait<1>();
       else
         ptx::cp_wait<0>();
@@ -479,9 +477,9 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
           const float4 a4 = *reinterpret_cast<const float4*>(&epi_w[r_loc * 68 + l8 * 8]);
           const float4 b4 = *reinterpret_cast<const float4*>(&epi_w[r_loc * 68 + l8 * 8 + 4]);
           float v[8] = {a4.x, a4.y, a4.z, a4.w, b4.x, b4.y, b4.z, b4.w};
-          walsh_hadamard_w4<64>(v, l8);
+          h3::linear::int4::detail::walsh_hadamard<64>(v, l8);
           __half sh;
-          const std::uint32_t packed = pack_int4_group<64>(v, 1.0f, sh);
+          const std::uint32_t packed = h3::linear::int4::detail::quantize_group_pack<64>(v, 1.0f, sh);
           const int g_row = b * S + r_seg;
           *reinterpret_cast<std::uint32_t*>(q_out + std::size_t(g_row) * (k_dec_dim / 2) + h * 32 + l8 * 4) = packed;
           if (l8 == 0) s_out[std::size_t(h) * s_out_stride + g_row] = sh;

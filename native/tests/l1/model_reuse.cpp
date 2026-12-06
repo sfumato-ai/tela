@@ -17,17 +17,6 @@ namespace fs = std::filesystem;
 
 namespace {
 
-double rel_l2(const std::vector<float>& a, const std::vector<float>& b) {
-  check::require(a.size() == b.size(), "latent size mismatch");
-  double diff = 0, norm = 0;
-  for (std::size_t i = 0; i < a.size(); ++i) {
-    const double d = double(a[i]) - double(b[i]);
-    diff += d * d;
-    norm += double(b[i]) * double(b[i]);
-  }
-  return std::sqrt(diff / norm);
-}
-
 struct RenderOut {
   std::vector<float> latent;
   double sample_ms = 0;
@@ -88,7 +77,7 @@ int main() {
                    "anchor step 0 with reuse=on is not bit-identical to reuse=off");
 
     const RenderOut full_on = render_request(engine, req_path);
-    const double eng_vs_base = rel_l2(full_on.latent, full_off.latent);
+    const double eng_vs_base = check::rel_l2(full_on.latent, full_off.latent);
     std::printf("model_reuse: anchor step 0 bit-identical=true, rel_l2(reuse_flat30, base)=%.4f (%.0f vs %.0f ms)\n",
                 eng_vs_base, full_on.sample_ms, full_off.sample_ms);
     check::require(eng_vs_base >= 0.18 && eng_vs_base <= 0.32,
@@ -100,10 +89,10 @@ int main() {
     if (!data_root.empty() && fs::exists(lab_reuse_path) && fs::exists(lab_base_path)) {
       const std::vector<float> lab_reuse = check::read<float>(Safetensors(lab_reuse_path), "latent_tensor");
       const std::vector<float> lab_base = check::read<float>(Safetensors(lab_base_path), "latent_tensor");
-      const double eng_vs_lab = rel_l2(full_on.latent, lab_reuse);
-      const double eng_vs_lab_base = rel_l2(full_on.latent, lab_base);
-      const double base_vs_lab_base = rel_l2(full_off.latent, lab_base);
-      const double lab_vs_base = rel_l2(lab_reuse, lab_base);
+      const double eng_vs_lab = check::rel_l2(full_on.latent, lab_reuse);
+      const double eng_vs_lab_base = check::rel_l2(full_on.latent, lab_base);
+      const double base_vs_lab_base = check::rel_l2(full_off.latent, lab_base);
+      const double lab_vs_base = check::rel_l2(lab_reuse, lab_base);
       std::printf("model_reuse: rel_l2(engine_reuse, lab_reuse)=%.4f, rel_l2(engine_base, lab_base)=%.4f, "
                   "rel_l2(engine_reuse, lab_base)=%.4f, rel_l2(lab_reuse, lab_base)=%.4f\n",
                   eng_vs_lab, base_vs_lab_base, eng_vs_lab_base, lab_vs_base);
@@ -118,14 +107,14 @@ int main() {
                        std::memcmp(anchor_off.latent.data(), anchor_adapt.latent.data(), anchor_off.latent.size() * sizeof(float)) == 0,
                    "anchor step 0 with step-cache=reuse (adaptive) is not bit-identical to off");
     const RenderOut full_adapt = render_request(engine, req_path);
-    const double adapt_vs_base = rel_l2(full_adapt.latent, full_off.latent);
+    const double adapt_vs_base = check::rel_l2(full_adapt.latent, full_off.latent);
     std::printf("model_reuse: step-cache=reuse(adaptive) rel_l2=%.4f (%.0f ms)\n", adapt_vs_base, full_adapt.sample_ms);
     check::require(adapt_vs_base >= 0.15 && adapt_vs_base <= 0.32,
                    "rel_l2(adaptive_reuse, base)=" + std::to_string(adapt_vs_base) + " outside [0.15, 0.32]");
 
     set_opts(engine, {"step-cache=off", "step-cache=tea"});
     const RenderOut full_tea = render_request(engine, req_path);
-    const double tea_vs_base = rel_l2(full_tea.latent, full_off.latent);
+    const double tea_vs_base = check::rel_l2(full_tea.latent, full_off.latent);
 
     set_opts(engine, {"step-cache=off", "step-cache=taylor", "step-cache-alpha=0"});
     const RenderOut full_taylor0 = render_request(engine, req_path);
@@ -135,12 +124,12 @@ int main() {
 
     set_opts(engine, {"step-cache=off", "step-cache=taylor", "step-cache-alpha=-0.15"});
     const RenderOut full_taylor = render_request(engine, req_path);
-    const double taylor_vs_base = rel_l2(full_taylor.latent, full_off.latent);
-    const double taylor_vs_tea = rel_l2(full_taylor.latent, full_tea.latent);
+    const double taylor_vs_base = check::rel_l2(full_taylor.latent, full_off.latent);
+    const double taylor_vs_tea = check::rel_l2(full_taylor.latent, full_tea.latent);
 
     set_opts(engine, {"step-cache=off", "step-cache=taylor", "step-cache-alpha=1.0"});
     const RenderOut full_taylor_pos = render_request(engine, req_path);
-    const double taylor_pos_vs_base = rel_l2(full_taylor_pos.latent, full_off.latent);
+    const double taylor_pos_vs_base = check::rel_l2(full_taylor_pos.latent, full_off.latent);
 
     std::printf("model_reuse: tea=%.4f (%.0f ms), taylor(-0.15)=%.4f (%.0f ms, vs_tea=%.4f), taylor(+1.0)=%.4f (%.0f ms)\n",
                 tea_vs_base, full_tea.sample_ms, taylor_vs_base, full_taylor.sample_ms, taylor_vs_tea,

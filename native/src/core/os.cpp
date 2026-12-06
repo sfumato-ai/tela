@@ -34,7 +34,6 @@
 #  include <fstream>
 #  include <fcntl.h>
 #  include <spawn.h>
-#  include <sys/ioctl.h>
 #  include <sys/mman.h>
 #  include <sys/stat.h>
 #  include <sys/wait.h>
@@ -558,12 +557,6 @@ void MappedFile::close() noexcept {
 #endif
   size_ = 0;
   path_.clear();
-}
-
-void MappedFile::advise_sequential() const noexcept {
-#ifndef _WIN32
-  if (data_ && size_ > 0) ::madvise(const_cast<std::byte*>(data_), size_, MADV_SEQUENTIAL);
-#endif
 }
 
 void MappedFile::advise_dontneed(std::size_t offset, std::size_t bytes) const noexcept {
@@ -1167,8 +1160,6 @@ std::size_t host_mem_total_bytes() noexcept { return host_mem_info().total_bytes
 
 std::size_t host_mem_available_bytes() noexcept { return host_mem_info().available_bytes; }
 
-std::size_t host_commit_available_bytes() noexcept { return host_mem_info().commit_available_bytes; }
-
 std::size_t host_pin_limit_bytes() noexcept {
   if (const auto parsed = parse_env_mb_bytes("H3_HOST_PIN_LIMIT_MB")) return *parsed;
   const std::size_t total = host_mem_total_bytes();
@@ -1279,28 +1270,6 @@ bool is_tty(int fd) noexcept {
   return ::_isatty(fd) != 0;
 #else
   return ::isatty(fd) != 0;
-#endif
-}
-
-int terminal_cols(int fd) noexcept {
-  if (fd < 0) return 0;
-#ifdef _WIN32
-  HANDLE h = INVALID_HANDLE_VALUE;
-  if (fd == 1) h = GetStdHandle(STD_OUTPUT_HANDLE);
-  else if (fd == 2) h = GetStdHandle(STD_ERROR_HANDLE);
-  else {
-    const std::intptr_t osf = ::_get_osfhandle(fd);
-    if (osf != -1) h = reinterpret_cast<HANDLE>(osf);
-  }
-  if (h == INVALID_HANDLE_VALUE || h == nullptr) return 0;
-  CONSOLE_SCREEN_BUFFER_INFO info{};
-  if (!GetConsoleScreenBufferInfo(h, &info)) return 0;
-  const int cols = int(info.srWindow.Right) - int(info.srWindow.Left) + 1;
-  return cols > 0 ? cols : 0;
-#else
-  struct winsize ws {};
-  if (::ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return int(ws.ws_col);
-  return 0;
 #endif
 }
 

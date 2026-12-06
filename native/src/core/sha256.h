@@ -14,7 +14,7 @@ class Sha256 {
  public:
   Sha256() { reset(); }
 
-  void update(const void* data, std::size_t len) {
+  Sha256& update(const void* data, std::size_t len) {
     const auto* p = static_cast<const std::uint8_t*>(data);
     total_bits_ += std::uint64_t(len) * 8;
     while (len > 0) {
@@ -28,9 +28,18 @@ class Sha256 {
         buf_len_ = 0;
       }
     }
+    return *this;
   }
 
-  void update_str(std::string_view s) { update(s.data(), s.size()); }
+  Sha256& update_str(std::string_view s) { return update(s.data(), s.size()); }
+
+  template <class T>
+  Sha256& update_val(const T& v) { return update(&v, sizeof(v)); }
+
+  Sha256& update_len_str(std::string_view s) {
+    const std::size_t n = s.size();
+    return update_val(n).update(s.data(), n);
+  }
 
   std::array<std::uint8_t, 32> digest() {
     buf_[buf_len_++] = 0x80;

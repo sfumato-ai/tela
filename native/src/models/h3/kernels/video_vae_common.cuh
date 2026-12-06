@@ -20,21 +20,6 @@ __device__ __forceinline__ float block_reduce_sum_8(float val, float (&wbuf)[8])
   return total;
 }
 
-template <int GroupSize>
-__device__ __forceinline__ unsigned subgrp_mask() {
-  return h3::linear::int4::detail::subgroup_mask<GroupSize>();
-}
-
-template <int GroupSize>
-__device__ __forceinline__ void walsh_hadamard_w4(float (&v)[8], int lane_in_grp) {
-  h3::linear::int4::detail::walsh_hadamard<GroupSize>(v, lane_in_grp);
-}
-
-template <int GroupSize>
-__device__ __forceinline__ std::uint32_t pack_int4_group(const float (&v)[8], float clip, __half& scale_out) {
-  return h3::linear::int4::detail::quantize_group_pack<GroupSize>(v, clip, scale_out);
-}
-
 __device__ __forceinline__ void rms_norm_quant_int4_128(
     float (&v)[8], float ss, int row, const float* __restrict__ norm_w,
     std::uint8_t* __restrict__ q_codes, __half* __restrict__ q_scale_gn, int scale_stride) {
@@ -46,9 +31,9 @@ __device__ __forceinline__ void rms_norm_quant_int4_128(
   const float nw[8] = {n0.x, n0.y, n0.z, n0.w, n1.x, n1.y, n1.z, n1.w};
 #pragma unroll
   for (int j = 0; j < 8; ++j) v[j] *= rstd * nw[j];
-  walsh_hadamard_w4<128>(v, lane_in_grp);
+  h3::linear::int4::detail::walsh_hadamard<128>(v, lane_in_grp);
   __half sh;
-  const std::uint32_t packed = pack_int4_group<128>(v, 1.0f, sh);
+  const std::uint32_t packed = h3::linear::int4::detail::quantize_group_pack<128>(v, 1.0f, sh);
   reinterpret_cast<std::uint32_t*>(q_codes + std::size_t(row) * (k_dec_dim / 2))[tid] = packed;
   if (lane_in_grp == 0) q_scale_gn[std::size_t(grp) * scale_stride + row] = sh;
 }

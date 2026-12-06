@@ -11,7 +11,7 @@ namespace h3::layout {
 namespace {
 
 enum class Group { text, audio, video, guide, cond, cond_audio, sheet, ref_audio };
-constexpr int group_count = 8;
+constexpr int k_group_count = 8;
 
 Group group_of(const Segment& segment) {
   switch (segment.kind) {
@@ -42,7 +42,7 @@ int phase_of(Kind kind) {
   throw std::runtime_error("layout: unknown segment kind");
 }
 
-void check_layout(std::span<const Segment> segments, std::span<const double> positions, std::span<const std::uint8_t> tags) {
+void validate(std::span<const Segment> segments, std::span<const double> positions, std::span<const std::uint8_t> tags) {
   const auto fail = [](std::size_t i, const std::string& what) {
     throw std::runtime_error("layout: segment " + std::to_string(i) + " " + what);
   };
@@ -53,13 +53,18 @@ void check_layout(std::span<const Segment> segments, std::span<const double> pos
     const int n = s.end - s.begin;
     if (s.begin != row || n <= 0)
       fail(i, "[" + std::to_string(s.begin) + ", " + std::to_string(s.end) + ") is empty or does not continue the rows before it (row " + std::to_string(row) + ")");
-    const bool bad_grid = has_grid(s.kind)
-        ? (std::min({s.t, s.h, s.w}) <= 0 || (s.is_sparse && (s.kind == Kind::ref_img || s.kind == Kind::cond) ? n > std::int64_t(s.t) * s.h * s.w : std::int64_t(s.t) * s.h * s.w != n))
-        : (s.t || s.h || s.w);
+    bool bad_grid = false;
+    if (has_grid(s.kind)) {
+      const std::int64_t grid_cells = std::int64_t(s.t) * s.h * s.w;
+      const bool allow_sparse = s.is_sparse && (s.kind == Kind::ref_img || s.kind == Kind::cond);
+      bad_grid = std::min({s.t, s.h, s.w}) <= 0 || (allow_sparse ? n > grid_cells : grid_cells != n);
+    } else {
+      bad_grid = s.t != 0 || s.h != 0 || s.w != 0;
+    }
     if (bad_grid)
       fail(i, "has the grid " + std::to_string(s.t) + "x" + std::to_string(s.h) + "x" + std::to_string(s.w) + " for " + std::to_string(n) + " rows");
     if (is_audio(s.kind) && n % 2) fail(i, "has an odd number of audio rows");
-    if (phase_of(s.kind) < phase) fail(i, "is out of the order PackedLayout packs the kinds in");
+    if (phase_of(s.kind) < phase) fail(i, "is out of the required segment kind order");
     phase = phase_of(s.kind);
     ++per_phase[phase];
     row = s.end;
@@ -75,13 +80,13 @@ void check_layout(std::span<const Segment> segments, std::span<const double> pos
 }
 
 Layout regroup(std::span<const Segment> segments, std::span<const double> positions, std::span<const std::uint8_t> tags) {
-  check_layout(segments, positions, tags);
+  validate(segments, positions, tags);
   Layout layout;
   layout.rows = segments.back().end;
   layout.segments.assign(segments.begin(), segments.end());
   layout.tags.assign(tags.begin(), tags.end());
 
-  std::array<int, group_count> next{};
+  std::array<int, k_group_count> next{};
   for (const Segment& s : segments) next[int(group_of(s))] += s.end - s.begin;
   const int guide_n = next[int(Group::guide)], sheet_n = next[int(Group::sheet)];
   const int cond_v = next[int(Group::cond)], cond_a = next[int(Group::cond_audio)];

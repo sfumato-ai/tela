@@ -55,9 +55,9 @@ std::size_t effective_budget_bytes(const h3_engine& e) {
   std::size_t free_b = 0, total_b = 0;
   CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
   const std::size_t hw = free_b + e.model.arena.capacity() + e.model.heap.mapped() + e.model.branch_heap.mapped();
-  constexpr std::size_t ctx_overhead = std::size_t(450) << 20;
+  constexpr std::size_t k_ctx_overhead = std::size_t(450) << 20;
   if (e.options.vram_budget == 0) return hw;
-  return std::min(hw, e.options.vram_budget > ctx_overhead ? e.options.vram_budget - ctx_overhead : 0);
+  return std::min(hw, e.options.vram_budget > k_ctx_overhead ? e.options.vram_budget - k_ctx_overhead : 0);
 }
 
 bool host_ram_tight_for(std::size_t next_stage_bytes) noexcept {
@@ -402,10 +402,9 @@ void load_weights(h3_engine& e) {
   const std::vector<lora::File> eff = effective_loras(e.options, dwd_has_dit);
   const lora::Stack stack = lora::open(eff, model::linears());
   e.model.vram_budget = e.options.vram_budget;
-  const std::vector<lora::File> fold_loras = loras_with(eff, lora::Apply::fold);
   model::W4A4LoadOptions w4a4_opts{
       .act_scales = e.options.act_scales, .hessians_dir = e.options.hessians,
-      .fold_loras = fold_loras, .adapter_overlay = overlay,
+      .adapter_overlay = overlay,
       .vram_budget = e.options.vram_budget, .nvfp4_hadamard = e.options.is_nvfp4_hadamard, .on_calibrate = {},
   };
   if (dwd_has_dit) {
@@ -770,12 +769,8 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
   const std::size_t eff_budget_bytes = effective_budget_bytes(e);
   s.wplan = plan_windows(s.geometry.video_t, s.geometry.audio_t, s.geometry.reference_t, e.options.window_frames,
                          e.options.window_overlap, eff_budget_bytes, s.geometry.height / 16, s.geometry.width / 16);
-  if (s.wplan.is_windowed() && s.eff.cfg_scale > 1.0f)
-    throw std::runtime_error("pack_windows: CFG (--cfg > 1.0) is not supported with windowed MultiDiffusion; use --cfg 1.0 or increase --window-frames");
   if (s.wplan.is_windowed() && !e.options.dwd_adapter.empty())
     throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
-  if (s.wplan.is_windowed() && s.eff_pack.keyframe_until > 0.f && s.geometry.has_keyframes())
-    throw std::runtime_error("pack_windows: --keyframe-until > 0 with keyframes is not supported with windowed MultiDiffusion; set --keyframe-until 0 or increase --window-frames");
 
   ScopeGuard finish_codecs{[&] {
     e.active_gazes = nullptr;
@@ -841,7 +836,7 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
             : ensure_codecs(e).decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
                                                     s.request.audio_t, s.eff_pack.audio_mode);
     model::prepare(e.model, s.request, s.eff_attn, stage_bytes, e.stream);
-    CUDA_CHECK(cudaStreamSynchronize(e.stream));
+    gpu::sync_setup(e.stream);
     out.restore_ms = since_ms(mark);
     attach_progress(s.request.layout.rows, std::max(1, int(s.request.sigmas.size()) - 1));
     mark = Clock::now();
@@ -851,7 +846,7 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
     win_attn.reuse_blocks = 0, win_attn.reuse_adaptive = false;
     if (win_attn.step_cache == plan::StepCache::reuse) win_attn.step_cache = plan::StepCache::off;
     model::prepare(e.model, model::make_window_request(s.wpacked.base_request, s.ctx_windows), win_attn, 0, e.stream);
-    CUDA_CHECK(cudaStreamSynchronize(e.stream));
+    gpu::sync_setup(e.stream);
     out.restore_ms = since_ms(mark);
     attach_progress(s.ctx_windows[0].layout.rows, std::max(1, int(s.wpacked.base_request.sigmas.size()) - 1));
     mark = Clock::now();
@@ -1064,10 +1059,10 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
 
 void free_vram(h3_engine& e) {
   CUDA_CHECK(cudaSetDevice(e.options.device));
-  if (e.stream) CUDA_CHECK(cudaStreamSynchronize(e.stream));
+  if (e.stream) gpu::sync_setup(e.stream);
   park_heaps(e);
   e.codecs.reset();
-  if (e.stream) CUDA_CHECK(cudaStreamSynchronize(e.stream));
+  if (e.stream) gpu::sync_setup(e.stream);
 }
 
 void quantize_checkpoint(const char* const* options, int count, const char* out_path, h3_progress_fn fn, void* ctx) {
@@ -1095,7 +1090,6 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   const lora::Stack stack = lora::open(eff_loras, model::linears());
   model::W4A4LoadOptions w4a4_opts{
       .act_scales = opts.act_scales, .hessians_dir = opts.hessians,
-      .fold_loras = loras_with(eff_loras, lora::Apply::fold),
       .adapter_overlay = overlay, .vram_budget = opts.vram_budget,
       .nvfp4_hadamard = opts.is_nvfp4_hadamard,
       .on_calibrate = make_calibrate_cb(fn, ctx, prop.major * 10 + prop.minor, parse::clean_gpu_name(prop.name),
@@ -1106,7 +1100,7 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
     model::export_self_contained_nvfp4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
   else
     model::export_self_contained_w4a4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
-  CUDA_CHECK(cudaStreamSynchronize(stream));
+  gpu::sync_download(stream);
 }
 
 bool has_dit_overlay_tensors(const fs::path& path) {
@@ -1136,6 +1130,24 @@ fs::path resolve_adapter_overlay(const Options& options) {
     overlay = f.path;
   }
   return overlay;
+}
+
+}
+
+namespace h3::engine {
+
+RenderMeta render_meta(const h3_engine* e) {
+  RenderMeta meta;
+  if (!e) return meta;
+  if (!e->options.checkpoint.empty()) meta.model = e->options.checkpoint.stem().string();
+  const gpu::Precision& prec = e->model.profile.precision;
+  switch (prec.weights) {
+    case linear::Format::int4: meta.quant = (prec.linear == linear::Path::w4a8) ? "w4a8" : "w4a4"; break;
+    case linear::Format::int8: meta.quant = "int8"; break;
+    case linear::Format::bf16: meta.quant = "bf16"; break;
+    case linear::Format::nvfp4: meta.quant = (prec.linear == linear::Path::w4a8) ? "nvfp4a8" : "nvfp4"; break;
+  }
+  return meta;
 }
 
 }

@@ -139,21 +139,6 @@ struct Oracle {
   }
 };
 
-template <class T>
-T* upload(const std::vector<T>& host) {
-  T* device = nullptr;
-  CUDA_CHECK(cudaMalloc(&device, host.size() * sizeof(T)));
-  CUDA_CHECK(cudaMemcpy(device, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice));
-  return device;
-}
-
-template <class T>
-std::vector<T> download(const void* device, std::size_t count) {
-  std::vector<T> host(count);
-  CUDA_CHECK(cudaMemcpy(host.data(), device, count * sizeof(T), cudaMemcpyDeviceToHost));
-  return host;
-}
-
 std::vector<std::pair<std::string, double>> reference_errors() {
   const std::filesystem::path root = check::data_root();
   const std::filesystem::path file = root.empty() ? std::filesystem::path{} : (root / "refs/R3-VAE/prepare-reference-errors.json");
@@ -203,10 +188,10 @@ Sums compare_frame(const Oracle& o, const Case& c, int channels, int fo, const C
   return s;
 }
 
-struct Device {
-  __half *x = nullptr, *gamma = nullptr, *beta = nullptr;
-  float* stats = nullptr;
-  void* prepared = nullptr;
+struct ConvBuffers {
+  test_gpu::DeviceBuf<__half> x, gamma, beta;
+  test_gpu::DeviceBuf<float> stats;
+  test_gpu::DeviceBuf<std::byte> prepared;
 };
 
 double median(std::vector<double> v) {
@@ -214,7 +199,7 @@ double median(std::vector<double> v) {
   return v[v.size() / 2];
 }
 
-void check_speed(const Case& c, Format format, const Device& d, std::size_t prepared_bytes) {
+void check_speed(const Case& c, Format format, const ConvBuffers& d, std::size_t prepared_bytes) {
   constexpr int runs = 7;
   const int channels = channels_of(c, format);
   const Pad pad = c.pad;
@@ -224,8 +209,8 @@ void check_speed(const Case& c, Format format, const Device& d, std::size_t prep
   std::vector<double> ms;
   for (int i = 0; i < runs + 1; ++i) {
     CUDA_CHECK(cudaEventRecord(begin, nullptr));
-    conv::stats(path, d.x, shape, groups, eps, d.stats, nullptr);
-    conv::prepare(path, format, d.x, shape, d.stats, d.gamma, d.beta, groups, pad, channels, d.prepared, nullptr);
+    conv::stats(path, d.x.ptr, shape, groups, eps, d.stats.ptr, nullptr);
+    conv::prepare(path, format, d.x.ptr, shape, d.stats.ptr, d.gamma.ptr, d.beta.ptr, groups, pad, channels, d.prepared.ptr, nullptr);
     CUDA_CHECK(cudaEventRecord(end, nullptr));
     CUDA_CHECK(cudaEventSynchronize(end));
     float elapsed = 0;
@@ -249,16 +234,15 @@ void check_speed(const Case& c, Format format, const Device& d, std::size_t prep
 
 void run_case(const Case& c, bool is_small, const std::vector<std::pair<std::string, double>>& references) {
   const Oracle o(c);
-  Device d;
-  d.x = upload(o.x), d.gamma = upload(o.gamma), d.beta = upload(o.beta);
+  ConvBuffers d{test_gpu::DeviceBuf<__half>(o.x), test_gpu::DeviceBuf<__half>(o.gamma), test_gpu::DeviceBuf<__half>(o.beta), {}, {}};
   const std::size_t frames = std::size_t(c.x.n) * c.x.d;
 
   if (c.is_norm) {
-    CUDA_CHECK(cudaMalloc(&d.stats, conv::stats_bytes(c.x, groups)));
-    CUDA_CHECK(cudaMemset(d.stats, 0xFF, conv::stats_bytes(c.x, groups)));
-    conv::stats(path, d.x, c.x, groups, eps, d.stats, nullptr);
+    d.stats = test_gpu::DeviceBuf<float>(conv::stats_bytes(c.x, groups) / sizeof(float));
+    d.stats.fill_byte(0xFF);
+    conv::stats(path, d.x.ptr, c.x, groups, eps, d.stats.ptr, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
-    const std::vector<float> got = download<float>(d.stats, frames * groups * 2);
+    const std::vector<float> got = d.stats.download(frames * groups * 2);
     double worst_mean = 0, worst_rstd = 0;
     for (std::size_t i = 0; i < frames * groups; ++i) {
       worst_mean = std::max(worst_mean, std::fabs(double(got[2 * i]) - o.mean[i]) * o.rstd[i]);
@@ -272,10 +256,10 @@ void run_case(const Case& c, bool is_small, const std::vector<std::pair<std::str
   for (Format format : {Format::fp16, Format::int8}) {
     const int channels = channels_of(c, format);
     const std::size_t bytes = conv::prepared_bytes(format, c.x, c.pad, channels);
-    CUDA_CHECK(cudaMalloc(&d.prepared, bytes));
-    CUDA_CHECK(cudaMemset(d.prepared, 0x7F, bytes));
-    const conv::Input in = conv::prepare(path, format, d.x, c.x, d.stats, c.is_norm ? d.gamma : nullptr, c.is_norm ? d.beta : nullptr, groups,
-                                         c.pad, channels, d.prepared, nullptr);
+    d.prepared = test_gpu::DeviceBuf<std::byte>(bytes);
+    d.prepared.fill_byte(0x7F);
+    const conv::Input in = conv::prepare(path, format, d.x.ptr, c.x, d.stats.ptr, c.is_norm ? d.gamma.ptr : nullptr,
+                                         c.is_norm ? d.beta.ptr : nullptr, groups, c.pad, channels, d.prepared.ptr, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
     const Shape s = in.shape;
     require(s.n == c.x.n && s.d == c.x.d + c.pad.front && s.h == c.x.h + c.pad.top + c.pad.bottom && s.w == c.x.w + c.pad.left + c.pad.right &&
@@ -286,12 +270,12 @@ void run_case(const Case& c, bool is_small, const std::vector<std::pair<std::str
     std::vector<Sums> sums(frames_out);
     const std::string label = std::string(c.name) + (format == Format::fp16 ? " fp16" : " int8");
     if (format == Format::fp16) {
-      const std::vector<__half> got = download<__half>(in.codes, count);
+      const std::vector<__half> got = test_gpu::download_vec<__half>(in.codes, count);
       parallel_for(frames_out, [&](int fo) { sums[fo] = compare_frame<__half>(o, c, channels, fo, got.data(), 0.0); });
       lock(got.data(), count * sizeof(__half));
     } else {
-      const std::vector<float> scale = download<float>(in.scale, c.x.n);
-      const std::vector<std::int8_t> got = download<std::int8_t>(in.codes, count);
+      const std::vector<float> scale = test_gpu::download_vec<float>(in.scale, c.x.n);
+      const std::vector<std::int8_t> got = test_gpu::download_vec<std::int8_t>(in.codes, count);
       double worst_scale = 0;
       for (int n = 0; n < c.x.n; ++n) worst_scale = std::max(worst_scale, std::fabs(double(scale[n]) - o.peak[n] / 127.0) / (o.peak[n] / 127.0));
       std::printf("  %-18s scale: worst error %.2e of the oracle's (bar %.0e)\n", label.c_str(), worst_scale, scale_bar);
@@ -320,9 +304,7 @@ void run_case(const Case& c, bool is_small, const std::vector<std::pair<std::str
       require(total.bad_codes == 0, label + ": codes are not round(value / scale)");
     }
     if (c.is_speed && !is_small) check_speed(c, format, d, bytes);
-    CUDA_CHECK(cudaFree(d.prepared));
   }
-  for (void* p : {static_cast<void*>(d.x), static_cast<void*>(d.gamma), static_cast<void*>(d.beta), static_cast<void*>(d.stats)}) CUDA_CHECK(cudaFree(p));
 }
 
 }  // namespace

@@ -51,18 +51,6 @@ std::string read_prompt(const fs::path& file) {
   return s.str();
 }
 
-template <class A, class B>
-double rel_l2(const A* a, const B* b, std::size_t n) {
-  double diff = 0, norm = 0;
-  for (std::size_t i = 0; i < n; ++i) {
-    const double da = double(a[i]) - double(b[i]);
-    const double vb = double(b[i]);
-    diff += da * da;
-    norm += vb * vb;
-  }
-  return norm > 0 ? std::sqrt(diff / norm) : std::sqrt(diff);
-}
-
 }  // namespace
 
 int main() {
@@ -107,21 +95,21 @@ int main() {
 
     engine::Encoded enc;
     enc.prompt = codecs.encode_prompt(in, g, arena, stream, true);
-    enc.sheet = codecs.encode_sheet(in, g, arena, stream);
+    enc.sheet = codecs.encode_sheets(in, g, arena, stream).at(0);
     enc.guide = codecs.encode_guide(in, g, arena, stream);
     enc.sound = codecs.encode_sound(in, g, arena, stream);
 
     const Safetensors ref_sheet(check::data("r3cap/crush-092mp/sheet.safetensors"));
     const auto want_sheet = check::read<float>(ref_sheet, "Sheet.latent");
     check::require(enc.sheet.latent.size() == want_sheet.size(), "sheet latent size mismatch");
-    const double sheet_err = rel_l2(enc.sheet.latent.data(), want_sheet.data(), want_sheet.size());
+    const double sheet_err = check::rel_l2(enc.sheet.latent, want_sheet);
     std::printf("sheet rel_l2=%.4e (bar 5.0e-3)\n", sheet_err);
     check::require(sheet_err <= 5e-3, "sheet latent rel_l2 exceeded bar");
 
     const Safetensors ref_guide(check::data("r3cap/crush-092mp/guide.safetensors"));
     const auto want_guide = check::read<float>(ref_guide, "Guide.latent");
     check::require(enc.guide.latent.size() == want_guide.size(), "guide latent size mismatch");
-    const double guide_err = rel_l2(enc.guide.latent.data(), want_guide.data(), want_guide.size());
+    const double guide_err = check::rel_l2(enc.guide.latent, want_guide);
     std::printf("guide rel_l2=%.4e (bar 5.0e-3)\n", guide_err);
     check::require(guide_err <= 5e-3, "guide latent rel_l2 exceeded bar");
 
@@ -131,10 +119,10 @@ int main() {
     const auto o_tgt = check::read<double>(aud_oracle, "latent_tgt");
     const auto r_ref = check::read<float>(aud_ref, "latent_ref");
     const auto r_tgt = check::read<float>(aud_ref, "latent_tgt");
-    const double err_aref = rel_l2(enc.sound.reference.data(), o_ref.data(), o_ref.size());
-    const double bar_aref = rel_l2(r_ref.data(), o_ref.data(), o_ref.size());
-    const double err_atgt = rel_l2(enc.sound.target.data(), o_tgt.data(), o_tgt.size());
-    const double bar_atgt = rel_l2(r_tgt.data(), o_tgt.data(), o_tgt.size());
+    const double err_aref = check::rel_l2(enc.sound.reference, o_ref);
+    const double bar_aref = check::rel_l2(r_ref, o_ref);
+    const double err_atgt = check::rel_l2(enc.sound.target, o_tgt);
+    const double bar_atgt = check::rel_l2(r_tgt, o_tgt);
     std::printf("sound ref=%.3e (bar %.3e) tgt=%.3e (bar %.3e)\n", err_aref, bar_aref, err_atgt, bar_atgt);
     check::require(err_aref <= bar_aref && err_atgt <= bar_atgt, "audio VAE latent exceeded reference error");
 
@@ -148,13 +136,7 @@ int main() {
       const Safetensors td(text_cap), to(text_oracle);
       check::require(enc.prompt.tags == check::read<std::uint8_t>(td, "Prompt.tags"), "prompt tags mismatch vs R3-CAP");
       const auto want_states = check::read<float>(to, "final.oracle");
-      double d = 0, n = 0;
-      for (std::size_t i = 0; i < want_states.size(); ++i) {
-        const double e = double(float(enc.prompt.states[i])) - double(want_states[i]);
-        d += e * e;
-        n += double(want_states[i]) * double(want_states[i]);
-      }
-      const double te_err = std::sqrt(d / n);
+      const double te_err = check::rel_l2(enc.prompt.states, want_states);
       std::printf("prompt rel_l2=%.4e (bar 0.1456)\n", te_err);
       check::require(te_err <= 0.1456, "prompt states rel_l2 exceeded FP32 oracle bar");
     }

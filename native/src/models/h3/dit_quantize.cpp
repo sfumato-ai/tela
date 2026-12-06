@@ -54,15 +54,6 @@ std::span<const std::byte> vec_bytes(const std::vector<T>& v) {
 
 std::span<const std::byte> view_bytes(const TensorView& v) { return {v.data, v.bytes}; }
 
-const TensorView& expect_view(const Safetensors& file, const std::filesystem::path& path, const std::string& name,
-                              Dtype dtype, std::initializer_list<std::int64_t> shape) {
-  const TensorView& v = file.at(name);
-  if (v.dtype != dtype) throw std::runtime_error(path.string() + ": unexpected dtype on " + name);
-  if (v.shape.size() != shape.size() || !std::equal(v.shape.begin(), v.shape.end(), shape.begin()))
-    throw std::runtime_error(path.string() + ": tensor shape mismatch on " + name);
-  return v;
-}
-
 struct QuantConfig {
   quant::Format format = quant::Format::w4a4;
   linear::int4::CalibrateOptions int4_opts{};
@@ -215,11 +206,11 @@ LayerPayload inspect_w4a4_layer(const Safetensors& file, const std::filesystem::
   const int grp = (ws.shape[1] > 0 && sp.cols % ws.shape[1] == 0) ? static_cast<int>(sp.cols / ws.shape[1]) : 0;
   if (grp != 64 && grp != 128 && grp != 256)
     throw std::runtime_error(path.string() + ": unsupported w_scale group size on " + pfx);
-  const TensorView& qw = expect_view(file, path, pfx + ".q_weight", Dtype::u8, {sp.rows, sp.cols / 2});
-  expect_view(file, path, pfx + ".w_scale", Dtype::f16, {sp.rows, sp.cols / grp});
-  expect_view(file, path, pfx + ".lora_up", Dtype::bf16, {sp.rows, rank});
-  const TensorView& ld = expect_view(file, path, pfx + ".lora_down", Dtype::bf16, {rank, sp.cols});
-  const TensorView& sm = expect_view(file, path, pfx + ".smooth_scale", Dtype::bf16, {sp.cols});
+  const TensorView& qw = expect_tensor(file, pfx + ".q_weight", Dtype::u8, {sp.rows, sp.cols / 2});
+  expect_tensor(file, pfx + ".w_scale", Dtype::f16, {sp.rows, sp.cols / grp});
+  expect_tensor(file, pfx + ".lora_up", Dtype::bf16, {sp.rows, rank});
+  const TensorView& ld = expect_tensor(file, pfx + ".lora_down", Dtype::bf16, {rank, sp.cols});
+  const TensorView& sm = expect_tensor(file, pfx + ".smooth_scale", Dtype::bf16, {sp.cols});
   return {view_bytes(qw), view_bytes(ws), {}, view_bytes(sm), view_bytes(lu), view_bytes(ld), rank, grp};
 }
 
@@ -233,23 +224,23 @@ LayerPayload inspect_nvfp4_layer(const Safetensors& file, const std::filesystem:
                                "`tela quantize --format nvfp4`)");
     }
   }
-  const TensorView& w = expect_view(file, path, pfx + ".weight", Dtype::u8, {sp.rows, sp.cols / 2});
+  const TensorView& w = expect_tensor(file, pfx + ".weight", Dtype::u8, {sp.rows, sp.cols / 2});
   const TensorView& ws =
-      expect_view(file, path, pfx + ".weight_scale", Dtype::f8_e4m3, {sp.rows, sp.cols / linear::nvfp4::k_block_elems});
+      expect_tensor(file, pfx + ".weight_scale", Dtype::f8_e4m3, {sp.rows, sp.cols / linear::nvfp4::k_block_elems});
   const TensorView& ws2 = file.at(pfx + ".weight_scale_2");
   const bool valid_s2 = ws2.shape.empty() || (ws2.shape.size() == 1 && ws2.shape[0] == 1);
   if (ws2.dtype != Dtype::f32 || !valid_s2 || ws2.bytes != sizeof(float))
     throw std::runtime_error(path.string() + ": NVFP4 weight_scale_2 mismatch on " + pfx);
   LayerPayload out{view_bytes(w), view_bytes(ws), view_bytes(ws2), {}, {}, {}, 0, linear::nvfp4::k_block_elems};
   if (file.has(pfx + ".smooth_scale"))
-    out.smooth = view_bytes(expect_view(file, path, pfx + ".smooth_scale", Dtype::bf16, {sp.cols}));
+    out.smooth = view_bytes(expect_tensor(file, pfx + ".smooth_scale", Dtype::bf16, {sp.cols}));
   const bool has_lu = file.has(pfx + ".lora_up");
   if (has_lu != file.has(pfx + ".lora_down"))
     throw std::runtime_error(path.string() + ": partial NVFP4 SVDQuant factors on " + pfx);
   if (has_lu) {
-    const TensorView& lu = expect_view(file, path, pfx + ".lora_up", Dtype::bf16, {sp.rows, linear::nvfp4::k_default_rank});
+    const TensorView& lu = expect_tensor(file, pfx + ".lora_up", Dtype::bf16, {sp.rows, linear::nvfp4::k_default_rank});
     const TensorView& ld =
-        expect_view(file, path, pfx + ".lora_down", Dtype::bf16, {linear::nvfp4::k_default_rank, sp.cols});
+        expect_tensor(file, pfx + ".lora_down", Dtype::bf16, {linear::nvfp4::k_default_rank, sp.cols});
     out.lora_up = view_bytes(lu);
     out.lora_down = view_bytes(ld);
     out.rank = linear::nvfp4::k_default_rank;
@@ -436,7 +427,6 @@ CachePlan resolve_cache_plan(const QuantConfig& cfg, const std::filesystem::path
 
 struct CalibSession {
   const QuantConfig& cfg;
-  const std::filesystem::path& act_scales_path;
   Safetensors act_file;
   quant::LayerBounds bounds;
   bool populate_device = false;
@@ -450,7 +440,7 @@ struct CalibSession {
 
   CalibSession(const QuantConfig& c, const quant::LayerBounds& b, const std::filesystem::path& hess_dir,
                const std::filesystem::path& act_path, bool pop_dev)
-      : cfg(c), act_scales_path(act_path), act_file(act_path), bounds(b), populate_device(pop_dev) {
+      : cfg(c), act_file(act_path), bounds(b), populate_device(pop_dev) {
     if (cfg.is_nvfp4()) {
       if (!cfg.use_hess || populate_device) {
         stage.ws_bytes = std::size_t(b.max_rows) * (b.max_cols / linear::nvfp4::k_block_elems);
@@ -570,7 +560,7 @@ struct CalibSession {
   linear::Weight run_layer(detail::Load& l, const lora::Linear& lin, const quant::LinearSpec& sp, int layer_idx,
                            void* out_mem, SafetensorsStreamWriter& writer) {
     detail::load_folded_fp32(l, lin);
-    const TensorView& act_v = expect_view(act_file, act_scales_path, sp.key, Dtype::bf16, {sp.cols});
+    const TensorView& act_v = expect_tensor(act_file, sp.key, Dtype::bf16, {sp.cols});
     detail::upload(l, d_x_rms, act_v.data, act_v.bytes);
     return hess_eng ? calibrate_hessian(l, sp, out_mem, writer) : calibrate_fast(l, sp, layer_idx, out_mem, writer);
   }
@@ -842,20 +832,6 @@ std::vector<float> HessianSource::load_tri(std::string_view layer_prefix, int ex
   return v_tri;
 }
 
-bool is_image_checkpoint(const Safetensors& file, const Load& l) {
-  if (has_tensor(l, "audio_patch_proj.weight")) return false;
-  const auto cfg_it = file.metadata().find("config");
-  const std::string_view cfg_json =
-      cfg_it != file.metadata().end() ? std::string_view(cfg_it->second) : std::string_view{};
-  std::int64_t vh_rows = 0;
-  if (has_tensor(l, "final_layer.video_out.weight")) {
-    const ResolvedTensor vh_res = resolve_tensor(l, "final_layer.video_out.weight", false);
-    const TensorView& vh_v = vh_res.file->at(vh_res.name);
-    if (vh_v.shape.size() == 2) vh_rows = vh_v.shape[0];
-  }
-  return parse_pdd_config(cfg_json, vh_rows).steps > 1;
-}
-
 ExportPrefix prepare_export_prefix(const Load& l, const std::vector<lora::Linear>& linears, bool inspect_blocks) {
   ExportPrefix out;
   const std::size_t block_linear_count = std::size_t(block_count) * 4;
@@ -902,31 +878,12 @@ void write_export_prefix(Load& l, const std::vector<lora::Linear>& linears, cons
     writer.write_host(v.data, v.bytes);
   }
   const std::size_t block_linear_count = std::size_t(block_count) * 4;
+  std::vector<bf16> conv;
   for (std::size_t i = block_linear_count; i < linears.size(); ++i) {
-    const lora::Linear& lin = linears[i];
-    const linear::Format stored = check_linear(l, lin);
-    const std::string rel = strip_diffusion_prefix(lin.key);
-    const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, lin.key) > 0;
-    if (!is_patched && stored == linear::Format::bf16) {
-      const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
-      const TensorView& v = res.file->at(res.name);
-      if (v.dtype == Dtype::bf16 && !res.swap_row_halves) {
-        writer.write_host(v.data, v.bytes);
-      } else {
-        const std::size_t count = std::size_t(lin.rows) * lin.cols;
-        std::vector<bf16> conv(count);
-        read_into(*res.file, res.name, conv.data(), count);
-        if (res.swap_row_halves) swap_row_halves(conv.data(), lin.rows, std::size_t(lin.cols));
-        writer.write_host(conv.data(), count * sizeof(bf16));
-      }
-    } else {
-      load_folded_fp32(l, lin);
-      const linear::Weight dev_out = wrap_weight(d_ref_out, linear::Format::bf16, lin.rows, lin.cols);
-      linear::quantize_weight(linear::Format::bf16, l.values,
-                              is_patched ? std::optional<std::uint64_t>(lora::seed_of(lin.key)) : std::nullopt,
-                              dev_out, l.stream);
-      writer.write_dev(dev_out.codes, std::size_t(lin.rows) * lin.cols * sizeof(bf16), l.stream);
-    }
+    const Bf16Materialized m = materialize_bf16_linear(l, linears[i], d_ref_out, nullptr, conv);
+    if (m.kind == Bf16Source::raw_host) writer.write_host(m.raw.ptr(), m.raw.bytes);
+    else if (m.kind == Bf16Source::host_buf) writer.write_host(conv.data(), m.bytes);
+    else writer.write_dev(m.dev_codes, m.bytes, l.stream);
   }
 }
 

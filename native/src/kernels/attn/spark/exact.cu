@@ -4,12 +4,10 @@
 
 #include "core/check.h"
 #include "core/math.h"
-#include "core/os.h"
 
 #include <cuda_fp16.h>
 
 #include <algorithm>
-#include <cstdlib>
 
 namespace h3::attn::spark {
 namespace {
@@ -561,7 +559,7 @@ __global__ void __launch_bounds__(threads, min_blocks) exact_sparse_kernel(const
 }
 
 template <bool use_fp8>
-void launch_exact(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_already_fp8, cudaStream_t stream) {
+void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_already_fp8, cudaStream_t stream) {
   if constexpr (use_fp8) {
     if (!v_already_fp8) {
       const std::size_t v_u4 = std::size_t(dims.heads) * dims.tiles * tile_bytes / 16;
@@ -616,9 +614,9 @@ void run_exact(const Dims& dims, const std::int32_t* query_permutation, const st
                        out, dims.video_tokens, dims.queries, dims.rows, dims.heads, dims.tiles, dims.padded, dims.sink_first,
                        k_pv_tau};
   if (use_fp8) {
-    launch_exact<true>(dims, b, pm, v_already_fp8, stream);
+    dispatch<true>(dims, b, pm, v_already_fp8, stream);
   } else {
-    launch_exact<false>(dims, b, pm, false, stream);
+    dispatch<false>(dims, b, pm, false, stream);
   }
 }
 

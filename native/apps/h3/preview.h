@@ -19,7 +19,7 @@
 
 namespace h3::cli {
 
-inline constexpr float kLatentToRgb[3][24] = {
+inline constexpr float k_latent_to_rgb[3][24] = {
     {-1.835213f, -3.177103f, +52.738117f, +19.085371f, +12.508756f, +15.373006f, +3.237653f, +4.915442f,
      +0.801089f, +27.720369f, -8.543862f, -5.024215f, +1.531772f, -1.665910f, -0.918495f, +0.659245f,
      -1.217809f, -6.498866f, -2.112811f, +8.887897f, -0.429358f, -2.619431f, -1.846158f, -0.011538f},
@@ -30,9 +30,9 @@ inline constexpr float kLatentToRgb[3][24] = {
      -0.187241f, +12.384982f, -0.355648f, +3.636992f, +3.052049f, -0.943235f, +1.910877f, -1.737679f,
      +0.455490f, -1.625906f, -2.284287f, +4.641186f, +1.770336f, -4.545582f, +1.884891f, +0.421952f},
 };
-inline constexpr float kLatentToRgbBias[3] = {+145.880188f, +138.969955f, +130.376190f};
-inline constexpr int kMaxPreviewFrames = 8;
-inline constexpr std::array<std::string_view, 5> kSfumatoGlyphs = {"\xc2\xb7", "\xe2\x96\x91", "\xe2\x96\x92", "\xe2\x96\x93", "\xe2\x96\x88"};
+inline constexpr float k_latent_to_rgb_bias[3] = {+145.880188f, +138.969955f, +130.376190f};
+inline constexpr int k_max_preview_frames = 8;
+inline constexpr std::array<std::string_view, 5> k_sfumato_glyphs = {"\xc2\xb7", "\xe2\x96\x91", "\xe2\x96\x92", "\xe2\x96\x93", "\xe2\x96\x88"};
 
 struct PreviewGrid {
   int rows = 15, cols = 17;
@@ -57,7 +57,7 @@ struct HudSnapshot {
 
 bool is_preview_enabled(int mode, bool is_tty, const char* term);
 bool is_preview_enabled(int mode, int fd);
-std::vector<int> select_keyframe_indices(int video_t, int max_frames = kMaxPreviewFrames);
+std::vector<int> select_keyframe_indices(int video_t, int max_frames = k_max_preview_frames);
 PreviewGrid fit_preview_grid(int video_w, int video_h, int term_cols = 0, int term_rows = 0);
 void project_latent_rgb(const float* z0, int video_h, int video_w, std::uint8_t* rgb_out);
 void resize_rgb(const std::uint8_t* src, int src_w, int src_h, std::uint8_t* dst, int dst_w, int dst_h);
@@ -113,7 +113,7 @@ class PreviewHud {
   void sync_stream();
   void clear_cal_line();
   void reset_grid_locked(int video_w, int video_h);
-  void ensure_buffers(int video_h, int video_w, int num_frames = kMaxPreviewFrames);
+  void ensure_buffers(int video_h, int video_w, int num_frames = k_max_preview_frames);
   float* pinned_ptr(int idx) const {
     const auto& buf = pinned_z0_[std::size_t(idx)];
     return buf ? reinterpret_cast<float*>(buf->data()) : nullptr;

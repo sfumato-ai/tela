@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace h3::linear::int4::detail {
 
@@ -34,11 +35,95 @@ struct Bump {
 
   template <class T>
   T* take(std::size_t count) {
-    void* ptr = base + off;
+    T* ptr = base ? reinterpret_cast<T*>(base + off) : nullptr;
     off = round_up(off + count * sizeof(T), std::size_t(128));
-    return static_cast<T*>(ptr);
+    return ptr;
   }
 };
+
+inline constexpr int kMaxSwiGLUBranches = 4;
+
+template <class QElem>
+struct SwiGLUQuantArgs {
+  const QElem* q_x;
+  const __half* s_x;
+  const __nv_bfloat16* lora_t;
+  const std::uint8_t* q_w;
+  const __half* w_scale;
+  const __nv_bfloat16* lora_up;
+  const __nv_bfloat16* fc2_smooth;
+  const __nv_bfloat16* fc2_lora_down;
+  QElem* fc2_codes;
+  __half* fc2_s_x;
+  float* fc2_lora_t_f32;
+  __nv_bfloat16* act_out;
+  SwiGLUBranch branches[kMaxSwiGLUBranches];
+  int branch_count;
+  int M, N_half, K, s_x_stride, fc2_s_stride, fc1_rank;
+  bool n_serpentine;
+};
+
+template <class QElem>
+struct SwiGLUQuantPlan {
+  SwiGLUQuantArgs<QElem> args{};
+  Coded coded{};
+  __nv_bfloat16* lora_t = nullptr;
+  int g_tiles = 0;
+  bool is_g128 = false;
+};
+
+template <class QElem, bool AllowG128>
+inline SwiGLUQuantPlan<QElem> plan_swiglu_quant(const Coded& x, const Weight& fc1, const Weight& fc2,
+                                                void* fc2_codes_mem, void* scratch_f32, const SwiGLUBranch* branches,
+                                                int branch_count, __nv_bfloat16* act_out, const char* tag) {
+  H3_CHECK(x.cols == fc1.cols, std::string(tag) + ": x.cols != fc1.cols");
+  const int grp = fc2.group_size;
+  const bool ok_128 = AllowG128 && grp == 128 && fc1.group_size == 128 && fc2.rank == 64 &&
+                      (fc1.rank == 0 || fc1.rank == 64);
+  const bool ok_256 = grp == 256 && fc1.group_size == 256 && fc2.rank == 32 && (fc1.rank == 0 || fc1.rank == 32);
+  H3_CHECK(ok_128 || ok_256,
+           std::string(tag) + (AllowG128 ? ": requires (g=128, r=64) or (g=256, r=32)" : ": requires g=256 and r=32"));
+  H3_CHECK(fc1.rows == 2 * fc2.cols && fc2.cols % grp == 0 && fc1.cols % grp == 0 && fc2.lora_down != nullptr &&
+               fc1.bias == nullptr,
+           std::string(tag) + ": invalid dimensions, lora_down, or bias");
+  H3_CHECK(branch_count >= 0 && branch_count <= kMaxSwiGLUBranches,
+           std::string(tag) + ": branch_count out of range");
+  H3_CHECK(!ok_128 || (branch_count == 0 && act_out == nullptr),
+           std::string(tag) + ": branch/act_out requires g=256");
+
+  const int rows = x.rows, cols = fc2.cols, stride = align_stride(rows);
+  constexpr bool kIsS8 = std::is_same_v<QElem, std::int8_t>;
+  Bump bump{static_cast<std::uint8_t*>(fc2_codes_mem)};
+  auto* codes = bump.take<QElem>(kIsS8 ? (std::size_t(rows) * cols) : (std::size_t(rows) * (cols / 2)));
+  auto* s_x = bump.take<__half>(std::size_t(cols / grp) * stride);
+  auto* lora_t = bump.take<__nv_bfloat16>(std::size_t(rows) * fc2.rank);
+
+  SwiGLUQuantArgs<QElem> args{
+      .q_x = static_cast<const QElem*>(x.codes),
+      .s_x = x.group_scale,
+      .lora_t = x.lora_t,
+      .q_w = static_cast<const std::uint8_t*>(fc1.codes),
+      .w_scale = fc1.w_scale,
+      .lora_up = fc1.lora_up,
+      .fc2_smooth = fc2.smooth_scale,
+      .fc2_lora_down = fc2.lora_down,
+      .fc2_codes = codes,
+      .fc2_s_x = s_x,
+      .fc2_lora_t_f32 = static_cast<float*>(scratch_f32),
+      .act_out = act_out,
+      .branches = {},
+      .branch_count = branch_count,
+      .M = rows,
+      .N_half = cols,
+      .K = fc1.cols,
+      .s_x_stride = x.scale_stride,
+      .fc2_s_stride = stride,
+      .fc1_rank = fc1.rank,
+      .n_serpentine = false,
+  };
+  for (int i = 0; i < branch_count; ++i) args.branches[i] = branches[i];
+  return {args, Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, fc2.rank, grp}, lora_t, cols / grp, ok_128};
+}
 
 using h3::kernels::configure_smem;
 

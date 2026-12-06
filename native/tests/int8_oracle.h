@@ -133,10 +133,4 @@ inline Products products(const std::vector<std::vector<double>>& activations, co
   return out;
 }
 
-inline double rel_l2(const std::vector<double>& got, const std::vector<double>& want) {
-  double diff = 0, norm = 0;
-  for (std::size_t i = 0; i < want.size(); ++i) diff += (got[i] - want[i]) * (got[i] - want[i]), norm += want[i] * want[i];
-  return std::sqrt(diff / norm);
-}
-
 }  // namespace oracle

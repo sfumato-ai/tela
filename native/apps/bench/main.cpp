@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -164,17 +165,13 @@ void print_load(const Sampler& sampler, const Trace& trace) {
 void run_renders(const Options& options, Sampler& sampler) {
   std::vector<const char*> pairs;
   for (const std::string& pair : options.engine) pairs.push_back(pair.c_str());
-  h3_engine* engine = h3_open(pairs.data(), int(pairs.size()));
+  std::unique_ptr<h3_engine, decltype(&h3_close)> engine(h3_open(pairs.data(), int(pairs.size())), &h3_close);
   if (!engine) throw std::runtime_error(h3_error(nullptr));
   h3_inputs inputs{};
   inputs.request = options.request.c_str();
   h3_outputs out{};
   const auto render = [&] {
-    if (h3_render(engine, &inputs, &out)) {
-      const std::string message = h3_error(engine);
-      h3_close(engine);
-      throw std::runtime_error(message);
-    }
+    if (h3_render(engine.get(), &inputs, &out)) throw std::runtime_error(h3_error(engine.get()));
   };
   render();
   const double warmup_ms = out.sample_ms;
@@ -200,7 +197,7 @@ void run_renders(const Options& options, Sampler& sampler) {
                   trace.joules / seconds, stats.max_watts, stats.mean_mhz, stats.min_mhz, stats.max_celsius);
     renders += line;
   }
-  h3_close(engine);
+  engine.reset();
 
   std::string given;
   for (const std::string& pair : options.engine) given += (given.empty() ? "\"" : ", \"") + pair + "\"";

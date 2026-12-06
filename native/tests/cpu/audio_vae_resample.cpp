@@ -8,15 +8,6 @@ namespace {
 
 using namespace h3;
 
-double rel_l2(const std::vector<float>& a, const std::vector<float>& b) {
-  double diff = 0, norm = 0;
-  for (std::size_t i = 0; i < a.size(); ++i) {
-    diff += (double(a[i]) - b[i]) * (double(a[i]) - b[i]);
-    norm += double(b[i]) * b[i];
-  }
-  return std::sqrt(diff / norm);
-}
-
 }  // namespace
 
 int main() {
@@ -29,7 +20,7 @@ int main() {
 
     const audio_vae::Wave wave = audio_vae::resample(pcm.data(), count, 2, rate);
     check::require(wave.samples.size() == expected.size(), "resample: " + std::to_string(wave.samples.size()) + " samples, torchaudio " + std::to_string(expected.size()));
-    const double error = rel_l2(wave.samples, expected);
+    const double error = check::rel_l2(wave.samples, expected);
     std::printf("resample rel L2 %.3g (%d -> %d samples at %d Hz)\n", error, count, wave.count, rate);
     check::require(error <= 1e-6, "resample differs from torchaudio by " + std::to_string(error));
 

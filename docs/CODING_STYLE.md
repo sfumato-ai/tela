@@ -25,6 +25,25 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/
      - `models/common/` — Shared, 100% model-agnostic runtime orchestration (`graph`, `sampler`, `quantize`, `hessian`, `tokenizer`, `fit`, `tile`, `resample`). **Never** includes `models/<family>/`.
      - `models/<family>/` — **One self-contained folder per model family, one file per model** (`models/h3/{dit,video_vae,image_vae,audio_vae,dwd_head}.cpp`, `models/qwen3vl/qwen3vl.cpp`, future `models/<family>/`). Family-specific `.cu`/`.cuh` kernels live inside `models/<family>/kernels/`.
   6. `engine/` — Top-level pipeline, CLI/C API, media codecs, and caching.
+- **Single source of truth for model definitions — zero hardcoded dimensions:**
+  - Every model family owns ONE config header (`models/<family>/config.h`) as its single source of truth for layer counts, dims, heads, channels, and defaults.
+  - Shared layers (`core/`, `kernels/`, `nn/`, `lora/`, `plan/`, `models/common/`) NEVER hardcode model dimensions or include a family's config — pass dims via small value structs or explicit parameters (`heads`, `blocks`, `Dims`), and derive byte budgets from `Placer` / `nn::Ctx::measure()` instead of magic byte literals.
+  ```cpp
+  // BAD (real Pass 2 violations: model dimensions leaked into shared layers & magic byte literals)
+  // core/config.h:          constexpr int block_count = 50, hidden = 5376;
+  // plan/make.cpp:          begin_block(int heads, ...) { ... model::heads ... }
+  // lora/ref_branch.h:      constexpr int k_ffn = model::ffn;
+  // models/common/hessian.h: constexpr int k_max_dim = 14336;
+  // apps/h3/doctor.h:       constexpr int64_t block_bytes = 212ll * mib; // 50 blocks hardcoded
+  // models/qwen3vl/qwen3vl.cpp: constexpr size_t k_w4_layer_slot_bytes = 274600000ULL;
+
+  // GOOD (single source of truth in models/<family>/config.h, explicit dims, Placer-measured bytes)
+  // models/h3/config.h:     constexpr int k_block_count = 50, k_hidden = 5376;
+  // plan/make.cpp:          begin_block(int heads, ...) { ... heads ... }
+  // lora/ref_branch.h:      struct Dims { int hidden, ffn; }; // passed by caller
+  // models/common/hessian.h: size buffers from layer.cols at init (no hardcoded k_max_dim)
+  // models/qwen3vl/qwen3vl.cpp: const size_t slot_bytes = measure_layer_slot_bytes(cfg); // dry Placer walk
+  ```
 - **Explicit per-model CMake targets:** List sources explicitly for `h3_nn`, `h3_common`, and each model target (`h3_dit`, `h3_video_vae`, `h3_audio_vae`, `h3_qwen3vl`) — zero `GLOB_RECURSE` on `models/`. Keep standalone `tela_w4a4` isolated.
 - **Move-only RAII, `nn::Ctx`, and convergent state mutators:**
   - Every GPU/host resource (`gpu::Stream`, `gpu::Event`, `Ring::Guard`, `Heap`, `Arena`, `Pinned`) is move-only (`= delete` copy) with `noexcept` teardown.
@@ -147,7 +166,7 @@ void residency::ensure_vram(std::size_t need_bytes, cudaStream_t stream);
 ## 7. Windows & Host Memory Invariants
 
 1. **OS Quarantine (`core/os.{h,cpp}` only):** Zero `#ifdef _WIN32` outside `core/os.{h,cpp}` (and `core/check.cpp` signal/stack helpers). Route all file writes (`os::open_file_write`, `os::sync_file`, `os::atomic_replace`), dynamic library loading (`os::load_library`, `os::load_symbol`), host VA management (`reserve_host` / `commit_host` / `decommit_host` / `release_host`), and memory queries (`os::host_mem_info`) through `core/os.h`.
-2. **Single-Source Pin Budget & Explicit Headroom:** Never hardcode `H3_HOST_PIN_LIMIT_MB` parsing or `headroom = 0` in model/plan code. Every `Pinned` / `try_pin` call passes `os::host_pin_headroom_bytes()` (or an explicit nonzero headroom), and `Pinned::pin()` enforces both `os::host_pin_limit_bytes()` (aggregate across all `Pinned` buffers) and `os::host_mem_info()`.
+2. **Single-Source Pin Budget & Default Headroom:** Never hardcode `H3_HOST_PIN_LIMIT_MB` parsing in model/plan code. `Pinned(bytes)` with default `headroom_bytes = 0` already resolves to `os::host_pin_headroom_bytes()` inside `Pinned::pin()` (matching `seppia` 1:1), so callers only pass an explicit override when they need a *different* headroom. `Pinned::pin()` enforces both `os::host_pin_limit_bytes()` (aggregate across all `Pinned` buffers) and `os::host_mem_info()`.
 3. **Commit-Charge Awareness:** Bound host allocations and residency caches by `std::min(mem.available_bytes, mem.commit_available_bytes)` so Windows `ullAvailPageFile` exhaustion is prevented before `VirtualAlloc` fails. Use lazy-commit VA (`Pinned::reserved` + `commit`/`decommit`) for sparse or partially GPU-resident host shadows (`Heap`).
 4. **Zero Working-Set Bloat on Warm Reads:** On Windows, stream warm file reads through `MappedFile::read_cached()` (`FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN` with a `thread_local` event) rather than faulting gigabytes of `MapViewOfFile` pages into Tela's Working Set. Always pair `advise_dontneed()` with guarded `os::trim_working_set(min_reclaimable_bytes)`.
 5. **Stage-Scoped Pin Lifetimes:** Never keep dead stage weights pinned across stages on tight hosts (`16–32 GiB`). Defer DiT tail pinning until `commit_resident()`, unpin non-resident VAE decoders on decode exit, release plan caches and DiT pins via `release_dit_host_pins()` when `host_ram_tight_for()` triggers, and park heaps with `HostPin::unpinned` on `POST /free` or eviction.

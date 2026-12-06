@@ -86,9 +86,18 @@ class Event {
     }
   }
 
-  void record(cudaStream_t s) const { CUDA_CHECK(cudaEventRecord(event_, s)); }
-  void wait_on(cudaStream_t s) const { CUDA_CHECK(cudaStreamWaitEvent(s, event_)); }
-  void sync() const { CUDA_CHECK(cudaEventSynchronize(event_)); }
+  void record(cudaStream_t s) const {
+    if (!event_) throw std::logic_error("gpu::Event::record: empty event");
+    CUDA_CHECK(cudaEventRecord(event_, s));
+  }
+  void wait_on(cudaStream_t s) const {
+    if (!event_) throw std::logic_error("gpu::Event::wait_on: empty event");
+    CUDA_CHECK(cudaStreamWaitEvent(s, event_));
+  }
+  void sync() const {
+    if (!event_) throw std::logic_error("gpu::Event::sync: empty event");
+    CUDA_CHECK(cudaEventSynchronize(event_));
+  }
   void sync_nothrow() const noexcept {
     if (event_) cudaEventSynchronize(event_);
   }

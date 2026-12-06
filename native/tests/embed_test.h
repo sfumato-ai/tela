@@ -13,6 +13,7 @@
 
 #include "core/check.h"
 #include "core/safetensors.h"
+#include "test_gpu_utils.h"
 
 namespace embed_test {
 
@@ -52,37 +53,21 @@ inline std::vector<double> values(const TensorView& view) {
 inline float scalar(const TensorView& view) { return float(values(view)[0]); }
 
 template <class T>
-struct Device {
-  T* ptr = nullptr;
-  std::size_t count = 0;
-  explicit Device(std::size_t n) : count(n) { CUDA_CHECK(cudaMalloc(&ptr, n * sizeof(T))); }
-  explicit Device(const TensorView& view) : Device(view.bytes / sizeof(T)) {
-    CUDA_CHECK(cudaMemcpy(ptr, view.data, view.bytes, cudaMemcpyHostToDevice));
-  }
-  Device(const Device&) = delete;
-  ~Device() { cudaFree(ptr); }
-  std::vector<double> download(std::vector<unsigned char>& raw) const {
-    CUDA_CHECK(cudaDeviceSynchronize());
-    std::vector<T> host(count);
-    CUDA_CHECK(cudaMemcpy(host.data(), ptr, count * sizeof(T), cudaMemcpyDeviceToHost));
-    const auto* bytes = reinterpret_cast<const unsigned char*>(host.data());
-    raw.insert(raw.end(), bytes, bytes + count * sizeof(T));
-    std::vector<double> out(count);
-    for (std::size_t i = 0; i < count; ++i) {
-      if constexpr (std::is_same_v<T, __nv_bfloat16>) out[i] = __bfloat162float(host[i]);
-      else out[i] = host[i];
-    }
-    return out;
-  }
-};
+inline test_gpu::DeviceBuf<T> upload(const TensorView& view) {
+  test_gpu::DeviceBuf<T> buf(view.bytes / sizeof(T));
+  CUDA_CHECK(cudaMemcpy(buf.ptr, view.data, view.bytes, cudaMemcpyHostToDevice));
+  return buf;
+}
 
-inline double rel_l2(const std::vector<double>& got, const std::vector<double>& oracle) {
-  double diff = 0, norm = 0;
-  for (std::size_t i = 0; i < oracle.size(); ++i) {
-    diff += (got[i] - oracle[i]) * (got[i] - oracle[i]);
-    norm += oracle[i] * oracle[i];
-  }
-  return std::sqrt(diff / norm);
+template <class T>
+inline std::vector<double> download_f64(const test_gpu::DeviceBuf<T>& buf, std::vector<unsigned char>& raw) {
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const std::vector<T> host = buf.download();
+  const auto* bytes = reinterpret_cast<const unsigned char*>(host.data());
+  raw.insert(raw.end(), bytes, bytes + host.size() * sizeof(T));
+  std::vector<double> out(host.size());
+  for (std::size_t i = 0; i < host.size(); ++i) out[i] = check::scalar_f64(host[i]);
+  return out;
 }
 
 inline double max_abs(const std::vector<double>& got, const std::vector<double>& oracle) {

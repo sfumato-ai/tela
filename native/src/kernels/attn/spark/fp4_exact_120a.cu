@@ -1304,7 +1304,7 @@ void run_exact_fp4_from_int8_120a(const Dims& dims, const std::int32_t* query_pe
                                   const Buffers& b, __nv_bfloat16* out, Fp4PvMode, cudaStream_t stream,
                                   bool v_already_fp8) {
   if (!ptx::device_has_fp4()) throw std::runtime_error("mma_fp4 Spark requires Blackwell (sm_120 / sm_121)");
-  (void)v_already_fp8;
+  H3_CHECK(v_already_fp8, "run_exact_fp4_from_int8_120a requires fp8 V");
   repack_q_int8_to_fp4_kernel<<<dim3(div_up(dims.rows, k_gather_warps), dims.heads), k_gather_threads, 0, stream>>>(
       b.q, b.q_scale, dims.rows);
   CUDA_CHECK(cudaGetLastError());

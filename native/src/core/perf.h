@@ -77,7 +77,7 @@ struct State {
   const char* heap_park_reason = nullptr;
   bool overlap_encode = false;
   mutable std::mutex notes_mu;
-  std::unordered_map<std::string_view, std::pair<std::size_t, const char*>> notes;
+  std::unordered_map<std::string, std::pair<std::size_t, std::string>> notes;
 
   void reset();
   void record_heap_park(const char* reason);

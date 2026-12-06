@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/cuda_raii.h"
+
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -143,8 +145,9 @@ class Ring {
   PinnedUploader* uploader_;
   int slots_;
   std::byte* device_;
-  cudaStream_t compute_, copy_ = nullptr;
-  std::vector<cudaEvent_t> copied_, freed_;
+  cudaStream_t compute_;
+  std::vector<gpu::Event> copied_, freed_;
+  gpu::Stream copy_;
   int issued_ = 0, released_ = 0;
   std::exception_ptr issue_error_;
   void issue();

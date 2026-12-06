@@ -166,10 +166,12 @@ void test_partial_residency(std::mt19937& random) {
   require(!heap.is_parked() && heap.mapped() == offsets[3], "set_resident(offsets[3]) mapped wrong byte count");
   for (int i = 0; i < 3; ++i) require_pattern(blocks[i], "after shrink to 3 blocks, block " + std::to_string(i));
   for (int i = 3; i < k_blocks; ++i) {
-    const auto* host_words = reinterpret_cast<const std::uint32_t*>(heap.host_at(offsets[i]));
+    const auto copies = heap.host_copies(offsets[i], blocks[i].words * 4);
+    require(copies.size() == 1 && !copies[0].file, "single contiguous host copy for evicted block " + std::to_string(i));
+    const auto* host_words = reinterpret_cast<const std::uint32_t*>(copies[0].host);
     for (std::size_t w = 0; w < blocks[i].words; ++w)
       if (host_words[w] != std::uint32_t(w) * 2654435761u + blocks[i].seed)
-        throw std::runtime_error("host_at mismatch for evicted block " + std::to_string(i) + " word " + std::to_string(w));
+        throw std::runtime_error("host_copies mismatch for evicted block " + std::to_string(i) + " word " + std::to_string(w));
   }
 
   heap.park(stream);
@@ -203,7 +205,7 @@ bool has_perf_note(const char* key, const char* reason = nullptr) {
   std::lock_guard<std::mutex> lk(h3::perf::state().notes_mu);
   const auto it = h3::perf::state().notes.find(key);
   if (it == h3::perf::state().notes.end()) return false;
-  return !reason || (it->second.second && std::string_view(it->second.second) == reason);
+  return !reason || it->second.second == reason;
 }
 
 void test_pageable_host_fallback(std::mt19937& random) {

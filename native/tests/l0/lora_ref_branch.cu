@@ -33,18 +33,6 @@ fs::path find_lora() {
 
 float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 
-std::vector<__nv_bfloat16> to_bf16(const std::vector<float>& v) {
-  std::vector<__nv_bfloat16> out(v.size());
-  for (std::size_t i = 0; i < v.size(); ++i) out[i] = __float2bfloat16_rn(v[i]);
-  return out;
-}
-
-std::vector<float> from_bf16(const std::vector<__nv_bfloat16>& v) {
-  std::vector<float> out(v.size());
-  for (std::size_t i = 0; i < v.size(); ++i) out[i] = __bfloat162float(v[i]);
-  return out;
-}
-
 void fill_det(std::vector<float>& v, std::uint32_t seed, float scale) {
   std::uint32_t s = seed;
   for (float& x : v) {
@@ -129,8 +117,9 @@ int main() {
     fill_det(y_f, 7, 0.3f);
     fill_det(fc1_f, 8, 0.4f);
 
-    const auto h_bf = to_bf16(h_f), norm_w_bf = to_bf16(norm_w_f);
-    const auto qkv_bf0 = to_bf16(qkv_f), attn_bf = to_bf16(attn_f), y_bf0 = to_bf16(y_f), fc1_bf0 = to_bf16(fc1_f);
+    const auto h_bf = test_gpu::to_bf16(h_f), norm_w_bf = test_gpu::to_bf16(norm_w_f);
+    const auto qkv_bf0 = test_gpu::to_bf16(qkv_f), attn_bf = test_gpu::to_bf16(attn_f),
+               y_bf0 = test_gpu::to_bf16(y_f), fc1_bf0 = test_gpu::to_bf16(fc1_f);
     const std::vector<norm::Range> ranges = {{0, rows, 0}};
 
     __nv_bfloat16 *d_h = nullptr, *d_nw = nullptr, *d_qkv = nullptr, *d_attn = nullptr, *d_y = nullptr, *d_fc1 = nullptr;
@@ -199,7 +188,7 @@ int main() {
     cpu_lora_add(normed_ref, ref_rows, hidden, st, "transformer_blocks.0.attn.to_q", inner, 1.f, qkv_ref, qkv_w, 0);
     cpu_lora_add(normed_ref, ref_rows, hidden, st, "transformer_blocks.0.attn.to_k", inner, 1.f, qkv_ref, qkv_w, inner);
     cpu_lora_add(normed_ref, ref_rows, hidden, st, "transformer_blocks.0.attn.to_v", inner, 1.f, qkv_ref, qkv_w, 2 * inner);
-    std::vector<float> qkv_got_ref = from_bf16({qkv_got.begin() + std::size_t(ref_begin) * qkv_w,
+    std::vector<float> qkv_got_ref = test_gpu::to_f32({qkv_got.begin() + std::size_t(ref_begin) * qkv_w,
                                                 qkv_got.begin() + std::size_t(ref_end) * qkv_w});
     check_close(qkv_got_ref, qkv_ref, "b0.qkv");
 
@@ -209,14 +198,14 @@ int main() {
     for (int i = 0; i < ref_rows; ++i)
       for (int c = 0; c < hidden; ++c) y_ref[std::size_t(i) * hidden + c] = bf(y_f[std::size_t(ref_begin + i) * hidden + c]);
     cpu_lora_add(attn_ref_slice, ref_rows, inner, st, "transformer_blocks.0.attn.to_out.0", hidden, 1.f, y_ref, hidden, 0);
-    check_close(from_bf16({y_got.begin() + std::size_t(ref_begin) * hidden, y_got.begin() + std::size_t(ref_end) * hidden}),
+    check_close(test_gpu::to_f32({y_got.begin() + std::size_t(ref_begin) * hidden, y_got.begin() + std::size_t(ref_end) * hidden}),
                 y_ref, "b0.out");
 
     std::vector<float> fc1_ref(std::size_t(ref_rows) * 2 * ffn);
     for (int i = 0; i < ref_rows; ++i)
       for (int c = 0; c < 2 * ffn; ++c) fc1_ref[std::size_t(i) * 2 * ffn + c] = bf(fc1_f[std::size_t(ref_begin + i) * 2 * ffn + c]);
     cpu_lora_add(normed_ref, ref_rows, hidden, st, "transformer_blocks.0.ff.net.0.proj", 2 * ffn, 1.f, fc1_ref, 2 * ffn, 0);
-    check_close(from_bf16({fc1_got.begin() + std::size_t(ref_begin) * 2 * ffn, fc1_got.begin() + std::size_t(ref_end) * 2 * ffn}),
+    check_close(test_gpu::to_f32({fc1_got.begin() + std::size_t(ref_begin) * 2 * ffn, fc1_got.begin() + std::size_t(ref_end) * 2 * ffn}),
                 fc1_ref, "b0.fc1");
 
     CUDA_CHECK(cudaMemcpy(d_y, y_bf0.data(), y_bf0.size() * 2, cudaMemcpyHostToDevice));
@@ -237,7 +226,7 @@ int main() {
     for (int i = 0; i < ref_rows; ++i)
       for (int c = 0; c < hidden; ++c) fc2_y_ref[std::size_t(i) * hidden + c] = bf(y_f[std::size_t(ref_begin + i) * hidden + c]);
     cpu_lora_add(swiglu_ref, ref_rows, ffn, st, "transformer_blocks.0.ff.net.2", hidden, 1.f, fc2_y_ref, hidden, 0);
-    check_close(from_bf16({y_got.begin() + std::size_t(ref_begin) * hidden, y_got.begin() + std::size_t(ref_end) * hidden}),
+    check_close(test_gpu::to_f32({y_got.begin() + std::size_t(ref_begin) * hidden, y_got.begin() + std::size_t(ref_end) * hidden}),
                 fc2_y_ref, "b0.fc2");
     rb->release(0, stream);
 
@@ -259,7 +248,7 @@ int main() {
       for (int c = 0; c < qkv_w; ++c) qkv49_ref[std::size_t(i) * qkv_w + c] = bf(qkv_f[std::size_t(ref_begin + i) * qkv_w + c]);
     cpu_lora_add(normed_ref, ref_rows, hidden, st, "transformer_blocks.49.attn.to_k", inner, 1.f, qkv49_ref, qkv_w, inner);
     cpu_lora_add(normed_ref, ref_rows, hidden, st, "transformer_blocks.49.attn.to_v", inner, 1.f, qkv49_ref, qkv_w, 2 * inner);
-    check_close(from_bf16({qkv_got.begin() + std::size_t(ref_begin) * qkv_w, qkv_got.begin() + std::size_t(ref_end) * qkv_w}),
+    check_close(test_gpu::to_f32({qkv_got.begin() + std::size_t(ref_begin) * qkv_w, qkv_got.begin() + std::size_t(ref_end) * qkv_w}),
                 qkv49_ref, "b49.kv");
 
     for (int blk = 0; blk < 4; ++blk) {

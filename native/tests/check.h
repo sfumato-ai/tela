@@ -1,11 +1,13 @@
 #pragma once
 
 #include "core/os.h"
+#include "core/parse.h"
 #include "core/safetensors.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -75,15 +77,9 @@ inline std::filesystem::path repo(const std::filesystem::path& relative) {
 }
 
 inline std::filesystem::path models_dir() {
-  namespace fs = std::filesystem;
-  if (const std::string env = h3::os::env_var("TELA_MODELS"); !env.empty()) return fs::path(env);
-  if (const std::string env = h3::os::env_var("H3_MODELS"); !env.empty()) return fs::path(env);
-  if (const fs::path home = h3::os::home_dir(); !home.empty()) {
-    std::error_code ec;
-    if (const fs::path tela = home / ".tela" / "models"; fs::is_directory(tela, ec)) return tela;
-    if (const fs::path comfy = home / "ComfyUI" / "models"; fs::is_directory(comfy, ec)) return comfy;
-  }
-  return {};
+  if (const std::string env = h3::os::env_var("TELA_MODELS"); !env.empty()) return std::filesystem::path(env);
+  if (const std::string env = h3::os::env_var("H3_MODELS"); !env.empty()) return std::filesystem::path(env);
+  return h3::parse::resolve_models_dir();
 }
 
 inline std::filesystem::path model(const std::filesystem::path& relative) {
@@ -92,6 +88,30 @@ inline std::filesystem::path model(const std::filesystem::path& relative) {
   const std::filesystem::path path = root / relative;
   if (!std::filesystem::exists(path)) throw Skip{"missing " + path.string()};
   return path;
+}
+
+template <class T>
+inline double scalar_f64(const T& v) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) return static_cast<double>(__bfloat162float(v));
+  else if constexpr (std::is_same_v<T, __half>) return static_cast<double>(__half2float(v));
+  else return static_cast<double>(v);
+}
+
+template <class A, class B>
+inline double rel_l2(const A* got, const B* want, std::size_t n) {
+  double diff = 0.0, norm = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const double a = scalar_f64(got[i]), b = scalar_f64(want[i]), d = a - b;
+    diff += d * d;
+    norm += b * b;
+  }
+  return norm > 0.0 ? std::sqrt(diff / norm) : std::sqrt(diff);
+}
+
+template <class A, class B>
+inline double rel_l2(const std::vector<A>& got, const std::vector<B>& want) {
+  require(got.size() == want.size(), "rel_l2: size mismatch");
+  return rel_l2(got.data(), want.data(), want.size());
 }
 
 template <class T>

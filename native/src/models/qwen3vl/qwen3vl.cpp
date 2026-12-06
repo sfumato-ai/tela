@@ -72,8 +72,6 @@ constexpr std::size_t k_cublas_workspace = std::size_t(4) << 20;
 constexpr std::size_t k_row_bytes = std::size_t(hidden) * sizeof(__nv_bfloat16);
 constexpr std::size_t k_tight_vram_bytes = std::size_t(12) << 30;
 constexpr std::size_t k_auto_tight_total_vram = std::size_t(13) << 30;
-constexpr std::size_t k_w4_layer_slot_bytes = 274600000ULL;
-constexpr std::size_t k_i8_layer_slot_bytes = 487920000ULL;
 
 std::size_t rgb_bytes(const Picture& p) { return std::size_t(p.h) * p.w * 3; }
 
@@ -144,7 +142,7 @@ VisionScratch alloc_vision_scratch(nn::Ctx& c, std::span<const Span> spans, std:
   vs.w_fp32 = c.alloc<float>(hidden, merged_cols);
   vs.b_fp32 = c.alloc<float>(1, hidden);
   vs.ws = c.alloc_ws(k_cublas_workspace);
-  vs.rope = c.alloc<float2>(vs.work_patches, vision_head_dim / 2);
+  vs.rope = c.alloc<float2>(vs.work_patches, k_vision_head_dim / 2);
   vs.segs = c.alloc<std::int32_t>(1, int(spans.size() + chunks.size()));
   vs.grids = c.alloc<int2>(1, int(spans.size()));
   vs.rgb = c.alloc_ws(max_rgb_stage(spans));
@@ -185,12 +183,12 @@ void run_vision_block(nn::Ctx& c, const VisionBlock& blk, nn::Tensor<float> x, c
     auto attn_bf16 = c.alloc<__nv_bfloat16>(x.rows, vision_hidden);
     {
       auto qkv_sc = c.scope();
-      auto normed = nn::LayerNorm<float, __nv_bfloat16>{blk.norm1_w, blk.norm1_b, vision_eps}(c, x);
+      auto normed = nn::LayerNorm<float, __nv_bfloat16>{blk.norm1_w, blk.norm1_b, k_vision_eps}(c, x);
       auto qkv_f32 = tf32_linear(c, normed, blk.qkv, vs);
       if (!c.is_measuring()) to_bf16(qkv_f32.data, qkv_bf16.data, qkv_f32.numel(), c.stream);
     }
-    nn::attend(c, nn::packed_qkv(qkv_bf16, attn_bf16, vision_heads, vision_heads, vision_head_dim,
-                                 rope, vision_head_dim / 2)
+    nn::attend(c, nn::packed_qkv(qkv_bf16, attn_bf16, k_vision_heads, k_vision_heads, k_vision_head_dim,
+                                 rope, k_vision_head_dim / 2)
                       .full()
                       .with_segments(segs, span_count));
     {
@@ -203,7 +201,7 @@ void run_vision_block(nn::Ctx& c, const VisionBlock& blk, nn::Tensor<float> x, c
   }
   {
     auto sc = c.scope();
-    auto normed = nn::LayerNorm<float, __nv_bfloat16>{blk.norm2_w, blk.norm2_b, vision_eps}(c, x);
+    auto normed = nn::LayerNorm<float, __nv_bfloat16>{blk.norm2_w, blk.norm2_b, k_vision_eps}(c, x);
     auto h = tf32_linear(c, normed, blk.fc1, vs);
     if (!c.is_measuring()) norm::gelu_tanh(h.data, h.numel(), c.stream);
     tf32_linear_into(c, h, blk.fc2, normed, vs);
@@ -216,7 +214,7 @@ void run_merger(nn::Ctx& c, const Merger& m, nn::Tensor<const float> x, int norm
   auto sc = c.scope();
   const int merged_rows = x.rows / (merge * merge);
   const int norm_rows = (norm_width == merged_cols) ? merged_rows : x.rows;
-  auto normed = nn::LayerNorm<float, __nv_bfloat16>{m.norm_w, m.norm_b, vision_eps}(
+  auto normed = nn::LayerNorm<float, __nv_bfloat16>{m.norm_w, m.norm_b, k_vision_eps}(
       c, x.view_as<const float>(norm_rows, norm_width));
   auto h = tf32_linear(c, nn::Tensor<const float>(normed).view_as<const float>(merged_rows, merged_cols), m.fc1, vs);
   if (!c.is_measuring()) norm::gelu_exact(h.data, h.numel(), c.stream);
@@ -334,8 +332,8 @@ std::size_t effective_budget_bytes(std::size_t explicit_budget_bytes) {
 
 struct PassPlan {
   int ring_slots = slots;
-  int attn_chunk = mlp_chunk;
-  int mlp_chunk_rows = mlp_chunk;
+  int attn_chunk = k_mlp_chunk;
+  int mlp_chunk_rows = k_mlp_chunk;
   int max_vision_patches = 0;
   bool is_single_kv_slot = false;
   bool offload_ds12 = false;
@@ -356,12 +354,12 @@ PassPlan make_pass_plan(WeightPrecision precision, int rows, int vision_rows, in
   if (is_tight && clamped_rows > 2500) {
     p.attn_chunk = 1024;
     p.mlp_chunk_rows = 1024;
-  } else if (clamped_rows > mlp_chunk) {
+  } else if (clamped_rows > k_mlp_chunk) {
     p.attn_chunk = 2048;
     p.mlp_chunk_rows = 2048;
   } else {
-    p.attn_chunk = std::min(clamped_rows, mlp_chunk);
-    p.mlp_chunk_rows = std::min(clamped_rows, mlp_chunk);
+    p.attn_chunk = std::min(clamped_rows, k_mlp_chunk);
+    p.mlp_chunk_rows = std::min(clamped_rows, k_mlp_chunk);
   }
 
   if (total_patches > 8192) {
@@ -621,9 +619,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
         for (const Copy& c : layer_copies) {
           if (from_mmap) {
             const ByteSource src = e.file->slice(c.host, c.bytes);
-            if (!used_mmap &&
-                (!src.file || src.file->direct_align_bytes() == 0 || src.file->is_cached(src.offset_bytes, src.bytes)))
-              used_mmap = true;
+            if (!used_mmap && detail::source_uses_mmap(src)) used_mmap = true;
             batch.push_back({dev[s] + c.offset, src});
           } else {
             batch.push_back({dev[s] + c.offset, {c.host, c.bytes, nullptr, 0}});
@@ -637,10 +633,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
         }
         cv.notify_all();
       }
-      if (used_mmap && e.file) {
-        e.file->advise_dontneed();
-        os::trim_working_set(std::size_t(256) << 20);
-      }
+      if (used_mmap && e.file) detail::release_mapped_pages(e.file->mapped());
     } catch (...) {
       {
         std::lock_guard<std::mutex> lk(mu);
@@ -767,30 +760,18 @@ PassOut readback_pass_outputs(const Encoder& e, Arena& arena, const Layout& l, c
   const std::size_t states_bytes = std::size_t(s.rows) * hidden * sizeof(__nv_bfloat16);
   const std::size_t kv_bytes = (s.prefix_rows > 0 && need_kv) ? l.slots[Layout::prefix_kv].bytes : 0;
   const std::size_t need_d2h = states_bytes + kv_bytes;
-  if (!e.d2h_stage || e.d2h_stage->size() < need_d2h) {
-    const std::size_t headroom = os::host_pin_headroom_bytes();
-    const os::HostMemInfo mem = os::host_mem_info();
-    const std::size_t avail_bytes = mem.effective_available_bytes();
-    const char* fallback_reason = nullptr;
-    if (mem.total_bytes > 0 && (need_d2h > avail_bytes || headroom > avail_bytes - need_d2h)) {
+  if (need_d2h > 0 && (!e.d2h_stage || e.d2h_stage->size() < need_d2h)) {
+    e.d2h_stage.reset();
+    try {
+      e.d2h_stage = try_pin(need_d2h, os::host_pin_headroom_bytes());
+      if (e.d2h_stage && !e.d2h_stage->is_pinned()) e.d2h_stage.reset();
+    } catch (const std::exception&) {
       e.d2h_stage.reset();
-      fallback_reason = "low_host_ram";
-    } else {
-      try {
-        e.d2h_stage = std::make_unique<Pinned>(need_d2h, headroom);
-        if (!e.d2h_stage->is_pinned()) {
-          e.d2h_stage.reset();
-          fallback_reason = "pinned_alloc_failed";
-        }
-      } catch (const std::exception&) {
-        e.d2h_stage.reset();
-        fallback_reason = "pinned_alloc_failed";
-      }
     }
-    if (fallback_reason && !e.logged_d2h_fallback) {
+    if (!e.d2h_stage && !e.logged_d2h_fallback) {
       e.logged_d2h_fallback = true;
-      perf::state().note("text_d2h_pageable", fallback_reason);
-      log("[tela:perf]", std::string("event=text_d2h_fallback reason=") + fallback_reason + " impact=pageable_d2h");
+      perf::state().note("text_d2h_pageable", "pinned_alloc_failed");
+      log("[tela:perf]", "event=text_d2h_fallback reason=pinned_alloc_failed impact=pageable_d2h");
     }
   }
 
@@ -974,7 +955,7 @@ void patchify(std::span<const Span> spans, void* rgb_scratch, float* out, cudaSt
 
 void run_vision_pieces(Ring& ring, int v_pieces, std::span<const Span> spans, void* scratch, const VisionOut& out,
                        int max_chunk_patches, cudaStream_t stream) {
-  if (v_pieces != vision_pieces && v_pieces != vision_pieces_w4)
+  if (v_pieces != vision_pieces && v_pieces != k_vision_pieces_w4)
     throw std::invalid_argument("run_vision_pieces: unsupported vision piece count " + std::to_string(v_pieces));
   if (spans.empty()) {
     for (int p = 0; p < v_pieces; ++p) {
@@ -1023,11 +1004,11 @@ void run_vision_pieces(Ring& ring, int v_pieces, std::span<const Span> spans, vo
     bool emit_final;
   };
   static constexpr StageSpec k_stages_3[vision_pieces] = {
-      {0, deepstack_blocks[0] + 1, 0, 0, 0, false},
-      {deepstack_blocks[0] + 1, deepstack_blocks[1] + 1, 1, 0, 0, false},
-      {deepstack_blocks[1] + 1, deepstack_blocks[2] + 1, 2, deepstack_blocks[2] + 1, vision_blocks, true},
+      {0, k_deepstack_blocks[0] + 1, 0, 0, 0, false},
+      {k_deepstack_blocks[0] + 1, k_deepstack_blocks[1] + 1, 1, 0, 0, false},
+      {k_deepstack_blocks[1] + 1, k_deepstack_blocks[2] + 1, 2, k_deepstack_blocks[2] + 1, vision_blocks, true},
   };
-  static constexpr StageSpec k_stages_5[vision_pieces_w4] = {
+  static constexpr StageSpec k_stages_5[k_vision_pieces_w4] = {
       {0, 8, -1, 0, 0, false},
       {8, 9, 0, 9, 13, false},
       {13, 17, 1, 17, 18, false},
@@ -1103,11 +1084,18 @@ void release_scratch(Encoder& encoder) {
 std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_rows, int cached_rows,
                                 std::size_t vram_budget, bool save_prefix) {
   std::size_t free_vram = 0, total_vram = 0;
-  if (cudaMemGetInfo(&free_vram, &total_vram) != cudaSuccess) total_vram = std::size_t(24) << 30;
+  if (cudaMemGetInfo(&free_vram, &total_vram) != cudaSuccess) {
+    (void)cudaGetLastError();
+    total_vram = std::size_t(24) << 30;
+    static std::once_flag logged_vram_fallback;
+    std::call_once(logged_vram_fallback, [] {
+      log("[tela:perf]", "event=text_vram_estimate_fallback reason=cudaMemGetInfo_failed impact=assume_24gb_vram");
+    });
+  }
   const int patches = std::max(vision_rows, 0) * (merge * merge);
   const PassPlan p =
       make_pass_plan(precision, rows, vision_rows, patches, cached_rows, save_prefix, effective_budget_bytes(vram_budget), total_vram);
-  const std::size_t slot_bytes = precision == WeightPrecision::int4 ? k_w4_layer_slot_bytes : k_i8_layer_slot_bytes;
+  const std::size_t slot_bytes = layer_slot_bytes(precision);
   const std::size_t ring_bytes = std::size_t(p.ring_slots) * slot_bytes;
   const std::size_t kv_bytes = std::size_t(p.is_single_kv_slot ? 1 : layers) * 2 * kv_heads * cached_rows * head_dim * 2;
   const std::size_t ds_one = std::size_t(std::max(vision_rows, 0)) * k_row_bytes;

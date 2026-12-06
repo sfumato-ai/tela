@@ -49,19 +49,6 @@ std::vector<T> download(const T* device, std::size_t count) {
 
 double value(bf16 v) { return double(__bfloat162float(v)); }
 
-template <class T, class U>
-double rel_l2(const std::vector<T>& got, const std::vector<U>& want) {
-  double diff = 0, norm = 0;
-  for (std::size_t i = 0; i < want.size(); ++i) diff += (value(got[i]) - value(want[i])) * (value(got[i]) - value(want[i])), norm += value(want[i]) * value(want[i]);
-  return std::sqrt(diff / norm);
-}
-
-double rel_l2_to(const std::vector<bf16>& got, const std::vector<double>& want) {
-  double diff = 0, norm = 0;
-  for (std::size_t i = 0; i < want.size(); ++i) diff += (value(got[i]) - want[i]) * (value(got[i]) - want[i]), norm += want[i] * want[i];
-  return std::sqrt(diff / norm);
-}
-
 void report(const std::string& what, double to_golden, double bar, double ours_to_oracle, double golden_to_oracle) {
   std::printf("  %-26s to golden %.3e (bar %.3e)  to FP64: ours %.3e, golden %.3e\n", what.c_str(), to_golden, bar,
               ours_to_oracle, golden_to_oracle);
@@ -112,7 +99,7 @@ void check_modulate(const Golden& g, const std::string& what, const std::vector<
   CUDA_CHECK(cudaDeviceSynchronize());
   const std::vector<bf16> got = download(d_out, x.size());
   const std::vector<double> oracle = oracle_modulate(g, x, weight, shift, scale);
-  report(what, rel_l2(got, golden), g.bar, rel_l2_to(got, oracle), rel_l2_to(golden, oracle));
+  report(what, check::rel_l2(got, golden), g.bar, check::rel_l2(got, oracle), check::rel_l2(golden, oracle));
   for (bf16* p : {d_x, d_weight, d_out}) CUDA_CHECK(cudaFree(p));
 }
 
@@ -123,7 +110,7 @@ void check_gate(const Golden& g, const std::string& what, const std::vector<bf16
   CUDA_CHECK(cudaDeviceSynchronize());
   const std::vector<bf16> got = download(d_x, x.size());
   const std::vector<double> oracle = oracle_gate(g, x, y, gate);
-  report(what, rel_l2(got, golden), g.bar, rel_l2_to(got, oracle), rel_l2_to(golden, oracle));
+  report(what, check::rel_l2(got, golden), g.bar, check::rel_l2(got, oracle), check::rel_l2(golden, oracle));
   CUDA_CHECK(cudaFree(d_x)), CUDA_CHECK(cudaFree(d_y));
 }
 

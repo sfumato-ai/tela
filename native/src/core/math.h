@@ -2,12 +2,21 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace h3 {
 
+constexpr bool is_pow2(std::size_t value) noexcept { return value != 0 && (value & (value - 1)) == 0; }
+
 template <class T, class U>
 constexpr T div_up(T value, U divisor) {
-  return T((value + divisor - 1) / divisor);
+  if constexpr (std::is_signed_v<T>) {
+    if (value <= 0) return T(0);
+  } else {
+    if (value == 0) return T(0);
+  }
+  const T d = static_cast<T>(divisor);
+  return static_cast<T>((value - 1) / d + 1);
 }
 
 template <class T, class U>

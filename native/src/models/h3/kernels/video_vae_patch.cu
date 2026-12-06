@@ -407,7 +407,7 @@ void launch_embed_norm0_quant(const float* z, int B, int T, int H, int W, bool a
 }
 
 void launch_embed_norm0_quant_int4(const float* z, int B, int T, int H, int W, bool apply_post_quant,
-                                   const StaticWeights& sw, int, __half* x_out, std::uint8_t* q_codes,
+                                   const StaticWeights& sw, __half* x_out, std::uint8_t* q_codes,
                                    __half* q_scale_gn, int scale_stride, cudaStream_t stream) {
   const int total_rows = B * (T * H * W + k_dec_suffix_tokens);
   embed_and_norm0_quant_int4_kernel<<<total_rows, 256, 0, stream>>>(

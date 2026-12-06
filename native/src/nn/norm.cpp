@@ -95,7 +95,7 @@ void add_gated(Ctx& c, const Gate& gate, Tensor<const __nv_bfloat16> y) {
 
 void AdaNorm::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> out) const {
   if (residual.has_value())
-    throw std::invalid_argument("AdaNorm::forward: residual requires forward_with_residual");
+    throw std::invalid_argument("AdaNorm::forward: residual is not supported on const input");
   if (x.rows != out.rows || x.cols != out.cols)
     throw std::invalid_argument("AdaNorm::forward: shape mismatch");
   if (x.empty() || c.is_measuring()) return;

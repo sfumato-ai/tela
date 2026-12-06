@@ -96,7 +96,7 @@ void test_latent_to_rgb_matrix() {
   cli::project_latent_rgb(z0.data(), H, W, rgb.data());
   for (int i = 0; i < HW; ++i) {
     require(rgb[i * 3 + 0] == 146 && rgb[i * 3 + 1] == 139 && rgb[i * 3 + 2] == 130,
-            "zero latent must match rounded kLatentToRgbBias");
+            "zero latent must match rounded k_latent_to_rgb_bias");
   }
 
   for (int c = 0; c < 24; ++c) {
@@ -114,8 +114,8 @@ void test_latent_to_rgb_matrix() {
 
   for (int idx = 0; idx < HW; ++idx) {
     for (int ch = 0; ch < 3; ++ch) {
-      double acc = double(cli::kLatentToRgbBias[ch]);
-      for (int c = 0; c < 24; ++c) acc += double(cli::kLatentToRgb[ch][c]) * double(z0[std::size_t(c) * HW + idx]);
+      double acc = double(cli::k_latent_to_rgb_bias[ch]);
+      for (int c = 0; c < 24; ++c) acc += double(cli::k_latent_to_rgb[ch][c]) * double(z0[std::size_t(c) * HW + idx]);
       const auto expected = static_cast<std::uint8_t>(std::clamp(acc, 0.0, 255.0) + 0.5);
       require(rgb[idx * 3 + ch] == expected, "3x24 projection mismatch at idx=" + std::to_string(idx));
     }

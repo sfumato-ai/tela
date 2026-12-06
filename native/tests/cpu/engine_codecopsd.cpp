@@ -32,25 +32,25 @@ std::vector<std::uint8_t> read_bytes(const fs::path& p) {
 void test_options() {
   {
     const std::vector<std::string_view> args = {"ref-tokens=codec"};
-    const Options o = parse(args);
+    const Options o = engine::parse(args);
     require(o.codec_opsd.is_enabled && o.codec_opsd.video_drop.has_value() && *o.codec_opsd.video_drop == 0.70f, "ref-tokens=codec");
     require(o.codec_opsd.is_vlm_drop, "default vlm_drop=true");
   }
   {
     const std::vector<std::string_view> args = {"ref-tokens=codec:0.5", "ref-vlm-drop=off", "lora=none"};
-    const Options o = parse(args);
+    const Options o = engine::parse(args);
     require(o.codec_opsd.is_enabled && *o.codec_opsd.video_drop == 0.5f, "ref-tokens=codec:0.5");
     require(!o.codec_opsd.is_vlm_drop, "ref-vlm-drop=off");
     require(o.codec_opsd.lora.empty(), "lora=none");
   }
   {
     const std::vector<std::string_view> args = {"ref-tokens=codec:threshold"};
-    const Options o = parse(args);
+    const Options o = engine::parse(args);
     require(o.codec_opsd.is_enabled && !o.codec_opsd.video_drop.has_value(), "ref-tokens=codec:threshold");
   }
   for (const std::string_view bad : {"ref-tokens=codec:1.5", "codec-opsd=on", "codec-opsd-vlm=off", "codec-opsd-lora=off"}) {
     const std::vector<std::string_view> arg = {bad};
-    require(!check::error_of([&] { (void)parse(arg); }).empty(), std::string(bad) + " must throw");
+    require(!check::error_of([&] { (void)engine::parse(arg); }).empty(), std::string(bad) + " must throw");
   }
 }
 

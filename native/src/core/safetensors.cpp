@@ -9,9 +9,6 @@
 #include <array>
 #include <atomic>
 #include <cstring>
-#include <fstream>
-#include <memory>
-#include <mutex>
 #include <stdexcept>
 
 namespace h3 {
@@ -22,7 +19,7 @@ struct DtypeInfo {
   const char* name;
   std::size_t size;
 };
-constexpr std::array<DtypeInfo, 9> kDtypes = {{
+constexpr std::array<DtypeInfo, 9> k_dtypes = {{
     {Dtype::f32, "F32", 4},
     {Dtype::f16, "F16", 2},
     {Dtype::bf16, "BF16", 2},
@@ -34,7 +31,7 @@ constexpr std::array<DtypeInfo, 9> kDtypes = {{
     {Dtype::f8_e4m3, "F8_E4M3", 1},
 }};
 
-const DtypeInfo& info(Dtype dtype) { return kDtypes[static_cast<std::size_t>(dtype)]; }
+const DtypeInfo& info(Dtype dtype) { return k_dtypes[static_cast<std::size_t>(dtype)]; }
 
 [[noreturn]] void fail(const std::filesystem::path& file, const std::string& message) {
   throw std::runtime_error(file.string() + ": " + message);
@@ -52,13 +49,48 @@ bool byte_size_checked(const std::vector<std::int64_t>& shape, std::size_t elem_
   return true;
 }
 
-const TensorView& require_elems(const Safetensors& file, std::string_view name, std::size_t count,
-                                std::size_t elem_bytes) {
-  const TensorView& v = file.at(name);
+void check_bytes(std::string_view name, const TensorView& v, std::size_t count, std::size_t elem_bytes) {
   if (v.bytes != count * elem_bytes)
     throw std::runtime_error(std::string(name) + ": got " + std::to_string(v.bytes) + " bytes, expected " +
                              std::to_string(count * elem_bytes));
-  return v;
+}
+
+template <class T>
+constexpr Dtype float_dtype() {
+  if constexpr (std::is_same_v<T, float>) return Dtype::f32;
+  else if constexpr (std::is_same_v<T, __half>) return Dtype::f16;
+  else return Dtype::bf16;
+}
+
+template <class T>
+T from_float(float x) {
+  if constexpr (std::is_same_v<T, float>) return x;
+  else if constexpr (std::is_same_v<T, __half>) return __float2half_rn(x);
+  else return __float2bfloat16_rn(x);
+}
+
+template <class T>
+void read_float_into(const Safetensors& file, std::string_view name, T* dst, std::size_t count) {
+  const TensorView& v = file.at(name);
+  if (v.dtype == float_dtype<T>()) {
+    check_bytes(name, v, count, sizeof(T));
+    if (v.bytes > 0) std::memcpy(dst, v.data, v.bytes);
+  } else if (v.dtype == Dtype::f32) {
+    check_bytes(name, v, count, sizeof(float));
+    const auto* src = reinterpret_cast<const float*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = from_float<T>(src[i]);
+  } else if (v.dtype == Dtype::f16) {
+    check_bytes(name, v, count, sizeof(__half));
+    const auto* src = reinterpret_cast<const __half*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = from_float<T>(__half2float(src[i]));
+  } else if (v.dtype == Dtype::bf16) {
+    check_bytes(name, v, count, sizeof(__nv_bfloat16));
+    const auto* src = reinterpret_cast<const __nv_bfloat16*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = from_float<T>(__bfloat162float(src[i]));
+  } else {
+    throw std::runtime_error(std::string(name) + ": unsupported dtype " + dtype_name(v.dtype) + " for " +
+                             dtype_name(float_dtype<T>()) + " read");
+  }
 }
 
 }
@@ -95,8 +127,8 @@ Safetensors::Safetensors(const std::filesystem::path& file) : file_(file), map_(
 
     const std::string dtype_str = entry["dtype"];
     const auto found =
-        std::find_if(kDtypes.begin(), kDtypes.end(), [&](const DtypeInfo& d) { return dtype_str == d.name; });
-    if (found == kDtypes.end()) fail(file, who + "unsupported dtype " + dtype_str);
+        std::find_if(k_dtypes.begin(), k_dtypes.end(), [&](const DtypeInfo& d) { return dtype_str == d.name; });
+    if (found == k_dtypes.end()) fail(file, who + "unsupported dtype " + dtype_str);
 
     TensorView view{.dtype = found->dtype};
     for (const auto& dim : entry["shape"]) {
@@ -154,97 +186,27 @@ void Safetensors::advise_dontneed(const std::byte* data, std::size_t bytes) cons
   if (const auto off = map_.offset_of(data, bytes)) map_.advise_dontneed(*off, bytes);
 }
 
-struct Checkpoint::ShardCache {
-  std::mutex mu;
-  std::unordered_map<std::string, std::unique_ptr<Safetensors>> map;
-};
-
-Checkpoint::Checkpoint(const std::filesystem::path& path) : path_(path), shards_(std::make_unique<ShardCache>()) {
-  if (path.extension() == ".json") {
-    std::ifstream in(path);
-    if (!in) fail(path, "cannot open shard index");
-    const auto doc = nlohmann::ordered_json::parse(in, nullptr, false);
-    if (!doc.is_object() || !doc.contains("weight_map") || !doc["weight_map"].is_object())
-      fail(path, "malformed safetensors index.json");
-    base_dir_ = path.parent_path();
-    for (const auto& [name, shard] : doc["weight_map"].items()) {
-      if (!shard.is_string() || shard.get_ref<const std::string&>().empty())
-        fail(path, "malformed shard entry for " + name);
-      names_.push_back(name);
-      weight_map_.emplace(name, shard.get<std::string>());
-    }
-  } else {
-    single_ = std::make_unique<Safetensors>(path);
-    names_ = single_->names();
-  }
-}
-
-Checkpoint::~Checkpoint() = default;
-Checkpoint::Checkpoint(Checkpoint&& other) noexcept = default;
-Checkpoint& Checkpoint::operator=(Checkpoint&& other) noexcept = default;
-
-bool Checkpoint::has(std::string_view name) const {
-  return single_ ? single_->has(name) : (weight_map_.find(std::string(name)) != weight_map_.end());
-}
-
-const Safetensors& Checkpoint::open_shard(const std::string& filename) const {
-  {
-    std::lock_guard<std::mutex> lock(shards_->mu);
-    if (const auto it = shards_->map.find(filename); it != shards_->map.end()) return *it->second;
-  }
-  auto st = std::make_unique<Safetensors>(base_dir_ / filename);
-  std::lock_guard<std::mutex> lock(shards_->mu);
-  auto [it, inserted] = shards_->map.emplace(filename, std::move(st));
-  return *it->second;
-}
-
-const Safetensors& Checkpoint::shard_of(std::string_view name) const {
-  if (single_) return *single_;
-  const auto it = weight_map_.find(std::string(name));
-  if (it == weight_map_.end()) fail(path_, "no tensor " + std::string(name));
-  return open_shard(it->second);
-}
-
-const TensorView& Checkpoint::at(std::string_view name) const { return shard_of(name).at(name); }
-
-ByteSource Checkpoint::slice(std::string_view name) const {
-  const Safetensors& shard = shard_of(name);
-  return shard.slice(shard.at(name));
-}
-
 void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors,
                        std::span<const std::pair<std::string, std::string>> metadata) {
   std::vector<const std::pair<std::string, TensorView>*> order;
+  order.reserve(tensors.size());
   for (const auto& tensor : tensors) order.push_back(&tensor);
   std::stable_sort(order.begin(), order.end(),
                    [](auto* a, auto* b) { return info(a->second.dtype).size > info(b->second.dtype).size; });
 
-  nlohmann::ordered_json header = nlohmann::ordered_json::object();
-  if (!metadata.empty()) {
-    nlohmann::ordered_json meta = nlohmann::ordered_json::object();
-    for (const auto& [k, v] : metadata) meta[k] = v;
-    header["__metadata__"] = std::move(meta);
-  }
-  std::size_t offset = 0;
+  std::vector<TensorSpec> specs;
+  specs.reserve(order.size());
   for (const auto* tensor : order) {
     const auto& [name, view] = *tensor;
     std::size_t expected_bytes = 0;
     if (!byte_size_checked(view.shape, info(view.dtype).size, expected_bytes) || view.bytes != expected_bytes)
       fail(file, "tensor " + name + ": bytes disagree with shape and dtype");
-    header[name] = {{"dtype", info(view.dtype).name}, {"shape", view.shape}, {"data_offsets", {offset, offset + view.bytes}}};
-    offset += view.bytes;
+    specs.push_back({name, info(view.dtype).name, view.shape, view.bytes});
   }
-  std::string text = header.dump();
-  text.resize((text.size() + 7) / 8 * 8, ' ');
 
-  std::ofstream out(file, std::ios::binary | std::ios::trunc);
-  const std::uint64_t header_bytes = text.size();
-  out.write(reinterpret_cast<const char*>(&header_bytes), 8);
-  out.write(text.data(), static_cast<std::streamsize>(text.size()));
-  for (const auto* tensor : order)
-    out.write(reinterpret_cast<const char*>(tensor->second.data), static_cast<std::streamsize>(tensor->second.bytes));
-  out.close();
-  if (!out) fail(file, "cannot write");
+  SafetensorsStreamWriter writer(file, specs, metadata);
+  for (const auto* tensor : order) writer.write_host(tensor->second.data, tensor->second.bytes);
+  writer.finish();
 }
 
 namespace {
@@ -336,64 +298,15 @@ void SafetensorsStreamWriter::finish() {
 }
 
 void read_into(const Safetensors& file, std::string_view name, float* dst, std::size_t count) {
-  const TensorView& v = file.at(name);
-  if (v.dtype == Dtype::f32) {
-    require_elems(file, name, count, 4);
-    std::memcpy(dst, v.data, v.bytes);
-  } else if (v.dtype == Dtype::f16) {
-    require_elems(file, name, count, 2);
-    const auto* src = reinterpret_cast<const __half*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = __half2float(src[i]);
-  } else if (v.dtype == Dtype::bf16) {
-    require_elems(file, name, count, 2);
-    const auto* src = reinterpret_cast<const __nv_bfloat16*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = __bfloat162float(src[i]);
-  } else {
-    throw std::runtime_error(std::string(name) + ": unsupported dtype for float read");
-  }
+  read_float_into(file, name, dst, count);
 }
 
 void read_into(const Safetensors& file, std::string_view name, __half* dst, std::size_t count) {
-  const TensorView& v = file.at(name);
-  if (v.dtype == Dtype::f16) {
-    require_elems(file, name, count, 2);
-    std::memcpy(dst, v.data, v.bytes);
-  } else if (v.dtype == Dtype::f32) {
-    require_elems(file, name, count, 4);
-    const auto* src = reinterpret_cast<const float*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2half_rn(src[i]);
-  } else if (v.dtype == Dtype::bf16) {
-    require_elems(file, name, count, 2);
-    const auto* src = reinterpret_cast<const __nv_bfloat16*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2half_rn(__bfloat162float(src[i]));
-  } else {
-    throw std::runtime_error(std::string(name) + ": unsupported dtype for fp16 read");
-  }
+  read_float_into(file, name, dst, count);
 }
 
 void read_into(const Safetensors& file, std::string_view name, __nv_bfloat16* dst, std::size_t count) {
-  const TensorView& v = file.at(name);
-  if (v.dtype == Dtype::bf16) {
-    require_elems(file, name, count, 2);
-    std::memcpy(dst, v.data, v.bytes);
-  } else if (v.dtype == Dtype::f32) {
-    require_elems(file, name, count, 4);
-    const auto* src = reinterpret_cast<const float*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(src[i]);
-  } else if (v.dtype == Dtype::f16) {
-    require_elems(file, name, count, 2);
-    const auto* src = reinterpret_cast<const __half*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(__half2float(src[i]));
-  } else {
-    throw std::runtime_error(std::string(name) + ": unsupported dtype for bf16 read");
-  }
-}
-
-void read_into(const Safetensors& file, std::string_view name, std::int8_t* dst, std::size_t count) {
-  const TensorView& v = file.at(name);
-  if (v.dtype != Dtype::i8) throw std::runtime_error(std::string(name) + ": expected I8 tensor");
-  require_elems(file, name, count, 1);
-  std::memcpy(dst, v.data, v.bytes);
+  read_float_into(file, name, dst, count);
 }
 
 namespace {

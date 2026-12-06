@@ -3,6 +3,7 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "core/safetensors.h"
 #include "kernels/linear/blas.h"
 
@@ -310,13 +311,12 @@ void Capture::ensure_block_file(int group_idx, int block) {
   std::error_code ec;
   const std::uint64_t expected = block_total_bytes_[block];
   if (std::filesystem::exists(p, ec) && std::filesystem::file_size(p, ec) == expected) return;
-  std::ofstream f(p, std::ios::binary | std::ios::trunc);
+  std::FILE* f = os::open_file_write(p);
   if (!f) throw std::runtime_error("hessian::Capture: cannot create " + p.string());
+  if (std::fclose(f) != 0) throw std::runtime_error("hessian::Capture: cannot close " + p.string());
   if (expected > 0) {
-    f.seekp(static_cast<std::streamoff>(expected - 1), std::ios::beg);
-    const char zero = 0;
-    f.write(&zero, 1);
-    if (!f) throw std::runtime_error("hessian::Capture: cannot size " + p.string());
+    std::filesystem::resize_file(p, expected, ec);
+    if (ec) throw std::runtime_error("hessian::Capture: cannot size " + p.string() + ": " + ec.message());
   }
 }
 
@@ -561,9 +561,12 @@ void Capture::finalize_group(int group_idx) {
 
   const std::filesystem::path gdir = cfg_.out_dir / cfg_.group_names[group_idx];
   {
-    std::ofstream mf(gdir / "manifest.json");
-    if (!mf) throw std::runtime_error("hessian::Capture::finalize: cannot write manifest.json");
-    mf << manifest.dump(2) << '\n';
+    const std::filesystem::path mp = gdir / "manifest.json";
+    const std::string body = manifest.dump(2) + '\n';
+    std::FILE* mf = os::open_file_write(mp);
+    const bool ok = mf != nullptr && std::fwrite(body.data(), 1, body.size(), mf) == body.size();
+    const bool closed = mf == nullptr || std::fclose(mf) == 0;
+    if (!ok || !closed) throw std::runtime_error("hessian::Capture::finalize: cannot write manifest.json");
   }
 
   for (const auto& [name, vec] : rms_storage) {

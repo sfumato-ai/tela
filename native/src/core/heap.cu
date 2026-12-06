@@ -99,26 +99,27 @@ CUmemGenericAllocationHandle map_pages(std::uintptr_t address, std::size_t size,
   return handle;
 }
 
-void unmap_pages_nothrow(std::uintptr_t base, std::vector<unsigned long long>& handles,
-                         const std::vector<std::size_t>& sizes) noexcept {
-  if (handles.empty()) return;
-  const Driver& cu = driver();
-  (void)cudaDeviceSynchronize();  // perf-lint-ok: cold VMM teardown before cuMemUnmap
-  std::size_t at = 0;
-  for (std::size_t i = 0; i < handles.size(); ++i) {
-    cu.mem_unmap(CUdeviceptr(base + at), sizes[i]);
-    cu.mem_release(CUmemGenericAllocationHandle(handles[i]));
-    at += sizes[i];
-  }
-  handles.clear();
-}
-
 }
 
 Heap::~Heap() noexcept {
-  unmap_pages_nothrow(base_, handles_, sizes_);
+  if (!handles_.empty()) {
+    (void)cudaDeviceSynchronize();  // perf-lint-ok: cold VMM teardown before cuMemUnmap
+    unmap_range(0, 0);
+  }
   host_.reset();
   if (base_ != 0) driver().mem_address_free(CUdeviceptr(base_), reserved_);
+}
+
+void Heap::unmap_range(std::size_t from_chunk, std::size_t from_offset) noexcept {
+  if (from_chunk >= handles_.size()) return;
+  const Driver& cu = driver();
+  std::size_t at = from_offset;
+  for (std::size_t i = from_chunk; i < handles_.size(); ++i) {
+    cu.mem_unmap(CUdeviceptr(base_ + at), sizes_[i]);
+    cu.mem_release(CUmemGenericAllocationHandle(handles_[i]));
+    at += sizes_[i];
+  }
+  handles_.resize(from_chunk);
 }
 
 void Heap::ensure_reserved() {
@@ -225,7 +226,7 @@ void Heap::pin_host_tail(std::size_t from_bytes) {
 
 void* Heap::alloc(std::size_t bytes, std::size_t align) {
   if (bytes == 0) throw std::invalid_argument("Heap: allocation must be nonzero");
-  if (align == 0 || (align & (align - 1)) != 0) throw std::invalid_argument("Heap: alignment must be a power of two");
+  if (!is_pow2(align)) throw std::invalid_argument("Heap: alignment must be a power of two");
   if (is_parked_ || handles_.size() < sizes_.size() || tail_start_ != k_no_tail)
     throw std::logic_error("Heap: alloc while parked or partially unmapped");
   ensure_reserved();
@@ -247,7 +248,7 @@ void* Heap::alloc(std::size_t bytes, std::size_t align) {
 void* Heap::alloc_unmapped(std::size_t bytes, std::size_t align, std::shared_ptr<const os::MappedFile> file,
                            std::size_t file_offset) {
   if (bytes == 0) throw std::invalid_argument("Heap: allocation must be nonzero");
-  if (align == 0 || (align & (align - 1)) != 0) throw std::invalid_argument("Heap: alignment must be a power of two");
+  if (!is_pow2(align)) throw std::invalid_argument("Heap: alignment must be a power of two");
   if (file && (file_offset > file->size() || bytes > file->size() - file_offset))
     throw std::out_of_range("Heap: borrowed span exceeds its file mapping");
   if (is_parked_) throw std::logic_error("Heap: alloc_unmapped while parked");
@@ -302,14 +303,7 @@ void Heap::align_granularity() {
 void Heap::reset() {
   if (!handles_.empty()) {
     CUDA_CHECK(cudaDeviceSynchronize());  // perf-lint-ok: cold VMM teardown before cuMemUnmap
-    const Driver& cu = driver();
-    std::size_t at = 0;
-    for (std::size_t i = 0; i < handles_.size(); ++i) {
-      cu.mem_unmap(CUdeviceptr(base_ + at), sizes_[i]);
-      cu.mem_release(CUmemGenericAllocationHandle(handles_[i]));
-      at += sizes_[i];
-    }
-    handles_.clear();
+    unmap_range(0, 0);
   }
   sizes_.clear();
   mapped_ = virtual_mapped_ = used_ = 0;
@@ -354,13 +348,6 @@ std::vector<Copy> Heap::host_copies(std::size_t offset, std::size_t bytes) const
   return sources(offset, bytes);
 }
 
-const std::byte* Heap::host_at(std::size_t offset) const {
-  if (!borrowed_.empty()) throw std::logic_error("Heap: segmented host storage requires host_copies");
-  if (!host_ || offset > used_ || (!host_valid_ && offset < tail_start_))
-    throw std::logic_error("Heap: host_at requires a valid host snapshot");
-  return host_->data() + offset;
-}
-
 std::byte* Heap::host_mut_at(std::size_t offset) {
   if (!host_ || offset > host_->size() || offset < tail_start_)
     throw std::logic_error("Heap: host_mut_at requires an offset inside the unmapped host tail");
@@ -380,7 +367,6 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
   std::size_t keep_chunks = 0, target_mapped = 0;
   while (keep_chunks < sizes_.size() && target_mapped < target) target_mapped += sizes_[keep_chunks++];
   const std::size_t cur = handles_.size();
-  const Driver& cu = driver();
   if (cur == keep_chunks) {
     if (pin == HostPin::unpinned && host_ && host_->is_pinned()) {
       gpu::sync_setup(stream);
@@ -403,13 +389,7 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
 
     gpu::sync_setup(stream);
     host_valid_ = true;
-    std::size_t at = target_mapped;
-    for (std::size_t i = keep_chunks; i < cur; ++i) {
-      cu.mem_unmap(CUdeviceptr(base_ + at), sizes_[i]);
-      cu.mem_release(CUmemGenericAllocationHandle(handles_[i]));
-      at += sizes_[i];
-    }
-    handles_.resize(keep_chunks);
+    unmap_range(keep_chunks, target_mapped);
     mapped_ = target_mapped;
     if (pin == HostPin::tail) pin_host_tail(mapped_);
     else unpin_shadow();
@@ -444,13 +424,7 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
       if (need_unpin || copy_bytes > 0) gpu::sync_setup(stream);
     } catch (...) {
       gpu::drain_stream(stream);
-      std::size_t undo = old_mapped;
-      for (std::size_t i = cur; i < handles_.size(); ++i) {
-        cu.mem_unmap(CUdeviceptr(base_ + undo), sizes_[i]);
-        cu.mem_release(CUmemGenericAllocationHandle(handles_[i]));
-        undo += sizes_[i];
-      }
-      handles_.resize(cur);
+      unmap_range(cur, old_mapped);
       if (uploader_) uploader_->release_staging();
       throw;
     }

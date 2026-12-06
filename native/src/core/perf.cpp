@@ -40,9 +40,9 @@ void State::record_heap_park(const char* reason) {
 
 void State::note(const char* tag, const char* reason) {
   std::lock_guard<std::mutex> lk(notes_mu);
-  auto& entry = notes[tag];
+  auto& entry = notes[tag ? tag : "unknown"];
   ++entry.first;
-  if (!entry.second) entry.second = reason;
+  if (entry.second.empty() && reason && *reason) entry.second = reason;
 }
 
 std::string State::cuda_graph_summary() const {
@@ -90,7 +90,8 @@ void State::emit(int streamed_blocks, int total_blocks, double enc_ms, double di
   {
     std::lock_guard<std::mutex> lk(notes_mu);
     for (const auto& [tag, info] : notes)
-      add_warn(std::format("{}(x{}: {})", tag, info.first, info.second ? info.second : "fallback"));
+      add_warn(std::format("{}(x{}: {})", tag, info.first,
+                           info.second.empty() ? std::string_view("fallback") : std::string_view(info.second)));
   }
   if (!warns.empty()) log("[tela:perf:warn] " + warns, {});
 }

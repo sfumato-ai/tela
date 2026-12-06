@@ -371,10 +371,10 @@ Result render_sequential_windows(Model& model, const Request& base, std::span<co
   std::vector<float> out_v(ctx.total_v_floats, 0.f), out_a(ctx.total_a_floats, 0.f);
   std::vector<float> clean_v(ctx.win_v_floats, 0.f), noise_v(ctx.win_v_floats, 0.f);
   std::vector<float> clean_a(ctx.win_a_floats, 0.f), noise_a(ctx.win_a_floats, 0.f);
-  const StepKind win_kind = detail::step_kind_of(base.sampler);
-  const int needed_noises = noise_count_for(win_kind, ctx.steps);
-  std::vector<float> step_nv(win_kind == StepKind::lcm ? ctx.win_v_floats : 0);
-  std::vector<float> step_na(win_kind == StepKind::lcm ? ctx.win_a_floats : 0);
+  const bool is_lcm = base.sampler == Sampler::lcm;
+  const int needed_noises = noise_count(base.sampler, ctx.steps);
+  std::vector<float> step_nv(is_lcm ? ctx.win_v_floats : 0);
+  std::vector<float> step_na(is_lcm ? ctx.win_a_floats : 0);
   StepEvents step_ev;
   Result result;
   result.refiner_ms = ctx.refiner_ms;
@@ -424,7 +424,7 @@ Result render_sequential_windows(Model& model, const Request& base, std::span<co
       copy_audio(base.audio.data(), base.audio_t, win.audio_begin, win_x_a.data(), ctx.win_audio_t, 0, ctx.win_audio_t);
       upload(b.x + ctx.win_v_floats, win_x_a, stream);
     }
-    if (win_kind == StepKind::lcm) {
+    if (is_lcm) {
       for (int s = 0; s < needed_noises && std::size_t(s) < base.step_noise_video.size(); ++s) {
         copy_video(base.step_noise_video[s].data(), base.video_t, win.video_begin, step_nv.data(), ctx.win_t, 0, ctx.win_t, ctx.hw);
         upload(b.latents.step_noise + std::size_t(s) * ctx.win_floats, step_nv, stream);
@@ -438,12 +438,12 @@ Result render_sequential_windows(Model& model, const Request& base, std::span<co
 
     for (int step = 0; step < ctx.steps; ++step) {
       perf::Range nvtx_step("dit_step");
-      if (win_kind != StepKind::lcm && base.sigmas[step + 1] > 0.f && !(base.sigmas[step] > 0.f))
+      if (!is_lcm && base.sigmas[step + 1] > 0.f && !(base.sigmas[step] > 0.f))
         throw std::runtime_error("sampler: render_windowed requires positive sigma_cur for Euler/piFlow step");
       CUDA_CHECK(cudaEventRecord(step_ev.begin, stream));
       mask_input(ctx.win_reqs[wi], b.latents, step, b.x, b.x_in, stream);
       evaluate(model, ctx.win_reqs[wi], step, ctx.win_attn, b.x_in, b.denoised, stream);
-      if (win_kind == StepKind::lcm) step_lcm(base, b.latents, step, b.denoised, b.x, stream);
+      if (is_lcm) step_lcm(base, b.latents, step, b.denoised, b.x, stream);
       else step_euler(base, b.latents, step, b.denoised, b.x, stream);
       CUDA_CHECK(cudaEventRecord(step_ev.end, stream));
       CUDA_CHECK(cudaEventSynchronize(step_ev.end));
@@ -504,10 +504,9 @@ void normalize_and_step_windowed(const Request& base, const WindowContext& ctx, 
   }
 
   const float sigma_cur = base.sigmas[step], sigma_next = base.sigmas[step + 1];
-  const StepKind win_kind = detail::step_kind_of(base.sampler);
   if (sigma_next <= 0.f) {
     x_video = acc_video; x_audio = acc_audio;
-  } else if (win_kind == StepKind::lcm) {
+  } else if (base.sampler == Sampler::lcm) {
     const std::vector<float>& nv = base.step_noise_video[step];
     for (std::size_t i = 0; i < ctx.total_v_floats; ++i) x_video[i] = blend_f32(sigma_next, nv[i], 1.f - sigma_next, acc_video[i]);
     if (ctx.total_a_floats > 0) {

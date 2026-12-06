@@ -74,8 +74,6 @@ std::vector<__nv_bfloat16> build_av_act_scales(std::span<const double> diag_v, s
 class Capture {
  public:
   explicit Capture(const CaptureConfig& cfg);
-  Capture(const std::filesystem::path& out_dir, std::vector<LayerSpec> layers, int max_dim, int group_count,
-          int reservoir_tokens = k_default_reservoir_tokens);
   ~Capture() = default;
   Capture(const Capture&) = delete;
   Capture& operator=(const Capture&) = delete;

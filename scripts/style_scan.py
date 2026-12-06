@@ -22,13 +22,17 @@ INVARIANT_KEYWORDS = re.compile(
 BANNER_RE = re.compile(r"^\s*//\s*[-=*#_~]{4,}")
 PRAGMA_RE = re.compile(r"//\s*(perf-lint-ok|NOLINT)")
 WIN32_RE = re.compile(r"\b_WIN32\b")
-NARROW_IO_RE = re.compile(r"\b(?:std::)?(?:fopen|ofstream)\s*\(|\bfs::rename\s*\(|std::filesystem::rename\s*\(")
+NARROW_IO_RE = re.compile(
+    r"\b(?:std::)?fopen\s*\(|\b(?:std::)?ofstream\s*(?:[A-Za-z_]\w*\s*)?(?:\(|\{)|\b(?:std::filesystem|fs)::rename\s*\("
+)
 UNCHECKED_CUDA_RE = re.compile(r"^\s*(?:cuda(?:Malloc|Free|Memcpy|MemcpyAsync|Memset|MemsetAsync|StreamSynchronize|DeviceSynchronize|EventSynchronize|HostRegister|HostUnregister))\s*\(")
 MARKER_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b|#\s*\[Agent\]|//\s*\[Agent\]")
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"')
 CONSTEXPR_VAR_RE = re.compile(
-    r"^\s*(?:static\s+)?constexpr\s+(?:[A-Za-z_][\w:<>,\s\*&]*?)\s+([A-Za-z_]\w*)\s*(?:=|\{)"
+    r"^\s*(?:(?:inline|static)\s+)*constexpr\s+(?:[A-Za-z_][\w:<>,\s\*&]*?)\s+([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)?(?:=|\{)"
 )
+NAMESPACE_OPEN_RE = re.compile(r"^\s*(?:inline\s+)?namespace(?:\s+[A-Za-z_][\w:]*)?\s*\{")
+TYPE_OPEN_RE = re.compile(r"^\s*(?:template\s*<[^>]*>\s*)?(?:struct|class|union|enum(?:\s+class)?)\b")
 LUT_DECL_RE = re.compile(
     r"(?:static\s+|inline\s+|__device__\s+|__constant__\s+)*(?:constexpr\s+|const\s+)[\w:<>,\s]+?\b([A-Za-z_]\w*)\s*\[[^\]]*\]\s*=\s*\{([^;{}]{40,})\}",
     re.S,
@@ -39,6 +43,7 @@ FUNC_DEF_RE = re.compile(
 )
 SKIP_FUNC_NAMES = {
     "if", "for", "while", "switch", "catch", "else", "namespace", "struct", "class", "enum", "union", "main",
+    "__launch_bounds__",
 }
 PUBLIC_API_VERBS = {
     "attend", "multiply", "quantize", "dequantize", "dequantize_weight", "coded_bytes",
@@ -64,9 +69,8 @@ def build_slices(root: Path) -> list[tuple[str, tuple[str, ...]]]:
         (
             "3_core_engine_cli",
             (
-                f"{pfx}src/core/", f"{pfx}src/gpu/", f"{pfx}src/layout/", f"{pfx}src/weights/",
-                f"{pfx}src/tier/", f"{pfx}src/engine/", f"{pfx}src/text/", f"{pfx}src/image/",
-                f"{pfx}src/serve/", f"{pfx}src/cli/", f"{pfx}apps/", f"{pfx}include/",
+                f"{pfx}src/core/", f"{pfx}src/gpu/", f"{pfx}src/layout/",
+                f"{pfx}src/engine/", f"{pfx}apps/", f"{pfx}include/",
             ),
         ),
         (
@@ -202,8 +206,9 @@ def scan_cpp_file(
 
     in_func_name: str | None = None
     in_func_start = 0
+    in_func_depth = 0
     in_func_is_global = False
-    brace_depth = 0
+    scope_stack: list[str] = []
     in_block_comment = False
     norm_lines: list[tuple[int, str]] = []
 
@@ -243,12 +248,18 @@ def scan_cpp_file(
         inc_m = INCLUDE_RE.match(line)
         if inc_m and not is_test_or_tool:
             inc = inc_m.group(1)
-            if "/src/kernels/" in norm_rel and (inc.startswith("nn/") or inc.startswith("models/")):
-                hits.append({"line": idx, "rule": "layer_violation", "detail": f"kernels includes {inc}"})
-            if "/src/models/common/" in norm_rel and inc.startswith("models/") and not inc.startswith("models/common/"):
-                hits.append({"line": idx, "rule": "layer_violation", "detail": f"models/common includes {inc}"})
-            if "/src/core/" in norm_rel and (inc.startswith("kernels/") or inc.startswith("nn/") or inc.startswith("models/")):
+            if "/src/core/" in norm_rel and (inc.startswith(("kernels/", "lora/", "nn/", "models/", "engine/"))):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"core includes {inc}"})
+            if "/src/kernels/" in norm_rel and (inc.startswith(("lora/", "nn/", "models/", "engine/"))):
+                hits.append({"line": idx, "rule": "layer_violation", "detail": f"kernels includes {inc}"})
+            if "/src/lora/" in norm_rel and (inc.startswith(("nn/", "models/", "engine/"))):
+                hits.append({"line": idx, "rule": "layer_violation", "detail": f"lora includes {inc}"})
+            if "/src/nn/" in norm_rel and (inc.startswith(("models/", "engine/"))):
+                hits.append({"line": idx, "rule": "layer_violation", "detail": f"nn includes {inc}"})
+            if "/src/models/common/" in norm_rel and (
+                (inc.startswith("models/") and not inc.startswith("models/common/")) or inc.startswith("engine/")
+            ):
+                hits.append({"line": idx, "rule": "layer_violation", "detail": f"models/common includes {inc}"})
 
         if not is_test_or_tool and WIN32_RE.search(code_part) and not is_allowed_win32_file(rel):
             hits.append({"line": idx, "rule": "win32_leak", "detail": stripped[:90]})
@@ -259,23 +270,27 @@ def scan_cpp_file(
         if not is_test_or_tool and UNCHECKED_CUDA_RE.match(code_part):
             hits.append({"line": idx, "rule": "unchecked_cuda", "detail": stripped[:90]})
 
+        in_ns_scope = all(s == "ns" for s in scope_stack)
         if not is_test_or_tool:
             cm = CONSTEXPR_VAR_RE.match(code_part)
             if cm:
                 cname = cm.group(1)
                 if cname.startswith("k") and len(cname) > 1 and cname[1].isupper():
                     hits.append({"line": idx, "rule": "constexpr_camel", "detail": f"{cname} -> k_snake_case"})
-                elif brace_depth <= 1 and not cname.startswith("k_") and not is_allowed_math_const(cname):
+                elif in_ns_scope and not cname.startswith("k_") and not is_allowed_math_const(cname):
                     hits.append({"line": idx, "rule": "constexpr_naming", "detail": f"{cname} -> k_{cname.lower()}"})
 
-        if in_func_name is None and brace_depth <= 1:
+        started_func = False
+        if in_func_name is None and in_ns_scope:
             fm = FUNC_DEF_RE.match(code_part.strip())
             if fm:
                 fname = fm.group(1)
                 if fname not in SKIP_FUNC_NAMES and not fname.startswith("operator"):
                     in_func_name = fname
                     in_func_start = idx
+                    in_func_depth = len(scope_stack)
                     in_func_is_global = "__global__" in code_part
+                    started_func = True
                     if not is_test_or_tool and len(fname) >= 6:
                         if fname not in PUBLIC_API_VERBS:
                             helper_defs[fname].append((rel, idx))
@@ -286,11 +301,22 @@ def scan_cpp_file(
                                     hits.append({"line": idx, "rule": "stutter_name", "detail": f"{fname}() repeats '{tok}'"})
                                     break
 
-        opens = code_part.count("{")
-        closes = code_part.count("}")
-        prev_depth = brace_depth
-        brace_depth = max(0, brace_depth + opens - closes)
-        if in_func_name is not None and brace_depth <= prev_depth and brace_depth <= 1 and closes > 0:
+        first_open_kind = (
+            "ns"
+            if NAMESPACE_OPEN_RE.match(code_part)
+            else ("func" if started_func else ("type" if TYPE_OPEN_RE.match(code_part) else "block"))
+        )
+        used_first_open = False
+        closes = 0
+        for ch in code_part:
+            if ch == "{":
+                scope_stack.append(first_open_kind if not used_first_open else "block")
+                used_first_open = True
+            elif ch == "}":
+                closes += 1
+                if scope_stack:
+                    scope_stack.pop()
+        if in_func_name is not None and len(scope_stack) <= in_func_depth and closes > 0:
             span = idx - in_func_start + 1
             limit = 220 if in_func_is_global else 90
             if not is_test_or_tool and span > limit:
@@ -401,7 +427,7 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
     if repo_is_2space:
         drop_rules.add("indent_2space")
     if not strict_cosmetic:
-        drop_rules.update({"constexpr_camel", "long_func"})
+        drop_rules.update({"constexpr_camel", "constexpr_naming", "long_func"})
 
     for sl in list(slice_files.keys()):
         kept = []
@@ -530,7 +556,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Universal 0-token style, LUT & duplicate pre-scanner for C++/CUDA repos")
     ap.add_argument("repo", nargs="?", default=".", help="Path to repo root")
     ap.add_argument("--include-tests", action="store_true")
-    ap.add_argument("--strict-cosmetic", action="store_true", help="Include cosmetic kCamelCase / long_func hits")
+    ap.add_argument("--strict-cosmetic", action="store_true", help="Include cosmetic constexpr naming / long_func hits")
+    ap.add_argument("--strict", action="store_true", help="Exit nonzero if any rule hit or dead golden fixture is found")
     ap.add_argument("--diff", dest="diff_base", help="Per-PR mode: report findings only for files changed vs <base> (still indexes whole repo for duplicates)")
     ap.add_argument("--markdown", action="store_true", help="Print GitHub PR comment markdown")
     ap.add_argument("--json", dest="json_out")
@@ -547,7 +574,7 @@ def main() -> int:
         Path(args.json_out).write_text(json.dumps(report, indent=2))
     if args.markdown:
         print(format_markdown(report))
-        return 0
+        return 1 if args.strict and (sum(report["rule_counts"].values()) > 0 or bool(report["dead_goldens"])) else 0
 
     print(f"=== {report['repo'].upper()} 0-TOKEN STYLE & DUPLICATE PRE-SCAN ===")
     for sl in report["slices_order"]:
@@ -580,6 +607,8 @@ def main() -> int:
     print(f"\nCross-file 7-line copy-paste pairs: {len(report['dup_blocks'])}")
     for b in report["dup_blocks"][:10]:
         print(f"  {b['pair'][0]} <-> {b['pair'][1]}")
+    if args.strict and (sum(report["rule_counts"].values()) > 0 or bool(report["dead_goldens"])):
+        return 1
     return 0
 
 

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
-SCAN_ROOTS = (ROOT / "native" / "src", ROOT / "native" / "apps")
+SCAN_ROOTS = (ROOT / "native" / "src", ROOT / "native" / "apps", ROOT / "native" / "include")
 HOT_DIRS = (
     "native/src/models/",
     "native/src/kernels/",
@@ -37,7 +37,17 @@ ALLOW_RE = re.compile(r"//\s*(?:perf-lint-ok:\s*(.+)|perf-lint:\s*allow\s*\(([^)
 INLINE_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/")
 STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 DEVICE_SYNC_RE = re.compile(r"\bcudaDeviceSynchronize\s*\(")
-HOT_SYNC_ALLOC_RE = re.compile(r"\b(cudaStreamSynchronize|cudaMalloc|cudaFree)\s*\(")
+HOT_SYNC_ALLOC_RE = re.compile(
+    r"\b(cudaStreamSynchronize|cudaMalloc|cudaFree|cudaMallocAsync|cudaFreeAsync|cudaMallocManaged)\s*\("
+)
+RAW_HOST_PIN_RE = re.compile(r"\b(cudaHostAlloc|cudaMallocHost)\s*\(")
+STATIC_DEV_MAILBOX_RE = re.compile(
+    r"\bstatic\s+(?:"
+    r"(?:void|char|int|unsigned|float|double|std::(?:byte|u?int\d+_t)|__nv_bfloat16|__half)\s*\*\s*(?:d_|dev_)\w*"
+    r"|__device__\s+(?!__forceinline__|__noinline__)(?:volatile\s+)?[\w:]+\s+\w+\s*(?:=|;|\[)"
+    r")"
+)
+STICKY_CUDA_ERR_RE = re.compile(r"(?:!=\s*cudaSuccess\b|\bcudaSuccess\s*!=)")
 LT_HEURISTIC_RE = re.compile(r"\bcublasLtMatmulAlgoGetHeuristic\s*\(")
 HOT_GETENV_RE = re.compile(r"\bstd::getenv\s*\(")
 UNBOUNDED_PIN_RE = re.compile(r"(?:\bPinned(?:\s+\w+)?\s*\(|\bmake_unique\s*<\s*Pinned\s*>\s*\(|\bcudaHostRegister\s*\()")
@@ -118,6 +128,16 @@ def has_nearby(lines: list[str], idx: int, tokens: tuple[str, ...], window: int)
     return any(any(t in lines[j] for t in tokens) for j in range(max(0, idx - window), min(len(lines), idx + window + 1)))
 
 
+def has_sticky_clear(lines: list[str], idx: int) -> bool:
+    for j in range(idx, min(len(lines), idx + 9)):
+        if "cudaGetLastError" in lines[j]:
+            return True
+    for j in range(idx, min(len(lines), idx + 3)):
+        if "CUDA_CHECK(" in lines[j] or "throw " in lines[j]:
+            return True
+    return False
+
+
 def is_telemetry_reason(lines: list[str], idx: int) -> bool:
     return any(
         0 <= j < len(lines)
@@ -170,6 +190,12 @@ def scan_file(path: Path) -> list[Finding]:
                 out.append(Finding(rel, ln, "model-leak-identifier", f"model-specific identifier/key '{m.group(1)}' in kernels/nn"))
         if DEVICE_SYNC_RE.search(code):
             out.append(Finding(rel, ln, "device-sync", "cudaDeviceSynchronize() stalls all GPU streams"))
+        if m := RAW_HOST_PIN_RE.search(code):
+            out.append(Finding(rel, ln, "raw-host-pin", f"{m.group(1)}() bypasses core::Pinned budget/headroom"))
+        if STATIC_DEV_MAILBOX_RE.search(code):
+            out.append(Finding(rel, ln, "static-dev-mailbox", "static device pointer/global mailbox breaks multi-stream/graph safety"))
+        if STICKY_CUDA_ERR_RE.search(code) and not has_sticky_clear(lines, idx):
+            out.append(Finding(rel, ln, "sticky-cuda-error", "!= cudaSuccess without cudaGetLastError() within 8 lines leaks sticky CUDA error"))
         if is_hot:
             if m := HOT_SYNC_ALLOC_RE.search(code):
                 out.append(Finding(rel, ln, "hot-path-sync-alloc", f"{m.group(1)}() in hot-path file"))

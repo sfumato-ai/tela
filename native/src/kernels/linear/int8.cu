@@ -195,7 +195,6 @@ struct NormArgs {
   const norm::Range* ranges;
 };
 
-
 __device__ __forceinline__ std::uint32_t pack_s8x4_clamped(float a, float b, float c, float d) {
   const std::uint32_t qa = static_cast<std::uint32_t>(__float2int_rn(fminf(127.f, fmaxf(-127.f, a))));
   const std::uint32_t qb = static_cast<std::uint32_t>(__float2int_rn(fminf(127.f, fmaxf(-127.f, b))));

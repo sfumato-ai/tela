@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdio>
+#include <format>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -31,19 +31,19 @@ namespace {
 
 std::pair<int, int> smart_resize(int height, int width) {
   if (height <= 0 || width <= 0) throw std::runtime_error("tokens: picture dimensions must be positive");
-  constexpr int factor = patch * merge;
-  constexpr double min_pixels = 3136.0;
-  constexpr double max_pixels = 12845056.0;
-  int h_bar = int(std::nearbyint(double(height) / factor)) * factor;
-  int w_bar = int(std::nearbyint(double(width) / factor)) * factor;
-  if (double(h_bar) * w_bar > max_pixels) {
-    const double beta = std::sqrt((double(height) * width) / max_pixels);
-    h_bar = std::max(factor, int(std::floor(height / beta / factor)) * factor);
-    w_bar = std::max(factor, int(std::floor(width / beta / factor)) * factor);
-  } else if (double(h_bar) * w_bar < min_pixels) {
-    const double beta = std::sqrt(min_pixels / (double(height) * width));
-    h_bar = int(std::ceil(height * beta / factor)) * factor;
-    w_bar = int(std::ceil(width * beta / factor)) * factor;
+  constexpr int k_factor = patch * merge;
+  constexpr double k_min_pixels = 3136.0;
+  constexpr double k_max_pixels = 12845056.0;
+  int h_bar = int(std::nearbyint(double(height) / k_factor)) * k_factor;
+  int w_bar = int(std::nearbyint(double(width) / k_factor)) * k_factor;
+  if (double(h_bar) * w_bar > k_max_pixels) {
+    const double beta = std::sqrt((double(height) * width) / k_max_pixels);
+    h_bar = std::max(k_factor, int(std::floor(height / beta / k_factor)) * k_factor);
+    w_bar = std::max(k_factor, int(std::floor(width / beta / k_factor)) * k_factor);
+  } else if (double(h_bar) * w_bar < k_min_pixels) {
+    const double beta = std::sqrt(k_min_pixels / (double(height) * width));
+    h_bar = int(std::ceil(height * beta / k_factor)) * k_factor;
+    w_bar = int(std::ceil(width * beta / k_factor)) * k_factor;
   }
   return {h_bar, w_bar};
 }
@@ -168,9 +168,7 @@ Tokens present(const Tokenizer& tokenizer, const Clip& clip, int prefix_rows, fl
     for (int i = 0; i < padded; i += 2) {
       const double t0 = double(std::min(i, n - 1)) / 2.0;
       const double t1 = double(std::min(i + 1, n - 1)) / 2.0;
-      char ts_buf[32];
-      std::snprintf(ts_buf, sizeof(ts_buf), "<%.1f seconds>", (t0 + t1) / 2.0);
-      append_text(out, tokenizer, ts_buf);
+      append_text(out, tokenizer, std::format("<{:.1f} seconds>", (t0 + t1) / 2.0));
       append_vision(out, clip.guide[i], spans);
     }
   }
@@ -182,19 +180,19 @@ Tokens present(const Tokenizer& tokenizer, const Clip& clip, int prefix_rows, fl
 
 std::vector<float2> rope(const Tokens& tokens) {
   const int rows = int(tokens.ids.size());
-  constexpr int pairs = head_dim / 2;
-  std::array<float, pairs> inv_freq{};
-  for (int j = 0; j < pairs; ++j) inv_freq[j] = 1.0f / std::pow(rope_theta, float(2 * j) / float(head_dim));
+  constexpr int k_pairs = head_dim / 2;
+  std::array<float, k_pairs> inv_freq{};
+  for (int j = 0; j < k_pairs; ++j) inv_freq[j] = 1.0f / std::pow(k_rope_theta, float(2 * j) / float(head_dim));
 
-  std::vector<float2> out(std::size_t(rows) * pairs);
+  std::vector<float2> out(std::size_t(rows) * k_pairs);
   for (int r = 0; r < rows; ++r) {
     const float t_pos = tokens.positions[r];
     const float h_pos = tokens.positions[std::size_t(rows) + r];
     const float w_pos = tokens.positions[std::size_t(2) * rows + r];
-    for (int j = 0; j < pairs; ++j) {
-      const float pos = (j < mrope_hw_pairs && j % 3 == 1) ? h_pos : (j < mrope_hw_pairs && j % 3 == 2) ? w_pos : t_pos;
+    for (int j = 0; j < k_pairs; ++j) {
+      const float pos = (j < k_mrope_hw_pairs && j % 3 == 1) ? h_pos : (j < k_mrope_hw_pairs && j % 3 == 2) ? w_pos : t_pos;
       const double angle = double(inv_freq[j] * pos);
-      out[std::size_t(r) * pairs + j] = float2{float(std::cos(angle)), float(std::sin(angle))};
+      out[std::size_t(r) * k_pairs + j] = float2{float(std::cos(angle)), float(std::sin(angle))};
     }
   }
   return out;

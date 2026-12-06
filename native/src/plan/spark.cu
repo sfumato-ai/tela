@@ -57,13 +57,14 @@ SparkOrder order(const layout::Layout& layout) {
 }
 
 std::size_t state_bytes(const layout::Layout& layout, int heads) {
-  return round_up(std::size_t(heads) * layout.rows * 4, 256) + round_up(samples(layout, false).size() * 4, 256) +
-         round_up(std::size_t(layout.rows) * 4, 256);
+  return round_up(std::size_t(heads) * layout.rows * sizeof(std::int32_t), 256) +
+         round_up(std::size_t(sparse_rows(layout) / attn::tile) * sizeof(std::int32_t), 256) +
+         round_up(std::size_t(layout.rows) * sizeof(std::int32_t), 256);
 }
 
 std::size_t scratch_bytes(const layout::Layout& layout, int heads) {
   const int sparse = sparse_rows(layout);
-  return 2 * round_up(std::size_t(heads) * sparse * 4, 256);
+  return 2 * round_up(std::size_t(heads) * sparse * sizeof(std::int32_t), 256);
 }
 
 void begin(const layout::Layout& layout, int heads, void* state, cudaStream_t stream, bool active_samples_only) {
@@ -78,18 +79,20 @@ void begin(const layout::Layout& layout, int heads, void* state, cudaStream_t st
     if (e >= 0 && e < layout.rows) sample_slot[e] = i;
   }
   auto* at = static_cast<char*>(state);
-  const std::size_t t_bytes = round_up(table.size() * 4, 256);
-  const std::size_t s_bytes = round_up(q_samples.size() * 4, 256);
-  CUDA_CHECK(cudaMemcpyAsync(at, table.data(), table.size() * 4, cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpyAsync(at + t_bytes, q_samples.data(), q_samples.size() * 4, cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpyAsync(at + t_bytes + s_bytes, sample_slot.data(), sample_slot.size() * 4, cudaMemcpyHostToDevice, stream));
+  const std::size_t t_bytes = round_up(table.size() * sizeof(std::int32_t), 256);
+  const std::size_t s_bytes = round_up(q_samples.size() * sizeof(std::int32_t), 256);
+  CUDA_CHECK(cudaMemcpyAsync(at, table.data(), table.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(at + t_bytes, q_samples.data(), q_samples.size() * sizeof(std::int32_t),
+                             cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(at + t_bytes + s_bytes, sample_slot.data(), sample_slot.size() * sizeof(std::int32_t),
+                             cudaMemcpyHostToDevice, stream));
 }
 
 SparkTables tables(const layout::Layout& layout, int heads, const void* spark_state) {
   const auto* base = static_cast<const char*>(spark_state);
-  const std::size_t t_bytes = round_up(std::size_t(heads) * layout.rows * 4, 256);
+  const std::size_t t_bytes = round_up(std::size_t(heads) * layout.rows * sizeof(std::int32_t), 256);
   const int sparse = sparse_rows(layout);
-  const std::size_t s_bytes = round_up(std::size_t(sparse / attn::tile) * 4, 256);
+  const std::size_t s_bytes = round_up(std::size_t(sparse / attn::tile) * sizeof(std::int32_t), 256);
   return {reinterpret_cast<const std::int32_t*>(base),
           reinterpret_cast<const std::int32_t*>(base + t_bytes),
           reinterpret_cast<const std::int32_t*>(base + t_bytes + s_bytes),
@@ -102,7 +105,7 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
   const layout::Layout& layout = *at.layout;
   if (args.rows != layout.rows) throw std::runtime_error("spark plan: attention has " + std::to_string(args.rows) + " rows, the layout " + std::to_string(layout.rows));
   const int sparse = sparse_rows(layout), heads = args.heads;
-  const std::size_t perm_stride = round_up(std::size_t(heads) * sparse * 4, 256);
+  const std::size_t perm_stride = round_up(std::size_t(heads) * sparse * sizeof(std::int32_t), 256);
   const std::size_t planner_bytes = attn::reblock_bytes(sparse, heads);
   if (!args.workspace || args.workspace_bytes < planner_bytes)
     throw std::runtime_error("spark plan: attention workspace smaller than reblock_bytes()");
@@ -112,7 +115,8 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
   if (overlaps(args.workspace, planner_bytes, scratch, 2 * perm_stride))
     throw std::runtime_error("spark plan: reblock workspace overlaps permutations");
   const auto* order = static_cast<const std::int32_t*>(state);
-  const auto* q_samples = reinterpret_cast<const std::int32_t*>(static_cast<const char*>(state) + round_up(std::size_t(heads) * layout.rows * 4, 256));
+  const auto* q_samples = reinterpret_cast<const std::int32_t*>(
+      static_cast<const char*>(state) + round_up(std::size_t(heads) * layout.rows * sizeof(std::int32_t), 256));
   auto* query_permutation = static_cast<std::int32_t*>(scratch);
   auto* key_permutation = reinterpret_cast<std::int32_t*>(static_cast<char*>(scratch) + perm_stride);
   const attn::Domain domain{.rows = order, .samples = q_samples, .video_tokens = sparse, .heads = heads};

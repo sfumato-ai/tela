@@ -125,6 +125,16 @@ linear::Format check_linear(const Load& l, const lora::Linear& linear);
 linear::Weight load_linear(const Load& l, const lora::Linear& linear, linear::Format target);
 void check_counts(const Load& l);
 void load_folded_fp32(const Load& l, const lora::Linear& linear);
+
+enum class Bf16Source : std::uint8_t { raw_host, host_buf, dev_stage };
+struct Bf16Materialized {
+  Bf16Source kind = Bf16Source::raw_host;
+  ByteSource raw{};
+  const void* dev_codes = nullptr;
+  std::size_t bytes = 0;
+};
+Bf16Materialized materialize_bf16_linear(const Load& l, const lora::Linear& lin, void* d_out,
+                                         __nv_bfloat16* host_dst, std::vector<__nv_bfloat16>& host_tmp);
 std::size_t block_header_bytes();
 void load_block_header(const Load& l, int i, Block& block);
 void finish_block(Model& model, Load& l, int i, std::byte* stage_buf);
@@ -240,7 +250,22 @@ struct HessianSource {
   std::vector<float> load_tri(std::string_view layer_prefix, int expected_dim) const;
 };
 
-bool is_image_checkpoint(const Safetensors& file, const Load& l);
+inline PddConfig detect_pdd_config(const Safetensors& file, const Load& l) {
+  const auto cfg_it = file.metadata().find("config");
+  const std::string_view cfg_json =
+      cfg_it != file.metadata().end() ? std::string_view(cfg_it->second) : std::string_view{};
+  std::int64_t vh_rows = 0;
+  if (has_tensor(l, "final_layer.video_out.weight")) {
+    const ResolvedTensor vh_res = resolve_tensor(l, "final_layer.video_out.weight", false);
+    const TensorView& vh_v = vh_res.file->at(vh_res.name);
+    if (vh_v.shape.size() == 2) vh_rows = vh_v.shape[0];
+  }
+  return parse_pdd_config(cfg_json, vh_rows);
+}
+
+inline bool is_image_checkpoint(const Safetensors& file, const Load& l) {
+  return !has_tensor(l, "audio_patch_proj.weight") && detect_pdd_config(file, l).steps > 1;
+}
 
 int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scratch,
                           const std::filesystem::path& checkpoint, bool self_contained, const W4A4LoadOptions& opts,

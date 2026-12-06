@@ -41,7 +41,6 @@ class Heap {
   std::size_t mapped() const { return mapped_; }
   std::size_t granularity() const { return granularity_; }
   std::uintptr_t base_address() const { return base_; }
-  const std::byte* host_at(std::size_t offset) const;
   std::byte* host_mut_at(std::size_t offset);
   bool is_parked() const { return is_parked_; }
   bool has_host() const noexcept { return host_ != nullptr; }
@@ -61,6 +60,7 @@ class Heap {
   void ensure_reserved();
   void ensure_host(std::size_t bytes, std::size_t pin_from_bytes = k_no_tail,
                    std::size_t commit_from = 0, std::size_t commit_bytes = 0);
+  void unmap_range(std::size_t from_chunk, std::size_t from_offset) noexcept;
   void unpin_shadow() noexcept;
   void apply_pin_tail(std::size_t from_bytes, std::size_t end);
 

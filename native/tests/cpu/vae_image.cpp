@@ -62,11 +62,11 @@ int main() {
     fs::create_directories(vae_dir);
     require(engine::find_default_image_vae(base).empty(), "empty vae/ falls back to empty");
 
-    const fs::path official = vae_dir / engine::minimax_image_vae_file;
+    const fs::path official = vae_dir / engine::k_minimax_image_vae_file;
     std::ofstream(official) << "x";
     require(engine::find_default_image_vae(base) == official, "auto picks official minimax when ostris absent");
 
-    const fs::path ostris = vae_dir / engine::ostris_image_vae_file;
+    const fs::path ostris = vae_dir / engine::k_ostris_image_vae_file;
     std::ofstream(ostris) << "x";
     require(engine::find_default_image_vae(base) == ostris, "auto prefers ostris over official minimax");
 
@@ -84,12 +84,12 @@ int main() {
     }
 
     const fs::path default_models = check::models_dir();
-    const fs::path real_official = default_models.empty() ? fs::path{} : (default_models / "vae" / engine::minimax_image_vae_file);
+    const fs::path real_official = default_models.empty() ? fs::path{} : (default_models / "vae" / engine::k_minimax_image_vae_file);
     if (fs::is_regular_file(real_official)) {
       require(vae::ImageDecoder::is_image_vae_file(real_official),
               "real minimax_h3_image_vae_fp16.safetensors must match is_image_vae_file");
     }
-    const fs::path real_video = default_models / "vae" / engine::vae_fp16_file;
+    const fs::path real_video = default_models / "vae" / engine::k_vae_fp16_file;
     if (fs::is_regular_file(real_video)) {
       require(!vae::ImageDecoder::is_image_vae_file(real_video),
               "3D video VAE must NOT match is_image_vae_file");

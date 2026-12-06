@@ -2,7 +2,6 @@
 
 #include "core/check.h"
 #include "core/math.h"
-#include "core/os.h"
 #include "kernels/attn/common/ptx.cuh"
 #include "kernels/attn/rows.cuh"
 
@@ -10,10 +9,8 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <climits>
 #include <cmath>
-#include <cstdlib>
 #include <numeric>
 #include <stdexcept>
 #include <string>

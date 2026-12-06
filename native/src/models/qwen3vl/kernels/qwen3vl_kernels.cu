@@ -10,7 +10,7 @@ namespace h3::text_encoder {
 namespace {
 
 constexpr int k_block_threads = 256;
-constexpr int k_vision_half_dim = vision_head_dim / 2;
+constexpr int k_vision_half_dim = k_vision_head_dim / 2;
 
 template <Scatter Op>
 __global__ void scatter_rows(float* h, const __nv_bfloat16* features, const std::int32_t* rows) {
@@ -27,53 +27,6 @@ __global__ void scatter_rows(float* h, const __nv_bfloat16* features, const std:
       const float2 a = dst[c];
       dst[c] = make_float2(a.x + b.x, a.y + b.y);
     }
-  }
-}
-
-__global__ void __launch_bounds__(k_block_threads)
-rms_norm_kernel(const float* x, const __nv_bfloat16* weight, float eps, __nv_bfloat16* out) {
-  constexpr int vecs = hidden / 4;
-  constexpr int per_thread = vecs / k_block_threads;
-  __shared__ float smem[k_block_threads / 32];
-
-  const auto* row_in = reinterpret_cast<const float4*>(x + std::size_t(blockIdx.x) * hidden);
-  auto* row_out = reinterpret_cast<uint2*>(out + std::size_t(blockIdx.x) * hidden);
-  const auto* w4 = reinterpret_cast<const uint2*>(weight);
-
-  float4 vals[per_thread];
-  float ss = 0.0f;
-#pragma unroll
-  for (int i = 0; i < per_thread; ++i) {
-    const int idx = threadIdx.x + i * k_block_threads;
-    const float4 v = row_in[idx];
-    vals[i] = v;
-    ss = fmaf(v.x, v.x, ss);
-    ss = fmaf(v.y, v.y, ss);
-    ss = fmaf(v.z, v.z, ss);
-    ss = fmaf(v.w, v.w, ss);
-  }
-  for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
-  if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = ss;
-  __syncthreads();
-  if (threadIdx.x < 32) {
-    float s = (threadIdx.x < (k_block_threads >> 5)) ? smem[threadIdx.x] : 0.0f;
-    for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
-    if (threadIdx.x == 0) smem[0] = rsqrtf(s * (1.0f / float(hidden)) + eps);
-  }
-  __syncthreads();
-  const float inv = smem[0];
-
-#pragma unroll
-  for (int i = 0; i < per_thread; ++i) {
-    const int idx = threadIdx.x + i * k_block_threads;
-    const uint2 wu = w4[idx];
-    const auto* wp = reinterpret_cast<const __nv_bfloat162*>(&wu);
-    const float2 w0 = __bfloat1622float2(wp[0]), w1 = __bfloat1622float2(wp[1]);
-    uint2 packed;
-    auto* op = reinterpret_cast<__nv_bfloat162*>(&packed);
-    op[0] = __floats2bfloat162_rn(vals[i].x * inv * w0.x, vals[i].y * inv * w0.y);
-    op[1] = __floats2bfloat162_rn(vals[i].z * inv * w1.x, vals[i].w * inv * w1.y);
-    row_out[idx] = packed;
   }
 }
 
@@ -315,7 +268,7 @@ __global__ void build_rope_kernel(const std::int32_t* segs, const int2* grids, i
   int py = 0, px = 0;
   patch_yx(r - segs[s], grids[s].y, py, px);
   const int k = (j < k_vision_half_dim / 2) ? j : (j - k_vision_half_dim / 2);
-  const double inv = 1.0 / pow(double(vision_rope_theta), double(2 * k) / double(k_vision_half_dim));
+  const double inv = 1.0 / pow(double(k_vision_rope_theta), double(2 * k) / double(k_vision_half_dim));
   const double angle = double(j < k_vision_half_dim / 2 ? py : px) * inv;
   rope[std::size_t(r) * k_vision_half_dim + j] = make_float2(float(cos(angle)), float(sin(angle)));
 }
@@ -328,20 +281,20 @@ __global__ void add_pos_embed_kernel(const float* patch_out, const __nv_bfloat16
   int py = 0, px = 0;
   patch_yx(r - segs[s], grid_w, py, px);
 
-  const double fy = (py == grid_h - 1) ? double(pos_grid - 1) : double(py) * double(pos_grid - 1) / double(grid_h - 1);
-  const double fx = (px == grid_w - 1) ? double(pos_grid - 1) : double(px) * double(pos_grid - 1) / double(grid_w - 1);
-  const int h0 = min(int(floor(fy)), pos_grid - 1), h1 = min(h0 + 1, pos_grid - 1);
-  const int w0 = min(int(floor(fx)), pos_grid - 1), w1 = min(w0 + 1, pos_grid - 1);
+  const double fy = (py == grid_h - 1) ? double(k_pos_grid - 1) : double(py) * double(k_pos_grid - 1) / double(grid_h - 1);
+  const double fx = (px == grid_w - 1) ? double(k_pos_grid - 1) : double(px) * double(k_pos_grid - 1) / double(grid_w - 1);
+  const int h0 = min(int(floor(fy)), k_pos_grid - 1), h1 = min(h0 + 1, k_pos_grid - 1);
+  const int w0 = min(int(floor(fx)), k_pos_grid - 1), w1 = min(w0 + 1, k_pos_grid - 1);
   const double dh = fy - double(h0), dw = fx - double(w0);
   const float wt00 = float((1.0 - dh) * (1.0 - dw));
   const float wt01 = float((1.0 - dh) * dw);
   const float wt10 = float(dh * (1.0 - dw));
   const float wt11 = float(dh * dw);
 
-  const auto* p00 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h0 * pos_grid + w0) * vision_hidden);
-  const auto* p01 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h0 * pos_grid + w1) * vision_hidden);
-  const auto* p10 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h1 * pos_grid + w0) * vision_hidden);
-  const auto* p11 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h1 * pos_grid + w1) * vision_hidden);
+  const auto* p00 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h0 * k_pos_grid + w0) * vision_hidden);
+  const auto* p01 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h0 * k_pos_grid + w1) * vision_hidden);
+  const auto* p10 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h1 * k_pos_grid + w0) * vision_hidden);
+  const auto* p11 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h1 * k_pos_grid + w1) * vision_hidden);
   const auto* src = reinterpret_cast<const float2*>(patch_out + std::size_t(r) * vision_hidden);
   auto* dst = reinterpret_cast<float2*>(x + std::size_t(r) * vision_hidden);
 
@@ -382,13 +335,6 @@ void scatter(Scatter op, float* h, const __nv_bfloat16* features, const std::int
   if (count == 0) return;
   if (op == Scatter::copy) scatter_rows<Scatter::copy><<<count, k_block_threads, 0, stream>>>(h, features, rows);
   else scatter_rows<Scatter::add><<<count, k_block_threads, 0, stream>>>(h, features, rows);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void rms_norm_bf16(const float* h, const __nv_bfloat16* weight, int rows, float eps, __nv_bfloat16* out,
-                   cudaStream_t stream) {
-  if (rows == 0) return;
-  rms_norm_kernel<<<rows, k_block_threads, 0, stream>>>(h, weight, eps, out);
   CUDA_CHECK(cudaGetLastError());
 }
 

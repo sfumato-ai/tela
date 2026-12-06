@@ -14,6 +14,10 @@
 #include <string_view>
 #include <vector>
 
+namespace h3::linear::calib {
+struct SvdBuffers;
+}
+
 namespace h3::linear::int4 {
 
 struct CalibrateOptions {
@@ -74,10 +78,9 @@ class Calibrator {
   double last_best_error() const { return last_best_error_; }
 
  private:
-  struct SvdScratch;
-  void orthonormalize(const float* m_in, int rows, float* q_out, SvdScratch& s, cudaStream_t stream);
-  void run_randomized_svd(float* w_fp32, __nv_bfloat16* up_dev, int layer_idx, int niter, std::uint64_t seed_salt,
-                          SvdScratch& s, cudaStream_t stream);
+  void run_randomized_svd(float* w_fp32, __nv_bfloat16* up_dev, int n, int k, int rank, int q, bool use_hessian,
+                          int layer_idx, int niter, std::uint64_t seed_salt, calib::SvdBuffers& s,
+                          cudaStream_t stream);
   double compute_weighted_mse(const float* res_fp32, const float* hweight, int n, int k, cudaStream_t stream);
 
   Arena scratch_;

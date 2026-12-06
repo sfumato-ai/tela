@@ -130,12 +130,12 @@ template <bool is_qkv>
 __global__ void __launch_bounds__(gather_threads)
     quantize_q_vpeak_samplek_kernel(const Source src, Buffers b, const std::int32_t* query_permutation,
                                     const std::int32_t* order, int rows, int queries, int tiles, int padded,
-                                    int video_tokens, int h0, int k_stride) {
+                                    int video_tokens, int k_stride) {
   __shared__ __align__(16) __nv_bfloat16 staged[tile * head_dim];
   __shared__ float v_peak[4][head_dim];
   __shared__ __align__(16) float scratch[head_dim];
 
-  const int qb = blockIdx.x, h = h0 + blockIdx.y;
+  const int qb = blockIdx.x, h = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int t0 = qb * tile, len = min(tile, rows - t0);
   const bool do_k = (k_stride <= 1) || (qb % k_stride == 0);
@@ -208,8 +208,8 @@ __global__ void __launch_bounds__(gather_threads)
   store_tile_centroid(staged, scratch, len, tid, h, qb, tiles, padded, b);
 }
 
-__global__ void reduce_anchor_kmean_vscale(Buffers b, int tiles, int video_tokens, int padded, int h0, int n_samples) {
-  const int h = h0 + blockIdx.x, d = threadIdx.x;
+__global__ void reduce_anchor_kmean_vscale(Buffers b, int tiles, int video_tokens, int padded, int n_samples) {
+  const int h = blockIdx.x, d = threadIdx.x;
   float ksum = 0.f;
   for (int s = 0; s < n_samples; ++s) ksum += b.pool_mean[(std::size_t(h) * padded + s) * head_dim + d];
   b.k_mean[h * head_dim + d] = ksum / static_cast<float>(n_samples);
@@ -248,18 +248,18 @@ void quantize(const Source& src, const Dims& dims, const std::int32_t* query_per
 }
 
 void quantize_qkv_fast(const Source& src, const Dims& dims, const std::int32_t* query_permutation,
-                       const std::int32_t* order, const Buffers& b, int h0, int g_heads, cudaStream_t stream) {
+                       const std::int32_t* order, const Buffers& b, cudaStream_t stream) {
   const int k_stride = dims.tiles > k_sample_target ? std::max(1, dims.tiles / k_sample_target) : 1;
   const int n_samples = (dims.tiles + k_stride - 1) / k_stride;
   if (src.input == Input::qkv) {
-    quantize_q_vpeak_samplek_kernel<true><<<dim3(dims.tiles, g_heads), gather_threads, 0, stream>>>(
-        src, b, query_permutation, order, dims.rows, dims.queries, dims.tiles, dims.padded, dims.video_tokens, h0, k_stride);
+    quantize_q_vpeak_samplek_kernel<true><<<dim3(dims.tiles, dims.heads), gather_threads, 0, stream>>>(
+        src, b, query_permutation, order, dims.rows, dims.queries, dims.tiles, dims.padded, dims.video_tokens, k_stride);
   } else {
-    quantize_q_vpeak_samplek_kernel<false><<<dim3(dims.tiles, g_heads), gather_threads, 0, stream>>>(
-        src, b, query_permutation, order, dims.rows, dims.queries, dims.tiles, dims.padded, dims.video_tokens, h0, k_stride);
+    quantize_q_vpeak_samplek_kernel<false><<<dim3(dims.tiles, dims.heads), gather_threads, 0, stream>>>(
+        src, b, query_permutation, order, dims.rows, dims.queries, dims.tiles, dims.padded, dims.video_tokens, k_stride);
   }
   CUDA_CHECK(cudaGetLastError());
-  reduce_anchor_kmean_vscale<<<g_heads, threads, 0, stream>>>(b, dims.tiles, dims.video_tokens, dims.padded, h0, n_samples);
+  reduce_anchor_kmean_vscale<<<dims.heads, threads, 0, stream>>>(b, dims.tiles, dims.video_tokens, dims.padded, n_samples);
   CUDA_CHECK(cudaGetLastError());
 }
 

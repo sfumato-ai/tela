@@ -38,7 +38,7 @@ void launch_add_scaled_norm_quant(int rows, __half* x, const __nv_bfloat16* y, c
 void launch_quantize_weight_w4a4(const float* w_f32, int rows, int cols, int group, std::uint8_t* q_out,
                                  __half* s_out_gn, cudaStream_t stream);
 void launch_embed_norm0_quant_int4(const float* z, int B, int T, int H, int W, bool apply_post_quant,
-                                   const StaticWeights& sw, int group, __half* x_out, std::uint8_t* q_codes,
+                                   const StaticWeights& sw, __half* x_out, std::uint8_t* q_codes,
                                    __half* q_scale_gn, int scale_stride, cudaStream_t stream);
 
 std::size_t dec_attn_workspace_bytes(int B, int S);
@@ -57,7 +57,7 @@ void launch_dec_w4a4_res(const std::uint8_t* q_x, const __half* s_x, int s_x_str
                          const std::uint8_t* q_w, const __half* s_w, const __nv_bfloat16* bias,
                          const float* scale, int M, int N, int K, int group, __half* x_inout, cudaStream_t stream);
 
-void launch_rms_norm_quant_int4(int rows, int group, const __half* x, const float* norm_w,
+void launch_rms_norm_quant_int4(int rows, const __half* x, const float* norm_w,
                                 std::uint8_t* q_codes, __half* q_scale_gn, int scale_stride, cudaStream_t stream);
 
 void launch_denorm_pack_tiles(const float* latent, const float* mean, const float* stdv,

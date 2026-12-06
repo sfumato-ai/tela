@@ -10,8 +10,8 @@
 namespace h3::engine {
 namespace {
 
-constexpr int label_width = 9;
-constexpr int mark_rows = 5;
+constexpr int k_label_width = 9;
+constexpr int k_mark_rows = 5;
 
 std::string scale_text(double scale) {
   std::string text = std::format("{:g}", scale);
@@ -88,9 +88,9 @@ std::string banner(const Banner& b) {
       {"memory", memory},
   }};
 
-  constexpr std::string_view blank = "               ";
+  constexpr std::string_view k_blank = "               ";
   auto gutter = [&](int row) -> std::string {
-    if (row >= mark_rows) return std::string(blank);
+    if (row >= k_mark_rows) return std::string(k_blank);
     return b.is_colour ? bayer_row_colour(row) : std::string(bayer_row_ascii(row));
   };
 
@@ -106,10 +106,10 @@ std::string banner(const Banner& b) {
     const std::string g = gutter(int(i + 1));
     const auto& [label, value] = fields[i];
     if (b.is_colour) {
-      text += std::format("{}{}{:<{}}{}  {}{}{}", g, palette::smoke500, label, label_width, palette::reset,
+      text += std::format("{}{}{:<{}}{}  {}{}{}", g, palette::smoke500, label, k_label_width, palette::reset,
                           palette::bone100, value, palette::reset);
     } else {
-      text += std::format("{}{:<{}}  {}", g, label, label_width, value);
+      text += std::format("{}{:<{}}  {}", g, label, k_label_width, value);
     }
     if (i + 1 < fields.size()) text += "\n";
   }

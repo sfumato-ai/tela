@@ -14,10 +14,10 @@
 
 namespace h3::engine {
 
-inline constexpr std::string_view vae_fp16_file = "minimax_h3_video_vae_fp16.safetensors";
-inline constexpr std::string_view vae_int8_file = "minimax_h3_video_vae_int8_convrot.safetensors";
-inline constexpr std::string_view ostris_image_vae_file = "ostris_h3_image_vae_fp16.safetensors";
-inline constexpr std::string_view minimax_image_vae_file = "minimax_h3_image_vae_fp16.safetensors";
+inline constexpr std::string_view k_vae_fp16_file = "minimax_h3_video_vae_fp16.safetensors";
+inline constexpr std::string_view k_vae_int8_file = "minimax_h3_video_vae_int8_convrot.safetensors";
+inline constexpr std::string_view k_ostris_image_vae_file = "ostris_h3_image_vae_fp16.safetensors";
+inline constexpr std::string_view k_minimax_image_vae_file = "minimax_h3_image_vae_fp16.safetensors";
 
 enum class PreviewMode : std::uint8_t { auto_, on, off };
 enum class WindowBlend : std::uint8_t { auto_, average, pin };
@@ -26,8 +26,8 @@ struct Options {
   std::filesystem::path checkpoint;
   std::filesystem::path models;
   std::filesystem::path text_encoder = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
-  std::filesystem::path video_vae = vae_fp16_file;
-  std::filesystem::path video_vae_decode = vae_int8_file;
+  std::filesystem::path video_vae = k_vae_fp16_file;
+  std::filesystem::path video_vae_decode = k_vae_int8_file;
   std::filesystem::path image_vae = "auto";
   std::filesystem::path audio_vae = "minimax_h3_audio_vae_fp32.safetensors";
   std::filesystem::path tokenizer;
@@ -86,5 +86,12 @@ Options parse(std::span<const std::string_view> pairs, Options options = {});
 void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> pdd_sigmas, bool has_audio);
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options);
+
+struct RenderMeta {
+  std::string model = "tela";
+  std::string quant = "int8";
+};
+
+RenderMeta render_meta(const h3_engine* engine);
 
 }

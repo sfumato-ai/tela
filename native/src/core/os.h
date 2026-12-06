@@ -38,7 +38,6 @@ class MappedFile {
   std::size_t size() const noexcept { return size_; }
   bool empty() const noexcept { return size_ == 0; }
   const std::filesystem::path& path() const noexcept { return path_; }
-  void advise_sequential() const noexcept;
   void advise_dontneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
   std::optional<std::size_t> offset_of(const void* ptr, std::size_t bytes) const noexcept;
   bool is_cached(std::size_t offset_bytes, std::size_t bytes) const noexcept;
@@ -99,7 +98,6 @@ std::size_t page_size_bytes() noexcept;
 HostMemInfo host_mem_info() noexcept;
 std::size_t host_mem_available_bytes() noexcept;
 std::size_t host_mem_total_bytes() noexcept;
-std::size_t host_commit_available_bytes() noexcept;
 std::size_t host_pin_limit_bytes() noexcept;
 std::size_t host_pin_headroom_bytes() noexcept;
 void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
@@ -112,7 +110,6 @@ void* load_library(const char* name) noexcept;
 void* load_symbol(void* lib, const char* name) noexcept;
 
 bool is_tty(int fd) noexcept;
-int terminal_cols(int fd) noexcept;
 std::filesystem::path executable_dir();
 std::filesystem::path home_dir();
 std::string env_var(const char* name);

@@ -121,6 +121,7 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
     return dst;
   };
 
+  std::vector<bf16> host_tmp;
   for (int i = 0; i < refiner_block_count; ++i) {
     const std::string at = "token_refiner.blocks." + std::to_string(i) + ".";
     RefinerBlock& block = model.weights.refiner[i];
@@ -130,28 +131,12 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
     block.k_norm = copy_tensor_to_host(at + "attn.k_norm.weight", {head_dim});
     for (linear::Weight* weight : {&block.qkv, &block.out, &block.fc1, &block.fc2}) {
       const lora::Linear& lin = linears[refiner_idx++];
-      const Format stored = check_linear(l, lin);
-      const std::string rel = strip_diffusion_prefix(lin.key);
-      const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, lin.key) > 0;
-      const std::size_t bytes = linear::weight_bytes(Format::bf16, lin.rows, lin.cols);
-      std::byte* dst = alloc_host(bytes);
-      if (!is_patched && stored == Format::bf16) {
-        const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
-        const TensorView& codes = res.file->at(res.name);
-        if (codes.dtype == Dtype::bf16 && !res.swap_row_halves) {
-          host_batch.push_back({dst, res.file->slice(codes)});
-        } else {
-          auto* out_bf16 = reinterpret_cast<bf16*>(dst);
-          read_into(*res.file, res.name, out_bf16, std::size_t(lin.rows) * lin.cols);
-          if (res.swap_row_halves) swap_row_halves(out_bf16, lin.rows, std::size_t(lin.cols));
-        }
-      } else {
-        load_folded_fp32(l, lin);
-        const linear::Weight dev_out = wrap_weight(out_stage, Format::bf16, lin.rows, lin.cols);
-        linear::quantize_weight(Format::bf16, l.values,
-                                is_patched ? std::optional<std::uint64_t>(lora::seed_of(lin.key)) : std::nullopt,
-                                dev_out, l.stream);
-        CUDA_CHECK(cudaMemcpyAsync(dst, dev_out.codes, bytes, cudaMemcpyDeviceToHost, l.stream));
+      std::byte* dst = alloc_host(linear::weight_bytes(Format::bf16, lin.rows, lin.cols));
+      const Bf16Materialized m = materialize_bf16_linear(l, lin, out_stage, reinterpret_cast<bf16*>(dst), host_tmp);
+      if (m.kind == Bf16Source::raw_host) {
+        host_batch.push_back({dst, m.raw});
+      } else if (m.kind == Bf16Source::dev_stage) {
+        CUDA_CHECK(cudaMemcpyAsync(dst, m.dev_codes, m.bytes, cudaMemcpyDeviceToHost, l.stream));
         gpu::sync_download(l.stream);
       }
       *weight = wrap_weight(dst, Format::bf16, lin.rows, lin.cols);
@@ -394,6 +379,35 @@ void load_folded_fp32(const Load& l, const lora::Linear& linear) {
   if (!factors.empty()) lora::fold(l.values, linear.rows, linear.cols, factors, l.stream);
 }
 
+Bf16Materialized materialize_bf16_linear(const Load& l, const lora::Linear& lin, void* d_out,
+                                         __nv_bfloat16* host_dst, std::vector<__nv_bfloat16>& host_tmp) {
+  const Format stored = check_linear(l, lin);
+  const std::string rel = strip_diffusion_prefix(lin.key);
+  const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, lin.key) > 0;
+  const std::size_t count = std::size_t(lin.rows) * lin.cols;
+  const std::size_t bytes = count * sizeof(__nv_bfloat16);
+  if (!is_patched && stored == Format::bf16) {
+    const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
+    const TensorView& v = res.file->at(res.name);
+    if (v.dtype == Dtype::bf16 && !res.swap_row_halves)
+      return {Bf16Source::raw_host, res.file->slice(v), nullptr, bytes};
+    __nv_bfloat16* dst = host_dst;
+    if (!dst) {
+      host_tmp.resize(count);
+      dst = host_tmp.data();
+    }
+    read_into(*res.file, res.name, dst, count);
+    if (res.swap_row_halves) swap_row_halves(dst, lin.rows, std::size_t(lin.cols));
+    return {Bf16Source::host_buf, {}, nullptr, bytes};
+  }
+  load_folded_fp32(l, lin);
+  const linear::Weight dev_out = wrap_weight(d_out, Format::bf16, lin.rows, lin.cols);
+  linear::quantize_weight(Format::bf16, l.values,
+                          is_patched ? std::optional<std::uint64_t>(lora::seed_of(lin.key)) : std::nullopt,
+                          dev_out, l.stream);
+  return {Bf16Source::dev_stage, {}, dev_out.codes, bytes};
+}
+
 std::size_t block_header_bytes() {
   std::size_t off = 0;
   auto add = [&](std::size_t b) { off = round_up(off, std::size_t(256)) + b; };
@@ -542,29 +556,6 @@ PddSpan pdd_span(std::span<const float> grid, int pdd_steps, float sigma, float 
   return {start, stop};
 }
 
-void blend_pdd_head(std::span<const float> raw, std::size_t stride, std::span<const float> grid,
-                    int start, int stop, float* out) {
-  if (start < 0 || stop <= start || stride == 0 || std::size_t(stop) * stride > raw.size() ||
-      std::size_t(stop) >= grid.size())
-    throw std::runtime_error("blend_pdd_head: invalid span or buffer size");
-  std::vector<float> weights(static_cast<std::size_t>(stop - start));
-  float dt_sum = 0.f;
-  for (int k = start; k < stop; ++k) {
-    const float dt = grid[k] - grid[k + 1];
-    weights[std::size_t(k - start)] = dt;
-    dt_sum += dt;
-  }
-  if (!(dt_sum > 0.f)) throw std::runtime_error("blend_pdd_head: non-positive dt span");
-  for (float& w : weights) w /= dt_sum;
-  const int first = std::max(start, 1);
-  for (std::size_t i = 0; i < stride; ++i) {
-    float acc = raw[i];
-    for (int k = first; k < stop; ++k)
-      acc += weights[std::size_t(k - start)] * raw[std::size_t(k) * stride + i];
-    out[i] = acc;
-  }
-}
-
 namespace {
 
 struct ResidencyPlan {
@@ -604,7 +595,6 @@ void validate_quantized_checkpoint(const std::filesystem::path& checkpoint, cons
   std::string fold_name;
   for (const lora::File& lf : stack.files)
     if (lf.apply == lora::Apply::fold) { fold_name = lf.path.filename().string(); break; }
-  if (fold_name.empty() && !w4a4.fold_loras.empty()) fold_name = w4a4.fold_loras[0].path.filename().string();
   const char* kind_name = self_contained_nvfp4 ? "NVFP4" : "W4A4";
   if (!fold_name.empty()) {
     throw std::runtime_error(
@@ -626,16 +616,9 @@ void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weig
   w.curve_table = detail::upload<float>(l, "adaln_t_table", {curve_rows, curve_dim});
   w.inv_freq = detail::upload<float>(l, "rope.inv_freq", {rope_freqs});
   w.has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
-  {
-    const auto cfg_it = file.metadata().find("config");
-    const std::string_view cfg_json = (cfg_it != file.metadata().end()) ? std::string_view(cfg_it->second) : std::string_view{};
-    const detail::ResolvedTensor vh_res = detail::resolve_tensor(l, "final_layer.video_out.weight", false);
-    const TensorView& vh_v = vh_res.file->at(vh_res.name);
-    const std::int64_t vh_rows = vh_v.shape.size() == 2 ? vh_v.shape[0] : 0;
-    const PddConfig pdd = parse_pdd_config(cfg_json, vh_rows);
-    w.pdd_steps = pdd.steps;
-    w.pdd_sigmas = pdd.sigmas;
-  }
+  const PddConfig pdd = detail::detect_pdd_config(file, l);
+  w.pdd_steps = pdd.steps;
+  w.pdd_sigmas = pdd.sigmas;
   w.video_patch = detail::upload<bf16>(l, "video_patch_proj.weight", {hidden, video_in});
   w.video_patch_bias = detail::upload<float>(l, "video_patch_proj.bias", {hidden});
   if (w.has_audio) {

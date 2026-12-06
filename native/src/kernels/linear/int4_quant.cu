@@ -855,6 +855,24 @@ void dispatch_residual_groups(int rows, int cols, int group, const char* op, Lau
   CUDA_CHECK(cudaGetLastError());
 }
 
+Weight layout_weight(int4::detail::Bump& bump, int rows, int cols, int rank, int group) {
+  if (group != 64 && group != 128 && group != 256)
+    throw std::runtime_error("int4: unsupported group_size " + std::to_string(group));
+  if (cols % group != 0)
+    throw std::runtime_error("int4: cols (" + std::to_string(cols) + ") must be divisible by " + std::to_string(group));
+  Weight w;
+  w.codes = bump.take<std::uint8_t>(std::size_t(rows) * (cols / 2));
+  w.w_scale = bump.take<__half>(std::size_t(cols / group) * rows);
+  w.lora_up = bump.take<__nv_bfloat16>(std::size_t(rows) * rank);
+  w.lora_down = bump.take<__nv_bfloat16>(std::size_t(rank) * cols);
+  w.smooth_scale = bump.take<__nv_bfloat16>(std::size_t(cols));
+  w.rows = rows;
+  w.cols = cols;
+  w.rank = rank;
+  w.group_size = group;
+  return w;
+}
+
 }
 
 namespace int4 {
@@ -876,32 +894,14 @@ void launch_quantize_act(const __nv_bfloat16* x, const __nv_bfloat16* smooth_sca
 }
 
 std::size_t weight_bytes(int rows, int cols, int rank, int group) {
-  if (group != 64 && group != 128 && group != 256) throw std::runtime_error("int4: unsupported group_size " + std::to_string(group));
-  if (cols % group != 0)
-    throw std::runtime_error("int4: cols (" + std::to_string(cols) + ") must be divisible by " + std::to_string(group));
-  std::size_t off = 0;
-  off = round_up(off + std::size_t(rows) * (cols / 2), std::size_t(128));
-  off = round_up(off + std::size_t(cols / group) * rows * sizeof(__half), std::size_t(128));
-  off = round_up(off + std::size_t(rows) * rank * sizeof(__nv_bfloat16), std::size_t(128));
-  off = round_up(off + std::size_t(rank) * cols * sizeof(__nv_bfloat16), std::size_t(128));
-  off = round_up(off + std::size_t(cols) * sizeof(__nv_bfloat16), std::size_t(128));
-  return off;
+  int4::detail::Bump bump{nullptr};
+  layout_weight(bump, rows, cols, rank, group);
+  return bump.off;
 }
 
 Weight place_weight(void* memory, int rows, int cols, int rank, int group) {
-  if (group != 64 && group != 128 && group != 256) throw std::runtime_error("int4: unsupported group_size " + std::to_string(group));
   int4::detail::Bump bump{static_cast<std::uint8_t*>(memory)};
-  Weight w;
-  w.codes = bump.take<std::uint8_t>(std::size_t(rows) * (cols / 2));
-  w.w_scale = bump.take<__half>(std::size_t(cols / group) * rows);
-  w.lora_up = bump.take<__nv_bfloat16>(std::size_t(rows) * rank);
-  w.lora_down = bump.take<__nv_bfloat16>(std::size_t(rank) * cols);
-  w.smooth_scale = bump.take<__nv_bfloat16>(std::size_t(cols));
-  w.rows = rows;
-  w.cols = cols;
-  w.rank = rank;
-  w.group_size = group;
-  return w;
+  return layout_weight(bump, rows, cols, rank, group);
 }
 
 void prepare_weight(const __half* w_scale_nk, const __nv_bfloat16* lora_down_raw, const __nv_bfloat16* smooth_scale,

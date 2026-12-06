@@ -7,10 +7,13 @@
 #include "models/common/tokenizer.h"
 #include "models/qwen3vl/qwen3vl_tokens.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <filesystem>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -21,6 +24,29 @@ namespace fs = std::filesystem;
 
 constexpr const char* k_h3_image_cfg =
     R"({"transformer": {"pdd_steps": 6, "pdd_sigmas": [1.0, 0.9675236940383911, 0.8875485062599182, 0.75, 0.5327739119529724, 0.23200887441635132, 0.0]}})";
+
+void blend_pdd_head(std::span<const float> raw, std::size_t stride, std::span<const float> grid,
+                    int start, int stop, float* out) {
+  if (start < 0 || stop <= start || stride == 0 || std::size_t(stop) * stride > raw.size() ||
+      std::size_t(stop) >= grid.size())
+    throw std::runtime_error("blend_pdd_head: invalid span or buffer size");
+  std::vector<float> weights(static_cast<std::size_t>(stop - start));
+  float dt_sum = 0.f;
+  for (int k = start; k < stop; ++k) {
+    const float dt = grid[k] - grid[k + 1];
+    weights[std::size_t(k - start)] = dt;
+    dt_sum += dt;
+  }
+  if (!(dt_sum > 0.f)) throw std::runtime_error("blend_pdd_head: non-positive dt span");
+  for (float& w : weights) w /= dt_sum;
+  const int first = std::max(start, 1);
+  for (std::size_t i = 0; i < stride; ++i) {
+    float acc = raw[i];
+    for (int k = first; k < stop; ++k)
+      acc += weights[std::size_t(k - start)] * raw[std::size_t(k) * stride + i];
+    out[i] = acc;
+  }
+}
 
 }  // namespace
 
@@ -74,15 +100,15 @@ int main() {
           raw[std::size_t(k) * stride + i] = float((k + 1) * 10 + int(i));
 
       std::vector<float> out(stride);
-      model::blend_pdd_head(raw, stride, grid, 0, 1, out.data());
+      blend_pdd_head(raw, stride, grid, 0, 1, out.data());
       for (std::size_t i = 0; i < stride; ++i)
         require(std::fabs(out[i] - raw[i]) < 1e-6f, "single step k=0 equals rows[0]");
 
-      model::blend_pdd_head(raw, stride, grid, 3, 4, out.data());
+      blend_pdd_head(raw, stride, grid, 3, 4, out.data());
       for (std::size_t i = 0; i < stride; ++i)
         require(std::fabs(out[i] - (raw[i] + raw[3 * stride + i])) < 1e-6f, "single step k=3 equals rows[0]+rows[3]");
 
-      model::blend_pdd_head(raw, stride, grid, 0, 2, out.data());
+      blend_pdd_head(raw, stride, grid, 0, 2, out.data());
       const double dt0 = double(grid[0]) - double(grid[1]);
       const double dt1 = double(grid[1]) - double(grid[2]);
       const double w1 = dt1 / (dt0 + dt1);
@@ -91,7 +117,7 @@ int main() {
         require(std::fabs(double(out[i]) - expect) < 1e-5, "multi-step [0,2) dt-weighted blend");
       }
 
-      model::blend_pdd_head(raw, stride, grid, 1, 4, out.data());
+      blend_pdd_head(raw, stride, grid, 1, 4, out.data());
       const double d1 = double(grid[1]) - double(grid[2]);
       const double d2 = double(grid[2]) - double(grid[3]);
       const double d3 = double(grid[3]) - double(grid[4]);
@@ -196,17 +222,17 @@ int main() {
         std::FILE* f = std::fopen(p.string().c_str(), "wb");
         if (f) std::fclose(f);
       };
-      touch(tmp.dir / "vae" / engine::minimax_image_vae_file);
-      require(engine::find_default_image_vae(tmp.dir).filename() == engine::minimax_image_vae_file,
+      touch(tmp.dir / "vae" / engine::k_minimax_image_vae_file);
+      require(engine::find_default_image_vae(tmp.dir).filename() == engine::k_minimax_image_vae_file,
               "falls back to official minimax_h3_image_vae_fp16 when ostris is absent");
-      touch(tmp.dir / "vae" / engine::ostris_image_vae_file);
-      require(engine::find_default_image_vae(tmp.dir).filename() == engine::ostris_image_vae_file,
+      touch(tmp.dir / "vae" / engine::k_ostris_image_vae_file);
+      require(engine::find_default_image_vae(tmp.dir).filename() == engine::k_ostris_image_vae_file,
               "prefers ostris_h3_image_vae_fp16 over official minimax_h3_image_vae_fp16");
       engine::Options o;
       o.models = tmp.dir;
       o.image_vae = "auto";
       engine::apply_pdd_defaults(o, 6, {}, false);
-      require(o.image_vae.filename() == engine::ostris_image_vae_file,
+      require(o.image_vae.filename() == engine::k_ostris_image_vae_file,
               "apply_pdd_defaults picks ostris_h3_image_vae_fp16 by default");
     }
 

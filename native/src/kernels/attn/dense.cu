@@ -4,7 +4,6 @@
 
 #include "core/check.h"
 #include "core/math.h"
-#include "core/os.h"
 
 #include <cuda_fp16.h>
 

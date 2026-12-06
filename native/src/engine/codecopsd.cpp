@@ -31,10 +31,10 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr int token_px = 32;
-constexpr int mb_px = 16;
-constexpr int encode_fps = 16;
-constexpr double vlm_picture_scale = 0.25;
+constexpr int k_token_px = 32;
+constexpr int k_mb_px = 16;
+constexpr int k_encode_fps = 16;
+constexpr double k_vlm_picture_scale = 0.25;
 
 struct KindConfig {
   const char* preset;
@@ -42,8 +42,8 @@ struct KindConfig {
   double motion_px, residual, residual_short_side;
 };
 
-constexpr KindConfig video_cfg{"ultrafast", 33, 250, 5.0, 1.0, 0.0};
-constexpr KindConfig image_cfg{"superfast", 35, 1, 4.0, 1.5, 1024.0};
+constexpr KindConfig k_video_cfg{"ultrafast", 33, 250, 5.0, 1.0, 0.0};
+constexpr KindConfig k_image_cfg{"superfast", 35, 1, 4.0, 1.5, 1024.0};
 
 std::pair<int, int> cell_range(int o, int in_len, int out_len) {
   const int lo = (o * in_len) / out_len;
@@ -122,7 +122,7 @@ void encode_h264(const std::uint8_t* rgb, int t, int h, int w, const KindConfig&
   const std::string ffmpeg = find_codec_ffmpeg(ffmpeg_override);
 
   const std::string size_arg = std::to_string(w) + "x" + std::to_string(h);
-  const std::string fps_arg = std::to_string(encode_fps), crf_arg = std::to_string(cfg.crf), gop_arg = std::to_string(cfg.gop);
+  const std::string fps_arg = std::to_string(k_encode_fps), crf_arg = std::to_string(cfg.crf), gop_arg = std::to_string(cfg.gop);
   const std::string threads_arg = std::to_string(std::max(1, ((h + 15) / 16) / 2));
   const std::string x264_params = "keyint=" + gop_arg + ":min-keyint=" + gop_arg + ":scenecut=0:bframes=0:ref=1:aq-mode=0";
 
@@ -198,9 +198,9 @@ void extract_luma_residuals(const AVFrame* frame, int mb_h, int mb_w, std::int32
   for (int my = 0; my < mb_h; ++my) {
     for (int mx = 0; mx < mb_w; ++mx) {
       int sum = 0;
-      for (int dy = 0; dy < mb_px; ++dy) {
-        const std::uint8_t* row = y_plane + std::size_t(my * mb_px + dy) * stride + mx * mb_px;
-        for (int dx = 0; dx < mb_px; ++dx) sum += std::abs(int(row[dx]) - 128);
+      for (int dy = 0; dy < k_mb_px; ++dy) {
+        const std::uint8_t* row = y_plane + std::size_t(my * k_mb_px + dy) * stride + mx * k_mb_px;
+        for (int dx = 0; dx < k_mb_px; ++dx) sum += std::abs(int(row[dx]) - 128);
       }
       res_dst[std::size_t(my) * mb_w + mx] = sum;
     }
@@ -216,7 +216,7 @@ void extract_motion_vectors(const AVFrame* frame, int mb_h, int mb_w, int grid_h
     for (int i = 0; i < mv_count; ++i) {
       const AVMotionVector& mv = mvs[i];
       if (mv.flags & 1) {
-        const int mx = int(mv.dst_x) / mb_px, my = int(mv.dst_y) / mb_px;
+        const int mx = int(mv.dst_x) / k_mb_px, my = int(mv.dst_y) / k_mb_px;
         if (mx >= 0 && mx < mb_w && my >= 0 && my < mb_h) skip_dst[std::size_t(my) * mb_w + mx] = 1;
       }
       if (mv.source > 0) continue;
@@ -254,7 +254,7 @@ Signals decode_signals(const fs::path& mp4_path, int t, int h, int w) {
   AvSession av;
   const int stream_idx = open_h264_decoder(mp4_path, av);
 
-  const int mb_h = h / mb_px, mb_w = w / mb_px, grid_h = h / 4, grid_w = w / 4;
+  const int mb_h = h / k_mb_px, mb_w = w / k_mb_px, grid_h = h / 4, grid_w = w / 4;
   const std::size_t total_mb = std::size_t(t) * mb_h * mb_w;
   Signals out{std::vector<std::int32_t>(total_mb, 0), std::vector<std::int32_t>(total_mb, 0),
               std::vector<std::uint8_t>(total_mb, 0)};
@@ -355,7 +355,7 @@ void pool_signals(const Signals& sig, const std::vector<int>& starts, int t, int
         }
         const std::size_t o = (std::size_t(g) * h_tok + ty) * w_tok + tx;
         motion_tok[o] = std::sqrt(float(max_m2));
-        res_tok[o] = float(max_r) / float(token_px * token_px);
+        res_tok[o] = float(max_r) / float(k_token_px * k_token_px);
       }
     }
   }
@@ -417,8 +417,8 @@ Gaze codec_gaze(const std::uint8_t* rgb, int t, int h, int w, std::optional<floa
   if (!has_codec_gazer())
     throw std::runtime_error("codecopsd: built without patched FFmpeg 5.1 codec_gazer static libraries "
                              "(scripts/build_codec_gazer.sh, docs/DEVELOPMENT.md)");
-  const int hp = (h + token_px - 1) / token_px * token_px;
-  const int wp = (w + token_px - 1) / token_px * token_px;
+  const int hp = (h + k_token_px - 1) / k_token_px * k_token_px;
+  const int wp = (w + k_token_px - 1) / k_token_px * k_token_px;
   std::vector<std::uint8_t> padded;
   const std::uint8_t* src = rgb;
   if (hp != h || wp != w) {
@@ -427,13 +427,13 @@ Gaze codec_gaze(const std::uint8_t* rgb, int t, int h, int w, std::optional<floa
   }
 
   const bool is_video = t > 1;
-  const KindConfig& cfg = is_video ? video_cfg : image_cfg;
+  const KindConfig& cfg = is_video ? k_video_cfg : k_image_cfg;
   TempFile tmp(make_temp_mp4());
   encode_h264(src, t, hp, wp, cfg, tmp.path, ffmpeg_path);
   const Signals sig = decode_signals(tmp.path, t, hp, wp);
 
   const std::vector<int> starts = frame_groups(t);
-  const int t_tok = int(starts.size()), h_tok = hp / token_px, w_tok = wp / token_px;
+  const int t_tok = int(starts.size()), h_tok = hp / k_token_px, w_tok = wp / k_token_px;
   const std::size_t n_tok = std::size_t(t_tok) * h_tok * w_tok;
   std::vector<float> motion_tok, res_tok;
   pool_signals(sig, starts, t, h_tok, w_tok, motion_tok, res_tok);
@@ -462,7 +462,7 @@ Gaze codec_gaze(const std::uint8_t* rgb, int t, int h, int w, std::optional<floa
     if (is_video) {
       result.vlm_keep = result.keep;
     } else {
-      result.vlm_keep = threshold_mask(motion_tok, res_tok, cfg, hp, wp, vlm_picture_scale);
+      result.vlm_keep = threshold_mask(motion_tok, res_tok, cfg, hp, wp, k_vlm_picture_scale);
       for (std::size_t i = 0; i < n_tok; ++i) result.vlm_keep[i] = (result.vlm_keep[i] || result.keep[i]) ? 1 : 0;
     }
   }

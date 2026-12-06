@@ -11,10 +11,10 @@ namespace h3::engine {
 
 namespace {
 
-constexpr double fps = 24, audio_hz = 40;
-constexpr int canvas_multiple = 32, feed_multiple = 16;
-constexpr int canvas_short_edge = 768, canvas_max_pixels = 768 * 1344;
-constexpr int audio_vae_rate = 32000, samples_per_step = audio_vae_rate / int(audio_hz);
+constexpr double k_fps = 24, k_audio_hz = 40;
+constexpr int k_canvas_multiple = 32, k_feed_multiple = 16;
+constexpr int k_canvas_short_edge = 768, k_canvas_max_pixels = 768 * 1344;
+constexpr int k_audio_vae_rate = 32000, k_samples_per_step = k_audio_vae_rate / int(k_audio_hz);
 
 int round_to(double value, int multiple) { return int(std::nearbyint(value / multiple)) * multiple; }
 
@@ -25,14 +25,14 @@ std::pair<int, int> fit_mp(int width, int height, double megapixels, int multipl
 
 std::pair<int, int> reference_canvas(int width, int height) {
   const double ratio = double(width) / height;
-  double w = ratio >= 1 ? canvas_short_edge * ratio : canvas_short_edge, h = ratio >= 1 ? canvas_short_edge : canvas_short_edge / ratio;
-  if (w * h > canvas_max_pixels) {
-    const double scale = std::sqrt(double(canvas_max_pixels) / (w * h));
+  double w = ratio >= 1 ? k_canvas_short_edge * ratio : k_canvas_short_edge, h = ratio >= 1 ? k_canvas_short_edge : k_canvas_short_edge / ratio;
+  if (w * h > k_canvas_max_pixels) {
+    const double scale = std::sqrt(double(k_canvas_max_pixels) / (w * h));
     w *= scale, h *= scale;
   }
-  const int canvas_w = std::max(canvas_multiple, round_to(w, canvas_multiple)), canvas_h = std::max(canvas_multiple, round_to(h, canvas_multiple));
+  const int canvas_w = std::max(k_canvas_multiple, round_to(w, k_canvas_multiple)), canvas_h = std::max(k_canvas_multiple, round_to(h, k_canvas_multiple));
   if (width * height < canvas_w * canvas_h)
-    return {std::max(canvas_multiple, round_to(width, canvas_multiple)), std::max(canvas_multiple, round_to(height, canvas_multiple))};
+    return {std::max(k_canvas_multiple, round_to(width, k_canvas_multiple)), std::max(k_canvas_multiple, round_to(height, k_canvas_multiple))};
   return {canvas_w, canvas_h};
 }
 
@@ -45,8 +45,8 @@ std::pair<int, int> size_short_edge(int width, int height, int low, int high) {
     throw std::runtime_error("geometry: size_short_edge needs positive dimensions and low <= high");
   const int short_edge = std::min(width, height);
   const double scale = double(std::clamp(short_edge, low, high)) / double(short_edge);
-  return {std::max(canvas_multiple, round_to(width * scale, canvas_multiple)),
-          std::max(canvas_multiple, round_to(height * scale, canvas_multiple))};
+  return {std::max(k_canvas_multiple, round_to(width * scale, k_canvas_multiple)),
+          std::max(k_canvas_multiple, round_to(height * scale, k_canvas_multiple))};
 }
 
 int latent_frames(int frames) {
@@ -76,7 +76,7 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
   if (has_guide) {
     if (in.guide_frames < 5 || std::min(in.guide_width, in.guide_height) <= 0)
       refuse("the guide needs at least 5 frames of a positive size");
-    if (std::abs(in.guide_fps - fps) > 1e-3)
+    if (std::abs(in.guide_fps - k_fps) > 1e-3)
       refuse("the guide is " + std::to_string(in.guide_fps) + " fps, the engine renders at 24");
   }
   const bool has_first = keyframes != nullptr && keyframes->has_first();
@@ -126,26 +126,26 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
     g.pins = settings.pins;
   }
   if (in.width || in.height) {
-    if (in.width % canvas_multiple || in.height % canvas_multiple || std::min(in.width, in.height) <= 0)
+    if (in.width % k_canvas_multiple || in.height % k_canvas_multiple || std::min(in.width, in.height) <= 0)
       refuse("the output size " + std::to_string(in.width) + "x" + std::to_string(in.height) + " is not a positive multiple of 32");
     g.width = in.width, g.height = in.height;
   } else if (has_guide) {
-    std::tie(g.width, g.height) = fit_mp(in.guide_width, in.guide_height, settings.megapixels, canvas_multiple);
+    std::tie(g.width, g.height) = fit_mp(in.guide_width, in.guide_height, settings.megapixels, k_canvas_multiple);
   } else if (has_first) {
-    std::tie(g.width, g.height) = fit_mp(keyframes->first.width, keyframes->first.height, settings.megapixels, canvas_multiple);
+    std::tie(g.width, g.height) = fit_mp(keyframes->first.width, keyframes->first.height, settings.megapixels, k_canvas_multiple);
   } else if (has_last) {
-    std::tie(g.width, g.height) = fit_mp(keyframes->last.width, keyframes->last.height, settings.megapixels, canvas_multiple);
+    std::tie(g.width, g.height) = fit_mp(keyframes->last.width, keyframes->last.height, settings.megapixels, k_canvas_multiple);
   } else if (!pics.empty()) {
-    std::tie(g.width, g.height) = fit_mp(pics[0].width, pics[0].height, settings.megapixels, canvas_multiple);
+    std::tie(g.width, g.height) = fit_mp(pics[0].width, pics[0].height, settings.megapixels, k_canvas_multiple);
   } else if (g.frames == 1) {
-    std::tie(g.width, g.height) = fit_mp(1, 1, settings.megapixels, canvas_multiple);
+    std::tie(g.width, g.height) = fit_mp(1, 1, settings.megapixels, k_canvas_multiple);
   } else {
-    std::tie(g.width, g.height) = fit_mp(16, 9, settings.megapixels, canvas_multiple);
+    std::tie(g.width, g.height) = fit_mp(16, 9, settings.megapixels, k_canvas_multiple);
   }
   g.has_first_frame = has_first;
   g.has_last_frame = has_last;
   g.video_t = latent_frames(g.frames);
-  g.audio_t = (g.frames == 1) ? 0 : int(std::nearbyint(g.frames / fps * audio_hz));
+  g.audio_t = (g.frames == 1) ? 0 : int(std::nearbyint(g.frames / k_fps * k_audio_hz));
 
   if (has_guide && g.frames >= 5) {
     if (settings.is_remake) {
@@ -153,15 +153,15 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
       if (settings.has_explicit_guide_megapixels) {
         if (!std::isfinite(settings.guide_megapixels) || settings.guide_megapixels <= 0)
           refuse("guide_megapixels must be positive");
-        const auto [gw, gh] = fit_mp(g.width, g.height, settings.guide_megapixels, canvas_multiple);
-        g.guide_width = g.guide_feed_width = std::max(canvas_multiple, gw);
-        g.guide_height = g.guide_feed_height = std::max(canvas_multiple, gh);
+        const auto [gw, gh] = fit_mp(g.width, g.height, settings.guide_megapixels, k_canvas_multiple);
+        g.guide_width = g.guide_feed_width = std::max(k_canvas_multiple, gw);
+        g.guide_height = g.guide_feed_height = std::max(k_canvas_multiple, gh);
       } else {
         g.guide_width = g.guide_feed_width = g.width, g.guide_height = g.guide_feed_height = g.height;
       }
     } else {
       g.guide_frames = clip_frames(std::min(in.guide_frames, g.frames));
-      std::tie(g.guide_feed_width, g.guide_feed_height) = fit_mp(in.guide_width, in.guide_height, settings.guide_megapixels, feed_multiple);
+      std::tie(g.guide_feed_width, g.guide_feed_height) = fit_mp(in.guide_width, in.guide_height, settings.guide_megapixels, k_feed_multiple);
       std::tie(g.guide_width, g.guide_height) = reference_canvas(g.guide_feed_width, g.guide_feed_height);
     }
   }
@@ -183,8 +183,8 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
     } else {
       const double sheet_pixels = pic.megapixels > 0 ? pic.megapixels * 1024 * 1024 : default_pixels;
       const double scale = std::min(1.0, std::sqrt(sheet_pixels / (double(pic.width) * pic.height)));
-      const int sw = std::max(canvas_multiple, round_to(pic.width * scale, canvas_multiple));
-      const int sh = std::max(canvas_multiple, round_to(pic.height * scale, canvas_multiple));
+      const int sw = std::max(k_canvas_multiple, round_to(pic.width * scale, k_canvas_multiple));
+      const int sh = std::max(k_canvas_multiple, round_to(pic.height * scale, k_canvas_multiple));
       g.sheets.push_back({sw, sh, sw, sh});
     }
   }
@@ -193,16 +193,16 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
 
   if (in.audio && g.audio_t > 0) {
     if (in.audio_rate <= 0 || in.audio_channels < 1 || in.audio_channels > 2) refuse("the sound needs a sample rate and one or two channels");
-    g.sound_cut = int(std::min<double>(in.audio_samples, std::nearbyint(g.frames / fps * in.audio_rate)));
+    g.sound_cut = int(std::min<double>(in.audio_samples, std::nearbyint(g.frames / k_fps * in.audio_rate)));
     if (!settings.is_remake) {
-      g.sound_samples = int((std::int64_t(g.sound_cut) * audio_vae_rate + in.audio_rate - 1) / in.audio_rate);
-      g.reference_t = g.sound_samples / samples_per_step;
-      g.reference_offset = g.sound_samples % samples_per_step / 2;
+      g.sound_samples = int((std::int64_t(g.sound_cut) * k_audio_vae_rate + in.audio_rate - 1) / in.audio_rate);
+      g.reference_t = g.sound_samples / k_samples_per_step;
+      g.reference_offset = g.sound_samples % k_samples_per_step / 2;
     }
   }
   if (settings.is_remake && settings.audio_mode == AudioMode::forced && g.audio_t > 0) {
-    const int target_32k = int(std::nearbyint(double(g.frames + 1) / fps * audio_vae_rate));
-    g.sound_samples = ((target_32k + samples_per_step - 1) / samples_per_step) * samples_per_step;
+    const int target_32k = int(std::nearbyint(double(g.frames + 1) / k_fps * k_audio_vae_rate));
+    g.sound_samples = ((target_32k + k_samples_per_step - 1) / k_samples_per_step) * k_samples_per_step;
   }
   return g;
 }

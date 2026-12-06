@@ -1,6 +1,7 @@
 #include "kernels/attn/rows.cuh"
 #include "kernels/attn/phases.h"
 
+#include "core/bump.h"
 #include "core/check.h"
 #include "core/math.h"
 
@@ -8,8 +9,6 @@
 #include <cuda_fp8.h>
 
 #include <algorithm>
-#include <cstdlib>
-#include <stdexcept>
 
 namespace h3::attn {
 namespace {
@@ -353,45 +352,37 @@ void prepare(const Source& src, const std::int32_t* order, int rows, int heads, 
   CUDA_CHECK(cudaGetLastError());
 }
 
+DenseOperands layout_dense(Bump& b, Path path, int rows, int heads) {
+  const std::size_t tiles = div_up(rows, tile), rows_p = tiles * tile, h = heads;
+  DenseOperands ops;
+  ops.k = b.alloc<std::int8_t>(h * rows_p * head_dim);
+  ops.v = b.alloc<std::byte>(h * rows_p * head_dim * v_bytes(path));
+  ops.k_scale = b.alloc<float2>(h * rows_p);
+  ops.k_sum = b.alloc<float>(h * tiles * head_dim);
+  ops.k_mean = b.alloc<float>(h * head_dim);
+  if (is_8bit(path)) {
+    ops.v_peak = b.alloc<float>(h * tiles * head_dim);
+    ops.v_scale = b.alloc<float>(h * head_dim);
+  }
+  if (path == Path::mma_fp4) {
+    ops.k_tile_s2 = b.alloc<float>(h * tiles);
+    ops.v_sf = b.alloc<std::uint32_t>(h * tiles * head_dim);
+    ops.v_mean = b.alloc<float>(h * head_dim);
+  }
+  return ops;
+}
+
 }
 
 std::size_t dense_bytes(Path path, int rows, int heads) {
-  const std::size_t tiles = div_up(rows, tile), rows_p = tiles * tile, h = heads, eight = is_8bit(path);
-  std::size_t total = round_up(h * rows_p * head_dim, 256) + round_up(h * rows_p * head_dim * v_bytes(path), 256) +
-                      round_up(h * rows_p * 8, 256) + round_up(h * tiles * head_dim * 4, 256) +
-                      round_up(h * head_dim * 4, 256) +
-                      eight * (round_up(h * tiles * head_dim * 4, 256) + round_up(h * head_dim * 4, 256));
-  if (path == Path::mma_fp4) {
-    total += round_up(h * tiles * sizeof(float), 256) + round_up(h * tiles * head_dim * sizeof(std::uint32_t), 256) +
-             round_up(h * head_dim * sizeof(float), 256);
-  }
-  return total;
+  Bump b = Bump::measure();
+  layout_dense(b, path, rows, heads);
+  return b.bytes();
 }
 
 DenseOperands carve_dense(Path path, void* workspace, int rows, int heads) {
-  const std::size_t tiles = div_up(rows, tile), rows_p = tiles * tile, h = heads;
-  char* at = static_cast<char*>(workspace);
-  auto take = [&](std::size_t bytes) {
-    char* p = at;
-    at += round_up(bytes, 256);
-    return p;
-  };
-  DenseOperands ops;
-  ops.k = reinterpret_cast<std::int8_t*>(take(h * rows_p * head_dim));
-  ops.v = take(h * rows_p * head_dim * v_bytes(path));
-  ops.k_scale = reinterpret_cast<float2*>(take(h * rows_p * 8));
-  ops.k_sum = reinterpret_cast<float*>(take(h * tiles * head_dim * 4));
-  ops.k_mean = reinterpret_cast<float*>(take(h * head_dim * 4));
-  if (is_8bit(path)) {
-    ops.v_peak = reinterpret_cast<float*>(take(h * tiles * head_dim * 4));
-    ops.v_scale = reinterpret_cast<float*>(take(h * head_dim * 4));
-  }
-  if (path == Path::mma_fp4) {
-    ops.k_tile_s2 = reinterpret_cast<float*>(take(h * tiles * sizeof(float)));
-    ops.v_sf = reinterpret_cast<std::uint32_t*>(take(h * tiles * head_dim * sizeof(std::uint32_t)));
-    ops.v_mean = reinterpret_cast<float*>(take(h * head_dim * sizeof(float)));
-  }
-  return ops;
+  Bump b = Bump::over(workspace, dense_bytes(path, rows, heads));
+  return layout_dense(b, path, rows, heads);
 }
 
 void prepare_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,

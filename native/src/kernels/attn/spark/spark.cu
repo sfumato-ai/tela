@@ -1,6 +1,5 @@
 #include "core/check.h"
 #include "core/math.h"
-#include "core/os.h"
 #include "kernels/attn/common/ptx.cuh"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/buffers.h"
@@ -8,7 +7,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <stdexcept>
 
 namespace h3::attn {
@@ -109,11 +107,11 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
   const bool is_fp8_v = (path == Path::mma_fp8) && ptx::device_has_fp8();
   if (src.input == Input::qkv) {
     CUDA_CHECK(cudaMemsetAsync(b.v_scale, 0, std::size_t(dims.heads) * head_dim * sizeof(float), stream));
-    quantize_qkv_fast(src, dims, a.query_permutation, order, b, 0, dims.heads, stream);
-    quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v, true, 0, dims.heads);
+    quantize_qkv_fast(src, dims, a.query_permutation, order, b, stream);
+    quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v, true);
   } else {
     quantize(src, dims, a.query_permutation, a.key_permutation, order, b, stream);
-    quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v, false, 0, dims.heads);
+    quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v, false);
   }
   route(dims, b, stream);
   run_exact(dims, a.query_permutation, order, b, out, path, stream, is_fp8_v);

@@ -28,21 +28,7 @@ struct Case {
   int tokens;
 };
 
-template <class T>
-struct Device {
-  T* ptr = nullptr;
-  explicit Device(std::size_t count) { CUDA_CHECK(cudaMalloc(&ptr, count * sizeof(T))); }
-  Device(const void* host, std::size_t count) : Device(count) { CUDA_CHECK(cudaMemcpy(ptr, host, count * sizeof(T), cudaMemcpyHostToDevice)); }
-  Device(const Device&) = delete;
-  ~Device() { cudaFree(ptr); }
-};
-
-template <class T>
-std::vector<T> download(const T* device, std::size_t count) {
-  std::vector<T> host(count);
-  CUDA_CHECK(cudaMemcpy(host.data(), device, count * sizeof(T), cudaMemcpyDeviceToHost));
-  return host;
-}
+using test_gpu::DeviceBuf;
 
 float to_float(__nv_bfloat16 x) { return __bfloat162float(x); }
 
@@ -149,12 +135,14 @@ int main() {
       const int tokens = c.tokens;
       const std::size_t prefix = std::size_t(tokens) * heads * dim, perms = std::size_t(heads) * tokens;
       const auto* q = reinterpret_cast<const __nv_bfloat16*>(dump.at("q").data);
-      Device<__nv_bfloat16> d_q(q, prefix), d_k(reinterpret_cast<const __nv_bfloat16*>(dump.at("k").data), prefix);
+      DeviceBuf<__nv_bfloat16> d_q(prefix), d_k(prefix);
+      d_q.upload(q, prefix);
+      d_k.upload(reinterpret_cast<const __nv_bfloat16*>(dump.at("k").data), prefix);
       std::vector<std::int32_t> identity(tokens);
       std::iota(identity.begin(), identity.end(), 0);
       const std::vector<std::int32_t> samples = attn::hilbert_samples({1, 1, tokens});
       check::require(samples == check::read<std::int32_t>(reference, "samples"), c.name + ": hilbert_samples differs from Spark's metric rows");
-      Device<std::int32_t> d_rows(identity.data(), tokens), d_samples(samples.data(), samples.size());
+      DeviceBuf<std::int32_t> d_rows(identity), d_samples(samples);
 
       attn::Source src;
       src.q = d_q.ptr;
@@ -164,28 +152,28 @@ int main() {
       src.input = attn::Input::normed;
       const attn::Domain domain{d_rows.ptr, d_samples.ptr, tokens, heads};
 
-      Device<__nv_bfloat16> d_factor(std::size_t(heads) * dim * dim);
+      DeviceBuf<__nv_bfloat16> d_factor(std::size_t(heads) * dim * dim);
       attn::fit_factor(src, domain, d_factor.ptr, stream);
       CUDA_CHECK(cudaDeviceSynchronize());
       std::vector<std::vector<double>> exact;
       for (int h = 0; h < heads; ++h) exact.push_back(exact_factor(q, samples, h));
       const std::vector<__nv_bfloat16> theirs = check::read<__nv_bfloat16>(reference, variant);
-      const int our_flips = flips(download(d_factor.ptr, std::size_t(heads) * dim * dim).data(), exact), their_flips = flips(theirs.data(), exact);
+      const int our_flips = flips(d_factor.download().data(), exact), their_flips = flips(theirs.data(), exact);
       metric_ours += our_flips, metric_reference += their_flips;
 
       const auto* dumped_ptr = reinterpret_cast<const std::int32_t*>(dump.at("key_permutation").data);
       const std::vector<std::int32_t> dumped(dumped_ptr, dumped_ptr + perms);
-      Device<__nv_bfloat16> d_reference(theirs.data(), theirs.size());
-      Device<std::int32_t> d_dumped(dumped.data(), perms);
-      Device<unsigned char> d_scratch(attn::reblock_bytes(tokens, heads));
-      Device<std::int32_t> d_perm(perms);
+      DeviceBuf<__nv_bfloat16> d_reference(theirs);
+      DeviceBuf<std::int32_t> d_dumped(dumped);
+      DeviceBuf<unsigned char> d_scratch(attn::reblock_bytes(tokens, heads));
+      DeviceBuf<std::int32_t> d_perm(perms);
       const std::vector<float> infinite(perms * 2, std::numeric_limits<float>::infinity());
-      Device<float> d_margin(infinite.data(), infinite.size());
+      DeviceBuf<float> d_margin(infinite);
       const auto run = [&](const __nv_bfloat16* factor, const std::int32_t* teacher) {
-        CUDA_CHECK(cudaMemcpy(d_margin.ptr, infinite.data(), infinite.size() * sizeof(float), cudaMemcpyHostToDevice));
+        d_margin.upload(infinite);
         attn::reblock_probed(src, domain, factor, d_scratch.ptr, d_perm.ptr, d_perm.ptr, d_margin.ptr, teacher, stream);
         CUDA_CHECK(cudaDeviceSynchronize());
-        return std::make_pair(download(d_perm.ptr, perms), download(d_margin.ptr, infinite.size()));
+        return std::make_pair(d_perm.download(), d_margin.download());
       };
 
       const auto [free_perm, free_margin] = run(d_reference.ptr, nullptr);

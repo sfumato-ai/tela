@@ -3,14 +3,11 @@
 
 #include "core/check.h"
 #include "core/perf.h"
-#include "core/config.h"
 #include "core/math.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/input.cuh"
 
-#include <cublasLt.h>
 #include <cuda_bf16.h>
-#include <library_types.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -222,7 +219,7 @@ struct BranchLayout {
   std::size_t mid_bytes = 0;
 };
 
-BranchLayout plan_branch(std::span<const Factors> factors, int rows, int cols, linear::Input input, bool gated) {
+BranchLayout plan(std::span<const Factors> factors, int rows, int cols, linear::Input input, bool gated) {
   BranchLayout l{};
   if (factors.empty() || rows <= 0) return l;
   l.all_rank1 = (cols > 0 && cols % 8 == 0);
@@ -248,7 +245,7 @@ BranchLayout plan_branch(std::span<const Factors> factors, int rows, int cols, l
 
 void run_branch(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
                 __nv_bfloat16* y, const linear::Gate* gate, void* scratch, cudaStream_t stream) {
-  const BranchLayout l = plan_branch(factors, rows, cols, input, gate != nullptr);
+  const BranchLayout l = plan(factors, rows, cols, input, gate != nullptr);
   if (l.max_rank <= 0) return;
   if (!scratch) throw std::runtime_error("lora branch: scratch buffer is null");
   const bool is_swiglu = (input == linear::Input::swiglu);
@@ -342,7 +339,7 @@ void bf16_gemm(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* y,
 
 std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows, int cols, linear::Input input,
                                  bool gated) {
-  const BranchLayout l = plan_branch(factors, rows, cols, input, gated);
+  const BranchLayout l = plan(factors, rows, cols, input, gated);
   if (l.max_rank <= 0) return 0;
   return l.act_bytes + l.mid_bytes + detail::kBlasWsBytes;
 }

@@ -63,7 +63,7 @@ quantize_weight_w4a4_kernel(const float* __restrict__ w, int rows, int cols, std
   const float4 a = *reinterpret_cast<const float4*>(w + std::size_t(row) * cols + col);
   const float4 b = *reinterpret_cast<const float4*>(w + std::size_t(row) * cols + col + 4);
   float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-  walsh_hadamard_w4<GroupSize>(v, lane_in_grp);
+  h3::linear::int4::detail::walsh_hadamard<GroupSize>(v, lane_in_grp);
 
   float pmax = 0.f, nmax = 0.f;
 #pragma unroll
@@ -71,7 +71,7 @@ quantize_weight_w4a4_kernel(const float* __restrict__ w, int rows, int cols, std
     pmax = fmaxf(pmax, v[j]);
     nmax = fmaxf(nmax, -v[j]);
   }
-  const unsigned gm = subgrp_mask<GroupSize>();
+  const unsigned gm = h3::linear::int4::detail::subgroup_mask<GroupSize>();
   constexpr int kMaxMask = (GroupSize == 128) ? 8 : 4;
 #pragma unroll
   for (int mask = 1; mask <= kMaxMask; mask <<= 1) {
@@ -146,7 +146,7 @@ void launch_quantize_weight_w4a4(const float* w_f32, int rows, int cols, int gro
   CUDA_CHECK(cudaGetLastError());
 }
 
-void launch_rms_norm_quant_int4(int rows, int, const __half* x, const float* norm_w,
+void launch_rms_norm_quant_int4(int rows, const __half* x, const float* norm_w,
                                 std::uint8_t* q_codes, __half* q_scale_gn, int scale_stride, cudaStream_t stream) {
   rms_norm_quant_int4_kernel<<<rows, 256, 0, stream>>>(x, norm_w, q_codes, q_scale_gn, scale_stride);
   CUDA_CHECK(cudaGetLastError());

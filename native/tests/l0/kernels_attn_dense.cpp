@@ -26,14 +26,7 @@ const fs::path data = std::getenv("H3_DATA") ? fs::path(std::getenv("H3_DATA")) 
 const fs::path dumps = data / "S1-01/h5-dumps/crush05-dump/dump";
 const fs::path goldens = data / "pattn1/goldens";
 
-struct Device {
-  template <class T>
-  static T* alloc(std::size_t count) {
-    void* p = nullptr;
-    CUDA_CHECK(cudaMalloc(&p, count * sizeof(T)));
-    return static_cast<T*>(p);
-  }
-};
+using test_gpu::DeviceBuf;
 
 float bf16(std::uint16_t bits) {
   const std::uint32_t u = std::uint32_t(bits) << 16;
@@ -45,7 +38,7 @@ float bf16(std::uint16_t bits) {
 struct Case {
   std::string name;
   int heads = 0, rows = 0;
-  __nv_bfloat16 *q = nullptr, *k = nullptr, *v = nullptr;
+  DeviceBuf<__nv_bfloat16> q, k, v;
   attn::Input input = attn::Input::centred;
 };
 
@@ -54,8 +47,8 @@ Case upload(const std::string& name, const Safetensors& file) {
   Case c{name, int(q.shape[1]), int(q.shape[2])};
   auto put = [&](const char* key) {
     const TensorView& t = file.at(key);
-    auto* d = Device::alloc<__nv_bfloat16>(t.bytes / 2);
-    CUDA_CHECK(cudaMemcpy(d, t.data, t.bytes, cudaMemcpyHostToDevice));
+    DeviceBuf<__nv_bfloat16> d(t.bytes / 2);
+    CUDA_CHECK(cudaMemcpy(d.ptr, t.data, t.bytes, cudaMemcpyHostToDevice));
     return d;
   };
   c.q = put("q"), c.k = put("k"), c.v = put("v");
@@ -66,43 +59,30 @@ Case upload(const std::string& name, const Safetensors& file) {
   return c;
 }
 
-void release(Case& c) {
-  CUDA_CHECK(cudaFree(c.q));
-  CUDA_CHECK(cudaFree(c.k));
-  CUDA_CHECK(cudaFree(c.v));
-}
-
 struct Run {
   attn::Source src;
-  std::int32_t* order = nullptr;
-  void* workspace = nullptr;
+  DeviceBuf<std::int32_t> order;
+  DeviceBuf<char> workspace;
   attn::DenseOperands ops;
-  __nv_bfloat16* out = nullptr;
+  DeviceBuf<__nv_bfloat16> out;
 };
 
 Run prepare_run(attn::Path path, const Case& c) {
   Run r;
-  r.src = {.q = c.q, .k = c.k, .v = c.v, .row_stride = attn::head_dim, .head_stride = 1LL * c.rows * attn::head_dim,
+  r.src = {.q = c.q.ptr, .k = c.k.ptr, .v = c.v.ptr, .row_stride = attn::head_dim, .head_stride = 1LL * c.rows * attn::head_dim,
            .input = c.input, .queries = c.rows};
   std::vector<std::int32_t> order(std::size_t(c.heads) * c.rows);
   for (std::size_t i = 0; i < order.size(); ++i) order[i] = std::int32_t(i % c.rows);
-  r.order = Device::alloc<std::int32_t>(order.size());
-  CUDA_CHECK(cudaMemcpy(r.order, order.data(), order.size() * 4, cudaMemcpyHostToDevice));
-  r.workspace = Device::alloc<char>(attn::dense_bytes(path, c.rows, c.heads));
-  r.ops = attn::carve_dense(path, r.workspace, c.rows, c.heads);
-  r.out = Device::alloc<__nv_bfloat16>(std::size_t(c.rows) * c.heads * attn::head_dim);
+  r.order = DeviceBuf<std::int32_t>(order);
+  r.workspace = DeviceBuf<char>(attn::dense_bytes(path, c.rows, c.heads));
+  r.ops = attn::carve_dense(path, r.workspace.ptr, c.rows, c.heads);
+  r.out = DeviceBuf<__nv_bfloat16>(std::size_t(c.rows) * c.heads * attn::head_dim);
   return r;
 }
 
 void launch(attn::Path path, const Case& c, const Run& r, attn::Shape shape) {
-  attn::prepare_dense(path, r.src, r.order, c.rows, c.heads, r.ops, nullptr);
-  attn::run_dense(path, r.src, r.order, c.rows, c.heads, r.ops, shape, r.out, nullptr);
-}
-
-void release(Run& r) {
-  CUDA_CHECK(cudaFree(r.order));
-  CUDA_CHECK(cudaFree(r.workspace));
-  CUDA_CHECK(cudaFree(r.out));
+  attn::prepare_dense(path, r.src, r.order.ptr, c.rows, c.heads, r.ops, nullptr);
+  attn::run_dense(path, r.src, r.order.ptr, c.rows, c.heads, r.ops, shape, r.out.ptr, nullptr);
 }
 
 std::uint64_t fnv1a(const std::vector<std::uint16_t>& x) {
@@ -140,20 +120,17 @@ int verify_case(attn::Path path, const Case& c, const fs::path& oracle_file, con
   launch(path, c, r, shape);
   CUDA_CHECK(cudaDeviceSynchronize());
   std::vector<std::uint16_t> out(std::size_t(c.rows) * c.heads * attn::head_dim), other(out.size());
-  CUDA_CHECK(cudaMemcpy(out.data(), r.out, out.size() * 2, cudaMemcpyDeviceToHost));
-  // A row's arithmetic does not depend on the launch shape (same tiles, same order, same per-lane ops), so every
-  // launch shape must give the picked shape's bits.
+  CUDA_CHECK(cudaMemcpy(out.data(), r.out.ptr, out.size() * 2, cudaMemcpyDeviceToHost));
   int failed = 0;
   for (attn::Shape s : shapes) {
     if (s.warps == shape.warps && s.stages == shape.stages) continue;
     launch(path, c, r, s);
-    CUDA_CHECK(cudaMemcpy(other.data(), r.out, other.size() * 2, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(other.data(), r.out.ptr, other.size() * 2, cudaMemcpyDeviceToHost));
     if (other != out) {
       ++failed;
       std::printf("  %s: shape %dx%d differs from %dx%d\n", c.name.c_str(), s.warps, s.stages, shape.warps, shape.stages);
     }
   }
-  release(r);
 
   std::vector<double> ours(c.heads), bar(c.heads);
   for (int h = 0; h < c.heads; ++h) {
@@ -213,7 +190,6 @@ int main() {
         }
         Case c = upload(name, Safetensors(inputs));
         failed += verify_case(path, c, oracle, ref, shape);
-        release(c);
       };
       for (int block : {0, 1, 24, 49}) {
         const std::string name = "dense_s0_b" + std::to_string(block);

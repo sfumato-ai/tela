@@ -27,12 +27,6 @@
 #include <utility>
 #include <vector>
 
-namespace h3::plan {
-void blend_pdd_head_gpu(const __nv_bfloat16* head_bank, const float* bias_bank, std::size_t one_w, std::size_t one_b,
-                        int start, int count, const float* host_weights, __nv_bfloat16* out_w, float* out_b,
-                        cudaStream_t stream);
-}
-
 namespace h3::model {
 namespace {
 
@@ -840,28 +834,22 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
       round_up(attn::workspace_bytes(model.profile.precision.dense, rows, heads), std::size_t(256));
 
   const bool offloaded = model.refiner_pinned != nullptr;
-  const std::size_t n1_bytes = round_up(std::size_t(hidden) * sizeof(bf16), std::size_t(256));
-  const std::size_t qk_bytes = round_up(std::size_t(head_dim) * sizeof(bf16), std::size_t(256));
-  const std::size_t norm_bytes = 2 * n1_bytes + 2 * qk_bytes;
   bf16 *d_norm1 = nullptr, *d_norm2 = nullptr, *d_q_norm = nullptr, *d_k_norm = nullptr;
   std::byte* d_lin = nullptr;
   std::size_t avail_lin = 0;
 
   if (offloaded) {
-    std::size_t max_lin_bytes = 0;
-    for (const RefinerBlock& block : w.refiner)
-      for (const linear::Weight* lw : {&block.qkv, &block.out, &block.fc1, &block.fc2})
-        max_lin_bytes = std::max(max_lin_bytes, linear::weight_bytes(format, lw->rows, lw->cols));
+    const detail::RefinerStageLayout rl = detail::refiner_stage_layout(w);
     const std::size_t ring_bytes = model.stream_pieces.slot_bytes * 2;
-    if (b.stream_ring == nullptr || ring_bytes < norm_bytes + max_lin_bytes)
+    if (b.stream_ring == nullptr || ring_bytes < rl.norm_bytes + rl.max_lin_bytes)
       throw std::logic_error("run_refiner: arena stream_ring not prepared for offloaded refiner");
     auto* stage = static_cast<std::byte*>(b.stream_ring);
     d_norm1 = reinterpret_cast<bf16*>(stage);
-    d_norm2 = reinterpret_cast<bf16*>(stage + n1_bytes);
-    d_q_norm = reinterpret_cast<bf16*>(stage + 2 * n1_bytes);
-    d_k_norm = reinterpret_cast<bf16*>(stage + 2 * n1_bytes + qk_bytes);
-    d_lin = stage + norm_bytes;
-    avail_lin = ring_bytes - norm_bytes;
+    d_norm2 = reinterpret_cast<bf16*>(stage + rl.n1_bytes);
+    d_q_norm = reinterpret_cast<bf16*>(stage + 2 * rl.n1_bytes);
+    d_k_norm = reinterpret_cast<bf16*>(stage + 2 * rl.n1_bytes + rl.qk_bytes);
+    d_lin = stage + rl.norm_bytes;
+    avail_lin = ring_bytes - rl.norm_bytes;
   }
 
   auto stage_vec = [&](bf16* dst, const bf16* src, int count) -> const bf16* {

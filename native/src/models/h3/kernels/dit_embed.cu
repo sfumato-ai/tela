@@ -15,7 +15,7 @@ using model::audio_in;
 using model::hidden;
 using model::latent_channels;
 using model::video_in;
-constexpr int block = 256;
+constexpr int k_block = 256;
 
 __device__ float round_bf16(float v) { return __bfloat162float(__float2bfloat16(v)); }
 
@@ -52,20 +52,20 @@ __global__ void denoise_kernel(const float* rows, int t, int h, int w, const flo
   out[i] = __fadd_rn(x[i], __fmul_rn(sigma, velocity));
 }
 
-constexpr int step_k = 16;
+constexpr int k_step_k = 16;
 
-// 16x16 thread tile maps (tx, ty) to rows ty+16i / cols tx+16j with a_tile[step_k][BM+4] padding for bank-conflict-free smem reads.
+// 16x16 thread tile maps (tx, ty) to rows ty+16i / cols tx+16j with a_tile[k_step_k][BM+4] padding for bank-conflict-free smem reads.
 template <int BM, int BN, class LoadA>
 __device__ void multiply_tile(LoadA a, const __nv_bfloat16* w, int row0, int col0, int k, float (&acc)[BM / 16][BN / 16]) {
-  __shared__ float a_tile[step_k][BM + 4];
-  __shared__ float w_tile[step_k][BN];
+  __shared__ float a_tile[k_step_k][BM + 4];
+  __shared__ float w_tile[k_step_k][BN];
   const int tx = threadIdx.x % 16, ty = threadIdx.x / 16;
-  for (int k0 = 0; k0 < k; k0 += step_k) {
-    for (int e = threadIdx.x; e < BM * step_k; e += block) a_tile[e % step_k][e / step_k] = a(row0 + e / step_k, k0 + e % step_k);
-    for (int e = threadIdx.x; e < BN * step_k; e += block)
-      w_tile[e % step_k][e / step_k] = __bfloat162float(w[std::size_t(col0 + e / step_k) * k + k0 + e % step_k]);
+  for (int k0 = 0; k0 < k; k0 += k_step_k) {
+    for (int e = threadIdx.x; e < BM * k_step_k; e += k_block) a_tile[e % k_step_k][e / k_step_k] = a(row0 + e / k_step_k, k0 + e % k_step_k);
+    for (int e = threadIdx.x; e < BN * k_step_k; e += k_block)
+      w_tile[e % k_step_k][e / k_step_k] = __bfloat162float(w[std::size_t(col0 + e / k_step_k) * k + k0 + e % k_step_k]);
     __syncthreads();
-    for (int kk = 0; kk < step_k; ++kk) {
+    for (int kk = 0; kk < k_step_k; ++kk) {
       float left[BM / 16], right[BN / 16];
       for (int i = 0; i < BM / 16; ++i) left[i] = a_tile[kk][ty + 16 * i];
       for (int j = 0; j < BN / 16; ++j) right[j] = w_tile[kk][tx + 16 * j];
@@ -76,7 +76,7 @@ __device__ void multiply_tile(LoadA a, const __nv_bfloat16* w, int row0, int col
   }
 }
 
-constexpr int project_tile = 128;
+constexpr int k_project_tile = 128;
 
 struct PlainRows {
   const float* rows;
@@ -84,14 +84,14 @@ struct PlainRows {
   __device__ float operator()(int row, int column) const { return row < m ? rows[std::size_t(row) * k + column] : 0.f; }
 };
 
-__global__ void __launch_bounds__(block) project_kernel(PlainRows a, const __nv_bfloat16* w, const float* bias, __nv_bfloat16* y) {
-  const int row0 = blockIdx.y * project_tile, col0 = blockIdx.x * project_tile;
-  float acc[project_tile / 16][project_tile / 16] = {};
-  multiply_tile<project_tile, project_tile>(a, w, row0, col0, a.k, acc);
-  for (int i = 0; i < project_tile / 16; ++i) {
+__global__ void __launch_bounds__(k_block) project_kernel(PlainRows a, const __nv_bfloat16* w, const float* bias, __nv_bfloat16* y) {
+  const int row0 = blockIdx.y * k_project_tile, col0 = blockIdx.x * k_project_tile;
+  float acc[k_project_tile / 16][k_project_tile / 16] = {};
+  multiply_tile<k_project_tile, k_project_tile>(a, w, row0, col0, a.k, acc);
+  for (int i = 0; i < k_project_tile / 16; ++i) {
     const int row = row0 + threadIdx.x / 16 + 16 * i;
     if (row >= a.m) continue;
-    for (int j = 0; j < project_tile / 16; ++j) {
+    for (int j = 0; j < k_project_tile / 16; ++j) {
       const int col = col0 + threadIdx.x % 16 + 16 * j;
 
       y[std::size_t(row) * hidden + col] = __float2bfloat16(acc[i][j] + round_bf16(bias[col]));
@@ -99,7 +99,7 @@ __global__ void __launch_bounds__(block) project_kernel(PlainRows a, const __nv_
   }
 }
 
-constexpr int head_rows = 64;
+constexpr int k_head_rows = 64;
 
 struct ModulatedRows {
   const __nv_bfloat16* x;
@@ -117,13 +117,13 @@ struct ModulatedRows {
 };
 
 template <int OutDim>
-__global__ void __launch_bounds__(block)
+__global__ void __launch_bounds__(k_block)
     head_kernel(const __nv_bfloat16* x, int m, const __nv_bfloat16* norm_weight, float eps, const float* shift, const float* scale,
                 const __nv_bfloat16* w, const float* bias, float* y) {
-  __shared__ float rstd[head_rows];
-  const int row0 = blockIdx.x * head_rows;
+  __shared__ float rstd[k_head_rows];
+  const int row0 = blockIdx.x * k_head_rows;
 
-  for (int r = threadIdx.x / 32; r < head_rows; r += block / 32) {
+  for (int r = threadIdx.x / 32; r < k_head_rows; r += k_block / 32) {
     float sum = 0.f;
     if (row0 + r < m)
       for (int c = threadIdx.x % 32; c < hidden; c += 32) {
@@ -134,9 +134,9 @@ __global__ void __launch_bounds__(block)
     if (threadIdx.x % 32 == 0) rstd[r] = rsqrtf(sum / hidden + eps);
   }
   __syncthreads();
-  float acc[head_rows / 16][OutDim / 16] = {};
-  multiply_tile<head_rows, OutDim>(ModulatedRows{x, norm_weight, shift, scale, rstd, m, row0}, w, row0, 0, hidden, acc);
-  for (int i = 0; i < head_rows / 16; ++i) {
+  float acc[k_head_rows / 16][OutDim / 16] = {};
+  multiply_tile<k_head_rows, OutDim>(ModulatedRows{x, norm_weight, shift, scale, rstd, m, row0}, w, row0, 0, hidden, acc);
+  for (int i = 0; i < k_head_rows / 16; ++i) {
     const int row = row0 + threadIdx.x / 16 + 16 * i;
     if (row >= m) continue;
     for (int j = 0; j < OutDim / 16; ++j) {
@@ -146,13 +146,13 @@ __global__ void __launch_bounds__(block)
   }
 }
 
-constexpr int rope_pairs = 48;
+constexpr int k_rope_pairs = 48;
 
 __global__ void rope_kernel(const double* positions, int rows, const float* inv_freq, __nv_bfloat16* out) {
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= std::size_t(rows) * rope_pairs) return;
-  const int pair = int(i % rope_pairs);
-  const float angle = float(positions[i / rope_pairs * 3 + pair / 16]) * inv_freq[pair % 16];
+  if (i >= std::size_t(rows) * k_rope_pairs) return;
+  const int pair = int(i % k_rope_pairs);
+  const float angle = float(positions[i / k_rope_pairs * 3 + pair / 16]) * inv_freq[pair % 16];
   const float c = cosf(angle), s = sinf(angle);
   __nv_bfloat16* matrix = out + i * 4;
   matrix[0] = __float2bfloat16(c);
@@ -161,23 +161,23 @@ __global__ void rope_kernel(const double* positions, int rows, const float* inv_
   matrix[3] = __float2bfloat16(c);
 }
 
-constexpr int curve_points = 1025;
-constexpr int curve_width = 8;
+constexpr int k_curve_points = 1025;
+constexpr int k_curve_width = 8;
 
 __global__ void curve_kernel(const float* table, const float* t, int n, float* out) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n * curve_width) return;
-  const float position = fminf(fmaxf(t[i / curve_width], 0.f), 1.f) * (curve_points - 1);
-  const int low = min(int(floorf(position)), curve_points - 2);
+  if (i >= n * k_curve_width) return;
+  const float position = fminf(fmaxf(t[i / k_curve_width], 0.f), 1.f) * (k_curve_points - 1);
+  const int low = min(int(floorf(position)), k_curve_points - 2);
   const float weight = position - low;
-  const float start = table[low * curve_width + i % curve_width], end = table[(low + 1) * curve_width + i % curve_width];
+  const float start = table[low * k_curve_width + i % k_curve_width], end = table[(low + 1) * k_curve_width + i % k_curve_width];
   out[i] = fabsf(weight) < 0.5f ? start + weight * (end - start) : end - (end - start) * (1.f - weight);
 }
 
 __global__ void denoise_audio_kernel(const float* rows, int audio_t, const float* x_audio, float sigma_v, float sigma_a,
                                      float audio_scale, float* out) {
   const std::size_t total = std::size_t(audio_in) * 2 * audio_t;
-  const std::size_t i = std::size_t(blockIdx.x) * block + threadIdx.x;
+  const std::size_t i = std::size_t(blockIdx.x) * k_block + threadIdx.x;
   if (i >= total) return;
   const int step = int(i % audio_t);
   const int pair = int(i / audio_t % 2);
@@ -199,32 +199,32 @@ __global__ void denoise_audio_kernel(const float* rows, int audio_t, const float
 
 void patchify(const float* latent, int t, int h, int w, float* rows, cudaStream_t stream) {
   require(t > 0 && h > 0 && w > 0 && h % 2 == 0 && w % 2 == 0, "patchify needs a positive latent with even height and width");
-  patchify_kernel<<<blocks_for(std::size_t(t) * (h / 2) * (w / 2) * video_in, block), block, 0, stream>>>(latent, t, h, w, rows);
+  patchify_kernel<<<blocks_for(std::size_t(t) * (h / 2) * (w / 2) * video_in, k_block), k_block, 0, stream>>>(latent, t, h, w, rows);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void pack_audio(const float* latent, int a, float scale, float* rows, cudaStream_t stream) {
   require(a > 0, "pack_audio needs a positive length");
-  pack_audio_kernel<<<blocks_for(std::size_t(2) * a * audio_in, block), block, 0, stream>>>(latent, a, scale, rows);
+  pack_audio_kernel<<<blocks_for(std::size_t(2) * a * audio_in, k_block), k_block, 0, stream>>>(latent, a, scale, rows);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void project(const float* rows, int n, int k, const __nv_bfloat16* w, const float* b, __nv_bfloat16* y,
              cudaStream_t stream) {
-  require(n > 0 && k > 0 && k % step_k == 0, "project needs k a multiple of " + std::to_string(step_k));
-  project_kernel<<<dim3(hidden / project_tile, blocks_for(n, project_tile)), block, 0, stream>>>(PlainRows{rows, n, k}, w, b, y);
+  require(n > 0 && k > 0 && k % k_step_k == 0, "project needs k a multiple of " + std::to_string(k_step_k));
+  project_kernel<<<dim3(hidden / k_project_tile, blocks_for(n, k_project_tile)), k_block, 0, stream>>>(PlainRows{rows, n, k}, w, b, y);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void build_rope(const double* positions, int rows, const float* inv_freq, __nv_bfloat16* out, cudaStream_t stream) {
   require(rows > 0, "build_rope needs rows");
-  rope_kernel<<<blocks_for(std::size_t(rows) * rope_pairs, block), block, 0, stream>>>(positions, rows, inv_freq, out);
+  rope_kernel<<<blocks_for(std::size_t(rows) * k_rope_pairs, k_block), k_block, 0, stream>>>(positions, rows, inv_freq, out);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void sample_curve(const float* table, const float* t, int n, float* out, cudaStream_t stream) {
   require(n > 0, "sample_curve needs rows");
-  curve_kernel<<<blocks_for(std::size_t(n) * curve_width, block), block, 0, stream>>>(table, t, n, out);
+  curve_kernel<<<blocks_for(std::size_t(n) * k_curve_width, k_block), k_block, 0, stream>>>(table, t, n, out);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -233,23 +233,23 @@ void run_head(const __nv_bfloat16* x, int n, const __nv_bfloat16* norm_weight, f
   require(n > 0 && (outputs == video_in || outputs == audio_in),
           "run_head writes " + std::to_string(video_in) + " or " + std::to_string(audio_in) + " outputs per row");
   if (outputs == video_in) {
-    head_kernel<video_in><<<blocks_for(n, head_rows), block, 0, stream>>>(x, n, norm_weight, eps, shift, scale, w, b, y);
+    head_kernel<video_in><<<blocks_for(n, k_head_rows), k_block, 0, stream>>>(x, n, norm_weight, eps, shift, scale, w, b, y);
   } else {
-    head_kernel<audio_in><<<blocks_for(n, head_rows), block, 0, stream>>>(x, n, norm_weight, eps, shift, scale, w, b, y);
+    head_kernel<audio_in><<<blocks_for(n, k_head_rows), k_block, 0, stream>>>(x, n, norm_weight, eps, shift, scale, w, b, y);
   }
   CUDA_CHECK(cudaGetLastError());
 }
 
 void denoise(const float* rows, int t, int h, int w, const float* x, float sigma, float* out, cudaStream_t stream) {
   require(t > 0 && h > 0 && w > 0 && h % 2 == 0 && w % 2 == 0, "denoise needs a positive latent with even height and width");
-  denoise_kernel<<<blocks_for(std::size_t(latent_channels) * t * h * w, block), block, 0, stream>>>(rows, t, h, w, x, sigma, out);
+  denoise_kernel<<<blocks_for(std::size_t(latent_channels) * t * h * w, k_block), k_block, 0, stream>>>(rows, t, h, w, x, sigma, out);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void denoise_audio(const float* rows, int audio_t, const float* x_audio, float sigma_v, float sigma_a,
                    float audio_scale, float* out, cudaStream_t stream) {
   require(audio_t > 0, "denoise_audio needs a positive audio length");
-  denoise_audio_kernel<<<blocks_for(std::size_t(audio_in) * 2 * audio_t, block), block, 0, stream>>>(
+  denoise_audio_kernel<<<blocks_for(std::size_t(audio_in) * 2 * audio_t, k_block), k_block, 0, stream>>>(
       rows, audio_t, x_audio, sigma_v, sigma_a, audio_scale, out);
   CUDA_CHECK(cudaGetLastError());
 }

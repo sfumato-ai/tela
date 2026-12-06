@@ -82,9 +82,9 @@ Errors score(const Weights& weights, const Shape& shape, int m, Rng& rng, const 
   }
   const auto reference = oracle::products(rows, weights.codes.data(), weights.scale.data(), shape.n, shape.k,
                                           test_gpu::to_f64(bias_host.data(), bias_host.size()));
-  const Errors errors{oracle::rel_l2(got, reference.exact), oracle::rel_l2(reference.floor, reference.exact)};
+  const Errors errors{check::rel_l2(got, reference.exact), check::rel_l2(reference.floor, reference.exact)};
   std::printf("  %-8s m=%-5d  ours %.4e  floor %.4e  ratio %.4f  (ours vs floor %.2e)\n", label.c_str(), m,
-              errors.ours, errors.floor, errors.ours / errors.floor, oracle::rel_l2(got, reference.floor));
+              errors.ours, errors.floor, errors.ours / errors.floor, check::rel_l2(got, reference.floor));
   return errors;
 }
 

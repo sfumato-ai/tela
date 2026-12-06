@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/cuda_raii.h"
 #include "core/ring.h"
 
 #include <cuda_bf16.h>
@@ -13,6 +14,12 @@
 namespace h3::plan {
 
 std::size_t host_pin_budget_bytes(std::size_t current_owned_bytes) noexcept;
+void rel_l1_accum_gpu(const float* curr, const float* prev, std::size_t count, double* out_pair, cudaStream_t stream);
+void forecast_x0_gpu(const float* prev, const float* prev2, float* out, std::size_t count, float alpha,
+                     cudaStream_t stream);
+void blend_pdd_head_gpu(const __nv_bfloat16* head_bank, const float* bias_bank, std::size_t one_w, std::size_t one_b,
+                        int start, int count, const float* host_weights, __nv_bfloat16* out_w, float* out_b,
+                        cudaStream_t stream);
 
 class ReuseCache {
  public:
@@ -38,19 +45,21 @@ class ReuseCache {
   void release_load(int block, cudaStream_t compute, bool prefetch_next = true);
 
   std::size_t host_bytes() const { return pinned_ ? pinned_->size() : 0; }
-  cudaStream_t copy_stream() const { return copy_; }
+  cudaStream_t copy_stream() const { return copy_.get(); }
   std::size_t copy_bytes() const { return copy_bytes_; }
+  int heads() const noexcept { return heads_; }
 
  private:
   std::unique_ptr<Pinned> pinned_;
-  cudaStream_t copy_ = nullptr;
-  cudaEvent_t ready_ = nullptr;
-  cudaEvent_t done_ = nullptr;
-  cudaEvent_t step_sync_ = nullptr;
-  cudaEvent_t h_ready_ = nullptr;
-  cudaEvent_t h_done_ = nullptr;
+  gpu::Stream copy_;
+  gpu::Event ready_;
+  gpu::Event done_;
+  gpu::Event step_sync_;
+  gpu::Event h_ready_;
+  gpu::Event h_done_;
   std::byte* slot_ = nullptr;
   int blocks_ = 0;
+  int heads_ = 0;
   std::size_t slot_bytes_ = 0, copy_bytes_ = 0, h_bytes_ = 0;
 
   std::byte* host_slot(int block) const { return pinned_->data() + std::size_t(block) * slot_bytes_; }
@@ -80,10 +89,10 @@ class ReblockCache {
   std::unique_ptr<Pinned> pinned_;
   std::vector<int> cached_step_;
   Arena dev_stage_;
-  cudaStream_t copy_ = nullptr;
-  cudaEvent_t ready_ = nullptr;
-  cudaEvent_t done_ = nullptr;
-  cudaEvent_t d2h_done_ = nullptr;
+  gpu::Stream copy_;
+  gpu::Event ready_;
+  gpu::Event done_;
+  gpu::Event d2h_done_;
   std::size_t perm_bytes_ = 0, slot_stride_ = 0;
   int blocks_ = 0, sparse_ = 0, heads_ = 0;
   int prefetched_block_ = -1;

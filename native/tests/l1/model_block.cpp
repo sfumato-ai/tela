@@ -38,16 +38,6 @@ std::vector<T> reorder(const layout::Layout& layout, const std::vector<T>& rows,
   return out;
 }
 
-template <class A, class B>
-double rel_l2(const std::vector<A>& got, const std::vector<B>& want) {
-  double diff = 0, norm = 0;
-  for (std::size_t i = 0; i < want.size(); ++i) {
-    const double a = float(got[i]), b = float(want[i]);
-    diff += (a - b) * (a - b), norm += b * b;
-  }
-  return std::sqrt(diff / norm);
-}
-
 template <class T>
 void upload(T* device, const std::vector<T>& host) {
   CUDA_CHECK(cudaMemcpy(device, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice));
@@ -129,9 +119,9 @@ int main() {
           const Safetensors oracle_file(check::data("S2-01/oracle/" + name + ".safetensors"));
           const std::vector<float> oracle = check::read<float>(oracle_file, "x_out");
           const std::vector<__nv_bfloat16> ours = reorder(layout, out, false), theirs = check::read<__nv_bfloat16>(dump, "x_out");
-          const double error = rel_l2(ours, oracle), bar = rel_l2(theirs, oracle);
+          const double error = check::rel_l2(ours, oracle), bar = check::rel_l2(theirs, oracle);
           std::printf("block %2d  step %d  %s input  vs oracle: ours %.5f  %s %.5f   ours vs %s %.5f\n", block, step + 1,
-                      reference.name, error, reference.name, bar, reference.name, rel_l2(ours, theirs));
+                      reference.name, error, reference.name, bar, reference.name, check::rel_l2(ours, theirs));
           if (reference.is_bar && error > bar) over += std::string(over.empty() ? "" : ", ") + name;
         }
       }

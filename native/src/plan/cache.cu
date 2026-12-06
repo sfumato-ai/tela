@@ -25,11 +25,6 @@ std::size_t raw_kv_bytes(int reusable_rows, int heads) {
          (2 * model::head_dim * sizeof(std::int8_t) + 2 * sizeof(float));
 }
 
-void destroy_events(std::initializer_list<cudaEvent_t> events) {
-  for (cudaEvent_t e : events)
-    if (e) cudaEventDestroy(e);
-}
-
 __global__ void rel_l1_accum_kernel(const float* curr, const float* prev, std::size_t count, double* out_pair) {
   __shared__ double s_diff[256], s_ref[256];
   double d = 0.0, r = 0.0;
@@ -109,28 +104,21 @@ void blend_pdd_head_gpu(const __nv_bfloat16* head_bank, const float* bias_bank, 
   CUDA_CHECK(cudaGetLastError());
 }
 
-ReuseCache::ReuseCache() {
-  try {
-    CUDA_CHECK(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking));
-    for (cudaEvent_t* e : {&ready_, &done_, &step_sync_, &h_ready_, &h_done_})
-      CUDA_CHECK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
-  } catch (...) {
-    destroy_events({ready_, done_, step_sync_, h_ready_, h_done_});
-    if (copy_) cudaStreamDestroy(copy_);
-    throw;
-  }
-}
+ReuseCache::ReuseCache()
+    : copy_(gpu::Stream::create(true)),
+      ready_(gpu::Event::create()),
+      done_(gpu::Event::create()),
+      step_sync_(gpu::Event::create()),
+      h_ready_(gpu::Event::create()),
+      h_done_(gpu::Event::create()) {}
 
-ReuseCache::~ReuseCache() {
-  release();
-  destroy_events({ready_, done_, step_sync_, h_ready_, h_done_});
-  if (copy_) cudaStreamDestroy(copy_);
-}
+ReuseCache::~ReuseCache() { release(); }
 
 void ReuseCache::release() noexcept {
   gpu::drain_teardown(copy_);
   pinned_.reset();
   blocks_ = 0;
+  heads_ = 0;
   slot_ = nullptr;
   copy_bytes_ = slot_bytes_ = h_bytes_ = 0;
 }
@@ -146,6 +134,7 @@ std::size_t ReuseCache::boundary_bytes(int reusable_rows) {
 void ReuseCache::prepare(int blocks, int reusable_rows, int heads, void* ring_device, cudaStream_t compute) {
   if (blocks <= 0 || reusable_rows <= 0 || heads <= 0) {
     blocks_ = 0;
+    heads_ = 0;
     slot_ = nullptr;
     return;
   }
@@ -164,7 +153,7 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, void* ring_de
     if (fit == 0) {
       gpu::sync_setup(copy_);
       pinned_.reset();
-      blocks_ = 0, slot_ = nullptr, copy_bytes_ = slot_bytes_ = h_bytes_ = 0;
+      blocks_ = 0, heads_ = 0, slot_ = nullptr, copy_bytes_ = slot_bytes_ = h_bytes_ = 0;
       return;
     }
     blocks = fit;
@@ -176,83 +165,74 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, void* ring_de
     pinned_ = try_pin(need, os::host_pin_headroom_bytes());
   }
   blocks_ = blocks;
+  heads_ = heads;
   slot_ = static_cast<std::byte*>(ring_device);
-  CUDA_CHECK(cudaEventRecord(step_sync_, compute));
-  CUDA_CHECK(cudaStreamWaitEvent(copy_, step_sync_));
+  step_sync_.record(compute);
+  step_sync_.wait_on(copy_);
 }
 
 __nv_bfloat16* ReuseCache::acquire_store(int block, cudaStream_t compute) {
   if (block < 0 || block >= blocks_)
     throw std::out_of_range("reuse cache: store block " + std::to_string(block) + " out of range");
-  CUDA_CHECK(cudaStreamWaitEvent(compute, done_));
+  done_.wait_on(compute);
   return reinterpret_cast<__nv_bfloat16*>(slot_);
 }
 
 void ReuseCache::commit_store(int block, cudaStream_t compute) {
-  CUDA_CHECK(cudaEventRecord(ready_, compute));
-  CUDA_CHECK(cudaStreamWaitEvent(copy_, ready_));
+  ready_.record(compute);
+  ready_.wait_on(copy_);
   CUDA_CHECK(cudaMemcpyAsync(host_slot(block), slot_, copy_bytes_, cudaMemcpyDeviceToHost, copy_));
-  CUDA_CHECK(cudaEventRecord(done_, copy_));
+  done_.record(copy_);
 }
 
 void ReuseCache::store_boundary(const __nv_bfloat16* h_tail, cudaStream_t compute) {
   if (h_bytes_ == 0 || !h_tail) return;
-  CUDA_CHECK(cudaEventRecord(h_ready_, compute));
-  CUDA_CHECK(cudaStreamWaitEvent(copy_, h_ready_));
+  h_ready_.record(compute);
+  h_ready_.wait_on(copy_);
   CUDA_CHECK(cudaMemcpyAsync(host_h(), h_tail, h_bytes_, cudaMemcpyDeviceToHost, copy_));
-  CUDA_CHECK(cudaEventRecord(h_done_, copy_));
+  h_done_.record(copy_);
 }
 
 void ReuseCache::load_boundary(__nv_bfloat16* h_tail, cudaStream_t compute) {
   if (h_bytes_ == 0 || !h_tail) return;
-  CUDA_CHECK(cudaStreamWaitEvent(compute, h_done_));
+  h_done_.wait_on(compute);
   CUDA_CHECK(cudaMemcpyAsync(h_tail, host_h(), h_bytes_, cudaMemcpyHostToDevice, compute));
 }
 
 void ReuseCache::issue_prefetch(int block) {
   CUDA_CHECK(cudaMemcpyAsync(slot_, host_slot(block), copy_bytes_, cudaMemcpyHostToDevice, copy_));
-  CUDA_CHECK(cudaEventRecord(done_, copy_));
+  done_.record(copy_);
 }
 
 void ReuseCache::begin_load_step(cudaStream_t compute) {
   if (blocks_ <= 0) return;
-  CUDA_CHECK(cudaEventRecord(step_sync_, compute));
-  CUDA_CHECK(cudaStreamWaitEvent(copy_, step_sync_));
+  step_sync_.record(compute);
+  step_sync_.wait_on(copy_);
   issue_prefetch(0);
 }
 
 const __nv_bfloat16* ReuseCache::acquire_load(int block, cudaStream_t compute) {
   if (block < 0 || block >= blocks_)
     throw std::out_of_range("reuse cache: load block " + std::to_string(block) + " out of range");
-  CUDA_CHECK(cudaStreamWaitEvent(compute, done_));
+  done_.wait_on(compute);
   return reinterpret_cast<const __nv_bfloat16*>(slot_);
 }
 
 void ReuseCache::release_load(int block, cudaStream_t compute, bool prefetch_next) {
-  CUDA_CHECK(cudaEventRecord(ready_, compute));
+  ready_.record(compute);
   if (prefetch_next && block + 1 < blocks_) {
-    CUDA_CHECK(cudaStreamWaitEvent(copy_, ready_));
+    ready_.wait_on(copy_);
     issue_prefetch(block + 1);
   }
 }
 
-ReblockCache::ReblockCache() {
-  try {
-    CUDA_CHECK(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking));
-    for (cudaEvent_t* e : {&ready_, &done_, &d2h_done_})
-      CUDA_CHECK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
-  } catch (...) {
-    destroy_events({ready_, done_, d2h_done_});
-    if (copy_) cudaStreamDestroy(copy_);
-    throw;
-  }
-}
+ReblockCache::ReblockCache()
+    : copy_(gpu::Stream::create(true)),
+      ready_(gpu::Event::create()),
+      done_(gpu::Event::create()),
+      d2h_done_(gpu::Event::create()) {}
 
-ReblockCache::~ReblockCache() {
-  release();
-  destroy_events({ready_, done_, d2h_done_});
-  if (copy_) cudaStreamDestroy(copy_);
-}
+ReblockCache::~ReblockCache() { release(); }
 
 void ReblockCache::release() noexcept {
   gpu::drain_teardown(copy_);
@@ -297,7 +277,7 @@ void ReblockCache::prepare(int blocks, int sparse, int heads, bool use_stage) {
 
 void ReblockCache::wait_d2h(cudaStream_t compute) {
   if (d2h_pending_) {
-    CUDA_CHECK(cudaStreamWaitEvent(compute, d2h_done_));
+    d2h_done_.wait_on(compute);
     d2h_pending_ = false;
   }
 }
@@ -309,17 +289,17 @@ bool ReblockCache::can_reuse(int block, int step, int sparse, int heads) const {
 
 void ReblockCache::issue_prefetch_unlocked(int block) {
   CUDA_CHECK(cudaMemcpyAsync(dev_stage_.at(0), slot(block), perm_bytes_, cudaMemcpyHostToDevice, copy_));
-  CUDA_CHECK(cudaEventRecord(done_, copy_));
+  done_.record(copy_);
   prefetched_block_ = block;
 }
 
 void ReblockCache::store_async(int block, int step, const std::int32_t* dev_perm, cudaStream_t compute) {
   if (block < 0 || block >= int(cached_step_.size()) || perm_bytes_ == 0) return;
-  CUDA_CHECK(cudaEventRecord(ready_, compute));
-  CUDA_CHECK(cudaStreamWaitEvent(copy_, ready_));
+  ready_.record(compute);
+  ready_.wait_on(copy_);
   CUDA_CHECK(cudaMemcpyAsync(slot(block), dev_perm, perm_bytes_, cudaMemcpyDeviceToHost, copy_));
   cached_step_[block] = step, prefetched_block_ = -1;
-  CUDA_CHECK(cudaEventRecord(d2h_done_, copy_));
+  d2h_done_.record(copy_);
   d2h_pending_ = true;
   if (dev_stage_.capacity() > 0 && block == blocks_ - 1 && blocks_ > 0 && cached_step_[0] == step)
     issue_prefetch_unlocked(0);
@@ -327,15 +307,15 @@ void ReblockCache::store_async(int block, int step, const std::int32_t* dev_perm
 
 void ReblockCache::load_async(int block, int step, std::int32_t* dev_perm, cudaStream_t compute) {
   if (dev_stage_.capacity() > 0 && prefetched_block_ == block) {
-    CUDA_CHECK(cudaStreamWaitEvent(compute, done_));
+    done_.wait_on(compute);
     CUDA_CHECK(cudaMemcpyAsync(dev_perm, dev_stage_.at(0), perm_bytes_, cudaMemcpyDeviceToDevice, compute));
     prefetched_block_ = -1;
   } else {
     CUDA_CHECK(cudaMemcpyAsync(dev_perm, slot(block), perm_bytes_, cudaMemcpyHostToDevice, compute));
   }
   if (dev_stage_.capacity() > 0 && step >= 0 && block + 1 < blocks_ && can_reuse(block + 1, step, sparse_, heads_)) {
-    CUDA_CHECK(cudaEventRecord(ready_, compute));
-    CUDA_CHECK(cudaStreamWaitEvent(copy_, ready_));
+    ready_.record(compute);
+    ready_.wait_on(copy_);
     issue_prefetch_unlocked(block + 1);
   }
 }

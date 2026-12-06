@@ -13,7 +13,7 @@ std::vector<std::int32_t> order(const layout::Layout& layout, int heads) {
   std::vector<std::int32_t> order(layout.engine_row), inverse(rows, -1);
   for (std::size_t r = 0; r < rows; ++r) {
     const std::int32_t engine = order[r];
-    if (engine < 0 || std::size_t(engine) >= rows || inverse[engine] >= 0) throw std::runtime_error("layout: engine_row is not a permutation (ComfyUI row " + std::to_string(r) + ")");
+    if (engine < 0 || std::size_t(engine) >= rows || inverse[engine] >= 0) throw std::runtime_error("layout: engine_row is not a permutation (row " + std::to_string(r) + ")");
     inverse[engine] = std::int32_t(r);
   }
   std::vector<std::int32_t> tables(2 * std::size_t(heads) * rows);

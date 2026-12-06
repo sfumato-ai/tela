@@ -10,7 +10,7 @@ enum class Kind : std::uint8_t { text, cond, cond_audio, ref_img, ref_audio, aud
 
 struct Segment {
   int begin = 0, end = 0;
-  Kind kind;
+  Kind kind = Kind::text;
   int t = 0, h = 0, w = 0;
   bool is_sparse = false;
 };

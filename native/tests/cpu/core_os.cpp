@@ -1,7 +1,9 @@
 #include "check.h"
 #include "core/os.h"
+#include "core/perf.h"
 #include "core/safetensors.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -54,7 +57,6 @@ void test_mapped_file() {
   require(mf.offset_of(mf.data() + 123, 456) == std::optional<std::size_t>(123), "offset_of interior");
   require(!mf.offset_of(mf.data() + payload.size() - 8, 16).has_value(), "offset_of past end");
   require(!mf.offset_of(nullptr, 1).has_value(), "offset_of nullptr");
-  mf.advise_sequential();
   mf.advise_dontneed(0, 4096);
   mf.advise_dontneed();
 
@@ -190,43 +192,73 @@ void test_direct_io() {
 #endif
 }
 
-void test_sharded_checkpoint() {
-  const fs::path dir = check::scratch("core_os_ckpt");
-  std::error_code ec;
-  fs::remove_all(dir, ec);
-  fs::create_directories(dir);
-
-  std::vector<float> a = {1.0f, 2.0f, 3.0f, 4.0f};
-  std::vector<std::int8_t> b = {10, -20, 30, -40, 50};
-  const fs::path shard0 = dir / "model-00001-of-00002.safetensors";
-  const fs::path shard1 = dir / "model-00002-of-00002.safetensors";
-  const std::vector<std::pair<std::string, h3::TensorView>> t0 = {
-      {"layer0.w", {h3::Dtype::f32, {4}, reinterpret_cast<const std::byte*>(a.data()), a.size() * 4}}};
-  const std::vector<std::pair<std::string, h3::TensorView>> t1 = {
-      {"layer1.w", {h3::Dtype::i8, {5}, reinterpret_cast<const std::byte*>(b.data()), b.size()}}};
-  h3::write_safetensors(shard0, t0);
-  h3::write_safetensors(shard1, t1);
-
-  const fs::path idx = dir / "model.safetensors.index.json";
+void test_perf_notes_uaf() {
+  h3::perf::state().reset();
+  const std::string expected_tag = std::string(64, 'k') + "_tag";
+  const std::string expected_reason = std::string(64, 'r') + "_reason";
   {
-    std::ofstream out(idx, std::ios::trunc);
-    out << R"({"weight_map":{"layer0.w":"model-00001-of-00002.safetensors","layer1.w":"model-00002-of-00002.safetensors"}})";
-    require(static_cast<bool>(out), "write index json");
+    std::string tag = expected_tag;
+    std::string reason = expected_reason;
+    h3::perf::state().note(tag.c_str(), reason.c_str());
+    h3::perf::state().note(tag.c_str(), "second_reason_ignored");
+    std::fill(tag.begin(), tag.end(), 'X');
+    std::fill(reason.begin(), reason.end(), 'Y');
   }
+  std::vector<std::string> churn(32, std::string(72, 'Z'));
+  h3::perf::state().note(nullptr, nullptr);
+  {
+    std::lock_guard<std::mutex> lk(h3::perf::state().notes_mu);
+    const auto it = h3::perf::state().notes.find(expected_tag);
+    require(it != h3::perf::state().notes.end(), "perf::State::notes preserved owned key after tag freed");
+    require(it->second.first == 2, "perf::State::notes counted repeated note");
+    require(it->second.second == expected_reason, "perf::State::notes preserved owned reason after reason freed");
+    const auto unk = h3::perf::state().notes.find("unknown");
+    require(unk != h3::perf::state().notes.end() && unk->second.first == 1 && unk->second.second.empty(),
+            "perf::State::note(nullptr, nullptr) recorded under unknown with empty reason");
+  }
+  (void)churn;
+  h3::perf::state().reset();
+}
 
-  h3::Checkpoint ckpt(idx);
-  require(ckpt.names().size() == 2, "checkpoint names size");
-  require(ckpt.has("layer0.w") && ckpt.has("layer1.w") && !ckpt.has("missing"), "checkpoint has");
-  const h3::ByteSource s0 = ckpt.slice("layer0.w");
-  const h3::ByteSource s1 = ckpt.slice("layer1.w");
-  require(s0.file != nullptr && s1.file != nullptr && s0.file != s1.file, "checkpoint shard files distinct");
-  require(s0.bytes == 16 && std::memcmp(s0.data, a.data(), 16) == 0, "checkpoint shard0 bytes stable after shard1 open");
-  require(s1.bytes == 5 && std::memcmp(s1.data, b.data(), 5) == 0, "checkpoint shard1 bytes");
+void test_write_safetensors_roundtrip() {
+  const fs::path path = check::scratch("core_os_st_roundtrip.safetensors");
+  std::error_code ec;
+  fs::remove(path, ec);
 
-  h3::Checkpoint single(shard0);
-  require(single.has("layer0.w") && single.at("layer0.w").bytes == 16, "single safetensors checkpoint");
+  const std::vector<float> seed_f32 = {99.0f};
+  const std::vector<std::pair<std::string, h3::TensorView>> initial = {
+      {"old", {h3::Dtype::f32, {1}, reinterpret_cast<const std::byte*>(seed_f32.data()), sizeof(float)}}};
+  h3::write_safetensors(path, initial);
 
-  fs::remove_all(dir, ec);
+  const std::vector<float> f32_vals = {1.25f, -2.5f, 3.75f, 0.0f};
+  const std::vector<std::int8_t> i8_vals = {10, -20, 30, -40, 50};
+  const std::vector<std::int32_t> i32_vals = {100000, -200000, 300000};
+  const std::vector<std::pair<std::string, h3::TensorView>> tensors = {
+      {"b_i8", {h3::Dtype::i8, {5}, reinterpret_cast<const std::byte*>(i8_vals.data()), i8_vals.size()}},
+      {"a_f32", {h3::Dtype::f32, {2, 2}, reinterpret_cast<const std::byte*>(f32_vals.data()), f32_vals.size() * sizeof(float)}},
+      {"c_i32", {h3::Dtype::i32, {3}, reinterpret_cast<const std::byte*>(i32_vals.data()), i32_vals.size() * sizeof(std::int32_t)}},
+  };
+  const std::vector<std::pair<std::string, std::string>> meta = {{"format", "pt"}, {"tag", "atomic"}};
+  h3::write_safetensors(path, tensors, meta);
+
+  const h3::Safetensors st(path);
+  require(!st.has("old"), "atomic write_safetensors replaced prior file");
+  require(st.has("a_f32") && st.has("b_i8") && st.has("c_i32"), "round-trip tensor names present");
+  require(st.metadata().at("format") == "pt" && st.metadata().at("tag") == "atomic", "round-trip metadata intact");
+
+  std::vector<float> got_f32(f32_vals.size(), 0.f);
+  h3::read_into(st, "a_f32", got_f32.data(), got_f32.size());
+  require(got_f32 == f32_vals, "round-trip f32 values match");
+  const h3::TensorView& got_i8 = st.at("b_i8");
+  require(got_i8.dtype == h3::Dtype::i8 && got_i8.bytes == i8_vals.size() &&
+              std::memcmp(got_i8.data, i8_vals.data(), i8_vals.size()) == 0,
+          "round-trip i8 bytes match");
+  const h3::TensorView& got_i32 = st.at("c_i32");
+  require(got_i32.dtype == h3::Dtype::i32 && got_i32.bytes == i32_vals.size() * sizeof(std::int32_t) &&
+              std::memcmp(got_i32.data, i32_vals.data(), got_i32.bytes) == 0,
+          "round-trip i32 bytes match");
+
+  fs::remove(path, ec);
 }
 
 void test_host_memory() {
@@ -244,7 +276,6 @@ void test_host_memory() {
   require(raw_info.available_bytes > 0 && raw_info.available_bytes <= raw_info.total_bytes,
           "host_mem_info().available_bytes within total");
   require(raw_info.commit_available_bytes > 0, "host_mem_info().commit_available_bytes > 0");
-  require(os::host_commit_available_bytes() > 0, "host_commit_available_bytes > 0");
 
   check::EnvGuard pin_guard("H3_HOST_PIN_LIMIT_MB");
   os::set_env("H3_HOST_RAM_MB", "4096");
@@ -252,8 +283,8 @@ void test_host_memory() {
   require(os::host_mem_total_bytes() == kOverride, "H3_HOST_RAM_MB overrides total");
   require(os::host_mem_available_bytes() > 0 && os::host_mem_available_bytes() <= kOverride,
           "H3_HOST_RAM_MB caps available");
-  require(os::host_commit_available_bytes() > 0 && os::host_commit_available_bytes() <= kOverride,
-          "H3_HOST_RAM_MB caps commit_available");
+  const std::size_t capped_commit = os::host_mem_info().commit_available_bytes;
+  require(capped_commit > 0 && capped_commit <= kOverride, "H3_HOST_RAM_MB caps commit_available");
   require(os::host_pin_limit_bytes() > 0 && os::host_pin_limit_bytes() <= kOverride,
           "host_pin_limit_bytes bounded by total");
   require(os::host_pin_headroom_bytes() > 0 && os::host_pin_headroom_bytes() < kOverride,
@@ -362,8 +393,6 @@ void test_paths_env_tty() {
   require(os::process_id() > 0, "process_id > 0");
 
   require(!os::is_tty(-1), "is_tty(-1) is false");
-  require(os::terminal_cols(-1) == 0, "terminal_cols(-1) is 0");
-  require(os::terminal_cols(1) >= 0, "terminal_cols(1) is non-negative");
 
 #ifndef _WIN32
   require(os::is_executable("/bin/sh"), "is_executable(/bin/sh) is true");
@@ -413,7 +442,8 @@ int main() {
     test_alloc_host();
     test_copy_stream();
     test_direct_io();
-    test_sharded_checkpoint();
+    test_perf_notes_uaf();
+    test_write_safetensors_roundtrip();
     test_host_memory();
     test_reserved_host_va();
     test_read_cached_and_atomic_replace();

@@ -309,7 +309,7 @@ void run_layer_int4_tail(nn::Ctx& c, int l, const StaticWeights& sw, const Layer
     launch_dec_w4a4_res(static_cast<const std::uint8_t*>(out4.codes), out4.group_scale, out4.scale_stride,
                         static_cast<const std::uint8_t*>(lw.out.w.codes), lw.out.w.w_scale, lw.out.w.bias,
                         sw.scale1 + vec_off, rows, k_dec_dim, k_dec_dim, k_w4_out_group, x_buf.data, c.stream);
-    launch_rms_norm_quant_int4(rows, k_w4_group, x_buf.data, sw.norm2 + vec_off,
+    launch_rms_norm_quant_int4(rows, x_buf.data, sw.norm2 + vec_off,
                                static_cast<std::uint8_t*>(cur4.codes), cur4.group_scale, cur4.scale_stride, c.stream);
   }
   const int ff_cap = (raw_ff >= rows) ? rows : std::max(8, (raw_ff / 8) * 8);
@@ -330,7 +330,7 @@ void run_layer_int4_tail(nn::Ctx& c, int l, const StaticWeights& sw, const Layer
                         sw.scale2 + vec_off, sr, k_dec_dim, k_dec_ff_dim, k_w4_group, x_buf.row(r0), c.stream);
     if (next_n1) {
       const auto dst4 = alt4.slice(r0, sr);
-      launch_rms_norm_quant_int4(sr, k_w4_group, x_buf.row(r0), next_n1,
+      launch_rms_norm_quant_int4(sr, x_buf.row(r0), next_n1,
                                  static_cast<std::uint8_t*>(dst4.codes), dst4.group_scale, dst4.scale_stride,
                                  c.stream);
     }
@@ -445,7 +445,7 @@ void embed_norm0_quant(bool is_int4, const float* dev_z, int B, int T, int H_lat
                        cudaStream_t stream) {
   const auto c0 = coded_view(is_int4, coded_buf, total_rows, k_dec_dim, k_w4_group);
   if (is_int4) {
-    launch_embed_norm0_quant_int4(dev_z, B, T, H_lat, W_lat, apply_post_quant, sw, k_w4_group, x_out,
+    launch_embed_norm0_quant_int4(dev_z, B, T, H_lat, W_lat, apply_post_quant, sw, x_out,
                                   static_cast<std::uint8_t*>(c0.codes), c0.group_scale, c0.scale_stride, stream);
   } else {
     launch_embed_norm0_quant(dev_z, B, T, H_lat, W_lat, apply_post_quant, sw, x_out,

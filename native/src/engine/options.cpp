@@ -175,13 +175,13 @@ void apply_quant(Options& options, std::string_view value) {
     else fail("quant", value, "vae-video-enc must be one of int8 fp16");
   } else if (part == "vae-video-dec") {
     if (type == "int8") {
-      options.video_vae_decode = vae_int8_file;
+      options.video_vae_decode = k_vae_int8_file;
       options.vae_decode_precision = vae::DecodePrecision::int8;
     } else if (type == "int8:bf16") {
-      options.video_vae_decode = vae_int8_file;
+      options.video_vae_decode = k_vae_int8_file;
       options.vae_decode_precision = vae::DecodePrecision::int8_bf16;
     } else if (type == "int4") {
-      options.video_vae_decode = vae_int8_file;
+      options.video_vae_decode = k_vae_int8_file;
       options.vae_decode_precision = vae::DecodePrecision::int4;
     } else {
       fail("quant", value, "vae-video-dec must be one of int8 int8:bf16 int4");
@@ -486,7 +486,7 @@ std::filesystem::path find_default_image_vae(const std::filesystem::path& models
   if (models_dir.empty()) return {};
   const fs::path dir = models_dir / "vae";
   std::error_code ec;
-  for (const std::string_view name : {ostris_image_vae_file, minimax_image_vae_file}) {
+  for (const std::string_view name : {k_ostris_image_vae_file, k_minimax_image_vae_file}) {
     const fs::path cand = dir / name;
     if (fs::is_regular_file(cand, ec)) return cand;
   }

@@ -99,9 +99,9 @@ int main() {
           for (int c = 0; c < n; ++c) got.push_back(double(__bfloat162float(ours[std::size_t(r) * n + c]))), ref.push_back(double(__bfloat162float(theirs[std::size_t(r) * n + c])));
         }
         const oracle::Products products = oracle::products(rows, reinterpret_cast<const std::int8_t*>(codes.data), reinterpret_cast<const float*>(scales.data), n, k, {});
-        const double ours_error = oracle::rel_l2(got, products.exact), reference_error = oracle::rel_l2(ref, products.exact);
+        const double ours_error = check::rel_l2(got, products.exact), reference_error = check::rel_l2(ref, products.exact);
         std::printf("  block %-2d %-4s m=%d  vs dump %.3e (spread %.1e)  oracle: ours %.3e  dump %.3e  floor %.3e\n", block, linear.name, m, to_reference, bar, ours_error,
-                    reference_error, oracle::rel_l2(products.floor, products.exact));
+                    reference_error, check::rel_l2(products.floor, products.exact));
         if (to_reference > std::max(bar, reference_error)) failures += name + ": farther from the dump than the reference's block spread and its own error\n";
         if (ours_error > reference_error) failures += name + ": our error against the oracle is above the reference kernel's\n";
       }

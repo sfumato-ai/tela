@@ -20,13 +20,15 @@
 
 namespace {
 
+using check::rel_l2;
 using check::require;
-using embed_test::Device;
-using embed_test::rel_l2;
+using embed_test::download_f64;
 using embed_test::scalar;
+using embed_test::upload;
 using embed_test::values;
 using h3::Safetensors;
 using h3::TensorView;
+using test_gpu::DeviceBuf;
 namespace embed = h3::embed;
 namespace layout = h3::layout;
 
@@ -83,10 +85,14 @@ int test_step(const Safetensors& request, const Safetensors& steps, const Safete
   std::vector<unsigned char> unused;
   int failures = 0;
 
-  const Device<__nv_bfloat16> video_w(model.at(weight("video_patch_proj.weight"))), audio_w(model.at(weight("audio_patch_proj.weight")));
-  const Device<float> video_b(model.at(weight("video_patch_proj.bias"))), audio_b(model.at(weight("audio_patch_proj.bias")));
-  const Device<float> latent(x_view), audio(steps.at(name + ".x_in_audio")), cond_video(request.at("cond_video")), cond_audio(request.at("cond_audio"));
-  const Device<float> video_rows(std::size_t(t) * (lat_h / 2) * (lat_w / 2) * video_in), audio_rows(std::size_t(2) * audio_t * audio_in);
+  const auto video_w = upload<__nv_bfloat16>(model.at(weight("video_patch_proj.weight"))),
+             audio_w = upload<__nv_bfloat16>(model.at(weight("audio_patch_proj.weight")));
+  const auto video_b = upload<float>(model.at(weight("video_patch_proj.bias"))),
+             audio_b = upload<float>(model.at(weight("audio_patch_proj.bias")));
+  const auto latent = upload<float>(x_view), audio = upload<float>(steps.at(name + ".x_in_audio")),
+             cond_video = upload<float>(request.at("cond_video")), cond_audio = upload<float>(request.at("cond_audio"));
+  const DeviceBuf<float> video_rows(std::size_t(t) * (lat_h / 2) * (lat_w / 2) * video_in),
+      audio_rows(std::size_t(2) * audio_t * audio_in);
   const float sigma_v = std::fmax(sigma, 1e-6f);
   const float audio_scale = scalar(request.at("audio_scale"));
   const float carry = audio_scale == 1.f
@@ -106,44 +112,46 @@ int test_step(const Safetensors& request, const Safetensors& steps, const Safete
     else if (kind == layout::Kind::audio) rows = audio_rows.ptr;
     else if (is_audio) rows = cond_audio.ptr + std::size_t(std::exchange(cond_audio_next, cond_audio_next + n)) * audio_in;
     else rows = cond_video.ptr + std::size_t(std::exchange(cond_video_next, cond_video_next + n)) * video_in;
-    const Device<__nv_bfloat16> y(std::size_t(n) * hidden);
+    const DeviceBuf<__nv_bfloat16> y(std::size_t(n) * hidden);
     embed::project(rows, n, is_audio ? audio_in : video_in, is_audio ? audio_w.ptr : video_w.ptr, is_audio ? audio_b.ptr : video_b.ptr, y.ptr, nullptr);
-    failures += !within("rows " + std::to_string(begin) + ".." + std::to_string(begin + n), y.download(unused), rows_of(ops.at("h"), begin, n), bar);
+    failures += !within("rows " + std::to_string(begin) + ".." + std::to_string(begin + n), download_f64(y, unused), rows_of(ops.at("h"), begin, n), bar);
   }
 
   const TensorView& positions_view = request.at("positions");
   const int rope_rows = int(positions_view.shape[0]);
-  const Device<double> positions(positions_view);
-  const Device<float> inv_freq(model.at(weight("rope.inv_freq"))), table(model.at(weight("adaln_t_table")));
-  const Device<__nv_bfloat16> rope(std::size_t(rope_rows) * 48 * 4);
+  const auto positions = upload<double>(positions_view);
+  const auto inv_freq = upload<float>(model.at(weight("rope.inv_freq"))), table = upload<float>(model.at(weight("adaln_t_table")));
+  const DeviceBuf<__nv_bfloat16> rope(std::size_t(rope_rows) * 48 * 4);
   embed::build_rope(positions.ptr, rope_rows, inv_freq.ptr, rope.ptr, nullptr);
-  failures += !within("rope table", rope.download(unused), ops.at("rope_table"), bar);
+  failures += !within("rope table", download_f64(rope, unused), ops.at("rope_table"), bar);
 
   const auto unique_t = values(steps.at(name + ".unique_t"));
   const std::vector<float> t_floats(unique_t.begin(), unique_t.end());
-  const Device<float> curve_t(t_floats.size()), curve(t_floats.size() * 8);
-  CUDA_CHECK(cudaMemcpy(curve_t.ptr, t_floats.data(), t_floats.size() * sizeof(float), cudaMemcpyHostToDevice));
+  const DeviceBuf<float> curve_t(t_floats), curve(t_floats.size() * 8);
   embed::sample_curve(table.ptr, curve_t.ptr, int(t_floats.size()), curve.ptr, nullptr);
-  failures += !within("curve rows", curve.download(unused), ops.at("t_emb"), bar);
+  failures += !within("curve rows", download_f64(curve, unused), ops.at("t_emb"), bar);
 
   const auto mod_segments = values(steps.at(name + ".mod_segments"));
   const int video_mod_row = int(mod_segments.back()) / 3;
   const int video_begin = int(segments[segments.size() - 6]), n = int(segments[segments.size() - 5]) - video_begin;
   const auto shift_scale = head_modulation(model, ops.at("t_emb"), video_mod_row);
-  const Device<float> shift(hidden), scale(hidden), head_b(model.at(weight("final_layer.video_out.bias"))), head_rows(std::size_t(n) * video_in);
-  CUDA_CHECK(cudaMemcpy(shift.ptr, shift_scale.data(), hidden * sizeof(float), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(scale.ptr, shift_scale.data() + hidden, hidden * sizeof(float), cudaMemcpyHostToDevice));
-  const Device<__nv_bfloat16> norm_weight(model.at(weight("final_layer.norm.weight"))), head_w(model.at(weight("final_layer.video_out.weight")));
+  DeviceBuf<float> shift(hidden), scale(hidden), head_rows(std::size_t(n) * video_in);
+  const auto head_b = upload<float>(model.at(weight("final_layer.video_out.bias")));
+  shift.upload(shift_scale.data(), hidden);
+  scale.upload(shift_scale.data() + hidden, hidden);
+  const auto norm_weight = upload<__nv_bfloat16>(model.at(weight("final_layer.norm.weight"))),
+             head_w = upload<__nv_bfloat16>(model.at(weight("final_layer.video_out.weight")));
   const TensorView x_out = rows_of(ops.at("block49.x_out"), video_begin, n);
-  const Device<__nv_bfloat16> x(x_out);
+  const auto x = upload<__nv_bfloat16>(x_out);
   embed::run_head(x.ptr, n, norm_weight.ptr, eps, shift.ptr, scale.ptr, head_w.ptr, head_b.ptr, video_in, head_rows.ptr, nullptr);
-  failures += !within("final layer rows", head_rows.download(unused), ops.at("final_video"), bar);
+  failures += !within("final layer rows", download_f64(head_rows, unused), ops.at("final_video"), bar);
 
-  const Device<float> gold_rows(ops.at("final_video")), denoised(latent.count);
+  const auto gold_rows = upload<float>(ops.at("final_video"));
+  const DeviceBuf<float> denoised(latent.count);
   embed::denoise(gold_rows.ptr, t, lat_h, lat_w, latent.ptr, sigma, denoised.ptr, nullptr);
-  failures += !within("denoised (golden rows)", denoised.download(unused), steps.at(name + ".denoised_video"), 0.0);
+  failures += !within("denoised (golden rows)", download_f64(denoised, unused), steps.at(name + ".denoised_video"), 0.0);
   embed::denoise(head_rows.ptr, t, lat_h, lat_w, latent.ptr, sigma, denoised.ptr, nullptr);
-  failures += !within("denoised (our head)", denoised.download(unused), steps.at(name + ".denoised_video"), bar);
+  failures += !within("denoised (our head)", download_f64(denoised, unused), steps.at(name + ".denoised_video"), bar);
   return failures;
 }
 
