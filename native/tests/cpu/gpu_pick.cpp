@@ -163,11 +163,12 @@ int main() {
         "nvfp4 + w4a8 selects nvfp4.w4a8 on sm_121");
 
     const engine::Options default_opts{};
-    check::require(!default_opts.is_vae_decode_int4 && !engine::CodecPaths{}.is_vae_decode_int4,
+    check::require(default_opts.vae_decode_precision == vae::DecodePrecision::int8 &&
+                       engine::CodecPaths{}.vae_decode_precision == vae::DecodePrecision::int8,
                    "vae-video-dec defaults to int8 in Options and CodecPaths");
 
     engine::Options vae_int4_opts{};
-    vae_int4_opts.is_vae_decode_int4 = true;
+    vae_int4_opts.vae_decode_precision = vae::DecodePrecision::int4;
     check::require(gpu::name(engine::pick_profile(rtx3090, vae_int4_opts).precision) == "int8.base.mma_int8.mma_int8",
                    "vae-video-dec=int4 allowed on sm_86");
     check::require(gpu::name(engine::pick_profile(rtx4090, vae_int4_opts).precision) == "int8.base.mma_fp8.mma_fp8",

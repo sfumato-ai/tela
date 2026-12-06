@@ -13,6 +13,7 @@ int main() {
   return check::run("vae_seam", [] {
     for (const auto& [prec, tag] :
          std::vector<std::pair<vae::DecodePrecision, const char*>>{{vae::DecodePrecision::int8, "int8"},
+                                                                   {vae::DecodePrecision::int8_bf16, "int8:bf16"},
                                                                    {vae::DecodePrecision::int4, "int4"}}) {
       const std::size_t def_3s = vae::Decoder::scratch_bytes(22, 82, 46, prec, 0);
       const std::size_t def_60s = vae::Decoder::scratch_bytes(360, 82, 46, prec, 0);

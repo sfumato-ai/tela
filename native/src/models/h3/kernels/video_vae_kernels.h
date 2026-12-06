@@ -28,7 +28,7 @@ struct StaticWeights {
   float *norm1 = nullptr, *norm2 = nullptr, *scale1 = nullptr, *scale2 = nullptr;
 };
 
-void launch_build_rope(int T, int H, int W, float2* rope, cudaStream_t stream);
+void launch_build_rope(int B, int T, int H, int W, float2* rope, std::int32_t* segs, cudaStream_t stream);
 void launch_embed_norm0_quant(const float* z, int B, int T, int H, int W, bool apply_post_quant,
                               const StaticWeights& sw, __half* x_out, std::int8_t* q_codes, float* q_scale,
                               cudaStream_t stream);

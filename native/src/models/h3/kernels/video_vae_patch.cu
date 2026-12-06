@@ -81,19 +81,22 @@ __device__ __forceinline__ void load_latent_tok24(const float* __restrict__ z, i
   __syncthreads();
 }
 
-__global__ void build_rope_kernel(int T, int H, int W, float2* __restrict__ rope) {
+__global__ void build_rope_kernel(int B, int T, int H, int W, float2* __restrict__ rope,
+                                  std::int32_t* __restrict__ segs) {
   const int num_patches = T * H * W, rows_per_tile = num_patches + k_dec_suffix_tokens;
   const int row = int(blockIdx.x * blockDim.x + threadIdx.x);
-  if (row >= rows_per_tile) return;
+  if (segs && row <= B) segs[row] = row * rows_per_tile;
+  if (row >= B * rows_per_tile) return;
 
+  const int local_r = row % rows_per_tile;
   float2* out = rope + std::size_t(row) * k_dec_rope_pairs;
-  if (row >= num_patches) {
+  if (local_r >= num_patches) {
     for (int j = 0; j < k_dec_rope_pairs; ++j) out[j] = float2{1.f, 0.f};
     return;
   }
-  const float coords[3] = {2.f * ((float(row / (H * W)) + 0.5f) / float(T)) - 1.f,
-                           2.f * ((float((row / W) % H) + 0.5f) / float(H)) - 1.f,
-                           2.f * ((float(row % W) + 0.5f) / float(W)) - 1.f};
+  const float coords[3] = {2.f * ((float(local_r / (H * W)) + 0.5f) / float(T)) - 1.f,
+                           2.f * ((float((local_r / W) % H) + 0.5f) / float(H)) - 1.f,
+                           2.f * ((float(local_r % W) + 0.5f) / float(W)) - 1.f};
   constexpr float two_pi = 6.2831853071795864769f;
 #pragma unroll
   for (int k = 0; k < 8; ++k) {
@@ -388,9 +391,9 @@ __global__ void extract_tiles_kernel(const void* __restrict__ raw_src, int valid
 
 }
 
-void launch_build_rope(int T, int H, int W, float2* rope, cudaStream_t stream) {
-  const std::size_t rows = std::size_t(T) * H * W + k_dec_suffix_tokens;
-  build_rope_kernel<<<blocks_for(rows, 256), 256, 0, stream>>>(T, H, W, rope);
+void launch_build_rope(int B, int T, int H, int W, float2* rope, std::int32_t* segs, cudaStream_t stream) {
+  const std::size_t rows = std::size_t(B) * (std::size_t(T) * H * W + k_dec_suffix_tokens);
+  build_rope_kernel<<<blocks_for(rows, 256), 256, 0, stream>>>(B, T, H, W, rope, segs);
   CUDA_CHECK(cudaGetLastError());
 }
 

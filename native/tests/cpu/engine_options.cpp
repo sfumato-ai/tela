@@ -122,10 +122,13 @@ int main() {
     expect_rejected("encode-cache=maybe", "encode-cache");
     require(base.is_vae_encode_int8 && loaded.is_vae_encode_int8 && engine::CodecPaths{}.is_vae_encode_int8,
             "vae-video-enc defaults to int8");
-    require(!base.is_vae_decode_int4 && !loaded.is_vae_decode_int4 && !engine::CodecPaths{}.is_vae_decode_int4,
+    require(base.vae_decode_precision == h3::vae::DecodePrecision::int8 &&
+                loaded.vae_decode_precision == h3::vae::DecodePrecision::int8 &&
+                engine::CodecPaths{}.vae_decode_precision == h3::vae::DecodePrecision::int8,
             "vae-video-dec defaults to seam-free int8");
     expect_rejected("quant=vae-video-dec=int8:tile", "vae-video-dec");
     expect_rejected("quant=vae-video-dec=int4:tile", "vae-video-dec");
+    expect_rejected("quant=vae-video-dec=bf16", "vae-video-dec");
 
     require(!parse({"quant=vae-video-enc=fp16"}).is_vae_encode_int8 &&
                 !parse({"quant=VAE-VIDEO-ENC=FP16"}).is_vae_encode_int8 &&
@@ -134,7 +137,8 @@ int main() {
     const engine::Options q = parse({"quant=dit=bf16", "quant=attn-dense=fp8", "quant=attn-sparse=int8",
                                      "quant=vae-video-enc=fp16", "quant=vae-video-dec=int8", "quant=text=int8"});
     require(q.overrides.weights == linear::Format::bf16 && q.overrides.dense == attn::Path::mma_fp8 &&
-                q.overrides.sparse == attn::Path::mma_int8 && !q.is_vae_encode_int8 && !q.is_vae_decode_int4 &&
+                q.overrides.sparse == attn::Path::mma_int8 && !q.is_vae_encode_int8 &&
+                q.vae_decode_precision == h3::vae::DecodePrecision::int8 &&
                 q.video_vae_decode == engine::vae_int8_file,
             "repeatable quant=<part>=<type> sets all targets");
     const engine::Options qa = parse({"quant=attn=fp8"});
@@ -150,9 +154,11 @@ int main() {
     require(qai.overrides.dense == attn::Path::mma_int8 && qai.overrides.sparse == attn::Path::mma_int8,
             "quant=attn=int8 sets both dense and sparse");
     require(parse({"quant=attn-sparse=fp8", "quant=vae-video-dec=int4"}).overrides.sparse == attn::Path::mma_fp8 &&
-                parse({"quant=vae-video-dec=int4"}).is_vae_decode_int4 &&
-                !parse({"quant=vae-video-dec=int8"}).is_vae_decode_int4,
-            "quant=attn-sparse=fp8 and quant=vae-video-dec=int4|int8 parse cleanly");
+                parse({"quant=vae-video-dec=int4"}).vae_decode_precision == h3::vae::DecodePrecision::int4 &&
+                parse({"quant=vae-video-dec=int8:bf16"}).vae_decode_precision == h3::vae::DecodePrecision::int8_bf16 &&
+                parse({"quant=VAE-VIDEO-DEC=INT8:BF16"}).vae_decode_precision == h3::vae::DecodePrecision::int8_bf16 &&
+                parse({"quant=vae-video-dec=int8"}).vae_decode_precision == h3::vae::DecodePrecision::int8,
+            "quant=attn-sparse=fp8 and quant=vae-video-dec=int8|int8:bf16|int4 parse cleanly");
     const engine::Options q2 = parse({"quant=DIT=INT8", "quant=ATTN-DENSE=INT8", "quant=VAE-VIDEO-DEC=INT8"}, q);
     require(q2.overrides.weights == linear::Format::int8 && q2.overrides.dense == attn::Path::mma_int8 &&
                 q2.video_vae_decode == engine::vae_int8_file && !q2.is_vae_encode_int8,
@@ -179,7 +185,8 @@ int main() {
       const engine::Options qp = parse({"preset=" + qfile});
       fs::remove(qfile);
       require(!qp.is_vae_encode_int8 && qp.overrides.dense == attn::Path::mma_int8 &&
-                  !qp.is_vae_decode_int4 && qp.video_vae_decode == engine::vae_int8_file,
+                  qp.vae_decode_precision == h3::vae::DecodePrecision::int8 &&
+                  qp.video_vae_decode == engine::vae_int8_file,
               "quant lines in preset file apply cleanly");
     }
     require(parse({"step_cache=off"}).attention.step_cache == plan::StepCache::off &&

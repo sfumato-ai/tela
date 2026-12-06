@@ -237,7 +237,7 @@ Every single optimization, CUDA kernel technique, memory/PCIe streaming trick, q
 
 ## 7. Video VAE, 2D Image VAE, `pi-H3` DWD, Audio VAE & Qwen3-VL (16 tricks)
 
-66. **Seam-Free 2D Pixel-Feathered ViT3D Video VAE Decoder with INT8 Self-Attention:** Decodes overlapping spatial tiles independently with fused INT8 Q/K/V self-attention (`launch_dec_attend_bf16`) and blends 32–96 px overlaps with separable bilinear pixel feathering (`blend_tiles_2d`), eliminating tile seams while scaling scratch from resident 24-tile batching down to `< 600 MiB` ring-streamed execution.
+66. **Seam-Free 2D Pixel-Feathered ViT3D Video VAE Decoder with INT8 / BF16 Self-Attention:** Decodes overlapping spatial tiles independently with fused INT8 Q/K/V self-attention (`launch_dec_attend_bf16`, default `vae-video-dec=int8`, or opt-in BF16 FlashAttention via `vae-video-dec=int8:bf16`) and blends 32–96 px overlaps with separable bilinear pixel feathering (`blend_tiles_2d`), eliminating tile seams while scaling scratch from resident 24-tile batching down to `< 600 MiB` ring-streamed execution.
     [`native/src/models/h3/video_vae.cpp`](../native/src/models/h3/video_vae.cpp) · [`native/src/models/h3/kernels/video_vae_patch.cu`](../native/src/models/h3/kernels/video_vae_patch.cu)
 
 67. **Video VAE Load-Time ConvRot INT8 → Walsh-Hadamard W4A4 Converter (~25 ms, 6-Ratio Register MSE Clip Search):** Dequantizes ConvRot-256 INT8 decoder weights on GPU at load time, applies Walsh-Hadamard `H_128`/`H_64`, and runs a 6-ratio `{0.75..1.00}` MSE-optimal clip search entirely in registers with 0 persistent VRAM.

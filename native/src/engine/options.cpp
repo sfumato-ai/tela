@@ -172,10 +172,18 @@ void apply_quant(Options& options, std::string_view value) {
     if (type == "int8" || type == "fp16") options.is_vae_encode_int8 = (type == "int8");
     else fail("quant", value, "vae-video-enc must be one of int8 fp16");
   } else if (part == "vae-video-dec") {
-    if (type == "int4" || type == "int8") {
+    if (type == "int8") {
       options.video_vae_decode = vae_int8_file;
-      options.is_vae_decode_int4 = (type == "int4");
-    } else fail("quant", value, "vae-video-dec must be one of int8 int4");
+      options.vae_decode_precision = vae::DecodePrecision::int8;
+    } else if (type == "int8:bf16") {
+      options.video_vae_decode = vae_int8_file;
+      options.vae_decode_precision = vae::DecodePrecision::int8_bf16;
+    } else if (type == "int4") {
+      options.video_vae_decode = vae_int8_file;
+      options.vae_decode_precision = vae::DecodePrecision::int4;
+    } else {
+      fail("quant", value, "vae-video-dec must be one of int8 int8:bf16 int4");
+    }
   } else if (part == "text") {
     if (type == "int8" || type == "int4") options.is_text_int4 = (type == "int4");
     else fail("quant", value, "text must be one of int8 int4");
@@ -246,7 +254,11 @@ bool apply_model_option(Options& options, std::string_view key, std::string_view
   } else if (key == "models") set_path(options.models, key, value);
   else if (key == "text-encoder") set_path(options.text_encoder, key, value);
   else if (key == "video-vae") { set_path(options.video_vae, key, value); options.has_explicit_video_vae = true; }
-  else if (key == "video-vae-decode") { set_path(options.video_vae_decode, key, value); options.is_vae_decode_int4 = false; }
+  else if (key == "video-vae-decode") {
+    set_path(options.video_vae_decode, key, value);
+    if (options.vae_decode_precision == vae::DecodePrecision::int4)
+      options.vae_decode_precision = vae::DecodePrecision::int8;
+  }
   else if (key == "image-vae") {
     const std::string low = ascii_lower(value);
     if (low == "off" || low == "none" || low == "0" || low == "false") options.image_vae.clear();
@@ -482,7 +494,8 @@ void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> 
 }
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {
-  if (options.is_vae_decode_int4 && !gpu::supported(linear::Format::int4, linear::Path::base, facts)) {
+  if (options.vae_decode_precision == vae::DecodePrecision::int4 &&
+      !gpu::supported(linear::Format::int4, linear::Path::base, facts)) {
     throw std::runtime_error("vae-video-dec=int4 is unsupported on compute capability " +
                              std::to_string(facts.cc / 10) + "." + std::to_string(facts.cc % 10) +
                              " (s4x4 MMA removed on sm_90+); use --quant vae-video-dec=int8");

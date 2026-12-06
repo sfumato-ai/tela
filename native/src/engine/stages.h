@@ -5,6 +5,7 @@
 #include "engine/codecopsd.h"
 #include "h3/engine.h"
 #include "models/h3/dit.h"
+#include "models/h3/video_vae.h"
 
 #include <cuda_runtime.h>
 
@@ -140,7 +141,7 @@ struct CodecPaths {
   std::filesystem::path tokenizer;
   std::filesystem::path models;
   bool is_vae_encode_int8 = true;
-  bool is_vae_decode_int4 = false;
+  vae::DecodePrecision vae_decode_precision = vae::DecodePrecision::int8;
   bool is_text_int4 = false;
   std::optional<std::size_t> vram_budget;
   std::optional<bool> is_preload_codecs;

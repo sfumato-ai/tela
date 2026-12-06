@@ -377,6 +377,7 @@ int main() {
     };
 
     run_mode(vae::DecodePrecision::int8, "int8", 44.0, 0.9950, 0.02);
+    run_mode(vae::DecodePrecision::int8_bf16, "int8:bf16", 54.0, 0.9990, 0.01);
     run_mode(vae::DecodePrecision::int4, "int4", 38.0, 0.9800, 0.05);
   });
 }
