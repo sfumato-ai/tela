@@ -26,7 +26,9 @@ This document covers full model layout, CLI recipes across every modality, multi
 │   ├── viggle_remake_swap_pruned_int8_convrot.safetensors         # optional 21 GB Viggle Remake swap INT8 oracle
 │   └── viggle_remake_edit_pruned_int8_convrot.safetensors         # optional 21 GB Viggle Remake edit INT8 oracle
 ├── text_encoders/
-│   └── qwen3vl_32b_minimax_h3_int8_convrot.safetensors            # Qwen3-VL 32B multimodal encoder
+│   ├── qwen3vl_32b_minimax_h3_int4.safetensors                    # 14.73 GB universal W4A8 Qwen3-VL 32B (default on sm_86/89/120)
+│   ├── qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors               # 15.69 GB Comfy-Org NVFP4-AWQ Qwen3-VL 32B (auto on Blackwell)
+│   └── qwen3vl_32b_minimax_h3_int8_convrot.safetensors            # optional 27.14 GB INT8 Qwen3-VL 32B oracle
 ├── vae/
 │   ├── minimax_h3_video_vae_int8_convrot.safetensors              # 2.4B ViT3D Video VAE (full F16/F32 encoder + INT8 decoder)
 │   ├── minimax_h3_video_vae_fp16.safetensors                      # optional 5.2 GB FP16-only Video VAE encoder override
@@ -50,11 +52,20 @@ Download the base stack, calibrated 11.8 GB checkpoints, 2D Image VAE, and optio
 export TELA_MODELS="${TELA_MODELS:-$HOME/.tela/models}"
 mkdir -p "$TELA_MODELS"/{diffusion_models,text_encoders,vae,loras,refmods}
 
-# 1. Base stack: Qwen3-VL 32B + Video VAE (INT8 convrot includes full encoder weights) + BigVGAN Audio VAE
+# 1. Base stack: Video VAE (INT8 convrot includes full encoder weights) + BigVGAN Audio VAE
 huggingface-cli download Comfy-Org/MiniMax-H3 \
-  text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors \
   vae/minimax_h3_video_vae_int8_convrot.safetensors \
   vae/minimax_h3_audio_vae_fp32.safetensors \
+  --local-dir "$TELA_MODELS"
+
+# 1a. Universal 4-bit Qwen3-VL 32B text encoder (14.73 GB, auto-selected as text=w4a8 on all GPUs)
+huggingface-cli download sfumato-ai/MiniMax-H3-INT4 \
+  text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors \
+  --local-dir "$TELA_MODELS"
+
+# 1b. Optional Blackwell-only (sm_120/sm_121) 15.69 GB NVFP4-AWQ text encoder (auto-selected as text=nvfp4a8)
+huggingface-cli download Comfy-Org/MiniMax-H3 \
+  text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors \
   --local-dir "$TELA_MODELS"
 
 # 2. Calibrated 11.8 GB Sfumato INT4/W4A8 DiT checkpoints (universal sm_86/sm_89/sm_120/sm_121, 1.37 s load)
@@ -159,7 +170,7 @@ Render with `--prompt @whisper_prompt.txt`:
 ```bash
 tela render \
   --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
-  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref face.png:0.92mp --size 736x1024 --frames 124 --audio generate --seed 42 \
   --prompt @whisper_prompt.txt -o whisper.mp4
 ```
@@ -195,7 +206,7 @@ Render with `--prompt @swap_prompt.txt`:
 ```bash
 tela render \
   --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
-  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref subject.png:0.92mp --ref background.png:0.92mp --ref guide.mp4 --audio forced --seed 1489 \
   --prompt @swap_prompt.txt -o swap_bg.mp4
 ```
@@ -210,7 +221,7 @@ Omit `-o` to auto-save into `$TELA_OUTPUT_DIR` (`~/tela-output/`) using the Comf
 # 1. Ref2VA Character Swap (W4A8 HQ, 11.9 GB DiT, forced guide audio)
 tela render \
   --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 \
-  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref sheet.png:0.92mp --ref guide.mp4 --audio forced --seed 1489 \
   --prompt "Replace the person in <Video 1> with the woman from <Picture 1>, matching exact camera motion, lighting, and lip-sync." \
   -o swap.mp4
@@ -218,7 +229,7 @@ tela render \
 # 2. Multi-Ref Compositional Video (<Picture 1> character + <Picture 2> prop + stereo audio)
 tela render \
   --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 \
-  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref character.png:0.92mp --ref prop.png:512x512 --size 736x1024 --frames 73 --audio generate \
   --prompt "The woman from <Picture 1> wears the sunglasses and lifts the espresso cup from <Picture 2> at a sunlit Milanese cafe." \
   -o multiref.mp4
@@ -226,7 +237,7 @@ tela render \
 # 3. Image-to-Video + BigVGAN Stereo Audio (W4A8 HQ, 21.0-22.2 s warm on RTX 4090)
 tela render \
   --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 \
-  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref start_frame.png:736x1024 --size 736x1024 --frames 73 --audio generate \
   --prompt "Animate <Picture 1>: gentle breeze moves her hair as she takes a slow sip of espresso, soft street chatter and porcelain clink." \
   -o i2v.mp4
@@ -234,7 +245,7 @@ tela render \
 # 4. Text-to-Video + BigVGAN Stereo Audio (FL2VA + LightX2V 8-step)
 tela render \
   --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors --quant dit=int8 --quant vae-video-dec=int8 \
-  --lora none --lora minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors:1.0 \
+  --lora minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors:1.0 \
   --sampler euler --cfg 1.0 --shift 6/3 \
   --knots 1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0 \
   --size 1280x704 --frames 73 --audio generate \
@@ -252,7 +263,7 @@ tela render \
 # 4c. FL2VA First/Last-Frame Keyframe Conditioning (first+last transition, seamless loop, first-only I2V, or last-only)
 tela render \
   --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors --quant dit=int8 --quant vae-video-dec=int8 --spark on \
-  --lora none --lora minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors:1.0 \
+  --lora minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors:1.0 \
   --sampler euler --cfg 1.0 --shift 6/3 \
   --knots 1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0 \
   --first-frame start.png --last-frame end.png --frames 124 --audio generate --seed 42 \
@@ -280,7 +291,7 @@ tela render \
 tela render \
   --checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
   --quant dit=int8 --quant vae-video-dec=int8 \
-  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0 \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0 \
   --size 1216x1664 --seed -1 --prompt "Candid sunlit Milanese sidewalk cafe portrait, 24mm f/1.8" -o cafe.png
 
 # 7a. Stanford pi-H3 1.5 DWD — decoder-free (2 / 4 / 8 steps + 32 kHz stereo audio, 0 Video VAE)
@@ -295,20 +306,20 @@ tela render \
 tela render \
   --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant vae-video-dec=int8 --sampler piflow --steps 4 --shift 12/3 --spark on \
-  --lora none --lora pi_h3_1_5_4step_adapter/diffusion_pytorch_model.safetensors \
+  --lora pi_h3_1_5_4step_adapter/diffusion_pytorch_model.safetensors \
   --width 1280 --height 736 --frames 73 --cfg 1.0 --audio generate --seed 3003 \
   --prompt "Golden-hour Amalfi Coast villas above turquoise Mediterranean swells, ocean surf audio" -o amalfi_vae_4step.mp4
 
 # 8. 6 GB GPU Zero-OOM Streaming (5.5 GiB net peak VRAM, +0.0% DiT overhead vs resident W4A8)
 tela render --vram-budget 6gb \
   --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 \
-  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref sheet.png:0.92mp --ref guide.mp4 --audio forced --prompt @prompt.txt -o swap_6gb.mp4
 
 # 9. 15 s to 60 s+ Long Video with Explicit MultiDiffusion Context Windows
 tela render --window-frames 141 --window-overlap 39 --window-blend auto --window-rope local \
   --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 \
-  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref sheet.png:0.92mp --ref guide_10s.mp4 --audio forced --prompt @prompt.txt -o long_10s.mp4
 
 # 10a. Viggle Remake 6-Step Character-Sheet Swap at 0.57 MP (11.78 GB W4A8; --ref guide.mp4:0.28mp cuts wall time by 27.5% vs 1:1 guide)
@@ -338,7 +349,7 @@ tela refmod \
 # 11b. Render with --refmod (accepts bare name or path, optional :strength[:copies])
 tela render \
   --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
-  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --refmod dama:1.0:1 --size 736x1024 --frames 73 --audio generate --seed 42 \
   --prompt "Handheld video of the woman walking through a sunlit Milanese courtyard." \
   -o dama_walk.mp4
@@ -352,23 +363,32 @@ tela render --preset viggle-remake \
 # 12. Multi-Shot Storyboard (--shots @storyboard.json keeps the engine warm and concats shots)
 tela render \
   --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
-  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --refmod dama --size 736x1024 --audio generate --seed 42 \
   --shots @storyboard.json -o story.mp4
 
-# 13a. Localized Inpainting with Feathered Mask & Differential Diffusion (still or video canvas)
+# 13a. Localized Video Inpainting with Feathered Mask & Differential Diffusion
 tela render \
   --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
-  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --canvas scene.mp4 --mask jacket_mask.mp4:grow=8:feather=12 \
-  --denoise 0.85 --diff-diffusion auto --audio forced --seed 42 \
+  --denoise 0.85 --diff-diffusion auto --audio scene.mp4 --seed 42 \
   --prompt "Replace the jacket with a tailored dark crimson velvet coat matching the scene lighting." \
   -o inpaint_jacket.mp4
 
-# 13b. High-Detail FaceFix Crop-and-Paste (--facefix zooms into the mask bbox, renders, and pastes back)
+# 13b. Real-Video High-Detail FaceFix Crop-and-Paste (preserves background & original audio)
+tela render \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --canvas base_swap.mp4 --mask face_mask_bw.mp4:feather=12 --facefix \
+  --denoise 0.65 --refmod la_dama_1mp --audio base_swap.mp4 --seed 42 \
+  --prompt "Sharp natural eyes, lips, and skin texture matching her exact likeness." \
+  -o base_swap_facefix.mp4
+
+# 13c. Still Image FaceFix Crop-and-Paste
 tela render \
   --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --image-vae auto \
-  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --canvas portrait.png --mask face_mask.png:grow=16:feather=12 --facefix \
   --denoise 0.65 --ref face_sheet.png:0.92mp --frames 1 --seed 42 \
   --prompt "Sharp natural skin texture and eyes matching <Picture 1>." \
@@ -403,7 +423,15 @@ tela render \
 
 ### Localized Inpainting & FaceFix (`--canvas`, `--mask`, `--denoise`, `--diff-diffusion`, `--facefix`)
 
-Pass `--canvas <image|video>` to edit an existing still or video in latent space. Add `--mask <path>[:invert|:grow=<px>|:feather=<px>]` (white = regenerate, black = preserve; supports image or video masks) to confine edits to a region and composite untouched pixels back seamlessly. Lower `--denoise` (`0 < d <= 1`, default `1.0`) to preserve more structure from the canvas. Soft or feathered masks automatically enable Differential Diffusion (`--diff-diffusion auto`, or force `on`/`off`). Adding `--facefix` crops tightly around the masked bounding box, renders the crop at full detail (scaled to `--size` or at least `0.26 MP`), and blends the result back into the original canvas.
+Pass `--canvas <image|video>` to edit an existing still or video in latent space while locking untouched tokens at clean anchor `0.999`. Pass `--audio <canvas.mp4>` on video edits to preserve the original audio track cleanly.
+
+- **`--mask` format contract:** Standard black-and-white or grayscale PNG or MP4. `tela` computes RGB luminance (`0.299 R + 0.587 G + 0.114 B`, scaled `0..1`) and ignores the PNG alpha channel:
+  - **White (`255` / `1.0`)** regenerates / edits that region.
+  - **Black (`0` / `0.0`)** locks / keeps that region untouched (`> 41–43 dB` PSNR on H.264 video, pixel-exact outside the feather band on stills).
+  - **Gray (`1..254`)** creates a soft feathered blend and automatically activates Differential Diffusion (`--diff-diffusion auto`, or force `on`/`off`).
+  - **Inline modifiers:** `--mask <path>[:invert|:grow=<px>|:feather=<px>]` flips black and white (`:invert` / `:inv`), dilates the white mask by `<px>` pixels (`:grow=<px>`), and blurs edges by `<px>` pixels (`:feather=<px>`).
+- **`--denoise <0..1>`:** Denoising strength (default `1.0`). Lower values (`0.55–0.75`) keep more underlying structure from the canvas.
+- **`--facefix`:** Computes the union bounding box of active mask pixels across all frames, crops with context padding, upscales and renders only that crop at high detail (`--size` or at least `0.26 MP`, `3–7×` faster DiT than full-frame), and feathers it back seamlessly onto `--canvas`.
 
 ---
 
@@ -412,8 +440,9 @@ Pass `--canvas <image|video>` to edit an existing still or video in latent space
 - **Single-pass by default:** `tela` fits the full clip in one pass whenever the DiT and attention arena fit inside your VRAM budget, with no arbitrary duration cap. On 24 GB GPUs, 15.1 s at `736×1312` runs single-pass automatically. Auto-windowing only activates if single-pass would overflow VRAM, logging why to `stderr`. Pass `--window-frames N` to force constant-VRAM windows at any length.
 - **Overlap blend modes via `--window-blend`:**
   - `auto` is the default. It selects `pin` for unguided T2V and I2V to avoid speech or mouth ghosting across seams, and `average` for guided `--ref <guide.mp4>` V2V swaps where the guide already locks timing.
-  - `pin` runs windows sequentially, freezing the overlap frames from Window `k-1` with `mask = 0` as clean history while denoising only new frames, with a 75 ms linear audio seam crossfade.
-  - `average` runs MultiDiffusion pyramid-weighted averaging across overlapping windows for guided V2V swaps.
+  - `warmup[:steps[:carry]]` (e.g., `warmup:4:5`) runs `steps` sequential warm-up steps carrying only the last `carry` frames on GPU (`cudaMemcpy2DAsync`) so every window agrees on subjects and lighting, then finishes the remaining steps with joint MultiDiffusion averaging to smooth seams — zero extra DiT forward passes and `−52%` lower join-frame pixel jumps vs `average`.
+  - `pin[:carry]` runs all steps sequentially, freezing overlap frames (or the last `carry` frames) from Window `k-1` with `mask = 0` as clean history while denoising only new frames, with a 75 ms linear audio seam crossfade.
+  - `average` runs joint MultiDiffusion pyramid-weighted averaging across overlapping windows for guided V2V swaps.
 - **Per-window prompt splitting:** Separate per-window beats with ` || ` for any prompt including multi-line text, or ` | ` for single-paragraph prompts. Extra windows repeat the last segment; prompts without a delimiter reuse the same prompt across windows without rewriting it.
 
 ```bash
@@ -445,8 +474,10 @@ tela render \
 | **Viggle Remake · W4A8** | `--preset viggle-remake --checkpoint viggle-remake-swap-int4.safetensors --quant dit=w4a8` | 11.78 GB calibrated swap/edit INT4 (`sfumato-ai/Viggle-Remake-INT4`); universal `sm_86`/`sm_89`/`sm_120`/`sm_121` |
 | **Viggle Remake · NVFP4** | `--preset viggle-remake --checkpoint viggle-remake-swap-nvfp4.safetensors` | 12.83 GB Blackwell-only (`sm_120`/`sm_121`) swap/edit (`sfumato-ai/Viggle-Remake-NVFP4`); auto-selects `dit=nvfp4` |
 | **Full INT8 Oracle** | `--checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors --quant dit=int8 --quant vae-video-dec=int8` | 21.0 GB DiT; use `minimax_h3_fl2va_pruned_int8_convrot.safetensors` for FL2VA and `pi-H3` |
-| **LoRA on INT4 · `:branch`** | `--lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch` | Runtime BF16 branch with no re-quantization |
-| **LoRA on INT8 · `:fold`** | `--lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0` | `0 ms` runtime cost; `--lora none` clears preset defaults |
+| **LoRA on INT4 · `:branch`** | `--lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch` | Runtime BF16 branch with no re-quantization; passing `--lora <file>` replaces preset defaults automatically |
+| **LoRA on INT8 · `:fold`** | `--lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0` | `0 ms` runtime cost; pass `--lora none` only when running with zero LoRAs |
+| **4-Bit Qwen3-VL 32B · W4A8** | `--quant text=w4a8` *(auto-selected if present)* | `14.73 GB` (`sfumato-ai/MiniMax-H3-INT4`); universal `sm_86`/`sm_89`/`sm_120`; `0.48–0.50 s` pinned encode, `0.999951` cos |
+| **4-Bit Qwen3-VL 32B · NVFP4** | `--quant text=nvfp4a8` *(auto-selected on Blackwell)* | `15.69 GB` (`Comfy-Org/MiniMax-H3` `nvfp4_awq`); Blackwell `sm_120`/`sm_121`; `0.246 s` encode (`+77.4%`), `0.999904` cos |
 | **Ref-Only CodecOPSD LoRA** | `--lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref --ref-tokens codec` | Prunes reference tokens to `18.9 s` DiT on RTX 4090. Linux release builds and `tela doctor`'s `codec_gazer=ok` carry the codec gazer; other builds need `scripts/build_codec_gazer.sh` (`docs/DEVELOPMENT.md`) |
 | **Blackwell NVFP4 (`sm_120`/`sm_121`)** | `--checkpoint minimax-h3-ref2va-nvfp4.safetensors` | 12.83 GB · Full-Hessian Schur-Replay GPTQ + rank-32 SVDQuant · auto-selects `dit=nvfp4` (`W4A4-FP`, max speed) on Blackwell; add `--quant attn=fp4` for micro-scaled NVFP4 Dense + Spark attention, or `--quant dit=nvfp4a8` (`W4A8-FP`, 8-bit MXFP8 activations) for higher fidelity (`25.43 dB` mean Ref2VA); passing `--quant dit=nvfp4` or `dit=nvfp4a8` on an INT8/BF16 checkpoint auto-calibrates and caches under `$TELA_CACHE/nvfp4/` |
 | **Bake Custom Folded INT4** | `tela quantize --in base_int8.safetensors --lora pika.safetensors:1.0 -o my_int4.safetensors` | ~30 s on RTX 4090; `0 ms` LoRA cost and `1.02 s` load |
@@ -476,7 +507,7 @@ tela render \
 tela serve \
   --checkpoint minimax-h3-ref2va-int4.safetensors \
   --quant dit=w4a8 --quant vae-video-dec=int8 \
-  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --listen 127.0.0.1:8765
 
 curl -s http://127.0.0.1:8765/health
@@ -527,7 +558,7 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--refmod <name\|path>[:strength[:copies]]` | none, repeatable | Pre-encoded RefMod `.safetensors` module (`strength` in `[0, 1]`, `copies` in `1..10`); bare names resolve inside `$TELA_MODELS/refmods/`; pass `none`/`off` to clear |
 | `--shots <@storyboard.json>` | off | Render a multi-shot JSON storyboard on one warm engine instance and concatenate the shots into `-o` |
 | `--canvas <path\|off>` | off | Base image or video canvas for localized inpainting or partial re-denoising |
-| `--mask <path>[:invert\|:grow=<px>\|:feather=<px>]` | off | Inpainting mask image or video (white = edit, black = preserve); optional `:invert` (`:inv`), `:grow=<px>`, `:feather=<px>`; requires `--canvas` |
+| `--mask <path>[:invert\|:grow=<px>\|:feather=<px>]` | off | Inpainting mask PNG or MP4 — reads RGB luminance (`0.299 R + 0.587 G + 0.114 B`, ignores alpha; white = edit, black = keep, gray = soft feather + auto Differential Diffusion); optional `:invert` (`:inv`), `:grow=<px>`, `:feather=<px>`; requires `--canvas` |
 | `--denoise <0..1>` | `1.0` | Denoising strength (`0 < d <= 1`); values `< 1.0` require `--canvas` |
 | `--diff-diffusion <auto\|on\|off>` | `auto` | Differential Diffusion per-token schedule for soft/feathered masks (`auto` activates when mask has intermediate grayscale values) |
 | `--facefix [on\|off]` | `off` | Crop tightly around the `--mask` bounding box, render at high detail, and blend seamlessly back into `--canvas`; requires `--canvas` and `--mask` |
@@ -552,12 +583,12 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--shift <V/A>` | `12/3` | Dual-clock video/audio flow shift; `12/3` for default and `pi-H3`, `6/3` for LightX2V 8-step FL2VA |
 | `--dwd-adapter <path>` | off | Full LakonLab [`pi-H3 1.5`](https://huggingface.co/Lakonik/pi-H3) `.safetensors`; loads all 544 tensors and bypasses the 2.4B Video VAE |
 | `--image-vae <mode\|path>` | `auto` | 2D FP16 `MiniMaxH3ImageVAE` for `--frames 1` stills only; `auto` prefers `ostris_h3_image_vae_fp16` and falls back to `minimax_h3_image_vae_fp16`; `off` forces 3D Video VAE |
-| `--quant <part>=<type>` | `dit=int8` (`w4a8` for INT4 ckpts, `nvfp4` for NVFP4 ckpts), `vae-video-dec=int8`, `vae-video-enc=int8`, `text=int8` | Repeatable: `dit=bf16\|int8\|w4a4\|w4a8\|nvfp4\|nvfp4a8`, `attn=fp4\|fp8\|int8`, `attn-dense=f16\|fp4\|fp8\|int8`, `attn-sparse=fp4\|fp8\|int8`, `vae-video-enc=int8\|fp16`, `vae-video-dec=int8\|int8:bf16\|int4`, `text=int8\|int4` (`vae-video-dec=int8` uses INT8 linear + INT8 self-attention; `int8:bf16` uses full BF16 FlashAttention; `nvfp4`, `nvfp4a8`, and `attn*=fp4` require `sm_120`/`sm_121`; `w4a4` and `vae-video-dec=int4` require `sm_86`/`sm_89`) |
+| `--quant <part>=<type>` | `dit=int8` (`w4a8` for INT4 ckpts, `nvfp4` for NVFP4 ckpts), `vae-video-dec=int8`, `vae-video-enc=int8`, `text=auto` | Repeatable: `dit=bf16\|int8\|w4a4\|w4a8\|nvfp4\|nvfp4a8`, `attn=fp4\|fp8\|int8`, `attn-dense=f16\|fp4\|fp8\|int8`, `attn-sparse=fp4\|fp8\|int8`, `vae-video-enc=int8\|fp16`, `vae-video-dec=int8\|int8:bf16\|int4`, `text=auto\|int8\|int4\|w4a8\|nvfp4\|nvfp4a8` (`text=auto` prefers `nvfp4_awq` as `nvfp4a8` on Blackwell, then `qwen3vl_32b_minimax_h3_int4` as `w4a8`, then INT8; `nvfp4`, `nvfp4a8`, and `attn*=fp4` require `sm_120`/`sm_121`; `w4a4` and `vae-video-dec=int4` require `sm_86`/`sm_89`) |
 | `--act-scales <path>` | auto: bundled `h3-act-scales.safetensors` / `h3-image-act-scales.safetensors` | Per-channel activation RMS scales `.safetensors` for `tela quantize` (INT4 and NVFP4) and on-the-fly auto-calibration |
 | `--hessians <dir>` | off | Empirical Hessian directory (`block_00.bin`..`block_49.bin` + `manifest.json`, or `video/` + optional `audio/`) for native Full-Hessian GPTQ in `tela quantize` |
 | `--capture-hessians <dir>` | off | Stream empirical `[K × K]` DiT Hessians (`< 1 GB` extra VRAM, multi-run accumulative) to `<dir>` during `tela render` |
 | `--cuda-graph <mode>` | `off` | Opt-in static-shape DiT CUDA Graph capture: `off`, `on`, or `auto` (`<= 16,384` tokens); bit-exact with eager mode |
-| `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; supports Diffusers `.lora_A/.lora_B`, Civitai Kohya `lora_unet_*.lora_down/.lora_up`, and `pi-H3` adapters in Video VAE mode (auto-folds DiT overrides without DWD); pass `--lora none` first to clear preset |
+| `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; supports Diffusers `.lora_A/.lora_B`, Civitai Kohya `lora_unet_*.lora_down/.lora_up`, and `pi-H3` adapters in Video VAE mode (auto-folds DiT overrides without DWD); passing `--lora <file>` automatically replaces preset defaults — pass `--lora none` only to run with zero LoRAs |
 | `--audio <mode\|path>` | `forced` with guide, else `generate` | `forced`, `generate`, `none`, or path to external audio file |
 | `--spark <on\|off>` | `on` via the default preset when neither `--preset` nor `--checkpoint` is given, else `off`; `min_rows = 12288` | Toggle Spark-H3 block-sparse attention; tune with `--spark-topk`, `--spark-warmup`, `--spark-min-rows` |
 | `--ref-tokens <spec>` | `full` | `full`, `codec[:drop]`, or `pcrg[:drop[:sigma]]` reference-token pruning |
@@ -569,7 +600,7 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--qkv-chunk <mode>` | `auto` | Chunked QKV single-pass producer: `auto` uses `4096` above `32,768` tokens and `off` on short clips, or pass `off` or an explicit multiple of 64 |
 | `--window-frames <N>` | `0` | Temporal context window length such as `141`; `0` runs single-pass whenever VRAM allows |
 | `--window-overlap <N>` | `0` | Context window overlap frames such as `39` |
-| `--window-blend <mode>` | `auto` | Overlap blend mode: `auto` picks `pin` for T2V/I2V and `average` for guided V2V |
+| `--window-blend <mode>` | `auto` | Overlap blend mode: `auto` (picks `pin` for T2V/I2V and `average` for guided V2V), `warmup[:steps[:carry]]` (e.g. `warmup:4:5` sequential warm-up + joint MultiDiffusion polish), `pin[:carry]`, or `average` |
 | `--window-rope <mode>` | `local` | Window RoPE mode: `local` or `global` |
 | `--preview <mode>` | `auto` | Live CLI HUD: `auto` on TTY, `on`, or `off` |
 | `--device <idx>` | `0` | CUDA GPU index |

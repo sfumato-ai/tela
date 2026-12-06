@@ -94,3 +94,15 @@ Printed automatically to `stderr` at the end of every `tela render` run:
 ## Apples-to-Apples Benchmarks
 
 - Every benchmark or comparison MUST be strictly apples-to-apples (identical task, inputs, resolution, frame count, attention/quant mode, and measured hardware — zero mixed workloads, zero unmeasured bars).
+
+## Canonical Showcase & Benchmark Assets (Never Invent Random Scenes)
+
+Do **not** invent one-off random prompts or subjects (random clockmakers, random cyberpunk alleys, random mugs) for A/B benchmarks, visual parity checks, or README showcases when a canonical `tela` README asset fits. Reusing the same canonical subjects makes visual regressions immediately obvious side-by-side.
+
+**Single source of truth for locked prompts, seeds, HF URLs, and local paths:** **[docs/calibration/canonical_scenes.md](docs/calibration/canonical_scenes.md)**.
+
+- **Primary Ref2VA Benchmarks (`2 · crush` & `3 · Night Car`):** Always use **La Dama** (`dama_sheet_dressed_2x.png`) with `guide-crush-3s.mp4` (`seed 1489`, `73 f`) and `drive-car-night-3s.mp4` (`seed 1490`, `73 f`) using the exact verbatim prompts in `docs/calibration/canonical_scenes.md`.
+- **RefMod / Storyboard / Inpainting / FaceFix / Long Talking-Head:** Use **La Dama** (`dama_sheet_dressed_2x.png`, `dama_4mp_milan_cafe.png`, `~/.tela/models/refmods/la_dama_1mp.safetensors`) paired with `dama_cafe_1mp_base.mp4` or `dama_bridge_source_90f.mp4`.
+- **H3-Image Stills:** Use **La Dama Milan Café** (`dama_4mp_milan_cafe.png`) or **Cara** (`cara-face.png` / README Section 2 stills).
+- **Viggle Remake:** Use the official author clips (`pineapple_source_226f.mp4`, `edit_turbines_source_226f.mp4`) or **La Dama · Brooklyn Bridge** (`dama_bridge_source_90f.mp4`).
+- **T2V / FL2VA:** Reuse the canonical prompts in `docs/calibration/video_audio_prompts.txt`, `docs/calibration/image_prompts.txt`, or `README.md` (and match `1.0 MP` resolution whenever showcasing video quality).

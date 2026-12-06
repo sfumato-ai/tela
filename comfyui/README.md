@@ -16,7 +16,7 @@ No `pip install` step is needed.
 tela serve \
   --checkpoint minimax-h3-ref2va-int4.safetensors \
   --quant dit=w4a8 --quant vae-video-dec=int8 \
-  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --port 8080
 ```
 
