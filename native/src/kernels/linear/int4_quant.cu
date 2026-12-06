@@ -865,8 +865,8 @@ Weight layout_weight(int4::detail::Bump& bump, int rows, int cols, int rank, int
   Weight w;
   w.codes = bump.take<std::uint8_t>(std::size_t(rows) * (cols / 2));
   w.w_scale = bump.take<__half>(std::size_t(cols / group) * rows);
-  w.lora_up = bump.take<__nv_bfloat16>(std::size_t(rows) * rank);
-  w.lora_down = bump.take<__nv_bfloat16>(std::size_t(rank) * cols);
+  w.lora_up = rank > 0 ? bump.take<__nv_bfloat16>(std::size_t(rows) * rank) : nullptr;
+  w.lora_down = rank > 0 ? bump.take<__nv_bfloat16>(std::size_t(rank) * cols) : nullptr;
   w.smooth_scale = bump.take<__nv_bfloat16>(std::size_t(cols));
   w.rows = rows;
   w.cols = cols;

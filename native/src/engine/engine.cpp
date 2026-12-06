@@ -160,7 +160,19 @@ Options resolved(Options options) {
                                  ? "remake mode requires an explicit --checkpoint (e.g. viggle_remake_swap_*)"
                                  : "the checkpoint is not set (--checkpoint, or a preset that names it)");
   options.checkpoint = parse::resolve_model(options.checkpoint, "diffusion_models", roots, "checkpoint");
+  if (!options.has_explicit_text_encoder && !options.has_explicit_text_precision)
+    options.text_encoder = find_default_text_encoder(roots);
   options.text_encoder = parse::resolve_model(options.text_encoder, "text_encoders", roots, "text_encoder", false);
+  if (!options.has_explicit_text_precision) {
+    std::error_code ec;
+    if (fs::is_regular_file(options.text_encoder, ec) && !ec) {
+      try {
+        if (text_encoder::is_w4a8_checkpoint(Safetensors(options.text_encoder)))
+          options.text_precision = text_encoder::WeightPrecision::w4a8;
+      } catch (const std::exception&) {
+      }
+    }
+  }
   options.video_vae = parse::resolve_model(options.video_vae, "vae", roots, "video_vae", false);
   options.video_vae_decode = parse::resolve_model(options.video_vae_decode, "vae", roots, "video_vae_decode", false);
   if (!options.has_explicit_video_vae && !fs::exists(options.video_vae) && fs::exists(options.video_vae_decode))
@@ -305,7 +317,7 @@ bool same_codecs(const Options& a, const Options& b) {
   return a.text_encoder == b.text_encoder && a.video_vae == b.video_vae && a.video_vae_decode == b.video_vae_decode &&
          a.image_vae == b.image_vae && a.audio_vae == b.audio_vae && a.tokenizer == b.tokenizer &&
          a.is_vae_encode_int8 == b.is_vae_encode_int8 && a.vae_decode_precision == b.vae_decode_precision &&
-         a.is_text_int4 == b.is_text_int4 && a.vram_budget == b.vram_budget;
+         a.text_precision == b.text_precision && a.vram_budget == b.vram_budget;
 }
 
 plan::Settings effective_attention(const Options& options) {
@@ -333,7 +345,8 @@ std::string identity_of(const Options& o) {
   if (o.is_vae_encode_int8) id += "|vae_enc_int8=1";
   if (o.vae_decode_precision == vae::DecodePrecision::int4) id += "|vae_dec=int4";
   else if (o.vae_decode_precision == vae::DecodePrecision::int8_bf16) id += "|vae_dec=int8_bf16";
-  if (o.is_text_int4) id += "|text_int4=1";
+  if (o.text_precision == text_encoder::WeightPrecision::int4) id += "|text_int4=1";
+  else if (o.text_precision == text_encoder::WeightPrecision::w4a8) id += "|text=w4a8";
   if (o.window_frames != 0) id += "|wf=" + std::to_string(o.window_frames);
   if (o.window_overlap != 0) id += "|wo=" + std::to_string(o.window_overlap);
   if (!o.codec_opsd.ref_mask.empty()) id += "|ref_mask=" + o.codec_opsd.ref_mask.string();
@@ -354,7 +367,7 @@ Codecs& ensure_codecs(h3_engine& e) {
         .audio_vae = e.options.audio_vae, .tokenizer = e.options.tokenizer, .models = e.options.models,
         .has_explicit_models = e.options.has_explicit_models,
         .is_vae_encode_int8 = e.options.is_vae_encode_int8, .vae_decode_precision = e.options.vae_decode_precision,
-        .is_text_int4 = e.options.is_text_int4, .vram_budget = e.options.vram_budget,
+        .text_precision = e.options.text_precision, .vram_budget = e.options.vram_budget,
         .is_preload_codecs = e.options.is_preload_codecs,
     });
   }
@@ -931,7 +944,9 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     e.active_prompt_frames = 0;
     codecs.finish_encode();
   }};
-  const std::size_t enc_host_need_bytes = e.options.is_text_int4 ? (std::size_t(16) << 30) : (std::size_t(3) << 30);
+  const bool text_is_w4 = e.options.text_precision == text_encoder::WeightPrecision::int4 ||
+                          e.options.text_precision == text_encoder::WeightPrecision::w4a8;
+  const std::size_t enc_host_need_bytes = text_is_w4 ? (std::size_t(16) << 30) : (std::size_t(3) << 30);
   if (host_ram_tight_for(enc_host_need_bytes)) release_dit_host_pins(e);
   const ConditioningResult cond = encode_conditioning(e, s, codecs, out);
   encode_canvas_stage(e, s, codecs, out);
@@ -1247,6 +1262,20 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   cudaStream_t stream = nullptr;
   CUDA_CHECK(cudaStreamCreate(&stream));
   ScopeGuard destroy_stream{[&] { if (stream) cudaStreamDestroy(stream); }};
+  const Safetensors probe(opts.checkpoint);
+  if (text_encoder::is_qwen3vl_checkpoint(probe)) {
+    if (opts.quantize_format != linear::Format::int4)
+      throw std::runtime_error("tela quantize: Qwen3-VL text encoder currently supports --format int4");
+    if (!opts.loras.empty() || !opts.dwd_adapter.empty())
+      throw std::runtime_error("tela quantize: --lora and --dwd-adapter are not supported for Qwen3-VL text encoders");
+    text_encoder::W4A8ExportOptions w4a8_opts;
+    w4a8_opts.act_scales = opts.act_scales;
+    w4a8_opts.hessians_dir = opts.hessians;
+    text_encoder::export_w4a8(opts.checkpoint, out_path, stream, w4a8_opts);
+    gpu::sync_download(stream);
+    return;
+  }
+
   const bool dwd_has_dit = has_dit_adapter_tensors(opts.dwd_adapter);
   const fs::path overlay = resolve_adapter_overlay(opts);
   const std::vector<lora::File> eff_loras = effective_loras(opts, dwd_has_dit);
@@ -1421,7 +1450,7 @@ RefModBuildSummary build_refmod(std::span<const std::string_view> option_pairs,
       .audio_vae = opts.audio_vae, .tokenizer = {}, .models = opts.models,
       .has_explicit_models = opts.has_explicit_models,
       .is_vae_encode_int8 = opts.is_vae_encode_int8, .vae_decode_precision = opts.vae_decode_precision,
-      .is_text_int4 = opts.is_text_int4, .vram_budget = opts.vram_budget,
+      .text_precision = opts.text_precision, .vram_budget = opts.vram_budget,
       .is_preload_codecs = opts.is_preload_codecs,
   });
   codecs.check_required(need_video, false, false, need_audio);

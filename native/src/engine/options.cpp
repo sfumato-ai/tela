@@ -190,8 +190,19 @@ void apply_quant(Options& options, std::string_view value) {
       fail("quant", value, "vae-video-dec must be one of int8 int8:bf16 int4");
     }
   } else if (part == "text") {
-    if (type == "int8" || type == "int4") options.is_text_int4 = (type == "int4");
-    else fail("quant", value, "text must be one of int8 int4");
+    options.has_explicit_text_precision = true;
+    if (type == "int8") {
+      options.text_precision = text_encoder::WeightPrecision::int8;
+      if (!options.has_explicit_text_encoder) options.text_encoder = k_text_int8_file;
+    } else if (type == "int4") {
+      options.text_precision = text_encoder::WeightPrecision::int4;
+      if (!options.has_explicit_text_encoder) options.text_encoder = k_text_int8_file;
+    } else if (type == "w4a8") {
+      options.text_precision = text_encoder::WeightPrecision::w4a8;
+      if (!options.has_explicit_text_encoder) options.text_encoder = k_text_w4a8_file;
+    } else {
+      fail("quant", value, "text must be one of int8 int4 w4a8");
+    }
   } else {
     fail("quant", value, "unknown part '" + part + "' (must be one of dit attn attn-dense attn-sparse vae-video-enc vae-video-dec text)");
   }
@@ -270,7 +281,7 @@ bool apply_model_option(Options& options, std::string_view key, std::string_view
     set_path(options.checkpoint, key, value);
     if (!prev.empty() && options.checkpoint != prev && !state.has_knots) options.pack.knots.clear();
   } else if (key == "models") { set_path(options.models, key, value); options.has_explicit_models = true; }
-  else if (key == "text-encoder") set_path(options.text_encoder, key, value);
+  else if (key == "text-encoder") { set_path(options.text_encoder, key, value); options.has_explicit_text_encoder = true; }
   else if (key == "video-vae") { set_path(options.video_vae, key, value); options.has_explicit_video_vae = true; }
   else if (key == "video-vae-decode") {
     set_path(options.video_vae_decode, key, value);
@@ -526,6 +537,25 @@ std::filesystem::path find_default_checkpoint(const std::filesystem::path& model
   if (models_dir.empty()) return {};
   const parse::ModelRoot root{models_dir, "explicit"};
   return find_default_checkpoint(std::span<const parse::ModelRoot>(&root, 1), prefer_nvfp4);
+}
+
+std::filesystem::path find_default_text_encoder(std::span<const parse::ModelRoot> roots) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  for (const std::string_view name : {k_text_w4a8_file, k_text_int8_file}) {
+    for (const parse::ModelRoot& rt : roots) {
+      if (rt.dir.empty()) continue;
+      const fs::path cand = rt.dir / "text_encoders" / name;
+      if (fs::is_regular_file(cand, ec) && !ec) return cand;
+    }
+  }
+  return k_text_int8_file;
+}
+
+std::filesystem::path find_default_text_encoder(const std::filesystem::path& models_dir) {
+  if (models_dir.empty()) return k_text_int8_file;
+  const parse::ModelRoot root{models_dir, "explicit"};
+  return find_default_text_encoder(std::span<const parse::ModelRoot>(&root, 1));
 }
 
 std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> roots) {

@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -45,13 +46,17 @@ inline constexpr int k_vision_pieces_w4 = 5;
 inline constexpr int k_w4_group = 32;
 inline constexpr int k_mlp_chunk = 4096;
 
-enum class WeightPrecision : std::uint8_t { int8, int4 };
+enum class WeightPrecision : std::uint8_t { int8, int4, w4a8 };
 
 struct Host {
   std::unique_ptr<Pinned> region;
   Pieces pieces;
   WeightPrecision precision = WeightPrecision::int8;
   int vision_piece_count = vision_pieces;
+  int w4a8_group_size = linear::int4::default_group_size;
+  int w4a8_rank = linear::int4::default_rank;
+  bool w4a8_has_smooth = true;
+  bool w4a8_weights_prepared = true;
 
   bool is_pinned() const { return region && region->is_pinned(); }
   std::byte* data() const { return region ? region->data() : nullptr; }
@@ -74,6 +79,11 @@ struct LayerW4 {
   const __nv_bfloat16 *ln1 = nullptr, *ln2 = nullptr, *q_norm = nullptr, *k_norm = nullptr;
 };
 
+struct LayerW4A8 {
+  linear::Weight qkv, o, gate_up, down;
+  const __nv_bfloat16 *ln1 = nullptr, *ln2 = nullptr, *q_norm = nullptr, *k_norm = nullptr;
+};
+
 struct VisionBlock {
   linear::Weight qkv, proj, fc1, fc2;
   const __nv_bfloat16 *norm1_w = nullptr, *norm1_b = nullptr, *norm2_w = nullptr, *norm2_b = nullptr;
@@ -91,11 +101,32 @@ struct Vision {
   Merger deepstack[3], merger;
 };
 
-Host load(const Safetensors& checkpoint);
+struct W4A8ExportOptions {
+  int group_size = linear::int4::default_group_size;
+  int rank = linear::int4::default_rank;
+  float clip_w = 0.0f;
+  float smooth_alpha = 0.5f;
+  float gamma = 1.0f;
+  float damping = 0.01f;
+  int iters = 3;
+  bool diag_gptq = true;
+  bool use_smooth = true;
+  std::filesystem::path act_scales;
+  std::filesystem::path hessians_dir;
+};
+
+bool is_qwen3vl_checkpoint(const Safetensors& checkpoint);
+bool is_w4a8_checkpoint(const Safetensors& checkpoint);
+Host load(const Safetensors& checkpoint, bool allow_pin = true);
 Host load_w4(const Safetensors& checkpoint, const std::filesystem::path& checkpoint_path = {});
-std::size_t layer_slot_bytes(WeightPrecision precision);
+Host load_w4a8(const Safetensors& checkpoint, bool allow_pin = true);
+void export_w4a8(const std::filesystem::path& checkpoint, const std::filesystem::path& out_path, cudaStream_t stream,
+                 const W4A8ExportOptions& opts = {});
+std::size_t layer_slot_bytes(WeightPrecision precision, int w4a8_group_size = linear::int4::default_group_size,
+                             int w4a8_rank = linear::int4::default_rank, bool w4a8_has_smooth = true);
 Layer layer_at(const std::byte* slot);
 LayerW4 layer_w4_at(const std::byte* slot);
+LayerW4A8 layer_w4a8_at(const std::byte* slot, int group_size, int rank, bool has_smooth, bool prepared = true);
 Vision vision_at(std::span<const std::byte* const> slot_ptrs);
 Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2);
 
@@ -151,7 +182,7 @@ struct Close {
 
 WeightPrecision default_precision();
 std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, const std::filesystem::path& tokenizer,
-                                     WeightPrecision precision);
+                                     WeightPrecision precision, bool allow_pin = true);
 std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, const std::filesystem::path& tokenizer);
 
 void set_vram_budget(Encoder& encoder, std::size_t bytes);
@@ -188,6 +219,8 @@ void scatter(Scatter op, float* h, const __nv_bfloat16* features, const std::int
              cudaStream_t stream);
 linear::Coded rms_norm_quantize_int8(const float* h, const __nv_bfloat16* weight, int rows, float eps, void* memory,
                                      cudaStream_t stream);
+void rms_norm_f32_to_bf16(const float* h, const __nv_bfloat16* weight, int rows, float eps, __nv_bfloat16* out,
+                          cudaStream_t stream);
 void add_residual(float* h, const __nv_bfloat16* delta, std::size_t count, cudaStream_t stream);
 void to_bf16(const float* h, __nv_bfloat16* out, std::size_t count, cudaStream_t stream);
 void unpack_w4_to_i8(const std::uint8_t* codes, const std::uint16_t* params, int rows, int cols, std::int8_t* out,
@@ -196,6 +229,9 @@ void reduce_prompt_attn(const __nv_bfloat16* clip_qkv, const __nv_bfloat16* pref
                         int prompt_begin, float* out_attn, cudaStream_t stream);
 void forward_lm_layer(nn::Ctx& c, int index, const Layer& w, const Rows& rows, float* h, __nv_bfloat16* prefix_kv,
                       const AttnCapture* capture = nullptr, int attn_chunk = k_mlp_chunk,
+                      int mlp_chunk_rows = k_mlp_chunk, bool is_single_kv_slot = false);
+void forward_lm_layer(nn::Ctx& c, int index, const LayerW4A8& w, const Rows& rows, float* h, __nv_bfloat16* prefix_kv,
+                      bool weights_prepared = true, const AttnCapture* capture = nullptr, int attn_chunk = k_mlp_chunk,
                       int mlp_chunk_rows = k_mlp_chunk, bool is_single_kv_slot = false);
 
 struct Span {
@@ -217,6 +253,32 @@ void run_vision_pieces(Ring& ring, int v_pieces, std::span<const Span> spans, vo
                        int max_chunk_patches, cudaStream_t stream);
 
 namespace detail {
+
+inline float bf16_to_f32(const __nv_bfloat16& v) noexcept {
+  const std::uint16_t bits = static_cast<__nv_bfloat16_raw>(v).x;
+  const std::uint32_t u = std::uint32_t(bits) << 16;
+  float f = 0.0f;
+  std::memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+inline __nv_bfloat16 f32_to_bf16(float f) noexcept {
+  std::uint32_t u = 0;
+  std::memcpy(&u, &f, sizeof(u));
+  if ((u & 0x7fffffffu) <= 0x7f800000u) u += 0x7fffu + ((u >> 16) & 1u);
+  __nv_bfloat16_raw raw{};
+  raw.x = static_cast<std::uint16_t>(u >> 16);
+  return __nv_bfloat16(raw);
+}
+
+struct ActObserver {
+  void (*observe)(void* ctx, int layer, int proj_idx, const __nv_bfloat16* x, int rows, int cols,
+                  cudaStream_t stream) = nullptr;
+  void* ctx = nullptr;
+};
+
+void accumulate_col_sq_bf16(const __nv_bfloat16* x, int rows, int cols, double* sum_sq, cudaStream_t stream);
+void set_act_observer(Encoder& encoder, ActObserver observer);
 
 inline bool source_uses_mmap(const ByteSource& src) noexcept {
   return !src.file || src.file->direct_align_bytes() == 0 || src.file->is_cached(src.offset_bytes, src.bytes);

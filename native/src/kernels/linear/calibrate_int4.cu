@@ -507,28 +507,31 @@ Calibrator::Calibrator(int max_n, int max_k, int rank, CalibrateOptions opts)
       max_n_(max_n),
       max_k_(max_k),
       rank_(rank),
-      q_(std::min(rank + k_svd_oversample, std::min(max_n, max_k))) {
+      q_(rank > 0 ? std::min(rank + k_svd_oversample, std::min(max_n, max_k)) : 0) {
   const int max_nk = std::max(max_n_, max_k_);
   const int max_groups_256 = std::max(1, max_k_ / 256);
   const std::size_t hinv_f64_bytes = std::size_t(max_groups_256) * 256 * 256 * sizeof(double);
   blas_ws_bytes_ = std::max<std::size_t>(32ull << 20, hinv_f64_bytes);
-  const bool need_best = opts_.iters > 1;
+  const bool need_svd = rank_ > 0;
+  const bool need_best = need_svd && opts_.iters > 1;
   auto layout = [&](Bump& b) {
-    d_r_ = b.alloc<float>(std::size_t(max_nk) * q_);
-    d_y_ = b.alloc<float>(std::size_t(max_n_) * q_);
-    d_q_ = b.alloc<float>(std::size_t(max_n_) * q_);
-    d_z_ = b.alloc<float>(std::size_t(max_k_) * q_);
-    d_b_ = b.alloc<float>(std::size_t(q_) * max_k_);
-    d_small_ = b.alloc<float>(std::size_t(q_ * q_ + q_ * rank_ + rank_ * q_));
-    d_up_f32_ = b.alloc<float>(std::size_t(max_n_) * rank_);
-    d_dn_f32_ = b.alloc<float>(std::size_t(rank_) * max_k_);
+    if (need_svd) {
+      d_r_ = b.alloc<float>(std::size_t(max_nk) * q_);
+      d_y_ = b.alloc<float>(std::size_t(max_n_) * q_);
+      d_q_ = b.alloc<float>(std::size_t(max_n_) * q_);
+      d_z_ = b.alloc<float>(std::size_t(max_k_) * q_);
+      d_b_ = b.alloc<float>(std::size_t(q_) * max_k_);
+      d_small_ = b.alloc<float>(std::size_t(q_ * q_ + q_ * rank_ + rank_ * q_));
+      d_up_f32_ = b.alloc<float>(std::size_t(max_n_) * rank_);
+      d_dn_f32_ = b.alloc<float>(std::size_t(rank_) * max_k_);
+      d_rnorm_ = b.alloc<float>(std::size_t(rank_));
+      d_dn_raw_ = b.alloc<__nv_bfloat16>(std::size_t(rank_) * max_k_);
+    }
     d_wrms_ = b.alloc<float>(std::size_t(max_k_));
     d_hweight_ = b.alloc<float>(std::size_t(max_k_));
-    d_rnorm_ = b.alloc<float>(std::size_t(rank_));
     d_hinv_f32_ = b.alloc<float>(std::size_t(max_groups_256) * 256 * 256);
     d_err_ = b.alloc<double>(1);
     d_wscale_nk_ = b.alloc<__half>(std::size_t(max_n_) * (max_k_ / 64));
-    d_dn_raw_ = b.alloc<__nv_bfloat16>(std::size_t(rank_) * max_k_);
     if (need_best) {
       d_best_qw_ = b.alloc<std::uint8_t>(std::size_t(max_n_) * (max_k_ / 2));
       d_best_ws_ = b.alloc<__half>(std::size_t(max_n_) * (max_k_ / 64));
@@ -586,20 +589,25 @@ double Calibrator::compute_weighted_mse(const float* res_fp32, const float* hwei
 
 Calibrator::RawDeviceOut Calibrator::calibrate_layer(float* w_fp32, const __nv_bfloat16* x_rms_bf16, int n, int k,
                                                      int layer_idx, const Weight& heap_out, cudaStream_t stream) {
-  const int rank = heap_out.rank > 0 ? heap_out.rank : rank_;
+  const int rank = heap_out.rank >= 0 ? heap_out.rank : rank_;
   if (rank > rank_) throw std::runtime_error("calibrate_int4: layer rank exceeds calibrator max rank");
   if (n > max_n_ || k > max_k_) throw std::runtime_error("calibrate_int4: layer shape exceeds calibrator max dims");
   const int grp = heap_out.group_size > 0 ? heap_out.group_size : opts_.group_size;
   if (grp != 64 && grp != 128 && grp != 256)
     throw std::runtime_error("calibrate_int4: unsupported group_size " + std::to_string(grp));
   if (k % grp != 0) throw std::runtime_error("calibrate_int4: k not divisible by group_size");
-  const int q = std::min(rank + k_svd_oversample, std::min(n, k));
+  const int q = rank > 0 ? std::min(rank + k_svd_oversample, std::min(n, k)) : 0;
 
   auto* smooth_dev = const_cast<__nv_bfloat16*>(heap_out.smooth_scale);
-  calib::col_rms_f32_kernel<<<blocks_for(k, 256), 256, 0, stream>>>(w_fp32, d_wrms_, n, k);
-  build_smooth_kernel<<<blocks_for(k, 256), 256, 0, stream>>>(x_rms_bf16, d_wrms_, smooth_dev, k, opts_.alpha);
-  apply_smooth_weight_kernel<<<blocks_for(std::size_t(n) * k, 256), 256, 0, stream>>>(w_fp32, smooth_dev, n, k);
-  const bool use_hessian = opts_.gamma > 0.f;
+  const bool use_smooth = (x_rms_bf16 != nullptr && smooth_dev != nullptr);
+  if (use_smooth) {
+    calib::col_rms_f32_kernel<<<blocks_for(k, 256), 256, 0, stream>>>(w_fp32, d_wrms_, n, k);
+    build_smooth_kernel<<<blocks_for(k, 256), 256, 0, stream>>>(x_rms_bf16, d_wrms_, smooth_dev, k, opts_.alpha);
+    apply_smooth_weight_kernel<<<blocks_for(std::size_t(n) * k, 256), 256, 0, stream>>>(w_fp32, smooth_dev, n, k);
+  } else {
+    smooth_dev = nullptr;
+  }
+  const bool use_hessian = use_smooth && (opts_.gamma > 0.f);
   const float* hweight_ptr = nullptr;
   if (use_hessian) {
     build_hessian_weight_kernel<<<1, 256, 0, stream>>>(x_rms_bf16, smooth_dev, d_hweight_, k, opts_.gamma,
@@ -616,17 +624,7 @@ Calibrator::RawDeviceOut Calibrator::calibrate_layer(float* w_fp32, const __nv_b
     CUDA_CHECK(cudaGetLastError());
   }
 
-  calib::SvdBuffers s{.d_r = d_r_,
-                      .d_y = d_y_,
-                      .d_q = d_q_,
-                      .d_z = d_z_,
-                      .d_b = d_b_,
-                      .d_gram = d_small_,
-                      .d_u_sc = d_small_ + std::size_t(q) * q,
-                      .d_v_sc = d_small_ + std::size_t(q) * q + std::size_t(q) * rank,
-                      .d_blas_ws = d_blas_ws_,
-                      .blas_ws_bytes = blas_ws_bytes_};
-  auto* up_dev = const_cast<__nv_bfloat16*>(heap_out.lora_up);
+  auto* up_dev = rank > 0 ? const_cast<__nv_bfloat16*>(heap_out.lora_up) : nullptr;
   auto* qw_dev = static_cast<std::uint8_t*>(heap_out.codes);
 
   auto quantize_step = [&](bool update_residual) {
@@ -643,6 +641,27 @@ Calibrator::RawDeviceOut Calibrator::calibrate_layer(float* w_fp32, const __nv_b
 
   last_iter_errors_.clear();
   last_best_error_ = 0.0;
+
+  if (rank == 0) {
+    quantize_step(false);
+    prepare_weight(d_wscale_nk_, nullptr, smooth_dev, heap_out, stream);
+    return RawDeviceOut{.q_weight = qw_dev,
+                        .w_scale_nk = d_wscale_nk_,
+                        .lora_up = nullptr,
+                        .lora_down_raw = nullptr,
+                        .smooth_scale = smooth_dev};
+  }
+
+  calib::SvdBuffers s{.d_r = d_r_,
+                      .d_y = d_y_,
+                      .d_q = d_q_,
+                      .d_z = d_z_,
+                      .d_b = d_b_,
+                      .d_gram = d_small_,
+                      .d_u_sc = d_small_ + std::size_t(q) * q,
+                      .d_v_sc = d_small_ + std::size_t(q) * q + std::size_t(q) * rank,
+                      .d_blas_ws = d_blas_ws_,
+                      .blas_ws_bytes = blas_ws_bytes_};
 
   run_randomized_svd(w_fp32, up_dev, n, k, rank, q, use_hessian, layer_idx, k_svd_niter, 0, s, stream);
   sgemm_rm(false, false, n, k, rank, -1.f, d_up_f32_, rank, d_dn_f32_, k, 1.f, w_fp32, k, false, d_blas_ws_,

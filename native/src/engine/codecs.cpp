@@ -172,6 +172,15 @@ struct Codecs::Impl {
         tokenizer_dir(find_tokenizer(p)),
         vram_budget(p.vram_budget.value_or(parse::default_vram_budget_bytes())),
         is_preload_codecs(p.is_preload_codecs.value_or(parse::default_preload_codecs())) {
+    std::error_code ec;
+    if (paths.text_precision != text_encoder::WeightPrecision::w4a8 && !paths.text_encoder.empty() &&
+        std::filesystem::is_regular_file(paths.text_encoder, ec) && !ec) {
+      try {
+        if (text_encoder::is_w4a8_checkpoint(Safetensors(paths.text_encoder)))
+          paths.text_precision = text_encoder::WeightPrecision::w4a8;
+      } catch (const std::exception&) {
+      }
+    }
     if (can_keep_resident()) preload_all();
   }
 
@@ -253,9 +262,11 @@ struct Codecs::Impl {
       std::lock_guard<std::mutex> lock(state_mu);
       any_resident = text || video_enc || video_dec || image_dec || audio || audio_dec;
     }
-    const std::size_t min_total = paths.is_text_int4 ? (std::size_t(40) << 30) : (std::size_t(36) << 30);
+    const bool text_is_w4 = paths.text_precision == text_encoder::WeightPrecision::int4 ||
+                            paths.text_precision == text_encoder::WeightPrecision::w4a8;
+    const std::size_t min_total = text_is_w4 ? (std::size_t(40) << 30) : (std::size_t(36) << 30);
     const std::size_t min_avail =
-        !any_resident ? (paths.is_text_int4 ? (std::size_t(24) << 30) : (std::size_t(12) << 30))
+        !any_resident ? (text_is_w4 ? (std::size_t(24) << 30) : (std::size_t(12) << 30))
                       : ResidencyPolicy::k_resident_floor;
     return total > min_total && avail >= min_avail;
   }
@@ -277,9 +288,7 @@ struct Codecs::Impl {
       std::lock_guard<std::mutex> lock(state_mu);
       if (text) return *text;
     }
-    auto loaded = text_encoder::open(
-        paths.text_encoder, tokenizer_dir,
-        paths.is_text_int4 ? text_encoder::WeightPrecision::int4 : text_encoder::WeightPrecision::int8);
+    auto loaded = text_encoder::open(paths.text_encoder, tokenizer_dir, paths.text_precision, can_keep_resident());
     text_encoder::set_vram_budget(*loaded, vram_budget);
     std::lock_guard<std::mutex> lock(state_mu);
     if (!text) set_text(std::move(loaded));
@@ -782,7 +791,7 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
 
   std::size_t text_need = 0;
   if (need_prompt) {
-    const auto prec = impl_->paths.is_text_int4 ? text_encoder::WeightPrecision::int4 : text_encoder::WeightPrecision::int8;
+    const auto prec = impl_->paths.text_precision;
     if (g.is_remake) {
       text_need = text_encoder::estimate_vram_bytes(prec, 512, 0, 0, impl_->vram_budget, false);
     } else {

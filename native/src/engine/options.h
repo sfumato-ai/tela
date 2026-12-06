@@ -6,6 +6,7 @@
 #include "gpu/profile.h"
 #include "lora/lora.h"
 #include "models/h3/refmod.h"
+#include "models/qwen3vl/qwen3vl.h"
 #include "plan/plan.h"
 
 #include <filesystem>
@@ -16,6 +17,8 @@
 
 namespace h3::engine {
 
+inline constexpr std::string_view k_text_int8_file = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
+inline constexpr std::string_view k_text_w4a8_file = "qwen3vl_32b_minimax_h3_int4.safetensors";
 inline constexpr std::string_view k_vae_fp16_file = "minimax_h3_video_vae_fp16.safetensors";
 inline constexpr std::string_view k_vae_int8_file = "minimax_h3_video_vae_int8_convrot.safetensors";
 inline constexpr std::string_view k_ostris_image_vae_file = "ostris_h3_image_vae_fp16.safetensors";
@@ -27,7 +30,7 @@ enum class WindowBlend : std::uint8_t { auto_, average, pin };
 struct Options {
   std::filesystem::path checkpoint;
   std::filesystem::path models;
-  std::filesystem::path text_encoder = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
+  std::filesystem::path text_encoder = k_text_int8_file;
   std::filesystem::path video_vae = k_vae_fp16_file;
   std::filesystem::path video_vae_decode = k_vae_int8_file;
   std::filesystem::path image_vae = "auto";
@@ -42,7 +45,7 @@ struct Options {
   bool is_cache = true;
   bool is_vae_encode_int8 = true;
   vae::DecodePrecision vae_decode_precision = vae::DecodePrecision::int8;
-  bool is_text_int4 = false;
+  text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;
   bool is_preload_codecs = false;
   std::size_t vram_budget = 0;
   int window_frames = 0;
@@ -67,6 +70,8 @@ struct Options {
   bool has_explicit_cfg = false;
   bool has_explicit_video_vae = false;
   bool has_explicit_image_vae = false;
+  bool has_explicit_text_encoder = false;
+  bool has_explicit_text_precision = false;
   bool has_explicit_megapixels = false;
   bool has_explicit_vram_budget = false;
   bool has_explicit_preload_codecs = false;
@@ -84,6 +89,10 @@ std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir =
 std::filesystem::path find_default_checkpoint(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4 = false);
 
 std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir, bool prefer_nvfp4 = false);
+
+std::filesystem::path find_default_text_encoder(std::span<const parse::ModelRoot> roots);
+
+std::filesystem::path find_default_text_encoder(const std::filesystem::path& models_dir);
 
 std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> roots);
 

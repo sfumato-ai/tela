@@ -200,8 +200,13 @@ int main() {
             "step-cache=reuse keeps explicit reuse_blocks");
     require(parse({"step-cache=reuse", "step-cache=off"}).attention.reuse_blocks == 0,
             "step-cache=off resets reuse_blocks to 0");
-    require(!base.is_text_int4 && parse({"quant=text=int4"}).is_text_int4 && !parse({"quant=text=int4", "quant=text=int8"}).is_text_int4,
-            "quant=text=int4|int8 toggles text precision with int8 default");
+    require(base.text_precision == h3::text_encoder::WeightPrecision::int8 &&
+                parse({"quant=text=int4"}).text_precision == h3::text_encoder::WeightPrecision::int4 &&
+                parse({"quant=text=w4a8"}).text_precision == h3::text_encoder::WeightPrecision::w4a8 &&
+                parse({"quant=text=w4a8"}).text_encoder == engine::k_text_w4a8_file &&
+                parse({"text-encoder=custom.safetensors", "quant=text=w4a8"}).text_encoder == "custom.safetensors" &&
+                parse({"quant=text=int4", "quant=text=int8"}).text_precision == h3::text_encoder::WeightPrecision::int8,
+            "quant=text=int8|int4|w4a8 toggles text precision and default checkpoint");
     require(base.codec_opsd.mode == engine::RefTokensMode::full && !base.codec_opsd.is_enabled, "ref-tokens defaults to full");
     {
       const engine::Options c1 = parse({"ref-tokens=codec:0.5"});

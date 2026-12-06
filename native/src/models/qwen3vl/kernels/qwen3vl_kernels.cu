@@ -103,6 +103,76 @@ rms_norm_quantize_int8_kernel(const float* __restrict__ x, const __nv_bfloat16* 
   l2::st16<l2::Evict::first>(codes + std::size_t(row) * hidden + col, *reinterpret_cast<const uint4*>(out), pf);
 }
 
+// 10 warps = 320 threads x 16 elems = hidden(5120); single pass over FP32 h, 40 B SMEM, 0 spills.
+__global__ void __launch_bounds__(320, 4)
+rms_norm_f32_to_bf16_kernel(const float* __restrict__ x, const __nv_bfloat16* __restrict__ weight, float eps,
+                            __nv_bfloat16* __restrict__ out) {
+  static_assert(hidden == 320 * 16);
+  constexpr int k_warps = 10;
+  __shared__ float warp_red[k_warps];
+
+  const int row = int(blockIdx.x);
+  const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+  const int col = tid * 16;
+  const std::uint64_t pf = l2::policy<l2::Evict::first>();
+  const std::uint64_t pl = l2::policy<l2::Evict::last>();
+
+  const float* row_in = x + std::size_t(row) * hidden + col;
+  float v[16];
+  float ss = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint4 raw = l2::ld_stream<l2::Evict::first>(row_in + i * 4, pf);
+    const float4 f = *reinterpret_cast<const float4*>(&raw);
+    v[4 * i + 0] = f.x;
+    v[4 * i + 1] = f.y;
+    v[4 * i + 2] = f.z;
+    v[4 * i + 3] = f.w;
+    ss = fmaf(f.x, f.x, ss);
+    ss = fmaf(f.y, f.y, ss);
+    ss = fmaf(f.z, f.z, ss);
+    ss = fmaf(f.w, f.w, ss);
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+  if (lane == 0) warp_red[warp] = ss;
+  __syncthreads();
+  float tot = 0.0f;
+#pragma unroll
+  for (int w = 0; w < k_warps; ++w) tot += warp_red[w];
+  const float inv = rsqrtf(tot * (1.0f / float(hidden)) + eps);
+
+  const uint4 w0 = l2::ld_cached<l2::Evict::last>(weight + col, pl);
+  const uint4 w1 = l2::ld_cached<l2::Evict::last>(weight + col + 8, pl);
+  const auto* wp0 = reinterpret_cast<const __nv_bfloat162*>(&w0);
+  const auto* wp1 = reinterpret_cast<const __nv_bfloat162*>(&w1);
+  uint4 o0, o1;
+  auto* op0 = reinterpret_cast<__nv_bfloat162*>(&o0);
+  auto* op1 = reinterpret_cast<__nv_bfloat162*>(&o1);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 f0 = __bfloat1622float2(wp0[i]);
+    const float2 f1 = __bfloat1622float2(wp1[i]);
+    op0[i] = __floats2bfloat162_rn(v[2 * i] * inv * f0.x, v[2 * i + 1] * inv * f0.y);
+    op1[i] = __floats2bfloat162_rn(v[8 + 2 * i] * inv * f1.x, v[8 + 2 * i + 1] * inv * f1.y);
+  }
+  __nv_bfloat16* row_out = out + std::size_t(row) * hidden + col;
+  l2::st16<l2::Evict::first>(row_out, o0, pf);
+  l2::st16<l2::Evict::first>(row_out + 8, o1, pf);
+}
+
+__global__ void accumulate_col_sq_bf16_kernel(const __nv_bfloat16* __restrict__ x, int rows, int cols,
+                                              double* __restrict__ sum_sq) {
+  const int col = int(blockIdx.x) * k_block_threads + int(threadIdx.x);
+  if (col >= cols) return;
+  double acc = 0.0;
+  for (int r = 0; r < rows; ++r) {
+    const double v = double(__bfloat162float(x[std::size_t(r) * cols + col]));
+    acc += v * v;
+  }
+  sum_sq[col] += acc;
+}
+
 __global__ void add_residual_bf16_kernel(float* h, const __nv_bfloat16* delta, std::size_t vecs) {
   const std::size_t i = std::size_t(blockIdx.x) * k_block_threads + threadIdx.x;
   if (i >= vecs) return;
@@ -346,6 +416,23 @@ linear::Coded rms_norm_quantize_int8(const float* h, const __nv_bfloat16* weight
     CUDA_CHECK(cudaGetLastError());
   }
   return out.view();
+}
+
+void rms_norm_f32_to_bf16(const float* h, const __nv_bfloat16* weight, int rows, float eps, __nv_bfloat16* out,
+                          cudaStream_t stream) {
+  if (rows <= 0) return;
+  rms_norm_f32_to_bf16_kernel<<<rows, 320, 0, stream>>>(h, weight, eps, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+namespace detail {
+
+void accumulate_col_sq_bf16(const __nv_bfloat16* x, int rows, int cols, double* sum_sq, cudaStream_t stream) {
+  if (rows <= 0 || cols <= 0) return;
+  accumulate_col_sq_bf16_kernel<<<blocks_for(cols, k_block_threads), k_block_threads, 0, stream>>>(x, rows, cols, sum_sq);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 }
 
 void add_residual(float* h, const __nv_bfloat16* delta, std::size_t count, cudaStream_t stream) {
