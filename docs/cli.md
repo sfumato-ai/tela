@@ -359,7 +359,21 @@ tela render \
 
 ## Persistent Server · `tela serve`
 
-`tela serve` keeps DiT weights, codecs, and the Qwen3-VL `<Picture 1..N>` KV prefix cache warm across requests with `0 MiB` VRAM drift over 10 renders. `POST /free` reclaims `12.69 GiB` on demand and restores in `473 ms`. Requests execute serially on the bound GPU and return synchronous JSON.
+`tela serve` keeps DiT weights, codecs, and the Qwen3-VL `<Picture 1..N>` KV prefix cache warm across requests with `0 MiB` VRAM drift over 10 renders. It exposes an OpenAI-compatible `/v1/*` HTTP API alongside `/health` and `/free` (`POST /free` reclaims `12.69 GiB` on demand and restores in `473 ms`). All endpoints route through one internal render handler and serialize GPU execution cleanly.
+
+| Method & Path | Mode | Purpose |
+|---|---|---|
+| `GET /health` | sync | Server status (`status: "ok"`, `version`, GPU, VRAM, render & video queue counts) |
+| `POST /free` | sync | Unload/park VRAM on demand while keeping the process alive |
+| `GET /v1/models` | sync | List installed H3/Viggle `.safetensors` checkpoints in `$TELA_MODELS/diffusion_models/` |
+| `GET /v1/models/{id}` | sync | Inspect a single installed checkpoint card |
+| `POST /v1/images/generations` | sync | OpenAI image generation (`prompt`, `size`, `model`, `response_format` `b64_json`/`url`, `seed`, `steps`, `cfg`, `quant`) |
+| `POST /v1/images/edits` | sync | Multipart or JSON (`image`/`ref` data URI or file) reference-conditioned image edit |
+| `POST /v1/videos` | async (`202`) | Enqueue video render job (JSON or multipart); returns `{"id":"vid_...","object":"video","status":"queued",...}` |
+| `GET /v1/videos/{id}` | sync | Poll async video job `status`, live `progress` (`0..100`), `elapsed_s`, and `error` |
+| `GET /v1/videos/{id}/content` | sync | Stream completed `video/mp4` bytes |
+| `DELETE /v1/videos/{id}` | sync | Remove a completed, failed, or queued video job and delete its temporary MP4 |
+| `POST /render` *(deprecated)* | sync | 1-release compatibility shim forwarding into the same handler (`Deprecation: true` header) |
 
 ```bash
 tela serve \
@@ -369,20 +383,29 @@ tela serve \
   --listen 127.0.0.1:8765
 
 curl -s http://127.0.0.1:8765/health
-# -> {"ok":true,"ready":true,"abi_version":2,"gpu":"NVIDIA GeForce RTX 4090","vram_free_mb":12379,"vram_total_mb":24564,"preload_codecs":true,"renders":0}
+curl -s http://127.0.0.1:8765/v1/models
 
-curl -s -X POST http://127.0.0.1:8765/render -H "Content-Type: application/json" -d '{
-  "refs": ["/abs/sheet.png:0.92mp", "/abs/guide.mp4"],
-  "prompt": "Replace the person in <Video 1> with the woman from <Picture 1>, preserving motion and lighting.",
-  "size": "0.92mp", "seed": -1, "audio": "forced", "crf": 16, "pix_fmt": "yuv420p", "out": "/abs/out.mp4"
-}'
-# -> {"ok":true,"out":"/abs/out.mp4","wall_ms":38940.0,"dit_ms":33560.0,"encode_ms":1820.0,"pack_ms":12.4,"restore_ms":0.0,"sample_ms":33560.0,"decode_ms":2730.0,"io_ms":818.0,"cache_hit":false,"frames":73,"width":736,"height":1312,"audio_samples":144000,"audio_rate":48000}
+# Synchronous image generation (b64_json)
+curl -s -X POST http://127.0.0.1:8765/v1/images/generations \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"Sunlit Milanese cafe portrait, 35mm f/1.8","size":"736x1024","seed":42,"response_format":"b64_json"}'
+
+# Multipart image edit
+curl -s -X POST http://127.0.0.1:8765/v1/images/edits \
+  -F "image=@face.png" -F "prompt=Golden-hour studio portrait of <Picture 1>" -F "size=736x1024"
+
+# Async video lifecycle (POST -> poll GET -> download /content -> DELETE)
+JOB_ID=$(curl -s -X POST http://127.0.0.1:8765/v1/videos \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"Ocean waves at golden hour","size":"736x1024","frames":73,"audio":"generate","seed":42}' | jq -r .id)
+curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID"
+curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID/content" -o out.mp4
+curl -s -X DELETE "http://127.0.0.1:8765/v1/videos/$JOB_ID"
 
 curl -s -X POST http://127.0.0.1:8765/free
-# -> {"ok":true,"vram_free_mb":24100,"vram_total_mb":24564}
 ```
 
-`tela serve` accepts `--crf <0..51>` and `--pix-fmt <yuv420p|yuv444p>` as server-wide `.mp4` defaults (falling back to `$TELA_CRF` / `16` and `yuv420p`), overridable per request via top-level JSON `"crf"` and `"pix_fmt"`.
+`tela serve` accepts `--crf <0..51>` and `--pix-fmt <yuv420p|yuv444p>` as server-wide `.mp4` defaults (falling back to `$TELA_CRF` / `16` and `yuv420p`), overridable per request via JSON `"crf"` and `"pix_fmt"`. A thin zero-dependency ComfyUI custom node pack talking to `/v1/*` lives in [`comfyui/`](../comfyui/README.md).
 
 ---
 

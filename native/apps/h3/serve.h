@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/os.h"
 #include "core/parse.h"
 #include "engine/media.h"
 #include "h3/engine.h"
@@ -8,18 +9,31 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <charconv>
+#include <chrono>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -27,6 +41,10 @@
 namespace h3::cli {
 
 using parse::ascii_lower;
+
+inline constexpr std::size_t k_max_video_jobs = 64;
+inline constexpr std::size_t k_max_image_artifacts = 32;
+inline constexpr int k_default_video_fps = 24;
 
 struct ServeConfig {
   std::string host = "127.0.0.1";
@@ -36,14 +54,30 @@ struct ServeConfig {
 };
 
 struct HttpRequest {
-  std::string method, path, body;
+  std::string method, path, content_type, host, body;
   std::size_t content_length = 0;
   bool has_content_length = false;
 };
 
+struct HttpResponse {
+  int status = 200;
+  std::string content_type = "application/json";
+  std::vector<std::pair<std::string, std::string>> headers;
+  std::string body;
+  std::filesystem::path file_path;
+};
+
+struct BadRequest : std::runtime_error {
+  BadRequest(const std::string& message, std::optional<std::string> param_in = std::nullopt, int status_in = 400)
+      : std::runtime_error(message), param(std::move(param_in)), status(status_in) {}
+
+  std::optional<std::string> param;
+  int status = 400;
+};
+
 struct RenderJob {
   std::vector<std::string> refs, options;
-  std::string prompt, prompt_neg, size, audio, sampler, out;
+  std::string prompt, prompt_neg, size, audio, sampler, out, model;
   float cfg = 0.0f;
   int width = 0, height = 0, frames = 0;
   std::uint64_t seed = 0;
@@ -51,10 +85,36 @@ struct RenderJob {
   std::optional<std::string> pix_fmt;
 };
 
+struct RenderResult {
+  std::string out;
+  double wall_ms = 0, dit_ms = 0, encode_ms = 0, pack_ms = 0, restore_ms = 0, sample_ms = 0, decode_ms = 0, io_ms = 0;
+  bool cache_hit = false;
+  int frames = 0, width = 0, height = 0, audio_samples = 0, audio_rate = 0;
+};
+
+using ProgressFn = std::function<void(int)>;
+
+struct RenderBackend {
+  std::function<RenderResult(const RenderJob&, const ProgressFn&)> render;
+  std::function<std::pair<std::uint64_t, std::uint64_t>()> free_vram;
+  std::function<std::pair<std::uint64_t, std::uint64_t>()> vram_mb;
+  std::function<nlohmann::json()> list_models;
+  std::function<void(std::string_view)> warn_sink;
+  std::string gpu_name = "CUDA GPU";
+  std::string default_model = "tela";
+  std::filesystem::path models_dir;
+  std::filesystem::path work_dir;
+  bool preload_codecs = true;
+};
+
 struct SizeSpec { bool is_wh = false; double mp = 0; std::string mp_text; int w = 0, h = 0; };
 struct SheetRef { std::filesystem::path path; double mp = 0; };
 enum class RefKind : std::uint8_t { image, video, audio };
 struct ParsedRef { RefKind kind = RefKind::image; std::filesystem::path path; double mp = 0; std::string guide_mp_text; };
+
+struct MultipartPart {
+  std::string name, filename, content_type, data;
+};
 
 struct OwnedOutput {
   std::vector<std::uint8_t> frames;
@@ -69,9 +129,71 @@ struct OwnedOutput {
   }
 };
 
+struct ScopedTempFiles {
+  std::vector<std::filesystem::path> paths;
+  ScopedTempFiles() = default;
+  ~ScopedTempFiles() noexcept { clear(); }
+  ScopedTempFiles(const ScopedTempFiles&) = delete;
+  ScopedTempFiles& operator=(const ScopedTempFiles&) = delete;
+  ScopedTempFiles(ScopedTempFiles&& o) noexcept : paths(std::move(o.paths)) { o.paths.clear(); }
+  ScopedTempFiles& operator=(ScopedTempFiles&& o) noexcept {
+    if (this != &o) { clear(); paths = std::move(o.paths); o.paths.clear(); }
+    return *this;
+  }
+  void clear() noexcept {
+    for (const auto& p : paths) {
+      std::error_code ec;
+      std::filesystem::remove(p, ec);
+    }
+    paths.clear();
+  }
+};
+
 inline std::uint64_t random_seed() {
   std::random_device rd;
   return std::uniform_int_distribution<std::uint32_t>(1u, 0xFFFFFFFFu)(rd);
+}
+
+inline std::int64_t unix_now() noexcept { return static_cast<std::int64_t>(std::time(nullptr)); }
+
+inline const char* http_reason(int status) noexcept {
+  switch (status) {
+    case 200: return "OK";
+    case 202: return "Accepted";
+    case 400: return "Bad Request";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 409: return "Conflict";
+    case 413: return "Payload Too Large";
+    case 503: return "Service Unavailable";
+    default: return "Internal Server Error";
+  }
+}
+
+inline nlohmann::json openai_error(int status, std::string_view message,
+                                   const std::optional<std::string>& param = std::nullopt) {
+  const char* kind = status == 400 ? "invalid_request_error"
+                     : status == 404 ? "not_found_error"
+                     : status == 409 ? "conflict_error"
+                     : status == 503 ? "server_busy"
+                                     : "server_error";
+  return {{"error", {{"message", message}, {"type", kind},
+                     {"param", param ? nlohmann::json(*param) : nlohmann::json(nullptr)},
+                     {"code", status}}}};
+}
+
+inline HttpResponse json_response(int status, const nlohmann::json& body,
+                                  std::vector<std::pair<std::string, std::string>> headers = {}) {
+  return HttpResponse{status, "application/json", std::move(headers), body.dump(), {}};
+}
+
+inline std::string format_http_head(const HttpResponse& res, std::size_t body_bytes) {
+  std::string out = "HTTP/1.1 " + std::to_string(res.status) + " " + http_reason(res.status) +
+                    "\r\nContent-Type: " + res.content_type +
+                    "\r\nContent-Length: " + std::to_string(body_bytes) + "\r\n";
+  for (const auto& [k, v] : res.headers) out += k + ": " + v + "\r\n";
+  out += "Connection: close\r\n\r\n";
+  return out;
 }
 
 inline bool is_audio_mode_word(std::string_view value) {
@@ -266,6 +388,92 @@ inline std::pair<std::string, int> parse_listen_addr(std::string_view spec) {
   return {host, port};
 }
 
+namespace base64 {
+
+inline std::string encode(std::string_view raw) {
+  static constexpr char k_tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((raw.size() + 2) / 3) * 4);
+  for (std::size_t i = 0; i < raw.size(); i += 3) {
+    const std::uint32_t a = static_cast<unsigned char>(raw[i]);
+    const std::uint32_t b = (i + 1 < raw.size()) ? static_cast<unsigned char>(raw[i + 1]) : 0u;
+    const std::uint32_t c = (i + 2 < raw.size()) ? static_cast<unsigned char>(raw[i + 2]) : 0u;
+    const std::uint32_t triple = (a << 16) | (b << 8) | c;
+    out.push_back(k_tbl[(triple >> 18) & 0x3Fu]);
+    out.push_back(k_tbl[(triple >> 12) & 0x3Fu]);
+    out.push_back((i + 1 < raw.size()) ? k_tbl[(triple >> 6) & 0x3Fu] : '=');
+    out.push_back((i + 2 < raw.size()) ? k_tbl[triple & 0x3Fu] : '=');
+  }
+  return out;
+}
+
+inline std::string decode(std::string_view encoded) {
+  std::string out;
+  out.reserve((encoded.size() / 4) * 3);
+  int val = 0, valb = -8;
+  bool seen_pad = false;
+  for (unsigned char c : encoded) {
+    if (c == ' ' || c == '\r' || c == '\n' || c == '\t') continue;
+    if (c == '=') { seen_pad = true; continue; }
+    if (seen_pad) throw BadRequest("invalid base64 padding", "image");
+    int d = -1;
+    if (c >= 'A' && c <= 'Z') d = c - 'A';
+    else if (c >= 'a' && c <= 'z') d = c - 'a' + 26;
+    else if (c >= '0' && c <= '9') d = c - '0' + 52;
+    else if (c == '+' || c == '-') d = 62;
+    else if (c == '/' || c == '_') d = 63;
+    else throw BadRequest("invalid base64 character", "image");
+    val = (val << 6) | d;
+    valb += 6;
+    if (valb >= 0) {
+      out.push_back(static_cast<char>((val >> valb) & 0xFF));
+      valb -= 8;
+    }
+  }
+  if (out.empty() && !encoded.empty()) throw BadRequest("empty base64 payload", "image");
+  return out;
+}
+
+}
+
+inline std::string sniff_image_ext(std::string_view bytes, std::string_view hint = {}) {
+  if (bytes.size() >= 8 && std::memcmp(bytes.data(), "\x89PNG\r\n\x1a\n", 8) == 0) return ".png";
+  if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xFF &&
+      static_cast<unsigned char>(bytes[1]) == 0xD8 && static_cast<unsigned char>(bytes[2]) == 0xFF) return ".jpg";
+  if (bytes.size() >= 12 && bytes.substr(0, 4) == "RIFF" && bytes.substr(8, 4) == "WEBP") return ".webp";
+  if (bytes.size() >= 2 && bytes.substr(0, 2) == "BM") return ".bmp";
+  if (!hint.empty()) {
+    const std::string ext = ascii_lower(std::filesystem::path(hint).extension().string());
+    if (has_ext(ext, {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".mp4", ".mov", ".mkv", ".webm", ".wav", ".mp3"}))
+      return ext == ".jpeg" ? std::string(".jpg") : ext;
+  }
+  return ".png";
+}
+
+inline void write_binary_file(const std::filesystem::path& path, std::string_view data) {
+  if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+  std::FILE* fp = os::open_file_write(path);
+  if (!fp) throw std::runtime_error("cannot write " + path.string());
+  const bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), fp) == data.size();
+  const bool closed = std::fclose(fp) == 0;
+  if (!ok || !closed) {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    throw std::runtime_error("failed writing " + path.string());
+  }
+}
+
+inline std::string read_binary_file(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in) throw std::runtime_error("cannot read " + path.string());
+  const auto sz = in.tellg();
+  if (sz < 0) throw std::runtime_error("cannot stat " + path.string());
+  std::string out(static_cast<std::size_t>(sz), '\0');
+  in.seekg(0);
+  if (!out.empty() && !in.read(out.data(), sz)) throw std::runtime_error("failed reading " + path.string());
+  return out;
+}
+
 inline HttpRequest parse_http_request(std::string_view raw) {
   const std::size_t hdr_end = raw.find("\r\n\r\n");
   if (hdr_end == std::string_view::npos) throw std::runtime_error("incomplete HTTP headers");
@@ -281,6 +489,7 @@ inline HttpRequest parse_http_request(std::string_view raw) {
   req.method = std::string(req_line.substr(0, sp1));
   std::string_view target = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
   if (const std::size_t q = target.find('?'); q != std::string_view::npos) target = target.substr(0, q);
+  while (target.size() > 1 && target.back() == '/') target.remove_suffix(1);
   req.path = std::string(target);
 
   for (std::size_t pos = line_end == std::string_view::npos ? head.size() : line_end + 2; pos < head.size();) {
@@ -298,10 +507,139 @@ inline HttpRequest parse_http_request(std::string_view raw) {
       if (req.has_content_length) throw std::runtime_error("duplicate Content-Length header");
       if (!read_integer(val, req.content_length)) throw std::runtime_error("invalid Content-Length header");
       req.has_content_length = true;
-    }
+    } else if (name == "content-type") req.content_type = std::string(val);
+    else if (name == "host") req.host = std::string(val);
   }
   req.body = std::string(raw.substr(hdr_end + 4));
   return req;
+}
+
+inline std::vector<MultipartPart> parse_multipart(std::string_view content_type, std::string_view body) {
+  const std::string low_ct = ascii_lower(content_type);
+  const std::size_t bpos = low_ct.find("boundary=");
+  if (bpos == std::string::npos) throw BadRequest("multipart/form-data requires a boundary parameter");
+  std::string_view bsv = content_type.substr(bpos + 9);
+  if (const std::size_t semi = bsv.find(';'); semi != std::string_view::npos) bsv = bsv.substr(0, semi);
+  while (!bsv.empty() && (bsv.front() == ' ' || bsv.front() == '\t')) bsv.remove_prefix(1);
+  while (!bsv.empty() && (bsv.back() == ' ' || bsv.back() == '\t')) bsv.remove_suffix(1);
+  if (bsv.size() >= 2 && bsv.front() == '"' && bsv.back() == '"') bsv = bsv.substr(1, bsv.size() - 2);
+  if (bsv.empty()) throw BadRequest("empty multipart boundary");
+
+  const std::string delim = "--" + std::string(bsv);
+  const std::string next_delim = "\r\n" + delim;
+  std::vector<MultipartPart> parts;
+  std::size_t pos = body.find(delim);
+  if (pos == std::string_view::npos) throw BadRequest("malformed multipart body");
+  pos += delim.size();
+
+  auto extract_param = [](std::string_view hdr, std::string_view key) -> std::string {
+    const std::string needle = std::string(key) + "=";
+    const std::size_t at = ascii_lower(hdr).find(needle);
+    if (at == std::string::npos) return {};
+    std::string_view v = hdr.substr(at + needle.size());
+    if (!v.empty() && v.front() == '"') {
+      v.remove_prefix(1);
+      const std::size_t q = v.find('"');
+      return std::string(q == std::string_view::npos ? v : v.substr(0, q));
+    }
+    const std::size_t semi = v.find(';');
+    return std::string(semi == std::string_view::npos ? v : v.substr(0, semi));
+  };
+
+  while (pos < body.size()) {
+    if (body.substr(pos, 2) == "--") break;
+    if (body.substr(pos, 2) == "\r\n") pos += 2;
+    const std::size_t hdr_end = body.find("\r\n\r\n", pos);
+    if (hdr_end == std::string_view::npos) break;
+    const std::string_view hdrs = body.substr(pos, hdr_end - pos);
+    const std::size_t data_start = hdr_end + 4;
+    const std::size_t end = body.find(next_delim, data_start);
+    if (end == std::string_view::npos) throw BadRequest("unterminated multipart section");
+
+    MultipartPart part;
+    part.data = std::string(body.substr(data_start, end - data_start));
+    for (std::size_t p = 0; p < hdrs.size();) {
+      const std::size_t nl = hdrs.find("\r\n", p);
+      const std::string_view line = nl == std::string_view::npos ? hdrs.substr(p) : hdrs.substr(p, nl - p);
+      p = nl == std::string_view::npos ? hdrs.size() : nl + 2;
+      const std::size_t col = line.find(':');
+      if (col == std::string_view::npos) continue;
+      const std::string hname = ascii_lower(line.substr(0, col));
+      std::string_view hval = line.substr(col + 1);
+      while (!hval.empty() && (hval.front() == ' ' || hval.front() == '\t')) hval.remove_prefix(1);
+      if (hname == "content-disposition") {
+        part.name = extract_param(hval, "name");
+        part.filename = extract_param(hval, "filename");
+      } else if (hname == "content-type") part.content_type = std::string(hval);
+    }
+    if (!part.name.empty()) parts.push_back(std::move(part));
+    pos = end + next_delim.size();
+  }
+  return parts;
+}
+
+inline std::string checkpoint_format_label(std::string_view filename) {
+  const std::string low = ascii_lower(filename);
+  if (low.find("nvfp4") != std::string::npos || low.find("fp4") != std::string::npos) return "NVFP4";
+  if (low.find("w4a4") != std::string::npos) return "W4A4";
+  if (low.find("w4a8") != std::string::npos) return "W4A8";
+  if (low.find("int4") != std::string::npos) return "INT4";
+  if (low.find("int8") != std::string::npos) return "INT8";
+  if (low.find("fp8") != std::string::npos) return "FP8";
+  return "BF16";
+}
+
+inline bool is_tela_checkpoint_name(std::string_view filename) {
+  const std::string low = ascii_lower(filename);
+  if (!low.ends_with(".safetensors") || low.starts_with('.')) return false;
+  return low.find("h3") != std::string::npos || low.find("minimax") != std::string::npos ||
+         low.find("viggle") != std::string::npos;
+}
+
+inline nlohmann::json scan_diffusion_models(const std::filesystem::path& models_dir,
+                                            std::string_view active_model = {}) {
+  namespace fs = std::filesystem;
+  struct Entry { std::string id, format; std::uint64_t bytes = 0; std::int64_t created = 0; };
+  std::vector<Entry> entries;
+  bool seen_active = false;
+  const std::int64_t fallback_ts = unix_now();
+
+  if (!models_dir.empty()) {
+    std::error_code ec;
+    const fs::path diff_dir = models_dir / "diffusion_models";
+    if (fs::is_directory(diff_dir, ec)) {
+      for (const auto& de : fs::directory_iterator(diff_dir, ec)) {
+        std::error_code fec;
+        if (!fs::is_regular_file(de.path(), fec)) continue;
+        const std::string name = de.path().filename().string();
+        if (!is_tela_checkpoint_name(name) && name != active_model) continue;
+        const std::uint64_t sz = fec ? 0ull : static_cast<std::uint64_t>(fs::file_size(de.path(), fec));
+        if (name == active_model) seen_active = true;
+        entries.push_back({name, checkpoint_format_label(name), sz, fallback_ts});
+      }
+    }
+  }
+  if (!active_model.empty() && !seen_active) {
+    entries.push_back({std::string(active_model), checkpoint_format_label(active_model), 0ull, fallback_ts});
+  }
+  std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.id < b.id; });
+  nlohmann::json data = nlohmann::json::array();
+  for (const Entry& e : entries) {
+    data.push_back({{"id", e.id}, {"object", "model"}, {"created", e.created},
+                    {"owned_by", "tela"}, {"format", e.format}, {"bytes", e.bytes}});
+  }
+  return {{"object", "list"}, {"data", std::move(data)}};
+}
+
+inline std::string resolve_model_name(const std::filesystem::path& models_dir, std::string_view requested) {
+  namespace fs = std::filesystem;
+  if (requested.empty() || models_dir.empty()) return std::string(requested);
+  const fs::path diff_dir = models_dir / "diffusion_models";
+  std::error_code ec;
+  if (fs::is_regular_file(diff_dir / requested, ec)) return std::string(requested);
+  const std::string with_ext = std::string(requested) + ".safetensors";
+  if (fs::is_regular_file(diff_dir / with_ext, ec)) return with_ext;
+  return std::string(requested);
 }
 
 namespace detail {
@@ -316,34 +654,34 @@ struct JsonReader {
   std::string req_str(const char* key, const char* desc) const {
     const auto* v = field(key);
     if (!v || !v->is_string() || v->get_ref<const std::string&>().empty())
-      throw std::runtime_error(std::string("render payload requires non-empty '") + key + "' " + desc);
+      throw BadRequest(std::string("render payload requires non-empty '") + key + "' " + desc, key);
     return v->get<std::string>();
   }
   std::optional<std::string> opt_str(const char* key, const char* desc) const {
     const auto* v = field(key);
     if (!v) return std::nullopt;
-    if (!v->is_string()) throw std::runtime_error(std::string("'") + key + "' must be " + desc);
+    if (!v->is_string()) throw BadRequest(std::string("'") + key + "' must be " + desc, key);
     return v->get<std::string>();
   }
   std::optional<int> opt_int(const char* key, int min_v, int max_v) const {
     const auto* v = field(key);
     if (!v) return std::nullopt;
-    if (!v->is_number_integer()) throw std::runtime_error(std::string("'") + key + "' must be an integer");
+    if (!v->is_number_integer()) throw BadRequest(std::string("'") + key + "' must be an integer", key);
     const bool bad = v->is_number_unsigned()
                          ? (v->get<std::uint64_t>() < static_cast<std::uint64_t>(std::max(0, min_v)) ||
                             v->get<std::uint64_t>() > static_cast<std::uint64_t>(max_v))
                          : (v->get<std::int64_t>() < min_v || v->get<std::int64_t>() > max_v);
     if (bad)
-      throw std::runtime_error(std::string("'") + key + "' must be in [" + std::to_string(min_v) + ", " + std::to_string(max_v) + "]");
+      throw BadRequest(std::string("'") + key + "' must be in [" + std::to_string(min_v) + ", " + std::to_string(max_v) + "]", key);
     return v->is_number_unsigned() ? static_cast<int>(v->get<std::uint64_t>()) : static_cast<int>(v->get<std::int64_t>());
   }
   void read_str_array(const char* key, std::vector<std::string>& dst) const {
     const auto* v = field(key);
     if (!v) return;
-    if (!v->is_array()) throw std::runtime_error(std::string("'") + key + "' must be an array of strings");
+    if (!v->is_array()) throw BadRequest(std::string("'") + key + "' must be an array of strings", key);
     for (const auto& item : *v) {
       if (!item.is_string() || item.get_ref<const std::string&>().empty())
-        throw std::runtime_error(std::string("each entry in '") + key + "' must be a non-empty string");
+        throw BadRequest(std::string("each entry in '") + key + "' must be a non-empty string", key);
       dst.push_back(item.get<std::string>());
     }
   }
@@ -352,17 +690,76 @@ struct JsonReader {
   }
 };
 
+inline void push_quant_spec(std::string_view spec, std::vector<std::string>& opts) {
+  for (std::size_t pos = 0; pos < spec.size();) {
+    const std::size_t comma = spec.find(',', pos);
+    std::string_view tok = comma == std::string_view::npos ? spec.substr(pos) : spec.substr(pos, comma - pos);
+    pos = comma == std::string_view::npos ? spec.size() : comma + 1;
+    while (!tok.empty() && tok.front() == ' ') tok.remove_prefix(1);
+    while (!tok.empty() && tok.back() == ' ') tok.remove_suffix(1);
+    if (tok.empty()) continue;
+    if (tok.find('=') == std::string_view::npos) opts.push_back("quant=dit=" + std::string(tok));
+    else opts.push_back("quant=" + std::string(tok));
+  }
+}
+
+inline void parse_common_sampling(const JsonReader& r, RenderJob& job) {
+  r.fwd_str("preset", "a preset name or path", job.options);
+  if (auto s = r.opt_str("prompt_neg", "a string")) job.prompt_neg = std::move(*s);
+  else if (auto s2 = r.opt_str("negative_prompt", "a string")) job.prompt_neg = std::move(*s2);
+  const auto* cfg_v = r.field("cfg");
+  if (!cfg_v) cfg_v = r.field("guidance_scale");
+  if (cfg_v) {
+    if (!cfg_v->is_number() || !std::isfinite(cfg_v->get<double>()) || cfg_v->get<double>() < 0.0)
+      throw BadRequest("'cfg' must be a finite number >= 0", "cfg");
+    job.cfg = static_cast<float>(cfg_v->get<double>());
+  }
+  if (auto s = r.opt_str("sampler", "a non-empty string (lcm|euler|piflow)")) {
+    const std::string low = ascii_lower(*s);
+    if (low != "lcm" && low != "euler" && low != "piflow")
+      throw BadRequest("'sampler' must be one of lcm, euler, or piflow, got '" + low + "'", "sampler");
+    job.sampler = low, job.options.push_back("sampler=" + job.sampler);
+  }
+  if (auto v = r.opt_int("steps", 1, INT_MAX)) job.options.push_back("steps=" + std::to_string(*v));
+  if (const auto* v = r.field("seed")) {
+    if (v->is_number_unsigned()) job.seed = v->get<std::uint64_t>();
+    else if (v->is_number_integer() && v->get<std::int64_t>() == -1) job.seed = random_seed();
+    else if (v->is_number_integer() && v->get<std::int64_t>() >= 0) job.seed = static_cast<std::uint64_t>(v->get<std::int64_t>());
+    else throw BadRequest("'seed' must be >= 0 or -1 (random)", "seed");
+  }
+  if (const auto* q = r.field("quant")) {
+    if (q->is_string()) push_quant_spec(q->get_ref<const std::string&>(), job.options);
+    else if (q->is_array()) {
+      for (const auto& item : *q) {
+        if (!item.is_string() || item.get_ref<const std::string&>().empty())
+          throw BadRequest("each entry in 'quant' must be a non-empty string", "quant");
+        push_quant_spec(item.get_ref<const std::string&>(), job.options);
+      }
+    } else throw BadRequest("'quant' must be a string or array of strings", "quant");
+  }
+  std::vector<std::string> extra;
+  r.read_str_array("options", extra);
+  for (std::string& opt : extra) {
+    std::string key = ascii_lower(std::string_view(opt).substr(0, opt.find('=')));
+    std::replace(key.begin(), key.end(), '-', '_');
+    if (key == "reset" || key == "device") throw BadRequest("'options' cannot set '" + key + "' per request", "options");
+    job.options.push_back(std::move(opt));
+  }
+}
+
 inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
   r.read_str_array("refs", job.refs);
   r.fwd_str("dwd_adapter", "a path string", job.options);
   r.fwd_str("image_vae", "\"auto\", \"off\", or a path string", job.options);
-  if (auto s = r.opt_str("size", "a string (e.g. \"0.92mp\" or \"736x1312\")")) job.size = std::move(*s);
+  if (auto s = r.opt_str("size", "a string (e.g. \"0.92mp\" or \"736x1312\")")) {
+    if (ascii_lower(*s) != "auto") job.size = std::move(*s);
+  }
   if (auto v = r.opt_int("width", 0, INT_MAX)) job.width = *v;
   if (auto v = r.opt_int("height", 0, INT_MAX)) job.height = *v;
   if (auto v = r.opt_int("frames", 0, INT_MAX)) job.frames = *v;
   if (auto s = r.opt_str("audio", "a string (forced|generate|none)")) {
     if (!s->empty() && !is_audio_mode_word(*s))
-      throw std::runtime_error("'audio' must be forced, generate, or none, got '" + *s + "'");
+      throw BadRequest("'audio' must be forced, generate, or none, got '" + *s + "'", "audio");
     job.audio = std::move(*s);
   }
   r.fwd_str("ref_mask", "a path string", job.options);
@@ -372,13 +769,13 @@ inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
   if (const auto* v = r.field("remake")) {
     if (v->is_boolean()) job.options.push_back(std::string("remake=") + (v->get<bool>() ? "on" : "off"));
     else if (v->is_string()) job.options.push_back("remake=" + v->get<std::string>());
-    else throw std::runtime_error("'remake' must be a boolean or string");
+    else throw BadRequest("'remake' must be a boolean or string", "remake");
   }
   if (const auto s = r.opt_str("pins", "a string of frame indices (e.g. \"\" or \"0,45\")"))
     job.options.push_back("pins=" + *s);
   if (const auto* v = r.field("keyframe_until")) {
     if (!v->is_number() || !(v->get<double>() >= 0.0 && v->get<double>() <= 1.0))
-      throw std::runtime_error("'keyframe_until' must be a finite number in [0, 1]");
+      throw BadRequest("'keyframe_until' must be a finite number in [0, 1]", "keyframe_until");
     job.options.push_back("keyframe-until=" + std::to_string(v->get<double>()));
   }
   r.fwd_str("vram_budget", "a string (e.g. \"8gb\", \"auto\")", job.options);
@@ -394,6 +791,135 @@ inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
   }
 }
 
+inline std::filesystem::path materialize_upload(const std::filesystem::path& tmp_dir, std::atomic<std::uint64_t>& seq,
+                                                std::string_view bytes, std::string_view hint,
+                                                std::vector<std::filesystem::path>& tracked) {
+  const std::string ext = sniff_image_ext(bytes, hint);
+  const std::uint64_t n = seq.fetch_add(1, std::memory_order_relaxed) + 1;
+  const std::filesystem::path file = tmp_dir / ("upload_" + std::to_string(n) + ext);
+  write_binary_file(file, bytes);
+  tracked.push_back(file);
+  return file;
+}
+
+inline std::string resolve_inline_ref(std::string_view val, const std::filesystem::path& tmp_dir,
+                                      std::atomic<std::uint64_t>& seq, std::vector<std::filesystem::path>& tracked) {
+  if (val.starts_with("data:")) {
+    const std::size_t comma = val.find(',');
+    if (comma == std::string_view::npos) throw BadRequest("malformed data: URI", "image");
+    const std::string meta = ascii_lower(val.substr(5, comma - 5));
+    if (meta.find(";base64") == std::string::npos) throw BadRequest("data: URI must be base64-encoded", "image");
+    const std::string raw = base64::decode(val.substr(comma + 1));
+    std::string hint;
+    if (meta.starts_with("image/png")) hint = "a.png";
+    else if (meta.starts_with("image/jpeg") || meta.starts_with("image/jpg")) hint = "a.jpg";
+    else if (meta.starts_with("image/webp")) hint = "a.webp";
+    else if (meta.starts_with("video/mp4")) hint = "a.mp4";
+    return materialize_upload(tmp_dir, seq, raw, hint, tracked).string();
+  }
+  std::error_code ec;
+  const std::filesystem::path as_path(val);
+  if (std::filesystem::exists(as_path, ec) || has_ext(ascii_lower(as_path.extension().string()),
+      {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".mp4", ".mov", ".mkv", ".webm", ".wav", ".mp3"})) {
+    return std::string(val);
+  }
+  const std::string raw = base64::decode(val);
+  return materialize_upload(tmp_dir, seq, raw, "a.png", tracked).string();
+}
+
+inline void apply_model_field(const std::string& model, std::string_view default_model,
+                              const std::filesystem::path& models_dir, RenderJob& job) {
+  const std::string low = ascii_lower(model);
+  if (model.empty() || low == "default" || low == "tela" || model == default_model) {
+    job.model = std::string(default_model.empty() ? std::string_view("tela") : default_model);
+    return;
+  }
+  const std::string resolved = resolve_model_name(models_dir, model);
+  job.model = resolved;
+  job.options.push_back("checkpoint=" + resolved);
+}
+
+inline void parse_form_scalar(const std::string& name, const std::string& val, nlohmann::json& j) {
+  if (name == "n" || name == "width" || name == "height" || name == "frames" || name == "steps" ||
+      name == "crf" || name == "window_frames" || name == "window_overlap") {
+    std::int64_t iv = 0;
+    if (!read_integer(val, iv)) throw BadRequest("'" + name + "' must be an integer", name);
+    j[name] = iv;
+  } else if (name == "seed") {
+    std::int64_t iv = 0;
+    if (!read_integer(val, iv)) throw BadRequest("'seed' must be an integer", "seed");
+    j[name] = iv;
+  } else if (name == "cfg" || name == "guidance_scale" || name == "seconds" || name == "keyframe_until") {
+    double dv = 0;
+    const auto [stop, ec] = std::from_chars(val.data(), val.data() + val.size(), dv);
+    if (ec != std::errc{} || stop != val.data() + val.size() || !std::isfinite(dv))
+      throw BadRequest("'" + name + "' must be a number", name);
+    j[name] = dv;
+  } else {
+    j[name] = val;
+  }
+}
+
+inline nlohmann::json parse_request_fields(const HttpRequest& req, const std::filesystem::path& tmp_dir,
+                                           std::atomic<std::uint64_t>& seq, std::vector<std::filesystem::path>& refs_out,
+                                           std::string& mask_out, std::vector<std::filesystem::path>& tracked) {
+  const std::string low_ct = ascii_lower(req.content_type);
+  if (low_ct.find("multipart/form-data") != std::string::npos) {
+    nlohmann::json j = nlohmann::json::object();
+    for (const MultipartPart& part : parse_multipart(req.content_type, req.body)) {
+      if (part.name == "image" || part.name == "image[]" || part.name == "ref" || part.name == "refs" ||
+          part.name == "input_reference") {
+        if (!part.filename.empty() || !part.content_type.empty()) {
+          refs_out.push_back(materialize_upload(tmp_dir, seq, part.data, part.filename, tracked));
+        } else if (!part.data.empty()) {
+          refs_out.push_back(resolve_inline_ref(part.data, tmp_dir, seq, tracked));
+        }
+      } else if (part.name == "mask") {
+        if (!part.data.empty()) mask_out = materialize_upload(tmp_dir, seq, part.data, part.filename, tracked).string();
+      } else {
+        parse_form_scalar(part.name, part.data, j);
+      }
+    }
+    return j;
+  }
+  nlohmann::json j;
+  try { j = nlohmann::json::parse(req.body); }
+  catch (const std::exception& e) { throw BadRequest(std::string("invalid JSON: ") + e.what()); }
+  if (!j.is_object()) throw BadRequest("request body must be a JSON object");
+  for (const char* key : {"image", "ref", "input_reference"}) {
+    if (const auto it = j.find(key); it != j.end() && !it->is_null()) {
+      if (it->is_string() && !it->get_ref<const std::string&>().empty())
+        refs_out.push_back(resolve_inline_ref(it->get_ref<const std::string&>(), tmp_dir, seq, tracked));
+      else throw BadRequest(std::string("'") + key + "' must be a non-empty string", key);
+    }
+  }
+  if (const auto it = j.find("images"); it != j.end() && !it->is_null()) {
+    if (!it->is_array()) throw BadRequest("'images' must be an array of strings", "images");
+    for (const auto& item : *it) {
+      if (!item.is_string() || item.get_ref<const std::string&>().empty())
+        throw BadRequest("each entry in 'images' must be a non-empty string", "images");
+      refs_out.push_back(resolve_inline_ref(item.get_ref<const std::string&>(), tmp_dir, seq, tracked));
+    }
+  }
+  if (const auto it = j.find("mask"); it != j.end() && !it->is_null()) {
+    if (!it->is_string() || it->get_ref<const std::string&>().empty())
+      throw BadRequest("'mask' must be a non-empty string", "mask");
+    mask_out = resolve_inline_ref(it->get_ref<const std::string&>(), tmp_dir, seq, tracked);
+  }
+  return j;
+}
+
+inline void validate_job_geometry(const RenderJob& job) {
+  int w = job.width, h = job.height;
+  std::vector<std::string> dummy;
+  if (!job.size.empty()) {
+    try { apply_size_spec(job.size, w, h, dummy, "size"); }
+    catch (const std::exception& e) { throw BadRequest(e.what(), "size"); }
+  }
+  if ((w != 0 || h != 0) && (w <= 0 || h <= 0 || w % 32 != 0 || h % 32 != 0))
+    throw BadRequest("width and height must both be positive multiples of 32", "size");
+}
+
 }
 
 inline RenderJob parse_render_json(std::string_view json_body) {
@@ -406,38 +932,504 @@ inline RenderJob parse_render_json(std::string_view json_body) {
   RenderJob job;
   job.prompt = r.req_str("prompt", "string");
   job.out = r.req_str("out", "path");
-  r.fwd_str("preset", "a preset name or path", job.options);
-  if (auto s = r.opt_str("prompt_neg", "a string")) job.prompt_neg = std::move(*s);
-  if (const auto* v = r.field("cfg")) {
-    if (!v->is_number() || !std::isfinite(v->get<double>()) || v->get<double>() < 0.0)
-      throw std::runtime_error("'cfg' must be a finite number >= 0");
-    job.cfg = static_cast<float>(v->get<double>());
-  }
-  if (auto s = r.opt_str("sampler", "a non-empty string (lcm|euler|piflow)")) {
-    const std::string low = ascii_lower(*s);
-    if (low != "lcm" && low != "euler" && low != "piflow")
-      throw std::runtime_error("'sampler' must be one of lcm, euler, or piflow, got '" + low + "'");
-    job.sampler = low, job.options.push_back("sampler=" + job.sampler);
-  }
-  if (auto v = r.opt_int("steps", 1, INT_MAX)) job.options.push_back("steps=" + std::to_string(*v));
-  if (const auto* v = r.field("seed")) {
-    if (v->is_number_unsigned()) job.seed = v->get<std::uint64_t>();
-    else if (v->is_number_integer() && v->get<std::int64_t>() == -1) job.seed = random_seed();
-    else if (v->is_number_integer() && v->get<std::int64_t>() >= 0) job.seed = static_cast<std::uint64_t>(v->get<std::int64_t>());
-    else throw std::runtime_error("'seed' must be >= 0 or -1 (random)");
-  }
+  detail::parse_common_sampling(r, job);
   detail::parse_media_fields(r, job);
-
-  std::vector<std::string> extra;
-  r.read_str_array("options", extra);
-  for (std::string& opt : extra) {
-    std::string key = ascii_lower(std::string_view(opt).substr(0, opt.find('=')));
-    std::replace(key.begin(), key.end(), '-', '_');
-    if (key == "reset" || key == "device") throw std::runtime_error("'options' cannot set '" + key + "' per request");
-    job.options.push_back(std::move(opt));
-  }
   return job;
 }
+
+inline nlohmann::json render_result_json(const RenderResult& r) {
+  return {{"ok", true}, {"out", r.out}, {"wall_ms", r.wall_ms}, {"dit_ms", r.dit_ms},
+          {"encode_ms", r.encode_ms}, {"pack_ms", r.pack_ms}, {"restore_ms", r.restore_ms},
+          {"sample_ms", r.sample_ms}, {"decode_ms", r.decode_ms}, {"io_ms", r.io_ms},
+          {"cache_hit", r.cache_hit}, {"frames", r.frames}, {"width", r.width},
+          {"height", r.height}, {"audio_samples", r.audio_samples}, {"audio_rate", r.audio_rate}};
+}
+
+enum class VideoJobStatus : std::uint8_t { queued, in_progress, completed, failed };
+
+inline const char* status_text(VideoJobStatus s) noexcept {
+  switch (s) {
+    case VideoJobStatus::queued: return "queued";
+    case VideoJobStatus::in_progress: return "in_progress";
+    case VideoJobStatus::completed: return "completed";
+    case VideoJobStatus::failed: return "failed";
+  }
+  return "failed";
+}
+
+class ApiRouter {
+ public:
+  explicit ApiRouter(RenderBackend backend) : backend_(std::move(backend)) {
+    if (backend_.work_dir.empty()) {
+      work_dir_ = std::filesystem::temp_directory_path() /
+                  ("tela_serve_" + std::to_string(os::process_id()) + "_" + std::to_string(random_seed()));
+      owns_work_dir_ = true;
+    } else {
+      work_dir_ = backend_.work_dir;
+    }
+    std::filesystem::create_directories(work_dir_);
+    worker_ = std::thread([this] { run_video_worker(); });
+  }
+
+  ~ApiRouter() noexcept { shutdown(); }
+  ApiRouter(const ApiRouter&) = delete;
+  ApiRouter& operator=(const ApiRouter&) = delete;
+
+  void shutdown() noexcept {
+    {
+      std::lock_guard<std::mutex> lk(jobs_mu_);
+      if (stopped_) return;
+      stopped_ = true;
+    }
+    jobs_cv_.notify_all();
+    if (worker_.joinable()) worker_.join();
+    {
+      std::lock_guard<std::mutex> lk(jobs_mu_);
+      for (const auto& [_, rec] : jobs_) remove_job_files(*rec);
+      jobs_.clear();
+      queue_.clear();
+    }
+    {
+      std::lock_guard<std::mutex> lk(img_mu_);
+      for (const auto& [_, art] : images_) {
+        std::error_code ec;
+        std::filesystem::remove(art.path, ec);
+      }
+      images_.clear();
+      image_order_.clear();
+    }
+    if (owns_work_dir_) {
+      std::error_code ec;
+      std::filesystem::remove_all(work_dir_, ec);
+    }
+  }
+
+  HttpResponse dispatch(const HttpRequest& req) {
+    try {
+      if (req.method == "GET" && req.path == "/health") return handle_health();
+      if (req.method == "POST" && req.path == "/free") return handle_free();
+      if (req.method == "GET" && req.path == "/v1/models") return handle_models({});
+      if (req.method == "GET" && req.path.starts_with("/v1/models/")) return handle_models(req.path.substr(11));
+      if (req.method == "POST" && req.path == "/v1/images/generations") return handle_image(req, false);
+      if (req.method == "POST" && req.path == "/v1/images/edits") return handle_image(req, true);
+      if (req.method == "GET" && req.path.starts_with("/v1/images/") && req.path.ends_with("/content"))
+        return handle_image_content(req.path.substr(11, req.path.size() - 19));
+      if (req.method == "POST" && req.path == "/v1/videos") return handle_video_create(req);
+      if (req.method == "GET" && req.path == "/v1/videos") return handle_video_list();
+      if (req.method == "GET" && req.path.starts_with("/v1/videos/") && req.path.ends_with("/content"))
+        return handle_video_content(req.path.substr(11, req.path.size() - 19));
+      if (req.method == "GET" && req.path.starts_with("/v1/videos/")) return handle_video_get(req.path.substr(11));
+      if (req.method == "DELETE" && req.path.starts_with("/v1/videos/")) return handle_video_delete(req.path.substr(11));
+      if (req.method == "POST" && req.path == "/render") return handle_legacy_render(req);
+      return json_response(404, openai_error(404, "no route for " + req.method + " " + req.path));
+    } catch (const BadRequest& e) {
+      return json_response(e.status, openai_error(e.status, e.what(), e.param));
+    } catch (const std::exception& e) {
+      return json_response(500, openai_error(500, e.what()));
+    }
+  }
+
+  std::uint64_t renders() const noexcept { return renders_.load(std::memory_order_relaxed); }
+
+ private:
+  using Clock = std::chrono::steady_clock;
+
+  struct VideoRecord {
+    std::string id, model, size_label;
+    VideoJobStatus status = VideoJobStatus::queued;
+    int progress = 0;
+    std::int64_t created_at = 0;
+    std::optional<std::int64_t> completed_at;
+    Clock::time_point started_tp{};
+    Clock::time_point ended_tp{};
+    bool has_started = false, has_ended = false;
+    RenderJob job;
+    std::optional<RenderResult> result;
+    std::optional<std::string> error;
+    std::filesystem::path output_path;
+    std::vector<std::filesystem::path> temp_inputs;
+  };
+
+  struct ImageArtifact {
+    std::filesystem::path path;
+    std::string content_type;
+  };
+
+  static void remove_job_files(const VideoRecord& rec) noexcept {
+    std::error_code ec;
+    if (!rec.output_path.empty()) std::filesystem::remove(rec.output_path, ec);
+    for (const auto& p : rec.temp_inputs) std::filesystem::remove(p, ec);
+  }
+
+  static double elapsed_seconds(const VideoRecord& rec) {
+    if (!rec.has_started) return 0.0;
+    const Clock::time_point end = rec.has_ended ? rec.ended_tp : Clock::now();
+    return std::chrono::duration<double>(end - rec.started_tp).count();
+  }
+
+  static nlohmann::json format_video_job(const VideoRecord& rec) {
+    const int frames = rec.result ? rec.result->frames : rec.job.frames;
+    const std::string sz = rec.result
+                               ? (std::to_string(rec.result->width) + "x" + std::to_string(rec.result->height))
+                               : rec.size_label;
+    nlohmann::json j = {
+        {"id", rec.id}, {"object", "video"}, {"model", rec.model},
+        {"status", status_text(rec.status)}, {"progress", rec.progress},
+        {"created_at", rec.created_at},
+        {"completed_at", rec.completed_at ? nlohmann::json(*rec.completed_at) : nlohmann::json(nullptr)},
+        {"elapsed_s", std::round(elapsed_seconds(rec) * 1000.0) / 1000.0},
+        {"size", sz}, {"frames", frames},
+        {"seconds", frames > 0 ? std::round((double(frames) / k_default_video_fps) * 100.0) / 100.0 : 0.0},
+        {"error", rec.error ? nlohmann::json({{"message", *rec.error}, {"type", "server_error"}, {"code", 500}})
+                            : nlohmann::json(nullptr)},
+    };
+    if (rec.result) {
+      j["width"] = rec.result->width;
+      j["height"] = rec.result->height;
+      j["tela"] = {{"wall_ms", rec.result->wall_ms}, {"dit_ms", rec.result->dit_ms},
+                   {"encode_ms", rec.result->encode_ms}, {"decode_ms", rec.result->decode_ms},
+                   {"io_ms", rec.result->io_ms}, {"cache_hit", rec.result->cache_hit}};
+    }
+    return j;
+  }
+
+  std::string next_id(const char* prefix) {
+    const std::uint64_t n = seq_.fetch_add(1, std::memory_order_relaxed) + 1;
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%s_%08llu_%08x", prefix, static_cast<unsigned long long>(n),
+                  static_cast<unsigned>(random_seed()));
+    return buf;
+  }
+
+  HttpResponse handle_health() {
+    const auto [free_mb, total_mb] = backend_.vram_mb ? backend_.vram_mb() : std::pair<std::uint64_t, std::uint64_t>{0, 0};
+    int queued = 0, running = 0;
+    {
+      std::lock_guard<std::mutex> lk(jobs_mu_);
+      for (const auto& [_, rec] : jobs_) {
+        if (rec->status == VideoJobStatus::queued) ++queued;
+        else if (rec->status == VideoJobStatus::in_progress) ++running;
+      }
+    }
+    return json_response(200, {
+        {"status", "ok"}, {"ok", true}, {"ready", true}, {"version", H3_VERSION},
+        {"abi_version", h3_abi_version()}, {"gpu", backend_.gpu_name},
+        {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb},
+        {"preload_codecs", backend_.preload_codecs}, {"renders", renders()},
+        {"jobs_queued", queued}, {"jobs_in_progress", running},
+    });
+  }
+
+  HttpResponse handle_free() {
+    if (!backend_.free_vram) return json_response(500, openai_error(500, "free_vram unavailable"));
+    const auto [free_mb, total_mb] = backend_.free_vram();
+    return json_response(200, {{"ok", true}, {"status", "ok"}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb}});
+  }
+
+  HttpResponse handle_models(std::string_view id_suffix) {
+    nlohmann::json list = backend_.list_models ? backend_.list_models()
+                                               : scan_diffusion_models(backend_.models_dir, backend_.default_model);
+    if (id_suffix.empty()) return json_response(200, list);
+    for (const auto& item : list["data"]) {
+      if (item.contains("id") && item["id"] == id_suffix) return json_response(200, item);
+    }
+    return json_response(404, openai_error(404, "model not found: " + std::string(id_suffix), "model"));
+  }
+
+  HttpResponse handle_image(const HttpRequest& req, bool require_image) {
+    ScopedTempFiles temps;
+    std::vector<std::filesystem::path> uploaded_refs;
+    std::string mask_path;
+    const nlohmann::json j = detail::parse_request_fields(req, work_dir_, seq_, uploaded_refs, mask_path, temps.paths);
+    const detail::JsonReader r{j};
+    if (r.opt_int("n", 1, 1).value_or(1) != 1) throw BadRequest("only n=1 is supported", "n");
+
+    const std::string resp_fmt = ascii_lower(r.opt_str("response_format", "b64_json or url").value_or("b64_json"));
+    if (resp_fmt != "b64_json" && resp_fmt != "url")
+      throw BadRequest("'response_format' must be 'b64_json' or 'url'", "response_format");
+    const std::string out_fmt = ascii_lower(r.opt_str("output_format", "png, jpeg, or webp").value_or("png"));
+    std::string ext = ".png", mime = "image/png";
+    if (out_fmt == "jpeg" || out_fmt == "jpg") ext = ".jpg", mime = "image/jpeg";
+    else if (out_fmt == "webp") ext = ".webp", mime = "image/webp";
+    else if (out_fmt != "png") throw BadRequest("'output_format' must be png, jpeg, or webp", "output_format");
+
+    RenderJob job;
+    job.prompt = r.req_str("prompt", "string");
+    detail::parse_common_sampling(r, job);
+    detail::parse_media_fields(r, job);
+    for (const auto& p : uploaded_refs) job.refs.push_back(p.string());
+    if (!mask_path.empty()) job.options.push_back("ref_mask=" + mask_path);
+    if (require_image && job.refs.empty())
+      throw BadRequest("at least one 'image' or 'ref' is required for edits", "image");
+    detail::apply_model_field(r.opt_str("model", "a model name").value_or(""), backend_.default_model, backend_.models_dir, job);
+    job.frames = 1;
+    detail::validate_job_geometry(job);
+
+    const std::string img_id = next_id("img");
+    const std::filesystem::path out_file = work_dir_ / (img_id + ext);
+    if (resp_fmt == "b64_json") temps.paths.push_back(out_file);
+    job.out = out_file.string();
+
+    const RenderResult res = run_render(job, {});
+    nlohmann::json item = nlohmann::json::object();
+    if (resp_fmt == "b64_json") {
+      item["b64_json"] = base64::encode(read_binary_file(out_file));
+    } else {
+      store_image_artifact(img_id, out_file, mime);
+      const std::string rel = "/v1/images/" + img_id + "/content";
+      item["url"] = req.host.empty() ? rel : ("http://" + req.host + rel);
+    }
+    return json_response(200, {
+        {"created", unix_now()},
+        {"data", nlohmann::json::array({std::move(item)})},
+        {"tela", {{"width", res.width}, {"height", res.height}, {"seed", job.seed},
+                  {"wall_ms", res.wall_ms}, {"dit_ms", res.dit_ms},
+                  {"encode_ms", res.encode_ms}, {"decode_ms", res.decode_ms}}},
+    });
+  }
+
+  void store_image_artifact(const std::string& id, const std::filesystem::path& path, const std::string& mime) {
+    std::lock_guard<std::mutex> lk(img_mu_);
+    images_[id] = {path, mime};
+    image_order_.push_back(id);
+    while (image_order_.size() > k_max_image_artifacts) {
+      const std::string old = image_order_.front();
+      image_order_.pop_front();
+      if (const auto it = images_.find(old); it != images_.end()) {
+        std::error_code ec;
+        std::filesystem::remove(it->second.path, ec);
+        images_.erase(it);
+      }
+    }
+  }
+
+  HttpResponse handle_image_content(std::string_view id) {
+    std::lock_guard<std::mutex> lk(img_mu_);
+    const auto it = images_.find(std::string(id));
+    if (it == images_.end() || !std::filesystem::exists(it->second.path))
+      return json_response(404, openai_error(404, "image not found: " + std::string(id), "id"));
+    return HttpResponse{200, it->second.content_type, {}, {}, it->second.path};
+  }
+
+  HttpResponse handle_video_create(const HttpRequest& req) {
+    std::vector<std::filesystem::path> owned_inputs, uploaded_refs;
+    std::string mask_path;
+    RenderJob job;
+    try {
+      const nlohmann::json j = detail::parse_request_fields(req, work_dir_, seq_, uploaded_refs, mask_path, owned_inputs);
+      const detail::JsonReader r{j};
+      job.prompt = r.req_str("prompt", "string");
+      detail::parse_common_sampling(r, job);
+      detail::parse_media_fields(r, job);
+      for (const auto& p : uploaded_refs) job.refs.push_back(p.string());
+      if (!mask_path.empty()) job.options.push_back("ref_mask=" + mask_path);
+      if (job.frames == 0) {
+        if (const auto* sec = r.field("seconds")) {
+          double sv = 0;
+          if (sec->is_number()) sv = sec->get<double>();
+          else if (sec->is_string()) {
+            const std::string& s = sec->get_ref<const std::string&>();
+            const auto [stop, ec] = std::from_chars(s.data(), s.data() + s.size(), sv);
+            if (ec != std::errc{} || stop != s.data() + s.size()) throw BadRequest("'seconds' must be a number", "seconds");
+          } else throw BadRequest("'seconds' must be a number", "seconds");
+          if (!std::isfinite(sv) || sv <= 0.0 || sv > 120.0) throw BadRequest("'seconds' must be in (0, 120]", "seconds");
+          job.frames = std::max(5, static_cast<int>(std::lround(sv * k_default_video_fps)));
+        }
+      } else if (job.frames < 5) {
+        throw BadRequest("'frames' must be >= 5 for video generation", "frames");
+      }
+      detail::apply_model_field(r.opt_str("model", "a model name").value_or(""), backend_.default_model, backend_.models_dir, job);
+      detail::validate_job_geometry(job);
+    } catch (...) {
+      for (const auto& p : owned_inputs) { std::error_code ec; std::filesystem::remove(p, ec); }
+      throw;
+    }
+
+    auto rec = std::make_shared<VideoRecord>();
+    rec->id = next_id("vid");
+    rec->model = job.model;
+    rec->size_label = !job.size.empty() ? job.size
+                      : (job.width > 0 && job.height > 0 ? (std::to_string(job.width) + "x" + std::to_string(job.height)) : "auto");
+    rec->created_at = unix_now();
+    rec->output_path = work_dir_ / (rec->id + ".mp4");
+    job.out = rec->output_path.string();
+    rec->job = std::move(job);
+    rec->temp_inputs = std::move(owned_inputs);
+
+    nlohmann::json body;
+    {
+      std::lock_guard<std::mutex> lk(jobs_mu_);
+      std::size_t active = 0;
+      for (const auto& [_, e] : jobs_)
+        if (e->status == VideoJobStatus::queued || e->status == VideoJobStatus::in_progress) ++active;
+      if (active >= k_max_video_jobs) {
+        remove_job_files(*rec);
+        return json_response(503, openai_error(503, "video job queue is full"));
+      }
+      prune_finished_jobs_locked();
+      jobs_[rec->id] = rec;
+      job_order_.push_back(rec->id);
+      queue_.push_back(rec->id);
+      body = format_video_job(*rec);
+    }
+    jobs_cv_.notify_one();
+    return json_response(202, body);
+  }
+
+  void prune_finished_jobs_locked() {
+    while (job_order_.size() >= k_max_video_jobs) {
+      bool removed = false;
+      for (auto it = job_order_.begin(); it != job_order_.end(); ++it) {
+        const auto jit = jobs_.find(*it);
+        if (jit == jobs_.end()) { job_order_.erase(it); removed = true; break; }
+        if (jit->second->status == VideoJobStatus::completed || jit->second->status == VideoJobStatus::failed) {
+          remove_job_files(*jit->second);
+          jobs_.erase(jit);
+          job_order_.erase(it);
+          removed = true;
+          break;
+        }
+      }
+      if (!removed) break;
+    }
+  }
+
+  HttpResponse handle_video_list() {
+    nlohmann::json data = nlohmann::json::array();
+    std::lock_guard<std::mutex> lk(jobs_mu_);
+    for (const std::string& id : job_order_) {
+      if (const auto it = jobs_.find(id); it != jobs_.end()) data.push_back(format_video_job(*it->second));
+    }
+    return json_response(200, {{"object", "list"}, {"data", std::move(data)}});
+  }
+
+  HttpResponse handle_video_get(std::string_view id) {
+    std::lock_guard<std::mutex> lk(jobs_mu_);
+    const auto it = jobs_.find(std::string(id));
+    if (it == jobs_.end()) return json_response(404, openai_error(404, "video job not found: " + std::string(id), "id"));
+    return json_response(200, format_video_job(*it->second));
+  }
+
+  HttpResponse handle_video_content(std::string_view id) {
+    std::lock_guard<std::mutex> lk(jobs_mu_);
+    const auto it = jobs_.find(std::string(id));
+    if (it == jobs_.end()) return json_response(404, openai_error(404, "video job not found: " + std::string(id), "id"));
+    const VideoRecord& rec = *it->second;
+    if (rec.status != VideoJobStatus::completed) {
+      const std::string msg = rec.status == VideoJobStatus::failed && rec.error
+                                  ? ("video job failed: " + *rec.error)
+                                  : ("video job is not completed yet (status=" + std::string(status_text(rec.status)) + ")");
+      return json_response(409, openai_error(409, msg, "id"));
+    }
+    if (!std::filesystem::exists(rec.output_path))
+      return json_response(404, openai_error(404, "video content missing on disk", "id"));
+    return HttpResponse{200, "video/mp4",
+                        {{"Content-Disposition", "inline; filename=\"" + rec.id + ".mp4\""}},
+                        {}, rec.output_path};
+  }
+
+  HttpResponse handle_video_delete(std::string_view id) {
+    std::lock_guard<std::mutex> lk(jobs_mu_);
+    const auto it = jobs_.find(std::string(id));
+    if (it == jobs_.end()) return json_response(404, openai_error(404, "video job not found: " + std::string(id), "id"));
+    if (it->second->status == VideoJobStatus::in_progress)
+      return json_response(409, openai_error(409, "cannot delete a video job while in_progress", "id"));
+    remove_job_files(*it->second);
+    jobs_.erase(it);
+    queue_.erase(std::remove(queue_.begin(), queue_.end(), id), queue_.end());
+    job_order_.erase(std::remove(job_order_.begin(), job_order_.end(), id), job_order_.end());
+    return json_response(200, {{"id", id}, {"object", "video.deleted"}, {"deleted", true}});
+  }
+
+  HttpResponse handle_legacy_render(const HttpRequest& req) {
+    static constexpr std::string_view k_msg = "POST /render is deprecated; use /v1/videos or /v1/images/generations";
+    if (backend_.warn_sink) backend_.warn_sink(k_msg);
+    else { std::fprintf(stderr, "%.*s\n", int(k_msg.size()), k_msg.data()); std::fflush(stderr); }
+    const std::vector<std::pair<std::string, std::string>> dep = {{"Deprecation", "true"}};
+    RenderJob job;
+    try { job = parse_render_json(req.body); }
+    catch (const std::exception& e) { return json_response(400, {{"ok", false}, {"error", e.what()}}, dep); }
+    try { return json_response(200, render_result_json(run_render(job, {})), dep); }
+    catch (const BadRequest& e) { return json_response(e.status, {{"ok", false}, {"error", e.what()}}, dep); }
+    catch (const std::exception& e) { return json_response(500, {{"ok", false}, {"error", e.what()}}, dep); }
+  }
+
+  RenderResult run_render(const RenderJob& job, const ProgressFn& on_progress) {
+    if (!backend_.render) throw std::runtime_error("render backend not configured");
+    RenderResult res = backend_.render(job, on_progress);
+    renders_.fetch_add(1, std::memory_order_relaxed);
+    return res;
+  }
+
+  void run_video_worker() {
+    while (true) {
+      std::shared_ptr<VideoRecord> rec;
+      {
+        std::unique_lock<std::mutex> lk(jobs_mu_);
+        jobs_cv_.wait(lk, [&] { return stopped_ || !queue_.empty(); });
+        if (stopped_) return;
+        const std::string id = std::move(queue_.front());
+        queue_.pop_front();
+        const auto it = jobs_.find(id);
+        if (it == jobs_.end()) continue;
+        rec = it->second;
+        rec->status = VideoJobStatus::in_progress;
+        rec->progress = 1;
+        rec->started_tp = Clock::now();
+        rec->has_started = true;
+      }
+
+      const ProgressFn on_progress = [this, rec](int pct) {
+        std::lock_guard<std::mutex> lk(jobs_mu_);
+        if (rec->status == VideoJobStatus::in_progress) rec->progress = std::clamp(pct, 1, 99);
+      };
+
+      try {
+        RenderResult res = run_render(rec->job, on_progress);
+        std::lock_guard<std::mutex> lk(jobs_mu_);
+        rec->result = std::move(res);
+        rec->status = VideoJobStatus::completed;
+        rec->progress = 100;
+        rec->completed_at = unix_now();
+        rec->ended_tp = Clock::now();
+        rec->has_ended = true;
+      } catch (const std::exception& e) {
+        std::lock_guard<std::mutex> lk(jobs_mu_);
+        rec->error = e.what();
+        rec->status = VideoJobStatus::failed;
+        rec->completed_at = unix_now();
+        rec->ended_tp = Clock::now();
+        rec->has_ended = true;
+        std::error_code ec;
+        std::filesystem::remove(rec->output_path, ec);
+      }
+
+      std::vector<std::filesystem::path> inputs_to_rm;
+      {
+        std::lock_guard<std::mutex> lk(jobs_mu_);
+        inputs_to_rm = std::move(rec->temp_inputs);
+        rec->temp_inputs.clear();
+      }
+      for (const auto& p : inputs_to_rm) { std::error_code ec; std::filesystem::remove(p, ec); }
+    }
+  }
+
+  RenderBackend backend_;
+  std::filesystem::path work_dir_;
+  bool owns_work_dir_ = false;
+  std::atomic<std::uint64_t> seq_{0}, renders_{0};
+
+  std::mutex jobs_mu_;
+  std::condition_variable jobs_cv_;
+  bool stopped_ = false;
+  std::map<std::string, std::shared_ptr<VideoRecord>> jobs_;
+  std::deque<std::string> job_order_, queue_;
+  std::thread worker_;
+
+  std::mutex img_mu_;
+  std::map<std::string, ImageArtifact> images_;
+  std::deque<std::string> image_order_;
+};
 
 int serve(const ServeConfig& cfg);
 

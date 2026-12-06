@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
@@ -42,7 +43,7 @@ namespace {
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
-constexpr std::size_t k_max_headers = 64u << 10, k_max_body = 16u << 20;
+constexpr std::size_t k_max_headers = 64u << 10, k_max_body = 64u << 20, k_stream_chunk = 64u << 10;
 constexpr int k_max_workers = 64, k_io_deadline_s = 30, k_recv_poll_s = 2;
 
 #ifdef _WIN32
@@ -83,8 +84,6 @@ void handle_signal(int) { g_stop = 1; }
 bool stop_requested() { return g_stop != 0; }
 #endif
 
-struct BadRequestError : std::runtime_error { using std::runtime_error::runtime_error; };
-
 struct SocketGuard {
   Socket fd = k_invalid_sock;
   explicit SocketGuard(Socket f) : fd(f) {}
@@ -95,17 +94,39 @@ struct SocketGuard {
 
 double since_ms(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
 
-void send_json(Socket fd, int status, const char* reason, const nlohmann::json& body) {
-  const std::string payload = body.dump();
-  const std::string resp = "HTTP/1.1 " + std::to_string(status) + " " + reason +
-                           "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(payload.size()) +
-                           "\r\nConnection: close\r\n\r\n" + payload;
-  const char* p = resp.data();
-  for (std::size_t left = resp.size(); left > 0;) {
+bool send_all(Socket fd, const char* p, std::size_t left) {
+  while (left > 0) {
     const std::ptrdiff_t n = sock_send(fd, p, left);
     if (n < 0 && sock_eintr()) continue;
-    if (n <= 0) break;
+    if (n <= 0) return false;
     p += n, left -= std::size_t(n);
+  }
+  return true;
+}
+
+void send_response(Socket fd, const HttpResponse& res) {
+  if (res.file_path.empty()) {
+    const std::string head = format_http_head(res, res.body.size());
+    if (send_all(fd, head.data(), head.size()) && !res.body.empty())
+      send_all(fd, res.body.data(), res.body.size());
+    return;
+  }
+  std::ifstream in(res.file_path, std::ios::binary | std::ios::ate);
+  if (!in) {
+    const HttpResponse err = json_response(404, openai_error(404, "content file not found"));
+    send_response(fd, err);
+    return;
+  }
+  const auto total = in.tellg();
+  in.seekg(0);
+  const std::string head = format_http_head(res, total > 0 ? static_cast<std::size_t>(total) : 0u);
+  if (!send_all(fd, head.data(), head.size())) return;
+  std::vector<char> buf(k_stream_chunk);
+  while (in) {
+    in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+    const auto got = in.gcount();
+    if (got <= 0) break;
+    if (!send_all(fd, buf.data(), static_cast<std::size_t>(got))) break;
   }
 }
 
@@ -135,7 +156,7 @@ HttpRequest read_http(Socket fd) {
   HttpRequest req = parse_http_request(buf);
   if (req.method == "POST" && req.path != "/free" && !req.has_content_length)
     throw std::runtime_error("POST request requires Content-Length header");
-  if (req.content_length > k_max_body) throw std::runtime_error("HTTP body exceeds 16 MiB limit");
+  if (req.content_length > k_max_body) throw BadRequest("HTTP body exceeds 64 MiB limit", std::nullopt, 413);
   while (req.body.size() < req.content_length) {
     const std::ptrdiff_t n = recv_bounded(fd, chunk, std::min(sizeof chunk, req.content_length - req.body.size()), deadline);
     if (n <= 0) throw std::runtime_error("client closed connection before body completed");
@@ -148,15 +169,12 @@ HttpRequest read_http(Socket fd) {
 struct ServerState {
   h3_engine* engine = nullptr;
   int device = 0;
-  bool preload_codecs = true;
-  std::string gpu_name;
   std::vector<std::string> base_options, last_options;
   engine::VideoEncodeOptions video_encode{};
   std::mutex render_mu;
-  std::atomic<std::uint64_t> renders{0};
 };
 
-std::pair<std::uint64_t, std::uint64_t> vram_mb(int device) {
+std::pair<std::uint64_t, std::uint64_t> query_vram_mb(int device) {
   std::size_t free_b = 0, total_b = 0;
   (void)cudaSetDevice(device);
   (void)cudaMemGetInfo(&free_b, &total_b);
@@ -175,7 +193,7 @@ ParsedRefs parse_refs(const std::vector<std::string>& refs) {
     const ParsedRef ref = parse_ref_spec(spec);
     if (ref.kind == RefKind::image) out.sheets.push_back({ref.path, ref.mp});
     else if (ref.kind == RefKind::video) {
-      if (!out.guide.empty()) throw std::runtime_error("POST /render accepts one guide video per request");
+      if (!out.guide.empty()) throw std::runtime_error("request accepts at most one guide video");
       out.guide = ref.path;
       if (!ref.guide_mp_text.empty()) out.extra_options.push_back("guide_megapixels=" + ref.guide_mp_text);
     } else out.audio = ref.path;
@@ -183,7 +201,38 @@ ParsedRefs parse_refs(const std::vector<std::string>& refs) {
   return out;
 }
 
-nlohmann::json execute_render(ServerState& st, const RenderJob& job) {
+void relay_progress(void* ctx, const h3_progress_event* ev) {
+  if (!ctx || !ev) return;
+  const auto* fn = static_cast<const ProgressFn*>(ctx);
+  if (!(*fn)) return;
+  int pct = 0;
+  switch (ev->stage) {
+    case H3_STAGE_ENCODE_START: pct = 5; break;
+    case H3_STAGE_ENCODE_DONE: pct = 15; break;
+    case H3_STAGE_SAMPLE_START: pct = 16; break;
+    case H3_STAGE_BLOCK:
+      if (ev->steps > 0 && ev->blocks > 0) {
+        const double frac = (double(ev->step) + double(ev->block) / double(ev->blocks)) / double(ev->steps);
+        pct = 16 + static_cast<int>(std::clamp(frac, 0.0, 1.0) * 70.0);
+      }
+      break;
+    case H3_STAGE_STEP_X0:
+      if (ev->steps > 0) pct = 16 + static_cast<int>(std::clamp(double(ev->step + 1) / double(ev->steps), 0.0, 1.0) * 70.0);
+      break;
+    case H3_STAGE_DECODE_START: pct = 88; break;
+    case H3_STAGE_DECODE_DONE: pct = 96; break;
+    case H3_STAGE_DONE: pct = 99; break;
+    default: return;
+  }
+  if (pct > 0) (*fn)(pct);
+}
+
+struct ProgressGuard {
+  h3_engine* engine = nullptr;
+  ~ProgressGuard() { if (engine) h3_set_progress(engine, nullptr, nullptr); }
+};
+
+RenderResult execute_render(ServerState& st, const RenderJob& job, const ProgressFn& on_progress) {
   const auto wall_t0 = Clock::now();
   ParsedRefs refs;
   std::vector<std::string> eff_options = st.base_options;
@@ -209,7 +258,7 @@ nlohmann::json execute_render(ServerState& st, const RenderJob& job) {
     if ((!parsed.first_frame.empty() || !parsed.last_frame.empty()) && frames == 1)
       throw std::runtime_error("first_frame/last_frame require video generation (frames >= 5)");
   } catch (const std::exception& e) {
-    throw BadRequestError(e.what());
+    throw BadRequest(e.what());
   }
 
   const auto io_in_t0 = Clock::now();
@@ -241,56 +290,48 @@ nlohmann::json execute_render(ServerState& st, const RenderJob& job) {
       }
       st.last_options = eff_options;
     }
+    ProgressGuard pguard{on_progress ? st.engine : nullptr};
+    if (on_progress) h3_set_progress(st.engine, relay_progress, const_cast<ProgressFn*>(&on_progress));
     h3_outputs out{};
     if (h3_render(st.engine, &inputs, &out)) throw std::runtime_error(h3_error(st.engine));
     if (out.step_ms && out.steps > 0) dit_ms = std::accumulate(out.step_ms, out.step_ms + out.steps, 0.0);
     owned = copy_output(out);
-    st.renders.fetch_add(1, std::memory_order_relaxed);
   }
 
   const auto io_out_t0 = Clock::now();
   if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path());
   const h3_outputs v = owned.view();
   write_output_media(v, out_path, encode);
-  return {{"ok", true}, {"out", job.out}, {"wall_ms", since_ms(wall_t0)}, {"dit_ms", dit_ms},
-          {"encode_ms", v.encode_ms}, {"pack_ms", v.pack_ms}, {"restore_ms", v.restore_ms},
-          {"sample_ms", v.sample_ms}, {"decode_ms", v.decode_ms}, {"io_ms", io_in_ms + since_ms(io_out_t0)},
-          {"cache_hit", v.is_cache_hit != 0}, {"frames", v.frame_count}, {"width", v.width},
-          {"height", v.height}, {"audio_samples", v.audio_samples}, {"audio_rate", v.audio_rate}};
+  return RenderResult{
+      job.out, since_ms(wall_t0), dit_ms, v.encode_ms, v.pack_ms, v.restore_ms,
+      v.sample_ms, v.decode_ms, io_in_ms + since_ms(io_out_t0), v.is_cache_hit != 0,
+      v.frame_count, v.width, v.height, v.audio_samples, v.audio_rate,
+  };
 }
 
-void handle_client(Socket client_fd, ServerState& st) {
+std::string find_option_value(const std::vector<std::string>& opts, std::string_view key) {
+  std::string out;
+  for (const std::string& o : opts) {
+    const std::size_t eq = o.find('=');
+    if (eq == std::string::npos) continue;
+    std::string k = ascii_lower(std::string_view(o).substr(0, eq));
+    std::replace(k.begin(), k.end(), '_', '-');
+    if (k == key) out = o.substr(eq + 1);
+  }
+  return out;
+}
+
+void handle_client(Socket client_fd, ApiRouter& router) {
   SocketGuard fd_guard{client_fd};
   set_sock_timeout(client_fd, SO_RCVTIMEO, k_recv_poll_s);
   set_sock_timeout(client_fd, SO_SNDTIMEO, k_io_deadline_s);
   try {
     const HttpRequest req = read_http(client_fd);
-    if (req.method == "GET" && req.path == "/health") {
-      const auto [free_mb, total_mb] = vram_mb(st.device);
-      send_json(client_fd, 200, "OK",
-                {{"ok", true}, {"ready", true}, {"abi_version", h3_abi_version()}, {"gpu", st.gpu_name},
-                 {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb},
-                 {"preload_codecs", st.preload_codecs}, {"renders", st.renders.load(std::memory_order_relaxed)}});
-    } else if (req.method == "POST" && req.path == "/free") {
-      std::lock_guard<std::mutex> lock(st.render_mu);
-      if (h3_free_vram(st.engine)) {
-        send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", h3_error(st.engine)}});
-      } else {
-        const auto [free_mb, total_mb] = vram_mb(st.device);
-        send_json(client_fd, 200, "OK", {{"ok", true}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb}});
-      }
-    } else if (req.method == "POST" && req.path == "/render") {
-      RenderJob job;
-      try { job = parse_render_json(req.body); }
-      catch (const std::exception& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); return; }
-      try { send_json(client_fd, 200, "OK", execute_render(st, job)); }
-      catch (const BadRequestError& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
-      catch (const std::exception& e) { send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}}); }
-    } else {
-      send_json(client_fd, 404, "Not Found", {{"ok", false}, {"error", "not found"}});
-    }
+    send_response(client_fd, router.dispatch(req));
+  } catch (const BadRequest& e) {
+    send_response(client_fd, json_response(e.status, openai_error(e.status, e.what(), e.param)));
   } catch (const std::exception& e) {
-    send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}});
+    send_response(client_fd, json_response(400, openai_error(400, e.what())));
   }
 }
 
@@ -305,7 +346,7 @@ struct WorkerPool {
   }
 };
 
-void install_serve_signals() {
+void install_signals() {
 #ifdef _WIN32
   g_stop.store(false, std::memory_order_release);
   ::SetConsoleCtrlHandler(win_ctrl, TRUE);
@@ -320,7 +361,7 @@ void install_serve_signals() {
 #endif
 }
 
-Socket open_listen_socket(const std::string& host, int port, std::string& bind_host) {
+Socket open_listener(const std::string& host, int port, std::string& bind_host) {
   const Socket listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (listen_fd == k_invalid_sock) throw std::runtime_error("serve: socket() failed: " + sock_err());
   SocketGuard fd_guard{listen_fd};
@@ -339,7 +380,7 @@ Socket open_listen_socket(const std::string& host, int port, std::string& bind_h
   return listen_fd;
 }
 
-void handle_http_client(Socket client_fd, ServerState& st, WorkerPool& pool) {
+void accept_client(Socket client_fd, ApiRouter& router, WorkerPool& pool) {
   bool busy = false;
   {
     std::lock_guard<std::mutex> lk(pool.mu);
@@ -348,13 +389,13 @@ void handle_http_client(Socket client_fd, ServerState& st, WorkerPool& pool) {
   }
   if (busy) {
     set_sock_timeout(client_fd, SO_SNDTIMEO, 2);
-    send_json(client_fd, 503, "Service Unavailable", {{"ok", false}, {"error", "server busy"}});
+    send_response(client_fd, json_response(503, openai_error(503, "server busy")));
     close_sock(client_fd);
     return;
   }
   try {
-    std::thread([client_fd, &st, &pool] {
-      try { handle_client(client_fd, st); } catch (...) {}
+    std::thread([client_fd, &router, &pool] {
+      try { handle_client(client_fd, router); } catch (...) {}
       std::lock_guard<std::mutex> lk(pool.mu);
       --pool.active;
       pool.cv.notify_all();
@@ -373,14 +414,13 @@ int serve(const ServeConfig& cfg) {
 #ifdef _WIN32
   WsaGuard wsa_guard;
 #endif
-  install_serve_signals();
+  install_signals();
 
   const auto start = Clock::now();
   ServerState st;
   st.device = cfg.device;
   st.video_encode = cfg.video_encode;
   st.base_options.push_back("preload_codecs=on");
-  st.preload_codecs = serves_preloaded_codecs(cfg.engine_options);
   st.base_options.insert(st.base_options.end(), cfg.engine_options.begin(), cfg.engine_options.end());
   st.last_options = st.base_options;
 
@@ -392,14 +432,38 @@ int serve(const ServeConfig& cfg) {
   struct EngineGuard { h3_engine*& p; ~EngineGuard() { if (p) h3_close(p); } } eng_guard{st.engine};
 
   cudaDeviceProp props{};
-  st.gpu_name = (cudaGetDeviceProperties(&props, cfg.device) == cudaSuccess) ? parse::clean_gpu_name(props.name) : "CUDA GPU";
+  const std::string gpu_name = (cudaGetDeviceProperties(&props, cfg.device) == cudaSuccess)
+                                   ? parse::clean_gpu_name(props.name)
+                                   : "CUDA GPU";
+
+  const std::string ckpt_opt = find_option_value(st.base_options, "checkpoint");
+  const fs::path models_dir = parse::resolve_models_dir(find_option_value(st.base_options, "models"));
+  const std::string active_model = !ckpt_opt.empty() ? fs::path(ckpt_opt).filename().string()
+                                                     : engine::render_meta(st.engine).model;
+
+  RenderBackend backend;
+  backend.gpu_name = gpu_name;
+  backend.default_model = active_model;
+  backend.models_dir = models_dir;
+  backend.preload_codecs = serves_preloaded_codecs(cfg.engine_options);
+  backend.vram_mb = [&] { return query_vram_mb(st.device); };
+  backend.free_vram = [&] {
+    std::lock_guard<std::mutex> lock(st.render_mu);
+    if (h3_free_vram(st.engine)) throw std::runtime_error(h3_error(st.engine));
+    return query_vram_mb(st.device);
+  };
+  backend.render = [&](const RenderJob& job, const ProgressFn& on_progress) {
+    return execute_render(st, job, on_progress);
+  };
+
+  ApiRouter router(std::move(backend));
 
   std::string bind_host;
-  const Socket listen_fd = open_listen_socket(cfg.host, cfg.port, bind_host);
+  const Socket listen_fd = open_listener(cfg.host, cfg.port, bind_host);
   SocketGuard fd_guard{listen_fd};
 
-  std::fprintf(stderr, "tela serve: listening on %s:%d gpu=%s ready_s=%.2f\n", bind_host.c_str(), cfg.port,
-               st.gpu_name.c_str(), since_ms(start) / 1000.0);
+  std::fprintf(stderr, "tela serve: listening on %s:%d gpu=%s model=%s ready_s=%.2f\n",
+               bind_host.c_str(), cfg.port, gpu_name.c_str(), active_model.c_str(), since_ms(start) / 1000.0);
   std::fflush(stderr);
 
   WorkerPool pool;
@@ -417,12 +481,13 @@ int serve(const ServeConfig& cfg) {
       if (!sock_eintr() && !stop_requested()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
       continue;
     }
-    handle_http_client(client_fd, st, pool);
+    accept_client(client_fd, router, pool);
   }
 
   pool.wait_idle();
+  router.shutdown();
   std::fprintf(stderr, "tela serve: shutdown complete (renders=%llu)\n",
-               static_cast<unsigned long long>(st.renders.load(std::memory_order_relaxed)));
+               static_cast<unsigned long long>(router.renders()));
   std::fflush(stderr);
   return 0;
 }
