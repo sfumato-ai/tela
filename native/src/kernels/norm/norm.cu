@@ -135,22 +135,32 @@ __global__ void project_kernel(const float* __restrict__ curve, int n, const uin
   }
 }
 
-template <int Threads, int MaxPerThread>
+template <bool PerRow, int Threads, int MaxPerThread>
 __global__ void __launch_bounds__(Threads)
 modulate_cta_kernel(const uint4* __restrict__ x, const uint4* __restrict__ weight, float eps, const float* shift,
-                    const float* scale, int stride, const Range* ranges, int count, int width,
-                    uint4* __restrict__ out) {
+                    const float* scale, int stride,
+                    const std::conditional_t<PerRow, std::int32_t, Range>* __restrict__ spec, int count_or_rows,
+                    int width, uint4* __restrict__ out) {
   constexpr int n_warps = Threads / warp_size;
   __shared__ float shared[2][n_warps];
+  [[maybe_unused]] __shared__ int s_mod[2];
   const int vectors = width / vector_width;
   const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
   const std::uint64_t pol = l2::policy<l2::Evict::first>();
   int buf = 0;
-  for (int r = 0; r < count; ++r) {
-    const Range range = ranges[r];
-    const float* row_shift = shift + std::size_t(range.mod) * stride;
-    const float* row_scale = scale + std::size_t(range.mod) * stride;
-    for (int row = range.begin + int(blockIdx.x); row < range.end; row += int(gridDim.x)) {
+  for (int r = 0; r < (PerRow ? 1 : count_or_rows); ++r) {
+    int begin = 0, end = count_or_rows;
+    const float* range_shift = nullptr;
+    const float* range_scale = nullptr;
+    if constexpr (!PerRow) {
+      const Range range = spec[r];
+      begin = range.begin;
+      end = range.end;
+      const std::size_t mod_off = std::size_t(range.mod) * stride;
+      range_shift = shift + mod_off;
+      range_scale = scale + mod_off;
+    }
+    for (int row = begin + int(blockIdx.x); row < end; row += int(gridDim.x)) {
       const uint4* in = x + std::size_t(row) * vectors;
       uint4 held[MaxPerThread];
       float sum = 0.f;
@@ -167,10 +177,20 @@ modulate_cta_kernel(const uint4* __restrict__ x, const uint4* __restrict__ weigh
 #pragma unroll
       for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, offset);
       if (lane == 0) shared[buf][warp] = sum;
+      if constexpr (PerRow) {
+        if (tid == 0) s_mod[buf] = spec[row];
+      }
       __syncthreads();
       float total_ss = 0.f;
 #pragma unroll
       for (int w = 0; w < n_warps; ++w) total_ss += shared[buf][w];
+      const float* row_shift = range_shift;
+      const float* row_scale = range_scale;
+      if constexpr (PerRow) {
+        const std::size_t mod_off = std::size_t(s_mod[buf]) * stride;
+        row_shift = shift + mod_off;
+        row_scale = scale + mod_off;
+      }
       buf ^= 1;
       const float inverse = rsqrtf(total_ss / float(width) + eps);
       uint4* dst = out + std::size_t(row) * vectors;
@@ -186,62 +206,6 @@ modulate_cta_kernel(const uint4* __restrict__ x, const uint4* __restrict__ weigh
           for (int k = 0; k < vector_width; ++k) result.v[k] = fmaf(a.v[k] * inverse * g.v[k], 1.f + sc.v[k], sh.v[k]);
           l2::st16<l2::Evict::first>(dst + v, pack(result), pol);
         }
-      }
-    }
-  }
-}
-
-template <int Threads, int MaxPerThread>
-__global__ void __launch_bounds__(Threads)
-modulate_rows_cta_kernel(const uint4* __restrict__ x, const uint4* __restrict__ weight, float eps, const float* shift,
-                         const float* scale, int stride, const std::int32_t* __restrict__ row_mod, int rows, int width,
-                         uint4* __restrict__ out) {
-  constexpr int n_warps = Threads / warp_size;
-  __shared__ float shared[2][n_warps];
-  __shared__ int s_mod[2];
-  const int vectors = width / vector_width;
-  const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
-  int buf = 0;
-  for (int row = int(blockIdx.x); row < rows; row += int(gridDim.x)) {
-    const uint4* in = x + std::size_t(row) * vectors;
-    uint4 held[MaxPerThread];
-    float sum = 0.f;
-#pragma unroll
-    for (int i = 0; i < MaxPerThread; ++i) {
-      const int v = tid + i * Threads;
-      if (v < vectors) {
-        held[i] = l2::ld_stream<l2::Evict::first>(in + v, pol);
-        const Floats8 a = unpack(held[i]);
-#pragma unroll
-        for (int k = 0; k < vector_width; ++k) sum = fmaf(a.v[k], a.v[k], sum);
-      }
-    }
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, offset);
-    if (lane == 0) shared[buf][warp] = sum;
-    if (tid == 0) s_mod[buf] = row_mod[row];
-    __syncthreads();
-    float total_ss = 0.f;
-#pragma unroll
-    for (int w = 0; w < n_warps; ++w) total_ss += shared[buf][w];
-    const std::size_t mod_off = std::size_t(s_mod[buf]) * stride;
-    buf ^= 1;
-    const float inverse = rsqrtf(total_ss / float(width) + eps);
-    const float* row_shift = shift + mod_off;
-    const float* row_scale = scale + mod_off;
-    uint4* dst = out + std::size_t(row) * vectors;
-#pragma unroll
-    for (int i = 0; i < MaxPerThread; ++i) {
-      const int v = tid + i * Threads;
-      if (v < vectors) {
-        const Floats8 a = unpack(held[i]), g = unpack(weight[v]);
-        const Floats8 sh = load_floats(row_shift + v * vector_width);
-        const Floats8 sc = load_floats(row_scale + v * vector_width);
-        Floats8 result;
-#pragma unroll
-        for (int k = 0; k < vector_width; ++k) result.v[k] = fmaf(a.v[k] * inverse * g.v[k], 1.f + sc.v[k], sh.v[k]);
-        l2::st16<l2::Evict::first>(dst + v, pack(result), pol);
       }
     }
   }
@@ -660,6 +624,54 @@ void launch_act(T* x, std::size_t count, cudaStream_t stream) {
   CUDA_CHECK(cudaGetLastError());
 }
 
+template <bool PerRow, int Threads, int MaxPerThread>
+void dispatch_modulate(const uint4* x, const uint4* weight, float eps, const float* shift, const float* scale,
+                       int stride, const std::conditional_t<PerRow, std::int32_t, Range>* spec, int count_or_rows,
+                       int width, uint4* out, cudaStream_t stream) {
+  auto k = modulate_cta_kernel<PerRow, Threads, MaxPerThread>;
+  k<<<resident_blocks_cached<Threads>(k), Threads, 0, stream>>>(
+      x, weight, eps, shift, scale, stride, spec, count_or_rows, width, out);
+}
+
+template <bool PerRow>
+void launch_modulate(const __nv_bfloat16* x, const __nv_bfloat16* weight, float eps, const float* shift,
+                     const float* scale, int stride,
+                     const std::conditional_t<PerRow, std::int32_t, Range>* spec, int count_or_rows, int width,
+                     __nv_bfloat16* out, cudaStream_t stream) {
+  if constexpr (PerRow) {
+    if (count_or_rows <= 0) return;
+  }
+  require_vectors(x, "x", width);
+  require_vectors(weight, "weight", width);
+  require_vectors(out, "out", width);
+  require_vectors(shift, "shift", width);
+  require_vectors(scale, "scale", width);
+  const int vectors = width / vector_width;
+  if (vectors > 3 * block_threads)
+    throw std::invalid_argument(PerRow ? "norm: modulate_rows holds rows up to 6144 wide"
+                                       : "norm: modulate holds rows up to 6144 wide");
+  const auto* xv = reinterpret_cast<const uint4*>(x);
+  const auto* wv = reinterpret_cast<const uint4*>(weight);
+  auto* ov = reinterpret_cast<uint4*>(out);
+  constexpr int k_norm_threads = 224;
+  if (width % 256 == 0) {
+    const int n_groups = width / 256;
+    if (n_groups <= 7) dispatch_modulate<PerRow, k_norm_threads, 1>(xv, wv, eps, shift, scale, stride, spec, count_or_rows, width, ov, stream);
+    else if (n_groups <= 14) dispatch_modulate<PerRow, k_norm_threads, 2>(xv, wv, eps, shift, scale, stride, spec, count_or_rows, width, ov, stream);
+    else if (n_groups <= 21) dispatch_modulate<PerRow, k_norm_threads, 3>(xv, wv, eps, shift, scale, stride, spec, count_or_rows, width, ov, stream);
+    else dispatch_modulate<PerRow, k_norm_threads, 4>(xv, wv, eps, shift, scale, stride, spec, count_or_rows, width, ov, stream);
+  } else if (vectors <= block_threads) {
+    dispatch_modulate<PerRow, block_threads, 1>(xv, wv, eps, shift, scale, stride, spec, count_or_rows, width, ov, stream);
+  } else if (vectors <= 2 * block_threads) {
+    dispatch_modulate<PerRow, block_threads, 2>(xv, wv, eps, shift, scale, stride, spec, count_or_rows, width, ov, stream);
+  } else if constexpr (PerRow) {
+    dispatch_modulate<PerRow, k_norm_threads, 4>(xv, wv, eps, shift, scale, stride, spec, count_or_rows, width, ov, stream);
+  } else {
+    dispatch_modulate<PerRow, block_threads, 3>(xv, wv, eps, shift, scale, stride, spec, count_or_rows, width, ov, stream);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
 }
 
 void project_adaln(const float* curve, int n, const __nv_bfloat16* w, const float* bias, int outputs, float* out,
@@ -674,88 +686,13 @@ void project_adaln(const float* curve, int n, const __nv_bfloat16* w, const floa
 void modulate(const __nv_bfloat16* x, const __nv_bfloat16* weight, float eps, const float* shift,
               const float* scale, int stride, const Range* ranges, int count, int width, __nv_bfloat16* out,
               cudaStream_t stream) {
-  require_vectors(x, "x", width);
-  require_vectors(weight, "weight", width);
-  require_vectors(out, "out", width);
-  require_vectors(shift, "shift", width);
-  require_vectors(scale, "scale", width);
-  const int vectors = width / vector_width;
-  if (vectors > 3 * block_threads)
-    throw std::invalid_argument("norm: modulate holds rows up to 6144 wide");
-  const auto* xv = reinterpret_cast<const uint4*>(x);
-  const auto* wv = reinterpret_cast<const uint4*>(weight);
-  auto* ov = reinterpret_cast<uint4*>(out);
-  constexpr int kNormThreads = 224;
-  if (width % 256 == 0) {
-    const int n_groups = width / 256;
-    if (n_groups <= 7) {
-      modulate_cta_kernel<kNormThreads, 1><<<resident_blocks_cached<kNormThreads>(modulate_cta_kernel<kNormThreads, 1>), kNormThreads, 0, stream>>>(
-          xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
-    } else if (n_groups <= 14) {
-      modulate_cta_kernel<kNormThreads, 2><<<resident_blocks_cached<kNormThreads>(modulate_cta_kernel<kNormThreads, 2>), kNormThreads, 0, stream>>>(
-          xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
-    } else if (n_groups <= 21) {
-      modulate_cta_kernel<kNormThreads, 3><<<resident_blocks_cached<kNormThreads>(modulate_cta_kernel<kNormThreads, 3>), kNormThreads, 0, stream>>>(
-          xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
-    } else {
-      modulate_cta_kernel<kNormThreads, 4><<<resident_blocks_cached<kNormThreads>(modulate_cta_kernel<kNormThreads, 4>), kNormThreads, 0, stream>>>(
-          xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
-    }
-  } else if (vectors <= block_threads) {
-    modulate_cta_kernel<block_threads, 1><<<resident_blocks_cached(modulate_cta_kernel<block_threads, 1>), block_threads, 0, stream>>>(
-        xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
-  } else if (vectors <= 2 * block_threads) {
-    modulate_cta_kernel<block_threads, 2><<<resident_blocks_cached(modulate_cta_kernel<block_threads, 2>), block_threads, 0, stream>>>(
-        xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
-  } else {
-    modulate_cta_kernel<block_threads, 3><<<resident_blocks_cached(modulate_cta_kernel<block_threads, 3>), block_threads, 0, stream>>>(
-        xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
-  }
-  CUDA_CHECK(cudaGetLastError());
+  launch_modulate<false>(x, weight, eps, shift, scale, stride, ranges, count, width, out, stream);
 }
 
 void modulate_rows(const __nv_bfloat16* x, const __nv_bfloat16* weight, float eps, const float* shift,
                    const float* scale, int stride, const std::int32_t* row_mod, int rows, int width,
                    __nv_bfloat16* out, cudaStream_t stream) {
-  if (rows <= 0) return;
-  require_vectors(x, "x", width);
-  require_vectors(weight, "weight", width);
-  require_vectors(out, "out", width);
-  require_vectors(shift, "shift", width);
-  require_vectors(scale, "scale", width);
-  const int vectors = width / vector_width;
-  if (vectors > 3 * block_threads)
-    throw std::invalid_argument("norm: modulate_rows holds rows up to 6144 wide");
-  const auto* xv = reinterpret_cast<const uint4*>(x);
-  const auto* wv = reinterpret_cast<const uint4*>(weight);
-  auto* ov = reinterpret_cast<uint4*>(out);
-  constexpr int k_norm_threads = 224;
-  if (width % 256 == 0) {
-    const int n_groups = width / 256;
-    if (n_groups <= 7) {
-      modulate_rows_cta_kernel<k_norm_threads, 1><<<resident_blocks_cached<k_norm_threads>(modulate_rows_cta_kernel<k_norm_threads, 1>), k_norm_threads, 0, stream>>>(
-          xv, wv, eps, shift, scale, stride, row_mod, rows, width, ov);
-    } else if (n_groups <= 14) {
-      modulate_rows_cta_kernel<k_norm_threads, 2><<<resident_blocks_cached<k_norm_threads>(modulate_rows_cta_kernel<k_norm_threads, 2>), k_norm_threads, 0, stream>>>(
-          xv, wv, eps, shift, scale, stride, row_mod, rows, width, ov);
-    } else if (n_groups <= 21) {
-      modulate_rows_cta_kernel<k_norm_threads, 3><<<resident_blocks_cached<k_norm_threads>(modulate_rows_cta_kernel<k_norm_threads, 3>), k_norm_threads, 0, stream>>>(
-          xv, wv, eps, shift, scale, stride, row_mod, rows, width, ov);
-    } else {
-      modulate_rows_cta_kernel<k_norm_threads, 4><<<resident_blocks_cached<k_norm_threads>(modulate_rows_cta_kernel<k_norm_threads, 4>), k_norm_threads, 0, stream>>>(
-          xv, wv, eps, shift, scale, stride, row_mod, rows, width, ov);
-    }
-  } else if (vectors <= block_threads) {
-    modulate_rows_cta_kernel<block_threads, 1><<<resident_blocks_cached(modulate_rows_cta_kernel<block_threads, 1>), block_threads, 0, stream>>>(
-        xv, wv, eps, shift, scale, stride, row_mod, rows, width, ov);
-  } else if (vectors <= 2 * block_threads) {
-    modulate_rows_cta_kernel<block_threads, 2><<<resident_blocks_cached(modulate_rows_cta_kernel<block_threads, 2>), block_threads, 0, stream>>>(
-        xv, wv, eps, shift, scale, stride, row_mod, rows, width, ov);
-  } else {
-    modulate_rows_cta_kernel<k_norm_threads, 4><<<resident_blocks_cached<k_norm_threads>(modulate_rows_cta_kernel<k_norm_threads, 4>), k_norm_threads, 0, stream>>>(
-        xv, wv, eps, shift, scale, stride, row_mod, rows, width, ov);
-  }
-  CUDA_CHECK(cudaGetLastError());
+  launch_modulate<true>(x, weight, eps, shift, scale, stride, row_mod, rows, width, out, stream);
 }
 
 void gate(__nv_bfloat16* x, const __nv_bfloat16* y, const float* gate, int stride, const Range* ranges, int count,

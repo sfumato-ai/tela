@@ -71,6 +71,8 @@ struct Request {
   layout::Layout layout_uncond_no_kf;
   int cond_video_no_kf_rows = 0;
   bool diff_diffusion = false;
+  int min_timesteps = 0, min_ranges = 0;
+  bool force_row_mod = false, force_video_head_t = false;
 
   bool use_no_kf_layout(float sigma) const noexcept {
     return layout_no_kf.rows > 0 && keyframe_until > 0.f && sigma < keyframe_until;

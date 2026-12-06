@@ -1012,11 +1012,11 @@ class ApiRouter {
       if (req.method == "GET" && req.path.starts_with("/v1/models/")) return handle_models(req.path.substr(11));
       if (req.method == "POST" && req.path == "/v1/images/generations") return handle_image(req, false);
       if (req.method == "POST" && req.path == "/v1/images/edits") return handle_image(req, true);
-      if (req.method == "GET" && req.path.starts_with("/v1/images/") && req.path.ends_with("/content"))
+      if (req.method == "GET" && req.path.size() > 19 && req.path.starts_with("/v1/images/") && req.path.ends_with("/content"))
         return handle_image_content(req.path.substr(11, req.path.size() - 19));
       if (req.method == "POST" && req.path == "/v1/videos") return handle_video_create(req);
       if (req.method == "GET" && req.path == "/v1/videos") return handle_video_list();
-      if (req.method == "GET" && req.path.starts_with("/v1/videos/") && req.path.ends_with("/content"))
+      if (req.method == "GET" && req.path.size() > 19 && req.path.starts_with("/v1/videos/") && req.path.ends_with("/content"))
         return handle_video_content(req.path.substr(11, req.path.size() - 19));
       if (req.method == "GET" && req.path.starts_with("/v1/videos/")) return handle_video_get(req.path.substr(11));
       if (req.method == "DELETE" && req.path.starts_with("/v1/videos/")) return handle_video_delete(req.path.substr(11));
@@ -1131,7 +1131,8 @@ class ApiRouter {
                                                : scan_diffusion_models(backend_.models_dir, backend_.default_model);
     if (id_suffix.empty()) return json_response(200, list);
     for (const auto& item : list["data"]) {
-      if (item.contains("id") && item["id"] == id_suffix) return json_response(200, item);
+      if (item.contains("id") && item["id"].is_string() && item["id"].get_ref<const std::string&>() == id_suffix)
+        return json_response(200, item);
     }
     return json_response(404, openai_error(404, "model not found: " + std::string(id_suffix), "model"));
   }

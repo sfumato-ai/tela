@@ -343,6 +343,10 @@ void test_openai_router() {
                    "POST /render error keeps Deprecation: true header");
   }
 
+  check::require(router.dispatch(make_req("GET", "/v1/images/content")).status == 404,
+                 "GET /v1/images/content returns 404 without underflow");
+  check::require(router.dispatch(make_req("GET", "/v1/videos/content")).status == 404,
+                 "GET /v1/videos/content returns 404 without underflow");
   check::require(router.dispatch(make_req("GET", "/v1/unknown")).status == 404, "unknown route 404");
   router.shutdown();
 }

@@ -222,6 +222,37 @@ void test_pack_and_modulation_invariants() {
                      wreq.mask_video.size() == wreq.clean_video.size(),
                  "make_window_request preserves per-window clean_video and mask_video slices");
   check::require(std::abs(wreq.clean_video[0] - 0.25f) < 1e-6f, "window slice preserves clean_video data");
+
+  model::Request split = req;
+  std::fill(split.mask_video.begin(), split.mask_video.end(), 1.f);
+  for (int c = 0; c < model::latent_channels; ++c) {
+    for (int py = 0; py < 4; ++py) {
+      for (int px = 0; px < 4; ++px) {
+        const float w0_val = float(py * 2 + (px / 2) + 1) * 0.1f;
+        const float w1_val = ((py + px) & 1) ? 0.f : 1.f;
+        for (int dy = 0; dy < 2; ++dy)
+          for (int dx = 0; dx < 2; ++dx) {
+            const int y = py * 2 + dy, x = px * 2 + dx;
+            split.mask_video[((std::size_t(c) * t + 0) * lh + y) * lw + x] = w0_val;
+            for (int f = 4; f < 7; ++f)
+              split.mask_video[((std::size_t(c) * t + f) * lh + y) * lw + x] = w1_val;
+          }
+      }
+    }
+  }
+  model::ContextWindow w0{}, w1{};
+  w0.layout = req.layout; w0.video_begin = 0; w0.video_len = 3;
+  w1.layout = req.layout; w1.video_begin = 4; w1.video_len = 3;
+  const std::vector<model::ContextWindow> pair = {w0, w1};
+  const model::Modulation m0 = model::assign_modulation(model::make_window_request(split, w0), split.sigmas[0]);
+  const model::Modulation m1 = model::assign_modulation(model::make_window_request(split, w1), split.sigmas[0]);
+  const model::Request agg = model::make_window_request(split, pair);
+  check::require(m0.timesteps.size() > m1.timesteps.size() && !m0.use_row_mod && m1.use_row_mod &&
+                     m1.ranges.size() > m0.ranges.size(),
+                 "split windows separate timestep maximum from range/row_mod maximum");
+  check::require(agg.min_timesteps >= int(m0.timesteps.size()) && agg.min_ranges >= int(m1.ranges.size()) &&
+                     agg.force_row_mod && agg.force_video_head_t,
+                 "make_window_request captures independent modulation maxima across all windows");
 }
 
 }

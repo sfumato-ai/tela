@@ -210,20 +210,26 @@ Request make_window_request(const Request& base, std::span<const ContextWindow> 
   if (max_pin_v > 0 && tmpl.pin_video_t == 0) tmpl.pin_video_t = std::min(max_pin_v, std::max(0, tmpl.video_len - 1));
   if (max_pin_a > 0 && tmpl.pin_audio_t == 0) tmpl.pin_audio_t = std::min(max_pin_a, std::max(0, tmpl.audio_len - 1));
   Request out = make_window_request(base, tmpl);
-  if (!base.mask_video.empty() && windows.size() > 1 && base.sigmas.size() >= 2) {
-    std::size_t best_ts = 0, best_rng = 0;
-    for (std::size_t i = 0; i < windows.size(); ++i) {
-      const Request cand = make_window_request(base, windows[i]);
-      std::size_t ts = 0, rng = 0;
-      const int steps = int(cand.sigmas.size()) - 1;
+  if (base.sigmas.size() >= 2) {
+    const int steps = int(base.sigmas.size()) - 1;
+    const bool allow_pin = base.noise_video.size() >= base.video.size();
+    auto scan = [&](const ContextWindow& w) {
+      const Request cand = make_window_request(base, w);
       for (int s = 0; s < steps; ++s) {
         const Modulation m = assign_modulation(cand, cand.sigmas[s], diff_threshold_for_step(cand, s));
-        ts = std::max(ts, m.timesteps.size());
-        rng = std::max(rng, m.ranges.size());
+        out.min_timesteps = std::max(out.min_timesteps, int(m.timesteps.size()));
+        out.min_ranges = std::max(out.min_ranges, int(m.ranges.size()));
+        out.force_row_mod = out.force_row_mod || m.use_row_mod;
+        out.force_video_head_t = out.force_video_head_t || !m.video_head_t.empty();
       }
-      if (ts > best_ts || (ts == best_ts && rng > best_rng)) {
-        best_ts = ts, best_rng = rng;
-        out.mask_video = cand.mask_video;
+    };
+    for (const ContextWindow& w : windows) {
+      scan(w);
+      if (!allow_pin && (w.pin_video_t > 0 || w.pin_audio_t > 0)) {
+        ContextWindow unpinned = w;
+        unpinned.pin_video_t = 0;
+        unpinned.pin_audio_t = 0;
+        scan(unpinned);
       }
     }
   }
@@ -340,6 +346,10 @@ WindowContext prepare_window_tables(Model& model, const Request& base, std::span
       for (int step = 0; step < ctx.steps; ++step) {
         const Modulation mod =
             assign_modulation(ctx.win_reqs[wi], base.sigmas[step], diff_threshold_for_step(ctx.win_reqs[wi], step));
+        if (int(mod.timesteps.size()) > b.timesteps || int(mod.ranges.size()) > b.range_count ||
+            (mod.use_row_mod && !b.row_mod) || (b.row_mod && int(mod.row_mod.size()) > b.row_mod_stride) ||
+            (!mod.video_head_t.empty() && (!b.video_head_t || int(mod.video_head_t.size()) > b.video_head_stride)))
+          throw std::runtime_error("sampler: arena modulation tables are undersized for context window");
         std::copy(mod.timesteps.begin(), mod.timesteps.end(), ctx.win_curve_t[wi].begin() + std::size_t(step) * b.timesteps);
         std::copy(mod.ranges.begin(), mod.ranges.end(), ctx.win_ranges[wi].begin() + std::size_t(step) * b.range_count);
         if (b.row_mod)
@@ -589,6 +599,7 @@ Result render_blended_windows(Model& model, const Request& base, std::span<const
   std::vector<float> x_video = base.video, x_audio = base.audio;
   std::vector<float> acc_video(ctx.total_v_floats, 0.f), acc_audio(ctx.total_a_floats, 0.f);
   std::vector<float> w_video(base.video_t, 0.f), w_audio(base.audio_t, 0.f), prev_den_v(ctx.win_v_floats);
+  std::vector<float> win_nv((ctx.has_video_mask && b.latents.mask != nullptr) ? ctx.win_v_floats : 0, 0.f);
   const std::size_t clean_a_slot = (ctx.audio_forced && b.latents.mask != nullptr) ? ctx.win_a_floats : 0;
   const std::size_t den_a_slot = (!ctx.audio_forced) ? ctx.win_a_floats : 0;
   WinSlots slots(ctx.win_v_floats, ctx.win_a_floats, clean_a_slot, ctx.tail_cond_v, ctx.tail_cond_a, den_a_slot);
@@ -665,7 +676,6 @@ Result render_blended_windows(Model& model, const Request& base, std::span<const
       if (ctx.has_video_mask && b.latents.mask != nullptr) {
         detail::upload(b.latents.mask, ctx.win_reqs[wi].mask_video, stream);
         detail::upload(b.latents.clean, ctx.win_reqs[wi].clean_video, stream);
-        std::vector<float> win_nv(ctx.win_v_floats, 0.f);
         if (base.noise_video.size() >= ctx.total_v_floats) {
           const float* nv_src = base.noise_video.data();
           copy_video(nv_src, base.video_t, win.video_begin, win_nv.data(), ctx.win_t, 0, ctx.win_t, ctx.hw);

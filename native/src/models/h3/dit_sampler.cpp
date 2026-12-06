@@ -491,8 +491,8 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   if (request.video_h % 2 || request.video_w % 2)
     throw std::runtime_error("request: the video latent's h and w must be even");
 
-  int timesteps = 0, range_count = 0;
-  bool use_row_mod = false, has_video_head_t = false;
+  int timesteps = request.min_timesteps, range_count = request.min_ranges;
+  bool use_row_mod = request.force_row_mod, has_video_head_t = request.force_video_head_t;
   for (int step = 0; step < steps; ++step) {
     const Modulation mod = assign_modulation(request, request.sigmas[step], diff_threshold_for_step(request, step));
     timesteps = std::max(timesteps, int(mod.timesteps.size()));
