@@ -115,7 +115,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | awk '/Test #/{print "test_" $3}')
+          mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | awk '/#[0-9]+:/{print "test_" $3}')
           cmake --build build --parallel --target "${cpu_targets[@]}"
 
       - name: Run CPU tests under ASan + UBSan
