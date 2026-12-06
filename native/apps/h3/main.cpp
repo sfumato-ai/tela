@@ -29,14 +29,36 @@ namespace {
 struct Cli {
   std::vector<fs::path> guides;
   std::vector<cli::SheetRef> sheets;
+  std::vector<std::string> refmods;
   fs::path first_frame, last_frame, audio, output;
-  std::string prompt, prompt_neg, request, name;
+  std::string prompt, prompt_neg, request, name, shots;
   bool has_prompt = false, has_name = false;
   float cfg = 0.0f;
   std::uint64_t seed = 0;
   int width = 0, height = 0, frames = 0;
   engine::VideoEncodeOptions video_encode{};
   std::vector<std::string> options;
+};
+
+struct RefModCli {
+  std::vector<engine::RefModSource> sources;
+  std::string output;
+  engine::RefModBuildConfig config;
+  std::vector<std::string> options;
+};
+
+struct ShotSpec {
+  std::string prompt;
+  std::string prompt_neg;
+  int frames = 0;
+  std::optional<std::uint64_t> seed;
+  std::optional<float> cfg;
+  std::optional<std::vector<std::string>> refmods;
+  std::vector<cli::SheetRef> sheets;
+  fs::path guide, audio;
+  std::optional<std::string> first_frame;
+  std::optional<std::string> last_frame;
+  std::optional<bool> chain;
 };
 
 struct QuantizeCli {
@@ -46,7 +68,8 @@ struct QuantizeCli {
 
 std::string usage_text() {
   return
-      "usage: tela render [--ref <path>[:<size>] ...] [--first-frame <path>] [--last-frame <path>] --prompt <text|@file> [--prompt-neg <text|@file>]\n"
+      "usage: tela render [--ref <path>[:<size>] ...] [--refmod <name|path>[:strength[:copies]] ...] [--shots <@storyboard.json>]\n"
+      "                   [--first-frame <path>] [--last-frame <path>] --prompt <text|@file> [--prompt-neg <text|@file>]\n"
       "                   [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n>] [--seed <n|-1>]\n"
       "                   [--sampler <lcm|euler|piflow>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"
       "                   [--audio forced|generate|none|<path>] [--lora none|file[:s[:fold|branch|ref]]]\n"
@@ -55,6 +78,7 @@ std::string usage_text() {
       "                   [--cuda-graph off|on|auto] [--capture-hessians <dir>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p]\n"
       "                   [-o out.mp4|out.png|folder/] [--name <template>]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
+      "       tela refmod --ref <path>[:<size>] ... -o <name|path> [--name <label>] [--mask <path>] [--concept <type>] [--description <text>] [--retention <0..1|preset>] [--dtype f32|f16|bf16] [--models <dir>] [--device <n>]\n"
       "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--key value ...]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
       "       tela quantize --in <checkpoint> -o <out.safetensors> [--format int4|nvfp4] [--act-scales <file>] [--hessians <dir>] [--hadamard none|16] [--lora ...] [--models <dir>] [--device <n>]\n"
@@ -64,6 +88,7 @@ std::string usage_text() {
       "       attn=fp4|fp8|int8  attn-dense=f16|fp4|fp8|int8  attn-sparse=fp4|fp8|int8\n"
       "       vae-video-enc=int8|fp16  vae-video-dec=int8|int8:bf16|int4  text=int8|int4  (default: int8)\n"
       "ref:   --ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]] [--ref-mask <path|off>] [--ref-vlm-drop on|off] [--ref-cache off|auto|dna|dna:<steps>]\n"
+      "       --refmod <name|path>[:strength[:copies]] (bare names resolve inside $TELA_MODELS/refmods/)\n"
       "vram:  --vram-budget <auto|6gb|8gb|12gb|16gb|24gb|<MiB>mb|<GiB>gb> [--qkv-chunk <auto|off|N>] [--preload-codecs on|off]\n"
       "       [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global] [--window-blend auto|average|pin]\n"
       "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/) using --name / $TELA_OUTPUT_NAME; never overwrites unless TELA_OVERWRITE=1\n"
@@ -153,6 +178,14 @@ Cli parse_render(const std::vector<std::string>& args) {
         cli.guides.push_back(ref.path);
         if (!ref.guide_mp_text.empty()) cli.options.push_back("guide-megapixels=" + ref.guide_mp_text);
       } else cli.audio = ref.path;
+    } else if (key == "refmod") {
+      const std::string val = cur.need(key, eq);
+      const std::string low = cli::ascii_lower(val);
+      if (low == "none" || low == "off") cli.refmods.clear();
+      else cli.refmods.push_back(val);
+      cli.options.push_back("refmod=" + val);
+    } else if (key == "shots") {
+      cli.shots = cur.need(key, eq);
     } else if (key == "prompt") { cli.prompt = cli::resolve_prompt_text(cur.need(key, eq)); cli.has_prompt = true; }
     else if (key == "prompt-neg") cli.prompt_neg = cli::resolve_prompt_text(cur.need(key, eq));
     else if (key == "cfg") {
@@ -249,6 +282,129 @@ QuantizeCli parse_quantize(const std::vector<std::string>& args) {
   return q;
 }
 
+RefModCli parse_refmod_cli(const std::vector<std::string>& args) {
+  RefModCli rm;
+  for (FlagCursor cur{args, 0, true}; !cur.done();) {
+    auto [key, eq] = cur.next();
+    if (key == "ref") {
+      const cli::ParsedRef ref = cli::parse_ref_spec(cur.need(key, eq));
+      const refmod::Kind kind = ref.kind == cli::RefKind::image
+                                    ? refmod::Kind::image
+                                    : (ref.kind == cli::RefKind::video ? refmod::Kind::video : refmod::Kind::audio);
+      rm.sources.push_back({kind, ref.path, ref.mp});
+      if (!ref.guide_mp_text.empty()) rm.options.push_back("guide-megapixels=" + ref.guide_mp_text);
+    } else if (key == "output") rm.output = cur.need(key, eq);
+    else if (key == "name") rm.config.name = cur.need(key, eq);
+    else if (key == "concept" || key == "concept-type") rm.config.concept_type = cur.need(key, eq);
+    else if (key == "description") rm.config.description = cur.need(key, eq);
+    else if (key == "mask") rm.config.mask = cur.need(key, eq);
+    else if (key == "retention") {
+      const std::string val = cur.need(key, eq);
+      if (const auto preset = refmod::parse_retention_preset(val)) rm.config.retention = *preset;
+      else {
+        rm.config.retention = parse_flag_float(key, val);
+        if (!(rm.config.retention >= 0.f && rm.config.retention <= 1.f)) usage("--retention must be in [0, 1]");
+      }
+    } else if (key == "max-seconds") {
+      rm.config.max_seconds = parse_flag_float(key, cur.need(key, eq));
+      if (!(rm.config.max_seconds > 0.0)) usage("--max-seconds must be positive");
+    } else if (key == "frames") {
+      rm.config.max_frames = parse_flag_int<int>(key, cur.need(key, eq));
+      if (rm.config.max_frames < 0) usage("--frames must be 0 or more");
+    } else if (key == "dtype") {
+      const std::string low = cli::ascii_lower(cur.need(key, eq));
+      if (low == "f32" || low == "fp32") rm.config.dtype = Dtype::f32;
+      else if (low == "f16" || low == "fp16") rm.config.dtype = Dtype::f16;
+      else if (low == "bf16") rm.config.dtype = Dtype::bf16;
+      else usage("--dtype must be one of f32 f16 bf16");
+    } else if (key == "size") {
+      int dummy_w = 0, dummy_h = 0;
+      try { cli::apply_size_spec(cur.need(key, eq), dummy_w, dummy_h, rm.options); }
+      catch (const std::exception& e) { usage(e.what()); }
+      if (dummy_w > 0 && dummy_h > 0)
+        rm.options.push_back("megapixels=" + std::to_string(double(dummy_w) * dummy_h / (1024.0 * 1024.0)));
+    } else {
+      push_engine_opt(rm.options, key, cur.opt(eq));
+    }
+  }
+  if (rm.sources.empty()) usage("refmod: at least one --ref <path> is required");
+  if (rm.output.empty()) usage("refmod: -o <name|path> is missing");
+  return rm;
+}
+
+int run_refmod(const RefModCli& rm) {
+  std::vector<std::string_view> views;
+  views.reserve(rm.options.size());
+  for (const std::string& o : rm.options) views.emplace_back(o);
+  const engine::RefModBuildSummary res = engine::build_refmod(views, rm.sources, rm.output, rm.config);
+  std::printf("saved %s (v%d, %d item%s, %d tokens, %.1f ms)\n", res.output_path.string().c_str(),
+              res.format_version, res.item_count, res.item_count == 1 ? "" : "s", res.total_tokens, res.elapsed_ms);
+  return 0;
+}
+
+std::vector<ShotSpec> load_shots_json(const std::string& spec) {
+  const std::string raw = cli::resolve_prompt_text(spec);
+  const nlohmann::json doc = nlohmann::json::parse(raw, nullptr, false);
+  const nlohmann::json* arr = doc.is_array() ? &doc : (doc.is_object() && doc.contains("shots") && doc["shots"].is_array() ? &doc["shots"] : nullptr);
+  if (!arr || arr->empty()) throw std::runtime_error("--shots: expected a non-empty JSON array of shots");
+  std::vector<ShotSpec> shots;
+  shots.reserve(arr->size());
+  for (std::size_t i = 0; i < arr->size(); ++i) {
+    const nlohmann::json& obj = (*arr)[i];
+    if (!obj.is_object() || !obj.contains("prompt") || !obj["prompt"].is_string())
+      throw std::runtime_error("--shots: shot " + std::to_string(i + 1) + " is missing a string 'prompt'");
+    ShotSpec sh;
+    sh.prompt = obj["prompt"].get<std::string>();
+    if (obj.contains("prompt_neg") && obj["prompt_neg"].is_string()) sh.prompt_neg = obj["prompt_neg"].get<std::string>();
+    if (obj.contains("frames") && obj["frames"].is_number_integer()) {
+      sh.frames = obj["frames"].get<int>();
+    } else if (obj.contains("seconds") && obj["seconds"].is_number()) {
+      const double sec = obj["seconds"].get<double>();
+      if (!(sec > 0.0)) throw std::runtime_error("--shots: shot " + std::to_string(i + 1) + " seconds must be positive");
+      sh.frames = std::max(5, engine::round_up_frames(int(std::nearbyint(sec * 24.0))));
+    }
+    if (obj.contains("seed")) {
+      if (obj["seed"].is_number_integer()) {
+        const std::int64_t v = obj["seed"].get<std::int64_t>();
+        sh.seed = v < 0 ? cli::random_seed() : static_cast<std::uint64_t>(v);
+      } else if (obj["seed"].is_number_unsigned()) {
+        sh.seed = obj["seed"].get<std::uint64_t>();
+      }
+    }
+    if (obj.contains("cfg") && obj["cfg"].is_number()) sh.cfg = obj["cfg"].get<float>();
+    if (obj.contains("chain") && obj["chain"].is_boolean()) sh.chain = obj["chain"].get<bool>();
+    if (obj.contains("continue") && obj["continue"].is_boolean()) sh.chain = obj["continue"].get<bool>();
+    if (obj.contains("first_frame") && obj["first_frame"].is_string()) sh.first_frame = obj["first_frame"].get<std::string>();
+    if (obj.contains("last_frame") && obj["last_frame"].is_string()) sh.last_frame = obj["last_frame"].get<std::string>();
+    if (obj.contains("refmod")) {
+      std::vector<std::string> rms;
+      if (obj["refmod"].is_string()) {
+        const std::string v = obj["refmod"].get<std::string>();
+        const std::string low = cli::ascii_lower(v);
+        if (!v.empty() && low != "none" && low != "off") rms.push_back(v);
+      } else if (obj["refmod"].is_array()) {
+        for (const auto& entry : obj["refmod"])
+          if (entry.is_string()) rms.push_back(entry.get<std::string>());
+      }
+      sh.refmods = std::move(rms);
+    }
+    if (obj.contains("ref")) {
+      auto add_ref = [&](const std::string& rspec) {
+        const cli::ParsedRef pr = cli::parse_ref_spec(rspec);
+        if (pr.kind == cli::RefKind::image) sh.sheets.push_back({pr.path, pr.mp});
+        else if (pr.kind == cli::RefKind::video) sh.guide = pr.path;
+        else sh.audio = pr.path;
+      };
+      if (obj["ref"].is_string()) add_ref(obj["ref"].get<std::string>());
+      else if (obj["ref"].is_array())
+        for (const auto& entry : obj["ref"])
+          if (entry.is_string()) add_ref(entry.get<std::string>());
+    }
+    shots.push_back(std::move(sh));
+  }
+  return shots;
+}
+
 struct Engine {
   h3_engine* handle = nullptr;
   explicit Engine(const std::vector<std::string>& options, h3_progress_fn fn = nullptr, void* ctx = nullptr) {
@@ -260,6 +416,12 @@ struct Engine {
   }
   ~Engine() { h3_close(handle); }
   Engine(const Engine&) = delete;
+  void set(const std::vector<std::string>& options) const {
+    std::vector<const char*> pairs;
+    pairs.reserve(options.size());
+    for (const std::string& o : options) pairs.push_back(o.c_str());
+    if (h3_set(handle, pairs.data(), int(pairs.size()))) throw std::runtime_error(h3_error(handle));
+  }
   h3_outputs render(const h3_inputs& inputs) const {
     h3_outputs outputs{};
     if (h3_render(handle, &inputs, &outputs)) throw std::runtime_error(h3_error(handle));
@@ -365,8 +527,11 @@ void render_clips(const Cli& cli) {
   const int eff_frames = (cli.frames == 0 && is_explicit_image) ? 1 : cli.frames;
   const std::string ref_stem = !cli.sheets.empty()
                                    ? cli.sheets[0].path.stem().string()
-                                   : (!cli.first_frame.empty() ? cli.first_frame.stem().string()
-                                                               : (!cli.last_frame.empty() ? cli.last_frame.stem().string() : std::string{}));
+                                   : (!cli.refmods.empty()
+                                          ? refmod::parse_spec(cli.refmods[0]).path.stem().string()
+                                          : (!cli.first_frame.empty()
+                                                 ? cli.first_frame.stem().string()
+                                                 : (!cli.last_frame.empty() ? cli.last_frame.stem().string() : std::string{})));
 
   auto make_fields = [&](std::size_t idx, const engine::RenderMeta& meta, int w, int h, int frames) {
     cli::output_name::Fields f;
@@ -462,6 +627,99 @@ void render_clips(const Cli& cli) {
   }
 }
 
+void render_shots(const Cli& cli) {
+  const std::vector<ShotSpec> shots = load_shots_json(cli.shots);
+  const std::string eff_name = cli.has_name ? cli.name : cli::output_name::default_template();
+  const cli::output_name::Spec out_spec{cli.output, eff_name, {}, false, cli::output_name::overwrite_enabled()};
+
+  std::unique_ptr<cli::PreviewHud> open_hud;
+  if (cli::is_preview_enabled(requested_preview_mode(cli.options), 2))
+    open_hud = std::make_unique<cli::PreviewHud>("storyboard");
+  const Engine engine(cli.options, open_hud ? cli::PreviewHud::callback : nullptr, open_hud.get());
+  HudDetachGuard detach{engine.handle, open_hud};
+  const engine::RenderMeta meta = engine::render_meta(engine.handle);
+
+  const fs::path tmp_dir =
+      fs::temp_directory_path() / ("tela-shots-" + std::to_string(os::process_id()) + "-" + std::to_string(cli::random_seed()));
+  fs::create_directories(tmp_dir);
+  struct DirCleanup {
+    fs::path dir;
+    ~DirCleanup() { std::error_code ec; fs::remove_all(dir, ec); }
+  } cleanup{tmp_dir};
+
+  std::vector<fs::path> shot_mp4s;
+  shot_mp4s.reserve(shots.size());
+  fs::path prev_last_frame;
+  int final_w = cli.width, final_h = cli.height, total_frames = 0;
+
+  for (std::size_t i = 0; i < shots.size(); ++i) {
+    const ShotSpec& sh = shots[i];
+    std::vector<std::string> delta;
+    const bool has_raw_visual = !sh.sheets.empty() || !sh.guide.empty();
+    std::string ff = "off";
+    if (sh.first_frame) {
+      const std::string low = cli::ascii_lower(*sh.first_frame);
+      if (low == "prev" || low == "chain") ff = prev_last_frame.empty() ? "off" : prev_last_frame.string();
+      else if (low != "none" && low != "off" && !low.empty()) ff = *sh.first_frame;
+    } else if (i == 0 && !cli.first_frame.empty()) {
+      ff = cli.first_frame.string();
+    } else if (i > 0 && !prev_last_frame.empty() && sh.chain.value_or(!has_raw_visual)) {
+      ff = prev_last_frame.string();
+    }
+    delta.push_back("first-frame=" + ff);
+    const std::string lf = sh.last_frame ? (*sh.last_frame == "none" || sh.last_frame->empty() ? "off" : *sh.last_frame)
+                                         : (i + 1 == shots.size() && !cli.last_frame.empty() ? cli.last_frame.string() : "off");
+    delta.push_back("last-frame=" + lf);
+    const std::vector<std::string>& rms = sh.refmods ? *sh.refmods : cli.refmods;
+    if (rms.empty()) delta.push_back("refmod=none");
+    else for (const std::string& r : rms) delta.push_back("refmod=" + r);
+    engine.set(delta);
+
+    const int eff_frames = sh.frames > 0 ? sh.frames : cli.frames;
+    const int max_clip_frames = eff_frames <= 0 ? 0 : engine::round_up_frames(eff_frames);
+    engine::Clip clip = sh.guide.empty() ? engine::Clip{} : engine::read_clip(sh.guide, max_clip_frames);
+    engine::Pcm sound = sh.audio.empty() ? engine::Pcm{} : engine::read_pcm(sh.audio);
+    std::vector<engine::Picture> pics;
+    std::vector<h3_picture> sheet_views;
+    for (const cli::SheetRef& sr : sh.sheets) {
+      pics.push_back(engine::read_picture(sr.path));
+      sheet_views.push_back({pics.back().rgb.data(), pics.back().width, pics.back().height, sr.mp});
+    }
+    const std::uint64_t seed = sh.seed.value_or(cli.seed + i);
+    const float cfg = sh.cfg.value_or(cli.cfg);
+    const std::string& pneg = sh.prompt_neg.empty() ? cli.prompt_neg : sh.prompt_neg;
+    const h3_inputs inputs = cli::build_inputs(clip, sheet_views, sh.prompt, !sh.audio.empty(), sound,
+                                               final_w, final_h, eff_frames, seed, pneg, cfg);
+    bool had_preview = false;
+    const std::string label = "shot_" + std::to_string(i + 1) + "_" + std::to_string(shots.size());
+    const h3_outputs out = render_with_hud(engine, inputs, label, detach, had_preview);
+    final_w = out.width, final_h = out.height, total_frames += out.frame_count;
+
+    const fs::path shot_mp4 = tmp_dir / (label + ".mp4");
+    engine::write_clip(out, shot_mp4, cli.video_encode);
+    shot_mp4s.push_back(shot_mp4);
+
+    if (out.frames && out.frame_count > 0) {
+      prev_last_frame = tmp_dir / (label + "_last.png");
+      h3_outputs last_view = out;
+      last_view.frames = out.frames + std::size_t(out.frame_count - 1) * out.width * out.height * 3;
+      last_view.frame_count = 1;
+      engine::write_image(last_view, prev_last_frame);
+    }
+    log("shot", std::string("i=") + std::to_string(i + 1) + "/" + std::to_string(shots.size()) +
+                    " frames=" + std::to_string(out.frame_count) + " encode_ms=" + std::to_string(out.encode_ms) +
+                    " sample_ms=" + std::to_string(out.sample_ms) + " decode_ms=" + std::to_string(out.decode_ms));
+  }
+
+  cli::output_name::Fields fields;
+  fields.prompt = shots[0].prompt, fields.model = meta.model, fields.quant = meta.quant;
+  fields.seed = cli.seed, fields.width = final_w, fields.height = final_h, fields.frames = total_frames;
+  auto reserved = cli::output_name::reserve(out_spec, fields);
+  engine::concat_clips(shot_mp4s, reserved.path(), cli.video_encode);
+  reserved.commit();
+  log("saved", reserved.path().string());
+}
+
 int run_quantize(const QuantizeCli& q) {
   std::vector<const char*> ptrs;
   ptrs.reserve(q.options.size());
@@ -482,16 +740,23 @@ int run_quantize(const QuantizeCli& q) {
 int main(int argc, char** argv) {
   cli::install_cli_signal_handlers();
   try {
-    if (argc < 2) usage("the command is `render`, `serve`, `doctor`, or `quantize`");
+    if (argc < 2) usage("the command is `render`, `refmod`, `serve`, `doctor`, or `quantize`");
     const std::string cmd(argv[1]);
     if (cmd == "--version" || cmd == "-V" || cmd == "version") { std::printf("sfumato tela %s (abi v%u)\n", H3_VERSION, h3_abi_version()); return 0; }
     if (cmd == "--help" || cmd == "-h" || cmd == "help") { std::printf("sfumato tela %s (abi v%u)\n%s\n", H3_VERSION, h3_abi_version(), usage_text().c_str()); return 0; }
     const std::vector<std::string> rest(argv + 2, argv + argc);
-    if (cmd == "render") { const Cli cli = parse_render(rest); cli.request.empty() ? render_clips(cli) : render_request(cli); return 0; }
+    if (cmd == "render") {
+      const Cli cli = parse_render(rest);
+      if (!cli.request.empty()) render_request(cli);
+      else if (!cli.shots.empty()) render_shots(cli);
+      else render_clips(cli);
+      return 0;
+    }
+    if (cmd == "refmod") return run_refmod(parse_refmod_cli(rest));
     if (cmd == "serve") return cli::serve(parse_serve(rest));
     if (cmd == "doctor") return cli::doctor::run(rest);
     if (cmd == "quantize") return run_quantize(parse_quantize(rest));
-    usage("the command is `render`, `serve`, `doctor`, or `quantize`");
+    usage("the command is `render`, `refmod`, `serve`, `doctor`, or `quantize`");
   } catch (const std::exception& error) {
     std::fprintf(stderr, "tela: %s\n", error.what());
     return 1;

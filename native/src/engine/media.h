@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -43,5 +44,8 @@ void write_clip(const h3_outputs& outputs, const std::filesystem::path& mp4,
                 const VideoEncodeOptions& encode = {});
 
 void write_image(const h3_outputs& outputs, const std::filesystem::path& image);
+
+void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,
+                  const VideoEncodeOptions& encode = {});
 
 }

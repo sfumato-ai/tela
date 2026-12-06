@@ -271,4 +271,41 @@ void write_image(const h3_outputs& out, const fs::path& image) {
   if (rc != 0) fail("ffmpeg failed (status " + std::to_string(rc) + ")");
 }
 
+void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const VideoEncodeOptions& encode) {
+  validate_video_encode(encode);
+  if (inputs.empty()) fail("concat_clips: no input clips");
+  if (!mp4.parent_path().empty()) fs::create_directories(mp4.parent_path());
+  const fs::path list_file = fs::path(mp4).concat(".concat.txt");
+  std::string body;
+  for (const fs::path& p : inputs) {
+    const std::string abs = fs::absolute(p).string();
+    body += "file '";
+    for (char c : abs) body += (c == '\'') ? "'\\''" : std::string(1, c);
+    body += "'\n";
+  }
+  std::FILE* fp = os::open_file_write(list_file);
+  const bool ok = fp != nullptr && std::fwrite(body.data(), 1, body.size(), fp) == body.size();
+  const bool closed = fp == nullptr || std::fclose(fp) == 0;
+  if (!ok || !closed) {
+    std::error_code ec;
+    fs::remove(list_file, ec);
+    fail("cannot write " + list_file.string());
+  }
+  const Args copy_args = {"ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", list_file.string(),
+                          "-c", "copy", "-movflags", "+faststart", mp4.string()};
+  int rc = 1;
+  try {
+    os::Process proc(copy_args, false, true);
+    (void)proc.read_all();
+    rc = proc.finish();
+  } catch (...) {
+    std::error_code ec;
+    fs::remove(list_file, ec);
+    throw;
+  }
+  std::error_code ec;
+  fs::remove(list_file, ec);
+  if (rc != 0) fail("ffmpeg concat failed (status " + std::to_string(rc) + ")");
+}
+
 }
