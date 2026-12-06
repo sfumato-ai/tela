@@ -10,21 +10,31 @@ constexpr int k_threads = 256;
 
 __device__ float blend(float a, float p, float b, float q) { return __fadd_rn(__fmul_rn(a, p), __fmul_rn(b, q)); }
 
+__device__ __forceinline__ float effective_mask(float m, std::size_t i, std::size_t video_floats, float diff_threshold) {
+  if (diff_threshold >= 0.f && i < video_floats) return (m > 1e-6f && m > diff_threshold) ? 1.f : 0.f;
+  return m;
+}
+
 __global__ void mask_input_kernel(const float* __restrict__ x, const float* __restrict__ noise,
                                   const float* __restrict__ clean, const float* __restrict__ mask,
                                   float* __restrict__ x_in, std::size_t video_floats, std::size_t floats, float aug,
-                                  float audio_factor) {
+                                  float audio_factor, float diff_threshold) {
   const std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
   if (i >= floats) return;
+  const float m = effective_mask(mask[i], i, video_floats, diff_threshold);
   const float injected =
       i < video_floats ? blend(aug, clean[i], 1.f - aug, noise[i]) : __fmul_rn(clean[i], audio_factor);
-  x_in[i] = blend(x[i], mask[i], injected, 1.f - mask[i]);
+  x_in[i] = blend(x[i], m, injected, 1.f - m);
 }
 
 __global__ void mask_output_kernel(const float* __restrict__ clean, const float* __restrict__ mask,
-                                   float* __restrict__ denoised, std::size_t floats) {
+                                   float* __restrict__ denoised, std::size_t video_floats, std::size_t floats,
+                                   float diff_threshold) {
   const std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
-  if (i < floats) denoised[i] = blend(denoised[i], mask[i], clean[i], 1.f - mask[i]);
+  if (i < floats) {
+    const float m = effective_mask(mask[i], i, video_floats, diff_threshold);
+    denoised[i] = blend(denoised[i], m, clean[i], 1.f - m);
+  }
 }
 
 __global__ void step_lcm_kernel(const float* __restrict__ denoised, const float* __restrict__ noise,
@@ -61,17 +71,20 @@ void copy_floats(const float* from, float* to, std::size_t floats, cudaStream_t 
 namespace steps {
 
 void mask_input(const float* x, const float* noise, const float* clean, const float* mask, float* x_in,
-                std::size_t video_floats, std::size_t floats, float aug, float audio_factor, cudaStream_t stream) {
+                std::size_t video_floats, std::size_t floats, float aug, float audio_factor, cudaStream_t stream,
+                float diff_threshold) {
   if (mask == nullptr) return copy_floats(x, x_in, floats, stream);
   if (floats == 0) return;
   mask_input_kernel<<<blocks_for(floats, k_threads), k_threads, 0, stream>>>(
-      x, noise, clean, mask, x_in, video_floats, floats, aug, audio_factor);
+      x, noise, clean, mask, x_in, video_floats, floats, aug, audio_factor, diff_threshold);
   CUDA_CHECK(cudaGetLastError());
 }
 
-void mask_output(const float* clean, const float* mask, float* denoised, std::size_t floats, cudaStream_t stream) {
+void mask_output(const float* clean, const float* mask, float* denoised, std::size_t floats, cudaStream_t stream,
+                 float diff_threshold, std::size_t video_floats) {
   if (mask == nullptr || floats == 0) return;
-  mask_output_kernel<<<blocks_for(floats, k_threads), k_threads, 0, stream>>>(clean, mask, denoised, floats);
+  mask_output_kernel<<<blocks_for(floats, k_threads), k_threads, 0, stream>>>(
+      clean, mask, denoised, video_floats, floats, diff_threshold);
   CUDA_CHECK(cudaGetLastError());
 }
 

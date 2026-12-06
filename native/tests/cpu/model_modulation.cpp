@@ -103,8 +103,24 @@ int main() {
     }
 
     r.mask_video.assign(r.mask_video.size(), 1.f);
-    r.mask_video[0] = 0.5f;
-    const std::string error = check::error_of([&] { model::assign_modulation(r, r.sigmas[1]); });
-    check::require(error.find("per-row") != std::string::npos, "a per-row video mask throws, got \"" + error + "\"");
+    r.mask_video[0] = 0.f;
+    const model::Modulation sp_mod = model::assign_modulation(r, r.sigmas[1]);
+    check::require(sp_mod.row_mod.size() == std::size_t(r.layout.rows), "spatial mask builds row_mod[rows]");
+    for (const norm::Range& rng : sp_mod.ranges)
+      for (int row = rng.begin; row < rng.end; ++row)
+        check::require(sp_mod.row_mod[std::size_t(row)] == rng.mod, "row_mod matches ranges at every row");
+
+    const std::size_t vf = std::size_t(model::latent_channels) * r.video_t * spatial;
+    r.mask_video.assign(vf, 0.f);
+    for (int c = 0; c < model::latent_channels; ++c)
+      for (int y = 0; y < r.video_h; ++y)
+        for (int x = 0; x < r.video_w; ++x)
+          if (x < r.video_w / 2) r.mask_video[((std::size_t(c) * r.video_t + 0) * r.video_h + y) * r.video_w + x] = 1.f;
+    const model::Modulation half_mod = model::assign_modulation(r, r.sigmas[1]);
+    check::require(half_mod.use_row_mod, "2D spatial mask enables O(1) row_mod lookup");
+    check::require(half_mod.video_head_t.size() == std::size_t(r.video_t) * patches,
+                   "2D spatial mask populates per-row video_head_t");
+    check::require(half_mod.video_head_t[0] != half_mod.video_head_t[r.video_w / 2 - 1],
+                   "active and preserved columns get distinct video_head_t indices");
   });
 }

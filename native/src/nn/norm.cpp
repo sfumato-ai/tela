@@ -38,7 +38,7 @@ void ada_norm_chunk(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h, int r0
   norm::ada_norm_slice(h.data, norm.residual ? norm.residual->y : nullptr,
                        norm.residual ? norm.residual->gate : nullptr, norm.weight, norm.eps,
                        norm.shift, norm.scale, norm.stride, norm.ranges, norm.count, r0, n, h.cols,
-                       norm.center_mean, out.data, c.stream);
+                       norm.center_mean, out.data, c.stream, norm.row_mod);
 }
 
 }
@@ -83,14 +83,18 @@ void add_gated(Ctx& c, const Gate& gate, Tensor<const __nv_bfloat16> y) {
     throw std::invalid_argument("nn::add_gated: shape or range mismatch");
   if (y.empty() || c.is_measuring()) return;
   if (gate.is_ranged() && (y.cols % 8) == 0) {
-    if (gate.begin == 0 && y.rows == gate.h.rows)
-      norm::gate(gate.h.data, y.data, gate.scale, gate.stride, gate.ranges, gate.count, y.cols, c.stream);
-    else
+    if (gate.begin == 0 && y.rows == gate.h.rows) {
+      if (gate.row_mod)
+        norm::gate_rows(gate.h.data, y.data, gate.scale, gate.stride, gate.row_mod, y.rows, y.cols, c.stream);
+      else
+        norm::gate(gate.h.data, y.data, gate.scale, gate.stride, gate.ranges, gate.count, y.cols, c.stream);
+    } else {
       lora::gate_slice(gate.raw(), y.data, gate.begin, y.rows, y.cols, c.stream);
+    }
     return;
   }
   norm::gate_broadcast(gate.h.row(gate.begin), y.data, gate.scale, y.rows, y.cols, c.stream,
-                       gate.stride, gate.ranges, gate.count, gate.begin);
+                       gate.stride, gate.ranges, gate.count, gate.begin, gate.row_mod);
 }
 
 void AdaNorm::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> out) const {
@@ -100,11 +104,14 @@ void AdaNorm::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat1
     throw std::invalid_argument("AdaNorm::forward: shape mismatch");
   if (x.empty() || c.is_measuring()) return;
   if (can_fuse_quant() && x.cols <= 6144 && (x.cols % 8) == 0) {
-    norm::modulate(x.data, weight, eps, shift, scale, stride, ranges, count, x.cols, out.data, c.stream);
+    if (row_mod)
+      norm::modulate_rows(x.data, weight, eps, shift, scale, stride, row_mod, x.rows, x.cols, out.data, c.stream);
+    else
+      norm::modulate(x.data, weight, eps, shift, scale, stride, ranges, count, x.cols, out.data, c.stream);
     return;
   }
   norm::ada_norm_slice(const_cast<__nv_bfloat16*>(x.data), nullptr, nullptr, weight, eps, shift,
-                       scale, stride, ranges, count, 0, x.rows, x.cols, center_mean, out.data, c.stream);
+                       scale, stride, ranges, count, 0, x.rows, x.cols, center_mean, out.data, c.stream, row_mod);
 }
 
 }

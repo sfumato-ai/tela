@@ -353,6 +353,7 @@ struct NormArgs {
   const __nv_bfloat16* y;
   int stride, count;
   const norm::Range* ranges;
+  const std::int32_t* row_mod;
 };
 
 struct NormRow {
@@ -363,7 +364,7 @@ struct NormRow {
 
 template <bool HasResidual>
 __device__ __forceinline__ NormRow make_norm_row(const NormArgs& a, __nv_bfloat16* x, int row, int cols) {
-  const int mod = int4::detail::find_mod(a.ranges, a.count, row);
+  const int mod = norm::find_mod(a.ranges, a.count, a.row_mod, row);
   const std::size_t base = std::size_t(row) * cols, m_off = std::size_t(mod) * a.stride;
   return {x + base, HasResidual ? (a.y + base) : nullptr, a.shift + m_off, a.scale + m_off,
           HasResidual ? (a.gate + m_off) : nullptr};
@@ -1469,7 +1470,7 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
     throw std::invalid_argument("nvfp4 quantize_norm: rank-32 weight requires non-null lora_down and norm_out");
   if (rows > 0) {
     if (!x || !memory || !norm.weight || !norm.shift || !norm.scale || norm.count < 0 ||
-        (norm.count > 0 && !norm.ranges))
+        (!norm.row_mod && norm.count > 0 && !norm.ranges))
       throw std::invalid_argument("nvfp4 quantize_norm: null pointer or invalid range count");
     for (const void* p : {static_cast<const void*>(x), static_cast<const void*>(memory),
                           static_cast<const void*>(norm.weight), static_cast<const void*>(norm.shift),
@@ -1490,7 +1491,7 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
   const Coded out = layout_coded(memory, Input::plain, rows, cols, w.hadamard, path, w.rank);
   if (rows > 0) {
     NormArgs args{norm.weight, norm.eps, norm.shift, norm.scale, norm.residual ? norm.residual->gate : nullptr,
-                  norm.residual ? norm.residual->y : nullptr, norm.stride, norm.count, norm.ranges};
+                  norm.residual ? norm.residual->y : nullptr, norm.stride, norm.count, norm.ranges, norm.row_mod};
     auto* codes = static_cast<std::uint8_t*>(const_cast<void*>(out.codes));
     auto* bs = const_cast<std::uint8_t*>(out.block_scale);
     const bool write_norm = (norm_out != nullptr);

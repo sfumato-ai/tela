@@ -240,5 +240,42 @@ int main() {
             "a width that is not a multiple of 8 must throw");
     std::printf("output hash %016llx (locked %016llx)\n", static_cast<unsigned long long>(hash), static_cast<unsigned long long>(locked_hash));
     require(hash == locked_hash, "outputs changed from the locked build: if on purpose, write the new hash into locked_hash");
+
+    {
+      Random rnd{999};
+      constexpr int n_rows = 512, n_mods = 24;
+      const int stride = 6 * width;
+      const std::vector<bf16> x = bf16_values(rnd, std::size_t(n_rows) * width, 1.f, true);
+      const std::vector<bf16> y = bf16_values(rnd, std::size_t(n_rows) * width, 2.f, false);
+      const std::vector<bf16> w = bf16_values(rnd, width, 1.f, false);
+      const std::vector<float> tbl = float_values(rnd, std::size_t(n_mods) * stride, 1.f);
+      std::vector<std::int32_t> row_mod(n_rows);
+      std::vector<norm::Range> ranges;
+      for (int r = 0; r < n_rows; ++r) {
+        row_mod[r] = (r * 7 + 3) % n_mods;
+        ranges.push_back({r, r + 1, row_mod[r]});
+      }
+      bf16 *dx = upload(x), *dx2 = upload(x), *dy = upload(y), *dw = upload(w), *do1 = nullptr, *do2 = nullptr;
+      CUDA_CHECK(cudaMalloc(&do1, x.size() * sizeof(bf16)));
+      CUDA_CHECK(cudaMalloc(&do2, x.size() * sizeof(bf16)));
+      float* dtbl = upload(tbl);
+      norm::Range* drng = upload(ranges);
+      std::int32_t* drm = upload(row_mod);
+
+      norm::modulate(dx, dw, eps, dtbl, dtbl + width, stride, drng, int(ranges.size()), width, do1, nullptr);
+      norm::modulate_rows(dx, dw, eps, dtbl, dtbl + width, stride, drm, n_rows, width, do2, nullptr);
+      norm::gate(dx, dy, dtbl + 2 * width, stride, drng, int(ranges.size()), width, nullptr);
+      norm::gate_rows(dx2, dy, dtbl + 2 * width, stride, drm, n_rows, width, nullptr);
+      CUDA_CHECK(cudaDeviceSynchronize());
+
+      const std::vector<bf16> o1 = download(do1, 0, x.size()), o2 = download(do2, 0, x.size());
+      const std::vector<bf16> g1 = download(dx, 0, x.size()), g2 = download(dx2, 0, x.size());
+      require(std::memcmp(o1.data(), o2.data(), o1.size() * sizeof(bf16)) == 0, "modulate_rows bit-identical to modulate");
+      require(std::memcmp(g1.data(), g2.data(), g1.size() * sizeof(bf16)) == 0, "gate_rows bit-identical to gate");
+      for (void* p : {static_cast<void*>(dx), static_cast<void*>(dx2), static_cast<void*>(dy), static_cast<void*>(dw),
+                      static_cast<void*>(do1), static_cast<void*>(do2), static_cast<void*>(dtbl),
+                      static_cast<void*>(drng), static_cast<void*>(drm)})
+        CUDA_CHECK(cudaFree(p));
+    }
   });
 }

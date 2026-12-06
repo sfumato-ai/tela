@@ -14,8 +14,10 @@ inline float shift_sigma(float sigma, float from, float to) noexcept {
 namespace steps {
 
 void mask_input(const float* x, const float* noise, const float* clean, const float* mask, float* x_in,
-                std::size_t video_floats, std::size_t floats, float aug, float audio_factor, cudaStream_t stream);
-void mask_output(const float* clean, const float* mask, float* denoised, std::size_t floats, cudaStream_t stream);
+                std::size_t video_floats, std::size_t floats, float aug, float audio_factor, cudaStream_t stream,
+                float diff_threshold = -1.f);
+void mask_output(const float* clean, const float* mask, float* denoised, std::size_t floats, cudaStream_t stream,
+                 float diff_threshold = -1.f, std::size_t video_floats = 0);
 void lcm(const float* denoised, const float* step_noise, float* x, std::size_t floats, float sigma_next,
          cudaStream_t stream);
 void euler(const float* denoised, float* x, std::size_t floats, float sigma, float sigma_next, cudaStream_t stream);

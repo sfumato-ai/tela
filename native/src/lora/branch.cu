@@ -6,6 +6,7 @@
 #include "core/math.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/input.cuh"
+#include "kernels/norm/find_mod.cuh"
 
 #include <cuda_bf16.h>
 
@@ -22,12 +23,6 @@ constexpr int kSwigluStrip = 1536;
 constexpr int kPlainStrip = 4096;
 constexpr int kNormThreads = 256, kWarp = 32, kVec = 8, kMaxNormVecs = 24;
 
-__device__ __forceinline__ int find_mod(const norm::Range* ranges, int count, int row) {
-  for (int r = 0; r < count; ++r)
-    if (row >= ranges[r].begin && row < ranges[r].end) return ranges[r].mod;
-  return 0;
-}
-
 __device__ __forceinline__ void load_f8(const float* p, float (&v)[8]) {
   const float4 a = reinterpret_cast<const float4*>(p)[0], b = reinterpret_cast<const float4*>(p)[1];
   v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
@@ -38,12 +33,13 @@ __global__ void __launch_bounds__(kNormThreads)
     norm_slice_kernel(uint4* __restrict__ h, const uint4* __restrict__ res_y, const float* __restrict__ res_gate,
                       const uint4* __restrict__ weight, float eps, const float* __restrict__ shift,
                       const float* __restrict__ scale, int stride, const norm::Range* __restrict__ ranges,
-                      int range_count, int row_begin, int row_count, int width, uint4* __restrict__ out) {
+                      int range_count, const std::int32_t* __restrict__ row_mod, int row_begin, int row_count,
+                      int width, uint4* __restrict__ out) {
   const int vectors = width / kVec, lane = threadIdx.x & 31;
   const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, warps = (gridDim.x * blockDim.x) >> 5;
   for (int local = warp; local < row_count; local += warps) {
     const int row = row_begin + local;
-    const std::size_t mod_off = std::size_t(find_mod(ranges, range_count, row)) * stride;
+    const std::size_t mod_off = std::size_t(norm::find_mod(ranges, range_count, row_mod, row)) * stride;
     uint4 held[kMaxNormVecs];
     float sum_sq = 0.f;
 #pragma unroll
@@ -88,8 +84,8 @@ __global__ void __launch_bounds__(kNormThreads)
 
 __global__ void __launch_bounds__(256)
     gate_slice_kernel(uint4* __restrict__ h, const uint4* __restrict__ delta, const float* __restrict__ gate,
-                      int stride, const norm::Range* __restrict__ ranges, int range_count, int row_begin,
-                      int row_count, int width) {
+                      int stride, const norm::Range* __restrict__ ranges, int range_count,
+                      const std::int32_t* __restrict__ row_mod, int row_begin, int row_count, int width) {
   const std::size_t vecs = std::size_t(width) >> 3;
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= std::size_t(row_count) * vecs) return;
@@ -98,7 +94,7 @@ __global__ void __launch_bounds__(256)
   float hv[8], dv[8], gv[8];
   linear::unpack_bf16(h[h_idx], hv);
   linear::unpack_bf16(delta[idx], dv);
-  load_f8(gate + std::size_t(find_mod(ranges, range_count, row)) * stride + vcol * 8, gv);
+  load_f8(gate + std::size_t(norm::find_mod(ranges, range_count, row_mod, row)) * stride + vcol * 8, gv);
 #pragma unroll
   for (int j = 0; j < 8; ++j) hv[j] = fmaf(dv[j], gv[j], hv[j]);
   h[h_idx] = detail::pack8_bf16(hv);
@@ -139,8 +135,8 @@ template <bool Accum, bool Gated>
 __global__ void __launch_bounds__(256)
     rank1_outer_kernel(const __nv_bfloat16* __restrict__ mid, const __nv_bfloat16* __restrict__ b,
                        uint4* __restrict__ dst, const float* __restrict__ gate, int stride,
-                       const norm::Range* __restrict__ ranges, int range_count, int row_begin, int rows,
-                       int out_rows, float scale) {
+                       const norm::Range* __restrict__ ranges, int range_count,
+                       const std::int32_t* __restrict__ row_mod, int row_begin, int rows, int out_rows, float scale) {
   const std::size_t vecs = std::size_t(out_rows) >> 3;
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= std::size_t(rows) * vecs) return;
@@ -152,7 +148,7 @@ __global__ void __launch_bounds__(256)
   if constexpr (Gated) {
     float gv[8];
     linear::unpack_bf16(dst[dst_idx], yv);
-    load_f8(gate + std::size_t(find_mod(ranges, range_count, row_begin + local)) * stride + vcol * 8, gv);
+    load_f8(gate + std::size_t(norm::find_mod(ranges, range_count, row_mod, row_begin + local)) * stride + vcol * 8, gv);
 #pragma unroll
     for (int j = 0; j < 8; ++j) yv[j] = fmaf(m_sc * bv[j], gv[j], yv[j]);
   } else if constexpr (Accum) {
@@ -193,13 +189,13 @@ void apply_factor(const Factors& f, const __nv_bfloat16* x, int m, int cols, __n
     if (gate)
       rank1_outer_kernel<true, true><<<blocks, 256, 0, stream>>>(
           mid_buf, f.b, reinterpret_cast<uint4*>(gate->h), gate->table, gate->stride, gate->ranges, gate->count,
-          gate_row, m, f.out_rows, f.scale);
+          gate->row_mod, gate_row, m, f.out_rows, f.scale);
     else if (beta != 0.f)
       rank1_outer_kernel<true, false><<<blocks, 256, 0, stream>>>(
-          mid_buf, f.b, reinterpret_cast<uint4*>(y), nullptr, 0, nullptr, 0, 0, m, f.out_rows, f.scale);
+          mid_buf, f.b, reinterpret_cast<uint4*>(y), nullptr, 0, nullptr, 0, nullptr, 0, m, f.out_rows, f.scale);
     else
       rank1_outer_kernel<false, false><<<blocks, 256, 0, stream>>>(
-          mid_buf, f.b, reinterpret_cast<uint4*>(y), nullptr, 0, nullptr, 0, 0, m, f.out_rows, f.scale);
+          mid_buf, f.b, reinterpret_cast<uint4*>(y), nullptr, 0, nullptr, 0, nullptr, 0, m, f.out_rows, f.scale);
     CUDA_CHECK(cudaGetLastError());
     return;
   }
@@ -293,7 +289,8 @@ void norm_slice(const linear::Norm& norm, __nv_bfloat16* h, int row_begin, int r
     norm_slice_kernel<Res><<<grid, kNormThreads, 0, stream>>>(
         reinterpret_cast<uint4*>(h), Res ? reinterpret_cast<const uint4*>(norm.residual->y) : nullptr,
         Res ? norm.residual->gate : nullptr, reinterpret_cast<const uint4*>(norm.weight), norm.eps, norm.shift,
-        norm.scale, norm.stride, norm.ranges, norm.count, row_begin, row_count, width, reinterpret_cast<uint4*>(out));
+        norm.scale, norm.stride, norm.ranges, norm.count, norm.row_mod, row_begin, row_count, width,
+        reinterpret_cast<uint4*>(out));
   };
   if (norm.residual) launch.template operator()<true>(); else launch.template operator()<false>();
   CUDA_CHECK(cudaGetLastError());
@@ -312,7 +309,7 @@ void gate_slice(const linear::Gate& gate, const __nv_bfloat16* delta, int row_be
   if (row_count <= 0) return;
   gate_slice_kernel<<<blocks_for(std::size_t(row_count) * (std::size_t(width) >> 3), 256), 256, 0, stream>>>(
       reinterpret_cast<uint4*>(gate.h), reinterpret_cast<const uint4*>(delta), gate.table, gate.stride, gate.ranges,
-      gate.count, row_begin, row_count, width);
+      gate.count, gate.row_mod, row_begin, row_count, width);
   CUDA_CHECK(cudaGetLastError());
 }
 

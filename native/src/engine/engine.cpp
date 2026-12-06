@@ -6,6 +6,7 @@
 #include "core/parse.h"
 #include "core/perf.h"
 #include "engine/banner.h"
+#include "engine/inpaint.h"
 #include "engine/media.h"
 #include "engine/pack.h"
 #include "engine/request.h"
@@ -583,6 +584,14 @@ struct RenderState {
   Picture first_frame_pic;
   Picture last_frame_pic;
   KeyframeInputs keyframes;
+  bool has_canvas = false;
+  inpaint::CropPlan crop_plan;
+  std::vector<std::uint8_t> canvas_orig_rgb;
+  std::vector<float> canvas_orig_mask;
+  std::vector<std::uint8_t> canvas_render_rgb;
+  std::vector<float> canvas_render_mask;
+  Canvas encoded_canvas;
+  int canvas_frames = 0, canvas_w = 0, canvas_h = 0;
   std::string name = "render";
   double prompt_ms = 0, sheet_ms = 0, guide_ms = 0, sound_ms = 0, keyframe_ms = 0;
   std::size_t dit_peak_bytes = 0;
@@ -666,15 +675,103 @@ std::vector<Prompt> encode_window_prompts(h3_engine& e, RenderState& s, Codecs& 
   return win_prompts;
 }
 
+void prepare_canvas_inputs(const h3_engine& e, RenderState& s) {
+  if (e.options.canvas.empty()) {
+    if (!e.options.mask.empty() || s.eff_pack.is_facefix)
+      throw std::runtime_error("inpaint: --mask and --facefix require --canvas <image|video>");
+    if (s.eff_pack.denoise < 1.f - 1e-6f)
+      throw std::runtime_error("inpaint: --denoise < 1.0 requires --canvas <image|video>");
+    return;
+  }
+  const int max_frames = s.eff.frames > 0 ? round_up_frames(s.eff.frames) : 0;
+  const inpaint::CanvasMedia cm = inpaint::load_canvas(e.options.canvas, max_frames);
+  int full_frames = 1;
+  if (s.eff.frames == 1) {
+    full_frames = 1;
+  } else if (s.eff.frames > 1) {
+    full_frames = round_up_frames(s.eff.frames);
+  } else if (cm.count == 1) {
+    full_frames = 1;
+  } else if (cm.count >= 5) {
+    full_frames = ((cm.count - 5) / 17) * 17 + 5;
+  } else {
+    throw std::runtime_error("inpaint: canvas video needs at least 5 frames (or pass --frames 1)");
+  }
+  if (cm.count < full_frames)
+    throw std::runtime_error("inpaint: canvas has " + std::to_string(cm.count) + " frames, " +
+                             std::to_string(full_frames) + " needed");
+
+  int full_w = 0, full_h = 0;
+  if (s.eff.width || s.eff.height) {
+    full_w = s.eff.width, full_h = s.eff.height;
+  } else if (e.options.has_explicit_megapixels) {
+    const double scale = std::sqrt(s.eff_pack.megapixels * 1024.0 * 1024.0 / (double(cm.width) * cm.height));
+    full_w = std::max(32, int(std::nearbyint(cm.width * scale / 32.0)) * 32);
+    full_h = std::max(32, int(std::nearbyint(cm.height * scale / 32.0)) * 32);
+  } else {
+    full_w = std::max(32, int(std::nearbyint(cm.width / 32.0)) * 32);
+    full_h = std::max(32, int(std::nearbyint(cm.height / 32.0)) * 32);
+  }
+
+  s.has_canvas = true;
+  s.canvas_frames = full_frames, s.canvas_w = full_w, s.canvas_h = full_h;
+  s.canvas_orig_rgb = vae::fit_cover(cm.frames.data(), full_frames, cm.width, cm.height, full_w, full_h);
+  if (!e.options.mask.empty())
+    s.canvas_orig_mask = inpaint::load_mask(e.options.mask, full_frames, full_h, full_w);
+
+  if (s.eff_pack.is_facefix) {
+    if (s.canvas_orig_mask.empty())
+      throw std::runtime_error("inpaint: --facefix requires --mask <mask.png|mask.mp4>");
+    const double explicit_mp = e.options.has_explicit_megapixels ? s.eff_pack.megapixels : 0.0;
+    s.crop_plan = inpaint::plan_facefix_crop(s.canvas_orig_mask, full_frames, full_h, full_w, explicit_mp);
+    s.canvas_render_rgb = inpaint::crop_and_resize_rgb(s.canvas_orig_rgb.data(), full_frames, s.crop_plan);
+    s.canvas_render_mask = inpaint::crop_and_resize_mask(s.canvas_orig_mask, full_frames, s.crop_plan);
+    s.eff.width = s.crop_plan.render_w, s.eff.height = s.crop_plan.render_h, s.eff.frames = full_frames;
+    log("inpaint", std::format("mode=facefix full={}x{} crop={},{} {}x{} render={}x{} frames={} denoise={:.2f}",
+                               full_w, full_h, s.crop_plan.x, s.crop_plan.y, s.crop_plan.w, s.crop_plan.h,
+                               s.crop_plan.render_w, s.crop_plan.render_h, full_frames, s.eff_pack.denoise));
+  } else {
+    s.eff.width = full_w, s.eff.height = full_h, s.eff.frames = full_frames;
+    log("inpaint", std::format("mode=canvas size={}x{} frames={} mask={} denoise={:.2f}",
+                               full_w, full_h, full_frames, s.canvas_orig_mask.empty() ? "none" : "yes",
+                               s.eff_pack.denoise));
+  }
+}
+
+void encode_canvas_stage(h3_engine& e, RenderState& s, Codecs& codecs, h3_outputs& out) {
+  if (!s.has_canvas) return;
+  const auto c0 = Clock::now();
+  const std::uint8_t* rgb = s.crop_plan.active ? s.canvas_render_rgb.data() : s.canvas_orig_rgb.data();
+  const std::span<const float> mask = s.crop_plan.active ? std::span<const float>(s.canvas_render_mask)
+                                                         : std::span<const float>(s.canvas_orig_mask);
+  const std::size_t need = codecs.canvas_encode_scratch_bytes(s.geometry.frames, s.geometry.height, s.geometry.width);
+  ensure_vram(e, need, std::size_t(512) << 20);
+  s.encoded_canvas.latent =
+      codecs.encode_canvas(rgb, s.geometry.frames, s.geometry.height, s.geometry.width, e.model.arena, e.stream);
+  s.encoded_canvas.t = s.geometry.video_t;
+  s.encoded_canvas.h = s.geometry.height / 16;
+  s.encoded_canvas.w = s.geometry.width / 16;
+  if (!mask.empty())
+    s.encoded_canvas.mask = inpaint::reduce_mask_to_latent(mask, s.geometry.frames, s.geometry.height, s.geometry.width);
+  out.encode_ms += since_ms(c0);
+}
+
 void pack_dit_request(h3_engine& e, RenderState& s, Codecs& codecs, const ConditioningResult& cond,
                       std::size_t eff_budget_bytes, h3_outputs& out) {
   const auto mark = Clock::now();
+  std::optional<Encoded> with_canvas;
+  const Encoded* src_encoded = &cond.source();
+  if (s.has_canvas) {
+    with_canvas = cond.source();
+    with_canvas->canvas = s.encoded_canvas;
+    src_encoded = &*with_canvas;
+  }
   if (!s.wplan.is_windowed()) {
     Options pack_opts = e.options;
     pack_opts.pack = s.eff_pack;
-    s.request = cond.is_pcrg ? pack_with_pcrg(cond.source(), s.eff, s.geometry, pack_opts)
-                             : (cond.gazes ? pack_with_codec_gaze(cond.source(), *cond.gazes, cond.gaze_ms, s.eff, s.geometry, pack_opts)
-                                           : pack(cond.source(), s.eff, s.eff_pack));
+    s.request = cond.is_pcrg ? pack_with_pcrg(*src_encoded, s.eff, s.geometry, pack_opts)
+                             : (cond.gazes ? pack_with_codec_gaze(*src_encoded, *cond.gazes, cond.gaze_ms, s.eff, s.geometry, pack_opts)
+                                           : pack(*src_encoded, s.eff, s.eff_pack));
     s.request.dwd_adapter = e.options.dwd_adapter;
     out.pack_ms = since_ms(mark);
     return;
@@ -703,7 +800,7 @@ void pack_dit_request(h3_engine& e, RenderState& s, Codecs& codecs, const Condit
   }
 
   const std::vector<Prompt> win_prompts = encode_window_prompts(e, s, codecs, cond, out);
-  s.wpacked = pack_windows(cond.source(), s.eff, s.eff_pack, s.wplan, e.options.is_window_rope_global, win_prompts);
+  s.wpacked = pack_windows(*src_encoded, s.eff, s.eff_pack, s.wplan, e.options.is_window_rope_global, win_prompts);
   s.wpacked.base_request.dwd_adapter = e.options.dwd_adapter;
   s.ctx_windows.reserve(s.wplan.windows.size());
   for (std::size_t wi = 0; wi < s.wplan.windows.size(); ++wi) {
@@ -747,6 +844,7 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
       s.keyframes.last = {s.last_frame_pic.rgb.data(), s.last_frame_pic.width, s.last_frame_pic.height, 0.0};
     }
   }
+  prepare_canvas_inputs(e, s);
   if (!s.eff_pack.pins.empty()) s.keyframes.pinned = input_sheets(s.eff);
   s.geometry = engine::geometry(s.eff, s.eff_pack, s.keyframes.empty() ? nullptr : &s.keyframes);
   if (s.geometry.frames == 1) {
@@ -760,7 +858,7 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
   }
 
   Codecs& codecs = ensure_codecs(e);
-  const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.guide_frames > 0 || s.geometry.has_keyframes();
+  const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.guide_frames > 0 || s.geometry.has_keyframes() || s.has_canvas;
   const bool use_dwd = !e.options.dwd_adapter.empty();
   const bool use_img = !use_dwd && s.geometry.video_t == 1 && !e.options.image_vae.empty();
   const bool need_video_dec = !use_dwd && !use_img;
@@ -784,6 +882,7 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
   const std::size_t enc_host_need_bytes = e.options.is_text_int4 ? (std::size_t(16) << 30) : (std::size_t(3) << 30);
   if (host_ram_tight_for(enc_host_need_bytes)) release_dit_host_pins(e);
   const ConditioningResult cond = encode_conditioning(e, s, codecs, out);
+  encode_canvas_stage(e, s, codecs, out);
   pack_dit_request(e, s, codecs, cond, eff_budget_bytes, out);
 }
 
@@ -884,6 +983,19 @@ void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out) {
   {
     perf::Range nvtx_vae("vae_decode");
     e.decoded = codecs.decode(e.result, s.request, s.eff, s.geometry, e.model.arena, e.stream, s.eff_pack.audio_mode);
+  }
+  if (s.has_canvas && !s.canvas_orig_mask.empty() && !e.decoded.frames.empty()) {
+    if (s.crop_plan.active) {
+      e.decoded.frames = inpaint::paste_back_crop(s.canvas_orig_rgb.data(), e.decoded.frames.data(),
+                                                  s.canvas_orig_mask, s.canvas_frames, s.crop_plan,
+                                                  e.options.mask.feather_px);
+      e.decoded.width = s.crop_plan.full_w;
+      e.decoded.height = s.crop_plan.full_h;
+    } else {
+      e.decoded.frames = inpaint::composite_full(s.canvas_orig_rgb.data(), e.decoded.frames.data(),
+                                                 s.canvas_orig_mask, s.canvas_frames, s.canvas_h, s.canvas_w,
+                                                 e.options.mask.feather_px);
+    }
   }
   out.decode_ms = since_ms(mark);
   if (s.relay.fn) {

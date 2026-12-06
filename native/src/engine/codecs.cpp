@@ -681,6 +681,24 @@ Guide Codecs::encode_guide(const h3_inputs& in, const Geometry& g, Arena& arena,
   return Guide{std::move(latent), vae::Encoder::latent_frames(g.guide_frames), g.guide_height / 16, g.guide_width / 16, {}, {}};
 }
 
+std::size_t Codecs::canvas_encode_scratch_bytes(int frames, int height, int width) const {
+  return impl_->ensure_video_enc().scratch_bytes(frames, height, width);
+}
+
+std::vector<float> Codecs::encode_canvas(const std::uint8_t* rgb, int frames, int height, int width, Arena& arena,
+                                         cudaStream_t stream) {
+  if (!rgb || frames <= 0 || height <= 0 || width <= 0)
+    throw std::invalid_argument("encode_canvas: invalid canvas dimensions");
+  impl_->release_text_scratch();
+  vae::Encoder& enc = impl_->ensure_video_enc();
+  ensure_arena(arena, enc.scratch_bytes(frames, height, width));
+  std::vector<float> latent =
+      frames == 1 ? enc.encode_sheet(rgb, height, width, arena.at(0), arena.capacity(), stream)
+                  : enc.encode_guide(rgb, frames, height, width, arena.at(0), arena.capacity(), stream);
+  impl_->release_transient_video_enc();
+  return latent;
+}
+
 Sound Codecs::encode_sound(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream) {
   const bool has_pcm = in.audio != nullptr && g.sound_cut > 0;
   if (g.is_remake ? (g.audio_t <= 0 || g.sound_samples <= 0) : !has_pcm) {

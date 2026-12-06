@@ -66,6 +66,12 @@ struct KeyframeInputs {
   bool has_pinned() const { return !pinned.empty(); }
   bool empty() const { return !has_first() && !has_last() && !has_pinned(); }
 };
+struct Canvas {
+  std::vector<float> latent;
+  std::vector<float> mask;
+  int t = 0, h = 0, w = 0;
+  bool empty() const noexcept { return latent.empty(); }
+};
 struct Encoded {
   Prompt prompt;
   Prompt prompt_neg;
@@ -74,9 +80,20 @@ struct Encoded {
   Guide guide;
   Sound sound;
   std::vector<Keyframe> keyframes;
+  Canvas canvas;
 };
 
 enum class AudioMode : std::uint8_t { forced, generate, none };
+enum class DiffDiffusion : std::uint8_t { auto_, on, off };
+
+struct MaskSpec {
+  std::filesystem::path path;
+  bool invert = false;
+  int grow_px = 0;
+  int feather_px = 0;
+  bool empty() const noexcept { return path.empty(); }
+  bool operator==(const MaskSpec&) const = default;
+};
 
 struct PackSettings {
   model::Sampler sampler = model::Sampler::lcm;
@@ -92,6 +109,9 @@ struct PackSettings {
   bool is_remake = false;
   std::vector<int> pins;
   float keyframe_until = 0.f;
+  float denoise = 1.f;
+  DiffDiffusion diff_diffusion = DiffDiffusion::auto_;
+  bool is_facefix = false;
 };
 
 struct SheetGeometry {
@@ -204,6 +224,9 @@ class Codecs {
   std::vector<Keyframe> encode_keyframes(const KeyframeInputs& keyframes, const Geometry& geometry, Arena& arena,
                                          cudaStream_t stream);
   Guide encode_guide(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
+  std::vector<float> encode_canvas(const std::uint8_t* rgb, int frames, int height, int width, Arena& arena,
+                                   cudaStream_t stream);
+  std::size_t canvas_encode_scratch_bytes(int frames, int height, int width) const;
   Sound encode_sound(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
 
   std::size_t encode_scratch_bytes(const Geometry& geometry, bool need_prompt, bool need_sheet, bool need_guide,

@@ -6,6 +6,7 @@
 #include "kernels/common/launch.cuh"
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/linear.h"
+#include "kernels/norm/find_mod.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -271,13 +272,6 @@ __device__ __forceinline__ std::size_t wide_off(int row, int stride, std::size_t
       : "=l"(out)
       : "r"(static_cast<std::uint32_t>(row)), "r"(static_cast<std::uint32_t>(stride)), "l"(col));
   return out;
-}
-
-__device__ __forceinline__ int find_mod(const norm::Range* ranges, int count, int row) {
-  for (int i = 0; i < count; ++i) {
-    if (row >= ranges[i].begin && row < ranges[i].end) return ranges[i].mod;
-  }
-  return 0;
 }
 
 __device__ __forceinline__ void load_inv_smooth(const __nv_bfloat16* __restrict__ smooth, int offset, float (&inv_sm)[8]) {
@@ -563,7 +557,7 @@ __device__ __forceinline__ void store_plain_smem(const float (&acc)[4][8][4], co
 __device__ __forceinline__ void apply_gate_epilogue8(const __nv_bfloat16* s_ptr, const Gate& gate, int g_row,
                                                      int g_col, int n) {
   const int h_row = gate.begin + g_row;
-  const int mod = find_mod(gate.ranges, gate.count, h_row);
+  const int mod = norm::find_mod(gate.ranges, gate.count, gate.row_mod, h_row);
   const float* g_ptr = gate.table + std::size_t(mod) * gate.stride + g_col;
   __nv_bfloat16* h_ptr = gate.h + std::size_t(h_row) * n + g_col;
   float yv[8], hv[8], gv[8];

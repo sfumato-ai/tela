@@ -70,6 +70,7 @@ struct Request {
   layout::Layout layout_no_kf;
   layout::Layout layout_uncond_no_kf;
   int cond_video_no_kf_rows = 0;
+  bool diff_diffusion = false;
 
   bool use_no_kf_layout(float sigma) const noexcept {
     return layout_no_kf.rows > 0 && keyframe_until > 0.f && sigma < keyframe_until;
@@ -173,6 +174,11 @@ struct Buffers {
   float* step_curve = nullptr;
   norm::Range* step_ranges = nullptr;
   int step_ranges_cap = 0;
+  std::int32_t* row_mod = nullptr;
+  std::int32_t* step_row_mod = nullptr;
+  int row_mod_stride = 0;
+  std::int32_t* video_head_t = nullptr;
+  int video_head_stride = 0;
   bool use_step_staging = false;
 };
 
@@ -255,9 +261,13 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
 struct Modulation {
   std::vector<float> timesteps;
   std::vector<norm::Range> ranges;
+  std::vector<std::int32_t> row_mod;
+  std::vector<std::int32_t> video_head_t;
   int video_t = 0, audio_t = 0;
+  bool use_row_mod = false;
 };
-Modulation assign_modulation(const Request& request, float sigma);
+float diff_threshold_for_step(const Request& request, int step, bool for_output = false) noexcept;
+Modulation assign_modulation(const Request& request, float sigma, float diff_threshold = -1.f);
 
 void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream);
 
@@ -273,6 +283,7 @@ void evaluate(Model& model, const Request& request, int step, const plan::Settin
 
 void mask_input(const Request& request, const Latents& latents, int step, const float* x, float* x_in, cudaStream_t stream);
 void mask_output(const Latents& latents, float* denoised, cudaStream_t stream);
+void mask_output(const Request& request, const Latents& latents, int step, float* denoised, cudaStream_t stream);
 
 void step_lcm(const Request& request, const Latents& latents, int step, const float* denoised, float* x,
               cudaStream_t stream);

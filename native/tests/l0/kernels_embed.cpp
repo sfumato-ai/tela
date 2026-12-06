@@ -144,10 +144,77 @@ std::uint64_t fnv1a(const std::vector<unsigned char>& bytes) {
   return hash;
 }
 
+void test_inpaint_embed() {
+  constexpr int k_n = 37;
+  constexpr int k_dim = 5376;
+  constexpr int k_out = 96;
+  std::vector<__nv_bfloat16> hx(std::size_t(k_n) * k_dim), hnw(k_dim), hw(std::size_t(k_out) * k_dim);
+  std::vector<float> hbias(k_out), htbl(2 * 2 * k_dim);
+  for (std::size_t i = 0; i < hx.size(); ++i) hx[i] = __float2bfloat16(std::sin(float(i) * 0.013f));
+  for (int c = 0; c < k_dim; ++c) {
+    hnw[c] = __float2bfloat16(1.f + 0.1f * std::cos(float(c) * 0.01f));
+    htbl[c] = 0.05f * std::sin(float(c) * 0.02f);
+    htbl[k_dim + c] = 0.15f * std::cos(float(c) * 0.03f);
+    htbl[2 * k_dim + c] = -0.08f * std::cos(float(c) * 0.015f);
+    htbl[3 * k_dim + c] = -0.12f * std::sin(float(c) * 0.025f);
+  }
+  for (std::size_t i = 0; i < hw.size(); ++i) hw[i] = __float2bfloat16(0.02f * std::sin(float(i) * 0.007f));
+  for (int c = 0; c < k_out; ++c) hbias[c] = 0.01f * float(c - 48);
+  std::vector<std::int32_t> hrt(k_n);
+  for (int r = 0; r < k_n; ++r) hrt[r] = (r % 3 == 0) ? 1 : 0;
+
+  DeviceBuf<__nv_bfloat16> dx(hx.size()), dnw(hnw.size()), dw(hw.size());
+  DeviceBuf<float> dbias(hbias.size()), dtbl(htbl.size()), y0(std::size_t(k_n) * k_out), y1(std::size_t(k_n) * k_out),
+      yr(std::size_t(k_n) * k_out);
+  DeviceBuf<std::int32_t> drt(hrt.size());
+  CUDA_CHECK(cudaMemcpy(dx.ptr, hx.data(), hx.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(dnw.ptr, hnw.data(), hnw.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(dw.ptr, hw.data(), hw.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(dbias.ptr, hbias.data(), hbias.size() * sizeof(float), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(dtbl.ptr, htbl.data(), htbl.size() * sizeof(float), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(drt.ptr, hrt.data(), hrt.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice));
+
+  embed::run_head(dx.ptr, k_n, dnw.ptr, 1e-6f, dtbl.ptr, dtbl.ptr + k_dim, dw.ptr, dbias.ptr, k_out, y0.ptr, nullptr);
+  embed::run_head(dx.ptr, k_n, dnw.ptr, 1e-6f, dtbl.ptr + 2 * k_dim, dtbl.ptr + 3 * k_dim, dw.ptr, dbias.ptr, k_out, y1.ptr, nullptr);
+  embed::run_head(dx.ptr, k_n, dnw.ptr, 1e-6f, dtbl.ptr, dtbl.ptr + k_dim, dw.ptr, dbias.ptr, k_out, yr.ptr, nullptr, drt.ptr);
+  std::vector<unsigned char> unused;
+  const auto g0 = download_f64(y0, unused), g1 = download_f64(y1, unused), gr = download_f64(yr, unused);
+  for (int r = 0; r < k_n; ++r)
+    for (int c = 0; c < k_out; ++c)
+      require(gr[std::size_t(r) * k_out + c] == (hrt[r] ? g1[std::size_t(r) * k_out + c] : g0[std::size_t(r) * k_out + c]),
+              "per-row head_adaln bit-identical to uniform row selection");
+
+  constexpr int dt = 2, dh = 8, dw_sz = 8;
+  constexpr std::size_t k_lat = std::size_t(24) * dt * dh * dw_sz;
+  std::vector<float> hrows(k_lat), hlat(k_lat), hmask(k_lat);
+  for (std::size_t i = 0; i < k_lat; ++i) {
+    hrows[i] = std::sin(float(i) * 0.011f);
+    hlat[i] = std::cos(float(i) * 0.017f);
+    hmask[i] = (i % 3 == 0) ? 0.5f : ((i % 3 == 1) ? 0.f : 1.f);
+  }
+  DeviceBuf<float> drows(k_lat), dlat(k_lat), dmask(k_lat), dfull(k_lat), dhalf(k_lat), dzero(k_lat), dmasked(k_lat);
+  CUDA_CHECK(cudaMemcpy(drows.ptr, hrows.data(), k_lat * sizeof(float), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(dlat.ptr, hlat.data(), k_lat * sizeof(float), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(dmask.ptr, hmask.data(), k_lat * sizeof(float), cudaMemcpyHostToDevice));
+  constexpr float k_sig = 0.625f;
+  embed::denoise(drows.ptr, dt, dh, dw_sz, dlat.ptr, k_sig, dfull.ptr, nullptr);
+  embed::denoise(drows.ptr, dt, dh, dw_sz, dlat.ptr, k_sig * 0.5f, dhalf.ptr, nullptr);
+  embed::denoise(drows.ptr, dt, dh, dw_sz, dlat.ptr, 0.f, dzero.ptr, nullptr);
+  embed::denoise(drows.ptr, dt, dh, dw_sz, dlat.ptr, k_sig, dmasked.ptr, nullptr, dmask.ptr);
+  const auto of = download_f64(dfull, unused), oh = download_f64(dhalf, unused), oz = download_f64(dzero, unused),
+             om = download_f64(dmasked, unused);
+  for (std::size_t i = 0; i < k_lat; ++i) {
+    const double want = (i % 3 == 0) ? oh[i] : ((i % 3 == 1) ? oz[i] : of[i]);
+    require(std::abs(om[i] - want) <= 1e-5, "feathered velocity scaling matches sigma*m");
+  }
+  std::printf("inpaint_embed (per-row head_adaln + feathered denoise) ok\n");
+}
+
 }  // namespace
 
 int main() {
   return test_gpu::run("kernels_embed", [] {
+    test_inpaint_embed();
     const h3::Safetensors cases(check::data("p07/cases.safetensors"));
     Run run;
     test_patchify(run, cases);

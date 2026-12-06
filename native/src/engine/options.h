@@ -54,6 +54,8 @@ struct Options {
   std::filesystem::path dwd_adapter;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;
+  std::filesystem::path canvas;
+  MaskSpec mask;
   linear::Format quantize_format = linear::Format::int4;
   bool is_nvfp4_hadamard = false;
   bool has_explicit_audio_mode = false;

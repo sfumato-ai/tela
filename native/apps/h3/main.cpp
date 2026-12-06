@@ -29,7 +29,7 @@ namespace {
 struct Cli {
   std::vector<fs::path> guides;
   std::vector<cli::SheetRef> sheets;
-  fs::path first_frame, last_frame, audio, output;
+  fs::path first_frame, last_frame, canvas, audio, output;
   std::string prompt, prompt_neg, request, name;
   bool has_prompt = false, has_name = false;
   float cfg = 0.0f;
@@ -52,6 +52,7 @@ std::string usage_text() {
       "                   [--audio forced|generate|none|<path>] [--lora none|file[:s[:fold|branch|ref]]]\n"
       "                   [--quant <part>=<type> ...] [--dwd-adapter <path>] [--image-vae auto|off|<path>]\n"
       "                   [--preset <name|path>] [--remake [on|off]] [--pins <\"\"|f0,f1,...>] [--keyframe-until <0..1>]\n"
+      "                   [--canvas <path>] [--mask <path>[:invert|:grow=<px>|:feather=<px>]] [--denoise <0..1>] [--diff-diffusion auto|on|off] [--facefix]\n"
       "                   [--cuda-graph off|on|auto] [--capture-hessians <dir>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p]\n"
       "                   [-o out.mp4|out.png|folder/] [--name <template>]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
@@ -189,6 +190,14 @@ Cli parse_render(const std::vector<std::string>& args) {
     } else if (key == "frames") {
       cli.frames = parse_flag_int<int>(key, cur.need(key, eq));
       if (cli.frames < 0) usage("--frames must be 0 or more");
+    } else if (key == "canvas") {
+      const std::string val = cur.need(key, eq);
+      cli.canvas = (val == "off" || val == "none") ? fs::path{} : fs::path(val);
+      cli.options.push_back("canvas=" + val);
+    } else if (key == "mask" || key == "denoise" || key == "diff-diffusion" || key == "diff_diffusion") {
+      push_engine_opt(cli.options, key, cur.need(key, eq));
+    } else if (key == "facefix") {
+      push_engine_opt(cli.options, key, cur.opt(eq));
     } else if (key == "pins" || key == "keyframe-until" || key == "keyframe_until") {
       push_engine_opt(cli.options, key, cur.need(key, eq));
     } else if (!parse_video_encode_flag(key, eq, cur, cli.video_encode, has_crf))
@@ -356,6 +365,7 @@ void render_clips(const Cli& cli) {
   if (!cli.last_frame.empty() && !fs::exists(cli.last_frame)) throw std::runtime_error("no such last frame " + cli.last_frame.string());
   if ((!cli.first_frame.empty() || !cli.last_frame.empty()) && (!cli.sheets.empty() || !cli.guides.empty()))
     throw std::runtime_error("--first-frame/--last-frame cannot be combined with --ref images or video");
+  if (!cli.canvas.empty() && !fs::exists(cli.canvas)) throw std::runtime_error("no such canvas " + cli.canvas.string());
   if (!cli.audio.empty() && !fs::exists(cli.audio)) throw std::runtime_error("no such audio " + cli.audio.string());
   const std::size_t run_count = std::max<std::size_t>(1, cli.guides.size());
   const bool is_batch = cli.guides.size() > 1;
@@ -365,8 +375,11 @@ void render_clips(const Cli& cli) {
   const int eff_frames = (cli.frames == 0 && is_explicit_image) ? 1 : cli.frames;
   const std::string ref_stem = !cli.sheets.empty()
                                    ? cli.sheets[0].path.stem().string()
-                                   : (!cli.first_frame.empty() ? cli.first_frame.stem().string()
-                                                               : (!cli.last_frame.empty() ? cli.last_frame.stem().string() : std::string{}));
+                                   : (!cli.canvas.empty()
+                                          ? cli.canvas.stem().string()
+                                          : (!cli.first_frame.empty()
+                                                 ? cli.first_frame.stem().string()
+                                                 : (!cli.last_frame.empty() ? cli.last_frame.stem().string() : std::string{})));
 
   auto make_fields = [&](std::size_t idx, const engine::RenderMeta& meta, int w, int h, int frames) {
     cli::output_name::Fields f;

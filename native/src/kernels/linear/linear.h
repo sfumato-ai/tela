@@ -77,6 +77,7 @@ struct Norm {
   const norm::Range* ranges = nullptr;
   int count = 0;
   std::optional<Residual> residual;
+  const std::int32_t* row_mod = nullptr;
 };
 
 struct Gate {
@@ -85,6 +86,7 @@ struct Gate {
   int stride = 0;
   const norm::Range* ranges = nullptr;
   int count = 0, begin = 0;
+  const std::int32_t* row_mod = nullptr;
 };
 
 struct SwiGLUBranch {

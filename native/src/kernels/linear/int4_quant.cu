@@ -25,6 +25,7 @@ struct NormArgs {
   const __nv_bfloat16* y;
   int stride, count;
   const norm::Range* ranges;
+  const std::int32_t* row_mod;
 };
 
 template <bool ActS8, int GroupSize, bool ApplyNorm = false>
@@ -168,7 +169,7 @@ __global__ void __launch_bounds__(256, 3)
       const int local_row = bm + lr;
       if (local_row < rows) {
         const int row = begin + local_row;
-        const int mod = find_mod(norm_a.ranges, norm_a.count, row);
+        const int mod = norm::find_mod(norm_a.ranges, norm_a.count, norm_a.row_mod, row);
         const std::size_t row_off = std::size_t(row) * cols;
         const std::size_t mod_off = std::size_t(mod) * norm_a.stride;
         mod_off_row[ri] = mod_off;
@@ -350,8 +351,8 @@ __global__ void __launch_bounds__(256, 4)
     const int row1 = begin + (v1 ? (bm + lr1) : 0);
     const std::size_t roff0 = std::size_t(row0) * cols;
     const std::size_t roff1 = std::size_t(row1) * cols;
-    if (v0) mod_off_row[0] = std::size_t(find_mod(norm_a.ranges, norm_a.count, row0)) * norm_a.stride;
-    if (v1) mod_off_row[1] = std::size_t(find_mod(norm_a.ranges, norm_a.count, row1)) * norm_a.stride;
+    if (v0) mod_off_row[0] = std::size_t(norm::find_mod(norm_a.ranges, norm_a.count, norm_a.row_mod, row0)) * norm_a.stride;
+    if (v1) mod_off_row[1] = std::size_t(norm::find_mod(norm_a.ranges, norm_a.count, norm_a.row_mod, row1)) * norm_a.stride;
 
     float sum0 = 0.f, sum1 = 0.f;
     for (int g = 0; g < num_g; ++g) {
@@ -603,7 +604,7 @@ __global__ void __launch_bounds__(kWarpsQuant * 32, 2)
   const int tg = threadIdx.x & (kLanesPerGrp - 1);
   const int groups = cols / GroupSize;
 
-  const int mod = find_mod(a.ranges, a.count, row);
+  const int mod = norm::find_mod(a.ranges, a.count, a.row_mod, row);
   const std::size_t row_off = std::size_t(row) * cols;
   const std::size_t mod_off = std::size_t(mod) * a.stride;
 
@@ -786,7 +787,8 @@ Coded quantize_norm_impl(const Norm& norm, __nv_bfloat16* x, int begin, int rows
                         norm.residual ? norm.residual->y : nullptr,
                         norm.stride,
                         norm.count,
-                        norm.ranges};
+                        norm.ranges,
+                        norm.row_mod};
     const bool has_res = norm.residual.has_value();
     const bool fused_128 = !ActS8 && grp == 128 && w.rank == 64 && w.lora_down != nullptr;
     if (grp == 256 && w.rank == 32 && w.lora_down != nullptr) {

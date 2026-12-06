@@ -1,5 +1,6 @@
 #include "engine/pack.h"
 
+#include "engine/inpaint.h"
 #include "layout/layout.h"
 
 #include <algorithm>
@@ -250,6 +251,12 @@ void check_pieces(const Encoded& e, const Geometry& g, AudioMode audio_mode) {
     grid("the guide", e.guide.t, e.guide.h, e.guide.w, e.guide.latent.size(), latent_frames(g.guide_frames),
          g.guide_height / k_latent_pixels, g.guide_width / k_latent_pixels);
   }
+  if (!e.canvas.empty()) {
+    grid("the canvas", e.canvas.t, e.canvas.h, e.canvas.w, e.canvas.latent.size(), g.video_t,
+         g.height / k_latent_pixels, g.width / k_latent_pixels);
+    if (!e.canvas.mask.empty() && e.canvas.mask.size() != e.canvas.latent.size())
+      refuse("the canvas mask size does not match the canvas latent");
+  }
   for (std::size_t i = 0; i < e.keyframes.size(); ++i) {
     const Keyframe& kf = e.keyframes[i];
     if (kf.t <= 0) refuse("keyframe " + std::to_string(i + 1) + " has non-positive temporal length");
@@ -396,7 +403,12 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   r.audio_scale = settings.shift_video / settings.shift_audio;
 
   r.noise_video = normal(video_floats, seed, noise_video_stream);
-  r.clean_video.assign(video_floats, 0.f);
+  if (!e.canvas.empty()) {
+    r.clean_video = e.canvas.latent;
+    if (!e.canvas.mask.empty()) r.mask_video = e.canvas.mask;
+  } else {
+    r.clean_video.assign(video_floats, 0.f);
+  }
   if (audio_floats > 0) {
     r.noise_audio = normal(audio_floats, seed, noise_audio_stream);
     if (eff_audio == AudioMode::forced) {
@@ -408,7 +420,12 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
       r.mask_audio.clear();
     }
   }
-  r.sigmas = settings.knots;
+  r.sigmas = (settings.denoise < 1.f - 1e-6f)
+                 ? inpaint::denoise_sigmas(settings.knots, settings.denoise, settings.shift_video)
+                 : settings.knots;
+  r.diff_diffusion = !r.mask_video.empty() &&
+                     (settings.diff_diffusion == DiffDiffusion::on ||
+                      (settings.diff_diffusion == DiffDiffusion::auto_ && inpaint::has_soft_mask(r.mask_video)));
   r.video = noise_scaling(r.sigmas.front(), r.noise_video, r.clean_video);
   if (audio_floats > 0) r.audio = noise_scaling(r.sigmas.front(), r.noise_audio, r.clean_audio);
 

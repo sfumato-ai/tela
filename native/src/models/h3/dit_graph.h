@@ -50,6 +50,7 @@ struct GraphKey {
   std::uintptr_t plan_state_ptr = 0;
   std::uintptr_t step_curve_ptr = 0;
   std::uintptr_t step_ranges_ptr = 0;
+  std::uintptr_t step_row_mod_ptr = 0;
   std::uintptr_t qkv_stats_ptr = 0;
   std::uintptr_t qkv_v_peak_next_ptr = 0;
   std::uint64_t weights_hash = 0;

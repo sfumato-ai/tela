@@ -721,7 +721,8 @@ void launch_gemm_120a(EpilogueKind epilogue, const Coded& x, const Weight& w, __
   if (s_x_stride < x.rows || (s_x_stride % stride_align) != 0)
     throw std::invalid_argument("nvfp4 gemm: invalid activation scale_stride");
   if (epilogue == EpilogueKind::gate) {
-    if (!gate.h || !gate.table || !gate.ranges || gate.count < 0 || gate.begin < 0 || (gate.stride % 8) != 0)
+    if (!gate.h || !gate.table || (!gate.ranges && !gate.row_mod) || gate.count < 0 || gate.begin < 0 ||
+        (gate.stride % 8) != 0)
       throw std::invalid_argument("nvfp4 gemm: invalid gate epilogue arguments");
     if (!is_aligned_16(gate.h) || !is_aligned_16(gate.table))
       throw std::invalid_argument("nvfp4 gemm: gate h and table must be 16-byte aligned");

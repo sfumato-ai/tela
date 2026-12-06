@@ -6,6 +6,7 @@
 #include "kernels/linear/convrot.cuh"
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/linear.h"
+#include "kernels/norm/find_mod.cuh"
 
 #include <cutlass/cutlass.h>
 #include <cutlass/gemm/device/gemm_universal_adapter.h>
@@ -193,6 +194,7 @@ struct NormArgs {
   const __nv_bfloat16* y;
   int stride, count;
   const norm::Range* ranges;
+  const std::int32_t* row_mod;
 };
 
 __device__ __forceinline__ std::uint32_t pack_s8x4_clamped(float a, float b, float c, float d) {
@@ -301,11 +303,8 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
   const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub;
   const unsigned half_mask = sub == 0 ? 0x0000ffffu : 0xffff0000u;
   float* sm = smem.scratch + hw * smem_group_stride;
-  int mod0 = 0, mod1 = 0;
-  for (int r = 0; r < a.count; ++r) {
-    if (row0 >= a.ranges[r].begin && row0 < a.ranges[r].end) mod0 = a.ranges[r].mod;
-    if (row1 >= a.ranges[r].begin && row1 < a.ranges[r].end) mod1 = a.ranges[r].mod;
-  }
+  const int mod0 = norm::find_mod(a.ranges, a.count, a.row_mod, row0);
+  const int mod1 = norm::find_mod(a.ranges, a.count, a.row_mod, row1);
   const std::size_t base0 = std::size_t(row0) * cols;
   const std::size_t base1 = std::size_t(row1) * cols;
   const std::uint64_t pol = l2::policy<l2::Evict::first>();
@@ -472,11 +471,8 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
   const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub;
   const unsigned half_mask = sub == 0 ? 0x0000ffffu : 0xffff0000u;
   float* sm = smem.scratch + hw * smem_group_stride;
-  int mod0 = 0, mod1 = 0;
-  for (int r = 0; r < a.count; ++r) {
-    if (row0 >= a.ranges[r].begin && row0 < a.ranges[r].end) mod0 = a.ranges[r].mod;
-    if (row1 >= a.ranges[r].begin && row1 < a.ranges[r].end) mod1 = a.ranges[r].mod;
-  }
+  const int mod0 = norm::find_mod(a.ranges, a.count, a.row_mod, row0);
+  const int mod1 = norm::find_mod(a.ranges, a.count, a.row_mod, row1);
   const std::size_t base0 = std::size_t(row0) * cols;
   const std::size_t base1 = std::size_t(row1) * cols;
   const std::uint64_t pol = l2::policy<l2::Evict::first>();
@@ -615,9 +611,7 @@ __global__ void __launch_bounds__(norm_warps * 32, Passes <= 2 ? 4 : 2)
   const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub;
   const unsigned half_mask = sub == 0 ? 0x0000ffffu : 0xffff0000u;
   float* sm = smem.scratch + hw * smem_group_stride;
-  int mod = 0;
-  for (int r = 0; r < a.count; ++r)
-    if (row >= a.ranges[r].begin && row < a.ranges[r].end) mod = a.ranges[r].mod;
+  const int mod = norm::find_mod(a.ranges, a.count, a.row_mod, row);
   const std::size_t base = std::size_t(row) * cols;
   const std::uint64_t pol = l2::policy<l2::Evict::first>();
   const float *row_shift = a.shift + std::size_t(mod) * a.stride, *row_scale = a.scale + std::size_t(mod) * a.stride;
@@ -824,6 +818,7 @@ struct VisitorGateGather {
     int stride = 0;
     const norm::Range* ranges = nullptr;
     int count = 0, begin = 0;
+    const std::int32_t* row_mod = nullptr;
   };
   using Params = Arguments;
   struct SharedStorage {};
@@ -870,8 +865,7 @@ struct VisitorGateGather {
         int mod = 0;
         if (guard) {
           const int row = params_ptr->begin + int(get<0>(c));
-          for (int r = 0; r < params_ptr->count; ++r)
-            if (row >= params_ptr->ranges[r].begin && row < params_ptr->ranges[r].end) mod = params_ptr->ranges[r].mod;
+          mod = norm::find_mod(params_ptr->ranges, params_ptr->count, params_ptr->row_mod, row);
         }
         const void* src = params_ptr->table + std::size_t(mod) * params_ptr->stride + int(get<1>(c));
         cutlass::arch::global_load<VecType, sizeof(VecType)>(dst_v(i), src, guard);
@@ -1117,7 +1111,7 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
   if (rows > 0) {
     const NormArgs args{.weight = norm.weight, .eps = norm.eps, .shift = norm.shift, .scale = norm.scale,
                         .gate = norm.residual ? norm.residual->gate : nullptr, .y = norm.residual ? norm.residual->y : nullptr,
-                        .stride = norm.stride, .count = norm.count, .ranges = norm.ranges};
+                        .stride = norm.stride, .count = norm.count, .ranges = norm.ranges, .row_mod = norm.row_mod};
     const int n_groups = cols / group;
     launch_quantize_norm(n_groups, args, norm.residual.has_value(), x, begin, rows, out.codes, out.scale, cols, stream);
   }
@@ -1161,7 +1155,7 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
       {{{{{}, {const_cast<float*>(x.scale), 0.f, {cute::_1{}, cute::_0{}, m}}, {}}, {w.scale, 0.f, {cute::_0{}, cute::_1{}, n}}, {}},
         {const_cast<GemmGate::Output*>(reinterpret_cast<const GemmGate::Output*>(w.bias)), GemmGate::Output(0), {cute::_0{}, cute::_1{}, n}},
         {}},
-       {gate.table, gate.stride, gate.ranges, gate.count, gate.begin},
+       {gate.table, gate.stride, gate.ranges, gate.count, gate.begin, gate.row_mod},
        {h_at, GemmGate::Output(0), h_stride},
        {}},
       {h_at, h_stride}};

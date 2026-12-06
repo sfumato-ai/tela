@@ -90,6 +90,7 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .plan_state_ptr = reinterpret_cast<std::uintptr_t>(b.plan_state),
       .step_curve_ptr = reinterpret_cast<std::uintptr_t>(b.step_curve),
       .step_ranges_ptr = reinterpret_cast<std::uintptr_t>(b.step_ranges),
+      .step_row_mod_ptr = reinterpret_cast<std::uintptr_t>(b.row_mod ? b.step_row_mod : nullptr),
       .qkv_stats_ptr = reinterpret_cast<std::uintptr_t>(b.qkv_stats),
       .qkv_v_peak_next_ptr = reinterpret_cast<std::uintptr_t>(b.qkv_v_peak_next),
       .weights_hash = hash_weights(model),
@@ -101,6 +102,10 @@ void stage_step_tables(const Buffers& b, int step, cudaStream_t stream) {
                              std::size_t(b.timesteps) * curve_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   CUDA_CHECK(cudaMemcpyAsync(b.step_ranges, b.ranges + std::size_t(step) * b.range_count,
                              std::size_t(b.range_count) * sizeof(norm::Range), cudaMemcpyDeviceToDevice, stream));
+  if (b.row_mod && b.step_row_mod && b.row_mod_stride > 0) {
+    CUDA_CHECK(cudaMemcpyAsync(b.step_row_mod, b.row_mod + std::size_t(step) * b.row_mod_stride,
+                               std::size_t(b.row_mod_stride) * sizeof(std::int32_t), cudaMemcpyDeviceToDevice, stream));
+  }
 }
 
 GraphPerfSnapshot take_perf_snapshot() {
@@ -186,7 +191,7 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
 
   const Buffers& b = model.buffers;
   if (b.step_curve == nullptr || b.step_ranges == nullptr || b.timesteps <= 0 || b.range_count <= 0 ||
-      b.range_count > b.step_ranges_cap) {
+      b.range_count > b.step_ranges_cap || (b.row_mod != nullptr && b.step_row_mod == nullptr)) {
     return {false, "no_staging"};
   }
 

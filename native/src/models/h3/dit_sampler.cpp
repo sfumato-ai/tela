@@ -55,14 +55,25 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
 
   std::vector<float> t(std::size_t(steps) * b.timesteps, 0.f);
   std::vector<norm::Range> ranges(std::size_t(steps) * b.range_count);
+  std::vector<std::int32_t> row_mod(b.row_mod ? std::size_t(steps) * b.row_mod_stride : 0, 0);
+  std::vector<std::int32_t> video_head_t(b.video_head_t ? std::size_t(steps) * b.video_head_stride : 0, 0);
   for (int step = 0; step < steps; ++step) {
-    const Modulation mod = assign_modulation(request, request.sigmas[step]);
+    const Modulation mod = assign_modulation(request, request.sigmas[step], diff_threshold_for_step(request, step));
     std::copy(mod.timesteps.begin(), mod.timesteps.end(), t.begin() + std::size_t(step) * b.timesteps);
     std::copy(mod.ranges.begin(), mod.ranges.end(), ranges.begin() + std::size_t(step) * b.range_count);
+    if (b.row_mod)
+      std::copy(mod.row_mod.begin(), mod.row_mod.end(), row_mod.begin() + std::size_t(step) * b.row_mod_stride);
+    if (b.video_head_t) {
+      auto dst = video_head_t.begin() + std::size_t(step) * b.video_head_stride;
+      if (!mod.video_head_t.empty()) std::copy(mod.video_head_t.begin(), mod.video_head_t.end(), dst);
+      else std::fill_n(dst, b.video_head_stride, mod.video_t);
+    }
   }
   upload(b.curve_t, t, stream);
   embed::sample_curve(model.weights.curve_table, b.curve_t, int(t.size()), b.curve, stream);
   upload(b.ranges, ranges, stream);
+  if (b.row_mod) upload(b.row_mod, row_mod, stream);
+  if (b.video_head_t) upload(b.video_head_t, video_head_t, stream);
   CUDA_CHECK(cudaMemsetAsync(b.zeros, 0, hidden * sizeof(float), stream));
   upload(b.ones, std::vector<float>(hidden, 1.f), stream);
   plan::begin(attention, layout, k_plan_dims, model.plan, b.plan_state, stream);
@@ -200,8 +211,10 @@ struct CfgState {
   __nv_bfloat16* text = nullptr;
   __nv_bfloat16* rope = nullptr;
   norm::Range* ranges = nullptr;
+  std::int32_t* row_mod = nullptr;
   void* plan_state = nullptr;
   int range_count = 0;
+  int row_mod_stride = 0;
   Request req;
 
   ~CfgState() {
@@ -218,6 +231,8 @@ struct CfgSwapGuard {
     std::swap(b.rope, cfg.rope);
     std::swap(b.ranges, cfg.ranges);
     std::swap(b.range_count, cfg.range_count);
+    std::swap(b.row_mod, cfg.row_mod);
+    std::swap(b.row_mod_stride, cfg.row_mod_stride);
     std::swap(b.plan_state, cfg.plan_state);
     std::swap(model.plan, cfg.plan);
   }
@@ -237,18 +252,26 @@ void carve_cfg_arena(Bump& b, CfgState& cfg, std::size_t floats, int text_u, int
   cfg.text = b.alloc<__nv_bfloat16>(std::size_t(text_u) * hidden, 256);
   cfg.rope = b.alloc<__nv_bfloat16>(std::size_t(u_rows) * 3 * rope_freqs * 4, 256);
   cfg.ranges = b.alloc<norm::Range>(std::size_t(steps) * cfg.range_count, 256);
+  cfg.row_mod = cfg.row_mod_stride > 0 ? b.alloc<std::int32_t>(std::size_t(steps) * cfg.row_mod_stride, 256) : nullptr;
   cfg.plan_state = b.alloc<std::byte>(plan_state_bytes, 256);
 }
 
 std::size_t measure_cfg_arena(const Request& u_req, const plan::Settings& attention, int steps, int text_u,
-                              std::size_t floats, int& range_count_out, std::size_t& state_bytes_out) {
+                              std::size_t floats, int& range_count_out, int& row_mod_stride_out,
+                              std::size_t& state_bytes_out) {
   range_count_out = 0;
-  for (int step = 0; step < steps; ++step)
-    range_count_out = std::max(range_count_out, int(assign_modulation(u_req, u_req.sigmas[step]).ranges.size()));
+  bool use_row_mod = false;
+  for (int step = 0; step < steps; ++step) {
+    const Modulation mod = assign_modulation(u_req, u_req.sigmas[step], diff_threshold_for_step(u_req, step));
+    range_count_out = std::max(range_count_out, int(mod.ranges.size()));
+    use_row_mod = use_row_mod || mod.use_row_mod;
+  }
   state_bytes_out = max_over_layouts(u_req, false, [&](const layout::Layout& l) { return plan::state_bytes(attention, l, k_plan_dims); });
   const int u_rows = std::max(u_req.layout.rows, u_req.layout_no_kf.rows);
+  row_mod_stride_out = use_row_mod ? u_rows : 0;
   CfgState probe;
   probe.range_count = range_count_out;
+  probe.row_mod_stride = row_mod_stride_out;
   Bump cm = Bump::measure();
   carve_cfg_arena(cm, probe, floats, text_u, u_rows, steps, state_bytes_out);
   return cm.bytes();
@@ -259,10 +282,11 @@ std::size_t cfg_vram_bytes(const Request& request, const plan::Settings& attenti
   Request u_req = request;
   u_req.layout = request.layout_uncond;
   u_req.layout_no_kf = request.layout_uncond_no_kf;
-  int range_count = 0;
+  int range_count = 0, row_mod_stride = 0;
   std::size_t u_state = 0;
   const std::size_t arena_b =
-      measure_cfg_arena(u_req, attention, steps, int(request.text_uncond.size() / text_dim), floats, range_count, u_state);
+      measure_cfg_arena(u_req, attention, steps, int(request.text_uncond.size() / text_dim), floats, range_count,
+                        row_mod_stride, u_state);
   const std::size_t u_reblock_stage = max_over_layouts(u_req, false, [&](const layout::Layout& lay) {
     return (attention.variant == plan::Variant::spark && plan::scratch_bytes(attention, lay, heads) > 0)
                ? std::size_t(heads) * plan::spark::sparse_rows(lay) * sizeof(std::int32_t)
@@ -281,7 +305,8 @@ void prepare_cfg_state(Model& model, const Request& request, const plan::Setting
   const layout::Layout& u_layout = cfg.req.active_layout(request.sigmas.front());
 
   std::size_t u_plan_state_bytes = 0;
-  cfg.arena.resize(measure_cfg_arena(cfg.req, attention, steps, text_u, floats, cfg.range_count, u_plan_state_bytes));
+  cfg.arena.resize(measure_cfg_arena(cfg.req, attention, steps, text_u, floats, cfg.range_count, cfg.row_mod_stride,
+                                     u_plan_state_bytes));
   Bump ca = Bump::over(cfg.arena.at(0), cfg.arena.capacity());
   carve_cfg_arena(ca, cfg, floats, text_u, std::max(cfg.req.layout.rows, cfg.req.layout_no_kf.rows), steps,
                   u_plan_state_bytes);
@@ -289,11 +314,15 @@ void prepare_cfg_state(Model& model, const Request& request, const plan::Setting
   upload(model.buffers.positions, u_layout.positions, stream);
   embed::build_rope(model.buffers.positions, u_layout.rows, model.weights.inv_freq, cfg.rope, stream);
   std::vector<norm::Range> u_ranges(std::size_t(steps) * cfg.range_count);
+  std::vector<std::int32_t> u_row_mod(cfg.row_mod ? std::size_t(steps) * cfg.row_mod_stride : 0, 0);
   for (int step = 0; step < steps; ++step) {
-    const Modulation mod = assign_modulation(cfg.req, request.sigmas[step]);
+    const Modulation mod = assign_modulation(cfg.req, request.sigmas[step], diff_threshold_for_step(cfg.req, step));
     std::copy(mod.ranges.begin(), mod.ranges.end(), u_ranges.begin() + std::size_t(step) * cfg.range_count);
+    if (cfg.row_mod)
+      std::copy(mod.row_mod.begin(), mod.row_mod.end(), u_row_mod.begin() + std::size_t(step) * cfg.row_mod_stride);
   }
   upload(cfg.ranges, u_ranges, stream);
+  if (cfg.row_mod) upload(cfg.row_mod, u_row_mod, stream);
   cfg.plan = plan::open(attention);
   cfg.plan_open = true;
   plan::begin(attention, u_layout, k_plan_dims, cfg.plan, cfg.plan_state, stream);
@@ -373,7 +402,7 @@ struct StepCacheRunner {
     } else {
       plan::forecast_x0_gpu(prev_dev, prev2_dev, b.denoised, active_floats, attention.taylor_alpha, stream);
     }
-    mask_output(b.latents, b.denoised, stream);
+    mask_output(request, b.latents, step, b.denoised, stream);
     run_step(request, b.latents, step, b.denoised, b.x, stream);
     ++consec_skips;
   }
@@ -463,18 +492,24 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
     throw std::runtime_error("request: the video latent's h and w must be even");
 
   int timesteps = 0, range_count = 0;
+  bool use_row_mod = false, has_video_head_t = false;
   for (int step = 0; step < steps; ++step) {
-    const Modulation mod = assign_modulation(request, request.sigmas[step]);
+    const Modulation mod = assign_modulation(request, request.sigmas[step], diff_threshold_for_step(request, step));
     timesteps = std::max(timesteps, int(mod.timesteps.size()));
     range_count = std::max(range_count, int(mod.ranges.size()));
+    use_row_mod = use_row_mod || mod.use_row_mod;
+    has_video_head_t = has_video_head_t || !mod.video_head_t.empty();
   }
   int step_ranges_cap = range_count;
   if (req_cfg) {
     Request u_req = request;
     u_req.layout = request.layout_uncond;
     u_req.layout_no_kf = request.layout_uncond_no_kf;
-    for (int step = 0; step < steps; ++step)
-      step_ranges_cap = std::max(step_ranges_cap, int(assign_modulation(u_req, request.sigmas[step]).ranges.size()));
+    for (int step = 0; step < steps; ++step) {
+      const Modulation u_mod = assign_modulation(u_req, request.sigmas[step], diff_threshold_for_step(u_req, step));
+      step_ranges_cap = std::max(step_ranges_cap, int(u_mod.ranges.size()));
+      use_row_mod = use_row_mod || u_mod.use_row_mod;
+    }
   }
 
   const int ref_rows = std::max(0, max_over_layouts(request, req_cfg, [](const layout::Layout& l) {
@@ -519,6 +554,18 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   slots.add(b.ranges, std::size_t(steps) * range_count, setup, head);
   slots.add(b.step_curve, std::size_t(timesteps) * curve_dim, setup, head);
   slots.add(b.step_ranges, std::size_t(step_ranges_cap), setup, head);
+  if (use_row_mod) {
+    b.row_mod_stride = rows;
+    slots.add(b.row_mod, std::size_t(steps) * rows, setup, head);
+    slots.add(b.step_row_mod, std::size_t(rows), setup, head);
+  }
+  if (has_video_head_t) {
+    const int v_rows = video_segment_rows(layout);
+    if (v_rows > 0) {
+      b.video_head_stride = v_rows;
+      slots.add(b.video_head_t, std::size_t(steps) * v_rows, setup, head);
+    }
+  }
   const std::size_t plan_state_n =
       max_over_layouts(request, false, [&](const layout::Layout& l) { return plan::state_bytes(attention, l, k_plan_dims); });
   slots.add(b.plan_state, plan_state_n, setup, head);
@@ -683,7 +730,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       }
       steps::cfg_combine(b.denoised, cfg.denoised, request.cfg_scale, floats, stream);
     }
-    mask_output(b.latents, b.denoised, stream);
+    mask_output(request, b.latents, step, b.denoised, stream);
     if (step + 1 < steps) cache.snapshot(b, stream);
     run_step(request, b.latents, step, b.denoised, b.x, stream);
     cache.consec_skips = 0;
@@ -737,11 +784,16 @@ void mask_input(const Request& request, const Latents& latents, int step, const 
     }
   }
   steps::mask_input(x, latents.noise, latents.clean, latents.mask, x_in, latents.video_floats, latents.floats,
-                    request.visual_aug, audio_factor, stream);
+                    request.visual_aug, audio_factor, stream, diff_threshold_for_step(request, step, false));
 }
 
 void mask_output(const Latents& latents, float* denoised, cudaStream_t stream) {
   steps::mask_output(latents.clean, latents.mask, denoised, latents.floats, stream);
+}
+
+void mask_output(const Request& request, const Latents& latents, int step, float* denoised, cudaStream_t stream) {
+  steps::mask_output(latents.clean, latents.mask, denoised, latents.floats, stream,
+                     diff_threshold_for_step(request, step, true), latents.video_floats);
 }
 
 void step_lcm(const Request& request, const Latents& latents, int step, const float* denoised, float* x,
