@@ -130,8 +130,7 @@ void Heap::ensure_reserved() {
   std::size_t free = 0, total = 0;
   CUDA_CHECK(cudaMemGetInfo(&free, &total));
 
-  constexpr std::size_t min_va = std::size_t(48) << 30;
-  reserved_ = round_up(std::max(total, min_va), granularity_);
+  reserved_ = round_up(total + os::host_mem_info().total_bytes, granularity_);
   CUdeviceptr address = 0;
   check_driver(cu.mem_address_reserve(&address, reserved_, granularity_, 0, 0), "address reserve");
   base_ = std::uintptr_t(address);
