@@ -132,7 +132,7 @@ Turning on built-in Spark sparse attention adds a large extra speedup on top of 
 
 ### 1 · Character Swap From 21 GB Down to 6 GB VRAM (`Ref2VA`)
 
-Every row uses identical `dama_sheet_final.png` / `dama_sheet_dressed_2x.png`, motion guide `<Video 1>`, prompt, seed, and forced 48 kHz guide audio. The `INT8`, `W4A8`, and `6 GB Stream` columns were rendered on RTX 4090; the `NVFP4` column was rendered on a rented **NVIDIA RTX PRO 6000 (`sm_120`)** with PSNR measured against the same-GPU RTX PRO 6000 INT8 oracle.
+Every row uses identical `dama_sheet_final.png`, motion guide `<Video 1>`, prompt, seed, and forced 48 kHz guide audio. The `INT8`, `W4A8`, and `6 GB Stream` columns were rendered on RTX 4090; the `NVFP4` column was rendered on a rented **NVIDIA RTX PRO 6000 (`sm_120`)** with PSNR measured against the same-GPU RTX PRO 6000 INT8 oracle.
 
 | Input Guide · `<Video 1>` | INT8 Oracle · 21 GB | W4A8 · 11.8 GB | 6 GB Stream | NVFP4 · 12.8 GB (RTX PRO 6000) |
 |:---:|:---:|:---:|:---:|:---:|
@@ -307,7 +307,7 @@ All four 1.0 MP clips below were rendered on RTX 4090 (`dit=w4a8`, `--spark on`,
 
 ```bash
 # Bake once (650.8 ms -> 389 KB v4 file in ~/.tela/models/refmods/)
-tela refmod --ref dama_sheet_dressed_2x.png:1.0mp --name "La Dama (1.0 MP)" --concept character -o la_dama_1mp
+tela refmod --ref dama_sheet_final.png:1.0mp --name "La Dama (1.0 MP)" --concept character -o la_dama_1mp
 
 # Reuse at 16:9, 9:16, stacked with ComfyUI-MiniMaxH3Mod, or inside --shots @storyboard.json
 tela render --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --spark on \

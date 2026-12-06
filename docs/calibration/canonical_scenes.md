@@ -9,7 +9,7 @@ All canonical inputs (ref images, guide/canvas videos, and locked `.txt` prompts
 
 | Category & Asset | HuggingFace Download URL (`canonical/`) | RTX 3090 (`workstation`) | RTX 4090 (`workstation-4090-remote`) |
 | --- | --- | --- | --- |
-| **Ref · La Dama Sheet** (`2x`, `3328×2496`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/refs/dama_sheet_dressed_2x.png` | `/media/zuppif/Cancro/tela-assets/canonical/dama_sheet_dressed_2x.png` | `~/h3-engine-data/showcase/sheets/dama_sheet_dressed_2x.png` |
+| **Ref · La Dama Sheet** (`3788×1904`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/refs/dama_sheet_final.png` | `/media/zuppif/Cancro/tela-assets/canonical/dama_sheet_final.png` | `~/h3-engine-data/showcase/sheets/dama_sheet_final.png` |
 | **Ref · La Dama Milan Café** (`4 MP`, `1728×2368`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/refs/dama_4mp_milan_cafe.png` | — | `~/h3-engine-data/showcase/4090/dama_4mp_milan_cafe.png` |
 | **Ref · Cara Portrait** (`1122×1402`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/refs/cara-face.png` | `/media/zuppif/Cancro/tela-assets/canonical/cara-face.png` | `~/h3-engine-data/showcase/sheets/cara-face.png` |
 | **Guide · `2 · crush`** (`3.0 s · 73 f`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/guides/guide-crush-3s.mp4` | `/media/zuppif/Cancro/tela-assets/canonical/guide-crush-3s.mp4` | `~/h3-engine-data/r5-opsd05-viz/guide-crush-3s.mp4` |
@@ -27,8 +27,8 @@ All canonical inputs (ref images, guide/canvas videos, and locked `.txt` prompts
 
 | Task | Mandatory Canonical Scene | Seed |
 |---|---|---:|
-| **Ref2VA (Close Selfie Lip-Sync)** | Scene 1 · `2 · crush` (`dama_sheet_dressed_2x.png` + `guide-crush-3s.mp4`) | `1489` |
-| **Ref2VA (Night Low-Light Motion)** | Scene 2 · `3 · Night Car` (`dama_sheet_dressed_2x.png` + `drive-car-night-3s.mp4`) | `1490` |
+| **Ref2VA (Close Selfie Lip-Sync)** | Scene 1 · `2 · crush` (`dama_sheet_final.png` + `guide-crush-3s.mp4`) | `1489` |
+| **Ref2VA (Night Low-Light Motion)** | Scene 2 · `3 · Night Car` (`dama_sheet_final.png` + `drive-car-night-3s.mp4`) | `1490` |
 | **I2V + Audio / Long Video (`--window-blend`)** | Scene 3 · La Dama Milan Café (`dama_4mp_milan_cafe.png` + `la_dama_1mp`) | `1494` |
 | **Photorealistic UGC Speech / Quant Parity** | Scene 4 · Cara Bed Whisper *"You know... I do not exist."* (`cara-face.png`) | `42` |
 | **Viggle Remake** | La Dama Brooklyn Bridge (`dama_bridge_source_90f.mp4`) or official Viggle clips | `1489` |
@@ -38,7 +38,7 @@ All canonical inputs (ref images, guide/canvas videos, and locked `.txt` prompts
 
 ## Scene 1: `2 · crush` — La Dama Close Selfie Lip-Sync (Ref2VA)
 
-- **Refs:** `dama_sheet_dressed_2x.png:0.92mp`, `guide-crush-3s.mp4`
+- **Refs:** `dama_sheet_final.png:0.92mp`, `guide-crush-3s.mp4`
 - **Size / Frames / Audio / Seed:** `--size 0.92mp --frames 73 --audio forced --seed 1489`
 - **Standard Pika LoRA & Knots:** `--lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0 --spark on --knots 1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0`
 
@@ -72,7 +72,7 @@ N/A
 
 ## Scene 2: `3 · Night Car` — La Dama Back Seat at Night (Ref2VA)
 
-- **Refs:** `dama_sheet_dressed_2x.png:0.92mp`, `drive-car-night-3s.mp4`
+- **Refs:** `dama_sheet_final.png:0.92mp`, `drive-car-night-3s.mp4`
 - **Size / Frames / Audio / Seed:** `--size 0.92mp --frames 73 --audio forced --seed 1490`
 - **Standard Pika LoRA & Knots:** `--lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0 --spark on --knots 1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0`
 

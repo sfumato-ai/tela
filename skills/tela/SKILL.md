@@ -84,7 +84,7 @@ overall_soundscape: Quiet room tone, natural breath, close phone-mic voice.
 non_diegetic_music: N/A
 ```
 
-**Canonical eval assets:** For A/B benchmarks, quantization parity, and showcase renders, always reuse the locked scenes, prompts, and seeds in [`docs/calibration/canonical_scenes.md`](../../docs/calibration/canonical_scenes.md) (`sfumato-ai/tela-showcase`): **La Dama** turnaround sheet (`dama_sheet_dressed_2x.png`), **`2 · crush`** (`guide-crush-3s.mp4`, seed `1489`), **`3 · Night Car`** (`drive-car-night-3s.mp4`, seed `1490`), **La Dama Milan Café** (`dama_4mp_milan_cafe.png`, seed `1494`), **La Dama Brooklyn Bridge** (`dama_bridge_source_90f.mp4`, Viggle Remake), and **La Dama Café Base** (`dama_cafe_1mp_base.mp4`, Inpaint canvas).
+**Canonical eval assets:** For A/B benchmarks, quantization parity, and showcase renders, always reuse the locked scenes, prompts, and seeds in [`docs/calibration/canonical_scenes.md`](../../docs/calibration/canonical_scenes.md) (`sfumato-ai/tela-showcase`): **La Dama** turnaround sheet (`dama_sheet_final.png`), **`2 · crush`** (`guide-crush-3s.mp4`, seed `1489`), **`3 · Night Car`** (`drive-car-night-3s.mp4`, seed `1490`), **La Dama Milan Café** (`dama_4mp_milan_cafe.png`, seed `1494`), **La Dama Brooklyn Bridge** (`dama_bridge_source_90f.mp4`, Viggle Remake), and **La Dama Café Base** (`dama_cafe_1mp_base.mp4`, Inpaint canvas).
 
 ## 3. Core Render Recipes
 

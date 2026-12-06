@@ -155,14 +155,14 @@ Files baked with `tela refmod` drop straight into ComfyUI's `models/refmods/` fo
 ```bash
 # Bake a single 1.0 MP character RefMod (writes v4 to ~/.tela/models/refmods/la_dama_1mp.safetensors)
 tela refmod \
-  --ref dama_sheet_dressed_2x.png:1.0mp \
+  --ref dama_sheet_final.png:1.0mp \
   --name "La Dama (1.0 MP)" \
   --concept character \
   -o la_dama_1mp
 
 # Bake a multi-item v5 bundle (character sheet + voice clip, stored in FP16)
 tela refmod \
-  --ref dama_sheet_dressed_2x.png:1.0mp \
+  --ref dama_sheet_final.png:1.0mp \
   --ref dama_voice.wav \
   --name "La Dama Character + Voice" \
   --dtype f16 \

@@ -104,7 +104,7 @@ Do **not** invent one-off random prompts or subjects (random clockmakers, random
 
 | Asset | HuggingFace Download URL (`canonical/`) | RTX 3090 (`workstation`) | RTX 4090 (`workstation-4090-remote`) |
 | --- | --- | --- | --- |
-| `refs/dama_sheet_dressed_2x.png` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/refs/dama_sheet_dressed_2x.png` | `/media/zuppif/Cancro/tela-assets/canonical/dama_sheet_dressed_2x.png` | `~/h3-engine-data/showcase/sheets/dama_sheet_dressed_2x.png` |
+| `refs/dama_sheet_final.png` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/refs/dama_sheet_final.png` | `/media/zuppif/Cancro/tela-assets/canonical/dama_sheet_final.png` | `~/h3-engine-data/showcase/sheets/dama_sheet_final.png` |
 | `refs/dama_4mp_milan_cafe.png` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/refs/dama_4mp_milan_cafe.png` | — | `~/h3-engine-data/showcase/4090/dama_4mp_milan_cafe.png` |
 | `refs/cara-face.png` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/refs/cara-face.png` | `/media/zuppif/Cancro/tela-assets/canonical/cara-face.png` | `~/h3-engine-data/showcase/sheets/cara-face.png` |
 | `guides/guide-crush-3s.mp4` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/guides/guide-crush-3s.mp4` | `/media/zuppif/Cancro/tela-assets/canonical/guide-crush-3s.mp4` | `~/h3-engine-data/r5-opsd05-viz/guide-crush-3s.mp4` |
@@ -120,9 +120,9 @@ Do **not** invent one-off random prompts or subjects (random clockmakers, random
 
 Every task below MUST pull its exact inputs, prompt, and seed directly from that registry:
 
-- **Primary Ref2VA Benchmarks (`2 · crush` & `3 · Night Car`):** **La Dama** (`dama_sheet_dressed_2x.png`) with `guide-crush-3s.mp4` (`seed 1489`, `73 f`) and `drive-car-night-3s.mp4` (`seed 1490`, `73 f`).
+- **Primary Ref2VA Benchmarks (`2 · crush` & `3 · Night Car`):** **La Dama** (`dama_sheet_final.png`) with `guide-crush-3s.mp4` (`seed 1489`, `73 f`) and `drive-car-night-3s.mp4` (`seed 1490`, `73 f`).
 - **Photorealistic UGC Speech / Quant Parity:** **Cara Bed Whisper — *"You know... I do not exist."*** (`cara-face.png`, `MMH3-RealismSlider-V1.safetensors:1.0`, `seed 42`, optional `7200K` Apple Neutral curve).
-- **RefMod / Storyboard / Inpainting / FaceFix / Long Talking-Head:** **La Dama** (`dama_sheet_dressed_2x.png`, `dama_4mp_milan_cafe.png`, `~/.tela/models/refmods/la_dama_1mp.safetensors`) paired with `dama_cafe_1mp_base.mp4`, `small_face_2_src.mp4`, `face_small_src.mp4`, or `dama_bridge_source_90f.mp4`.
+- **RefMod / Storyboard / Inpainting / FaceFix / Long Talking-Head:** **La Dama** (`dama_sheet_final.png`, `dama_4mp_milan_cafe.png`, `~/.tela/models/refmods/la_dama_1mp.safetensors`) paired with `dama_cafe_1mp_base.mp4`, `small_face_2_src.mp4`, `face_small_src.mp4`, or `dama_bridge_source_90f.mp4`.
 - **H3-Image Stills:** **La Dama Milan Café** (`dama_4mp_milan_cafe.png`) or **Cara** (`cara-face.png` / README Section 2 stills).
 - **Viggle Remake:** Official author clips (`pineapple_source_226f.mp4`, `edit_turbines_source_226f.mp4`) or **La Dama · Brooklyn Bridge** (`dama_bridge_source_90f.mp4`).
 - **T2V / FL2VA:** Reuse the canonical prompts in `docs/calibration/video_audio_prompts.txt`, `docs/calibration/image_prompts.txt`, or `README.md` (and match `1.0 MP` resolution whenever showcasing video quality).
