@@ -363,6 +363,16 @@ void test_read_cached_and_atomic_replace() {
 #if defined(_WIN32) || defined(__linux__)
   require(mf.prefers_cached_read(), "prefers_cached_read enabled on Win32 and Linux");
 #endif
+#if defined(__linux__)
+  if (os::host_mem_available_bytes() > (std::size_t(8) << 30)) {
+    require(mf.prefers_cached_read_cold(), "small file prefers_cached_read_cold on Linux with RAM headroom");
+  }
+  {
+    check::EnvGuard guard("H3_HOST_RAM_MB", "512");
+    os::MappedFile mf_tight(dst);
+    require(!mf_tight.prefers_cached_read_cold(), "tight RAM disables prefers_cached_read_cold");
+  }
+#endif
   std::vector<std::uint8_t> got(new_payload.size(), 0);
   mf.read_cached(0, got.data(), got.size());
   require(std::memcmp(got.data(), new_payload.data(), new_payload.size()) == 0, "read_cached full match");

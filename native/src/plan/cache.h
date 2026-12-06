@@ -28,10 +28,11 @@ class ReuseCache {
   ReuseCache(const ReuseCache&) = delete;
   ReuseCache& operator=(const ReuseCache&) = delete;
 
-  static std::size_t slot_bytes(int reusable_rows, int heads);
-  static std::size_t boundary_bytes(int reusable_rows);
+  static std::size_t slot_bytes(int reusable_rows, int heads, int head_dim);
+  static std::size_t boundary_bytes(int reusable_rows, int hidden);
 
-  void prepare(int blocks, int reusable_rows, int heads, void* slot_device, cudaStream_t compute);
+  void prepare(int blocks, int reusable_rows, int heads, int head_dim, int hidden, void* slot_device,
+               cudaStream_t compute);
   void release() noexcept;
 
   __nv_bfloat16* acquire_store(int block, cudaStream_t compute);
@@ -48,6 +49,8 @@ class ReuseCache {
   cudaStream_t copy_stream() const { return copy_.get(); }
   std::size_t copy_bytes() const { return copy_bytes_; }
   int heads() const noexcept { return heads_; }
+  int head_dim() const noexcept { return head_dim_; }
+  int hidden() const noexcept { return hidden_; }
 
  private:
   std::unique_ptr<Pinned> pinned_;
@@ -60,6 +63,8 @@ class ReuseCache {
   std::byte* slot_ = nullptr;
   int blocks_ = 0;
   int heads_ = 0;
+  int head_dim_ = 0;
+  int hidden_ = 0;
   std::size_t slot_bytes_ = 0, copy_bytes_ = 0, h_bytes_ = 0;
 
   std::byte* host_slot(int block) const { return pinned_->data() + std::size_t(block) * slot_bytes_; }

@@ -22,10 +22,10 @@ Every single optimization, CUDA kernel technique, memory/PCIe streaming trick, q
    [`native/src/core/os.cpp:475-502`](../native/src/core/os.cpp#L475-L502) · [`native/src/core/ring.cpp:16-26`](../native/src/core/ring.cpp#L16-L26)
 
 2. **CUDA Driver VMM Virtual-Address Heap (`cuMemAddressReserve`) with Zero-Invalidation Park & Restore:** Lazily loads `libcuda.so.1` / `nvcuda.dll` (CPU-test safe), reserves ≥48 GiB of virtual address space at zero VRAM cost, aligns blocks to VMM granularity, and maps/unmaps physical VRAM pages at the *exact same virtual addresses* on `park()`/`restore()`/`set_resident()` so zero weight pointers ever need rebuilding.
-   [`native/src/core/heap.cu:43-73`](../native/src/core/heap.cu#L43-L73) · [`native/src/core/heap.cu:136-151`](../native/src/core/heap.cu#L136-L151) · [`native/src/core/heap.cu:172-226`](../native/src/core/heap.cu#L172-L226) · [`native/src/core/heap.cu:252-320`](../native/src/core/heap.cu#L252-L320)
+   [`native/src/core/heap.cpp:43-73`](../native/src/core/heap.cpp#L43-L73) · [`native/src/core/heap.cpp:136-151`](../native/src/core/heap.cpp#L136-L151) · [`native/src/core/heap.cpp:172-226`](../native/src/core/heap.cpp#L172-L226) · [`native/src/core/heap.cpp:252-320`](../native/src/core/heap.cpp#L252-L320)
 
 3. **One-Time D2H Snapshot Skip (`host_valid_`) on Repeated Heap Parks:** Read-only DiT weights are snapshotted to pinned host RAM once on the first `park()` (`host_valid_ = true`); every subsequent park (between renders or via `POST /free`) skips D2H completely and just unmaps physical pages instantaneously.
-   [`native/src/core/heap.cu:270-291`](../native/src/core/heap.cu#L270-L291)
+   [`native/src/core/heap.cpp:270-291`](../native/src/core/heap.cpp#L270-L291)
 
 4. **Dedicated Non-Blocking Copy-Stream `Ring` with Disable-Timing Events:** Runs N slots ahead on a `cudaStreamNonBlocking` copy stream synchronized by `cudaEventDisableTiming` copied/freed events (plus an initial `start` fence preventing overwrites of reused arena memory), overlapping PCIe H2D with DiT, Qwen3-VL, Video VAE, and RefBranch compute.
    [`native/src/core/ring.cpp:35-103`](../native/src/core/ring.cpp#L35-L103) · [`native/src/models/h3/dit.cpp`](../native/src/models/h3/dit.cpp)
@@ -181,7 +181,7 @@ Every single optimization, CUDA kernel technique, memory/PCIe streaming trick, q
     [`native/src/kernels/attn/spark/reblock.cu:80-103`](../native/src/kernels/attn/spark/reblock.cu#L80-L103) · [`native/src/kernels/attn/spark/reblock.cu:154-209`](../native/src/kernels/attn/spark/reblock.cu#L154-L209) · [`native/src/kernels/attn/spark/reblock.cu:412-595`](../native/src/kernels/attn/spark/reblock.cu#L412-L595) · [`native/src/kernels/attn/spark/reblock.cu:724-798`](../native/src/kernels/attn/spark/reblock.cu#L724-L798)
 
 51. **Cross-Step Async `ReblockCache` (Halves Reblock Calls `4×→2×`):** Saves Spark reblock permutations on even Spark steps via async D2H to pinned RAM and prefetches odd steps into `dev_stage_` behind prior block compute, halving reblock work across steps at near-zero VRAM cost.
-    [`native/src/plan/spark.cu:93-106`](../native/src/plan/spark.cu#L93-L106) · [`native/src/plan/cache.cu:140-253`](../native/src/plan/cache.cu#L140-L253)
+    [`native/src/plan/spark.cpp:93-106`](../native/src/plan/spark.cpp#L93-L106) · [`native/src/plan/cache.cu:140-253`](../native/src/plan/cache.cu#L140-L253)
 
 52. **Auto-Spark Token-Count Gate (`min_rows = 12,288`):** Automatically keeps `1.5–8.09 MP` stills on quantized dense SageAttention and engages Spark-H3 only once token count reaches `12,288` (e.g., `16.15 MP` stills at `16,248` tokens and multi-frame video).
     [`native/src/plan/make.cpp:46-48`](../native/src/plan/make.cpp#L46-L48)

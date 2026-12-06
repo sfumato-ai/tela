@@ -98,7 +98,7 @@ void residency::ensure_vram(std::size_t need_bytes, cudaStream_t stream);
 - **Cold-Path Primitives Over Inline Linter Pragmas.** `perf_lint` enforces every rule strictly across `native/src/` and `native/apps/` with zero file-level exemptions (`native/tests/` and `tools/` are not scanned). Never sprinkle `// perf-lint-ok:` or `// NOLINT` tags in hot model, kernel, plan, or LoRA files for routine cold-path operations. Instead, route legitimate cold-path operations through explicit semantic helpers in `core/`:
   - **Cold-path stream drains:** `h3::gpu::sync_download(stream)` (host D2H readback), `h3::gpu::sync_setup(stream)` (weight load / resize / reset), `h3::gpu::sync_diagnostic(stream)` (diagnostic tap), and `h3::gpu::drain_teardown(stream)` (`noexcept` RAII destructor drain) in `core/check.h`.
   - **Bounded host/device allocations:** `h3::Arena` + `h3::Bump` for device scratch and `h3::try_pin(bytes)` after an explicit host-RAM budget check (`core/ring.h`).
-  - **Irreducible raw barriers only:** Reserve inline `// perf-lint-ok: <reason>` strictly for genuinely irreducible raw device barriers (`cudaDeviceSynchronize()` in VMM unmap teardown `core/heap.cu` or standalone microbenchmark timing fences in `native/apps/bench/`).
+  - **Irreducible raw barriers only:** Reserve inline `// perf-lint-ok: <reason>` strictly for genuinely irreducible raw device barriers (`cudaDeviceSynchronize()` in VMM unmap teardown `core/heap.cpp` or standalone microbenchmark timing fences in `native/apps/bench/`).
   ```cpp
   // BAD (raw sync + pragma clutter in hot model file)
   CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: final D2H readback
@@ -160,7 +160,7 @@ void residency::ensure_vram(std::size_t need_bytes, cudaStream_t stream);
      // d[0..3] = 2x2 s32 output per lane (rows t/4, t/4+8; cols (t%4)*2+{0,1}); a[0..3] = 4x s8x4.
      asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 ...");
      ```
-  2. **Irreducible raw barrier guards:** `// perf-lint-ok: <reason>` strictly for `cudaDeviceSynchronize()` in VMM unmap teardown (`core/heap.cu`) or benchmark timing fences (`native/apps/bench/`).
+  2. **Irreducible raw barrier guards:** `// perf-lint-ok: <reason>` strictly for `cudaDeviceSynchronize()` in VMM unmap teardown (`core/heap.cpp`) or benchmark timing fences (`native/apps/bench/`).
 - **Pre-merge `unslop` checklist:** Before merging, audit your diff for: (1) stale/restating comments, (2) vague or stuttering names, (3) unchecked CUDA/cuBLAS calls or raw sync/allocs outside `core/` helpers, (4) silent fallbacks missing `[tela:perf]`, (5) duplicated kernel/host boilerplate, and (6) net LOC reduction where possible.
 
 ## 7. Windows & Host Memory Invariants

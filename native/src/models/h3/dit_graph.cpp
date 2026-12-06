@@ -171,13 +171,13 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   if (request.layout_no_kf.rows > 0) return {false, "dynamic_layout"};
 
   const layout::Layout& layout = request.layout;
-  if (((plan::reuse_max_blocks(attention) > 0 && step >= attention.reuse_anchor) ||
+  if (((plan::reuse_max_blocks(attention, block_count) > 0 && step >= attention.reuse_anchor) ||
        plan::ref_cache_active(attention, layout)) &&
       plan::reusable_begin(layout) < layout.rows) {
     return {false, "reuse_cache"};
   }
 
-  const plan::Position at0{.step = step, .steps = steps, .block = 0, .layout = &layout};
+  const plan::Position at0{.step = step, .steps = steps, .block = 0, .blocks = block_count, .layout = &layout};
   if (!plan::is_dense_step(attention, at0)) return {false, "spark_reblock"};
 
   const int ref_begin = layout.ref_video_begin;

@@ -2,7 +2,7 @@
 #include "core/arena.h"
 #include "core/bump.h"
 #include "core/check.h"
-#include "core/config.h"
+#include "models/h3/config.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "core/safetensors.h"
@@ -499,7 +499,7 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
   const Request req = make_request(16, 1, 16, 16, 8, sigmas);
 
   plan::Settings qkv_eager, qkv_graph;
-  plan::set(qkv_eager, "qkv-chunk", "64");
+  plan::set(qkv_eager, "qkv-chunk", "64", block_count);
   qkv_eager.cuda_graph = plan::CudaGraph::off;
   qkv_graph = qkv_eager;
   qkv_graph.cuda_graph = plan::CudaGraph::on;
@@ -561,7 +561,7 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
   {
     const Request ref_req = make_request(16, 1, 8, 8, 8, sigmas, 0.f, 0, 16);
     plan::Settings reuse_attn;
-    plan::set(reuse_attn, "reuse", "on");
+    plan::set(reuse_attn, "reuse", "on", block_count);
     reuse_attn.cuda_graph = plan::CudaGraph::on;
     dit.model.plan = plan::open(reuse_attn);
     perf::state().reset();
@@ -581,7 +581,7 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
   {
     const std::filesystem::path lora_path = write_dummy_ref_lora();
     const Request ref_req = make_request(16, 1, 8, 8, 8, sigmas, 0.f, 0, 16);
-    dit.model.ref_lora = lora::RefBranch::open(lora_path, 1.0f);
+    dit.model.ref_lora = lora::RefBranch::open(lora_path, {block_count, hidden, ffn, heads, head_dim}, 1.0f);
     plan::Settings on_attn;
     on_attn.cuda_graph = plan::CudaGraph::on;
     perf::state().reset();
@@ -611,9 +611,9 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
     Request spark_req;
     spark_req.layout = make_layout(16, 16, 32, 32, 8);
     plan::Settings spark_attn;
-    plan::set(spark_attn, "spark", "on");
-    plan::set(spark_attn, "spark-min-rows", "64");
-    plan::set(spark_attn, "spark-warmup", "0");
+    plan::set(spark_attn, "spark", "on", block_count);
+    plan::set(spark_attn, "spark-min-rows", "64", block_count);
+    plan::set(spark_attn, "spark-warmup", "0", block_count);
     spark_attn.cuda_graph = plan::CudaGraph::on;
     const GraphGate g_spark = check_graph_gate(dit.model, spark_req, 1, 4, spark_attn, stream);
     check::require(!g_spark.eligible && std::strcmp(g_spark.reason, "spark_reblock") == 0,

@@ -1,6 +1,5 @@
 #pragma once
 
-#include "core/config.h"
 #include "core/cuda_raii.h"
 #include "core/ring.h"
 #include "kernels/linear/linear.h"
@@ -15,6 +14,17 @@
 #include <vector>
 
 namespace h3::lora {
+
+struct RefDims {
+  int blocks = 0;
+  int hidden = 0;
+  int ffn = 0;
+  int heads = 0;
+  int head_dim = 0;
+
+  int inner_dim() const noexcept { return heads * head_dim; }
+  int qkv_dim() const noexcept { return 3 * inner_dim(); }
+};
 
 struct RefPair {
   const __nv_bfloat16* a = nullptr;
@@ -31,18 +41,18 @@ struct RefBlock {
 
 class RefBranch {
  public:
-  static std::unique_ptr<RefBranch> open(const std::filesystem::path& file, float strength = 1.f);
+  static std::unique_ptr<RefBranch> open(const std::filesystem::path& file, const RefDims& dims, float strength = 1.f);
   ~RefBranch();
   RefBranch(const RefBranch&) = delete;
   RefBranch& operator=(const RefBranch&) = delete;
 
   std::size_t scratch_bytes(int ref_rows) const;
-  bool has_block(int block) const { return block >= 0 && block < model::block_count && blocks_[block].bytes > 0; }
+  bool has_block(int block) const { return block >= 0 && block < dims_.blocks && blocks_[block].bytes > 0; }
   bool has_fc1(int block) const {
-    return block >= 0 && block < model::block_count && blocks_[block].slots[4].rank > 0;
+    return block >= 0 && block < dims_.blocks && blocks_[block].slots[4].rank > 0;
   }
   bool has_fc2(int block) const {
-    return block >= 0 && block < model::block_count && blocks_[block].slots[5].rank > 0;
+    return block >= 0 && block < dims_.blocks && blocks_[block].slots[5].rank > 0;
   }
   std::size_t host_bytes() const { return pinned_ ? pinned_->size() : 0; }
 
@@ -80,9 +90,10 @@ class RefBranch {
     std::array<SlotMeta, 6> slots{};
   };
 
+  RefDims dims_{};
   std::unique_ptr<Pinned> pinned_;
-  std::array<BlockMeta, model::block_count> blocks_{};
-  std::array<int, model::block_count> piece_index_{};
+  std::vector<BlockMeta> blocks_;
+  std::vector<int> piece_index_;
   std::vector<int> active_blocks_;
   std::size_t slot_bytes_ = 0, slot_stride_ = 0;
   int max_rank_ = 0;

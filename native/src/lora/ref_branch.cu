@@ -20,22 +20,18 @@
 namespace h3::lora {
 namespace {
 
-using model::block_count;
-using model::ffn;
-using model::head_dim;
-using model::heads;
-using model::hidden;
-
 constexpr std::size_t align_bytes = 256;
 constexpr int strip_max = 1024;
-constexpr int inner_dim = heads * head_dim;
-constexpr int qkv_dim = 3 * inner_dim;
 
 struct TargetSpec { const char* suffix; int out_rows, in_cols; };
-constexpr std::array<TargetSpec, 6> targets = {{
-    {"attn.to_q", inner_dim, hidden}, {"attn.to_k", inner_dim, hidden}, {"attn.to_v", inner_dim, hidden},
-    {"attn.to_out.0", hidden, inner_dim}, {"ff.net.0.proj", 2 * ffn, hidden}, {"ff.net.2", hidden, ffn},
-}};
+
+std::array<TargetSpec, 6> target_specs(const RefDims& d) {
+  const int inner = d.inner_dim();
+  return {{
+      {"attn.to_q", inner, d.hidden}, {"attn.to_k", inner, d.hidden}, {"attn.to_v", inner, d.hidden},
+      {"attn.to_out.0", d.hidden, inner}, {"ff.net.0.proj", 2 * d.ffn, d.hidden}, {"ff.net.2", d.hidden, d.ffn},
+  }};
+}
 
 void run_pair(const RefPair& p, const __nv_bfloat16* x, int rows, std::int64_t ldx, __nv_bfloat16* y, std::int64_t ldy,
               float beta, __nv_bfloat16* mid, void* ws, cudaStream_t stream) {
@@ -50,7 +46,7 @@ struct ScratchView {
   void* blas_ws = nullptr;
 };
 
-ScratchView carve_scratch(Bump& b, std::size_t slot_stride_bytes, int max_rank) {
+ScratchView carve_scratch(Bump& b, std::size_t slot_stride_bytes, int max_rank, int ffn) {
   return {
       .ring = b.alloc<std::byte>(2 * slot_stride_bytes, align_bytes),
       .act = b.alloc<__nv_bfloat16>(std::size_t(strip_max) * ffn, align_bytes),
@@ -59,47 +55,54 @@ ScratchView carve_scratch(Bump& b, std::size_t slot_stride_bytes, int max_rank) 
   };
 }
 
-void run_out(const RefPair& out, const __nv_bfloat16* attn, int ref_begin, int ref_end, __nv_bfloat16* y,
-             const linear::Gate* gate, const ScratchView& sv, cudaStream_t stream) {
+void run_out(const RefPair& out, const RefDims& dims, const __nv_bfloat16* attn, int ref_begin, int ref_end,
+             __nv_bfloat16* y, const linear::Gate* gate, const ScratchView& sv, cudaStream_t stream) {
   if (!out || ref_end <= ref_begin) return;
+  const int inner = dims.inner_dim();
   for (int r0 = ref_begin; r0 < ref_end; r0 += strip_max) {
     const int m = std::min(strip_max, ref_end - r0);
-    const __nv_bfloat16* in = attn + std::size_t(r0) * inner_dim;
+    const __nv_bfloat16* in = attn + std::size_t(r0) * inner;
     if (gate) {
-      run_pair(out, in, m, inner_dim, sv.act, hidden, 0.f, sv.mid, sv.blas_ws, stream);
-      gate_slice(*gate, sv.act, gate->begin + r0, m, hidden, stream);
+      run_pair(out, in, m, inner, sv.act, dims.hidden, 0.f, sv.mid, sv.blas_ws, stream);
+      gate_slice(*gate, sv.act, gate->begin + r0, m, dims.hidden, stream);
     } else {
-      run_pair(out, in, m, inner_dim, y + std::size_t(r0) * hidden, hidden, 1.f, sv.mid, sv.blas_ws, stream);
+      run_pair(out, in, m, inner, y + std::size_t(r0) * dims.hidden, dims.hidden, 1.f, sv.mid, sv.blas_ws, stream);
     }
   }
 }
 
-void run_fc2(const RefPair& fc2, const __nv_bfloat16* fc1_chunk, int chunk_begin, int chunk_rows, int ref_begin,
-             int ref_end, __nv_bfloat16* y_chunk, const linear::Gate* gate, const ScratchView& sv, cudaStream_t stream,
-             linear::Input input) {
+void run_fc2(const RefPair& fc2, const RefDims& dims, const __nv_bfloat16* fc1_chunk, int chunk_begin, int chunk_rows,
+             int ref_begin, int ref_end, __nv_bfloat16* y_chunk, const linear::Gate* gate, const ScratchView& sv,
+             cudaStream_t stream, linear::Input input) {
   const int r_lo = std::max(chunk_begin, ref_begin), r_hi = std::min(chunk_begin + chunk_rows, ref_end);
   if (!fc2 || r_hi <= r_lo) return;
   const bool is_swiglu = (input == linear::Input::swiglu);
   const int step_rows = (gate && is_swiglu) ? (strip_max / 2) : strip_max;
   for (int r0 = r_lo; r0 < r_hi; r0 += step_rows) {
     const int m = std::min(step_rows, r_hi - r0);
-    const __nv_bfloat16* in = fc1_chunk + std::size_t(r0 - chunk_begin) * ffn;
-    if (is_swiglu) { swiglu_strip(fc1_chunk, r0 - chunk_begin, m, ffn, sv.act, stream); in = sv.act; }
+    const __nv_bfloat16* in = fc1_chunk + std::size_t(r0 - chunk_begin) * dims.ffn;
+    if (is_swiglu) { swiglu_strip(fc1_chunk, r0 - chunk_begin, m, dims.ffn, sv.act, stream); in = sv.act; }
     if (gate) {
-      __nv_bfloat16* delta = is_swiglu ? (sv.act + std::size_t(m) * ffn) : sv.act;
-      run_pair(fc2, in, m, ffn, delta, hidden, 0.f, sv.mid, sv.blas_ws, stream);
-      gate_slice(*gate, delta, gate->begin + (r0 - chunk_begin), m, hidden, stream);
+      __nv_bfloat16* delta = is_swiglu ? (sv.act + std::size_t(m) * dims.ffn) : sv.act;
+      run_pair(fc2, in, m, dims.ffn, delta, dims.hidden, 0.f, sv.mid, sv.blas_ws, stream);
+      gate_slice(*gate, delta, gate->begin + (r0 - chunk_begin), m, dims.hidden, stream);
     } else {
-      run_pair(fc2, in, m, ffn, y_chunk + std::size_t(r0 - chunk_begin) * hidden, hidden, 1.f, sv.mid, sv.blas_ws, stream);
+      run_pair(fc2, in, m, dims.ffn, y_chunk + std::size_t(r0 - chunk_begin) * dims.hidden, dims.hidden, 1.f, sv.mid,
+               sv.blas_ws, stream);
     }
   }
 }
 
 }
 
-std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, float strength) {
+std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, const RefDims& dims, float strength) {
+  if (dims.blocks <= 0 || dims.hidden <= 0 || dims.ffn <= 0 || dims.heads <= 0 || dims.head_dim <= 0)
+    throw std::invalid_argument("RefBranch::open: model dimensions must be positive");
   auto rb = std::unique_ptr<RefBranch>(new RefBranch());
-  rb->piece_index_.fill(-1);
+  rb->dims_ = dims;
+  rb->blocks_.resize(std::size_t(dims.blocks));
+  rb->piece_index_.assign(std::size_t(dims.blocks), -1);
+  const auto targets = target_specs(dims);
 
   const Safetensors st(file);
   std::optional<float> meta_alpha;
@@ -111,7 +114,7 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, fl
   std::vector<CopyJob> jobs;
   std::size_t total_host = 0;
 
-  for (int b = 0; b < block_count; ++b) {
+  for (int b = 0; b < dims.blocks; ++b) {
     BlockMeta& bm = rb->blocks_[b];
     bm.host_off = total_host;
     std::size_t off = 0;
@@ -150,7 +153,7 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, fl
     if (!consumed.contains(name))
       throw std::runtime_error(file.string() + ": unexpected tensor '" + name + "' in ref-row LoRA");
   if (total_host == 0)
-    throw std::runtime_error(file.string() + ": contains no MiniMax-H3 transformer_blocks LoRA weights");
+    throw std::runtime_error(file.string() + ": contains no transformer_blocks LoRA weights");
 
   constexpr std::size_t k_pin_headroom_bytes = std::size_t(512) << 20;
   rb->pinned_ = try_pin(total_host, k_pin_headroom_bytes);
@@ -175,7 +178,7 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, fl
   if (worker_err) std::rethrow_exception(worker_err);
 
   rb->slot_stride_ = round_up(rb->slot_bytes_, align_bytes);
-  for (int b = 0; b < block_count; ++b) {
+  for (int b = 0; b < dims.blocks; ++b) {
     if (rb->blocks_[b].bytes == 0) continue;
     rb->piece_index_[b] = int(rb->active_blocks_.size());
     rb->active_blocks_.push_back(b);
@@ -214,7 +217,7 @@ void RefBranch::issue_copies() {
 std::size_t RefBranch::scratch_bytes(int ref_rows) const {
   if (ref_rows <= 0 || slot_stride_ == 0) return 0;
   Bump b = Bump::measure();
-  carve_scratch(b, slot_stride_, max_rank_);
+  carve_scratch(b, slot_stride_, max_rank_, dims_.ffn);
   return b.bytes();
 }
 
@@ -263,16 +266,17 @@ void RefBranch::add_qkv(const RefBlock& blk, const linear::Norm& norm1, const __
                         __nv_bfloat16* qkv, void* scratch, cudaStream_t stream, int qkv_row_offset) const {
   if (!blk.has_qkv() || ref_end <= ref_begin) return;
   Bump b = Bump::over(scratch, scratch_bytes(ref_end - ref_begin));
-  const ScratchView sv = carve_scratch(b, slot_stride_, max_rank_);
+  const ScratchView sv = carve_scratch(b, slot_stride_, max_rank_, dims_.ffn);
+  const int inner = dims_.inner_dim(), qkv_dim = dims_.qkv_dim();
   linear::Norm no_res = norm1;
   no_res.residual = std::nullopt;
   for (int r0 = ref_begin; r0 < ref_end; r0 += strip_max) {
     const int m = std::min(strip_max, ref_end - r0);
-    norm_slice(no_res, const_cast<__nv_bfloat16*>(h), r0, m, hidden, sv.act, stream);
+    norm_slice(no_res, const_cast<__nv_bfloat16*>(h), r0, m, dims_.hidden, sv.act, stream);
     __nv_bfloat16* qkv_row = qkv + std::size_t(r0 - qkv_row_offset) * qkv_dim;
-    run_pair(blk.q, sv.act, m, hidden, qkv_row, qkv_dim, 1.f, sv.mid, sv.blas_ws, stream);
-    run_pair(blk.k, sv.act, m, hidden, qkv_row + inner_dim, qkv_dim, 1.f, sv.mid, sv.blas_ws, stream);
-    run_pair(blk.v, sv.act, m, hidden, qkv_row + 2 * inner_dim, qkv_dim, 1.f, sv.mid, sv.blas_ws, stream);
+    run_pair(blk.q, sv.act, m, dims_.hidden, qkv_row, qkv_dim, 1.f, sv.mid, sv.blas_ws, stream);
+    run_pair(blk.k, sv.act, m, dims_.hidden, qkv_row + inner, qkv_dim, 1.f, sv.mid, sv.blas_ws, stream);
+    run_pair(blk.v, sv.act, m, dims_.hidden, qkv_row + 2 * inner, qkv_dim, 1.f, sv.mid, sv.blas_ws, stream);
   }
 }
 
@@ -280,14 +284,16 @@ void RefBranch::add_out(const RefBlock& blk, const __nv_bfloat16* attn, int ref_
                         __nv_bfloat16* y, void* scratch, cudaStream_t stream) const {
   if (!blk.out || ref_end <= ref_begin) return;
   Bump b = Bump::over(scratch, scratch_bytes(ref_end - ref_begin));
-  run_out(blk.out, attn, ref_begin, ref_end, y, nullptr, carve_scratch(b, slot_stride_, max_rank_), stream);
+  run_out(blk.out, dims_, attn, ref_begin, ref_end, y, nullptr, carve_scratch(b, slot_stride_, max_rank_, dims_.ffn),
+          stream);
 }
 
 void RefBranch::add_out_gate(const RefBlock& blk, const __nv_bfloat16* attn, int ref_begin, int ref_end,
                              const linear::Gate& gate, void* scratch, cudaStream_t stream) const {
   if (!blk.out || ref_end <= ref_begin) return;
   Bump b = Bump::over(scratch, scratch_bytes(ref_end - ref_begin));
-  run_out(blk.out, attn, ref_begin, ref_end, nullptr, &gate, carve_scratch(b, slot_stride_, max_rank_), stream);
+  run_out(blk.out, dims_, attn, ref_begin, ref_end, nullptr, &gate,
+          carve_scratch(b, slot_stride_, max_rank_, dims_.ffn), stream);
 }
 
 void RefBranch::add_fc1(const RefBlock& blk, const linear::Norm& norm2, const __nv_bfloat16* h, int chunk_begin, int chunk_rows,
@@ -295,14 +301,14 @@ void RefBranch::add_fc1(const RefBlock& blk, const linear::Norm& norm2, const __
   const int r_lo = std::max(chunk_begin, ref_begin), r_hi = std::min(chunk_begin + chunk_rows, ref_end);
   if (!blk.fc1 || r_hi <= r_lo) return;
   Bump b = Bump::over(scratch, scratch_bytes(r_hi - r_lo));
-  const ScratchView sv = carve_scratch(b, slot_stride_, max_rank_);
+  const ScratchView sv = carve_scratch(b, slot_stride_, max_rank_, dims_.ffn);
   linear::Norm no_res = norm2;
   no_res.residual = std::nullopt;
   for (int r0 = r_lo; r0 < r_hi; r0 += strip_max) {
     const int m = std::min(strip_max, r_hi - r0);
-    norm_slice(no_res, const_cast<__nv_bfloat16*>(h), r0, m, hidden, sv.act, stream);
-    run_pair(blk.fc1, sv.act, m, hidden, fc1_chunk + std::size_t(r0 - chunk_begin) * (2 * ffn), 2 * ffn,
-             1.f, sv.mid, sv.blas_ws, stream);
+    norm_slice(no_res, const_cast<__nv_bfloat16*>(h), r0, m, dims_.hidden, sv.act, stream);
+    run_pair(blk.fc1, sv.act, m, dims_.hidden, fc1_chunk + std::size_t(r0 - chunk_begin) * (2 * dims_.ffn),
+             2 * dims_.ffn, 1.f, sv.mid, sv.blas_ws, stream);
   }
 }
 
@@ -312,8 +318,8 @@ void RefBranch::add_fc2(const RefBlock& blk, const __nv_bfloat16* fc1_chunk, int
   const int r_lo = std::max(chunk_begin, ref_begin), r_hi = std::min(chunk_begin + chunk_rows, ref_end);
   if (!blk.fc2 || r_hi <= r_lo) return;
   Bump b = Bump::over(scratch, scratch_bytes(r_hi - r_lo));
-  run_fc2(blk.fc2, fc1_chunk, chunk_begin, chunk_rows, ref_begin, ref_end, y_chunk, nullptr,
-          carve_scratch(b, slot_stride_, max_rank_), stream, input);
+  run_fc2(blk.fc2, dims_, fc1_chunk, chunk_begin, chunk_rows, ref_begin, ref_end, y_chunk, nullptr,
+          carve_scratch(b, slot_stride_, max_rank_, dims_.ffn), stream, input);
 }
 
 void RefBranch::add_fc2_gate(const RefBlock& blk, const __nv_bfloat16* fc1_chunk, int chunk_begin, int chunk_rows,
@@ -322,8 +328,8 @@ void RefBranch::add_fc2_gate(const RefBlock& blk, const __nv_bfloat16* fc1_chunk
   const int r_lo = std::max(chunk_begin, ref_begin), r_hi = std::min(chunk_begin + chunk_rows, ref_end);
   if (!blk.fc2 || r_hi <= r_lo) return;
   Bump b = Bump::over(scratch, scratch_bytes(r_hi - r_lo));
-  run_fc2(blk.fc2, fc1_chunk, chunk_begin, chunk_rows, ref_begin, ref_end, nullptr, &gate,
-          carve_scratch(b, slot_stride_, max_rank_), stream, input);
+  run_fc2(blk.fc2, dims_, fc1_chunk, chunk_begin, chunk_rows, ref_begin, ref_end, nullptr, &gate,
+          carve_scratch(b, slot_stride_, max_rank_, dims_.ffn), stream, input);
 }
 
 }

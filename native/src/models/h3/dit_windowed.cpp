@@ -228,7 +228,7 @@ void activate_window(Model& model, std::span<const ContextWindow> windows, Windo
   embed::sample_curve(model.weights.curve_table, b.curve_t, int(ctx.win_curve_t[wi].size()), b.curve, stream);
   upload(b.ranges, ctx.win_ranges[wi], stream);
   if (!same_layout_plan(win.layout, windows[ctx.active_win_idx].layout))
-    plan::begin(ctx.win_attn, win.layout, heads, model.plan, b.plan_state, stream);
+    plan::begin(ctx.win_attn, win.layout, k_plan_dims, model.plan, b.plan_state, stream);
   ctx.active_win_idx = int(wi);
 }
 

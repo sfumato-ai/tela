@@ -1,7 +1,6 @@
 #include "plan/cache.h"
 
 #include "core/check.h"
-#include "core/config.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
@@ -20,9 +19,9 @@ namespace {
 
 constexpr double k_max_host_pin_fraction = 0.35;
 
-std::size_t raw_kv_bytes(int reusable_rows, int heads) {
+std::size_t raw_kv_bytes(int reusable_rows, int heads, int head_dim) {
   return std::size_t(reusable_rows) * std::size_t(heads) *
-         (2 * model::head_dim * sizeof(std::int8_t) + 2 * sizeof(float));
+         (2 * std::size_t(head_dim) * sizeof(std::int8_t) + 2 * sizeof(float));
 }
 
 __global__ void rel_l1_accum_kernel(const float* curr, const float* prev, std::size_t count, double* out_pair) {
@@ -119,30 +118,39 @@ void ReuseCache::release() noexcept {
   pinned_.reset();
   blocks_ = 0;
   heads_ = 0;
+  head_dim_ = 0;
+  hidden_ = 0;
   slot_ = nullptr;
   copy_bytes_ = slot_bytes_ = h_bytes_ = 0;
 }
 
-std::size_t ReuseCache::slot_bytes(int reusable_rows, int heads) {
-  return (reusable_rows > 0 && heads > 0) ? round_up(raw_kv_bytes(reusable_rows, heads), 256) : 0;
+std::size_t ReuseCache::slot_bytes(int reusable_rows, int heads, int head_dim) {
+  return (reusable_rows > 0 && heads > 0 && head_dim > 0)
+             ? round_up(raw_kv_bytes(reusable_rows, heads, head_dim), 256)
+             : 0;
 }
 
-std::size_t ReuseCache::boundary_bytes(int reusable_rows) {
-  return reusable_rows > 0 ? round_up(std::size_t(reusable_rows) * model::hidden * sizeof(__nv_bfloat16), 256) : 0;
+std::size_t ReuseCache::boundary_bytes(int reusable_rows, int hidden) {
+  return (reusable_rows > 0 && hidden > 0)
+             ? round_up(std::size_t(reusable_rows) * std::size_t(hidden) * sizeof(__nv_bfloat16), 256)
+             : 0;
 }
 
-void ReuseCache::prepare(int blocks, int reusable_rows, int heads, void* ring_device, cudaStream_t compute) {
-  if (blocks <= 0 || reusable_rows <= 0 || heads <= 0) {
+void ReuseCache::prepare(int blocks, int reusable_rows, int heads, int head_dim, int hidden, void* ring_device,
+                         cudaStream_t compute) {
+  if (blocks <= 0 || reusable_rows <= 0 || heads <= 0 || head_dim <= 0 || hidden <= 0) {
     blocks_ = 0;
     heads_ = 0;
+    head_dim_ = 0;
+    hidden_ = 0;
     slot_ = nullptr;
     return;
   }
   if (!ring_device) throw std::runtime_error("reuse cache: null device staging buffer");
-  copy_bytes_ = raw_kv_bytes(reusable_rows, heads);
-  slot_bytes_ = slot_bytes(reusable_rows, heads);
-  h_bytes_ = std::size_t(reusable_rows) * model::hidden * sizeof(__nv_bfloat16);
-  const std::size_t b_bytes = boundary_bytes(reusable_rows);
+  copy_bytes_ = raw_kv_bytes(reusable_rows, heads, head_dim);
+  slot_bytes_ = slot_bytes(reusable_rows, heads, head_dim);
+  h_bytes_ = std::size_t(reusable_rows) * std::size_t(hidden) * sizeof(__nv_bfloat16);
+  const std::size_t b_bytes = boundary_bytes(reusable_rows, hidden);
   std::size_t need = std::size_t(blocks) * slot_bytes_ + b_bytes;
   const std::size_t cap = host_pin_budget_bytes(pinned_ ? pinned_->size() : 0);
   bool capped = false;
@@ -153,7 +161,7 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, void* ring_de
     if (fit == 0) {
       gpu::sync_setup(copy_);
       pinned_.reset();
-      blocks_ = 0, heads_ = 0, slot_ = nullptr, copy_bytes_ = slot_bytes_ = h_bytes_ = 0;
+      blocks_ = 0, heads_ = 0, head_dim_ = 0, hidden_ = 0, slot_ = nullptr, copy_bytes_ = slot_bytes_ = h_bytes_ = 0;
       return;
     }
     blocks = fit;
@@ -166,6 +174,8 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, void* ring_de
   }
   blocks_ = blocks;
   heads_ = heads;
+  head_dim_ = head_dim;
+  hidden_ = hidden;
   slot_ = static_cast<std::byte*>(ring_device);
   step_sync_.record(compute);
   step_sync_.wait_on(copy_);

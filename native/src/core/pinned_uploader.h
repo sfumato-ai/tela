@@ -73,6 +73,10 @@ class PinnedUploader {
 
  private:
   enum class JobKind : std::uint8_t { copy_warm, read_direct, read_cached };
+  struct FilePlan {
+    JobKind kind = JobKind::copy_warm;
+    std::size_t align = 0;
+  };
   struct Job {
     JobKind kind = JobKind::copy_warm;
     std::byte* dst = nullptr;
@@ -83,15 +87,16 @@ class PinnedUploader {
     std::size_t align = 64;
   };
 
+  static FilePlan plan_read(const os::MappedFile* file, std::size_t file_off, std::size_t bytes) noexcept;
   bool ensure_gpu();
   std::byte* ensure_host_bounce();
   std::byte* acquire_slot();
   void submit_slot(cudaStream_t stream);
   void record_or_sync_slot(cudaStream_t stream) noexcept;
   std::size_t fill_from_file(std::byte* dst, const os::MappedFile* file, std::size_t span_start,
-                             std::size_t span_bytes, std::size_t align);
+                             std::size_t span_bytes, FilePlan plan);
   void read_host_chunk(std::byte* dst, const os::MappedFile* file, std::size_t file_off, std::size_t bytes,
-                       std::size_t align);
+                       FilePlan plan);
   void upload_staged(void* dst_dev, const ByteSource& src, cudaStream_t stream);
   void run_copy(std::byte* dst, const std::byte* src, std::size_t bytes);
   void run_direct(std::byte* dst, const os::MappedFile* file, std::size_t file_off, std::size_t bytes,

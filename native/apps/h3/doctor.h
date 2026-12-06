@@ -8,6 +8,7 @@
 #include "gpu/profile.h"
 #include "h3/engine.h"
 #include "models/common/quantize.h"
+#include "models/h3/config.h"
 #include "serve.h"
 
 #include <cuda_runtime.h>
@@ -48,12 +49,13 @@ struct DoctorReport {
 
 inline int estimate_resident_blocks(int budget_gb) {
   constexpr std::int64_t mib = 1024ll * 1024ll, block_bytes = 212ll * mib;
+  constexpr std::int64_t blocks = model::block_count;
   const std::int64_t eff = std::int64_t(budget_gb) * 1024ll * mib - 450ll * mib;
   const std::int64_t non_block = (budget_gb <= 16) ? (350ll * mib) : (1820ll * mib);
   const std::int64_t full_reserve = (budget_gb <= 18) ? (3277ll * mib) : (1536ll * mib);
-  if (non_block + 50ll * block_bytes + full_reserve <= eff) return 50;
+  if (non_block + blocks * block_bytes + full_reserve <= eff) return model::block_count;
   const std::int64_t avail = eff - non_block - (full_reserve + 2ll * block_bytes);
-  return avail <= 0 ? 0 : int(std::clamp<std::int64_t>(avail / block_bytes, 0, 50));
+  return avail <= 0 ? 0 : int(std::clamp<std::int64_t>(avail / block_bytes, 0, blocks));
 }
 
 inline std::string probe_command_line(const char* cmd) {
@@ -217,7 +219,8 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
                                  : std::string("not detected (CUDA device unavailable)"));
   std::string res_str;
   for (std::size_t i = 0; i < r.resident_by_gb.size(); ++i)
-    res_str += (i ? std::string(sep) : std::string{}) + std::format("{}GB {}/50", r.resident_by_gb[i].first, r.resident_by_gb[i].second);
+    res_str += (i ? std::string(sep) : std::string{}) +
+               std::format("{}GB {}/{}", r.resident_by_gb[i].first, r.resident_by_gb[i].second, model::block_count);
   out += row(2, "residency", res_str);
   out += row(3, "host", r.ram_total_bytes > 0 ? std::format("{} / {} free RAM", fmt_gb(r.ram_avail_bytes), fmt_gb(r.ram_total_bytes)) : "unknown");
   out += row(4, "models",

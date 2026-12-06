@@ -411,7 +411,7 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
   if (apply_model_option(options, norm, value, state) ||
       apply_memory_option(options, norm, value) ||
       apply_sampling_option(options, norm, value, state) ||
-      plan::set(options.attention, norm, value))
+      plan::set(options.attention, norm, value, model::block_count))
     return;
   throw std::runtime_error("unknown option '" + norm + "'");
 }

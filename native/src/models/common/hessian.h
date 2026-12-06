@@ -1,7 +1,6 @@
 #pragma once
 
 #include "core/arena.h"
-#include "layout/layout.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -15,10 +14,7 @@
 
 namespace h3::model::hessian {
 
-inline constexpr int k_max_dim = 14336;
 inline constexpr int k_default_reservoir_tokens = 256;
-
-enum class Modality : std::uint8_t { video = 0, audio = 1 };
 
 struct LayerSpec {
   std::string name;
@@ -38,7 +34,7 @@ struct CaptureConfig {
   int reservoir_tokens = k_default_reservoir_tokens;
   bool save_safetensors = false;
   int clips = 1;
-  std::vector<std::string> group_names = {"video", "audio"};
+  std::vector<std::string> group_names;
   int max_dim = 0;
   std::string scales_filename = "act-scales.safetensors";
 };
@@ -57,7 +53,6 @@ struct LoadedEntry {
   double diag_rms_rel_err = 0.0;
 };
 
-bool is_audio_kind(layout::Kind kind);
 std::size_t upper_tri_elems(int dim);
 
 std::vector<LoadedEntry> read_manifest(const std::filesystem::path& dir);
@@ -85,14 +80,10 @@ class Capture {
 
   void record_spans(int layer_idx, const __nv_bfloat16* x_dev, int rows, int row_offset,
                     std::span<const GroupSpan> spans, cudaStream_t stream);
-  void record(int layer_idx, const __nv_bfloat16* x_dev, int rows, int row_offset, const layout::Layout& layout,
-              cudaStream_t stream);
   void finalize();
 
   LayerStats stats(int layer_idx, int group_idx) const;
-  LayerStats stats(int layer_idx, Modality mod) const { return stats(layer_idx, int(mod)); }
   std::vector<double> x_rms_fp64(int layer_idx, int group_idx) const;
-  std::vector<double> x_rms_fp64(int layer_idx, Modality mod) const { return x_rms_fp64(layer_idx, int(mod)); }
   const std::vector<__nv_bfloat16>& reservoir(int layer_idx) const;
   int reservoir_filled(int layer_idx) const;
 

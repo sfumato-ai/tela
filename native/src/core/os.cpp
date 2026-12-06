@@ -420,6 +420,8 @@ struct MappedFile::DirectState {
 #  ifdef __linux__
   std::once_flag cached_open_once;
   int cached_fd = -1;
+  std::once_flag cache_fit_once;
+  bool cold_use_cached = false;
 #  endif
 #endif
   ~DirectState() noexcept {
@@ -602,7 +604,7 @@ bool MappedFile::is_cached(std::size_t offset_bytes, std::size_t bytes) const no
       (void)sink;
       const auto elapsed_ns = static_cast<std::uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
-      direct_->warm_cached = elapsed_ns * (std::size_t(1) << 20) < 600000ULL * probe_bytes;
+      direct_->warm_cached = elapsed_ns * (std::size_t(1) << 20) < 250000ULL * probe_bytes;
     } catch (...) {
       direct_->warm_cached = false;
     }
@@ -739,6 +741,25 @@ bool MappedFile::prefers_file_backed_tail() noexcept {
 bool MappedFile::prefers_cached_read() const noexcept {
 #if defined(_WIN32) || defined(__linux__)
   return direct_ && size_ > 0 && !path_.empty();
+#else
+  return false;
+#endif
+}
+
+bool MappedFile::prefers_cached_read_cold() const noexcept {
+#ifdef __linux__
+  if (!direct_ || size_ == 0 || path_.empty()) return false;
+  std::call_once(direct_->cache_fit_once, [&] {
+    const HostMemInfo mem = host_mem_info();
+    if (mem.total_bytes == 0) {
+      direct_->cold_use_cached = false;
+      return;
+    }
+    const std::size_t headroom = std::clamp(mem.total_bytes / 8, std::size_t(2) << 30, std::size_t(8) << 30);
+    const std::size_t avail = mem.effective_available_bytes();
+    direct_->cold_use_cached = avail > headroom && size_ <= (avail - headroom);
+  });
+  return direct_->cold_use_cached;
 #else
   return false;
 #endif

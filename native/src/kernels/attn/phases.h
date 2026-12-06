@@ -1,6 +1,5 @@
 #pragma once
 
-#include "core/config.h"
 #include "kernels/attn/attn.h"
 
 #include <cuda_bf16.h>
@@ -11,7 +10,8 @@
 
 namespace h3::attn {
 
-using model::head_dim;
+inline constexpr int k_head_dim = 128;
+inline constexpr int head_dim = k_head_dim;
 
 enum class Input : std::uint8_t {
   qkv,

@@ -106,7 +106,7 @@ def is_allowed_math_const(name: str) -> bool:
 
 def is_allowed_pragma_file(rel: str) -> bool:
     name = Path(rel).name
-    return name in ("heap.cpp", "heap.cu", "bench.cpp", "bench_suite.cpp") or "/bench/" in rel
+    return name in ("heap.cpp", "bench.cpp", "bench_suite.cpp") or "/bench/" in rel
 
 
 def is_public_c_header(rel: str) -> bool:
@@ -256,6 +256,8 @@ def scan_cpp_file(
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"lora includes {inc}"})
             if "/src/nn/" in norm_rel and (inc.startswith(("models/", "engine/"))):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"nn includes {inc}"})
+            if "/src/plan/" in norm_rel and (inc.startswith(("models/", "engine/"))):
+                hits.append({"line": idx, "rule": "layer_violation", "detail": f"plan includes {inc}"})
             if "/src/models/common/" in norm_rel and (
                 (inc.startswith("models/") and not inc.startswith("models/common/")) or inc.startswith("engine/")
             ):

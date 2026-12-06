@@ -91,7 +91,7 @@ int main() {
     model.plan = plan::open(attention);
     model::prepare(model, request, attention, 0);
     const model::Buffers& b = model.buffers;
-    plan::begin(attention, layout, model::heads, model.plan, b.plan_state, stream);
+    plan::begin(attention, layout, model::k_plan_dims, model.plan, b.plan_state, stream);
 
     std::string over;
     for (int block : tested_blocks) {
@@ -110,8 +110,8 @@ int main() {
           upload(b.rope, reorder(layout, check::read<__nv_bfloat16>(tables, "rope_freqs"), true));
           upload(b.h, reorder(layout, check::read<__nv_bfloat16>(dump, "x_in"), true));
 
-          model::run_block(model, {.step = step, .steps = steps, .block = block, .layout = &layout}, mod, attention, b.h,
-                           stream);
+          model::run_block(model, {.step = step, .steps = steps, .block = block, .blocks = model::block_count, .layout = &layout},
+                           mod, attention, b.h, stream);
           std::vector<__nv_bfloat16> out(std::size_t(layout.rows) * model::hidden);
           CUDA_CHECK(cudaMemcpyAsync(out.data(), b.h, out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
           CUDA_CHECK(cudaStreamSynchronize(stream));

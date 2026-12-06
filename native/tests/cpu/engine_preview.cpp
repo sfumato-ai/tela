@@ -1,6 +1,6 @@
 #include "check.h"
 #include "engine/options.h"
-#include "preview.cpp"
+#include "preview.h"
 
 #ifndef _WIN32
 #include <sys/wait.h>

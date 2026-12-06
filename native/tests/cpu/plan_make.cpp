@@ -22,6 +22,8 @@ using namespace h3;
 namespace {
 
 constexpr int heads = 56;
+constexpr int k_blocks = 50;
+constexpr plan::ModelDims k_dims{k_blocks, heads, 128, 5376};
 
 // What `make` returns at one place in a render; `state` stands in for the device table, which make_dense only points into.
 attn::Plan plan_at(const plan::Settings& settings, const layout::Layout& layout, int step, int steps, std::vector<std::int32_t>& state) {
@@ -29,7 +31,7 @@ attn::Plan plan_at(const plan::Settings& settings, const layout::Layout& layout,
   attn::Args args;
   args.rows = layout.rows;
   args.heads = heads;
-  const plan::Position at{step, steps, 0, &layout};
+  const plan::Position at{step, steps, 0, k_blocks, &layout};
   const attn::Rows rows = plan::begin_block(settings, at, resources, nullptr, nullptr, nullptr);
   return plan::make(settings, at, rows, args, resources, state.data(), nullptr, nullptr);
 }
@@ -50,7 +52,7 @@ std::vector<int> dense_steps(const plan::Settings& settings, const layout::Layou
 
 void expect_rejected(const char* key, const char* value) {
   plan::Settings settings;
-  const std::string message = check::error_of([&] { plan::set(settings, key, value); });
+  const std::string message = check::error_of([&] { plan::set(settings, key, value, k_blocks); });
   check::require(message.find(key) != std::string::npos, std::string(key) + "=" + value + " must throw naming the key, got \"" + message + "\"");
 }
 
@@ -101,10 +103,10 @@ void check_reuse_rows(const layout::Layout& layout, int expected_rows, int expec
 
   // Reuse on (defaults: blocks 0-29, anchor 0): step 0 stores in 0-29, steps 1-5 load S-R in 0-29, 30-49 none.
   plan::Settings on;
-  check::require(plan::set(on, "reuse", "on") && on.reuse_blocks == 30 && on.reuse_anchor == 0, "reuse=on defaults");
+  check::require(plan::set(on, "reuse", "on", k_blocks) && on.reuse_blocks == 30 && on.reuse_anchor == 0, "reuse=on defaults");
   for (int step = 0; step < 6; ++step) {
     for (int block = 0; block < 50; ++block) {
-      const attn::Rows got = plan::decide_rows(on, {step, 6, block, &layout});
+      const attn::Rows got = plan::decide_rows(on, {step, 6, block, k_blocks, &layout});
       if (block >= 30) {
         check::require(got.active_rows == layout.rows && got.reuse == attn::Reuse::none,
                        "blocks 30-49 must compute all rows with Reuse::none");
@@ -120,22 +122,22 @@ void check_reuse_rows(const layout::Layout& layout, int expected_rows, int expec
 
   // Reuse off: {S, none} everywhere.
   plan::Settings off = on;
-  check::require(plan::set(off, "reuse", "off") && off.reuse_blocks == 0, "reuse=off");
+  check::require(plan::set(off, "reuse", "off", k_blocks) && off.reuse_blocks == 0, "reuse=off");
   for (int step = 0; step < 6; ++step)
     for (int block = 0; block < 50; ++block) {
-      const attn::Rows got = plan::decide_rows(off, {step, 6, block, &layout});
+      const attn::Rows got = plan::decide_rows(off, {step, 6, block, k_blocks, &layout});
       check::require(got.active_rows == layout.rows && got.reuse == attn::Reuse::none, "reuse=off must be {S, none}");
     }
 
   // Non-zero anchor: steps before anchor are none, anchor stores, later steps load.
   plan::Settings anchor1 = on;
-  check::require(plan::set(anchor1, "reuse-anchor", "1") && anchor1.reuse_anchor == 1, "reuse-anchor=1");
-  check::require(plan::decide_rows(anchor1, {0, 6, 0, &layout}).reuse == attn::Reuse::none, "step before anchor is none");
-  check::require(plan::decide_rows(anchor1, {1, 6, 0, &layout}).reuse == attn::Reuse::store, "anchor step 1 stores");
-  check::require(plan::decide_rows(anchor1, {2, 6, 0, &layout}).reuse == attn::Reuse::load, "step after anchor loads");
+  check::require(plan::set(anchor1, "reuse-anchor", "1", k_blocks) && anchor1.reuse_anchor == 1, "reuse-anchor=1");
+  check::require(plan::decide_rows(anchor1, {0, 6, 0, k_blocks, &layout}).reuse == attn::Reuse::none, "step before anchor is none");
+  check::require(plan::decide_rows(anchor1, {1, 6, 0, k_blocks, &layout}).reuse == attn::Reuse::store, "anchor step 1 stores");
+  check::require(plan::decide_rows(anchor1, {2, 6, 0, k_blocks, &layout}).reuse == attn::Reuse::load, "step after anchor loads");
 
-  const std::size_t base_state = plan::state_bytes(off, layout, heads);
-  const std::size_t reuse_state = plan::state_bytes(on, layout, heads);
+  const std::size_t base_state = plan::state_bytes(off, layout, k_dims);
+  const std::size_t reuse_state = plan::state_bytes(on, layout, k_dims);
   const std::size_t slot = ((std::size_t(expected_reusable) * heads * (2 * 128 + 8) + 255) / 256) * 256;
   const std::size_t expected_state = ((base_state + 255) / 256) * 256 + slot;
   check::require(reuse_state == expected_state, "reuse state_bytes must include the INT8+scale K/V device slot");
@@ -174,7 +176,7 @@ int main() {
     const model::Request request = engine::request::read(check::data("p01/crush-05mp/request.safetensors"));
     const layout::Layout& layout = request.layout;
     check::require(layout.rows == 19948, "crush has 19,948 rows");
-    std::vector<std::int32_t> state(plan::state_bytes({}, layout, heads) / sizeof(std::int32_t));
+    std::vector<std::int32_t> state(plan::state_bytes({}, layout, k_dims) / sizeof(std::int32_t));
     check::require(state.size() == 2 * std::size_t(heads) * layout.rows, "state holds the order and the inverse of every head");
 
     // Spark on with its default settings, 6 steps: steps 0 and 1 are dense with the reuse fields empty; a render under
@@ -254,22 +256,22 @@ int main() {
 
     // set: good values land, a foreign key is not ours, a bad value throws naming its key.
     plan::Settings settings;
-    check::require(plan::set(settings, "spark", "") && settings.variant == plan::Variant::spark, "spark with no value turns it on");
-    check::require(plan::set(settings, "spark", "off") && plan::set(settings, "spark-warmup", "0.5") && plan::set(settings, "spark-min-rows", "100") &&
-                       plan::set(settings, "spark-topk", "0.1") && plan::set(settings, "spark-tau", "2") && plan::set(settings, "reuse-blocks", "30") &&
-                       plan::set(settings, "reuse-anchor", "2"),
+    check::require(plan::set(settings, "spark", "", k_blocks) && settings.variant == plan::Variant::spark, "spark with no value turns it on");
+    check::require(plan::set(settings, "spark", "off", k_blocks) && plan::set(settings, "spark-warmup", "0.5", k_blocks) && plan::set(settings, "spark-min-rows", "100", k_blocks) &&
+                       plan::set(settings, "spark-topk", "0.1", k_blocks) && plan::set(settings, "spark-tau", "2", k_blocks) && plan::set(settings, "reuse-blocks", "30", k_blocks) &&
+                       plan::set(settings, "reuse-anchor", "2", k_blocks),
                    "every key of the seam is taken");
     check::require(settings.variant == plan::Variant::dense && settings.warmup == 0.5f && settings.min_rows == 100 && settings.topk == 0.1f &&
                        settings.tau == 2.f && settings.reuse_blocks == 30 && settings.reuse_anchor == 2,
                    "set stores each value");
-    check::require(plan::set(settings, "reuse_blocks", "25") && settings.reuse_blocks == 25 &&
-                       plan::set(settings, "reuse", "on") && settings.reuse_blocks == 25 &&
-                       plan::set(settings, "reuse", "off") && settings.reuse_blocks == 0 &&
-                       plan::set(settings, "reuse", "on") && settings.reuse_blocks == 30 &&
-                       plan::set(settings, "reuse_anchor", "0") && settings.reuse_anchor == 0 &&
-                       plan::set(settings, "spark_warmup", "0") && settings.warmup == 0.f,
+    check::require(plan::set(settings, "reuse_blocks", "25", k_blocks) && settings.reuse_blocks == 25 &&
+                       plan::set(settings, "reuse", "on", k_blocks) && settings.reuse_blocks == 25 &&
+                       plan::set(settings, "reuse", "off", k_blocks) && settings.reuse_blocks == 0 &&
+                       plan::set(settings, "reuse", "on", k_blocks) && settings.reuse_blocks == 30 &&
+                       plan::set(settings, "reuse_anchor", "0", k_blocks) && settings.reuse_anchor == 0 &&
+                       plan::set(settings, "spark_warmup", "0", k_blocks) && settings.warmup == 0.f,
                    "reuse aliases and defaults work");
-    check::require(!plan::set(settings, "sampler", "lcm"), "a key of another seam is not taken");
+    check::require(!plan::set(settings, "sampler", "lcm", k_blocks), "a key of another seam is not taken");
     expect_rejected("spark", "foo");
     expect_rejected("spark-warmup", "1.5");
     expect_rejected("spark-warmup", "-0.1");
@@ -293,15 +295,15 @@ int main() {
       plan::Settings sc;
       check::require(sc.step_cache == plan::StepCache::off && sc.reuse_blocks == 0 && !sc.reuse_adaptive,
                      "default step_cache is off");
-      check::require(plan::set(sc, "step-cache", "reuse") && sc.step_cache == plan::StepCache::reuse &&
-                         sc.reuse_blocks == 30 && sc.reuse_adaptive && plan::reuse_max_blocks(sc) == 36,
+      check::require(plan::set(sc, "step-cache", "reuse", k_blocks) && sc.step_cache == plan::StepCache::reuse &&
+                         sc.reuse_blocks == 30 && sc.reuse_adaptive && plan::reuse_max_blocks(sc, k_blocks) == 36,
                      "step-cache=reuse enables adaptive 0/24/30/36/36/36 schedule (nominal reuse_blocks=30, max=36)");
       const int expected_depths[6] = {36, 24, 30, 36, 36, 36};
       for (int step = 0; step < 6; ++step) {
-        check::require(plan::reuse_blocks_for_step(sc, step, 6) == expected_depths[step],
+        check::require(plan::reuse_blocks_for_step(sc, step, 6, k_blocks) == expected_depths[step],
                        "adaptive depth mismatch at step " + std::to_string(step));
         for (int block = 0; block < 50; ++block) {
-          const attn::Rows got = plan::decide_rows(sc, {step, 6, block, &layout_092});
+          const attn::Rows got = plan::decide_rows(sc, {step, 6, block, k_blocks, &layout_092});
           if (block >= expected_depths[step]) {
             check::require(got.active_rows == layout_092.rows && got.reuse == attn::Reuse::none,
                            "adaptive reuse past step depth must be {S, none}");
@@ -316,38 +318,38 @@ int main() {
       }
       // Adaptive reuse keeps the exact 1-slot device staging size (no extra device VRAM vs flat reuse).
       plan::Settings flat_reuse;
-      check::require(plan::set(flat_reuse, "reuse-blocks", "30"), "flat reuse-blocks=30 parses");
-      check::require(plan::state_bytes(sc, layout_092, heads) == plan::state_bytes(flat_reuse, layout_092, heads),
+      check::require(plan::set(flat_reuse, "reuse-blocks", "30", k_blocks), "flat reuse-blocks=30 parses");
+      check::require(plan::state_bytes(sc, layout_092, k_dims) == plan::state_bytes(flat_reuse, layout_092, k_dims),
                      "adaptive reuse must keep identical 1-slot device staging bytes");
 
-      check::require(plan::set(sc, "reuse-blocks", "20") && !sc.reuse_adaptive &&
-                         plan::set(sc, "step-cache", "reuse") && sc.reuse_blocks == 20 && !sc.reuse_adaptive,
+      check::require(plan::set(sc, "reuse-blocks", "20", k_blocks) && !sc.reuse_adaptive &&
+                         plan::set(sc, "step-cache", "reuse", k_blocks) && sc.reuse_blocks == 20 && !sc.reuse_adaptive,
                      "step-cache=reuse preserves explicit reuse-blocks (flat)");
-      check::require(plan::set(sc, "step-cache", "off") && sc.step_cache == plan::StepCache::off &&
+      check::require(plan::set(sc, "step-cache", "off", k_blocks) && sc.step_cache == plan::StepCache::off &&
                          sc.reuse_blocks == 0 && !sc.reuse_adaptive,
                      "step-cache=off clears reuse_blocks and adaptive flag");
 
       // Stacking reuse + taylor works in either flag order and via reuse+taylor shorthand.
       plan::Settings stack_a, stack_b, stack_c;
-      check::require(plan::set(stack_a, "reuse-blocks", "30") && plan::set(stack_a, "step-cache", "taylor") &&
+      check::require(plan::set(stack_a, "reuse-blocks", "30", k_blocks) && plan::set(stack_a, "step-cache", "taylor", k_blocks) &&
                          stack_a.step_cache == plan::StepCache::taylor && stack_a.reuse_blocks == 30 && !stack_a.reuse_adaptive,
                      "reuse-blocks then step-cache=taylor stacks cleanly");
-      check::require(plan::set(stack_b, "step-cache", "taylor") && plan::set(stack_b, "reuse-blocks", "30") &&
+      check::require(plan::set(stack_b, "step-cache", "taylor", k_blocks) && plan::set(stack_b, "reuse-blocks", "30", k_blocks) &&
                          stack_b.step_cache == plan::StepCache::taylor && stack_b.reuse_blocks == 30 && !stack_b.reuse_adaptive,
                      "step-cache=taylor then reuse-blocks stacks cleanly");
-      check::require(plan::set(stack_c, "step-cache", "reuse+taylor") &&
+      check::require(plan::set(stack_c, "step-cache", "reuse+taylor", k_blocks) &&
                          stack_c.step_cache == plan::StepCache::taylor && stack_c.reuse_adaptive &&
-                         plan::reuse_max_blocks(stack_c) == 36,
+                         plan::reuse_max_blocks(stack_c, k_blocks) == 36,
                      "step-cache=reuse+taylor enables adaptive reuse + taylor");
 
       // tea and taylor pass plan::state_bytes and plan_at cleanly (no extra plan_state when reuse is off).
       for (const char* mode : {"tea", "taylor"}) {
         plan::Settings m;
-        check::require(plan::set(m, "step-cache", mode), std::string("step-cache=") + mode + " parses");
+        check::require(plan::set(m, "step-cache", mode, k_blocks), std::string("step-cache=") + mode + " parses");
         check::require(m.step_cache == (std::string(mode) == "tea" ? plan::StepCache::tea : plan::StepCache::taylor) &&
                            m.reuse_blocks == 0,
                        "step-cache stores enum and keeps reuse_blocks=0");
-        check::require(plan::state_bytes(m, layout, heads) == plan::state_bytes({}, layout, heads),
+        check::require(plan::state_bytes(m, layout, k_dims) == plan::state_bytes({}, layout, k_dims),
                        "tea/taylor without reuse adds zero plan_state bytes");
         const attn::Plan p = plan_at(m, layout, 0, 6, state);
         check::require(p.keys == attn::Keys::all && p.rows.reuse == attn::Reuse::none, "plan_at works for tea/taylor");
@@ -355,10 +357,10 @@ int main() {
 
       // Tunables and rejections.
       plan::Settings tuned;
-      check::require(plan::set(tuned, "step-cache-thresh", "0.25") && tuned.tea_threshold == 0.25f &&
-                         plan::set(tuned, "step-cache-alpha", "-0.20") && tuned.taylor_alpha == -0.20f &&
-                         plan::set(tuned, "reuse-schedule", "adaptive") && tuned.reuse_adaptive &&
-                         plan::set(tuned, "reuse-schedule", "flat") && !tuned.reuse_adaptive,
+      check::require(plan::set(tuned, "step-cache-thresh", "0.25", k_blocks) && tuned.tea_threshold == 0.25f &&
+                         plan::set(tuned, "step-cache-alpha", "-0.20", k_blocks) && tuned.taylor_alpha == -0.20f &&
+                         plan::set(tuned, "reuse-schedule", "adaptive", k_blocks) && tuned.reuse_adaptive &&
+                         plan::set(tuned, "reuse-schedule", "flat", k_blocks) && !tuned.reuse_adaptive,
                      "step-cache tunables parse");
       expect_rejected("step-cache", "foo");
       expect_rejected("step-cache", "on");
@@ -372,12 +374,12 @@ int main() {
                          plan::resolve_qkv_chunk(qc, 30312, 72ull << 20) == 0 &&
                          plan::resolve_qkv_chunk(qc, 2048, 72ull << 20) == 0,
                      "qkv-chunk default auto resolves to 4096 for long clips (>32768 rows) and off for short clips");
-      check::require(plan::set(qc, "qkv-chunk", "off") && qc.qkv_chunk == 0 &&
+      check::require(plan::set(qc, "qkv-chunk", "off", k_blocks) && qc.qkv_chunk == 0 &&
                          plan::resolve_qkv_chunk(qc, 90000, 72ull << 20) == 0,
                      "qkv-chunk=off disables chunking");
-      check::require(plan::set(qc, "qkv-chunk", "4096") && qc.qkv_chunk == 4096 &&
+      check::require(plan::set(qc, "qkv-chunk", "4096", k_blocks) && qc.qkv_chunk == 4096 &&
                          plan::resolve_qkv_chunk(qc, 90000, 72ull << 20) == 4096 &&
-                         plan::set(qc, "qkv-chunk", "auto") && qc.qkv_chunk == -1,
+                         plan::set(qc, "qkv-chunk", "auto", k_blocks) && qc.qkv_chunk == -1,
                      "qkv-chunk parses explicit multiples of 64 and auto");
       expect_rejected("qkv-chunk", "32");
       expect_rejected("qkv-chunk", "100");
@@ -386,15 +388,15 @@ int main() {
 
       plan::Settings cg;
       check::require(cg.cuda_graph == plan::CudaGraph::off, "cuda-graph defaults to off");
-      check::require(plan::set(cg, "cuda-graph", "on") && cg.cuda_graph == plan::CudaGraph::on &&
-                         plan::set(cg, "cuda_graph", "off") && cg.cuda_graph == plan::CudaGraph::off &&
-                         plan::set(cg, "cuda-graph", "auto") && cg.cuda_graph == plan::CudaGraph::auto_ &&
-                         plan::set(cg, "cuda-graph", "1") && cg.cuda_graph == plan::CudaGraph::on &&
-                         plan::set(cg, "cuda-graph", "0") && cg.cuda_graph == plan::CudaGraph::off &&
-                         plan::set(cg, "cuda-graph", "true") && cg.cuda_graph == plan::CudaGraph::on &&
-                         plan::set(cg, "cuda-graph", "false") && cg.cuda_graph == plan::CudaGraph::off &&
-                         plan::set(cg, "cuda-graph", "") && cg.cuda_graph == plan::CudaGraph::on &&
-                         plan::set(cg, "cuda-graph", "AUTO") && cg.cuda_graph == plan::CudaGraph::auto_,
+      check::require(plan::set(cg, "cuda-graph", "on", k_blocks) && cg.cuda_graph == plan::CudaGraph::on &&
+                         plan::set(cg, "cuda_graph", "off", k_blocks) && cg.cuda_graph == plan::CudaGraph::off &&
+                         plan::set(cg, "cuda-graph", "auto", k_blocks) && cg.cuda_graph == plan::CudaGraph::auto_ &&
+                         plan::set(cg, "cuda-graph", "1", k_blocks) && cg.cuda_graph == plan::CudaGraph::on &&
+                         plan::set(cg, "cuda-graph", "0", k_blocks) && cg.cuda_graph == plan::CudaGraph::off &&
+                         plan::set(cg, "cuda-graph", "true", k_blocks) && cg.cuda_graph == plan::CudaGraph::on &&
+                         plan::set(cg, "cuda-graph", "false", k_blocks) && cg.cuda_graph == plan::CudaGraph::off &&
+                         plan::set(cg, "cuda-graph", "", k_blocks) && cg.cuda_graph == plan::CudaGraph::on &&
+                         plan::set(cg, "cuda-graph", "AUTO", k_blocks) && cg.cuda_graph == plan::CudaGraph::auto_,
                      "cuda-graph parses on/off/auto aliases");
       expect_rejected("cuda-graph", "maybe");
       expect_rejected("cuda-graph", "2");
@@ -403,39 +405,39 @@ int main() {
         plan::Settings rc;
         check::require(rc.ref_cache == plan::RefCache::off && !plan::ref_cache_active(rc, layout_092),
                        "ref-cache defaults to off");
-        check::require(plan::set(rc, "ref-cache", "dna") && rc.ref_cache == plan::RefCache::on &&
-                           plan::ref_cache_active(rc, layout_092) && plan::reuse_max_blocks(rc, layout_092) == 50 &&
+        check::require(plan::set(rc, "ref-cache", "dna", k_blocks) && rc.ref_cache == plan::RefCache::on &&
+                           plan::ref_cache_active(rc, layout_092) && plan::reuse_max_blocks(rc, layout_092, k_blocks) == 50 &&
                            plan::ref_cache_steps_label(rc, 6) == "0" && plan::ref_cache_steps_label(rc, 25) == "0,12",
                        "ref-cache=dna enables all 50 blocks with {0} for <=8 steps and {0, steps/2} for >8 steps");
-        check::require(plan::decide_rows(rc, {0, 6, 49, &layout_092}).reuse == attn::Reuse::store &&
-                           plan::decide_rows(rc, {1, 6, 49, &layout_092}).reuse == attn::Reuse::load &&
-                           plan::decide_rows(rc, {3, 6, 49, &layout_092}).reuse == attn::Reuse::load &&
-                           plan::decide_rows(rc, {0, 25, 0, &layout_092}).reuse == attn::Reuse::store &&
-                           plan::decide_rows(rc, {12, 25, 0, &layout_092}).reuse == attn::Reuse::store &&
-                           plan::decide_rows(rc, {11, 25, 0, &layout_092}).reuse == attn::Reuse::load,
+        check::require(plan::decide_rows(rc, {0, 6, 49, k_blocks, &layout_092}).reuse == attn::Reuse::store &&
+                           plan::decide_rows(rc, {1, 6, 49, k_blocks, &layout_092}).reuse == attn::Reuse::load &&
+                           plan::decide_rows(rc, {3, 6, 49, k_blocks, &layout_092}).reuse == attn::Reuse::load &&
+                           plan::decide_rows(rc, {0, 25, 0, k_blocks, &layout_092}).reuse == attn::Reuse::store &&
+                           plan::decide_rows(rc, {12, 25, 0, k_blocks, &layout_092}).reuse == attn::Reuse::store &&
+                           plan::decide_rows(rc, {11, 25, 0, k_blocks, &layout_092}).reuse == attn::Reuse::load,
                        "ref-cache=dna schedules store vs load steps");
 
         plan::Settings rc_steps;
-        check::require(plan::set(rc_steps, "ref-cache", "dna:0,3") && rc_steps.ref_cache == plan::RefCache::steps &&
+        check::require(plan::set(rc_steps, "ref-cache", "dna:0,3", k_blocks) && rc_steps.ref_cache == plan::RefCache::steps &&
                            plan::ref_cache_steps_label(rc_steps, 6) == "0,3" &&
                            plan::ref_cache_mode_label(rc_steps) == "dna:0,3" &&
-                           plan::decide_rows(rc_steps, {0, 6, 0, &layout_092}).reuse == attn::Reuse::store &&
-                           plan::decide_rows(rc_steps, {1, 6, 0, &layout_092}).reuse == attn::Reuse::load &&
-                           plan::decide_rows(rc_steps, {3, 6, 0, &layout_092}).reuse == attn::Reuse::store &&
-                           plan::decide_rows(rc_steps, {4, 6, 0, &layout_092}).reuse == attn::Reuse::load,
+                           plan::decide_rows(rc_steps, {0, 6, 0, k_blocks, &layout_092}).reuse == attn::Reuse::store &&
+                           plan::decide_rows(rc_steps, {1, 6, 0, k_blocks, &layout_092}).reuse == attn::Reuse::load &&
+                           plan::decide_rows(rc_steps, {3, 6, 0, k_blocks, &layout_092}).reuse == attn::Reuse::store &&
+                           plan::decide_rows(rc_steps, {4, 6, 0, k_blocks, &layout_092}).reuse == attn::Reuse::load,
                        "ref-cache=dna:0,3 refreshes on steps 0 and 3");
 
         plan::Settings rc_auto;
-        check::require(plan::set(rc_auto, "ref-cache", "auto") && rc_auto.ref_cache == plan::RefCache::auto_,
+        check::require(plan::set(rc_auto, "ref-cache", "auto", k_blocks) && rc_auto.ref_cache == plan::RefCache::auto_,
                        "ref-cache=auto parses");
         check::require(!plan::ref_cache_active(rc_auto, layout_092) &&
-                           plan::state_bytes(rc_auto, layout_092, heads) == plan::state_bytes({}, layout_092, heads),
+                           plan::state_bytes(rc_auto, layout_092, k_dims) == plan::state_bytes({}, layout_092, k_dims),
                        "ref-cache=auto stays off below 35% ref ratio (crush 0.92mp is 21.2%)");
         layout::Layout heavy_ref = layout_092;
         heavy_ref.reusable_begin = layout_092.rows / 2;
         check::require(plan::ref_cache_active(rc_auto, heavy_ref) &&
-                           plan::reuse_max_blocks(rc_auto, heavy_ref) == 50 &&
-                           plan::decide_rows(rc_auto, {1, 6, 0, &heavy_ref}).reuse == attn::Reuse::load,
+                           plan::reuse_max_blocks(rc_auto, heavy_ref, k_blocks) == 50 &&
+                           plan::decide_rows(rc_auto, {1, 6, 0, k_blocks, &heavy_ref}).reuse == attn::Reuse::load,
                        "ref-cache=auto activates at >= 35% ref ratio");
         for (const char* bad : {"bogus", "dna:", "dna:0,,3", "dna:-1", "dna:64", "dna:0,", "dna:,0", "off:0", "auto:0"})
           expect_rejected("ref-cache", bad);
@@ -443,8 +445,8 @@ int main() {
 
       // Hard 6-step LCM safety rails for should_skip_step.
       plan::Settings tea_s, taylor_s;
-      plan::set(tea_s, "step-cache", "tea");
-      plan::set(taylor_s, "step-cache", "taylor");
+      plan::set(tea_s, "step-cache", "tea", k_blocks);
+      plan::set(taylor_s, "step-cache", "taylor", k_blocks);
       for (int s = 0; s < 3; ++s) {
         check::require(!plan::should_skip_step(tea_s, s, 6, 0.01f, true, true, false), "tea never skips warmup 0..2");
         check::require(!plan::should_skip_step(taylor_s, s, 6, 0.01f, true, true, false), "taylor never skips warmup 0..2");
@@ -461,8 +463,8 @@ int main() {
       // Multi-step Euler/PiFlow (25-step) audio-safe rails: 24% warmup (0..5), 20% cooldown (20..24), max 2 consec,
       // and split video+audio rel_l1 gating.
       plan::Settings euler_tea = tea_s, euler_taylor = taylor_s;
-      plan::set(euler_tea, "step-cache-thresh", "0.30");
-      plan::set(euler_taylor, "step-cache-thresh", "0.30");
+      plan::set(euler_tea, "step-cache-thresh", "0.30", k_blocks);
+      plan::set(euler_taylor, "step-cache-thresh", "0.30", k_blocks);
       for (int step_i = 0; step_i < 6; ++step_i) {
         check::require(!plan::should_skip_step(euler_tea, step_i, 25, 0.05f, true, true, 0, 0.05f, true),
                        "25-step tea never skips warmup 0..5");

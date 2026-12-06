@@ -152,10 +152,6 @@ void launch_gram_gemm(const __nv_bfloat16* x_dev, float* gram_dev, int dim, int 
 
 }
 
-bool is_audio_kind(layout::Kind kind) {
-  return kind == layout::Kind::audio || kind == layout::Kind::cond_audio || kind == layout::Kind::ref_audio;
-}
-
 std::size_t upper_tri_elems(int dim) { return (std::size_t(dim) * (std::size_t(dim) + 1)) / 2; }
 
 std::vector<LoadedEntry> read_manifest(const std::filesystem::path& dir) {
@@ -229,11 +225,12 @@ void Capture::init() {
   if (cfg_.out_dir.empty()) throw std::invalid_argument("hessian::Capture: empty out_dir");
   if (cfg_.group_names.empty()) throw std::invalid_argument("hessian::Capture: empty group_names");
 
-  const int dim_limit = cfg_.max_dim > 0 ? cfg_.max_dim : k_max_dim;
+  if (cfg_.max_dim < 0) throw std::invalid_argument("hessian::Capture: negative max_dim");
   int max_block = 0;
   max_dim_ = cfg_.max_dim;
   for (const auto& l : cfg_.layers) {
-    if (l.dim <= 0 || l.dim > dim_limit) throw std::invalid_argument("hessian::Capture: dim out of bounds");
+    if (l.dim <= 0 || (cfg_.max_dim > 0 && l.dim > cfg_.max_dim))
+      throw std::invalid_argument("hessian::Capture: dim out of bounds");
     if (l.block < 0) throw std::invalid_argument("hessian::Capture: negative block index");
     max_dim_ = std::max(max_dim_, l.dim);
     max_block = std::max(max_block, l.block);
@@ -455,18 +452,6 @@ void Capture::record_spans(int layer_idx, const __nv_bfloat16* x_dev, int rows, 
     }
   }
   if (any_recorded) sample_reservoir(layer_idx, x_dev, rows, stream);
-}
-
-void Capture::record(int layer_idx, const __nv_bfloat16* x_dev, int rows, int row_offset, const layout::Layout& layout,
-                     cudaStream_t stream) {
-  std::vector<GroupSpan> spans;
-  spans.reserve(layout.segments.size());
-  for (const auto& seg : layout.segments) {
-    const int sb = seg.begin < int(layout.engine_row.size()) ? layout.engine_row[seg.begin] : seg.begin;
-    const int se = sb + (seg.end - seg.begin);
-    spans.push_back({sb, se, is_audio_kind(seg.kind) ? int(Modality::audio) : int(Modality::video)});
-  }
-  record_spans(layer_idx, x_dev, rows, row_offset, spans, stream);
 }
 
 void Capture::finalize_group(int group_idx) {

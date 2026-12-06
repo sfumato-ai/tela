@@ -1,7 +1,6 @@
 #pragma once
 
 #include "core/arena.h"
-#include "core/config.h"
 #include "core/heap.h"
 #include "core/ring.h"
 #include "gpu/profile.h"
@@ -11,6 +10,7 @@
 #include "lora/lora.h"
 #include "lora/ref_branch.h"
 #include "models/common/sampler.h"
+#include "models/h3/config.h"
 #include "plan/plan.h"
 
 #include <cuda_bf16.h>
@@ -29,6 +29,8 @@
 #include <vector>
 
 namespace h3::model {
+
+inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidden};
 
 struct DitGraphCache;
 namespace hessian { class Capture; struct LayerSpec; }

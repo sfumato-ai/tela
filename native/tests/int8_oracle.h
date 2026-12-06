@@ -55,17 +55,17 @@ struct Buffer {
 constexpr int group = 256;
 
 inline const std::vector<double>& hadamard() {
-  static const std::vector<double> h = [] {
+  static std::vector<double> h;
+  if (h.empty()) {
     const double h4[4][4] = {{1, 1, 1, -1}, {1, 1, -1, 1}, {1, -1, 1, 1}, {-1, 1, 1, 1}};
-    std::vector<double> m(group * group);
+    h.resize(std::size_t(group) * group);
     for (int i = 0; i < group; ++i)
       for (int j = 0; j < group; ++j) {
         double v = 1;
         for (int d = 0; d < 4; ++d) v *= h4[(i >> (2 * d)) & 3][(j >> (2 * d)) & 3] * 0.5;
-        m[std::size_t(i) * group + j] = v;
+        h[std::size_t(i) * group + j] = v;
       }
-    return m;
-  }();
+  }
   return h;
 }
 

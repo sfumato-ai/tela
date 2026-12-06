@@ -65,7 +65,7 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
   upload(b.ranges, ranges, stream);
   CUDA_CHECK(cudaMemsetAsync(b.zeros, 0, hidden * sizeof(float), stream));
   upload(b.ones, std::vector<float>(hidden, 1.f), stream);
-  plan::begin(attention, layout, heads, model.plan, b.plan_state, stream);
+  plan::begin(attention, layout, k_plan_dims, model.plan, b.plan_state, stream);
   plan::record_ref_cache_perf(attention, layout, steps, model.plan);
 }
 
@@ -245,7 +245,7 @@ std::size_t measure_cfg_arena(const Request& u_req, const plan::Settings& attent
   range_count_out = 0;
   for (int step = 0; step < steps; ++step)
     range_count_out = std::max(range_count_out, int(assign_modulation(u_req, u_req.sigmas[step]).ranges.size()));
-  state_bytes_out = max_over_layouts(u_req, false, [&](const layout::Layout& l) { return plan::state_bytes(attention, l, heads); });
+  state_bytes_out = max_over_layouts(u_req, false, [&](const layout::Layout& l) { return plan::state_bytes(attention, l, k_plan_dims); });
   const int u_rows = std::max(u_req.layout.rows, u_req.layout_no_kf.rows);
   CfgState probe;
   probe.range_count = range_count_out;
@@ -296,7 +296,7 @@ void prepare_cfg_state(Model& model, const Request& request, const plan::Setting
   upload(cfg.ranges, u_ranges, stream);
   cfg.plan = plan::open(attention);
   cfg.plan_open = true;
-  plan::begin(attention, u_layout, heads, cfg.plan, cfg.plan_state, stream);
+  plan::begin(attention, u_layout, k_plan_dims, cfg.plan, cfg.plan_state, stream);
 }
 
 void upload_request_inputs(Model& model, const Request& request, int steps, cudaStream_t stream) {
@@ -520,7 +520,7 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   slots.add(b.step_curve, std::size_t(timesteps) * curve_dim, setup, head);
   slots.add(b.step_ranges, std::size_t(step_ranges_cap), setup, head);
   const std::size_t plan_state_n =
-      max_over_layouts(request, false, [&](const layout::Layout& l) { return plan::state_bytes(attention, l, heads); });
+      max_over_layouts(request, false, [&](const layout::Layout& l) { return plan::state_bytes(attention, l, k_plan_dims); });
   slots.add(b.plan_state, plan_state_n, setup, head);
   slots.add(b.text_rope, std::size_t(text) * 3 * rope_freqs * 4, setup, head);
   slots.add(b.text_order, std::size_t(heads) * text, setup, head);
@@ -655,7 +655,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
         detail::upload(b.positions, lay.positions, stream);
         embed::build_rope(b.positions, lay.rows, model.weights.inv_freq, rope, stream);
         plan::release_caches(res);
-        plan::begin(attention, lay, heads, res, state, stream);
+        plan::begin(attention, lay, k_plan_dims, res, state, stream);
       };
       if (has_cfg && cfg.req.layout_no_kf.rows > 0)
         rebind(cfg.req.active_layout(request.sigmas[step]), cfg.rope, cfg.plan, cfg.plan_state);

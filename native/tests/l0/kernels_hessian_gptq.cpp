@@ -8,9 +8,9 @@
 #include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/hessian_gptq.h"
 #include "kernels/linear/linear.h"
-#include "models/common/hessian.h"
 #include "models/common/quantize.h"
 #include "models/h3/dit.h"
+#include "models/h3/hessian_h3.h"
 #include "test_gpu_utils.h"
 
 #include <nlohmann/json.hpp>
@@ -127,6 +127,8 @@ void test_capture_and_av_scales(cudaStream_t stream) {
   cfg.reservoir_tokens = 64;
   cfg.save_safetensors = true;
   cfg.clips = 1;
+  cfg.group_names = hess::av_group_names();
+  cfg.max_dim = model::ffn;
 
   hess::Capture cap(cfg);
   check::require(cap.vram_bytes() < (1ull << 30), "capture VRAM must be < 1 GB");
@@ -158,12 +160,12 @@ void test_capture_and_av_scales(cudaStream_t stream) {
       layout::Segment{.begin = rows_v, .end = total_rows, .kind = layout::Kind::audio},
   };
 
-  cap.record(0, d_x, 128, 0, lay, stream);
-  cap.record(0, d_x + std::size_t(128) * dim, total_rows - 128, 128, lay, stream);
+  hess::record_layout(cap, 0, d_x, 128, 0, lay, stream);
+  hess::record_layout(cap, 0, d_x + std::size_t(128) * dim, total_rows - 128, 128, lay, stream);
   cap.finalize();
 
-  const auto sv = cap.stats(0, hess::Modality::video);
-  const auto sa = cap.stats(0, hess::Modality::audio);
+  const auto sv = cap.stats(0, int(hess::Modality::video));
+  const auto sa = cap.stats(0, int(hess::Modality::audio));
   check::require(sv.tokens == std::uint64_t(rows_v), "video token count mismatch");
   check::require(sa.tokens == std::uint64_t(rows_a), "audio token count mismatch");
   check::require(sv.diag_rms_rel_err < 1e-4,
@@ -202,7 +204,9 @@ void test_capture_and_av_scales(cudaStream_t stream) {
     hess::CaptureConfig reg_cfg{
         .out_dir = reg_dir,
         .layers = {hess::LayerSpec{.name = "blocks.0.attn.qkv_proj", .block = 0, .dim = dim}},
-        .reservoir_tokens = 32};
+        .reservoir_tokens = 32,
+        .group_names = hess::av_group_names(),
+        .max_dim = model::ffn};
     hess::Capture reg_cap(reg_cfg);
     std::vector<__nv_bfloat16> h_reg(std::size_t(total_rows) * dim);
     std::memcpy(h_reg.data(), h_x.data() + std::size_t(rows_v) * dim, std::size_t(rows_a) * dim * sizeof(__nv_bfloat16));
@@ -219,12 +223,12 @@ void test_capture_and_av_scales(cudaStream_t stream) {
     for (int i = 0; i < rows_v; ++i) reg_lay.engine_row[i] = rows_a + i;
     for (int i = 0; i < rows_a; ++i) reg_lay.engine_row[rows_v + i] = i;
 
-    reg_cap.record(0, d_x, 96, 0, reg_lay, stream);
-    reg_cap.record(0, d_x + std::size_t(96) * dim, total_rows - 96, 96, reg_lay, stream);
+    hess::record_layout(reg_cap, 0, d_x, 96, 0, reg_lay, stream);
+    hess::record_layout(reg_cap, 0, d_x + std::size_t(96) * dim, total_rows - 96, 96, reg_lay, stream);
     reg_cap.finalize();
 
-    const auto rsv = reg_cap.stats(0, hess::Modality::video);
-    const auto rsa = reg_cap.stats(0, hess::Modality::audio);
+    const auto rsv = reg_cap.stats(0, int(hess::Modality::video));
+    const auto rsa = reg_cap.stats(0, int(hess::Modality::audio));
     check::require(rsv.tokens == std::uint64_t(rows_v) && rsa.tokens == std::uint64_t(rows_a),
                    "regrouped Ref2VA video/audio token count mismatch");
     const auto rv_man = hess::read_manifest(reg_dir / "video");
@@ -243,8 +247,12 @@ void test_capture_and_av_scales(cudaStream_t stream) {
   }
 
   {
-    const auto dit_layers = model::default_dit_layers(50);
-    hess::CaptureConfig full_cfg{.out_dir = out_dir / "vram_probe", .layers = dit_layers, .reservoir_tokens = 256};
+    const auto dit_layers = model::default_dit_layers(model::block_count);
+    hess::CaptureConfig full_cfg{.out_dir = out_dir / "vram_probe",
+                                 .layers = dit_layers,
+                                 .reservoir_tokens = 256,
+                                 .group_names = hess::av_group_names(),
+                                 .max_dim = model::ffn};
     hess::Capture full_cap(full_cfg);
     std::printf("[capture] 200-layer VRAM=%.2f MiB, diag_rms_rel_err(v)=%.2e, (a)=%.2e\n",
                 double(full_cap.vram_bytes()) / (1024.0 * 1024.0), sv.diag_rms_rel_err, sa.diag_rms_rel_err);

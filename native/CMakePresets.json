@@ -36,7 +36,7 @@
     {
       "name": "sm120",
       "inherits": "dev",
-      "displayName": "RTX 5090 only: built, expected to work, untested (no hardware)",
+      "displayName": "RTX 5090 only (sm_120)",
       "cacheVariables": {
         "CMAKE_CUDA_ARCHITECTURES": "120"
       }
@@ -47,6 +47,14 @@
       "displayName": "DGX Spark GB10 only (sm_121, unified LPDDR5X)",
       "cacheVariables": {
         "CMAKE_CUDA_ARCHITECTURES": "121"
+      }
+    },
+    {
+      "name": "release",
+      "inherits": "dev",
+      "displayName": "Release build without tests (sm_86, sm_89, sm_120)",
+      "cacheVariables": {
+        "H3_TESTS": "OFF"
       }
     }
   ],
@@ -70,6 +78,10 @@
     {
       "name": "sm121",
       "configurePreset": "sm121"
+    },
+    {
+      "name": "release",
+      "configurePreset": "release"
     }
   ],
   "testPresets": [

@@ -12,7 +12,7 @@
 #include "engine/stages.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "models/h3/dit_graph.h"
-#include "models/common/hessian.h"
+#include "models/h3/hessian_h3.h"
 #include "models/h3/dit_sampler.h"
 #include "models/h3/video_vae.h"
 
@@ -385,7 +385,10 @@ void load_ref_lora(h3_engine& e) {
   std::unique_ptr<lora::RefBranch> next_ref;
   if (!e.options.codec_opsd.lora.empty()) {
     check_file(e.options.codec_opsd.lora, "Ref LoRA");
-    next_ref = lora::RefBranch::open(e.options.codec_opsd.lora, e.options.codec_opsd.lora_strength);
+    next_ref = lora::RefBranch::open(
+        e.options.codec_opsd.lora,
+        {model::block_count, model::hidden, model::ffn, model::heads, model::head_dim},
+        e.options.codec_opsd.lora_strength);
     log("codec_opsd", std::format("ref_lora={} pinned_mib={:.1f}", e.options.codec_opsd.lora.filename().string(),
                                   double(next_ref->host_bytes()) / (1024.0 * 1024.0)));
   }
@@ -820,6 +823,8 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
     model::hessian::CaptureConfig hcfg{
         .out_dir = e.options.capture_hessians,
         .layers = model::default_dit_layers(model::block_count),
+        .group_names = model::hessian::av_group_names(),
+        .max_dim = model::ffn,
         .scales_filename = "h3-act-scales.safetensors",
     };
     hessian_cap = std::make_unique<model::hessian::Capture>(hcfg);

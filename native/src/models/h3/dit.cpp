@@ -1,6 +1,6 @@
 #include "models/h3/dit_graph.h"
-#include "models/common/hessian.h"
 #include "models/h3/dit.h"
+#include "models/h3/hessian_h3.h"
 #include "models/h3/dit_sampler.h"
 #include "models/h3/dit_sampler_internal.h"
 
@@ -376,7 +376,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, int step, const 
     ring->prefetch();
   }
   for (int block = 0; block < block_count; ++block) {
-    const plan::Position at{.step = step, .steps = steps, .block = block, .layout = &layout};
+    const plan::Position at{.step = step, .steps = steps, .block = block, .blocks = block_count, .layout = &layout};
     if (block < model.resident_blocks) {
       run_block(model, w.blocks[block], at, mod, attention, b.h, stream);
     } else {
@@ -749,7 +749,7 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
     const layout::Layout* layout = nullptr;
     static void emit(void* ctx, int slot, const __nv_bfloat16* x, int rows, int row_begin, cudaStream_t s) {
       auto* self = static_cast<LayoutTap*>(ctx);
-      self->capture->record(slot, x, rows, row_begin, *self->layout, s);
+      hessian::record_layout(*self->capture, slot, x, rows, row_begin, *self->layout, s);
     }
     nn::Tap tap(int slot_base) noexcept { return (capture && layout) ? nn::Tap{&emit, this, slot_base} : nn::Tap{}; }
   };

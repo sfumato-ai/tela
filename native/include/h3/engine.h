@@ -11,6 +11,8 @@ extern "C" {
 #ifdef _WIN32
 #  ifdef H3_BUILDING_SHARED
 #    define H3_API __declspec(dllexport)
+#  elif defined(H3_STATIC)
+#    define H3_API
 #  else
 #    define H3_API __declspec(dllimport)
 #  endif

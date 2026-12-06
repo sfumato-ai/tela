@@ -1,9 +1,9 @@
 #pragma once
 
 #include "core/arena.h"
-#include "core/config.h"
 #include "engine/codecopsd.h"
 #include "h3/engine.h"
+#include "models/h3/config.h"
 #include "models/h3/dit.h"
 #include "models/h3/video_vae.h"
 

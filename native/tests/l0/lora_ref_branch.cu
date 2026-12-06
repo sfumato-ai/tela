@@ -1,9 +1,9 @@
 #include "test_gpu_utils.h"
 #include "core/check.h"
-#include "core/config.h"
 #include "core/safetensors.h"
 #include "kernels/norm/norm.h"
 #include "lora/ref_branch.h"
+#include "models/h3/config.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -95,7 +95,7 @@ int main() {
     constexpr int qkv_w = 3 * inner;         // 21504
     constexpr int stride = 6 * hidden;
 
-    auto rb = lora::RefBranch::open(lora_path, 1.0f);
+    auto rb = lora::RefBranch::open(lora_path, {block_count, hidden, ffn, heads, head_dim}, 1.0f);
     const Safetensors st(lora_path);
 
     cudaStream_t stream = nullptr;

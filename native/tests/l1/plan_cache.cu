@@ -1,6 +1,6 @@
 #include "check.h"
 #include "core/check.h"
-#include "core/config.h"
+#include "models/h3/config.h"
 #include "plan/cache.h"
 #include "test_gpu_utils.h"
 
@@ -73,7 +73,7 @@ int main() {
     cudaStream_t compute = nullptr;
     CUDA_CHECK(cudaStreamCreate(&compute));
 
-    const std::size_t ring_bytes = plan::ReuseCache::slot_bytes(reusable_rows, heads);
+    const std::size_t ring_bytes = plan::ReuseCache::slot_bytes(reusable_rows, heads, model::head_dim);
     const std::size_t h_bytes = std::size_t(reusable_rows) * model::hidden * sizeof(__nv_bfloat16);
     void* ring_dev = nullptr;
     __nv_bfloat16* h_dev = nullptr;
@@ -83,7 +83,7 @@ int main() {
     CUDA_CHECK(cudaMalloc(&err_dev, sizeof(unsigned)));
 
     plan::ReuseCache cache;
-    cache.prepare(blocks, reusable_rows, heads, ring_dev, compute);
+    cache.prepare(blocks, reusable_rows, heads, model::head_dim, model::hidden, ring_dev, compute);
     const std::size_t kv_words = cache.copy_bytes() / sizeof(std::uint32_t);
     const std::size_t h_words = h_bytes / sizeof(std::uint32_t);
 

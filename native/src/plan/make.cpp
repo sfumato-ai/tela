@@ -1,7 +1,6 @@
 #include "plan/plan.h"
 
 #include "core/check.h"
-#include "core/config.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
@@ -68,10 +67,13 @@ void log_spark_fallback(const layout::Layout& layout) {
                   " valid=[" + std::to_string(k_spark_min_sparse_rows) + "," + std::to_string(k_spark_max_sparse_rows) + "]");
 }
 
-int cached_reuse_blocks(const ReuseCache* cache, int reusable, int heads, int max_blocks) {
-  if (!cache || reusable <= 0 || heads <= 0 || max_blocks <= 0) return 0;
-  const std::size_t host = cache->host_bytes(), b_bytes = ReuseCache::boundary_bytes(reusable),
-                    s_bytes = ReuseCache::slot_bytes(reusable, heads);
+int cached_reuse_blocks(const ReuseCache* cache, int reusable, int max_blocks) {
+  if (!cache || reusable <= 0 || cache->heads() <= 0 || cache->head_dim() <= 0 || cache->hidden() <= 0 ||
+      max_blocks <= 0)
+    return 0;
+  const std::size_t host = cache->host_bytes(),
+                    b_bytes = ReuseCache::boundary_bytes(reusable, cache->hidden()),
+                    s_bytes = ReuseCache::slot_bytes(reusable, cache->heads(), cache->head_dim());
   return (host >= b_bytes && s_bytes > 0) ? std::min(max_blocks, int((host - b_bytes) / s_bytes)) : 0;
 }
 
@@ -129,9 +131,9 @@ std::string format_step_mask(std::uint64_t mask, int limit) {
   return out;
 }
 
-int step_reuse_max_blocks(const Settings& settings) {
-  if (settings.reuse_blocks <= 0) return 0;
-  return settings.reuse_adaptive ? std::min(k_adaptive_max_blocks, model::block_count) : settings.reuse_blocks;
+int step_reuse_max_blocks(const Settings& settings, int blocks) {
+  if (settings.reuse_blocks <= 0 || blocks <= 0) return 0;
+  return settings.reuse_adaptive ? std::min(k_adaptive_max_blocks, blocks) : std::min(settings.reuse_blocks, blocks);
 }
 
 }
@@ -203,40 +205,40 @@ void record_ref_cache_perf(const Settings& settings, const layout::Layout& layou
   perf::state().ref_cache = {.active = true, .steps = ref_cache_steps_label(settings, steps), .ref_pct = ref_pct};
 }
 
-int reuse_max_blocks(const Settings& settings) {
-  if (settings.ref_cache == RefCache::on || settings.ref_cache == RefCache::steps) return model::block_count;
-  return step_reuse_max_blocks(settings);
+int reuse_max_blocks(const Settings& settings, int blocks) {
+  if (settings.ref_cache == RefCache::on || settings.ref_cache == RefCache::steps) return blocks;
+  return step_reuse_max_blocks(settings, blocks);
 }
 
-int reuse_max_blocks(const Settings& settings, const layout::Layout& layout) {
-  if (ref_cache_active(settings, layout)) return model::block_count;
-  return step_reuse_max_blocks(settings);
+int reuse_max_blocks(const Settings& settings, const layout::Layout& layout, int blocks) {
+  if (ref_cache_active(settings, layout)) return blocks;
+  return step_reuse_max_blocks(settings, blocks);
 }
 
-int reuse_blocks_for_step(const Settings& settings, int step, int) {
-  if (settings.ref_cache == RefCache::on || settings.ref_cache == RefCache::steps) return model::block_count;
+int reuse_blocks_for_step(const Settings& settings, int step, int, int blocks) {
+  if (settings.ref_cache == RefCache::on || settings.ref_cache == RefCache::steps) return blocks;
   if (settings.reuse_blocks <= 0 || step < settings.reuse_anchor) return 0;
-  if (!settings.reuse_adaptive) return settings.reuse_blocks;
+  if (!settings.reuse_adaptive) return std::min(settings.reuse_blocks, blocks);
   const int rel = step - settings.reuse_anchor;
-  if (rel == 1) return std::min(k_adaptive_step1_blocks, model::block_count);
-  if (rel == 2) return std::min(k_adaptive_step2_blocks, model::block_count);
-  return reuse_max_blocks(settings);
+  if (rel == 1) return std::min(k_adaptive_step1_blocks, blocks);
+  if (rel == 2) return std::min(k_adaptive_step2_blocks, blocks);
+  return reuse_max_blocks(settings, blocks);
 }
 
 int reuse_blocks_for_step(const Settings& settings, const Position& at) {
-  if (at.layout && ref_cache_active(settings, *at.layout)) return model::block_count;
-  return reuse_blocks_for_step(settings, at.step, at.steps);
+  if (at.layout && ref_cache_active(settings, *at.layout)) return at.blocks;
+  return reuse_blocks_for_step(settings, at.step, at.steps, at.blocks);
 }
 
 attn::Rows decide_rows(const Settings& settings, const Position& at) {
   const layout::Layout& layout = *at.layout;
   const int tail = reusable_begin(layout);
   if (ref_cache_active(settings, layout)) {
-    if (at.block >= model::block_count || tail >= layout.rows) return {layout.rows, attn::Reuse::none};
+    if (at.block >= at.blocks || tail >= layout.rows) return {layout.rows, attn::Reuse::none};
     return ref_cache_is_full_step(settings, at.step, at.steps) ? attn::Rows{layout.rows, attn::Reuse::store}
                                                                : attn::Rows{tail, attn::Reuse::load};
   }
-  const int depth = reuse_blocks_for_step(settings, at.step, at.steps);
+  const int depth = reuse_blocks_for_step(settings, at.step, at.steps, at.blocks);
   if (depth <= 0 || at.block >= depth || tail >= layout.rows || at.step < settings.reuse_anchor)
     return {layout.rows, attn::Reuse::none};
   return at.step == settings.reuse_anchor ? attn::Rows{layout.rows, attn::Reuse::store}
@@ -262,7 +264,7 @@ bool should_skip_step(const Settings& settings, int step, int steps, float last_
 Resources open(const Settings& settings) {
   Resources resources;
   if (settings.variant == Variant::spark) resources.reblock_cache = std::make_unique<ReblockCache>();
-  if (reuse_max_blocks(settings) > 0 || settings.ref_cache != RefCache::off) {
+  if (settings.reuse_blocks > 0 || settings.ref_cache != RefCache::off) {
     resources.cache = std::make_unique<ReuseCache>();
     if (settings.reuse_adaptive) resources.adaptive_boundaries = std::make_unique<AdaptiveBoundary>();
   }
@@ -288,12 +290,12 @@ void sync(const Resources& resources) {
   if (resources.reblock_cache) resources.reblock_cache->sync();
 }
 
-std::size_t state_bytes(const Settings& settings, const layout::Layout& layout, int heads) {
+std::size_t state_bytes(const Settings& settings, const layout::Layout& layout, const ModelDims& dims) {
   const bool use_spark = settings.variant == Variant::spark && spark_rows_in_range(layout);
-  std::size_t bytes = dense_state_bytes(layout, heads) + (use_spark ? spark::state_bytes(layout, heads) : 0);
-  if (reuse_max_blocks(settings, layout) > 0) {
+  std::size_t bytes = dense_state_bytes(layout, dims.heads) + (use_spark ? spark::state_bytes(layout, dims.heads) : 0);
+  if (reuse_max_blocks(settings, layout, dims.blocks) > 0) {
     const int reusable = layout.rows - reusable_begin(layout);
-    if (reusable > 0) bytes = round_up(bytes, 256) + ReuseCache::slot_bytes(reusable, heads);
+    if (reusable > 0) bytes = round_up(bytes, 256) + ReuseCache::slot_bytes(reusable, dims.heads, dims.head_dim);
   }
   return bytes;
 }
@@ -302,32 +304,33 @@ std::size_t scratch_bytes(const Settings& settings, const layout::Layout& layout
   return (settings.variant == Variant::spark && spark_rows_in_range(layout)) ? spark::scratch_bytes(layout, heads) : 0;
 }
 
-void begin(const Settings& settings, const layout::Layout& layout, int heads, Resources& resources, void* state,
-           cudaStream_t stream) {
-  const std::vector<std::int32_t> tables = dense::order(layout, heads);
+void begin(const Settings& settings, const layout::Layout& layout, const ModelDims& dims, Resources& resources,
+           void* state, cudaStream_t stream) {
+  const std::vector<std::int32_t> tables = dense::order(layout, dims.heads);
   CUDA_CHECK(cudaMemcpyAsync(state, tables.data(), tables.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
-  std::size_t used = dense_state_bytes(layout, heads);
+  std::size_t used = dense_state_bytes(layout, dims.heads);
   const bool ref_active = ref_cache_active(settings, layout);
   if (settings.variant == Variant::spark) {
     if (spark_rows_in_range(layout)) {
-      spark::begin(layout, heads, static_cast<char*>(state) + used, stream, ref_active);
+      spark::begin(layout, dims.heads, static_cast<char*>(state) + used, stream, ref_active);
       if (!resources.reblock_cache) resources.reblock_cache = std::make_unique<ReblockCache>();
-      resources.reblock_cache->prepare(model::block_count, spark::sparse_rows(layout), heads);
-      used += spark::state_bytes(layout, heads);
+      resources.reblock_cache->prepare(dims.blocks, spark::sparse_rows(layout), dims.heads);
+      used += spark::state_bytes(layout, dims.heads);
     } else {
       log_spark_fallback(layout);
     }
   }
-  const int max_blocks = reuse_max_blocks(settings, layout);
+  const int max_blocks = reuse_max_blocks(settings, layout, dims.blocks);
   const int reusable = max_blocks > 0 ? layout.rows - reusable_begin(layout) : 0;
   if (reusable <= 0) return;
   if (!resources.cache) throw std::runtime_error("plan::begin: reuse enabled without an open ReuseCache");
-  resources.cache->prepare(max_blocks, reusable, heads, static_cast<char*>(state) + round_up(used, 256), stream);
-  const int eff_max = cached_reuse_blocks(resources.cache.get(), reusable, heads, max_blocks);
+  resources.cache->prepare(max_blocks, reusable, dims.heads, dims.head_dim, dims.hidden,
+                           static_cast<char*>(state) + round_up(used, 256), stream);
+  const int eff_max = cached_reuse_blocks(resources.cache.get(), reusable, max_blocks);
   if (!ref_active && settings.reuse_adaptive && eff_max > k_adaptive_step1_blocks) {
     if (!resources.adaptive_boundaries) resources.adaptive_boundaries = std::make_unique<AdaptiveBoundary>();
-    resources.adaptive_boundaries->prepare(ReuseCache::boundary_bytes(reusable),
-                                           std::size_t(reusable) * model::hidden * sizeof(__nv_bfloat16));
+    resources.adaptive_boundaries->prepare(ReuseCache::boundary_bytes(reusable, dims.hidden),
+                                           std::size_t(reusable) * std::size_t(dims.hidden) * sizeof(__nv_bfloat16));
   } else if (resources.adaptive_boundaries) {
     resources.adaptive_boundaries->bytes = 0;
   }
@@ -337,12 +340,12 @@ attn::Rows begin_block(const Settings& settings, const Position& at, Resources& 
                        cudaStream_t stream) {
   attn::Rows rows = decide_rows(settings, at);
   const bool ref_active = ref_cache_active(settings, *at.layout);
-  const int max_blocks = reuse_max_blocks(settings, *at.layout);
+  const int max_blocks = reuse_max_blocks(settings, *at.layout, at.blocks);
   if (max_blocks <= 0 || !resources.cache) return rows;
   const int tail = reusable_begin(*at.layout), reusable = at.layout->rows - tail;
   if (reusable <= 0) return rows;
 
-  const int eff_max = cached_reuse_blocks(resources.cache.get(), reusable, resources.cache->heads(), max_blocks);
+  const int eff_max = cached_reuse_blocks(resources.cache.get(), reusable, max_blocks);
   const auto& ab = resources.adaptive_boundaries;
   const bool use_ab = !ref_active && settings.reuse_adaptive;
   const bool have_ab = use_ab && ab && ab->bytes > 0;
@@ -351,7 +354,7 @@ attn::Rows begin_block(const Settings& settings, const Position& at, Resources& 
   if (eff_max <= 0 || depth <= 0 || at.block >= depth) rows = {at.layout->rows, attn::Reuse::none};
   if (eff_max <= 0) return rows;
 
-  __nv_bfloat16* h_tail = h ? h + std::size_t(tail) * model::hidden : nullptr;
+  __nv_bfloat16* h_tail = h ? h + std::size_t(tail) * std::size_t(resources.cache->hidden()) : nullptr;
   auto boundary_buf = [&](int b) -> void* {
     if (!have_ab || b >= eff_max) return nullptr;
     return b == k_adaptive_step1_blocks ? ab->h24->data() : (b == k_adaptive_step2_blocks ? ab->h30->data() : nullptr);
@@ -388,8 +391,8 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
     if (!resources.cache) throw std::runtime_error("plan::make: reuse load without an open ReuseCache");
     const int reusable = at.layout->rows - reusable_begin(*at.layout);
     const int eff_depth = std::min(reuse_blocks_for_step(settings, at),
-                                   cached_reuse_blocks(resources.cache.get(), reusable, args.heads,
-                                                       reuse_max_blocks(settings, *at.layout)));
+                                   cached_reuse_blocks(resources.cache.get(), reusable,
+                                                       reuse_max_blocks(settings, *at.layout, at.blocks)));
     const __nv_bfloat16* slot = resources.cache->acquire_load(at.block, stream);
     attn::fill_reuse_qkv(attn::source(args, rows.active_rows), rows.active_rows, args.rows, args.heads, slot,
                          const_cast<__nv_bfloat16*>(args.qkv), stream);
@@ -409,7 +412,7 @@ void finish(const Settings&, const Position&, const attn::Plan&, Resources& reso
   if (resources.reblock_cache) resources.reblock_cache->wait_d2h(stream);
 }
 
-bool set(Settings& settings, std::string_view key, std::string_view value) {
+bool set(Settings& settings, std::string_view key, std::string_view value, int max_blocks) {
   std::string k(key);
   std::replace(k.begin(), k.end(), '_', '-');
   auto set_default_reuse = [&](bool enable_adaptive) {
@@ -484,7 +487,8 @@ bool set(Settings& settings, std::string_view key, std::string_view value) {
     else if (!on && settings.step_cache == StepCache::reuse) settings.step_cache = StepCache::off;
   } else if (k == "reuse-blocks") {
     const int n = number<int>(key, value, value);
-    if (n < 0 || n > model::block_count) fail(key, value, "must be in [0, " + std::to_string(model::block_count) + "]");
+    if (n < 0 || (max_blocks > 0 && n > max_blocks))
+      fail(key, value, max_blocks > 0 ? ("must be in [0, " + std::to_string(max_blocks) + "]") : "must be 0 or more");
     settings.reuse_blocks = n;
     settings.reuse_adaptive = false;
     settings.reuse_explicit = n > 0;

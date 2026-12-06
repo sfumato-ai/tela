@@ -143,9 +143,9 @@ int main() {
     }
     expect_throw("two audios", make({{Kind::text, 4}, {Kind::audio, 2}, {Kind::audio, 2}, {Kind::video, 8, 2, 2, 2}}), "at most one");
     expect_throw("no video", make({{Kind::text, 4}, {Kind::audio, 2}}), "exactly one");
-    expect_throw("video before audio", make({{Kind::text, 4}, {Kind::video, 8, 2, 2, 2}, {Kind::audio, 2}}), "out of the order");
-    expect_throw("reference after the video", make({{Kind::text, 4}, {Kind::audio, 2}, {Kind::video, 8, 2, 2, 2}, {Kind::ref_audio, 2}}), "out of the order");
-    expect_throw("keyframe after a reference", make({{Kind::text, 4}, {Kind::ref_img, 4, 1, 2, 2}, {Kind::cond, 4, 1, 2, 2}, {Kind::audio, 2}, {Kind::video, 8, 2, 2, 2}}), "out of the order");
+    expect_throw("video before audio", make({{Kind::text, 4}, {Kind::video, 8, 2, 2, 2}, {Kind::audio, 2}}), "out of the required segment kind order");
+    expect_throw("reference after the video", make({{Kind::text, 4}, {Kind::audio, 2}, {Kind::video, 8, 2, 2, 2}, {Kind::ref_audio, 2}}), "out of the required segment kind order");
+    expect_throw("keyframe after a reference", make({{Kind::text, 4}, {Kind::ref_img, 4, 1, 2, 2}, {Kind::cond, 4, 1, 2, 2}, {Kind::audio, 2}, {Kind::video, 8, 2, 2, 2}}), "out of the required segment kind order");
     expect_throw("odd audio rows", make({{Kind::text, 4}, {Kind::ref_audio, 3}, {Kind::audio, 2}, {Kind::video, 8, 2, 2, 2}}), "odd");
     expect_throw("grid and rows disagree", make({{Kind::text, 4}, {Kind::ref_img, 5, 1, 2, 2}, {Kind::audio, 2}, {Kind::video, 8, 2, 2, 2}}), "has the grid");
     expect_throw("grid on an audio segment", make({{Kind::text, 4}, {Kind::audio, 2, 1, 1, 2}, {Kind::video, 8, 2, 2, 2}}), "has the grid");

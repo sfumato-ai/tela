@@ -46,8 +46,15 @@ struct Settings {
 
 int resolve_qkv_chunk(const Settings& settings, int rows, std::size_t l2_bytes);
 
+struct ModelDims {
+  int blocks = 0;
+  int heads = 0;
+  int head_dim = 0;
+  int hidden = 0;
+};
+
 struct Position {
-  int step = 0, steps = 0, block = 0;
+  int step = 0, steps = 0, block = 0, blocks = 0;
   const layout::Layout* layout = nullptr;
 };
 
@@ -84,10 +91,10 @@ std::string ref_cache_mode_label(const Settings& settings);
 void record_ref_cache_perf(const Settings& settings, const layout::Layout& layout, int steps,
                            const Resources& resources);
 
-int reuse_max_blocks(const Settings& settings);
-int reuse_max_blocks(const Settings& settings, const layout::Layout& layout);
+int reuse_max_blocks(const Settings& settings, int blocks);
+int reuse_max_blocks(const Settings& settings, const layout::Layout& layout, int blocks);
 
-int reuse_blocks_for_step(const Settings& settings, int step, int steps);
+int reuse_blocks_for_step(const Settings& settings, int step, int steps, int blocks);
 int reuse_blocks_for_step(const Settings& settings, const Position& at);
 
 attn::Rows decide_rows(const Settings& settings, const Position& at);
@@ -95,11 +102,11 @@ attn::Rows decide_rows(const Settings& settings, const Position& at);
 bool should_skip_step(const Settings& settings, int step, int steps, float last_rel_l1, bool have_metric,
                       bool have_prev2, int consec_skips, float last_audio_rel_l1 = 0.f, bool check_audio = false);
 
-std::size_t state_bytes(const Settings& settings, const layout::Layout& layout, int heads);
+std::size_t state_bytes(const Settings& settings, const layout::Layout& layout, const ModelDims& dims);
 std::size_t scratch_bytes(const Settings& settings, const layout::Layout& layout, int heads);
 
-void begin(const Settings& settings, const layout::Layout& layout, int heads, Resources& resources, void* state,
-           cudaStream_t stream);
+void begin(const Settings& settings, const layout::Layout& layout, const ModelDims& dims, Resources& resources,
+           void* state, cudaStream_t stream);
 
 attn::Rows begin_block(const Settings& settings, const Position& at, Resources& resources, void* state,
                        __nv_bfloat16* h, cudaStream_t stream);
@@ -110,7 +117,7 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
 void finish(const Settings& settings, const Position& at, const attn::Plan& plan, Resources& resources, void* state,
             __nv_bfloat16* out, cudaStream_t stream);
 
-bool set(Settings& settings, std::string_view key, std::string_view value);
+bool set(Settings& settings, std::string_view key, std::string_view value, int max_blocks);
 
 int warmup_steps(const Settings& settings, int steps);
 
