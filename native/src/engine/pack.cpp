@@ -628,6 +628,7 @@ WindowSchedule resolve_window_schedule(const WindowBlend& blend, int steps, bool
 }
 
 int window_pixel_frames(int latent_t) {
+  if (latent_t <= 0) return 0;
   if (latent_t <= 2) return 5;
   return (latent_t - 2) / 5 * 17 + 5;
 }
@@ -823,31 +824,62 @@ WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audi
   return plan;
 }
 
-std::vector<std::string> split_prompt_for_windows(std::string_view prompt, const WindowPlan& plan) {
+std::vector<WindowPins> plan_window_pins(const WindowPlan& plan, const WindowSchedule& schedule) {
+  std::vector<WindowPins> pins(plan.windows.size());
+  int owned_v = 0, owned_a = 0;
+  for (std::size_t wi = 0; wi < plan.windows.size(); ++wi) {
+    const Window& w = plan.windows[wi];
+    if (schedule.seq_steps > 0 && wi > 0) {
+      const int held_v = std::clamp(owned_v - w.video_begin, 0, w.video_len - 1);
+      pins[wi].video = model::carry_span(held_v, schedule.carry_tokens > 0 ? schedule.carry_tokens : held_v);
+      if (w.audio_len > 0) {
+        const int held_a = std::clamp(owned_a - w.audio_begin, 0, w.audio_len - 1);
+        const int carry_a = schedule.carry_tokens > 0 ? window_audio_ticks(pins[wi].video.len()) : held_a;
+        pins[wi].audio = model::carry_span(held_a, carry_a);
+      }
+    }
+    owned_v = std::max(owned_v, w.video_begin + w.video_len);
+    owned_a = std::max(owned_a, w.audio_begin + w.audio_len);
+  }
+  return pins;
+}
+
+PromptBeats split_prompt_for_windows(std::string_view prompt, const WindowPlan& plan, bool allow_single_pipe) {
   const std::size_t n_win = plan.windows.size();
   if (n_win <= 1 || prompt.empty()) return {};
 
-  const std::string_view sep = (prompt.find(" || ") != std::string_view::npos)
-                                   ? std::string_view(" || ")
-                                   : ((prompt.find('\n') == std::string_view::npos &&
-                                       prompt.find(" | ") != std::string_view::npos)
-                                          ? std::string_view(" | ")
-                                          : std::string_view{});
-  if (sep.empty()) return {};
+  auto is_ws = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  auto next_sep = [&](std::size_t from, bool single_pipe) -> std::pair<std::size_t, std::size_t> {
+    if (single_pipe) {
+      const std::size_t p = prompt.find(" | ", from);
+      return p == std::string_view::npos ? std::pair{p, std::size_t(0)} : std::pair{p, std::size_t(3)};
+    }
+    for (std::size_t i = std::max(from, std::size_t(1)); i + 2 < prompt.size(); ++i)
+      if (prompt[i] == '|' && prompt[i + 1] == '|' && is_ws(prompt[i - 1]) && is_ws(prompt[i + 2]))
+        return {i, std::size_t(2)};
+    return {std::string_view::npos, std::size_t(0)};
+  };
+
+  bool single_pipe = false;
+  if (next_sep(0, false).first == std::string_view::npos) {
+    if (!allow_single_pipe || prompt.find('\n') != std::string_view::npos ||
+        prompt.find('\r') != std::string_view::npos || next_sep(0, true).first == std::string_view::npos)
+      return {};
+    single_pipe = true;
+  }
 
   std::vector<std::string> parts;
-  std::size_t pos = 0;
-  while (pos <= prompt.size()) {
-    const std::size_t next = prompt.find(sep, pos);
-    const std::string_view seg = trim(next == std::string_view::npos ? prompt.substr(pos) : prompt.substr(pos, next - pos));
+  for (std::size_t pos = 0; pos <= prompt.size();) {
+    const auto [at, len] = next_sep(pos, single_pipe);
+    const std::string_view seg = trim(at == std::string_view::npos ? prompt.substr(pos) : prompt.substr(pos, at - pos));
     if (!seg.empty()) parts.push_back(std::string(seg));
-    if (next == std::string_view::npos) break;
-    pos = next + sep.size();
+    if (at == std::string_view::npos) break;
+    pos = at + len;
   }
-  if (parts.size() < 2) return {};
-
-  std::vector<std::string> out(n_win);
-  for (std::size_t wi = 0; wi < n_win; ++wi) out[wi] = parts[std::min(wi, parts.size() - 1)];
+  PromptBeats out{{}, int(parts.size()), true};
+  if (parts.size() < 2) return out;
+  out.texts.resize(n_win);
+  for (std::size_t wi = 0; wi < n_win; ++wi) out.texts[wi] = parts[std::min(wi, parts.size() - 1)];
   return out;
 }
 

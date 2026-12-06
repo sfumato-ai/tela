@@ -347,36 +347,72 @@ int main() {
                          eq(engine::resolve_window_schedule({WindowBlendMode::warmup, 10, 22}, 6, false), {6, 7}),
                      "resolve_window_schedule covers all modes, guide flags, and step counts");
 
-      for (const auto& [total_t, win_f, ov_f, carry_tok] : std::vector<std::tuple<int, int, int, int>>{
-               {92, 124, 39, 2}, {92, 124, 39, 7}, {92, 124, 39, 0}, {77, 124, 90, 2}, {77, 124, 90, 12}}) {
-        const engine::WindowPlan wp = engine::plan_windows(total_t, 0, 0, win_f, ov_f, 0, 32, 32);
+      for (const auto& [total_t, total_a, win_f, ov_f, carry_tok] : std::vector<std::tuple<int, int, int, int, int>>{
+               {92, 0, 124, 39, 2},
+               {92, 518, 124, 39, 2},
+               {92, 518, 124, 39, 7},
+               {92, 518, 124, 39, 0},
+               {77, 433, 124, 90, 2},
+               {77, 433, 124, 90, 12},
+               {72, 405, 192, 39, 2},
+               {387, 2190, 209, 39, 2},
+               {387, 2190, 209, 39, 0}}) {
+        const engine::WindowPlan wp = engine::plan_windows(total_t, total_a, 0, win_f, ov_f, 0, 32, 32);
         check::require(wp.is_windowed(), "schedule test plan is windowed");
-        int owned_v = 0, owned_a = 0, prev_owned_v = 0, prev_pin_beg = 0, prev_pin_end = 0;
+        const auto pins = engine::plan_window_pins(wp, {4, carry_tok});
+        check::require(pins.size() == wp.windows.size() && pins[0].video == model::PinSpan{} && pins[0].audio == model::PinSpan{},
+                       "windows[0] has empty carry pins");
+        int owned_v = 0, owned_a = 0, prev_owned_v = 0, prev_owned_a = 0;
         for (std::size_t wi = 0; wi < wp.windows.size(); ++wi) {
           const auto& w = wp.windows[wi];
-          int pin_beg = 0, pin_end = 0, pin_a = 0;
+          const auto& pv = pins[wi].video;
+          const auto& pa = pins[wi].audio;
           if (wi > 0) {
             const int held_v = std::clamp(owned_v - w.video_begin, 0, w.video_len - 1);
-            const int cv = carry_tok > 0 ? std::min(held_v, carry_tok) : held_v;
-            pin_beg = held_v - cv;
-            pin_end = held_v;
-            if (w.audio_len > 0) pin_a = std::clamp(owned_a - w.audio_begin, 0, w.audio_len - 1);
             const auto& prev = wp.windows[wi - 1];
             const int prev_commit_v = std::clamp(prev_owned_v - prev.video_begin, 0, prev.video_len);
-            const int prev_valid_beg = prev_pin_end > prev_pin_beg ? (prev.video_begin + prev_pin_beg) : (prev.video_begin + prev_commit_v);
-            check::require(pin_beg % 5 == 0 && pin_beg >= 0 && pin_end < w.video_len,
-                           "pin_video_begin aligns mod 5 across regular and uneven final windows");
-            check::require(w.video_begin + pin_beg >= prev_valid_beg && w.video_begin + pin_end <= prev.video_begin + prev.video_len,
-                           "D2D carry pin stays strictly inside previous window valid span");
-            check::require(pin_a == 0, "audio_len==0 yields pin_audio_end==0 cleanly");
+            const int prev_valid_v = !pins[wi - 1].video.empty() ? (prev.video_begin + pins[wi - 1].video.begin)
+                                                                 : (prev.video_begin + prev_commit_v);
+            check::require(pv.begin % 5 == 0 && pv.begin >= 0 && pv.end == held_v && pv.end < w.video_len,
+                           "pin_video aligns mod 5 and terminates at held_v across regular and clamped windows");
+            check::require(w.video_begin + pv.begin >= prev_valid_v && w.video_begin + pv.end <= prev.video_begin + prev.video_len,
+                           "video D2D carry pin stays strictly inside previous window valid span");
+            if (w.audio_len == 0) {
+              check::require(pa == model::PinSpan{}, "audio_len==0 yields empty pin_audio");
+            } else {
+              const int held_a = std::clamp(owned_a - w.audio_begin, 0, w.audio_len - 1);
+              const int want_a_len = carry_tok > 0 ? std::min(held_a, engine::window_audio_ticks(pv.len())) : held_a;
+              const int prev_commit_a = std::clamp(prev_owned_a - prev.audio_begin, 0, prev.audio_len);
+              const int prev_valid_a = !pins[wi - 1].audio.empty() ? (prev.audio_begin + pins[wi - 1].audio.begin)
+                                                                   : (prev.audio_begin + prev_commit_a);
+              check::require(pa.begin == held_a - want_a_len && pa.end == held_a && pa.end < w.audio_len,
+                             "pin_audio matches video carry cap symmetrically on regular and clamped windows");
+              check::require(w.audio_begin + pa.begin >= prev_valid_a && w.audio_begin + pa.end <= prev.audio_begin + prev.audio_len,
+                             "audio D2D carry pin stays strictly inside previous window valid span");
+            }
             prev_owned_v = std::max(prev_owned_v, prev.video_begin + prev.video_len);
+            prev_owned_a = std::max(prev_owned_a, prev.audio_begin + prev.audio_len);
           }
-          prev_pin_beg = pin_beg, prev_pin_end = pin_end;
           owned_v = std::max(owned_v, w.video_begin + w.video_len);
           owned_a = std::max(owned_a, w.audio_begin + w.audio_len);
         }
+        const auto avg_pins = engine::plan_window_pins(wp, {0, carry_tok});
+        for (const auto& p : avg_pins)
+          check::require(p.video == model::PinSpan{} && p.audio == model::PinSpan{}, "seq_steps==0 yields empty pins");
       }
-      std::printf("window warmup schedule: snap_carry_tokens, resolve_window_schedule, mod-5 & D2D containment ok\n");
+      {
+        const engine::WindowPlan wp241 = engine::plan_windows(72, 405, 0, 192, 39, 0, 32, 32);
+        const auto p241 = engine::plan_window_pins(wp241, {4, 2});
+        check::require(wp241.windows.size() == 2 && p241[1].video.len() == 2 && p241[1].audio.len() == 8 &&
+                           p241[1].audio.begin > 200,
+                       "241f clamped 2-window warmup:4:5 trims audio carry to 8 ticks instead of pinning >200 ticks");
+        const engine::WindowPlan wp1314 = engine::plan_windows(387, 2190, 0, 209, 39, 0, 32, 32);
+        const auto p1314 = engine::plan_window_pins(wp1314, {4, 2});
+        check::require(wp1314.windows.size() == 8 && p1314.back().video.len() == 2 && p1314.back().audio.len() == 8 &&
+                           p1314.back().audio.begin > 150,
+                       "1314f clamped 8-window warmup:4:5 trims last-window audio carry to 8 ticks");
+      }
+      std::printf("window warmup schedule: snap_carry_tokens, resolve_window_schedule, symmetric video+audio carry ok\n");
     }
 
     const auto file = check::data("p01/crush-05mp/request.safetensors");
@@ -631,16 +667,50 @@ int main() {
       }
 
       const engine::WindowPlan p2 = engine::plan_windows(42, 235, 0, 90, 0, gb24, 46, 82);
-      check::require(p2.windows.size() == 2, "141f with W=90 -> 2 windows");
-      check::require(engine::split_prompt_for_windows("Plain unsplit prompt without delimiters", p2).empty(),
+      const engine::WindowPlan p3 = engine::plan_windows(57, 320, 0, 90, 0, gb24, 46, 82);
+      check::require(p2.windows.size() == 2 && p3.windows.size() == 3, "2-window and 3-window plans");
+      const auto plain_split = engine::split_prompt_for_windows("Plain unsplit prompt without delimiters", p2);
+      check::require(plain_split.texts.empty() && plain_split.beat_count == 0 && !plain_split.had_separator,
                      "plain prompt returns empty (shared prompt fast path)");
       const auto pipe_split = engine::split_prompt_for_windows("Window one action | Window two action", p2);
-      check::require(pipe_split.size() == 2 && pipe_split[0] == "Window one action" && pipe_split[1] == "Window two action",
-                     "pipe-delimited prompt splits 1:1 across windows");
-      const auto dbl_split = engine::split_prompt_for_windows("Line1\nWin one || Line2\nWin two", p2);
-      check::require(dbl_split.size() == 2 && dbl_split[0] == "Line1\nWin one" && dbl_split[1] == "Line2\nWin two",
-                     "double-pipe splits multiline prompts cleanly");
-      check::require(engine::split_prompt_for_windows("Line1\n(at 0.5 s) A | B\n(at 4.0 s) C", p2).empty(),
+      check::require(pipe_split.had_separator && pipe_split.beat_count == 2 && pipe_split.texts.size() == 2 &&
+                         pipe_split.texts[0] == "Window one action" && pipe_split.texts[1] == "Window two action",
+                     "single-line pipe-delimited prompt splits 1:1 across windows");
+      check::require(!engine::split_prompt_for_windows("Window one action | Window two action", p2, false).had_separator,
+                     "single-line pipe is disabled when allow_single_pipe=false");
+      const auto dbl_split = engine::split_prompt_for_windows("Line1\nWin one || Line2\nWin two", p2, false);
+      check::require(dbl_split.had_separator && dbl_split.beat_count == 2 && dbl_split.texts.size() == 2 &&
+                         dbl_split.texts[0] == "Line1\nWin one" && dbl_split.texts[1] == "Line2\nWin two",
+                     "space-padded double-pipe splits multiline prompts cleanly");
+      const auto nl_split = engine::split_prompt_for_windows("Line1\nWin one\n\n||\n\nLine2\nWin two", p2, false);
+      check::require(nl_split.had_separator && nl_split.beat_count == 2 && nl_split.texts.size() == 2 &&
+                         nl_split.texts[0] == "Line1\nWin one" && nl_split.texts[1] == "Line2\nWin two",
+                     "newline-surrounded || splits multiline prompts cleanly");
+      const auto crlf_split = engine::split_prompt_for_windows("Win one\r\n||\r\nWin two", p2, false);
+      check::require(crlf_split.had_separator && crlf_split.beat_count == 2 && crlf_split.texts.size() == 2 &&
+                         crlf_split.texts[0] == "Win one" && crlf_split.texts[1] == "Win two",
+                     "CRLF-surrounded || splits cleanly");
+      const auto bracket_split =
+          engine::split_prompt_for_windows("[ref | beat 1]\nLine 1\n\n||\n\n[ref | beat 3]\nLine 2", p2);
+      check::require(bracket_split.had_separator && bracket_split.beat_count == 2 && bracket_split.texts.size() == 2 &&
+                         bracket_split.texts[0] == "[ref | beat 1]\nLine 1" &&
+                         bracket_split.texts[1] == "[ref | beat 3]\nLine 2",
+                     "multiline prompt with [ref | beat 3] splits on || only, never single |");
+      const auto too_many = engine::split_prompt_for_windows("Beat A\n\n||\n\nBeat B\n\n||\n\nBeat C", p2);
+      check::require(too_many.had_separator && too_many.beat_count == 3 && too_many.texts.size() == 2 &&
+                         too_many.texts[0] == "Beat A" && too_many.texts[1] == "Beat B",
+                     "excess beats report beat_count > windows and drop trailing beat");
+      const auto too_few = engine::split_prompt_for_windows("Beat A\n\n||\n\nBeat B", p3);
+      check::require(too_few.had_separator && too_few.beat_count == 2 && too_few.texts.size() == 3 &&
+                         too_few.texts[0] == "Beat A" && too_few.texts[1] == "Beat B" && too_few.texts[2] == "Beat B",
+                     "fewer beats report beat_count < windows and repeat last beat");
+      const auto bare_dbl = engine::split_prompt_for_windows("Beat A||Beat B", p2);
+      check::require(!bare_dbl.had_separator && bare_dbl.texts.empty(),
+                     "bare || without whitespace does not split");
+      const auto one_beat = engine::split_prompt_for_windows("Beat A\n||\n   ", p2);
+      check::require(one_beat.had_separator && one_beat.beat_count == 1 && one_beat.texts.empty(),
+                     "separator with only 1 non-empty beat reports had_separator and empty texts");
+      check::require(engine::split_prompt_for_windows("Line1\n(at 0.5 s) A | B\n(at 4.0 s) C", p2).texts.empty(),
                      "multiline prompt without || is never silently rewritten");
 
       const int long_f = 175, long_t = 52;

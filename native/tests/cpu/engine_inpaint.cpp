@@ -266,18 +266,23 @@ void test_pack_and_modulation_invariants() {
   p0.video_begin = 0; p0.video_len = 7; p0.audio_begin = 0; p0.audio_len = 20;
   p1.layout = req.layout;
   p1.video_begin = 0; p1.video_len = 7; p1.audio_begin = 0; p1.audio_len = 20;
-  p1.pin_video_begin = 2; p1.pin_video_end = 4; p1.pin_audio_end = 5;
+  p1.pin_video = {2, 4};
+  p1.pin_audio = {3, 8};
   const std::vector<model::ContextWindow> warmup_pair = {p0, p1};
   const model::Request avg_req = model::make_window_request(unmasked, warmup_pair, 0);
   check::require(avg_req.mask_video.empty() && avg_req.mask_audio.empty(),
                  "make_window_request(seq_steps=0) keeps mask_video and mask_audio empty");
   const model::Request wu_req = model::make_window_request(unmasked, warmup_pair, 2);
-  const model::Modulation p1_mod = model::assign_modulation(model::make_window_request(unmasked, p1), unmasked.sigmas[0]);
+  const model::Request p1_req = model::make_window_request(unmasked, p1);
+  check::require(p1_req.mask_audio[0] == 1.f && p1_req.mask_audio[2] == 1.f && p1_req.mask_audio[3] == 0.f &&
+                     p1_req.mask_audio[7] == 0.f && p1_req.mask_audio[8] == 1.f && p1_req.mask_audio[19] == 1.f,
+                 "make_window_request pins interior audio span [pin_audio.begin, pin_audio.end) only");
+  const model::Modulation p1_mod = model::assign_modulation(p1_req, unmasked.sigmas[0]);
   check::require(!wu_req.mask_video.empty() && !wu_req.mask_audio.empty(),
                  "make_window_request(seq_steps>0) allocates masks even when windows[0] is best without pins");
   check::require(wu_req.min_ranges >= int(p1_mod.ranges.size()) && wu_req.min_timesteps >= int(p1_mod.timesteps.size()) &&
                      wu_req.force_video_head_t,
-                 "make_window_request(seq_steps>0) captures 3-range Phase 1 carry modulation maxima");
+                 "make_window_request(seq_steps>0) captures 3-range Phase 1 video + audio carry modulation maxima");
 }
 
 }

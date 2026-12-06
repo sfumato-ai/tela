@@ -693,16 +693,30 @@ std::vector<Prompt> encode_window_prompts(h3_engine& e, RenderState& s, Codecs& 
                                           const ConditioningResult& cond, h3_outputs& out) {
   std::vector<Prompt> win_prompts;
   if (cond.has_guide || !s.eff.prompt) return win_prompts;
-  if (e.options.is_window_rope_global && std::string_view(s.eff.prompt).find(" || ") == std::string_view::npos) return win_prompts;
-  const std::vector<std::string> split_texts = split_prompt_for_windows(s.eff.prompt, s.wplan);
-  if (split_texts.size() != s.wplan.windows.size()) return win_prompts;
+  const std::string_view prompt_sv(s.eff.prompt);
+  const PromptBeats beats = split_prompt_for_windows(prompt_sv, s.wplan, !e.options.is_window_rope_global);
+  const int n_win = int(s.wplan.windows.size());
+  if (!beats.had_separator && prompt_sv.find("||") != std::string_view::npos) {
+    std::fprintf(stderr,
+                 "tela: warning: prompt contains `||` without surrounding whitespace; using the full prompt for all %d windows (put spaces or newlines around `||` to split beats).\n",
+                 n_win);
+  } else if (beats.had_separator && beats.beat_count < 2) {
+    std::fprintf(stderr,
+                 "tela: warning: prompt beat separator produced only %d non-empty beat; using the full prompt for all %d windows.\n",
+                 beats.beat_count, n_win);
+  } else if (beats.beat_count > 0 && beats.beat_count != n_win) {
+    std::fprintf(stderr, "tela: warning: prompt has %d beats for %d context windows (%s).\n", beats.beat_count, n_win,
+                 beats.beat_count > n_win ? "trailing beats will be dropped"
+                                          : "last beat will repeat for remaining windows");
+  }
+  if (beats.texts.size() != s.wplan.windows.size()) return win_prompts;
 
   const auto sp_t0 = Clock::now();
-  win_prompts.reserve(split_texts.size());
+  win_prompts.reserve(beats.texts.size());
   Geometry wp_geom = s.geometry;
   wp_geom.guide_frames = std::min(wp_geom.guide_frames, window_pixel_frames(s.wplan.window_t));
   ensure_vram(e, codecs.encode_scratch_bytes(wp_geom, true, false, false, false, false), std::size_t(512) << 20);
-  for (const std::string& wp_str : split_texts) {
+  for (const std::string& wp_str : beats.texts) {
     h3_inputs wp_in = s.eff;
     wp_in.prompt = wp_str.c_str();
     win_prompts.push_back(codecs.encode_prompt(
@@ -884,27 +898,14 @@ void pack_dit_request(h3_engine& e, RenderState& s, Codecs& codecs, const Condit
                          : " Consider --quant dit=w4a8 with an INT4/W4A4 checkpoint (~11.8 GB) or lower --size/--frames for single-pass.");
   }
 
+  const std::vector<WindowPins> pins = plan_window_pins(s.wplan, s.window_schedule);
   s.ctx_windows.reserve(s.wplan.windows.size());
-  int owned_v = 0, owned_a = 0;
   for (std::size_t wi = 0; wi < s.wplan.windows.size(); ++wi) {
     const auto& w = s.wplan.windows[wi];
-    int pin_v_beg = 0, pin_v_end = 0, pin_a_end = 0;
-    if (s.window_schedule.seq_steps > 0 && wi > 0) {
-      const int held_v = std::clamp(owned_v - w.video_begin, 0, w.video_len - 1);
-      const int carry_v = s.window_schedule.carry_tokens > 0
-                              ? std::min(held_v, s.window_schedule.carry_tokens)
-                              : held_v;
-      pin_v_beg = held_v - carry_v;
-      pin_v_end = held_v;
-      if (w.audio_len > 0)
-        pin_a_end = std::clamp(owned_a - w.audio_begin, 0, w.audio_len - 1);
-    }
-    owned_v = std::max(owned_v, w.video_begin + w.video_len);
-    owned_a = std::max(owned_a, w.audio_begin + w.audio_len);
     s.ctx_windows.push_back({std::move(s.wpacked.windows[wi].layout), std::move(s.wpacked.windows[wi].cond_video),
                              std::move(s.wpacked.windows[wi].cond_audio), w.video_begin, w.video_len,
                              w.audio_begin, w.audio_len, w.video_weights, w.audio_weights,
-                             std::move(s.wpacked.windows[wi].text), pin_v_beg, pin_v_end, pin_a_end});
+                             std::move(s.wpacked.windows[wi].text), pins[wi].video, pins[wi].audio});
   }
   const auto& br = s.wpacked.base_request;
   s.request.video_t = br.video_t, s.request.video_h = br.video_h, s.request.video_w = br.video_w;

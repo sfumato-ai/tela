@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/stages.h"
+#include "models/h3/dit_sampler.h"
 
 #include <cstddef>
 #include <vector>
@@ -60,7 +61,19 @@ WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audi
                         int window_frames, int window_overlap, std::size_t effective_vram_budget,
                         int video_h, int video_w);
 
-std::vector<std::string> split_prompt_for_windows(std::string_view prompt, const WindowPlan& plan);
+struct WindowPins {
+  model::PinSpan video;
+  model::PinSpan audio;
+};
+
+struct PromptBeats {
+  std::vector<std::string> texts;
+  int beat_count = 0;
+  bool had_separator = false;
+};
+
+std::vector<WindowPins> plan_window_pins(const WindowPlan& plan, const WindowSchedule& schedule);
+PromptBeats split_prompt_for_windows(std::string_view prompt, const WindowPlan& plan, bool allow_single_pipe = true);
 
 WindowPackContext pack_windows(const Encoded& encoded, const h3_inputs& inputs, const PackSettings& settings,
                                const WindowPlan& plan, bool is_window_rope_global,

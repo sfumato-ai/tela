@@ -6,6 +6,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <span>
 #include <vector>
 
@@ -22,6 +23,20 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
 void step_euler(const Request& request, const Latents& latents, int step, const float* denoised, float* x,
                 cudaStream_t stream);
 
+struct PinSpan {
+  int begin = 0;
+  int end = 0;
+
+  bool empty() const noexcept { return end <= begin; }
+  int len() const noexcept { return end - begin; }
+  bool operator==(const PinSpan&) const noexcept = default;
+};
+
+inline PinSpan carry_span(int held, int carry) noexcept {
+  const int n = std::clamp(carry, 0, held);
+  return {held - n, held};
+}
+
 struct ContextWindow {
   layout::Layout layout;
   std::vector<float> cond_video;
@@ -31,9 +46,8 @@ struct ContextWindow {
   std::vector<float> video_weights;
   std::vector<float> audio_weights;
   std::vector<__nv_bfloat16> text;
-  int pin_video_begin = 0;
-  int pin_video_end = 0;
-  int pin_audio_end = 0;
+  PinSpan pin_video;
+  PinSpan pin_audio;
 };
 
 Request make_window_request(const Request& base, const ContextWindow& win);
