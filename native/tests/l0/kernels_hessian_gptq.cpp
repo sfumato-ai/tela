@@ -646,6 +646,8 @@ void test_synthetic_engine_and_guards(cudaStream_t stream) {
     CUDA_CHECK(cudaMemcpyAsync(d_h, h_indef.data(), std::size_t(k) * k * sizeof(double), cudaMemcpyHostToDevice, stream));
     const CholeskyResult r = eng.cholesky_lower_f64(d_h, d_l, k, 0.01, stream);
     check::require(r.damping_used >= 0.029, "cholesky retry damping must escalate above 0.01");
+    const CholeskyResult r0 = eng.cholesky_lower_f64(d_h, d_l, k, 0.0, stream);
+    check::require(r0.damping_used >= 0.049, "zero-base cholesky fallback must escalate past BF16-Gram rounding noise");
   }
 
   std::mt19937 rng(123);

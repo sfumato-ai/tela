@@ -1095,11 +1095,12 @@ CholeskyResult Engine::cholesky_lower_f64(const double* h_dev, double* l_dev, in
   diag_mean_f64_kernel<<<1, k_threads, 0, stream>>>(h_dev, k, d_scalar_f64_);
   CUDA_CHECK(cudaGetLastError());
 
-  static constexpr double k_retry_mult[5] = {1.0, 3.0, 10.0, 30.0, 100.0};
+  static constexpr double k_retry_mult[8] = {1.0, 3.0, 10.0, 30.0, 100.0, 300.0, 1000.0, 3000.0};
+  static constexpr double k_zero_retry_damp[8] = {0.0, 1e-4, 1e-3, 1e-2, 5e-2, 2.5e-1, 1.0, 3.0};
   const double start_damp = (base_damping >= 0.0) ? base_damping : 0.01;
 
-  for (int attempt = 0; attempt < 5; ++attempt) {
-    const double damp = (start_damp == 0.0 && attempt > 0) ? (1e-6 * k_retry_mult[attempt]) : (start_damp * k_retry_mult[attempt]);
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    const double damp = (start_damp == 0.0) ? k_zero_retry_damp[attempt] : (start_damp * k_retry_mult[attempt]);
     copy_add_diag_f64_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
         h_dev, l_dev, k, damp, d_scalar_f64_);
     CUDA_CHECK(cudaMemsetAsync(d_failed_, 0, sizeof(int), stream));
