@@ -25,7 +25,7 @@ extern "C" {
 #endif
 
 #define H3_VERSION "0.4.35"
-#define H3_ABI_VERSION 2u
+#define H3_ABI_VERSION 3u
 
 typedef struct h3_engine h3_engine;
 
@@ -35,6 +35,15 @@ typedef struct h3_picture {
   int width, height;
   double megapixels;  // 0 = default (output pixel area or sheet_megapixels)
 } h3_picture;
+
+typedef struct h3_video {
+  const uint8_t* rgb;
+  int frames, width, height;
+  float fps;
+  double megapixels;
+  const float* audio;
+  int audio_samples, audio_rate, audio_channels;
+} h3_video;
 
 // One render's raw inputs, decoded by the caller (the CLI decodes mp4/png/wav). Preparing them (drawing the guide,
 // building the sheet) is the caller's job, not the engine's.
@@ -54,6 +63,8 @@ typedef struct {
   int sheet_count;
   const char* prompt_neg;  // optional negative prompt for CFG (NULL = none)
   float cfg_scale;         // <= 1.0 disables CFG (default 0)
+  const struct h3_video* guides;
+  int guide_count;
 } h3_inputs;
 
 // Engine-owned until the next h3_render or h3_close.
@@ -137,6 +148,7 @@ H3_API int h3_preview_mode(const h3_engine* engine);
 H3_API uint32_t h3_abi_version(void);
 H3_API size_t h3_outputs_bytes(void);
 H3_API size_t h3_picture_bytes(void);
+H3_API size_t h3_video_bytes(void);
 H3_API h3_engine* h3_open_ex(const char* const* options, int count, h3_progress_fn fn, void* ctx);
 H3_API int h3_free_vram(h3_engine* engine);
 H3_API int h3_quantize_checkpoint(const char* const* options, int count, const char* out_path,

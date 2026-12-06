@@ -17,7 +17,7 @@ struct Encoders {
       prepare;
   std::function<Prompt(const h3_inputs&, const Geometry&)> prompt;
   std::function<std::vector<Sheet>(const h3_inputs&, const Geometry&)> sheets;
-  std::function<Guide(const h3_inputs&, const Geometry&)> guide;
+  std::function<std::vector<Guide>(const h3_inputs&, const Geometry&)> guides;
   std::function<Sound(const h3_inputs&, const Geometry&)> sound;
   std::function<std::vector<Keyframe>(const KeyframeInputs&, const Geometry&)> keyframes;
 };
@@ -41,6 +41,7 @@ class Cache {
   using Digest = std::array<std::uint8_t, 32>;
   std::array<Digest, piece_count> compute_piece_digests(const h3_inputs& in, const Geometry& g,
                                                         const std::vector<h3_picture>& pics,
+                                                        const std::vector<h3_video>& guides_in,
                                                         const KeyframeInputs* kf) const;
   std::array<double, piece_count> load_or_encode_pieces(const h3_inputs& in, const Geometry& g,
                                                         const KeyframeInputs* kf,

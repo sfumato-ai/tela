@@ -46,7 +46,8 @@ std::size_t picture_bytes(int width, int height) { return std::size_t(width) * h
 }
 
 std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
-    const h3_inputs& in, const Geometry& g, const std::vector<h3_picture>& pics, const KeyframeInputs* kf) const {
+    const h3_inputs& in, const Geometry& g, const std::vector<h3_picture>& pics,
+    const std::vector<h3_video>& guides_in, const KeyframeInputs* kf) const {
   std::array<Digest, piece_count> wanted{};
   Sha256 sh, gd, sd, kh;
   sh.update_len_str(identity_).update_val(pics.size());
@@ -58,20 +59,29 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
   wanted[sheet] = sh.digest();
 
   const std::uint8_t is_remake = g.is_remake ? 1 : 0;
-  const std::size_t guide_rgb_bytes =
-      (g.guide_frames > 0 && in.guide) ? std::size_t(g.guide_frames) * picture_bytes(in.guide_width, in.guide_height) : 0;
-  gd.update_len_str(identity_).update_val(is_remake).update_val(g.guide_frames).update_val(g.guide_feed_width)
-    .update_val(g.guide_feed_height).update_val(g.guide_width).update_val(g.guide_height)
-    .update_val(in.guide_width).update_val(in.guide_height);
-  if (guide_rgb_bytes > 0) hash_bulk(gd, in.guide, guide_rgb_bytes);
+  gd.update_len_str(identity_).update_val(is_remake).update_val(g.guides.size());
+  for (std::size_t i = 0; i < g.guides.size(); ++i) {
+    const GuideGeometry& gg = g.guides[i];
+    const h3_video& v = guides_in[i];
+    gd.update_val(gg.frames).update_val(gg.feed_width).update_val(gg.feed_height)
+      .update_val(gg.width).update_val(gg.height).update_val(v.width).update_val(v.height);
+    const std::size_t rgb_bytes =
+        (gg.frames > 0 && v.rgb) ? std::size_t(gg.frames) * picture_bytes(v.width, v.height) : 0;
+    if (rgb_bytes > 0) hash_bulk(gd, v.rgb, rgb_bytes);
+  }
   wanted[guide] = gd.digest();
 
-  const std::size_t audio_bytes =
-      (in.audio && g.sound_cut > 0) ? std::size_t(g.sound_cut) * std::max(0, in.audio_channels) * sizeof(float) : 0;
-  sd.update_len_str(identity_).update_val(is_remake).update_val(g.audio_t).update_val(g.reference_t)
-    .update_val(g.reference_offset).update_val(g.sound_cut).update_val(g.sound_samples)
-    .update_val(in.audio_rate).update_val(in.audio_channels);
-  if (audio_bytes > 0) hash_bulk(sd, in.audio, audio_bytes);
+  auto hash_audio = [&](const AudioGeometry& ag, const float* pcm, int rate, int channels) {
+    sd.update_val(ag.cut).update_val(ag.samples).update_val(ag.reference_t).update_val(ag.reference_offset)
+      .update_val(rate).update_val(channels);
+    const std::size_t bytes = (pcm && ag.cut > 0) ? std::size_t(ag.cut) * std::max(0, channels) * sizeof(float) : 0;
+    if (bytes > 0) hash_bulk(sd, pcm, bytes);
+  };
+  sd.update_len_str(identity_).update_val(is_remake).update_val(g.audio_t).update_val(g.target_audio_samples)
+    .update_val(g.guides.size());
+  for (std::size_t i = 0; i < g.guides.size(); ++i)
+    hash_audio(g.guides[i].audio, guides_in[i].audio, guides_in[i].audio_rate, guides_in[i].audio_channels);
+  hash_audio(g.standalone_audio, in.audio, in.audio_rate, in.audio_channels);
   wanted[sound] = sd.digest();
 
   const std::uint8_t has_first = g.has_first_frame ? 1 : 0;
@@ -90,10 +100,15 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
   }
   wanted[keyframes] = kh.digest();
 
-  const std::uint8_t has_soundtrack = (!g.is_remake && in.audio != nullptr && g.sound_cut > 0) ? 1 : 0;
   Sha256 pr;
-  pr.update_len_str(identity_).update_val(is_remake).update_len_str(in.prompt).update_val(has_soundtrack)
-    .update_val(g.width).update_val(g.height).update_val(g.frames);
+  pr.update_len_str(identity_).update_val(is_remake).update_len_str(in.prompt)
+    .update_val(g.width).update_val(g.height).update_val(g.frames).update_val(g.guides.size());
+  for (std::size_t i = 0; i < g.guides.size(); ++i) {
+    const std::uint8_t has_st = (!g.is_remake && guides_in[i].audio != nullptr && g.guides[i].audio.cut > 0) ? 1 : 0;
+    pr.update_val(has_st);
+  }
+  const std::uint8_t has_sa = (!g.is_remake && in.audio != nullptr && g.standalone_audio.cut > 0) ? 1 : 0;
+  pr.update_val(has_sa);
   if (g.is_remake) pr.update_val(pics.size() + std::size_t(g.visual_refmod_count));
   else pr.update_val(wanted[sheet]).update_val(wanted[guide]).update_val(wanted[keyframes]);
   wanted[prompt] = pr.digest();
@@ -125,10 +140,10 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
         }
         break;
       case guide:
-        if (!need_piece[guide]) { encoded_.guide = {}; }
+        if (!need_piece[guide]) { encoded_.guides.clear(); }
         else {
-          if (!encoders_.guide) throw std::runtime_error("cache: guide encoder is not bound");
-          encoded_.guide = encoders_.guide(in, g);
+          if (!encoders_.guides) throw std::runtime_error("cache: guide encoder is not bound");
+          encoded_.guides = encoders_.guides(in, g);
         }
         break;
       case sound:
@@ -196,8 +211,12 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
 
 Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_bypass, const KeyframeInputs* kf) {
   const std::vector<h3_picture> pics = input_sheets(in);
+  const std::vector<h3_video> guides_in = g.guides.empty() ? std::vector<h3_video>{} : input_guides(in);
   if (!in.prompt) throw std::runtime_error("cache: the prompt is required");
-  if (g.guide_frames > 0 && !in.guide) throw std::runtime_error("cache: guide pixels are NULL with positive guide_frames");
+  if (guides_in.size() != g.guides.size()) throw std::runtime_error("cache: guide count does not match geometry");
+  for (std::size_t i = 0; i < guides_in.size(); ++i)
+    if (g.guides[i].frames > 0 && !guides_in[i].rgb)
+      throw std::runtime_error("cache: guide pixels are NULL with positive guide_frames");
   if (pics.size() != g.sheets.size()) throw std::runtime_error("cache: sheet count does not match geometry");
   for (std::size_t i = 0; i < pics.size(); ++i)
     if (!pics[i].rgb || pics[i].width <= 0 || pics[i].height <= 0)
@@ -210,13 +229,13 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
   std::array<bool, piece_count> cached{};
   std::array<Digest, piece_count> wanted{};
   if (!is_bypass) {
-    wanted = compute_piece_digests(in, g, pics, kf);
+    wanted = compute_piece_digests(in, g, pics, guides_in, kf);
     for (int p = 0; p < piece_count; ++p) cached[p] = keys_[p] && *keys_[p] == wanted[p];
   }
 
   const bool has_sheets = !pics.empty();
-  const bool has_guide = g.guide_frames > 0 && in.guide != nullptr;
-  const bool has_sound = g.is_remake ? (g.audio_t > 0 && g.sound_samples > 0) : (in.audio != nullptr && g.sound_cut > 0);
+  const bool has_guide = !g.guides.empty();
+  const bool has_sound = g.is_remake ? (g.audio_t > 0 && g.target_audio_samples > 0) : g.has_any_audio();
   const bool has_keyframes = g.has_keyframes();
   const std::array<bool, piece_count> need_piece = {true, has_sheets, has_guide, has_sound, has_keyframes};
   const bool miss_prompt = !cached[prompt];

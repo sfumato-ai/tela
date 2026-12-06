@@ -23,6 +23,13 @@
 
 namespace h3::engine {
 
+inline constexpr int k_max_guides = 16;
+
+struct AudioRef {
+  const float* pcm = nullptr;
+  int samples = 0, rate = 0, channels = 0;
+};
+
 struct Prompt {
   std::vector<__nv_bfloat16> states;
   std::vector<std::uint8_t> tags;
@@ -46,12 +53,17 @@ struct Guide {
 };
 struct GazeSet {
   std::vector<Gaze> sheets;
-  Gaze guide;
+  std::vector<Gaze> guides;
+};
+struct AudioTrack {
+  std::vector<float> latent;
+  int steps = 0;
+  bool empty() const noexcept { return steps <= 0 || latent.empty(); }
 };
 struct Sound {
-  std::vector<float> reference;
-  std::vector<float> target;
-  int reference_t = 0, target_t = 0;
+  std::vector<AudioTrack> guide_refs;
+  AudioTrack standalone_ref;
+  AudioTrack target;
 };
 struct Keyframe {
   int frame_index = 0;
@@ -84,7 +96,7 @@ struct Encoded {
   Prompt prompt_neg;
   Sheet sheet;
   std::vector<Sheet> sheets;
-  Guide guide;
+  std::vector<Guide> guides;
   Sound sound;
   std::vector<Keyframe> keyframes;
   Canvas canvas;
@@ -131,6 +143,18 @@ struct PackSettings {
   bool is_facefix = false;
 };
 
+struct AudioGeometry {
+  int cut = 0, samples = 0;
+  int reference_t = 0, reference_offset = 0;
+};
+
+struct GuideGeometry {
+  int frames = 0;
+  int width = 0, height = 0;
+  int feed_width = 0, feed_height = 0;
+  AudioGeometry audio;
+};
+
 struct SheetGeometry {
   int width = 0, height = 0;
   int vision_width = 0, vision_height = 0;
@@ -139,8 +163,7 @@ struct SheetGeometry {
 struct Geometry {
   int width = 0, height = 0, frames = 0;
   int video_t = 0, audio_t = 0;
-  int guide_frames = 0, guide_width = 0, guide_height = 0;
-  int guide_feed_width = 0, guide_feed_height = 0;
+  std::vector<GuideGeometry> guides;
   int sheet_width = 0, sheet_height = 0;
   std::vector<SheetGeometry> sheets;
   bool has_first_frame = false;
@@ -148,13 +171,28 @@ struct Geometry {
   bool is_remake = false;
   int visual_refmod_count = 0;
   std::vector<int> pins;
-  int sound_cut = 0, sound_samples = 0;
-  int reference_t = 0, reference_offset = 0;
+  AudioGeometry standalone_audio;
+  int target_audio_samples = 0;
 
-  bool has_keyframes() const { return has_first_frame || has_last_frame || !pins.empty(); }
+  bool has_guides() const noexcept { return !guides.empty(); }
+  bool has_keyframes() const noexcept { return has_first_frame || has_last_frame || !pins.empty(); }
+  const AudioGeometry& forced_audio() const noexcept { return guides.size() == 1 ? guides[0].audio : standalone_audio; }
+  int total_ref_audio_t() const noexcept {
+    int total = standalone_audio.reference_t;
+    for (const GuideGeometry& gg : guides) total += gg.audio.reference_t;
+    return total;
+  }
+  bool has_any_audio() const noexcept {
+    if (standalone_audio.cut > 0) return true;
+    for (const GuideGeometry& gg : guides)
+      if (gg.audio.cut > 0) return true;
+    return false;
+  }
 };
 
 std::vector<h3_picture> input_sheets(const h3_inputs& inputs);
+std::vector<h3_video> input_guides(const h3_inputs& inputs);
+AudioRef forced_audio_source(const h3_inputs& inputs);
 
 Geometry geometry(const h3_inputs& inputs, const PackSettings& settings, const KeyframeInputs* keyframes = nullptr);
 
@@ -242,7 +280,7 @@ class Codecs {
   std::vector<Sheet> encode_sheets(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   std::vector<Keyframe> encode_keyframes(const KeyframeInputs& keyframes, const Geometry& geometry, Arena& arena,
                                          cudaStream_t stream);
-  Guide encode_guide(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
+  std::vector<Guide> encode_guides(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   std::vector<float> encode_canvas(const std::uint8_t* rgb, int frames, int height, int width, Arena& arena,
                                    cudaStream_t stream);
   std::size_t canvas_encode_scratch_bytes(int frames, int height, int width) const;

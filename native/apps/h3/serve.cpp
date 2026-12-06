@@ -183,8 +183,8 @@ std::pair<std::uint64_t, std::uint64_t> query_vram_mb(int device) {
 
 struct ParsedRefs {
   std::vector<SheetRef> sheets;
-  fs::path guide, audio;
-  std::vector<std::string> extra_options;
+  std::vector<GuideRef> guides;
+  fs::path audio;
 };
 
 ParsedRefs parse_refs(const std::vector<std::string>& refs) {
@@ -192,11 +192,8 @@ ParsedRefs parse_refs(const std::vector<std::string>& refs) {
   for (const std::string& spec : refs) {
     const ParsedRef ref = parse_ref_spec(spec);
     if (ref.kind == RefKind::image) out.sheets.push_back({ref.path, ref.mp});
-    else if (ref.kind == RefKind::video) {
-      if (!out.guide.empty()) throw std::runtime_error("request accepts at most one guide video");
-      out.guide = ref.path;
-      if (!ref.guide_mp_text.empty()) out.extra_options.push_back("guide_megapixels=" + ref.guide_mp_text);
-    } else out.audio = ref.path;
+    else if (ref.kind == RefKind::video) out.guides.push_back({ref.path, ref.mp});
+    else out.audio = ref.path;
   }
   return out;
 }
@@ -245,7 +242,6 @@ RenderResult execute_render(ServerState& st, const RenderJob& job, const Progres
   try {
     engine::validate_video_encode(encode);
     refs = parse_refs(job.refs);
-    eff_options.insert(eff_options.end(), refs.extra_options.begin(), refs.extra_options.end());
     if (!job.size.empty()) apply_size_spec(job.size, width, height, eff_options, "size");
     if ((width != 0 || height != 0) && (width <= 0 || height <= 0 || width % 32 != 0 || height % 32 != 0))
       throw std::runtime_error("width and height must both be positive multiples of 32");
@@ -253,7 +249,7 @@ RenderResult execute_render(ServerState& st, const RenderJob& job, const Progres
     eff_options.insert(eff_options.end(), job.options.begin(), job.options.end());
     std::vector<std::string_view> views(eff_options.begin(), eff_options.end());
     const engine::Options parsed = engine::parse(views);
-    if ((!parsed.first_frame.empty() || !parsed.last_frame.empty()) && (!refs.sheets.empty() || !refs.guide.empty()))
+    if ((!parsed.first_frame.empty() || !parsed.last_frame.empty()) && (!refs.sheets.empty() || !refs.guides.empty()))
       throw std::runtime_error("first_frame/last_frame cannot be combined with ref images or guide video");
     if ((!parsed.first_frame.empty() || !parsed.last_frame.empty()) && frames == 1)
       throw std::runtime_error("first_frame/last_frame require video generation (frames >= 5)");
@@ -269,11 +265,12 @@ RenderResult execute_render(ServerState& st, const RenderJob& job, const Progres
   for (std::size_t i = 0; i < refs.sheets.size(); ++i)
     sheet_views.push_back({sheet_imgs[i].rgb.data(), sheet_imgs[i].width, sheet_imgs[i].height, refs.sheets[i].mp});
   const int max_clip_frames = frames > 0 ? engine::round_up_frames(frames) : 0;
-  const engine::Clip clip = refs.guide.empty() ? engine::Clip{} : engine::read_clip(refs.guide, max_clip_frames);
+  const std::vector<engine::Clip> clips = read_clips_parallel(refs.guides, max_clip_frames);
+  const std::vector<h3_video> guide_views = make_guide_views(clips, refs.guides);
   const engine::Pcm sound = refs.audio.empty() ? engine::Pcm{} : engine::read_pcm(refs.audio);
   const double io_in_ms = since_ms(io_in_t0);
 
-  const h3_inputs inputs = build_inputs(clip, sheet_views, job.prompt, !refs.audio.empty(), sound,
+  const h3_inputs inputs = build_inputs(guide_views, sheet_views, job.prompt, !refs.audio.empty(), sound,
                                         width, height, frames, job.seed, job.prompt_neg, job.cfg);
 
   OwnedOutput owned;

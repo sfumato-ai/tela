@@ -58,7 +58,7 @@ std::vector<float> pyramid_weights(int len, bool is_first, bool is_last);
 
 WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audio_t,
                         int window_frames, int window_overlap, std::size_t effective_vram_budget,
-                        int video_h, int video_w);
+                        int video_h, int video_w, std::size_t ref_video_tokens = 0);
 
 std::vector<std::string> split_prompt_for_windows(std::string_view prompt, const WindowPlan& plan);
 

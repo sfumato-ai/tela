@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <initializer_list>
 #include <map>
 #include <memory>
@@ -112,8 +113,9 @@ struct RenderBackend {
 
 struct SizeSpec { bool is_wh = false; double mp = 0; std::string mp_text; int w = 0, h = 0; };
 struct SheetRef { std::filesystem::path path; double mp = 0; };
+struct GuideRef { std::filesystem::path path; double mp = 0; };
 enum class RefKind : std::uint8_t { image, video, audio };
-struct ParsedRef { RefKind kind = RefKind::image; std::filesystem::path path; double mp = 0; std::string guide_mp_text; };
+struct ParsedRef { RefKind kind = RefKind::image; std::filesystem::path path; double mp = 0; };
 
 struct MultipartPart {
   std::string name, filename, content_type, data;
@@ -265,16 +267,16 @@ inline ParsedRef parse_ref_spec(const std::string& spec) {
         mp = double(size->w) * size->h / (1024.0 * 1024.0);
       }
     }
-    return {RefKind::image, path, mp, {}};
+    return {RefKind::image, path, mp};
   }
   if (has_ext(ext, {".mp4", ".mov", ".mkv", ".webm", ".avi"})) {
     if (size && size->is_wh) throw std::runtime_error("--ref video size must be <float>mp, got '" + spec + "'");
     if (size && size->mp <= 0) throw std::runtime_error("--ref video size must be positive, got '" + spec + "'");
-    return {RefKind::video, path, 0, size ? size->mp_text : std::string{}};
+    return {RefKind::video, path, size ? size->mp : 0.0};
   }
   if (has_ext(ext, {".wav", ".mp3", ".flac", ".ogg", ".m4a"})) {
     if (size) throw std::runtime_error("--ref audio does not take a :<size> suffix, got '" + spec + "'");
-    return {RefKind::audio, path, 0, {}};
+    return {RefKind::audio, path, 0};
   }
   throw std::runtime_error(
       "unsupported --ref extension '" + ext + "' for '" + path_str +
@@ -348,22 +350,59 @@ inline void write_output_media(const h3_outputs& outputs, const std::filesystem:
   else engine::write_clip(outputs, path, encode);
 }
 
-inline h3_inputs build_inputs(const engine::Clip& clip, const std::vector<h3_picture>& sheet_views,
+inline std::vector<engine::Clip> read_clips_parallel(std::span<const GuideRef> guides, int max_clip_frames) {
+  std::vector<engine::Clip> out;
+  out.reserve(guides.size());
+  if (guides.size() <= 1) {
+    for (const GuideRef& g : guides) out.push_back(engine::read_clip(g.path, max_clip_frames));
+    return out;
+  }
+  std::vector<std::future<engine::Clip>> futs;
+  futs.reserve(guides.size());
+  for (const GuideRef& g : guides) {
+    futs.push_back(std::async(std::launch::async, [path = g.path, max_clip_frames] {
+      return engine::read_clip(path, max_clip_frames);
+    }));
+  }
+  for (auto& fut : futs) out.push_back(fut.get());
+  return out;
+}
+
+inline std::vector<h3_video> make_guide_views(std::span<const engine::Clip> clips,
+                                              std::span<const GuideRef> refs = {}) {
+  std::vector<h3_video> views;
+  views.reserve(clips.size());
+  for (std::size_t i = 0; i < clips.size(); ++i) {
+    const engine::Clip& c = clips[i];
+    if (c.frames.empty() || c.count <= 0) continue;
+    const double mp = i < refs.size() ? refs[i].mp : 0.0;
+    views.push_back(h3_video{
+        c.frames.data(), c.count, c.width, c.height, 24.f, mp,
+        c.audio.empty() ? nullptr : c.audio.data(),
+        int(c.audio.size() / 2), c.audio_rate, c.audio.empty() ? 0 : 2,
+    });
+  }
+  return views;
+}
+
+inline h3_inputs build_inputs(std::span<const h3_video> guide_views, std::span<const h3_picture> sheet_views,
                               const std::string& prompt, bool has_external_audio, const engine::Pcm& sound,
                               int width, int height, int frames, std::uint64_t seed,
                               const std::string& prompt_neg = {}, float cfg_scale = 0.0f) {
   h3_inputs in{};
-  if (!clip.frames.empty() && clip.count > 0) {
-    in.guide = clip.frames.data(), in.guide_frames = clip.count, in.guide_width = clip.width, in.guide_height = clip.height, in.guide_fps = 24.f;
+  if (!guide_views.empty()) {
+    in.guides = guide_views.data();
+    in.guide_count = int(guide_views.size());
   }
   if (!sheet_views.empty()) {
     in.sheet = sheet_views[0].rgb, in.sheet_width = sheet_views[0].width, in.sheet_height = sheet_views[0].height;
     in.sheets = sheet_views.data(), in.sheet_count = int(sheet_views.size());
   }
   in.prompt = prompt.c_str(), in.prompt_neg = prompt_neg.empty() ? nullptr : prompt_neg.c_str(), in.cfg_scale = cfg_scale;
-  const std::vector<float>& pcm = has_external_audio ? sound.samples : clip.audio;
-  in.audio = pcm.empty() ? nullptr : pcm.data(), in.audio_samples = int(pcm.size() / 2);
-  in.audio_rate = has_external_audio ? sound.rate : clip.audio_rate, in.audio_channels = 2;
+  if (has_external_audio && !sound.samples.empty()) {
+    in.audio = sound.samples.data(), in.audio_samples = int(sound.samples.size() / 2);
+    in.audio_rate = sound.rate, in.audio_channels = 2;
+  }
   in.width = width, in.height = height, in.frames = frames, in.seed = seed;
   return in;
 }
@@ -444,10 +483,17 @@ inline std::string sniff_image_ext(std::string_view bytes, std::string_view hint
   if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xFF &&
       static_cast<unsigned char>(bytes[1]) == 0xD8 && static_cast<unsigned char>(bytes[2]) == 0xFF) return ".jpg";
   if (bytes.size() >= 12 && bytes.substr(0, 4) == "RIFF" && bytes.substr(8, 4) == "WEBP") return ".webp";
+  if (bytes.size() >= 12 && bytes.substr(0, 4) == "RIFF" && bytes.substr(8, 4) == "AVI ") return ".avi";
+  if (bytes.size() >= 12 && bytes.substr(0, 4) == "RIFF" && bytes.substr(8, 4) == "WAVE") return ".wav";
+  if (bytes.size() >= 12 && bytes.substr(4, 4) == "ftyp")
+    return bytes.substr(8, 2) == "qt" ? ".mov" : ".mp4";
+  if (bytes.size() >= 4 && bytes.substr(0, 4) == "fLaC") return ".flac";
+  if (bytes.size() >= 4 && bytes.substr(0, 4) == "OggS") return ".ogg";
   if (bytes.size() >= 2 && bytes.substr(0, 2) == "BM") return ".bmp";
   if (!hint.empty()) {
     const std::string ext = ascii_lower(std::filesystem::path(hint).extension().string());
-    if (has_ext(ext, {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".mp4", ".mov", ".mkv", ".webm", ".wav", ".mp3"}))
+    if (has_ext(ext, {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".mp4", ".mov", ".mkv", ".webm", ".avi",
+                      ".wav", ".mp3", ".flac", ".ogg", ".m4a"}))
       return ext == ".jpeg" ? std::string(".jpg") : ext;
   }
   return ".png";
@@ -871,12 +917,27 @@ inline std::string resolve_inline_ref(std::string_view val, const std::filesyste
     else if (meta.starts_with("image/jpeg") || meta.starts_with("image/jpg")) hint = "a.jpg";
     else if (meta.starts_with("image/webp")) hint = "a.webp";
     else if (meta.starts_with("video/mp4")) hint = "a.mp4";
+    else if (meta.starts_with("video/webm")) hint = "a.webm";
+    else if (meta.starts_with("video/quicktime")) hint = "a.mov";
+    else if (meta.starts_with("audio/wav") || meta.starts_with("audio/x-wav")) hint = "a.wav";
+    else if (meta.starts_with("audio/mpeg")) hint = "a.mp3";
+    else if (meta.starts_with("audio/flac")) hint = "a.flac";
+    else if (meta.starts_with("audio/ogg")) hint = "a.ogg";
+    else if (meta.starts_with("audio/mp4")) hint = "a.m4a";
     return materialize_upload(tmp_dir, seq, raw, hint, tracked).string();
   }
+  std::string_view path_part = val;
+  const std::size_t sep = val.find_last_of("/\\");
+  if (const std::size_t colon = val.rfind(':');
+      colon != std::string_view::npos && (sep == std::string_view::npos || colon > sep) &&
+      parse_size(val.substr(colon + 1)).has_value()) {
+    path_part = val.substr(0, colon);
+  }
   std::error_code ec;
-  const std::filesystem::path as_path(val);
+  const std::filesystem::path as_path(path_part);
   if (std::filesystem::exists(as_path, ec) || has_ext(ascii_lower(as_path.extension().string()),
-      {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".mp4", ".mov", ".mkv", ".webm", ".wav", ".mp3"})) {
+      {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".mp4", ".mov", ".mkv", ".webm", ".avi",
+       ".wav", ".mp3", ".flac", ".ogg", ".m4a"})) {
     return std::string(val);
   }
   const std::string raw = base64::decode(val);
@@ -926,8 +987,8 @@ inline nlohmann::json parse_request_fields(const HttpRequest& req, const std::fi
   if (low_ct.find("multipart/form-data") != std::string::npos) {
     nlohmann::json j = nlohmann::json::object();
     for (const MultipartPart& part : parse_multipart(req.content_type, req.body)) {
-      if (part.name == "image" || part.name == "image[]" || part.name == "ref" || part.name == "refs" ||
-          part.name == "input_reference") {
+      if (part.name == "image" || part.name == "image[]" || part.name == "ref" || part.name == "ref[]" ||
+          part.name == "refs" || part.name == "video" || part.name == "video[]" || part.name == "input_reference") {
         if (!part.filename.empty() || !part.content_type.empty()) {
           refs_out.push_back(materialize_upload(tmp_dir, seq, part.data, part.filename, tracked));
         } else if (!part.data.empty()) {
@@ -952,12 +1013,14 @@ inline nlohmann::json parse_request_fields(const HttpRequest& req, const std::fi
       else throw BadRequest(std::string("'") + key + "' must be a non-empty string", key);
     }
   }
-  if (const auto it = j.find("images"); it != j.end() && !it->is_null()) {
-    if (!it->is_array()) throw BadRequest("'images' must be an array of strings", "images");
-    for (const auto& item : *it) {
-      if (!item.is_string() || item.get_ref<const std::string&>().empty())
-        throw BadRequest("each entry in 'images' must be a non-empty string", "images");
-      refs_out.push_back(resolve_inline_ref(item.get_ref<const std::string&>(), tmp_dir, seq, tracked));
+  for (const char* key : {"images", "videos"}) {
+    if (const auto it = j.find(key); it != j.end() && !it->is_null()) {
+      if (!it->is_array()) throw BadRequest(std::string("'") + key + "' must be an array of strings", key);
+      for (const auto& item : *it) {
+        if (!item.is_string() || item.get_ref<const std::string&>().empty())
+          throw BadRequest(std::string("each entry in '") + key + "' must be a non-empty string", key);
+        refs_out.push_back(resolve_inline_ref(item.get_ref<const std::string&>(), tmp_dir, seq, tracked));
+      }
     }
   }
   if (const auto it = j.find("mask"); it != j.end() && !it->is_null()) {

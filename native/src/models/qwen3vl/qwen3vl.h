@@ -159,11 +159,16 @@ struct Picture {
   std::vector<std::uint8_t> vision_keep;
 };
 
+struct Video {
+  std::vector<Picture> frames;
+  bool has_soundtrack = false;
+  std::vector<std::uint8_t> vision_keep;
+};
+
 struct Clip {
   std::string prompt;
-  std::vector<Picture> guide;
-  bool has_soundtrack = true;
-  std::vector<std::uint8_t> vision_keep;
+  std::vector<Video> videos;
+  int standalone_audio_count = 0;
   bool capture_saliency = false;
   std::vector<std::string> prefix_segments;
 };

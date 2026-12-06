@@ -234,6 +234,16 @@ tela render \
   --prompt "The woman from <Picture 1> wears the sunglasses and lifts the espresso cup from <Picture 2> at a sunlit Milanese cafe." \
   -o multiref.mp4
 
+# 2b. Multi-Reference Videos (<Picture 1> subject + <Video 1> performance + <Video 2> scene/camera)
+# Repeatable --ref <video>[:Xmp] passes multiple guide videos into one Ref2VA render.
+# Multi-video renders default to --audio generate (each video's soundtrack enters as <Audio j> before <Video k>).
+# Pass --guides <list.txt> for batch rendering one output per clip.
+tela render \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --ref sheet.png:0.92mp --ref motion.mp4 --ref camera_scene.mp4:0.23mp --frames 73 --seed 1489 \
+  --prompt @multi_video_prompt.txt -o multi_video.mp4
+
 # 3. Image-to-Video + BigVGAN Stereo Audio (W4A8 HQ, 21.0-22.2 s warm on RTX 4090)
 tela render \
   --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 \
@@ -522,10 +532,10 @@ curl -s -X POST http://127.0.0.1:8765/v1/images/generations \
 curl -s -X POST http://127.0.0.1:8765/v1/images/edits \
   -F "image=@face.png" -F "prompt=Golden-hour studio portrait of <Picture 1>" -F "size=736x1024"
 
-# Async video lifecycle (POST -> poll GET -> download /content -> DELETE)
+# Async multi-video Ref2VA via JSON "refs" (or repeatable multipart -F "video=@v1.mp4" -F "video=@v2.mp4")
 JOB_ID=$(curl -s -X POST http://127.0.0.1:8765/v1/videos \
   -H "Content-Type: application/json" \
-  -d '{"prompt":"Ocean waves at golden hour","size":"736x1024","frames":73,"audio":"generate","seed":42}' | jq -r .id)
+  -d '{"prompt":"Combine <Picture 1>, <Video 1>, and <Video 2>","refs":["/abs/sheet.png:0.92mp","/abs/v1.mp4","/abs/v2.mp4:0.23mp"],"frames":73,"seed":1489}' | jq -r .id)
 curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID"
 curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID/content" -o out.mp4
 curl -s -X DELETE "http://127.0.0.1:8765/v1/videos/$JOB_ID"
@@ -554,7 +564,7 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--models <dir>` | `$TELA_MODELS` → `$COMFYUI_MODELS` / `~/ComfyUI/models` | Strict single-root model directory override (disables ComfyUI fallback); expects `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `refmods/` |
 | `--preset <name\|path>` | `default` | Named preset in `presets/` (e.g. `viggle-remake`) or path to a `key=value` preset file |
 | `--checkpoint <file>` | preset default | DiT `.safetensors` checkpoint, INT4, NVFP4, or INT8 |
-| `--ref <path[:size]>` | none, repeatable | Reference image `<Picture 1..N>` (`:WxH` or `:Xmp`), guide `<Video 1>` (optional `:Xmp`, e.g. `--ref guide.mp4:0.28mp` cuts `0.57 MP` Viggle Remake wall time by `27.5%`), or audio |
+| `--ref <path[:size]>` | none, repeatable | Reference image `<Picture 1..N>` (`:WxH` or `:Xmp`), reference video `<Video 1..K>` (`:Xmp`, up to 16 videos in one Ref2VA render; each keeps its own aspect ratio and soundtrack `<Audio j>`), or standalone audio |
 | `--refmod <name\|path>[:strength[:copies]]` | none, repeatable | Pre-encoded RefMod `.safetensors` module (`strength` in `[0, 1]`, `copies` in `1..10`); bare names resolve inside `$TELA_MODELS/refmods/`; pass `none`/`off` to clear |
 | `--shots <@storyboard.json>` | off | Render a multi-shot JSON storyboard on one warm engine instance and concatenate the shots into `-o` |
 | `--canvas <path\|off>` | off | Base image or video canvas for localized inpainting or partial re-denoising |

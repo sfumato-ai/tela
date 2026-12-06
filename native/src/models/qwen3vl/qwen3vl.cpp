@@ -716,8 +716,7 @@ class EmbedReader {
   std::vector<std::int8_t> i8_buf_;
 };
 
-void append_rows(Stack& s, const Tokens& t, std::span<const Picture> pictures, bool is_video,
-                 EmbedReader& embeds, std::span<const std::uint8_t> vision_keep) {
+void append_token_rows(Stack& s, const Tokens& t, EmbedReader& embeds, std::span<const std::uint8_t> vision_keep) {
   const int base = s.rows;
   const auto table = rope(t);
   constexpr std::size_t pairs = head_dim / 2;
@@ -737,15 +736,47 @@ void append_rows(Stack& s, const Tokens& t, std::span<const Picture> pictures, b
         embeds.append_row(t.ids[r], s.embeds);
         s.rope.insert(s.rope.end(), table.begin() + r * pairs, table.begin() + (r + 1) * pairs);
       });
-  for (std::size_t g = 0; g < t.grids.size(); ++g) {
-    if (!is_video) {
-      s.spans.push_back({pictures[g], pictures[g], t.grids[g]});
+  s.rows += kept;
+}
+
+void append_sheet_rows(Stack& s, const Tokens& t, std::span<const Picture> sheets, EmbedReader& embeds,
+                       std::span<const std::uint8_t> vision_keep) {
+  append_token_rows(s, t, embeds, vision_keep);
+  for (std::size_t g = 0; g < t.grids.size(); ++g)
+    s.spans.push_back({sheets[g], sheets[g], t.grids[g]});
+}
+
+void append_clip_rows(Stack& s, const Tokens& t, const Clip& clip, EmbedReader& embeds,
+                      std::span<const std::uint8_t> vision_keep) {
+  append_token_rows(s, t, embeds, vision_keep);
+  std::size_t g = 0;
+  for (const Video& video : clip.videos) {
+    const std::size_t n = video.frames.size();
+    for (std::size_t i = 0; i < n; i += 2, ++g)
+      s.spans.push_back({video.frames[i], video.frames[std::min(i + 1, n - 1)], t.grids[g]});
+  }
+}
+
+std::vector<std::uint8_t> build_clip_vkeep(const Clip& clip, const Tokens& t) {
+  if (std::none_of(clip.videos.begin(), clip.videos.end(), [](const Video& v) { return !v.vision_keep.empty(); }))
+    return {};
+  std::vector<std::uint8_t> out;
+  out.reserve(t.vision.size());
+  std::size_t g = 0;
+  for (const Video& video : clip.videos) {
+    const std::size_t blocks = (video.frames.size() + 1) / 2;
+    std::size_t count = 0;
+    for (std::size_t b = 0; b < blocks; ++b, ++g)
+      count += std::size_t(t.grids[g].h / merge) * (t.grids[g].w / merge);
+    if (video.vision_keep.empty()) {
+      out.insert(out.end(), count, 1);
     } else {
-      s.spans.push_back({pictures[std::min(2 * g, pictures.size() - 1)],
-                         pictures[std::min(2 * g + 1, pictures.size() - 1)], t.grids[g]});
+      if (video.vision_keep.size() != count)
+        throw std::runtime_error("text encoder: video vision_keep size mismatch");
+      out.insert(out.end(), video.vision_keep.begin(), video.vision_keep.end());
     }
   }
-  s.rows += kept;
+  return out;
 }
 
 std::vector<std::uint8_t> filter_tags(const Tokens& t, std::span<const std::uint8_t> vision_keep) {
@@ -1526,14 +1557,17 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
   out.prefix.pixel_digest = head_digest;
 
   std::vector<Tokens> tokens;
+  std::vector<std::vector<std::uint8_t>> clip_vkeeps;
   std::vector<std::vector<std::uint8_t>> clip_tags;
   tokens.reserve(clips.size());
+  clip_vkeeps.reserve(clips.size());
   clip_tags.reserve(clips.size());
   int widest = 0;
   bool any_capture = false;
   for (const Clip& c : clips) {
     tokens.push_back(present(e.tokenizer, c, int(head.ids.size()), head.next));
-    clip_tags.push_back(filter_tags(tokens.back(), c.vision_keep));
+    clip_vkeeps.push_back(build_clip_vkeep(c, tokens.back()));
+    clip_tags.push_back(filter_tags(tokens.back(), clip_vkeeps.back()));
     widest = std::max(widest, int(clip_tags.back().size()));
     any_capture = any_capture || c.capture_saliency;
   }
@@ -1544,18 +1578,18 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
     const bool computes_prefix = first == 0 && !is_cached;
     Stack s;
     if (computes_prefix) {
-      append_rows(s, head, sheets, false, embeds, prefix_vkeep);
+      append_sheet_rows(s, head, sheets, embeds, prefix_vkeep);
       s.prefix_rows = s.rows;
     }
     s.segments.push_back(0);
     for (std::size_t c = first; c < std::min(first + step, clips.size()); ++c) {
-      append_rows(s, tokens[c], clips[c].guide, true, embeds, clips[c].vision_keep);
+      append_clip_rows(s, tokens[c], clips[c], embeds, clip_vkeeps[c]);
       s.segments.push_back(s.rows - s.prefix_rows);
     }
     std::vector<std::int32_t> clip_vrows;
     if (clips[first].capture_saliency) {
       int prompt_begin = 0;
-      kept_vision_meta(tokens[first], clips[first].vision_keep, out.prefix.rows, clip_vrows, &prompt_begin);
+      kept_vision_meta(tokens[first], clip_vkeeps[first], out.prefix.rows, clip_vrows, &prompt_begin);
       s.capture_saliency = true;
       s.capture_prompt_begin = prompt_begin;
       s.capture_clip_rows = int(clip_tags[first].size());

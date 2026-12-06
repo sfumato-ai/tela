@@ -92,56 +92,56 @@ std::vector<std::uint8_t> make_synthetic_sheet(int h, int w, std::uint32_t seed)
 std::vector<te::Clip> eval_clips() {
   return {
       {.prompt = "A cinematic wide shot of a misty cyberpunk alleyway at night, neon reflections rippling across wet cobblestone streets as a lone courier walks past glowing ramen stalls, warm steam rising into the rain.",
-       .has_soundtrack = true},
+       .standalone_audio_count = 1},
       {.prompt = "Close-up studio portrait of an elderly clockmaker adjusting tiny brass gears with jeweler tweezers under warm tungsten lamplight, shallow depth of field, crisp mechanical ticking audio.",
-       .has_soundtrack = true},
+       .standalone_audio_count = 1},
       {.prompt = "An aerial drone shot gliding over sunlit alpine glaciers and turquoise glacial lakes at dawn, subtle wind gusts and distant ice creaking.",
-       .has_soundtrack = false},
+       .standalone_audio_count = 0},
   };
 }
 
 std::vector<te::Clip> calib_clips() {
   return {
       {.prompt = "A sun-drenched Italian piazza in late afternoon, limestone arches casting long amber shadows while a violinist plays beside a stone fountain and pigeons flutter upward.",
-       .has_soundtrack = true},
+       .standalone_audio_count = 1},
       {.prompt = "Macro photograph of morning dew droplets clinging to a vibrant emerald fern leaf in a misty Pacific Northwest rainforest, soft diffused sunlight.",
-       .has_soundtrack = false},
+       .standalone_audio_count = 0},
       {.prompt = "An astronaut floating inside an orbital cupola looking down at swirling white storm bands over the deep sapphire Pacific Ocean, quiet hum of life support fans.",
-       .has_soundtrack = true},
+       .standalone_audio_count = 1},
       {.prompt = "Editorial fashion portrait of a woman wearing an emerald wool trench coat standing on a windy concrete rooftop against overcast skies, 85mm medium format film grain.",
-       .has_soundtrack = false},
+       .standalone_audio_count = 0},
       {.prompt = "Slow tracking shot through a bustling Tokyo fish market at 5 AM, vendors shouting over crushed ice trays, fluorescent reflections on wet tiled floors.",
-       .has_soundtrack = true},
+       .standalone_audio_count = 1},
       {.prompt = "Minimalist Scandinavian living room with pale oak floors, linen sofa, ceramic vase holding dried eucalyptus, crisp winter morning sun streaming through tall windows.",
-       .has_soundtrack = false},
+       .standalone_audio_count = 0},
       {.prompt = "A vintage red steam locomotive thundering across a stone viaduct in the Scottish Highlands, thick white plumes trailing into misty heather hills, rhythmic chugging and whistle.",
-       .has_soundtrack = true},
+       .standalone_audio_count = 1},
       {.prompt = "High-speed sports photography of a surfer carving inside a glassy turquoise barrel wave at sunset, golden spray backlit against a coral sky.",
-       .has_soundtrack = false},
+       .standalone_audio_count = 0},
       {.prompt = "Warm candlelit interior of a medieval library, towering leather-bound shelves, dust motes drifting through stained glass rays, gentle page turns and fireplace crackle.",
-       .has_soundtrack = true},
+       .standalone_audio_count = 1},
       {.prompt = "Clean product studio shot of a brushed titanium chronograph watch resting on dark volcanic basalt with subtle rim lighting and crisp specular reflections.",
-       .has_soundtrack = false},
+       .standalone_audio_count = 0},
       {.prompt = "A lone samurai standing motionless in a bamboo grove as autumn leaves spiral through golden fog, distant wooden flute and rustling stalks.",
-       .has_soundtrack = true},
+       .standalone_audio_count = 1},
       {.prompt = "Architectural photograph of a brutalist concrete museum cantilevered over a calm reflecting pool at blue hour, warm interior gallery lights glowing.",
-       .has_soundtrack = false},
+       .standalone_audio_count = 0},
       {.prompt = "Handheld documentary footage of a potter shaping wet stoneware clay on a spinning wheel in a sunlit Kyoto workshop, water splashing softly.",
-       .has_soundtrack = true},
+       .standalone_audio_count = 1},
       {.prompt = "Dramatic chiaroscuro still life of cut pomegranates, tarnished silver goblets, and dark velvet drapery lit from a single high window.",
-       .has_soundtrack = false},
+       .standalone_audio_count = 0},
       {.prompt = "Underwater tracking shot following a school of shimmering silver mackerel parting around a coral reef wall, sunbeams dancing through turquoise water.",
-       .has_soundtrack = true},
+       .standalone_audio_count = 1},
       {.prompt = "Low-angle wide shot of a dusty 1970s muscle car idling at a neon desert motel sign at twilight, crickets chirping and low V8 rumble.",
-       .has_soundtrack = true},
+       .standalone_audio_count = 1},
       {.prompt = "Aerial top-down view of terraced emerald rice paddies reflecting pink sunrise clouds in Bali, delicate morning mist drifting between ridges.",
-       .has_soundtrack = false},
+       .standalone_audio_count = 0},
       {.prompt = "Intimate jazz club stage bathed in smoky indigo spotlight, a saxophonist leaning into a brass bell while an upright bassist plucks a walking line.",
-       .has_soundtrack = true},
+       .standalone_audio_count = 1},
       {.prompt = "Crisp scientific macro of hexagonal snowflakes resting on dark wool fabric, delicate crystalline branches glowing in cold blue twilight.",
-       .has_soundtrack = false},
+       .standalone_audio_count = 0},
       {.prompt = "Long tracking shot down an empty grand central concourse at midnight, polished marble echoing footsteps under towering arched windows.",
-       .has_soundtrack = true},
+       .standalone_audio_count = 1},
   };
 }
 
@@ -283,7 +283,7 @@ void run_capture(const fs::path& int8_path, const fs::path& tok_dir, const fs::p
       std::vector<std::uint8_t> rgb;
       if (!load_ppm_rgb(ppms[i], w, h, rgb)) continue;
       const te::Picture sheet{rgb.data(), h, w, {}};
-      const te::Clip mm{.prompt = mm_prompts[i % mm_prompts.size()], .has_soundtrack = (i % 2 == 0)};
+      const te::Clip mm{.prompt = mm_prompts[i % mm_prompts.size()], .standalone_audio_count = (i % 2 == 0) ? 1 : 0};
       (void)te::encode(*enc, sheet, std::span(&mm, 1), std::nullopt, stream, false);
       used_real_imgs = true;
     }
@@ -295,10 +295,10 @@ void run_capture(const fs::path& int8_path, const fs::path& tok_dir, const fs::p
     const te::Picture sheet2{img2.data(), 512, 384, {}};
     const te::Clip mm1{
         .prompt = "Keep the exact subject and lighting from <Picture 1> as the camera slowly orbits around in warm dusk light.",
-        .has_soundtrack = true};
+        .standalone_audio_count = 1};
     const te::Clip mm2{
         .prompt = "A crisp editorial still preserving the color palette and textures of <Picture 1> under overcast studio light.",
-        .has_soundtrack = false};
+        .standalone_audio_count = 0};
     (void)te::encode(*enc, sheet1, std::span(&mm1, 1), std::nullopt, stream, false);
     (void)te::encode(*enc, sheet2, std::span(&mm2, 1), std::nullopt, stream, false);
   }
@@ -402,7 +402,7 @@ int main() {
     const te::Picture eval_sheet{eval_img.data(), eval_h, eval_w, {}};
     const te::Clip eval_mm_clip{
         .prompt = "A moody close-up portrait retaining the details of <Picture 1> in soft twilight rain.",
-        .has_soundtrack = true};
+        .standalone_audio_count = 1};
 
     std::vector<te::Prompt> oracle_text;
     te::Prompt oracle_mm;

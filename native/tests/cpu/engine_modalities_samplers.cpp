@@ -46,7 +46,7 @@ int main() {
       s.audio_mode = engine::AudioMode::forced;  // T2I must ignore forced audio cleanly (audio_t == 0)
       const engine::Geometry g = engine::geometry(in, s);
       check::require(g.frames == 1 && g.video_t == 1 && g.audio_t == 0, "T2I geometry frame/latent/audio counts");
-      check::require(g.guide_frames == 0 && g.sheets.empty() && g.sheet_width == 0 && g.sheet_height == 0,
+      check::require(g.guides.empty() && g.sheets.empty() && g.sheet_width == 0 && g.sheet_height == 0,
                      "T2I geometry must have 0 sheets and 0 guide");
       check::require(g.width == g.height && g.width == 992, "T2I 0.92 MP default aspect must be 1:1 (992x992)");
 
@@ -76,7 +76,7 @@ int main() {
       engine::PackSettings s;
       s.knots = {1.0f, 0.0f};
       const engine::Geometry g = engine::geometry(in, s);
-      check::require(g.frames == 1 && g.video_t == 1 && g.audio_t == 0 && g.sheets.size() == 2 && g.guide_frames == 0,
+      check::require(g.frames == 1 && g.video_t == 1 && g.audio_t == 0 && g.sheets.size() == 2 && g.guides.empty(),
                      "T2I multi-ref geometry mismatch");
 
       engine::Encoded e;
@@ -94,7 +94,7 @@ int main() {
       s.knots = {1.0f, 0.5f, 0.0f};
       s.audio_mode = engine::AudioMode::generate;
       const engine::Geometry g = engine::geometry(in, s);
-      check::require(g.frames == 73 && g.video_t == 22 && g.audio_t == 122 && g.guide_frames == 0 && g.sheets.empty(),
+      check::require(g.frames == 73 && g.video_t == 22 && g.audio_t == 122 && g.guides.empty() && g.sheets.empty(),
                      "T2V default geometry mismatch");
       check::require(g.width == 1312 && g.height == 736, "T2V 0.92 MP default 16:9 size must be 1312x736");
 
@@ -133,7 +133,7 @@ int main() {
       s.knots = {1.0f, 0.0f};
       s.audio_mode = engine::AudioMode::none;
       const engine::Geometry g = engine::geometry(in, s);
-      check::require(g.frames == 22 && g.video_t == 7 && g.sheets.size() == 1 && g.guide_frames == 0,
+      check::require(g.frames == 22 && g.video_t == 7 && g.sheets.size() == 1 && g.guides.empty(),
                      "I2V geometry mismatch");
       check::require(g.height > g.width, "I2V auto aspect must follow portrait sheet");
 
@@ -174,11 +174,11 @@ int main() {
       s.knots = {1.0f, 0.0f};
       s.audio_mode = engine::AudioMode::none;
       const engine::Geometry g = engine::geometry(in, s);
-      check::require(g.sheets.size() == 3 && g.guide_frames == 22, "Multi-Ref Ref2VA geometry mismatch");
+      check::require(g.sheets.size() == 3 && g.guides.size() == 1 && g.guides[0].frames == 22, "Multi-Ref Ref2VA geometry mismatch");
       engine::Encoded e;
       e.prompt = make_prompt(40);
       for (const auto& sg : g.sheets) e.sheets.push_back(make_sheet(sg.height, sg.width));
-      e.guide = make_guide(g.guide_frames, g.guide_height, g.guide_width);
+      e.guides = {make_guide(g.guides[0].frames, g.guides[0].height, g.guides[0].width)};
       const model::Request req = engine::pack(e, in, s);
       check::require(req.layout.segments.size() == 7, "Multi-Ref Ref2VA expects text + 3 sheets + guide + audio + video");
     }

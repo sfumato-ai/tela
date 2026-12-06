@@ -42,8 +42,8 @@ void check_crush_case(const Tokenizer& tok, const std::string& name, const nlohm
   const int guide_frames = ref.at("guide_frames").get<int>();
 
   const Picture sheet{nullptr, sheet_hw[0], sheet_hw[1]};
-  Clip clip{.prompt = prompt, .guide = {}, .has_soundtrack = true};
-  for (int i = 0; i < guide_frames; ++i) clip.guide.push_back(Picture{nullptr, guide_hw[0], guide_hw[1]});
+  Clip clip{.prompt = prompt, .videos = {{.frames = {}, .has_soundtrack = true}}};
+  for (int i = 0; i < guide_frames; ++i) clip.videos[0].frames.push_back(Picture{nullptr, guide_hw[0], guide_hw[1]});
 
   const Tokens prefix = present(tok, sheet);
   const Tokens tail = present(tok, clip, int(prefix.ids.size()), prefix.next);
@@ -136,7 +136,6 @@ int main() {
     {
       const Clip rc{
           .prompt = "Replace subject in <Video 1> with <Picture 1> and <Picture 2>.",
-          .has_soundtrack = false,
           .prefix_segments = {"<Video 1>: ", "<0.2 seconds>", "<1.2 seconds>", "<2.2 seconds>", "<3.2 seconds>",
                               "<Picture 1>: ", "<Picture 2>: "},
       };
@@ -160,18 +159,7 @@ int main() {
       check::require(got.next == float(rows), "prefix_segments next position mismatch");
       std::printf("text_encoder_tokens: prefix_segments 1D MRoPE ok\n");
     }
-    const auto prompt_path = check::repo("eval/clips/crush-prompt.txt");
-    const auto goldens_path = check::repo("results/R3-TE/tokens-goldens.json");
-    if (!std::filesystem::exists(prompt_path)) throw check::Skip{"missing " + prompt_path.string()};
-    if (!std::filesystem::exists(goldens_path)) throw check::Skip{"missing " + goldens_path.string()};
-    const std::string crush_prompt = read_text(prompt_path);
-    const auto goldens = nlohmann::json::parse(read_text(goldens_path));
-
-    for (const char* name : {"crush-05mp", "crush-092mp"}) {
-      check_crush_case(tok, name, goldens.at(name), crush_prompt);
-    }
-
-    const Tokens no_audio = present(tok, Clip{.prompt = R"(a \(test\) prompt)", .guide = {}, .has_soundtrack = false}, 10, 5.0f);
+    const Tokens no_audio = present(tok, Clip{.prompt = R"(a \(test\) prompt)"}, 10, 5.0f);
     const std::vector<std::int32_t> want_no_audio = tok.encode("a (test) prompt");
     check::require(no_audio.ids == want_no_audio, "has_soundtrack=false or escaped parens mismatch");
     check::require(no_audio.grids.empty() && no_audio.vision.empty(), "empty guide should have no vision spans");
@@ -196,8 +184,7 @@ int main() {
       const Picture sheets[] = {p1, p2, p3};
       const Tokens pre = present(tok, std::span(sheets));
       Clip clip{.prompt = "Blend <Picture 1>, <Picture 2>, and <Picture 3>.",
-                .guide = {Picture{nullptr, 64, 64}, Picture{nullptr, 64, 64}},
-                .has_soundtrack = true};
+                .videos = {{.frames = {Picture{nullptr, 64, 64}, Picture{nullptr, 64, 64}}, .has_soundtrack = true}}};
       const Tokens tail = present(tok, clip, int(pre.ids.size()), pre.next);
 
       std::vector<std::int32_t> want_ids;
@@ -275,6 +262,115 @@ int main() {
       }
       std::printf("multi-picture tokens: 3 sheets (%d prefix + %d clip = %d rows), exact ids/tags/MRoPE ok\n",
                   want_pre_rows, t_rows, total_rows);
+    }
+
+    {
+      const Picture sheet{nullptr, 128, 96};
+      const Tokens pre = present(tok, sheet);
+      Clip mv{
+          .prompt = "Combine <Picture 1>, <Video 1>, <Video 2>, and <Video 3>.",
+          .videos = {
+              {.frames = {Picture{nullptr, 96, 64}, Picture{nullptr, 96, 64}, Picture{nullptr, 96, 64},
+                          Picture{nullptr, 96, 64}, Picture{nullptr, 96, 64}},
+               .has_soundtrack = true},
+              {.frames = {Picture{nullptr, 64, 128}, Picture{nullptr, 64, 128}, Picture{nullptr, 64, 128}},
+               .has_soundtrack = false},
+              {.frames = {Picture{nullptr, 64, 64}, Picture{nullptr, 64, 64}}, .has_soundtrack = true},
+          },
+          .standalone_audio_count = 1,
+      };
+      const Tokens tail = present(tok, mv, int(pre.ids.size()), pre.next);
+
+      std::vector<std::int32_t> want_ids;
+      std::vector<std::uint8_t> want_tags;
+      struct SpanRef { int start, count, gh, gw; };
+      std::vector<SpanRef> spans;
+      const auto push_text = [&](std::string_view s) {
+        const auto ids = tok.encode(s);
+        want_ids.insert(want_ids.end(), ids.begin(), ids.end());
+        want_tags.insert(want_tags.end(), ids.size(), 1);
+      };
+      const auto push_vis = [&](int h, int w) {
+        const int gh = h / patch, gw = w / patch, cnt = (gh / merge) * (gw / merge);
+        want_ids.push_back(vision_start);
+        want_tags.push_back(0);
+        const int start = int(want_ids.size());
+        want_ids.resize(std::size_t(start) + cnt, 0);
+        want_tags.resize(std::size_t(start) + cnt, 0);
+        spans.push_back({start, cnt, gh, gw});
+        want_ids.push_back(vision_end);
+        want_tags.push_back(0);
+      };
+      push_text("<Picture 1>: "); push_vis(128, 96);
+      push_text("<Audio 1>: ");
+      push_text("<Video 1>: ");
+      push_text("<0.2 seconds>"); push_vis(96, 64);
+      push_text("<1.2 seconds>"); push_vis(96, 64);
+      push_text("<2.0 seconds>"); push_vis(96, 64);
+      push_text("<Video 2>: ");
+      push_text("<0.2 seconds>"); push_vis(64, 128);
+      push_text("<1.0 seconds>"); push_vis(64, 128);
+      push_text("<Audio 2>: ");
+      push_text("<Video 3>: ");
+      push_text("<0.2 seconds>"); push_vis(64, 64);
+      push_text("<Audio 3>: ");
+      push_text(mv.prompt);
+
+      std::vector<std::int32_t> got_ids = pre.ids;
+      got_ids.insert(got_ids.end(), tail.ids.begin(), tail.ids.end());
+      std::vector<std::uint8_t> got_tags = pre.tags;
+      got_tags.insert(got_tags.end(), tail.tags.begin(), tail.tags.end());
+      check::require(got_ids == want_ids, "3-video mixed-res + odd-frame + standalone audio token ids mismatch");
+      check::require(got_tags == want_tags, "3-video tags mismatch");
+      check::require(tail.grids.size() == 6 &&
+                         tail.grids[0].h == 6 && tail.grids[0].w == 4 &&
+                         tail.grids[2].h == 6 && tail.grids[2].w == 4 &&
+                         tail.grids[3].h == 4 && tail.grids[3].w == 8 &&
+                         tail.grids[4].h == 4 && tail.grids[4].w == 8 &&
+                         tail.grids[5].h == 4 && tail.grids[5].w == 4,
+                     "3-video mixed-res independent odd-frame grids mismatch");
+
+      const int total_rows = int(want_ids.size());
+      const int pre_rows = int(pre.ids.size());
+      const int t_rows = int(tail.ids.size());
+      std::array<std::vector<float>, 3> ref_pos;
+      for (auto& axis : ref_pos) axis.assign(total_rows, 0.f);
+      for (int r = 0; r < spans[0].start; ++r) ref_pos[0][r] = ref_pos[1][r] = ref_pos[2][r] = float(r);
+      int offset = 0;
+      for (const SpanRef& sp : spans) {
+        const int end = sp.start + sp.count;
+        const int len_max = std::max({1, sp.gh, sp.gw}) / 2;
+        const int start_next = len_max + sp.start;
+        for (int r = end; r < total_rows; ++r)
+          ref_pos[0][r] = ref_pos[1][r] = ref_pos[2][r] = float(start_next + (r - end) + offset);
+        const int mh = sp.gh / merge, mw = sp.gw / merge;
+        for (int r = 0; r < mh; ++r) {
+          for (int c = 0; c < mw; ++c) {
+            const int idx = sp.start + r * mw + c;
+            ref_pos[0][idx] = float(sp.start + offset);
+            ref_pos[1][idx] = float(sp.start + r + offset);
+            ref_pos[2][idx] = float(sp.start + c + offset);
+          }
+        }
+        offset += len_max - sp.count;
+      }
+      for (int axis = 0; axis < 3; ++axis) {
+        for (int r = 0; r < t_rows; ++r)
+          check::require(tail.positions[std::size_t(axis) * t_rows + r] == ref_pos[axis][pre_rows + r],
+                         "3-video MRoPE mismatch at axis=" + std::to_string(axis) + " row=" + std::to_string(r));
+      }
+      std::printf("multi-video tokens: 3 mixed-res odd-frame videos + standalone audio (%d rows), exact ids/grids/MRoPE ok\n",
+                  total_rows);
+    }
+
+    const auto prompt_path = check::repo("eval/clips/crush-prompt.txt");
+    const auto goldens_path = check::repo("results/R3-TE/tokens-goldens.json");
+    if (!std::filesystem::exists(prompt_path)) throw check::Skip{"missing " + prompt_path.string()};
+    if (!std::filesystem::exists(goldens_path)) throw check::Skip{"missing " + goldens_path.string()};
+    const std::string crush_prompt = read_text(prompt_path);
+    const auto goldens = nlohmann::json::parse(read_text(goldens_path));
+    for (const char* name : {"crush-05mp", "crush-092mp"}) {
+      check_crush_case(tok, name, goldens.at(name), crush_prompt);
     }
   });
 }

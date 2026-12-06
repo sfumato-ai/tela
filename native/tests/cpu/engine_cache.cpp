@@ -59,22 +59,47 @@ engine::Encoders stand_ins(Counts& counts) {
     }
     return out;
   };
-  e.guide = [&](const h3_inputs& in, const engine::Geometry& g) {
+  e.guides = [&](const h3_inputs& in, const engine::Geometry& g) {
     ++counts.guide;
     if (counts.is_guide_broken) throw std::runtime_error("the guide encoder failed");
-    const int t = (g.guide_frames - 5) / 17 * 5 + 2, h = g.guide_height / 16, w = g.guide_width / 16;
-    return engine::Guide{values(std::size_t(24) * t * h * w, hash_of(in.guide, std::size_t(g.guide_frames) * picture_bytes(in.guide_width, in.guide_height))), t, h, w};
+    const std::vector<h3_video> vids = engine::input_guides(in);
+    std::vector<engine::Guide> out;
+    out.reserve(g.guides.size());
+    for (std::size_t i = 0; i < g.guides.size(); ++i) {
+      const auto& gg = g.guides[i];
+      const int t = engine::latent_frames(gg.frames), h = gg.height / 16, w = gg.width / 16;
+      out.push_back(engine::Guide{values(std::size_t(24) * t * h * w,
+                                         hash_of(vids[i].rgb, std::size_t(gg.frames) * picture_bytes(vids[i].width, vids[i].height))),
+                                  t, h, w});
+    }
+    return out;
   };
   e.sound = [&](const h3_inputs& in, const engine::Geometry& g) {
     ++counts.sound;
-    const std::uint64_t h = hash_of(in.audio, std::size_t(g.sound_cut) * 2 * sizeof(float));
-    return engine::Sound{values(std::size_t(64) * g.reference_t, h), values(std::size_t(64) * g.audio_t, h + 1), g.reference_t, g.audio_t};
+    const std::vector<h3_video> vids = engine::input_guides(in);
+    engine::Sound out;
+    out.guide_refs.resize(g.guides.size());
+    for (std::size_t i = 0; i < g.guides.size(); ++i) {
+      if (g.guides[i].audio.reference_t > 0) {
+        const std::uint64_t h = hash_of(vids[i].audio, std::size_t(g.guides[i].audio.cut) * 2 * sizeof(float));
+        out.guide_refs[i] = {values(std::size_t(64) * g.guides[i].audio.reference_t, h), g.guides[i].audio.reference_t};
+        if (g.guides.size() == 1) out.target = {values(std::size_t(64) * g.audio_t, h + 1), g.audio_t};
+      }
+    }
+    if (g.standalone_audio.reference_t > 0) {
+      const std::uint64_t h = hash_of(in.audio, std::size_t(g.standalone_audio.cut) * 2 * sizeof(float));
+      out.standalone_ref = {values(std::size_t(64) * g.standalone_audio.reference_t, h), g.standalone_audio.reference_t};
+      out.target = {values(std::size_t(64) * g.audio_t, h + 1), g.audio_t};
+    }
+    return out;
   };
   e.prompt = [&](const h3_inputs& in, const engine::Geometry& g) {
     ++counts.prompt;
     std::uint64_t h = hash_of(in.prompt, std::strlen(in.prompt));
     for (const h3_picture& pic : engine::input_sheets(in)) h = hash_of(pic.rgb, picture_bytes(pic.width, pic.height), h);
-    h = hash_of(in.guide, std::size_t(g.guide_frames) * picture_bytes(in.guide_width, in.guide_height), h);
+    const std::vector<h3_video> vids = engine::input_guides(in);
+    for (std::size_t i = 0; i < g.guides.size(); ++i)
+      h = hash_of(vids[i].rgb, std::size_t(g.guides[i].frames) * picture_bytes(vids[i].width, vids[i].height), h);
     engine::Prompt p;
     const std::vector<float> v = values(std::size_t(40) * model::text_dim, h);
     for (float x : v) p.states.push_back(__nv_bfloat16(x));
@@ -200,13 +225,13 @@ int main() {
         ++rm_sh_c;
         return std::vector<engine::Sheet>{{std::vector<float>(24 * 16, 1.f), 4, 4}};
       };
-      rm_enc.guide = [&](const h3_inputs&, const engine::Geometry&) {
+      rm_enc.guides = [&](const h3_inputs&, const engine::Geometry&) {
         ++rm_gd;
-        return engine::Guide{std::vector<float>(24 * 2 * 16, 1.f), 2, 4, 4};
+        return std::vector<engine::Guide>{{std::vector<float>(24 * 2 * 16, 1.f), 2, 4, 4}};
       };
       rm_enc.sound = [&](const h3_inputs&, const engine::Geometry& g) {
         ++rm_sd;
-        return engine::Sound{{}, std::vector<float>(std::size_t(64) * g.audio_t, 0.f), 0, g.audio_t};
+        return engine::Sound{{}, {}, {std::vector<float>(std::size_t(64) * g.audio_t, 0.f), g.audio_t}};
       };
       rm_enc.keyframes = [&](const engine::KeyframeInputs&, const engine::Geometry&) {
         ++rm_kf;
@@ -357,6 +382,46 @@ int main() {
       expect_counts("2-sheet bypass (--encode-cache off)", mc, 3, 3, 2, 2);
       expect_log(log, "prompt=miss sheet=miss guide=miss sound=miss");
       check::require(!is_hit, "bypass must report miss");
+    }
+
+    {
+      std::vector<std::uint8_t> v1_rgb(std::size_t(22) * 64 * 64 * 3, 20), v2_rgb(std::size_t(22) * 64 * 64 * 3, 80);
+      std::vector<float> v1_aud(std::size_t(44000) * 2, 0.1f), v2_aud(std::size_t(44000) * 2, 0.2f);
+      h3_video vids[2] = {
+          {v1_rgb.data(), 22, 64, 64, 24.f, 0.0, v1_aud.data(), 44000, 48000, 2},
+          {v2_rgb.data(), 22, 64, 64, 24.f, 0.23, v2_aud.data(), 44000, 48000, 2},
+      };
+      h3_inputs mv{};
+      mv.guides = vids, mv.guide_count = 2;
+      mv.sheet = sheet.rgb.data(), mv.sheet_width = sheet.width, mv.sheet_height = sheet.height;
+      mv.prompt = prompt.c_str();
+      mv.width = 128, mv.height = 128, mv.frames = 22;
+      engine::PackSettings mv_s = settings;
+      mv_s.audio_mode = engine::AudioMode::generate;
+      const engine::Geometry gmv = engine::geometry(mv, mv_s);
+
+      Counts vc;
+      engine::Cache vcache("encoders-v1", stand_ins(vc));
+      log = logged([&] { is_hit = vcache.refresh(mv, gmv).is_hit; });
+      expect_counts("2-video cold", vc, 1, 1, 1, 1);
+      expect_log(log, "prompt=miss sheet=miss guide=miss sound=miss");
+
+      log = logged([&] { is_hit = vcache.refresh(mv, gmv).is_hit; });
+      expect_counts("2-video warm", vc, 1, 1, 1, 1);
+      expect_log(log, "prompt=hit sheet=hit guide=hit sound=hit");
+      check::require(is_hit, "2-video repeat must hit");
+
+      v2_rgb[v2_rgb.size() / 2] ^= 1;
+      log = logged([&] { is_hit = vcache.refresh(mv, gmv).is_hit; });
+      expect_counts("2-video, Video 2 pixel changed", vc, 2, 1, 2, 1);
+      expect_log(log, "prompt=miss sheet=hit guide=miss sound=hit");
+      check::require(!is_hit, "Video 2 pixel change must bust guide + prompt");
+
+      v2_aud[100] += 0.05f;
+      log = logged([&] { is_hit = vcache.refresh(mv, gmv).is_hit; });
+      expect_counts("2-video, Video 2 audio changed", vc, 2, 1, 2, 2);
+      expect_log(log, "prompt=hit sheet=hit guide=hit sound=miss");
+      check::require(!is_hit, "Video 2 audio change must bust sound");
     }
   });
 }

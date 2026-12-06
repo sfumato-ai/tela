@@ -12,7 +12,7 @@ Zero-Python C++20/CUDA engine ([`sfumato-ai/tela`](https://github.com/sfumato-ai
 ## 1. Setup, Multi-Root Models & Auto-Selection
 
 ```bash
-tela --version       # sfumato tela 0.4.35 (abi v2)
+tela --version       # sfumato tela 0.4.35 (abi v3)
 tela doctor --json   # GPU, compute arch, VRAM, 6-24 GB streaming plan, model roots, cache, ffmpeg
 ```
 
@@ -69,7 +69,7 @@ Put `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$TELA_MODELS/loras/` for 6-ste
 
 Read the official MiniMax-H3 prompting guides before drafting prompts: [Ref2VA guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md), [Base T2VA/FL2VA guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md), and [h3-prompt-writing SKILL.md](https://github.com/MiniMax-AI/MiniMax-H3/blob/main/skills/h3-prompt-writing/SKILL.md).
 
-Never send a one-sentence prompt for `Ref2VA` swaps or multi-reference edits (at `cfg=1.0`, classifier-free guidance off, short prompts often copy `<Video 1>` unchanged). Write the six-section structure to a file and pass `--prompt @/abs/prompt.txt` (image `--ref` maps to `<Picture 1..N>`, guide video to `<Video 1>`, spoken dialogue in `<d>[English] ...</d>`):
+Never send a one-sentence prompt for `Ref2VA` swaps or multi-reference edits (at `cfg=1.0`, classifier-free guidance off, short prompts often copy `<Video 1>` unchanged). Write the six-section structure to a file and pass `--prompt @/abs/prompt.txt` (image `--ref` maps to `<Picture 1..N>`, video `--ref` maps to `<Video 1..K>`, soundtracks to `<Audio 1..J>`, spoken dialogue in `<d>[English] ...</d>`):
 
 ```text
 subject_definitions:
@@ -105,6 +105,13 @@ tela render \
   --ref /abs/character.png:0.92mp --ref /abs/prop.png:512x512 \
   --size 736x1024 --frames 73 --audio generate --seed -1 \
   --prompt @/abs/multiref_prompt.txt -o /abs/multiref.mp4
+
+# Multi-Video Ref2VA (<Picture 1> + <Video 1> + <Video 2>; defaults to --audio generate; pass --guides list.txt for batch)
+tela render \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --ref /abs/sheet.png:0.92mp --ref /abs/v1.mp4 --ref /abs/v2.mp4:0.23mp --frames 73 --seed 1489 \
+  --prompt @/abs/multi_video_prompt.txt -o /abs/multi_video.mp4
 ```
 
 - **Blackwell NVFP4:** Swap `--checkpoint` to `minimax-h3-ref2va-nvfp4.safetensors` (auto `dit=nvfp4`), plus `--quant attn=fp4` for max speed or `--quant dit=nvfp4a8` for higher fidelity.
@@ -259,9 +266,9 @@ curl -fsS -X POST http://127.0.0.1:8765/v1/images/generations -H "Content-Type: 
 curl -fsS -X POST http://127.0.0.1:8765/v1/images/edits \
   -F "image=@/abs/face.png" -F "prompt=Golden-hour studio portrait of <Picture 1>" -F "size=736x1024"
 
-# Async video lifecycle: POST -> poll GET (GET /v1/videos lists all) -> download /content -> DELETE
+# Async video lifecycle: POST (JSON "refs" or multipart repeatable video/ref[]) -> poll GET -> download /content -> DELETE
 VID=$(curl -fsS -X POST http://127.0.0.1:8765/v1/videos -H "Content-Type: application/json" \
-  -d '{"prompt":"Ocean waves at golden hour","size":"736x1024","frames":73,"audio":"generate","seed":42}' | jq -r .id)
+  -d '{"prompt":"Combine <Picture 1>, <Video 1>, and <Video 2>","refs":["/abs/sheet.png:0.92mp","/abs/v1.mp4","/abs/v2.mp4"],"frames":73,"seed":1489}' | jq -r .id)
 curl -fsS "http://127.0.0.1:8765/v1/videos/$VID"              # poll until status == "completed"
 curl -fsS "http://127.0.0.1:8765/v1/videos/$VID/content" -o /abs/out.mp4
 curl -fsS -X DELETE "http://127.0.0.1:8765/v1/videos/$VID"
@@ -279,7 +286,7 @@ curl -fsS -X POST http://127.0.0.1:8765/free                  # reclaim VRAM wit
 | Flag | Default | Verified Values & Notes |
 |---|---|---|
 | `--models`, `--preset`, `--checkpoint` | multi-root, `default`, auto | `--models` isolates one root; setting `--checkpoint` or `--preset` skips `default.txt` (add `--spark on`) |
-| `--ref <path[:size]>` | none (repeatable) | Image (`:WxH` or `:Xmp`), video (`:Xmp`), audio (`.wav`/`.mp3`/`.flac`/`.ogg`/`.m4a`) |
+| `--ref <path[:size]>` | none (repeatable) | Image (`<Picture 1..N>`, `:WxH` or `:Xmp`), video (`<Video 1..K>`, `:Xmp`, up to 16), audio (`.wav`/`.mp3`/`.flac`/`.ogg`/`.m4a`) |
 | `--refmod <spec>`, `--shots <@file>` | none, off | `--refmod name\|path[:strength[:copies]]` (`none`/`off` clears); `--shots @storyboard.json` |
 | `--canvas`, `--mask`, `--denoise`, `--diff-diffusion`, `--facefix` | off, off, `1.0`, `auto`, `off` | `--mask path[:invert\|:grow=N\|:feather=N]` (RGB luma, white=edit); `--denoise (0..1]`; `--diff-diffusion auto\|on\|off` |
 | `--first-frame`, `--last-frame` | off | FL2VA keyframes (`--frames >= 5`, mutually exclusive with `--ref` images/video) |

@@ -83,11 +83,11 @@ int main() {
 
     const std::vector<te::Clip> clips = {
         {.prompt = "A cinematic wide shot of a misty cyberpunk alleyway at night, neon reflections rippling across wet cobblestone streets as a lone courier walks past glowing ramen stalls, warm steam rising into the rain.",
-         .has_soundtrack = true},
+         .standalone_audio_count = 1},
         {.prompt = "Close-up studio portrait of an elderly clockmaker adjusting tiny brass gears with jeweler tweezers under warm tungsten lamplight, shallow depth of field, crisp mechanical ticking audio.",
-         .has_soundtrack = true},
+         .standalone_audio_count = 1},
         {.prompt = "An aerial drone shot gliding over sunlit alpine glaciers and turquoise glacial lakes at dawn, subtle wind gusts and distant ice creaking.",
-         .has_soundtrack = false},
+         .standalone_audio_count = 0},
     };
 
     const double int8_gb = double(fs::file_size(int8_path)) / 1e9;

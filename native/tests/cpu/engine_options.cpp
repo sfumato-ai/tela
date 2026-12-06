@@ -448,11 +448,17 @@ int main() {
       const fs::path sheet3_bmp = scratch / "sheet3.bmp";
       write_bmp32(sheet2_bmp);
       write_bmp32(sheet3_bmp);
+      const fs::path batch_list = scratch / "batch.txt";
+      std::ofstream(batch_list) << vid_a.string() << "\n" << vid_b.string() << "\n";
+      expect_cli(h3_bin,
+                 {"render", "--guides", batch_list.string(), "--ref", vid_a.string(), "--prompt", "hi",
+                  "-o", (scratch / "out").string()},
+                 {"--guides", "cannot be combined"});
       expect_cli(h3_bin,
                  {"render", "--ref", sheet_bmp.string() + ":736x1312", "--ref", sheet2_bmp.string() + ":0.25mp",
-                  "--ref", sheet3_bmp.string(), "--ref", vid_a.string() + ":0.23mp", "--ref", vid_b.string(),
+                  "--ref", sheet3_bmp.string(), "--ref", vid_a.string() + ":0.23mp", "--ref", vid_b.string() + ":0.5mp",
                   "--prompt", "hi", "--size", "0.5mp", "--encode-cache", "off", "--step-cache", "reuse",
-                  "-o", (scratch / "out").string(), "--unknown-opt", "1"},
+                  "-o", (scratch / "out.mp4").string(), "--unknown-opt", "1"},
                  {"unknown option 'unknown-opt'"});
       expect_cli(h3_bin,
                  {"render", "--ref", sheet_bmp.string(), "--ref", vid_a.string(), "--prompt", "hi",
@@ -512,10 +518,11 @@ int main() {
                   "--window-rope", "bogus", "-o", (scratch / "out.mp4").string()},
                  {"window-rope"});
       {
-        require(h3_abi_version() == 2u, "h3_abi_version == 2");
+        require(h3_abi_version() == 3u, "h3_abi_version == 3");
         require(h3_inputs_bytes() == sizeof(h3_inputs), "h3_inputs_bytes");
         require(h3_outputs_bytes() == sizeof(h3_outputs), "h3_outputs_bytes");
         require(h3_picture_bytes() == sizeof(h3_picture), "h3_picture_bytes");
+        require(h3_video_bytes() == sizeof(h3_video), "h3_video_bytes");
         require(h3_free_vram(nullptr) == 1, "h3_free_vram(NULL) fails cleanly");
 
         const engine::Options r10 = parse({"cfg=3.5", "prompt-neg=blurry, deformed", "sampler=euler", "dwd-adapter=pi_dwd.safetensors"});
@@ -582,7 +589,7 @@ int main() {
 
       {
         const CliResult ver = run_h3(h3_bin, {"--version"});
-        require(ver.code == 0 && ver.output.find("sfumato tela " H3_VERSION " (abi v2)") != std::string::npos,
+        require(ver.code == 0 && ver.output.find("sfumato tela " H3_VERSION " (abi v3)") != std::string::npos,
                 "--version output: " + ver.output);
         const CliResult hlp = run_h3(h3_bin, {"--help"});
         require(hlp.code == 0 && hlp.output.find("tela doctor") != std::string::npos &&

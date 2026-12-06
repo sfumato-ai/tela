@@ -383,7 +383,9 @@ Cache make_cache(h3_engine& e) {
   Encoders encoders{
       .prepare = [&e](const h3_inputs& in, const Geometry& g, bool np, bool nsh, bool ng, bool ns, bool nkf) {
         Codecs& codecs = ensure_codecs(e);
-        const int pf = (e.active_prompt_frames > 0) ? std::min(g.guide_frames, e.active_prompt_frames) : g.guide_frames;
+        int pf = 0;
+        for (const GuideGeometry& gg : g.guides)
+          pf += (e.active_prompt_frames > 0) ? std::min(gg.frames, e.active_prompt_frames) : gg.frames;
         const std::size_t need = codecs.encode_scratch_bytes(g, np, nsh, ng, ns, nkf);
         const std::size_t floor = np ? ((std::size_t(2200) << 20) + std::size_t(pf / 24) * (std::size_t(40) << 20)) : 0;
         ensure_vram(e, std::max(need, floor), std::size_t(512) << 20);
@@ -392,12 +394,13 @@ Cache make_cache(h3_engine& e) {
       .prompt = [&e](const h3_inputs& in, const Geometry& g) {
         const bool cap = (e.active_prompt_frames == 0) && (e.options.codec_opsd.mode == RefTokensMode::pcrg);
         Geometry pg = g;
-        if (e.active_prompt_frames > 0 && pg.guide_frames > e.active_prompt_frames) pg.guide_frames = e.active_prompt_frames;
+        if (e.active_prompt_frames > 0 && pg.guides.size() == 1 && pg.guides[0].frames > e.active_prompt_frames)
+          pg.guides[0].frames = e.active_prompt_frames;
         return ensure_codecs(e).encode_prompt(in, pg, e.model.arena, e.stream, e.options.is_cache, e.active_gazes, cap,
                                               picture_label_of(e), e.active_keyframes);
       },
       .sheets = [&e](const h3_inputs& in, const Geometry& g) { return ensure_codecs(e).encode_sheets(in, g, e.model.arena, e.stream); },
-      .guide = [&e](const h3_inputs& in, const Geometry& g) { return ensure_codecs(e).encode_guide(in, g, e.model.arena, e.stream); },
+      .guides = [&e](const h3_inputs& in, const Geometry& g) { return ensure_codecs(e).encode_guides(in, g, e.model.arena, e.stream); },
       .sound = [&e](const h3_inputs& in, const Geometry& g) { return ensure_codecs(e).encode_sound(in, g, e.model.arena, e.stream); },
       .keyframes = [&e](const KeyframeInputs& kf, const Geometry& g) { return ensure_codecs(e).encode_keyframes(kf, g, e.model.arena, e.stream); },
   };
@@ -521,8 +524,9 @@ void write_banner(const h3_engine& e, double ready_s) {
 
 model::Request pack_with_pcrg(const Encoded& encoded, const h3_inputs& eff, const Geometry& geometry, const Options& options) {
   Encoded pruned = encoded;
-  const int ph = pruned.guide.h / 2, pw = pruned.guide.w / 2, cells = ph * pw;
-  const std::vector<float> r_map = pcrg_redundancy_scores(pruned.guide.latent, pruned.guide.t, pruned.guide.h, pruned.guide.w);
+  Guide& g0 = pruned.guides.at(0);
+  const int ph = g0.h / 2, pw = g0.w / 2, cells = ph * pw;
+  const std::vector<float> r_map = pcrg_redundancy_scores(g0.latent, g0.t, g0.h, g0.w);
   std::vector<float> g24(cells, 0.f), g40(cells, 0.f), g_map(cells, 0.f);
   const int blocks = std::max(1, pruned.prompt.guide_blocks), sv = pruned.prompt.sheet_vision_count;
   if (int(pruned.prompt.vision_rows.size()) >= sv + blocks * cells && !pruned.prompt.attn_l24.empty()) {
@@ -538,15 +542,15 @@ model::Request pack_with_pcrg(const Encoded& encoded, const h3_inputs& eff, cons
 
   const float rho = options.codec_opsd.video_drop.value_or(0.70f), sigma = options.codec_opsd.pcrg_sigma;
   const PcrgAssignment asgn = pcrg_assign(r_map, g_map, ph, pw, rho, sigma);
-  pruned.guide.keep.resize(std::size_t(pruned.guide.t) * cells);
-  pruned.guide.cache.resize(std::size_t(pruned.guide.t) * cells);
-  for (int tf = 0; tf < pruned.guide.t; ++tf) {
-    std::copy(asgn.keep_mask.begin(), asgn.keep_mask.end(), pruned.guide.keep.begin() + std::size_t(tf) * cells);
-    std::copy(asgn.cache_mask.begin(), asgn.cache_mask.end(), pruned.guide.cache.begin() + std::size_t(tf) * cells);
+  g0.keep.resize(std::size_t(g0.t) * cells);
+  g0.cache.resize(std::size_t(g0.t) * cells);
+  for (int tf = 0; tf < g0.t; ++tf) {
+    std::copy(asgn.keep_mask.begin(), asgn.keep_mask.end(), g0.keep.begin() + std::size_t(tf) * cells);
+    std::copy(asgn.cache_mask.begin(), asgn.cache_mask.end(), g0.cache.begin() + std::size_t(tf) * cells);
   }
   if (!options.codec_opsd.ref_mask.empty()) {
-    const std::vector<std::uint8_t> rmask = load_ref_mask(options.codec_opsd.ref_mask, pruned.guide.t, ph, pw, geometry.guide_frames);
-    for (std::size_t i = 0; i < rmask.size(); ++i) if (rmask[i] && !pruned.guide.keep[i]) pruned.guide.keep[i] = pruned.guide.cache[i] = 1;
+    const std::vector<std::uint8_t> rmask = load_ref_mask(options.codec_opsd.ref_mask, g0.t, ph, pw, geometry.guides[0].frames);
+    for (std::size_t i = 0; i < rmask.size(); ++i) if (rmask[i] && !g0.keep[i]) g0.keep[i] = g0.cache[i] = 1;
   }
   model::Request req = pack(pruned, eff, options.pack);
   log("pcrg", std::format("grid={}x{} rho={:.2f} sigma={:.2f} keep={} ({:.1f}%) cache={} ({:.1f}%) prune={} ({:.1f}%) rows={} reusable_begin={}",
@@ -565,24 +569,34 @@ model::Request pack_with_codec_gaze(const Encoded& encoded, const GazeSet& gazes
     for (std::size_t i = 0; i < std::min(pruned.sheets.size(), gazes.sheets.size()); ++i)
       pruned.sheets[i].keep = gazes.sheets[i].keep;
   }
-  pruned.guide.keep = gazes.guide.keep;
-  if (!options.codec_opsd.ref_mask.empty()) {
-    const auto rmask = load_ref_mask(options.codec_opsd.ref_mask, pruned.guide.t, pruned.guide.h / 2, pruned.guide.w / 2, geometry.guide_frames);
-    for (std::size_t i = 0; i < std::min(rmask.size(), pruned.guide.keep.size()); ++i) if (rmask[i]) pruned.guide.keep[i] = 1;
+  for (std::size_t i = 0; i < std::min(pruned.guides.size(), gazes.guides.size()); ++i)
+    pruned.guides[i].keep = gazes.guides[i].keep;
+  if (!options.codec_opsd.ref_mask.empty() && pruned.guides.size() == 1) {
+    Guide& g0 = pruned.guides[0];
+    const auto rmask = load_ref_mask(options.codec_opsd.ref_mask, g0.t, g0.h / 2, g0.w / 2, geometry.guides[0].frames);
+    for (std::size_t i = 0; i < std::min(rmask.size(), g0.keep.size()); ++i) if (rmask[i]) g0.keep[i] = 1;
   }
   model::Request req = pack(pruned, eff, options.pack);
-  int sh_kept = 0, sh_tot = 0;
+  int sh_kept = 0, sh_tot = 0, gd_kept = 0, gd_tot = 0;
   for (const Gaze& gz : gazes.sheets) sh_kept += gz.kept_count(), sh_tot += gz.total_count();
+  for (const Gaze& gz : gazes.guides) gd_kept += gz.kept_count(), gd_tot += gz.total_count();
   log("codec_opsd", std::format("gaze_ms={:.1f} sheet={}/{} guide={}/{} text={} total_rows={} ref=[{},{})",
-                                gaze_ms, sh_kept, sh_tot, gazes.guide.kept_count(), gazes.guide.total_count(),
+                                gaze_ms, sh_kept, sh_tot, gd_kept, gd_tot,
                                 int(pruned.prompt.tags.size()), req.layout.rows, req.layout.ref_video_begin, req.layout.ref_video_end));
   return req;
 }
 
 void check_inputs(const h3_inputs& in) {
   if (in.request) return;
-  if ((in.guide || in.guide_frames > 0) && (!in.guide || in.guide_frames <= 0 || in.guide_width <= 0 || in.guide_height <= 0))
-    throw std::runtime_error("inputs: the guide is missing or empty");
+  const std::vector<h3_video> guides = input_guides(in);
+  for (std::size_t i = 0; i < guides.size(); ++i) {
+    const h3_video& g = guides[i];
+    if (!g.rgb || g.frames <= 0 || g.width <= 0 || g.height <= 0)
+      throw std::runtime_error(guides.size() == 1 ? "inputs: the guide is missing or empty"
+                                                  : "inputs: guide " + std::to_string(i + 1) + " is missing or empty");
+    if (g.audio && (g.audio_samples <= 0 || g.audio_rate <= 0 || g.audio_channels <= 0))
+      throw std::runtime_error("inputs: the audio has no samples, rate or channels");
+  }
   if (in.sheet_count < 0) throw std::runtime_error("inputs: sheet_count must be non-negative");
   if (in.sheet_count > 0 || in.sheet || in.sheet_width > 0 || in.sheet_height > 0) {
     if (in.sheet_count > 0 && !in.sheets) throw std::runtime_error("inputs: sheets pointer is null");
@@ -612,6 +626,7 @@ struct ProgressRelay {
 
 struct RenderState {
   h3_inputs eff{};
+  std::vector<h3_video> eff_guides;
   PackSettings eff_pack;
   plan::Settings eff_attn;
   model::Request request;
@@ -651,7 +666,7 @@ struct ConditioningResult {
 
 ConditioningResult encode_conditioning(h3_engine& e, RenderState& s, Codecs& codecs, h3_outputs& out) {
   ConditioningResult cond;
-  cond.has_guide = s.geometry.guide_frames > 0;
+  cond.has_guide = s.geometry.has_guides();
   cond.is_pcrg = cond.has_guide && (e.options.codec_opsd.mode == RefTokensMode::pcrg);
 
   const auto mark = Clock::now();
@@ -676,7 +691,8 @@ ConditioningResult encode_conditioning(h3_engine& e, RenderState& s, Codecs& cod
     h3_inputs neg_in = s.eff;
     neg_in.prompt = s.eff.prompt_neg ? s.eff.prompt_neg : "";
     Geometry neg_geom = s.geometry;
-    if (s.wplan.is_windowed()) neg_geom.guide_frames = std::min(neg_geom.guide_frames, window_pixel_frames(s.wplan.window_t));
+    if (s.wplan.is_windowed() && neg_geom.guides.size() == 1)
+      neg_geom.guides[0].frames = std::min(neg_geom.guides[0].frames, window_pixel_frames(s.wplan.window_t));
     ensure_vram(e, codecs.encode_scratch_bytes(neg_geom, true, false, false, false, false), std::size_t(512) << 20);
     cond.cfg_encoded = encoded.encoded;
     cond.cfg_encoded->prompt_neg = codecs.encode_prompt(
@@ -700,7 +716,8 @@ std::vector<Prompt> encode_window_prompts(h3_engine& e, RenderState& s, Codecs& 
   const auto sp_t0 = Clock::now();
   win_prompts.reserve(split_texts.size());
   Geometry wp_geom = s.geometry;
-  wp_geom.guide_frames = std::min(wp_geom.guide_frames, window_pixel_frames(s.wplan.window_t));
+  if (wp_geom.guides.size() == 1)
+    wp_geom.guides[0].frames = std::min(wp_geom.guides[0].frames, window_pixel_frames(s.wplan.window_t));
   ensure_vram(e, codecs.encode_scratch_bytes(wp_geom, true, false, false, false, false), std::size_t(512) << 20);
   for (const std::string& wp_str : split_texts) {
     h3_inputs wp_in = s.eff;
@@ -912,6 +929,16 @@ void pack_dit_request(h3_engine& e, RenderState& s, Codecs& codecs, const Condit
   out.pack_ms = since_ms(mark);
 }
 
+void strip_audio(RenderState& s) {
+  s.eff.audio = nullptr, s.eff.audio_samples = s.eff.audio_rate = s.eff.audio_channels = 0;
+  if (s.eff.guide_count > 0 && s.eff.guides) {
+    s.eff_guides.assign(s.eff.guides, s.eff.guides + s.eff.guide_count);
+    for (h3_video& v : s.eff_guides)
+      v.audio = nullptr, v.audio_samples = v.audio_rate = v.audio_channels = 0;
+    s.eff.guides = s.eff_guides.data();
+  }
+}
+
 void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
   perf::Range nvtx_encode("encode");
   if (s.eff.request) {
@@ -946,7 +973,17 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
   s.geometry = engine::geometry(s.eff, s.eff_pack, s.keyframes.empty() ? nullptr : &s.keyframes);
   if (s.geometry.frames == 1) {
     s.eff_pack.audio_mode = AudioMode::none;
-    s.eff.audio = nullptr, s.eff.audio_samples = 0, s.eff.audio_rate = 0, s.eff.audio_channels = 0;
+    strip_audio(s);
+  }
+  if (s.geometry.guides.size() > 1) {
+    if (e.options.window_frames > 0)
+      throw std::runtime_error("multi-video rendering does not support --window-frames");
+    if (e.options.codec_opsd.mode == RefTokensMode::pcrg)
+      throw std::runtime_error("multi-video rendering does not support --ref-tokens pcrg; use --ref-tokens full or --ref-tokens codec");
+    if (!e.options.codec_opsd.ref_mask.empty())
+      throw std::runtime_error("multi-video rendering does not support --ref-mask");
+    if (s.eff_pack.audio_mode == AudioMode::forced && s.geometry.standalone_audio.reference_t <= 0)
+      throw std::runtime_error("forced audio with multiple guide videos requires an explicit standalone audio file (--audio <path> or --ref <audio>)");
   }
   if (s.relay.fn) {
     s.relay.base.frames = s.geometry.frames, s.relay.base.width = s.geometry.width, s.relay.base.height = s.geometry.height;
@@ -955,18 +992,23 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
   }
 
   Codecs& codecs = ensure_codecs(e);
-  const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.guide_frames > 0 || s.geometry.has_keyframes() || s.has_canvas;
+  const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.has_guides() || s.geometry.has_keyframes() || s.has_canvas;
   const bool use_dwd = !e.options.dwd_adapter.empty();
   const bool use_img = !use_dwd && s.geometry.video_t == 1 && !e.options.image_vae.empty();
   const bool need_video_dec = !use_dwd && !use_img;
   const bool need_image_dec = use_img;
-  const bool need_audio = (s.eff.audio != nullptr && s.geometry.sound_cut > 0) ||
+  const bool need_audio = s.geometry.has_any_audio() ||
                           (s.eff_pack.audio_mode == AudioMode::generate && s.geometry.audio_t > 0) ||
-                          (s.geometry.is_remake && s.geometry.audio_t > 0 && s.geometry.sound_samples > 0);
+                          (s.geometry.is_remake && s.geometry.audio_t > 0 && s.geometry.target_audio_samples > 0);
   codecs.check_required(need_video_enc, need_video_dec, need_image_dec, need_audio);
   const std::size_t eff_budget_bytes = effective_budget_bytes(e);
-  s.wplan = plan_windows(s.geometry.video_t, s.geometry.audio_t, s.geometry.reference_t, e.options.window_frames,
-                         e.options.window_overlap, eff_budget_bytes, s.geometry.height / 16, s.geometry.width / 16);
+  std::size_t ref_video_tokens = 0;
+  for (const GuideGeometry& gg : s.geometry.guides)
+    ref_video_tokens += std::size_t(latent_frames(gg.frames)) * std::size_t(gg.height / 32) * std::size_t(gg.width / 32);
+  const std::size_t win_budget = s.geometry.guides.size() > 1 ? 0 : eff_budget_bytes;
+  s.wplan = plan_windows(s.geometry.video_t, s.geometry.audio_t, s.geometry.total_ref_audio_t(), e.options.window_frames,
+                         e.options.window_overlap, win_budget, s.geometry.height / 16, s.geometry.width / 16,
+                         ref_video_tokens);
   if (s.wplan.is_windowed() && !e.options.dwd_adapter.empty())
     throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
 
@@ -1224,9 +1266,13 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   if (s.eff.frames == 0 && (e.model.weights.pdd_steps > 1 || !e.model.weights.has_audio)) s.eff.frames = 1;
   if (s.eff.cfg_scale <= 0.f && e.options.cfg_scale > 0.f) s.eff.cfg_scale = e.options.cfg_scale;
   if (!s.eff.prompt_neg && !e.options.prompt_neg.empty()) s.eff.prompt_neg = e.options.prompt_neg.c_str();
-  if (s.eff_pack.audio_mode == AudioMode::forced && !s.eff.audio && !e.options.has_explicit_audio_mode && !s.eff_pack.is_remake)
-    s.eff_pack.audio_mode = AudioMode::generate;
-  if (s.eff_pack.audio_mode == AudioMode::none) s.eff.audio = nullptr, s.eff.audio_samples = s.eff.audio_rate = s.eff.audio_channels = 0;
+  const std::vector<h3_video> raw_guides = input_guides(s.eff);
+  const bool has_single_audio = (raw_guides.size() == 1 && raw_guides[0].audio != nullptr) ||
+                                (raw_guides.empty() && s.eff.audio != nullptr);
+  if (s.eff_pack.audio_mode == AudioMode::forced && !e.options.has_explicit_audio_mode && !s.eff_pack.is_remake) {
+    if (raw_guides.size() >= 2 || !has_single_audio) s.eff_pack.audio_mode = AudioMode::generate;
+  }
+  if (s.eff_pack.audio_mode == AudioMode::none) strip_audio(s);
 
   if (e.progress_fn) {
     s.relay.fn = e.progress_fn, s.relay.ctx = e.progress_ctx;
@@ -1423,11 +1469,11 @@ refmod::Item encode_refmod_source(const RefModSource& src, const Options& opts, 
   } else if (src.kind == refmod::Kind::video) {
     const int max_clip_frames = cfg.max_frames <= 0 ? 0 : round_up_frames(cfg.max_frames);
     const Clip clip = read_clip(src.path, max_clip_frames);
+    const h3_video vid{clip.frames.data(), clip.count, clip.width, clip.height, 24.f, src.megapixels, nullptr, 0, 0, 0};
     h3_inputs in{};
-    in.guide = clip.frames.data(), in.guide_frames = clip.count, in.guide_width = clip.width,
-    in.guide_height = clip.height, in.guide_fps = 24.f, in.frames = cfg.max_frames;
+    in.guides = &vid, in.guide_count = 1, in.frames = cfg.max_frames;
     const Geometry g = geometry(in, opts.pack);
-    Guide encoded = codecs.encode_guide(in, g, arena, stream);
+    Guide encoded = codecs.encode_guides(in, g, arena, stream).at(0);
     item.t = encoded.t, item.h = encoded.h, item.w = encoded.w;
     item.latent = std::move(encoded.latent);
     item.source = "video";

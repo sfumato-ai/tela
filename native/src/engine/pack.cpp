@@ -247,9 +247,12 @@ void check_pieces(const Encoded& e, const Geometry& g, AudioMode audio_mode) {
     const std::string label = sheets.size() == 1 ? "the sheet" : "sheet " + std::to_string(i + 1);
     grid(label, 1, sheets[i].h, sheets[i].w, sheets[i].latent.size(), 1, g.sheets[i].height / k_latent_pixels, g.sheets[i].width / k_latent_pixels);
   }
-  if (g.guide_frames > 0) {
-    grid("the guide", e.guide.t, e.guide.h, e.guide.w, e.guide.latent.size(), latent_frames(g.guide_frames),
-         g.guide_height / k_latent_pixels, g.guide_width / k_latent_pixels);
+  if (e.guides.size() != g.guides.size())
+    refuse("got " + std::to_string(e.guides.size()) + " encoded guides, the inputs need " + std::to_string(g.guides.size()));
+  for (std::size_t i = 0; i < e.guides.size(); ++i) {
+    const std::string label = e.guides.size() == 1 ? "the guide" : "guide " + std::to_string(i + 1);
+    grid(label, e.guides[i].t, e.guides[i].h, e.guides[i].w, e.guides[i].latent.size(),
+         latent_frames(g.guides[i].frames), g.guides[i].height / k_latent_pixels, g.guides[i].width / k_latent_pixels);
   }
   if (!e.canvas.empty()) {
     grid("the canvas", e.canvas.t, e.canvas.h, e.canvas.w, e.canvas.latent.size(), g.video_t,
@@ -269,14 +272,31 @@ void check_pieces(const Encoded& e, const Geometry& g, AudioMode audio_mode) {
   }
   const AudioMode eff_audio = (g.audio_t <= 0) ? AudioMode::none : audio_mode;
   const auto latent_size = [](int steps) { return std::size_t(audio_in) * audio_streams * steps; };
-  if (eff_audio == AudioMode::forced && g.reference_t <= 0 && !g.is_remake)
+  if (eff_audio == AudioMode::forced && g.forced_audio().reference_t <= 0 && !g.is_remake) {
+    if (g.guides.size() > 1)
+      refuse("forced audio with multiple guide videos requires an explicit standalone audio file (--audio <path> or --ref <audio>)");
     refuse("the render needs the clip's sound (forced audio); pass --audio generate or --audio none for silent inputs");
-  if ((eff_audio == AudioMode::forced || (eff_audio == AudioMode::generate && g.reference_t > 0)) && !g.is_remake &&
-      (e.sound.reference_t != g.reference_t || e.sound.reference.size() != latent_size(e.sound.reference_t)))
-    refuse("the sound's reference has " + std::to_string(e.sound.reference_t) + " audio steps, the inputs need " + std::to_string(g.reference_t));
+  }
+  if (eff_audio != AudioMode::none && !g.is_remake) {
+    for (std::size_t i = 0; i < g.guides.size(); ++i) {
+      const int want_rt = g.guides[i].audio.reference_t;
+      if (want_rt <= 0) continue;
+      if (i >= e.sound.guide_refs.size() || e.sound.guide_refs[i].steps != want_rt ||
+          e.sound.guide_refs[i].latent.size() != latent_size(want_rt)) {
+        const int got_rt = i < e.sound.guide_refs.size() ? e.sound.guide_refs[i].steps : 0;
+        const std::string label = g.guides.size() == 1 ? "the sound's reference" : "guide " + std::to_string(i + 1) + " reference sound";
+        refuse(label + " has " + std::to_string(got_rt) + " audio steps, the inputs need " + std::to_string(want_rt));
+      }
+    }
+    if (g.standalone_audio.reference_t > 0 &&
+        (e.sound.standalone_ref.steps != g.standalone_audio.reference_t ||
+         e.sound.standalone_ref.latent.size() != latent_size(g.standalone_audio.reference_t)))
+      refuse("the sound's reference has " + std::to_string(e.sound.standalone_ref.steps) +
+             " audio steps, the inputs need " + std::to_string(g.standalone_audio.reference_t));
+  }
   if (eff_audio == AudioMode::forced &&
-      (e.sound.target_t != g.audio_t || e.sound.target.size() != latent_size(e.sound.target_t)))
-    refuse("the sound's target has " + std::to_string(e.sound.target_t) + " audio steps, the target needs " + std::to_string(g.audio_t));
+      (e.sound.target.steps != g.audio_t || e.sound.target.latent.size() != latent_size(e.sound.target.steps)))
+    refuse("the sound's target has " + std::to_string(e.sound.target.steps) + " audio steps, the target needs " + std::to_string(g.audio_t));
   for (std::size_t i = 0; i < e.refmods.size(); ++i) {
     const RefModBlock& rm = e.refmods[i];
     const std::string label = "refmod " + std::to_string(i + 1);
@@ -304,6 +324,18 @@ struct PackedRefMod {
   std::span<const float> rows;
 };
 
+struct PackedGuide {
+  Frame frame;
+  int t = 0;
+  std::span<const float> rows;
+  std::span<const std::uint8_t> keep;
+  int ref_audio_t = 0;
+  std::span<const float> ref_audio_rows;
+  bool pcrg_active = false;
+  std::span<const std::uint8_t> pcrg_keep;
+  std::span<const std::uint8_t> pcrg_cache;
+};
+
 struct SequenceSlice {
   const std::vector<std::uint8_t>& prompt_tags;
   std::span<const PackedKeyframe> keyframes;
@@ -312,17 +344,9 @@ struct SequenceSlice {
   const Frame& target;
   int video_t = 0;
   int audio_t = 0;
-  bool has_ref_audio = false;
-  int ref_audio_t = 0;
-  std::span<const float> ref_audio_rows;
-  bool has_guide = false;
-  const Frame& guide;
-  int guide_t = 0;
-  std::span<const float> guide_rows;
-  std::span<const std::uint8_t> guide_keep;
-  bool pcrg_active = false;
-  std::span<const std::uint8_t> pcrg_keep;
-  std::span<const std::uint8_t> pcrg_cache;
+  std::span<const PackedGuide> guides;
+  int standalone_audio_t = 0;
+  std::span<const float> standalone_audio_rows;
   std::span<const PackedRefMod> refmods;
   double rope_shift = 0.0;
   bool is_remake = false;
@@ -343,77 +367,99 @@ double refmod_time_span(const PackedRefMod& rm) {
 PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
   const int text_rows = int(s.prompt_tags.size());
   Sequence seq;
+  std::vector<float> cond_video, cond_audio;
   seq.text(text_rows);
-  const double guide_span = s.has_guide ? time_span(s.guide_t) : 0.0;
-  const double sheets_cursor = double(text_rows) + (s.is_remake ? guide_span : 0.0);
-  const double ref_cursor = s.is_remake ? double(text_rows) : (double(text_rows) + double(s.sheets.size()) + s.rope_shift);
-  const double refmod_cursor =
-      s.is_remake ? (sheets_cursor + double(s.sheets.size()) + s.rope_shift)
-                  : (ref_cursor + std::max(s.has_ref_audio ? double(s.ref_audio_t) : 0.0, guide_span));
+
+  double sheets_cursor = double(text_rows);
+  std::vector<double> guide_cursors;
+  guide_cursors.reserve(s.guides.size());
+  double standalone_audio_cursor = 0.0;
+  double refmod_cursor = 0.0;
+  if (s.is_remake) {
+    const double guide_span = s.guides.empty() ? 0.0 : time_span(s.guides[0].t);
+    if (!s.guides.empty()) guide_cursors.push_back(double(text_rows));
+    sheets_cursor = double(text_rows) + guide_span;
+    refmod_cursor = sheets_cursor + double(s.sheets.size()) + s.rope_shift;
+  } else {
+    double cursor = double(text_rows) + double(s.sheets.size()) + s.rope_shift;
+    for (const PackedGuide& pg : s.guides) {
+      guide_cursors.push_back(cursor);
+      cursor += std::max(pg.ref_audio_t > 0 ? double(pg.ref_audio_t) : 0.0, time_span(pg.t));
+    }
+    standalone_audio_cursor = cursor;
+    if (s.standalone_audio_t > 0) cursor += double(s.standalone_audio_t);
+    refmod_cursor = cursor;
+  }
   double refmod_span = 0.0;
   for (const PackedRefMod& rm : s.refmods) refmod_span += refmod_time_span(rm);
   const double target_cursor = refmod_cursor + refmod_span;
-  const bool pcrg_on = !s.is_remake && s.has_guide && s.pcrg_active;
-  const bool has_pcrg_keep = pcrg_on && count_kept(s.pcrg_keep) > 0;
-  const bool has_pcrg_cache = pcrg_on && count_kept(s.pcrg_cache) > 0;
-  const std::span<const std::uint8_t> guide_tail =
-      !s.has_guide ? std::span<const std::uint8_t>{}
-                   : (pcrg_on ? (has_pcrg_cache ? s.pcrg_cache : std::span<const std::uint8_t>{}) : s.guide_keep);
-  const bool emit_guide_tail = s.has_guide && (!pcrg_on || has_pcrg_cache);
 
-  for (const PackedKeyframe& kf : s.keyframes)
+  for (const PackedKeyframe& kf : s.keyframes) {
     seq.video(Kind::cond, kf.t, s.target, target_cursor + k_frame_rescale * double(kf.frame_index));
-  if (has_pcrg_keep) seq.video_sparse(Kind::cond, s.guide_t, s.guide, ref_cursor, s.pcrg_keep, false);
+    if (build_cond) cond_video.insert(cond_video.end(), kf.rows.begin(), kf.rows.end());
+  }
+  if (!s.is_remake) {
+    for (std::size_t gi = 0; gi < s.guides.size(); ++gi) {
+      const PackedGuide& pg = s.guides[gi];
+      if (pg.pcrg_active && count_kept(pg.pcrg_keep) > 0) {
+        seq.video_sparse(Kind::cond, pg.t, pg.frame, guide_cursors[gi], pg.pcrg_keep, false);
+        if (build_cond) append_filtered(cond_video, pg.rows, pg.pcrg_keep);
+      }
+    }
+  }
+
   auto emit_sheets = [&] {
     double c = sheets_cursor;
-    for (const Sheet& sh : s.sheets) {
+    for (std::size_t si = 0; si < s.sheets.size(); ++si) {
+      const Sheet& sh = s.sheets[si];
       seq.video_sparse(Kind::ref_img, 1, frame_of(sh.h, sh.w), c, sh.keep);
+      if (build_cond) append_filtered(cond_video, s.sheet_rows[si], sh.keep);
       c += 1.0;
     }
   };
-  auto emit_guide = [&] {
-    if (emit_guide_tail) seq.video_sparse(Kind::ref_img, s.guide_t, s.guide, ref_cursor, guide_tail, pcrg_on);
+  auto emit_guide_video = [&](std::size_t gi) {
+    const PackedGuide& pg = s.guides[gi];
+    const bool pcrg_on = !s.is_remake && pg.pcrg_active;
+    const bool has_pcrg_cache = pcrg_on && count_kept(pg.pcrg_cache) > 0;
+    if (pcrg_on && !has_pcrg_cache) return;
+    const std::span<const std::uint8_t> tail = pcrg_on ? pg.pcrg_cache : pg.keep;
+    seq.video_sparse(Kind::ref_img, pg.t, pg.frame, guide_cursors[gi], tail, pcrg_on);
+    if (build_cond) append_filtered(cond_video, pg.rows, tail);
   };
+
   if (s.is_remake) {
-    emit_guide();
+    for (std::size_t gi = 0; gi < s.guides.size(); ++gi) emit_guide_video(gi);
     emit_sheets();
   } else {
     emit_sheets();
-    if (s.has_ref_audio && s.ref_audio_t > 0) {
-      const Frame& audio_ref_frame = s.has_guide ? s.guide : s.target;
-      seq.audio(Kind::ref_audio, s.ref_audio_t, ref_cursor, audio_ref_frame.col_at.front(), audio_ref_frame.col_at.back());
+    for (std::size_t gi = 0; gi < s.guides.size(); ++gi) {
+      const PackedGuide& pg = s.guides[gi];
+      if (pg.ref_audio_t > 0) {
+        seq.audio(Kind::ref_audio, pg.ref_audio_t, guide_cursors[gi], pg.frame.col_at.front(), pg.frame.col_at.back());
+        if (build_cond) cond_audio.insert(cond_audio.end(), pg.ref_audio_rows.begin(), pg.ref_audio_rows.end());
+      }
+      emit_guide_video(gi);
     }
-    emit_guide();
+    if (s.standalone_audio_t > 0) {
+      seq.audio(Kind::ref_audio, s.standalone_audio_t, standalone_audio_cursor, s.target.col_at.front(), s.target.col_at.back());
+      if (build_cond) cond_audio.insert(cond_audio.end(), s.standalone_audio_rows.begin(), s.standalone_audio_rows.end());
+    }
   }
   double rm_cursor = refmod_cursor;
   for (const PackedRefMod& rm : s.refmods) {
     if (rm.kind == refmod::Kind::audio) {
       seq.audio(Kind::ref_audio, rm.t, rm_cursor, s.target.col_at.front(), s.target.col_at.back());
+      if (build_cond) cond_audio.insert(cond_audio.end(), rm.rows.begin(), rm.rows.end());
     } else {
       seq.video(Kind::ref_img, rm.t, frame_of(rm.h, rm.w), rm_cursor);
+      if (build_cond) cond_video.insert(cond_video.end(), rm.rows.begin(), rm.rows.end());
     }
     rm_cursor += refmod_time_span(rm);
   }
   if (s.audio_t > 0) seq.audio(Kind::audio, s.audio_t, target_cursor, s.target.col_at.front(), s.target.col_at.back());
   seq.video(Kind::video, s.video_t, s.target, target_cursor);
 
-  PackedSequence out{layout::regroup(seq.segments, seq.positions, s.prompt_tags), {}, {}};
-  if (!build_cond) return out;
-  for (const PackedKeyframe& kf : s.keyframes)
-    out.cond_video.insert(out.cond_video.end(), kf.rows.begin(), kf.rows.end());
-  if (has_pcrg_keep) append_filtered(out.cond_video, s.guide_rows, s.pcrg_keep);
-  if (s.is_remake && emit_guide_tail) append_filtered(out.cond_video, s.guide_rows, guide_tail);
-  for (std::size_t si = 0; si < s.sheets.size(); ++si) append_filtered(out.cond_video, s.sheet_rows[si], s.sheets[si].keep);
-  if (!s.is_remake && emit_guide_tail) append_filtered(out.cond_video, s.guide_rows, guide_tail);
-  if (!s.is_remake && s.has_ref_audio && s.ref_audio_t > 0)
-    out.cond_audio.insert(out.cond_audio.end(), s.ref_audio_rows.begin(), s.ref_audio_rows.end());
-  for (const PackedRefMod& rm : s.refmods) {
-    if (rm.kind == refmod::Kind::audio)
-      out.cond_audio.insert(out.cond_audio.end(), rm.rows.begin(), rm.rows.end());
-    else
-      out.cond_video.insert(out.cond_video.end(), rm.rows.begin(), rm.rows.end());
-  }
-  return out;
+  return {layout::regroup(seq.segments, seq.positions, s.prompt_tags), std::move(cond_video), std::move(cond_audio)};
 }
 
 std::vector<std::vector<float>> build_refmod_rows(std::span<const RefModBlock> refmods, float visual_aug,
@@ -496,7 +542,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   if (audio_floats > 0) {
     r.noise_audio = normal(audio_floats, seed, noise_audio_stream);
     if (eff_audio == AudioMode::forced) {
-      r.clean_audio = e.sound.target;
+      r.clean_audio = e.sound.target.latent;
       for (float& value : r.clean_audio) value *= r.audio_scale;
       r.mask_audio.assign(audio_floats, 0.f);
     } else {
@@ -533,26 +579,36 @@ model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSetting
 
   const std::span<const Sheet> sheets = encoded_sheets(e);
   const Frame target = frame_of(g.height / k_latent_pixels, g.width / k_latent_pixels);
-  const bool has_guide = g.guide_frames > 0;
-  const Frame guide = has_guide ? frame_of(e.guide.h, e.guide.w) : Frame{};
-  const PcrgGuideMasks pcrg = has_guide ? split_pcrg_guide(e.guide, guide) : PcrgGuideMasks{};
   const AudioMode eff_audio = (g.audio_t <= 0) ? AudioMode::none : settings.audio_mode;
-  const bool has_ref_audio = eff_audio != AudioMode::none && g.reference_t > 0;
   const std::uint64_t seed = inputs.seed;
 
-  std::vector<float> guide_rows;
-  if (has_guide) {
-    guide_rows = patchify(e.guide.latent, e.guide.t, e.guide.h, e.guide.w);
-    augment(guide_rows, settings.visual_aug, seed, cond_video_stream);
-  }
   const std::vector<std::vector<float>> sheet_rows = build_cond_rows<Sheet>(sheets, settings.visual_aug, seed);
+  const std::vector<std::vector<float>> guide_rows_list = build_cond_rows<Guide>(e.guides, settings.visual_aug, seed);
   const std::vector<std::vector<float>> kf_rows = build_cond_rows<Keyframe>(e.keyframes, settings.visual_aug, seed);
   const std::vector<std::vector<float>> rm_rows = build_refmod_rows(e.refmods, settings.visual_aug, settings.audio_aug, seed);
   const std::vector<PackedRefMod> packed_rms = pack_refmod_views(e.refmods, rm_rows);
-  std::vector<float> ref_audio_rows;
-  if (has_ref_audio) {
-    ref_audio_rows = audio_rows(e.sound.reference, e.sound.reference_t);
-    augment(ref_audio_rows, settings.audio_aug, seed, cond_audio_stream);
+
+  std::vector<std::vector<float>> guide_audio_rows(e.guides.size());
+  std::vector<PcrgGuideMasks> pcrgs(e.guides.size());
+  std::vector<PackedGuide> packed_guides;
+  packed_guides.reserve(e.guides.size());
+  for (std::size_t i = 0; i < e.guides.size(); ++i) {
+    const Frame f = frame_of(e.guides[i].h, e.guides[i].w);
+    pcrgs[i] = split_pcrg_guide(e.guides[i], f);
+    const int rt = (eff_audio != AudioMode::none && !g.is_remake) ? g.guides[i].audio.reference_t : 0;
+    if (rt > 0) {
+      guide_audio_rows[i] = audio_rows(e.sound.guide_refs[i].latent, rt);
+      augment(guide_audio_rows[i], settings.audio_aug, seed, cond_audio_stream);
+    }
+    packed_guides.push_back({f, e.guides[i].t, guide_rows_list[i], e.guides[i].keep, rt, guide_audio_rows[i],
+                             pcrgs[i].active, pcrgs[i].keep_only, pcrgs[i].cache_only});
+  }
+
+  const int standalone_rt = (eff_audio != AudioMode::none && !g.is_remake) ? g.standalone_audio.reference_t : 0;
+  std::vector<float> standalone_audio_rows;
+  if (standalone_rt > 0) {
+    standalone_audio_rows = audio_rows(e.sound.standalone_ref.latent, standalone_rt);
+    augment(standalone_audio_rows, settings.audio_aug, seed, cond_audio_stream);
   }
   std::vector<PackedKeyframe> packed_kfs;
   packed_kfs.reserve(e.keyframes.size());
@@ -567,17 +623,9 @@ model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSetting
       .target = target,
       .video_t = g.video_t,
       .audio_t = g.audio_t,
-      .has_ref_audio = has_ref_audio,
-      .ref_audio_t = g.reference_t,
-      .ref_audio_rows = ref_audio_rows,
-      .has_guide = has_guide,
-      .guide = guide,
-      .guide_t = e.guide.t,
-      .guide_rows = guide_rows,
-      .guide_keep = e.guide.keep,
-      .pcrg_active = pcrg.active,
-      .pcrg_keep = pcrg.keep_only,
-      .pcrg_cache = pcrg.cache_only,
+      .guides = packed_guides,
+      .standalone_audio_t = standalone_rt,
+      .standalone_audio_rows = standalone_audio_rows,
       .refmods = packed_rms,
       .rope_shift = 0.0,
       .is_remake = g.is_remake,
@@ -595,7 +643,7 @@ model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSetting
     r.keyframe_until = settings.keyframe_until;
     r.cond_video_no_kf_rows = r.layout.rows - r.layout_no_kf.rows;
   }
-  init_request_noise(r, e, g, eff_audio, inputs, settings,  true);
+  init_request_noise(r, e, g, eff_audio, inputs, settings, true);
   return r;
 }
 
@@ -651,13 +699,12 @@ std::vector<float> pyramid_weights(int len, bool is_first, bool is_last) {
 namespace {
 
 std::size_t estimate_single_pass_bytes(int total_video_t, int total_audio_t, int total_ref_audio_t,
-                                       int video_h, int video_w) {
+                                       int video_h, int video_w, std::size_t ref_video_tokens) {
   const std::size_t patches = std::size_t(std::max(1, video_h / patch)) * std::size_t(std::max(1, video_w / patch));
   const std::size_t video_tokens = std::size_t(total_video_t) * patches;
-  const std::size_t guide_tokens = total_ref_audio_t > 0 ? video_tokens : 0;
   const std::size_t audio_tokens = std::size_t(audio_streams) * std::size_t(total_audio_t + total_ref_audio_t);
   constexpr std::size_t k_text_tokens = 256;
-  const std::size_t total_tokens = video_tokens + guide_tokens + patches + audio_tokens + k_text_tokens;
+  const std::size_t total_tokens = video_tokens + ref_video_tokens + patches + audio_tokens + k_text_tokens;
   const std::size_t est_arena_bytes = (std::size_t(400) << 20) + total_tokens * (std::size_t(78) << 10);
   return est_arena_bytes + (std::size_t(2560) << 20);
 }
@@ -702,7 +749,7 @@ struct WindowPackShared {
   const std::vector<float>& full_guide_rows;
   const std::vector<float>& full_ref_audio_rows;
   bool has_guide = false;
-  bool has_ref_audio = false;
+  int ref_audio_total_t = 0;
 };
 
 PackedWindow pack_single_window(const WindowPackShared& sh, const Window& win, const Prompt& win_prompt,
@@ -713,15 +760,16 @@ PackedWindow pack_single_window(const WindowPackShared& sh, const Window& win, c
     fail("pack_windows: window violates MiniMax-H3 5-token phase invariant");
   if (win.audio_begin < 0 || win.audio_len < 0 || win.audio_begin + win.audio_len > sh.g.audio_t)
     fail("pack_windows: audio window out of bounds");
-  if (sh.has_ref_audio && (win.ref_audio_begin < 0 || win.ref_audio_len < 0 || win.ref_audio_begin + win.ref_audio_len > sh.g.reference_t))
+  if (sh.ref_audio_total_t > 0 && (win.ref_audio_begin < 0 || win.ref_audio_len < 0 || win.ref_audio_begin + win.ref_audio_len > sh.ref_audio_total_t))
     fail("pack_windows: reference audio window out of bounds");
 
   const int guide_cells = sh.guide.rows * sh.guide.cols;
-  const int g_len = sh.has_guide ? std::min(win.video_len, sh.e.guide.t) : 0;
+  const int g_t = sh.has_guide ? sh.e.guides[0].t : 0;
+  const int g_len = sh.has_guide ? std::min(win.video_len, g_t) : 0;
   const int g_begin = !sh.has_guide ? 0
-                                    : ((sh.e.guide.t == sh.g.video_t)
+                                    : ((g_t == sh.g.video_t)
                                            ? win.video_begin
-                                           : std::min(win.video_begin, ((sh.e.guide.t - g_len) / 5) * 5));
+                                           : std::min(win.video_begin, ((g_t - g_len) / 5) * 5));
   const std::size_t g_tok_off = std::size_t(g_begin) * guide_cells;
   const std::size_t g_tok_cnt = std::size_t(g_len) * guide_cells;
   const std::span<const float> win_guide_rows =
@@ -732,7 +780,7 @@ PackedWindow pack_single_window(const WindowPackShared& sh, const Window& win, c
     if (!sh.has_guide || mask.empty()) return {};
     return std::span<const std::uint8_t>(mask.data() + g_tok_off, g_tok_cnt);
   };
-  const std::span<const std::uint8_t> win_keep = slice_mask(sh.e.guide.keep);
+  const std::span<const std::uint8_t> win_keep = sh.has_guide ? slice_mask(sh.e.guides[0].keep) : std::span<const std::uint8_t>{};
   const std::span<const std::uint8_t> win_pcrg_keep = sh.pcrg.active ? slice_mask(sh.pcrg.keep_only) : std::span<const std::uint8_t>{};
   const std::span<const std::uint8_t> win_pcrg_cache = sh.pcrg.active ? slice_mask(sh.pcrg.cache_only) : std::span<const std::uint8_t>{};
 
@@ -749,22 +797,29 @@ PackedWindow pack_single_window(const WindowPackShared& sh, const Window& win, c
   }
 
   std::vector<float> win_ref_audio_rows;
-  if (sh.has_ref_audio && win.ref_audio_len > 0) {
+  if (sh.ref_audio_total_t > 0 && win.ref_audio_len > 0) {
     win_ref_audio_rows.reserve(std::size_t(audio_streams) * win.ref_audio_len * audio_in);
     for (int st = 0; st < audio_streams; ++st) {
-      const std::size_t off = (std::size_t(st) * sh.e.sound.reference_t + win.ref_audio_begin) * audio_in;
+      const std::size_t off = (std::size_t(st) * sh.ref_audio_total_t + win.ref_audio_begin) * audio_in;
       const std::size_t cnt = std::size_t(win.ref_audio_len) * audio_in;
       win_ref_audio_rows.insert(win_ref_audio_rows.end(), sh.full_ref_audio_rows.begin() + off,
                                 sh.full_ref_audio_rows.begin() + off + cnt);
     }
   }
 
+  std::vector<PackedGuide> win_guides;
+  if (sh.has_guide) {
+    win_guides.push_back({sh.guide, g_len, win_guide_rows, win_keep,
+                          sh.ref_audio_total_t > 0 ? win.ref_audio_len : 0, win_ref_audio_rows,
+                          sh.pcrg.active, win_pcrg_keep, win_pcrg_cache});
+  }
+
   PackedSequence packed = build_sequence({
       .prompt_tags = win_prompt.tags, .keyframes = win_keyframes, .sheets = sh.sheets, .sheet_rows = sh.sheet_rows,
-      .target = sh.target, .video_t = win.video_len, .audio_t = win.audio_len, .has_ref_audio = sh.has_ref_audio,
-      .ref_audio_t = win.ref_audio_len, .ref_audio_rows = win_ref_audio_rows, .has_guide = sh.has_guide,
-      .guide = sh.guide, .guide_t = g_len, .guide_rows = win_guide_rows, .guide_keep = win_keep,
-      .pcrg_active = sh.pcrg.active, .pcrg_keep = win_pcrg_keep, .pcrg_cache = win_pcrg_cache,
+      .target = sh.target, .video_t = win.video_len, .audio_t = win.audio_len,
+      .guides = win_guides,
+      .standalone_audio_t = (!sh.has_guide && sh.ref_audio_total_t > 0) ? win.ref_audio_len : 0,
+      .standalone_audio_rows = !sh.has_guide ? std::span<const float>(win_ref_audio_rows) : std::span<const float>{},
       .refmods = sh.refmods,
       .rope_shift = is_window_rope_global ? win.time_origin : 0.0,
       .is_remake = sh.g.is_remake,
@@ -782,7 +837,7 @@ PackedWindow pack_single_window(const WindowPackShared& sh, const Window& win, c
 
 WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audio_t,
                         int window_frames, int window_overlap, std::size_t effective_vram_budget,
-                        int video_h, int video_w) {
+                        int video_h, int video_w, std::size_t ref_video_tokens) {
   auto single = [&] {
     Window w = build_window_span(0, total_video_t, total_audio_t, total_ref_audio_t,
                                  total_audio_t, total_ref_audio_t, true, true);
@@ -796,7 +851,8 @@ WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audi
   if (window_frames > 0) {
     win_t = snap_window_tokens(window_frames);
   } else {
-    est_single_pass_bytes = estimate_single_pass_bytes(total_video_t, total_audio_t, total_ref_audio_t, video_h, video_w);
+    est_single_pass_bytes =
+        estimate_single_pass_bytes(total_video_t, total_audio_t, total_ref_audio_t, video_h, video_w, ref_video_tokens);
     if (effective_vram_budget == 0 || est_single_pass_bytes <= effective_vram_budget) return single();
     auto_windowed = true;
     win_t = effective_vram_budget >= (std::size_t(14) << 30) ? 42
@@ -858,6 +914,8 @@ WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const 
   const Geometry g = geometry(eff_inputs, effective_pack_settings(settings, e.refmods));
   check_pieces(e, g, settings.audio_mode);
   check_knots(settings.knots, "pack_windows");
+  if (g.guides.size() > 1)
+    fail("pack_windows: windowed MultiDiffusion is not supported with multiple guide videos");
   if (plan.windows.empty()) fail("pack_windows: empty window plan");
   if (plan.is_windowed() && inputs.cfg_scale > 1.0f)
     fail("pack_windows: CFG (--cfg > 1.0) is not supported with windowed MultiDiffusion; use --cfg 1.0 or increase --window-frames");
@@ -868,16 +926,16 @@ WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const 
 
   const std::span<const Sheet> sheets = encoded_sheets(e);
   const Frame target = frame_of(g.height / k_latent_pixels, g.width / k_latent_pixels);
-  const bool has_guide = g.guide_frames > 0;
-  const Frame guide = has_guide ? frame_of(e.guide.h, e.guide.w) : Frame{};
-  const PcrgGuideMasks pcrg = has_guide ? split_pcrg_guide(e.guide, guide) : PcrgGuideMasks{};
+  const bool has_guide = !e.guides.empty();
+  const Frame guide = has_guide ? frame_of(e.guides[0].h, e.guides[0].w) : Frame{};
+  const PcrgGuideMasks pcrg = has_guide ? split_pcrg_guide(e.guides[0], guide) : PcrgGuideMasks{};
   const AudioMode eff_audio = (g.audio_t <= 0) ? AudioMode::none : settings.audio_mode;
-  const bool has_ref_audio = eff_audio != AudioMode::none && g.reference_t > 0;
+  const int ref_audio_total_t = (eff_audio != AudioMode::none && !g.is_remake) ? g.forced_audio().reference_t : 0;
   const std::uint64_t seed = inputs.seed;
 
   std::vector<float> full_guide_rows;
   if (has_guide) {
-    full_guide_rows = patchify(e.guide.latent, e.guide.t, e.guide.h, e.guide.w);
+    full_guide_rows = patchify(e.guides[0].latent, e.guides[0].t, e.guides[0].h, e.guides[0].w);
     augment(full_guide_rows, settings.visual_aug, seed, cond_video_stream);
   }
   const std::vector<std::vector<float>> sheet_rows_list = build_cond_rows<Sheet>(sheets, settings.visual_aug, seed);
@@ -885,14 +943,15 @@ WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const 
   const std::vector<std::vector<float>> rm_rows_list = build_refmod_rows(e.refmods, settings.visual_aug, settings.audio_aug, seed);
   const std::vector<PackedRefMod> packed_rms = pack_refmod_views(e.refmods, rm_rows_list);
   std::vector<float> full_ref_audio_rows;
-  if (has_ref_audio) {
-    full_ref_audio_rows = audio_rows(e.sound.reference, e.sound.reference_t);
+  if (ref_audio_total_t > 0) {
+    const AudioTrack& src = has_guide ? e.sound.guide_refs[0] : e.sound.standalone_ref;
+    full_ref_audio_rows = audio_rows(src.latent, ref_audio_total_t);
     augment(full_ref_audio_rows, settings.audio_aug, seed, cond_audio_stream);
   }
 
   const WindowPackShared shared{e, g, sheets, sheet_rows_list, kf_rows_list, packed_rms, target, guide, pcrg,
-                                full_guide_rows, full_ref_audio_rows, has_guide, has_ref_audio};
-  const bool has_sparse_guide = has_guide && (!e.guide.keep.empty() || !e.guide.cache.empty());
+                                full_guide_rows, full_ref_audio_rows, has_guide, ref_audio_total_t};
+  const bool has_sparse_guide = has_guide && (!e.guides[0].keep.empty() || !e.guides[0].cache.empty());
   WindowPackContext ctx;
   ctx.windows.reserve(plan.windows.size());
   for (std::size_t wi = 0; wi < plan.windows.size(); ++wi) {

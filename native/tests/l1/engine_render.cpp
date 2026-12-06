@@ -96,7 +96,7 @@ int main() {
     engine::Encoded enc;
     enc.prompt = codecs.encode_prompt(in, g, arena, stream, true);
     enc.sheet = codecs.encode_sheets(in, g, arena, stream).at(0);
-    enc.guide = codecs.encode_guide(in, g, arena, stream);
+    enc.guides = codecs.encode_guides(in, g, arena, stream);
     enc.sound = codecs.encode_sound(in, g, arena, stream);
 
     const Safetensors ref_sheet(check::data("r3cap/crush-092mp/sheet.safetensors"));
@@ -108,8 +108,8 @@ int main() {
 
     const Safetensors ref_guide(check::data("r3cap/crush-092mp/guide.safetensors"));
     const auto want_guide = check::read<float>(ref_guide, "Guide.latent");
-    check::require(enc.guide.latent.size() == want_guide.size(), "guide latent size mismatch");
-    const double guide_err = check::rel_l2(enc.guide.latent, want_guide);
+    check::require(enc.guides[0].latent.size() == want_guide.size(), "guide latent size mismatch");
+    const double guide_err = check::rel_l2(enc.guides[0].latent, want_guide);
     std::printf("guide rel_l2=%.4e (bar 5.0e-3)\n", guide_err);
     check::require(guide_err <= 5e-3, "guide latent rel_l2 exceeded bar");
 
@@ -119,9 +119,9 @@ int main() {
     const auto o_tgt = check::read<double>(aud_oracle, "latent_tgt");
     const auto r_ref = check::read<float>(aud_ref, "latent_ref");
     const auto r_tgt = check::read<float>(aud_ref, "latent_tgt");
-    const double err_aref = check::rel_l2(enc.sound.reference, o_ref);
+    const double err_aref = check::rel_l2(enc.sound.guide_refs[0].latent, o_ref);
     const double bar_aref = check::rel_l2(r_ref, o_ref);
-    const double err_atgt = check::rel_l2(enc.sound.target, o_tgt);
+    const double err_atgt = check::rel_l2(enc.sound.target.latent, o_tgt);
     const double bar_atgt = check::rel_l2(r_tgt, o_tgt);
     std::printf("sound ref=%.3e (bar %.3e) tgt=%.3e (bar %.3e)\n", err_aref, bar_aref, err_atgt, bar_atgt);
     check::require(err_aref <= bar_aref && err_atgt <= bar_atgt, "audio VAE latent exceeded reference error");
@@ -172,7 +172,7 @@ int main() {
     std::printf("decoded 73x1312x736 mean_rgb=%.2f audio_samples=%zu rate=%d\n", mean_px, dec.audio.size() / 2,
                 dec.audio_rate);
     check::require(mean_px > 5.0 && mean_px < 250.0, "decoded frames look blank/corrupted");
-    check::require(dec.audio_rate == in.audio_rate && dec.audio.size() == std::size_t(g.sound_cut) * 2 &&
+    check::require(dec.audio_rate == in.audio_rate && dec.audio.size() == std::size_t(g.guides[0].audio.cut) * 2 &&
                        std::memcmp(dec.audio.data(), in.audio, dec.audio.size() * sizeof(float)) == 0,
                    "audio passthrough did not match trimmed input audio bit-for-bit");
 

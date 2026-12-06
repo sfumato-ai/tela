@@ -323,6 +323,47 @@ void test_openai_router() {
     check::require(bad_wb.status == 400 && nlohmann::json::parse(bad_wb.body)["error"]["param"] == "window_blend",
                    "POST /v1/videos returns HTTP 400 BadRequest on invalid window_blend");
 
+    const cli::HttpResponse mv_json = router.dispatch(make_req(
+        "POST", "/v1/videos",
+        R"({"prompt":"Blend <Picture 1>, <Video 1>, and <Video 2>","refs":["v1.mp4","v2.mp4:0.5mp","sheet.png"],"frames":22})"));
+    check::require(mv_json.status == 202, "POST /v1/videos JSON multi-video accepted");
+    const std::string mv_jid = nlohmann::json::parse(mv_json.body)["id"].get<std::string>();
+    for (int i = 0; i < 200; ++i) {
+      if (nlohmann::json::parse(router.dispatch(make_req("GET", "/v1/videos/" + mv_jid)).body)["status"] == "completed")
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check::require(last_job.refs.size() == 3 && last_job.refs[0] == "v1.mp4" &&
+                       last_job.refs[1] == "v2.mp4:0.5mp" && last_job.refs[2] == "sheet.png",
+                   "JSON /v1/videos forwards multiple video refs with per-video :mp suffix");
+    (void)router.dispatch(make_req("DELETE", "/v1/videos/" + mv_jid));
+
+    const std::string mv_b = "----TelaMvBoundary";
+    const std::string mv_mp =
+        "--" + mv_b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nmerge videos\r\n" +
+        "--" + mv_b + "\r\nContent-Disposition: form-data; name=\"frames\"\r\n\r\n22\r\n" +
+        "--" + mv_b + "\r\nContent-Disposition: form-data; name=\"video\"; filename=\"a.mp4\"\r\nContent-Type: video/mp4\r\n\r\n" +
+        fake_mp4 + "\r\n" +
+        "--" + mv_b + "\r\nContent-Disposition: form-data; name=\"ref[]\"; filename=\"b.mp4\"\r\nContent-Type: video/mp4\r\n\r\n" +
+        fake_mp4 + "\r\n" +
+        "--" + mv_b + "\r\nContent-Disposition: form-data; name=\"image\"; filename=\"s.png\"\r\nContent-Type: image/png\r\n\r\n" +
+        fake_png + "\r\n--" + mv_b + "--\r\n";
+    const cli::HttpResponse mv_mp_res = router.dispatch(
+        make_req("POST", "/v1/videos", mv_mp, "multipart/form-data; boundary=" + mv_b));
+    check::require(mv_mp_res.status == 202, "POST /v1/videos multipart multi-video accepted");
+    const std::string mv_mp_id = nlohmann::json::parse(mv_mp_res.body)["id"].get<std::string>();
+    for (int i = 0; i < 200; ++i) {
+      if (nlohmann::json::parse(router.dispatch(make_req("GET", "/v1/videos/" + mv_mp_id)).body)["status"] == "completed")
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check::require(last_job.refs.size() == 3 &&
+                       fs::path(last_job.refs[0]).extension() == ".mp4" &&
+                       fs::path(last_job.refs[1]).extension() == ".mp4" &&
+                       fs::path(last_job.refs[2]).extension() == ".png",
+                   "multipart /v1/videos accepts video + ref[] + image and sniffs MP4 ftyp magic");
+    (void)router.dispatch(make_req("DELETE", "/v1/videos/" + mv_mp_id));
+
     const std::string wb_b = "----TelaWbBoundary";
     const std::string wb_mp =
         "--" + wb_b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nlong clip\r\n" +
@@ -514,13 +555,13 @@ int main() {
       ps.audio_mode = engine::AudioMode::generate;
 
       const engine::Geometry g_noaud = engine::geometry(in, ps);
-      check::require(g_noaud.reference_t == 0 && g_noaud.audio_t > 0, "geometry without audio still sets audio_t");
+      check::require(g_noaud.guides[0].audio.reference_t == 0 && g_noaud.audio_t > 0, "geometry without audio still sets audio_t");
       engine::Encoded enc{};
       enc.prompt.tags.assign(4, 1);
       enc.prompt.states.assign(std::size_t(4) * model::text_dim, __nv_bfloat16(0.f));
       enc.sheet = {std::vector<float>(std::size_t(24) * 1 * 4 * 4, 0.f), 4, 4, {}};
-      enc.guide = {std::vector<float>(std::size_t(24) * 2 * (g_noaud.guide_height / 16) * (g_noaud.guide_width / 16), 0.f),
-                   2, g_noaud.guide_height / 16, g_noaud.guide_width / 16, {}, {}};
+      enc.guides = {{std::vector<float>(std::size_t(24) * 2 * (g_noaud.guides[0].height / 16) * (g_noaud.guides[0].width / 16), 0.f),
+                     2, g_noaud.guides[0].height / 16, g_noaud.guides[0].width / 16, {}, {}}};
       const model::Request r_gen_silent = engine::pack(enc, in, ps);
       check::require(r_gen_silent.mask_audio.empty(), "generate mode must leave mask_audio empty");
       check::require(r_gen_silent.cond_audio.empty(), "silent generate mode must have empty cond_audio");
@@ -576,15 +617,38 @@ int main() {
             R"({"prompt":"ocean waves","frames":73,"vram_budget":"8gb","window_frames":73,"window_overlap":39,"out":"/o.mp4"})");
         check::require(t2v.refs.empty() && t2v.frames == 73 && t2v.options.size() == 3, "omitted refs T2V JSON");
 
-        const engine::Clip empty_clip{};
+        const std::vector<h3_video> no_guides{};
         const std::vector<h3_picture> no_sheets{};
         const engine::Pcm no_pcm{};
-        const h3_inputs zero_in = cli::build_inputs(empty_clip, no_sheets, t2i.prompt, false, no_pcm,
+        const h3_inputs zero_in = cli::build_inputs(no_guides, no_sheets, t2i.prompt, false, no_pcm,
                                                     1024, 1024, 1, 7, t2i.prompt_neg, t2i.cfg);
-        check::require(zero_in.guide == nullptr && zero_in.guide_frames == 0 && zero_in.sheet == nullptr &&
+        check::require(zero_in.guides == nullptr && zero_in.guide_count == 0 && zero_in.sheet == nullptr &&
                            zero_in.sheet_count == 0 && std::string(zero_in.prompt_neg) == "blurry" &&
                            zero_in.cfg_scale == 3.5f,
                        "build_inputs 0-ref + cfg + prompt_neg");
+
+        engine::Clip c1, c2;
+        c1.frames.assign(5 * 32 * 32 * 3, 10), c1.count = 5, c1.width = 32, c1.height = 32;
+        c1.audio.assign(200, 0.1f), c1.audio_rate = 48000;
+        c2.frames.assign(5 * 64 * 32 * 3, 20), c2.count = 5, c2.width = 64, c2.height = 32;
+        const std::vector<engine::Clip> clips = {c1, c2};
+        const std::vector<cli::GuideRef> grefs = {{"a.mp4", 0.23}, {"b.mp4", 0.5}};
+        const std::vector<h3_video> gviews = cli::make_guide_views(clips, grefs);
+        const h3_inputs mv_in = cli::build_inputs(gviews, no_sheets, t2i.prompt, false, no_pcm, 0, 0, 0, 7);
+        check::require(mv_in.guide_count == 2 && mv_in.guides[0].megapixels == 0.23 &&
+                           mv_in.guides[0].audio != nullptr && mv_in.guides[1].megapixels == 0.5 &&
+                           mv_in.guides[1].audio == nullptr && mv_in.audio == nullptr,
+                       "make_guide_views + build_inputs preserves per-video mp & embedded audio");
+
+        const std::string fake_mp4("\x00\x00\x00\x18" "ftypmp42\x00\x00\x00\x00mp42", 20);
+        const std::string fake_mov("\x00\x00\x00\x14" "ftypqt  \x00\x00\x00\x00qt  ", 20);
+        check::require(cli::sniff_image_ext(fake_mp4) == ".mp4", "sniff MP4 ftyp magic");
+        check::require(cli::sniff_image_ext(fake_mov) == ".mov", "sniff MOV ftypqt magic");
+        check::require(cli::sniff_image_ext("xxxx", "clip.avi") == ".avi" &&
+                           cli::sniff_image_ext("xxxx", "s.flac") == ".flac" &&
+                           cli::sniff_image_ext("xxxx", "s.ogg") == ".ogg" &&
+                           cli::sniff_image_ext("xxxx", "s.m4a") == ".m4a",
+                       "sniff hint extensions for avi/flac/ogg/m4a");
 
         const cli::HttpRequest hfree = cli::parse_http_request("POST /free HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
         check::require(hfree.method == "POST" && hfree.path == "/free", "POST /free HTTP parse");
@@ -703,7 +767,8 @@ int main() {
         check::require(r_dir.kind == cli::RefKind::image && r_dir.path == R"(E:\dir:640x768\img.png)" && r_dir.mp == 0.0,
                        "directory colon is never parsed as ref size suffix");
         const cli::ParsedRef r4 = cli::parse_ref_spec("E:/path/vid.mp4:0.23mp");
-        check::require(r4.kind == cli::RefKind::video && r4.path == "E:/path/vid.mp4" && r4.guide_mp_text == "0.23",
+        check::require(r4.kind == cli::RefKind::video && r4.path == "E:/path/vid.mp4" &&
+                           std::abs(r4.mp - 0.23) < 1e-6,
                        "Windows forward-slash video ref with mp size");
         const cli::ParsedRef r5 = cli::parse_ref_spec(R"(E:\path\aud.wav)");
         check::require(r5.kind == cli::RefKind::audio && r5.path == R"(E:\path\aud.wav)",

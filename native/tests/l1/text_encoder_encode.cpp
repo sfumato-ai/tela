@@ -87,11 +87,12 @@ void run_case(const char* name, Encoder& encoder, cudaStream_t stream) {
   std::vector<Frames> blocks;
   for (int k = 1; k <= 4; ++k) blocks.push_back(frames_of(dump, "pic" + std::to_string(k) + ".pixels", 2));
   const Picture sheet{sheet_frames.rgb[0].data(), sheet_frames.h, sheet_frames.w};
-  Clip a{.prompt = text_of(check::repo("eval/clips/crush-prompt.txt"))};
+  Clip a{.prompt = text_of(check::repo("eval/clips/crush-prompt.txt")), .videos = {{.has_soundtrack = true}}};
   for (const Frames& b : blocks)
-    for (const auto& rgb : b.rgb) a.guide.push_back({rgb.data(), b.h, b.w});
-  a.guide.pop_back();
-  Clip b{.prompt = text_of(check::repo("eval/clips/aqm-prompt.txt")), .guide = {a.guide.rbegin(), a.guide.rend()}};
+    for (const auto& rgb : b.rgb) a.videos[0].frames.push_back({rgb.data(), b.h, b.w});
+  a.videos[0].frames.pop_back();
+  Clip b{.prompt = text_of(check::repo("eval/clips/aqm-prompt.txt")),
+         .videos = {{.frames = {a.videos[0].frames.rbegin(), a.videos[0].frames.rend()}, .has_soundtrack = true}}};
 
   const Batch single = encode(encoder, sheet, std::span(&a, 1), std::nullopt, stream);
   const Prompt& got = single.prompts[0];

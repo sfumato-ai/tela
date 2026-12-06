@@ -81,11 +81,14 @@ void test_sparse_pack_and_spark() {
 
   const Geometry g = geometry(in, ps);
   const int sh = g.sheets[0].height / 16, sw = g.sheets[0].width / 16;
-  const int gh = g.guide_height / 16, gw = g.guide_width / 16, gt = latent_frames(g.guide_frames);
+  const int gh = g.guides[0].height / 16, gw = g.guides[0].width / 16, gt = latent_frames(g.guides[0].frames);
   e.sheet = {std::vector<float>(std::size_t(24) * sh * sw, 0.25f), sh, sw, {}};
-  e.guide = {std::vector<float>(std::size_t(24) * gt * gh * gw, 0.5f), gt, gh, gw, {}};
-  e.sound = {std::vector<float>(std::size_t(32) * 2 * g.reference_t, 0.1f),
-             std::vector<float>(std::size_t(32) * 2 * g.audio_t, 0.1f), g.reference_t, g.audio_t};
+  e.guides = {{std::vector<float>(std::size_t(24) * gt * gh * gw, 0.5f), gt, gh, gw, {}, {}}};
+  e.sound = {{{std::vector<float>(std::size_t(32) * 2 * g.guides[0].audio.reference_t, 0.1f),
+               g.guides[0].audio.reference_t}},
+             {},
+             std::vector<float>(std::size_t(32) * 2 * g.audio_t, 0.1f),
+             g.audio_t};
 
   const model::Request dense_req = pack(e, in, ps);
 
@@ -95,10 +98,10 @@ void test_sparse_pack_and_spark() {
   int s_kept = 0;
   for (int i = 0; i < s_tok; ++i)
     if (i % 2 == 1 || i == 0) e.sheet.keep[i] = 1, ++s_kept;
-  e.guide.keep.assign(g_tok, 0);
+  e.guides[0].keep.assign(g_tok, 0);
   int g_kept = 0;
   for (int i = 0; i < g_tok; ++i)
-    if (i % 3 == 0) e.guide.keep[i] = 1, ++g_kept;
+    if (i % 3 == 0) e.guides[0].keep[i] = 1, ++g_kept;
 
   const model::Request sparse_req = pack(e, in, ps);
   require(sparse_req.layout.rows == dense_req.layout.rows - (s_tok - s_kept) - (g_tok - g_kept), "sparse row count");
@@ -125,6 +128,39 @@ void test_sparse_pack_and_spark() {
   const plan::SparkOrder spark = plan::spark::order(sparse_req.layout);
   require(int(spark.rows.size()) == sparse_req.layout.rows, "spark order covers all rows");
   require(spark.sparse_rows == (sv.end - sv.begin) + g_kept, "spark sparse_rows = target video + kept guide");
+
+  h3_video vids[2]{};
+  for (auto& v : vids) {
+    v.frames = 22;
+    v.width = 64;
+    v.height = 64;
+    v.fps = 24.f;
+  }
+  h3_inputs in2{};
+  in2.guides = vids;
+  in2.guide_count = 2;
+  in2.sheet_width = 64;
+  in2.sheet_height = 64;
+  in2.width = 64;
+  in2.height = 64;
+  in2.frames = 22;
+  in2.seed = 42;
+  PackSettings ps2;
+  ps2.knots = {1.f, 0.5f, 0.f};
+  ps2.audio_mode = AudioMode::none;
+  Encoded e2;
+  e2.prompt = e.prompt;
+  e2.sheet = e.sheet;
+  e2.guides = {e.guides[0], e.guides[0]};
+  e2.guides[1].keep.assign(g_tok, 0);
+  int g2_kept = 0;
+  for (int i = 0; i < g_tok; ++i)
+    if (i % 2 == 0) e2.guides[1].keep[i] = 1, ++g2_kept;
+  const model::Request sparse2 = pack(e2, in2, ps2);
+  require(sparse2.layout.ref_video_end - sparse2.layout.ref_video_begin == s_kept + g_kept + g2_kept,
+          "2-video sparse ref_video span");
+  require(sparse2.cond_video.size() == std::size_t(s_kept + g_kept + g2_kept) * 96,
+          "2-video sparse cond_video size");
 }
 
 void test_golden_parity() {
@@ -228,13 +264,15 @@ void test_pcrg_three_tier() {
   enc.prompt.tags.assign(16, 1);
   enc.prompt.states.resize(16 * model::text_dim);
   enc.sheet.h = lh; enc.sheet.w = lw; enc.sheet.latent.assign(std::size_t(24) * lh * lw, 0.1f);
-  enc.guide.t = lt; enc.guide.h = lh; enc.guide.w = lw; enc.guide.latent = lat;
-  enc.guide.keep.resize(std::size_t(lt) * ph * pw);
-  enc.guide.cache.resize(std::size_t(lt) * ph * pw);
+  Guide g0;
+  g0.t = lt; g0.h = lh; g0.w = lw; g0.latent = lat;
+  g0.keep.resize(std::size_t(lt) * ph * pw);
+  g0.cache.resize(std::size_t(lt) * ph * pw);
   for (int tf = 0; tf < lt; ++tf) {
-    std::copy(asgn.keep_mask.begin(), asgn.keep_mask.end(), enc.guide.keep.begin() + std::size_t(tf) * ph * pw);
-    std::copy(asgn.cache_mask.begin(), asgn.cache_mask.end(), enc.guide.cache.begin() + std::size_t(tf) * ph * pw);
+    std::copy(asgn.keep_mask.begin(), asgn.keep_mask.end(), g0.keep.begin() + std::size_t(tf) * ph * pw);
+    std::copy(asgn.cache_mask.begin(), asgn.cache_mask.end(), g0.cache.begin() + std::size_t(tf) * ph * pw);
   }
+  enc.guides = {std::move(g0)};
   h3_inputs in{};
   const int gh = ph * 32, gw = pw * 32;
   std::vector<std::uint8_t> dummy_sheet(std::size_t(gh) * gw * 3, 128);
