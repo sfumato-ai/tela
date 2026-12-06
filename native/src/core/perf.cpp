@@ -29,6 +29,7 @@ void State::reset() {
   heap_parks.store(0, std::memory_order_relaxed);
   heap_park_reason = nullptr;
   overlap_encode = false;
+  gpu_limit = 100;
   std::lock_guard<std::mutex> lk(notes_mu);
   notes.clear();
 }
@@ -64,14 +65,15 @@ void State::emit(int streamed_blocks, int total_blocks, double enc_ms, double di
                  double total_ms) const {
   const int text_ev = text_evictions.load(std::memory_order_relaxed);
   const int parks = heap_parks.load(std::memory_order_relaxed);
+  const std::string limit_field = gpu_limit < 100 ? std::format(" gpu_limit={}%", gpu_limit) : std::string{};
   log(std::format(
       "[tela:perf] qkv_chunk={} quant_norm={} attn_gate={} swiglu_quant={} mlp_gate={} cuda_graph={} ref_cache={} "
-      "text_evictions={} heap_parks={} streamed_blocks={}/{} overlap_encode={} "
+      "text_evictions={} heap_parks={} streamed_blocks={}/{} overlap_encode={}{} "
       "enc={:.2f}s dit={:.2f}s vae={:.2f}s total={:.2f}s",
       format_fusion(qkv_chunk), format_fusion(quant_norm), format_fusion(attn_gate),
       format_fusion(swiglu_quant), format_fusion(mlp_gate), cuda_graph_summary(), ref_cache_summary(), text_ev, parks,
-      streamed_blocks, total_blocks, overlap_encode ? "ON" : "OFF", enc_ms / 1000.0, dit_ms / 1000.0, vae_ms / 1000.0,
-      total_ms / 1000.0), {});
+      streamed_blocks, total_blocks, overlap_encode ? "ON" : "OFF", limit_field, enc_ms / 1000.0, dit_ms / 1000.0,
+      vae_ms / 1000.0, total_ms / 1000.0), {});
 
   std::string warns;
   auto add_warn = [&](std::string_view item) {

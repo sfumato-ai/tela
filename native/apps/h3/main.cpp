@@ -90,11 +90,11 @@ std::string usage_text() {
       "       vae-video-enc=int8|fp16  vae-video-dec=int8|int8:bf16|int4  text=auto|int8|int4|w4a8|nvfp4|nvfp4a8  (default: auto)\n"
       "ref:   --ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]] [--ref-mask <path|off>] [--ref-vlm-drop on|off] [--ref-cache off|auto|dna|dna:<steps>]\n"
       "       --refmod <name|path>[:strength[:copies]] (bare names search model roots; writes go to $TELA_MODELS/refmods/)\n"
-      "vram:  --vram-budget <auto|6gb|8gb|12gb|16gb|24gb|<MiB>mb|<GiB>gb> [--qkv-chunk <auto|off|N>] [--preload-codecs on|off]\n"
+      "vram:  --vram-budget <auto|6gb|8gb|12gb|16gb|24gb|<MiB>mb|<GiB>gb> [--gpu-limit <10..100[%]|off|auto>] [--qkv-chunk <auto|off|N>] [--preload-codecs on|off]\n"
       "       [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global] [--window-blend auto|average|pin[:carry]|warmup[:steps[:carry]]]\n"
       "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/) using --name / $TELA_OUTPUT_NAME; never overwrites unless TELA_OVERWRITE=1\n"
       "hud:   --preview <auto|on|off> (default auto: live monochrome Sfumato preview HUD on TTY stderr)\n"
-      "env:   TELA_MODELS (primary/write root, default ~/.tela/models), COMFYUI_MODELS (read-only fallback, default ~/ComfyUI/models, set off to disable), TELA_CACHE (default ~/.cache/h3), TELA_OUTPUT_DIR (default ~/tela-output), TELA_OUTPUT_NAME, TELA_OVERWRITE, TELA_CRF (default 16), TELA_VRAM_BUDGET, TELA_PRELOAD_CODECS, TELA_PREVIEW_PROTO";
+      "env:   TELA_MODELS (primary/write root, default ~/.tela/models), COMFYUI_MODELS (read-only fallback, default ~/ComfyUI/models, set off to disable), TELA_CACHE (default ~/.cache/h3), TELA_OUTPUT_DIR (default ~/tela-output), TELA_OUTPUT_NAME, TELA_OVERWRITE, TELA_CRF (default 16), TELA_VRAM_BUDGET, TELA_GPU_LIMIT, TELA_PRELOAD_CODECS, TELA_PREVIEW_PROTO";
 }
 
 [[noreturn]] void usage(const std::string& problem) { throw std::runtime_error(problem + "\n" + usage_text()); }

@@ -1,6 +1,7 @@
 #include "models/h3/dit_graph.h"
 
 #include "core/check.h"
+#include "core/duty.h"
 #include "core/perf.h"
 
 #include <algorithm>
@@ -170,6 +171,7 @@ void DitGraphCache::evict_branch(int cfg_branch) noexcept {
 GraphGate check_graph_gate(const Model& model, const Request& request, int step, int steps,
                            const plan::Settings& attention, cudaStream_t stream) {
   if (attention.cuda_graph == plan::CudaGraph::off) return {false, "disabled"};
+  if (gpu::is_paced()) return {false, "gpu_limit"};
   if (model.hessian_capture != nullptr) return {false, "hessian_capture"};
   if (stream == nullptr) return {false, "default_stream"};
   if (model.resident_blocks < block_count) return {false, "streamed_blocks"};

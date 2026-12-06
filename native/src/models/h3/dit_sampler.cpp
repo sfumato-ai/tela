@@ -3,6 +3,7 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "core/duty.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
@@ -737,7 +738,8 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
   };
 
   const bool defer_sync = attention.cuda_graph != plan::CudaGraph::off && steps > 1 && !cache.active &&
-                          request.layout_no_kf.rows == 0 && !(model.progress && model.progress->on_step_x0);
+                          request.layout_no_kf.rows == 0 && !(model.progress && model.progress->on_step_x0) &&
+                          !gpu::is_paced();
   if (defer_sync) {
     std::vector<gpu::Event> marks;
     marks.reserve(std::size_t(steps + 1));

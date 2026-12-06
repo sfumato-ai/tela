@@ -210,6 +210,12 @@ void test_openai_router() {
     check::require(bad_n.status == 400 && nlohmann::json::parse(bad_n.body)["error"]["param"] == "n", "n!=1 rejected");
     const cli::HttpResponse bad_sz = router.dispatch(make_req("POST", "/v1/images/generations", R"({"prompt":"x","size":"100x100"})"));
     check::require(bad_sz.status == 400 && nlohmann::json::parse(bad_sz.body)["error"]["param"] == "size", "non-32 size rejected");
+    const cli::HttpResponse bad_gl = router.dispatch(make_req("POST", "/v1/images/generations", R"({"prompt":"x","gpu_limit":5})"));
+    check::require(bad_gl.status == 400 && nlohmann::json::parse(bad_gl.body)["error"]["param"] == "gpu_limit", "gpu_limit<10 rejected with 400");
+    const cli::HttpResponse bad_gl2 = router.dispatch(make_req("POST", "/v1/videos", R"({"prompt":"x","gpu_limit":"bogus"})"));
+    check::require(bad_gl2.status == 400 && nlohmann::json::parse(bad_gl2.body)["error"]["param"] == "gpu_limit", "invalid video gpu_limit rejected synchronously with 400");
+    const cli::HttpResponse ok_gl = router.dispatch(make_req("POST", "/v1/images/generations", R"({"prompt":"x","gpu_limit":"60%"})"));
+    check::require(ok_gl.status == 200 && has_opt("gpu_limit=60"), "images/generations forwards gpu_limit=60%");
   }
 
   {
@@ -228,6 +234,7 @@ void test_openai_router() {
         "--" + b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nrelight portrait\r\n" +
         "--" + b + "\r\nContent-Disposition: form-data; name=\"size\"\r\n\r\n736x1024\r\n" +
         "--" + b + "\r\nContent-Disposition: form-data; name=\"steps\"\r\n\r\n4\r\n" +
+        "--" + b + "\r\nContent-Disposition: form-data; name=\"gpu_limit\"\r\n\r\n55%\r\n" +
         "--" + b + "\r\nContent-Disposition: form-data; name=\"image\"; filename=\"face.png\"\r\nContent-Type: image/png\r\n\r\n" +
         fake_png + "\r\n" +
         "--" + b + "\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"mask.png\"\r\nContent-Type: image/png\r\n\r\n" +
@@ -239,7 +246,18 @@ void test_openai_router() {
                    "images/edits multipart uploads image and cleans up");
     const bool has_mask = std::any_of(last_job.options.begin(), last_job.options.end(),
                                       [](const std::string& o) { return o.starts_with("ref_mask="); });
-    check::require(has_mask, "images/edits multipart forwards mask");
+    const bool has_mp_gl = std::find(last_job.options.begin(), last_job.options.end(), "gpu_limit=55") != last_job.options.end();
+    check::require(has_mask && has_mp_gl, "images/edits multipart forwards mask and gpu_limit");
+
+    const std::string mp_bad_gl =
+        "--" + b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nx\r\n" +
+        "--" + b + "\r\nContent-Disposition: form-data; name=\"gpu_limit\"\r\n\r\n5\r\n" +
+        "--" + b + "\r\nContent-Disposition: form-data; name=\"image\"; filename=\"face.png\"\r\nContent-Type: image/png\r\n\r\n" +
+        fake_png + "\r\n--" + b + "--\r\n";
+    const cli::HttpResponse res_mp_bad = router.dispatch(
+        make_req("POST", "/v1/images/edits", mp_bad_gl, "multipart/form-data; boundary=" + b));
+    check::require(res_mp_bad.status == 400 && nlohmann::json::parse(res_mp_bad.body)["error"]["param"] == "gpu_limit",
+                   "multipart invalid gpu_limit rejected synchronously with 400");
   }
 
   {
@@ -652,6 +670,22 @@ int main() {
                    "keyframe_until", "non-numeric keyframe_until rejected in JSON");
         expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","keyframe_until":1.5})"); },
                    "keyframe_until", "out-of-range keyframe_until rejected in JSON");
+        const cli::RenderJob gl1 = cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","gpu_limit":50})");
+        check::require(gl1.options.size() == 1 && gl1.options[0] == "gpu_limit=50", "serve JSON parses integer gpu_limit");
+        const cli::RenderJob gl2 = cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","gpu_limit":"60%"})");
+        check::require(gl2.options.size() == 1 && gl2.options[0] == "gpu_limit=60", "serve JSON parses percent gpu_limit");
+        const cli::RenderJob gl3 = cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","gpu_limit":"off"})");
+        check::require(gl3.options.size() == 1 && gl3.options[0] == "gpu_limit=100", "serve JSON parses gpu_limit=off");
+        const cli::RenderJob gl4 = cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","options":["gpu-limit=75%"]})");
+        check::require(gl4.options.size() == 1 && gl4.options[0] == "gpu-limit=75%", "serve JSON forwards gpu-limit via options");
+        for (const char* bad_body : {R"({"prompt":"x","out":"/o.mp4","gpu_limit":9})",
+                                     R"({"prompt":"x","out":"/o.mp4","gpu_limit":101})",
+                                     R"({"prompt":"x","out":"/o.mp4","gpu_limit":-1})",
+                                     R"({"prompt":"x","out":"/o.mp4","gpu_limit":"5%"})",
+                                     R"({"prompt":"x","out":"/o.mp4","gpu_limit":"bogus"})",
+                                     R"({"prompt":"x","out":"/o.mp4","gpu_limit":true})",
+                                     R"({"prompt":"x","out":"/o.mp4","gpu_limit":50.5})"})
+          expect_err([bad_body] { (void)cli::parse_render_json(bad_body); }, "gpu_limit", "invalid gpu_limit rejected in JSON");
       }
       {
         const cli::ParsedRef r1 = cli::parse_ref_spec(R"(E:\path\img.png)");

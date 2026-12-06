@@ -4,6 +4,7 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "core/duty.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
@@ -993,21 +994,25 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
     }
   } stop_guard{mu, cv, stop};
 
-  for (int layer = 0; layer < layers; ++layer) {
-    const int s = layer & 1;
-    {
-      std::unique_lock<std::mutex> lk(mu);
-      cv.wait(lk, [&] { return enqueued > layer || err != nullptr; });
-      if (err) std::rethrow_exception(err);
+  {
+    gpu::PaceWindow pace_window;
+    for (int layer = 0; layer < layers; ++layer) {
+      const int s = layer & 1;
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return enqueued > layer || err != nullptr; });
+        if (err) std::rethrow_exception(err);
+      }
+      copied[s].wait_on(compute);
+      run_layer_fn(layer, dev[s]);
+      freed[s].record(compute);
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        released = layer + 1;
+      }
+      cv.notify_all();
+      gpu::pace(compute);
     }
-    copied[s].wait_on(compute);
-    run_layer_fn(layer, dev[s]);
-    freed[s].record(compute);
-    {
-      std::lock_guard<std::mutex> lk(mu);
-      released = layer + 1;
-    }
-    cv.notify_all();
   }
   uploader.join();
   if (err) std::rethrow_exception(err);
@@ -1090,10 +1095,12 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
   };
 
   if (pinned_ring) {
+    gpu::PaceWindow pace_window;
     for (int layer = 0; layer < layers; ++layer) {
       auto slot = pinned_ring->lease(lm_piece_offset + layer);
       exec_layer(layer, slot.ptr);
       slot.release();
+      gpu::pace(stream);
     }
     pinned_ring.reset();
   } else {

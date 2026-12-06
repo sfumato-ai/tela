@@ -2,6 +2,7 @@
 #include "engine/stages.h"
 
 #include "core/check.h"
+#include "core/duty.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -393,6 +394,7 @@ struct Codecs::Impl {
 };
 
 bool should_overlap_encode() {
+  if (gpu::is_paced()) return false;
   if (g_resident_text_count.load(std::memory_order_acquire) <= 0) return false;
   const std::size_t budget = g_active_vram_budget.load(std::memory_order_acquire);
   if (budget > 0 && budget < ResidencyPolicy::k_overlap_min_vram) return false;

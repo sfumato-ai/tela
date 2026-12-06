@@ -393,6 +393,9 @@ bool apply_memory_option(Options& options, std::string_view key, std::string_vie
   } else if (key == "vram-budget") {
     options.vram_budget = parse_vram_budget_bytes(key, value);
     options.has_explicit_vram_budget = true;
+  } else if (key == "gpu-limit") {
+    options.gpu_limit = parse::gpu_limit(key, value);
+    options.has_explicit_gpu_limit = true;
   } else if (key == "window-frames") {
     options.window_frames = parse_nonneg_int(key, value);
   } else if (key == "window-overlap") {
@@ -669,6 +672,7 @@ std::filesystem::path find_default_image_vae(const std::filesystem::path& models
 void apply_env_defaults(Options& options) {
   if (!options.has_explicit_models) options.models = parse::resolve_models_dir();
   if (!options.has_explicit_vram_budget) options.vram_budget = parse::default_vram_budget_bytes();
+  if (!options.has_explicit_gpu_limit) options.gpu_limit = parse::default_gpu_limit();
   if (!options.has_explicit_preload_codecs) options.is_preload_codecs = parse::default_preload_codecs();
 }
 

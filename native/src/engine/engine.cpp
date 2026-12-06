@@ -1,6 +1,7 @@
 #include "engine/engine_internal.h"
 
 #include "core/check.h"
+#include "core/duty.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -1215,6 +1216,8 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   const auto start = Clock::now();
   out = {};
   perf::state().reset();
+  perf::state().gpu_limit = e.options.gpu_limit;
+  gpu::DutyScope duty_scope(e.options.gpu_limit);
 
   RenderState s;
   s.eff = in, s.eff_pack = e.options.pack, s.eff_attn = effective_attention(e.options);

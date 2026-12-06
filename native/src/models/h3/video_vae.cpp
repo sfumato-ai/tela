@@ -6,6 +6,7 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "core/duty.h"
 #include "core/math.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
@@ -511,17 +512,21 @@ void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, Decode
         tap_row_h.resize(std::size_t(rows_per_tile) * k_dec_dim);
       }
 
+      gpu::PaceWindow pace_window;
       for (int l = 0; l < k_dec_layers; ++l) {
-        auto acq = acquire_layer(ring, layer_ready, pers.dev_layers, slot_bytes, is_int4, l,
-                                 pass_idx * k_dec_layers + l, pass_idx == 0, c.stream);
-        const Layer& lw = acq.weights;
+        {
+          auto acq = acquire_layer(ring, layer_ready, pers.dev_layers, slot_bytes, is_int4, l,
+                                   pass_idx * k_dec_layers + l, pass_idx == 0, c.stream);
+          const Layer& lw = acq.weights;
 
-        if (is_int4)
-          run_layer<true>(c, l, sw, lw, pers, x, buf_cur, buf_alt, B, ff_slice, rows_per_tile, total_rows, attn_batch,
-                          false);
-        else
-          run_layer<false>(c, l, sw, lw, pers, x, buf_cur, buf_alt, B, ff_slice, rows_per_tile, total_rows, attn_batch,
-                           is_bf16_attn);
+          if (is_int4)
+            run_layer<true>(c, l, sw, lw, pers, x, buf_cur, buf_alt, B, ff_slice, rows_per_tile, total_rows, attn_batch,
+                            false);
+          else
+            run_layer<false>(c, l, sw, lw, pers, x, buf_cur, buf_alt, B, ff_slice, rows_per_tile, total_rows, attn_batch,
+                             is_bf16_attn);
+        }
+        gpu::pace(c.stream);
 
         std::swap(buf_cur, buf_alt);
 

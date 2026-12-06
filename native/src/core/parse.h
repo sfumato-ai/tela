@@ -223,4 +223,21 @@ inline std::size_t default_vram_budget_bytes() { return byte_env("TELA_VRAM_BUDG
 
 inline bool default_preload_codecs() { return bool_env("TELA_PRELOAD_CODECS").value_or(false); }
 
+inline int gpu_limit(std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim_env_value(value));
+  if (low == "off" || low == "auto") return 100;
+  std::string_view num = low;
+  if (!num.empty() && num.back() == '%') num.remove_suffix(1);
+  if (num.empty()) fail(key, value, "must be 10..100[%], off, or auto");
+  const int pct = number<int>(key, value, num);
+  if (pct < 10 || pct > 100) fail(key, value, "must be 10..100[%], off, or auto");
+  return pct;
+}
+
+inline int default_gpu_limit() {
+  const std::string env = os::env_var("TELA_GPU_LIMIT");
+  if (trim_env_value(env).empty()) return 100;
+  return gpu_limit("TELA_GPU_LIMIT", env);
+}
+
 }

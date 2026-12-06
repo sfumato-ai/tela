@@ -812,6 +812,23 @@ inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
     job.options.push_back("keyframe-until=" + std::to_string(v->get<double>()));
   }
   r.fwd_str("vram_budget", "a string (e.g. \"8gb\", \"auto\")", job.options);
+  if (const auto* v = r.field("gpu_limit")) {
+    std::string raw;
+    if (v->is_number_integer()) {
+      raw = v->is_number_unsigned() ? std::to_string(v->get<std::uint64_t>())
+                                    : std::to_string(v->get<std::int64_t>());
+    } else if (v->is_string()) {
+      raw = v->get<std::string>();
+    } else {
+      throw BadRequest("'gpu_limit' must be an integer (10..100), \"10%\"..\"100%\", \"off\", or \"auto\"", "gpu_limit");
+    }
+    try {
+      const int pct = parse::gpu_limit("gpu_limit", raw);
+      job.options.push_back("gpu_limit=" + std::to_string(pct));
+    } catch (const std::exception& e) {
+      throw BadRequest(e.what(), "gpu_limit");
+    }
+  }
   if (auto v = r.opt_int("window_frames", 0, INT_MAX)) job.options.push_back("window_frames=" + std::to_string(*v));
   if (auto v = r.opt_int("window_overlap", 0, INT_MAX)) job.options.push_back("window_overlap=" + std::to_string(*v));
   r.fwd_str("window_rope", "\"local\" or \"global\"", job.options);
@@ -894,6 +911,9 @@ inline void parse_form_scalar(const std::string& name, const std::string& val, n
     if (ec != std::errc{} || stop != val.data() + val.size() || !std::isfinite(dv))
       throw BadRequest("'" + name + "' must be a number", name);
     j[name] = dv;
+  } else if (name == "gpu_limit") {
+    try { j[name] = parse::gpu_limit("gpu_limit", val); }
+    catch (const std::exception& e) { throw BadRequest(e.what(), "gpu_limit"); }
   } else {
     j[name] = val;
   }

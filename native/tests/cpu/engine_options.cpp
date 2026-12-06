@@ -655,7 +655,7 @@ int main() {
         fs::create_directories(fake_home);
         check::EnvGuard g_home("HOME", fake_home.string()), g_up("USERPROFILE", fake_home.string()),
                                g_tm("TELA_MODELS"), g_cm("COMFYUI_MODELS"), g_tc("TELA_CACHE"),
-                               g_tv("TELA_VRAM_BUDGET"), g_tp("TELA_PRELOAD_CODECS");
+                               g_tv("TELA_VRAM_BUDGET"), g_gl("TELA_GPU_LIMIT"), g_tp("TELA_PRELOAD_CODECS");
 
         require(h3::parse::resolve_models_dir().empty(), "empty models dir when none exist");
         const std::string miss_doc = cli::format_doctor_text(cli::DoctorReport{}, false);
@@ -687,16 +687,25 @@ int main() {
         require(h3::parse::default_cache_dir() == fs::path("/tmp/tela_cache_test"), "$TELA_CACHE overrides default");
 
         h3::os::set_env("TELA_VRAM_BUDGET", "12gb");
+        h3::os::set_env("TELA_GPU_LIMIT", "60%");
         h3::os::set_env("TELA_PRELOAD_CODECS", "on");
         engine::Options env_tela = parse({});
         engine::apply_env_defaults(env_tela);
-        require(env_tela.vram_budget == (std::size_t(12) << 30) && env_tela.is_preload_codecs,
-                "TELA_VRAM_BUDGET and TELA_PRELOAD_CODECS propagate into Options");
+        require(env_tela.vram_budget == (std::size_t(12) << 30) && env_tela.gpu_limit == 60 && env_tela.is_preload_codecs,
+                "TELA_VRAM_BUDGET, TELA_GPU_LIMIT, and TELA_PRELOAD_CODECS propagate into Options");
 
-        engine::Options cli_override = parse({"vram-budget=auto", "preload-codecs=off"});
+        engine::Options cli_override = parse({"vram-budget=auto", "gpu-limit=off", "preload-codecs=off"});
         engine::apply_env_defaults(cli_override);
-        require(cli_override.vram_budget == 0 && !cli_override.is_preload_codecs,
-                "explicit --vram-budget auto and --preload-codecs off beat env vars");
+        require(cli_override.vram_budget == 0 && cli_override.gpu_limit == 100 && !cli_override.is_preload_codecs,
+                "explicit --vram-budget auto, --gpu-limit off, and --preload-codecs off beat env vars");
+
+        h3::os::set_env("TELA_GPU_LIMIT", "5");
+        const std::string bad_env_gl = check::error_of([] { (void)h3::parse::default_gpu_limit(); });
+        require(bad_env_gl.find("TELA_GPU_LIMIT") != std::string::npos, "invalid TELA_GPU_LIMIT throws naming env var: " + bad_env_gl);
+        h3::os::set_env("TELA_GPU_LIMIT", "off");
+        require(h3::parse::default_gpu_limit() == 100, "TELA_GPU_LIMIT=off resolves to 100");
+        h3::os::set_env("TELA_GPU_LIMIT", "auto");
+        require(h3::parse::default_gpu_limit() == 100, "TELA_GPU_LIMIT=auto resolves to 100");
 
         require(parse({}).attention.ref_cache == plan::RefCache::off, "ref-cache defaults to off");
         require(parse({"ref-cache=dna"}).attention.ref_cache == plan::RefCache::on &&
@@ -956,8 +965,24 @@ int main() {
         require(hlp_kf.output.find("--remake") != std::string::npos &&
                     hlp_kf.output.find("--pins") != std::string::npos &&
                     hlp_kf.output.find("--keyframe-until") != std::string::npos &&
+                    hlp_kf.output.find("--gpu-limit") != std::string::npos &&
+                    hlp_kf.output.find("TELA_GPU_LIMIT") != std::string::npos &&
                     hlp_kf.output.find("--short-edge") == std::string::npos,
-                "--help lists remake/pins/keyframe-until without short-edge");
+                "--help lists remake/pins/keyframe-until/gpu-limit without short-edge");
+
+        require(base.gpu_limit == 100 && !base.has_explicit_gpu_limit, "gpu-limit defaults to 100");
+        require(parse({"gpu-limit=50"}).gpu_limit == 50 && parse({"gpu-limit=60%"}).gpu_limit == 60 &&
+                    parse({"gpu_limit=10"}).gpu_limit == 10 && parse({"gpu-limit=10%"}).gpu_limit == 10 &&
+                    parse({"gpu-limit=100"}).gpu_limit == 100 && parse({"gpu-limit=100%"}).gpu_limit == 100 &&
+                    parse({"gpu-limit=off"}).gpu_limit == 100 && parse({"gpu-limit=AUTO"}).gpu_limit == 100 &&
+                    parse({"gpu-limit=60"}).has_explicit_gpu_limit,
+                "gpu-limit parses 10..100[%], off, and auto");
+        const engine::Options gl_reset = parse({"reset=on"}, parse({"gpu-limit=50"}));
+        require(gl_reset.gpu_limit == 100 && !gl_reset.has_explicit_gpu_limit, "reset=on clears gpu_limit");
+        for (const char* bad_gl : {"gpu-limit=", "gpu-limit=9", "gpu-limit=9%", "gpu-limit=0", "gpu-limit=-10",
+                                   "gpu-limit=101", "gpu-limit=101%", "gpu-limit=%", "gpu-limit=60%%",
+                                   "gpu-limit=off%", "gpu-limit=on", "gpu-limit=bogus"})
+          expect_rejected(bad_gl, "gpu-limit");
       }
       cleanup();
     } catch (...) {

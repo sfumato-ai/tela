@@ -5,6 +5,7 @@
 #include "models/h3/dit_sampler_internal.h"
 
 #include "core/check.h"
+#include "core/duty.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/attn/attn.h"
@@ -417,6 +418,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, int step, const 
     ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, model.heap.stream_uploader());
     ring->prefetch();
   }
+  gpu::PaceWindow pace_window;
   for (int block = 0; block < block_count; ++block) {
     const plan::Position at{.step = step, .steps = steps, .block = block, .blocks = block_count, .layout = &layout};
     if (block < model.resident_blocks) {
@@ -427,6 +429,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, int step, const 
           rebase_block(w.blocks[block], model.heap.base_address() + w.block_offset[block], std::uintptr_t(guard.ptr));
       run_block(model, local, at, mod, attention, b.h, stream);
     }
+    gpu::pace(stream);
     if (allow_block_progress && model.progress && model.progress->on_block &&
         (((block + 1) % 5 == 0) || block + 1 == block_count)) {
       model.progress->on_block(model.progress->ctx, step, steps, block + 1, block_count, stream);

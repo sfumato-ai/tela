@@ -50,6 +50,7 @@ struct Options {
   text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;
   bool is_preload_codecs = false;
   std::size_t vram_budget = 0;
+  int gpu_limit = 100;
   int window_frames = 0;
   int window_overlap = 0;
   bool is_window_rope_global = false;
@@ -76,6 +77,7 @@ struct Options {
   bool has_explicit_text_precision = false;
   bool has_explicit_megapixels = false;
   bool has_explicit_vram_budget = false;
+  bool has_explicit_gpu_limit = false;
   bool has_explicit_preload_codecs = false;
   bool has_explicit_models = false;
   gpu::Overrides overrides;
