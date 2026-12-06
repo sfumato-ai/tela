@@ -134,24 +134,24 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
   }
   wanted[sheet] = sh.finish();
 
-  const std::uint8_t is_remake_u8 = g.is_remake ? 1 : 0;
+  const std::uint8_t is_remake = g.is_remake ? 1 : 0;
   const std::size_t guide_rgb_bytes =
       (g.guide_frames > 0 && in.guide) ? std::size_t(g.guide_frames) * picture_bytes(in.guide_width, in.guide_height) : 0;
-  gd.update(identity_).update(is_remake_u8).update(g.guide_frames).update(g.guide_feed_width).update(g.guide_feed_height)
+  gd.update(identity_).update(is_remake).update(g.guide_frames).update(g.guide_feed_width).update(g.guide_feed_height)
     .update(g.guide_width).update(g.guide_height).update(in.guide_width).update(in.guide_height);
   if (guide_rgb_bytes > 0) hash_bulk(gd, in.guide, guide_rgb_bytes);
   wanted[guide] = gd.finish();
 
   const std::size_t audio_bytes =
       (in.audio && g.sound_cut > 0) ? std::size_t(g.sound_cut) * std::max(0, in.audio_channels) * sizeof(float) : 0;
-  sd.update(identity_).update(is_remake_u8).update(g.audio_t).update(g.reference_t).update(g.reference_offset)
+  sd.update(identity_).update(is_remake).update(g.audio_t).update(g.reference_t).update(g.reference_offset)
     .update(g.sound_cut).update(g.sound_samples).update(in.audio_rate).update(in.audio_channels);
   if (audio_bytes > 0) hash_bulk(sd, in.audio, audio_bytes);
   wanted[sound] = sd.finish();
 
   const std::uint8_t has_first = g.has_first_frame ? 1 : 0;
   const std::uint8_t has_last = g.has_last_frame ? 1 : 0;
-  kh.update(identity_).update(is_remake_u8).update(g.width).update(g.height).update(g.frames)
+  kh.update(identity_).update(is_remake).update(g.width).update(g.height).update(g.frames)
     .update(has_first).update(has_last).update(g.pins.size());
   for (int pin : g.pins) kh.update(pin);
   if (!g.pins.empty()) kh.update(wanted[sheet]);
@@ -167,7 +167,7 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
 
   const std::uint8_t has_soundtrack = (!g.is_remake && in.audio != nullptr && g.sound_cut > 0) ? 1 : 0;
   Sha256 pr;
-  pr.update(identity_).update(is_remake_u8).update(std::string(in.prompt)).update(has_soundtrack)
+  pr.update(identity_).update(is_remake).update(std::string(in.prompt)).update(has_soundtrack)
     .update(g.width).update(g.height).update(g.frames);
   if (g.is_remake) pr.update(pics.size());
   else pr.update(wanted[sheet]).update(wanted[guide]).update(wanted[keyframes]);
@@ -292,7 +292,7 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
   const bool has_sheets = !pics.empty();
   const bool has_guide = g.guide_frames > 0 && in.guide != nullptr;
   const bool has_sound = g.is_remake ? (g.audio_t > 0 && g.sound_samples > 0) : (in.audio != nullptr && g.sound_cut > 0);
-  const bool has_keyframes = g.has_first_frame || g.has_last_frame || !g.pins.empty();
+  const bool has_keyframes = g.has_keyframes();
   const std::array<bool, piece_count> need_piece = {true, has_sheets, has_guide, has_sound, has_keyframes};
   const bool miss_prompt = !cached[prompt];
   const bool miss_sheet = has_sheets && !cached[sheet];

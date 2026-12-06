@@ -381,11 +381,10 @@ bool apply_sampling_option(Options& options, std::string_view key, std::string_v
     options.pack.is_remake = parse_toggle(key, value);
   } else if (key == "pins") {
     options.pack.pins.clear();
-    const std::string low = ascii_lower(trim(value));
+    std::string low = ascii_lower(trim(value));
     if (!low.empty() && low != "none" && low != "off") {
-      std::string norm_pins(value);
-      std::replace(norm_pins.begin(), norm_pins.end(), ',', ' ');
-      for (const std::string_view tok : split(norm_pins, ' ')) {
+      std::replace(low.begin(), low.end(), ',', ' ');
+      for (const std::string_view tok : split(low, ' ')) {
         const std::string_view t = trim(tok);
         if (t.empty()) continue;
         const int p = number<int>(key, value, t);
@@ -434,10 +433,8 @@ std::filesystem::path find_preset(std::string_view name, const std::filesystem::
   const std::string file = name.ends_with(".txt") ? std::string(name) : std::string(name) + ".txt";
   std::vector<fs::path> candidates;
   if (!exe_dir.empty()) {
-    candidates.push_back(exe_dir / "../presets" / file);
-    candidates.push_back(exe_dir / "presets" / file);
-    candidates.push_back(exe_dir / "../../presets" / file);
-    candidates.push_back(exe_dir / "../../native/presets" / file);
+    for (const char* rel : {"../presets", "presets", "../../presets", "../../native/presets"})
+      candidates.push_back(exe_dir / rel / file);
   }
   candidates.push_back(fs::path("native/presets") / file);
   candidates.push_back(fs::path("presets") / file);

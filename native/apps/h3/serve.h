@@ -377,7 +377,7 @@ inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
   if (const auto s = r.opt_str("pins", "a string of frame indices (e.g. \"\" or \"0,45\")"))
     job.options.push_back("pins=" + *s);
   if (const auto* v = r.field("keyframe_until")) {
-    if (!v->is_number() || !std::isfinite(v->get<double>()))
+    if (!v->is_number() || !(v->get<double>() >= 0.0 && v->get<double>() <= 1.0))
       throw std::runtime_error("'keyframe_until' must be a finite number in [0, 1]");
     job.options.push_back("keyframe-until=" + std::to_string(v->get<double>()));
   }

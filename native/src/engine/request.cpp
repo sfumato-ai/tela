@@ -220,27 +220,29 @@ model::Request read_request(const std::filesystem::path& file) {
 void write_request(const model::Request& r, const std::filesystem::path& file) {
   check_request(r);
   const std::string_view sampler = parse::name_of(model::sampler_names, r.sampler);
-  auto pack_layout = [](const layout::Layout& lay, std::vector<std::int32_t>& segs, std::vector<double>& pos) {
-    for (const auto& s : lay.segments) segs.insert(segs.end(), {s.begin, s.end, int(s.kind), s.t, s.h, s.w});
-    pos.resize(lay.positions.size());
-    for (int row = 0; row < lay.rows; ++row)
-      std::copy_n(lay.positions.begin() + std::size_t(lay.engine_row[row]) * 3, 3, pos.begin() + std::size_t(row) * 3);
-  };
-  std::vector<std::int32_t> segments, segments_no_kf, segments_uncond_no_kf;
-  std::vector<double> positions, positions_no_kf, positions_uncond_no_kf;
-  pack_layout(r.layout, segments, positions);
-  if (r.layout_no_kf.rows > 0) pack_layout(r.layout_no_kf, segments_no_kf, positions_no_kf);
-  if (r.layout_uncond_no_kf.rows > 0) pack_layout(r.layout_uncond_no_kf, segments_uncond_no_kf, positions_uncond_no_kf);
+  struct PackedLayout {
+    std::vector<std::int32_t> segs;
+    std::vector<double> pos;
+  } main_lay, no_kf_lay, uncond_no_kf_lay;
   const auto step_video = stack(r.step_noise_video), step_audio = stack(r.step_noise_audio);
   const Shape video = video_shape(r), audio = audio_shape(r);
   const std::int64_t count = std::int64_t(r.step_noise_video.size());
   const auto stacked = [&](Shape latent) { latent.insert(latent.begin(), count); return latent; };
   const auto mask = [](const std::vector<float>& values, const Shape& latent) { return view<float>(Dtype::f32, values.empty() ? Shape{0} : latent, values); };
 
-  std::vector<std::pair<std::string, TensorView>> tensors = {
-      {"segments", view<std::int32_t>(Dtype::i32, {std::int64_t(r.layout.segments.size()), 6}, segments)},
-      {"positions", view<double>(Dtype::f64, {r.layout.rows, 3}, positions)},
-      {"tags", view<std::uint8_t>(Dtype::u8, {std::int64_t(r.layout.tags.size())}, r.layout.tags)},
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  auto emit_layout = [&](const layout::Layout& lay, const char* suffix, bool with_tags, PackedLayout& buf) {
+    for (const auto& s : lay.segments) buf.segs.insert(buf.segs.end(), {s.begin, s.end, int(s.kind), s.t, s.h, s.w});
+    buf.pos.resize(lay.positions.size());
+    for (int row = 0; row < lay.rows; ++row)
+      std::copy_n(lay.positions.begin() + std::size_t(lay.engine_row[row]) * 3, 3, buf.pos.begin() + std::size_t(row) * 3);
+    tensors.emplace_back(std::string("segments") + suffix, view<std::int32_t>(Dtype::i32, {std::int64_t(lay.segments.size()), 6}, buf.segs));
+    tensors.emplace_back(std::string("positions") + suffix, view<double>(Dtype::f64, {lay.rows, 3}, buf.pos));
+    if (with_tags)
+      tensors.emplace_back(std::string("tags") + suffix, view<std::uint8_t>(Dtype::u8, {std::int64_t(lay.tags.size())}, lay.tags));
+  };
+  emit_layout(r.layout, "", true, main_lay);
+  tensors.insert(tensors.end(), {
       {"text", view<__nv_bfloat16>(Dtype::bf16, {std::int64_t(r.layout.segments.front().end), model::text_dim}, r.text)},
       {"cond_video", view<float>(Dtype::f32, {rows_of(r.layout, Kind::cond, Kind::ref_img), model::video_in}, r.cond_video)},
       {"cond_audio", view<float>(Dtype::f32, {rows_of(r.layout, Kind::cond_audio, Kind::ref_audio), model::audio_in}, r.cond_audio)},
@@ -265,24 +267,13 @@ void write_request(const model::Request& r, const std::filesystem::path& file) {
       {"sampler", view<char>(Dtype::u8, {std::int64_t(sampler.size())}, sampler)},
       {"shift_video", scalar_view(Dtype::f32, r.shift_video)},
       {"shift_audio", scalar_view(Dtype::f32, r.shift_audio)},
-  };
+  });
   if (r.layout_no_kf.rows > 0) {
     tensors.emplace_back("keyframe_until", scalar_view(Dtype::f32, r.keyframe_until));
     tensors.emplace_back("cond_video_no_kf_rows", scalar_view(Dtype::i32, r.cond_video_no_kf_rows));
-    tensors.emplace_back("segments_no_kf",
-                         view<std::int32_t>(Dtype::i32, {std::int64_t(r.layout_no_kf.segments.size()), 6}, segments_no_kf));
-    tensors.emplace_back("positions_no_kf", view<double>(Dtype::f64, {r.layout_no_kf.rows, 3}, positions_no_kf));
+    emit_layout(r.layout_no_kf, "_no_kf", false, no_kf_lay);
   }
-  if (r.layout_uncond_no_kf.rows > 0) {
-    tensors.emplace_back(
-        "segments_uncond_no_kf",
-        view<std::int32_t>(Dtype::i32, {std::int64_t(r.layout_uncond_no_kf.segments.size()), 6}, segments_uncond_no_kf));
-    tensors.emplace_back("positions_uncond_no_kf",
-                         view<double>(Dtype::f64, {r.layout_uncond_no_kf.rows, 3}, positions_uncond_no_kf));
-    tensors.emplace_back("tags_uncond_no_kf",
-                         view<std::uint8_t>(Dtype::u8, {std::int64_t(r.layout_uncond_no_kf.tags.size())},
-                                            r.layout_uncond_no_kf.tags));
-  }
+  if (r.layout_uncond_no_kf.rows > 0) emit_layout(r.layout_uncond_no_kf, "_uncond_no_kf", true, uncond_no_kf_lay);
   write_safetensors(file, tensors);
 }
 

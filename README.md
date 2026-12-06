@@ -20,7 +20,7 @@ Bare-metal C++20 and CUDA inference for MiniMax-H3 video, audio, and 16 MP still
 
 **Agents do not connect nodes with wires. They run code.**
 
-Most open-source video and image generation still lives inside Python node graphs designed for dragging wires by hand. `tela` is a zero-Python, single-binary C++20 and CUDA inference engine for the [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) model family (`Ref2VA`, `FL2VA`, [MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image), and [pi-H3](https://arxiv.org/abs/2611.22287)) with predictable CLI flags, a persistent HTTP server, and an [agent skill](skills/tela/SKILL.md).
+Most open-source video and image generation still lives inside Python node graphs designed for dragging wires by hand. `tela` is a zero-Python, single-binary C++20 and CUDA inference engine for the [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) model family (`Ref2VA`, `FL2VA`, [MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image), [pi-H3](https://arxiv.org/abs/2611.22287), and [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake)) with predictable CLI flags, a persistent HTTP server, and an [agent skill](skills/tela/SKILL.md).
 
 | Live RTX 4090 CLI HUD · Still | Live RTX 4090 CLI HUD · Video |
 |:---:|:---:|
@@ -213,6 +213,52 @@ Measured sequentially on RTX 3090 (`Ref2VA` INT8, 6-step Pika LoRA, `--spark on`
 | **Crush 1:1** (`0.92mp` guide) | `45%` | `151.90 s` | **`104.41 s`** | **`1.45×`** | `195.7 s` | **`154.8 s`** | `20.35 dB` | `0.838` |
 | **Bridge 1:1** (`0.92mp` guide) | `46%` | `147.12 s` | **`100.06 s`** | **`1.47×`** | `190.9 s` | **`150.0 s`** | **`22.11 dB`** | **`0.865`** |
 
+### 7 · Viggle Remake Character Swap & Video Editing
+
+`--preset viggle-remake` runs [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) checkpoints in 6 Euler steps with forced guide audio, text-only 2 fps Qwen3-VL conditioning, and Spark-H3 enabled. Leave `--pins` unset for unpinned character-sheet swaps, or pass `--pins 12,184` to lock painted keyframes and release them at step 4 via `keyframe-until=0.9`.
+
+Passing `--ref source.mp4:0.28mp` lowers the guide video resolution while rendering output at `--size 0.57mp`, cutting total wall time by 27.5% on RTX 3090 compared to a 1:1 guide.
+
+| Character Sheet · `<Picture 1>` | Source Guide · `<Video 1>` | `tela` Viggle Remake · `0.57 MP` (`guide:0.28mp`) |
+|:---:|:---:|:---:|
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/viggle/musk_sheet.jpg" height="200" alt="Elon Musk character sheet">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/viggle/musk_sheet.jpg)<br>**1 · Elon Musk**<br>3-view turnaround sheet | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/viggle/musk_source_90f.gif" height="200" alt="Elon Musk swap source guide">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/viggle/musk_source_90f.mp4)<br>90 f · 3.75 s · `832×480` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/viggle/musk_057_g028.gif" height="200" alt="Elon Musk Viggle Remake 0.57 MP output">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/viggle/musk_057_g028.mp4)<br>RTX 3090 · **`64.5 s`** wall · `1024×576` |
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/viggle/dama_sheet.jpg" height="200" alt="La Dama character sheet">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/viggle/dama_sheet.jpg)<br>**2 · La Dama · Brooklyn Bridge**<br>3-panel turnaround sheet | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/viggle/dama_bridge_source_90f.gif" height="200" alt="Brooklyn Bridge source guide">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/viggle/dama_bridge_source_90f.mp4)<br>90 f · 3.75 s · raw unmasked clip | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/viggle/dama_057_g028.gif" height="200" alt="La Dama Viggle Remake 0.57 MP output">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/viggle/dama_057_g028.mp4)<br>RTX 3090 · **`66.7 s`** wall · `576×1024` |
+
+Pinned keyframe swaps and video edits run single-pass at 9.4 s (`226 f`) inside 24 GB VRAM with all 50 DiT blocks resident:
+
+| Source Guide · 9.4 s (`226 f`) | Pinned Keyframe · `<Picture 1>` | `tela` Viggle Remake · 9.4 s Single-Pass |
+|:---:|:---:|:---:|
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/viggle/pineapple_source_226f.gif" height="175" alt="Pineapple swap source">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/viggle/pineapple_source_226f.mp4)<br>**Swap · `swap-pineapple-mascot`**<br>226 f · 9.4 s · `832×480` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/viggle/pineapple_ref1.jpg" height="175" alt="Pineapple pinned keyframe 12">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/viggle/pineapple_ref1.jpg)<br>`--pins 12,184`<br>frame 12 keyframe shown | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/viggle/pineapple_pinned_226f.gif" height="175" alt="Pineapple pinned swap output">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/viggle/pineapple_pinned_226f.mp4)<br>RTX 3090 · **`193.7 s`** wall · 50/50 resident |
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/viggle/edit_turbines_source_226f.gif" height="175" alt="Remove turbines edit source">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/viggle/edit_turbines_source_226f.mp4)<br>**Edit · `edit-remove-turbines`**<br>226 f · 9.4 s · `832×480` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/viggle/edit_turbines_ref1.jpg" height="175" alt="Remove turbines pinned keyframe 12">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/viggle/edit_turbines_ref1.jpg)<br>`--pins 12,190`<br>frame 12 keyframe shown | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/viggle/edit_turbines_226f.gif" height="175" alt="Remove turbines edit output">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/viggle/edit_turbines_226f.mp4)<br>RTX 3090 · **`189.3 s`** wall · 50/50 resident |
+
+Measured on RTX 3090 (`dit=int8`, `vae-video-dec=int8`, Spark ON, 50/50 blocks resident, 90 frames):
+
+| Scene | `480p` (`0.38 MP`, 1:1 guide) | `0.57 MP` (1:1 guide) | `0.57 MP` (`guide:0.28mp`) | Speedup vs 1:1 Guide |
+|---|---:|---:|---:|---:|
+| **Elon Musk** (`1024×576`) | `55.9 s` | `89.0 s` | **`64.5 s`** | **`−27.5%`** |
+| **La Dama · Brooklyn Bridge** (`576×1024`) | `58.2 s` | `92.1 s` | **`66.7 s`** | **`−27.6%`** |
+
+```bash
+# 1. Character-sheet swap at 0.57 MP with lower-res guide (-27.5% wall time)
+tela render --preset viggle-remake \
+  --checkpoint viggle_remake_swap_pruned_int8_convrot.safetensors --quant dit=int8 \
+  --ref source.mp4:0.28mp --ref Musk_sheet.png --size 0.57mp --frames 90 --seed 104 \
+  --prompt @prompt_sheet_swap.txt -o musk_swap.mp4
+
+# 2. Pinned keyframe swap (preset sets keyframe-until=0.9 to release keyframes at step 4)
+tela render --preset viggle-remake \
+  --checkpoint viggle_remake_swap_pruned_int8_convrot.safetensors --quant dit=int8 \
+  --ref source.mp4 --ref ref1.png --ref ref2.png --pins 12,184 --frames 226 --seed 0 \
+  --prompt @prompt_pineapple.txt -o pinned_swap.mp4
+
+# 3. Video editing with viggle_remake_edit and official edit sigma knots
+tela render --preset viggle-remake \
+  --checkpoint viggle_remake_edit_pruned_int8_convrot.safetensors --quant dit=int8 \
+  --knots 1.0,0.983607,0.96,0.923077,0.857143,0.705882,0.0 \
+  --ref edit_source.mp4 --ref edit_ref1.png --ref edit_ref2.png --pins 12,190 --frames 226 --seed 0 \
+  --prompt @prompt_edit_remove_turbines.txt -o edit_remove_turbines.mp4
+```
+
 ---
 
 ## Getting Started
@@ -372,6 +418,8 @@ curl -s -X POST http://127.0.0.1:8765/render -H "Content-Type: application/json"
 | [`minimax-h3-image-nvfp4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4/blob/main/dit/minimax-h3-image-nvfp4.safetensors) | `12.84 GB` | `dit=nvfp4` | Blackwell (`sm_120`/`sm_121`) NVFP4 Full-Hessian Schur-Replay + rank-32 SVDQuant H3-Image (`7.3` to `8.2 s` DiT at 16.82 MP) |
 | [`minimax_h3_fl2va_pruned_int8_convrot.safetensors`](https://huggingface.co/Comfy-Org/MiniMax-H3) | `21.0 GB` | `dit=int8` | Official FL2VA INT8 oracle for pure T2V, LightX2V 8-step turbo, and decoder-free [`pi-H3 1.5`](https://huggingface.co/Lakonik/pi-H3) |
 | `Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors` | `21.0 GB` | `dit=int8` | Ref2VA INT8 oracle for character swaps, I2V, and 25-step 4 to 16 MP stills |
+| [`viggle_remake_swap_pruned_int8_convrot.safetensors`](https://huggingface.co/Viggle/Viggle-Remake/blob/main/int8/viggle_remake_swap_pruned_int8_convrot.safetensors) | `21.0 GB` | `dit=int8` | Official [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) 6-step character-sheet and pinned keyframe swap (`--preset viggle-remake`) |
+| [`viggle_remake_edit_pruned_int8_convrot.safetensors`](https://huggingface.co/Viggle/Viggle-Remake/blob/main/int8/viggle_remake_edit_pruned_int8_convrot.safetensors) | `21.0 GB` | `dit=int8` | Official [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) 6-step pinned keyframe video editing (`--preset viggle-remake` + edit `--knots`) |
 
 Audio tokens make up roughly 1% of MiniMax-H3's joint sequence, so video-only calibration misses `25×` to `52×` SwiGLU outliers in `blocks.41..49.mlp.fc2` and hurts lip-sync. Balancing trace-normalized video and audio Hessians via `H_bal = H_v/tr(H_v) + 0.15·H_a/tr(H_a)` and ratio-capped [`h3-act-scales.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/calibration/h3-act-scales.safetensors) cuts FL2VA audio Hessian error by `68.7%`. Full methodology is in [`docs/calibration.md`](docs/calibration.md).
 
@@ -476,6 +524,7 @@ Everything in `tela` is written from scratch in C++20 and CUDA with zero registe
 | **BigVGAN** | [`arXiv:2206.04658`](https://arxiv.org/abs/2206.04658) | Chunked native C++/CUDA audio neural vocoder producing 32 kHz stereo AAC output |
 | **Kitty Graphics Protocol** | [sw.kovidgoyal.net/kitty/graphics-protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) | Zero-dependency inline RGB24 terminal rendering using `a=T,f=24` |
 | **Pika Flex & LightX2V Turbo LoRAs** | [Pika-Labs/Pika-H3-Flex](https://huggingface.co/Pika-Labs/Pika-H3-Flex) · [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo) | 6-step Pika Ref2VA and 8-step LightX2V FL2VA distilled LoRAs |
+| **Viggle Remake** | [Viggle/Viggle-Remake](https://huggingface.co/Viggle/Viggle-Remake) | 6-step character-sheet swap, pinned keyframe swap, and video editing (`--preset viggle-remake`) |
 | **Sfumato INT4, NVFP4 & Showcase** | [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) · [`sfumato-ai/MiniMax-H3-NVFP4`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4) · [`sfumato-ai/tela-showcase`](https://huggingface.co/datasets/sfumato-ai/tela-showcase) | Pre-calibrated Full-Hessian INT4/W4A8 and Blackwell NVFP4 checkpoints, plus full-HD showcase media |
 | ***Lady with an Ermine*, c. 1489** | Leonardo da Vinci · Public Domain · Wikimedia Commons | Reference painting for zero-shot multi-modality verification |
 

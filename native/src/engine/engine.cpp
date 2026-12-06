@@ -758,8 +758,7 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
   }
 
   Codecs& codecs = ensure_codecs(e);
-  const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.guide_frames > 0 ||
-                              s.geometry.has_first_frame || s.geometry.has_last_frame || !s.geometry.pins.empty();
+  const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.guide_frames > 0 || s.geometry.has_keyframes();
   const bool use_dwd = !e.options.dwd_adapter.empty();
   const bool use_img = !use_dwd && s.geometry.video_t == 1 && !e.options.image_vae.empty();
   const bool need_video_dec = !use_dwd && !use_img;
@@ -775,8 +774,7 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     throw std::runtime_error("pack_windows: CFG (--cfg > 1.0) is not supported with windowed MultiDiffusion; use --cfg 1.0 or increase --window-frames");
   if (s.wplan.is_windowed() && !e.options.dwd_adapter.empty())
     throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
-  if (s.wplan.is_windowed() && s.eff_pack.keyframe_until > 0.f &&
-      (s.geometry.has_first_frame || s.geometry.has_last_frame || !s.geometry.pins.empty()))
+  if (s.wplan.is_windowed() && s.eff_pack.keyframe_until > 0.f && s.geometry.has_keyframes())
     throw std::runtime_error("pack_windows: --keyframe-until > 0 with keyframes is not supported with windowed MultiDiffusion; set --keyframe-until 0 or increase --window-frames");
 
   ScopeGuard finish_codecs{[&] {

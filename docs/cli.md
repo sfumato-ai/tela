@@ -15,7 +15,9 @@ This document covers full model layout, CLI recipes across every modality, multi
 │   ├── minimax-h3-fl2va-int4.safetensors                          # 11.78 GB Sfumato INT4 FL2VA Audio+Video balanced
 │   ├── minimax-h3-image-int4.safetensors                          # 11.79 GB Sfumato INT4 MiniMax-H3-Image 16 MP
 │   ├── minimax_h3_fl2va_pruned_int8_convrot.safetensors           # optional 21 GB FL2VA INT8 base (pure T2V & pi-H3)
-│   └── Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors # optional 21 GB Ref2VA INT8 oracle
+│   ├── Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors # optional 21 GB Ref2VA INT8 oracle
+│   ├── viggle_remake_swap_pruned_int8_convrot.safetensors         # optional 21 GB Viggle Remake swap (--preset viggle-remake)
+│   └── viggle_remake_edit_pruned_int8_convrot.safetensors         # optional 21 GB Viggle Remake edit (--preset viggle-remake)
 ├── text_encoders/
 │   └── qwen3vl_32b_minimax_h3_int8_convrot.safetensors            # Qwen3-VL 32B multimodal encoder
 ├── vae/
@@ -83,6 +85,13 @@ huggingface-cli download Lakonik/pi-H3 \
   pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors \
   pi_h3_1_5_4step_adapter/diffusion_pytorch_model.safetensors \
   --local-dir "$TELA_MODELS/loras"
+
+# 4b. Optional Viggle Remake INT8 checkpoints (character swap and video editing)
+huggingface-cli download Viggle/Viggle-Remake \
+  int8/viggle_remake_swap_pruned_int8_convrot.safetensors \
+  int8/viggle_remake_edit_pruned_int8_convrot.safetensors \
+  --local-dir /tmp/viggle-dl
+mv /tmp/viggle-dl/int8/viggle_remake_*.safetensors "$TELA_MODELS/diffusion_models/"
 
 # 5. Verify GPU, residency plan, models, cache, and ffmpeg
 tela doctor
@@ -281,11 +290,24 @@ tela render --window-frames 141 --window-overlap 39 --window-blend auto --window
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref sheet.png:0.92mp --ref guide_10s.mp4 --audio forced --prompt @prompt.txt -o long_10s.mp4
 
-# 10. Viggle Remake 6-Step Character Swap (declarative preset; omit --pins for character sheets, or pass --pins 0 / --pins 12,184 for painted keyframes)
+# 10a. Viggle Remake 6-Step Character-Sheet Swap at 0.57 MP (--ref guide.mp4:0.28mp cuts wall time by 27.5% vs 1:1 guide)
+tela render --preset viggle-remake \
+  --checkpoint viggle_remake_swap_pruned_int8_convrot.safetensors --quant dit=int8 \
+  --ref source.mp4:0.28mp --ref Musk_sheet.png --size 0.57mp --frames 90 --seed 104 \
+  --prompt @prompt_sheet_swap.txt -o remake_sheet_swap.mp4
+
+# 10b. Viggle Remake Pinned Keyframe Swap (--pins locks frames 12 & 184; preset sets keyframe-until=0.9 to release at step 4)
 tela render --preset viggle-remake \
   --checkpoint viggle_remake_swap_pruned_int8_convrot.safetensors --quant dit=int8 \
   --ref source.mp4 --ref ref1.png --ref ref2.png --pins 12,184 --frames 226 --seed 0 \
-  --prompt @prompt.txt -o remake_swap.mp4
+  --prompt @prompt_pineapple.txt -o remake_pinned_swap.mp4
+
+# 10c. Viggle Remake Video Editing (viggle_remake_edit with official edit sigma knots and --pins)
+tela render --preset viggle-remake \
+  --checkpoint viggle_remake_edit_pruned_int8_convrot.safetensors --quant dit=int8 \
+  --knots 1.0,0.983607,0.96,0.923077,0.857143,0.705882,0.0 \
+  --ref edit_source.mp4 --ref edit_ref1.png --ref edit_ref2.png --pins 12,190 --frames 226 --seed 0 \
+  --prompt @prompt_edit_remove_turbines.txt -o remake_edit.mp4
 ```
 
 ---
@@ -380,11 +402,11 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--models <dir>` | `$TELA_MODELS` → `~/.tela/models` → `~/ComfyUI/models` | Model root containing `diffusion_models/`, `text_encoders/`, `vae/`, `loras/` |
 | `--preset <name\|path>` | `default` | Named preset in `presets/` (e.g. `viggle-remake`) or path to a `key=value` preset file |
 | `--checkpoint <file>` | preset default | DiT `.safetensors` checkpoint, INT4 or INT8 |
-| `--ref <path[:size]>` | none, repeatable | Reference image `<Picture 1..N>` with optional `:WxH` or `:Xmp`, guide `<Video 1>`, or audio |
+| `--ref <path[:size]>` | none, repeatable | Reference image `<Picture 1..N>` (`:WxH` or `:Xmp`), guide `<Video 1>` (optional `:Xmp`, e.g. `--ref guide.mp4:0.28mp` cuts `0.57 MP` Viggle Remake wall time by `27.5%`), or audio |
 | `--first-frame <path>` | off | FL2VA opening keyframe image (`frame_index = 0`); requires video (`--frames >= 5`); infers canvas when `--size` is omitted; mutually exclusive with `--ref` images/video |
 | `--last-frame <path>` | off | FL2VA closing keyframe image (`frame_index = frames - 1`), center-cropped to canvas aspect; pass same file as `--first-frame` for a seamless loop; mutually exclusive with `--ref` images/video |
-| `--remake <on\|off>` | `off` (`on` in `--preset viggle-remake`) | Enable [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) pipeline (text-only 2 fps Qwen3-VL conditioning, 1:1 cover-cropped guide, `[guide, sheets]` ref order, held clean target audio); requires explicit `--checkpoint` |
-| `--pins <csv>` | empty | Pin each `--ref` image as a keyframe at the given output frame indices (e.g. `0` or `12,184`); empty `""` or `off` disables pinning; mutually exclusive with `--first-frame`/`--last-frame` |
+| `--remake <on\|off>` | `off` (`on` in `--preset viggle-remake`) | Enable [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) pipeline (text-only 2 fps Qwen3-VL conditioning, 1:1 cover-cropped guide unless `:Xmp` is specified on `--ref`, `[guide, sheets]` ref order, held clean target audio); requires explicit `--checkpoint` |
+| `--pins <csv>` | empty | Pin each `--ref` image as a keyframe at the given output frame indices (e.g. `0` or `12,184`); omit or pass `""`/`off` for unpinned character-sheet swaps; mutually exclusive with `--first-frame`/`--last-frame` |
 | `--keyframe-until <float>` | `0.0` (`0.9` in `--preset viggle-remake`) | Drop pinned keyframes on steps where `sigma < keyframe-until` (`0.0` keeps keyframes for all steps; `0.9` keeps steps 0..3 and releases steps 4..5) |
 | `--prompt <text\|@file>` | required | Positive prompt string or `@path/to/prompt.txt` |
 | `--prompt-neg <text\|@file>` | empty | Negative prompt, used when `--cfg > 1.0` |

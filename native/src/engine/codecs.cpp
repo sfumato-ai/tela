@@ -43,17 +43,20 @@ struct ResidencyPolicy {
   static constexpr std::size_t k_overlap_headroom = std::size_t(512) << 20;
 };
 
-std::vector<std::string> tag_segments(int frames, std::size_t sheet_count) {
+std::vector<std::string> remake_prefix_segments(int frames, std::size_t sheet_count) {
   std::vector<std::string> segs;
   segs.emplace_back("<Video 1>: ");
   const int n = frames > 0 ? ((frames + 11) / 12) : 0;
   const int padded = (n % 2 == 1) ? n + 1 : n;
-  for (int i = 0; i < padded; i += 2) {
-    const int tenths = (i + 1 < n) ? ((i / 2) * 10 + 2) : ((i / 2) * 10);
-    segs.push_back(std::format("<{}.{} seconds>", tenths / 10, tenths % 10));
-  }
+  for (int i = 0; i < padded; i += 2)
+    segs.push_back(std::format("<{}.{} seconds>", i / 2, (i + 1 < n) ? 2 : 0));
   for (std::size_t s = 0; s < sheet_count; ++s) segs.push_back(std::format("<Picture {}>: ", s + 1));
   return segs;
+}
+
+std::vector<std::uint8_t> fit_guide_rgb(const std::uint8_t* guide, int in_w, int in_h, const Geometry& g) {
+  if (g.is_remake) return vae::fit_cover(guide, g.guide_frames, in_w, in_h, g.guide_width, g.guide_height);
+  return vae::fit_guide(guide, g.guide_frames, in_w, in_h, g.guide_feed_width, g.guide_feed_height, g.guide_width, g.guide_height);
 }
 
 bool is_tokenizer_dir(const fs::path& dir) {
@@ -416,9 +419,7 @@ void Codecs::start_prep(const h3_inputs& in, const Geometry& g, bool need_guide,
   clear_prep();
   if (need_guide && in.guide && g.guide_frames > 0) {
     impl_->prep_guide_rgb = std::async(std::launch::async, [=, guide = in.guide] {
-      if (g.is_remake) return vae::fit_cover(guide, g.guide_frames, in.guide_width, in.guide_height, g.guide_width, g.guide_height);
-      return vae::fit_guide(guide, g.guide_frames, in.guide_width, in.guide_height,
-                            g.guide_feed_width, g.guide_feed_height, g.guide_width, g.guide_height);
+      return fit_guide_rgb(guide, in.guide_width, in.guide_height, g);
     });
   }
   if (need_sound && in.audio && g.sound_cut > 0) {
@@ -498,7 +499,7 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     text_encoder::Clip clip;
     clip.prompt = in.prompt;
     clip.has_soundtrack = false;
-    clip.prefix_segments = tag_segments(g.frames, pics.size());
+    clip.prefix_segments = remake_prefix_segments(g.frames, pics.size());
     log("text_encoder", "mode=remake_text_only");
     text_encoder::Encoder& enc = impl_->ensure_text();
     text_encoder::Batch batch =
@@ -625,32 +626,27 @@ Sheet Codecs::encode_sheet(const h3_inputs& in, const Geometry& g, Arena& arena,
 
 std::vector<Keyframe> Codecs::encode_keyframes(const KeyframeInputs& keyframes, const Geometry& g, Arena& arena,
                                                cudaStream_t stream) {
-  if (!g.pins.empty()) {
-    if (keyframes.pinned.size() != g.pins.size())
-      throw std::runtime_error("encode_keyframes: pin count does not match reference sheet count");
-    impl_->release_text_scratch();
-    vae::Encoder& enc = impl_->ensure_video_enc();
-    ensure_arena(arena, enc.scratch_bytes(1, g.height, g.width));
-    std::vector<Keyframe> out;
-    out.reserve(g.pins.size());
-    for (std::size_t i = 0; i < g.pins.size(); ++i) {
-      const h3_picture& pic = keyframes.pinned[i];
-      if (!pic.rgb) throw std::runtime_error("encode_keyframes: pinned sheet pixels missing");
-      const std::vector<std::uint8_t> rgb =
-          (pic.width == g.width && pic.height == g.height)
-              ? std::vector<std::uint8_t>{}
-              : vae::fit_cover(pic.rgb, pic.width, pic.height, g.width, g.height);
-      const std::uint8_t* ptr = rgb.empty() ? pic.rgb : rgb.data();
-      std::vector<float> latent = enc.encode_sheet(ptr, g.height, g.width, arena.at(0), arena.capacity(), stream);
-      out.push_back(Keyframe{g.pins[i], std::move(latent), 1, g.height / 16, g.width / 16});
-    }
-    return out;
-  }
-  if (!g.has_first_frame && !g.has_last_frame) return {};
+  if (!g.has_keyframes()) return {};
+  if (!g.pins.empty() && keyframes.pinned.size() != g.pins.size())
+    throw std::runtime_error("encode_keyframes: pin count does not match reference sheet count");
   impl_->release_text_scratch();
   vae::Encoder& enc = impl_->ensure_video_enc();
   ensure_arena(arena, enc.scratch_bytes(1, g.height, g.width));
   std::vector<Keyframe> out;
+  if (!g.pins.empty()) {
+    out.reserve(g.pins.size());
+    for (std::size_t i = 0; i < g.pins.size(); ++i) {
+      const h3_picture& pic = keyframes.pinned[i];
+      if (!pic.rgb) throw std::runtime_error("encode_keyframes: pinned sheet pixels missing");
+      const bool same_size = pic.width == g.width && pic.height == g.height;
+      const std::vector<std::uint8_t> rgb =
+          same_size ? std::vector<std::uint8_t>{} : vae::fit_cover(pic.rgb, pic.width, pic.height, g.width, g.height);
+      std::vector<float> latent =
+          enc.encode_sheet(same_size ? pic.rgb : rgb.data(), g.height, g.width, arena.at(0), arena.capacity(), stream);
+      out.push_back(Keyframe{g.pins[i], std::move(latent), 1, g.height / 16, g.width / 16});
+    }
+    return out;
+  }
   out.reserve((g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0));
   std::vector<std::uint8_t> first_rgb;
   if (g.has_first_frame) {
@@ -678,9 +674,7 @@ Guide Codecs::encode_guide(const h3_inputs& in, const Geometry& g, Arena& arena,
     return Guide{};
   }
   const std::vector<std::uint8_t> rgb = await_or_run(impl_->prep_guide_rgb, [&] {
-    if (g.is_remake) return vae::fit_cover(in.guide, g.guide_frames, in.guide_width, in.guide_height, g.guide_width, g.guide_height);
-    return vae::fit_guide(in.guide, g.guide_frames, in.guide_width, in.guide_height, g.guide_feed_width,
-                          g.guide_feed_height, g.guide_width, g.guide_height);
+    return fit_guide_rgb(in.guide, in.guide_width, in.guide_height, g);
   });
   impl_->release_text_scratch();
   vae::Encoder& enc = impl_->ensure_video_enc();
@@ -692,48 +686,40 @@ Guide Codecs::encode_guide(const h3_inputs& in, const Geometry& g, Arena& arena,
 }
 
 Sound Codecs::encode_sound(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream) {
-  if (g.is_remake) {
-    if (g.audio_t <= 0 || g.sound_samples <= 0) {
-      impl_->prep_sound_wave.reset();
-      return Sound{};
-    }
-    audio_vae::Wave raw;
-    if (in.audio && g.sound_cut > 0) {
-      raw = await_or_run(impl_->prep_sound_wave, [&] {
-        return audio_vae::resample(in.audio, g.sound_cut, in.audio_channels, in.audio_rate);
-      });
-    } else {
-      impl_->prep_sound_wave.reset();
-    }
-    const int total_steps = g.sound_samples / audio_vae::step_samples;
-    impl_->release_text_scratch();
-    audio_vae::HostModel& aud = impl_->ensure_audio();
-    ensure_arena(arena, audio_vae::scratch_bytes(aud, total_steps));
-    std::vector<float> full = audio_vae::encode(aud, raw, {0, total_steps}, arena.at(0), stream);
-    impl_->release_transient_audio();
-    if (total_steps != g.audio_t) {
-      std::vector<float> sliced(std::size_t(audio_vae::channels) * audio_vae::streams * g.audio_t, 0.f);
-      const int keep_steps = std::min(total_steps, g.audio_t);
-      for (int c = 0; c < audio_vae::channels * audio_vae::streams; ++c)
-        std::copy_n(full.data() + std::size_t(c) * total_steps, keep_steps, sliced.data() + std::size_t(c) * g.audio_t);
-      full = std::move(sliced);
-    }
-    return Sound{{}, std::move(full), 0, g.audio_t};
-  }
-  if (!in.audio || g.sound_cut <= 0) {
+  const bool has_pcm = in.audio != nullptr && g.sound_cut > 0;
+  if (g.is_remake ? (g.audio_t <= 0 || g.sound_samples <= 0) : !has_pcm) {
     impl_->prep_sound_wave.reset();
     return Sound{};
   }
-  const audio_vae::Wave wave = await_or_run(impl_->prep_sound_wave, [&] {
-    return audio_vae::resample(in.audio, g.sound_cut, in.audio_channels, in.audio_rate);
-  });
+  audio_vae::Wave wave;
+  if (has_pcm) {
+    wave = await_or_run(impl_->prep_sound_wave, [&] {
+      return audio_vae::resample(in.audio, g.sound_cut, in.audio_channels, in.audio_rate);
+    });
+  } else {
+    impl_->prep_sound_wave.reset();
+  }
   impl_->release_text_scratch();
   audio_vae::HostModel& aud = impl_->ensure_audio();
-  const audio_vae::Crop ref_crop{g.reference_offset, g.reference_t}, tgt_crop{0, g.audio_t};
-  ensure_arena(arena, audio_vae::scratch_bytes(aud, std::max(ref_crop.steps, tgt_crop.steps)));
-  std::vector<std::vector<float>> latents = audio_vae::encode(aud, wave, {ref_crop, tgt_crop}, arena.at(0), stream);
+  if (!g.is_remake) {
+    const audio_vae::Crop ref_crop{g.reference_offset, g.reference_t}, tgt_crop{0, g.audio_t};
+    ensure_arena(arena, audio_vae::scratch_bytes(aud, std::max(ref_crop.steps, tgt_crop.steps)));
+    std::vector<std::vector<float>> latents = audio_vae::encode(aud, wave, {ref_crop, tgt_crop}, arena.at(0), stream);
+    impl_->release_transient_audio();
+    return Sound{std::move(latents[0]), std::move(latents[1]), ref_crop.steps, tgt_crop.steps};
+  }
+  const int total_steps = g.sound_samples / audio_vae::step_samples;
+  ensure_arena(arena, audio_vae::scratch_bytes(aud, total_steps));
+  std::vector<float> full = audio_vae::encode(aud, wave, {0, total_steps}, arena.at(0), stream);
   impl_->release_transient_audio();
-  return Sound{std::move(latents[0]), std::move(latents[1]), ref_crop.steps, tgt_crop.steps};
+  if (total_steps != g.audio_t) {
+    std::vector<float> sliced(std::size_t(audio_vae::channels) * audio_vae::streams * g.audio_t, 0.f);
+    const int keep_steps = std::min(total_steps, g.audio_t);
+    for (int c = 0; c < audio_vae::channels * audio_vae::streams; ++c)
+      std::copy_n(full.data() + std::size_t(c) * total_steps, keep_steps, sliced.data() + std::size_t(c) * g.audio_t);
+    full = std::move(sliced);
+  }
+  return Sound{{}, std::move(full), 0, g.audio_t};
 }
 
 std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bool need_sheet, bool need_guide,
@@ -746,7 +732,7 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
     vae::Encoder& enc = impl_->ensure_video_enc();
     for (const SheetGeometry& s : g.sheets) vae_need = std::max(vae_need, enc.scratch_bytes(1, s.height, s.width));
   }
-  if (need_keyframes && (g.has_first_frame || g.has_last_frame || !g.pins.empty())) {
+  if (need_keyframes && g.has_keyframes()) {
     vae_need = std::max(vae_need, impl_->ensure_video_enc().scratch_bytes(1, g.height, g.width));
   }
   if (need_sound && g.audio_t > 0) vae_need = std::max(vae_need, std::size_t(750) << 20);

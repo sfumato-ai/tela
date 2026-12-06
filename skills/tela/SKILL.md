@@ -55,6 +55,12 @@ huggingface-cli download Lakonik/pi-H3 \
   pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors \
   pi_h3_1_5_4step_adapter/diffusion_pytorch_model.safetensors \
   --local-dir "$TELA_MODELS/loras"
+
+# Optional: Viggle Remake INT8 checkpoints (character swap & video editing)
+huggingface-cli download Viggle/Viggle-Remake \
+  int8/viggle_remake_swap_pruned_int8_convrot.safetensors \
+  int8/viggle_remake_edit_pruned_int8_convrot.safetensors --local-dir /tmp/viggle-dl
+mv /tmp/viggle-dl/int8/viggle_remake_*.safetensors "$TELA_MODELS/diffusion_models/"
 ```
 
 Put `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$TELA_MODELS/loras/` for 6-step Ref2VA/I2V (else use 25-step `--sampler euler --lora none`). Optional 21 GB Ref2VA oracle (`Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors`) goes in `$TELA_MODELS/diffusion_models/`.
@@ -111,7 +117,28 @@ tela render \
 - Separate audio: `--ref /abs/guide.wav`. Silent guide video: use `--audio generate` or `--audio none`.
 - Opt-in reference-token pruning: add `--ref-tokens codec` and `--lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref`.
 - Opt-in [DnA](https://arxiv.org/abs/2612.06310) source-KV caching ([project page](https://cornell-vailab.github.io/DnA/)): add `--ref-cache auto` (activates when reusable ref tokens are `>= 35%`, e.g. 1:1 `--ref guide.mp4:0.92mp`), `--ref-cache dna` (`{0}` for `<= 8` steps, `{0, steps/2}` for `> 8` steps), or `--ref-cache dna:0,3`. Stacks with `--spark on` (`1.17×` DiT on 21% ref Crush, `1.45×–1.47×` DiT on 45–46% full-res Ref2VA on RTX 3090).
-- [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) 6-step swap: pass `--preset viggle-remake --checkpoint viggle_remake_swap_pruned_int8_convrot.safetensors` (sets `remake=on`, `euler`, `cfg=1.0`, 6-step Remake knots, `audio=forced`, `megapixels=0.38`, `keyframe-until=0.9`, `spark=on`). Omit `--pins` for character sheets or pass `--pins 0` / `--pins 12,184` for painted keyframes (`--size 1280x736` for 720p; JSON `/render`: `preset`, `remake`, `pins`, `keyframe_until`).
+- [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) 6-step swap & edit: `--preset viggle-remake` sets `remake=on`, `euler`, `cfg=1.0`, 6-step swap knots, `audio=forced`, `megapixels=0.38`, `keyframe-until=0.9`, and `spark=on`. Omit `--pins` for character-sheet swaps, pass `--ref /abs/guide.mp4:0.28mp --size 0.57mp` to cut `0.57 MP` wall time by `27.5%` on RTX 3090 vs a 1:1 guide, or pass `--pins 12,184` for painted keyframes (`--keyframe-until 0.9` releases keyframes at step 4; JSON `/render` fields: `preset`, `remake`, `pins`, `keyframe_until`).
+
+```bash
+# 1a. Viggle Remake character-sheet swap at 0.57 MP with lower-res guide (-27.5% wall time)
+tela render --preset viggle-remake \
+  --checkpoint viggle_remake_swap_pruned_int8_convrot.safetensors --quant dit=int8 \
+  --ref /abs/source.mp4:0.28mp --ref /abs/sheet.png --size 0.57mp --frames 90 --seed 104 \
+  --prompt @/abs/prompt_sheet_swap.txt -o /abs/remake_swap.mp4
+
+# 1b. Viggle Remake pinned keyframe swap (preset sets --keyframe-until 0.9)
+tela render --preset viggle-remake \
+  --checkpoint viggle_remake_swap_pruned_int8_convrot.safetensors --quant dit=int8 \
+  --ref /abs/source.mp4 --ref /abs/ref1.png --ref /abs/ref2.png --pins 12,184 --frames 226 --seed 0 \
+  --prompt @/abs/prompt_pinned.txt -o /abs/remake_pinned.mp4
+
+# 1c. Viggle Remake video editing (viggle_remake_edit + official edit sigma knots)
+tela render --preset viggle-remake \
+  --checkpoint viggle_remake_edit_pruned_int8_convrot.safetensors --quant dit=int8 \
+  --knots 1.0,0.983607,0.96,0.923077,0.857143,0.705882,0.0 \
+  --ref /abs/edit_source.mp4 --ref /abs/edit_ref1.png --ref /abs/edit_ref2.png --pins 12,190 --frames 226 --seed 0 \
+  --prompt @/abs/prompt_edit.txt -o /abs/remake_edit.mp4
+```
 
 ## Task 2: Multi-Ref Compositional Video (`<Picture 1>`, `<Picture 2>`, ...)
 
@@ -365,8 +392,10 @@ tela quantize --format nvfp4 \
 |---|---|---|
 | `--models <dir>` | auto-resolved | Root containing `diffusion_models/`, `text_encoders/`, `vae/`, `loras/` |
 | `--checkpoint <file>`, `--preset <file>` | `presets/default.txt` | Setting either skips `presets/default.txt` (attention becomes dense unless `--spark on`) |
-| `--ref <path[:size]>` | none (repeatable) | Image (`:WxH` or `:Xmp`), video (`:Xmp`), audio (`.wav`/`.mp3`/`.flac`/`.ogg`/`.m4a`); legacy `--guide`, `--guides`, `--sheet` |
+| `--ref <path[:size]>` | none (repeatable) | Image (`:WxH` or `:Xmp`), video (`:Xmp`, e.g. `--ref guide.mp4:0.28mp` cuts `0.57 MP` Viggle Remake wall time by `27.5%`), audio (`.wav`/`.mp3`/`.flac`/`.ogg`/`.m4a`); legacy `--guide`, `--guides`, `--sheet` |
 | `--first-frame <path>`, `--last-frame <path>` | off | FL2VA opening (`0`) and/or closing (`frames - 1`) keyframe images; requires `--frames >= 5`, mutually exclusive with `--ref` images/video; infers canvas when `--size` omitted |
+| `--remake <on\|off>` | `off` (`on` in `viggle-remake`) | Enable [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) pipeline (`--preset viggle-remake`); requires explicit `--checkpoint` |
+| `--pins <csv>`, `--keyframe-until <float>` | empty, `0.0` (`0.9` in `viggle-remake`) | Pin `--ref` images to output frame indices (e.g. `12,184`; omit for unpinned sheets); `--keyframe-until` drops pinned keyframes when `sigma < value` |
 | `--prompt <text\|@file>`, `--prompt-neg <text\|@file>` | required, empty | `@file` CLI-only; `--prompt-neg` active when `--cfg > 1.0` |
 | `-o <path>` | `$TELA_OUTPUT_DIR` | Output `.mp4`, `.png`, `.jpg`, `.webp`, or directory |
 | `--crf <0..51>`, `--pix-fmt <fmt>` | `16` (`$TELA_CRF`), `yuv420p` | `.mp4` `libx264` CRF (`0` = lossless) and pixel format (`yuv420p\|yuv444p`) |

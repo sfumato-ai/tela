@@ -106,6 +106,17 @@ float sigma_at(const Request& request, int index) {
   return request.sigmas[index];
 }
 
+template <class Fn>
+auto max_over_layouts(const Request& r, bool include_uncond, Fn&& fn) {
+  auto best = fn(r.layout);
+  if (r.layout_no_kf.rows > 0) best = std::max(best, fn(r.layout_no_kf));
+  if (include_uncond) {
+    best = std::max(best, fn(r.layout_uncond));
+    if (r.layout_uncond_no_kf.rows > 0) best = std::max(best, fn(r.layout_uncond_no_kf));
+  }
+  return best;
+}
+
 bool has_request_cfg(const Request& req) {
   return req.cfg_scale > 1.0f && !req.text_uncond.empty() && req.layout_uncond.rows > 0;
 }
@@ -265,12 +276,8 @@ std::size_t measure_cfg_arena(const Request& u_req, const plan::Settings& attent
   range_count_out = 0;
   for (int step = 0; step < steps; ++step)
     range_count_out = std::max(range_count_out, int(assign_modulation(u_req, u_req.sigmas[step]).ranges.size()));
-  state_bytes_out = plan::state_bytes(attention, u_req.layout, heads);
-  int u_rows = u_req.layout.rows;
-  if (u_req.layout_no_kf.rows > 0) {
-    state_bytes_out = std::max(state_bytes_out, plan::state_bytes(attention, u_req.layout_no_kf, heads));
-    u_rows = std::max(u_rows, u_req.layout_no_kf.rows);
-  }
+  state_bytes_out = max_over_layouts(u_req, false, [&](const layout::Layout& l) { return plan::state_bytes(attention, l, heads); });
+  const int u_rows = std::max(u_req.layout.rows, u_req.layout_no_kf.rows);
   CfgState probe;
   probe.range_count = range_count_out;
   Bump cm = Bump::measure();
@@ -287,13 +294,11 @@ std::size_t cfg_vram_bytes(const Request& request, const plan::Settings& attenti
   std::size_t u_state = 0;
   const std::size_t arena_b =
       measure_cfg_arena(u_req, attention, steps, int(request.text_uncond.size() / text_dim), floats, range_count, u_state);
-  auto spark_stage = [&](const layout::Layout& lay) {
+  const std::size_t u_reblock_stage = max_over_layouts(u_req, false, [&](const layout::Layout& lay) {
     return (attention.variant == plan::Variant::spark && plan::scratch_bytes(attention, lay, heads) > 0)
                ? std::size_t(heads) * plan::spark_sparse_rows(lay) * sizeof(std::int32_t)
-               : 0;
-  };
-  std::size_t u_reblock_stage = spark_stage(u_req.layout);
-  if (u_req.layout_no_kf.rows > 0) u_reblock_stage = std::max(u_reblock_stage, spark_stage(u_req.layout_no_kf));
+               : std::size_t(0);
+  });
   return arena_b + u_reblock_stage;
 }
 
@@ -512,15 +517,9 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
       step_ranges_cap = std::max(step_ranges_cap, int(assign_modulation(u_req, request.sigmas[step]).ranges.size()));
   }
 
-  int ref_rows = std::max(0, req_cfg
-                                 ? std::max(layout.ref_video_end - layout.ref_video_begin,
-                                            request.layout_uncond.ref_video_end - request.layout_uncond.ref_video_begin)
-                                 : layout.ref_video_end - layout.ref_video_begin);
-  if (request.layout_no_kf.rows > 0) {
-    ref_rows = std::max(ref_rows, request.layout_no_kf.ref_video_end - request.layout_no_kf.ref_video_begin);
-    if (req_cfg && request.layout_uncond_no_kf.rows > 0)
-      ref_rows = std::max(ref_rows, request.layout_uncond_no_kf.ref_video_end - request.layout_uncond_no_kf.ref_video_begin);
-  }
+  const int ref_rows = std::max(0, max_over_layouts(request, req_cfg, [](const layout::Layout& l) {
+                                  return l.ref_video_end - l.ref_video_begin;
+                                }));
   const detail::DitScratchBytes sc =
       detail::measure_dit_scratch(model, rows, text, ref_rows, attention, layout,
                                   req_cfg ? &request.layout_uncond : nullptr);
@@ -561,9 +560,7 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   slots.add(b.step_curve, std::size_t(timesteps) * curve_dim, setup, head);
   slots.add(b.step_ranges, std::size_t(step_ranges_cap), setup, head);
   const std::size_t plan_state_n =
-      has_dyn_layout ? std::max(plan::state_bytes(attention, layout, heads),
-                                plan::state_bytes(attention, request.layout_no_kf, heads))
-                     : plan::state_bytes(attention, layout, heads);
+      max_over_layouts(request, false, [&](const layout::Layout& l) { return plan::state_bytes(attention, l, heads); });
   slots.add(b.plan_state, plan_state_n, setup, head);
   slots.add(b.text_rope, std::size_t(text) * 3 * rope_freqs * 4, setup, head);
   slots.add(b.text_order, std::size_t(heads) * text, setup, head);
@@ -587,14 +584,8 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   slots.add(b.video_rows, std::size_t(video_floats), inputs, inputs);
   slots.add(b.audio_rows, request.audio.size(), inputs, inputs);
   slots.add(b.adaln, std::size_t(timesteps) * modalities * 6 * hidden, attention_in, mlp);
-  std::size_t plan_scratch_n = req_cfg
-      ? std::max(plan::scratch_bytes(attention, layout, heads), plan::scratch_bytes(attention, request.layout_uncond, heads))
-      : plan::scratch_bytes(attention, layout, heads);
-  if (has_dyn_layout) {
-    plan_scratch_n = std::max(plan_scratch_n, plan::scratch_bytes(attention, request.layout_no_kf, heads));
-    if (req_cfg && request.layout_uncond_no_kf.rows > 0)
-      plan_scratch_n = std::max(plan_scratch_n, plan::scratch_bytes(attention, request.layout_uncond_no_kf, heads));
-  }
+  const std::size_t plan_scratch_n =
+      max_over_layouts(request, req_cfg, [&](const layout::Layout& l) { return plan::scratch_bytes(attention, l, heads); });
   slots.add(b.plan_scratch, plan_scratch_n, attention_in, attend);
   slots.add(b.attn, std::size_t(rows) * inner, attend, attention_out);
   slots.add(b.y, std::size_t(sc.needs_full_y ? rows : text) * hidden, attention_out, mlp);

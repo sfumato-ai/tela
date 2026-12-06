@@ -169,11 +169,11 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
   if (settings.sheet_megapixels && (!std::isfinite(*settings.sheet_megapixels) || *settings.sheet_megapixels <= 0))
     refuse("sheet_megapixels must be positive");
   const double default_pixels = settings.sheet_megapixels ? *settings.sheet_megapixels * 1024 * 1024 : double(g.width) * g.height;
-  const int remake_se = std::min(g.width, g.height);
+  const int remake_short_edge = std::min(g.width, g.height);
   g.sheets.reserve(pics.size());
   for (const h3_picture& pic : pics) {
     if (settings.is_remake && pic.megapixels <= 0 && !settings.sheet_megapixels) {
-      const auto [sw, sh] = size_short_edge(pic.width, pic.height, remake_se, remake_se);
+      const auto [sw, sh] = size_short_edge(pic.width, pic.height, remake_short_edge, remake_short_edge);
       g.sheets.push_back({sw, sh, 0, 0});
     } else if (settings.is_image_model && pic.megapixels <= 0 && !settings.sheet_megapixels) {
 

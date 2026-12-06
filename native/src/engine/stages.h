@@ -112,6 +112,8 @@ struct Geometry {
   std::vector<int> pins;
   int sound_cut = 0, sound_samples = 0;
   int reference_t = 0, reference_offset = 0;
+
+  bool has_keyframes() const { return has_first_frame || has_last_frame || !pins.empty(); }
 };
 
 std::vector<h3_picture> input_sheets(const h3_inputs& inputs);

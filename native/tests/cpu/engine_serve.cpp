@@ -216,6 +216,8 @@ int main() {
                    "pins", "non-string pins rejected in JSON");
         expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","keyframe_until":"high"})"); },
                    "keyframe_until", "non-numeric keyframe_until rejected in JSON");
+        expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","keyframe_until":1.5})"); },
+                   "keyframe_until", "out-of-range keyframe_until rejected in JSON");
       }
       {
         const cli::ParsedRef r1 = cli::parse_ref_spec(R"(E:\path\img.png)");

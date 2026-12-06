@@ -305,7 +305,7 @@ struct PackedSequence {
   std::vector<float> cond_video;
 };
 
-PackedSequence pack_sequence(const SequenceSlice& s) {
+PackedSequence pack_sequence(const SequenceSlice& s, bool build_cond = true) {
   const int text_rows = int(s.prompt_tags.size());
   Sequence seq;
   seq.text(text_rows);
@@ -315,13 +315,13 @@ PackedSequence pack_sequence(const SequenceSlice& s) {
   const double target_cursor =
       s.is_remake ? (sheets_cursor + double(s.sheets.size()) + s.rope_shift)
                   : (ref_cursor + std::max(s.has_ref_audio ? double(s.ref_audio_t) : 0.0, guide_span));
-  const bool has_pcrg_keep = !s.is_remake && s.has_guide && s.pcrg_active && count_kept(s.pcrg_keep) > 0;
-  const bool has_pcrg_cache = !s.is_remake && s.has_guide && s.pcrg_active && count_kept(s.pcrg_cache) > 0;
+  const bool pcrg_on = !s.is_remake && s.has_guide && s.pcrg_active;
+  const bool has_pcrg_keep = pcrg_on && count_kept(s.pcrg_keep) > 0;
+  const bool has_pcrg_cache = pcrg_on && count_kept(s.pcrg_cache) > 0;
   const std::span<const std::uint8_t> guide_tail =
       !s.has_guide ? std::span<const std::uint8_t>{}
-                   : ((!s.is_remake && s.pcrg_active) ? (has_pcrg_cache ? s.pcrg_cache : std::span<const std::uint8_t>{})
-                                                      : s.guide_keep);
-  const bool emit_guide_tail = s.has_guide && (s.is_remake || !s.pcrg_active || has_pcrg_cache);
+                   : (pcrg_on ? (has_pcrg_cache ? s.pcrg_cache : std::span<const std::uint8_t>{}) : s.guide_keep);
+  const bool emit_guide_tail = s.has_guide && (!pcrg_on || has_pcrg_cache);
 
   for (const PackedKeyframe& kf : s.keyframes)
     seq.video(Kind::cond, kf.t, s.target, target_cursor + frame_rescale * double(kf.frame_index));
@@ -334,8 +334,7 @@ PackedSequence pack_sequence(const SequenceSlice& s) {
     }
   };
   auto emit_guide = [&] {
-    if (emit_guide_tail)
-      seq.video_sparse(Kind::ref_img, s.guide_t, s.guide, ref_cursor, guide_tail, !s.is_remake && s.pcrg_active);
+    if (emit_guide_tail) seq.video_sparse(Kind::ref_img, s.guide_t, s.guide, ref_cursor, guide_tail, pcrg_on);
   };
   if (s.is_remake) {
     emit_guide();
@@ -352,6 +351,7 @@ PackedSequence pack_sequence(const SequenceSlice& s) {
   seq.video(Kind::video, s.video_t, s.target, target_cursor);
 
   PackedSequence out{layout::regroup(seq.segments, seq.positions, s.prompt_tags), {}};
+  if (!build_cond) return out;
   for (const PackedKeyframe& kf : s.keyframes)
     out.cond_video.insert(out.cond_video.end(), kf.rows.begin(), kf.rows.end());
   if (has_pcrg_keep) append_filtered(out.cond_video, s.guide_rows, s.pcrg_keep);
@@ -480,12 +480,9 @@ model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSetting
   if (!packed_kfs.empty() && settings.keyframe_until > 0.f) {
     SequenceSlice no_kf_slice = base_slice;
     no_kf_slice.keyframes = {};
-    PackedSequence packed_no_kf = pack_sequence(no_kf_slice);
-    r.layout_no_kf = std::move(packed_no_kf.layout);
+    r.layout_no_kf = pack_sequence(no_kf_slice, false).layout;
     r.keyframe_until = settings.keyframe_until;
-    int kf_patch_rows = 0;
-    for (const PackedKeyframe& kf : packed_kfs) kf_patch_rows += int(kf.rows.size() / row_floats);
-    r.cond_video_no_kf_rows = kf_patch_rows;
+    r.cond_video_no_kf_rows = r.layout.rows - r.layout_no_kf.rows;
   }
   if (has_ref_audio) {
     r.cond_audio = audio_rows(e.sound.reference, e.sound.reference_t);
