@@ -437,7 +437,8 @@ int serve(const ServeConfig& cfg) {
                                    : "CUDA GPU";
 
   const std::string ckpt_opt = find_option_value(st.base_options, "checkpoint");
-  const fs::path models_dir = parse::resolve_models_dir(find_option_value(st.base_options, "models"));
+  const std::string explicit_models = find_option_value(st.base_options, "models");
+  const fs::path models_dir = parse::resolve_models_dir(explicit_models);
   const std::string active_model = !ckpt_opt.empty() ? fs::path(ckpt_opt).filename().string()
                                                      : engine::render_meta(st.engine).model;
 
@@ -445,6 +446,7 @@ int serve(const ServeConfig& cfg) {
   backend.gpu_name = gpu_name;
   backend.default_model = active_model;
   backend.models_dir = models_dir;
+  backend.model_roots = parse::model_search_roots(explicit_models);
   backend.preload_codecs = serves_preloaded_codecs(cfg.engine_options);
   backend.vram_mb = [&] { return query_vram_mb(st.device); };
   backend.free_vram = [&] {

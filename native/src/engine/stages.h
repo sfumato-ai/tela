@@ -179,6 +179,7 @@ struct CodecPaths {
   std::filesystem::path audio_vae;
   std::filesystem::path tokenizer;
   std::filesystem::path models;
+  bool has_explicit_models = false;
   bool is_vae_encode_int8 = true;
   vae::DecodePrecision vae_decode_precision = vae::DecodePrecision::int8;
   bool is_text_int4 = false;

@@ -686,8 +686,9 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
   detail::Load l = detail::make_load(checkpoint, file, stack, dummy_heap, stream, opts.adapter_overlay, overlay_owner);
   const std::vector<lora::Linear> linears = model::linears();
   detail::ExportPrefix prefix = detail::prepare_export_prefix(l, linears, true);
-  const std::filesystem::path act_scales_path =
-      quant::resolve_act_scales(opts.act_scales, checkpoint, h3_act_scales_spec(detail::is_image_checkpoint(file, l)), nullptr);
+  const auto model_roots = parse::model_search_roots(opts.explicit_models_dir);
+  const std::filesystem::path act_scales_path = quant::resolve_act_scales(
+      opts.act_scales, checkpoint, h3_act_scales_spec(detail::is_image_checkpoint(file, l)), nullptr, model_roots);
 
   QuantConfig cfg = QuantConfig::make(format, opts);
   const auto specs = build_block_specs(linears, cfg);
@@ -902,8 +903,9 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
 
   const auto t_cal = Clock::now();
   const bool is_image_model = !model.weights.has_audio && model.weights.pdd_steps > 1;
+  const auto model_roots = parse::model_search_roots(opts.explicit_models_dir);
   const std::filesystem::path act_scales_path =
-      quant::resolve_act_scales(opts.act_scales, checkpoint, h3_act_scales_spec(is_image_model), nullptr);
+      quant::resolve_act_scales(opts.act_scales, checkpoint, h3_act_scales_spec(is_image_model), nullptr, model_roots);
   const CachePlan cache = resolve_cache_plan(cfg, checkpoint, l.stack, act_scales_path, opts);
   quant::sweep_stale_temps(cache.path.parent_path(), cfg.tag);
 

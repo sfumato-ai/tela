@@ -242,6 +242,41 @@ void test_resolve_options_and_pack(const fs::path& dir) {
   refmod::save(saved, std::span(&img, 1));
   require(refmod::resolve_path("r25_hero", models) == saved, "bare load path resolves into $TELA_MODELS/refmods/");
 
+  {
+    const fs::path rm_home = dir / "rm_home";
+    const fs::path rm_tela = rm_home / ".tela" / "models";
+    const fs::path rm_comfy = rm_home / "ComfyUI" / "models";
+    const fs::path rm_cwd = dir / "rm_cwd";
+    fs::create_directories(rm_comfy / "refmods");
+    fs::create_directories(rm_cwd);
+    check::EnvGuard g_home("HOME", rm_home.string()), g_up("USERPROFILE", rm_home.string()),
+                           g_tm("TELA_MODELS"), g_cm("COMFYUI_MODELS");
+
+    const fs::path comfy_rm = rm_comfy / "refmods" / "comfy_hero.safetensors";
+    refmod::save(comfy_rm, std::span(&img, 1));
+
+    require(refmod::resolve_save_path("new_hero") == rm_tela / "refmods" / "new_hero.safetensors",
+            "bare save path writes to ~/.tela/models/refmods/, NEVER ComfyUI");
+    for (const char* bad_out : {".", "..", "C:hero", "C:"}) {
+      require(!check::error_of([&] { (void)refmod::resolve_save_path(bad_out); }).empty(),
+              std::string("resolve_save_path rejects invalid output: ") + bad_out);
+    }
+
+    const fs::path orig_cwd = fs::current_path();
+    struct CwdGuard { fs::path p; ~CwdGuard() { std::error_code ec; fs::current_path(p, ec); } } cg{orig_cwd};
+    fs::current_path(rm_cwd);
+    refmod::save(rm_cwd / "comfy_hero.safetensors", std::span(&img, 1));
+    refmod::save(rm_cwd / "cwd_only.safetensors", std::span(&img, 1));
+
+    const auto roots = parse::model_search_roots();
+    require(refmod::resolve_path("comfy_hero", roots) == comfy_rm,
+            "bare refmod resolves from ComfyUI root and is never hijacked by CWD");
+    require(!check::error_of([&] { (void)refmod::resolve_path("cwd_only", roots); }).empty(),
+            "bare refmod missing from roots throws even when present in CWD");
+    require(refmod::resolve_path("./cwd_only.safetensors", roots) == fs::path("./cwd_only.safetensors"),
+            "explicit ./path refmod bypasses roots");
+  }
+
   const auto sp = refmod::parse_spec("r25_hero:0.6:3");
   require(sp.path == "r25_hero" && std::abs(sp.strength - 0.6f) < 1e-6f && sp.copies == 3, "parse_spec");
   require(!check::error_of([] { (void)refmod::parse_spec("hero:1.5"); }).empty(), "strength > 1 rejected");

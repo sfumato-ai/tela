@@ -142,44 +142,50 @@ void write_text(const std::string& text) {
   std::fwrite(line.data(), 1, line.size(), stderr);
 }
 
-fs::path resolve(const fs::path& file, const fs::path& models, const char* folder) {
-  return file.is_relative() && !models.empty() ? models / folder / file : file;
-}
-
 std::string_view picture_label_of(const h3_engine& e) {
   return e.model.weights.has_audio ? "<Picture %d>: " : "Picture %d: ";
 }
 
 Options resolved(Options options) {
   apply_env_defaults(options);
+  const auto roots = parse::model_search_roots(options.has_explicit_models ? options.models : fs::path{});
   if (options.checkpoint.empty() && !options.pack.is_remake) {
     cudaDeviceProp prop{};
     const bool has_fp4 = cudaGetDeviceProperties(&prop, options.device) == cudaSuccess &&
                          (prop.major * 10 + prop.minor == 120 || prop.major * 10 + prop.minor == 121);
-    options.checkpoint = find_default_checkpoint(options.models, has_fp4);
+    options.checkpoint = find_default_checkpoint(roots, has_fp4);
   }
   if (options.checkpoint.empty())
     throw std::runtime_error(options.pack.is_remake
                                  ? "remake mode requires an explicit --checkpoint (e.g. viggle_remake_swap_*)"
                                  : "the checkpoint is not set (--checkpoint, or a preset that names it)");
-  options.checkpoint = resolve(options.checkpoint, options.models, "diffusion_models");
-  options.text_encoder = resolve(options.text_encoder, options.models, "text_encoders");
-  options.video_vae = resolve(options.video_vae, options.models, "vae");
-  options.video_vae_decode = resolve(options.video_vae_decode, options.models, "vae");
+  options.checkpoint = parse::resolve_model(options.checkpoint, "diffusion_models", roots, "checkpoint");
+  options.text_encoder = parse::resolve_model(options.text_encoder, "text_encoders", roots, "text_encoder", false);
+  options.video_vae = parse::resolve_model(options.video_vae, "vae", roots, "video_vae", false);
+  options.video_vae_decode = parse::resolve_model(options.video_vae_decode, "vae", roots, "video_vae_decode", false);
   if (!options.has_explicit_video_vae && !fs::exists(options.video_vae) && fs::exists(options.video_vae_decode))
     options.video_vae = options.video_vae_decode;
-  if (options.image_vae == "auto") options.image_vae = find_default_image_vae(options.models);
-  else if (!options.image_vae.empty() && !fs::exists(options.image_vae))
-    options.image_vae = resolve(options.image_vae, options.models, "vae");
-  options.audio_vae = resolve(options.audio_vae, options.models, "vae");
-  if (!options.tokenizer.empty()) options.tokenizer = resolve(options.tokenizer, options.models, "text_encoders");
-  if (!options.dwd_adapter.empty() && !fs::exists(options.dwd_adapter)) {
-    const fs::path dm = resolve(options.dwd_adapter, options.models, "diffusion_models");
-    options.dwd_adapter = fs::exists(dm) ? dm : resolve(options.dwd_adapter, options.models, "loras");
+  if (options.image_vae == "auto") options.image_vae = find_default_image_vae(roots);
+  else if (!options.image_vae.empty())
+    options.image_vae = parse::resolve_model(options.image_vae, "vae", roots, "image_vae");
+  options.audio_vae = parse::resolve_model(options.audio_vae, "vae", roots, "audio_vae", false);
+  if (!options.tokenizer.empty())
+    options.tokenizer = parse::resolve_model(options.tokenizer, "text_encoders", roots, "tokenizer");
+  if (!options.dwd_adapter.empty()) {
+    if (!parse::is_bare_filename(options.dwd_adapter)) {
+      options.dwd_adapter = parse::resolve_model(options.dwd_adapter, "diffusion_models", roots, "dwd_adapter");
+    } else {
+      const fs::path dm = parse::resolve_model(options.dwd_adapter, "diffusion_models", roots, "dwd_adapter", false);
+      std::error_code ec;
+      options.dwd_adapter = (fs::exists(dm, ec) && !ec)
+                                ? dm
+                                : parse::resolve_model(options.dwd_adapter, "loras", roots, "dwd_adapter");
+    }
   }
-  for (lora::File& file : options.loras) file.path = resolve(file.path, options.models, "loras");
-  for (refmod::Spec& rm : options.refmods) rm.path = refmod::resolve_path(rm.path.string(), options.models);
-  if (!options.codec_opsd.lora.empty()) options.codec_opsd.lora = resolve(options.codec_opsd.lora, options.models, "loras");
+  for (lora::File& file : options.loras) file.path = parse::resolve_model(file.path, "loras", roots, "lora");
+  for (refmod::Spec& rm : options.refmods) rm.path = refmod::resolve_path(rm.path.string(), roots);
+  if (!options.codec_opsd.lora.empty())
+    options.codec_opsd.lora = parse::resolve_model(options.codec_opsd.lora, "loras", roots, "ref_lora");
   const char* schedule_source = "explicit --knots";
   if (options.pack.knots.empty()) {
     if (options.pack.sampler == model::Sampler::piflow) {
@@ -346,6 +352,7 @@ Codecs& ensure_codecs(h3_engine& e) {
         .text_encoder = e.options.text_encoder, .video_vae = e.options.video_vae,
         .video_vae_decode = e.options.video_vae_decode, .image_vae = e.options.image_vae,
         .audio_vae = e.options.audio_vae, .tokenizer = e.options.tokenizer, .models = e.options.models,
+        .has_explicit_models = e.options.has_explicit_models,
         .is_vae_encode_int8 = e.options.is_vae_encode_int8, .vae_decode_precision = e.options.vae_decode_precision,
         .is_text_int4 = e.options.is_text_int4, .vram_budget = e.options.vram_budget,
         .is_preload_codecs = e.options.is_preload_codecs,
@@ -422,6 +429,7 @@ void load_weights(h3_engine& e) {
   model::W4A4LoadOptions w4a4_opts{
       .act_scales = e.options.act_scales, .hessians_dir = e.options.hessians,
       .adapter_overlay = overlay,
+      .explicit_models_dir = e.options.has_explicit_models ? e.options.models : fs::path{},
       .vram_budget = e.options.vram_budget, .nvfp4_hadamard = e.options.is_nvfp4_hadamard, .on_calibrate = {},
   };
   if (dwd_has_dit) {
@@ -1251,7 +1259,9 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   const lora::Stack stack = lora::open(eff_loras, model::linears());
   model::W4A4LoadOptions w4a4_opts{
       .act_scales = opts.act_scales, .hessians_dir = opts.hessians,
-      .adapter_overlay = overlay, .vram_budget = opts.vram_budget,
+      .adapter_overlay = overlay,
+      .explicit_models_dir = opts.has_explicit_models ? opts.models : fs::path{},
+      .vram_budget = opts.vram_budget,
       .nvfp4_hadamard = opts.is_nvfp4_hadamard,
       .on_calibrate = make_calibrate_cb(fn, ctx, prop.major * 10 + prop.minor, parse::clean_gpu_name(prop.name),
                                         opts.quantize_format == linear::Format::nvfp4 ? "NVFP4" : "W4A4",
@@ -1374,17 +1384,16 @@ RefModBuildSummary build_refmod(std::span<const std::string_view> option_pairs,
   const auto t0 = std::chrono::steady_clock::now();
   Options opts = parse(option_pairs);
   apply_env_defaults(opts);
-  const auto res_model = [&](const std::filesystem::path& p, const char* dir) {
-    return p.is_relative() && !opts.models.empty() ? opts.models / dir / p : p;
-  };
-  opts.video_vae = res_model(opts.video_vae, "vae");
-  opts.video_vae_decode = res_model(opts.video_vae_decode, "vae");
+  const std::filesystem::path explicit_models = opts.has_explicit_models ? opts.models : std::filesystem::path{};
+  const auto roots = parse::model_search_roots(explicit_models);
+  opts.video_vae = parse::resolve_model(opts.video_vae, "vae", roots, "video_vae", false);
+  opts.video_vae_decode = parse::resolve_model(opts.video_vae_decode, "vae", roots, "video_vae_decode", false);
   if (!opts.has_explicit_video_vae && !std::filesystem::exists(opts.video_vae) &&
       std::filesystem::exists(opts.video_vae_decode))
     opts.video_vae = opts.video_vae_decode;
-  opts.audio_vae = res_model(opts.audio_vae, "vae");
+  opts.audio_vae = parse::resolve_model(opts.audio_vae, "vae", roots, "audio_vae", false);
 
-  const std::filesystem::path out_path = refmod::resolve_save_path(out_spec, opts.models);
+  const std::filesystem::path out_path = refmod::resolve_save_path(out_spec, parse::writable_models_dir(explicit_models));
   bool need_video = false, need_audio = false;
   for (const RefModSource& src : sources) {
     check_file(src.path, "ref");
@@ -1410,6 +1419,7 @@ RefModBuildSummary build_refmod(std::span<const std::string_view> option_pairs,
       .text_encoder = {}, .video_vae = opts.video_vae,
       .video_vae_decode = opts.video_vae_decode, .image_vae = {},
       .audio_vae = opts.audio_vae, .tokenizer = {}, .models = opts.models,
+      .has_explicit_models = opts.has_explicit_models,
       .is_vae_encode_int8 = opts.is_vae_encode_int8, .vae_decode_precision = opts.vae_decode_precision,
       .is_text_int4 = opts.is_text_int4, .vram_budget = opts.vram_budget,
       .is_preload_codecs = opts.is_preload_codecs,

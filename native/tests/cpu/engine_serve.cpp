@@ -349,6 +349,73 @@ void test_openai_router() {
                  "GET /v1/videos/content returns 404 without underflow");
   check::require(router.dispatch(make_req("GET", "/v1/unknown")).status == 404, "unknown route 404");
   router.shutdown();
+
+  {
+    const fs::path tela_m = tmp.dir / "mr_tela";
+    const fs::path comfy_m = tmp.dir / "mr_comfy";
+    fs::create_directories(tela_m / "diffusion_models");
+    fs::create_directories(comfy_m / "diffusion_models");
+    cli::write_binary_file(tela_m / "diffusion_models" / "minimax-h3-shared-int4.safetensors", "12345");
+    cli::write_binary_file(comfy_m / "diffusion_models" / "minimax-h3-shared-int4.safetensors", "123456789");
+    cli::write_binary_file(comfy_m / "diffusion_models" / "minimax-h3-comfy-int8.safetensors", "abcdef");
+
+    cli::RenderJob captured;
+    cli::RenderBackend mb;
+    mb.default_model = "minimax-h3-shared-int4.safetensors";
+    mb.model_roots = {{tela_m, "tela"}, {comfy_m, "comfyui"}};
+    mb.work_dir = tmp.dir / "work_mr";
+    mb.render = [&](const cli::RenderJob& job, const cli::ProgressFn&) -> cli::RenderResult {
+      captured = job;
+      cli::write_binary_file(job.out, fake_png);
+      return {job.out, 10.0, 5.0, 2.0, 0.0, 0.0, 5.0, 3.0, 0.0, false, 1, 512, 512, 0, 0};
+    };
+    cli::ApiRouter mr_router(std::move(mb));
+
+    const cli::HttpResponse mres = mr_router.dispatch(make_req("GET", "/v1/models"));
+    check::require(mres.status == 200, "multi-root GET /v1/models 200");
+    check::require(mres.body.find(tela_m.string()) == std::string::npos &&
+                       mres.body.find(comfy_m.string()) == std::string::npos,
+                   "GET /v1/models never leaks raw host paths");
+    const auto mj = nlohmann::json::parse(mres.body);
+    check::require(mj["data"].size() == 2, "multi-root GET /v1/models deduplicates colliding checkpoints");
+    check::require(mj["data"][0]["id"] == "minimax-h3-comfy-int8.safetensors" &&
+                       mj["data"][0]["source"] == "comfyui",
+                   "GET /v1/models lists comfyui fallback model with source");
+    check::require(mj["data"][1]["id"] == "minimax-h3-shared-int4.safetensors" &&
+                       mj["data"][1]["source"] == "tela" && mj["data"][1]["bytes"] == 5,
+                   "GET /v1/models first root wins on collision");
+
+    const cli::HttpResponse ok_comfy = mr_router.dispatch(make_req(
+        "POST", "/v1/images/generations",
+        R"({"prompt":"hi","model":"minimax-h3-comfy-int8","size":"512x512"})"));
+    check::require(ok_comfy.status == 200 &&
+                       std::find(captured.options.begin(), captured.options.end(),
+                                 "checkpoint=minimax-h3-comfy-int8.safetensors") != captured.options.end(),
+                   "model field resolves bare name from comfyui root");
+
+    for (const char* bad_opt : {R"({"prompt":"x","options":["models=/tmp/evil"]})",
+                                R"({"prompt":"x","options":["MODELS=/tmp/evil"]})"}) {
+      const cli::HttpResponse r_img = mr_router.dispatch(make_req("POST", "/v1/images/generations", bad_opt));
+      check::require(r_img.status == 400 && nlohmann::json::parse(r_img.body)["error"]["param"] == "options",
+                     "options models=... rejected with HTTP 400 on /v1/images/generations");
+      const cli::HttpResponse r_vid = mr_router.dispatch(make_req("POST", "/v1/videos", bad_opt));
+      check::require(r_vid.status == 400 && nlohmann::json::parse(r_vid.body)["error"]["param"] == "options",
+                     "options models=... rejected with HTTP 400 on /v1/videos");
+    }
+
+    for (const std::string& bad_model : std::vector<std::string>{
+             "../secret.safetensors", "/etc/passwd", "sub/evil.safetensors",
+             R"(sub\evil.safetensors)", "C:evil.safetensors", R"(C:\evil.safetensors)", "..", "."}) {
+      const std::string body = nlohmann::json{{"prompt", "x"}, {"model", bad_model}}.dump();
+      const cli::HttpResponse r_img = mr_router.dispatch(make_req("POST", "/v1/images/generations", body));
+      check::require(r_img.status == 400 && nlohmann::json::parse(r_img.body)["error"]["param"] == "model",
+                     "unsafe model rejected with HTTP 400 on images: " + bad_model);
+      const cli::HttpResponse r_vid = mr_router.dispatch(make_req("POST", "/v1/videos", body));
+      check::require(r_vid.status == 400 && nlohmann::json::parse(r_vid.body)["error"]["param"] == "model",
+                     "unsafe model rejected with HTTP 400 on videos: " + bad_model);
+    }
+    mr_router.shutdown();
+  }
 }
 
 }
@@ -505,6 +572,7 @@ int main() {
       expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","width":3000000000})"); }, "width", "width > INT_MAX rejected");
       expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","options":["reset=on"]})"); }, "reset", "options reset rejected");
       expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","options":["device=1"]})"); }, "device", "options device rejected");
+      expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","options":["models=/tmp/evil"]})"); }, "models", "options models rejected");
       expect_err([] { (void)cli::resolve_prompt_text("@/dev/zero"); }, "regular file", "resolve_prompt_text rejects /dev/zero");
       {
         const cli::RenderJob kf = cli::parse_render_json(

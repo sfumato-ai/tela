@@ -30,16 +30,17 @@ bool is_readable_file(const std::filesystem::path& path) {
 
 std::optional<std::filesystem::path> probe_act_scales_file(std::string_view filename,
                                                            const std::filesystem::path& checkpoint,
-                                                           const std::filesystem::path& extra_dir) {
+                                                           const std::filesystem::path& extra_dir,
+                                                           std::span<const parse::ModelRoot> roots) {
   if (filename.empty()) return std::nullopt;
   std::optional<std::filesystem::path> hit;
   auto check = [&](const std::filesystem::path& dir) {
     if (!hit && !dir.empty() && is_readable_file(dir / filename)) hit = dir / filename;
   };
   if (!checkpoint.empty()) check(checkpoint.parent_path());
-  if (const auto models_dir = parse::resolve_models_dir(); !models_dir.empty()) {
-    check(models_dir);
-    check(models_dir / "diffusion_models");
+  for (const parse::ModelRoot& rt : roots) {
+    check(rt.dir);
+    check(rt.dir / "diffusion_models");
   }
   if (const auto exe_dir = os::executable_dir(); !exe_dir.empty()) {
     for (const char* rel : {"assets", "../assets", "../../assets", "../../../assets"}) check(exe_dir / rel);
@@ -170,24 +171,29 @@ bool has_quant_blocks(const Safetensors& file, Format format, std::string_view p
 
 std::filesystem::path resolve_act_scales(const std::filesystem::path& explicit_path,
                                          const std::filesystem::path& checkpoint, const ActScalesSpec& spec,
-                                         bool* used_fallback) {
+                                         bool* used_fallback, std::span<const parse::ModelRoot> model_roots) {
   if (used_fallback) *used_fallback = false;
   if (!explicit_path.empty()) {
     if (!is_readable_file(explicit_path))
       throw std::runtime_error("nvfp4: explicit --act-scales file not found or unreadable: " + explicit_path.string());
     return explicit_path;
   }
+  std::vector<parse::ModelRoot> default_roots;
+  if (model_roots.empty()) {
+    default_roots = parse::model_search_roots();
+    model_roots = default_roots;
+  }
   const std::string_view label = spec.model_label.empty() ? "model" : spec.model_label;
   if (!spec.primary_filename.empty()) {
-    if (const auto found = probe_act_scales_file(spec.primary_filename, checkpoint, {}); found) return *found;
+    if (const auto found = probe_act_scales_file(spec.primary_filename, checkpoint, {}, model_roots); found) return *found;
     if (!spec.fallback_filename.empty()) {
-      const auto fb = probe_act_scales_file(spec.fallback_filename, checkpoint, {});
+      const auto fb = probe_act_scales_file(spec.fallback_filename, checkpoint, {}, model_roots);
       if (!fb) {
         throw std::runtime_error(std::format(
             "nvfp4 auto-calibration for {} requires {} or {} (pass --act-scales <path>)", label,
             spec.primary_filename, spec.fallback_filename));
       }
-      if (const auto found = probe_act_scales_file(spec.primary_filename, {}, fb->parent_path()); found) return *found;
+      if (const auto found = probe_act_scales_file(spec.primary_filename, {}, fb->parent_path(), model_roots); found) return *found;
       if (used_fallback) *used_fallback = true;
       log("nvfp4", std::format("warning: {} checkpoint has no {}; falling back to {} (pass --act-scales <path>)",
                                label, spec.primary_filename, fb->filename().string()));
@@ -197,7 +203,7 @@ std::filesystem::path resolve_act_scales(const std::filesystem::path& explicit_p
                                          spec.primary_filename));
   }
   if (!spec.fallback_filename.empty()) {
-    if (const auto fb = probe_act_scales_file(spec.fallback_filename, checkpoint, {}); fb) return *fb;
+    if (const auto fb = probe_act_scales_file(spec.fallback_filename, checkpoint, {}, model_roots); fb) return *fb;
     throw std::runtime_error(std::format("nvfp4 auto-calibration for {} requires {} (pass --act-scales <path>)", label,
                                          spec.fallback_filename));
   }

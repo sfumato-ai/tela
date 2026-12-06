@@ -223,6 +223,7 @@ struct W4A4LoadOptions {
   std::filesystem::path act_scales;
   std::filesystem::path hessians_dir;
   std::filesystem::path adapter_overlay;
+  std::filesystem::path explicit_models_dir;
   std::size_t vram_budget = 0;
   bool nvfp4_hadamard = false;
   CalibrateProgress on_calibrate;

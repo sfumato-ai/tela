@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -268,7 +269,7 @@ bool apply_model_option(Options& options, std::string_view key, std::string_view
     const std::filesystem::path prev = options.checkpoint;
     set_path(options.checkpoint, key, value);
     if (!prev.empty() && options.checkpoint != prev && !state.has_knots) options.pack.knots.clear();
-  } else if (key == "models") set_path(options.models, key, value);
+  } else if (key == "models") { set_path(options.models, key, value); options.has_explicit_models = true; }
   else if (key == "text-encoder") set_path(options.text_encoder, key, value);
   else if (key == "video-vae") { set_path(options.video_vae, key, value); options.has_explicit_video_vae = true; }
   else if (key == "video-vae-decode") {
@@ -485,50 +486,69 @@ std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir) 
   return find_preset("default.txt", exe_dir);
 }
 
-std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir, bool prefer_nvfp4) {
+std::filesystem::path find_default_checkpoint(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4) {
   namespace fs = std::filesystem;
-  if (models_dir.empty()) return {};
-  const fs::path dir = models_dir / "diffusion_models";
-  std::error_code ec;
-  if (!fs::is_directory(dir, ec)) return {};
   std::vector<fs::path> nvfp4, w4a4, others;
-  for (const auto& entry : fs::directory_iterator(dir, ec)) {
-    std::error_code f_ec;
-    if (!fs::is_regular_file(entry.path(), f_ec)) continue;
-    const std::string name = ascii_lower(entry.path().filename().string());
-    if (!name.ends_with(".safetensors")) continue;
-    if (name.find("minimax") == std::string::npos || name.find("h3") == std::string::npos) continue;
-    if (name.find("nvfp4") != std::string::npos) {
-      if (prefer_nvfp4) nvfp4.push_back(entry.path());
-    } else if (name.find("w4a4") != std::string::npos || name.find("int4") != std::string::npos) {
-      w4a4.push_back(entry.path());
-    } else {
-      others.push_back(entry.path());
+  std::set<std::string> seen;
+  for (const parse::ModelRoot& rt : roots) {
+    if (rt.dir.empty()) continue;
+    const fs::path dir = rt.dir / "diffusion_models";
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) continue;
+    std::vector<fs::path> entries;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+      std::error_code f_ec;
+      if (fs::is_regular_file(entry.path(), f_ec)) entries.push_back(entry.path());
+    }
+    std::sort(entries.begin(), entries.end());
+    for (const fs::path& p : entries) {
+      const std::string fname = p.filename().string();
+      const std::string name = ascii_lower(fname);
+      if (!name.ends_with(".safetensors")) continue;
+      if (name.find("minimax") == std::string::npos || name.find("h3") == std::string::npos) continue;
+      if (!seen.insert(fname).second) continue;
+      if (name.find("nvfp4") != std::string::npos) {
+        if (prefer_nvfp4) nvfp4.push_back(p);
+      } else if (name.find("w4a4") != std::string::npos || name.find("int4") != std::string::npos) {
+        w4a4.push_back(p);
+      } else {
+        others.push_back(p);
+      }
     }
   }
-  std::sort(nvfp4.begin(), nvfp4.end());
-  std::sort(w4a4.begin(), w4a4.end());
-  std::sort(others.begin(), others.end());
   if (!nvfp4.empty()) return nvfp4.front();
   if (!w4a4.empty()) return w4a4.front();
   if (!others.empty()) return others.front();
   return {};
 }
 
-std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir) {
-  namespace fs = std::filesystem;
+std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir, bool prefer_nvfp4) {
   if (models_dir.empty()) return {};
-  const fs::path dir = models_dir / "vae";
+  const parse::ModelRoot root{models_dir, "explicit"};
+  return find_default_checkpoint(std::span<const parse::ModelRoot>(&root, 1), prefer_nvfp4);
+}
+
+std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> roots) {
+  namespace fs = std::filesystem;
   std::error_code ec;
   for (const std::string_view name : {k_ostris_image_vae_file, k_minimax_image_vae_file}) {
-    const fs::path cand = dir / name;
-    if (fs::is_regular_file(cand, ec)) return cand;
+    for (const parse::ModelRoot& rt : roots) {
+      if (rt.dir.empty()) continue;
+      const fs::path cand = rt.dir / "vae" / name;
+      if (fs::is_regular_file(cand, ec)) return cand;
+    }
   }
   return {};
 }
 
+std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir) {
+  if (models_dir.empty()) return {};
+  const parse::ModelRoot root{models_dir, "explicit"};
+  return find_default_image_vae(std::span<const parse::ModelRoot>(&root, 1));
+}
+
 void apply_env_defaults(Options& options) {
-  options.models = parse::resolve_models_dir(options.models);
+  if (!options.has_explicit_models) options.models = parse::resolve_models_dir();
   if (!options.has_explicit_vram_budget) options.vram_budget = parse::default_vram_budget_bytes();
   if (!options.has_explicit_preload_codecs) options.is_preload_codecs = parse::default_preload_codecs();
 }
@@ -552,7 +572,16 @@ void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> 
   if (!options.has_explicit_cfg) options.cfg_scale = 1.0f;
   if (!options.has_explicit_audio_mode) options.pack.audio_mode = AudioMode::none;
   if (!options.has_explicit_image_vae && (options.image_vae.empty() || options.image_vae == "auto")) {
-    options.image_vae = find_default_image_vae(options.models);
+    auto roots = parse::model_search_roots(options.has_explicit_models ? options.models : std::filesystem::path{});
+    if (!options.has_explicit_models && !options.models.empty()) {
+      std::error_code ec;
+      if (std::filesystem::is_directory(options.models, ec) &&
+          std::none_of(roots.begin(), roots.end(), [&](const parse::ModelRoot& r) {
+            return std::filesystem::equivalent(r.dir, options.models, ec) && !ec;
+          }))
+        roots.insert(roots.begin(), {options.models, "tela"});
+    }
+    options.image_vae = find_default_image_vae(roots);
   }
   options.pack.is_image_model = !has_audio;
   if (!has_audio && !options.has_explicit_megapixels) options.pack.megapixels = 16.0;

@@ -6,7 +6,12 @@ This document covers full model layout, CLI recipes across every modality, multi
 
 ## Model Directory & Weights
 
-`tela` looks for models in `~/.tela/models` by default and falls back to `~/ComfyUI/models` if `~/.tela/models` does not exist. The full resolution order is `--models <dir>`, `$TELA_MODELS`, `~/.tela/models`, then `~/ComfyUI/models`. Existing ComfyUI users can symlink directly with `mkdir -p ~/.tela && ln -s ~/ComfyUI/models ~/.tela/models`.
+`tela` resolves bare model filenames across ordered model roots with zero symlinks:
+
+1. `$TELA_MODELS` (default `~/.tela/models`) is the primary root and the only default write target (`tela refmod` writes here, never into ComfyUI).
+2. `$COMFYUI_MODELS` is an optional read-only fallback. When unset, `tela` auto-discovers `~/ComfyUI/models` (and `%USERPROFILE%\Documents\ComfyUI\models` on Windows). Set `COMFYUI_MODELS` to a `models/` directory, a ComfyUI root (`~/ComfyUI`), or a Windows Portable root (`D:\ComfyUI_windows_portable`), or set `COMFYUI_MODELS=off` to disable fallback.
+3. Passing `--models <dir>` enforces strict single-root isolation with no ComfyUI fallback.
+4. Explicit paths (`/abs/file.safetensors`, `./local.safetensors`, `../file.safetensors`, `C:\file.safetensors`) bypass root search and load directly with zero fallback. Bare filenames (`--checkpoint foo.safetensors`, `--lora bar.safetensors`, `--refmod hero`) search the active roots in order and log the winning path and source.
 
 ```text
 ~/.tela/models/
@@ -515,7 +520,7 @@ curl -s -X POST http://127.0.0.1:8765/free
 
 | Flag | Default | Values & Purpose |
 |---|---|---|
-| `--models <dir>` | `$TELA_MODELS` → `~/.tela/models` → `~/ComfyUI/models` | Model root containing `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `refmods/` |
+| `--models <dir>` | `$TELA_MODELS` → `$COMFYUI_MODELS` / `~/ComfyUI/models` | Strict single-root model directory override (disables ComfyUI fallback); expects `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `refmods/` |
 | `--preset <name\|path>` | `default` | Named preset in `presets/` (e.g. `viggle-remake`) or path to a `key=value` preset file |
 | `--checkpoint <file>` | preset default | DiT `.safetensors` checkpoint, INT4, NVFP4, or INT8 |
 | `--ref <path[:size]>` | none, repeatable | Reference image `<Picture 1..N>` (`:WxH` or `:Xmp`), guide `<Video 1>` (optional `:Xmp`, e.g. `--ref guide.mp4:0.28mp` cuts `0.57 MP` Viggle Remake wall time by `27.5%`), or audio |
@@ -579,7 +584,8 @@ Explicit CLI flags override environment variables.
 
 | Variable | Default | Description |
 |---|---|---|
-| `TELA_MODELS` | `~/.tela/models`, fallback `~/ComfyUI/models` | Model root containing `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `refmods/`. Overridden by `--models`. |
+| `TELA_MODELS` | `~/.tela/models` | Primary model root and default write target (`refmods/`). Bare filenames search here first. Overridden by `--models`. |
+| `COMFYUI_MODELS` | `~/ComfyUI/models` (plus `%USERPROFILE%\Documents\ComfyUI\models` on Windows) | Optional read-only fallback root for ComfyUI weights. Accepts a `models/` folder, a ComfyUI root, or a Windows Portable root; set `off` or `none` to disable. Ignored when `--models` is passed. |
 | `TELA_CACHE` | `~/.cache/h3`, fallback `<tmp>/h3` | Cache root for auto-calibrated DiT weights in `w4a4/` and `nvfp4/`, and packed W4A16 text encoder weights in `text-w4a16/`. |
 | `TELA_OUTPUT_DIR` | `~/tela-output` | Output folder used when `-o` is omitted on `tela render`. |
 | `TELA_OUTPUT_NAME` | `%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%` | Default ComfyUI-style filename template when `-o` is omitted or a directory. Overridden by `--name`. |

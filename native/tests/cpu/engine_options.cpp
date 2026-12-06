@@ -3,7 +3,8 @@
 #include "core/parse.h"
 #include "doctor.h"
 #include "engine/options.h"
-#include "h3/engine.h" 
+#include "h3/engine.h"
+#include "models/common/quantize.h"
 
 #include <array>
 #include <cstdint>
@@ -617,8 +618,8 @@ int main() {
         const fs::path fake_home = scratch / "fake_home";
         fs::create_directories(fake_home);
         check::EnvGuard g_home("HOME", fake_home.string()), g_up("USERPROFILE", fake_home.string()),
-                               g_tm("TELA_MODELS"), g_tc("TELA_CACHE"), g_tv("TELA_VRAM_BUDGET"),
-                               g_tp("TELA_PRELOAD_CODECS");
+                               g_tm("TELA_MODELS"), g_cm("COMFYUI_MODELS"), g_tc("TELA_CACHE"),
+                               g_tv("TELA_VRAM_BUDGET"), g_tp("TELA_PRELOAD_CODECS");
 
         require(h3::parse::resolve_models_dir().empty(), "empty models dir when none exist");
         const std::string miss_doc = cli::format_doctor_text(cli::DoctorReport{}, false);
@@ -682,6 +683,183 @@ int main() {
                    {"render", "--ref", sheet_bmp.string(), "--ref", vid_a.string(), "--prompt", "hi",
                     "--ref-cache", "bogus", "-o", (scratch / "out.mp4").string()},
                    {"ref-cache"});
+      }
+      {
+        const fs::path mr_base = fs::absolute(scratch);
+        const fs::path mr_home = mr_base / "mr_home";
+        const fs::path mr_tela = mr_home / ".tela" / "models";
+        const fs::path mr_comfy = mr_home / "ComfyUI" / "models";
+        const fs::path mr_explicit = mr_base / "mr_explicit";
+        const fs::path mr_cwd = mr_base / "mr_cwd";
+        fs::create_directories(mr_home);
+        fs::create_directories(mr_cwd);
+        check::EnvGuard g_home("HOME", mr_home.string()), g_up("USERPROFILE", mr_home.string()),
+                               g_tm("TELA_MODELS"), g_cm("COMFYUI_MODELS");
+
+        require(h3::parse::is_bare_filename("foo.safetensors") && h3::parse::is_bare_filename("qwen2-tokenizer"),
+                "bare filenames detected");
+        for (const char* non_bare : {"", "/abs/foo.safetensors", "./foo.safetensors", "../foo.safetensors",
+                                     "sub/foo.safetensors", R"(sub\foo.safetensors)", R"(C:\foo.safetensors)",
+                                     "C:foo.safetensors", ".", ".."}) {
+          require(!h3::parse::is_bare_filename(non_bare),
+                  std::string("non-bare path rejected: '") + non_bare + "'");
+        }
+
+        require(h3::parse::expand_env_path("  \"~/custom/models\"  ") == mr_home / "custom/models",
+                "expand_env_path trims quotes/whitespace and expands ~/");
+        require(h3::parse::expand_env_path(R"(  '~\win_models'  )") == mr_home / "win_models",
+                "expand_env_path trims single quotes and expands ~\\");
+
+        const fs::path comfy_root = mr_base / "comfy_root";
+        fs::create_directories(comfy_root / "models" / "loras");
+        require(h3::parse::normalize_comfy_models(comfy_root) == comfy_root / "models",
+                "normalize_comfy_models detects ComfyUI/models");
+        const fs::path comfy_port = mr_base / "comfy_portable";
+        fs::create_directories(comfy_port / "ComfyUI" / "models" / "vae");
+        require(h3::parse::normalize_comfy_models(comfy_port) == comfy_port / "ComfyUI" / "models",
+                "normalize_comfy_models detects Windows Portable ComfyUI/models");
+        require(h3::parse::normalize_comfy_models(comfy_root / "models") == comfy_root / "models",
+                "normalize_comfy_models keeps direct models dir");
+
+        fs::create_directories(mr_comfy / "diffusion_models");
+        fs::create_directories(mr_comfy / "text_encoders" / "qwen2-tokenizer");
+        fs::create_directories(mr_comfy / "vae");
+        fs::create_directories(mr_comfy / "loras");
+        require(h3::parse::writable_models_dir() == mr_tela,
+                "writable_models_dir never targets ComfyUI even when ~/.tela/models does not exist yet");
+
+        fs::create_directories(mr_tela / "diffusion_models");
+        fs::create_directories(mr_tela / "loras");
+        fs::create_directories(mr_tela / "vae");
+        const auto roots = h3::parse::model_search_roots();
+        require(roots.size() == 2 && roots[0].dir == mr_tela && std::string_view(roots[0].source) == "tela" &&
+                    roots[1].dir == mr_comfy && std::string_view(roots[1].source) == "comfyui",
+                "model_search_roots orders [tela, comfyui]");
+
+        h3::os::set_env("COMFYUI_MODELS", "off");
+        require(h3::parse::model_search_roots().size() == 1, "COMFYUI_MODELS=off disables ComfyUI fallback");
+        h3::os::set_env("COMFYUI_MODELS", " NONE ");
+        require(h3::parse::model_search_roots().size() == 1, "COMFYUI_MODELS=none disables ComfyUI fallback");
+        h3::os::set_env("COMFYUI_MODELS", ("\"" + comfy_port.string() + "\"").c_str());
+        const auto port_roots = h3::parse::model_search_roots();
+        require(port_roots.size() == 2 && port_roots[1].dir == comfy_port / "ComfyUI" / "models",
+                "COMFYUI_MODELS smart-normalizes quoted portable root");
+        h3::os::unset_env("COMFYUI_MODELS");
+
+        {
+          const fs::path link_home = fs::absolute(scratch / "link_home");
+          fs::create_directories(link_home / ".tela");
+          fs::create_directories(link_home / "ComfyUI" / "models");
+          std::error_code sym_ec;
+          fs::create_directory_symlink(link_home / "ComfyUI" / "models", link_home / ".tela" / "models", sym_ec);
+          if (!sym_ec) {
+            check::EnvGuard g_lh("HOME", link_home.string()), g_lup("USERPROFILE", link_home.string());
+            const auto dedup = h3::parse::model_search_roots();
+            require(dedup.size() == 1 && std::string_view(dedup[0].source) == "tela",
+                    "symlinked ~/.tela/models -> ~/ComfyUI/models deduplicates to 1 root");
+          }
+        }
+
+        { std::ofstream(mr_tela / "diffusion_models" / "minimax-h3-ref2va-int4.safetensors") << "tela"; }
+        { std::ofstream(mr_comfy / "diffusion_models" / "minimax-h3-ref2va-int4.safetensors") << "comfy"; }
+        { std::ofstream(mr_comfy / "diffusion_models" / "minimax-h3-fl2va-int4.safetensors") << "comfy2"; }
+        { std::ofstream(mr_comfy / "loras" / "only_comfy.safetensors") << "c"; }
+        { std::ofstream(mr_tela / "loras" / "shared.safetensors") << "t"; }
+        { std::ofstream(mr_comfy / "loras" / "shared.safetensors") << "c"; }
+        { std::ofstream(mr_comfy / "text_encoders" / engine::Options{}.text_encoder) << "te"; }
+        { std::ofstream(mr_comfy / "text_encoders" / "qwen2-tokenizer" / "vocab.json") << "{}"; }
+        { std::ofstream(mr_comfy / "vae" / engine::Options{}.video_vae_decode) << "vd"; }
+        { std::ofstream(mr_comfy / "vae" / engine::k_ostris_image_vae_file) << "iv"; }
+        { std::ofstream(mr_comfy / "h3-act-scales.safetensors") << "sc"; }
+        { std::ofstream(mr_comfy / "custom-act-scales.safetensors") << "sc2"; }
+
+        {
+          const fs::path orig_cwd = fs::current_path();
+          struct CwdGuard { fs::path p; ~CwdGuard() { std::error_code ec; fs::current_path(p, ec); } } cg{orig_cwd};
+          fs::current_path(mr_cwd);
+          { std::ofstream(mr_cwd / "only_comfy.safetensors") << "cwd_hijack"; }
+          { std::ofstream(mr_cwd / "cwd_only.safetensors") << "cwd_only"; }
+
+          require(h3::parse::resolve_model("only_comfy.safetensors", "loras", roots, "lora") ==
+                      mr_comfy / "loras" / "only_comfy.safetensors",
+                  "bare filename resolves from comfyui and is never hijacked by CWD");
+          require(h3::parse::resolve_model("shared.safetensors", "loras", roots, "lora") ==
+                      mr_tela / "loras" / "shared.safetensors",
+                  "tela root wins over comfyui on collision");
+          require(h3::parse::resolve_model("qwen2-tokenizer", "text_encoders", roots, "tokenizer") ==
+                      mr_comfy / "text_encoders" / "qwen2-tokenizer",
+                  "resolve_model finds directory assets via fs::exists");
+
+          const std::string miss_err = check::error_of([&] {
+            (void)h3::parse::resolve_model("cwd_only.safetensors", "loras", roots, "lora");
+          });
+          require(miss_err.find("lora") != std::string::npos &&
+                      miss_err.find("cwd_only.safetensors") != std::string::npos &&
+                      miss_err.find("[tela]") != std::string::npos &&
+                      miss_err.find("[comfyui]") != std::string::npos,
+                  "missing bare asset throws listing role, filename, and all searched roots: " + miss_err);
+
+          for (const char* exp_p : {"./only_comfy.safetensors", "../x.safetensors", "/abs/x.safetensors", "C:x.safetensors"}) {
+            require(h3::parse::resolve_model(exp_p, "loras", roots, "lora") == fs::path(exp_p),
+                    std::string("explicit path bypasses roots with zero fallback: ") + exp_p);
+          }
+        }
+
+        fs::create_directories(mr_explicit / "loras");
+        const auto iso_roots = h3::parse::model_search_roots(mr_explicit);
+        require(iso_roots.size() == 1 && iso_roots[0].dir == mr_explicit &&
+                    std::string_view(iso_roots[0].source) == "explicit",
+                "--models enforces strict single-root isolation");
+        const std::string iso_err = check::error_of([&] {
+          (void)h3::parse::resolve_model("only_comfy.safetensors", "loras", iso_roots, "lora");
+        });
+        require(iso_err.find("[explicit]") != std::string::npos && iso_err.find("[comfyui]") == std::string::npos,
+                "--models isolation never falls back to ComfyUI: " + iso_err);
+
+        require(engine::find_default_checkpoint(roots) == mr_tela / "diffusion_models" / "minimax-h3-ref2va-int4.safetensors",
+                "find_default_checkpoint prefers tela root on collision");
+        require(engine::find_default_image_vae(roots) == mr_comfy / "vae" / engine::k_ostris_image_vae_file,
+                "find_default_image_vae falls back to comfyui");
+
+        require(h3::quant::resolve_act_scales({}, {}, {.primary_filename = "custom-act-scales.safetensors", .model_label = "H3"},
+                                              nullptr, roots) == mr_comfy / "custom-act-scales.safetensors",
+                "resolve_act_scales scans multi-root fallback");
+        require(!check::error_of([&] {
+                  (void)h3::quant::resolve_act_scales({}, {}, {.primary_filename = "custom-act-scales.safetensors", .model_label = "H3"},
+                                                      nullptr, iso_roots);
+                }).empty(),
+                "resolve_act_scales respects --models isolation");
+
+        engine::Options hset_base = parse({});
+        require(!hset_base.has_explicit_models, "default options has_explicit_models=false");
+        engine::apply_env_defaults(hset_base);
+        require(hset_base.models == mr_tela && !hset_base.has_explicit_models,
+                "apply_env_defaults sets models without marking has_explicit_models");
+        const engine::Options hset_next = parse({"lora=only_comfy.safetensors"}, hset_base);
+        require(!hset_next.has_explicit_models, "h3_set preserves ComfyUI fallback when --models was not passed");
+        const engine::Options hset_exp = parse({"models=" + mr_explicit.string()}, hset_next);
+        require(hset_exp.has_explicit_models && parse({"lora=a.safetensors"}, hset_exp).has_explicit_models,
+                "explicit --models sets and retains has_explicit_models across h3_set");
+        require(!parse({"reset=on"}, hset_exp).has_explicit_models, "reset=on clears has_explicit_models");
+
+        const cli::DoctorReport dr_multi = cli::collect_doctor_report(0);
+        require(dr_multi.roots.size() == 2 && dr_multi.write_dir == mr_tela &&
+                    dr_multi.has_text_encoder && dr_multi.has_video_vae_dec && dr_multi.has_video_vae_enc &&
+                    dr_multi.image_vae_file == engine::k_ostris_image_vae_file && dr_multi.checkpoints.size() == 2,
+                "doctor aggregates mixed tela+comfyui roots and deduplicates colliding checkpoints");
+        const auto dj = cli::doctor::to_json(dr_multi);
+        require(dj["models"]["dir"] == mr_tela.string() && dj["models"]["write_dir"] == mr_tela.string() &&
+                    dj["models"]["roots"].size() == 2 && dj["models"]["roots"][0]["source"] == "tela" &&
+                    dj["models"]["roots"][0]["exists"] == true && dj["models"]["roots"][1]["source"] == "comfyui",
+                "doctor JSON exposes roots, write_dir, and backwards-compatible dir");
+        const std::string dtxt = cli::format_doctor_text(dr_multi, false);
+        require(dtxt.find("[tela]") != std::string::npos && dtxt.find("[comfyui]") != std::string::npos &&
+                    dtxt.find("write=" + mr_tela.string()) != std::string::npos &&
+                    dtxt.find("shadows ") != std::string::npos,
+                "doctor text displays ordered roots, write_dir, and shadow notes: " + dtxt);
+        const cli::DoctorReport dr_iso = cli::collect_doctor_report(0, mr_explicit);
+        require(dr_iso.roots.size() == 1 && dr_iso.roots[0].source == "explicit" && dr_iso.checkpoints.empty(),
+                "doctor --models isolates single root");
       }
       {
         const engine::Options kf = parse({"first-frame=start.png", "last-frame=end.png"});

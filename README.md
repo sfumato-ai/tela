@@ -317,7 +317,7 @@ For portable release fatbins, replace `-DCMAKE_CUDA_ARCHITECTURES=native` with `
 
 ### 2. Download Weights
 
-`tela` searches `~/.tela/models` first and falls back to `~/ComfyUI/models`. Existing ComfyUI users can symlink directly with `mkdir -p ~/.tela && ln -s ~/ComfyUI/models ~/.tela/models`.
+`tela` resolves bare model filenames across `~/.tela/models` (or `$TELA_MODELS`) first and falls back read-only to `$COMFYUI_MODELS` or `~/ComfyUI/models` with zero symlinks. Point `COMFYUI_MODELS` at a `models/` folder, a `ComfyUI` directory, or a Windows Portable root, or set `COMFYUI_MODELS=off` to disable fallback. Explicit paths like `./local.safetensors` load directly without root search, `--models <dir>` isolates a single root, and writes such as `tela refmod` always land in `$TELA_MODELS`.
 
 ```bash
 export TELA_MODELS="${TELA_MODELS:-$HOME/.tela/models}"

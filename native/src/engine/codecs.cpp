@@ -77,7 +77,11 @@ fs::path find_tokenizer(const CodecPaths& paths) {
                             "../../assets/qwen2-tokenizer", "../../../assets/qwen2-tokenizer"})
       candidates.push_back(dir / rel);
   }
-  if (!paths.models.empty()) candidates.push_back(paths.models / "text_encoders/qwen2-tokenizer");
+  const auto roots = parse::model_search_roots(paths.has_explicit_models ? paths.models : fs::path{});
+  for (const parse::ModelRoot& rt : roots)
+    candidates.push_back(rt.dir / "text_encoders" / "qwen2-tokenizer");
+  if (!paths.has_explicit_models && !paths.models.empty())
+    candidates.push_back(paths.models / "text_encoders" / "qwen2-tokenizer");
 #ifdef H3_ASSETS_DIR
   candidates.push_back(fs::path(H3_ASSETS_DIR) / "qwen2-tokenizer");
 #endif

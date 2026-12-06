@@ -30,6 +30,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -103,6 +104,7 @@ struct RenderBackend {
   std::string gpu_name = "CUDA GPU";
   std::string default_model = "tela";
   std::filesystem::path models_dir;
+  std::vector<parse::ModelRoot> model_roots;
   std::filesystem::path work_dir;
   bool preload_codecs = true;
 };
@@ -596,50 +598,79 @@ inline bool is_tela_checkpoint_name(std::string_view filename) {
          low.find("viggle") != std::string::npos;
 }
 
-inline nlohmann::json scan_diffusion_models(const std::filesystem::path& models_dir,
+inline nlohmann::json scan_diffusion_models(std::span<const parse::ModelRoot> roots,
                                             std::string_view active_model = {}) {
   namespace fs = std::filesystem;
-  struct Entry { std::string id, format; std::uint64_t bytes = 0; std::int64_t created = 0; };
-  std::vector<Entry> entries;
-  bool seen_active = false;
+  struct Entry { std::string id, format, source; std::uint64_t bytes = 0; std::int64_t created = 0; };
+  std::map<std::string, Entry> by_id;
   const std::int64_t fallback_ts = unix_now();
 
-  if (!models_dir.empty()) {
+  for (const parse::ModelRoot& rt : roots) {
+    if (rt.dir.empty()) continue;
     std::error_code ec;
-    const fs::path diff_dir = models_dir / "diffusion_models";
-    if (fs::is_directory(diff_dir, ec)) {
-      for (const auto& de : fs::directory_iterator(diff_dir, ec)) {
-        std::error_code fec;
-        if (!fs::is_regular_file(de.path(), fec)) continue;
-        const std::string name = de.path().filename().string();
-        if (!is_tela_checkpoint_name(name) && name != active_model) continue;
-        const std::uint64_t sz = fec ? 0ull : static_cast<std::uint64_t>(fs::file_size(de.path(), fec));
-        if (name == active_model) seen_active = true;
-        entries.push_back({name, checkpoint_format_label(name), sz, fallback_ts});
-      }
+    const fs::path diff_dir = rt.dir / "diffusion_models";
+    if (!fs::is_directory(diff_dir, ec)) continue;
+    for (const auto& de : fs::directory_iterator(diff_dir, ec)) {
+      std::error_code fec;
+      if (!fs::is_regular_file(de.path(), fec)) continue;
+      const std::string name = de.path().filename().string();
+      if (!is_tela_checkpoint_name(name) && name != active_model) continue;
+      if (by_id.contains(name)) continue;
+      const std::uint64_t sz = fec ? 0ull : static_cast<std::uint64_t>(fs::file_size(de.path(), fec));
+      by_id.emplace(name, Entry{name, checkpoint_format_label(name), rt.source ? rt.source : "", sz, fallback_ts});
     }
   }
-  if (!active_model.empty() && !seen_active) {
-    entries.push_back({std::string(active_model), checkpoint_format_label(active_model), 0ull, fallback_ts});
+  if (!active_model.empty() && !by_id.contains(std::string(active_model))) {
+    const std::string id(active_model);
+    by_id.emplace(id, Entry{id, checkpoint_format_label(active_model), "active", 0ull, fallback_ts});
   }
-  std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.id < b.id; });
   nlohmann::json data = nlohmann::json::array();
-  for (const Entry& e : entries) {
+  for (const auto& [_, e] : by_id) {
     data.push_back({{"id", e.id}, {"object", "model"}, {"created", e.created},
-                    {"owned_by", "tela"}, {"format", e.format}, {"bytes", e.bytes}});
+                    {"owned_by", "tela"}, {"format", e.format}, {"bytes", e.bytes},
+                    {"source", e.source}});
   }
   return {{"object", "list"}, {"data", std::move(data)}};
 }
 
-inline std::string resolve_model_name(const std::filesystem::path& models_dir, std::string_view requested) {
+inline nlohmann::json scan_diffusion_models(const std::filesystem::path& models_dir,
+                                            std::string_view active_model = {}) {
+  if (models_dir.empty()) return scan_diffusion_models(std::span<const parse::ModelRoot>{}, active_model);
+  const parse::ModelRoot root{models_dir, "explicit"};
+  return scan_diffusion_models(std::span<const parse::ModelRoot>(&root, 1), active_model);
+}
+
+inline void validate_model_id(std::string_view requested) {
+  if (requested.empty()) return;
+  const std::filesystem::path p(requested);
+  if (!parse::is_bare_filename(p) || requested.find("..") != std::string_view::npos ||
+      requested.find('/') != std::string_view::npos || requested.find('\\') != std::string_view::npos) {
+    throw BadRequest("'model' must be a bare checkpoint name without path separators or traversal", "model");
+  }
+}
+
+inline std::string resolve_model_name(std::span<const parse::ModelRoot> roots, std::string_view requested) {
   namespace fs = std::filesystem;
-  if (requested.empty() || models_dir.empty()) return std::string(requested);
-  const fs::path diff_dir = models_dir / "diffusion_models";
+  if (requested.empty()) return {};
+  validate_model_id(requested);
   std::error_code ec;
-  if (fs::is_regular_file(diff_dir / requested, ec)) return std::string(requested);
-  const std::string with_ext = std::string(requested) + ".safetensors";
-  if (fs::is_regular_file(diff_dir / with_ext, ec)) return with_ext;
+  for (const parse::ModelRoot& rt : roots) {
+    if (rt.dir.empty()) continue;
+    const fs::path diff_dir = rt.dir / "diffusion_models";
+    if (fs::is_regular_file(diff_dir / requested, ec)) return std::string(requested);
+    const std::string with_ext = std::string(requested) + ".safetensors";
+    if (fs::is_regular_file(diff_dir / with_ext, ec)) return with_ext;
+  }
   return std::string(requested);
+}
+
+inline std::string resolve_model_name(const std::filesystem::path& models_dir, std::string_view requested) {
+  if (models_dir.empty()) {
+    validate_model_id(requested);
+    return std::string(requested);
+  }
+  const parse::ModelRoot root{models_dir, "explicit"};
+  return resolve_model_name(std::span<const parse::ModelRoot>(&root, 1), requested);
 }
 
 namespace detail {
@@ -742,7 +773,8 @@ inline void parse_common_sampling(const JsonReader& r, RenderJob& job) {
   for (std::string& opt : extra) {
     std::string key = ascii_lower(std::string_view(opt).substr(0, opt.find('=')));
     std::replace(key.begin(), key.end(), '-', '_');
-    if (key == "reset" || key == "device") throw BadRequest("'options' cannot set '" + key + "' per request", "options");
+    if (key == "reset" || key == "device" || key == "models")
+      throw BadRequest("'options' cannot set '" + key + "' per request", "options");
     job.options.push_back(std::move(opt));
   }
 }
@@ -828,13 +860,13 @@ inline std::string resolve_inline_ref(std::string_view val, const std::filesyste
 }
 
 inline void apply_model_field(const std::string& model, std::string_view default_model,
-                              const std::filesystem::path& models_dir, RenderJob& job) {
+                              std::span<const parse::ModelRoot> model_roots, RenderJob& job) {
   const std::string low = ascii_lower(model);
   if (model.empty() || low == "default" || low == "tela" || model == default_model) {
     job.model = std::string(default_model.empty() ? std::string_view("tela") : default_model);
     return;
   }
-  const std::string resolved = resolve_model_name(models_dir, model);
+  const std::string resolved = resolve_model_name(model_roots, model);
   job.model = resolved;
   job.options.push_back("checkpoint=" + resolved);
 }
@@ -1126,9 +1158,16 @@ class ApiRouter {
     return json_response(200, {{"ok", true}, {"status", "ok"}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb}});
   }
 
+  std::vector<parse::ModelRoot> active_model_roots() const {
+    if (!backend_.model_roots.empty()) return backend_.model_roots;
+    if (!backend_.models_dir.empty()) return {{backend_.models_dir, "explicit"}};
+    return {};
+  }
+
   HttpResponse handle_models(std::string_view id_suffix) {
+    const auto roots = active_model_roots();
     nlohmann::json list = backend_.list_models ? backend_.list_models()
-                                               : scan_diffusion_models(backend_.models_dir, backend_.default_model);
+                                               : scan_diffusion_models(roots, backend_.default_model);
     if (id_suffix.empty()) return json_response(200, list);
     for (const auto& item : list["data"]) {
       if (item.contains("id") && item["id"].is_string() && item["id"].get_ref<const std::string&>() == id_suffix)
@@ -1162,7 +1201,8 @@ class ApiRouter {
     if (!mask_path.empty()) job.options.push_back("ref_mask=" + mask_path);
     if (require_image && job.refs.empty())
       throw BadRequest("at least one 'image' or 'ref' is required for edits", "image");
-    detail::apply_model_field(r.opt_str("model", "a model name").value_or(""), backend_.default_model, backend_.models_dir, job);
+    const auto roots = active_model_roots();
+    detail::apply_model_field(r.opt_str("model", "a model name").value_or(""), backend_.default_model, roots, job);
     job.frames = 1;
     detail::validate_job_geometry(job);
 
@@ -1239,7 +1279,8 @@ class ApiRouter {
       } else if (job.frames < 5) {
         throw BadRequest("'frames' must be >= 5 for video generation", "frames");
       }
-      detail::apply_model_field(r.opt_str("model", "a model name").value_or(""), backend_.default_model, backend_.models_dir, job);
+      const auto roots = active_model_roots();
+      detail::apply_model_field(r.opt_str("model", "a model name").value_or(""), backend_.default_model, roots, job);
       detail::validate_job_geometry(job);
     } catch (...) {
       for (const auto& p : owned_inputs) { std::error_code ec; std::filesystem::remove(p, ec); }

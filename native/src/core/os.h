@@ -13,6 +13,12 @@
 
 namespace h3::os {
 
+#ifdef _WIN32
+inline constexpr bool k_is_windows = true;
+#else
+inline constexpr bool k_is_windows = false;
+#endif
+
 struct HostMemInfo {
   std::size_t total_bytes = 0;
   std::size_t available_bytes = 0;

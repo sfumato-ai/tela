@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/parse.h"
 #include "engine/codecopsd.h"
 #include "engine/stages.h"
 #include "gpu/profile.h"
@@ -69,6 +70,7 @@ struct Options {
   bool has_explicit_megapixels = false;
   bool has_explicit_vram_budget = false;
   bool has_explicit_preload_codecs = false;
+  bool has_explicit_models = false;
   gpu::Overrides overrides;
   plan::Settings attention;
   PackSettings pack;
@@ -79,7 +81,11 @@ std::filesystem::path find_preset(std::string_view name, const std::filesystem::
 
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir = {});
 
+std::filesystem::path find_default_checkpoint(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4 = false);
+
 std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir, bool prefer_nvfp4 = false);
+
+std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> roots);
 
 std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir);
 

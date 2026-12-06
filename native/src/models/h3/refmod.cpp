@@ -323,10 +323,6 @@ void blur_plane_2d(const float* src, float* dst, int h, int w, int sh, int sw,
   }
 }
 
-bool has_path_separator(std::string_view sv) noexcept {
-  return sv.find('/') != std::string_view::npos || sv.find('\\') != std::string_view::npos;
-}
-
 std::string ensure_safetensors_ext(std::string_view name) {
   const std::string low = parse::ascii_lower(name);
   if (low.ends_with(".safetensors")) return std::string(name);
@@ -591,29 +587,32 @@ Spec parse_spec(std::string_view text) {
   return spec;
 }
 
-fs::path resolve_path(std::string_view spec, const fs::path& models_dir) {
+fs::path resolve_path(std::string_view spec, std::span<const parse::ModelRoot> roots) {
   if (spec.empty()) fail("refmod path is empty");
-  std::error_code ec;
-  const fs::path literal(spec);
-  if (fs::is_regular_file(literal, ec)) return literal;
-  const fs::path literal_ext(ensure_safetensors_ext(spec));
-  if (fs::is_regular_file(literal_ext, ec)) return literal_ext;
-  if (!has_path_separator(spec) && !models_dir.empty()) {
-    const fs::path in_models = models_dir / "refmods" / ensure_safetensors_ext(spec);
-    if (fs::is_regular_file(in_models, ec)) return in_models;
-    return in_models;
-  }
-  return literal;
+  if (spec == "." || spec == "..") fail("invalid refmod path '" + std::string(spec) + "'");
+  const fs::path p(spec);
+  if (!parse::is_bare_filename(p)) return parse::resolve_model(p, "refmods", roots, "refmod");
+  return parse::resolve_model(fs::path(ensure_safetensors_ext(spec)), "refmods", roots, "refmod");
 }
 
-fs::path resolve_save_path(std::string_view out_spec, const fs::path& models_dir) {
+fs::path resolve_path(std::string_view spec, const fs::path& explicit_models_dir) {
+  const auto roots = parse::model_search_roots(explicit_models_dir);
+  return resolve_path(spec, roots);
+}
+
+fs::path resolve_save_path(std::string_view out_spec, const fs::path& explicit_models_dir) {
   if (out_spec.empty()) fail("output path or name is empty");
-  if (!has_path_separator(out_spec)) {
-    const fs::path dir = models_dir.empty() ? parse::resolve_models_dir() : models_dir;
+  const fs::path p(out_spec);
+  const bool drive_rel = (parse::has_drive_prefix(out_spec) &&
+                          (out_spec.size() == 2 || (out_spec[2] != '/' && out_spec[2] != '\\'))) ||
+                         (p.has_root_name() && !p.is_absolute());
+  if (out_spec == "." || out_spec == ".." || drive_rel)
+    fail("invalid output path '" + std::string(out_spec) + "'");
+  if (parse::is_bare_filename(p)) {
+    const fs::path dir = parse::writable_models_dir(explicit_models_dir);
     if (dir.empty()) fail("cannot resolve $TELA_MODELS/refmods/ for bare name '" + std::string(out_spec) + "'");
     return dir / "refmods" / ensure_safetensors_ext(out_spec);
   }
-  const fs::path p(out_spec);
   return p.has_extension() ? p : fs::path(ensure_safetensors_ext(out_spec));
 }
 

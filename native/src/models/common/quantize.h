@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/parse.h"
 #include "core/safetensors.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/linear.h"
@@ -50,7 +51,8 @@ struct ActScalesSpec {
 
 std::filesystem::path resolve_act_scales(const std::filesystem::path& explicit_path,
                                          const std::filesystem::path& checkpoint, const ActScalesSpec& spec,
-                                         bool* used_fallback = nullptr);
+                                         bool* used_fallback = nullptr,
+                                         std::span<const parse::ModelRoot> model_roots = {});
 
 std::string build_cache_key(const std::filesystem::path& checkpoint, const lora::Stack& stack,
                             const std::filesystem::path& act_scales_path,
