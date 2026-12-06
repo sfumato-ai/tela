@@ -58,6 +58,7 @@ float parse_drop(std::string_view key, std::string_view value, std::string_view 
 struct ParseState {
   bool has_loras = false;
   bool has_knots = false;
+  bool has_refmods = false;
 };
 
 std::size_t parse_vram_budget_bytes(std::string_view key, std::string_view value) {
@@ -248,6 +249,19 @@ void apply_lora(Options& options, std::string_view key, std::string_view value, 
   options.loras.push_back(file);
 }
 
+void apply_refmod(Options& options, std::string_view value, ParseState& state) {
+  const std::string low = ascii_lower(value);
+  if (low == "none" || low == "off") {
+    options.refmods.clear();
+    state.has_refmods = true;
+    return;
+  }
+  const refmod::Spec spec = refmod::parse_spec(value);
+  if (!state.has_refmods) options.refmods.clear();
+  state.has_refmods = true;
+  options.refmods.push_back(spec);
+}
+
 bool apply_model_option(Options& options, std::string_view key, std::string_view value, ParseState& state) {
   if (key == "preset") { read_preset(options, value, state); return true; }
   if (key == "checkpoint") {
@@ -274,6 +288,7 @@ bool apply_model_option(Options& options, std::string_view key, std::string_view
   else if (key == "hessians") set_path(options.hessians, key, value);
   else if (key == "capture-hessians") set_path(options.capture_hessians, key, value);
   else if (key == "lora") apply_lora(options, key, value, state);
+  else if (key == "refmod") apply_refmod(options, value, state);
   else if (key == "dwd-adapter") {
     if (value == "off" || value == "none") options.dwd_adapter.clear();
     else set_path(options.dwd_adapter, key, value);

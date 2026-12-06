@@ -4,6 +4,7 @@
 #include "engine/stages.h"
 #include "gpu/profile.h"
 #include "lora/lora.h"
+#include "models/h3/refmod.h"
 #include "plan/plan.h"
 
 #include <filesystem>
@@ -35,6 +36,7 @@ struct Options {
   std::filesystem::path hessians;
   std::filesystem::path capture_hessians;
   std::vector<lora::File> loras;
+  std::vector<refmod::Spec> refmods;
   int device = 0;
   bool is_cache = true;
   bool is_vae_encode_int8 = true;
@@ -95,5 +97,35 @@ struct RenderMeta {
 };
 
 RenderMeta render_meta(const h3_engine* engine);
+
+struct RefModSource {
+  refmod::Kind kind = refmod::Kind::image;
+  std::filesystem::path path;
+  double megapixels = 0.0;
+};
+
+struct RefModBuildConfig {
+  std::string name;
+  std::string concept_type;
+  std::string description;
+  std::filesystem::path mask;
+  float retention = 1.0f;
+  double max_seconds = 30.0;
+  int max_frames = 0;
+  Dtype dtype = Dtype::f32;
+};
+
+struct RefModBuildSummary {
+  std::filesystem::path output_path;
+  int format_version = 4;
+  int item_count = 0;
+  int total_tokens = 0;
+  double elapsed_ms = 0.0;
+};
+
+RefModBuildSummary build_refmod(std::span<const std::string_view> option_pairs,
+                                std::span<const RefModSource> sources,
+                                std::string_view out_spec,
+                                const RefModBuildConfig& cfg = {});
 
 }

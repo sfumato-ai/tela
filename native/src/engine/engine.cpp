@@ -177,6 +177,7 @@ Options resolved(Options options) {
     options.dwd_adapter = fs::exists(dm) ? dm : resolve(options.dwd_adapter, options.models, "loras");
   }
   for (lora::File& file : options.loras) file.path = resolve(file.path, options.models, "loras");
+  for (refmod::Spec& rm : options.refmods) rm.path = refmod::resolve_path(rm.path.string(), options.models);
   if (!options.codec_opsd.lora.empty()) options.codec_opsd.lora = resolve(options.codec_opsd.lora, options.models, "loras");
   if (options.pack.knots.empty()) {
     if (options.pack.sampler == model::Sampler::piflow) {
@@ -756,15 +757,38 @@ void encode_canvas_stage(h3_engine& e, RenderState& s, Codecs& codecs, h3_output
   out.encode_ms += since_ms(c0);
 }
 
+std::vector<RefModBlock> load_refmod_blocks(std::span<const refmod::Spec> specs, bool allow_audio) {
+  std::vector<RefModBlock> blocks;
+  int total_tokens = 0;
+  for (const refmod::Spec& spec : specs) {
+    check_file(spec.path, "RefMod");
+    const std::vector<refmod::Item> items = refmod::load(spec.path, spec.filter);
+    for (const refmod::Item& item : items) {
+      if (item.kind == refmod::Kind::audio && !allow_audio) continue;
+      const std::optional<std::vector<float>> weakened = refmod::weaken(item, spec.strength);
+      if (!weakened) continue;
+      for (int c = 0; c < spec.copies; ++c) {
+        blocks.push_back(RefModBlock{item.kind, item.t, item.h, item.w, *weakened});
+        total_tokens += item.token_count();
+      }
+    }
+  }
+  if (!specs.empty())
+    log("refmod", std::format("files={} blocks={} tokens={}", specs.size(), blocks.size(), total_tokens));
+  return blocks;
+}
+
 void pack_dit_request(h3_engine& e, RenderState& s, Codecs& codecs, const ConditioningResult& cond,
                       std::size_t eff_budget_bytes, h3_outputs& out) {
   const auto mark = Clock::now();
-  std::optional<Encoded> with_canvas;
+  const bool allow_audio = e.model.weights.has_audio && s.eff_pack.audio_mode != AudioMode::none && s.geometry.frames > 1;
+  std::optional<Encoded> augmented;
   const Encoded* src_encoded = &cond.source();
-  if (s.has_canvas) {
-    with_canvas = cond.source();
-    with_canvas->canvas = s.encoded_canvas;
-    src_encoded = &*with_canvas;
+  if (s.has_canvas || !e.options.refmods.empty()) {
+    augmented = cond.source();
+    if (s.has_canvas) augmented->canvas = s.encoded_canvas;
+    if (!e.options.refmods.empty()) augmented->refmods = load_refmod_blocks(e.options.refmods, allow_audio);
+    src_encoded = &*augmented;
   }
   if (!s.wplan.is_windowed()) {
     Options pack_opts = e.options;
@@ -1265,6 +1289,132 @@ RenderMeta render_meta(const h3_engine* e) {
     case linear::Format::nvfp4: meta.quant = (prec.linear == linear::Path::w4a8) ? "nvfp4a8" : "nvfp4"; break;
   }
   return meta;
+}
+
+namespace {
+
+refmod::Item encode_refmod_source(const RefModSource& src, const Options& opts, const RefModBuildConfig& cfg,
+                                  const Picture* mask_pic, Codecs& codecs, Arena& arena, cudaStream_t stream) {
+  refmod::Item item;
+  item.kind = src.kind;
+  item.name = src.path.stem().string();
+  item.mode = "encode";
+  item.description = cfg.description;
+  item.retention = std::clamp(cfg.retention, 0.0f, 1.0f);
+  item.concept_type = cfg.concept_type.empty() ? (src.kind == refmod::Kind::audio ? "voice" : "generic")
+                                               : cfg.concept_type;
+  if (src.kind == refmod::Kind::image) {
+    const Picture pic = read_picture(src.path);
+    const h3_picture view{pic.rgb.data(), pic.width, pic.height, src.megapixels};
+    h3_inputs in{};
+    in.sheet = view.rgb, in.sheet_width = view.width, in.sheet_height = view.height;
+    in.sheets = &view, in.sheet_count = 1, in.frames = 1;
+    const Geometry g = geometry(in, opts.pack);
+    std::vector<Sheet> encoded = codecs.encode_sheets(in, g, arena, stream);
+    item.t = 1, item.h = encoded[0].h, item.w = encoded[0].w;
+    item.latent = std::move(encoded[0].latent);
+    item.source = "image";
+    item.source_shape = "1x" + std::to_string(item.h) + "x" + std::to_string(item.w);
+    if (mask_pic) refmod::apply_mask(item, mask_pic->rgb, mask_pic->width, mask_pic->height);
+  } else if (src.kind == refmod::Kind::video) {
+    const int max_clip_frames = cfg.max_frames <= 0 ? 0 : round_up_frames(cfg.max_frames);
+    const Clip clip = read_clip(src.path, max_clip_frames);
+    h3_inputs in{};
+    in.guide = clip.frames.data(), in.guide_frames = clip.count, in.guide_width = clip.width,
+    in.guide_height = clip.height, in.guide_fps = 24.f, in.frames = cfg.max_frames;
+    const Geometry g = geometry(in, opts.pack);
+    Guide encoded = codecs.encode_guide(in, g, arena, stream);
+    item.t = encoded.t, item.h = encoded.h, item.w = encoded.w;
+    item.latent = std::move(encoded.latent);
+    item.source = "video";
+    item.source_shape = std::to_string(item.t) + "x" + std::to_string(item.h) + "x" + std::to_string(item.w);
+    if (mask_pic) refmod::apply_mask(item, mask_pic->rgb, mask_pic->width, mask_pic->height);
+  } else {
+    const Pcm pcm = read_pcm(src.path);
+    const int cap = std::max(1, int(std::llround(cfg.max_seconds * double(pcm.rate))));
+    const int use_samples = std::min(pcm.count, cap);
+    auto [latent, steps] = codecs.encode_audio_ref(pcm.samples.data(), use_samples, 2, pcm.rate, arena, stream);
+    item.t = steps, item.h = 0, item.w = 0, item.sample_rate = refmod::k_default_sample_rate;
+    item.latent = std::move(latent);
+    item.source = "audio";
+    item.source_shape = std::to_string(item.t);
+  }
+  return item;
+}
+
+}
+
+RefModBuildSummary build_refmod(std::span<const std::string_view> option_pairs,
+                                std::span<const RefModSource> sources,
+                                std::string_view out_spec,
+                                const RefModBuildConfig& cfg) {
+  if (sources.empty()) throw std::runtime_error("refmod: at least one --ref input is required");
+  if (sources.size() > refmod::k_max_bundle_members)
+    throw std::runtime_error("refmod: at most 256 --ref inputs are supported per bundle");
+  const auto t0 = std::chrono::steady_clock::now();
+  Options opts = parse(option_pairs);
+  apply_env_defaults(opts);
+  const auto res_model = [&](const std::filesystem::path& p, const char* dir) {
+    return p.is_relative() && !opts.models.empty() ? opts.models / dir / p : p;
+  };
+  opts.video_vae = res_model(opts.video_vae, "vae");
+  opts.video_vae_decode = res_model(opts.video_vae_decode, "vae");
+  if (!opts.has_explicit_video_vae && !std::filesystem::exists(opts.video_vae) &&
+      std::filesystem::exists(opts.video_vae_decode))
+    opts.video_vae = opts.video_vae_decode;
+  opts.audio_vae = res_model(opts.audio_vae, "vae");
+
+  const std::filesystem::path out_path = refmod::resolve_save_path(out_spec, opts.models);
+  bool need_video = false, need_audio = false;
+  for (const RefModSource& src : sources) {
+    check_file(src.path, "ref");
+    if (src.kind == refmod::Kind::audio) need_audio = true;
+    else need_video = true;
+  }
+  std::optional<Picture> mask_pic;
+  if (!cfg.mask.empty()) {
+    check_file(cfg.mask, "mask");
+    mask_pic = read_picture(cfg.mask);
+  }
+
+  require_free_vram(opts.device);
+  verify_device_select(cudaSetDevice(opts.device), opts.device, "cudaSetDevice", __FILE__, __LINE__);
+  cudaStream_t stream = nullptr;
+  CUDA_CHECK(cudaStreamCreate(&stream));
+  struct StreamGuard {
+    cudaStream_t s = nullptr;
+    ~StreamGuard() { if (s) cudaStreamDestroy(s); }
+  } guard{stream};
+
+  Codecs codecs(CodecPaths{
+      .text_encoder = {}, .video_vae = opts.video_vae,
+      .video_vae_decode = opts.video_vae_decode, .image_vae = {},
+      .audio_vae = opts.audio_vae, .tokenizer = {}, .models = opts.models,
+      .is_vae_encode_int8 = opts.is_vae_encode_int8, .vae_decode_precision = opts.vae_decode_precision,
+      .is_text_int4 = opts.is_text_int4, .vram_budget = opts.vram_budget,
+      .is_preload_codecs = opts.is_preload_codecs,
+  });
+  codecs.check_required(need_video, false, false, need_audio);
+
+  Arena arena;
+  std::vector<refmod::Item> items;
+  items.reserve(sources.size());
+  int total_tokens = 0;
+  for (const RefModSource& src : sources) {
+    refmod::Item item = encode_refmod_source(src, opts, cfg, mask_pic ? &*mask_pic : nullptr, codecs, arena, stream);
+    if (sources.size() == 1 && !cfg.name.empty()) item.name = cfg.name;
+    total_tokens += item.token_count();
+    items.push_back(std::move(item));
+  }
+  gpu::sync_download(stream);
+
+  const std::string bundle_name = cfg.name.empty() ? out_path.stem().string() : cfg.name;
+  refmod::save(out_path, items, bundle_name, cfg.dtype);
+  const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  const int fmt = items.size() == 1 ? 4 : 5;
+  log("refmod", std::format("saved {} format=v{} items={} tokens={} dtype={} ms={:.1f}",
+                            out_path.string(), fmt, items.size(), total_tokens, dtype_name(cfg.dtype), elapsed_ms));
+  return {out_path, fmt, int(items.size()), total_tokens, elapsed_ms};
 }
 
 }

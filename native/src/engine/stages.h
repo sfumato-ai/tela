@@ -5,6 +5,7 @@
 #include "h3/engine.h"
 #include "models/h3/config.h"
 #include "models/h3/dit.h"
+#include "models/h3/refmod.h"
 #include "models/h3/video_vae.h"
 
 #include <cuda_runtime.h>
@@ -72,6 +73,11 @@ struct Canvas {
   int t = 0, h = 0, w = 0;
   bool empty() const noexcept { return latent.empty(); }
 };
+struct RefModBlock {
+  refmod::Kind kind = refmod::Kind::image;
+  int t = 1, h = 0, w = 0;
+  std::vector<float> latent;
+};
 struct Encoded {
   Prompt prompt;
   Prompt prompt_neg;
@@ -81,6 +87,7 @@ struct Encoded {
   Sound sound;
   std::vector<Keyframe> keyframes;
   Canvas canvas;
+  std::vector<RefModBlock> refmods;
 };
 
 enum class AudioMode : std::uint8_t { forced, generate, none };
@@ -228,6 +235,8 @@ class Codecs {
                                    cudaStream_t stream);
   std::size_t canvas_encode_scratch_bytes(int frames, int height, int width) const;
   Sound encode_sound(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
+  std::pair<std::vector<float>, int> encode_audio_ref(const float* pcm, int samples, int channels, int rate,
+                                                      Arena& arena, cudaStream_t stream);
 
   std::size_t encode_scratch_bytes(const Geometry& geometry, bool need_prompt, bool need_sheet, bool need_guide,
                                    bool need_sound, bool need_keyframes = false) const;
