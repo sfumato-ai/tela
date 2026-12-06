@@ -3,6 +3,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "engine/media.h"
+#include "engine/options.h"
 #include "h3/engine.h"
 #include "output_name.h"
 
@@ -814,7 +815,13 @@ inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
   if (auto v = r.opt_int("window_frames", 0, INT_MAX)) job.options.push_back("window_frames=" + std::to_string(*v));
   if (auto v = r.opt_int("window_overlap", 0, INT_MAX)) job.options.push_back("window_overlap=" + std::to_string(*v));
   r.fwd_str("window_rope", "\"local\" or \"global\"", job.options);
-  r.fwd_str("window_blend", "\"auto\", \"average\", or \"pin\"", job.options);
+  if (auto s = r.opt_str("window_blend", "\"auto\", \"average\", \"pin[:carry]\", or \"warmup[:steps[:carry]]\"")) {
+    const std::string opt = "window-blend=" + *s;
+    const std::string_view view = opt;
+    try { (void)engine::parse(std::span<const std::string_view>(&view, 1)); }
+    catch (const std::exception& e) { throw BadRequest(e.what(), "window_blend"); }
+    job.options.push_back("window_blend=" + *s);
+  }
   if (auto v = r.opt_int("crf", 0, 51)) job.crf = *v;
   if (auto s = r.opt_str("pix_fmt", "\"yuv420p\" or \"yuv444p\"")) {
     std::string fmt = ascii_lower(*s);

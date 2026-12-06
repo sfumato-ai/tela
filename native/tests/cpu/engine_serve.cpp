@@ -299,6 +299,31 @@ void test_openai_router() {
     const cli::HttpResponse del = router.dispatch(make_req("DELETE", "/v1/videos/" + vid));
     check::require(del.status == 200 && nlohmann::json::parse(del.body)["deleted"] == true && !fs::exists(mp4_on_disk),
                    "DELETE /v1/videos/{id} removes job and deletes temp MP4");
+
+    const cli::HttpResponse bad_wb = router.dispatch(make_req(
+        "POST", "/v1/videos", R"({"prompt":"waves","frames":22,"window_blend":"warmup:0"})"));
+    check::require(bad_wb.status == 400 && nlohmann::json::parse(bad_wb.body)["error"]["param"] == "window_blend",
+                   "POST /v1/videos returns HTTP 400 BadRequest on invalid window_blend");
+
+    const std::string wb_b = "----TelaWbBoundary";
+    const std::string wb_mp =
+        "--" + wb_b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nlong clip\r\n" +
+        "--" + wb_b + "\r\nContent-Disposition: form-data; name=\"frames\"\r\n\r\n22\r\n" +
+        "--" + wb_b + "\r\nContent-Disposition: form-data; name=\"window_blend\"\r\n\r\nwarmup:4:5\r\n" +
+        "--" + wb_b + "--\r\n";
+    const cli::HttpResponse mp_wb = router.dispatch(
+        make_req("POST", "/v1/videos", wb_mp, "multipart/form-data; boundary=" + wb_b));
+    check::require(mp_wb.status == 202, "POST /v1/videos multipart window_blend=warmup:4:5 accepted");
+    const std::string mp_vid = nlohmann::json::parse(mp_wb.body)["id"].get<std::string>();
+    for (int i = 0; i < 200; ++i) {
+      if (nlohmann::json::parse(router.dispatch(make_req("GET", "/v1/videos/" + mp_vid)).body)["status"] == "completed")
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const bool forwarded_wb = std::find(last_job.options.begin(), last_job.options.end(),
+                                        "window_blend=warmup:4:5") != last_job.options.end();
+    check::require(forwarded_wb, "multipart /v1/videos forwards window_blend=warmup:4:5");
+    (void)router.dispatch(make_req("DELETE", "/v1/videos/" + mp_vid));
     check::require(router.dispatch(make_req("GET", "/v1/videos/" + vid)).status == 404,
                    "GET /v1/videos/{id} 404 after delete");
 
@@ -590,6 +615,18 @@ int main() {
                        "serve JSON forwards ref_cache");
         expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","ref_cache":true})"); },
                    "ref_cache", "non-string ref_cache rejected");
+        const cli::RenderJob wb1 = cli::parse_render_json(
+            R"({"prompt":"long","out":"/o.mp4","window_blend":"warmup:4:5"})");
+        check::require(wb1.options.size() == 1 && wb1.options[0] == "window_blend=warmup:4:5",
+                       "serve JSON forwards window_blend warmup:4:5");
+        const cli::RenderJob wb2 = cli::parse_render_json(
+            R"({"prompt":"long","out":"/o.mp4","window_blend":"pin:22"})");
+        check::require(wb2.options.size() == 1 && wb2.options[0] == "window_blend=pin:22",
+                       "serve JSON forwards window_blend pin:22");
+        expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","window_blend":"warmup:0"})"); },
+                   "window-blend", "invalid window_blend warmup:0 rejected");
+        expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","window_blend":"pin:3"})"); },
+                   "window-blend", "invalid window_blend pin:3 rejected");
       }
       {
         const cli::RenderJob enc = cli::parse_render_json(

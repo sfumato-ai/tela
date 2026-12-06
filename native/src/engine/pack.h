@@ -42,7 +42,14 @@ struct WindowPackContext {
   std::vector<PackedWindow> windows;
 };
 
+struct WindowSchedule {
+  int seq_steps = 0;
+  int carry_tokens = 0;
+};
+
 int snap_window_tokens(int frames);
+int snap_carry_tokens(int frames);
+WindowSchedule resolve_window_schedule(const WindowBlend& blend, int steps, bool has_guide);
 
 int window_pixel_frames(int latent_t);
 int window_audio_ticks(int latent_t);

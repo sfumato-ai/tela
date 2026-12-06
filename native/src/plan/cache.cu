@@ -292,6 +292,15 @@ void ReblockCache::wait_d2h(cudaStream_t compute) {
   }
 }
 
+void ReblockCache::invalidate(cudaStream_t compute) {
+  wait_d2h(compute);
+  if (prefetched_block_ >= 0) {
+    done_.wait_on(compute);
+    prefetched_block_ = -1;
+  }
+  std::fill(cached_step_.begin(), cached_step_.end(), -1);
+}
+
 bool ReblockCache::can_reuse(int block, int step, int sparse, int heads) const {
   return sparse == sparse_ && heads == heads_ && block >= 0 && block < int(cached_step_.size()) &&
          cached_step_[block] == step - 1;

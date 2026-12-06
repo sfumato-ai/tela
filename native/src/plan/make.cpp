@@ -305,7 +305,7 @@ std::size_t scratch_bytes(const Settings& settings, const layout::Layout& layout
 }
 
 void begin(const Settings& settings, const layout::Layout& layout, const ModelDims& dims, Resources& resources,
-           void* state, cudaStream_t stream) {
+           void* state, cudaStream_t stream, bool prepare_reblock) {
   const std::vector<std::int32_t> tables = dense::order(layout, dims.heads);
   CUDA_CHECK(cudaMemcpyAsync(state, tables.data(), tables.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
   std::size_t used = dense_state_bytes(layout, dims.heads);
@@ -313,8 +313,10 @@ void begin(const Settings& settings, const layout::Layout& layout, const ModelDi
   if (settings.variant == Variant::spark) {
     if (spark_rows_in_range(layout)) {
       spark::begin(layout, dims.heads, static_cast<char*>(state) + used, stream, ref_active);
-      if (!resources.reblock_cache) resources.reblock_cache = std::make_unique<ReblockCache>();
-      resources.reblock_cache->prepare(dims.blocks, spark::sparse_rows(layout), dims.heads);
+      if (prepare_reblock) {
+        if (!resources.reblock_cache) resources.reblock_cache = std::make_unique<ReblockCache>();
+        resources.reblock_cache->prepare(dims.blocks, spark::sparse_rows(layout), dims.heads);
+      }
       used += spark::state_bytes(layout, dims.heads);
     } else {
       log_spark_fallback(layout);

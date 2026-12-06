@@ -31,14 +31,15 @@ struct ContextWindow {
   std::vector<float> video_weights;
   std::vector<float> audio_weights;
   std::vector<__nv_bfloat16> text;
-  int pin_video_t = 0;
-  int pin_audio_t = 0;
+  int pin_video_begin = 0;
+  int pin_video_end = 0;
+  int pin_audio_end = 0;
 };
 
 Request make_window_request(const Request& base, const ContextWindow& win);
-Request make_window_request(const Request& base, std::span<const ContextWindow> windows);
+Request make_window_request(const Request& base, std::span<const ContextWindow> windows, int seq_steps);
 
 Result render_windowed(Model& model, const Request& base, std::span<const ContextWindow> windows,
-                       const plan::Settings& attention, cudaStream_t stream);
+                       const plan::Settings& attention, cudaStream_t stream, int seq_steps);
 
 }

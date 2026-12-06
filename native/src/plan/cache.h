@@ -81,9 +81,11 @@ class ReblockCache {
 
   void prepare(int blocks, int sparse, int heads, bool use_stage = true);
   void wait_d2h(cudaStream_t compute);
+  void invalidate(cudaStream_t compute);
   bool can_reuse(int block, int step, int sparse, int heads) const;
   void store_async(int block, int step, const std::int32_t* dev_perm, cudaStream_t compute);
   void load_async(int block, int step, std::int32_t* dev_perm, cudaStream_t compute);
+  std::size_t host_bytes() const noexcept { return pinned_ ? pinned_->size() : 0; }
   void sync() const;
   void release() noexcept;
 

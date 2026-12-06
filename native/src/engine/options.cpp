@@ -225,6 +225,54 @@ void apply_ref_tokens(Options& options, std::string_view key, std::string_view v
   }
 }
 
+void apply_window_blend(Options& options, std::string_view key, std::string_view value) {
+  if (value.empty()) fail(key, value, "wanted auto, average, pin[:carry_frames], or warmup[:steps[:carry_frames]]");
+  const std::vector<std::string_view> parts = split(value, ':');
+  const std::string mode = ascii_lower(parts[0]);
+  WindowBlend wb{};
+  if (mode == "auto") {
+    if (parts.size() > 1) fail(key, value, "auto takes no parameters");
+    wb.mode = WindowBlendMode::auto_;
+  } else if (mode == "average") {
+    if (parts.size() > 1) fail(key, value, "average takes no parameters");
+    wb.mode = WindowBlendMode::average;
+  } else if (mode == "pin") {
+    if (parts.size() > 2) fail(key, value, "wanted pin[:carry_frames]");
+    wb.mode = WindowBlendMode::pin;
+    if (parts.size() == 2 && !parts[1].empty()) {
+      const std::string p1 = ascii_lower(parts[1]);
+      if (p1 != "full" && p1 != "auto") {
+        const int carry = number<int>(key, value, parts[1]);
+        if (carry < 5) fail(key, value, "carry_frames must be >= 5");
+        wb.carry_frames = carry;
+      }
+    }
+  } else if (mode == "warmup") {
+    if (parts.size() > 3) fail(key, value, "wanted warmup[:steps[:carry_frames]]");
+    wb.mode = WindowBlendMode::warmup;
+    if (parts.size() >= 2 && !parts[1].empty()) {
+      const std::string p1 = ascii_lower(parts[1]);
+      if (p1 != "auto") {
+        const int st = number<int>(key, value, parts[1]);
+        if (st == 0) fail(key, value, "use --window-blend average for 0 sequential steps");
+        if (st < 0) fail(key, value, "steps must be >= 1");
+        wb.seq_steps = st;
+      }
+    }
+    if (parts.size() == 3 && !parts[2].empty()) {
+      const std::string p2 = ascii_lower(parts[2]);
+      if (p2 != "auto") {
+        const int carry = number<int>(key, value, parts[2]);
+        if (carry < 5) fail(key, value, "carry_frames must be >= 5");
+        wb.carry_frames = carry;
+      }
+    }
+  } else {
+    fail(key, value, "wanted auto, average, pin[:carry_frames], or warmup[:steps[:carry_frames]]");
+  }
+  options.window_blend = wb;
+}
+
 void apply_lora(Options& options, std::string_view key, std::string_view value, ParseState& state) {
   if (value == "none" || value == "off") {
     options.loras.clear();
@@ -329,11 +377,7 @@ bool apply_memory_option(Options& options, std::string_view key, std::string_vie
     else if (mode == "global") options.is_window_rope_global = true;
     else fail(key, value, "wanted local or global");
   } else if (key == "window-blend") {
-    const std::string mode = ascii_lower(value);
-    if (mode == "auto") options.window_blend = WindowBlend::auto_;
-    else if (mode == "average") options.window_blend = WindowBlend::average;
-    else if (mode == "pin") options.window_blend = WindowBlend::pin;
-    else fail(key, value, "wanted auto, average, or pin");
+    apply_window_blend(options, key, value);
   } else if (key == "preview") {
     const std::string mode = ascii_lower(value);
     if (mode == "auto") options.preview = PreviewMode::auto_;

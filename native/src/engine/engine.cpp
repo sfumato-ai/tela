@@ -599,6 +599,7 @@ struct RenderState {
   model::Request request;
   Geometry geometry;
   WindowPlan wplan;
+  WindowSchedule window_schedule;
   WindowPackContext wpacked;
   std::vector<model::ContextWindow> ctx_windows;
   ProgressRelay relay;
@@ -799,6 +800,20 @@ std::vector<RefModBlock> load_refmod_blocks(std::span<const refmod::Spec> specs,
   return blocks;
 }
 
+std::string format_window_blend(const WindowBlend& b) {
+  switch (b.mode) {
+    case WindowBlendMode::auto_: return "auto";
+    case WindowBlendMode::average: return "average";
+    case WindowBlendMode::pin: return b.carry_frames > 0 ? std::format("pin:{}", b.carry_frames) : "pin";
+    case WindowBlendMode::warmup:
+      if (b.seq_steps > 0 && b.carry_frames > 0) return std::format("warmup:{}:{}", b.seq_steps, b.carry_frames);
+      if (b.seq_steps > 0) return std::format("warmup:{}", b.seq_steps);
+      if (b.carry_frames > 0) return std::format("warmup:auto:{}", b.carry_frames);
+      return "warmup";
+  }
+  return "auto";
+}
+
 void pack_dit_request(h3_engine& e, RenderState& s, Codecs& codecs, const ConditioningResult& cond,
                       std::size_t eff_budget_bytes, h3_outputs& out) {
   const auto mark = Clock::now();
@@ -821,14 +836,22 @@ void pack_dit_request(h3_engine& e, RenderState& s, Codecs& codecs, const Condit
     return;
   }
 
-  const bool use_pin = (e.options.window_blend == WindowBlend::pin) ||
-                       (e.options.window_blend == WindowBlend::auto_ && !cond.has_guide);
+  const std::vector<Prompt> win_prompts = encode_window_prompts(e, s, codecs, cond, out);
+  s.wpacked = pack_windows(*src_encoded, s.eff, s.eff_pack, s.wplan, e.options.is_window_rope_global, win_prompts);
+  s.wpacked.base_request.dwd_adapter = e.options.dwd_adapter;
+  const int steps = std::max(1, int(s.wpacked.base_request.sigmas.size()) - 1);
+  s.window_schedule = resolve_window_schedule(e.options.window_blend, steps, cond.has_guide);
+  const std::string blend_label = format_window_blend(e.options.window_blend);
+  const int carry_tok =
+      s.window_schedule.seq_steps <= 0 ? 0
+      : (s.window_schedule.carry_tokens > 0 ? s.window_schedule.carry_tokens : s.wplan.overlap_t);
+  const int carry_f = carry_tok > 0 ? window_pixel_frames(carry_tok) : 0;
   log("context_window",
-      std::format("mode={} total_t={} ({}f) W={} ({}f) S={} O={} windows={} rope={} blend={}",
+      std::format("mode={} total_t={} ({}f) W={} ({}f) S={} O={} windows={} rope={} blend={} seq_steps={}/{} carry={}({}f)",
                   s.wplan.auto_windowed ? "auto" : "explicit", s.geometry.video_t, s.geometry.frames,
                   s.wplan.window_t, window_pixel_frames(s.wplan.window_t), s.wplan.stride_t, s.wplan.overlap_t,
                   s.wplan.windows.size(), e.options.is_window_rope_global ? "global" : "local",
-                  use_pin ? "pin" : "average"));
+                  blend_label, s.window_schedule.seq_steps, steps, carry_tok, carry_f));
   if (s.wplan.auto_windowed) {
     const double need_gb = double(s.wplan.est_single_pass_bytes) / double(std::size_t(1) << 30);
     const double bud_gb = double(eff_budget_bytes) / double(std::size_t(1) << 30);
@@ -837,29 +860,33 @@ void pack_dit_request(h3_engine& e, RenderState& s, Codecs& codecs, const Condit
     std::fprintf(stderr,
                  "tela: context windowing enabled (single-pass needs ~%.1f GiB > %.1f GiB VRAM budget; %zu windows of %df, blend=%s).%s%s\n",
                  need_gb, bud_gb, s.wplan.windows.size(), window_pixel_frames(s.wplan.window_t),
-                 use_pin ? "pin" : "average",
+                 blend_label.c_str(),
                  cond.has_guide ? "" : " Tip: separate per-window prompt beats with `||` (or `|`) so each window gets its own prompt.",
                  is_int4 ? " Lower --size/--frames or raise --vram-budget for single-pass."
                          : " Consider --quant dit=w4a8 with an INT4/W4A4 checkpoint (~11.8 GB) or lower --size/--frames for single-pass.");
   }
 
-  const std::vector<Prompt> win_prompts = encode_window_prompts(e, s, codecs, cond, out);
-  s.wpacked = pack_windows(*src_encoded, s.eff, s.eff_pack, s.wplan, e.options.is_window_rope_global, win_prompts);
-  s.wpacked.base_request.dwd_adapter = e.options.dwd_adapter;
   s.ctx_windows.reserve(s.wplan.windows.size());
+  int owned_v = 0, owned_a = 0;
   for (std::size_t wi = 0; wi < s.wplan.windows.size(); ++wi) {
     const auto& w = s.wplan.windows[wi];
-    int pin_v = 0, pin_a = 0;
-    if (use_pin && wi > 0) {
-      const auto& prev = s.wplan.windows[wi - 1];
-      pin_v = std::clamp(prev.video_begin + prev.video_len - w.video_begin, 0, w.video_len - 1);
+    int pin_v_beg = 0, pin_v_end = 0, pin_a_end = 0;
+    if (s.window_schedule.seq_steps > 0 && wi > 0) {
+      const int held_v = std::clamp(owned_v - w.video_begin, 0, w.video_len - 1);
+      const int carry_v = s.window_schedule.carry_tokens > 0
+                              ? std::min(held_v, s.window_schedule.carry_tokens)
+                              : held_v;
+      pin_v_beg = held_v - carry_v;
+      pin_v_end = held_v;
       if (w.audio_len > 0)
-        pin_a = std::clamp(prev.audio_begin + prev.audio_len - w.audio_begin, 0, w.audio_len - 1);
+        pin_a_end = std::clamp(owned_a - w.audio_begin, 0, w.audio_len - 1);
     }
+    owned_v = std::max(owned_v, w.video_begin + w.video_len);
+    owned_a = std::max(owned_a, w.audio_begin + w.audio_len);
     s.ctx_windows.push_back({std::move(s.wpacked.windows[wi].layout), std::move(s.wpacked.windows[wi].cond_video),
                              std::move(s.wpacked.windows[wi].cond_audio), w.video_begin, w.video_len,
                              w.audio_begin, w.audio_len, w.video_weights, w.audio_weights,
-                             std::move(s.wpacked.windows[wi].text), pin_v, pin_a});
+                             std::move(s.wpacked.windows[wi].text), pin_v_beg, pin_v_end, pin_a_end});
   }
   const auto& br = s.wpacked.base_request;
   s.request.video_t = br.video_t, s.request.video_h = br.video_h, s.request.video_w = br.video_w;
@@ -1001,12 +1028,15 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
     plan::Settings win_attn = s.eff_attn;
     win_attn.reuse_blocks = 0, win_attn.reuse_adaptive = false;
     if (win_attn.step_cache == plan::StepCache::reuse) win_attn.step_cache = plan::StepCache::off;
-    model::prepare(e.model, model::make_window_request(s.wpacked.base_request, s.ctx_windows), win_attn, 0, e.stream);
+    const int steps = std::max(1, int(s.wpacked.base_request.sigmas.size()) - 1);
+    model::prepare(e.model, model::make_window_request(s.wpacked.base_request, s.ctx_windows, s.window_schedule.seq_steps),
+                   win_attn, 0, e.stream);
     gpu::sync_setup(e.stream);
     out.restore_ms = since_ms(mark);
-    attach_progress(s.ctx_windows[0].layout.rows, std::max(1, int(s.wpacked.base_request.sigmas.size()) - 1));
+    attach_progress(s.ctx_windows[0].layout.rows, int(s.ctx_windows.size()) * steps);
     mark = Clock::now();
-    e.result = model::render_windowed(e.model, s.wpacked.base_request, s.ctx_windows, win_attn, e.stream);
+    e.result = model::render_windowed(e.model, s.wpacked.base_request, s.ctx_windows, win_attn, e.stream,
+                                      s.window_schedule.seq_steps);
   }
   out.sample_ms = since_ms(mark);
   if (hessian_cap) {

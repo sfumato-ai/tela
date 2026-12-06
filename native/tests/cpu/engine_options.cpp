@@ -245,12 +245,36 @@ int main() {
             "qkv-chunk parses through engine options");
     expect_rejected("qkv-chunk=100", "qkv-chunk");
     expect_rejected("step-cache=on", "step-cache");
-    require(base.window_blend == engine::WindowBlend::auto_ &&
-                parse({"window-blend=pin"}).window_blend == engine::WindowBlend::pin &&
-                parse({"window_blend=average"}).window_blend == engine::WindowBlend::average &&
-                parse({"window-blend=auto"}).window_blend == engine::WindowBlend::auto_,
-            "window-blend defaults to auto and accepts auto|average|pin");
-    expect_rejected("window-blend=bogus", "window-blend");
+    {
+      using engine::WindowBlend;
+      using engine::WindowBlendMode;
+      require(base.window_blend == WindowBlend{WindowBlendMode::auto_, -1, 0} &&
+                  parse({"window-blend=pin"}).window_blend == WindowBlend{WindowBlendMode::pin, -1, 0} &&
+                  parse({"window-blend=pin:full"}).window_blend == WindowBlend{WindowBlendMode::pin, -1, 0} &&
+                  parse({"window-blend=pin:auto"}).window_blend == WindowBlend{WindowBlendMode::pin, -1, 0} &&
+                  parse({"window-blend=pin:22"}).window_blend == WindowBlend{WindowBlendMode::pin, -1, 22} &&
+                  parse({"window_blend=average"}).window_blend == WindowBlend{WindowBlendMode::average, -1, 0} &&
+                  parse({"window-blend=auto"}).window_blend == WindowBlend{WindowBlendMode::auto_, -1, 0} &&
+                  parse({"window-blend=warmup"}).window_blend == WindowBlend{WindowBlendMode::warmup, -1, 0} &&
+                  parse({"window-blend=warmup:4"}).window_blend == WindowBlend{WindowBlendMode::warmup, 4, 0} &&
+                  parse({"window-blend=warmup:4:22"}).window_blend == WindowBlend{WindowBlendMode::warmup, 4, 22} &&
+                  parse({"window-blend=warmup:auto:22"}).window_blend == WindowBlend{WindowBlendMode::warmup, -1, 22} &&
+                  parse({"window-blend=warmup::22"}).window_blend == WindowBlend{WindowBlendMode::warmup, -1, 22},
+              "window-blend parses auto|average|pin[:carry]|warmup[:steps[:carry]]");
+      const engine::Options p22 = parse({"window-blend=pin:22"});
+      require(parse({"window-blend=pin"}, p22).window_blend == WindowBlend{WindowBlendMode::pin, -1, 0},
+              "h3_set window-blend=pin resets carry_frames from pin:22");
+      const engine::Options w4 = parse({"window-blend=warmup:4:22"});
+      require(parse({"window-blend=auto"}, w4).window_blend == WindowBlend{WindowBlendMode::auto_, -1, 0} &&
+                  parse({"reset=on"}, w4).window_blend == WindowBlend{WindowBlendMode::auto_, -1, 0},
+              "h3_set window-blend=auto and reset=on converge cleanly");
+      for (const char* bad_wb : {"window-blend=", "window-blend=bogus", "window-blend=average:4",
+                                 "window-blend=auto:1", "window-blend=pin:3", "window-blend=pin:22:extra",
+                                 "window-blend=warmup:0", "window-blend=warmup:-1", "window-blend=warmup:4:3",
+                                 "window-blend=warmup:4:5:extra"}) {
+        expect_rejected(bad_wb, "window-blend");
+      }
+    }
 
     const engine::Options two = parse({"lora=a", "lora=b:0.5:branch"});
     require(two.loras.size() == 2 && two.loras[0].path == "a" && two.loras[0].strength == 1.f && two.loras[0].apply == lora::Apply::fold &&

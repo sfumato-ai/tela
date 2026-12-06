@@ -324,6 +324,61 @@ int main() {
       }
     }
 
+    {
+      using engine::WindowBlend;
+      using engine::WindowBlendMode;
+      using engine::WindowSchedule;
+      check::require(engine::snap_carry_tokens(1) == 2 && engine::snap_carry_tokens(5) == 2 &&
+                         engine::snap_carry_tokens(22) == 7 && engine::snap_carry_tokens(39) == 12,
+                     "snap_carry_tokens snaps 5f->2, 22f->7, 39f->12");
+
+      const auto eq = [](WindowSchedule a, WindowSchedule b) {
+        return a.seq_steps == b.seq_steps && a.carry_tokens == b.carry_tokens;
+      };
+      check::require(eq(engine::resolve_window_schedule({WindowBlendMode::average, -1, 0}, 6, false), {0, 0}) &&
+                         eq(engine::resolve_window_schedule({WindowBlendMode::auto_, -1, 0}, 6, false), {6, 0}) &&
+                         eq(engine::resolve_window_schedule({WindowBlendMode::auto_, -1, 0}, 6, true), {0, 0}) &&
+                         eq(engine::resolve_window_schedule({WindowBlendMode::pin, -1, 0}, 6, false), {6, 0}) &&
+                         eq(engine::resolve_window_schedule({WindowBlendMode::pin, -1, 22}, 6, false), {6, 7}) &&
+                         eq(engine::resolve_window_schedule({WindowBlendMode::warmup, -1, 0}, 1, false), {1, 2}) &&
+                         eq(engine::resolve_window_schedule({WindowBlendMode::warmup, -1, 0}, 4, false), {3, 2}) &&
+                         eq(engine::resolve_window_schedule({WindowBlendMode::warmup, -1, 0}, 6, false), {4, 2}) &&
+                         eq(engine::resolve_window_schedule({WindowBlendMode::warmup, -1, 0}, 20, false), {14, 2}) &&
+                         eq(engine::resolve_window_schedule({WindowBlendMode::warmup, 10, 22}, 6, false), {6, 7}),
+                     "resolve_window_schedule covers all modes, guide flags, and step counts");
+
+      for (const auto& [total_t, win_f, ov_f, carry_tok] : std::vector<std::tuple<int, int, int, int>>{
+               {92, 124, 39, 2}, {92, 124, 39, 7}, {92, 124, 39, 0}, {77, 124, 90, 2}, {77, 124, 90, 12}}) {
+        const engine::WindowPlan wp = engine::plan_windows(total_t, 0, 0, win_f, ov_f, 0, 32, 32);
+        check::require(wp.is_windowed(), "schedule test plan is windowed");
+        int owned_v = 0, owned_a = 0, prev_owned_v = 0, prev_pin_beg = 0, prev_pin_end = 0;
+        for (std::size_t wi = 0; wi < wp.windows.size(); ++wi) {
+          const auto& w = wp.windows[wi];
+          int pin_beg = 0, pin_end = 0, pin_a = 0;
+          if (wi > 0) {
+            const int held_v = std::clamp(owned_v - w.video_begin, 0, w.video_len - 1);
+            const int cv = carry_tok > 0 ? std::min(held_v, carry_tok) : held_v;
+            pin_beg = held_v - cv;
+            pin_end = held_v;
+            if (w.audio_len > 0) pin_a = std::clamp(owned_a - w.audio_begin, 0, w.audio_len - 1);
+            const auto& prev = wp.windows[wi - 1];
+            const int prev_commit_v = std::clamp(prev_owned_v - prev.video_begin, 0, prev.video_len);
+            const int prev_valid_beg = prev_pin_end > prev_pin_beg ? (prev.video_begin + prev_pin_beg) : (prev.video_begin + prev_commit_v);
+            check::require(pin_beg % 5 == 0 && pin_beg >= 0 && pin_end < w.video_len,
+                           "pin_video_begin aligns mod 5 across regular and uneven final windows");
+            check::require(w.video_begin + pin_beg >= prev_valid_beg && w.video_begin + pin_end <= prev.video_begin + prev.video_len,
+                           "D2D carry pin stays strictly inside previous window valid span");
+            check::require(pin_a == 0, "audio_len==0 yields pin_audio_end==0 cleanly");
+            prev_owned_v = std::max(prev_owned_v, prev.video_begin + prev.video_len);
+          }
+          prev_pin_beg = pin_beg, prev_pin_end = pin_end;
+          owned_v = std::max(owned_v, w.video_begin + w.video_len);
+          owned_a = std::max(owned_a, w.audio_begin + w.audio_len);
+        }
+      }
+      std::printf("window warmup schedule: snap_carry_tokens, resolve_window_schedule, mod-5 & D2D containment ok\n");
+    }
+
     const auto file = check::data("p01/crush-05mp/request.safetensors");
     const Safetensors captured(file);
     const model::Request ref = engine::request::read(file);

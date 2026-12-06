@@ -106,7 +106,7 @@ std::size_t state_bytes(const Settings& settings, const layout::Layout& layout, 
 std::size_t scratch_bytes(const Settings& settings, const layout::Layout& layout, int heads);
 
 void begin(const Settings& settings, const layout::Layout& layout, const ModelDims& dims, Resources& resources,
-           void* state, cudaStream_t stream);
+           void* state, cudaStream_t stream, bool prepare_reblock = true);
 
 attn::Rows begin_block(const Settings& settings, const Position& at, Resources& resources, void* state,
                        __nv_bfloat16* h, cudaStream_t stream);

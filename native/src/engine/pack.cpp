@@ -604,6 +604,29 @@ int snap_window_tokens(int frames) {
   return 5 * j + 2;
 }
 
+int snap_carry_tokens(int frames) {
+  const int j = std::max(0, (frames - 5 + 8) / 17);
+  return 5 * j + 2;
+}
+
+WindowSchedule resolve_window_schedule(const WindowBlend& blend, int steps, bool has_guide) {
+  const int n = std::max(0, steps);
+  switch (blend.mode) {
+    case WindowBlendMode::average:
+      return {0, 0};
+    case WindowBlendMode::pin:
+      return {n, blend.carry_frames > 0 ? snap_carry_tokens(blend.carry_frames) : 0};
+    case WindowBlendMode::warmup: {
+      const int auto_k = n <= 1 ? n : (n - std::max(1, n / 3));
+      const int k = blend.seq_steps > 0 ? std::min(blend.seq_steps, n) : auto_k;
+      return {k, snap_carry_tokens(blend.carry_frames > 0 ? blend.carry_frames : 5)};
+    }
+    case WindowBlendMode::auto_:
+      return has_guide ? WindowSchedule{0, 0} : WindowSchedule{n, 0};
+  }
+  return {0, 0};
+}
+
 int window_pixel_frames(int latent_t) {
   if (latent_t <= 2) return 5;
   return (latent_t - 2) / 5 * 17 + 5;

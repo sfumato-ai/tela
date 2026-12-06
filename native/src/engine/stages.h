@@ -92,6 +92,14 @@ struct Encoded {
 
 enum class AudioMode : std::uint8_t { forced, generate, none };
 enum class DiffDiffusion : std::uint8_t { auto_, on, off };
+enum class WindowBlendMode : std::uint8_t { auto_, average, pin, warmup };
+
+struct WindowBlend {
+  WindowBlendMode mode = WindowBlendMode::auto_;
+  int seq_steps = -1;
+  int carry_frames = 0;
+  bool operator==(const WindowBlend&) const = default;
+};
 
 struct MaskSpec {
   std::filesystem::path path;

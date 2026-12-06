@@ -22,7 +22,6 @@ inline constexpr std::string_view k_ostris_image_vae_file = "ostris_h3_image_vae
 inline constexpr std::string_view k_minimax_image_vae_file = "minimax_h3_image_vae_fp16.safetensors";
 
 enum class PreviewMode : std::uint8_t { auto_, on, off };
-enum class WindowBlend : std::uint8_t { auto_, average, pin };
 
 struct Options {
   std::filesystem::path checkpoint;
@@ -48,7 +47,7 @@ struct Options {
   int window_frames = 0;
   int window_overlap = 0;
   bool is_window_rope_global = false;
-  WindowBlend window_blend = WindowBlend::auto_;
+  WindowBlend window_blend{};
   PreviewMode preview = PreviewMode::auto_;
   float cfg_scale = 0.0f;
   std::string prompt_neg;
