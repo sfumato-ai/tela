@@ -150,7 +150,15 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
   if (has_guide && g.frames >= 5) {
     if (settings.is_remake) {
       g.guide_frames = g.frames;
-      g.guide_width = g.guide_feed_width = g.width, g.guide_height = g.guide_feed_height = g.height;
+      if (settings.has_explicit_guide_megapixels) {
+        if (!std::isfinite(settings.guide_megapixels) || settings.guide_megapixels <= 0)
+          refuse("guide_megapixels must be positive");
+        const auto [gw, gh] = fit_mp(g.width, g.height, settings.guide_megapixels, canvas_multiple);
+        g.guide_width = g.guide_feed_width = std::max(canvas_multiple, gw);
+        g.guide_height = g.guide_feed_height = std::max(canvas_multiple, gh);
+      } else {
+        g.guide_width = g.guide_feed_width = g.width, g.guide_height = g.guide_feed_height = g.height;
+      }
     } else {
       g.guide_frames = clip_frames(std::min(in.guide_frames, g.frames));
       std::tie(g.guide_feed_width, g.guide_feed_height) = fit_mp(in.guide_width, in.guide_height, settings.guide_megapixels, feed_multiple);

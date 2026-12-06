@@ -84,6 +84,7 @@ struct PackSettings {
   float shift_video = model::shift_video, shift_audio = model::shift_audio;
   double megapixels = 0.92;
   double guide_megapixels = 0.23;
+  bool has_explicit_guide_megapixels = false;
   std::optional<double> sheet_megapixels;
   float visual_aug = 0.999f, audio_aug = 1.f;
   AudioMode audio_mode = AudioMode::forced;

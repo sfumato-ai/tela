@@ -360,7 +360,10 @@ bool apply_sampling_option(Options& options, std::string_view key, std::string_v
       options.pack.knots.clear();
     options.pack.shift_video = sv, options.pack.shift_audio = sa;
   } else if (key == "megapixels") { options.pack.megapixels = positive<double>(key, value, value); options.has_explicit_megapixels = true; }
-  else if (key == "guide-megapixels") options.pack.guide_megapixels = positive<double>(key, value, value);
+  else if (key == "guide-megapixels") {
+    options.pack.guide_megapixels = positive<double>(key, value, value);
+    options.pack.has_explicit_guide_megapixels = true;
+  }
   else if (key == "sheet-megapixels") options.pack.sheet_megapixels = positive<double>(key, value, value);
   else if (key == "ref-tokens") apply_ref_tokens(options, key, value);
   else if (key == "ref-mask") {

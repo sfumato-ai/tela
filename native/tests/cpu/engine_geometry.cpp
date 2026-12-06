@@ -124,7 +124,26 @@ int main() {
       h3_inputs r_port = r_in;
       r_port.guide_width = 1080, r_port.guide_height = 1920;
       const engine::Geometry rg_p = engine::geometry(r_port, rs);
-      check::require(rg_p.width == 480 && rg_p.height == 832, "remake portrait 9:16 canvas (480x832)");
+      check::require(rg_p.width == 480 && rg_p.height == 832 && rg_p.guide_width == 480 && rg_p.guide_height == 832,
+                     "remake portrait 9:16 canvas (480x832) defaults to 1:1 guide");
+
+      engine::PackSettings rs_g = rs;
+      rs_g.megapixels = 0.57;
+      const engine::Geometry rg_11 = engine::geometry(r_in, rs_g);
+      check::require(rg_11.width == 1024 && rg_11.height == 576 && rg_11.guide_width == 1024 && rg_11.guide_height == 576,
+                     "remake 0.57mp defaults to 1:1 guide (1024x576)");
+      rs_g.guide_megapixels = 0.28;
+      rs_g.has_explicit_guide_megapixels = true;
+      const engine::Geometry rg_028 = engine::geometry(r_in, rs_g);
+      check::require(rg_028.width == 1024 && rg_028.height == 576 && rg_028.guide_width == 736 && rg_028.guide_height == 416 &&
+                         rg_028.guide_feed_width == 736 && rg_028.guide_feed_height == 416,
+                     "remake explicit guide_megapixels=0.28 scales guide to 736x416");
+      const engine::Geometry rg_028_p = engine::geometry(r_port, rs_g);
+      check::require(rg_028_p.width == 576 && rg_028_p.height == 1024 && rg_028_p.guide_width == 416 && rg_028_p.guide_height == 736,
+                     "remake portrait explicit guide_megapixels=0.28 scales guide to 416x736");
+      rs_g.guide_megapixels = 0.0;
+      check::require(check::error_of([&] { (void)engine::geometry(r_in, rs_g); }).find("guide_megapixels") != std::string::npos,
+                     "remake rejects non-positive explicit guide_megapixels");
 
       rs.pins = {0, 45};
       const engine::Geometry rg_pins = engine::geometry(r_in, rs);
