@@ -35,6 +35,7 @@ struct AudioRef {
 struct Prompt {
   std::vector<__nv_bfloat16> states;
   std::vector<std::uint8_t> tags;
+  std::vector<std::uint8_t> keep;
 
   std::vector<float> attn_l24;
   std::vector<float> attn_l40;

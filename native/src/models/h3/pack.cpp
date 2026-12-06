@@ -100,6 +100,16 @@ int count_kept(std::span<const std::uint8_t> keep) {
   return int(std::count_if(keep.begin(), keep.end(), [](std::uint8_t v) { return v != 0; }));
 }
 
+int presented_rows(const Prompt& p) { return p.keep.empty() ? int(p.tags.size()) : int(p.keep.size()); }
+
+void append_text_positions(std::vector<double>& positions, const Prompt& p) {
+  if (!p.keep.empty() && (count_kept(p.keep) != int(p.tags.size()) || !p.keep.back()))
+    fail("pack: the prompt keep mask must keep one row per tag and its last row");
+  const int rows = presented_rows(p);
+  for (int i = 0; i < rows; ++i)
+    if (p.keep.empty() || p.keep[i]) positions.insert(positions.end(), {double(i), 0., 0.});
+}
+
 struct Sequence {
   std::vector<Segment> segments;
   std::vector<double> positions;
@@ -109,9 +119,9 @@ struct Sequence {
     segments.push_back({rows, rows + n, kind, t, h, w, sparse});
     rows += n;
   }
-  void text(int n) {
-    add(Kind::text, n, 0, 0, 0);
-    for (int i = 0; i < n; ++i) positions.insert(positions.end(), {double(i), 0., 0.});
+  void text(const Prompt& p) {
+    add(Kind::text, int(p.tags.size()), 0, 0, 0);
+    append_text_positions(positions, p);
   }
   void emit_video_positions(int t, const Frame& f, double cursor, std::span<const std::uint8_t> keep) {
     double span_sum = 0;
@@ -337,7 +347,7 @@ struct PackedGuide {
 };
 
 struct SequenceSlice {
-  const std::vector<std::uint8_t>& prompt_tags;
+  const Prompt& prompt;
   std::span<const PackedKeyframe> keyframes;
   std::span<const Sheet> sheets;
   const std::vector<std::vector<float>>& sheet_rows;
@@ -365,10 +375,10 @@ double refmod_time_span(const PackedRefMod& rm) {
 }
 
 PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
-  const int text_rows = int(s.prompt_tags.size());
+  const int text_rows = presented_rows(s.prompt);
   Sequence seq;
   std::vector<float> cond_video, cond_audio;
-  seq.text(text_rows);
+  seq.text(s.prompt);
 
   double sheets_cursor = double(text_rows);
   std::vector<double> guide_cursors;
@@ -459,7 +469,7 @@ PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
   if (s.audio_t > 0) seq.audio(Kind::audio, s.audio_t, target_cursor, s.target.col_at.front(), s.target.col_at.back());
   seq.video(Kind::video, s.video_t, s.target, target_cursor);
 
-  return {layout::regroup(seq.segments, seq.positions, s.prompt_tags), std::move(cond_video), std::move(cond_audio)};
+  return {layout::regroup(seq.segments, seq.positions, s.prompt.tags), std::move(cond_video), std::move(cond_audio)};
 }
 
 std::vector<std::vector<float>> build_refmod_rows(std::span<const RefModBlock> refmods, float visual_aug,
@@ -616,7 +626,7 @@ model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSetting
     packed_kfs.push_back({e.keyframes[i].frame_index, e.keyframes[i].t, kf_rows[i]});
 
   const SequenceSlice base_slice{
-      .prompt_tags = e.prompt.tags,
+      .prompt = e.prompt,
       .keyframes = packed_kfs,
       .sheets = sheets,
       .sheet_rows = sheet_rows,
@@ -816,7 +826,7 @@ PackedWindow pack_single_window(const WindowPackShared& sh, const Window& win, c
   }
 
   PackedSequence packed = build_sequence({
-      .prompt_tags = win_prompt.tags, .keyframes = win_keyframes, .sheets = sh.sheets, .sheet_rows = sh.sheet_rows,
+      .prompt = win_prompt, .keyframes = win_keyframes, .sheets = sh.sheets, .sheet_rows = sh.sheet_rows,
       .target = sh.target, .video_t = win.video_len, .audio_t = win.audio_len,
       .guides = win_guides,
       .standalone_audio_t = (!sh.has_guide && sh.ref_audio_total_t > 0) ? win.ref_audio_len : 0,
@@ -1008,8 +1018,12 @@ layout::Layout build_uncond_layout(const layout::Layout& cond_layout, const Prom
   const int neg_rows = int(prompt_neg.tags.size());
   if (neg_rows <= 0 || prompt_neg.states.size() != std::size_t(neg_rows) * model::text_dim)
     fail("build_uncond_layout: negative prompt needs positive rows and 5120-wide states");
-  const int cond_text_rows = cond_layout.segments.front().end - cond_layout.segments.front().begin;
-  const double delta_t = double(neg_rows - cond_text_rows);
+  const Segment& cond_text = cond_layout.segments.front();
+  const int cond_text_rows = cond_text.end - cond_text.begin;
+  double cond_text_last = -1.0;
+  for (int r = cond_text.begin; r < cond_text.end; ++r)
+    cond_text_last = std::max(cond_text_last, cond_layout.positions[std::size_t(cond_layout.engine_row[r]) * 3]);
+  const double delta_t = double(presented_rows(prompt_neg) - (int(cond_text_last) + 1));
 
   std::vector<Segment> segments;
   segments.reserve(cond_layout.segments.size());
@@ -1018,7 +1032,7 @@ layout::Layout build_uncond_layout(const layout::Layout& cond_layout, const Prom
   positions.reserve(std::size_t(new_total) * 3);
 
   segments.push_back({0, neg_rows, Kind::text, 0, 0, 0, false});
-  for (int i = 0; i < neg_rows; ++i) positions.insert(positions.end(), {double(i), 0.0, 0.0});
+  append_text_positions(positions, prompt_neg);
 
   int row_cursor = neg_rows;
   for (std::size_t si = 1; si < cond_layout.segments.size(); ++si) {

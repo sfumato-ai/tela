@@ -680,16 +680,34 @@ std::vector<std::uint8_t> build_clip_vkeep(const Clip& clip, const Tokens& t, in
   return out;
 }
 
-std::vector<std::uint8_t> filter_tags(const Tokens& t, std::span<const std::uint8_t> vision_keep) {
-  if (vision_keep.empty()) return t.tags;
-  std::vector<std::uint8_t> out;
-  out.reserve(t.tags.size());
+struct KeptRows {
+  std::vector<std::uint8_t> tags;
+  std::vector<std::uint8_t> keep;
+};
+
+KeptRows filter_rows(const Tokens& t, std::span<const std::uint8_t> vision_keep) {
+  if (vision_keep.empty()) return {t.tags, {}};
+  KeptRows out;
+  out.tags.reserve(t.tags.size());
+  out.keep.reserve(t.tags.size());
   walk_tokens(
       t, vision_keep,
       [&](std::size_t r, bool keep) {
-        if (keep) out.push_back(t.tags[r]);
+        out.keep.push_back(keep ? 1 : 0);
+        if (keep) out.tags.push_back(t.tags[r]);
       },
-      [&](std::size_t r) { out.push_back(t.tags[r]); });
+      [&](std::size_t r) {
+        out.keep.push_back(1);
+        out.tags.push_back(t.tags[r]);
+      });
+  return out;
+}
+
+std::vector<std::uint8_t> join_keep(const KeptRows& prefix, const KeptRows& clip) {
+  if (prefix.keep.empty() && clip.keep.empty()) return {};
+  std::vector<std::uint8_t> out = prefix.keep.empty() ? std::vector<std::uint8_t>(prefix.tags.size(), 1) : prefix.keep;
+  if (clip.keep.empty()) out.insert(out.end(), clip.tags.size(), 1);
+  else out.insert(out.end(), clip.keep.begin(), clip.keep.end());
   return out;
 }
 
@@ -1570,7 +1588,7 @@ Batch encode_multimodal(Encoder& e, const Tokens& head, std::span<const Picture>
   const std::int32_t vision_end_id = e.tokenizer.special_id("<|vision_end|>");
   const std::vector<std::uint8_t> prefix_vkeep =
       sheets.empty() ? std::vector<std::uint8_t>{} : build_prefix_vkeep(sheets, head, cfg.spatial_merge);
-  const std::vector<std::uint8_t> prefix_tags = filter_tags(head, prefix_vkeep);
+  const KeptRows prefix_kept = filter_rows(head, prefix_vkeep);
   std::vector<std::int32_t> prefix_vrows;
   kept_vision_meta(head, prefix_vkeep, vision_end_id, 0, prefix_vrows);
 
@@ -1583,23 +1601,23 @@ Batch encode_multimodal(Encoder& e, const Tokens& head, std::span<const Picture>
                           cached->vision_keep == prefix_vkeep && cached->grids == head_grids &&
                           cached->pixel_digest == head_digest);
   if (!sheets.empty() && is_cached) out.prefix = std::move(*cached);
-  out.prefix.rows = int(prefix_tags.size());
+  out.prefix.rows = int(prefix_kept.tags.size());
   out.prefix.ids = head.ids;
-  out.prefix.tags = prefix_tags;
+  out.prefix.tags = prefix_kept.tags;
   out.prefix.vision_keep = prefix_vkeep;
   out.prefix.grids = head_grids;
   out.prefix.pixel_digest = head_digest;
 
   std::vector<std::vector<std::uint8_t>> clip_vkeeps;
-  std::vector<std::vector<std::uint8_t>> clip_tags;
+  std::vector<KeptRows> clip_kept;
   clip_vkeeps.reserve(clips.size());
-  clip_tags.reserve(clips.size());
+  clip_kept.reserve(clips.size());
   int widest = 0;
   bool any_capture = false;
   for (std::size_t i = 0; i < clips.size(); ++i) {
     clip_vkeeps.push_back(build_clip_vkeep(clips[i], clip_tokens[i], cfg.spatial_merge));
-    clip_tags.push_back(filter_tags(clip_tokens[i], clip_vkeeps.back()));
-    widest = std::max(widest, int(clip_tags.back().size()));
+    clip_kept.push_back(filter_rows(clip_tokens[i], clip_vkeeps.back()));
+    widest = std::max(widest, int(clip_kept.back().tags.size()));
     any_capture = any_capture || clips[i].capture_saliency;
   }
   EmbedReader embeds(e);
@@ -1624,7 +1642,7 @@ Batch encode_multimodal(Encoder& e, const Tokens& head, std::span<const Picture>
                        &prompt_begin);
       s.capture_saliency = true;
       s.capture_prompt_begin = prompt_begin;
-      s.capture_clip_rows = int(clip_tags[first].size());
+      s.capture_clip_rows = int(clip_kept[first].tags.size());
     }
     const bool need_kv = save_prefix || (first + step < clips.size());
     const PassOut pass = run_pass(e, e.arena, s, out.prefix.rows, out.prefix.kv, need_kv, false, stream);
@@ -1636,9 +1654,10 @@ Batch encode_multimodal(Encoder& e, const Tokens& head, std::span<const Picture>
       p.states = out.prefix.states;
       p.tags = out.prefix.tags;
       const auto begin = pass.states.begin() + std::size_t(s.prefix_rows + s.segments[k]) * cfg.hidden;
-      const std::size_t kept_n = clip_tags[c].size();
+      const std::size_t kept_n = clip_kept[c].tags.size();
       p.states.insert(p.states.end(), begin, begin + kept_n * cfg.hidden);
-      p.tags.insert(p.tags.end(), clip_tags[c].begin(), clip_tags[c].end());
+      p.tags.insert(p.tags.end(), clip_kept[c].tags.begin(), clip_kept[c].tags.end());
+      p.keep = join_keep(prefix_kept, clip_kept[c]);
       if (clips[c].capture_saliency && k == 0) {
         p.attn_l24 = pass.attn_l24;
         p.attn_l40 = pass.attn_l40;
