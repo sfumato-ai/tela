@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# 1-command NVIDIA Nsight Systems profiler for tela.
-# Usage: scripts/profile_nsys.sh [-o <report_prefix>] -- tela [args...]
 set -euo pipefail
 
 OUT="tela_profile"
@@ -32,6 +30,7 @@ fi
 echo "==> Capturing Nsight Systems trace to ${OUT}.nsys-rep" >&2
 "$NSYS" profile \
   --trace=cuda,nvtx,osrt \
+  --cuda-graph-trace=node \
   --cuda-memory-usage=true \
   --force-overwrite=true \
   -o "$OUT" \
