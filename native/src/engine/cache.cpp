@@ -94,7 +94,7 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
   Sha256 pr;
   pr.update_len_str(identity_).update_val(is_remake).update_len_str(in.prompt).update_val(has_soundtrack)
     .update_val(g.width).update_val(g.height).update_val(g.frames);
-  if (g.is_remake) pr.update_val(pics.size());
+  if (g.is_remake) pr.update_val(pics.size() + std::size_t(g.visual_refmod_count));
   else pr.update_val(wanted[sheet]).update_val(wanted[guide]).update_val(wanted[keyframes]);
   wanted[prompt] = pr.digest();
   return wanted;

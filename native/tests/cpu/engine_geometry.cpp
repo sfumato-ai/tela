@@ -162,7 +162,18 @@ int main() {
                      "remake rejects guide shorter than requested frames");
       check::require(check::error_of([&] { (void)engine::geometry(r_in, rs, &kf_first); }).find("--pins") != std::string::npos,
                      "remake rejects mixing with --first-frame");
-      std::printf("remake geometry: 0.38mp canvas, sheet scaling, silent audio, and pin guards ok\n");
+
+      h3_inputs r_no_pic = r_in;
+      r_no_pic.sheets = nullptr, r_no_pic.sheet_count = 0;
+      check::require(check::error_of([&] { (void)engine::geometry(r_no_pic, rs); }).find("--refmod") != std::string::npos,
+                     "remake with 0 sheets and 0 visual refmods refuses mentioning --refmod");
+      engine::PackSettings rs_rm = rs;
+      rs_rm.visual_refmod_count = 1;
+      const engine::Geometry rg_rm = engine::geometry(r_no_pic, rs_rm);
+      check::require(rg_rm.is_remake && rg_rm.sheets.empty() && rg_rm.visual_refmod_count == 1 &&
+                         rg_rm.width == 832 && rg_rm.height == 480 && rg_rm.guide_frames == 90,
+                     "remake accepts guide + visual refmod with 0 raw PNG sheets");
+      std::printf("remake geometry: 0.38mp canvas, sheet scaling, silent audio, refmod, and pin guards ok\n");
     }
 
     const fs::path rows_file = check::data("S1-01/published/rows.json");

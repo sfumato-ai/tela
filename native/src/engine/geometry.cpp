@@ -93,15 +93,18 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
       refuse("sheet " + std::to_string(i + 1) + " megapixels must be non-negative");
   }
   if (in.frames < 0) refuse("frames must be non-negative");
+  const int visual_refmod_count = std::max(0, settings.visual_refmod_count);
   if (settings.is_remake) {
     if (!has_guide) refuse("remake mode requires a guide video (--ref <video.mp4>)");
-    if (pics.empty()) refuse("remake mode requires at least one reference image (--ref <image.png>)");
+    if (pics.size() + std::size_t(visual_refmod_count) == 0)
+      refuse("remake mode requires at least one reference image (--ref <image.png> or --refmod <name>)");
     if (in.frames == 1) refuse("remake mode requires video generation (--frames >= 5)");
     if (has_first || has_last) refuse("remake mode uses --pins instead of --first-frame/--last-frame");
   }
 
   Geometry g;
   g.is_remake = settings.is_remake;
+  g.visual_refmod_count = visual_refmod_count;
   if (in.frames == 1) {
     g.frames = 1;
   } else if (in.frames > 1) {

@@ -499,7 +499,7 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     text_encoder::Clip clip;
     clip.prompt = in.prompt;
     clip.has_soundtrack = false;
-    clip.prefix_segments = remake_prefix_segments(g.frames, pics.size());
+    clip.prefix_segments = remake_prefix_segments(g.frames, pics.size() + std::size_t(g.visual_refmod_count));
     log("text_encoder", "mode=remake_text_only");
     text_encoder::Encoder& enc = impl_->ensure_text();
     text_encoder::Batch batch =

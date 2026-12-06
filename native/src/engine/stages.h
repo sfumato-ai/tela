@@ -114,6 +114,7 @@ struct PackSettings {
   AudioMode audio_mode = AudioMode::forced;
   bool is_image_model = false;
   bool is_remake = false;
+  int visual_refmod_count = 0;
   std::vector<int> pins;
   float keyframe_until = 0.f;
   float denoise = 1.f;
@@ -136,6 +137,7 @@ struct Geometry {
   bool has_first_frame = false;
   bool has_last_frame = false;
   bool is_remake = false;
+  int visual_refmod_count = 0;
   std::vector<int> pins;
   int sound_cut = 0, sound_samples = 0;
   int reference_t = 0, reference_offset = 0;

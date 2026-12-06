@@ -12,6 +12,7 @@
 #include "engine/request.h"
 #include "engine/stages.h"
 #include "kernels/linear/calibrate_int4.h"
+#include "models/common/sampler.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/hessian_h3.h"
 #include "models/h3/dit_sampler.h"
@@ -179,10 +180,13 @@ Options resolved(Options options) {
   for (lora::File& file : options.loras) file.path = resolve(file.path, options.models, "loras");
   for (refmod::Spec& rm : options.refmods) rm.path = refmod::resolve_path(rm.path.string(), options.models);
   if (!options.codec_opsd.lora.empty()) options.codec_opsd.lora = resolve(options.codec_opsd.lora, options.models, "loras");
+  const char* schedule_source = "explicit --knots";
   if (options.pack.knots.empty()) {
     if (options.pack.sampler == model::Sampler::piflow) {
+      schedule_source = "--steps + --shift";
       options.pack.knots = piflow_sigmas(options.steps > 0 ? options.steps : 4, options.pack.shift_video);
     } else if (options.steps > 0) {
+      schedule_source = "--steps + --shift";
       options.pack.knots.reserve(std::size_t(options.steps) + 1);
       const float s = options.pack.shift_video;
       for (int i = 0; i < options.steps; ++i) {
@@ -191,8 +195,16 @@ Options resolved(Options options) {
       }
       options.pack.knots.push_back(0.f);
     } else {
+      schedule_source = "default";
       options.pack.knots = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
     }
+  }
+  if (options.pack.knots.size() >= 2) {
+    const float sv = options.pack.shift_video, sa = options.pack.shift_audio;
+    const float s0 = options.pack.knots[0], s1 = options.pack.knots[1];
+    log("schedule", std::format("source={} steps={} shift={:g}/{:g} s0=({:.4f},{:.4f}) s1=({:.4f},{:.4f})",
+                                schedule_source, options.pack.knots.size() - 1, sv, sa,
+                                s0, model::shift_sigma(s0, sv, sa), s1, model::shift_sigma(s1, sv, sa)));
   }
   return options;
 }
@@ -592,6 +604,7 @@ struct RenderState {
   std::vector<std::uint8_t> canvas_render_rgb;
   std::vector<float> canvas_render_mask;
   Canvas encoded_canvas;
+  std::vector<RefModBlock> refmod_blocks;
   int canvas_frames = 0, canvas_w = 0, canvas_h = 0;
   std::string name = "render";
   double prompt_ms = 0, sheet_ms = 0, guide_ms = 0, sound_ms = 0, keyframe_ms = 0;
@@ -781,13 +794,12 @@ std::vector<RefModBlock> load_refmod_blocks(std::span<const refmod::Spec> specs,
 void pack_dit_request(h3_engine& e, RenderState& s, Codecs& codecs, const ConditioningResult& cond,
                       std::size_t eff_budget_bytes, h3_outputs& out) {
   const auto mark = Clock::now();
-  const bool allow_audio = e.model.weights.has_audio && s.eff_pack.audio_mode != AudioMode::none && s.geometry.frames > 1;
   std::optional<Encoded> augmented;
   const Encoded* src_encoded = &cond.source();
-  if (s.has_canvas || !e.options.refmods.empty()) {
+  if (s.has_canvas || !s.refmod_blocks.empty()) {
     augmented = cond.source();
     if (s.has_canvas) augmented->canvas = s.encoded_canvas;
-    if (!e.options.refmods.empty()) augmented->refmods = load_refmod_blocks(e.options.refmods, allow_audio);
+    if (!s.refmod_blocks.empty()) augmented->refmods = s.refmod_blocks;
     src_encoded = &*augmented;
   }
   if (!s.wplan.is_windowed()) {
@@ -869,6 +881,14 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     }
   }
   prepare_canvas_inputs(e, s);
+  if (!e.options.refmods.empty()) {
+    const bool allow_audio =
+        e.model.weights.has_audio && s.eff_pack.audio_mode != AudioMode::none && s.eff.frames != 1;
+    s.refmod_blocks = load_refmod_blocks(e.options.refmods, allow_audio);
+    s.eff_pack.visual_refmod_count = int(std::count_if(
+        s.refmod_blocks.begin(), s.refmod_blocks.end(),
+        [](const RefModBlock& b) { return b.kind != refmod::Kind::audio; }));
+  }
   if (!s.eff_pack.pins.empty()) s.keyframes.pinned = input_sheets(s.eff);
   s.geometry = engine::geometry(s.eff, s.eff_pack, s.keyframes.empty() ? nullptr : &s.keyframes);
   if (s.geometry.frames == 1) {

@@ -457,6 +457,15 @@ std::vector<std::vector<float>> build_cond_rows(std::span<const Item> items, flo
   return out;
 }
 
+PackSettings effective_pack_settings(const PackSettings& settings, std::span<const RefModBlock> refmods) {
+  if (settings.visual_refmod_count > 0 || refmods.empty()) return settings;
+  PackSettings out = settings;
+  out.visual_refmod_count = int(std::count_if(
+      refmods.begin(), refmods.end(),
+      [](const RefModBlock& rm) { return rm.kind != refmod::Kind::audio; }));
+  return out;
+}
+
 h3_inputs inputs_with_keyframe_canvas(const h3_inputs& inputs, const Encoded& e) {
   h3_inputs out = inputs;
   if (out.width == 0 && out.height == 0 && !e.keyframes.empty()) {
@@ -518,7 +527,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
 
 model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSettings& settings) {
   const h3_inputs eff_inputs = inputs_with_keyframe_canvas(inputs, e);
-  const Geometry g = geometry(eff_inputs, settings);
+  const Geometry g = geometry(eff_inputs, effective_pack_settings(settings, e.refmods));
   check_pieces(e, g, settings.audio_mode);
   check_knots(settings.knots, "pack");
 
@@ -823,7 +832,7 @@ WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const 
                                const WindowPlan& plan, bool is_window_rope_global,
                                std::span<const Prompt> window_prompts) {
   const h3_inputs eff_inputs = inputs_with_keyframe_canvas(inputs, e);
-  const Geometry g = geometry(eff_inputs, settings);
+  const Geometry g = geometry(eff_inputs, effective_pack_settings(settings, e.refmods));
   check_pieces(e, g, settings.audio_mode);
   check_knots(settings.knots, "pack_windows");
   if (plan.windows.empty()) fail("pack_windows: empty window plan");

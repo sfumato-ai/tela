@@ -285,7 +285,42 @@ int main() {
         check::require(check::error_of([&] { (void)engine::pack_windows(rm_e, rm_in, rm_s, wp2, false); })
                                .find("keyframe-until") != std::string::npos,
                        "pack_windows fails fast when windowed + keyframe_until > 0 with keyframes");
-        std::printf("remake pack: guide->sheets order, silent audio, pins, CFG uncond no_kf, windowed guard ok\n");
+
+        engine::PackSettings rm_only_s = rm_s;
+        rm_only_s.pins.clear();
+        rm_only_s.keyframe_until = 0.f;
+        h3_inputs rm_only_in = rm_in;
+        rm_only_in.sheets = nullptr, rm_only_in.sheet_count = 0;
+        engine::Encoded rm_only_e;
+        rm_only_e.prompt = rm_e.prompt;
+        rm_only_e.guide = rm_e.guide;
+        rm_only_e.sound = rm_e.sound;
+        rm_only_e.refmods.push_back({refmod::Kind::image, 1, 30, 44, std::vector<float>(std::size_t(24) * 30 * 44, 0.25f)});
+        const model::Request r_rm_only = engine::pack(rm_only_e, rm_only_in, rm_only_s);
+        check::require(r_rm_only.layout.segments.size() == 5 &&
+                           r_rm_only.layout.segments[0].kind == Kind::text &&
+                           r_rm_only.layout.segments[1].kind == Kind::ref_img && r_rm_only.layout.segments[1].t == rg.video_t &&
+                           r_rm_only.layout.segments[2].kind == Kind::ref_img && r_rm_only.layout.segments[2].t == 1 &&
+                           r_rm_only.layout.segments[3].kind == Kind::audio &&
+                           r_rm_only.layout.segments[4].kind == Kind::video,
+                       "remake refmod-only segment order is [text, guide, refmod, audio, video]");
+        const int rm_g_row = r_rm_only.layout.engine_row[r_rm_only.layout.segments[1].begin];
+        const int rm_img_row = r_rm_only.layout.engine_row[r_rm_only.layout.segments[2].begin];
+        const int rm_tgt_row = r_rm_only.layout.engine_row[r_rm_only.layout.segments[4].begin];
+        const double rm_g_t = r_rm_only.layout.positions[std::size_t(rm_g_row) * 3];
+        const double rm_img_t = r_rm_only.layout.positions[std::size_t(rm_img_row) * 3];
+        const double rm_tgt_t = r_rm_only.layout.positions[std::size_t(rm_tgt_row) * 3];
+        check::require(std::abs(rm_g_t - 30.0) < 1e-9 &&
+                           std::abs(rm_img_t - got_sh1_t) < 1e-9 &&
+                           std::abs(rm_tgt_t - (rm_img_t + 1.0)) < 1e-9,
+                       "remake refmod-only RoPE cursors place visual refmod at guide_end and target at +1");
+
+        engine::Encoded rm_audio_only = rm_only_e;
+        rm_audio_only.refmods = {{refmod::Kind::audio, 16, 0, 0, std::vector<float>(std::size_t(64) * 16, 0.1f)}};
+        check::require(check::error_of([&] { (void)engine::pack(rm_audio_only, rm_only_in, rm_only_s); })
+                           .find("--refmod") != std::string::npos,
+                       "remake refuses audio-only refmod when 0 raw PNG sheets are passed");
+        std::printf("remake pack: guide->sheets order, refmod-only, silent audio, pins, CFG uncond no_kf, windowed guard ok\n");
       }
     }
 
