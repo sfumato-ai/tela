@@ -93,8 +93,15 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
       refuse("sheet " + std::to_string(i + 1) + " megapixels must be non-negative");
   }
   if (in.frames < 0) refuse("frames must be non-negative");
+  if (settings.is_remake) {
+    if (!has_guide) refuse("remake mode requires a guide video (--ref <video.mp4>)");
+    if (pics.empty()) refuse("remake mode requires at least one reference image (--ref <image.png>)");
+    if (in.frames == 1) refuse("remake mode requires video generation (--frames >= 5)");
+    if (has_first || has_last) refuse("remake mode uses --pins instead of --first-frame/--last-frame");
+  }
 
   Geometry g;
+  g.is_remake = settings.is_remake;
   if (in.frames == 1) {
     g.frames = 1;
   } else if (in.frames > 1) {
@@ -102,10 +109,22 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
   } else {
     g.frames = has_guide ? clip_frames(in.guide_frames) : 73;
   }
+  if (settings.is_remake && in.guide_frames < g.frames)
+    refuse("remake guide has " + std::to_string(in.guide_frames) + " frames, " + std::to_string(g.frames) + " needed");
   if ((has_first || has_last) && g.frames < 5)
     refuse("first_frame and last_frame require video generation (--frames >= 5)");
-  if ((has_first || has_last) && (has_guide || !pics.empty()))
-    refuse("first_frame and last_frame cannot be combined with ref images or guide video");
+  if ((has_first || has_last) && (has_guide || !pics.empty() || !settings.pins.empty()))
+    refuse("first_frame and last_frame cannot be combined with ref images, guide video, or --pins");
+  if (!settings.pins.empty()) {
+    if (g.frames < 5) refuse("--pins requires video generation (--frames >= 5)");
+    if (settings.pins.size() != pics.size())
+      refuse("--pins must specify one frame index per reference image (" + std::to_string(settings.pins.size()) +
+             " pins for " + std::to_string(pics.size()) + " refs)");
+    for (int pin : settings.pins)
+      if (pin < 0 || pin >= g.frames)
+        refuse("pin " + std::to_string(pin) + " must be in [0, " + std::to_string(g.frames) + ")");
+    g.pins = settings.pins;
+  }
   if (in.width || in.height) {
     if (in.width % canvas_multiple || in.height % canvas_multiple || std::min(in.width, in.height) <= 0)
       refuse("the output size " + std::to_string(in.width) + "x" + std::to_string(in.height) + " is not a positive multiple of 32");
@@ -129,17 +148,26 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
   g.audio_t = (g.frames == 1) ? 0 : int(std::nearbyint(g.frames / fps * audio_hz));
 
   if (has_guide && g.frames >= 5) {
-    g.guide_frames = clip_frames(std::min(in.guide_frames, g.frames));
-    std::tie(g.guide_feed_width, g.guide_feed_height) = fit_mp(in.guide_width, in.guide_height, settings.guide_megapixels, feed_multiple);
-    std::tie(g.guide_width, g.guide_height) = reference_canvas(g.guide_feed_width, g.guide_feed_height);
+    if (settings.is_remake) {
+      g.guide_frames = g.frames;
+      g.guide_width = g.guide_feed_width = g.width, g.guide_height = g.guide_feed_height = g.height;
+    } else {
+      g.guide_frames = clip_frames(std::min(in.guide_frames, g.frames));
+      std::tie(g.guide_feed_width, g.guide_feed_height) = fit_mp(in.guide_width, in.guide_height, settings.guide_megapixels, feed_multiple);
+      std::tie(g.guide_width, g.guide_height) = reference_canvas(g.guide_feed_width, g.guide_feed_height);
+    }
   }
 
   if (settings.sheet_megapixels && (!std::isfinite(*settings.sheet_megapixels) || *settings.sheet_megapixels <= 0))
     refuse("sheet_megapixels must be positive");
   const double default_pixels = settings.sheet_megapixels ? *settings.sheet_megapixels * 1024 * 1024 : double(g.width) * g.height;
+  const int remake_se = std::min(g.width, g.height);
   g.sheets.reserve(pics.size());
   for (const h3_picture& pic : pics) {
-    if (settings.is_image_model && pic.megapixels <= 0 && !settings.sheet_megapixels) {
+    if (settings.is_remake && pic.megapixels <= 0 && !settings.sheet_megapixels) {
+      const auto [sw, sh] = size_short_edge(pic.width, pic.height, remake_se, remake_se);
+      g.sheets.push_back({sw, sh, 0, 0});
+    } else if (settings.is_image_model && pic.megapixels <= 0 && !settings.sheet_megapixels) {
 
       const auto [vw, vh] = size_short_edge(pic.width, pic.height, 1024, 2048);
       const auto [qw, qh] = size_short_edge(pic.width, pic.height, 1024, 1024);
@@ -158,9 +186,15 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
   if (in.audio && g.audio_t > 0) {
     if (in.audio_rate <= 0 || in.audio_channels < 1 || in.audio_channels > 2) refuse("the sound needs a sample rate and one or two channels");
     g.sound_cut = int(std::min<double>(in.audio_samples, std::nearbyint(g.frames / fps * in.audio_rate)));
-    g.sound_samples = int((std::int64_t(g.sound_cut) * audio_vae_rate + in.audio_rate - 1) / in.audio_rate);
-    g.reference_t = g.sound_samples / samples_per_step;
-    g.reference_offset = g.sound_samples % samples_per_step / 2;
+    if (!settings.is_remake) {
+      g.sound_samples = int((std::int64_t(g.sound_cut) * audio_vae_rate + in.audio_rate - 1) / in.audio_rate);
+      g.reference_t = g.sound_samples / samples_per_step;
+      g.reference_offset = g.sound_samples % samples_per_step / 2;
+    }
+  }
+  if (settings.is_remake && settings.audio_mode == AudioMode::forced && g.audio_t > 0) {
+    const int target_32k = int(std::nearbyint(double(g.frames + 1) / fps * audio_vae_rate));
+    g.sound_samples = ((target_32k + samples_per_step - 1) / samples_per_step) * samples_per_step;
   }
   return g;
 }

@@ -111,6 +111,7 @@ tela render \
 - Separate audio: `--ref /abs/guide.wav`. Silent guide video: use `--audio generate` or `--audio none`.
 - Opt-in reference-token pruning: add `--ref-tokens codec` and `--lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref`.
 - Opt-in [DnA](https://arxiv.org/abs/2612.06310) source-KV caching ([project page](https://cornell-vailab.github.io/DnA/)): add `--ref-cache auto` (activates when reusable ref tokens are `>= 35%`, e.g. 1:1 `--ref guide.mp4:0.92mp`), `--ref-cache dna` (`{0}` for `<= 8` steps, `{0, steps/2}` for `> 8` steps), or `--ref-cache dna:0,3`. Stacks with `--spark on` (`1.17×` DiT on 21% ref Crush, `1.45×–1.47×` DiT on 45–46% full-res Ref2VA on RTX 3090).
+- [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) 6-step swap: pass `--preset viggle-remake --checkpoint viggle_remake_swap_pruned_int8_convrot.safetensors` (sets `remake=on`, `euler`, `cfg=1.0`, 6-step Remake knots, `audio=forced`, `megapixels=0.38`, `keyframe-until=0.9`, `spark=on`). Omit `--pins` for character sheets or pass `--pins 0` / `--pins 12,184` for painted keyframes (`--size 1280x736` for 720p; JSON `/render`: `preset`, `remake`, `pins`, `keyframe_until`).
 
 ## Task 2: Multi-Ref Compositional Video (`<Picture 1>`, `<Picture 2>`, ...)
 

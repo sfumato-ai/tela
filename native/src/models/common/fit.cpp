@@ -147,6 +147,23 @@ void check_dims(int width, int height, int w, int h, const char* what) {
                              std::to_string(height) + " -> " + std::to_string(w) + "x" + std::to_string(h));
 }
 
+std::pair<int, int> cover_margins(int width, int height, int w, int h) {
+  const double old_aspect = double(width) / double(height), new_aspect = double(w) / double(h);
+  int x = 0, y = 0;
+  if (old_aspect > new_aspect)
+    x = int(std::nearbyint((double(width) - double(width) * (new_aspect / old_aspect)) / 2.0));
+  else if (old_aspect < new_aspect)
+    y = int(std::nearbyint((double(height) - double(height) * (old_aspect / new_aspect)) / 2.0));
+  return {std::clamp(x, 0, (width - 1) / 2), std::clamp(y, 0, (height - 1) / 2)};
+}
+
+void crop_into(const std::uint8_t* src, int width, int x, int y, int cw, int ch, std::uint8_t* dst) {
+  const std::size_t src_stride = std::size_t(width) * k_rgb_channels, dst_stride = std::size_t(cw) * k_rgb_channels;
+  for (int row = 0; row < ch; ++row)
+    std::copy_n(src + std::size_t(y + row) * src_stride + std::size_t(x) * k_rgb_channels, dst_stride,
+                dst + std::size_t(row) * dst_stride);
+}
+
 }
 
 std::vector<std::uint8_t> fit_guide(const std::uint8_t* frames, int count, int width, int height, int feed_w, int feed_h,
@@ -178,28 +195,33 @@ std::vector<std::uint8_t> fit_sheet(const std::uint8_t* rgb, int width, int heig
   return out;
 }
 
-std::vector<std::uint8_t> fit_cover(const std::uint8_t* rgb, int width, int height, int w, int h) {
+std::vector<std::uint8_t> fit_cover(const std::uint8_t* frames, int count, int width, int height, int w, int h) {
+  if (count <= 0) throw std::invalid_argument("vae fit: frame count must be positive");
   check_dims(width, height, w, h, "cover");
-  const double old_aspect = double(width) / double(height);
-  const double new_aspect = double(w) / double(h);
-  int x = 0, y = 0;
-  if (old_aspect > new_aspect) {
-    x = int(std::nearbyint((double(width) - double(width) * (new_aspect / old_aspect)) / 2.0));
-  } else if (old_aspect < new_aspect) {
-    y = int(std::nearbyint((double(height) - double(height) * (old_aspect / new_aspect)) / 2.0));
-  }
-  x = std::clamp(x, 0, (width - 1) / 2);
-  y = std::clamp(y, 0, (height - 1) / 2);
-  if (x == 0 && y == 0) return fit_sheet(rgb, width, height, w, h);
+  const std::size_t out_stride = std::size_t(h) * w * k_rgb_channels;
+  if (width == w && height == h) return std::vector<std::uint8_t>(frames, frames + std::size_t(count) * out_stride);
+
+  const auto [x, y] = cover_margins(width, height, w, h);
   const int cw = width - 2 * x, ch = height - 2 * y;
-  std::vector<std::uint8_t> cropped(std::size_t(ch) * cw * k_rgb_channels);
-  const std::size_t src_stride = std::size_t(width) * k_rgb_channels;
-  const std::size_t dst_stride = std::size_t(cw) * k_rgb_channels;
-  for (int row = 0; row < ch; ++row) {
-    const std::uint8_t* src = rgb + std::size_t(y + row) * src_stride + std::size_t(x) * k_rgb_channels;
-    std::copy_n(src, dst_stride, cropped.data() + std::size_t(row) * dst_stride);
-  }
-  return fit_sheet(cropped.data(), cw, ch, w, h);
+  const LanczosPlan plan = make_lanczos_plan(cw, ch, w, h);
+  const std::size_t in_stride = std::size_t(height) * width * k_rgb_channels;
+  const std::size_t crop_bytes = (x == 0 && y == 0) ? 0 : std::size_t(ch) * cw * k_rgb_channels;
+  std::vector<std::uint8_t> out(std::size_t(count) * out_stride);
+  const bool parallel_rows = (count == 1);
+  parallel_for(count, [&](int f) {
+    std::vector<std::uint8_t> cropped(crop_bytes), mid;
+    const std::uint8_t* src = frames + std::size_t(f) * in_stride;
+    if (crop_bytes > 0) {
+      crop_into(src, width, x, y, cw, ch, cropped.data());
+      src = cropped.data();
+    }
+    lanczos_into(src, plan, out.data() + std::size_t(f) * out_stride, mid, parallel_rows);
+  });
+  return out;
+}
+
+std::vector<std::uint8_t> fit_cover(const std::uint8_t* rgb, int width, int height, int w, int h) {
+  return fit_cover(rgb, 1, width, height, w, h);
 }
 
 }

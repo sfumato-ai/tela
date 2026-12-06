@@ -52,6 +52,7 @@ std::string usage_text() {
       "                   [--sampler <lcm|euler|piflow>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"
       "                   [--audio forced|generate|none|<path>] [--lora none|file[:s[:fold|branch|ref]]]\n"
       "                   [--quant <part>=<type> ...] [--dwd-adapter <path>] [--image-vae auto|off|<path>]\n"
+      "                   [--preset <name|path>] [--remake [on|off]] [--pins <\"\"|f0,f1,...>] [--keyframe-until <0..1>]\n"
       "                   [--cuda-graph off|on|auto] [--capture-hessians <dir>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p]\n"
       "                   [-o out.mp4|out.png|folder/] [--name <template>]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
@@ -189,6 +190,8 @@ Cli parse_render(const std::vector<std::string>& args) {
     } else if (key == "frames") {
       cli.frames = parse_flag_int<int>(key, cur.need(key, eq));
       if (cli.frames < 0) usage("--frames must be 0 or more");
+    } else if (key == "pins" || key == "keyframe-until" || key == "keyframe_until") {
+      push_engine_opt(cli.options, key, cur.need(key, eq));
     } else if (!parse_video_encode_flag(key, eq, cur, cli.video_encode, has_crf))
       push_engine_opt(cli.options, key, cur.opt(eq));
   }
@@ -371,7 +374,7 @@ RenderMeta resolve_render_meta(const std::vector<std::string>& options) {
     engine::Options opts = engine::parse(view);
     engine::apply_env_defaults(opts);
     const gpu::Facts facts = gpu::read(opts.device);
-    if (opts.checkpoint.empty())
+    if (opts.checkpoint.empty() && !opts.pack.is_remake)
       opts.checkpoint = engine::find_default_checkpoint(opts.models, facts.cc == 120 || facts.cc == 121);
     if (!opts.checkpoint.empty() && opts.checkpoint.is_relative() && !opts.models.empty())
       opts.checkpoint = opts.models / "diffusion_models" / opts.checkpoint;

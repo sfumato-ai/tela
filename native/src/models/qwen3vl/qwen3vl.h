@@ -114,6 +114,7 @@ struct Clip {
   bool has_soundtrack = true;
   std::vector<std::uint8_t> vision_keep;
   bool capture_saliency = false;
+  std::vector<std::string> prefix_segments;
 };
 
 struct Prefix {

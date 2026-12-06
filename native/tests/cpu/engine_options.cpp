@@ -704,6 +704,46 @@ int main() {
                    {"render", "--first-frame", sheet_bmp.string(), "--ref", sheet2_bmp.string(), "--prompt", "hi",
                     "-o", (scratch / "out.mp4").string()},
                    {"cannot be combined"});
+
+        const engine::Options def_opts;
+        require(def_opts.pack.keyframe_until == 0.f && !def_opts.pack.is_remake && def_opts.pack.pins.empty(),
+                "default keyframe_until is 0.f (FL2VA never drops keyframes)");
+
+        const engine::Options preset_only = parse({"preset=viggle-remake"});
+        require(preset_only.pack.is_remake && preset_only.pack.sampler == h3::model::Sampler::euler &&
+                    preset_only.cfg_scale == 1.0f && preset_only.pack.knots.size() == 7 &&
+                    preset_only.pack.audio_mode == engine::AudioMode::forced &&
+                    std::abs(preset_only.pack.megapixels - 0.38) < 1e-6 &&
+                    preset_only.pack.keyframe_until == 0.9f &&
+                    preset_only.attention.variant == h3::plan::Variant::spark &&
+                    preset_only.loras.empty() && preset_only.checkpoint.empty(),
+                "--preset viggle-remake resolves by name and sets all remake fields");
+
+        const engine::Options preset_ckpt = parse({"preset=viggle-remake", "checkpoint=viggle_remake_swap.safetensors"});
+        require(preset_ckpt.pack.knots == preset_only.pack.knots &&
+                    preset_ckpt.checkpoint == "viggle_remake_swap.safetensors",
+                "--preset viggle-remake --checkpoint preserves preset knots");
+
+        const engine::Options rm = parse({"remake=on", "pins=0, 45", "keyframe-until=0.85"});
+        require(rm.pack.is_remake && (rm.pack.pins == std::vector<int>{0, 45}) && rm.pack.keyframe_until == 0.85f,
+                "remake, pins, and keyframe-until parse");
+        const engine::Options rm_clr = parse({"remake=off", "pins=none", "keyframe_until=0.0"}, rm);
+        require(!rm_clr.pack.is_remake && rm_clr.pack.pins.empty() && rm_clr.pack.keyframe_until == 0.f,
+                "remake/pins clearing and underscore alias");
+        require(parse({"pins="}, rm).pack.pins.empty() &&
+                    (parse({"pins=12 184"}).pack.pins == std::vector<int>{12, 184}) &&
+                    !parse({"pins=0"}).pack.is_remake,
+                "empty/space pins parse and --pins does not silently toggle remake");
+        expect_rejected("remake=maybe", "remake");
+        expect_rejected("pins=-1", "pins");
+        expect_rejected("pins=abc", "pins");
+        expect_rejected("keyframe-until=-0.1", "keyframe-until");
+        expect_rejected("keyframe-until=1.5", "keyframe-until");
+        require(hlp_kf.output.find("--remake") != std::string::npos &&
+                    hlp_kf.output.find("--pins") != std::string::npos &&
+                    hlp_kf.output.find("--keyframe-until") != std::string::npos &&
+                    hlp_kf.output.find("--short-edge") == std::string::npos,
+                "--help lists remake/pins/keyframe-until without short-edge");
       }
       cleanup();
     } catch (...) {

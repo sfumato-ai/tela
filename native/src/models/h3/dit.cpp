@@ -325,7 +325,8 @@ std::pair<const __nv_bfloat16*, const float*> select_video_head(const Weights& w
 
 void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& request, float sigma, const float* x_in,
                          cudaStream_t stream) {
-  const layout::Layout& layout = request.layout;
+  const bool drop_kf = request.use_no_kf_layout(sigma);
+  const layout::Layout& layout = drop_kf ? request.layout_no_kf : request.layout;
   const float* x_audio = x_in + b.latents.video_floats;
   const float sigma_v = std::max(sigma, 1e-6f);
   const float carry =
@@ -333,7 +334,7 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
   embed::patchify(x_in, request.video_t, request.video_h, request.video_w, b.video_rows, stream);
   if (request.audio_t > 0) embed::pack_audio(x_audio, request.audio_t, carry, b.audio_rows, stream);
 
-  int cond_video = 0, cond_audio = 0;
+  int cond_video = drop_kf ? request.cond_video_no_kf_rows : 0, cond_audio = 0;
   for (const layout::Segment& segment : layout.segments) {
     const int n = segment.end - segment.begin;
     __nv_bfloat16* to = b.h + std::size_t(layout.engine_row[segment.begin]) * hidden;
@@ -370,7 +371,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, int step, const 
                           const plan::Settings& attention, bool allow_block_progress, cudaStream_t stream) {
   const Weights& w = model.weights;
   const Buffers& b = model.buffers;
-  const layout::Layout& layout = request.layout;
+  const layout::Layout& layout = request.active_layout(request.sigmas[step]);
   const int steps = int(request.sigmas.size()) - 1;
   std::optional<Ring> ring;
   if (model.resident_blocks < block_count) {
@@ -420,7 +421,7 @@ void run_dit_blocks(Model& model, const Request& request, int step, const Modula
 void capture_head_outputs(const Weights& w, const Buffers& b, const Request& request, int step, float sigma,
                           const Modulation& mod, const float* x_in, float* denoised, const DwdCapture* capture,
                           cudaStream_t stream) {
-  const layout::Layout& layout = request.layout;
+  const layout::Layout& layout = request.active_layout(sigma);
   const auto video = std::find_if(layout.segments.begin(), layout.segments.end(),
                                   [](const layout::Segment& segment) { return segment.kind == layout::Kind::video; });
   const float* curve = b.curve + std::size_t(step) * b.timesteps * curve_dim;
@@ -646,7 +647,7 @@ Modulation assign_modulation(const Request& request, float sigma) {
     throw std::runtime_error("modulation: unknown segment kind");
   };
 
-  const layout::Layout& layout = request.layout;
+  const layout::Layout& layout = request.active_layout(sigma);
   Modulation mod;
   mod.timesteps = {t_v, t_a};
   for (const layout::Segment& segment : layout.segments) mod.timesteps.push_back(timestep_of(segment.kind));

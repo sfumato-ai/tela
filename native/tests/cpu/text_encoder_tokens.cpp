@@ -133,6 +133,33 @@ void check_crush_case(const Tokenizer& tok, const std::string& name, const nlohm
 int main() {
   return check::run("text_encoder_tokens", [] {
     const Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"), h3_added_tokens());
+    {
+      const Clip rc{
+          .prompt = "Replace subject in <Video 1> with <Picture 1> and <Picture 2>.",
+          .has_soundtrack = false,
+          .prefix_segments = {"<Video 1>: ", "<0.2 seconds>", "<1.2 seconds>", "<2.2 seconds>", "<3.2 seconds>",
+                              "<Picture 1>: ", "<Picture 2>: "},
+      };
+      const Tokens got = present(tok, rc, 0, 0.f);
+      std::vector<std::int32_t> want_ids;
+      auto push = [&](std::string_view s) {
+        const auto ids = tok.encode(s);
+        want_ids.insert(want_ids.end(), ids.begin(), ids.end());
+      };
+      for (const std::string& seg : rc.prefix_segments) push(seg);
+      push(rc.prompt);
+      check::require(got.ids == want_ids, "prefix_segments token ids mismatch");
+      check::require(got.vision.empty() && got.grids.empty(), "prefix_segments emits zero vision spans");
+      check::require(got.tags.size() == want_ids.size() &&
+                         std::all_of(got.tags.begin(), got.tags.end(), [](std::uint8_t v) { return v == 1; }),
+                     "prefix_segments tags must all be 1");
+      const int rows = int(want_ids.size());
+      for (int axis = 0; axis < 3; ++axis)
+        for (int r = 0; r < rows; ++r)
+          check::require(got.positions[std::size_t(axis) * rows + r] == float(r), "prefix_segments 1D MRoPE mismatch");
+      check::require(got.next == float(rows), "prefix_segments next position mismatch");
+      std::printf("text_encoder_tokens: prefix_segments 1D MRoPE ok\n");
+    }
     const auto prompt_path = check::repo("eval/clips/crush-prompt.txt");
     const auto goldens_path = check::repo("results/R3-TE/tokens-goldens.json");
     if (!std::filesystem::exists(prompt_path)) throw check::Skip{"missing " + prompt_path.string()};

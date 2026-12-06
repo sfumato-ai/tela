@@ -101,8 +101,31 @@ int main() {
         check::require(same(engine::read_request(written_file), fl_req),
                        "FL2VA request with Kind::cond round-trips bit-for-bit");
       }
+      fl_s.keyframe_until = 0.9f;
+      enc.keyframes = {{0, z0, 1, k_lh, k_lw}};
+      enc.prompt_neg.tags.assign(6, 1);
+      enc.prompt_neg.states.resize(std::size_t(6) * model::text_dim);
+      h3_inputs fl_cfg = fl_in;
+      fl_cfg.cfg_scale = 2.0f;
+      const model::Request kf_req = engine::pack(enc, fl_cfg, fl_s);
+      engine::write_request(kf_req, written_file);
+      const model::Request kf_back = engine::read_request(written_file);
+      check::require(kf_back.keyframe_until == 0.9f && kf_back.cond_video_no_kf_rows == kf_req.cond_video_no_kf_rows &&
+                         same(kf_back.layout_no_kf.positions, kf_req.layout_no_kf.positions) &&
+                         same(kf_back.layout_uncond_no_kf.positions, kf_req.layout_uncond_no_kf.positions),
+                     "layout_no_kf and layout_uncond_no_kf round-trip bit-for-bit");
+      model::Request bad_neg = kf_req;
+      bad_neg.cond_video_no_kf_rows = -1;
+      check::require(check::error_of([&] { engine::write_request(bad_neg, written_file); }).find("cond_video_no_kf_rows") !=
+                         std::string::npos,
+                     "negative cond_video_no_kf_rows rejected");
+      model::Request bad_oob = kf_req;
+      bad_oob.cond_video_no_kf_rows = int(bad_oob.cond_video.size() / model::video_in) + 1;
+      check::require(check::error_of([&] { engine::write_request(bad_oob, written_file); }).find("cond_video_no_kf_rows") !=
+                         std::string::npos,
+                     "out-of-bounds cond_video_no_kf_rows rejected");
       fs::remove(written_file);
-      std::printf("fl2va request: Kind::cond round-trip bit-for-bit ok\n");
+      std::printf("fl2va & keyframe_until request: round-trip and cond_video_no_kf_rows bounds ok\n");
     }
 
     const fs::path crush = check::data("p01/crush-05mp/request.safetensors");

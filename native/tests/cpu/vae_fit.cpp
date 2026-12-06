@@ -56,7 +56,17 @@ void check_fit_cover() {
   const auto eq_cover = h3::vae::fit_cover(tall_out.data(), w_out, h_out, w_out, h_out);
   const auto eq_sheet = h3::vae::fit_sheet(tall_out.data(), w_out, h_out, w_out, h_out);
   check::require(eq_cover == eq_sheet, "fit_cover equal aspect differed from fit_sheet");
-  std::printf("fit_cover: wide, tall, and equal-aspect center crops ok\n");
+  std::vector<std::uint8_t> multi_in, multi_want;
+  for (int f = 0; f < 4; ++f) {
+    std::vector<std::uint8_t> frame = wide;
+    for (std::uint8_t& px : frame) px = std::uint8_t((int(px) + f * 7) % 256);
+    multi_in.insert(multi_in.end(), frame.begin(), frame.end());
+    const auto want_f = h3::vae::fit_cover(frame.data(), w_in, h_in, w_out, h_out);
+    multi_want.insert(multi_want.end(), want_f.begin(), want_f.end());
+  }
+  check::require(h3::vae::fit_cover(multi_in.data(), 4, w_in, h_in, w_out, h_out) == multi_want,
+                 "multi-frame fit_cover differed from per-frame fit_cover");
+  std::printf("fit_cover: wide, tall, equal-aspect, and multi-frame bit-exact ok\n");
 }
 
 }  // namespace

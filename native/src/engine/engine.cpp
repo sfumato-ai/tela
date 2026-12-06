@@ -150,13 +150,16 @@ std::string_view picture_label_of(const h3_engine& e) {
 
 Options resolved(Options options) {
   apply_env_defaults(options);
-  if (options.checkpoint.empty()) {
+  if (options.checkpoint.empty() && !options.pack.is_remake) {
     cudaDeviceProp prop{};
     const bool has_fp4 = cudaGetDeviceProperties(&prop, options.device) == cudaSuccess &&
                          (prop.major * 10 + prop.minor == 120 || prop.major * 10 + prop.minor == 121);
     options.checkpoint = find_default_checkpoint(options.models, has_fp4);
   }
-  if (options.checkpoint.empty()) throw std::runtime_error("the checkpoint is not set (--checkpoint, or a preset that names it)");
+  if (options.checkpoint.empty())
+    throw std::runtime_error(options.pack.is_remake
+                                 ? "remake mode requires an explicit --checkpoint (e.g. viggle_remake_swap_*)"
+                                 : "the checkpoint is not set (--checkpoint, or a preset that names it)");
   options.checkpoint = resolve(options.checkpoint, options.models, "diffusion_models");
   options.text_encoder = resolve(options.text_encoder, options.models, "text_encoders");
   options.video_vae = resolve(options.video_vae, options.models, "vae");
@@ -319,6 +322,7 @@ std::string identity_of(const Options& o) {
     id += "|codec_opsd=" + (o.codec_opsd.video_drop ? std::to_string(*o.codec_opsd.video_drop) : std::string("threshold"));
     id += o.codec_opsd.is_vlm_drop ? "|vlm=1" : "|vlm=0";
   }
+  if (o.pack.is_remake) id += "|remake=1";
   return id;
 }
 
@@ -741,6 +745,7 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
       s.keyframes.last = {s.last_frame_pic.rgb.data(), s.last_frame_pic.width, s.last_frame_pic.height, 0.0};
     }
   }
+  if (!s.eff_pack.pins.empty()) s.keyframes.pinned = input_sheets(s.eff);
   s.geometry = engine::geometry(s.eff, s.eff_pack, s.keyframes.empty() ? nullptr : &s.keyframes);
   if (s.geometry.frames == 1) {
     s.eff_pack.audio_mode = AudioMode::none;
@@ -754,13 +759,14 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
 
   Codecs& codecs = ensure_codecs(e);
   const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.guide_frames > 0 ||
-                              s.geometry.has_first_frame || s.geometry.has_last_frame;
+                              s.geometry.has_first_frame || s.geometry.has_last_frame || !s.geometry.pins.empty();
   const bool use_dwd = !e.options.dwd_adapter.empty();
   const bool use_img = !use_dwd && s.geometry.video_t == 1 && !e.options.image_vae.empty();
   const bool need_video_dec = !use_dwd && !use_img;
   const bool need_image_dec = use_img;
   const bool need_audio = (s.eff.audio != nullptr && s.geometry.sound_cut > 0) ||
-                          (s.eff_pack.audio_mode == AudioMode::generate && s.geometry.audio_t > 0);
+                          (s.eff_pack.audio_mode == AudioMode::generate && s.geometry.audio_t > 0) ||
+                          (s.geometry.is_remake && s.geometry.audio_t > 0 && s.geometry.sound_samples > 0);
   codecs.check_required(need_video_enc, need_video_dec, need_image_dec, need_audio);
   const std::size_t eff_budget_bytes = effective_budget_bytes(e);
   s.wplan = plan_windows(s.geometry.video_t, s.geometry.audio_t, s.geometry.reference_t, e.options.window_frames,
@@ -769,6 +775,9 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     throw std::runtime_error("pack_windows: CFG (--cfg > 1.0) is not supported with windowed MultiDiffusion; use --cfg 1.0 or increase --window-frames");
   if (s.wplan.is_windowed() && !e.options.dwd_adapter.empty())
     throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
+  if (s.wplan.is_windowed() && s.eff_pack.keyframe_until > 0.f &&
+      (s.geometry.has_first_frame || s.geometry.has_last_frame || !s.geometry.pins.empty()))
+    throw std::runtime_error("pack_windows: --keyframe-until > 0 with keyframes is not supported with windowed MultiDiffusion; set --keyframe-until 0 or increase --window-frames");
 
   ScopeGuard finish_codecs{[&] {
     e.active_gazes = nullptr;
@@ -1002,7 +1011,8 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   if (s.eff.frames == 0 && (e.model.weights.pdd_steps > 1 || !e.model.weights.has_audio)) s.eff.frames = 1;
   if (s.eff.cfg_scale <= 0.f && e.options.cfg_scale > 0.f) s.eff.cfg_scale = e.options.cfg_scale;
   if (!s.eff.prompt_neg && !e.options.prompt_neg.empty()) s.eff.prompt_neg = e.options.prompt_neg.c_str();
-  if (s.eff_pack.audio_mode == AudioMode::forced && !s.eff.audio && !e.options.has_explicit_audio_mode) s.eff_pack.audio_mode = AudioMode::generate;
+  if (s.eff_pack.audio_mode == AudioMode::forced && !s.eff.audio && !e.options.has_explicit_audio_mode && !s.eff_pack.is_remake)
+    s.eff_pack.audio_mode = AudioMode::generate;
   if (s.eff_pack.audio_mode == AudioMode::none) s.eff.audio = nullptr, s.eff.audio_samples = s.eff.audio_rate = s.eff.audio_channels = 0;
 
   if (e.progress_fn) {

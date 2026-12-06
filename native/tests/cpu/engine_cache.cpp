@@ -179,6 +179,53 @@ int main() {
       log = logged([&] { is_hit = kcache.refresh(kf_in, gk, false, &kfi).is_hit; });
       check::require(!is_hit && prompt_calls == 2 && kf_calls == 2, "1-byte last_frame change busts prompt and keyframes");
       expect_log(log, "prompt=miss sheet=hit guide=hit sound=hit keyframes=miss");
+
+      std::vector<std::uint8_t> rm_guide(std::size_t(5) * 64 * 64 * 3, 42), rm_sh(std::size_t(64) * 64 * 3, 99);
+      h3_picture rm_pic{rm_sh.data(), 64, 64, 0.0};
+      h3_inputs rm_in{};
+      rm_in.prompt = "remake cache";
+      rm_in.guide = rm_guide.data(), rm_in.guide_frames = 5, rm_in.guide_width = 64, rm_in.guide_height = 64, rm_in.guide_fps = 24.f;
+      rm_in.sheets = &rm_pic, rm_in.sheet_count = 1;
+      rm_in.width = 64, rm_in.height = 64, rm_in.frames = 5;
+      engine::PackSettings rm_s;
+      rm_s.is_remake = true, rm_s.pins = {0};
+      const engine::Geometry g_rm = engine::geometry(rm_in, rm_s);
+      int rm_p = 0, rm_sh_c = 0, rm_gd = 0, rm_sd = 0, rm_kf = 0;
+      engine::Encoders rm_enc{};
+      rm_enc.prompt = [&](const h3_inputs&, const engine::Geometry&) {
+        ++rm_p;
+        return engine::Prompt{std::vector<__nv_bfloat16>(std::size_t(4) * model::text_dim), std::vector<std::uint8_t>(4, 1)};
+      };
+      rm_enc.sheets = [&](const h3_inputs&, const engine::Geometry&) {
+        ++rm_sh_c;
+        return std::vector<engine::Sheet>{{std::vector<float>(24 * 16, 1.f), 4, 4}};
+      };
+      rm_enc.guide = [&](const h3_inputs&, const engine::Geometry&) {
+        ++rm_gd;
+        return engine::Guide{std::vector<float>(24 * 2 * 16, 1.f), 2, 4, 4};
+      };
+      rm_enc.sound = [&](const h3_inputs&, const engine::Geometry& g) {
+        ++rm_sd;
+        return engine::Sound{{}, std::vector<float>(std::size_t(64) * g.audio_t, 0.f), 0, g.audio_t};
+      };
+      rm_enc.keyframes = [&](const engine::KeyframeInputs&, const engine::Geometry&) {
+        ++rm_kf;
+        return std::vector<engine::Keyframe>{{0, std::vector<float>(24 * 16, 1.f), 1, 4, 4}};
+      };
+      engine::Cache rm_cache("remake-v1", std::move(rm_enc));
+      log = logged([&] { is_hit = rm_cache.refresh(rm_in, g_rm, false, nullptr).is_hit; });
+      check::require(!is_hit && rm_p == 1 && rm_sh_c == 1 && rm_gd == 1 && rm_sd == 1 && rm_kf == 1,
+                     "remake cold cache encodes silent sound and pinned keyframes");
+      expect_log(log, "prompt=miss sheet=miss guide=miss sound=miss keyframes=miss");
+      rm_sh[0] ^= 1;
+      log = logged([&] { is_hit = rm_cache.refresh(rm_in, g_rm, false, nullptr).is_hit; });
+      check::require(!is_hit && rm_p == 1 && rm_sh_c == 2 && rm_gd == 1 && rm_sd == 1 && rm_kf == 2,
+                     "remake sheet edit busts sheet+keyframes while keeping text-only prompt cached");
+      expect_log(log, "prompt=hit sheet=miss guide=hit sound=hit keyframes=miss");
+      engine::Geometry g_non_rm = g_rm;
+      g_non_rm.is_remake = false;
+      log = logged([&] { is_hit = rm_cache.refresh(rm_in, g_non_rm, false, nullptr).is_hit; });
+      check::require(!is_hit && rm_gd == 2, "toggling is_remake busts guide cache digest");
     }
 
     const engine::Clip clip = engine::read_clip(check::data("S1-01/input/crush-guide-3s.mp4"));

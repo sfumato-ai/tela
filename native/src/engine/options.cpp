@@ -1,5 +1,6 @@
 #include "engine/options.h"
 
+#include "core/os.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "models/h3/dit.h"
@@ -121,7 +122,8 @@ void apply_sampler(Options& options, std::string_view key, std::string_view valu
 void apply_pair(Options& options, std::string_view pair, ParseState& state);
 
 void read_preset(Options& options, std::string_view value, ParseState& state) {
-  std::ifstream file{std::string(value)};
+  const std::filesystem::path resolved = find_preset(value, os::executable_dir());
+  std::ifstream file{resolved.empty() ? std::filesystem::path(value) : resolved};
   if (!file) fail("preset", value, "cannot read the file");
   const bool saved_has_knots = state.has_knots;
   std::string text;
@@ -250,7 +252,7 @@ bool apply_model_option(Options& options, std::string_view key, std::string_view
   if (key == "checkpoint") {
     const std::filesystem::path prev = options.checkpoint;
     set_path(options.checkpoint, key, value);
-    if (options.checkpoint != prev && !state.has_knots) options.pack.knots.clear();
+    if (!prev.empty() && options.checkpoint != prev && !state.has_knots) options.pack.knots.clear();
   } else if (key == "models") set_path(options.models, key, value);
   else if (key == "text-encoder") set_path(options.text_encoder, key, value);
   else if (key == "video-vae") { set_path(options.video_vae, key, value); options.has_explicit_video_vae = true; }
@@ -372,6 +374,26 @@ bool apply_sampling_option(Options& options, std::string_view key, std::string_v
     else set_path(options.last_frame, key, value);
   } else if (key == "ref-vlm-drop") {
     options.codec_opsd.is_vlm_drop = parse_toggle(key, value);
+  } else if (key == "remake") {
+    options.pack.is_remake = parse_toggle(key, value);
+  } else if (key == "pins") {
+    options.pack.pins.clear();
+    const std::string low = ascii_lower(trim(value));
+    if (!low.empty() && low != "none" && low != "off") {
+      std::string norm_pins(value);
+      std::replace(norm_pins.begin(), norm_pins.end(), ',', ' ');
+      for (const std::string_view tok : split(norm_pins, ' ')) {
+        const std::string_view t = trim(tok);
+        if (t.empty()) continue;
+        const int p = number<int>(key, value, t);
+        if (p < 0) fail(key, value, "pin frame indices must be 0 or more");
+        options.pack.pins.push_back(p);
+      }
+    }
+  } else if (key == "keyframe-until") {
+    const float ku = number<float>(key, value, value);
+    if (!(ku >= 0.f && ku <= 1.f)) fail(key, value, "must be in [0, 1]");
+    options.pack.keyframe_until = ku;
   } else return false;
   return true;
 }
@@ -399,25 +421,34 @@ void apply_pair(Options& options, std::string_view pair, ParseState& state) {
 
 }
 
-std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir) {
+std::filesystem::path find_preset(std::string_view name, const std::filesystem::path& exe_dir) {
   namespace fs = std::filesystem;
+  if (name.empty()) return {};
+  std::error_code ec;
+  const fs::path literal(name);
+  if (fs::is_regular_file(literal, ec)) return fs::weakly_canonical(literal, ec);
+  if (name.find('/') != std::string_view::npos || name.find('\\') != std::string_view::npos) return {};
+  const std::string file = name.ends_with(".txt") ? std::string(name) : std::string(name) + ".txt";
   std::vector<fs::path> candidates;
   if (!exe_dir.empty()) {
-    candidates.push_back(exe_dir / "../presets/default.txt");
-    candidates.push_back(exe_dir / "presets/default.txt");
-    candidates.push_back(exe_dir / "../../presets/default.txt");
-    candidates.push_back(exe_dir / "../../native/presets/default.txt");
+    candidates.push_back(exe_dir / "../presets" / file);
+    candidates.push_back(exe_dir / "presets" / file);
+    candidates.push_back(exe_dir / "../../presets" / file);
+    candidates.push_back(exe_dir / "../../native/presets" / file);
   }
-  candidates.push_back(fs::path("native/presets/default.txt"));
-  candidates.push_back(fs::path("presets/default.txt"));
+  candidates.push_back(fs::path("native/presets") / file);
+  candidates.push_back(fs::path("presets") / file);
 #ifdef H3_ASSETS_DIR
-  candidates.push_back(fs::path(H3_ASSETS_DIR) / "../presets/default.txt");
+  candidates.push_back(fs::path(H3_ASSETS_DIR) / "../presets" / file);
 #endif
   for (const fs::path& p : candidates) {
-    std::error_code ec;
     if (fs::is_regular_file(p, ec)) return fs::weakly_canonical(p, ec);
   }
   return {};
+}
+
+std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir) {
+  return find_preset("default.txt", exe_dir);
 }
 
 std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir, bool prefer_nvfp4) {

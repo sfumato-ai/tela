@@ -71,6 +71,8 @@ struct Options {
   CodecOpsdSettings codec_opsd;
 };
 
+std::filesystem::path find_preset(std::string_view name, const std::filesystem::path& exe_dir = {});
+
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir = {});
 
 std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir, bool prefer_nvfp4 = false);
