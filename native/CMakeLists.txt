@@ -228,10 +228,16 @@ add_library(h3_qwen3vl STATIC
 target_link_libraries(h3_qwen3vl PUBLIC h3_common)
 h3_apply_warnings(h3_qwen3vl)
 
-set(H3_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched static FFmpeg 5.1 (codec_gazer) libs")
+set(H3_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
+set(_h3_cg_ext "")
 foreach(_cg_cand "${H3_CODEC_GAZER_ROOT}" "$ENV{H3_CODEC_GAZER_ROOT}" "$ENV{H3_DATA}/tools/codec_gazer")
-  if(_cg_cand AND EXISTS "${_cg_cand}/lib/libavformat.a" AND EXISTS "${_cg_cand}/lib/libavcodec.a" AND EXISTS "${_cg_cand}/lib/libavutil.a")
+  if(_cg_cand AND EXISTS "${_cg_cand}/lib/libavformat${CMAKE_SHARED_LIBRARY_SUFFIX}" AND EXISTS "${_cg_cand}/lib/libavcodec${CMAKE_SHARED_LIBRARY_SUFFIX}" AND EXISTS "${_cg_cand}/lib/libavutil${CMAKE_SHARED_LIBRARY_SUFFIX}")
     set(_h3_cg_dir "${_cg_cand}")
+    set(_h3_cg_ext "${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    break()
+  elseif(_cg_cand AND EXISTS "${_cg_cand}/lib/libavformat.a" AND EXISTS "${_cg_cand}/lib/libavcodec.a" AND EXISTS "${_cg_cand}/lib/libavutil.a")
+    set(_h3_cg_dir "${_cg_cand}")
+    set(_h3_cg_ext ".a")
     break()
   endif()
 endforeach()
@@ -240,9 +246,9 @@ add_library(h3_engine_deps INTERFACE)
 target_link_libraries(h3_engine_deps INTERFACE h3_dit h3_video_vae h3_audio_vae h3_qwen3vl h3_common)
 if(_h3_cg_dir)
   target_link_libraries(h3_engine_deps INTERFACE
-    "${_h3_cg_dir}/lib/libavformat.a"
-    "${_h3_cg_dir}/lib/libavcodec.a"
-    "${_h3_cg_dir}/lib/libavutil.a"
+    "${_h3_cg_dir}/lib/libavformat${_h3_cg_ext}"
+    "${_h3_cg_dir}/lib/libavcodec${_h3_cg_ext}"
+    "${_h3_cg_dir}/lib/libavutil${_h3_cg_ext}"
   )
   if(UNIX)
     target_link_libraries(h3_engine_deps INTERFACE m pthread)

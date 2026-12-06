@@ -21,10 +21,11 @@ echo "$SHA256  $BUILD/ffmpeg.tar.bz2" | sha256sum -c - > /dev/null
 tar -xjf "$BUILD/ffmpeg.tar.bz2" -C "$BUILD"
 cd "$BUILD/ffmpeg-5.1"
 patch -p1 < "$PATCH"
-./configure --prefix="$PREFIX" --enable-static --disable-shared --enable-pic --disable-asm --disable-x86asm \
+./configure --prefix="$PREFIX" --enable-shared --disable-static --enable-pic --disable-asm --disable-x86asm \
   --disable-autodetect --disable-everything --disable-programs --disable-doc --disable-avdevice --disable-avfilter \
   --disable-swscale --disable-swresample --disable-network --enable-decoder=h264 --enable-demuxer=mov \
   --enable-protocol=file
+printf '\nSHFLAGS += -Wl,-z,origin -Wl,-rpath,\x27$$$$ORIGIN\x27\n' >> ffbuild/config.mak
 make -j"$(nproc)"
 make install
 echo "codec gazer installed in $PREFIX: configure tela with -DH3_CODEC_GAZER_ROOT=$PREFIX"

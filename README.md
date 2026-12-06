@@ -121,6 +121,8 @@ Turning on built-in Spark sparse attention adds a large extra speedup on top of 
 
 ## Visual Showcase
 
+All generated videos, stills, and character sheets below are AI-generated outputs produced by `tela` (excluding credited source reference footage and Leonardo da Vinci's public-domain painting).
+
 *Sfumato* means "in the manner of smoke" in Leonardo da Vinci's painting method. We pull his public-domain *Lady with an Ermine* from 1489 into one studio character sheet, `dama_sheet_final.png`, and pass that single `<Picture 1>` into every swap, animation, and still below with zero subject LoRA training. Click any preview to open the full HD MP4 with audio or lossless PNG on [`sfumato-ai/tela-showcase`](https://huggingface.co/datasets/sfumato-ai/tela-showcase).
 
 | Source Painting · Leonardo da Vinci, c. 1489 | Input Character Sheet · `<Picture 1>` `dama_sheet_final.png` |
@@ -674,4 +676,4 @@ Everything in `tela` is written from scratch in C++20 and CUDA with zero registe
 
 ## License
 
-Licensed under the **Sfumato Source-Available Community License v1.0**. See [`LICENSE`](LICENSE) for full terms. Free for personal use, academic and non-profit research, and organizations with less than **$1,000,000 USD** in annual gross revenue and less than **$1,000,000 USD** in total external funding. Commercial entities at or above `$1M` require a commercial license; contact **francesco@sfumato.ai**. Built by **Sfumato AI** at [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela). MiniMax-H3 base weights remain subject to the MiniMax-H3 Community License Agreement.
+Licensed under the **Sfumato Source-Available Community License v1.0**. See [`LICENSE`](LICENSE) for full terms and [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt) for third-party component notices. Free for personal use, academic and non-profit research, and organizations with less than **$1,000,000 USD** in annual gross revenue and less than **$1,000,000 USD** in total external funding. Commercial entities at or above `$1M` require a commercial license; contact **francesco@sfumato.ai**. Built by **Sfumato AI** at [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela). MiniMax-H3 and MiniMax-H3-Image weights remain subject to their respective MiniMax Community License Agreements.

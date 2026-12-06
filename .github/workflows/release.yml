@@ -121,10 +121,20 @@ jobs:
           cmake --install build --prefix stage
           cp -L /usr/local/cuda-12.8/targets/x86_64-linux/lib/libcudart.so.12 stage/lib/
           cp -L /usr/local/cuda-12.8/targets/x86_64-linux/lib/libcublasLt.so.12 stage/lib/
+          cp -a "$RUNNER_TEMP/codec_gazer/lib"/libav{format,codec,util}.so* stage/lib/
+          cp LICENSE THIRD_PARTY_NOTICES.txt native/third_party/ffmpeg_gazer/LICENSE.LGPL-2.1 stage/
+          for f in stage/LICENSE stage/THIRD_PARTY_NOTICES.txt stage/LICENSE.LGPL-2.1; do
+            test -s "$f" || { echo "ERROR: missing compliance file $f" >&2; exit 1; }
+          done
           env -u LD_LIBRARY_PATH ./stage/bin/tela --help 2>&1 | grep -qi "usage:"
           ldd ./stage/bin/tela
-          if ldd ./stage/bin/tela | grep -E "not found|/usr/local/cuda"; then
-            echo "ERROR: tela binary leaks host CUDA libs or has unresolved shared libraries" >&2
+          if ldd ./stage/bin/tela | grep -E "not found|/usr/local/cuda|$RUNNER_TEMP"; then
+            echo "ERROR: tela binary leaks host/build libs or has unresolved shared libraries" >&2
+            exit 1
+          fi
+          ldd ./stage/lib/libh3.so
+          if ldd ./stage/lib/libh3.so | grep -E "not found|/usr/local/cuda|$RUNNER_TEMP"; then
+            echo "ERROR: libh3.so leaks host/build libs or has unresolved shared libraries" >&2
             exit 1
           fi
           ldd ./stage/lib/libtela_w4a4.so
@@ -132,7 +142,7 @@ jobs:
             echo "ERROR: libtela_w4a4.so has forbidden dynamic dependencies" >&2
             exit 1
           fi
-          doctor_json="$(./stage/bin/tela doctor --json || true)"
+          doctor_json="$(env -u LD_LIBRARY_PATH ./stage/bin/tela doctor --json || true)"
           if ! grep -q '"codec_gazer": true' <<< "$doctor_json"; then
             echo "ERROR: tela was built without the CodecOPSD codec gazer: --ref-tokens codec would fail" >&2
             exit 1
@@ -144,7 +154,7 @@ jobs:
           mkdir -p dist
           cp -L ./stage/lib/libtela_w4a4.so dist/libtela_w4a4-linux-x86_64.so
           rm -f ./stage/lib/libtela_w4a4.so
-          tar -czf dist/tela-linux-x86_64.tar.gz -C stage bin lib assets presets include
+          tar -czf dist/tela-linux-x86_64.tar.gz -C stage bin lib assets presets include LICENSE THIRD_PARTY_NOTICES.txt LICENSE.LGPL-2.1
 
       - name: Install and verify portable Windows artifacts
         if: runner.os == 'Windows'
@@ -154,13 +164,17 @@ jobs:
           cmake --install build --prefix stage
           Copy-Item "$env:CUDA_PATH\bin\cudart64_12.dll" stage\bin\
           Copy-Item "$env:CUDA_PATH\bin\cublasLt64_12.dll" stage\bin\
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.txt stage\
+          foreach ($f in @("stage\LICENSE", "stage\THIRD_PARTY_NOTICES.txt")) {
+            if (-not (Test-Path $f) -or ((Get-Item $f).Length -eq 0)) { throw "Missing compliance file $f" }
+          }
           $helpOut = (& .\stage\bin\tela.exe --help 2>&1 | Out-String)
           if ($helpOut -notmatch "usage:") { throw "tela.exe --help did not print usage" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item .\stage\bin\tela_w4a4.dll dist\tela_w4a4-windows-x86_64.dll
           Remove-Item -Force .\stage\bin\tela_w4a4.dll -ErrorAction SilentlyContinue
           Remove-Item -Force .\stage\lib\tela_w4a4.lib -ErrorAction SilentlyContinue
-          Compress-Archive -Path stage\bin, stage\lib, stage\assets, stage\presets, stage\include -DestinationPath dist\tela-windows-x86_64.zip -Force
+          Compress-Archive -Path stage\bin, stage\lib, stage\assets, stage\presets, stage\include, stage\LICENSE, stage\THIRD_PARTY_NOTICES.txt -DestinationPath dist\tela-windows-x86_64.zip -Force
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
