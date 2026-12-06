@@ -143,7 +143,34 @@ Every row uses identical `dama_sheet_final.png`, motion guide `<Video 1>`, promp
 
 Opt-in [CodecOPSD](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_codecopsd.mp4) prunes reference tokens down to `18.9 s` DiT and `25.0 s` wall, or `1.94×` faster than ComfyUI. Additional pure-Ref2VA scenes with generated 32 kHz [BigVGAN](https://arxiv.org/abs/2206.04658) audio: [Candlelit Palazzo + Live Ermine](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_palazzo_ermine_w4a8.mp4) in `24.5 s`, and [Rainy Shinjuku Walk](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_tokyo_walk_w4a8.mp4) in `26.4 s`.
 
-### 2 · Long-Video Windowing From 6 s to 60 s (`MultiDiffusion` & `--window-blend warmup`)
+### 2 · Multi-Reference Videos (`<Video 1..K>`)
+
+Pass repeatable `--ref video1.mp4 --ref video2.mp4` flags to fuse up to 16 reference videos (`<Video 1>`, `<Video 2>`, ..., `<Video K>`) in a single `Ref2VA` render, with optional per-video `:Xmp` sizing and optional `<Picture 1..N>` character sheets. Multi-video renders default to `--audio generate` and inject each clip's soundtrack as `<Audio 1..J>`, letting MiniMax-H3 combine multiple speakers, languages, motions, and environments in one pass.
+
+| `<Video 1>` | `<Video 2>` | Output (click for MP4 with audio) |
+|:---:|:---:|:---:|
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/multi-video/cara_input_v1.gif" width="185" alt="Cara reference video 1 English">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/multi-video/cara_input_v1.mp4)<br>**Pure 2-Video · Cara**<br>English · `4.46 s` · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/multi-video/cara_input_v1.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/multi-video/dama_espresso_input_v2.gif" width="185" alt="La Dama Cafe reference video 2 Italian">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/multi-video/dama_espresso_input_v2.mp4)<br>**La Dama Café**<br>Italian · `3.04 s` · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/multi-video/dama_espresso_input_v2.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/multi-video/cara_and_dama_cafe_out.gif" width="290" alt="Merged 16:9 Cafe output with Cara and La Dama">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/multi-video/cara_and_dama_cafe_out.mp4)<br>**16:9 Merged Café · `71.4 s` RTX 4090**<br>Zero image sheets · both characters &amp; languages · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/multi-video/cara_and_dama_cafe_out.mp4) |
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/multi-video/crush_input_v1.gif" width="185" alt="crush expression and motion reference video 1">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/multi-video/crush_input_v1.mp4)<br>**2-Video + Sheet · `crush`**<br>Expression &amp; motion · `3.04 s` · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/multi-video/crush_input_v1.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/multi-video/night_car_input_v2.gif" width="230" alt="Night Car scene and lighting reference video 2">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/multi-video/night_car_input_v2.mp4)<br>**Night Car**<br>Scene &amp; lighting · `3.07 s` · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/multi-video/night_car_input_v2.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/multi-video/dama_crush_nightcar_out.gif" width="185" alt="Merged La Dama Night Car output with Italian speech">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/multi-video/dama_crush_nightcar_out.mp4)<br>**La Dama Night Car · `53.4 s` RTX 4090**<br>With [`dama_sheet_final.png`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/refs/dama_sheet_final.png) · Italian speech · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/multi-video/dama_crush_nightcar_out.mp4) |
+
+```bash
+# Pure 2-video multi-character fusion with automatic dual-voice audio generation
+tela render \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --ref cara_input_v1.mp4:0.23mp --ref dama_espresso_input_v2.mp4:0.23mp \
+  --size 1312x736 --frames 107 --seed 1489 \
+  --prompt @cara_and_dama_cafe_prompt.txt -o cara_and_dama_cafe_out.mp4
+
+# 2-video + character sheet (<Picture 1> identity + <Video 1> motion + <Video 2> scene & lighting)
+tela render \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --ref dama_sheet_final.png:0.92mp --ref crush_input_v1.mp4 --ref night_car_input_v2.mp4:0.23mp \
+  --frames 73 --seed 1489 \
+  --prompt @dama_crush_nightcar_prompt.txt -o dama_crush_nightcar_out.mp4
+```
+
+### 3 · Long-Video Windowing From 6 s to 60 s (`MultiDiffusion` & `--window-blend warmup`)
 
 Full-sequence attention grows quadratically in VRAM as clip length increases. `tela` runs temporal context windows with `--window-frames 141` on MiniMax-H3's `5k+2` latent grid so VRAM stays flat at any duration, supporting ` || ` per-window story beats for multi-beat scripts.
 
@@ -168,7 +195,7 @@ Flat-VRAM MultiDiffusion scaling measured on RTX 4090 at 0.92 MP:
 | 20.0 s | 481 | 5 | `17,423 MiB` | `311.5 s` | `−0.01%` VRAM delta |
 | 60.0 s | 1,433 | 14 | `17,423 MiB` | `1.001×` linear | Flat `O(1)` VRAM, seam ratio `0.959×` |
 
-### 3 · Native 16.82 MP Stills & `I2V + Audio`
+### 4 · Native 16.82 MP Stills & `I2V + Audio`
 
 `MiniMax-H3-Image` renders native `3552×4736` stills in 6 PDD steps at `13.1 GiB` peak VRAM on RTX 4090: `12.4 s` DiT in INT8 or `16.0 s` DiT in W4A8 (`~22 s` wall with `--ref`), plus `0.80 s` decode with `--image-vae auto`. `Ref2VA --frames 1` renders 4.09 MP stills in `~30 s` wall. Dropping `ostris_h3_image_vae_fp16.safetensors` into `~/.tela/models/vae/` cuts the official 2D ViT VAE's 16 px patch seam excess by 85% to 100% at zero extra decode time, falling back automatically to `minimax_h3_image_vae_fp16` if Ostris is absent.
 
@@ -194,7 +221,7 @@ Rows 1 to 4 pass one raw face crop, [`cara-face.png`](https://huggingface.co/dat
 | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_tokyo_neon.jpg" width="210">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_tokyo_neon.png)<br>**2 · Tokyo Neon** · [16.82 MP](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_tokyo_neon_h3image_w4a8_16mp.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_i2v_tokyo_int8.gif" width="210">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_i2v_tokyo_int8.mp4)<br>Wall `24.8 s` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_i2v_tokyo_w4a8.gif" width="210">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_i2v_tokyo_w4a8.mp4)<br>Wall `22.2 s` · **19.15 dB** |
 | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_gallery_flash.jpg" width="210">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_gallery_flash.png)<br>**3 · Art Gallery Flash** · [16.82 MP](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_gallery_flash_h3image_w4a8_16mp.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_i2v_gallery_int8.gif" width="210">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_i2v_gallery_int8.mp4)<br>Wall `18.5 s` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_i2v_gallery_w4a8.gif" width="210">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_i2v_gallery_w4a8.mp4)<br>Wall `21.0 s` · **24.73 dB** |
 
-### 4 · Synchronized Talking-Head Speech & Decoder-Free `pi-H3` DWD
+### 5 · Synchronized Talking-Head Speech & Decoder-Free `pi-H3` DWD
 
 Audio-safe TeaCache step skipping via `--step-cache tea --step-cache-thresh 0.30` pairs with `--spark-topk 0.15 --spark-warmup 0.12` to skip 8 to 9 of 25 steps at zero extra VRAM while keeping 51/51 spoken words intact.
 
@@ -218,7 +245,7 @@ Audio-safe TeaCache step skipping via `--step-cache tea --step-cache-thresh 0.30
 | **2 · Espresso** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/t2v_espresso_macro_fl2va.gif" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/t2v_espresso_macro_fl2va.mp4)<br>DiT `65.9 s` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/2687e70958b9824daa314cb2d9acd38a8ea95b07/gifs/pih3_espresso_2step.gif" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/2687e70958b9824daa314cb2d9acd38a8ea95b07/videos/pih3_espresso_2step.mp4)<br>DiT **`13.9 s`** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/2687e70958b9824daa314cb2d9acd38a8ea95b07/gifs/pih3_espresso_4step.gif" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/2687e70958b9824daa314cb2d9acd38a8ea95b07/videos/pih3_espresso_4step.mp4)<br>DiT **`24.9 s`** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/2687e70958b9824daa314cb2d9acd38a8ea95b07/gifs/pih3_espresso_8step.gif" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/2687e70958b9824daa314cb2d9acd38a8ea95b07/videos/pih3_espresso_8step.mp4)<br>DiT **`50.5 s`** |
 | **3 · Amalfi Cliffs** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/t2v_amalfi_cliffs_fl2va.gif" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/t2v_amalfi_cliffs_fl2va.mp4)<br>DiT `65.9 s` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/2687e70958b9824daa314cb2d9acd38a8ea95b07/gifs/pih3_amalfi_2step.gif" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/2687e70958b9824daa314cb2d9acd38a8ea95b07/videos/pih3_amalfi_2step.mp4)<br>DiT **`14.2 s`** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/2687e70958b9824daa314cb2d9acd38a8ea95b07/gifs/pih3_amalfi_4step.gif" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/2687e70958b9824daa314cb2d9acd38a8ea95b07/videos/pih3_amalfi_4step.mp4)<br>DiT **`25.3 s`** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/2687e70958b9824daa314cb2d9acd38a8ea95b07/gifs/pih3_amalfi_8step.gif" width="155">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/2687e70958b9824daa314cb2d9acd38a8ea95b07/videos/pih3_amalfi_8step.mp4)<br>DiT **`50.5 s`** |
 
-### 5 · First-Frame & First/Last-Frame Conditioning (`FL2VA`)
+### 6 · First-Frame & First/Last-Frame Conditioning (`FL2VA`)
 
 Pass `--first-frame`, `--last-frame`, or both on any `FL2VA` checkpoint to lock the opening frame, closing frame, or both endpoints while generating synchronized motion and 32 kHz stereo audio in between. Passing the same image to both flags encodes it once and produces a seamless loop. Canvas size is inferred automatically when `--size` is omitted.
 
@@ -232,7 +259,7 @@ Anchor PSNR and SSIM below measure how closely the rendered start or end frame m
 |:---:|:---:|:---:|:---:|
 | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/fl2va_first_last_ugc.gif" width="180" alt="FL2VA First + Last">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/fl2va_first_last_ugc.mp4)<br>f0 **32.63 dB** (`0.916`) · f123 **37.02 dB** (`0.956`)<br>DiT `49.7 s` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/fl2va_idle_loop.gif" width="180" alt="FL2VA Seamless Loop">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/fl2va_idle_loop.mp4)<br>f0 **32.47 dB** (`0.914`) · f72 **32.54 dB** (`0.915`)<br>DiT `24.9 s` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/fl2va_first_only.gif" width="180" alt="FL2VA First-Only">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/fl2va_first_only.mp4)<br>f0 **32.61 dB** (`0.916`)<br>DiT `22.6 s` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/fl2va_last_only.gif" width="180" alt="FL2VA Last-Only">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/fl2va_last_only.mp4)<br>f72 **37.09 dB** (`0.956`)<br>DiT `21.9 s` |
 
-### 6 · Reference Cache (`--ref-cache`)
+### 7 · Reference Cache (`--ref-cache`)
 
 Implements [Divide and Accelerate (DnA)](https://arxiv.org/abs/2612.06310) ([project page](https://cornell-vailab.github.io/DnA/)): caches reference-token KV across denoising steps and stacks directly on top of Spark-H3. Pass `--ref-cache dna` (or `--ref-cache dna:0,3` for custom refresh steps), or `--ref-cache auto` to trigger automatically when reference tokens are `>= 35%` of the sequence.
 
@@ -249,7 +276,7 @@ Measured sequentially on RTX 3090 (`Ref2VA` INT8, 6-step Pika LoRA, `--spark on`
 | **Crush 1:1** (`0.92mp` guide) | `45%` | `151.90 s` | **`104.41 s`** | **`1.45×`** | `195.7 s` | **`154.8 s`** | `20.35 dB` | `0.838` |
 | **Bridge 1:1** (`0.92mp` guide) | `46%` | `147.12 s` | **`100.06 s`** | **`1.47×`** | `190.9 s` | **`150.0 s`** | **`22.11 dB`** | **`0.865`** |
 
-### 7 · Viggle Remake Character Swap & Video Editing
+### 8 · Viggle Remake Character Swap & Video Editing
 
 `--preset viggle-remake` runs [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) checkpoints in 6 Euler steps with forced guide audio, text-only 2 fps Qwen3-VL conditioning, and Spark-H3 enabled. Calibrated 4-bit drop-in checkpoints are hosted at [`sfumato-ai/Viggle-Remake-INT4`](https://huggingface.co/sfumato-ai/Viggle-Remake-INT4) (`11.78 GB` universal W4A8, saving `9.1 GB` VRAM with `36.99 dB` edit and `30.07 dB` swap parity vs INT8) and [`sfumato-ai/Viggle-Remake-NVFP4`](https://huggingface.co/sfumato-ai/Viggle-Remake-NVFP4) (`12.83 GB` Blackwell). Leave `--pins` unset for unpinned character-sheet swaps, pass `--refmod <name>` to skip character-sheet PNG encoding entirely, or pass `--pins 12,184` to lock painted keyframes and release them at step 4 via `keyframe-until=0.9`.
 
@@ -295,7 +322,7 @@ tela render --preset viggle-remake \
   --prompt @prompt_edit_remove_turbines.txt -o edit_remove_turbines.mp4
 ```
 
-### 8 · Native RefMods (Pre-Encoded Reusable Concepts)
+### 9 · Native RefMods (Pre-Encoded Reusable Concepts)
 
 `tela refmod` encodes a character sheet, video clip, or voice sample through the 3D Video VAE once and saves the resulting latent grid as a compact `.safetensors` file in `~/.tela/models/refmods/`. Every future render passes `--refmod <name>[:strength[:copies]]` at `0.0 ms` of VAE reference encoding time. Because MiniMax-H3 normalizes spatial 3D RoPE by `sqrt(H · W)`, one baked file works across both 16:9 widescreen and 9:16 vertical outputs, stacks with community [ComfyUI-MiniMaxH3Mod](https://github.com/Luisacaotica/ComfyUI-MiniMaxH3Mod) `v1`–`v5` RefMods, and drives multi-shot `--shots` storyboards with zero weight reloads. See the full guide in [`docs/refmod.md`](docs/refmod.md).
 
@@ -316,7 +343,7 @@ tela render --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --s
   --size 1344x768 --frames 73 --audio generate --prompt "..." -o dama_vanellope_1mp_stack.mp4
 ```
 
-### 9 · Localized Video & Image Inpainting + `--facefix`
+### 10 · Localized Video & Image Inpainting + `--facefix`
 
 **How inpainting works (`--canvas` + `--mask`):** Instead of regenerating the entire frame, `tela` locks every untouched latent token at clean anchor `0.999` and denoises only the masked tokens. Along gray feather edges, Differential Diffusion blends noise levels smoothly so the edit joins the scene without a hard border. Everything outside the mask stays untouched (`> 41–43 dB` PSNR on H.264 video, right at the compression floor, and pixel-exact on stills) with zero DiT slowdown.
 
