@@ -259,6 +259,27 @@ tela render --preset viggle-remake \
   --prompt @prompt_edit_remove_turbines.txt -o edit_remove_turbines.mp4
 ```
 
+### 8 · Native RefMods (Pre-Encoded Reusable Concepts)
+
+`tela refmod` encodes a character sheet, video clip, or voice sample through the 3D Video VAE once and saves the resulting latent grid as a compact `.safetensors` file in `~/.tela/models/refmods/`. Every future render passes `--refmod <name>[:strength[:copies]]` at `0.0 ms` of VAE reference encoding time. Because MiniMax-H3 normalizes spatial 3D RoPE by `sqrt(H · W)`, one baked file works across both 16:9 widescreen and 9:16 vertical outputs, stacks with community [ComfyUI-MiniMaxH3Mod](https://github.com/Luisacaotica/ComfyUI-MiniMaxH3Mod) `v1`–`v5` RefMods, and drives multi-shot `--shots` storyboards with zero weight reloads. See the full guide in [`docs/refmod.md`](docs/refmod.md).
+
+All four 1.0 MP clips below were rendered on RTX 4090 (`dit=w4a8`, `--spark on`, `50/50` resident, `heap_parks=0`, `0.0 ms` VAE ref-encode) from the exact same `389 KB` `la_dama_1mp.safetensors` baked once in `650.8 ms`. Click any preview for the full 1.0 MP MP4 with 32 kHz stereo audio.
+
+| 1 · Pure RefMod (`16:9`) | 2 · Video Inpaint + RefMod (`9:16`) | 3 · Stacked `tela` + ComfyUI `v2` | 4 · 2-Shot Storyboard (`--shots`) |
+|:---:|:---:|:---:|:---:|
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/refmod/dama_refmod_1mp_venice.gif" width="180" alt="Pure RefMod 1.0 MP Venice canal">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/refmod/dama_refmod_1mp_venice.mp4)<br>`1344×768` · 73 f · **`24.4 s`**<br>`0.0 ms` ref-encode | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/refmod/dama_cafe_1mp_edit.gif" width="180" alt="Localized video inpaint 1.0 MP Milan cafe">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/refmod/dama_cafe_1mp_edit.mp4)<br>`864×1184` · 56 f · **`24.3 s`**<br>**`42.60 dB`** outside mask · [Base](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/refmod/dama_cafe_1mp_base.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/refmod/dama_vanellope_1mp_stack.gif" width="180" alt="La Dama and Vanellope stacked RefMods">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/refmod/dama_vanellope_1mp_stack.mp4)<br>`1344×768` · 73 f · **`33.5 s`**<br>`la_dama_1mp` + `vanellope:0.85` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/refmod/dama_2shot_1mp.gif" width="180" alt="La Dama 2-shot 1.0 MP storyboard">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/refmod/dama_2shot_1mp.mp4)<br>`1344×768` · 146 f · **`59.0 s`**<br>Venice → Milan · `0` reloads |
+
+```bash
+# Bake once (650.8 ms -> 389 KB v4 file in ~/.tela/models/refmods/)
+tela refmod --ref dama_sheet_dressed_2x.png:1.0mp --name "La Dama (1.0 MP)" --concept character -o la_dama_1mp
+
+# Reuse at 16:9, 9:16, stacked with ComfyUI-MiniMaxH3Mod, or inside --shots @storyboard.json
+tela render --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --refmod la_dama_1mp --refmod vanellope_example.safetensors:0.85 \
+  --size 1344x768 --frames 73 --audio generate --prompt "..." -o dama_vanellope_1mp_stack.mp4
+```
+
 ---
 
 ## Getting Started
@@ -525,6 +546,7 @@ Everything in `tela` is written from scratch in C++20 and CUDA with zero registe
 | **Kitty Graphics Protocol** | [sw.kovidgoyal.net/kitty/graphics-protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) | Zero-dependency inline RGB24 terminal rendering using `a=T,f=24` |
 | **Pika Flex & LightX2V Turbo LoRAs** | [Pika-Labs/Pika-H3-Flex](https://huggingface.co/Pika-Labs/Pika-H3-Flex) · [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo) | 6-step Pika Ref2VA and 8-step LightX2V FL2VA distilled LoRAs |
 | **Viggle Remake** | [Viggle/Viggle-Remake](https://huggingface.co/Viggle/Viggle-Remake) | 6-step character-sheet swap, pinned keyframe swap, and video editing (`--preset viggle-remake`) |
+| **ComfyUI-MiniMaxH3Mod** | [Luisacaotica/ComfyUI-MiniMaxH3Mod](https://github.com/Luisacaotica/ComfyUI-MiniMaxH3Mod) | `v1`–`v5` RefMod `.safetensors` schema and on-manifold blur weakening (`tela refmod`, `--refmod`) |
 | **Sfumato INT4, NVFP4 & Showcase** | [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) · [`sfumato-ai/MiniMax-H3-NVFP4`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4) · [`sfumato-ai/tela-showcase`](https://huggingface.co/datasets/sfumato-ai/tela-showcase) | Pre-calibrated Full-Hessian INT4/W4A8 and Blackwell NVFP4 checkpoints, plus full-HD showcase media |
 | ***Lady with an Ermine*, c. 1489** | Leonardo da Vinci · Public Domain · Wikimedia Commons | Reference painting for zero-shot multi-modality verification |
 
