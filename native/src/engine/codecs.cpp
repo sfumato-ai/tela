@@ -263,7 +263,8 @@ struct Codecs::Impl {
       any_resident = text || video_enc || video_dec || image_dec || audio || audio_dec;
     }
     const bool text_is_w4 = paths.text_precision == text_encoder::WeightPrecision::int4 ||
-                            paths.text_precision == text_encoder::WeightPrecision::w4a8;
+                            paths.text_precision == text_encoder::WeightPrecision::w4a8 ||
+                            text_encoder::is_nvfp4_precision(paths.text_precision);
     const std::size_t min_total = text_is_w4 ? (std::size_t(40) << 30) : (std::size_t(36) << 30);
     const std::size_t min_avail =
         !any_resident ? (text_is_w4 ? (std::size_t(24) << 30) : (std::size_t(12) << 30))

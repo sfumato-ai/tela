@@ -12,6 +12,7 @@
 #include "engine/request.h"
 #include "engine/stages.h"
 #include "kernels/linear/calibrate_int4.h"
+#include "kernels/linear/nvfp4_format.h"
 #include "models/common/sampler.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/hessian_h3.h"
@@ -149,10 +150,10 @@ std::string_view picture_label_of(const h3_engine& e) {
 Options resolved(Options options) {
   apply_env_defaults(options);
   const auto roots = parse::model_search_roots(options.has_explicit_models ? options.models : fs::path{});
+  cudaDeviceProp prop{};
+  const bool has_fp4 = cudaGetDeviceProperties(&prop, options.device) == cudaSuccess &&
+                       (prop.major * 10 + prop.minor == 120 || prop.major * 10 + prop.minor == 121);
   if (options.checkpoint.empty() && !options.pack.is_remake) {
-    cudaDeviceProp prop{};
-    const bool has_fp4 = cudaGetDeviceProperties(&prop, options.device) == cudaSuccess &&
-                         (prop.major * 10 + prop.minor == 120 || prop.major * 10 + prop.minor == 121);
     options.checkpoint = find_default_checkpoint(roots, has_fp4);
   }
   if (options.checkpoint.empty())
@@ -160,19 +161,20 @@ Options resolved(Options options) {
                                  ? "remake mode requires an explicit --checkpoint (e.g. viggle_remake_swap_*)"
                                  : "the checkpoint is not set (--checkpoint, or a preset that names it)");
   options.checkpoint = parse::resolve_model(options.checkpoint, "diffusion_models", roots, "checkpoint");
-  if (!options.has_explicit_text_encoder && !options.has_explicit_text_precision)
-    options.text_encoder = find_default_text_encoder(roots);
-  options.text_encoder = parse::resolve_model(options.text_encoder, "text_encoders", roots, "text_encoder", false);
-  if (!options.has_explicit_text_precision) {
-    std::error_code ec;
-    if (fs::is_regular_file(options.text_encoder, ec) && !ec) {
-      try {
-        if (text_encoder::is_w4a8_checkpoint(Safetensors(options.text_encoder)))
-          options.text_precision = text_encoder::WeightPrecision::w4a8;
-      } catch (const std::exception&) {
+  if (!options.has_explicit_text_encoder) {
+    if (!options.has_explicit_text_precision) {
+      options.text_encoder = find_default_text_encoder(roots, has_fp4);
+    } else if (text_encoder::is_nvfp4_precision(options.text_precision)) {
+      const fs::path native = parse::resolve_model(options.text_encoder, "text_encoders", roots, "text_encoder", false);
+      std::error_code ec;
+      if (!fs::is_regular_file(native, ec)) {
+        const fs::path awq = parse::resolve_model(k_text_nvfp4_awq_file, "text_encoders", roots, "text_encoder", false);
+        if (fs::is_regular_file(awq, ec)) options.text_encoder = awq;
       }
     }
   }
+  options.text_encoder = parse::resolve_model(options.text_encoder, "text_encoders", roots, "text_encoder", false);
+  options.text_precision = resolve_text_precision(options, has_fp4);
   options.video_vae = parse::resolve_model(options.video_vae, "vae", roots, "video_vae", false);
   options.video_vae_decode = parse::resolve_model(options.video_vae_decode, "vae", roots, "video_vae_decode", false);
   if (!options.has_explicit_video_vae && !fs::exists(options.video_vae) && fs::exists(options.video_vae_decode))
@@ -347,6 +349,8 @@ std::string identity_of(const Options& o) {
   else if (o.vae_decode_precision == vae::DecodePrecision::int8_bf16) id += "|vae_dec=int8_bf16";
   if (o.text_precision == text_encoder::WeightPrecision::int4) id += "|text_int4=1";
   else if (o.text_precision == text_encoder::WeightPrecision::w4a8) id += "|text=w4a8";
+  else if (o.text_precision == text_encoder::WeightPrecision::nvfp4) id += "|text=nvfp4";
+  else if (o.text_precision == text_encoder::WeightPrecision::nvfp4a8) id += "|text=nvfp4a8";
   if (o.window_frames != 0) id += "|wf=" + std::to_string(o.window_frames);
   if (o.window_overlap != 0) id += "|wo=" + std::to_string(o.window_overlap);
   if (!o.codec_opsd.ref_mask.empty()) id += "|ref_mask=" + o.codec_opsd.ref_mask.string();
@@ -945,7 +949,8 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     codecs.finish_encode();
   }};
   const bool text_is_w4 = e.options.text_precision == text_encoder::WeightPrecision::int4 ||
-                          e.options.text_precision == text_encoder::WeightPrecision::w4a8;
+                          e.options.text_precision == text_encoder::WeightPrecision::w4a8 ||
+                          text_encoder::is_nvfp4_precision(e.options.text_precision);
   const std::size_t enc_host_need_bytes = text_is_w4 ? (std::size_t(16) << 30) : (std::size_t(3) << 30);
   if (host_ram_tight_for(enc_host_need_bytes)) release_dit_host_pins(e);
   const ConditioningResult cond = encode_conditioning(e, s, codecs, out);
@@ -1262,18 +1267,25 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   cudaStream_t stream = nullptr;
   CUDA_CHECK(cudaStreamCreate(&stream));
   ScopeGuard destroy_stream{[&] { if (stream) cudaStreamDestroy(stream); }};
-  const Safetensors probe(opts.checkpoint);
-  if (text_encoder::is_qwen3vl_checkpoint(probe)) {
-    if (opts.quantize_format != linear::Format::int4)
-      throw std::runtime_error("tela quantize: Qwen3-VL text encoder currently supports --format int4");
-    if (!opts.loras.empty() || !opts.dwd_adapter.empty())
-      throw std::runtime_error("tela quantize: --lora and --dwd-adapter are not supported for Qwen3-VL text encoders");
-    text_encoder::W4A8ExportOptions w4a8_opts;
-    w4a8_opts.act_scales = opts.act_scales;
-    w4a8_opts.hessians_dir = opts.hessians;
-    text_encoder::export_w4a8(opts.checkpoint, out_path, stream, w4a8_opts);
-    gpu::sync_download(stream);
-    return;
+  {
+    const Safetensors probe(opts.checkpoint);
+    if (text_encoder::is_qwen3vl_checkpoint(probe)) {
+      if (opts.quantize_format != linear::Format::int4 && opts.quantize_format != linear::Format::nvfp4)
+        throw std::runtime_error("tela quantize: Qwen3-VL text encoder supports --format int4 or --format nvfp4");
+      if (!opts.loras.empty() || !opts.dwd_adapter.empty())
+        throw std::runtime_error("tela quantize: --lora and --dwd-adapter are not supported for Qwen3-VL text encoders");
+      if (opts.quantize_format == linear::Format::nvfp4) {
+        const int hadamard = opts.is_nvfp4_hadamard ? linear::nvfp4::k_block_elems : 0;
+        text_encoder::export_nvfp4(opts.checkpoint, out_path, stream, hadamard, true);
+      } else {
+        text_encoder::W4A8ExportOptions w4a8_opts;
+        w4a8_opts.act_scales = opts.act_scales;
+        w4a8_opts.hessians_dir = opts.hessians;
+        text_encoder::export_w4a8(opts.checkpoint, out_path, stream, w4a8_opts);
+      }
+      gpu::sync_download(stream);
+      return;
+    }
   }
 
   const bool dwd_has_dit = has_dit_adapter_tensors(opts.dwd_adapter);

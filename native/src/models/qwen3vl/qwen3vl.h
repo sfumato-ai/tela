@@ -46,7 +46,11 @@ inline constexpr int k_vision_pieces_w4 = 5;
 inline constexpr int k_w4_group = 32;
 inline constexpr int k_mlp_chunk = 4096;
 
-enum class WeightPrecision : std::uint8_t { int8, int4, w4a8 };
+enum class WeightPrecision : std::uint8_t { int8, int4, w4a8, nvfp4, nvfp4a8 };
+
+inline constexpr bool is_nvfp4_precision(WeightPrecision precision) noexcept {
+  return precision == WeightPrecision::nvfp4 || precision == WeightPrecision::nvfp4a8;
+}
 
 struct Host {
   std::unique_ptr<Pinned> region;
@@ -57,6 +61,9 @@ struct Host {
   int w4a8_rank = linear::int4::default_rank;
   bool w4a8_has_smooth = true;
   bool w4a8_weights_prepared = true;
+  int nvfp4_hadamard = 0;
+  bool nvfp4_scales_packed = true;
+  bool nvfp4_has_pre_scale = false;
 
   bool is_pinned() const { return region && region->is_pinned(); }
   std::byte* data() const { return region ? region->data() : nullptr; }
@@ -82,6 +89,12 @@ struct LayerW4 {
 struct LayerW4A8 {
   linear::Weight qkv, o, gate_up, down;
   const __nv_bfloat16 *ln1 = nullptr, *ln2 = nullptr, *q_norm = nullptr, *k_norm = nullptr;
+};
+
+struct LayerNvfp4 {
+  linear::Weight qkv, o, gate_up, down;
+  const __nv_bfloat16 *ln1 = nullptr, *ln2 = nullptr, *q_norm = nullptr, *k_norm = nullptr;
+  bool scales_packed = true;
 };
 
 struct VisionBlock {
@@ -117,16 +130,22 @@ struct W4A8ExportOptions {
 
 bool is_qwen3vl_checkpoint(const Safetensors& checkpoint);
 bool is_w4a8_checkpoint(const Safetensors& checkpoint);
+bool is_nvfp4_checkpoint(const Safetensors& checkpoint);
 Host load(const Safetensors& checkpoint, bool allow_pin = true);
 Host load_w4(const Safetensors& checkpoint, const std::filesystem::path& checkpoint_path = {});
 Host load_w4a8(const Safetensors& checkpoint, bool allow_pin = true);
+Host load_nvfp4(const Safetensors& checkpoint, WeightPrecision precision = WeightPrecision::nvfp4, bool allow_pin = true);
 void export_w4a8(const std::filesystem::path& checkpoint, const std::filesystem::path& out_path, cudaStream_t stream,
                  const W4A8ExportOptions& opts = {});
+void export_nvfp4(const std::filesystem::path& checkpoint, const std::filesystem::path& out_path,
+                  cudaStream_t stream, int hadamard = 0, bool search_4over6 = true);
 std::size_t layer_slot_bytes(WeightPrecision precision, int w4a8_group_size = linear::int4::default_group_size,
-                             int w4a8_rank = linear::int4::default_rank, bool w4a8_has_smooth = true);
+                             int w4a8_rank = linear::int4::default_rank, bool w4a8_has_smooth = true,
+                             bool nvfp4_has_pre_scale = false);
 Layer layer_at(const std::byte* slot);
 LayerW4 layer_w4_at(const std::byte* slot);
 LayerW4A8 layer_w4a8_at(const std::byte* slot, int group_size, int rank, bool has_smooth, bool prepared = true);
+LayerNvfp4 layer_nvfp4_at(const std::byte* slot, int hadamard = 0, bool scales_packed = true, bool has_pre_scale = false);
 Vision vision_at(std::span<const std::byte* const> slot_ptrs);
 Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2);
 
@@ -233,6 +252,9 @@ void forward_lm_layer(nn::Ctx& c, int index, const Layer& w, const Rows& rows, f
 void forward_lm_layer(nn::Ctx& c, int index, const LayerW4A8& w, const Rows& rows, float* h, __nv_bfloat16* prefix_kv,
                       bool weights_prepared = true, const AttnCapture* capture = nullptr, int attn_chunk = k_mlp_chunk,
                       int mlp_chunk_rows = k_mlp_chunk, bool is_single_kv_slot = false);
+void forward_lm_layer(nn::Ctx& c, int index, const LayerNvfp4& w, const Rows& rows, float* h, __nv_bfloat16* prefix_kv,
+                      linear::Path proj_path, linear::Path down_path, const AttnCapture* capture = nullptr,
+                      int attn_chunk = k_mlp_chunk, int mlp_chunk_rows = k_mlp_chunk, bool is_single_kv_slot = false);
 
 struct Span {
   Picture first, second;
@@ -270,6 +292,29 @@ inline __nv_bfloat16 f32_to_bf16(float f) noexcept {
   raw.x = static_cast<std::uint16_t>(u >> 16);
   return __nv_bfloat16(raw);
 }
+
+struct EmbedMeta {
+  Dtype dtype = Dtype::bf16;
+  std::size_t offset_bytes = 0;
+  std::size_t vocab_rows = 0;
+  std::vector<float> scales;
+};
+
+EmbedMeta read_embed_meta(const Safetensors& checkpoint);
+float quant_embed_int8(const __nv_bfloat16* src, std::int8_t* dst, int cols);
+void dequant_embed_int8(const std::int8_t* src, float scale, __nv_bfloat16* dst, int cols);
+bool is_comfy_nvfp4_checkpoint(const Safetensors& checkpoint);
+void swap_fp4_nibbles(const std::uint8_t* src, std::uint8_t* dst, std::size_t bytes);
+void repack_swizzled_nvfp4_scales(const std::uint8_t* src_swizzled, std::uint32_t* dst_packed_k64n,
+                                  int src_rows, int cols, int dst_row_offset, int dst_total_rows,
+                                  float scale_ratio = 1.0f);
+void invert_pre_quant_scale(const __nv_bfloat16* src_pre_scale, __nv_bfloat16* dst_smooth_scale, int cols);
+
+std::unique_ptr<Encoder, Close> open_nvfp4_emulated(const std::filesystem::path& checkpoint,
+                                                    const std::filesystem::path& tokenizer,
+                                                    linear::Path proj_path, linear::Path down_path);
+void dequantize_nvfp4_coded_f32(const linear::Coded& x, linear::Path path, float* out, cudaStream_t stream);
+void dual_swiglu_f32_to_bf16(const float* gate_up, __nv_bfloat16* out, int rows, int half_cols, cudaStream_t stream);
 
 struct ActObserver {
   void (*observe)(void* ctx, int layer, int proj_idx, const __nv_bfloat16* x, int rows, int cols,

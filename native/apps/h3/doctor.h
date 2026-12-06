@@ -134,7 +134,10 @@ inline void scan_models(DoctorReport& r, std::span<const parse::ModelRoot> activ
     return false;
   };
   const engine::Options def{};
-  r.has_text_encoder = has_in_roots("text_encoders", def.text_encoder);
+  const fs::path te_found = engine::find_default_text_encoder(active_roots, r.cc == 120 || r.cc == 121);
+  std::error_code te_ec;
+  r.has_text_encoder = (!te_found.parent_path().empty() && fs::is_regular_file(te_found, te_ec)) ||
+                       has_in_roots("text_encoders", def.text_encoder);
   r.has_video_vae_dec = has_in_roots("vae", def.video_vae_decode);
   r.has_video_vae_enc = has_in_roots("vae", def.video_vae) || r.has_video_vae_dec;
   if (r.has_video_vae_dec) r.video_vae_dec_file = def.video_vae_decode.filename().string();

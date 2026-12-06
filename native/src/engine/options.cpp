@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -190,18 +191,32 @@ void apply_quant(Options& options, std::string_view value) {
       fail("quant", value, "vae-video-dec must be one of int8 int8:bf16 int4");
     }
   } else if (part == "text") {
-    options.has_explicit_text_precision = true;
-    if (type == "int8") {
+    if (type == "auto") {
+      options.has_explicit_text_precision = false;
+      options.text_precision = text_encoder::WeightPrecision::int8;
+      if (!options.has_explicit_text_encoder) options.text_encoder = k_text_int8_file;
+    } else if (type == "int8") {
+      options.has_explicit_text_precision = true;
       options.text_precision = text_encoder::WeightPrecision::int8;
       if (!options.has_explicit_text_encoder) options.text_encoder = k_text_int8_file;
     } else if (type == "int4") {
+      options.has_explicit_text_precision = true;
       options.text_precision = text_encoder::WeightPrecision::int4;
       if (!options.has_explicit_text_encoder) options.text_encoder = k_text_int8_file;
     } else if (type == "w4a8") {
+      options.has_explicit_text_precision = true;
       options.text_precision = text_encoder::WeightPrecision::w4a8;
       if (!options.has_explicit_text_encoder) options.text_encoder = k_text_w4a8_file;
+    } else if (type == "nvfp4") {
+      options.has_explicit_text_precision = true;
+      options.text_precision = text_encoder::WeightPrecision::nvfp4;
+      if (!options.has_explicit_text_encoder) options.text_encoder = k_text_nvfp4_file;
+    } else if (type == "nvfp4a8") {
+      options.has_explicit_text_precision = true;
+      options.text_precision = text_encoder::WeightPrecision::nvfp4a8;
+      if (!options.has_explicit_text_encoder) options.text_encoder = k_text_nvfp4_file;
     } else {
-      fail("quant", value, "text must be one of int8 int4 w4a8");
+      fail("quant", value, "text must be one of auto int8 int4 w4a8 nvfp4 nvfp4a8");
     }
   } else {
     fail("quant", value, "unknown part '" + part + "' (must be one of dit attn attn-dense attn-sparse vae-video-enc vae-video-dec text)");
@@ -539,10 +554,16 @@ std::filesystem::path find_default_checkpoint(const std::filesystem::path& model
   return find_default_checkpoint(std::span<const parse::ModelRoot>(&root, 1), prefer_nvfp4);
 }
 
-std::filesystem::path find_default_text_encoder(std::span<const parse::ModelRoot> roots) {
+std::filesystem::path find_default_text_encoder(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4) {
   namespace fs = std::filesystem;
+  static constexpr std::string_view k_blackwell_order[5] = {
+      k_text_nvfp4_awq_file, k_text_nvfp4_file, k_text_w4a8_file, k_text_int8_file, k_text_bf16_file};
+  static constexpr std::string_view k_universal_order[3] = {k_text_w4a8_file, k_text_int8_file, k_text_bf16_file};
+  const std::span<const std::string_view> order =
+      prefer_nvfp4 ? std::span<const std::string_view>(k_blackwell_order)
+                   : std::span<const std::string_view>(k_universal_order);
   std::error_code ec;
-  for (const std::string_view name : {k_text_w4a8_file, k_text_int8_file}) {
+  for (const std::string_view name : order) {
     for (const parse::ModelRoot& rt : roots) {
       if (rt.dir.empty()) continue;
       const fs::path cand = rt.dir / "text_encoders" / name;
@@ -552,10 +573,34 @@ std::filesystem::path find_default_text_encoder(std::span<const parse::ModelRoot
   return k_text_int8_file;
 }
 
-std::filesystem::path find_default_text_encoder(const std::filesystem::path& models_dir) {
+std::filesystem::path find_default_text_encoder(const std::filesystem::path& models_dir, bool prefer_nvfp4) {
   if (models_dir.empty()) return k_text_int8_file;
   const parse::ModelRoot root{models_dir, "explicit"};
-  return find_default_text_encoder(std::span<const parse::ModelRoot>(&root, 1));
+  return find_default_text_encoder(std::span<const parse::ModelRoot>(&root, 1), prefer_nvfp4);
+}
+
+text_encoder::WeightPrecision resolve_text_precision(const Options& options, bool has_fp4) {
+  if (options.has_explicit_text_precision) return options.text_precision;
+  std::error_code ec;
+  if (!options.text_encoder.empty() && std::filesystem::is_regular_file(options.text_encoder, ec) && !ec) {
+    std::optional<Safetensors> st;
+    try {
+      st.emplace(options.text_encoder);
+    } catch (const std::exception&) {
+      return options.text_precision;
+    }
+    if (text_encoder::is_nvfp4_checkpoint(*st)) {
+      if (!has_fp4) {
+        throw std::runtime_error(
+            options.text_encoder.string() +
+            ": NVFP4 text encoder requires Blackwell (sm_120+); use a W4A8 or INT8 checkpoint on this GPU");
+      }
+      return text_encoder::WeightPrecision::nvfp4a8;
+    }
+    if (text_encoder::is_w4a8_checkpoint(*st)) return text_encoder::WeightPrecision::w4a8;
+    return text_encoder::WeightPrecision::int8;
+  }
+  return options.text_precision;
 }
 
 std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> roots) {
@@ -623,6 +668,12 @@ gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {
     throw std::runtime_error("vae-video-dec=int4 is unsupported on compute capability " +
                              std::to_string(facts.cc / 10) + "." + std::to_string(facts.cc % 10) +
                              " (s4x4 MMA removed on sm_90+); use --quant vae-video-dec=int8");
+  }
+  if (text_encoder::is_nvfp4_precision(options.text_precision) &&
+      !gpu::supported(linear::Format::nvfp4, linear::Path::base, facts)) {
+    throw std::runtime_error("text=nvfp4 requires Blackwell (sm_120+); got compute capability " +
+                             std::to_string(facts.cc / 10) + "." + std::to_string(facts.cc % 10) +
+                             "; use --quant text=w4a8, --quant text=int8, or --quant text=int4");
   }
   gpu::Overrides overrides = options.overrides;
   if (!overrides.weights) {

@@ -17,8 +17,11 @@
 
 namespace h3::engine {
 
-inline constexpr std::string_view k_text_int8_file = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
+inline constexpr std::string_view k_text_nvfp4_awq_file = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
+inline constexpr std::string_view k_text_nvfp4_file = "qwen3vl_32b_minimax_h3_nvfp4.safetensors";
 inline constexpr std::string_view k_text_w4a8_file = "qwen3vl_32b_minimax_h3_int4.safetensors";
+inline constexpr std::string_view k_text_int8_file = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
+inline constexpr std::string_view k_text_bf16_file = "qwen3vl_32b_minimax_h3_bf16.safetensors";
 inline constexpr std::string_view k_vae_fp16_file = "minimax_h3_video_vae_fp16.safetensors";
 inline constexpr std::string_view k_vae_int8_file = "minimax_h3_video_vae_int8_convrot.safetensors";
 inline constexpr std::string_view k_ostris_image_vae_file = "ostris_h3_image_vae_fp16.safetensors";
@@ -90,9 +93,11 @@ std::filesystem::path find_default_checkpoint(std::span<const parse::ModelRoot> 
 
 std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir, bool prefer_nvfp4 = false);
 
-std::filesystem::path find_default_text_encoder(std::span<const parse::ModelRoot> roots);
+std::filesystem::path find_default_text_encoder(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4 = false);
 
-std::filesystem::path find_default_text_encoder(const std::filesystem::path& models_dir);
+std::filesystem::path find_default_text_encoder(const std::filesystem::path& models_dir, bool prefer_nvfp4 = false);
+
+text_encoder::WeightPrecision resolve_text_precision(const Options& options, bool has_fp4);
 
 std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> roots);
 

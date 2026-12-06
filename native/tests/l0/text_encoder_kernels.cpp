@@ -1,6 +1,7 @@
 #include "check.h"
 #include "core/check.h"
 #include "kernels/linear/linear.h"
+#include "kernels/linear/nvfp4_format.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "test_gpu_utils.h"
 
@@ -121,6 +122,105 @@ void check_accumulate_col_sq_bf16(Rng& rng, int rows, int cols) {
   require(max_rel < 1e-10, "accumulate_col_sq_bf16 drifted vs FP64 reference");
 }
 
+double cosine_f32(const std::vector<float>& a, const std::vector<float>& b) {
+  require(a.size() == b.size(), "cosine_f32 size mismatch");
+  double dot = 0.0, na = 0.0, nb = 0.0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    dot += double(a[i]) * double(b[i]);
+    na += double(a[i]) * double(a[i]);
+    nb += double(b[i]) * double(b[i]);
+  }
+  return dot / std::sqrt(std::max(na * nb, 1e-30));
+}
+
+void check_nvfp4_dequant_and_swiglu(Rng& rng) {
+  constexpr int rows = 32, cols = 512;
+  const auto x_f32 = test_gpu::rand_uniform_f32(rng, sz(rows, cols), 1.5);
+  std::vector<__nv_bfloat16> x_bf16(x_f32.size());
+  for (std::size_t i = 0; i < x_f32.size(); ++i) x_bf16[i] = __float2bfloat16_rn(x_f32[i]);
+  const DeviceBuf<__nv_bfloat16> d_x(x_bf16);
+  DeviceBuf<float> d_deq(x_f32.size());
+
+  for (int had : {0, linear::nvfp4::k_block_elems}) {
+    for (linear::Path path : {linear::Path::base, linear::Path::w4a8}) {
+      const std::size_t cbytes = linear::nvfp4::coded_bytes(linear::Input::plain, rows, cols, path);
+      DeviceBuf<std::uint8_t> d_ws(cbytes);
+      const linear::Coded coded =
+          linear::nvfp4::quantize(linear::Input::plain, d_x.ptr, rows, cols, d_ws.ptr, 0, had, nullptr, path);
+      text_encoder::detail::dequantize_nvfp4_coded_f32(coded, path, d_deq.ptr, 0);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      const auto deq = d_deq.download();
+      const double cos = cosine_f32(x_f32, deq);
+      const double bar = (path == linear::Path::w4a8) ? 0.999 : 0.990;
+      std::printf("  [PASS] nvfp4 coded dequant had=%-2d path=%-4s cosine=%.6f\n",
+                  had, path == linear::Path::w4a8 ? "w4a8" : "base", cos);
+      require(cos >= bar, "nvfp4 coded dequant cosine below bar");
+    }
+  }
+
+  constexpr int half_cols = 256;
+  const DeviceBuf<float> d_gu(x_f32);
+  DeviceBuf<__nv_bfloat16> d_sw(sz(rows, half_cols));
+  text_encoder::detail::dual_swiglu_f32_to_bf16(d_gu.ptr, d_sw.ptr, rows, half_cols, 0);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const auto sw = d_sw.download();
+  double err_sq = 0.0, ref_sq = 0.0;
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < half_cols; ++c) {
+      const double g = x_f32[sz(r, cols) + sz(c)];
+      const double u = x_f32[sz(r, cols) + sz(half_cols + c)];
+      const double want = (g / (1.0 + std::exp(-g))) * u;
+      const double got = float(sw[sz(r, half_cols) + sz(c)]);
+      err_sq += (got - want) * (got - want);
+      ref_sq += want * want;
+    }
+  }
+  const double rel = std::sqrt(err_sq / std::max(ref_sq, 1e-30));
+  std::printf("  [PASS] dual_swiglu_f32_to_bf16 rel_l2=%.3e\n", rel);
+  require(rel < 5e-3, "dual_swiglu_f32_to_bf16 drifted vs FP64 reference");
+
+  const std::size_t wbytes = linear::nvfp4::weight_bytes(rows, cols);
+  DeviceBuf<std::uint8_t> d_wmem(wbytes);
+  DeviceBuf<std::uint8_t> d_lin(sz(rows, cols / linear::nvfp4::k_block_elems));
+  DeviceBuf<std::uint8_t> d_repacked(sz(rows, cols / linear::nvfp4::k_block_elems));
+  const DeviceBuf<float> d_wf32(x_f32);
+  const linear::Weight w = linear::nvfp4::place_weight(d_wmem.ptr, rows, cols, linear::nvfp4::k_block_elems, false);
+  linear::nvfp4::quantize_weight(d_wf32.ptr, w, 0, true);
+  linear::nvfp4::unpack_weight_scales(w.block_scale, d_lin.ptr, rows, cols, 0);
+  linear::nvfp4::pack_weight_scales(d_lin.ptr, d_repacked.ptr, rows, cols, 0);
+  linear::Weight w2 = w;
+  w2.block_scale = d_repacked.ptr;
+  linear::nvfp4::dequantize_weight(w2, d_deq.ptr, 0);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const double wcos = cosine_f32(x_f32, d_deq.download());
+  std::printf("  [PASS] nvfp4 weight quant+unpack+pack+dequant had=16 cosine=%.6f\n", wcos);
+  require(wcos >= 0.992, "nvfp4 weight round-trip cosine below bar");
+
+  std::vector<__nv_bfloat16> pre_host(cols), smooth_host(cols);
+  std::vector<float> scaled_ref(x_f32.size());
+  for (int c = 0; c < cols; ++c) pre_host[c] = __float2bfloat16_rn(0.15f + 3.5f * float((c * 29) % 100) / 100.0f);
+  text_encoder::detail::invert_pre_quant_scale(pre_host.data(), smooth_host.data(), cols);
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      scaled_ref[sz(r, cols) + sz(c)] = float(x_bf16[sz(r, cols) + sz(c)]) * float(pre_host[c]);
+    }
+  }
+  const DeviceBuf<__nv_bfloat16> d_smooth(smooth_host);
+  for (linear::Path path : {linear::Path::base, linear::Path::w4a8}) {
+    const std::size_t cbytes = linear::nvfp4::coded_bytes(linear::Input::plain, rows, cols, path);
+    DeviceBuf<std::uint8_t> d_ws(cbytes);
+    const linear::Coded coded =
+        linear::nvfp4::quantize(linear::Input::plain, d_x.ptr, rows, cols, d_ws.ptr, 0, 0, d_smooth.ptr, path);
+    text_encoder::detail::dequantize_nvfp4_coded_f32(coded, path, d_deq.ptr, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const double cos = cosine_f32(scaled_ref, d_deq.download());
+    const double bar = (path == linear::Path::w4a8) ? 0.999 : 0.990;
+    std::printf("  [PASS] nvfp4 pre_quant_scale path=%-4s cosine=%.6f\n",
+                path == linear::Path::w4a8 ? "w4a8" : "base", cos);
+    require(cos >= bar, "nvfp4 pre_quant_scale activation quant cosine below bar");
+  }
+}
+
 }
 
 int main() {
@@ -132,5 +232,6 @@ int main() {
     }
     check_accumulate_col_sq_bf16(rng, 37, text_encoder::hidden);
     check_accumulate_col_sq_bf16(rng, 19, text_encoder::ffn);
+    check_nvfp4_dequant_and_swiglu(rng);
   });
 }
