@@ -1,7 +1,7 @@
 #include "core/check.h"
 #include "core/math.h"
-#include "kernels/attn/common/ptx.cuh"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/launch.cuh"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/convrot.cuh"
 #include "kernels/linear/input.cuh"
@@ -1179,7 +1179,7 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
   if (x.rows == 0) return;
   const int m = x.rows, h = w.rows / 2, k = w.cols;
   constexpr std::size_t smem_bytes = sizeof(DualSwiGLU::SharedStorage);
-  h3::attn::ptx::configure_smem<dual_swiglu_kernel>(int(smem_bytes));
+  kernels::configure_smem<dual_swiglu_kernel>(int(smem_bytes));
   DualSwiGLU::Swizzle swizzle;
   const cutlass::gemm::GemmCoord grid_shape = swizzle.get_tiled_shape({m, h, k}, {128, 128, 64}, 1);
   const dim3 grid = swizzle.get_grid_shape(grid_shape);

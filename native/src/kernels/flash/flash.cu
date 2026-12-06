@@ -745,22 +745,21 @@ void dispatch_dtype(const Args& args, cudaStream_t stream) {
     case 72: return run_for_dim<72, T>(args, stream);
     case 128: return run_for_dim<128, T>(args, stream);
   }
-  throw std::invalid_argument("flash::attend: unsupported head_dim " + std::to_string(args.head_dim));
+  H3_CHECK(false, "flash::attend: unsupported head_dim " + std::to_string(args.head_dim));
 }
 
 }
 
 void attend(const Args& args, cudaStream_t stream) {
   if (args.rows <= 0) return;
-  if (args.q == nullptr || args.k == nullptr || args.v == nullptr || args.out == nullptr)
-    throw std::invalid_argument("flash::attend: null q, k, v or out pointer");
-  if (args.q_heads <= 0 || args.kv_heads <= 0 || args.q_heads % args.kv_heads != 0)
-    throw std::invalid_argument("flash::attend: invalid q_heads/kv_heads (" + std::to_string(args.q_heads) + "/" +
-                                std::to_string(args.kv_heads) + ")");
-  if (args.rope != nullptr && (args.rope_pairs < 0 || 2 * args.rope_pairs > args.head_dim))
-    throw std::invalid_argument("flash::attend: invalid rope_pairs " + std::to_string(args.rope_pairs));
-  if (args.norm == Norm::rms_weight && (args.q_norm == nullptr || args.k_norm == nullptr))
-    throw std::invalid_argument("flash::attend: Norm::rms_weight requires q_norm and k_norm");
+  H3_CHECK(args.q && args.k && args.v && args.out, "flash::attend: null q, k, v or out pointer");
+  H3_CHECK(args.q_heads > 0 && args.kv_heads > 0 && args.q_heads % args.kv_heads == 0,
+           "flash::attend: invalid q_heads/kv_heads (" + std::to_string(args.q_heads) + "/" +
+               std::to_string(args.kv_heads) + ")");
+  H3_CHECK(!args.rope || (args.rope_pairs >= 0 && 2 * args.rope_pairs <= args.head_dim),
+           "flash::attend: invalid rope_pairs " + std::to_string(args.rope_pairs));
+  H3_CHECK(args.norm != Norm::rms_weight || (args.q_norm && args.k_norm),
+           "flash::attend: Norm::rms_weight requires q_norm and k_norm");
 
   if (args.dtype == Dtype::fp16) dispatch_dtype<__half>(args, stream);
   else dispatch_dtype<__nv_bfloat16>(args, stream);

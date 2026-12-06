@@ -34,6 +34,10 @@ void check_device_select(cudaError_t error, int device, const char* expr, const 
 }
 
 #define CUDA_CHECK(expr) ::h3::check((expr), #expr, __FILE__, __LINE__)
+#define H3_CHECK(cond, msg)            \
+  do {                                 \
+    if (!(cond)) throw std::runtime_error(msg); \
+  } while (0)
 
 namespace h3::gpu {
 

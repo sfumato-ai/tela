@@ -125,12 +125,12 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
   run_spark_ordered(src, a, order, workspace, out, path, stream);
 }
 
+void attend(const Source& src, const SparkArgs& a, void* workspace, __nv_bfloat16* out, cudaStream_t stream) {
+  run_spark_ordered(src, a, nullptr, workspace, out, stream);
+}
+
 }
 
 std::size_t spark_bytes(int rows, int heads) { return spark::carve(nullptr, dims_of(rows, heads)).bytes; }
-
-void run_spark(const Source& src, const SparkArgs& a, void* workspace, __nv_bfloat16* out, cudaStream_t stream) {
-  spark::run_spark_ordered(src, a, nullptr, workspace, out, stream);
-}
 
 }

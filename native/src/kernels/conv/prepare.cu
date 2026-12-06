@@ -278,12 +278,10 @@ write_kernel(Job job, const __half* __restrict__ x, const float2* __restrict__ s
 }
 
 [[noreturn]] void unknown(Path path) {
-  throw std::invalid_argument("conv: no prepare kernels for path " + std::to_string(int(path)));
+  throw std::runtime_error("conv: no prepare kernels for path " + std::to_string(int(path)));
 }
 
-void require(bool is_ok, const char* message) {
-  if (!is_ok) throw std::invalid_argument(std::string("conv: ") + message);
-}
+void require(bool is_ok, const char* message) { H3_CHECK(is_ok, std::string("conv: ") + message); }
 
 void require_aligned(const void* pointer, const char* name) {
   require(reinterpret_cast<std::uintptr_t>(pointer) % 16 == 0, (std::string(name) + " needs a 16-byte aligned pointer").c_str());

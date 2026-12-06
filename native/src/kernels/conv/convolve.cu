@@ -1,6 +1,6 @@
 #include "core/check.h"
 #include "core/math.h"
-#include "kernels/attn/common/ptx.cuh"
+#include "kernels/common/launch.cuh"
 #include "kernels/conv/conv.h"
 
 #include <cutlass/conv/conv3d_problem_size.h>
@@ -281,16 +281,16 @@ void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const 
   using Kernel = typename Tile::Kernel;
   using Element = typename Tile::Element;
   const Shape in = x.shape;
-  if (in.c != w.c || in.c % Tile::alignment != 0 || w.k % 8 != 0)
-    throw std::invalid_argument("convolve: channels must match, input c a multiple of " +
-                                std::to_string(Tile::alignment) + ", and k a multiple of 8");
-  if (stride_t <= 0 || stride_hw <= 0 || in.d < w.t || in.h < w.r || in.w < w.s)
-    throw std::invalid_argument("convolve: invalid stride or spatial extent smaller than filter");
-  if (reinterpret_cast<std::uintptr_t>(y) % 16 != 0 ||
-      (residual && reinterpret_cast<std::uintptr_t>(residual) % 16 != 0))
-    throw std::invalid_argument("convolve: y and residual must be 16-byte aligned");
+  H3_CHECK(in.c == w.c && in.c % Tile::alignment == 0 && w.k % 8 == 0,
+           "convolve: channels must match, input c a multiple of " + std::to_string(Tile::alignment) +
+               ", and k a multiple of 8");
+  H3_CHECK(stride_t > 0 && stride_hw > 0 && in.d >= w.t && in.h >= w.r && in.w >= w.s,
+           "convolve: invalid stride or spatial extent smaller than filter");
+  H3_CHECK(reinterpret_cast<std::uintptr_t>(y) % 16 == 0 &&
+               (!residual || reinterpret_cast<std::uintptr_t>(residual) % 16 == 0),
+           "convolve: y and residual must be 16-byte aligned");
   if constexpr (format == Format::int8) {
-    if (!x.scale || !w.scale) throw std::invalid_argument("convolve: int8 requires x.scale and w.scale");
+    H3_CHECK(x.scale && w.scale, "convolve: int8 requires x.scale and w.scale");
   }
   const int z = (in.d - w.t) / stride_t + 1, p = (in.h - w.r) / stride_hw + 1, q = (in.w - w.s) / stride_hw + 1;
   if (in.n <= 0 || z <= 0 || p <= 0 || q <= 0 || w.k <= 0) return;
@@ -310,18 +310,18 @@ void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const 
 
   const bool emit = out_moments != nullptr && out_groups > 0;
   if (emit) {
-    if (w.k % out_groups != 0 || (w.k / out_groups != 4 && (w.k / out_groups) % 8 != 0))
-      throw std::invalid_argument("convolve: out_moments requires k/out_groups == 4 or a multiple of 8");
+    H3_CHECK(w.k % out_groups == 0 && (w.k / out_groups == 4 || (w.k / out_groups) % 8 == 0),
+             "convolve: out_moments requires k/out_groups == 4 or a multiple of 8");
     CUDA_CHECK(cudaMemsetAsync(out_moments, 0, moments_bytes(in.n * z, out_groups), stream));
   }
   const Epilogue epilogue{x.scale, w.scale, w.bias, residual, y, out_moments, z * p * q, p * q, in.n * z * p * q, w.k, out_groups};
   constexpr int smem = int(sizeof(typename Kernel::SharedStorage));
   typename Kernel::ThreadblockSwizzle swizzle;
   if (emit) {
-    if constexpr (smem > 49152) attn::ptx::configure_smem<convolve_kernel<format, Tile, true>>(smem);
+    if constexpr (smem > 49152) kernels::configure_smem<convolve_kernel<format, Tile, true>>(smem);
     convolve_kernel<format, Tile, true><<<swizzle.get_grid_shape(params.grid_tiled_shape), Tile::threads, smem, stream>>>(params, epilogue);
   } else {
-    if constexpr (smem > 49152) attn::ptx::configure_smem<convolve_kernel<format, Tile, false>>(smem);
+    if constexpr (smem > 49152) kernels::configure_smem<convolve_kernel<format, Tile, false>>(smem);
     convolve_kernel<format, Tile, false><<<swizzle.get_grid_shape(params.grid_tiled_shape), Tile::threads, smem, stream>>>(params, epilogue);
   }
   CUDA_CHECK(cudaGetLastError());
@@ -520,11 +520,11 @@ Weight weight_at(Format format, void* memory, int k, int t, int r, int s, int c)
 
 void prepare_weight(Format format, const __half* w, const __half* bias, int k, int c, int t, int r, int s, int t_begin,
                     const Weight& out, cudaStream_t stream) {
-  if (t_begin < 0 || t_begin >= t || out.k != k || out.r != r || out.s != s || out.t != t - t_begin || out.c < c)
-    throw std::invalid_argument("prepare_weight: the output weight's extents do not match the stored weight");
+  H3_CHECK(t_begin >= 0 && t_begin < t && out.k == k && out.r == r && out.s == s && out.t == t - t_begin && out.c >= c,
+           "prepare_weight: the output weight's extents do not match the stored weight");
   const bool rot_ok = (c >= 16 && c <= 256 && (c & (c - 1)) == 0) || (c > 256 && c % 256 == 0);
-  if (format == Format::int8_rot && (out.c != c || !rot_ok))
-    throw std::invalid_argument("prepare_weight: int8_rot requires power-of-2 channels in [16, 256] or multiple of 256");
+  H3_CHECK(format != Format::int8_rot || (out.c == c && rot_ok),
+           "prepare_weight: int8_rot requires power-of-2 channels in [16, 256] or multiple of 256");
   if (k <= 0) return;
   if (format == Format::int8_rot) prepare_weight_rot_kernel<<<k, 256, 0, stream>>>(w, bias, c, t, t_begin, out);
   else if (format == Format::int8) prepare_weight_kernel<Format::int8><<<k, 256, 0, stream>>>(w, bias, c, t, t_begin, out);
@@ -546,7 +546,7 @@ void finalize_moments(const float* moments, int frames, int groups, int count_pe
 
 void convolve(Path path, Format format, const Input& x, const Weight& w, int stride_t, int stride_hw,
               const __half* residual, __half* y, cudaStream_t stream, float* out_moments, int out_groups) {
-  if (path != Path::base && path != Path::fast) throw std::invalid_argument("convolve: unsupported path " + std::to_string(int(path)));
+  H3_CHECK(path == Path::base || path == Path::fast, "convolve: unsupported path " + std::to_string(int(path)));
   if (is_int8_format(format))
     dispatch<Format::int8, false>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
   else if (path == Path::fast)

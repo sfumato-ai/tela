@@ -506,7 +506,7 @@ void launch_hadamard_rows(T* mat, int rows, int cols, int group_size, cudaStream
   else if (group_size == 256)
     hadamard_rows_kernel<T, 256><<<total_grps, 256, 0, stream>>>(mat, rows, cols);
   else
-    throw std::invalid_argument("hessian_gptq: unsupported hadamard group_size");
+    H3_CHECK(false, "hessian_gptq: unsupported hadamard group_size");
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1016,8 +1016,7 @@ Engine::Engine(int max_n, int max_k, int max_rank)
       max_rank_(max_rank),
       max_q_(std::min(max_rank + 32, std::min(max_n, max_k))),
       blas_ws_bytes_(k_blas_ws_bytes) {
-  if (max_n_ <= 0 || max_k_ <= 0 || max_rank_ <= 0)
-    throw std::invalid_argument("hessian_gptq::Engine: dimensions must be positive");
+  H3_CHECK(max_n_ > 0 && max_k_ > 0 && max_rank_ > 0, "hessian_gptq::Engine: dimensions must be positive");
 
   const int max_nk = std::max(max_n_, max_k_);
   const std::size_t max_w_elems = std::size_t(max_n_) * max_k_;
@@ -1170,8 +1169,7 @@ void Engine::ozaki_gemm_f64(const double* a, int lda, const double* b, int ldb, 
 
 CholeskyResult Engine::cholesky_lower_f64(const double* h_dev, double* l_dev, int k, double base_damping,
                                           cudaStream_t stream) {
-  if (!h_dev || !l_dev || k <= 0 || k > max_k_)
-    throw std::invalid_argument("hessian_gptq::cholesky_lower_f64: invalid arguments");
+  H3_CHECK(h_dev && l_dev && k > 0 && k <= max_k_, "hessian_gptq::cholesky_lower_f64: invalid arguments");
 
   diag_mean_f64_kernel<<<1, k_threads, 0, stream>>>(h_dev, k, d_scalar_f64_);
   CUDA_CHECK(cudaGetLastError());
@@ -1220,8 +1218,7 @@ CholeskyResult Engine::cholesky_lower_f64(const double* h_dev, double* l_dev, in
 
 CholeskyResult Engine::cholesky_upper_ul_f64(const double* h_dev, double* u_dev, int k, double base_damping,
                                              cudaStream_t stream) {
-  if (!h_dev || !u_dev || k <= 0 || k > max_k_)
-    throw std::invalid_argument("hessian_gptq::cholesky_upper_ul_f64: invalid arguments");
+  H3_CHECK(h_dev && u_dev && k > 0 && k <= max_k_, "hessian_gptq::cholesky_upper_ul_f64: invalid arguments");
   double* rev_h = (h_dev == d_mat0_f64_) ? d_mat1_f64_ : d_mat0_f64_;
   double* l_rev = (rev_h == d_mat1_f64_) ? d_mat0_f64_ : d_mat1_f64_;
   reverse_sym_kernel<double><<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(h_dev, rev_h, k);
@@ -1241,8 +1238,7 @@ CholeskyResult Engine::cholesky_upper_ul_f64(const double* h_dev, double* u_dev,
 }
 
 void Engine::trtri_upper_f64(double* u_inout, int k, cudaStream_t stream) {
-  if (!u_inout || k <= 0 || k > max_k_)
-    throw std::invalid_argument("hessian_gptq::trtri_upper_f64: invalid arguments");
+  H3_CHECK(u_inout && k > 0 && k <= max_k_, "hessian_gptq::trtri_upper_f64: invalid arguments");
   const int diag_blocks = div_up(k, k_chol_block);
   trtri_diag_blocks_upper_kernel<double><<<diag_blocks, k_chol_block, 0, stream>>>(u_inout, k);
   CUDA_CHECK(cudaGetLastError());
@@ -1316,8 +1312,7 @@ bool Engine::factor_ul_inv_f32(const float* h_damped_f32, float* u_out_f32, floa
 
 void Engine::invert_spd_f64(const double* h_dev, double* hinv_dev, double* l_out, int k, double base_damping,
                             CholeskyResult& info, cudaStream_t stream) {
-  if (!h_dev || !hinv_dev || k <= 0 || k > max_k_)
-    throw std::invalid_argument("hessian_gptq::invert_spd_f64: invalid arguments");
+  H3_CHECK(h_dev && hinv_dev && k > 0 && k <= max_k_, "hessian_gptq::invert_spd_f64: invalid arguments");
   info = cholesky_lower_f64(h_dev, d_mat0_f64_, k, base_damping, stream);
   if (l_out) {
     CUDA_CHECK(cudaMemcpyAsync(l_out, d_mat0_f64_, std::size_t(k) * k * sizeof(double), cudaMemcpyDeviceToDevice, stream));
@@ -1336,8 +1331,8 @@ void Engine::invert_spd_f64(const double* h_dev, double* hinv_dev, double* l_out
 
 double Engine::residual_cholesky_lower_f64(const double* h_damped_dev, const double* l_dev, int k,
                                            cudaStream_t stream) {
-  if (l_dev == d_mat0_f64_ || l_dev == d_mat1_f64_)
-    throw std::invalid_argument("hessian_gptq::residual_cholesky_lower_f64: l_dev must not alias internal scratch");
+  H3_CHECK(l_dev != d_mat0_f64_ && l_dev != d_mat1_f64_,
+           "hessian_gptq::residual_cholesky_lower_f64: l_dev must not alias internal scratch");
   const dim3 blk(16, 16);
   const dim3 grd(div_up(k, 16), div_up(k, 16));
   transpose_kernel<double><<<grd, blk, 0, stream>>>(l_dev, d_mat0_f64_, k, k);
@@ -1573,16 +1568,14 @@ CholeskyResult Engine::prepare_hessian_and_w(const float* w_dev, const __nv_bflo
 
 Int4LayerOut Engine::calibrate_int4_layer(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev, int n,
                                           int k, const Int4Config& cfg, cudaStream_t stream) {
-  if (!w_dev || !x_rms_dev || !h_dev || n <= 0 || k <= 0 || n > max_n_ || k > max_k_)
-    throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: invalid args");
+  H3_CHECK(w_dev && x_rms_dev && h_dev && n > 0 && k > 0 && n <= max_n_ && k <= max_k_,
+           "hessian_gptq::calibrate_int4_layer: invalid args");
   const int grp = cfg.group_size;
-  if (grp != 64 && grp != 128 && grp != 256)
-    throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: unsupported group_size");
-  if (k % grp != 0) throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: k not divisible by group_size");
-  if (cfg.rank < 0 || cfg.rank > max_rank_)
-    throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: rank out of bounds");
-  if (cfg.clip_ratios.empty() || static_cast<int>(cfg.clip_ratios.size()) > k_max_clip_ratios)
-    throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: invalid clip_ratios");
+  H3_CHECK(grp == 64 || grp == 128 || grp == 256, "hessian_gptq::calibrate_int4_layer: unsupported group_size");
+  H3_CHECK(k % grp == 0, "hessian_gptq::calibrate_int4_layer: k not divisible by group_size");
+  H3_CHECK(cfg.rank >= 0 && cfg.rank <= max_rank_, "hessian_gptq::calibrate_int4_layer: rank out of bounds");
+  H3_CHECK(!cfg.clip_ratios.empty() && static_cast<int>(cfg.clip_ratios.size()) <= k_max_clip_ratios,
+           "hessian_gptq::calibrate_int4_layer: invalid clip_ratios");
 
   const int ng = k / grp;
   CUDA_CHECK(cudaMemcpyAsync(d_clip_ratios_, cfg.clip_ratios.data(), cfg.clip_ratios.size() * sizeof(float),
@@ -1705,11 +1698,10 @@ Int4LayerOut Engine::calibrate_int4_layer(const float* w_dev, const __nv_bfloat1
 
 Nvfp4LayerOut Engine::calibrate_nvfp4_layer(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev,
                                             int n, int k, const Nvfp4Config& cfg, cudaStream_t stream) {
-  if (!w_dev || !h_dev || n <= 0 || k <= 0 || n > max_n_ || k > max_k_)
-    throw std::invalid_argument("hessian_gptq::calibrate_nvfp4_layer: invalid args");
-  if (k % 16 != 0) throw std::invalid_argument("hessian_gptq::calibrate_nvfp4_layer: k not divisible by 16");
-  if (cfg.use_smooth && !x_rms_dev)
-    throw std::invalid_argument("hessian_gptq::calibrate_nvfp4_layer: use_smooth requires x_rms_dev");
+  H3_CHECK(w_dev && h_dev && n > 0 && k > 0 && n <= max_n_ && k <= max_k_,
+           "hessian_gptq::calibrate_nvfp4_layer: invalid args");
+  H3_CHECK(k % 16 == 0, "hessian_gptq::calibrate_nvfp4_layer: k not divisible by 16");
+  H3_CHECK(!cfg.use_smooth || x_rms_dev, "hessian_gptq::calibrate_nvfp4_layer: use_smooth requires x_rms_dev");
 
   const int nb = k / 16;
   const CholeskyResult chol_info =
@@ -1851,10 +1843,11 @@ Nvfp4LayerOut Engine::calibrate_nvfp4_layer(const float* w_dev, const __nv_bfloa
 AlphaSearchResult Engine::search_smooth_alpha(const float* w_dev, const __nv_bfloat16* x_rms_dev,
                                               const __nv_bfloat16* x_cal_dev, int m_cal, int n, int k,
                                               ActQuant act_quant, std::span<const float> alphas, cudaStream_t stream) {
-  if (!w_dev || !x_rms_dev || !x_cal_dev || m_cal <= 0 || n <= 0 || k <= 0 || alphas.empty())
-    throw std::invalid_argument("hessian_gptq::search_smooth_alpha: invalid args");
-  if (std::size_t(m_cal) * n > std::size_t(max_n_) * max_k_ || std::size_t(m_cal) * k > std::size_t(max_k_) * max_k_)
-    throw std::invalid_argument("hessian_gptq::search_smooth_alpha: m_cal exceeds engine scratch");
+  H3_CHECK(w_dev && x_rms_dev && x_cal_dev && m_cal > 0 && n > 0 && k > 0 && !alphas.empty(),
+           "hessian_gptq::search_smooth_alpha: invalid args");
+  H3_CHECK(std::size_t(m_cal) * n <= std::size_t(max_n_) * max_k_ &&
+               std::size_t(m_cal) * k <= std::size_t(max_k_) * max_k_,
+           "hessian_gptq::search_smooth_alpha: m_cal exceeds engine scratch");
 
   float* x_buf = d_u_f32_;
   float* y_ref = d_w_rp_;

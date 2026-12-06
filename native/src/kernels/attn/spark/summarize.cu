@@ -12,7 +12,7 @@ constexpr int vt_stride = tile / 4 + 1;         // 17 uint32 words per channel: 
 
 __device__ __forceinline__ std::int8_t s8_to_e4m3(std::int8_t q) {
 #if __CUDA_ARCH__ >= 890
-  constexpr float s = fp8_v_max / 127.0f;
+  constexpr float s = k_fp8_v_max / 127.0f;
   return static_cast<std::int8_t>(ptx::pack_e4m3(float(q) * s, 0.f, 0.f, 0.f) & 0xffu);
 #else
   (void)q;
@@ -29,12 +29,7 @@ __global__ void __launch_bounds__(threads)
     __nv_bfloat16 bf16[tile * head_dim];
     uint32_t vt[head_dim * vt_stride];
   } smem;
-  __shared__ float scores[tile];
-  __shared__ int e_row[tile];
-  __shared__ float k_mean_s[head_dim];
-  __shared__ float anchor_s[head_dim];
-  __shared__ float reduce[head_dim];
-  __shared__ float smax, sden, slm;
+  __shared__ SummaryScratch sc;
 
   const int kb = blockIdx.x, h = h0 + blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -45,8 +40,8 @@ __global__ void __launch_bounds__(threads)
     km_d = b.k_mean[h * head_dim + tid];
     a_d = b.anchor[h * head_dim + tid];
     inv_vs_d = 1.f / b.v_scale[h * head_dim + tid];
-    k_mean_s[tid] = km_d;
-    anchor_s[tid] = a_d;
+    sc.k_mean[tid] = km_d;
+    sc.anchor[tid] = a_d;
   }
   __syncthreads();
 
@@ -55,7 +50,7 @@ __global__ void __launch_bounds__(threads)
     const int s = key_of(p);
     if (s < len) {
       const int e = map_row(t0 + s, key_permutation, order, rows, video_tokens, h);
-      if (lane == 0) e_row[s] = e;
+      if (lane == 0) sc.e_row[s] = e;
       uint2 packed;
       float x[4];
       if constexpr (is_qkv) {
@@ -69,7 +64,7 @@ __global__ void __launch_bounds__(threads)
       *reinterpret_cast<uint2*>(smem.bf16 + s * head_dim + 4 * lane) = packed;
       float diff[4];
 #pragma unroll
-      for (int c = 0; c < 4; ++c) diff[c] = x[c] - k_mean_s[4 * lane + c];
+      for (int c = 0; c < 4; ++c) diff[c] = x[c] - sc.k_mean[4 * lane + c];
       float a = fmaxf(fmaxf(fabsf(diff[0]), fabsf(diff[1])), fmaxf(fabsf(diff[2]), fabsf(diff[3])));
 #pragma unroll
       for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
@@ -79,99 +74,34 @@ __global__ void __launch_bounds__(threads)
       *reinterpret_cast<uint32_t*>(b.k + (k_first + p) * head_dim + permute_dim(4 * lane)) =
           pack_clamped_s8x4(diff[0], diff[1], diff[2], diff[3], inv);
     } else {
-      if (lane == 0) b.k_scale[k_first + p] = make_float2(0.f, neg);
+      if (lane == 0) b.k_scale[k_first + p] = make_float2(0.f, k_neg);
       *reinterpret_cast<uint32_t*>(b.k + (k_first + p) * head_dim + permute_dim(4 * lane)) = 0u;
     }
   }
   __syncthreads();
 
-  for (int i = warp; i < len; i += warps) {
-    float dot = 0.f;
-    const __nv_bfloat16* row = smem.bf16 + i * head_dim;
-#pragma unroll
-    for (int c = lane; c < head_dim; c += 32) dot = fmaf(__bfloat162float(row[c]), anchor_s[c], dot);
-#pragma unroll
-    for (int off = 16; off; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
-    if (lane == 0) scores[i] = dot * scale_log2;
-  }
-  __syncthreads();
-  if (tid < 32) {
-    float m = tid < len ? scores[tid] : neg;
-    if (tid + 32 < len) m = fmaxf(m, scores[tid + 32]);
-#pragma unroll
-    for (int off = 16; off; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
-    if (tid == 0) smax = m;
-  }
-  __syncthreads();
-  if (tid < len) scores[tid] = exp2f(scores[tid] - smax);
-  __syncthreads();
-  if (tid == 0) {
-    float den = 0.f;
-#pragma unroll 4
-    for (int i = 0; i < len; ++i) den += scores[i];
-    sden = den;
-  }
-  __syncthreads();
-
-  float sk = 0.f, pm_acc = 0.f;
+  float pm_acc = 0.f;
   __nv_bfloat16 sk_bf = __float2bfloat16(0.f);
-  if (tid < head_dim) {
-#pragma unroll 4
-    for (int i = 0; i < len; ++i) {
-      const float kf = __bfloat162float(smem.bf16[i * head_dim + tid]);
-      sk = fmaf(scores[i], kf, sk);
-      if constexpr (fuse_pool) pm_acc += kf;
-    }
-    sk /= sden;
-    sk_bf = __float2bfloat16(sk);
-    reduce[tid] = a_d * sk;
-  }
-  __syncthreads();
-  for (int width = head_dim / 2; width; width >>= 1) {
-    if (tid < width) reduce[tid] += reduce[tid + width];
-    __syncthreads();
-  }
-  if (tid == 0) slm = smax + log2f(sden) - reduce[0] * scale_log2;
-  __syncthreads();
+  summarize_tile_keys<warps, fuse_pool>(smem.bf16, sc.anchor, sc.scores, sc.reduce, sc.smax, sc.sden, sc.slm, len, tid,
+                                        warp, lane, a_d, sk_bf, pm_acc);
 
   if constexpr (fuse_pool) {
-
-    float px = 0.f;
-    if (tid < head_dim) {
-      px = pm_acc / static_cast<float>(len) - km_d;
-      reduce[tid] = fabsf(px);
-    }
-    __syncthreads();
-    for (int width = head_dim / 2; width; width >>= 1) {
-      if (tid < width) reduce[tid] = fmaxf(reduce[tid], reduce[tid + width]);
-      __syncthreads();
-    }
-    const float pscale = fmaxf(reduce[0] / 127.0f, 1e-12f);
+    const float pscale = quantize_row_s8_128(
+        pm_acc / static_cast<float>(len) - km_d, sc.reduce, tid, 1e-12f,
+        b.pool_k + (std::size_t(h) * padded + kb) * head_dim);
     if (tid == 0) b.pool_scale[std::size_t(h) * padded + kb] = pscale;
-    if (tid < head_dim)
-      b.pool_k[(std::size_t(h) * padded + kb) * head_dim + permute_dim(tid)] = to_int8(px, 1.f / pscale);
     __syncthreads();
   }
 
-  float xk = 0.f;
-  if (tid < head_dim) {
-    xk = __bfloat162float(sk_bf) - km_d;
-    reduce[tid] = fabsf(xk);
-  }
-  __syncthreads();
-  for (int width = head_dim / 2; width; width >>= 1) {
-    if (tid < width) reduce[tid] = fmaxf(reduce[tid], reduce[tid + width]);
-    __syncthreads();
-  }
-  const float k_scale = fmaxf(reduce[0] / 127.f, 1e-8f);
   const int physical = (kb / tile) * tile + slot_of(kb % tile);
-  if (tid < head_dim)
-    b.summary_k[(std::size_t(h) * padded + physical) * head_dim + permute_dim(tid)] = to_int8(xk, 1.f / k_scale);
-  if (tid == 0) b.summary_scale[std::size_t(h) * padded + physical] = make_float2(k_scale, slm);
+  const float k_scale = quantize_row_s8_128(
+      __bfloat162float(sk_bf) - km_d, sc.reduce, tid, 1e-8f,
+      b.summary_k + (std::size_t(h) * padded + physical) * head_dim);
+  if (tid == 0) b.summary_scale[std::size_t(h) * padded + physical] = make_float2(k_scale, sc.slm);
   __syncthreads();
 
   for (int i = warp; i < len; i += warps) {
-    const int e = e_row[i];
+    const int e = sc.e_row[i];
     *reinterpret_cast<uint2*>(smem.bf16 + i * head_dim + 4 * lane) =
         *reinterpret_cast<const uint2*>(src.v + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
   }
@@ -188,7 +118,7 @@ __global__ void __launch_bounds__(threads)
         const int i = g * 4 + j;
         if (i < len) {
           const float vf = __bfloat162float(smem.bf16[i * head_dim + tid]);
-          sv = fmaf(scores[i], vf, sv);
+          sv = fmaf(sc.scores[i], vf, sv);
           const uint32_t q = static_cast<uint32_t>(static_cast<std::uint8_t>(to_int8(vf, inv_vs_d)));
           word |= q << (j * 8);
         }
@@ -197,7 +127,7 @@ __global__ void __launch_bounds__(threads)
       if constexpr (is_fp8_v) word = s8x4_to_e4m3x4(word);
       vq[g] = word;
     }
-    sv /= sden;
+    sv /= sc.sden;
     const __nv_bfloat16 sv_bf = __float2bfloat16(sv);
     std::int8_t sv_q = to_int8(__bfloat162float(sv_bf), inv_vs_d);
     if constexpr (is_fp8_v) sv_q = s8_to_e4m3(sv_q);
@@ -244,23 +174,12 @@ void quantize_and_summarize_kv(const Source& src, const Dims& dims, const std::i
                                bool is_fp8_v, bool fuse_pool, int h0, int g_heads) {
   if (g_heads <= 0) g_heads = dims.heads - h0;
   const bool qkv = (src.input == Input::qkv);
-  if (qkv) {
-    if (is_fp8_v) {
-      if (fuse_pool) launch_summarize<true, true, true>(src, dims, key_permutation, order, b, h0, g_heads, stream);
-      else launch_summarize<true, true, false>(src, dims, key_permutation, order, b, h0, g_heads, stream);
-    } else {
-      if (fuse_pool) launch_summarize<true, false, true>(src, dims, key_permutation, order, b, h0, g_heads, stream);
-      else launch_summarize<true, false, false>(src, dims, key_permutation, order, b, h0, g_heads, stream);
-    }
-  } else {
-    if (is_fp8_v) {
-      if (fuse_pool) launch_summarize<false, true, true>(src, dims, key_permutation, order, b, h0, g_heads, stream);
-      else launch_summarize<false, true, false>(src, dims, key_permutation, order, b, h0, g_heads, stream);
-    } else {
-      if (fuse_pool) launch_summarize<false, false, true>(src, dims, key_permutation, order, b, h0, g_heads, stream);
-      else launch_summarize<false, false, false>(src, dims, key_permutation, order, b, h0, g_heads, stream);
-    }
-  }
+  auto run = [&]<bool Q, bool F, bool P>() {
+    launch_summarize<Q, F, P>(src, dims, key_permutation, order, b, h0, g_heads, stream);
+  };
+  auto run_fp = [&]<bool Q, bool F>() { fuse_pool ? run.template operator()<Q, F, true>() : run.template operator()<Q, F, false>(); };
+  auto run_q = [&]<bool Q>() { is_fp8_v ? run_fp.template operator()<Q, true>() : run_fp.template operator()<Q, false>(); };
+  qkv ? run_q.template operator()<true>() : run_q.template operator()<false>();
 }
 
 }

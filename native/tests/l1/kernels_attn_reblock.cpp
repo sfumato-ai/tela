@@ -152,8 +152,8 @@ int main() {
       Device<__nv_bfloat16> d_q(q, prefix), d_k(reinterpret_cast<const __nv_bfloat16*>(dump.at("k").data), prefix);
       std::vector<std::int32_t> identity(tokens);
       std::iota(identity.begin(), identity.end(), 0);
-      const std::vector<std::int32_t> samples = attn::reblock_samples({1, 1, tokens});
-      check::require(samples == check::read<std::int32_t>(reference, "samples"), c.name + ": reblock_samples differs from Spark's metric rows");
+      const std::vector<std::int32_t> samples = attn::hilbert_samples({1, 1, tokens});
+      check::require(samples == check::read<std::int32_t>(reference, "samples"), c.name + ": hilbert_samples differs from Spark's metric rows");
       Device<std::int32_t> d_rows(identity.data(), tokens), d_samples(samples.data(), samples.size());
 
       attn::Source src;
@@ -165,7 +165,7 @@ int main() {
       const attn::Domain domain{d_rows.ptr, d_samples.ptr, tokens, heads};
 
       Device<__nv_bfloat16> d_factor(std::size_t(heads) * dim * dim);
-      attn::reblock_factor(src, domain, d_factor.ptr, stream);
+      attn::fit_factor(src, domain, d_factor.ptr, stream);
       CUDA_CHECK(cudaDeviceSynchronize());
       std::vector<std::vector<double>> exact;
       for (int h = 0; h < heads; ++h) exact.push_back(exact_factor(q, samples, h));

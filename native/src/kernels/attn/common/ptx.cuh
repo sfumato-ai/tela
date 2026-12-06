@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/check.h"
+#include "kernels/common/launch.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -215,22 +216,6 @@ inline bool device_has_fp4() {
   return cc == 120 || cc == 121;
 }
 
-template <auto Kernel, bool MaxCarveout = false>
-inline void configure_smem(int dyn_bytes) {
-  static std::atomic<std::uint64_t> configured_mask{0};
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  const std::uint64_t bit = (dev >= 0 && dev < 64) ? (1ull << dev) : 0ull;
-  if (bit == 0ull || (configured_mask.load(std::memory_order_acquire) & bit) == 0ull) {
-    if constexpr (MaxCarveout) {
-      CUDA_CHECK(cudaFuncSetAttribute(Kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                      cudaSharedmemCarveoutMaxShared));
-    }
-    if (dyn_bytes > 0) {
-      CUDA_CHECK(cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn_bytes));
-    }
-    if (bit != 0ull) configured_mask.fetch_or(bit, std::memory_order_release);
-  }
-}
+using h3::kernels::configure_smem;
 
 }

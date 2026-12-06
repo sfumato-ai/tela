@@ -39,7 +39,7 @@ std::vector<std::int32_t> samples(const layout::Layout& layout, bool active_only
       }
     }
   }
-  return attn::reblock_samples({1, 1, sparse_rows(layout)});
+  return attn::hilbert_samples({1, 1, sparse_rows(layout)});
 }
 
 }

@@ -39,8 +39,8 @@ __global__ void __launch_bounds__(score_threads)
       qa[kc][0] = a0.x, qa[kc][2] = a0.y;
       qa[kc][1] = a1.x, qa[kc][3] = a1.y;
     }
-    qsc[0] = is_live[0] ? centroid_scale[std::size_t(h) * tiles + r0] * scale_log2 : 0.f;
-    qsc[1] = is_live[1] ? centroid_scale[std::size_t(h) * tiles + r1] * scale_log2 : 0.f;
+    qsc[0] = is_live[0] ? centroid_scale[std::size_t(h) * tiles + r0] * k_scale_log2 : 0.f;
+    qsc[1] = is_live[1] ? centroid_scale[std::size_t(h) * tiles + r1] * k_scale_log2 : 0.f;
   }
 
   for (int gs = 0; gs < tiles; gs += tile) {
@@ -54,12 +54,12 @@ __global__ void __launch_bounds__(score_threads)
     wait_copies<0>();
     __syncthreads();
 
-    std::int32_t s_acc[score_tiles][4];
+    std::int32_t s_acc[k_score_tiles][4];
     tile_qk(pooled, qa, g, qd, s_acc);
     __syncthreads();
     auto* s_out = reinterpret_cast<__half*>(pooled);
 #pragma unroll
-    for (int nt = 0; nt < score_tiles; ++nt) {
+    for (int nt = 0; nt < k_score_tiles; ++nt) {
       const int c0 = nt * 8 + qd * 2;
       const float2 ks = *reinterpret_cast<const float2*>(pool_scale + std::size_t(h) * padded + gs + c0);
 #pragma unroll

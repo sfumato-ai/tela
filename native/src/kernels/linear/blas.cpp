@@ -124,20 +124,37 @@ bool try_pin_config(cublasLtHandle_t lt, const Descs& d, const cublasLtMatmulHeu
   return false;
 }
 
+void check_lt(cublasStatus_t status, const char* what) {
+  if (status != CUBLAS_STATUS_SUCCESS)
+    throw std::runtime_error(std::string(what) + " failed with status " + std::to_string(int(status)));
+}
+
+cublasLtHandle_t lt_handle() {
+  struct Handle {
+    cublasLtHandle_t value = nullptr;
+    Handle() { check_lt(cublasLtCreate(&value), "cublasLtCreate"); }
+    ~Handle() {
+      if (value) cublasLtDestroy(value);
+    }
+  };
+  static const Handle shared;
+  return shared.value;
+}
+
 bool select_algo(cublasLtHandle_t lt, int sm, const DenseGemm& g, const Descs& d, std::size_t ws_bytes,
                  cublasLtMatmulAlgo_t& out) {
   PrefGuard pg;
-  check_blas(cublasLtMatmulPreferenceCreate(&pg.pref), "cublasLtMatmulPreferenceCreate");
+  check_lt(cublasLtMatmulPreferenceCreate(&pg.pref), "cublasLtMatmulPreferenceCreate");
   if (ws_bytes > 0) {
-    check_blas(cublasLtMatmulPreferenceSetAttribute(pg.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
-                                                    sizeof(ws_bytes)),
-               "PREF_WORKSPACE");
+    check_lt(cublasLtMatmulPreferenceSetAttribute(pg.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
+                                                  sizeof(ws_bytes)),
+             "PREF_WORKSPACE");
   }
   if (g.min_align > 0) {
     for (auto attr : {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
                       CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES}) {
-      check_blas(cublasLtMatmulPreferenceSetAttribute(pg.pref, attr, &g.min_align, sizeof(g.min_align)),
-                 "PREF_ALIGNMENT");
+      check_lt(cublasLtMatmulPreferenceSetAttribute(pg.pref, attr, &g.min_align, sizeof(g.min_align)),
+               "PREF_ALIGNMENT");
     }
   }
 
@@ -176,23 +193,6 @@ bool select_algo(cublasLtHandle_t lt, int sm, const DenseGemm& g, const Descs& d
   return true;
 }
 
-}
-
-void check_blas(cublasStatus_t status, const char* what) {
-  if (status != CUBLAS_STATUS_SUCCESS)
-    throw std::runtime_error(std::string(what) + " failed with status " + std::to_string(int(status)));
-}
-
-cublasLtHandle_t blas_handle() {
-  struct Handle {
-    cublasLtHandle_t value = nullptr;
-    Handle() { check_blas(cublasLtCreate(&value), "cublasLtCreate"); }
-    ~Handle() {
-      if (value) cublasLtDestroy(value);
-    }
-  };
-  static const Handle shared;
-  return shared.value;
 }
 
 std::size_t device_l2_bytes(int dev) {
@@ -236,43 +236,43 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
     Descs& d = created->d;
     const int sm = device_sm(device);
     const cudaDataType scale_type = (g.compute == CUBLAS_COMPUTE_16F) ? CUDA_R_16F : CUDA_R_32F;
-    check_blas(cublasLtMatmulDescCreate(&d.op, g.compute, scale_type), "cublasLtMatmulDescCreate");
+    check_lt(cublasLtMatmulDescCreate(&d.op, g.compute, scale_type), "cublasLtMatmulDescCreate");
     const cublasOperation_t op_w = g.trans_w ? CUBLAS_OP_T : CUBLAS_OP_N;
     const cublasOperation_t op_x = g.trans_x ? CUBLAS_OP_T : CUBLAS_OP_N;
-    check_blas(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_w, sizeof(op_w)), "TRANSA");
-    check_blas(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_x, sizeof(op_x)), "TRANSB");
+    check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_w, sizeof(op_w)), "TRANSA");
+    check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_x, sizeof(op_x)), "TRANSB");
     if (sm == 89 && is_fp8(g.ab_type)) {
       const std::int8_t fast_accum = 1;
-      check_blas(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)),
-                 "FAST_ACCUM");
+      check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)),
+               "FAST_ACCUM");
     }
     if (g.bias != nullptr) {
       const cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
-      check_blas(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)),
-                 "EPILOGUE");
-      check_blas(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &g.cd_type, sizeof(g.cd_type)),
-                 "BIAS_DATA_TYPE");
-      check_blas(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &g.bias, sizeof(g.bias)),
-                 "BIAS_POINTER");
+      check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)),
+               "EPILOGUE");
+      check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &g.cd_type, sizeof(g.cd_type)),
+               "BIAS_DATA_TYPE");
+      check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &g.bias, sizeof(g.bias)),
+               "BIAS_POINTER");
     }
 
     const auto make_layout = [&](cublasLtMatrixLayout_t* out, cudaDataType dtype, int rows, int cols, std::int64_t ld,
                                  std::int64_t stride) {
-      check_blas(cublasLtMatrixLayoutCreate(out, dtype, rows, cols, ld), "cublasLtMatrixLayoutCreate");
+      check_lt(cublasLtMatrixLayoutCreate(out, dtype, rows, cols, ld), "cublasLtMatrixLayoutCreate");
       if (g.batches > 1) {
-        check_blas(
+        check_lt(
             cublasLtMatrixLayoutSetAttribute(*out, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &g.batches, sizeof(g.batches)),
             "BATCH_COUNT");
-        check_blas(cublasLtMatrixLayoutSetAttribute(*out, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride,
-                                                    sizeof(stride)),
-                   "BATCH_OFFSET");
+        check_lt(cublasLtMatrixLayoutSetAttribute(*out, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride,
+                                                  sizeof(stride)),
+                 "BATCH_OFFSET");
       }
     };
     make_layout(&d.w, g.ab_type, w_rows, w_cols, ldw, 0);
     make_layout(&d.x, g.ab_type, x_rows, x_cols, ldx, g.stride_x);
     make_layout(&d.y, g.cd_type, g.n, g.m, ldy, g.stride_y);
 
-    created->found = select_algo(blas_handle(), sm, g, d, ws_bytes, created->algo);
+    created->found = select_algo(lt_handle(), sm, g, d, ws_bytes, created->algo);
     if (algo_cache.size() >= k_max_cached_algos) algo_cache.clear();
     entry = created.get();
     algo_cache.emplace(key, std::move(created));
@@ -280,8 +280,8 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
 
   if (!entry->found) return false;
   if (g.bias != nullptr) {
-    check_blas(cublasLtMatmulDescSetAttribute(entry->d.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &g.bias, sizeof(g.bias)),
-               "BIAS_POINTER");
+    check_lt(cublasLtMatmulDescSetAttribute(entry->d.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &g.bias, sizeof(g.bias)),
+             "BIAS_POINTER");
   }
 
   const __half alpha_h = __float2half_rn(g.alpha);
@@ -290,9 +290,9 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
                                                             : static_cast<const void*>(&g.alpha);
   const void* beta_ptr = (g.compute == CUBLAS_COMPUTE_16F) ? static_cast<const void*>(&beta_h)
                                                            : static_cast<const void*>(&g.beta);
-  check_blas(cublasLtMatmul(blas_handle(), entry->d.op, alpha_ptr, g.w, entry->d.w, g.x, entry->d.x, beta_ptr, g.y,
-                            entry->d.y, g.y, entry->d.y, &entry->algo, g.workspace, ws_bytes, stream),
-             "cublasLtMatmul");
+  check_lt(cublasLtMatmul(lt_handle(), entry->d.op, alpha_ptr, g.w, entry->d.w, g.x, entry->d.x, beta_ptr, g.y,
+                          entry->d.y, g.y, entry->d.y, &entry->algo, g.workspace, ws_bytes, stream),
+           "cublasLtMatmul");
   return true;
 }
 

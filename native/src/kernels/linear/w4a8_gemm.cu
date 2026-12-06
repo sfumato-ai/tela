@@ -126,96 +126,14 @@ __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(GemmArgs a) {
     else add_svd_generic<kDual>(sm.svd, a.lora_t, a.lora_up, a.M, a.N, bm, bn, a.rank, acc);
   }
 
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5, lane = tid & 31;
-  const int wm = warp >> 2, wn = warp & 3;
-  const int gid = lane >> 2, t4 = lane & 3;
-  __nv_bfloat16* sC = sm.epi.buf;
-
-  if constexpr (kDual) {
-    constexpr int kLD = 136;
-#pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-      const int r0 = wm * 64 + mi * 16 + gid, r1 = r0 + 8;
-#pragma unroll
-      for (int ni = 0; ni < 4; ++ni) {
-        const float o0 = swiglu(acc[mi][ni][0], acc[mi][ni + 4][0]);
-        const float o1 = swiglu(acc[mi][ni][1], acc[mi][ni + 4][1]);
-        const float o2 = swiglu(acc[mi][ni][2], acc[mi][ni + 4][2]);
-        const float o3 = swiglu(acc[mi][ni][3], acc[mi][ni + 4][3]);
-        const int c = wn * 32 + ni * 8 + t4 * 2;
-        *reinterpret_cast<__nv_bfloat162*>(sC + r0 * kLD + c) = __floats2bfloat162_rn(o0, o1);
-        *reinterpret_cast<__nv_bfloat162*>(sC + r1 * kLD + c) = __floats2bfloat162_rn(o2, o3);
-      }
-    }
-    __syncthreads();
-#pragma unroll
-    for (int it = 0; it < 8; ++it) {
-      const int idx = tid + it * kThreads, r = idx >> 4, c = (idx & 15) * 8;
-      const int g_row = bm + r, g_col = bn + c;
-      if (g_row < a.M && g_col < n_half)
-        *reinterpret_cast<uint4*>(a.y + std::size_t(g_row) * n_half + g_col) =
-            *reinterpret_cast<const uint4*>(sC + r * kLD + c);
-    }
-  } else {
-    constexpr int kLD = kBN + 8;
-    const int warp_n = bn + wn * 64;
-#pragma unroll
-    for (int half_m = 0; half_m < 2; ++half_m) {
-      if (wm == half_m) {
-#pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-          const int r0 = mi * 16 + gid, r1 = r0 + 8;
-#pragma unroll
-          for (int ni = 0; ni < 8; ++ni) {
-            float v0 = acc[mi][ni][0], v1 = acc[mi][ni][1], v2 = acc[mi][ni][2], v3 = acc[mi][ni][3];
-            if constexpr (HasBias) {
-              const int c0 = warp_n + ni * 8 + t4 * 2;
-              if (c0 + 1 < a.N) {
-                const float2 b01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a.bias + c0));
-                v0 += b01.x; v1 += b01.y; v2 += b01.x; v3 += b01.y;
-              }
-            }
-            const int c = wn * 64 + ni * 8 + t4 * 2;
-            *reinterpret_cast<__nv_bfloat162*>(sC + r0 * kLD + c) = __floats2bfloat162_rn(v0, v1);
-            *reinterpret_cast<__nv_bfloat162*>(sC + r1 * kLD + c) = __floats2bfloat162_rn(v2, v3);
-          }
-        }
-      }
-      __syncthreads();
-      const std::uint64_t st_pol = l2::policy<l2::Evict::first>();
-#pragma unroll
-      for (int it = 0; it < 8; ++it) {
-        const int idx = tid + it * kThreads, r = idx >> 5, c = (idx & 31) * 8;
-        const int g_row = bm + half_m * 64 + r, g_col = bn + c;
-        if (g_row >= a.M || g_col >= a.N) continue;
-        if constexpr (Epilogue == EpilogueKind::Plain) {
-          l2::st16<l2::Evict::first>(a.y + std::size_t(g_row) * a.N + g_col,
-                                     *reinterpret_cast<const uint4*>(sC + r * kLD + c), st_pol);
-        } else {
-          const int h_row = a.gate.begin + g_row;
-          const int mod = find_mod(a.gate.ranges, a.gate.count, h_row);
-          const float* g_ptr = a.gate.table + std::size_t(mod) * a.gate.stride + g_col;
-          __nv_bfloat16* h_ptr = a.gate.h + std::size_t(h_row) * a.N + g_col;
-          float yv[8], hv[8], gv[8];
-          unpack_bf16(*reinterpret_cast<const uint4*>(sC + r * kLD + c), yv);
-          unpack_bf16(*reinterpret_cast<const uint4*>(h_ptr), hv);
-          load_floats8(g_ptr, gv);
-#pragma unroll
-          for (int k = 0; k < 8; ++k) hv[k] += yv[k] * gv[k];
-          uint4 out_u;
-          pack_bf16_8(hv, out_u);
-          *reinterpret_cast<uint4*>(h_ptr) = out_u;
-        }
-      }
-      if (half_m == 0) __syncthreads();
-    }
-  }
+  const auto [tid, warp, lane, wm, wn, gid, t4] = warp_coord<2>();
+  store_epilogue_256<kDual, Epilogue == EpilogueKind::Gate, HasBias>(
+      sm.epi.buf, acc, a.bias, a.y, a.gate, a.M, a.N, bm, bn, tid, wm, wn, gid, t4);
 }
 
 template <EpilogueKind Epilogue, int GroupSize, bool HasBias>
 void dispatch_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
-  const int dev = configure_smem<gemm_kernel<Epilogue, GroupSize, HasBias>>(kSmemBytes);
+  const int dev = configure_smem<gemm_kernel<Epilogue, GroupSize, HasBias>>(int(kSmemBytes));
   const int m_tiles = (x.rows + kBM - 1) / kBM;
   const int n_tiles =
       (Epilogue == EpilogueKind::DualSwiGLU) ? (((w.rows / 2) + 127) / 128) : ((w.rows + kBN - 1) / kBN);
@@ -242,20 +160,12 @@ void dispatch_group(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate
 
 template <EpilogueKind Epilogue>
 void launch_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
-  if (x.cols != w.cols)
-    throw std::runtime_error("w4a8 gemm: activations have " + std::to_string(x.cols) + " cols, weight has " +
-                             std::to_string(w.cols));
-  if (x.rows == 0 || w.rows == 0) return;
-  const int grp = (w.group_size == 256) ? 256 : ((w.group_size == 128) ? 128 : 64);
-  if (w.cols % grp != 0)
-    throw std::runtime_error("w4a8 gemm: cols (" + std::to_string(w.cols) + ") must be divisible by " +
-                             std::to_string(grp));
-  const int n_align = (Epilogue == EpilogueKind::DualSwiGLU) ? 16 : 8;
-  if (w.rows % n_align != 0)
-    throw std::runtime_error("w4a8 gemm: rows (" + std::to_string(w.rows) + ") must be divisible by " +
-                             std::to_string(n_align));
-  if (w.rank % 8 != 0)
-    throw std::runtime_error("w4a8 gemm: rank (" + std::to_string(w.rank) + ") must be divisible by 8");
+  if (x.rows == 0 || w.rows == 0) {
+    H3_CHECK(x.cols == w.cols, "w4a8 gemm: activations have " + std::to_string(x.cols) + " cols, weight has " +
+                                   std::to_string(w.cols));
+    return;
+  }
+  const int grp = validate_gemm_args<Epilogue>(x, w, "w4a8 gemm");
 
   if (grp == 256) dispatch_group<Epilogue, 256>(x, w, y, gate, stream);
   else if (grp == 128) dispatch_group<Epilogue, 128>(x, w, y, gate, stream);

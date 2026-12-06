@@ -40,7 +40,7 @@ swiglu_vec8_kernel(const uint4* __restrict__ x, uint4* __restrict__ out, int row
 
 __global__ void swiglu_kernel(const __nv_bfloat16* x, __nv_bfloat16* out, int rows, int cols) {
   const std::size_t i = std::size_t(blockIdx.x) * block + threadIdx.x;
-  if (i < std::size_t(rows) * cols) out[i] = __float2bfloat16_rn(read_input(Input::swiglu, x, int(i / cols), int(i % cols), cols));
+  if (i < std::size_t(rows) * cols) out[i] = __float2bfloat16_rn(load_elem(Input::swiglu, x, int(i / cols), int(i % cols), cols));
 }
 
 __global__ void round_kernel(const float* w, __nv_bfloat16* out, std::size_t n) {

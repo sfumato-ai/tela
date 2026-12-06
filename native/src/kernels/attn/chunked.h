@@ -12,7 +12,7 @@
 namespace h3::attn::chunked {
 
 constexpr std::size_t stats_floats_per_slot(int heads) { return std::size_t(heads) * head_dim * 2; }
-constexpr float v_headroom = 1.08f;
+constexpr float k_v_headroom = 1.08f;
 
 std::size_t dense_workspace_bytes(Path path, int rows, int heads);
 

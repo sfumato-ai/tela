@@ -978,15 +978,6 @@ void check_call(const Source& src, const Domain& domain) {
   if (src.input == Input::centred) throw std::runtime_error("reblock: the planner reads q and k as Spark does, not k with its mean removed");
 }
 
-template <class Fn>
-void set_max_smem(Fn fn, int bytes, std::array<std::atomic<int>, 64>& cached) {
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  if (dev >= 0 && dev < 64 && cached[dev].load(std::memory_order_relaxed) >= bytes) return;
-  CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-  if (dev >= 0 && dev < 64) cached[dev].store(bytes, std::memory_order_relaxed);
-}
-
 void launch_level(const __nv_bfloat16* kp, std::int32_t* perm, const std::int32_t* teacher, float* scores, float* margin, int tokens,
                   int leaves, int level, const Level& shape, int h0, int g_heads, Quant quant, cudaStream_t stream) {
   const int rows = shape.max_leaves * leaf;
@@ -995,16 +986,13 @@ void launch_level(const __nv_bfloat16* kp, std::int32_t* perm, const std::int32_
   const std::size_t bytes = level_layout(rows, shape.max_children, teacher != nullptr).total;
   const dim3 grid(1u << (4 * level), g_heads);
   if (rows > 512 && teacher) {
-    static std::array<std::atomic<int>, 64> max_big{};
-    set_max_smem(level_kernel<big_level_threads>, int(bytes), max_big);
+    ptx::configure_smem<level_kernel<big_level_threads>>(int(bytes));
     level_kernel<big_level_threads><<<grid, big_level_threads, bytes, stream>>>(kp, perm, teacher, scores, margin, tokens, leaves, level, rows, shape.max_children, quant, h0);
   } else if (rows <= 256 && shape.max_children == 2 && !teacher) {
-    static std::array<std::atomic<int>, 64> max_tiny{};
-    set_max_smem(level_kernel<tiny_level_threads>, int(bytes), max_tiny);
+    ptx::configure_smem<level_kernel<tiny_level_threads>>(int(bytes));
     level_kernel<tiny_level_threads><<<grid, tiny_level_threads, bytes, stream>>>(kp, perm, teacher, scores, margin, tokens, leaves, level, rows, shape.max_children, quant, h0);
   } else {
-    static std::array<std::atomic<int>, 64> max_small{};
-    set_max_smem(level_kernel<small_level_threads>, int(bytes), max_small);
+    ptx::configure_smem<level_kernel<small_level_threads>>(int(bytes));
     level_kernel<small_level_threads><<<grid, small_level_threads, bytes, stream>>>(kp, perm, teacher, scores, margin, tokens, leaves, level, rows, shape.max_children, quant, h0);
   }
   CUDA_CHECK(cudaGetLastError());
@@ -1012,7 +1000,7 @@ void launch_level(const __nv_bfloat16* kp, std::int32_t* perm, const std::int32_
 
 }
 
-std::vector<std::int32_t> reblock_samples(std::array<int, 3> grid) {
+std::vector<std::int32_t> hilbert_samples(std::array<int, 3> grid) {
   const std::int64_t n = std::int64_t(grid[0]) * grid[1] * grid[2];
   const int count = int(n / leaf);
   int bits = 1;
@@ -1031,11 +1019,10 @@ std::vector<std::int32_t> reblock_samples(std::array<int, 3> grid) {
 
 std::size_t reblock_bytes(int video_tokens, int heads) { return carve(video_tokens, heads).total; }
 
-void reblock_factor(const Source& src, const Domain& domain, __nv_bfloat16* factor, cudaStream_t stream) {
+void fit_factor(const Source& src, const Domain& domain, __nv_bfloat16* factor, cudaStream_t stream) {
   check_call(src, domain);
   const std::size_t bytes = (head_dim * gram_stride + 32 * head_dim) * sizeof(float);
-  static std::array<std::atomic<int>, 64> max_factor{};
-  set_max_smem(factor_kernel<false>, int(bytes), max_factor);
+  ptx::configure_smem<factor_kernel<false>>(int(bytes));
   factor_kernel<false><<<domain.heads, gram_threads, bytes, stream>>>(src, nullptr, domain, factor);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -1056,12 +1043,11 @@ void run_reblock(const Source& src, const __nv_bfloat16* q_samples, const std::i
     __nv_bfloat16* dst_factor = reinterpret_cast<__nv_bfloat16*>(base + c.factor);
     if constexpr (chunked) {
       const std::size_t bytes = (head_dim * gram_stride + 32 * head_dim) * sizeof(float);
-      static std::array<std::atomic<int>, 64> max_factor_c{};
-      set_max_smem(factor_kernel<true>, int(bytes), max_factor_c);
+      ptx::configure_smem<factor_kernel<true>>(int(bytes));
       factor_kernel<true><<<heads, gram_threads, bytes, stream>>>(Source{}, q_samples, domain, dst_factor);
       CUDA_CHECK(cudaGetLastError());
     } else {
-      reblock_factor(src, domain, dst_factor, stream);
+      fit_factor(src, domain, dst_factor, stream);
     }
     factor = dst_factor;
   }
@@ -1074,19 +1060,16 @@ void run_reblock(const Source& src, const __nv_bfloat16* q_samples, const std::i
 
   const std::size_t project_bytes =
       project_tri_blocks * 16 * 16 * sizeof(__nv_bfloat16) + project_rows * (head_dim + project_pad) * sizeof(__nv_bfloat16);
-  static std::array<std::atomic<int>, 64> max_proj{};
-  set_max_smem(project_kernel<chunked>, int(project_bytes), max_proj);
+  ptx::configure_smem<project_kernel<chunked>>(int(project_bytes));
 
   const std::size_t root_bytes = sizeof(Proxy) + record_warps * sizeof(WarpScratch) + 32 * sizeof(int);
-  static std::array<std::atomic<int>, 64> max_root{};
-  set_max_smem(root_kernel, int(root_bytes), max_root);
+  ptx::configure_smem<root_kernel>(int(root_bytes));
 
   const std::size_t score_bytes = (tile_warps + 1) * 16 * tile_stride * sizeof(__half);
   const bool route_global_tags = !teacher && tokens > route_smem_max_tokens;
   const std::size_t route_bytes = route_global_tags ? 0 : (teacher ? 2 : 1) * round_up(tokens, 16);
   unsigned char* route_tags = route_global_tags ? (base + c.tags) : nullptr;
-  static std::array<std::atomic<int>, 64> max_route{};
-  if (route_bytes > 0) set_max_smem(route_kernel, int(route_bytes), max_route);
+  if (route_bytes > 0) ptx::configure_smem<route_kernel>(int(route_bytes));
 
   std::vector<Level> levels;
   walk(leaves, 0, levels);

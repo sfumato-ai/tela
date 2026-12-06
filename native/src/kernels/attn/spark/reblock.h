@@ -18,11 +18,11 @@ struct Domain {
   int video_tokens = 0, heads = 0;
 };
 
-std::vector<std::int32_t> reblock_samples(std::array<int, 3> grid);
+std::vector<std::int32_t> hilbert_samples(std::array<int, 3> grid);
 
 std::size_t reblock_bytes(int video_tokens, int heads);
 
-void reblock_factor(const Source& src, const Domain& domain, __nv_bfloat16* factor, cudaStream_t stream);
+void fit_factor(const Source& src, const Domain& domain, __nv_bfloat16* factor, cudaStream_t stream);
 
 void reblock(const Source& src, const Domain& domain, const __nv_bfloat16* factor, void* scratch, std::int32_t* query_permutation,
              std::int32_t* key_permutation, cudaStream_t stream);

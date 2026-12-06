@@ -8,8 +8,6 @@
 
 namespace h3::linear {
 
-void check_blas(cublasStatus_t status, const char* what);
-cublasLtHandle_t blas_handle();
 std::size_t device_l2_bytes(int dev = -1);
 
 struct DenseGemm {

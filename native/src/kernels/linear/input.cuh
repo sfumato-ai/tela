@@ -10,7 +10,7 @@ namespace h3::linear {
 
 __device__ inline float swiglu(float gate, float up) { return gate / (1.f + __expf(-gate)) * up; }
 
-__device__ inline float read_input(Input input, const __nv_bfloat16* x, int row, int col, int cols) {
+__device__ inline float load_elem(Input input, const __nv_bfloat16* x, int row, int col, int cols) {
   if (input == Input::plain) return __bfloat162float(x[std::size_t(row) * cols + col]);
   const __nv_bfloat16* r = x + std::size_t(row) * 2 * cols;
   return swiglu(__bfloat162float(r[col]), __bfloat162float(r[cols + col]));

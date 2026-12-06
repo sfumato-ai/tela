@@ -143,7 +143,7 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
 
 void Pinned::unpin() noexcept {
   if (is_pinned_ && pinned_base_) {
-    cudaHostUnregister(pinned_base_);
+    (void)cudaHostUnregister(pinned_base_);
     g_pinned_bytes.fetch_sub(pinned_bytes_, std::memory_order_acq_rel);
   }
   pinned_base_ = nullptr;

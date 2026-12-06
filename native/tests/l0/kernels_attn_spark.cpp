@@ -63,7 +63,7 @@ struct Case {
     return {.rows = rows, .heads = heads, .video_tokens = video_tokens, .topk = topk,
             .query_permutation = query_permutation, .key_permutation = key_permutation};
   }
-  void run() const { attn::run_spark(source(), args(), workspace, out, nullptr); }
+  void run() const { attn::spark::attend(source(), args(), workspace, out, nullptr); }
 };
 
 float bf16_value(std::uint16_t bits) {

@@ -58,13 +58,7 @@ __global__ void __launch_bounds__(kThreads, 2)
   const int bm = tile_m * kBM;
   const int bn = (Epilogue == EpilogueKind::DualSwiGLU) ? (tile_n * 64) : (tile_n * kBN);
 
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int wm = warp >> 1;
-  const int wn = warp & 1;
-  const int gid = lane >> 2;
-  const int t4 = lane & 3;
+  const auto [tid, warp, lane, wm, wn, gid, t4] = warp_coord<1>();
 
   const int k_bytes = K >> 1;
   const int n_groups = (GroupSize == 128) ? (K >> 7) : (K >> 6);
@@ -192,25 +186,7 @@ __global__ void __launch_bounds__(kThreads, 2)
 
         const float2 sw0 = __half22float2(*reinterpret_cast<const __half2*>(&buf.sB[0][b_base + t4 * 2]));
         const float2 sw1 = __half22float2(*reinterpret_cast<const __half2*>(&buf.sB[0][b_base + 8 + t4 * 2]));
-        const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
-
-#pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-          std::int32_t d0, d1, d2, d3, e0, e1, e2, e3;
-          mma_s4_m16n8k64_zero(d0, d1, d2, d3, fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], b00, b10);
-          mma_s4_m16n8k64_zero(e0, e1, e2, e3, fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], b01, b11);
-          mma_s4_m16n8k64_acc(d0, d1, d2, d3, fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], c00, c10);
-          mma_s4_m16n8k64_acc(e0, e1, e2, e3, fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], c01, c11);
-          const float s0 = sx[mi][0], s1 = sx[mi][1];
-          acc[mi][n0][0] = fmaf(float(d0), s0 * sw0.x, acc[mi][n0][0]);
-          acc[mi][n0][1] = fmaf(float(d1), s0 * sw0.y, acc[mi][n0][1]);
-          acc[mi][n0][2] = fmaf(float(d2), s1 * sw0.x, acc[mi][n0][2]);
-          acc[mi][n0][3] = fmaf(float(d3), s1 * sw0.y, acc[mi][n0][3]);
-          acc[mi][n1][0] = fmaf(float(e0), s0 * sw1.x, acc[mi][n1][0]);
-          acc[mi][n1][1] = fmaf(float(e1), s0 * sw1.y, acc[mi][n1][1]);
-          acc[mi][n1][2] = fmaf(float(e2), s1 * sw1.x, acc[mi][n1][2]);
-          acc[mi][n1][3] = fmaf(float(e3), s1 * sw1.y, acc[mi][n1][3]);
-        }
+        mma_s4_k128_fma(fa0, fa1, b00, b10, b01, b11, c00, c10, c01, c11, sx, sw0, sw1, ni2 * 2, ni2 * 2 + 1, acc);
       }
     } else {
       const int g_base = kt * 2;
@@ -256,15 +232,7 @@ __global__ void __launch_bounds__(kThreads, 2)
             std::int32_t d0, d1, d2, d3, e0, e1, e2, e3;
             mma_s4_m16n8k64_zero(d0, d1, d2, d3, fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], b0_0, b1_0);
             mma_s4_m16n8k64_zero(e0, e1, e2, e3, fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], b0_1, b1_1);
-            const float s0 = sx[mi][0], s1 = sx[mi][1];
-            acc[mi][n0][0] = fmaf(float(d0), s0 * sw0.x, acc[mi][n0][0]);
-            acc[mi][n0][1] = fmaf(float(d1), s0 * sw0.y, acc[mi][n0][1]);
-            acc[mi][n0][2] = fmaf(float(d2), s1 * sw0.x, acc[mi][n0][2]);
-            acc[mi][n0][3] = fmaf(float(d3), s1 * sw0.y, acc[mi][n0][3]);
-            acc[mi][n1][0] = fmaf(float(e0), s0 * sw1.x, acc[mi][n1][0]);
-            acc[mi][n1][1] = fmaf(float(e1), s0 * sw1.y, acc[mi][n1][1]);
-            acc[mi][n1][2] = fmaf(float(e2), s1 * sw1.x, acc[mi][n1][2]);
-            acc[mi][n1][3] = fmaf(float(e3), s1 * sw1.y, acc[mi][n1][3]);
+            accumulate_s4_pair(d0, d1, d2, d3, e0, e1, e2, e3, sx[mi][0], sx[mi][1], sw0, sw1, acc[mi][n0], acc[mi][n1]);
           }
         }
       }
@@ -340,20 +308,7 @@ __global__ void __launch_bounds__(kThreads, 2)
     constexpr int kLD = 72;
     __nv_bfloat16* sC = sm.epi.plain;
     const int n_out = N_half;
-#pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-      const int r0 = wm * 64 + mi * 16 + gid, r1 = r0 + 8;
-#pragma unroll
-      for (int ni = 0; ni < 4; ++ni) {
-        const float o0 = swiglu(acc[mi][ni][0], acc[mi][ni + 4][0]);
-        const float o1 = swiglu(acc[mi][ni][1], acc[mi][ni + 4][1]);
-        const float o2 = swiglu(acc[mi][ni][2], acc[mi][ni + 4][2]);
-        const float o3 = swiglu(acc[mi][ni][3], acc[mi][ni + 4][3]);
-        const int c = wn * 32 + ni * 8 + t4 * 2;
-        *reinterpret_cast<__nv_bfloat162*>(sC + r0 * kLD + c) = __floats2bfloat162_rn(o0, o1);
-        *reinterpret_cast<__nv_bfloat162*>(sC + r1 * kLD + c) = __floats2bfloat162_rn(o2, o3);
-      }
-    }
+    store_swiglu_smem<kLD, false>(acc, sC, wm, wn, gid, t4);
     __syncthreads();
 #pragma unroll
     for (int it = 0; it < 8; ++it) {
@@ -366,25 +321,7 @@ __global__ void __launch_bounds__(kThreads, 2)
   } else {
     constexpr int kLD = kBN + 8;
     __nv_bfloat16* sC = sm.epi.plain;
-    const int warp_n = bn + wn * 64;
-#pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-      const int r0 = wm * 64 + mi * 16 + gid, r1 = r0 + 8;
-#pragma unroll
-      for (int ni = 0; ni < 8; ++ni) {
-        float v0 = acc[mi][ni][0], v1 = acc[mi][ni][1], v2 = acc[mi][ni][2], v3 = acc[mi][ni][3];
-        if constexpr (HasBias) {
-          const int c0 = warp_n + ni * 8 + t4 * 2;
-          if (c0 + 1 < N) {
-            const float2 b01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(bias + c0));
-            v0 += b01.x; v1 += b01.y; v2 += b01.x; v3 += b01.y;
-          }
-        }
-        const int c = wn * 64 + ni * 8 + t4 * 2;
-        *reinterpret_cast<__nv_bfloat162*>(sC + r0 * kLD + c) = __floats2bfloat162_rn(v0, v1);
-        *reinterpret_cast<__nv_bfloat162*>(sC + r1 * kLD + c) = __floats2bfloat162_rn(v2, v3);
-      }
-    }
+    store_plain_smem<kLD, HasBias>(acc, bias, sC, wm * 64, bn + wn * 64, wn, gid, t4, N);
     __syncthreads();
 #pragma unroll
     for (int it = 0; it < 16; ++it) {
@@ -395,19 +332,7 @@ __global__ void __launch_bounds__(kThreads, 2)
       if constexpr (Epilogue == EpilogueKind::Plain) {
         *reinterpret_cast<uint4*>(y + std::size_t(g_row) * N + g_col) = *reinterpret_cast<const uint4*>(sC + r * kLD + c);
       } else {
-        const int h_row = gate.begin + g_row;
-        const int mod = find_mod(gate.ranges, gate.count, h_row);
-        const float* g_ptr = gate.table + std::size_t(mod) * gate.stride + g_col;
-        __nv_bfloat16* h_ptr = gate.h + std::size_t(h_row) * N + g_col;
-        float yv[8], hv[8], gv[8];
-        unpack_bf16(*reinterpret_cast<const uint4*>(sC + r * kLD + c), yv);
-        unpack_bf16(*reinterpret_cast<const uint4*>(h_ptr), hv);
-        load_floats8(g_ptr, gv);
-#pragma unroll
-        for (int k = 0; k < 8; ++k) hv[k] += yv[k] * gv[k];
-        uint4 out_u;
-        pack_bf16_8(hv, out_u);
-        *reinterpret_cast<uint4*>(h_ptr) = out_u;
+        apply_gate_epilogue8(sC + r * kLD + c, gate, g_row, g_col, N);
       }
     }
   }
@@ -471,13 +396,7 @@ __global__ void __launch_bounds__(256, 1)
   const int bm = tile_m * kBM256;
   const int bn = (Epilogue == EpilogueKind::DualSwiGLU) ? (tile_n * 64) : (tile_n * kBN256);
 
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int wm = warp >> 1;
-  const int wn = warp & 1;
-  const int gid = lane >> 2;
-  const int t4 = lane & 3;
+  const auto [tid, warp, lane, wm, wn, gid, t4] = warp_coord<1>();
   const int k_bytes = a.K >> 1;
   const int num_k_tiles = a.K >> 8;
 
@@ -710,20 +629,7 @@ __global__ void __launch_bounds__(256, 1)
     constexpr int kLD = 72;
     __nv_bfloat16* sC = sm.epi.plain;
     const int n_out = N_half;
-#pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-      const int r0 = wm * 64 + mi * 16 + gid, r1 = r0 + 8;
-#pragma unroll
-      for (int ni = 0; ni < 4; ++ni) {
-        const float o0 = swiglu(acc[mi][ni][0], acc[mi][ni + 4][0]);
-        const float o1 = swiglu(acc[mi][ni][1], acc[mi][ni + 4][1]);
-        const float o2 = swiglu(acc[mi][ni][2], acc[mi][ni + 4][2]);
-        const float o3 = swiglu(acc[mi][ni][3], acc[mi][ni + 4][3]);
-        const int c = wn * 32 + ni * 8 + t4 * 2;
-        *reinterpret_cast<__nv_bfloat162*>(sC + r0 * kLD + c) = __floats2bfloat162_rn(o0, o1);
-        *reinterpret_cast<__nv_bfloat162*>(sC + r1 * kLD + c) = __floats2bfloat162_rn(o2, o3);
-      }
-    }
+    store_swiglu_smem<kLD, false>(acc, sC, wm, wn, gid, t4);
     __syncthreads();
 #pragma unroll 1
     for (int it = 0; it < 8; ++it) {
@@ -736,25 +642,7 @@ __global__ void __launch_bounds__(256, 1)
   } else {
     constexpr int kLD = kBN256 + 8;
     __nv_bfloat16* sC = sm.epi.plain;
-    const int warp_n = bn + wn * 64;
-#pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-      const int r0 = wm * 64 + mi * 16 + gid, r1 = r0 + 8;
-#pragma unroll
-      for (int ni = 0; ni < 8; ++ni) {
-        float v0 = acc[mi][ni][0], v1 = acc[mi][ni][1], v2 = acc[mi][ni][2], v3 = acc[mi][ni][3];
-        if constexpr (HasBias) {
-          const int c0 = warp_n + ni * 8 + t4 * 2;
-          if (c0 + 1 < a.N) {
-            const float2 b01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a.bias + c0));
-            v0 += b01.x; v1 += b01.y; v2 += b01.x; v3 += b01.y;
-          }
-        }
-        const int c = wn * 64 + ni * 8 + t4 * 2;
-        *reinterpret_cast<__nv_bfloat162*>(sC + r0 * kLD + c) = __floats2bfloat162_rn(v0, v1);
-        *reinterpret_cast<__nv_bfloat162*>(sC + r1 * kLD + c) = __floats2bfloat162_rn(v2, v3);
-      }
-    }
+    store_plain_smem<kLD, HasBias>(acc, a.bias, sC, wm * 64, bn + wn * 64, wn, gid, t4, a.N);
     __syncthreads();
 #pragma unroll 1
     for (int it = 0; it < 16; ++it) {
@@ -765,19 +653,7 @@ __global__ void __launch_bounds__(256, 1)
       if constexpr (Epilogue == EpilogueKind::Plain) {
         *reinterpret_cast<uint4*>(a.y + std::size_t(g_row) * a.N + g_col) = *reinterpret_cast<const uint4*>(sC + r * kLD + c);
       } else {
-        const int h_row = a.gate.begin + g_row;
-        const int mod = find_mod(a.gate.ranges, a.gate.count, h_row);
-        const float* g_ptr = a.gate.table + std::size_t(mod) * a.gate.stride + g_col;
-        __nv_bfloat16* h_ptr = a.gate.h + std::size_t(h_row) * a.N + g_col;
-        float yv[8], hv[8], gv[8];
-        unpack_bf16(*reinterpret_cast<const uint4*>(sC + r * kLD + c), yv);
-        unpack_bf16(*reinterpret_cast<const uint4*>(h_ptr), hv);
-        load_floats8(g_ptr, gv);
-#pragma unroll
-        for (int k = 0; k < 8; ++k) hv[k] += yv[k] * gv[k];
-        uint4 out_u;
-        pack_bf16_8(hv, out_u);
-        *reinterpret_cast<uint4*>(h_ptr) = out_u;
+        apply_gate_epilogue8(sC + r * kLD + c, a.gate, g_row, g_col, a.N);
       }
     }
   }
@@ -785,7 +661,7 @@ __global__ void __launch_bounds__(256, 1)
 
 template <EpilogueKind Epilogue, bool HasBias>
 void dispatch_gemm_256(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
-  const int dev = configure_smem<gemm_int4_g256_kernel<Epilogue, HasBias>>(kSmemBytes256);
+  const int dev = configure_smem<gemm_int4_g256_kernel<Epilogue, HasBias>>(int(kSmemBytes256));
   const int m_tiles = (x.rows + kBM256 - 1) / kBM256;
   const int n_tiles = (Epilogue == EpilogueKind::DualSwiGLU) ? (((w.rows / 2) + 63) / 64) : ((w.rows + kBN256 - 1) / kBN256);
   const int grid = m_tiles * n_tiles;
@@ -799,7 +675,7 @@ void dispatch_gemm_256(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate g
 
 template <EpilogueKind Epilogue, int GroupSize, bool HasBias>
 void dispatch_gemm_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
-  const int dev = configure_smem<gemm_int4_kernel<Epilogue, GroupSize, HasBias>>(kSmemBytes);
+  const int dev = configure_smem<gemm_int4_kernel<Epilogue, GroupSize, HasBias>>(int(kSmemBytes));
   const int m_tiles = (x.rows + kBM - 1) / kBM;
   const int n_tiles = (Epilogue == EpilogueKind::DualSwiGLU) ? (((w.rows / 2) + 63) / 64) : ((w.rows + kBN - 1) / kBN);
   const int grid = m_tiles * n_tiles;
@@ -839,18 +715,12 @@ void run_lora_down(const __nv_bfloat16* x_bf16, const Weight& w, int rows, __nv_
 
 template <EpilogueKind Epilogue>
 void launch_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
-  if (x.cols != w.cols)
-    throw std::runtime_error("int4 gemm: activations have " + std::to_string(x.cols) + " cols, weight has " +
-                             std::to_string(w.cols));
-  if (x.rows == 0 || w.rows == 0) return;
-  const int grp = (w.group_size == 256) ? 256 : ((w.group_size == 128) ? 128 : 64);
-  if (w.cols % grp != 0)
-    throw std::runtime_error("int4 gemm: cols (" + std::to_string(w.cols) + ") must be divisible by " + std::to_string(grp));
-  const int n_align = (Epilogue == EpilogueKind::DualSwiGLU) ? 16 : 8;
-  if (w.rows % n_align != 0)
-    throw std::runtime_error("int4 gemm: rows (" + std::to_string(w.rows) + ") must be divisible by " + std::to_string(n_align));
-  if (w.rank % 8 != 0)
-    throw std::runtime_error("int4 gemm: rank (" + std::to_string(w.rank) + ") must be divisible by 8");
+  if (x.rows == 0 || w.rows == 0) {
+    H3_CHECK(x.cols == w.cols, "int4 gemm: activations have " + std::to_string(x.cols) + " cols, weight has " +
+                                   std::to_string(w.cols));
+    return;
+  }
+  const int grp = validate_gemm_args<Epilogue>(x, w, "int4 gemm");
   if (grp == 256) {
     if constexpr (Epilogue != EpilogueKind::DualSwiGLU) { if (w.bias != nullptr) { dispatch_gemm_256<Epilogue, true>(x, w, y, gate, stream); return; } }
     dispatch_gemm_256<Epilogue, false>(x, w, y, gate, stream);

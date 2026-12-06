@@ -22,12 +22,12 @@ constexpr int vt_stride = tile / 4 + 1;  // 17 uint32 words per channel: bank-co
 
 __host__ __device__ constexpr bool is_8bit(Path path) { return path != Path::mma_int8_f16; }
 __host__ __device__ constexpr float dense_v_max(Path path) {
-  return (path == Path::mma_fp8 || path == Path::mma_fp4) ? spark::fp8_v_max : 127.f;
+  return (path == Path::mma_fp8 || path == Path::mma_fp4) ? spark::k_fp8_v_max : 127.f;
 }
 
 __device__ __forceinline__ std::uint8_t dense_v_code(Path path, float x) {
   if (path == Path::mma_fp8 || path == Path::mma_fp4) {
-    const float clamped = fmaxf(-spark::fp8_v_max, fminf(spark::fp8_v_max, x));
+    const float clamped = fmaxf(-spark::k_fp8_v_max, fminf(spark::k_fp8_v_max, x));
     return __nv_cvt_float_to_fp8(clamped, __NV_SATFINITE, __NV_E4M3);
   }
   return std::uint8_t(std::int8_t(max(-127, min(127, __float2int_rn(x)))));
@@ -35,7 +35,7 @@ __device__ __forceinline__ std::uint8_t dense_v_code(Path path, float x) {
 
 __device__ __forceinline__ std::int8_t s8_to_e4m3(std::int8_t q) {
 #if __CUDA_ARCH__ >= 890
-  constexpr float s = spark::fp8_v_max / 127.0f;
+  constexpr float s = spark::k_fp8_v_max / 127.0f;
   return static_cast<std::int8_t>(ptx::pack_e4m3(float(q) * s, 0.f, 0.f, 0.f) & 0xffu);
 #else
   (void)q;
@@ -46,7 +46,7 @@ __device__ __forceinline__ std::int8_t s8_to_e4m3(std::int8_t q) {
 
 __device__ __forceinline__ float e4m3_to_s8_unit(std::int8_t b) {
   const __half_raw hr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(b), __NV_E4M3);
-  return __half2float(__half(hr)) * (127.0f / spark::fp8_v_max);
+  return __half2float(__half(hr)) * (127.0f / spark::k_fp8_v_max);
 }
 
 __device__ __forceinline__ void store_vt_tile(const uint32_t* vt, void* dst, int tid) {
@@ -229,7 +229,7 @@ __global__ void __launch_bounds__(warps * 32)
       const float inv = a > 0.f ? 127.f / a : 0.f;
       *reinterpret_cast<uint32_t*>(ops.q + (std::size_t(h) * rows + r) * head_dim + 4 * lane) =
           pack_s8x4(qx[0] * inv, qx[1] * inv, qx[2] * inv, qx[3] * inv);
-      if (lane == 0) ops.q_scale[std::size_t(h) * rows + r] = a * (spark::scale_log2 / 127.f);
+      if (lane == 0) ops.q_scale[std::size_t(h) * rows + r] = a * (spark::k_scale_log2 / 127.f);
     } else if (lane == 0) {
       ops.q_scale[std::size_t(h) * rows + r] = -1.f;
     }
@@ -541,12 +541,7 @@ __global__ void __launch_bounds__(threads)
     unsigned char v_in[tile * head_dim];
     uint32_t vt[head_dim * vt_stride];
   } smem;
-  __shared__ float scores[tile];
-  __shared__ int e_row[tile];
-  __shared__ float k_mean_s[head_dim];
-  __shared__ float anchor_s[head_dim];
-  __shared__ float reduce[head_dim];
-  __shared__ float smax, sden, slm;
+  __shared__ spark::SummaryScratch sc;
 
   const int kb = blockIdx.x, h = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -556,8 +551,8 @@ __global__ void __launch_bounds__(threads)
   if (tid < head_dim) {
     km_d = b.k_mean[h * head_dim + tid];
     a_d = b.anchor[h * head_dim + tid];
-    k_mean_s[tid] = km_d;
-    anchor_s[tid] = a_d;
+    sc.k_mean[tid] = km_d;
+    sc.anchor[tid] = a_d;
   }
   __syncthreads();
 
@@ -568,12 +563,12 @@ __global__ void __launch_bounds__(threads)
       float x[4];
       if constexpr (is_even) {
         const int e = spark::map_row(t0 + s, key_perm, order, dims.rows, dims.video_tokens, h);
-        if (lane == 0) e_row[s] = e;
+        if (lane == 0) sc.e_row[s] = e;
         const std::size_t src_row = std::size_t(e) * dims.heads + h;
         unpack_s8x4(*reinterpret_cast<const uint32_t*>(k_eng + src_row * head_dim + 4 * lane), k_scale_eng[src_row], x);
         *reinterpret_cast<uint2*>(smem.bf16 + s * head_dim + 4 * lane) = pack_bf16x4(x);
-        float diff[4] = {x[0] - k_mean_s[4 * lane + 0], x[1] - k_mean_s[4 * lane + 1],
-                         x[2] - k_mean_s[4 * lane + 2], x[3] - k_mean_s[4 * lane + 3]};
+        float diff[4] = {x[0] - sc.k_mean[4 * lane + 0], x[1] - sc.k_mean[4 * lane + 1],
+                         x[2] - sc.k_mean[4 * lane + 2], x[3] - sc.k_mean[4 * lane + 3]};
         float ksc = 0.f;
         const uint32_t kw = quantize_spark_row(diff, ksc);
         if (lane == 0) b.k_scale[k_first + p] = make_float2(ksc, 0.f);
@@ -581,90 +576,38 @@ __global__ void __launch_bounds__(threads)
       } else {
         unpack_s8x4(*reinterpret_cast<const uint32_t*>(b.k + (k_first + p) * head_dim + spark::permute_dim(4 * lane)),
                     b.k_scale[k_first + p].x, x);
-        for (int c = 0; c < 4; ++c) x[c] += k_mean_s[4 * lane + c];
+        for (int c = 0; c < 4; ++c) x[c] += sc.k_mean[4 * lane + c];
         *reinterpret_cast<uint2*>(smem.bf16 + s * head_dim + 4 * lane) = pack_bf16x4(x);
       }
     } else {
-      if (lane == 0) b.k_scale[k_first + p] = make_float2(0.f, spark::neg);
+      if (lane == 0) b.k_scale[k_first + p] = make_float2(0.f, spark::k_neg);
       *reinterpret_cast<uint32_t*>(b.k + (k_first + p) * head_dim + spark::permute_dim(4 * lane)) = 0u;
     }
   }
   __syncthreads();
 
-  for (int i = warp; i < len; i += warps) {
-    float dot = 0.f;
-    const __nv_bfloat16* row = smem.bf16 + i * head_dim;
-#pragma unroll
-    for (int c = lane; c < head_dim; c += 32) dot = fmaf(__bfloat162float(row[c]), anchor_s[c], dot);
-#pragma unroll
-    for (int off = 16; off; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
-    if (lane == 0) scores[i] = dot * spark::scale_log2;
-  }
-  __syncthreads();
-  if (tid < 32) {
-    float m = tid < len ? scores[tid] : spark::neg;
-    if (tid + 32 < len) m = fmaxf(m, scores[tid + 32]);
-#pragma unroll
-    for (int off = 16; off; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
-    if (tid == 0) smax = m;
-  }
-  __syncthreads();
-  if (tid < len) scores[tid] = exp2f(scores[tid] - smax);
-  __syncthreads();
-  if (tid == 0) {
-    float den = 0.f;
-#pragma unroll 4
-    for (int i = 0; i < len; ++i) den += scores[i];
-    sden = den;
-  }
-  __syncthreads();
-
-  float sk = 0.f, pm_acc = 0.f;
+  float pm_acc = 0.f;
   __nv_bfloat16 sk_bf = __float2bfloat16(0.f);
-  if (tid < head_dim) {
-#pragma unroll 4
-    for (int i = 0; i < len; ++i) {
-      const float kf = __bfloat162float(smem.bf16[i * head_dim + tid]);
-      sk = fmaf(scores[i], kf, sk);
-      pm_acc += kf;
-    }
-    sk /= sden;
-    sk_bf = __float2bfloat16(sk);
-    reduce[tid] = a_d * sk;
-    b.pool_mean[(std::size_t(h) * dims.padded + kb) * head_dim + tid] = pm_acc / float(len);
-  }
-  __syncthreads();
-  for (int width = head_dim / 2; width; width >>= 1) {
-    if (tid < width) reduce[tid] += reduce[tid + width];
-    __syncthreads();
-  }
-  if (tid == 0) slm = smax + log2f(sden) - reduce[0] * spark::scale_log2;
-  __syncthreads();
+  spark::summarize_tile_keys<warps, true>(smem.bf16, sc.anchor, sc.scores, sc.reduce, sc.smax, sc.sden, sc.slm, len,
+                                          tid, warp, lane, a_d, sk_bf, pm_acc);
+  if (tid < head_dim) b.pool_mean[(std::size_t(h) * dims.padded + kb) * head_dim + tid] = pm_acc / float(len);
 
-  float px = 0.f;
-  if (tid < head_dim) { px = pm_acc / float(len) - km_d; reduce[tid] = fabsf(px); }
-  __syncthreads();
-  const float pscale = fmaxf(reduce_max128(reduce, tid) / 127.0f, 1e-12f);
+  const float pscale = spark::quantize_row_s8_128(
+      pm_acc / float(len) - km_d, sc.reduce, tid, 1e-12f, b.pool_k + (std::size_t(h) * dims.padded + kb) * head_dim);
   if (tid == 0) b.pool_scale[std::size_t(h) * dims.padded + kb] = pscale;
-  if (tid < head_dim)
-    b.pool_k[(std::size_t(h) * dims.padded + kb) * head_dim + spark::permute_dim(tid)] = spark::to_int8(px, 1.f / pscale);
   __syncthreads();
 
-  float xk = 0.f;
-  if (tid < head_dim) { xk = __bfloat162float(sk_bf) - km_d; reduce[tid] = fabsf(xk); }
-  __syncthreads();
-  const float k_scale = fmaxf(reduce_max128(reduce, tid) / 127.f, 1e-8f);
   const int physical = (kb / tile) * tile + slot_of(kb % tile);
-  if (tid < head_dim)
-    b.summary_k[(std::size_t(h) * dims.padded + physical) * head_dim + spark::permute_dim(tid)] =
-        spark::to_int8(xk, 1.f / k_scale);
-  if (tid == 0) b.summary_scale[std::size_t(h) * dims.padded + physical] = make_float2(k_scale, slm);
+  const float k_scale = spark::quantize_row_s8_128(
+      __bfloat162float(sk_bf) - km_d, sc.reduce, tid, 1e-8f,
+      b.summary_k + (std::size_t(h) * dims.padded + physical) * head_dim);
+  if (tid == 0) b.summary_scale[std::size_t(h) * dims.padded + physical] = make_float2(k_scale, sc.slm);
   __syncthreads();
 
   std::int8_t* v_tile = b.v_t + (std::size_t(h) * dims.tiles + kb) * (head_dim * tile);
   if constexpr (is_even) {
     for (int i = warp; i < len; i += warps) {
-      const int e = e_row[i];
+      const int e = sc.e_row[i];
       *reinterpret_cast<uint32_t*>(smem.v_in + i * head_dim + 4 * lane) =
           *reinterpret_cast<const uint32_t*>(v_eng + (std::size_t(e) * dims.heads + h) * head_dim + 4 * lane);
     }
@@ -691,13 +634,13 @@ __global__ void __launch_bounds__(threads)
         const std::int8_t vb = i < len ? static_cast<std::int8_t>(smem.v_in[i * head_dim + tid]) : std::int8_t(0);
         if (i < len) {
           const float vf_u = is_fp8_v ? e4m3_to_s8_unit(vb) : float(vb);
-          sv_unit = fmaf(scores[i], vf_u, sv_unit);
+          sv_unit = fmaf(sc.scores[i], vf_u, sv_unit);
         }
         word |= static_cast<uint32_t>(static_cast<std::uint8_t>(vb)) << (j * 8);
       }
       vq[g] = word;
     }
-    sv_unit /= sden;
+    sv_unit /= sc.sden;
     std::int8_t sv_q = spark::to_int8(sv_unit, 1.f);
     if constexpr (is_fp8_v) sv_q = s8_to_e4m3(sv_q);
     std::int8_t* sv_row = b.summary_v + ((std::size_t(h) * (dims.padded / tile) + (kb / tile)) * head_dim + tid) * tile;
@@ -743,10 +686,10 @@ __global__ void __launch_bounds__(warps * 32)
   const std::size_t tail_rh = std::size_t(count) * heads;
   const std::int8_t* tail_base = reinterpret_cast<const std::int8_t*>(src);
   const float4 vp = *reinterpret_cast<const float4*>(v_peak_lagged + h * head_dim + 4 * lane);
-  const float inv0 = 127.f / fmaxf(vp.x * v_headroom, 1e-6f);
-  const float inv1 = 127.f / fmaxf(vp.y * v_headroom, 1e-6f);
-  const float inv2 = 127.f / fmaxf(vp.z * v_headroom, 1e-6f);
-  const float inv3 = 127.f / fmaxf(vp.w * v_headroom, 1e-6f);
+  const float inv0 = 127.f / fmaxf(vp.x * k_v_headroom, 1e-6f);
+  const float inv1 = 127.f / fmaxf(vp.y * k_v_headroom, 1e-6f);
+  const float inv2 = 127.f / fmaxf(vp.z * k_v_headroom, 1e-6f);
+  const float inv3 = 127.f / fmaxf(vp.w * k_v_headroom, 1e-6f);
   float top[4] = {0.f, 0.f, 0.f, 0.f};
 
   for (int i = warp; i < len; i += warps) {
@@ -973,7 +916,7 @@ DenseCtx dense_begin(Path path, int rows, int queries, int heads, bool has_lagge
   CUDA_CHECK(cudaMemsetAsync(v_peak_next, 0, std::size_t(heads) * head_dim * sizeof(float), stream));
   if (reuse_kv_stats) {
     init_stats_from_lagged_kernel<<<heads, head_dim, 0, stream>>>(lagged_k_mean, lagged_v_peak, ctx.ops.k_mean,
-                                                                  ctx.ops.v_scale, dense_v_max(path), v_headroom);
+                                                                  ctx.ops.v_scale, dense_v_max(path), k_v_headroom);
     CUDA_CHECK(cudaGetLastError());
   }
   return ctx;
@@ -1063,7 +1006,7 @@ SparkCtx spark_begin(Path path, int rows, int queries, int heads, int video_toke
     CUDA_CHECK(cudaGetLastError());
     if (has_lagged) {
       init_stats_from_lagged_kernel<<<heads, head_dim, 0, stream>>>(lagged_k_mean, lagged_v_peak, ctx.b.k_mean,
-                                                                    ctx.b.v_scale, 127.0f, v_headroom);
+                                                                    ctx.b.v_scale, 127.0f, k_v_headroom);
       CUDA_CHECK(cudaGetLastError());
     }
   } else {
@@ -1130,7 +1073,7 @@ void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t 
     CUDA_CHECK(cudaGetLastError());
   } else {
     init_stats_from_lagged_kernel<<<ctx.dims.heads, head_dim, 0, stream>>>(
-        ctx.lagged_k_mean, ctx.lagged_v_peak, ctx.b.k_mean, ctx.b.v_scale, 127.0f, v_headroom);
+        ctx.lagged_k_mean, ctx.lagged_v_peak, ctx.b.k_mean, ctx.b.v_scale, 127.0f, k_v_headroom);
     CUDA_CHECK(cudaGetLastError());
     spark_even_gather_q_kernel<<<tile_grid, threads, 0, stream>>>(
         ctx.q_eng, ctx.q_scale_eng, ctx.query_perm, ctx.order, ctx.dims, ctx.b);

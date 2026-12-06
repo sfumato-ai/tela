@@ -90,6 +90,8 @@ struct SparkArgs {
 };
 
 std::size_t spark_bytes(int rows, int heads);
-void run_spark(const Source& src, const SparkArgs& a, void* workspace, __nv_bfloat16* out, cudaStream_t stream);
+namespace spark {
+void attend(const Source& src, const SparkArgs& a, void* workspace, __nv_bfloat16* out, cudaStream_t stream);
+}
 
 }
