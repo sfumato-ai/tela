@@ -25,8 +25,8 @@ Run in **Audit Mode (read-only)** by default when asked to inspect a PR or branc
 1. Apply every approved cut cleanly while strictly preserving behavior, parity, and throughput.
 2. Re-verify every hard gate before declaring done:
    - `0` compiler warnings (`-Wall -Wextra` / `-Werror`)
-   - `0` `ptxas` register spills (`0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`)
-   - `0` `scripts/perf_lint.py --strict` violations
+   - `0` hot-kernel register spills (`python3 scripts/check_spills.py <build_dir> --strict-hot`: `STACK:0 LOCAL:0 0 STL/LDL`)
+   - `0` `scripts/perf_lint.py --strict` and `scripts/style_scan.py --strict` violations
    - `100%` CPU and GPU parity tests PASS
    - Zero throughput regression on apples-to-apples hardware measurements
    - Clean file tree (zero stray scripts, prompt dumps, temp files, or redundant JSONs in Git or HuggingFace repos)
@@ -42,8 +42,10 @@ Run in **Audit Mode (read-only)** by default when asked to inspect a PR or branc
    Host reference quantizers, dequantizers, and FP64 GEMM oracles belong in `native/tests/*_oracle.h`, never in `native/src/`.
 3. **Deduplicate across sibling modules.**
    Two streaming safetensors writers, two export-prefix builders, two cache-key builders, or two alignment helpers is one too many. Extract ONE shared helper in the owning core module (`core/`, `*_internal.h`) and delete both copies.
-4. **Kill dead code, write-only fields, leftover flags, and silent-corruption fallbacks.**
-   Hunt write-only struct members, undocumented legacy CLI flags, and unreachable fallback branches (especially ones that silently drop `.smooth_scale` or hardcode parameters). Replace ambiguity with crisp fail-fast guards.
+4. **Kill band-aids, dead code, write-only fields, leftover flags, and silent-corruption fallbacks.**
+   - Never accept a call-site workaround when the real bug lives underneath — rewrite the underlying primitive cleanly and delete the workaround.
+   - Ban hardcoded GPU-model grid counts or `if (sms >= 100)` / `if (cc == 89)` hacks that cause tail waves on 82-SM (3090), 128-SM (4090), 170-SM (5090), or 188-SM (PRO 6000) GPUs; require one clean grid-stride / dynamic-split formula derived from `device_sm_count()`.
+   - Hunt write-only struct members, undocumented legacy CLI flags, and unreachable fallback branches (especially ones that silently drop `.smooth_scale` or hardcode parameters). Replace ambiguity with crisp fail-fast guards.
 5. **Tests must drive real code — zero toy simulators or copy-pasted test bodies.**
    Delete synthetic CPU simulators that execute zero lines of production code. Delete tests duplicated by sibling suites. Parameterize identical GPU test suites over `{mode_a, mode_b}` instead of copy-pasting 200-line test functions, and share setup/reference helpers.
 6. **Zero prose comments — crisp, zero-stutter names.**

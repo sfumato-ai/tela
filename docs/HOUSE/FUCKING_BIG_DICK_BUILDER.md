@@ -14,9 +14,10 @@ Before writing a single line:
 
 Violating any of these five laws is an immediate rejection.
 
-### Law 1 — Rewrite, Never Wrap
+### Law 1 — Rewrite, Never Wrap (Zero Band-Aids)
+- Never bolt a band-aid onto a symptom at a call site when the defect lives underneath. If an underlying primitive, kernel, or lifecycle path is broken, tangled, or bloated, **rewrite the owning primitive cleanly** and delete the legacy path in the same change.
 - Never bolt a new API around legacy plumbing. When `nn::Ctx`, `nn::Linear`, `nn::Mlp`, `Ring::lease()`, or `gpu::Stream` replaces manual scratch structs or raw CUDA handles, **delete** the legacy allocator, buffers, and helpers in the same change.
-- **Banned:** Fake 0-byte contexts (`nn::Ctx::over(ptr, 0, stream)`), compatibility shims, unused parameters, and "temporary" legacy overloads.
+- **Banned:** Fake 0-byte contexts (`nn::Ctx::over(ptr, 0, stream)`), compatibility shims, unused parameters, `if (sms >= 100)` / hardcoded GPU-model grid hacks (always compute wave-aligned grids/splits dynamically from `device_sm_count()` / `l2_bytes` so 82-SM 3090, 128-SM 4090, 170-SM 5090, and 188-SM PRO 6000 all land on clean full waves), and "temporary" legacy overloads.
 
 ### Law 2 — One Engine, Zero Copy-Paste
 - When two overloads (`forward` vs `add_to`, `RmsNorm` vs `AdaNorm`) or two formats (`W4A4` vs `NVFP4`) share logic, write **one** parameterized internal function first. Never paste two 300-line blocks side by side and call them unified.
@@ -37,6 +38,6 @@ Violating any of these five laws is an immediate rejection.
 Read your full `git diff` end-to-end before committing and verify every gate:
 1. Zero fake wrappers, zero copy-pasted sibling loops, zero dead fields, zero prose comments.
 2. Clean Release build with `-Wall -Wextra` (`0` warnings) and MSVC `/W4`-safe C++20 (pure `int` bounds math, declaration-order designated initializers, no unused parameters).
-3. `ptxas -v`: `0` spill stores and `0` spill loads on every touched `.cu` kernel.
-4. `python3 scripts/perf_lint.py --strict`: `0` violations with all category self-checks non-empty.
-5. Full relevant CPU and GPU test suites pass (`flock -w 900 /tmp/tela_r18_4090.lock` on RTX 4090).
+3. `python3 scripts/check_spills.py <build_dir> --strict-hot`: `STACK:0 LOCAL:0 0 STL/LDL` on every hot `.cu` kernel across all compiled arches (`sm_86`/`sm_89`/`sm_120`/`sm_120a`).
+4. `python3 scripts/perf_lint.py --strict` and `python3 scripts/style_scan.py --strict`: `0` violations with all category self-checks non-empty.
+5. Full relevant CPU and GPU test suites pass (`flock /tmp/rtx4090.lock` on RTX 4090 / `flock /tmp/rtx3090.lock` on RTX 3090).
