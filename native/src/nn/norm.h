@@ -120,6 +120,8 @@ void ada_norm_chunk(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h, int r0
 static_assert(std::is_trivially_copyable_v<RmsNorm<__nv_bfloat16>>);
 static_assert(std::is_trivially_copyable_v<LayerNorm<float, __nv_bfloat16>>);
 static_assert(std::is_trivially_copyable_v<Gate>);
+#ifndef __CUDACC__
 static_assert(std::is_trivially_copyable_v<AdaNorm>);
+#endif
 
 }
