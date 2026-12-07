@@ -313,58 +313,6 @@ std::size_t query_reclaimable_ws_bytes() noexcept {
   return 0;
 }
 
-// PSAPI_WORKING_SET_EX_INFORMATION ABI layout (x64 sizeof == 16, attributes bit 0 = Valid).
-struct WorkingSetExInfo {
-  PVOID virtual_address;
-  ULONG_PTR attributes;
-};
-#  if defined(_M_X64) || defined(__x86_64__)
-static_assert(sizeof(WorkingSetExInfo) == 16);
-#  endif
-
-HostRangeResidency query_win_range_residency(std::uintptr_t lo, std::uintptr_t hi, std::size_t pg) noexcept {
-  HostRangeResidency out{};
-  using QueryWsExFn = BOOL(WINAPI*)(HANDLE, PVOID, DWORD);
-  static const QueryWsExFn query_ws_ex = []() noexcept -> QueryWsExFn {
-    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-    return k32 ? reinterpret_cast<QueryWsExFn>(GetProcAddress(k32, "K32QueryWorkingSetEx")) : nullptr;
-  }();
-  constexpr std::size_t k_chunk_pages = 1024;
-  WorkingSetExInfo batch[k_chunk_pages];
-  const std::uintptr_t mask = static_cast<std::uintptr_t>(pg) - 1u;
-  HANDLE proc = GetCurrentProcess();
-  for (std::uintptr_t cur = lo; cur < hi;) {
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0 || mbi.RegionSize == 0) break;
-    const auto reg_base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
-    const std::uintptr_t reg_end =
-        (mbi.RegionSize > std::numeric_limits<std::uintptr_t>::max() - reg_base)
-            ? std::numeric_limits<std::uintptr_t>::max()
-            : (reg_base + mbi.RegionSize);
-    const std::uintptr_t step_end = std::min(hi, reg_end) & ~mask;
-    if (step_end <= cur) break;
-    if (mbi.State == MEM_COMMIT) {
-      out.committed_bytes += static_cast<std::size_t>(step_end - cur);
-      if (query_ws_ex) {
-        for (std::uintptr_t p = cur; p < step_end;) {
-          const std::size_t n = std::min(static_cast<std::size_t>((step_end - p) / pg), k_chunk_pages);
-          for (std::size_t i = 0; i < n; ++i) {
-            batch[i].virtual_address = reinterpret_cast<PVOID>(p + i * pg);
-            batch[i].attributes = 0;
-          }
-          if (!query_ws_ex(proc, batch, static_cast<DWORD>(n * sizeof(WorkingSetExInfo)))) break;
-          for (std::size_t i = 0; i < n; ++i) {
-            if ((batch[i].attributes & ULONG_PTR(1)) != 0) out.resident_bytes += pg;
-          }
-          p += n * pg;
-        }
-      }
-    }
-    cur = step_end;
-  }
-  return out;
-}
-
 std::string win_alloc_error(const char* fn, std::size_t bytes) {
   const DWORD err = GetLastError();
   MEMORYSTATUSEX st{};
@@ -1413,32 +1361,62 @@ HostRangeResidency host_range_residency(const void* ptr, std::size_t bytes) noex
   HostRangeResidency out{};
   if (!ptr || bytes == 0) return out;
   const std::size_t pg = page_size_bytes();
-  const auto raw_start = reinterpret_cast<std::uintptr_t>(ptr);
-  const std::uintptr_t mask = static_cast<std::uintptr_t>(pg) - 1u;
-  if (bytes > std::numeric_limits<std::uintptr_t>::max() - raw_start) return out;
-  const std::uintptr_t raw_end = raw_start + bytes;
-  if (raw_start > std::numeric_limits<std::uintptr_t>::max() - mask) return out;
-  const std::uintptr_t lo = (raw_start + mask) & ~mask;
-  const std::uintptr_t hi = raw_end & ~mask;
+  const auto start = reinterpret_cast<std::uintptr_t>(ptr);
+  const auto mask = static_cast<std::uintptr_t>(pg - 1);
+  constexpr auto k_max = std::numeric_limits<std::uintptr_t>::max();
+  if (bytes > k_max - start || start > k_max - mask) return out;
+  const std::uintptr_t lo = (start + mask) & ~mask;
+  const std::uintptr_t hi = (start + bytes) & ~mask;
   if (hi <= lo) return out;
 #ifdef _WIN32
-  return query_win_range_residency(lo, hi, pg);
-#elif defined(__linux__)
-  constexpr std::size_t k_chunk_pages = 4096;
-  unsigned char vec[k_chunk_pages];
-  std::size_t resident_pages = 0;
+  // PSAPI_WORKING_SET_EX_INFORMATION ABI layout (x64 sizeof == 16, attributes bit 0 = Valid).
+  struct WsExInfo {
+    PVOID addr;
+    ULONG_PTR attrs;
+  };
+#  if defined(_M_X64) || defined(__x86_64__)
+  static_assert(sizeof(WsExInfo) == 16);
+#  endif
+  using QueryWsExFn = BOOL(WINAPI*)(HANDLE, PVOID, DWORD);
+  static const QueryWsExFn query_ws_ex = []() noexcept -> QueryWsExFn {
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    return k32 ? reinterpret_cast<QueryWsExFn>(GetProcAddress(k32, "K32QueryWorkingSetEx")) : nullptr;
+  }();
+  constexpr std::size_t k_chunk = 1024;
+  WsExInfo batch[k_chunk];
+  HANDLE proc = GetCurrentProcess();
   for (std::uintptr_t cur = lo; cur < hi;) {
-    const std::size_t n = std::min(static_cast<std::size_t>((hi - cur) / pg), k_chunk_pages);
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) || mbi.RegionSize == 0) break;
+    const auto base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+    const std::uintptr_t end = mbi.RegionSize > k_max - base ? k_max : base + mbi.RegionSize;
+    const std::uintptr_t step = std::min(hi, end) & ~mask;
+    if (step <= cur) break;
+    if (mbi.State == MEM_COMMIT) {
+      out.committed_bytes += static_cast<std::size_t>(step - cur);
+      for (std::uintptr_t p = cur; query_ws_ex && p < step;) {
+        const std::size_t n = std::min(static_cast<std::size_t>((step - p) / pg), k_chunk);
+        for (std::size_t i = 0; i < n; ++i) batch[i] = {reinterpret_cast<PVOID>(p + i * pg), 0};
+        if (!query_ws_ex(proc, batch, static_cast<DWORD>(n * sizeof(WsExInfo)))) break;
+        for (std::size_t i = 0; i < n; ++i) out.resident_bytes += (batch[i].attrs & ULONG_PTR(1)) ? pg : 0;
+        p += n * pg;
+      }
+    }
+    cur = step;
+  }
+#elif defined(__linux__)
+  constexpr std::size_t k_chunk = 4096;
+  unsigned char vec[k_chunk];
+  std::size_t pages = 0;
+  for (std::uintptr_t cur = lo; cur < hi;) {
+    const std::size_t n = std::min(static_cast<std::size_t>((hi - cur) / pg), k_chunk);
     if (::mincore(reinterpret_cast<void*>(cur), n * pg, vec) != 0) break;
-    for (std::size_t i = 0; i < n; ++i) resident_pages += (vec[i] & 1u);
+    for (std::size_t i = 0; i < n; ++i) pages += vec[i] & 1u;
     cur += n * pg;
   }
-  out.resident_bytes = resident_pages * pg;
-  out.committed_bytes = out.resident_bytes;
-  return out;
-#else
-  return out;
+  out.resident_bytes = out.committed_bytes = pages * pg;
 #endif
+  return out;
 }
 
 std::size_t host_mem_total_bytes() noexcept { return host_mem_info().total_bytes; }

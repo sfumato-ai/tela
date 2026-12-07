@@ -51,42 +51,21 @@ std::unique_ptr<Pinned> Pinned::reserved(std::size_t bytes) {
 
 std::size_t Pinned::total_pinned_bytes() noexcept { return g_pinned_bytes.load(std::memory_order_relaxed); }
 
-PinBudgetDecision evaluate_pin_budget(const PinBudgetInput& in) noexcept {
-  PinBudgetDecision out{};
-  const std::size_t resident = std::min(in.span_bytes, in.residency.resident_bytes);
-  const std::size_t committed = std::min(in.span_bytes, in.residency.committed_bytes);
-  out.need_phys_bytes = in.span_bytes - resident;
-  out.need_commit_bytes = in.is_reserved ? (in.span_bytes - committed) : 0;
-
-  if (in.mem.total_bytes > 0) {
-    const std::size_t phys_avail = in.mem.available_bytes;
-    if (out.need_phys_bytes > phys_avail || in.headroom_bytes > phys_avail - out.need_phys_bytes) {
-      out.reject = PinReject::low_host_ram;
-      return out;
-    }
-    if (in.is_reserved) {
-      const std::size_t commit_avail = in.mem.commit_available_bytes;
-      if (out.need_commit_bytes > commit_avail || in.headroom_bytes > commit_avail - out.need_commit_bytes) {
-        out.reject = PinReject::low_host_ram;
-        return out;
-      }
-    }
-  }
-
-  if (in.span_bytes > in.pin_limit_bytes || in.pinned_bytes > in.pin_limit_bytes - in.span_bytes) {
-    out.reject = PinReject::pin_limit;
-    return out;
-  }
-
+PinPlan check_pin_budget(const PinBudget& b) noexcept {
+  const auto fits = [&](std::size_t need, std::size_t avail) noexcept {
+    return need <= avail && b.headroom_bytes <= avail - need;
+  };
+  const std::size_t need_phys = b.span_bytes - std::min(b.span_bytes, b.residency.resident_bytes);
+  const std::size_t need_commit = b.is_reserved ? b.span_bytes - std::min(b.span_bytes, b.residency.committed_bytes) : 0;
+  if (b.mem.total_bytes > 0 &&
+      (!fits(need_phys, b.mem.available_bytes) || (b.is_reserved && !fits(need_commit, b.mem.commit_available_bytes))))
+    return PinPlan::low_host_ram;
+  if (b.span_bytes > b.pin_limit_bytes || b.pinned_bytes > b.pin_limit_bytes - b.span_bytes)
+    return PinPlan::pin_limit;
   const std::size_t raw_phys =
-      in.mem.available_bytes >= in.mem.reclaimable_ws_bytes
-          ? (in.mem.available_bytes - in.mem.reclaimable_ws_bytes)
-          : 0;
-  if (in.mem.reclaimable_ws_bytes > 0 &&
-      (out.need_phys_bytes > raw_phys || in.headroom_bytes > raw_phys - out.need_phys_bytes)) {
-    out.trim_working_set = true;
-  }
-  return out;
+      b.mem.available_bytes >= b.mem.reclaimable_ws_bytes ? b.mem.available_bytes - b.mem.reclaimable_ws_bytes : 0;
+  if (b.mem.reclaimable_ws_bytes > 0 && !fits(need_phys, raw_phys)) return PinPlan::trim_ws;
+  return PinPlan::ok;
 }
 
 Pinned::Pinned(std::size_t bytes, std::size_t headroom_bytes) : Pinned(bytes, UnpinnedTag{}) {
@@ -134,7 +113,7 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
   if (is_pinned_ && pinned_base_ == data_ + start && pinned_bytes_ == span) return true;
 
   unpin();
-  PinBudgetInput budget{
+  PinBudget budget{
       .span_bytes = span,
       .headroom_bytes = headroom_bytes > 0 ? headroom_bytes : os::host_pin_headroom_bytes(),
       .pinned_bytes = g_pinned_bytes.load(std::memory_order_relaxed),
@@ -143,24 +122,19 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
       .residency = os::host_range_residency(data_ + start, span),
       .is_reserved = is_reserved_,
   };
-  PinBudgetDecision decision{};
+  PinPlan plan = PinPlan::ok;
   for (;;) {
-    decision = evaluate_pin_budget(budget);
-    if (!decision.allowed()) {
-      if (perf_key) {
-        perf::state().note(perf_key, decision.reject == PinReject::low_host_ram ? "low_host_ram"
-                                                                                : "cudaHostRegister_fallback");
-      }
+    plan = check_pin_budget(budget);
+    if (plan == PinPlan::low_host_ram || plan == PinPlan::pin_limit) {
+      if (perf_key)
+        perf::state().note(perf_key, plan == PinPlan::low_host_ram ? "low_host_ram" : "cudaHostRegister_fallback");
       return false;
     }
     if (g_pinned_bytes.compare_exchange_weak(budget.pinned_bytes, budget.pinned_bytes + span,
                                              std::memory_order_acq_rel, std::memory_order_relaxed))
       break;
   }
-
-  if (decision.trim_working_set) {
-    os::trim_working_set(std::size_t(256) << 20);
-  }
+  if (plan == PinPlan::trim_ws) os::trim_working_set(std::size_t(256) << 20);
   if (is_reserved_) {
     try {
       os::commit_host(data_, start, span);

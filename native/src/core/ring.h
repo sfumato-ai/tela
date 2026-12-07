@@ -16,28 +16,15 @@ namespace h3 {
 
 class PinnedUploader;
 
-enum class PinReject : std::uint8_t { none, low_host_ram, pin_limit };
-
-struct PinBudgetInput {
-  std::size_t span_bytes = 0;
-  std::size_t headroom_bytes = 0;
-  std::size_t pinned_bytes = 0;
-  std::size_t pin_limit_bytes = 0;
+struct PinBudget {
+  std::size_t span_bytes = 0, headroom_bytes = 0, pinned_bytes = 0, pin_limit_bytes = 0;
   os::HostMemInfo mem{};
   os::HostRangeResidency residency{};
   bool is_reserved = false;
 };
 
-struct PinBudgetDecision {
-  PinReject reject = PinReject::none;
-  std::size_t need_phys_bytes = 0;
-  std::size_t need_commit_bytes = 0;
-  bool trim_working_set = false;
-
-  bool allowed() const noexcept { return reject == PinReject::none; }
-};
-
-PinBudgetDecision evaluate_pin_budget(const PinBudgetInput& in) noexcept;
+enum class PinPlan : std::uint8_t { ok, trim_ws, low_host_ram, pin_limit };
+PinPlan check_pin_budget(const PinBudget& b) noexcept;
 
 struct Copy {
   const std::byte* host = nullptr;
