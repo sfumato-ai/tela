@@ -50,9 +50,9 @@ __global__ void step_linear_kernel(float* __restrict__ x, const float* __restric
   if (i >= floats) return;
   float acc = c.c_x != 0.f ? __fmul_rn(c.c_x, x[i]) : 0.f;
   if (c.w0 != 0.f) acc = __fadd_rn(acc, __fmul_rn(c.w0, d0[i]));
-  if (c.w1 != 0.f && d1 != nullptr) acc = __fadd_rn(acc, __fmul_rn(c.w1, d1[i]));
-  if (c.w2 != 0.f && d2 != nullptr) acc = __fadd_rn(acc, __fmul_rn(c.w2, d2[i]));
-  if (c.c_eps != 0.f && eps != nullptr) acc = __fadd_rn(acc, __fmul_rn(c.c_eps, eps[i]));
+  if (c.w1 != 0.f) acc = __fadd_rn(acc, __fmul_rn(c.w1, d1[i]));
+  if (c.w2 != 0.f) acc = __fadd_rn(acc, __fmul_rn(c.w2, d2[i]));
+  if (c.c_eps != 0.f) acc = __fadd_rn(acc, __fmul_rn(c.c_eps, eps[i]));
   x[i] = acc;
 }
 
@@ -71,7 +71,7 @@ void copy_floats(const float* from, float* to, std::size_t floats, cudaStream_t 
 }
 
 double effective_sigma(std::span<const float> sigmas, int idx, float shift_video) noexcept {
-  if (idx == 0 && sigmas[0] >= 1.f) {
+  if (idx == 0 && sigmas[0] == 1.f) {
     const double s = shift_video > 0.f ? double(shift_video) : 1.0;
     constexpr double k_t0 = 1.0 - 1e-4;
     double sigma0 = (s * k_t0) / (1.0 + (s - 1.0) * k_t0);
@@ -96,8 +96,9 @@ StepCoeffs euler_coeffs(double sigma_s, double sigma_t) noexcept {
 }
 
 StepCoeffs euler_ancestral_coeffs(double sigma_s, double sigma_t) {
+  if (!(sigma_t < sigma_s && sigma_t < 1.0))
+    throw std::runtime_error("sampler: euler_ancestral requires decreasing sigmas below 1");
   const double sigma_down = sigma_t * (sigma_t / sigma_s);
-  if (!(sigma_down < 1.0)) throw std::runtime_error("sampler: euler_ancestral requires decreasing sigmas below 1");
   const double r_scale = (1.0 - sigma_t) / (1.0 - sigma_down);
   const double ratio = sigma_down / sigma_s;
   const double c_x = r_scale * ratio;
@@ -204,40 +205,27 @@ StepCoeffs dpmpp_sde_coeffs(std::span<const float> sigmas, int step, double sigm
   double w2 = 0.0;
   const double c_eps = sigma_t * std::sqrt(std::max(0.0, -std::expm1(-2.0 * h)));
 
-  if (!third_order) {
-    if (step >= 1 && h > 0.0) {
-      const double lam_p1 = log_snr(effective_sigma(sigmas, step - 1, shift_video));
-      const double r = (lam_i - lam_p1) / h;
-      if (r > 1e-12) {
-        const double k = w0 / (2.0 * r);
+  if (step >= 1 && h > 0.0) {
+    const double lam_p1 = log_snr(effective_sigma(sigmas, step - 1, shift_video));
+    const double r0 = (lam_i - lam_p1) / h;
+    if (r0 > 1e-12) {
+      const double phi2 = third_order ? std::expm1(-h_eta) / h_eta + 1.0 : 0.0;
+      if (!third_order || step == 1) {
+        const double k = (third_order ? (1.0 - sigma_t) * phi2 : 0.5 * w0) / r0;
         w0 += k;
         w1 = -k;
+      } else {
+        const double r1 = (lam_p1 - log_snr(effective_sigma(sigmas, step - 2, shift_video))) / h;
+        if (r1 > 1e-12) {
+          const double c1 = (1.0 - sigma_t) * phi2;
+          const double c2 = -(1.0 - sigma_t) * (phi2 / h_eta - 0.5);
+          const double ka = (c1 * (2.0 * r0 + r1) + c2) / (r0 * (r0 + r1));
+          const double kb = (c1 * r0 + c2) / (r1 * (r0 + r1));
+          w0 += ka;
+          w1 = -(ka + kb);
+          w2 = kb;
+        }
       }
-    }
-  } else if (step == 1 && h > 0.0) {
-    const double lam_p1 = log_snr(effective_sigma(sigmas, 0, shift_video));
-    const double r = (lam_i - lam_p1) / h;
-    if (r > 1e-12) {
-      const double phi2 = std::expm1(-h_eta) / h_eta + 1.0;
-      const double k = (1.0 - sigma_t) * phi2 / r;
-      w0 += k;
-      w1 = -k;
-    }
-  } else if (step >= 2 && h > 0.0) {
-    const double lam_p1 = log_snr(effective_sigma(sigmas, step - 1, shift_video));
-    const double lam_p2 = log_snr(effective_sigma(sigmas, step - 2, shift_video));
-    const double r0 = (lam_i - lam_p1) / h;
-    const double r1 = (lam_p1 - lam_p2) / h;
-    if (r0 > 1e-12 && r1 > 1e-12) {
-      const double phi2 = std::expm1(-h_eta) / h_eta + 1.0;
-      const double phi3 = phi2 / h_eta - 0.5;
-      const double c1 = (1.0 - sigma_t) * phi2;
-      const double c2 = -(1.0 - sigma_t) * phi3;
-      const double ka = (c1 * (2.0 * r0 + r1) + c2) / (r0 * (r0 + r1));
-      const double kb = (c1 * r0 + c2) / (r1 * (r0 + r1));
-      w0 += ka;
-      w1 = -(ka + kb);
-      w2 = kb;
     }
   }
   return pack_coeffs(c_x, w0, w1, w2, c_eps);
@@ -247,18 +235,7 @@ StepCoeffs dpmpp_sde_coeffs(std::span<const float> sigmas, int step, double sigm
 
 int noise_count(Sampler sampler, int steps) {
   if (steps < 1) throw std::runtime_error("sampler: steps must be at least 1, got " + std::to_string(steps));
-  switch (sampler) {
-    case Sampler::lcm:
-    case Sampler::er_sde:
-    case Sampler::euler_ancestral:
-    case Sampler::dpmpp_2m_sde:
-    case Sampler::dpmpp_3m_sde: return steps - 1;
-    case Sampler::euler:
-    case Sampler::piflow:
-    case Sampler::res_multistep:
-    case Sampler::dpmpp_2m: return 0;
-  }
-  throw std::runtime_error("sampler: unknown sampler");
+  return needs_step_noise(sampler) ? steps - 1 : 0;
 }
 
 StepCoeffs step_coeffs(Sampler sampler, std::span<const float> sigmas, int step, float shift_video) {
@@ -311,11 +288,11 @@ void linear(float* x, const float* d0, const float* d1, const float* d2, const f
   if (!std::isfinite(c.c_x) || !std::isfinite(c.w0) || !std::isfinite(c.w1) ||
       !std::isfinite(c.w2) || !std::isfinite(c.c_eps))
     throw std::runtime_error("sampler: non-finite step coefficients");
+  if (x == nullptr) throw std::runtime_error("sampler: latent buffer is null");
   if (c.c_x == 0.f && c.w0 == 1.f && c.w1 == 0.f && c.w2 == 0.f && c.c_eps == 0.f) {
     if (d0 == nullptr) throw std::runtime_error("sampler: denoised buffer is null");
     return copy_floats(d0, x, floats, stream);
   }
-  if (x == nullptr) throw std::runtime_error("sampler: latent buffer is null");
   if (c.w0 != 0.f && d0 == nullptr) throw std::runtime_error("sampler: denoised buffer is null");
   if (c.w1 != 0.f && d1 == nullptr) throw std::runtime_error("sampler: previous denoised buffer is null");
   if (c.w2 != 0.f && d2 == nullptr) throw std::runtime_error("sampler: second previous denoised buffer is null");

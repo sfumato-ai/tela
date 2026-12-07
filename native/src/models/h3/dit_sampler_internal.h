@@ -61,7 +61,7 @@ void upload(T* to, const std::vector<T>& from, cudaStream_t stream) {
   CUDA_CHECK(cudaMemcpyAsync(to, from.data(), from.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
 }
 
-struct HistoryState {
+struct StepHistory {
   float* prev = nullptr;
   float* prev2 = nullptr;
 

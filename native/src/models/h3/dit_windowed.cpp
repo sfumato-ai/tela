@@ -387,7 +387,9 @@ void validate_windows(const Model& model, const Request& base, std::span<const C
     throw std::runtime_error("sampler: " + std::string(parse::name_of(sampler_names, base.sampler)) +
                              " is not supported with blended windowing; use --window-blend pin or a 0-history sampler (lcm, euler, euler_ancestral)");
   if (needs_step_noise(base.sampler)) {
-    const int needed = noise_count(base.sampler, ctx.steps);
+    const int needed = base.sigmas.back() > 0.f ? ctx.steps : noise_count(base.sampler, ctx.steps);
+    if (seq_steps > 0 && needed > 0 && b.latents.step_noise == nullptr)
+      throw std::runtime_error("sampler: arena step_noise buffer not allocated");
     if (int(base.step_noise_video.size()) < needed)
       throw std::runtime_error("sampler: render_windowed " + std::string(parse::name_of(sampler_names, base.sampler)) +
                                " requires step_noise_video for every step");
@@ -660,15 +662,17 @@ void upload_phase1_window(const Buffers& b, const Request& base, std::span<const
 
 void stage_phase1_step_noise(const Buffers& b, const Request& base, const WindowContext& ctx,
                              const ContextWindow& win, int step, SeqStaging& st, cudaStream_t stream) {
+  if (b.latents.step_noise == nullptr || std::size_t(step) >= base.step_noise_video.size() ||
+      base.step_noise_video[step].size() < ctx.total_v_floats)
+    throw std::runtime_error("sampler: missing step_noise_video for phase 1 step " + std::to_string(step));
   const int slot = step & 1;
   if (st.step_busy[slot]) st.step_ev[slot].sync();
-  if (std::size_t(step) < base.step_noise_video.size() && base.step_noise_video[step].size() >= ctx.total_v_floats) {
-    copy_video(base.step_noise_video[step].data(), base.video_t, win.video_begin, st.step_nv[slot], ctx.win_t, 0, ctx.win_t, ctx.hw);
-    CUDA_CHECK(cudaMemcpyAsync(b.latents.step_noise, st.step_nv[slot], ctx.win_v_floats * sizeof(float),
-                               cudaMemcpyHostToDevice, stream));
-  }
-  if (ctx.win_a_floats > 0 && std::size_t(step) < base.step_noise_audio.size() &&
-      base.step_noise_audio[step].size() >= ctx.total_a_floats) {
+  copy_video(base.step_noise_video[step].data(), base.video_t, win.video_begin, st.step_nv[slot], ctx.win_t, 0, ctx.win_t, ctx.hw);
+  CUDA_CHECK(cudaMemcpyAsync(b.latents.step_noise, st.step_nv[slot], ctx.win_v_floats * sizeof(float),
+                             cudaMemcpyHostToDevice, stream));
+  if (ctx.win_a_floats > 0) {
+    if (std::size_t(step) >= base.step_noise_audio.size() || base.step_noise_audio[step].size() < ctx.total_a_floats)
+      throw std::runtime_error("sampler: missing step_noise_audio for phase 1 step " + std::to_string(step));
     copy_audio(base.step_noise_audio[step].data(), base.audio_t, win.audio_begin, st.step_na[slot], ctx.win_audio_t, 0,
                ctx.win_audio_t);
     CUDA_CHECK(cudaMemcpyAsync(b.latents.step_noise + ctx.win_v_floats, st.step_na[slot],
@@ -682,7 +686,7 @@ void run_phase1_steps(Model& model, const Request& base, const WindowContext& ct
                       std::size_t wi, std::size_t win_count, bool win_can_reblock, SeqStaging& st,
                       WindowProgress& wp, std::vector<gpu::Event>& marks, Result& result, cudaStream_t stream) {
   const Buffers& b = model.buffers;
-  detail::HistoryState hist{b.res_prev, b.res_prev2};
+  detail::StepHistory hist{b.res_prev, b.res_prev2};
   const bool defer = !wp.has_step_x0();
   if (defer) marks[0].record(stream);
   for (int step = 0; step < ctx.seq_steps; ++step) {
@@ -720,7 +724,7 @@ SeqState run_sequential_phase(Model& model, const Request& base, std::span<const
                               WindowContext& ctx, RestoreReblock& restore_reblock, QkvStatsBank& qkv_bank,
                               WindowProgress& wp, Result& result, cudaStream_t stream) {
   const Buffers& b = model.buffers;
-  const bool need_step_noise = needs_step_noise(base.sampler) && std::min(ctx.seq_steps, noise_count(base.sampler, ctx.steps)) > 0;
+  const bool need_step_noise = noise_count(base.sampler, ctx.steps) > 0;
   SeqStaging st(ctx.win_v_floats, ctx.win_a_floats, b.latents.mask != nullptr, ctx.has_video_mask, ctx.audio_forced,
                 ctx.tail_cond_v, ctx.tail_cond_a, need_step_noise);
   gpu::StreamSyncGuard stream_guard{stream};
@@ -879,14 +883,15 @@ void normalize_and_step_windowed(const Request& base, const WindowContext& ctx, 
       acc_video[i] = blend_f32(acc_video[i], m, base.clean_video[i], 1.f - m);
     }
   }
-  if (history_count(base.sampler) > 0)
-    throw std::runtime_error("sampler: " + std::string(parse::name_of(sampler_names, base.sampler)) +
-                             " is not supported with blended windowing; use --window-blend pin or a 0-history sampler (lcm, euler, euler_ancestral)");
   const StepCoeffs c = step_coeffs(base.sampler, base.sigmas, step, base.shift_video);
   if (c.c_x == 0.f && c.w0 == 1.f && c.c_eps == 0.f) {
     x_video = acc_video;
     x_audio = acc_audio;
   } else {
+    if (c.c_eps != 0.f &&
+        (std::size_t(step) >= base.step_noise_video.size() || base.step_noise_video[step].size() < ctx.total_v_floats ||
+         (ctx.total_a_floats > 0 && (std::size_t(step) >= base.step_noise_audio.size() || base.step_noise_audio[step].size() < ctx.total_a_floats))))
+      throw std::runtime_error("sampler: missing step_noise for windowed step " + std::to_string(step));
     auto apply_linear = [&](std::vector<float>& x, const std::vector<float>& d0, const std::vector<float>* eps,
                             std::size_t count) {
       for (std::size_t i = 0; i < count; ++i) {

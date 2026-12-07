@@ -395,7 +395,7 @@ struct StepCacheRunner {
                                             consec_skips, last_audio_rel_l1, cache_audio);
   }
 
-  void run_cached_step(const plan::Settings& attention, const Request& request, Buffers& b, detail::HistoryState& hist,
+  void run_cached_step(const plan::Settings& attention, const Request& request, Buffers& b, detail::StepHistory& hist,
                        int step, int steps, cudaStream_t stream) {
     if (use_tea) {
       CUDA_CHECK(cudaMemcpyAsync(b.denoised, prev_dev, active_floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
@@ -699,7 +699,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
 
   StepCacheRunner cache;
   cache.init(model, request, attention);
-  detail::HistoryState hist{b.res_prev, b.res_prev2};
+  detail::StepHistory hist{b.res_prev, b.res_prev2};
 
   auto run_one_step = [&](int step, bool skip) {
     if (step > 0 && request.use_no_kf_layout(request.sigmas[step]) != request.use_no_kf_layout(request.sigmas[step - 1])) {

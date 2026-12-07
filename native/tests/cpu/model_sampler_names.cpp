@@ -22,7 +22,7 @@ std::vector<float> make_shifted_sigmas(int steps, float shift) {
 }
 
 double eff_sigma(const std::vector<float>& sigmas, int idx, float shift) {
-  if (idx == 0 && sigmas[0] >= 1.f) {
+  if (idx == 0 && sigmas[0] == 1.f) {
     const double s = shift > 0.f ? double(shift) : 1.0;
     const double t0 = 1.0 - 1e-4;
     double val = (s * t0) / (1.0 + (s - 1.0) * t0);
@@ -163,12 +163,11 @@ void check_schedules_and_invariants() {
       check::require(sc.sigmas.front() == 1.0f, "step_coeffs must not mutate sigmas[0]");
     }
   }
-  const std::vector<float> one{1.0f};
-  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::er_sde, one, 0, 12.f); }).empty(),
-                 "single-element sigmas must throw");
-  const std::vector<float> pair{1.0f, 0.0f};
-  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::er_sde, pair, 1, 12.f); }).empty(),
-                 "out-of-range step must throw");
+  const std::vector<float> one{1.0f}, pair{1.0f, 0.0f}, over1{1.5f, 0.5f, 0.0f}, inc{0.5f, 0.6f, 0.0f};
+  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::er_sde, one, 0, 12.f); }).empty(), "single-element sigmas must throw");
+  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::er_sde, pair, 1, 12.f); }).empty(), "out-of-range step must throw");
+  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::er_sde, over1, 0, 12.f); }).empty(), "sigma > 1 must throw");
+  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::euler_ancestral, inc, 0, 12.f); }).empty(), "increasing euler_ancestral sigmas must throw");
 }
 
 }

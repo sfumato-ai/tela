@@ -214,6 +214,8 @@ void test_render_compat_matrix() {
 
   using AM = engine::AudioMode;
   using RT = engine::RefTokensMode;
+  using S = model::Sampler;
+  using WBM = engine::WindowBlendMode;
   struct Case {
     const char* name;
     const engine::Geometry* g;
@@ -238,30 +240,14 @@ void test_render_compat_matrix() {
       {"multi-video + window ok", &g_mv, &win, {.audio_mode = AM::generate}, ""},
       {"multi-video + pcrg", &g_mv, &single, {.ref_tokens_mode = RT::pcrg, .audio_mode = AM::generate}, "pcrg"},
       {"multi-video + ref-mask", &g_mv, &single, {.has_ref_mask = true, .audio_mode = AM::generate}, "--ref-mask"},
-      {"windowed avg + er_sde", &g_t2v, &win,
-       {.audio_mode = AM::generate, .sampler = model::Sampler::er_sde, .window_blend = {engine::WindowBlendMode::average}, .steps = 10},
-       "blended windowing"},
-      {"windowed avg + dpmpp_2m", &g_t2v, &win,
-       {.audio_mode = AM::generate, .sampler = model::Sampler::dpmpp_2m, .window_blend = {engine::WindowBlendMode::average}, .steps = 10},
-       "blended windowing"},
-      {"windowed avg + dpmpp_2m_sde", &g_t2v, &win,
-       {.audio_mode = AM::generate, .sampler = model::Sampler::dpmpp_2m_sde, .window_blend = {engine::WindowBlendMode::average}, .steps = 10},
-       "blended windowing"},
-      {"windowed avg + dpmpp_3m_sde", &g_t2v, &win,
-       {.audio_mode = AM::generate, .sampler = model::Sampler::dpmpp_3m_sde, .window_blend = {engine::WindowBlendMode::average}, .steps = 10},
-       "blended windowing"},
-      {"windowed avg + res_multistep", &g_t2v, &win,
-       {.audio_mode = AM::generate, .sampler = model::Sampler::res_multistep, .window_blend = {engine::WindowBlendMode::average}, .steps = 10},
-       "blended windowing"},
-      {"windowed warmup + er_sde", &g_t2v, &win,
-       {.audio_mode = AM::generate, .sampler = model::Sampler::er_sde, .window_blend = {engine::WindowBlendMode::warmup, 4, 0}, .steps = 10},
-       "blended windowing"},
-      {"windowed pin + er_sde ok", &g_t2v, &win,
-       {.audio_mode = AM::generate, .sampler = model::Sampler::er_sde, .window_blend = {engine::WindowBlendMode::pin}, .steps = 10},
-       ""},
-      {"windowed avg + euler_ancestral ok", &g_t2v, &win,
-       {.audio_mode = AM::generate, .sampler = model::Sampler::euler_ancestral, .window_blend = {engine::WindowBlendMode::average}, .steps = 10},
-       ""},
+      {"windowed avg + er_sde", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::er_sde, .window_blend = {WBM::average}, .steps = 10}, "blended windowing"},
+      {"windowed avg + dpmpp_2m", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::dpmpp_2m, .window_blend = {WBM::average}, .steps = 10}, "blended windowing"},
+      {"windowed avg + dpmpp_2m_sde", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::dpmpp_2m_sde, .window_blend = {WBM::average}, .steps = 10}, "blended windowing"},
+      {"windowed avg + dpmpp_3m_sde", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::dpmpp_3m_sde, .window_blend = {WBM::average}, .steps = 10}, "blended windowing"},
+      {"windowed avg + res_multistep", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::res_multistep, .window_blend = {WBM::average}, .steps = 10}, "blended windowing"},
+      {"windowed warmup + er_sde", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::er_sde, .window_blend = {WBM::warmup, 4, 0}, .steps = 10}, "blended windowing"},
+      {"windowed pin + er_sde ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::er_sde, .window_blend = {WBM::pin}, .steps = 10}, ""},
+      {"windowed avg + euler_ancestral ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::euler_ancestral, .window_blend = {WBM::average}, .steps = 10}, ""},
   };
   for (const Case& tc : cases)
     expect(tc.name, check::error_of([&] { engine::check_render_compat(*tc.g, *tc.wp, tc.c); }), tc.needle);
