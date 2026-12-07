@@ -60,16 +60,11 @@ std::vector<float> parse_knots(std::string_view key, std::string_view value) {
 
 void apply_sampler(Options& options, std::string_view key, std::string_view value, const ParseState& state) {
   const std::string low = ascii_lower(value);
-  for (const auto& [name, val] : sampler_names) {
-    if (low == name) {
-      if (val != options.pack.sampler && !state.has_knots) options.pack.knots.clear();
-      options.pack.sampler = val;
-      options.sampler_name = low;
-      options.has_explicit_sampler = true;
-      return;
-    }
-  }
-  fail(key, value, "must be one of lcm euler piflow res_multistep");
+  const Sampler val = named(key, value, sampler_names, low);
+  if (val != options.pack.sampler && !state.has_knots) options.pack.knots.clear();
+  options.pack.sampler = val;
+  options.sampler_name = low;
+  options.has_explicit_sampler = true;
 }
 
 void apply_text_quant(Options& options, std::string_view raw_value, std::string_view type) {

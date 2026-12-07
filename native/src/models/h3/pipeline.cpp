@@ -1278,7 +1278,10 @@ class H3Pipeline final : public engine::Pipeline {
          .keyframe_until = s.eff_pack.keyframe_until,
          .ref_tokens_mode = options_.codec_opsd.mode,
          .has_ref_mask = !options_.codec_opsd.ref_mask.empty(),
-         .audio_mode = s.eff_pack.audio_mode});
+         .audio_mode = s.eff_pack.audio_mode,
+         .sampler = s.eff_pack.sampler,
+         .window_blend = options_.window_blend,
+         .steps = std::max(1, int(s.eff_pack.knots.size()) - 1)});
     if (s.relay.fn) {
       s.relay.base.frames = s.geometry.frames, s.relay.base.width = s.geometry.width, s.relay.base.height = s.geometry.height;
       s.relay.base.video_t = s.geometry.video_t, s.relay.base.video_h = s.geometry.height / 16, s.relay.base.video_w = s.geometry.width / 16;

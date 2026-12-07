@@ -35,19 +35,6 @@ inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidde
 struct DitGraphCache;
 namespace hessian { class Capture; struct LayerSpec; }
 
-enum class Sampler : std::uint8_t {
-  lcm,
-  euler,
-  piflow,
-  res_multistep,
-};
-inline constexpr std::pair<std::string_view, Sampler> sampler_names[] = {
-    {"lcm", Sampler::lcm},
-    {"euler", Sampler::euler},
-    {"piflow", Sampler::piflow},
-    {"res_multistep", Sampler::res_multistep}};
-int noise_count(Sampler sampler, int steps);
-
 struct Request {
   layout::Layout layout;
   std::vector<__nv_bfloat16> text;
@@ -150,7 +137,7 @@ struct Buffers {
   double* positions = nullptr;
   float* curve_t = nullptr;
 
-  float *x = nullptr, *x_in = nullptr, *denoised = nullptr, *res_prev = nullptr;
+  float *x = nullptr, *x_in = nullptr, *denoised = nullptr, *res_prev = nullptr, *res_prev2 = nullptr;
   __nv_bfloat16* text = nullptr;
   __nv_bfloat16* rope = nullptr;
   float* curve = nullptr;
@@ -305,8 +292,8 @@ void mask_input(const Request& request, const Latents& latents, int step, const 
 void mask_output(const Latents& latents, float* denoised, cudaStream_t stream);
 void mask_output(const Request& request, const Latents& latents, int step, float* denoised, cudaStream_t stream);
 
-void step_lcm(const Request& request, const Latents& latents, int step, const float* denoised, float* x,
-              cudaStream_t stream);
+void step_sampler(const Request& request, const Latents& latents, int step, const float* denoised, const float* prev,
+                  const float* prev2, float* x, cudaStream_t stream);
 
 Result render(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);
 

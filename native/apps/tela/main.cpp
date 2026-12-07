@@ -15,7 +15,7 @@ std::string usage_text() {
       "usage: tela render [--ref <path>[:<size>][:w<spec>] ...] [--refmod <name|path>[:strength[:copies]] ...] [--shots <@storyboard.json>]\n"
       "                   [--first-frame <path>] [--last-frame <path>] --prompt <text|@file> [--prompt-neg <text|@file>]\n"
       "                   [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n>] [--seed <n|-1>]\n"
-      "                   [--sampler <lcm|euler|piflow|res_multistep>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"
+      "                   [--sampler <lcm|euler|piflow|res_multistep|er_sde|euler_ancestral|dpmpp_2m|dpmpp_2m_sde|dpmpp_3m_sde>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"
       "                   [--audio forced|generate|none|<path>]\n"
       "                   [--lora none|file[:s[:fold|branch|ref]]]\n"
       "                   [--quant <part>=<type> ...] [--dwd-adapter <path>] [--image-vae auto|off|<path>]\n"

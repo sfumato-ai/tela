@@ -993,6 +993,13 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
     fail("pack_windows: --keyframe-until > 0 with keyframes is not supported with windowed MultiDiffusion; set --keyframe-until 0 or increase --window-frames");
   if (g.has_guides() && (c.ref_tokens_mode != RefTokensMode::full || c.has_ref_mask))
     fail("windowed MultiDiffusion does not support --ref-tokens codec/pcrg or --ref-mask; pass --ref-tokens full or increase --window-frames");
+  if (model::history_count(c.sampler) > 0) {
+    const int steps = std::max(1, c.steps);
+    const WindowSchedule ws = resolve_window_schedule(c.window_blend, steps, g.has_guides());
+    if (ws.seq_steps < steps)
+      fail("sampler: " + std::string(parse::name_of(model::sampler_names, c.sampler)) +
+           " is not supported with blended windowing; use --window-blend pin or a 0-history sampler (lcm, euler, euler_ancestral)");
+  }
 }
 
 WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const PackSettings& settings,

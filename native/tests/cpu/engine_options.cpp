@@ -546,6 +546,10 @@ int main() {
                 "Round 10 cfg/prompt-neg/sampler/dwd-adapter parse");
         require(parse({"sampler=piflow"}).sampler_name == "piflow", "sampler=piflow");
         require(parse({"sampler=LCM"}).sampler_name == "lcm", "sampler=LCM");
+        for (const char* name : {"er_sde", "euler_ancestral", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_3m_sde"}) {
+          const model::Options parsed = parse({std::string("sampler=") + name});
+          require(parsed.sampler_name == name && parsed.has_explicit_sampler, std::string("sampler=") + name);
+        }
         require(parse({"cfg=0", "dwd-adapter=none"}, r10).cfg_scale == 0.f &&
                     parse({"dwd-adapter=none"}, r10).dwd_adapter.empty(),
                 "cfg=0 and dwd-adapter=none clear cleanly");

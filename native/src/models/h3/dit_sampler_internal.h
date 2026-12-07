@@ -61,6 +61,20 @@ void upload(T* to, const std::vector<T>& from, cudaStream_t stream) {
   CUDA_CHECK(cudaMemcpyAsync(to, from.data(), from.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
 }
 
+struct HistoryState {
+  float* prev = nullptr;
+  float* prev2 = nullptr;
+
+  const float* d1(int step) const noexcept { return step >= 1 ? prev : nullptr; }
+  const float* d2(int step) const noexcept { return step >= 2 ? prev2 : nullptr; }
+
+  void push(const float* denoised, std::size_t floats, cudaStream_t stream) {
+    if (prev == nullptr || floats == 0) return;
+    if (prev2 != nullptr) std::swap(prev, prev2);
+    CUDA_CHECK(cudaMemcpyAsync(prev, denoised, floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+  }
+};
+
 void init_text_tables(Model& model, int n_text, cudaStream_t stream);
 void init_render_tables(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);
 
