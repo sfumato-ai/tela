@@ -11,7 +11,7 @@ Bare-metal C++20 and CUDA inference for MiniMax-H3 video, audio, and 16 MP still
 </h3>
 
 <p align="center">
-| <a href="#about"><b>Why tela</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#visual-showcase"><b>Showcase</b></a> | <a href="#getting-started"><b>Quickstart</b></a> | <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><b>INT4 Weights</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4"><b>NVFP4 Weights</b></a> | <a href="skills/tela/SKILL.md"><b>Agent Skill</b></a> |
+| <a href="#about"><b>Why tela</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#visual-showcase"><b>Showcase</b></a> | <a href="#getting-started"><b>Quickstart</b></a> | <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><b>INT4 Weights</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4"><b>NVFP4 Weights</b></a> | <a href="skills/tela/SKILL.md"><b>Agent Skill</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
 </p>
 
 > **Supported GPUs:** **NVIDIA RTX 30 / 40 / 50 series only** (`sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` / `sm_121` Blackwell, RTX PRO 6000, and DGX Spark). Older architectures (`sm_75` Turing / RTX 20xx, `sm_80` A100/H100) are not supported.
@@ -676,4 +676,18 @@ Everything in `tela` is written from scratch in C++20 and CUDA with zero registe
 
 ## License
 
-Licensed under the **Sfumato Source-Available Community License v1.0**. See [`LICENSE`](LICENSE) for full terms and [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt) for third-party component notices. Free for personal use, academic and non-profit research, and organizations with less than **$1,000,000 USD** in annual gross revenue and less than **$1,000,000 USD** in total external funding. Commercial entities at or above `$1M` require a commercial license; contact **francesco@sfumato.ai**. Built by **Sfumato AI** at [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela). MiniMax-H3 and MiniMax-H3-Image weights remain subject to their respective MiniMax Community License Agreements.
+`tela` is licensed by **ScrapeGraphAI Inc. (Sfumato AI)** under the **[Business Source License 1.1](LICENSE)** (`BUSL-1.1`), converting automatically to **Apache-2.0** four years after each version's release date.
+
+- **Free for personal, academic, non-production, and small-business use:** Individuals, accredited academic/non-profit researchers, non-production evaluation/benchmarking (for any organization), and solo operators or companies with **Total Finances < USD $1,000,000** (consolidated TTM/FY gross revenue, cumulative external funding, or annual operating budget) may use `tela` in production free of charge — including embedded inside their own applications — with a **60-day grace period** if they grow past $1M.
+- **Commercial License required for:** Organizations with **Total Finances >= USD $1,000,000** using `tela` in production, white-label/managed hosting on behalf of `>= $1M` entities, or standalone general-purpose hosted inference APIs competing with Sfumato AI.
+- **Third-party notices & weights:** Vendored library and runtime notices are documented in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). Pretrained model weights (`MiniMax-H3`, `MiniMax-H3-Image`, `Viggle-Remake`, `Qwen3-VL-32B`, `Ostris 2D Image VAE`, `pi-H3`, community LoRAs, etc.) are not covered by `tela`'s license and remain subject to their respective upstream licenses.
+- **Contributing:** All external pull requests require signing the [Sfumato AI CLA](CLA.md) (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+
+### Commercial Licensing & Enterprise
+
+Running open video, image, or audio models in production and need a commercial license, custom model/quantization kernels (INT4 / W4A8 / Blackwell NVFP4), or direct engineering support?
+
+- **Email:** [enterprise@scrapegraphai.com](mailto:enterprise@scrapegraphai.com)
+- **Book a licensing call:** [calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license](https://calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license)
+
+Built by **Sfumato AI** at [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela).
