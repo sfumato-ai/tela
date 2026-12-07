@@ -1,22 +1,27 @@
 ---
 name: tela
-description: Run bare-metal MiniMax-H3 and Viggle Remake video, audio, and 16.82 MP image generation with sfumato-ai/tela (Ref2VA, Multi-Ref, RefMod, --shots storyboards, localized inpainting/--facefix, FL2VA T2V+Speech, MiniMax-H3-Image, pi-H3 DWD, long-video context windows, 6-24 GB VRAM streaming, LoRAs, tela quantize for INT4/W4A8 and Blackwell NVFP4, and OpenAI-compatible tela serve + ComfyUI nodes). Use when checking tela readiness, fetching weights, picking precision, composing CLI renders, building RefMods, or driving tela serve over HTTP.
+version: 0.5.5
+description: Run bare-metal MiniMax-H3 and Viggle Remake video, audio, and 16.82 MP image generation with sfumato-ai/tela (Ref2VA, Multi-Ref, Multi-Speaker <Audio 1..N>, RefMod, --shots storyboards, localized inpainting/--facefix, FL2VA T2V+Speech, MiniMax-H3-Image, FastH3 Omni 32-bin PDD, pi-H3 DWD, 9 flow-matching samplers, long-video context windows + :w<spec> scoping, partial --pins, 6-24 GB VRAM streaming, LoRAs, tela quantize for INT4/W4A8 and Blackwell NVFP4, and OpenAI-compatible tela serve + ComfyUI nodes). Use when checking tela readiness, fetching weights, picking precision, composing CLI renders, building RefMods, or driving tela serve over HTTP.
 ---
 
 # `tela` — Bare-Metal MiniMax-H3 Inference Skill
 
-Zero-Python C++20/CUDA engine ([`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)) for **MiniMax-H3** (`Ref2VA`, `FL2VA`, `MiniMax-H3-Image`, `pi-H3`) and **Viggle Remake**.
+Zero-Python C++20/CUDA engine ([`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)) for **MiniMax-H3** (`Ref2VA`, `FL2VA`, `MiniMax-H3-Image`, `FastH3 Omni`, `pi-H3`) and **Viggle Remake**.
 
 - **Supported GPUs (ONLY):** NVIDIA RTX 30 / 40 / 50 series — Ampere (`sm_86`), Ada (`sm_89`), and Blackwell (`sm_120` RTX 5090 / RTX PRO 6000, `sm_121` DGX Spark). Linux & Windows, `6–96 GB` VRAM, CUDA 12.8+ driver, `ffmpeg`, `ffprobe`.
 
 ## 1. Setup, Multi-Root Models & Auto-Selection
 
 ```bash
+# One-line install (multi-arch sm_86/sm_89/sm_120 fatbin + automatic tela doctor; override via TELA_VERSION / TELA_INSTALL_DIR)
+curl -fsSL https://raw.githubusercontent.com/sfumato-ai/tela/main/install.sh | sh          # Linux x86_64
+# PowerShell (Windows x86_64): irm https://raw.githubusercontent.com/sfumato-ai/tela/main/install.ps1 | iex
+
 tela --version       # prints version and C ABI
 tela doctor --json   # GPU, compute arch, VRAM, 6-24 GB streaming plan, model roots, cache, ffmpeg
 ```
 
-Prebuilt releases (`https://github.com/sfumato-ai/tela/releases`): `tar -xzf tela-linux-x86_64.tar.gz -C ~/.local && export PATH="$HOME/.local/bin:$PATH"`.
+Manual archives live on [GitHub Releases](https://github.com/sfumato-ai/tela/releases).
 
 **Multi-root model lookup (zero symlinks needed):** `tela` never auto-downloads weights. Bare filenames search in order: `--models <dir>` (strict single-root isolation, disables fallback) → `$TELA_MODELS` (default `~/.tela/models`, primary root & only write target for `tela refmod`) → `$COMFYUI_MODELS` (read-only fallback; auto-discovers `~/ComfyUI/models`, plus `%USERPROFILE%\Documents\ComfyUI\models` on Windows; accepts a `models/` dir, ComfyUI root, or Windows Portable root; set `COMFYUI_MODELS=off` to disable). Explicit paths (`/abs/...`, `./...`) load directly with zero search.
 
@@ -29,10 +34,10 @@ huggingface-cli download Comfy-Org/MiniMax-H3 \
   vae/minimax_h3_video_vae_int8_convrot.safetensors vae/minimax_h3_audio_vae_fp32.safetensors --local-dir "$TELA_MODELS"
 huggingface-cli download ostris/ostris_h3_image_vae ostris_h3_image_vae_fp16.safetensors --local-dir "$TELA_MODELS/vae"
 
-# Qwen3-VL 32B Text Encoder — universal INT4 W4A8 (14.73 GB, 0.48-0.50 s encode on 3090/4090, lower is faster; auto-selected)
+# Qwen3-VL 32B Text Encoder — universal INT4 W4A8 (14.73 GB, 0.49-0.58 s pinned encode on 3090/4090, lower is faster; auto-selected)
 huggingface-cli download sfumato-ai/MiniMax-H3-INT4 \
   text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors --local-dir "$TELA_MODELS"
-# Blackwell-only (sm_120/sm_121): zero-conversion NVFP4 AWQ (15.69 GB, 0.246 s encode, ~2x faster than W4A8; auto-selected)
+# Blackwell-only (sm_120/sm_121): zero-conversion NVFP4 AWQ (15.69 GB, 0.260 s encode, 1.74x vs INT8; auto-selected)
 huggingface-cli download Comfy-Org/MiniMax-H3 \
   text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors --local-dir "$TELA_MODELS"
 
@@ -64,9 +69,9 @@ Put `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$TELA_MODELS/loras/` for 6-ste
 
 - **DiT & Attention precision:** Auto-selects `dit=w4a8` (4-bit weights, 8-bit activations) for INT4 checkpoints, `dit=nvfp4` (Blackwell 4-bit FP weights) for NVFP4 checkpoints, and `dit=int8` for INT8 checkpoints. On Blackwell (`sm_120`/`sm_121`), pass `--quant dit=nvfp4a8` on the same `12.83 GB` NVFP4 file for 8-bit MXFP8 activations (higher quality than 4-bit), or `--quant attn=fp4` for 4-bit Dense + Spark attention. Never use `dit=w4a4` or `vae-video-dec=int4` (rejected on Blackwell). Attention defaults to `fp8` on Ada/Blackwell and `int8` on Ampere; Video VAE defaults to `int8` (`vae-video-dec=int8:bf16` for BF16 FlashAttention).
 - **Text encoder auto-selection (`--quant text=auto`):** Picks `nvfp4_awq` (`text=nvfp4a8`) → `nvfp4` → `int4` (`text=w4a8`) → `int8` → `bf16` on Blackwell, and `int4` (`text=w4a8`) → `int8` → `bf16` on Ampere/Ada.
-- **Spark (`--spark on`):** Block-sparse top-k attention that skips low-weight blocks for speed. Passing `--checkpoint` skips `presets/default.txt` and leaves attention dense; always add `--spark on` for video and `>= 8 MP` stills.
+- **Spark (`--spark on`):** Block-sparse top-k attention that skips low-weight blocks for speed; shared-memory-derived `197,632`-row ceiling keeps single-pass sparse video active up to `651 f` (`27.1 s`) before dense fallback. Passing `--checkpoint` skips `presets/default.txt` and leaves attention dense; always add `--spark on` for video and `>= 8 MP` stills.
 - **LoRA rules:** Passing `--checkpoint` skips default preset LoRAs, so **never write redundant `--lora none --lora <file>`** on CLI; use `--lora none` only for zero LoRAs, to drop `--preset default`'s LoRA, or in `tela serve` `"options"` before replacing a startup `--lora`. Modes: `file[:strength[:fold|branch|ref]]` — `:fold` (default, 0 ms overhead, INT8/BF16 only), `:branch` (required on pre-quantized INT4/NVFP4 checkpoints), `:ref` (pruning-only branch). Diffusers and Civitai Kohya LoRAs load natively.
-- **Schedule rules:** Never run 6-step `lcm` with `--lora none`. For 25-step base H3, pass `--sampler euler --steps 25 --shift 6/3` (video) or `--shift 3/3` (stills) instead of hardcoded 26-number `--knots`. `--shift` requires `video/audio` format (`6/3`, `3/3`, `12/3`); explicit `--knots` overrides `--shift` for video while `--shift` still maps `video -> audio` sigmas.
+- **9 Flow-Matching samplers & schedules:** 0-history samplers (`lcm`, `euler`, `piflow`, `euler_ancestral`) work in single-pass and all windowing modes (`pin`, `average`, `warmup`). Multistep history samplers (`res_multistep`, `dpmpp_2m`, `dpmpp_2m_sde` = 1-step; `er_sde`, `dpmpp_3m_sde` = 2-step) work in single-pass and `--window-blend pin` only (rejected with blended `average`/`warmup`). Never run 6-step `lcm` with `--lora none`. For 25-step base H3, pass `--sampler euler --steps 25 --shift 6/3` (video) or `--shift 3/3` (stills) instead of hardcoded 26-number `--knots`. `--shift` requires `video/audio` format (`6/3`, `3/3`, `12/3`); explicit `--knots` overrides `--shift` for video while `--shift` still maps `video -> audio` sigmas.
 - **Geometry, output & HUD:** `--frames` is `1` (stills) or `17k + 5` (Video VAE temporal stride: `5, 22, 39, 56, 73, 90, 124, 141, 243, 362...`; values `> 1` round up). Explicit `WxH` must be positive multiples of 32. Omit `-o` to auto-save in `$TELA_OUTPUT_DIR` (`~/tela-output/`, never overwrites unless `TELA_OVERWRITE=1`). `.mp4` encodes with `libx264` at `--crf 16` (quality factor, lower = sharper/larger, `0` = lossless) and `--pix-fmt yuv420p`. **Never pass `--preview off`** (leave default `--preview auto` or `--preview on`).
 
 ## 2. Prompting & Canonical Evaluation Assets
@@ -88,7 +93,7 @@ overall_soundscape: Quiet room tone, natural breath, close phone-mic voice.
 non_diegetic_music: N/A
 ```
 
-**Canonical eval assets:** For A/B benchmarks, quantization parity, and showcase renders, always reuse the locked scenes, prompts, and seeds in [`docs/calibration/canonical_scenes.md`](../../docs/calibration/canonical_scenes.md) (`sfumato-ai/tela-showcase`): **La Dama** turnaround sheet (`dama_sheet_final.png`), **`2 · crush`** (`guide-crush-3s.mp4`, seed `1489`), **`3 · Night Car`** (`drive-car-night-3s.mp4`, seed `1490`), **La Dama Milan Café** (`dama_4mp_milan_cafe.png`, seed `1494`), **La Dama Brooklyn Bridge** (`dama_bridge_source_90f.mp4`, Viggle Remake), and **La Dama Café Base** (`dama_cafe_1mp_base.mp4`, Inpaint canvas).
+**Canonical eval assets & benchmark suite:** For A/B benchmarks, quantization parity, and showcase renders, always reuse the locked scenes, prompts, and seeds in [`docs/calibration/canonical_scenes.md`](../../docs/calibration/canonical_scenes.md) (`sfumato-ai/tela-showcase`): **La Dama** turnaround sheet (`dama_sheet_final.png`), **`2 · crush`** (`guide-crush-3s.mp4`, seed `1489`), **`3 · Night Car`** (`drive-car-night-3s.mp4`, seed `1490`), **La Dama Milan Café** (`dama_4mp_milan_cafe.png`, seed `1494`), **La Dama Brooklyn Bridge** (`dama_bridge_source_90f.mp4`, Viggle Remake), and **La Dama Café Base** (`dama_cafe_1mp_base.mp4`, Inpaint canvas). Reproducible benchmark and 300-DPI plotting scripts live in `scripts/plots/` (`plot_common.py`, `bench_speedup_vs_comfyui.py`, `bench_ref2va_scaling.py`, `bench_blackwell_nvfp4.py`, `bench_text_encoder_4bit.py`).
 
 ## 3. Core Render Recipes
 
@@ -116,6 +121,13 @@ tela render \
   --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref /abs/sheet.png:0.92mp --ref /abs/v1.mp4 --ref /abs/v2.mp4:0.23mp --frames 73 --seed 1489 \
   --prompt @/abs/multi_video_prompt.txt -o /abs/multi_video.mp4
+
+# Multi-Speaker Discrete Audio Refs (<Audio 1..N> up to 16 tracks; N >= 2 auto-switches to --audio generate, composes with --window-blend warmup:4:5)
+tela render \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --ref /abs/spk1.png:0.92mp --ref /abs/spk2.png:0.92mp --ref /abs/voice1.wav --ref /abs/voice2.wav \
+  --size 736x1024 --frames 107 --seed 1489 --prompt @/abs/dialogue.txt -o /abs/dialogue.mp4
 ```
 
 - **Blackwell NVFP4:** Swap `--checkpoint` to `minimax-h3-ref2va-nvfp4.safetensors` (auto `dit=nvfp4`), plus `--quant attn=fp4` for max speed or `--quant dit=nvfp4a8` for higher fidelity.
@@ -132,14 +144,14 @@ tela render --preset viggle-remake --checkpoint viggle-remake-swap-int4.safetens
   --ref /abs/source.mp4:0.28mp --ref /abs/sheet.png --size 0.57mp --frames 90 --seed 104 \
   --prompt @/abs/prompt_sheet_swap.txt -o /abs/remake_swap.mp4
 
-# Pinned keyframe edit (for pinned swap, use viggle-remake-swap-int4 and drop --knots)
+# Pinned keyframe edit (for partial pins, use none/off/-/x per entry, e.g. --ref sheet.png --ref frame0.png --pins none,0)
 tela render --preset viggle-remake --checkpoint viggle-remake-edit-int4.safetensors \
   --knots 1.0,0.983607,0.96,0.923077,0.857143,0.705882,0.0 \
   --ref /abs/edit_source.mp4 --ref /abs/ref1.png --ref /abs/ref2.png --pins 12,190 --frames 226 --seed 0 \
   --prompt @/abs/prompt_edit.txt -o /abs/remake_edit.mp4
 ```
 
-### T2V, Talking-Head Speech, Keyframes (`FL2VA`) & Fast `pi-H3 1.5`
+### T2V, Talking-Head Speech, Keyframes (`FL2VA`), `FastH3 Omni` & `pi-H3 1.5`
 
 ```bash
 # 25-step base FL2VA + speech (Spark + TeaCache skips redundant denoising steps; never hand-copy shift=3 knots)
@@ -165,6 +177,12 @@ tela render \
   --dwd-adapter pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors \
   --width 1280 --height 736 --frames 73 --audio generate --seed 3003 \
   --prompt "Golden-hour Amalfi Coast villas above turquoise Mediterranean swells, ocean surf audio." -o /abs/pih3_dwd.mp4
+
+# FastH3 Omni (32-bin PDD audio_out + video_out heads auto-detected; sets euler + cfg=1.0, stays full video+audio)
+tela render \
+  --checkpoint fasth3_omniref_8step_pruned_int8_convrot.safetensors --spark on \
+  --ref /abs/sheet.png:0.92mp --size 736x1312 --frames 73 --steps 8 --shift 6/3 --audio generate --seed 42 \
+  --prompt @/abs/omni_prompt.txt -o /abs/fasth3_omni.mp4
 ```
 
 ### Native 16.82 MP Stills (`MiniMax-H3-Image`) & 4–8 MP Stills
@@ -181,20 +199,20 @@ tela render \
 
 For zero-shot 4–8 MP base Ref2VA stills, swap to `minimax-h3-ref2va-int4.safetensors --sampler euler --steps 25 --shift 3/3 --size 2432x3328`.
 
-### Long Video (`10–60 s+`) & `--window-blend`
+### Long Video (`10–60 s+`), `:w<spec>` Scoping & `--window-blend`
 
-Single-pass runs by default whenever VRAM fits (up to ~15–25 s on 24 GB GPUs). For explicit multi-window renders (`--window-frames` + `--window-overlap`), pick `--window-blend`:
-- `warmup[:steps[:carry]]`: runs `steps` sequential carry-over warmup steps (`auto` = `n - max(1, n/3)`; `carry` >= `5` frames, default `5`), then switches to parallel MultiDiffusion (blended overlapping windows) — **recommend `warmup:4:5` for 10–30 s multi-window videos** to prevent subject ghosting at 0 extra DiT steps (same speed as `average`).
-- `pin[:carry]`: freezes carried overlap video+audio latents as clean history (`mask=0`, `carry`: `full|auto` or `>= 5` frames; best for unguided speech).
-- `average`: parallel MultiDiffusion overlap averaging (best for guided `--ref guide.mp4` swaps). `auto`: `pin` for T2V/I2V, `average` for guided V2V. Split per-window beats with ` || ` (multiline safe) or ` | `; `--window-rope` sets positional time clock (`local` resets per window, `global` stays continuous).
+Single-pass runs by default whenever VRAM fits (Spark's `197,632`-row ceiling stays sparse up to `651 f` / `27.1 s` single-pass before dense fallback). For explicit multi-window renders (`--window-frames` + `--window-overlap`), pick `--window-blend`:
+- `warmup[:steps[:carry]]`: runs `steps` sequential carry-over warmup steps (`auto` = `n - max(1, n/3)`; `carry` >= `5` frames, default `5`), then switches to parallel MultiDiffusion (blended overlapping windows) — **recommend `warmup:4:5` for 10–30 s multi-window videos** to prevent subject ghosting at 0 extra DiT steps (same speed as `average`; works with multi-speaker `--ref voice1.wav --ref voice2.wav`; 0-history samplers only).
+- `pin[:carry]`: freezes carried overlap video+audio latents as clean history (`mask=0`, `carry`: `full|auto` or `>= 5` frames; best for unguided speech; supports all 9 samplers including multistep `res_multistep`, `er_sde`, `dpmpp_2m*`, `dpmpp_3m_sde`).
+- `average`: parallel MultiDiffusion overlap averaging (best for guided `--ref guide.mp4` swaps; 0-history samplers only). `auto`: `pin` for T2V/I2V, `average` for guided V2V. Split per-window beats with ` || ` (multiline safe) or ` | `; `--window-rope` sets positional time clock (`local` resets per window, `global` stays continuous).
+- **Per-window ref scoping (`:w<spec>`) & multi-video windows:** Append `:w0`, `:w0-2`, or `:w0,2` (combinable with `:size` in either order, e.g. `--ref clip.mp4:0.23mp:w0`) to attach an image or video ref and its soundtrack only to those 0-based windows while preserving `<Video K>` / `<Audio K>` / `<Picture K>` indices across beats.
 
 ```bash
 tela render \
-  --checkpoint minimax-h3-fl2va-int4.safetensors --spark on --sampler euler --cfg 1.0 --steps 25 --shift 6/3 \
-  --size 576x1024 --frames 243 --audio generate \
-  --window-frames 124 --window-overlap 39 --window-blend warmup:4:5 --window-rope local \
-  --prompt "Beat 1 visual + <d>[English] First line.</d> || Beat 2 visual + <d>[English] Second line.</d>" \
-  -o /abs/long_video.mp4
+  --checkpoint minimax-h3-ref2va-int4.safetensors --spark on --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --ref /abs/sheet.png:0.92mp --ref /abs/intro.mp4:0.23mp:w0 --size 736x1312 --frames 209 --audio generate \
+  --window-frames 124 --window-overlap 22 --window-blend warmup:4:5 --window-rope local \
+  --prompt "Beat 0 matching <Video 1> || Beat 1 continuation of <Picture 1>" -o /abs/long_scoped.mp4
 ```
 
 ### Native `RefMod` (`tela refmod`, `--refmod`) & Multi-Shot Storyboards (`--shots`)
@@ -283,24 +301,41 @@ curl -fsS -X POST http://127.0.0.1:8765/free                  # reclaim VRAM wit
 - **HTTP contract:** Literal `"prompt"` text only (never `@file`); explicit `Content-Length` required (no chunked transfer); `"seed"` integer (`-1` random); `"options"` array accepts engine `key=value` overrides (`reset`, `device`, `models` rejected). Deprecated `POST /render` (`prompt` + `out`) remains as a compatibility shim.
 - **ComfyUI thin nodes (`comfyui/`):** Zero-dependency (`urllib` only, no `pip install`): `ln -s /path/to/tela/comfyui /path/to/ComfyUI/custom_nodes/tela-comfyui`. Provides `TelaImageRender` (`/v1/images/*`) and `TelaVideoRender` (`/v1/videos/*`).
 
-## 5. Compact Flag & Environment Quick-Reference
+## 5. Upfront Incompatible Flags Matrix
+
+All guards fail fast before weight load or sampling:
+
+- **Hard Model / Physics Limits:**
+  - `H3-Image` (`!has_audio`) + `--frames > 1` (image-only; must be `--frames 1`).
+  - `--frames 1` (or `.png`/`.jpg`/`.webp`) + `--ref <video>`, `--first-frame`/`--last-frame`, or `--pins`.
+  - `--audio forced` + silent input (outside `--remake`) or `>= 2` standalone `--ref <audio>` tracks.
+  - `--facefix` + `--first-frame`/`--last-frame` or `--pins` (`--facefix` requires `--canvas` + `--mask`; `--mask` / `--denoise < 1.0` require `--canvas`).
+  - `--remake` + `> 1` guide video, `0` guides, `0` ref images/RefMods, `--frames 1`, or `--first-frame`/`--last-frame` (use `--pins`; explicit `--checkpoint` required).
+  - Windowed render + `--dwd-adapter` (DWD decodes single-pass only).
+  - Blended windowing (`--window-blend average` or `warmup`) + multistep samplers (`res_multistep`, `er_sde`, `dpmpp_2m`, `dpmpp_2m_sde`, `dpmpp_3m_sde` — use `--window-blend pin` or a 0-history sampler `lcm`, `euler`, `piflow`, `euler_ancestral`).
+- **Current `tela` Limits:**
+  - Windowed render + `--cfg > 1.0`, or `--keyframe-until > 0` (with active keyframes/pins), or guide with `--ref-tokens codec`/`pcrg` or `--ref-mask` (`--ref-cache` and `--step-cache` auto-disable in windowed mode).
+  - Multi-video (`>= 2` `--ref <video>`) + `--ref-tokens pcrg` or `--ref-mask`.
+  - `--first-frame`/`--last-frame` + raw `--ref` image/video (or `--pins`); `--guides <list.txt>` + `--ref <video>`.
+
+## 6. Compact Flag & Environment Quick-Reference
 
 **Subcommands:** `tela render [flags]` (`--request req.safetensors -o latent.safetensors`) | `tela refmod --ref path[:size] ... -o name|path [--name] [--mask] [--concept] [--description] [--retention] [--max-seconds] [--frames] [--dtype f32|f16|bf16] [--size]` | `tela serve [--listen host:port | --port N] [flags]` | `tela doctor [--json] [--device N] [--models dir]` | `tela quantize --in ckpt -o out.safetensors [--format int4|nvfp4] [--act-scales path] [--hessians dir] [--hadamard none|16] [--lora ...]` | `tela --version`
 
 | Flag | Default | Verified Values & Notes |
 |---|---|---|
 | `--models`, `--preset`, `--checkpoint` | multi-root, `default`, auto | `--models` isolates one root; setting `--checkpoint` or `--preset` skips `default.txt` (add `--spark on`) |
-| `--ref <path[:size]>` | none (repeatable) | Image (`<Picture 1..N>`, `:WxH` or `:Xmp`), video (`<Video 1..K>`, `:Xmp`, up to 16), audio (`.wav`/`.mp3`/`.flac`/`.ogg`/`.m4a`) |
+| `--ref <path[:size][:w<spec>]>` | none (repeatable) | Image (`<Picture 1..N>`, `:WxH` or `:Xmp`), video (`<Video 1..K>`, `:Xmp`, up to 16), audio (`.wav`/`.mp3`/`.flac`/`.ogg`/`.m4a`, up to 16 discrete `<Audio 1..N>`, `N>=2` auto `--audio generate`); `:w0`/`:w0-2`/`:w0,2` scopes to 0-based windows |
 | `--refmod <spec>`, `--shots <@file>` | none, off | `--refmod name\|path[:strength[:copies]]` (`none`/`off` clears); `--shots @storyboard.json` |
 | `--canvas`, `--mask`, `--denoise`, `--diff-diffusion`, `--facefix` | off, off, `1.0`, `auto`, `off` | `--mask path[:invert\|:grow=N\|:feather=N]` (RGB luma, white=edit); `--denoise (0..1]`; `--diff-diffusion auto\|on\|off` |
 | `--first-frame`, `--last-frame` | off | FL2VA keyframes (`--frames >= 5`, mutually exclusive with `--ref` images/video) |
-| `--remake`, `--pins`, `--keyframe-until` | `off`, empty, `0.0` | Viggle Remake (`--preset viggle-remake` sets `on`, `0.9`); `--pins 12,184` pins `--ref` images to frames |
+| `--remake`, `--pins`, `--keyframe-until` | `off`, empty, `0.0` | Viggle Remake (`--preset viggle-remake` sets `on`, `0.9`); `--pins 12,184` pins `--ref` images (`none`/`off`/`-`/`x` leaves entry unpinned, e.g. `--pins none,0`) |
 | `--prompt`, `--prompt-neg`, `-o`, `--name` | required, empty, auto | `@file` CLI-only; `--prompt-neg` active when `--cfg > 1.0`; `--crf 0..51` (`16`), `--pix-fmt yuv420p\|yuv444p` |
 | `--size`, `--width`/`--height`, `--frames`, `--seed` | `0.92mp`, auto, `73`/guide/`1`, `0` | Multiples of 32; `--frames`: `1` (stills) or `17k+5`; `--seed -1` random |
-| `--audio`, `--sampler`, `--steps`, `--knots`, `--cfg`, `--shift` | `forced`/`generate`/`none`, `lcm`, sched, Pika, `1.0`, `12/3` | `--audio forced\|generate\|none\|<path>`; `--sampler lcm\|euler\|piflow`; `--shift V/A` (`6/3` FL2VA, `3/3` stills) |
+| `--audio`, `--sampler`, `--steps`, `--knots`, `--cfg`, `--shift` | `forced`/`generate`/`none`, `lcm`, sched, Pika, `1.0`, `12/3` | `--audio forced\|generate\|none\|<path>`; 9 samplers: 0-history `lcm\|euler\|piflow\|euler_ancestral` + multistep `res_multistep\|er_sde\|dpmpp_2m\|dpmpp_2m_sde\|dpmpp_3m_sde`; `--shift V/A` (`6/3` FL2VA, `3/3` stills) |
 | `--quant <part>=<type>` | auto per ckpt | `dit=bf16\|int8\|w4a4\|w4a8\|nvfp4\|nvfp4a8`, `attn=fp4\|fp8\|int8`, `attn-dense=f16\|fp4\|fp8\|int8`, `attn-sparse=fp4\|fp8\|int8`, `vae-video-enc=int8\|fp16`, `vae-video-dec=int8\|int8:bf16\|int4`, `text=auto\|int8\|int4\|w4a8\|nvfp4\|nvfp4a8` |
 | `--lora`, `--dwd-adapter`, `--image-vae` | `none*`, off, `auto` | `--lora file[:s[:fold\|branch\|ref]]\|none`; `--dwd-adapter` (`pi-H3`); `--image-vae auto\|off\|path` |
-| `--spark`, `--step-cache`, `--cuda-graph` | `off*`, `off`, `off` | `--spark-topk` (`0.2`), `--spark-warmup` (`0.2`), `--spark-min-rows` (`12288`), `--spark-tau` (`1.0`); `--step-cache off\|reuse\|tea\|taylor\|reuse+tea\|reuse+taylor` (`--step-cache-thresh 0.22`); `--cuda-graph off\|on\|auto` |
+| `--spark`, `--step-cache`, `--cuda-graph` | `off*`, `off`, `off` | Spark (`197,632`-row / `651 f` ceiling): `--spark-topk` (`0.2`), `--spark-warmup` (`0.2`), `--spark-min-rows` (`12288`), `--spark-tau` (`1.0`); `--step-cache off\|reuse\|tea\|taylor\|reuse+tea\|reuse+taylor` (`--step-cache-thresh 0.22`); `--cuda-graph off\|on\|auto` |
 | `--ref-tokens`, `--ref-mask`, `--ref-vlm-drop`, `--ref-cache` | `full`, off, `on`, `off` | `full\|codec[:drop\|threshold]\|pcrg[:drop[:sigma]]` (`codec` = CodecOPSD, needs its `:ref` LoRA); `--ref-cache off\|auto\|dna\|dna:<steps>` |
 | `--vram-budget`, `--gpu-limit`, `--qkv-chunk`, `--window-*` | `auto`, `100`, `auto`, `0/0/auto/local` | `--vram-budget auto\|6gb..24gb\|<N>mb\|<N>gb`; `--gpu-limit <10..100[%]\|off\|auto>` (closed-loop duty pacing); `--qkv-chunk auto\|off\|<mult-64>`; `--window-blend auto\|average\|pin[:carry]\|warmup[:steps[:carry]]`; `--window-rope local\|global` |
 | `--encode-cache`, `--preload-codecs`, `--preview`, `--device` | `on`, `off` (`on` serve), `auto`, `0` | Never pass `--preview off`; `--text-encoder`, `--video-vae`, `--video-vae-decode`, `--audio-vae`, `--tokenizer`, `--capture-hessians` |
