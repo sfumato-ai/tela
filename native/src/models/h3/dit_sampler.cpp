@@ -607,6 +607,12 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   slots.add(b.ref_branch_scratch, model.ref_lora ? model.ref_lora->scratch_bytes(ref_rows) : 0, attention_in, mlp);
   slots.add(b.head_adaln, std::size_t(timesteps) * 2 * hidden, head, head);
   slots.add(b.head_rows, std::max(std::size_t(video_floats), request.audio.size()), head, head);
+  if (model.weights.head.is_dynamic()) {
+    slots.add(b.head_scratch.dyn_w, model.weights.head.dyn_weight_elems(), head, head);
+    slots.add(b.head_scratch.dyn_b, model.weights.head.dyn_bias_elems(), head, head);
+    b.head_scratch.scratch_bytes = model.weights.head.scratch_bytes();
+    slots.add(b.head_scratch.scratch, b.head_scratch.scratch_bytes, head, head);
+  }
   const std::size_t ref_stage_b = model.refiner_pinned ? detail::refiner_stage_layout(model.weights).bytes_for(text) : 0;
   return {ref_stage_b, floats, steps};
 }

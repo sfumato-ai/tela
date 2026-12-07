@@ -170,7 +170,7 @@ void check_small_tensors(const model::Weights& w, const Safetensors& checkpoint)
   for (int i = 0; i < model::refiner_block_count; ++i) both("token_refiner.blocks." + std::to_string(i) + ".", w.refiner[i]);
   as_stored.insert(as_stored.end(), {{"adaln_t_table", w.curve_table}, {"rope.inv_freq", w.inv_freq}, {"video_patch_proj.weight", w.video_patch}, {"video_patch_proj.bias", w.video_patch_bias},
       {"audio_patch_proj.weight", w.audio_patch}, {"audio_patch_proj.bias", w.audio_patch_bias}, {"final_layer.norm.weight", w.head_norm}, {"final_layer.adaln_proj.linear.weight", w.head_adaln},
-      {"final_layer.video_out.weight", w.video_head}, {"final_layer.video_out.bias", w.video_head_bias}, {"final_layer.audio_out.weight", w.audio_head}, {"final_layer.audio_out.bias", w.audio_head_bias},
+      {"final_layer.video_out.weight", w.head.video_w}, {"final_layer.video_out.bias", w.head.video_b}, {"final_layer.audio_out.weight", w.head.audio_w}, {"final_layer.audio_out.bias", w.head.audio_b},
       {"token_refiner.final_norm.weight", w.refiner_norm}, {"condition_proj.bias", w.condition.bias}});
   rounded.push_back({"final_layer.adaln_proj.linear.bias", w.head_adaln_bias});
   for (const auto& [name, pointer] : as_stored) {

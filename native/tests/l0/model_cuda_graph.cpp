@@ -13,6 +13,7 @@
 #include "lora/ref_branch.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit.h"
+#include "models/h3/lora_policy.h"
 #include "plan/plan.h"
 #include "test_gpu_utils.h"
 
@@ -261,7 +262,8 @@ struct SyntheticDit {
       w.inv_freq = p;
     }
     w.has_audio = true;
-    w.pdd_steps = 1;
+    w.head.kind = HeadKind::plain;
+    w.head.pdd_steps = 1;
     w.video_patch = alloc_bf16(std::size_t(hidden) * video_in, 0.01f);
     w.video_patch_bias = alloc_f32(hidden, 0.01f);
     w.audio_patch = alloc_bf16(std::size_t(hidden) * audio_in, 0.01f);
@@ -269,10 +271,10 @@ struct SyntheticDit {
     w.head_norm = alloc_bf16(hidden, 0.05f, 1.0f);
     w.head_adaln = alloc_bf16(std::size_t(2 * hidden) * curve_dim, 0.01f);
     w.head_adaln_bias = alloc_f32(2 * hidden, 0.01f);
-    w.video_head = alloc_bf16(std::size_t(video_in) * hidden, 0.01f);
-    w.video_head_bias = alloc_f32(video_in, 0.01f);
-    w.audio_head = alloc_bf16(std::size_t(audio_in) * hidden, 0.01f);
-    w.audio_head_bias = alloc_f32(audio_in, 0.01f);
+    w.head.video_w = alloc_bf16(std::size_t(video_in) * hidden, 0.01f);
+    w.head.video_b = alloc_f32(video_in, 0.01f);
+    w.head.audio_w = alloc_bf16(std::size_t(audio_in) * hidden, 0.01f);
+    w.head.audio_b = alloc_f32(audio_in, 0.01f);
     CUDA_CHECK(cudaStreamSynchronize(stream));
   }
 };
@@ -631,6 +633,87 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
   std::printf("gates & qkv_chunk ok (disabled, default_stream, single_step, reuse_cache, ref_lora, streamed_blocks, spark_reblock, tokens_above_auto)\n");
 }
 
+void verify_horizon_basis_graph_and_hotswap(const gpu::Facts& facts, cudaStream_t stream) {
+  const check::ScratchDir tmp("graph_anyflow2");
+  const auto write_af = [&](const std::filesystem::path& p, bool valid_audio) {
+    constexpr int k_rank = 8, k_basis = 8;
+    std::vector<__nv_bfloat16> qa(std::size_t(k_rank) * hidden, __float2bfloat16_rn(0.002f));
+    std::vector<__nv_bfloat16> qb(std::size_t(k_inner) * k_rank, __float2bfloat16_rn(0.002f));
+    std::vector<__nv_bfloat16> va(std::size_t(k_rank) * hidden, __float2bfloat16_rn(0.01f));
+    std::vector<__nv_bfloat16> vb(std::size_t(k_basis) * video_in * k_rank, __float2bfloat16_rn(0.01f));
+    std::vector<__nv_bfloat16> aa(std::size_t(k_rank) * hidden, __float2bfloat16_rn(0.01f));
+    std::vector<__nv_bfloat16> ab(std::size_t(k_basis) * audio_in * k_rank, __float2bfloat16_rn(0.01f));
+    std::vector<std::pair<std::string, TensorView>> views = {
+        {"transformer_blocks.0.attn.to_q.lora_A.weight",
+         {Dtype::bf16, {k_rank, hidden}, reinterpret_cast<const std::byte*>(qa.data()), qa.size() * 2, 0}},
+        {"transformer_blocks.0.attn.to_q.lora_B.weight",
+         {Dtype::bf16, {k_inner, k_rank}, reinterpret_cast<const std::byte*>(qb.data()), qb.size() * 2, 0}},
+        {"proj_out.basis_proj.lora_A.weight",
+         {Dtype::bf16, {k_rank, hidden}, reinterpret_cast<const std::byte*>(va.data()), va.size() * 2, 0}},
+        {"proj_out.basis_proj.lora_B.weight",
+         {Dtype::bf16, {k_basis * video_in, k_rank}, reinterpret_cast<const std::byte*>(vb.data()), vb.size() * 2, 0}},
+    };
+    if (valid_audio) {
+      views.push_back({"audio_proj_out.basis_proj.lora_A.weight",
+                       {Dtype::bf16, {k_rank, hidden}, reinterpret_cast<const std::byte*>(aa.data()), aa.size() * 2, 0}});
+      views.push_back({"audio_proj_out.basis_proj.lora_B.weight",
+                       {Dtype::bf16, {k_basis * audio_in, k_rank}, reinterpret_cast<const std::byte*>(ab.data()),
+                        ab.size() * 2, 0}});
+    }
+    const std::vector<std::pair<std::string, std::string>> meta = {
+        {"horizon_basis", "triangular"}, {"horizon_final_step_scale", "0.6"}};
+    write_safetensors(p, views, meta);
+  };
+
+  const std::filesystem::path ok_af = tmp.dir / "af2_ok.safetensors";
+  const std::filesystem::path bad_af = tmp.dir / "af2_bad.safetensors";
+  write_af(ok_af, true);
+  write_af(bad_af, false);
+
+  SyntheticDit dit;
+  dit.build(facts, linear::Format::int8, linear::Path::base, stream);
+  const auto lins = model::linears();
+  const lora::Stack ok_stack =
+      lora::open(std::array{lora::File{ok_af, 1.f, lora::Apply::branch}}, lins, model::lora_policy());
+  attach_branches(dit.model, ok_stack, stream);
+  check::require(dit.model.weights.head.kind == HeadKind::horizon_basis && !dit.model.weights.head.basis_in_main_heap,
+                 "branch AnyFlow2 attached to branch_heap");
+
+  const Request req4 = make_request(16, 1, 8, 8, 8, shifted_schedule(4, 12.f, 1.f, 0.6f));
+  plan::Settings eager_attn, graph_attn;
+  eager_attn.cuda_graph = plan::CudaGraph::off;
+  graph_attn.cuda_graph = plan::CudaGraph::on;
+
+  prepare(dit.model, req4, eager_attn, 0, stream);
+  const Result r_eager = render(dit.model, req4, eager_attn, stream);
+  perf::state().reset();
+  prepare(dit.model, req4, graph_attn, 0, stream);
+  const Result r_graph = render(dit.model, req4, graph_attn, stream);
+  check::require(max_abs_diff(r_eager.video, r_graph.video) == 0.0 && max_abs_diff(r_eager.audio, r_graph.audio) == 0.0,
+                 "horizon_basis CUDA Graph must be bit-exact vs eager");
+  check::require(perf::state().cuda_graph.replays >= 3, "horizon_basis graph replayed");
+
+  const Request req6 = make_request(16, 1, 8, 8, 8, shifted_schedule(6, 12.f, 1.f, 0.6f));
+  perf::state().reset();
+  prepare(dit.model, req6, graph_attn, 0, stream);
+  const Result r6 = render(dit.model, req6, graph_attn, stream);
+  check::require(perf::state().cuda_graph.replays >= 5, "6-step switch reuses graph");
+  check::require(max_abs_diff(r_graph.video, r6.video) > 1e-5, "4-step vs 6-step outputs diverge");
+
+  const lora::Stack bad_stack =
+      lora::open(std::array{lora::File{bad_af, 1.f, lora::Apply::branch}}, lins, model::lora_policy());
+  check::require(!check::error_of([&] { attach_branches(dit.model, bad_stack, stream); }).empty(),
+                 "invalid branch AnyFlow2 throws before clearing");
+  check::require(dit.model.weights.head.kind == HeadKind::horizon_basis && !dit.model.weights.branch_factors.empty(),
+                 "failed branch attach preserves prior ready state");
+
+  const lora::Stack empty_stack = lora::open(std::span<const lora::File>{}, lins, model::lora_policy());
+  attach_branches(dit.model, empty_stack, stream);
+  check::require(dit.model.weights.head.kind == HeadKind::plain && dit.model.weights.branch_factors.empty(),
+                 "clearing branch LoRA restores HeadKind::plain");
+  std::printf("horizon_basis graph & hotswap ok\n");
+}
+
 }
 
 int main() {
@@ -638,9 +721,10 @@ int main() {
     const gpu::Facts facts = gpu::read(0);
     Stream stream;
     verify_precision_parity(facts, "int8", linear::Format::int8, linear::Path::base, stream.handle);
-    if (gpu::supported(linear::Format::int4, linear::Path::w4a8, facts))
-      verify_precision_parity(facts, "w4a8", linear::Format::int4, linear::Path::w4a8, stream.handle);
     verify_precision_parity(facts, "bf16", linear::Format::bf16, linear::Path::base, stream.handle);
     verify_qkv_chunk_and_gates(facts, stream.handle);
+    verify_horizon_basis_graph_and_hotswap(facts, stream.handle);
+    if (gpu::supported(linear::Format::int4, linear::Path::w4a8, facts))
+      verify_precision_parity(facts, "w4a8", linear::Format::int4, linear::Path::w4a8, stream.handle);
   });
 }

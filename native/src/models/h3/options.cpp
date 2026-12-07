@@ -38,6 +38,8 @@ struct ParseState {
   bool has_loras = false;
   bool has_knots = false;
   bool has_refmods = false;
+  std::size_t extra_seen = 0;
+  std::size_t auto_preset_extra_count = 0;
 };
 
 int parse_nonneg_int(std::string_view key, std::string_view value) {
@@ -249,7 +251,8 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.has_explicit_audio_mode = true;
   } else if (key == "knots") {
     options.pack.knots = parse_knots(key, value);
-    options.steps = 0, state.has_knots = true, options.has_explicit_knots = true;
+    options.steps = 0, state.has_knots = true;
+    if (state.extra_seen >= state.auto_preset_extra_count) options.has_explicit_knots = true;
   } else if (key == "shift") {
     const std::vector<std::string_view> parts = split(value, '/');
     if (parts.size() != 2) fail(key, value, "wanted video/audio");
@@ -331,8 +334,14 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
   const auto [norm, value, _] = split_pair(pair);
 
   if (norm == "reset") {
-    if (value.empty() || value == "on" || value == "1" || value == "true") options = Options{}, state = {};
-    else fail(norm, value, "on");
+    if (value.empty() || value == "on" || value == "1" || value == "true") {
+      const std::size_t keep_auto = state.auto_preset_extra_count;
+      options = Options{};
+      state = {};
+      state.auto_preset_extra_count = keep_auto;
+    } else {
+      fail(norm, value, "on");
+    }
     return;
   }
   if (norm == "preset") {
@@ -347,13 +356,18 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
     state.has_knots = saved_has_knots;
     return;
   }
-  if (apply_h3_only_option(options, norm, value, state)) return;
+  if (apply_h3_only_option(options, norm, value, state)) {
+    ++state.extra_seen;
+    return;
+  }
 
   const std::filesystem::path prev_ckpt = options.checkpoint;
   const std::size_t extra_before = options.extra.size();
   if (engine::apply_option(options, norm, value, state.has_loras)) {
     for (std::size_t i = extra_before; i < options.extra.size(); ++i) apply_h3_extra(options, options.extra[i], state);
-    const bool pushed_extra = options.extra.size() > extra_before;
+    const std::size_t added_extra = options.extra.size() - extra_before;
+    const bool pushed_extra = added_extra > 0;
+    state.extra_seen += added_extra;
     options.extra.resize(extra_before);
     if (norm == "checkpoint" && !prev_ckpt.empty() && options.checkpoint != prev_ckpt && !state.has_knots) {
       options.pack.knots.clear();
@@ -488,14 +502,24 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
 Options parse(const engine::Options& common) {
   Options opts;
   ParseState state;
+  state.auto_preset_extra_count = common.auto_preset_extra_count;
   bool saved_has_knots = false;
   for (const engine::OptionEvent& ev : common.history) {
-    if (ev.kind == engine::OptionEvent::Kind::call_break) state = {};
-    else if (ev.kind == engine::OptionEvent::Kind::preset_begin) saved_has_knots = state.has_knots;
-    else if (ev.kind == engine::OptionEvent::Kind::preset_end) state.has_knots = saved_has_knots;
-    else apply_h3_pair(opts, ev.text, state);
+    if (ev.kind == engine::OptionEvent::Kind::call_break) {
+      state.has_loras = false;
+      state.has_knots = false;
+      state.has_refmods = false;
+    } else if (ev.kind == engine::OptionEvent::Kind::preset_begin) {
+      saved_has_knots = state.has_knots;
+    } else if (ev.kind == engine::OptionEvent::Kind::preset_end) {
+      state.has_knots = saved_has_knots;
+    } else {
+      apply_h3_pair(opts, ev.text, state);
+    }
   }
   opts.has_reset = common.has_reset;
+  opts.auto_preset_lora_count = common.auto_preset_lora_count;
+  opts.auto_preset_extra_count = common.auto_preset_extra_count;
   if (!common.checkpoint.empty()) opts.checkpoint = common.checkpoint;
   if (!common.has_explicit_models && !common.models.empty()) opts.models = common.models;
   if (!common.has_explicit_vram_budget && common.vram_budget_bytes != 0) opts.vram_budget_bytes = common.vram_budget_bytes;
@@ -510,12 +534,30 @@ Options parse(std::span<const std::string_view> pairs, Options options) {
   return options;
 }
 
-void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> pdd_sigmas, bool has_audio) {
+const char* apply_head_defaults(Options& options, const StepHead& head, bool has_audio) {
   options.pack.is_image_model = !has_audio;
   if (!has_audio && !options.has_explicit_audio_mode) options.pack.audio_mode = engine::AudioMode::none;
-  if (pdd_steps <= 1) return;
-  if (!options.has_explicit_knots && options.steps == 0 && !pdd_sigmas.empty())
-    options.pack.knots.assign(pdd_sigmas.begin(), pdd_sigmas.end());
+  if (head.kind == HeadKind::plain) return nullptr;
+
+  if (head.kind == HeadKind::horizon_basis) {
+    if (!options.has_explicit_sampler) {
+      options.pack.sampler = Sampler::euler;
+      options.sampler_name = "euler";
+    }
+    if (!options.has_explicit_cfg) options.cfg_scale = 1.0f;
+    if (options.pack.knots.empty() || (!options.has_explicit_knots && options.steps == 0)) {
+      const int n = options.steps > 0 ? options.steps : head.default_steps;
+      options.pack.knots = shifted_schedule(n, options.pack.shift_video, 1.f, head.default_final_step_scale);
+      return "anyflow2";
+    }
+    return nullptr;
+  }
+
+  const char* src = nullptr;
+  if (!options.has_explicit_knots && options.steps == 0 && !head.pdd_sigmas.empty()) {
+    options.pack.knots.assign(head.pdd_sigmas.begin(), head.pdd_sigmas.end());
+    src = "pdd";
+  }
   if (!options.has_explicit_sampler) {
     options.pack.sampler = Sampler::euler;
     options.sampler_name = "euler";
@@ -534,6 +576,7 @@ void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> 
     options.image_vae = find_default_image_vae(roots);
   }
   if (!has_audio && !options.has_explicit_megapixels) options.pack.megapixels = 16.0;
+  return src;
 }
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {

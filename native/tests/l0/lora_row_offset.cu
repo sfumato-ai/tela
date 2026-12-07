@@ -311,6 +311,84 @@ int main() {
       check::require(err < 0.02, "nn::Mlp with sliced fc1 branch matches FP64 reference, rel_l2=" + std::to_string(err));
     }
 
+    {
+      constexpr int k_m = 8, k_cols = 128, k_slice = 64, k_out = 3 * k_slice, k_r256 = 256, k_r32 = 32;
+      const auto qa = make_bf16(std::size_t(k_r256) * k_cols, 201, 0.05f);
+      const auto qb = make_bf16(std::size_t(k_slice) * k_r256, 202, 0.05f);
+      const auto ka = make_bf16(std::size_t(k_r256) * k_cols, 203, 0.05f);
+      const auto kb = make_bf16(std::size_t(k_slice) * k_r256, 204, 0.05f);
+      const auto va = make_bf16(std::size_t(k_r256) * k_cols, 205, 0.05f);
+      const auto vb = make_bf16(std::size_t(k_slice) * k_r256, 206, 0.05f);
+      const auto sa = make_bf16(std::size_t(k_r32) * k_cols, 207, 0.05f);
+      const auto sb = make_bf16(std::size_t(k_out) * k_r32, 208, 0.05f);
+      const auto x_h = make_bf16(std::size_t(k_m) * k_cols, 209, 0.25f);
+      const auto y0_h = make_bf16(std::size_t(k_m) * k_out, 210, 0.25f);
+
+      Arena dev;
+      dev.resize(64ull << 20);
+      Bump bump = Bump::over(dev.at(0), dev.capacity());
+      auto up = [&](const auto& vec) {
+        using T = typename std::decay_t<decltype(vec)>::value_type;
+        auto* d = bump.alloc<T>(vec.size(), 256);
+        CUDA_CHECK(cudaMemcpyAsync(d, vec.data(), vec.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
+        return d;
+      };
+      const std::vector<lora::Factors> fs = {
+          {up(qa), up(qb), k_r256, k_slice, 1.f, 0},
+          {up(ka), up(kb), k_r256, k_slice, 1.f, k_slice},
+          {up(va), up(vb), k_r256, k_slice, 1.f, 2 * k_slice},
+          {up(sa), up(sb), k_r32, k_out, 0.5f, 0},
+      };
+      std::vector<float> w_init(std::size_t(k_out) * k_cols, 0.1f);
+      auto* d_w = up(w_init);
+      lora::fold(d_w, k_out, k_cols, fs, stream);
+      std::vector<float> w_got(w_init.size());
+      CUDA_CHECK(cudaMemcpyAsync(w_got.data(), d_w, w_got.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+
+      auto* d_x = up(x_h);
+      auto* d_y = up(y0_h);
+      void* d_ws = bump.alloc(lora::branch_scratch_bytes(fs, k_m, k_cols, linear::Input::plain, false, k_out), 256);
+      lora::branch(fs, linear::Input::plain, d_x, k_m, k_cols, d_y, d_ws, stream, k_out);
+      std::vector<__nv_bfloat16> y_got(y0_h.size());
+      CUDA_CHECK(cudaMemcpyAsync(y_got.data(), d_y, y_got.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+      gpu::sync_download(stream);
+
+      std::vector<double> w_ref(w_init.begin(), w_init.end());
+      auto add_ref = [&](const auto& a, const auto& b, int off, int rows, int r, double sc) {
+        for (int i = 0; i < rows; ++i)
+          for (int j = 0; j < k_cols; ++j) {
+            double acc = 0.0;
+            for (int k = 0; k < r; ++k)
+              acc += double(__bfloat162float(b[std::size_t(i) * r + k])) *
+                     double(__bfloat162float(a[std::size_t(k) * k_cols + j]));
+            w_ref[std::size_t(off + i) * k_cols + j] += sc * acc;
+          }
+      };
+      add_ref(qa, qb, 0, k_slice, k_r256, 1.0);
+      add_ref(ka, kb, k_slice, k_slice, k_r256, 1.0);
+      add_ref(va, vb, 2 * k_slice, k_slice, k_r256, 1.0);
+      add_ref(sa, sb, 0, k_out, k_r32, 0.5);
+      double fd = 0.0, fn = 0.0;
+      for (std::size_t i = 0; i < w_ref.size(); ++i) {
+        const double d = double(w_got[i]) - w_ref[i];
+        fd += d * d;
+        fn += w_ref[i] * w_ref[i];
+      }
+      check::require(std::sqrt(fd / fn) < 0.015, "r=256 split-QKV + r=32 stacked fold matches FP64 oracle");
+
+      std::vector<double> y_ref(y0_h.size(), 0.0);
+      for (int m_i = 0; m_i < k_m; ++m_i)
+        for (int c = 0; c < k_out; ++c) {
+          double acc = double(__bfloat162float(y0_h[std::size_t(m_i) * k_out + c]));
+          for (int j = 0; j < k_cols; ++j)
+            acc += double(__bfloat162float(x_h[std::size_t(m_i) * k_cols + j])) *
+                   (w_ref[std::size_t(c) * k_cols + j] - 0.1);
+          y_ref[std::size_t(m_i) * k_out + c] = acc;
+        }
+      check::require(check::rel_l2(y_got.data(), y_ref.data(), y_ref.size()) < 0.02,
+                     "r=256 split-QKV + r=32 stacked branch matches FP64 oracle");
+    }
+
     std::error_code ec;
     fs::remove(ok_path, ec);
     fs::remove(oob_path, ec);

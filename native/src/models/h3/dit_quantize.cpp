@@ -35,6 +35,7 @@ constexpr std::array<std::string_view, 2> k_h3_roots = {detail::root, ""};
 constexpr int k_nvfp4_cache_schema_version = 4;
 constexpr std::string_view k_nvfp4_calib_name = linear::nvfp4::k_calib_name_v2;
 constexpr std::string_view k_nvfp4_hess_calib_name = "hessian_nvfp4_schur_r32";
+constexpr std::size_t k_fold_gemm_scratch_bytes = std::size_t(64) << 20;
 
 quant::ActScalesSpec h3_act_scales_spec(bool is_image_model) noexcept {
   if (is_image_model) {
@@ -474,7 +475,11 @@ struct CalibSession {
                     std::size_t factor_bytes) {
     l.values = static_cast<float*>(scratch.alloc(value_bytes));
     l.stage = scratch.alloc(stage_bytes);
-    if (factor_bytes > 0) l.factors = scratch.alloc(factor_bytes);
+    if (factor_bytes > 0) {
+      l.factors = scratch.alloc(factor_bytes);
+      l.fold_scratch = scratch.alloc(k_fold_gemm_scratch_bytes, 256);
+      l.fold_scratch_bytes = k_fold_gemm_scratch_bytes;
+    }
     d_x_rms = static_cast<bf16*>(scratch.alloc(std::size_t(bounds.max_cols) * sizeof(bf16), 256));
     stage.alloc(scratch);
     if (hess_eng) {
@@ -695,6 +700,32 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
   detail::Load l = detail::make_load(checkpoint, file, stack, dummy_heap, stream, opts.adapter_overlay, overlay_owner);
   const std::vector<lora::Linear> linears = model::linears();
   detail::ExportPrefix prefix = detail::prepare_export_prefix(l, linears, true);
+  const bool has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
+  const PddConfig pdd = detail::detect_pdd_config(file, l);
+  const auto ckpt_basis = find_checkpoint_basis(file, checkpoint, has_audio);
+  const auto fold_basis = find_basis_source(stack, lora::Apply::fold, has_audio);
+  if (ckpt_basis && pdd.steps > 1) {
+    throw std::runtime_error(checkpoint.string() +
+                             ": checkpoint contains both PDD multi-head weights and AnyFlow 2.0 basis_proj tensors");
+  }
+  if (fold_basis && pdd.steps > 1) {
+    throw std::runtime_error("AnyFlow 2.0 LoRA (" + fold_basis->path.filename().string() +
+                             ") cannot be combined with a PDD multi-head checkpoint (pdd_steps=" +
+                             std::to_string(pdd.steps) + "); use a stock single-head H3 checkpoint");
+  }
+  if (ckpt_basis && fold_basis) {
+    throw std::runtime_error("AnyFlow 2.0 LoRA (" + fold_basis->path.filename().string() +
+                             ") cannot be stacked on a checkpoint that already embeds AnyFlow 2.0 basis heads");
+  }
+  const std::optional<BasisSource> basis_src = fold_basis ? fold_basis : ckpt_basis;
+  basis::ExportData basis_export;
+  if (basis_src) {
+    const auto streams = h3_basis_streams(has_audio);
+    basis::validate_streams(*basis_src->file, basis_src->path, streams, basis_src->strength);
+    const auto active = std::span<const basis::StreamSpec>(streams).subspan(0, has_audio ? 2 : 1);
+    basis_export = basis::prepare_export(*basis_src->file, basis_src->path, active, basis_src->strength, detail::root);
+    prefix.specs.insert(prefix.specs.end(), basis_export.specs.begin(), basis_export.specs.end());
+  }
   const auto model_roots = parse::model_search_roots(opts.explicit_models_dir);
   const std::filesystem::path act_scales_path = quant::resolve_act_scales(
       opts.act_scales, checkpoint, h3_act_scales_spec(detail::is_image_checkpoint(file, l)), nullptr, model_roots);
@@ -706,6 +737,7 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
   auto meta = build_metadata(cfg, true, act_scales_path, schema_tag);
   if (const auto it = file.metadata().find("config"); it != file.metadata().end())
     meta.emplace_back("config", it->second);
+  meta.insert(meta.end(), basis_export.metadata.begin(), basis_export.metadata.end());
   SafetensorsStreamWriter writer(out_path, prefix.specs, meta);
 
   CalibSession session(cfg, quant::layer_bounds(specs), opts.hessians_dir, act_scales_path, false);
@@ -718,6 +750,8 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
   session.bind_scratch(l, scratch, prefix.max_value_bytes, prefix.max_stage_bytes, prefix.max_factor_bytes);
   void* d_out = max_out_bytes > 0 ? scratch.alloc(max_out_bytes, 256) : nullptr;
   detail::write_export_prefix(l, linears, prefix, d_out, writer);
+  for (const std::vector<std::byte>& payload : basis_export.payloads)
+    writer.write_host(payload.data(), payload.size());
 
   const std::string label = out_path.filename().string();
   const std::string_view verb = (!cfg.is_nvfp4() && cfg.use_hess) ? "exporting Full-Hessian" : "exporting";
@@ -911,7 +945,7 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
   }
 
   const auto t_cal = Clock::now();
-  const bool is_image_model = !model.weights.has_audio && model.weights.pdd_steps > 1;
+  const bool is_image_model = !model.weights.has_audio && model.weights.head.pdd_steps > 1;
   const auto model_roots = parse::model_search_roots(opts.explicit_models_dir);
   const std::filesystem::path act_scales_path =
       quant::resolve_act_scales(opts.act_scales, checkpoint, h3_act_scales_spec(is_image_model), nullptr, model_roots);
@@ -928,9 +962,10 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
   append_layer_specs(cfg, specs, file_specs);
   SafetensorsStreamWriter writer(cache.path, file_specs, build_metadata(cfg, false, act_scales_path, cache.schema_tag));
 
+  const std::size_t fold_gemm_bytes = blk_factor_bytes > 0 ? k_fold_gemm_scratch_bytes : 0;
   const int resident = detail::load_dit_blocks(
       model, l, scratch, effective_budget_bytes,
-      session.scratch_bytes(blk_value_bytes + blk_stage_bytes + blk_factor_bytes),
+      session.scratch_bytes(blk_value_bytes + blk_stage_bytes + blk_factor_bytes + fold_gemm_bytes),
       [&](int i, int j) {
         const quant::LinearSpec& sp = specs[std::size_t(i) * 4 + j];
         return layer_weight_bytes(cfg, sp, sp.rank, cfg.group_size, true);

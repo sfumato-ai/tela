@@ -1097,32 +1097,4 @@ layout::Layout build_uncond_layout(const layout::Layout& cond_layout, const Prom
   return layout::regroup(segments, positions, prompt_neg.tags);
 }
 
-std::vector<float> piflow_sigmas(int steps, float shift_video, float max_raw_t,
-                                 float final_step_size_scale, float min_raw_t) {
-  if (steps < 1) fail("piflow_sigmas: steps must be at least 1");
-  if (!(shift_video > 0.f)) fail("piflow_sigmas: shift_video must be positive");
-  if (!(final_step_size_scale > 0.f)) fail("piflow_sigmas: final_step_size_scale must be positive");
-  if (min_raw_t < 0.f || max_raw_t > 1.f || min_raw_t >= max_raw_t)
-    fail("piflow_sigmas: require 0 <= min_raw_t < max_raw_t <= 1");
-
-  const double min_t = double(min_raw_t);
-  const double max_t = double(max_raw_t);
-  const double scale = double(final_step_size_scale);
-  const double shift = double(shift_video);
-  const double end_t = (max_t - min_t) * scale / (double(steps - 1) + scale) + min_t;
-  std::vector<float> sigmas;
-  sigmas.reserve(std::size_t(steps) + 1);
-  for (int i = 0; i < steps; ++i) {
-    const double raw_t =
-        (steps == 1) ? max_t : max_t + (end_t - max_t) * (double(i) / double(steps - 1));
-    const double shifted = (shift * raw_t) / (1.0 + (shift - 1.0) * raw_t);
-    sigmas.push_back(float(shifted));
-  }
-  sigmas.push_back(0.f);
-  for (std::size_t i = 1; i < sigmas.size(); ++i)
-    if (!(sigmas[i] < sigmas[i - 1]))
-      fail("piflow_sigmas: parameters produced a non-strictly-decreasing sigma schedule");
-  return sigmas;
-}
-
 }

@@ -38,9 +38,15 @@ struct Alias {
   bool swap_up_halves = false;
 };
 
+struct SuffixPair {
+  std::string_view down;
+  std::string_view up;
+};
+
 struct KeyPolicy {
   std::optional<Alias> (*alias)(std::string_view raw_key) = nullptr;
   bool (*is_overlay)(std::string_view tensor_name) = nullptr;
+  bool (*is_external_adapter)(std::string_view tensor_name) = nullptr;
 };
 
 struct Factors {
@@ -98,9 +104,13 @@ struct Stack {
 Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPolicy policy = {});
 bool is_adapter_tensor(std::string_view name) noexcept;
 bool is_kron_tensor(std::string_view name) noexcept;
+bool has_peft_adapter_infix(std::string_view name) noexcept;
+std::optional<SuffixPair> find_suffix_pair(const Safetensors& map, std::string_view stem) noexcept;
+float resolve_scale(const Safetensors& map, const std::filesystem::path& path, std::string_view stem, int rank,
+                    float strength);
 
 inline std::string_view strip_prefixes(std::string_view sv) noexcept {
-  for (std::string_view pfx : {"model.", "diffusion_model.", "transformer."}) {
+  for (std::string_view pfx : {"base_model.", "model.", "diffusion_model.", "transformer."}) {
     if (sv.starts_with(pfx)) sv.remove_prefix(pfx.size());
   }
   return sv;

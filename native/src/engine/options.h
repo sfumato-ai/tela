@@ -60,11 +60,14 @@ struct Options {
   bool has_explicit_cfg = false;
   bool has_explicit_sampler = false;
   bool has_explicit_megapixels = false;
+  std::size_t auto_preset_lora_count = 0;
+  std::size_t auto_preset_extra_count = 0;
 };
 
 void apply_env_defaults(Options& opts);
 std::vector<std::pair<int, std::string>> read_preset_lines(std::string_view value);
 bool apply_option(Options& opts, std::string_view normalized_key, std::string_view value, bool& has_loras);
+void apply_pairs(Options& opts, std::span<const std::string_view> pairs, bool& has_loras);
 Options parse(std::span<const std::string_view> pairs, Options base = {});
 bool is_engine_option_key(std::string_view normalized_key) noexcept;
 std::filesystem::path find_preset(std::string_view name, const std::filesystem::path& exe_dir = {});

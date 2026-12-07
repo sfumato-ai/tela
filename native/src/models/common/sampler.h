@@ -7,6 +7,7 @@
 #include <span>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace h3::model {
 
@@ -80,6 +81,9 @@ inline float shift_sigma(float sigma, float from, float to) noexcept {
   const float base = sigma / (from + sigma * (1.f - from));
   return to * base / (1.f + (to - 1.f) * base);
 }
+
+std::vector<float> shifted_schedule(int steps, float shift, float max_raw_t = 1.f,
+                                    float final_step_size_scale = 0.5f, float min_raw_t = 0.f);
 
 namespace steps {
 

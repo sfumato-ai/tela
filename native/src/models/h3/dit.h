@@ -11,6 +11,7 @@
 #include "lora/ref_branch.h"
 #include "models/common/sampler.h"
 #include "models/h3/config.h"
+#include "models/h3/step_head.h"
 #include "plan/plan.h"
 
 #include <cuda_bf16.h>
@@ -109,13 +110,7 @@ struct Weights {
   const __nv_bfloat16 *head_norm = nullptr, *head_adaln = nullptr;
   const float* head_adaln_bias = nullptr;
   bool has_audio = true;
-  int pdd_steps = 1;
-  int pdd_audio_steps = 1;
-  std::vector<float> pdd_sigmas;
-  const __nv_bfloat16 *video_head = nullptr, *audio_head = nullptr;
-  const float *video_head_bias = nullptr, *audio_head_bias = nullptr;
-  __nv_bfloat16* head_dyn = nullptr;
-  float* head_dyn_bias = nullptr;
+  StepHead head;
   std::vector<lora::Factors> branch_factors;
   std::array<std::size_t, block_count> block_offset{};
   std::array<std::size_t, block_count> block_bytes{};
@@ -154,6 +149,7 @@ struct Buffers {
   float *video_rows = nullptr, *audio_rows = nullptr;
   __nv_bfloat16 *attn = nullptr, *y = nullptr;
   float *adaln = nullptr, *head_adaln = nullptr, *head_rows = nullptr;
+  HeadScratch head_scratch;
   void *attn_scratch = nullptr, *out_scratch = nullptr, *mlp_scratch = nullptr;
   void *plan_scratch = nullptr, *ref_branch_scratch = nullptr, *stream_ring = nullptr;
   std::size_t attn_scratch_bytes = 0;
@@ -222,27 +218,6 @@ struct W4A4LoadOptions {
   CalibrateProgress on_calibrate;
 };
 
-struct PddConfig {
-  int steps = 1;
-  int audio_steps = 1;
-  std::vector<float> sigmas;
-};
-struct PddSpan {
-  int start = 0;
-  int stop = 1;
-};
-struct PddBlend {
-  int start = 0;
-  int count = 1;
-  std::array<float, 64> weights{1.f};
-};
-PddConfig parse_pdd_config(std::string_view config_json, std::int64_t video_out_rows = 0,
-                           std::int64_t audio_out_rows = 0);
-std::vector<float> pdd_grid(int pdd_steps, float flow_shift);
-PddSpan pdd_span(std::span<const float> grid, int pdd_steps, float sigma, float sigma_next);
-PddBlend plan_pdd_blend(std::span<const float> pdd_sigmas, int pdd_steps, float cur_v, float next_v,
-                        float shift_from = 0.f, float shift_to = 0.f);
-
 bool has_w4a4_blocks(const Safetensors& file);
 bool is_self_contained_w4a4(const Safetensors& file);
 bool has_nvfp4_blocks(const Safetensors& file);
@@ -259,6 +234,7 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
                                  const std::filesystem::path& out_path, cudaStream_t stream,
                                  const W4A4LoadOptions& opts = {});
 
+void clear_branches(Model& model, bool release_va = false) noexcept;
 void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream);
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,

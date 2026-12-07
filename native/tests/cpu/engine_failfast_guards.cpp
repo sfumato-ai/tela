@@ -179,7 +179,7 @@ void test_geometry_and_cli_guards(const TempDir& tmp) {
   expect("facefix + pins", check::error_of([&] { (void)engine::geometry(ff_in, ff_s); }), "--facefix");
 
   model::Options non_pdd_img;
-  model::apply_pdd_defaults(non_pdd_img, 1, {}, false);
+  (void)model::apply_head_defaults(non_pdd_img, model::StepHead{}, false);
   require(non_pdd_img.pack.is_image_model && non_pdd_img.pack.audio_mode == engine::AudioMode::none,
           "non-PDD !has_audio checkpoint marked image-only");
   h3_inputs img_in{};
@@ -189,7 +189,11 @@ void test_geometry_and_cli_guards(const TempDir& tmp) {
   require(engine::geometry(img_in, non_pdd_img.pack).frames == 1, "image-only frames=0 defaults to 1");
 
   model::Options pdd_omni;
-  model::apply_pdd_defaults(pdd_omni, 32, {}, true);
+  model::StepHead omni32{};
+  omni32.kind = model::HeadKind::pdd;
+  omni32.pdd_steps = 32;
+  omni32.pdd_audio_steps = 32;
+  (void)model::apply_head_defaults(pdd_omni, omni32, true);
   require(!pdd_omni.pack.is_image_model && engine::geometry(img_in, pdd_omni.pack).frames == 73,
           "PDD audio+video checkpoint stays video-capable");
 }

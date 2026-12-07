@@ -166,6 +166,7 @@ h3_apply_warnings(h3_nn)
 
 add_library(h3_common STATIC
   src/models/common/graph.cpp
+  src/models/common/horizon_basis.cu
   src/models/common/sampler.cu
   src/models/common/quantize.cpp
   src/models/common/hessian.cu
@@ -193,6 +194,7 @@ h3_apply_warnings(h3_engine_util)
 add_library(h3_dit STATIC
   src/models/h3/layout.cpp
   src/models/h3/lora_policy.cpp
+  src/models/h3/step_head.cpp
   src/models/h3/dit.cpp
   src/models/h3/dit_graph.cpp
   src/models/h3/dit_quantize.cpp
@@ -480,6 +482,7 @@ if(H3_TESTS)
   h3_add_test(cpu kernels_w4a4_c tests/cpu/kernels_w4a4_c.cpp h3_kernels tela_w4a4)
   h3_add_test(cpu layout_regroup tests/cpu/layout_regroup.cpp h3_dit)
   h3_add_test(cpu lora_kohya tests/cpu/lora_kohya.cpp h3_lora h3_dit)
+  h3_add_test(cpu model_anyflow2 tests/cpu/model_anyflow2.cpp h3_dit h3_engine)
   h3_add_test(cpu model_linears tests/cpu/model_linears.cpp h3_dit)
   h3_add_test(cpu model_modulation tests/cpu/model_modulation.cpp h3_dit h3_engine)
   h3_add_test(cpu model_nvfp4_cache tests/cpu/model_nvfp4_cache.cpp h3_dit h3_engine)
@@ -498,6 +501,7 @@ if(H3_TESTS)
   h3_add_test(cpu vae_image tests/cpu/vae_image.cpp h3_video_vae h3_engine)
   h3_add_test(cpu vae_seam tests/cpu/vae_seam.cpp h3_video_vae)
 
+  h3_add_test(l0 basis_head tests/l0/basis_head.cu h3_dit)
   h3_add_test(l0 core_heap tests/l0/core_heap.cu h3_core)
   h3_add_test(l0 core_heap_alloc tests/l0/core_heap_alloc.cpp h3_core)
   h3_add_test(l0 core_heap_lifecycle tests/l0/core_heap_lifecycle.cpp h3_engine)

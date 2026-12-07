@@ -29,6 +29,7 @@ using parse::vram_budget_bytes;
 void apply_lora(Options& opts, std::string_view key, std::string_view value, bool& has_loras) {
   if (value == "none" || value == "off") {
     opts.loras.clear();
+    opts.auto_preset_lora_count = 0;
     opts.extra.push_back("lora=none");
     has_loras = true;
     return;
@@ -45,7 +46,10 @@ void apply_lora(Options& opts, std::string_view key, std::string_view value, boo
   }
   lora::File file{.path = std::filesystem::path(path_sv), .strength = strength};
   if (tail.size() > 2) file.apply = named(key, value, lora::apply_names, tail[2]);
-  if (!has_loras) opts.loras.clear();
+  if (!has_loras) {
+    opts.loras.clear();
+    opts.auto_preset_lora_count = 0;
+  }
   has_loras = true;
   opts.loras.push_back(file);
 }
@@ -272,10 +276,14 @@ void apply_env_defaults(Options& opts) {
   if (!opts.has_explicit_preload_codecs) opts.is_preload_codecs = parse::default_preload_codecs();
 }
 
+void apply_pairs(Options& opts, std::span<const std::string_view> pairs, bool& has_loras) {
+  for (const std::string_view pair : pairs) apply_pair(opts, pair, has_loras);
+}
+
 Options parse(std::span<const std::string_view> pairs, Options base) {
   if (!pairs.empty() && !base.history.empty()) base.history.push_back({OptionEvent::Kind::call_break, {}});
   bool has_loras = false;
-  for (const std::string_view pair : pairs) apply_pair(base, pair, has_loras);
+  apply_pairs(base, pairs, has_loras);
   return base;
 }
 

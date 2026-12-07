@@ -10,7 +10,6 @@
 #include "core/safetensors.h"
 
 #include <cuda_fp16.h>
-#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -518,110 +517,6 @@ int pick_resident_blocks(std::size_t effective_budget_bytes, std::size_t non_blo
 
 }
 
-PddConfig parse_pdd_config(std::string_view config_json, std::int64_t video_out_rows, std::int64_t audio_out_rows) {
-  PddConfig out;
-  if (!config_json.empty()) {
-    const nlohmann::json root = nlohmann::json::parse(config_json);
-    const nlohmann::json* node = &root;
-    if (root.is_object() && root.contains("transformer") && root.at("transformer").is_object())
-      node = &root.at("transformer");
-    if (node->is_object()) {
-      if (node->contains("pdd_steps") && !node->at("pdd_steps").is_null())
-        out.steps = node->at("pdd_steps").get<int>();
-      if (node->contains("pdd_sigmas") && node->at("pdd_sigmas").is_array())
-        for (const auto& v : node->at("pdd_sigmas")) out.sigmas.push_back(v.get<float>());
-    }
-  }
-  if (out.steps < 1) throw std::runtime_error("pdd: pdd_steps must be at least 1");
-  if (out.steps == 1 && out.sigmas.size() >= 3) out.steps = int(out.sigmas.size()) - 1;
-  if (video_out_rows > 0) {
-    if (video_out_rows % video_in != 0)
-      throw std::runtime_error("pdd: final_layer.video_out rows (" + std::to_string(video_out_rows) +
-                               ") is not a multiple of " + std::to_string(video_in));
-    const int inferred = int(video_out_rows / video_in);
-    if (out.steps == 1 && inferred > 1) out.steps = inferred;
-    else if (inferred != out.steps)
-      throw std::runtime_error("pdd: metadata pdd_steps (" + std::to_string(out.steps) +
-                               ") disagrees with final_layer.video_out rows (" + std::to_string(video_out_rows) + ")");
-  }
-  if (audio_out_rows > 0) {
-    if (audio_out_rows % audio_in != 0)
-      throw std::runtime_error("pdd: final_layer.audio_out rows (" + std::to_string(audio_out_rows) +
-                               ") is not a multiple of " + std::to_string(audio_in));
-    const int inferred = int(audio_out_rows / audio_in);
-    if (inferred == 1) out.audio_steps = 1;
-    else if (out.steps > 1 && inferred == out.steps) out.audio_steps = inferred;
-    else
-      throw std::runtime_error("pdd: final_layer.audio_out rows (" + std::to_string(audio_out_rows) +
-                               ") disagrees with pdd_steps (" + std::to_string(out.steps) + ")");
-  }
-  if (!out.sigmas.empty()) {
-    if (int(out.sigmas.size()) != out.steps + 1)
-      throw std::runtime_error("pdd: pdd_sigmas has " + std::to_string(out.sigmas.size()) +
-                               " values, need pdd_steps + 1 (" + std::to_string(out.steps + 1) + ")");
-    for (std::size_t i = 1; i < out.sigmas.size(); ++i)
-      if (!(out.sigmas[i] < out.sigmas[i - 1]))
-        throw std::runtime_error("pdd: pdd_sigmas must strictly decrease");
-  }
-  return out;
-}
-
-std::vector<float> pdd_grid(int pdd_steps, float flow_shift) {
-  if (pdd_steps < 1) throw std::runtime_error("pdd_grid: pdd_steps must be positive");
-  std::vector<float> grid(std::size_t(pdd_steps) + 1);
-  const float shift = flow_shift > 0.f ? flow_shift : 1.f;
-  for (int k = 0; k <= pdd_steps; ++k) grid[std::size_t(k)] = shift_sigma(float(pdd_steps - k) / float(pdd_steps), 1.f, shift);
-  return grid;
-}
-
-PddSpan pdd_span(std::span<const float> grid, int pdd_steps, float sigma, float sigma_next) {
-  if (pdd_steps < 1) throw std::runtime_error("pdd_span: pdd_steps must be positive");
-  const int gsz = std::min(pdd_steps + 1, int(grid.size()));
-  if (gsz < 2) throw std::runtime_error("pdd_span: grid needs at least 2 sigmas");
-  auto nearest = [&](float s) {
-    int best = 0;
-    float best_d = std::fabs(grid[0] - s);
-    for (int k = 1; k < gsz; ++k) {
-      const float d = std::fabs(grid[k] - s);
-      if (d < best_d) { best_d = d; best = k; }
-    }
-    return best;
-  };
-  const int start = std::min(nearest(sigma), pdd_steps - 1);
-  const int stop = std::min(std::max(nearest(sigma_next), start + 1), pdd_steps);
-  return {start, stop};
-}
-
-PddBlend plan_pdd_blend(std::span<const float> pdd_sigmas, int pdd_steps, float cur_v, float next_v,
-                        float shift_from, float shift_to) {
-  const bool shifted = shift_from > 0.f && shift_to > 0.f && shift_to != shift_from;
-  const float cur = shifted ? shift_sigma(cur_v, shift_from, shift_to) : cur_v;
-  const float next = shifted ? shift_sigma(next_v, shift_from, shift_to) : next_v;
-  std::vector<float> owned;
-  std::span<const float> grid = pdd_sigmas;
-  if (int(pdd_sigmas.size()) < pdd_steps + 1) {
-    owned = pdd_grid(pdd_steps, shifted ? shift_to : shift_from);
-    grid = owned;
-  } else if (shifted) {
-    owned.resize(pdd_sigmas.size());
-    for (std::size_t i = 0; i < pdd_sigmas.size(); ++i) owned[i] = shift_sigma(pdd_sigmas[i], shift_from, shift_to);
-    grid = owned;
-  }
-  const PddSpan span = pdd_span(grid, pdd_steps, cur, next);
-  const int count = span.stop - span.start;
-  if (count > 64) throw std::runtime_error("pdd: span count exceeds max 64");
-  PddBlend out{.start = span.start, .count = count};
-  if (count == 1) return out;
-  float dt_sum = 0.f;
-  for (int k = 0; k < count; ++k) {
-    out.weights[k] = grid[span.start + k] - grid[span.start + k + 1];
-    dt_sum += out.weights[k];
-  }
-  if (!(dt_sum > 0.f)) throw std::runtime_error("pdd: non-positive dt span");
-  for (int k = 0; k < count; ++k) out.weights[k] /= dt_sum;
-  return out;
-}
-
 namespace {
 
 struct ResidencyPlan {
@@ -726,9 +621,9 @@ void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weig
   w.inv_freq = detail::upload<float>(l, "rope.inv_freq", {rope_freqs});
   w.has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
   const PddConfig pdd = detail::detect_pdd_config(file, l);
-  w.pdd_steps = pdd.steps;
-  w.pdd_audio_steps = w.has_audio ? pdd.audio_steps : 1;
-  w.pdd_sigmas = pdd.sigmas;
+  w.head.pdd_steps = pdd.steps;
+  w.head.pdd_audio_steps = w.has_audio ? pdd.audio_steps : 1;
+  w.head.pdd_sigmas = pdd.sigmas;
   w.video_patch = detail::upload<bf16>(l, "video_patch_proj.weight", {hidden, video_in});
   w.video_patch_bias = detail::upload<float>(l, "video_patch_proj.bias", {hidden});
   if (w.has_audio) {
@@ -738,15 +633,33 @@ void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weig
   w.head_norm = detail::upload<bf16>(l, "final_layer.norm.weight", {hidden});
   w.head_adaln = detail::upload<bf16>(l, "final_layer.adaln_proj.linear.weight", {2 * hidden, curve_dim});
   w.head_adaln_bias = detail::upload_adaln_bias(l, "final_layer.adaln_proj.linear.bias", 2 * hidden);
-  load_output_head(l, "final_layer.video_out", video_in, w.pdd_steps, w.video_head, w.video_head_bias);
+  load_output_head(l, "final_layer.video_out", video_in, w.head.pdd_steps, w.head.video_w, w.head.video_b);
   if (w.has_audio)
-    load_output_head(l, "final_layer.audio_out", audio_in, w.pdd_audio_steps, w.audio_head, w.audio_head_bias, true);
-  if (w.pdd_steps > 1) {
-    w.head_dyn = static_cast<bf16*>(l.alloc(std::size_t(video_in) * hidden * sizeof(bf16)));
-    w.head_dyn_bias = static_cast<float*>(l.alloc(std::size_t(video_in) * sizeof(float)));
+    load_output_head(l, "final_layer.audio_out", audio_in, w.head.pdd_audio_steps, w.head.audio_w, w.head.audio_b, true);
+  if (w.head.pdd_steps > 1) {
+    w.head.kind = HeadKind::pdd;
     log("pdd", std::format("loaded PDD head bank: video_steps={} audio_steps={} sigmas={} has_audio={}",
-                           w.pdd_steps, w.has_audio ? w.pdd_audio_steps : 0, w.pdd_sigmas.size(),
+                           w.head.pdd_steps, w.has_audio ? w.head.pdd_audio_steps : 0, w.head.pdd_sigmas.size(),
                            w.has_audio ? "yes" : "no"));
+  }
+  if (w.head.has_output_head()) {
+    const auto ckpt_basis = find_checkpoint_basis(file, l.path, w.has_audio);
+    const auto fold_basis = find_basis_source(l.stack, lora::Apply::fold, w.has_audio);
+    if (ckpt_basis && w.head.pdd_steps > 1) {
+      throw std::runtime_error(l.path.string() +
+                               ": checkpoint contains both PDD multi-head weights and AnyFlow 2.0 basis_proj tensors");
+    }
+    if (fold_basis && w.head.pdd_steps > 1) {
+      throw std::runtime_error("AnyFlow 2.0 LoRA (" + fold_basis->path.filename().string() +
+                               ") cannot be combined with a PDD multi-head checkpoint (pdd_steps=" +
+                               std::to_string(w.head.pdd_steps) + "); use a stock single-head H3 checkpoint");
+    }
+    if (ckpt_basis && fold_basis) {
+      throw std::runtime_error("AnyFlow 2.0 LoRA (" + fold_basis->path.filename().string() +
+                               ") cannot be stacked on a checkpoint that already embeds AnyFlow 2.0 basis heads");
+    }
+    if (ckpt_basis) load_basis_head(*ckpt_basis, l.heap, w.has_audio, w.head, true, l.stream, l.uploader);
+    else if (fold_basis) load_basis_head(*fold_basis, l.heap, w.has_audio, w.head, true, l.stream, l.uploader);
   }
   w.refiner_norm = detail::upload<bf16>(l, "token_refiner.final_norm.weight", {hidden});
 }
@@ -954,14 +867,42 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   }
 }
 
-void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream) {
-  if (model.graph_cache) model.graph_cache->clear();
+void clear_branches(Model& model, bool release_va) noexcept {
+  model.graph_cache.reset();
   Weights& w = model.weights;
   w.branch_factors.clear();
   for (Block& blk : w.blocks) blk.branch = {};
   for (RefinerBlock& blk : w.refiner) blk.branch = {};
   w.condition_branch = {};
-  model.branch_heap.reset();
+  if (!w.head.basis_in_main_heap && w.head.kind == HeadKind::horizon_basis) {
+    w.head.kind = HeadKind::plain;
+    w.head.video_basis = {};
+    w.head.audio_basis = {};
+    w.head.default_final_step_scale = 0.5f;
+    w.head.default_steps = 4;
+  }
+  if (release_va) model.branch_heap.release_va();
+  else model.branch_heap.reset();
+}
+
+void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream) {
+  Weights& w = model.weights;
+  const auto branch_basis = find_basis_source(stack, lora::Apply::branch, w.has_audio);
+  if (branch_basis) {
+    if (w.head.kind == HeadKind::pdd) {
+      throw std::runtime_error("AnyFlow 2.0 LoRA (" + branch_basis->path.filename().string() +
+                               ") cannot be combined with a PDD multi-head checkpoint (pdd_steps=" +
+                               std::to_string(w.head.pdd_steps) + "); use a stock single-head H3 checkpoint");
+    }
+    if (w.head.basis_in_main_heap) {
+      throw std::runtime_error("AnyFlow 2.0 LoRA (" + branch_basis->path.filename().string() +
+                               ") cannot be stacked on a checkpoint that already embeds AnyFlow 2.0 basis heads");
+    }
+    basis::validate_streams(*branch_basis->file, branch_basis->path, h3_basis_streams(w.has_audio),
+                            branch_basis->strength);
+    (void)basis::parse_meta(*branch_basis->file, branch_basis->path);
+  }
+  clear_branches(model, false);
 
   const std::vector<lora::Linear> linears = model::linears();
   struct Slice { std::size_t begin = 0, count = 0; };
@@ -978,6 +919,9 @@ void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream
     slices[i] = {w.branch_factors.size(), factors.size()};
     w.branch_factors.insert(w.branch_factors.end(), factors.begin(), factors.end());
     total_bytes += bytes;
+  }
+  if (branch_basis && w.head.has_output_head()) {
+    load_basis_head(*branch_basis, model.branch_heap, w.has_audio, w.head, false, stream, &uploader);
   }
   uploader.drain();
 

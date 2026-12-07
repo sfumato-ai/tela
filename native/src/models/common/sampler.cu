@@ -283,6 +283,35 @@ StepCoeffs step_coeffs(Sampler sampler, std::span<const float> sigmas, int step,
   throw std::runtime_error("sampler: unknown sampler");
 }
 
+std::vector<float> shifted_schedule(int steps, float shift, float max_raw_t, float final_step_size_scale,
+                                    float min_raw_t) {
+  if (steps < 1) throw std::runtime_error("shifted_schedule: steps must be at least 1");
+  if (!std::isfinite(shift) || !(shift > 0.f))
+    throw std::runtime_error("shifted_schedule: shift must be finite and positive");
+  if (!std::isfinite(final_step_size_scale) || !(final_step_size_scale > 0.f))
+    throw std::runtime_error("shifted_schedule: final_step_size_scale must be finite and positive");
+  if (!std::isfinite(min_raw_t) || !std::isfinite(max_raw_t) || min_raw_t < 0.f || max_raw_t > 1.f ||
+      min_raw_t >= max_raw_t)
+    throw std::runtime_error("shifted_schedule: require 0 <= min_raw_t < max_raw_t <= 1");
+
+  const double min_t = double(min_raw_t);
+  const double max_t = double(max_raw_t);
+  const double scale = double(final_step_size_scale);
+  const double sh = double(shift);
+  const double end_t = (max_t - min_t) * scale / (double(steps - 1) + scale) + min_t;
+  std::vector<float> sigmas;
+  sigmas.reserve(std::size_t(steps) + 1);
+  for (int i = 0; i < steps; ++i) {
+    const double raw_t = (steps == 1) ? max_t : max_t + (end_t - max_t) * (double(i) / double(steps - 1));
+    sigmas.push_back(float((sh * raw_t) / (1.0 + (sh - 1.0) * raw_t)));
+  }
+  sigmas.push_back(0.f);
+  for (std::size_t i = 1; i < sigmas.size(); ++i)
+    if (!(sigmas[i] < sigmas[i - 1]))
+      throw std::runtime_error("shifted_schedule: parameters produced a non-strictly-decreasing sigma schedule");
+  return sigmas;
+}
+
 namespace steps {
 
 void mask_input(const float* x, const float* noise, const float* clean, const float* mask, float* x_in,

@@ -51,6 +51,17 @@ void blend_pdd_head(std::span<const float> raw, std::size_t stride, std::span<co
   }
 }
 
+model::StepHead make_pdd_head(int steps, std::vector<float> sigmas = {}) {
+  model::StepHead h{};
+  if (steps > 1) {
+    h.kind = model::HeadKind::pdd;
+    h.pdd_steps = steps;
+    h.pdd_audio_steps = steps;
+    h.pdd_sigmas = std::move(sigmas);
+  }
+  return h;
+}
+
 }  // namespace
 
 int main() {
@@ -134,8 +145,9 @@ int main() {
 
     {
       const std::vector<float> pdd_sigmas = {1.0f, 0.9675237f, 0.8875485f, 0.75f, 0.5327739f, 0.2320089f, 0.0f};
+      const model::StepHead pdd6 = make_pdd_head(6, pdd_sigmas);
       model::Options img_opts;
-      model::apply_pdd_defaults(img_opts, 6, pdd_sigmas, false);
+      require(std::string_view(model::apply_head_defaults(img_opts, pdd6, false)) == "pdd", "PDD source provenance");
       require(img_opts.pack.knots == pdd_sigmas, "PDD default knots");
       require(img_opts.pack.sampler == model::Sampler::euler && img_opts.sampler_name == "euler", "PDD default euler");
       require(img_opts.cfg_scale == 1.0f, "PDD default cfg=1.0");
@@ -165,7 +177,7 @@ int main() {
       const std::vector<std::string_view> custom_pairs = {
           "knots=1.0,0.5,0.0", "sampler=lcm", "cfg=3.5", "megapixels=1.0", "audio=generate", "image_vae=off"};
       model::Options custom = model::parse(custom_pairs);
-      model::apply_pdd_defaults(custom, 6, pdd_sigmas, false);
+      require(model::apply_head_defaults(custom, pdd6, false) == nullptr, "explicit knots keeps null source");
       require(custom.pack.knots.size() == 3, "explicit knots preserved");
       require(custom.pack.sampler == model::Sampler::lcm, "explicit sampler preserved");
       require(custom.cfg_scale == 3.5f, "explicit cfg preserved");
@@ -174,7 +186,7 @@ int main() {
       require(custom.image_vae.empty(), "explicit image_vae=off preserved");
 
       model::Options vid_opts;
-      model::apply_pdd_defaults(vid_opts, 1, {}, true);
+      require(model::apply_head_defaults(vid_opts, make_pdd_head(1), true) == nullptr, "plain head returns null");
       require(!vid_opts.pack.is_image_model && vid_opts.pack.megapixels == 0.92, "video checkpoint keeps 0.92 MP");
     }
 
@@ -235,9 +247,9 @@ int main() {
       model::Options o;
       o.models = tmp.dir;
       o.image_vae = "auto";
-      model::apply_pdd_defaults(o, 6, {}, false);
+      (void)model::apply_head_defaults(o, make_pdd_head(6), false);
       require(o.image_vae.filename() == model::k_ostris_image_vae_file,
-              "apply_pdd_defaults picks ostris_h3_image_vae_fp16 by default");
+              "apply_head_defaults picks ostris_h3_image_vae_fp16 by default");
     }
 
     {
@@ -343,7 +355,8 @@ int main() {
 
     {
       model::Options omni_opts;
-      model::apply_pdd_defaults(omni_opts, 32, {}, true);
+      const model::StepHead omni32 = make_pdd_head(32);
+      (void)model::apply_head_defaults(omni_opts, omni32, true);
       require(!omni_opts.pack.is_image_model && omni_opts.pack.audio_mode != engine::AudioMode::none &&
                   omni_opts.pack.sampler == model::Sampler::euler && omni_opts.sampler_name == "euler" &&
                   omni_opts.cfg_scale == 1.0f && omni_opts.pack.megapixels == 0.92,
@@ -352,17 +365,27 @@ int main() {
       default_frames_in.prompt = "clip";
       require(engine::geometry(default_frames_in, omni_opts.pack).frames == 73,
               "Omni PDD with frames=0 keeps 73-frame video default");
-      constexpr std::array<float, 7> img_sigmas = {1.f, 0.9675237f, 0.8875485f, 0.75f, 0.5327739f, 0.2320089f, 0.f};
+      const std::vector<float> img_sigmas = {1.f, 0.9675237f, 0.8875485f, 0.75f, 0.5327739f, 0.2320089f, 0.f};
       model::Options img_opts;
-      model::apply_pdd_defaults(img_opts, 6, img_sigmas, false);
+      (void)model::apply_head_defaults(img_opts, make_pdd_head(6, img_sigmas), false);
       require(engine::geometry(default_frames_in, img_opts.pack).frames == 1,
               "image-only PDD with frames=0 still defaults to 1 frame");
       const std::vector<std::string_view> custom_omni_pairs = {"sampler=lcm", "cfg=2.5", "audio=none"};
       model::Options custom_omni = model::parse(custom_omni_pairs);
-      model::apply_pdd_defaults(custom_omni, 32, {}, true);
+      (void)model::apply_head_defaults(custom_omni, omni32, true);
       require(custom_omni.pack.sampler == model::Sampler::lcm && custom_omni.cfg_scale == 2.5f &&
                   custom_omni.pack.audio_mode == engine::AudioMode::none,
               "explicit sampler/cfg/audio preserved on Omni");
+
+      model::StepHead pdd_null_test = make_pdd_head(6, img_sigmas);
+      const __nv_bfloat16 dummy_w{};
+      const float dummy_b = 0.f;
+      pdd_null_test.video_w = &dummy_w;
+      pdd_null_test.video_b = &dummy_b;
+      const model::StepInterval multi_bin{img_sigmas[0], img_sigmas[2], model::shift_video, model::shift_video};
+      require(!check::error_of([&] {
+        (void)model::select_head(pdd_null_test, false, multi_bin, model::HeadScratch{}, nullptr);
+      }).empty(), "select_head must throw when dyn_w/dyn_b scratch is null on multi-bin PDD blend");
     }
   });
 }

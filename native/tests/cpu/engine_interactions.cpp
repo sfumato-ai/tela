@@ -80,6 +80,11 @@ bool has_opt(const std::vector<std::string>& v, std::string_view x) {
 
 void test_pdd_non_reload_and_checkpoint_switch_matrix() {
   const std::vector<float> pdd_sigmas = {1.0f, 0.9675237f, 0.8875485f, 0.75f, 0.5327739f, 0.2320089f, 0.0f};
+  model::StepHead pdd6{};
+  pdd6.kind = model::HeadKind::pdd;
+  pdd6.pdd_steps = 6;
+  pdd6.pdd_audio_steps = 6;
+  pdd6.pdd_sigmas = pdd_sigmas;
   const std::vector<float> k3 = {1.0f, 0.8f, 0.4f, 0.0f};
   const std::vector<float> k2 = {1.0f, 0.5f, 0.0f};
 
@@ -104,7 +109,7 @@ void test_pdd_non_reload_and_checkpoint_switch_matrix() {
     if (tc.use_reset) call.push_back("reset=on");
     call.insert(call.end(), tc.set_pairs.begin(), tc.set_pairs.end());
     model::Options m = model::parse(engine::parse(call, pdd_open));
-    model::apply_pdd_defaults(m, 6, pdd_sigmas, false);
+    (void)model::apply_head_defaults(m, pdd6, false);
     if (tc.expect_pdd_knots) require(m.pack.knots == pdd_sigmas, "non-reload h3_set preserves PDD sigmas");
     else require(m.pack.knots != pdd_sigmas, "explicit steps/knots overrides PDD sigmas");
     require(m.pack.sampler == tc.expect_sampler && std::fabs(m.cfg_scale - tc.expect_cfg) < 1e-6f &&
@@ -133,7 +138,7 @@ void test_pdd_non_reload_and_checkpoint_switch_matrix() {
     require(m.pack.knots == sc.expect_knots && m.has_explicit_knots == sc.expect_explicit,
             "checkpoint switch preserves explicit knots and clears inherited stale knots");
     if (!sc.expect_explicit) {
-      model::apply_pdd_defaults(m, 6, pdd_sigmas, false);
+      (void)model::apply_head_defaults(m, pdd6, false);
       require(m.pack.knots == pdd_sigmas, "cleared stale knots allow target PDD defaults");
       model::Options follow = model::parse(parse_eng({"cfg=1.5"}, next_eng));
       require(follow.pack.knots.empty() && !follow.has_explicit_knots,

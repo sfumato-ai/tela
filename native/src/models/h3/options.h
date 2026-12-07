@@ -90,7 +90,7 @@ inline std::filesystem::path find_default_image_vae(const std::filesystem::path&
 Options parse(const engine::Options& common);
 Options parse(std::span<const std::string_view> pairs, Options options = {});
 
-void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> pdd_sigmas, bool has_audio);
+const char* apply_head_defaults(Options& options, const StepHead& head, bool has_audio);
 void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae);
 engine::CodecPaths make_codec_paths(const Options& opts, bool refmod_only = false);
 

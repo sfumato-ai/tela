@@ -167,15 +167,6 @@ bool host_ram_tight_for(std::size_t next_stage_bytes) noexcept {
          (next_stage_bytes > limit || pinned > limit - next_stage_bytes);
 }
 
-void clear_branches(model::Model& m) noexcept {
-  m.graph_cache.reset();
-  m.weights.branch_factors.clear();
-  for (model::Block& blk : m.weights.blocks) blk.branch = {};
-  for (model::RefinerBlock& blk : m.weights.refiner) blk.branch = {};
-  m.weights.condition_branch = {};
-  m.branch_heap.release_va();
-}
-
 void check_inpaint_options(const model::Options& opts) {
   if (opts.canvas.empty()) {
     if (!opts.mask.empty() || opts.pack.is_facefix)
@@ -221,12 +212,12 @@ model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& o
           .on_calibrate = std::move(on_cal)};
 }
 
-void build_default_knots(model::Options& options) {
-  const char* source = "explicit --knots";
+void build_default_knots(model::Options& options, const char* head_source = nullptr) {
+  const char* source = head_source ? head_source : "explicit --knots";
   if (options.pack.knots.empty()) {
     if (options.pack.sampler == model::Sampler::piflow) {
       source = "--steps + --shift";
-      options.pack.knots = engine::piflow_sigmas(options.steps > 0 ? options.steps : 4, options.pack.shift_video);
+      options.pack.knots = model::shifted_schedule(options.steps > 0 ? options.steps : 4, options.pack.shift_video);
     } else if (options.steps > 0) {
       source = "--steps + --shift";
       options.pack.knots.reserve(std::size_t(options.steps) + 1);
@@ -286,6 +277,22 @@ model::Options resolve_h3_options(model::Options options) {
                               : parse::resolve_model(options.dwd_adapter, "loras", roots, "dwd_adapter");
   }
   for (lora::File& file : options.loras) file.path = parse::resolve_model(file.path, "loras", roots, "lora");
+  if (options.auto_preset_lora_count > 0 && options.auto_preset_lora_count <= options.loras.size()) {
+    bool user_has_basis = false;
+    for (std::size_t i = options.auto_preset_lora_count; i < options.loras.size(); ++i) {
+      if (options.loras[i].strength != 0.f && model::has_h3_basis_head(options.loras[i].path)) {
+        user_has_basis = true;
+        break;
+      }
+    }
+    if (user_has_basis) {
+      options.loras.erase(options.loras.begin(),
+                          options.loras.begin() + static_cast<std::ptrdiff_t>(options.auto_preset_lora_count));
+      if (!options.has_explicit_knots) options.pack.knots.clear();
+      options.auto_preset_lora_count = 0;
+      log("anyflow2", "replaced implicit default preset LoRA with AnyFlow 2.0 adapter");
+    }
+  }
   for (refmod::Spec& rm : options.refmods) rm.path = refmod::resolve_path(rm.path.string(), roots);
   if (options.codec_opsd.mode == engine::RefTokensMode::codec &&
       (options.codec_opsd.lora.empty() || options.codec_opsd.lora_strength <= 0.f))
@@ -295,7 +302,6 @@ model::Options resolve_h3_options(model::Options options) {
         "then add --lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref");
   if (!options.codec_opsd.lora.empty())
     options.codec_opsd.lora = parse::resolve_model(options.codec_opsd.lora, "loras", roots, "ref_lora");
-  build_default_knots(options);
   return options;
 }
 
@@ -571,16 +577,21 @@ class H3Pipeline final : public engine::Pipeline {
     const std::vector<lora::File> cur_eff =
         configured_ ? effective_loras(options_, model::has_dit_adapter_tensors(options_.dwd_adapter))
                     : std::vector<lora::File>{};
+    const fs::path next_overlay = model::resolve_adapter_overlay(next);
+    check_h3_files(next);
+    model::validate_head_compat(next.checkpoint, next_eff, next.dwd_adapter, next_overlay);
 
     const bool first_configure = !configured_;
     const bool device_changed = configured_ && (next.device != options_.device);
     const bool is_reload =
         first_configure ||
         model::needs_weight_reload(is_ready_, options_, next, model_.profile.precision, profile.precision, cur_eff, next_eff);
-    if (!is_reload)
-      model::apply_pdd_defaults(next, model_.weights.pdd_steps, model_.weights.pdd_sigmas, model_.weights.has_audio);
     const bool is_rebranch = !first_configure &&
                              !same_loras(loras_with(next_eff, lora::Apply::branch), loras_with(cur_eff, lora::Apply::branch));
+    if (!is_reload && !is_rebranch && !model_.weights.has_audio && model_.weights.head.kind == model::HeadKind::pdd &&
+        !next.has_explicit_image_vae && next.image_vae == "auto") {
+      next.image_vae = options_.image_vae;
+    }
     const bool is_replan = first_configure || !(effective_attention(next) == effective_attention(options_));
     const bool is_recodecs = !first_configure && !same_codecs(next, options_);
     const bool is_preload_changed = !first_configure && (next.is_preload_codecs != options_.is_preload_codecs);
@@ -621,8 +632,27 @@ class H3Pipeline final : public engine::Pipeline {
           model::attach_branches(model_, stack, stream);
         }
         if (is_ref_lora_changed) load_ref_lora();
-        if (is_recache) cache_ = make_cache(stream);
       }
+      const char* head_src = model::apply_head_defaults(options_, model_.weights.head, model_.weights.has_audio);
+      build_default_knots(options_, head_src);
+      if (model_.weights.head.kind == model::HeadKind::pdd && is_reload) {
+        log("pdd", std::format("active config: steps={} sampler={} cfg={:.1f} mp={:.2f} audio={} image_vae={}",
+                               options_.pack.knots.size() > 1 ? int(options_.pack.knots.size()) - 1 : 0,
+                               options_.sampler_name, options_.cfg_scale, options_.pack.megapixels,
+                               options_.pack.audio_mode == engine::AudioMode::none ? "none" : "on",
+                               options_.image_vae.empty() ? "off" : options_.image_vae.filename().string()));
+        if (!model_.weights.has_audio && options_.image_vae.empty() && !options_.has_explicit_image_vae) {
+          write_text("tela: hint: no 2D Image VAE found in models/vae/ (falling back to 3D video VAE); "
+                     "download minimax_h3_image_vae_fp16.safetensors from Comfy-Org/MiniMax-H3-Image "
+                     "(vae/minimax_h3_image_vae_fp16.safetensors)");
+        }
+      } else if (model_.weights.head.kind == model::HeadKind::horizon_basis && (is_reload || is_rebranch)) {
+        log("anyflow2", std::format("active config: steps={} sampler={} cfg={:.1f} shift={:g}/{:g} final_step={:g}",
+                                    options_.pack.knots.size() > 1 ? int(options_.pack.knots.size()) - 1 : 0,
+                                    options_.sampler_name, options_.cfg_scale, options_.pack.shift_video,
+                                    options_.pack.shift_audio, model_.weights.head.default_final_step_scale));
+      }
+      if (is_reload || is_recache) cache_ = make_cache(stream);
       if (!is_recodecs && is_preload_changed) {
         if (codecs_) codecs_->configure(options_.vram_budget_bytes, options_.is_preload_codecs);
         else if (options_.is_preload_codecs) ensure_codecs();
@@ -640,7 +670,7 @@ class H3Pipeline final : public engine::Pipeline {
       if (is_reload || device_changed) {
         release_resources(stream);
       } else if (started_rebranch) {
-        clear_branches(model_);
+        model::clear_branches(model_, true);
         if (!loras_with(cur_eff, lora::Apply::branch).empty()) is_ready_ = false;
       }
       try {
@@ -963,23 +993,9 @@ class H3Pipeline final : public engine::Pipeline {
     clear_model_state(false);
     if (!codecs_) start_text_prefault();
     model::load(model_, options_.checkpoint, stack, stream, w4a4_opts);
-    model::apply_pdd_defaults(options_, model_.weights.pdd_steps, model_.weights.pdd_sigmas, model_.weights.has_audio);
-    if (model_.weights.pdd_steps > 1) {
-      log("pdd", std::format("active config: steps={} sampler={} cfg={:.1f} mp={:.2f} audio={} image_vae={}",
-                             options_.pack.knots.size() > 1 ? int(options_.pack.knots.size()) - 1 : 0,
-                             options_.sampler_name, options_.cfg_scale, options_.pack.megapixels,
-                             options_.pack.audio_mode == engine::AudioMode::none ? "none" : "on",
-                             options_.image_vae.empty() ? "off" : options_.image_vae.filename().string()));
-      if (!model_.weights.has_audio && options_.image_vae.empty() && !options_.has_explicit_image_vae) {
-        write_text("tela: hint: no 2D Image VAE found in models/vae/ (falling back to 3D video VAE); "
-                   "download minimax_h3_image_vae_fp16.safetensors from Comfy-Org/MiniMax-H3-Image "
-                   "(vae/minimax_h3_image_vae_fp16.safetensors)");
-      }
-    }
     if (!loras_with(eff, lora::Apply::branch).empty()) model::attach_branches(model_, stack, stream);
     else model_.branch_heap.reset();
     load_ref_lora();
-    cache_ = make_cache(stream);
     is_ready_ = true;
   }
 
@@ -1499,7 +1515,15 @@ class H3Pipeline final : public engine::Pipeline {
 };
 
 void h3_validate(const engine::Options& common) {
-  check_h3_files(resolve_h3_options(model::parse(common)), true);
+  const model::Options opts = resolve_h3_options(model::parse(common));
+  check_h3_files(opts, true);
+  std::error_code ec;
+  if (fs::file_size(opts.checkpoint, ec) >= 8 && !ec) {
+    const bool dwd_has_dit = model::has_dit_adapter_tensors(opts.dwd_adapter);
+    const fs::path overlay = model::resolve_adapter_overlay(opts);
+    const std::vector<lora::File> eff_loras = effective_loras(opts, dwd_has_dit);
+    model::validate_head_compat(opts.checkpoint, eff_loras, opts.dwd_adapter, overlay);
+  }
 }
 
 void h3_quantize(const engine::Options& common, const fs::path& out_path, cudaStream_t stream,
@@ -1512,6 +1536,7 @@ void h3_quantize(const engine::Options& common, const fs::path& out_path, cudaSt
   const bool dwd_has_dit = model::has_dit_adapter_tensors(opts.dwd_adapter);
   const fs::path overlay = model::resolve_adapter_overlay(opts);
   const std::vector<lora::File> eff_loras = effective_loras(opts, dwd_has_dit);
+  model::validate_head_compat(opts.checkpoint, eff_loras, opts.dwd_adapter, overlay);
   for (const lora::File& lf : eff_loras) {
     if (lf.apply == lora::Apply::branch) {
       throw std::runtime_error("tela quantize folds LoRAs into exported weights; drop ':branch' from --lora " +

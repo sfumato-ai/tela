@@ -47,6 +47,8 @@ std::uint64_t hash_weights(const Model& model) {
         mix_ptr(f.a);
         mix_ptr(f.b);
         mix(std::uint64_t(f.rank));
+        mix(std::uint64_t(f.row_offset));
+        mix(std::uint64_t(f.out_rows));
         mix(std::uint64_t(std::bit_cast<std::uint32_t>(f.scale)));
         if (f.w1) {
           mix_ptr(f.w1);
@@ -54,7 +56,6 @@ std::uint64_t hash_weights(const Model& model) {
           mix((std::uint64_t(f.r1) << 32) | std::uint64_t(f.c1));
           mix((std::uint64_t(f.r2) << 32) | std::uint64_t(f.c2));
           mix(std::uint64_t(f.swap_kron_halves));
-          mix(std::uint64_t(f.row_offset));
         }
       }
     }

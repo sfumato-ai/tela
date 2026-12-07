@@ -47,14 +47,25 @@ Options parse_with_auto_preset(const char* const* pairs, int count, const Option
     if (const fs::path p = find_default_preset(os::executable_dir()); !p.empty())
       auto_preset = "preset=" + p.string();
   }
-  std::vector<std::string_view> view;
-  view.reserve(std::size_t(count) + 1);
-  for (int i = 0; i < count; ++i) {
-    if (i == scan_from && !auto_preset.empty()) view.emplace_back(auto_preset);
-    view.emplace_back(pairs[i]);
+  std::vector<std::string_view> head;
+  head.reserve(std::size_t(scan_from));
+  for (int i = 0; i < scan_from; ++i) head.emplace_back(pairs[i]);
+  std::vector<std::string_view> tail;
+  tail.reserve(std::size_t(count - scan_from));
+  for (int i = scan_from; i < count; ++i) tail.emplace_back(pairs[i]);
+
+  Options parsed = base;
+  if ((count > 0 || !auto_preset.empty()) && !parsed.history.empty())
+    parsed.history.push_back({OptionEvent::Kind::call_break, {}});
+  bool has_loras = false;
+  apply_pairs(parsed, head, has_loras);
+  if (!auto_preset.empty()) {
+    const std::string_view preset_sv(auto_preset);
+    apply_pairs(parsed, std::span(&preset_sv, 1), has_loras);
+    parsed.auto_preset_lora_count = parsed.loras.size();
+    parsed.auto_preset_extra_count = parsed.extra.size();
   }
-  if (scan_from == count && !auto_preset.empty()) view.emplace_back(auto_preset);
-  Options parsed = parse(view, base);
+  apply_pairs(parsed, tail, has_loras);
   apply_env_defaults(parsed);
   return parsed;
 }
