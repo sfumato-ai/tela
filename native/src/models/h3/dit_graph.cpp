@@ -73,7 +73,7 @@ int current_graph_device(const Model& model) {
 WarmShapeKey make_warm_shape_key(const Model& model, int rows) {
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
-  return {current_graph_device(model), rows, b.qkv_chunk, b.head_groups, b.out_chunk, b.swiglu_chunk,
+  return {current_graph_device(model), rows, b.qkv_chunk, b.head_groups, b.swiglu_chunk,
           p.weights, p.linear, p.dense, p.sparse};
 }
 
@@ -85,7 +85,6 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .rows = layout.rows,
       .qkv_chunk = b.qkv_chunk,
       .head_groups = b.head_groups,
-      .out_chunk = b.out_chunk,
       .swiglu_chunk = b.swiglu_chunk,
       .timesteps = b.timesteps,
       .range_count = b.range_count,

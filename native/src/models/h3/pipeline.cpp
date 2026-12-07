@@ -1301,28 +1301,23 @@ class H3Pipeline final : public engine::Pipeline {
     for (const engine::GuideGeometry& gg : s.geometry.guides)
       ref_video_tokens += std::size_t(engine::latent_frames(gg.frames)) * std::size_t(gg.height / 32) * std::size_t(gg.width / 32);
     int ref_img_tokens = 0;
-    for (const engine::SheetGeometry& sh : s.geometry.sheets)
-      ref_img_tokens += (sh.height / 32) * (sh.width / 32);
-    const int steps = std::max(1, int(s.eff_pack.knots.size()) - 1);
-    const int video_h = s.geometry.height / 16;
-    const int video_w = s.geometry.width / 16;
+    for (const engine::SheetGeometry& sh : s.geometry.sheets) ref_img_tokens += (sh.height / 32) * (sh.width / 32);
+    const int steps = std::max(1, int(s.eff_pack.knots.size()) - 1), vh = s.geometry.height / 16, vw = s.geometry.width / 16;
     const int ref_aud_rows = s.geometry.total_ref_audio_t() * model::audio_streams;
     s.wplan = engine::plan_windows(
         s.geometry.video_t, s.geometry.audio_t, s.geometry.total_ref_audio_t(),
         options_.window_frames, options_.window_overlap,
         [&](int win_t) -> engine::WindowFit {
-          const int video_rows = win_t * (video_h / 2) * (video_w / 2);
           const int audio_t = (s.geometry.video_t > 0 && s.geometry.audio_t > 0)
                                   ? std::max(1, (s.geometry.audio_t * win_t + s.geometry.video_t - 1) / s.geometry.video_t)
                                   : s.geometry.audio_t;
-          const int audio_rows = audio_t * model::audio_streams;
-          constexpr int k_text_rows = 1024;
-          const int media_rows = video_rows + audio_rows + ref_img_tokens + int(ref_video_tokens) + ref_aud_rows;
-          const std::size_t video_floats = std::size_t(model::latent_channels) * win_t * video_h * video_w;
-          const std::size_t audio_floats = std::size_t(audio_t) * model::audio_in * model::audio_streams;
+          const int media = win_t * (vh / 2) * (vw / 2) + audio_t * model::audio_streams + ref_img_tokens +
+                            int(ref_video_tokens) + ref_aud_rows;
+          const std::size_t floats = std::size_t(model::latent_channels) * win_t * vh * vw +
+                                     std::size_t(audio_t) * model::audio_in * model::audio_streams;
           const model::FitEstimate fe = model::estimate_fit(
-              model_, k_text_rows + media_rows, k_text_rows, int(ref_video_tokens), media_rows,
-              video_floats + audio_floats, steps, s.eff_attn, s.eff.cfg_scale > 1.0f, !options_.dwd_adapter.empty());
+              model_, 1024 + media, 1024, int(ref_video_tokens), media, floats, steps,
+              s.eff_attn, s.eff.cfg_scale > 1.0f, !options_.dwd_adapter.empty());
           return {fe.fits, fe.peak_bytes};
         });
     engine::check_render_compat(

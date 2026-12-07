@@ -318,36 +318,40 @@ void Linear::add_to(Ctx& c, Tensor<const __nv_bfloat16> x, const Gate& gate,
        hooks);
 }
 
+namespace {
+
+CodedTensor wrap_coded(const Linear& lin, const linear::Coded& raw, Tensor<const __nv_bfloat16> plain,
+                       linear::Input kind) {
+  return {.codes = const_cast<void*>(raw.codes), .scale = const_cast<float*>(raw.scale),
+          .group_scale = const_cast<__half*>(raw.group_scale), .lora_t = const_cast<__nv_bfloat16*>(raw.lora_t),
+          .block_scale = const_cast<std::uint8_t*>(raw.block_scale), .format = lin.format, .path = lin.path,
+          .rows = raw.rows, .cols = raw.cols, .scale_stride = raw.scale_stride, .group_size = raw.group_size,
+          .rank = raw.rank, .hadamard = raw.hadamard, .plain = plain, .plain_kind = kind};
+}
+
+CodedTensor measure_coded(const Linear& lin, int rows, int cols, Tensor<const __nv_bfloat16> plain,
+                          linear::Input kind) {
+  const int grp = (lin.w.group_size == 256 || lin.w.group_size == 128 || lin.w.group_size == 64) ? lin.w.group_size : 64;
+  CodedTensor ct = CodedTensor::at(lin.format, lin.path, nullptr, rows, cols, grp, lin.w.rank, lin.w.hadamard);
+  ct.plain = plain;
+  ct.plain_kind = kind;
+  return ct;
+}
+
+}
+
 CodedTensor Linear::quantize(Ctx& c, Tensor<const __nv_bfloat16> x, linear::Input input) const {
   const int cols = (input == linear::Input::swiglu) ? (x.cols / 2) : x.cols;
   if (input == linear::Input::swiglu && (x.cols % 2 != 0))
     throw std::invalid_argument("Linear::quantize: swiglu input cols must be even");
   auto ws = c.alloc_ws(detail::coded_bytes_for(format, path, input, x.rows, cols, w));
   if (x.empty() || c.is_measuring()) {
-    const int grp = (w.group_size == 256 || w.group_size == 128 || w.group_size == 64) ? w.group_size : 64;
-    CodedTensor ct = CodedTensor::at(format, path, nullptr, x.rows, cols, grp, w.rank, w.hadamard);
-    ct.plain = x;
-    ct.plain_kind = input;
+    CodedTensor ct = measure_coded(*this, x.rows, cols, x, input);
     if (format == linear::Format::bf16 && input == linear::Input::plain)
       ct.codes = const_cast<__nv_bfloat16*>(x.data);
     return ct;
   }
-  const linear::Coded raw = linear::quantize(format, path, input, x.data, x.rows, cols, ws.data, c.stream, &w);
-  return {.codes = const_cast<void*>(raw.codes),
-          .scale = const_cast<float*>(raw.scale),
-          .group_scale = const_cast<__half*>(raw.group_scale),
-          .lora_t = const_cast<__nv_bfloat16*>(raw.lora_t),
-          .block_scale = const_cast<std::uint8_t*>(raw.block_scale),
-          .format = format,
-          .path = path,
-          .rows = raw.rows,
-          .cols = raw.cols,
-          .scale_stride = raw.scale_stride,
-          .group_size = raw.group_size,
-          .rank = raw.rank,
-          .hadamard = raw.hadamard,
-          .plain = x,
-          .plain_kind = input};
+  return wrap_coded(*this, linear::quantize(format, path, input, x.data, x.rows, cols, ws.data, c.stream, &w), x, input);
 }
 
 CodedTensor Linear::quantize_norm(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h, int r0, int n,
@@ -356,34 +360,16 @@ CodedTensor Linear::quantize_norm(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloa
     throw std::invalid_argument("Linear::quantize_norm: shape or range mismatch");
   const bool fuse_qnorm = norm.can_fuse_quant() && linear::is_quantized(format) &&
                           (!has_branch() || detail::can_emit_qnorm(format, path, w)) && !c.tap.active();
-  const bool emit_norm = fuse_qnorm && has_branch();
-  const bool need_norm_tmp = !fuse_qnorm || emit_norm || detail::needs_qnorm_tmp(format, path, w);
+  const bool need_norm_tmp = !fuse_qnorm || has_branch() || detail::needs_qnorm_tmp(format, path, w);
   auto norm_tmp = need_norm_tmp ? c.alloc<__nv_bfloat16>(n, in_features()) : Tensor<__nv_bfloat16>{};
   auto ws = c.alloc_ws(detail::coded_bytes_for(format, path, linear::Input::plain, n, in_features(), w));
-  if (n == 0 || c.is_measuring()) {
-    const int grp = (w.group_size == 256 || w.group_size == 128 || w.group_size == 64) ? w.group_size : 64;
-    CodedTensor ct = CodedTensor::at(format, path, nullptr, n, in_features(), grp, w.rank, w.hadamard);
-    ct.plain = need_norm_tmp ? Tensor<const __nv_bfloat16>(norm_tmp) : Tensor<const __nv_bfloat16>{};
-    ct.plain_kind = linear::Input::plain;
-    return ct;
-  }
+  if (n == 0 || c.is_measuring())
+    return measure_coded(*this, n, in_features(),
+                         need_norm_tmp ? Tensor<const __nv_bfloat16>(norm_tmp) : Tensor<const __nv_bfloat16>{},
+                         linear::Input::plain);
   const auto in = detail::prep_linear_in(*this, c, detail::NormMode::ada, nullptr, &norm, {}, h, 0, r0, n,
                                          fuse_qnorm, norm_tmp, ws, tap_slot);
-  return {.codes = const_cast<void*>(in.coded.codes),
-          .scale = const_cast<float*>(in.coded.scale),
-          .group_scale = const_cast<__half*>(in.coded.group_scale),
-          .lora_t = const_cast<__nv_bfloat16*>(in.coded.lora_t),
-          .block_scale = const_cast<std::uint8_t*>(in.coded.block_scale),
-          .format = format,
-          .path = path,
-          .rows = in.coded.rows,
-          .cols = in.coded.cols,
-          .scale_stride = in.coded.scale_stride,
-          .group_size = in.coded.group_size,
-          .rank = in.coded.rank,
-          .hadamard = in.coded.hadamard,
-          .plain = in.plain,
-          .plain_kind = linear::Input::plain};
+  return wrap_coded(*this, in.coded, in.plain, linear::Input::plain);
 }
 
 void Linear::forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y) const {

@@ -587,25 +587,24 @@ std::size_t measure_decode(const DecodePlan& p, std::size_t static_bytes, std::s
   const PersistentDecode pers =
       carve_persistent(c, p, static_bytes, slot_bytes, resident, precision == DecodePrecision::int8_bf16);
   DecodeTap dummy_tap;
+  auto measure_emit = [&] {
+    auto emit_scope = c.scope();
+    c.alloc<std::uint8_t>(k_clip_length * p.H, p.W * k_rgb_channels);
+    if (need_f32) c.alloc<float>(k_clip_length * p.H, p.W * k_rgb_channels);
+  };
+  auto run_vit = [&] {
+    run_vit_batch(c, nullptr, nullptr, precision, 0, pers, static_bytes, slot_bytes, p.B_max, p.ff_slice, p.attn_batch,
+                  p.T_chunk, p.th_lat, p.tw_lat, !p.single_tile, p.kept_max, nullptr,
+                  p.single_tile ? &dummy_tap : nullptr);
+  };
   if (!p.single_tile && p.incremental_blend) {
     auto blend_scope = c.scope();
     carve_blend_buffers(c, p);
-    run_vit_batch(c, nullptr, nullptr, precision, 0, pers, static_bytes, slot_bytes, p.B_max, p.ff_slice, p.attn_batch,
-                  p.T_chunk, p.th_lat, p.tw_lat, true, p.kept_max, nullptr, nullptr);
-    auto emit_scope = c.scope();
-    c.alloc<std::uint8_t>(k_clip_length * p.H, p.W * k_rgb_channels);
-    if (need_f32) c.alloc<float>(k_clip_length * p.H, p.W * k_rgb_channels);
-    return c.total_bytes();
-  }
-  run_vit_batch(c, nullptr, nullptr, precision, 0, pers, static_bytes, slot_bytes, p.B_max, p.ff_slice, p.attn_batch,
-                p.T_chunk, p.th_lat, p.tw_lat, !p.single_tile, p.kept_max, nullptr,
-                p.single_tile ? &dummy_tap : nullptr);
-  if (!p.single_tile) {
-    auto blend_scope = c.scope();
-    carve_blend_buffers(c, p);
-    auto emit_scope = c.scope();
-    c.alloc<std::uint8_t>(k_clip_length * p.H, p.W * k_rgb_channels);
-    if (need_f32) c.alloc<float>(k_clip_length * p.H, p.W * k_rgb_channels);
+    run_vit();
+    measure_emit();
+  } else {
+    run_vit();
+    if (!p.single_tile) { auto blend_scope = c.scope(); carve_blend_buffers(c, p); measure_emit(); }
   }
   return c.total_bytes();
 }
@@ -618,12 +617,8 @@ struct DecodeChoice {
 
 std::size_t usable_decode_budget(std::size_t vram_budget, std::size_t owned_bytes = 0) noexcept {
   if (vram_budget == 0) return 0;
-  try {
-    return vram::usable_bytes(-1, owned_bytes, vram_budget);
-  } catch (...) {
-    const std::size_t raw = vram::sat_sub(vram_budget, vram::k_ctx_overhead_bytes);
-    return vram::sat_sub(raw, vram::safety_bytes(raw));
-  }
+  try { return vram::usable_bytes(-1, owned_bytes, vram_budget); } catch (...) {}
+  return vram::budget_from_raw(vram::sat_sub(vram_budget, vram::k_ctx_overhead_bytes));
 }
 
 DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t static_bytes, std::size_t slot_bytes,
@@ -882,39 +877,29 @@ struct Decoder::Impl {
     uploader.upload(pers.dev_latent, st.lat_stage.data(), st.lat_stage.size() * sizeof(float), c.stream);
 
     const std::size_t tile_px_elems = std::size_t(kept_count) * k_rgb_channels * p.th * p.tw;
-    if (p.incremental_blend) {
-      auto blend_scope = c.scope();
-      const BlendBuffers bb = carve_blend_buffers(c, p);
-      __half *strip = bb.strip_a.data, *new_strip = bb.strip_b.data;
-      int out_y = 0, out_x = 0;
-      for (int tg = 0; tg < p.total_tiles; tg += p.B_max, ++st.pass_idx) {
-        const int B = std::min(p.B_max, p.total_tiles - tg);
-        launch_denorm_pack_tiles(pers.dev_latent, pers.dev_mean, pers.dev_std, pers.dev_tile_yx + tg * 2, B, t_slice, 0,
-                                 ct, h_lat, w_lat, p.th_lat, p.tw_lat, pers.dev_z, c.stream);
-        run_vit_batch(c, st.ring, st.layer_ready, precision, st.pass_idx, pers, static_bytes, slot_bytes, B, p.ff_slice,
-                      p.attn_batch, ct, p.th_lat, p.tw_lat, true, kept_count, pers.dev_tiles_px, nullptr);
-        blend_tiles_2d(p.ty, p.tx, p.th, p.tw, p.H, p.W, kept_count * k_rgb_channels, bb.canvas.data, bb.left.data,
-                       strip, new_strip, out_y, out_x, pers.dev_tiles_px, tg, B, c.stream);
-      }
-      if (ch == 0) st.ensure_out_u8();
-      emit_chunk_temporal(c, st, ch, bb.canvas.data, part0_len, part1_len);
-      return;
-    }
+    auto blend_scope = c.scope();
+    BlendBuffers bb = p.incremental_blend ? carve_blend_buffers(c, p) : BlendBuffers{};
+    __half *strip = bb.strip_a.data, *new_strip = bb.strip_b.data;
+    int out_y = 0, out_x = 0;
     for (int tg = 0; tg < p.total_tiles; tg += p.B_max, ++st.pass_idx) {
       const int B = std::min(p.B_max, p.total_tiles - tg);
       launch_denorm_pack_tiles(pers.dev_latent, pers.dev_mean, pers.dev_std, pers.dev_tile_yx + tg * 2, B, t_slice, 0,
                                ct, h_lat, w_lat, p.th_lat, p.tw_lat, pers.dev_z, c.stream);
+      __half* tile_out = pers.dev_tiles_px + (p.incremental_blend ? 0 : std::size_t(tg) * tile_px_elems);
       run_vit_batch(c, st.ring, st.layer_ready, precision, st.pass_idx, pers, static_bytes, slot_bytes, B, p.ff_slice,
-                    p.attn_batch, ct, p.th_lat, p.tw_lat, true, kept_count,
-                    pers.dev_tiles_px + std::size_t(tg) * tile_px_elems, nullptr);
+                    p.attn_batch, ct, p.th_lat, p.tw_lat, true, kept_count, tile_out, nullptr);
+      if (p.incremental_blend)
+        blend_tiles_2d(p.ty, p.tx, p.th, p.tw, p.H, p.W, kept_count * k_rgb_channels, bb.canvas.data, bb.left.data,
+                       strip, new_strip, out_y, out_x, tile_out, tg, B, c.stream);
     }
     if (ch == 0) st.ensure_out_u8();
-    auto blend_scope = c.scope();
-    const BlendBuffers bb = carve_blend_buffers(c, p);
-    __half *strip = bb.strip_a.data, *new_strip = bb.strip_b.data;
-    int out_y = 0, out_x = 0;
-    blend_tiles_2d(p.ty, p.tx, p.th, p.tw, p.H, p.W, kept_count * k_rgb_channels, bb.canvas.data, bb.left.data, strip,
-                   new_strip, out_y, out_x, pers.dev_tiles_px, 0, p.total_tiles, c.stream);
+    if (!p.incremental_blend) {
+      bb = carve_blend_buffers(c, p);
+      strip = bb.strip_a.data;
+      new_strip = bb.strip_b.data;
+      blend_tiles_2d(p.ty, p.tx, p.th, p.tw, p.H, p.W, kept_count * k_rgb_channels, bb.canvas.data, bb.left.data,
+                     strip, new_strip, out_y, out_x, pers.dev_tiles_px, 0, p.total_tiles, c.stream);
+    }
     emit_chunk_temporal(c, st, ch, bb.canvas.data, part0_len, part1_len);
   }
 

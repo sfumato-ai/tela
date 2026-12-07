@@ -518,12 +518,10 @@ std::size_t query_text_usable_bytes(std::size_t owned_bytes, std::size_t cap_byt
     std::call_once(logged_vram_fallback, [] {
       log("[tela:perf]", "event=text_vram_estimate_fallback reason=cudaMemGetInfo_failed impact=assume_24gb_vram");
     });
-    const std::size_t raw =
-        cap_bytes > 0 ? vram::sat_sub(cap_bytes, vram::k_ctx_overhead_bytes) : (std::size_t(24) << 30);
-    usable = vram::sat_sub(raw, vram::safety_bytes(raw));
+    usable = vram::budget_from_raw(cap_bytes > 0 ? vram::sat_sub(cap_bytes, vram::k_ctx_overhead_bytes)
+                                                 : (std::size_t(24) << 30));
   }
-  if (cap_bytes > 0 && cap_bytes <= k_sub3gb_budget_bytes) usable /= 2;
-  return usable;
+  return (cap_bytes > 0 && cap_bytes <= k_sub3gb_budget_bytes) ? usable / 2 : usable;
 }
 
 std::size_t measure_pass_workspace(const Config& cfg, int rows, int vision_rows,
@@ -546,10 +544,6 @@ std::size_t measure_pass_workspace(const Config& cfg, int rows, int vision_rows,
   const std::size_t phase2 = kv_bytes + lm_ds + h_bytes + lm_work_bytes + std::size_t(rows) * 512;
   return std::max(phase0, phase2);
 }
-
-PassPlan make_pass_plan(const Config& cfg, WeightPrecision precision, std::size_t slot_bytes, int rows,
-                        int vision_rows, int total_patches, int prefix_rows, std::size_t clips_count,
-                        bool save_prefix, std::size_t usable_bytes, std::size_t lm_work_override = 0);
 
 struct Stack {
   int prefix_rows = 0, rows = 0;
@@ -810,33 +804,18 @@ std::size_t measure_lm_work(const Config& cfg, WeightPrecision precision, int ro
 
 PassPlan make_pass_plan(const Config& cfg, WeightPrecision precision, std::size_t slot_bytes, int rows,
                         int vision_rows, int total_patches, int prefix_rows, std::size_t clips_count,
-                        bool save_prefix, std::size_t usable_bytes, std::size_t lm_work_override) {
+                        bool save_prefix, std::size_t usable_bytes) {
   PassPlan base;
   const bool is_tight = usable_bytes <= k_tight_vram_bytes;
-  const int base_slots =
-      (precision == WeightPrecision::int8 && !is_tight) ? slots : 2;
+  const int base_slots = (precision == WeightPrecision::int8 && !is_tight) ? slots : 2;
   const int clamped_rows = std::max(rows, 1);
-  if (is_tight && clamped_rows > 2500) {
-    base.attn_chunk = 1024;
-    base.mlp_chunk_rows = 1024;
-  } else if (clamped_rows > k_mlp_chunk) {
-    base.attn_chunk = 2048;
-    base.mlp_chunk_rows = 2048;
-  } else {
-    base.attn_chunk = std::min(clamped_rows, k_mlp_chunk);
-    base.mlp_chunk_rows = std::min(clamped_rows, k_mlp_chunk);
-  }
-  if (total_patches > 8192) {
-    if (is_tight) base.max_vision_patches = 4096;
-    else if (total_patches > 16384) base.max_vision_patches = 8192;
-  }
-  const std::size_t ds_one_bytes = std::size_t(std::max(vision_rows, 0)) * row_bytes_of(cfg);
-  base.offload_ds12 = (cfg.deepstack_count >= 3) && (ds_one_bytes > (std::size_t(64) << 20)) &&
-                      (is_tight || ds_one_bytes > (std::size_t(100) << 20));
-
-  const std::size_t lm_work =
-      lm_work_override > 0 ? lm_work_override
-                           : measure_lm_work(cfg, precision, clamped_rows, base.attn_chunk, base.mlp_chunk_rows);
+  base.attn_chunk = base.mlp_chunk_rows = (is_tight && clamped_rows > 2500) ? 1024
+                                          : (clamped_rows > k_mlp_chunk ? 2048 : std::min(clamped_rows, k_mlp_chunk));
+  if (total_patches > 8192) base.max_vision_patches = is_tight ? 4096 : (total_patches > 16384 ? 8192 : 0);
+  const std::size_t ds_one = std::size_t(std::max(vision_rows, 0)) * row_bytes_of(cfg);
+  base.offload_ds12 = (cfg.deepstack_count >= 3) && (ds_one > (std::size_t(64) << 20)) &&
+                      (is_tight || ds_one > (std::size_t(100) << 20));
+  const std::size_t lm_work = measure_lm_work(cfg, precision, clamped_rows, base.attn_chunk, base.mlp_chunk_rows);
 
   std::vector<PassPlan> cands;
   std::vector<vram::Option> opts;
@@ -844,28 +823,18 @@ PassPlan make_pass_plan(const Config& cfg, WeightPrecision precision, std::size_
     PassPlan p = base;
     p.is_single_kv_slot = single_kv;
     p.ring_slots = ring_n;
-    const std::size_t ws =
-        measure_pass_workspace(cfg, clamped_rows, vision_rows, total_patches, prefix_rows, p, lm_work);
     cands.push_back(p);
-    opts.push_back({.workspace_bytes = ws, .ring_bytes = std::size_t(ring_n) * slot_bytes, .extra_ms = extra_ms});
+    opts.push_back({.workspace_bytes = measure_pass_workspace(cfg, clamped_rows, vision_rows, total_patches, prefix_rows, p, lm_work),
+                    .ring_bytes = std::size_t(ring_n) * slot_bytes, .extra_ms = extra_ms});
   };
-
   if (prefix_rows > 0 && save_prefix) {
     push(false, base_slots, 0.0);
-    if (clips_count > 1) {
-      push(false, 1, 50.0);
-      push(true, 2, 1e6);
-      push(true, 1, 2e6);
-    } else {
-      push(true, 2, 1.0);
-      push(true, 1, 50.0);
-    }
+    if (clips_count > 1) { push(false, 1, 50.0); push(true, 2, 1e6); push(true, 1, 2e6); }
+    else { push(true, 2, 1.0); push(true, 1, 50.0); }
   } else {
-    const bool single_kv = prefix_rows > 0;
-    push(single_kv, base_slots, 0.0);
-    push(single_kv, 1, 50.0);
+    push(prefix_rows > 0, base_slots, 0.0);
+    push(prefix_rows > 0, 1, 50.0);
   }
-
   const vram::Pick chosen = vram::pick(usable_bytes, {}, opts, 22.0, 1.0);
   return cands[chosen.index >= 0 ? std::size_t(chosen.index) : (cands.size() - 1)];
 }

@@ -50,9 +50,11 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> app
   ```
 - **Explicit per-model CMake targets:** List sources explicitly for `h3_nn`, `h3_common`, and each model target (`h3_dit`, `h3_video_vae`, `h3_audio_vae`, `h3_qwen3vl`) — zero `GLOB_RECURSE` on `models/`. Keep standalone `tela_w4a4` isolated.
 - **Move-only RAII, `nn::Ctx`, and convergent state mutators:**
-  - Every GPU/host resource (`gpu::Stream`, `gpu::Event`, `Ring::Guard`, `Heap`, `Arena`, `Pinned`) is move-only (`= delete` copy) with `noexcept` teardown.
+  - Every GPU/host resource (`gpu::Stream`, `gpu::Event`, `gpu::DeviceGuard`, `Ring::Guard`, `Ring::DualGuard`, `Heap`, `Arena`, `Pinned`) is move-only (`= delete` copy) with `noexcept` teardown. Use `Ring::lease_pair(p0, p1)` (`DualGuard`) whenever two ring pieces are live simultaneously so destruction and partial-failure rollback stay strictly FIFO.
   - Size every scratch arena through `nn::Ctx::measure()` and execute through `nn::Ctx::over(ptr, bytes, stream)` with scoped `c.scope()` lifetimes. Never pass a fake 0-byte `Ctx::over(ptr, 0, stream)` or leave legacy raw scratch structs behind.
   - Memory and residency mutators must be **bidirectional and convergent** (`Heap::pin_host_tail(from_bytes)`, `set_vram_budget(bytes)`), handling grow, shrink, and reset cleanly — never one-way `shrink_X()` hacks.
+  - **Single-source VRAM planning (`models/common/vram.{h,cpp}`):** Route every stage's VRAM budget and residency selection through `vram::usable_bytes()`, `vram::fit_resident()`, and `vram::pick()`. Keep `vram::` 100% model-agnostic (zero H3/Qwen/VAE fields or callbacks); models supply candidate `vram::Option` structs and stay responsible for applying the picked mode.
+  - **Complete CUDA Graph keys (`GraphKey` / `WarmShapeKey`):** Every execution-mode knob that changes kernel launch topology or tensor shapes (`device`, `qkv_chunk`, `head_groups`, `swiglu_chunk`, precision) MUST be a member of both `GraphKey` and `WarmShapeKey`, and any residency/shape transition must clear `graph_cache`.
 
 ## 2. Structs, Headers & Control Flow
 

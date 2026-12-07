@@ -38,17 +38,6 @@ std::filesystem::path find_first(std::initializer_list<const char*> rels) {
   return {};
 }
 
-double rel_l2_f32(const std::vector<float>& a, const std::vector<float>& b) {
-  require(a.size() == b.size(), "result size mismatch");
-  double diff = 0.0, norm = 0.0;
-  for (std::size_t i = 0; i < a.size(); ++i) {
-    const double d = double(a[i]) - double(b[i]);
-    diff += d * d;
-    norm += double(b[i]) * double(b[i]);
-  }
-  return norm > 0.0 ? std::sqrt(diff / norm) : std::sqrt(diff);
-}
-
 Request make_request() {
   constexpr int text_rows = 128, vt = 8, vh = 32, vw = 32, at = 0;
   const int v_rows = vt * (vh / 2) * (vw / 2);
@@ -146,7 +135,7 @@ int main() {
       require(model.branch_heap.mapped() == model.branch_heap.used(), "24 GB hot-swap must map full branch_heap");
       const Result r_24 = model::render(model, req, attn, stream);
 
-      const double diff_3_24 = rel_l2_f32(r_3.video, r_24.video);
+      const double diff_3_24 = test_gpu::rel_l2(r_3.video, r_24.video);
       std::printf("  [PASS] 3 GB block-stream vs 24 GB resident rel_l2=%.9f\n", diff_3_24);
       require(diff_3_24 == 0.0, "streamed block + branch_stream must be bit-exact vs 24 GB resident");
 
@@ -156,7 +145,7 @@ int main() {
               "tight 1.4 GiB budget must pick RingMode::linear_2slot");
       require(model.buffers.branch_streamed, "linear_2slot must stream :branch LoRA");
       const Result r_lin = model::render(model, req, attn, stream);
-      const double diff_lin_24 = rel_l2_f32(r_lin.video, r_24.video);
+      const double diff_lin_24 = test_gpu::rel_l2(r_lin.video, r_24.video);
       std::printf("  [PASS] linear_2slot + branch_stream (resident=%d/50 head_groups=%d) vs 24 GB rel_l2=%.9f\n",
                   model.resident_blocks, model.buffers.head_groups, diff_lin_24);
       require(diff_lin_24 == 0.0, "linear_2slot + branch_stream must be bit-exact vs 24 GB resident");

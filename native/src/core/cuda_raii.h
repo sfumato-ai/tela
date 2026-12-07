@@ -139,4 +139,19 @@ class StreamSyncGuard {
   bool synced_ = false;
 };
 
+class DeviceGuard {
+ public:
+  explicit DeviceGuard(int device) {
+    if (device < 0) return;
+    CUDA_CHECK(cudaGetDevice(&prev_));
+    if (prev_ != device) { CUDA_CHECK(cudaSetDevice(device)); switched_ = true; }
+  }
+  ~DeviceGuard() noexcept { if (switched_) (void)cudaSetDevice(prev_); }
+  DeviceGuard(const DeviceGuard&) = delete;
+  DeviceGuard& operator=(const DeviceGuard&) = delete;
+ private:
+  int prev_ = -1;
+  bool switched_ = false;
+};
+
 }

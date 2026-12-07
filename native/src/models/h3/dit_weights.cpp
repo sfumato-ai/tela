@@ -505,14 +505,10 @@ void download_stage_range(const Load& l, std::byte* host_dst, const std::byte* s
 
 std::size_t load_arena_floor_bytes(const Model& model) {
   const H3Mode floor_mode{.qkv_chunk = linear::is_quantized(model.profile.precision.weights) ? 2048 : 0,
-                          .head_groups = 1,
-                          .stream_branch = false,
-                          .skip_reuse = true,
-                          .ring_mode = RingMode::linear_2slot};
-  const plan::Settings attn_cfg{};
-  const DitScratchBytes sc = measure_dit_scratch(model, 8192, 256, 0, attn_cfg, 8192, floor_mode);
-  const std::size_t persistent = std::size_t(8192) * (std::size_t(hidden) + heads * head_dim) * sizeof(__nv_bfloat16);
-  return persistent + std::max({sc.attn_scratch, sc.out_scratch, sc.mlp_scratch});
+                          .skip_reuse = true, .ring_mode = RingMode::linear_2slot};
+  const DitScratchBytes sc = measure_dit_scratch(model, 8192, 256, 0, {}, 8192, floor_mode);
+  return std::size_t(8192) * (std::size_t(hidden) + heads * head_dim) * sizeof(__nv_bfloat16) +
+         std::max({sc.attn_scratch, sc.out_scratch, sc.mlp_scratch});
 }
 
 }
@@ -933,39 +929,26 @@ void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream
     std::size_t total_logical = w.branch_non_block_bytes;
     for (int i = 0; i < block_count; ++i) {
       std::size_t raw = 0;
-      for (int j = 0; j < 4; ++j) {
-        const std::size_t lb = linear_bytes[std::size_t(i) * 4 + j];
-        if (lb > 0) raw = round_up(raw, std::size_t(256)) + lb;
-      }
+      for (int j = 0; j < 4; ++j)
+        if (const std::size_t lb = linear_bytes[std::size_t(i) * 4 + j]; lb > 0) raw = round_up(raw, std::size_t(256)) + lb;
       total_logical += round_up(raw, gran);
     }
     const int init_resident = std::clamp(model.resident_blocks, 0, block_count);
     for (int i = 0; i < block_count; ++i) {
       model.branch_heap.align_granularity();
       w.branch_block_offset[i] = model.branch_heap.used();
-      if (i == init_resident && total_logical > w.branch_non_block_bytes)
-        model.branch_heap.reserve_host(total_logical);
+      if (i == init_resident && total_logical > w.branch_non_block_bytes) model.branch_heap.reserve_host(total_logical);
       for (int j = 0; j < 4; ++j) {
-        const std::size_t k = std::size_t(i) * 4 + j;
-        const std::size_t bytes = linear_bytes[k];
+        const std::size_t k = std::size_t(i) * 4 + j, bytes = linear_bytes[k];
         if (bytes == 0) continue;
-        std::vector<lora::Factors> factors;
-        if (i < init_resident) {
-          void* mem = model.branch_heap.alloc(bytes, 256);
-          const std::size_t off_in_blk =
-              reinterpret_cast<std::uintptr_t>(mem) - (model.branch_heap.base_address() + w.branch_block_offset[i]);
-          w.block_span[i].branch_offset[j] = off_in_blk;
-          w.block_span[i].branch_bytes[j] = bytes;
-          factors = lora::read_factors(stack, lora::Apply::branch, linears[k].key, mem, stream, &uploader);
-        } else {
-          void* va = model.branch_heap.alloc_unmapped(bytes, 256);
-          const std::size_t off_in_heap = reinterpret_cast<std::uintptr_t>(va) - model.branch_heap.base_address();
-          w.block_span[i].branch_offset[j] = off_in_heap - w.branch_block_offset[i];
-          w.block_span[i].branch_bytes[j] = bytes;
-          factors = lora::read_factors_host(stack, lora::Apply::branch, linears[k].key,
-                                            model.branch_heap.host_mut_at(off_in_heap),
-                                            reinterpret_cast<std::uintptr_t>(va), &uploader);
-        }
+        void* ptr = (i < init_resident) ? model.branch_heap.alloc(bytes, 256) : model.branch_heap.alloc_unmapped(bytes, 256);
+        const std::size_t off_in_heap = reinterpret_cast<std::uintptr_t>(ptr) - model.branch_heap.base_address();
+        w.block_span[i].branch_offset[j] = off_in_heap - w.branch_block_offset[i];
+        w.block_span[i].branch_bytes[j] = bytes;
+        auto factors = (i < init_resident)
+            ? lora::read_factors(stack, lora::Apply::branch, linears[k].key, ptr, stream, &uploader)
+            : lora::read_factors_host(stack, lora::Apply::branch, linears[k].key,
+                                      model.branch_heap.host_mut_at(off_in_heap), reinterpret_cast<std::uintptr_t>(ptr), &uploader);
         slices[k] = {w.branch_factors.size(), factors.size()};
         w.branch_factors.insert(w.branch_factors.end(), factors.begin(), factors.end());
         total_bytes += bytes;

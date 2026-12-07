@@ -170,15 +170,12 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
   const std::size_t stage_bytes = single_linear_stage ? std::max(hdr_bytes, max_linear_out) : max_block_raw;
   const std::size_t stream_scratch = host_direct_non_resident ? scratch_full : (scratch_full + round_up(stage_bytes, gran));
   const std::size_t arena_floor = load_arena_floor_bytes(model);
-  int resident = 0;
-  if (w.non_block_bytes + total_blocks + expected_branch_bytes + std::max(arena_floor, scratch_full) <=
-      effective_budget_bytes) {
-    resident = block_count;
-  } else {
-    const std::size_t ring_reserve = 2 * round_up(max_linear_out, std::size_t(256));
-    const std::size_t reserve = std::max(arena_floor + ring_reserve, stream_scratch) + branch_non_block_bytes;
-    resident = vram::fit_resident(vram::sat_sub(effective_budget_bytes, w.non_block_bytes + reserve), aligned_bytes);
-  }
+  const std::size_t reserve =
+      std::max(arena_floor + 2 * round_up(max_linear_out, std::size_t(256)), stream_scratch) + branch_non_block_bytes;
+  const int resident =
+      (w.non_block_bytes + total_blocks + expected_branch_bytes + std::max(arena_floor, scratch_full) <= effective_budget_bytes)
+          ? block_count
+          : vram::fit_resident(vram::sat_sub(effective_budget_bytes, w.non_block_bytes + reserve), aligned_bytes);
   on_plan_fn(resident);
   std::byte* stage_buf = nullptr;
   std::vector<HostCopy> host_copies;

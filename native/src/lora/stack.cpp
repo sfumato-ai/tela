@@ -432,159 +432,113 @@ std::vector<HostFactors> read_host(const Stack& stack, Apply apply, std::string_
   return out;
 }
 
-std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key, void* memory,
-                                  cudaStream_t stream, PinnedUploader* uploader) {
+namespace {
+
+template <class EmitVec, class EmitRaw>
+std::vector<Factors> emit_factors(const Stack& stack, Apply apply, std::string_view key, EmitVec&& emit_vec,
+                                  EmitRaw&& emit_raw) {
   const auto entries = target_entries(stack, key);
   std::vector<Factors> factors;
-  std::vector<DevCopy> batch;
-  std::vector<std::vector<__nv_bfloat16>> conv_bufs;
-  auto* at = static_cast<std::byte*>(memory);
-  auto upload_vec = [&](std::vector<__nv_bfloat16> vec) {
-    const std::size_t dev_bytes = vec.size() * sizeof(__nv_bfloat16);
-    if (uploader) {
-      conv_bufs.push_back(std::move(vec));
-      const auto& stored = conv_bufs.back();
-      batch.push_back({at, ByteSource{reinterpret_cast<const std::byte*>(stored.data()), dev_bytes, nullptr, 0}});
-    } else {
-      CUDA_CHECK(cudaMemcpyAsync(at, vec.data(), dev_bytes, cudaMemcpyHostToDevice, stream));
-    }
-    const auto* dev = reinterpret_cast<const __nv_bfloat16*>(at);
-    at += round_up(dev_bytes, k_alignment);
-    return dev;
-  };
-  auto upload = [&](const Safetensors& map, const std::string& name, const TensorView& view,
-                    std::int64_t dst_rows, std::int64_t dst_cols, bool swap_row_halves) {
+  auto emit_tensor = [&](const Safetensors& map, const std::string& name, const TensorView& view,
+                         std::int64_t dst_rows, std::int64_t dst_cols, bool swap_row_halves) {
     const std::size_t sr = std::size_t(view.shape[0]), sc = std::size_t(view.shape[1]);
-    const std::size_t dst_n = std::size_t(dst_rows) * std::size_t(dst_cols), dev_bytes = dst_n * sizeof(__nv_bfloat16);
-    if (view.dtype == Dtype::bf16 && !swap_row_halves && sr == std::size_t(dst_rows) && sc == std::size_t(dst_cols)) {
-      if (uploader) batch.push_back({at, map.slice(view)});
-      else CUDA_CHECK(cudaMemcpyAsync(at, view.data, dev_bytes, cudaMemcpyHostToDevice, stream));
-      const auto* dev = reinterpret_cast<const __nv_bfloat16*>(at);
-      at += round_up(dev_bytes, k_alignment);
-      return dev;
-    }
-    return upload_vec(read_factor_host(map, name, view, dst_rows, dst_cols, swap_row_halves));
+    const std::size_t dev_bytes = std::size_t(dst_rows) * std::size_t(dst_cols) * sizeof(__nv_bfloat16);
+    if (view.dtype == Dtype::bf16 && !swap_row_halves && sr == std::size_t(dst_rows) && sc == std::size_t(dst_cols))
+      return emit_raw(map, view, dev_bytes);
+    return emit_vec(read_factor_host(map, name, view, dst_rows, dst_cols, swap_row_halves));
   };
   if (pack_branch(stack, apply, entries)) {
     for (const BranchGroup& g : collect_branch_groups(stack, entries)) {
       if (g.items.size() == 1) {
         const BranchItem& it = g.items[0];
-        factors.push_back({.a = upload(*it.map, it.a_name, *it.a, g.pad_rank, g.in_cols, false),
-                           .b = upload(*it.map, it.b_name, *it.b, g.out_rows, g.pad_rank, it.entry->swap_up_halves),
-                           .rank = g.pad_rank,
-                           .out_rows = g.out_rows,
-                           .scale = it.scale,
-                           .row_offset = g.row_offset});
+        factors.push_back({.a = emit_tensor(*it.map, it.a_name, *it.a, g.pad_rank, g.in_cols, false),
+                           .b = emit_tensor(*it.map, it.b_name, *it.b, g.out_rows, g.pad_rank, it.entry->swap_up_halves),
+                           .rank = g.pad_rank, .out_rows = g.out_rows, .scale = it.scale, .row_offset = g.row_offset});
       } else {
         std::vector<__nv_bfloat16> a_buf, b_buf;
         float scale = 1.f;
         build_group_host(g, a_buf, b_buf, scale);
-        factors.push_back({.a = upload_vec(std::move(a_buf)),
-                           .b = upload_vec(std::move(b_buf)),
-                           .rank = g.pad_rank,
-                           .out_rows = g.out_rows,
-                           .scale = scale,
-                           .row_offset = g.row_offset});
+        factors.push_back({.a = emit_vec(std::move(a_buf)), .b = emit_vec(std::move(b_buf)),
+                           .rank = g.pad_rank, .out_rows = g.out_rows, .scale = scale, .row_offset = g.row_offset});
       }
     }
-    if (uploader && !batch.empty()) uploader->upload_batch(batch, stream);
     return factors;
   }
   for_each_factor(stack, apply, entries,
                   [&](const Safetensors& map, const StackEntry& entry, const std::string& a_name, const TensorView& a,
                       const std::string& b_name, const TensorView& b, int pad_r, float scale) {
                     if (pad_r == 0) {
-                      factors.push_back({.out_rows = int(a.shape[0] * b.shape[0]),
-                                         .scale = scale, .row_offset = entry.row_offset,
-                                         .w1 = upload(map, a_name, a, a.shape[0], a.shape[1], false),
-                                         .w2 = upload(map, b_name, b, b.shape[0], b.shape[1], false),
+                      factors.push_back({.out_rows = int(a.shape[0] * b.shape[0]), .scale = scale,
+                                         .row_offset = entry.row_offset,
+                                         .w1 = emit_tensor(map, a_name, a, a.shape[0], a.shape[1], false),
+                                         .w2 = emit_tensor(map, b_name, b, b.shape[0], b.shape[1], false),
                                          .r1 = int(a.shape[0]), .c1 = int(a.shape[1]),
                                          .r2 = int(b.shape[0]), .c2 = int(b.shape[1]),
                                          .swap_kron_halves = entry.swap_up_halves});
                       return;
                     }
-                    factors.push_back({.a = upload(map, a_name, a, pad_r, a.shape[1], false),
-                                       .b = upload(map, b_name, b, b.shape[0], pad_r, entry.swap_up_halves),
-                                       .rank = pad_r,
-                                       .out_rows = int(b.shape[0]),
-                                       .scale = scale,
+                    factors.push_back({.a = emit_tensor(map, a_name, a, pad_r, a.shape[1], false),
+                                       .b = emit_tensor(map, b_name, b, b.shape[0], pad_r, entry.swap_up_halves),
+                                       .rank = pad_r, .out_rows = int(b.shape[0]), .scale = scale,
                                        .row_offset = entry.row_offset});
                   });
+  return factors;
+}
+
+}
+
+std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key, void* memory,
+                                  cudaStream_t stream, PinnedUploader* uploader) {
+  std::vector<DevCopy> batch;
+  std::vector<std::vector<__nv_bfloat16>> conv_bufs;
+  auto* at = static_cast<std::byte*>(memory);
+  auto step = [&](std::size_t bytes) {
+    auto* dev = reinterpret_cast<const __nv_bfloat16*>(at);
+    at += round_up(bytes, k_alignment);
+    return dev;
+  };
+  auto factors = emit_factors(
+      stack, apply, key,
+      [&](std::vector<__nv_bfloat16> vec) {
+        const std::size_t bytes = vec.size() * sizeof(__nv_bfloat16);
+        if (uploader) {
+          conv_bufs.push_back(std::move(vec));
+          batch.push_back({at, ByteSource{reinterpret_cast<const std::byte*>(conv_bufs.back().data()), bytes, nullptr, 0}});
+        } else {
+          CUDA_CHECK(cudaMemcpyAsync(at, vec.data(), bytes, cudaMemcpyHostToDevice, stream));
+        }
+        return step(bytes);
+      },
+      [&](const Safetensors& map, const TensorView& view, std::size_t bytes) {
+        if (uploader) batch.push_back({at, map.slice(view)});
+        else CUDA_CHECK(cudaMemcpyAsync(at, view.data, bytes, cudaMemcpyHostToDevice, stream));
+        return step(bytes);
+      });
   if (uploader && !batch.empty()) uploader->upload_batch(batch, stream);
   return factors;
 }
 
 std::vector<Factors> read_factors_host(const Stack& stack, Apply apply, std::string_view key, std::byte* host_dst,
                                        std::uintptr_t va_base, PinnedUploader* uploader) {
-  const auto entries = target_entries(stack, key);
-  std::vector<Factors> factors;
   std::vector<HostCopy> host_batch;
   std::size_t off = 0;
-  auto write_vec = [&](const std::vector<__nv_bfloat16>& vec) {
-    const std::size_t dev_bytes = vec.size() * sizeof(__nv_bfloat16);
-    if (dev_bytes > 0) std::memcpy(host_dst + off, vec.data(), dev_bytes);
-    const auto* dev = reinterpret_cast<const __nv_bfloat16*>(va_base + off);
-    off += round_up(dev_bytes, k_alignment);
+  auto step = [&](std::size_t bytes) {
+    auto* dev = reinterpret_cast<const __nv_bfloat16*>(va_base + off);
+    off += round_up(bytes, k_alignment);
     return dev;
   };
-  auto write_tensor = [&](const Safetensors& map, const std::string& name, const TensorView& view,
-                          std::int64_t dst_rows, std::int64_t dst_cols, bool swap_row_halves) {
-    const std::size_t sr = std::size_t(view.shape[0]), sc = std::size_t(view.shape[1]);
-    const std::size_t dst_n = std::size_t(dst_rows) * std::size_t(dst_cols), dev_bytes = dst_n * sizeof(__nv_bfloat16);
-    if (view.dtype == Dtype::bf16 && !swap_row_halves && sr == std::size_t(dst_rows) && sc == std::size_t(dst_cols)) {
-      if (uploader) host_batch.push_back({host_dst + off, map.slice(view)});
-      else if (dev_bytes > 0) std::memcpy(host_dst + off, view.data, dev_bytes);
-      const auto* dev = reinterpret_cast<const __nv_bfloat16*>(va_base + off);
-      off += round_up(dev_bytes, k_alignment);
-      return dev;
-    }
-    return write_vec(read_factor_host(map, name, view, dst_rows, dst_cols, swap_row_halves));
-  };
-  if (pack_branch(stack, apply, entries)) {
-    for (const BranchGroup& g : collect_branch_groups(stack, entries)) {
-      if (g.items.size() == 1) {
-        const BranchItem& it = g.items[0];
-        factors.push_back({.a = write_tensor(*it.map, it.a_name, *it.a, g.pad_rank, g.in_cols, false),
-                           .b = write_tensor(*it.map, it.b_name, *it.b, g.out_rows, g.pad_rank, it.entry->swap_up_halves),
-                           .rank = g.pad_rank,
-                           .out_rows = g.out_rows,
-                           .scale = it.scale,
-                           .row_offset = g.row_offset});
-      } else {
-        std::vector<__nv_bfloat16> a_buf, b_buf;
-        float scale = 1.f;
-        build_group_host(g, a_buf, b_buf, scale);
-        factors.push_back({.a = write_vec(a_buf),
-                           .b = write_vec(b_buf),
-                           .rank = g.pad_rank,
-                           .out_rows = g.out_rows,
-                           .scale = scale,
-                           .row_offset = g.row_offset});
-      }
-    }
-    if (uploader && !host_batch.empty()) uploader->read_host_batch(host_batch);
-    return factors;
-  }
-  for_each_factor(stack, apply, entries,
-                  [&](const Safetensors& map, const StackEntry& entry, const std::string& a_name, const TensorView& a,
-                      const std::string& b_name, const TensorView& b, int pad_r, float scale) {
-                    if (pad_r == 0) {
-                      factors.push_back({.out_rows = int(a.shape[0] * b.shape[0]),
-                                         .scale = scale, .row_offset = entry.row_offset,
-                                         .w1 = write_tensor(map, a_name, a, a.shape[0], a.shape[1], false),
-                                         .w2 = write_tensor(map, b_name, b, b.shape[0], b.shape[1], false),
-                                         .r1 = int(a.shape[0]), .c1 = int(a.shape[1]),
-                                         .r2 = int(b.shape[0]), .c2 = int(b.shape[1]),
-                                         .swap_kron_halves = entry.swap_up_halves});
-                      return;
-                    }
-                    factors.push_back({.a = write_tensor(map, a_name, a, pad_r, a.shape[1], false),
-                                       .b = write_tensor(map, b_name, b, b.shape[0], pad_r, entry.swap_up_halves),
-                                       .rank = pad_r,
-                                       .out_rows = int(b.shape[0]),
-                                       .scale = scale,
-                                       .row_offset = entry.row_offset});
-                  });
+  auto factors = emit_factors(
+      stack, apply, key,
+      [&](const std::vector<__nv_bfloat16>& vec) {
+        const std::size_t bytes = vec.size() * sizeof(__nv_bfloat16);
+        if (bytes > 0) std::memcpy(host_dst + off, vec.data(), bytes);
+        return step(bytes);
+      },
+      [&](const Safetensors& map, const TensorView& view, std::size_t bytes) {
+        if (uploader) host_batch.push_back({host_dst + off, map.slice(view)});
+        else if (bytes > 0) std::memcpy(host_dst + off, view.data, bytes);
+        return step(bytes);
+      });
   if (uploader && !host_batch.empty()) uploader->read_host_batch(host_batch);
   return factors;
 }
@@ -594,30 +548,24 @@ bool try_slice_factors(std::span<const Factors> src, int row_begin, int count, s
   if (count <= 0) return true;
   for (const Factors& f : src) {
     if (f.scale == 0.f) continue;
-    const int lo = std::max(row_begin, f.row_offset);
-    const int hi = std::min(row_begin + count, f.row_offset + f.out_rows);
+    const int lo = std::max(row_begin, f.row_offset), hi = std::min(row_begin + count, f.row_offset + f.out_rows);
     if (lo >= hi) continue;
-    const int rel_lo = lo - f.row_offset;
-    const int rel_len = hi - lo;
+    const int rel_lo = lo - f.row_offset, rel_len = hi - lo;
+    Factors sf = f;
+    sf.out_rows = rel_len;
+    sf.row_offset = lo - row_begin;
     if (f.w1 != nullptr) {
       if (f.swap_kron_halves || f.r2 <= 0 || (rel_lo % f.r2) != 0 || (rel_len % f.r2) != 0) {
         dst.clear();
         return false;
       }
-      Factors sf = f;
       sf.w1 = f.w1 + std::size_t(rel_lo / f.r2) * std::size_t(f.c1);
       sf.r1 = rel_len / f.r2;
-      sf.out_rows = rel_len;
-      sf.row_offset = lo - row_begin;
-      dst.push_back(sf);
     } else {
       if (f.rank <= 0 || !f.a || !f.b) continue;
-      Factors sf = f;
       sf.b = f.b + std::size_t(rel_lo) * std::size_t(f.rank);
-      sf.out_rows = rel_len;
-      sf.row_offset = lo - row_begin;
-      dst.push_back(sf);
     }
+    dst.push_back(sf);
   }
   return true;
 }

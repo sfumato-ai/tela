@@ -143,52 +143,24 @@ class Ring {
   class DualGuard {
    public:
     DualGuard() = default;
-    DualGuard(Ring* ring, int p0, const std::byte* a, int p1, const std::byte* b) noexcept
-        : first(a), second(b), ring_(ring), p0_(p0), p1_(p1) {}
-    DualGuard(const DualGuard&) = delete;
-    DualGuard& operator=(const DualGuard&) = delete;
     DualGuard(DualGuard&& o) noexcept
-        : first(std::exchange(o.first, nullptr)),
-          second(std::exchange(o.second, nullptr)),
-          ring_(std::exchange(o.ring_, nullptr)),
-          p0_(o.p0_),
-          p1_(o.p1_) {}
+        : first(std::exchange(o.first, nullptr)), second(std::exchange(o.second, nullptr)),
+          g1_(std::move(o.g1_)), g0_(std::move(o.g0_)) {}
     DualGuard& operator=(DualGuard&& o) noexcept {
       if (this != &o) {
-        if (ring_) {
-          ring_->release_nothrow(p0_);
-          ring_->release_nothrow(p1_);
-        }
+        g0_ = std::move(o.g0_);
+        g1_ = std::move(o.g1_);
         first = std::exchange(o.first, nullptr);
         second = std::exchange(o.second, nullptr);
-        ring_ = std::exchange(o.ring_, nullptr);
-        p0_ = o.p0_;
-        p1_ = o.p1_;
       }
       return *this;
     }
-    ~DualGuard() noexcept {
-      if (ring_) {
-        ring_->release_nothrow(p0_);
-        ring_->release_nothrow(p1_);
-      }
-    }
-
-    void release() {
-      if (Ring* r = std::exchange(ring_, nullptr)) {
-        first = second = nullptr;
-        r->release(p0_);
-        r->release(p1_);
-      }
-    }
-
-    const std::byte* first = nullptr;
-    const std::byte* second = nullptr;
-
+    void release() { first = second = nullptr; g0_.release(); g1_.release(); }
+    const std::byte *first = nullptr, *second = nullptr;
    private:
-    Ring* ring_ = nullptr;
-    int p0_ = -1;
-    int p1_ = -1;
+    friend class Ring;
+    DualGuard(Guard a, Guard b) noexcept : first(a.ptr), second(b.ptr), g1_(std::move(b)), g0_(std::move(a)) {}
+    Guard g1_, g0_;
   };
 
   Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader = nullptr);
@@ -200,13 +172,8 @@ class Ring {
   const std::byte* acquire(int piece);
   [[nodiscard]] Guard lease(int piece) { return Guard(this, piece, acquire(piece)); }
   [[nodiscard]] DualGuard lease_pair(int p0, int p1) {
-    const std::byte* a = acquire(p0);
-    try {
-      return DualGuard(this, p0, a, p1, acquire(p1));
-    } catch (...) {
-      release_nothrow(p0);
-      throw;
-    }
+    Guard g0 = lease(p0);
+    return DualGuard(std::move(g0), lease(p1));
   }
   void release(int piece);
   void release_nothrow(int piece) noexcept;

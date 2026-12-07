@@ -31,19 +31,6 @@ using test_gpu::DeviceBuf;
 using test_gpu::Rng;
 using test_gpu::sz;
 
-double rel_l2_bf16(const std::vector<__nv_bfloat16>& a, const std::vector<__nv_bfloat16>& b) {
-  require(a.size() == b.size(), "size mismatch");
-  double diff = 0.0, norm = 0.0;
-  for (std::size_t i = 0; i < a.size(); ++i) {
-    const double va = __bfloat162float(a[i]);
-    const double vb = __bfloat162float(b[i]);
-    const double d = va - vb;
-    diff += d * d;
-    norm += vb * vb;
-  }
-  return norm > 0.0 ? std::sqrt(diff / norm) : std::sqrt(diff);
-}
-
 struct LinearFixture {
   linear::Format fmt;
   linear::Path path;
@@ -211,7 +198,7 @@ void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t s
             }
           }
         }
-        const double err = rel_l2_bf16(h_got, h_ref);
+        const double err = test_gpu::rel_l2(h_got, h_ref);
         std::printf("  [PASS] linear_slice %s+%s G=%d -> rel_l2=%.9f\n", cb.name, bname, g_cnt, err);
         require(err == 0.0, std::string("linear slice mismatch for ") + cb.name + "+" + bname);
       }
@@ -315,21 +302,15 @@ void check_attn_paths_and_caches(Rng& rng, const gpu::Facts& facts, cudaStream_t
     for (int g_cnt : {2, 4}) {
       run_dense_pass(1, false, rc_ref, d_out_ref, d_stats_ref);
       run_dense_pass(g_cnt, false, rc_grp, d_out_grp, d_stats_grp);
-      std::vector<__nv_bfloat16> o1(sz(k_rows, k_inner)), o2(sz(k_rows, k_inner));
-      CUDA_CHECK(cudaMemcpy(o1.data(), d_out_ref.ptr, o1.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
-      CUDA_CHECK(cudaMemcpy(o2.data(), d_out_grp.ptr, o2.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
-      const double e_store = rel_l2_bf16(o2, o1);
+      const double e_store = test_gpu::rel_l2(d_out_grp.download(), d_out_ref.download());
       require(e_store == 0.0, "Dense store-step head_groups must be bit-exact");
 
       rc_ref.begin_load_step(stream);
       rc_grp.begin_load_step(stream);
       run_dense_pass(1, true, rc_ref, d_out_ref, d_stats_ref);
       run_dense_pass(g_cnt, true, rc_grp, d_out_grp, d_stats_grp);
-      o1.resize(sz(k_active, k_inner));
-      o2.resize(sz(k_active, k_inner));
-      CUDA_CHECK(cudaMemcpy(o1.data(), d_out_ref.ptr, o1.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
-      CUDA_CHECK(cudaMemcpy(o2.data(), d_out_grp.ptr, o2.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
-      const double e_load = rel_l2_bf16(o2, o1);
+      const double e_load = test_gpu::rel_l2(d_out_grp.download(sz(k_active, k_inner)),
+                                             d_out_ref.download(sz(k_active, k_inner)));
       require(e_load == 0.0, "Dense reuse-load-step head_groups must be bit-exact");
       std::printf("  [PASS] Dense path=%d G=%d store=%.9f reuse_load=%.9f\n", int(path), g_cnt, e_store, e_load);
     }
@@ -392,14 +373,14 @@ void check_attn_paths_and_caches(Rng& rng, const gpu::Facts& facts, cudaStream_t
         std::vector<__nv_bfloat16> o1(sz(k_rows, k_inner)), o2(sz(k_rows, k_inner));
         CUDA_CHECK(cudaMemcpy(o1.data(), d_out_ref.ptr, o1.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(o2.data(), d_out_grp.ptr, o2.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
-        const double e_even = rel_l2_bf16(o2, o1);
+        const double e_even = test_gpu::rel_l2(o2, o1);
         require(e_even == 0.0, "Spark even-step head_groups must be bit-exact");
 
         run_spark_pass(1, true, rb_ref, d_qperm_ref, d_kperm_ref, d_out_ref, d_stats_ref);
         run_spark_pass(g_cnt, true, rb_grp, d_qperm_grp, d_kperm_grp, d_out_grp, d_stats_grp);
         CUDA_CHECK(cudaMemcpy(o1.data(), d_out_ref.ptr, o1.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(o2.data(), d_out_grp.ptr, o2.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
-        const double e_odd = rel_l2_bf16(o2, o1);
+        const double e_odd = test_gpu::rel_l2(o2, o1);
         require(e_odd == 0.0, "Spark odd-step ReblockCache head_groups must be bit-exact");
         std::printf("  [PASS] Spark path=%d G=%d even=%.9f odd=%.9f\n", int(path), g_cnt, e_even, e_odd);
       }

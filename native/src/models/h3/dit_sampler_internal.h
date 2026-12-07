@@ -51,7 +51,6 @@ struct DitScratchBytes {
   int swiglu_chunk = mlp_rows;
   int qkv_chunk = 0;
   int head_groups = 1;
-  int out_chunk = 0;
   bool needs_full_y = false;
 };
 

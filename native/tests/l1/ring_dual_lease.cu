@@ -78,14 +78,20 @@ void check_multi_block_dual_lease() {
   }
 }
 
-void check_exception_inside_scope_fifo_unwind() {
-  h3::Pinned host(8 * k_slot_bytes);
-  const Pieces pieces = make_pieces(host, 6);
+struct RingFixture {
+  h3::Pinned host;
+  Pieces pieces;
   h3::Arena arena;
-  arena.resize(2 * k_slot_bytes);
-  auto stream = h3::gpu::Stream::create(false, true);
+  h3::gpu::Stream stream;
+  explicit RingFixture(int n) : host(8 * k_slot_bytes), pieces(make_pieces(host, n)), stream(false, true) {
+    arena.resize(2 * k_slot_bytes);
+  }
+  Ring make_ring() { return Ring(pieces, 2, static_cast<std::byte*>(arena.at(0)), stream); }
+};
 
-  Ring ring(pieces, 2, static_cast<std::byte*>(arena.at(0)), stream);
+void check_exception_inside_scope_fifo_unwind() {
+  RingFixture fx(6);
+  Ring ring = fx.make_ring();
   bool caught = false;
   try {
     auto g = ring.lease_pair(0, 1);
@@ -106,13 +112,8 @@ void check_exception_inside_scope_fifo_unwind() {
 }
 
 void check_partial_acquire_rollback() {
-  h3::Pinned host(8 * k_slot_bytes);
-  const Pieces pieces = make_pieces(host, 3);
-  h3::Arena arena;
-  arena.resize(2 * k_slot_bytes);
-  auto stream = h3::gpu::Stream::create(false, true);
-
-  Ring ring(pieces, 2, static_cast<std::byte*>(arena.at(0)), stream);
+  RingFixture fx(3);
+  Ring ring = fx.make_ring();
   bool threw = false;
   try {
     auto bad = ring.lease_pair(0, 99);

@@ -183,7 +183,6 @@ struct Buffers {
   int swiglu_chunk = mlp_rows;
   int qkv_chunk = 0;
   int head_groups = 1;
-  int out_chunk = 0;
   RingMode ring_mode = RingMode::none;
   bool branch_streamed = false;
   bool skip_reuse = false;

@@ -208,19 +208,18 @@ void post_ref_fc2(void* raw, int row_begin, nn::Tensor<__nv_bfloat16> out, const
                          stream, in_kind);
 }
 
+template <class T>
+T* shift_ptr(T* ptr, std::intptr_t delta) noexcept {
+  return ptr ? reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(ptr) + delta) : nullptr;
+}
+
 std::span<const lora::Factors> rebase_branch_span(std::span<const lora::Factors> src, std::uintptr_t old_base,
                                                   std::uintptr_t new_base, std::vector<lora::Factors>& dst) {
   if (src.empty()) return {};
-  const std::intptr_t delta = std::intptr_t(new_base) - std::intptr_t(old_base);
-  auto shift = [delta]<class T>(T* ptr) -> T* {
-    return ptr ? reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(ptr) + delta) : nullptr;
-  };
+  const std::intptr_t d = std::intptr_t(new_base) - std::intptr_t(old_base);
   const std::size_t begin = dst.size();
   for (lora::Factors f : src) {
-    f.a = shift(f.a);
-    f.b = shift(f.b);
-    f.w1 = shift(f.w1);
-    f.w2 = shift(f.w2);
+    f.a = shift_ptr(f.a, d); f.b = shift_ptr(f.b, d); f.w1 = shift_ptr(f.w1, d); f.w2 = shift_ptr(f.w2, d);
     dst.push_back(f);
   }
   return {dst.data() + begin, src.size()};
@@ -276,14 +275,13 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
   }
 
   perf::state().qkv_chunk.hit(true);
-  std::vector<lora::Factors> br_q, br_k, br_v;
+  std::array<std::vector<lora::Factors>, 3> br_sub;
   const attn::Shape dense_shape = attn::pick_shape(precision.dense, gpu::device(model.profile.facts));
   const auto* dense_order = is_dense ? static_cast<const std::int32_t*>(b.plan_state) : nullptr;
   const auto* dense_inv = is_dense ? (dense_order + std::size_t(heads) * total_rows) : nullptr;
 
   for (int g = 0; g < G; ++g) {
-    const int h0 = g * g_heads;
-    const int d0 = h0 * head_dim;
+    const int h0 = g * g_heads, d0 = h0 * head_dim;
     nn::Ctx g_ac = nn::Ctx::over(b.attn_scratch, b.attn_scratch_bytes, stream, g == 0 ? ac.tap : nn::Tap{},
                                  g == 0 && ac.record_perf);
     auto attn_ws = g_ac.alloc_ws(b.attn_ws_bytes);
@@ -292,20 +290,15 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
     float* g_v_next = b.qkv_v_peak_next + std::size_t(h0) * attn::head_dim;
     __nv_bfloat16* g_out = b.attn + std::size_t(h0) * attn::head_dim;
 
-    nn::Linear q_lin{}, k_lin{}, v_lin{};
+    std::array<nn::Linear, 3> qkv_sub{};
     if (G > 1) {
-      if (qkv_lin.has_branch()) {
-        if (!lora::try_slice_factors(qkv_lin.branch, d0, g_dim, br_q) ||
-            !lora::try_slice_factors(qkv_lin.branch, k_inner + d0, g_dim, br_k) ||
-            !lora::try_slice_factors(qkv_lin.branch, 2 * k_inner + d0, g_dim, br_v))
+      for (int p = 0; p < 3; ++p) {
+        const int row0 = p * k_inner + d0;
+        if (qkv_lin.has_branch() && !lora::try_slice_factors(qkv_lin.branch, row0, g_dim, br_sub[p]))
           throw std::logic_error("run_qkv_chunked_attn: unslicable branch factor with head_groups > 1");
+        qkv_sub[p] = make_linear(linear::slice_rows(qkv_lin.w, precision.weights, row0, g_dim),
+                                 precision.weights, precision.linear, br_sub[p]);
       }
-      q_lin = make_linear(linear::slice_rows(qkv_lin.w, precision.weights, d0, g_dim),
-                          precision.weights, precision.linear, br_q);
-      k_lin = make_linear(linear::slice_rows(qkv_lin.w, precision.weights, k_inner + d0, g_dim),
-                          precision.weights, precision.linear, br_k);
-      v_lin = make_linear(linear::slice_rows(qkv_lin.w, precision.weights, 2 * k_inner + d0, g_dim),
-                          precision.weights, precision.linear, br_v);
     }
 
     auto feed_chunks = [&](auto&& consume_chunk, auto&& consume_tail) {
@@ -320,13 +313,12 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
           view = attn::chunked::QkvChunkView::interleaved(qkv.data, heads);
         } else {
           const nn::CodedTensor xq = qkv_lin.quantize_norm(g_ac, norm1, h, r0, len, qkv_hooks.tap_slot);
-          auto q_g = g_ac.alloc<__nv_bfloat16>(len, g_dim);
-          auto k_g = g_ac.alloc<__nv_bfloat16>(len, g_dim);
-          auto v_g = g_ac.alloc<__nv_bfloat16>(len, g_dim);
-          q_lin.forward_coded(g_ac, xq, q_g);
-          k_lin.forward_coded(g_ac, xq, k_g);
-          v_lin.forward_coded(g_ac, xq, v_g);
-          view = attn::chunked::QkvChunkView::planar(q_g.data, k_g.data, v_g.data, g_heads);
+          std::array<nn::Tensor<__nv_bfloat16>, 3> parts;
+          for (int p = 0; p < 3; ++p) {
+            parts[p] = g_ac.alloc<__nv_bfloat16>(len, g_dim);
+            qkv_sub[p].forward_coded(g_ac, xq, parts[p]);
+          }
+          view = attn::chunked::QkvChunkView::planar(parts[0].data, parts[1].data, parts[2].data, g_heads);
         }
         if (reuse_store)
           attn::chunked::extract_reuse_kv_chunk(view, block.k_norm, b.rope, eps, r0, len, tail_begin, total_rows,
@@ -596,7 +588,6 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
   out.needs_full_y = !fuse_gate;
   out.qkv_chunk = fused_quant ? mode.qkv_chunk : 0;
   out.head_groups = (out.qkv_chunk > 0 && fused_quant) ? std::max(1, mode.head_groups) : 1;
-  out.out_chunk = out.qkv_chunk;
   out.swiglu_chunk = fused_quant ? std::min(rows, model.profile.facts.l2 >= (32ull << 20) ? 6144 : 8192)
                                  : std::min(mlp_rows, rows);
   if (out.qkv_chunk > 0) out.swiglu_chunk = std::min(out.swiglu_chunk, out.qkv_chunk);
@@ -695,7 +686,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
     });
     scoped(oc, [&] {
       nn::Linear out_lin = make_linear(sized_weight(blk.out, hidden, k_inner), format, lin_path, blk.branch[1]);
-      out_lin.chunk_rows = out.out_chunk;
+      out_lin.chunk_rows = out.qkv_chunk;
       if (fuse_gate) out_lin.add_to(oc, attn_full, gate);
       else out_lin.forward(oc, attn_full, h_full);
     });
@@ -877,24 +868,20 @@ Modulation assign_modulation(const Request& request, float sigma, float diff_thr
 }
 
 linear::Weight rebase_linear(linear::Weight w, std::uintptr_t old_base, std::uintptr_t new_base) {
-  const std::intptr_t delta = std::intptr_t(new_base) - std::intptr_t(old_base);
-  auto shift = [delta]<class T>(T* ptr) -> T* {
-    return ptr ? reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(ptr) + delta) : nullptr;
-  };
-  w.codes = shift(w.codes); w.scale = shift(w.scale); w.bias = shift(w.bias); w.w_scale = shift(w.w_scale);
-  w.block_scale = shift(w.block_scale); w.lora_up = shift(w.lora_up); w.lora_down = shift(w.lora_down);
-  w.smooth_scale = shift(w.smooth_scale);
+  const std::intptr_t d = std::intptr_t(new_base) - std::intptr_t(old_base);
+  w.codes = shift_ptr(w.codes, d); w.scale = shift_ptr(w.scale, d); w.bias = shift_ptr(w.bias, d);
+  w.w_scale = shift_ptr(w.w_scale, d); w.block_scale = shift_ptr(w.block_scale, d);
+  w.lora_up = shift_ptr(w.lora_up, d); w.lora_down = shift_ptr(w.lora_down, d);
+  w.smooth_scale = shift_ptr(w.smooth_scale, d);
   return w;
 }
 
 Block rebase_block_header(const Block& src, std::uintptr_t old_base, std::uintptr_t new_base) {
-  const std::intptr_t delta = std::intptr_t(new_base) - std::intptr_t(old_base);
-  auto shift = [delta]<class T>(T* ptr) -> T* {
-    return ptr ? reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(ptr) + delta) : nullptr;
-  };
+  const std::intptr_t d = std::intptr_t(new_base) - std::intptr_t(old_base);
   Block dst = src;
-  dst.norm1 = shift(src.norm1); dst.norm2 = shift(src.norm2); dst.q_norm = shift(src.q_norm); dst.k_norm = shift(src.k_norm);
-  dst.adaln = shift(src.adaln); dst.adaln_bias = shift(src.adaln_bias);
+  dst.norm1 = shift_ptr(src.norm1, d); dst.norm2 = shift_ptr(src.norm2, d);
+  dst.q_norm = shift_ptr(src.q_norm, d); dst.k_norm = shift_ptr(src.k_norm, d);
+  dst.adaln = shift_ptr(src.adaln, d); dst.adaln_bias = shift_ptr(src.adaln_bias, d);
   return dst;
 }
 
@@ -935,20 +922,23 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   const std::uintptr_t br_old = model.branch_heap.base_address() + w.branch_block_offset[at.block];
 
   Block block = block_in;
+  auto bind_slot = [&](int j, linear::Weight& dst, const linear::Weight& src, const std::byte* base,
+                       std::size_t lin_off) {
+    dst = rebase_linear(src, blk_old + sp.linear_offset[j], std::uintptr_t(base) + lin_off);
+    if (b.branch_streamed && sp.branch_bytes[j] > 0) {
+      const std::size_t br_off = round_up(lin_off + sp.linear_bytes[j], std::size_t(256));
+      block.branch[j] = rebase_branch_span(block_in.branch[j], br_old + sp.branch_offset[j],
+                                           std::uintptr_t(base) + br_off, model.branch_rebase_buf);
+    }
+  };
   Ring::Guard g0;
   if (linear_ring) {
     if (!b.block_hdr_stage) throw std::logic_error("run_block: block_hdr_stage not prepared for linear_2slot");
     g0 = linear_ring->lease(linear_p_base + 0);
     CUDA_CHECK(cudaMemcpyAsync(b.block_hdr_stage, g0.ptr, sp.header_bytes, cudaMemcpyDeviceToDevice, stream));
     block = rebase_block_header(block_in, blk_old, std::uintptr_t(b.block_hdr_stage));
-    const std::size_t qkv_off = round_up(sp.header_bytes, std::size_t(256));
-    block.qkv = rebase_linear(block_in.qkv, blk_old + sp.linear_offset[0], std::uintptr_t(g0.ptr) + qkv_off);
-    if (b.branch_streamed && sp.branch_bytes[0] > 0) {
-      model.branch_rebase_buf.clear();
-      const std::size_t br_off = round_up(qkv_off + sp.linear_bytes[0], std::size_t(256));
-      block.branch[0] = rebase_branch_span(block_in.branch[0], br_old + sp.branch_offset[0],
-                                           std::uintptr_t(g0.ptr) + br_off, model.branch_rebase_buf);
-    }
+    model.branch_rebase_buf.clear();
+    bind_slot(0, block.qkv, block_in.qkv, g0.ptr, round_up(sp.header_bytes, std::size_t(256)));
   }
 
   constexpr int stride = 6 * hidden;
@@ -999,16 +989,11 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
     Ring::Guard g1;
     if (linear_ring) {
       g1 = linear_ring->lease(linear_p_base + 1);
-      block.out = rebase_linear(block_in.out, blk_old + sp.linear_offset[1], std::uintptr_t(g1.ptr));
-      if (b.branch_streamed && sp.branch_bytes[1] > 0) {
-        model.branch_rebase_buf.clear();
-        const std::size_t br_off = round_up(sp.linear_bytes[1], std::size_t(256));
-        block.branch[1] = rebase_branch_span(block_in.branch[1], br_old + sp.branch_offset[1],
-                                             std::uintptr_t(g1.ptr) + br_off, model.branch_rebase_buf);
-      }
+      model.branch_rebase_buf.clear();
+      bind_slot(1, block.out, block_in.out, g1.ptr, 0);
     }
     nn::Linear out_lin = make_linear(block.out, precision.weights, precision.linear, block.branch[1]);
-    out_lin.chunk_rows = b.out_chunk;
+    out_lin.chunk_rows = b.qkv_chunk;
     const nn::LinearHooks out_hooks{.tap_slot = 1, .post = ref_active ? &post_ref_out : nullptr,
                                     .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
     perf::Range nvtx_lin("linear");
@@ -1025,21 +1010,9 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
     Ring::DualGuard g23;
     if (linear_ring) {
       g23 = linear_ring->lease_pair(linear_p_base + 2, linear_p_base + 3);
-      block.fc1 = rebase_linear(block_in.fc1, blk_old + sp.linear_offset[2], std::uintptr_t(g23.first));
-      block.fc2 = rebase_linear(block_in.fc2, blk_old + sp.linear_offset[3], std::uintptr_t(g23.second));
-      if (b.branch_streamed) {
-        model.branch_rebase_buf.clear();
-        if (sp.branch_bytes[2] > 0) {
-          const std::size_t br2 = round_up(sp.linear_bytes[2], std::size_t(256));
-          block.branch[2] = rebase_branch_span(block_in.branch[2], br_old + sp.branch_offset[2],
-                                               std::uintptr_t(g23.first) + br2, model.branch_rebase_buf);
-        }
-        if (sp.branch_bytes[3] > 0) {
-          const std::size_t br3 = round_up(sp.linear_bytes[3], std::size_t(256));
-          block.branch[3] = rebase_branch_span(block_in.branch[3], br_old + sp.branch_offset[3],
-                                               std::uintptr_t(g23.second) + br3, model.branch_rebase_buf);
-        }
-      }
+      model.branch_rebase_buf.clear();
+      bind_slot(2, block.fc1, block_in.fc1, g23.first, 0);
+      bind_slot(3, block.fc2, block_in.fc2, g23.second, 0);
     }
     const nn::Mlp mlp = make_mlp(block.fc1, block.fc2, precision.weights, precision.linear, block.branch[2],
                                  block.branch[3], b.swiglu_chunk);
