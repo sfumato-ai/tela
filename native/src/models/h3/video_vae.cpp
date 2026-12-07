@@ -193,7 +193,7 @@ ChunkFrames chunk_frames(int ch, int z_t) {
 }
 
 struct DecodePlan {
-  bool single_tile = false, still = false, incremental_blend = false;
+  bool single_tile = false, still = false, blend_per_batch = false;
   int t = 0, h_lat = 0, w_lat = 0, H = 0, W = 0;
   Tiles ty, tx;
   int ny = 1, nx = 1, total_tiles = 1, th = 0, tw = 0, th_lat = 0, tw_lat = 0;
@@ -203,11 +203,11 @@ struct DecodePlan {
 
 DecodePlan make_decode_plan(int t, int h_lat, int w_lat, bool single_tile = false,
                             int tile_batch_max = k_max_tile_batch, int ff_slice_max = k_ff_tile_slice,
-                            bool incremental_blend = false) {
+                            bool blend_per_batch = false) {
   if (t <= 0 || h_lat <= 0 || w_lat <= 0) throw std::invalid_argument("vae decoder: invalid latent shape");
   DecodePlan p;
   p.single_tile = single_tile;
-  p.incremental_blend = !single_tile && incremental_blend;
+  p.blend_per_batch = !single_tile && blend_per_batch;
   p.t = t;
   p.h_lat = h_lat;
   p.w_lat = w_lat;
@@ -285,7 +285,7 @@ PersistentDecode carve_persistent(nn::Ctx& c, const DecodePlan& p, std::size_t s
     s.dev_mean = c.alloc<float>(k_latent_channels, 1).data;
     s.dev_std = c.alloc<float>(k_latent_channels, 1).data;
     s.dev_latent = c.alloc<float>(k_latent_channels * p.T_chunk, p.h_lat * p.w_lat).data;
-    const int px_tiles = p.incremental_blend ? p.B_max : p.total_tiles;
+    const int px_tiles = p.blend_per_batch ? p.B_max : p.total_tiles;
     s.dev_tiles_px = static_cast<__half*>(
         c.alloc_ws(std::size_t(px_tiles) * p.kept_max * k_rgb_channels * p.th * p.tw * sizeof(__half)).data);
   }
@@ -597,7 +597,7 @@ std::size_t measure_decode(const DecodePlan& p, std::size_t static_bytes, std::s
                   p.T_chunk, p.th_lat, p.tw_lat, !p.single_tile, p.kept_max, nullptr,
                   p.single_tile ? &dummy_tap : nullptr);
   };
-  if (!p.single_tile && p.incremental_blend) {
+  if (!p.single_tile && p.blend_per_batch) {
     auto blend_scope = c.scope();
     carve_blend_buffers(c, p);
     run_vit();
@@ -631,8 +631,8 @@ DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t stati
   const std::size_t cap_bytes = limit_bytes;
   std::vector<DecodeChoice> choices;
   std::vector<vram::Option> opts;
-  auto add_cfg = [&](bool resident, int b_lim, int ff_lim, bool inc_blend) {
-    const DecodePlan p = make_decode_plan(t, h_lat, w_lat, false, b_lim, ff_lim, inc_blend);
+  auto add_cfg = [&](bool resident, int b_lim, int ff_lim, bool blend_per_batch) {
+    const DecodePlan p = make_decode_plan(t, h_lat, w_lat, false, b_lim, ff_lim, blend_per_batch);
     const std::size_t bytes = measure_decode(p, static_bytes, slot_bytes, resident, precision, need_f32);
     opts.push_back({.workspace_bytes = bytes, .extra_ms = double(opts.size())});
     choices.push_back({p, resident, bytes});
@@ -878,22 +878,22 @@ struct Decoder::Impl {
 
     const std::size_t tile_px_elems = std::size_t(kept_count) * k_rgb_channels * p.th * p.tw;
     auto blend_scope = c.scope();
-    BlendBuffers bb = p.incremental_blend ? carve_blend_buffers(c, p) : BlendBuffers{};
+    BlendBuffers bb = p.blend_per_batch ? carve_blend_buffers(c, p) : BlendBuffers{};
     __half *strip = bb.strip_a.data, *new_strip = bb.strip_b.data;
     int out_y = 0, out_x = 0;
     for (int tg = 0; tg < p.total_tiles; tg += p.B_max, ++st.pass_idx) {
       const int B = std::min(p.B_max, p.total_tiles - tg);
       launch_denorm_pack_tiles(pers.dev_latent, pers.dev_mean, pers.dev_std, pers.dev_tile_yx + tg * 2, B, t_slice, 0,
                                ct, h_lat, w_lat, p.th_lat, p.tw_lat, pers.dev_z, c.stream);
-      __half* tile_out = pers.dev_tiles_px + (p.incremental_blend ? 0 : std::size_t(tg) * tile_px_elems);
+      __half* tile_out = pers.dev_tiles_px + (p.blend_per_batch ? 0 : std::size_t(tg) * tile_px_elems);
       run_vit_batch(c, st.ring, st.layer_ready, precision, st.pass_idx, pers, static_bytes, slot_bytes, B, p.ff_slice,
                     p.attn_batch, ct, p.th_lat, p.tw_lat, true, kept_count, tile_out, nullptr);
-      if (p.incremental_blend)
+      if (p.blend_per_batch)
         blend_tiles_2d(p.ty, p.tx, p.th, p.tw, p.H, p.W, kept_count * k_rgb_channels, bb.canvas.data, bb.left.data,
                        strip, new_strip, out_y, out_x, tile_out, tg, B, c.stream);
     }
     if (ch == 0) st.ensure_out_u8();
-    if (!p.incremental_blend) {
+    if (!p.blend_per_batch) {
       bb = carve_blend_buffers(c, p);
       strip = bb.strip_a.data;
       new_strip = bb.strip_b.data;

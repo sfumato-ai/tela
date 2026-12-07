@@ -31,7 +31,7 @@ std::filesystem::path find_video_vae() {
 }
 
 int main() {
-  return test_gpu::run("vae_incremental_blend", [] {
+  return test_gpu::run("vae_blend_per_batch", [] {
     const std::filesystem::path vae_path = find_video_vae();
     if (vae_path.empty()) throw check::Skip{"video VAE checkpoint not found"};
 
@@ -51,25 +51,25 @@ int main() {
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     dec->set_vram_budget(std::size_t(1900) << 20);
-    const std::size_t scratch_inc = dec->scratch_bytes(t, h, w);
-    std::printf("  VAE 1080p scratch: full=%.1f MiB, incremental=%.1f MiB\n",
-                double(scratch_full) / (1024.0 * 1024.0), double(scratch_inc) / (1024.0 * 1024.0));
-    require(scratch_inc < scratch_full, "incremental_blend must strictly reduce scratch_bytes()");
+    const std::size_t scratch_batched = dec->scratch_bytes(t, h, w);
+    std::printf("  VAE 1080p scratch: full=%.1f MiB, blend_per_batch=%.1f MiB\n",
+                double(scratch_full) / (1024.0 * 1024.0), double(scratch_batched) / (1024.0 * 1024.0));
+    require(scratch_batched < scratch_full, "blend_per_batch must strictly reduce scratch_bytes()");
 
     arena.release();
-    arena.resize(scratch_inc);
-    const std::vector<std::uint8_t> rgb_inc = dec->decode(h_lat.data(), t, h, w, arena.at(0), scratch_inc, stream);
+    arena.resize(scratch_batched);
+    const std::vector<std::uint8_t> rgb_batched = dec->decode(h_lat.data(), t, h, w, arena.at(0), scratch_batched, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    require(rgb_full.size() == rgb_inc.size() && !rgb_full.empty(), "decoded frame size mismatch");
+    require(rgb_full.size() == rgb_batched.size() && !rgb_full.empty(), "decoded frame size mismatch");
     int max_abs_u8 = 0;
     for (std::size_t i = 0; i < rgb_full.size(); ++i)
-      max_abs_u8 = std::max(max_abs_u8, std::abs(int(rgb_full[i]) - int(rgb_inc[i])));
-    std::printf("  [PASS] VAE incremental_blend max_abs_u8=%d\n", max_abs_u8);
-    require(max_abs_u8 == 0, "incremental_blend must be bit-exact (max_abs_u8 == 0)");
+      max_abs_u8 = std::max(max_abs_u8, std::abs(int(rgb_full[i]) - int(rgb_batched[i])));
+    std::printf("  [PASS] VAE blend_per_batch max_abs_u8=%d\n", max_abs_u8);
+    require(max_abs_u8 == 0, "blend_per_batch must be bit-exact (max_abs_u8 == 0)");
 
     arena.release();
     }
-    vram.check_clean("vae_incremental_blend");
+    vram.check_clean("vae_blend_per_batch");
   });
 }

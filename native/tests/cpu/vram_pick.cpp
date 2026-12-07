@@ -117,7 +117,7 @@ void check_qwen3vl_and_vae_empty_blocks() {
       {.fixed_bytes = 0, .workspace_bytes = 780 * MiB, .ring_bytes = 0, .extra_ms = 1.0},
   };
   const vram::Pick v = vram::pick(900 * MiB, {}, vae_opts, 24.0, 0.0);
-  require(v.index == 1, "Video VAE must pick incremental_blend when full buffer exceeds budget");
+  require(v.index == 1, "Video VAE must pick blend_per_batch when full buffer exceeds budget");
 }
 
 void check_boundaries_and_tiebreak() {
