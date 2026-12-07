@@ -36,7 +36,7 @@ __device__ __forceinline__ __half quantize_store_lane(
   if constexpr (ActS8) {
     const uint2 pk = quantize_group_s8_pack<GroupSize, ApplyNorm>(v, s_h);
     if (valid) {
-      l2::st8<l2::Evict::first>(q_codes + std::size_t(row) * cols + col, pk, l2::policy<l2::Evict::first>());
+      l2::store_u32x2_cs(q_codes + std::size_t(row) * cols + col, pk);
     }
   } else {
     float vn[8];
@@ -315,17 +315,16 @@ __global__ void __launch_bounds__(256, 3)
   }
 }
 
-// Reuses one 32x256 L_down SMEM stage across 2x16-row tiles (24.6 KB SMEM, 4 CTAs/SM, 0 spills).
 template <bool ActS8, bool HasNorm, bool HasResidual, bool EmitNorm = false>
-__global__ void __launch_bounds__(256, 4)
+__global__ void __launch_bounds__(256, 3)
     fused_q256_lora_down_r32_kernel(__nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,
                                     const __nv_bfloat16* __restrict__ l_down,
                                     std::conditional_t<ActS8, std::int8_t, std::uint8_t>* __restrict__ q_x,
                                     __half* __restrict__ s_x, __nv_bfloat16* __restrict__ t_out, NormArgs norm_a,
                                     int begin, int rows, int cols, int scale_stride,
                                     __nv_bfloat16* __restrict__ norm_out = nullptr) {
-  constexpr int kInner = 1;
-  constexpr int kOuter = HasNorm ? 1 : 2;
+  constexpr int kInner = 2;
+  constexpr int kOuter = 1;
   constexpr int kTileM = 16, kStepM = kTileM * kInner, kBMQ = kStepM * kOuter, kR = 32, kBKQ = 256;
   const int bm = int(blockIdx.x) * kBMQ;
   if (bm >= rows) return;
@@ -341,65 +340,74 @@ __global__ void __launch_bounds__(256, 4)
   __shared__ __nv_bfloat16 sL[4][kR * 64];
   __shared__ __half sSc[kStepM];
 
-  float inv_rms_row[2] = {0.f, 0.f};
-  std::size_t mod_off_row[2] = {0, 0};
+  float inv_rms_row[kInner][2];
+  int mod_idx_row[kInner][2];
   if constexpr (HasNorm) {
-    const int lr0 = wid, lr1 = wid + 8;
-    const bool v0 = (bm + lr0 < rows);
-    const bool v1 = (bm + lr1 < rows);
-    const int row0 = begin + (v0 ? (bm + lr0) : 0);
-    const int row1 = begin + (v1 ? (bm + lr1) : 0);
-    const std::size_t roff0 = std::size_t(row0) * cols;
-    const std::size_t roff1 = std::size_t(row1) * cols;
-    if (v0) mod_off_row[0] = std::size_t(norm::find_mod(norm_a.ranges, norm_a.count, norm_a.row_mod, row0)) * norm_a.stride;
-    if (v1) mod_off_row[1] = std::size_t(norm::find_mod(norm_a.ranges, norm_a.count, norm_a.row_mod, row1)) * norm_a.stride;
-
-    float sum0 = 0.f, sum1 = 0.f;
-    for (int g = 0; g < num_g; ++g) {
-      const int col = g * kBKQ + lane * 8;
-      const std::uint64_t pf = l2::policy<l2::Evict::first>();
-      uint4 raw0 = v0 ? l2::ld_rw<l2::Evict::first>(x + roff0 + col, pf) : make_uint4(0, 0, 0, 0);
-      uint4 raw1 = v1 ? l2::ld_rw<l2::Evict::first>(x + roff1 + col, pf) : make_uint4(0, 0, 0, 0);
-      if (v0) {
-        float vf[8];
-        unpack_bf16(raw0, vf);
-        if constexpr (HasResidual) {
-          float yv[8], gv[8];
-          unpack_bf16(l2::ld_stream<l2::Evict::first>(norm_a.y + roff0 + col, pf), yv);
-          load_floats8(norm_a.gate + mod_off_row[0] + col, gv);
+    const std::uint64_t pf = l2::policy<l2::Evict::first>();
+    const std::uint64_t pl = l2::policy<l2::Evict::last>();
 #pragma unroll
-          for (int j = 0; j < 8; ++j) vf[j] += yv[j] * gv[j];
-          pack_bf16_8(vf, raw0);
-          l2::st16<l2::Evict::first>(x + roff0 + col, raw0, pf);
+    for (int it = 0; it < kInner; ++it) {
+      const int lr0 = it * kTileM + wid, lr1 = lr0 + 8;
+      const bool v0 = (bm + lr0 < rows), v1 = (bm + lr1 < rows);
+      const int row0 = begin + (v0 ? (bm + lr0) : 0);
+      const int row1 = begin + (v1 ? (bm + lr1) : 0);
+      int m0 = 0, m1 = 0;
+      if (lane == 0) {
+        if (v0) m0 = norm::find_mod(norm_a.ranges, norm_a.count, norm_a.row_mod, row0);
+        if (v1) m1 = norm::find_mod(norm_a.ranges, norm_a.count, norm_a.row_mod, row1);
+      }
+      mod_idx_row[it][0] = __shfl_sync(kAllLanes, m0, 0);
+      mod_idx_row[it][1] = __shfl_sync(kAllLanes, m1, 0);
+      const std::size_t roff0 = std::size_t(row0) * cols;
+      const std::size_t roff1 = std::size_t(row1) * cols;
+      const std::size_t moff0 = std::size_t(mod_idx_row[it][0]) * norm_a.stride;
+      const std::size_t moff1 = std::size_t(mod_idx_row[it][1]) * norm_a.stride;
+      float sum0 = 0.f, sum1 = 0.f;
+      for (int g = 0; g < num_g; ++g) {
+        const int col = g * kBKQ + lane * 8;
+        uint4 raw0 = v0 ? l2::ld_kv<l2::Evict::last>(x + roff0 + col, pl) : make_uint4(0, 0, 0, 0);
+        uint4 raw1 = v1 ? l2::ld_kv<l2::Evict::last>(x + roff1 + col, pl) : make_uint4(0, 0, 0, 0);
+        if (v0) {
+          float vf[8];
           unpack_bf16(raw0, vf);
+          if constexpr (HasResidual) {
+            float yv[8], gv[8];
+            unpack_bf16(l2::ld_stream_256b<l2::Evict::first>(norm_a.y + roff0 + col, pf), yv);
+            load_floats8(norm_a.gate + moff0 + col, gv);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) vf[j] = fmaf(yv[j], gv[j], vf[j]);
+            pack_bf16_8(vf, raw0);
+            l2::st16<l2::Evict::last>(x + roff0 + col, raw0, pl);
+            unpack_bf16(raw0, vf);
+          }
+#pragma unroll
+          for (int j = 0; j < 8; ++j) sum0 = fmaf(vf[j], vf[j], sum0);
         }
-#pragma unroll
-        for (int j = 0; j < 8; ++j) sum0 += vf[j] * vf[j];
-      }
-      if (v1) {
-        float vf[8];
-        unpack_bf16(raw1, vf);
-        if constexpr (HasResidual) {
-          float yv[8], gv[8];
-          unpack_bf16(l2::ld_stream<l2::Evict::first>(norm_a.y + roff1 + col, pf), yv);
-          load_floats8(norm_a.gate + mod_off_row[1] + col, gv);
-#pragma unroll
-          for (int j = 0; j < 8; ++j) vf[j] += yv[j] * gv[j];
-          pack_bf16_8(vf, raw1);
-          l2::st16<l2::Evict::first>(x + roff1 + col, raw1, pf);
+        if (v1) {
+          float vf[8];
           unpack_bf16(raw1, vf);
+          if constexpr (HasResidual) {
+            float yv[8], gv[8];
+            unpack_bf16(l2::ld_stream_256b<l2::Evict::first>(norm_a.y + roff1 + col, pf), yv);
+            load_floats8(norm_a.gate + moff1 + col, gv);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) vf[j] = fmaf(yv[j], gv[j], vf[j]);
+            pack_bf16_8(vf, raw1);
+            l2::st16<l2::Evict::last>(x + roff1 + col, raw1, pl);
+            unpack_bf16(raw1, vf);
+          }
+#pragma unroll
+          for (int j = 0; j < 8; ++j) sum1 = fmaf(vf[j], vf[j], sum1);
         }
-#pragma unroll
-        for (int j = 0; j < 8; ++j) sum1 += vf[j] * vf[j];
       }
-    }
 #pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-      sum0 += __shfl_xor_sync(kAllLanes, sum0, mask);
-      sum1 += __shfl_xor_sync(kAllLanes, sum1, mask);
+      for (int mask = 16; mask > 0; mask >>= 1) {
+        sum0 += __shfl_xor_sync(kAllLanes, sum0, mask);
+        sum1 += __shfl_xor_sync(kAllLanes, sum1, mask);
+      }
+      inv_rms_row[it][0] = v0 ? rsqrtf(sum0 / float(cols) + norm_a.eps) : 0.f;
+      inv_rms_row[it][1] = v1 ? rsqrtf(sum1 / float(cols) + norm_a.eps) : 0.f;
     }
-    if (v0) inv_rms_row[0] = rsqrtf(sum0 / float(cols) + norm_a.eps);
-    if (v1) inv_rms_row[1] = rsqrtf(sum1 / float(cols) + norm_a.eps);
   }
 
   float acc[kOuter][kInner][4];
@@ -412,11 +420,12 @@ __global__ void __launch_bounds__(256, 4)
   const int b_r = wn * 8 + (lane & 7), b_c = ((lane >> 3) & 1) << 3;
   const int h_x = lane >> 3, c_x = (lane & 7) << 3;
   const int l_r = tid >> 3, l_c = (tid & 7) << 3;
+  const std::uint64_t pf = l2::policy<l2::Evict::first>();
+  const std::uint64_t pl = l2::policy<l2::Evict::last>();
 
   for (int g = 0; g < num_g; ++g) {
     const int k0 = g * kBKQ;
 
-    const std::uint64_t pl = l2::policy<l2::Evict::last>();
 #pragma unroll
     for (int q = 0; q < 4; ++q)
       l2::cp_async16<l2::Evict::last>(&sL[q][swz_bf16_64(l_r, l_c)],
@@ -427,12 +436,11 @@ __global__ void __launch_bounds__(256, 4)
     load_inv_smooth(smooth_scale, k0 + lane * 8, inv_sm);
 
     float wv[8];
-    if constexpr (HasNorm) unpack_bf16(*reinterpret_cast<const uint4*>(norm_a.weight + k0 + lane * 8), wv);
+    if constexpr (HasNorm) unpack_bf16(__ldg(reinterpret_cast<const uint4*>(norm_a.weight + k0 + lane * 8)), wv);
 
 #pragma unroll
     for (int ot = 0; ot < kOuter; ++ot) {
       const int bm_ot = bm + ot * kStepM;
-      const std::uint64_t pf = l2::policy<l2::Evict::first>();
 #pragma unroll
       for (int it = 0; it < kInner; ++it) {
         const int lr_base = it * kTileM;
@@ -441,13 +449,13 @@ __global__ void __launch_bounds__(256, 4)
         uint4 raw0 = {0, 0, 0, 0}, raw1 = {0, 0, 0, 0};
         if (lrow0 < rows) {
           const std::size_t sr = HasNorm ? std::size_t(begin + lrow0) : std::size_t(lrow0);
-          raw0 = HasNorm ? l2::ld_rw<l2::Evict::first>(x + sr * cols + k0 + lane * 8, pf)
-                         : l2::ld_stream<l2::Evict::first>(x + sr * cols + k0 + lane * 8, pf);
+          raw0 = HasNorm ? l2::ld_kv<l2::Evict::first>(x + sr * cols + k0 + lane * 8, pf)
+                         : l2::ld_stream_256b<l2::Evict::first>(x + sr * cols + k0 + lane * 8, pf);
         }
         if (lrow1 < rows) {
           const std::size_t sr = HasNorm ? std::size_t(begin + lrow1) : std::size_t(lrow1);
-          raw1 = HasNorm ? l2::ld_rw<l2::Evict::first>(x + sr * cols + k0 + lane * 8, pf)
-                         : l2::ld_stream<l2::Evict::first>(x + sr * cols + k0 + lane * 8, pf);
+          raw1 = HasNorm ? l2::ld_kv<l2::Evict::first>(x + sr * cols + k0 + lane * 8, pf)
+                         : l2::ld_stream_256b<l2::Evict::first>(x + sr * cols + k0 + lane * 8, pf);
         }
         if constexpr (!HasNorm) {
           *reinterpret_cast<uint4*>(&sX[h_x][swz_bf16_64(lr_base + wid, c_x)]) = raw0;
@@ -458,27 +466,24 @@ __global__ void __launch_bounds__(256, 4)
         for (int ri = 0; ri < 2; ++ri) {
           const int lr = lr_base + wid + ri * 8;
           const int local_row = bm_ot + lr;
-          uint4 raw;
-          if constexpr (!HasNorm) {
-            raw = (ri == 0) ? raw0 : *reinterpret_cast<const uint4*>(&sX[h_x][swz_bf16_64(lr, c_x)]);
-          } else {
-            raw = (ri == 0) ? raw0 : raw1;
-          }
+          uint4 raw = (ri == 0) ? raw0 : raw1;
           float v[8];
           if (local_row < rows) {
             unpack_bf16(raw, v);
             if constexpr (HasNorm) {
+              const std::size_t moff = std::size_t(mod_idx_row[it][ri]) * norm_a.stride;
               float sc[8], sh[8];
-              load_floats8(norm_a.scale + mod_off_row[ri] + k0 + lane * 8, sc);
-              load_floats8(norm_a.shift + mod_off_row[ri] + k0 + lane * 8, sh);
-              const float ir = inv_rms_row[ri];
+              load_floats8(norm_a.scale + moff + k0 + lane * 8, sc);
+              load_floats8(norm_a.shift + moff + k0 + lane * 8, sh);
+              const float ir = inv_rms_row[it][ri];
 #pragma unroll
               for (int j = 0; j < 8; ++j) v[j] = v[j] * ir * wv[j] * (1.f + sc[j]) + sh[j];
               pack_bf16_8(v, raw);
               unpack_bf16(raw, v);
               *reinterpret_cast<uint4*>(&sX[h_x][swz_bf16_64(lr, c_x)]) = raw;
               if constexpr (EmitNorm)
-                l2::st16<l2::Evict::first>(norm_out + std::size_t(local_row) * cols + k0 + lane * 8, raw, pf);
+                l2::store_f32x4_cs(reinterpret_cast<float*>(norm_out + std::size_t(local_row) * cols + k0 + lane * 8),
+                                   *reinterpret_cast<const float4*>(&raw));
             }
           } else {
 #pragma unroll
@@ -792,7 +797,7 @@ Coded quantize_norm_impl(const Norm& norm, __nv_bfloat16* x, int begin, int rows
     const bool has_res = norm.residual.has_value();
     const bool fused_128 = !ActS8 && grp == 128 && w.rank == 64 && w.lora_down != nullptr;
     if (grp == 256 && w.rank == 32 && w.lora_down != nullptr) {
-      const int grid = (rows + 15) / 16;
+      const int grid = (rows + 31) / 32;
       auto launch_q256 = [&]<bool Res, bool Emit>() {
         fused_q256_lora_down_r32_kernel<ActS8, true, Res, Emit><<<grid, 256, 0, stream>>>(
             x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride,

@@ -211,6 +211,44 @@ H3_NVFP4_HD void hadamard16(float (&v)[16]) {
   }
 }
 
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+H3_NVFP4_HD std::uint32_t pack_e2m1x8_sm120(float v0, float v1, float v2, float v3, float v4, float v5, float v6,
+                                            float v7) {
+  std::uint32_t out;
+  asm("{\n"
+      ".reg .b8 b0, b1, b2, b3;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n"
+      "mov.b32 %0, {b0, b1, b2, b3};\n"
+      "}\n"
+      : "=r"(out)
+      : "f"(v0), "f"(v1), "f"(v2), "f"(v3), "f"(v4), "f"(v5), "f"(v6), "f"(v7));
+  return out;
+}
+
+H3_NVFP4_HD void decode_e2m1x8_f32_sm120(std::uint32_t w, float (&out)[8]) {
+  std::uint32_t h0, h1, h2, h3;
+  asm("{\n"
+      ".reg .b8 b0, b1, b2, b3;\n"
+      "mov.b32 {b0, b1, b2, b3}, %4;\n"
+      "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+      "cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+      "cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+      "cvt.rn.f16x2.e2m1x2 %3, b3;\n"
+      "}\n"
+      : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+      : "r"(w));
+  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+  const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+  const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&h3));
+  out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
+  out[4] = f2.x; out[5] = f2.y; out[6] = f3.x; out[7] = f3.y;
+}
+#endif
+
 H3_NVFP4_HD std::uint8_t choose_sf_4over6(const float (&v)[16], float blk_max, float s2) {
   const std::uint8_t sf6 = encode_ue4m3(blk_max / (k_e2m1_max * s2));
   const std::uint8_t sf4 = encode_ue4m3(blk_max / (4.0f * s2));
@@ -219,27 +257,58 @@ H3_NVFP4_HD std::uint8_t choose_sf_4over6(const float (&v)[16], float blk_max, f
     const float eff = decode_ue4m3(sf) * s2;
     const float inv = eff > 0.0f ? (1.0f / eff) : 0.0f;
     float mse = 0.0f;
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    const std::uint32_t w0 = pack_e2m1x8_sm120(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv,
+                                               v[4] * inv, v[5] * inv, v[6] * inv, v[7] * inv);
+    const std::uint32_t w1 = pack_e2m1x8_sm120(v[8] * inv, v[9] * inv, v[10] * inv, v[11] * inv,
+                                               v[12] * inv, v[13] * inv, v[14] * inv, v[15] * inv);
+    float q0[8], q1[8];
+    decode_e2m1x8_f32_sm120(w0, q0);
+    decode_e2m1x8_f32_sm120(w1, q1);
+    H3_NVFP4_UNROLL
+    for (int j = 0; j < 8; ++j) {
+      const float d0 = fmaf(q0[j], eff, -v[j]);
+      const float d1 = fmaf(q1[j], eff, -v[8 + j]);
+      mse = fmaf(d0, d0, fmaf(d1, d1, mse));
+    }
+#else
     H3_NVFP4_UNROLL
     for (int j = 0; j < k_block_elems; ++j) {
       const float d = decode_e2m1(encode_e2m1(v[j] * inv)) * eff - v[j];
       mse += d * d;
     }
+#endif
     return mse;
   };
   return (block_mse(sf4) < block_mse(sf6)) ? sf4 : sf6;
 }
 
 H3_NVFP4_HD std::uint8_t choose_sf_weighted(const float (&v)[16], const float (&a_sq)[16], float blk_max, float s2) {
-  constexpr float k_divs[4] = {6.0f, 5.0f, 4.0f, 3.5f};
   auto eval_sf = [&](std::uint8_t sf) {
     const float eff = decode_ue4m3(sf) * s2;
     const float inv = eff > 0.0f ? (1.0f / eff) : 0.0f;
     float err = 0.0f;
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    const std::uint32_t w0 = pack_e2m1x8_sm120(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv,
+                                               v[4] * inv, v[5] * inv, v[6] * inv, v[7] * inv);
+    const std::uint32_t w1 = pack_e2m1x8_sm120(v[8] * inv, v[9] * inv, v[10] * inv, v[11] * inv,
+                                               v[12] * inv, v[13] * inv, v[14] * inv, v[15] * inv);
+    float q0[8], q1[8];
+    decode_e2m1x8_f32_sm120(w0, q0);
+    decode_e2m1x8_f32_sm120(w1, q1);
+    H3_NVFP4_UNROLL
+    for (int j = 0; j < 8; ++j) {
+      const float d0 = fmaf(q0[j], eff, -v[j]);
+      const float d1 = fmaf(q1[j], eff, -v[8 + j]);
+      err = fmaf(a_sq[j], d0 * d0, fmaf(a_sq[8 + j], d1 * d1, err));
+    }
+#else
     H3_NVFP4_UNROLL
     for (int j = 0; j < k_block_elems; ++j) {
       const float d = decode_e2m1(encode_e2m1(v[j] * inv)) * eff - v[j];
       err += a_sq[j] * d * d;
     }
+#endif
     return err;
   };
   std::uint8_t best_sf = encode_ue4m3(blk_max / (k_e2m1_max * s2));
@@ -247,17 +316,23 @@ H3_NVFP4_HD std::uint8_t choose_sf_weighted(const float (&v)[16], const float (&
   std::uint64_t seen_lo = 0ull, seen_hi = 0ull;
   auto try_cand = [&](std::uint8_t sf) {
     const std::uint64_t bit = 1ull << (sf & 63u);
-    std::uint64_t& word = (sf < 64u) ? seen_lo : seen_hi;
-    if ((word & bit) != 0ull) return;
-    word |= bit;
+    if (sf < 64u) {
+      if ((seen_lo & bit) != 0ull) return;
+      seen_lo |= bit;
+    } else {
+      if ((seen_hi & bit) != 0ull) return;
+      seen_hi |= bit;
+    }
     const float err = eval_sf(sf);
     if (err < best_err) {
       best_err = err;
       best_sf = sf;
     }
   };
-  H3_NVFP4_UNROLL
-  for (int c = 0; c < 4; ++c) try_cand(encode_ue4m3(blk_max / (k_divs[c] * s2)));
+  try_cand(encode_ue4m3(blk_max / (6.0f * s2)));
+  try_cand(encode_ue4m3(blk_max / (5.0f * s2)));
+  try_cand(encode_ue4m3(blk_max / (4.0f * s2)));
+  try_cand(encode_ue4m3(blk_max / (3.5f * s2)));
   const std::uint8_t center = best_sf;
   if (center > 0u) try_cand(static_cast<std::uint8_t>(center - 1u));
   if (center < 0x7Eu) try_cand(static_cast<std::uint8_t>(center + 1u));

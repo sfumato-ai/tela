@@ -87,13 +87,18 @@ bool is_fused_int4_qnorm(linear::Format format, linear::Path path, const linear:
          (path != linear::Path::w4a8 && w.group_size == 128 && w.rank == 64);
 }
 
+bool is_fused_nvfp4_qnorm(linear::Format format, linear::Path path, const linear::Weight& w) noexcept {
+  return format == linear::Format::nvfp4 && path != linear::Path::w4a8 && w.rank == 32 && w.lora_down != nullptr &&
+         (w.cols % 256) == 0 && w.cols <= 5376;
+}
+
 bool can_emit_qnorm(linear::Format format, linear::Path path, const linear::Weight& w) noexcept {
   return is_fused_int4_qnorm(format, path, w) || format == linear::Format::nvfp4;
 }
 
 bool needs_qnorm_tmp(linear::Format format, linear::Path path, const linear::Weight& w) noexcept {
   return (format == linear::Format::int4 && !is_fused_int4_qnorm(format, path, w)) ||
-         (format == linear::Format::nvfp4 && w.rank > 0);
+         (format == linear::Format::nvfp4 && w.rank > 0 && !is_fused_nvfp4_qnorm(format, path, w));
 }
 
 linear::Coded run_quantize_norm(linear::Format format, linear::Path path, const AdaNorm& norm,

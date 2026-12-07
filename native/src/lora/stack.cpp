@@ -78,6 +78,88 @@ int padded_rank(Apply apply, int rank) {
   return (apply == Apply::branch && rank > 1) ? int(round_up(std::size_t(rank), std::size_t(8))) : rank;
 }
 
+std::vector<__nv_bfloat16> read_factor_host(const Safetensors& map, const std::string& name, const TensorView& view,
+                                            std::int64_t dst_rows, std::int64_t dst_cols, bool swap_row_halves);
+
+struct BranchItem {
+  const Safetensors* map = nullptr;
+  const StackEntry* entry = nullptr;
+  std::string a_name, b_name;
+  const TensorView* a = nullptr;
+  const TensorView* b = nullptr;
+  int raw_rank = 0;
+  float scale = 0.f;
+};
+
+struct BranchGroup {
+  int row_offset = 0;
+  int out_rows = 0;
+  int in_cols = 0;
+  int pad_rank = 0;
+  std::vector<BranchItem> items;
+};
+
+std::vector<BranchGroup> collect_branch_groups(const Stack& stack, std::string_view key) {
+  std::vector<BranchGroup> groups;
+  auto it = stack.by_target.find(std::string(key));
+  if (it == stack.by_target.end() && !key.starts_with(dm_prefix))
+    it = stack.by_target.find(std::string(dm_prefix) + std::string(key));
+  if (it == stack.by_target.end()) return groups;
+  for (const StackEntry& entry : it->second) {
+    if (stack.files[entry.file_idx].apply != Apply::branch) continue;
+    const Safetensors& map = stack.maps[entry.file_idx];
+    const std::string a_name = entry.stem + std::string(entry.down_suffix);
+    const std::string b_name = entry.stem + std::string(entry.up_suffix);
+    const std::string alpha_name = entry.stem + std::string(alpha_suffix);
+    const TensorView &a = map.at(a_name), &b = map.at(b_name);
+    const int rank = int(a.shape[0]);
+    double alpha = double(rank);
+    if (map.has(alpha_name)) alpha = read_alpha(map, alpha_name);
+    else if (const auto meta = metadata_alpha(map, stack.files[entry.file_idx].path)) alpha = *meta;
+    const float scale = float(double(stack.files[entry.file_idx].strength) * (alpha / double(rank)));
+    if (scale == 0.f) continue;
+    const int out_rows = int(b.shape[0]), in_cols = int(a.shape[1]);
+    BranchGroup* grp = nullptr;
+    for (BranchGroup& g : groups) {
+      if (g.row_offset == entry.row_offset && g.out_rows == out_rows) { grp = &g; break; }
+    }
+    if (!grp) grp = &groups.emplace_back(BranchGroup{entry.row_offset, out_rows, in_cols, 0, {}});
+    grp->items.push_back({&map, &entry, a_name, b_name, &a, &b, rank, scale});
+  }
+  for (BranchGroup& g : groups) {
+    int total_r = 0;
+    for (const BranchItem& item : g.items) total_r += item.raw_rank;
+    g.pad_rank = (g.items.size() > 1 || total_r > 1) ? int(round_up(std::size_t(total_r), std::size_t(8))) : total_r;
+  }
+  return groups;
+}
+
+void build_group_host(const BranchGroup& g, std::vector<__nv_bfloat16>& a_out, std::vector<__nv_bfloat16>& b_out,
+                      float& scale_out) {
+  a_out.assign(std::size_t(g.pad_rank) * std::size_t(g.in_cols), __float2bfloat16_rn(0.f));
+  b_out.assign(std::size_t(g.out_rows) * std::size_t(g.pad_rank), __float2bfloat16_rn(0.f));
+  if (g.items.size() == 1) {
+    const BranchItem& it = g.items[0];
+    a_out = read_factor_host(*it.map, it.a_name, *it.a, g.pad_rank, g.in_cols, false);
+    b_out = read_factor_host(*it.map, it.b_name, *it.b, g.out_rows, g.pad_rank, it.entry->swap_up_halves);
+    scale_out = it.scale;
+    return;
+  }
+  scale_out = 1.f;
+  int r_off = 0;
+  for (const BranchItem& it : g.items) {
+    const auto a_part = read_factor_host(*it.map, it.a_name, *it.a, it.raw_rank, g.in_cols, false);
+    std::copy_n(a_part.data(), a_part.size(), a_out.data() + std::size_t(r_off) * std::size_t(g.in_cols));
+    const auto b_part = read_factor_host(*it.map, it.b_name, *it.b, g.out_rows, it.raw_rank, it.entry->swap_up_halves);
+    for (int row = 0; row < g.out_rows; ++row) {
+      const __nv_bfloat16* src = b_part.data() + std::size_t(row) * std::size_t(it.raw_rank);
+      __nv_bfloat16* dst = b_out.data() + std::size_t(row) * std::size_t(g.pad_rank) + r_off;
+      for (int k = 0; k < it.raw_rank; ++k) dst[k] = __float2bfloat16_rn(__bfloat162float(src[k]) * it.scale);
+    }
+    r_off += it.raw_rank;
+  }
+}
+
 std::size_t bf16_bytes(std::int64_t rows, std::int64_t cols) {
   return std::size_t(rows) * static_cast<std::size_t>(cols) * sizeof(__nv_bfloat16);
 }
@@ -240,6 +322,13 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
 
 std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key) {
   std::size_t bytes = 0;
+  if (apply == Apply::branch) {
+    for (const BranchGroup& g : collect_branch_groups(stack, key)) {
+      bytes += round_up(bf16_bytes(g.pad_rank, g.in_cols), alignment) +
+               round_up(bf16_bytes(g.out_rows, g.pad_rank), alignment);
+    }
+    return bytes;
+  }
   for_each_factor(stack, apply, key,
                   [&](const Safetensors&, const StackEntry&, const std::string&, const TensorView& a,
                       const std::string&, const TensorView& b, int pad_r, float) {
@@ -251,6 +340,17 @@ std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key) 
 
 std::vector<HostFactors> read_host(const Stack& stack, Apply apply, std::string_view key) {
   std::vector<HostFactors> out;
+  if (apply == Apply::branch) {
+    for (const BranchGroup& g : collect_branch_groups(stack, key)) {
+      HostFactors hf{};
+      build_group_host(g, hf.a, hf.b, hf.scale);
+      hf.rank = g.pad_rank;
+      hf.out_rows = g.out_rows;
+      hf.row_offset = g.row_offset;
+      out.push_back(std::move(hf));
+    }
+    return out;
+  }
   for_each_factor(stack, apply, key,
                   [&](const Safetensors& map, const StackEntry& entry, const std::string& a_name, const TensorView& a,
                       const std::string& b_name, const TensorView& b, int pad_r, float scale) {
@@ -268,20 +368,49 @@ std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_v
                                   cudaStream_t stream) {
   std::vector<Factors> factors;
   auto* at = static_cast<std::byte*>(memory);
+  auto upload_vec = [&](const std::vector<__nv_bfloat16>& vec) {
+    const std::size_t dev_bytes = vec.size() * sizeof(__nv_bfloat16);
+    CUDA_CHECK(cudaMemcpyAsync(at, vec.data(), dev_bytes, cudaMemcpyHostToDevice, stream));
+    const auto* dev = reinterpret_cast<const __nv_bfloat16*>(at);
+    at += round_up(dev_bytes, alignment);
+    return dev;
+  };
   auto upload = [&](const Safetensors& map, const std::string& name, const TensorView& view,
                     std::int64_t dst_rows, std::int64_t dst_cols, bool swap_row_halves) {
     const std::size_t sr = std::size_t(view.shape[0]), sc = std::size_t(view.shape[1]);
     const std::size_t dst_n = std::size_t(dst_rows) * std::size_t(dst_cols), dev_bytes = dst_n * sizeof(__nv_bfloat16);
     if (view.dtype == Dtype::bf16 && !swap_row_halves && sr == std::size_t(dst_rows) && sc == std::size_t(dst_cols)) {
       CUDA_CHECK(cudaMemcpyAsync(at, view.data, dev_bytes, cudaMemcpyHostToDevice, stream));
-    } else {
-      const std::vector<__nv_bfloat16> conv = read_factor_host(map, name, view, dst_rows, dst_cols, swap_row_halves);
-      CUDA_CHECK(cudaMemcpyAsync(at, conv.data(), dev_bytes, cudaMemcpyHostToDevice, stream));
+      const auto* dev = reinterpret_cast<const __nv_bfloat16*>(at);
+      at += round_up(dev_bytes, alignment);
+      return dev;
     }
-    const auto* dev = reinterpret_cast<const __nv_bfloat16*>(at);
-    at += round_up(dev_bytes, alignment);
-    return dev;
+    return upload_vec(read_factor_host(map, name, view, dst_rows, dst_cols, swap_row_halves));
   };
+  if (apply == Apply::branch) {
+    for (const BranchGroup& g : collect_branch_groups(stack, key)) {
+      if (g.items.size() == 1) {
+        const BranchItem& it = g.items[0];
+        factors.push_back({.a = upload(*it.map, it.a_name, *it.a, g.pad_rank, g.in_cols, false),
+                           .b = upload(*it.map, it.b_name, *it.b, g.out_rows, g.pad_rank, it.entry->swap_up_halves),
+                           .rank = g.pad_rank,
+                           .out_rows = g.out_rows,
+                           .scale = it.scale,
+                           .row_offset = g.row_offset});
+      } else {
+        std::vector<__nv_bfloat16> a_buf, b_buf;
+        float scale = 1.f;
+        build_group_host(g, a_buf, b_buf, scale);
+        factors.push_back({.a = upload_vec(a_buf),
+                           .b = upload_vec(b_buf),
+                           .rank = g.pad_rank,
+                           .out_rows = g.out_rows,
+                           .scale = scale,
+                           .row_offset = g.row_offset});
+      }
+    }
+    return factors;
+  }
   for_each_factor(stack, apply, key,
                   [&](const Safetensors& map, const StackEntry& entry, const std::string& a_name, const TensorView& a,
                       const std::string& b_name, const TensorView& b, int pad_r, float scale) {
