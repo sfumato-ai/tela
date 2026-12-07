@@ -38,27 +38,27 @@ int main() {
     test_gpu::VramScope vram;
     auto stream = gpu::Stream::create(false, true);
     {
-    vae::Decoder dec(vae_path, vae::DecodePrecision::int8);
+    auto dec = vae::Decoder::load(vae_path, vae::DecodePrecision::int8);
 
     constexpr int t = 2, h = 68, w = 120;
     test_gpu::Rng rng(99);
     const std::vector<float> h_lat = test_gpu::rand_f32(rng, std::size_t(24) * t * h * w, 0.5);
-    dec.set_vram_budget(std::size_t(2500) << 20);
-    const std::size_t scratch_full = dec.scratch_bytes(t, h, w);
+    dec->set_vram_budget(std::size_t(2500) << 20);
+    const std::size_t scratch_full = dec->scratch_bytes(t, h, w);
     Arena arena;
     arena.resize(scratch_full);
-    const std::vector<std::uint8_t> rgb_full = dec.decode(h_lat.data(), t, h, w, arena.at(0), scratch_full, stream);
+    const std::vector<std::uint8_t> rgb_full = dec->decode(h_lat.data(), t, h, w, arena.at(0), scratch_full, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    dec.set_vram_budget(std::size_t(1900) << 20);
-    const std::size_t scratch_inc = dec.scratch_bytes(t, h, w);
+    dec->set_vram_budget(std::size_t(1900) << 20);
+    const std::size_t scratch_inc = dec->scratch_bytes(t, h, w);
     std::printf("  VAE 1080p scratch: full=%.1f MiB, incremental=%.1f MiB\n",
                 double(scratch_full) / (1024.0 * 1024.0), double(scratch_inc) / (1024.0 * 1024.0));
     require(scratch_inc < scratch_full, "incremental_blend must strictly reduce scratch_bytes()");
 
     arena.release();
     arena.resize(scratch_inc);
-    const std::vector<std::uint8_t> rgb_inc = dec.decode(h_lat.data(), t, h, w, arena.at(0), scratch_inc, stream);
+    const std::vector<std::uint8_t> rgb_inc = dec->decode(h_lat.data(), t, h, w, arena.at(0), scratch_inc, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     require(rgb_full.size() == rgb_inc.size() && !rgb_full.empty(), "decoded frame size mismatch");
