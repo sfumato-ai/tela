@@ -75,6 +75,18 @@ struct PromptBeats {
 std::vector<WindowPins> plan_window_pins(const WindowPlan& plan, const WindowSchedule& schedule);
 PromptBeats split_prompt_for_windows(std::string_view prompt, const WindowPlan& plan, bool allow_single_pipe = true);
 
+struct RenderCompat {
+  bool has_dwd_adapter = false;
+  float cfg_scale = 0.f;
+  float keyframe_until = 0.f;
+  RefTokensMode ref_tokens_mode = RefTokensMode::full;
+  bool has_ref_mask = false;
+  int window_frames = 0;
+  AudioMode audio_mode = AudioMode::forced;
+};
+
+void check_render_compat(const Geometry& g, const WindowPlan& wplan, const RenderCompat& c);
+
 WindowPackContext pack_windows(const Encoded& encoded, const h3_inputs& inputs, const PackSettings& settings,
                                const WindowPlan& plan, bool is_window_rope_global,
                                std::span<const Prompt> window_prompts = {});

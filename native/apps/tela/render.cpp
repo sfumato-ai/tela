@@ -347,6 +347,8 @@ void run_clips(const RenderCli& cli) {
   const output_name::Spec out_spec{cli.output, eff_name, {}, is_batch, output_name::overwrite_enabled()};
   const bool is_explicit_image = output_name::has_explicit_image_ext(cli.output, eff_name, is_batch);
   const int eff_frames = (cli.frames == 0 && is_explicit_image) ? 1 : cli.frames;
+  if (eff_frames == 1 && (!cli.guides.empty() || !cli.batch_guides.empty()))
+    throw std::runtime_error("guide video requires video generation (--frames >= 5)");
   const std::string ref_stem = !cli.sheets.empty()
                                    ? cli.sheets[0].path.stem().string()
                                    : (!cli.refmods.empty()

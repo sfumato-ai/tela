@@ -521,11 +521,7 @@ WindowContext prepare_window_tables(Model& model, const Request& base, std::span
   model.buffers.qkv_cfg_branch = 0;
   validate_windows(model, base, windows, ctx, seq_steps);
 
-  ctx.win_attn = attention;
-  ctx.win_attn.reuse_blocks = 0;
-  ctx.win_attn.reuse_adaptive = false;
-  ctx.win_attn.ref_cache = plan::RefCache::off;
-  if (ctx.win_attn.step_cache == plan::StepCache::reuse) ctx.win_attn.step_cache = plan::StepCache::off;
+  ctx.win_attn = windowed_attention(attention);
 
   ctx.win_reqs.reserve(windows.size());
   for (const ContextWindow& w : windows)
@@ -1014,6 +1010,15 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
   stream_guard.dismiss();
 }
 
+}
+
+plan::Settings windowed_attention(plan::Settings attention) noexcept {
+  attention.reuse_blocks = 0;
+  attention.reuse_adaptive = false;
+  attention.ref_cache = plan::RefCache::off;
+  attention.ref_cache_mask = 0;
+  attention.step_cache = plan::StepCache::off;
+  return attention;
 }
 
 Request make_window_request(const Request& base, const ContextWindow& win) {

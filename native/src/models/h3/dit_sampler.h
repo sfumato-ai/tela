@@ -53,6 +53,8 @@ struct ContextWindow {
   PinSpan pin_audio;
 };
 
+plan::Settings windowed_attention(plan::Settings attention) noexcept;
+
 Request make_window_request(const Request& base, const ContextWindow& win);
 Request make_window_request(const Request& base, std::span<const ContextWindow> windows, int seq_steps);
 

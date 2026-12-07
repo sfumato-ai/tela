@@ -950,6 +950,29 @@ PromptBeats split_prompt_for_windows(std::string_view prompt, const WindowPlan& 
   return out;
 }
 
+void check_render_compat(const Geometry& g, const WindowPlan& wplan, const RenderCompat& c) {
+  if (g.guides.size() > 1) {
+    if (c.window_frames > 0) fail("multi-video rendering does not support --window-frames");
+    if (c.ref_tokens_mode == RefTokensMode::pcrg)
+      fail("multi-video rendering does not support --ref-tokens pcrg; use --ref-tokens full or --ref-tokens codec");
+    if (c.has_ref_mask) fail("multi-video rendering does not support --ref-mask");
+  }
+  if (g.audio_t > 0 && !g.is_remake && c.audio_mode == AudioMode::forced && g.forced_audio().reference_t <= 0) {
+    fail(g.guides.size() > 1
+             ? "forced audio with multiple guide videos requires an explicit standalone audio file (--audio <path> or --ref <audio>)"
+             : "the render needs the clip's sound (forced audio); pass --audio generate or --audio none for silent inputs");
+  }
+  if (!wplan.is_windowed()) return;
+  if (c.has_dwd_adapter)
+    fail("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
+  if (c.cfg_scale > 1.0f)
+    fail("pack_windows: CFG (--cfg > 1.0) is not supported with windowed MultiDiffusion; use --cfg 1.0 or increase --window-frames");
+  if (c.keyframe_until > 0.f && g.has_keyframes())
+    fail("pack_windows: --keyframe-until > 0 with keyframes is not supported with windowed MultiDiffusion; set --keyframe-until 0 or increase --window-frames");
+  if (g.has_guides() && (c.ref_tokens_mode != RefTokensMode::full || c.has_ref_mask))
+    fail("windowed MultiDiffusion does not support --ref-tokens codec/pcrg or --ref-mask; pass --ref-tokens full or increase --window-frames");
+}
+
 WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const PackSettings& settings,
                                const WindowPlan& plan, bool is_window_rope_global,
                                std::span<const Prompt> window_prompts) {

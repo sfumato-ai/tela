@@ -159,6 +159,16 @@ bool is_int8_linear(const Safetensors& st, const std::string& prefix) {
   return true;
 }
 
+int validate_dwd_header(const Safetensors& st, const std::filesystem::path& path) {
+  if (!st.has("dwd_norm_out.linear.weight") || !st.has("dwd_pixel_refiner.register_tokens"))
+    throw std::runtime_error("dwd_head: missing SolH3DWDHead tensors in " + path.string());
+  int num_layers = 0;
+  while (num_layers < 64 && st.has("dwd_pixel_refiner.blocks." + std::to_string(num_layers) + ".norm1.weight"))
+    ++num_layers;
+  if (num_layers == 0) throw std::runtime_error("dwd_head: no dwd_pixel_refiner.blocks.* found in " + path.string());
+  return num_layers;
+}
+
 template <class T>
 void copy_to_device(T* dst, const std::vector<T>& src, cudaStream_t stream) {
   if (!src.empty())
@@ -451,15 +461,14 @@ int SolH3DWDHead::output_frames(int video_t) {
   return frames;
 }
 
+int SolH3DWDHead::validate(const std::filesystem::path& path) {
+  const Safetensors st(path);
+  return validate_dwd_header(st, path);
+}
+
 std::unique_ptr<SolH3DWDHead> SolH3DWDHead::open(const std::filesystem::path& path, cudaStream_t stream) {
   Safetensors st(path);
-  if (!st.has("dwd_norm_out.linear.weight") || !st.has("dwd_pixel_refiner.register_tokens"))
-    throw std::runtime_error("dwd_head: missing SolH3DWDHead tensors in " + path.string());
-
-  int num_layers = 0;
-  while (num_layers < 64 && st.has("dwd_pixel_refiner.blocks." + std::to_string(num_layers) + ".norm1.weight"))
-    ++num_layers;
-  if (num_layers == 0) throw std::runtime_error("dwd_head: no dwd_pixel_refiner.blocks.* found in " + path.string());
+  const int num_layers = validate_dwd_header(st, path);
 
   auto impl = std::make_unique<Impl>();
   impl->blocks.resize(num_layers);

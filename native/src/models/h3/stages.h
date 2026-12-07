@@ -187,6 +187,8 @@ struct Geometry {
 std::vector<h3_picture> input_sheets(const h3_inputs& inputs);
 std::vector<h3_video> input_guides(const h3_inputs& inputs);
 AudioRef forced_audio_source(const h3_inputs& inputs);
+void resolve_render_audio(h3_inputs& eff, PackSettings& pack, bool has_explicit_audio_mode,
+                          std::vector<float>& canvas_audio_buf, inpaint::CanvasMedia& canvas, int canvas_frames);
 
 Geometry geometry(const h3_inputs& inputs, const PackSettings& settings, const KeyframeInputs* keyframes = nullptr);
 

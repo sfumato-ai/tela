@@ -176,11 +176,38 @@ void clear_branches(model::Model& m) noexcept {
   m.branch_heap.release_va();
 }
 
-void check_h3_files(const model::Options& opts, bool check_ref_lora = false) {
+void check_inpaint_options(const model::Options& opts) {
+  if (opts.canvas.empty()) {
+    if (!opts.mask.empty() || opts.pack.is_facefix)
+      throw std::runtime_error("inpaint: --mask and --facefix require --canvas <image|video>");
+    if (opts.pack.denoise < 1.f - 1e-6f)
+      throw std::runtime_error("inpaint: --denoise < 1.0 requires --canvas <image|video>");
+    return;
+  }
+  engine::check_file(opts.canvas, "canvas");
+  if (!opts.mask.empty()) engine::check_file(opts.mask.path, "mask");
+  if (opts.pack.is_facefix) {
+    if (opts.mask.empty())
+      throw std::runtime_error("inpaint: --facefix requires --mask <mask.png|mask.mp4>");
+    if (!opts.first_frame.empty() || !opts.last_frame.empty() || !opts.pack.pins.empty())
+      throw std::runtime_error("inpaint: --facefix cannot be combined with --first-frame, --last-frame, or --pins");
+  }
+}
+
+void check_h3_files(const model::Options& opts, bool check_render_inputs = false) {
   engine::check_file(opts.checkpoint, "checkpoint");
   for (const lora::File& f : opts.loras) engine::check_file(f.path, "LoRA");
-  if (!opts.dwd_adapter.empty()) engine::check_file(opts.dwd_adapter, "DWD adapter");
-  if (check_ref_lora && !opts.codec_opsd.lora.empty()) engine::check_file(opts.codec_opsd.lora, "Ref LoRA");
+  if (!opts.dwd_adapter.empty()) {
+    engine::check_file(opts.dwd_adapter, "DWD adapter");
+    model::SolH3DWDHead::validate(opts.dwd_adapter);
+  }
+  if (!check_render_inputs) return;
+  if (!opts.codec_opsd.lora.empty()) engine::check_file(opts.codec_opsd.lora, "Ref LoRA");
+  if (!opts.codec_opsd.ref_mask.empty()) engine::check_file(opts.codec_opsd.ref_mask, "ref_mask");
+  if (!opts.first_frame.empty()) engine::check_file(opts.first_frame, "first_frame");
+  if (!opts.last_frame.empty()) engine::check_file(opts.last_frame, "last_frame");
+  for (const refmod::Spec& rm : opts.refmods) engine::check_file(rm.path, "RefMod");
+  check_inpaint_options(opts);
 }
 
 model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& overlay,
@@ -359,6 +386,7 @@ struct RenderState {
   std::vector<float> canvas_orig_mask;
   std::vector<std::uint8_t> canvas_render_rgb;
   std::vector<float> canvas_render_mask;
+  std::vector<float> canvas_audio;
   engine::Canvas encoded_canvas;
   std::vector<engine::RefModBlock> refmod_blocks;
   int canvas_frames = 0, canvas_w = 0, canvas_h = 0;
@@ -636,15 +664,10 @@ class H3Pipeline final : public engine::Pipeline {
     s.eff_pack = options_.pack;
     s.eff_attn = effective_attention(options_);
     if (s.eff.frames == 0 && !model_.weights.has_audio) s.eff.frames = 1;
+    if (!model_.weights.has_audio && s.eff.frames > 1)
+      throw std::runtime_error("inputs: image-only checkpoint only supports single-frame rendering (--frames 1)");
     if (s.eff.cfg_scale <= 0.f && options_.cfg_scale > 0.f) s.eff.cfg_scale = options_.cfg_scale;
     if (!s.eff.prompt_neg && !options_.prompt_neg.empty()) s.eff.prompt_neg = options_.prompt_neg.c_str();
-    const std::vector<h3_video> raw_guides = engine::input_guides(s.eff);
-    const bool has_single_audio = (raw_guides.size() == 1 && raw_guides[0].audio != nullptr) ||
-                                  (raw_guides.empty() && s.eff.audio != nullptr);
-    if (s.eff_pack.audio_mode == engine::AudioMode::forced && !options_.has_explicit_audio_mode && !s.eff_pack.is_remake) {
-      if (raw_guides.size() >= 2 || !has_single_audio) s.eff_pack.audio_mode = engine::AudioMode::generate;
-    }
-    if (s.eff_pack.audio_mode == engine::AudioMode::none) strip_audio(s);
 
     if (fn) {
       s.relay.fn = fn, s.relay.ctx = ctx;
@@ -974,16 +997,13 @@ class H3Pipeline final : public engine::Pipeline {
                                .total_blocks = model::block_count}));
   }
 
-  void prepare_canvas_inputs(RenderState& s) const {
+  void prepare_canvas_inputs(RenderState& s, engine::inpaint::CanvasMedia& cm) const {
     if (options_.canvas.empty()) {
-      if (!options_.mask.empty() || s.eff_pack.is_facefix)
-        throw std::runtime_error("inpaint: --mask and --facefix require --canvas <image|video>");
-      if (s.eff_pack.denoise < 1.f - 1e-6f)
-        throw std::runtime_error("inpaint: --denoise < 1.0 requires --canvas <image|video>");
+      check_inpaint_options(options_);
       return;
     }
     const int max_frames = s.eff.frames > 0 ? engine::round_up_frames(s.eff.frames) : 0;
-    const engine::inpaint::CanvasMedia cm = engine::inpaint::load_canvas(options_.canvas, max_frames);
+    cm = engine::inpaint::load_canvas(options_.canvas, max_frames);
     int full_frames = 1;
     if (s.eff.frames > 1) full_frames = engine::round_up_frames(s.eff.frames);
     else if (s.eff.frames == 0 && cm.count >= 5) full_frames = ((cm.count - 5) / 17) * 17 + 5;
@@ -1218,7 +1238,10 @@ class H3Pipeline final : public engine::Pipeline {
         s.keyframes.last = {s.last_frame_pic.rgb.data(), s.last_frame_pic.width, s.last_frame_pic.height, 0.0};
       }
     }
-    prepare_canvas_inputs(s);
+    engine::inpaint::CanvasMedia cm;
+    prepare_canvas_inputs(s, cm);
+    engine::resolve_render_audio(s.eff, s.eff_pack, options_.has_explicit_audio_mode, s.canvas_audio, cm, s.canvas_frames);
+    if (s.eff_pack.audio_mode == engine::AudioMode::none) strip_audio(s);
     if (!options_.refmods.empty()) {
       const bool allow_audio =
           model_.weights.has_audio && s.eff_pack.audio_mode != engine::AudioMode::none && s.eff.frames != 1;
@@ -1233,16 +1256,23 @@ class H3Pipeline final : public engine::Pipeline {
       s.eff_pack.audio_mode = engine::AudioMode::none;
       strip_audio(s);
     }
-    if (s.geometry.guides.size() > 1) {
-      if (options_.window_frames > 0)
-        throw std::runtime_error("multi-video rendering does not support --window-frames");
-      if (options_.codec_opsd.mode == engine::RefTokensMode::pcrg)
-        throw std::runtime_error("multi-video rendering does not support --ref-tokens pcrg; use --ref-tokens full or --ref-tokens codec");
-      if (!options_.codec_opsd.ref_mask.empty())
-        throw std::runtime_error("multi-video rendering does not support --ref-mask");
-      if (s.eff_pack.audio_mode == engine::AudioMode::forced && s.geometry.standalone_audio.reference_t <= 0)
-        throw std::runtime_error("forced audio with multiple guide videos requires an explicit standalone audio file (--audio <path> or --ref <audio>)");
-    }
+    const std::size_t eff_budget_bytes = effective_budget_bytes();
+    std::size_t ref_video_tokens = 0;
+    for (const engine::GuideGeometry& gg : s.geometry.guides)
+      ref_video_tokens += std::size_t(engine::latent_frames(gg.frames)) * std::size_t(gg.height / 32) * std::size_t(gg.width / 32);
+    const std::size_t win_budget = s.geometry.guides.size() > 1 ? 0 : eff_budget_bytes;
+    s.wplan = engine::plan_windows(s.geometry.video_t, s.geometry.audio_t, s.geometry.total_ref_audio_t(),
+                                   options_.window_frames, options_.window_overlap, win_budget, s.geometry.height / 16,
+                                   s.geometry.width / 16, ref_video_tokens);
+    engine::check_render_compat(
+        s.geometry, s.wplan,
+        {.has_dwd_adapter = !options_.dwd_adapter.empty(),
+         .cfg_scale = s.eff.cfg_scale,
+         .keyframe_until = s.eff_pack.keyframe_until,
+         .ref_tokens_mode = options_.codec_opsd.mode,
+         .has_ref_mask = !options_.codec_opsd.ref_mask.empty(),
+         .window_frames = options_.window_frames,
+         .audio_mode = s.eff_pack.audio_mode});
     if (s.relay.fn) {
       s.relay.base.frames = s.geometry.frames, s.relay.base.width = s.geometry.width, s.relay.base.height = s.geometry.height;
       s.relay.base.video_t = s.geometry.video_t, s.relay.base.video_h = s.geometry.height / 16, s.relay.base.video_w = s.geometry.width / 16;
@@ -1257,16 +1287,6 @@ class H3Pipeline final : public engine::Pipeline {
                             (s.eff_pack.audio_mode == engine::AudioMode::generate && s.geometry.audio_t > 0) ||
                             (s.geometry.is_remake && s.geometry.audio_t > 0 && s.geometry.target_audio_samples > 0);
     codecs.check_required(need_video_enc, !use_dwd && !need_image_dec, need_image_dec, need_audio);
-    const std::size_t eff_budget_bytes = effective_budget_bytes();
-    std::size_t ref_video_tokens = 0;
-    for (const engine::GuideGeometry& gg : s.geometry.guides)
-      ref_video_tokens += std::size_t(engine::latent_frames(gg.frames)) * std::size_t(gg.height / 32) * std::size_t(gg.width / 32);
-    const std::size_t win_budget = s.geometry.guides.size() > 1 ? 0 : eff_budget_bytes;
-    s.wplan = engine::plan_windows(s.geometry.video_t, s.geometry.audio_t, s.geometry.total_ref_audio_t(),
-                                   options_.window_frames, options_.window_overlap, win_budget, s.geometry.height / 16,
-                                   s.geometry.width / 16, ref_video_tokens);
-    if (s.wplan.is_windowed() && !options_.dwd_adapter.empty())
-      throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
 
     ScopeGuard finish_codecs{[&] {
       active_gazes_ = nullptr;
@@ -1333,11 +1353,9 @@ class H3Pipeline final : public engine::Pipeline {
     }
     ScopeGuard detach_hessian{[&] { model_.hessian_capture = nullptr; }};
 
-    plan::Settings win_attn = s.eff_attn;
-    if (s.wplan.is_windowed()) {
-      win_attn.reuse_blocks = 0, win_attn.reuse_adaptive = false;
-      if (win_attn.step_cache == plan::StepCache::reuse) win_attn.step_cache = plan::StepCache::off;
-    }
+    const plan::Settings win_attn = s.wplan.is_windowed() ? model::windowed_attention(s.eff_attn) : s.eff_attn;
+    if (s.wplan.is_windowed() && !(win_attn == s.eff_attn))
+      log("[tela:perf]", "event=windowed_cache_disable reason=windowed impact=reuse_ref_and_step_cache_off");
     const std::size_t stage_bytes =
         (s.wplan.is_windowed() || in.request || !s.request.dwd_adapter.empty())
             ? 0

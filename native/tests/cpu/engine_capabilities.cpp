@@ -100,16 +100,22 @@ int main() {
     TempFiles tmp("tela_cap_test");
     const fs::path dummy_ckpt = tmp.dir / "dummy_ckpt.safetensors";
     const fs::path dummy_ref_lora = tmp.dir / "r.safetensors";
+    const fs::path dummy_canvas = tmp.dir / "a.png";
+    const fs::path dummy_mask = tmp.dir / "m.png";
     { std::ofstream(dummy_ckpt) << "x"; }
     { std::ofstream(dummy_ref_lora) << "x"; }
+    { std::ofstream(dummy_canvas) << "x"; }
+    { std::ofstream(dummy_mask) << "x"; }
     const std::string ckpt_arg = "checkpoint=" + dummy_ckpt.string();
     const std::string models_arg = "models=" + tmp.dir.string();
+    const std::string canvas_arg = "canvas=" + dummy_canvas.string();
+    const std::string mask_arg = "mask=" + dummy_mask.string();
     const std::string ref_lora_arg = "lora=" + dummy_ref_lora.string() + ":0.5:ref";
     const engine::Options valid_h3 = parse_eng({
         ckpt_arg,
         models_arg,
-        "canvas=a.png",
-        "mask=m.png",
+        canvas_arg,
+        mask_arg,
         "denoise=0.7",
         "knots=1,0.5,0",
         "spark=on",

@@ -110,6 +110,30 @@ AudioRef forced_audio_source(const h3_inputs& in) {
   return {in.audio, in.audio_samples, in.audio_rate, in.audio_channels};
 }
 
+void resolve_render_audio(h3_inputs& eff, PackSettings& pack, bool has_explicit_audio_mode,
+                          std::vector<float>& canvas_audio_buf, inpaint::CanvasMedia& canvas, int canvas_frames) {
+  if (pack.audio_mode == AudioMode::none) return;
+  const std::vector<h3_video> raw_guides = input_guides(eff);
+  const bool usable_canvas_audio =
+      canvas_frames > 1 && raw_guides.empty() && eff.audio == nullptr && pack.audio_mode == AudioMode::forced &&
+      canvas.audio_samples > 0 && canvas.audio_rate > 0 &&
+      canvas.audio.size() >= std::size_t(canvas.audio_samples) * 2 &&
+      (std::int64_t(canvas.audio_samples) * k_audio_vae_rate + canvas.audio_rate - 1) / canvas.audio_rate >=
+          k_samples_per_step;
+  if (usable_canvas_audio) {
+    canvas_audio_buf = std::move(canvas.audio);
+    eff.audio = canvas_audio_buf.data();
+    eff.audio_samples = canvas.audio_samples;
+    eff.audio_rate = canvas.audio_rate;
+    eff.audio_channels = 2;
+  }
+  const bool has_single_audio = (raw_guides.size() == 1 && raw_guides[0].audio != nullptr) ||
+                                (raw_guides.empty() && eff.audio != nullptr);
+  if (pack.audio_mode == AudioMode::forced && !has_explicit_audio_mode && !pack.is_remake) {
+    if (raw_guides.size() >= 2 || !has_single_audio) pack.audio_mode = AudioMode::generate;
+  }
+}
+
 Geometry geometry(const h3_inputs& in, const PackSettings& settings, const KeyframeInputs* keyframes) {
   const auto refuse = [](const std::string& what) { throw std::runtime_error("inputs: " + what); };
   const std::vector<h3_video> guides = input_guides(in);
@@ -152,10 +176,16 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
   if (in.frames == 1 || (in.frames == 0 && settings.is_image_model)) {
     g.frames = 1;
   } else if (in.frames > 1) {
+    if (settings.is_image_model)
+      refuse("image-only checkpoint only supports single-frame rendering (--frames 1)");
     g.frames = round_up_frames(in.frames);
   } else {
     g.frames = !guides.empty() ? clip_frames(guides[0].frames) : 73;
   }
+  if (!guides.empty() && g.frames < 5)
+    refuse("guide video requires video generation (--frames >= 5)");
+  if (settings.is_facefix && (has_first || has_last || !settings.pins.empty()))
+    refuse("--facefix cannot be combined with --first-frame, --last-frame, or --pins");
   if (settings.is_remake && guides[0].frames < g.frames)
     refuse("remake guide has " + std::to_string(guides[0].frames) + " frames, " + std::to_string(g.frames) + " needed");
   if ((has_first || has_last) && g.frames < 5)
