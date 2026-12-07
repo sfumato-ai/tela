@@ -127,6 +127,46 @@ int main() {
       std::printf("synth encode: default=%s crf0/yuv444p PSNR=%.1f dB\n",
                   def_fmt.c_str(), loss_psnr);
       check::require(loss_back.count == sf && loss_psnr > 45.0, "crf=0 yuv444p PSNR too low");
+
+      const struct {
+        int w;
+        int h;
+        int mode;
+      } png_cases[] = {{1, 1, 0}, {7, 5, 1}, {64, 48, 0}, {64, 48, 1}, {137, 93, 2}};
+      for (const auto& c : png_cases) {
+        std::vector<std::uint8_t> rgb(std::size_t(c.w) * c.h * 3);
+        std::uint32_t rng = 0x12345678u ^ std::uint32_t(c.w * 131 + c.h * 17 + c.mode);
+        for (int y = 0; y < c.h; ++y)
+          for (int x = 0; x < c.w; ++x) {
+            const std::size_t idx = (std::size_t(y) * c.w + x) * 3;
+            if (c.mode == 0) {
+              rgb[idx + 0] = 0x33;
+              rgb[idx + 1] = 0x66;
+              rgb[idx + 2] = 0x99;
+            } else if (c.mode == 1) {
+              rgb[idx + 0] = static_cast<std::uint8_t>((x * 7 + y * 3) & 0xff);
+              rgb[idx + 1] = static_cast<std::uint8_t>((x * 2 + y * 11) & 0xff);
+              rgb[idx + 2] = static_cast<std::uint8_t>((x * 5 ^ y * 9) & 0xff);
+            } else {
+              for (int ch = 0; ch < 3; ++ch) {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                rgb[idx + ch] = static_cast<std::uint8_t>(rng & 0xff);
+              }
+            }
+          }
+        h3_outputs pout{};
+        pout.frames = rgb.data();
+        pout.frame_count = 1;
+        pout.width = c.w;
+        pout.height = c.h;
+        const fs::path png_path = dir / ("fast_" + std::to_string(c.w) + "x" + std::to_string(c.h) + "_" + std::to_string(c.mode) + ".png");
+        engine::write_image(pout, png_path);
+        const engine::Picture back_pic = engine::read_picture(png_path);
+        check::require(back_pic.width == c.w && back_pic.height == c.h && back_pic.rgb == rgb,
+                       "fast lossless PNG mismatch for " + png_path.filename().string());
+      }
     }
 
     const engine::Clip clip = engine::read_clip(check::data("S1-01/input/crush-guide-3s.mp4"));

@@ -44,6 +44,8 @@ struct Load {
   float* values = nullptr;
   void* stage = nullptr;
   void* factors = nullptr;
+  void* fold_scratch = nullptr;
+  std::size_t fold_scratch_bytes = 0;
 
   std::byte* block_stage = nullptr;
   bool block_host_direct = false;

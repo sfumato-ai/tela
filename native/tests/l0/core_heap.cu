@@ -648,6 +648,52 @@ void test_borrowed_tail() {
   std::filesystem::remove(path);
 }
 
+void test_seppia_elastic_vmm(std::mt19937& random) {
+  auto stream = h3::gpu::Stream::create(false, true);
+  h3::Heap heap;
+  heap.reserve(64 * MiB);
+  const std::size_t gran = heap.granularity();
+  require(heap.reserved() >= 64 * MiB && heap.mapped() == 0 && gran > 0,
+          "reserve establishes VA without mapping");
+  heap.grow(8 * MiB, gran);
+  require(heap.mapped() >= 8 * MiB, "grow maps physical pages");
+  void* p0 = heap.reserve_slice(6 * MiB, 256);
+  require(reinterpret_cast<std::uintptr_t>(p0) == heap.base_address() && heap.used() == 6 * MiB,
+          "reserve_slice bumps offset");
+  Buffer b0{static_cast<std::uint32_t*>(p0), (6 * MiB) / 4, std::uint32_t(random())};
+  fill(stream, b0);
+  void* p1 = heap.reserve_slice(6 * MiB, 256);
+  const std::size_t off2 = reinterpret_cast<std::uintptr_t>(p1) - heap.base_address();
+  heap.grow(off2 + 6 * MiB, gran);
+  Buffer b1{static_cast<std::uint32_t*>(p1), (6 * MiB) / 4, std::uint32_t(random())};
+  fill(stream, b1);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  require_pattern(b0, "elastic slice 0 before shrink");
+  require_pattern(b1, "elastic slice 1 before shrink");
+
+  const std::size_t keep = (off2 / gran) * gran;
+  heap.set_resident(keep, stream, h3::HostPin::unpinned);
+  require(heap.mapped() == keep, "partial unpinned set_resident shrinks to boundary");
+  heap.set_resident(heap.used(), stream, h3::HostPin::unpinned);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  require_pattern(b0, "elastic slice 0 after partial shrink+restore");
+  require_pattern(b1, "elastic slice 1 after partial shrink+restore");
+
+  h3::Heap moved(std::move(heap));
+  require(heap.reserved() == 0 && heap.used() == 0 && moved.used() == off2 + 6 * MiB, "move ctor transfers Heap");
+  require_pattern(b0, "moved Heap slice 0");
+  require_pattern(b1, "moved Heap slice 1");
+
+  moved.grow(24 * MiB, gran);
+  require(moved.mapped() == 24 * MiB, "grow extends over-provisioned tail");
+  moved.shrink(16 * MiB);
+  require(moved.mapped() == 16 * MiB, "shrink unmaps over-provisioned tail");
+  moved.trim();
+  require(moved.mapped() == ((moved.used() + gran - 1) / gran) * gran, "trim reclaims unused tail");
+  moved.release();
+  require(moved.reserved() == 0 && moved.mapped() == 0 && moved.used() == 0, "release frees VA and pages");
+}
+
 }
 
 int main() {
@@ -664,5 +710,6 @@ int main() {
     test_failed_pin_retry_latch();
     test_unpinned_evict_park_restore(random);
     test_deferred_reserve_align_and_restore(random);
+    test_seppia_elastic_vmm(random);
   });
 }

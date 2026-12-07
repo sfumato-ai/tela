@@ -737,9 +737,8 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     cache.consec_skips = 0;
   };
 
-  const bool defer_sync = attention.cuda_graph != plan::CudaGraph::off && steps > 1 && !cache.active &&
-                          request.layout_no_kf.rows == 0 && !(model.progress && model.progress->on_step_x0) &&
-                          !gpu::is_paced();
+  const bool defer_sync = steps > 1 && !cache.active && request.layout_no_kf.rows == 0 &&
+                          !(model.progress && model.progress->on_step_x0) && !gpu::is_paced();
   if (defer_sync) {
     std::vector<gpu::Event> marks;
     marks.reserve(std::size_t(steps + 1));

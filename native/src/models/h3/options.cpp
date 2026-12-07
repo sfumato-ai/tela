@@ -377,7 +377,7 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
 
 std::filesystem::path find_default_checkpoint(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4) {
   namespace fs = std::filesystem;
-  std::vector<fs::path> nvfp4, w4a4, others;
+  std::vector<fs::path> int8, nvfp4, int4, others;
   std::set<std::string> seen;
   for (const parse::ModelRoot& rt : roots) {
     if (rt.dir.empty()) continue;
@@ -396,17 +396,20 @@ std::filesystem::path find_default_checkpoint(std::span<const parse::ModelRoot> 
       if (!name.ends_with(".safetensors")) continue;
       if (name.find("minimax") == std::string::npos || name.find("h3") == std::string::npos) continue;
       if (!seen.insert(fname).second) continue;
-      if (name.find("nvfp4") != std::string::npos) {
+      if (name.find("int8") != std::string::npos) {
+        int8.push_back(p);
+      } else if (name.find("nvfp4") != std::string::npos) {
         if (prefer_nvfp4) nvfp4.push_back(p);
       } else if (name.find("w4a4") != std::string::npos || name.find("int4") != std::string::npos) {
-        w4a4.push_back(p);
+        int4.push_back(p);
       } else {
         others.push_back(p);
       }
     }
   }
+  if (!int8.empty()) return int8.front();
   if (!nvfp4.empty()) return nvfp4.front();
-  if (!w4a4.empty()) return w4a4.front();
+  if (!int4.empty()) return int4.front();
   if (!others.empty()) return others.front();
   return {};
 }

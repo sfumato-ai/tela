@@ -305,27 +305,82 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
       continue;
     }
 
-    std::size_t span_start = 0, span_end = 0;
-    const std::size_t j = coalesce_span(copies, order, i, slot_bytes_, span_start, span_end);
-    const std::size_t span_bytes = span_end - span_start;
-    const os::MappedFile* file = first.src.file;
-    const FilePlan plan = plan_read(file, span_start, span_bytes);
     std::byte* slot_buf = acquire_slot();
-    const std::size_t base_off = fill_from_file(slot_buf, file, span_start, span_bytes, plan);
+    std::size_t used = 0;
     bool queued = false;
     try {
-      for (std::size_t k = i; k < j; ++k) {
-        const DevCopy& item = copies[order[k]];
-        CUDA_CHECK(cudaMemcpyAsync(item.dst_dev, slot_buf + (item.src.offset_bytes - base_off), item.src.bytes,
-                                   cudaMemcpyHostToDevice, stream));
-        queued = true;
+      while (i < order.size()) {
+        const DevCopy& cur = copies[order[i]];
+        if (!cur.src.file || cur.src.bytes > slot_bytes_) break;
+        std::size_t span_start = 0, span_end = 0;
+        const std::size_t j = coalesce_span(copies, order, i, slot_bytes_, span_start, span_end);
+        const std::size_t span_bytes = span_end - span_start;
+        const FilePlan plan = plan_read(cur.src.file, span_start, span_bytes);
+        const std::size_t align = (plan.kind == JobKind::read_direct) ? plan.align : std::size_t(16);
+        const std::size_t aligned_used = round_up(used, align);
+        const std::size_t read_len =
+            (plan.kind == JobKind::read_direct)
+                ? round_up((span_start - (span_start & ~(plan.align - 1))) + span_bytes, plan.align)
+                : span_bytes;
+        if (queued && aligned_used + read_len > slot_bytes_) break;
+        const std::size_t base_off = fill_from_file(slot_buf + aligned_used, cur.src.file, span_start, span_bytes, plan);
+        for (std::size_t k = i; k < j; ++k) {
+          const DevCopy& item = copies[order[k]];
+          CUDA_CHECK(cudaMemcpyAsync(item.dst_dev, slot_buf + aligned_used + (item.src.offset_bytes - base_off),
+                                     item.src.bytes, cudaMemcpyHostToDevice, stream));
+          queued = true;
+        }
+        used = aligned_used + read_len;
+        i = j;
       }
     } catch (...) {
       if (queued) record_or_sync_slot(stream);
       throw;
     }
-    submit_slot(stream);
-    i = j;
+    if (queued) submit_slot(stream);
+  }
+}
+
+void PinnedUploader::download(void* dst_host, const void* src_dev, std::size_t bytes, cudaStream_t stream) {
+  if (bytes == 0) return;
+  if (!dst_host || !src_dev) throw std::invalid_argument("PinnedUploader::download: null pointer");
+  if (!ensure_gpu()) {
+    CUDA_CHECK(cudaMemcpyAsync(dst_host, src_dev, bytes, cudaMemcpyDeviceToHost, stream));
+    gpu::sync_setup(stream);
+    return;
+  }
+  drain();
+  auto* dst = static_cast<std::byte*>(dst_host);
+  const auto* src = static_cast<const std::byte*>(src_dev);
+  struct PendingD2h {
+    std::byte* dst = nullptr;
+    std::size_t bytes = 0;
+  };
+  PendingD2h pending[2]{};
+  auto flush_slot = [&](int s) {
+    if (!in_flight_[s]) return;
+    done_[s].sync();
+    in_flight_[s] = false;
+    if (pending[s].bytes > 0) {
+      run_copy(pending[s].dst, buf_[s]->data(), pending[s].bytes);
+      pending[s] = {};
+    }
+  };
+  try {
+    for (std::size_t off = 0; off < bytes;) {
+      const int s = slot_;
+      flush_slot(s);
+      const std::size_t chunk = std::min(slot_bytes_, bytes - off);
+      CUDA_CHECK(cudaMemcpyAsync(buf_[s]->data(), src + off, chunk, cudaMemcpyDeviceToHost, stream));
+      pending[s] = {dst + off, chunk};
+      submit_slot(stream);
+      off += chunk;
+    }
+    flush_slot(slot_);
+    flush_slot(slot_ ^ 1);
+  } catch (...) {
+    drain();
+    throw;
   }
 }
 

@@ -32,6 +32,7 @@ struct Options {
   PreviewMode preview = PreviewMode::auto_;
   bool is_cache = true;
   bool is_preload_codecs = false;
+  bool is_oneshot = false;
   int steps = 0;
   float cfg_scale = 0.0f;
   std::string prompt_neg;

@@ -103,10 +103,8 @@ void recreate_stream_on_device(h3_engine& e, int to_device) {
 
 void teardown_pipeline(Pipeline* pipe, cudaStream_t stream) noexcept {
   if (!pipe || !stream) return;
-  try {
-    pipe->free_vram(stream);
-    gpu::sync_setup(stream);
-  } catch (...) {}
+  pipe->release_vram(stream);
+  gpu::drain_teardown(stream);
 }
 
 void commit_engine_state(h3_engine& e, const Family* fam, std::unique_ptr<Pipeline> pipe, Options next,

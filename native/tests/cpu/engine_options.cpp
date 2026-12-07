@@ -564,17 +564,26 @@ int main() {
         const fs::path fake_models = scratch / "models";
         fs::create_directories(fake_models / "diffusion_models");
         std::ofstream(fake_models / "diffusion_models/unrelated.safetensors") << "x";
-        std::ofstream(fake_models / "diffusion_models/Minimax-h3_v1.3_int8.safetensors") << "x";
-        require(model::find_default_checkpoint(fake_models).filename() == "Minimax-h3_v1.3_int8.safetensors",
-                "find_default_checkpoint finds H3 INT8");
+        std::ofstream(fake_models / "diffusion_models/minimax-h3-ref2va-bf16.safetensors") << "x";
+        require(model::find_default_checkpoint(fake_models, false).filename() == "minimax-h3-ref2va-bf16.safetensors",
+                "find_default_checkpoint falls back to other H3 checkpoints");
         std::ofstream(fake_models / "diffusion_models/minimax-h3-ref2va-w4a4.safetensors") << "x";
-        require(model::find_default_checkpoint(fake_models).filename() == "minimax-h3-ref2va-w4a4.safetensors",
-                "find_default_checkpoint prefers self-contained W4A4");
+        require(model::find_default_checkpoint(fake_models, false).filename() == "minimax-h3-ref2va-w4a4.safetensors",
+                "find_default_checkpoint prefers int4/w4a4 over other checkpoints");
         std::ofstream(fake_models / "diffusion_models/minimax-h3-ref2va-nvfp4.safetensors") << "x";
         require(model::find_default_checkpoint(fake_models, false).filename() == "minimax-h3-ref2va-w4a4.safetensors",
                 "find_default_checkpoint skips NVFP4 outside Blackwell");
         require(model::find_default_checkpoint(fake_models, true).filename() == "minimax-h3-ref2va-nvfp4.safetensors",
-                "find_default_checkpoint prefers NVFP4 on Blackwell");
+                "find_default_checkpoint prefers NVFP4 over int4 on Blackwell");
+        std::ofstream(fake_models / "diffusion_models/Minimax-h3_v1.3_int8.safetensors") << "x";
+        require(model::find_default_checkpoint(fake_models, false).filename() == "Minimax-h3_v1.3_int8.safetensors",
+                "find_default_checkpoint prefers INT8 over w4a4/nvfp4");
+        require(model::find_default_checkpoint(fake_models, true).filename() == "Minimax-h3_v1.3_int8.safetensors",
+                "find_default_checkpoint prefers INT8 first on Blackwell too");
+        const std::string_view os_on[] = {"one-shot=on"};
+        const std::string_view os_off[] = {"oneshot=off"};
+        require(engine::parse(os_on).is_oneshot, "one-shot=on sets is_oneshot");
+        require(!engine::parse(os_off).is_oneshot, "oneshot=off clears is_oneshot");
 
         cli::DoctorReport dr{};
         dr.cuda_ok = true;

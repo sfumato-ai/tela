@@ -68,6 +68,32 @@ class MappedFile {
   std::unique_ptr<DirectState> direct_;
 };
 
+struct PrefaultRange {
+  const std::byte* data = nullptr;
+  std::size_t bytes = 0;
+};
+
+class AsyncPrefaulter {
+ public:
+  AsyncPrefaulter() noexcept;
+  ~AsyncPrefaulter() noexcept;
+
+  AsyncPrefaulter(const AsyncPrefaulter&) = delete;
+  AsyncPrefaulter& operator=(const AsyncPrefaulter&) = delete;
+  AsyncPrefaulter(AsyncPrefaulter&& other) noexcept;
+  AsyncPrefaulter& operator=(AsyncPrefaulter&& other) noexcept;
+
+  void start(std::vector<PrefaultRange> ranges);
+  void stop() noexcept;
+  bool active() const noexcept;
+  bool finished() const noexcept;
+  std::size_t prefaulted_bytes() const noexcept;
+
+ private:
+  struct State;
+  std::unique_ptr<State> state_;
+};
+
 class Process {
  public:
   Process(const std::vector<std::string>& args, bool pipe_stdin, bool pipe_stdout, bool merge_stderr = false);

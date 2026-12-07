@@ -1,5 +1,7 @@
 #include "core/os.h"
 
+#include "core/math.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -9,6 +11,7 @@
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -404,6 +407,31 @@ std::wstring quote_win_arg(const std::wstring& arg) {
 }
 #endif
 
+void advise_willneed_ptr(const std::byte* ptr, std::size_t bytes) noexcept {
+  if (ptr == nullptr || bytes == 0) return;
+#ifdef _WIN32
+  struct WinMemRange {
+    PVOID virtual_address;
+    SIZE_T number_of_bytes;
+  };
+  using PrefetchFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, WinMemRange*, ULONG);
+  static const PrefetchFn prefetch_vm = []() noexcept -> PrefetchFn {
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    return k32 ? reinterpret_cast<PrefetchFn>(GetProcAddress(k32, "PrefetchVirtualMemory")) : nullptr;
+  }();
+  if (prefetch_vm) {
+    WinMemRange entry{const_cast<std::byte*>(ptr), bytes};
+    (void)prefetch_vm(GetCurrentProcess(), 1, &entry, 0);
+  }
+#else
+  const std::size_t pg = page_size_bytes();
+  const auto raw = reinterpret_cast<std::uintptr_t>(ptr);
+  const std::uintptr_t aligned = raw & ~(static_cast<std::uintptr_t>(pg) - 1u);
+  const std::size_t len = bytes + static_cast<std::size_t>(raw - aligned);
+  (void)::madvise(reinterpret_cast<void*>(aligned), len, MADV_WILLNEED);
+#endif
+}
+
 }
 
 struct MappedFile::DirectState {
@@ -569,8 +597,160 @@ void MappedFile::advise_dontneed(std::size_t offset, std::size_t bytes) const no
   const std::size_t pg = page_size_bytes();
   const std::size_t begin = (offset + pg - 1) / pg * pg;
   const std::size_t end = (bytes == 0 || bytes > size_ - offset) ? size_ : offset + bytes;
-  if (begin < end) ::madvise(const_cast<std::byte*>(data_) + begin, end - begin, MADV_DONTNEED);
+  if (begin < end) {
+    ::madvise(const_cast<std::byte*>(data_) + begin, end - begin, MADV_DONTNEED);
+#ifdef __linux__
+    if (direct_ && !path_.empty()) {
+      std::call_once(direct_->cached_open_once, [&] {
+        const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+          (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+          direct_->cached_fd = fd;
+        }
+      });
+      if (direct_->cached_fd >= 0) {
+        (void)::posix_fadvise(direct_->cached_fd, static_cast<off_t>(begin), static_cast<off_t>(end - begin),
+                              POSIX_FADV_DONTNEED);
+      }
+    }
 #endif
+  }
+#endif
+}
+
+struct AsyncPrefaulter::State {
+  std::atomic<bool> stop{false};
+  std::atomic<bool> finished{false};
+  std::atomic<std::size_t> active_workers{0};
+  std::atomic<std::size_t> prefaulted_bytes{0};
+  std::vector<std::thread> workers;
+
+  ~State() noexcept {
+    stop.store(true, std::memory_order_release);
+    for (std::thread& t : workers) {
+      if (t.joinable()) t.join();
+    }
+  }
+};
+
+AsyncPrefaulter::AsyncPrefaulter() noexcept = default;
+AsyncPrefaulter::~AsyncPrefaulter() noexcept { stop(); }
+AsyncPrefaulter::AsyncPrefaulter(AsyncPrefaulter&& other) noexcept = default;
+
+AsyncPrefaulter& AsyncPrefaulter::operator=(AsyncPrefaulter&& other) noexcept {
+  if (this != &other) {
+    stop();
+    state_ = std::move(other.state_);
+  }
+  return *this;
+}
+
+void AsyncPrefaulter::stop() noexcept { state_.reset(); }
+
+bool AsyncPrefaulter::active() const noexcept {
+  return state_ != nullptr && !state_->finished.load(std::memory_order_acquire) &&
+         !state_->stop.load(std::memory_order_acquire);
+}
+
+bool AsyncPrefaulter::finished() const noexcept {
+  return state_ != nullptr && state_->finished.load(std::memory_order_acquire);
+}
+
+std::size_t AsyncPrefaulter::prefaulted_bytes() const noexcept {
+  return state_ != nullptr ? state_->prefaulted_bytes.load(std::memory_order_relaxed) : 0;
+}
+
+void AsyncPrefaulter::start(std::vector<PrefaultRange> ranges) {
+  stop();
+  std::vector<PrefaultRange> valid;
+  valid.reserve(ranges.size());
+  std::size_t total_bytes = 0;
+  for (const PrefaultRange& r : ranges) {
+    if (r.data != nullptr && r.bytes > 0) {
+      valid.push_back(r);
+      total_bytes += r.bytes;
+    }
+  }
+  if (valid.empty()) return;
+
+  auto st = std::make_unique<State>();
+  constexpr std::size_t k_parallel_min_bytes = std::size_t{256} << 20;
+  const std::size_t hw = std::max<std::size_t>(1, std::thread::hardware_concurrency());
+  const std::size_t n_workers =
+      total_bytes >= k_parallel_min_bytes ? std::clamp<std::size_t>(hw / 4, 1, 4) : 1;
+  const std::size_t pg = page_size_bytes();
+
+  std::vector<std::vector<PrefaultRange>> shards(n_workers);
+  const std::size_t stripe_bytes = round_up(div_up(total_bytes, n_workers), pg);
+  std::size_t worker_idx = 0;
+  std::size_t worker_rem = stripe_bytes;
+  for (const PrefaultRange& r : valid) {
+    std::size_t off = 0;
+    while (off < r.bytes) {
+      if (worker_rem == 0 && worker_idx + 1 < n_workers) {
+        ++worker_idx;
+        worker_rem = stripe_bytes;
+      }
+      const std::size_t take = (worker_idx + 1 < n_workers)
+                                   ? std::min(r.bytes - off, worker_rem)
+                                   : (r.bytes - off);
+      shards[worker_idx].push_back(PrefaultRange{r.data + off, take});
+      off += take;
+      worker_rem = take <= worker_rem ? (worker_rem - take) : 0;
+    }
+  }
+
+  std::size_t launched = 0;
+  for (const auto& s : shards) {
+    if (!s.empty()) ++launched;
+  }
+  st->active_workers.store(launched, std::memory_order_release);
+  st->workers.reserve(launched);
+
+  State* const raw_st = st.get();
+  for (std::size_t w = 0; w < n_workers; ++w) {
+    if (shards[w].empty()) continue;
+    st->workers.emplace_back([raw_st, pg, work = std::move(shards[w])]() noexcept {
+      constexpr std::size_t k_chunk = std::size_t{16} << 20;
+      volatile std::uint8_t sink = 0;
+      std::uint8_t acc = 0;
+      for (const PrefaultRange& r : work) {
+        if (raw_st->stop.load(std::memory_order_acquire)) break;
+        for (std::size_t off = 0; off < r.bytes; off += k_chunk) {
+          if (raw_st->stop.load(std::memory_order_acquire)) break;
+          const std::size_t len = std::min(k_chunk, r.bytes - off);
+          if (off == 0) advise_willneed_ptr(r.data, len);
+          if (off + len < r.bytes) {
+            const std::size_t next_len = std::min(k_chunk, r.bytes - (off + len));
+            advise_willneed_ptr(r.data + off + len, next_len);
+          }
+          const auto* base = reinterpret_cast<const volatile std::uint8_t*>(r.data + off);
+          std::size_t touched = 0;
+          std::size_t pages_since_check = 0;
+          for (std::size_t p = 0; p < len; p += pg) {
+            acc ^= base[p];
+            touched += std::min(pg, len - p);
+            if (++pages_since_check >= 256) {
+              pages_since_check = 0;
+              raw_st->prefaulted_bytes.fetch_add(touched, std::memory_order_relaxed);
+              touched = 0;
+              if (raw_st->stop.load(std::memory_order_relaxed)) break;
+            }
+          }
+          if (touched > 0) {
+            raw_st->prefaulted_bytes.fetch_add(touched, std::memory_order_relaxed);
+          }
+        }
+      }
+      sink = acc;
+      (void)sink;
+      if (raw_st->active_workers.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
+          !raw_st->stop.load(std::memory_order_acquire)) {
+        raw_st->finished.store(true, std::memory_order_release);
+      }
+    });
+  }
+  state_ = std::move(st);
 }
 
 std::optional<std::size_t> MappedFile::offset_of(const void* ptr, std::size_t bytes) const noexcept {
