@@ -55,6 +55,7 @@ struct SparkFp4Traits<Fp4PvMode::fp4> {
   static constexpr int v_bytes = k_v4_bytes;
   static constexpr int vs_bytes = head_dim * 4;
   static constexpr bool has_v_sf = true;
+  static constexpr float slack = 0.75f;
   static constexpr float shift = 10.0f;
 
   __device__ __forceinline__ static int map_slot(int key) { return fp4::slot_fp4(key); }
@@ -72,7 +73,7 @@ __global__ void __launch_bounds__(k_gather_threads, 4)
   __shared__ __align__(16) float scratch[head_dim];
   h3::kernels::pdl_wait();
 
-  const int qb = blockIdx.x, h = blockIdx.y;
+  const int h = blockIdx.x, qb = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int t0 = qb * tile, len = min(tile, rows - t0);
   const bool do_k = (k_stride <= 1) || (qb % k_stride == 0);
@@ -112,7 +113,7 @@ __global__ void __launch_bounds__(k_gather_threads, 4)
 
     float v[4];
     unpack_bf16x4(
-        *reinterpret_cast<const uint2*>(src.v + std::size_t(t0 + t) * src.row_stride + h * src.head_stride + 4 * lane),
+        l2::load_u32x2_cs(src.v + std::size_t(t0 + t) * src.row_stride + h * src.head_stride + 4 * lane),
         v);
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
@@ -219,7 +220,7 @@ __global__ void __launch_bounds__(k_gather_threads, 3)
   __shared__ float smax, sden, slm;
   h3::kernels::pdl_wait();
 
-  const int kb = blockIdx.x, h = blockIdx.y;
+  const int h = blockIdx.x, kb = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int t0 = kb * tile, len = min(tile, rows - t0);
   const int ch = tid & (head_dim - 1), half_t = tid >> 7;
@@ -319,7 +320,7 @@ __global__ void __launch_bounds__(k_gather_threads, 3)
   for (int i = warp; i < len; i += k_gather_warps) {
     const int e = e_row[i];
     *reinterpret_cast<uint2*>(smem.bf16 + i * head_dim + 4 * lane) =
-        *reinterpret_cast<const uint2*>(src.v + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
+        l2::load_u32x2_cs(src.v + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
   }
   __syncthreads();
 
@@ -647,8 +648,8 @@ __device__ __forceinline__ void tile_softmax_pv_fp4_mode(const float (&p)[8][4],
   const bool need1 = (!IsGuarded || has[1]) && (bmax[1] > m_r[1] + pv_tau);
   if (!__any_sync(0xffffffffu, need0 || need1)) return;
 
-  const bool up0 = (!IsGuarded || has[0]) && (bmax[0] > m_r[0]);
-  const bool up1 = (!IsGuarded || has[1]) && (bmax[1] > m_r[1]);
+  const bool up0 = (!IsGuarded || has[0]) && (bmax[0] > m_r[0] + T::slack);
+  const bool up1 = (!IsGuarded || has[1]) && (bmax[1] > m_r[1] + T::slack);
   if (__any_sync(0xffffffffu, up0 || up1)) {
     const float a0 = up0 ? ptx::ex2(m_r[0] - bmax[0]) : 1.f;
     const float a1 = up1 ? ptx::ex2(m_r[1] - bmax[1]) : 1.f;
@@ -929,8 +930,7 @@ __global__ void __launch_bounds__(DWarps * 32, MinBlocks) exact_dense_fp4_kernel
     }
   };
 
-  const bool rev = (blockIdx.x & 1) == 0;
-  auto kb_of = [&](int step) { return rev ? (pm.tiles - 1 - step) : step; };
+  auto kb_of = [&](int step) { return pm.tiles - 1 - step; };
   if (pm.tiles > 0) stage_tile(kb_of(0), 0);
   commit_copies();
   const int tail_rem = pm.rows - (pm.tiles - 1) * tile;
@@ -1306,27 +1306,43 @@ void launch_exact_fp4(const Dims& dims, const ExactFp4Params& pm, cudaStream_t s
   const int dense_rows = dims.rows - dims.sink_first * tile;
   if (dense_rows > 0) {
     const int sms = ptx::device_sm_count();
-    constexpr int mb8 = (PvMode == Fp4PvMode::fp8) ? 2 : 1;
-    constexpr int mb4 = (PvMode == Fp4PvMode::fp8) ? 3 : 2;
+    constexpr int mb4 = 3;
+    constexpr int stage_bytes = k_k_bytes + T::v_bytes + 512 + T::vs_bytes;
     auto wave_eff = [&](int d_warps, int mb) {
       const int ctas = div_up(dense_rows, d_warps * 16) * dims.heads;
       const int cap = sms * mb;
       return double(ctas) / double(div_up(ctas, cap) * cap);
     };
-    const bool use_w4 = wave_eff(4, mb4) > wave_eff(8, mb8) * 1.08;
-    constexpr int stage_bytes = k_k_bytes + T::v_bytes + 512 + T::vs_bytes;
-    if (use_w4) {
-      constexpr int q_smem = 4 * (16 * fp4::k_row_bytes + 128);
-      constexpr int dense_smem = (2 * stage_bytes > q_smem) ? (2 * stage_bytes) : q_smem;
-      ptx::configure_smem<exact_dense_fp4_kernel<PvMode, 4, mb4>>(dense_smem);
-      exact_dense_fp4_kernel<PvMode, 4, mb4>
-          <<<dim3(div_up(dense_rows, 4 * 16), dims.heads), 4 * 32, dense_smem, stream>>>(pm);
+    if constexpr (PvMode == Fp4PvMode::fp4) {
+      const bool use_w4 = wave_eff(4, mb4) > wave_eff(12, 1) * 1.04;
+      if (use_w4) {
+        constexpr int q_smem = 4 * (16 * fp4::k_row_bytes + 128);
+        constexpr int dense_smem = (2 * stage_bytes > q_smem) ? (2 * stage_bytes) : q_smem;
+        ptx::configure_smem<exact_dense_fp4_kernel<PvMode, 4, mb4>>(dense_smem);
+        exact_dense_fp4_kernel<PvMode, 4, mb4>
+            <<<dim3(div_up(dense_rows, 4 * 16), dims.heads), 4 * 32, dense_smem, stream>>>(pm);
+      } else {
+        constexpr int q_smem = 12 * (16 * fp4::k_row_bytes + 128);
+        constexpr int dense_smem = (2 * stage_bytes > q_smem) ? (2 * stage_bytes) : q_smem;
+        ptx::configure_smem<exact_dense_fp4_kernel<PvMode, 12, 1>>(dense_smem);
+        exact_dense_fp4_kernel<PvMode, 12, 1>
+            <<<dim3(div_up(dense_rows, 12 * 16), dims.heads), 12 * 32, dense_smem, stream>>>(pm);
+      }
     } else {
-      constexpr int q_smem = 8 * (16 * fp4::k_row_bytes + 128);
-      constexpr int dense_smem = (2 * stage_bytes > q_smem) ? (2 * stage_bytes) : q_smem;
-      ptx::configure_smem<exact_dense_fp4_kernel<PvMode, 8, mb8>>(dense_smem);
-      exact_dense_fp4_kernel<PvMode, 8, mb8>
-          <<<dim3(div_up(dense_rows, 8 * 16), dims.heads), 8 * 32, dense_smem, stream>>>(pm);
+      const bool use_w4 = wave_eff(4, mb4) > wave_eff(8, 2) * 1.08;
+      if (use_w4) {
+        constexpr int q_smem = 4 * (16 * fp4::k_row_bytes + 128);
+        constexpr int dense_smem = (2 * stage_bytes > q_smem) ? (2 * stage_bytes) : q_smem;
+        ptx::configure_smem<exact_dense_fp4_kernel<PvMode, 4, mb4>>(dense_smem);
+        exact_dense_fp4_kernel<PvMode, 4, mb4>
+            <<<dim3(div_up(dense_rows, 4 * 16), dims.heads), 4 * 32, dense_smem, stream>>>(pm);
+      } else {
+        constexpr int q_smem = 8 * (16 * fp4::k_row_bytes + 128);
+        constexpr int dense_smem = (2 * stage_bytes > q_smem) ? (2 * stage_bytes) : q_smem;
+        ptx::configure_smem<exact_dense_fp4_kernel<PvMode, 8, 2>>(dense_smem);
+        exact_dense_fp4_kernel<PvMode, 8, 2>
+            <<<dim3(div_up(dense_rows, 8 * 16), dims.heads), 8 * 32, dense_smem, stream>>>(pm);
+      }
     }
     CUDA_CHECK(cudaGetLastError());
   }
@@ -1344,10 +1360,10 @@ void run_spark_fp4_typed(const Source& src, const Dims& dims, const std::int32_t
   const int n_samples = (dims.tiles + k_stride - 1) / k_stride;
   CUDA_CHECK(cudaMemsetAsync(b.v_scale, 0, std::size_t(dims.heads) * head_dim * sizeof(float), stream));
   if (src.input == Input::qkv) {
-    quantize_q_fp4_spark_kernel<true, PvMode><<<dim3(dims.tiles, dims.heads), k_gather_threads, 0, stream>>>(
+    quantize_q_fp4_spark_kernel<true, PvMode><<<dim3(dims.heads, dims.tiles), k_gather_threads, 0, stream>>>(
         src, b, query_permutation, order, dims.rows, dims.queries, dims.tiles, dims.padded, dims.video_tokens, k_stride);
   } else {
-    quantize_q_fp4_spark_kernel<false, PvMode><<<dim3(dims.tiles, dims.heads), k_gather_threads, 0, stream>>>(
+    quantize_q_fp4_spark_kernel<false, PvMode><<<dim3(dims.heads, dims.tiles), k_gather_threads, 0, stream>>>(
         src, b, query_permutation, order, dims.rows, dims.queries, dims.tiles, dims.padded, dims.video_tokens, k_stride);
   }
   CUDA_CHECK(cudaGetLastError());
@@ -1355,10 +1371,10 @@ void run_spark_fp4_typed(const Source& src, const Dims& dims, const std::int32_t
       b, dims.rows, dims.tiles, dims.video_tokens, dims.padded, n_samples);
   CUDA_CHECK(cudaGetLastError());
   if (src.input == Input::qkv) {
-    summarize_kv_fp4_spark_kernel<true, PvMode><<<dim3(dims.tiles, dims.heads), k_gather_threads, 0, stream>>>(
+    summarize_kv_fp4_spark_kernel<true, PvMode><<<dim3(dims.heads, dims.tiles), k_gather_threads, 0, stream>>>(
         src, b, key_permutation, order, dims.rows, dims.tiles, dims.padded, dims.video_tokens);
   } else {
-    summarize_kv_fp4_spark_kernel<false, PvMode><<<dim3(dims.tiles, dims.heads), k_gather_threads, 0, stream>>>(
+    summarize_kv_fp4_spark_kernel<false, PvMode><<<dim3(dims.heads, dims.tiles), k_gather_threads, 0, stream>>>(
         src, b, key_permutation, order, dims.rows, dims.tiles, dims.padded, dims.video_tokens);
   }
   CUDA_CHECK(cudaGetLastError());

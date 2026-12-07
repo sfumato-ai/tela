@@ -57,6 +57,7 @@ struct Fp4Traits<Fp4PvMode::fp4> {
   static constexpr int ks_bytes = 2 * tile * 4;
   static constexpr int vs_bytes = head_dim * 4;
   static constexpr bool has_v_sf = true;
+  static constexpr float slack = 0.75f;
   static constexpr float shift = 10.0f;
 
   __device__ __forceinline__ static int map_slot(int key) { return slot_fp4(key); }
@@ -86,7 +87,7 @@ constexpr int fp4_min_ctas =
         : ((2 * (fp4_smem_bytes<PvMode, Warps, Stages> + 1024) <= 100 * 1024 && 2 * Warps <= 8) ? 2 : 1);
 
 __device__ __forceinline__ void load_v_row(const Source& src, int e, int h, int lane, float (&v)[4]) {
-  unpack_bf16x4(*reinterpret_cast<const uint2*>(src.v + e * src.row_stride + h * src.head_stride + 4 * lane), v);
+  unpack_bf16x4(l2::load_u32x2_cs(src.v + e * src.row_stride + h * src.head_stride + 4 * lane), v);
 }
 
 __global__ void __launch_bounds__(k_prep_threads, 4)
@@ -94,11 +95,9 @@ __global__ void __launch_bounds__(k_prep_threads, 4)
                       DenseOperands ops, float* v_sum_tiles) {
   const int h = blockIdx.x, t = blockIdx.y;
   h3::kernels::pdl_wait();
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const bool do_k = (src.input != Input::centred) && (k_stride <= 1 || (t % k_stride == 0));
-  __shared__ float part_k[k_prep_warps][head_dim];
-  __shared__ float part_v[k_prep_warps][head_dim];
-  __shared__ float peak_v[k_prep_warps][head_dim];
+  __shared__ float part[4][head_dim];
   float k_acc[4] = {0.f, 0.f, 0.f, 0.f};
   float v_acc[4] = {0.f, 0.f, 0.f, 0.f};
   float v_top[4] = {0.f, 0.f, 0.f, 0.f};
@@ -121,32 +120,47 @@ __global__ void __launch_bounds__(k_prep_threads, 4)
       }
     }
   }
+  const std::size_t idx = (std::size_t(h) * tiles + t) * head_dim + tid;
   if (do_k) {
+    if (warp < 4) {
 #pragma unroll
-    for (int c = 0; c < 4; ++c) part_k[warp][4 * lane + c] = k_acc[c];
+      for (int c = 0; c < 4; ++c) part[warp][4 * lane + c] = k_acc[c];
+    }
+    __syncthreads();
+    if (warp >= 4) {
+#pragma unroll
+      for (int c = 0; c < 4; ++c) part[warp - 4][4 * lane + c] += k_acc[c];
+    }
+    __syncthreads();
+    if (tid < head_dim) ops.k_sum[idx] = part[0][tid] + part[1][tid] + part[2][tid] + part[3][tid];
+    __syncthreads();
   }
+  if (v_sum_tiles) {
+    if (warp < 4) {
 #pragma unroll
-  for (int c = 0; c < 4; ++c) {
-    part_v[warp][4 * lane + c] = v_acc[c];
-    peak_v[warp][4 * lane + c] = v_top[c];
+      for (int c = 0; c < 4; ++c) part[warp][4 * lane + c] = v_acc[c];
+    }
+    __syncthreads();
+    if (warp >= 4) {
+#pragma unroll
+      for (int c = 0; c < 4; ++c) part[warp - 4][4 * lane + c] += v_acc[c];
+    }
+    __syncthreads();
+    if (tid < head_dim) v_sum_tiles[idx] = part[0][tid] + part[1][tid] + part[2][tid] + part[3][tid];
+    __syncthreads();
+  }
+  if (warp < 4) {
+#pragma unroll
+    for (int c = 0; c < 4; ++c) part[warp][4 * lane + c] = v_top[c];
   }
   __syncthreads();
-  if (threadIdx.x < head_dim) {
-    const std::size_t idx = (std::size_t(h) * tiles + t) * head_dim + threadIdx.x;
-    if (do_k) {
-      float sum = 0.f;
+  if (warp >= 4) {
 #pragma unroll
-      for (int w = 0; w < k_prep_warps; ++w) sum += part_k[w][threadIdx.x];
-      ops.k_sum[idx] = sum;
-    }
-    float vsum = 0.f, vmost = 0.f;
-#pragma unroll
-    for (int w = 0; w < k_prep_warps; ++w) {
-      vsum += part_v[w][threadIdx.x];
-      vmost = fmaxf(vmost, peak_v[w][threadIdx.x]);
-    }
-    if (v_sum_tiles) v_sum_tiles[idx] = vsum;
-    ops.v_peak[idx] = vmost;
+    for (int c = 0; c < 4; ++c) part[warp - 4][4 * lane + c] = fmaxf(part[warp - 4][4 * lane + c], v_top[c]);
+  }
+  __syncthreads();
+  if (tid < head_dim) {
+    ops.v_peak[idx] = fmaxf(fmaxf(part[0][tid], part[1][tid]), fmaxf(part[2][tid], part[3][tid]));
   }
   h3::kernels::pdl_launch_dependents();
 }
@@ -183,11 +197,10 @@ __global__ void __launch_bounds__(head_dim)
 }
 
 template <Fp4PvMode PvMode>
-__global__ void __launch_bounds__(k_prep_threads)
+__global__ void __launch_bounds__(k_prep_threads, 4)
     quantize_kv_fp4_kernel(const Source src, const std::int32_t* order, int rows, int tiles, DenseOperands ops) {
   using T = Fp4Traits<PvMode>;
   __shared__ __align__(16) union {
-    float kf[tile * head_dim];
     __nv_bfloat16 sv[tile * head_dim];
     std::uint32_t vt8[head_dim * k_vt8_stride];
     std::uint32_t vt4[head_dim * k_vt4_stride];
@@ -200,18 +213,26 @@ __global__ void __launch_bounds__(k_prep_threads)
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const float4 mean = *reinterpret_cast<const float4*>(ops.k_mean + h * head_dim + 4 * lane);
 
+  float rk[k_rows_per_warp][4];
   float wmax = 0.f;
+#pragma unroll
   for (int i = 0; i < k_rows_per_warp; ++i) {
     const int key = warp * k_rows_per_warp + i, r = t * tile + key;
     float x[4] = {0.f, 0.f, 0.f, 0.f};
+    uint2 vraw = make_uint2(0u, 0u);
     if (r < rows) {
       const int e = order[std::size_t(h) * rows + r];
       load_head_row(src.k, src.k_norm, src, e, h, lane, x);
       x[0] -= mean.x, x[1] -= mean.y, x[2] -= mean.z, x[3] -= mean.w;
       rotate(x, lane);
+      vraw = l2::load_u32x2_cs(src.v + e * src.row_stride + h * src.head_stride + 4 * lane);
     }
-    *reinterpret_cast<float4*>(smem.kf + key * head_dim + 4 * lane) = make_float4(x[0], x[1], x[2], x[3]);
-    wmax = fmaxf(wmax, fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3]))));
+    *reinterpret_cast<uint2*>(smem.sv + key * head_dim + 4 * lane) = vraw;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      rk[i][c] = x[c];
+      wmax = fmaxf(wmax, fabsf(x[c]));
+    }
   }
 #pragma unroll
   for (int o = 16; o; o >>= 1) wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffffu, wmax, o));
@@ -226,29 +247,17 @@ __global__ void __launch_bounds__(k_prep_threads)
 
   auto* k_dst_tile = reinterpret_cast<std::uint8_t*>(ops.k) + (std::size_t(h) * tiles + t) * (tile * head_dim);
   auto* ks_dst_tile = reinterpret_cast<std::uint32_t*>(ops.k_scale) + (std::size_t(h) * tiles + t) * (2 * tile);
+#pragma unroll
   for (int i = 0; i < k_rows_per_warp; ++i) {
     const int key = warp * k_rows_per_warp + i, r = t * tile + key;
     const int slot = T::map_slot(key);
-    const float4 xf = *reinterpret_cast<const float4*>(smem.kf + key * head_dim + 4 * lane);
-    const float x[4] = {xf.x, xf.y, xf.z, xf.w};
     std::uint32_t sf0 = 0u, sf1 = 0u;
-    const std::uint16_t q4 = (r < rows) ? quantize_row_128(x, k_s2, sf0, sf1) : 0u;
+    const std::uint16_t q4 = (r < rows) ? quantize_row_128(rk[i], k_s2, sf0, sf1) : 0u;
     store_row_64(k_dst_tile + slot * k_row_bytes, q4, lane);
     if (lane == 0) {
       ks_dst_tile[slot] = (r < rows) ? sf0 : 0u;
       ks_dst_tile[tile + slot] = (r < rows) ? sf1 : 0u;
     }
-  }
-  __syncthreads();
-
-  for (int i = 0; i < k_rows_per_warp; ++i) {
-    const int key = warp * k_rows_per_warp + i, r = t * tile + key;
-    uint2 vraw = make_uint2(0u, 0u);
-    if (r < rows) {
-      const int e = order[std::size_t(h) * rows + r];
-      vraw = *reinterpret_cast<const uint2*>(src.v + e * src.row_stride + h * src.head_stride + 4 * lane);
-    }
-    *reinterpret_cast<uint2*>(smem.sv + key * head_dim + 4 * lane) = vraw;
   }
   __syncthreads();
 
@@ -380,7 +389,7 @@ __device__ __forceinline__ void softmax_and_pv_fp4(const float (&t)[8][4], const
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     top[r] = fmaxf(top[r], __shfl_xor_sync(0xffffffffu, top[r], 2)) * q_eff[r];
-    up[r] = ((live_q >> r) & 1u) && top[r] > m[r];
+    up[r] = ((live_q >> r) & 1u) && top[r] > m[r] + Fp4Traits<Fp4PvMode::fp4>::slack;
   }
   if (!__any_sync(0xffffffffu, ((live_q & 1u) && top[0] > m[0] + pv_tau) ||
                                    ((live_q & 2u) && top[1] > m[1] + pv_tau)))
@@ -667,8 +676,8 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
   };
 
   float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
-  const bool rev = (blockIdx.x & 1) == 0;
-  auto kv_tile_of = [&](int j) { return rev ? (p.tiles - 1 - j) : j; };
+  // Fixed reverse KV scan keeps online softmax bit-identical across CTA shapes and locks concurrent CTAs onto shared L2 tiles.
+  auto kv_tile_of = [&](int j) { return p.tiles - 1 - j; };
 
 #pragma unroll
   for (int j = 0; j < Stages - 1; ++j) {
