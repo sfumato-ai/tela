@@ -56,6 +56,11 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
     read_into(*res.file, res.name, converted.data(), count);
     if (res.swap_row_halves) swap_row_halves(converted.data(), linear.rows, std::size_t(linear.cols));
     upload(l, dst.codes, converted.data(), count * sizeof(__nv_bfloat16));
+  } else if (!res.swap_row_halves && dst.scale && !l.block_host_direct && !l.block_dev_copies && l.uploader) {
+    const TensorView& sc = res.file->at(res.name + "_scale");
+    const DevCopy pair[2] = {{dst.codes, res.file->slice(codes)}, {dst.scale, res.file->slice(sc)}};
+    l.uploader->upload_batch(pair, l.stream);
+    return;
   } else {
     upload_raw(dst.codes, codes);
   }
@@ -85,8 +90,9 @@ linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format tar
   upload_linear_stored(l, linear, stored, in);
   if (is_copy) return in;
   linear::dequantize_weight(stored, in, l.values, l.stream);
-  const std::vector<lora::Factors> factors = lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream);
-  lora::fold(l.values, linear.rows, linear.cols, factors, l.stream);
+  const std::vector<lora::Factors> factors =
+      lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream, l.uploader);
+  lora::fold(l.values, linear.rows, linear.cols, factors, l.stream, l.fold_scratch, l.fold_scratch_bytes);
   const linear::Weight out = wrap_weight(l.alloc(linear::weight_bytes(target, linear.rows, linear.cols)), target, linear.rows, linear.cols);
   linear::quantize_weight(target, l.values, is_patched ? std::optional<std::uint64_t>(lora::seed_of(linear.key)) : std::nullopt,
                           out, l.stream);
@@ -136,8 +142,12 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
       if (m.kind == Bf16Source::raw_host) {
         host_batch.push_back({dst, m.raw});
       } else if (m.kind == Bf16Source::dev_stage) {
-        CUDA_CHECK(cudaMemcpyAsync(dst, m.dev_codes, m.bytes, cudaMemcpyDeviceToHost, l.stream));
-        gpu::sync_download(l.stream);
+        if (l.uploader) {
+          l.uploader->download(dst, m.dev_codes, m.bytes, l.stream);
+        } else {
+          CUDA_CHECK(cudaMemcpyAsync(dst, m.dev_codes, m.bytes, cudaMemcpyDeviceToHost, l.stream));
+          gpu::sync_download(l.stream);
+        }
       }
       *weight = wrap_weight(dst, Format::bf16, lin.rows, lin.cols);
     }
@@ -375,8 +385,10 @@ void load_folded_fp32(const Load& l, const lora::Linear& linear) {
   linear::Weight in = wrap_weight(l.stage, stored, linear.rows, linear.cols);
   upload_linear_stored(l, linear, stored, in);
   linear::dequantize_weight(stored, in, l.values, l.stream);
-  const std::vector<lora::Factors> factors = lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream);
-  if (!factors.empty()) lora::fold(l.values, linear.rows, linear.cols, factors, l.stream);
+  const std::vector<lora::Factors> factors =
+      lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream, l.uploader);
+  if (!factors.empty())
+    lora::fold(l.values, linear.rows, linear.cols, factors, l.stream, l.fold_scratch, l.fold_scratch_bytes);
 }
 
 Bf16Materialized materialize_bf16_linear(const Load& l, const lora::Linear& lin, void* d_out,
@@ -453,7 +465,9 @@ void finish_block(Model& model, Load& l, int i, std::byte* stage_buf) {
     std::byte* host_blk = model.heap.host_mut_at(w.block_offset[i]);
     if (l.block_d2h_ranges) {
       for (const auto& [off, len] : *l.block_d2h_ranges) {
-        if (len > 0) CUDA_CHECK(cudaMemcpyAsync(host_blk + off, stage_buf + off, len, cudaMemcpyDeviceToHost, l.stream));
+        if (len == 0) continue;
+        if (l.uploader && len >= (std::size_t(4) << 20)) l.uploader->download(host_blk + off, stage_buf + off, len, l.stream);
+        else CUDA_CHECK(cudaMemcpyAsync(host_blk + off, stage_buf + off, len, cudaMemcpyDeviceToHost, l.stream));
       }
       l.block_d2h_ranges->clear();
       if (l.block_host_copies && !l.block_host_copies->empty()) {
@@ -465,6 +479,8 @@ void finish_block(Model& model, Load& l, int i, std::byte* stage_buf) {
         }
         l.block_host_copies->clear();
       }
+    } else if (l.uploader && w.block_bytes[i] >= (std::size_t(4) << 20)) {
+      l.uploader->download(host_blk, stage_buf, w.block_bytes[i], l.stream);
     } else {
       CUDA_CHECK(cudaMemcpyAsync(host_blk, stage_buf, w.block_bytes[i], cudaMemcpyDeviceToHost, l.stream));
     }
@@ -488,7 +504,8 @@ int pick_resident_blocks(std::size_t effective_budget_bytes, std::size_t non_blo
   if (non_block_bytes + total_blocks + std::max(estimated_arena, scratch_full) <= effective_budget_bytes)
     return block_count;
   const std::size_t ring_2slot = 2 * round_up(max_block_raw, std::size_t(256));
-  const std::size_t reserve = std::max(estimated_arena + ring_2slot, scratch_stream);
+  const std::size_t stream_arena = std::max(estimated_arena, std::size_t(2560) << 20);
+  const std::size_t reserve = std::max(stream_arena + ring_2slot, scratch_stream);
   std::size_t acc = non_block_bytes;
   int resident = 0;
   for (int i = 0; i < block_count; ++i) {
@@ -720,8 +737,12 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
         plan.blk_value_bytes, plan.blk_stage_bytes, plan.blk_factor_bytes, t_load_start);
   } else {
     const Format target = model.profile.precision.weights;
+    constexpr std::size_t k_fold_gemm_scratch = std::size_t(64) << 20;
+    const std::size_t fold_gemm_bytes = plan.blk_factor_bytes > 0 ? k_fold_gemm_scratch : 0;
     const std::size_t fold_scratch =
-        plan.blk_needs_fold_or_convert ? (plan.blk_value_bytes + plan.blk_stage_bytes + plan.blk_factor_bytes) : 0;
+        plan.blk_needs_fold_or_convert
+            ? (plan.blk_value_bytes + plan.blk_stage_bytes + plan.blk_factor_bytes + fold_gemm_bytes)
+            : 0;
     const std::string load_label = "load:" + checkpoint.filename().string();
     resident = detail::load_dit_blocks(
         model, l, scratch, plan.effective_budget_bytes, fold_scratch,
@@ -734,6 +755,10 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
             l.values = static_cast<float*>(scratch.alloc(plan.blk_value_bytes));
             l.stage = scratch.alloc(plan.blk_stage_bytes);
             if (plan.blk_factor_bytes > 0) l.factors = scratch.alloc(plan.blk_factor_bytes);
+            if (fold_gemm_bytes > 0) {
+              l.fold_scratch = scratch.alloc(fold_gemm_bytes);
+              l.fold_scratch_bytes = fold_gemm_bytes;
+            }
           }
         },
         [&](int, int, std::size_t idx) { return detail::load_linear(l, linears[idx], target); },
@@ -780,6 +805,17 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   validate_quantized_checkpoint(checkpoint, file, model, stack, w4a4, self_contained_w4a4, self_contained_nvfp4);
 
   std::optional<Safetensors> overlay_owner;
+  os::AsyncPrefaulter lora_prefaulter;
+  if (!stack.maps.empty()) {
+    std::vector<os::PrefaultRange> ranges;
+    for (const Safetensors& st : stack.maps) {
+      for (std::size_t s = 0; s < st.shard_count(); ++s) {
+        const os::MappedFile& shard = st.shard(s);
+        if (!shard.empty() && !shard.is_cached(0, shard.size())) ranges.push_back({shard.data(), shard.size()});
+      }
+    }
+    if (!ranges.empty()) lora_prefaulter.start(std::move(ranges));
+  }
   PinnedUploader uploader("dit_uploader_unpinned");
   detail::Load l =
       detail::make_load(checkpoint, file, stack, model.heap, stream, w4a4.adapter_overlay, overlay_owner, &uploader);
@@ -801,7 +837,11 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   if (plan.ref_value_bytes > 0) {
     l.values = static_cast<float*>(scratch.alloc(plan.ref_value_bytes));
     l.stage = scratch.alloc(plan.ref_stage_bytes);
-    if (plan.ref_factor_bytes > 0) l.factors = scratch.alloc(plan.ref_factor_bytes);
+    if (plan.ref_factor_bytes > 0) {
+      l.factors = scratch.alloc(plan.ref_factor_bytes);
+      l.fold_scratch_bytes = std::size_t(64) << 20;
+      l.fold_scratch = scratch.alloc(l.fold_scratch_bytes);
+    }
     if (plan.offload_refiner) ref_out_stage = scratch.alloc(plan.ref_out_bytes);
   }
 
@@ -827,6 +867,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
     gpu::sync_setup(stream);
     scratch.reset();
     l.values = nullptr, l.stage = nullptr, l.factors = nullptr;
+    l.fold_scratch = nullptr, l.fold_scratch_bytes = 0;
   }
 
   model.heap.align_granularity();
@@ -840,6 +881,14 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   }
   uploader.drain();
   gpu::sync_setup(stream);
+  const os::HostMemInfo mem = os::host_mem_info();
+  const bool drop_page_cache =
+      mem.total_bytes > 0 &&
+      (mem.total_bytes < (std::size_t(48) << 30) || mem.effective_available_bytes() < file.total_bytes() + (std::size_t(16) << 30));
+  if (model.heap.borrowed_bytes() == 0 && drop_page_cache) {
+    file.advise_dontneed();
+    os::trim_working_set(std::size_t(256) << 20);
+  }
 }
 
 void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream) {
@@ -855,16 +904,19 @@ void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream
   struct Slice { std::size_t begin = 0, count = 0; };
   std::vector<Slice> slices(linears.size());
 
+  PinnedUploader uploader("lora_branch_unpinned");
   std::size_t total_bytes = 0;
   for (std::size_t i = 0; i < linears.size(); ++i) {
     const std::size_t bytes = lora::factor_bytes(stack, lora::Apply::branch, linears[i].key);
     if (bytes == 0) continue;
     void* mem = model.branch_heap.alloc(bytes, 256);
-    std::vector<lora::Factors> factors = lora::read_factors(stack, lora::Apply::branch, linears[i].key, mem, stream);
+    std::vector<lora::Factors> factors =
+        lora::read_factors(stack, lora::Apply::branch, linears[i].key, mem, stream, &uploader);
     slices[i] = {w.branch_factors.size(), factors.size()};
     w.branch_factors.insert(w.branch_factors.end(), factors.begin(), factors.end());
     total_bytes += bytes;
   }
+  uploader.drain();
 
   std::size_t idx = 0;
   auto span_at = [&](std::size_t k) -> std::span<const lora::Factors> {

@@ -74,6 +74,11 @@ struct Pipeline {
                          h3_progress_fn fn, void* ctx) = 0;
   virtual RenderResult render(const h3_inputs& in, cudaStream_t stream, h3_progress_fn fn, void* ctx) = 0;
   virtual void free_vram(cudaStream_t stream) = 0;
+  virtual void release_vram(cudaStream_t stream) noexcept {
+    try {
+      free_vram(stream);
+    } catch (...) {}
+  }
 };
 
 struct Family {

@@ -681,7 +681,7 @@ class H3Pipeline final : public engine::Pipeline {
     if (!in.request) decoded = decode_outputs(s, dit_result, stream, out);
 
     out.peak_bytes = std::max(s.dit_peak_bytes, model_.heap.mapped() + model_.branch_heap.mapped() + model_.arena.capacity());
-    if (model_.profile.residency == gpu::Residency::park) park_heaps(stream);
+    if (!options_.is_oneshot && model_.profile.residency == gpu::Residency::park) park_heaps(stream);
 
     out.frames = std::move(decoded.frames), out.frame_count = decoded.frame_count;
     out.width = decoded.width, out.height = decoded.height;
@@ -726,6 +726,8 @@ class H3Pipeline final : public engine::Pipeline {
     if (stream) gpu::sync_setup(stream);
   }
 
+  void release_vram(cudaStream_t stream) noexcept override { release_resources(stream); }
+
  private:
   void clear_model_state(bool release_va) noexcept {
     model_.graph_cache.reset();
@@ -745,11 +747,42 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   void release_resources(cudaStream_t stream) noexcept {
+    stop_text_prefault();
     if (stream) gpu::drain_teardown(stream);
     cache_ = engine::Cache{};
     codecs_.reset();
     clear_model_state(true);
     is_ready_ = false;
+  }
+
+  void stop_text_prefault() noexcept {
+    text_prefaulter_.stop();
+    prefault_text_.reset();
+  }
+
+  void start_text_prefault() {
+    stop_text_prefault();
+    if (options_.text_encoder.empty()) return;
+    std::error_code ec;
+    if (!fs::is_regular_file(options_.text_encoder, ec) || ec) return;
+    try {
+      Safetensors st(options_.text_encoder);
+      const std::size_t total = st.total_bytes();
+      const os::HostMemInfo mem = os::host_mem_info();
+      constexpr std::size_t k_headroom = std::size_t(4) << 30;
+      if (total == 0 || (mem.total_bytes > 0 && mem.effective_available_bytes() < total + k_headroom)) return;
+      std::vector<os::PrefaultRange> ranges;
+      ranges.reserve(st.shard_count());
+      for (std::size_t i = 0; i < st.shard_count(); ++i) {
+        const os::MappedFile& shard = st.shard(i);
+        if (!shard.empty() && !shard.is_cached(0, shard.size())) ranges.push_back({shard.data(), shard.size()});
+      }
+      if (ranges.empty()) return;
+      prefault_text_.emplace(std::move(st));
+      text_prefaulter_.start(std::move(ranges));
+    } catch (...) {
+      stop_text_prefault();
+    }
   }
 
   std::size_t effective_budget_bytes() const {
@@ -902,6 +935,7 @@ class H3Pipeline final : public engine::Pipeline {
     }
     if (stream) gpu::sync_setup(stream);
     clear_model_state(false);
+    if (!codecs_) start_text_prefault();
     model::load(model_, options_.checkpoint, stack, stream, w4a4_opts);
     model::apply_pdd_defaults(options_, model_.weights.pdd_steps, model_.weights.pdd_sigmas, model_.weights.has_audio);
     if (model_.weights.pdd_steps > 1) {
@@ -1247,6 +1281,7 @@ class H3Pipeline final : public engine::Pipeline {
                             text_encoder::is_nvfp4_precision(options_.text_precision);
     const std::size_t enc_host_need_bytes = text_is_w4 ? (std::size_t(16) << 30) : (std::size_t(3) << 30);
     if (host_ram_tight_for(enc_host_need_bytes)) release_dit_host_pins(stream);
+    stop_text_prefault();
     const ConditioningResult cond = encode_conditioning(s, codecs, stream, out);
     encode_canvas_stage(s, codecs, stream, out);
     pack_dit_request(s, codecs, cond, eff_budget_bytes, stream, out);
@@ -1348,8 +1383,22 @@ class H3Pipeline final : public engine::Pipeline {
                                           s.eff_pack.audio_mode)
             : ((s.eff_pack.audio_mode == engine::AudioMode::generate && s.request.audio_t > 0) ? (std::size_t(512) << 20)
                                                                                                : 0);
-    if (decode_scratch > model_.arena.capacity())
-      ensure_vram(stream, decode_scratch, std::size_t(256) << 20, "decode_vram");
+    if (decode_scratch > model_.arena.capacity()) {
+      const std::size_t budget = effective_budget_bytes();
+      const std::size_t mapped = model_.heap.mapped() + model_.branch_heap.mapped();
+      const bool needs_evict = mapped + decode_scratch + (std::size_t(256) << 20) > budget;
+      if (options_.is_oneshot && needs_evict) {
+        if (stream) gpu::sync_setup(stream);
+        model_.graph_cache.reset();
+        plan::release_caches(model_.plan);
+        model_.arena.release();
+        model_.branch_heap.release();
+        model_.heap.release();
+        is_ready_ = false;
+      } else {
+        ensure_vram(stream, decode_scratch, std::size_t(256) << 20, "decode_vram");
+      }
+    }
     release_dit_host_pins(stream);
     if (s.relay.fn) {
       s.relay.base.dit_ms = dit_res.refiner_ms + std::accumulate(dit_res.step_ms.begin(), dit_res.step_ms.end(), 0.0);
@@ -1394,6 +1443,8 @@ class H3Pipeline final : public engine::Pipeline {
   model::Model model_;
   std::unique_ptr<engine::Codecs> codecs_;
   engine::Cache cache_;
+  std::optional<Safetensors> prefault_text_;
+  os::AsyncPrefaulter text_prefaulter_;
   const engine::GazeSet* active_gazes_ = nullptr;
   const engine::KeyframeInputs* active_keyframes_ = nullptr;
   int active_prompt_frames_ = 0;

@@ -390,7 +390,9 @@ void run_clips(const RenderCli& cli) {
     const fs::path init_preview = output_name::preview(out_spec, make_fields(0, {}, cli.width, cli.height, eff_frames));
     open_hud = std::make_unique<PreviewHud>(init_preview.filename().string());
   }
-  const Engine engine(cli.options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
+  std::vector<std::string> engine_options = cli.options;
+  if (run_count == 1) engine_options.push_back("one-shot=on");
+  const Engine engine(engine_options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
   HudDetachGuard detach{engine.handle, open_hud};
   const engine::RenderMeta meta = engine::render_meta(engine.handle);
 

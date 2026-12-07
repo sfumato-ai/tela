@@ -651,6 +651,15 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l, const
       });
   detail::drain_uploader(l);
   gpu::sync_setup(l.stream);
+  const os::HostMemInfo mem = os::host_mem_info();
+  const bool drop_page_cache =
+      mem.total_bytes > 0 &&
+      (mem.total_bytes < (std::size_t(48) << 30) ||
+       mem.effective_available_bytes() < src_file.total_bytes() + (std::size_t(16) << 30));
+  if (model.heap.borrowed_bytes() == 0 && drop_page_cache) {
+    src_file.advise_dontneed();
+    os::trim_working_set(std::size_t(256) << 20);
+  }
   const double secs = std::chrono::duration<double>(Clock::now() - t_load_start).count();
   const double gb = double(std::filesystem::file_size(src_path)) / 1e9;
   log_load_summary(cfg, label, src_path, cache_key, views, gb, secs, resident);

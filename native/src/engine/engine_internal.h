@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/check.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "h3/engine.h"
@@ -31,11 +32,8 @@ struct h3_engine {
   h3_engine& operator=(const h3_engine&) = delete;
   ~h3_engine() {
     if (cudaSetDevice(options.device) != cudaSuccess) (void)cudaGetLastError();
-    if (pipeline && stream) {
-      try {
-        pipeline->free_vram(stream);
-      } catch (...) {}
-    }
+    if (pipeline && stream) pipeline->release_vram(stream);
+    if (stream) h3::gpu::drain_teardown(stream);
     pipeline.reset();
     if (stream) {
       (void)cudaStreamDestroy(stream);

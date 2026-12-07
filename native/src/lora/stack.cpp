@@ -265,18 +265,23 @@ std::vector<HostFactors> read_host(const Stack& stack, Apply apply, std::string_
 }
 
 std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key, void* memory,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, PinnedUploader* uploader) {
   std::vector<Factors> factors;
+  std::vector<DevCopy> batch;
+  std::vector<std::vector<__nv_bfloat16>> conv_bufs;
   auto* at = static_cast<std::byte*>(memory);
   auto upload = [&](const Safetensors& map, const std::string& name, const TensorView& view,
                     std::int64_t dst_rows, std::int64_t dst_cols, bool swap_row_halves) {
     const std::size_t sr = std::size_t(view.shape[0]), sc = std::size_t(view.shape[1]);
     const std::size_t dst_n = std::size_t(dst_rows) * std::size_t(dst_cols), dev_bytes = dst_n * sizeof(__nv_bfloat16);
     if (view.dtype == Dtype::bf16 && !swap_row_halves && sr == std::size_t(dst_rows) && sc == std::size_t(dst_cols)) {
-      CUDA_CHECK(cudaMemcpyAsync(at, view.data, dev_bytes, cudaMemcpyHostToDevice, stream));
+      if (uploader) batch.push_back({at, map.slice(view)});
+      else CUDA_CHECK(cudaMemcpyAsync(at, view.data, dev_bytes, cudaMemcpyHostToDevice, stream));
     } else {
-      const std::vector<__nv_bfloat16> conv = read_factor_host(map, name, view, dst_rows, dst_cols, swap_row_halves);
-      CUDA_CHECK(cudaMemcpyAsync(at, conv.data(), dev_bytes, cudaMemcpyHostToDevice, stream));
+      conv_bufs.push_back(read_factor_host(map, name, view, dst_rows, dst_cols, swap_row_halves));
+      const auto& conv = conv_bufs.back();
+      if (uploader) batch.push_back({at, ByteSource{reinterpret_cast<const std::byte*>(conv.data()), dev_bytes, nullptr, 0}});
+      else CUDA_CHECK(cudaMemcpyAsync(at, conv.data(), dev_bytes, cudaMemcpyHostToDevice, stream));
     }
     const auto* dev = reinterpret_cast<const __nv_bfloat16*>(at);
     at += round_up(dev_bytes, alignment);
@@ -292,6 +297,7 @@ std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_v
                                        .scale = scale,
                                        .row_offset = entry.row_offset});
                   });
+  if (uploader && !batch.empty()) uploader->upload_batch(batch, stream);
   return factors;
 }
 

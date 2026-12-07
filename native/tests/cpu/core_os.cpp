@@ -444,6 +444,41 @@ void test_subprocess() {
           "os::Process captured stdout+stderr: " + text);
 }
 
+void test_async_prefaulter() {
+  const fs::path file = check::scratch("core_os_prefault.bin");
+  constexpr std::size_t k_bytes = std::size_t(3) << 20;
+  std::vector<std::uint8_t> payload(k_bytes);
+  for (std::size_t i = 0; i < k_bytes; ++i) payload[i] = static_cast<std::uint8_t>((i * 29 + 7) & 0xff);
+  {
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    require(static_cast<bool>(out), "write prefault test file");
+  }
+  evict_file_cache(file);
+  os::MappedFile mf(file);
+
+  os::AsyncPrefaulter empty_pf;
+  empty_pf.start({});
+  require(!empty_pf.active() && !empty_pf.finished() && empty_pf.prefaulted_bytes() == 0,
+          "empty AsyncPrefaulter stays idle");
+
+  os::AsyncPrefaulter pf;
+  pf.start({{mf.data(), mf.size()}});
+  os::AsyncPrefaulter moved(std::move(pf));
+  moved.stop();
+  require(!moved.active() && !moved.finished(), "AsyncPrefaulter stopped cleanly");
+  require(moved.prefaulted_bytes() == 0, "stopped AsyncPrefaulter resets state");
+
+  os::AsyncPrefaulter pf2;
+  pf2.start({{mf.data(), std::size_t(1) << 20}, {mf.data() + (std::size_t(1) << 20), mf.size() - (std::size_t(1) << 20)}});
+  while (!pf2.finished()) {}
+  require(pf2.prefaulted_bytes() == mf.size(), "AsyncPrefaulter completed full prefault");
+  pf2.stop();
+
+  std::error_code ec;
+  fs::remove(file, ec);
+}
+
 }
 
 int main() {
@@ -459,5 +494,6 @@ int main() {
     test_read_cached_and_atomic_replace();
     test_paths_env_tty();
     test_subprocess();
+    test_async_prefaulter();
   });
 }

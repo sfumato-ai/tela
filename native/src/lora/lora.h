@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/pinned_uploader.h"
 #include "core/safetensors.h"
 #include "kernels/linear/linear.h"
 
@@ -97,10 +98,11 @@ inline std::string_view strip_prefixes(std::string_view sv) noexcept {
 
 std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key);
 std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key, void* memory,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream, PinnedUploader* uploader = nullptr);
 std::vector<HostFactors> read_host(const Stack& stack, Apply apply, std::string_view key);
 
-void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream);
+void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream,
+          void* scratch = nullptr, std::size_t scratch_bytes = 0);
 std::uint32_t seed_of(std::string_view key);
 
 void norm_slice(const linear::Norm& norm, __nv_bfloat16* h, int row_begin, int row_count, int width,

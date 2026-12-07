@@ -18,12 +18,21 @@ class Heap {
  public:
   static constexpr std::size_t k_no_tail = std::numeric_limits<std::size_t>::max();
 
-  Heap() = default;
+  Heap() noexcept = default;
   ~Heap() noexcept;
   Heap(const Heap&) = delete;
   Heap& operator=(const Heap&) = delete;
+  Heap(Heap&& other) noexcept;
+  Heap& operator=(Heap&& other) noexcept;
+
+  void reserve(std::size_t bytes);
+  void grow(std::size_t target_bytes, std::size_t chunk_bytes = 0);
+  void shrink(std::size_t target_bytes);
+  void trim();
+  void release() noexcept;
 
   void* alloc(std::size_t bytes, std::size_t align = 256);
+  void* reserve_slice(std::size_t bytes, std::size_t align = 256);
   void* alloc_unmapped(std::size_t bytes, std::size_t align = 256, std::shared_ptr<const os::MappedFile> file = {},
                        std::size_t file_offset = 0);
   std::vector<Copy> host_copies(std::size_t offset, std::size_t bytes) const;
@@ -34,18 +43,22 @@ class Heap {
   void unpin_host() noexcept;
   void align_granularity();
   void reset();
-  void release_va() noexcept;
+  void release_va() noexcept { release(); }
   void set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin = HostPin::tail);
   void park(cudaStream_t stream, HostPin pin = HostPin::tail);
   void restore(cudaStream_t stream);
-  std::size_t used() const { return used_; }
-  std::size_t mapped() const { return mapped_; }
+  void* base() const noexcept { return reinterpret_cast<void*>(base_); }
+  std::size_t used() const noexcept { return used_; }
+  std::size_t used_bytes() const noexcept { return used_; }
+  std::size_t mapped() const noexcept { return mapped_; }
+  std::size_t mapped_bytes() const noexcept { return mapped_; }
   std::size_t reserved() const noexcept { return reserved_; }
-  std::size_t granularity() const { return granularity_; }
-  std::uintptr_t base_address() const { return base_; }
+  std::size_t granularity() const noexcept { return granularity_; }
+  std::size_t granularity_bytes() const noexcept { return granularity_; }
+  std::uintptr_t base_address() const noexcept { return base_; }
   int device() const noexcept { return device_; }
   std::byte* host_mut_at(std::size_t offset);
-  bool is_parked() const { return is_parked_; }
+  bool is_parked() const noexcept { return is_parked_; }
   bool has_host() const noexcept { return host_ != nullptr; }
   bool host_is_pinned() const noexcept { return host_ && host_->is_pinned(); }
   std::size_t host_pinned_bytes() const noexcept { return host_ ? host_->pinned_bytes() : 0; }
@@ -61,8 +74,10 @@ class Heap {
   std::unique_ptr<PinnedUploader> uploader_;
   std::vector<Copy> sources(std::size_t offset, std::size_t bytes) const;
   void ensure_reserved();
+  void* bump_alloc(std::size_t bytes, std::size_t align, bool commit, const char* op);
   void ensure_host(std::size_t bytes, std::size_t pin_from_bytes = k_no_tail,
                    std::size_t commit_from = 0, std::size_t commit_bytes = 0);
+  void unmap_from(std::size_t keep_chunks, bool is_nothrow);
   void unmap_range(std::size_t from_chunk, std::size_t from_offset) noexcept;
   void clear_allocations() noexcept;
   void unpin_shadow() noexcept;
@@ -71,6 +86,7 @@ class Heap {
   std::uintptr_t base_ = 0;
   std::size_t reserved_ = 0, mapped_ = 0, virtual_mapped_ = 0, used_ = 0, granularity_ = 0;
   std::size_t tail_start_ = k_no_tail;
+  std::size_t host_valid_from_ = k_no_tail;
   std::size_t host_reserved_ = 0;
   std::size_t host_pin_from_ = k_no_tail;
   std::size_t host_pin_end_ = 0;
@@ -80,7 +96,6 @@ class Heap {
   std::vector<std::size_t> sizes_;
   std::unique_ptr<Pinned> host_;
   bool is_parked_ = false;
-  bool host_valid_ = false;
   bool host_defer_pin_ = false;
 };
 

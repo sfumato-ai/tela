@@ -172,6 +172,10 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     opts.has_explicit_preload_codecs = true;
     return true;
   }
+  if (norm == "one-shot" || norm == "oneshot") {
+    opts.is_oneshot = toggle(norm, value);
+    return true;
+  }
   if (norm == "vram-budget") {
     opts.vram_budget_bytes = vram_budget_bytes(norm, value);
     opts.has_explicit_vram_budget = true;
@@ -220,11 +224,11 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
 }
 
 bool is_engine_option_key(std::string_view normalized_key) noexcept {
-  static constexpr std::array<std::string_view, 25> k_keys = {
+  static constexpr std::array<std::string_view, 27> k_keys = {
       "reset", "preset", "checkpoint", "models", "text-encoder", "tokenizer", "act-scales", "hessians",
       "capture-hessians", "lora", "format", "hadamard", "device", "encode-cache", "preload-codecs",
-      "vram-budget", "gpu-limit", "preview", "residency", "cfg", "prompt-neg", "quant", "sampler",
-      "steps", "megapixels",
+      "one-shot", "oneshot", "vram-budget", "gpu-limit", "preview", "residency", "cfg", "prompt-neg",
+      "quant", "sampler", "steps", "megapixels",
   };
   return std::find(k_keys.begin(), k_keys.end(), normalized_key) != k_keys.end();
 }
