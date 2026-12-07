@@ -86,9 +86,9 @@ int main() {
     for (const ModelSpec& ms : models) {
       require(vae::ImageDecoder::is_image_vae_file(ms.path), ms.path.string() + ": is_image_vae_file failed");
       const auto t_load0 = std::chrono::steady_clock::now();
-      vae::ImageDecoder dec(ms.path);
+      auto dec = vae::ImageDecoder::load(ms.path);
       const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
-      require(dec.num_layers() == 24 && dec.dim() == 1024, "unexpected ImageDecoder arch");
+      require(dec->num_layers() == 24 && dec->dim() == 1024, "unexpected ImageDecoder arch");
       std::printf("\n=== %s (%s, 24L x 1024d, loaded in %.1f ms) ===\n", ms.tag, ms.path.filename().c_str(), load_ms);
 
       for (const Case& c : k_cases) {
@@ -99,13 +99,13 @@ int main() {
         const int h_lat = int(tv.shape[3]), w_lat = int(tv.shape[4]);
         const std::vector<float> z = check::read<float>(st, "z");
 
-        const std::size_t sb = dec.scratch_bytes(h_lat, w_lat);
+        const std::size_t sb = dec->scratch_bytes(h_lat, w_lat);
         void* scratch = nullptr;
         CUDA_CHECK(cudaMalloc(&scratch, sb));
 
-        std::vector<std::uint8_t> rgb = dec.decode(z.data(), h_lat, w_lat, scratch, sb, stream);
+        std::vector<std::uint8_t> rgb = dec->decode(z.data(), h_lat, w_lat, scratch, sb, stream);
         const auto t0 = std::chrono::steady_clock::now();
-        rgb = dec.decode(z.data(), h_lat, w_lat, scratch, sb, stream);
+        rgb = dec->decode(z.data(), h_lat, w_lat, scratch, sb, stream);
         const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         CUDA_CHECK(cudaFree(scratch));
 
@@ -120,16 +120,16 @@ int main() {
         require(q.psnr >= 45.0, std::string(ms.tag) + " " + c.name + ": PSNR below 45 dB gate");
 
         if (std::string(c.name) == "dama_8mp" && !ms.is_ostris) {
-          dec.set_vram_budget(std::size_t(600) << 20);
-          const std::size_t low_sb = dec.scratch_bytes(h_lat, w_lat);
+          dec->set_vram_budget(std::size_t(600) << 20);
+          const std::size_t low_sb = dec->scratch_bytes(h_lat, w_lat);
           require(low_sb <= (std::size_t(500) << 20), "low-VRAM scratch exceeded 500 MiB");
           void* low_scratch = nullptr;
           CUDA_CHECK(cudaMalloc(&low_scratch, low_sb));
           const auto t_low0 = std::chrono::steady_clock::now();
-          const std::vector<std::uint8_t> rgb_low = dec.decode(z.data(), h_lat, w_lat, low_scratch, low_sb, stream);
+          const std::vector<std::uint8_t> rgb_low = dec->decode(z.data(), h_lat, w_lat, low_scratch, low_sb, stream);
           const double low_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_low0).count();
           CUDA_CHECK(cudaFree(low_scratch));
-          dec.set_vram_budget(0);
+          dec->set_vram_budget(0);
           const Quality q_low = compare_rgb(rgb_low.data(), rgb.data(), rgb.size());
           std::printf("  %-14s [ring %.1f MiB] | decode=%6.1f ms | vs resident: PSNR=%.2f dB max_u8=%d diff=%.4f%%\n",
                       c.name, double(low_sb) / 1048576.0, low_ms, q_low.psnr, q_low.max_diff, q_low.pct_diff);

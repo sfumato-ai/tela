@@ -246,12 +246,12 @@ int main() {
     auto run_mode = [&](vae::DecodePrecision prec, const char* tag, double psnr_bar, double ssim_bar,
                         double tile_rel_bar) {
       std::printf("\n=== Decoder [%s] ===\n", tag);
-      vae::Decoder dec(ckpt, prec);
-      const std::size_t sb = std::max(dec.scratch_bytes(22, 82, 46), dec.scratch_bytes(22, 60, 34));
-      const std::size_t sb_60s = dec.scratch_bytes(360, 82, 46);
+      auto dec = vae::Decoder::load(ckpt, prec);
+      const std::size_t sb = std::max(dec->scratch_bytes(22, 82, 46), dec->scratch_bytes(22, 60, 34));
+      const std::size_t sb_60s = dec->scratch_bytes(360, 82, 46);
       std::printf("Decoder scratch (0.92 MP, budget=0): 3s=%.1f MiB  60s=%.1f MiB\n",
                   double(sb) / 1048576.0, double(sb_60s) / 1048576.0);
-      check::require(sb_60s == dec.scratch_bytes(22, 82, 46),
+      check::require(sb_60s == dec->scratch_bytes(22, 82, 46),
                      std::string(tag) + ": default decode scratch_bytes grew with t");
       void* scratch = nullptr;
       CUDA_CHECK(cudaMalloc(&scratch, sb));
@@ -259,7 +259,7 @@ int main() {
       CUDA_CHECK(cudaStreamCreate(&stream));
 
       {
-        const vae::DecodeTap tap = dec.decode_tile(z_f.data(), 7, 16, 16, scratch, sb, stream);
+        const vae::DecodeTap tap = dec->decode_tile(z_f.data(), 7, 16, 16, scratch, sb, stream);
         const std::size_t row_elems = 1797ULL * 2048ULL;
         double worst_rel = 0;
         int worst_blk = -1;
@@ -287,11 +287,11 @@ int main() {
 
       auto time_clip = [&](const std::vector<float>& z, int hl, int wl, std::vector<std::uint8_t>& frames,
                            double& med_ms, double& min_ms, double& max_ms) {
-        frames = dec.decode(z.data(), 22, hl, wl, scratch, sb, stream);
+        frames = dec->decode(z.data(), 22, hl, wl, scratch, sb, stream);
         std::vector<double> ms;
         for (int r = 0; r < 3; ++r) {
           const auto t0 = std::chrono::steady_clock::now();
-          frames = dec.decode(z.data(), 22, hl, wl, scratch, sb, stream);
+          frames = dec->decode(z.data(), 22, hl, wl, scratch, sb, stream);
           ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         }
         std::sort(ms.begin(), ms.end());
@@ -326,12 +326,12 @@ int main() {
       check_clip("c092", f92, 1312, 736, med92, min92, max92, ref92_fp16, ref92_int8);
       check_clip("c05", f05, 960, 544, med05, min05, max05, ref05_fp16, ref05_int8);
 
-      dec.set_vram_budget(std::size_t(1024) << 20);
-      const std::size_t low_sb = dec.scratch_bytes(22, 82, 46);
-      const std::size_t low_sb_60s = dec.scratch_bytes(360, 82, 46);
-      dec.set_vram_budget(std::size_t(600) << 20);
-      const std::size_t tight_sb = dec.scratch_bytes(22, 82, 46);
-      dec.set_vram_budget(std::size_t(1024) << 20);
+      dec->set_vram_budget(std::size_t(1024) << 20);
+      const std::size_t low_sb = dec->scratch_bytes(22, 82, 46);
+      const std::size_t low_sb_60s = dec->scratch_bytes(360, 82, 46);
+      dec->set_vram_budget(std::size_t(600) << 20);
+      const std::size_t tight_sb = dec->scratch_bytes(22, 82, 46);
+      dec->set_vram_budget(std::size_t(1024) << 20);
       std::printf("  low-VRAM scratch (0.92 MP): budget=1024MiB -> %.1f MiB (60s=%.1f MiB), budget=600MiB -> %.1f MiB\n",
                   double(low_sb) / 1048576.0, double(low_sb_60s) / 1048576.0, double(tight_sb) / 1048576.0);
       check::require(low_sb <= (std::size_t(800) << 20), std::string(tag) + ": 1 GiB budget scratch exceeded 800 MiB");
@@ -342,9 +342,9 @@ int main() {
       CUDA_CHECK(cudaMalloc(&low_scratch, low_sb));
       cudaStream_t low_stream = nullptr;
       CUDA_CHECK(cudaStreamCreate(&low_stream));
-      std::vector<std::uint8_t> f92_low = dec.decode(z92.data(), 22, 82, 46, low_scratch, low_sb, low_stream);
+      std::vector<std::uint8_t> f92_low = dec->decode(z92.data(), 22, 82, 46, low_scratch, low_sb, low_stream);
       const auto tl0 = std::chrono::steady_clock::now();
-      f92_low = dec.decode(z92.data(), 22, 82, 46, low_scratch, low_sb, low_stream);
+      f92_low = dec->decode(z92.data(), 22, 82, 46, low_scratch, low_sb, low_stream);
       const double low_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
 
       const Quality q_low_fp16 = compare_frames(f92_low.data(), ref92_fp16.data(), 73, 1312, 736);
@@ -364,7 +364,7 @@ int main() {
         std::vector<float> z_long(std::size_t(24) * 360 * 16 * 16, 0.f);
         for (std::size_t i = 0; i < z_long.size(); ++i) z_long[i] = z92[i % z92.size()];
         const auto ts0 = std::chrono::steady_clock::now();
-        const auto f_long = dec.decode(z_long.data(), 360, 16, 16, low_scratch, low_sb, low_stream);
+        const auto f_long = dec->decode(z_long.data(), 360, 16, 16, low_scratch, low_sb, low_stream);
         const double long_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
         const int exp_f = vae::Decoder::output_frames(360);
         check::require(f_long.size() == std::size_t(exp_f) * 256 * 256 * 3, "60s decode output size mismatch");

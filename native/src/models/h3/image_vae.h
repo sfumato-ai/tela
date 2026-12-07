@@ -17,10 +17,8 @@ class ImageDecoder {
   static std::size_t host_bytes(const std::filesystem::path& checkpoint);
   static std::size_t scratch_bytes(const std::filesystem::path& checkpoint, int h_lat, int w_lat,
                                    std::size_t vram_budget = 0);
-  static std::unique_ptr<ImageDecoder> load_host(const std::filesystem::path& checkpoint, int threads = 4,
-                                                 const std::atomic<bool>* cancel = nullptr);
-
-  explicit ImageDecoder(const std::filesystem::path& checkpoint);
+  static std::unique_ptr<ImageDecoder> load(const std::filesystem::path& checkpoint, int threads = 0,
+                                            const std::atomic<bool>* cancel = nullptr);
   ~ImageDecoder();
   ImageDecoder(const ImageDecoder&) = delete;
   ImageDecoder& operator=(const ImageDecoder&) = delete;

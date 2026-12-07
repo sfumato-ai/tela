@@ -337,19 +337,23 @@ Model::Model(const std::filesystem::path& checkpoint, Math math_mode) {
   CUDA_CHECK(cudaMemcpy(device_arena_.at(0), host.data(), weight_bytes, cudaMemcpyHostToDevice));
 }
 
+std::unique_ptr<Model> Model::load(const std::filesystem::path& checkpoint, Math math_mode) {
+  return std::unique_ptr<Model>(new Model(checkpoint, math_mode));
+}
+
 HostModel::HostModel(const std::filesystem::path& checkpoint, Math math_mode) {
   const std::vector<float> host = pack_layout(checkpoint, *this, math_mode);
   pinned = pin_weights(host, weight_bytes);
 }
 
-DecoderHostModel::DecoderHostModel(const std::filesystem::path& checkpoint, Math math_mode)
-    : uploader("audio_vae_upload", std::size_t(32) << 20) {
-  (void)load_decoder_host_into(*this, checkpoint, math_mode, nullptr);
+std::unique_ptr<HostModel> HostModel::load(const std::filesystem::path& checkpoint, Math math_mode) {
+  return std::unique_ptr<HostModel>(new HostModel(checkpoint, math_mode));
 }
 
-std::unique_ptr<DecoderHostModel> DecoderHostModel::load_host(const std::filesystem::path& checkpoint, Math math_mode,
-                                                              int threads, const std::atomic<bool>* cancel) {
-  auto model = std::unique_ptr<DecoderHostModel>(new DecoderHostModel(EmptyTag{}, threads));
+std::unique_ptr<DecoderHostModel> DecoderHostModel::load(const std::filesystem::path& checkpoint, Math math_mode,
+                                                         int threads, const std::atomic<bool>* cancel) {
+  auto model =
+      std::unique_ptr<DecoderHostModel>(new DecoderHostModel(threads > 0 ? threads : PinnedUploader::k_default_threads));
   if (!load_decoder_host_into(*model, checkpoint, math_mode, cancel)) return nullptr;
   return model;
 }

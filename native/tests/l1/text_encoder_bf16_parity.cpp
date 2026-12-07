@@ -284,12 +284,12 @@ void run_synth_bf16_parity(const SynthSpec& sp, const fs::path& tok_dir, cudaStr
                 cfg.mrope_interleaved == sp.mrope_interleaved,
             std::string(sp.name) + ": Config::load mismatch");
 
-    const auto gpu_3d_norm = te::encode_tokens(
+    const auto gpu_3d_norm = te::encode(
         *enc, {.ids = ids, .positions = pos3d, .apply_final_norm = true}, stream);
     const auto ref_3d_norm = cpu_forward(cfg, pos3d, true);
     const double cos_3d_norm = cosine_bf16_vs_f64(gpu_3d_norm, ref_3d_norm);
 
-    const auto gpu_3d_raw = te::encode_tokens(
+    const auto gpu_3d_raw = te::encode(
         *enc, {.ids = ids, .positions = pos3d, .apply_final_norm = false}, stream);
     const auto ref_3d_raw = cpu_forward(cfg, pos3d, false);
     const double cos_3d_raw = cosine_bf16_vs_f64(gpu_3d_raw, ref_3d_raw);
@@ -297,7 +297,7 @@ void run_synth_bf16_parity(const SynthSpec& sp, const fs::path& tok_dir, cudaStr
     std::vector<float> pos1d(std::size_t(3) * rows);
     for (int a = 0; a < 3; ++a)
       for (int r = 0; r < rows; ++r) pos1d[std::size_t(a) * rows + r] = float(r);
-    const auto gpu_1d = te::encode_tokens(*enc, {.ids = ids, .apply_final_norm = true}, stream);
+    const auto gpu_1d = te::encode(*enc, {.ids = ids, .apply_final_norm = true}, stream);
     const auto ref_1d = cpu_forward(cfg, pos1d, true);
     const double cos_1d = cosine_bf16_vs_f64(gpu_1d, ref_1d);
 
@@ -333,7 +333,7 @@ void run_real_checkpoint_smoke(const fs::path& ckpt, const fs::path& tok_dir, co
     require(cfg.hidden == want_hidden && cfg.vision_blocks == want_vblocks,
             std::string(label) + ": real checkpoint Config::load mismatch");
     const auto ids = te::tokenizer(*enc).encode("A sharp photograph of a red ceramic espresso cup on a marble counter.");
-    const auto states = te::encode_tokens(*enc, {.ids = ids, .apply_final_norm = true}, stream);
+    const auto states = te::encode(*enc, {.ids = ids, .apply_final_norm = true}, stream);
     const double rms = check_finite_rms(states, ids.size() * std::size_t(cfg.hidden), label);
     std::printf("  [PASS] %-14s text-only (load_vision=false) hidden=%d layers=%d rows=%zu rms=%.3f\n", label,
                 cfg.hidden, cfg.layers, ids.size(), rms);
@@ -355,7 +355,7 @@ void run_real_checkpoint_smoke(const fs::path& ckpt, const fs::path& tok_dir, co
     te::append_text(t, tok, " in detail.");
     te::fill_positions(t, spans, 0, 0.f, cfg.spatial_merge);
     const std::pair<int, int> vspan{spans[0].first, spans[0].first + spans[0].second};
-    const auto states = te::encode_tokens(
+    const auto states = te::encode(
         *enc,
         {.ids = t.ids,
          .positions = t.positions,

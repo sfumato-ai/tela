@@ -435,18 +435,14 @@ std::size_t ImageDecoder::scratch_bytes(const std::filesystem::path& checkpoint,
   return make_plan(h_lat, w_lat, info.static_bytes, info.layer_bytes, info.layers, vram_budget).scratch_bytes;
 }
 
-std::unique_ptr<ImageDecoder> ImageDecoder::load_host(const std::filesystem::path& checkpoint, int threads,
-                                                      const std::atomic<bool>* cancel) {
-  auto impl = std::make_unique<Impl>(threads);
+std::unique_ptr<ImageDecoder> ImageDecoder::load(const std::filesystem::path& checkpoint, int threads,
+                                                 const std::atomic<bool>* cancel) {
+  auto impl = std::make_unique<Impl>(threads > 0 ? threads : PinnedUploader::k_default_threads);
   if (!impl->populate_host(checkpoint, cancel)) return nullptr;
   return std::unique_ptr<ImageDecoder>(new ImageDecoder(std::move(impl)));
 }
 
 ImageDecoder::ImageDecoder(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
-
-ImageDecoder::ImageDecoder(const std::filesystem::path& checkpoint) : impl_(std::make_unique<Impl>()) {
-  (void)impl_->populate_host(checkpoint, nullptr);
-}
 ImageDecoder::~ImageDecoder() = default;
 int ImageDecoder::num_layers() const { return impl_->layers; }
 int ImageDecoder::dim() const { return k_img_dim; }

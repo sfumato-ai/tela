@@ -478,7 +478,7 @@ void run_dwd_head(Model& model, const Request& request, const DwdCapture& captur
     if (model.branch_heap.used() > 0 && !model.branch_heap.is_parked()) { model.branch_heap.park(stream, HostPin::unpinned); parked = true; }
     if (parked) perf::state().record_heap_park("dwd_vram");
   }
-  const std::unique_ptr<SolH3DWDHead> head = SolH3DWDHead::open(request.dwd_adapter, stream);
+  const std::unique_ptr<SolH3DWDHead> head = SolH3DWDHead::load(request.dwd_adapter, stream);
   DwdOutput dwd = head->decode(capture.video_h, capture.t_emb, request.video_t, request.video_h, request.video_w,
                                model.arena, stream);
   result.dwd_frames = std::move(dwd.frames);

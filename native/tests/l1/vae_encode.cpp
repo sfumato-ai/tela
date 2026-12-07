@@ -117,31 +117,31 @@ int main() {
     double fp16_guide_ms = 0;
 
     for (int m = 0; m < 2; ++m) {
-      vae::Encoder enc(ckpt, modes[m]);
-      const std::size_t sb = std::max({enc.scratch_bytes(73, 640, 384), enc.scratch_bytes(1, 1088, 864),
-                                       enc.scratch_bytes(1, 800, 640)});
-      const std::size_t sb_60s = enc.scratch_bytes(1433, 640, 384);
-      check::require(sb_60s == enc.scratch_bytes(73, 640, 384),
+      auto enc = vae::Encoder::load(ckpt, modes[m]);
+      const std::size_t sb = std::max({enc->scratch_bytes(73, 640, 384), enc->scratch_bytes(1, 1088, 864),
+                                       enc->scratch_bytes(1, 800, 640)});
+      const std::size_t sb_60s = enc->scratch_bytes(1433, 640, 384);
+      check::require(sb_60s == enc->scratch_bytes(73, 640, 384),
                      std::string(mode_names[m]) + ": encode scratch_bytes grew with frames");
       void* scratch = nullptr;
       CUDA_CHECK(cudaMalloc(&scratch, sb));
 
       std::printf("\n=== Encoder [%s] (scratch %.1f MiB) ===\n", mode_names[m], double(sb) / 1048576.0);
 
-      const auto s92_lat = enc.encode_model_in(s92_in.data(), 1, 1088, 864, scratch, sb, stream);
-      const auto s92_u8_lat = enc.encode_sheet(s92_px.data(), 1088, 864, scratch, sb, stream);
+      const auto s92_lat = enc->encode(s92_in.data(), 1, 1088, 864, scratch, sb, stream);
+      const auto s92_u8_lat = enc->encode(s92_px.data(), 1, 1088, 864, scratch, sb, stream);
       const Err e_s92 = compare(s92_lat.data(), s92_ref.data(), s92_ref.size());
       const Err e_s92_u8 = compare(s92_u8_lat.data(), s92_ref.data(), s92_ref.size());
       std::printf("sheet c092 (model_in): rel_l2=%.3e  max_abs=%.3e\n", e_s92.rel_l2, e_s92.max_abs);
       std::printf("sheet c092 (rgb24)   : rel_l2=%.3e  max_abs=%.3e\n", e_s92_u8.rel_l2, e_s92_u8.max_abs);
 
-      const auto s05_lat = enc.encode_model_in(s05_in.data(), 1, 800, 640, scratch, sb, stream);
+      const auto s05_lat = enc->encode(s05_in.data(), 1, 800, 640, scratch, sb, stream);
       const Err e_s05 = compare(s05_lat.data(), s05_ref.data(), s05_ref.size());
       std::printf("sheet c05  (model_in): rel_l2=%.3e  max_abs=%.3e\n", e_s05.rel_l2, e_s05.max_abs);
 
       std::vector<vae::EncodeTap> taps;
-      const auto g_lat = enc.encode_model_in(g_in.data(), 73, 640, 384, scratch, sb, stream, &taps);
-      const auto g_u8_lat = enc.encode_guide(g_px.data(), 73, 640, 384, scratch, sb, stream);
+      const auto g_lat = enc->encode(g_in.data(), 73, 640, 384, scratch, sb, stream, &taps);
+      const auto g_u8_lat = enc->encode(g_px.data(), 73, 640, 384, scratch, sb, stream);
       const Err e_g = compare(g_lat.data(), g_ref.data(), g_ref.size());
       const Err e_g_u8 = compare(g_u8_lat.data(), g_ref.data(), g_ref.size());
       std::printf("guide      (model_in): rel_l2=%.3e  max_abs=%.3e\n", e_g.rel_l2, e_g.max_abs);
@@ -173,16 +173,16 @@ int main() {
         std::sort(ms.begin(), ms.end());
         return ms[1];
       };
-      const double sheet_ms = bench_ms([&] { enc.encode_sheet(s92_px.data(), 1088, 864, scratch, sb, stream); });
-      const double guide_ms = bench_ms([&] { enc.encode_guide(g_px.data(), 73, 640, 384, scratch, sb, stream); });
+      const double sheet_ms = bench_ms([&] { enc->encode(s92_px.data(), 1, 1088, 864, scratch, sb, stream); });
+      const double guide_ms = bench_ms([&] { enc->encode(g_px.data(), 73, 640, 384, scratch, sb, stream); });
       std::printf("timing [%s]: sheet=%.1f ms  guide=%.1f ms  total=%.1f ms\n", mode_names[m], sheet_ms, guide_ms,
                   sheet_ms + guide_ms);
 
       CUDA_CHECK(cudaFree(scratch));
 
-      enc.set_vram_budget(std::size_t(1500) << 20);
-      const std::size_t low_sb = enc.scratch_bytes(73, 640, 384);
-      const std::size_t low_sb_60s = enc.scratch_bytes(1433, 640, 384);
+      enc->set_vram_budget(std::size_t(1500) << 20);
+      const std::size_t low_sb = enc->scratch_bytes(73, 640, 384);
+      const std::size_t low_sb_60s = enc->scratch_bytes(1433, 640, 384);
       check::require(low_sb <= (std::size_t(1250) << 20),
                      std::string(mode_names[m]) + ": low-VRAM guide scratch exceeded 1250 MiB");
       check::require(low_sb_60s == low_sb,
@@ -190,7 +190,7 @@ int main() {
       void* low_scratch = nullptr;
       CUDA_CHECK(cudaMalloc(&low_scratch, low_sb));
       const auto tl0 = std::chrono::steady_clock::now();
-      const auto g_low_lat = enc.encode_guide(g_px.data(), 73, 640, 384, low_scratch, low_sb, stream);
+      const auto g_low_lat = enc->encode(g_px.data(), 73, 640, 384, low_scratch, low_sb, stream);
       const double low_guide_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
       CUDA_CHECK(cudaFree(low_scratch));

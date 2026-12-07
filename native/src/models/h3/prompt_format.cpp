@@ -106,8 +106,7 @@ text_encoder::Batch encode(text_encoder::Encoder& encoder, std::span<const text_
   for (const text_encoder::Clip& clip : clips) {
     clip_tokens.push_back(format_clip(tok, clip, cfg, int(head.ids.size()), head.next));
   }
-  return text_encoder::encode_multimodal(encoder, head, sheets, clip_tokens, clips, std::move(cached), stream,
-                                         save_prefix);
+  return text_encoder::encode(encoder, head, sheets, clip_tokens, clips, std::move(cached), stream, save_prefix);
 }
 
 text_encoder::Batch encode(text_encoder::Encoder& encoder, const text_encoder::Picture& sheet,

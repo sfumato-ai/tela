@@ -34,7 +34,7 @@ int main() {
     const std::filesystem::path resolved_weights =
         std::filesystem::exists(weights) ? weights : check::model("vae/minimax_h3_audio_vae_fp32.safetensors");
 
-    audio_vae::DecoderHostModel dec(resolved_weights, audio_vae::Math::fp32);
+    auto dec = audio_vae::DecoderHostModel::load(resolved_weights, audio_vae::Math::fp32);
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreate(&stream));
     Arena arena;
@@ -47,11 +47,11 @@ int main() {
       const int samples = steps * audio_vae::k_step_samples;
       check::require(int(ref.size()) == audio_vae::k_streams * samples, "oracle wav shape mismatch");
 
-      const std::size_t scratch = audio_vae::decode_scratch_bytes(dec, steps);
+      const std::size_t scratch = audio_vae::decode_scratch_bytes(*dec, steps);
       arena.resize(scratch);
 
       const auto t0 = std::chrono::steady_clock::now();
-      const std::vector<float> pcm = audio_vae::decode(dec, z.data(), steps, arena.at(0), stream);
+      const std::vector<float> pcm = audio_vae::decode(*dec, z.data(), steps, arena.at(0), stream);
       const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
       check::require(int(pcm.size()) == audio_vae::k_streams * samples, "decoded pcm size mismatch");
@@ -75,9 +75,9 @@ int main() {
                   oracle_path.string().c_str());
     }
 
-    const std::size_t sb_10s = audio_vae::decode_scratch_bytes(dec, 400);
-    const std::size_t sb_30s = audio_vae::decode_scratch_bytes(dec, 1200);
-    const std::size_t sb_60s = audio_vae::decode_scratch_bytes(dec, 2400);
+    const std::size_t sb_10s = audio_vae::decode_scratch_bytes(*dec, 400);
+    const std::size_t sb_30s = audio_vae::decode_scratch_bytes(*dec, 1200);
+    const std::size_t sb_60s = audio_vae::decode_scratch_bytes(*dec, 2400);
     std::printf("Chunked BigVGAN scratch: 10s=%.1f MiB  30s=%.1f MiB  60s=%.1f MiB\n",
                 double(sb_10s) / 1048576.0, double(sb_30s) / 1048576.0, double(sb_60s) / 1048576.0);
     check::require(sb_10s <= (std::size_t(800) << 20), "10s BigVGAN scratch exceeded 800 MiB");
@@ -102,9 +102,9 @@ int main() {
         for (int t = 0; t < win_steps; ++t)
           z_win[(std::size_t(c) * audio_vae::k_streams + s) * win_steps + t] =
               z400[(std::size_t(c) * audio_vae::k_streams + s) * 400 + (win_lo + t)];
-    const auto pcm_win = audio_vae::decode(dec, z_win.data(), win_steps, arena.at(0), stream);
+    const auto pcm_win = audio_vae::decode(*dec, z_win.data(), win_steps, arena.at(0), stream);
     const auto t10 = std::chrono::steady_clock::now();
-    const auto pcm_400 = audio_vae::decode(dec, z400.data(), 400, arena.at(0), stream);
+    const auto pcm_400 = audio_vae::decode(*dec, z400.data(), 400, arena.at(0), stream);
     const double ms_10s = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t10).count();
     const std::size_t stride_f = std::size_t(audio_vae::k_step_samples) * audio_vae::k_streams;
     const std::size_t cmp_floats = std::size_t(cmp_hi - cmp_lo) * stride_f;
@@ -123,7 +123,7 @@ int main() {
 
     const auto z2400 = make_lat(2400);
     const auto t60 = std::chrono::steady_clock::now();
-    const auto pcm_60 = audio_vae::decode(dec, z2400.data(), 2400, arena.at(0), stream);
+    const auto pcm_60 = audio_vae::decode(*dec, z2400.data(), 2400, arena.at(0), stream);
     const double ms_60s = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t60).count();
     check::require(pcm_60.size() == std::size_t(2400) * audio_vae::k_step_samples * audio_vae::k_streams, "60s pcm size");
     for (float v : pcm_60) check::require(std::isfinite(v), "60s BigVGAN produced non-finite sample");

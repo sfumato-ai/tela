@@ -79,22 +79,26 @@ struct Layout {
 };
 
 struct Model : Layout {
-  explicit Model(const std::filesystem::path& checkpoint, Math math = Math::fp32);
+  static std::unique_ptr<Model> load(const std::filesystem::path& checkpoint, Math math = Math::fp32);
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 
   const float* device_data() const { return reinterpret_cast<const float*>(device_arena_.at(0)); }
 
  private:
+  explicit Model(const std::filesystem::path& checkpoint, Math math);
   Arena device_arena_;
 };
 
 struct HostModel : Layout {
   std::unique_ptr<Pinned> pinned;
 
-  explicit HostModel(const std::filesystem::path& checkpoint, Math math = Math::fp32);
+  static std::unique_ptr<HostModel> load(const std::filesystem::path& checkpoint, Math math = Math::fp32);
   HostModel(const HostModel&) = delete;
   HostModel& operator=(const HostModel&) = delete;
+
+ private:
+  explicit HostModel(const std::filesystem::path& checkpoint, Math math);
 };
 
 struct AntiAliasAct {
@@ -129,18 +133,13 @@ struct DecoderHostModel : DecoderLayout {
   std::unique_ptr<Pinned> pinned;
   mutable PinnedUploader uploader;
 
-  explicit DecoderHostModel(const std::filesystem::path& checkpoint, Math math = Math::fp32);
+  static std::unique_ptr<DecoderHostModel> load(const std::filesystem::path& checkpoint, Math math = Math::fp32,
+                                                int threads = 0, const std::atomic<bool>* cancel = nullptr);
   DecoderHostModel(const DecoderHostModel&) = delete;
   DecoderHostModel& operator=(const DecoderHostModel&) = delete;
 
-  static std::unique_ptr<DecoderHostModel> load_host(const std::filesystem::path& checkpoint,
-                                                     Math math = Math::fp32, int threads = 4,
-                                                     const std::atomic<bool>* cancel = nullptr);
-
  private:
-  struct EmptyTag {};
-  explicit DecoderHostModel(EmptyTag, int threads)
-      : uploader("audio_vae_upload", std::size_t(32) << 20, threads) {}
+  explicit DecoderHostModel(int threads) : uploader("audio_vae_upload", std::size_t(32) << 20, threads) {}
 };
 
 DecoderLayout measure_decoder_layout(Math math = Math::fp32) noexcept;

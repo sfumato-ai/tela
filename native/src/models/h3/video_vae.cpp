@@ -982,16 +982,11 @@ struct Decoder::Impl {
 
 Decoder::Decoder(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
-Decoder::Decoder(const std::filesystem::path& checkpoint, DecodePrecision precision)
-    : impl_(std::make_unique<Impl>()) {
-  (void)impl_->populate_host(checkpoint, precision, nullptr);
-}
-
-std::unique_ptr<Decoder> Decoder::load_host(const std::filesystem::path& checkpoint, DecodePrecision precision,
-                                            int threads, const std::atomic<bool>* cancel) {
-  if (precision == DecodePrecision::int4)
-    throw std::invalid_argument("vae::Decoder::load_host: int4 conversion requires GPU");
-  auto impl = std::make_unique<Impl>(threads);
+std::unique_ptr<Decoder> Decoder::load(const std::filesystem::path& checkpoint, DecodePrecision precision, int threads,
+                                       const std::atomic<bool>* cancel) {
+  if (cancel && precision == DecodePrecision::int4)
+    throw std::invalid_argument("vae::Decoder::load: int4 conversion requires GPU");
+  auto impl = std::make_unique<Impl>(threads > 0 ? threads : PinnedUploader::k_default_threads);
   if (!impl->populate_host(checkpoint, precision, cancel)) return nullptr;
   return std::unique_ptr<Decoder>(new Decoder(std::move(impl)));
 }

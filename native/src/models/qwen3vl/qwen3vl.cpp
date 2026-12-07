@@ -1538,12 +1538,12 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
          measure_pass_workspace(cfg, rows, vision_rows, patches, cached_rows, p, lm_work);
 }
 
-std::vector<__nv_bfloat16> encode_tokens(Encoder& e, const TokenBatch& batch, cudaStream_t stream) {
+std::vector<__nv_bfloat16> encode(Encoder& e, const TokenBatch& batch, cudaStream_t stream) {
   if (batch.ids.empty()) return {};
   const Config& cfg = e.cfg;
   const int rows = int(batch.ids.size());
   if (batch.pictures.size() != batch.grids.size() || batch.pictures.size() != batch.vision_spans.size()) {
-    throw std::invalid_argument("text_encoder::encode_tokens: pictures, grids, and vision_spans sizes must match");
+    throw std::invalid_argument("text_encoder::encode: pictures, grids, and vision_spans sizes must match");
   }
 
   std::vector<float> default_positions;
@@ -1555,7 +1555,7 @@ std::vector<__nv_bfloat16> encode_tokens(Encoder& e, const TokenBatch& batch, cu
     }
     pos_span = default_positions;
   } else if (pos_span.size() != std::size_t(3) * rows) {
-    throw std::invalid_argument("text_encoder::encode_tokens: positions length must equal 3 * rows");
+    throw std::invalid_argument("text_encoder::encode: positions length must equal 3 * rows");
   }
 
   Stack s;
@@ -1567,16 +1567,16 @@ std::vector<__nv_bfloat16> encode_tokens(Encoder& e, const TokenBatch& batch, cu
     const auto [begin, end] = batch.vision_spans[i];
     const Grid& g = batch.grids[i];
     if (begin < 0 || begin > end || end > rows)
-      throw std::invalid_argument("text_encoder::encode_tokens: vision span out of bounds");
+      throw std::invalid_argument("text_encoder::encode: vision span out of bounds");
     if (g.h <= 0 || g.w <= 0 || (g.h % cfg.spatial_merge) != 0 || (g.w % cfg.spatial_merge) != 0)
-      throw std::invalid_argument("text_encoder::encode_tokens: invalid vision grid");
+      throw std::invalid_argument("text_encoder::encode: invalid vision grid");
     const int expected = (g.h / cfg.spatial_merge) * (g.w / cfg.spatial_merge);
     if (end - begin != expected)
-      throw std::invalid_argument("text_encoder::encode_tokens: vision span length != merged grid count");
+      throw std::invalid_argument("text_encoder::encode: vision span length != merged grid count");
     s.spans.push_back({batch.pictures[i], batch.pictures[i], g});
     for (int r = begin; r < end; ++r) {
       if (is_vision[std::size_t(r)])
-        throw std::invalid_argument("text_encoder::encode_tokens: overlapping vision spans");
+        throw std::invalid_argument("text_encoder::encode: overlapping vision spans");
       is_vision[std::size_t(r)] = 1;
       s.vision.push_back(r);
     }
@@ -1596,12 +1596,12 @@ std::vector<__nv_bfloat16> encode_tokens(Encoder& e, const TokenBatch& batch, cu
   return std::move(pass.states);
 }
 
-Batch encode_multimodal(Encoder& e, const Tokens& head, std::span<const Picture> sheets,
-                        std::span<const Tokens> clip_tokens, std::span<const Clip> clips, std::optional<Prefix> cached,
-                        cudaStream_t stream, bool save_prefix) {
-  if (clips.empty()) throw std::invalid_argument("text_encoder::encode_multimodal: clips must not be empty");
+Batch encode(Encoder& e, const Tokens& head, std::span<const Picture> sheets,
+             std::span<const Tokens> clip_tokens, std::span<const Clip> clips, std::optional<Prefix> cached,
+             cudaStream_t stream, bool save_prefix) {
+  if (clips.empty()) throw std::invalid_argument("text_encoder::encode: clips must not be empty");
   if (clip_tokens.size() != clips.size())
-    throw std::invalid_argument("text_encoder::encode_multimodal: clip_tokens size != clips size");
+    throw std::invalid_argument("text_encoder::encode: clip_tokens size != clips size");
 
   const Config& cfg = e.cfg;
   const std::int32_t vision_end_id = e.tokenizer.special_id("<|vision_end|>");

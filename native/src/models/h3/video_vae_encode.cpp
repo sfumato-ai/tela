@@ -577,6 +577,10 @@ Encoder::Encoder(const std::filesystem::path& checkpoint, EncodePrecision precis
   }
 }
 
+std::unique_ptr<Encoder> Encoder::load(const std::filesystem::path& checkpoint, EncodePrecision precision) {
+  return std::unique_ptr<Encoder>(new Encoder(checkpoint, precision));
+}
+
 Encoder::~Encoder() = default;
 
 void Encoder::set_vram_budget(std::size_t bytes) { impl_->vram_budget_bytes = bytes; }
@@ -590,20 +594,13 @@ std::size_t Encoder::scratch_bytes(int frames, int height, int width) const {
   return impl_->measure_plan(impl_->select_plan(frames, height, width, impl_->vram_budget_bytes));
 }
 
-std::vector<float> Encoder::encode_sheet(const std::uint8_t* rgb, int height, int width, void* scratch,
-                                         std::size_t scratch_bytes, cudaStream_t stream) const {
-  return impl_->encode_impl<false>(rgb, 1, height, width, scratch, scratch_bytes, stream, nullptr);
-}
-
-std::vector<float> Encoder::encode_guide(const std::uint8_t* frames, int count, int height, int width, void* scratch,
-                                         std::size_t scratch_bytes, cudaStream_t stream,
-                                         std::vector<EncodeTap>* taps) const {
+std::vector<float> Encoder::encode(const std::uint8_t* frames, int count, int height, int width, void* scratch,
+                                   std::size_t scratch_bytes, cudaStream_t stream, std::vector<EncodeTap>* taps) const {
   return impl_->encode_impl<false>(frames, count, height, width, scratch, scratch_bytes, stream, taps);
 }
 
-std::vector<float> Encoder::encode_model_in(const __half* model_in, int count, int height, int width, void* scratch,
-                                            std::size_t scratch_bytes, cudaStream_t stream,
-                                            std::vector<EncodeTap>* taps) const {
+std::vector<float> Encoder::encode(const __half* model_in, int count, int height, int width, void* scratch,
+                                   std::size_t scratch_bytes, cudaStream_t stream, std::vector<EncodeTap>* taps) const {
   return impl_->encode_impl<true>(model_in, count, height, width, scratch, scratch_bytes, stream, taps);
 }
 

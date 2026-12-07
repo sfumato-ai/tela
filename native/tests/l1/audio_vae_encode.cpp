@@ -69,16 +69,16 @@ int main() {
     std::size_t free_before = 0, total_vram = 0, free_after = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_before, &total_vram));
     const auto t_host0 = std::chrono::steady_clock::now();
-    const audio_vae::HostModel host_model(weights, math);
+    const auto host_model = audio_vae::HostModel::load(weights, math);
     const double host_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_host0).count();
     CUDA_CHECK(cudaMemGetInfo(&free_after, &total_vram));
     const std::ptrdiff_t vram_delta = std::ptrdiff_t(free_before) - std::ptrdiff_t(free_after);
     std::printf("HostModel load: %.1f ms, weight_bytes=%.1f MiB, persistent_vram_delta=%td bytes\n",
-                host_load_ms, double(host_model.weight_bytes) / 1048576.0, vram_delta);
+                host_load_ms, double(host_model->weight_bytes) / 1048576.0, vram_delta);
     check::require(vram_delta <= 0, "HostModel allocated persistent VRAM");
 
     const auto t_dev0 = std::chrono::steady_clock::now();
-    const audio_vae::Model model(weights, math);
+    const auto model = audio_vae::Model::load(weights, math);
     const double dev_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dev0).count();
     std::printf("Model disk+upload load: %.1f ms\n", dev_load_ms);
 
@@ -86,10 +86,10 @@ int main() {
     void* scratch = nullptr;
     CUDA_CHECK(cudaMalloc(&scratch, audio_vae::scratch_bytes(max_steps)));
     void* host_scratch = nullptr;
-    const std::size_t host_scratch_bytes = audio_vae::scratch_bytes(host_model, max_steps);
+    const std::size_t host_scratch_bytes = audio_vae::scratch_bytes(*host_model, max_steps);
     CUDA_CHECK(cudaMalloc(&host_scratch, host_scratch_bytes));
     std::printf("HostModel scratch_bytes: %.1f MiB (weights %.1f + act %.1f)\n",
-                double(host_scratch_bytes) / 1048576.0, double(host_model.weight_bytes) / 1048576.0,
+                double(host_scratch_bytes) / 1048576.0, double(host_model->weight_bytes) / 1048576.0,
                 double(audio_vae::scratch_bytes(max_steps)) / 1048576.0);
 
     std::vector<std::string> failures;
@@ -101,14 +101,14 @@ int main() {
     std::vector<float> model_wave_latents[2];
     for (int c = 0; c < 2; ++c) {
       std::vector<Stage> stages;
-      const std::vector<float> latent = audio_vae::encode(model, given, crops[c], scratch, stream, c == 1 ? &stages : nullptr);
-      const std::vector<float> host_latent = audio_vae::encode(host_model, given, crops[c], host_scratch, stream);
+      const std::vector<float> latent = audio_vae::encode(*model, given, crops[c], scratch, stream, c == 1 ? &stages : nullptr);
+      const std::vector<float> host_latent = audio_vae::encode(*host_model, given, crops[c], host_scratch, stream);
       check::require(bit_diffs(latent, host_latent) == 0, std::string("HostModel single-crop mismatch on ") + labels[c]);
 
       const auto want = check::read<double>(oracle, std::string("latent_") + labels[c]);
       const auto seen = check::read<float>(reference, std::string("latent_") + labels[c]);
       judge(std::string("latent ") + labels[c], distance(latent, want, same), distance(seen, want, same), distance(latent, seen, same));
-      model_wave_latents[c] = audio_vae::encode(model, wave, crops[c], scratch, stream);
+      model_wave_latents[c] = audio_vae::encode(*model, wave, crops[c], scratch, stream);
       judge(std::string("end to end ") + labels[c], distance(model_wave_latents[c], want, same), distance(seen, want, same), distance(latent, seen, same));
       for (const Stage& stage : stages) {
         const auto o = check::read<double>(oracle, "stage." + stage.name);
@@ -120,7 +120,7 @@ int main() {
       }
     }
 
-    const auto host_pair = audio_vae::encode(host_model, wave, {crops[0], crops[1]}, host_scratch, stream);
+    const auto host_pair = audio_vae::encode(*host_model, wave, {crops[0], crops[1]}, host_scratch, stream);
     check::require(host_pair.size() == 2, "HostModel multi-crop wrong output count");
     check::require(bit_diffs(model_wave_latents[0], host_pair[0]) == 0, "HostModel multi-crop ref bit mismatch");
     check::require(bit_diffs(model_wave_latents[1], host_pair[1]) == 0, "HostModel multi-crop tgt bit mismatch");
@@ -138,13 +138,13 @@ int main() {
     };
 
     const auto dev_ms = median_ms([&] {
-      for (const audio_vae::Crop& crop : crops) audio_vae::encode(model, wave, crop, scratch, stream);
+      for (const audio_vae::Crop& crop : crops) audio_vae::encode(*model, wave, crop, scratch, stream);
     });
     const auto host_two_ms = median_ms([&] {
-      for (const audio_vae::Crop& crop : crops) audio_vae::encode(host_model, wave, crop, host_scratch, stream);
+      for (const audio_vae::Crop& crop : crops) audio_vae::encode(*host_model, wave, crop, host_scratch, stream);
     });
     const auto host_batch_ms = median_ms([&] {
-      audio_vae::encode(host_model, wave, {crops[0], crops[1]}, host_scratch, stream);
+      audio_vae::encode(*host_model, wave, {crops[0], crops[1]}, host_scratch, stream);
     });
     std::printf("both encodes (Model, device-resident): median %.1f ms (min %.1f, max %.1f)\n",
                 dev_ms[2], dev_ms.front(), dev_ms.back());
@@ -153,9 +153,9 @@ int main() {
     std::printf("both encodes (HostModel, 1x H2D)     : median %.1f ms (min %.1f, max %.1f)\n",
                 host_batch_ms[2], host_batch_ms.front(), host_batch_ms.back());
 
-    const std::size_t sb_10s = audio_vae::scratch_bytes(host_model, 400);
-    const std::size_t sb_30s = audio_vae::scratch_bytes(host_model, 1200);
-    const std::size_t sb_60s = audio_vae::scratch_bytes(host_model, 2400);
+    const std::size_t sb_10s = audio_vae::scratch_bytes(*host_model, 400);
+    const std::size_t sb_30s = audio_vae::scratch_bytes(*host_model, 1200);
+    const std::size_t sb_60s = audio_vae::scratch_bytes(*host_model, 2400);
     std::printf("Chunked HostModel scratch: 10s=%.1f MiB  30s=%.1f MiB  60s=%.1f MiB\n",
                 double(sb_10s) / 1048576.0, double(sb_30s) / 1048576.0, double(sb_60s) / 1048576.0);
     check::require(sb_10s <= (std::size_t(800) << 20), "10s audio encode scratch exceeded 800 MiB");
@@ -176,10 +176,10 @@ int main() {
     CUDA_CHECK(cudaMalloc(&long_scratch, sb_60s));
     {
       const audio_vae::Wave w10 = tile_wave(400);
-      const auto lat_200 = audio_vae::encode(host_model, w10, {0, 200}, long_scratch, stream);
-      const auto lat_224 = audio_vae::encode(host_model, w10, {0, 224}, long_scratch, stream);
+      const auto lat_200 = audio_vae::encode(*host_model, w10, {0, 200}, long_scratch, stream);
+      const auto lat_224 = audio_vae::encode(*host_model, w10, {0, 224}, long_scratch, stream);
       const auto t10 = std::chrono::steady_clock::now();
-      const auto lat_400 = audio_vae::encode(host_model, w10, {0, 400}, long_scratch, stream);
+      const auto lat_400 = audio_vae::encode(*host_model, w10, {0, 400}, long_scratch, stream);
       const double ms_10s = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t10).count();
 
       double diff = 0, norm = 0, max_abs = 0, seam_ctx_diff = 0, seam_ctx_norm = 0;
@@ -209,7 +209,7 @@ int main() {
     {
       const audio_vae::Wave w60 = tile_wave(2400);
       const auto t60 = std::chrono::steady_clock::now();
-      const auto lat_60 = audio_vae::encode(host_model, w60, {0, 2400}, long_scratch, stream);
+      const auto lat_60 = audio_vae::encode(*host_model, w60, {0, 2400}, long_scratch, stream);
       const double ms_60s = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t60).count();
       check::require(lat_60.size() == std::size_t(audio_vae::k_channels) * audio_vae::k_streams * 2400, "60s latent shape");
       for (float v : lat_60) check::require(std::isfinite(v), "60s audio encode produced non-finite value");

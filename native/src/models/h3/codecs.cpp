@@ -339,7 +339,7 @@ struct Codecs::Impl {
   vae::Encoder& ensure_video_enc() const {
     return ensure_slot(video_enc, [&] {
       check_file(paths.video_vae, "video VAE encoder");
-      auto loaded = std::make_unique<vae::Encoder>(
+      auto loaded = vae::Encoder::load(
           paths.video_vae, paths.is_vae_encode_int8 ? vae::EncodePrecision::int8_levels01 : vae::EncodePrecision::fp16);
       loaded->set_vram_budget(vram_budget);
       return loaded;
@@ -354,7 +354,7 @@ struct Codecs::Impl {
     consume_prefetch();
     return ensure_slot(video_dec, [&] {
       check_file(paths.video_vae_decode, "video VAE decoder");
-      return init_video_dec(std::make_unique<vae::Decoder>(paths.video_vae_decode, paths.vae_decode_precision),
+      return init_video_dec(vae::Decoder::load(paths.video_vae_decode, paths.vae_decode_precision),
                             paths.vae_decode_precision);
     });
   }
@@ -363,14 +363,14 @@ struct Codecs::Impl {
     consume_prefetch();
     return ensure_slot(image_dec, [&] {
       check_file(paths.image_vae, "image VAE");
-      return init_image_dec(std::make_unique<vae::ImageDecoder>(paths.image_vae));
+      return init_image_dec(vae::ImageDecoder::load(paths.image_vae));
     });
   }
 
   audio_vae::HostModel& ensure_audio() {
     return ensure_slot(audio, [&] {
       check_file(paths.audio_vae, "audio VAE");
-      return std::make_unique<audio_vae::HostModel>(paths.audio_vae, audio_vae::Math::tf32);
+      return audio_vae::HostModel::load(paths.audio_vae, audio_vae::Math::tf32);
     });
   }
 
@@ -378,7 +378,7 @@ struct Codecs::Impl {
     consume_prefetch();
     return ensure_slot(audio_dec, [&] {
       check_file(paths.audio_vae, "audio VAE");
-      return std::make_unique<audio_vae::DecoderHostModel>(paths.audio_vae, audio_vae::Math::tf32);
+      return audio_vae::DecoderHostModel::load(paths.audio_vae, audio_vae::Math::tf32);
     });
   }
 
@@ -703,7 +703,7 @@ std::vector<Sheet> Codecs::encode_sheets(const h3_inputs& in, const Geometry& g,
     const int sw = g.sheets[i].width, sh = g.sheets[i].height;
     const std::vector<std::uint8_t> rgb = vae::fit_sheet(pics[i].rgb, pics[i].width, pics[i].height, sw, sh);
     ensure_arena(arena, enc.scratch_bytes(1, sh, sw));
-    std::vector<float> latent = enc.encode_sheet(rgb.data(), sh, sw, arena.at(0), arena.capacity(), stream);
+    std::vector<float> latent = enc.encode(rgb.data(), 1, sh, sw, arena.at(0), arena.capacity(), stream);
     out.push_back(Sheet{std::move(latent), sh / 16, sw / 16, {}});
   }
   return out;
@@ -727,7 +727,7 @@ std::vector<Keyframe> Codecs::encode_keyframes(const KeyframeInputs& keyframes, 
       const std::vector<std::uint8_t> rgb =
           same_size ? std::vector<std::uint8_t>{} : vae::fit_cover(pic.rgb, pic.width, pic.height, g.width, g.height);
       std::vector<float> latent =
-          enc.encode_sheet(same_size ? pic.rgb : rgb.data(), g.height, g.width, arena.at(0), arena.capacity(), stream);
+          enc.encode(same_size ? pic.rgb : rgb.data(), 1, g.height, g.width, arena.at(0), arena.capacity(), stream);
       out.push_back(Keyframe{g.pins[i], std::move(latent), 1, g.height / 16, g.width / 16});
     }
     return out;
@@ -737,7 +737,7 @@ std::vector<Keyframe> Codecs::encode_keyframes(const KeyframeInputs& keyframes, 
   if (g.has_first_frame) {
     if (!keyframes.first.rgb) throw std::runtime_error("encode_keyframes: first_frame pixels missing");
     first_rgb = vae::fit_sheet(keyframes.first.rgb, keyframes.first.width, keyframes.first.height, g.width, g.height);
-    std::vector<float> latent = enc.encode_sheet(first_rgb.data(), g.height, g.width, arena.at(0), arena.capacity(), stream);
+    std::vector<float> latent = enc.encode(first_rgb.data(), 1, g.height, g.width, arena.at(0), arena.capacity(), stream);
     out.push_back(Keyframe{0, std::move(latent), 1, g.height / 16, g.width / 16});
   }
   if (g.has_last_frame) {
@@ -747,7 +747,7 @@ std::vector<Keyframe> Codecs::encode_keyframes(const KeyframeInputs& keyframes, 
     std::vector<float> latent =
         (!first_rgb.empty() && last_rgb == first_rgb)
             ? out.front().latent
-            : enc.encode_sheet(last_rgb.data(), g.height, g.width, arena.at(0), arena.capacity(), stream);
+            : enc.encode(last_rgb.data(), 1, g.height, g.width, arena.at(0), arena.capacity(), stream);
     out.push_back(Keyframe{g.frames - 1, std::move(latent), 1, g.height / 16, g.width / 16});
   }
   return out;
@@ -773,7 +773,7 @@ std::vector<Guide> Codecs::encode_guides(const h3_inputs& in, const Geometry& g,
   for (std::size_t i = 0; i < guides.size(); ++i) {
     const GuideGeometry& gg = g.guides[i];
     ensure_arena(arena, enc.scratch_bytes(gg.frames, gg.height, gg.width));
-    std::vector<float> latent = enc.encode_guide(rgbs[i].data(), gg.frames, gg.height, gg.width,
+    std::vector<float> latent = enc.encode(rgbs[i].data(), gg.frames, gg.height, gg.width,
                                                  arena.at(0), arena.capacity(), stream);
     out.push_back(Guide{std::move(latent), vae::Encoder::latent_frames(gg.frames), gg.height / 16, gg.width / 16, {}, {}});
   }
@@ -793,8 +793,7 @@ std::vector<float> Codecs::encode_canvas(const std::uint8_t* rgb, int frames, in
   vae::Encoder& enc = impl_->ensure_video_enc();
   ensure_arena(arena, enc.scratch_bytes(frames, height, width));
   std::vector<float> latent =
-      frames == 1 ? enc.encode_sheet(rgb, height, width, arena.at(0), arena.capacity(), stream)
-                  : enc.encode_guide(rgb, frames, height, width, arena.at(0), arena.capacity(), stream);
+      enc.encode(rgb, frames, height, width, arena.at(0), arena.capacity(), stream);
   impl_->release_transient_video_enc();
   return latent;
 }
@@ -982,11 +981,11 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
           if (cancel->load(std::memory_order_acquire)) break;
           if (st == Stage::video_dec)
             res.video_dec =
-                vae::Decoder::load_host(paths.video_vae_decode, paths.vae_decode_precision, threads, cancel.get());
+                vae::Decoder::load(paths.video_vae_decode, paths.vae_decode_precision, threads, cancel.get());
           else if (st == Stage::image_dec)
-            res.image_dec = vae::ImageDecoder::load_host(paths.image_vae, threads, cancel.get());
+            res.image_dec = vae::ImageDecoder::load(paths.image_vae, threads, cancel.get());
           else if (st == Stage::audio_dec)
-            res.audio_dec = audio_vae::DecoderHostModel::load_host(paths.audio_vae, audio_vae::Math::tf32, threads, cancel.get());
+            res.audio_dec = audio_vae::DecoderHostModel::load(paths.audio_vae, audio_vae::Math::tf32, threads, cancel.get());
         }
         return res;
       });

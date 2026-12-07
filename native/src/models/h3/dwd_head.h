@@ -23,7 +23,7 @@ class SolH3DWDHead {
   static int output_frames(int video_t);
 
   static int validate(const std::filesystem::path& path);
-  static std::unique_ptr<SolH3DWDHead> open(const std::filesystem::path& path, cudaStream_t stream);
+  static std::unique_ptr<SolH3DWDHead> load(const std::filesystem::path& path, cudaStream_t stream);
 
   ~SolH3DWDHead();
   SolH3DWDHead(const SolH3DWDHead&) = delete;

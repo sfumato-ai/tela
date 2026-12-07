@@ -28,8 +28,8 @@ struct EncodeTap {
 
 class Encoder {
  public:
-  explicit Encoder(const std::filesystem::path& checkpoint,
-                   EncodePrecision precision = EncodePrecision::fp16);
+  static std::unique_ptr<Encoder> load(const std::filesystem::path& checkpoint,
+                                       EncodePrecision precision = EncodePrecision::fp16);
   ~Encoder();
   Encoder(const Encoder&) = delete;
   Encoder& operator=(const Encoder&) = delete;
@@ -38,19 +38,17 @@ class Encoder {
   void set_vram_budget(std::size_t bytes);
   std::size_t scratch_bytes(int frames, int height, int width) const;
 
-  std::vector<float> encode_sheet(const std::uint8_t* rgb, int height, int width,
-                                  void* scratch, std::size_t scratch_bytes, cudaStream_t stream) const;
+  std::vector<float> encode(const std::uint8_t* frames, int count, int height, int width,
+                            void* scratch, std::size_t scratch_bytes, cudaStream_t stream,
+                            std::vector<EncodeTap>* taps = nullptr) const;
 
-  std::vector<float> encode_guide(const std::uint8_t* frames, int count, int height, int width,
-                                  void* scratch, std::size_t scratch_bytes, cudaStream_t stream,
-                                  std::vector<EncodeTap>* taps = nullptr) const;
-
-  std::vector<float> encode_model_in(const __half* model_in, int count, int height, int width,
-                                     void* scratch, std::size_t scratch_bytes, cudaStream_t stream,
-                                     std::vector<EncodeTap>* taps = nullptr) const;
+  std::vector<float> encode(const __half* model_in, int count, int height, int width,
+                            void* scratch, std::size_t scratch_bytes, cudaStream_t stream,
+                            std::vector<EncodeTap>* taps = nullptr) const;
 
  private:
   struct Impl;
+  explicit Encoder(const std::filesystem::path& checkpoint, EncodePrecision precision);
   std::unique_ptr<Impl> impl_;
 };
 
@@ -67,7 +65,9 @@ enum class DecodePrecision : std::uint8_t {
 
 class Decoder {
  public:
-  explicit Decoder(const std::filesystem::path& checkpoint, DecodePrecision precision = DecodePrecision::int8);
+  static std::unique_ptr<Decoder> load(const std::filesystem::path& checkpoint,
+                                       DecodePrecision precision = DecodePrecision::int8, int threads = 0,
+                                       const std::atomic<bool>* cancel = nullptr);
   ~Decoder();
   Decoder(const Decoder&) = delete;
   Decoder& operator=(const Decoder&) = delete;
@@ -75,9 +75,6 @@ class Decoder {
   static int output_frames(int latent_t);
   static std::size_t host_bytes(DecodePrecision precision = DecodePrecision::int8) noexcept;
   static std::size_t scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget = 0);
-  static std::unique_ptr<Decoder> load_host(const std::filesystem::path& checkpoint,
-                                            DecodePrecision precision = DecodePrecision::int8, int threads = 4,
-                                            const std::atomic<bool>* cancel = nullptr);
 
   void set_vram_budget(std::size_t bytes);
   void release_gpu() const noexcept;

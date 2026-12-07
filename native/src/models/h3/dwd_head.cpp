@@ -466,7 +466,7 @@ int SolH3DWDHead::validate(const std::filesystem::path& path) {
   return validate_dwd_header(st, path);
 }
 
-std::unique_ptr<SolH3DWDHead> SolH3DWDHead::open(const std::filesystem::path& path, cudaStream_t stream) {
+std::unique_ptr<SolH3DWDHead> SolH3DWDHead::load(const std::filesystem::path& path, cudaStream_t stream) {
   Safetensors st(path);
   const int num_layers = validate_dwd_header(st, path);
 
