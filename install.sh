@@ -5,6 +5,7 @@ REPO="sfumato-ai/tela"
 ASSET="tela-linux-x86_64.tar.gz"
 VERSION="${TELA_VERSION:-latest}"
 INSTALL_DIR="${TELA_INSTALL_DIR:-$HOME/.local}"
+[ "$INSTALL_DIR" = "/" ] || INSTALL_DIR="${INSTALL_DIR%/}"
 
 fail() {
   printf 'tela install: %s\n' "$1" >&2
@@ -24,6 +25,7 @@ case "$arch" in
 esac
 
 command -v tar >/dev/null 2>&1 || fail "tar is required"
+command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || fail "curl or wget is required"
 
 case "$VERSION" in
   latest) url="https://github.com/$REPO/releases/latest/download/$ASSET" ;;
@@ -38,15 +40,11 @@ trap 'exit 130' HUP INT TERM
 archive="$tmp/$ASSET"
 printf 'Downloading %s (%s)...\n' "$ASSET" "$VERSION"
 if command -v curl >/dev/null 2>&1; then
-  if [ -t 2 ]; then
-    curl -fL# --retry 3 --retry-delay 2 "$url" -o "$archive"
-  else
-    curl -fsSL --retry 3 --retry-delay 2 "$url" -o "$archive"
-  fi
-elif command -v wget >/dev/null 2>&1; then
-  wget -q -O "$archive" "$url"
+  curl_flags="-fsSL"
+  if [ -t 2 ]; then curl_flags="-fL#"; fi
+  curl "$curl_flags" --retry 3 --retry-delay 2 "$url" -o "$archive"
 else
-  fail "curl or wget is required"
+  wget -q -O "$archive" "$url"
 fi
 
 mkdir -p "$INSTALL_DIR"
@@ -62,7 +60,5 @@ printf 'Installed tela to %s\n' "$tela_bin"
 
 case ":${PATH:-}:" in
   *":$INSTALL_DIR/bin:"*) ;;
-  *)
-    printf '\nAdd tela to your PATH:\n  export PATH="%s/bin:$PATH"\n' "$INSTALL_DIR"
-    ;;
+  *) printf '\nAdd tela to your PATH:\n  export PATH="%s/bin:$PATH"\n' "$INSTALL_DIR" ;;
 esac

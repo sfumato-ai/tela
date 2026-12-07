@@ -19,16 +19,16 @@ Bare-metal C++20 and CUDA inference for MiniMax-H3 video, audio, and 16 MP still
 ### Quick Install
 
 ```bash
-# Linux (x86_64 · RTX 30 / 40 / 50 series)
+# Linux (x86_64)
 curl -fsSL https://raw.githubusercontent.com/sfumato-ai/tela/main/install.sh | sh
 ```
 
 ```powershell
-# Windows (x86_64 · RTX 30 / 40 / 50 series)
+# Windows (x86_64, PowerShell)
 irm https://raw.githubusercontent.com/sfumato-ai/tela/main/install.ps1 | iex
 ```
 
-Installs the portable release fatbin (`sm_86` / `sm_89` / `sm_120`) and runs `tela doctor`. Set `TELA_VERSION=v0.5.4` or `TELA_INSTALL_DIR=<path>` to customize. See [Getting Started](#getting-started) for manual archives and source builds (including ARM64 / DGX Spark).
+Installs the portable `sm_86`/`sm_89`/`sm_120` release fatbin and runs `tela doctor`. Override with `TELA_VERSION` or `TELA_INSTALL_DIR`; see [Getting Started](#getting-started) for manual archives and ARM64 / DGX Spark source builds.
 
 ---
 
@@ -420,19 +420,17 @@ tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors --qua
 
 Prebuilt Linux and Windows releases ship as multi-arch fatbins for `sm_86`, `sm_89`, and `sm_120`. They require an NVIDIA driver supporting CUDA 12.8+ and `ffmpeg` and `ffprobe` on `PATH`.
 
-**Linux (`x86_64`):**
-
 ```bash
+# Linux (x86_64)
 curl -fsSL https://raw.githubusercontent.com/sfumato-ai/tela/main/install.sh | sh
 ```
 
-**Windows (`x86_64`, PowerShell):**
-
 ```powershell
+# Windows (x86_64, PowerShell)
 irm https://raw.githubusercontent.com/sfumato-ai/tela/main/install.ps1 | iex
 ```
 
-Both installers support `TELA_VERSION` (default: latest release) and `TELA_INSTALL_DIR` (default: `~/.local` on Linux, `%LOCALAPPDATA%\tela` on Windows).
+Optional environment variables: `TELA_VERSION` (default `latest`) and `TELA_INSTALL_DIR` (default `~/.local` on Linux, `%LOCALAPPDATA%\tela` on Windows).
 
 <details>
 <summary><strong>Manual tarball / zip download</strong></summary>
