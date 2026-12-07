@@ -518,7 +518,7 @@ int pick_resident_blocks(std::size_t effective_budget_bytes, std::size_t non_blo
 
 }
 
-PddConfig parse_pdd_config(std::string_view config_json, std::int64_t video_out_rows) {
+PddConfig parse_pdd_config(std::string_view config_json, std::int64_t video_out_rows, std::int64_t audio_out_rows) {
   PddConfig out;
   if (!config_json.empty()) {
     const nlohmann::json root = nlohmann::json::parse(config_json);
@@ -544,6 +544,17 @@ PddConfig parse_pdd_config(std::string_view config_json, std::int64_t video_out_
       throw std::runtime_error("pdd: metadata pdd_steps (" + std::to_string(out.steps) +
                                ") disagrees with final_layer.video_out rows (" + std::to_string(video_out_rows) + ")");
   }
+  if (audio_out_rows > 0) {
+    if (audio_out_rows % audio_in != 0)
+      throw std::runtime_error("pdd: final_layer.audio_out rows (" + std::to_string(audio_out_rows) +
+                               ") is not a multiple of " + std::to_string(audio_in));
+    const int inferred = int(audio_out_rows / audio_in);
+    if (inferred == 1) out.audio_steps = 1;
+    else if (out.steps > 1 && inferred == out.steps) out.audio_steps = inferred;
+    else
+      throw std::runtime_error("pdd: final_layer.audio_out rows (" + std::to_string(audio_out_rows) +
+                               ") disagrees with pdd_steps (" + std::to_string(out.steps) + ")");
+  }
   if (!out.sigmas.empty()) {
     if (int(out.sigmas.size()) != out.steps + 1)
       throw std::runtime_error("pdd: pdd_sigmas has " + std::to_string(out.sigmas.size()) +
@@ -553,6 +564,14 @@ PddConfig parse_pdd_config(std::string_view config_json, std::int64_t video_out_
         throw std::runtime_error("pdd: pdd_sigmas must strictly decrease");
   }
   return out;
+}
+
+std::vector<float> pdd_grid(int pdd_steps, float flow_shift) {
+  if (pdd_steps < 1) throw std::runtime_error("pdd_grid: pdd_steps must be positive");
+  std::vector<float> grid(std::size_t(pdd_steps) + 1);
+  const float shift = flow_shift > 0.f ? flow_shift : 1.f;
+  for (int k = 0; k <= pdd_steps; ++k) grid[std::size_t(k)] = shift_sigma(float(pdd_steps - k) / float(pdd_steps), 1.f, shift);
+  return grid;
 }
 
 PddSpan pdd_span(std::span<const float> grid, int pdd_steps, float sigma, float sigma_next) {
@@ -571,6 +590,41 @@ PddSpan pdd_span(std::span<const float> grid, int pdd_steps, float sigma, float 
   const int start = std::min(nearest(sigma), pdd_steps - 1);
   const int stop = std::min(std::max(nearest(sigma_next), start + 1), pdd_steps);
   return {start, stop};
+}
+
+PddBlend plan_pdd_blend(std::span<const float> grid, int pdd_steps, float sigma, float sigma_next) {
+  const PddSpan span = pdd_span(grid, pdd_steps, sigma, sigma_next);
+  const int count = span.stop - span.start;
+  if (count > 64) throw std::runtime_error("pdd: span count exceeds max 64");
+  PddBlend out{.start = span.start, .count = count};
+  if (count == 1) {
+    out.weights[0] = 1.f;
+    return out;
+  }
+  float dt_sum = 0.f;
+  for (int k = 0; k < count; ++k) {
+    out.weights[k] = grid[span.start + k] - grid[span.start + k + 1];
+    dt_sum += out.weights[k];
+  }
+  if (!(dt_sum > 0.f)) throw std::runtime_error("pdd: non-positive dt span");
+  for (int k = 0; k < count; ++k) out.weights[k] /= dt_sum;
+  return out;
+}
+
+PddBlend plan_pdd_audio_blend(std::span<const float> pdd_sigmas, int pdd_audio_steps, float cur_v, float next_v,
+                              float shift_video, float shift_audio, float audio_scale) {
+  const bool shifted = audio_scale != 1.f && shift_video > 0.f && shift_audio > 0.f;
+  const float cur_a = shifted ? shift_sigma(cur_v, shift_video, shift_audio) : cur_v;
+  const float next_a = shifted ? shift_sigma(next_v, shift_video, shift_audio) : next_v;
+  std::vector<float> grid;
+  if (int(pdd_sigmas.size()) >= pdd_audio_steps + 1) {
+    grid.resize(pdd_sigmas.size());
+    for (std::size_t i = 0; i < pdd_sigmas.size(); ++i)
+      grid[i] = shifted ? shift_sigma(pdd_sigmas[i], shift_video, shift_audio) : pdd_sigmas[i];
+  } else {
+    grid = pdd_grid(pdd_audio_steps, shifted ? shift_audio : shift_video);
+  }
+  return plan_pdd_blend(grid, pdd_audio_steps, cur_a, next_a);
 }
 
 namespace {
@@ -628,6 +682,67 @@ void validate_quantized_checkpoint(const std::filesystem::path& checkpoint, cons
   }
 }
 
+struct LoadedHead {
+  const __nv_bfloat16* weight = nullptr;
+  const float* bias = nullptr;
+  __nv_bfloat16* dyn = nullptr;
+  float* dyn_bias = nullptr;
+};
+
+LoadedHead load_output_head(const detail::Load& l, std::string_view prefix, int out_dim, int pdd_steps,
+                            bool allow_missing_bias = false) {
+  using bf16 = __nv_bfloat16;
+  const std::string w_name = std::string(prefix) + ".weight";
+  const std::string b_name = std::string(prefix) + ".bias";
+  if (pdd_steps <= 1) {
+    LoadedHead out;
+    out.weight = detail::upload<bf16>(l, w_name, {out_dim, hidden});
+    if (allow_missing_bias && !detail::has_tensor(l, b_name)) {
+      std::vector<float> zeros(std::size_t(out_dim), 0.f);
+      void* dev_b = l.alloc(zeros.size() * sizeof(float));
+      detail::upload(l, dev_b, zeros.data(), zeros.size() * sizeof(float));
+      out.bias = static_cast<const float*>(dev_b);
+    } else {
+      out.bias = detail::upload<float>(l, b_name, {out_dim});
+    }
+    return out;
+  }
+  const std::size_t one_w = std::size_t(out_dim) * hidden, one_b = std::size_t(out_dim);
+  const std::size_t total_w = std::size_t(pdd_steps) * one_w, total_b = std::size_t(pdd_steps) * one_b;
+  const detail::ResolvedTensor rw = detail::resolve_tensor(l, w_name);
+  expect_float(*rw.file, rw.name, {std::int64_t(pdd_steps) * out_dim, hidden});
+  std::vector<float> raw_w(total_w);
+  read_into(*rw.file, rw.name, raw_w.data(), total_w);
+
+  std::vector<float> raw_b(total_b, 0.f);
+  if (!allow_missing_bias || detail::has_tensor(l, b_name)) {
+    const detail::ResolvedTensor rb = detail::resolve_tensor(l, b_name);
+    expect_float(*rb.file, rb.name, {std::int64_t(pdd_steps) * out_dim});
+    read_into(*rb.file, rb.name, raw_b.data(), total_b);
+  }
+
+  std::vector<bf16> bank_w(total_w);
+  std::vector<float> bank_b(total_b);
+  for (int k = 0; k < pdd_steps; ++k) {
+    for (std::size_t i = 0; i < one_w; ++i) {
+      const float val = k == 0 ? raw_w[i] : (raw_w[i] + raw_w[std::size_t(k) * one_w + i]);
+      bank_w[std::size_t(k) * one_w + i] = __float2bfloat16_rn(val);
+    }
+    for (std::size_t i = 0; i < one_b; ++i)
+      bank_b[std::size_t(k) * one_b + i] = k == 0 ? raw_b[i] : (raw_b[i] + raw_b[std::size_t(k) * one_b + i]);
+  }
+  void* dev_w = l.alloc(total_w * sizeof(bf16));
+  void* dev_b = l.alloc(total_b * sizeof(float));
+  detail::upload(l, dev_w, bank_w.data(), total_w * sizeof(bf16));
+  detail::upload(l, dev_b, bank_b.data(), total_b * sizeof(float));
+  return {
+      .weight = static_cast<const bf16*>(dev_w),
+      .bias = static_cast<const float*>(dev_b),
+      .dyn = static_cast<bf16*>(l.alloc(one_w * sizeof(bf16))),
+      .dyn_bias = static_cast<float*>(l.alloc(one_b * sizeof(float))),
+  };
+}
+
 void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weights& w) {
   using bf16 = __nv_bfloat16;
   w.curve_table = detail::upload<float>(l, "adaln_t_table", {curve_rows, curve_dim});
@@ -635,6 +750,7 @@ void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weig
   w.has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
   const PddConfig pdd = detail::detect_pdd_config(file, l);
   w.pdd_steps = pdd.steps;
+  w.pdd_audio_steps = w.has_audio ? pdd.audio_steps : 1;
   w.pdd_sigmas = pdd.sigmas;
   w.video_patch = detail::upload<bf16>(l, "video_patch_proj.weight", {hidden, video_in});
   w.video_patch_bias = detail::upload<float>(l, "video_patch_proj.bias", {hidden});
@@ -645,45 +761,22 @@ void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weig
   w.head_norm = detail::upload<bf16>(l, "final_layer.norm.weight", {hidden});
   w.head_adaln = detail::upload<bf16>(l, "final_layer.adaln_proj.linear.weight", {2 * hidden, curve_dim});
   w.head_adaln_bias = detail::upload_adaln_bias(l, "final_layer.adaln_proj.linear.bias", 2 * hidden);
-  if (w.pdd_steps <= 1) {
-    w.video_head = detail::upload<bf16>(l, "final_layer.video_out.weight", {video_in, hidden});
-    w.video_head_bias = detail::upload<float>(l, "final_layer.video_out.bias", {video_in});
-  } else {
-    const std::size_t one_w = std::size_t(video_in) * hidden, one_b = std::size_t(video_in);
-    const std::size_t total_w = std::size_t(w.pdd_steps) * one_w, total_b = std::size_t(w.pdd_steps) * one_b;
-    const detail::ResolvedTensor rw = detail::resolve_tensor(l, "final_layer.video_out.weight");
-    expect_float(*rw.file, rw.name, {std::int64_t(w.pdd_steps) * video_in, hidden});
-    std::vector<float> video_head_raw_w(total_w);
-    read_into(*rw.file, rw.name, video_head_raw_w.data(), total_w);
-    const detail::ResolvedTensor rb = detail::resolve_tensor(l, "final_layer.video_out.bias");
-    expect_float(*rb.file, rb.name, {std::int64_t(w.pdd_steps) * video_in});
-    std::vector<float> video_head_raw_b(total_b);
-    read_into(*rb.file, rb.name, video_head_raw_b.data(), total_b);
-
-    std::vector<bf16> bank_w(total_w);
-    std::vector<float> bank_b(total_b);
-    for (int k = 0; k < w.pdd_steps; ++k) {
-      for (std::size_t i = 0; i < one_w; ++i) {
-        const float val = k == 0 ? video_head_raw_w[i] : (video_head_raw_w[i] + video_head_raw_w[std::size_t(k) * one_w + i]);
-        bank_w[std::size_t(k) * one_w + i] = __float2bfloat16_rn(val);
-      }
-      for (std::size_t i = 0; i < one_b; ++i)
-        bank_b[std::size_t(k) * one_b + i] = k == 0 ? video_head_raw_b[i] : (video_head_raw_b[i] + video_head_raw_b[std::size_t(k) * one_b + i]);
-    }
-    void* dev_w = l.alloc(total_w * sizeof(bf16));
-    void* dev_b = l.alloc(total_b * sizeof(float));
-    detail::upload(l, dev_w, bank_w.data(), total_w * sizeof(bf16));
-    detail::upload(l, dev_b, bank_b.data(), total_b * sizeof(float));
-    w.video_head = static_cast<const bf16*>(dev_w);
-    w.video_head_bias = static_cast<const float*>(dev_b);
-    w.video_head_dyn = static_cast<bf16*>(l.alloc(one_w * sizeof(bf16)));
-    w.video_head_dyn_bias = static_cast<float*>(l.alloc(one_b * sizeof(float)));
-    log("pdd", std::format("loaded PDD video head bank: steps={} sigmas={} has_audio={}",
-                           w.pdd_steps, w.pdd_sigmas.size(), w.has_audio ? "yes" : "no"));
-  }
+  const LoadedHead vh = load_output_head(l, "final_layer.video_out", video_in, w.pdd_steps);
+  w.video_head = vh.weight;
+  w.video_head_bias = vh.bias;
+  w.video_head_dyn = vh.dyn;
+  w.video_head_dyn_bias = vh.dyn_bias;
   if (w.has_audio) {
-    w.audio_head = detail::upload<bf16>(l, "final_layer.audio_out.weight", {audio_in, hidden});
-    w.audio_head_bias = detail::upload<float>(l, "final_layer.audio_out.bias", {audio_in});
+    const LoadedHead ah = load_output_head(l, "final_layer.audio_out", audio_in, w.pdd_audio_steps, true);
+    w.audio_head = ah.weight;
+    w.audio_head_bias = ah.bias;
+    w.audio_head_dyn = ah.dyn;
+    w.audio_head_dyn_bias = ah.dyn_bias;
+  }
+  if (w.pdd_steps > 1) {
+    log("pdd", std::format("loaded PDD head bank: video_steps={} audio_steps={} sigmas={} has_audio={}",
+                           w.pdd_steps, w.has_audio ? w.pdd_audio_steps : 0, w.pdd_sigmas.size(),
+                           w.has_audio ? "yes" : "no"));
   }
   w.refiner_norm = detail::upload<bf16>(l, "token_refiner.final_norm.weight", {hidden});
 }

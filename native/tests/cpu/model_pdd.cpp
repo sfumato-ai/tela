@@ -4,6 +4,7 @@
 #include "models/h3/stages.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "models/h3/dit.h"
+#include "models/h3/dit_weights_internal.h"
 #include "models/common/tokenizer.h"
 #include "models/h3/prompt_format.h"
 
@@ -256,6 +257,146 @@ int main() {
       require(it != st.metadata().end(), "exported W4A4 file must preserve __metadata__[\"config\"]");
       const model::PddConfig parsed = model::parse_pdd_config(it->second, 6 * model::video_in);
       require(parsed.steps == 6 && parsed.sigmas.size() == 7, "round-tripped config metadata parses identically");
+    }
+
+    {
+      constexpr const char* k_omni_cfg = R"({"transformer": {"pdd_steps": 32}})";
+      const model::PddConfig omni =
+          model::parse_pdd_config(k_omni_cfg, 32 * model::video_in, 32 * model::audio_in);
+      require(omni.steps == 32 && omni.audio_steps == 32 && omni.sigmas.empty(),
+              "FastH3 Omni 32-bin video+audio config");
+
+      const model::PddConfig omni_inferred =
+          model::parse_pdd_config("", 32 * model::video_in, 32 * model::audio_in);
+      require(omni_inferred.steps == 32 && omni_inferred.audio_steps == 32,
+              "inferred 32-bin video+audio from head row counts");
+
+      const model::PddConfig mixed_audio =
+          model::parse_pdd_config(k_omni_cfg, 32 * model::video_in, model::audio_in);
+      require(mixed_audio.steps == 32 && mixed_audio.audio_steps == 1,
+              "single-bin audio_out accepted alongside 32-bin video_out");
+
+      const model::PddConfig standard_av =
+          model::parse_pdd_config("", model::video_in, model::audio_in);
+      require(standard_av.steps == 1 && standard_av.audio_steps == 1,
+              "standard single-bin video+audio config");
+
+      require(!check::error_of([] {
+                (void)model::parse_pdd_config(k_omni_cfg, 32 * model::video_in, model::audio_in + 7);
+              }).empty(),
+              "non-multiple audio_out rows must throw");
+      require(!check::error_of([] {
+                (void)model::parse_pdd_config(k_omni_cfg, 32 * model::video_in, 6 * model::audio_in);
+              }).empty(),
+              "mismatched audio_out bin count must throw");
+      require(!check::error_of([] {
+                (void)model::parse_pdd_config("", model::video_in, 32 * model::audio_in);
+              }).empty(),
+              "multi-bin audio_out with single-bin video_out must throw");
+
+      const check::ScratchDir tmp("pdd_omni_st");
+      const fs::path p = tmp.dir / "omni_32bin.safetensors";
+      const std::vector<float> adaln(4, 1.f);
+      const std::vector<float> ap(1, 0.f);
+      const std::vector<float> vh(std::size_t(32) * model::video_in, 0.f);
+      const std::vector<float> ah(std::size_t(32) * model::audio_in, 0.f);
+      const std::vector<TensorSpec> specs = {
+          {"adaln_t_table", "F32", {4}, adaln.size() * sizeof(float)},
+          {"audio_patch_proj.weight", "F32", {1}, ap.size() * sizeof(float)},
+          {"final_layer.video_out.weight", "F32", {32 * model::video_in, 1}, vh.size() * sizeof(float)},
+          {"final_layer.audio_out.weight", "F32", {32 * model::audio_in, 1}, ah.size() * sizeof(float)},
+      };
+      const std::vector<std::pair<std::string, std::string>> meta = {{"config", k_omni_cfg}};
+      SafetensorsStreamWriter writer(p, specs, meta);
+      writer.write_host(adaln.data(), adaln.size() * sizeof(float));
+      writer.write_host(ap.data(), ap.size() * sizeof(float));
+      writer.write_host(vh.data(), vh.size() * sizeof(float));
+      writer.write_host(ah.data(), ah.size() * sizeof(float));
+      writer.finish();
+
+      const Safetensors st(p);
+      lora::Stack empty_stack;
+      Heap unused_heap;
+      std::optional<Safetensors> no_overlay;
+      const model::detail::Load l = model::detail::make_load(p, st, empty_stack, unused_heap, nullptr, {}, no_overlay);
+      const model::PddConfig det = model::detail::detect_pdd_config(st, l);
+      require(det.steps == 32 && det.audio_steps == 32 && det.sigmas.empty(),
+              "detect_pdd_config reads 32-bin video and audio heads from safetensors");
+      require(!model::detail::is_image_checkpoint(st, l),
+              "32-bin Omni checkpoint with audio_patch_proj is not classified as image-only");
+    }
+
+    {
+      const std::vector<float> gv32 = model::pdd_grid(32, model::shift_video);
+      const std::vector<float> ga32 = model::pdd_grid(32, model::shift_audio);
+      const std::vector<float> s8 = model::pdd_grid(8, model::shift_video);
+      require(gv32.size() == 33 && ga32.size() == 33, "32-bin PDD grid has 33 endpoints");
+      require(std::fabs(ga32.front() - 1.f) < 1e-6f && ga32.back() == 0.f, "audio grid spans [1, 0]");
+      for (std::size_t i = 1; i < ga32.size(); ++i)
+        require(ga32[i] < ga32[i - 1], "audio grid strictly decreases");
+
+      const float audio_scale = model::shift_video / model::shift_audio;
+      for (int step = 0; step < 8; ++step) {
+        const model::PddBlend vb = model::plan_pdd_blend(gv32, 32, s8[step], s8[step + 1]);
+        const model::PddBlend ab = model::plan_pdd_audio_blend(
+            {}, 32, s8[step], s8[step + 1], model::shift_video, model::shift_audio, audio_scale);
+        require(vb.start == step * 4 && vb.count == 4, "8-step video span covers 4 bins");
+        require(ab.start == step * 4 && ab.count == 4, "8-step audio span covers 4 bins");
+        float wsum = 0.f;
+        const float dt_tot = ga32[ab.start] - ga32[ab.start + ab.count];
+        for (int k = 0; k < ab.count; ++k) {
+          const float want = (ga32[ab.start + k] - ga32[ab.start + k + 1]) / dt_tot;
+          require(std::fabs(ab.weights[k] - want) < 1e-5f, "audio blend weights follow shift_audio dt");
+          wsum += ab.weights[k];
+        }
+        require(std::fabs(wsum - 1.f) < 1e-5f, "audio blend weights sum to 1");
+        require(std::fabs(ab.weights[0] - vb.weights[0]) > 1e-3f,
+                "audio head weights diverge from shift_video weights");
+      }
+
+      for (int k = 0; k < 32; ++k) {
+        const model::PddBlend ab = model::plan_pdd_audio_blend(
+            {}, 32, gv32[k], gv32[k + 1], model::shift_video, model::shift_audio, audio_scale);
+        require(ab.start == k && ab.count == 1 && std::fabs(ab.weights[0] - 1.f) < 1e-6f,
+                "32-step schedule selects exact audio bin 1:1");
+      }
+
+      const model::PddBlend unshifted = model::plan_pdd_audio_blend(
+          {}, 32, s8[0], s8[1], model::shift_video, model::shift_audio, 1.f);
+      const model::PddBlend video0 = model::plan_pdd_blend(gv32, 32, s8[0], s8[1]);
+      require(unshifted.start == video0.start && unshifted.count == video0.count &&
+                  std::fabs(unshifted.weights[0] - video0.weights[0]) < 1e-6f,
+              "audio_scale==1 keeps unshifted grid");
+    }
+
+    {
+      model::Options omni_opts;
+      model::apply_pdd_defaults(omni_opts, 32, {}, true);
+      require(!omni_opts.pack.is_image_model, "Omni PDD with audio stays video model");
+      require(omni_opts.pack.audio_mode != engine::AudioMode::none, "Omni PDD preserves audio mode");
+      require(omni_opts.pack.sampler == model::Sampler::euler && omni_opts.sampler_name == "euler",
+              "Omni PDD defaults to euler sampler");
+      require(omni_opts.cfg_scale == 1.0f, "Omni PDD defaults to cfg=1.0");
+      require(omni_opts.pack.megapixels == 0.92, "Omni PDD keeps 0.92 MP video default");
+
+      h3_inputs default_frames_in{};
+      default_frames_in.prompt = "clip";
+      default_frames_in.frames = 0;
+      const engine::Geometry g_omni = engine::geometry(default_frames_in, omni_opts.pack);
+      require(g_omni.frames == 73, "Omni PDD with frames=0 keeps video default frames (not 1)");
+
+      const std::vector<float> img_sigmas = {1.0f, 0.9675237f, 0.8875485f, 0.75f, 0.5327739f, 0.2320089f, 0.0f};
+      model::Options img_opts;
+      model::apply_pdd_defaults(img_opts, 6, img_sigmas, false);
+      const engine::Geometry g_img = engine::geometry(default_frames_in, img_opts.pack);
+      require(g_img.frames == 1, "image-only PDD with frames=0 still defaults to 1 frame");
+
+      const std::vector<std::string_view> custom_omni_pairs = {"sampler=lcm", "cfg=2.5", "audio=none"};
+      model::Options custom_omni = model::parse(custom_omni_pairs);
+      model::apply_pdd_defaults(custom_omni, 32, {}, true);
+      require(custom_omni.pack.sampler == model::Sampler::lcm, "explicit sampler preserved on Omni");
+      require(custom_omni.cfg_scale == 2.5f, "explicit cfg preserved on Omni");
+      require(custom_omni.pack.audio_mode == engine::AudioMode::none, "explicit audio=none preserved on Omni");
     }
   });
 }

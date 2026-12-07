@@ -256,13 +256,14 @@ inline PddConfig detect_pdd_config(const Safetensors& file, const Load& l) {
   const auto cfg_it = file.metadata().find("config");
   const std::string_view cfg_json =
       cfg_it != file.metadata().end() ? std::string_view(cfg_it->second) : std::string_view{};
-  std::int64_t vh_rows = 0;
-  if (has_tensor(l, "final_layer.video_out.weight")) {
-    const ResolvedTensor vh_res = resolve_tensor(l, "final_layer.video_out.weight", false);
-    const TensorView& vh_v = vh_res.file->at(vh_res.name);
-    if (vh_v.shape.size() == 2) vh_rows = vh_v.shape[0];
-  }
-  return parse_pdd_config(cfg_json, vh_rows);
+  auto head_rows = [&](std::string_view name) -> std::int64_t {
+    if (!has_tensor(l, name)) return 0;
+    const ResolvedTensor res = resolve_tensor(l, name, false);
+    const TensorView& v = res.file->at(res.name);
+    return v.shape.size() == 2 ? v.shape[0] : 0;
+  };
+  return parse_pdd_config(cfg_json, head_rows("final_layer.video_out.weight"),
+                          head_rows("final_layer.audio_out.weight"));
 }
 
 inline bool is_image_checkpoint(const Safetensors& file, const Load& l) {

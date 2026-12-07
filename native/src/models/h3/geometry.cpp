@@ -149,7 +149,7 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
   Geometry g;
   g.is_remake = settings.is_remake;
   g.visual_refmod_count = visual_refmod_count;
-  if (in.frames == 1) {
+  if (in.frames == 1 || (in.frames == 0 && settings.is_image_model)) {
     g.frames = 1;
   } else if (in.frames > 1) {
     g.frames = round_up_frames(in.frames);

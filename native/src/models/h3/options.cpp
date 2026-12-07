@@ -510,18 +510,17 @@ Options parse(std::span<const std::string_view> pairs, Options options) {
 }
 
 void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> pdd_sigmas, bool has_audio) {
+  options.pack.is_image_model = !has_audio;
   if (!has_audio && !options.has_explicit_audio_mode) options.pack.audio_mode = engine::AudioMode::none;
   if (pdd_steps <= 1) return;
-  if (!options.has_explicit_knots && options.steps == 0 && !pdd_sigmas.empty()) {
+  if (!options.has_explicit_knots && options.steps == 0 && !pdd_sigmas.empty())
     options.pack.knots.assign(pdd_sigmas.begin(), pdd_sigmas.end());
-    if (!options.has_explicit_sampler) {
-      options.pack.sampler = Sampler::euler;
-      options.sampler_name = "euler";
-    }
+  if (!options.has_explicit_sampler) {
+    options.pack.sampler = Sampler::euler;
+    options.sampler_name = "euler";
   }
   if (!options.has_explicit_cfg) options.cfg_scale = 1.0f;
-  if (!options.has_explicit_audio_mode) options.pack.audio_mode = engine::AudioMode::none;
-  if (!options.has_explicit_image_vae && (options.image_vae.empty() || options.image_vae == "auto")) {
+  if (!has_audio && !options.has_explicit_image_vae && (options.image_vae.empty() || options.image_vae == "auto")) {
     auto roots = parse::model_search_roots(options.has_explicit_models ? options.models : std::filesystem::path{});
     if (!options.has_explicit_models && !options.models.empty()) {
       std::error_code ec;
@@ -533,7 +532,6 @@ void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> 
     }
     options.image_vae = find_default_image_vae(roots);
   }
-  options.pack.is_image_model = !has_audio;
   if (!has_audio && !options.has_explicit_megapixels) options.pack.megapixels = 16.0;
 }
 

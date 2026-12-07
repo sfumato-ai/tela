@@ -635,7 +635,7 @@ class H3Pipeline final : public engine::Pipeline {
     s.eff = in;
     s.eff_pack = options_.pack;
     s.eff_attn = effective_attention(options_);
-    if (s.eff.frames == 0 && (model_.weights.pdd_steps > 1 || !model_.weights.has_audio)) s.eff.frames = 1;
+    if (s.eff.frames == 0 && !model_.weights.has_audio) s.eff.frames = 1;
     if (s.eff.cfg_scale <= 0.f && options_.cfg_scale > 0.f) s.eff.cfg_scale = options_.cfg_scale;
     if (!s.eff.prompt_neg && !options_.prompt_neg.empty()) s.eff.prompt_neg = options_.prompt_neg.c_str();
     const std::vector<h3_video> raw_guides = engine::input_guides(s.eff);
