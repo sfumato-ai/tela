@@ -268,6 +268,12 @@ model::Options resolve_h3_options(model::Options options) {
   }
   for (lora::File& file : options.loras) file.path = parse::resolve_model(file.path, "loras", roots, "lora");
   for (refmod::Spec& rm : options.refmods) rm.path = refmod::resolve_path(rm.path.string(), roots);
+  if (options.codec_opsd.mode == engine::RefTokensMode::codec &&
+      (options.codec_opsd.lora.empty() || options.codec_opsd.lora_strength <= 0.f))
+    throw std::runtime_error(
+        "--ref-tokens codec needs the CodecOPSD :ref LoRA. Download it once: huggingface-cli download "
+        "HikariDawn/CodecOPSD-H3-Ref2VA codecopsd_minimax_h3_ref2va.safetensors --local-dir \"$TELA_MODELS/loras\" "
+        "then add --lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref");
   if (!options.codec_opsd.lora.empty())
     options.codec_opsd.lora = parse::resolve_model(options.codec_opsd.lora, "loras", roots, "ref_lora");
   build_default_knots(options);

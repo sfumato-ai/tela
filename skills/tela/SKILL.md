@@ -52,6 +52,10 @@ huggingface-cli download Comfy-Org/MiniMax-H3 \
   loras/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors --local-dir "$TELA_MODELS"
 huggingface-cli download Lakonik/pi-H3 \
   pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors --local-dir "$TELA_MODELS/loras"
+
+# Optional: CodecOPSD reference-row LoRA (2.62 GB; Ref2VA, needed only for --ref-tokens codec)
+huggingface-cli download HikariDawn/CodecOPSD-H3-Ref2VA \
+  codecopsd_minimax_h3_ref2va.safetensors --local-dir "$TELA_MODELS/loras"
 ```
 
 Put `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$TELA_MODELS/loras/` for 6-step Ref2VA/I2V (else use 25-step `--sampler euler --steps 25 --shift 6/3`).
@@ -115,7 +119,7 @@ tela render \
 ```
 
 - **Blackwell NVFP4:** Swap `--checkpoint` to `minimax-h3-ref2va-nvfp4.safetensors` (auto `dit=nvfp4`), plus `--quant attn=fp4` for max speed or `--quant dit=nvfp4a8` for higher fidelity.
-- **Audio & token speedups:** Separate audio via `--ref /abs/guide.wav`; silent guide via `--audio generate|none`. Opt-in [DnA](https://arxiv.org/abs/2612.06310) (caches unchanged reference attention keys/values): `--ref-cache auto` (active when ref tokens `>= 35%`), `dna`, or `dna:0,3`. Opt-in CodecOPSD (prunes redundant ref tokens): `--ref-tokens codec --lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref`.
+- **Audio & token speedups:** Separate audio via `--ref /abs/guide.wav`; silent guide via `--audio generate|none`. Opt-in [DnA](https://arxiv.org/abs/2612.06310) (caches unchanged reference attention keys/values): `--ref-cache auto` (active when ref tokens `>= 35%`), `dna`, or `dna:0,3`. Optional [CodecOPSD](https://arxiv.org/abs/2611.31184) reference-token reduction (off by default, `--ref-tokens full`): reference tokens are the latent tokens of the `--ref` pictures and videos; `--ref-tokens codec` drops the redundant ones, chosen by an H.264 codec (by default at least 70% of each reference video's tokens), and the CodecOPSD `:ref` LoRA, applied only to the kept reference rows, keeps the output close to full references. Always pass both: `--ref-tokens codec --lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref` (download above; [model](https://huggingface.co/HikariDawn/CodecOPSD-H3-Ref2VA), [demo Space](https://huggingface.co/spaces/HikariDawn/CodecOPSD-H3-Ref2VA)); codec mode stops with an error without the LoRA.
 
 ### Viggle Remake (`--preset viggle-remake`)
 
@@ -297,7 +301,7 @@ curl -fsS -X POST http://127.0.0.1:8765/free                  # reclaim VRAM wit
 | `--quant <part>=<type>` | auto per ckpt | `dit=bf16\|int8\|w4a4\|w4a8\|nvfp4\|nvfp4a8`, `attn=fp4\|fp8\|int8`, `attn-dense=f16\|fp4\|fp8\|int8`, `attn-sparse=fp4\|fp8\|int8`, `vae-video-enc=int8\|fp16`, `vae-video-dec=int8\|int8:bf16\|int4`, `text=auto\|int8\|int4\|w4a8\|nvfp4\|nvfp4a8` |
 | `--lora`, `--dwd-adapter`, `--image-vae` | `none*`, off, `auto` | `--lora file[:s[:fold\|branch\|ref]]\|none`; `--dwd-adapter` (`pi-H3`); `--image-vae auto\|off\|path` |
 | `--spark`, `--step-cache`, `--cuda-graph` | `off*`, `off`, `off` | `--spark-topk` (`0.2`), `--spark-warmup` (`0.2`), `--spark-min-rows` (`12288`), `--spark-tau` (`1.0`); `--step-cache off\|reuse\|tea\|taylor\|reuse+tea\|reuse+taylor` (`--step-cache-thresh 0.22`); `--cuda-graph off\|on\|auto` |
-| `--ref-tokens`, `--ref-mask`, `--ref-vlm-drop`, `--ref-cache` | `full`, off, `on`, `off` | `full\|codec[:drop\|threshold]\|pcrg[:drop[:sigma]]`; `--ref-cache off\|auto\|dna\|dna:<steps>` |
+| `--ref-tokens`, `--ref-mask`, `--ref-vlm-drop`, `--ref-cache` | `full`, off, `on`, `off` | `full\|codec[:drop\|threshold]\|pcrg[:drop[:sigma]]` (`codec` = CodecOPSD, needs its `:ref` LoRA); `--ref-cache off\|auto\|dna\|dna:<steps>` |
 | `--vram-budget`, `--gpu-limit`, `--qkv-chunk`, `--window-*` | `auto`, `100`, `auto`, `0/0/auto/local` | `--vram-budget auto\|6gb..24gb\|<N>mb\|<N>gb`; `--gpu-limit <10..100[%]\|off\|auto>` (closed-loop duty pacing); `--qkv-chunk auto\|off\|<mult-64>`; `--window-blend auto\|average\|pin[:carry]\|warmup[:steps[:carry]]`; `--window-rope local\|global` |
 | `--encode-cache`, `--preload-codecs`, `--preview`, `--device` | `on`, `off` (`on` serve), `auto`, `0` | Never pass `--preview off`; `--text-encoder`, `--video-vae`, `--video-vae-decode`, `--audio-vae`, `--tokenizer`, `--capture-hessians` |
 
