@@ -74,6 +74,18 @@ Put `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$TELA_MODELS/loras/` for 6-ste
 - **9 Flow-Matching samplers & schedules:** 0-history samplers (`lcm`, `euler`, `piflow`, `euler_ancestral`) work in single-pass and all windowing modes (`pin`, `average`, `warmup`). Multistep history samplers (`res_multistep`, `dpmpp_2m`, `dpmpp_2m_sde` = 1-step; `er_sde`, `dpmpp_3m_sde` = 2-step) work in single-pass and `--window-blend pin` only (rejected with blended `average`/`warmup`). Never run 6-step `lcm` with `--lora none`. For 25-step base H3, pass `--sampler euler --steps 25 --shift 6/3` (video) or `--shift 3/3` (stills) instead of hardcoded 26-number `--knots`. `--shift` requires `video/audio` format (`6/3`, `3/3`, `12/3`); explicit `--knots` overrides `--shift` for video while `--shift` still maps `video -> audio` sigmas.
 - **Geometry, output & HUD:** `--frames` is `1` (stills) or `17k + 5` (Video VAE temporal stride: `5, 22, 39, 56, 73, 90, 124, 141, 243, 362...`; values `> 1` round up). Explicit `WxH` must be positive multiples of 32. Omit `-o` to auto-save in `$TELA_OUTPUT_DIR` (`~/tela-output/`, never overwrites unless `TELA_OVERWRITE=1`). `.mp4` encodes with `libx264` at `--crf 16` (quality factor, lower = sharper/larger, `0` = lossless) and `--pix-fmt yuv420p`. **Never pass `--preview off`** (leave default `--preview auto` or `--preview on`).
 
+### Official Turbo / Distiller Knots
+
+| Model / Distiller | Steps | Sampler | CFG | `--knots` / Schedule |
+|---|---:|---|---:|---|
+| **Pika H3 Flex** (`Ref2VA` default) | `6` | `lcm` | `1.0` | `1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0` |
+| **FastH3 Omni** (32-bin PDD) | `8` | `euler` | `1.0` | auto from checkpoint (`pdd_sigmas`) |
+| **pi-H3 1.5** (DWD / Video VAE) | `4` | `piflow` | `1.0` | auto from `--steps 4` (`--shift 12/3`) |
+| **Viggle Remake** (`--preset viggle-remake`) | `6` | `euler` | `1.0` | `1.0,0.990476,0.965243,0.923077,0.8,0.631579,0.0` |
+| **Base MiniMax-H3** (undistilled) | `32` | `euler` | `4.5–5.0` | auto from `--steps 32` (`--shift 6/3` video, `3/3` stills) |
+
+> **Warning (`default.txt` + `--lora`):** Omitting both `--checkpoint` and `--preset` auto-loads `presets/default.txt` (Singularity + Pika 6-step LoRA + Pika 6-step `--knots`). Passing `--lora <style>` stacks cleanly on Pika, **but passing another turbo/distilled LoRA without `--checkpoint` or `--preset` stacks two turbo LoRAs and inherits Pika's knots.** Always pass `--checkpoint <base>` or `--preset <name>` (or `--lora none` first) when switching turbo/distilled LoRAs.
+
 ## 2. Prompting & Canonical Evaluation Assets
 
 Read the official MiniMax-H3 prompting guides before drafting prompts: [Ref2VA guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md), [Base T2VA/FL2VA guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md), and [h3-prompt-writing SKILL.md](https://github.com/MiniMax-AI/MiniMax-H3/blob/main/skills/h3-prompt-writing/SKILL.md).

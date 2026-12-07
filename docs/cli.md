@@ -541,9 +541,21 @@ tela render \
 
 Multistep solvers (`history >= 1`) require `--window-blend pin` when windowing; blended windowing (`average` or `warmup`) fails fast and recommends `pin` or a 0-history sampler (`lcm`, `euler`, `piflow`, `euler_ancestral`).
 
+### Official Turbo / Distiller Knots
+
+| Model / Distiller | Steps | Sampler | CFG | `--knots` / Schedule |
+|---|---:|---|---:|---|
+| **Pika H3 Flex** (`Ref2VA` default) | `6` | `lcm` | `1.0` | `1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0` |
+| **FastH3 Omni** (32-bin PDD) | `8` | `euler` | `1.0` | auto from checkpoint (`pdd_sigmas`) |
+| **pi-H3 1.5** (DWD / Video VAE) | `4` | `piflow` | `1.0` | auto from `--steps 4` (`--shift 12/3`) |
+| **Viggle Remake** (`--preset viggle-remake`) | `6` | `euler` | `1.0` | `1.0,0.990476,0.965243,0.923077,0.8,0.631579,0.0` |
+| **Base MiniMax-H3** (undistilled) | `32` | `euler` | `4.5–5.0` | auto from `--steps 32` (`--shift 6/3` video, `3/3` stills) |
+
 ---
 
 ## Swapping Weights, Precision & LoRAs
+
+> **Warning (`default.txt` + `--lora`):** Omitting both `--checkpoint` and `--preset` auto-loads `presets/default.txt` (Singularity + Pika 6-step LoRA + Pika 6-step `--knots`). Passing `--lora <style>` stacks cleanly on Pika, **but passing another turbo/distilled LoRA without `--checkpoint` or `--preset` stacks two turbo LoRAs and inherits Pika's knots.** Always pass `--checkpoint <base>` or `--preset <name>` (or `--lora none` first) when switching turbo/distilled LoRAs.
 
 | Goal | Exact Flags | Notes |
 |---|---|---|
@@ -553,7 +565,7 @@ Multistep solvers (`history >= 1`) require `--window-blend pin` when windowing; 
 | **Viggle Remake · W4A8** | `--preset viggle-remake --checkpoint viggle-remake-swap-int4.safetensors --quant dit=w4a8` | 11.78 GB calibrated swap/edit INT4 (`sfumato-ai/Viggle-Remake-INT4`); universal `sm_86`/`sm_89`/`sm_120`/`sm_121` |
 | **Viggle Remake · NVFP4** | `--preset viggle-remake --checkpoint viggle-remake-swap-nvfp4.safetensors` | 12.83 GB Blackwell-only (`sm_120`/`sm_121`) swap/edit (`sfumato-ai/Viggle-Remake-NVFP4`); auto-selects `dit=nvfp4` |
 | **Full INT8 Oracle** | `--checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors --quant dit=int8 --quant vae-video-dec=int8` | 21.0 GB DiT; use `minimax_h3_fl2va_pruned_int8_convrot.safetensors` for FL2VA and `pi-H3` |
-| **LoRA on INT4 · `:branch`** | `--lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch` | Runtime BF16 branch with no re-quantization; passing `--lora <file>` replaces preset defaults automatically |
+| **LoRA on INT4 · `:branch`** | `--lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch` | Runtime BF16 branch with no re-quantization; passing `--checkpoint` skips `default.txt` LoRAs automatically |
 | **LoRA on INT8 · `:fold`** | `--lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0` | `0 ms` runtime cost; pass `--lora none` only when running with zero LoRAs |
 | **LyCORIS LoKr** | `--lora adapter.safetensors:1.0:branch` | Accepts direct 2D `lokr_w1` and `lokr_w2` factors in `:branch` (runtime, including INT4) or `:fold` (INT8 or BF16 load time). Decomposed factors and `:ref` are unsupported. |
 | **FastH3 Omni · 32-Bin PDD** | `--checkpoint fasth3_omniref_8step_pruned_int8_convrot.safetensors --spark on` | Auto-detects 32-bin PDD `audio_out` + `video_out` heads ([FastH3-Omni-Comfy](https://huggingface.co/FastVideo/FastH3-Omni-Comfy)), setting `euler` + `cfg=1.0` while remaining full video+audio capable |
@@ -701,7 +713,7 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--hessians <dir>` | off | Empirical Hessian directory (`block_00.bin`..`block_49.bin` + `manifest.json`, or `video/` + optional `audio/`) for native Full-Hessian GPTQ in `tela quantize` |
 | `--capture-hessians <dir>` | off | Stream empirical `[K × K]` DiT Hessians (`< 1 GB` extra VRAM, multi-run accumulative) to `<dir>` during `tela render` |
 | `--cuda-graph <mode>` | `off` | Opt-in static-shape DiT CUDA Graph capture: `off`, `on`, or `auto` (`<= 16,384` tokens); bit-exact with eager mode |
-| `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; supports Diffusers `.lora_A/.lora_B`, Civitai Kohya `lora_unet_*.lora_down/.lora_up`, and `pi-H3` adapters in Video VAE mode (auto-folds DiT overrides without DWD); passing `--lora <file>` automatically replaces preset defaults — pass `--lora none` only to run with zero LoRAs |
+| `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; supports Diffusers `.lora_A/.lora_B`, Civitai Kohya `lora_unet_*.lora_down/.lora_up`, and `pi-H3` adapters in Video VAE mode (auto-folds DiT overrides without DWD); when neither `--checkpoint` nor `--preset` is passed, CLI `--lora` stacks onto `default.txt`'s Pika LoRA unless `--lora none` is passed first |
 | `--audio <mode\|path>` | `forced` with single guide or single audio, else `generate` | `forced`, `generate`, `none`, or path to external audio file; multiple audio refs default to `generate` and reject `forced` |
 | `--spark <on\|off>` | `on` via the default preset when neither `--preset` nor `--checkpoint` is given, else `off`; `min_rows = 12288` | Toggle Spark-H3 block-sparse attention (shared-memory-derived `197,632`-row ceiling supports single-pass sparse video up to `651 f` / `27.1 s`); tune with `--spark-topk`, `--spark-warmup`, `--spark-min-rows`, `--spark-tau` |
 | `--ref-tokens <spec>` | `full` | Optional reference-token pruning (reference tokens = the latent tokens of the `--ref` pictures and videos): `full` keeps all of them; `codec[:drop]` is [CodecOPSD](https://arxiv.org/abs/2611.31184), which drops redundant reference tokens chosen by an H.264 codec (motion vectors and residuals; by default at least 70% of each reference video's tokens, `drop=0.70`) and requires the CodecOPSD `:ref` LoRA ([HikariDawn/CodecOPSD-H3-Ref2VA](https://huggingface.co/HikariDawn/CodecOPSD-H3-Ref2VA)); `pcrg[:drop[:sigma]]` is training-free |

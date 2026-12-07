@@ -57,11 +57,35 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> app
 ## 2. Structs, Headers & Control Flow
 
 - **Flat, data-oriented structs.** Prefer plain value structs (`gpu::Facts`, `Slot`, `DenseGemm`, `Bump`) over class hierarchies. Zero virtual dispatch or RTTI on inference paths.
-- **No wrapper classes, no `utils/` dumps.** Put shared helpers in the owning module (`core/`, `kernels/attn/common/ptx.cuh`, `kernels/linear/int4_common.cuh`, `kernels/linear/blas.h`). Deduplicate before adding a second copy.
+- **The 3-Question Wrapper Bar (no `utils/` dumps).** A wrapper earns its existence **only** if it does at least one of:
+  1. **Enforces a resource lifetime or invariant (RAII):** `DeviceBuf`, `PinnedUploader`, `Bump` — move/destructor semantics make leaks, dangling host buffers, or out-of-bounds writes impossible.
+  2. **Isolates a hard OS / ABI / compiler boundary:** `os::Process` (Win32 vs POSIX), `extern "C"` C ABI, or an NVCC-free `.h` bridging an NVCC-only `.cu` (`l2.{h,cu}`).
+  3. **Consolidates duplicated invariants into a narrower, safer contract:** e.g. `ptx::rescale_o16` collapsing five error-prone MMA quad-overflow sites into one verified primitive.
+  - **Kill on sight:** 1-line pass-through forwarders (`spark::rescale_o16` calling `ptx::rescale_o16`), speculative virtual hierarchies (`IHeadAdapter` / `Manager` / `Factory`) for 2–3 closed variants (use `enum class` + value `struct` + exhaustive `switch`), and splitting a linear 40-line `validate -> plan -> launch` sequence into single-caller methods. Put shared helpers in the owning module (`core/`, `kernels/attn/common/ptx.cuh`, `kernels/linear/int4_common.cuh`, `kernels/linear/blas.h`).
 - **Keep `.h` NVCC-free.** Put host interfaces in `.h` (compiled by `g++`/`clang++`) and `__device__` / PTX templates in `.cuh` (included only by `.cu`).
 - **Explicit bounds everywhere.** Every arena, ring, cache, and loop carries an explicit byte or count bound (`Bump::limit`, `slot_bytes`, `k_max_*`). Zero unbounded host or VRAM allocations inside render loops.
 - **Short functions (~60 lines max).** Split by execution phase (validate → plan → launch), not arbitrary one-line wrappers.
 - **Runtime hardware dispatch, device-only ISA guards.** Select kernels, tiles, and precision at runtime from `gpu::Facts` (`cc`, `sms`, `l2`, `smem`, `vram`, `has_fp8`) — never `#ifdef` per GPU model in host code. `#if __CUDA_ARCH__ >= 890` is allowed **only** inside low-level `.cu`/`.cuh` PTX/intrinsic leaves to gate instructions an older SM cannot assemble.
+
+```cpp
+// BAD: speculative virtual hierarchy + 1-line pass-through forwarder
+struct IHeadAdapter { virtual ~IHeadAdapter() = default; virtual void apply(float* o) = 0; };
+struct AdapterManager { std::unique_ptr<IHeadAdapter> head; };
+__device__ void rescale_o16(uint32_t (&o)[4], float s) { ptx::rescale_o16(o, s); }
+
+// GOOD: flat value struct + exhaustive switch + RAII lifetime wrapper + direct primitive
+enum class HeadKind { standard, pdd, dwd };
+struct StepHead { HeadKind kind; const void* weights; int pdd_steps; };
+
+void launch_head(const StepHead& h, DeviceBuf& scratch, cudaStream_t s) { // DeviceBuf enforces cudaFree RAII
+  switch (h.kind) {
+    case HeadKind::standard: launch_linear(h.weights, scratch.ptr(), s); break;
+    case HeadKind::pdd:      launch_pdd(h.weights, h.pdd_steps, scratch.ptr(), s); break;
+    case HeadKind::dwd:      launch_dwd(h.weights, scratch.ptr(), s); break;
+  }
+}
+// Inside device kernels: call ptx::rescale_o16(o, s) directly — zero pass-through wrapper.
+```
 
 ## 3. Naming, Types & Units (Zero Stutter)
 
