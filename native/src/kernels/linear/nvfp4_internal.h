@@ -30,11 +30,28 @@ namespace detail {
 
 enum class EpilogueKind : std::uint8_t { plain, gate, dual_swiglu };
 
+struct NormArgs {
+  const __nv_bfloat16* weight;
+  float eps;
+  const float *shift, *scale, *gate;
+  const __nv_bfloat16* y;
+  int stride, count;
+  const norm::Range* ranges;
+  const std::int32_t* row_mod;
+};
+
 inline bool is_aligned_16(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0; }
 
 void launch_gemm_120a(EpilogueKind epilogue, const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate,
                       cudaStream_t stream, Path path = Path::base, const SwiGLUBranch* branches = nullptr,
                       int branch_count = 0);
+
+void launch_quantize_120a(Input input, const __nv_bfloat16* x, int rows, int cols, const Weight& w, const Coded& out,
+                          __nv_bfloat16* swiglu_buf, cudaStream_t stream, Path path);
+
+void launch_quantize_norm_120a(const NormArgs& args, bool has_res, __nv_bfloat16* x, int begin, int rows, int cols,
+                               const Weight& w, const Coded& out, __nv_bfloat16* norm_out, cudaStream_t stream,
+                               Path path);
 
 }
 

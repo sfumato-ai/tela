@@ -3,7 +3,6 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/l2.cuh"
-#include "kernels/common/pdl.cuh"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/calib_common.cuh"
 #include "kernels/linear/input.cuh"
@@ -11,6 +10,7 @@
 #include "kernels/linear/linear.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "kernels/linear/nvfp4_internal.h"
+#include "kernels/linear/nvfp4_quant_common.cuh"
 
 #include <algorithm>
 #include <array>
@@ -25,39 +25,27 @@
 namespace h3::linear::nvfp4 {
 namespace {
 
+using detail::block16_amax;
+using detail::block_reduce;
+using detail::dispatch_bool;
 using detail::is_aligned_16;
+using detail::k_all_lanes;
+using detail::k_fast_threads;
+using detail::k_fast_warps;
+using detail::k_quant_threads;
+using detail::k_quant_warps;
+using detail::make_norm_row;
+using detail::MaxOp;
+using detail::NormArgs;
+using detail::NormRow;
+using detail::pack_e4m3_16;
+using detail::pack_e4m3_pair;
+using detail::quantize_block32_mxfp8;
+using detail::store_packed_sf2_u16;
+using detail::store_packed_sf4;
+using detail::SumOp;
 
-constexpr int k_quant_threads = 256;
-constexpr int k_quant_warps = k_quant_threads / 32;
-constexpr int k_fast_threads = 512;
-constexpr int k_fast_warps = k_fast_threads / 32;
-constexpr unsigned k_all_lanes = 0xffffffffu;
 constexpr std::size_t k_blas_ws_bytes = 4ull << 20;
-using int4::detail::device_supports_pdl;
-
-struct MaxOp { __device__ __forceinline__ float operator()(float a, float b) const { return fmaxf(a, b); } };
-struct SumOp { template <class T> __device__ __forceinline__ T operator()(T a, T b) const { return a + b; } };
-
-template <int kThreads = k_quant_threads, class T, class Op>
-__device__ __forceinline__ T block_reduce(T val, T* smem, Op op) {
-  constexpr int kWarps = kThreads / 32;
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) val = op(val, __shfl_xor_sync(k_all_lanes, val, off));
-  if (lane == 0) smem[warp] = val;
-  __syncthreads();
-  T out = (lane < kWarps) ? smem[lane] : T(0);
-  __syncthreads();
-#pragma unroll
-  for (int off = kWarps >> 1; off > 0; off >>= 1) out = op(out, __shfl_xor_sync(k_all_lanes, out, off));
-  return __shfl_sync(k_all_lanes, out, 0);
-}
-
-__device__ __forceinline__ float block16_amax(const float (&v)[16], float acc = 0.0f) {
-#pragma unroll
-  for (int j = 0; j < 16; ++j) acc = fmaxf(acc, fabsf(v[j]));
-  return acc;
-}
 
 template <bool kSmoothed>
 __device__ __forceinline__ void load_f32_16(const float* src, const float* sm, float (&v)[16]) {
@@ -80,18 +68,11 @@ __device__ __forceinline__ void pack_block16_e2m1(const float (&v)[16], std::uin
   const float eff = decode_ue4m3(sf_code) * s2;
   const float inv = eff > 0.0f ? __frcp_rn(eff) : 0.0f;
   std::uint32_t w0 = 0, w1 = 0;
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
-  w0 = pack_e2m1x8_sm120(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv,
-                         v[4] * inv, v[5] * inv, v[6] * inv, v[7] * inv);
-  w1 = pack_e2m1x8_sm120(v[8] * inv, v[9] * inv, v[10] * inv, v[11] * inv,
-                         v[12] * inv, v[13] * inv, v[14] * inv, v[15] * inv);
-#else
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     w0 |= std::uint32_t(pack_e2m1_pair(encode_e2m1(v[2 * j] * inv), encode_e2m1(v[2 * j + 1] * inv))) << (8 * j);
     w1 |= std::uint32_t(pack_e2m1_pair(encode_e2m1(v[8 + 2 * j] * inv), encode_e2m1(v[8 + 2 * j + 1] * inv))) << (8 * j);
   }
-#endif
   l2::store_u32x2_cs(codes_dst, make_uint2(w0, w1));
 }
 
@@ -101,21 +82,6 @@ __device__ __forceinline__ uint2 encode_block16_e2m1_mse(const float (&v)[16], s
   const float inv = eff > 0.0f ? __frcp_rn(eff) : 0.0f;
   std::uint32_t w0 = 0, w1 = 0;
   float mse = 0.0f;
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
-  w0 = pack_e2m1x8_sm120(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv,
-                         v[4] * inv, v[5] * inv, v[6] * inv, v[7] * inv);
-  w1 = pack_e2m1x8_sm120(v[8] * inv, v[9] * inv, v[10] * inv, v[11] * inv,
-                         v[12] * inv, v[13] * inv, v[14] * inv, v[15] * inv);
-  float q0[8], q1[8];
-  decode_e2m1x8_f32_sm120(w0, q0);
-  decode_e2m1x8_f32_sm120(w1, q1);
-#pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    const float d0 = fmaf(q0[j], eff, -v[j]);
-    const float d1 = fmaf(q1[j], eff, -v[8 + j]);
-    mse = fmaf(d0, d0, fmaf(d1, d1, mse));
-  }
-#else
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const std::uint8_t c0 = encode_e2m1(v[2 * j] * inv);
@@ -130,7 +96,6 @@ __device__ __forceinline__ uint2 encode_block16_e2m1_mse(const float (&v)[16], s
     const float d3 = decode_e2m1(c3) * eff - v[8 + 2 * j + 1];
     mse += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
   }
-#endif
   mse_out = mse;
   return make_uint2(w0, w1);
 }
@@ -138,10 +103,9 @@ __device__ __forceinline__ uint2 encode_block16_e2m1_mse(const float (&v)[16], s
 template <bool kSearch4Over6>
 __device__ __forceinline__ std::uint8_t quantize_block16(const float (&v)[16], float s2, std::uint8_t* codes_dst) {
   const float blk_max = block16_amax(v);
-  const float inv_s2 = __frcp_rn(s2);
   if constexpr (kSearch4Over6) {
-    const std::uint8_t sf6 = encode_ue4m3(blk_max * ((1.0f / k_e2m1_max) * inv_s2));
-    const std::uint8_t sf4 = encode_ue4m3(blk_max * (0.25f * inv_s2));
+    const std::uint8_t sf6 = encode_ue4m3(blk_max / (k_e2m1_max * s2));
+    const std::uint8_t sf4 = encode_ue4m3(blk_max / (4.0f * s2));
     if (sf4 == sf6) {
       pack_block16_e2m1(v, sf6, s2, codes_dst);
       return sf6;
@@ -153,74 +117,9 @@ __device__ __forceinline__ std::uint8_t quantize_block16(const float (&v)[16], f
     l2::store_u32x2_cs(codes_dst, use4 ? pk4 : pk6);
     return use4 ? sf4 : sf6;
   } else {
-    const std::uint8_t sf_code = encode_ue4m3(blk_max * ((1.0f / k_e2m1_max) * inv_s2));
+    const std::uint8_t sf_code = encode_ue4m3(blk_max / (k_e2m1_max * s2));
     pack_block16_e2m1(v, sf_code, s2, codes_dst);
     return sf_code;
-  }
-}
-
-__device__ __forceinline__ std::uint16_t pack_e4m3_pair(float a, float b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-  std::uint16_t out;
-  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(out) : "f"(b), "f"(a));
-  return out;
-#else
-  return static_cast<std::uint16_t>(encode_e4m3(a)) | (static_cast<std::uint16_t>(encode_e4m3(b)) << 8);
-#endif
-}
-
-__device__ __forceinline__ uint4 pack_e4m3_16(const float (&v)[16], float inv) {
-  auto pack4 = [&](int o) {
-    return std::uint32_t(pack_e4m3_pair(v[o] * inv, v[o + 1] * inv)) |
-           (std::uint32_t(pack_e4m3_pair(v[o + 2] * inv, v[o + 3] * inv)) << 16);
-  };
-  return make_uint4(pack4(0), pack4(4), pack4(8), pack4(12));
-}
-
-__device__ __forceinline__ std::uint8_t quantize_block32_mxfp8(const float (&v0)[16], const float (&v1)[16],
-                                                               std::uint8_t* codes_dst) {
-  const float blk_max = block16_amax(v1, block16_amax(v0));
-  if (!(blk_max > 0.0f)) {
-    const float4 z = make_float4(0.f, 0.f, 0.f, 0.f);
-    l2::store_f32x4_cs(reinterpret_cast<float*>(codes_dst), z);
-    l2::store_f32x4_cs(reinterpret_cast<float*>(codes_dst + 16), z);
-    return 127u;
-  }
-  const std::uint8_t sf = encode_ue8m0_ceil(fmaxf(blk_max * (1.0f / k_ue4m3_max), bits_to_float(0x00400000u)));
-  const float inv = decode_ue8m0(static_cast<std::uint8_t>(254u - sf));
-  const uint4 p0 = pack_e4m3_16(v0, inv);
-  const uint4 p1 = pack_e4m3_16(v1, inv);
-  l2::store_f32x4_cs(reinterpret_cast<float*>(codes_dst), *reinterpret_cast<const float4*>(&p0));
-  l2::store_f32x4_cs(reinterpret_cast<float*>(codes_dst + 16), *reinterpret_cast<const float4*>(&p1));
-  return sf;
-}
-
-__device__ __forceinline__ void store_packed_sf2_u16(std::uint8_t sf_code, int b, int k64_blocks2, int row, int rows,
-                                                     int s_stride, std::uint16_t* packed_sfs) {
-  const auto sf1 = static_cast<std::uint8_t>(__shfl_down_sync(k_all_lanes, static_cast<unsigned>(sf_code), 1));
-  if ((threadIdx.x & 1) == 0 && b < k64_blocks2) {
-    const int k64 = b >> 1;
-    packed_sfs[std::size_t(k64) * s_stride + row] =
-        static_cast<std::uint16_t>(sf_code) | (static_cast<std::uint16_t>(sf1) << 8);
-    if (row == rows - 1) {
-      for (int p = rows; p < s_stride; ++p) packed_sfs[std::size_t(k64) * s_stride + p] = 0x7F7Fu;
-    }
-  }
-}
-
-__device__ __forceinline__ void store_packed_sf4(std::uint8_t sf_code, int b, int k64_blocks, int row, int rows,
-                                                 int s_stride, std::uint32_t* packed_sfs) {
-  const int lane = threadIdx.x & 31, base = lane & ~3;
-  const auto s0 = static_cast<std::uint8_t>(__shfl_sync(k_all_lanes, static_cast<unsigned>(sf_code), base + 0));
-  const auto s1 = static_cast<std::uint8_t>(__shfl_sync(k_all_lanes, static_cast<unsigned>(sf_code), base + 1));
-  const auto s2 = static_cast<std::uint8_t>(__shfl_sync(k_all_lanes, static_cast<unsigned>(sf_code), base + 2));
-  const auto s3 = static_cast<std::uint8_t>(__shfl_sync(k_all_lanes, static_cast<unsigned>(sf_code), base + 3));
-  if ((lane & 3) == 0 && b < k64_blocks) {
-    const int k64 = b >> 2;
-    packed_sfs[std::size_t(k64) * s_stride + row] = pack_sf4(s0, s1, s2, s3);
-    if (row == rows - 1) {
-      for (int p = rows; p < s_stride; ++p) packed_sfs[std::size_t(k64) * s_stride + p] = 0u;
-    }
   }
 }
 
@@ -256,113 +155,6 @@ __device__ __forceinline__ void load_block16(Input input, const __nv_bfloat16* x
   apply_smooth_hadamard16<kHadamard16>(a, c, smooth_scale, col, v);
 }
 
-template <bool kHadamard16, int kThreads, int kBlocksPerThread, bool kWriteSwiglu>
-__global__ void __launch_bounds__(kThreads, kBlocksPerThread == 1 ? (kThreads <= 256 ? 4 : 2) : 1)
-    quantize_activations_fast_kernel(Input input, const __nv_bfloat16* __restrict__ x,
-                                     const __nv_bfloat16* __restrict__ smooth_scale,
-                                     __nv_bfloat16* __restrict__ swiglu_out, std::uint8_t* __restrict__ codes,
-                                     std::uint32_t* __restrict__ packed_sfs, float* __restrict__ row_scale_2, int rows,
-                                     int cols, int s_stride) {
-  __shared__ float smem[kThreads / 32];
-  const int row = blockIdx.x, tid = threadIdx.x;
-  const int blocks_per_row = cols / k_block_elems;
-  const int k64_blocks = scale_k64_count(cols) * 4;
-  const int b_loop = (k64_blocks + 31) & ~31;
-  std::uint8_t* row_codes = codes + std::size_t(row) * (cols >> 1);
-  const std::uint64_t pf = l2::policy<l2::Evict::first>();
-
-  if constexpr (kBlocksPerThread == 1) {
-    float v[16];
-    float row_max = 0.0f;
-    if (tid < blocks_per_row) {
-      const int col = tid * 16;
-      float a[8], c[8];
-      if (input == Input::plain) {
-        unpack_bf16(l2::ld_stream_256b<l2::Evict::first>(x + std::size_t(row) * cols + col, pf), a);
-        unpack_bf16(l2::ld_stream_256b<l2::Evict::first>(x + std::size_t(row) * cols + col + 8, pf), c);
-      } else {
-        read_input8(input, x, row, col, cols, a);
-        read_input8(input, x, row, col + 8, cols, c);
-        if constexpr (kWriteSwiglu) {
-          uint4 r0, r1;
-          pack_bf16_8(a, r0);
-          pack_bf16_8(c, r1);
-          l2::store_f32x4_cs(reinterpret_cast<float*>(swiglu_out + std::size_t(row) * cols + col),
-                             *reinterpret_cast<const float4*>(&r0));
-          l2::store_f32x4_cs(reinterpret_cast<float*>(swiglu_out + std::size_t(row) * cols + col + 8),
-                             *reinterpret_cast<const float4*>(&r1));
-        }
-      }
-      apply_smooth_hadamard16<kHadamard16>(a, c, smooth_scale, col, v);
-      row_max = block16_amax(v, row_max);
-    }
-    const float s2 = global_scale_from_amax(block_reduce<kThreads>(row_max, smem, MaxOp{}));
-    kernels::pdl_launch_dependents();
-    if (tid == 0) row_scale_2[row] = s2;
-    if (tid < b_loop) {
-      const std::uint8_t sf =
-          (tid < blocks_per_row) ? quantize_block16<true>(v, s2, row_codes + tid * 8) : std::uint8_t(0u);
-      store_packed_sf4(sf, tid, k64_blocks, row, rows, s_stride, packed_sfs);
-    }
-    return;
-  }
-
-  uint4 cached[kBlocksPerThread][2];
-  float row_max = 0.0f;
-#pragma unroll
-  for (int p = 0; p < kBlocksPerThread; ++p) {
-    const int b = p * kThreads + tid;
-    if (b < blocks_per_row) {
-      const int col = b * 16;
-      float v[16], a[8], c[8];
-      if (input == Input::plain) {
-        const uint4 r0 = l2::ld_stream_256b<l2::Evict::first>(x + std::size_t(row) * cols + col, pf);
-        const uint4 r1 = l2::ld_stream_256b<l2::Evict::first>(x + std::size_t(row) * cols + col + 8, pf);
-        cached[p][0] = r0;
-        cached[p][1] = r1;
-        unpack_bf16(r0, a);
-        unpack_bf16(r1, c);
-      } else {
-        read_input8(input, x, row, col, cols, a);
-        read_input8(input, x, row, col + 8, cols, c);
-        uint4 r0, r1;
-        pack_bf16_8(a, r0);
-        pack_bf16_8(c, r1);
-        cached[p][0] = r0;
-        cached[p][1] = r1;
-        if constexpr (kWriteSwiglu) {
-          l2::store_f32x4_cs(reinterpret_cast<float*>(swiglu_out + std::size_t(row) * cols + col),
-                             *reinterpret_cast<const float4*>(&r0));
-          l2::store_f32x4_cs(reinterpret_cast<float*>(swiglu_out + std::size_t(row) * cols + col + 8),
-                             *reinterpret_cast<const float4*>(&r1));
-        }
-      }
-      apply_smooth_hadamard16<kHadamard16>(a, c, smooth_scale, col, v);
-      row_max = block16_amax(v, row_max);
-    }
-  }
-  const float s2 = global_scale_from_amax(block_reduce<kThreads>(row_max, smem, MaxOp{}));
-  kernels::pdl_launch_dependents();
-  if (tid == 0) row_scale_2[row] = s2;
-
-#pragma unroll
-  for (int p = 0; p < kBlocksPerThread; ++p) {
-    const int b = p * kThreads + tid;
-    if (b < b_loop) {
-      std::uint8_t sf = 0u;
-      if (b < blocks_per_row) {
-        const int col = b * 16;
-        float v[16], a[8], c[8];
-        unpack_bf16(cached[p][0], a);
-        unpack_bf16(cached[p][1], c);
-        apply_smooth_hadamard16<kHadamard16>(a, c, smooth_scale, col, v);
-        sf = quantize_block16<true>(v, s2, row_codes + b * 8);
-      }
-      store_packed_sf4(sf, b, k64_blocks, row, rows, s_stride, packed_sfs);
-    }
-  }
-}
-
 template <bool kHadamard16, bool kIsSwiglu, bool kWriteSwiglu>
 __global__ void __launch_bounds__(k_quant_threads, 1)
     quantize_activations_slow_kernel(const __nv_bfloat16* __restrict__ x,
@@ -396,32 +188,6 @@ __global__ void __launch_bounds__(k_quant_threads, 1)
     }
     store_packed_sf4(sf, b, k64_blocks, row, rows, s_stride, packed_sfs);
   }
-}
-
-struct NormArgs {
-  const __nv_bfloat16* weight;
-  float eps;
-  const float *shift, *scale, *gate;
-  const __nv_bfloat16* y;
-  int stride, count;
-  const norm::Range* ranges;
-  const std::int32_t* row_mod;
-};
-
-struct NormRow {
-  __nv_bfloat16* x;
-  const __nv_bfloat16* y;
-  const float *shift, *scale, *gate;
-};
-
-template <bool HasResidual>
-__device__ __forceinline__ NormRow make_norm_row(const NormArgs& a, __nv_bfloat16* x, int row, int cols) {
-  int mod = 0;
-  if ((threadIdx.x & 31) == 0) mod = norm::find_mod(a.ranges, a.count, a.row_mod, row);
-  mod = __shfl_sync(k_all_lanes, mod, 0);
-  const std::size_t base = std::size_t(row) * cols, m_off = std::size_t(mod) * a.stride;
-  return {x + base, HasResidual ? (a.y + base) : nullptr, a.shift + m_off, a.scale + m_off,
-          HasResidual ? (a.gate + m_off) : nullptr};
 }
 
 template <bool HasResidual>
@@ -499,363 +265,6 @@ __device__ __forceinline__ void norm_block16(const NormArgs& a, const NormRow& n
     for (int k = 0; k < 8; ++k) v[h * 8 + k] = hv[k];
   }
   if constexpr (kHadamard16) hadamard16(v);
-}
-
-template <bool HasResidual, bool kHadamard16, int kThreads, int kBlocksPerThread, bool kWriteNormOut>
-__global__ void __launch_bounds__(kThreads)
-    quantize_norm_fast_kernel(NormArgs a, __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,
-                              __nv_bfloat16* __restrict__ norm_out, int begin, int rows,
-                              std::uint8_t* __restrict__ codes, std::uint32_t* __restrict__ packed_sfs,
-                              float* __restrict__ row_scale_2, int cols, int s_stride) {
-  __shared__ float smem[kThreads / 32];
-  const int index = blockIdx.x, tid = threadIdx.x;
-  const int blocks_per_row = cols / k_block_elems;
-  const int k64_blocks = scale_k64_count(cols) * 4;
-  const int b_loop = (k64_blocks + 31) & ~31;
-  const NormRow nr = make_norm_row<HasResidual>(a, x, begin + index, cols);
-  __nv_bfloat16* norm_row = kWriteNormOut ? (norm_out + std::size_t(index) * cols) : nullptr;
-  std::uint8_t* row_codes = codes + std::size_t(index) * (cols >> 1);
-  const std::uint64_t pf = l2::policy<l2::Evict::first>();
-
-  if constexpr (kBlocksPerThread == 1) {
-    float v[16];
-    float sum_sq = (tid < blocks_per_row) ? load_x_residual_16<HasResidual>(nr, tid * 16, v) : 0.0f;
-    const float inv_rms = rsqrtf(block_reduce<kThreads>(sum_sq, smem, SumOp{}) / static_cast<float>(cols) + a.eps);
-    float row_max = 0.0f;
-    if (tid < blocks_per_row) {
-      norm_block16<kHadamard16, false, kWriteNormOut>(a, nr, smooth_scale, norm_row, tid * 16, inv_rms, v);
-      row_max = block16_amax(v);
-    }
-    const float s2 = global_scale_from_amax(block_reduce<kThreads>(row_max, smem, MaxOp{}));
-    kernels::pdl_launch_dependents();
-    if (tid == 0) row_scale_2[index] = s2;
-    if (tid < b_loop) {
-      const std::uint8_t sf =
-          (tid < blocks_per_row) ? quantize_block16<true>(v, s2, row_codes + tid * 8) : std::uint8_t(0u);
-      store_packed_sf4(sf, tid, k64_blocks, index, rows, s_stride, packed_sfs);
-    }
-    return;
-  }
-
-  uint4 cached[kBlocksPerThread][2];
-  float sum_sq = 0.0f;
-#pragma unroll
-  for (int p = 0; p < kBlocksPerThread; ++p) {
-    const int b = p * kThreads + tid;
-    if (b < blocks_per_row) {
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const int col = b * 16 + h * 8;
-        uint4 raw = l2::ld_stream_256b<l2::Evict::first>(nr.x + col, pf);
-        float hv[8];
-        unpack_bf16(raw, hv);
-        if constexpr (HasResidual) {
-          float yv[8], gv[8];
-          unpack_bf16(l2::ld_stream_256b<l2::Evict::first>(nr.y + col, pf), yv);
-          const float4 g0 = __ldg(reinterpret_cast<const float4*>(nr.gate + col));
-          const float4 g1 = __ldg(reinterpret_cast<const float4*>(nr.gate + col + 4));
-          gv[0] = g0.x; gv[1] = g0.y; gv[2] = g0.z; gv[3] = g0.w;
-          gv[4] = g1.x; gv[5] = g1.y; gv[6] = g1.z; gv[7] = g1.w;
-#pragma unroll
-          for (int k = 0; k < 8; ++k) hv[k] = fmaf(yv[k], gv[k], hv[k]);
-          pack_bf16_8(hv, raw);
-          l2::store_f32x4_cs(reinterpret_cast<float*>(nr.x + col), *reinterpret_cast<const float4*>(&raw));
-          unpack_bf16(raw, hv);
-        }
-        cached[p][h] = raw;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) sum_sq = fmaf(hv[k], hv[k], sum_sq);
-      }
-    }
-  }
-  const float inv_rms = rsqrtf(block_reduce<kThreads>(sum_sq, smem, SumOp{}) / static_cast<float>(cols) + a.eps);
-
-  float row_max = 0.0f;
-#pragma unroll
-  for (int p = 0; p < kBlocksPerThread; ++p) {
-    const int b = p * kThreads + tid;
-    if (b < blocks_per_row) {
-      float v[16];
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const int c = b * 16 + h * 8;
-        float hv[8], wv[8], sh[8], sc[8];
-        unpack_bf16(cached[p][h], hv);
-        unpack_bf16(__ldg(reinterpret_cast<const uint4*>(a.weight + c)), wv);
-        const float4 sh0 = __ldg(reinterpret_cast<const float4*>(nr.shift + c));
-        const float4 sh1 = __ldg(reinterpret_cast<const float4*>(nr.shift + c + 4));
-        const float4 sc0 = __ldg(reinterpret_cast<const float4*>(nr.scale + c));
-        const float4 sc1 = __ldg(reinterpret_cast<const float4*>(nr.scale + c + 4));
-        sh[0] = sh0.x; sh[1] = sh0.y; sh[2] = sh0.z; sh[3] = sh0.w;
-        sh[4] = sh1.x; sh[5] = sh1.y; sh[6] = sh1.z; sh[7] = sh1.w;
-        sc[0] = sc0.x; sc[1] = sc0.y; sc[2] = sc0.z; sc[3] = sc0.w;
-        sc[4] = sc1.x; sc[5] = sc1.y; sc[6] = sc1.z; sc[7] = sc1.w;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) hv[k] = fmaf(hv[k] * inv_rms * wv[k], 1.0f + sc[k], sh[k]);
-        uint4 rounded;
-        pack_bf16_8(hv, rounded);
-        if constexpr (kWriteNormOut)
-          l2::store_f32x4_cs(reinterpret_cast<float*>(norm_row + c), *reinterpret_cast<const float4*>(&rounded));
-        cached[p][h] = rounded;
-        unpack_bf16(rounded, hv);
-        if (smooth_scale) {
-          float sv[8];
-          unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + c)), sv);
-#pragma unroll
-          for (int k = 0; k < 8; ++k) hv[k] /= sv[k];
-        }
-#pragma unroll
-        for (int k = 0; k < 8; ++k) v[h * 8 + k] = hv[k];
-      }
-      if constexpr (kHadamard16) hadamard16(v);
-      row_max = block16_amax(v, row_max);
-    }
-  }
-  const float s2 = global_scale_from_amax(block_reduce<kThreads>(row_max, smem, MaxOp{}));
-  kernels::pdl_launch_dependents();
-  if (tid == 0) row_scale_2[index] = s2;
-
-#pragma unroll
-  for (int p = 0; p < kBlocksPerThread; ++p) {
-    const int b = p * kThreads + tid;
-    if (b < b_loop) {
-      std::uint8_t sf = 0u;
-      if (b < blocks_per_row) {
-        float v[16];
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          float hv[8];
-          unpack_bf16(cached[p][h], hv);
-          if (smooth_scale) {
-            float sv[8];
-            unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + b * 16 + h * 8)), sv);
-#pragma unroll
-            for (int k = 0; k < 8; ++k) hv[k] /= sv[k];
-          }
-#pragma unroll
-          for (int k = 0; k < 8; ++k) v[h * 8 + k] = hv[k];
-        }
-        if constexpr (kHadamard16) hadamard16(v);
-        sf = quantize_block16<true>(v, s2, row_codes + b * 8);
-      }
-      store_packed_sf4(sf, b, k64_blocks, index, rows, s_stride, packed_sfs);
-    }
-  }
-}
-
-template <bool kHadamard16, bool HasNorm, bool HasResidual, bool EmitNorm>
-__global__ void __launch_bounds__(256, 1)
-    fused_nvfp4_lora_down_r32_smem_kernel(__nv_bfloat16* __restrict__ x,
-                                          const __nv_bfloat16* __restrict__ smooth_scale,
-                                          const __nv_bfloat16* __restrict__ l_down,
-                                          std::uint8_t* __restrict__ codes, std::uint32_t* __restrict__ packed_sfs,
-                                          float* __restrict__ row_scale_2, __nv_bfloat16* __restrict__ t_out,
-                                          NormArgs norm_a, int begin, int rows, int cols, int s_stride,
-                                          __nv_bfloat16* __restrict__ norm_out) {
-  using namespace int4::detail;
-  constexpr int kRows = 8, kR = 32, kBKQ = 256;
-  const int bm = int(blockIdx.x) * kRows;
-  if (bm >= rows) return;
-
-  const int tid = int(threadIdx.x);
-  const int wid = tid >> 5, lane = tid & 31;
-  const int wk = wid >> 2, wn = wid & 3;
-  const int num_g = cols / kBKQ;
-
-  extern __shared__ std::uint8_t smem_raw[];
-  auto* sRow = reinterpret_cast<uint4*>(smem_raw);
-  auto* sX = reinterpret_cast<__nv_bfloat16*>(sRow + kRows * num_g * 32);
-  auto* sL = sX + 4 * kRows * 64;
-
-  const int lrow = bm + wid;
-  const bool valid = lrow < rows;
-  const int grow = HasNorm ? (begin + (valid ? lrow : 0)) : (valid ? lrow : 0);
-  const std::size_t roff = std::size_t(grow) * cols;
-  const std::uint64_t pf = l2::policy<l2::Evict::first>();
-  const std::uint64_t pl = l2::policy<l2::Evict::last>();
-
-  std::size_t mod_off = 0;
-  float inv_rms = 0.f;
-  if constexpr (HasNorm) {
-    int mod = 0;
-    if (valid && lane == 0) mod = norm::find_mod(norm_a.ranges, norm_a.count, norm_a.row_mod, grow);
-    mod = __shfl_sync(k_all_lanes, mod, 0);
-    mod_off = std::size_t(mod) * norm_a.stride;
-    float sum = 0.f;
-    for (int g = 0; g < num_g; ++g) {
-      const int col = g * kBKQ + lane * 8;
-      uint4 raw = valid ? l2::ld_stream_256b<l2::Evict::first>(x + roff + col, pf) : make_uint4(0, 0, 0, 0);
-      if (valid) {
-        float vf[8];
-        unpack_bf16(raw, vf);
-        if constexpr (HasResidual) {
-          float yv[8];
-          unpack_bf16(l2::ld_stream_256b<l2::Evict::first>(norm_a.y + roff + col, pf), yv);
-          const float4 g0 = __ldg(reinterpret_cast<const float4*>(norm_a.gate + mod_off + col));
-          const float4 g1 = __ldg(reinterpret_cast<const float4*>(norm_a.gate + mod_off + col + 4));
-          vf[0] = fmaf(yv[0], g0.x, vf[0]); vf[1] = fmaf(yv[1], g0.y, vf[1]);
-          vf[2] = fmaf(yv[2], g0.z, vf[2]); vf[3] = fmaf(yv[3], g0.w, vf[3]);
-          vf[4] = fmaf(yv[4], g1.x, vf[4]); vf[5] = fmaf(yv[5], g1.y, vf[5]);
-          vf[6] = fmaf(yv[6], g1.z, vf[6]); vf[7] = fmaf(yv[7], g1.w, vf[7]);
-          pack_bf16_8(vf, raw);
-          l2::store_f32x4_cs(reinterpret_cast<float*>(x + roff + col), *reinterpret_cast<const float4*>(&raw));
-          unpack_bf16(raw, vf);
-        }
-#pragma unroll
-        for (int j = 0; j < 8; ++j) sum = fmaf(vf[j], vf[j], sum);
-      }
-      sRow[(wid * num_g + g) * 32 + lane] = raw;
-    }
-#pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) sum += __shfl_xor_sync(k_all_lanes, sum, mask);
-    inv_rms = valid ? rsqrtf(sum / float(cols) + norm_a.eps) : 0.f;
-  }
-
-  float row_max = 0.f;
-  for (int g = 0; g < num_g; ++g) {
-    const int col = g * kBKQ + lane * 8;
-    uint4 raw = make_uint4(0, 0, 0, 0);
-    if constexpr (HasNorm) {
-      raw = sRow[(wid * num_g + g) * 32 + lane];
-      if (valid) {
-        float vf[8], wv[8];
-        unpack_bf16(raw, vf);
-        unpack_bf16(__ldg(reinterpret_cast<const uint4*>(norm_a.weight + col)), wv);
-        const float4 sc0 = __ldg(reinterpret_cast<const float4*>(norm_a.scale + mod_off + col));
-        const float4 sc1 = __ldg(reinterpret_cast<const float4*>(norm_a.scale + mod_off + col + 4));
-        const float4 sh0 = __ldg(reinterpret_cast<const float4*>(norm_a.shift + mod_off + col));
-        const float4 sh1 = __ldg(reinterpret_cast<const float4*>(norm_a.shift + mod_off + col + 4));
-        vf[0] = fmaf(vf[0] * inv_rms * wv[0], 1.f + sc0.x, sh0.x);
-        vf[1] = fmaf(vf[1] * inv_rms * wv[1], 1.f + sc0.y, sh0.y);
-        vf[2] = fmaf(vf[2] * inv_rms * wv[2], 1.f + sc0.z, sh0.z);
-        vf[3] = fmaf(vf[3] * inv_rms * wv[3], 1.f + sc0.w, sh0.w);
-        vf[4] = fmaf(vf[4] * inv_rms * wv[4], 1.f + sc1.x, sh1.x);
-        vf[5] = fmaf(vf[5] * inv_rms * wv[5], 1.f + sc1.y, sh1.y);
-        vf[6] = fmaf(vf[6] * inv_rms * wv[6], 1.f + sc1.z, sh1.z);
-        vf[7] = fmaf(vf[7] * inv_rms * wv[7], 1.f + sc1.w, sh1.w);
-        pack_bf16_8(vf, raw);
-        if constexpr (EmitNorm)
-          l2::store_f32x4_cs(reinterpret_cast<float*>(norm_out + std::size_t(lrow) * cols + col),
-                             *reinterpret_cast<const float4*>(&raw));
-      }
-      sRow[(wid * num_g + g) * 32 + lane] = raw;
-    } else {
-      raw = valid ? l2::ld_stream_256b<l2::Evict::first>(x + roff + col, pf) : make_uint4(0, 0, 0, 0);
-      sRow[(wid * num_g + g) * 32 + lane] = raw;
-    }
-    if constexpr (!kHadamard16) {
-      if (valid) {
-        float vf[8];
-        unpack_bf16(raw, vf);
-        if (smooth_scale) {
-          float sm[8];
-          unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col)), sm);
-#pragma unroll
-          for (int j = 0; j < 8; ++j) vf[j] /= sm[j];
-        }
-#pragma unroll
-        for (int j = 0; j < 8; ++j) row_max = fmaxf(row_max, fabsf(vf[j]));
-      }
-    } else {
-      if (valid && lane < 16) {
-        const int bc = g * kBKQ + lane * 16;
-        float a0[8], a1[8], v[16];
-        unpack_bf16(sRow[(wid * num_g + g) * 32 + lane * 2], a0);
-        unpack_bf16(sRow[(wid * num_g + g) * 32 + lane * 2 + 1], a1);
-        apply_smooth_hadamard16<true>(a0, a1, smooth_scale, bc, v);
-        row_max = block16_amax(v, row_max);
-      }
-    }
-  }
-#pragma unroll
-  for (int mask = 16; mask > 0; mask >>= 1) row_max = fmaxf(row_max, __shfl_xor_sync(k_all_lanes, row_max, mask));
-  const float s2 = global_scale_from_amax(row_max);
-  if (valid && lane == 0) row_scale_2[lrow] = s2;
-
-  float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
-  const int a_r = lane & 7, a_c = (lane >> 4) << 3;
-  const int b_r = wn * 8 + (lane & 7), b_c = ((lane >> 3) & 1) << 3;
-  const int h_x = lane >> 3, c_x = (lane & 7) << 3;
-  const int l_r = tid >> 3, l_c = (tid & 7) << 3;
-  std::uint8_t* row_codes = valid ? (codes + std::size_t(lrow) * (cols >> 1)) : nullptr;
-
-  for (int g = 0; g < num_g; ++g) {
-    const int k0 = g * kBKQ;
-#pragma unroll
-    for (int q = 0; q < 2; ++q)
-      l2::cp_async16<l2::Evict::last>(&sL[q * kR * 64 + swz_bf16_64(l_r, l_c)],
-                                      l_down + std::size_t(l_r) * cols + k0 + q * 64 + l_c, pl);
-    cp_async_commit();
-
-    const uint4 raw_x = sRow[(wid * num_g + g) * 32 + lane];
-    *reinterpret_cast<uint4*>(&sX[h_x * kRows * 64 + swz_bf16_64(wid, c_x)]) = raw_x;
-
-    std::uint8_t sf = 0u;
-    if (valid && lane < 16) {
-      const int b = g * 16 + lane;
-      float a0[8], a1[8], v[16];
-      unpack_bf16(sRow[(wid * num_g + g) * 32 + lane * 2], a0);
-      unpack_bf16(sRow[(wid * num_g + g) * 32 + lane * 2 + 1], a1);
-      apply_smooth_hadamard16<kHadamard16>(a0, a1, smooth_scale, b * 16, v);
-      sf = quantize_block16<true>(v, s2, row_codes + b * 8);
-    }
-    const int base4 = lane & ~3;
-    const auto s0 = static_cast<std::uint8_t>(__shfl_sync(k_all_lanes, unsigned(sf), base4 + 0));
-    const auto s1 = static_cast<std::uint8_t>(__shfl_sync(k_all_lanes, unsigned(sf), base4 + 1));
-    const auto s2b = static_cast<std::uint8_t>(__shfl_sync(k_all_lanes, unsigned(sf), base4 + 2));
-    const auto s3 = static_cast<std::uint8_t>(__shfl_sync(k_all_lanes, unsigned(sf), base4 + 3));
-    if (valid && lane < 16 && (lane & 3) == 0) {
-      const int k64 = g * 4 + (lane >> 2);
-      packed_sfs[std::size_t(k64) * s_stride + lrow] = pack_sf4(s0, s1, s2b, s3);
-      if (lrow == rows - 1) {
-        for (int p = rows; p < s_stride; ++p) packed_sfs[std::size_t(k64) * s_stride + p] = 0u;
-      }
-    }
-
-    cp_async_wait<0>();
-    __syncthreads();
-#pragma unroll
-    for (int ks = 0; ks < 4; ++ks) {
-      std::uint32_t a0, a1, a2, a3, b0, b1;
-      ldmatrix_x2(b0, b1, &sL[wk * kR * 64 + swz_bf16_64(b_r, ks * 16 + b_c)]);
-      ldmatrix_x4(a0, a1, a2, a3, &sX[wk * kRows * 64 + swz_bf16_64(a_r, ks * 16 + a_c)]);
-      mma_bf16_m16n8k16(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1);
-    }
-    __syncthreads();
-
-#pragma unroll
-    for (int q = 0; q < 2; ++q)
-      l2::cp_async16<l2::Evict::last>(&sL[q * kR * 64 + swz_bf16_64(l_r, l_c)],
-                                      l_down + std::size_t(l_r) * cols + k0 + (2 + q) * 64 + l_c, pl);
-    cp_async_commit();
-    cp_async_wait<0>();
-    __syncthreads();
-#pragma unroll
-    for (int ks = 0; ks < 4; ++ks) {
-      std::uint32_t a0, a1, a2, a3, b0, b1;
-      ldmatrix_x2(b0, b1, &sL[wk * kR * 64 + swz_bf16_64(b_r, ks * 16 + b_c)]);
-      ldmatrix_x4(a0, a1, a2, a3, &sX[(2 + wk) * kRows * 64 + swz_bf16_64(a_r, ks * 16 + a_c)]);
-      mma_bf16_m16n8k16(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1);
-    }
-    __syncthreads();
-  }
-
-  kernels::pdl_launch_dependents();
-
-  float* sRed = reinterpret_cast<float*>(sX);
-  const int gid = lane >> 2, t4 = lane & 3;
-  const int c0 = wn * 8 + t4 * 2;
-  if (wk == 1) {
-    sRed[gid * kR + c0] = acc0;
-    sRed[gid * kR + c0 + 1] = acc1;
-  }
-  __syncthreads();
-  if (wk == 0) {
-    const int r0 = bm + gid;
-    if (r0 < rows)
-      *reinterpret_cast<__nv_bfloat162*>(t_out + std::size_t(r0) * kR + c0) =
-          __floats2bfloat162_rn(acc0 + sRed[gid * kR + c0], acc1 + sRed[gid * kR + c0 + 1]);
-  }
 }
 
 template <bool HasResidual, bool kHadamard16, bool kWriteNormOut>
@@ -1470,7 +879,7 @@ void run_hsvd_f32(float* w_res, const float* d_hwt, __nv_bfloat16* up_bf16, __nv
   calib::balance_bf16_factors<false>(d_up_f32, d_dn_f32, d_rnorm, up_bf16, dn_raw_bf16, n, k, rank, true, stream);
 }
 
-void check_sm120_device() {
+int current_device_cc() {
   static std::array<std::atomic<int>, 32> cc_cache{};
   int dev = 0;
   CUDA_CHECK(cudaGetDevice(&dev));
@@ -1482,6 +891,16 @@ void check_sm120_device() {
     cc = major * 10 + minor;
     if (dev >= 0 && dev < 32) cc_cache[dev].store(cc, std::memory_order_relaxed);
   }
+  return cc;
+}
+
+bool is_sm120_device() {
+  const int cc = current_device_cc();
+  return cc == 120 || cc == 121;
+}
+
+void check_sm120_device() {
+  const int cc = current_device_cc();
   if (cc != 120 && cc != 121) {
     throw std::runtime_error("nvfp4 GEMM requires Blackwell sm_120 (RTX 5090 / RTX PRO 6000) or sm_121 (DGX Spark GB10), got sm_" +
                              std::to_string(cc));
@@ -1506,22 +925,6 @@ void validate_weight(const Weight& w, const void* f32_ptr, const char* fn) {
     throw std::invalid_argument(std::string(fn) + ": invalid weight view or alignment");
   validate_hadamard(w.hadamard, fn);
   validate_rank(w.rank, fn);
-}
-
-template <class Fn>
-void dispatch_bool(bool flag, Fn&& fn) {
-  if (flag) fn.template operator()<true>();
-  else fn.template operator()<false>();
-}
-
-template <class Fn>
-void dispatch_bool(bool a, bool b, Fn&& fn) {
-  dispatch_bool(a, [&]<bool A>() { dispatch_bool(b, [&]<bool B>() { fn.template operator()<A, B>(); }); });
-}
-
-template <class Fn>
-void dispatch_bool(bool a, bool b, bool c, Fn&& fn) {
-  dispatch_bool(a, b, [&]<bool A, bool B>() { dispatch_bool(c, [&]<bool C>() { fn.template operator()<A, B, C>(); }); });
 }
 
 struct WeightLayout { std::size_t codes, scales, smooth, lora_up, lora_down; };
@@ -1570,68 +973,6 @@ Coded layout_coded(void* memory, Input input, int rows, int cols, int hadamard, 
   out.group_size = is_a8 ? k_mxfp8_block : k_block_elems;
   out.hadamard = hadamard;
   return out;
-}
-
-void launch_quantize_activations_nvfp4(Input input, const __nv_bfloat16* x, const __nv_bfloat16* smooth_scale,
-                                       __nv_bfloat16* swiglu_out, std::uint8_t* codes, std::uint32_t* packed_sfs,
-                                       float* row_s2, int rows, int cols, int s_stride, bool h16, bool write_swiglu,
-                                       cudaStream_t stream) {
-  const int blocks_per_row = cols / k_block_elems;
-  const bool pdl_on = device_supports_pdl();
-  dispatch_bool(h16, write_swiglu, [&]<bool H16, bool WS>() {
-    if (blocks_per_row <= 256) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_activations_fast_kernel<H16, 256, 1, WS>, dim3(rows), dim3(256), 0,
-                                     stream, pdl_on, input, x, smooth_scale, swiglu_out, codes, packed_sfs, row_s2,
-                                     rows, cols, s_stride));
-    } else if (blocks_per_row <= 384) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_activations_fast_kernel<H16, 384, 1, WS>, dim3(rows), dim3(384), 0,
-                                     stream, pdl_on, input, x, smooth_scale, swiglu_out, codes, packed_sfs, row_s2,
-                                     rows, cols, s_stride));
-    } else if (blocks_per_row <= k_fast_threads) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_activations_fast_kernel<H16, k_fast_threads, 1, WS>, dim3(rows),
-                                     dim3(k_fast_threads), 0, stream, pdl_on, input, x, smooth_scale, swiglu_out, codes,
-                                     packed_sfs, row_s2, rows, cols, s_stride));
-    } else if (blocks_per_row <= 2 * k_fast_threads) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_activations_fast_kernel<H16, k_fast_threads, 2, WS>, dim3(rows),
-                                     dim3(k_fast_threads), 0, stream, pdl_on, input, x, smooth_scale, swiglu_out, codes,
-                                     packed_sfs, row_s2, rows, cols, s_stride));
-    } else {
-      dispatch_bool(input == Input::swiglu, [&]<bool Swiglu>() {
-        quantize_activations_slow_kernel<H16, Swiglu, WS><<<rows, k_quant_threads, 0, stream>>>(
-            x, smooth_scale, swiglu_out, codes, packed_sfs, row_s2, rows, cols, s_stride);
-      });
-    }
-  });
-}
-
-void launch_quantize_norm_nvfp4(const NormArgs& args, __nv_bfloat16* x, const __nv_bfloat16* smooth_scale,
-                                __nv_bfloat16* norm_out, int begin, int rows, std::uint8_t* codes,
-                                std::uint32_t* packed_sfs, float* row_s2, int cols, int s_stride, bool has_res,
-                                bool h16, bool write_norm, cudaStream_t stream) {
-  const int blocks_per_row = cols / k_block_elems;
-  const bool pdl_on = device_supports_pdl();
-  dispatch_bool(has_res, h16, write_norm, [&]<bool Res, bool H16, bool WN>() {
-    if (blocks_per_row <= 256) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_norm_fast_kernel<Res, H16, 256, 1, WN>, dim3(rows), dim3(256), 0, stream,
-                                     pdl_on, args, x, smooth_scale, norm_out, begin, rows, codes, packed_sfs, row_s2,
-                                     cols, s_stride));
-    } else if (blocks_per_row <= 384) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_norm_fast_kernel<Res, H16, 384, 1, WN>, dim3(rows), dim3(384), 0, stream,
-                                     pdl_on, args, x, smooth_scale, norm_out, begin, rows, codes, packed_sfs, row_s2,
-                                     cols, s_stride));
-    } else if (blocks_per_row <= k_fast_threads) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_norm_fast_kernel<Res, H16, k_fast_threads, 1, WN>, dim3(rows),
-                                     dim3(k_fast_threads), 0, stream, pdl_on, args, x, smooth_scale, norm_out, begin,
-                                     rows, codes, packed_sfs, row_s2, cols, s_stride));
-    } else if (blocks_per_row <= 2 * k_fast_threads) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_norm_fast_kernel<Res, H16, k_fast_threads, 2, WN>, dim3(rows),
-                                     dim3(k_fast_threads), 0, stream, pdl_on, args, x, smooth_scale, norm_out, begin,
-                                     rows, codes, packed_sfs, row_s2, cols, s_stride));
-    } else {
-      quantize_norm_slow_kernel<Res, H16, WN><<<rows, k_fast_threads, 0, stream>>>(
-          args, x, smooth_scale, norm_out, begin, rows, codes, packed_sfs, row_s2, cols, s_stride);
-    }
-  });
 }
 
 void dispatch_gemm(detail::EpilogueKind epilogue, const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate,
@@ -1738,44 +1079,32 @@ Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, const We
   __nv_bfloat16* swiglu_buf = nullptr;
   const Coded out = layout_coded(memory, input, rows, cols, w.hadamard, path, w.rank, &swiglu_buf);
   if (rows > 0) {
+#if defined(H3_HAVE_SM120_ARCH)
+    if (is_sm120_device()) {
+      detail::launch_quantize_120a(input, x, rows, cols, w, out, swiglu_buf, stream, path);
+      return out;
+    }
+#endif
     auto* codes = static_cast<std::uint8_t*>(const_cast<void*>(out.codes));
     auto* bs = const_cast<std::uint8_t*>(out.block_scale);
     const bool write_swiglu = (input == Input::swiglu && has_lora);
-    const bool fused_r32 = !is_a8 && input == Input::plain && has_lora && w.rank == k_default_rank &&
-                           (cols % 256) == 0 && cols <= 5376;
-    if (fused_r32) {
-      const int num_g = cols / 256;
-      const std::size_t smem_bytes =
-          std::size_t(8) * num_g * 32 * sizeof(uint4) + (4 * 8 * 64 + 2 * 32 * 64) * sizeof(__nv_bfloat16);
-      const bool pdl_on = device_supports_pdl();
-      NormArgs dummy{};
-      dispatch_bool(w.hadamard == k_block_elems, [&]<bool H16>() {
-        kernels::configure_smem<fused_nvfp4_lora_down_r32_smem_kernel<H16, false, false, false>>(int(smem_bytes));
-        CUDA_CHECK(kernels::pdl_launch(
-            fused_nvfp4_lora_down_r32_smem_kernel<H16, false, false, false>, dim3((rows + 7) / 8), dim3(256),
-            smem_bytes, stream, pdl_on, const_cast<__nv_bfloat16*>(x), w.smooth_scale, w.lora_down, codes,
-            reinterpret_cast<std::uint32_t*>(bs), const_cast<float*>(out.scale),
-            const_cast<__nv_bfloat16*>(out.lora_t), dummy, 0, rows, cols, out.scale_stride,
-            static_cast<__nv_bfloat16*>(nullptr)));
-      });
-    } else if (is_a8) {
+    if (is_a8) {
       dispatch_bool(w.hadamard == k_block_elems, write_swiglu, [&]<bool H16, bool WS>() {
         quantize_mxfp8_kernel<H16, WS><<<rows, k_fast_threads, 0, stream>>>(
             input, x, w.smooth_scale, swiglu_buf, codes, reinterpret_cast<std::uint16_t*>(bs), rows, cols,
             out.scale_stride);
       });
-      CUDA_CHECK(cudaGetLastError());
-      if (has_lora) {
-        project_lora_down(input == Input::swiglu ? swiglu_buf : x, w, rows, const_cast<__nv_bfloat16*>(out.lora_t), stream);
-      }
     } else {
-      launch_quantize_activations_nvfp4(input, x, w.smooth_scale, swiglu_buf, codes, reinterpret_cast<std::uint32_t*>(bs),
-                                        const_cast<float*>(out.scale), rows, cols, out.scale_stride,
-                                        w.hadamard == k_block_elems, write_swiglu, stream);
-      CUDA_CHECK(cudaGetLastError());
-      if (has_lora) {
-        project_lora_down(input == Input::swiglu ? swiglu_buf : x, w, rows, const_cast<__nv_bfloat16*>(out.lora_t), stream);
-      }
+      dispatch_bool(w.hadamard == k_block_elems, input == Input::swiglu, write_swiglu,
+                    [&]<bool H16, bool Swiglu, bool WS>() {
+                      quantize_activations_slow_kernel<H16, Swiglu, WS><<<rows, k_quant_threads, 0, stream>>>(
+                          x, w.smooth_scale, swiglu_buf, codes, reinterpret_cast<std::uint32_t*>(bs),
+                          const_cast<float*>(out.scale), rows, cols, out.scale_stride);
+                    });
+    }
+    CUDA_CHECK(cudaGetLastError());
+    if (has_lora) {
+      project_lora_down(input == Input::swiglu ? swiglu_buf : x, w, rows, const_cast<__nv_bfloat16*>(out.lora_t), stream);
     }
   }
   return out;
@@ -1828,38 +1157,31 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
   if (rows > 0) {
     NormArgs args{norm.weight, norm.eps, norm.shift, norm.scale, norm.residual ? norm.residual->gate : nullptr,
                   norm.residual ? norm.residual->y : nullptr, norm.stride, norm.count, norm.ranges, norm.row_mod};
+#if defined(H3_HAVE_SM120_ARCH)
+    if (is_sm120_device()) {
+      detail::launch_quantize_norm_120a(args, norm.residual.has_value(), x, begin, rows, cols, w, out, norm_out,
+                                        stream, path);
+      return out;
+    }
+#endif
     auto* codes = static_cast<std::uint8_t*>(const_cast<void*>(out.codes));
     auto* bs = const_cast<std::uint8_t*>(out.block_scale);
     const bool write_norm = (norm_out != nullptr);
-    if (fused_r32) {
-      const int num_g = cols / 256;
-      const std::size_t smem_bytes =
-          std::size_t(8) * num_g * 32 * sizeof(uint4) + (4 * 8 * 64 + 2 * 32 * 64) * sizeof(__nv_bfloat16);
-      const bool pdl_on = device_supports_pdl();
-      dispatch_bool(w.hadamard == k_block_elems, norm.residual.has_value(), write_norm, [&]<bool H16, bool Res, bool WN>() {
-        kernels::configure_smem<fused_nvfp4_lora_down_r32_smem_kernel<H16, true, Res, WN>>(int(smem_bytes));
-        CUDA_CHECK(kernels::pdl_launch(
-            fused_nvfp4_lora_down_r32_smem_kernel<H16, true, Res, WN>, dim3((rows + 7) / 8), dim3(256), smem_bytes,
-            stream, pdl_on, x, w.smooth_scale, w.lora_down, codes, reinterpret_cast<std::uint32_t*>(bs),
-            const_cast<float*>(out.scale), const_cast<__nv_bfloat16*>(out.lora_t), args, begin, rows, cols,
-            out.scale_stride, WN ? norm_out : static_cast<__nv_bfloat16*>(nullptr)));
-      });
-    } else if (is_a8) {
+    if (is_a8) {
       dispatch_bool(norm.residual.has_value(), w.hadamard == k_block_elems, write_norm, [&]<bool Res, bool H16, bool WN>() {
         quantize_norm_mxfp8_kernel<Res, H16, WN><<<rows, k_fast_threads, 0, stream>>>(
             args, x, w.smooth_scale, norm_out, begin, rows, codes, reinterpret_cast<std::uint16_t*>(bs), cols,
             out.scale_stride);
       });
-      CUDA_CHECK(cudaGetLastError());
-      if (has_lora) project_lora_down(norm_out, w, rows, const_cast<__nv_bfloat16*>(out.lora_t), stream);
     } else {
-      launch_quantize_norm_nvfp4(args, x, w.smooth_scale, norm_out, begin, rows, codes,
-                                 reinterpret_cast<std::uint32_t*>(bs), const_cast<float*>(out.scale), cols,
-                                 out.scale_stride, norm.residual.has_value(), w.hadamard == k_block_elems, write_norm,
-                                 stream);
-      CUDA_CHECK(cudaGetLastError());
-      if (has_lora) project_lora_down(norm_out, w, rows, const_cast<__nv_bfloat16*>(out.lora_t), stream);
+      dispatch_bool(norm.residual.has_value(), w.hadamard == k_block_elems, write_norm, [&]<bool Res, bool H16, bool WN>() {
+        quantize_norm_slow_kernel<Res, H16, WN><<<rows, k_fast_threads, 0, stream>>>(
+            args, x, w.smooth_scale, norm_out, begin, rows, codes, reinterpret_cast<std::uint32_t*>(bs),
+            const_cast<float*>(out.scale), cols, out.scale_stride);
+      });
     }
+    CUDA_CHECK(cudaGetLastError());
+    if (has_lora) project_lora_down(norm_out, w, rows, const_cast<__nv_bfloat16*>(out.lora_t), stream);
   }
   return out;
 }
