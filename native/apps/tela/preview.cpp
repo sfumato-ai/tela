@@ -53,16 +53,19 @@ std::uint8_t linear_to_srgb_u8(float x) {
 
 #ifdef _WIN32
 constexpr int k_stderr_fd = 2;
-volatile long g_hud_tty_fd = -1;
-bool g_cli_signals_installed = false;
+std::atomic<int> g_hud_tty_fd{-1};
+std::atomic<bool> g_cli_signals_installed{false};
 
 BOOL WINAPI win_ctrl_handler(DWORD ctrl) {
   if (ctrl != CTRL_C_EVENT && ctrl != CTRL_BREAK_EVENT) return FALSE;
-  if (const int fd = int(g_hud_tty_fd); fd >= 0) (void)::_write(fd, "\x1b[?25h\n", 7);
+  if (const int fd = g_hud_tty_fd.load(std::memory_order_relaxed); fd >= 0) (void)::_write(fd, "\x1b[?25h\n", 7);
   ::_exit(130);
 }
-void install_signal_handlers(int tty_fd) { g_hud_tty_fd = tty_fd; }
-void restore_signal_handlers() { g_hud_tty_fd = (g_cli_signals_installed && os::is_tty(k_stderr_fd)) ? k_stderr_fd : -1; }
+void install_signal_handlers(int tty_fd) { g_hud_tty_fd.store(tty_fd, std::memory_order_release); }
+void restore_signal_handlers() {
+  const int fd = (g_cli_signals_installed.load(std::memory_order_acquire) && os::is_tty(k_stderr_fd)) ? k_stderr_fd : -1;
+  g_hud_tty_fd.store(fd, std::memory_order_release);
+}
 void query_term_size(int, int& cols, int& rows) {
   CONSOLE_SCREEN_BUFFER_INFO csbi{};
   if (::GetConsoleScreenBufferInfo(::GetStdHandle(STD_ERROR_HANDLE), &csbi)) {
@@ -78,16 +81,18 @@ void query_term_size(int, int& cols, int& rows) {
 #define H3_OPEN_NULL() ::_open("NUL", _O_WRONLY)
 #else
 constexpr int k_stderr_fd = STDERR_FILENO;
-volatile sig_atomic_t g_hud_tty_fd = -1;
-bool g_cli_signals_installed = false;
+std::atomic<int> g_hud_tty_fd{-1};
+std::atomic<bool> g_cli_signals_installed{false};
+static_assert(std::atomic<int>::is_always_lock_free);
 
 void hud_signal_handler(int sig) {
-  if (const int fd = g_hud_tty_fd; fd >= 0) { const ssize_t r = ::write(fd, "\x1b[?25h\n", 7); (void)r; }
+  if (const int fd = g_hud_tty_fd.load(std::memory_order_relaxed); fd >= 0) { const ssize_t r = ::write(fd, "\x1b[?25h\n", 7); (void)r; }
   ::_exit(128 + sig);
 }
-void install_signal_handlers(int tty_fd) { g_hud_tty_fd = tty_fd; }
+void install_signal_handlers(int tty_fd) { g_hud_tty_fd.store(tty_fd, std::memory_order_release); }
 void restore_signal_handlers() {
-  g_hud_tty_fd = (g_cli_signals_installed && os::is_tty(k_stderr_fd)) ? k_stderr_fd : -1;
+  const int fd = (g_cli_signals_installed.load(std::memory_order_acquire) && os::is_tty(k_stderr_fd)) ? k_stderr_fd : -1;
+  g_hud_tty_fd.store(fd, std::memory_order_release);
 }
 void query_term_size(int fd, int& cols, int& rows) {
   struct winsize ws {};
@@ -536,7 +541,7 @@ std::string format_hud(const HudSnapshot& s, const std::uint8_t* preview_rgb,
 }
 
 void install_cli_signal_handlers() {
-  g_hud_tty_fd = os::is_tty(k_stderr_fd) ? k_stderr_fd : -1;
+  g_hud_tty_fd.store(os::is_tty(k_stderr_fd) ? k_stderr_fd : -1, std::memory_order_release);
 #ifdef _WIN32
   ::SetConsoleCtrlHandler(win_ctrl_handler, TRUE);
 #else
@@ -546,7 +551,7 @@ void install_cli_signal_handlers() {
   ::sigaction(SIGINT, &sa, nullptr);
   ::sigaction(SIGTERM, &sa, nullptr);
 #endif
-  g_cli_signals_installed = true;
+  g_cli_signals_installed.store(true, std::memory_order_release);
 }
 
 void PreviewHud::set_output_name(std::string output_name) {
@@ -607,13 +612,20 @@ void PreviewHud::sync_stream() {
 }
 
 void PreviewHud::clear_cal_line() {
-  if (has_cal_line_) { write_tty("\r\x1b[K"); has_cal_line_ = false; }
+  bool had = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    had = std::exchange(has_cal_line_, false);
+  }
+  if (had) write_tty("\r\x1b[K");
 }
 
 void PreviewHud::reset_grid_locked(int video_w, int video_h) {
   grid_ = fit_preview_grid(video_w, video_h, term_cols_, term_rows_);
+  ++grid_gen_;
   has_grid_ = true, has_decoded_rgb_ = false;
   decoded_preview_rgb_.clear(), kitty_apc_.clear(), preview_frames_.clear();
+  anim_idx_ = 0;
   preview_rgb_ = make_placeholder_rgb(grid_.px_w(), grid_.px_h());
 }
 
@@ -643,7 +655,10 @@ void PreviewHud::refresh_vram() {
 }
 
 void PreviewHud::start_worker() {
-  if (!running_) { running_ = true; worker_ = std::thread([this] { worker_loop(); }); }
+  std::lock_guard<std::mutex> lock(mu_);
+  if (running_) return;
+  running_ = true;
+  worker_ = std::thread([this] { worker_loop(); });
 }
 
 void PreviewHud::stop_worker() {
@@ -653,7 +668,10 @@ void PreviewHud::stop_worker() {
 }
 
 void PreviewHud::write_tty(std::string_view data) {
-  if (!data.empty()) { const std::size_t n = std::fwrite(data.data(), 1, data.size(), tty_ ? tty_ : stderr); (void)n; }
+  if (data.empty()) return;
+  std::lock_guard<std::mutex> lock(tty_mu_);
+  const std::size_t n = std::fwrite(data.data(), 1, data.size(), tty_ ? tty_ : stderr);
+  (void)n;
 }
 
 void PreviewHud::restore_terminal() {
@@ -670,8 +688,7 @@ void PreviewHud::restore_terminal() {
 }
 
 void PreviewHud::finish() {
-  if (is_finished_) return;
-  is_finished_ = true;
+  if (is_finished_.exchange(true, std::memory_order_acq_rel)) return;
   sync_stream();
   stop_worker();
   restore_terminal();
@@ -718,16 +735,19 @@ void PreviewHud::apply_common_locked(const h3_progress_event& ev) {
 }
 
 void PreviewHud::on_calibrate(const h3_progress_event& ev) {
-  std::lock_guard<std::mutex> lock(mu_);
-  apply_common_locked(ev);
-  snap_.phase = HudPhase::calibrate, snap_.block = ev.block;
-  if (ev.blocks > 0) snap_.blocks = ev.blocks;
-  snap_.calibrate_label = ev.label ? ev.label : "";
-  snap_.stage_elapsed_s = ev.stage_ms > 0.0 ? ev.stage_ms / 1000.0 : elapsed_sec(render_t0_);
-  std::string line = format_calibrate_line(snap_.block, snap_.blocks, snap_.stage_elapsed_s, snap_.calibrate_label, true, 24);
-  if (term_cols_ > 0) line = clip_ansi(line, term_cols_);
+  std::string line;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    apply_common_locked(ev);
+    snap_.phase = HudPhase::calibrate, snap_.block = ev.block;
+    if (ev.blocks > 0) snap_.blocks = ev.blocks;
+    snap_.calibrate_label = ev.label ? ev.label : "";
+    snap_.stage_elapsed_s = ev.stage_ms > 0.0 ? ev.stage_ms / 1000.0 : elapsed_sec(render_t0_);
+    line = format_calibrate_line(snap_.block, snap_.blocks, snap_.stage_elapsed_s, snap_.calibrate_label, true, 24);
+    if (term_cols_ > 0) line = clip_ansi(line, term_cols_);
+    has_cal_line_ = true;
+  }
   write_tty("\r" + line + "\x1b[K");
-  has_cal_line_ = true;
 }
 
 void PreviewHud::on_stage_start(const h3_progress_event& ev, bool is_encode) {
@@ -790,8 +810,14 @@ void PreviewHud::on_step_x0(const h3_progress_event& ev) {
     ensure_buffers(ev.video_h, ev.video_w, nframes);
     const std::size_t hw = std::size_t(ev.video_h) * std::size_t(ev.video_w), frame_floats = 24u * hw;
     const int wi = next_write_buf_;
-    float* dst = pinned_ptr(wi);
-    if (dst && pinned_floats_ >= std::size_t(nframes) * frame_floats) {
+    float* dst = nullptr;
+    std::size_t cap_floats = 0;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      dst = pinned_ptr(wi);
+      cap_floats = pinned_floats_;
+    }
+    if (dst && cap_floats >= std::size_t(nframes) * frame_floats) {
       next_write_buf_ = 1 - wi;
       const StepReady ready{this, wi, ev.step, ev.steps, nframes, ev.video_h, ev.video_w,
                             ev.stage_ms, ev.dit_ms, ev.step_tflops};
@@ -889,12 +915,12 @@ void PreviewHud::on_done(const h3_progress_event& ev) {
     if (kitty_enabled_ && !kitty_apc_.empty()) write_tty(std::format("\x1b[{}A\r{}\x1b[{}B\r", grid_.rows, kitty_apc_, grid_.rows));
     has_drawn_ = true;
   }
-  is_finished_ = true;
+  is_finished_.store(true, std::memory_order_release);
   restore_terminal();
 }
 
 void PreviewHud::on_event(const h3_progress_event& ev) {
-  if (is_finished_) return;
+  if (is_finished_.load(std::memory_order_acquire)) return;
   switch (ev.stage) {
     case H3_STAGE_CALIBRATE: on_calibrate(ev); break;
     case H3_STAGE_ENCODE_START: on_stage_start(ev, true); break;
@@ -934,55 +960,72 @@ void PreviewHud::on_event(const h3_progress_event& ev) {
 
 void PreviewHud::worker_loop() {
   std::vector<float> local_z0;
-  std::vector<std::uint8_t> full_rgb, placeholder, decoded;
+  std::vector<std::uint8_t> full_rgb, frame_rgb;
   constexpr auto k_anim_period = std::chrono::milliseconds(220);
-  last_anim_t_ = Clock::now();
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    last_anim_t_ = Clock::now();
+  }
   while (true) {
     HudSnapshot snap;
     PreviewGrid g;
-    bool need_project = false, use_decoded = false, anim_tick = false;
+    std::uint64_t ggen = 0;
+    bool need_project = false, is_redraw = false;
     int lh = 0, lw = 0, lframes = 0;
     {
       std::unique_lock<std::mutex> lock(mu_);
       cv_.wait_for(lock, std::chrono::milliseconds(80), [&] { return !running_ || dirty_; });
       if (!running_) break;
-      anim_tick = !has_decoded_rgb_ && preview_frames_.size() > 1 && (Clock::now() - last_anim_t_ >= k_anim_period);
+      const bool anim_tick =
+          !has_decoded_rgb_ && preview_frames_.size() > 1 && (Clock::now() - last_anim_t_ >= k_anim_period);
       const bool periodic = (snap_.phase == HudPhase::encode || snap_.phase == HudPhase::decode);
       if (!dirty_ && !periodic && !anim_tick) continue;
-      dirty_ = false, snap = snap_, g = grid_;
+      dirty_ = false, snap = snap_, g = grid_, ggen = grid_gen_, is_redraw = has_drawn_;
       snap.elapsed_s = elapsed_sec(render_t0_), snap.stage_elapsed_s = elapsed_sec(stage_t0_);
       if (has_decoded_rgb_ && !decoded_preview_rgb_.empty()) {
-        decoded = decoded_preview_rgb_, use_decoded = true;
+        frame_rgb = decoded_preview_rgb_;
       } else if (has_latent_ && latent_dirty_ && pinned_ptr(active_buf_) && latent_frames_ > 0) {
         const std::size_t floats = std::size_t(latent_frames_) * 24u * std::size_t(latent_h_) * std::size_t(latent_w_);
         local_z0.resize(floats);
         std::memcpy(local_z0.data(), pinned_ptr(active_buf_), floats * sizeof(float));
         lh = latent_h_, lw = latent_w_, lframes = latent_frames_, latent_dirty_ = false, need_project = true;
-      } else if (preview_frames_.empty()) {
-        placeholder = preview_rgb_;
-      }
-    }
-    if (!use_decoded) {
-      if (need_project) {
-        const std::size_t ffloats = 24u * std::size_t(lh) * std::size_t(lw);
-        const std::size_t px_bytes = std::size_t(g.px_w()) * std::size_t(g.px_h()) * 3;
-        full_rgb.resize(std::size_t(lh) * std::size_t(lw) * 3);
-        preview_frames_.resize(std::size_t(lframes));
-        for (int fi = 0; fi < lframes; ++fi) {
-          project_latent_rgb(local_z0.data() + std::size_t(fi) * ffloats, lh, lw, full_rgb.data());
-          preview_frames_[std::size_t(fi)].resize(px_bytes);
-          resize_rgb(full_rgb.data(), lw, lh, preview_frames_[std::size_t(fi)].data(), g.px_w(), g.px_h());
+      } else if (!preview_frames_.empty()) {
+        if (anim_tick && preview_frames_.size() > 1) {
+          anim_idx_ = (anim_idx_ + 1) % preview_frames_.size();
+          last_anim_t_ = Clock::now();
         }
         if (anim_idx_ >= preview_frames_.size()) anim_idx_ = 0;
-        last_anim_t_ = Clock::now();
-      } else if (anim_tick && preview_frames_.size() > 1) {
-        anim_idx_ = (anim_idx_ + 1) % preview_frames_.size(), last_anim_t_ = Clock::now();
+        frame_rgb = preview_frames_[anim_idx_];
+      } else {
+        frame_rgb = preview_rgb_;
       }
     }
-    const std::uint8_t* rgb_ptr = use_decoded ? decoded.data()
-                                              : (preview_frames_.empty() ? placeholder.data() : preview_frames_[anim_idx_].data());
-    write_tty(format_hud(snap, rgb_ptr, g.rows, g.cols, term_cols_, has_drawn_));
-    has_drawn_ = true;
+    if (need_project) {
+      const std::size_t ffloats = 24u * std::size_t(lh) * std::size_t(lw);
+      const std::size_t px_bytes = std::size_t(g.px_w()) * std::size_t(g.px_h()) * 3;
+      full_rgb.resize(std::size_t(lh) * std::size_t(lw) * 3);
+      std::vector<std::vector<std::uint8_t>> projected(static_cast<std::size_t>(lframes));
+      for (int fi = 0; fi < lframes; ++fi) {
+        project_latent_rgb(local_z0.data() + std::size_t(fi) * ffloats, lh, lw, full_rgb.data());
+        projected[std::size_t(fi)].resize(px_bytes);
+        resize_rgb(full_rgb.data(), lw, lh, projected[std::size_t(fi)].data(), g.px_w(), g.px_h());
+      }
+      std::lock_guard<std::mutex> lock(mu_);
+      if (grid_gen_ == ggen) {
+        preview_frames_ = std::move(projected);
+        if (anim_idx_ >= preview_frames_.size()) anim_idx_ = 0;
+        last_anim_t_ = Clock::now();
+        frame_rgb = preview_frames_[anim_idx_];
+      } else {
+        g = grid_;
+        frame_rgb = preview_rgb_;
+      }
+    }
+    write_tty(format_hud(snap, frame_rgb.data(), g.rows, g.cols, term_cols_, is_redraw));
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      has_drawn_ = true;
+    }
   }
 }
 

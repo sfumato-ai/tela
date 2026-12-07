@@ -285,16 +285,20 @@ struct Codecs::Impl {
   }
 
   bool can_keep_resident() const {
-    if (!is_preload_codecs || (vram_budget > 0 && vram_budget <= ResidencyPolicy::k_tight_vram)) return false;
+    bool preload = false;
+    std::size_t budget = 0;
+    bool any_resident = false;
+    {
+      std::lock_guard<std::mutex> lock(state_mu);
+      preload = is_preload_codecs;
+      budget = vram_budget;
+      any_resident = text || video_enc || video_dec || image_dec || audio || audio_dec;
+    }
+    if (!preload || (budget > 0 && budget <= ResidencyPolicy::k_tight_vram)) return false;
     const os::HostMemInfo mem = os::host_mem_info();
     const std::size_t avail = mem.effective_available_bytes();
     const std::size_t total = mem.total_bytes;
     if (total == 0) return true;
-    bool any_resident = false;
-    {
-      std::lock_guard<std::mutex> lock(state_mu);
-      any_resident = text || video_enc || video_dec || image_dec || audio || audio_dec;
-    }
     const bool text_is_w4 = paths.text_precision == text_encoder::WeightPrecision::int4 ||
                             paths.text_precision == text_encoder::WeightPrecision::w4a8 ||
                             text_encoder::is_nvfp4_precision(paths.text_precision);
@@ -409,10 +413,10 @@ struct Codecs::Impl {
 
   void apply_budget(std::size_t budget, bool preload) {
     cancel_and_drain();
-    vram_budget = budget;
-    is_preload_codecs = preload;
     {
       std::lock_guard<std::mutex> lock(state_mu);
+      vram_budget = budget;
+      is_preload_codecs = preload;
       if (text) text_encoder::set_vram_budget(*text, vram_budget);
       if (video_enc) video_enc->set_vram_budget(vram_budget);
       if (video_dec) video_dec->set_vram_budget(vram_budget);
@@ -435,7 +439,11 @@ struct Codecs::Impl {
 bool Codecs::should_overlap_encode() const {
   if (gpu::is_paced()) return false;
   if (!impl_->has_resident_text()) return false;
-  const std::size_t budget = impl_->vram_budget;
+  std::size_t budget = 0;
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mu);
+    budget = impl_->vram_budget;
+  }
   if (budget > 0 && budget < ResidencyPolicy::k_overlap_min_vram) return false;
   std::size_t free_b = 0, total_b = 0;
   if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void)cudaGetLastError(); return false; }
@@ -989,11 +997,15 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
         }
         return res;
       });
+  std::shared_ptr<std::atomic<bool>> prev_cancel;
+  std::optional<std::future<Impl::PrefetchResult>> prev_fut;
   {
     std::lock_guard<std::mutex> lock(impl_->state_mu);
-    impl_->prefetch_cancel = std::move(cancel);
-    impl_->prefetch_fut = std::move(fut);
+    prev_cancel = std::exchange(impl_->prefetch_cancel, std::move(cancel));
+    prev_fut = std::exchange(impl_->prefetch_fut, std::move(fut));
   }
+  if (prev_cancel) prev_cancel->store(true, std::memory_order_release);
+  drain_future(prev_fut);
   return PrefetchGuard(this);
 }
 
