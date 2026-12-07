@@ -7,6 +7,7 @@
 #include "core/parse.h"
 #include "core/perf.h"
 #include "engine/media.h"
+#include "gpu/profile.h"
 
 #include <cuda_runtime.h>
 
@@ -22,18 +23,6 @@ namespace h3::engine {
 namespace {
 
 namespace fs = std::filesystem;
-
-std::string short_gpu_name(int device) {
-  cudaDeviceProp props{};
-  CUDA_CHECK(cudaGetDeviceProperties(&props, device));
-  return parse::clean_gpu_name(props.name);
-}
-
-bool has_fp4_device(int device) noexcept {
-  cudaDeviceProp prop{};
-  return cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
-         (prop.major * 10 + prop.minor == 120 || prop.major * 10 + prop.minor == 121);
-}
 
 Options parse_with_auto_preset(const char* const* pairs, int count, const Options& base, bool allow_auto_preset) {
   if (count < 0 || (count > 0 && !pairs))
@@ -75,7 +64,7 @@ fs::path resolve_checkpoint(const Options& opts, const Family* prefer_family) {
   if (!opts.checkpoint.empty()) {
     return parse::resolve_model(opts.checkpoint, "diffusion_models", roots, "checkpoint");
   }
-  const bool fp4 = has_fp4_device(opts.device);
+  const bool fp4 = gpu::has_fp4_device(opts.device);
   if (prefer_family && prefer_family->find_default_ckpt) {
     if (const fs::path p = prefer_family->find_default_ckpt(roots, fp4); !p.empty()) return p;
   }
@@ -97,7 +86,7 @@ void recreate_stream_on_device(h3_engine& e, int to_device) {
     e.stream = nullptr;
   }
   select_device(to_device);
-  e.gpu_name = short_gpu_name(to_device);
+  e.gpu_name = gpu::device_name(to_device);
   CUDA_CHECK(cudaStreamCreate(&e.stream));
 }
 

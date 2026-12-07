@@ -697,17 +697,6 @@ void dispatch_gemm_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate 
   CUDA_CHECK(cudaGetLastError());
 }
 
-template <EpilogueKind Epilogue, int GroupSize>
-void dispatch_gemm_group(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
-  if constexpr (Epilogue != EpilogueKind::DualSwiGLU) {
-    if (w.bias != nullptr) {
-      dispatch_gemm_impl<Epilogue, GroupSize, true>(x, w, y, gate, stream);
-      return;
-    }
-  }
-  dispatch_gemm_impl<Epilogue, GroupSize, false>(x, w, y, gate, stream);
-}
-
 }
 
 namespace detail {
@@ -730,13 +719,15 @@ void launch_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, c
     return;
   }
   const int grp = validate_gemm_args<Epilogue>(x, w, "int4 gemm");
-  if (grp == 256) {
-    if constexpr (Epilogue != EpilogueKind::DualSwiGLU) { if (w.bias != nullptr) { dispatch_gemm_256<Epilogue, true>(x, w, y, gate, stream); return; } }
-    dispatch_gemm_256<Epilogue, false>(x, w, y, gate, stream);
-  } else if (grp == 128)
-    dispatch_gemm_group<Epilogue, 128>(x, w, y, gate, stream);
-  else
-    dispatch_gemm_group<Epilogue, 64>(x, w, y, gate, stream);
+  auto run_bias = [&]<bool HasBias>() {
+    if (grp == 256) dispatch_gemm_256<Epilogue, HasBias>(x, w, y, gate, stream);
+    else if (grp == 128) dispatch_gemm_impl<Epilogue, 128, HasBias>(x, w, y, gate, stream);
+    else dispatch_gemm_impl<Epilogue, 64, HasBias>(x, w, y, gate, stream);
+  };
+  if constexpr (Epilogue != EpilogueKind::DualSwiGLU) {
+    if (w.bias != nullptr) { run_bias.template operator()<true>(); return; }
+  }
+  run_bias.template operator()<false>();
 }
 
 template void launch_gemm<EpilogueKind::Plain>(const Coded&, const Weight&, __nv_bfloat16*, Gate, cudaStream_t);

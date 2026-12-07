@@ -57,6 +57,8 @@ struct Profile {
 };
 
 Facts read(int device);
+std::string device_name(int device);
+bool has_fp4_device(int device) noexcept;
 double dram_peak_gbps(int mem_clock_khz, int bus_bits, bool is_integrated) noexcept;
 attn::Device device(const Facts& facts);
 Profile pick(const Facts& facts, const Overrides& overrides);

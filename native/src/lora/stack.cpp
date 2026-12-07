@@ -99,33 +99,42 @@ struct BranchGroup {
   std::vector<BranchItem> items;
 };
 
-std::vector<BranchGroup> collect_branch_groups(const Stack& stack, std::string_view key) {
-  std::vector<BranchGroup> groups;
+template <class Fn>
+void for_each_factor(const Stack& stack, Apply apply, std::string_view key, Fn&& fn) {
   auto it = stack.by_target.find(std::string(key));
   if (it == stack.by_target.end() && !key.starts_with(dm_prefix))
     it = stack.by_target.find(std::string(dm_prefix) + std::string(key));
-  if (it == stack.by_target.end()) return groups;
+  if (it == stack.by_target.end()) return;
   for (const StackEntry& entry : it->second) {
-    if (stack.files[entry.file_idx].apply != Apply::branch) continue;
+    if (stack.files[entry.file_idx].apply != apply) continue;
     const Safetensors& map = stack.maps[entry.file_idx];
     const std::string a_name = entry.stem + std::string(entry.down_suffix);
     const std::string b_name = entry.stem + std::string(entry.up_suffix);
     const std::string alpha_name = entry.stem + std::string(alpha_suffix);
     const TensorView &a = map.at(a_name), &b = map.at(b_name);
-    const int rank = int(a.shape[0]);
+    const int rank = int(a.shape[0]), pad_r = padded_rank(apply, rank);
     double alpha = double(rank);
     if (map.has(alpha_name)) alpha = read_alpha(map, alpha_name);
     else if (const auto meta = metadata_alpha(map, stack.files[entry.file_idx].path)) alpha = *meta;
     const float scale = float(double(stack.files[entry.file_idx].strength) * (alpha / double(rank)));
-    if (scale == 0.f) continue;
-    const int out_rows = int(b.shape[0]), in_cols = int(a.shape[1]);
-    BranchGroup* grp = nullptr;
-    for (BranchGroup& g : groups) {
-      if (g.row_offset == entry.row_offset && g.out_rows == out_rows) { grp = &g; break; }
-    }
-    if (!grp) grp = &groups.emplace_back(BranchGroup{entry.row_offset, out_rows, in_cols, 0, {}});
-    grp->items.push_back({&map, &entry, a_name, b_name, &a, &b, rank, scale});
+    fn(map, entry, a_name, a, b_name, b, pad_r, scale);
   }
+}
+
+std::vector<BranchGroup> collect_branch_groups(const Stack& stack, std::string_view key) {
+  std::vector<BranchGroup> groups;
+  for_each_factor(stack, Apply::branch, key,
+                  [&](const Safetensors& map, const StackEntry& entry, const std::string& a_name, const TensorView& a,
+                      const std::string& b_name, const TensorView& b, int, float scale) {
+                    if (scale == 0.f) return;
+                    const int rank = int(a.shape[0]), out_rows = int(b.shape[0]), in_cols = int(a.shape[1]);
+                    BranchGroup* grp = nullptr;
+                    for (BranchGroup& g : groups) {
+                      if (g.row_offset == entry.row_offset && g.out_rows == out_rows) { grp = &g; break; }
+                    }
+                    if (!grp) grp = &groups.emplace_back(BranchGroup{entry.row_offset, out_rows, in_cols, 0, {}});
+                    grp->items.push_back({&map, &entry, a_name, b_name, &a, &b, rank, scale});
+                  });
   for (BranchGroup& g : groups) {
     int total_r = 0;
     for (const BranchItem& item : g.items) total_r += item.raw_rank;
@@ -211,28 +220,6 @@ std::vector<__nv_bfloat16> read_factor_host(const Safetensors& map, const std::s
     std::rotate(conv.begin(), conv.begin() + half, conv.begin() + total);
   }
   return conv;
-}
-
-template <class Fn>
-void for_each_factor(const Stack& stack, Apply apply, std::string_view key, Fn&& fn) {
-  auto it = stack.by_target.find(std::string(key));
-  if (it == stack.by_target.end() && !key.starts_with(dm_prefix))
-    it = stack.by_target.find(std::string(dm_prefix) + std::string(key));
-  if (it == stack.by_target.end()) return;
-  for (const StackEntry& entry : it->second) {
-    if (stack.files[entry.file_idx].apply != apply) continue;
-    const Safetensors& map = stack.maps[entry.file_idx];
-    const std::string a_name = entry.stem + std::string(entry.down_suffix);
-    const std::string b_name = entry.stem + std::string(entry.up_suffix);
-    const std::string alpha_name = entry.stem + std::string(alpha_suffix);
-    const TensorView &a = map.at(a_name), &b = map.at(b_name);
-    const int rank = int(a.shape[0]), pad_r = padded_rank(apply, rank);
-    double alpha = double(rank);
-    if (map.has(alpha_name)) alpha = read_alpha(map, alpha_name);
-    else if (const auto meta = metadata_alpha(map, stack.files[entry.file_idx].path)) alpha = *meta;
-    const float scale = float(double(stack.files[entry.file_idx].strength) * (alpha / double(rank)));
-    fn(map, entry, a_name, a, b_name, b, pad_r, scale);
-  }
 }
 
 const Linear* find_linear(const std::unordered_map<std::string, const Linear*>& by_key, std::string_view key) {

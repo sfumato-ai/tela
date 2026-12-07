@@ -75,12 +75,6 @@ std::string meta_quant_name(const gpu::Precision& p) {
   return p.weights == linear::Format::int8 ? "int8" : parse::ascii_lower(model::quant_label(p));
 }
 
-std::string short_gpu_name(int device) {
-  cudaDeviceProp props{};
-  CUDA_CHECK(cudaGetDeviceProperties(&props, device));
-  return parse::clean_gpu_name(props.name);
-}
-
 bool same_file_path(const fs::path& a, const fs::path& b) {
   if (a == b) return true;
   std::error_code ec;
@@ -232,9 +226,7 @@ void build_default_knots(model::Options& options) {
 model::Options resolve_h3_options(model::Options options) {
   engine::apply_env_defaults(options);
   const auto roots = parse::model_search_roots(options.has_explicit_models ? options.models : fs::path{});
-  cudaDeviceProp prop{};
-  const bool has_fp4 = cudaGetDeviceProperties(&prop, options.device) == cudaSuccess &&
-                       (prop.major * 10 + prop.minor == 120 || prop.major * 10 + prop.minor == 121);
+  const bool has_fp4 = gpu::has_fp4_device(options.device);
   if (options.checkpoint.empty() && !options.pack.is_remake)
     options.checkpoint = model::find_default_checkpoint(roots, has_fp4);
   if (options.checkpoint.empty())
@@ -565,7 +557,7 @@ class H3Pipeline final : public engine::Pipeline {
     bool replaced_plan = false, started_rebranch = false;
 
     try {
-      gpu_name_ = short_gpu_name(next.device);
+      gpu_name_ = gpu::device_name(next.device);
       model_.profile = profile;
       if (device_changed) {
         release_resources(stream);

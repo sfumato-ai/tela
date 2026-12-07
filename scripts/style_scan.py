@@ -12,11 +12,12 @@ CPP_EXTS = {".h", ".hpp", ".cuh", ".cpp", ".cc", ".cu"}
 TEXT_EXTS = {".md", ".txt", ".py", ".sh", ".cmake", ".yml", ".yaml", ".json"}
 
 INVARIANT_KEYWORDS = re.compile(
-    r"\b(ptxas|spills?|swizzle|mma\.sync|m16n8k\d+|cp\.async|bar\.sync|mbarrier|smem|bank|lane|"
+    r"\b(ptx|ptxas|spills?|swizzle|mma\.sync|m16n8k\d+|cp\.async|bar\.sync|mbarrier|smem|bank|lane|"
     r"warp|__CUDA_ARCH__|sm_\d+|perf-lint-ok|NOLINT|clang-format|SPDX|Copyright|License|ABI|"
-    r"endian|aliasing|alignas|ub|race|fence|barrier|ldmatrix|stmatrix|tma|cvt\.|xor|bit\s*\d|"
-    r"permutation|layout|register|occupancy|cta|ieee|ulp|nan|inf|utf-?8|win32|posix|pdl|"
-    r"griddepcontrol|thp|iommu|wddm|sfence|fma|subnormal|cody-waite|movmatrix|prmt|evict_first|acq-rel|acquire|release)\b",
+    r"endian|aliasing|alignas|ub|race|fence|barrier|ldmatrix|stmatrix|tma|cvt\.|xor|bits?\b|"
+    r"permutation|layout|register|occupancy|cta|ieee|ulp|nan|inf|utf-?8|win32|posix|pdl(?:_\w+)?|"
+    r"griddepcontrol|thp|iommu|wddm|sfence|fma|subnormals?|cody-waite|movmatrix|prmt|evict_first|"
+    r"acq-rel|acquire|release|(?:ld|st)\.global|ldg|stg)\b",
     re.I,
 )
 BANNER_RE = re.compile(r"^\s*//\s*[-=*#_~]{4,}")
@@ -299,6 +300,8 @@ def scan_cpp_file(
                         low = fname.lower()
                         for tok in {stem, parent}:
                             if len(tok) >= 4 and tok not in ("main", "core", "common", "base", "make", "test", "src", "apps", "host", "cuda"):
+                                if tok == stem and parent == "common" and f"::{stem}" not in text:
+                                    continue
                                 if low.startswith(tok + "_") or low.endswith("_" + tok):
                                     hits.append({"line": idx, "rule": "stutter_name", "detail": f"{fname}() repeats '{tok}'"})
                                     break

@@ -14,15 +14,7 @@
 namespace h3::linear::nvfp4::detail {
 namespace {
 
-__device__ __forceinline__ float fast_rcp_f32(float x) {
-#if defined(__CUDA_ARCH__)
-  float out;
-  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x));
-  return out;
-#else
-  return 1.0f / x;
-#endif
-}
+using int4::detail::rcp_approx;
 
 __device__ __forceinline__ void pack_block16_e2m1(const float (&v)[16], std::uint8_t sf_code, float s2,
                                                   std::uint8_t* codes_dst) {
@@ -73,19 +65,7 @@ __device__ __forceinline__ uint2 encode_block16_e2m1_mse(const float (&v)[16], s
 
 __device__ __forceinline__ std::uint8_t quantize_block16_4over6(const float (&v)[16], float s2,
                                                                 std::uint8_t* codes_dst) {
-  const float blk_max = block16_amax(v);
-  const std::uint8_t sf6 = encode_ue4m3(blk_max / (k_e2m1_max * s2));
-  const std::uint8_t sf4 = encode_ue4m3(blk_max / (4.0f * s2));
-  if (sf4 == sf6) {
-    pack_block16_e2m1(v, sf6, s2, codes_dst);
-    return sf6;
-  }
-  float mse6 = 0.0f, mse4 = 0.0f;
-  const uint2 pk6 = encode_block16_e2m1_mse(v, sf6, s2, mse6);
-  const uint2 pk4 = encode_block16_e2m1_mse(v, sf4, s2, mse4);
-  const bool use4 = mse4 < mse6;
-  l2::store_u32x2_cs(codes_dst, use4 ? pk4 : pk6);
-  return use4 ? sf4 : sf6;
+  return quantize_block16_4over6_with(v, s2, codes_dst, pack_block16_e2m1, encode_block16_e2m1_mse);
 }
 
 __device__ __forceinline__ void store_packed_sf2_from16(std::uint8_t sf_code, int b16, int k64_blocks2, int row,
@@ -110,8 +90,8 @@ __device__ __forceinline__ void apply_smooth_hadamard16(float (&a)[8], float (&c
     unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col + 8)), s1);
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-      a[j] *= fast_rcp_f32(s0[j]);
-      c[j] *= fast_rcp_f32(s1[j]);
+      a[j] *= rcp_approx(s0[j]);
+      c[j] *= rcp_approx(s1[j]);
     }
   }
 #pragma unroll
@@ -340,7 +320,7 @@ __device__ __forceinline__ void norm_raw16(const NormArgs& a, const NormRow& nr,
       float sv[8];
       unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + c)), sv);
 #pragma unroll
-      for (int k = 0; k < 8; ++k) hv[k] *= fast_rcp_f32(sv[k]);
+      for (int k = 0; k < 8; ++k) hv[k] *= rcp_approx(sv[k]);
     }
 #pragma unroll
     for (int k = 0; k < 8; ++k) v[h * 8 + k] = hv[k];
@@ -702,7 +682,7 @@ __global__ void __launch_bounds__(256, 1)
           float sm[8];
           unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col)), sm);
 #pragma unroll
-          for (int j = 0; j < 8; ++j) vf[j] *= fast_rcp_f32(sm[j]);
+          for (int j = 0; j < 8; ++j) vf[j] *= rcp_approx(sm[j]);
         }
 #pragma unroll
         for (int j = 0; j < 8; ++j) row_max = fmaxf(row_max, fabsf(vf[j]));
@@ -809,6 +789,16 @@ __global__ void __launch_bounds__(256, 1)
   }
 }
 
+template <class FastFn, class SlowFn>
+void dispatch_bpr_fast_120a(int bpr, FastFn&& fast_fn, SlowFn&& slow_fn) {
+  if (bpr <= 256) fast_fn.template operator()<256, 1>();
+  else if (bpr <= 352) fast_fn.template operator()<352, 1>();
+  else if (bpr <= k_fast_threads) fast_fn.template operator()<k_fast_threads, 1>();
+  else if (bpr <= 896) fast_fn.template operator()<448, 2>();
+  else if (bpr <= 2 * k_fast_threads) fast_fn.template operator()<k_fast_threads, 2>();
+  else slow_fn();
+}
+
 }
 
 void launch_quantize_120a(Input input, const __nv_bfloat16* x, int rows, int cols, const Weight& w, const Coded& out,
@@ -853,33 +843,20 @@ void launch_quantize_120a(Input input, const __nv_bfloat16* x, int rows, int col
   auto* bs_u32 = reinterpret_cast<std::uint32_t*>(bs);
   auto* row_s2 = const_cast<float*>(out.scale);
   dispatch_bool(h16, write_swiglu, [&]<bool H16, bool WS>() {
-    if (blocks_per_row <= 256) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_activations_fast_120a_kernel<H16, 256, 1, WS>, dim3(rows), dim3(256), 0,
-                                     stream, true, input, x, w.smooth_scale, swiglu_buf, codes, bs_u32, row_s2, rows,
-                                     cols, out.scale_stride));
-    } else if (blocks_per_row <= 352) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_activations_fast_120a_kernel<H16, 352, 1, WS>, dim3(rows), dim3(352), 0,
-                                     stream, true, input, x, w.smooth_scale, swiglu_buf, codes, bs_u32, row_s2, rows,
-                                     cols, out.scale_stride));
-    } else if (blocks_per_row <= k_fast_threads) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_activations_fast_120a_kernel<H16, k_fast_threads, 1, WS>, dim3(rows),
-                                     dim3(k_fast_threads), 0, stream, true, input, x, w.smooth_scale, swiglu_buf, codes,
-                                     bs_u32, row_s2, rows, cols, out.scale_stride));
-    } else if (blocks_per_row <= 896) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_activations_fast_120a_kernel<H16, 448, 2, WS>, dim3(rows), dim3(448), 0,
-                                     stream, true, input, x, w.smooth_scale, swiglu_buf, codes, bs_u32, row_s2, rows,
-                                     cols, out.scale_stride));
-    } else if (blocks_per_row <= 2 * k_fast_threads) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_activations_fast_120a_kernel<H16, k_fast_threads, 2, WS>, dim3(rows),
-                                     dim3(k_fast_threads), 0, stream, true, input, x, w.smooth_scale, swiglu_buf, codes,
-                                     bs_u32, row_s2, rows, cols, out.scale_stride));
-    } else {
-      dispatch_bool(input == Input::swiglu, [&]<bool Swiglu>() {
-        CUDA_CHECK(kernels::pdl_launch(quantize_activations_slow_120a_kernel<H16, Swiglu, WS>, dim3(rows),
-                                       dim3(k_quant_threads), 0, stream, true, x, w.smooth_scale, swiglu_buf, codes,
-                                       bs_u32, row_s2, rows, cols, out.scale_stride));
-      });
-    }
+    dispatch_bpr_fast_120a(
+        blocks_per_row,
+        [&]<int T, int B>() {
+          CUDA_CHECK(kernels::pdl_launch(quantize_activations_fast_120a_kernel<H16, T, B, WS>, dim3(rows), dim3(T), 0,
+                                         stream, true, input, x, w.smooth_scale, swiglu_buf, codes, bs_u32, row_s2,
+                                         rows, cols, out.scale_stride));
+        },
+        [&]() {
+          dispatch_bool(input == Input::swiglu, [&]<bool Swiglu>() {
+            CUDA_CHECK(kernels::pdl_launch(quantize_activations_slow_120a_kernel<H16, Swiglu, WS>, dim3(rows),
+                                           dim3(k_quant_threads), 0, stream, true, x, w.smooth_scale, swiglu_buf, codes,
+                                           bs_u32, row_s2, rows, cols, out.scale_stride));
+          });
+        });
   });
   if (has_lora)
     project_lora_down(input == Input::swiglu ? swiglu_buf : x, w, rows, const_cast<__nv_bfloat16*>(out.lora_t), stream);
@@ -915,23 +892,18 @@ void launch_quantize_norm_120a(const NormArgs& args, bool has_res, __nv_bfloat16
   if (is_a8) {
     auto* bs_u16 = reinterpret_cast<std::uint16_t*>(bs);
     dispatch_bool(has_res, h16, write_norm, [&]<bool Res, bool H16, bool WN>() {
-      if (blocks_per_row <= 256) {
-        CUDA_CHECK(kernels::pdl_launch(quantize_norm_mxfp8_fast_120a_kernel<Res, H16, 256, WN>, dim3(rows), dim3(256),
-                                       0, stream, true, args, x, w.smooth_scale, norm_out, begin, rows, codes, bs_u16,
+      auto launch_fast = [&]<int T>() {
+        CUDA_CHECK(kernels::pdl_launch(quantize_norm_mxfp8_fast_120a_kernel<Res, H16, T, WN>, dim3(rows), dim3(T), 0,
+                                       stream, true, args, x, w.smooth_scale, norm_out, begin, rows, codes, bs_u16,
                                        cols, out.scale_stride));
-      } else if (blocks_per_row <= 352) {
-        CUDA_CHECK(kernels::pdl_launch(quantize_norm_mxfp8_fast_120a_kernel<Res, H16, 352, WN>, dim3(rows), dim3(352),
-                                       0, stream, true, args, x, w.smooth_scale, norm_out, begin, rows, codes, bs_u16,
-                                       cols, out.scale_stride));
-      } else if (blocks_per_row <= k_fast_threads) {
-        CUDA_CHECK(kernels::pdl_launch(quantize_norm_mxfp8_fast_120a_kernel<Res, H16, k_fast_threads, WN>, dim3(rows),
-                                       dim3(k_fast_threads), 0, stream, true, args, x, w.smooth_scale, norm_out, begin,
-                                       rows, codes, bs_u16, cols, out.scale_stride));
-      } else {
+      };
+      if (blocks_per_row <= 256) launch_fast.template operator()<256>();
+      else if (blocks_per_row <= 352) launch_fast.template operator()<352>();
+      else if (blocks_per_row <= k_fast_threads) launch_fast.template operator()<k_fast_threads>();
+      else
         CUDA_CHECK(kernels::pdl_launch(quantize_norm_mxfp8_slow_120a_kernel<Res, H16, WN>, dim3(rows),
                                        dim3(k_fast_threads), 0, stream, true, args, x, w.smooth_scale, norm_out, begin,
                                        rows, codes, bs_u16, cols, out.scale_stride));
-      }
     });
     if (has_lora) project_lora_down(norm_out, w, rows, const_cast<__nv_bfloat16*>(out.lora_t), stream);
     return;
@@ -940,31 +912,18 @@ void launch_quantize_norm_120a(const NormArgs& args, bool has_res, __nv_bfloat16
   auto* bs_u32 = reinterpret_cast<std::uint32_t*>(bs);
   auto* row_s2 = const_cast<float*>(out.scale);
   dispatch_bool(has_res, h16, write_norm, [&]<bool Res, bool H16, bool WN>() {
-    if (blocks_per_row <= 256) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_norm_fast_120a_kernel<Res, H16, 256, 1, WN>, dim3(rows), dim3(256), 0,
-                                     stream, true, args, x, w.smooth_scale, norm_out, begin, rows, codes, bs_u32,
-                                     row_s2, cols, out.scale_stride));
-    } else if (blocks_per_row <= 352) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_norm_fast_120a_kernel<Res, H16, 352, 1, WN>, dim3(rows), dim3(352), 0,
-                                     stream, true, args, x, w.smooth_scale, norm_out, begin, rows, codes, bs_u32,
-                                     row_s2, cols, out.scale_stride));
-    } else if (blocks_per_row <= k_fast_threads) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_norm_fast_120a_kernel<Res, H16, k_fast_threads, 1, WN>, dim3(rows),
-                                     dim3(k_fast_threads), 0, stream, true, args, x, w.smooth_scale, norm_out, begin,
-                                     rows, codes, bs_u32, row_s2, cols, out.scale_stride));
-    } else if (blocks_per_row <= 896) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_norm_fast_120a_kernel<Res, H16, 448, 2, WN>, dim3(rows), dim3(448), 0,
-                                     stream, true, args, x, w.smooth_scale, norm_out, begin, rows, codes, bs_u32,
-                                     row_s2, cols, out.scale_stride));
-    } else if (blocks_per_row <= 2 * k_fast_threads) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_norm_fast_120a_kernel<Res, H16, k_fast_threads, 2, WN>, dim3(rows),
-                                     dim3(k_fast_threads), 0, stream, true, args, x, w.smooth_scale, norm_out, begin,
-                                     rows, codes, bs_u32, row_s2, cols, out.scale_stride));
-    } else {
-      CUDA_CHECK(kernels::pdl_launch(quantize_norm_slow_120a_kernel<Res, H16, WN>, dim3(rows), dim3(k_fast_threads), 0,
-                                     stream, true, args, x, w.smooth_scale, norm_out, begin, rows, codes, bs_u32,
-                                     row_s2, cols, out.scale_stride));
-    }
+    dispatch_bpr_fast_120a(
+        blocks_per_row,
+        [&]<int T, int B>() {
+          CUDA_CHECK(kernels::pdl_launch(quantize_norm_fast_120a_kernel<Res, H16, T, B, WN>, dim3(rows), dim3(T), 0,
+                                         stream, true, args, x, w.smooth_scale, norm_out, begin, rows, codes, bs_u32,
+                                         row_s2, cols, out.scale_stride));
+        },
+        [&]() {
+          CUDA_CHECK(kernels::pdl_launch(quantize_norm_slow_120a_kernel<Res, H16, WN>, dim3(rows), dim3(k_fast_threads),
+                                         0, stream, true, args, x, w.smooth_scale, norm_out, begin, rows, codes, bs_u32,
+                                         row_s2, cols, out.scale_stride));
+        });
   });
   if (has_lora) project_lora_down(norm_out, w, rows, const_cast<__nv_bfloat16*>(out.lora_t), stream);
 }

@@ -78,13 +78,12 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
       plan.args.n_serpentine = use_n_serpentine_swizzle(dev);
       swiglu_quant256_r32_kernel<HasBr, EmitA><<<grid, kThreads, kSwiGLUSmem, stream>>>(plan.args);
     };
-    if (branch_count > 0) {
-      if (act_out) launch.template operator()<true, true>();
-      else launch.template operator()<true, false>();
-    } else {
-      if (act_out) launch.template operator()<false, true>();
-      else launch.template operator()<false, false>();
-    }
+    auto run_br = [&]<bool HasBr>() {
+      if (act_out) launch.template operator()<HasBr, true>();
+      else launch.template operator()<HasBr, false>();
+    };
+    if (branch_count > 0) run_br.template operator()<true>();
+    else run_br.template operator()<false>();
     CUDA_CHECK(cudaGetLastError());
     launch_reduce_lora_t_r32(plan.args.fc2_lora_t_f32, plan.lora_t, rows, 1, stream);
   }

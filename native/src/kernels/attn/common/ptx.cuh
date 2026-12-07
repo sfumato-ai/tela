@@ -308,33 +308,17 @@ __device__ __forceinline__ void pack_p_chunk(const float (&s)[8][4], int kk, flo
   pa[3] = Pack2(p12, p13);
 }
 
-inline int device_cc() {
-  static std::atomic<int> cache[64]{};
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  if (dev >= 0 && dev < 64) {
-    if (int cached = cache[dev].load(std::memory_order_acquire)) return cached;
-  }
-  int major = 0, minor = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-  const int cc = major * 10 + minor;
-  if (dev >= 0 && dev < 64) cache[dev].store(cc, std::memory_order_release);
-  return cc;
+inline constexpr float k_i2f_bias = 12582912.f;
+
+__device__ __forceinline__ float s32_to_f32_biased(int x) {
+  return __int_as_float(int(unsigned(x) + 0x4B400000u));
 }
 
-inline int device_sm_count() {
-  static std::atomic<int> cache[64]{};
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  if (dev >= 0 && dev < 64) {
-    if (int cached = cache[dev].load(std::memory_order_acquire)) return cached;
-  }
-  int sms = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-  if (dev >= 0 && dev < 64) cache[dev].store(sms, std::memory_order_release);
-  return sms;
-}
+using h3::kernels::configure_smem;
+using h3::kernels::device_cc;
+using h3::kernels::device_has_fp4;
+using h3::kernels::device_has_fp8;
+using h3::kernels::device_sm_count;
 
 inline int wave_split(int base_ctas, int k_tiles, int sms, int ctas_per_sm, int max_splits, int min_tiles_per_split) {
   if (base_ctas <= 0 || sms <= 0 || ctas_per_sm <= 0 || max_splits <= 1) return 1;
@@ -360,14 +344,5 @@ inline int wave_split(int base_ctas, int k_tiles, int sms, int ctas_per_sm, int 
   }
   return best;
 }
-
-inline bool device_has_fp8() { return device_cc() >= 89; }
-
-inline bool device_has_fp4() {
-  const int cc = device_cc();
-  return cc == 120 || cc == 121;
-}
-
-using h3::kernels::configure_smem;
 
 }

@@ -42,6 +42,25 @@ __device__ __forceinline__ float block16_amax(const float (&v)[16], float acc = 
   return acc;
 }
 
+template <class PackFn, class MseFn>
+__device__ __forceinline__ std::uint8_t quantize_block16_4over6_with(const float (&v)[16], float s2,
+                                                                     std::uint8_t* codes_dst, PackFn pack_fn,
+                                                                     MseFn mse_fn) {
+  const float blk_max = block16_amax(v);
+  const std::uint8_t sf6 = encode_ue4m3(blk_max / (k_e2m1_max * s2));
+  const std::uint8_t sf4 = encode_ue4m3(blk_max / (4.0f * s2));
+  if (sf4 == sf6) {
+    pack_fn(v, sf6, s2, codes_dst);
+    return sf6;
+  }
+  float mse6 = 0.0f, mse4 = 0.0f;
+  const uint2 pk6 = mse_fn(v, sf6, s2, mse6);
+  const uint2 pk4 = mse_fn(v, sf4, s2, mse4);
+  const bool use4 = mse4 < mse6;
+  l2::store_u32x2_cs(codes_dst, use4 ? pk4 : pk6);
+  return use4 ? sf4 : sf6;
+}
+
 __device__ __forceinline__ std::uint16_t pack_e4m3_pair(float a, float b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   std::uint16_t out;

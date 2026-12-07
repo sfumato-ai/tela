@@ -782,7 +782,9 @@ __global__ void __launch_bounds__(544, 1) attend_fused_f16_d64_kernel(Args a) {
     if (a.norm == Norm::rms || (a.rope != nullptr && a.rope_pairs > 0)) {
       const int sb = seg_info[0];
       const bool do_rms = (a.norm == Norm::rms);
-      const int rope_pairs = (a.rope != nullptr && a.rope_pairs > 0) ? a.rope_pairs : 0;
+      int rope_pairs = (a.rope != nullptr && a.rope_pairs > 0) ? a.rope_pairs : 0;
+      // Zero-instruction barrier prevents ptxas hoisting RoPE lane indices across the KV loop on sm_120 (0 spills).
+      asm volatile("" : "+r"(rope_pairs));
 #pragma unroll 1
       for (int r = warp; r < k_tile; r += kWarps) {
         const int kl = k0 + r;
@@ -797,14 +799,12 @@ __global__ void __launch_bounds__(544, 1) attend_fused_f16_d64_kernel(Args a) {
     }
 
     if (seg_info[2] + warp * 16 >= sl) continue;
-    const bool is_last = (k0 + k_tile > sl);
-    const uint32_t k_smem = to_smem(smem) + uint32_t(cur * kStageBytes);
-    const uint32_t v_smem = k_smem + kHalfBytes;
 
     uint32_t s16[8][2];
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) s16[nt][0] = s16[nt][1] = 0u;
     {
+      const uint32_t k_smem = to_smem(smem) + uint32_t(cur * kStageBytes);
       const int k_key_in_16 = (lane >> 4) * 8 + (lane & 7);
       const int k_chunk_half = (lane >> 3) & 1;
 #pragma unroll
@@ -820,6 +820,7 @@ __global__ void __launch_bounds__(544, 1) attend_fused_f16_d64_kernel(Args a) {
     }
 
     float top[2] = {-3e38f, -3e38f};
+    const bool is_last = (k0 + k_tile > sl);
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
       float2 r0 = __half22float2(*reinterpret_cast<const __half2*>(&s16[nt][0]));
@@ -876,6 +877,7 @@ __global__ void __launch_bounds__(544, 1) attend_fused_f16_d64_kernel(Args a) {
       dst[3] = pack_f16(p12, p13);
     };
 
+    const uint32_t v_smem = to_smem(smem) + uint32_t(cur * kStageBytes) + kHalfBytes;
     const int v_key_in_16 = ((lane >> 3) & 1) * 8 + (lane & 7);
     const int v_chunk_half = lane >> 4;
     uint32_t pa[4];
@@ -932,20 +934,6 @@ __global__ void __launch_bounds__(544, 1) attend_fused_f16_d64_kernel(Args a) {
   }
 }
 
-int smem_per_sm_for_current_device() {
-  static std::atomic<int> cache[16]{};
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  if (dev >= 0 && dev < 16) {
-    const int smem = cache[dev].load(std::memory_order_relaxed);
-    if (smem > 0) return smem;
-  }
-  int smem = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
-  if (dev >= 0 && dev < 16) cache[dev].store(smem, std::memory_order_relaxed);
-  return smem;
-}
-
 template <int D, int warps, bool is_causal, class T>
 void launch_attend(const Args& a, cudaStream_t stream) {
   constexpr int bytes = smem_bytes_for<D, warps>;
@@ -990,7 +978,7 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
     else launch_attend<128, 4, false, T>(a, stream);
     return;
   } else {
-    if (smem_per_sm_for_current_device() >= 2 * smem_bytes_for<D, 8> + 1024) {
+    if (h3::kernels::device_smem_per_sm() >= 2 * smem_bytes_for<D, 8> + 1024) {
       if (a.mask == Mask::causal) launch_attend<D, 8, true, T>(a, stream);
       else launch_attend<D, 8, false, T>(a, stream);
       return;

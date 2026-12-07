@@ -578,17 +578,6 @@ struct SmemNormG21 {
 constexpr std::size_t kNormG21Smem = sizeof(SmemNormG21);
 static_assert(kNormG21Smem <= 98304);
 
-int query_sm_count() {
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  static int cached[64] = {};
-  if (dev >= 0 && dev < 64 && cached[dev] > 0) return cached[dev];
-  int sms = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-  if (dev >= 0 && dev < 64) cached[dev] = sms;
-  return sms;
-}
-
 template <bool ActS8, bool HasResidual, bool EmitNorm>
 __global__ void __launch_bounds__(256, 1)
     fused_q256_norm_lora_down_r32_g21_kernel(__nv_bfloat16* __restrict__ x,
@@ -1201,7 +1190,7 @@ Coded quantize_norm_impl(const Norm& norm, __nv_bfloat16* x, int begin, int rows
         if (use_g21) {
           configure_smem<fused_q256_norm_lora_down_r32_g21_kernel<ActS8, Res, Emit>, true>(int(kNormG21Smem));
           const int num_tiles = (rows + 15) / 16;
-          const int grid = std::min(num_tiles, query_sm_count());
+          const int grid = std::min(num_tiles, kernels::device_sm_count());
           fused_q256_norm_lora_down_r32_g21_kernel<ActS8, Res, Emit><<<grid, 256, kNormG21Smem, stream>>>(
               x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride,
               Emit ? smooth_out : nullptr);

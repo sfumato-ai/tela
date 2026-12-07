@@ -367,10 +367,6 @@ __device__ __forceinline__ void unpack_u4_to_f16(uint4 r0, uint4 r1, float (&dst
   }
 }
 
-__device__ __forceinline__ void store_q16(const float (&v)[16], float inv_scale, std::int8_t* dst, std::uint64_t) {
-  store_q16_cs(v, inv_scale, dst);
-}
-
 __global__ void __launch_bounds__(norm_warps * 32, 4)
     quantize_norm_rows_pair_g21(NormArgs a, const __nv_bfloat16* x, int begin, int rows, std::int8_t* codes,
                                 float* scale, int cols) {
@@ -677,7 +673,7 @@ __global__ void __launch_bounds__(norm_warps * 32, StridedPasses <= 3 ? 4 : 3)
     for (int p = 0; p < Passes; ++p) {
       const int g = hw + p * norm_half_warps;
       if (g >= n_groups) continue;
-      store_q16(v[p], inv_scale, codes + std::size_t(out_idx) * cols + g * group + 16 * t, pol);
+      store_q16_cs(v[p], inv_scale, codes + std::size_t(out_idx) * cols + g * group + 16 * t);
     }
   };
 
@@ -1606,25 +1602,31 @@ void launch_multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
   run_gemm<typename G::Adapter>(args, stream, "int8 multiply");
 }
 
+template <bool IsGate>
+void launch_direct_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, const Gate& gate, bool small_l2,
+                        cudaStream_t stream) {
+  const int m = x.rows, n = w.rows, k = w.cols;
+  constexpr std::size_t smem_bytes = sizeof(DirectGemm::SharedStorage);
+  auto run = [&]<int Swz>() {
+    kernels::configure_smem<direct_gemm_kernel<IsGate, Swz>>(int(smem_bytes));
+    cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<Swz> swizzle;
+    const cutlass::gemm::GemmCoord grid_shape = swizzle.get_tiled_shape({m, n, k}, {128, 256, 64}, 1);
+    direct_gemm_kernel<IsGate, Swz><<<swizzle.get_grid_shape(grid_shape), 256, smem_bytes, stream>>>(
+        m, n, k, static_cast<const std::int8_t*>(x.codes), x.scale, static_cast<const std::int8_t*>(w.codes), w.scale,
+        w.bias, y, gate, swizzle.get_log_tile(grid_shape));
+    CUDA_CHECK(cudaGetLastError());
+  };
+  if (small_l2 && m >= 8192) run.template operator()<4>();
+  else run.template operator()<8>();
+}
+
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (x.rows == 0) return;
   const bool small_l2 = device_l2_bytes() < (32ull << 20);
   if (w.rows >= 16384 && (w.rows % 8 == 0) && (w.cols % 16 == 0) &&
       (reinterpret_cast<std::uintptr_t>(y) % 16 == 0)) {
-    const int m = x.rows, n = w.rows, k = w.cols;
-    constexpr std::size_t smem_bytes = sizeof(DirectGemm::SharedStorage);
-    auto run_plain = [&]<int Swz>() {
-      kernels::configure_smem<direct_gemm_kernel<false, Swz>>(int(smem_bytes));
-      cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<Swz> swizzle;
-      const cutlass::gemm::GemmCoord grid_shape = swizzle.get_tiled_shape({m, n, k}, {128, 256, 64}, 1);
-      direct_gemm_kernel<false, Swz><<<swizzle.get_grid_shape(grid_shape), 256, smem_bytes, stream>>>(
-          m, n, k, static_cast<const std::int8_t*>(x.codes), x.scale, static_cast<const std::int8_t*>(w.codes),
-          w.scale, w.bias, y, Gate{}, swizzle.get_log_tile(grid_shape));
-      CUDA_CHECK(cudaGetLastError());
-    };
-    if (small_l2 && x.rows >= 8192) run_plain.template operator()<4>();
-    else run_plain.template operator()<8>();
+    launch_direct_gemm<false>(x, w, y, Gate{}, small_l2, stream);
     return;
   }
   // GPUs with < 32 MiB L2 use Swizzle<4> for tall M >= 8192 to avoid L2 thrash; bit-identical to Swizzle<8>.
@@ -1640,19 +1642,7 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
   if (x.rows == 0) return;
   const int m = x.rows, n = w.rows, k = w.cols;
   if (k % 16 == 0) {
-    constexpr std::size_t smem_bytes = sizeof(DirectGemm::SharedStorage);
-    const bool small_l2 = device_l2_bytes() < (32ull << 20);
-    auto run_gate = [&]<int Swz>() {
-      kernels::configure_smem<direct_gemm_kernel<true, Swz>>(int(smem_bytes));
-      cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<Swz> swizzle;
-      const cutlass::gemm::GemmCoord grid_shape = swizzle.get_tiled_shape({m, n, k}, {128, 256, 64}, 1);
-      direct_gemm_kernel<true, Swz><<<swizzle.get_grid_shape(grid_shape), 256, smem_bytes, stream>>>(
-          m, n, k, static_cast<const std::int8_t*>(x.codes), x.scale, static_cast<const std::int8_t*>(w.codes),
-          w.scale, w.bias, nullptr, gate, swizzle.get_log_tile(grid_shape));
-      CUDA_CHECK(cudaGetLastError());
-    };
-    if (small_l2 && m >= 8192) run_gate.template operator()<4>();
-    else run_gate.template operator()<8>();
+    launch_direct_gemm<true>(x, w, nullptr, gate, device_l2_bytes() < (32ull << 20), stream);
     return;
   }
   using Epilogue = GemmGate::Epilogue;
@@ -1713,16 +1703,8 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_
   CUDA_CHECK(cudaMemsetAsync(row_peak_u32, 0, std::size_t(m) * sizeof(unsigned), stream));
 
   constexpr std::size_t smem_bytes = sizeof(DualSwiGLUQuant::SharedStorage);
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  static std::array<int, 64> cached_sms{};
-  int sms = (dev >= 0 && dev < 64) ? cached_sms[dev] : 0;
-  if (sms <= 0) {
-    CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    if (dev >= 0 && dev < 64) cached_sms[dev] = sms;
-  }
   const int total_tiles = ((m + 127) >> 7) * (h >> 8);
-  const int grid = std::min(total_tiles, std::min(sms, DualSwiGLUQuant::max_persistent_ctas));
+  const int grid = std::min(total_tiles, std::min(kernels::device_sm_count(), DualSwiGLUQuant::max_persistent_ctas));
   const bool small_l2 = device_l2_bytes() < (32ull << 20);
   const bool stream_store = (std::size_t(m) * h * 2ull) > device_l2_bytes();
   auto launch = [&]<bool EmitA, bool StreamS>() {
@@ -1731,13 +1713,12 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_
         m, h, k, static_cast<const std::int8_t*>(x.codes), x.scale, static_cast<const std::int8_t*>(w.codes),
         w.scale, w.bias, out.codes, row_peak_u32, group_peak, sx0_slots, act_out, small_l2);
   };
-  if (act_out) {
-    if (stream_store) launch.template operator()<true, true>();
-    else launch.template operator()<true, false>();
-  } else {
-    if (stream_store) launch.template operator()<false, true>();
-    else launch.template operator()<false, false>();
-  }
+  auto run_s = [&]<bool EmitA>() {
+    if (stream_store) launch.template operator()<EmitA, true>();
+    else launch.template operator()<EmitA, false>();
+  };
+  if (act_out) run_s.template operator()<true>();
+  else run_s.template operator()<false>();
   CUDA_CHECK(cudaGetLastError());
   finalize_swiglu_quant_kernel<<<m, 256, 0, stream>>>(m, h, out.codes, out.scale, row_peak_u32, group_peak);
   CUDA_CHECK(cudaGetLastError());

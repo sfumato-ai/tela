@@ -14,8 +14,6 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
-#include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -376,7 +374,7 @@ struct UpArgs {
   linear::Gate gate;
 };
 
-template <bool Gated, bool Accum>
+template <bool Gated>
 __global__ void __launch_bounds__(256, 2)
     lora_up_epilogue_kernel(UpArgs args) {
   using namespace linear::int4::detail;
@@ -528,7 +526,7 @@ __global__ void __launch_bounds__(256, 2)
           for (int j = 0; j < 8; ++j) hv[j] = fmaf(yv[j], gv[j], hv[j]);
           const uint4 out_u = detail::pack8_bf16(hv);
           l2::store_f32x4_cs(reinterpret_cast<float*>(hp), *reinterpret_cast<const float4*>(&out_u));
-        } else if constexpr (Accum) {
+        } else {
           __nv_bfloat16* yp = args.y + std::size_t(g_row) * args.ldy + dst_col;
           float yv[8], dv[8];
           linear::unpack_bf16(l2::ld_kv<l2::Evict::first>(yp, pf), yv);
@@ -537,9 +535,6 @@ __global__ void __launch_bounds__(256, 2)
           for (int j = 0; j < 8; ++j) yv[j] += dv[j];
           const uint4 out_u = detail::pack8_bf16(yv);
           l2::store_f32x4_cs(reinterpret_cast<float*>(yp), *reinterpret_cast<const float4*>(&out_u));
-        } else {
-          __nv_bfloat16* yp = args.y + std::size_t(g_row) * args.ldy + dst_col;
-          l2::store_f32x4_cs(reinterpret_cast<float*>(yp), *reinterpret_cast<const float4*>(&vo));
         }
       } else {
         const __nv_bfloat16* sp = smem.out + r_loc * kOutLD + c_loc;
@@ -550,11 +545,9 @@ __global__ void __launch_bounds__(256, 2)
             __nv_bfloat16& dst = args.gate.h[std::size_t(args.gate.begin + g_row) * args.ldy + dst_col + j];
             const float gval = args.gate.table[std::size_t(mod) * args.gate.stride + dst_col + j];
             dst = __float2bfloat16_rn(fmaf(dv, gval, __bfloat162float(dst)));
-          } else if constexpr (Accum) {
+          } else {
             __nv_bfloat16& dst = args.y[std::size_t(g_row) * args.ldy + dst_col + j];
             dst = __float2bfloat16_rn(__bfloat162float(dst) + dv);
-          } else {
-            args.y[std::size_t(g_row) * args.ldy + dst_col + j] = sp[j];
           }
         }
       }
@@ -730,8 +723,8 @@ void run_branch_fast(std::span<const Factors> factors, linear::Input input, cons
     uargs.count = gc;
     const dim3 ugrid(div_up(uargs.N, 128), div_up(rows, 128), 1);
     const dim3 ublk(256, 1, 1);
-    if (gate) CUDA_CHECK(kernels::pdl_launch(lora_up_epilogue_kernel<true, true>, ugrid, ublk, 0, stream, pdl_on, uargs));
-    else CUDA_CHECK(kernels::pdl_launch(lora_up_epilogue_kernel<false, true>, ugrid, ublk, 0, stream, pdl_on, uargs));
+    if (gate) CUDA_CHECK(kernels::pdl_launch(lora_up_epilogue_kernel<true>, ugrid, ublk, 0, stream, pdl_on, uargs));
+    else CUDA_CHECK(kernels::pdl_launch(lora_up_epilogue_kernel<false>, ugrid, ublk, 0, stream, pdl_on, uargs));
   }
 }
 

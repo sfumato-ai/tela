@@ -139,9 +139,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
     if (use_fused_sq) {
       const std::size_t sq_bytes =
           sq_int8 ? linear::int8::swiglu_quant_scratch_bytes(n, fc2.in_features())
-                  : (sq_128 ? (std::size_t(n) * fc2.w.rank)
-                            : (std::size_t(n) * fc2.w.rank)) *
-                        sizeof(float);
+                  : std::size_t(n) * fc2.w.rank * sizeof(float);
       sq_f32_ws = c.alloc_ws(sq_bytes);
     }
     auto fc2_ws = c.alloc_ws(detail::coded_bytes_for(fc2.format, fc2.path, fc2_in_kind, n, fc2.in_features(), fc2.w));

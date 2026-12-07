@@ -33,17 +33,6 @@ __device__ __forceinline__ std::uint8_t dense_v_code(Path path, float x) {
   return std::uint8_t(std::int8_t(max(-127, min(127, __float2int_rn(x)))));
 }
 
-__device__ __forceinline__ std::int8_t s8_to_e4m3(std::int8_t q) {
-#if __CUDA_ARCH__ >= 890
-  constexpr float s = spark::k_fp8_v_max / 127.0f;
-  return static_cast<std::int8_t>(ptx::pack_e4m3(float(q) * s, 0.f, 0.f, 0.f) & 0xffu);
-#else
-  (void)q;
-  __trap();
-  return 0;
-#endif
-}
-
 __device__ __forceinline__ float e4m3_to_s8_unit(std::int8_t b) {
   const __half_raw hr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(b), __NV_E4M3);
   return __half2float(__half(hr)) * (127.0f / spark::k_fp8_v_max);
@@ -642,7 +631,7 @@ __global__ void __launch_bounds__(threads)
     }
     sv_unit /= sc.sden;
     std::int8_t sv_q = spark::to_int8(sv_unit, 1.f);
-    if constexpr (is_fp8_v) sv_q = s8_to_e4m3(sv_q);
+    if constexpr (is_fp8_v) sv_q = spark::s8_to_e4m3(sv_q);
     std::int8_t* sv_row = b.summary_v + ((std::size_t(h) * (dims.padded / tile) + (kb / tile)) * head_dim + tid) * tile;
     sv_row[kb % tile] = sv_q;
     if (kb == dims.tiles - 1) {

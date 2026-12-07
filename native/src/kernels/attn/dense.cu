@@ -17,13 +17,8 @@ namespace {
 
 constexpr int k_bytes = tile * head_dim;
 constexpr float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
-constexpr float k_i2f_bias = 12582912.f;
 
 using namespace h3::attn::ptx;
-
-__device__ __forceinline__ float s32_to_f32_biased(int x) {
-  return __int_as_float(int(unsigned(x) + 0x4B400000u));
-}
 
 struct PvF16 {
   static constexpr float pv_tau = -11.0f, limit = 32768.f;

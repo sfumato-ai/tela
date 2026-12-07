@@ -12,6 +12,7 @@
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
 #include "core/safetensors.h"
+#include "gpu/profile.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "kernels/norm/norm.h"
 #include "models/common/tokenizer.h"
@@ -78,11 +79,10 @@ struct Encoder {
       if (!emulate_nvfp4) {
         int dev = 0;
         CUDA_CHECK(cudaGetDevice(&dev));
-        cudaDeviceProp prop{};
-        CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
-        const int cc = prop.major * 10 + prop.minor;
-        if (cc < 120) {
-          throw std::runtime_error("text encoder: NVFP4 requires Blackwell (sm_120+); got sm_" + std::to_string(cc) +
+        const gpu::Facts facts = gpu::read(dev);
+        if (!facts.has_fp4) {
+          throw std::runtime_error("text encoder: NVFP4 requires Blackwell (sm_120+); got sm_" +
+                                   std::to_string(facts.cc) +
                                    "; use --quant text=w4a8, --quant text=int8, or --quant text=int4");
         }
       }

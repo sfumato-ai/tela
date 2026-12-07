@@ -18,11 +18,8 @@ constexpr float k_log2_e = 1.4426950408889634f;
 constexpr float k_dec_attn_scale_log2 = 0.125f * k_log2_e;
 constexpr float k_fp8_v_scale = 4.0f;
 constexpr float k_fp8_v_inv_scale = 0.25f;
-constexpr float k_i2f_bias = 12582912.f;
-
-__device__ __forceinline__ float s32_to_f32_biased(int x) {
-  return __int_as_float(int(unsigned(x) + 0x4B400000u));
-}
+using ptx::k_i2f_bias;
+using ptx::s32_to_f32_biased;
 
 __device__ __forceinline__ int attn_orig_k(int slot) {
   return (slot & ~15) | ((slot & 2) << 2) | ((slot & 12) >> 1) | (slot & 1);

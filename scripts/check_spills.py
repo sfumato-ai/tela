@@ -49,30 +49,6 @@ COLD_ALLOWLIST_SUBSTRS = (
     "test_",
 )
 
-HOT_INCLUDE_SUBSTRS = (
-    "h3::linear::",
-    "h3::attn::",
-    "h3::norm::",
-    "h3::flash::",
-    "h3::lora::",
-    "h3::conv::",
-    "h3::vae::",
-    "h3::audio_vae::",
-    "h3::text_encoder::",
-    "h3::model::",
-    "swiglu",
-    "gemm",
-    "quantize",
-    "norm",
-    "attend",
-    "exact_sparse",
-    "exact_dense",
-    "spark",
-    "snake",
-    "lora",
-    "cutlass",
-)
-
 
 @dataclass
 class KernelSpill:
@@ -260,8 +236,6 @@ def classify_kernel(demangled: str, file_label: str) -> tuple[bool, bool]:
     low = f"{demangled} {file_label}".lower()
     if any(tok in low for tok in COLD_ALLOWLIST_SUBSTRS):
         return False, True
-    if any(tok in low for tok in HOT_INCLUDE_SUBSTRS):
-        return True, False
     return True, False
 
 

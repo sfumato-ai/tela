@@ -9,7 +9,6 @@
 #include <cutlass/epilogue/thread/linear_combination.h>
 #include <cutlass/gemm/threadblock/threadblock_swizzle.h>
 
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -19,20 +18,6 @@
 namespace h3::conv {
 
 namespace {
-
-int device_sms() {
-  static std::atomic<int> cached[16]{};
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  if (dev >= 0 && dev < 16) {
-    const int sms = cached[dev].load(std::memory_order_relaxed);
-    if (sms > 0) return sms;
-  }
-  int sms = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-  if (dev >= 0 && dev < 16) cached[dev].store(sms, std::memory_order_relaxed);
-  return sms;
-}
 
 template <Format format, bool Fp16Acc = false>
 struct Operands;
@@ -335,7 +320,7 @@ void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, cons
   const int z = (in.d - w.t) / stride_t + 1, p = (in.h - w.r) / stride_hw + 1, q = (in.w - w.s) / stride_hw + 1;
   const std::size_t m = std::size_t(in.n) * z * p * q;
   const int k = w.k, c = in.c;
-  const bool wide = device_sms() >= 100;
+  const bool wide = kernels::device_sm_count() >= 100;
   auto run = [&]<int bm, int bn, int wm, int wn, int stages>() {
     launch<format, Tile<format, Fp16Acc, bm, bn, bk, wm, wn, stages>>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
   };

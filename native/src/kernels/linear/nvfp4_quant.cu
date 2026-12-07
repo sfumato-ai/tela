@@ -14,7 +14,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -102,22 +101,10 @@ __device__ __forceinline__ uint2 encode_block16_e2m1_mse(const float (&v)[16], s
 
 template <bool kSearch4Over6>
 __device__ __forceinline__ std::uint8_t quantize_block16(const float (&v)[16], float s2, std::uint8_t* codes_dst) {
-  const float blk_max = block16_amax(v);
   if constexpr (kSearch4Over6) {
-    const std::uint8_t sf6 = encode_ue4m3(blk_max / (k_e2m1_max * s2));
-    const std::uint8_t sf4 = encode_ue4m3(blk_max / (4.0f * s2));
-    if (sf4 == sf6) {
-      pack_block16_e2m1(v, sf6, s2, codes_dst);
-      return sf6;
-    }
-    float mse6 = 0.0f, mse4 = 0.0f;
-    const uint2 pk6 = encode_block16_e2m1_mse(v, sf6, s2, mse6);
-    const uint2 pk4 = encode_block16_e2m1_mse(v, sf4, s2, mse4);
-    const bool use4 = mse4 < mse6;
-    l2::store_u32x2_cs(codes_dst, use4 ? pk4 : pk6);
-    return use4 ? sf4 : sf6;
+    return detail::quantize_block16_4over6_with(v, s2, codes_dst, pack_block16_e2m1, encode_block16_e2m1_mse);
   } else {
-    const std::uint8_t sf_code = encode_ue4m3(blk_max / (k_e2m1_max * s2));
+    const std::uint8_t sf_code = encode_ue4m3(block16_amax(v) / (k_e2m1_max * s2));
     pack_block16_e2m1(v, sf_code, s2, codes_dst);
     return sf_code;
   }
@@ -879,31 +866,10 @@ void run_hsvd_f32(float* w_res, const float* d_hwt, __nv_bfloat16* up_bf16, __nv
   calib::balance_bf16_factors<false>(d_up_f32, d_dn_f32, d_rnorm, up_bf16, dn_raw_bf16, n, k, rank, true, stream);
 }
 
-int current_device_cc() {
-  static std::array<std::atomic<int>, 32> cc_cache{};
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  int cc = (dev >= 0 && dev < 32) ? cc_cache[dev].load(std::memory_order_relaxed) : 0;
-  if (cc == 0) {
-    int major = 0, minor = 0;
-    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-    CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-    cc = major * 10 + minor;
-    if (dev >= 0 && dev < 32) cc_cache[dev].store(cc, std::memory_order_relaxed);
-  }
-  return cc;
-}
-
-bool is_sm120_device() {
-  const int cc = current_device_cc();
-  return cc == 120 || cc == 121;
-}
-
 void check_sm120_device() {
-  const int cc = current_device_cc();
-  if (cc != 120 && cc != 121) {
+  if (!kernels::device_has_fp4()) {
     throw std::runtime_error("nvfp4 GEMM requires Blackwell sm_120 (RTX 5090 / RTX PRO 6000) or sm_121 (DGX Spark GB10), got sm_" +
-                             std::to_string(cc));
+                             std::to_string(kernels::device_cc()));
   }
 }
 
@@ -1080,7 +1046,7 @@ Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, const We
   const Coded out = layout_coded(memory, input, rows, cols, w.hadamard, path, w.rank, &swiglu_buf);
   if (rows > 0) {
 #if defined(H3_HAVE_SM120_ARCH)
-    if (is_sm120_device()) {
+    if (kernels::device_has_fp4()) {
       detail::launch_quantize_120a(input, x, rows, cols, w, out, swiglu_buf, stream, path);
       return out;
     }
@@ -1158,7 +1124,7 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
     NormArgs args{norm.weight, norm.eps, norm.shift, norm.scale, norm.residual ? norm.residual->gate : nullptr,
                   norm.residual ? norm.residual->y : nullptr, norm.stride, norm.count, norm.ranges, norm.row_mod};
 #if defined(H3_HAVE_SM120_ARCH)
-    if (is_sm120_device()) {
+    if (kernels::device_has_fp4()) {
       detail::launch_quantize_norm_120a(args, norm.residual.has_value(), x, begin, rows, cols, w, out, norm_out,
                                         stream, path);
       return out;

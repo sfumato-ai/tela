@@ -59,6 +59,22 @@ Facts read(int device) {
   return facts;
 }
 
+std::string device_name(int device) {
+  cudaDeviceProp props{};
+  CUDA_CHECK(cudaGetDeviceProperties(&props, device));
+  return parse::clean_gpu_name(props.name);
+}
+
+bool has_fp4_device(int device) noexcept {
+  cudaDeviceProp prop{};
+  if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  const int cc = prop.major * 10 + prop.minor;
+  return cc == 120 || cc == 121;
+}
+
 // Discrete GDDR/HBM reports half data rate; integrated sm_121 (GB10) reports full LPDDR5X rate.
 double dram_peak_gbps(int mem_clock_khz, int bus_bits, bool is_integrated) noexcept {
   return (is_integrated ? 1.0 : 2.0) * double(mem_clock_khz) * 1e3 * (double(bus_bits) / 8.0) / 1e9;

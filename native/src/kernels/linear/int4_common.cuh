@@ -11,28 +11,13 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
-#include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
 namespace h3::linear::int4::detail {
 
-inline bool device_supports_pdl() {
-  static std::array<std::atomic<int>, 32> cache{};
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  if (dev < 0 || dev >= 32) return false;
-  int v = cache[dev].load(std::memory_order_relaxed);
-  if (v == 0) {
-    int maj = 0;
-    CUDA_CHECK(cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev));
-    v = (maj >= 9) ? 1 : -1;
-    cache[dev].store(v, std::memory_order_relaxed);
-  }
-  return v > 0;
-}
+using kernels::device_supports_pdl;
 
 inline constexpr unsigned kAllLanes = 0xffffffffu;
 inline constexpr int kBM = 128;

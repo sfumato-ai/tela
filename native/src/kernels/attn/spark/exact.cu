@@ -18,13 +18,10 @@ constexpr int warps = tile / 16, threads = warps * 32;
 constexpr int out_tiles = head_dim / 8;
 constexpr int pv_chunks = tile / 32;
 constexpr int tile_bytes = tile * head_dim;
-constexpr float k_i2f_bias = 12582912.f;
 
 namespace ptx = h3::attn::ptx;
-
-__device__ __forceinline__ float s32_to_f32_biased(int x) {
-  return __int_as_float(int(unsigned(x) + 0x4B400000u));
-}
+using ptx::k_i2f_bias;
+using ptx::s32_to_f32_biased;
 
 struct ExactParams {
   const std::int8_t* q;
@@ -166,23 +163,7 @@ __device__ __forceinline__ void tile_softmax_pv_fp8(const float (&p)[k_score_til
   const bool need1 = (!is_guarded || has[1]) && (bmax[1] > m_r[1] + pv_tau);
   if (!__any_sync(0xffffffffu, need0 || need1)) return;
 
-  const bool up0 = (!is_guarded || has[0]) && (bmax[0] > m_r[0] + 0.75f);
-  const bool up1 = (!is_guarded || has[1]) && (bmax[1] > m_r[1] + 0.75f);
-  const bool over0 = l_r[0] > 4096.f, over1 = l_r[1] > 4096.f;
-  if (__any_sync(0xffffffffu, up0 || up1 || over0 || over1)) {
-    const float a0 = up0 ? ptx::ex2(m_r[0] - bmax[0]) : (over0 ? 0.25f : 1.f);
-    const float a1 = up1 ? ptx::ex2(m_r[1] - bmax[1]) : (over1 ? 0.25f : 1.f);
-    m_r[0] = up0 ? bmax[0] : (over0 ? m_r[0] + 2.0f : m_r[0]);
-    m_r[1] = up1 ? bmax[1] : (over1 ? m_r[1] + 2.0f : m_r[1]);
-    l_r[0] *= a0;
-    l_r[1] *= a1;
-    const __half2 h0 = __float2half2_rn(a0), h1 = __float2half2_rn(a1);
-#pragma unroll
-    for (int nt = 0; nt < out_tiles; ++nt) {
-      *reinterpret_cast<__half2*>(&o16[nt][0]) = __hmul2(*reinterpret_cast<__half2*>(&o16[nt][0]), h0);
-      *reinterpret_cast<__half2*>(&o16[nt][1]) = __hmul2(*reinterpret_cast<__half2*>(&o16[nt][1]), h1);
-    }
-  }
+  rescale_o16<is_guarded>(bmax, has, 0.75f, m_r, l_r, o16);
 
   const float ref0 = (is_guarded && !has[0]) ? -3.0e38f : (7.0f - m_r[0]);
   const float ref1 = (is_guarded && !has[1]) ? -3.0e38f : (7.0f - m_r[1]);
@@ -846,8 +827,10 @@ __global__ void __launch_bounds__(threads, 3) exact_sparse_fp8_kernel(const Exac
   }
   h3::kernels::pdl_launch_dependents();
   {
-    const int t_ep = int(threadIdx.x);
-    store_epilogue_o16(pm, int(blockIdx.y), int(blockIdx.x) * tile + (t_ep >> 5) * 16 + ((t_ep & 31) >> 2),
+    // Fresh %ctaid.x/%tid.x reads prevent ptxas spilling prologue q_block*tile across both loops on sm_120 (0 spills).
+    int t_ep, qb_ep;
+    asm volatile("mov.u32 %0, %%tid.x; mov.u32 %1, %%ctaid.x;" : "=r"(t_ep), "=r"(qb_ep));
+    store_epilogue_o16(pm, int(blockIdx.y), qb_ep * tile + (t_ep >> 5) * 16 + ((t_ep & 31) >> 2),
                        t_ep & 31, l_r, o16);
   }
 }
