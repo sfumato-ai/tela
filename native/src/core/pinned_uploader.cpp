@@ -352,7 +352,7 @@ void PinnedUploader::download(void* dst_host, const void* src_dev, std::size_t b
     gpu::sync_setup(stream);
     return;
   }
-  drain();
+  drain_locked();
   auto* dst = static_cast<std::byte*>(dst_host);
   const auto* src = static_cast<const std::byte*>(src_dev);
   struct PendingD2h {
@@ -382,7 +382,7 @@ void PinnedUploader::download(void* dst_host, const void* src_dev, std::size_t b
     flush_slot(slot_);
     flush_slot(slot_ ^ 1);
   } catch (...) {
-    drain();
+    drain_locked();
     throw;
   }
 }

@@ -241,9 +241,9 @@ const std::byte* Ring::acquire(int piece) {
 }
 
 void Ring::release(int piece) {
-  if (piece != window_.released) window_.check_release(piece);
-  freed_[static_cast<std::size_t>(piece)].record(compute_);
   window_.check_release(piece);
+  freed_[static_cast<std::size_t>(piece)].record(compute_);
+  ++window_.released;
   issue();
 }
 

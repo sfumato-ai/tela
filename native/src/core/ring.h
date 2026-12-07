@@ -49,10 +49,9 @@ struct RingWindow {
       throw std::logic_error("Ring::acquire: piece " + std::to_string(piece) + " waits for piece " +
                              std::to_string(piece - slots) + " to be released");
   }
-  void check_release(int piece) {
+  void check_release(int piece) const {
     if (piece != released)
       throw std::logic_error("Ring::release: pieces are released in order, expected " + std::to_string(released));
-    ++released;
   }
 };
 

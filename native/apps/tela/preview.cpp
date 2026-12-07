@@ -882,6 +882,7 @@ void PreviewHud::on_decode_done(const h3_progress_event& ev) {
 }
 
 void PreviewHud::on_done(const h3_progress_event& ev) {
+  if (is_finished_.exchange(true, std::memory_order_acq_rel)) return;
   sync_stream();
   stop_worker();
   {
@@ -915,7 +916,6 @@ void PreviewHud::on_done(const h3_progress_event& ev) {
     if (kitty_enabled_ && !kitty_apc_.empty()) write_tty(std::format("\x1b[{}A\r{}\x1b[{}B\r", grid_.rows, kitty_apc_, grid_.rows));
     has_drawn_ = true;
   }
-  is_finished_.store(true, std::memory_order_release);
   restore_terminal();
 }
 

@@ -423,7 +423,7 @@ Socket open_listener(const std::string& host, int port, std::string& bind_host, 
   sockaddr_in addr{};
   addr.sin_family = AF_INET, addr.sin_port = htons(static_cast<std::uint16_t>(port));
   if (::inet_pton(AF_INET, bind_host.c_str(), &addr.sin_addr) != 1)
-    throw std::runtime_error("serve: invalid IPv4 listen address  + host + ");
+    throw std::runtime_error("serve: invalid IPv4 listen address '" + host + "'");
   if (::bind(listen_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0)
     throw std::runtime_error("serve: bind(" + bind_host + ":" + std::to_string(port) + ") failed: " + sock_err());
   if (::listen(listen_fd, SOMAXCONN) != 0) throw std::runtime_error("serve: listen() failed: " + sock_err());
@@ -524,77 +524,6 @@ void HttpServer::run(const std::atomic<bool>* external_stop) {
     accept_client(client_fd, impl_->router, pool, impl_->stop_flag, external_stop);
   }
   pool.wait_idle();
-}
-
-namespace {
-
-Socket connect_tcp(const std::string& host, int port) {
-  const Socket fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (fd == k_invalid_sock) throw std::runtime_error("connect_tcp: socket() failed: " + sock_err());
-  SocketGuard guard{fd};
-  disable_sock_inherit(fd);
-  set_sock_timeout(fd, SO_RCVTIMEO, 10);
-  set_sock_timeout(fd, SO_SNDTIMEO, 10);
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(static_cast<std::uint16_t>(port));
-  if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1)
-    throw std::runtime_error("connect_tcp: invalid IPv4 address  + host + ");
-  if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0)
-    throw std::runtime_error("connect_tcp: connect() failed: " + sock_err());
-  guard.fd = k_invalid_sock;
-  return fd;
-}
-
-}
-
-RawHttpReply http_raw_exchange(const std::string& host, int port, std::string_view raw_request,
-                               bool close_after_write) {
-  const Socket fd = connect_tcp(host, port);
-  SocketGuard guard{fd};
-  if (!raw_request.empty()) (void)send_all(fd, raw_request.data(), raw_request.size());
-  if (close_after_write) return {};
-  std::string raw;
-  char chunk[4096];
-  for (;;) {
-    const std::ptrdiff_t n = sock_recv(fd, chunk, sizeof chunk);
-    if (n < 0 && sock_eintr()) continue;
-    if (n <= 0) break;
-    raw.append(chunk, static_cast<std::size_t>(n));
-  }
-  RawHttpReply out;
-  const std::size_t sep = raw.find("\r\n\r\n");
-  if (sep == std::string::npos) {
-    out.head = std::move(raw);
-    return out;
-  }
-  out.head = raw.substr(0, sep);
-  out.body = raw.substr(sep + 4);
-  const std::size_t sp1 = out.head.find(' ');
-  if (sp1 != std::string::npos) {
-    const std::size_t sp2 = out.head.find(' ', sp1 + 1);
-    const std::string_view code = std::string_view(out.head).substr(sp1 + 1, sp2 == std::string::npos ? std::string::npos : sp2 - sp1 - 1);
-    int st = 0;
-    if (read_integer(code, st)) out.status = st;
-  }
-  return out;
-}
-
-RawTcpConn::RawTcpConn(const std::string& host, int port)
-    : fd_(static_cast<std::intptr_t>(connect_tcp(host, port))) {}
-
-RawTcpConn::~RawTcpConn() noexcept { close(); }
-
-bool RawTcpConn::write_all(std::string_view data) noexcept {
-  if (fd_ < 0) return false;
-  return send_all(static_cast<Socket>(fd_), data.data(), data.size());
-}
-
-void RawTcpConn::close() noexcept {
-  if (fd_ >= 0) {
-    close_sock(static_cast<Socket>(fd_));
-    fd_ = -1;
-  }
 }
 
 int serve(const ServeConfig& cfg) {

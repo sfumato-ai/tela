@@ -1810,6 +1810,17 @@ class ApiRouter {
         if (rec->status == VideoJobStatus::in_progress) rec->progress = std::clamp(pct, 1, 99);
       };
 
+      auto fail_job = [&](std::string msg) {
+        std::lock_guard<std::mutex> lk(jobs_mu_);
+        rec->error = std::move(msg);
+        rec->status = VideoJobStatus::failed;
+        rec->completed_at = unix_now();
+        rec->ended_tp = Clock::now();
+        rec->has_ended = true;
+        std::error_code ec;
+        std::filesystem::remove(rec->output_path, ec);
+      };
+
       try {
         RenderResult res = run_render(rec->job, on_progress);
         std::lock_guard<std::mutex> lk(jobs_mu_);
@@ -1820,23 +1831,9 @@ class ApiRouter {
         rec->ended_tp = Clock::now();
         rec->has_ended = true;
       } catch (const std::exception& e) {
-        std::lock_guard<std::mutex> lk(jobs_mu_);
-        rec->error = e.what();
-        rec->status = VideoJobStatus::failed;
-        rec->completed_at = unix_now();
-        rec->ended_tp = Clock::now();
-        rec->has_ended = true;
-        std::error_code ec;
-        std::filesystem::remove(rec->output_path, ec);
+        fail_job(e.what());
       } catch (...) {
-        std::lock_guard<std::mutex> lk(jobs_mu_);
-        rec->error = "unknown render error";
-        rec->status = VideoJobStatus::failed;
-        rec->completed_at = unix_now();
-        rec->ended_tp = Clock::now();
-        rec->has_ended = true;
-        std::error_code ec;
-        std::filesystem::remove(rec->output_path, ec);
+        fail_job("unknown render error");
       }
 
       std::vector<std::filesystem::path> inputs_to_rm;
@@ -1882,28 +1879,6 @@ class HttpServer {
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
-};
-
-struct RawHttpReply {
-  int status = 0;
-  std::string head;
-  std::string body;
-};
-
-RawHttpReply http_raw_exchange(const std::string& host, int port, std::string_view raw_request,
-                               bool close_after_write = false);
-
-class RawTcpConn {
- public:
-  RawTcpConn(const std::string& host, int port);
-  ~RawTcpConn() noexcept;
-  RawTcpConn(const RawTcpConn&) = delete;
-  RawTcpConn& operator=(const RawTcpConn&) = delete;
-  bool write_all(std::string_view data) noexcept;
-  void close() noexcept;
-
- private:
-  std::intptr_t fd_ = -1;
 };
 
 int serve(const ServeConfig& cfg);
