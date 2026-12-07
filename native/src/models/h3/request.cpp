@@ -78,7 +78,7 @@ void validate(const Request& r) {
   }
   if (r.sigmas.size() < 2) fail("sigmas has " + std::to_string(r.sigmas.size()) + " values, a render needs at least 2");
   const int steps = int(r.sigmas.size()) - 1;
-  const int count = model::noise_count(r.sampler, steps);
+  const int count = model::noise_count(r.sampler, r.sigmas);
   const auto check_noise = [&](const char* name, const std::vector<std::vector<float>>& noises, const Shape& latent) {
     if (noises.size() != std::size_t(count))
       fail(std::string(name) + " has " + std::to_string(noises.size()) + " noises, sampler " + std::string(parse::name_of(model::sampler_names, r.sampler)) + " with " + std::to_string(steps) +

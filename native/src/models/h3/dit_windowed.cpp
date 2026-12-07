@@ -386,9 +386,8 @@ void validate_windows(const Model& model, const Request& base, std::span<const C
   if (seq_steps < ctx.steps && history_count(base.sampler) > 0)
     throw std::runtime_error("sampler: " + std::string(parse::name_of(sampler_names, base.sampler)) +
                              " is not supported with blended windowing; use --window-blend pin or a 0-history sampler (lcm, euler, euler_ancestral)");
-  if (needs_step_noise(base.sampler)) {
-    const int needed = base.sigmas.back() > 0.f ? ctx.steps : noise_count(base.sampler, ctx.steps);
-    if (seq_steps > 0 && needed > 0 && b.latents.step_noise == nullptr)
+  if (const int needed = noise_count(base.sampler, base.sigmas); needed > 0) {
+    if (seq_steps > 0 && b.latents.step_noise == nullptr)
       throw std::runtime_error("sampler: arena step_noise buffer not allocated");
     if (int(base.step_noise_video.size()) < needed)
       throw std::runtime_error("sampler: render_windowed " + std::string(parse::name_of(sampler_names, base.sampler)) +
@@ -724,7 +723,7 @@ SeqState run_sequential_phase(Model& model, const Request& base, std::span<const
                               WindowContext& ctx, RestoreReblock& restore_reblock, QkvStatsBank& qkv_bank,
                               WindowProgress& wp, Result& result, cudaStream_t stream) {
   const Buffers& b = model.buffers;
-  const bool need_step_noise = noise_count(base.sampler, ctx.steps) > 0;
+  const bool need_step_noise = noise_count(base.sampler, base.sigmas) > 0;
   SeqStaging st(ctx.win_v_floats, ctx.win_a_floats, b.latents.mask != nullptr, ctx.has_video_mask, ctx.audio_forced,
                 ctx.tail_cond_v, ctx.tail_cond_a, need_step_noise);
   gpu::StreamSyncGuard stream_guard{stream};

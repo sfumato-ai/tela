@@ -1,8 +1,11 @@
 #include "check.h"
 #include "core/parse.h"
 #include "models/h3/dit.h"
+#include "models/h3/dit_sampler_internal.h"
+#include "nn/ctx.h"
 
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -60,6 +63,10 @@ void check_names_and_traits() {
       {"dpmpp_2m_sde", Sampler::dpmpp_2m_sde, 1, true},
       {"dpmpp_3m_sde", Sampler::dpmpp_3m_sde, 2, true},
   };
+  const std::vector<float> six_zero{1.0f, 0.8f, 0.6f, 0.4f, 0.2f, 0.1f, 0.0f};
+  const std::vector<float> one_zero{1.0f, 0.0f};
+  const std::vector<float> one_nonzero{1.0f, 0.5f};
+  const std::vector<float> two_nonzero{1.0f, 0.6f, 0.3f};
   for (const TraitCase& tc : cases) {
     check::require(h3::parse::named("sampler", tc.name, sampler_names) == tc.sampler,
                    std::string("parse failed for ") + tc.name);
@@ -67,14 +74,24 @@ void check_names_and_traits() {
                    std::string("name_of failed for ") + tc.name);
     check::require(history_count(tc.sampler) == tc.hist, std::string("history_count mismatch for ") + tc.name);
     check::require(needs_step_noise(tc.sampler) == tc.noise, std::string("needs_step_noise mismatch for ") + tc.name);
-    check::require(noise_count(tc.sampler, 6) == (tc.noise ? 5 : 0), std::string("noise_count(6) mismatch for ") + tc.name);
-    check::require(noise_count(tc.sampler, 1) == 0, std::string("noise_count(1) mismatch for ") + tc.name);
+    check::require(noise_count(tc.sampler, six_zero) == (tc.noise ? 5 : 0),
+                   std::string("noise_count(six_zero) mismatch for ") + tc.name);
+    check::require(noise_count(tc.sampler, one_zero) == 0,
+                   std::string("noise_count(one_zero) mismatch for ") + tc.name);
+    check::require(noise_count(tc.sampler, one_nonzero) == (tc.noise ? 1 : 0),
+                   std::string("noise_count(one_nonzero) mismatch for ") + tc.name);
+    check::require(noise_count(tc.sampler, two_nonzero) == (tc.noise ? 2 : 0),
+                   std::string("noise_count(two_nonzero) mismatch for ") + tc.name);
   }
   const std::string refused = check::error_of([] { h3::parse::named("sampler", "heun", sampler_names); });
   check::require(refused.find("heun") != std::string::npos && refused.find("er_sde") != std::string::npos,
                  "unknown sampler error must list known samplers: " + refused);
   check::require(!check::error_of([] { h3::parse::named("sampler", "", sampler_names); }).empty(), "empty sampler must throw");
-  check::require(!check::error_of([] { noise_count(Sampler::lcm, 0); }).empty(), "noise_count(0) must throw");
+  const std::vector<float> too_short{1.0f}, nan_end{1.0f, std::numeric_limits<float>::quiet_NaN()};
+  check::require(!check::error_of([&] { (void)noise_count(Sampler::lcm, too_short); }).empty(),
+                 "noise_count with < 2 sigmas must throw");
+  check::require(!check::error_of([&] { (void)noise_count(Sampler::lcm, nan_end); }).empty(),
+                 "noise_count with NaN terminal sigma must throw");
 }
 
 void check_comfy_golden() {
@@ -168,6 +185,45 @@ void check_schedules_and_invariants() {
   check::require(!check::error_of([&] { (void)step_coeffs(Sampler::er_sde, pair, 1, 12.f); }).empty(), "out-of-range step must throw");
   check::require(!check::error_of([&] { (void)step_coeffs(Sampler::er_sde, over1, 0, 12.f); }).empty(), "sigma > 1 must throw");
   check::require(!check::error_of([&] { (void)step_coeffs(Sampler::euler_ancestral, inc, 0, 12.f); }).empty(), "increasing euler_ancestral sigmas must throw");
+
+  const float nan_f = std::numeric_limits<float>::quiet_NaN();
+  const float inf_f = std::numeric_limits<float>::infinity();
+  const std::vector<float> bad_s_nan{nan_f, 0.5f}, bad_t_nan{0.8f, nan_f};
+  const std::vector<float> bad_s_inf{inf_f, 0.5f}, bad_t_inf{0.8f, inf_f}, bad_t_ninf{0.8f, -inf_f};
+  for (const auto& [name, smp] : sampler_names) {
+    check::require(!check::error_of([&] { (void)step_coeffs(smp, bad_s_nan, 0, 3.f); }).empty(),
+                   std::string("NaN sigma_s must throw for ") + std::string(name));
+    check::require(!check::error_of([&] { (void)step_coeffs(smp, bad_t_nan, 0, 3.f); }).empty(),
+                   std::string("NaN sigma_t must throw for ") + std::string(name));
+    check::require(!check::error_of([&] { (void)step_coeffs(smp, bad_s_inf, 0, 3.f); }).empty(),
+                   std::string("+inf sigma_s must throw for ") + std::string(name));
+    check::require(!check::error_of([&] { (void)step_coeffs(smp, bad_t_inf, 0, 3.f); }).empty(),
+                   std::string("+inf sigma_t must throw for ") + std::string(name));
+    check::require(!check::error_of([&] { (void)step_coeffs(smp, bad_t_ninf, 0, 3.f); }).empty(),
+                   std::string("-inf sigma_t must throw for ") + std::string(name));
+  }
+  const std::vector<float> non_mono_hist{0.9f, 1.0f, 0.7f, 0.5f, 0.25f};
+  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::dpmpp_3m_sde, non_mono_hist, 3, 3.f); }).empty(),
+                 "dpmpp_3m_sde must reject sigmas[step - 2] == 1.f");
+  const std::vector<float> er_hist_over1{1.5f, 0.7f, 0.5f, 0.0f};
+  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::er_sde, er_hist_over1, 1, 3.f); }).empty(),
+                 "er_sde must reject sigmas[step - 1] > 1.f");
+  const std::vector<float> er_hist2_over1{1.5f, 0.8f, 0.6f, 0.4f};
+  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::er_sde, er_hist2_over1, 2, 3.f); }).empty(),
+                 "er_sde must reject sigmas[step - 2] > 1.f");
+}
+
+void check_bf16_zero_scratch_ctx() {
+  Model model;
+  model.profile.precision.weights = h3::linear::Format::bf16;
+  model.profile.precision.linear = h3::linear::Path::base;
+  const detail::DitScratchBytes sc = detail::measure_dit_scratch(model, 64, 16, 0, h3::plan::Settings{}, 0);
+  check::require(sc.out_scratch == 0, "BF16 DiT without branch LoRA must measure 0 out_scratch bytes");
+  alignas(256) std::byte floor_buf[256]{};
+  h3::nn::Ctx ok = h3::nn::Ctx::over(floor_buf, sc.out_scratch, nullptr);
+  check::require(!ok.is_measuring(), "non-null 256 B floor buffer with 0 limit must not be measuring");
+  check::require(!check::error_of([&] { (void)h3::nn::Ctx::over(nullptr, sc.out_scratch, nullptr); }).empty(),
+                 "null scratch buffer must still throw in nn::Ctx::over");
 }
 
 }
@@ -177,5 +233,6 @@ int main() {
     check_names_and_traits();
     check_comfy_golden();
     check_schedules_and_invariants();
+    check_bf16_zero_scratch_ctx();
   });
 }

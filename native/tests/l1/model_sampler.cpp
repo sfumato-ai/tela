@@ -3,6 +3,7 @@
 #include "core/safetensors.h"
 #include "models/h3/dit.h"
 #include "models/h3/dit_sampler.h"
+#include "nn/ctx.h"
 
 #include <algorithm>
 #include <cmath>
@@ -113,10 +114,55 @@ void all_samplers_gpu_oracle() {
   }
 }
 
+void check_bf16_prepare_slots() {
+  Model model;
+  model.profile.precision.weights = linear::Format::bf16;
+  model.profile.precision.linear = linear::Path::base;
+
+  Request req;
+  req.video_t = 1;
+  req.video_h = 2;
+  req.video_w = 2;
+  req.video.assign(std::size_t(latent_channels) * 4, 0.f);
+  req.noise_video = req.video;
+  req.clean_video = req.video;
+  req.text.assign(std::size_t(4) * text_dim, __nv_bfloat16(0.f));
+  const layout::Segment segs[2] = {
+      {0, 4, layout::Kind::text, 0, 0, 0, false},
+      {4, 5, layout::Kind::video, 1, 1, 1, false},
+  };
+  const std::vector<double> pos(5 * 3, 0.0);
+  const std::vector<std::uint8_t> tags{1, 1, 1, 1};
+  req.layout = layout::regroup(segs, pos, tags);
+
+  req.sampler = Sampler::euler;
+  req.sigmas = {1.0f, 0.0f};
+  prepare(model, req, plan::Settings{}, 0, nullptr);
+  const Buffers& b = model.buffers;
+  check::require(b.out_scratch_bytes == 0 && b.out_scratch != nullptr,
+                 "BF16 DiT prepare must allocate non-null out_scratch even when out_scratch_bytes == 0");
+  check::require(b.attn_scratch != nullptr && b.mlp_scratch != nullptr,
+                 "BF16 DiT prepare must allocate non-null attn/mlp scratch");
+  nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, nullptr);
+  check::require(!oc.is_measuring(), "nn::Ctx::over on BF16 out_scratch must succeed");
+  check::require(b.latents.mask == nullptr && b.latents.step_noise == nullptr &&
+                     b.res_prev == nullptr && b.res_prev2 == nullptr,
+                 "optional buffers must remain null when unused");
+
+  req.sampler = Sampler::lcm;
+  req.sigmas = {1.0f, 0.5f};
+  prepare(model, req, plan::Settings{}, 0, nullptr);
+  check::require(model.buffers.latents.step_noise != nullptr,
+                 "prepare must allocate step_noise for 1-step stochastic schedule with sigmas.back() > 0");
+  check::require(model.buffers.out_scratch != nullptr,
+                 "BF16 out_scratch must remain non-null on stochastic prepare");
+}
+
 }
 
 int main() {
   return test_gpu::run("model_sampler", [] {
+    check_bf16_prepare_slots();
     all_samplers_gpu_oracle();
     const Safetensors captured(check::data("p01/crush-05mp/request.safetensors"));
     const Safetensors steps(check::data("p01/crush-05mp/steps.safetensors"));
@@ -134,7 +180,7 @@ int main() {
                              clean_audio = check::read<float>(captured, "clean_audio");
     const std::vector<float> step_video = check::read<float>(captured, "step_noise_video"),
                              step_audio = check::read<float>(captured, "step_noise_audio");
-    const int count = int(request.sigmas.size()) - 1, noises = noise_count(Sampler::lcm, count);
+    const int count = int(request.sigmas.size()) - 1, noises = noise_count(Sampler::lcm, request.sigmas);
     const std::size_t video_floats = noise_video.size(), audio_floats = noise_audio.size(),
                       floats = video_floats + audio_floats;
     check::require(step_video.size() == noises * video_floats, "step_noise_video does not hold noise_count steps");

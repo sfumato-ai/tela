@@ -230,9 +230,32 @@ int main() {
       check::require(std::abs(s4_custom[0] - (12.f * 0.96f / (1.f + 11.f * 0.96f))) < 1e-6f,
                      "custom pi-Flow max_raw_t override mismatch");
 
-      check::require(model::noise_count(model::Sampler::lcm, 6) == 5, "LCM noise count");
-      check::require(model::noise_count(model::Sampler::euler, 20) == 0, "Euler noise count must be 0");
-      check::require(model::noise_count(model::Sampler::piflow, 4) == 0, "piFlow noise count must be 0");
+      const std::vector<float> s6_zero{1.f, 0.8f, 0.6f, 0.4f, 0.2f, 0.1f, 0.f};
+      const std::vector<float> s1_nonzero{1.f, 0.5f};
+      check::require(model::noise_count(model::Sampler::lcm, s6_zero) == 5, "LCM noise count");
+      check::require(model::noise_count(model::Sampler::euler, s6_zero) == 0, "Euler noise count must be 0");
+      check::require(model::noise_count(model::Sampler::piflow, s4) == 0, "piFlow noise count must be 0");
+      check::require(model::noise_count(model::Sampler::lcm, s1_nonzero) == 1, "1-step nonzero terminal LCM noise count");
+      check::require(model::noise_count(model::Sampler::euler, s1_nonzero) == 0, "1-step nonzero terminal Euler noise count");
+
+      {
+        h3_inputs pin{};
+        pin.prompt = "minimal test";
+        pin.frames = 1;
+        pin.width = 256;
+        pin.height = 256;
+        engine::Encoded pe;
+        pe.prompt = make_prompt(8);
+        for (const auto& [name, smp] : model::sampler_names) {
+          engine::PackSettings ps;
+          ps.knots = s1_nonzero;
+          ps.sampler = smp;
+          const model::Request pr = engine::pack(pe, pin, ps);
+          const std::size_t want = model::needs_step_noise(smp) ? 1 : 0;
+          check::require(pr.step_noise_video.size() == want && pr.step_noise_audio.size() == want,
+                         std::string("pack 1-step nonzero terminal noise count mismatch for ") + std::string(name));
+        }
+      }
 
       check::require(model::SolH3DWDHead::output_frames(1) == 1 &&
                          model::SolH3DWDHead::output_frames(2) == 5 &&

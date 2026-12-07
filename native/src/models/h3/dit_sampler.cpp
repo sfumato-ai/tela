@@ -541,7 +541,7 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   slots.add(b.latents.noise, floats, setup, head);
   slots.add(b.latents.clean, floats, setup, head);
   slots.add(b.latents.mask, has_mask ? floats : 0, setup, head);
-  slots.add(b.latents.step_noise, noise_count(request.sampler, steps) > 0 ? floats : 0, setup, head);
+  slots.add(b.latents.step_noise, noise_count(request.sampler, request.sigmas) > 0 ? floats : 0, setup, head);
   slots.add(b.text_states, std::size_t(text) * text_dim, setup, inputs);
   slots.add(b.cond_video, request.cond_video.size(), setup, head);
   slots.add(b.cond_audio, request.cond_audio.size(), setup, head);
@@ -601,9 +601,9 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   slots.add(b.plan_scratch, plan_scratch_n, attention_in, attend);
   slots.add(b.attn, std::size_t(rows) * inner, attend, attention_out);
   slots.add(b.y, std::size_t(sc.needs_full_y ? rows : text) * hidden, attention_out, mlp);
-  slots.add(b.attn_scratch, b.attn_scratch_bytes, inputs, attend);
-  slots.add(b.out_scratch, b.out_scratch_bytes, attention_out, attention_out);
-  slots.add(b.mlp_scratch, b.mlp_scratch_bytes, mlp, mlp);
+  slots.add(b.attn_scratch, std::max<std::size_t>(b.attn_scratch_bytes, 256), inputs, attend);
+  slots.add(b.out_scratch, std::max<std::size_t>(b.out_scratch_bytes, 256), attention_out, attention_out);
+  slots.add(b.mlp_scratch, std::max<std::size_t>(b.mlp_scratch_bytes, 256), mlp, mlp);
   slots.add(b.ref_branch_scratch, model.ref_lora ? model.ref_lora->scratch_bytes(ref_rows) : 0, attention_in, mlp);
   slots.add(b.head_adaln, std::size_t(timesteps) * 2 * hidden, head, head);
   slots.add(b.head_rows, std::max(std::size_t(video_floats), request.audio.size()), head, head);

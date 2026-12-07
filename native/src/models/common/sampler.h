@@ -64,7 +64,7 @@ constexpr bool needs_step_noise(Sampler sampler) noexcept {
   return false;
 }
 
-int noise_count(Sampler sampler, int steps);
+int noise_count(Sampler sampler, std::span<const float> sigmas);
 
 struct StepCoeffs {
   float c_x = 0.f;
@@ -74,7 +74,7 @@ struct StepCoeffs {
   float c_eps = 0.f;
 };
 
-StepCoeffs step_coeffs(Sampler sampler, std::span<const float> sigmas, int step, float shift_video = 0.f);
+StepCoeffs step_coeffs(Sampler sampler, std::span<const float> sigmas, int step, float shift = 0.f);
 
 inline float shift_sigma(float sigma, float from, float to) noexcept {
   const float base = sigma / (from + sigma * (1.f - from));

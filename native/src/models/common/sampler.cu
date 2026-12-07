@@ -70,16 +70,21 @@ void copy_floats(const float* from, float* to, std::size_t floats, cudaStream_t 
     CUDA_CHECK(cudaMemcpyAsync(to, from, floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
 }
 
-double effective_sigma(std::span<const float> sigmas, int idx, float shift_video) noexcept {
+double effective_sigma(std::span<const float> sigmas, int idx, float shift) noexcept {
   if (idx == 0 && sigmas[0] == 1.f) {
-    const double s = shift_video > 0.f ? double(shift_video) : 1.0;
+    const double s = (std::isfinite(shift) && shift > 0.f) ? double(shift) : 1.0;
     constexpr double k_t0 = 1.0 - 1e-4;
     double sigma0 = (s * k_t0) / (1.0 + (s - 1.0) * k_t0);
-    if (sigmas.size() >= 2 && sigmas[1] < 1.f && sigma0 <= double(sigmas[1]))
+    if (sigmas.size() >= 2 && std::isfinite(sigmas[1]) && sigmas[1] < 1.f && sigma0 <= double(sigmas[1]))
       sigma0 = 0.5 * (1.0 + double(sigmas[1]));
     return sigma0;
   }
   return double(sigmas[idx]);
+}
+
+void require_open_unit_sigma(double sigma, const char* sampler_name) {
+  if (!std::isfinite(sigma) || !(sigma > 0.0 && sigma < 1.0))
+    throw std::runtime_error(std::string("sampler: ") + sampler_name + " requires sigmas in (0, 1)");
 }
 
 double er_g(double lam) noexcept { return lam * (std::exp(std::pow(lam, 0.3)) + 10.0); }
@@ -108,9 +113,10 @@ StepCoeffs euler_ancestral_coeffs(double sigma_s, double sigma_t) {
   return pack_coeffs(c_x, w0, 0.0, 0.0, c_eps);
 }
 
-StepCoeffs res_multistep_coeffs(std::span<const float> sigmas, int step, double sigma_s, double sigma_t) noexcept {
+StepCoeffs res_multistep_coeffs(std::span<const float> sigmas, int step, double sigma_s, double sigma_t) {
   if (step == 0) return euler_coeffs(sigma_s, sigma_t);
   const double sigma_prev = double(sigmas[step - 1]);
+  if (!std::isfinite(sigma_prev)) throw std::runtime_error("sampler: sigmas must be finite");
   if (!(sigma_prev > 0.0)) return euler_coeffs(sigma_s, sigma_t);
   const double h = std::log(sigma_s / sigma_t);
   const double c2 = std::log(sigma_s / sigma_prev) / h;
@@ -122,9 +128,10 @@ StepCoeffs res_multistep_coeffs(std::span<const float> sigmas, int step, double 
   return pack_coeffs(std::exp(-h), h * b1, h * b2);
 }
 
-StepCoeffs dpmpp_2m_coeffs(std::span<const float> sigmas, int step, double sigma_s, double sigma_t) noexcept {
+StepCoeffs dpmpp_2m_coeffs(std::span<const float> sigmas, int step, double sigma_s, double sigma_t) {
   if (step == 0) return euler_coeffs(sigma_s, sigma_t);
   const double sigma_prev = double(sigmas[step - 1]);
+  if (!std::isfinite(sigma_prev)) throw std::runtime_error("sampler: sigmas must be finite");
   if (!(sigma_prev > 0.0)) return euler_coeffs(sigma_s, sigma_t);
   const double h = std::log(sigma_s / sigma_t);
   const double h_last = std::log(sigma_prev / sigma_s);
@@ -135,10 +142,10 @@ StepCoeffs dpmpp_2m_coeffs(std::span<const float> sigmas, int step, double sigma
   return pack_coeffs(c_x, gamma * (1.0 + 1.0 / (2.0 * r)), -gamma / (2.0 * r));
 }
 
-StepCoeffs er_sde_coeffs(std::span<const float> sigmas, int step, double sigma_t, float shift_video) {
-  const double sigma_s = effective_sigma(sigmas, step, shift_video);
-  if (!(sigma_s > 0.0 && sigma_s < 1.0) || !(sigma_t > 0.0 && sigma_t < 1.0))
-    throw std::runtime_error("sampler: er_sde requires sigmas in (0, 1)");
+StepCoeffs er_sde_coeffs(std::span<const float> sigmas, int step, double sigma_t, float shift) {
+  const double sigma_s = effective_sigma(sigmas, step, shift);
+  require_open_unit_sigma(sigma_s, "er_sde");
+  require_open_unit_sigma(sigma_t, "er_sde");
   const double alpha_s = 1.0 - sigma_s;
   const double alpha_t = 1.0 - sigma_t;
   const double lam_s = sigma_s / alpha_s;
@@ -154,6 +161,10 @@ StepCoeffs er_sde_coeffs(std::span<const float> sigmas, int step, double sigma_t
   const double c_eps = alpha_t * std::sqrt(std::max(0.0, lam_t * lam_t - lam_s_r * lam_s_r));
 
   if (step >= 1) {
+    const double sigma_p1 = effective_sigma(sigmas, step - 1, shift);
+    require_open_unit_sigma(sigma_p1, "er_sde");
+    const double sigma_p2 = step >= 2 ? effective_sigma(sigmas, step - 2, shift) : 0.5;
+    if (step >= 2) require_open_unit_sigma(sigma_p2, "er_sde");
     const double delta = lam_t - lam_s;
     const double h_int = -delta / double(k_er_sde_quad_pts);
     double sum1 = 0.0;
@@ -166,7 +177,6 @@ StepCoeffs er_sde_coeffs(std::span<const float> sigmas, int step, double sigma_t
     }
     const double s1 = h_int * sum1;
     const double k2 = alpha_t * (delta + s1 * g_t);
-    const double sigma_p1 = effective_sigma(sigmas, step - 1, shift_video);
     const double lam_p1 = sigma_p1 / (1.0 - sigma_p1);
     const double d1 = lam_s - lam_p1;
     if (std::fabs(d1) > 1e-12) {
@@ -175,7 +185,6 @@ StepCoeffs er_sde_coeffs(std::span<const float> sigmas, int step, double sigma_t
       if (step >= 2) {
         const double s2 = h_int * sum2;
         const double k3 = alpha_t * (0.5 * delta * delta + s2 * g_t);
-        const double sigma_p2 = effective_sigma(sigmas, step - 2, shift_video);
         const double lam_p2 = sigma_p2 / (1.0 - sigma_p2);
         const double d2 = lam_p1 - lam_p2;
         const double d02 = 0.5 * (lam_s - lam_p2);
@@ -190,10 +199,10 @@ StepCoeffs er_sde_coeffs(std::span<const float> sigmas, int step, double sigma_t
   return pack_coeffs(c_x, w0, w1, w2, c_eps);
 }
 
-StepCoeffs dpmpp_sde_coeffs(std::span<const float> sigmas, int step, double sigma_t, float shift_video, bool third_order) {
-  const double sigma_s = effective_sigma(sigmas, step, shift_video);
-  if (!(sigma_s > 0.0 && sigma_s < 1.0) || !(sigma_t > 0.0 && sigma_t < 1.0))
-    throw std::runtime_error("sampler: dpmpp_sde requires sigmas in (0, 1)");
+StepCoeffs dpmpp_sde_coeffs(std::span<const float> sigmas, int step, double sigma_t, float shift, bool third_order) {
+  const double sigma_s = effective_sigma(sigmas, step, shift);
+  require_open_unit_sigma(sigma_s, "dpmpp_sde");
+  require_open_unit_sigma(sigma_t, "dpmpp_sde");
   const double lam_i = log_snr(sigma_s);
   const double lam_t = log_snr(sigma_t);
   const double h = lam_t - lam_i;
@@ -205,25 +214,31 @@ StepCoeffs dpmpp_sde_coeffs(std::span<const float> sigmas, int step, double sigm
   double w2 = 0.0;
   const double c_eps = sigma_t * std::sqrt(std::max(0.0, -std::expm1(-2.0 * h)));
 
-  if (step >= 1 && h > 0.0) {
-    const double lam_p1 = log_snr(effective_sigma(sigmas, step - 1, shift_video));
-    const double r0 = (lam_i - lam_p1) / h;
-    if (r0 > 1e-12) {
-      const double phi2 = third_order ? std::expm1(-h_eta) / h_eta + 1.0 : 0.0;
-      if (!third_order || step == 1) {
-        const double k = (third_order ? (1.0 - sigma_t) * phi2 : 0.5 * w0) / r0;
-        w0 += k;
-        w1 = -k;
-      } else {
-        const double r1 = (lam_p1 - log_snr(effective_sigma(sigmas, step - 2, shift_video))) / h;
-        if (r1 > 1e-12) {
-          const double c1 = (1.0 - sigma_t) * phi2;
-          const double c2 = -(1.0 - sigma_t) * (phi2 / h_eta - 0.5);
-          const double ka = (c1 * (2.0 * r0 + r1) + c2) / (r0 * (r0 + r1));
-          const double kb = (c1 * r0 + c2) / (r1 * (r0 + r1));
-          w0 += ka;
-          w1 = -(ka + kb);
-          w2 = kb;
+  if (step >= 1) {
+    const double sigma_p1 = effective_sigma(sigmas, step - 1, shift);
+    require_open_unit_sigma(sigma_p1, "dpmpp_sde");
+    const double sigma_p2 = (third_order && step >= 2) ? effective_sigma(sigmas, step - 2, shift) : 0.5;
+    if (third_order && step >= 2) require_open_unit_sigma(sigma_p2, "dpmpp_sde");
+    if (h > 0.0) {
+      const double lam_p1 = log_snr(sigma_p1);
+      const double r0 = (lam_i - lam_p1) / h;
+      if (r0 > 1e-12) {
+        const double phi2 = third_order ? std::expm1(-h_eta) / h_eta + 1.0 : 0.0;
+        if (!third_order || step == 1) {
+          const double k = (third_order ? (1.0 - sigma_t) * phi2 : 0.5 * w0) / r0;
+          w0 += k;
+          w1 = -k;
+        } else {
+          const double r1 = (lam_p1 - log_snr(sigma_p2)) / h;
+          if (r1 > 1e-12) {
+            const double c1 = (1.0 - sigma_t) * phi2;
+            const double c2 = -(1.0 - sigma_t) * (phi2 / h_eta - 0.5);
+            const double ka = (c1 * (2.0 * r0 + r1) + c2) / (r0 * (r0 + r1));
+            const double kb = (c1 * r0 + c2) / (r1 * (r0 + r1));
+            w0 += ka;
+            w1 = -(ka + kb);
+            w2 = kb;
+          }
         }
       }
     }
@@ -233,18 +248,24 @@ StepCoeffs dpmpp_sde_coeffs(std::span<const float> sigmas, int step, double sigm
 
 }
 
-int noise_count(Sampler sampler, int steps) {
-  if (steps < 1) throw std::runtime_error("sampler: steps must be at least 1, got " + std::to_string(steps));
-  return needs_step_noise(sampler) ? steps - 1 : 0;
+int noise_count(Sampler sampler, std::span<const float> sigmas) {
+  if (sigmas.size() < 2)
+    throw std::runtime_error("sampler: sigmas needs at least 2 entries, got " + std::to_string(sigmas.size()));
+  if (!std::isfinite(sigmas.back()))
+    throw std::runtime_error("sampler: terminal sigma must be finite");
+  if (!needs_step_noise(sampler)) return 0;
+  return sigmas.back() > 0.f ? int(sigmas.size()) - 1 : int(sigmas.size()) - 2;
 }
 
-StepCoeffs step_coeffs(Sampler sampler, std::span<const float> sigmas, int step, float shift_video) {
+StepCoeffs step_coeffs(Sampler sampler, std::span<const float> sigmas, int step, float shift) {
   if (sigmas.size() < 2) throw std::runtime_error("sampler: sigmas needs at least 2 entries");
   if (step < 0 || std::size_t(step + 1) >= sigmas.size())
     throw std::runtime_error("sampler: step " + std::to_string(step) + " out of range for " +
                              std::to_string(sigmas.size()) + " sigmas");
   const double sigma_s = double(sigmas[step]);
   const double sigma_t = double(sigmas[step + 1]);
+  if (!std::isfinite(sigma_s) || !std::isfinite(sigma_t))
+    throw std::runtime_error("sampler: sigmas must be finite");
   if (sigma_t <= 0.0) return {0.f, 1.f, 0.f, 0.f, 0.f};
   if (sampler == Sampler::lcm) return pack_coeffs(0.0, 1.0 - sigma_t, 0.0, 0.0, sigma_t);
   if (!(sigma_s > 0.0)) throw std::runtime_error("sampler: step requires positive current sigma");
@@ -252,11 +273,11 @@ StepCoeffs step_coeffs(Sampler sampler, std::span<const float> sigmas, int step,
     case Sampler::euler:
     case Sampler::piflow: return euler_coeffs(sigma_s, sigma_t);
     case Sampler::res_multistep: return res_multistep_coeffs(sigmas, step, sigma_s, sigma_t);
-    case Sampler::er_sde: return er_sde_coeffs(sigmas, step, sigma_t, shift_video);
+    case Sampler::er_sde: return er_sde_coeffs(sigmas, step, sigma_t, shift);
     case Sampler::euler_ancestral: return euler_ancestral_coeffs(sigma_s, sigma_t);
     case Sampler::dpmpp_2m: return dpmpp_2m_coeffs(sigmas, step, sigma_s, sigma_t);
-    case Sampler::dpmpp_2m_sde: return dpmpp_sde_coeffs(sigmas, step, sigma_t, shift_video, false);
-    case Sampler::dpmpp_3m_sde: return dpmpp_sde_coeffs(sigmas, step, sigma_t, shift_video, true);
+    case Sampler::dpmpp_2m_sde: return dpmpp_sde_coeffs(sigmas, step, sigma_t, shift, false);
+    case Sampler::dpmpp_3m_sde: return dpmpp_sde_coeffs(sigmas, step, sigma_t, shift, true);
     case Sampler::lcm: break;
   }
   throw std::runtime_error("sampler: unknown sampler");
