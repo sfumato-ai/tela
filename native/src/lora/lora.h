@@ -104,7 +104,8 @@ struct Stack {
 Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPolicy policy = {});
 bool is_adapter_tensor(std::string_view name) noexcept;
 bool is_kron_tensor(std::string_view name) noexcept;
-bool has_peft_adapter_infix(std::string_view name) noexcept;
+std::optional<std::string_view> peft_infix_stem(std::string_view name) noexcept;
+inline bool has_peft_adapter_infix(std::string_view name) noexcept { return peft_infix_stem(name).has_value(); }
 std::optional<SuffixPair> find_suffix_pair(const Safetensors& map, std::string_view stem) noexcept;
 float resolve_scale(const Safetensors& map, const std::filesystem::path& path, std::string_view stem, int rank,
                     float strength);

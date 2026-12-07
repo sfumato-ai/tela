@@ -23,12 +23,6 @@ constexpr SuffixPair k_suffix_pairs[] = {
     {".lora_A.weight", ".lora_B.weight"}, {".lora_down.weight", ".lora_up.weight"}, k_kron_pair};
 constexpr std::string_view k_alpha_suffix = ".alpha", k_dm_prefix = "diffusion_model.", k_kohya_prefix = "lora_unet_";
 
-std::string shape_text(const TensorView& v) {
-  std::string s = "[";
-  for (std::size_t i = 0; i < v.shape.size(); ++i) s += (i ? ", " : "") + std::to_string(v.shape[i]);
-  return s + "]";
-}
-
 float read_alpha(const Safetensors& map, std::string_view name) {
   float value = 0.f;
   read_into(map, name, &value, 1);
@@ -47,8 +41,6 @@ std::optional<float> metadata_alpha(const Safetensors& map, const std::filesyste
     throw std::runtime_error(path.string() + ": invalid __metadata__.lora_alpha '" + it->second + "'");
   }
 }
-
-bool is_factor_dtype(Dtype d) { return d == Dtype::bf16 || d == Dtype::f16 || d == Dtype::f32; }
 
 std::string kohya_key(std::string_view key) {
   const std::string_view bare = key.starts_with(k_dm_prefix) ? key.substr(k_dm_prefix.size()) : key;
@@ -193,22 +185,22 @@ void check_factors(const File& file, const Safetensors& map, const Linear& linea
   const std::string up_name = std::string(file_key) + std::string(pair.up);
   if (!map.has(up_name)) throw std::runtime_error(where + std::string(pair.down) + " has no " + std::string(pair.up));
   const TensorView &a = map.at(std::string(file_key) + std::string(pair.down)), &b = map.at(up_name);
-  if (!is_factor_dtype(a.dtype) || !is_factor_dtype(b.dtype))
+  if (!is_float_dtype(a.dtype) || !is_float_dtype(b.dtype))
     throw std::runtime_error(where + "the factors are not BF16, F16 or F32");
   if (a.shape.size() != 2 || a.shape[0] < 1 || a.shape[1] != linear.cols)
-    throw std::runtime_error(where + "lora_A is " + shape_text(a) + ", " + need + ", so it needs [rank, " +
+    throw std::runtime_error(where + "lora_A is " + format_shape(a.shape) + ", " + need + ", so it needs [rank, " +
                              std::to_string(linear.cols) + "]");
   if (!from_alias) {
     if (b.shape.size() != 2 || b.shape[0] != linear.rows || b.shape[1] != a.shape[0])
-      throw std::runtime_error(where + "lora_B is " + shape_text(b) + ", " + need + " and lora_A is " + shape_text(a) +
-                               ", so it needs [" + std::to_string(linear.rows) + ", " + std::to_string(a.shape[0]) +
-                               "]");
+      throw std::runtime_error(where + "lora_B is " + format_shape(b.shape) + ", " + need + " and lora_A is " +
+                               format_shape(a.shape) + ", so it needs [" + std::to_string(linear.rows) + ", " +
+                               std::to_string(a.shape[0]) + "]");
   } else {
     if (b.shape.size() != 2 || b.shape[1] != a.shape[0])
-      throw std::runtime_error(where + "lora_B is " + shape_text(b) + ", " + need + " and lora_A is " + shape_text(a) +
-                               ", so it needs [rows, " + std::to_string(a.shape[0]) + "]");
+      throw std::runtime_error(where + "lora_B is " + format_shape(b.shape) + ", " + need + " and lora_A is " +
+                               format_shape(a.shape) + ", so it needs [rows, " + std::to_string(a.shape[0]) + "]");
     if (row_offset < 0 || b.shape[0] < 1 || std::int64_t(row_offset) + b.shape[0] > linear.rows)
-      throw std::runtime_error(where + "sliced lora_B " + shape_text(b) + " at row_offset " +
+      throw std::runtime_error(where + "sliced lora_B " + format_shape(b.shape) + " at row_offset " +
                                std::to_string(row_offset) + " exceeds " + need);
   }
 }
@@ -220,16 +212,16 @@ void check_kron(const File& file, const Safetensors& map, const Linear& linear, 
   if (!map.has(w2_name)) throw std::runtime_error(where + "lokr_w1 has no lokr_w2");
   const auto& w1 = map.at(std::string(stem) + std::string(k_kron_pair.down));
   const auto& w2 = map.at(w2_name);
-  if (!is_factor_dtype(w1.dtype) || !is_factor_dtype(w2.dtype))
+  if (!is_float_dtype(w1.dtype) || !is_float_dtype(w2.dtype))
     throw std::runtime_error(where + "the kron factors are not BF16, F16 or F32");
   if (w1.shape.size() != 2 || w2.shape.size() != 2)
-    throw std::runtime_error(where + "the kron factors are " + shape_text(w1) + " and " + shape_text(w2) +
-                             ", both must be 2-D");
+    throw std::runtime_error(where + "the kron factors are " + format_shape(w1.shape) + " and " +
+                             format_shape(w2.shape) + ", both must be 2-D");
   const auto r1 = w1.shape[0], c1 = w1.shape[1], r2 = w2.shape[0], c2 = w2.shape[1];
   if (r1 <= 0 || c1 <= 0 || r2 <= 0 || c2 <= 0 || row_offset < 0 || row_offset >= linear.rows ||
       r1 > (linear.rows - row_offset) / r2 || (!from_alias && r1 * r2 != linear.rows) ||
       linear.cols % c1 != 0 || linear.cols / c1 != c2)
-    throw std::runtime_error(where + "kron(" + shape_text(w1) + ", " + shape_text(w2) +
+    throw std::runtime_error(where + "kron(" + format_shape(w1.shape) + ", " + format_shape(w2.shape) +
                              ") at row_offset " + std::to_string(row_offset) +
                              " does not match the weight, the linear is " +
                              std::to_string(linear.rows) + " x " + std::to_string(linear.cols));
@@ -288,13 +280,13 @@ bool is_adapter_tensor(std::string_view name) noexcept { return classify_tensor_
 
 bool is_kron_tensor(std::string_view name) noexcept { return name.ends_with(k_kron_pair.down) || name.ends_with(k_kron_pair.up); }
 
-bool has_peft_adapter_infix(std::string_view name) noexcept {
+std::optional<std::string_view> peft_infix_stem(std::string_view name) noexcept {
   static constexpr std::string_view k_infixes[] = {".lora_A.", ".lora_B.", ".lora_down.", ".lora_up."};
   for (std::string_view infix : k_infixes) {
     const std::size_t pos = name.find(infix);
-    if (pos != std::string_view::npos && name.substr(pos + infix.size()) != "weight") return true;
+    if (pos != std::string_view::npos && name.substr(pos + infix.size()) != "weight") return name.substr(0, pos);
   }
-  return false;
+  return std::nullopt;
 }
 
 std::optional<SuffixPair> find_suffix_pair(const Safetensors& map, std::string_view stem) noexcept {

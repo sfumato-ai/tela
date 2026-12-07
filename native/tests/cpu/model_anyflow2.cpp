@@ -227,7 +227,7 @@ void test_policy_prefixes_and_guards() {
     const lora::Stack st = lora::open(std::array{lora::File{lp, 1.f, lora::Apply::fold}}, linears, pol);
     const auto src = model::find_basis_source(st, lora::Apply::fold, true);
     require(src.has_value(), tag + ": find_basis_source finds basis");
-    basis::validate_streams(*src->file, src->path, model::h3_basis_streams(true), 1.f);
+    basis::validate_streams(*src->file, src->path, model::basis_streams(true), 1.f);
     const basis::Meta m = basis::parse_meta(*src->file, src->path);
     require(std::fabs(m.final_step_scale - 0.6f) < 1e-6f && m.default_steps == 4, tag + ": fallback meta");
   }
@@ -258,7 +258,7 @@ void test_policy_prefixes_and_guards() {
   write_bf16_st(orphan_b, {{"proj_out.basis_proj.lora_B.weight", {4 * model::video_in, 8}, 0.01f}});
   require(check::error_of([&] {
             const Safetensors st(orphan_b);
-            basis::validate_streams(st, orphan_b, model::h3_basis_streams(false), 1.f);
+            basis::validate_streams(st, orphan_b, model::basis_streams(false), 1.f);
           }).find("orphaned") != std::string::npos,
           "orphaned lora_B fails fast");
 
@@ -413,7 +413,7 @@ void test_export_round_trip() {
                      {{"horizon_basis", "triangular"}, {"horizon_final_step_scale", "0.6"}, {"horizon_steps", "4"}});
 
   const Safetensors src_st(src_path);
-  const auto streams = model::h3_basis_streams(true);
+  const auto streams = model::basis_streams(true);
   const basis::ExportData exp = basis::prepare_export(src_st, src_path, streams, 0.75f, "model.diffusion_model.");
   require(exp.specs.size() == 6 && exp.payloads.size() == 6, "2 streams x (A, B, alpha) exported");
 

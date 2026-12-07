@@ -92,10 +92,10 @@ int main() {
     const model::Options opts = model::parse(p8);
     check::require(opts.steps == 8 && opts.pack.knots.empty() && opts.pack.shift_video == 12.f,
                    "steps=8 sets options.steps and clears explicit knots");
-    const std::vector<float> s8 = engine::piflow_sigmas(8, 12.f);
+    const std::vector<float> s8 = model::shifted_schedule(8, 12.f);
     check::require(s8.size() == 9 && std::fabs(s8.front() - 1.f) < 1e-5f && s8.back() == 0.f,
                    "piflow_sigmas(8, 12) has 9 monotonically decreasing knots ending at 0");
-    check::require(!check::error_of([] { (void)engine::piflow_sigmas(4, 1e9f); }).empty(),
+    check::require(!check::error_of([] { (void)model::shifted_schedule(4, 1e9f); }).empty(),
                    "piflow_sigmas rejects non-monotonic collapsed schedule");
 
     {

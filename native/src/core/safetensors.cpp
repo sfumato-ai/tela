@@ -454,7 +454,6 @@ void read_into(const Safetensors& file, std::string_view name, __nv_bfloat16* ds
   read_float_into(file, name, dst, count);
 }
 
-namespace {
 std::string format_shape(std::span<const std::int64_t> shape) {
   std::string out = "[";
   for (std::size_t i = 0; i < shape.size(); ++i) {
@@ -465,6 +464,7 @@ std::string format_shape(std::span<const std::int64_t> shape) {
   return out;
 }
 
+namespace {
 void check_shape(const Safetensors& file, std::string_view name, const TensorView& view,
                  std::span<const std::int64_t> shape) {
   if (view.shape.size() != shape.size() || !std::equal(view.shape.begin(), view.shape.end(), shape.begin()))
@@ -486,7 +486,7 @@ const TensorView& expect_tensor(const Safetensors& file, std::string_view name, 
 const TensorView& expect_float(const Safetensors& file, std::string_view name,
                                std::span<const std::int64_t> shape) {
   const TensorView& view = file.at(name);
-  if (view.dtype != Dtype::f32 && view.dtype != Dtype::bf16 && view.dtype != Dtype::f16)
+  if (!is_float_dtype(view.dtype))
     throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has non-float dtype " +
                              dtype_name(view.dtype));
   check_shape(file, name, view, shape);

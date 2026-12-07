@@ -36,6 +36,36 @@ PddConfig probe_checkpoint_pdd(const Safetensors& ckpt, bool& has_audio) {
   return parse_pdd_config(cfg_json, rows_of("final_layer.video_out.weight"), rows_of("final_layer.audio_out.weight"));
 }
 
+void check_head_conflicts(const std::filesystem::path& ckpt_path, int pdd_steps, bool ckpt_basis,
+                          const std::filesystem::path& basis_lora, const std::filesystem::path& dwd_adapter = {},
+                          const std::filesystem::path& overlay = {}) {
+  if (pdd_steps > 1 && ckpt_basis) {
+    throw std::runtime_error(ckpt_path.string() +
+                             ": checkpoint contains both PDD multi-head weights and AnyFlow 2.0 basis_proj tensors");
+  }
+  const bool has_overlay = !dwd_adapter.empty() || !overlay.empty();
+  const std::string ov = has_overlay ? (dwd_adapter.empty() ? overlay : dwd_adapter).filename().string() : std::string{};
+  if (!basis_lora.empty()) {
+    if (pdd_steps > 1) {
+      throw std::runtime_error("AnyFlow 2.0 LoRA (" + basis_lora.filename().string() +
+                               ") cannot be combined with a PDD multi-head checkpoint (pdd_steps=" +
+                               std::to_string(pdd_steps) + "); use a stock single-head H3 checkpoint");
+    }
+    if (ckpt_basis) {
+      throw std::runtime_error("AnyFlow 2.0 LoRA (" + basis_lora.filename().string() +
+                               ") cannot be stacked on a checkpoint that already embeds AnyFlow 2.0 basis heads");
+    }
+    if (has_overlay) {
+      throw std::runtime_error("AnyFlow 2.0 LoRA (" + basis_lora.filename().string() +
+                               ") cannot be combined with DiT adapter overlay / --dwd-adapter (" + ov + ")");
+    }
+  } else if (ckpt_basis && has_overlay) {
+    throw std::runtime_error(ckpt_path.filename().string() +
+                             ": self-contained AnyFlow 2.0 checkpoint cannot be combined with DiT adapter overlay / "
+                             "--dwd-adapter (" + ov + ")");
+  }
+}
+
 }
 
 std::size_t StepHead::dyn_weight_elems() const noexcept {
@@ -55,10 +85,10 @@ std::size_t StepHead::scratch_bytes() const noexcept {
   return std::max(v, a);
 }
 
-std::array<basis::StreamSpec, 2> h3_basis_streams(bool require_audio) noexcept {
+std::array<basis::StreamSpec, 2> basis_streams(bool require_audio) noexcept {
   return {{
-      {"proj_out.basis_proj", video_in, hidden, true},
-      {"audio_proj_out.basis_proj", audio_in, hidden, require_audio},
+      {k_video_basis_stem, video_in, hidden, true},
+      {k_audio_basis_stem, audio_in, hidden, require_audio},
   }};
 }
 
@@ -171,12 +201,9 @@ void validate_head_compat(const std::filesystem::path& checkpoint, std::span<con
   const Safetensors ckpt(checkpoint);
   bool has_audio = true;
   const PddConfig pdd = probe_checkpoint_pdd(ckpt, has_audio);
-  const auto streams = h3_basis_streams(has_audio);
+  const auto streams = basis_streams(has_audio);
   const bool ckpt_basis = basis::has_any_stream(ckpt, streams);
-  if (pdd.steps > 1 && ckpt_basis) {
-    throw std::runtime_error(checkpoint.string() +
-                             ": checkpoint contains both PDD multi-head weights and AnyFlow 2.0 basis_proj tensors");
-  }
+  check_head_conflicts(checkpoint, pdd.steps, ckpt_basis, {}, dwd_adapter, overlay);
   if (ckpt_basis) {
     basis::validate_streams(ckpt, checkpoint, streams, 1.f);
     (void)basis::parse_meta(ckpt, checkpoint);
@@ -198,32 +225,12 @@ void validate_head_compat(const std::filesystem::path& checkpoint, std::span<con
     basis_lora = f.path;
   }
 
-  if (!basis_lora.empty()) {
-    if (pdd.steps > 1) {
-      throw std::runtime_error("AnyFlow 2.0 LoRA (" + basis_lora.filename().string() +
-                               ") cannot be combined with a PDD multi-head checkpoint (pdd_steps=" +
-                               std::to_string(pdd.steps) + "); use a stock single-head H3 checkpoint");
-    }
-    if (ckpt_basis) {
-      throw std::runtime_error("AnyFlow 2.0 LoRA (" + basis_lora.filename().string() +
-                               ") cannot be stacked on a checkpoint that already embeds AnyFlow 2.0 basis heads");
-    }
-    if (!dwd_adapter.empty() || !overlay.empty()) {
-      const std::string ov = (dwd_adapter.empty() ? overlay : dwd_adapter).filename().string();
-      throw std::runtime_error("AnyFlow 2.0 LoRA (" + basis_lora.filename().string() +
-                               ") cannot be combined with DiT adapter overlay / --dwd-adapter (" + ov + ")");
-    }
-  } else if (ckpt_basis && (!dwd_adapter.empty() || !overlay.empty())) {
-    const std::string ov = (dwd_adapter.empty() ? overlay : dwd_adapter).filename().string();
-    throw std::runtime_error(checkpoint.filename().string() +
-                             ": self-contained AnyFlow 2.0 checkpoint cannot be combined with DiT adapter overlay / "
-                             "--dwd-adapter (" + ov + ")");
-  }
+  check_head_conflicts(checkpoint, pdd.steps, ckpt_basis, basis_lora, dwd_adapter, overlay);
 }
 
 std::optional<BasisSource> find_basis_source(const lora::Stack& stack, std::optional<lora::Apply> filter,
                                              bool require_audio) {
-  const auto streams = h3_basis_streams(require_audio);
+  const auto streams = basis_streams(require_audio);
   std::optional<BasisSource> found;
   for (std::size_t i = 0; i < stack.files.size(); ++i) {
     const lora::File& f = stack.files[i];
@@ -241,15 +248,29 @@ std::optional<BasisSource> find_basis_source(const lora::Stack& stack, std::opti
   return found;
 }
 
-std::optional<BasisSource> find_checkpoint_basis(const Safetensors& file, const std::filesystem::path& path,
-                                                 bool require_audio) {
-  if (!basis::has_any_stream(file, h3_basis_streams(require_audio))) return std::nullopt;
-  return BasisSource{&file, path, 1.f};
+std::optional<BasisSource> resolve_folded_basis(const Safetensors& ckpt, const std::filesystem::path& ckpt_path,
+                                                const lora::Stack& stack, int pdd_steps, bool has_audio) {
+  const bool ckpt_basis = basis::has_any_stream(ckpt, basis_streams(has_audio));
+  const auto fold_basis = find_basis_source(stack, lora::Apply::fold, has_audio);
+  check_head_conflicts(ckpt_path, pdd_steps, ckpt_basis, fold_basis ? fold_basis->path : std::filesystem::path{});
+  if (fold_basis) return fold_basis;
+  if (ckpt_basis) return BasisSource{&ckpt, ckpt_path, 1.f};
+  return std::nullopt;
+}
+
+std::optional<BasisSource> resolve_branch_basis(const lora::Stack& stack, const StepHead& head, bool has_audio) {
+  const auto branch_basis = find_basis_source(stack, lora::Apply::branch, has_audio);
+  if (!branch_basis) return std::nullopt;
+  const int pdd_steps = head.kind == HeadKind::pdd ? head.pdd_steps : 1;
+  check_head_conflicts({}, pdd_steps, head.basis_in_main_heap, branch_basis->path);
+  basis::validate_streams(*branch_basis->file, branch_basis->path, basis_streams(has_audio), branch_basis->strength);
+  (void)basis::parse_meta(*branch_basis->file, branch_basis->path);
+  return branch_basis;
 }
 
 void load_basis_head(const BasisSource& src, Heap& dst_heap, bool has_audio, StepHead& head, bool in_main_heap,
                      cudaStream_t stream, PinnedUploader* uploader) {
-  const auto streams = h3_basis_streams(has_audio);
+  const auto streams = basis_streams(has_audio);
   basis::validate_streams(*src.file, src.path, streams, src.strength);
   const basis::Meta meta = basis::parse_meta(*src.file, src.path);
   const auto active = std::span<const basis::StreamSpec>(streams).subspan(0, has_audio ? 2 : 1);

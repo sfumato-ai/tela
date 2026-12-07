@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string_view>
+
 namespace h3::model {
 
 inline constexpr int block_count = 50;
@@ -22,5 +24,7 @@ inline constexpr int mlp_rows = 4096;
 inline constexpr float eps = 1e-5f;
 inline constexpr float shift_video = 12.f;
 inline constexpr float shift_audio = 3.f;
+inline constexpr std::string_view k_video_basis_stem = "proj_out.basis_proj";
+inline constexpr std::string_view k_audio_basis_stem = "audio_proj_out.basis_proj";
 
 }

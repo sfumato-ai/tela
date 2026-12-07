@@ -702,25 +702,10 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
   detail::ExportPrefix prefix = detail::prepare_export_prefix(l, linears, true);
   const bool has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
   const PddConfig pdd = detail::detect_pdd_config(file, l);
-  const auto ckpt_basis = find_checkpoint_basis(file, checkpoint, has_audio);
-  const auto fold_basis = find_basis_source(stack, lora::Apply::fold, has_audio);
-  if (ckpt_basis && pdd.steps > 1) {
-    throw std::runtime_error(checkpoint.string() +
-                             ": checkpoint contains both PDD multi-head weights and AnyFlow 2.0 basis_proj tensors");
-  }
-  if (fold_basis && pdd.steps > 1) {
-    throw std::runtime_error("AnyFlow 2.0 LoRA (" + fold_basis->path.filename().string() +
-                             ") cannot be combined with a PDD multi-head checkpoint (pdd_steps=" +
-                             std::to_string(pdd.steps) + "); use a stock single-head H3 checkpoint");
-  }
-  if (ckpt_basis && fold_basis) {
-    throw std::runtime_error("AnyFlow 2.0 LoRA (" + fold_basis->path.filename().string() +
-                             ") cannot be stacked on a checkpoint that already embeds AnyFlow 2.0 basis heads");
-  }
-  const std::optional<BasisSource> basis_src = fold_basis ? fold_basis : ckpt_basis;
+  const auto basis_src = resolve_folded_basis(file, checkpoint, stack, pdd.steps, has_audio);
   basis::ExportData basis_export;
   if (basis_src) {
-    const auto streams = h3_basis_streams(has_audio);
+    const auto streams = basis_streams(has_audio);
     basis::validate_streams(*basis_src->file, basis_src->path, streams, basis_src->strength);
     const auto active = std::span<const basis::StreamSpec>(streams).subspan(0, has_audio ? 2 : 1);
     basis_export = basis::prepare_export(*basis_src->file, basis_src->path, active, basis_src->strength, detail::root);

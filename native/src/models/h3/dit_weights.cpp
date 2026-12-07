@@ -643,23 +643,8 @@ void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weig
                            w.has_audio ? "yes" : "no"));
   }
   if (w.head.has_output_head()) {
-    const auto ckpt_basis = find_checkpoint_basis(file, l.path, w.has_audio);
-    const auto fold_basis = find_basis_source(l.stack, lora::Apply::fold, w.has_audio);
-    if (ckpt_basis && w.head.pdd_steps > 1) {
-      throw std::runtime_error(l.path.string() +
-                               ": checkpoint contains both PDD multi-head weights and AnyFlow 2.0 basis_proj tensors");
-    }
-    if (fold_basis && w.head.pdd_steps > 1) {
-      throw std::runtime_error("AnyFlow 2.0 LoRA (" + fold_basis->path.filename().string() +
-                               ") cannot be combined with a PDD multi-head checkpoint (pdd_steps=" +
-                               std::to_string(w.head.pdd_steps) + "); use a stock single-head H3 checkpoint");
-    }
-    if (ckpt_basis && fold_basis) {
-      throw std::runtime_error("AnyFlow 2.0 LoRA (" + fold_basis->path.filename().string() +
-                               ") cannot be stacked on a checkpoint that already embeds AnyFlow 2.0 basis heads");
-    }
-    if (ckpt_basis) load_basis_head(*ckpt_basis, l.heap, w.has_audio, w.head, true, l.stream, l.uploader);
-    else if (fold_basis) load_basis_head(*fold_basis, l.heap, w.has_audio, w.head, true, l.stream, l.uploader);
+    if (const auto src = resolve_folded_basis(file, l.path, l.stack, w.head.pdd_steps, w.has_audio))
+      load_basis_head(*src, l.heap, w.has_audio, w.head, true, l.stream, l.uploader);
   }
   w.refiner_norm = detail::upload<bf16>(l, "token_refiner.final_norm.weight", {hidden});
 }
@@ -887,21 +872,7 @@ void clear_branches(Model& model, bool release_va) noexcept {
 
 void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream) {
   Weights& w = model.weights;
-  const auto branch_basis = find_basis_source(stack, lora::Apply::branch, w.has_audio);
-  if (branch_basis) {
-    if (w.head.kind == HeadKind::pdd) {
-      throw std::runtime_error("AnyFlow 2.0 LoRA (" + branch_basis->path.filename().string() +
-                               ") cannot be combined with a PDD multi-head checkpoint (pdd_steps=" +
-                               std::to_string(w.head.pdd_steps) + "); use a stock single-head H3 checkpoint");
-    }
-    if (w.head.basis_in_main_heap) {
-      throw std::runtime_error("AnyFlow 2.0 LoRA (" + branch_basis->path.filename().string() +
-                               ") cannot be stacked on a checkpoint that already embeds AnyFlow 2.0 basis heads");
-    }
-    basis::validate_streams(*branch_basis->file, branch_basis->path, h3_basis_streams(w.has_audio),
-                            branch_basis->strength);
-    (void)basis::parse_meta(*branch_basis->file, branch_basis->path);
-  }
+  const auto branch_basis = resolve_branch_basis(stack, w.head, w.has_audio);
   clear_branches(model, false);
 
   const std::vector<lora::Linear> linears = model::linears();

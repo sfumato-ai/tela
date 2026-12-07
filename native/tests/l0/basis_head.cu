@@ -171,7 +171,7 @@ void test_load_f32_and_select_head(cudaStream_t stream) {
     max_d = std::max(max_d, std::abs(double(__bfloat162float(out_unshifted[i])) - double(__bfloat162float(out_shifted[i]))));
   check::require(max_d > 1e-4, "audio shift_to=3 diverges from shift_to=12");
 
-  const auto streams = model::h3_basis_streams(true);
+  const auto streams = model::basis_streams(true);
   const basis::ExportData exp = basis::prepare_export(st, f32_path, streams, 0.8f, "model.diffusion_model.");
   const fs::path rt_path = tmp.dir / "rt_export.safetensors";
   SafetensorsStreamWriter writer(rt_path, exp.specs, exp.metadata);

@@ -210,13 +210,13 @@ int main() {
     }
 
     {
-      const auto s2 = engine::piflow_sigmas(2, 12.f);
+      const auto s2 = model::shifted_schedule(2, 12.f);
       check::require(s2.size() == 3, "2-step pi-Flow needs 3 sigmas");
       check::require(s2[0] == 1.f, "2-step pi-H3 1.5 sigma[0] must be 1.0");
       check::require(std::abs(s2[1] - float(6.0 / 7.0)) < 1e-6f, "2-step pi-H3 1.5 sigma[1] mismatch");
       check::require(s2[2] == 0.f, "2-step sigma[2] must be 0");
 
-      const auto s4 = engine::piflow_sigmas(4, 12.f);
+      const auto s4 = model::shifted_schedule(4, 12.f);
       check::require(s4.size() == 5 && s4[4] == 0.f, "4-step pi-Flow needs 5 sigmas ending in 0");
       for (std::size_t i = 1; i < s4.size(); ++i)
         check::require(s4[i] < s4[i - 1], "4-step pi-Flow sigmas must strictly decrease");
@@ -225,7 +225,7 @@ int main() {
       check::require(std::abs(s4[2] - 0.9f) < 1e-6f, "4-step pi-H3 1.5 sigma[2] mismatch");
       check::require(std::abs(s4[3] - float(2.0 / 3.0)) < 1e-6f, "4-step pi-H3 1.5 sigma[3] mismatch");
 
-      const auto s4_custom = engine::piflow_sigmas(4, 12.f, 0.96f, 0.6f);
+      const auto s4_custom = model::shifted_schedule(4, 12.f, 0.96f, 0.6f);
       check::require(s4_custom.size() == 5 && s4_custom[4] == 0.f, "custom pi-Flow needs 5 sigmas");
       check::require(std::abs(s4_custom[0] - (12.f * 0.96f / (1.f + 11.f * 0.96f))) < 1e-6f,
                      "custom pi-Flow max_raw_t override mismatch");

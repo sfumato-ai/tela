@@ -87,7 +87,7 @@ struct BasisSource {
   float strength = 1.f;
 };
 
-std::array<basis::StreamSpec, 2> h3_basis_streams(bool require_audio) noexcept;
+std::array<basis::StreamSpec, 2> basis_streams(bool require_audio) noexcept;
 
 PddConfig parse_pdd_config(std::string_view config_json, std::int64_t video_out_rows = 0,
                            std::int64_t audio_out_rows = 0);
@@ -101,8 +101,9 @@ void validate_head_compat(const std::filesystem::path& checkpoint, std::span<con
 
 std::optional<BasisSource> find_basis_source(const lora::Stack& stack, std::optional<lora::Apply> filter,
                                              bool require_audio);
-std::optional<BasisSource> find_checkpoint_basis(const Safetensors& file, const std::filesystem::path& path,
-                                                 bool require_audio);
+std::optional<BasisSource> resolve_folded_basis(const Safetensors& ckpt, const std::filesystem::path& ckpt_path,
+                                                const lora::Stack& stack, int pdd_steps, bool has_audio);
+std::optional<BasisSource> resolve_branch_basis(const lora::Stack& stack, const StepHead& head, bool has_audio);
 
 void load_basis_head(const BasisSource& src, Heap& dst_heap, bool has_audio, StepHead& head,
                      bool in_main_heap, cudaStream_t stream, PinnedUploader* uploader = nullptr);

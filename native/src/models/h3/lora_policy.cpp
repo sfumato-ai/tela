@@ -94,7 +94,7 @@ bool is_h3_basis_tensor(std::string_view tensor_name) noexcept {
   for (std::string_view s : k_sfx) {
     if (!bare.ends_with(s)) continue;
     const std::string_view stem = bare.substr(0, bare.size() - s.size());
-    return stem == "proj_out.basis_proj" || stem == "audio_proj_out.basis_proj";
+    return stem == k_video_basis_stem || stem == k_audio_basis_stem;
   }
   return false;
 }

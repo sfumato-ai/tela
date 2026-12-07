@@ -22,6 +22,8 @@ constexpr int k_coeff_tile = 256;
 constexpr int k_threads = 256;
 constexpr std::size_t k_align = 256;
 constexpr std::size_t k_gemm_ws_bytes = std::size_t(4) << 20;
+constexpr lora::SuffixPair k_lora_pairs[] = {
+    {".lora_A.weight", ".lora_B.weight"}, {".lora_down.weight", ".lora_up.weight"}};
 
 struct CoeffTile {
   float c[k_coeff_tile];
@@ -57,34 +59,40 @@ double segment_integral(double l, double r, double slope, double vl, double shif
   return mass * (vl + slope * len * f);
 }
 
-bool is_float_dtype(Dtype d) noexcept {
-  return d == Dtype::bf16 || d == Dtype::f16 || d == Dtype::f32;
+struct ScratchLayout {
+  std::size_t b_eff_bytes = 0;
+  std::size_t accum_bytes = 0;
+  std::size_t total_bytes = 0;
+};
+
+ScratchLayout scratch_layout(int out_dim, int rank, int basis_count) noexcept {
+  if (out_dim <= 0 || rank <= 0 || basis_count <= 0) return {};
+  const std::size_t elems = std::size_t(out_dim) * std::size_t(rank);
+  const std::size_t b_eff = round_up(elems * sizeof(__nv_bfloat16), k_align);
+  const std::size_t accum = basis_count > k_coeff_tile ? round_up(elems * sizeof(float), k_align) : 0;
+  return {b_eff, accum, b_eff + accum + k_gemm_ws_bytes};
 }
 
-std::string shape_text(const TensorView& v) {
-  std::string out = "[";
-  for (std::size_t i = 0; i < v.shape.size(); ++i) out += (i ? ", " : "") + std::to_string(v.shape[i]);
-  return out + "]";
-}
+struct StreamTensors {
+  std::string stem;
+  std::string a_name;
+  std::string b_name;
+  const TensorView* a = nullptr;
+  const TensorView* b = nullptr;
+};
 
-std::optional<std::string> find_stream_stem(const Safetensors& st, std::string_view canonical_stem) noexcept {
-  static constexpr std::string_view k_downs[] = {".lora_A.weight", ".lora_down.weight"};
+std::optional<StreamTensors> find_stream(const Safetensors& st, std::string_view canonical_stem) {
   for (const std::string& name : st.names()) {
     const std::string_view sv(name);
-    for (std::string_view sfx : k_downs) {
-      if (!sv.ends_with(sfx)) continue;
-      const std::string_view raw = sv.substr(0, sv.size() - sfx.size());
-      if (lora::strip_prefixes(raw) == canonical_stem) return std::string(raw);
+    for (const lora::SuffixPair& pair : k_lora_pairs) {
+      if (!sv.ends_with(pair.down)) continue;
+      const std::string_view raw = sv.substr(0, sv.size() - pair.down.size());
+      if (lora::strip_prefixes(raw) != canonical_stem) continue;
+      std::string stem(raw);
+      std::string b_name = stem + std::string(pair.up);
+      const TensorView* b = st.has(b_name) ? &st.at(b_name) : nullptr;
+      return StreamTensors{std::move(stem), name, std::move(b_name), &st.at(name), b};
     }
-  }
-  return std::nullopt;
-}
-
-std::optional<std::string_view> peft_stem_prefix(std::string_view name) noexcept {
-  static constexpr std::string_view k_infixes[] = {".lora_A.", ".lora_B.", ".lora_down.", ".lora_up."};
-  for (std::string_view infix : k_infixes) {
-    const std::size_t pos = name.find(infix);
-    if (pos != std::string_view::npos && name.substr(pos + infix.size()) != "weight") return name.substr(0, pos);
   }
   return std::nullopt;
 }
@@ -176,15 +184,11 @@ float coeffs(Kind kind, float sigma, float sigma_next, float shift_from, std::sp
 }
 
 std::size_t scratch_bytes(int out_dim, int rank, int basis_count) noexcept {
-  if (out_dim <= 0 || rank <= 0 || basis_count <= 0) return 0;
-  const std::size_t elems = std::size_t(out_dim) * std::size_t(rank);
-  const std::size_t b_eff = round_up(elems * sizeof(__nv_bfloat16), k_align);
-  const std::size_t accum = basis_count > k_coeff_tile ? round_up(elems * sizeof(float), k_align) : 0;
-  return b_eff + accum + k_gemm_ws_bytes;
+  return scratch_layout(out_dim, rank, basis_count).total_bytes;
 }
 
 void materialize(const __nv_bfloat16* base_w, const Factors& factors, std::span<const float> c, float base_scale,
-                 __nv_bfloat16* out_w, void* scratch, std::size_t scratch_n, cudaStream_t stream) {
+                 __nv_bfloat16* out_w, void* scratch, std::size_t scratch_cap_bytes, cudaStream_t stream) {
   if (!base_w || !out_w || !factors.a || !factors.b)
     throw std::invalid_argument("horizon_basis: null weight or factor pointer");
   if (out_w == base_w) throw std::invalid_argument("horizon_basis: out_w must not alias base_w");
@@ -204,19 +208,16 @@ void materialize(const __nv_bfloat16* base_w, const Factors& factors, std::span<
     return;
   }
 
-  const std::size_t need = scratch_bytes(factors.out_dim, factors.rank, factors.basis_count);
-  if (!scratch || scratch_n < need)
+  const ScratchLayout sl = scratch_layout(factors.out_dim, factors.rank, factors.basis_count);
+  if (!scratch || scratch_cap_bytes < sl.total_bytes)
     throw std::invalid_argument("horizon_basis: scratch buffer too small for materialize");
 
   const std::size_t elems = std::size_t(factors.out_dim) * std::size_t(factors.rank);
-  const std::size_t b_eff_bytes = round_up(elems * sizeof(__nv_bfloat16), k_align);
-  const std::size_t accum_bytes =
-      factors.basis_count > k_coeff_tile ? round_up(elems * sizeof(float), k_align) : 0;
   auto* at = static_cast<std::byte*>(scratch);
   auto* b_eff = reinterpret_cast<__nv_bfloat16*>(at);
-  at += b_eff_bytes;
-  auto* accum = accum_bytes > 0 ? reinterpret_cast<float*>(at) : nullptr;
-  at += accum_bytes;
+  at += sl.b_eff_bytes;
+  auto* accum = sl.accum_bytes > 0 ? reinterpret_cast<float*>(at) : nullptr;
+  at += sl.accum_bytes;
   void* ws = at;
 
   const unsigned grid = blocks_for(elems, k_threads);
@@ -259,42 +260,26 @@ Meta parse_meta(const Safetensors& st, const std::filesystem::path& path) {
                                "' (expected 'triangular')");
   }
   if (const auto scale_sv = find_meta(st, "horizon_final_step_scale", "anyflow2_final_step_size_scale")) {
-    try {
-      std::size_t end = 0;
-      const std::string s(*scale_sv);
-      const float v = std::stof(s, &end);
-      if (end != s.size() || !std::isfinite(v) || !(v > 0.f)) throw std::invalid_argument("range");
-      out.final_step_scale = v;
-    } catch (const std::exception&) {
-      throw std::runtime_error(path.string() + ": invalid __metadata__.horizon_final_step_scale '" +
-                               std::string(*scale_sv) + "'");
-    }
+    out.final_step_scale =
+        parse::positive<float>(path.string() + ": __metadata__.horizon_final_step_scale", *scale_sv, *scale_sv);
   } else {
     out.final_step_scale =
         parse::ascii_lower(path.filename().string()).find("ref2va") != std::string::npos ? 0.6f : 0.5f;
   }
   if (const auto steps_sv = find_meta(st, "horizon_steps", "anyflow2_steps")) {
-    try {
-      std::size_t end = 0;
-      const std::string s(*steps_sv);
-      const int v = std::stoi(s, &end);
-      if (end != s.size() || v < 1) throw std::invalid_argument("range");
-      out.default_steps = v;
-    } catch (const std::exception&) {
-      throw std::runtime_error(path.string() + ": invalid __metadata__.horizon_steps '" + std::string(*steps_sv) +
-                               "'");
-    }
+    out.default_steps = parse::positive<int>(path.string() + ": __metadata__.horizon_steps", *steps_sv, *steps_sv);
   }
   return out;
 }
 
 bool has_any_stream(const Safetensors& st, std::span<const StreamSpec> specs) noexcept {
-  for (const StreamSpec& sp : specs) {
-    if (find_stream_stem(st, sp.stem).has_value()) return true;
-  }
   for (const std::string& name : st.names()) {
-    if (const auto p = peft_stem_prefix(name); p && matches_any_spec(*p, specs)) return true;
-    if (const auto p = orphan_stem_prefix(name); p && matches_any_spec(*p, specs)) return true;
+    const std::string_view sv(name);
+    for (const lora::SuffixPair& pair : k_lora_pairs) {
+      if (sv.ends_with(pair.down) && matches_any_spec(sv.substr(0, sv.size() - pair.down.size()), specs)) return true;
+    }
+    if (const auto p = lora::peft_infix_stem(sv); p && matches_any_spec(*p, specs)) return true;
+    if (const auto p = orphan_stem_prefix(sv); p && matches_any_spec(*p, specs)) return true;
   }
   return false;
 }
@@ -303,7 +288,7 @@ void validate_streams(const Safetensors& st, const std::filesystem::path& path, 
                       float strength) {
   if (!std::isfinite(strength)) throw std::runtime_error(path.string() + ": non-finite LoRA strength");
   for (const std::string& name : st.names()) {
-    if (const auto p = peft_stem_prefix(name); p && matches_any_spec(*p, specs)) {
+    if (const auto p = lora::peft_infix_stem(name); p && matches_any_spec(*p, specs)) {
       throw std::runtime_error(path.string() + ": unconverted PEFT adapter infix in '" + name +
                                "'; convert with scripts/convert_anyflow2.py");
     }
@@ -316,43 +301,38 @@ void validate_streams(const Safetensors& st, const std::filesystem::path& path, 
   }
 
   for (const StreamSpec& sp : specs) {
-    const auto stem_opt = find_stream_stem(st, sp.stem);
-    if (!stem_opt) {
+    const auto found = find_stream(st, sp.stem);
+    if (!found) {
       if (sp.required) {
         throw std::runtime_error(path.string() + ": AnyFlow 2.0 H3 LoRA is missing " + std::string(sp.stem) +
                                  ".lora_{A,B}.weight");
       }
       continue;
     }
-    const auto pair = lora::find_suffix_pair(st, *stem_opt);
-    const std::string a_name = *stem_opt + std::string(pair->down);
-    const std::string b_name = *stem_opt + std::string(pair->up);
-    if (!st.has(b_name)) {
-      throw std::runtime_error(path.string() + ": " + a_name + " has no matching " + b_name);
+    if (!found->b) {
+      throw std::runtime_error(path.string() + ": " + found->a_name + " has no matching " + found->b_name);
     }
-    const TensorView &a = st.at(a_name), &b = st.at(b_name);
+    const TensorView &a = *found->a, &b = *found->b;
     const bool ok = is_float_dtype(a.dtype) && is_float_dtype(b.dtype) && a.shape.size() == 2 &&
                     b.shape.size() == 2 && a.shape[0] >= 1 && a.shape[1] == sp.in_dim && b.shape[1] == a.shape[0] &&
                     b.shape[0] >= sp.out_dim && (b.shape[0] % sp.out_dim) == 0;
     if (!ok) {
       throw std::runtime_error(path.string() + ": " + std::string(sp.stem) + " shape/dtype mismatch (A=" +
-                               shape_text(a) + ", B=" + shape_text(b) + ", need in_dim=" + std::to_string(sp.in_dim) +
-                               ", B rows divisible by " + std::to_string(sp.out_dim) + ")");
+                               format_shape(a.shape) + ", B=" + format_shape(b.shape) +
+                               ", need in_dim=" + std::to_string(sp.in_dim) + ", B rows divisible by " +
+                               std::to_string(sp.out_dim) + ")");
     }
-    (void)lora::resolve_scale(st, path, *stem_opt, int(a.shape[0]), strength);
+    (void)lora::resolve_scale(st, path, found->stem, int(a.shape[0]), strength);
   }
 }
 
 std::size_t factor_bytes(const Safetensors& st, std::span<const StreamSpec> specs) {
   std::size_t total = 0;
   for (const StreamSpec& sp : specs) {
-    const auto stem_opt = find_stream_stem(st, sp.stem);
-    if (!stem_opt) continue;
-    const auto pair = lora::find_suffix_pair(st, *stem_opt);
-    const TensorView& a = st.at(*stem_opt + std::string(pair->down));
-    const TensorView& b = st.at(*stem_opt + std::string(pair->up));
-    total += round_up(std::size_t(a.shape[0]) * std::size_t(a.shape[1]) * sizeof(__nv_bfloat16), k_align);
-    total += round_up(std::size_t(b.shape[0]) * std::size_t(b.shape[1]) * sizeof(__nv_bfloat16), k_align);
+    const auto found = find_stream(st, sp.stem);
+    if (!found || !found->b) continue;
+    total += round_up(std::size_t(found->a->shape[0]) * std::size_t(found->a->shape[1]) * sizeof(__nv_bfloat16), k_align);
+    total += round_up(std::size_t(found->b->shape[0]) * std::size_t(found->b->shape[1]) * sizeof(__nv_bfloat16), k_align);
   }
   return total;
 }
@@ -389,17 +369,14 @@ std::vector<Factors> load_factors(const Safetensors& st, const std::filesystem::
 
   for (std::size_t i = 0; i < specs.size(); ++i) {
     const StreamSpec& sp = specs[i];
-    const auto stem_opt = find_stream_stem(st, sp.stem);
-    if (!stem_opt) continue;
-    const auto pair = lora::find_suffix_pair(st, *stem_opt);
-    const std::string a_name = *stem_opt + std::string(pair->down);
-    const std::string b_name = *stem_opt + std::string(pair->up);
-    const TensorView &a = st.at(a_name), &b = st.at(b_name);
+    const auto found = find_stream(st, sp.stem);
+    if (!found || !found->b) continue;
+    const TensorView &a = *found->a, &b = *found->b;
     const int rank = int(a.shape[0]);
-    const float scale = lora::resolve_scale(st, path, *stem_opt, rank, strength);
+    const float scale = lora::resolve_scale(st, path, found->stem, rank, strength);
     out[i] = {
-        .a = upload(a_name, a),
-        .b = upload(b_name, b),
+        .a = upload(found->a_name, a),
+        .b = upload(found->b_name, b),
         .basis_count = int(b.shape[0] / sp.out_dim),
         .out_dim = sp.out_dim,
         .in_dim = sp.in_dim,
@@ -422,21 +399,18 @@ ExportData prepare_export(const Safetensors& st, const std::filesystem::path& pa
       {"horizon_steps", std::to_string(m.default_steps)},
   };
   for (const StreamSpec& sp : specs) {
-    const auto stem_opt = find_stream_stem(st, sp.stem);
-    if (!stem_opt) continue;
-    const auto pair = lora::find_suffix_pair(st, *stem_opt);
-    const std::string a_name = *stem_opt + std::string(pair->down);
-    const std::string b_name = *stem_opt + std::string(pair->up);
-    const TensorView &a = st.at(a_name), &b = st.at(b_name);
+    const auto found = find_stream(st, sp.stem);
+    if (!found || !found->b) continue;
+    const TensorView &a = *found->a, &b = *found->b;
     const int rank = int(a.shape[0]);
-    const float scale = lora::resolve_scale(st, path, *stem_opt, rank, strength);
+    const float scale = lora::resolve_scale(st, path, found->stem, rank, strength);
     const std::string dst_stem = std::string(dst_root) + std::string(sp.stem);
 
-    std::vector<std::byte> a_bytes = to_bf16_bytes(st, a_name, a);
+    std::vector<std::byte> a_bytes = to_bf16_bytes(st, found->a_name, a);
     out.specs.push_back({dst_stem + ".lora_A.weight", "BF16", a.shape, a_bytes.size()});
     out.payloads.push_back(std::move(a_bytes));
 
-    std::vector<std::byte> b_bytes = to_bf16_bytes(st, b_name, b);
+    std::vector<std::byte> b_bytes = to_bf16_bytes(st, found->b_name, b);
     out.specs.push_back({dst_stem + ".lora_B.weight", "BF16", b.shape, b_bytes.size()});
     out.payloads.push_back(std::move(b_bytes));
 

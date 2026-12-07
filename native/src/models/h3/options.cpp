@@ -538,13 +538,13 @@ const char* apply_head_defaults(Options& options, const StepHead& head, bool has
   options.pack.is_image_model = !has_audio;
   if (!has_audio && !options.has_explicit_audio_mode) options.pack.audio_mode = engine::AudioMode::none;
   if (head.kind == HeadKind::plain) return nullptr;
+  if (!options.has_explicit_sampler) {
+    options.pack.sampler = Sampler::euler;
+    options.sampler_name = "euler";
+  }
+  if (!options.has_explicit_cfg) options.cfg_scale = 1.0f;
 
   if (head.kind == HeadKind::horizon_basis) {
-    if (!options.has_explicit_sampler) {
-      options.pack.sampler = Sampler::euler;
-      options.sampler_name = "euler";
-    }
-    if (!options.has_explicit_cfg) options.cfg_scale = 1.0f;
     if (options.pack.knots.empty() || (!options.has_explicit_knots && options.steps == 0)) {
       const int n = options.steps > 0 ? options.steps : head.default_steps;
       options.pack.knots = shifted_schedule(n, options.pack.shift_video, 1.f, head.default_final_step_scale);
@@ -558,11 +558,6 @@ const char* apply_head_defaults(Options& options, const StepHead& head, bool has
     options.pack.knots.assign(head.pdd_sigmas.begin(), head.pdd_sigmas.end());
     src = "pdd";
   }
-  if (!options.has_explicit_sampler) {
-    options.pack.sampler = Sampler::euler;
-    options.sampler_name = "euler";
-  }
-  if (!options.has_explicit_cfg) options.cfg_scale = 1.0f;
   if (!has_audio && !options.has_explicit_image_vae && (options.image_vae.empty() || options.image_vae == "auto")) {
     auto roots = parse::model_search_roots(options.has_explicit_models ? options.models : std::filesystem::path{});
     if (!options.has_explicit_models && !options.models.empty()) {
