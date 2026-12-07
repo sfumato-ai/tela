@@ -163,7 +163,9 @@ __device__ __forceinline__ void tile_softmax_pv_fp8(const float (&p)[k_score_til
   const bool need1 = (!is_guarded || has[1]) && (bmax[1] > m_r[1] + pv_tau);
   if (!__any_sync(0xffffffffu, need0 || need1)) return;
 
-  rescale_o16<is_guarded>(bmax, has, 0.75f, m_r, l_r, o16);
+  const bool up0 = (!is_guarded || has[0]) && (bmax[0] > m_r[0] + 0.75f);
+  const bool up1 = (!is_guarded || has[1]) && (bmax[1] > m_r[1] + 0.75f);
+  ptx::rescale_o16(up0, up1, bmax[0], bmax[1], m_r, l_r, o16);
 
   const float ref0 = (is_guarded && !has[0]) ? -3.0e38f : (7.0f - m_r[0]);
   const float ref1 = (is_guarded && !has[1]) ? -3.0e38f : (7.0f - m_r[1]);

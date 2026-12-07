@@ -8,10 +8,10 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -19,38 +19,60 @@ namespace {
 using namespace h3;
 using namespace h3::vae;
 
+std::pair<std::vector<__nv_bfloat16>, std::vector<__nv_bfloat16>> run_dec_pair(
+    const std::vector<__nv_bfloat16>& qkv, const float2* rope_one, const float2* rope_all, const std::int32_t* segs,
+    int batch, int seq, cudaStream_t stream) {
+  oracle::Buffer<__nv_bfloat16> d_qkv(qkv), d_qkv_ref(qkv), d_ref(std::size_t(batch) * seq * k_dec_dim),
+      d_out(std::size_t(batch) * seq * k_dec_dim);
+  oracle::Buffer<std::byte> d_ws(dec_attn_workspace_bytes(batch, seq));
+  flash::attend({.q = d_qkv_ref.pointer,
+                 .k = d_qkv_ref.pointer + k_dec_head_dim,
+                 .v = d_qkv_ref.pointer + 2 * k_dec_head_dim,
+                 .row_stride = k_dec_qkv_dim,
+                 .head_stride = 3 * k_dec_head_dim,
+                 .rows = batch * seq,
+                 .q_heads = k_dec_heads,
+                 .kv_heads = k_dec_heads,
+                 .head_dim = k_dec_head_dim,
+                 .norm = flash::Norm::rms,
+                 .eps = k_dec_eps,
+                 .rope = rope_all,
+                 .rope_pairs = k_dec_rope_pairs,
+                 .mask = flash::Mask::full,
+                 .segments = segs,
+                 .segment_count = batch,
+                 .out = d_ref.pointer},
+                stream);
+  launch_dec_attend_bf16(d_qkv.pointer, rope_one, batch, seq, d_ws.pointer, d_out.pointer, stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  return {d_ref.download(), d_out.download()};
+}
+
+double cosine_sim(const std::vector<__nv_bfloat16>& a, const std::vector<__nv_bfloat16>& b) {
+  double dot = 0.0, na = 0.0, nb = 0.0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    const double x = check::scalar_f64(a[i]), y = check::scalar_f64(b[i]);
+    dot += x * y;
+    na += x * x;
+    nb += y * y;
+  }
+  return dot / std::sqrt(na * nb);
+}
+
 void verify_dec_attn(cudaStream_t stream) {
   constexpr int B = 4, T = 2, th = 4, tw = 4, S = T * th * tw + k_dec_suffix_tokens;
   oracle::Random rng(20261203ULL);
   std::vector<__nv_bfloat16> qkv(std::size_t(B) * S * k_dec_qkv_dim);
   for (auto& v : qkv) v = __float2bfloat16(float(rng.gaussian() * 0.5));
 
-  oracle::Buffer<__nv_bfloat16> d_qkv(qkv), d_qkv_ref(qkv), d_ref(std::size_t(B) * S * k_dec_dim),
-      d_i8(std::size_t(B) * S * k_dec_dim);
   oracle::Buffer<float2> d_rope_one(std::size_t(S) * k_dec_rope_pairs),
       d_rope_all(std::size_t(B) * S * k_dec_rope_pairs);
   oracle::Buffer<std::int32_t> d_segs(B + 1);
-  oracle::Buffer<std::byte> d_ws(dec_attn_workspace_bytes(B, S));
-
   launch_build_rope(1, T, th, tw, d_rope_one.pointer, nullptr, stream);
   launch_build_rope(B, T, th, tw, d_rope_all.pointer, d_segs.pointer, stream);
-  flash::attend({.q = d_qkv_ref.pointer, .k = d_qkv_ref.pointer + k_dec_head_dim,
-                 .v = d_qkv_ref.pointer + 2 * k_dec_head_dim, .row_stride = k_dec_qkv_dim,
-                 .head_stride = 3 * k_dec_head_dim, .rows = B * S, .q_heads = k_dec_heads, .kv_heads = k_dec_heads,
-                 .head_dim = k_dec_head_dim, .norm = flash::Norm::rms, .eps = k_dec_eps, .rope = d_rope_all.pointer,
-                 .rope_pairs = k_dec_rope_pairs, .mask = flash::Mask::full, .segments = d_segs.pointer,
-                 .segment_count = B, .out = d_ref.pointer},
-                stream);
-  launch_dec_attend_bf16(d_qkv.pointer, d_rope_one.pointer, B, S, d_ws.pointer, d_i8.pointer, stream);
-  CUDA_CHECK(cudaStreamSynchronize(stream));
 
-  const auto ref = d_ref.download(), i8 = d_i8.download();
-  double dot = 0, na = 0, nb = 0;
-  for (std::size_t i = 0; i < ref.size(); ++i) {
-    const double a = double(__bfloat162float(i8[i])), b = double(__bfloat162float(ref[i]));
-    dot += a * b; na += a * a; nb += b * b;
-  }
-  check::require(dot / std::sqrt(na * nb) >= 0.999, "INT8 decoder attention cosine below 0.999");
+  const auto [ref, got] = run_dec_pair(qkv, d_rope_one.pointer, d_rope_all.pointer, d_segs.pointer, B, S, stream);
+  check::require(cosine_sim(got, ref) >= 0.999, "INT8 decoder attention cosine below 0.999");
 }
 
 void verify_dec_attn_quad_overflow(cudaStream_t stream) {
@@ -65,7 +87,8 @@ void verify_dec_attn_quad_overflow(cudaStream_t stream) {
       __nv_bfloat16* base = qkv.data() + std::size_t(s) * k_dec_qkv_dim + std::size_t(h) * (3 * k_dec_head_dim);
       for (int d = 0; d < k_dec_head_dim; ++d) {
         const float qv = (d < 32 ? 1.0f : 0.0f) + 0.05f * float(rng.gaussian());
-        const float kv = (d < 32 ? (lane0_key ? 1.0f : 0.2f) : (lane0_key ? 0.0f : 1.0f)) + 0.05f * float(rng.gaussian());
+        const float kv =
+            (d < 32 ? (lane0_key ? 1.0f : 0.2f) : (lane0_key ? 0.0f : 1.0f)) + 0.05f * float(rng.gaussian());
         const float vv = (0.7f * tile_phase + 0.4f * lane_sign) * std::cos(0.19f * float(d) + 0.5f * float(h)) +
                          0.1f * float(rng.gaussian());
         base[d] = __float2bfloat16(qv);
@@ -75,52 +98,14 @@ void verify_dec_attn_quad_overflow(cudaStream_t stream) {
     }
   }
 
-  std::vector<float2> id_rope(std::size_t(S) * k_dec_rope_pairs, make_float2(1.0f, 0.0f));
-  std::vector<std::int32_t> segs = {0, S};
-  oracle::Buffer<__nv_bfloat16> d_qkv(qkv), d_qkv_ref(qkv), d_ref(std::size_t(B) * S * k_dec_dim),
-      d_out(std::size_t(B) * S * k_dec_dim);
-  oracle::Buffer<float2> d_rope(id_rope);
-  oracle::Buffer<std::int32_t> d_segs(segs);
-  oracle::Buffer<std::byte> d_ws(dec_attn_workspace_bytes(B, S));
-
-  flash::attend({.q = d_qkv_ref.pointer,
-                 .k = d_qkv_ref.pointer + k_dec_head_dim,
-                 .v = d_qkv_ref.pointer + 2 * k_dec_head_dim,
-                 .row_stride = k_dec_qkv_dim,
-                 .head_stride = 3 * k_dec_head_dim,
-                 .rows = S,
-                 .q_heads = k_dec_heads,
-                 .kv_heads = k_dec_heads,
-                 .head_dim = k_dec_head_dim,
-                 .norm = flash::Norm::rms,
-                 .eps = k_dec_eps,
-                 .rope = d_rope.pointer,
-                 .rope_pairs = k_dec_rope_pairs,
-                 .mask = flash::Mask::full,
-                 .segments = d_segs.pointer,
-                 .segment_count = B,
-                 .out = d_ref.pointer},
-                stream);
-  launch_dec_attend_bf16(d_qkv.pointer, d_rope.pointer, B, S, d_ws.pointer, d_out.pointer, stream);
-  CUDA_CHECK(cudaStreamSynchronize(stream));
-
-  const auto ref = d_ref.download(), got = d_out.download();
-  double diff = 0.0, norm = 0.0, max_abs = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
-  for (std::size_t i = 0; i < ref.size(); ++i) {
-    const double a = double(__bfloat162float(got[i])), b = double(__bfloat162float(ref[i]));
-    const double e = a - b;
-    diff += e * e;
-    norm += b * b;
-    max_abs = std::max(max_abs, std::fabs(e));
-    dot += a * b;
-    na += a * a;
-    nb += b * b;
-  }
-  const double rel_l2 = norm > 0.0 ? std::sqrt(diff / norm) : 0.0;
-  const double cos_sim = dot / std::sqrt(na * nb);
+  const oracle::Buffer<float2> d_rope(std::vector<float2>(std::size_t(S) * k_dec_rope_pairs, make_float2(1.0f, 0.0f)));
+  const oracle::Buffer<std::int32_t> d_segs(std::vector<std::int32_t>{0, S});
+  const auto [ref, got] = run_dec_pair(qkv, d_rope.pointer, d_rope.pointer, d_segs.pointer, B, S, stream);
+  const auto st = test_gpu::compare_parity(got.data(), ref.data(), ref.size(), true);
+  const double cos_sim = cosine_sim(got, ref);
   std::printf("vae_dec_attn_quad_asym (S=%d): rel L2 %.4e (bar 2.5e-2), max abs %.4e (bar 6.0e-2), cos %.6f\n", S,
-              rel_l2, max_abs, cos_sim);
-  check::require(rel_l2 <= 2.5e-2 && max_abs <= 6.0e-2 && cos_sim >= 0.999,
+              st.rel_l2, st.max_abs, cos_sim);
+  check::require(st.rel_l2 <= 2.5e-2 && st.max_abs <= 6.0e-2 && cos_sim >= 0.999,
                  "VAE decoder attention quad-overflow drift exceeded tolerance");
 }
 

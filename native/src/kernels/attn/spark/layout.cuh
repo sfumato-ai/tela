@@ -7,18 +7,9 @@
 #include "kernels/common/l2.cuh"
 #include "kernels/common/pdl.cuh"
 
-#include <cuda_fp16.h>
 #include <cstdint>
 
 namespace h3::attn::spark {
-
-template <bool IsGuarded, int OutTiles>
-__device__ __forceinline__ void rescale_o16(const float (&bmax)[2], const bool (&has)[2], float slack, float (&m_r)[2],
-                                            float (&l_r)[2], std::uint32_t (&o16)[OutTiles][2]) {
-  const bool up0 = (!IsGuarded || has[0]) && (bmax[0] > m_r[0] + slack);
-  const bool up1 = (!IsGuarded || has[1]) && (bmax[1] > m_r[1] + slack);
-  ptx::rescale_o16(up0, up1, bmax[0], bmax[1], m_r, l_r, o16);
-}
 
 constexpr float k_neg = -3.0e38f;
 constexpr float k_fp8_v_max = 0.98f;
