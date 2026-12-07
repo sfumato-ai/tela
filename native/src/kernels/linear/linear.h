@@ -44,6 +44,7 @@ struct Weight {
   int group_size = 0;
   const std::uint8_t* block_scale = nullptr;
   int hadamard = 0;
+  int scale_stride = 0;
 };
 
 enum class Input : std::uint8_t {
@@ -96,6 +97,7 @@ struct SwiGLUBranch {
 };
 
 std::size_t weight_bytes(Format format, int rows, int cols);
+Weight slice_rows(const Weight& w, Format format, int row_begin, int count);
 std::size_t coded_bytes(Format format, Input input, int rows, int cols, Path path = Path::base);
 Coded quantize(Format format, Path path, Input input, const __nv_bfloat16* x, int rows, int cols, void* memory,
                cudaStream_t stream, const Weight* w = nullptr);

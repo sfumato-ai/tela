@@ -140,6 +140,57 @@ class Ring {
     int piece_ = -1;
   };
 
+  class DualGuard {
+   public:
+    DualGuard() = default;
+    DualGuard(Ring* ring, int p0, const std::byte* a, int p1, const std::byte* b) noexcept
+        : first(a), second(b), ring_(ring), p0_(p0), p1_(p1) {}
+    DualGuard(const DualGuard&) = delete;
+    DualGuard& operator=(const DualGuard&) = delete;
+    DualGuard(DualGuard&& o) noexcept
+        : first(std::exchange(o.first, nullptr)),
+          second(std::exchange(o.second, nullptr)),
+          ring_(std::exchange(o.ring_, nullptr)),
+          p0_(o.p0_),
+          p1_(o.p1_) {}
+    DualGuard& operator=(DualGuard&& o) noexcept {
+      if (this != &o) {
+        if (ring_) {
+          ring_->release_nothrow(p0_);
+          ring_->release_nothrow(p1_);
+        }
+        first = std::exchange(o.first, nullptr);
+        second = std::exchange(o.second, nullptr);
+        ring_ = std::exchange(o.ring_, nullptr);
+        p0_ = o.p0_;
+        p1_ = o.p1_;
+      }
+      return *this;
+    }
+    ~DualGuard() noexcept {
+      if (ring_) {
+        ring_->release_nothrow(p0_);
+        ring_->release_nothrow(p1_);
+      }
+    }
+
+    void release() {
+      if (Ring* r = std::exchange(ring_, nullptr)) {
+        first = second = nullptr;
+        r->release(p0_);
+        r->release(p1_);
+      }
+    }
+
+    const std::byte* first = nullptr;
+    const std::byte* second = nullptr;
+
+   private:
+    Ring* ring_ = nullptr;
+    int p0_ = -1;
+    int p1_ = -1;
+  };
+
   Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader = nullptr);
   ~Ring() noexcept;
   Ring(const Ring&) = delete;
@@ -148,6 +199,15 @@ class Ring {
   void prefetch() { issue(); }
   const std::byte* acquire(int piece);
   [[nodiscard]] Guard lease(int piece) { return Guard(this, piece, acquire(piece)); }
+  [[nodiscard]] DualGuard lease_pair(int p0, int p1) {
+    const std::byte* a = acquire(p0);
+    try {
+      return DualGuard(this, p0, a, p1, acquire(p1));
+    } catch (...) {
+      release_nothrow(p0);
+      throw;
+    }
+  }
   void release(int piece);
   void release_nothrow(int piece) noexcept;
 

@@ -208,6 +208,24 @@ void post_ref_fc2(void* raw, int row_begin, nn::Tensor<__nv_bfloat16> out, const
                          stream, in_kind);
 }
 
+std::span<const lora::Factors> rebase_branch_span(std::span<const lora::Factors> src, std::uintptr_t old_base,
+                                                  std::uintptr_t new_base, std::vector<lora::Factors>& dst) {
+  if (src.empty()) return {};
+  const std::intptr_t delta = std::intptr_t(new_base) - std::intptr_t(old_base);
+  auto shift = [delta]<class T>(T* ptr) -> T* {
+    return ptr ? reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(ptr) + delta) : nullptr;
+  };
+  const std::size_t begin = dst.size();
+  for (lora::Factors f : src) {
+    f.a = shift(f.a);
+    f.b = shift(f.b);
+    f.w1 = shift(f.w1);
+    f.w2 = shift(f.w2);
+    dst.push_back(f);
+  }
+  return {dst.data() + begin, src.size()};
+}
+
 void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position& at, const plan::Settings& attention,
                           const attn::Rows& rows, const nn::AdaNorm& norm1, nn::Tensor<__nv_bfloat16> h,
                           const nn::Linear& qkv_lin, const nn::LinearHooks& qkv_hooks, nn::Ctx& ac) {
@@ -220,56 +238,34 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
   float* lagged_v_peak = lagged_k_mean + std::size_t(heads) * attn::head_dim;
   const bool has_lagged = b.qkv_stats_valid[stat_slot];
   const int tail_begin = plan::reusable_begin(*at.layout);
-  auto attn_ws = ac.alloc_ws(b.attn_ws_bytes);
+  const int G = std::max(1, b.head_groups);
+  const int g_heads = heads / G;
+  const int g_dim = g_heads * head_dim;
+  const bool unaliased = G > 1;
+  const bool is_dense = plan::is_dense_step(attention, at);
 
   __nv_bfloat16* reuse_store =
       rows.reuse == attn::Reuse::store ? model.plan.cache->acquire_store(at.block, stream) : nullptr;
   const __nv_bfloat16* reuse_load =
       rows.reuse == attn::Reuse::load ? model.plan.cache->acquire_load(at.block, stream) : nullptr;
 
-  auto feed_chunks = [&](auto&& consume_chunk, auto&& consume_tail) {
-    perf::Range nvtx_lin("linear");
-    for (int r0 = 0; r0 < n; r0 += b.qkv_chunk) {
-      auto cs = ac.scope();
-      const int len = std::min(b.qkv_chunk, n - r0);
-      auto qkv = ac.alloc<__nv_bfloat16>(len, 3 * k_inner);
-      qkv_lin.forward_slice(ac, norm1, h, r0, len, qkv, qkv_hooks);
-      if (reuse_store)
-        attn::chunked::extract_reuse_kv_chunk(qkv.data, block.k_norm, b.rope, eps, r0, len, tail_begin, total_rows,
-                                              heads, reuse_store, stream);
-      consume_chunk(qkv.data, r0, len);
-    }
-    if (reuse_store) model.plan.cache->commit_store(at.block, stream);
-    if (reuse_load) {
-      consume_tail(reuse_load);
-      model.plan.cache->release_load(at.block, stream, at.block + 1 < plan::reuse_blocks_for_step(attention, at));
-    }
-  };
-
-  perf::state().qkv_chunk.hit(true);
-  if (plan::is_dense_step(attention, at)) {
-    const auto* dense_order = static_cast<const std::int32_t*>(b.plan_state);
-    const auto* dense_inv = dense_order + std::size_t(heads) * total_rows;
-    const attn::chunked::DenseCtx dctx = attn::chunked::dense_begin(
-        precision.dense, total_rows, n, heads, has_lagged, attn_ws.data, dense_order, dense_inv, block.q_norm,
-        block.k_norm, b.rope, eps, b.attn, lagged_k_mean, lagged_v_peak, b.qkv_v_peak_next, stream);
-    feed_chunks([&](const __nv_bfloat16* qkv, int r0, int len) { attn::chunked::dense_consume_chunk(dctx, qkv, r0, len, stream); },
-                [&](const __nv_bfloat16* tail) { attn::chunked::dense_consume_reuse_tail(dctx, tail, stream); });
-    perf::Range nvtx_attn("attention");
-    attn::chunked::dense_finish_and_run(dctx, attn::pick_shape(precision.dense, gpu::device(model.profile.facts)),
-                                        b.attn, stream);
-  } else {
+  plan::SparkTables st{};
+  std::int32_t *query_perm = nullptr, *key_perm = nullptr;
+  plan::ReblockCache* rb_cache = nullptr;
+  int warmup = 0, spark_idx = -1;
+  bool want_reuse = false;
+  if (!is_dense) {
     const void* spark_state = static_cast<const char*>(b.plan_state) + plan::dense_state_bytes(*at.layout, heads);
-    const plan::SparkTables st = plan::spark::tables(*at.layout, heads, spark_state);
+    st = plan::spark::tables(*at.layout, heads, spark_state);
     const std::size_t perm_stride = round_up(std::size_t(heads) * st.sparse_rows * 4, std::size_t(256));
-    auto* query_perm = static_cast<std::int32_t*>(b.plan_scratch);
-    auto* key_perm = reinterpret_cast<std::int32_t*>(static_cast<char*>(b.plan_scratch) + perm_stride);
-
-    plan::ReblockCache* rb_cache = model.plan.reblock_cache.get();
+    query_perm = static_cast<std::int32_t*>(b.plan_scratch);
+    key_perm = reinterpret_cast<std::int32_t*>(static_cast<char*>(b.plan_scratch) + perm_stride);
+    rb_cache = model.plan.reblock_cache.get();
     if (rb_cache) rb_cache->wait_d2h(stream);
-    const int warmup = plan::warmup_steps(attention, at.steps), spark_idx = at.step - warmup;
-    const bool want_reuse = rb_cache && at.steps >= warmup + 2 && spark_idx > 0 &&
-                            rb_cache->can_reuse(at.block, at.step, st.sparse_rows, heads);
+    warmup = plan::warmup_steps(attention, at.steps);
+    spark_idx = at.step - warmup;
+    want_reuse = rb_cache && at.steps >= warmup + 2 && spark_idx > 0 &&
+                 rb_cache->can_reuse(at.block, at.step, st.sparse_rows, heads);
     if (want_reuse) {
       rb_cache->load_async(at.block, at.step, key_perm, stream);
       if (rows.reuse == attn::Reuse::load)
@@ -277,24 +273,113 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
       else
         query_perm = key_perm;
     }
-    attn::chunked::SparkCtx sctx = attn::chunked::spark_begin(
-        precision.sparse, total_rows, n, heads, st.sparse_rows, attention.topk, want_reuse, has_lagged, attn_ws.data,
-        b.attn, st.order, st.q_samples, st.sample_slot, st.sample_count, query_perm, key_perm, block.q_norm,
-        block.k_norm, b.rope, eps, lagged_k_mean, lagged_v_peak, b.qkv_v_peak_next, stream);
-    feed_chunks([&](const __nv_bfloat16* qkv, int r0, int len) { attn::chunked::spark_consume_chunk(sctx, qkv, r0, len, stream); },
-                [&](const __nv_bfloat16* tail) { attn::chunked::spark_consume_reuse_tail(sctx, tail, stream); });
-    perf::Range nvtx_attn("attention");
-    if (!want_reuse) {
-      attn::chunked::spark_even_reblock(sctx, stream);
-      if (rb_cache && at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps)
-        rb_cache->store_async(at.block, at.step, key_perm, stream);
-      if (rows.reuse == attn::Reuse::load)
-        attn::compact_query_permutation(key_perm, st.order, total_rows, st.sparse_rows, heads, n, query_perm, stream);
-      else
-        sctx.query_perm = key_perm;
+  }
+
+  perf::state().qkv_chunk.hit(true);
+  std::vector<lora::Factors> br_q, br_k, br_v;
+  const attn::Shape dense_shape = attn::pick_shape(precision.dense, gpu::device(model.profile.facts));
+  const auto* dense_order = is_dense ? static_cast<const std::int32_t*>(b.plan_state) : nullptr;
+  const auto* dense_inv = is_dense ? (dense_order + std::size_t(heads) * total_rows) : nullptr;
+
+  for (int g = 0; g < G; ++g) {
+    const int h0 = g * g_heads;
+    const int d0 = h0 * head_dim;
+    nn::Ctx g_ac = nn::Ctx::over(b.attn_scratch, b.attn_scratch_bytes, stream, g == 0 ? ac.tap : nn::Tap{},
+                                 g == 0 && ac.record_perf);
+    auto attn_ws = g_ac.alloc_ws(b.attn_ws_bytes);
+    float* g_k_mean = lagged_k_mean + std::size_t(h0) * attn::head_dim;
+    float* g_v_peak = lagged_v_peak + std::size_t(h0) * attn::head_dim;
+    float* g_v_next = b.qkv_v_peak_next + std::size_t(h0) * attn::head_dim;
+    __nv_bfloat16* g_out = b.attn + std::size_t(h0) * attn::head_dim;
+
+    nn::Linear q_lin{}, k_lin{}, v_lin{};
+    if (G > 1) {
+      if (qkv_lin.has_branch()) {
+        if (!lora::try_slice_factors(qkv_lin.branch, d0, g_dim, br_q) ||
+            !lora::try_slice_factors(qkv_lin.branch, k_inner + d0, g_dim, br_k) ||
+            !lora::try_slice_factors(qkv_lin.branch, 2 * k_inner + d0, g_dim, br_v))
+          throw std::logic_error("run_qkv_chunked_attn: unslicable branch factor with head_groups > 1");
+      }
+      q_lin = make_linear(linear::slice_rows(qkv_lin.w, precision.weights, d0, g_dim),
+                          precision.weights, precision.linear, br_q);
+      k_lin = make_linear(linear::slice_rows(qkv_lin.w, precision.weights, k_inner + d0, g_dim),
+                          precision.weights, precision.linear, br_k);
+      v_lin = make_linear(linear::slice_rows(qkv_lin.w, precision.weights, 2 * k_inner + d0, g_dim),
+                          precision.weights, precision.linear, br_v);
     }
-    attn::chunked::spark_finish_and_run(sctx, b.attn, stream);
-    if (rb_cache) rb_cache->wait_d2h(stream);
+
+    auto feed_chunks = [&](auto&& consume_chunk, auto&& consume_tail) {
+      perf::Range nvtx_lin("linear");
+      for (int r0 = 0; r0 < n; r0 += b.qkv_chunk) {
+        auto cs = g_ac.scope();
+        const int len = std::min(b.qkv_chunk, n - r0);
+        attn::chunked::QkvChunkView view{};
+        if (G == 1) {
+          auto qkv = g_ac.alloc<__nv_bfloat16>(len, 3 * k_inner);
+          qkv_lin.forward_slice(g_ac, norm1, h, r0, len, qkv, qkv_hooks);
+          view = attn::chunked::QkvChunkView::interleaved(qkv.data, heads);
+        } else {
+          const nn::CodedTensor xq = qkv_lin.quantize_norm(g_ac, norm1, h, r0, len, qkv_hooks.tap_slot);
+          auto q_g = g_ac.alloc<__nv_bfloat16>(len, g_dim);
+          auto k_g = g_ac.alloc<__nv_bfloat16>(len, g_dim);
+          auto v_g = g_ac.alloc<__nv_bfloat16>(len, g_dim);
+          q_lin.forward_coded(g_ac, xq, q_g);
+          k_lin.forward_coded(g_ac, xq, k_g);
+          v_lin.forward_coded(g_ac, xq, v_g);
+          view = attn::chunked::QkvChunkView::planar(q_g.data, k_g.data, v_g.data, g_heads);
+        }
+        if (reuse_store)
+          attn::chunked::extract_reuse_kv_chunk(view, block.k_norm, b.rope, eps, r0, len, tail_begin, total_rows,
+                                                g_heads, reuse_store, stream, heads, h0);
+        consume_chunk(view, r0, len);
+      }
+      if (reuse_load) consume_tail(reuse_load);
+    };
+
+    if (is_dense) {
+      const attn::chunked::DenseCtx dctx = attn::chunked::dense_begin(
+          precision.dense, total_rows, n, g_heads, has_lagged, attn_ws.data,
+          dense_order + std::size_t(h0) * total_rows, dense_inv + std::size_t(h0) * total_rows, block.q_norm,
+          block.k_norm, b.rope, eps, b.attn, g_k_mean, g_v_peak, g_v_next, stream, unaliased, heads, h0);
+      feed_chunks([&](const attn::chunked::QkvChunkView& qkv, int r0, int len) {
+                    attn::chunked::dense_consume_chunk(dctx, qkv, r0, len, stream);
+                  },
+                  [&](const __nv_bfloat16* tail) { attn::chunked::dense_consume_reuse_tail(dctx, tail, stream); });
+      perf::Range nvtx_attn("attention");
+      attn::chunked::dense_finish_and_run(dctx, dense_shape, g_out, stream, heads);
+    } else {
+      std::int32_t* g_key_perm = key_perm + std::size_t(h0) * st.sparse_rows;
+      std::int32_t* g_query_perm =
+          (want_reuse && rows.reuse != attn::Reuse::load) ? g_key_perm : (query_perm + std::size_t(h0) * st.sparse_rows);
+      attn::chunked::SparkCtx sctx = attn::chunked::spark_begin(
+          precision.sparse, total_rows, n, g_heads, st.sparse_rows, attention.topk, want_reuse, has_lagged,
+          attn_ws.data, b.attn, st.order + std::size_t(h0) * total_rows, st.q_samples, st.sample_slot,
+          st.sample_count, g_query_perm, g_key_perm, block.q_norm, block.k_norm, b.rope, eps, g_k_mean, g_v_peak,
+          g_v_next, stream, unaliased, heads, h0);
+      feed_chunks([&](const attn::chunked::QkvChunkView& qkv, int r0, int len) {
+                    attn::chunked::spark_consume_chunk(sctx, qkv, r0, len, stream);
+                  },
+                  [&](const __nv_bfloat16* tail) { attn::chunked::spark_consume_reuse_tail(sctx, tail, stream); });
+      perf::Range nvtx_attn("attention");
+      if (!want_reuse) {
+        attn::chunked::spark_even_reblock(sctx, stream);
+        if (rows.reuse == attn::Reuse::load)
+          attn::compact_query_permutation(g_key_perm, st.order + std::size_t(h0) * total_rows, total_rows,
+                                          st.sparse_rows, g_heads, n, g_query_perm, stream);
+        else
+          sctx.query_perm = g_key_perm;
+      }
+      attn::chunked::spark_finish_and_run(sctx, g_out, stream, heads);
+    }
+  }
+
+  if (reuse_store) model.plan.cache->commit_store(at.block, stream);
+  if (reuse_load)
+    model.plan.cache->release_load(at.block, stream, at.block + 1 < plan::reuse_blocks_for_step(attention, at));
+  if (!is_dense && rb_cache) {
+    if (!want_reuse && at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps)
+      rb_cache->store_async(at.block, at.step, key_perm, stream);
+    rb_cache->wait_d2h(stream);
   }
   b.qkv_stats_valid[stat_slot] = true;
 }
@@ -367,6 +452,10 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
   }
 }
 
+void run_block_impl(Model& model, const Block& block_in, const plan::Position& at, const Modulation& mod,
+                    const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
+                    const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base);
+
 void run_dit_blocks_eager(Model& model, const Request& request, int step, const Modulation& mod,
                           const plan::Settings& attention, bool allow_block_progress, cudaStream_t stream) {
   const Weights& w = model.weights;
@@ -374,9 +463,11 @@ void run_dit_blocks_eager(Model& model, const Request& request, int step, const 
   const layout::Layout& layout = request.active_layout(request.sigmas[step]);
   const int steps = int(request.sigmas.size()) - 1;
   std::optional<Ring> ring;
+  const bool linear_2slot = b.ring_mode == RingMode::linear_2slot;
+  const std::size_t pieces_per_block = linear_2slot ? 4 : 1;
   if (model.resident_blocks < block_count) {
-    if (b.stream_ring == nullptr ||
-        model.stream_pieces.copies.size() != std::size_t(block_count - model.resident_blocks))
+    const std::size_t expected_pieces = std::size_t(block_count - model.resident_blocks) * pieces_per_block;
+    if (b.stream_ring == nullptr || model.stream_pieces.copies.size() != expected_pieces)
       throw std::logic_error("evaluate: stream_ring or stream_pieces not prepared for streamed blocks");
     ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, model.heap.stream_uploader());
     ring->prefetch();
@@ -386,10 +477,20 @@ void run_dit_blocks_eager(Model& model, const Request& request, int step, const 
     const plan::Position at{.step = step, .steps = steps, .block = block, .blocks = block_count, .layout = &layout.plan};
     if (block < model.resident_blocks) {
       run_block(model, w.blocks[block], at, mod, attention, b.h, stream, &layout);
+    } else if (linear_2slot) {
+      const int p_base = (block - model.resident_blocks) * 4;
+      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base);
     } else {
       auto guard = ring->lease(block - model.resident_blocks);
-      const Block local =
+      Block local =
           rebase_block(w.blocks[block], model.heap.base_address() + w.block_offset[block], std::uintptr_t(guard.ptr));
+      if (b.branch_streamed && w.branch_block_bytes[block] > 0) {
+        model.branch_rebase_buf.clear();
+        const std::uintptr_t br_old = model.branch_heap.base_address() + w.branch_block_offset[block];
+        const std::uintptr_t br_new = std::uintptr_t(guard.ptr) + round_up(w.block_bytes[block], std::size_t(256));
+        for (int j = 0; j < 4; ++j)
+          local.branch[j] = rebase_branch_span(w.blocks[block].branch[j], br_old, br_new, model.branch_rebase_buf);
+      }
       run_block(model, local, at, mod, attention, b.h, stream, &layout);
     }
     gpu::pace(stream);
@@ -483,7 +584,8 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
 namespace detail {
 
 DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int ref_rows,
-                                    const plan::Settings& attention, int max_sparse_rows) {
+                                    const plan::Settings& attention, int max_sparse_rows,
+                                    const H3Mode& mode) {
   const gpu::Precision& precision = model.profile.precision;
   const linear::Format format = precision.weights;
   const linear::Path lin_path = precision.linear;
@@ -492,14 +594,20 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
 
   DitScratchBytes out;
   out.needs_full_y = !fuse_gate;
+  out.qkv_chunk = fused_quant ? mode.qkv_chunk : 0;
+  out.head_groups = (out.qkv_chunk > 0 && fused_quant) ? std::max(1, mode.head_groups) : 1;
+  out.out_chunk = out.qkv_chunk;
   out.swiglu_chunk = fused_quant ? std::min(rows, model.profile.facts.l2 >= (32ull << 20) ? 6144 : 8192)
                                  : std::min(mlp_rows, rows);
-  out.qkv_chunk = fused_quant ? plan::resolve_qkv_chunk(attention, rows, model.profile.facts.l2) : 0;
+  if (out.qkv_chunk > 0) out.swiglu_chunk = std::min(out.swiglu_chunk, out.qkv_chunk);
 
+  const int g_heads = heads / out.head_groups;
+  const bool unaliased = out.head_groups > 1;
   if (out.qkv_chunk > 0) {
-    out.attn_ws = attn::chunked::dense_workspace_bytes(precision.dense, rows, heads);
+    out.attn_ws = attn::chunked::dense_workspace_bytes(precision.dense, rows, g_heads, unaliased);
     if (attention.variant == plan::Variant::spark)
-      out.attn_ws = std::max(out.attn_ws, attn::chunked::spark_workspace_bytes(rows, max_sparse_rows, heads));
+      out.attn_ws =
+          std::max(out.attn_ws, attn::chunked::spark_workspace_bytes(rows, max_sparse_rows, g_heads, unaliased));
   } else {
     out.attn_ws = attn::workspace_bytes(precision.dense, rows, heads);
     if (attention.variant == plan::Variant::spark)
@@ -564,14 +672,30 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
       if (out.qkv_chunk > 0) {
         ac.alloc_ws(out.attn_ws);
         const int len = std::min(out.qkv_chunk, rows);
-        qkv_lin.forward_slice(ac, ada, h_full, 0, len, ac.alloc<__nv_bfloat16>(len, 3 * k_inner));
+        if (out.head_groups == 1) {
+          qkv_lin.forward_slice(ac, ada, h_full, 0, len, ac.alloc<__nv_bfloat16>(len, 3 * k_inner));
+        } else {
+          const int g_dim = g_heads * head_dim;
+          const nn::CodedTensor xq = qkv_lin.quantize_norm(ac, ada, h_full, 0, len);
+          auto q_g = ac.alloc<__nv_bfloat16>(len, g_dim);
+          auto k_g = ac.alloc<__nv_bfloat16>(len, g_dim);
+          auto v_g = ac.alloc<__nv_bfloat16>(len, g_dim);
+          std::vector<lora::Factors> br_s;
+          for (int p_idx = 0; p_idx < 3; ++p_idx) {
+            (void)lora::try_slice_factors(blk.branch[0], p_idx * k_inner, g_dim, br_s);
+            const nn::Linear sub =
+                make_linear(linear::slice_rows(qkv_lin.w, format, p_idx * k_inner, g_dim), format, lin_path, br_s);
+            sub.forward_coded(ac, xq, p_idx == 0 ? q_g : (p_idx == 1 ? k_g : v_g));
+          }
+        }
       } else {
         qkv_lin.forward(ac, ada, h_full, ac.alloc<__nv_bfloat16>(rows, 3 * k_inner));
         ac.alloc_ws(out.attn_ws);
       }
     });
     scoped(oc, [&] {
-      const nn::Linear out_lin = make_linear(sized_weight(blk.out, hidden, k_inner), format, lin_path, blk.branch[1]);
+      nn::Linear out_lin = make_linear(sized_weight(blk.out, hidden, k_inner), format, lin_path, blk.branch[1]);
+      out_lin.chunk_rows = out.out_chunk;
       if (fuse_gate) out_lin.add_to(oc, attn_full, gate);
       else out_lin.forward(oc, attn_full, h_full);
     });
@@ -597,9 +721,18 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
     }
   }
 
-  out.attn_scratch = std::max(ref_ac.total_bytes(), ac.total_bytes());
-  out.out_scratch = std::max(ref_oc.total_bytes(), oc.total_bytes());
-  out.mlp_scratch = std::max(ref_mc.total_bytes(), mc.total_bytes());
+  const std::size_t ref_ctx = std::max({ref_ac.total_bytes(), ref_oc.total_bytes(), ref_mc.total_bytes(), std::size_t(256)});
+  if (text > 0) {
+    Bump rm = Bump::measure();
+    rm.alloc<__nv_bfloat16>(std::size_t(text) * hidden, 256);
+    rm.alloc<__nv_bfloat16>(std::size_t(text) * k_inner, 256);
+    rm.alloc<__nv_bfloat16>(std::size_t(text) * hidden, 256);
+    rm.alloc<std::byte>(ref_ctx, 256);
+    out.refiner_work = round_up(rm.bytes(), std::size_t(256));
+  }
+  out.attn_scratch = std::max(model.refiner_pinned ? std::size_t(0) : ref_ac.total_bytes(), ac.total_bytes());
+  out.out_scratch = std::max(model.refiner_pinned ? std::size_t(0) : ref_oc.total_bytes(), oc.total_bytes());
+  out.mlp_scratch = std::max(model.refiner_pinned ? std::size_t(0) : ref_mc.total_bytes(), mc.total_bytes());
   return out;
 }
 
@@ -743,28 +876,44 @@ Modulation assign_modulation(const Request& request, float sigma, float diff_thr
   return mod;
 }
 
-Block rebase_block(const Block& src, std::uintptr_t old_base, std::uintptr_t new_base) {
+linear::Weight rebase_linear(linear::Weight w, std::uintptr_t old_base, std::uintptr_t new_base) {
   const std::intptr_t delta = std::intptr_t(new_base) - std::intptr_t(old_base);
-  auto shift = [delta]<class T>(T* p) -> T* {
-    return p ? reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(p) + delta) : nullptr;
+  auto shift = [delta]<class T>(T* ptr) -> T* {
+    return ptr ? reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(ptr) + delta) : nullptr;
   };
-  auto shift_w = [&](linear::Weight w) {
-    w.codes = shift(w.codes); w.scale = shift(w.scale); w.bias = shift(w.bias); w.w_scale = shift(w.w_scale);
-    w.block_scale = shift(w.block_scale); w.lora_up = shift(w.lora_up); w.lora_down = shift(w.lora_down);
-    w.smooth_scale = shift(w.smooth_scale);
-    return w;
+  w.codes = shift(w.codes); w.scale = shift(w.scale); w.bias = shift(w.bias); w.w_scale = shift(w.w_scale);
+  w.block_scale = shift(w.block_scale); w.lora_up = shift(w.lora_up); w.lora_down = shift(w.lora_down);
+  w.smooth_scale = shift(w.smooth_scale);
+  return w;
+}
+
+Block rebase_block_header(const Block& src, std::uintptr_t old_base, std::uintptr_t new_base) {
+  const std::intptr_t delta = std::intptr_t(new_base) - std::intptr_t(old_base);
+  auto shift = [delta]<class T>(T* ptr) -> T* {
+    return ptr ? reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(ptr) + delta) : nullptr;
   };
   Block dst = src;
-  dst.qkv = shift_w(src.qkv); dst.out = shift_w(src.out); dst.fc1 = shift_w(src.fc1); dst.fc2 = shift_w(src.fc2);
   dst.norm1 = shift(src.norm1); dst.norm2 = shift(src.norm2); dst.q_norm = shift(src.q_norm); dst.k_norm = shift(src.k_norm);
   dst.adaln = shift(src.adaln); dst.adaln_bias = shift(src.adaln_bias);
   return dst;
 }
 
-void run_block(Model& model, const Block& block, const plan::Position& at, const Modulation& mod,
-               const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
-               const layout::Layout* h3_layout) {
+Block rebase_block(const Block& src, std::uintptr_t old_base, std::uintptr_t new_base) {
+  Block dst = rebase_block_header(src, old_base, new_base);
+  dst.qkv = rebase_linear(src.qkv, old_base, new_base);
+  dst.out = rebase_linear(src.out, old_base, new_base);
+  dst.fc1 = rebase_linear(src.fc1, old_base, new_base);
+  dst.fc2 = rebase_linear(src.fc2, old_base, new_base);
+  return dst;
+}
+
+namespace {
+
+void run_block_impl(Model& model, const Block& block_in, const plan::Position& at, const Modulation& mod,
+                    const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
+                    const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base) {
   Buffers& b = model.buffers;
+  const Weights& w = model.weights;
   const gpu::Precision& precision = model.profile.precision;
   const attn::Rows rows = plan::begin_block(attention, at, model.plan, b.plan_state, h, stream);
   const int n = rows.active_rows;
@@ -780,6 +929,27 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
       b.row_mod ? (b.use_step_staging ? b.step_row_mod : (b.row_mod + std::size_t(at.step) * b.row_mod_stride))
                 : nullptr;
   const float* curve = b.use_step_staging ? b.step_curve : (b.curve + std::size_t(at.step) * b.timesteps * curve_dim);
+
+  const BlockSpan& sp = w.block_span[at.block];
+  const std::uintptr_t blk_old = model.heap.base_address() + w.block_offset[at.block];
+  const std::uintptr_t br_old = model.branch_heap.base_address() + w.branch_block_offset[at.block];
+
+  Block block = block_in;
+  Ring::Guard g0;
+  if (linear_ring) {
+    if (!b.block_hdr_stage) throw std::logic_error("run_block: block_hdr_stage not prepared for linear_2slot");
+    g0 = linear_ring->lease(linear_p_base + 0);
+    CUDA_CHECK(cudaMemcpyAsync(b.block_hdr_stage, g0.ptr, sp.header_bytes, cudaMemcpyDeviceToDevice, stream));
+    block = rebase_block_header(block_in, blk_old, std::uintptr_t(b.block_hdr_stage));
+    const std::size_t qkv_off = round_up(sp.header_bytes, std::size_t(256));
+    block.qkv = rebase_linear(block_in.qkv, blk_old + sp.linear_offset[0], std::uintptr_t(g0.ptr) + qkv_off);
+    if (b.branch_streamed && sp.branch_bytes[0] > 0) {
+      model.branch_rebase_buf.clear();
+      const std::size_t br_off = round_up(qkv_off + sp.linear_bytes[0], std::size_t(256));
+      block.branch[0] = rebase_branch_span(block_in.branch[0], br_old + sp.branch_offset[0],
+                                           std::uintptr_t(g0.ptr) + br_off, model.branch_rebase_buf);
+    }
+  }
 
   constexpr int stride = 6 * hidden;
   norm::project_adaln(curve, num_timesteps, block.adaln, block.adaln_bias, modalities * stride, b.adaln, stream);
@@ -818,32 +988,65 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
     else
       run_full_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
   }
+  g0.release();
 
   const bool fuse_gate = should_fuse_gate(model.profile);
   const char* gate_off = !fused_quant ? "bf16" : "small_l2";
   perf::state().attn_gate.hit(fuse_gate, gate_off, false);
   perf::state().mlp_gate.hit(fuse_gate, gate_off, false);
 
-  const nn::Linear out_lin = make_linear(block.out, precision.weights, precision.linear, block.branch[1]);
-  const nn::LinearHooks out_hooks{.tap_slot = 1, .post = ref_active ? &post_ref_out : nullptr,
-                                  .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
   {
+    Ring::Guard g1;
+    if (linear_ring) {
+      g1 = linear_ring->lease(linear_p_base + 1);
+      block.out = rebase_linear(block_in.out, blk_old + sp.linear_offset[1], std::uintptr_t(g1.ptr));
+      if (b.branch_streamed && sp.branch_bytes[1] > 0) {
+        model.branch_rebase_buf.clear();
+        const std::size_t br_off = round_up(sp.linear_bytes[1], std::size_t(256));
+        block.branch[1] = rebase_branch_span(block_in.branch[1], br_old + sp.branch_offset[1],
+                                             std::uintptr_t(g1.ptr) + br_off, model.branch_rebase_buf);
+      }
+    }
+    nn::Linear out_lin = make_linear(block.out, precision.weights, precision.linear, block.branch[1]);
+    out_lin.chunk_rows = b.out_chunk;
+    const nn::LinearHooks out_hooks{.tap_slot = 1, .post = ref_active ? &post_ref_out : nullptr,
+                                    .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
     perf::Range nvtx_lin("linear");
     nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream, block_tap, true);
     if (fuse_gate) out_lin.add_to(oc, attn_t, attn_gate, out_hooks);
     else out_lin.forward(oc, attn_t, y_t, out_hooks);
+    g1.release();
   }
 
   if (!fuse_gate) norm2.residual = linear::Residual{.y = b.y, .gate = table + 2 * hidden};
   ref_post.norm = &norm2;
 
-  const nn::Mlp mlp = make_mlp(block.fc1, block.fc2, precision.weights, precision.linear, block.branch[2],
-                               block.branch[3], b.swiglu_chunk);
-  const nn::MlpHooks mlp_hooks{.tap_fc1_slot = 2,
-                               .post_fc1_pre_act = (ref_active && bool(ref_blk.fc1)) ? &post_ref_fc1 : nullptr,
-                               .post_fc2 = (ref_active && bool(ref_blk.fc2)) ? &post_ref_fc2 : nullptr,
-                               .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
   {
+    Ring::DualGuard g23;
+    if (linear_ring) {
+      g23 = linear_ring->lease_pair(linear_p_base + 2, linear_p_base + 3);
+      block.fc1 = rebase_linear(block_in.fc1, blk_old + sp.linear_offset[2], std::uintptr_t(g23.first));
+      block.fc2 = rebase_linear(block_in.fc2, blk_old + sp.linear_offset[3], std::uintptr_t(g23.second));
+      if (b.branch_streamed) {
+        model.branch_rebase_buf.clear();
+        if (sp.branch_bytes[2] > 0) {
+          const std::size_t br2 = round_up(sp.linear_bytes[2], std::size_t(256));
+          block.branch[2] = rebase_branch_span(block_in.branch[2], br_old + sp.branch_offset[2],
+                                               std::uintptr_t(g23.first) + br2, model.branch_rebase_buf);
+        }
+        if (sp.branch_bytes[3] > 0) {
+          const std::size_t br3 = round_up(sp.linear_bytes[3], std::size_t(256));
+          block.branch[3] = rebase_branch_span(block_in.branch[3], br_old + sp.branch_offset[3],
+                                               std::uintptr_t(g23.second) + br3, model.branch_rebase_buf);
+        }
+      }
+    }
+    const nn::Mlp mlp = make_mlp(block.fc1, block.fc2, precision.weights, precision.linear, block.branch[2],
+                                 block.branch[3], b.swiglu_chunk);
+    const nn::MlpHooks mlp_hooks{.tap_fc1_slot = 2,
+                                 .post_fc1_pre_act = (ref_active && bool(ref_blk.fc1)) ? &post_ref_fc1 : nullptr,
+                                 .post_fc2 = (ref_active && bool(ref_blk.fc2)) ? &post_ref_fc2 : nullptr,
+                                 .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
     perf::Range nvtx_lin("linear");
     nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
     if (fuse_gate) {
@@ -852,8 +1055,17 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
       mlp.forward(mc, norm2, h_t, y_t, mlp_hooks);
       nn::add_gated(mc, mlp_gate, y_t);
     }
+    g23.release();
   }
   if (ref_active) model.ref_lora->release(at.block, stream);
+}
+
+}
+
+void run_block(Model& model, const Block& block, const plan::Position& at, const Modulation& mod,
+               const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
+               const layout::Layout* h3_layout) {
+  run_block_impl(model, block, at, mod, attention, h, stream, h3_layout, nullptr, 0);
 }
 
 void run_block(Model& model, const plan::Position& at, const Modulation& mod, const plan::Settings& attention,
@@ -868,39 +1080,44 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
   constexpr linear::Format format = linear::Format::bf16;
   const linear::Path path = model.profile.precision.linear;
 
-  const nn::Tensor<bf16> x{b.h, rows, hidden}, attn_t{b.attn, rows, k_inner}, y_t{b.y, rows, hidden};
-  const nn::Gate g_one = nn::Gate::ranged(x, b.ones, 0, b.text_range, 1);
-  nn::Ctx ac = nn::Ctx::over(b.attn_scratch, b.attn_scratch_bytes, stream);
-  nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream);
-  nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream);
-  {
-    auto s = ac.scope();
-    make_linear(w.condition, format, path, w.condition_branch).forward(ac, {states, rows, text_dim}, x);
-  }
-
-  const attn::Plan plan{.keys = attn::Keys::all, .order = b.text_order, .inverse = b.text_order,
-                        .rows = {rows, attn::Reuse::none}};
-  const std::size_t attn_ws_bytes =
-      round_up(attn::workspace_bytes(model.profile.precision.dense, rows, heads), std::size_t(256));
-
   const bool offloaded = model.refiner_pinned != nullptr;
   bf16 *d_norm1 = nullptr, *d_norm2 = nullptr, *d_q_norm = nullptr, *d_k_norm = nullptr;
   std::byte* d_lin = nullptr;
   std::size_t avail_lin = 0;
+  bf16 *x_ptr = b.h, *attn_ptr = b.attn, *y_ptr = b.y;
+  void *ac_ptr = b.attn_scratch, *oc_ptr = b.out_scratch, *mc_ptr = b.mlp_scratch;
+  std::size_t ac_bytes = b.attn_scratch_bytes, oc_bytes = b.out_scratch_bytes, mc_bytes = b.mlp_scratch_bytes;
 
   if (offloaded) {
     const detail::RefinerStageLayout rl = detail::refiner_stage_layout(w);
-    const std::size_t ring_bytes = model.stream_pieces.slot_bytes * 2;
-    if (b.stream_ring == nullptr || ring_bytes < rl.norm_bytes + rl.max_lin_bytes)
-      throw std::logic_error("run_refiner: arena stream_ring not prepared for offloaded refiner");
-    auto* stage = static_cast<std::byte*>(b.stream_ring);
-    d_norm1 = reinterpret_cast<bf16*>(stage);
-    d_norm2 = reinterpret_cast<bf16*>(stage + rl.n1_bytes);
-    d_q_norm = reinterpret_cast<bf16*>(stage + 2 * rl.n1_bytes);
-    d_k_norm = reinterpret_cast<bf16*>(stage + 2 * rl.n1_bytes + rl.qk_bytes);
-    d_lin = stage + rl.norm_bytes;
-    avail_lin = ring_bytes - rl.norm_bytes;
+    const std::size_t lin_b = round_up(rl.bytes_for(rows) - rl.norm_bytes, std::size_t(256));
+    if (b.refiner_stage == nullptr || b.refiner_stage_bytes < rl.norm_bytes + lin_b)
+      throw std::logic_error("run_refiner: arena refiner_stage not prepared for offloaded refiner");
+    Bump rb = Bump::over(b.refiner_stage, b.refiner_stage_bytes);
+    d_norm1 = rb.alloc<bf16>(hidden, 256);
+    d_norm2 = rb.alloc<bf16>(hidden, 256);
+    d_q_norm = rb.alloc<bf16>(head_dim, 256);
+    d_k_norm = rb.alloc<bf16>(head_dim, 256);
+    d_lin = rb.alloc<std::byte>(lin_b, 256);
+    avail_lin = lin_b;
+    x_ptr = rb.alloc<bf16>(std::size_t(rows) * hidden, 256);
+    attn_ptr = rb.alloc<bf16>(std::size_t(rows) * k_inner, 256);
+    y_ptr = rb.alloc<bf16>(std::size_t(rows) * hidden, 256);
+    const std::size_t used_aligned = round_up(rb.bytes(), std::size_t(256));
+    const std::size_t ctx_b = b.refiner_stage_bytes > used_aligned ? b.refiner_stage_bytes - used_aligned : 0;
+    ac_ptr = oc_ptr = mc_ptr = rb.alloc<std::byte>(ctx_b, 256);
+    ac_bytes = oc_bytes = mc_bytes = ctx_b;
   }
+
+  const nn::Tensor<bf16> x{x_ptr, rows, hidden}, attn_t{attn_ptr, rows, k_inner}, y_t{y_ptr, rows, hidden};
+  const nn::Gate g_one = nn::Gate::ranged(x, b.ones, 0, b.text_range, 1);
+  nn::Ctx ac = nn::Ctx::over(ac_ptr, ac_bytes, stream);
+  nn::Ctx oc = nn::Ctx::over(oc_ptr, oc_bytes, stream);
+  nn::Ctx mc = nn::Ctx::over(mc_ptr, mc_bytes, stream);
+  const attn::Plan plan{.keys = attn::Keys::all, .order = b.text_order, .inverse = b.text_order,
+                        .rows = {rows, attn::Reuse::none}};
+  const std::size_t attn_ws_bytes =
+      round_up(attn::workspace_bytes(model.profile.precision.dense, rows, heads), std::size_t(256));
 
   auto stage_vec = [&](bf16* dst, const bf16* src, int count) -> const bf16* {
     if (!offloaded) return src;
@@ -914,6 +1131,10 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
     dw.codes = dst;
     return dw;
   };
+  {
+    auto s = ac.scope();
+    make_linear(stage_w(w.condition, d_lin), format, path, w.condition_branch).forward(ac, {states, rows, text_dim}, x);
+  }
 
   for (const RefinerBlock& block : w.refiner) {
     const nn::AdaNorm n1 = refiner_norm(stage_vec(d_norm1, block.norm1, hidden), b);
@@ -929,7 +1150,7 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
       const attn::Args args{.qkv = qkv.data, .q_norm = q_norm, .k_norm = k_norm, .rope = b.text_rope, .eps = eps,
                             .rows = rows, .heads = heads, .device = gpu::device(model.profile.facts),
                             .path = model.profile.precision.dense, .workspace = ws.data, .workspace_bytes = ws.bytes,
-                            .out = b.attn};
+                            .out = attn_ptr};
       attn::attend(args, plan, stream);
     }
     {

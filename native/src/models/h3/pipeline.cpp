@@ -22,6 +22,7 @@
 #include "models/h3/hessian_h3.h"
 #include "models/h3/lora_policy.h"
 #include "models/h3/options.h"
+#include "models/common/vram.h"
 #include "models/h3/pack.h"
 #include "models/h3/prompt_format.h"
 #include "models/h3/refmod.h"
@@ -840,12 +841,8 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   std::size_t effective_budget_bytes() const {
-    std::size_t free_b = 0, total_b = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-    const std::size_t hw = free_b + model_.arena.capacity() + model_.heap.mapped() + model_.branch_heap.mapped();
-    constexpr std::size_t k_ctx_overhead = std::size_t(450) << 20;
-    if (options_.vram_budget_bytes == 0) return hw;
-    return std::min(hw, options_.vram_budget_bytes > k_ctx_overhead ? options_.vram_budget_bytes - k_ctx_overhead : 0);
+    const std::size_t owned = model_.arena.capacity() + model_.heap.mapped() + model_.branch_heap.mapped();
+    return vram::usable_bytes(options_.device, owned, options_.vram_budget_bytes);
   }
 
   void release_dit_host_pins(cudaStream_t stream) {
@@ -1303,9 +1300,31 @@ class H3Pipeline final : public engine::Pipeline {
     std::size_t ref_video_tokens = 0;
     for (const engine::GuideGeometry& gg : s.geometry.guides)
       ref_video_tokens += std::size_t(engine::latent_frames(gg.frames)) * std::size_t(gg.height / 32) * std::size_t(gg.width / 32);
-    s.wplan = engine::plan_windows(s.geometry.video_t, s.geometry.audio_t, s.geometry.total_ref_audio_t(),
-                                   options_.window_frames, options_.window_overlap, eff_budget_bytes, s.geometry.height / 16,
-                                   s.geometry.width / 16, ref_video_tokens);
+    int ref_img_tokens = 0;
+    for (const engine::SheetGeometry& sh : s.geometry.sheets)
+      ref_img_tokens += (sh.height / 32) * (sh.width / 32);
+    const int steps = std::max(1, int(s.eff_pack.knots.size()) - 1);
+    const int video_h = s.geometry.height / 16;
+    const int video_w = s.geometry.width / 16;
+    const int ref_aud_rows = s.geometry.total_ref_audio_t() * model::audio_streams;
+    s.wplan = engine::plan_windows(
+        s.geometry.video_t, s.geometry.audio_t, s.geometry.total_ref_audio_t(),
+        options_.window_frames, options_.window_overlap,
+        [&](int win_t) -> engine::WindowFit {
+          const int video_rows = win_t * (video_h / 2) * (video_w / 2);
+          const int audio_t = (s.geometry.video_t > 0 && s.geometry.audio_t > 0)
+                                  ? std::max(1, (s.geometry.audio_t * win_t + s.geometry.video_t - 1) / s.geometry.video_t)
+                                  : s.geometry.audio_t;
+          const int audio_rows = audio_t * model::audio_streams;
+          constexpr int k_text_rows = 1024;
+          const int media_rows = video_rows + audio_rows + ref_img_tokens + int(ref_video_tokens) + ref_aud_rows;
+          const std::size_t video_floats = std::size_t(model::latent_channels) * win_t * video_h * video_w;
+          const std::size_t audio_floats = std::size_t(audio_t) * model::audio_in * model::audio_streams;
+          const model::FitEstimate fe = model::estimate_fit(
+              model_, k_text_rows + media_rows, k_text_rows, int(ref_video_tokens), media_rows,
+              video_floats + audio_floats, steps, s.eff_attn, s.eff.cfg_scale > 1.0f, !options_.dwd_adapter.empty());
+          return {fe.fits, fe.peak_bytes};
+        });
     engine::check_render_compat(
         s.geometry, s.wplan,
         {.has_dwd_adapter = !options_.dwd_adapter.empty(),
@@ -1351,7 +1370,6 @@ class H3Pipeline final : public engine::Pipeline {
 
   model::Result run_dit(RenderState& s, const h3_inputs& in, cudaStream_t stream, engine::RenderResult& out) {
     auto mark = Clock::now();
-    if (model_.branch_heap.is_parked()) model_.branch_heap.restore(stream);
     model::Progress dit_progress{};
     auto attach_progress = [&](int packed_rows, int steps) {
       if (!s.relay.fn) return;

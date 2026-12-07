@@ -14,17 +14,33 @@ namespace h3::attn::chunked {
 constexpr std::size_t stats_floats_per_slot(int heads) { return std::size_t(heads) * head_dim * 2; }
 constexpr float k_v_headroom = 1.08f;
 
-std::size_t dense_workspace_bytes(Path path, int rows, int heads);
+struct QkvChunkView {
+  const __nv_bfloat16* q = nullptr;
+  const __nv_bfloat16* k = nullptr;
+  const __nv_bfloat16* v = nullptr;
+  std::size_t row_stride = 0;
 
-std::size_t spark_workspace_bytes(int rows, int sparse_rows, int heads);
+  static QkvChunkView interleaved(const __nv_bfloat16* qkv, int heads) noexcept {
+    const std::size_t width = std::size_t(heads) * head_dim;
+    return {qkv, qkv + width, qkv + 2 * width, 3 * width};
+  }
+  static QkvChunkView planar(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                             int heads) noexcept {
+    return {q, k, v, std::size_t(heads) * head_dim};
+  }
+};
 
-void extract_reuse_kv_chunk(const __nv_bfloat16* qkv_chunk, const __nv_bfloat16* k_norm, const __nv_bfloat16* rope,
+std::size_t dense_workspace_bytes(Path path, int rows, int heads, bool unaliased = false);
+
+std::size_t spark_workspace_bytes(int rows, int sparse_rows, int heads, bool unaliased = false);
+
+void extract_reuse_kv_chunk(const QkvChunkView& qkv, const __nv_bfloat16* k_norm, const __nv_bfloat16* rope,
                             float eps, int chunk_r0, int chunk_len, int active_rows, int rows, int heads,
-                            __nv_bfloat16* reuse_kv, cudaStream_t stream);
+                            __nv_bfloat16* reuse_kv, cudaStream_t stream, int total_heads = 0, int head_offset = 0);
 
 struct DenseCtx {
   Path path = Path::mma_fp8;
-  int rows = 0, queries = 0, heads = 0, tiles = 0;
+  int rows = 0, queries = 0, heads = 0, total_heads = 0, head_offset = 0, tiles = 0;
   bool reuse_kv_stats = false;
   DenseOperands ops{};
   const std::int32_t* dense_order = nullptr;
@@ -42,20 +58,24 @@ struct DenseCtx {
 DenseCtx dense_begin(Path path, int rows, int queries, int heads, bool has_lagged, void* workspace,
                      const std::int32_t* dense_order, const std::int32_t* dense_inv, const __nv_bfloat16* q_norm,
                      const __nv_bfloat16* k_norm, const __nv_bfloat16* rope, float eps, __nv_bfloat16* attn_buf,
-                     float* lagged_k_mean, float* lagged_v_peak, float* v_peak_next, cudaStream_t stream);
+                     float* lagged_k_mean, float* lagged_v_peak, float* v_peak_next, cudaStream_t stream,
+                     bool unaliased = false, int total_heads = 0, int head_offset = 0);
 
-void dense_consume_chunk(const DenseCtx& ctx, const __nv_bfloat16* qkv_chunk, int chunk_r0, int chunk_len,
+void dense_consume_chunk(const DenseCtx& ctx, const QkvChunkView& qkv, int chunk_r0, int chunk_len,
                          cudaStream_t stream);
 
 void dense_consume_reuse_tail(const DenseCtx& ctx, const __nv_bfloat16* reuse_kv, cudaStream_t stream);
 
-void dense_finish_and_run(const DenseCtx& ctx, Shape shape, __nv_bfloat16* out, cudaStream_t stream);
+void dense_finish_and_run(const DenseCtx& ctx, Shape shape, __nv_bfloat16* out, cudaStream_t stream,
+                          int out_heads = 0);
 
 struct SparkCtx {
   Path path = Path::mma_fp8;
   bool is_fp8_v = false;
   bool odd_cached = false;
   bool has_lagged = false;
+  int total_heads = 0;
+  int head_offset = 0;
   spark::Dims dims{};
   spark::Buffers b{};
   void* workspace = nullptr;
@@ -88,15 +108,16 @@ SparkCtx spark_begin(Path path, int rows, int queries, int heads, int video_toke
                      const std::int32_t* q_samples, const std::int32_t* sample_slot, int sample_count,
                      std::int32_t* query_perm, std::int32_t* key_perm, const __nv_bfloat16* q_norm,
                      const __nv_bfloat16* k_norm, const __nv_bfloat16* rope, float eps, float* lagged_k_mean,
-                     float* lagged_v_peak, float* v_peak_next, cudaStream_t stream);
+                     float* lagged_v_peak, float* v_peak_next, cudaStream_t stream,
+                     bool unaliased = false, int total_heads = 0, int head_offset = 0);
 
-void spark_consume_chunk(const SparkCtx& ctx, const __nv_bfloat16* qkv_chunk, int chunk_r0, int chunk_len,
+void spark_consume_chunk(const SparkCtx& ctx, const QkvChunkView& qkv, int chunk_r0, int chunk_len,
                          cudaStream_t stream);
 
 void spark_consume_reuse_tail(const SparkCtx& ctx, const __nv_bfloat16* reuse_kv, cudaStream_t stream);
 
 void spark_even_reblock(const SparkCtx& ctx, cudaStream_t stream);
 
-void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t stream);
+void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t stream, int out_heads = 0);
 
 }

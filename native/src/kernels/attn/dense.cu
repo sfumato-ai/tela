@@ -254,7 +254,7 @@ struct Params {
   Source src;
   const std::int32_t* order;
   DenseOperands ops;
-  int rows, tiles, heads;
+  int rows, tiles, heads, out_heads;
   __nv_bfloat16* out;
   float pv_tau;
   float pv_eps;
@@ -553,7 +553,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
       const int r = row0 + gid + 8 * rr, e = r < p.rows ? p.order[std::size_t(h) * p.rows + r] : -1;
       if (e < 0 || e >= p.src.queries) continue;
       const float inv = 1.f / l[rr];
-      __nv_bfloat16* dst = p.out + std::size_t(e) * (p.heads * 128) + h * 128 + 2 * t4;
+      __nv_bfloat16* dst = p.out + std::size_t(e) * (p.out_heads * 128) + h * 128 + 2 * t4;
 #pragma unroll
       for (int nt = 0; nt < 16; ++nt) {
         const float2 vs = PvFp8::v_scale2(p.ops, h, nt * 8 + 2 * t4);
@@ -620,7 +620,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
     }
     cp_wait<0>();
     h3::kernels::pdl_launch_dependents();
-    store_dense_output<false, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.heads, p.order, p.out,
+    store_dense_output<false, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.out_heads, p.order, p.out,
                                      [&](int d) { return Pv::v_scale2(p.ops, h, d); });
   }
 }
@@ -642,7 +642,7 @@ void prepare_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const 
   throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
 }
 void run_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Shape, Fp4PvMode,
-                        __nv_bfloat16*, cudaStream_t) {
+                        __nv_bfloat16*, cudaStream_t, int) {
   throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
 }
 void repack_dense_int8_to_fp4_120a(const DenseOperands&, int, int, cudaStream_t) {
@@ -681,17 +681,18 @@ void dispatch(const Params& p, Shape shape, cudaStream_t stream) {
 }
 
 void run_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-               Shape shape, __nv_bfloat16* out, cudaStream_t stream) {
+               Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads) {
+  const int eff_out_heads = out_heads > 0 ? out_heads : heads;
   auto make_params = [&](float pv_tau) {
     const float pv_eps = pv_tau > -120.f ? std::exp2(pv_tau) : 0.f;
-    return Params{src, order, ops, rows, div_up(rows, tile), heads, out, pv_tau, pv_eps, true};
+    return Params{src, order, ops, rows, div_up(rows, tile), heads, eff_out_heads, out, pv_tau, pv_eps, true};
   };
   switch (path) {
     case Path::mma_int8_f16: return dispatch<PvF16>(make_params(PvF16::pv_tau), shape, stream);
     case Path::mma_fp8: return dispatch<PvFp8>(make_params(PvFp8::pv_tau), shape, stream);
     case Path::mma_int8: return dispatch<PvInt8>(make_params(PvInt8::pv_tau), shape, stream);
     case Path::mma_fp4:
-      return run_dense_fp4_120a(src, order, rows, heads, ops, shape, k_default_fp4_pv_mode, out, stream);
+      return run_dense_fp4_120a(src, order, rows, heads, ops, shape, k_default_fp4_pv_mode, out, stream, eff_out_heads);
   }
 }
 

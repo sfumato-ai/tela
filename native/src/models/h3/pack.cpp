@@ -786,17 +786,6 @@ std::vector<float> pyramid_weights(int len, bool is_first, bool is_last) {
 
 namespace {
 
-std::size_t estimate_single_pass_bytes(int total_video_t, int total_audio_t, int total_ref_audio_t,
-                                       int video_h, int video_w, std::size_t ref_video_tokens) {
-  const std::size_t patches = std::size_t(std::max(1, video_h / patch)) * std::size_t(std::max(1, video_w / patch));
-  const std::size_t video_tokens = std::size_t(total_video_t) * patches;
-  const std::size_t audio_tokens = std::size_t(audio_streams) * std::size_t(total_audio_t + total_ref_audio_t);
-  constexpr std::size_t k_text_tokens = 256;
-  const std::size_t total_tokens = video_tokens + ref_video_tokens + patches + audio_tokens + k_text_tokens;
-  const std::size_t est_arena_bytes = (std::size_t(400) << 20) + total_tokens * (std::size_t(78) << 10);
-  return est_arena_bytes + (std::size_t(2560) << 20);
-}
-
 int choose_window_stride(int win_t, int window_overlap) {
   if (window_overlap > 0) {
     const int want_o = std::clamp(int(std::nearbyint(double(window_overlap) * 5.0 / 17.0)), 5, win_t - 5);
@@ -900,8 +889,7 @@ PackedWindow pack_single_window(const PreparedInputs& p, const Encoded& e, std::
 }
 
 WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audio_t,
-                        int window_frames, int window_overlap, std::size_t effective_vram_budget,
-                        int video_h, int video_w, std::size_t ref_video_tokens) {
+                        int window_frames, int window_overlap, WindowFitFn fit_fn) {
   auto single = [&] {
     Window w = build_window_span(0, total_video_t, total_audio_t, total_ref_audio_t,
                                  total_audio_t, total_ref_audio_t, true, true);
@@ -914,13 +902,21 @@ WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audi
   std::size_t est_single_pass_bytes = 0;
   if (window_frames > 0) {
     win_t = snap_window_tokens(window_frames);
-  } else {
-    est_single_pass_bytes =
-        estimate_single_pass_bytes(total_video_t, total_audio_t, total_ref_audio_t, video_h, video_w, ref_video_tokens);
-    if (effective_vram_budget == 0 || est_single_pass_bytes <= effective_vram_budget) return single();
+  } else if (fit_fn) {
+    const WindowFit single_fit = fit_fn(total_video_t);
+    est_single_pass_bytes = single_fit.peak_bytes;
+    if (single_fit.fits) return single();
     auto_windowed = true;
-    win_t = effective_vram_budget >= (std::size_t(14) << 30) ? 42
-                                                             : (effective_vram_budget >= (std::size_t(9) << 30) ? 27 : 22);
+    win_t = 12;
+    for (int cand : {42, 37, 32, 27, 22, 17, 12}) {
+      if (cand >= total_video_t) continue;
+      if (fit_fn(cand).fits) {
+        win_t = cand;
+        break;
+      }
+    }
+  } else {
+    return single();
   }
   if (total_video_t <= win_t) return single();
 

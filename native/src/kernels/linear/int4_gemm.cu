@@ -44,7 +44,7 @@ __global__ void __launch_bounds__(kThreads, 2)
                      const __nv_bfloat16* __restrict__ lora_t, const std::uint8_t* __restrict__ q_w,
                      const __half* __restrict__ w_scale, const __nv_bfloat16* __restrict__ lora_up,
                      const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ y, Gate gate, int M, int N,
-                     int K, int s_x_stride, int rank, bool n_serpentine) {
+                     int K, int s_x_stride, int w_scale_stride, int rank, bool n_serpentine) {
   static_assert(GroupSize == 64 || GroupSize == 128);
   extern __shared__ std::uint8_t smem_raw[];
   SmemUnion& sm = *reinterpret_cast<SmemUnion*>(smem_raw);
@@ -112,7 +112,7 @@ __global__ void __launch_bounds__(kThreads, 2)
         const int r = (tid - 16) * 8;
         const int n_row = global_n_row(r);
         const bool pred = (kt < n_groups) && valid_n_row(r);
-        cp_async_cg_16(&buf.sB[0][r], &w_scale[std::size_t(min(kt, n_groups - 1)) * N + (pred ? n_row : 0)], pred);
+        cp_async_cg_16(&buf.sB[0][r], &w_scale[std::size_t(min(kt, n_groups - 1)) * w_scale_stride + (pred ? n_row : 0)], pred);
       }
     } else {
       const int g0 = kt * 2;
@@ -130,7 +130,7 @@ __global__ void __launch_bounds__(kThreads, 2)
         const int g = g0 + gs;
         const int n_row = global_n_row(r);
         const bool pred = (g < n_groups) && valid_n_row(r);
-        cp_async_cg_16(&buf.sB[gs][r], &w_scale[std::size_t(min(g, n_groups - 1)) * N + (pred ? n_row : 0)], pred);
+        cp_async_cg_16(&buf.sB[gs][r], &w_scale[std::size_t(min(g, n_groups - 1)) * w_scale_stride + (pred ? n_row : 0)], pred);
       }
     }
     cp_async_commit();
@@ -385,7 +385,7 @@ struct Gemm256Args {
   const __nv_bfloat16* bias;
   __nv_bfloat16* y;
   Gate gate;
-  int M, N, K, s_x_stride, rank;
+  int M, N, K, s_x_stride, w_scale_stride, rank;
   bool n_serpentine;
 };
 
@@ -446,7 +446,7 @@ __global__ void __launch_bounds__(256, 1)
     } else if (tid < 48) {
       const int r = (tid - 32) * 8, n_row = global_n_row(r);
       const bool pred = valid_n_row(r);
-      cp_async_cg_16(&buf.sB[r], a.w_scale + wide_off(kt, a.N, std::size_t(pred ? n_row : 0)), pred);
+      cp_async_cg_16(&buf.sB[r], a.w_scale + wide_off(kt, a.w_scale_stride, std::size_t(pred ? n_row : 0)), pred);
     }
     cp_async_commit();
   };
@@ -677,7 +677,7 @@ void dispatch_gemm_256(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate g
   if (grid <= 0) return;
   Gemm256Args args{static_cast<const std::uint8_t*>(x.codes), x.group_scale, x.lora_t,
                    static_cast<const std::uint8_t*>(w.codes), w.w_scale, w.lora_up, w.bias, y, gate,
-                   x.rows, w.rows, w.cols, x.scale_stride, w.rank, use_n_serpentine_swizzle(dev)};
+                   x.rows, w.rows, w.cols, x.scale_stride, w.scale_stride > 0 ? w.scale_stride : w.rows, w.rank, use_n_serpentine_swizzle(dev)};
   gemm_int4_g256_kernel<Epilogue, HasBias><<<grid, 256, kSmemBytes256, stream>>>(args);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -693,7 +693,7 @@ void dispatch_gemm_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate 
   gemm_int4_kernel<Epilogue, GroupSize, HasBias><<<grid, kThreads, kSmemBytes, stream>>>(
       static_cast<const std::uint8_t*>(x.codes), x.group_scale, x.lora_t,
       static_cast<const std::uint8_t*>(w.codes), w.w_scale, w.lora_up, w.bias, y, gate, x.rows, w.rows, w.cols,
-      x.scale_stride, w.rank, use_n_serpentine_swizzle(dev));
+      x.scale_stride, w.scale_stride > 0 ? w.scale_stride : w.rows, w.rank, use_n_serpentine_swizzle(dev));
   CUDA_CHECK(cudaGetLastError());
 }
 

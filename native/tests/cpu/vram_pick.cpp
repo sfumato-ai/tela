@@ -1,0 +1,154 @@
+#include "check.h"
+#include "models/common/vram.h"
+
+#include <array>
+#include <cstddef>
+#include <vector>
+
+namespace {
+
+using check::require;
+namespace vram = h3::vram;
+
+constexpr std::size_t MiB = std::size_t(1) << 20;
+constexpr std::size_t GiB = std::size_t(1) << 30;
+
+void check_safety_curve() {
+  require(vram::safety_bytes(0) == vram::k_min_safety_bytes, "safety min clamp at 0");
+  require(vram::safety_bytes(1 * GiB) == vram::k_min_safety_bytes, "safety min clamp at 1 GiB");
+  require(vram::safety_bytes(3 * GiB) == 192 * MiB, "safety at 3 GiB must be 192 MiB");
+  require(vram::safety_bytes(4 * GiB) == 256 * MiB, "safety at 4 GiB must be 256 MiB");
+  require(vram::safety_bytes(8 * GiB) == 512 * MiB, "safety at 8 GiB must be 512 MiB");
+  require(vram::safety_bytes(24 * GiB) == vram::k_max_safety_bytes, "safety max clamp at 24 GiB");
+}
+
+void check_roomy_32gb_fast_path() {
+  std::vector<std::size_t> blocks(50, 370 * MiB);
+  const std::vector<vram::Option> opts{
+      {.fixed_bytes = 5 * MiB, .workspace_bytes = 2900 * MiB, .ring_bytes = 740 * MiB, .extra_ms = 0.0},
+      {.fixed_bytes = 5 * MiB, .workspace_bytes = 1700 * MiB, .ring_bytes = 740 * MiB, .extra_ms = 2.0},
+  };
+  const std::size_t budget = 32 * GiB - vram::k_ctx_overhead_bytes - vram::k_max_safety_bytes;
+  const vram::Pick p = vram::pick(budget, blocks, opts, 24.0, 8.0);
+  require(p.index == 0, "32 GB must pick baseline option 0");
+  require(p.resident_blocks == 50, "32 GB must keep 50/50 resident");
+  require(p.peak_bytes == 5 * MiB + 50 * 370 * MiB + 2900 * MiB, "32 GB peak excludes ring");
+}
+
+void check_24gb_snap_to_50_with_branch() {
+  std::vector<std::size_t> blocks(50, 370 * MiB);
+  std::vector<std::size_t> branch(50, 16 * MiB);
+  const std::vector<vram::Option> opts{
+      {.fixed_bytes = 5 * MiB + 800 * MiB, .workspace_bytes = 2950 * MiB, .ring_bytes = 740 * MiB,
+       .extra_ms = 0.0, .allow_graph = true},
+      {.fixed_bytes = 5 * MiB + 800 * MiB, .workspace_bytes = 1750 * MiB, .ring_bytes = 740 * MiB,
+       .extra_ms = 2.0, .allow_graph = true},
+      {.fixed_bytes = 5 * MiB, .workspace_bytes = 1750 * MiB, .ring_bytes = 772 * MiB,
+       .extra_block_bytes = branch, .extra_ms = 2.5, .allow_graph = false},
+  };
+  const std::size_t budget = 21500 * MiB;
+  const vram::Pick p = vram::pick(budget, blocks, opts, 24.0, 8.0);
+  require(p.index == 1, "24 GB int8+branch must pick qkv_chunk=2048 resident-branch option");
+  require(p.resident_blocks == 50, "24 GB int8+branch must snap to 50/50 resident");
+}
+
+void check_mid_tier_residency_lift() {
+  std::vector<std::size_t> blocks(50, 370 * MiB);
+  std::vector<std::size_t> branch(50, 16 * MiB);
+  const std::vector<vram::Option> opts{
+      {.fixed_bytes = 5 * MiB + 800 * MiB, .workspace_bytes = 2950 * MiB, .ring_bytes = 740 * MiB,
+       .extra_ms = 0.0, .allow_graph = true},
+      {.fixed_bytes = 5 * MiB, .workspace_bytes = 1750 * MiB, .ring_bytes = 772 * MiB,
+       .extra_block_bytes = branch, .extra_ms = 2.5, .allow_graph = false},
+      {.fixed_bytes = 5 * MiB, .workspace_bytes = 1750 * MiB, .ring_bytes = 306 * MiB,
+       .extra_block_bytes = branch, .extra_ms = 2.5, .non_overlap_ms = 1.5, .allow_graph = false},
+  };
+  for (std::size_t tier_gb : {12, 8, 6}) {
+    const std::size_t raw = tier_gb * GiB - vram::k_ctx_overhead_bytes;
+    const std::size_t budget = raw - vram::safety_bytes(raw);
+    const vram::Pick base = vram::pick(budget, blocks, std::span(opts).subspan(0, 1), 24.0, 8.0);
+    const vram::Pick best = vram::pick(budget, blocks, opts, 24.0, 8.0);
+    require(best.index > 0, "mid-tier must select levered option");
+    require(best.resident_blocks > base.resident_blocks, "mid-tier must increase resident blocks");
+  }
+}
+
+void check_sub3gb_ref2va_and_720p() {
+  std::vector<std::size_t> blocks(50, 370 * MiB);
+  std::vector<std::size_t> branch(50, 16 * MiB);
+  const std::size_t raw = 3 * GiB - vram::k_ctx_overhead_bytes;
+  const std::size_t budget = raw - vram::safety_bytes(raw);
+
+  const std::vector<vram::Option> ref2va_opts{
+      {.fixed_bytes = 5 * MiB, .workspace_bytes = 1790 * MiB, .ring_bytes = 758 * MiB,
+       .extra_block_bytes = branch, .extra_ms = 2.5},
+      {.fixed_bytes = 5 * MiB, .workspace_bytes = 1490 * MiB, .ring_bytes = 306 * MiB,
+       .extra_block_bytes = branch, .extra_ms = 6.0, .non_overlap_ms = 1.5},
+      {.fixed_bytes = 5 * MiB, .workspace_bytes = 1200 * MiB, .ring_bytes = 306 * MiB,
+       .extra_block_bytes = branch, .extra_ms = 16.0, .non_overlap_ms = 1.5},
+  };
+  const vram::Pick p1 = vram::pick(budget, blocks, ref2va_opts, 24.0, 8.0);
+  require(p1.index == 1, "3 GB Ref2VA should pick G=2 linear_2slot");
+  require(p1.resident_blocks < 50, "3 GB Ref2VA must stream non-resident blocks");
+  require(p1.peak_bytes + vram::k_ctx_overhead_bytes <= 3 * GiB, "3 GB Ref2VA peak <= 3 GiB");
+
+  const std::vector<vram::Option> hd_opts{
+      {.fixed_bytes = 5 * MiB, .workspace_bytes = 2500 * MiB, .ring_bytes = 306 * MiB, .extra_ms = 6.0},
+      {.fixed_bytes = 5 * MiB, .workspace_bytes = 1800 * MiB, .ring_bytes = 306 * MiB, .extra_ms = 16.0},
+  };
+  const vram::Pick p2 = vram::pick(budget, blocks, hd_opts, 24.0, 12.0);
+  require(p2.index == 1, "3 GB 720p 124f should pick G=4 linear_2slot");
+  require(p2.peak_bytes + vram::k_ctx_overhead_bytes <= 3 * GiB, "3 GB 720p 124f peak <= 3 GiB");
+}
+
+void check_qwen3vl_and_vae_empty_blocks() {
+  const std::vector<vram::Option> qwen_opts{
+      {.fixed_bytes = 0, .workspace_bytes = 900 * MiB, .ring_bytes = 976 * MiB, .extra_ms = 0.0},
+      {.fixed_bytes = 0, .workspace_bytes = 340 * MiB, .ring_bytes = 976 * MiB, .extra_ms = 1.0},
+      {.fixed_bytes = 0, .workspace_bytes = 340 * MiB, .ring_bytes = 488 * MiB, .extra_ms = 50.0},
+  };
+  const vram::Pick q_mid = vram::pick(1500 * MiB, {}, qwen_opts, 24.0, 0.0);
+  require(q_mid.index == 1, "Qwen mid budget must pick save_prefix=false 2-slot");
+  const vram::Pick q_tight = vram::pick(1200 * MiB, {}, qwen_opts, 24.0, 0.0);
+  require(q_tight.index == 2, "Qwen tight budget must pick 1-slot ring");
+
+  const std::vector<vram::Option> vae_opts{
+      {.fixed_bytes = 0, .workspace_bytes = 1100 * MiB, .ring_bytes = 0, .extra_ms = 0.0},
+      {.fixed_bytes = 0, .workspace_bytes = 780 * MiB, .ring_bytes = 0, .extra_ms = 1.0},
+  };
+  const vram::Pick v = vram::pick(900 * MiB, {}, vae_opts, 24.0, 0.0);
+  require(v.index == 1, "Video VAE must pick incremental_blend when full buffer exceeds budget");
+}
+
+void check_boundaries_and_tiebreak() {
+  std::vector<std::size_t> blocks(4, 256 * MiB);
+  const std::vector<vram::Option> opts{
+      {.fixed_bytes = 100 * MiB, .workspace_bytes = 500 * MiB, .ring_bytes = 256 * MiB, .extra_ms = 0.0},
+      {.fixed_bytes = 100 * MiB, .workspace_bytes = 500 * MiB, .ring_bytes = 256 * MiB, .extra_ms = 0.0},
+  };
+  const vram::Pick infeasible = vram::pick(0, blocks, opts, 0.0, 1.0);
+  require(infeasible.index == -1, "budget=0 must return index=-1");
+  require(infeasible.peak_bytes == 856 * MiB, "infeasible peak_bytes must equal min infeasible peak");
+
+  const vram::Pick tie = vram::pick(1024 * MiB, blocks, opts, -5.0, 1.0);
+  require(tie.index == 0, "equal cost must preserve simpler option 0 and clamp pcie_gbps");
+
+  std::vector<std::size_t> extra(4, 64 * MiB);
+  require(vram::fit_resident(640 * MiB, blocks, extra) == 2, "fit_resident with extra_block_bytes");
+  require(vram::fit_resident(639 * MiB, blocks, extra) == 1, "fit_resident boundary");
+  require(vram::fit_resident(0, blocks, extra) == 0, "fit_resident zero avail");
+}
+
+}
+
+int main() {
+  return check::run("vram_pick", [] {
+    check_safety_curve();
+    check_roomy_32gb_fast_path();
+    check_24gb_snap_to_50_with_branch();
+    check_mid_tier_residency_lift();
+    check_sub3gb_ref2va_and_720p();
+    check_qwen3vl_and_vae_empty_blocks();
+    check_boundaries_and_tiebreak();
+  });
+}

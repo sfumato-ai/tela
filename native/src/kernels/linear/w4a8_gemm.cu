@@ -36,7 +36,7 @@ struct GemmArgs {
   const __nv_bfloat16* bias;
   __nv_bfloat16* y;
   Gate gate;
-  int M, N, K, s_x_stride, rank;
+  int M, N, K, s_x_stride, w_scale_stride, rank;
   bool n_serpentine;
 };
 
@@ -111,7 +111,7 @@ __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(GemmArgs a) {
   const std::uint32_t tm_tn = (static_cast<std::uint32_t>(tile_m) << 16) | static_cast<std::uint32_t>(tile_n);
 
   float acc[4][8][4];
-  run_mainloop<kDual, GroupSize>(sm.main, a.q_x, a.s_x, a.q_w, a.w_scale, a.M, a.N, a.K, a.s_x_stride,
+  run_mainloop<kDual, GroupSize>(sm.main, a.q_x, a.s_x, a.q_w, a.w_scale, a.M, a.N, a.K, a.s_x_stride, a.w_scale_stride,
                                  static_cast<int>(tm_tn >> 16) * kBM,
                                  static_cast<int>(tm_tn & 0xffffu) * (kDual ? 128 : kBN), acc);
 
@@ -138,7 +138,7 @@ void dispatch_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate,
 
   GemmArgs args{static_cast<const std::int8_t*>(x.codes), x.group_scale, x.lora_t,
                 static_cast<const std::uint8_t*>(w.codes), w.w_scale, w.lora_up, w.bias, y, gate,
-                x.rows, w.rows, w.cols, x.scale_stride, w.rank, use_n_serpentine_swizzle(dev)};
+                x.rows, w.rows, w.cols, x.scale_stride, w.scale_stride > 0 ? w.scale_stride : w.rows, w.rank, use_n_serpentine_swizzle(dev)};
   gemm_kernel<Epilogue, GroupSize, HasBias><<<grid, kThreads, kSmemBytes, stream>>>(args);
   CUDA_CHECK(cudaGetLastError());
 }

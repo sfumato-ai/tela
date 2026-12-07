@@ -726,7 +726,7 @@ __device__ __forceinline__ constexpr int b_ni2_delta(int ni2) {
 template <bool IsDualSwiGLU, int GroupSize>
 __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_x, const __half* s_x,
                                              const std::uint8_t* q_w, const __half* w_scale, int M, int N, int K,
-                                             int s_x_stride, int bm, int bn, float (&acc)[4][8][4]) {
+                                             int s_x_stride, int w_scale_stride, int bm, int bn, float (&acc)[4][8][4]) {
   static_assert(GroupSize == 64 || GroupSize == 128 || GroupSize == 256);
   const int tid = threadIdx.x;
   const int lane = tid & 31;
@@ -766,7 +766,7 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
       const int r = (tid - 16) * 8;
       const bool pred = valid_n_row<IsDualSwiGLU>(bn, N, N >> 1, r);
       const int gr = map_n_row<IsDualSwiGLU>(bn, N >> 1, r);
-      cp_async_l2(&sm.sB[sst][r], w_scale + wide_off(g, N, pred ? gr : 0), pred);
+      cp_async_l2(&sm.sB[sst][r], w_scale + wide_off(g, w_scale_stride, pred ? gr : 0), pred);
     }
   };
   auto unpack_b_half = [&](int half, std::int8_t* dstB) {

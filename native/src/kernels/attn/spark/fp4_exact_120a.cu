@@ -550,7 +550,7 @@ struct ExactFp4Params {
   const std::int32_t* query_permutation;
   const std::int32_t* order;
   __nv_bfloat16* out;
-  int video_tokens, queries, rows, heads, tiles, padded, sink_first;
+  int video_tokens, queries, rows, heads, out_heads, tiles, padded, sink_first;
   float pv_tau;
 };
 
@@ -808,8 +808,8 @@ __device__ __forceinline__ void store_epilogue_fp8_o16(const ExactFp4Params& pm,
   const int r1_e = q_row0 + 8 < pm.rows
                        ? map_row(q_row0 + 8, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h)
                        : pm.queries;
-  __nv_bfloat16* orow0 = r0_e < pm.queries ? pm.out + (std::size_t(r0_e) * pm.heads + h) * head_dim : nullptr;
-  __nv_bfloat16* orow1 = r1_e < pm.queries ? pm.out + (std::size_t(r1_e) * pm.heads + h) * head_dim : nullptr;
+  __nv_bfloat16* orow0 = r0_e < pm.queries ? pm.out + (std::size_t(r0_e) * pm.out_heads + h) * head_dim : nullptr;
+  __nv_bfloat16* orow1 = r1_e < pm.queries ? pm.out + (std::size_t(r1_e) * pm.out_heads + h) * head_dim : nullptr;
   const float* vs_h = pm.v_scale + h * head_dim;
 #pragma unroll
   for (int nt = 0; nt < k_out_tiles; ++nt) {
@@ -842,8 +842,8 @@ __device__ __forceinline__ void store_epilogue_fp4(const ExactFp4Params& pm, int
   const int r1_e = q_row0 + 8 < pm.rows
                        ? map_row(q_row0 + 8, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h)
                        : pm.queries;
-  __nv_bfloat16* orow0 = r0_e < pm.queries ? pm.out + (std::size_t(r0_e) * pm.heads + h) * head_dim : nullptr;
-  __nv_bfloat16* orow1 = r1_e < pm.queries ? pm.out + (std::size_t(r1_e) * pm.heads + h) * head_dim : nullptr;
+  __nv_bfloat16* orow0 = r0_e < pm.queries ? pm.out + (std::size_t(r0_e) * pm.out_heads + h) * head_dim : nullptr;
+  __nv_bfloat16* orow1 = r1_e < pm.queries ? pm.out + (std::size_t(r1_e) * pm.out_heads + h) * head_dim : nullptr;
   const float* vs_h = pm.v_scale + h * head_dim;
   const float* vm_h = (PvMode == Fp4PvMode::fp4) ? (pm.v_mean + std::size_t(h) * pm.padded * head_dim) : nullptr;
 #pragma unroll
@@ -1341,7 +1341,7 @@ void launch_exact_fp4(const Dims& dims, const ExactFp4Params& pm, cudaStream_t s
 template <Fp4PvMode PvMode>
 void run_spark_fp4_typed(const Source& src, const Dims& dims, const std::int32_t* query_permutation,
                          const std::int32_t* key_permutation, const std::int32_t* order, const Buffers& b,
-                         __nv_bfloat16* out, cudaStream_t stream) {
+                         __nv_bfloat16* out, cudaStream_t stream, int out_heads) {
   const int k_stride = dims.tiles > k_sample_target ? std::max(1, dims.tiles / k_sample_target) : 1;
   const int n_samples = (dims.tiles + k_stride - 1) / k_stride;
   CUDA_CHECK(cudaMemsetAsync(b.v_scale, 0, std::size_t(dims.heads) * head_dim * sizeof(float), stream));
@@ -1391,6 +1391,7 @@ void run_spark_fp4_typed(const Source& src, const Dims& dims, const std::int32_t
       dims.queries,
       dims.rows,
       dims.heads,
+      out_heads > 0 ? out_heads : dims.heads,
       dims.tiles,
       dims.padded,
       dims.sink_first,
@@ -1403,18 +1404,18 @@ void run_spark_fp4_typed(const Source& src, const Dims& dims, const std::int32_t
 
 void run_spark_fp4_120a(const Source& src, const Dims& dims, const std::int32_t* query_permutation,
                         const std::int32_t* key_permutation, const std::int32_t* order, const Buffers& b,
-                        __nv_bfloat16* out, Fp4PvMode pv_mode, cudaStream_t stream) {
+                        __nv_bfloat16* out, Fp4PvMode pv_mode, cudaStream_t stream, int out_heads) {
   if (!ptx::device_has_fp4()) throw std::runtime_error("mma_fp4 Spark requires Blackwell (sm_120 / sm_121)");
   if (pv_mode == Fp4PvMode::fp4) {
-    run_spark_fp4_typed<Fp4PvMode::fp4>(src, dims, query_permutation, key_permutation, order, b, out, stream);
+    run_spark_fp4_typed<Fp4PvMode::fp4>(src, dims, query_permutation, key_permutation, order, b, out, stream, out_heads);
   } else {
-    run_spark_fp4_typed<Fp4PvMode::fp8>(src, dims, query_permutation, key_permutation, order, b, out, stream);
+    run_spark_fp4_typed<Fp4PvMode::fp8>(src, dims, query_permutation, key_permutation, order, b, out, stream, out_heads);
   }
 }
 
 void run_exact_fp4_from_int8_120a(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order,
                                   const Buffers& b, __nv_bfloat16* out, Fp4PvMode, cudaStream_t stream,
-                                  bool v_already_fp8) {
+                                  bool v_already_fp8, int out_heads) {
   if (!ptx::device_has_fp4()) throw std::runtime_error("mma_fp4 Spark requires Blackwell (sm_120 / sm_121)");
   H3_CHECK(v_already_fp8, "run_exact_fp4_from_int8_120a requires fp8 V");
   repack_q_int8_to_fp4_kernel<<<dim3(div_up(dims.rows, k_gather_warps), dims.heads), k_gather_threads, 0, stream>>>(
@@ -1450,6 +1451,7 @@ void run_exact_fp4_from_int8_120a(const Dims& dims, const std::int32_t* query_pe
       dims.queries,
       dims.rows,
       dims.heads,
+      out_heads > 0 ? out_heads : dims.heads,
       dims.tiles,
       dims.padded,
       dims.sink_first,

@@ -16,6 +16,7 @@
 #include "kernels/linear/nvfp4_format.h"
 #include "kernels/norm/norm.h"
 #include "models/common/tokenizer.h"
+#include "models/common/vram.h"
 #include "models/qwen3vl/kernels/qwen3vl_kernels.h"
 #include "models/qwen3vl/qwen3vl_tokens.h"
 #include "nn/ctx.h"
@@ -506,41 +507,49 @@ struct PassPlan {
   bool offload_ds12 = false;
 };
 
-PassPlan make_pass_plan(const Config& cfg, WeightPrecision precision, int rows, int vision_rows, int total_patches,
-                        int prefix_rows, bool need_kv, std::size_t budget_bytes, std::size_t total_vram) {
-  PassPlan p;
-  const bool is_tight = (budget_bytes > 0 && budget_bytes <= k_tight_vram_bytes) ||
-                        (budget_bytes == 0 && total_vram <= k_auto_tight_total_vram);
+constexpr std::size_t k_sub3gb_budget_bytes = std::size_t(3) << 30;
 
-  if (precision == WeightPrecision::int4 || precision == WeightPrecision::w4a8 || is_nvfp4_precision(precision) ||
-      precision == WeightPrecision::bf16)
-    p.ring_slots = 2;
-  else p.ring_slots = is_tight ? 2 : slots;
-
-  p.is_single_kv_slot = (prefix_rows > 0 && !need_kv);
-
-  const int clamped_rows = std::max(rows, 1);
-  if (is_tight && clamped_rows > 2500) {
-    p.attn_chunk = 1024;
-    p.mlp_chunk_rows = 1024;
-  } else if (clamped_rows > k_mlp_chunk) {
-    p.attn_chunk = 2048;
-    p.mlp_chunk_rows = 2048;
-  } else {
-    p.attn_chunk = std::min(clamped_rows, k_mlp_chunk);
-    p.mlp_chunk_rows = std::min(clamped_rows, k_mlp_chunk);
+std::size_t query_text_usable_bytes(std::size_t owned_bytes, std::size_t cap_bytes) {
+  std::size_t usable = 0;
+  try {
+    usable = vram::usable_bytes(-1, owned_bytes, cap_bytes);
+  } catch (...) {
+    static std::once_flag logged_vram_fallback;
+    std::call_once(logged_vram_fallback, [] {
+      log("[tela:perf]", "event=text_vram_estimate_fallback reason=cudaMemGetInfo_failed impact=assume_24gb_vram");
+    });
+    const std::size_t raw =
+        cap_bytes > 0 ? vram::sat_sub(cap_bytes, vram::k_ctx_overhead_bytes) : (std::size_t(24) << 30);
+    usable = vram::sat_sub(raw, vram::safety_bytes(raw));
   }
-
-  if (total_patches > 8192) {
-    if (is_tight) p.max_vision_patches = 4096;
-    else if (total_patches > 16384) p.max_vision_patches = 8192;
-  }
-
-  const std::size_t ds_one_bytes = std::size_t(vision_rows) * row_bytes_of(cfg);
-  p.offload_ds12 = (cfg.deepstack_count >= 3) && (ds_one_bytes > (std::size_t(64) << 20)) &&
-                   (is_tight || ds_one_bytes > (std::size_t(100) << 20));
-  return p;
+  if (cap_bytes > 0 && cap_bytes <= k_sub3gb_budget_bytes) usable /= 2;
+  return usable;
 }
+
+std::size_t measure_pass_workspace(const Config& cfg, int rows, int vision_rows,
+                                   int total_patches, int cached_rows, const PassPlan& p,
+                                   std::size_t lm_work_bytes) {
+  const std::size_t kv_bytes =
+      std::size_t(p.is_single_kv_slot ? 1 : cfg.layers) * 2 * cfg.kv_heads * cached_rows * cfg.head_dim * 2;
+  const std::size_t ds_one = std::size_t(std::max(vision_rows, 0)) * row_bytes_of(cfg);
+  const int work_patches = (p.max_vision_patches > 0) ? std::min(total_patches, p.max_vision_patches) : total_patches;
+  const std::size_t vision_scratch =
+      (total_patches > 0 && cfg.has_vision())
+          ? (std::size_t(total_patches) * cfg.vision_hidden * sizeof(float) +
+             std::size_t(work_patches) *
+                 (std::size_t(cfg.vision_ffn + 1280) * 4 + std::size_t(4 * cfg.vision_hidden) * 2 + 288) +
+             (std::size_t(100) << 20))
+          : 0;
+  const std::size_t phase0 = kv_bytes + (cfg.deepstack_count + 1) * ds_one + vision_scratch;
+  const std::size_t lm_ds = p.offload_ds12 ? ds_one : std::size_t(cfg.deepstack_count) * ds_one;
+  const std::size_t h_bytes = std::size_t(std::max(rows, 1)) * cfg.hidden * sizeof(float);
+  const std::size_t phase2 = kv_bytes + lm_ds + h_bytes + lm_work_bytes + std::size_t(rows) * 512;
+  return std::max(phase0, phase2);
+}
+
+PassPlan make_pass_plan(const Config& cfg, WeightPrecision precision, std::size_t slot_bytes, int rows,
+                        int vision_rows, int total_patches, int prefix_rows, std::size_t clips_count,
+                        bool save_prefix, std::size_t usable_bytes, std::size_t lm_work_override = 0);
 
 struct Stack {
   int prefix_rows = 0, rows = 0;
@@ -799,6 +808,68 @@ std::size_t measure_lm_work(const Config& cfg, WeightPrecision precision, int ro
   return std::max(c.total_bytes(), std::size_t(rows) * row_bytes_of(cfg));
 }
 
+PassPlan make_pass_plan(const Config& cfg, WeightPrecision precision, std::size_t slot_bytes, int rows,
+                        int vision_rows, int total_patches, int prefix_rows, std::size_t clips_count,
+                        bool save_prefix, std::size_t usable_bytes, std::size_t lm_work_override) {
+  PassPlan base;
+  const bool is_tight = usable_bytes <= k_tight_vram_bytes;
+  const int base_slots =
+      (precision == WeightPrecision::int8 && !is_tight) ? slots : 2;
+  const int clamped_rows = std::max(rows, 1);
+  if (is_tight && clamped_rows > 2500) {
+    base.attn_chunk = 1024;
+    base.mlp_chunk_rows = 1024;
+  } else if (clamped_rows > k_mlp_chunk) {
+    base.attn_chunk = 2048;
+    base.mlp_chunk_rows = 2048;
+  } else {
+    base.attn_chunk = std::min(clamped_rows, k_mlp_chunk);
+    base.mlp_chunk_rows = std::min(clamped_rows, k_mlp_chunk);
+  }
+  if (total_patches > 8192) {
+    if (is_tight) base.max_vision_patches = 4096;
+    else if (total_patches > 16384) base.max_vision_patches = 8192;
+  }
+  const std::size_t ds_one_bytes = std::size_t(std::max(vision_rows, 0)) * row_bytes_of(cfg);
+  base.offload_ds12 = (cfg.deepstack_count >= 3) && (ds_one_bytes > (std::size_t(64) << 20)) &&
+                      (is_tight || ds_one_bytes > (std::size_t(100) << 20));
+
+  const std::size_t lm_work =
+      lm_work_override > 0 ? lm_work_override
+                           : measure_lm_work(cfg, precision, clamped_rows, base.attn_chunk, base.mlp_chunk_rows);
+
+  std::vector<PassPlan> cands;
+  std::vector<vram::Option> opts;
+  auto push = [&](bool single_kv, int ring_n, double extra_ms) {
+    PassPlan p = base;
+    p.is_single_kv_slot = single_kv;
+    p.ring_slots = ring_n;
+    const std::size_t ws =
+        measure_pass_workspace(cfg, clamped_rows, vision_rows, total_patches, prefix_rows, p, lm_work);
+    cands.push_back(p);
+    opts.push_back({.workspace_bytes = ws, .ring_bytes = std::size_t(ring_n) * slot_bytes, .extra_ms = extra_ms});
+  };
+
+  if (prefix_rows > 0 && save_prefix) {
+    push(false, base_slots, 0.0);
+    if (clips_count > 1) {
+      push(false, 1, 50.0);
+      push(true, 2, 1e6);
+      push(true, 1, 2e6);
+    } else {
+      push(true, 2, 1.0);
+      push(true, 1, 50.0);
+    }
+  } else {
+    const bool single_kv = prefix_rows > 0;
+    push(single_kv, base_slots, 0.0);
+    push(single_kv, 1, 50.0);
+  }
+
+  const vram::Pick chosen = vram::pick(usable_bytes, {}, opts, 22.0, 1.0);
+  return cands[chosen.index >= 0 ? std::size_t(chosen.index) : (cands.size() - 1)];
+}
+
 struct Layout {
   enum Id {
     ring,
@@ -862,10 +933,13 @@ struct PassOut {
 };
 
 template <class RunLayerFn>
-void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream_t compute, RunLayerFn&& run_layer_fn) {
+void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_slots, cudaStream_t compute,
+                            RunLayerFn&& run_layer_fn) {
+  if (ring_slots < 1 || ring_slots > 2)
+    throw std::invalid_argument("stream_layers_pageable: ring_slots must be 1 or 2");
   const std::size_t slot_bytes = e.host.pieces.slot_bytes;
   if (!e.uploader) e.uploader = std::make_unique<PinnedUploader>("text_layer_unpinned");
-  std::byte* dev[2] = {ring_device, ring_device + slot_bytes};
+  std::byte* dev[2] = {ring_device, ring_slots > 1 ? ring_device + slot_bytes : nullptr};
 
   int cuda_dev = 0;
   CUDA_CHECK(cudaGetDevice(&cuda_dev));
@@ -896,10 +970,10 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
       bool used_mmap = false;
       std::vector<DevCopy> batch;
       for (int layer = 0; layer < e.cfg.layers; ++layer) {
-        const int s = layer & 1;
-        if (layer >= 2) {
+        const int s = layer % ring_slots;
+        if (layer >= ring_slots) {
           std::unique_lock<std::mutex> lk(mu);
-          cv.wait(lk, [&] { return released > layer - 2 || stop; });
+          cv.wait(lk, [&] { return released > layer - ring_slots || stop; });
           if (stop) return;
           lk.unlock();
           freed[s].wait_on(copy);
@@ -951,7 +1025,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
   {
     gpu::PaceWindow pace_window;
     for (int layer = 0; layer < e.cfg.layers; ++layer) {
-      const int s = layer & 1;
+      const int s = layer % ring_slots;
       {
         std::unique_lock<std::mutex> lk(mu);
         cv.wait(lk, [&] { return enqueued > layer || err != nullptr; });
@@ -1063,7 +1137,7 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
     }
     pinned_ring.reset();
   } else {
-    stream_layers_pageable(e, at(Layout::ring), stream, exec_layer);
+    stream_layers_pageable(e, at(Layout::ring), std::clamp(plan.ring_slots, 1, 2), stream, exec_layer);
   }
 }
 
@@ -1142,13 +1216,14 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
 
   int total_patches = 0;
   for (const Span& sp : s.spans) total_patches += sp.grid.h * sp.grid.w;
-  std::size_t free_vram = 0, total_vram = 0;
-  CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
-  const PassPlan plan = make_pass_plan(cfg, e.host.precision, s.rows, int(s.vision.size()), total_patches,
-                                       s.prefix_rows, need_kv, resolve_vram_budget(e.vram_budget), total_vram);
+  const std::size_t cap_bytes = resolve_vram_budget(e.vram_budget);
+  const std::size_t usable = query_text_usable_bytes(arena.capacity(), cap_bytes);
+  const PassPlan plan = make_pass_plan(cfg, e.host.precision, e.host.pieces.slot_bytes, s.rows, int(s.vision.size()),
+                                       total_patches, cached_rows, 1, need_kv, usable);
 
   const Layout l = lay_out(e, s, cached_rows, plan, apply_final_norm);
-  if (arena.capacity() < l.placed.peak) arena.resize(l.placed.peak);
+  if (arena.capacity() < l.placed.peak || (cap_bytes > 0 && arena.capacity() > l.placed.peak))
+    arena.resize(l.placed.peak);
   const auto at = [&](int id) { return arena.at(l.placed.offsets[id]); };
   const auto bf = [&](int id) { return reinterpret_cast<__nv_bfloat16*>(at(id)); };
 
@@ -1223,12 +1298,10 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
 
 std::size_t clips_per_pass(const Encoder& e, int prefix_rows, int clip_rows, std::size_t clips, bool save_prefix) {
   const Config& cfg = e.cfg;
-  std::size_t free_vram = 0, total_vram = 0;
-  CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
   const std::size_t budget = resolve_vram_budget(e.vram_budget);
-  const std::size_t avail = budget > 0 ? std::min(free_vram, budget) : free_vram;
-  const PassPlan p = make_pass_plan(cfg, e.host.precision, prefix_rows + clip_rows, prefix_rows + clip_rows, 0,
-                                    prefix_rows, save_prefix || clips > 1, budget, total_vram);
+  const std::size_t avail = query_text_usable_bytes(e.arena.capacity(), budget);
+  const PassPlan p = make_pass_plan(cfg, e.host.precision, e.host.pieces.slot_bytes, prefix_rows + clip_rows,
+                                    prefix_rows + clip_rows, 0, prefix_rows, clips, save_prefix || clips > 1, avail);
   const std::size_t kv_layers = p.is_single_kv_slot ? 1 : cfg.layers;
   const std::size_t unpack = e.host.precision == WeightPrecision::int4 ? std::size_t(2) * cfg.ffn * cfg.hidden : 0;
   const std::size_t fixed = std::size_t(p.ring_slots) * e.host.pieces.slot_bytes +
@@ -1485,38 +1558,15 @@ void release_scratch(Encoder& encoder) {
 
 std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_rows, int cached_rows,
                                 std::size_t vram_budget, bool save_prefix, const Config& cfg) {
-  std::size_t free_vram = 0, total_vram = 0;
-  if (cudaMemGetInfo(&free_vram, &total_vram) != cudaSuccess) {
-    (void)cudaGetLastError();
-    total_vram = std::size_t(24) << 30;
-    static std::once_flag logged_vram_fallback;
-    std::call_once(logged_vram_fallback, [] {
-      log("[tela:perf]", "event=text_vram_estimate_fallback reason=cudaMemGetInfo_failed impact=assume_24gb_vram");
-    });
-  }
+  const std::size_t slot_bytes = layer_slot_bytes(precision, cfg);
   const int m2 = cfg.spatial_merge * cfg.spatial_merge;
   const int patches = std::max(vision_rows, 0) * m2;
-  const PassPlan p = make_pass_plan(cfg, precision, rows, vision_rows, patches, cached_rows, save_prefix,
-                                    resolve_vram_budget(vram_budget), total_vram);
-  const std::size_t slot_bytes = layer_slot_bytes(precision, cfg);
-  const std::size_t ring_bytes = std::size_t(p.ring_slots) * slot_bytes;
-  const std::size_t kv_bytes =
-      std::size_t(p.is_single_kv_slot ? 1 : cfg.layers) * 2 * cfg.kv_heads * cached_rows * cfg.head_dim * 2;
-  const std::size_t ds_one = std::size_t(std::max(vision_rows, 0)) * row_bytes_of(cfg);
-  const int work_patches = (p.max_vision_patches > 0) ? std::min(patches, p.max_vision_patches) : patches;
-  const std::size_t vision_scratch =
-      (patches > 0 && cfg.has_vision())
-          ? (std::size_t(patches) * cfg.vision_hidden * sizeof(float) +
-             std::size_t(work_patches) *
-                 (std::size_t(cfg.vision_ffn + 1280) * 4 + std::size_t(4 * cfg.vision_hidden) * 2 + 288) +
-             (std::size_t(100) << 20))
-          : 0;
-  const std::size_t phase0 = ring_bytes + kv_bytes + (cfg.deepstack_count + 1) * ds_one + vision_scratch;
-  const std::size_t lm_ds = p.offload_ds12 ? ds_one : std::size_t(cfg.deepstack_count) * ds_one;
-  const std::size_t h_bytes = std::size_t(std::max(rows, 1)) * cfg.hidden * sizeof(float);
+  const std::size_t usable = query_text_usable_bytes(0, resolve_vram_budget(vram_budget));
+  const PassPlan p =
+      make_pass_plan(cfg, precision, slot_bytes, rows, vision_rows, patches, cached_rows, 1, save_prefix, usable);
   const std::size_t lm_work = measure_lm_work(cfg, precision, std::max(rows, 1), p.attn_chunk, p.mlp_chunk_rows);
-  const std::size_t phase2 = ring_bytes + kv_bytes + lm_ds + h_bytes + lm_work + std::size_t(rows) * 512;
-  return std::max(phase0, phase2);
+  return std::size_t(p.ring_slots) * slot_bytes +
+         measure_pass_workspace(cfg, rows, vision_rows, patches, cached_rows, p, lm_work);
 }
 
 std::vector<__nv_bfloat16> encode_tokens(Encoder& e, const TokenBatch& batch, cudaStream_t stream) {
@@ -1595,19 +1645,6 @@ Batch encode_multimodal(Encoder& e, const Tokens& head, std::span<const Picture>
   const std::vector<std::pair<int, int>> head_grids = extract_grids(head);
   const std::uint64_t head_digest = sheets.empty() ? 0ull : sheet_pixel_digest(sheets);
 
-  Batch out;
-  const bool is_cached = sheets.empty() ||
-                         (cached && !cached->kv.empty() && cached->ids == head.ids &&
-                          cached->vision_keep == prefix_vkeep && cached->grids == head_grids &&
-                          cached->pixel_digest == head_digest);
-  if (!sheets.empty() && is_cached) out.prefix = std::move(*cached);
-  out.prefix.rows = int(prefix_kept.tags.size());
-  out.prefix.ids = head.ids;
-  out.prefix.tags = prefix_kept.tags;
-  out.prefix.vision_keep = prefix_vkeep;
-  out.prefix.grids = head_grids;
-  out.prefix.pixel_digest = head_digest;
-
   std::vector<std::vector<std::uint8_t>> clip_vkeeps;
   std::vector<KeptRows> clip_kept;
   clip_vkeeps.reserve(clips.size());
@@ -1620,8 +1657,39 @@ Batch encode_multimodal(Encoder& e, const Tokens& head, std::span<const Picture>
     widest = std::max(widest, int(clip_kept.back().tags.size()));
     any_capture = any_capture || clips[i].capture_saliency;
   }
+
+  const int prefix_rows = int(prefix_kept.tags.size());
+  int total_patches = 0;
+  for (const Grid& g : head.grids) total_patches += g.h * g.w;
+  for (const Grid& g : clip_tokens[0].grids) total_patches += g.h * g.w;
+  const int v_rows = int(prefix_vrows.size()) + int(clip_tokens[0].vision.size());
+  const std::size_t usable = query_text_usable_bytes(e.arena.capacity(), resolve_vram_budget(e.vram_budget));
+  const PassPlan pre_plan =
+      make_pass_plan(cfg, e.host.precision, e.host.pieces.slot_bytes, prefix_rows + widest, v_rows, total_patches,
+                     prefix_rows, clips.size(), save_prefix, usable);
+  bool eff_save_prefix = save_prefix;
+  bool allow_cached = true;
+  if (clips.size() == 1 && prefix_rows > 0 && pre_plan.is_single_kv_slot) {
+    eff_save_prefix = false;
+    allow_cached = false;
+    perf::state().note("text_single_kv_slot", "vram_budget");
+  }
+
+  Batch out;
+  const bool is_cached = sheets.empty() ||
+                         (allow_cached && cached && !cached->kv.empty() && cached->ids == head.ids &&
+                          cached->vision_keep == prefix_vkeep && cached->grids == head_grids &&
+                          cached->pixel_digest == head_digest);
+  if (!sheets.empty() && is_cached) out.prefix = std::move(*cached);
+  out.prefix.rows = prefix_rows;
+  out.prefix.ids = head.ids;
+  out.prefix.tags = prefix_kept.tags;
+  out.prefix.vision_keep = prefix_vkeep;
+  out.prefix.grids = head_grids;
+  out.prefix.pixel_digest = head_digest;
+
   EmbedReader embeds(e);
-  const std::size_t step = any_capture ? 1 : clips_per_pass(e, out.prefix.rows, widest, clips.size(), save_prefix);
+  const std::size_t step = any_capture ? 1 : clips_per_pass(e, out.prefix.rows, widest, clips.size(), eff_save_prefix);
 
   for (std::size_t first = 0; first < clips.size(); first += step) {
     const bool computes_prefix = first == 0 && !is_cached;
@@ -1644,7 +1712,7 @@ Batch encode_multimodal(Encoder& e, const Tokens& head, std::span<const Picture>
       s.capture_prompt_begin = prompt_begin;
       s.capture_clip_rows = int(clip_kept[first].tags.size());
     }
-    const bool need_kv = save_prefix || (first + step < clips.size());
+    const bool need_kv = eff_save_prefix || (first + step < clips.size());
     const PassOut pass = run_pass(e, e.arena, s, out.prefix.rows, out.prefix.kv, need_kv, false, stream);
     if (computes_prefix) {
       out.prefix.states.assign(pass.states.begin(), pass.states.begin() + std::size_t(s.prefix_rows) * cfg.hidden);

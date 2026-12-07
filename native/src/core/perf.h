@@ -77,6 +77,7 @@ struct State {
   const char* heap_park_reason = nullptr;
   bool overlap_encode = false;
   int gpu_limit = 100;
+  std::string vram_plan;
   mutable std::mutex notes_mu;
   std::unordered_map<std::string, std::pair<std::size_t, std::string>> notes;
 

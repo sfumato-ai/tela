@@ -1,5 +1,6 @@
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit_weights_internal.h"
+#include "models/h3/dit_sampler_internal.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -113,6 +114,7 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
     for (int j = 0; j < 4; ++j, ++idx)
       measure.alloc<std::byte>(linear::weight_bytes(Format::bf16, linears[idx].rows, linears[idx].cols));
   }
+  measure.alloc<std::byte>(linear::weight_bytes(Format::bf16, linears[idx].rows, linears[idx].cols));
   model.refiner_pinned = Pinned::unpinned(measure.bytes());
   Bump host = Bump::over(model.refiner_pinned->data(), model.refiner_pinned->size());
   auto alloc_host = [&](std::size_t b) { return host.alloc<std::byte>(b); };
@@ -127,6 +129,22 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
   };
 
   std::vector<bf16> host_tmp;
+  auto load_host_linear = [&](linear::Weight& dst_w) {
+    const lora::Linear& lin = linears[refiner_idx++];
+    std::byte* dst = alloc_host(linear::weight_bytes(Format::bf16, lin.rows, lin.cols));
+    const Bf16Materialized m = materialize_bf16_linear(l, lin, out_stage, reinterpret_cast<bf16*>(dst), host_tmp);
+    if (m.kind == Bf16Source::raw_host) {
+      host_batch.push_back({dst, m.raw});
+    } else if (m.kind == Bf16Source::dev_stage) {
+      if (l.uploader) {
+        l.uploader->download(dst, m.dev_codes, m.bytes, l.stream);
+      } else {
+        CUDA_CHECK(cudaMemcpyAsync(dst, m.dev_codes, m.bytes, cudaMemcpyDeviceToHost, l.stream));
+        gpu::sync_download(l.stream);
+      }
+    }
+    dst_w = wrap_weight(dst, Format::bf16, lin.rows, lin.cols);
+  };
   for (int i = 0; i < refiner_block_count; ++i) {
     const std::string at = "token_refiner.blocks." + std::to_string(i) + ".";
     RefinerBlock& block = model.weights.refiner[i];
@@ -134,23 +152,9 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
     block.norm2 = copy_tensor_to_host(at + "norm2.weight", {hidden});
     block.q_norm = copy_tensor_to_host(at + "attn.q_norm.weight", {head_dim});
     block.k_norm = copy_tensor_to_host(at + "attn.k_norm.weight", {head_dim});
-    for (linear::Weight* weight : {&block.qkv, &block.out, &block.fc1, &block.fc2}) {
-      const lora::Linear& lin = linears[refiner_idx++];
-      std::byte* dst = alloc_host(linear::weight_bytes(Format::bf16, lin.rows, lin.cols));
-      const Bf16Materialized m = materialize_bf16_linear(l, lin, out_stage, reinterpret_cast<bf16*>(dst), host_tmp);
-      if (m.kind == Bf16Source::raw_host) {
-        host_batch.push_back({dst, m.raw});
-      } else if (m.kind == Bf16Source::dev_stage) {
-        if (l.uploader) {
-          l.uploader->download(dst, m.dev_codes, m.bytes, l.stream);
-        } else {
-          CUDA_CHECK(cudaMemcpyAsync(dst, m.dev_codes, m.bytes, cudaMemcpyDeviceToHost, l.stream));
-          gpu::sync_download(l.stream);
-        }
-      }
-      *weight = wrap_weight(dst, Format::bf16, lin.rows, lin.cols);
-    }
+    for (linear::Weight* weight : {&block.qkv, &block.out, &block.fc1, &block.fc2}) load_host_linear(*weight);
   }
+  load_host_linear(model.weights.condition);
   if (!host_batch.empty()) read_host_batch(l, host_batch);
 }
 
@@ -492,27 +496,23 @@ void finish_block(Model& model, Load& l, int i, std::byte* stage_buf) {
   }
 }
 
-int pick_resident_blocks(std::size_t effective_budget_bytes, std::size_t non_block_bytes,
-                         const std::array<std::size_t, block_count>& aligned_block_bytes,
-                         std::size_t max_block_raw, std::size_t scratch_full, std::size_t scratch_stream) {
-  std::size_t total_blocks = 0;
-  for (std::size_t b : aligned_block_bytes) total_blocks += b;
-  const std::size_t estimated_arena = effective_budget_bytes <= (std::size_t(18) << 30)
-                                          ? (std::size_t(3277) << 20)
-                                          : (std::size_t(1536) << 20);
-  if (non_block_bytes + total_blocks + std::max(estimated_arena, scratch_full) <= effective_budget_bytes)
-    return block_count;
-  const std::size_t ring_2slot = 2 * round_up(max_block_raw, std::size_t(256));
-  const std::size_t stream_arena = std::max(estimated_arena, std::size_t(2560) << 20);
-  const std::size_t reserve = std::max(stream_arena + ring_2slot, scratch_stream);
-  std::size_t acc = non_block_bytes;
-  int resident = 0;
-  for (int i = 0; i < block_count; ++i) {
-    if (acc + aligned_block_bytes[i] + reserve > effective_budget_bytes) break;
-    acc += aligned_block_bytes[i];
-    resident = i + 1;
-  }
-  return resident;
+void download_stage_range(const Load& l, std::byte* host_dst, const std::byte* stage_src, std::size_t bytes) {
+  if (bytes == 0) return;
+  if (l.uploader && bytes >= (std::size_t(4) << 20)) l.uploader->download(host_dst, stage_src, bytes, l.stream);
+  else CUDA_CHECK(cudaMemcpyAsync(host_dst, stage_src, bytes, cudaMemcpyDeviceToHost, l.stream));
+  gpu::sync_download(l.stream);
+}
+
+std::size_t load_arena_floor_bytes(const Model& model) {
+  const H3Mode floor_mode{.qkv_chunk = linear::is_quantized(model.profile.precision.weights) ? 2048 : 0,
+                          .head_groups = 1,
+                          .stream_branch = false,
+                          .skip_reuse = true,
+                          .ring_mode = RingMode::linear_2slot};
+  const plan::Settings attn_cfg{};
+  const DitScratchBytes sc = measure_dit_scratch(model, 8192, 256, 0, attn_cfg, 8192, floor_mode);
+  const std::size_t persistent = std::size_t(8192) * (std::size_t(hidden) + heads * head_dim) * sizeof(__nv_bfloat16);
+  return persistent + std::max({sc.attn_scratch, sc.out_scratch, sc.mlp_scratch});
 }
 
 }
@@ -521,6 +521,8 @@ namespace {
 
 struct ResidencyPlan {
   std::size_t effective_budget_bytes = 0;
+  std::size_t expected_branch_bytes = 0;
+  std::size_t branch_non_block_bytes = 0;
   bool offload_refiner = false;
   std::size_t ref_value_bytes = 0, ref_stage_bytes = 0, ref_factor_bytes = 0, ref_out_bytes = 0;
   std::size_t blk_value_bytes = 0, blk_stage_bytes = 0, blk_factor_bytes = 0;
@@ -653,17 +655,24 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
                                  const lora::Stack& stack, const W4A4LoadOptions& w4a4, bool self_contained) {
   using linear::Format;
   ResidencyPlan plan;
-  std::size_t free_vram = 0, total_vram = 0;
-  CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
-  constexpr std::size_t os_headroom = std::size_t(768) << 20;
-  const std::size_t auto_budget_bytes = free_vram > os_headroom ? free_vram - os_headroom : free_vram;
-  plan.effective_budget_bytes = w4a4.vram_budget > 0 ? std::min(w4a4.vram_budget, auto_budget_bytes) : auto_budget_bytes;
-  plan.offload_refiner = plan.effective_budget_bytes < (std::size_t(18) << 30);
+  const std::size_t owned = model.heap.mapped() + model.arena.capacity() + model.branch_heap.mapped();
+  plan.effective_budget_bytes = vram::usable_bytes(model.heap.device(), owned, w4a4.vram_budget);
 
   const std::size_t block_linear_count = std::size_t(block_count) * 4;
+  std::size_t total_blocks_est = std::size_t(block_count) * detail::block_header_bytes();
+  std::size_t refiner_cond_bytes = 0;
+  const Format target = model.profile.precision.weights;
   for (std::size_t i = 0; i < linears.size(); ++i) {
-    if (self_contained && i < block_linear_count) continue;
     const lora::Linear& linear = linears[i];
+    const std::size_t br_bytes = round_up(lora::factor_bytes(stack, lora::Apply::branch, linear.key), std::size_t(256));
+    plan.expected_branch_bytes += br_bytes;
+    if (i < block_linear_count) {
+      total_blocks_est += linear::weight_bytes(target, linear.rows, linear.cols);
+      if (self_contained) continue;
+    } else {
+      plan.branch_non_block_bytes += br_bytes;
+      refiner_cond_bytes += linear::weight_bytes(Format::bf16, linear.rows, linear.cols);
+    }
     const Format stored = detail::check_linear(l, linear);
     const std::size_t vbytes = std::size_t(linear.rows) * linear.cols * sizeof(float);
     const std::size_t sbytes = linear::weight_bytes(stored, linear.rows, linear.cols);
@@ -672,7 +681,7 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
       plan.blk_value_bytes = std::max(plan.blk_value_bytes, vbytes);
       plan.blk_stage_bytes = std::max(plan.blk_stage_bytes, sbytes);
       plan.blk_factor_bytes = std::max(plan.blk_factor_bytes, fbytes);
-      if (fbytes > 0 || stored != model.profile.precision.weights) plan.blk_needs_fold_or_convert = true;
+      if (fbytes > 0 || stored != target) plan.blk_needs_fold_or_convert = true;
     } else if (fbytes > 0 || stored != Format::bf16) {
       plan.ref_value_bytes = std::max(plan.ref_value_bytes, vbytes);
       plan.ref_stage_bytes = std::max(plan.ref_stage_bytes, sbytes);
@@ -680,6 +689,9 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
       plan.ref_out_bytes = std::max(plan.ref_out_bytes, linear::weight_bytes(Format::bf16, linear.rows, linear.cols));
     }
   }
+  const std::size_t arena_floor = detail::load_arena_floor_bytes(model);
+  plan.offload_refiner =
+      (total_blocks_est + refiner_cond_bytes + plan.expected_branch_bytes + arena_floor) > plan.effective_budget_bytes;
   return plan;
 }
 
@@ -695,7 +707,8 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
     resident = detail::load_quantized_blocks(
         is_nvfp4 ? quant::Format::nvfp4 : quant::Format::w4a4, model, l, scratch, checkpoint,
         is_nvfp4 ? self_contained_nvfp4 : self_contained_w4a4, w4a4, linears, plan.effective_budget_bytes,
-        plan.blk_value_bytes, plan.blk_stage_bytes, plan.blk_factor_bytes, t_load_start);
+        plan.blk_value_bytes, plan.blk_stage_bytes, plan.blk_factor_bytes, t_load_start,
+        plan.expected_branch_bytes, plan.branch_non_block_bytes);
   } else {
     const Format target = model.profile.precision.weights;
     constexpr std::size_t k_fold_gemm_scratch = std::size_t(64) << 20;
@@ -729,7 +742,7 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
             w4a4.on_calibrate(i + 1, block_count, ms, load_label);
           }
         },
-        !plan.blk_needs_fold_or_convert);
+        !plan.blk_needs_fold_or_convert, plan.blk_needs_fold_or_convert, plan.expected_branch_bytes, plan.branch_non_block_bytes);
   }
 
   model.resident_blocks = resident;
@@ -820,8 +833,8 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
       for (linear::Weight* weight : {&block.qkv, &block.out, &block.fc1, &block.fc2})
         *weight = detail::load_linear(l, linears[refiner_idx++], Format::bf16);
     }
+    w.condition = detail::load_linear(l, linears[refiner_idx++], Format::bf16);
   }
-  w.condition = detail::load_linear(l, linears[refiner_idx++], Format::bf16);
   w.condition.bias = detail::upload<bf16>(l, "condition_proj.bias", {hidden});
 
   if (scratch.used() > 0) {
@@ -856,9 +869,18 @@ void clear_branches(Model& model, bool release_va) noexcept {
   model.graph_cache.reset();
   Weights& w = model.weights;
   w.branch_factors.clear();
-  for (Block& blk : w.blocks) blk.branch = {};
+  w.branch_block_offset = {};
+  w.branch_block_bytes = {};
+  w.branch_non_block_bytes = 0;
+  for (int i = 0; i < block_count; ++i) {
+    w.blocks[i].branch = {};
+    w.block_span[i].branch_offset = {};
+    w.block_span[i].branch_bytes = {};
+  }
   for (RefinerBlock& blk : w.refiner) blk.branch = {};
   w.condition_branch = {};
+  model.branch_resident_blocks = block_count;
+  model.branch_rebase_buf.clear();
   if (!w.head.basis_in_main_heap && w.head.kind == HeadKind::horizon_basis) {
     w.head.kind = HeadKind::plain;
     w.head.video_basis = {};
@@ -876,13 +898,20 @@ void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream
   clear_branches(model, false);
 
   const std::vector<lora::Linear> linears = model::linears();
+  const std::size_t block_linear_count = std::size_t(block_count) * 4;
   struct Slice { std::size_t begin = 0, count = 0; };
   std::vector<Slice> slices(linears.size());
+  std::vector<std::size_t> linear_bytes(linears.size(), 0);
+  bool any_block_branch = false;
+  for (std::size_t i = 0; i < linears.size(); ++i) {
+    linear_bytes[i] = lora::factor_bytes(stack, lora::Apply::branch, linears[i].key);
+    if (i < block_linear_count && linear_bytes[i] > 0) any_block_branch = true;
+  }
 
   PinnedUploader uploader("lora_branch_unpinned");
   std::size_t total_bytes = 0;
-  for (std::size_t i = 0; i < linears.size(); ++i) {
-    const std::size_t bytes = lora::factor_bytes(stack, lora::Apply::branch, linears[i].key);
+  for (std::size_t i = block_linear_count; i < linears.size(); ++i) {
+    const std::size_t bytes = linear_bytes[i];
     if (bytes == 0) continue;
     void* mem = model.branch_heap.alloc(bytes, 256);
     std::vector<lora::Factors> factors =
@@ -894,6 +923,58 @@ void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream
   if (branch_basis && w.head.has_output_head()) {
     load_basis_head(*branch_basis, model.branch_heap, w.has_audio, w.head, false, stream, &uploader);
   }
+  if (model.branch_heap.used() > 0 || any_block_branch) {
+    model.branch_heap.align_granularity();
+    w.branch_non_block_bytes = model.branch_heap.used();
+  }
+
+  if (any_block_branch) {
+    const std::size_t gran = model.branch_heap.granularity();
+    std::size_t total_logical = w.branch_non_block_bytes;
+    for (int i = 0; i < block_count; ++i) {
+      std::size_t raw = 0;
+      for (int j = 0; j < 4; ++j) {
+        const std::size_t lb = linear_bytes[std::size_t(i) * 4 + j];
+        if (lb > 0) raw = round_up(raw, std::size_t(256)) + lb;
+      }
+      total_logical += round_up(raw, gran);
+    }
+    const int init_resident = std::clamp(model.resident_blocks, 0, block_count);
+    for (int i = 0; i < block_count; ++i) {
+      model.branch_heap.align_granularity();
+      w.branch_block_offset[i] = model.branch_heap.used();
+      if (i == init_resident && total_logical > w.branch_non_block_bytes)
+        model.branch_heap.reserve_host(total_logical);
+      for (int j = 0; j < 4; ++j) {
+        const std::size_t k = std::size_t(i) * 4 + j;
+        const std::size_t bytes = linear_bytes[k];
+        if (bytes == 0) continue;
+        std::vector<lora::Factors> factors;
+        if (i < init_resident) {
+          void* mem = model.branch_heap.alloc(bytes, 256);
+          const std::size_t off_in_blk =
+              reinterpret_cast<std::uintptr_t>(mem) - (model.branch_heap.base_address() + w.branch_block_offset[i]);
+          w.block_span[i].branch_offset[j] = off_in_blk;
+          w.block_span[i].branch_bytes[j] = bytes;
+          factors = lora::read_factors(stack, lora::Apply::branch, linears[k].key, mem, stream, &uploader);
+        } else {
+          void* va = model.branch_heap.alloc_unmapped(bytes, 256);
+          const std::size_t off_in_heap = reinterpret_cast<std::uintptr_t>(va) - model.branch_heap.base_address();
+          w.block_span[i].branch_offset[j] = off_in_heap - w.branch_block_offset[i];
+          w.block_span[i].branch_bytes[j] = bytes;
+          factors = lora::read_factors_host(stack, lora::Apply::branch, linears[k].key,
+                                            model.branch_heap.host_mut_at(off_in_heap),
+                                            reinterpret_cast<std::uintptr_t>(va), &uploader);
+        }
+        slices[k] = {w.branch_factors.size(), factors.size()};
+        w.branch_factors.insert(w.branch_factors.end(), factors.begin(), factors.end());
+        total_bytes += bytes;
+      }
+      w.branch_block_bytes[i] = model.branch_heap.used() - w.branch_block_offset[i];
+    }
+    model.branch_heap.align_granularity();
+    model.branch_resident_blocks = init_resident;
+  }
   uploader.drain();
 
   std::size_t idx = 0;
@@ -901,16 +982,25 @@ void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream
     if (slices[k].count == 0) return {};
     return {w.branch_factors.data() + slices[k].begin, slices[k].count};
   };
-  for (int i = 0; i < block_count; ++i)
-    for (int j = 0; j < 4; ++j) w.blocks[i].branch[j] = span_at(idx++);
+  std::size_t max_blk_factors = 0;
+  for (int i = 0; i < block_count; ++i) {
+    std::size_t cnt = 0;
+    for (int j = 0; j < 4; ++j) {
+      w.blocks[i].branch[j] = span_at(idx++);
+      cnt += w.blocks[i].branch[j].size();
+    }
+    max_blk_factors = std::max(max_blk_factors, cnt);
+  }
+  model.branch_rebase_buf.reserve(max_blk_factors);
   for (int i = 0; i < refiner_block_count; ++i)
     for (int j = 0; j < 4; ++j) w.refiner[i].branch[j] = span_at(idx++);
   w.condition_branch = span_at(idx++);
 
   gpu::sync_setup(stream);
   if (!w.branch_factors.empty()) {
-    log("lora_branch", std::format("attached {} factor pairs ({:.1f} MiB VRAM)", w.branch_factors.size(),
-                                   double(total_bytes) / (1024.0 * 1024.0)));
+    log("lora_branch", std::format("attached {} factor pairs ({:.1f} MiB, mapped={:.1f} MiB)", w.branch_factors.size(),
+                                   double(total_bytes) / (1024.0 * 1024.0),
+                                   double(model.branch_heap.mapped()) / (1024.0 * 1024.0)));
   }
 }
 

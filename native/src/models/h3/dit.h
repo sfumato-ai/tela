@@ -83,6 +83,24 @@ struct Result {
   int dwd_frame_count = 0, dwd_width = 0, dwd_height = 0;
 };
 
+enum class RingMode : std::uint8_t { none, block, linear_2slot };
+
+struct H3Mode {
+  int qkv_chunk = 0;
+  int head_groups = 1;
+  bool stream_branch = false;
+  bool skip_reuse = false;
+  RingMode ring_mode = RingMode::block;
+};
+
+struct BlockSpan {
+  std::size_t header_bytes = 0;
+  std::array<std::size_t, 4> linear_offset{};
+  std::array<std::size_t, 4> linear_bytes{};
+  std::array<std::size_t, 4> branch_offset{};
+  std::array<std::size_t, 4> branch_bytes{};
+};
+
 struct Block {
   linear::Weight qkv, out, fc1, fc2;
   std::array<std::span<const lora::Factors>, 4> branch;
@@ -114,7 +132,11 @@ struct Weights {
   std::vector<lora::Factors> branch_factors;
   std::array<std::size_t, block_count> block_offset{};
   std::array<std::size_t, block_count> block_bytes{};
+  std::array<BlockSpan, block_count> block_span{};
+  std::array<std::size_t, block_count> branch_block_offset{};
+  std::array<std::size_t, block_count> branch_block_bytes{};
   std::size_t non_block_bytes = 0;
+  std::size_t branch_non_block_bytes = 0;
 };
 
 struct Latents {
@@ -152,12 +174,19 @@ struct Buffers {
   HeadScratch head_scratch;
   void *attn_scratch = nullptr, *out_scratch = nullptr, *mlp_scratch = nullptr;
   void *plan_scratch = nullptr, *ref_branch_scratch = nullptr, *stream_ring = nullptr;
+  void *refiner_stage = nullptr, *block_hdr_stage = nullptr;
+  std::size_t refiner_stage_bytes = 0;
   std::size_t attn_scratch_bytes = 0;
   std::size_t out_scratch_bytes = 0;
   std::size_t mlp_scratch_bytes = 0;
   std::size_t attn_ws_bytes = 0;
   int swiglu_chunk = mlp_rows;
   int qkv_chunk = 0;
+  int head_groups = 1;
+  int out_chunk = 0;
+  RingMode ring_mode = RingMode::none;
+  bool branch_streamed = false;
+  bool skip_reuse = false;
   int qkv_cfg_branch = 0;
   float* qkv_stats = nullptr;
   float* qkv_v_peak_next = nullptr;
@@ -190,6 +219,8 @@ struct Model {
   Weights weights;
   std::size_t vram_budget = 0;
   int resident_blocks = block_count;
+  int branch_resident_blocks = block_count;
+  std::vector<lora::Factors> branch_rebase_buf;
   Progress* progress = nullptr;
   hessian::Capture* hessian_capture = nullptr;
   Pieces stream_pieces;
@@ -237,6 +268,15 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
 void clear_branches(Model& model, bool release_va = false) noexcept;
 void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream);
 
+struct FitEstimate {
+  bool fits = true;
+  std::size_t peak_bytes = 0;
+};
+
+FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, int max_sparse_rows,
+                         std::size_t floats, int steps, const plan::Settings& attention,
+                         bool has_cfg = false, bool has_dwd = false);
+
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
              cudaStream_t stream = nullptr);
 
@@ -253,6 +293,8 @@ Modulation assign_modulation(const Request& request, float sigma, float diff_thr
 
 void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream);
 
+linear::Weight rebase_linear(linear::Weight w, std::uintptr_t old_base, std::uintptr_t new_base);
+Block rebase_block_header(const Block& src, std::uintptr_t old_base, std::uintptr_t new_base);
 Block rebase_block(const Block& src, std::uintptr_t old_base, std::uintptr_t new_base);
 
 void run_block(Model& model, const Block& block, const plan::Position& at, const Modulation& mod,

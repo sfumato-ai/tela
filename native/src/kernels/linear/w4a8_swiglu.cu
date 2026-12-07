@@ -33,7 +33,7 @@ __global__ void __launch_bounds__(kThreads, 1) swiglu_quant256_r32_kernel(SwiGLU
 #pragma unroll 1
   for (int sub_out = 0; sub_out < 2; ++sub_out) {
     float acc[4][8][4];
-    run_mainloop<true, 256>(main, a.q_x, a.s_x, a.q_w, a.w_scale, a.M, a.N_half * 2, a.K, a.s_x_stride,
+    run_mainloop<true, 256>(main, a.q_x, a.s_x, a.q_w, a.w_scale, a.M, a.N_half * 2, a.K, a.s_x_stride, a.N_half * 2,
                             static_cast<int>(tm_tg >> 16) * kBM,
                             static_cast<int>(tm_tg & 0xffffu) * 256 + sub_out * 128, acc);
 

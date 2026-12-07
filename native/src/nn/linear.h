@@ -63,6 +63,8 @@ struct Linear {
 
   CodedTensor quantize(Ctx& c, Tensor<const __nv_bfloat16> x,
                        linear::Input input = linear::Input::plain) const;
+  CodedTensor quantize_norm(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h, int r0, int n,
+                            int tap_slot = 0) const;
   void forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y) const;
 };
 

@@ -199,8 +199,8 @@ void test_geometry_and_cli_guards(const TempDir& tmp) {
 }
 
 void test_render_compat_matrix() {
-  const engine::WindowPlan single = engine::plan_windows(22, 122, 0, 0, 0, 0, 32, 32);
-  const engine::WindowPlan win = engine::plan_windows(57, 320, 0, 73, 17, 0, 32, 32);
+  const engine::WindowPlan single = engine::plan_windows(22, 122, 0, 0, 0);
+  const engine::WindowPlan win = engine::plan_windows(57, 320, 0, 73, 17);
   require(!single.is_windowed() && win.is_windowed(), "window plan fixtures");
 
   engine::Geometry g_t2v{};

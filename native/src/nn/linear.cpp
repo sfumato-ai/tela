@@ -350,6 +350,42 @@ CodedTensor Linear::quantize(Ctx& c, Tensor<const __nv_bfloat16> x, linear::Inpu
           .plain_kind = input};
 }
 
+CodedTensor Linear::quantize_norm(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h, int r0, int n,
+                                  int tap_slot) const {
+  if (r0 < 0 || n < 0 || r0 > h.rows || n > h.rows - r0 || h.cols != in_features())
+    throw std::invalid_argument("Linear::quantize_norm: shape or range mismatch");
+  const bool fuse_qnorm = norm.can_fuse_quant() && linear::is_quantized(format) &&
+                          (!has_branch() || detail::can_emit_qnorm(format, path, w)) && !c.tap.active();
+  const bool emit_norm = fuse_qnorm && has_branch();
+  const bool need_norm_tmp = !fuse_qnorm || emit_norm || detail::needs_qnorm_tmp(format, path, w);
+  auto norm_tmp = need_norm_tmp ? c.alloc<__nv_bfloat16>(n, in_features()) : Tensor<__nv_bfloat16>{};
+  auto ws = c.alloc_ws(detail::coded_bytes_for(format, path, linear::Input::plain, n, in_features(), w));
+  if (n == 0 || c.is_measuring()) {
+    const int grp = (w.group_size == 256 || w.group_size == 128 || w.group_size == 64) ? w.group_size : 64;
+    CodedTensor ct = CodedTensor::at(format, path, nullptr, n, in_features(), grp, w.rank, w.hadamard);
+    ct.plain = need_norm_tmp ? Tensor<const __nv_bfloat16>(norm_tmp) : Tensor<const __nv_bfloat16>{};
+    ct.plain_kind = linear::Input::plain;
+    return ct;
+  }
+  const auto in = detail::prep_linear_in(*this, c, detail::NormMode::ada, nullptr, &norm, {}, h, 0, r0, n,
+                                         fuse_qnorm, norm_tmp, ws, tap_slot);
+  return {.codes = const_cast<void*>(in.coded.codes),
+          .scale = const_cast<float*>(in.coded.scale),
+          .group_scale = const_cast<__half*>(in.coded.group_scale),
+          .lora_t = const_cast<__nv_bfloat16*>(in.coded.lora_t),
+          .block_scale = const_cast<std::uint8_t*>(in.coded.block_scale),
+          .format = format,
+          .path = path,
+          .rows = in.coded.rows,
+          .cols = in.coded.cols,
+          .scale_stride = in.coded.scale_stride,
+          .group_size = in.coded.group_size,
+          .rank = in.coded.rank,
+          .hadamard = in.coded.hadamard,
+          .plain = in.plain,
+          .plain_kind = linear::Input::plain};
+}
+
 void Linear::forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y) const {
   if (x.rows != y.rows || x.cols != in_features() || y.cols != out_features() ||
       x.format != format || x.path != path)

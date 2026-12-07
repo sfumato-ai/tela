@@ -41,7 +41,7 @@ struct ExactParams {
   __nv_bfloat16* out;
   __half* split_o;
   float2* split_ml;
-  int video_tokens, queries, rows, heads, tiles, padded, sink_first, dense_rows, splits;
+  int video_tokens, queries, rows, heads, out_heads, tiles, padded, sink_first, dense_rows, splits;
   float pv_tau;
 };
 
@@ -359,8 +359,8 @@ __device__ __forceinline__ void store_epilogue(const ExactParams& pm, int h, int
   const int r0_e = q_row0 < pm.rows ? map_row(q_row0, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) : pm.queries;
   const int r1_e =
       q_row0 + 8 < pm.rows ? map_row(q_row0 + 8, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) : pm.queries;
-  __nv_bfloat16* orow0 = r0_e < pm.queries ? pm.out + (std::size_t(r0_e) * pm.heads + h) * head_dim : nullptr;
-  __nv_bfloat16* orow1 = r1_e < pm.queries ? pm.out + (std::size_t(r1_e) * pm.heads + h) * head_dim : nullptr;
+  __nv_bfloat16* orow0 = r0_e < pm.queries ? pm.out + (std::size_t(r0_e) * pm.out_heads + h) * head_dim : nullptr;
+  __nv_bfloat16* orow1 = r1_e < pm.queries ? pm.out + (std::size_t(r1_e) * pm.out_heads + h) * head_dim : nullptr;
   const float* vs_h = pm.v_scale + h * head_dim;
 #pragma unroll
   for (int nt = 0; nt < out_tiles; ++nt) {
@@ -388,8 +388,8 @@ __device__ __forceinline__ void store_epilogue_o16(const ExactParams& pm, int h,
   const int r0_e = q_row0 < pm.rows ? map_row(q_row0, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) : pm.queries;
   const int r1_e =
       q_row0 + 8 < pm.rows ? map_row(q_row0 + 8, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) : pm.queries;
-  __nv_bfloat16* orow0 = r0_e < pm.queries ? pm.out + (std::size_t(r0_e) * pm.heads + h) * head_dim : nullptr;
-  __nv_bfloat16* orow1 = r1_e < pm.queries ? pm.out + (std::size_t(r1_e) * pm.heads + h) * head_dim : nullptr;
+  __nv_bfloat16* orow0 = r0_e < pm.queries ? pm.out + (std::size_t(r0_e) * pm.out_heads + h) * head_dim : nullptr;
+  __nv_bfloat16* orow1 = r1_e < pm.queries ? pm.out + (std::size_t(r1_e) * pm.out_heads + h) * head_dim : nullptr;
   const float* vs_h = pm.v_scale + h * head_dim;
 #pragma unroll
   for (int nt = 0; nt < out_tiles; ++nt) {
@@ -494,7 +494,7 @@ __global__ void __launch_bounds__(128) split_kv_reduce_kernel(const ExactParams 
   constexpr float v_rescale = use_fp8 ? (127.0f / k_fp8_v_max) : 1.0f;
   const float inv = v_rescale / fmaxf(w_sum, 1e-30f);
   const float4 vs = *reinterpret_cast<const float4*>(pm.v_scale + h * head_dim + 4 * lane);
-  __nv_bfloat16* dst = pm.out + (std::size_t(r_e) * pm.heads + h) * head_dim + 4 * lane;
+  __nv_bfloat16* dst = pm.out + (std::size_t(r_e) * pm.out_heads + h) * head_dim + 4 * lane;
   const __nv_bfloat162 o0 = __floats2bfloat162_rn(acc[0] * inv * vs.x, acc[1] * inv * vs.y);
   const __nv_bfloat162 o1 = __floats2bfloat162_rn(acc[2] * inv * vs.z, acc[3] * inv * vs.w);
   *reinterpret_cast<uint2*>(dst) =
@@ -1052,26 +1052,28 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
 
 #if !defined(H3_HAVE_SM120_ARCH)
 void run_spark_fp4_120a(const Source&, const Dims&, const std::int32_t*, const std::int32_t*, const std::int32_t*,
-                        const Buffers&, __nv_bfloat16*, Fp4PvMode, cudaStream_t) {
+                        const Buffers&, __nv_bfloat16*, Fp4PvMode, cudaStream_t, int) {
   throw std::runtime_error("mma_fp4 Spark requires a build with Blackwell sm_120/sm_121 support");
 }
 void run_exact_fp4_from_int8_120a(const Dims&, const std::int32_t*, const std::int32_t*, const Buffers&, __nv_bfloat16*,
-                                  Fp4PvMode, cudaStream_t, bool) {
+                                  Fp4PvMode, cudaStream_t, bool, int) {
   throw std::runtime_error("mma_fp4 Spark requires a build with Blackwell sm_120/sm_121 support");
 }
 #endif
 
 void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
-               __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8) {
+               __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8, int out_heads) {
+  const int eff_out_heads = out_heads > 0 ? out_heads : dims.heads;
   if (path == Path::mma_fp4) {
-    run_exact_fp4_from_int8_120a(dims, query_permutation, order, b, out, k_default_fp4_pv_mode, stream, v_already_fp8);
+    run_exact_fp4_from_int8_120a(dims, query_permutation, order, b, out, k_default_fp4_pv_mode, stream, v_already_fp8,
+                                 eff_out_heads);
     return;
   }
   const bool use_fp8 = (path == Path::mma_fp8) && ptx::device_has_fp8();
   const ExactParams pm{b.q, b.q_scale, b.k, b.k_scale, b.v_t, b.v_scale, b.keys, b.key_count,
                        b.summary_k, b.summary_scale, b.summary_v, b.unrouted, query_permutation, order,
-                       out, nullptr, nullptr, dims.video_tokens, dims.queries, dims.rows, dims.heads, dims.tiles,
-                       dims.padded, dims.sink_first, 0, 1, k_pv_tau};
+                       out, nullptr, nullptr, dims.video_tokens, dims.queries, dims.rows, dims.heads, eff_out_heads,
+                       dims.tiles, dims.padded, dims.sink_first, 0, 1, k_pv_tau};
   if (use_fp8) dispatch<true>(dims, b, pm, v_already_fp8, stream);
   else dispatch<false>(dims, b, pm, false, stream);
 }

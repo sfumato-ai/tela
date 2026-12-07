@@ -1,6 +1,7 @@
 #include "models/h3/video_vae_config.h"
 #include "models/h3/kernels/video_vae_kernels.h"
 #include "models/h3/video_vae.h"
+#include "models/common/vram.h"
 
 #include "core/arena.h"
 #include "core/bump.h"
@@ -192,7 +193,7 @@ ChunkFrames chunk_frames(int ch, int z_t) {
 }
 
 struct DecodePlan {
-  bool single_tile = false, still = false;
+  bool single_tile = false, still = false, incremental_blend = false;
   int t = 0, h_lat = 0, w_lat = 0, H = 0, W = 0;
   Tiles ty, tx;
   int ny = 1, nx = 1, total_tiles = 1, th = 0, tw = 0, th_lat = 0, tw_lat = 0;
@@ -201,10 +202,12 @@ struct DecodePlan {
 };
 
 DecodePlan make_decode_plan(int t, int h_lat, int w_lat, bool single_tile = false,
-                            int tile_batch_max = k_max_tile_batch, int ff_slice_max = k_ff_tile_slice) {
+                            int tile_batch_max = k_max_tile_batch, int ff_slice_max = k_ff_tile_slice,
+                            bool incremental_blend = false) {
   if (t <= 0 || h_lat <= 0 || w_lat <= 0) throw std::invalid_argument("vae decoder: invalid latent shape");
   DecodePlan p;
   p.single_tile = single_tile;
+  p.incremental_blend = !single_tile && incremental_blend;
   p.t = t;
   p.h_lat = h_lat;
   p.w_lat = w_lat;
@@ -282,8 +285,9 @@ PersistentDecode carve_persistent(nn::Ctx& c, const DecodePlan& p, std::size_t s
     s.dev_mean = c.alloc<float>(k_latent_channels, 1).data;
     s.dev_std = c.alloc<float>(k_latent_channels, 1).data;
     s.dev_latent = c.alloc<float>(k_latent_channels * p.T_chunk, p.h_lat * p.w_lat).data;
+    const int px_tiles = p.incremental_blend ? p.B_max : p.total_tiles;
     s.dev_tiles_px = static_cast<__half*>(
-        c.alloc_ws(std::size_t(p.total_tiles) * p.kept_max * k_rgb_channels * p.th * p.tw * sizeof(__half)).data);
+        c.alloc_ws(std::size_t(px_tiles) * p.kept_max * k_rgb_channels * p.th * p.tw * sizeof(__half)).data);
   }
   s.dev_z = c.alloc<float>(p.B_max * k_latent_channels * p.T_chunk, p.th_lat * p.tw_lat).data;
   return s;
@@ -583,6 +587,16 @@ std::size_t measure_decode(const DecodePlan& p, std::size_t static_bytes, std::s
   const PersistentDecode pers =
       carve_persistent(c, p, static_bytes, slot_bytes, resident, precision == DecodePrecision::int8_bf16);
   DecodeTap dummy_tap;
+  if (!p.single_tile && p.incremental_blend) {
+    auto blend_scope = c.scope();
+    carve_blend_buffers(c, p);
+    run_vit_batch(c, nullptr, nullptr, precision, 0, pers, static_bytes, slot_bytes, p.B_max, p.ff_slice, p.attn_batch,
+                  p.T_chunk, p.th_lat, p.tw_lat, true, p.kept_max, nullptr, nullptr);
+    auto emit_scope = c.scope();
+    c.alloc<std::uint8_t>(k_clip_length * p.H, p.W * k_rgb_channels);
+    if (need_f32) c.alloc<float>(k_clip_length * p.H, p.W * k_rgb_channels);
+    return c.total_bytes();
+  }
   run_vit_batch(c, nullptr, nullptr, precision, 0, pers, static_bytes, slot_bytes, p.B_max, p.ff_slice, p.attn_batch,
                 p.T_chunk, p.th_lat, p.tw_lat, !p.single_tile, p.kept_max, nullptr,
                 p.single_tile ? &dummy_tap : nullptr);
@@ -602,6 +616,16 @@ struct DecodeChoice {
   std::size_t bytes = 0;
 };
 
+std::size_t usable_decode_budget(std::size_t vram_budget, std::size_t owned_bytes = 0) noexcept {
+  if (vram_budget == 0) return 0;
+  try {
+    return vram::usable_bytes(-1, owned_bytes, vram_budget);
+  } catch (...) {
+    const std::size_t raw = vram::sat_sub(vram_budget, vram::k_ctx_overhead_bytes);
+    return vram::sat_sub(raw, vram::safety_bytes(raw));
+  }
+}
+
 DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t static_bytes, std::size_t slot_bytes,
                                   DecodePrecision precision, std::size_t limit_bytes, bool need_f32) {
   const bool is_int4 = (precision == DecodePrecision::int4);
@@ -609,28 +633,35 @@ DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t stati
   const std::size_t full_bytes = measure_decode(full, static_bytes, slot_bytes, true, precision, need_f32);
   if (limit_bytes == 0 || full_bytes <= limit_bytes) return {full, true, full_bytes};
 
-  const std::size_t cap_bytes =
-      (limit_bytes <= (std::size_t(1024) << 20)) ? std::min(limit_bytes, std::size_t(800) << 20) : limit_bytes;
-  auto try_cfg = [&](bool resident, int b_lim, int ff_lim, DecodeChoice& out) -> bool {
-    const DecodePlan p = make_decode_plan(t, h_lat, w_lat, false, b_lim, ff_lim);
+  const std::size_t cap_bytes = limit_bytes;
+  std::vector<DecodeChoice> choices;
+  std::vector<vram::Option> opts;
+  auto add_cfg = [&](bool resident, int b_lim, int ff_lim, bool inc_blend) {
+    const DecodePlan p = make_decode_plan(t, h_lat, w_lat, false, b_lim, ff_lim, inc_blend);
     const std::size_t bytes = measure_decode(p, static_bytes, slot_bytes, resident, precision, need_f32);
-    if (bytes <= cap_bytes) { out = {p, resident, bytes}; return true; }
-    return false;
+    opts.push_back({.workspace_bytes = bytes, .extra_ms = double(opts.size())});
+    choices.push_back({p, resident, bytes});
   };
-
-  DecodeChoice choice{};
   for (int b_cand : {full.B_max, 8, 4}) {
     if (b_cand > full.B_max) continue;
-    if (try_cfg(true, b_cand, k_ff_tile_slice, choice)) return choice;
+    add_cfg(true, b_cand, k_ff_tile_slice, false);
   }
   for (int b_cand : {full.B_max, 8, 4, 2, 1}) {
     if (b_cand > full.B_max) continue;
     const int ff_lim = (!is_int4 && b_cand > 4) ? 4 : k_ff_tile_slice;
-    if (try_cfg(false, b_cand, ff_lim, choice)) return choice;
-    if (ff_lim > 4 && try_cfg(false, b_cand, 4, choice)) return choice;
+    add_cfg(false, b_cand, ff_lim, false);
+    if (ff_lim > 4) add_cfg(false, b_cand, 4, false);
   }
-  const DecodePlan min_p = make_decode_plan(t, h_lat, w_lat, false, 1, 1);
-  return {min_p, false, measure_decode(min_p, static_bytes, slot_bytes, false, precision, need_f32)};
+  if (full.total_tiles > 1) {
+    for (int b_cand : {2, 1}) {
+      if (b_cand > full.B_max) continue;
+      add_cfg(false, b_cand, 1, true);
+    }
+  } else {
+    add_cfg(false, 1, 1, false);
+  }
+  const vram::Pick picked = vram::pick(cap_bytes, {}, opts, 22.0, 1.0);
+  return choices[picked.index >= 0 ? std::size_t(picked.index) : (choices.size() - 1)];
 }
 
 class D2hStager {
@@ -851,6 +882,24 @@ struct Decoder::Impl {
     uploader.upload(pers.dev_latent, st.lat_stage.data(), st.lat_stage.size() * sizeof(float), c.stream);
 
     const std::size_t tile_px_elems = std::size_t(kept_count) * k_rgb_channels * p.th * p.tw;
+    if (p.incremental_blend) {
+      auto blend_scope = c.scope();
+      const BlendBuffers bb = carve_blend_buffers(c, p);
+      __half *strip = bb.strip_a.data, *new_strip = bb.strip_b.data;
+      int out_y = 0, out_x = 0;
+      for (int tg = 0; tg < p.total_tiles; tg += p.B_max, ++st.pass_idx) {
+        const int B = std::min(p.B_max, p.total_tiles - tg);
+        launch_denorm_pack_tiles(pers.dev_latent, pers.dev_mean, pers.dev_std, pers.dev_tile_yx + tg * 2, B, t_slice, 0,
+                                 ct, h_lat, w_lat, p.th_lat, p.tw_lat, pers.dev_z, c.stream);
+        run_vit_batch(c, st.ring, st.layer_ready, precision, st.pass_idx, pers, static_bytes, slot_bytes, B, p.ff_slice,
+                      p.attn_batch, ct, p.th_lat, p.tw_lat, true, kept_count, pers.dev_tiles_px, nullptr);
+        blend_tiles_2d(p.ty, p.tx, p.th, p.tw, p.H, p.W, kept_count * k_rgb_channels, bb.canvas.data, bb.left.data,
+                       strip, new_strip, out_y, out_x, pers.dev_tiles_px, tg, B, c.stream);
+      }
+      if (ch == 0) st.ensure_out_u8();
+      emit_chunk_temporal(c, st, ch, bb.canvas.data, part0_len, part1_len);
+      return;
+    }
     for (int tg = 0; tg < p.total_tiles; tg += p.B_max, ++st.pass_idx) {
       const int B = std::min(p.B_max, p.total_tiles - tg);
       launch_denorm_pack_tiles(pers.dev_latent, pers.dev_mean, pers.dev_std, pers.dev_tile_yx + tg * 2, B, t_slice, 0,
@@ -991,7 +1040,7 @@ std::size_t Decoder::host_bytes(DecodePrecision precision) noexcept {
 
 std::size_t Decoder::scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget) {
   const bool is_int4 = (precision == DecodePrecision::int4);
-  return select_decode_choice(t, h, w, static_weights_bytes(), layer_slot_bytes(is_int4), precision, vram_budget, false)
+  return select_decode_choice(t, h, w, static_weights_bytes(), layer_slot_bytes(is_int4), precision, usable_decode_budget(vram_budget), false)
       .bytes;
 }
 
@@ -1003,7 +1052,7 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
                                cudaStream_t stream) const {
   const DecodePlan p = make_decode_plan(t, h, w, true);
   const std::size_t limit_bytes =
-      impl_->vram_budget_bytes > 0 ? std::min(impl_->vram_budget_bytes, scratch_bytes) : scratch_bytes;
+      impl_->vram_budget_bytes > 0 ? std::min(usable_decode_budget(impl_->vram_budget_bytes, scratch_bytes), scratch_bytes) : scratch_bytes;
   const bool resident =
       limit_bytes >= measure_decode(p, impl_->static_bytes, impl_->slot_bytes, true, impl_->precision, false);
   impl_->ensure_gpu_ready(resident);
@@ -1042,7 +1091,7 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
                                           std::vector<float>* frames_f32) const {
   const bool need_f32 = (frames_f32 != nullptr);
   const std::size_t limit_bytes =
-      impl_->vram_budget_bytes > 0 ? std::min(impl_->vram_budget_bytes, scratch_bytes) : scratch_bytes;
+      impl_->vram_budget_bytes > 0 ? std::min(usable_decode_budget(impl_->vram_budget_bytes, scratch_bytes), scratch_bytes) : scratch_bytes;
   DecodeChoice choice = select_decode_choice(t, h_lat, w_lat, impl_->static_bytes, impl_->slot_bytes, impl_->precision,
                                              limit_bytes, need_f32);
   const DecodePlan& p = choice.plan;

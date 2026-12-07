@@ -42,6 +42,37 @@ std::size_t weight_bytes(Format format, int rows, int cols) {
   unreachable();
 }
 
+Weight slice_rows(const Weight& w, Format format, int row_begin, int count) {
+  if (row_begin < 0 || count <= 0 || row_begin + count > w.rows || (row_begin % 128) != 0 || (count % 128) != 0)
+    throw std::invalid_argument("linear::slice_rows: invalid row slice");
+  Weight out = w;
+  const int parent_stride = w.scale_stride > 0 ? w.scale_stride : w.rows;
+  out.rows = count;
+  if (w.bias) out.bias = w.bias + row_begin;
+  switch (format) {
+    case Format::bf16:
+      if (w.codes) out.codes = static_cast<__nv_bfloat16*>(w.codes) + std::size_t(row_begin) * w.cols;
+      return out;
+    case Format::int8:
+      if (w.codes) out.codes = static_cast<std::int8_t*>(w.codes) + std::size_t(row_begin) * w.cols;
+      if (w.scale) out.scale = w.scale + row_begin;
+      return out;
+    case Format::int4:
+      if (w.codes) out.codes = static_cast<std::uint8_t*>(w.codes) + std::size_t(row_begin) * (w.cols / 2);
+      if (w.w_scale) out.w_scale = w.w_scale + row_begin;
+      if (w.lora_up && w.rank > 0) out.lora_up = w.lora_up + std::size_t(row_begin) * w.rank;
+      out.scale_stride = parent_stride;
+      return out;
+    case Format::nvfp4:
+      if (w.codes) out.codes = static_cast<std::uint8_t*>(w.codes) + std::size_t(row_begin) * (w.cols / 2);
+      if (w.block_scale) out.block_scale = w.block_scale + std::size_t(row_begin) * sizeof(std::uint32_t);
+      if (w.lora_up && w.rank > 0) out.lora_up = w.lora_up + std::size_t(row_begin) * w.rank;
+      out.scale_stride = parent_stride;
+      return out;
+  }
+  unreachable();
+}
+
 std::size_t coded_bytes(Format format, Input input, int rows, int cols, Path path) {
   switch (kind_of(format, path)) {
     case Kind::bf16: return bf16::coded_bytes(input, rows, cols);

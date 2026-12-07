@@ -4,6 +4,7 @@
 #include "models/h3/dit_sampler.h"
 
 #include <cstddef>
+#include <functional>
 #include <vector>
 
 namespace h3::engine {
@@ -57,9 +58,14 @@ int window_audio_ticks(int latent_t);
 
 std::vector<float> pyramid_weights(int len, bool is_first, bool is_last);
 
+struct WindowFit {
+  bool fits = true;
+  std::size_t peak_bytes = 0;
+};
+using WindowFitFn = std::function<WindowFit(int win_t)>;
+
 WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audio_t,
-                        int window_frames, int window_overlap, std::size_t effective_vram_budget,
-                        int video_h, int video_w, std::size_t ref_video_tokens = 0);
+                        int window_frames, int window_overlap, WindowFitFn fit_fn = {});
 
 struct WindowPins {
   model::PinSpan video;

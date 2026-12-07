@@ -606,7 +606,7 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l, const
                     const std::filesystem::path& src_path, Heap& scratch, const W4A4LoadOptions& opts,
                     std::span<const quant::LinearSpec> specs, std::span<const LayerPayload> views,
                     std::size_t effective_budget_bytes, Clock::time_point t_load_start, std::string_view label,
-                    std::string_view cache_key) {
+                    std::string_view cache_key, std::size_t expected_branch_bytes, std::size_t branch_non_block_bytes) {
   StagingBufs stage;
   for (const LayerPayload& v : views) {
     stage.ws_bytes = std::max(stage.ws_bytes, v.scale.size());
@@ -653,7 +653,8 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l, const
       },
       [&](int i) {
         report_progress(opts.on_calibrate, cfg.tag, "loading", i + 1, block_count, t_load_start, progress_label, false);
-      });
+      },
+      false, false, expected_branch_bytes, branch_non_block_bytes);
   detail::drain_uploader(l);
   gpu::sync_setup(l.stream);
   const os::HostMemInfo mem = os::host_mem_info();
@@ -920,13 +921,14 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
                           const std::filesystem::path& checkpoint, bool self_contained, const W4A4LoadOptions& opts,
                           const std::vector<lora::Linear>& linears, std::size_t effective_budget_bytes,
                           std::size_t blk_value_bytes, std::size_t blk_stage_bytes, std::size_t blk_factor_bytes,
-                          Clock::time_point t_load_start) {
+                          Clock::time_point t_load_start,
+                          std::size_t expected_branch_bytes, std::size_t branch_non_block_bytes) {
   QuantConfig cfg = QuantConfig::make(format, opts);
   const auto specs = build_block_specs(linears, cfg);
   if (self_contained) {
     const auto views = inspect_layers(cfg, l.file, checkpoint, specs);
     return load_from_views(cfg, model, l, l.file, checkpoint, scratch, opts, specs, views, effective_budget_bytes, t_load_start,
-                           cfg.is_nvfp4() ? "loaded" : "self-contained", {});
+                           cfg.is_nvfp4() ? "loaded" : "self-contained", {}, expected_branch_bytes, branch_non_block_bytes);
   }
 
   const auto t_cal = Clock::now();
@@ -939,7 +941,7 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
 
   if (auto hit = try_open_cache(cfg, cache, specs); hit) {
     return load_from_views(cfg, model, l, hit->file, cache.path, scratch, opts, specs, hit->views, effective_budget_bytes,
-                           t_load_start, "cache hit", cache.key);
+                           t_load_start, "cache hit", cache.key, expected_branch_bytes, branch_non_block_bytes);
   }
 
   CalibSession session(cfg, quant::layer_bounds(specs), opts.hessians_dir, act_scales_path, true);
@@ -966,7 +968,8 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
       },
       [&](int i) {
         report_progress(opts.on_calibrate, cfg.tag, "calibrating", i + 1, block_count, t_cal, cache.key, true);
-      });
+      },
+      false, false, expected_branch_bytes, branch_non_block_bytes);
 
   writer.finish();
   detail::drain_uploader(l);

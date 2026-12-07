@@ -6,6 +6,7 @@
 #include "kernels/linear/calibrate_int4.h"
 #include "models/common/hessian.h"
 #include "models/common/quantize.h"
+#include "models/common/vram.h"
 #include "models/h3/dit.h"
 
 #include <algorithm>
@@ -139,36 +140,51 @@ Bf16Materialized materialize_bf16_linear(const Load& l, const lora::Linear& lin,
                                          __nv_bfloat16* host_dst, std::vector<__nv_bfloat16>& host_tmp);
 std::size_t block_header_bytes();
 void load_block_header(const Load& l, int i, Block& block);
+void download_stage_range(const Load& l, std::byte* host_dst, const std::byte* stage_src, std::size_t bytes);
 void finish_block(Model& model, Load& l, int i, std::byte* stage_buf);
-int pick_resident_blocks(std::size_t effective_budget_bytes, std::size_t non_block_bytes,
-                         const std::array<std::size_t, block_count>& aligned_block_bytes,
-                         std::size_t max_block_raw, std::size_t scratch_full, std::size_t scratch_stream);
+std::size_t load_arena_floor_bytes(const Model& model);
 
 template <class LinearBytesFn, class OnPlanFn, class LoadLinearFn, class OnBlockFn>
 int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_budget_bytes, std::size_t scratch_full,
                     LinearBytesFn&& linear_bytes_fn, OnPlanFn&& on_plan_fn, LoadLinearFn&& load_linear_fn,
-                    OnBlockFn&& on_block_fn, bool host_direct_non_resident = false) {
+                    OnBlockFn&& on_block_fn, bool host_direct_non_resident = false,
+                    bool single_linear_stage = false, std::size_t expected_branch_bytes = 0,
+                    std::size_t branch_non_block_bytes = 0) {
   Weights& w = model.weights;
   const std::size_t gran = model.heap.granularity();
   const std::size_t hdr_bytes = block_header_bytes();
   std::array<std::size_t, block_count> aligned_bytes{};
-  std::size_t max_block_raw = 0, total_logical = w.non_block_bytes;
+  std::size_t max_block_raw = 0, max_linear_out = 0, total_blocks = 0, total_logical = w.non_block_bytes;
   for (int i = 0; i < block_count; ++i) {
     std::size_t raw = hdr_bytes;
-    for (int j = 0; j < 4; ++j) raw = round_up(raw, std::size_t(256)) + linear_bytes_fn(i, j);
+    for (int j = 0; j < 4; ++j) {
+      const std::size_t lb = linear_bytes_fn(i, j);
+      max_linear_out = std::max(max_linear_out, lb);
+      raw = round_up(raw, std::size_t(256)) + lb;
+    }
     max_block_raw = std::max(max_block_raw, raw);
     aligned_bytes[i] = round_up(raw, gran);
+    total_blocks += aligned_bytes[i];
     total_logical += aligned_bytes[i];
   }
-  const std::size_t stream_scratch = host_direct_non_resident ? scratch_full : (scratch_full + round_up(max_block_raw, gran));
-  const int resident = pick_resident_blocks(effective_budget_bytes, w.non_block_bytes, aligned_bytes, max_block_raw,
-                                            scratch_full, stream_scratch);
+  const std::size_t stage_bytes = single_linear_stage ? std::max(hdr_bytes, max_linear_out) : max_block_raw;
+  const std::size_t stream_scratch = host_direct_non_resident ? scratch_full : (scratch_full + round_up(stage_bytes, gran));
+  const std::size_t arena_floor = load_arena_floor_bytes(model);
+  int resident = 0;
+  if (w.non_block_bytes + total_blocks + expected_branch_bytes + std::max(arena_floor, scratch_full) <=
+      effective_budget_bytes) {
+    resident = block_count;
+  } else {
+    const std::size_t ring_reserve = 2 * round_up(max_linear_out, std::size_t(256));
+    const std::size_t reserve = std::max(arena_floor + ring_reserve, stream_scratch) + branch_non_block_bytes;
+    resident = vram::fit_resident(vram::sat_sub(effective_budget_bytes, w.non_block_bytes + reserve), aligned_bytes);
+  }
   on_plan_fn(resident);
   std::byte* stage_buf = nullptr;
   std::vector<HostCopy> host_copies;
   std::vector<DevCopy> dev_copies;
   if (resident < block_count && !host_direct_non_resident) {
-    stage_buf = static_cast<std::byte*>(scratch.alloc(max_block_raw, 256));
+    stage_buf = static_cast<std::byte*>(scratch.alloc(stage_bytes, 256));
   }
   struct BlockStateGuard {
     Load& load;
@@ -184,10 +200,12 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
     BlockStateGuard block_guard{l};
     model.heap.align_granularity();
     w.block_offset[i] = model.heap.used();
+    w.block_span[i] = {};
     if (i == resident) model.heap.reserve_host(total_logical);
+    const bool streamed_single_lin = (i >= resident && !host_direct_non_resident && single_linear_stage);
     if (i >= resident) {
       l.block_base_offset = w.block_offset[i];
-      l.block_stage_bytes = max_block_raw;
+      l.block_stage_bytes = stage_bytes;
       if (host_direct_non_resident) {
         host_copies.clear();
         l.block_host_direct = true;
@@ -214,9 +232,32 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
     } else {
       load_block_header(l, i, block);
     }
+    w.block_span[i].header_bytes = model.heap.used() - w.block_offset[i];
+    if (streamed_single_lin) {
+      download_stage_range(l, model.heap.host_mut_at(w.block_offset[i]), stage_buf, w.block_span[i].header_bytes);
+      block = rebase_block_header(block, reinterpret_cast<std::uintptr_t>(stage_buf),
+                                  model.heap.base_address() + w.block_offset[i]);
+    }
     linear::Weight* slots[4] = {&block.qkv, &block.out, &block.fc1, &block.fc2};
-    for (int j = 0; j < 4; ++j) *slots[j] = load_linear_fn(i, j, std::size_t(i) * 4 + j);
-    finish_block(model, l, i, stage_buf);
+    for (int j = 0; j < 4; ++j) {
+      const std::size_t lin_off = round_up(model.heap.used(), std::size_t(256));
+      if (streamed_single_lin) l.block_base_offset = lin_off;
+      *slots[j] = load_linear_fn(i, j, std::size_t(i) * 4 + j);
+      const std::size_t lin_bytes = model.heap.used() - lin_off;
+      w.block_span[i].linear_offset[j] = lin_off - w.block_offset[i];
+      w.block_span[i].linear_bytes[j] = lin_bytes;
+      if (streamed_single_lin) {
+        download_stage_range(l, model.heap.host_mut_at(lin_off), stage_buf, lin_bytes);
+        *slots[j] = rebase_linear(*slots[j], reinterpret_cast<std::uintptr_t>(stage_buf),
+                                  model.heap.base_address() + lin_off);
+      }
+    }
+    if (streamed_single_lin) {
+      w.block_bytes[i] = model.heap.used() - w.block_offset[i];
+      l.block_stage = nullptr;
+    } else {
+      finish_block(model, l, i, stage_buf);
+    }
     on_block_fn(i);
   }
   model.heap.align_granularity();
@@ -274,6 +315,7 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
                           const std::filesystem::path& checkpoint, bool self_contained, const W4A4LoadOptions& opts,
                           const std::vector<lora::Linear>& linears, std::size_t effective_budget_bytes,
                           std::size_t blk_value_bytes, std::size_t blk_stage_bytes, std::size_t blk_factor_bytes,
-                          std::chrono::steady_clock::time_point t_load_start);
+                          std::chrono::steady_clock::time_point t_load_start,
+                          std::size_t expected_branch_bytes = 0, std::size_t branch_non_block_bytes = 0);
 
 }

@@ -174,6 +174,7 @@ add_library(h3_common STATIC
   src/models/common/fit.cpp
   src/models/common/tile.cpp
   src/models/common/resample.cpp
+  src/models/common/vram.cpp
 )
 target_link_libraries(h3_common PUBLIC h3_nn h3_gpu h3_plan)
 target_include_directories(h3_common SYSTEM PRIVATE third_party)
@@ -500,6 +501,7 @@ if(H3_TESTS)
   h3_add_test(cpu vae_fit tests/cpu/vae_fit.cpp h3_video_vae)
   h3_add_test(cpu vae_image tests/cpu/vae_image.cpp h3_video_vae h3_engine)
   h3_add_test(cpu vae_seam tests/cpu/vae_seam.cpp h3_video_vae)
+  h3_add_test(cpu vram_pick tests/cpu/vram_pick.cpp h3_common)
 
   h3_add_test(l0 basis_head tests/l0/basis_head.cu h3_dit)
   h3_add_test(l0 core_heap tests/l0/core_heap.cu h3_core)
@@ -536,6 +538,7 @@ if(H3_TESTS)
   h3_add_test(l0 nvfp4_parity tests/l0/nvfp4_parity.cpp h3_dit)
   h3_add_test(l0 text_encoder_kernels tests/l0/text_encoder_kernels.cpp h3_qwen3vl)
   h3_add_test(l0 vae_dec_attn tests/l0/vae_dec_attn.cpp h3_video_vae)
+  h3_add_test(l0 head_group_attn tests/l0/head_group_attn.cu h3_kernels h3_nn h3_lora h3_plan)
 
   h3_add_test(l1 audio_vae_decode tests/l1/audio_vae_decode.cpp h3_audio_vae)
   h3_add_test(l1 audio_vae_encode tests/l1/audio_vae_encode.cpp h3_audio_vae)
@@ -563,4 +566,8 @@ if(H3_TESTS)
   h3_add_test(l1 vae_decode tests/l1/vae_decode.cpp h3_video_vae)
   h3_add_test(l1 vae_encode tests/l1/vae_encode.cpp h3_video_vae)
   h3_add_test(l1 vae_image_decode tests/l1/vae_image_decode.cpp h3_video_vae h3_engine)
+  h3_add_test(l1 ring_dual_lease tests/l1/ring_dual_lease.cu h3_core)
+  h3_add_test(l1 branch_heap_lifecycle tests/l1/branch_heap_lifecycle.cu h3_dit h3_engine)
+  h3_add_test(l1 qwen3vl_prefix_hotswap tests/l1/qwen3vl_prefix_hotswap.cu h3_h3_pipeline h3_qwen3vl h3_engine)
+  h3_add_test(l1 vae_incremental_blend tests/l1/vae_incremental_blend.cu h3_video_vae)
 endif()

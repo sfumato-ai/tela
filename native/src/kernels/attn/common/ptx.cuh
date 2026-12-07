@@ -223,7 +223,7 @@ __device__ __forceinline__ void rescale_o16(bool up0, bool up1, float top0, floa
 
 template <bool ClampDen, bool AddMean, class ScaleFn>
 __device__ __forceinline__ void store_dense_output(const float (&o)[16][4], float (&l)[2], int row0, int gid, int t4,
-                                                   int h, int rows, int queries, int heads, const std::int32_t* order,
+                                                   int h, int rows, int queries, int out_heads, const std::int32_t* order,
                                                    __nv_bfloat16* out, ScaleFn v_scale2, const float* v_mean = nullptr) {
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
@@ -235,7 +235,7 @@ __device__ __forceinline__ void store_dense_output(const float (&o)[16][4], floa
     const int r = row0 + gid + 8 * rr, e = r < rows ? order[std::size_t(h) * rows + r] : -1;
     if (e < 0 || e >= queries) continue;
     const float inv = ClampDen ? (1.f / fmaxf(l[rr], 1e-30f)) : (1.f / l[rr]);
-    __nv_bfloat16* dst = out + std::size_t(e) * (heads * 128) + h * 128 + 2 * t4;
+    __nv_bfloat16* dst = out + std::size_t(e) * (out_heads * 128) + h * 128 + 2 * t4;
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) {
       const int d = nt * 8 + 2 * t4;

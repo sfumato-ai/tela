@@ -179,14 +179,14 @@ int main() {
       engine::Encoded e_long = fl_base;
       e_long.keyframes = {{0, z_first, 1, k_lh, k_lw}, {174, z_last, 1, k_lh, k_lw}};
       const engine::Geometry gl = engine::geometry(fl_long, fl_s);
-      const engine::WindowPlan wp2 = engine::plan_windows(gl.video_t, gl.audio_t, 0, 124, 73, 0, k_lh, k_lw);
+      const engine::WindowPlan wp2 = engine::plan_windows(gl.video_t, gl.audio_t, 0, 124, 73);
       check::require(wp2.windows.size() == 2 && wp2.window_t == 37, "175f W=37 -> 2 windows");
       const engine::WindowPackContext wc2 = engine::pack_windows(e_long, fl_long, fl_s, wp2, false);
       check::require(wc2.windows[0].layout.rows == 29638 && wc2.windows[1].layout.rows == 29638, "2-win rows match oracle");
       check::require(pos_of(wc2.windows[0].layout, 40)[0] == 40.0 && pos_of(wc2.windows[1].layout, 40)[0] == 245.0,
                      "2-win cond_t matches ComfyUI oracle (40.0 and 245.0)");
 
-      const engine::WindowPlan wp3 = engine::plan_windows(gl.video_t, gl.audio_t, 0, 73, 22, 0, k_lh, k_lw);
+      const engine::WindowPlan wp3 = engine::plan_windows(gl.video_t, gl.audio_t, 0, 73, 22);
       check::require(wp3.windows.size() == 3 && wp3.window_t == 22, "175f W=22 -> 3 windows");
       const engine::WindowPackContext wc3_local = engine::pack_windows(e_long, fl_long, fl_s, wp3, false);
       check::require(wc3_local.windows[0].layout.rows == 17948 && wc3_local.windows[1].layout.rows == 17180 &&
@@ -280,7 +280,7 @@ int main() {
         check::require(m_hi.ranges.back().end == r_pin.layout.rows && m_lo.ranges.back().end == r_pin.layout_no_kf.rows,
                        "assign_modulation switches across keyframe_until");
 
-        const engine::WindowPlan wp2 = engine::plan_windows(rg.video_t, rg.audio_t, 0, 56, 17, 0, 30, 52);
+        const engine::WindowPlan wp2 = engine::plan_windows(rg.video_t, rg.audio_t, 0, 56, 17);
         check::require(wp2.is_windowed(), "test plan is windowed");
         check::require(check::error_of([&] { (void)engine::pack_windows(rm_e, rm_in, rm_s, wp2, false); })
                                .find("keyframe-until") != std::string::npos,
@@ -357,7 +357,7 @@ int main() {
                {72, 405, 192, 39, 2},
                {387, 2190, 209, 39, 2},
                {387, 2190, 209, 39, 0}}) {
-        const engine::WindowPlan wp = engine::plan_windows(total_t, total_a, 0, win_f, ov_f, 0, 32, 32);
+        const engine::WindowPlan wp = engine::plan_windows(total_t, total_a, 0, win_f, ov_f);
         check::require(wp.is_windowed(), "schedule test plan is windowed");
         const auto pins = engine::plan_window_pins(wp, {4, carry_tok});
         check::require(pins.size() == wp.windows.size() && pins[0].video == model::PinSpan{} && pins[0].audio == model::PinSpan{},
@@ -401,12 +401,12 @@ int main() {
           check::require(p.video == model::PinSpan{} && p.audio == model::PinSpan{}, "seq_steps==0 yields empty pins");
       }
       {
-        const engine::WindowPlan wp241 = engine::plan_windows(72, 405, 0, 192, 39, 0, 32, 32);
+        const engine::WindowPlan wp241 = engine::plan_windows(72, 405, 0, 192, 39);
         const auto p241 = engine::plan_window_pins(wp241, {4, 2});
         check::require(wp241.windows.size() == 2 && p241[1].video.len() == 2 && p241[1].audio.len() == 8 &&
                            p241[1].audio.begin > 200,
                        "241f clamped 2-window warmup:4:5 trims audio carry to 8 ticks instead of pinning >200 ticks");
-        const engine::WindowPlan wp1314 = engine::plan_windows(387, 2190, 0, 209, 39, 0, 32, 32);
+        const engine::WindowPlan wp1314 = engine::plan_windows(387, 2190, 0, 209, 39);
         const auto p1314 = engine::plan_window_pins(wp1314, {4, 2});
         check::require(wp1314.windows.size() == 8 && p1314.back().video.len() == 2 && p1314.back().audio.len() == 8 &&
                            p1314.back().audio.begin > 150,
@@ -427,8 +427,7 @@ int main() {
       in_sg.guides = mv, in_sg.guide_count = 1, in_sg.sheet_width = 768, in_sg.sheet_height = 1024;
       in_sg.frames = 124, in_sg.seed = 77;
       const engine::Geometry g_sg = engine::geometry(in_sg, ws);
-      const engine::WindowPlan wp2 = engine::plan_windows(g_sg.video_t, g_sg.audio_t, g_sg.total_ref_audio_t(), 73, 22,
-                                                          0, g_sg.height / 16, g_sg.width / 16);
+      const engine::WindowPlan wp2 = engine::plan_windows(g_sg.video_t, g_sg.audio_t, g_sg.total_ref_audio_t(), 73, 22);
       check::require(wp2.is_windowed() && wp2.windows.size() == 2, "124f w/ W=73 -> 2 windows");
 
       auto make_lat = [](int t, int h, int w, float v) { return std::vector<float>(std::size_t(24) * t * h * w, v); };
@@ -492,8 +491,7 @@ int main() {
       check::require(wc_mvu.windows[0].cond_video.size() == sh0_f + g0_f + g1_f &&
                          wc_mvu.windows[1].cond_video.size() == sh0_f + g0_f + g1_f,
                      "unscoped multi-guide stays active across all windows");
-      const auto wp1 = engine::plan_windows(g_mv.video_t, g_mv.audio_t, g_mv.total_ref_audio_t(), 0, 0, 0,
-                                            g_mv.height / 16, g_mv.width / 16);
+      const auto wp1 = engine::plan_windows(g_mv.video_t, g_mv.audio_t, g_mv.total_ref_audio_t(), 0, 0);
       const model::Request r_single = engine::pack(enc_mv, in_mv, ws);
       const auto wc1 = engine::pack_windows(enc_mv, in_mv, ws, wp1, false);
       check::require(wc1.windows.size() == 1 && wc1.windows[0].layout.rows == r_single.layout.rows &&
@@ -571,7 +569,7 @@ int main() {
       engine::resolve_render_audio(in_w, ma_auto, false, no_buf, no_canvas, 0);
       check::require(ma_auto.audio_mode == engine::AudioMode::generate, "N=3 auto-switches audio_mode to generate");
       const engine::Geometry gw = engine::geometry(in_w, ma_auto);
-      const engine::WindowPlan wp = engine::plan_windows(gw.video_t, gw.audio_t, gw.total_ref_audio_t(), 73, 22, 0, gw.height / 16, gw.width / 16);
+      const engine::WindowPlan wp = engine::plan_windows(gw.video_t, gw.audio_t, gw.total_ref_audio_t(), 73, 22);
       const engine::WindowSchedule wsched =
           engine::resolve_window_schedule({engine::WindowBlendMode::warmup, 4, 5}, int(ma_auto.knots.size()) - 1, false);
       const std::vector<engine::WindowPins> wpins = engine::plan_window_pins(wp, wsched);
@@ -947,7 +945,7 @@ int main() {
       const model::Request r3_forced = engine::pack(e3, in_mv, mv_forced);
       check::require(r3_forced.mask_audio.size() == std::size_t(64) * g3.audio_t, "forced audio with standalone audio succeeds for K >= 2");
 
-      const engine::WindowPlan wp_single = engine::plan_windows(g3.video_t, g3.audio_t, g3.total_ref_audio_t(), 0, 0, 0, g3.height / 16, g3.width / 16);
+      const engine::WindowPlan wp_single = engine::plan_windows(g3.video_t, g3.audio_t, g3.total_ref_audio_t(), 0, 0);
       const engine::WindowPackContext wc3_single = engine::pack_windows(e3, in_mv, mv_s, wp_single, false);
       check::require(wc3_single.windows.size() == 1 &&
                          wc3_single.windows[0].layout.rows == r3.layout.rows &&
@@ -955,10 +953,16 @@ int main() {
                          wc3_single.windows[0].cond_audio == r3.cond_audio,
                      "pack_windows single-window K=3 matches pack() bit-for-bit");
 
+      auto fit_up_to = [](int max_t, std::size_t per_t_bytes) -> engine::WindowFitFn {
+        return [=](int win_t) -> engine::WindowFit {
+          return {win_t <= max_t, std::size_t(win_t) * per_t_bytes};
+        };
+      };
       const engine::WindowPlan est_silent_guide =
-          engine::plan_windows(72, 405, 0, 0, 0, std::size_t(11) << 30, 46, 82, std::size_t(72) * 943);
-      check::require(est_silent_guide.is_windowed() && est_silent_guide.auto_windowed,
-                     "estimate_single_pass_bytes counts silent guide ref tokens (fixes total_ref_audio_t==0 bug)");
+          engine::plan_windows(72, 405, 0, 0, 0, fit_up_to(27, std::size_t(256) << 20));
+      check::require(est_silent_guide.is_windowed() && est_silent_guide.auto_windowed &&
+                         est_silent_guide.est_single_pass_bytes == std::size_t(72) * (std::size_t(256) << 20),
+                     "plan_windows uses WindowFitFn and reports est_single_pass_bytes");
       std::printf("multi-video pack: 3 mixed-res guides + standalone audio, exact RoPE/cond order, windowed parity ok\n");
     }
 
@@ -971,24 +975,26 @@ int main() {
       check::require(engine::window_pixel_frames(42) == 141 && engine::window_audio_ticks(42) == 235, "W=42 AV-exact");
       check::require(engine::window_pixel_frames(27) == 90 && engine::window_audio_ticks(27) == 150, "W=27 AV-exact");
 
-      const std::size_t gb24 = std::size_t(23) << 30;
-      const std::size_t gb12 = std::size_t(11) << 30;
-      const std::size_t gb8 = std::size_t(7) << 30;
-      check::require(!engine::plan_windows(22, 122, 121, 0, 0, gb24, 46, 82, std::size_t(22) * 943).is_windowed(), "3s 24GB bypass");
-      check::require(!engine::plan_windows(72, 405, 404, 0, 0, gb24, 46, 82, std::size_t(72) * 943).is_windowed(), "10.1s 24GB bypass");
-      check::require(!engine::plan_windows(107, 604, 603, 0, 0, gb24, 46, 82, std::size_t(107) * 943).is_windowed(), "15.1s 24GB bypass");
-      check::require(!engine::plan_windows(22, 122, 121, 0, 0, gb8, 46, 82, std::size_t(22) * 943).is_windowed(), "3s 8GB bypass");
+      auto fit_max = [](int max_t) -> engine::WindowFitFn {
+        return [max_t](int win_t) -> engine::WindowFit {
+          return {win_t <= max_t, std::size_t(win_t) * (std::size_t(128) << 20)};
+        };
+      };
+      check::require(!engine::plan_windows(22, 122, 121, 0, 0, fit_max(120)).is_windowed(), "3s 24GB bypass");
+      check::require(!engine::plan_windows(72, 405, 404, 0, 0, fit_max(120)).is_windowed(), "10.1s 24GB bypass");
+      check::require(!engine::plan_windows(107, 604, 603, 0, 0, fit_max(120)).is_windowed(), "15.1s 24GB bypass");
+      check::require(!engine::plan_windows(22, 122, 121, 0, 0, fit_max(22)).is_windowed(), "3s 8GB bypass");
 
-      const engine::WindowPlan p12 = engine::plan_windows(72, 405, 404, 0, 0, gb12, 46, 82, std::size_t(72) * 943);
+      const engine::WindowPlan p12 = engine::plan_windows(72, 405, 404, 0, 0, fit_max(27));
       check::require(p12.is_windowed() && p12.auto_windowed && p12.window_t == 27 && p12.stride_t == 15 && p12.overlap_t == 12,
                      "10.1s 12GB -> W=27 S=15 O=12");
-      const engine::WindowPlan p8 = engine::plan_windows(72, 405, 404, 0, 0, gb8, 46, 82, std::size_t(72) * 943);
+      const engine::WindowPlan p8 = engine::plan_windows(72, 405, 404, 0, 0, fit_max(22));
       check::require(p8.is_windowed() && p8.auto_windowed && p8.window_t == 22 && p8.stride_t == 15 && p8.overlap_t == 7,
                      "10.1s 8GB -> W=22 S=15 O=7");
 
       for (const auto& [tot_t, tot_a, tot_ra, want_wins] : std::array<std::array<int, 4>, 2>{
                {{202, 1142, 1141, 7}, {422, 2388, 2387, 14}}}) {
-        const engine::WindowPlan pl = engine::plan_windows(tot_t, tot_a, tot_ra, 0, 0, gb24, 46, 82, std::size_t(tot_t) * 943);
+        const engine::WindowPlan pl = engine::plan_windows(tot_t, tot_a, tot_ra, 0, 0, fit_max(42));
         check::require(pl.is_windowed() && pl.auto_windowed && pl.window_t == 42 && pl.stride_t == 30 && pl.overlap_t == 12,
                        "long video 24GB -> W=42 S=30 O=12");
         check::require(int(pl.windows.size()) == want_wins, "expected window count");
@@ -1008,8 +1014,8 @@ int main() {
         for (int a = 0; a < tot_a; ++a) check::require(cov_a[a] > 0.f, "every audio tick covered");
       }
 
-      const engine::WindowPlan p2 = engine::plan_windows(42, 235, 0, 90, 0, gb24, 46, 82);
-      const engine::WindowPlan p3 = engine::plan_windows(57, 320, 0, 90, 0, gb24, 46, 82);
+      const engine::WindowPlan p2 = engine::plan_windows(42, 235, 0, 90, 0);
+      const engine::WindowPlan p3 = engine::plan_windows(57, 320, 0, 90, 0);
       check::require(p2.windows.size() == 2 && p3.windows.size() == 3, "2-window and 3-window plans");
       const auto plain_split = engine::split_prompt_for_windows("Plain unsplit prompt without delimiters", p2);
       check::require(plain_split.texts.empty() && plain_split.beat_count == 0 && !plain_split.had_separator,
@@ -1071,7 +1077,7 @@ int main() {
                                   lg.guides[0].audio.reference_t};
       lenc.sound.target = {std::vector<float>(std::size_t(32) * 2 * lg.audio_t, 0.2f), lg.audio_t};
 
-      const engine::WindowPlan lplan = engine::plan_windows(lg.video_t, lg.audio_t, lg.guides[0].audio.reference_t, 90, 39, 0, lg.height / 16, lg.width / 16);
+      const engine::WindowPlan lplan = engine::plan_windows(lg.video_t, lg.audio_t, lg.guides[0].audio.reference_t, 90, 39);
       check::require(lplan.is_windowed() && lplan.window_t == 27 && lplan.windows.size() == 3, "52 tok w/ W=27 -> 3 windows");
 
       const engine::WindowPackContext local_ctx = engine::pack_windows(lenc, lin, settings, lplan, false);

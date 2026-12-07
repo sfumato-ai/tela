@@ -111,8 +111,7 @@ int main() {
 
       in.frames = 124;
       const engine::Geometry g124 = engine::geometry(in, s);
-      const engine::WindowPlan wp = engine::plan_windows(g124.video_t, g124.audio_t, 0, 73, 0, 0,
-                                                         g124.height / 16, g124.width / 16);
+      const engine::WindowPlan wp = engine::plan_windows(g124.video_t, g124.audio_t, 0, 73, 0);
       check::require(wp.is_windowed(), "T2V 124f with 73f window must be windowed");
       const engine::WindowPackContext wctx = engine::pack_windows(e, in, s, wp, false);
       check::require(wctx.windows.size() == wp.windows.size() && wctx.windows[0].cond_video.empty(),

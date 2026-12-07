@@ -848,7 +848,7 @@ void launch_typed(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, 
         static_cast<const std::uint8_t*>(x.codes), reinterpret_cast<const std::uint16_t*>(x.block_scale),
         static_cast<const std::uint8_t*>(w.codes), reinterpret_cast<const std::uint32_t*>(w.block_scale), w.scale,
         x.lora_t, w.lora_up, w.bias, y, gate, {}, branch_count, x.rows, w.rows, w.cols, s_x_stride,
-        scale_row_stride(w.rows), w.rank, int4::detail::use_n_serpentine_swizzle(dev),
+        scale_row_stride(w.scale_stride > 0 ? w.scale_stride : w.rows), w.rank, int4::detail::use_n_serpentine_swizzle(dev),
     };
     for (int i = 0; i < branch_count; ++i) args.branches[i] = branches[i];
     CUDA_CHECK(kernels::pdl_launch(nvfp4a8_gemm_kernel<Epilogue, HasBias, HasBranch>, dim3(grid), dim3(k_threads),
@@ -864,7 +864,7 @@ void launch_typed(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, 
         static_cast<const std::uint8_t*>(x.codes), reinterpret_cast<const std::uint32_t*>(x.block_scale), x.scale,
         static_cast<const std::uint8_t*>(w.codes), reinterpret_cast<const std::uint32_t*>(w.block_scale), w.scale,
         x.lora_t, w.lora_up, w.bias, y, gate, {}, branch_count, x.rows, w.rows, w.cols, s_x_stride,
-        scale_row_stride(w.rows), w.rank, int4::detail::use_n_serpentine_swizzle(dev),
+        scale_row_stride(w.scale_stride > 0 ? w.scale_stride : w.rows), w.rank, int4::detail::use_n_serpentine_swizzle(dev),
     };
     for (int i = 0; i < branch_count; ++i) args.branches[i] = branches[i];
     CUDA_CHECK(kernels::pdl_launch(nvfp4_gemm_kernel<Epilogue, HasBias, HasBranch>, dim3(grid), dim3(k_threads),

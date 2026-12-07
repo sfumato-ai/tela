@@ -120,7 +120,10 @@ inline std::string_view strip_prefixes(std::string_view sv) noexcept {
 std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key);
 std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key, void* memory,
                                   cudaStream_t stream, PinnedUploader* uploader = nullptr);
+std::vector<Factors> read_factors_host(const Stack& stack, Apply apply, std::string_view key, std::byte* host_dst,
+                                       std::uintptr_t va_base, PinnedUploader* uploader = nullptr);
 std::vector<HostFactors> read_host(const Stack& stack, Apply apply, std::string_view key);
+bool try_slice_factors(std::span<const Factors> src, int row_begin, int count, std::vector<Factors>& dst);
 
 void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream,
           void* scratch = nullptr, std::size_t scratch_bytes = 0);

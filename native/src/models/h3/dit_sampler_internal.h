@@ -29,6 +29,9 @@ inline RefinerStageLayout refiner_stage_layout(const Weights& w) noexcept {
   out.n1_bytes = round_up(std::size_t(hidden) * sizeof(__nv_bfloat16), std::size_t(256));
   out.qk_bytes = round_up(std::size_t(head_dim) * sizeof(__nv_bfloat16), std::size_t(256));
   out.norm_bytes = 2 * out.n1_bytes + 2 * out.qk_bytes;
+  if (w.condition.rows > 0 && w.condition.cols > 0)
+    out.max_lin_bytes = std::max(out.max_lin_bytes,
+                                 linear::weight_bytes(linear::Format::bf16, w.condition.rows, w.condition.cols));
   for (const RefinerBlock& block : w.refiner) {
     const std::size_t fc1 = round_up(linear::weight_bytes(linear::Format::bf16, block.fc1.rows, block.fc1.cols), std::size_t(256));
     const std::size_t fc2 = round_up(linear::weight_bytes(linear::Format::bf16, block.fc2.rows, block.fc2.cols), std::size_t(256));
@@ -44,13 +47,17 @@ struct DitScratchBytes {
   std::size_t out_scratch = 0;
   std::size_t mlp_scratch = 0;
   std::size_t attn_ws = 0;
+  std::size_t refiner_work = 0;
   int swiglu_chunk = mlp_rows;
   int qkv_chunk = 0;
+  int head_groups = 1;
+  int out_chunk = 0;
   bool needs_full_y = false;
 };
 
 DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int ref_rows,
-                                    const plan::Settings& attention, int max_sparse_rows);
+                                    const plan::Settings& attention, int max_sparse_rows,
+                                    const H3Mode& mode = {});
 
 int text_rows(const Request& request);
 bool is_all(const std::vector<float>& values, float value);

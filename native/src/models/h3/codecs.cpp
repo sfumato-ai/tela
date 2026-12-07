@@ -671,7 +671,7 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
   text_encoder::Encoder& enc = impl_->ensure_text();
   text_encoder::Batch batch = model::prompt_format::encode(enc, sheet_pics, std::span(&clip, 1), std::move(cached),
                                                            run_stream, use_prefix_cache, picture_label);
-  if (use_prefix_cache) {
+  if (use_prefix_cache && !batch.prefix.kv.empty()) {
     impl_->prefix = std::move(batch.prefix);
     impl_->prefix_sheets = std::move(fitted);
     impl_->prefix_vkeep = std::move(cur_vkeep);

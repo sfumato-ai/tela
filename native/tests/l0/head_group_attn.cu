@@ -1,0 +1,423 @@
+#include "check.h"
+#include "core/arena.h"
+#include "core/check.h"
+#include "core/cuda_raii.h"
+#include "core/math.h"
+#include "gpu/profile.h"
+#include "kernels/attn/attn.h"
+#include "kernels/attn/chunked.h"
+#include "kernels/linear/linear.h"
+#include "kernels/linear/nvfp4_internal.h"
+#include "lora/lora.h"
+#include "nn/linear.h"
+#include "plan/cache.h"
+#include "test_gpu_utils.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <numeric>
+#include <vector>
+
+namespace {
+
+using namespace h3;
+using check::require;
+using test_gpu::DeviceBuf;
+using test_gpu::Rng;
+using test_gpu::sz;
+
+double rel_l2_bf16(const std::vector<__nv_bfloat16>& a, const std::vector<__nv_bfloat16>& b) {
+  require(a.size() == b.size(), "size mismatch");
+  double diff = 0.0, norm = 0.0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    const double va = __bfloat162float(a[i]);
+    const double vb = __bfloat162float(b[i]);
+    const double d = va - vb;
+    diff += d * d;
+    norm += vb * vb;
+  }
+  return norm > 0.0 ? std::sqrt(diff / norm) : std::sqrt(diff);
+}
+
+struct LinearFixture {
+  linear::Format fmt;
+  linear::Path path;
+  linear::Weight w{};
+  DeviceBuf<std::byte> storage;
+  DeviceBuf<__nv_bfloat16> bias;
+
+  LinearFixture(Rng& rng, linear::Format fmt_, linear::Path path_, int out_rows, int in_cols, cudaStream_t stream)
+      : fmt(fmt_), path(path_), storage(1), bias(out_rows) {
+    const auto wf = test_gpu::rand_f32(rng, sz(out_rows, in_cols), 0.06);
+    const DeviceBuf<float> d_wf(wf);
+    const auto hb = test_gpu::rand_bf16(rng, sz(out_rows), 0.05);
+    test_gpu::upload_vec(bias.ptr, hb);
+
+    if (fmt == linear::Format::bf16) {
+      const std::size_t wb = linear::weight_bytes(fmt, out_rows, in_cols);
+      storage = DeviceBuf<std::byte>(wb);
+      w.codes = storage.ptr;
+      w.rows = out_rows;
+      w.cols = in_cols;
+      w.bias = bias.ptr;
+      linear::bf16::quantize_weight(d_wf.ptr, w, stream);
+    } else if (fmt == linear::Format::int8) {
+      const std::size_t cb = round_up(linear::weight_bytes(fmt, out_rows, in_cols), std::size_t(256));
+      const std::size_t sb = round_up(std::size_t(out_rows) * sizeof(float), std::size_t(256));
+      storage = DeviceBuf<std::byte>(cb + sb);
+      w.codes = storage.ptr;
+      w.scale = reinterpret_cast<float*>(storage.ptr + cb);
+      w.rows = out_rows;
+      w.cols = in_cols;
+      w.bias = bias.ptr;
+      linear::int8::quantize_weight(d_wf.ptr, std::nullopt, w, stream);
+    } else if (fmt == linear::Format::int4) {
+      constexpr int grp = 64;
+      const auto hw = test_gpu::make_int4_weight(rng, out_rows, in_cols, 16, grp, false, false, 0.01, 0.04, 0.05, 0.25);
+      storage = DeviceBuf<std::byte>(linear::int4::weight_bytes(out_rows, in_cols, 16, grp));
+      w = linear::int4::place_weight(storage.ptr, out_rows, in_cols, 16, grp);
+      test_gpu::upload_vec(const_cast<void*>(w.codes), hw.q_weight, stream);
+      test_gpu::upload_vec(const_cast<__nv_bfloat16*>(w.lora_up), hw.lora_up, stream);
+      const DeviceBuf<__half> ws_tmp(hw.w_scale_nk);
+      const DeviceBuf<__nv_bfloat16> ld_tmp(hw.lora_down), sm_tmp(hw.smooth_scale);
+      linear::int4::prepare_weight(ws_tmp.ptr, ld_tmp.ptr, sm_tmp.ptr, w, stream);
+      w.bias = bias.ptr;
+    } else if (fmt == linear::Format::nvfp4) {
+      storage = DeviceBuf<std::byte>(linear::nvfp4::weight_bytes(out_rows, in_cols, false, 16));
+      w = linear::nvfp4::place_weight(storage.ptr, out_rows, in_cols, 0, false, 16);
+      linear::nvfp4::quantize_weight(d_wf.ptr, w, stream, true);
+      const auto lu = test_gpu::rand_bf16(rng, sz(out_rows, 16), 0.1);
+      const auto ld = test_gpu::rand_bf16(rng, sz(16, in_cols), 0.1);
+      test_gpu::upload_vec(const_cast<__nv_bfloat16*>(w.lora_up), lu);
+      test_gpu::upload_vec(const_cast<__nv_bfloat16*>(w.lora_down), ld);
+      w.bias = bias.ptr;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+  }
+};
+
+void check_lokr_slicing_rules() {
+  std::vector<lora::Factors> dst;
+  lora::Factors ok_lokr{};
+  ok_lokr.w1 = reinterpret_cast<const __nv_bfloat16*>(0x10000);
+  ok_lokr.w2 = reinterpret_cast<const __nv_bfloat16*>(0x20000);
+  ok_lokr.r1 = 16;
+  ok_lokr.c1 = 8;
+  ok_lokr.r2 = 64;
+  ok_lokr.c2 = 32;
+  ok_lokr.out_rows = 1024;
+  ok_lokr.scale = 1.f;
+  ok_lokr.swap_kron_halves = false;
+  require(lora::try_slice_factors(std::span(&ok_lokr, 1), 256, 256, dst), "divisible LoKr must slice");
+  require(dst.size() == 1 && dst[0].r1 == 4 && dst[0].out_rows == 256, "sliced LoKr shape mismatch");
+
+  lora::Factors bad_swap = ok_lokr;
+  bad_swap.swap_kron_halves = true;
+  require(!lora::try_slice_factors(std::span(&bad_swap, 1), 256, 256, dst),
+          "swap_kron_halves LoKr must be rejected");
+
+  lora::Factors bad_div = ok_lokr;
+  bad_div.r2 = 96;
+  require(!lora::try_slice_factors(std::span(&bad_div, 1), 256, 256, dst),
+          "non-divisible LoKr r2 must be rejected");
+}
+
+void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t stream) {
+  constexpr int k_rows = 192;
+  constexpr int k_in = 512;
+  constexpr int k_heads = 8;
+  constexpr int k_inner = k_heads * attn::head_dim;
+  constexpr int k_out = 3 * k_inner;
+
+  const DeviceBuf<__nv_bfloat16> d_h(test_gpu::rand_bf16(rng, sz(k_rows, k_in), 0.4));
+  const DeviceBuf<__nv_bfloat16> d_nw(test_gpu::rand_bf16(rng, sz(k_in), 0.2));
+  const DeviceBuf<float> d_shift(test_gpu::rand_f32(rng, sz(k_in), 0.1));
+  const DeviceBuf<float> d_scale(test_gpu::rand_f32(rng, sz(k_in), 0.1));
+  const DeviceBuf<norm::Range> d_range(std::vector<norm::Range>{{0, k_rows, 0}});
+  const nn::AdaNorm norm1{.weight = d_nw.ptr, .eps = 1e-5f, .shift = d_shift.ptr, .scale = d_scale.ptr,
+                          .stride = 2 * k_in, .ranges = d_range.ptr, .count = 1};
+  const nn::Tensor<__nv_bfloat16> h_t{const_cast<__nv_bfloat16*>(d_h.ptr), k_rows, k_in};
+
+  const DeviceBuf<__nv_bfloat16> d_lora_a(test_gpu::rand_bf16(rng, sz(8, k_in), 0.08));
+  const DeviceBuf<__nv_bfloat16> d_lora_b(test_gpu::rand_bf16(rng, sz(k_out, 8), 0.08));
+  const DeviceBuf<__nv_bfloat16> d_w1(test_gpu::rand_bf16(rng, sz(k_out / 32, 4), 0.08));
+  const DeviceBuf<__nv_bfloat16> d_w2(test_gpu::rand_bf16(rng, sz(32, k_in / 4), 0.08));
+  std::vector<lora::Factors> branches(2);
+  branches[0] = {.a = d_lora_a.ptr, .b = d_lora_b.ptr, .rank = 8, .out_rows = k_out, .scale = 0.5f, .row_offset = 0};
+  branches[1] = {.out_rows = k_out, .scale = 0.25f, .row_offset = 0, .w1 = d_w1.ptr, .w2 = d_w2.ptr,
+                 .r1 = k_out / 32, .c1 = 4, .r2 = 32, .c2 = k_in / 4, .swap_kron_halves = false};
+
+  struct Combo {
+    const char* name;
+    linear::Format fmt;
+    linear::Path path;
+    bool need_fp4;
+  };
+  const Combo combos[] = {
+      {"BF16", linear::Format::bf16, linear::Path::base, false},
+      {"INT8", linear::Format::int8, linear::Path::base, false},
+      {"W4A8", linear::Format::int4, linear::Path::w4a8, false},
+      {"NVFP4", linear::Format::nvfp4, linear::Path::base, true},
+      {"NVFP4A8", linear::Format::nvfp4, linear::Path::w4a8, true},
+  };
+
+  Arena scratch;
+  scratch.resize(std::size_t(64) << 20);
+  DeviceBuf<__nv_bfloat16> d_ref(sz(k_rows, k_out));
+
+  for (const Combo& cb : combos) {
+    if (cb.need_fp4 && !facts.has_fp4) continue;
+    LinearFixture lf(rng, cb.fmt, cb.path, k_out, k_in, stream);
+    const std::pair<const char*, std::span<const lora::Factors>> branch_cases[] = {
+        {"lora", std::span<const lora::Factors>(branches.data(), 1)},
+        {"lokr", std::span<const lora::Factors>(branches.data() + 1, 1)},
+    };
+    for (const auto& [bname, bspan] : branch_cases) {
+      const nn::Linear full{.w = lf.w, .format = cb.fmt, .path = cb.path, .branch = bspan};
+      {
+        nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity(), stream);
+        full.forward_slice(c, norm1, h_t, 0, k_rows, {d_ref.ptr, k_rows, k_out});
+      }
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      std::vector<__nv_bfloat16> h_ref(sz(k_rows, k_out));
+      CUDA_CHECK(cudaMemcpy(h_ref.data(), d_ref.ptr, h_ref.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+      for (int g_cnt : {2, 4}) {
+        const int g_dim = (k_heads / g_cnt) * attn::head_dim;
+        std::vector<__nv_bfloat16> h_got(sz(k_rows, k_out));
+        DeviceBuf<__nv_bfloat16> d_part(sz(k_rows, g_dim));
+        std::vector<__nv_bfloat16> h_part(sz(k_rows, g_dim));
+        std::vector<lora::Factors> br_s;
+        for (int g = 0; g < g_cnt; ++g) {
+          const int h0 = g * (k_heads / g_cnt);
+          nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity(), stream);
+          const nn::CodedTensor xq = full.quantize_norm(c, norm1, h_t, 0, k_rows);
+          for (int p = 0; p < 3; ++p) {
+            const int row0 = p * k_inner + h0 * attn::head_dim;
+            require(lora::try_slice_factors(bspan, row0, g_dim, br_s), "branch slice must succeed");
+            const nn::Linear sub{.w = linear::slice_rows(lf.w, cb.fmt, row0, g_dim),
+                                 .format = cb.fmt, .path = cb.path, .branch = br_s};
+            sub.forward_coded(c, xq, {d_part.ptr, k_rows, g_dim});
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaMemcpy(h_part.data(), d_part.ptr, h_part.size() * sizeof(__nv_bfloat16),
+                                  cudaMemcpyDeviceToHost));
+            for (int r = 0; r < k_rows; ++r) {
+              std::copy_n(h_part.data() + sz(r, g_dim), g_dim, h_got.data() + sz(r, k_out) + row0);
+            }
+          }
+        }
+        const double err = rel_l2_bf16(h_got, h_ref);
+        std::printf("  [PASS] linear_slice %s+%s G=%d -> rel_l2=%.9f\n", cb.name, bname, g_cnt, err);
+        require(err == 0.0, std::string("linear slice mismatch for ") + cb.name + "+" + bname);
+      }
+    }
+  }
+}
+
+void check_attn_paths_and_caches(Rng& rng, const gpu::Facts& facts, cudaStream_t stream) {
+  constexpr int k_heads = 8;
+  constexpr int k_inner = k_heads * attn::head_dim;
+  constexpr int k_rows = 1280;
+  constexpr int k_active = 1152;
+  constexpr int k_reuse = k_rows - k_active;
+  constexpr int k_chunk = 128;
+
+  const std::vector<__nv_bfloat16> h_qkv = test_gpu::rand_bf16(rng, sz(k_rows, 3 * k_inner), 0.35);
+  const DeviceBuf<__nv_bfloat16> d_qkv(h_qkv);
+  const DeviceBuf<__nv_bfloat16> d_qn(test_gpu::rand_bf16(rng, sz(attn::head_dim), 0.25));
+  const DeviceBuf<__nv_bfloat16> d_kn(test_gpu::rand_bf16(rng, sz(attn::head_dim), 0.25));
+  std::vector<__nv_bfloat16> h_rope(sz(k_rows, 3 * 16 * 4));
+  for (std::size_t i = 0; i < h_rope.size(); ++i) h_rope[i] = __float2bfloat16((i % 2 == 0) ? 1.f : 0.f);
+  const DeviceBuf<__nv_bfloat16> d_rope(h_rope);
+
+  std::vector<std::int32_t> h_order(sz(k_heads, k_rows));
+  for (int h = 0; h < k_heads; ++h)
+    std::iota(h_order.begin() + sz(h, k_rows), h_order.begin() + sz(h + 1, k_rows), 0);
+  const DeviceBuf<std::int32_t> d_order(h_order);
+
+  const std::size_t stats_n = attn::chunked::stats_floats_per_slot(k_heads);
+  DeviceBuf<float> d_stats_ref(stats_n), d_stats_grp(stats_n);
+  DeviceBuf<float> d_vnext(sz(k_heads, attn::head_dim));
+  DeviceBuf<__nv_bfloat16> d_out_ref(sz(k_rows, k_inner)), d_out_grp(sz(k_rows, k_inner));
+
+  std::vector<attn::Path> paths{attn::Path::mma_int8_f16, attn::Path::mma_int8};
+  if (facts.has_fp8) paths.push_back(attn::Path::mma_fp8);
+  if (facts.has_fp4) paths.push_back(attn::Path::mma_fp4);
+
+  auto make_planar = [&](int g_heads, int h0) {
+    const int g_dim = g_heads * attn::head_dim;
+    std::vector<__nv_bfloat16> pq(sz(k_rows, g_dim)), pk(sz(k_rows, g_dim)), pv(sz(k_rows, g_dim));
+    for (int r = 0; r < k_rows; ++r) {
+      const __nv_bfloat16* row = h_qkv.data() + sz(r, 3 * k_inner);
+      std::copy_n(row + h0 * attn::head_dim, g_dim, pq.data() + sz(r, g_dim));
+      std::copy_n(row + k_inner + h0 * attn::head_dim, g_dim, pk.data() + sz(r, g_dim));
+      std::copy_n(row + 2 * k_inner + h0 * attn::head_dim, g_dim, pv.data() + sz(r, g_dim));
+    }
+    return std::tuple{DeviceBuf<__nv_bfloat16>(pq), DeviceBuf<__nv_bfloat16>(pk), DeviceBuf<__nv_bfloat16>(pv)};
+  };
+
+  for (attn::Path path : paths) {
+    const attn::Shape shape = attn::pick_shape(path, gpu::device(facts));
+    const std::size_t ws_ref_b = attn::chunked::dense_workspace_bytes(path, k_rows, k_heads, false);
+    DeviceBuf<std::byte> d_ws_ref(ws_ref_b);
+
+    plan::ReuseCache rc_ref, rc_grp;
+    DeviceBuf<std::byte> d_rslot_ref(plan::ReuseCache::slot_bytes(k_reuse, k_heads, attn::head_dim));
+    DeviceBuf<std::byte> d_rslot_grp(plan::ReuseCache::slot_bytes(k_reuse, k_heads, attn::head_dim));
+    rc_ref.prepare(1, k_reuse, k_heads, attn::head_dim, k_inner, d_rslot_ref.ptr, stream);
+    rc_grp.prepare(1, k_reuse, k_heads, attn::head_dim, k_inner, d_rslot_grp.ptr, stream);
+
+    const auto run_dense_pass = [&](int g_cnt, bool load_reuse, plan::ReuseCache& rc,
+                                    DeviceBuf<__nv_bfloat16>& d_out, DeviceBuf<float>& d_stats) {
+      const int g_heads = k_heads / g_cnt;
+      const int g_dim = g_heads * attn::head_dim;
+      const bool unaliased = g_cnt > 1;
+      DeviceBuf<std::byte> d_ws(attn::chunked::dense_workspace_bytes(path, k_rows, g_heads, unaliased));
+      __nv_bfloat16* reuse_dst = load_reuse ? nullptr : rc.acquire_store(0, stream);
+      const __nv_bfloat16* reuse_src = load_reuse ? rc.acquire_load(0, stream) : nullptr;
+      const int q_rows = load_reuse ? k_active : k_rows;
+      for (int g = 0; g < g_cnt; ++g) {
+        const int h0 = g * g_heads;
+        auto [dq, dk, dv] = make_planar(g_heads, h0);
+        float* k_mean = d_stats.ptr + std::size_t(h0) * attn::head_dim;
+        float* v_peak = d_stats.ptr + std::size_t(k_heads) * attn::head_dim + std::size_t(h0) * attn::head_dim;
+        float* v_next = d_vnext.ptr + std::size_t(h0) * attn::head_dim;
+        const auto dctx = attn::chunked::dense_begin(
+            path, k_rows, q_rows, g_heads, load_reuse, d_ws.ptr,
+            d_order.ptr + std::size_t(h0) * k_rows, d_order.ptr + std::size_t(h0) * k_rows,
+            d_qn.ptr, d_kn.ptr, d_rope.ptr, 1e-5f, d_out.ptr, k_mean, v_peak, v_next, stream,
+            unaliased, k_heads, h0);
+        for (int r0 = 0; r0 < q_rows; r0 += k_chunk) {
+          const int len = std::min(k_chunk, q_rows - r0);
+          const attn::chunked::QkvChunkView qv =
+              g_cnt == 1 ? attn::chunked::QkvChunkView::interleaved(d_qkv.ptr + sz(r0, 3 * k_inner), k_heads)
+                         : attn::chunked::QkvChunkView::planar(dq.ptr + sz(r0, g_dim), dk.ptr + sz(r0, g_dim),
+                                                               dv.ptr + sz(r0, g_dim), g_heads);
+          attn::chunked::dense_consume_chunk(dctx, qv, r0, len, stream);
+          if (reuse_dst)
+            attn::chunked::extract_reuse_kv_chunk(qv, d_kn.ptr, d_rope.ptr, 1e-5f, r0, len, k_active, k_rows,
+                                                  g_heads, reuse_dst, stream, k_heads, h0);
+        }
+        if (reuse_src) attn::chunked::dense_consume_reuse_tail(dctx, reuse_src, stream);
+        attn::chunked::dense_finish_and_run(dctx, shape, d_out.ptr + std::size_t(h0) * attn::head_dim, stream,
+                                            k_heads);
+      }
+      if (reuse_dst) rc.commit_store(0, stream);
+      if (reuse_src) rc.release_load(0, stream, false);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+    };
+
+    for (int g_cnt : {2, 4}) {
+      run_dense_pass(1, false, rc_ref, d_out_ref, d_stats_ref);
+      run_dense_pass(g_cnt, false, rc_grp, d_out_grp, d_stats_grp);
+      std::vector<__nv_bfloat16> o1(sz(k_rows, k_inner)), o2(sz(k_rows, k_inner));
+      CUDA_CHECK(cudaMemcpy(o1.data(), d_out_ref.ptr, o1.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(o2.data(), d_out_grp.ptr, o2.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+      const double e_store = rel_l2_bf16(o2, o1);
+      require(e_store == 0.0, "Dense store-step head_groups must be bit-exact");
+
+      rc_ref.begin_load_step(stream);
+      rc_grp.begin_load_step(stream);
+      run_dense_pass(1, true, rc_ref, d_out_ref, d_stats_ref);
+      run_dense_pass(g_cnt, true, rc_grp, d_out_grp, d_stats_grp);
+      o1.resize(sz(k_active, k_inner));
+      o2.resize(sz(k_active, k_inner));
+      CUDA_CHECK(cudaMemcpy(o1.data(), d_out_ref.ptr, o1.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(o2.data(), d_out_grp.ptr, o2.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+      const double e_load = rel_l2_bf16(o2, o1);
+      require(e_load == 0.0, "Dense reuse-load-step head_groups must be bit-exact");
+      std::printf("  [PASS] Dense path=%d G=%d store=%.9f reuse_load=%.9f\n", int(path), g_cnt, e_store, e_load);
+    }
+
+    if (path != attn::Path::mma_int8_f16) {
+      constexpr int k_video = 1152;
+      constexpr int k_samples = k_video / 64;
+      std::vector<std::int32_t> h_qsamples(k_samples), h_slot(k_rows, -1);
+      for (int i = 0; i < k_samples; ++i) {
+        h_qsamples[i] = i * 64;
+        h_slot[i * 64] = i;
+      }
+      const DeviceBuf<std::int32_t> d_qsamples(h_qsamples), d_slot(h_slot);
+      DeviceBuf<std::int32_t> d_qperm_ref(sz(k_heads, k_video)), d_kperm_ref(sz(k_heads, k_video));
+      DeviceBuf<std::int32_t> d_qperm_grp(sz(k_heads, k_video)), d_kperm_grp(sz(k_heads, k_video));
+      plan::ReblockCache rb_ref, rb_grp;
+      rb_ref.prepare(1, k_video, k_heads, true);
+      rb_grp.prepare(1, k_video, k_heads, true);
+
+      const auto run_spark_pass = [&](int g_cnt, bool odd, plan::ReblockCache& rb, DeviceBuf<std::int32_t>& d_qp,
+                                      DeviceBuf<std::int32_t>& d_kp, DeviceBuf<__nv_bfloat16>& d_out,
+                                      DeviceBuf<float>& d_stats) {
+        const int g_heads = k_heads / g_cnt;
+        const int g_dim = g_heads * attn::head_dim;
+        const bool unaliased = g_cnt > 1;
+        DeviceBuf<std::byte> d_ws(attn::chunked::spark_workspace_bytes(k_rows, k_video, g_heads, unaliased));
+        if (odd) rb.load_async(0, 1, d_qp.ptr, stream);
+        for (int g = 0; g < g_cnt; ++g) {
+          const int h0 = g * g_heads;
+          auto [dq, dk, dv] = make_planar(g_heads, h0);
+          float* k_mean = d_stats.ptr + std::size_t(h0) * attn::head_dim;
+          float* v_peak = d_stats.ptr + std::size_t(k_heads) * attn::head_dim + std::size_t(h0) * attn::head_dim;
+          float* v_next = d_vnext.ptr + std::size_t(h0) * attn::head_dim;
+          const auto sctx = attn::chunked::spark_begin(
+              path, k_rows, k_rows, g_heads, k_video, 0.5f, odd, odd, d_ws.ptr, d_out.ptr,
+              d_order.ptr + std::size_t(h0) * k_rows, d_qsamples.ptr, d_slot.ptr, k_samples,
+              d_qp.ptr + std::size_t(h0) * k_video, d_qp.ptr + std::size_t(h0) * k_video,
+              d_qn.ptr, d_kn.ptr, d_rope.ptr, 1e-5f, k_mean, v_peak, v_next, stream, unaliased, k_heads, h0);
+          for (int r0 = 0; r0 < k_rows; r0 += k_chunk) {
+            const int len = std::min(k_chunk, k_rows - r0);
+            const attn::chunked::QkvChunkView qv =
+                g_cnt == 1 ? attn::chunked::QkvChunkView::interleaved(d_qkv.ptr + sz(r0, 3 * k_inner), k_heads)
+                           : attn::chunked::QkvChunkView::planar(dq.ptr + sz(r0, g_dim), dk.ptr + sz(r0, g_dim),
+                                                                 dv.ptr + sz(r0, g_dim), g_heads);
+            attn::chunked::spark_consume_chunk(sctx, qv, r0, len, stream);
+          }
+          if (!odd) attn::chunked::spark_even_reblock(sctx, stream);
+          attn::chunked::spark_finish_and_run(sctx, d_out.ptr + std::size_t(h0) * attn::head_dim, stream, k_heads);
+        }
+        if (!odd) {
+          rb.store_async(0, 0, d_qp.ptr, stream);
+          rb.wait_d2h(stream);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+      };
+
+      for (int g_cnt : {2, 4}) {
+        run_spark_pass(1, false, rb_ref, d_qperm_ref, d_kperm_ref, d_out_ref, d_stats_ref);
+        run_spark_pass(g_cnt, false, rb_grp, d_qperm_grp, d_kperm_grp, d_out_grp, d_stats_grp);
+        std::vector<__nv_bfloat16> o1(sz(k_rows, k_inner)), o2(sz(k_rows, k_inner));
+        CUDA_CHECK(cudaMemcpy(o1.data(), d_out_ref.ptr, o1.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(o2.data(), d_out_grp.ptr, o2.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        const double e_even = rel_l2_bf16(o2, o1);
+        require(e_even == 0.0, "Spark even-step head_groups must be bit-exact");
+
+        run_spark_pass(1, true, rb_ref, d_qperm_ref, d_kperm_ref, d_out_ref, d_stats_ref);
+        run_spark_pass(g_cnt, true, rb_grp, d_qperm_grp, d_kperm_grp, d_out_grp, d_stats_grp);
+        CUDA_CHECK(cudaMemcpy(o1.data(), d_out_ref.ptr, o1.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(o2.data(), d_out_grp.ptr, o2.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        const double e_odd = rel_l2_bf16(o2, o1);
+        require(e_odd == 0.0, "Spark odd-step ReblockCache head_groups must be bit-exact");
+        std::printf("  [PASS] Spark path=%d G=%d even=%.9f odd=%.9f\n", int(path), g_cnt, e_even, e_odd);
+      }
+    }
+  }
+}
+
+}
+
+int main() {
+  return test_gpu::run("head_group_attn", [] {
+    test_gpu::VramScope vram;
+    const gpu::Facts facts = gpu::read(0);
+    auto stream = gpu::Stream::create(false, true);
+    Rng rng(1337);
+    check_lokr_slicing_rules();
+    check_linear_slice_parity(rng, facts, stream);
+    check_attn_paths_and_caches(rng, facts, stream);
+    vram.check_clean("head_group_attn");
+  });
+}
