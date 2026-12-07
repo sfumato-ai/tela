@@ -211,11 +211,19 @@ H3_NVFP4_HD void hadamard16(float (&v)[16]) {
   }
 }
 
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || \
+    (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1200)
+#define H3_NVFP4_SM120A 1
+#else
+#define H3_NVFP4_SM120A 0
+#endif
+
+#if H3_NVFP4_SM120A
 H3_NVFP4_HD std::uint32_t pack_e2m1x8_sm120(float v0, float v1, float v2, float v3, float v4, float v5, float v6,
                                             float v7) {
   std::uint32_t out;
-  asm("{\n"
+  asm volatile(
+      "{\n"
       ".reg .b8 b0, b1, b2, b3;\n"
       "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
       "cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
@@ -230,7 +238,8 @@ H3_NVFP4_HD std::uint32_t pack_e2m1x8_sm120(float v0, float v1, float v2, float 
 
 H3_NVFP4_HD void decode_e2m1x8_f32_sm120(std::uint32_t w, float (&out)[8]) {
   std::uint32_t h0, h1, h2, h3;
-  asm("{\n"
+  asm volatile(
+      "{\n"
       ".reg .b8 b0, b1, b2, b3;\n"
       "mov.b32 {b0, b1, b2, b3}, %4;\n"
       "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
@@ -240,12 +249,43 @@ H3_NVFP4_HD void decode_e2m1x8_f32_sm120(std::uint32_t w, float (&out)[8]) {
       "}\n"
       : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
       : "r"(w));
-  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
-  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
-  const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
-  const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&h3));
+  __half2 p0, p1, p2, p3;
+  std::memcpy(&p0, &h0, sizeof(p0));
+  std::memcpy(&p1, &h1, sizeof(p1));
+  std::memcpy(&p2, &h2, sizeof(p2));
+  std::memcpy(&p3, &h3, sizeof(p3));
+  const float2 f0 = __half22float2(p0), f1 = __half22float2(p1), f2 = __half22float2(p2), f3 = __half22float2(p3);
   out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
   out[4] = f2.x; out[5] = f2.y; out[6] = f3.x; out[7] = f3.y;
+}
+
+H3_NVFP4_HD std::uint32_t pack_and_decode_e2m1x8_sm120(float v0, float v1, float v2, float v3, float v4, float v5,
+                                                       float v6, float v7, float (&out)[8]) {
+  std::uint32_t packed, h0, h1, h2, h3;
+  asm volatile(
+      "{\n"
+      ".reg .b8 b0, b1, b2, b3;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b0, %6, %5;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b1, %8, %7;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b2, %10, %9;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b3, %12, %11;\n"
+      "mov.b32 %0, {b0, b1, b2, b3};\n"
+      "cvt.rn.f16x2.e2m1x2 %1, b0;\n"
+      "cvt.rn.f16x2.e2m1x2 %2, b1;\n"
+      "cvt.rn.f16x2.e2m1x2 %3, b2;\n"
+      "cvt.rn.f16x2.e2m1x2 %4, b3;\n"
+      "}\n"
+      : "=r"(packed), "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+      : "f"(v0), "f"(v1), "f"(v2), "f"(v3), "f"(v4), "f"(v5), "f"(v6), "f"(v7));
+  __half2 p0, p1, p2, p3;
+  std::memcpy(&p0, &h0, sizeof(p0));
+  std::memcpy(&p1, &h1, sizeof(p1));
+  std::memcpy(&p2, &h2, sizeof(p2));
+  std::memcpy(&p3, &h3, sizeof(p3));
+  const float2 f0 = __half22float2(p0), f1 = __half22float2(p1), f2 = __half22float2(p2), f3 = __half22float2(p3);
+  out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
+  out[4] = f2.x; out[5] = f2.y; out[6] = f3.x; out[7] = f3.y;
+  return packed;
 }
 #endif
 
@@ -257,7 +297,7 @@ H3_NVFP4_HD std::uint8_t choose_sf_4over6(const float (&v)[16], float blk_max, f
     const float eff = decode_ue4m3(sf) * s2;
     const float inv = eff > 0.0f ? (1.0f / eff) : 0.0f;
     float mse = 0.0f;
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if H3_NVFP4_SM120A
     const std::uint32_t w0 = pack_e2m1x8_sm120(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv,
                                                v[4] * inv, v[5] * inv, v[6] * inv, v[7] * inv);
     const std::uint32_t w1 = pack_e2m1x8_sm120(v[8] * inv, v[9] * inv, v[10] * inv, v[11] * inv,
@@ -288,7 +328,7 @@ H3_NVFP4_HD std::uint8_t choose_sf_weighted(const float (&v)[16], const float (&
     const float eff = decode_ue4m3(sf) * s2;
     const float inv = eff > 0.0f ? (1.0f / eff) : 0.0f;
     float err = 0.0f;
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if H3_NVFP4_SM120A
     const std::uint32_t w0 = pack_e2m1x8_sm120(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv,
                                                v[4] * inv, v[5] * inv, v[6] * inv, v[7] * inv);
     const std::uint32_t w1 = pack_e2m1x8_sm120(v[8] * inv, v[9] * inv, v[10] * inv, v[11] * inv,
@@ -347,3 +387,4 @@ H3_NVFP4_HD int scale_k64_count(int cols) { return (cols + k_mma_k - 1) / k_mma_
 
 #undef H3_NVFP4_HD
 #undef H3_NVFP4_UNROLL
+#undef H3_NVFP4_SM120A

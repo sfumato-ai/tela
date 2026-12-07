@@ -1506,8 +1506,9 @@ int main(int argc, char** argv) {
           linear::Gate g{d_h.as<__nv_bfloat16>(slot * h_b), d_tbl.as<float>(), n, d_rng.as<norm::Range>(), 1, 0};
           lora::branch_gate(stack, linear::Input::plain, d_x.as<__nv_bfloat16>(slot * x_b), m, k, g, d_sc.ptr, s, n);
         });
-        const double ops = 2.0 * 2.0 * double(m) * double(k_dit_rank) * double(k + n);
-        record_tc("GEMM", "lora::branch_gate(2xr32)", mtag + "x5376x7168", ops, t, "TC_BF16", ceil.tc_bf16_tf, "TF");
+        const std::size_t bytes = std::size_t(m) * (std::size_t(k) * 2 + std::size_t(n) * 4) +
+                                  2ull * std::size_t(k_dit_rank) * (std::size_t(k) + std::size_t(n)) * 2;
+        record_hbm("lora::branch_gate(2xr32)", mtag + "x5376x7168", bytes, t);
       }
 
       if (has_nvfp4) {
