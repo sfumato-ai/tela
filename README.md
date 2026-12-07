@@ -36,7 +36,7 @@ Most open-source video and image generation still lives inside Python node graph
 What ships in the binary:
 
 - **Pre-calibrated 4-bit DiT & text weights:** Universal `11.8 GB` [`MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) and [`Viggle-Remake-INT4`](https://huggingface.co/sfumato-ai/Viggle-Remake-INT4) DiTs calibrated with Full-Hessian [HSVDQuant](https://arxiv.org/abs/2610.11315) + Hadamard-[GPTQ](https://arxiv.org/abs/2210.17323), Blackwell `12.8 GB` [`MiniMax-H3-NVFP4`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4) and [`Viggle-Remake-NVFP4`](https://huggingface.co/sfumato-ai/Viggle-Remake-NVFP4) using [SmoothQuant](https://arxiv.org/abs/2211.10438) + [AWQ](https://arxiv.org/abs/2306.00978) + rank-32 [SVDQuant](https://arxiv.org/abs/2411.05007) + [Four Over Six](https://arxiv.org/abs/2512.02010), plus 4-bit [Qwen3-VL](https://huggingface.co/Qwen) 32B text encoders (`14.73 GB` universal W4A8 and `15.69 GB` direct [`Comfy-Org/MiniMax-H3`](https://huggingface.co/Comfy-Org/MiniMax-H3) NVFP4-AWQ on Blackwell).
-- **Faster than ComfyUI 0.45 across every modality:** 2.4× to 3.2× faster cold boot and faster dense INT8 inference on RTX 4090, with built-in [Spark](https://arxiv.org/abs/2611.24256) sparse attention and [TeaCache](https://arxiv.org/abs/2411.19108).
+- **Faster than ComfyUI 0.45 across every modality:** 2.7× to 4.0× faster cold boot and 1.38× to 1.60× faster dense INT8 inference on RTX 4090, plus 1.33× to 1.51× faster Calib W4A8 at 34% to 43% less VRAM, with built-in [Spark](https://arxiv.org/abs/2611.24256) sparse attention and [TeaCache](https://arxiv.org/abs/2411.19108).
 - **Zero-spill CUDA/PTX kernels:** Native Blackwell `NVFP4` and `NVFP4A8` (`sm_120`/`sm_121`) GEMMs and [SageAttention3](https://arxiv.org/abs/2505.11594)-style micro-scaled NVFP4 attention, `W4A8` Tensor Core GEMMs, [SageAttention](https://arxiv.org/abs/2410.02367) FP8/INT8, [FlashAttention-2](https://arxiv.org/abs/2307.08691), and [SpargeAttn](https://arxiv.org/abs/2502.18137) PV-Skip.
 - **6 GB to 96 GB VRAM scaling & creator controls:** Hugepage streaming down to 6 GB GPUs, flat-VRAM [MultiDiffusion](https://arxiv.org/abs/2302.08113) windowing up to 60 s+ with `--window-blend warmup`, localized video/image inpainting (`--canvas` + `--mask`), high-detail `--facefix`, reusable `--refmod` latents, multi-shot `--shots` storyboards, decoder-free [pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) DWD, and native 16.82 MP stills via [Ostris 2D Image VAE](https://huggingface.co/ostris/ostris_h3_image_vae).
 - **Zero-symlink model lookup & agent-ready serving:** Single binary (`tela render`, `tela refmod`, `tela serve`, `tela doctor`, `tela quantize`) that reads `$TELA_MODELS` (`~/.tela/models`) and falls back automatically to `$COMFYUI_MODELS` (`~/ComfyUI/models`), exposes an OpenAI-compatible `/v1/*` server with warm Qwen3-VL KV prefix cache plus thin ComfyUI nodes ([`comfyui/`](comfyui/README.md)), and renders live [Kitty Graphics](https://sw.kovidgoyal.net/kitty/graphics-protocol/) previews.
@@ -114,8 +114,8 @@ Turning on built-in Spark sparse attention adds a large extra speedup on top of 
 | Mode | DiT Size | `crush` 3 s DiT | `swap_00270` 8.71 s DiT | Wall Flicker ↓ | Cold Load (4090) |
 |---|---:|---:|---:|---:|---:|
 | **ComfyUI 0.45 INT8 Dense** | `21.0 GB` | `34.6 s` | — | — | `4.41 s` |
-| **`tela` `dit=int8` + Spark** | `21.0 GB` | **`27.9 s`** | **`116.6 s`** | `0.599` | **`1.81 s`** |
-| **`tela` `dit=w4a8` + Spark** | **`11.8 GB`** | `33.4 s` | `132.5 s` | **`0.470`** | **`1.13 s`** |
+| **`tela` `dit=int8` + Spark** | `21.0 GB` | **`25.4 s`** | **`116.6 s`** | `0.599` | **`1.66 s`** |
+| **`tela` `dit=w4a8` + Spark** | **`11.8 GB`** | **`26.9 s`** | `132.5 s` | **`0.470`** | **`1.11 s`** |
 
 ---
 
