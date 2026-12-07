@@ -383,6 +383,21 @@ tela render --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --s
   -o base_swap_facefix.mp4
 ```
 
+### 11 · Flow-Matching Samplers (`--sampler`)
+
+`tela` ships 9 Flow-Matching samplers unified in [`models/common/sampler.cu`](native/src/models/common/sampler.cu): `lcm`, `euler`, `piflow`, `res_multistep`, `er_sde`, `euler_ancestral`, `dpmpp_2m`, `dpmpp_2m_sde`, and `dpmpp_3m_sde`. All 6 Cara UGC clips below ran on RTX 4090 at `736×1312` and 22 frames with `dit=int8`, Pika 6-step `:fold`, and `seed 42`, finishing at the exact same `5.1 s` DiT time; click any preview for the full MP4 with audio.
+
+| `euler` | `er_sde` | `euler_ancestral` | `dpmpp_2m` | `dpmpp_2m_sde` | `dpmpp_3m_sde` |
+|:---:|:---:|:---:|:---:|:---:|:---:|
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr141/pr141_cara22f_euler.gif" width="125" alt="euler sampler">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr141/pr141_cara22f_euler.mp4)<br>DiT 5.1 s · Total 8.0 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr141/pr141_cara22f_er_sde.gif" width="125" alt="er_sde sampler">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr141/pr141_cara22f_er_sde.mp4)<br>DiT 5.1 s · Total 8.8 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr141/pr141_cara22f_euler_ancestral.gif" width="125" alt="euler_ancestral sampler">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr141/pr141_cara22f_euler_ancestral.mp4)<br>DiT 5.1 s · Total 8.9 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr141/pr141_cara22f_dpmpp_2m.gif" width="125" alt="dpmpp_2m sampler">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr141/pr141_cara22f_dpmpp_2m.mp4)<br>DiT 5.1 s · Total 10.1 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr141/pr141_cara22f_dpmpp_2m_sde.gif" width="125" alt="dpmpp_2m_sde sampler">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr141/pr141_cara22f_dpmpp_2m_sde.mp4)<br>DiT 5.1 s · Total 9.1 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr141/pr141_cara22f_dpmpp_3m_sde.gif" width="125" alt="dpmpp_3m_sde sampler">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr141/pr141_cara22f_dpmpp_3m_sde.mp4)<br>DiT 5.1 s · Total 8.9 s |
+
+```bash
+tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors --quant dit=int8 \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold --spark on \
+  --ref cara-face.png:0.5mp --size 736x1312 --frames 22 --audio generate --seed 42 \
+  --sampler er_sde --prompt @04_cara_bed_whisper_ugc.txt -o cara_er_sde.mp4
+```
+
 ---
 
 ## Getting Started
