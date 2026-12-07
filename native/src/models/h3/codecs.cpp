@@ -549,14 +549,11 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
   if (g.is_remake) {
     text_encoder::Clip clip;
     clip.prompt = in.prompt;
-    const bool include_video =
-        !g.guides.empty() && (window_index < 0 || window_scope_includes(g.guides[0].window_mask, window_index));
+    const bool include_video = !g.guides.empty() && window_scope_includes(g.guides[0].window_mask, window_index);
     std::vector<int> pic_indices;
     pic_indices.reserve(pics.size() + std::size_t(g.visual_refmod_count));
-    for (std::size_t si = 0; si < pics.size(); ++si) {
-      if (window_index >= 0 && !window_scope_includes(g.sheets[si].window_mask, window_index)) continue;
-      pic_indices.push_back(int(si) + 1);
-    }
+    for (std::size_t si = 0; si < pics.size(); ++si)
+      if (window_scope_includes(g.sheets[si].window_mask, window_index)) pic_indices.push_back(int(si) + 1);
     for (int rm = 0; rm < g.visual_refmod_count; ++rm) pic_indices.push_back(int(pics.size()) + rm + 1);
     clip.prefix_segments = remake_prefix_segments(g.frames, pic_indices, include_video);
     log("text_encoder", "mode=remake_text_only");
@@ -567,15 +564,12 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     return Prompt{std::move(batch.prompts[0].states), std::move(batch.prompts[0].tags)};
   }
   std::vector<Impl::PrefixSheet> fitted;
-  std::vector<std::size_t> fitted_sheet_src;
   fitted.reserve(pics.size() + (g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0));
-  fitted_sheet_src.reserve(pics.size());
   for (std::size_t i = 0; i < pics.size(); ++i) {
-    if (window_index >= 0 && !window_scope_includes(g.sheets[i].window_mask, window_index)) continue;
+    if (!window_scope_includes(g.sheets[i].window_mask, window_index)) continue;
     const int qw = g.sheets[i].vision_width > 0 ? g.sheets[i].vision_width : g.sheets[i].width;
     const int qh = g.sheets[i].vision_height > 0 ? g.sheets[i].vision_height : g.sheets[i].height;
     fitted.push_back({qw, qh, int(i) + 1, vae::fit_sheet(pics[i].rgb, pics[i].width, pics[i].height, qw, qh)});
-    fitted_sheet_src.push_back(i);
   }
   if (g.has_first_frame) {
     if (!keyframes || !keyframes->first.rgb) throw std::runtime_error("encode_prompt: first_frame pixels missing");
@@ -601,7 +595,7 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     const GuideGeometry& gg = g.guides[gi];
     const bool has_soundtrack = (v.audio != nullptr && gg.audio.cut > 0);
     const int guide_audio_idx = has_soundtrack ? ++global_audio_idx : 0;
-    if (window_index >= 0 && !window_scope_includes(gg.window_mask, window_index)) continue;
+    if (!window_scope_includes(gg.window_mask, window_index)) continue;
     int sampled_count = 0;
     if (gg.frames > 0 && v.rgb) {
       const std::size_t raw_frame_bytes = std::size_t(v.height) * v.width * 3;
@@ -634,9 +628,10 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
   std::vector<std::vector<std::uint8_t>> cur_vkeep;
   if (gazes) {
     cur_vkeep.reserve(fitted.size());
-    for (std::size_t i = 0; i < fitted.size(); ++i) {
-      if (i < fitted_sheet_src.size() && fitted_sheet_src[i] < gazes->sheets.size())
-        cur_vkeep.push_back(sheet_vlm_keep(gazes->sheets[fitted_sheet_src[i]], fitted[i].height / 32, fitted[i].width / 32));
+    for (const Impl::PrefixSheet& fs : fitted) {
+      const int src = fs.label_index - 1;
+      if (src >= 0 && std::size_t(src) < gazes->sheets.size())
+        cur_vkeep.push_back(sheet_vlm_keep(gazes->sheets[src], fs.height / 32, fs.width / 32));
       else
         cur_vkeep.emplace_back();
     }

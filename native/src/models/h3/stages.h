@@ -28,7 +28,7 @@ namespace h3::engine {
 inline constexpr int k_max_guides = 16;
 
 inline constexpr bool window_scope_includes(std::uint64_t mask, int wi) noexcept {
-  return mask == 0 || (wi >= 0 && wi < 64 && ((mask >> wi) & std::uint64_t(1)) != 0);
+  return mask == 0 || wi < 0 || (wi < 64 && ((mask >> wi) & std::uint64_t(1)) != 0);
 }
 
 struct AudioRef {

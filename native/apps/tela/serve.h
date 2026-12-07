@@ -167,8 +167,9 @@ inline std::vector<std::string> build_effective_options(
 }
 
 struct SizeSpec { bool is_wh = false; double mp = 0; std::string mp_text; int w = 0, h = 0; };
-struct SheetRef { std::filesystem::path path; double mp = 0; std::uint64_t window_mask = 0; };
-struct GuideRef { std::filesystem::path path; double mp = 0; std::uint64_t window_mask = 0; };
+struct MediaRef { std::filesystem::path path; double mp = 0; std::uint64_t window_mask = 0; };
+using SheetRef = MediaRef;
+using GuideRef = MediaRef;
 enum class RefKind : std::uint8_t { image, video, audio };
 struct ParsedRef { RefKind kind = RefKind::image; std::filesystem::path path; double mp = 0; std::uint64_t window_mask = 0; };
 
@@ -307,37 +308,24 @@ inline std::optional<RefKind> classify_media_ext(std::string_view ext) noexcept 
 
 inline std::uint64_t parse_window_scope(std::string_view text, const std::string& full_spec) {
   auto bad = [&](std::string_view reason) -> std::uint64_t {
-    throw std::runtime_error("--ref window scope ':" + std::string(text) + "' in '" + full_spec + "': " +
-                             std::string(reason));
+    throw std::runtime_error("--ref window scope ':" + std::string(text) + "' in '" + full_spec + "': " + std::string(reason));
   };
   if (text.size() < 2 || (text[0] != 'w' && text[0] != 'W'))
     return bad("expected :w<n>, :w<a>-<b>, or :w<a>,<b>");
-  std::string_view rest = text.substr(1);
   std::uint64_t mask = 0;
-  while (!rest.empty()) {
+  for (std::string_view rest = text.substr(1);;) {
     const std::size_t comma = rest.find(',');
-    const std::string_view item = comma == std::string_view::npos ? rest : rest.substr(0, comma);
-    if (item.empty()) return bad("empty window index");
+    const std::string_view item = rest.substr(0, comma);
     const std::size_t dash = item.find('-');
-    if (dash == std::string_view::npos) {
-      int idx = -1;
-      if (!read_integer(item, idx) || idx < 0 || idx >= 64)
-        return bad("window index must be an integer in 0..63");
-      mask |= (std::uint64_t(1) << idx);
-    } else {
-      if (item.find('-', dash + 1) != std::string_view::npos) return bad("malformed range");
-      int lo = -1, hi = -1;
-      if (!read_integer(item.substr(0, dash), lo) || !read_integer(item.substr(dash + 1), hi))
-        return bad("range bounds must be integers in 0..63");
-      if (lo < 0 || hi < 0 || lo >= 64 || hi >= 64 || hi < lo)
-        return bad("range must satisfy 0 <= start <= end <= 63");
-      for (int i = lo; i <= hi; ++i) mask |= (std::uint64_t(1) << i);
-    }
-    if (comma == std::string_view::npos) break;
+    int lo = -1, hi = -1;
+    const bool ok = dash == std::string_view::npos
+                        ? (read_integer(item, lo) && (hi = lo, true))
+                        : (read_integer(item.substr(0, dash), lo) && read_integer(item.substr(dash + 1), hi));
+    if (!ok || lo < 0 || hi < lo || hi >= 64) return bad("indices must satisfy 0 <= start <= end <= 63");
+    for (int i = lo; i <= hi; ++i) mask |= std::uint64_t(1) << i;
+    if (comma == std::string_view::npos) return mask;
     rest.remove_prefix(comma + 1);
-    if (rest.empty()) return bad("trailing comma");
   }
-  return mask;
 }
 
 inline ParsedRef parse_ref_spec(const std::string& spec) {
@@ -394,6 +382,14 @@ inline ParsedRef parse_ref_spec(const std::string& spec) {
   if (size) throw std::runtime_error("--ref audio does not take a :<size> suffix, got '" + spec + "'");
   if (window_mask != 0) throw std::runtime_error("--ref audio does not take a :w<spec> suffix, got '" + spec + "'");
   return {RefKind::audio, path, 0, 0};
+}
+
+inline void append_ref(const std::string& spec, std::vector<SheetRef>& sheets, std::vector<GuideRef>& guides,
+                       std::filesystem::path& audio) {
+  const ParsedRef ref = parse_ref_spec(spec);
+  if (ref.kind == RefKind::image) sheets.push_back({ref.path, ref.mp, ref.window_mask});
+  else if (ref.kind == RefKind::video) guides.push_back({ref.path, ref.mp, ref.window_mask});
+  else audio = ref.path;
 }
 
 inline void apply_size_spec(const std::string& value, int& width, int& height, std::vector<std::string>& options,
@@ -475,6 +471,16 @@ inline std::vector<engine::Clip> read_clips_parallel(std::span<const GuideRef> g
   return out;
 }
 
+inline std::vector<h3_picture> make_sheet_views(std::span<const engine::Picture> pics,
+                                                std::span<const SheetRef> refs) {
+  std::vector<h3_picture> views;
+  views.reserve(pics.size());
+  for (std::size_t i = 0; i < pics.size(); ++i)
+    views.push_back({pics[i].rgb.data(), pics[i].width, pics[i].height,
+                     i < refs.size() ? refs[i].mp : 0.0, i < refs.size() ? refs[i].window_mask : 0});
+  return views;
+}
+
 inline std::vector<h3_video> make_guide_views(std::span<const engine::Clip> clips,
                                               std::span<const GuideRef> refs = {}) {
   std::vector<h3_video> views;
@@ -501,12 +507,7 @@ struct ParsedRefs {
 
 inline ParsedRefs parse_refs(const std::vector<std::string>& refs) {
   ParsedRefs out;
-  for (const std::string& spec : refs) {
-    const ParsedRef ref = parse_ref_spec(spec);
-    if (ref.kind == RefKind::image) out.sheets.push_back({ref.path, ref.mp, ref.window_mask});
-    else if (ref.kind == RefKind::video) out.guides.push_back({ref.path, ref.mp, ref.window_mask});
-    else out.audio = ref.path;
-  }
+  for (const std::string& spec : refs) append_ref(spec, out.sheets, out.guides, out.audio);
   return out;
 }
 
@@ -522,11 +523,8 @@ inline LoadedRefs load_render_refs(const ParsedRefs& refs, int frames) {
   try {
     LoadedRefs out;
     out.sheets.reserve(refs.sheets.size());
-    out.sheet_views.reserve(refs.sheets.size());
     for (const SheetRef& s : refs.sheets) out.sheets.push_back(engine::read_picture(s.path));
-    for (std::size_t i = 0; i < refs.sheets.size(); ++i)
-      out.sheet_views.push_back({out.sheets[i].rgb.data(), out.sheets[i].width, out.sheets[i].height, refs.sheets[i].mp,
-                                 refs.sheets[i].window_mask});
+    out.sheet_views = make_sheet_views(out.sheets, refs.sheets);
     const int max_clip_frames = frames > 0 ? frames + 32 : 0;
     out.clips = read_clips_parallel(refs.guides, max_clip_frames);
     out.guide_views = make_guide_views(out.clips, refs.guides);
