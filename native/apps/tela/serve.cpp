@@ -185,23 +185,6 @@ std::pair<std::uint64_t, std::uint64_t> query_vram_mb(int device) {
   return {std::uint64_t(free_b >> 20), std::uint64_t(total_b >> 20)};
 }
 
-struct ParsedRefs {
-  std::vector<SheetRef> sheets;
-  std::vector<GuideRef> guides;
-  fs::path audio;
-};
-
-ParsedRefs parse_refs(const std::vector<std::string>& refs) {
-  ParsedRefs out;
-  for (const std::string& spec : refs) {
-    const ParsedRef ref = parse_ref_spec(spec);
-    if (ref.kind == RefKind::image) out.sheets.push_back({ref.path, ref.mp});
-    else if (ref.kind == RefKind::video) out.guides.push_back({ref.path, ref.mp});
-    else out.audio = ref.path;
-  }
-  return out;
-}
-
 void relay_progress(void* ctx, const h3_progress_event* ev) {
   if (!ctx || !ev) return;
   const auto* fn = static_cast<const ProgressFn*>(ctx);
@@ -280,20 +263,11 @@ RenderResult execute_render(ServerState& st, const RenderJob& job, const Progres
   }
 
   const auto io_in_t0 = Clock::now();
-  std::vector<engine::Picture> sheet_imgs;
-  std::vector<h3_picture> sheet_views;
-  sheet_imgs.reserve(refs.sheets.size()), sheet_views.reserve(refs.sheets.size());
-  for (const SheetRef& s : refs.sheets) sheet_imgs.push_back(engine::read_picture(s.path));
-  for (std::size_t i = 0; i < refs.sheets.size(); ++i)
-    sheet_views.push_back({sheet_imgs[i].rgb.data(), sheet_imgs[i].width, sheet_imgs[i].height, refs.sheets[i].mp});
-  const int max_clip_frames = frames > 0 ? frames + 32 : 0;
-  const std::vector<engine::Clip> clips = read_clips_parallel(refs.guides, max_clip_frames);
-  const std::vector<h3_video> guide_views = make_guide_views(clips, refs.guides);
-  const engine::Pcm sound = refs.audio.empty() ? engine::Pcm{} : engine::read_pcm(refs.audio);
+  const LoadedRefs loaded = load_render_refs(refs, frames);
   const double io_in_ms = since_ms(io_in_t0);
 
-  const h3_inputs inputs = build_inputs(guide_views, sheet_views, job.prompt, !refs.audio.empty(), sound,
-                                        width, height, frames, job.seed, job.prompt_neg, job.cfg);
+  const h3_inputs inputs = build_inputs(loaded.guide_views, loaded.sheet_views, job.prompt, !refs.audio.empty(),
+                                        loaded.sound, width, height, frames, job.seed, job.prompt_neg, job.cfg);
 
   OwnedOutput owned;
   double dit_ms = 0;
@@ -455,7 +429,7 @@ int serve(const ServeConfig& cfg) {
                                    ? parse::clean_gpu_name(props.name)
                                    : "CUDA GPU";
 
-  const std::string explicit_models = find_option_value(open_options, "models");
+  const std::string explicit_models = find_option_value(st.policy.global_options, "models");
   const fs::path models_dir = parse::resolve_models_dir(explicit_models);
   st.model_roots = parse::model_search_roots(explicit_models);
   const std::string active_model = !st.policy.startup_checkpoint.empty()
@@ -479,7 +453,7 @@ int serve(const ServeConfig& cfg) {
   backend.default_model = active_model;
   backend.models_dir = models_dir;
   backend.model_roots = st.model_roots;
-  backend.preload_codecs = serves_preloaded_codecs(cfg.engine_options);
+  backend.preload_codecs = serves_preloaded_codecs(st.policy.global_options);
   backend.resolve_spec = [startup_spec, default_model = active_model,
                           roots = st.model_roots](std::string_view model) -> std::optional<engine::ModelSpec> {
     const std::string low = ascii_lower(model);

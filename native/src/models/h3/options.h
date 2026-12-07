@@ -56,6 +56,7 @@ struct Options : engine::Options {
   bool has_explicit_audio_mode = false;
   bool has_explicit_knots = false;
   bool has_explicit_video_vae = false;
+  bool has_explicit_video_vae_decode = false;
   bool has_explicit_image_vae = false;
   bool has_explicit_text_precision = false;
   plan::Settings attention;

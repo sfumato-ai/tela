@@ -104,6 +104,7 @@ void apply_pair(Options& opts, std::string_view pair, bool& has_loras) {
     return;
   }
   if (norm == "preset") {
+    opts.history.push_back({OptionEvent::Kind::preset_begin, {}});
     for (const auto& [line, p] : read_preset_lines(value)) {
       try {
         apply_pair(opts, p, has_loras);
@@ -111,10 +112,13 @@ void apply_pair(Options& opts, std::string_view pair, bool& has_loras) {
         throw std::runtime_error(std::string(value) + ":" + std::to_string(line) + ": " + error.what());
       }
     }
+    opts.history.push_back({OptionEvent::Kind::preset_end, {}});
     return;
   }
-  if (apply_option(opts, norm, value, has_loras)) return;
-  opts.extra.push_back(has_eq ? (norm + "=" + std::string(value)) : std::move(norm));
+  const bool handled = apply_option(opts, norm, value, has_loras);
+  std::string raw = has_eq ? (norm + "=" + std::string(value)) : std::move(norm);
+  opts.history.push_back({OptionEvent::Kind::pair, handled ? std::move(raw) : raw});
+  if (!handled) opts.extra.push_back(std::move(raw));
 }
 
 }
@@ -269,6 +273,7 @@ void apply_env_defaults(Options& opts) {
 }
 
 Options parse(std::span<const std::string_view> pairs, Options base) {
+  if (!pairs.empty() && !base.history.empty()) base.history.push_back({OptionEvent::Kind::call_break, {}});
   bool has_loras = false;
   for (const std::string_view pair : pairs) apply_pair(base, pair, has_loras);
   return base;

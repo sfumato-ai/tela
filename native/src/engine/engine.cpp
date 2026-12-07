@@ -75,6 +75,15 @@ fs::path resolve_checkpoint(const Options& opts, const Family* prefer_family) {
   throw std::runtime_error("the checkpoint is not set (--checkpoint, or a preset that names it)");
 }
 
+void sync_resolved_checkpoint(Options& opts, const fs::path& raw_ckpt) {
+  if (opts.checkpoint.empty() || opts.checkpoint == raw_ckpt) return;
+  const std::string resolved = "checkpoint=" + opts.checkpoint.string();
+  if (raw_ckpt.empty()) { opts.history.push_back({OptionEvent::Kind::pair, resolved}); return; }
+  const std::string raw = "checkpoint=" + raw_ckpt.string();
+  for (std::size_t i = opts.history.size(); i-- > 0 && opts.history[i].kind != OptionEvent::Kind::call_break;)
+    if (opts.history[i].kind == OptionEvent::Kind::pair && opts.history[i].text == raw) opts.history[i].text = resolved;
+}
+
 void select_device(int device) {
   verify_device_select(cudaSetDevice(device), device, "cudaSetDevice", __FILE__, __LINE__);
 }
@@ -200,7 +209,9 @@ h3_engine* open(const char* const* options, int count, h3_progress_fn fn, void* 
 void set(h3_engine& e, const char* const* options, int count) {
   Options next = parse_with_auto_preset(options, count, e.options, true);
   try {
+    const fs::path raw_ckpt = next.checkpoint;
     next.checkpoint = resolve_checkpoint(next, e.family);
+    sync_resolved_checkpoint(next, raw_ckpt);
     check_file(next.checkpoint, "checkpoint");
   } catch (...) {
     if (!e.family) rethrow_if_extra_invalid(next);

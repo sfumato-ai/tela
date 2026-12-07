@@ -114,7 +114,7 @@ void apply_h3_quant(Options& options, std::string_view value) {
         {"int4", vae::DecodePrecision::int4},
     };
     options.vae_decode_precision = named("quant", value, k_dec, type);
-    options.video_vae_decode = k_vae_int8_file;
+    if (!options.has_explicit_video_vae_decode) options.video_vae_decode = k_vae_int8_file;
   } else if (part == "text") {
     apply_text_quant(options, value, type);
   } else {
@@ -219,6 +219,7 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.has_explicit_video_vae = true;
   } else if (key == "video-vae-decode") {
     set_path(options.video_vae_decode, key, value);
+    options.has_explicit_video_vae_decode = true;
     if (options.vae_decode_precision == vae::DecodePrecision::int4)
       options.vae_decode_precision = vae::DecodePrecision::int8;
   } else if (key == "image-vae") {
@@ -355,8 +356,10 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
     for (std::size_t i = extra_before; i < options.extra.size(); ++i) apply_h3_extra(options, options.extra[i], state);
     const bool pushed_extra = options.extra.size() > extra_before;
     options.extra.resize(extra_before);
-    if (norm == "checkpoint" && !prev_ckpt.empty() && options.checkpoint != prev_ckpt && !state.has_knots)
+    if (norm == "checkpoint" && !prev_ckpt.empty() && options.checkpoint != prev_ckpt && !state.has_knots) {
       options.pack.knots.clear();
+      if (options.steps == 0) options.has_explicit_knots = false;
+    }
     else if (norm == "quant" && !pushed_extra && ascii_lower(value).starts_with("text="))
       apply_text_quant(options, value, options.text_quant);
     else if (norm == "sampler")
@@ -485,21 +488,20 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
 
 Options parse(const engine::Options& common) {
   Options opts;
-  static_cast<engine::Options&>(opts) = common;
-  opts.extra.clear();
-  if (!common.has_explicit_text_encoder) opts.text_encoder = k_text_int8_file;
-  if (!common.has_explicit_sampler) opts.sampler_name = "lcm";
-  if (common.has_explicit_megapixels) opts.pack.megapixels = common.megapixels;
-  if (common.has_explicit_text_quant || !common.text_quant.empty())
-    apply_text_quant(opts, "text=" + common.text_quant, ascii_lower(common.text_quant));
-
   ParseState state;
-  for (const std::string& raw : common.extra) apply_h3_extra(opts, raw, state);
-  if (common.has_explicit_sampler) apply_sampler(opts, "sampler", common.sampler_name, state);
-  if (common.steps > 0) {
-    opts.pack.knots.clear();
-    opts.has_explicit_knots = true;
+  bool saved_has_knots = false;
+  for (const engine::OptionEvent& ev : common.history) {
+    if (ev.kind == engine::OptionEvent::Kind::call_break) state = {};
+    else if (ev.kind == engine::OptionEvent::Kind::preset_begin) saved_has_knots = state.has_knots;
+    else if (ev.kind == engine::OptionEvent::Kind::preset_end) state.has_knots = saved_has_knots;
+    else apply_h3_pair(opts, ev.text, state);
   }
+  opts.has_reset = common.has_reset;
+  if (!common.checkpoint.empty()) opts.checkpoint = common.checkpoint;
+  if (!common.has_explicit_models && !common.models.empty()) opts.models = common.models;
+  if (!common.has_explicit_vram_budget && common.vram_budget_bytes != 0) opts.vram_budget_bytes = common.vram_budget_bytes;
+  if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;
+  if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
   return opts;
 }
 

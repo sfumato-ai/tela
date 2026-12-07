@@ -528,11 +528,6 @@ class H3Pipeline final : public engine::Pipeline {
                  h3_progress_fn fn, void* ctx) override {
     const auto start = Clock::now();
     model::Options next = model::parse(common);
-    if (configured_ && !prev_checkpoint_.empty() && next.checkpoint != prev_checkpoint_ &&
-        next.pack.knots == prev_raw_knots_) {
-      next.pack.knots.clear();
-    }
-    const std::vector<float> next_raw_knots = next.pack.knots;
     next = resolve_h3_options(std::move(next));
 
     const gpu::Profile profile = model::pick_profile(gpu::read(next.device), next);
@@ -546,6 +541,8 @@ class H3Pipeline final : public engine::Pipeline {
     const bool is_reload =
         first_configure ||
         model::needs_weight_reload(is_ready_, options_, next, model_.profile.precision, profile.precision, cur_eff, next_eff);
+    if (!is_reload)
+      model::apply_pdd_defaults(next, model_.weights.pdd_steps, model_.weights.pdd_sigmas, model_.weights.has_audio);
     const bool is_rebranch = !first_configure &&
                              !same_loras(loras_with(next_eff, lora::Apply::branch), loras_with(cur_eff, lora::Apply::branch));
     const bool is_replan = first_configure || !(effective_attention(next) == effective_attention(options_));
@@ -597,8 +594,6 @@ class H3Pipeline final : public engine::Pipeline {
         ensure_codecs();
       }
       configured_ = true;
-      prev_checkpoint_ = common.checkpoint;
-      prev_raw_knots_ = next_raw_knots;
       if (first_configure && options_.preview != engine::PreviewMode::on && !fn)
         write_banner(since_ms(start) / 1000.0);
     } catch (...) {
@@ -1448,8 +1443,6 @@ class H3Pipeline final : public engine::Pipeline {
   int active_prompt_frames_ = 0;
   cudaStream_t active_stream_ = nullptr;
   std::string gpu_name_;
-  fs::path prev_checkpoint_;
-  std::vector<float> prev_raw_knots_;
   bool configured_ = false;
   bool is_ready_ = false;
 };

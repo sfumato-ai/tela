@@ -17,6 +17,12 @@ namespace h3::engine {
 
 enum class PreviewMode : std::uint8_t { auto_, on, off };
 
+struct OptionEvent {
+  enum class Kind : std::uint8_t { pair, call_break, preset_begin, preset_end };
+  Kind kind = Kind::pair;
+  std::string text;
+};
+
 struct Options {
   std::filesystem::path checkpoint;
   std::filesystem::path models;
@@ -43,6 +49,7 @@ struct Options {
   gpu::Overrides overrides;
   std::string text_quant;
   std::vector<std::string> extra;
+  std::vector<OptionEvent> history;
   bool has_reset = false;
   bool has_explicit_models = false;
   bool has_explicit_vram_budget = false;

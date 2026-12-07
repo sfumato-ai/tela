@@ -120,37 +120,41 @@ struct ServeOptionPolicy {
   std::string startup_family;
 };
 
+inline bool has_option_key(std::span<const std::string> opts, std::string_view key) {
+  return std::any_of(opts.begin(), opts.end(), [&](const std::string& o) {
+    return parse::split_pair(o, true).key == key;
+  });
+}
+
 inline void partition_startup_options(std::span<const std::string> engine_options, ServeOptionPolicy& policy) {
   policy.global_options.clear();
   policy.startup_family_options.clear();
-  bool has_preload = false;
-  std::vector<std::string_view> views;
-  views.reserve(engine_options.size());
-  for (const std::string& o : engine_options) views.emplace_back(o);
+  std::vector<std::string_view> views(engine_options.begin(), engine_options.end());
   const engine::Options parsed = engine::parse(views);
   policy.startup_family_options = parsed.extra;
 
-  for (const std::string& o : engine_options) {
-    const auto [k, v, has_eq] = parse::split_pair(o, true);
-    if (k == "checkpoint" || k == "preset" || k == "reset") continue;
-    if (!engine::is_engine_option_key(k)) continue;
-    if (k == "preload-codecs") has_preload = true;
+  for (const engine::OptionEvent& ev : parsed.history) {
+    if (ev.kind != engine::OptionEvent::Kind::pair) continue;
+    const auto [k, v, has_eq] = parse::split_pair(ev.text, true);
+    if (k == "checkpoint" || !engine::is_engine_option_key(k)) continue;
     if (k == "quant" && has_eq) {
       const std::string part = ascii_lower(v.substr(0, v.find('=')));
       if (part != "dit" && part != "attn" && part != "attn-dense" && part != "attn-sparse" && part != "text")
         continue;
     }
     if (k == "lora" && has_eq && ascii_lower(v).ends_with(":ref")) continue;
-    policy.global_options.push_back(o);
+    policy.global_options.push_back(ev.text);
   }
-  if (!has_preload) policy.global_options.insert(policy.global_options.begin(), "preload-codecs=on");
+  if (!parsed.has_explicit_preload_codecs)
+    policy.global_options.insert(policy.global_options.begin(), "preload-codecs=on");
 }
 
 inline std::vector<std::string> build_effective_options(
     const ServeOptionPolicy& policy, const std::string& resolved_ckpt, const std::string& target_family,
     std::span<const std::string> job_opts) {
   std::vector<std::string> eff = policy.global_options;
-  if (!resolved_ckpt.empty()) eff.push_back("checkpoint=" + resolved_ckpt);
+  const bool has_job_ckpt = has_option_key(job_opts, "checkpoint");
+  if (!resolved_ckpt.empty() && !has_job_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
   if (!target_family.empty() && target_family == policy.startup_family) {
     eff.insert(eff.end(), policy.startup_family_options.begin(), policy.startup_family_options.end());
   }
@@ -158,6 +162,7 @@ inline std::vector<std::string> build_effective_options(
     if (parse::split_pair(o, true).key == "checkpoint") continue;
     eff.push_back(o);
   }
+  if (!resolved_ckpt.empty() && has_job_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
   return eff;
 }
 
@@ -434,6 +439,51 @@ inline std::vector<h3_video> make_guide_views(std::span<const engine::Clip> clip
     });
   }
   return views;
+}
+
+struct ParsedRefs {
+  std::vector<SheetRef> sheets;
+  std::vector<GuideRef> guides;
+  std::filesystem::path audio;
+};
+
+inline ParsedRefs parse_refs(const std::vector<std::string>& refs) {
+  ParsedRefs out;
+  for (const std::string& spec : refs) {
+    const ParsedRef ref = parse_ref_spec(spec);
+    if (ref.kind == RefKind::image) out.sheets.push_back({ref.path, ref.mp});
+    else if (ref.kind == RefKind::video) out.guides.push_back({ref.path, ref.mp});
+    else out.audio = ref.path;
+  }
+  return out;
+}
+
+struct LoadedRefs {
+  std::vector<engine::Picture> sheets;
+  std::vector<h3_picture> sheet_views;
+  std::vector<engine::Clip> clips;
+  std::vector<h3_video> guide_views;
+  engine::Pcm sound;
+};
+
+inline LoadedRefs load_render_refs(const ParsedRefs& refs, int frames) {
+  try {
+    LoadedRefs out;
+    out.sheets.reserve(refs.sheets.size());
+    out.sheet_views.reserve(refs.sheets.size());
+    for (const SheetRef& s : refs.sheets) out.sheets.push_back(engine::read_picture(s.path));
+    for (std::size_t i = 0; i < refs.sheets.size(); ++i)
+      out.sheet_views.push_back({out.sheets[i].rgb.data(), out.sheets[i].width, out.sheets[i].height, refs.sheets[i].mp});
+    const int max_clip_frames = frames > 0 ? frames + 32 : 0;
+    out.clips = read_clips_parallel(refs.guides, max_clip_frames);
+    out.guide_views = make_guide_views(out.clips, refs.guides);
+    if (!refs.audio.empty()) out.sound = engine::read_pcm(refs.audio);
+    return out;
+  } catch (const BadRequest&) {
+    throw;
+  } catch (const std::exception& e) {
+    throw BadRequest(e.what(), "refs");
+  }
 }
 
 inline h3_inputs build_inputs(std::span<const h3_video> guide_views, std::span<const h3_picture> sheet_views,
@@ -1060,6 +1110,8 @@ inline void apply_model_field(const std::string& model, std::string_view default
   const std::string low = ascii_lower(model);
   if (model.empty() || low == "default" || low == "tela" || model == default_model) {
     job.model = std::string(default_model.empty() ? std::string_view("tela") : default_model);
+    if (!model.empty() && model == default_model && has_option_key(job.options, "preset"))
+      job.options.push_back("checkpoint=" + job.model);
     return;
   }
   const std::string resolved = resolve_model_name(model_roots, model);
@@ -1086,6 +1138,18 @@ inline void parse_form_scalar(const std::string& name, const std::string& val, n
   } else if (name == "gpu_limit") {
     try { j[name] = parse::gpu_limit("gpu_limit", val); }
     catch (const std::exception& e) { throw BadRequest(e.what(), "gpu_limit"); }
+  } else if (name == "options" || name == "options[]") {
+    if (!j.contains("options") || !j["options"].is_array()) j["options"] = nlohmann::json::array();
+    const std::string_view sv = parse::trim(val);
+    if (!sv.empty() && sv.front() == '[') {
+      nlohmann::json arr;
+      try { arr = nlohmann::json::parse(sv); }
+      catch (const std::exception& e) { throw BadRequest(std::string("invalid JSON in 'options': ") + e.what(), "options"); }
+      if (!arr.is_array()) throw BadRequest("'options' must be an array of strings", "options");
+      for (const auto& item : arr) j["options"].push_back(item);
+    } else if (!val.empty()) {
+      j["options"].push_back(val);
+    }
   } else {
     j[name] = val;
   }
@@ -1379,12 +1443,24 @@ class ApiRouter {
 
   void populate_job_common(const detail::JsonReader& r, std::span<const std::filesystem::path> uploaded_refs,
                            const std::string& mask_path, std::span<const parse::ModelRoot> roots,
-                           RenderJob& job) const {
+                           RenderJob& job, bool is_image_edit = false) const {
     job.prompt = r.req_str("prompt", "string");
     detail::parse_common_sampling(r, job);
     detail::parse_media_fields(r, job);
     for (const auto& p : uploaded_refs) job.refs.push_back(p.string());
-    if (!mask_path.empty()) job.options.push_back("ref_mask=" + mask_path);
+    if (!mask_path.empty()) {
+      const bool has_canvas = has_option_key(job.options, "canvas");
+      if (is_image_edit) {
+        if (!has_canvas && !job.refs.empty()) {
+          const std::size_t idx = !uploaded_refs.empty() ? (job.refs.size() - uploaded_refs.size()) : 0;
+          job.options.push_back("canvas=" + parse_ref_spec(job.refs[idx]).path.string());
+          job.refs.erase(job.refs.begin() + static_cast<std::ptrdiff_t>(idx));
+        }
+        job.options.push_back("mask=" + mask_path);
+      } else {
+        job.options.push_back((has_canvas ? "mask=" : "ref_mask=") + mask_path);
+      }
+    }
     detail::apply_model_field(r.opt_str("model", "a model name").value_or(""), backend_.default_model, roots, job);
   }
 
@@ -1406,8 +1482,8 @@ class ApiRouter {
     else if (out_fmt != "png") throw BadRequest("'output_format' must be png, jpeg, or webp", "output_format");
 
     RenderJob job;
-    populate_job_common(r, uploaded_refs, mask_path, active_model_roots(), job);
-    if (require_image && job.refs.empty())
+    populate_job_common(r, uploaded_refs, mask_path, active_model_roots(), job, require_image);
+    if (require_image && job.refs.empty() && !has_option_key(job.options, "canvas"))
       throw BadRequest("at least one 'image' or 'ref' is required for edits", "image");
     job.frames = 1;
     detail::validate_job_geometry(job);

@@ -324,12 +324,15 @@ void test_openai_router() {
     const cli::HttpResponse res_mp = router.dispatch(
         make_req("POST", "/v1/images/edits", mp_body, "multipart/form-data; boundary=" + b));
     check::require(res_mp.status == 200, "images/edits multipart 200");
-    check::require(last_job.refs.size() == 1 && !fs::exists(last_job.refs[0]),
-                   "images/edits multipart uploads image and cleans up");
-    const bool has_mask = std::any_of(last_job.options.begin(), last_job.options.end(),
-                                      [](const std::string& o) { return o.starts_with("ref_mask="); });
+    std::string mp_canvas, mp_mask;
+    for (const std::string& o : last_job.options) {
+      if (o.starts_with("canvas=")) mp_canvas = o.substr(7);
+      if (o.starts_with("mask=")) mp_mask = o.substr(5);
+    }
     const bool has_mp_gl = std::find(last_job.options.begin(), last_job.options.end(), "gpu_limit=55") != last_job.options.end();
-    check::require(has_mask && has_mp_gl, "images/edits multipart forwards mask and gpu_limit");
+    check::require(last_job.refs.empty() && !mp_canvas.empty() && !mp_mask.empty() &&
+                       !fs::exists(mp_canvas) && !fs::exists(mp_mask) && has_mp_gl,
+                   "images/edits multipart wires image+mask to inpaint canvas+mask, cleans up temps, and forwards gpu_limit");
 
     const std::string mp_bad_gl =
         "--" + b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nx\r\n" +
