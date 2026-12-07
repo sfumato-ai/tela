@@ -37,6 +37,8 @@ struct Buffers {
   std::uint16_t* keys = nullptr;
   std::int32_t* key_count = nullptr;
   std::uint32_t* unrouted = nullptr;
+  std::byte* split_scratch = nullptr;
+  std::size_t split_scratch_bytes = 0;
   std::size_t bytes = 0;
 };
 

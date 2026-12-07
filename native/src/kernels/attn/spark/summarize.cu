@@ -13,7 +13,8 @@ constexpr int vt_stride = tile / 4 + 1;  // 17 uint32 words/channel: bank-confli
 template <bool is_qkv, bool is_fp8_v, bool fuse_pool>
 __global__ void __launch_bounds__(threads)
     quantize_summarize_kv_kernel(const Source src, Buffers b, const std::int32_t* key_permutation,
-                                 const std::int32_t* order, int rows, int tiles, int padded, int video_tokens) {
+                                 const std::int32_t* order, int rows, int tiles, int padded, int video_tokens,
+                                 int heads) {
   __shared__ __align__(16) union {
     __nv_bfloat16 bf16[tile * head_dim];
     uint32_t vt[head_dim * vt_stride];
@@ -21,7 +22,9 @@ __global__ void __launch_bounds__(threads)
   __shared__ SummaryScratch sc;
   h3::kernels::pdl_wait();
 
-  const int kb = blockIdx.x, h = blockIdx.y;
+  const int h = int(blockIdx.y) * 8 + (int(blockIdx.x) & 7);
+  const int kb = int(blockIdx.z) * tile + (int(blockIdx.x) >> 3);
+  if (h >= heads || kb >= tiles) return;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int t0 = kb * tile, len = min(tile, rows - t0);
 
@@ -49,7 +52,7 @@ __global__ void __launch_bounds__(threads)
         packed = pack_bf16x4(x);
         unpack_bf16x4(packed, x);
       } else {
-        packed = *reinterpret_cast<const uint2*>(src.k + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
+        packed = l2::load_u32x2_cs(src.k + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
         unpack_bf16x4(packed, x);
       }
       *reinterpret_cast<uint2*>(smem.bf16 + s * head_dim + 4 * lane) = packed;
@@ -62,11 +65,11 @@ __global__ void __launch_bounds__(threads)
       const float scale = fmaxf(a / 127.0f, 1e-8f);
       if (lane == 0) b.k_scale[k_first + p] = make_float2(scale, 0.f);
       const float inv = 1.f / scale;
-      *reinterpret_cast<uint32_t*>(b.k + (k_first + p) * head_dim + permute_dim(4 * lane)) =
-          pack_clamped_s8x4(diff[0], diff[1], diff[2], diff[3], inv);
+      l2::store_u32_cs(b.k + (k_first + p) * head_dim + permute_dim(4 * lane),
+                       pack_clamped_s8x4(diff[0], diff[1], diff[2], diff[3], inv));
     } else {
       if (lane == 0) b.k_scale[k_first + p] = make_float2(0.f, k_neg);
-      *reinterpret_cast<uint32_t*>(b.k + (k_first + p) * head_dim + permute_dim(4 * lane)) = 0u;
+      l2::store_u32_cs(b.k + (k_first + p) * head_dim + permute_dim(4 * lane), 0u);
     }
   }
   __syncthreads();
@@ -94,7 +97,7 @@ __global__ void __launch_bounds__(threads)
   for (int i = warp; i < len; i += warps) {
     const int e = sc.e_row[i];
     *reinterpret_cast<uint2*>(smem.bf16 + i * head_dim + 4 * lane) =
-        *reinterpret_cast<const uint2*>(src.v + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
+        l2::load_u32x2_cs(src.v + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
   }
   __syncthreads();
 
@@ -154,8 +157,11 @@ __global__ void __launch_bounds__(threads)
 template <bool is_qkv, bool is_fp8_v, bool fuse_pool>
 void launch_summarize(const Source& src, const Dims& dims, const std::int32_t* key_permutation,
                       const std::int32_t* order, const Buffers& b, cudaStream_t stream) {
-  quantize_summarize_kv_kernel<is_qkv, is_fp8_v, fuse_pool><<<dim3(dims.tiles, dims.heads), threads, 0, stream>>>(
-      src, b, key_permutation, order, dims.rows, dims.tiles, dims.padded, dims.video_tokens);
+  const int h_groups = (dims.heads + 7) / 8;
+  const int t_groups = (dims.tiles + tile - 1) / tile;
+  quantize_summarize_kv_kernel<is_qkv, is_fp8_v, fuse_pool>
+      <<<dim3(8 * tile, h_groups, t_groups), threads, 0, stream>>>(
+          src, b, key_permutation, order, dims.rows, dims.tiles, dims.padded, dims.video_tokens, dims.heads);
   CUDA_CHECK(cudaGetLastError());
 }
 

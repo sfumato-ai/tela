@@ -87,11 +87,15 @@ struct PvFp8 {
     pack_half(t, 0, qs, ref0, ref1, pa0, sum);
 
     const uint32_t v_lo = v + swizzle64(lane & 7, (lane >> 3) & 1);
-    uint32_t b[2];
+    const uint32_t v_hi = v_lo ^ 32u;
+    uint32_t b[2][2];
+    ldsm2(b[0], v_lo);
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) {
-      ldsm2(b, v_lo + uint32_t(nt * 8 * tile));
-      mma_e4m3_f16(o16[nt], pa0, b[0], b[1]);
+      const int cur = nt & 1;
+      if (nt + 1 < 16) ldsm2(b[cur ^ 1], v_lo + uint32_t((nt + 1) * 8 * tile));
+      else ldsm2(b[cur ^ 1], v_hi);
+      mma_e4m3_f16(o16[nt], pa0, b[cur][0], b[cur][1]);
       if (nt < 8 && (nt & 1) == 0) {
         const int j = nt >> 1;
         const float v0 = ex2(fmaf(t[4 + j][0], qs[0], ref0));
@@ -116,11 +120,11 @@ struct PvFp8 {
     }
     l[0] += sum[0];
     l[1] += sum[1];
-    const uint32_t v_hi = v_lo ^ 32u;
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) {
-      ldsm2(b, v_hi + uint32_t(nt * 8 * tile));
-      mma_e4m3_f16(o16[nt], pa1, b[0], b[1]);
+      const int cur = nt & 1;
+      if (nt + 1 < 16) ldsm2(b[cur ^ 1], v_hi + uint32_t((nt + 1) * 8 * tile));
+      mma_e4m3_f16(o16[nt], pa1, b[cur][0], b[cur][1]);
     }
   }
 
@@ -217,19 +221,20 @@ struct PvInt8 {
     const uint32_t v_lo = v + swizzle64(lane & 7, (lane >> 3) & 1);
     const uint32_t v_hi = v_lo ^ 32u;
     const int vp_off = 2 * (lane & 3);
+    uint32_t b0[2], b1[2];
+    ldsm2(b0, v_lo);
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) {
-      uint32_t b[2];
       int d[4] = {0, 0, 0, 0};
-      ldsm2(b, v_lo + uint32_t(nt * 8 * tile));
-      mma_u8s8(d, pa0, b[0], b[1]);
-      ldsm2(b, v_hi + uint32_t(nt * 8 * tile));
-      mma_u8s8(d, pa1, b[0], b[1]);
+      ldsm2(b1, v_hi + uint32_t(nt * 8 * tile));
+      mma_u8s8(d, pa0, b0[0], b0[1]);
+      if (nt + 1 < 16) ldsm2(b0, v_lo + uint32_t((nt + 1) * 8 * tile));
+      mma_u8s8(d, pa1, b1[0], b1[1]);
       const float2 u = *reinterpret_cast<const float2*>(vpeak + nt * 8 + vp_off);
-      o[nt][0] = fmaf(o[nt][0], alpha[0], float(d[0]) * u.x);
-      o[nt][1] = fmaf(o[nt][1], alpha[0], float(d[1]) * u.y);
-      o[nt][2] = fmaf(o[nt][2], alpha[1], float(d[2]) * u.x);
-      o[nt][3] = fmaf(o[nt][3], alpha[1], float(d[3]) * u.y);
+      o[nt][0] = fmaf(o[nt][0], alpha[0], (s32_to_f32_biased(d[0]) - k_i2f_bias) * u.x);
+      o[nt][1] = fmaf(o[nt][1], alpha[0], (s32_to_f32_biased(d[1]) - k_i2f_bias) * u.y);
+      o[nt][2] = fmaf(o[nt][2], alpha[1], (s32_to_f32_biased(d[2]) - k_i2f_bias) * u.x);
+      o[nt][3] = fmaf(o[nt][3], alpha[1], (s32_to_f32_biased(d[3]) - k_i2f_bias) * u.y);
     }
   }
 
@@ -454,7 +459,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
   using S = Smem<Pv, stages>;
   constexpr int threads = warps * 32, block_rows = warps * 16;
   constexpr bool k_fp8 = std::is_same_v<Pv, PvFp8>;
-  constexpr bool k_pair = k_fp8 || (warps <= 8);
+  constexpr bool k_pair = (warps <= 8) || k_fp8;
   extern __shared__ __align__(128) unsigned char smem[];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, t4 = lane & 3;
   const int h = blockIdx.y, row0 = blockIdx.x * block_rows + warp * 16;
@@ -556,16 +561,25 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
       PvFp8::softmax_pv(t, qs, m, kt + k_bytes, lane, l, o16);
     }
     cp_wait<0>();
-    float o[16][4];
-#pragma unroll
-    for (int nt = 0; nt < 16; ++nt) {
-      const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&o16[nt][0]));
-      const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&o16[nt][1]));
-      o[nt][0] = p0.x, o[nt][1] = p0.y, o[nt][2] = p1.x, o[nt][3] = p1.y;
-    }
     h3::kernels::pdl_launch_dependents();
-    store_dense_output<false, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.heads, p.order, p.out,
-                                     [&](int d) { return PvFp8::v_scale2(p.ops, h, d); });
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1);
+      l[r] += __shfl_xor_sync(0xffffffffu, l[r], 2);
+    }
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+      const int r = row0 + gid + 8 * rr, e = r < p.rows ? p.order[std::size_t(h) * p.rows + r] : -1;
+      if (e < 0 || e >= p.src.queries) continue;
+      const float inv = 1.f / l[rr];
+      __nv_bfloat16* dst = p.out + std::size_t(e) * (p.heads * 128) + h * 128 + 2 * t4;
+#pragma unroll
+      for (int nt = 0; nt < 16; ++nt) {
+        const float2 vs = PvFp8::v_scale2(p.ops, h, nt * 8 + 2 * t4);
+        const float2 ov = __half22float2(*reinterpret_cast<const __half2*>(&o16[nt][rr]));
+        *reinterpret_cast<__nv_bfloat162*>(dst + nt * 8) = __floats2bfloat162_rn(ov.x * inv * vs.x, ov.y * inv * vs.y);
+      }
+    }
   } else {
     float o[16][4];
 #pragma unroll

@@ -6,6 +6,7 @@
 #include "test_gpu_utils.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -577,6 +578,69 @@ void test_golden_files() {
   }
 }
 
+void test_fp16_fused_oracles() {
+  std::printf("=== FP16 fused D=64 oracle tests (S<=288 & S>288) ===\n");
+  struct Fp16Spec {
+    const char* name;
+    int rows, heads, rope_pairs;
+    flash::Norm norm;
+    std::vector<std::int32_t> segs;
+  };
+  const std::vector<Fp16Spec> specs = {
+      {"fp16_img_vae_261x4", 4 * 261, 16, 16, flash::Norm::rms, {0, 261, 522, 783, 1044}},
+      {"fp16_img_vae_350_multi_cta", 350 + 131, 8, 16, flash::Norm::rms, {0, 350, 481}},
+      {"fp16_noprep_261", 261, 8, 0, flash::Norm::none, {0, 261}},
+  };
+  for (const auto& sp : specs) {
+    HostCase c = make_random_case(5050 + sp.rows, sp.rows, sp.heads, sp.heads, 64, true, sp.norm, 1e-5f,
+                                  sp.rope_pairs, flash::Mask::full, sp.segs);
+    std::vector<__half> qkv_h(c.qkv.size());
+    for (std::size_t i = 0; i < c.qkv.size(); ++i) {
+      qkv_h[i] = __float2half_rn(float(c.qkv[i]));
+      c.qkv[i] = __float2bfloat16_rn(__half2float(qkv_h[i]));
+    }
+    const auto oracle = run_fp64_oracle(c);
+
+    DevBuf<__half> d_qkv(qkv_h.size());
+    d_qkv.upload(qkv_h.data(), qkv_h.size());
+    DevBuf<float2> d_rope(c.rope.size());
+    if (!c.rope.empty()) d_rope.upload(c.rope.data(), c.rope.size());
+    DevBuf<std::int32_t> d_segs(c.segments.size());
+    d_segs.upload(c.segments.data(), c.segments.size());
+    DevBuf<__half> d_out(std::size_t(c.rows) * c.q_heads * 64);
+
+    flash::Args a{};
+    a.q = reinterpret_cast<__nv_bfloat16*>(d_qkv.ptr);
+    a.k = reinterpret_cast<__nv_bfloat16*>(d_qkv.ptr + c.k_offset);
+    a.v = reinterpret_cast<__nv_bfloat16*>(d_qkv.ptr + c.v_offset);
+    a.row_stride = c.row_stride;
+    a.head_stride = c.head_stride;
+    a.rows = c.rows;
+    a.q_heads = c.q_heads;
+    a.kv_heads = c.kv_heads;
+    a.head_dim = 64;
+    a.norm = c.norm;
+    a.eps = c.eps;
+    a.rope = d_rope.ptr;
+    a.rope_pairs = c.rope_pairs;
+    a.mask = flash::Mask::full;
+    a.dtype = flash::Dtype::fp16;
+    a.segments = d_segs.ptr;
+    a.segment_count = int(c.segments.size()) - 1;
+    a.out = reinterpret_cast<__nv_bfloat16*>(d_out.ptr);
+    flash::attend(a, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<__half> got_h(d_out.n);
+    d_out.download(got_h.data(), got_h.size());
+    std::vector<__nv_bfloat16> got_bf(got_h.size());
+    for (std::size_t i = 0; i < got_h.size(); ++i) got_bf[i] = __float2bfloat16_rn(__half2float(got_h[i]));
+    const auto err = per_head_rel_l2(got_bf, oracle.data(), c.rows, c.q_heads, 64);
+    std::printf("  %-26s med=%.5e max=%.5e bar=1.50e-02\n", sp.name, err.median, err.max);
+    check_or_die(std::isfinite(err.max) && err.max <= 1.5e-2, std::string(sp.name) + " exceeded FP64 oracle bar");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -585,6 +649,7 @@ int main() {
     std::printf("GPU cc=%d sms=%d smem_per_sm=%zu KB\n", facts.cc, facts.sms, facts.smem_per_sm / 1024);
 
     test_builtin_oracles();
+    test_fp16_fused_oracles();
     test_isolation_and_batch_identity();
     test_golden_files();
   });

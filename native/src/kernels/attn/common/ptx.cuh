@@ -336,6 +336,31 @@ inline int device_sm_count() {
   return sms;
 }
 
+inline int wave_split(int base_ctas, int k_tiles, int sms, int ctas_per_sm, int max_splits, int min_tiles_per_split) {
+  if (base_ctas <= 0 || sms <= 0 || ctas_per_sm <= 0 || max_splits <= 1) return 1;
+  const int cap = sms * ctas_per_sm;
+  const int max_by_k = k_tiles / (min_tiles_per_split > 0 ? min_tiles_per_split : 1);
+  const int limit = max_splits < max_by_k ? max_splits : max_by_k;
+  if (limit <= 1) return 1;
+  auto score = [&](int sp) {
+    const int ctas = base_ctas * sp;
+    const int waves = (ctas + cap - 1) / cap;
+    const float eff = float(ctas) / float(waves * cap);
+    return eff - 0.015f * float(sp - 1);
+  };
+  int best = 1;
+  float best_score = score(1);
+  if (best_score >= 0.92f) return 1;
+  for (int sp = 2; sp <= limit; ++sp) {
+    const float sc = score(sp);
+    if (sc > best_score + 0.04f) {
+      best_score = sc;
+      best = sp;
+    }
+  }
+  return best;
+}
+
 inline bool device_has_fp8() { return device_cc() >= 89; }
 
 inline bool device_has_fp4() {
