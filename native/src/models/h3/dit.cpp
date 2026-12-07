@@ -323,43 +323,20 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
   plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
 }
 
-struct HeadView {
-  const __nv_bfloat16* weight = nullptr;
-  const float* bias = nullptr;
-};
-
-HeadView select_pdd_head(const __nv_bfloat16* bank_w, const float* bank_b, __nv_bfloat16* dyn_w, float* dyn_b,
-                         int out_dim, const PddBlend& blend, cudaStream_t stream) {
+std::pair<const __nv_bfloat16*, const float*> select_pdd_head(
+    const __nv_bfloat16* bank_w, const float* bank_b, int pdd_steps, int out_dim, float shift_to,
+    const Weights& w, const Request& request, int step, cudaStream_t stream) {
+  if (pdd_steps <= 1) return {bank_w, bank_b};
+  static_assert(video_in >= audio_in);
+  const float cur = request.sigmas[step];
+  const float next = request.sigmas[std::min(step + 1, int(request.sigmas.size()) - 1)];
+  const PddBlend blend = plan_pdd_blend(w.pdd_sigmas, pdd_steps, cur, next, request.shift_video, shift_to);
   const std::size_t one_w = std::size_t(out_dim) * hidden, one_b = std::size_t(out_dim);
   if (blend.count == 1)
     return {bank_w + std::size_t(blend.start) * one_w, bank_b + std::size_t(blend.start) * one_b};
-  embed::blend_pdd_head_gpu(bank_w, bank_b, one_w, one_b, blend.start, blend.count, blend.weights.data(), dyn_w, dyn_b,
-                            stream);
-  return {dyn_w, dyn_b};
-}
-
-HeadView select_video_head(const Weights& w, const Request& request, int step, cudaStream_t stream) {
-  if (w.pdd_steps <= 1) return {w.video_head, w.video_head_bias};
-  const float cur = request.sigmas[step];
-  const float next = request.sigmas[std::min(step + 1, int(request.sigmas.size()) - 1)];
-  std::vector<float> fallback;
-  std::span<const float> grid = w.pdd_sigmas;
-  if (int(grid.size()) < w.pdd_steps + 1) {
-    fallback = pdd_grid(w.pdd_steps, request.shift_video);
-    grid = fallback;
-  }
-  return select_pdd_head(w.video_head, w.video_head_bias, w.video_head_dyn, w.video_head_dyn_bias, video_in,
-                         plan_pdd_blend(grid, w.pdd_steps, cur, next), stream);
-}
-
-HeadView select_audio_head(const Weights& w, const Request& request, int step, cudaStream_t stream) {
-  if (w.pdd_audio_steps <= 1) return {w.audio_head, w.audio_head_bias};
-  const float cur_v = request.sigmas[step];
-  const float next_v = request.sigmas[std::min(step + 1, int(request.sigmas.size()) - 1)];
-  const PddBlend blend = plan_pdd_audio_blend(w.pdd_sigmas, w.pdd_audio_steps, cur_v, next_v, request.shift_video,
-                                              request.shift_audio, request.audio_scale);
-  return select_pdd_head(w.audio_head, w.audio_head_bias, w.audio_head_dyn, w.audio_head_dyn_bias, audio_in, blend,
-                         stream);
+  embed::blend_pdd_head_gpu(bank_w, bank_b, one_w, one_b, blend.start, blend.count, blend.weights.data(),
+                            w.head_dyn, w.head_dyn_bias, stream);
+  return {w.head_dyn, w.head_dyn_bias};
 }
 
 void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& request, float sigma, const float* x_in,
@@ -482,7 +459,8 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
   const bool per_row_head = (b.video_head_t != nullptr && b.video_head_stride == v_rows);
   const float* shift = per_row_head ? b.head_adaln : (b.head_adaln + std::size_t(mod.video_t) * 2 * hidden);
   const std::int32_t* head_row_t = per_row_head ? (b.video_head_t + std::size_t(step) * b.video_head_stride) : nullptr;
-  const auto [vh_ptr, vb_ptr] = select_video_head(w, request, step, stream);
+  const auto [vh_ptr, vb_ptr] =
+      select_pdd_head(w.video_head, w.video_head_bias, w.pdd_steps, video_in, 0.f, w, request, step, stream);
   embed::run_head(b.h + std::size_t(layout.engine_row[video->begin]) * hidden, v_rows, w.head_norm,
                   eps, shift, shift + hidden, vh_ptr, vb_ptr, video_in, b.head_rows, stream, head_row_t);
   const float* vel_mask = (!request.diff_diffusion && b.latents.mask != nullptr && !request.mask_video.empty())
@@ -503,7 +481,9 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
   const auto audio = std::find_if(layout.segments.begin(), layout.segments.end(),
                                   [](const layout::Segment& segment) { return segment.kind == layout::Kind::audio; });
   const float* ashift = b.head_adaln + std::size_t(mod.audio_t) * 2 * hidden;
-  const auto [ah_ptr, ab_ptr] = select_audio_head(w, request, step, stream);
+  const auto [ah_ptr, ab_ptr] =
+      select_pdd_head(w.audio_head, w.audio_head_bias, w.pdd_audio_steps, audio_in,
+                      request.audio_scale == 1.f ? 0.f : request.shift_audio, w, request, step, stream);
   embed::run_head(b.h + std::size_t(layout.engine_row[audio->begin]) * hidden, audio->end - audio->begin, w.head_norm,
                   eps, ashift, ashift + hidden, ah_ptr, ab_ptr, audio_in, b.head_rows, stream);
   const float sigma_v = std::max(sigma, 1e-6f);

@@ -122,10 +122,8 @@ struct Weights {
   std::vector<float> pdd_sigmas;
   const __nv_bfloat16 *video_head = nullptr, *audio_head = nullptr;
   const float *video_head_bias = nullptr, *audio_head_bias = nullptr;
-  __nv_bfloat16* video_head_dyn = nullptr;
-  float* video_head_dyn_bias = nullptr;
-  __nv_bfloat16* audio_head_dyn = nullptr;
-  float* audio_head_dyn_bias = nullptr;
+  __nv_bfloat16* head_dyn = nullptr;
+  float* head_dyn_bias = nullptr;
   std::vector<lora::Factors> branch_factors;
   std::array<std::size_t, block_count> block_offset{};
   std::array<std::size_t, block_count> block_bytes{};
@@ -250,9 +248,8 @@ PddConfig parse_pdd_config(std::string_view config_json, std::int64_t video_out_
                            std::int64_t audio_out_rows = 0);
 std::vector<float> pdd_grid(int pdd_steps, float flow_shift);
 PddSpan pdd_span(std::span<const float> grid, int pdd_steps, float sigma, float sigma_next);
-PddBlend plan_pdd_blend(std::span<const float> grid, int pdd_steps, float sigma, float sigma_next);
-PddBlend plan_pdd_audio_blend(std::span<const float> pdd_sigmas, int pdd_audio_steps, float cur_v, float next_v,
-                              float shift_video, float shift_audio, float audio_scale);
+PddBlend plan_pdd_blend(std::span<const float> pdd_sigmas, int pdd_steps, float cur_v, float next_v,
+                        float shift_from = 0.f, float shift_to = 0.f);
 
 bool has_w4a4_blocks(const Safetensors& file);
 bool is_self_contained_w4a4(const Safetensors& file);
