@@ -467,21 +467,7 @@ __device__ __forceinline__ void softmax_and_pv_fp8_o16(const float (&t)[8][4], c
                                    ((live_q & 2u) && top[1] > m[1] + pv_tau)))
     return;
 
-  const bool over0 = l[0] > 4096.f, over1 = l[1] > 4096.f;
-  if (__any_sync(0xffffffffu, up[0] || up[1] || over0 || over1)) {
-    const float a0 = up[0] ? ex2(m[0] - top[0]) : (over0 ? 0.25f : 1.f);
-    const float a1 = up[1] ? ex2(m[1] - top[1]) : (over1 ? 0.25f : 1.f);
-    m[0] = up[0] ? top[0] : (over0 ? m[0] + 2.0f : m[0]);
-    m[1] = up[1] ? top[1] : (over1 ? m[1] + 2.0f : m[1]);
-    l[0] *= a0;
-    l[1] *= a1;
-    const __half2 h0 = __float2half2_rn(a0), h1 = __float2half2_rn(a1);
-#pragma unroll
-    for (int nt = 0; nt < 16; ++nt) {
-      *reinterpret_cast<__half2*>(&o16[nt][0]) = __hmul2(*reinterpret_cast<__half2*>(&o16[nt][0]), h0);
-      *reinterpret_cast<__half2*>(&o16[nt][1]) = __hmul2(*reinterpret_cast<__half2*>(&o16[nt][1]), h1);
-    }
-  }
+  ptx::rescale_o16(up[0], up[1], top[0], top[1], m, l, o16);
 
   const float ref0 = Fp4Traits<Fp4PvMode::fp8>::shift - m[0];
   const float ref1 = Fp4Traits<Fp4PvMode::fp8>::shift - m[1];

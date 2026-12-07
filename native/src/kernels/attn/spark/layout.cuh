@@ -17,21 +17,7 @@ __device__ __forceinline__ void rescale_o16(const float (&bmax)[2], const bool (
                                             float (&l_r)[2], std::uint32_t (&o16)[OutTiles][2]) {
   const bool up0 = (!IsGuarded || has[0]) && (bmax[0] > m_r[0] + slack);
   const bool up1 = (!IsGuarded || has[1]) && (bmax[1] > m_r[1] + slack);
-  const bool over0 = l_r[0] > 4096.f, over1 = l_r[1] > 4096.f;
-  if (__any_sync(0xffffffffu, up0 || up1 || over0 || over1)) {
-    const float a0 = up0 ? ptx::ex2(m_r[0] - bmax[0]) : (over0 ? 0.25f : 1.f);
-    const float a1 = up1 ? ptx::ex2(m_r[1] - bmax[1]) : (over1 ? 0.25f : 1.f);
-    m_r[0] = up0 ? bmax[0] : (over0 ? m_r[0] + 2.0f : m_r[0]);
-    m_r[1] = up1 ? bmax[1] : (over1 ? m_r[1] + 2.0f : m_r[1]);
-    l_r[0] *= a0;
-    l_r[1] *= a1;
-    const __half2 h0 = __float2half2_rn(a0), h1 = __float2half2_rn(a1);
-#pragma unroll
-    for (int nt = 0; nt < OutTiles; ++nt) {
-      *reinterpret_cast<__half2*>(&o16[nt][0]) = __hmul2(*reinterpret_cast<__half2*>(&o16[nt][0]), h0);
-      *reinterpret_cast<__half2*>(&o16[nt][1]) = __hmul2(*reinterpret_cast<__half2*>(&o16[nt][1]), h1);
-    }
-  }
+  ptx::rescale_o16(up0, up1, bmax[0], bmax[1], m_r, l_r, o16);
 }
 
 constexpr float k_neg = -3.0e38f;

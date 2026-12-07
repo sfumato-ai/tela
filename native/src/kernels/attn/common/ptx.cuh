@@ -197,6 +197,30 @@ __device__ __forceinline__ void flush_f16(std::uint32_t (&o16)[N][2], float (&o)
   }
 }
 
+template <int OutTiles>
+__device__ __forceinline__ void rescale_o16(bool up0, bool up1, float top0, float top1, float (&m)[2], float (&l)[2],
+                                            std::uint32_t (&o16)[OutTiles][2]) {
+  // m16n8k32 quads share a query row across 4 lanes; OR-reduce partial-l overflow to keep m/l/o16 locked.
+  unsigned over = (l[0] > 4096.f ? 1u : 0u) | (l[1] > 4096.f ? 2u : 0u);
+  over |= __shfl_xor_sync(0xffffffffu, over, 1);
+  over |= __shfl_xor_sync(0xffffffffu, over, 2);
+  const bool over0 = (over & 1u) != 0u, over1 = (over & 2u) != 0u;
+  if (__any_sync(0xffffffffu, up0 || up1 || over0 || over1)) {
+    const float a0 = up0 ? ex2(m[0] - top0) : (over0 ? 0.25f : 1.f);
+    const float a1 = up1 ? ex2(m[1] - top1) : (over1 ? 0.25f : 1.f);
+    m[0] = up0 ? top0 : (over0 ? m[0] + 2.0f : m[0]);
+    m[1] = up1 ? top1 : (over1 ? m[1] + 2.0f : m[1]);
+    l[0] *= a0;
+    l[1] *= a1;
+    const __half2 h0 = __float2half2_rn(a0), h1 = __float2half2_rn(a1);
+#pragma unroll
+    for (int nt = 0; nt < OutTiles; ++nt) {
+      *reinterpret_cast<__half2*>(&o16[nt][0]) = __hmul2(*reinterpret_cast<__half2*>(&o16[nt][0]), h0);
+      *reinterpret_cast<__half2*>(&o16[nt][1]) = __hmul2(*reinterpret_cast<__half2*>(&o16[nt][1]), h1);
+    }
+  }
+}
+
 template <bool ClampDen, bool AddMean, class ScaleFn>
 __device__ __forceinline__ void store_dense_output(const float (&o)[16][4], float (&l)[2], int row0, int gid, int t4,
                                                    int h, int rows, int queries, int heads, const std::int32_t* order,

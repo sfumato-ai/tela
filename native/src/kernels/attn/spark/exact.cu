@@ -623,11 +623,14 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
   }
 
   h3::kernels::pdl_launch_dependents();
-  const int local_row0 = int(blockIdx.x) * (d_warps * 16) + (tid >> 5) * 16 + (lane >> 2);
+  // Fresh %ctaid.x/%tid.x reads prevent ptxas spilling prologue row0 across the KV loop on sm_120 (0 spills).
+  int t_ep, bx_ep;
+  asm volatile("mov.u32 %0, %%tid.x; mov.u32 %1, %%ctaid.x;" : "=r"(t_ep), "=r"(bx_ep));
+  const int local_row0 = bx_ep * (d_warps * 16) + (t_ep >> 5) * 16 + ((t_ep & 31) >> 2);
   if constexpr (IsSplit)
-    store_split_part_o16(pm, int(blockIdx.z), h, local_row0, lane, m_r, l_r, o16);
+    store_split_part_o16(pm, int(blockIdx.z), h, local_row0, t_ep & 31, m_r, l_r, o16);
   else
-    store_epilogue_o16(pm, h, pm.sink_first * tile + local_row0, lane, l_r, o16);
+    store_epilogue_o16(pm, h, pm.sink_first * tile + local_row0, t_ep & 31, l_r, o16);
 }
 
 template <int d_warps, bool IsSplit>

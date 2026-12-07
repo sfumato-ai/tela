@@ -354,21 +354,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
 
     if constexpr (IsFp8) {
       const bool up0 = top[0] > m[0] + 0.75f, up1 = top[1] > m[1] + 0.75f;
-      const bool over0 = l[0] > 4096.f, over1 = l[1] > 4096.f;
-      if (__any_sync(k_all_lanes, up0 || up1 || over0 || over1)) {
-        const float a0 = up0 ? ptx::ex2(m[0] - top[0]) : (over0 ? 0.25f : 1.f);
-        const float a1 = up1 ? ptx::ex2(m[1] - top[1]) : (over1 ? 0.25f : 1.f);
-        m[0] = up0 ? top[0] : (over0 ? m[0] + 2.0f : m[0]);
-        m[1] = up1 ? top[1] : (over1 ? m[1] + 2.0f : m[1]);
-        l[0] *= a0;
-        l[1] *= a1;
-        const __half2 a0h = __float2half2_rn(a0), a1h = __float2half2_rn(a1);
-#pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
-          *reinterpret_cast<__half2*>(&o_h[nt][0]) = __hmul2(*reinterpret_cast<__half2*>(&o_h[nt][0]), a0h);
-          *reinterpret_cast<__half2*>(&o_h[nt][1]) = __hmul2(*reinterpret_cast<__half2*>(&o_h[nt][1]), a1h);
-        }
-      }
+      ptx::rescale_o16(up0, up1, top[0], top[1], m, l, o_h);
       float psum0 = 0.f, psum1 = 0.f;
       const float ref0 = 7.0f - m[0], ref1 = 7.0f - m[1];
       std::uint32_t a[2][4];
