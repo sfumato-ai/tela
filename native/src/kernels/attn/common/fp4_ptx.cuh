@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/attn/common/ptx.cuh"
+#include "kernels/common/l2.cuh"
 #include "kernels/linear/nvfp4_format.h"
 
 #include <cute/arch/mma_sm120.hpp>
@@ -198,8 +199,15 @@ __device__ __forceinline__ std::uint16_t quantize_row_128(const float (&x)[4], f
 }
 
 __device__ __forceinline__ void store_row_64(std::uint8_t* dst, std::uint16_t q4, int lane) {
-  const std::uint32_t hi = __shfl_xor_sync(0xffffffffu, std::uint32_t(q4), 1);
-  if ((lane & 1) == 0) *reinterpret_cast<std::uint32_t*>(dst + 2 * lane) = std::uint32_t(q4) | (hi << 16);
+  const std::uint32_t w0 =
+      std::uint32_t(q4) | (std::uint32_t(__shfl_xor_sync(0xffffffffu, std::uint32_t(q4), 1)) << 16);
+  const std::uint32_t w1 = __shfl_xor_sync(0xffffffffu, w0, 2);
+  const std::uint32_t w2 = __shfl_xor_sync(0xffffffffu, w0, 4);
+  const std::uint32_t w3 = __shfl_xor_sync(0xffffffffu, w1, 4);
+  if ((lane & 7) == 0) {
+    const std::uint64_t pol = l2::policy<l2::Evict::first>();
+    l2::st16<l2::Evict::first>(dst + 2 * lane, make_uint4(w0, w1, w2, w3), pol);
+  }
 }
 
 __device__ __forceinline__ void accumulate_pv_fp4(const std::uint32_t (&a)[4], std::uint32_t (&vb)[2][4],

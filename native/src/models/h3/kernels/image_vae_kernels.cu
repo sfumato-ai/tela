@@ -40,7 +40,7 @@ build_rope_2d_kernel(int batch_tiles, int h_lat, int w_lat, float2* __restrict__
       const float angle =
           2.f * std::numbers::pi_v<float> * coords[axis] * powf(k_img_rope_theta, -float(k) * 0.125f);
       float s = 0.f, c = 1.f;
-      sincosf(angle, &s, &c);
+      __sincosf(angle, &s, &c);
       out[axis * 8 + k] = make_float2(c, s);
     }
   }

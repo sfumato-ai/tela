@@ -41,13 +41,27 @@ stem_kernel(const float* __restrict__ wave, int length, const float* __restrict_
   y.at(s, t)[o] = sum;
 }
 
+__device__ __forceinline__ float sin_sq_fast(float x) {
+  constexpr float k_inv_pi = 0.31830988618379067154f;
+  constexpr float k_pi_hi = 3.1416015625f;
+  constexpr float k_pi_lo = -8.908910206761537e-6f;
+  const float k = rintf(x * k_inv_pi);
+  const float r = fmaf(-k, k_pi_lo, fmaf(-k, k_pi_hi, x));
+  const float r2 = r * r;
+  float p = fmaf(r2, 2.601903036e-6f, -1.980741872e-4f);
+  p = fmaf(r2, p, 8.333025139e-3f);
+  p = fmaf(r2, p, -1.666665668e-1f);
+  const float sn = fmaf(r * r2, p, r);
+  return sn * sn;
+}
+
 __global__ void __launch_bounds__(k_audio_block)
 snake_kernel(Act x, Act y, const float* __restrict__ alpha) {
   const std::size_t i = std::size_t(blockIdx.x) * k_audio_block + threadIdx.x;
   if (i >= std::size_t(k_streams) * x.rows * x.cols) return;
   const int c = int(i % x.cols), r = int(i / x.cols % x.rows), s = int(i / x.cols / x.rows);
-  const float v = x.at(s, r)[c], a = alpha[c], t = sinf(a * v);
-  y.at(s, r)[c] = t * t * (1.f / (a + 1e-9f)) + v;
+  const float v = x.at(s, r)[c], a = alpha[c];
+  y.at(s, r)[c] = fmaf(sin_sq_fast(a * v), 1.f / (a + 1e-9f), v);
 }
 
 __global__ void __launch_bounds__(k_audio_block, 2)
@@ -122,8 +136,7 @@ __device__ __forceinline__ uint4 as_u4(float4 f) {
 }
 
 __device__ __forceinline__ float snake_eval(float val, float a, float ib) {
-  const float sn = sinf(a * val);
-  return fmaf(sn * sn, ib, val);
+  return fmaf(sin_sq_fast(a * val), ib, val);
 }
 
 __global__ void __launch_bounds__(k_audio_block)

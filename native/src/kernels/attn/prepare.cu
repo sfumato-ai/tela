@@ -1,5 +1,8 @@
+#include "kernels/attn/common/ptx.cuh"
 #include "kernels/attn/rows.cuh"
 #include "kernels/attn/phases.h"
+#include "kernels/common/l2.cuh"
+#include "kernels/common/pdl.cuh"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -33,34 +36,39 @@ __device__ __forceinline__ void load_v(const Source& src, int e, int h, int lane
 template <Path path>
 __device__ __forceinline__ void transpose_store_v(const __nv_bfloat16* sv, uint32_t* vt, float inv_scale,
                                                   void* v_out, int h, int t, int tiles, int tid) {
-  // Bank-conflict-free V^T transpose: pack 4 keys/uint32 into vt[ch * 17 + g], then issue coalesced uint4 stores (avoids 32-way STS.8 conflicts).
-  uint32_t vq[tile / 4];
-  if (tid < head_dim) {
+  constexpr int half_g = tile / 8;
+  const int ch = tid & (head_dim - 1), half = tid >> 7;
+  uint32_t vq[half_g];
 #pragma unroll
-    for (int g = 0; g < tile / 4; ++g) {
-      uint32_t word = 0u;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const float vf = __bfloat162float(sv[(g * 4 + j) * head_dim + tid]);
-        const uint32_t q = static_cast<uint32_t>(v_code(path, vf * inv_scale));
-        word |= q << (j * 8);
-      }
-      vq[g] = word;
+  for (int g = 0; g < half_g; ++g) {
+    const int base_i = (half * half_g + g) * 4;
+    const float v0 = __bfloat162float(sv[(base_i + 0) * head_dim + ch]) * inv_scale;
+    const float v1 = __bfloat162float(sv[(base_i + 1) * head_dim + ch]) * inv_scale;
+    const float v2 = __bfloat162float(sv[(base_i + 2) * head_dim + ch]) * inv_scale;
+    const float v3 = __bfloat162float(sv[(base_i + 3) * head_dim + ch]) * inv_scale;
+    if constexpr (path == Path::mma_fp8) {
+#if __CUDA_ARCH__ >= 890
+      vq[g] = ptx::pack_e4m3(v0, v1, v2, v3);
+#else
+      vq[g] = 0u;
+#endif
+    } else {
+      vq[g] = static_cast<uint32_t>(v_code(path, v0)) | (static_cast<uint32_t>(v_code(path, v1)) << 8) |
+              (static_cast<uint32_t>(v_code(path, v2)) << 16) | (static_cast<uint32_t>(v_code(path, v3)) << 24);
     }
   }
   __syncthreads();
-  if (tid < head_dim) {
 #pragma unroll
-    for (int g = 0; g < tile / 4; ++g) vt[tid * vt_stride + g] = vq[g];
-  }
+  for (int g = 0; g < half_g; ++g) vt[ch * vt_stride + half * half_g + g] = vq[g];
   __syncthreads();
   unsigned char* v_dst = static_cast<unsigned char*>(v_out) + (std::size_t(h) * tiles + t) * (head_dim * tile);
   const int c_sub = tid >> 2, q4 = tid & 3;
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
 #pragma unroll
   for (int rep = 0; rep < 2; ++rep) {
-    const int ch = rep * 64 + c_sub;
-    const uint32_t* p = vt + ch * vt_stride + q4 * 4;
-    *reinterpret_cast<uint4*>(v_dst + ch * tile + q4 * 16) = make_uint4(p[0], p[1], p[2], p[3]);
+    const int c_out = rep * 64 + c_sub;
+    const uint32_t* p = vt + c_out * vt_stride + q4 * 4;
+    l2::st16<l2::Evict::first>(v_dst + c_out * tile + q4 * 16, make_uint4(p[0], p[1], p[2], p[3]), pol);
   }
 }
 
@@ -205,7 +213,8 @@ __global__ void __launch_bounds__(warps * 32)
   }
   __syncthreads();
 
-  transpose_store_v<Path::mma_int8>(smem.sv, smem.vt, tid < head_dim ? inv_u_s[tid] : 0.f, ops.v, h, t, tiles, tid);
+  transpose_store_v<Path::mma_int8>(smem.sv, smem.vt, inv_u_s[tid & (head_dim - 1)], ops.v, h, t, tiles, tid);
+  h3::kernels::pdl_launch_dependents();
 }
 
 template <Path path>
@@ -322,9 +331,10 @@ __global__ void __launch_bounds__(warps * 32)
   }
   if constexpr (path == Path::mma_fp8) {
     __syncthreads();
-    transpose_store_v<Path::mma_fp8>(smem.sv, smem.vt, tid < head_dim ? 1.f / ops.v_scale[h * head_dim + tid] : 0.f,
+    transpose_store_v<Path::mma_fp8>(smem.sv, smem.vt, 1.f / ops.v_scale[h * head_dim + (tid & (head_dim - 1))],
                                      ops.v, h, t, tiles, tid);
   }
+  h3::kernels::pdl_launch_dependents();
 }
 
 template <Path path>

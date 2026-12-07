@@ -19,6 +19,21 @@ __device__ __forceinline__ std::uint32_t to_smem(const void* p) {
 
 using h3::l2::cp_async16;
 
+template <h3::l2::Evict E>
+__device__ __forceinline__ void cp_async16_evict(std::uint32_t dst, const void* src, std::uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (h3::l2::k_hinted<E>) {
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "l"(pol)
+                 : "memory");
+  } else {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(src) : "memory");
+  }
+#else
+  (void)pol;
+  cp_async16(dst, src);
+#endif
+}
+
 __device__ __forceinline__ void cp_async16_z(std::uint32_t dst, const void* src, int src_bytes) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "r"(src_bytes));
 }
@@ -28,6 +43,10 @@ __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_grou
 template <int N>
 __device__ __forceinline__ void cp_wait() {
   asm volatile("cp.async.wait_group %0;" ::"n"(N));
+}
+
+__device__ __forceinline__ void ldsm2(std::uint32_t (&r)[2], std::uint32_t addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(r[0]), "=r"(r[1]) : "r"(addr));
 }
 
 __device__ __forceinline__ void ldsm4(std::uint32_t (&r)[4], std::uint32_t addr) {
@@ -71,6 +90,13 @@ __device__ __forceinline__ void mma_u8s8_sat(std::int32_t (&d)[4], const std::ui
 __device__ __forceinline__ void mma_f16(float (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
   asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void mma_f16_f16(std::uint32_t (&d)[2], const std::uint32_t (&a)[4], std::uint32_t b0,
+                                            std::uint32_t b1) {
+  asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+      : "+r"(d[0]), "+r"(d[1])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
@@ -213,14 +239,18 @@ __device__ __forceinline__ void accumulate_pv_fp8(const float (&p)[8][4], std::u
     a[kk][2] = pack_e4m3(p[n + 2][0], p[n + 2][1], p[n + 3][0], p[n + 3][1]);
     a[kk][3] = pack_e4m3(p[n + 2][2], p[n + 2][3], p[n + 3][2], p[n + 3][3]);
   }
-  std::uint32_t b[2][4];
-  ldsm4(b[0], v + swizzle64(lane & 7, lane >> 3));
+  const std::uint32_t v0 = v + swizzle64(lane & 7, lane >> 3);
+  std::uint32_t b0[4], b1[4];
+  ldsm4(b0, v0);
 #pragma unroll
-  for (int nt = 0; nt < 16; ++nt) {
-    const int cur = nt & 1;
-    if (nt + 1 < 16) ldsm4(b[cur ^ 1], v + swizzle64((nt + 1) * 8 + (lane & 7), lane >> 3));
-    mma_e4m3_f16(o16[nt], a[0], b[cur][0], b[cur][1]);
-    mma_e4m3_f16(o16[nt], a[1], b[cur][2], b[cur][3]);
+  for (int np = 0; np < 8; ++np) {
+    const int nt0 = 2 * np, nt1 = nt0 + 1;
+    ldsm4(b1, v0 + std::uint32_t(nt1 * 8 * 64));
+    mma_e4m3_f16(o16[nt0], a[0], b0[0], b0[1]);
+    mma_e4m3_f16(o16[nt1], a[0], b1[0], b1[1]);
+    mma_e4m3_f16(o16[nt0], a[1], b0[2], b0[3]);
+    if (np + 1 < 8) ldsm4(b0, v0 + std::uint32_t((nt0 + 2) * 8 * 64));
+    mma_e4m3_f16(o16[nt1], a[1], b1[2], b1[3]);
   }
 }
 
@@ -291,6 +321,19 @@ inline int device_cc() {
   const int cc = major * 10 + minor;
   if (dev >= 0 && dev < 64) cache[dev].store(cc, std::memory_order_release);
   return cc;
+}
+
+inline int device_sm_count() {
+  static std::atomic<int> cache[64]{};
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  if (dev >= 0 && dev < 64) {
+    if (int cached = cache[dev].load(std::memory_order_acquire)) return cached;
+  }
+  int sms = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+  if (dev >= 0 && dev < 64) cache[dev].store(sms, std::memory_order_release);
+  return sms;
 }
 
 inline bool device_has_fp8() { return device_cc() >= 89; }
