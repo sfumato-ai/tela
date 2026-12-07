@@ -30,17 +30,16 @@ using detail::dispatch_bool;
 using detail::is_aligned_16;
 using detail::k_all_lanes;
 using detail::k_fast_threads;
-using detail::k_fast_warps;
 using detail::k_quant_threads;
 using detail::k_quant_warps;
-using detail::make_norm_row;
 using detail::MaxOp;
 using detail::NormArgs;
-using detail::NormRow;
-using detail::pack_e4m3_16;
-using detail::pack_e4m3_pair;
-using detail::quantize_block32_mxfp8;
-using detail::store_packed_sf2_u16;
+using detail::pack_block16_e2m1;
+using detail::quantize_activations_slow_kernel;
+using detail::quantize_block16;
+using detail::quantize_mxfp8_kernel;
+using detail::quantize_norm_mxfp8_slow_kernel;
+using detail::quantize_norm_slow_kernel;
 using detail::store_packed_sf4;
 using detail::SumOp;
 
@@ -59,316 +58,6 @@ __device__ __forceinline__ void load_f32_16(const float* src, const float* sm, f
     } else {
       v[4 * i] = f.x; v[4 * i + 1] = f.y; v[4 * i + 2] = f.z; v[4 * i + 3] = f.w;
     }
-  }
-}
-
-__device__ __forceinline__ void pack_block16_e2m1(const float (&v)[16], std::uint8_t sf_code, float s2,
-                                                  std::uint8_t* codes_dst) {
-  const float eff = decode_ue4m3(sf_code) * s2;
-  const float inv = eff > 0.0f ? __frcp_rn(eff) : 0.0f;
-  std::uint32_t w0 = 0, w1 = 0;
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    w0 |= std::uint32_t(pack_e2m1_pair(encode_e2m1(v[2 * j] * inv), encode_e2m1(v[2 * j + 1] * inv))) << (8 * j);
-    w1 |= std::uint32_t(pack_e2m1_pair(encode_e2m1(v[8 + 2 * j] * inv), encode_e2m1(v[8 + 2 * j + 1] * inv))) << (8 * j);
-  }
-  l2::store_u32x2_cs(codes_dst, make_uint2(w0, w1));
-}
-
-__device__ __forceinline__ uint2 encode_block16_e2m1_mse(const float (&v)[16], std::uint8_t sf_code, float s2,
-                                                         float& mse_out) {
-  const float eff = decode_ue4m3(sf_code) * s2;
-  const float inv = eff > 0.0f ? __frcp_rn(eff) : 0.0f;
-  std::uint32_t w0 = 0, w1 = 0;
-  float mse = 0.0f;
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    const std::uint8_t c0 = encode_e2m1(v[2 * j] * inv);
-    const std::uint8_t c1 = encode_e2m1(v[2 * j + 1] * inv);
-    const std::uint8_t c2 = encode_e2m1(v[8 + 2 * j] * inv);
-    const std::uint8_t c3 = encode_e2m1(v[8 + 2 * j + 1] * inv);
-    w0 |= std::uint32_t(pack_e2m1_pair(c0, c1)) << (8 * j);
-    w1 |= std::uint32_t(pack_e2m1_pair(c2, c3)) << (8 * j);
-    const float d0 = decode_e2m1(c0) * eff - v[2 * j];
-    const float d1 = decode_e2m1(c1) * eff - v[2 * j + 1];
-    const float d2 = decode_e2m1(c2) * eff - v[8 + 2 * j];
-    const float d3 = decode_e2m1(c3) * eff - v[8 + 2 * j + 1];
-    mse += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
-  }
-  mse_out = mse;
-  return make_uint2(w0, w1);
-}
-
-template <bool kSearch4Over6>
-__device__ __forceinline__ std::uint8_t quantize_block16(const float (&v)[16], float s2, std::uint8_t* codes_dst) {
-  if constexpr (kSearch4Over6) {
-    return detail::quantize_block16_4over6_with(v, s2, codes_dst, pack_block16_e2m1, encode_block16_e2m1_mse);
-  } else {
-    const std::uint8_t sf_code = encode_ue4m3(block16_amax(v) / (k_e2m1_max * s2));
-    pack_block16_e2m1(v, sf_code, s2, codes_dst);
-    return sf_code;
-  }
-}
-
-template <bool kHadamard16>
-__device__ __forceinline__ void apply_smooth_hadamard16(float (&a)[8], float (&c)[8],
-                                                        const __nv_bfloat16* smooth_scale, int col, float (&v)[16]) {
-  if (smooth_scale) {
-    float s0[8], s1[8];
-    unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col)), s0);
-    unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col + 8)), s1);
-#pragma unroll
-    for (int j = 0; j < 8; ++j) { a[j] /= s0[j]; c[j] /= s1[j]; }
-  }
-#pragma unroll
-  for (int j = 0; j < 8; ++j) { v[j] = a[j]; v[j + 8] = c[j]; }
-  if constexpr (kHadamard16) hadamard16(v);
-}
-
-template <bool kHadamard16, bool kWriteSwiglu = false>
-__device__ __forceinline__ void load_block16(Input input, const __nv_bfloat16* x,
-                                             const __nv_bfloat16* smooth_scale, __nv_bfloat16* swiglu_out, int row,
-                                             int col, int cols, float (&v)[16]) {
-  float a[8], c[8];
-  read_input8(input, x, row, col, cols, a);
-  read_input8(input, x, row, col + 8, cols, c);
-  if constexpr (kWriteSwiglu) {
-    uint4 r0, r1;
-    pack_bf16_8(a, r0);
-    pack_bf16_8(c, r1);
-    *reinterpret_cast<uint4*>(swiglu_out + std::size_t(row) * cols + col) = r0;
-    *reinterpret_cast<uint4*>(swiglu_out + std::size_t(row) * cols + col + 8) = r1;
-  }
-  apply_smooth_hadamard16<kHadamard16>(a, c, smooth_scale, col, v);
-}
-
-template <bool kHadamard16, bool kIsSwiglu, bool kWriteSwiglu>
-__global__ void __launch_bounds__(k_quant_threads, 1)
-    quantize_activations_slow_kernel(const __nv_bfloat16* __restrict__ x,
-                                     const __nv_bfloat16* __restrict__ smooth_scale,
-                                     __nv_bfloat16* __restrict__ swiglu_out, std::uint8_t* __restrict__ codes,
-                                     std::uint32_t* __restrict__ packed_sfs, float* __restrict__ row_scale_2, int rows,
-                                     int cols, int s_stride) {
-  constexpr Input kInput = kIsSwiglu ? Input::swiglu : Input::plain;
-  __shared__ float smem[k_quant_warps];
-  const int row = blockIdx.x, tid = threadIdx.x;
-  const int blocks_per_row = cols / k_block_elems;
-  const int k64_blocks = scale_k64_count(cols) * 4;
-  const int b_loop = (k64_blocks + 31) & ~31;
-  std::uint8_t* row_codes = codes + std::size_t(row) * (cols >> 1);
-
-  float row_max = 0.0f;
-  for (int b = tid; b < blocks_per_row; b += k_quant_threads) {
-    float v[16];
-    load_block16<kHadamard16, kWriteSwiglu>(kInput, x, smooth_scale, swiglu_out, row, b * 16, cols, v);
-    row_max = block16_amax(v, row_max);
-  }
-  const float s2 = global_scale_from_amax(block_reduce<k_quant_threads>(row_max, smem, MaxOp{}));
-  if (tid == 0) row_scale_2[row] = s2;
-
-  for (int b = tid; b < b_loop; b += k_quant_threads) {
-    std::uint8_t sf = 0u;
-    if (b < blocks_per_row) {
-      float v[16];
-      load_block16<kHadamard16, false>(kInput, x, smooth_scale, nullptr, row, b * 16, cols, v);
-      sf = quantize_block16<true>(v, s2, row_codes + b * 8);
-    }
-    store_packed_sf4(sf, b, k64_blocks, row, rows, s_stride, packed_sfs);
-  }
-}
-
-template <bool HasResidual>
-__device__ __forceinline__ void load_x_residual_8(const NormRow& nr, int col, float (&hv)[8]) {
-  const std::uint64_t pf = l2::policy<l2::Evict::first>();
-  uint4 raw = l2::ld_stream_256b<l2::Evict::first>(nr.x + col, pf);
-  unpack_bf16(raw, hv);
-  if constexpr (HasResidual) {
-    float yv[8], gv[8];
-    unpack_bf16(l2::ld_stream_256b<l2::Evict::first>(nr.y + col, pf), yv);
-    const float4 g0 = __ldg(reinterpret_cast<const float4*>(nr.gate + col));
-    const float4 g1 = __ldg(reinterpret_cast<const float4*>(nr.gate + col + 4));
-    gv[0] = g0.x; gv[1] = g0.y; gv[2] = g0.z; gv[3] = g0.w;
-    gv[4] = g1.x; gv[5] = g1.y; gv[6] = g1.z; gv[7] = g1.w;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) hv[k] = fmaf(yv[k], gv[k], hv[k]);
-    pack_bf16_8(hv, raw);
-    l2::store_f32x4_cs(reinterpret_cast<float*>(nr.x + col), *reinterpret_cast<const float4*>(&raw));
-    unpack_bf16(raw, hv);
-  }
-}
-
-template <bool HasResidual>
-__device__ __forceinline__ float load_x_residual_16(const NormRow& nr, int col, float (&v)[16]) {
-  float sum_sq = 0.0f;
-#pragma unroll
-  for (int h = 0; h < 2; ++h) {
-    float hv[8];
-    load_x_residual_8<HasResidual>(nr, col + h * 8, hv);
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-      v[h * 8 + k] = hv[k];
-      sum_sq = fmaf(hv[k], hv[k], sum_sq);
-    }
-  }
-  return sum_sq;
-}
-
-template <bool kHadamard16, bool kLoadX = false, bool kWriteNormOut = false>
-__device__ __forceinline__ void norm_block16(const NormArgs& a, const NormRow& nr, const __nv_bfloat16* smooth_scale,
-                                             __nv_bfloat16* norm_out_row, int col, float inv_rms, float (&v)[16]) {
-#pragma unroll
-  for (int h = 0; h < 2; ++h) {
-    const int c = col + h * 8;
-    float hv[8], wv[8], sh[8], sc[8];
-    if constexpr (kLoadX) {
-      unpack_bf16(*reinterpret_cast<const uint4*>(nr.x + c), hv);
-    } else {
-#pragma unroll
-      for (int k = 0; k < 8; ++k) hv[k] = v[h * 8 + k];
-    }
-    unpack_bf16(__ldg(reinterpret_cast<const uint4*>(a.weight + c)), wv);
-    const float4 sh0 = __ldg(reinterpret_cast<const float4*>(nr.shift + c));
-    const float4 sh1 = __ldg(reinterpret_cast<const float4*>(nr.shift + c + 4));
-    const float4 sc0 = __ldg(reinterpret_cast<const float4*>(nr.scale + c));
-    const float4 sc1 = __ldg(reinterpret_cast<const float4*>(nr.scale + c + 4));
-    sh[0] = sh0.x; sh[1] = sh0.y; sh[2] = sh0.z; sh[3] = sh0.w;
-    sh[4] = sh1.x; sh[5] = sh1.y; sh[6] = sh1.z; sh[7] = sh1.w;
-    sc[0] = sc0.x; sc[1] = sc0.y; sc[2] = sc0.z; sc[3] = sc0.w;
-    sc[4] = sc1.x; sc[5] = sc1.y; sc[6] = sc1.z; sc[7] = sc1.w;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) hv[k] = fmaf(hv[k] * inv_rms * wv[k], 1.0f + sc[k], sh[k]);
-    uint4 rounded;
-    pack_bf16_8(hv, rounded);
-    if constexpr (kWriteNormOut)
-      l2::store_f32x4_cs(reinterpret_cast<float*>(norm_out_row + c), *reinterpret_cast<const float4*>(&rounded));
-    unpack_bf16(rounded, hv);
-    if (smooth_scale) {
-      float sv[8];
-      unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + c)), sv);
-#pragma unroll
-      for (int k = 0; k < 8; ++k) hv[k] /= sv[k];
-    }
-#pragma unroll
-    for (int k = 0; k < 8; ++k) v[h * 8 + k] = hv[k];
-  }
-  if constexpr (kHadamard16) hadamard16(v);
-}
-
-template <bool HasResidual, bool kHadamard16, bool kWriteNormOut>
-__global__ void __launch_bounds__(k_fast_threads, 1)
-    quantize_norm_slow_kernel(NormArgs a, __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,
-                              __nv_bfloat16* __restrict__ norm_out, int begin, int rows,
-                              std::uint8_t* __restrict__ codes, std::uint32_t* __restrict__ packed_sfs,
-                              float* __restrict__ row_scale_2, int cols, int s_stride) {
-  __shared__ float smem[k_fast_warps];
-  const int index = blockIdx.x, tid = threadIdx.x;
-  const int blocks_per_row = cols / k_block_elems;
-  const int k64_blocks = scale_k64_count(cols) * 4;
-  const int b_loop = (k64_blocks + 31) & ~31;
-  const NormRow nr = make_norm_row<HasResidual>(a, x, begin + index, cols);
-  __nv_bfloat16* norm_row = kWriteNormOut ? (norm_out + std::size_t(index) * cols) : nullptr;
-  std::uint8_t* row_codes = codes + std::size_t(index) * (cols >> 1);
-
-  float sum_sq = 0.0f;
-  for (int b = tid; b < blocks_per_row; b += k_fast_threads) {
-    float v[16];
-    sum_sq += load_x_residual_16<HasResidual>(nr, b * 16, v);
-  }
-  const float inv_rms = rsqrtf(block_reduce<k_fast_threads>(sum_sq, smem, SumOp{}) / static_cast<float>(cols) + a.eps);
-
-  float row_max = 0.0f;
-  for (int b = tid; b < blocks_per_row; b += k_fast_threads) {
-    float v[16];
-    norm_block16<kHadamard16, true, kWriteNormOut>(a, nr, smooth_scale, norm_row, b * 16, inv_rms, v);
-    row_max = block16_amax(v, row_max);
-  }
-  const float s2 = global_scale_from_amax(block_reduce<k_fast_threads>(row_max, smem, MaxOp{}));
-  if (tid == 0) row_scale_2[index] = s2;
-
-  for (int b = tid; b < b_loop; b += k_fast_threads) {
-    std::uint8_t sf = 0u;
-    if (b < blocks_per_row) {
-      float v[16];
-      norm_block16<kHadamard16, true, false>(a, nr, smooth_scale, nullptr, b * 16, inv_rms, v);
-      sf = quantize_block16<true>(v, s2, row_codes + b * 8);
-    }
-    store_packed_sf4(sf, b, k64_blocks, index, rows, s_stride, packed_sfs);
-  }
-}
-
-template <bool kHadamard16, bool kWriteSwiglu>
-__global__ void __launch_bounds__(k_fast_threads, 1)
-    quantize_mxfp8_kernel(Input input, const __nv_bfloat16* __restrict__ x,
-                          const __nv_bfloat16* __restrict__ smooth_scale, __nv_bfloat16* __restrict__ swiglu_out,
-                          std::uint8_t* __restrict__ codes, std::uint16_t* __restrict__ packed_sfs, int rows, int cols,
-                          int s_stride) {
-  const int row = blockIdx.x, blocks32 = cols / k_mxfp8_block;
-  const int k64_blocks2 = scale_k64_count(cols) * 2;
-  const int b_loop = (k64_blocks2 + 31) & ~31;
-  std::uint8_t* row_codes = codes + std::size_t(row) * cols;
-
-  for (int b = threadIdx.x; b < b_loop; b += k_fast_threads) {
-    std::uint8_t sf = 127u;
-    if (b < blocks32) {
-      float v0[16], v1[16];
-      load_block16<kHadamard16, kWriteSwiglu>(input, x, smooth_scale, swiglu_out, row, b * 32, cols, v0);
-      load_block16<kHadamard16, kWriteSwiglu>(input, x, smooth_scale, swiglu_out, row, b * 32 + 16, cols, v1);
-      sf = quantize_block32_mxfp8(v0, v1, row_codes + b * 32);
-    }
-    store_packed_sf2_u16(sf, b, k64_blocks2, row, rows, s_stride, packed_sfs);
-  }
-}
-
-template <bool HasResidual, bool kHadamard16, bool kWriteNormOut>
-__global__ void __launch_bounds__(k_fast_threads, 1)
-    quantize_norm_mxfp8_kernel(NormArgs a, __nv_bfloat16* __restrict__ x,
-                               const __nv_bfloat16* __restrict__ smooth_scale, __nv_bfloat16* __restrict__ norm_out,
-                               int begin, int rows, std::uint8_t* __restrict__ codes,
-                               std::uint16_t* __restrict__ packed_sfs, int cols, int s_stride) {
-  __shared__ float smem[k_fast_warps];
-  const int index = blockIdx.x, tid = threadIdx.x;
-  const int blocks32 = cols / k_mxfp8_block;
-  const int k64_blocks2 = scale_k64_count(cols) * 2;
-  const int b_loop = (k64_blocks2 + 31) & ~31;
-  const NormRow nr = make_norm_row<HasResidual>(a, x, begin + index, cols);
-  __nv_bfloat16* norm_row = kWriteNormOut ? (norm_out + std::size_t(index) * cols) : nullptr;
-  std::uint8_t* row_codes = codes + std::size_t(index) * cols;
-
-  if (blocks32 <= k_fast_threads) {
-    float v0[16], v1[16], sum_sq = 0.0f;
-    if (tid < blocks32) {
-      sum_sq = load_x_residual_16<HasResidual>(nr, tid * 32, v0) +
-               load_x_residual_16<HasResidual>(nr, tid * 32 + 16, v1);
-    }
-    const float inv_rms = rsqrtf(block_reduce<k_fast_threads>(sum_sq, smem, SumOp{}) / static_cast<float>(cols) + a.eps);
-    if (tid < b_loop) {
-      std::uint8_t sf = 127u;
-      if (tid < blocks32) {
-        norm_block16<kHadamard16, false, kWriteNormOut>(a, nr, smooth_scale, norm_row, tid * 32, inv_rms, v0);
-        norm_block16<kHadamard16, false, kWriteNormOut>(a, nr, smooth_scale, norm_row, tid * 32 + 16, inv_rms, v1);
-        sf = quantize_block32_mxfp8(v0, v1, row_codes + tid * 32);
-      }
-      store_packed_sf2_u16(sf, tid, k64_blocks2, index, rows, s_stride, packed_sfs);
-    }
-    return;
-  }
-
-  float sum_sq = 0.0f;
-  for (int b = tid; b < blocks32; b += k_fast_threads) {
-    float v[16];
-    sum_sq += load_x_residual_16<HasResidual>(nr, b * 32, v) + load_x_residual_16<HasResidual>(nr, b * 32 + 16, v);
-  }
-  const float inv_rms = rsqrtf(block_reduce<k_fast_threads>(sum_sq, smem, SumOp{}) / static_cast<float>(cols) + a.eps);
-
-  for (int b = tid; b < b_loop; b += k_fast_threads) {
-    std::uint8_t sf = 127u;
-    if (b < blocks32) {
-      float v0[16], v1[16];
-      norm_block16<kHadamard16, true, kWriteNormOut>(a, nr, smooth_scale, norm_row, b * 32, inv_rms, v0);
-      norm_block16<kHadamard16, true, kWriteNormOut>(a, nr, smooth_scale, norm_row, b * 32 + 16, inv_rms, v1);
-      sf = quantize_block32_mxfp8(v0, v1, row_codes + b * 32);
-    }
-    store_packed_sf2_u16(sf, b, k64_blocks2, index, rows, s_stride, packed_sfs);
   }
 }
 
@@ -1056,14 +745,14 @@ Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, const We
     const bool write_swiglu = (input == Input::swiglu && has_lora);
     if (is_a8) {
       dispatch_bool(w.hadamard == k_block_elems, write_swiglu, [&]<bool H16, bool WS>() {
-        quantize_mxfp8_kernel<H16, WS><<<rows, k_fast_threads, 0, stream>>>(
+        quantize_mxfp8_kernel<H16, WS, false><<<rows, k_fast_threads, 0, stream>>>(
             input, x, w.smooth_scale, swiglu_buf, codes, reinterpret_cast<std::uint16_t*>(bs), rows, cols,
             out.scale_stride);
       });
     } else {
       dispatch_bool(w.hadamard == k_block_elems, input == Input::swiglu, write_swiglu,
                     [&]<bool H16, bool Swiglu, bool WS>() {
-                      quantize_activations_slow_kernel<H16, Swiglu, WS><<<rows, k_quant_threads, 0, stream>>>(
+                      quantize_activations_slow_kernel<H16, Swiglu, WS, false><<<rows, k_quant_threads, 0, stream>>>(
                           x, w.smooth_scale, swiglu_buf, codes, reinterpret_cast<std::uint32_t*>(bs),
                           const_cast<float*>(out.scale), rows, cols, out.scale_stride);
                     });
@@ -1135,13 +824,13 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
     const bool write_norm = (norm_out != nullptr);
     if (is_a8) {
       dispatch_bool(norm.residual.has_value(), w.hadamard == k_block_elems, write_norm, [&]<bool Res, bool H16, bool WN>() {
-        quantize_norm_mxfp8_kernel<Res, H16, WN><<<rows, k_fast_threads, 0, stream>>>(
+        quantize_norm_mxfp8_slow_kernel<Res, H16, WN, false><<<rows, k_fast_threads, 0, stream>>>(
             args, x, w.smooth_scale, norm_out, begin, rows, codes, reinterpret_cast<std::uint16_t*>(bs), cols,
             out.scale_stride);
       });
     } else {
       dispatch_bool(norm.residual.has_value(), w.hadamard == k_block_elems, write_norm, [&]<bool Res, bool H16, bool WN>() {
-        quantize_norm_slow_kernel<Res, H16, WN><<<rows, k_fast_threads, 0, stream>>>(
+        quantize_norm_slow_kernel<Res, H16, WN, false><<<rows, k_fast_threads, 0, stream>>>(
             args, x, w.smooth_scale, norm_out, begin, rows, codes, reinterpret_cast<std::uint32_t*>(bs),
             const_cast<float*>(out.scale), cols, out.scale_stride);
       });
