@@ -15,6 +15,7 @@
 #include <windows.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -52,6 +53,7 @@ constexpr int k_max_workers = 64, k_io_deadline_s = 30, k_recv_poll_s = 2;
 using Socket = SOCKET;
 constexpr Socket k_invalid_sock = INVALID_SOCKET;
 void close_sock(Socket s) { if (s != k_invalid_sock) ::closesocket(s); }
+void disable_sock_inherit(Socket s) { ::SetHandleInformation(reinterpret_cast<HANDLE>(s), HANDLE_FLAG_INHERIT, 0); }
 void set_sock_timeout(Socket s, int opt, int sec) {
   const DWORD ms = static_cast<DWORD>(sec) * 1000u;
   ::setsockopt(s, SOL_SOCKET, opt, reinterpret_cast<const char*>(&ms), sizeof(ms));
@@ -72,6 +74,7 @@ bool stop_requested() { return g_stop.load(std::memory_order_acquire); }
 using Socket = int;
 constexpr Socket k_invalid_sock = -1;
 void close_sock(Socket s) { if (s >= 0) ::close(s); }
+void disable_sock_inherit(Socket s) { (void)::fcntl(s, F_SETFD, FD_CLOEXEC); }
 void set_sock_timeout(Socket s, int opt, int sec) {
   timeval tv{.tv_sec = sec, .tv_usec = 0};
   ::setsockopt(s, SOL_SOCKET, opt, &tv, sizeof(tv));
@@ -350,6 +353,7 @@ Socket open_listener(const std::string& host, int port, std::string& bind_host) 
   const Socket listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (listen_fd == k_invalid_sock) throw std::runtime_error("serve: socket() failed: " + sock_err());
   SocketGuard fd_guard{listen_fd};
+  disable_sock_inherit(listen_fd);
   int reuse = 1;
   ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
 
@@ -360,7 +364,7 @@ Socket open_listener(const std::string& host, int port, std::string& bind_host) 
     throw std::runtime_error("serve: invalid IPv4 listen address '" + host + "'");
   if (::bind(listen_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0)
     throw std::runtime_error("serve: bind(" + bind_host + ":" + std::to_string(port) + ") failed: " + sock_err());
-  if (::listen(listen_fd, 64) != 0) throw std::runtime_error("serve: listen() failed: " + sock_err());
+  if (::listen(listen_fd, SOMAXCONN) != 0) throw std::runtime_error("serve: listen() failed: " + sock_err());
   fd_guard.fd = k_invalid_sock;
   return listen_fd;
 }
@@ -495,6 +499,7 @@ int serve(const ServeConfig& cfg) {
       if (!sock_eintr() && !stop_requested()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
       continue;
     }
+    disable_sock_inherit(client_fd);
     accept_client(client_fd, router, pool);
   }
 

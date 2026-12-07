@@ -1,4 +1,5 @@
 import base64
+import http.client
 import io
 import json
 import os
@@ -8,27 +9,52 @@ import urllib.error
 import urllib.request
 
 DEFAULT_SERVER_URL = "http://127.0.0.1:8080"
+RETRY_BUDGET_S = 30.0
+RETRY_BACKOFF_INITIAL_S = 0.25
+RETRY_BACKOFF_MAX_S = 2.0
 
 
-def _http_request(url, method="GET", body=None, content_type=None, timeout=600):
+def _http_request(url, method="GET", body=None, content_type=None, timeout=600, retry_budget_s=0.0):
     headers = {}
     if content_type:
         headers["Content-Type"] = content_type
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read()
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"tela serve HTTP {exc.code}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"tela serve unreachable at {url}: {exc.reason}") from exc
+    deadline = time.monotonic() + float(retry_budget_s)
+    delay_s = RETRY_BACKOFF_INITIAL_S
+    while True:
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"tela serve HTTP {exc.code}: {detail}") from exc
+        except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException) as exc:
+            remaining_s = deadline - time.monotonic()
+            if remaining_s <= 0.0:
+                reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+                raise RuntimeError(f"tela serve unreachable at {url}: {reason}") from exc
+            time.sleep(min(delay_s, remaining_s))
+            delay_s = min(delay_s * 2.0, RETRY_BACKOFF_MAX_S)
 
 
-def _json_request(url, method="GET", payload=None, timeout=600):
+def _json_request(url, method="GET", payload=None, timeout=600, retry_budget_s=0.0):
     raw = json.dumps(payload).encode("utf-8") if payload is not None else None
-    _, data = _http_request(url, method=method, body=raw, content_type="application/json" if raw else None, timeout=timeout)
+    _, data = _http_request(
+        url,
+        method=method,
+        body=raw,
+        content_type="application/json" if raw else None,
+        timeout=timeout,
+        retry_budget_s=retry_budget_s,
+    )
     return json.loads(data.decode("utf-8"))
+
+
+def _delete_video_job(base, job_id):
+    try:
+        _http_request(f"{base}/v1/videos/{job_id}", method="DELETE", timeout=10)
+    except Exception:
+        pass
 
 
 def _tensor_to_data_uri(image_tensor):
@@ -142,19 +168,15 @@ class TelaVideoRender:
 
         job = _json_request(base + "/v1/videos", method="POST", payload=payload)
         job_id = job["id"]
-        try:
-            while job.get("status") in ("queued", "in_progress"):
-                time.sleep(float(poll_interval_s))
-                job = _json_request(f"{base}/v1/videos/{job_id}")
-            if job.get("status") != "completed":
-                err = (job.get("error") or {}).get("message", "unknown error")
-                raise RuntimeError(f"tela video job {job_id} failed: {err}")
-            _, mp4_bytes = _http_request(f"{base}/v1/videos/{job_id}/content")
-        finally:
-            try:
-                _http_request(f"{base}/v1/videos/{job_id}", method="DELETE", timeout=10)
-            except Exception:
-                pass
+        while job.get("status") in ("queued", "in_progress"):
+            time.sleep(float(poll_interval_s))
+            job = _json_request(f"{base}/v1/videos/{job_id}", retry_budget_s=RETRY_BUDGET_S)
+        if job.get("status") != "completed":
+            if job.get("status") == "failed":
+                _delete_video_job(base, job_id)
+            err = (job.get("error") or {}).get("message", "unknown error")
+            raise RuntimeError(f"tela video job {job_id} failed: {err}")
+        _, mp4_bytes = _http_request(f"{base}/v1/videos/{job_id}/content", retry_budget_s=RETRY_BUDGET_S)
 
         out_file = output_path.strip() or os.path.join(tempfile.gettempdir(), f"{job_id}.mp4")
         parent = os.path.dirname(os.path.abspath(out_file))
@@ -162,6 +184,7 @@ class TelaVideoRender:
             os.makedirs(parent, exist_ok=True)
         with open(out_file, "wb") as fp:
             fp.write(mp4_bytes)
+        _delete_video_job(base, job_id)
         return (out_file,)
 
 
