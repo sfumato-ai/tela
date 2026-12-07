@@ -30,6 +30,11 @@ struct HostMemInfo {
   }
 };
 
+struct HostRangeResidency {
+  std::size_t resident_bytes = 0;
+  std::size_t committed_bytes = 0;
+};
+
 class MappedFile {
  public:
   MappedFile() noexcept;
@@ -129,6 +134,7 @@ void copy_stream(void* dst, const void* src, std::size_t bytes) noexcept;
 std::size_t page_size_bytes() noexcept;
 
 HostMemInfo host_mem_info() noexcept;
+HostRangeResidency host_range_residency(const void* ptr, std::size_t bytes) noexcept;
 std::size_t host_mem_available_bytes() noexcept;
 std::size_t host_mem_total_bytes() noexcept;
 std::size_t host_pin_limit_bytes() noexcept;

@@ -315,14 +315,35 @@ void test_reserved_host_va() {
   require(base != nullptr, "reserve_host non-null");
   require(reinterpret_cast<std::uintptr_t>(base) % pg == 0, "reserve_host page aligned");
 
+  const os::HostRangeResidency empty_res = os::host_range_residency(nullptr, 0);
+  require(empty_res.resident_bytes == 0 && empty_res.committed_bytes == 0, "null residency is zero");
+  const os::HostRangeResidency init_res = os::host_range_residency(base, k_bytes);
+  require(init_res.resident_bytes == 0 && init_res.committed_bytes == 0, "fresh reserve_host has zero residency");
+
   os::commit_host(base, std::size_t(1) << 20, std::size_t(2) << 20);
   auto* p = static_cast<std::uint8_t*>(base);
   std::memset(p + (std::size_t(1) << 20), 0x3c, std::size_t(2) << 20);
   require(p[std::size_t(1) << 20] == 0x3c && p[(std::size_t(3) << 20) - 1] == 0x3c, "committed range writable");
+#if defined(__linux__) || defined(_WIN32)
+  const os::HostRangeResidency touched_res = os::host_range_residency(p + (std::size_t(1) << 20), std::size_t(2) << 20);
+  require(touched_res.committed_bytes == (std::size_t(2) << 20), "touched range reported committed");
+  require(touched_res.resident_bytes == (std::size_t(2) << 20), "touched range reported resident");
+  const os::HostRangeResidency head_res = os::host_range_residency(base, std::size_t(1) << 20);
+  require(head_res.resident_bytes == 0 && head_res.committed_bytes == 0, "untouched prefix stays non-resident");
+#endif
 
   os::decommit_host(base, std::size_t(1) << 20, std::size_t(1) << 20);
   require(p[std::size_t(2) << 20] == 0x3c && p[(std::size_t(3) << 20) - 1] == 0x3c,
           "decommit preserves untouched neighbor range");
+#if defined(__linux__) || defined(_WIN32)
+  const os::HostRangeResidency decommitted_res =
+      os::host_range_residency(p + (std::size_t(1) << 20), std::size_t(1) << 20);
+  require(decommitted_res.resident_bytes == 0 && decommitted_res.committed_bytes == 0,
+          "decommit clears residency and commit");
+  const os::HostRangeResidency kept_res = os::host_range_residency(p + (std::size_t(2) << 20), std::size_t(1) << 20);
+  require(kept_res.resident_bytes == (std::size_t(1) << 20) && kept_res.committed_bytes == (std::size_t(1) << 20),
+          "neighbor remains resident after decommit");
+#endif
   os::commit_host(base, std::size_t(1) << 20, std::size_t(1) << 20);
   p[std::size_t(1) << 20] = 0x7e;
   require(p[std::size_t(1) << 20] == 0x7e, "recommitted range writable");
