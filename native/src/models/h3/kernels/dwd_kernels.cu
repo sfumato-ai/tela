@@ -13,6 +13,17 @@ namespace {
 
 __device__ __constant__ float k_color_mean[3] = {-0.03f, -0.088f, -0.188f};
 __device__ __constant__ float k_color_std[3] = {0.458f, 0.448f, 0.45f};
+static_assert(k_rope_theta == 100.f);
+__device__ __constant__ float k_rope_inv_freq[8] = {
+    1.0f,
+    0.5623413251903491f,
+    0.31622776601683794f,
+    0.17782794100389228f,
+    0.1f,
+    0.05623413251903491f,
+    0.03162277660168379f,
+    0.01778279410038923f,
+};
 
 __global__ void project_norm_params_kernel(const float* __restrict__ t_emb, const float* __restrict__ weight,
                                            const float* __restrict__ bias, float* __restrict__ out) {
@@ -60,9 +71,9 @@ __global__ void build_block_rope_kernel(int t0, int n_b, int h, int w, int shift
   if (axis == 0) coord = (float((t + shift_t) % k_block_t) + 0.5f) / float(k_block_t) * 2.f - 1.f;
   else if (axis == 1) coord = (float((y + shift_s) % k_window) + 0.5f) / float(k_window) * 2.f - 1.f;
   else coord = (float((x + shift_s) % k_window) + 0.5f) / float(k_window) * 2.f - 1.f;
-  const float angle = 2.f * std::numbers::pi_v<float> * coord * powf(k_rope_theta, -float(freq_i) / 8.f);
+  const float angle = 2.f * std::numbers::pi_v<float> * coord * k_rope_inv_freq[freq_i];
   float s = 0.f, c = 1.f;
-  sincosf(angle, &s, &c);
+  __sincosf(angle, &s, &c);
   rope[idx] = make_float2(c, s);
 }
 

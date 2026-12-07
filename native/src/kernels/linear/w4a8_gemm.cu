@@ -14,8 +14,7 @@ struct SmemSvd {
 };
 
 struct SmemEpilogue {
-
-  alignas(128) __nv_bfloat16 buf[kBM * 136];
+  alignas(128) __nv_bfloat16 buf[kBM * (kBN + 8)];
 };
 
 union SmemUnion {
@@ -109,13 +108,15 @@ __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(GemmArgs a) {
   const int m_tiles = (a.M + kBM - 1) / kBM;
   int tile_m = 0, tile_n = 0;
   map_cta(blockIdx.x, m_tiles, n_tiles, a.n_serpentine, tile_m, tile_n);
-
-  const int bm = tile_m * kBM;
-  const int bn = kDual ? (tile_n * 128) : (tile_n * kBN);
+  const std::uint32_t tm_tn = (static_cast<std::uint32_t>(tile_m) << 16) | static_cast<std::uint32_t>(tile_n);
 
   float acc[4][8][4];
-  run_mainloop<kDual, GroupSize>(sm.main, a.q_x, a.s_x, a.q_w, a.w_scale, a.M, a.N, a.K, a.s_x_stride, bm, bn, acc);
+  run_mainloop<kDual, GroupSize>(sm.main, a.q_x, a.s_x, a.q_w, a.w_scale, a.M, a.N, a.K, a.s_x_stride,
+                                 static_cast<int>(tm_tn >> 16) * kBM,
+                                 static_cast<int>(tm_tn & 0xffffu) * (kDual ? 128 : kBN), acc);
 
+  const int bm = static_cast<int>(tm_tn >> 16) * kBM;
+  const int bn = static_cast<int>(tm_tn & 0xffffu) * (kDual ? 128 : kBN);
   if (a.rank > 0 && a.lora_t != nullptr && a.lora_up != nullptr) {
     if (a.rank == 32) add_svd_r32<kDual>(smem_raw, a.lora_t, a.lora_up, a.M, a.N, bm, bn, acc);
     else add_svd_generic<kDual>(sm.svd, a.lora_t, a.lora_up, a.M, a.N, bm, bn, a.rank, acc);

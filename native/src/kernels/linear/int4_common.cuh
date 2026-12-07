@@ -261,6 +261,17 @@ __device__ __forceinline__ std::uint32_t pack_s8x4_sat127(float a, float b, floa
   return __byte_perm(lo, hi, 0x5410);
 }
 
+__device__ __forceinline__ float rcp_approx(float x) {
+  float r;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+
+__device__ __forceinline__ float rcp_fast(float x) {
+  const float r = rcp_approx(x);
+  return fmaf(r, fmaf(-x, r, 1.f), r);
+}
+
 template <int GroupSize, bool ApplyNorm = false>
 __device__ __forceinline__ uint2 quantize_group_s8_pack(const float (&v)[8], __half& scale_out) {
   constexpr float kScale = ApplyNorm ? hadamard_norm<GroupSize>() : 1.f;
@@ -273,7 +284,7 @@ __device__ __forceinline__ uint2 quantize_group_s8_pack(const float (&v)[8], __h
   for (int mask = 1; mask <= kMaxMask; mask <<= 1) amax = fmaxf(amax, __shfl_xor_sync(grp_mask, amax, mask));
   const __half s_h = __float2half_rn(fminf(fmaxf(amax * (kScale / 127.f), 1e-7f), 65504.f));
   scale_out = s_h;
-  const float inv_s = kScale * __frcp_rn(__half2float(s_h));
+  const float inv_s = kScale * rcp_fast(__half2float(s_h));
   return make_uint2(pack_s8x4_sat127(v[0] * inv_s, v[1] * inv_s, v[2] * inv_s, v[3] * inv_s),
                     pack_s8x4_sat127(v[4] * inv_s, v[5] * inv_s, v[6] * inv_s, v[7] * inv_s));
 }
@@ -296,7 +307,7 @@ __device__ __forceinline__ void load_inv_smooth(const __nv_bfloat16* __restrict_
     float sm[8];
     unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth + offset)), sm);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) inv_sm[j] = __frcp_rn(sm[j]);
+    for (int j = 0; j < 8; ++j) inv_sm[j] = rcp_fast(sm[j]);
   } else {
 #pragma unroll
     for (int j = 0; j < 8; ++j) inv_sm[j] = 1.f;
@@ -387,14 +398,12 @@ __device__ __forceinline__ void mma_s8_m16n8k32_acc(std::int32_t& d0, std::int32
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-__device__ __forceinline__ void unpack_s4x8_to_s8x8(std::uint32_t w, std::uint32_t& out_lo, std::uint32_t& out_hi) {
-  const std::uint32_t w_hi = w >> 4;
-  const std::uint32_t even = w & 0x0F0F0F0Fu;
-  const std::uint32_t odd = w_hi & 0x0F0F0F0Fu;
-  const std::uint32_t se_even = (w & 0x08080808u) * 30u + even;
-  const std::uint32_t se_odd = (w_hi & 0x08080808u) * 30u + odd;
-  out_lo = __byte_perm(se_even, se_odd, 0x5140u);
-  out_hi = __byte_perm(se_even, se_odd, 0x7362u);
+__device__ __forceinline__ void unpack_s4x8_to_s8x8_x16(std::uint32_t w, std::uint32_t& out_lo,
+                                                        std::uint32_t& out_hi) {
+  const std::uint32_t odd = w & 0xF0F0F0F0u;
+  const std::uint32_t even = (w << 4) & 0xF0F0F0F0u;
+  out_lo = __byte_perm(even, odd, 0x5140u);
+  out_hi = __byte_perm(even, odd, 0x7362u);
 }
 
 __device__ __forceinline__ int swizzle64_offset(int row, int chunk) {
@@ -501,20 +510,8 @@ __device__ __forceinline__ void accumulate_s4_pair(std::int32_t d0, std::int32_t
   a1[3] = fmaf(float(e3), s1 * sw1.y, a1[3]);
 }
 
-__device__ __forceinline__ void mma_s4_k128_fma(const std::uint32_t (&fa0)[4][4], const std::uint32_t (&fa1)[4][4],
-                                                std::uint32_t b00, std::uint32_t b10, std::uint32_t b01,
-                                                std::uint32_t b11, std::uint32_t c00, std::uint32_t c10,
-                                                std::uint32_t c01, std::uint32_t c11, const float (&sx)[4][2],
-                                                float2 sw0, float2 sw1, int n0, int n1, float (&acc)[4][8][4]) {
-#pragma unroll
-  for (int mi = 0; mi < 4; ++mi) {
-    std::int32_t d0, d1, d2, d3, e0, e1, e2, e3;
-    mma_s4_m16n8k64_zero(d0, d1, d2, d3, fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], b00, b10);
-    mma_s4_m16n8k64_zero(e0, e1, e2, e3, fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], b01, b11);
-    mma_s4_m16n8k64_acc(d0, d1, d2, d3, fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], c00, c10);
-    mma_s4_m16n8k64_acc(e0, e1, e2, e3, fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], c01, c11);
-    accumulate_s4_pair(d0, d1, d2, d3, e0, e1, e2, e3, sx[mi][0], sx[mi][1], sw0, sw1, acc[mi][n0], acc[mi][n1]);
-  }
+__device__ __forceinline__ float fast_swiglu(float gate, float up) {
+  return gate * rcp_approx(1.f + __expf(-gate)) * up;
 }
 
 template <int Stride, bool Swizzled>
@@ -525,10 +522,10 @@ __device__ __forceinline__ void store_swiglu_smem(const float (&acc)[4][8][4], _
     const int r0 = wm * 64 + mi * 16 + gid, r1 = r0 + 8;
 #pragma unroll
     for (int ni = 0; ni < 4; ++ni) {
-      const float o0 = swiglu(acc[mi][ni][0], acc[mi][ni + 4][0]);
-      const float o1 = swiglu(acc[mi][ni][1], acc[mi][ni + 4][1]);
-      const float o2 = swiglu(acc[mi][ni][2], acc[mi][ni + 4][2]);
-      const float o3 = swiglu(acc[mi][ni][3], acc[mi][ni + 4][3]);
+      const float o0 = fast_swiglu(acc[mi][ni][0], acc[mi][ni + 4][0]);
+      const float o1 = fast_swiglu(acc[mi][ni][1], acc[mi][ni + 4][1]);
+      const float o2 = fast_swiglu(acc[mi][ni][2], acc[mi][ni + 4][2]);
+      const float o3 = fast_swiglu(acc[mi][ni][3], acc[mi][ni + 4][3]);
       const int col = wn * 32 + ni * 8 + t4 * 2;
       if constexpr (Swizzled) {
         const int c_blk = col >> 3, c_in = col & 7;
@@ -605,8 +602,12 @@ __device__ __noinline__ void quantize_and_lora_down_256(std::uint8_t* smem_raw, 
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
     const int idx = tid + i * 256, r = idx >> 4, c = (idx & 15) << 3;
-    cp_async_cg_16(&sL0[swz_bf16_128(r, c)], fc2_lora_down + std::size_t(r) * N_half + bn_grp + c, true);
-    cp_async_cg_16(&sL1[swz_bf16_128(r, c)], fc2_lora_down + std::size_t(r) * N_half + bn_grp + 128 + c, true);
+    const std::uint32_t a0 = static_cast<std::uint32_t>(__cvta_generic_to_shared(&sL0[swz_bf16_128(r, c)]));
+    const std::uint32_t a1 = static_cast<std::uint32_t>(__cvta_generic_to_shared(&sL1[swz_bf16_128(r, c)]));
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" ::"r"(a0),
+                 "l"(fc2_lora_down + std::size_t(r) * N_half + bn_grp + c));
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" ::"r"(a1),
+                 "l"(fc2_lora_down + std::size_t(r) * N_half + bn_grp + 128 + c));
   }
   cp_async_commit();
 
@@ -690,14 +691,14 @@ __device__ __forceinline__ void cp_async_l2(void* smem_ptr, const void* gmem_ptr
   asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n" ::"r"(addr), "l"(gmem_ptr), "r"(src_size));
 }
 
-__device__ __forceinline__ float i32_div64(std::int32_t d) {
-  return __uint_as_float(0x48400000u + static_cast<std::uint32_t>(d)) - 196608.0f;
+__device__ __forceinline__ float i32_div1024(std::int32_t d) {
+  return __uint_as_float(0x46400000u + static_cast<std::uint32_t>(d)) - 12288.0f;
 }
 
 __device__ __forceinline__ void unpack_store_16(std::uint32_t w0, std::uint32_t w1, std::int8_t* dst) {
   uint4 u;
-  unpack_s4x8_to_s8x8(w0, u.x, u.y);
-  unpack_s4x8_to_s8x8(w1, u.z, u.w);
+  unpack_s4x8_to_s8x8_x16(w0, u.x, u.y);
+  unpack_s4x8_to_s8x8_x16(w1, u.z, u.w);
   *reinterpret_cast<uint4*>(dst) = u;
 }
 
@@ -783,12 +784,11 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
       cp_async_l2(&sm.sB[sst][r], w_scale + wide_off(g, N, pred ? gr : 0), pred);
     }
   };
-  auto unpack_b_ni2 = [&](int ni2, std::int8_t* dstB) {
-    const int bs8_0a = swizzle64_offset(tid >> 1, (tid & 1) * 2);
-    const auto* raw = reinterpret_cast<const uint2*>(&sm.B_raw[ni2 >> 1][tid]);
-    const uint2 u = raw[ni2 & 1];
-    const int off = (ni2 == 0) ? bs8_0a : (ni2 == 1) ? (bs8_0a ^ 16) : (ni2 == 2) ? (bs8_0a + 8192) : ((bs8_0a + 8192) ^ 16);
-    unpack_store_16(u.x, u.y, dstB + off);
+  auto unpack_b_half = [&](int half, std::int8_t* dstB) {
+    const int bs8_0a = swizzle64_offset(tid >> 1, (tid & 1) * 2) + (half ? 8192 : 0);
+    const uint4 u = sm.B_raw[half][tid];
+    unpack_store_16(u.x, u.y, dstB + bs8_0a);
+    unpack_store_16(u.z, u.w, dstB + (bs8_0a ^ 16));
   };
 
   __half2 acc_h2[4][8][2];
@@ -803,8 +803,8 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
   issue_b(0);
   cp_async_commit();
   cp_async_wait<0>();
-#pragma unroll
-  for (int ni2 = 0; ni2 < 4; ++ni2) unpack_b_ni2(ni2, sm.B_s8[0]);
+  unpack_b_half(0, sm.B_s8[0]);
+  unpack_b_half(1, sm.B_s8[0]);
   if ((K >> 6) > 1) issue_b(1);
   cp_async_commit();
   if ((K >> 6) > 1) issue_a(1, 1);
@@ -838,10 +838,10 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
         const int r0 = wm * 64 + mi * 16 + gid;
         const __half2 s0 = __half2half2(sm.sA[sst][r0]);
         const __half2 s1 = __half2half2(sm.sA[sst][r0 + 8]);
-        acc_h2[mi][p0][0] = __hfma2(__hmul2(__floats2half2_rn(i32_div64(d[mi][p0][0]), i32_div64(d[mi][p0][1])), sw0), s0, acc_h2[mi][p0][0]);
-        acc_h2[mi][p0][1] = __hfma2(__hmul2(__floats2half2_rn(i32_div64(d[mi][p0][2]), i32_div64(d[mi][p0][3])), sw0), s1, acc_h2[mi][p0][1]);
-        acc_h2[mi][p1][0] = __hfma2(__hmul2(__floats2half2_rn(i32_div64(d[mi][p1][0]), i32_div64(d[mi][p1][1])), sw1), s0, acc_h2[mi][p1][0]);
-        acc_h2[mi][p1][1] = __hfma2(__hmul2(__floats2half2_rn(i32_div64(d[mi][p1][2]), i32_div64(d[mi][p1][3])), sw1), s1, acc_h2[mi][p1][1]);
+        acc_h2[mi][p0][0] = __hfma2(__hmul2(__floats2half2_rn(i32_div1024(d[mi][p0][0]), i32_div1024(d[mi][p0][1])), sw0), s0, acc_h2[mi][p0][0]);
+        acc_h2[mi][p0][1] = __hfma2(__hmul2(__floats2half2_rn(i32_div1024(d[mi][p0][2]), i32_div1024(d[mi][p0][3])), sw0), s1, acc_h2[mi][p0][1]);
+        acc_h2[mi][p1][0] = __hfma2(__hmul2(__floats2half2_rn(i32_div1024(d[mi][p1][0]), i32_div1024(d[mi][p1][1])), sw1), s0, acc_h2[mi][p1][0]);
+        acc_h2[mi][p1][1] = __hfma2(__hmul2(__floats2half2_rn(i32_div1024(d[mi][p1][2]), i32_div1024(d[mi][p1][3])), sw1), s1, acc_h2[mi][p1][1]);
       }
     };
 
@@ -884,7 +884,7 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
           if (mh == 1) {
             ldmatrix_x4(fb[ni2][0], fb[ni2][1], fb[ni2][2], fb[ni2][3],
                         sm.B_s8[st_b] + (b_off0 ^ 32) + b_ni2_delta<IsDualSwiGLU>(ni2));
-            if (kt + 1 < (K >> 6)) unpack_b_ni2(ni2, sm.B_s8[st_b ^ 1]);
+            if (kt + 1 < (K >> 6) && (ni2 & 1) == 0) unpack_b_half(ni2 >> 1, sm.B_s8[st_b ^ 1]);
           }
         }
       }
@@ -946,53 +946,76 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
 }
 
 template <bool IsDualSwiGLU>
+__device__ __forceinline__ void mma_bf16_stage_r32(const std::uint8_t* stage_base, int wm, int wn, int lane,
+                                                   float (&acc)[4][8][4]) {
+  const int a_row0 = wm * 64 + (lane & 15);
+  const int a_c0 = lane >> 4;
+  const int b_c0 = (lane >> 3) & 1;
+#pragma unroll 1
+  for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+    for (int ni2 = 0; ni2 < 4; ++ni2) {
+      const int br = warp_n_base<IsDualSwiGLU>(wn, ni2 * 2) + (lane & 7) + ((lane & 16) >> 1);
+      std::uint32_t lb00, lb10, lb01, lb11;
+      ldmatrix_x4(lb00, lb10, lb01, lb11, stage_base + 8192 + swizzle64_offset(br, ks * 2 + b_c0));
+      const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
+      std::uint32_t a[2][4];
+      ldmatrix_x4(a[0][0], a[0][1], a[0][2], a[0][3], stage_base + swizzle64_offset(a_row0, ks * 2 + a_c0));
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        const int cur = mi & 1;
+        if (mi + 1 < 4) {
+          const int nxt = cur ^ 1;
+          ldmatrix_x4(a[nxt][0], a[nxt][1], a[nxt][2], a[nxt][3],
+                      stage_base + swizzle64_offset(a_row0 + (mi + 1) * 16, ks * 2 + a_c0));
+        }
+        mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3],
+                          a[cur][0], a[cur][1], a[cur][2], a[cur][3], lb00, lb10);
+        mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3],
+                          a[cur][0], a[cur][1], a[cur][2], a[cur][3], lb01, lb11);
+      }
+    }
+  }
+}
+
+template <bool IsDualSwiGLU>
+__device__ __forceinline__ void issue_bf16_stage_r32(std::uint8_t* stage_base, const __nv_bfloat16* mid,
+                                                     const __nv_bfloat16* up, int M, int N, int R, int rk, int bm,
+                                                     int bn, int tid) {
+  const int n_half = N >> 1;
+  std::uint8_t* sT = stage_base;
+  std::uint8_t* sL = stage_base + 8192;
+#pragma unroll
+  for (int it = 0; it < 2; ++it) {
+    const int idx = tid + it * kThreads, row = idx >> 2, chunk = idx & 3;
+    const int g_row = bm + row, col = rk + chunk * 8;
+    const bool pred = (g_row < M) && (col < R);
+    cp_async_l2(sT + swizzle64_offset(row, chunk),
+                mid + std::size_t(min(g_row, M - 1)) * R + (pred ? col : 0), pred);
+  }
+#pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    const int idx = tid + it * kThreads, row = idx >> 2, chunk = idx & 3;
+    const int g_row = map_n_row<IsDualSwiGLU>(bn, n_half, row);
+    const int col = rk + chunk * 8;
+    const bool pred = valid_n_row<IsDualSwiGLU>(bn, N, n_half, row) && (col < R);
+    cp_async_l2(sL + swizzle64_offset(row, chunk),
+                up + std::size_t(min(g_row, N - 1)) * R + (pred ? col : 0), pred);
+  }
+  cp_async_commit();
+}
+
+template <bool IsDualSwiGLU>
 __device__ __forceinline__ void add_svd_r32(std::uint8_t* smem_raw, const __nv_bfloat16* lora_t,
                                             const __nv_bfloat16* lora_up, int M, int N, int bm, int bn,
                                             float (&acc)[4][8][4]) {
   const int tid = threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31;
   const int wm = warp >> 2, wn = warp & 3;
-  const int n_half = N >> 1;
-  std::uint8_t* sT = smem_raw;
-  std::uint8_t* sL = smem_raw + 8192;
-
-#pragma unroll
-  for (int it = 0; it < 2; ++it) {
-    const int idx = tid + it * kThreads, row = idx >> 2, chunk = idx & 3;
-    const int g_row = bm + row;
-    cp_async_cg_16(sT + swizzle64_offset(row, chunk), lora_t + std::size_t(min(g_row, M - 1)) * 32 + chunk * 8,
-                   g_row < M);
-  }
-#pragma unroll
-  for (int it = 0; it < 4; ++it) {
-    const int idx = tid + it * kThreads, row = idx >> 2, chunk = idx & 3;
-    const int g_row = map_n_row<IsDualSwiGLU>(bn, n_half, row);
-    cp_async_cg_16(sL + swizzle64_offset(row, chunk), lora_up + std::size_t(min(g_row, N - 1)) * 32 + chunk * 8,
-                   valid_n_row<IsDualSwiGLU>(bn, N, n_half, row));
-  }
-  cp_async_commit();
+  issue_bf16_stage_r32<IsDualSwiGLU>(smem_raw, lora_t, lora_up, M, N, 32, 0, bm, bn, tid);
   cp_async_wait<0>();
   __syncthreads();
-
-#pragma unroll 1
-  for (int ks = 0; ks < 2; ++ks) {
-#pragma unroll
-    for (int ni2 = 0; ni2 < 4; ++ni2) {
-      const int b_base = warp_n_base<IsDualSwiGLU>(wn, ni2 * 2);
-      const int br = b_base + (lane & 7) + ((lane & 16) >> 1);
-      std::uint32_t lb00, lb10, lb01, lb11;
-      ldmatrix_x4(lb00, lb10, lb01, lb11, sL + swizzle64_offset(br, ks * 2 + ((lane >> 3) & 1)));
-      const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
-#pragma unroll
-      for (int mi = 0; mi < 4; ++mi) {
-        std::uint32_t a0, a1, a2, a3;
-        const int ra = wm * 64 + mi * 16 + (lane & 15);
-        ldmatrix_x4(a0, a1, a2, a3, sT + swizzle64_offset(ra, ks * 2 + (lane >> 4)));
-        mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3], a0, a1, a2, a3, lb00, lb10);
-        mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3], a0, a1, a2, a3, lb01, lb11);
-      }
-    }
-  }
+  mma_bf16_stage_r32<IsDualSwiGLU>(smem_raw, wm, wn, lane, acc);
   __syncthreads();
 }
 
@@ -1003,97 +1026,76 @@ __device__ __forceinline__ void add_lowrank_bf16_inline(std::uint8_t* smem_raw, 
   const int tid = threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31;
   const int wm = warp >> 2, wn = warp & 3;
-  const int n_half = N >> 1;
   constexpr int kStageBytes = 24576;
-
-  auto issue_rk = [&](int rk, int st) {
-    std::uint8_t* sT = smem_raw + st * kStageBytes;
-    std::uint8_t* sL = sT + 8192;
-#pragma unroll
-    for (int it = 0; it < 2; ++it) {
-      const int idx = tid + it * kThreads, row = idx >> 2, chunk = idx & 3;
-      const int g_row = bm + row, col = rk + chunk * 8;
-      const bool pred = (g_row < M) && (col < R);
-      cp_async_cg_16(sT + swizzle64_offset(row, chunk),
-                     mid + std::size_t(min(g_row, M - 1)) * R + (pred ? col : 0), pred);
-    }
-#pragma unroll
-    for (int it = 0; it < 4; ++it) {
-      const int idx = tid + it * kThreads, row = idx >> 2, chunk = idx & 3;
-      const int g_row = map_n_row<IsDualSwiGLU>(bn, n_half, row);
-      const int col = rk + chunk * 8;
-      const bool pred = valid_n_row<IsDualSwiGLU>(bn, N, n_half, row) && (col < R);
-      cp_async_cg_16(sL + swizzle64_offset(row, chunk),
-                     up + std::size_t(min(g_row, N - 1)) * R + (pred ? col : 0), pred);
-    }
-    cp_async_commit();
-  };
-
-  auto compute_stage = [&](int st) {
-    const std::uint8_t* sT = smem_raw + st * kStageBytes;
-    const std::uint8_t* sL = sT + 8192;
-#pragma unroll 1
-    for (int ks = 0; ks < 2; ++ks) {
-#pragma unroll
-      for (int ni2 = 0; ni2 < 4; ++ni2) {
-        const int b_base = warp_n_base<IsDualSwiGLU>(wn, ni2 * 2);
-        const int br = b_base + (lane & 7) + ((lane & 16) >> 1);
-        std::uint32_t lb00, lb10, lb01, lb11;
-        ldmatrix_x4(lb00, lb10, lb01, lb11, sL + swizzle64_offset(br, ks * 2 + ((lane >> 3) & 1)));
-        const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
-#pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-          std::uint32_t a0, a1, a2, a3;
-          const int ra = wm * 64 + mi * 16 + (lane & 15);
-          ldmatrix_x4(a0, a1, a2, a3, sT + swizzle64_offset(ra, ks * 2 + (lane >> 4)));
-          mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3],
-                            a0, a1, a2, a3, lb00, lb10);
-          mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3],
-                            a0, a1, a2, a3, lb01, lb11);
-        }
-      }
-    }
-  };
 
   if constexpr (DoubleBuf) {
     if (R <= 0) return;
-    issue_rk(0, 0);
+    issue_bf16_stage_r32<IsDualSwiGLU>(smem_raw, mid, up, M, N, R, 0, bm, bn, tid);
     int st = 0;
 #pragma unroll 1
     for (int rk = 0; rk < R; rk += 32) {
       const bool has_next = (rk + 32 < R);
       if (has_next) {
-        issue_rk(rk + 32, st ^ 1);
+        issue_bf16_stage_r32<IsDualSwiGLU>(smem_raw + (st ^ 1) * kStageBytes, mid, up, M, N, R, rk + 32, bm, bn, tid);
         cp_async_wait<1>();
       } else {
         cp_async_wait<0>();
       }
       __syncthreads();
-      compute_stage(st);
+      mma_bf16_stage_r32<IsDualSwiGLU>(smem_raw + st * kStageBytes, wm, wn, lane, acc);
       __syncthreads();
       st ^= 1;
     }
   } else {
 #pragma unroll 1
     for (int rk = 0; rk < R; rk += 32) {
-      issue_rk(rk, 0);
+      issue_bf16_stage_r32<IsDualSwiGLU>(smem_raw, mid, up, M, N, R, rk, bm, bn, tid);
       cp_async_wait<0>();
       __syncthreads();
-      compute_stage(0);
+      mma_bf16_stage_r32<IsDualSwiGLU>(smem_raw, wm, wn, lane, acc);
       __syncthreads();
     }
   }
 }
 
-// Inline branch loop reading SMEM descriptors so NVVM LICM does not hoist branch pointers across run_mainloop.
-template <bool IsDualSwiGLU, bool DoubleBuf = true>
-__device__ __forceinline__ void add_branches_bf16_smem(std::uint8_t* smem_raw, const SwiGLUBranch* sm_branches,
-                                                       int branch_count, int M, int N, int bm, int bn,
-                                                       float (&acc)[4][8][4]) {
+// Double-buffered across SVD + SMEM branch descriptors (49,152 B <= sizeof(SmemMain)) with 0 spills.
+template <bool IsDualSwiGLU>
+__device__ __forceinline__ void add_svd_and_branches_smem(std::uint8_t* smem_raw, const __nv_bfloat16* lora_t,
+                                                          const __nv_bfloat16* lora_up, bool has_svd,
+                                                          const SwiGLUBranch* sm_branches, int branch_count, int M,
+                                                          int N, int bm, int bn, float (&acc)[4][8][4],
+                                                          bool final_sync = true) {
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31;
+  const int wm = warp >> 2, wn = warp & 3;
+  constexpr int kStageBytes = 24576;
+
+  int st = -1;
 #pragma unroll 1
-  for (int bi = 0; bi < branch_count; ++bi) {
-    const SwiGLUBranch br = sm_branches[bi];
-    add_lowrank_bf16_inline<IsDualSwiGLU, DoubleBuf>(smem_raw, br.mid, br.up, M, N, br.rank, bm, bn, acc);
+  for (int bi = has_svd ? -1 : 0; bi < branch_count; ++bi) {
+    const __nv_bfloat16* mid = (bi < 0) ? lora_t : sm_branches[bi].mid;
+    const __nv_bfloat16* up = (bi < 0) ? lora_up : sm_branches[bi].up;
+    const int R = (bi < 0) ? 32 : sm_branches[bi].rank;
+#pragma unroll 1
+    for (int rk = 0; rk < R; rk += 32) {
+      if (st < 0) {
+        issue_bf16_stage_r32<IsDualSwiGLU>(smem_raw, mid, up, M, N, R, rk, bm, bn, tid);
+        st = 0;
+      } else {
+        issue_bf16_stage_r32<IsDualSwiGLU>(smem_raw + (st ^ 1) * kStageBytes, mid, up, M, N, R, rk, bm, bn, tid);
+        cp_async_wait<1>();
+        __syncthreads();
+        mma_bf16_stage_r32<IsDualSwiGLU>(smem_raw + st * kStageBytes, wm, wn, lane, acc);
+        __syncthreads();
+        st ^= 1;
+      }
+    }
+  }
+  if (st >= 0) {
+    cp_async_wait<0>();
+    __syncthreads();
+    mma_bf16_stage_r32<IsDualSwiGLU>(smem_raw + st * kStageBytes, wm, wn, lane, acc);
+    if (final_sync) __syncthreads();
   }
 }
 
@@ -1143,28 +1145,24 @@ __device__ __forceinline__ void store_epilogue_256(__nv_bfloat16* sC, const floa
     constexpr int kLD = kBN + 8;
     const int warp_n = bn + wn * 64;
     const int lane = tid & 31;
+    store_plain_smem<kLD, HasBias>(acc, bias, sC, wm * 64, warp_n, wn, gid, t4, N);
+    __syncthreads();
 #pragma unroll
-    for (int half_m = 0; half_m < 2; ++half_m) {
-      if (wm == half_m) store_plain_smem<kLD, HasBias>(acc, bias, sC, 0, warp_n, wn, gid, t4, N);
-      __syncthreads();
-#pragma unroll
-      for (int it = 0; it < 8; ++it) {
-        const int idx = tid + it * kThreads, r = idx >> 5, c = (idx & 31) * 8;
-        const int g_row = bm + half_m * 64 + r, g_col = bn + c;
-        if constexpr (!IsGate) {
-          if (g_row < M && g_col < N) {
-            const float4 vo = *reinterpret_cast<const float4*>(sC + r * kLD + c);
-            l2::store_f32x4_cs(reinterpret_cast<float*>(y + std::size_t(g_row) * N + g_col), vo);
-          }
-        } else {
-          int mod = 0;
-          if (lane == 0 && g_row < M)
-            mod = norm::find_mod(gate.ranges, gate.count, gate.row_mod, gate.begin + g_row);
-          mod = __shfl_sync(kAllLanes, mod, 0);
-          if (g_row < M && g_col < N) apply_gate_epilogue8(sC + r * kLD + c, gate, g_row, g_col, N, mod);
+    for (int it = 0; it < 16; ++it) {
+      const int idx = tid + it * kThreads, r = idx >> 5, c = (idx & 31) * 8;
+      const int g_row = bm + r, g_col = bn + c;
+      if constexpr (!IsGate) {
+        if (g_row < M && g_col < N) {
+          const float4 vo = *reinterpret_cast<const float4*>(sC + r * kLD + c);
+          l2::store_f32x4_cs(reinterpret_cast<float*>(y + std::size_t(g_row) * N + g_col), vo);
         }
+      } else {
+        int mod = 0;
+        if (lane == 0 && g_row < M)
+          mod = norm::find_mod(gate.ranges, gate.count, gate.row_mod, gate.begin + g_row);
+        mod = __shfl_sync(kAllLanes, mod, 0);
+        if (g_row < M && g_col < N) apply_gate_epilogue8(sC + r * kLD + c, gate, g_row, g_col, N, mod);
       }
-      if (half_m == 0) __syncthreads();
     }
   }
 }

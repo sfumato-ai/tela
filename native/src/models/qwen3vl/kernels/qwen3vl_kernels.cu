@@ -353,6 +353,17 @@ __global__ void to_bf16_kernel(const float* h, __nv_bfloat16* out, std::size_t v
   reinterpret_cast<uint2*>(out)[i] = packed;
 }
 
+__device__ __forceinline__ std::uint32_t unpack_w4x4_to_i8x4(std::uint32_t nib4, float step, float lo) {
+  auto deq = [&](int shift) -> std::uint32_t {
+    const float q = __uint_as_float(0x4B000000u | ((nib4 >> shift) & 0xFu)) - 8388608.0f;
+    const int v = max(-127, min(127, __float2int_rn(fmaf(q, step, lo))));
+    return static_cast<std::uint32_t>(v);
+  };
+  const std::uint32_t b01 = __byte_perm(deq(0), deq(4), 0x0040u);
+  const std::uint32_t b23 = __byte_perm(deq(8), deq(12), 0x0040u);
+  return __byte_perm(b01, b23, 0x5410u);
+}
+
 __global__ void __launch_bounds__(k_block_threads)
 unpack_w4g32_kernel(const std::uint32_t* __restrict__ codes, const std::uint16_t* __restrict__ params,
                     std::size_t chunks, uint2* __restrict__ out) {
@@ -362,16 +373,20 @@ unpack_w4g32_kernel(const std::uint32_t* __restrict__ codes, const std::uint16_t
   const std::uint16_t prm = params[tid >> 2];
   const float lo = float(static_cast<std::int8_t>(prm & 0xFFu));
   const float step = float(prm >> 8) * (1.0f / 15.0f);
+  out[tid] = make_uint2(unpack_w4x4_to_i8x4(packed, step, lo), unpack_w4x4_to_i8x4(packed >> 16, step, lo));
+}
 
-  auto deq = [&](int shift) -> std::uint32_t {
-    const float q = float((packed >> shift) & 0xFu);
-    int v = __float2int_rn(fmaf(q, step, lo));
-    v = max(-127, min(127, v));
-    return static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(v)));
-  };
-  const std::uint32_t w0 = deq(0) | (deq(4) << 8) | (deq(8) << 16) | (deq(12) << 24);
-  const std::uint32_t w1 = deq(16) | (deq(20) << 8) | (deq(24) << 16) | (deq(28) << 24);
-  out[tid] = make_uint2(w0, w1);
+__global__ void __launch_bounds__(k_block_threads)
+unpack_w4g32_vec4_kernel(const uint2* __restrict__ codes, const std::uint16_t* __restrict__ params,
+                         std::size_t halves, uint4* __restrict__ out) {
+  const std::size_t t = std::size_t(blockIdx.x) * k_block_threads + threadIdx.x;
+  if (t >= halves) return;
+  const uint2 pk = __ldg(codes + t);
+  const std::uint16_t prm = __ldg(params + (t >> 1));
+  const float lo = float(static_cast<std::int8_t>(prm & 0xFFu));
+  const float step = float(prm >> 8) * (1.0f / 15.0f);
+  out[t] = make_uint4(unpack_w4x4_to_i8x4(pk.x, step, lo), unpack_w4x4_to_i8x4(pk.x >> 16, step, lo),
+                      unpack_w4x4_to_i8x4(pk.y, step, lo), unpack_w4x4_to_i8x4(pk.y >> 16, step, lo));
 }
 
 __global__ void __launch_bounds__(k_head_dim)
@@ -678,8 +693,15 @@ void unpack_w4_to_i8(const std::uint8_t* codes, const std::uint16_t* params, int
                      cudaStream_t stream) {
   const std::size_t chunks = std::size_t(rows) * cols / 8;
   if (chunks == 0) return;
-  unpack_w4g32_kernel<<<blocks_for(chunks, k_block_threads), k_block_threads, 0, stream>>>(
-      reinterpret_cast<const std::uint32_t*>(codes), params, chunks, reinterpret_cast<uint2*>(out));
+  const bool aligned = ((reinterpret_cast<std::uintptr_t>(codes) | reinterpret_cast<std::uintptr_t>(out)) & 15u) == 0u;
+  if ((chunks & 3u) == 0u && aligned) {
+    const std::size_t halves = chunks >> 1;
+    unpack_w4g32_vec4_kernel<<<blocks_for(halves, k_block_threads), k_block_threads, 0, stream>>>(
+        reinterpret_cast<const uint2*>(codes), params, halves, reinterpret_cast<uint4*>(out));
+  } else {
+    unpack_w4g32_kernel<<<blocks_for(chunks, k_block_threads), k_block_threads, 0, stream>>>(
+        reinterpret_cast<const std::uint32_t*>(codes), params, chunks, reinterpret_cast<uint2*>(out));
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 

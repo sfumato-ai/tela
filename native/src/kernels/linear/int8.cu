@@ -32,37 +32,46 @@ constexpr int max_norm_passes = 4;
 constexpr int smem_group_stride = k_convrot_group16_smem_stride;
 constexpr unsigned all_lanes = 0xffffffffu;
 
+__device__ __forceinline__ void unpack_bf16_ptr(uint4 raw, float* dst) {
+  const auto* p = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 pair = __bfloat1622float2(p[i]);
+    dst[2 * i] = pair.x;
+    dst[2 * i + 1] = pair.y;
+  }
+}
+
 struct Activations {
   Input input;
   const __nv_bfloat16* x;
   template <bool Hint = true>
   __device__ void load_impl(int row, int col, int cols, float (&v)[16]) const {
-    float a[8], b[8];
     if constexpr (Hint) {
       const std::uint64_t pol = l2::policy<l2::Evict::first>();
       if (input == Input::plain) {
         const __nv_bfloat16* base = x + std::size_t(row) * cols + col;
-        unpack_bf16(l2::ld_stream<l2::Evict::first>(base, pol), a);
-        unpack_bf16(l2::ld_stream<l2::Evict::first>(base + 8, pol), b);
+        unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(base, pol), v);
+        unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(base + 8, pol), v + 8);
       } else {
         const __nv_bfloat16* r = x + std::size_t(row) * 2 * cols;
-        float up_a[8], up_b[8];
-        unpack_bf16(l2::ld_stream<l2::Evict::first>(r + col, pol), a);
-        unpack_bf16(l2::ld_stream<l2::Evict::first>(r + cols + col, pol), up_a);
-        unpack_bf16(l2::ld_stream<l2::Evict::first>(r + col + 8, pol), b);
-        unpack_bf16(l2::ld_stream<l2::Evict::first>(r + cols + col + 8, pol), up_b);
+        float up[8];
+        unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(r + col, pol), v);
+        unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(r + cols + col, pol), up);
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-          a[k] = swiglu(a[k], up_a[k]);
-          b[k] = swiglu(b[k], up_b[k]);
-        }
+        for (int k = 0; k < 8; ++k) v[k] = swiglu(v[k], up[k]);
+        unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(r + col + 8, pol), v + 8);
+        unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(r + cols + col + 8, pol), up);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[k + 8] = swiglu(v[k + 8], up[k]);
       }
     } else {
+      float a[8], b[8];
       read_input8(input, x, row, col, cols, a);
       read_input8(input, x, row, col + 8, cols, b);
-    }
 #pragma unroll
-    for (int i = 0; i < 8; ++i) v[i] = a[i], v[i + 8] = b[i];
+      for (int i = 0; i < 8; ++i) v[i] = a[i], v[i + 8] = b[i];
+    }
   }
   __device__ void operator()(int row, int col, int cols, float (&v)[16]) const { load_impl<true>(row, col, cols, v); }
 };
@@ -103,7 +112,7 @@ __device__ __forceinline__ void store_q16_cs(const float (&v)[16], float inv_sca
 }
 
 template <int Passes, int Warps = warps, bool Stochastic = false, class Load>
-__global__ void __launch_bounds__(Warps * 32)
+__global__ void __launch_bounds__(Warps * 32, Passes <= 2 ? 4 : (Passes <= 6 ? 2 : 1))
     quantize_rows(Load load, std::int8_t* codes, float* scale, int cols, std::uint64_t seed) {
   constexpr int k_hw = Warps * 2;
   __shared__ float warp_peak[Warps];
@@ -123,6 +132,8 @@ __global__ void __launch_bounds__(Warps * 32)
     rotate_group16(v[p], sm, t, half_mask);
 #pragma unroll
     for (int j = 0; j < 16; ++j) peak = fmaxf(peak, fabsf(v[p][j]));
+    // Prevents ptxas hoisting pass p+1 loads across rotate_group16 (0 spills on sm_120).
+    if constexpr (Passes > 1) asm volatile("" : "+f"(peak));
   }
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) peak = fmaxf(peak, __shfl_xor_sync(all_lanes, peak, offset));
@@ -170,11 +181,8 @@ __global__ void __launch_bounds__(warps * 32, 4)
 
   auto load_vec16 = [&](int r, int g, float (&dst)[16]) {
     const __nv_bfloat16* p = x + std::size_t(r) * cols + g * group + 16 * t;
-    float a[8], b[8];
-    unpack_bf16(l2::ld_stream_256b<l2::Evict::first>(p, pol), a);
-    unpack_bf16(l2::ld_stream_256b<l2::Evict::first>(p + 8, pol), b);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) dst[i] = a[i], dst[i + 8] = b[i];
+    unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(p, pol), dst);
+    unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(p + 8, pol), dst + 8);
   };
 
   float va[16], vb[16];
@@ -296,16 +304,6 @@ struct NormArgs {
   const std::int32_t* row_mod;
 };
 
-__device__ __forceinline__ std::uint32_t pack_s8x4_clamped(float a, float b, float c, float d) {
-  const std::uint32_t qa = static_cast<std::uint32_t>(__float2int_rn(fminf(127.f, fmaxf(-127.f, a))));
-  const std::uint32_t qb = static_cast<std::uint32_t>(__float2int_rn(fminf(127.f, fmaxf(-127.f, b))));
-  const std::uint32_t qc = static_cast<std::uint32_t>(__float2int_rn(fminf(127.f, fmaxf(-127.f, c))));
-  const std::uint32_t qd = static_cast<std::uint32_t>(__float2int_rn(fminf(127.f, fmaxf(-127.f, d))));
-  const std::uint32_t lo = __byte_perm(qa, qb, 0x0040);
-  const std::uint32_t hi = __byte_perm(qc, qd, 0x0040);
-  return __byte_perm(lo, hi, 0x5410);
-}
-
 __device__ __forceinline__ void norm_pair4(const __nv_bfloat162* hp, const __nv_bfloat162* wp, float4 sh,
                                            float4 sc, float inverse, float* dst) {
   const float2 h0 = __bfloat1622float2(hp[0]), w0 = __bfloat1622float2(wp[0]);
@@ -320,9 +318,13 @@ __device__ __forceinline__ void norm_pair4(const __nv_bfloat162* hp, const __nv_
   dst[2] = f1.x; dst[3] = f1.y;
 }
 
-__device__ __forceinline__ float4 ld_f4_last(const float* p, std::uint64_t) {
-  return __ldg(reinterpret_cast<const float4*>(p));
+__device__ __forceinline__ float4 ld_f4_last(const float* p, std::uint64_t pol) {
+  const uint4 raw = l2::ld_cached<l2::Evict::last>(p, pol);
+  return *reinterpret_cast<const float4*>(&raw);
 }
+
+// XOR bit 3 into bit 0 so both lane-indexed STS.128 and 2*t-indexed LDS.128 hit all 8 bank groups (0 bank conflicts).
+__device__ __forceinline__ int swz_staged_u4(int slot) { return slot ^ ((slot >> 3) & 1); }
 
 __device__ __forceinline__ uint4 mod_bf16x8_loaded(uint4 hraw, uint4 wraw, float4 sh0, float4 sc0p1, float4 sh1,
                                                    float4 sc1p1, float inverse) {
@@ -369,7 +371,6 @@ __device__ __forceinline__ void store_q16(const float (&v)[16], float inv_scale,
   store_q16_cs(v, inv_scale, dst);
 }
 
-// Joint 2-row kernel for 15..21 groups (e.g. cols=5376): packs 21+7=28 groups into 15232 B SMEM for 3 full 14-half-warp ConvRot passes (0 idle half-warps, 0 spills).
 __global__ void __launch_bounds__(norm_warps * 32, 4)
     quantize_norm_rows_pair_g21(NormArgs a, const __nv_bfloat16* x, int begin, int rows, std::int8_t* codes,
                                 float* scale, int cols) {
@@ -378,6 +379,7 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
     uint4 staged[28 * 32];
   } smem;
   __shared__ float warp_sum[2][norm_warps], warp_peak[norm_warps];
+  __shared__ int s_mod[2];
 
   const int idx0 = int(blockIdx.x) * 2;
   const int idx1 = idx0 + 1;
@@ -388,12 +390,11 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
   const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub;
   const unsigned half_mask = sub == 0 ? 0x0000ffffu : 0xffff0000u;
   float* sm = smem.scratch + hw * smem_group_stride;
-  const int mod0 = norm::find_mod(a.ranges, a.count, a.row_mod, row0);
-  const int mod1 = norm::find_mod(a.ranges, a.count, a.row_mod, row1);
   const std::size_t base0 = std::size_t(row0) * cols;
   const std::size_t base1 = std::size_t(row1) * cols;
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
 
+  const std::uint64_t pf = l2::policy<l2::Evict::first>();
+  const std::uint64_t pl = l2::policy<l2::Evict::last>();
   uint4 held0[3], held1[3];
   float sum0 = 0.f, sum1 = 0.f;
 #pragma unroll
@@ -401,7 +402,7 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
     const int g = warp + g0 * norm_warps;
     if (g >= n_groups) continue;
     const int c = g * group + 8 * lane;
-    held0[g0] = l2::ld_stream_256b<l2::Evict::first>(x + base0 + c, pol);
+    held0[g0] = l2::ld_stream<l2::Evict::first>(x + base0 + c, pf);
     const auto* hp0 = reinterpret_cast<const __nv_bfloat162*>(&held0[g0]);
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
@@ -410,7 +411,7 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
       sum0 = fmaf(hv.y, hv.y, sum0);
     }
     if (has1) {
-      held1[g0] = l2::ld_stream_256b<l2::Evict::first>(x + base1 + c, pol);
+      held1[g0] = l2::ld_stream<l2::Evict::first>(x + base1 + c, pf);
       const auto* hp1 = reinterpret_cast<const __nv_bfloat162*>(&held1[g0]);
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
@@ -429,7 +430,12 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
     warp_sum[0][warp] = sum0;
     warp_sum[1][warp] = sum1;
   }
+  if (tid == 0) {
+    s_mod[0] = norm::find_mod(a.ranges, a.count, a.row_mod, row0);
+    s_mod[1] = has1 ? norm::find_mod(a.ranges, a.count, a.row_mod, row1) : s_mod[0];
+  }
   __syncthreads();
+  const int mod0 = s_mod[0], mod1 = s_mod[1];
   float ts0 = 0.f, ts1 = 0.f;
 #pragma unroll
   for (int w = 0; w < norm_warps; ++w) {
@@ -444,39 +450,41 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
   const float* sh_ptr1 = a.shift + std::size_t(mod1) * a.stride;
   const float* sc_ptr1 = a.scale + std::size_t(mod1) * a.stride;
   const bool same_mod = (mod0 == mod1);
-  const std::uint64_t pol_last = l2::policy<l2::Evict::last>();
+  const int st_lane = swz_staged_u4(lane);
+  const int st_t0 = swz_staged_u4(2 * t);
+  const int st_t1 = swz_staged_u4(2 * t + 1);
   uint4 rem1[2];
 #pragma unroll
   for (int g0 = 0; g0 < 3; ++g0) {
     const int g = warp + g0 * norm_warps;
     if (g >= n_groups) continue;
     const int c = g * group + 8 * lane;
-    const uint4 wraw = __ldg(reinterpret_cast<const uint4*>(a.weight + c));
-    const float4 sh0 = ld_f4_last(sh_ptr0 + c, pol_last);
-    const float4 sh1 = ld_f4_last(sh_ptr0 + c + 4, pol_last);
-    const float4 sc0 = add1_f4(ld_f4_last(sc_ptr0 + c, pol_last));
-    const float4 sc1 = add1_f4(ld_f4_last(sc_ptr0 + c + 4, pol_last));
-    smem.staged[g * 32 + lane] = mod_bf16x8_loaded(held0[g0], wraw, sh0, sc0, sh1, sc1, inv0);
+    const uint4 wraw = l2::ld_cached<l2::Evict::last>(a.weight + c, pl);
+    const float4 sh0 = ld_f4_last(sh_ptr0 + c, pl);
+    const float4 sh1 = ld_f4_last(sh_ptr0 + c + 4, pl);
+    const float4 sc0 = add1_f4(ld_f4_last(sc_ptr0 + c, pl));
+    const float4 sc1 = add1_f4(ld_f4_last(sc_ptr0 + c + 4, pl));
+    smem.staged[g * 32 + st_lane] = mod_bf16x8_loaded(held0[g0], wraw, sh0, sc0, sh1, sc1, inv0);
     if (has1) {
       const uint4 m1 = same_mod
                            ? mod_bf16x8_loaded(held1[g0], wraw, sh0, sc0, sh1, sc1, inv1)
-                           : mod_bf16x8_loaded(held1[g0], wraw, ld_f4_last(sh_ptr1 + c, pol_last),
-                                               add1_f4(ld_f4_last(sc_ptr1 + c, pol_last)),
-                                               ld_f4_last(sh_ptr1 + c + 4, pol_last),
-                                               add1_f4(ld_f4_last(sc_ptr1 + c + 4, pol_last)), inv1);
-      if (g0 == 0) smem.staged[(21 + warp) * 32 + lane] = m1;
+                           : mod_bf16x8_loaded(held1[g0], wraw, ld_f4_last(sh_ptr1 + c, pl),
+                                               add1_f4(ld_f4_last(sc_ptr1 + c, pl)),
+                                               ld_f4_last(sh_ptr1 + c + 4, pl),
+                                               add1_f4(ld_f4_last(sc_ptr1 + c + 4, pl)), inv1);
+      if (g0 == 0) smem.staged[(21 + warp) * 32 + st_lane] = m1;
       else rem1[g0 - 1] = m1;
     }
   }
   __syncthreads();
 
   float va[16], vb[16];
-  unpack_u4_to_f16(smem.staged[hw * 32 + 2 * t], smem.staged[hw * 32 + 2 * t + 1], va);
+  unpack_u4_to_f16(smem.staged[hw * 32 + st_t0], smem.staged[hw * 32 + st_t1], va);
   const bool b_is_row0 = (hw < 7);
   const bool b_valid = b_is_row0 ? (14 + hw < n_groups) : has1;
   if (b_valid) {
     const int sslot = 14 + hw;
-    unpack_u4_to_f16(smem.staged[sslot * 32 + 2 * t], smem.staged[sslot * 32 + 2 * t + 1], vb);
+    unpack_u4_to_f16(smem.staged[sslot * 32 + st_t0], smem.staged[sslot * 32 + st_t1], vb);
   }
   __syncthreads();
 
@@ -499,19 +507,19 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
   const float top0 = fmaxf(peak0, 1e-30f), inv_s0 = 127.f / top0;
   if (tid == 0) scale[idx0] = top0 / 127.f;
   if (has1) {
-    smem.staged[warp * 32 + lane] = rem1[0];
-    if (14 + warp < n_groups) smem.staged[(7 + warp) * 32 + lane] = rem1[1];
+    smem.staged[warp * 32 + st_lane] = rem1[0];
+    if (14 + warp < n_groups) smem.staged[(7 + warp) * 32 + st_lane] = rem1[1];
   }
-  store_q16(va, inv_s0, codes + std::size_t(idx0) * cols + hw * group + 16 * t, pol);
+  store_q16_cs(va, inv_s0, codes + std::size_t(idx0) * cols + hw * group + 16 * t);
   if (b_is_row0 && b_valid) {
-    store_q16(vb, inv_s0, codes + std::size_t(idx0) * cols + (14 + hw) * group + 16 * t, pol);
+    store_q16_cs(vb, inv_s0, codes + std::size_t(idx0) * cols + (14 + hw) * group + 16 * t);
   }
 
   if (has1) {
     __syncthreads();
     const int g1 = 7 + hw;
     const bool c_valid = (g1 < n_groups);
-    if (c_valid) unpack_u4_to_f16(smem.staged[hw * 32 + 2 * t], smem.staged[hw * 32 + 2 * t + 1], va);
+    if (c_valid) unpack_u4_to_f16(smem.staged[hw * 32 + st_t0], smem.staged[hw * 32 + st_t1], va);
     __syncthreads();
     if (c_valid) rotate_group16(va, sm, t, half_mask);
 
@@ -532,8 +540,8 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
     for (int w = 0; w < norm_warps; ++w) peak1 = fmaxf(peak1, warp_peak[w]);
     const float top1 = fmaxf(peak1, 1e-30f), inv_s1 = 127.f / top1;
     if (tid == 0) scale[idx1] = top1 / 127.f;
-    if (c_valid) store_q16(va, inv_s1, codes + std::size_t(idx1) * cols + g1 * group + 16 * t, pol);
-    if (!b_is_row0) store_q16(vb, inv_s1, codes + std::size_t(idx1) * cols + (hw - 7) * group + 16 * t, pol);
+    if (c_valid) store_q16_cs(va, inv_s1, codes + std::size_t(idx1) * cols + g1 * group + 16 * t);
+    if (!b_is_row0) store_q16_cs(vb, inv_s1, codes + std::size_t(idx1) * cols + (hw - 7) * group + 16 * t);
   }
 }
 
@@ -569,7 +577,7 @@ __global__ void __launch_bounds__(norm_warps * 32, StridedPasses <= 3 ? 4 : 3)
     const int g = warp + g0 * norm_warps;
     if (g >= n_groups) continue;
     const int c = g * group + 8 * lane;
-    held0[g0] = l2::ld_stream_256b<l2::Evict::first>(x + base0 + c, pol);
+    held0[g0] = l2::ld_stream<l2::Evict::first>(x + base0 + c, pol);
     const auto* hp0 = reinterpret_cast<const __nv_bfloat162*>(&held0[g0]);
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
@@ -578,7 +586,7 @@ __global__ void __launch_bounds__(norm_warps * 32, StridedPasses <= 3 ? 4 : 3)
       sum0 = fmaf(hv.y, hv.y, sum0);
     }
     if (has1) {
-      held1[g0] = l2::ld_stream_256b<l2::Evict::first>(x + base1 + c, pol);
+      held1[g0] = l2::ld_stream<l2::Evict::first>(x + base1 + c, pol);
       const auto* hp1 = reinterpret_cast<const __nv_bfloat162*>(&held1[g0]);
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
@@ -614,17 +622,20 @@ __global__ void __launch_bounds__(norm_warps * 32, StridedPasses <= 3 ? 4 : 3)
   const bool same_mod = (mod0 == mod1);
   const std::uint64_t pol_last = l2::policy<l2::Evict::last>();
 
+  const int st_lane = swz_staged_u4(lane);
+  const int st_t0 = swz_staged_u4(2 * t);
+  const int st_t1 = swz_staged_u4(2 * t + 1);
 #pragma unroll
   for (int g0 = 0; g0 < StridedPasses; ++g0) {
     const int g = warp + g0 * norm_warps;
     if (g >= n_groups) continue;
     const int c = g * group + 8 * lane;
-    const uint4 wraw = __ldg(reinterpret_cast<const uint4*>(a.weight + c));
+    const uint4 wraw = l2::ld_cached<l2::Evict::last>(a.weight + c, pol_last);
     const float4 sh0 = ld_f4_last(sh_ptr0 + c, pol_last);
     const float4 sh1 = ld_f4_last(sh_ptr0 + c + 4, pol_last);
     const float4 sc0 = add1_f4(ld_f4_last(sc_ptr0 + c, pol_last));
     const float4 sc1 = add1_f4(ld_f4_last(sc_ptr0 + c + 4, pol_last));
-    smem.staged[g * 32 + lane] = mod_bf16x8_loaded(held0[g0], wraw, sh0, sc0, sh1, sc1, inv0);
+    smem.staged[g * 32 + st_lane] = mod_bf16x8_loaded(held0[g0], wraw, sh0, sc0, sh1, sc1, inv0);
     if (has1) {
       if (same_mod) {
         held1[g0] = mod_bf16x8_loaded(held1[g0], wraw, sh0, sc0, sh1, sc1, inv1);
@@ -643,7 +654,7 @@ __global__ void __launch_bounds__(norm_warps * 32, StridedPasses <= 3 ? 4 : 3)
 #pragma unroll
     for (int p = 0; p < Passes; ++p) {
       const int g = hw + p * norm_half_warps;
-      if (g < n_groups) unpack_u4_to_f16(smem.staged[g * 32 + 2 * t], smem.staged[g * 32 + 2 * t + 1], v[p]);
+      if (g < n_groups) unpack_u4_to_f16(smem.staged[g * 32 + st_t0], smem.staged[g * 32 + st_t1], v[p]);
     }
     __syncthreads();
 #pragma unroll
@@ -676,7 +687,7 @@ __global__ void __launch_bounds__(norm_warps * 32, StridedPasses <= 3 ? 4 : 3)
 #pragma unroll
     for (int g0 = 0; g0 < StridedPasses; ++g0) {
       const int g = warp + g0 * norm_warps;
-      if (g < n_groups) smem.staged[g * 32 + lane] = held1[g0];
+      if (g < n_groups) smem.staged[g * 32 + st_lane] = held1[g0];
     }
     __syncthreads();
     finish_staged_row(idx1);
@@ -696,29 +707,32 @@ __global__ void __launch_bounds__(norm_warps * 32, (Passes <= 2 && !HasResidual)
   const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub;
   const unsigned half_mask = sub == 0 ? 0x0000ffffu : 0xffff0000u;
   float* sm = smem.scratch + hw * smem_group_stride;
-  const int mod = norm::find_mod(a.ranges, a.count, a.row_mod, row);
+  int mod = 0;
+  if (lane == 0) mod = norm::find_mod(a.ranges, a.count, a.row_mod, row);
+  mod = __shfl_sync(all_lanes, mod, 0);
   const std::size_t base = std::size_t(row) * cols;
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
   const float *row_shift = a.shift + std::size_t(mod) * a.stride, *row_scale = a.scale + std::size_t(mod) * a.stride;
 
   uint4 held[Passes][2];
   float sum = 0.f;
   if constexpr (Passes <= 2) {
+    const int st_lane = swz_staged_u4(lane);
+    const int st_t0 = swz_staged_u4(2 * t);
+    const int st_t1 = swz_staged_u4(2 * t + 1);
 #pragma unroll
     for (int g0 = 0; g0 < StridedPasses; ++g0) {
       const int g = warp + g0 * norm_warps;
       if (g >= n_groups) continue;
       const int c = g * group + 8 * lane;
-      uint4 raw = HasResidual ? l2::ld_kv<l2::Evict::first>(x + base + c, pol)
-                              : l2::ld_stream<l2::Evict::first>(x + base + c, pol);
+      uint4 raw = *reinterpret_cast<const uint4*>(x + base + c);
       if constexpr (HasResidual) {
-        const uint4 yraw = l2::ld_stream<l2::Evict::first>(a.y + base + c, pol);
+        const uint4 yraw = *reinterpret_cast<const uint4*>(a.y + base + c);
         const float4* gp = reinterpret_cast<const float4*>(a.gate + std::size_t(mod) * a.stride + c);
         auto* hp = reinterpret_cast<__nv_bfloat162*>(&raw);
         const auto* yp = reinterpret_cast<const __nv_bfloat162*>(&yraw);
 #pragma unroll
         for (int q = 0; q < 2; ++q) {
-          const float4 gv = gp[q];
+          const float4 gv = __ldg(gp + q);
           const float2 h0 = __bfloat1622float2(hp[2 * q]), y0 = __bfloat1622float2(yp[2 * q]);
           const __nv_bfloat162 n0 = __floats2bfloat162_rn(fmaf(y0.x, gv.x, h0.x), fmaf(y0.y, gv.y, h0.y));
           hp[2 * q] = n0;
@@ -732,7 +746,7 @@ __global__ void __launch_bounds__(norm_warps * 32, (Passes <= 2 && !HasResidual)
           sum = fmaf(f1.x, f1.x, sum);
           sum = fmaf(f1.y, f1.y, sum);
         }
-        l2::st16<l2::Evict::first>(x + base + c, raw, pol);
+        *reinterpret_cast<uint4*>(x + base + c) = raw;
       } else {
         const auto* hp = reinterpret_cast<const __nv_bfloat162*>(&raw);
 #pragma unroll
@@ -742,7 +756,7 @@ __global__ void __launch_bounds__(norm_warps * 32, (Passes <= 2 && !HasResidual)
           sum = fmaf(hv.y, hv.y, sum);
         }
       }
-      smem.staged[g * 32 + lane] = raw;
+      smem.staged[g * 32 + st_lane] = raw;
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_xor_sync(all_lanes, sum, offset);
@@ -752,8 +766,8 @@ __global__ void __launch_bounds__(norm_warps * 32, (Passes <= 2 && !HasResidual)
     for (int p = 0; p < Passes; ++p) {
       const int g = hw + p * norm_half_warps;
       if (g < n_groups) {
-        held[p][0] = smem.staged[g * 32 + 2 * t];
-        held[p][1] = smem.staged[g * 32 + 2 * t + 1];
+        held[p][0] = smem.staged[g * 32 + st_t0];
+        held[p][1] = smem.staged[g * 32 + st_t1];
       }
     }
     __syncthreads();
@@ -766,16 +780,15 @@ __global__ void __launch_bounds__(norm_warps * 32, (Passes <= 2 && !HasResidual)
 #pragma unroll
       for (int s = 0; s < 2; ++s) {
         const int c = col + 8 * s;
-        uint4 raw = HasResidual ? l2::ld_kv<l2::Evict::first>(x + base + c, pol)
-                                : l2::ld_stream<l2::Evict::first>(x + base + c, pol);
+        uint4 raw = *reinterpret_cast<const uint4*>(x + base + c);
         if constexpr (HasResidual) {
-          const uint4 yraw = l2::ld_stream<l2::Evict::first>(a.y + base + c, pol);
+          const uint4 yraw = *reinterpret_cast<const uint4*>(a.y + base + c);
           const float4* gp = reinterpret_cast<const float4*>(a.gate + std::size_t(mod) * a.stride + c);
           auto* hp = reinterpret_cast<__nv_bfloat162*>(&raw);
           const auto* yp = reinterpret_cast<const __nv_bfloat162*>(&yraw);
 #pragma unroll
           for (int q = 0; q < 2; ++q) {
-            const float4 gv = gp[q];
+            const float4 gv = __ldg(gp + q);
             const float2 h0 = __bfloat1622float2(hp[2 * q]), y0 = __bfloat1622float2(yp[2 * q]);
             const __nv_bfloat162 n0 = __floats2bfloat162_rn(fmaf(y0.x, gv.x, h0.x), fmaf(y0.y, gv.y, h0.y));
             hp[2 * q] = n0;
@@ -789,7 +802,7 @@ __global__ void __launch_bounds__(norm_warps * 32, (Passes <= 2 && !HasResidual)
             sum = fmaf(f1.x, f1.x, sum);
             sum = fmaf(f1.y, f1.y, sum);
           }
-          l2::st16<l2::Evict::first>(x + base + c, raw, pol);
+          *reinterpret_cast<uint4*>(x + base + c) = raw;
         } else {
           const auto* hp = reinterpret_cast<const __nv_bfloat162*>(&raw);
 #pragma unroll
@@ -822,13 +835,13 @@ __global__ void __launch_bounds__(norm_warps * 32, (Passes <= 2 && !HasResidual)
 #pragma unroll
       for (int s = 0; s < 2; ++s) {
         const int c = col + 8 * s;
-        const uint4 wraw = *reinterpret_cast<const uint4*>(a.weight + c);
+        const uint4 wraw = __ldg(reinterpret_cast<const uint4*>(a.weight + c));
         const auto* hp = reinterpret_cast<const __nv_bfloat162*>(&held[p][s]);
         const auto* wp = reinterpret_cast<const __nv_bfloat162*>(&wraw);
         const float4* shp = reinterpret_cast<const float4*>(row_shift + c);
         const float4* scp = reinterpret_cast<const float4*>(row_scale + c);
-        norm_pair4(hp, wp, shp[0], scp[0], inverse, &v[p][8 * s]);
-        norm_pair4(hp + 2, wp + 2, shp[1], scp[1], inverse, &v[p][8 * s + 4]);
+        norm_pair4(hp, wp, __ldg(shp), __ldg(scp), inverse, &v[p][8 * s]);
+        norm_pair4(hp + 2, wp + 2, __ldg(shp + 1), __ldg(scp + 1), inverse, &v[p][8 * s + 4]);
       }
       rotate_group16(v[p], sm, t, half_mask);
 #pragma unroll
@@ -849,13 +862,11 @@ __global__ void __launch_bounds__(norm_warps * 32, (Passes <= 2 && !HasResidual)
   for (int p = 0; p < Passes; ++p) {
     const int g = hw + p * norm_half_warps;
     if (g >= n_groups) continue;
-    const std::size_t at = std::size_t(index) * cols + g * group + 16 * t;
-    const uint4 packed = make_uint4(
-        pack_s8x4_clamped(v[p][0] * inv_scale, v[p][1] * inv_scale, v[p][2] * inv_scale, v[p][3] * inv_scale),
-        pack_s8x4_clamped(v[p][4] * inv_scale, v[p][5] * inv_scale, v[p][6] * inv_scale, v[p][7] * inv_scale),
-        pack_s8x4_clamped(v[p][8] * inv_scale, v[p][9] * inv_scale, v[p][10] * inv_scale, v[p][11] * inv_scale),
-        pack_s8x4_clamped(v[p][12] * inv_scale, v[p][13] * inv_scale, v[p][14] * inv_scale, v[p][15] * inv_scale));
-    l2::st16<l2::Evict::first>(codes + at, packed, pol);
+    *reinterpret_cast<uint4*>(codes + std::size_t(index) * cols + g * group + 16 * t) = make_uint4(
+        pack_s8x4_fast(v[p][0] * inv_scale, v[p][1] * inv_scale, v[p][2] * inv_scale, v[p][3] * inv_scale),
+        pack_s8x4_fast(v[p][4] * inv_scale, v[p][5] * inv_scale, v[p][6] * inv_scale, v[p][7] * inv_scale),
+        pack_s8x4_fast(v[p][8] * inv_scale, v[p][9] * inv_scale, v[p][10] * inv_scale, v[p][11] * inv_scale),
+        pack_s8x4_fast(v[p][12] * inv_scale, v[p][13] * inv_scale, v[p][14] * inv_scale, v[p][15] * inv_scale));
   }
 }
 
@@ -1338,7 +1349,7 @@ dual_swiglu_quant_kernel(int m, int h, int k,
                          const __nv_bfloat16* __restrict__ bias,
                          std::int8_t* __restrict__ fc2_codes, unsigned* __restrict__ row_peak_u32,
                          float* __restrict__ group_peak, __nv_bfloat16* __restrict__ sx0_slots,
-                         __nv_bfloat16* __restrict__ act_out) {
+                         __nv_bfloat16* __restrict__ act_out, bool small_l2) {
   extern __shared__ std::byte smem_raw[];
   auto& smem = *reinterpret_cast<DualSwiGLUQuant::SharedStorage*>(smem_raw);
 
@@ -1368,10 +1379,11 @@ dual_swiglu_quant_kernel(int m, int h, int k,
 
 #pragma unroll 1
   for (int tile_id = int(blockIdx.x); tile_id < total_tiles; tile_id += int(gridDim.x)) {
-    const int grp_tiles = 8 * m_tiles;
+    const int grp_n = small_l2 ? 4 : 8;
+    const int grp_tiles = grp_n * m_tiles;
     const int gid = tile_id / grp_tiles;
-    const int first_n = gid * 8;
-    const int gn = min(8, n_groups - first_n);
+    const int first_n = gid * grp_n;
+    const int gn = min(grp_n, n_groups - first_n);
     const int rem = tile_id - gid * grp_tiles;
     const int tg = first_n + (rem % gn);
     const int bm = (gid & 1) ? (m_tiles - 1 - (rem / gn)) : (rem / gn);
@@ -1711,12 +1723,13 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_
   }
   const int total_tiles = ((m + 127) >> 7) * (h >> 8);
   const int grid = std::min(total_tiles, std::min(sms, DualSwiGLUQuant::max_persistent_ctas));
+  const bool small_l2 = device_l2_bytes() < (32ull << 20);
   const bool stream_store = (std::size_t(m) * h * 2ull) > device_l2_bytes();
   auto launch = [&]<bool EmitA, bool StreamS>() {
     kernels::configure_smem<dual_swiglu_quant_kernel<EmitA, StreamS>>(int(smem_bytes));
     dual_swiglu_quant_kernel<EmitA, StreamS><<<grid, 256, smem_bytes, stream>>>(
         m, h, k, static_cast<const std::int8_t*>(x.codes), x.scale, static_cast<const std::int8_t*>(w.codes),
-        w.scale, w.bias, out.codes, row_peak_u32, group_peak, sx0_slots, act_out);
+        w.scale, w.bias, out.codes, row_peak_u32, group_peak, sx0_slots, act_out, small_l2);
   };
   if (act_out) {
     if (stream_store) launch.template operator()<true, true>();
