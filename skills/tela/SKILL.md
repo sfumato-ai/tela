@@ -58,6 +58,10 @@ huggingface-cli download Comfy-Org/MiniMax-H3 \
 huggingface-cli download Lakonik/pi-H3 \
   pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors --local-dir "$TELA_MODELS/loras"
 
+# Optional: NVIDIA AnyFlow 2.0 4-step Apache-2.0 basis LoRAs (ready-to-use .safetensors; upstream .pt from dc-ai/AnyFlow2-LoRA-Collections converts via scripts/convert_anyflow2.py)
+huggingface-cli download sfumato-ai/AnyFlow2-H3-safetensors \
+  anyflow2_h3_ref2va_33b_4step_bf16.safetensors anyflow2_h3_t2va_33b_4step_bf16.safetensors --local-dir "$TELA_MODELS/loras"
+
 # Optional: CodecOPSD reference-row LoRA (2.62 GB; Ref2VA, needed only for --ref-tokens codec)
 huggingface-cli download HikariDawn/CodecOPSD-H3-Ref2VA \
   codecopsd_minimax_h3_ref2va.safetensors --local-dir "$TELA_MODELS/loras"
@@ -78,6 +82,8 @@ Put `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$TELA_MODELS/loras/` for 6-ste
 
 | Model / Distiller | Steps | Sampler | CFG | `--knots` / Schedule |
 |---|---:|---|---:|---|
+| **AnyFlow 2.0 Ref2VA** (`--preset anyflow2-ref2va`) | `4` | `euler` | `1.0` | `1.0,0.968944,0.905660,0.705882,0.0` (auto; `--steps 6`/`8` supported) |
+| **AnyFlow 2.0 T2VA** (`--preset anyflow2-t2va`) | `4` | `euler` | `1.0` | `1.0,0.967742,0.900000,0.666667,0.0` (auto; `--steps 6`/`8` supported) |
 | **Pika H3 Flex** (`Ref2VA` default) | `6` | `lcm` | `1.0` | `1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0` |
 | **FastH3 Omni** (32-bin PDD) | `8` | `euler` | `1.0` | auto from checkpoint (`pdd_sigmas`) |
 | **pi-H3 1.5** (DWD / Video VAE) | `4` | `piflow` | `1.0` | auto from `--steps 4` (`--shift 12/3`) |
@@ -195,6 +201,12 @@ tela render \
   --checkpoint fasth3_omniref_8step_pruned_int8_convrot.safetensors --spark on \
   --ref /abs/sheet.png:0.92mp --size 736x1312 --frames 73 --steps 8 --shift 6/3 --audio generate --seed 42 \
   --prompt @/abs/omni_prompt.txt -o /abs/fasth3_omni.mp4
+
+# NVIDIA AnyFlow 2.0 4-step continuous-horizon basis (Apache-2.0; sfumato-ai/AnyFlow2-H3-safetensors)
+# Auto-configures 4-step euler, cfg=1.0, shift=12/3; pass --steps 6 or 8 to override, :branch on INT4/NVFP4, or bake via tela quantize
+tela render --preset anyflow2-ref2va --quant dit=int8 --quant text=int8 \
+  --ref /abs/cara-face.png --size 736x1312 --frames 107 --audio generate --seed 42 \
+  --prompt @/abs/prompt.txt -o /abs/anyflow2_4step.mp4
 ```
 
 ### Native 16.82 MP Stills (`MiniMax-H3-Image`) & 4–8 MP Stills
@@ -336,7 +348,7 @@ All guards fail fast before weight load or sampling:
 
 | Flag | Default | Verified Values & Notes |
 |---|---|---|
-| `--models`, `--preset`, `--checkpoint` | multi-root, `default`, auto | `--models` isolates one root; setting `--checkpoint` or `--preset` skips `default.txt` (add `--spark on`) |
+| `--models`, `--preset`, `--checkpoint` | multi-root, `default`, auto | `--models` isolates one root; named presets include `anyflow2-ref2va`, `anyflow2-t2va`, `viggle-remake`; setting `--checkpoint` or `--preset` skips `default.txt` (add `--spark on`) |
 | `--ref <path[:size][:w<spec>]>` | none (repeatable) | Image (`<Picture 1..N>`, `:WxH` or `:Xmp`), video (`<Video 1..K>`, `:Xmp`, up to 16), audio (`.wav`/`.mp3`/`.flac`/`.ogg`/`.m4a`, up to 16 discrete `<Audio 1..N>`, `N>=2` auto `--audio generate`); `:w0`/`:w0-2`/`:w0,2` scopes to 0-based windows |
 | `--refmod <spec>`, `--shots <@file>` | none, off | `--refmod name\|path[:strength[:copies]]` (`none`/`off` clears); `--shots @storyboard.json` |
 | `--canvas`, `--mask`, `--denoise`, `--diff-diffusion`, `--facefix` | off, off, `1.0`, `auto`, `off` | `--mask path[:invert\|:grow=N\|:feather=N]` (RGB luma, white=edit); `--denoise (0..1]`; `--diff-diffusion auto\|on\|off` |

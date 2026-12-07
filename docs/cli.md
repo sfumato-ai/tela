@@ -56,6 +56,8 @@ Override version or prefix with `TELA_VERSION` (default `latest`) and `TELA_INST
 ├── refmods/
 │   └── <name>.safetensors                                         # reusable pre-encoded RefMod latents (`tela refmod`)
 └── loras/
+    ├── anyflow2_h3_ref2va_33b_4step_bf16.safetensors              # Apache-2.0 4-step AnyFlow 2.0 Ref2VA basis LoRA
+    ├── anyflow2_h3_t2va_33b_4step_bf16.safetensors                # Apache-2.0 4-step AnyFlow 2.0 T2VA basis LoRA
     ├── pika_h3_flex_ref2va_v1_bf16.safetensors                    # 6-step Ref2VA LoRA
     ├── minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors
     ├── pi_h3_1_5_{2,4}step_dwd_adapter_int8_convrot.safetensors   # optional Stanford pi-H3 1.5 DWD adapters
@@ -125,12 +127,19 @@ huggingface-cli download Lakonik/pi-H3 \
   pi_h3_1_5_4step_adapter/diffusion_pytorch_model.safetensors \
   --local-dir "$TELA_MODELS/loras"
 
-# 4a. Optional CodecOPSD reference-row LoRA (2.62 GB; Ref2VA, needed only for --ref-tokens codec)
+# 4a. Optional NVIDIA AnyFlow 2.0 4-step Apache-2.0 basis LoRAs (ready-to-use .safetensors)
+# Upstream .pt checkpoints from dc-ai/AnyFlow2-LoRA-Collections also convert via scripts/convert_anyflow2.py
+huggingface-cli download sfumato-ai/AnyFlow2-H3-safetensors \
+  anyflow2_h3_ref2va_33b_4step_bf16.safetensors \
+  anyflow2_h3_t2va_33b_4step_bf16.safetensors \
+  --local-dir "$TELA_MODELS/loras"
+
+# 4b. Optional CodecOPSD reference-row LoRA (2.62 GB; Ref2VA, needed only for --ref-tokens codec)
 huggingface-cli download HikariDawn/CodecOPSD-H3-Ref2VA \
   codecopsd_minimax_h3_ref2va.safetensors \
   --local-dir "$TELA_MODELS/loras"
 
-# 4b. Optional Viggle Remake calibrated INT4/W4A8 (11.78 GB, universal) and Blackwell NVFP4 (12.83 GB) checkpoints
+# 4c. Optional Viggle Remake calibrated INT4/W4A8 (11.78 GB, universal) and Blackwell NVFP4 (12.83 GB) checkpoints
 huggingface-cli download sfumato-ai/Viggle-Remake-INT4 \
   dit/viggle-remake-swap-int4.safetensors \
   dit/viggle-remake-edit-int4.safetensors \
@@ -360,6 +369,20 @@ tela render \
   --ref sheet.png:0.92mp --size 736x1312 --frames 73 --steps 8 --shift 6/3 --audio generate --seed 42 \
   --prompt @omni_prompt.txt -o fasth3_omni.mp4
 
+# 7d. NVIDIA AnyFlow 2.0 4-Step Continuous-Horizon Basis (Apache-2.0; auto euler, cfg=1.0, shift=12/3; override with --steps 6 or 8)
+tela render --preset anyflow2-ref2va --quant dit=int8 --quant text=int8 \
+  --ref cara-face.png --size 736x1312 --frames 107 --audio generate --seed 42 \
+  --prompt @04_cara_bed_whisper_ugc.txt -o cara_anyflow2_4step.mp4
+
+# T2VA preset (pass --checkpoint for your FL2VA/T2VA base; use :branch on INT4/NVFP4 checkpoints)
+tela render --preset anyflow2-t2va --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --size 1280x704 --frames 73 --audio generate --seed 42 \
+  --prompt @t2v_prompt.txt -o t2v_anyflow2_4step.mp4
+
+# Convert an upstream dc-ai/AnyFlow2-LoRA-Collections .pt checkpoint to tela .safetensors
+python3 scripts/convert_anyflow2.py upstream_anyflow2_ref2va.pt \
+  "$TELA_MODELS/loras/anyflow2_h3_ref2va_33b_4step_bf16.safetensors"
+
 # 8. 6 GB GPU Zero-OOM Streaming (5.5 GiB net peak VRAM, +0.0% DiT overhead vs resident W4A8)
 tela render --vram-budget 6gb \
   --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 \
@@ -530,7 +553,7 @@ tela render \
 | Sampler | History Slots | Stochastic | Single-Pass & `--window-blend pin` | Blended Windowing (`average` / `warmup`) | Typical Use |
 |---|---:|:---:|:---:|:---:|---|
 | `lcm` *(default)* | `0` | yes | yes | yes | 6-step distilled Pika Ref2VA LoRA |
-| `euler` | `0` | no | yes | yes | 25-step base H3, LightX2V 8-step, Viggle Remake, H3-Image, FastH3 Omni |
+| `euler` | `0` | no | yes | yes | 25-step base H3, AnyFlow 2.0 4-step, LightX2V 8-step, Viggle Remake, H3-Image, FastH3 Omni |
 | `piflow` | `0` | no | yes | yes | Stanford `pi-H3 1.5` 2/4/8-step DWD & Video VAE (`--shift 12/3`) |
 | `euler_ancestral` | `0` | yes | yes | yes | Stochastic ancestral Euler; full blended windowing support |
 | `res_multistep` | `1` | no | yes | no | ComfyUI second-order exponential integrator; distilled LoRAs trained on `res_multistep` |
@@ -545,6 +568,8 @@ Multistep solvers (`history >= 1`) require `--window-blend pin` when windowing; 
 
 | Model / Distiller | Steps | Sampler | CFG | `--knots` / Schedule |
 |---|---:|---|---:|---|
+| **AnyFlow 2.0 Ref2VA** (`--preset anyflow2-ref2va`) | `4` | `euler` | `1.0` | `1.0,0.968944,0.905660,0.705882,0.0` (auto; `--steps 6`/`8` supported) |
+| **AnyFlow 2.0 T2VA** (`--preset anyflow2-t2va`) | `4` | `euler` | `1.0` | `1.0,0.967742,0.900000,0.666667,0.0` (auto; `--steps 6`/`8` supported) |
 | **Pika H3 Flex** (`Ref2VA` default) | `6` | `lcm` | `1.0` | `1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0` |
 | **FastH3 Omni** (32-bin PDD) | `8` | `euler` | `1.0` | auto from checkpoint (`pdd_sigmas`) |
 | **pi-H3 1.5** (DWD / Video VAE) | `4` | `piflow` | `1.0` | auto from `--steps 4` (`--shift 12/3`) |
@@ -568,10 +593,11 @@ Multistep solvers (`history >= 1`) require `--window-blend pin` when windowing; 
 | **LoRA on INT4 · `:branch`** | `--lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch` | Runtime BF16 branch with no re-quantization; passing `--checkpoint` skips `default.txt` LoRAs automatically |
 | **LoRA on INT8 · `:fold`** | `--lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0` | `0 ms` runtime cost; pass `--lora none` only when running with zero LoRAs |
 | **LyCORIS LoKr** | `--lora adapter.safetensors:1.0:branch` | Accepts direct 2D `lokr_w1` and `lokr_w2` factors in `:branch` (runtime, including INT4) or `:fold` (INT8 or BF16 load time). Decomposed factors and `:ref` are unsupported. |
+| **AnyFlow 2.0 · 4-Step Basis** | `--preset anyflow2-ref2va` or `--preset anyflow2-t2va` | Apache-2.0 [NVIDIA AnyFlow 2.0](https://github.com/NVlabs/AnyFlow) ([`sfumato-ai/AnyFlow2-H3-safetensors`](https://huggingface.co/sfumato-ai/AnyFlow2-H3-safetensors)); auto-sets 4-step `euler`, `cfg=1.0`, and `shift=12/3` (override with `--steps 6` or `8`), folds with zero extra block compute on INT8/BF16 (or `:branch` on INT4/NVFP4), bakes cleanly in `tela quantize`, and converts upstream [`dc-ai/AnyFlow2-LoRA-Collections`](https://huggingface.co/dc-ai/AnyFlow2-LoRA-Collections) `.pt` files via `scripts/convert_anyflow2.py` |
 | **FastH3 Omni · 32-Bin PDD** | `--checkpoint fasth3_omniref_8step_pruned_int8_convrot.safetensors --spark on` | Auto-detects 32-bin PDD `audio_out` + `video_out` heads ([FastH3-Omni-Comfy](https://huggingface.co/FastVideo/FastH3-Omni-Comfy)), setting `euler` + `cfg=1.0` while remaining full video+audio capable |
 | **4-Bit Qwen3-VL 32B · W4A8** | `--quant text=w4a8` *(auto-selected if present)* | `14.73 GB` (`sfumato-ai/MiniMax-H3-INT4`); universal `sm_86`/`sm_89`/`sm_120`; `0.49–0.58 s` pinned encode, `0.999951` cos |
 | **4-Bit Qwen3-VL 32B · NVFP4** | `--quant text=nvfp4a8` *(auto-selected on Blackwell)* | `15.69 GB` (`Comfy-Org/MiniMax-H3` `nvfp4_awq`); Blackwell `sm_120`/`sm_121`; `0.260 s` encode (`1.74×` / `+73.6%`), `0.999904` cos |
-| **Ref-Only CodecOPSD LoRA** | `--lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref --ref-tokens codec` | Optional. Prunes reference tokens to `18.9 s` DiT on RTX 4090. `--ref-tokens codec` stops with an error unless this `:ref` LoRA is given ([HikariDawn/CodecOPSD-H3-Ref2VA](https://huggingface.co/HikariDawn/CodecOPSD-H3-Ref2VA), download step 4a). Linux release builds and `tela doctor`'s `codec_gazer=ok` carry the codec gazer; other builds need `scripts/build_codec_gazer.sh` (`docs/DEVELOPMENT.md`) |
+| **Ref-Only CodecOPSD LoRA** | `--lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref --ref-tokens codec` | Optional. Prunes reference tokens to `18.9 s` DiT on RTX 4090. `--ref-tokens codec` stops with an error unless this `:ref` LoRA is given ([HikariDawn/CodecOPSD-H3-Ref2VA](https://huggingface.co/HikariDawn/CodecOPSD-H3-Ref2VA), download step 4b). Linux release builds and `tela doctor`'s `codec_gazer=ok` carry the codec gazer; other builds need `scripts/build_codec_gazer.sh` (`docs/DEVELOPMENT.md`) |
 | **Blackwell NVFP4 (`sm_120`/`sm_121`)** | `--checkpoint minimax-h3-ref2va-nvfp4.safetensors` | 12.83 GB · Full-Hessian Schur-Replay GPTQ + rank-32 SVDQuant · auto-selects `dit=nvfp4` (`W4A4-FP`, max speed) on Blackwell; add `--quant attn=fp4` for micro-scaled NVFP4 Dense + Spark attention, or `--quant dit=nvfp4a8` (`W4A8-FP`, 8-bit MXFP8 activations) for higher fidelity (`25.43 dB` mean Ref2VA); passing `--quant dit=nvfp4` or `dit=nvfp4a8` on an INT8/BF16 checkpoint auto-calibrates and caches under `$TELA_CACHE/nvfp4/` |
 | **Bake Custom Folded INT4** | `tela quantize --in base_int8.safetensors --lora pika.safetensors:1.0 -o my_int4.safetensors` | ~30 s on RTX 4090; `0 ms` LoRA cost and `1.02 s` load |
 | **Bake Custom Folded NVFP4** | `tela quantize --format nvfp4 --in base_int8.safetensors --lora pika.safetensors:1.0 -o my_nvfp4.safetensors` | SmoothQuant + AWQ alpha/clip search + coupled `T=2` rank-32 BF16 SVDQuant + weighted `{6, 5, 4, 3.5}` scale search; stores `.weight`, `.weight_scale`, `.weight_scale_2`, `.smooth_scale`, `.lora_up`, and `.lora_down`; add `--hessians <dir>` for Full-Hessian Schur-Replay GPTQ or `--hadamard 16` opt-in |
@@ -675,7 +701,7 @@ curl -s -X POST http://127.0.0.1:8765/free
 | Flag | Default | Values & Purpose |
 |---|---|---|
 | `--models <dir>` | `$TELA_MODELS` → `$COMFYUI_MODELS` / `~/ComfyUI/models` | Strict single-root model directory override (disables ComfyUI fallback); expects `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `refmods/` |
-| `--preset <name\|path>` | `default` | Named preset in `presets/` (e.g. `viggle-remake`) or path to a `key=value` preset file |
+| `--preset <name\|path>` | `default` | Named preset in `presets/` (e.g. `anyflow2-ref2va`, `anyflow2-t2va`, `viggle-remake`) or path to a `key=value` preset file |
 | `--checkpoint <file>` | preset default | DiT `.safetensors` checkpoint, INT4, NVFP4, or INT8 |
 | `--text-encoder <path>` | auto in `text_encoders/`: `nvfp4_awq` → `nvfp4` on Blackwell, then `int4` → `int8_convrot` → `bf16` | Qwen3-VL-32B `.safetensors` text encoder override; bare filenames resolve in `text_encoders/` across active model roots and explicit paths load directly; accepts third-party standard-layout Qwen3-VL-32B encoders with unrotated `BF16` or `I8` `embed_tokens` and fails fast when `embed_tokens.comfy_quant` enables `convrot` |
 | `--ref <path[:size][:w<spec>]>` | none, repeatable | Reference image `<Picture 1..N>` (`:WxH` or `:Xmp`), reference video `<Video 1..K>` (`:Xmp`, up to 16 videos in one Ref2VA render; each keeps its own aspect ratio and soundtrack `<Audio j>`), or standalone audio `<Audio 1..N>` (up to 16 discrete voice tracks; `N >= 2` auto-switches to `--audio generate` and rejects `--audio forced`; works with `--window-blend warmup:4:5`); optional `:w0`, `:w0-2`, or `:w0,2` scopes an image or video ref to specific 0-based context windows (default: all windows) |

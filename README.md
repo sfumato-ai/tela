@@ -405,6 +405,27 @@ tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors --qua
   --sampler er_sde --prompt @04_cara_bed_whisper_ugc.txt -o cara_er_sde.mp4
 ```
 
+### 12 · AnyFlow 2.0 (4-Step Continuous-Horizon Distillation)
+
+`tela` natively runs [NVIDIA AnyFlow 2.0](https://github.com/NVlabs/AnyFlow) 4-step continuous-horizon basis distillation across `Ref2VA`, `T2VA`, `FL2VA`, and `H3-Image`. Ready-to-use Apache-2.0 `.safetensors` weights are hosted at [`sfumato-ai/AnyFlow2-H3-safetensors`](https://huggingface.co/sfumato-ai/AnyFlow2-H3-safetensors) (`anyflow2_h3_ref2va_33b_4step_bf16.safetensors` and `anyflow2_h3_t2va_33b_4step_bf16.safetensors`); upstream `.pt` checkpoints from [`dc-ai/AnyFlow2-LoRA-Collections`](https://huggingface.co/dc-ai/AnyFlow2-LoRA-Collections) also convert directly with [`scripts/convert_anyflow2.py`](scripts/convert_anyflow2.py). Loading an AnyFlow 2.0 adapter auto-configures 4-step `euler`, `cfg=1.0`, and `shift=12/3` with zero extra transformer-block compute when `:fold`-ed, supports any-step overrides (`--steps 4`, `6`, or `8`), and bakes into self-contained INT4 or Blackwell NVFP4 checkpoints via `tela quantize`.
+
+Apples-to-apples RTX 4090 comparison (`dit=int8 + text=int8`, Normal VAE, `--spark on`, identical prompts and seeds); click any preview for the full HD MP4 with audio:
+
+| Cara UGC · AnyFlow 2.0 (4-step) | Cara UGC · Pika (6-step) | La Dama Espresso · AnyFlow 2.0 (4-step) | La Dama Espresso · Pika (6-step) |
+|:---:|:---:|:---:|:---:|
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr154/cara_anyflow2_4step.gif" width="180" alt="Cara UGC AnyFlow 2.0 4-step">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr154/cara_anyflow2_4step.mp4)<br>**Total `28.0 s`** · DiT **`17.6 s`**<br>`107 f` · `seed 42` · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr154/cara_anyflow2_4step.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr154/cara_pika_6step.gif" width="180" alt="Cara UGC Pika 6-step">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr154/cara_pika_6step.mp4)<br>Total `37.0 s` · DiT `27.1 s`<br>`107 f` · `seed 42` · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr154/cara_pika_6step.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr154/dama_espresso_anyflow2_4step.gif" width="180" alt="La Dama Espresso AnyFlow 2.0 4-step">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr154/dama_espresso_anyflow2_4step.mp4)<br>**Total `19.7 s`** · DiT **`11.5 s`**<br>`73 f` · `seed 1490` · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr154/dama_espresso_anyflow2_4step.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr154/dama_espresso_pika_6step.gif" width="180" alt="La Dama Espresso Pika 6-step">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr154/dama_espresso_pika_6step.mp4)<br>Total `26.0 s` · DiT `17.5 s`<br>`73 f` · `seed 1490` · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr154/dama_espresso_pika_6step.mp4) |
+
+```bash
+# 4-step Ref2VA with built-in preset (add --steps 6 or --steps 8 for higher step counts)
+tela render --preset anyflow2-ref2va --quant dit=int8 --quant text=int8 \
+  --ref cara-face.png --size 736x1312 --frames 107 --audio generate --seed 42 \
+  --prompt @04_cara_bed_whisper_ugc.txt -o cara_anyflow2_4step.mp4
+
+# Optional: bake AnyFlow 2.0 into a self-contained INT4 or Blackwell NVFP4 checkpoint
+tela quantize --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
+  --lora anyflow2_h3_ref2va_33b_4step_bf16.safetensors:1.0 -o minimax-h3-ref2va-anyflow2-int4.safetensors
+```
+
 ---
 
 ## Getting Started
@@ -571,6 +592,8 @@ For the full `/v1/*` API (`/v1/models`, `/v1/images/edits`, `/free`), see [`docs
 
 | Model / Distiller | Steps | Sampler | CFG | `--knots` / Schedule |
 |---|---:|---|---:|---|
+| **AnyFlow 2.0 Ref2VA** (`--preset anyflow2-ref2va`) | `4` | `euler` | `1.0` | `1.0,0.968944,0.905660,0.705882,0.0` (auto; `--steps 6`/`8` supported) |
+| **AnyFlow 2.0 T2VA** (`--preset anyflow2-t2va`) | `4` | `euler` | `1.0` | `1.0,0.967742,0.900000,0.666667,0.0` (auto; `--steps 6`/`8` supported) |
 | **Pika H3 Flex** (`Ref2VA` default) | `6` | `lcm` | `1.0` | `1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0` |
 | **FastH3 Omni** (32-bin PDD) | `8` | `euler` | `1.0` | auto from checkpoint (`pdd_sigmas`) |
 | **pi-H3 1.5** (DWD / Video VAE) | `4` | `piflow` | `1.0` | auto from `--steps 4` (`--shift 12/3`) |
@@ -717,6 +740,7 @@ Everything in `tela` is written from scratch in C++20 and CUDA with zero registe
 | **Qwen3-VL 32B** | [Qwen / Qwen3-VL](https://huggingface.co/Qwen) | Bare-metal C++/CUDA streaming multimodal text/vision encoder with `<Picture 1..N>` KV prefix cache |
 | **BigVGAN** | [`arXiv:2206.04658`](https://arxiv.org/abs/2206.04658) | Chunked native C++/CUDA audio neural vocoder producing 32 kHz stereo AAC output |
 | **Kitty Graphics Protocol** | [sw.kovidgoyal.net/kitty/graphics-protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) | Zero-dependency inline RGB24 terminal rendering using `a=T,f=24` |
+| **NVIDIA AnyFlow 2.0** | [NVlabs/AnyFlow](https://github.com/NVlabs/AnyFlow) · [dc-ai/AnyFlow2-LoRA-Collections](https://huggingface.co/dc-ai/AnyFlow2-LoRA-Collections) · [`sfumato-ai/AnyFlow2-H3-safetensors`](https://huggingface.co/sfumato-ai/AnyFlow2-H3-safetensors) | Apache-2.0 4-step continuous-horizon basis distillation (`--preset anyflow2-ref2va`, `--preset anyflow2-t2va`, `scripts/convert_anyflow2.py`) |
 | **Pika Flex & LightX2V Turbo LoRAs** | [Pika-Labs/Pika-H3-Flex](https://huggingface.co/Pika-Labs/Pika-H3-Flex) · [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo) | 6-step Pika Ref2VA and 8-step LightX2V FL2VA distilled LoRAs |
 | **Viggle Remake** | [Viggle/Viggle-Remake](https://huggingface.co/Viggle/Viggle-Remake) | 6-step character-sheet swap, pinned keyframe swap, and video editing (`--preset viggle-remake`) |
 | **ComfyUI-MiniMaxH3Mod** | [Luisacaotica/ComfyUI-MiniMaxH3Mod](https://github.com/Luisacaotica/ComfyUI-MiniMaxH3Mod) | `v1`–`v5` RefMod `.safetensors` schema and on-manifold blur weakening (`tela refmod`, `--refmod`) |
