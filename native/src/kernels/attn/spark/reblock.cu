@@ -427,9 +427,11 @@ __global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, 
   const int h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int count = domain.video_tokens / leaf;
   const int i = threadIdx.x >> 3, group = threadIdx.x & 7;
-  float acc[16] = {};
+#pragma unroll
+  for (int quarter = 0; quarter < 4; ++quarter)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) m[i * gram_stride + quarter * 32 + group * 4 + e] = 0.f;
   for (int first = 0; first < count; first += 32) {
-    float part[16] = {};
     if (first + warp < count) {
       float x[4];
       if constexpr (from_samples) {
@@ -440,22 +442,32 @@ __global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, 
       for (int k = 0; k < 4; ++k) batch[warp * head_dim + 4 * lane + k] = round_bf16(x[k]);
     }
     __syncthreads();
-    for (int r = 0; r < min(32, count - first); ++r) {
-      const float xi = batch[r * head_dim + i];
-#pragma unroll
-      for (int quarter = 0; quarter < 4; ++quarter) {
+    const int n_rows = min(32, count - first);
+    for (int quarter = 0; quarter < 4; ++quarter) {
+      float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
+      for (int r = 0; r < n_rows; ++r) {
+        const float xi = batch[r * head_dim + i];
         const float4 xj = *reinterpret_cast<const float4*>(&batch[r * head_dim + quarter * 32 + group * 4]);
-        part[quarter * 4 + 0] = fmaf(xi, xj.x, part[quarter * 4 + 0]);
-        part[quarter * 4 + 1] = fmaf(xi, xj.y, part[quarter * 4 + 1]);
-        part[quarter * 4 + 2] = fmaf(xi, xj.z, part[quarter * 4 + 2]);
-        part[quarter * 4 + 3] = fmaf(xi, xj.w, part[quarter * 4 + 3]);
+        p0 = fmaf(xi, xj.x, p0);
+        p1 = fmaf(xi, xj.y, p1);
+        p2 = fmaf(xi, xj.z, p2);
+        p3 = fmaf(xi, xj.w, p3);
       }
+      float* dst = m + i * gram_stride + quarter * 32 + group * 4;
+      dst[0] += p0;
+      dst[1] += p1;
+      dst[2] += p2;
+      dst[3] += p3;
     }
-    for (int e = 0; e < 16; ++e) acc[e] += part[e];
     __syncthreads();
   }
-  for (int quarter = 0; quarter < 4; ++quarter)
-    for (int e = 0; e < 4; ++e) m[i * gram_stride + quarter * 32 + group * 4 + e] = __fdiv_rn(acc[quarter * 4 + e], float(count));
+  const float inv_count = 1.f / float(count);
+#pragma unroll
+  for (int quarter = 0; quarter < 4; ++quarter) {
+    float* dst = m + i * gram_stride + quarter * 32 + group * 4;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) dst[e] *= inv_count;
+  }
   __syncthreads();
   if (threadIdx.x == 0) {
     float trace = 0.f;
