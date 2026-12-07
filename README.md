@@ -16,6 +16,20 @@ Bare-metal C++20 and CUDA inference for MiniMax-H3 video, audio, and 16 MP still
 
 > **Supported GPUs:** **NVIDIA RTX 30 / 40 / 50 series only** (`sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` / `sm_121` Blackwell, RTX PRO 6000, and DGX Spark). Older architectures (`sm_75` Turing / RTX 20xx, `sm_80` A100/H100) are not supported.
 
+### Quick Install
+
+```bash
+# Linux (x86_64 · RTX 30 / 40 / 50 series)
+curl -fsSL https://raw.githubusercontent.com/sfumato-ai/tela/main/install.sh | sh
+```
+
+```powershell
+# Windows (x86_64 · RTX 30 / 40 / 50 series)
+irm https://raw.githubusercontent.com/sfumato-ai/tela/main/install.ps1 | iex
+```
+
+Installs the portable release fatbin (`sm_86` / `sm_89` / `sm_120`) and runs `tela doctor`. Set `TELA_VERSION=v0.5.4` or `TELA_INSTALL_DIR=<path>` to customize. See [Getting Started](#getting-started) for manual archives and source builds (including ARM64 / DGX Spark).
+
 ---
 
 ## About
@@ -406,15 +420,35 @@ tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors --qua
 
 Prebuilt Linux and Windows releases ship as multi-arch fatbins for `sm_86`, `sm_89`, and `sm_120`. They require an NVIDIA driver supporting CUDA 12.8+ and `ffmpeg` and `ffprobe` on `PATH`.
 
+**Linux (`x86_64`):**
+
 ```bash
-# Download tela-linux-x86_64.tar.gz or tela-windows-x86_64.zip from GitHub Releases
+curl -fsSL https://raw.githubusercontent.com/sfumato-ai/tela/main/install.sh | sh
+```
+
+**Windows (`x86_64`, PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/sfumato-ai/tela/main/install.ps1 | iex
+```
+
+Both installers support `TELA_VERSION` (default: latest release) and `TELA_INSTALL_DIR` (default: `~/.local` on Linux, `%LOCALAPPDATA%\tela` on Windows).
+
+<details>
+<summary><strong>Manual tarball / zip download</strong></summary>
+
+Download `tela-linux-x86_64.tar.gz` or `tela-windows-x86_64.zip` from [GitHub Releases](https://github.com/sfumato-ai/tela/releases/latest):
+
+```bash
 tar -xzf tela-linux-x86_64.tar.gz -C ~/.local
 export PATH="$HOME/.local/bin:$PATH"
 tela doctor
 ```
 
+</details>
+
 <details>
-<summary><strong>Build from source (Linux &amp; Windows)</strong></summary>
+<summary><strong>Build from source (Linux, Windows &amp; ARM64 / DGX Spark)</strong></summary>
 
 Requires CUDA Toolkit 12.8+, CMake 3.28+, Ninja, and `g++-13`/`g++-15` on Linux or MSVC 2022 on Windows:
 
