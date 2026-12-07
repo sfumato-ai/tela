@@ -376,9 +376,10 @@ struct Encoder::Impl {
     const int front = cur.d == 1 ? 0 : 2;
     const conv::Pad pad_same{front, 1, 1, 1, 1}, pad_down{front, 0, 1, 0, 1}, pad_zero{};
     const bool use_int8_path = (precision == EncodePrecision::int8_levels01);
+    // GroupNorm stats via conv::stats: the fused moments' atomicAdd order is a race, so encodes were nondeterministic.
 
-    run_conv(dc[conv_in_idx], x_in, cur, nullptr, pad_same, 1, 1, nullptr, act.a.data, act, stream, false,
-             use_int8_path, use_int8_path);
+    run_conv(dc[conv_in_idx], x_in, cur, nullptr, pad_same, 1, 1, nullptr, act.a.data, act, stream, false, false,
+             use_int8_path);
     cur.c = 128;
     if (taps) taps->push_back(capture_tap("conv_in", act.a.data, cur, stream));
 
@@ -386,8 +387,8 @@ struct Encoder::Impl {
     for (int lvl = 0; lvl < k_levels; ++lvl) {
       for (int blk = 0; blk < k_blocks; ++blk) {
         const int c1 = block_conv1[lvl][blk], c2 = block_conv2[lvl][blk], sc = block_short[lvl][blk];
-        run_conv(dc[c1], x, cur, &dn[block_norm1[lvl][blk]], pad_same, 1, 1, nullptr, h, act, stream, use_int8_path,
-                 use_int8_path, use_int8_path);
+        run_conv(dc[c1], x, cur, &dn[block_norm1[lvl][blk]], pad_same, 1, 1, nullptr, h, act, stream, false, false,
+                 use_int8_path);
         conv::Shape mid = cur;
         mid.c = dc[c1].w.k;
         const __half* residual = x;
@@ -396,9 +397,8 @@ struct Encoder::Impl {
                    use_int8_path);
           residual = act.short_buf;
         }
-        const bool c2_feeds_norm = use_int8_path && ((blk + 1 < k_blocks) || (down_conv[lvl] < 0));
-        run_conv(dc[c2], h, mid, &dn[block_norm2[lvl][blk]], pad_same, 1, 1, residual, x, act, stream, use_int8_path,
-                 c2_feeds_norm, use_int8_path);
+        run_conv(dc[c2], h, mid, &dn[block_norm2[lvl][blk]], pad_same, 1, 1, residual, x, act, stream, false, false,
+                 use_int8_path);
         cur = mid;
         if (taps)
           taps->push_back(capture_tap("down" + std::to_string(lvl) + ".block" + std::to_string(blk), x, cur, stream));
@@ -406,7 +406,7 @@ struct Encoder::Impl {
       if (down_conv[lvl] >= 0) {
         const int ds = down_conv[lvl], st = k_time_down[lvl], shw = k_space_down[lvl];
         run_conv(dc[ds], x, cur, nullptr, shw == 2 ? pad_down : conv::Pad{front, 0, 0, 0, 0}, st, shw, nullptr, h,
-                 act, stream, false, use_int8_path, use_int8_path);
+                 act, stream, false, false, use_int8_path);
         cur.d = (cur.d + front - dc[ds].w.t) / st + 1;
         cur.h = (cur.h + (shw == 2 ? 1 : 0) - dc[ds].w.r) / shw + 1;
         cur.w = (cur.w + (shw == 2 ? 1 : 0) - dc[ds].w.s) / shw + 1;
@@ -415,8 +415,7 @@ struct Encoder::Impl {
       }
     }
 
-    run_conv(dc[conv_out_idx], x, cur, &dn[norm_out_idx], pad_same, 1, 1, nullptr, h, act, stream, use_int8_path,
-             false);
+    run_conv(dc[conv_out_idx], x, cur, &dn[norm_out_idx], pad_same, 1, 1, nullptr, h, act, stream, false, false);
     cur.c = 48;
     if (taps) taps->push_back(capture_tap("conv_out", h, cur, stream));
     run_conv(dc[quant_conv_idx], h, cur, nullptr, pad_zero, 1, 1, nullptr, act.a.data, act, stream);
