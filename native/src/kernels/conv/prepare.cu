@@ -20,9 +20,10 @@ struct Floats8 {
   float v[vector_width];
 };
 
-__device__ Floats8 unpack(uint4 raw) {
+__device__ __forceinline__ Floats8 unpack(uint4 raw) {
   Floats8 out;
   const __half2* pairs = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
   for (int i = 0; i < 4; ++i) {
     const float2 pair = __half22float2(pairs[i]);
     out.v[2 * i] = pair.x, out.v[2 * i + 1] = pair.y;
@@ -30,9 +31,10 @@ __device__ Floats8 unpack(uint4 raw) {
   return out;
 }
 
-__device__ Floats8 load(const __half* pixel, int vector, int channels) {
+__device__ __forceinline__ Floats8 load(const __half* pixel, int vector, int channels) {
   if (channels % vector_width == 0) return unpack(reinterpret_cast<const uint4*>(pixel)[vector]);
   Floats8 out;
+#pragma unroll
   for (int i = 0; i < vector_width; ++i) {
     const int channel = vector * vector_width + i;
     out.v[i] = channel < channels ? __half2float(pixel[channel]) : 0.f;
@@ -41,22 +43,36 @@ __device__ Floats8 load(const __half* pixel, int vector, int channels) {
 }
 
 struct Affine {
-  float mean[vector_width], scale[vector_width], beta[vector_width];
+  float mean[vector_width], scale[vector_width];
+  uint4 beta_raw;
 };
 
-__device__ Affine affine_of(const float2* stats, const __half* gamma, const __half* beta, int groups, int channels, int vector) {
-  const Floats8 g = unpack(reinterpret_cast<const uint4*>(gamma)[vector]), b = unpack(reinterpret_cast<const uint4*>(beta)[vector]);
+__device__ __forceinline__ Affine affine_of(const float2* stats, const __half* gamma, const __half* beta, int groups, int channels, int vector) {
+  const Floats8 g = unpack(reinterpret_cast<const uint4*>(gamma)[vector]);
   Affine out;
+  out.beta_raw = reinterpret_cast<const uint4*>(beta)[vector];
+  const int per_group = channels / groups;
+#pragma unroll
   for (int i = 0; i < vector_width; ++i) {
-    const float2 s = stats[(vector * vector_width + i) / (channels / groups)];
-    out.mean[i] = s.x, out.scale[i] = s.y * g.v[i], out.beta[i] = b.v[i];
+    const float2 s = stats[(vector * vector_width + i) / per_group];
+    out.mean[i] = s.x, out.scale[i] = s.y * g.v[i];
   }
   return out;
 }
 
-__device__ __forceinline__ float activate(const Affine& a, int i, float x) {
-  const float y = fmaf(x - a.mean[i], a.scale[i], a.beta[i]);
+__device__ __forceinline__ float silu_affine(float x, float mean, float scale, float beta) {
+  const float y = fmaf(x - mean, scale, beta);
   return y / (1.f + expf(-y));
+}
+
+__device__ __forceinline__ void activate_all(const Affine& a, Floats8& v) {
+  const __half2* bp = reinterpret_cast<const __half2*>(&a.beta_raw);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 b = __half22float2(bp[i]);
+    v.v[2 * i] = silu_affine(v.v[2 * i], a.mean[2 * i], a.scale[2 * i], b.x);
+    v.v[2 * i + 1] = silu_affine(v.v[2 * i + 1], a.mean[2 * i + 1], a.scale[2 * i + 1], b.y);
+  }
 }
 
 __device__ int reflect(int i, int n) { return i < 0 ? -i : i >= n ? 2 * n - 2 - i : i; }
@@ -204,9 +220,9 @@ magnitude_kernel(Job job, const __half* __restrict__ x, const float2* __restrict
   float peak = 0.f;
   for (int r = first + (threadIdx.x / vectors) * row_stride; r < last; r += step * row_stride) {
     Floats8 v = load(x + (std::size_t(frame) * rows + r) * job.c, lane, job.c);
-    if (stats)
-      for (int i = 0; i < vector_width; ++i) v.v[i] = activate(a, i, v.v[i]);
+    if (stats) activate_all(a, v);
     if constexpr (is_rot) v = hadamard(v, lane, vectors);
+#pragma unroll
     for (int i = 0; i < vector_width; ++i) peak = fmaxf(peak, fabsf(v.v[i]));
   }
   for (int offset = 16; offset > 0; offset /= 2) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, offset));
@@ -265,8 +281,7 @@ write_kernel(Job job, const __half* __restrict__ x, const float2* __restrict__ s
       const int y0 = row / w_out, x0 = row - y0 * w_out;
       const int y = reflect(y0 - job.pad.top, job.h), xx = reflect(x0 - job.pad.left, job.w);
       v = load(x + ((std::size_t(frame) * job.h + y) * job.w + xx) * job.c, lane, job.c);
-      if (stats)
-        for (int i = 0; i < vector_width; ++i) v.v[i] = activate(a, i, v.v[i]);
+      if (stats) activate_all(a, v);
       if constexpr (is_rot) v = hadamard(v, lane, vectors);
     }
     const std::size_t at = (std::size_t(frame_out) * rows_out + row) * vectors + lane;

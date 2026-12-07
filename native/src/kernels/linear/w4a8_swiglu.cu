@@ -32,17 +32,22 @@ __global__ void __launch_bounds__(kThreads, 1) swiglu_quant256_r32_kernel(SwiGLU
 
 #pragma unroll 1
   for (int sub_out = 0; sub_out < 2; ++sub_out) {
+    float acc[4][8][4];
+    run_mainloop<true, 256>(main, a.q_x, a.s_x, a.q_w, a.w_scale, a.M, a.N_half * 2, a.K, a.s_x_stride,
+                            static_cast<int>(tm_tg >> 16) * kBM,
+                            static_cast<int>(tm_tg & 0xffffu) * 256 + sub_out * 128, acc);
+
     const int bm = static_cast<int>(tm_tg >> 16) * kBM;
     const int bn = static_cast<int>(tm_tg & 0xffffu) * 256 + sub_out * 128;
     const int N = a.N_half * 2;
-    float acc[4][8][4];
-    run_mainloop<true, 256>(main, a.q_x, a.s_x, a.q_w, a.w_scale, a.M, N, a.K, a.s_x_stride, bm, bn, acc);
-
-    if (a.fc1_rank == kRank32 && a.lora_t != nullptr && a.lora_up != nullptr)
+    const bool has_svd = (a.fc1_rank == kRank32 && a.lora_t != nullptr && a.lora_up != nullptr);
+    if constexpr (HasBranch) {
+      add_svd_and_branches_smem<true>(smem_raw, a.lora_t, a.lora_up, has_svd,
+                                      reinterpret_cast<const SwiGLUBranch*>(smem_raw + kSwiGLUBaseSmem),
+                                      a.branch_count, a.M, N, bm, bn, acc, sub_out == 1);
+    } else if (has_svd) {
       add_svd_r32<true>(smem_raw, a.lora_t, a.lora_up, a.M, N, bm, bn, acc);
-    if constexpr (HasBranch)
-      add_branches_bf16_smem<true, false>(smem_raw, reinterpret_cast<const SwiGLUBranch*>(smem_raw + kSwiGLUBaseSmem),
-                                          a.branch_count, a.M, N, bm, bn, acc);
+    }
 
     const auto [tid, warp, lane, wm, wn, gid, t4] = warp_coord<2>();
     auto* sX_dst = reinterpret_cast<__nv_bfloat16*>(smem_raw + (sub_out == 0 ? sizeof(SmemMain) : 0));
