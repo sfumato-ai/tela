@@ -242,6 +242,8 @@ attn::Rows decide_rows(const Settings& settings, const Position& at) {
 bool should_skip_step(const Settings& settings, int step, int steps, float last_rel_l1, bool have_metric,
                       bool have_prev2, int consec_skips, float last_audio_rel_l1, bool check_audio) {
   if (steps < 5) return false;
+  if (settings.reuse_blocks != 0 && step == settings.reuse_anchor) return false;
+  if (ref_cache_is_full_step(settings, step, steps)) return false;
   if (steps >= 12) {
     const int warmup = int(std::lround(0.24 * steps)), cooldown = int(std::lround(0.20 * steps));
     if (step < warmup || step >= steps - cooldown || consec_skips >= 2 || !have_metric) return false;

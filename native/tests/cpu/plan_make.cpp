@@ -173,6 +173,47 @@ void test_spark_state_bytes() {
 int main() {
   return check::run("plan_make", [] {
     test_spark_state_bytes();
+    {
+      plan::Layout lay;
+      lay.rows = 1000, lay.reusable_begin = 500;
+      auto check_no_skip_on_store = [&](const plan::Settings& s, const char* label) {
+        int stores = 0;
+        for (int steps : {5, 6, 8, 9, 12, 25}) {
+          for (int step = 0; step < steps; ++step) {
+            if (plan::decide_rows(s, {step, steps, 0, k_blocks, &lay}).reuse != attn::Reuse::store) continue;
+            ++stores;
+            check::require(!plan::should_skip_step(s, step, steps, 0.01f, true, true, 0, 0.01f, true),
+                           std::string(label) + ": must never skip Reuse::store step " + std::to_string(step) + "/" +
+                               std::to_string(steps));
+          }
+        }
+        check::require(stores > 0, std::string(label) + ": expected at least one Reuse::store step");
+      };
+      for (const char* sc : {"reuse+tea", "reuse+taylor"}) {
+        for (int anchor : {0, 2, 3, 4, 6}) {
+          plan::Settings s;
+          plan::set(s, "step-cache", sc, k_blocks);
+          plan::set(s, "reuse-anchor", std::to_string(anchor), k_blocks);
+          check_no_skip_on_store(s, sc);
+        }
+      }
+      for (const char* sc : {"tea", "taylor"}) {
+        for (const char* rc : {"dna", "auto", "dna:0,4", "dna:0,3,7"}) {
+          plan::Settings s;
+          plan::set(s, "step-cache", sc, k_blocks);
+          plan::set(s, "ref-cache", rc, k_blocks);
+          check_no_skip_on_store(s, rc);
+        }
+      }
+      plan::Settings r_tea, dna_tea;
+      plan::set(r_tea, "step-cache", "reuse+tea", k_blocks);
+      plan::set(r_tea, "reuse-anchor", "4", k_blocks);
+      plan::set(dna_tea, "step-cache", "tea", k_blocks);
+      plan::set(dna_tea, "ref-cache", "dna", k_blocks);
+      check::require(plan::should_skip_step(r_tea, 3, 6, 0.05f, true, true, 0) &&
+                         plan::should_skip_step(dna_tea, 5, 12, 0.05f, true, true, 0),
+                     "reuse+tea and ref-cache=dna still skip non-store eligible steps");
+    }
     const model::Request request = engine::request::read(check::data("p01/crush-05mp/request.safetensors"));
     const layout::Layout& layout = request.layout;
     check::require(layout.rows == 19948, "crush has 19,948 rows");

@@ -858,6 +858,9 @@ class H3Pipeline final : public engine::Pipeline {
     return model_.weights.has_audio ? model::prompt_format::k_video_picture_label
                                     : model::prompt_format::k_image_picture_label;
   }
+  bool capture_saliency() const noexcept {
+    return active_prompt_frames_ == 0 && options_.codec_opsd.mode == engine::RefTokensMode::pcrg;
+  }
 
   engine::Codecs& ensure_codecs() {
     if (!codecs_) codecs_ = std::make_unique<engine::Codecs>(model::make_codec_paths(options_));
@@ -881,12 +884,11 @@ class H3Pipeline final : public engine::Pipeline {
         .should_overlap = [this] { return codecs_ && codecs_->should_overlap_encode(); },
         .set_overlap = [this](bool active) { if (codecs_) codecs_->set_encode_overlap(active); },
         .prompt = [this, cur_st](const h3_inputs& in, const engine::Geometry& g) {
-          const bool cap = (active_prompt_frames_ == 0) && (options_.codec_opsd.mode == engine::RefTokensMode::pcrg);
           engine::Geometry pg = g;
           if (active_prompt_frames_ > 0 && pg.guides.size() == 1 && pg.guides[0].frames > active_prompt_frames_)
             pg.guides[0].frames = active_prompt_frames_;
-          return ensure_codecs().encode_prompt(in, pg, model_.arena, cur_st(), options_.is_cache, active_gazes_, cap,
-                                               picture_label(), active_keyframes_);
+          return ensure_codecs().encode_prompt(in, pg, model_.arena, cur_st(), options_.is_cache, active_gazes_,
+                                               capture_saliency(), picture_label(), active_keyframes_);
         },
         .sheets = [this, cur_st](const h3_inputs& in, const engine::Geometry& g) { return ensure_codecs().encode_sheets(in, g, model_.arena, cur_st()); },
         .guides = [this, cur_st](const h3_inputs& in, const engine::Geometry& g) { return ensure_codecs().encode_guides(in, g, model_.arena, cur_st()); },
@@ -1053,7 +1055,9 @@ class H3Pipeline final : public engine::Pipeline {
     active_gazes_ = (cond.gazes && options_.codec_opsd.is_vlm_drop) ? &*cond.gazes : nullptr;
     active_keyframes_ = s.keyframes.empty() ? nullptr : &s.keyframes;
     active_prompt_frames_ = s.wplan.is_windowed() ? engine::window_pixel_frames(s.wplan.window_t) : 0;
-    const engine::Cache::Result encoded = cache_.refresh(s.eff, s.geometry, !options_.is_cache, active_keyframes_);
+    const engine::Cache::Result encoded =
+        cache_.refresh(s.eff, s.geometry, !options_.is_cache, active_keyframes_,
+                       {active_prompt_frames_, active_gazes_ != nullptr, capture_saliency()});
     out.encode_ms = since_ms(mark), out.is_cache_hit = encoded.is_hit;
     if (s.relay.fn) {
       s.relay.base.encode_ms = out.encode_ms;

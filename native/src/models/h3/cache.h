@@ -24,6 +24,12 @@ struct Encoders {
   std::function<std::vector<Keyframe>(const KeyframeInputs&, const Geometry&)> keyframes;
 };
 
+struct PromptCacheKey {
+  int prompt_frames = 0;
+  bool use_gazes = false;
+  bool capture_saliency = false;
+};
+
 class Cache {
  public:
 
@@ -36,7 +42,7 @@ class Cache {
   };
 
   Result refresh(const h3_inputs& inputs, const Geometry& geometry, bool is_bypass = false,
-                 const KeyframeInputs* keyframes = nullptr);
+                 const KeyframeInputs* keyframes = nullptr, PromptCacheKey prompt_key = {});
 
  private:
   enum Piece { prompt, sheet, guide, sound, keyframes, piece_count };
@@ -44,7 +50,8 @@ class Cache {
   std::array<Digest, piece_count> compute_piece_digests(const h3_inputs& in, const Geometry& g,
                                                         const std::vector<h3_picture>& pics,
                                                         const std::vector<h3_video>& guides_in,
-                                                        const KeyframeInputs* kf) const;
+                                                        const KeyframeInputs* kf,
+                                                        PromptCacheKey pk) const;
   std::array<double, piece_count> load_or_encode_pieces(const h3_inputs& in, const Geometry& g,
                                                         const KeyframeInputs* kf,
                                                         const std::array<bool, piece_count>& need_piece,

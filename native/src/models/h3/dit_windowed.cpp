@@ -1022,12 +1022,13 @@ Request make_window_request(const Request& base, const ContextWindow& win) {
 
 Request make_window_request(const Request& base, std::span<const ContextWindow> windows, int seq_steps) {
   if (windows.empty()) throw std::runtime_error("sampler: make_window_request requires at least one window");
-  std::size_t best = 0, max_cond_v = 0, max_cond_a = 0;
+  std::size_t best = 0, max_cond_v = 0, max_cond_a = 0, max_text = 0;
   bool any_pin_v = false, any_pin_a = false;
   for (std::size_t i = 0; i < windows.size(); ++i) {
     if (windows[i].layout.rows > windows[best].layout.rows) best = i;
     max_cond_v = std::max(max_cond_v, windows[i].cond_video.size());
     max_cond_a = std::max(max_cond_a, windows[i].cond_audio.size());
+    max_text = std::max(max_text, windows[i].text.empty() ? base.text.size() : windows[i].text.size());
     any_pin_v = any_pin_v || !windows[i].pin_video.empty();
     any_pin_a = any_pin_a || !windows[i].pin_audio.empty();
   }
@@ -1042,6 +1043,7 @@ Request make_window_request(const Request& base, std::span<const ContextWindow> 
     if (any_pin_a && tmpl.pin_audio.empty() && tmpl.audio_len > 1) tmpl.pin_audio = {0, 1};
   }
   Request out = build_window_request(base, tmpl, seq_steps > 0, true);
+  if (out.text.size() < max_text) out.text.resize(max_text, __nv_bfloat16{});
   if (base.sigmas.size() >= 2) {
     const int steps = int(base.sigmas.size()) - 1;
     const int k = std::clamp(seq_steps, 0, steps);

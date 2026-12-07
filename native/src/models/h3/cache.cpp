@@ -46,7 +46,7 @@ std::size_t picture_bytes(int width, int height) { return std::size_t(width) * h
 
 std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
     const h3_inputs& in, const Geometry& g, const std::vector<h3_picture>& pics,
-    const std::vector<h3_video>& guides_in, const KeyframeInputs* kf) const {
+    const std::vector<h3_video>& guides_in, const KeyframeInputs* kf, PromptCacheKey pk) const {
   std::array<Digest, piece_count> wanted{};
   Sha256 sh, gd, sd, kh;
   sh.update_len_str(identity_).update_val(pics.size());
@@ -107,7 +107,9 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
     pr.update_val(has_st);
   }
   const std::uint8_t has_sa = (!g.is_remake && in.audio != nullptr && g.standalone_audio.cut > 0) ? 1 : 0;
-  pr.update_val(has_sa);
+  const std::uint8_t use_gazes = pk.use_gazes ? 1 : 0;
+  const std::uint8_t capture_sal = pk.capture_saliency ? 1 : 0;
+  pr.update_val(has_sa).update_val(pk.prompt_frames).update_val(use_gazes).update_val(capture_sal);
   if (g.is_remake) pr.update_val(pics.size() + std::size_t(g.visual_refmod_count));
   else pr.update_val(wanted[sheet]).update_val(wanted[guide]).update_val(wanted[keyframes]);
   wanted[prompt] = pr.digest();
@@ -213,7 +215,8 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
   return piece_ms;
 }
 
-Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_bypass, const KeyframeInputs* kf) {
+Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_bypass, const KeyframeInputs* kf,
+                             PromptCacheKey pk) {
   const std::vector<h3_picture> pics = input_sheets(in);
   const std::vector<h3_video> guides_in = g.guides.empty() ? std::vector<h3_video>{} : input_guides(in);
   if (!in.prompt) throw std::runtime_error("cache: the prompt is required");
@@ -233,7 +236,7 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
   std::array<bool, piece_count> cached{};
   std::array<Digest, piece_count> wanted{};
   if (!is_bypass) {
-    wanted = compute_piece_digests(in, g, pics, guides_in, kf);
+    wanted = compute_piece_digests(in, g, pics, guides_in, kf, pk);
     for (int p = 0; p < piece_count; ++p) cached[p] = keys_[p] && *keys_[p] == wanted[p];
   }
 

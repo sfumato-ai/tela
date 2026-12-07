@@ -10,7 +10,7 @@ namespace h3::layout {
 
 namespace {
 
-enum class Group { text, audio, video, guide, cond, cond_audio, sheet, ref_audio };
+enum class Group { text, audio, video, cond, cond_audio, guide, sheet, ref_audio };
 constexpr int k_group_count = 8;
 
 Group group_of(const Segment& segment) {
@@ -90,24 +90,17 @@ Layout regroup(std::span<const Segment> segments, std::span<const double> positi
   for (const Segment& s : segments) next[int(group_of(s))] += s.end - s.begin;
   const int guide_n = next[int(Group::guide)], sheet_n = next[int(Group::sheet)];
   const int cond_v = next[int(Group::cond)], cond_a = next[int(Group::cond_audio)];
-  const int cond_n = cond_v + cond_a;
-  const bool has_sparse_cond = std::any_of(segments.begin(), segments.end(),
-                                           [](const Segment& s) { return s.kind == Kind::cond && s.is_sparse; });
+  const bool all_cond_sparse =
+      cond_v > 0 && std::all_of(segments.begin(), segments.end(),
+                                [](const Segment& s) { return s.kind != Kind::cond || s.is_sparse; });
   layout.reusable_begin = layout.rows - sheet_n - next[int(Group::ref_audio)];
   std::exclusive_scan(next.begin(), next.end(), next.begin(), 0);
-  if (cond_n == 0) {
+  if (all_cond_sparse && cond_a == 0) {
+    layout.ref_video_begin = next[int(Group::cond)];
+    layout.ref_video_end = layout.ref_video_begin + cond_v + guide_n + sheet_n;
+  } else {
     layout.ref_video_begin = next[int(Group::guide)];
     layout.ref_video_end = layout.ref_video_begin + guide_n + sheet_n;
-  } else if (has_sparse_cond && guide_n == 0 && cond_a == 0) {
-
-    layout.ref_video_begin = next[int(Group::cond)];
-    layout.ref_video_end = layout.ref_video_begin + cond_v + sheet_n;
-  } else if (guide_n == 0) {
-    layout.ref_video_begin = next[int(Group::sheet)];
-    layout.ref_video_end = layout.ref_video_begin + sheet_n;
-  } else if (sheet_n == 0) {
-    layout.ref_video_begin = next[int(Group::guide)];
-    layout.ref_video_end = layout.ref_video_begin + guide_n;
   }
 
   layout.engine_row.resize(layout.rows);

@@ -285,6 +285,36 @@ void test_pack_and_modulation_invariants() {
   check::require(wu_req.min_ranges >= int(p1_mod.ranges.size()) && wu_req.min_timesteps >= int(p1_mod.timesteps.size()) &&
                      wu_req.force_video_head_t,
                  "make_window_request(seq_steps>0) captures 3-range Phase 1 video + audio carry modulation maxima");
+
+  {
+    auto mk_win = [](int text_n, int cond_n, bool use_base) {
+      model::ContextWindow w{};
+      std::vector<layout::Segment> segs = {{0, text_n, layout::Kind::text, 0, 0, 0}};
+      int row = text_n;
+      if (cond_n > 0) { segs.push_back({row, row + cond_n, layout::Kind::cond, 1, 4, 4}); row += cond_n; }
+      segs.push_back({row, row + 7 * 16, layout::Kind::video, 7, 4, 4});
+      row += 7 * 16;
+      w.layout = layout::regroup(segs, std::vector<double>(std::size_t(row) * 3, 0.0),
+                                 std::vector<std::uint8_t>(std::size_t(text_n), 1));
+      w.video_len = 7;
+      if (!use_base) w.text.assign(std::size_t(text_n) * model::text_dim, __nv_bfloat16{});
+      w.cond_video.assign(std::size_t(cond_n) * model::video_in, 0.f);
+      return w;
+    };
+    struct Case { int t0, c0; bool base0; int t1, c1; bool base1; int seq_steps; };
+    for (const Case& c : std::initializer_list<Case>{
+             {4, 16, false, 12, 0, false, 0}, {4, 16, true, 12, 0, false, 2}, {12, 0, false, 4, 16, false, 0},
+             {6, 16, false, 18, 16, false, 1}, {4, 0, true, 9, 0, false, 0}}) {
+      const std::vector<model::ContextWindow> pair_w = {mk_win(c.t0, c.c0, c.base0), mk_win(c.t1, c.c1, c.base1)};
+      const std::size_t want_text = std::max(pair_w[0].text.empty() ? req.text.size() : pair_w[0].text.size(),
+                                             pair_w[1].text.empty() ? req.text.size() : pair_w[1].text.size());
+      const model::Request agg_w = model::make_window_request(req, pair_w, c.seq_steps);
+      check::require(agg_w.text.size() >= want_text &&
+                         agg_w.cond_video.size() >= std::max(pair_w[0].cond_video.size(), pair_w[1].cond_video.size()) &&
+                         agg_w.layout.rows >= std::max(pair_w[0].layout.rows, pair_w[1].layout.rows),
+                     "make_window_request sizes text, cond_video, and layout rows to max across all windows");
+    }
+  }
 }
 
 }

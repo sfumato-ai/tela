@@ -47,9 +47,9 @@ int rank_of(const Segment& s) {
     case Kind::text: return 0;
     case Kind::audio: return 1;
     case Kind::video: return 2;
-    case Kind::ref_img: return s.t > 1 ? 3 : 6;
-    case Kind::cond: return 4;
-    case Kind::cond_audio: return 5;
+    case Kind::cond: return 3;
+    case Kind::cond_audio: return 4;
+    case Kind::ref_img: return s.t > 1 ? 5 : 6;
     case Kind::ref_audio: return 7;
   }
   return -1;
@@ -83,6 +83,42 @@ void expect_throw(const char* what, const Input& in, const std::string& part) {
 
 int main() {
   return check::run("layout_regroup", [] {
+    {
+      for (int mask = 0; mask < 32; ++mask) {
+        std::vector<Spec> specs = {{Kind::text, 6}};
+        if (mask & 1) specs.push_back({Kind::cond, 8, 2, 2, 2});
+        if (mask & 2) specs.push_back({Kind::cond_audio, 4});
+        if (mask & 4) specs.push_back({Kind::ref_img, 6, 1, 2, 3});
+        if (mask & 8) specs.push_back({Kind::ref_img, 12, 3, 2, 2});
+        if (mask & 16) specs.push_back({Kind::ref_audio, 2});
+        specs.push_back({Kind::audio, 4});
+        specs.push_back({Kind::video, 12, 3, 2, 2});
+        const Input in_m = make(specs);
+        const layout::Layout out_m = regroup(in_m);
+        check_regroup(in_m, out_m);
+        check::require(0 <= out_m.ref_video_begin && out_m.ref_video_begin <= out_m.ref_video_end &&
+                           out_m.ref_video_end <= out_m.rows,
+                       "mask=" + std::to_string(mask) + " ref_video bounds");
+        for (const Segment& s : out_m.segments)
+          for (int r = s.begin; r < s.end; ++r) {
+            const int e = out_m.engine_row[r];
+            check::require((e >= out_m.ref_video_begin && e < out_m.ref_video_end) == (s.kind == Kind::ref_img),
+                           "mask=" + std::to_string(mask) + " ref_video must match ref_img rows exactly");
+          }
+      }
+      Input pcrg = make({{Kind::text, 6}, {Kind::cond, 6, 2, 2, 2}, {Kind::ref_img, 6, 1, 2, 3},
+                         {Kind::audio, 4}, {Kind::video, 12, 3, 2, 2}});
+      pcrg.segments[1].is_sparse = true;
+      const layout::Layout pcrg_out = regroup(pcrg);
+      check::require(pcrg_out.ref_video_end - pcrg_out.ref_video_begin == 12,
+                     "PCRG sparse cond + sheet covers cond + sheet contiguously");
+      Input pcrg_g = make({{Kind::text, 6}, {Kind::cond, 6, 2, 2, 2}, {Kind::ref_img, 12, 3, 2, 2},
+                           {Kind::ref_img, 6, 1, 2, 3}, {Kind::audio, 4}, {Kind::video, 12, 3, 2, 2}});
+      pcrg_g.segments[1].is_sparse = true;
+      const layout::Layout pcrg_g_out = regroup(pcrg_g);
+      check::require(pcrg_g_out.ref_video_end - pcrg_g_out.ref_video_begin == 24,
+                     "PCRG sparse cond + guide + sheet covers all three contiguously");
+    }
     const Safetensors request(check::data("p01/crush-05mp/request.safetensors"));
     Input real;
     const auto table = check::read<std::int32_t>(request, "segments");

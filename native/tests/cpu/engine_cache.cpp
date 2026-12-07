@@ -253,6 +253,47 @@ int main() {
       check::require(!is_hit && rm_gd == 2, "toggling is_remake busts guide cache digest");
     }
 
+    {
+      std::vector<std::uint8_t> aw_sh(std::size_t(64) * 64 * 3, 90), aw_gd(std::size_t(22) * 64 * 64 * 3, 40);
+      h3_inputs aw_in{};
+      aw_in.prompt = "auto-window test";
+      aw_in.sheet = aw_sh.data(), aw_in.sheet_width = 64, aw_in.sheet_height = 64;
+      aw_in.guide = aw_gd.data(), aw_in.guide_frames = 22, aw_in.guide_width = 64, aw_in.guide_height = 64, aw_in.guide_fps = 24.f;
+      aw_in.width = 64, aw_in.height = 64, aw_in.frames = 22;
+      engine::PackSettings aw_s;
+      aw_s.audio_mode = engine::AudioMode::none;
+      const engine::Geometry g_aw = engine::geometry(aw_in, aw_s);
+
+      engine::PromptCacheKey cur{};
+      Counts aw_counts;
+      engine::Encoders aw_enc = stand_ins(aw_counts);
+      auto base_prompt = std::move(aw_enc.prompt);
+      aw_enc.prompt = [&](const h3_inputs& in, const engine::Geometry& gm) {
+        engine::Prompt p = base_prompt(in, gm);
+        p.guide_blocks = cur.prompt_frames;
+        if (cur.capture_saliency) p.attn_l24 = {1.0f};
+        if (cur.use_gazes) p.tags.push_back(0);
+        return p;
+      };
+      engine::Cache aw_cache("encoders-v1", std::move(aw_enc));
+      const engine::PromptCacheKey states[] = {
+          {13, false, false}, {0, false, false}, {0, true, false}, {0, false, true},
+          {0, true, true},    {21, false, false}, {13, true, false}, {13, false, true},
+      };
+      int want_prompts = 0;
+      for (const engine::PromptCacheKey& st : states) {
+        cur = st;
+        const auto r1 = aw_cache.refresh(aw_in, g_aw, false, nullptr, st);
+        ++want_prompts;
+        check::require(!r1.is_hit && aw_counts.prompt == want_prompts && aw_counts.sheet == 1 && aw_counts.guide == 1 &&
+                           r1.encoded.prompt.guide_blocks == st.prompt_frames &&
+                           (!r1.encoded.prompt.attn_l24.empty()) == st.capture_saliency,
+                       "changing prompt cache key must bust only prompt while keeping sheet/guide cached");
+        const auto r2 = aw_cache.refresh(aw_in, g_aw, false, nullptr, st);
+        check::require(r2.is_hit && aw_counts.prompt == want_prompts, "repeating identical prompt cache key must hit");
+      }
+    }
+
     const engine::Clip clip = engine::read_clip(check::data("S1-01/input/crush-guide-3s.mp4"));
     const fs::path sheet_file = check::data_root() / "S1-01/input/sheet.png";
     engine::Picture sheet;
