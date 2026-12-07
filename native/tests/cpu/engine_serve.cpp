@@ -716,13 +716,14 @@ int main() {
         c1.audio.assign(200, 0.1f), c1.audio_rate = 48000;
         c2.frames.assign(5 * 64 * 32 * 3, 20), c2.count = 5, c2.width = 64, c2.height = 32;
         const std::vector<engine::Clip> clips = {c1, c2};
-        const std::vector<cli::GuideRef> grefs = {{"a.mp4", 0.23}, {"b.mp4", 0.5}};
+        const std::vector<cli::GuideRef> grefs = {{"a.mp4", 0.23, 0x1ULL}, {"b.mp4", 0.5, 0x2ULL}};
         const std::vector<h3_video> gviews = cli::make_guide_views(clips, grefs);
         const h3_inputs mv_in = cli::build_inputs(gviews, no_sheets, t2i.prompt, false, no_pcm, 0, 0, 0, 7);
         check::require(mv_in.guide_count == 2 && mv_in.guides[0].megapixels == 0.23 &&
-                           mv_in.guides[0].audio != nullptr && mv_in.guides[1].megapixels == 0.5 &&
-                           mv_in.guides[1].audio == nullptr && mv_in.audio == nullptr,
-                       "make_guide_views + build_inputs preserves per-video mp & embedded audio");
+                           mv_in.guides[0].audio != nullptr && mv_in.guides[0].window_mask == 0x1ULL &&
+                           mv_in.guides[1].megapixels == 0.5 && mv_in.guides[1].audio == nullptr &&
+                           mv_in.guides[1].window_mask == 0x2ULL && mv_in.audio == nullptr,
+                       "make_guide_views + build_inputs preserves per-video mp, embedded audio, and window_mask");
 
         const std::string fake_mp4("\x00\x00\x00\x18" "ftypmp42\x00\x00\x00\x00mp42", 20);
         const std::string fake_mov("\x00\x00\x00\x14" "ftypqt  \x00\x00\x00\x00qt  ", 20);
@@ -856,8 +857,26 @@ int main() {
                            std::abs(r4.mp - 0.23) < 1e-6,
                        "Windows forward-slash video ref with mp size");
         const cli::ParsedRef r5 = cli::parse_ref_spec(R"(E:\path\aud.wav)");
-        check::require(r5.kind == cli::RefKind::audio && r5.path == R"(E:\path\aud.wav)",
+        check::require(r5.kind == cli::RefKind::audio && r5.path == R"(E:\path\aud.wav)" && r5.window_mask == 0,
                        "Windows drive-letter audio ref");
+        struct ScopeCase { const char* spec; cli::RefKind kind; const char* path; double mp; std::uint64_t mask; };
+        for (const ScopeCase& tc : std::array<ScopeCase, 5>{{
+                 {"tail3s.mp4:w0", cli::RefKind::video, "tail3s.mp4", 0.0, 0x1ULL},
+                 {"clip.mp4:0.5mp:w0-2", cli::RefKind::video, "clip.mp4", 0.5, 0x7ULL},
+                 {"clip.mp4:w0,2:0.23mp", cli::RefKind::video, "clip.mp4", 0.23, 0x5ULL},
+                 {R"(E:\path\sheet.png:640x768:W0,2-4)", cli::RefKind::image, R"(E:\path\sheet.png)",
+                  640.0 * 768.0 / (1024.0 * 1024.0), 0x1DULL},
+                 {R"(E:\dir:w0\vid.mp4)", cli::RefKind::video, R"(E:\dir:w0\vid.mp4)", 0.0, 0ULL},
+             }}) {
+          const cli::ParsedRef pr = cli::parse_ref_spec(tc.spec);
+          check::require(pr.kind == tc.kind && pr.path == tc.path && std::abs(pr.mp - tc.mp) < 1e-6 &&
+                             pr.window_mask == tc.mask,
+                         std::string("parse_ref_spec ") + tc.spec);
+        }
+        for (const char* bad_ref : {"clip.mp4:w", "clip.mp4:w-1", "clip.mp4:w2-1", "clip.mp4:w64", "clip.mp4:w0,",
+                                    "clip.mp4:w,0", "clip.mp4:w0-1-2", "clip.mp4:w0:w1", "clip.mp4:0.5mp:0.23mp",
+                                    "aud.wav:w0"})
+          expect_err([bad_ref] { (void)cli::parse_ref_spec(bad_ref); }, "ref", std::string("reject ") + bad_ref);
       }
     }
 

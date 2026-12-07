@@ -27,6 +27,10 @@ namespace h3::engine {
 
 inline constexpr int k_max_guides = 16;
 
+inline constexpr bool window_scope_includes(std::uint64_t mask, int wi) noexcept {
+  return mask == 0 || (wi >= 0 && wi < 64 && ((mask >> wi) & std::uint64_t(1)) != 0);
+}
+
 struct AudioRef {
   const float* pcm = nullptr;
   int samples = 0, rate = 0, channels = 0;
@@ -147,11 +151,13 @@ struct GuideGeometry {
   int width = 0, height = 0;
   int feed_width = 0, feed_height = 0;
   AudioGeometry audio;
+  std::uint64_t window_mask = 0;
 };
 
 struct SheetGeometry {
   int width = 0, height = 0;
   int vision_width = 0, vision_height = 0;
+  std::uint64_t window_mask = 0;
 };
 
 struct Geometry {
@@ -271,7 +277,7 @@ class Codecs {
   Prompt encode_prompt(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream,
                        bool use_prefix_cache = true, const GazeSet* gazes = nullptr, bool capture_saliency = false,
                        std::string_view picture_label = "<Picture %d>: ",
-                       const KeyframeInputs* keyframes = nullptr);
+                       const KeyframeInputs* keyframes = nullptr, int window_index = -1);
   std::vector<Sheet> encode_sheets(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   std::vector<Keyframe> encode_keyframes(const KeyframeInputs& keyframes, const Geometry& geometry, Arena& arena,
                                          cudaStream_t stream);

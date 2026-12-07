@@ -50,8 +50,7 @@ struct DitScratchBytes {
 };
 
 DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int ref_rows,
-                                    const plan::Settings& attention, const layout::Layout& layout,
-                                    const layout::Layout* layout_uncond);
+                                    const plan::Settings& attention, int max_sparse_rows);
 
 int text_rows(const Request& request);
 bool is_all(const std::vector<float>& values, float value);

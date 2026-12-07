@@ -80,7 +80,7 @@ std::vector<h3_picture> input_sheets(const h3_inputs& in) {
     return {in.sheets, in.sheets + in.sheet_count};
   }
   if (!in.sheet && in.sheet_width == 0 && in.sheet_height == 0) return {};
-  return {h3_picture{in.sheet, in.sheet_width, in.sheet_height, 0.0}};
+  return {h3_picture{in.sheet, in.sheet_width, in.sheet_height, 0.0, 0}};
 }
 
 std::vector<h3_video> input_guides(const h3_inputs& in) {
@@ -100,7 +100,7 @@ std::vector<h3_video> input_guides(const h3_inputs& in) {
   }
   if (!in.guide && in.guide_frames == 0 && in.guide_width == 0 && in.guide_height == 0) return {};
   return {h3_video{in.guide, in.guide_frames, in.guide_width, in.guide_height, in.guide_fps, 0.0,
-                   in.audio, in.audio_samples, in.audio_rate, in.audio_channels}};
+                   in.audio, in.audio_samples, in.audio_rate, in.audio_channels, 0}};
 }
 
 AudioRef forced_audio_source(const h3_inputs& in) {
@@ -129,8 +129,9 @@ void resolve_render_audio(h3_inputs& eff, PackSettings& pack, bool has_explicit_
   }
   const bool has_single_audio = (raw_guides.size() == 1 && raw_guides[0].audio != nullptr) ||
                                 (raw_guides.empty() && eff.audio != nullptr);
+  const bool scoped_single_guide = raw_guides.size() == 1 && raw_guides[0].window_mask != 0 && eff.audio == nullptr;
   if (pack.audio_mode == AudioMode::forced && !has_explicit_audio_mode && !pack.is_remake) {
-    if (raw_guides.size() >= 2 || !has_single_audio) pack.audio_mode = AudioMode::generate;
+    if (raw_guides.size() >= 2 || scoped_single_guide || !has_single_audio) pack.audio_mode = AudioMode::generate;
   }
 }
 
@@ -248,6 +249,7 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
       }
       if (v.audio && g.audio_t > 0)
         gg.audio = compute_audio(v.audio_samples, v.audio_rate, v.audio_channels, g.frames, settings.is_remake);
+      gg.window_mask = v.window_mask;
       g.guides.push_back(gg);
     }
   }
@@ -260,17 +262,17 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
   for (const h3_picture& pic : pics) {
     if (settings.is_remake && pic.megapixels <= 0 && !settings.sheet_megapixels) {
       const auto [sw, sh] = size_short_edge(pic.width, pic.height, remake_short_edge, remake_short_edge);
-      g.sheets.push_back({sw, sh, 0, 0});
+      g.sheets.push_back({sw, sh, 0, 0, pic.window_mask});
     } else if (settings.is_image_model && pic.megapixels <= 0 && !settings.sheet_megapixels) {
       const auto [vw, vh] = size_short_edge(pic.width, pic.height, 1024, 2048);
       const auto [qw, qh] = size_short_edge(pic.width, pic.height, 1024, 1024);
-      g.sheets.push_back({vw, vh, qw, qh});
+      g.sheets.push_back({vw, vh, qw, qh, pic.window_mask});
     } else {
       const double sheet_pixels = pic.megapixels > 0 ? pic.megapixels * 1024 * 1024 : default_pixels;
       const double scale = std::min(1.0, std::sqrt(sheet_pixels / (double(pic.width) * pic.height)));
       const int sw = std::max(k_canvas_multiple, round_to(pic.width * scale, k_canvas_multiple));
       const int sh = std::max(k_canvas_multiple, round_to(pic.height * scale, k_canvas_multiple));
-      g.sheets.push_back({sw, sh, sw, sh});
+      g.sheets.push_back({sw, sh, sw, sh, pic.window_mask});
     }
   }
   g.sheet_width = g.sheets.empty() ? 0 : g.sheets[0].width;

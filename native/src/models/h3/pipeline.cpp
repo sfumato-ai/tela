@@ -903,8 +903,8 @@ class H3Pipeline final : public engine::Pipeline {
         .set_overlap = [this](bool active) { if (codecs_) codecs_->set_encode_overlap(active); },
         .prompt = [this, cur_st](const h3_inputs& in, const engine::Geometry& g) {
           engine::Geometry pg = g;
-          if (active_prompt_frames_ > 0 && pg.guides.size() == 1 && pg.guides[0].frames > active_prompt_frames_)
-            pg.guides[0].frames = active_prompt_frames_;
+          if (active_prompt_frames_ > 0)
+            for (engine::GuideGeometry& gg : pg.guides) gg.frames = std::min(gg.frames, active_prompt_frames_);
           return ensure_codecs().encode_prompt(in, pg, model_.arena, cur_st(), options_.is_cache, active_gazes_,
                                                capture_saliency(), picture_label(), active_keyframes_);
         },
@@ -1042,16 +1042,18 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   engine::Prompt encode_extra_prompt(const RenderState& s, engine::Codecs& codecs, const ConditioningResult& cond,
-                                     const char* prompt_text, cudaStream_t stream) {
+                                     const char* prompt_text, cudaStream_t stream, int window_index = -1) {
     h3_inputs in = s.eff;
     in.prompt = prompt_text;
     engine::Geometry g = s.geometry;
-    if (s.wplan.is_windowed() && g.guides.size() == 1)
-      g.guides[0].frames = std::min(g.guides[0].frames, engine::window_pixel_frames(s.wplan.window_t));
+    if (s.wplan.is_windowed()) {
+      const int wf = engine::window_pixel_frames(s.wplan.window_t);
+      for (engine::GuideGeometry& gg : g.guides) gg.frames = std::min(gg.frames, wf);
+    }
     ensure_vram(stream, codecs.encode_scratch_bytes(g, true, false, false, false, false), std::size_t(512) << 20);
     return codecs.encode_prompt(in, g, model_.arena, stream, options_.is_cache,
                                 (cond.gazes && options_.codec_opsd.is_vlm_drop) ? &*cond.gazes : nullptr, false,
-                                picture_label(), active_keyframes_);
+                                picture_label(), active_keyframes_, window_index);
   }
 
   ConditioningResult encode_conditioning(RenderState& s, engine::Codecs& codecs, cudaStream_t stream,
@@ -1096,7 +1098,7 @@ class H3Pipeline final : public engine::Pipeline {
                                                     const ConditioningResult& cond, cudaStream_t stream,
                                                     engine::RenderResult& out) {
     std::vector<engine::Prompt> win_prompts;
-    if (cond.has_guide || !s.eff.prompt) return win_prompts;
+    if (!s.eff.prompt) return win_prompts;
     const std::string_view prompt_sv(s.eff.prompt);
     const engine::PromptBeats beats = engine::split_prompt_for_windows(prompt_sv, s.wplan, !options_.is_window_rope_global);
     const int n_win = int(s.wplan.windows.size());
@@ -1113,12 +1115,20 @@ class H3Pipeline final : public engine::Pipeline {
                    beats.beat_count > n_win ? "trailing beats will be dropped"
                                             : "last beat will repeat for remaining windows");
     }
-    if (beats.texts.size() != s.wplan.windows.size()) return win_prompts;
+    const bool has_beats = beats.texts.size() == s.wplan.windows.size();
+    const bool has_scoped_refs =
+        std::any_of(s.geometry.guides.begin(), s.geometry.guides.end(),
+                    [](const engine::GuideGeometry& gg) { return gg.window_mask != 0; }) ||
+        std::any_of(s.geometry.sheets.begin(), s.geometry.sheets.end(),
+                    [](const engine::SheetGeometry& sh) { return sh.window_mask != 0; });
+    if (!has_beats && !has_scoped_refs) return win_prompts;
 
     const auto sp_t0 = Clock::now();
-    win_prompts.reserve(beats.texts.size());
-    for (const std::string& wp_str : beats.texts)
-      win_prompts.push_back(encode_extra_prompt(s, codecs, cond, wp_str.c_str(), stream));
+    win_prompts.reserve(s.wplan.windows.size());
+    for (std::size_t wi = 0; wi < s.wplan.windows.size(); ++wi) {
+      const char* text = has_beats ? beats.texts[wi].c_str() : s.eff.prompt;
+      win_prompts.push_back(encode_extra_prompt(s, codecs, cond, text, stream, int(wi)));
+    }
     const double sp_ms = since_ms(sp_t0);
     s.prompt_ms += sp_ms, out.encode_ms += sp_ms;
     log("context_window_prompts", std::format("windows={} ms={:.1f}", win_prompts.size(), sp_ms));
@@ -1193,10 +1203,9 @@ class H3Pipeline final : public engine::Pipeline {
       const bool is_int4 = model_.profile.precision.weights == linear::Format::int4 ||
                            model_.profile.precision.weights == linear::Format::nvfp4;
       std::fprintf(stderr,
-                   "tela: context windowing enabled (single-pass needs ~%.1f GiB > %.1f GiB VRAM budget; %zu windows of %df, blend=%s).%s%s\n",
+                   "tela: context windowing enabled (single-pass needs ~%.1f GiB > %.1f GiB VRAM budget; %zu windows of %df, blend=%s). Tip: separate per-window prompt beats with `||` (or `|`) so each window gets its own prompt.%s\n",
                    need_gb, bud_gb, s.wplan.windows.size(), engine::window_pixel_frames(s.wplan.window_t),
                    blend_label.c_str(),
-                   cond.has_guide ? "" : " Tip: separate per-window prompt beats with `||` (or `|`) so each window gets its own prompt.",
                    is_int4 ? " Lower --size/--frames or raise --vram-budget for single-pass."
                            : " Consider --quant dit=w4a8 with an INT4/W4A4 checkpoint (~11.8 GB) or lower --size/--frames for single-pass.");
     }
@@ -1259,9 +1268,8 @@ class H3Pipeline final : public engine::Pipeline {
     std::size_t ref_video_tokens = 0;
     for (const engine::GuideGeometry& gg : s.geometry.guides)
       ref_video_tokens += std::size_t(engine::latent_frames(gg.frames)) * std::size_t(gg.height / 32) * std::size_t(gg.width / 32);
-    const std::size_t win_budget = s.geometry.guides.size() > 1 ? 0 : eff_budget_bytes;
     s.wplan = engine::plan_windows(s.geometry.video_t, s.geometry.audio_t, s.geometry.total_ref_audio_t(),
-                                   options_.window_frames, options_.window_overlap, win_budget, s.geometry.height / 16,
+                                   options_.window_frames, options_.window_overlap, eff_budget_bytes, s.geometry.height / 16,
                                    s.geometry.width / 16, ref_video_tokens);
     engine::check_render_compat(
         s.geometry, s.wplan,
@@ -1270,7 +1278,6 @@ class H3Pipeline final : public engine::Pipeline {
          .keyframe_until = s.eff_pack.keyframe_until,
          .ref_tokens_mode = options_.codec_opsd.mode,
          .has_ref_mask = !options_.codec_opsd.ref_mask.empty(),
-         .window_frames = options_.window_frames,
          .audio_mode = s.eff_pack.audio_mode});
     if (s.relay.fn) {
       s.relay.base.frames = s.geometry.frames, s.relay.base.width = s.geometry.width, s.relay.base.height = s.geometry.height;

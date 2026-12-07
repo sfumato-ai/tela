@@ -77,6 +77,7 @@ struct Request {
   bool diff_diffusion = false;
   int min_timesteps = 0, min_ranges = 0;
   bool force_row_mod = false, force_video_head_t = false;
+  std::vector<layout::Layout> extra_layouts;
 
   bool use_no_kf_layout(float sigma) const noexcept {
     return layout_no_kf.rows > 0 && keyframe_until > 0.f && sigma < keyframe_until;

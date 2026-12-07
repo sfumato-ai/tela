@@ -81,7 +81,6 @@ struct RenderCompat {
   float keyframe_until = 0.f;
   RefTokensMode ref_tokens_mode = RefTokensMode::full;
   bool has_ref_mask = false;
-  int window_frames = 0;
   AudioMode audio_mode = AudioMode::forced;
 };
 

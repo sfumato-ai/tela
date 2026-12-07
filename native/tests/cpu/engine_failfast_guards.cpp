@@ -235,7 +235,7 @@ void test_render_compat_matrix() {
       {"forced silent 2-guide", &g_mv, &single, {.audio_mode = AM::forced}, "standalone audio"},
       {"forced 1-guide audio ok", &g_guide_aud, &single, {.audio_mode = AM::forced}, ""},
       {"forced remake silent ok", &g_remake, &single, {.audio_mode = AM::forced}, ""},
-      {"multi-video + window", &g_mv, &single, {.window_frames = 73, .audio_mode = AM::generate}, "--window-frames"},
+      {"multi-video + window ok", &g_mv, &win, {.audio_mode = AM::generate}, ""},
       {"multi-video + pcrg", &g_mv, &single, {.ref_tokens_mode = RT::pcrg, .audio_mode = AM::generate}, "pcrg"},
       {"multi-video + ref-mask", &g_mv, &single, {.has_ref_mask = true, .audio_mode = AM::generate}, "--ref-mask"},
   };

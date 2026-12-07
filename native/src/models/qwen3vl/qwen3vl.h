@@ -238,12 +238,15 @@ struct Picture {
   const std::uint8_t* rgb = nullptr;
   int h = 0, w = 0;
   std::vector<std::uint8_t> vision_keep;
+  int label_index = 0;
 };
 
 struct Video {
   std::vector<Picture> frames;
   bool has_soundtrack = false;
   std::vector<std::uint8_t> vision_keep;
+  int label_index = 0;
+  int audio_label_index = 0;
 };
 
 struct Clip {

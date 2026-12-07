@@ -347,8 +347,8 @@ void validate_windows(const Model& model, const Request& base, std::span<const C
   int prev_owned_v = 0, prev_owned_a = 0;
   for (std::size_t wi = 0; wi < windows.size(); ++wi) {
     const ContextWindow& w = windows[wi];
-    if (w.video_len != ctx.win_t || w.audio_len != ctx.win_audio_t || w.cond_audio.size() != w0.cond_audio.size())
-      throw std::runtime_error("sampler: all context windows must have identical video/audio/cond_audio dimensions");
+    if (w.video_len != ctx.win_t || w.audio_len != ctx.win_audio_t)
+      throw std::runtime_error("sampler: all context windows must have identical video/audio dimensions");
     if (int(w.video_weights.size()) != ctx.win_t || int(w.audio_weights.size()) != ctx.win_audio_t)
       throw std::runtime_error("sampler: context window weight length mismatch");
     if (w.video_begin < 0 || w.video_begin + w.video_len > base.video_t ||
@@ -534,8 +534,11 @@ WindowContext prepare_window_tables(Model& model, const Request& base, std::span
   ctx.phase1_reblock_sparse = plan::spark::sparse_rows(w0.layout.plan);
   restore_reblock.phase1 = std::move(model.plan.reblock_cache);
 
-  std::size_t max_cond_v = 0;
-  for (const ContextWindow& w : windows) max_cond_v = std::max(max_cond_v, w.cond_video.size());
+  std::size_t max_cond_v = 0, max_cond_a = 0;
+  for (const ContextWindow& w : windows) {
+    max_cond_v = std::max(max_cond_v, w.cond_video.size());
+    max_cond_a = std::max(max_cond_a, w.cond_audio.size());
+  }
   ctx.shared_cond_v = shared_prefix_len(w0.cond_video, windows,
                                         [](const ContextWindow& w) -> const std::vector<float>& { return w.cond_video; });
   ctx.shared_cond_a = shared_prefix_len(w0.cond_audio, windows,
@@ -545,7 +548,7 @@ WindowContext prepare_window_tables(Model& model, const Request& base, std::span
   if (ctx.shared_cond_a > 0)
     CUDA_CHECK(cudaMemcpyAsync(b.cond_audio, w0.cond_audio.data(), ctx.shared_cond_a * sizeof(float), cudaMemcpyHostToDevice, stream));
   ctx.tail_cond_v = max_cond_v - ctx.shared_cond_v;
-  ctx.tail_cond_a = w0.cond_audio.size() - ctx.shared_cond_a;
+  ctx.tail_cond_a = max_cond_a - ctx.shared_cond_a;
 
   refine_window_prompts(model, base, windows, ctx, stream);
   return ctx;
@@ -558,9 +561,10 @@ void upload_cond_tail(const Buffers& b, const WindowContext& ctx, const ContextW
     std::memcpy(buf_v, win.cond_video.data() + ctx.shared_cond_v, tv * sizeof(float));
     CUDA_CHECK(cudaMemcpyAsync(b.cond_video + ctx.shared_cond_v, buf_v, tv * sizeof(float), cudaMemcpyHostToDevice, stream));
   }
-  if (ctx.tail_cond_a > 0) {
-    std::memcpy(buf_a, win.cond_audio.data() + ctx.shared_cond_a, ctx.tail_cond_a * sizeof(float));
-    CUDA_CHECK(cudaMemcpyAsync(b.cond_audio + ctx.shared_cond_a, buf_a, ctx.tail_cond_a * sizeof(float), cudaMemcpyHostToDevice, stream));
+  const std::size_t ta = win.cond_audio.size() > ctx.shared_cond_a ? win.cond_audio.size() - ctx.shared_cond_a : 0;
+  if (ta > 0) {
+    std::memcpy(buf_a, win.cond_audio.data() + ctx.shared_cond_a, ta * sizeof(float));
+    CUDA_CHECK(cudaMemcpyAsync(b.cond_audio + ctx.shared_cond_a, buf_a, ta * sizeof(float), cudaMemcpyHostToDevice, stream));
   }
 }
 
@@ -1049,6 +1053,12 @@ Request make_window_request(const Request& base, std::span<const ContextWindow> 
   }
   Request out = build_window_request(base, tmpl, seq_steps > 0, true);
   if (out.text.size() < max_text) out.text.resize(max_text, __nv_bfloat16{});
+  for (std::size_t i = 0; i < windows.size(); ++i) {
+    if (i == best || same_layout_plan(windows[i].layout, out.layout)) continue;
+    if (std::none_of(out.extra_layouts.begin(), out.extra_layouts.end(),
+                     [&](const layout::Layout& l) { return same_layout_plan(l, windows[i].layout); }))
+      out.extra_layouts.push_back(windows[i].layout);
+  }
   if (base.sigmas.size() >= 2) {
     const int steps = int(base.sigmas.size()) - 1;
     const int k = std::clamp(seq_steps, 0, steps);

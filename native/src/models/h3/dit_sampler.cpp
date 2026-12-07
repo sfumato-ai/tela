@@ -107,6 +107,8 @@ template <class Fn>
 auto max_over_layouts(const Request& r, bool include_uncond, Fn&& fn) {
   auto best = fn(r.layout);
   if (r.layout_no_kf.rows > 0) best = std::max(best, fn(r.layout_no_kf));
+  for (const layout::Layout& extra : r.extra_layouts)
+    if (extra.rows > 0) best = std::max(best, fn(extra));
   if (include_uncond) {
     best = std::max(best, fn(r.layout_uncond));
     if (r.layout_uncond_no_kf.rows > 0) best = std::max(best, fn(r.layout_uncond_no_kf));
@@ -491,7 +493,7 @@ struct PreparedLayout {
 PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan::Settings& attention, Slots& slots) {
   const layout::Layout& layout = request.layout;
   const bool req_cfg = has_request_cfg(request);
-  const int rows = req_cfg ? std::max(layout.rows, request.layout_uncond.rows) : layout.rows;
+  const int rows = max_over_layouts(request, req_cfg, [](const layout::Layout& l) { return l.rows; });
   const int text = req_cfg ? std::max(detail::text_rows(request), int(request.text_uncond.size() / text_dim))
                            : detail::text_rows(request);
   const int steps = int(request.sigmas.size()) - 1;
@@ -523,9 +525,11 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   const int ref_rows = std::max(0, max_over_layouts(request, req_cfg, [](const layout::Layout& l) {
                                   return l.ref_video_end - l.ref_video_begin;
                                 }));
+  const int max_sparse_rows = max_over_layouts(request, req_cfg, [](const layout::Layout& l) {
+    return plan::spark::sparse_rows(l.plan);
+  });
   const detail::DitScratchBytes sc =
-      detail::measure_dit_scratch(model, rows, text, ref_rows, attention, layout,
-                                  req_cfg ? &request.layout_uncond : nullptr);
+      detail::measure_dit_scratch(model, rows, text, ref_rows, attention, max_sparse_rows);
 
   const int inner = heads * head_dim;
   Buffers& b = model.buffers;

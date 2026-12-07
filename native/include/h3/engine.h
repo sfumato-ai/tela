@@ -33,7 +33,8 @@ typedef struct h3_engine h3_engine;
 typedef struct h3_picture {
   const uint8_t* rgb;
   int width, height;
-  double megapixels;  // 0 = default (output pixel area or sheet_megapixels)
+  double megapixels;
+  uint64_t window_mask;
 } h3_picture;
 
 typedef struct h3_video {
@@ -43,6 +44,7 @@ typedef struct h3_video {
   double megapixels;
   const float* audio;
   int audio_samples, audio_rate, audio_channels;
+  uint64_t window_mask;
 } h3_video;
 
 // One render's raw inputs, decoded by the caller (the CLI decodes mp4/png/wav). Preparing them (drawing the guide,

@@ -44,8 +44,9 @@ text_encoder::Tokens format_sheets(const text_encoder::Tokenizer& tok, std::span
   std::vector<std::pair<int, int>> spans;
   for (std::size_t i = 0; i < sheets.size(); ++i) {
     std::string label(picture_label);
+    const int idx = sheets[i].label_index > 0 ? sheets[i].label_index : int(i + 1);
     if (const std::size_t at = label.find("%d"); at != std::string::npos)
-      label.replace(at, 2, std::to_string(i + 1));
+      label.replace(at, 2, std::to_string(idx));
     text_encoder::append_text(out, tok, label);
     text_encoder::append_vision(out, tok, sheets[i].h, sheets[i].w, cfg.patch_size, cfg.spatial_merge, spans);
   }
@@ -66,9 +67,14 @@ text_encoder::Tokens format_clip(const text_encoder::Tokenizer& tok, const text_
   int audio_idx = 0;
   for (std::size_t v = 0; v < clip.videos.size(); ++v) {
     const text_encoder::Video& video = clip.videos[v];
-    if (video.has_soundtrack) text_encoder::append_text(out, tok, std::format(k_audio_tag, ++audio_idx));
+    if (video.has_soundtrack) {
+      const int a_idx = video.audio_label_index > 0 ? video.audio_label_index : ++audio_idx;
+      audio_idx = std::max(audio_idx, a_idx);
+      text_encoder::append_text(out, tok, std::format(k_audio_tag, a_idx));
+    }
     if (!video.frames.empty()) {
-      text_encoder::append_text(out, tok, std::format(k_video_tag, v + 1));
+      const int v_idx = video.label_index > 0 ? video.label_index : int(v + 1);
+      text_encoder::append_text(out, tok, std::format(k_video_tag, v_idx));
       const int n = int(video.frames.size());
       const int padded = (n % 2 == 1) ? n + 1 : n;
       for (int i = 0; i < padded; i += 2) {

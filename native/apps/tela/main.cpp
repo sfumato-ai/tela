@@ -12,7 +12,7 @@ namespace h3::cli {
 
 std::string usage_text() {
   return
-      "usage: tela render [--ref <path>[:<size>] ...] [--refmod <name|path>[:strength[:copies]] ...] [--shots <@storyboard.json>]\n"
+      "usage: tela render [--ref <path>[:<size>][:w<spec>] ...] [--refmod <name|path>[:strength[:copies]] ...] [--shots <@storyboard.json>]\n"
       "                   [--first-frame <path>] [--last-frame <path>] --prompt <text|@file> [--prompt-neg <text|@file>]\n"
       "                   [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n>] [--seed <n|-1>]\n"
       "                   [--sampler <lcm|euler|piflow|res_multistep>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"

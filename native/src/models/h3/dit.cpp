@@ -498,8 +498,7 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
 namespace detail {
 
 DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int ref_rows,
-                                    const plan::Settings& attention, const layout::Layout& layout,
-                                    const layout::Layout* layout_uncond) {
+                                    const plan::Settings& attention, int max_sparse_rows) {
   const gpu::Precision& precision = model.profile.precision;
   const linear::Format format = precision.weights;
   const linear::Path lin_path = precision.linear;
@@ -514,12 +513,8 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
 
   if (out.qkv_chunk > 0) {
     out.attn_ws = attn::chunked::dense_workspace_bytes(precision.dense, rows, heads);
-    if (attention.variant == plan::Variant::spark) {
-      const int sparse_n = layout_uncond
-                               ? std::max(plan::spark::sparse_rows(layout.plan), plan::spark::sparse_rows(layout_uncond->plan))
-                               : plan::spark::sparse_rows(layout.plan);
-      out.attn_ws = std::max(out.attn_ws, attn::chunked::spark_workspace_bytes(rows, sparse_n, heads));
-    }
+    if (attention.variant == plan::Variant::spark)
+      out.attn_ws = std::max(out.attn_ws, attn::chunked::spark_workspace_bytes(rows, max_sparse_rows, heads));
   } else {
     out.attn_ws = attn::workspace_bytes(precision.dense, rows, heads);
     if (attention.variant == plan::Variant::spark)
