@@ -13,7 +13,6 @@
 #include <format>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace h3::model {
@@ -26,116 +25,99 @@ PddConfig probe_checkpoint_pdd(const Safetensors& ckpt, bool& has_audio) {
   has_audio = ckpt.has(root + "audio_patch_proj.weight");
   auto rows_of = [&](std::string_view rel) -> std::int64_t {
     const std::string full = root + std::string(rel);
-    if (!ckpt.has(full)) return 0;
-    const TensorView& v = ckpt.at(full);
-    return v.shape.size() == 2 ? v.shape[0] : 0;
+    return ckpt.has(full) && ckpt.at(full).shape.size() == 2 ? ckpt.at(full).shape[0] : 0;
   };
-  const auto cfg_it = ckpt.metadata().find("config");
-  const std::string_view cfg_json =
-      cfg_it != ckpt.metadata().end() ? std::string_view(cfg_it->second) : std::string_view{};
-  return parse_pdd_config(cfg_json, rows_of("final_layer.video_out.weight"), rows_of("final_layer.audio_out.weight"));
+  const auto it = ckpt.metadata().find("config");
+  return parse_pdd_config(it != ckpt.metadata().end() ? std::string_view(it->second) : std::string_view{},
+                          rows_of("final_layer.video_out.weight"), rows_of("final_layer.audio_out.weight"));
+}
+
+basis::Meta validate_basis(const Safetensors& st, const std::filesystem::path& path,
+                           std::span<const basis::StreamSpec> streams, float strength) {
+  basis::validate_streams(st, path, streams, strength);
+  return basis::parse_meta(st, path);
+}
+
+void fail_duplicate_basis(const std::filesystem::path& a, const std::filesystem::path& b) {
+  throw std::runtime_error(std::format("conflicting AnyFlow 2.0 basis heads: {} and {} (only one active)",
+                                       a.filename().string(), b.filename().string()));
 }
 
 void check_head_conflicts(const std::filesystem::path& ckpt_path, int pdd_steps, bool ckpt_basis,
                           const std::filesystem::path& basis_lora, const std::filesystem::path& dwd_adapter = {},
                           const std::filesystem::path& overlay = {}) {
-  if (pdd_steps > 1 && ckpt_basis) {
-    throw std::runtime_error(ckpt_path.string() +
-                             ": checkpoint contains both PDD multi-head weights and AnyFlow 2.0 basis_proj tensors");
-  }
+  if (pdd_steps > 1 && ckpt_basis)
+    throw std::runtime_error(std::format("{}: checkpoint contains both PDD multi-head and AnyFlow 2.0 basis_proj",
+                                         ckpt_path.string()));
   const bool has_overlay = !dwd_adapter.empty() || !overlay.empty();
-  const std::string ov = has_overlay ? (dwd_adapter.empty() ? overlay : dwd_adapter).filename().string() : std::string{};
+  const std::string ov = has_overlay ? (dwd_adapter.empty() ? overlay : dwd_adapter).filename().string() : "";
   if (!basis_lora.empty()) {
-    if (pdd_steps > 1) {
-      throw std::runtime_error("AnyFlow 2.0 LoRA (" + basis_lora.filename().string() +
-                               ") cannot be combined with a PDD multi-head checkpoint (pdd_steps=" +
-                               std::to_string(pdd_steps) + "); use a stock single-head H3 checkpoint");
-    }
-    if (ckpt_basis) {
-      throw std::runtime_error("AnyFlow 2.0 LoRA (" + basis_lora.filename().string() +
-                               ") cannot be stacked on a checkpoint that already embeds AnyFlow 2.0 basis heads");
-    }
-    if (has_overlay) {
-      throw std::runtime_error("AnyFlow 2.0 LoRA (" + basis_lora.filename().string() +
-                               ") cannot be combined with DiT adapter overlay / --dwd-adapter (" + ov + ")");
-    }
+    const std::string name = basis_lora.filename().string();
+    if (pdd_steps > 1)
+      throw std::runtime_error(std::format("AnyFlow 2.0 LoRA ({}) cannot be combined with PDD multi-head (pdd_steps={})",
+                                           name, pdd_steps));
+    if (ckpt_basis)
+      throw std::runtime_error(std::format("AnyFlow 2.0 LoRA ({}) cannot stack on checkpoint that already embeds basis heads",
+                                           name));
+    if (has_overlay)
+      throw std::runtime_error(std::format("AnyFlow 2.0 LoRA ({}) cannot be combined with overlay / --dwd-adapter ({})",
+                                           name, ov));
   } else if (ckpt_basis && has_overlay) {
-    throw std::runtime_error(ckpt_path.filename().string() +
-                             ": self-contained AnyFlow 2.0 checkpoint cannot be combined with DiT adapter overlay / "
-                             "--dwd-adapter (" + ov + ")");
+    throw std::runtime_error(std::format("{}: AnyFlow 2.0 checkpoint cannot be combined with overlay / --dwd-adapter ({})",
+                                         ckpt_path.filename().string(), ov));
   }
 }
 
 }
 
-std::size_t StepHead::dyn_weight_elems() const noexcept {
-  return is_dynamic() ? std::size_t(video_in) * std::size_t(hidden) : 0;
-}
-
-std::size_t StepHead::dyn_bias_elems() const noexcept {
-  return (has_output_head() && kind == HeadKind::pdd) ? std::size_t(video_in) : 0;
-}
-
+std::size_t StepHead::dyn_weight_elems() const noexcept { return is_dynamic() ? std::size_t(video_in) * hidden : 0; }
+std::size_t StepHead::dyn_bias_elems() const noexcept { return has_output_head() && kind == HeadKind::pdd ? std::size_t(video_in) : 0; }
 std::size_t StepHead::scratch_bytes() const noexcept {
   if (!has_output_head() || kind != HeadKind::horizon_basis) return 0;
-  const std::size_t v =
-      basis::scratch_bytes(video_basis.out_dim, video_basis.rank, video_basis.basis_count);
-  const std::size_t a =
-      basis::scratch_bytes(audio_basis.out_dim, audio_basis.rank, audio_basis.basis_count);
-  return std::max(v, a);
+  return std::max(basis::scratch_bytes(video_basis.out_dim, video_basis.rank, video_basis.basis_count),
+                  basis::scratch_bytes(audio_basis.out_dim, audio_basis.rank, audio_basis.basis_count));
 }
 
 std::array<basis::StreamSpec, 2> basis_streams(bool require_audio) noexcept {
-  return {{
-      {k_video_basis_stem, video_in, hidden, true},
-      {k_audio_basis_stem, audio_in, hidden, require_audio},
-  }};
+  return {{{k_video_basis_stem, video_in, hidden, true}, {k_audio_basis_stem, audio_in, hidden, require_audio}}};
 }
 
 PddConfig parse_pdd_config(std::string_view config_json, std::int64_t video_out_rows, std::int64_t audio_out_rows) {
   PddConfig out;
   if (!config_json.empty()) {
     const nlohmann::json root = nlohmann::json::parse(config_json);
-    const nlohmann::json* node = &root;
-    if (root.is_object() && root.contains("transformer") && root.at("transformer").is_object())
-      node = &root.at("transformer");
-    if (node->is_object()) {
-      if (node->contains("pdd_steps") && !node->at("pdd_steps").is_null())
-        out.steps = node->at("pdd_steps").get<int>();
-      if (node->contains("pdd_sigmas") && node->at("pdd_sigmas").is_array())
-        for (const auto& v : node->at("pdd_sigmas")) out.sigmas.push_back(v.get<float>());
+    const nlohmann::json& node =
+        root.is_object() && root.contains("transformer") && root.at("transformer").is_object() ? root.at("transformer") : root;
+    if (node.is_object()) {
+      if (node.contains("pdd_steps") && !node.at("pdd_steps").is_null()) out.steps = node.at("pdd_steps").get<int>();
+      if (node.contains("pdd_sigmas") && node.at("pdd_sigmas").is_array())
+        for (const auto& v : node.at("pdd_sigmas")) out.sigmas.push_back(v.get<float>());
     }
   }
   if (out.steps < 1) throw std::runtime_error("pdd: pdd_steps must be at least 1");
   if (out.steps == 1 && out.sigmas.size() >= 3) out.steps = int(out.sigmas.size()) - 1;
+  auto infer = [](std::int64_t rows, int unit, std::string_view name) {
+    if (rows % unit != 0)
+      throw std::runtime_error(std::format("pdd: final_layer.{} rows ({}) is not a multiple of {}", name, rows, unit));
+    return int(rows / unit);
+  };
   if (video_out_rows > 0) {
-    if (video_out_rows % video_in != 0)
-      throw std::runtime_error("pdd: final_layer.video_out rows (" + std::to_string(video_out_rows) +
-                               ") is not a multiple of " + std::to_string(video_in));
-    const int inferred = int(video_out_rows / video_in);
-    if (out.steps == 1 && inferred > 1) out.steps = inferred;
-    else if (inferred != out.steps)
-      throw std::runtime_error("pdd: metadata pdd_steps (" + std::to_string(out.steps) +
-                               ") disagrees with final_layer.video_out rows (" + std::to_string(video_out_rows) + ")");
+    const int n = infer(video_out_rows, video_in, "video_out");
+    if (out.steps == 1 && n > 1) out.steps = n;
+    else if (n != out.steps)
+      throw std::runtime_error(std::format("pdd: pdd_steps ({}) disagrees with video_out rows ({})", out.steps, video_out_rows));
   }
   if (audio_out_rows > 0) {
-    if (audio_out_rows % audio_in != 0)
-      throw std::runtime_error("pdd: final_layer.audio_out rows (" + std::to_string(audio_out_rows) +
-                               ") is not a multiple of " + std::to_string(audio_in));
-    const int inferred = int(audio_out_rows / audio_in);
-    if (inferred == 1) out.audio_steps = 1;
-    else if (out.steps > 1 && inferred == out.steps) out.audio_steps = inferred;
+    const int n = infer(audio_out_rows, audio_in, "audio_out");
+    if (n == 1 || (out.steps > 1 && n == out.steps)) out.audio_steps = n;
     else
-      throw std::runtime_error("pdd: final_layer.audio_out rows (" + std::to_string(audio_out_rows) +
-                               ") disagrees with pdd_steps (" + std::to_string(out.steps) + ")");
+      throw std::runtime_error(std::format("pdd: audio_out rows ({}) disagrees with pdd_steps ({})", audio_out_rows, out.steps));
   }
   if (!out.sigmas.empty()) {
     if (int(out.sigmas.size()) != out.steps + 1)
-      throw std::runtime_error("pdd: pdd_sigmas has " + std::to_string(out.sigmas.size()) +
-                               " values, need pdd_steps + 1 (" + std::to_string(out.steps + 1) + ")");
+      throw std::runtime_error(std::format("pdd: pdd_sigmas has {} values, need {}", out.sigmas.size(), out.steps + 1));
     for (std::size_t i = 1; i < out.sigmas.size(); ++i)
-      if (!(out.sigmas[i] < out.sigmas[i - 1]))
-        throw std::runtime_error("pdd: pdd_sigmas must strictly decrease");
+      if (!(out.sigmas[i] < out.sigmas[i - 1])) throw std::runtime_error("pdd: pdd_sigmas must strictly decrease");
   }
   return out;
 }
@@ -144,7 +126,8 @@ std::vector<float> pdd_grid(int pdd_steps, float flow_shift) {
   if (pdd_steps < 1) throw std::runtime_error("pdd_grid: pdd_steps must be positive");
   std::vector<float> grid(std::size_t(pdd_steps) + 1);
   const float shift = flow_shift > 0.f ? flow_shift : 1.f;
-  for (int k = 0; k <= pdd_steps; ++k) grid[std::size_t(k)] = shift_sigma(float(pdd_steps - k) / float(pdd_steps), 1.f, shift);
+  for (int k = 0; k <= pdd_steps; ++k)
+    grid[std::size_t(k)] = shift_sigma(float(pdd_steps - k) / float(pdd_steps), 1.f, shift);
   return grid;
 }
 
@@ -154,16 +137,12 @@ PddSpan pdd_span(std::span<const float> grid, int pdd_steps, float sigma, float 
   if (gsz < 2) throw std::runtime_error("pdd_span: grid needs at least 2 sigmas");
   auto nearest = [&](float s) {
     int best = 0;
-    float best_d = std::fabs(grid[0] - s);
-    for (int k = 1; k < gsz; ++k) {
-      const float d = std::fabs(grid[k] - s);
-      if (d < best_d) { best_d = d; best = k; }
-    }
+    for (int k = 1; k < gsz; ++k)
+      if (std::fabs(grid[k] - s) < std::fabs(grid[best] - s)) best = k;
     return best;
   };
   const int start = std::min(nearest(sigma), pdd_steps - 1);
-  const int stop = std::min(std::max(nearest(sigma_next), start + 1), pdd_steps);
-  return {start, stop};
+  return {start, std::min(std::max(nearest(sigma_next), start + 1), pdd_steps)};
 }
 
 PddBlend plan_pdd_blend(std::span<const float> pdd_sigmas, int pdd_steps, float cur_v, float next_v,
@@ -187,10 +166,7 @@ PddBlend plan_pdd_blend(std::span<const float> pdd_sigmas, int pdd_steps, float 
   PddBlend out{.start = span.start, .count = count};
   if (count == 1) return out;
   float dt_sum = 0.f;
-  for (int k = 0; k < count; ++k) {
-    out.weights[k] = grid[span.start + k] - grid[span.start + k + 1];
-    dt_sum += out.weights[k];
-  }
+  for (int k = 0; k < count; ++k) dt_sum += (out.weights[k] = grid[span.start + k] - grid[span.start + k + 1]);
   if (!(dt_sum > 0.f)) throw std::runtime_error("pdd: non-positive dt span");
   for (int k = 0; k < count; ++k) out.weights[k] /= dt_sum;
   return out;
@@ -204,27 +180,17 @@ void validate_head_compat(const std::filesystem::path& checkpoint, std::span<con
   const auto streams = basis_streams(has_audio);
   const bool ckpt_basis = basis::has_any_stream(ckpt, streams);
   check_head_conflicts(checkpoint, pdd.steps, ckpt_basis, {}, dwd_adapter, overlay);
-  if (ckpt_basis) {
-    basis::validate_streams(ckpt, checkpoint, streams, 1.f);
-    (void)basis::parse_meta(ckpt, checkpoint);
-  }
-
+  if (ckpt_basis) (void)validate_basis(ckpt, checkpoint, streams, 1.f);
   std::filesystem::path basis_lora;
   for (const lora::File& f : eff_loras) {
-    if (!std::isfinite(f.strength))
-      throw std::runtime_error(f.path.string() + ": non-finite LoRA strength");
+    if (!std::isfinite(f.strength)) throw std::runtime_error(f.path.string() + ": non-finite LoRA strength");
     if (f.strength == 0.f) continue;
     const Safetensors st(f.path);
     if (!basis::has_any_stream(st, streams)) continue;
-    basis::validate_streams(st, f.path, streams, f.strength);
-    (void)basis::parse_meta(st, f.path);
-    if (!basis_lora.empty()) {
-      throw std::runtime_error("conflicting AnyFlow 2.0 basis heads: " + basis_lora.filename().string() + " and " +
-                               f.path.filename().string() + " (only one AnyFlow 2.0 adapter may be active)");
-    }
+    (void)validate_basis(st, f.path, streams, f.strength);
+    if (!basis_lora.empty()) fail_duplicate_basis(basis_lora, f.path);
     basis_lora = f.path;
   }
-
   check_head_conflicts(checkpoint, pdd.steps, ckpt_basis, basis_lora, dwd_adapter, overlay);
 }
 
@@ -235,14 +201,9 @@ std::optional<BasisSource> find_basis_source(const lora::Stack& stack, std::opti
   for (std::size_t i = 0; i < stack.files.size(); ++i) {
     const lora::File& f = stack.files[i];
     if (filter && f.apply != *filter) continue;
-    if (!std::isfinite(f.strength))
-      throw std::runtime_error(f.path.string() + ": non-finite LoRA strength");
-    if (f.strength == 0.f) continue;
-    if (!basis::has_any_stream(stack.maps[i], streams)) continue;
-    if (found) {
-      throw std::runtime_error("conflicting AnyFlow 2.0 basis heads: " + found->path.filename().string() + " and " +
-                               f.path.filename().string() + " (only one AnyFlow 2.0 adapter may be active)");
-    }
+    if (!std::isfinite(f.strength)) throw std::runtime_error(f.path.string() + ": non-finite LoRA strength");
+    if (f.strength == 0.f || !basis::has_any_stream(stack.maps[i], streams)) continue;
+    if (found) fail_duplicate_basis(found->path, f.path);
     found = BasisSource{&stack.maps[i], f.path, f.strength};
   }
   return found;
@@ -254,41 +215,32 @@ std::optional<BasisSource> resolve_folded_basis(const Safetensors& ckpt, const s
   const auto fold_basis = find_basis_source(stack, lora::Apply::fold, has_audio);
   check_head_conflicts(ckpt_path, pdd_steps, ckpt_basis, fold_basis ? fold_basis->path : std::filesystem::path{});
   if (fold_basis) return fold_basis;
-  if (ckpt_basis) return BasisSource{&ckpt, ckpt_path, 1.f};
-  return std::nullopt;
+  return ckpt_basis ? std::optional<BasisSource>{BasisSource{&ckpt, ckpt_path, 1.f}} : std::nullopt;
 }
 
 std::optional<BasisSource> resolve_branch_basis(const lora::Stack& stack, const StepHead& head, bool has_audio) {
-  const auto branch_basis = find_basis_source(stack, lora::Apply::branch, has_audio);
-  if (!branch_basis) return std::nullopt;
-  const int pdd_steps = head.kind == HeadKind::pdd ? head.pdd_steps : 1;
-  check_head_conflicts({}, pdd_steps, head.basis_in_main_heap, branch_basis->path);
-  basis::validate_streams(*branch_basis->file, branch_basis->path, basis_streams(has_audio), branch_basis->strength);
-  (void)basis::parse_meta(*branch_basis->file, branch_basis->path);
-  return branch_basis;
+  const auto branch = find_basis_source(stack, lora::Apply::branch, has_audio);
+  if (!branch) return std::nullopt;
+  check_head_conflicts({}, head.kind == HeadKind::pdd ? head.pdd_steps : 1, head.basis_in_main_heap, branch->path);
+  (void)validate_basis(*branch->file, branch->path, basis_streams(has_audio), branch->strength);
+  return branch;
 }
 
 void load_basis_head(const BasisSource& src, Heap& dst_heap, bool has_audio, StepHead& head, bool in_main_heap,
                      cudaStream_t stream, PinnedUploader* uploader) {
   const auto streams = basis_streams(has_audio);
-  basis::validate_streams(*src.file, src.path, streams, src.strength);
-  const basis::Meta meta = basis::parse_meta(*src.file, src.path);
+  const basis::Meta meta = validate_basis(*src.file, src.path, streams, src.strength);
   const auto active = std::span<const basis::StreamSpec>(streams).subspan(0, has_audio ? 2 : 1);
   const std::size_t bytes = basis::factor_bytes(*src.file, active);
-  void* mem = dst_heap.alloc(bytes, 256);
-  const std::vector<basis::Factors> factors =
-      basis::load_factors(*src.file, src.path, active, src.strength, mem, stream, uploader);
-
-  StepHead next = head;
-  next.kind = HeadKind::horizon_basis;
-  next.basis_kind = meta.kind;
-  next.video_basis = factors[0];
-  next.audio_basis = (has_audio && factors.size() > 1) ? factors[1] : basis::Factors{};
-  next.basis_in_main_heap = in_main_heap;
-  next.default_final_step_scale = meta.final_step_scale;
-  next.default_steps = meta.default_steps;
-  head = std::move(next);
-
+  const auto factors =
+      basis::load_factors(*src.file, src.path, active, src.strength, dst_heap.alloc(bytes, 256), stream, uploader);
+  head.kind = HeadKind::horizon_basis;
+  head.basis_kind = meta.kind;
+  head.video_basis = factors[0];
+  head.audio_basis = (has_audio && factors.size() > 1) ? factors[1] : basis::Factors{};
+  head.basis_in_main_heap = in_main_heap;
+  head.default_final_step_scale = meta.final_step_scale;
+  head.default_steps = meta.default_steps;
   log("anyflow2",
       std::format("loaded horizon basis head: basis={} rank={} v_scale={:.3f} a_scale={:.3f} heap={} ({:.2f} MiB)",
                   head.video_basis.basis_count, head.video_basis.rank, head.video_basis.scale,
@@ -307,8 +259,7 @@ HeadView select_head(const StepHead& head, bool is_audio, const StepInterval& iv
     const int steps = is_audio ? head.pdd_audio_steps : head.pdd_steps;
     if (steps <= 1) return {base_w, base_b};
     const PddBlend blend = plan_pdd_blend(head.pdd_sigmas, steps, iv.sigma, iv.sigma_next, iv.shift_from, iv.shift_to);
-    const std::size_t one_w = std::size_t(out_dim) * std::size_t(hidden);
-    const std::size_t one_b = std::size_t(out_dim);
+    const std::size_t one_w = std::size_t(out_dim) * hidden, one_b = std::size_t(out_dim);
     if (blend.count == 1)
       return {base_w + std::size_t(blend.start) * one_w, base_b + std::size_t(blend.start) * one_b};
     if (!scratch.dyn_w || !scratch.dyn_b)
@@ -322,14 +273,9 @@ HeadView select_head(const StepHead& head, bool is_audio, const StepInterval& iv
   if (!f.a || !f.b) return {base_w, base_b};
   if (!scratch.dyn_w) throw std::invalid_argument("select_head: horizon_basis requires dyn_w scratch");
   float stack_c[256];
-  std::vector<float> heap_c;
-  std::span<float> c;
-  if (f.basis_count <= 256) {
-    c = std::span<float>(stack_c, std::size_t(f.basis_count));
-  } else {
-    heap_c.resize(std::size_t(f.basis_count));
-    c = heap_c;
-  }
+  std::vector<float> heap_c(f.basis_count > 256 ? std::size_t(f.basis_count) : 0);
+  const std::span<float> c =
+      f.basis_count <= 256 ? std::span(stack_c, std::size_t(f.basis_count)) : std::span(heap_c);
   const float base_scale = basis::coeffs(head.basis_kind, iv.sigma, iv.sigma_next, iv.shift_from, c, iv.shift_to);
   basis::materialize(base_w, f, c, base_scale, scratch.dyn_w, scratch.scratch, scratch.scratch_bytes, stream);
   return {scratch.dyn_w, base_b};
