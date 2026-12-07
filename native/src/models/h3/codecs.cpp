@@ -647,6 +647,7 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
   Prompt out;
   out.states = std::move(batch.prompts[0].states);
   out.tags = std::move(batch.prompts[0].tags);
+  out.keep = std::move(batch.prompts[0].keep);
   if (capture_saliency) {
     out.attn_l24 = std::move(batch.prompts[0].attn_l24);
     out.attn_l40 = std::move(batch.prompts[0].attn_l40);
