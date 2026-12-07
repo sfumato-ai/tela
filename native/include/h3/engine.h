@@ -25,7 +25,7 @@ extern "C" {
 #endif
 
 #define H3_VERSION "0.5.4"
-#define H3_ABI_VERSION 4u
+#define H3_ABI_VERSION 5u
 
 typedef struct h3_engine h3_engine;
 
@@ -47,6 +47,11 @@ typedef struct h3_video {
   uint64_t window_mask;
 } h3_video;
 
+typedef struct h3_audio_ref {
+  const float* pcm;
+  int samples, rate, channels;
+} h3_audio_ref;
+
 // One render's raw inputs, decoded by the caller (the CLI decodes mp4/png/wav). Preparing them (drawing the guide,
 // building the sheet) is the caller's job, not the engine's.
 typedef struct {
@@ -67,6 +72,8 @@ typedef struct {
   float cfg_scale;         // <= 1.0 disables CFG (default 0)
   const struct h3_video* guides;
   int guide_count;
+  const struct h3_audio_ref* audio_refs;
+  int audio_ref_count;
 } h3_inputs;
 
 // Engine-owned until the next h3_render or h3_close.
@@ -169,6 +176,7 @@ H3_API int h3_quantize_checkpoint(const char* const* options, int count, const c
 H3_API int h3_get_output_spec(const h3_engine* engine, h3_output_spec* spec);
 H3_API size_t h3_output_spec_bytes(void);
 H3_API size_t h3_progress_event_bytes(void);
+H3_API size_t h3_audio_ref_bytes(void);
 
 #ifdef __cplusplus
 }

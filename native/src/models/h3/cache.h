@@ -50,6 +50,7 @@ class Cache {
   std::array<Digest, piece_count> compute_piece_digests(const h3_inputs& in, const Geometry& g,
                                                         const std::vector<h3_picture>& pics,
                                                         const std::vector<h3_video>& guides_in,
+                                                        const std::vector<h3_audio_ref>& audios_in,
                                                         const KeyframeInputs* kf,
                                                         PromptCacheKey pk) const;
   std::array<double, piece_count> load_or_encode_pieces(const h3_inputs& in, const Geometry& g,

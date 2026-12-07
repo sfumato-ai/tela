@@ -348,7 +348,14 @@ void check_inputs(const h3_inputs& in) {
                                                     : "inputs: sheet " + std::to_string(i + 1) + " is missing or empty");
   }
   if (!in.prompt) throw std::runtime_error("inputs: the prompt is missing");
-  check_audio_fields(in.audio, in.audio_samples, in.audio_rate, in.audio_channels);
+  const std::vector<h3_audio_ref> audios = engine::input_audios(in);
+  for (std::size_t i = 0; i < audios.size(); ++i) {
+    const h3_audio_ref& a = audios[i];
+    if (!a.pcm || a.samples <= 0 || a.rate <= 0 || a.channels <= 0)
+      throw std::runtime_error(audios.size() == 1
+                                   ? "inputs: the audio has no samples, rate or channels"
+                                   : "inputs: audio ref " + std::to_string(i + 1) + " has no samples, rate or channels");
+  }
   if (!std::isfinite(in.cfg_scale) || in.cfg_scale < 0.f)
     throw std::runtime_error("inputs: cfg_scale must be finite and >= 0");
 }
@@ -408,6 +415,7 @@ struct ConditioningResult {
 
 void strip_audio(RenderState& s) {
   s.eff.audio = nullptr, s.eff.audio_samples = s.eff.audio_rate = s.eff.audio_channels = 0;
+  s.eff.audio_refs = nullptr, s.eff.audio_ref_count = 0;
   if (s.eff.guide_count > 0 && s.eff.guides) {
     s.eff_guides.assign(s.eff.guides, s.eff.guides + s.eff.guide_count);
     for (h3_video& v : s.eff_guides)
@@ -1167,6 +1175,13 @@ class H3Pipeline final : public engine::Pipeline {
       if (s.has_canvas) augmented->canvas = s.encoded_canvas;
       if (!s.refmod_blocks.empty()) augmented->refmods = s.refmod_blocks;
       src_encoded = &*augmented;
+    }
+    if (!s.geometry.standalone_audios.empty()) {
+      const char* mode_name = s.eff_pack.audio_mode == engine::AudioMode::generate
+                                  ? "generate"
+                                  : (s.eff_pack.audio_mode == engine::AudioMode::forced ? "forced" : "none");
+      log("audio_refs", std::format("count={} mode={} ref_t={}", s.geometry.standalone_audios.size(), mode_name,
+                                    s.geometry.total_ref_audio_t()));
     }
     if (!s.wplan.is_windowed()) {
       model::Options pack_opts = options_;

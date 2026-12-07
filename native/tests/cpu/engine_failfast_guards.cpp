@@ -211,6 +211,8 @@ void test_render_compat_matrix() {
   g_mv.guides.push_back({73, 384, 640, 384, 640, {}});
   engine::Geometry g_remake = g_guide;
   g_remake.is_remake = true;
+  engine::Geometry g_ma3 = g_t2v;
+  g_ma3.standalone_audios = {{48000, 48000, 40, 0}, {48000, 48000, 40, 0}, {48000, 48000, 40, 0}};
 
   using AM = engine::AudioMode;
   using RT = engine::RefTokensMode;
@@ -248,6 +250,8 @@ void test_render_compat_matrix() {
       {"windowed warmup + er_sde", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::er_sde, .window_blend = {WBM::warmup, 4, 0}, .steps = 10}, "blended windowing"},
       {"windowed pin + er_sde ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::er_sde, .window_blend = {WBM::pin}, .steps = 10}, ""},
       {"windowed avg + euler_ancestral ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::euler_ancestral, .window_blend = {WBM::average}, .steps = 10}, ""},
+      {"multi-audio N=3 forced rejected", &g_ma3, &single, {.audio_mode = AM::forced}, "3 audio refs"},
+      {"multi-audio N=3 windowed generate ok", &g_ma3, &win, {.audio_mode = AM::generate}, ""},
   };
   for (const Case& tc : cases)
     expect(tc.name, check::error_of([&] { engine::check_render_compat(*tc.g, *tc.wp, tc.c); }), tc.needle);
@@ -297,6 +301,18 @@ void test_canvas_audio_matrix() {
     require((!buf.empty() && eff.audio == buf.data() && eff.audio_channels == 2) == tc.want_attached,
             std::string(tc.name) + ": canvas audio attachment mismatch");
   }
+  const h3_audio_ref ma3[3] = {
+      {explicit_pcm.data(), 48000, 48000, 2}, {explicit_pcm.data(), 48000, 48000, 2}, {explicit_pcm.data(), 48000, 48000, 2}};
+  h3_inputs ma_eff{};
+  ma_eff.audio_refs = ma3, ma_eff.audio_ref_count = 3;
+  engine::PackSettings ma_pack;
+  ma_pack.audio_mode = AM::forced;
+  engine::inpaint::CanvasMedia ma_cm;
+  ma_cm.audio = full_pcm, ma_cm.audio_samples = 48000, ma_cm.audio_rate = 48000;
+  std::vector<float> ma_buf;
+  engine::resolve_render_audio(ma_eff, ma_pack, false, ma_buf, ma_cm, 73);
+  require(ma_pack.audio_mode == AM::generate && ma_buf.empty() && ma_eff.audio == nullptr,
+          "N=3 audio_refs auto-switches to generate and does not attach canvas audio");
 }
 
 }

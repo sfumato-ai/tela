@@ -51,6 +51,11 @@ AudioGeometry compute_audio(int samples, int rate, int channels, int max_frames,
   return a;
 }
 
+bool has_single_guide(const h3_inputs& in) noexcept {
+  return in.guide_count == 1 ||
+         (in.guide_count == 0 && (in.guide || in.guide_frames > 0 || in.guide_width > 0 || in.guide_height > 0));
+}
+
 }
 
 std::pair<int, int> size_short_edge(int width, int height, int low, int high) {
@@ -83,39 +88,63 @@ std::vector<h3_picture> input_sheets(const h3_inputs& in) {
   return {h3_picture{in.sheet, in.sheet_width, in.sheet_height, 0.0, 0}};
 }
 
+std::vector<h3_audio_ref> input_audios(const h3_inputs& in) {
+  if (in.audio_ref_count < 0) throw std::runtime_error("inputs: audio_ref_count must not be negative");
+  if (in.audio_ref_count > k_max_audio_refs)
+    throw std::runtime_error("inputs: audio_ref_count exceeds maximum of " + std::to_string(k_max_audio_refs));
+  if (in.audio_ref_count > 0) {
+    if (!in.audio_refs) throw std::runtime_error("inputs: audio_refs is NULL with positive audio_ref_count");
+    return {in.audio_refs, in.audio_refs + in.audio_ref_count};
+  }
+  if (!in.audio) return {};
+  return {h3_audio_ref{in.audio, in.audio_samples, in.audio_rate, in.audio_channels}};
+}
+
+std::vector<h3_audio_ref> standalone_audios(const h3_inputs& in) {
+  std::vector<h3_audio_ref> ext = input_audios(in);
+  if (has_single_guide(in) && ext.size() == 1) return {};
+  return ext;
+}
+
 std::vector<h3_video> input_guides(const h3_inputs& in) {
   if (in.guide_count < 0) throw std::runtime_error("inputs: guide_count must not be negative");
   if (in.guide_count > k_max_guides)
     throw std::runtime_error("inputs: guide_count exceeds maximum of " + std::to_string(k_max_guides));
+  const std::vector<h3_audio_ref> ext = input_audios(in);
   if (in.guide_count > 0) {
     if (!in.guides) throw std::runtime_error("inputs: guides is NULL with positive guide_count");
     std::vector<h3_video> out(in.guides, in.guides + in.guide_count);
-    if (out.size() == 1 && in.audio != nullptr) {
-      out[0].audio = in.audio;
-      out[0].audio_samples = in.audio_samples;
-      out[0].audio_rate = in.audio_rate;
-      out[0].audio_channels = in.audio_channels;
+    if (out.size() == 1 && ext.size() == 1) {
+      out[0].audio = ext[0].pcm;
+      out[0].audio_samples = ext[0].samples;
+      out[0].audio_rate = ext[0].rate;
+      out[0].audio_channels = ext[0].channels;
     }
     return out;
   }
   if (!in.guide && in.guide_frames == 0 && in.guide_width == 0 && in.guide_height == 0) return {};
+  const h3_audio_ref leg = ext.size() == 1 ? ext[0] : h3_audio_ref{};
   return {h3_video{in.guide, in.guide_frames, in.guide_width, in.guide_height, in.guide_fps, 0.0,
-                   in.audio, in.audio_samples, in.audio_rate, in.audio_channels, 0}};
+                   leg.pcm, leg.samples, leg.rate, leg.channels, 0}};
 }
 
-AudioRef forced_audio_source(const h3_inputs& in) {
+h3_audio_ref forced_audio_source(const h3_inputs& in) {
   const std::vector<h3_video> guides = input_guides(in);
-  if (guides.size() == 1)
+  const std::vector<h3_audio_ref> sa = standalone_audios(in);
+  if (guides.size() == 1 && sa.empty())
     return {guides[0].audio, guides[0].audio_samples, guides[0].audio_rate, guides[0].audio_channels};
-  return {in.audio, in.audio_samples, in.audio_rate, in.audio_channels};
+  if (sa.size() == 1) return sa[0];
+  return {};
 }
 
 void resolve_render_audio(h3_inputs& eff, PackSettings& pack, bool has_explicit_audio_mode,
                           std::vector<float>& canvas_audio_buf, inpaint::CanvasMedia& canvas, int canvas_frames) {
   if (pack.audio_mode == AudioMode::none) return;
   const std::vector<h3_video> raw_guides = input_guides(eff);
+  const std::vector<h3_audio_ref> raw_sa = standalone_audios(eff);
+  const bool has_external_audio = eff.audio != nullptr || eff.audio_ref_count > 0;
   const bool usable_canvas_audio =
-      canvas_frames > 1 && raw_guides.empty() && eff.audio == nullptr && pack.audio_mode == AudioMode::forced &&
+      canvas_frames > 1 && raw_guides.empty() && !has_external_audio && pack.audio_mode == AudioMode::forced &&
       canvas.audio_samples > 0 && canvas.audio_rate > 0 &&
       canvas.audio.size() >= std::size_t(canvas.audio_samples) * 2 &&
       (std::int64_t(canvas.audio_samples) * k_audio_vae_rate + canvas.audio_rate - 1) / canvas.audio_rate >=
@@ -127,9 +156,10 @@ void resolve_render_audio(h3_inputs& eff, PackSettings& pack, bool has_explicit_
     eff.audio_rate = canvas.audio_rate;
     eff.audio_channels = 2;
   }
-  const bool has_single_audio = (raw_guides.size() == 1 && raw_guides[0].audio != nullptr) ||
-                                (raw_guides.empty() && eff.audio != nullptr);
-  const bool scoped_single_guide = raw_guides.size() == 1 && raw_guides[0].window_mask != 0 && eff.audio == nullptr;
+  const std::vector<h3_audio_ref> eff_sa = usable_canvas_audio ? standalone_audios(eff) : raw_sa;
+  const bool has_single_audio = (raw_guides.size() == 1 && raw_guides[0].audio != nullptr && eff_sa.empty()) ||
+                                (raw_guides.empty() && eff_sa.size() == 1);
+  const bool scoped_single_guide = raw_guides.size() == 1 && raw_guides[0].window_mask != 0 && !has_external_audio;
   if (pack.audio_mode == AudioMode::forced && !has_explicit_audio_mode && !pack.is_remake) {
     if (raw_guides.size() >= 2 || scoped_single_guide || !has_single_audio) pack.audio_mode = AudioMode::generate;
   }
@@ -283,8 +313,16 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
   g.sheet_width = g.sheets.empty() ? 0 : g.sheets[0].width;
   g.sheet_height = g.sheets.empty() ? 0 : g.sheets[0].height;
 
-  if (guides.size() != 1 && in.audio && g.audio_t > 0 && !settings.is_remake)
-    g.standalone_audio = compute_audio(in.audio_samples, in.audio_rate, in.audio_channels, g.frames, false);
+  const std::vector<h3_audio_ref> sa_in = standalone_audios(in);
+  const bool track_sa = g.audio_t > 0 && !settings.is_remake;
+  if (track_sa) g.standalone_audios.reserve(sa_in.size());
+  for (std::size_t i = 0; i < sa_in.size(); ++i) {
+    const std::string label = sa_in.size() == 1 ? "the audio" : "audio ref " + std::to_string(i + 1);
+    if (!sa_in[i].pcm || sa_in[i].samples <= 0) refuse(label + " has no samples");
+    if (sa_in[i].rate <= 0 || sa_in[i].channels < 1 || sa_in[i].channels > 2)
+      refuse(label + " needs a sample rate and one or two channels");
+    if (track_sa) g.standalone_audios.push_back(compute_audio(sa_in[i].samples, sa_in[i].rate, sa_in[i].channels, g.frames, false));
+  }
   if (settings.is_remake && settings.audio_mode == AudioMode::forced && g.audio_t > 0) {
     const int target_32k = int(std::nearbyint(double(g.frames + 1) / k_fps * k_audio_vae_rate));
     g.target_audio_samples = ((target_32k + k_samples_per_step - 1) / k_samples_per_step) * k_samples_per_step;

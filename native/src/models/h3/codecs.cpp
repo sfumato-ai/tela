@@ -103,6 +103,36 @@ std::vector<h3_video> checked_guides(const h3_inputs& in, const Geometry& g, con
   return guides;
 }
 
+std::vector<h3_audio_ref> checked_standalone_audios(const h3_inputs& in, const Geometry& g, const char* stage) {
+  if (g.standalone_audios.empty()) return {};
+  std::vector<h3_audio_ref> audios = standalone_audios(in);
+  if (audios.size() != g.standalone_audios.size())
+    throw std::runtime_error(std::string(stage) + ": standalone audio count does not match geometry");
+  return audios;
+}
+
+struct SoundWaves {
+  std::vector<audio_vae::Wave> guides;
+  std::vector<audio_vae::Wave> standalone;
+};
+
+SoundWaves resample_sound_waves(std::span<const h3_video> guides, std::span<const GuideGeometry> g_guides,
+                                std::span<const h3_audio_ref> sa_in, std::span<const AudioGeometry> g_sa) {
+  SoundWaves waves;
+  waves.guides.resize(guides.size());
+  for (std::size_t i = 0; i < guides.size(); ++i) {
+    if (guides[i].audio && g_guides[i].audio.cut > 0)
+      waves.guides[i] = audio_vae::resample(guides[i].audio, g_guides[i].audio.cut,
+                                            guides[i].audio_channels, guides[i].audio_rate);
+  }
+  waves.standalone.resize(sa_in.size());
+  for (std::size_t i = 0; i < sa_in.size(); ++i) {
+    if (sa_in[i].pcm && g_sa[i].cut > 0)
+      waves.standalone[i] = audio_vae::resample(sa_in[i].pcm, g_sa[i].cut, sa_in[i].channels, sa_in[i].rate);
+  }
+  return waves;
+}
+
 void ensure_arena(Arena& arena, std::size_t need) {
   if (arena.capacity() < need) arena.resize(need);
 }
@@ -156,13 +186,8 @@ struct Codecs::Impl {
     std::unique_ptr<audio_vae::DecoderHostModel> audio_dec;
   };
 
-  struct PrepWaves {
-    std::vector<audio_vae::Wave> guides;
-    audio_vae::Wave standalone;
-  };
-
   std::optional<std::future<std::vector<std::vector<std::uint8_t>>>> prep_guides_rgb;
-  std::optional<std::future<PrepWaves>> prep_sound_waves;
+  std::optional<std::future<SoundWaves>> prep_sound_waves;
   mutable std::shared_ptr<std::atomic<bool>> prefetch_cancel;
   mutable std::optional<std::future<PrefetchResult>> prefetch_fut;
 
@@ -446,6 +471,7 @@ void Codecs::check_required(bool need_video_enc, bool need_video_dec, bool need_
 void Codecs::start_prep(const h3_inputs& in, const Geometry& g, bool need_guide, bool need_sound) {
   clear_prep();
   const std::vector<h3_video> guides = checked_guides(in, g, "start_prep");
+  const std::vector<h3_audio_ref> sa_in = checked_standalone_audios(in, g, "start_prep");
   if (need_guide && !guides.empty()) {
     impl_->prep_guides_rgb = std::async(std::launch::async, [guides, g_guides = g.guides, is_remake = g.is_remake] {
       std::vector<std::vector<std::uint8_t>> out;
@@ -457,19 +483,8 @@ void Codecs::start_prep(const h3_inputs& in, const Geometry& g, bool need_guide,
   }
   if (need_sound && g.has_any_audio()) {
     impl_->prep_sound_waves = std::async(
-        std::launch::async, [guides, g_guides = g.guides, standalone = in.audio,
-                             standalone_cut = g.standalone_audio.cut, standalone_ch = in.audio_channels,
-                             standalone_rate = in.audio_rate] {
-          Impl::PrepWaves waves;
-          waves.guides.resize(guides.size());
-          for (std::size_t i = 0; i < guides.size(); ++i) {
-            if (guides[i].audio && g_guides[i].audio.cut > 0)
-              waves.guides[i] = audio_vae::resample(guides[i].audio, g_guides[i].audio.cut,
-                                                    guides[i].audio_channels, guides[i].audio_rate);
-          }
-          if (standalone && standalone_cut > 0)
-            waves.standalone = audio_vae::resample(standalone, standalone_cut, standalone_ch, standalone_rate);
-          return waves;
+        std::launch::async, [guides, g_guides = g.guides, sa_in, g_sa = g.standalone_audios] {
+          return resample_sound_waves(guides, g_guides, sa_in, g_sa);
         });
   }
 }
@@ -582,10 +597,12 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
                       vae::fit_cover(keyframes->last.rgb, keyframes->last.width, keyframes->last.height, g.width, g.height)});
   }
 
+  const std::vector<h3_audio_ref> sa_in = checked_standalone_audios(in, g, "encode_prompt");
   std::vector<std::vector<std::uint8_t>> guide_rgbs(guides.size());
   text_encoder::Clip clip;
   clip.prompt = in.prompt;
-  clip.standalone_audio_count = (g.standalone_audio.cut > 0 && in.audio != nullptr) ? 1 : 0;
+  for (std::size_t i = 0; i < sa_in.size(); ++i)
+    if (sa_in[i].pcm != nullptr && g.standalone_audios[i].cut > 0) ++clip.standalone_audio_count;
   clip.capture_saliency = capture_saliency;
   clip.videos.reserve(guides.size());
 
@@ -784,24 +801,16 @@ std::vector<float> Codecs::encode_canvas(const std::uint8_t* rgb, int frames, in
 
 Sound Codecs::encode_sound(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream) {
   const std::vector<h3_video> guides = checked_guides(in, g, "encode_sound");
+  const std::vector<h3_audio_ref> sa_in = checked_standalone_audios(in, g, "encode_sound");
   const bool need_remake_sound = g.is_remake && g.audio_t > 0 && g.target_audio_samples > 0;
   if (!g.has_any_audio() && !need_remake_sound) {
     impl_->prep_sound_waves.reset();
     return Sound{};
   }
-  Impl::PrepWaves waves;
+  SoundWaves waves;
   if (g.has_any_audio()) {
     waves = await_or_run(impl_->prep_sound_waves, [&] {
-      Impl::PrepWaves w;
-      w.guides.resize(guides.size());
-      for (std::size_t i = 0; i < guides.size(); ++i) {
-        if (guides[i].audio && g.guides[i].audio.cut > 0)
-          w.guides[i] = audio_vae::resample(guides[i].audio, g.guides[i].audio.cut,
-                                            guides[i].audio_channels, guides[i].audio_rate);
-      }
-      if (in.audio && g.standalone_audio.cut > 0)
-        w.standalone = audio_vae::resample(in.audio, g.standalone_audio.cut, in.audio_channels, in.audio_rate);
-      return w;
+      return resample_sound_waves(guides, g.guides, sa_in, g.standalone_audios);
     });
   } else {
     impl_->prep_sound_waves.reset();
@@ -825,37 +834,31 @@ Sound Codecs::encode_sound(const h3_inputs& in, const Geometry& g, Arena& arena,
     return Sound{{}, {}, AudioTrack{std::move(full), g.audio_t}};
   }
 
-  int max_steps = g.standalone_audio.reference_t > 0 ? std::max(g.standalone_audio.reference_t, g.audio_t) : 0;
-  for (std::size_t i = 0; i < g.guides.size(); ++i) {
-    const int rt = g.guides[i].audio.reference_t;
-    if (rt <= 0) continue;
-    max_steps = std::max(max_steps, g.guides.size() == 1 ? std::max(rt, g.audio_t) : rt);
-  }
+  const bool guide_is_target = g.guides.size() == 1 && g.standalone_audios.empty();
+  const bool standalone_is_target = g.standalone_audios.size() == 1;
+  int max_steps = 0;
+  auto track_max = [&](int rt, bool is_target) {
+    if (rt > 0) max_steps = std::max(max_steps, is_target ? std::max(rt, g.audio_t) : rt);
+  };
+  for (const GuideGeometry& gg : g.guides) track_max(gg.audio.reference_t, guide_is_target);
+  for (const AudioGeometry& ag : g.standalone_audios) track_max(ag.reference_t, standalone_is_target);
   ensure_arena(arena, audio_vae::scratch_bytes(aud, max_steps));
   Sound out;
-  out.guide_refs.resize(g.guides.size());
-  for (std::size_t i = 0; i < g.guides.size(); ++i) {
-    const AudioGeometry& ag = g.guides[i].audio;
-    if (ag.reference_t <= 0) continue;
+  auto encode_track = [&](const audio_vae::Wave& w, const AudioGeometry& ag, bool is_target) -> AudioTrack {
+    if (ag.reference_t <= 0) return {};
     const audio_vae::Crop ref_crop{ag.reference_offset, ag.reference_t};
-    if (g.guides.size() == 1) {
-      const audio_vae::Crop tgt_crop{0, g.audio_t};
-      std::vector<std::vector<float>> latents =
-          audio_vae::encode(aud, waves.guides[0], {ref_crop, tgt_crop}, arena.at(0), stream);
-      out.guide_refs[0] = {std::move(latents[0]), ref_crop.steps};
-      out.target = {std::move(latents[1]), tgt_crop.steps};
-    } else {
-      out.guide_refs[i] = {audio_vae::encode(aud, waves.guides[i], ref_crop, arena.at(0), stream), ref_crop.steps};
-    }
-  }
-  if (g.standalone_audio.reference_t > 0) {
-    const audio_vae::Crop ref_crop{g.standalone_audio.reference_offset, g.standalone_audio.reference_t};
-    const audio_vae::Crop tgt_crop{0, g.audio_t};
+    if (!is_target) return {audio_vae::encode(aud, w, ref_crop, arena.at(0), stream), ref_crop.steps};
     std::vector<std::vector<float>> latents =
-        audio_vae::encode(aud, waves.standalone, {ref_crop, tgt_crop}, arena.at(0), stream);
-    out.standalone_ref = {std::move(latents[0]), ref_crop.steps};
-    out.target = {std::move(latents[1]), tgt_crop.steps};
-  }
+        audio_vae::encode(aud, w, {ref_crop, audio_vae::Crop{0, g.audio_t}}, arena.at(0), stream);
+    out.target = {std::move(latents[1]), g.audio_t};
+    return {std::move(latents[0]), ref_crop.steps};
+  };
+  out.guide_refs.resize(g.guides.size());
+  for (std::size_t i = 0; i < g.guides.size(); ++i)
+    out.guide_refs[i] = encode_track(waves.guides[i], g.guides[i].audio, guide_is_target);
+  out.standalone_refs.resize(g.standalone_audios.size());
+  for (std::size_t i = 0; i < g.standalone_audios.size(); ++i)
+    out.standalone_refs[i] = encode_track(waves.standalone[i], g.standalone_audios[i], standalone_is_target);
   impl_->release_transient_audio();
   return out;
 }
@@ -923,7 +926,8 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
       }
       const int vision_rows = sheet_vtokens + guide_vtokens;
       const int cached_rows = sheet_vtokens > 0 ? sheet_vtokens + 16 : 0;
-      const int extra_text = g.guides.size() > 1 ? int(g.guides.size()) * 16 : 0;
+      const int extra_text = (g.guides.size() > 1 ? int(g.guides.size()) * 16 : 0) +
+                             (g.standalone_audios.size() > 1 ? int(g.standalone_audios.size()) * 8 : 0);
       text_need = text_encoder::estimate_vram_bytes(prec, vision_rows + 160 + extra_text, vision_rows, cached_rows,
                                                     impl_->vram_budget, true);
     }
@@ -1056,7 +1060,7 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
     if (out.audio.size() > target_samples * 2) out.audio.resize(target_samples * 2);
     return out;
   }
-  const AudioRef src = forced_audio_source(in);
+  const h3_audio_ref src = forced_audio_source(in);
   const int cut = g.forced_audio().cut;
   if (src.pcm && cut > 0) {
     out.audio_rate = src.rate;

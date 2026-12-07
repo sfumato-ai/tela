@@ -95,8 +95,9 @@ int main() {
     require(p_hf.has_value() && std::string_view(p_hf->family->name) == "h3" && !p_hf->spec.supports_video,
             "HF pipeline transformer/ subdir probed without error");
 
-    require(h3_abi_version() == 4u, "ABI version is 4");
+    require(h3_abi_version() == 5u, "ABI version is 5");
     require(h3_outputs_bytes() == sizeof(h3_outputs), "h3_outputs_bytes matches sizeof(h3_outputs)");
+    require(h3_audio_ref_bytes() == sizeof(h3_audio_ref), "h3_audio_ref_bytes matches sizeof(h3_audio_ref)");
     require(h3_output_spec_bytes() == sizeof(h3_output_spec), "h3_output_spec_bytes matches sizeof(h3_output_spec)");
     require(h3_progress_event_bytes() == sizeof(h3_progress_event),
             "h3_progress_event_bytes matches sizeof(h3_progress_event)");

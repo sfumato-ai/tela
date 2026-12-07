@@ -46,7 +46,8 @@ std::size_t picture_bytes(int width, int height) { return std::size_t(width) * h
 
 std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
     const h3_inputs& in, const Geometry& g, const std::vector<h3_picture>& pics,
-    const std::vector<h3_video>& guides_in, const KeyframeInputs* kf, PromptCacheKey pk) const {
+    const std::vector<h3_video>& guides_in, const std::vector<h3_audio_ref>& audios_in,
+    const KeyframeInputs* kf, PromptCacheKey pk) const {
   std::array<Digest, piece_count> wanted{};
   Sha256 sh, gd, sd, kh;
   sh.update_len_str(identity_).update_val(pics.size());
@@ -80,7 +81,9 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
     .update_val(g.guides.size());
   for (std::size_t i = 0; i < g.guides.size(); ++i)
     hash_audio(g.guides[i].audio, guides_in[i].audio, guides_in[i].audio_rate, guides_in[i].audio_channels);
-  hash_audio(g.standalone_audio, in.audio, in.audio_rate, in.audio_channels);
+  sd.update_val(g.standalone_audios.size());
+  for (std::size_t i = 0; i < g.standalone_audios.size(); ++i)
+    hash_audio(g.standalone_audios[i], audios_in[i].pcm, audios_in[i].rate, audios_in[i].channels);
   wanted[sound] = sd.digest();
 
   const std::uint8_t has_first = g.has_first_frame ? 1 : 0;
@@ -107,10 +110,13 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
     const std::uint8_t has_st = (!g.is_remake && guides_in[i].audio != nullptr && g.guides[i].audio.cut > 0) ? 1 : 0;
     pr.update_val(has_st);
   }
-  const std::uint8_t has_sa = (!g.is_remake && in.audio != nullptr && g.standalone_audio.cut > 0) ? 1 : 0;
+  int sa_count = 0;
+  if (!g.is_remake)
+    for (std::size_t i = 0; i < g.standalone_audios.size(); ++i)
+      if (audios_in[i].pcm != nullptr && g.standalone_audios[i].cut > 0) ++sa_count;
   const std::uint8_t use_gazes = pk.use_gazes ? 1 : 0;
   const std::uint8_t capture_sal = pk.capture_saliency ? 1 : 0;
-  pr.update_val(has_sa).update_val(pk.prompt_frames).update_val(use_gazes).update_val(capture_sal);
+  pr.update_val(sa_count).update_val(pk.prompt_frames).update_val(use_gazes).update_val(capture_sal);
   if (g.is_remake) pr.update_val(pics.size() + std::size_t(g.visual_refmod_count));
   else pr.update_val(wanted[sheet]).update_val(wanted[guide]).update_val(wanted[keyframes]);
   wanted[prompt] = pr.digest();
@@ -220,8 +226,12 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
                              PromptCacheKey pk) {
   const std::vector<h3_picture> pics = input_sheets(in);
   const std::vector<h3_video> guides_in = g.guides.empty() ? std::vector<h3_video>{} : input_guides(in);
+  const std::vector<h3_audio_ref> audios_in =
+      g.standalone_audios.empty() ? std::vector<h3_audio_ref>{} : standalone_audios(in);
   if (!in.prompt) throw std::runtime_error("cache: the prompt is required");
   if (guides_in.size() != g.guides.size()) throw std::runtime_error("cache: guide count does not match geometry");
+  if (audios_in.size() != g.standalone_audios.size())
+    throw std::runtime_error("cache: standalone audio count does not match geometry");
   for (std::size_t i = 0; i < guides_in.size(); ++i)
     if (g.guides[i].frames > 0 && !guides_in[i].rgb)
       throw std::runtime_error("cache: guide pixels are NULL with positive guide_frames");
@@ -237,7 +247,7 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
   std::array<bool, piece_count> cached{};
   std::array<Digest, piece_count> wanted{};
   if (!is_bypass) {
-    wanted = compute_piece_digests(in, g, pics, guides_in, kf, pk);
+    wanted = compute_piece_digests(in, g, pics, guides_in, audios_in, kf, pk);
     for (int p = 0; p < piece_count; ++p) cached[p] = keys_[p] && *keys_[p] == wanted[p];
   }
 

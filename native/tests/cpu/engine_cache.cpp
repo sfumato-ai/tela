@@ -77,19 +77,27 @@ engine::Encoders stand_ins(Counts& counts) {
   e.sound = [&](const h3_inputs& in, const engine::Geometry& g) {
     ++counts.sound;
     const std::vector<h3_video> vids = engine::input_guides(in);
+    const std::vector<h3_audio_ref> sa_in = engine::standalone_audios(in);
     engine::Sound out;
     out.guide_refs.resize(g.guides.size());
     for (std::size_t i = 0; i < g.guides.size(); ++i) {
       if (g.guides[i].audio.reference_t > 0) {
-        const std::uint64_t h = hash_of(vids[i].audio, std::size_t(g.guides[i].audio.cut) * 2 * sizeof(float));
+        const std::uint64_t h =
+            hash_of(vids[i].audio, std::size_t(g.guides[i].audio.cut) * std::max(1, vids[i].audio_channels) * sizeof(float));
         out.guide_refs[i] = {values(std::size_t(64) * g.guides[i].audio.reference_t, h), g.guides[i].audio.reference_t};
-        if (g.guides.size() == 1) out.target = {values(std::size_t(64) * g.audio_t, h + 1), g.audio_t};
+        if (g.guides.size() == 1 && g.standalone_audios.empty())
+          out.target = {values(std::size_t(64) * g.audio_t, h + 1), g.audio_t};
       }
     }
-    if (g.standalone_audio.reference_t > 0) {
-      const std::uint64_t h = hash_of(in.audio, std::size_t(g.standalone_audio.cut) * 2 * sizeof(float));
-      out.standalone_ref = {values(std::size_t(64) * g.standalone_audio.reference_t, h), g.standalone_audio.reference_t};
-      out.target = {values(std::size_t(64) * g.audio_t, h + 1), g.audio_t};
+    out.standalone_refs.resize(g.standalone_audios.size());
+    for (std::size_t i = 0; i < g.standalone_audios.size(); ++i) {
+      if (g.standalone_audios[i].reference_t > 0) {
+        const std::uint64_t h = hash_of(
+            sa_in[i].pcm, std::size_t(g.standalone_audios[i].cut) * std::max(1, sa_in[i].channels) * sizeof(float));
+        out.standalone_refs[i] = {values(std::size_t(64) * g.standalone_audios[i].reference_t, h),
+                                  g.standalone_audios[i].reference_t};
+        if (g.standalone_audios.size() == 1) out.target = {values(std::size_t(64) * g.audio_t, h + 1), g.audio_t};
+      }
     }
     return out;
   };
@@ -291,6 +299,35 @@ int main() {
       check::require(!is_hit && two_kf == 2,
                      "moving the pin to the other --ref busts keyframes even though both compact to pins={0}");
       expect_log(log, "prompt=hit sheet=hit guide=hit sound=hit keyframes=miss");
+
+      std::vector<std::uint8_t> ma_sh(std::size_t(64) * 64 * 3, 77);
+      std::vector<float> a1(48000 * 2, 0.1f), a2(48000 * 2, 0.2f), a3(32000 * 2, 0.3f);
+      const h3_audio_ref refs3[3] = {{a1.data(), 48000, 48000, 2}, {a2.data(), 48000, 48000, 2}, {a3.data(), 32000, 32000, 2}};
+      const h3_audio_ref refs2_swap[2] = {refs3[1], refs3[0]};
+      h3_inputs ma{};
+      ma.sheet = ma_sh.data(), ma.sheet_width = 64, ma.sheet_height = 64, ma.prompt = "<Audio 1> <Audio 2>";
+      ma.width = 128, ma.height = 128, ma.frames = 22, ma.audio_refs = refs3, ma.audio_ref_count = 2;
+      engine::PackSettings ma_s;
+      ma_s.audio_mode = engine::AudioMode::generate;
+      const engine::Geometry gma2 = engine::geometry(ma, ma_s);
+
+      Counts ac;
+      engine::Cache acache("encoders-v1", stand_ins(ac));
+      auto step = [&](const char* label, const h3_inputs& in, const engine::Geometry& g, int p, int s, int sd, const char* want_log) {
+        log = logged([&] { is_hit = acache.refresh(in, g).is_hit; });
+        expect_counts(label, ac, p, s, 0, sd);
+        expect_log(log, want_log);
+      };
+      step("2-audio cold", ma, gma2, 1, 1, 1, "prompt=miss sheet=miss guide=miss sound=miss");
+      step("2-audio warm", ma, gma2, 1, 1, 1, "prompt=hit sheet=hit guide=hit sound=hit");
+      h3_inputs ma_swap = ma;
+      ma_swap.audio_refs = refs2_swap;
+      step("2-audio swapped", ma_swap, gma2, 1, 1, 2, "prompt=hit sheet=hit guide=hit sound=miss");
+      a2[50] += 0.05f;
+      step("2-audio ref2 edited", ma, gma2, 1, 1, 3, "prompt=hit sheet=hit guide=hit sound=miss");
+      h3_inputs ma3 = ma;
+      ma3.audio_ref_count = 3;
+      step("2-audio -> 3-audio", ma3, engine::geometry(ma3, ma_s), 2, 1, 4, "prompt=miss sheet=hit guide=hit sound=miss");
     }
 
     {

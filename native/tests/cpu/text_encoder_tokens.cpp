@@ -562,6 +562,34 @@ int main() {
       std::printf("scoped ref labels: explicit <Picture K>, <Audio K>, <Video K> label_index ok\n");
     }
 
+    {
+      const Tokens pre = pf::format_sheets(tok, Picture{nullptr, 128, 96}, cfg);
+      auto check_clip = [&](const Clip& c, auto&& build_tail, const std::string& label) {
+        const Tokens tail = pf::format_clip(tok, c, cfg, int(pre.ids.size()), pre.next);
+        RefTokenBuilder ref{tok, cfg, vis_start, vis_end};
+        ref.push_text("<Picture 1>: "), ref.push_vis(128, 96);
+        build_tail(ref);
+        ref.push_text(c.prompt);
+        std::vector<std::int32_t> got = pre.ids;
+        got.insert(got.end(), tail.ids.begin(), tail.ids.end());
+        check::require(got == ref.ids, label);
+      };
+      for (int n_aud : {1, 2, 3}) {
+        check_clip({.prompt = "Speak with <Audio 1> <Audio 2> <Audio 3>.", .standalone_audio_count = n_aud},
+                   [&](RefTokenBuilder& r) { for (int a = 1; a <= n_aud; ++a) r.push_text("<Audio " + std::to_string(a) + ">: "); },
+                   "N=" + std::to_string(n_aud) + " standalone audio ids mismatch");
+      }
+      check_clip({.prompt = "<Video 1> <Audio 1..3>",
+                  .videos = {{.frames = std::vector<Picture>(2, Picture{nullptr, 64, 64}), .has_soundtrack = true}},
+                  .standalone_audio_count = 2},
+                 [](RefTokenBuilder& r) {
+                   r.push_text("<Audio 1>: "), r.push_text("<Video 1>: "), r.push_text("<0.2 seconds>"), r.push_vis(64, 64);
+                   r.push_text("<Audio 2>: "), r.push_text("<Audio 3>: ");
+                 },
+                 "guide soundtrack + 2 standalone audios emit <Audio 1..3>");
+      std::printf("multi-audio tokens: N=1/2/3 standalone + guide+2-audio ok\n");
+    }
+
     const auto prompt_path = check::repo("eval/clips/crush-prompt.txt");
     const auto goldens_path = check::repo("results/R3-TE/tokens-goldens.json");
     if (!fs::exists(prompt_path)) throw check::Skip{"missing " + prompt_path.string()};

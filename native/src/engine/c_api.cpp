@@ -33,6 +33,7 @@ size_t h3_picture_bytes(void) { return sizeof(h3_picture); }
 size_t h3_video_bytes(void) { return sizeof(h3_video); }
 size_t h3_output_spec_bytes(void) { return sizeof(h3_output_spec); }
 size_t h3_progress_event_bytes(void) { return sizeof(h3_progress_event); }
+size_t h3_audio_ref_bytes(void) { return sizeof(h3_audio_ref); }
 
 h3_engine* h3_open_ex(const char* const* options, int count, h3_progress_fn fn, void* ctx) {
   h3_engine* engine = nullptr;

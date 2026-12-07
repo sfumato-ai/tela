@@ -384,13 +384,18 @@ inline ParsedRef parse_ref_spec(const std::string& spec) {
   return {RefKind::audio, path, 0, 0};
 }
 
-inline void append_ref(const std::string& spec, std::vector<SheetRef>& sheets, std::vector<GuideRef>& guides,
-                       std::filesystem::path& audio) {
-  const ParsedRef ref = parse_ref_spec(spec);
-  if (ref.kind == RefKind::image) sheets.push_back({ref.path, ref.mp, ref.window_mask});
-  else if (ref.kind == RefKind::video) guides.push_back({ref.path, ref.mp, ref.window_mask});
-  else audio = ref.path;
-}
+struct RefBundle {
+  std::vector<SheetRef> sheets;
+  std::vector<GuideRef> guides;
+  std::vector<std::filesystem::path> audios;
+
+  void add(const std::string& spec) {
+    const ParsedRef r = parse_ref_spec(spec);
+    if (r.kind == RefKind::image) sheets.push_back({r.path, r.mp, r.window_mask});
+    else if (r.kind == RefKind::video) guides.push_back({r.path, r.mp, r.window_mask});
+    else audios.push_back(r.path);
+  }
+};
 
 inline void apply_size_spec(const std::string& value, int& width, int& height, std::vector<std::string>& options,
                             const char* label = "--size") {
@@ -499,37 +504,45 @@ inline std::vector<h3_video> make_guide_views(std::span<const engine::Clip> clip
   return views;
 }
 
-struct ParsedRefs {
-  std::vector<SheetRef> sheets;
-  std::vector<GuideRef> guides;
-  std::filesystem::path audio;
-};
-
-inline ParsedRefs parse_refs(const std::vector<std::string>& refs) {
-  ParsedRefs out;
-  for (const std::string& spec : refs) append_ref(spec, out.sheets, out.guides, out.audio);
+inline RefBundle parse_refs(const std::vector<std::string>& refs) {
+  RefBundle out;
+  for (const std::string& spec : refs) out.add(spec);
   return out;
+}
+
+inline std::vector<h3_audio_ref> make_audio_views(std::span<const engine::Pcm> sounds) {
+  std::vector<h3_audio_ref> views;
+  views.reserve(sounds.size());
+  for (const engine::Pcm& s : sounds)
+    if (!s.samples.empty()) views.push_back(h3_audio_ref{s.samples.data(), int(s.samples.size() / 2), s.rate, 2});
+  return views;
 }
 
 struct LoadedRefs {
   std::vector<engine::Picture> sheets;
-  std::vector<h3_picture> sheet_views;
   std::vector<engine::Clip> clips;
+  std::vector<engine::Pcm> sounds;
+  std::vector<h3_picture> sheet_views;
   std::vector<h3_video> guide_views;
-  engine::Pcm sound;
+  std::vector<h3_audio_ref> audio_views;
 };
 
-inline LoadedRefs load_render_refs(const ParsedRefs& refs, int frames) {
+inline LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames) {
+  LoadedRefs out;
+  out.sheets.reserve(refs.sheets.size());
+  for (const SheetRef& s : refs.sheets) out.sheets.push_back(engine::read_picture(s.path));
+  out.sheet_views = make_sheet_views(out.sheets, refs.sheets);
+  out.clips = read_clips_parallel(refs.guides, max_clip_frames);
+  out.guide_views = make_guide_views(out.clips, refs.guides);
+  out.sounds.reserve(refs.audios.size());
+  for (const std::filesystem::path& p : refs.audios) out.sounds.push_back(engine::read_pcm(p));
+  out.audio_views = make_audio_views(out.sounds);
+  return out;
+}
+
+inline LoadedRefs load_render_refs(const RefBundle& refs, int frames) {
   try {
-    LoadedRefs out;
-    out.sheets.reserve(refs.sheets.size());
-    for (const SheetRef& s : refs.sheets) out.sheets.push_back(engine::read_picture(s.path));
-    out.sheet_views = make_sheet_views(out.sheets, refs.sheets);
-    const int max_clip_frames = frames > 0 ? frames + 32 : 0;
-    out.clips = read_clips_parallel(refs.guides, max_clip_frames);
-    out.guide_views = make_guide_views(out.clips, refs.guides);
-    if (!refs.audio.empty()) out.sound = engine::read_pcm(refs.audio);
-    return out;
+    return load_refs(refs, frames > 0 ? frames + 32 : 0);
   } catch (const BadRequest&) {
     throw;
   } catch (const std::exception& e) {
@@ -537,8 +550,20 @@ inline LoadedRefs load_render_refs(const ParsedRefs& refs, int frames) {
   }
 }
 
+inline void check_audio_ref_mode(std::size_t audio_ref_count, std::span<const std::string> opts) {
+  if (audio_ref_count <= 1) return;
+  bool is_forced = false;
+  for (const std::string& o : opts) {
+    const auto [k, v, has_eq] = parse::split_pair(o, true);
+    if (has_eq && k == "audio" && is_audio_mode_word(v)) is_forced = ascii_lower(v) == "forced";
+  }
+  if (is_forced)
+    throw std::runtime_error("forced audio takes a single soundtrack, got " + std::to_string(audio_ref_count) +
+                             " audio refs; pass --audio generate for multiple voice refs");
+}
+
 inline h3_inputs build_inputs(std::span<const h3_video> guide_views, std::span<const h3_picture> sheet_views,
-                              const std::string& prompt, bool has_external_audio, const engine::Pcm& sound,
+                              std::span<const h3_audio_ref> audio_views, const std::string& prompt,
                               int width, int height, int frames, std::uint64_t seed,
                               const std::string& prompt_neg = {}, float cfg_scale = 0.0f) {
   h3_inputs in{};
@@ -550,11 +575,14 @@ inline h3_inputs build_inputs(std::span<const h3_video> guide_views, std::span<c
     in.sheet = sheet_views[0].rgb, in.sheet_width = sheet_views[0].width, in.sheet_height = sheet_views[0].height;
     in.sheets = sheet_views.data(), in.sheet_count = int(sheet_views.size());
   }
-  in.prompt = prompt.c_str(), in.prompt_neg = prompt_neg.empty() ? nullptr : prompt_neg.c_str(), in.cfg_scale = cfg_scale;
-  if (has_external_audio && !sound.samples.empty()) {
-    in.audio = sound.samples.data(), in.audio_samples = int(sound.samples.size() / 2);
-    in.audio_rate = sound.rate, in.audio_channels = 2;
+  if (!audio_views.empty()) {
+    if (audio_views.size() == 1) {
+      in.audio = audio_views[0].pcm, in.audio_samples = audio_views[0].samples;
+      in.audio_rate = audio_views[0].rate, in.audio_channels = audio_views[0].channels;
+    }
+    in.audio_refs = audio_views.data(), in.audio_ref_count = int(audio_views.size());
   }
+  in.prompt = prompt.c_str(), in.prompt_neg = prompt_neg.empty() ? nullptr : prompt_neg.c_str(), in.cfg_scale = cfg_scale;
   in.width = width, in.height = height, in.frames = frames, in.seed = seed;
   return in;
 }
@@ -1213,8 +1241,11 @@ inline nlohmann::json parse_request_fields(const HttpRequest& req, const std::fi
   if (low_ct.find("multipart/form-data") != std::string::npos) {
     nlohmann::json j = nlohmann::json::object();
     for (const MultipartPart& part : parse_multipart(req.content_type, req.body)) {
+      const bool is_audio_upload =
+          (part.name == "audio" || part.name == "audio[]") && (!part.filename.empty() || !part.content_type.empty());
       if (part.name == "image" || part.name == "image[]" || part.name == "ref" || part.name == "ref[]" ||
-          part.name == "refs" || part.name == "video" || part.name == "video[]" || part.name == "input_reference") {
+          part.name == "refs" || part.name == "video" || part.name == "video[]" || part.name == "input_reference" ||
+          is_audio_upload) {
         if (!part.filename.empty() || !part.content_type.empty()) {
           refs_out.push_back(materialize_upload(tmp_dir, seq, part.data, part.filename, tracked));
         } else if (!part.data.empty()) {
@@ -1239,7 +1270,7 @@ inline nlohmann::json parse_request_fields(const HttpRequest& req, const std::fi
       else throw BadRequest(std::string("'") + key + "' must be a non-empty string", key);
     }
   }
-  for (const char* key : {"images", "videos"}) {
+  for (const char* key : {"images", "videos", "audios"}) {
     if (const auto it = j.find(key); it != j.end() && !it->is_null()) {
       if (!it->is_array()) throw BadRequest(std::string("'") + key + "' must be an array of strings", key);
       for (const auto& item : *it) {

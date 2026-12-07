@@ -26,11 +26,10 @@ namespace {
 namespace fs = std::filesystem;
 
 struct RenderCli {
-  std::vector<GuideRef> guides;
+  RefBundle refs;
   std::vector<fs::path> batch_guides;
-  std::vector<SheetRef> sheets;
   std::vector<std::string> refmods;
-  fs::path first_frame, last_frame, canvas, audio, output;
+  fs::path first_frame, last_frame, canvas, output;
   std::string prompt, prompt_neg, request, name, shots;
   bool has_prompt = false, has_name = false;
   float cfg = 0.0f;
@@ -48,9 +47,7 @@ struct ShotSpec {
   std::optional<std::uint64_t> seed;
   std::optional<float> cfg;
   std::optional<std::vector<std::string>> refmods;
-  std::vector<SheetRef> sheets;
-  std::vector<GuideRef> guides;
-  fs::path audio;
+  RefBundle refs;
   std::optional<std::string> first_frame;
   std::optional<std::string> last_frame;
   std::optional<bool> chain;
@@ -63,7 +60,7 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   for (FlagCursor cur{args, 0, true}; !cur.done();) {
     auto [key, eq] = cur.next();
     if (key == "ref") {
-      append_ref(cur.need(key, eq), cli.sheets, cli.guides, cli.audio);
+      cli.refs.add(cur.need(key, eq));
     } else if (key == "refmod") {
       const std::string val = cur.need(key, eq);
       const std::string low = ascii_lower(val);
@@ -88,13 +85,13 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       const std::string val = cur.need(key, eq);
       cli.last_frame = (val == "off" || val == "none") ? fs::path{} : fs::path(val);
       cli.options.push_back("last-frame=" + val);
-    } else if (key == "guide") cli.guides.push_back({cur.need(key, eq), 0.0, 0});
+    } else if (key == "guide") cli.refs.guides.push_back({cur.need(key, eq), 0.0, 0});
     else if (key == "guides") list.push_back(cur.need(key, eq));
-    else if (key == "sheet") cli.sheets.push_back({cur.need(key, eq), 0, 0});
+    else if (key == "sheet") cli.refs.sheets.push_back({cur.need(key, eq), 0, 0});
     else if (key == "audio") {
       const std::string val = cur.need(key, eq);
       if (is_audio_mode_word(val)) cli.options.push_back("audio=" + ascii_lower(val));
-      else cli.audio = val;
+      else cli.refs.audios.push_back(val);
     } else if (key == "output") cli.output = cur.need(key, eq);
     else if (key == "name") { cli.name = cur.need(key, eq); cli.has_name = true; }
     else if (key == "request") cli.request = cur.need(key, eq);
@@ -129,7 +126,7 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       if (const auto first = line.find_first_not_of(" \t\r"); first != std::string::npos && line[first] != '#')
         cli.batch_guides.push_back(line.substr(first, line.find_last_not_of(" \t\r") - first + 1));
   }
-  if (!cli.batch_guides.empty() && !cli.guides.empty())
+  if (!cli.batch_guides.empty() && !cli.refs.guides.empty())
     usage("--guides <list.txt> (batch mode) cannot be combined with --ref <video> or --guide");
   if (cli.output.empty() && !cli.request.empty()) usage("-o is missing");
   if (cli.has_name) {
@@ -191,10 +188,10 @@ std::vector<ShotSpec> load_shots_json(const std::string& spec) {
       sh.refmods = std::move(rms);
     }
     if (obj.contains("ref")) {
-      if (obj["ref"].is_string()) append_ref(obj["ref"].get<std::string>(), sh.sheets, sh.guides, sh.audio);
+      if (obj["ref"].is_string()) sh.refs.add(obj["ref"].get<std::string>());
       else if (obj["ref"].is_array())
         for (const auto& entry : obj["ref"])
-          if (entry.is_string()) append_ref(entry.get<std::string>(), sh.sheets, sh.guides, sh.audio);
+          if (entry.is_string()) sh.refs.add(entry.get<std::string>());
     }
     shots.push_back(std::move(sh));
   }
@@ -322,26 +319,28 @@ std::string refmod_stem(std::string_view spec) {
 
 void run_clips(const RenderCli& cli) {
   if (!cli.has_prompt || cli.prompt.empty()) usage("--prompt is missing");
-  for (const GuideRef& g : cli.guides) if (!fs::exists(g.path)) throw std::runtime_error("no such guide " + g.path.string());
+  for (const GuideRef& g : cli.refs.guides) if (!fs::exists(g.path)) throw std::runtime_error("no such guide " + g.path.string());
   for (const fs::path& g : cli.batch_guides) if (!fs::exists(g)) throw std::runtime_error("no such guide " + g.string());
-  for (const SheetRef& s : cli.sheets) if (!fs::exists(s.path)) throw std::runtime_error("no such reference image " + s.path.string());
+  for (const SheetRef& s : cli.refs.sheets) if (!fs::exists(s.path)) throw std::runtime_error("no such reference image " + s.path.string());
   if (!cli.first_frame.empty() && !fs::exists(cli.first_frame)) throw std::runtime_error("no such first frame " + cli.first_frame.string());
   if (!cli.last_frame.empty() && !fs::exists(cli.last_frame)) throw std::runtime_error("no such last frame " + cli.last_frame.string());
   if ((!cli.first_frame.empty() || !cli.last_frame.empty()) &&
-      (!cli.sheets.empty() || !cli.guides.empty() || !cli.batch_guides.empty()))
+      (!cli.refs.sheets.empty() || !cli.refs.guides.empty() || !cli.batch_guides.empty()))
     throw std::runtime_error("--first-frame/--last-frame cannot be combined with --ref images or video");
   if (!cli.canvas.empty() && !fs::exists(cli.canvas)) throw std::runtime_error("no such canvas " + cli.canvas.string());
-  if (!cli.audio.empty() && !fs::exists(cli.audio)) throw std::runtime_error("no such audio " + cli.audio.string());
+  for (const fs::path& a : cli.refs.audios)
+    if (!fs::exists(a)) throw std::runtime_error("no such audio " + a.string());
+  check_audio_ref_mode(cli.refs.audios.size(), cli.options);
   const bool is_batch = !cli.batch_guides.empty();
   const std::size_t run_count = is_batch ? cli.batch_guides.size() : 1;
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
   const output_name::Spec out_spec{cli.output, eff_name, {}, is_batch, output_name::overwrite_enabled()};
   const bool is_explicit_image = output_name::has_explicit_image_ext(cli.output, eff_name, is_batch);
   const int eff_frames = (cli.frames == 0 && is_explicit_image) ? 1 : cli.frames;
-  if (eff_frames == 1 && (!cli.guides.empty() || !cli.batch_guides.empty()))
+  if (eff_frames == 1 && (!cli.refs.guides.empty() || !cli.batch_guides.empty()))
     throw std::runtime_error("guide video requires video generation (--frames >= 5)");
-  const std::string ref_stem = !cli.sheets.empty()
-                                   ? cli.sheets[0].path.stem().string()
+  const std::string ref_stem = !cli.refs.sheets.empty()
+                                   ? cli.refs.sheets[0].path.stem().string()
                                    : (!cli.refmods.empty()
                                           ? refmod_stem(cli.refmods[0])
                                           : (!cli.canvas.empty()
@@ -354,7 +353,7 @@ void run_clips(const RenderCli& cli) {
     output_name::Fields f;
     f.prompt = cli.prompt;
     if (is_batch && idx < cli.batch_guides.size()) f.guide = cli.batch_guides[idx].stem().string();
-    else if (!is_batch && !cli.guides.empty()) f.guide = cli.guides[0].path.stem().string();
+    else if (!is_batch && !cli.refs.guides.empty()) f.guide = cli.refs.guides[0].path.stem().string();
     f.ref = ref_stem;
     f.model = meta.model;
     f.quant = meta.quant;
@@ -367,14 +366,9 @@ void run_clips(const RenderCli& cli) {
 
   const int max_clip_frames = cli.frames <= 0 ? 0 : cli.frames + 32;
 
-  struct InitialMedia { std::vector<engine::Picture> sheets; engine::Pcm sound; std::vector<engine::Clip> clips; };
   auto init_fut = std::async(std::launch::async, [&] {
-    InitialMedia m;
-    m.sheets.reserve(cli.sheets.size());
-    for (const SheetRef& s : cli.sheets) m.sheets.push_back(engine::read_picture(s.path));
-    if (!cli.audio.empty()) m.sound = engine::read_pcm(cli.audio);
+    LoadedRefs m = load_refs(cli.refs, max_clip_frames);
     if (is_batch) m.clips.push_back(engine::read_clip(cli.batch_guides[0], max_clip_frames));
-    else if (!cli.guides.empty()) m.clips = read_clips_parallel(cli.guides, max_clip_frames);
     return m;
   });
 
@@ -389,8 +383,7 @@ void run_clips(const RenderCli& cli) {
   HudDetachGuard detach{engine.handle, open_hud};
   const engine::RenderMeta meta = engine::render_meta(engine.handle);
 
-  InitialMedia init = init_fut.get();
-  const std::vector<h3_picture> sheet_views = make_sheet_views(init.sheets, cli.sheets);
+  LoadedRefs init = init_fut.get();
 
   std::future<void> pending_write;
   std::future<engine::Clip> next_clip_fut;
@@ -408,10 +401,10 @@ void run_clips(const RenderCli& cli) {
         });
       }
       const std::vector<h3_video> guide_views =
-          is_batch ? make_guide_views(run_clips) : make_guide_views(run_clips, cli.guides);
+          is_batch ? make_guide_views(run_clips) : make_guide_views(run_clips, cli.refs.guides);
       const output_name::Fields pre_fields = make_fields(i, meta, cli.width, cli.height, eff_frames);
       const std::string hud_name = output_name::preview(out_spec, pre_fields).filename().string();
-      const h3_inputs inputs = build_inputs(guide_views, sheet_views, cli.prompt, !cli.audio.empty(), init.sound,
+      const h3_inputs inputs = build_inputs(guide_views, init.sheet_views, init.audio_views, cli.prompt,
                                             cli.width, cli.height, eff_frames, cli.seed, cli.prompt_neg, cli.cfg);
       bool had_preview = false;
       const h3_outputs out = render_with_hud(engine, inputs, hud_name, detach, had_preview, &out_spec, &pre_fields);
@@ -436,7 +429,7 @@ void run_clips(const RenderCli& cli) {
       if (!had_preview) {
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         const std::string guide_str = is_batch ? cli.batch_guides[i].string()
-                                               : (!cli.guides.empty() ? cli.guides[0].path.string() : "none");
+                                               : (!cli.refs.guides.empty() ? cli.refs.guides[0].path.string() : "none");
         log("clip", "i=" + std::to_string(i + 1) + "/" + std::to_string(run_count) + " guide=" + guide_str +
                         " out=" + dst.string() + " hit=" + std::to_string(out.is_cache_hit) +
                         " encode_ms=" + std::to_string(out.encode_ms) + " sample_ms=" + std::to_string(out.sample_ms) +
@@ -455,6 +448,7 @@ void run_clips(const RenderCli& cli) {
 
 void run_shots(const RenderCli& cli) {
   const std::vector<ShotSpec> shots = load_shots_json(cli.shots);
+  for (const ShotSpec& sh : shots) check_audio_ref_mode(sh.refs.audios.size(), cli.options);
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
   const output_name::Spec out_spec{cli.output, eff_name, {}, false, output_name::overwrite_enabled()};
 
@@ -484,7 +478,7 @@ void run_shots(const RenderCli& cli) {
   for (std::size_t i = 0; i < shots.size(); ++i) {
     const ShotSpec& sh = shots[i];
     std::vector<std::string> delta;
-    const bool has_raw_visual = !sh.sheets.empty() || !sh.guides.empty();
+    const bool has_raw_visual = !sh.refs.sheets.empty() || !sh.refs.guides.empty();
     std::string ff = "off";
     if (sh.first_frame) {
       const std::string low = ascii_lower(*sh.first_frame);
@@ -506,18 +500,11 @@ void run_shots(const RenderCli& cli) {
 
     const int eff_frames = sh.frames > 0 ? sh.frames
                                          : (sh.seconds ? std::max(1, int(std::nearbyint(*sh.seconds * shot_fps))) : cli.frames);
-    const int max_clip_frames = eff_frames <= 0 ? 0 : eff_frames + 32;
-    const std::vector<engine::Clip> clips = read_clips_parallel(sh.guides, max_clip_frames);
-    const std::vector<h3_video> guide_views = make_guide_views(clips, sh.guides);
-    engine::Pcm sound = sh.audio.empty() ? engine::Pcm{} : engine::read_pcm(sh.audio);
-    std::vector<engine::Picture> pics;
-    pics.reserve(sh.sheets.size());
-    for (const SheetRef& sr : sh.sheets) pics.push_back(engine::read_picture(sr.path));
-    const std::vector<h3_picture> sheet_views = make_sheet_views(pics, sh.sheets);
+    const LoadedRefs media = load_refs(sh.refs, eff_frames <= 0 ? 0 : eff_frames + 32);
     const std::uint64_t seed = sh.seed.value_or(cli.seed + i);
     const float cfg = sh.cfg.value_or(cli.cfg);
     const std::string& pneg = sh.prompt_neg.empty() ? cli.prompt_neg : sh.prompt_neg;
-    const h3_inputs inputs = build_inputs(guide_views, sheet_views, sh.prompt, !sh.audio.empty(), sound,
+    const h3_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, sh.prompt,
                                           final_w, final_h, eff_frames, seed, pneg, cfg);
     bool had_preview = false;
     const std::string label = "shot_" + std::to_string(i + 1) + "_" + std::to_string(shots.size());

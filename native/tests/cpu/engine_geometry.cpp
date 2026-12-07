@@ -61,8 +61,12 @@ engine::Encoded pieces_for(const engine::Geometry& g, int text_rows) {
     if (gg.audio.reference_t > 0)
       e.sound.guide_refs[i] = {std::vector<float>(std::size_t(64) * gg.audio.reference_t), gg.audio.reference_t};
   }
-  if (g.standalone_audio.reference_t > 0)
-    e.sound.standalone_ref = {std::vector<float>(std::size_t(64) * g.standalone_audio.reference_t), g.standalone_audio.reference_t};
+  e.sound.standalone_refs.resize(g.standalone_audios.size());
+  for (std::size_t i = 0; i < g.standalone_audios.size(); ++i) {
+    if (g.standalone_audios[i].reference_t > 0)
+      e.sound.standalone_refs[i] = {std::vector<float>(std::size_t(64) * g.standalone_audios[i].reference_t),
+                                    g.standalone_audios[i].reference_t};
+  }
   if (g.audio_t > 0)
     e.sound.target = {std::vector<float>(std::size_t(64) * g.audio_t), g.audio_t};
   return e;
@@ -201,6 +205,55 @@ int main() {
                          rg_rm.width == 832 && rg_rm.height == 480 && rg_rm.guides[0].frames == 90,
                      "remake accepts guide + visual refmod with 0 raw PNG sheets");
       std::printf("remake geometry: 0.38mp canvas, sheet scaling, silent audio, refmod, and pin guards ok\n");
+    }
+
+    {
+      const std::uint8_t dummy[12]{};
+      const float pcm = 0.1f;
+      const h3_audio_ref refs3[3] = {{&pcm, 96000, 48000, 2}, {&pcm, 64000, 32000, 1}, {&pcm, 48000, 16000, 2}};
+      engine::PackSettings s;
+      s.audio_mode = engine::AudioMode::generate;
+
+      h3_inputs leg1{}, arr{};
+      leg1.sheet = arr.sheet = dummy, leg1.sheet_width = arr.sheet_width = 512, leg1.sheet_height = arr.sheet_height = 512;
+      leg1.audio = &pcm, leg1.audio_samples = 96000, leg1.audio_rate = 48000, leg1.audio_channels = 2;
+      arr.audio_refs = refs3, arr.audio_ref_count = 1;
+      const engine::Geometry gl1 = engine::geometry(leg1, s), ga1 = engine::geometry(arr, s);
+      check::require(gl1.standalone_audios.size() == 1 && ga1.standalone_audios.size() == 1 &&
+                         gl1.standalone_audios[0].cut == ga1.standalone_audios[0].cut &&
+                         gl1.standalone_audios[0].reference_t == ga1.standalone_audios[0].reference_t &&
+                         ga1.forced_audio().reference_t == 80 && engine::forced_audio_source(arr).pcm == &pcm,
+                     "N=1 audio_refs[0] matches legacy in.audio");
+
+      for (const auto& [n, want_tot] : std::array<std::pair<int, int>, 2>{{{2, 160}, {3, 280}}}) {
+        arr.audio_ref_count = n;
+        const engine::Geometry gn = engine::geometry(arr, s);
+        check::require(int(gn.standalone_audios.size()) == n && gn.total_ref_audio_t() == want_tot &&
+                           gn.has_any_audio() && gn.forced_audio().reference_t == 0 && !engine::forced_audio_source(arr).pcm,
+                       "N=" + std::to_string(n) + " standalone audio geometry");
+      }
+
+      const h3_video g1{dummy, 73, 720, 1280, 24.f, 0.0, &pcm, 146000, 48000, 2};
+      arr.guides = &g1, arr.guide_count = 1, arr.audio_ref_count = 2;
+      const engine::Geometry gg1 = engine::geometry(arr, s);
+      check::require(gg1.guides[0].audio.reference_t == 121 && gg1.standalone_audios.size() == 2 &&
+                         gg1.total_ref_audio_t() == 281 && gg1.forced_audio().reference_t == 0,
+                     "1 guide + 2 standalone audio refs");
+
+      arr.guides = nullptr, arr.guide_count = 0;
+      auto must_fail = [&](const char* needle, const char* msg) {
+        const std::string err = check::error_of([&] { (void)engine::geometry(arr, s); });
+        check::require(!err.empty() && err.find(needle) != std::string::npos, msg);
+      };
+      for (int bad_n : {-1, engine::k_max_audio_refs + 1}) { arr.audio_ref_count = bad_n; must_fail("", "bad audio_ref_count"); }
+      arr.audio_ref_count = 2, arr.audio_refs = nullptr;
+      must_fail("", "null audio_refs");
+      for (const h3_audio_ref& bad2 : {h3_audio_ref{nullptr, 1000, 48000, 2}, h3_audio_ref{&pcm, 1000, 48000, 3}}) {
+        const h3_audio_ref pair2[2] = {refs3[0], bad2};
+        arr.audio_refs = pair2;
+        must_fail("audio ref 2", "invalid audio ref 2");
+      }
+      std::printf("multi-audio geometry: N=1/2/3, 1-guide+2-audio, and guardrails ok\n");
     }
 
     const fs::path rows_file = check::data("S1-01/published/rows.json");
@@ -421,7 +474,8 @@ int main() {
       check::require(g3.guides[2].frames == 22 && g3.guides[2].width == g3.guides[2].height &&
                          g3.guides[2].audio.reference_t == 0,
                      "Video 3 keeps square geometry and zero audio");
-      check::require(g3.standalone_audio.reference_t > 0 && g3.forced_audio().reference_t == g3.standalone_audio.reference_t,
+      check::require(g3.standalone_audios.size() == 1 && g3.standalone_audios[0].reference_t > 0 &&
+                         g3.forced_audio().reference_t == g3.standalone_audios[0].reference_t,
                      "K>=2 tracks standalone audio separately from per-video soundtracks");
 
       h3_inputs one_new{};
@@ -438,7 +492,7 @@ int main() {
                          g1_new.guides[0].width == g1_old.guides[0].width &&
                          g1_new.guides[0].height == g1_old.guides[0].height &&
                          g1_new.guides[0].audio.reference_t == g1_old.guides[0].audio.reference_t &&
-                         g1_new.standalone_audio.reference_t == 0,
+                         g1_new.standalone_audios.empty(),
                      "K=1 via guides[0] matches legacy in.guide + in.audio exactly");
 
       h3_inputs bad_g = mv;

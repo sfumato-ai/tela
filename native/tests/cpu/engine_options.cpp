@@ -531,11 +531,12 @@ int main() {
                   "--window-rope", "bogus", "-o", (scratch / "out.mp4").string()},
                  {"window-rope"});
       {
-        require(h3_abi_version() == 4u, "h3_abi_version == 4");
+        require(h3_abi_version() == 5u, "h3_abi_version == 5");
         require(h3_inputs_bytes() == sizeof(h3_inputs), "h3_inputs_bytes");
         require(h3_outputs_bytes() == sizeof(h3_outputs), "h3_outputs_bytes");
         require(h3_picture_bytes() == sizeof(h3_picture), "h3_picture_bytes");
         require(h3_video_bytes() == sizeof(h3_video), "h3_video_bytes");
+        require(h3_audio_ref_bytes() == sizeof(h3_audio_ref), "h3_audio_ref_bytes");
         require(h3_output_spec_bytes() == sizeof(h3_output_spec), "h3_output_spec_bytes");
         require(h3_progress_event_bytes() == sizeof(h3_progress_event), "h3_progress_event_bytes");
         require(h3_free_vram(nullptr) == 1, "h3_free_vram(NULL) fails cleanly");
@@ -609,7 +610,7 @@ int main() {
 
       {
         const CliResult ver = run_h3(h3_bin, {"--version"});
-        require(ver.code == 0 && ver.output.find("sfumato tela " H3_VERSION " (abi v4)") != std::string::npos,
+        require(ver.code == 0 && ver.output.find("sfumato tela " H3_VERSION " (abi v5)") != std::string::npos,
                 "--version output: " + ver.output);
         const CliResult hlp = run_h3(h3_bin, {"--help"});
         require(hlp.code == 0 && hlp.output.find("tela doctor") != std::string::npos &&
@@ -1019,6 +1020,25 @@ int main() {
                                    "gpu-limit=101", "gpu-limit=101%", "gpu-limit=%", "gpu-limit=60%%",
                                    "gpu-limit=off%", "gpu-limit=on", "gpu-limit=bogus"})
           expect_rejected(bad_gl, "gpu-limit");
+
+        const fs::path aud_a = scratch / "voice1.wav", aud_b = scratch / "voice2.wav";
+        const fs::path shots_file = scratch / "multi_audio_shots.json";
+        std::ofstream(aud_a) << "stub";
+        std::ofstream(aud_b) << "stub";
+        std::ofstream(shots_file) << R"([{"prompt":"<Audio 1> <Audio 2>","ref":[")"
+                                  << aud_a.generic_string() << R"(",")" << aud_b.generic_string() << R"("]}])";
+        const std::string out_mp4 = (scratch / "out.mp4").string();
+        for (const auto& [args, want] : std::vector<std::pair<std::vector<std::string>, std::vector<std::string>>>{
+                 {{"render", "--ref", aud_a.string(), "--ref", "/no/such/voice2.wav", "--prompt", "hi", "-o", out_mp4},
+                  {"no such audio", "voice2.wav"}},
+                 {{"render", "--ref", aud_a.string(), "--ref", aud_b.string(), "--audio", "forced", "--prompt", "hi", "-o", out_mp4},
+                  {"forced audio", "2 audio refs", "--audio generate"}},
+                 {{"render", "--ref", aud_a.string(), "--ref", aud_b.string(), "--ref", aud_a.string(), "--audio", "forced", "--prompt", "hi", "-o", out_mp4},
+                  {"forced audio", "3 audio refs", "--audio generate"}},
+                 {{"render", "--shots", "@" + shots_file.string(), "--audio", "forced", "-o", out_mp4},
+                  {"forced audio", "2 audio refs", "--audio generate"}},
+             })
+          expect_cli(h3_bin, args, want);
       }
       cleanup();
     } catch (...) {

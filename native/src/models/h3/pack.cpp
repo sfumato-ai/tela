@@ -282,27 +282,27 @@ void check_pieces(const Encoded& e, const Geometry& g, AudioMode audio_mode) {
   }
   const AudioMode eff_audio = (g.audio_t <= 0) ? AudioMode::none : audio_mode;
   const auto latent_size = [](int steps) { return std::size_t(audio_in) * audio_streams * steps; };
+  if (eff_audio == AudioMode::forced && g.standalone_audios.size() > 1)
+    refuse("forced audio takes a single soundtrack, got " + std::to_string(g.standalone_audios.size()) +
+           " audio refs; pass --audio generate for multiple voice refs");
   if (eff_audio == AudioMode::forced && g.forced_audio().reference_t <= 0 && !g.is_remake) {
     if (g.guides.size() > 1)
       refuse("forced audio with multiple guide videos requires an explicit standalone audio file (--audio <path> or --ref <audio>)");
     refuse("the render needs the clip's sound (forced audio); pass --audio generate or --audio none for silent inputs");
   }
   if (eff_audio != AudioMode::none && !g.is_remake) {
-    for (std::size_t i = 0; i < g.guides.size(); ++i) {
-      const int want_rt = g.guides[i].audio.reference_t;
-      if (want_rt <= 0) continue;
-      if (i >= e.sound.guide_refs.size() || e.sound.guide_refs[i].steps != want_rt ||
-          e.sound.guide_refs[i].latent.size() != latent_size(want_rt)) {
-        const int got_rt = i < e.sound.guide_refs.size() ? e.sound.guide_refs[i].steps : 0;
-        const std::string label = g.guides.size() == 1 ? "the sound's reference" : "guide " + std::to_string(i + 1) + " reference sound";
+    auto check_ref = [&](std::span<const AudioTrack> tracks, std::size_t i, int want_rt, const std::string& label) {
+      if (want_rt <= 0) return;
+      const int got_rt = i < tracks.size() ? tracks[i].steps : 0;
+      if (got_rt != want_rt || tracks[i].latent.size() != latent_size(want_rt))
         refuse(label + " has " + std::to_string(got_rt) + " audio steps, the inputs need " + std::to_string(want_rt));
-      }
-    }
-    if (g.standalone_audio.reference_t > 0 &&
-        (e.sound.standalone_ref.steps != g.standalone_audio.reference_t ||
-         e.sound.standalone_ref.latent.size() != latent_size(g.standalone_audio.reference_t)))
-      refuse("the sound's reference has " + std::to_string(e.sound.standalone_ref.steps) +
-             " audio steps, the inputs need " + std::to_string(g.standalone_audio.reference_t));
+    };
+    for (std::size_t i = 0; i < g.guides.size(); ++i)
+      check_ref(e.sound.guide_refs, i, g.guides[i].audio.reference_t,
+                g.guides.size() == 1 ? "the sound's reference" : "guide " + std::to_string(i + 1) + " reference sound");
+    for (std::size_t i = 0; i < g.standalone_audios.size(); ++i)
+      check_ref(e.sound.standalone_refs, i, g.standalone_audios[i].reference_t,
+                g.standalone_audios.size() == 1 ? "the sound's reference" : "audio ref " + std::to_string(i + 1));
   }
   if (eff_audio == AudioMode::forced &&
       (e.sound.target.steps != g.audio_t || e.sound.target.latent.size() != latent_size(e.sound.target.steps)))
@@ -352,6 +352,11 @@ struct PackedSheet {
   std::span<const std::uint8_t> keep;
 };
 
+struct PackedAudio {
+  int steps = 0;
+  std::span<const float> rows;
+};
+
 struct SequenceSlice {
   const Prompt& prompt;
   std::span<const PackedKeyframe> keyframes;
@@ -360,8 +365,7 @@ struct SequenceSlice {
   int video_t = 0;
   int audio_t = 0;
   std::span<const PackedGuide> guides;
-  int standalone_audio_t = 0;
-  std::span<const float> standalone_audio_rows;
+  std::span<const PackedAudio> standalone_audios;
   std::span<const PackedRefMod> refmods;
   double rope_shift = 0.0;
   bool is_remake = false;
@@ -388,8 +392,7 @@ PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
   double sheets_cursor = double(text_rows);
   std::vector<double> guide_cursors;
   guide_cursors.reserve(s.guides.size());
-  double standalone_audio_cursor = 0.0;
-  double refmod_cursor = 0.0;
+  double sa_cursor = 0.0, refmod_cursor = 0.0;
   if (s.is_remake) {
     const double guide_span = s.guides.empty() ? 0.0 : time_span(s.guides[0].t);
     if (!s.guides.empty()) guide_cursors.push_back(double(text_rows));
@@ -401,8 +404,9 @@ PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
       guide_cursors.push_back(cursor);
       cursor += std::max(pg.ref_audio_t > 0 ? double(pg.ref_audio_t) : 0.0, time_span(pg.t));
     }
-    standalone_audio_cursor = cursor;
-    if (s.standalone_audio_t > 0) cursor += double(s.standalone_audio_t);
+    sa_cursor = cursor;
+    for (const PackedAudio& pa : s.standalone_audios)
+      if (pa.steps > 0) cursor += double(pa.steps);
     refmod_cursor = cursor;
   }
   double refmod_span = 0.0;
@@ -454,9 +458,12 @@ PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
       }
       emit_guide_video(gi);
     }
-    if (s.standalone_audio_t > 0) {
-      seq.audio(Kind::ref_audio, s.standalone_audio_t, standalone_audio_cursor, s.target.col_at.front(), s.target.col_at.back());
-      if (build_cond) cond_audio.insert(cond_audio.end(), s.standalone_audio_rows.begin(), s.standalone_audio_rows.end());
+    double sa_c = sa_cursor;
+    for (const PackedAudio& pa : s.standalone_audios) {
+      if (pa.steps <= 0) continue;
+      seq.audio(Kind::ref_audio, pa.steps, sa_c, s.target.col_at.front(), s.target.col_at.back());
+      if (build_cond) cond_audio.insert(cond_audio.end(), pa.rows.begin(), pa.rows.end());
+      sa_c += double(pa.steps);
     }
   }
   double rm_cursor = refmod_cursor;
@@ -594,6 +601,11 @@ struct PreparedGuide {
   std::uint64_t window_mask = 0;
 };
 
+struct PreparedAudio {
+  int steps = 0;
+  std::vector<float> rows;
+};
+
 struct PreparedInputs {
   Geometry g;
   std::span<const Sheet> sheets;
@@ -601,8 +613,7 @@ struct PreparedInputs {
   AudioMode eff_audio = AudioMode::none;
   std::vector<std::vector<float>> sheet_rows, kf_rows, rm_rows;
   std::vector<PreparedGuide> guides;
-  int standalone_audio_t = 0;
-  std::vector<float> standalone_audio_rows;
+  std::vector<PreparedAudio> standalone_audios;
 };
 
 std::vector<float> prepare_audio_rows(const AudioTrack& track, int ref_t, float audio_aug, std::uint64_t seed) {
@@ -656,11 +667,22 @@ PreparedInputs prepare_inputs(const Encoded& e, const h3_inputs& inputs, const P
                         rt > 0 ? prepare_audio_rows(e.sound.guide_refs[i], rt, settings.audio_aug, seed) : std::vector<float>{},
                         p.g.guides[i].window_mask});
   }
-  p.standalone_audio_t = with_ref_audio ? p.g.standalone_audio.reference_t : 0;
-  p.standalone_audio_rows =
-      p.standalone_audio_t > 0 ? prepare_audio_rows(e.sound.standalone_ref, p.standalone_audio_t, settings.audio_aug, seed)
-                               : std::vector<float>{};
+  if (with_ref_audio) {
+    p.standalone_audios.reserve(p.g.standalone_audios.size());
+    for (std::size_t i = 0; i < p.g.standalone_audios.size(); ++i) {
+      const int rt = p.g.standalone_audios[i].reference_t;
+      if (rt > 0)
+        p.standalone_audios.push_back({rt, prepare_audio_rows(e.sound.standalone_refs[i], rt, settings.audio_aug, seed)});
+    }
+  }
   return p;
+}
+
+std::vector<PackedAudio> standalone_audio_views(const PreparedInputs& p) {
+  std::vector<PackedAudio> out;
+  out.reserve(p.standalone_audios.size());
+  for (const PreparedAudio& pa : p.standalone_audios) out.push_back({pa.steps, pa.rows});
+  return out;
 }
 
 }
@@ -676,6 +698,7 @@ model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSetting
     packed_guides.push_back({pg.frame, pg.t, pg.rows, pg.keep, pg.ref_audio_t, pg.ref_audio_rows,
                              pg.pcrg.active, pg.pcrg.keep_only, pg.pcrg.cache_only});
 
+  const std::vector<PackedAudio> packed_sa = standalone_audio_views(p);
   std::vector<PackedKeyframe> packed_kfs;
   packed_kfs.reserve(e.keyframes.size());
   for (std::size_t i = 0; i < e.keyframes.size(); ++i)
@@ -689,8 +712,7 @@ model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSetting
       .video_t = p.g.video_t,
       .audio_t = p.g.audio_t,
       .guides = packed_guides,
-      .standalone_audio_t = p.standalone_audio_t,
-      .standalone_audio_rows = p.standalone_audio_rows,
+      .standalone_audios = packed_sa,
       .refmods = packed_rms,
       .rope_shift = 0.0,
       .is_remake = p.g.is_remake,
@@ -856,11 +878,19 @@ PackedWindow pack_single_window(const PreparedInputs& p, const Encoded& e, std::
     if (e.keyframes[ki].frame_index >= win_px_begin && e.keyframes[ki].frame_index < win_px_end)
       win_keyframes.push_back({e.keyframes[ki].frame_index - win_px_begin, e.keyframes[ki].t, p.kf_rows[ki]});
 
-  auto [sa_len, sa_rows] = slice_ref_audio(p.standalone_audio_t, p.standalone_audio_rows);
+  std::vector<float> single_sa_rows;
+  std::vector<PackedAudio> win_sa;
+  if (p.standalone_audios.size() == 1) {
+    auto [sa_len, sa_rows] = slice_ref_audio(p.standalone_audios[0].steps, p.standalone_audios[0].rows);
+    single_sa_rows = std::move(sa_rows);
+    if (sa_len > 0) win_sa.push_back({sa_len, single_sa_rows});
+  } else {
+    win_sa = standalone_audio_views(p);
+  }
   PackedSequence packed = build_sequence({
       .prompt = win_prompt, .keyframes = win_keyframes, .sheets = win_sheets,
       .target = p.target, .video_t = win.video_len, .audio_t = win.audio_len,
-      .guides = win_guides, .standalone_audio_t = sa_len, .standalone_audio_rows = sa_rows,
+      .guides = win_guides, .standalone_audios = win_sa,
       .refmods = refmods, .rope_shift = is_window_rope_global ? win.time_origin : 0.0, .is_remake = p.g.is_remake,
   });
   return {std::move(packed.layout), std::move(packed.cond_video), std::move(packed.cond_audio),
@@ -979,10 +1009,15 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
       fail("multi-video rendering does not support --ref-tokens pcrg; use --ref-tokens full or --ref-tokens codec");
     if (c.has_ref_mask) fail("multi-video rendering does not support --ref-mask");
   }
-  if (g.audio_t > 0 && !g.is_remake && c.audio_mode == AudioMode::forced && g.forced_audio().reference_t <= 0) {
-    fail(g.guides.size() > 1
-             ? "forced audio with multiple guide videos requires an explicit standalone audio file (--audio <path> or --ref <audio>)"
-             : "the render needs the clip's sound (forced audio); pass --audio generate or --audio none for silent inputs");
+  if (g.audio_t > 0 && !g.is_remake && c.audio_mode == AudioMode::forced) {
+    if (g.standalone_audios.size() > 1)
+      fail("forced audio takes a single soundtrack, got " + std::to_string(g.standalone_audios.size()) +
+           " audio refs; pass --audio generate for multiple voice refs");
+    if (g.forced_audio().reference_t <= 0) {
+      fail(g.guides.size() > 1
+               ? "forced audio with multiple guide videos requires an explicit standalone audio file (--audio <path> or --ref <audio>)"
+               : "the render needs the clip's sound (forced audio); pass --audio generate or --audio none for silent inputs");
+    }
   }
   if (!wplan.is_windowed()) return;
   if (c.has_dwd_adapter)

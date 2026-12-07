@@ -227,7 +227,7 @@ std::string find_option_value(std::span<const std::string> opts, std::string_vie
 
 RenderResult execute_render(ServerState& st, const RenderJob& job, const ProgressFn& on_progress) {
   const auto wall_t0 = Clock::now();
-  ParsedRefs refs;
+  RefBundle refs;
   std::vector<std::string> job_opts;
   std::vector<std::string> eff_options;
   int width = job.width, height = job.height;
@@ -238,7 +238,7 @@ RenderResult execute_render(ServerState& st, const RenderJob& job, const Progres
   if (job.pix_fmt) encode.pix_fmt = *job.pix_fmt;
   try {
     engine::validate_video_encode(encode);
-    refs = parse_refs(job.refs);
+    for (const std::string& spec : job.refs) refs.add(spec);
     if (!job.size.empty()) apply_size_spec(job.size, width, height, job_opts, "size");
     if ((width != 0 || height != 0) && (width <= 0 || height <= 0))
       throw std::runtime_error("width and height must both be positive");
@@ -258,16 +258,17 @@ RenderResult execute_render(ServerState& st, const RenderJob& job, const Progres
       }
     }
     eff_options = build_effective_options(st.policy, resolved_ckpt, target_family, job_opts);
+    check_audio_ref_mode(refs.audios.size(), eff_options);
   } catch (const std::exception& e) {
     throw BadRequest(e.what());
   }
 
   const auto io_in_t0 = Clock::now();
-  const LoadedRefs loaded = load_render_refs(refs, frames);
+  const LoadedRefs media = load_render_refs(refs, frames);
   const double io_in_ms = since_ms(io_in_t0);
 
-  const h3_inputs inputs = build_inputs(loaded.guide_views, loaded.sheet_views, job.prompt, !refs.audio.empty(),
-                                        loaded.sound, width, height, frames, job.seed, job.prompt_neg, job.cfg);
+  const h3_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
+                                        width, height, frames, job.seed, job.prompt_neg, job.cfg);
 
   OwnedOutput owned;
   double dit_ms = 0;

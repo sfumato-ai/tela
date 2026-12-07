@@ -514,6 +514,103 @@ int main() {
       std::printf("windowed ref scoping: :w0, :w0/:w1 multi-video, scoped sheets, and heterogeneous sizing ok\n");
     }
 
+    {
+      using layout::Kind;
+      const float pcm = 0.f;
+      const h3_audio_ref arefs[3] = {{&pcm, 48000, 48000, 2}, {&pcm, 64000, 32000, 1}, {&pcm, 96000, 48000, 2}};
+      engine::PackSettings ma_s;
+      ma_s.knots = {1.f, 0.75f, 0.5f, 0.25f, 0.f}, ma_s.audio_mode = engine::AudioMode::generate;
+
+      h3_inputs in_leg{};
+      in_leg.sheet_width = in_leg.sheet_height = in_leg.width = in_leg.height = 128, in_leg.frames = 73, in_leg.seed = 1001;
+      in_leg.audio = &pcm, in_leg.audio_samples = 48000, in_leg.audio_rate = 48000, in_leg.audio_channels = 2;
+      h3_inputs in_a = in_leg;
+      in_a.audio = nullptr, in_a.audio_samples = in_a.audio_rate = in_a.audio_channels = 0;
+      in_a.audio_refs = arefs, in_a.audio_ref_count = 1;
+
+      const engine::Geometry g1 = engine::geometry(in_a, ma_s);
+      engine::Encoded enc;
+      enc.prompt.tags.assign(16, 1), enc.prompt.states.assign(16 * model::text_dim, __nv_bfloat16(0.f));
+      enc.sheets = {{std::vector<float>(24 * 8 * 8, 0.1f), 8, 8}};
+      enc.sound.standalone_refs = {{std::vector<float>(64 * g1.standalone_audios[0].reference_t, 0.11f), g1.standalone_audios[0].reference_t}};
+      const model::Request r1 = engine::pack(enc, in_a, ma_s);
+      check::require(bytes_of(r1) == bytes_of(engine::pack(enc, in_leg, ma_s)), "N=1 audio_refs matches legacy in.audio");
+
+      in_a.audio_ref_count = 3;
+      const engine::Geometry g3 = engine::geometry(in_a, ma_s);
+      const std::array<int, 3> rts = {g3.standalone_audios[0].reference_t, g3.standalone_audios[1].reference_t, g3.standalone_audios[2].reference_t};
+      enc.sound.standalone_refs = {enc.sound.standalone_refs[0], {std::vector<float>(64 * rts[1], 0.22f), rts[1]}, {std::vector<float>(64 * rts[2], 0.33f), rts[2]}};
+      const model::Request r3 = engine::pack(enc, in_a, ma_s);
+      const auto& segs = r3.layout.segments;
+      auto t_of = [](const layout::Layout& lay, int cr) { return lay.positions[std::size_t(lay.engine_row[cr]) * 3]; };
+      double cur = 17.0;
+      check::require(segs.size() == 7 && segs[5].kind == Kind::audio && segs[6].kind == Kind::video, "N=3 segment count & tail kinds");
+      for (int i = 0; i < 3; ++i) {
+        check::require(segs[2 + i].kind == Kind::ref_audio && std::abs(t_of(r3.layout, segs[2 + i].begin) - cur) < 1e-9,
+                       "N=3 discrete ref_audio segment & cursor");
+        cur += rts[i];
+      }
+      check::require(std::abs(t_of(r3.layout, segs[5].begin) - cur) < 1e-9 &&
+                         r3.cond_audio.size() == std::size_t(2 * (rts[0] + rts[1] + rts[2])) * 32 &&
+                         std::memcmp(r3.cond_audio.data(), r1.cond_audio.data(), std::size_t(2 * rts[0]) * 32 * sizeof(float)) == 0 &&
+                         r3.cond_audio[std::size_t(2 * rts[0]) * 32] == 0.22f && r3.cond_audio[std::size_t(2 * (rts[0] + rts[1])) * 32] == 0.33f,
+                     "N=3 target cursor, CLI order & N=1 prefix parity");
+
+      engine::PackSettings ma_forced = ma_s;
+      ma_forced.audio_mode = engine::AudioMode::forced;
+      check::require(check::error_of([&] { (void)engine::pack(enc, in_a, ma_forced); }).find("forced audio") != std::string::npos,
+                     "pack rejects forced audio for N >= 2");
+
+      h3_inputs in_w = in_a;
+      in_w.frames = 379;
+      engine::PackSettings ma_auto = ma_s;
+      ma_auto.audio_mode = engine::AudioMode::forced;
+      engine::inpaint::CanvasMedia no_canvas;
+      std::vector<float> no_buf;
+      engine::resolve_render_audio(in_w, ma_auto, false, no_buf, no_canvas, 0);
+      check::require(ma_auto.audio_mode == engine::AudioMode::generate, "N=3 auto-switches audio_mode to generate");
+      const engine::Geometry gw = engine::geometry(in_w, ma_auto);
+      const engine::WindowPlan wp = engine::plan_windows(gw.video_t, gw.audio_t, gw.total_ref_audio_t(), 73, 22, 0, gw.height / 16, gw.width / 16);
+      const engine::WindowSchedule wsched =
+          engine::resolve_window_schedule({engine::WindowBlendMode::warmup, 4, 5}, int(ma_auto.knots.size()) - 1, false);
+      const std::vector<engine::WindowPins> wpins = engine::plan_window_pins(wp, wsched);
+      const engine::WindowPackContext wctx = engine::pack_windows(enc, in_w, ma_auto, wp, false);
+      check::require(wp.windows.size() == 7 && wctx.windows.size() == 7 && wctx.base_request.mask_audio.empty() &&
+                         wsched.seq_steps == 4 && wsched.carry_tokens == 2,
+                     "N=3 379f windowed warmup:4:5 plan & generate target audio");
+      std::vector<model::ContextWindow> ma_cws;
+      for (std::size_t wi = 0; wi < wctx.windows.size(); ++wi) {
+        const auto& pw = wctx.windows[wi];
+        const auto& w = wp.windows[wi];
+        const auto& ws = pw.layout.segments;
+        check::require(ws.size() == 7 && pw.cond_audio == r3.cond_audio && ws[5].kind == Kind::audio && ws[6].kind == Kind::video,
+                       "window attaches all 3 ref_audio cond rows and target audio/video");
+        double wc = 17.0;
+        for (int i = 0; i < 3; ++i) {
+          check::require(ws[2 + i].kind == Kind::ref_audio && (ws[2 + i].end - ws[2 + i].begin) == 2 * rts[i] &&
+                             std::abs(t_of(pw.layout, ws[2 + i].begin) - wc) < 1e-9,
+                         "window ref_audio contiguous cursor & span");
+          wc += rts[i];
+        }
+        check::require(std::abs(t_of(pw.layout, ws[5].begin) - wc) < 1e-9, "window target audio cursor follows 3 refs");
+        ma_cws.push_back({pw.layout, pw.cond_video, pw.cond_audio, w.video_begin, w.video_len, w.audio_begin, w.audio_len,
+                          w.video_weights, w.audio_weights, {}, wpins[wi].video, wpins[wi].audio});
+        const model::Request wr = model::make_window_request(wctx.base_request, ma_cws.back());
+        if (wi == 0) {
+          check::require(wr.mask_audio.empty(), "warmup:4:5 W0 target audio unmasked");
+        } else {
+          const int a_len = w.audio_len;
+          const auto& pa = wpins[wi].audio;
+          check::require(!pa.empty() && pa.len() == 8 && wr.mask_audio.size() == std::size_t(64) * a_len &&
+                             wr.mask_audio[std::size_t(pa.begin)] == 0.f && wr.mask_audio[std::size_t(pa.end)] == 1.f,
+                         "warmup:4:5 W>0 holds 8-tick audio carry & denoises remaining target audio");
+        }
+      }
+      check::require(check::error_of([&] { (void)engine::pack_windows(enc, in_w, ma_forced, wp, false); }).find("forced audio") != std::string::npos,
+                     "pack_windows rejects forced audio for N >= 2");
+      std::printf("multi-audio pack: N=1/2/3 discrete ref_audio, 379f warmup:4:5 pack_windows, and forced-audio guard ok\n");
+    }
+
     const auto file = check::data("p01/crush-05mp/request.safetensors");
     const Safetensors captured(file);
     const model::Request ref = engine::request::read(file);
@@ -763,8 +860,9 @@ int main() {
       e3.sound.guide_refs[0] = encoded.sound.guide_refs[0];
       e3.sound.guide_refs[1] = {std::vector<float>(std::size_t(64) * g3.guides[1].audio.reference_t, 0.25f),
                                 g3.guides[1].audio.reference_t};
-      e3.sound.standalone_ref = {std::vector<float>(std::size_t(64) * g3.standalone_audio.reference_t, 0.5f),
-                                 g3.standalone_audio.reference_t};
+      e3.sound.standalone_refs = {
+          {std::vector<float>(std::size_t(64) * g3.standalone_audios[0].reference_t, 0.5f),
+           g3.standalone_audios[0].reference_t}};
 
       const model::Request r3 = engine::pack(e3, in_mv, mv_s);
       const auto& segs = r3.layout.segments;
@@ -796,7 +894,7 @@ int main() {
       const double c1 = c0 + std::max(double(g3.guides[0].audio.reference_t), span_of(e3.guides[0].t));
       const double c2 = c1 + std::max(double(g3.guides[1].audio.reference_t), span_of(g2_t));
       const double c_sa = c2 + span_of(g3_t);
-      const double c_tgt = c_sa + double(g3.standalone_audio.reference_t);
+      const double c_tgt = c_sa + double(g3.standalone_audios[0].reference_t);
       check::require(std::abs(pos_of(segs[2].begin)[0] - c0) < 1e-9 &&
                          std::abs(pos_of(segs[3].begin)[0] - c0) < 1e-9 &&
                          std::abs(pos_of(segs[4].begin)[0] - c1) < 1e-9 &&
@@ -822,7 +920,8 @@ int main() {
                      "3-video cond_video total rows");
       check::require(std::memcmp(r3.cond_video.data(), r.cond_video.data(), std::size_t(s1_rows + v1_rows) * 96 * sizeof(float)) == 0,
                      "3-video sheet + Video 1 cond_video matches 1-video bit-for-bit");
-      const int ra1 = g3.guides[0].audio.reference_t, ra2 = g3.guides[1].audio.reference_t, rsa = g3.standalone_audio.reference_t;
+      const int ra1 = g3.guides[0].audio.reference_t, ra2 = g3.guides[1].audio.reference_t,
+                rsa = g3.standalone_audios[0].reference_t;
       check::require(r3.cond_audio.size() == std::size_t(2 * (ra1 + ra2 + rsa)) * 32, "3-video cond_audio total rows");
       check::require(std::memcmp(r3.cond_audio.data(), r.cond_audio.data(), std::size_t(2 * ra1) * 32 * sizeof(float)) == 0,
                      "3-video Audio 1 cond_audio matches 1-video bit-for-bit");
