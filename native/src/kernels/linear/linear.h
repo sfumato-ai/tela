@@ -128,6 +128,9 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
+std::size_t swiglu_quant_scratch_bytes(int rows, int h);
+Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_mem, void* scratch_f32,
+                               cudaStream_t stream, __nv_bfloat16* act_out = nullptr);
 void quantize_weight(const float* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream);
 void dequantize_weight(const Weight& w, float* out, cudaStream_t stream);
 }

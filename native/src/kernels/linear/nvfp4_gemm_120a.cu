@@ -1,9 +1,12 @@
 #include "core/check.h"
+#include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
+#include "kernels/common/pdl.cuh"
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/int4_common.cuh"
 #include "kernels/linear/nvfp4_format.h"
 #include "kernels/linear/nvfp4_internal.h"
+#include "kernels/norm/find_mod.cuh"
 
 #include <cute/arch/mma_sm120.hpp>
 
@@ -23,6 +26,9 @@ constexpr int k_stages = 3;
 constexpr int k_threads = 256;
 constexpr int k_max_branches = 4;
 
+constexpr int k_a8_bn = 128;
+constexpr int k_a8_b_stride = 48;
+
 struct SmemMain {
   alignas(128) std::uint8_t A[k_stages][k_bm * k_bk_bytes];
   alignas(128) std::uint8_t B[k_stages][k_bn * k_bk_bytes];
@@ -32,13 +38,17 @@ struct SmemMain {
 
 struct SmemA8Main {
   alignas(128) std::uint8_t A[k_stages][k_bm * 64];
-  alignas(128) std::uint8_t B_e4m3[2][k_bn * 64];
+  alignas(128) std::uint8_t B_raw[k_stages][k_a8_bn * k_a8_b_stride];
   alignas(128) std::uint16_t sA[k_stages][k_bm];
-  alignas(128) std::uint8_t sB[2][2][k_bn];
+  alignas(128) std::uint32_t sB_raw[k_stages][k_a8_bn];
 };
 
 struct SmemEpilogue {
   alignas(128) __nv_bfloat16 buf[k_bm * 136];
+};
+
+struct SmemA8Epilogue {
+  alignas(128) __nv_bfloat16 buf[k_bm * 72];
 };
 
 union SmemUnion {
@@ -48,13 +58,13 @@ union SmemUnion {
 
 union SmemA8Union {
   SmemA8Main main;
-  SmemEpilogue epi;
+  SmemA8Epilogue epi;
 };
 
 constexpr std::size_t k_smem_bytes = sizeof(SmemUnion);
 constexpr std::size_t k_smem_a8_bytes = sizeof(SmemA8Union);
 static_assert(k_smem_bytes == 82944 && k_smem_bytes >= 24576 && k_smem_bytes <= 101376);
-static_assert(k_smem_a8_bytes == 59136 && k_smem_a8_bytes >= 40960 && k_smem_a8_bytes <= 101376);
+static_assert(k_smem_a8_bytes == 45312 && k_smem_a8_bytes * 2 <= 101376);
 
 struct GemmArgs {
   const std::uint8_t* q_x;
@@ -125,72 +135,335 @@ __device__ __forceinline__ void mma_mxfp8_m16n8k32(float& d0, float& d1, float& 
 #endif
 }
 
-__device__ __forceinline__ std::uint32_t e2m1x8_to_e4m3x8(std::uint32_t w, std::uint32_t hsc_u32,
-                                                          std::uint32_t& out_hi) {
+__device__ __forceinline__ std::uint32_t e2m1x4_to_e4m3x4(std::uint16_t raw2, std::uint32_t hsc_u32) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  std::uint32_t h01, h23, h45, h67;
+  std::uint32_t h01, h23;
   asm("{\n"
-      ".reg .b8 b0, b1, b2, b3;\n"
-      "mov.b32 {b0, b1, b2, b3}, %4;\n"
+      ".reg .b8 b0, b1;\n"
+      "mov.b16 {b0, b1}, %2;\n"
       "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
       "cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-      "cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-      "cvt.rn.f16x2.e2m1x2 %3, b3;\n"
       "}\n"
-      : "=r"(h01), "=r"(h23), "=r"(h45), "=r"(h67)
-      : "r"(w));
+      : "=r"(h01), "=r"(h23)
+      : "h"(raw2));
   const __half2 hsc = *reinterpret_cast<const __half2*>(&hsc_u32);
   const __half2 m01 = __hmul2(*reinterpret_cast<const __half2*>(&h01), hsc);
   const __half2 m23 = __hmul2(*reinterpret_cast<const __half2*>(&h23), hsc);
-  const __half2 m45 = __hmul2(*reinterpret_cast<const __half2*>(&h45), hsc);
-  const __half2 m67 = __hmul2(*reinterpret_cast<const __half2*>(&h67), hsc);
-  std::uint16_t e01, e23, e45, e67;
+  std::uint16_t e01, e23;
   asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(e01) : "r"(*reinterpret_cast<const std::uint32_t*>(&m01)));
   asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(e23) : "r"(*reinterpret_cast<const std::uint32_t*>(&m23)));
-  asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(e45) : "r"(*reinterpret_cast<const std::uint32_t*>(&m45)));
-  asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(e67) : "r"(*reinterpret_cast<const std::uint32_t*>(&m67)));
-  out_hi = std::uint32_t(e45) | (std::uint32_t(e67) << 16);
   return std::uint32_t(e01) | (std::uint32_t(e23) << 16);
 #else
-  (void)w; (void)hsc_u32;
-  out_hi = 0u;
+  (void)raw2; (void)hsc_u32;
   __trap();
   return 0u;
 #endif
 }
 
-__device__ __forceinline__ void unpack_nvfp4_32_to_mxfp8(uint4 bp, std::uint16_t sf_pair, std::uint8_t* dst0,
-                                                         std::uint8_t* dst1, std::uint8_t& sb_out) {
+__device__ __forceinline__ void unpack_b_reg_k32(const std::uint8_t* sB_raw, const std::uint32_t* sS_raw, int row,
+                                                 int k_sub, int k_grp4, std::uint32_t& b0, std::uint32_t& b1,
+                                                 std::uint8_t& sfb) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  const std::uint32_t sf_u32 = sS_raw[row];
+  const std::uint16_t sf_pair = static_cast<std::uint16_t>(k_sub == 0 ? (sf_u32 & 0xFFFFu) : (sf_u32 >> 16));
   std::uint32_t sf_h2_u32;
   asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(sf_h2_u32) : "h"(sf_pair));
   const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&sf_h2_u32));
   const float fmax = fmaxf(f01.x, f01.y);
   if (!(fmax > 0.0f)) {
-    *reinterpret_cast<uint4*>(dst0) = make_uint4(0u, 0u, 0u, 0u);
-    *reinterpret_cast<uint4*>(dst1) = make_uint4(0u, 0u, 0u, 0u);
-    sb_out = 127u;
+    b0 = 0u; b1 = 0u; sfb = 127u;
     return;
   }
   const std::uint8_t e_sh = encode_ue8m0_ceil(fmaxf(fmax * (k_e2m1_max / k_ue4m3_max), bits_to_float(0x00400000u)));
   const float inv_sh = decode_ue8m0(static_cast<std::uint8_t>(254u - e_sh));
-  sb_out = e_sh;
+  sfb = e_sh;
   const __half2 hsc0 = __float2half2_rn(f01.x * inv_sh);
   const __half2 hsc1 = __float2half2_rn(f01.y * inv_sh);
-  const std::uint32_t hsc0_u = *reinterpret_cast<const std::uint32_t*>(&hsc0);
-  const std::uint32_t hsc1_u = *reinterpret_cast<const std::uint32_t*>(&hsc1);
-  uint4 u0, u1;
-  u0.x = e2m1x8_to_e4m3x8(bp.x, hsc0_u, u0.y);
-  u0.z = e2m1x8_to_e4m3x8(bp.y, hsc0_u, u0.w);
-  u1.x = e2m1x8_to_e4m3x8(bp.z, hsc1_u, u1.y);
-  u1.z = e2m1x8_to_e4m3x8(bp.w, hsc1_u, u1.w);
-  *reinterpret_cast<uint4*>(dst0) = u0;
-  *reinterpret_cast<uint4*>(dst1) = u1;
+  const std::uint8_t* rp = sB_raw + row * k_a8_b_stride + k_sub * 16 + k_grp4 * 2;
+  const std::uint16_t raw0 = *reinterpret_cast<const std::uint16_t*>(rp);
+  const std::uint16_t raw1 = *reinterpret_cast<const std::uint16_t*>(rp + 8);
+  b0 = e2m1x4_to_e4m3x4(raw0, *reinterpret_cast<const std::uint32_t*>(&hsc0));
+  b1 = e2m1x4_to_e4m3x4(raw1, *reinterpret_cast<const std::uint32_t*>(&hsc1));
 #else
-  (void)bp; (void)sf_pair; (void)dst0; (void)dst1;
-  sb_out = 127u;
+  (void)sB_raw; (void)sS_raw; (void)row; (void)k_sub; (void)k_grp4;
+  b0 = 0u; b1 = 0u; sfb = 127u;
   __trap();
 #endif
+}
+
+template <bool k_dual>
+__device__ __forceinline__ int map_n_row_128(int bn, int n_half, int r) {
+  if constexpr (k_dual) return (r < 64) ? (bn + r) : (n_half + bn + (r - 64));
+  else return bn + r;
+}
+
+template <bool k_dual>
+__device__ __forceinline__ bool valid_n_row_128(int bn, int N, int n_half, int r) {
+  if constexpr (k_dual) return (r < 64) ? (bn + r < n_half) : (bn + (r - 64) < n_half);
+  else return (bn + r) < N;
+}
+
+template <bool k_dual>
+__device__ __forceinline__ int warp_n_base_128(int wn, int ni) {
+  if constexpr (k_dual) return (ni < 4) ? (wn * 32 + ni * 8) : (64 + wn * 32 + (ni - 4) * 8);
+  else return wn * 64 + ni * 8;
+}
+
+template <bool k_dual>
+__device__ __forceinline__ void run_a8_mainloop_128(SmemA8Main& main, const std::uint8_t* q_x,
+                                                    const std::uint16_t* s_x_u16, const std::uint8_t* q_w,
+                                                    const std::uint32_t* s_w_u32, int M, int N, int K, int s_x_stride,
+                                                    int s_w_stride, int bm, int bn, float (&acc)[2][8][4]) {
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31;
+  const int wm = warp >> 1, wn = warp & 1;
+  const int n_half = N >> 1, k_bytes = K >> 1, num_k_tiles = K >> 6;
+
+  const std::uint32_t vmask = ((bm + (tid >> 2) < M) ? 1u : 0u) | ((bm + (tid >> 2) + 64 < M) ? 2u : 0u) |
+                              (valid_n_row_128<k_dual>(bn, N, n_half, tid >> 1) ? 4u : 0u);
+
+  auto issue_tile = [&](int kt, int st) {
+    const int a_r0 = tid >> 2, a_c = tid & 3;
+    const int a_sm0 = int4::detail::swizzle64_offset(a_r0, a_c);
+    const int k_col = kt * 64 + a_c * 16;
+    const int ar0 = min(bm + a_r0, M - 1), ar1 = min(bm + a_r0 + 64, M - 1);
+    w4a8::detail::cp_async_l2(main.A[st] + a_sm0, q_x + w4a8::detail::wide_off(ar0, K, k_col), (vmask & 1u) != 0);
+    w4a8::detail::cp_async_l2(main.A[st] + a_sm0 + 4096, q_x + w4a8::detail::wide_off(ar1, K, k_col),
+                              (vmask & 2u) != 0);
+
+    const int b_r = tid >> 1, b_c = tid & 1;
+    const int br = min(map_n_row_128<k_dual>(bn, n_half, b_r), N - 1);
+    w4a8::detail::cp_async_l2(main.B_raw[st] + b_r * k_a8_b_stride + b_c * 16,
+                              q_w + w4a8::detail::wide_off(br, k_bytes, kt * 32 + b_c * 16), (vmask & 4u) != 0);
+
+    if (tid < 16) {
+      const int r = tid * 8;
+      const bool pred = (bm + r) < M;
+      w4a8::detail::cp_async_l2(&main.sA[st][r],
+                                s_x_u16 + w4a8::detail::wide_off(kt, s_x_stride, pred ? (bm + r) : 0), pred);
+    } else if (tid < 48) {
+      const int r = (tid - 16) * 4;
+      const bool pred = valid_n_row_128<k_dual>(bn, N, n_half, r);
+      const int gr = pred ? map_n_row_128<k_dual>(bn, n_half, r) : 0;
+      w4a8::detail::cp_async_l2(&main.sB_raw[st][r], s_w_u32 + w4a8::detail::wide_off(kt, s_w_stride, gr), pred);
+    }
+    int4::detail::cp_async_commit();
+  };
+
+#pragma unroll
+  for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+    for (int ni = 0; ni < 8; ++ni) acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
+
+  issue_tile(0, 0);
+  if (num_k_tiles > 1) issue_tile(1, 1);
+  else int4::detail::cp_async_commit();
+  int4::detail::cp_async_wait<1>();
+  __syncthreads();
+
+  const int a_off0 = int4::detail::swizzle64_offset(wm * 32 + (lane & 15), lane >> 4);
+  const int sfa_lane = sf_a_row(lane);
+  const int sfb_lane = sf_b_row(lane);
+  const int k_grp4 = lane & 3;
+
+  int st = 0;
+#pragma unroll 1
+  for (int kt = 0; kt < num_k_tiles; ++kt) {
+    const int st_nxt = (st == 2) ? 0 : (st + 1);
+    const int st_iss = (st_nxt == 2) ? 0 : (st_nxt + 1);
+    if (kt + 2 < num_k_tiles) issue_tile(kt + 2, st_iss);
+    else int4::detail::cp_async_commit();
+
+    const std::uint8_t* sA = main.A[st];
+    const std::uint8_t* sB = main.B_raw[st];
+    const std::uint32_t* sS = main.sB_raw[st];
+    const std::uint16_t sfa0_pair = main.sA[st][wm * 32 + sfa_lane];
+    const std::uint16_t sfa1_pair = main.sA[st][wm * 32 + 16 + sfa_lane];
+
+#pragma unroll
+    for (int k_sub = 0; k_sub < 2; ++k_sub) {
+      std::uint32_t fa[2][4];
+      const int a_off = k_sub == 0 ? a_off0 : (a_off0 ^ 32);
+      int4::detail::ldmatrix_x4(fa[0][0], fa[0][1], fa[0][2], fa[0][3], sA + a_off);
+      int4::detail::ldmatrix_x4(fa[1][0], fa[1][1], fa[1][2], fa[1][3], sA + a_off + 1024);
+      const auto sfa0 = static_cast<std::uint8_t>(k_sub == 0 ? (sfa0_pair & 0xFFu) : (sfa0_pair >> 8));
+      const auto sfa1 = static_cast<std::uint8_t>(k_sub == 0 ? (sfa1_pair & 0xFFu) : (sfa1_pair >> 8));
+#pragma unroll
+      for (int ni = 0; ni < 8; ++ni) {
+        const int b_row = warp_n_base_128<k_dual>(wn, ni) + sfb_lane;
+        std::uint32_t b0, b1;
+        std::uint8_t sfb;
+        unpack_b_reg_k32(sB, sS, b_row, k_sub, k_grp4, b0, b1, sfb);
+        mma_mxfp8_m16n8k32(acc[0][ni][0], acc[0][ni][1], acc[0][ni][2], acc[0][ni][3],
+                           fa[0][0], fa[0][1], fa[0][2], fa[0][3], b0, b1, sfa0, sfb);
+        mma_mxfp8_m16n8k32(acc[1][ni][0], acc[1][ni][1], acc[1][ni][2], acc[1][ni][3],
+                           fa[1][0], fa[1][1], fa[1][2], fa[1][3], b0, b1, sfa1, sfb);
+      }
+    }
+    int4::detail::cp_async_wait<1>();
+    __syncthreads();
+    st = st_nxt;
+  }
+  int4::detail::cp_async_wait<0>();
+  __syncthreads();
+}
+
+template <bool k_dual>
+__device__ __forceinline__ void add_lowrank_128(std::uint8_t* smem_raw, const __nv_bfloat16* mid,
+                                                const __nv_bfloat16* up, int M, int N, int R, int bm, int bn,
+                                                float (&acc)[2][8][4]) {
+  using namespace int4::detail;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int wm = warp >> 1, wn = warp & 1;
+  const int n_half = N >> 1;
+  constexpr int kStageBytes = 16384;
+  if (R <= 0) return;
+
+  auto issue_rk = [&](int rk, int st) {
+    std::uint8_t* sT = smem_raw + st * kStageBytes;
+    std::uint8_t* sL = sT + 8192;
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = tid + it * k_threads, row = idx >> 2, chunk = idx & 3;
+      const int g_row = bm + row, col = rk + chunk * 8;
+      const bool pred = (g_row < M) && (col < R);
+      cp_async_cg_16(sT + swizzle64_offset(row, chunk),
+                     mid + std::size_t(min(g_row, M - 1)) * R + (pred ? col : 0), pred);
+    }
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = tid + it * k_threads, row = idx >> 2, chunk = idx & 3;
+      const int g_row = map_n_row_128<k_dual>(bn, n_half, row), col = rk + chunk * 8;
+      const bool pred = valid_n_row_128<k_dual>(bn, N, n_half, row) && (col < R);
+      cp_async_cg_16(sL + swizzle64_offset(row, chunk),
+                     up + std::size_t(min(g_row, N - 1)) * R + (pred ? col : 0), pred);
+    }
+    cp_async_commit();
+  };
+
+  issue_rk(0, 0);
+  int st = 0;
+#pragma unroll 1
+  for (int rk = 0; rk < R; rk += 32) {
+    if (rk + 32 < R) {
+      issue_rk(rk + 32, st ^ 1);
+      cp_async_wait<1>();
+    } else {
+      cp_async_wait<0>();
+    }
+    __syncthreads();
+    const std::uint8_t* sT = smem_raw + st * kStageBytes;
+    const std::uint8_t* sL = sT + 8192;
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      std::uint32_t a0[2], a1[2], a2[2], a3[2];
+#pragma unroll
+      for (int mi = 0; mi < 2; ++mi)
+        ldmatrix_x4(a0[mi], a1[mi], a2[mi], a3[mi],
+                    sT + swizzle64_offset(wm * 32 + mi * 16 + (lane & 15), ks * 2 + (lane >> 4)));
+#pragma unroll
+      for (int ni2 = 0; ni2 < 4; ++ni2) {
+        const int b_base = warp_n_base_128<k_dual>(wn, ni2 * 2);
+        const int br = b_base + (lane & 7) + ((lane & 16) >> 1);
+        std::uint32_t lb00, lb10, lb01, lb11;
+        ldmatrix_x4(lb00, lb10, lb01, lb11, sL + swizzle64_offset(br, ks * 2 + ((lane >> 3) & 1)));
+        const int n0 = ni2 * 2, n1 = n0 + 1;
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+          mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3],
+                            a0[mi], a1[mi], a2[mi], a3[mi], lb00, lb10);
+          mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3],
+                            a0[mi], a1[mi], a2[mi], a3[mi], lb01, lb11);
+        }
+      }
+    }
+    __syncthreads();
+    st ^= 1;
+  }
+}
+
+template <EpilogueKind Epilogue, bool HasBias>
+__device__ __forceinline__ void store_epilogue_128(__nv_bfloat16* sC, const float (&acc)[2][8][4],
+                                                   const __nv_bfloat16* bias, __nv_bfloat16* y, const Gate& gate,
+                                                   int M, int N, int bm, int bn, int tid, int wm, int wn, int gid,
+                                                   int t4) {
+  const int n_half = N >> 1;
+  const int warp = tid >> 5, lane = tid & 31;
+  if constexpr (Epilogue == EpilogueKind::dual_swiglu) {
+    constexpr int kLD = 72;
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+      const int r0 = wm * 32 + mi * 16 + gid, r1 = r0 + 8;
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        const int col = wn * 32 + ni * 8 + t4 * 2;
+        *reinterpret_cast<__nv_bfloat162*>(sC + r0 * kLD + col) =
+            __floats2bfloat162_rn(swiglu(acc[mi][ni][0], acc[mi][ni + 4][0]),
+                                  swiglu(acc[mi][ni][1], acc[mi][ni + 4][1]));
+        *reinterpret_cast<__nv_bfloat162*>(sC + r1 * kLD + col) =
+            __floats2bfloat162_rn(swiglu(acc[mi][ni][2], acc[mi][ni + 4][2]),
+                                  swiglu(acc[mi][ni][3], acc[mi][ni + 4][3]));
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+      const int idx = tid + it * k_threads, r = idx >> 3, c = (idx & 7) * 8;
+      const int g_row = bm + r, g_col = bn + c;
+      if (g_row < M && g_col < n_half) {
+        const float4 vo = *reinterpret_cast<const float4*>(sC + r * kLD + c);
+        l2::store_f32x4_cs(reinterpret_cast<float*>(y + std::size_t(g_row) * n_half + g_col), vo);
+      }
+    }
+  } else {
+    constexpr int kLD = k_a8_bn + 8;
+    const int warp_n = bn + wn * 64;
+    const int sub = lane >> 4, t16 = lane & 15;
+    const unsigned hmask = (sub == 0) ? 0x0000ffffu : 0xffff0000u;
+#pragma unroll
+    for (int half_m = 0; half_m < 2; ++half_m) {
+      if ((wm >> 1) == half_m) {
+        const int row_base = (wm & 1) * 32;
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+          const int r0 = row_base + mi * 16 + gid, r1 = r0 + 8;
+#pragma unroll
+          for (int ni = 0; ni < 8; ++ni) {
+            float v0 = acc[mi][ni][0], v1 = acc[mi][ni][1], v2 = acc[mi][ni][2], v3 = acc[mi][ni][3];
+            if constexpr (HasBias) {
+              const int c0 = warp_n + ni * 8 + t4 * 2;
+              if (c0 + 1 < N) {
+                const float2 b01 = __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(bias + c0)));
+                v0 += b01.x; v1 += b01.y; v2 += b01.x; v3 += b01.y;
+              }
+            }
+            const int c = wn * 64 + ni * 8 + t4 * 2;
+            *reinterpret_cast<__nv_bfloat162*>(sC + r0 * kLD + c) = __floats2bfloat162_rn(v0, v1);
+            *reinterpret_cast<__nv_bfloat162*>(sC + r1 * kLD + c) = __floats2bfloat162_rn(v2, v3);
+          }
+        }
+      }
+      __syncthreads();
+#pragma unroll
+      for (int it = 0; it < 4; ++it) {
+        const int r = warp * 2 + sub + it * 16, c = t16 * 8;
+        const int g_row = bm + half_m * 64 + r, g_col = bn + c;
+        if constexpr (Epilogue == EpilogueKind::gate) {
+          int mod = 0;
+          if (t16 == 0 && g_row < M)
+            mod = norm::find_mod(gate.ranges, gate.count, gate.row_mod, gate.begin + g_row);
+          mod = __shfl_sync(hmask, mod, sub * 16);
+          if (g_row < M && g_col < N) int4::detail::apply_gate_epilogue8(sC + r * kLD + c, gate, g_row, g_col, N, mod);
+        } else {
+          if (g_row < M && g_col < N) {
+            const float4 vo = *reinterpret_cast<const float4*>(sC + r * kLD + c);
+            l2::store_f32x4_cs(reinterpret_cast<float*>(y + std::size_t(g_row) * N + g_col), vo);
+          }
+        }
+      }
+      if (half_m == 0) __syncthreads();
+    }
+  }
 }
 
 template <EpilogueKind Epilogue, bool HasBias>
@@ -202,198 +475,11 @@ __device__ __forceinline__ void store_epilogue(__nv_bfloat16* sC, const float (&
       sC, acc, bias, y, gate, M, N, bm, bn, tid, wm, wn, gid, t4);
 }
 
-template <bool k_dual>
-__device__ __forceinline__ void run_a8_mainloop(SmemA8Main& main, const std::uint8_t* q_x,
-                                                const std::uint16_t* s_x_u16, const std::uint8_t* q_w,
-                                                const std::uint32_t* s_w_u32, int M, int N, int K, int s_x_stride,
-                                                int s_w_stride, int bm, int bn, float (&acc)[4][8][4]) {
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int wm = warp >> 2;
-  const int wn = warp & 3;
-  const int n_half = N >> 1;
-  const int k_bytes = K >> 1;
-  const int num_k_tiles = K >> 6;
-
-  const int a_r0 = tid >> 2;
-  const int a_c = tid & 3;
-  const int a_sm0 = int4::detail::swizzle64_offset(a_r0, a_c);
-  const int b_r0 = tid >> 1;
-  const int b_h = tid & 1;
-  const int bs8_0a = int4::detail::swizzle64_offset(b_r0, b_h * 2);
-
-  const bool a_v0 = (bm + a_r0) < M;
-  const bool a_v1 = (bm + a_r0 + 64) < M;
-  const int a_gr0 = min(bm + a_r0, M - 1);
-  const int a_gr1 = min(bm + a_r0 + 64, M - 1);
-  const bool b_v0 = w4a8::detail::valid_n_row<k_dual>(bn, N, n_half, b_r0);
-  const bool b_v1 = w4a8::detail::valid_n_row<k_dual>(bn, N, n_half, b_r0 + 128);
-  const int b_gr0 = min(w4a8::detail::map_n_row<k_dual>(bn, n_half, b_r0), N - 1);
-  const int b_gr1 = min(w4a8::detail::map_n_row<k_dual>(bn, n_half, b_r0 + 128), N - 1);
-
-  auto issue_a = [&](int kt, int st) {
-    const int k_col = kt * 64 + a_c * 16;
-    w4a8::detail::cp_async_l2(main.A[st] + a_sm0, q_x + w4a8::detail::wide_off(a_gr0, K, k_col), a_v0);
-    w4a8::detail::cp_async_l2(main.A[st] + a_sm0 + 4096, q_x + w4a8::detail::wide_off(a_gr1, K, k_col), a_v1);
-    if (tid < 16) {
-      const int r = tid * 8;
-      const bool pred = (bm + r) < M;
-      w4a8::detail::cp_async_l2(&main.sA[st][r],
-                                s_x_u16 + w4a8::detail::wide_off(kt, s_x_stride, pred ? (bm + r) : 0), pred);
-    }
-    int4::detail::cp_async_commit();
-  };
-
-  auto load_b = [&](int kt, uint4& p0, uint4& p1, std::uint16_t& sw0, std::uint16_t& sw1) {
-    const int k_col = kt * 32 + b_h * 16;
-    p0 = b_v0 ? __ldg(reinterpret_cast<const uint4*>(q_w + w4a8::detail::wide_off(b_gr0, k_bytes, k_col)))
-              : make_uint4(0u, 0u, 0u, 0u);
-    p1 = b_v1 ? __ldg(reinterpret_cast<const uint4*>(q_w + w4a8::detail::wide_off(b_gr1, k_bytes, k_col)))
-              : make_uint4(0u, 0u, 0u, 0u);
-    const std::uint32_t w0 = b_v0 ? __ldg(s_w_u32 + w4a8::detail::wide_off(kt, s_w_stride, b_gr0)) : 0u;
-    const std::uint32_t w1 = b_v1 ? __ldg(s_w_u32 + w4a8::detail::wide_off(kt, s_w_stride, b_gr1)) : 0u;
-    sw0 = static_cast<std::uint16_t>(b_h == 0 ? (w0 & 0xFFFFu) : (w0 >> 16));
-    sw1 = static_cast<std::uint16_t>(b_h == 0 ? (w1 & 0xFFFFu) : (w1 >> 16));
-  };
-
-#pragma unroll
-  for (int mi = 0; mi < 4; ++mi)
-#pragma unroll
-    for (int ni = 0; ni < 8; ++ni)
-#pragma unroll
-      for (int c = 0; c < 4; ++c) acc[mi][ni][c] = 0.0f;
-
-  issue_a(0, 0);
-  uint4 bp0, bp1;
-  std::uint16_t sw0 = 0u, sw1 = 0u;
-  load_b(0, bp0, bp1, sw0, sw1);
-  if (num_k_tiles > 1) issue_a(1, 1);
-  else int4::detail::cp_async_commit();
-  unpack_nvfp4_32_to_mxfp8(bp0, sw0, main.B_e4m3[0] + bs8_0a, main.B_e4m3[0] + (bs8_0a ^ 16), main.sB[0][b_h][b_r0]);
-  unpack_nvfp4_32_to_mxfp8(bp1, sw1, main.B_e4m3[0] + bs8_0a + 8192, main.B_e4m3[0] + ((bs8_0a + 8192) ^ 16),
-                           main.sB[0][b_h][b_r0 + 128]);
-  if (num_k_tiles > 1) load_b(1, bp0, bp1, sw0, sw1);
-  int4::detail::cp_async_wait<1>();
-  __syncthreads();
-
-  const int a_off0 = int4::detail::swizzle64_offset(wm * 64 + (lane & 15), lane >> 4);
-  const int b_off0 = int4::detail::swizzle64_offset(
-      w4a8::detail::warp_n_base<k_dual>(wn, 0) + (lane & 7) + ((lane & 16) >> 1), (lane >> 3) & 1);
-  const int sfa_lane = sf_a_row(lane);
-  const int sfb_lane = sf_b_row(lane);
-
-  std::uint32_t fa[4][4], fb[4][4];
-  std::uint16_t sfa_pair[4];
-  std::uint8_t sfb[4][2];
-#pragma unroll
-  for (int mi = 0; mi < 4; ++mi) {
-    int4::detail::ldmatrix_x4(fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], main.A[0] + a_off0 + mi * 1024);
-    sfa_pair[mi] = main.sA[0][wm * 64 + mi * 16 + sfa_lane];
-  }
-#pragma unroll
-  for (int ni2 = 0; ni2 < 4; ++ni2) {
-    const int b_base = w4a8::detail::warp_n_base<k_dual>(wn, ni2 * 2);
-    int4::detail::ldmatrix_x4(fb[ni2][0], fb[ni2][1], fb[ni2][2], fb[ni2][3],
-                              main.B_e4m3[0] + b_off0 + w4a8::detail::b_ni2_delta<k_dual>(ni2));
-    sfb[ni2][0] = main.sB[0][0][b_base + sfb_lane];
-    sfb[ni2][1] = main.sB[0][0][b_base + 8 + sfb_lane];
-  }
-
-  int st_a = 0;
-#pragma unroll 1
-  for (int kt = 0; kt < num_k_tiles; ++kt) {
-    const int st_b = kt & 1;
-    const int st_b_nxt = st_b ^ 1;
-    const int st_a_nxt = (st_a == 2) ? 0 : (st_a + 1);
-    const int st_a_iss = (st_a_nxt == 2) ? 0 : (st_a_nxt + 1);
-    const std::uint8_t* sA = main.A[st_a];
-    const std::uint8_t* sB = main.B_e4m3[st_b];
-    std::uint8_t* dstB = main.B_e4m3[st_b_nxt];
-
-    if (kt + 2 < num_k_tiles) issue_a(kt + 2, st_a_iss);
-    else int4::detail::cp_async_commit();
-
-#pragma unroll
-    for (int ni2 = 0; ni2 < 4; ++ni2) {
-      const int n0 = ni2 * 2;
-      const int n1 = n0 + 1;
-#pragma unroll
-      for (int mi = 0; mi < 4; ++mi) {
-        const int m = (ni2 & 1) ? (3 - mi) : mi;
-        const auto sfa0 = static_cast<std::uint8_t>(sfa_pair[m] & 0xFFu);
-        mma_mxfp8_m16n8k32(acc[m][n0][0], acc[m][n0][1], acc[m][n0][2], acc[m][n0][3],
-                           fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb[ni2][0], fb[ni2][1], sfa0, sfb[ni2][0]);
-        mma_mxfp8_m16n8k32(acc[m][n1][0], acc[m][n1][1], acc[m][n1][2], acc[m][n1][3],
-                           fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb[ni2][2], fb[ni2][3], sfa0, sfb[ni2][1]);
-        if (ni2 == 3) {
-          int4::detail::ldmatrix_x4(fa[m][0], fa[m][1], fa[m][2], fa[m][3], sA + (a_off0 ^ 32) + m * 1024);
-        }
-      }
-      const int b_base = w4a8::detail::warp_n_base<k_dual>(wn, ni2 * 2);
-      int4::detail::ldmatrix_x4(fb[ni2][0], fb[ni2][1], fb[ni2][2], fb[ni2][3],
-                                sB + (b_off0 ^ 32) + w4a8::detail::b_ni2_delta<k_dual>(ni2));
-      sfb[ni2][0] = main.sB[st_b][1][b_base + sfb_lane];
-      sfb[ni2][1] = main.sB[st_b][1][b_base + 8 + sfb_lane];
-      if (kt + 1 < num_k_tiles) {
-        if (ni2 == 0) {
-          unpack_nvfp4_32_to_mxfp8(bp0, sw0, dstB + bs8_0a, dstB + (bs8_0a ^ 16), main.sB[st_b_nxt][b_h][b_r0]);
-        } else if (ni2 == 2) {
-          unpack_nvfp4_32_to_mxfp8(bp1, sw1, dstB + bs8_0a + 8192, dstB + ((bs8_0a + 8192) ^ 16),
-                                   main.sB[st_b_nxt][b_h][b_r0 + 128]);
-        }
-      }
-    }
-
-    if (kt + 2 < num_k_tiles) load_b(kt + 2, bp0, bp1, sw0, sw1);
-    int4::detail::cp_async_wait<1>();
-    __syncthreads();
-
-    const std::uint8_t* sA_n = main.A[st_a_nxt];
-    const std::uint8_t* sB_n = main.B_e4m3[st_b_nxt];
-
-#pragma unroll
-    for (int ni2 = 0; ni2 < 4; ++ni2) {
-      const int n0 = ni2 * 2;
-      const int n1 = n0 + 1;
-#pragma unroll
-      for (int mi = 0; mi < 4; ++mi) {
-        const int m = (ni2 & 1) ? (3 - mi) : mi;
-        const auto sfa1 = static_cast<std::uint8_t>(sfa_pair[m] >> 8);
-        mma_mxfp8_m16n8k32(acc[m][n0][0], acc[m][n0][1], acc[m][n0][2], acc[m][n0][3],
-                           fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb[ni2][0], fb[ni2][1], sfa1, sfb[ni2][0]);
-        mma_mxfp8_m16n8k32(acc[m][n1][0], acc[m][n1][1], acc[m][n1][2], acc[m][n1][3],
-                           fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb[ni2][2], fb[ni2][3], sfa1, sfb[ni2][1]);
-        if (ni2 == 3 && kt + 1 < num_k_tiles) {
-          int4::detail::ldmatrix_x4(fa[m][0], fa[m][1], fa[m][2], fa[m][3], sA_n + a_off0 + m * 1024);
-          sfa_pair[m] = main.sA[st_a_nxt][wm * 64 + m * 16 + sfa_lane];
-        }
-      }
-      if (kt + 1 < num_k_tiles) {
-        const int b_base = w4a8::detail::warp_n_base<k_dual>(wn, ni2 * 2);
-        int4::detail::ldmatrix_x4(fb[ni2][0], fb[ni2][1], fb[ni2][2], fb[ni2][3],
-                                  sB_n + b_off0 + w4a8::detail::b_ni2_delta<k_dual>(ni2));
-        sfb[ni2][0] = main.sB[st_b_nxt][0][b_base + sfb_lane];
-        sfb[ni2][1] = main.sB[st_b_nxt][0][b_base + 8 + sfb_lane];
-      }
-    }
-    st_a = st_a_nxt;
-  }
-  int4::detail::cp_async_wait<0>();
-  __syncthreads();
-}
-
-template <bool IsDualSwiGLU, bool HasBranch>
+template <bool IsDualSwiGLU, bool HasBranch, bool DoubleBuf = true>
 __device__ __forceinline__ void add_branches(std::uint8_t* smem_raw, const SwiGLUBranch (&branches)[k_max_branches],
                                              int branch_count, int M, int N, int bm, int bn, float (&acc)[4][8][4]) {
-  if constexpr (HasBranch) {
-#pragma unroll
-    for (int bi = 0; bi < k_max_branches; ++bi) {
-      if (bi < branch_count)
-        w4a8::detail::add_lowrank_bf16_inline<IsDualSwiGLU>(smem_raw, branches[bi].mid, branches[bi].up, M, N,
-                                                            branches[bi].rank, bm, bn, acc);
-    }
-  }
+  if constexpr (HasBranch)
+    w4a8::detail::add_branches_bf16<IsDualSwiGLU, DoubleBuf>(smem_raw, branches, branch_count, M, N, bm, bn, acc);
 }
 
 template <EpilogueKind Epilogue, bool HasBias, bool HasBranch = false>
@@ -477,6 +563,8 @@ __global__ void __launch_bounds__(k_threads, 1) nvfp4_gemm_kernel(GemmArgs a) {
     int4::detail::cp_async_commit();
   };
 
+  if constexpr (!HasBranch) kernels::pdl_wait();
+
   float acc[4][8][4];
 #pragma unroll
   for (int mi = 0; mi < 4; ++mi)
@@ -551,7 +639,6 @@ __global__ void __launch_bounds__(k_threads, 1) nvfp4_gemm_kernel(GemmArgs a) {
       sfb[ni2][1] = sm.main.sB[st][1][b_base + 8 + sfb_lane];
     }
 
-    // All reads from stage `st` are in registers before this barrier, freeing `st` for kt+3.
     int4::detail::cp_async_wait<1>();
     __syncthreads();
     const std::uint8_t* sA_n = sm.main.A[st_nxt];
@@ -603,56 +690,77 @@ __global__ void __launch_bounds__(k_threads, 1) nvfp4_gemm_kernel(GemmArgs a) {
   }
   if (a.rank == k_default_rank && a.lora_t != nullptr && a.lora_up != nullptr)
     w4a8::detail::add_svd_r32<k_dual>(smem_raw, a.lora_t, a.lora_up, a.M, a.N, bm, bn, acc);
+  if constexpr (HasBranch) kernels::pdl_wait();
   add_branches<k_dual, HasBranch>(smem_raw, a.branches, a.branch_count, a.M, a.N, bm, bn, acc);
 
   store_epilogue<Epilogue, HasBias>(sm.epi.buf, acc, a.bias, a.y, a.gate, a.M, a.N, bm, bn, tid, wm, wn, gid, t4);
 }
 
 template <EpilogueKind Epilogue, bool HasBias, bool HasBranch = false>
-__global__ void __launch_bounds__(k_threads, 1) nvfp4a8_gemm_kernel(GemmA8Args a) {
+__global__ void __launch_bounds__(k_threads, 2) nvfp4a8_gemm_kernel(GemmA8Args a) {
   constexpr bool k_dual = (Epilogue == EpilogueKind::dual_swiglu);
   extern __shared__ std::uint8_t smem_raw[];
   SmemA8Union& sm = *reinterpret_cast<SmemA8Union*>(smem_raw);
 
   const int n_half = a.N >> 1;
-  const int n_tiles = k_dual ? ((n_half + 127) / 128) : ((a.N + k_bn - 1) / k_bn);
+  const int n_tiles = k_dual ? ((n_half + 63) / 64) : ((a.N + k_a8_bn - 1) / k_a8_bn);
   const int m_tiles = (a.M + k_bm - 1) / k_bm;
   int tile_m = 0, tile_n = 0;
   w4a8::detail::map_cta(blockIdx.x, m_tiles, n_tiles, a.small_l2, tile_m, tile_n);
 
   const int bm = tile_m * k_bm;
-  const int bn = k_dual ? (tile_n * 128) : (tile_n * k_bn);
-  const auto [tid, warp, lane, wm, wn, gid, t4] = int4::detail::warp_coord<2>();
+  const int bn = k_dual ? (tile_n * 64) : (tile_n * k_a8_bn);
+  const auto [tid, warp, lane, wm, wn, gid, t4] = int4::detail::warp_coord<1>();
 
-  float acc[4][8][4];
-  run_a8_mainloop<k_dual>(sm.main, a.q_x, a.s_x_u16, a.q_w, a.s_w_u32, a.M, a.N, a.K, a.s_x_stride, a.s_w_stride, bm,
-                          bn, acc);
+  if constexpr (!HasBranch) kernels::pdl_wait();
+
+  float acc[2][8][4];
+  run_a8_mainloop_128<k_dual>(sm.main, a.q_x, a.s_x_u16, a.q_w, a.s_w_u32, a.M, a.N, a.K, a.s_x_stride, a.s_w_stride,
+                              bm, bn, acc);
 
   const float w_s2 = *a.w_scale_2;
 #pragma unroll
-  for (int mi = 0; mi < 4; ++mi)
+  for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
     for (int ni = 0; ni < 8; ++ni)
 #pragma unroll
       for (int c = 0; c < 4; ++c) acc[mi][ni][c] *= w_s2;
 
   if (a.rank == k_default_rank && a.lora_t != nullptr && a.lora_up != nullptr)
-    w4a8::detail::add_svd_r32<k_dual>(smem_raw, a.lora_t, a.lora_up, a.M, a.N, bm, bn, acc);
-  add_branches<k_dual, HasBranch>(smem_raw, a.branches, a.branch_count, a.M, a.N, bm, bn, acc);
+    add_lowrank_128<k_dual>(smem_raw, a.lora_t, a.lora_up, a.M, a.N, k_default_rank, bm, bn, acc);
+  if constexpr (HasBranch) {
+    kernels::pdl_wait();
+#pragma unroll 1
+    for (int bi = 0; bi < a.branch_count; ++bi) {
+      const __nv_bfloat16* mid = (bi == 0) ? a.branches[0].mid
+                               : (bi == 1) ? a.branches[1].mid
+                               : (bi == 2) ? a.branches[2].mid
+                                           : a.branches[3].mid;
+      const __nv_bfloat16* up = (bi == 0) ? a.branches[0].up
+                              : (bi == 1) ? a.branches[1].up
+                              : (bi == 2) ? a.branches[2].up
+                                          : a.branches[3].up;
+      const int rank = (bi == 0) ? a.branches[0].rank
+                     : (bi == 1) ? a.branches[1].rank
+                     : (bi == 2) ? a.branches[2].rank
+                                 : a.branches[3].rank;
+      add_lowrank_128<k_dual>(smem_raw, mid, up, a.M, a.N, rank, bm, bn, acc);
+    }
+  }
 
-  store_epilogue<Epilogue, HasBias>(sm.epi.buf, acc, a.bias, a.y, a.gate, a.M, a.N, bm, bn, tid, wm, wn, gid, t4);
+  store_epilogue_128<Epilogue, HasBias>(sm.epi.buf, acc, a.bias, a.y, a.gate, a.M, a.N, bm, bn, tid, wm, wn, gid, t4);
 }
 
 template <EpilogueKind Epilogue, bool HasBias, bool HasBranch = false>
 void launch_typed(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, int s_x_stride, cudaStream_t stream,
                   Path path, const SwiGLUBranch* branches = nullptr, int branch_count = 0) {
   const int m_tiles = (x.rows + k_bm - 1) / k_bm;
-  const int n_tiles =
-      (Epilogue == EpilogueKind::dual_swiglu) ? (((w.rows / 2) + 127) / 128) : ((w.rows + k_bn - 1) / k_bn);
-  const int grid = m_tiles * n_tiles;
-  if (grid <= 0) return;
 
   if (path == Path::w4a8) {
+    const int n_tiles =
+        (Epilogue == EpilogueKind::dual_swiglu) ? (((w.rows / 2) + 63) / 64) : ((w.rows + k_a8_bn - 1) / k_a8_bn);
+    const int grid = m_tiles * n_tiles;
+    if (grid <= 0) return;
     const int dev = kernels::configure_smem<nvfp4a8_gemm_kernel<Epilogue, HasBias, HasBranch>, true>(int(k_smem_a8_bytes));
     GemmA8Args args{
         static_cast<const std::uint8_t*>(x.codes), reinterpret_cast<const std::uint16_t*>(x.block_scale),
@@ -661,8 +769,13 @@ void launch_typed(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, 
         scale_row_stride(w.rows), w.rank, int4::detail::use_n_serpentine_swizzle(dev),
     };
     for (int i = 0; i < branch_count; ++i) args.branches[i] = branches[i];
-    nvfp4a8_gemm_kernel<Epilogue, HasBias, HasBranch><<<grid, k_threads, k_smem_a8_bytes, stream>>>(args);
+    CUDA_CHECK(kernels::pdl_launch(nvfp4a8_gemm_kernel<Epilogue, HasBias, HasBranch>, dim3(grid), dim3(k_threads),
+                                   k_smem_a8_bytes, stream, true, args));
   } else {
+    const int n_tiles =
+        (Epilogue == EpilogueKind::dual_swiglu) ? (((w.rows / 2) + 127) / 128) : ((w.rows + k_bn - 1) / k_bn);
+    const int grid = m_tiles * n_tiles;
+    if (grid <= 0) return;
     const int dev = kernels::configure_smem<nvfp4_gemm_kernel<Epilogue, HasBias, HasBranch>, true>(int(k_smem_bytes));
     GemmArgs args{
         static_cast<const std::uint8_t*>(x.codes), reinterpret_cast<const std::uint32_t*>(x.block_scale), x.scale,
@@ -671,9 +784,9 @@ void launch_typed(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, 
         scale_row_stride(w.rows), w.rank, int4::detail::use_n_serpentine_swizzle(dev),
     };
     for (int i = 0; i < branch_count; ++i) args.branches[i] = branches[i];
-    nvfp4_gemm_kernel<Epilogue, HasBias, HasBranch><<<grid, k_threads, k_smem_bytes, stream>>>(args);
+    CUDA_CHECK(kernels::pdl_launch(nvfp4_gemm_kernel<Epilogue, HasBias, HasBranch>, dim3(grid), dim3(k_threads),
+                                   k_smem_bytes, stream, true, args));
   }
-  CUDA_CHECK(cudaGetLastError());
 }
 
 void validate_rank_pair(const Coded& x, const Weight& w, const char* fn) {

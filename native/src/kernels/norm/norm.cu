@@ -223,7 +223,7 @@ gate_rows_kernel(uint4* __restrict__ x, const uint4* __restrict__ y, const float
     const int row = int(i / vectors);
     const std::size_t v = i % vectors;
     const float* row_gate = gate + std::size_t(row_mod[row]) * stride;
-    const Floats8 a = unpack(l2::ld_rw<l2::Evict::first>(x + i, pol));
+    const Floats8 a = unpack(l2::ld_kv<l2::Evict::first>(x + i, pol));
     const Floats8 b = unpack(l2::ld_stream<l2::Evict::first>(y + i, pol));
     const Floats8 g = load_floats(row_gate + v * vector_width);
     Floats8 result;
@@ -245,7 +245,7 @@ gate_kernel(uint4* __restrict__ x, const uint4* __restrict__ y, const float* gat
     const float* row_gate = gate + std::size_t(range.mod) * stride;
     for (std::size_t i = std::size_t(range.begin) * vectors + thread; i < std::size_t(range.end) * vectors;
          i += threads) {
-      const Floats8 a = unpack(l2::ld_rw<l2::Evict::first>(x + i, pol));
+      const Floats8 a = unpack(l2::ld_kv<l2::Evict::first>(x + i, pol));
       const Floats8 b = unpack(l2::ld_stream<l2::Evict::first>(y + i, pol));
       const Floats8 g = load_floats(row_gate + (i % vectors) * vector_width);
       Floats8 result;
@@ -276,7 +276,7 @@ row_norm_vec8_kernel(const uint4* x, const WeightT* __restrict__ weight, const W
   for (int i = 0; i < VecsPerThread; ++i) {
     const int v = tid + i * Threads;
     if (v < vectors) {
-      held[i] = l2::ld_rw<l2::Evict::first>(xr + v, pol);
+      held[i] = l2::ld_kv<l2::Evict::first>(xr + v, pol);
       const Floats8 a = unpack_16x8<ActT>(held[i]);
       if constexpr (CenterMean) {
 #pragma unroll
@@ -366,7 +366,7 @@ add_inplace_bf16_vec8_kernel(uint4* __restrict__ dst, const uint4* __restrict__ 
   const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
   if (i >= n_vecs) return;
   const std::uint64_t pol = l2::policy<l2::Evict::first>();
-  const Floats8 a = unpack(l2::ld_rw<l2::Evict::first>(dst + i, pol));
+  const Floats8 a = unpack(l2::ld_kv<l2::Evict::first>(dst + i, pol));
   const Floats8 b = unpack(l2::ld_stream<l2::Evict::first>(src + i, pol));
   Floats8 r;
 #pragma unroll
@@ -450,7 +450,7 @@ gate_broadcast_vec8_kernel(uint4* __restrict__ h, const uint4* __restrict__ y, c
     const std::size_t mod_off =
         (row_mod || (ranges && count > 0)) ? (std::size_t(find_mod(ranges, count, row_mod, row_begin + local)) * stride) : 0;
     const std::size_t idx = std::size_t(local) * vec_cols + vc;
-    const Floats8 hv = unpack(l2::ld_rw<l2::Evict::first>(h + idx, pol));
+    const Floats8 hv = unpack(l2::ld_kv<l2::Evict::first>(h + idx, pol));
     const Floats8 yv = unpack(l2::ld_stream<l2::Evict::first>(y + idx, pol));
     Floats8 res;
     if (scale) {
@@ -504,7 +504,7 @@ act_inplace_bf16_vec8_kernel(__nv_bfloat16* __restrict__ x, std::size_t count) {
   if (i < n_vecs) {
     const std::uint64_t pol = l2::policy<l2::Evict::first>();
     uint4* xv = reinterpret_cast<uint4*>(x);
-    Floats8 v = unpack(l2::ld_rw<l2::Evict::first>(xv + i, pol));
+    Floats8 v = unpack(l2::ld_kv<l2::Evict::first>(xv + i, pol));
 #pragma unroll
     for (int k = 0; k < vector_width; ++k) v.v[k] = apply_act<Kind, true>(v.v[k]);
     l2::st16<l2::Evict::first>(xv + i, pack(v), pol);
@@ -522,7 +522,7 @@ act_inplace_f32_vec4_kernel(float* __restrict__ x, std::size_t count) {
   if (i < n_vecs) {
     const std::uint64_t pol = l2::policy<l2::Evict::first>();
     uint4* xv = reinterpret_cast<uint4*>(x);
-    const uint4 raw = l2::ld_rw<l2::Evict::first>(xv + i, pol);
+    const uint4 raw = l2::ld_kv<l2::Evict::first>(xv + i, pol);
     float4 v = *reinterpret_cast<const float4*>(&raw);
     v.x = apply_act<Kind, false>(v.x);
     v.y = apply_act<Kind, false>(v.y);

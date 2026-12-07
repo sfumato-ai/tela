@@ -25,7 +25,7 @@ union SmemUnion {
 };
 
 constexpr std::size_t kSmemBytes = sizeof(SmemUnion);
-static_assert(kSmemBytes == 59648 && kSmemBytes <= 65536);
+static_assert(kSmemBytes == 67840 && kSmemBytes <= 101376);
 
 struct GemmArgs {
   const std::int8_t* q_x;
@@ -77,12 +77,6 @@ __device__ __forceinline__ void add_svd_generic(SmemSvd& svd, const __nv_bfloat1
     const int k_steps = (r_rem + 15) >> 4;
 #pragma unroll 1
     for (int ks = 0; ks < k_steps; ++ks) {
-      std::uint32_t ta[4][4];
-#pragma unroll
-      for (int mi = 0; mi < 4; ++mi) {
-        const int ra = wm * 64 + mi * 16 + (lane & 15);
-        ldmatrix_x4(ta[mi][0], ta[mi][1], ta[mi][2], ta[mi][3], sT + swizzle128_offset(ra, ks * 2 + (lane >> 4)));
-      }
 #pragma unroll
       for (int ni2 = 0; ni2 < 4; ++ni2) {
         const int b_base = warp_n_base<IsDualSwiGLU>(wn, ni2 * 2);
@@ -92,10 +86,11 @@ __device__ __forceinline__ void add_svd_generic(SmemSvd& svd, const __nv_bfloat1
         const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
 #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
-          mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3],
-                            ta[mi][0], ta[mi][1], ta[mi][2], ta[mi][3], lb00, lb10);
-          mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3],
-                            ta[mi][0], ta[mi][1], ta[mi][2], ta[mi][3], lb01, lb11);
+          std::uint32_t a0, a1, a2, a3;
+          const int ra = wm * 64 + mi * 16 + (lane & 15);
+          ldmatrix_x4(a0, a1, a2, a3, sT + swizzle128_offset(ra, ks * 2 + (lane >> 4)));
+          mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3], a0, a1, a2, a3, lb00, lb10);
+          mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3], a0, a1, a2, a3, lb01, lb11);
         }
       }
     }

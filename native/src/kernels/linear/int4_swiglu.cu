@@ -12,18 +12,15 @@ struct StageBuf128 {
   alignas(128) __half sB[kBN];
 };
 
-constexpr int kMaxBranches = kMaxSwiGLUBranches;
-
 // 50,176 B SMEM (0 spills): sub-tile 0 writes SwiGLU into sX0; sub-tile 1 reuses offset 0 for sX1 before quantize + fc2.lora_down.
 constexpr std::size_t kSwiGLUQuantSmem = 2 * sizeof(StageBuf128) + kBM * 64 * sizeof(__nv_bfloat16);
 static_assert(kSwiGLUQuantSmem == 50176);
 
-template <int Sub>
 __device__ __forceinline__ void swiglu_quant_subtile(const SwiGLUQuantArgs<std::uint8_t>& a, std::uint8_t* smem_raw,
-                                                     int bm, int bn_grp) {
+                                                     int bm, int bn_grp, int sub) {
   auto* stages = reinterpret_cast<StageBuf128*>(smem_raw);
   const auto [tid, warp, lane, wm, wn, gid, t4] = warp_coord<1>();
-  const int bn = bn_grp + Sub * 64;
+  const int bn = bn_grp + sub * 64;
   const int N = a.N_half * 2;
   const int k_bytes = a.K >> 1;
   const int num_k_tiles = a.K / kBK;
@@ -73,24 +70,12 @@ __device__ __forceinline__ void swiglu_quant_subtile(const SwiGLUQuantArgs<std::
   }
   __syncthreads();
 
+#pragma unroll 1
   for (int kt = 0; kt < num_k_tiles; ++kt) {
     const int st = kt & 1;
     if (kt + 1 < num_k_tiles) issue_stage(kt + 1, st ^ 1);
 
     const StageBuf128& buf = stages[st];
-    float sx[4][2];
-    std::uint32_t fa0[4][4], fa1[4][4];
-#pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-      const int r0 = wm * 64 + mi * 16 + gid;
-      sx[mi][0] = __half2float(buf.sA[r0]);
-      sx[mi][1] = __half2float(buf.sA[r0 + 8]);
-      const int ra = wm * 64 + mi * 16 + (lane & 15);
-      const int ca = lane >> 4;
-      ldmatrix_x4(fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], buf.A + swizzle64_offset(ra, ca));
-      ldmatrix_x4(fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], buf.A + swizzle64_offset(ra, 2 + ca));
-    }
-
 #pragma unroll
     for (int ni2 = 0; ni2 < 4; ++ni2) {
       const int b_base = (ni2 < 2) ? (wn * 32 + ni2 * 16) : (64 + wn * 32 + (ni2 - 2) * 16);
@@ -99,10 +84,24 @@ __device__ __forceinline__ void swiglu_quant_subtile(const SwiGLUQuantArgs<std::
       std::uint32_t b00, b10, b01, b11, c00, c10, c01, c11;
       ldmatrix_x4(b00, b10, b01, b11, buf.B + swizzle64_offset(br, bc));
       ldmatrix_x4(c00, c10, c01, c11, buf.B + swizzle64_offset(br, 2 + bc));
-
       const float2 sw0 = __half22float2(*reinterpret_cast<const __half2*>(&buf.sB[b_base + t4 * 2]));
       const float2 sw1 = __half22float2(*reinterpret_cast<const __half2*>(&buf.sB[b_base + 8 + t4 * 2]));
-      mma_s4_k128_fma(fa0, fa1, b00, b10, b01, b11, c00, c10, c01, c11, sx, sw0, sw1, ni2 * 2, ni2 * 2 + 1, acc);
+      const int n0 = ni2 * 2, n1 = n0 + 1;
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        std::uint32_t a0, a1, a2, a3;
+        const int ra = wm * 64 + mi * 16 + (lane & 15);
+        std::int32_t d0, d1, d2, d3, e0, e1, e2, e3;
+        ldmatrix_x4(a0, a1, a2, a3, buf.A + swizzle64_offset(ra, lane >> 4));
+        mma_s4_m16n8k64_zero(d0, d1, d2, d3, a0, a1, a2, a3, b00, b10);
+        mma_s4_m16n8k64_zero(e0, e1, e2, e3, a0, a1, a2, a3, b01, b11);
+        ldmatrix_x4(a0, a1, a2, a3, buf.A + swizzle64_offset(ra, 2 + (lane >> 4)));
+        mma_s4_m16n8k64_acc(d0, d1, d2, d3, a0, a1, a2, a3, c00, c10);
+        mma_s4_m16n8k64_acc(e0, e1, e2, e3, a0, a1, a2, a3, c01, c11);
+        const int r0 = wm * 64 + mi * 16 + gid;
+        accumulate_s4_pair(d0, d1, d2, d3, e0, e1, e2, e3, __half2float(buf.sA[r0]), __half2float(buf.sA[r0 + 8]), sw0,
+                           sw1, acc[mi][n0], acc[mi][n1]);
+      }
     }
     if (kt + 1 < num_k_tiles) cp_async_wait<0>();
     __syncthreads();
@@ -133,13 +132,6 @@ __device__ __forceinline__ void swiglu_quant_subtile(const SwiGLUQuantArgs<std::
 
 #pragma unroll 1
     for (int ks = 0; ks < 4; ++ks) {
-      std::uint32_t fa[4][4];
-#pragma unroll
-      for (int mi = 0; mi < 4; ++mi) {
-        const int r = wm * 64 + mi * 16 + (lane & 15);
-        const int c = ks * 2 + (lane >> 4);
-        ldmatrix_x4(fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], sT_ptr + swizzle128_offset(r, c));
-      }
 #pragma unroll
       for (int ni2 = 0; ni2 < 4; ++ni2) {
         const int b_base = (ni2 < 2) ? (wn * 32 + ni2 * 16) : (64 + wn * 32 + (ni2 - 2) * 16);
@@ -150,33 +142,27 @@ __device__ __forceinline__ void swiglu_quant_subtile(const SwiGLUQuantArgs<std::
         const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
 #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
-          mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3], fa[mi][0], fa[mi][1],
-                            fa[mi][2], fa[mi][3], b00, b10);
-          mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3], fa[mi][0], fa[mi][1],
-                            fa[mi][2], fa[mi][3], b01, b11);
+          std::uint32_t a0, a1, a2, a3;
+          const int r = wm * 64 + mi * 16 + (lane & 15);
+          ldmatrix_x4(a0, a1, a2, a3, sT_ptr + swizzle128_offset(r, ks * 2 + (lane >> 4)));
+          mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3], a0, a1, a2, a3, b00, b10);
+          mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3], a0, a1, a2, a3, b01, b11);
         }
       }
     }
     __syncthreads();
   }
 
-  __nv_bfloat16* sX_dst = reinterpret_cast<__nv_bfloat16*>(smem_raw + (Sub == 0 ? (2 * sizeof(StageBuf128)) : 0));
+  __nv_bfloat16* sX_dst = reinterpret_cast<__nv_bfloat16*>(smem_raw + (sub == 0 ? (2 * sizeof(StageBuf128)) : 0));
   store_swiglu_smem<64, true>(acc, sX_dst, wm, wn, gid, t4);
   __syncthreads();
 }
 
-__global__ void __launch_bounds__(kThreads, 2)
-    gemm_swiglu_quant128_kernel(SwiGLUQuantArgs<std::uint8_t> a) {
+__device__ __noinline__ void quantize_and_lora_down_128(const __nv_bfloat16* fc2_smooth,
+                                                        const __nv_bfloat16* fc2_lora_down, std::uint8_t* fc2_codes,
+                                                        __half* fc2_s_x, float* fc2_lora_t_f32, int M, int N_half,
+                                                        int fc2_s_stride, int bm, int bn_grp) {
   extern __shared__ std::uint8_t smem_raw[];
-
-  int tm = 0, tg = 0;
-  map_cta_swizzle(blockIdx.x, (a.M + kBM - 1) / kBM, a.N_half / 128, a.n_serpentine, tm, tg);
-  const int bm = tm * kBM;
-  const int bn_grp = tg * 128;
-
-  swiglu_quant_subtile<0>(a, smem_raw, bm, bn_grp);
-  swiglu_quant_subtile<1>(a, smem_raw, bm, bn_grp);
-
   const auto [tid, warp, lane, wm, wn, gid, t4] = warp_coord<1>();
 
   __nv_bfloat16* sX0 = reinterpret_cast<__nv_bfloat16*>(smem_raw + 2 * sizeof(StageBuf128));
@@ -189,15 +175,15 @@ __global__ void __launch_bounds__(kThreads, 2)
   for (int i = 0; i < 4; ++i) {
     const int idx = tid + i * kThreads;
     const int r = idx >> 3, c = (idx & 7) << 3;
-    cp_async_cg_16(&sL0[swz_bf16_64(r, c)], a.fc2_lora_down + std::size_t(r) * a.N_half + bn_grp + c, true);
-    cp_async_cg_16(&sL1[swz_bf16_64(r, c)], a.fc2_lora_down + std::size_t(r) * a.N_half + bn_grp + 64 + c, true);
+    cp_async_cg_16(&sL0[swz_bf16_64(r, c)], fc2_lora_down + std::size_t(r) * N_half + bn_grp + c, true);
+    cp_async_cg_16(&sL1[swz_bf16_64(r, c)], fc2_lora_down + std::size_t(r) * N_half + bn_grp + 64 + c, true);
   }
   cp_async_commit();
 
   const int hw = tid >> 4;
   const int t16 = tid & 15;
   float inv_sm[8];
-  load_inv_smooth(a.fc2_smooth, bn_grp + t16 * 8, inv_sm);
+  load_inv_smooth(fc2_smooth, bn_grp + t16 * 8, inv_sm);
   const __nv_bfloat16* sX_src = (t16 < 8) ? sX0 : sX1;
   const int c_x = (t16 & 7) << 3;
 
@@ -212,8 +198,8 @@ __global__ void __launch_bounds__(kThreads, 2)
     walsh_hadamard<128>(v, t16);
     __half s_h;
     const std::uint32_t pk = quantize_group_pack<128>(v, 1.f, s_h);
-    if (g_row < a.M) {
-      *reinterpret_cast<std::uint32_t*>(a.fc2_codes + std::size_t(g_row) * (a.N_half >> 1) + (bn_grp >> 1) + t16 * 4) = pk;
+    if (g_row < M) {
+      *reinterpret_cast<std::uint32_t*>(fc2_codes + std::size_t(g_row) * (N_half >> 1) + (bn_grp >> 1) + t16 * 4) = pk;
       if (t16 == 0) sSc[lr] = s_h;
     }
   }
@@ -221,8 +207,8 @@ __global__ void __launch_bounds__(kThreads, 2)
   cp_async_wait<0>();
   __syncthreads();
 
-  if (bm + tid < a.fc2_s_stride)
-    a.fc2_s_x[std::size_t(bn_grp >> 7) * a.fc2_s_stride + bm + tid] = (bm + tid < a.M) ? sSc[tid] : __float2half(0.f);
+  if (bm + tid < fc2_s_stride)
+    fc2_s_x[std::size_t(bn_grp >> 7) * fc2_s_stride + bm + tid] = (bm + tid < M) ? sSc[tid] : __float2half(0.f);
 
   const int b_r = wn * 32 + (lane & 7) + ((lane & 16) >> 1), b_c = ((lane >> 3) & 1) << 3;
 #pragma unroll 1
@@ -261,17 +247,33 @@ __global__ void __launch_bounds__(kThreads, 2)
 #pragma unroll
       for (int ni = 0; ni < 4; ++ni) {
         const int c0 = wn * 32 + ni * 8 + t4 * 2;
-        if (r0 < a.M) {
-          atomicAdd(a.fc2_lora_t_f32 + std::size_t(r0) * kRankTile + c0, lacc[mi][ni][0]);
-          atomicAdd(a.fc2_lora_t_f32 + std::size_t(r0) * kRankTile + c0 + 1, lacc[mi][ni][1]);
+        if (r0 < M) {
+          atomicAdd(fc2_lora_t_f32 + std::size_t(r0) * kRankTile + c0, lacc[mi][ni][0]);
+          atomicAdd(fc2_lora_t_f32 + std::size_t(r0) * kRankTile + c0 + 1, lacc[mi][ni][1]);
         }
-        if (r1 < a.M) {
-          atomicAdd(a.fc2_lora_t_f32 + std::size_t(r1) * kRankTile + c0, lacc[mi][ni][2]);
-          atomicAdd(a.fc2_lora_t_f32 + std::size_t(r1) * kRankTile + c0 + 1, lacc[mi][ni][3]);
+        if (r1 < M) {
+          atomicAdd(fc2_lora_t_f32 + std::size_t(r1) * kRankTile + c0, lacc[mi][ni][2]);
+          atomicAdd(fc2_lora_t_f32 + std::size_t(r1) * kRankTile + c0 + 1, lacc[mi][ni][3]);
         }
       }
     }
   }
+}
+
+__global__ void __launch_bounds__(kThreads, 2)
+    gemm_swiglu_quant128_kernel(SwiGLUQuantArgs<std::uint8_t> a) {
+  extern __shared__ std::uint8_t smem_raw[];
+
+  int tm = 0, tg = 0;
+  map_cta_swizzle(blockIdx.x, (a.M + kBM - 1) / kBM, a.N_half / 128, a.n_serpentine, tm, tg);
+  const int bm = tm * kBM;
+  const int bn_grp = tg * 128;
+
+  swiglu_quant_subtile(a, smem_raw, bm, bn_grp, 0);
+  swiglu_quant_subtile(a, smem_raw, bm, bn_grp, 1);
+
+  quantize_and_lora_down_128(a.fc2_smooth, a.fc2_lora_down, a.fc2_codes, a.fc2_s_x, a.fc2_lora_t_f32, a.M, a.N_half,
+                             a.fc2_s_stride, bm, bn_grp);
 }
 
 constexpr int kBM_SQ256 = 128;
@@ -359,7 +361,8 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
     __syncthreads();
 
 #pragma unroll 1
-    for (int kt = 0; kt < num_k_tiles; ++kt) {
+  #pragma unroll 1
+  for (int kt = 0; kt < num_k_tiles; ++kt) {
       const int st_a = kt & 1;
 
       std::uint32_t fa[4][4][4];
@@ -459,14 +462,8 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
 
     if (a.fc1_rank == kRank32 && a.lora_t != nullptr && a.lora_up != nullptr)
       w4a8::detail::add_svd_r32<true>(smem_raw, a.lora_t, a.lora_up, a.M, N, bm, bn, acc);
-    if constexpr (HasBranch) {
-#pragma unroll
-      for (int bi = 0; bi < kMaxBranches; ++bi) {
-        if (bi < a.branch_count)
-          w4a8::detail::add_lowrank_bf16<true>(smem_raw, a.branches[bi].mid, a.branches[bi].up, a.M, N,
-                                               a.branches[bi].rank, bm, bn, acc);
-      }
-    }
+    if constexpr (HasBranch)
+      w4a8::detail::add_branches_bf16<true>(smem_raw, a.branches, a.branch_count, a.M, N, bm, bn, acc);
 
     auto* sX_dst = reinterpret_cast<__nv_bfloat16*>(smem_raw + (sub_out == 0 ? sizeof(MainSmemSQ256) : 0));
     store_swiglu_smem<128, true>(acc, sX_dst, wm, wn, gid, t4);
@@ -499,7 +496,7 @@ __global__ void reduce_lora_t_r32_kernel(const float* __restrict__ partials, __n
   uint2 out;
   out.x = *reinterpret_cast<const std::uint32_t*>(&b01);
   out.y = *reinterpret_cast<const std::uint32_t*>(&b23);
-  l2::st8<l2::Evict::first>(reinterpret_cast<uint2*>(dst) + vidx, out, pol);
+  l2::store_u32x2_cs(reinterpret_cast<uint2*>(dst) + vidx, out);
 }
 
 __global__ void cast_f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int n) {
@@ -547,6 +544,7 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
                                                                                  total);
       CUDA_CHECK(cudaGetLastError());
     } else {
+      CUDA_CHECK(cudaMemsetAsync(plan.args.fc2_lora_t_f32, 0, std::size_t(rows) * kRank32 * sizeof(float), stream));
       auto launch = [&]<bool HasBr, bool EmitA>() {
         const int dev = configure_smem<gemm_swiglu_quant256_r32_kernel<HasBr, EmitA>>(int(kSwiGLUQuant256Smem));
         plan.args.n_serpentine = use_n_serpentine_swizzle(dev);
@@ -560,7 +558,7 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
         else launch.template operator()<false, false>();
       }
       CUDA_CHECK(cudaGetLastError());
-      detail::launch_reduce_lora_t_r32(plan.args.fc2_lora_t_f32, plan.lora_t, rows, plan.g_tiles, stream);
+      detail::launch_reduce_lora_t_r32(plan.args.fc2_lora_t_f32, plan.lora_t, rows, 1, stream);
     }
   }
   return plan.coded;

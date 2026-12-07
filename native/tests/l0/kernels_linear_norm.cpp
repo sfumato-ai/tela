@@ -223,6 +223,48 @@ void check_out_gate_norm_case(int total_rows, int n, int k, int chunk, Rng& rng)
   require(h_eq, name + ": updated h differs from unfused");
 }
 
+void check_swiglu_quant_case(int m, int h, int k, bool with_bias, bool emit_act, Rng& rng) {
+  const DeviceBuf<bf16> x_dev(test_gpu::rand_outlier_rows(rng, m, k, 0.5, m / 2, false));
+  const Int8DeviceWeight fc1(test_gpu::rand_uniform_f32(rng, sz(2 * h, k), 0.05), 2 * h, k);
+  const Int8DeviceWeight fc2(test_gpu::rand_uniform_f32(rng, sz(k, h), 0.05), k, h);
+  const auto bias_host = test_gpu::rand_outlier_rows(rng, 1, 2 * h, 0.05, -1, false);
+  const DeviceBuf<bf16> bias_dev(bias_host);
+  linear::Weight fc1_w = fc1.view;
+  if (with_bias) fc1_w.bias = bias_dev.ptr;
+
+  DeviceBuf<std::uint8_t> x_codes(linear::coded_bytes(linear::Format::int8, linear::Input::plain, m, k));
+  const linear::Coded cx =
+      linear::quantize(linear::Format::int8, linear::Path::base, linear::Input::plain, x_dev.ptr, m, k, x_codes.ptr, 0);
+
+  DeviceBuf<bf16> act_ref(sz(m, h)), act_got(emit_act ? sz(m, h) : 1);
+  linear::multiply_swiglu(linear::Format::int8, linear::Path::base, cx, fc1_w, act_ref.ptr, 0);
+  DeviceBuf<std::uint8_t> fc2_ref_codes(linear::coded_bytes(linear::Format::int8, linear::Input::plain, m, h));
+  const linear::Coded c_ref = linear::quantize(linear::Format::int8, linear::Path::base, linear::Input::plain,
+                                               act_ref.ptr, m, h, fc2_ref_codes.ptr, 0);
+
+  DeviceBuf<std::uint8_t> fc2_got_codes(linear::coded_bytes(linear::Format::int8, linear::Input::plain, m, h));
+  DeviceBuf<std::uint8_t> sq_ws(linear::int8::swiglu_quant_scratch_bytes(m, h));
+  const linear::Coded c_got = linear::int8::multiply_swiglu_quantize(
+      cx, fc1_w, fc2_got_codes.ptr, sq_ws.ptr, 0, emit_act ? act_got.ptr : nullptr);
+
+  DeviceBuf<bf16> y_ref(sz(m, k)), y_got(sz(m, k));
+  linear::multiply(linear::Format::int8, linear::Path::base, c_ref, fc2.view, y_ref.ptr, 0);
+  linear::multiply(linear::Format::int8, linear::Path::base, c_got, fc2.view, y_got.ptr, 0);
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  const auto yr = y_ref.download(), yg = y_got.download();
+  const auto py = test_gpu::compare_parity(yg.data(), yr.data(), yr.size());
+  const std::string name = "swiglu_quant m=" + std::to_string(m) + " h=" + std::to_string(h) + " k=" + std::to_string(k) +
+                           (with_bias ? " bias" : "") + (emit_act ? " emit" : "");
+  std::printf("  %-48s fc2 y rel_l2 %.2e, max_abs %.2e\n", name.c_str(), py.rel_l2, py.max_abs);
+  require(py.rel_l2 <= 2e-2, name + ": fused swiglu_quant fc2 output diverged from unfused");
+  if (emit_act) {
+    const auto ar = act_ref.download(), ag = act_got.download();
+    const auto pa = test_gpu::compare_parity(ag.data(), ar.data(), ar.size());
+    require(pa.rel_l2 <= 1e-5, name + ": emitted act_out diverged from multiply_swiglu");
+  }
+}
+
 }
 
 int main() {
@@ -248,6 +290,9 @@ int main() {
       check_swiglu_case(sc, rng);
     check_out_gate_norm_case(6500, 5376, 7168, 6144, rng);
     check_out_gate_norm_case(300, 5376, 7168, 256, rng);
+    check_swiglu_quant_case(1, 512, 256, false, false, rng);
+    check_swiglu_quant_case(277, 14336, 5376, false, true, rng);
+    check_swiglu_quant_case(277, 8192, 2048, true, false, rng);
     require(!check::error_of([] {
               linear::multiply_swiglu(linear::Format::bf16, linear::Path::base, {}, {}, nullptr, 0);
             }).empty(),
