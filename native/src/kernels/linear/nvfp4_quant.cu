@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace h3::linear::nvfp4 {
@@ -464,14 +465,15 @@ __global__ void __launch_bounds__(k_quant_threads)
   }
 }
 
-template <bool kHadamard16>
+template <class OutT, bool kHadamard16, bool kSmoothed>
 __global__ void __launch_bounds__(k_quant_threads)
     dequantize_weight_kernel(const std::uint8_t* __restrict__ codes, const std::uint32_t* __restrict__ packed_sfs,
-                             const float* __restrict__ scale_2, float* __restrict__ out, int cols, int s_stride) {
+                             const float* __restrict__ scale_2, const __nv_bfloat16* __restrict__ smooth_scale,
+                             OutT* __restrict__ out, int cols, int s_stride) {
   const int row = blockIdx.x, blocks_per_row = cols / k_block_elems;
   const float s2 = *scale_2;
   const std::uint8_t* row_codes = codes + std::size_t(row) * (cols >> 1);
-  float* row_out = out + std::size_t(row) * cols;
+  OutT* row_out = out + std::size_t(row) * cols;
 
   for (int b = threadIdx.x; b < blocks_per_row; b += k_quant_threads) {
     const std::uint32_t sf_word = packed_sfs[std::size_t(b >> 2) * s_stride + row];
@@ -488,9 +490,31 @@ __global__ void __launch_bounds__(k_quant_threads)
       v[8 + 2 * j + 1] = decode_e2m1(unpack_e2m1_hi(b1)) * eff;
     }
     if constexpr (kHadamard16) hadamard16(v);
-    auto* dst4 = reinterpret_cast<float4*>(row_out + std::size_t(b) * k_block_elems);
+    if constexpr (kSmoothed) {
+      const int col = b * k_block_elems;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) dst4[i] = make_float4(v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
+      for (int h = 0; h < 2; ++h) {
+        float s[8];
+        unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col + h * 8)), s);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) v[h * 8 + j] /= s[j];
+      }
+    }
+    if constexpr (std::is_same_v<OutT, float>) {
+      auto* dst4 = reinterpret_cast<float4*>(row_out + std::size_t(b) * k_block_elems);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) dst4[i] = make_float4(v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
+    } else {
+      auto* dst = reinterpret_cast<uint4*>(row_out + std::size_t(b) * k_block_elems);
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        uint4 out_v;
+        auto* op = reinterpret_cast<__nv_bfloat162*>(&out_v);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) op[k] = __floats2bfloat162_rn(v[h * 8 + 2 * k], v[h * 8 + 2 * k + 1]);
+        dst[h] = out_v;
+      }
+    }
   }
 }
 
@@ -1085,8 +1109,24 @@ void dequantize_weight(const Weight& w, float* out, cudaStream_t stream) {
   const auto* codes = static_cast<const std::uint8_t*>(w.codes);
   const auto* bs_u32 = reinterpret_cast<const std::uint32_t*>(w.block_scale);
   dispatch_bool(w.hadamard == k_block_elems, [&]<bool H16>() {
-    dequantize_weight_kernel<H16><<<w.rows, k_quant_threads, 0, stream>>>(
-        codes, bs_u32, w.scale, out, w.cols, scale_row_stride(w.rows));
+    dequantize_weight_kernel<float, H16, false><<<w.rows, k_quant_threads, 0, stream>>>(
+        codes, bs_u32, w.scale, nullptr, out, w.cols, scale_row_stride(w.rows));
+  });
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void dequantize_weight(const Weight& w, __nv_bfloat16* out, cudaStream_t stream, bool apply_smooth) {
+  validate_weight(w, out, "nvfp4 dequantize_weight");
+  const bool smoothed = apply_smooth && w.smooth_scale != nullptr;
+  if (smoothed && !is_aligned_16(w.smooth_scale))
+    throw std::invalid_argument("nvfp4 dequantize_weight: smooth_scale must be 16-byte aligned");
+  const auto* codes = static_cast<const std::uint8_t*>(w.codes);
+  const auto* bs_u32 = reinterpret_cast<const std::uint32_t*>(w.block_scale);
+  dispatch_bool(w.hadamard == k_block_elems, [&]<bool H16>() {
+    dispatch_bool(smoothed, [&]<bool Sm>() {
+      dequantize_weight_kernel<__nv_bfloat16, H16, Sm><<<w.rows, k_quant_threads, 0, stream>>>(
+          codes, bs_u32, w.scale, w.smooth_scale, out, w.cols, scale_row_stride(w.rows));
+    });
   });
   CUDA_CHECK(cudaGetLastError());
 }

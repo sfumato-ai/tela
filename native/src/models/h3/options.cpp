@@ -431,10 +431,12 @@ std::filesystem::path find_default_checkpoint(std::span<const parse::ModelRoot> 
 }
 
 std::filesystem::path find_default_text_encoder(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4) {
-  static constexpr std::string_view k_order[5] = {
+  static constexpr std::string_view k_blackwell_order[5] = {
       k_text_nvfp4_awq_file, k_text_nvfp4_file, k_text_w4a8_file, k_text_int8_file, k_text_bf16_file};
-  const auto order = prefer_nvfp4 ? std::span<const std::string_view>(k_order)
-                                  : std::span<const std::string_view>(k_order).subspan(2);
+  static constexpr std::string_view k_fallback_order[5] = {
+      k_text_w4a8_file, k_text_int8_file, k_text_nvfp4_awq_file, k_text_nvfp4_file, k_text_bf16_file};
+  const auto order = prefer_nvfp4 ? std::span<const std::string_view>(k_blackwell_order)
+                                  : std::span<const std::string_view>(k_fallback_order);
   const auto hit = parse::find_first_file(roots, "text_encoders", order);
   return hit.empty() ? std::filesystem::path(k_text_int8_file) : hit;
 }
@@ -450,12 +452,7 @@ text_encoder::WeightPrecision resolve_text_precision(const Options& options, boo
       return options.text_precision;
     }
     if (text_encoder::is_nvfp4_checkpoint(*st)) {
-      if (!has_fp4) {
-        throw std::runtime_error(
-            options.text_encoder.string() +
-            ": NVFP4 text encoder requires Blackwell (sm_120+); use a W4A8 or INT8 checkpoint on this GPU");
-      }
-      return text_encoder::WeightPrecision::nvfp4a8;
+      return has_fp4 ? text_encoder::WeightPrecision::nvfp4a8 : text_encoder::WeightPrecision::nvfp4;
     }
     if (text_encoder::is_w4a8_checkpoint(*st)) return text_encoder::WeightPrecision::w4a8;
     return text_encoder::WeightPrecision::int8;
@@ -580,12 +577,6 @@ gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {
     throw std::runtime_error("vae-video-dec=int4 is unsupported on compute capability " +
                              std::to_string(facts.cc / 10) + "." + std::to_string(facts.cc % 10) +
                              " (s4x4 MMA removed on sm_90+); use --quant vae-video-dec=int8");
-  }
-  if (text_encoder::is_nvfp4_precision(options.text_precision) &&
-      !gpu::supported(linear::Format::nvfp4, linear::Path::base, facts)) {
-    throw std::runtime_error("text=nvfp4 requires Blackwell (sm_120+); got compute capability " +
-                             std::to_string(facts.cc / 10) + "." + std::to_string(facts.cc % 10) +
-                             "; use --quant text=w4a8, --quant text=int8, or --quant text=int4");
   }
   gpu::Overrides overrides = options.overrides;
   if (!overrides.weights) {

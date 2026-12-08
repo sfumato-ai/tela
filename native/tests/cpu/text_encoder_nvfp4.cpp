@@ -121,8 +121,12 @@ void test_nvfp4_layout() {
   const std::size_t vram_w4 = te::estimate_vram_bytes(te::WeightPrecision::int4, 512, 0, 0, std::size_t(24) << 30, false);
   const std::size_t vram_nvfp4 =
       te::estimate_vram_bytes(te::WeightPrecision::nvfp4, 512, 0, 0, std::size_t(24) << 30, false);
-  require(vram_nvfp4 < vram_w4, "nvfp4 peak VRAM estimate must be smaller than int4 (no 262 MB unpack scratch)");
-  std::printf("  [PASS] layout: nvfp4_slot=%.2f MiB (int8=%.2f MiB) est_vram_nvfp4=%.1f MiB (< int4 %.1f MiB)\n",
+  if (gpu::has_fp4_device(0)) {
+    require(vram_nvfp4 < vram_w4, "sm120 nvfp4 peak VRAM estimate must be smaller than int4 (no unpack scratch)");
+  } else {
+    require(vram_nvfp4 > vram_w4, "non-Blackwell nvfp4 peak VRAM estimate must include BF16 dequant scratch");
+  }
+  std::printf("  [PASS] layout: nvfp4_slot=%.2f MiB (int8=%.2f MiB) est_vram_nvfp4=%.1f MiB (int4=%.1f MiB)\n",
               double(nvfp4_slot) / 1048576.0, double(int8_slot) / 1048576.0, double(vram_nvfp4) / 1048576.0,
               double(vram_w4) / 1048576.0);
 }
@@ -339,7 +343,7 @@ void test_comfy_nvfp4_transforms() {
   std::printf("  [PASS] comfy NVFP4 transforms (hi_first swap + SWIZZLE_32_4_4 repack + split rescale + pre_scale)\n");
 }
 
-void test_sm120_profile_gate() {
+void test_nvfp4_profile_gate() {
   const gpu::Facts sm86{.cc = 86, .sms = 82, .l2 = 6 << 20, .smem = 100 << 10, .vram = std::size_t(24) << 30};
   const gpu::Facts sm89{.cc = 89, .sms = 128, .l2 = 72 << 20, .smem = 100 << 10, .vram = std::size_t(24) << 30, .has_fp8 = true};
   const gpu::Facts sm120{.cc = 120, .sms = 170, .l2 = 96 << 20, .smem = 100 << 10, .vram = std::size_t(32) << 30, .has_fp8 = true, .has_fp4 = true};
@@ -347,18 +351,9 @@ void test_sm120_profile_gate() {
   for (const std::string_view q : {"quant=text=nvfp4", "quant=text=nvfp4a8"}) {
     const std::string_view pair[1] = {q};
     const model::Options opts = model::parse(pair);
-    for (const gpu::Facts& f : {sm86, sm89}) {
-      bool threw = false;
-      try {
-        (void)model::pick_profile(f, opts);
-      } catch (const std::runtime_error&) {
-        threw = true;
-      }
-      require(threw, "text=nvfp4 must be rejected on sm < 120");
-    }
-    (void)model::pick_profile(sm120, opts);
+    for (const gpu::Facts& f : {sm86, sm89, sm120}) (void)model::pick_profile(f, opts);
   }
-  std::printf("  [PASS] sm_120 gate rejects sm_86/sm_89 and accepts sm_120\n");
+  std::printf("  [PASS] text=nvfp4/nvfp4a8 accepted on sm_86, sm_89, and sm_120\n");
 }
 
 void test_auto_text_encoder_selection() {
@@ -380,21 +375,28 @@ void test_auto_text_encoder_selection() {
   require(model::find_default_text_encoder(dir.path, true) == p_bf16, "sm120 picks bf16 when only bf16 exists");
   require(model::find_default_text_encoder(dir.path, false) == p_bf16, "non-sm120 picks bf16 when only bf16 exists");
 
-  write_probe_ckpt(p_i8, ProbeKind::int8);
-  require(model::find_default_text_encoder(dir.path, true) == p_i8, "sm120 prefers int8 over bf16");
-  require(model::find_default_text_encoder(dir.path, false) == p_i8, "non-sm120 prefers int8 over bf16");
-
-  write_probe_ckpt(p_w4, ProbeKind::w4a8);
-  require(model::find_default_text_encoder(dir.path, true) == p_w4, "sm120 prefers int4/w4a8 over int8");
-  require(model::find_default_text_encoder(dir.path, false) == p_w4, "non-sm120 prefers int4/w4a8 over int8");
-
   write_probe_ckpt(p_fp4, ProbeKind::nvfp4_native);
-  require(model::find_default_text_encoder(dir.path, true) == p_fp4, "sm120 prefers nvfp4 over int4/w4a8");
-  require(model::find_default_text_encoder(dir.path, false) == p_w4, "non-sm120 skips nvfp4");
+  require(model::find_default_text_encoder(dir.path, true) == p_fp4, "sm120 prefers nvfp4 over bf16");
+  require(model::find_default_text_encoder(dir.path, false) == p_fp4, "non-sm120 falls back to nvfp4 over bf16");
 
   write_probe_ckpt(p_awq, ProbeKind::nvfp4_comfy);
   require(model::find_default_text_encoder(dir.path, true) == p_awq, "sm120 prefers nvfp4_awq over nvfp4");
-  require(model::find_default_text_encoder(dir.path, false) == p_w4, "non-sm120 skips nvfp4_awq");
+  require(model::find_default_text_encoder(dir.path, false) == p_awq, "non-sm120 prefers nvfp4_awq over nvfp4");
+
+  write_probe_ckpt(p_i8, ProbeKind::int8);
+  require(model::find_default_text_encoder(dir.path, true) == p_awq, "sm120 prefers nvfp4_awq over int8");
+  require(model::find_default_text_encoder(dir.path, false) == p_i8, "non-sm120 prefers native int8 over nvfp4_awq");
+
+  write_probe_ckpt(p_w4, ProbeKind::w4a8);
+  require(model::find_default_text_encoder(dir.path, true) == p_awq, "sm120 prefers nvfp4_awq over w4a8");
+  require(model::find_default_text_encoder(dir.path, false) == p_w4, "non-sm120 prefers w4a8 over int8 and nvfp4_awq");
+
+  TempDir awq_only("tela_test_qwen3vl_awq_only");
+  fs::create_directories(awq_only.path / "text_encoders");
+  const fs::path only_awq = awq_only.path / "text_encoders" / model::k_text_nvfp4_awq_file;
+  write_probe_ckpt(only_awq, ProbeKind::nvfp4_comfy);
+  require(model::find_default_text_encoder(awq_only.path, false) == only_awq,
+          "non-sm120 selects nvfp4_awq when w4a8 and int8 are absent");
 
   const fs::path root_tela = dir.path / "root_tela";
   const fs::path root_comfy = dir.path / "root_comfy";
@@ -416,16 +418,13 @@ void test_auto_text_encoder_selection() {
   opts.text_encoder = p_awq;
   require(model::resolve_text_precision(opts, true) == te::WeightPrecision::nvfp4a8,
           "auto-detect comfy nvfp4 on sm120 defaults to nvfp4a8");
+  require(model::resolve_text_precision(opts, false) == te::WeightPrecision::nvfp4,
+          "auto-detect comfy nvfp4 on non-sm120 resolves to nvfp4 BF16 fallback");
   opts.text_encoder = p_fp4;
   require(model::resolve_text_precision(opts, true) == te::WeightPrecision::nvfp4a8,
           "auto-detect native nvfp4 on sm120 defaults to nvfp4a8");
-  bool rejected_non_sm120 = false;
-  try {
-    (void)model::resolve_text_precision(opts, false);
-  } catch (const std::runtime_error&) {
-    rejected_non_sm120 = true;
-  }
-  require(rejected_non_sm120, "auto-detect nvfp4 must reject non-sm120");
+  require(model::resolve_text_precision(opts, false) == te::WeightPrecision::nvfp4,
+          "auto-detect native nvfp4 on non-sm120 resolves to nvfp4 BF16 fallback");
   opts.text_encoder = p_w4;
   require(model::resolve_text_precision(opts, true) == te::WeightPrecision::w4a8, "auto-detect w4a8 on sm120");
   require(model::resolve_text_precision(opts, false) == te::WeightPrecision::w4a8, "auto-detect w4a8 on non-sm120");
@@ -452,7 +451,7 @@ int main() {
   test_int8_embed_tokens();
   test_comfy_nvfp4_transforms();
   test_auto_text_encoder_selection();
-  test_sm120_profile_gate();
+  test_nvfp4_profile_gate();
   std::printf("PASS\n");
   return 0;
 }
