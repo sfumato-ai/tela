@@ -49,7 +49,7 @@ struct ImageArtifact {
 };
 
 enum class VideoJobStatus : std::uint8_t { queued, in_progress, completed, failed };
-enum class DeleteResult : std::uint8_t { deleted, not_found, conflict };
+enum class DeleteResult : std::uint8_t { ok, not_found, conflict };
 struct ArtifactLookup { enum class Status : std::uint8_t { ok, not_found, not_ready } status = Status::not_found; std::shared_ptr<ArtifactFile> file; };
 
 struct VideoRecord {

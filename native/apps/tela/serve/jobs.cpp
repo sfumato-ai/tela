@@ -173,7 +173,7 @@ DeleteResult serve_detail::ServerCore::delete_video(const std::string& id) {
   }
   if (trigger_cancel) backend.cancel();
   events_cv.notify_all();
-  return DeleteResult::deleted;
+  return DeleteResult::ok;
 }
 
 void serve_detail::ServerCore::handle_video_events(httplib::Response& res, std::string_view id) {

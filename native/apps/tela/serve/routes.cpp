@@ -725,7 +725,7 @@ void serve_detail::ServerCore::register_routes() {
       if (p.starts_with("/v1/videos/") && !p.ends_with("/content") && !p.ends_with("/events")) {
         const std::string id(std::string_view(p).substr(11));
         switch (delete_video(id)) {
-          case DeleteResult::deleted:   send_json(res, 200, {{"id", id}, {"object", "video.deleted"}, {"deleted", true}}); break;
+          case DeleteResult::ok:        send_json(res, 200, {{"id", id}, {"object", "video.deleted"}, {"deleted", true}}); break;
           case DeleteResult::not_found: send_json(res, 404, openai_error(404, "video job not found: " + id, "id")); break;
           case DeleteResult::conflict:  send_json(res, 409, openai_error(409, "cannot delete a video job while in_progress", "id")); break;
         }
