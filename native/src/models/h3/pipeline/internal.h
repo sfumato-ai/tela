@@ -82,6 +82,31 @@ void encode_canvas(const model::Options& opts, model::Model& model, engine::Code
                    CanvasState& canvas, cudaStream_t stream, engine::RenderResult& out);
 void composite_canvas(const CanvasState& canvas, const engine::MaskSpec& mask, engine::Decoded& decoded);
 
+enum class WeightAction : std::uint8_t { keep, rebranch, reload_same_device, reload_new_device };
+enum class CodecAction : std::uint8_t { keep, reconfigure_preload, reset };
+
+struct ConfigurePlan {
+  bool first_configure = false, had_prev_branches = false;
+  WeightAction weights = WeightAction::keep;
+  CodecAction codecs = CodecAction::keep;
+  bool reopen_plan = false, reload_ref_lora = false, reset_cache = false;
+  std::filesystem::path effective_image_vae;
+  bool reloads_weights() const noexcept {
+    return weights == WeightAction::reload_same_device || weights == WeightAction::reload_new_device;
+  }
+};
+
+struct ConfigureSnapshot {
+  bool configured = false, is_ready = false, has_audio = false;
+  model::HeadKind head_kind = model::HeadKind::plain;
+  gpu::Precision precision{};
+  const model::Options* options = nullptr;
+};
+
+ConfigurePlan plan_configure(const ConfigureSnapshot& cur, const model::Options& next,
+                             const gpu::Precision& next_precision, const std::vector<lora::File>& cur_eff,
+                             const std::vector<lora::File>& next_eff);
+
 void check_inputs(const h3_inputs& in);
 void resolve_inputs(const model::Options& opts, const model::Model& model, RenderState& s);
 void run_conditioning_and_pack(const model::Options& opts, model::Model& model, engine::Codecs& codecs,

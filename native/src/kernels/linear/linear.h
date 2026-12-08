@@ -164,6 +164,12 @@ void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t st
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 
+inline std::size_t swiglu_quant_scratch_bytes(int rows, int h, int group, int rank) {
+  if (rows <= 0 || h <= 0 || rank <= 0) return 0;
+  const std::size_t splits = (group == 256 && rank == 32) ? std::size_t(h / 256) : std::size_t(1);
+  return splits * std::size_t(rows) * std::size_t(rank) * sizeof(float);
+}
+
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& fc2, void* fc2_codes_mem,
                                void* scratch_f32, cudaStream_t stream,
                                const SwiGLUBranch* branches = nullptr, int branch_count = 0,

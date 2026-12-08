@@ -3,6 +3,7 @@
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "kernels/linear/nvfp4_format.h"
+#include "models/h3/pipeline/internal.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "serve.h"
 
@@ -477,6 +478,42 @@ void test_p1_5_serve_async_default_model() {
   server.stop();
 }
 
+void test_p2_1_pdd_branch_preserves_image_vae() {
+  const check::ScratchDir tmp("reg_v0518_p21");
+  const fs::path ckpt = tmp.dir / "base.safetensors";
+  const fs::path vae = tmp.dir / "image_vae.safetensors";
+  const fs::path lora_a = tmp.dir / "branch_a.safetensors";
+  const fs::path lora_b = tmp.dir / "branch_b.safetensors";
+  for (const fs::path& p : {ckpt, vae, lora_a, lora_b}) std::ofstream(p, std::ios::binary) << "stub";
+
+  model::Options cur{};
+  cur.checkpoint = ckpt;
+  cur.image_vae = vae;
+  cur.has_explicit_image_vae = false;
+  cur.loras = {lora::File{.path = lora_a, .strength = 1.f, .apply = lora::Apply::branch}};
+
+  model::Options next = cur;
+  next.image_vae = "auto";
+  next.has_explicit_image_vae = false;
+  next.loras = {lora::File{.path = lora_b, .strength = 0.8f, .apply = lora::Apply::branch}};
+
+  const gpu::Precision prec{.weights = linear::Format::int8, .linear = linear::Path::base};
+  const models::h3::ConfigureSnapshot snap{
+      .configured = true,
+      .is_ready = true,
+      .has_audio = false,
+      .head_kind = model::HeadKind::pdd,
+      .precision = prec,
+      .options = &cur,
+  };
+  const models::h3::ConfigurePlan plan = models::h3::plan_configure(snap, next, prec, cur.loras, next.loras);
+  require(plan.weights == models::h3::WeightAction::rebranch, "P2-1: swapping :branch LoRA must select rebranch");
+  require(plan.effective_image_vae == vae,
+          "P2-1: PDD :branch swap with image_vae=auto must preserve resolved image_vae instead of resetting to auto");
+  require(plan.codecs == models::h3::CodecAction::keep, "P2-1: PDD :branch swap must not reset codecs");
+  require(!plan.reset_cache, "P2-1: PDD :branch swap must preserve conditioning cache");
+}
+
 }
 
 int main() {
@@ -487,5 +524,6 @@ int main() {
     test_p1_3_dit_spill_decision();
     test_p1_4_cli_seconds();
     test_p1_5_serve_async_default_model();
+    test_p2_1_pdd_branch_preserves_image_vae();
   });
 }

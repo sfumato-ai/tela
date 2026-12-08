@@ -462,7 +462,8 @@ __device__ __forceinline__ void epilogue_lora_down_r32(const __nv_bfloat16* sX0,
       }
     }
   }
-  float* part_base = fc2_lora_t_f32;
+  float* part_base = fc2_lora_t_f32 + std::size_t(tg) * std::size_t(M) * kR32;
+  const std::uint64_t st_pol = l2::policy<l2::Evict::first>();
 #pragma unroll
   for (int mi = 0; mi < 2; ++mi) {
     const int r0 = bm + lwm * 32 + mi * 16 + gid, r1 = r0 + 8;
@@ -470,12 +471,14 @@ __device__ __forceinline__ void epilogue_lora_down_r32(const __nv_bfloat16* sX0,
     for (int ni = 0; ni < 2; ++ni) {
       const int c0 = lwn * 16 + ni * 8 + t4 * 2;
       if (r0 < M) {
-        atomicAdd(part_base + std::size_t(r0) * kR32 + c0, lacc[mi][ni][0]);
-        atomicAdd(part_base + std::size_t(r0) * kR32 + c0 + 1, lacc[mi][ni][1]);
+        l2::st8<l2::Evict::first>(part_base + std::size_t(r0) * kR32 + c0,
+                                  make_uint2(__float_as_uint(lacc[mi][ni][0]), __float_as_uint(lacc[mi][ni][1])),
+                                  st_pol);
       }
       if (r1 < M) {
-        atomicAdd(part_base + std::size_t(r1) * kR32 + c0, lacc[mi][ni][2]);
-        atomicAdd(part_base + std::size_t(r1) * kR32 + c0 + 1, lacc[mi][ni][3]);
+        l2::st8<l2::Evict::first>(part_base + std::size_t(r1) * kR32 + c0,
+                                  make_uint2(__float_as_uint(lacc[mi][ni][2]), __float_as_uint(lacc[mi][ni][3])),
+                                  st_pol);
       }
     }
   }

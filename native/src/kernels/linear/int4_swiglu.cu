@@ -544,7 +544,6 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
                                                                                  total);
       CUDA_CHECK(cudaGetLastError());
     } else {
-      CUDA_CHECK(cudaMemsetAsync(plan.args.fc2_lora_t_f32, 0, std::size_t(rows) * kRank32 * sizeof(float), stream));
       auto launch = [&]<bool HasBr, bool EmitA>() {
         const int dev = configure_smem<gemm_swiglu_quant256_r32_kernel<HasBr, EmitA>>(int(kSwiGLUQuant256Smem));
         plan.args.n_serpentine = use_n_serpentine_swizzle(dev);
@@ -558,7 +557,7 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
         else launch.template operator()<false, false>();
       }
       CUDA_CHECK(cudaGetLastError());
-      detail::launch_reduce_lora_t_r32(plan.args.fc2_lora_t_f32, plan.lora_t, rows, 1, stream);
+      detail::launch_reduce_lora_t_r32(plan.args.fc2_lora_t_f32, plan.lora_t, rows, plan.g_tiles, stream);
     }
   }
   return plan.coded;

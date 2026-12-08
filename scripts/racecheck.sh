@@ -65,6 +65,8 @@ TESTS=(
   "test_lora_row_offset"
   "test_basis_head"
   "test_nvfp4_bf16_dequant"
+  "test_kernels_hessian_gptq"
+  "test_model_branch_heap"
   "test_kernels_linear_nvfp4"
   "test_kernels_attn_fp4"
 )
