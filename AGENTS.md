@@ -33,6 +33,7 @@ ctest --test-dir build --output-on-failure -L cpu          # CPU unit & concurre
 
 ## Code, Test & Benchmark Discipline
 
+- **When in doubt, check prior art:** Before inventing a custom pattern for model architecture, tokenization, quantization, memory/KV layout, or serving, check how **Hugging Face `transformers`**, **`llama.cpp`**, or **`vLLM`** solve the same problem.
 - **Cold pre-code audit:** Read actual current code paths, defaults, and callers before editing — never trust stale summaries.
 - **Production shapes & unhappy paths:** Register-audit and benchmark at full production shapes (`0` hot spills); test wide-dynamic-range / partial-warp inputs, corrupt caches, concurrent writers, live reloads, and unsupported-hardware errors from a clean build.
 - **Apples-to-apples benchmarks only:** Identical task, inputs, resolution, frame count, attention/quant mode, cache state, and measured hardware — zero mixed workloads or unmeasured bars.
