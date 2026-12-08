@@ -1,0 +1,130 @@
+#pragma once
+
+#include "cli.h"
+#include "serve.h"
+
+#include <httplib.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace h3::cli {
+
+namespace serve_detail {
+
+using Clock = std::chrono::steady_clock;
+
+struct ArtifactFile {
+  std::filesystem::path path;
+  std::uint64_t bytes = 0;
+  ArtifactFile() = default;
+  explicit ArtifactFile(std::filesystem::path p, std::uint64_t sz = 0) : path(std::move(p)), bytes(sz) {}
+  ~ArtifactFile() noexcept {
+    if (!path.empty()) {
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+    }
+  }
+  ArtifactFile(const ArtifactFile&) = delete;
+  ArtifactFile& operator=(const ArtifactFile&) = delete;
+};
+
+struct ImageArtifact {
+  std::shared_ptr<ArtifactFile> file;
+  std::string content_type;
+};
+
+enum class VideoJobStatus : std::uint8_t { queued, in_progress, completed, failed };
+
+struct VideoRecord {
+  std::string id, model, size_label;
+  VideoJobStatus status = VideoJobStatus::queued;
+  int progress = 0;
+  std::uint64_t version = 0;
+  std::int64_t created_at = 0;
+  std::optional<std::int64_t> completed_at, expires_at;
+  std::optional<std::string> remixed_from_video_id, error;
+  Clock::time_point started_tp{}, ended_tp{};
+  bool has_started = false, has_ended = false, cancelled = false;
+  RenderSpec spec;
+  std::optional<RenderResult> result;
+  std::shared_ptr<ArtifactFile> artifact;
+  std::filesystem::path output_path;
+  ScopedTempFiles temp_inputs;
+};
+
+inline double since_ms(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
+nlohmann::json openai_error(int status, const std::string& message, std::optional<std::string> param = std::nullopt,
+                            std::optional<std::string> code = std::nullopt);
+void send_json(httplib::Response& res, int status, const nlohmann::json& body);
+
+struct ServerCore {
+  RenderBackend backend;
+  std::string bind_host;
+  int bound_port = 0, max_workers = 32;
+  std::filesystem::path work_dir;
+  bool owns_work_dir = false;
+
+  httplib::Server http;
+  std::mutex stop_mu;
+  std::condition_variable stop_cv;
+  bool stopped = false;
+  std::thread listen_thread;
+
+  std::atomic<bool> ready{true}, draining{false};
+  std::atomic<std::uint64_t> seq{0}, renders{0}, requests_total{0};
+
+  std::mutex jobs_mu;
+  std::condition_variable jobs_cv, events_cv;
+  bool worker_stop = false;
+  std::map<std::string, std::shared_ptr<serve_detail::VideoRecord>> jobs;
+  std::deque<std::string> job_order, queue;
+  std::thread worker;
+
+  std::mutex img_mu;
+  std::map<std::string, serve_detail::ImageArtifact> images;
+  std::deque<std::string> image_order;
+
+  ServerCore(RenderBackend b, std::string h, int p, int workers);
+  ~ServerCore() noexcept;
+
+  void start_bg();
+  void stop() noexcept;
+  void register_routes();
+
+  std::pair<int, int> count_active_jobs();
+  bool evict_one_finished_locked();
+  void reap_expired_locked();
+  std::optional<nlohmann::json> enqueue_video(const std::shared_ptr<serve_detail::VideoRecord>& rec);
+  std::vector<nlohmann::json> list_videos(bool asc);
+  std::optional<nlohmann::json> get_video_json(const std::string& id);
+  std::shared_ptr<serve_detail::ArtifactFile> get_video_artifact(const std::string& id, bool& not_found, bool& not_ready);
+  bool delete_video(const std::string& id, bool& not_found, bool& conflict);
+  void handle_video_events(httplib::Response& res, std::string_view id);
+  void store_image_artifact(const std::string& id, std::shared_ptr<serve_detail::ArtifactFile> file, std::string content_type);
+  std::optional<serve_detail::ImageArtifact> find_image_artifact(const std::string& id);
+  void run_video_worker();
+  void stop_worker() noexcept;
+};
+
+}
+
+struct HttpServer::Impl : serve_detail::ServerCore {
+  using ServerCore::ServerCore;
+};
+
+}

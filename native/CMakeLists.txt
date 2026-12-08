@@ -108,7 +108,26 @@ function(h3_library name)
   h3_apply_warnings(${name})
 endfunction()
 
-h3_library(h3_core src/core/*.cpp src/core/*.cu)
+set(_h3_os_sources
+  src/core/os/mem.cpp
+  src/core/os/proc.cpp
+  src/core/os/term.cpp
+  src/core/os/fs.cpp
+)
+
+add_library(h3_core STATIC
+  src/core/arena.cpp
+  src/core/check.cpp
+  src/core/heap.cpp
+  src/core/log.cpp
+  ${_h3_os_sources}
+  src/core/perf.cpp
+  src/core/pinned_uploader.cpp
+  src/core/ring.cpp
+  src/core/safetensors.cpp
+  src/core/spill_file.cpp
+)
+h3_apply_warnings(h3_core)
 target_include_directories(h3_core PUBLIC src include)
 target_include_directories(h3_core SYSTEM PRIVATE third_party)
 target_link_libraries(h3_core PUBLIC CUDA::cudart)
@@ -334,7 +353,7 @@ endif()
 
 add_library(tela_w4a4 SHARED
   src/core/check.cpp
-  src/core/os.cpp
+  ${_h3_os_sources}
   src/kernels/linear/int4_quant.cu
   src/kernels/linear/int4_gemm.cu
   src/kernels/linear/w4a8_gemm.cu
@@ -360,13 +379,19 @@ if(UNIX AND NOT APPLE)
   set_target_properties(tela_w4a4 PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
 endif()
 
+set(_h3_serve_sources
+  apps/tela/serve/jobs.cpp
+  apps/tela/serve/routes.cpp
+  apps/tela/serve/http.cpp
+)
+
 add_executable(h3-cli
   apps/tela/main.cpp
   apps/tela/render_spec.cpp
   apps/tela/render.cpp
   apps/tela/quantize.cpp
   apps/tela/refmod.cpp
-  apps/tela/serve.cpp
+  ${_h3_serve_sources}
   apps/tela/preview.cpp
 )
 set_target_properties(h3-cli PROPERTIES OUTPUT_NAME tela)
@@ -462,10 +487,10 @@ if(H3_TESTS)
   h3_add_test(cpu audio_vae_resample tests/cpu/audio_vae_resample.cpp h3_audio_vae)
   h3_add_test(cpu bench_samples tests/cpu/bench_samples.cpp)
   h3_add_test(cpu cli_combinations tests/cpu/cli_combinations.cpp h3_engine httplib::httplib)
-  target_sources(test_cli_combinations PRIVATE apps/tela/render_spec.cpp apps/tela/serve.cpp)
+  target_sources(test_cli_combinations PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
   add_dependencies(test_cli_combinations h3-cli)
   h3_add_test(cpu concurrency tests/cpu/concurrency.cpp h3_engine httplib::httplib)
-  target_sources(test_concurrency PRIVATE apps/tela/render_spec.cpp apps/tela/serve.cpp apps/tela/preview.cpp)
+  target_sources(test_concurrency PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources} apps/tela/preview.cpp)
   h3_add_test(cpu core_arena tests/cpu/core_arena.cpp h3_core)
   h3_add_test(cpu core_duty tests/cpu/core_duty.cpp h3_core)
   h3_add_test(cpu core_oom_report tests/cpu/core_oom_report.cpp h3_core)
@@ -482,7 +507,7 @@ if(H3_TESTS)
   h3_add_test(cpu engine_geometry tests/cpu/engine_geometry.cpp h3_engine)
   h3_add_test(cpu engine_inpaint tests/cpu/engine_inpaint.cpp h3_engine)
   h3_add_test(cpu engine_interactions tests/cpu/engine_interactions.cpp h3_engine httplib::httplib)
-  target_sources(test_engine_interactions PRIVATE apps/tela/render_spec.cpp apps/tela/serve.cpp)
+  target_sources(test_engine_interactions PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
   h3_add_test(cpu engine_media tests/cpu/engine_media.cpp h3_engine_util)
   h3_add_test(cpu engine_modalities_samplers tests/cpu/engine_modalities_samplers.cpp h3_engine)
   h3_add_test(cpu engine_options tests/cpu/engine_options.cpp h3_engine)
@@ -498,7 +523,7 @@ if(H3_TESTS)
   h3_add_test(cpu engine_registry tests/cpu/engine_registry.cpp h3_engine)
   h3_add_test(cpu engine_request tests/cpu/engine_request.cpp h3_engine)
   h3_add_test(cpu engine_serve tests/cpu/engine_serve.cpp h3_engine httplib::httplib)
-  target_sources(test_engine_serve PRIVATE apps/tela/render_spec.cpp apps/tela/serve.cpp)
+  target_sources(test_engine_serve PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
   h3_add_test(cpu engine_switch_cpu tests/cpu/engine_switch_cpu.cpp h3_engine_util)
   h3_add_test(cpu gpu_dram_peak tests/cpu/gpu_dram_peak.cpp h3_gpu)
   h3_add_test(cpu gpu_pick tests/cpu/gpu_pick.cpp h3_gpu h3_engine)
