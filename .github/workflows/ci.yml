@@ -10,6 +10,32 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-latest
+    outputs:
+      native: ${{ steps.filter.outputs.native }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD)
+          echo "Changed files:"
+          echo "$changed"
+          if echo "$changed" | grep -qE '^(native/|scripts/|\.github/workflows/ci\.yml$)'; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "native=false" >> "$GITHUB_OUTPUT"
+          fi
+
   lint:
     name: Static Lint (perf_lint + style_scan)
     runs-on: ubuntu-latest
@@ -24,6 +50,8 @@ jobs:
 
   linux-cpu-tests:
     name: Linux CPU Tests (sm_86 Release)
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -84,6 +112,8 @@ jobs:
 
   linux-cpu-asan:
     name: Linux CPU Tests (ASan + UBSan)
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -160,6 +190,8 @@ jobs:
 
   linux-cpu-tsan:
     name: Linux CPU Tests (TSan)
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -230,6 +262,8 @@ jobs:
 
   windows-cpu-tests:
     name: Windows CPU Tests (MSVC + sm_86 Release)
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
