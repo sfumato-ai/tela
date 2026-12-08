@@ -26,6 +26,43 @@ Do not accept messy code merely because it works. Always prioritize structural s
 6. **Canonical layer & helper reuse:** Keep logic in the layer that owns the concept; never leak feature logic into shared paths. Never copy-paste CUDA or host primitives (`block_reduce`, `carve_layer`, `multiply_gate`, `from_f32`, `pcg32`) across files — put ONE verified copy in its canonical owner (`kernels/common/`, `core/`, `models/common/`).
 7. **Atomic plan-then-commit updates & clean concurrency:** Never mutate live engine/pipeline state across a sequence of fallible calls patched with hand-rolled `catch (...)` rollback. Build a typed plan (`ConfigurePlan`), load only newly built/rebuilt deltas into a local staging struct (or build a new state object for cheap state), and commit inside a `noexcept` commit step (`std::swap`/move) so unchanged move-only GPU weights survive without duplication. Exception: a full same-GPU checkpoint swap releases old VRAM first (leaving `is_ready_ = false` cleanly on failure) rather than holding 2× checkpoint VRAM at once. Run independent work in parallel when it simplifies orchestration rather than artificially serializing it.
 
+```cpp
+// Zero-stutter folder split: one unchanged public header + private subfolder files.
+// Namespace modules (core/os.h -> core/os/{mem,proc,term,fs}.cpp) follow the same pattern.
+
+// models/h3/pipeline.h  (public header — callers include only this)
+namespace h3 {
+namespace detail { struct EncodeContext; }
+struct Pipeline final : engine::Pipeline {
+  void configure(const Options& opt);               // pipeline/load.cpp
+  engine::Result render(const engine::Spec& spec);  // pipeline/render.cpp
+private:
+  EncodedPrompt encode(const detail::EncodeContext& ctx); // pipeline/encode.cpp
+};
+} // namespace h3
+
+// models/h3/pipeline/internal.h  (private to pipeline/*.cpp; never included outside)
+namespace h3::detail {
+struct ConfigurePlan { /* typed deltas, zero bool soup */ };
+struct EncodeContext { /* non-owning spans/views, never stashed on `this` */ };
+struct StagedLoad { /* newly built/rebuilt deltas only */ };
+ConfigurePlan build_configure_plan(const PipelineState& cur, const Options& opt);
+StagedLoad load_deltas(const ConfigurePlan& plan);
+void apply_inpaint_masks(const engine::Spec& spec, LatentViews& latents); // pipeline/inpaint.cpp
+} // namespace h3::detail
+
+// models/h3/pipeline/load.cpp — typed plan -> load deltas -> noexcept commit
+void Pipeline::configure(const Options& opt) {
+  const auto plan = detail::build_configure_plan(state_, opt);
+  auto staged = detail::load_deltas(plan);
+  commit_staged(std::move(staged));  // noexcept std::swap/move
+}
+
+// models/h3/pipeline/encode.cpp & pipeline/render.cpp
+EncodedPrompt Pipeline::encode(const detail::EncodeContext& ctx) { ... }
+engine::Result Pipeline::render(const engine::Spec& spec) { ... }
+```
+
 ---
 
 ## 2. Architecture & Layer Boundaries
