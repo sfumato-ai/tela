@@ -11,11 +11,29 @@ Distilled from **TigerBeetle `TIGER_STYLE`** (explicit bounds, assertions, units
 Do not accept messy code merely because it works. Always prioritize structural simplification over cosmetic polish:
 
 1. **Code Judo first:** Before adding flags, modes, or helper layers, reframe the data or state model so whole branches, helpers, or layers disappear. Deleting complexity always beats rearranging it.
-2. **Nuanced `< 1,000`-line file soft ceiling:** Treat pushing a file past `1,000` lines as a structural smell by default. Decompose multi-responsibility files into **zero-stutter subfolders** keeping one unchanged public header (a small private `internal.h` inside the subfolder is fine):
-   - `core/os.h` + `core/os/{mem,proc,term,fs}.cpp`
-   - `apps/tela/serve.h` + `apps/tela/serve/{http,routes,jobs}.cpp`
-   - `models/h3/pipeline.h` + `models/h3/pipeline/{render,load,encode,inpaint}.cpp`
-   - **Explicit waiver:** Tightly coupled PTX/CUDA kernels or cohesive single-responsibility model files where keeping one file is genuinely clearer are waived; multi-responsibility orchestrators (`pipeline.cpp`, `os.cpp`, `serve.cpp`) are never waived.
+2. **Split when necessary (Seam Test, `~1,000`-line smoke alarm):** Treat `~1,000` lines as a smoke alarm, not a mechanical knife. **Split when a file holds multiple independent domains or lifecycle phases that share almost no state (each subfile is idiomatic and self-contained). Keep one file when splitting would force a fat `internal.h`, chop one linear forward pass across tabs, or break NVCC inlining.** When splitting, keep one unchanged public header and zero-stutter subfolder names (never `pipeline/pipeline.cpp` or `os/os.cpp`):
+
+   | Case | Decision | Why |
+   | :--- | :--- | :--- |
+   | `core/os.h` + `core/os/{mem,proc,term,fs}.cpp` | **Split** | 4 unrelated OS domains sharing near-zero state; each subfile implements pure functions from `core/os.h`. |
+   | `apps/tela/serve.h` + `serve/{http,routes,jobs}.cpp` | **Split** | 3 independent concerns (socket server, HTTP route parsing, async job queue) with a narrow seam. |
+   | `models/h3/pipeline.h` + `pipeline/{render,load,encode,inpaint}.cpp` | **Split** | 4 distinct lifecycle phases (delta loading, encoding, masking, sampling); pure subfiles isolate `ConfigurePlan` and `EncodeContext`. |
+   | `models/h3/dit.cpp`, `models/h3/video_vae.cpp` | **Keep one file** | One cohesive neural architecture; reading the forward pass top-to-bottom beats tab-jumping through artificial `dit_block.cpp` / `dit_helpers.cpp`. |
+   | `kernels/attn/dense.cu`, `kernels/linear/int8.cu` | **Keep one file** | Tightly coupled PTX/CUDA `__device__` helpers + kernels; cross-TU splits break inlining and risk register spills. |
+
+   ```cpp
+   // GOOD split: one unchanged public header, pure domain subfiles, zero fat internal.h.
+   // core/os.h
+   namespace h3::os {
+   HostMemInfo host_mem_info() noexcept;                                // core/os/mem.cpp
+   int run_subprocess_stdin(const std::vector<std::string>& args, ...); // core/os/proc.cpp
+   bool is_tty(int fd) noexcept;                                        // core/os/term.cpp
+   void atomic_replace(const fs::path& tmp, const fs::path& dst, ...);  // core/os/fs.cpp
+   }
+
+   // BAD split: chopping one cohesive model into artificial fragments + fat internal.h.
+   // models/h3/dit/{init,block,helpers,utils}.cpp  --> KEEP ONE models/h3/dit.cpp.
+   ```
 3. **Zero scattered special-case `if`s:** Never bolt ad-hoc conditionals, multi-boolean flag soup, or feature-specific checks onto unrelated flows. Push policy into one typed plan/policy struct, state machine, or dedicated module.
 4. **Direct, boring code & the 3-Question Wrapper Bar:** Reject brittle "magic" abstractions, `utils/` dumps, and pass-through wrappers. A wrapper earns its place **only** if it:
    - Enforces a resource lifetime or invariant via RAII (`DeviceBuf`, `PinnedUploader`, `Bump`, `Ring::Guard`);
@@ -25,43 +43,6 @@ Do not accept messy code merely because it works. Always prioritize structural s
 5. **Explicit typed boundaries & zero hidden `this` state smuggling:** Eliminate unnecessary `std::optional` (keep `std::optional` for genuinely nullable lookups/overrides like `get(id)` or optional config overrides; avoid it when a clear default or enum removes branching), type-punning casts (`void*`, `reinterpret_cast`, `const_cast` boundary hacks — OS/C-ABI handles like `dlopen`/`GetProcAddress`, `uintptr_t` address keys, and safe width promotions like `std::size_t(rows)` are fine), loosely-shaped parameter bags, and silent fallbacks that mask unclear invariants. Never stash temporary stack pointers on `this` (e.g., `active_gazes_`, `active_keyframes_`, `active_prompt_frames_`) for callbacks to read secretly — pass a plain typed context struct (`EncodeContext`).
 6. **Canonical layer & helper reuse:** Keep logic in the layer that owns the concept; never leak feature logic into shared paths. Never copy-paste CUDA or host primitives (`block_reduce`, `carve_layer`, `multiply_gate`, `from_f32`, `pcg32`) across files — put ONE verified copy in its canonical owner (`kernels/common/`, `core/`, `models/common/`).
 7. **Atomic plan-then-commit updates & clean concurrency:** Never mutate live engine/pipeline state across a sequence of fallible calls patched with hand-rolled `catch (...)` rollback. Build a typed plan (`ConfigurePlan`), load only newly built/rebuilt deltas into a local staging struct (or build a new state object for cheap state), and commit inside a `noexcept` commit step (`std::swap`/move) so unchanged move-only GPU weights survive without duplication. Exception: a full same-GPU checkpoint swap releases old VRAM first (leaving `is_ready_ = false` cleanly on failure) rather than holding 2× checkpoint VRAM at once. Run independent work in parallel when it simplifies orchestration rather than artificially serializing it.
-
-```cpp
-// Zero-stutter folder split: one unchanged public header + private subfolder files.
-// Namespace modules (core/os.h -> core/os/{mem,proc,term,fs}.cpp) follow the same pattern.
-
-// models/h3/pipeline.h  (public header — callers include only this)
-namespace h3 {
-namespace detail { struct EncodeContext; }
-struct Pipeline final : engine::Pipeline {
-  void configure(const Options& opt);               // pipeline/load.cpp
-  engine::Result render(const engine::Spec& spec);  // pipeline/render.cpp
-private:
-  EncodedPrompt encode(const detail::EncodeContext& ctx); // pipeline/encode.cpp
-};
-} // namespace h3
-
-// models/h3/pipeline/internal.h  (private to pipeline/*.cpp; never included outside)
-namespace h3::detail {
-struct ConfigurePlan { /* typed deltas, zero bool soup */ };
-struct EncodeContext { /* non-owning spans/views, never stashed on `this` */ };
-struct StagedLoad { /* newly built/rebuilt deltas only */ };
-ConfigurePlan build_configure_plan(const PipelineState& cur, const Options& opt);
-StagedLoad load_deltas(const ConfigurePlan& plan);
-void apply_inpaint_masks(const engine::Spec& spec, LatentViews& latents); // pipeline/inpaint.cpp
-} // namespace h3::detail
-
-// models/h3/pipeline/load.cpp — typed plan -> load deltas -> noexcept commit
-void Pipeline::configure(const Options& opt) {
-  const auto plan = detail::build_configure_plan(state_, opt);
-  auto staged = detail::load_deltas(plan);
-  commit_staged(std::move(staged));  // noexcept std::swap/move
-}
-
-// models/h3/pipeline/encode.cpp & pipeline/render.cpp
-EncodedPrompt Pipeline::encode(const detail::EncodeContext& ctx) { ... }
-engine::Result Pipeline::render(const engine::Spec& spec) { ... }
-```
 
 ---
 
