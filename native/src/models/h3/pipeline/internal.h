@@ -24,7 +24,6 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace h3::models::h3 {
@@ -196,7 +195,7 @@ class Pipeline final : public engine::Pipeline {
   engine::Codecs& ensure_codecs(cudaStream_t stream = nullptr);
   void stage_weights(const ConfigurePlan& plan, const std::filesystem::path& overlay,
                      std::span<const lora::File> next_eff, ConfigureStage& stage, cudaStream_t stream,
-                     h3_progress_fn fn, void* ctx, bool& rebranch_started);
+                     h3_progress_fn fn, void* ctx, bool& weights_released, bool& rebranch_started);
   void stage_codecs(const ConfigurePlan& plan, ConfigureStage& stage, cudaStream_t stream);
   void commit_configure(const ConfigurePlan& plan, ConfigureStage& stage) noexcept;
   void write_banner(double ready_s) const;

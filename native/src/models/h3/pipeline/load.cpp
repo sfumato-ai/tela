@@ -479,7 +479,7 @@ engine::Codecs& Pipeline::ensure_codecs(cudaStream_t stream) {
 
 void Pipeline::stage_weights(const ConfigurePlan& plan, const fs::path& overlay, std::span<const lora::File> next_eff,
                              ConfigureStage& stage, cudaStream_t stream, h3_progress_fn fn, void* ctx,
-                             bool& rebranch_started) {
+                             bool& weights_released, bool& rebranch_started) {
   switch (plan.weights) {
     case WeightAction::keep:
       return;
@@ -505,6 +505,7 @@ void Pipeline::stage_weights(const ConfigurePlan& plan, const fs::path& overlay,
                                                    next.vram_budget_bytes, stream, {});
         w4a4_opts.on_calibrate(0, model::block_count, 0.0, "load:" + next.checkpoint.filename().string());
       }
+      weights_released = true;
       if (plan.weights == WeightAction::reload_new_device) {
         release_resources(stream);
       } else {
@@ -529,6 +530,7 @@ void Pipeline::stage_weights(const ConfigurePlan& plan, const fs::path& overlay,
 
 void Pipeline::stage_codecs(const ConfigurePlan& plan, ConfigureStage& stage, cudaStream_t stream) {
   const model::Options& next = stage.next_options;
+  if (plan.codecs == CodecAction::reset) codecs_.reset();
   const bool preload = can_preload_codecs(next);
   auto prep_vram = [&] {
     if (preload && stream)
@@ -610,10 +612,10 @@ void Pipeline::configure(const engine::Options& common, const gpu::Profile&, cud
 
   const gpu::Profile prev_profile = model_.profile;
   const std::size_t prev_vram_budget = model_.vram_budget;
-  bool committed = false, rebranch_started = false;
+  bool committed = false, weights_released = false, rebranch_started = false;
   ScopeGuard on_abort{[&] {
     if (committed) return;
-    if (plan.reloads_weights()) {
+    if (weights_released) {
       release_resources(stream);
       model_.profile = prev_profile;
       model_.vram_budget = prev_vram_budget;
@@ -623,7 +625,7 @@ void Pipeline::configure(const engine::Options& common, const gpu::Profile&, cud
     }
   }};
 
-  stage_weights(plan, next_overlay, next_eff, stage, stream, fn, ctx, rebranch_started);
+  stage_weights(plan, next_overlay, next_eff, stage, stream, fn, ctx, weights_released, rebranch_started);
   const char* head_src = model::apply_head_defaults(stage.next_options, model_.weights.head, model_.weights.has_audio);
   build_default_knots(stage.next_options, head_src);
   log_head_config(plan, stage.next_options, model_.weights);

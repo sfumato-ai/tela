@@ -48,7 +48,6 @@ struct ConditioningResult {
   const engine::Encoded* cached_encoded = nullptr;
   std::optional<engine::Encoded> cfg_encoded;
   std::optional<engine::GazeSet> gazes;
-  EncodeContext ctx;
   double gaze_ms = 0.0;
   bool has_guide = false;
   bool is_pcrg = false;
@@ -255,7 +254,7 @@ ConditioningResult run_conditioning(const model::Options& opts, model::Model& mo
   }
 
   const int prompt_frames = s.wplan.is_windowed() ? engine::window_pixel_frames(s.wplan.window_t) : 0;
-  cond.ctx = {
+  const EncodeContext ctx{
       .stream = stream,
       .gazes = (cond.gazes && opts.codec_opsd.is_vlm_drop) ? &*cond.gazes : nullptr,
       .keyframes = s.keyframes.empty() ? nullptr : &s.keyframes,
@@ -264,10 +263,10 @@ ConditioningResult run_conditioning(const model::Options& opts, model::Model& mo
       .picture_label = model.weights.has_audio ? model::prompt_format::k_video_picture_label
                                                : model::prompt_format::k_image_picture_label,
   };
-  const engine::Encoders encoders = make_encoders(opts, model, codecs, cond.ctx);
+  const engine::Encoders encoders = make_encoders(opts, model, codecs, ctx);
   const engine::Cache::Result encoded =
-      cache.refresh(s.eff, s.geometry, !opts.is_cache, cond.ctx.keyframes,
-                    {cond.ctx.prompt_frames, cond.ctx.gazes != nullptr, cond.ctx.capture_saliency}, &encoders);
+      cache.refresh(s.eff, s.geometry, !opts.is_cache, ctx.keyframes,
+                    {ctx.prompt_frames, ctx.gazes != nullptr, ctx.capture_saliency}, &encoders);
   out.encode_ms = since_ms(mark), out.is_cache_hit = encoded.is_hit;
   if (s.relay.fn) {
     s.relay.base.encode_ms = out.encode_ms;
@@ -281,7 +280,7 @@ ConditioningResult run_conditioning(const model::Options& opts, model::Model& mo
     const auto neg_t0 = Clock::now();
     cond.cfg_encoded = encoded.encoded;
     cond.cfg_encoded->prompt_neg =
-        prompt_for_window(opts, model, codecs, s, cond.ctx, s.eff.prompt_neg ? s.eff.prompt_neg : "");
+        prompt_for_window(opts, model, codecs, s, ctx, s.eff.prompt_neg ? s.eff.prompt_neg : "");
     const double neg_ms = since_ms(neg_t0);
     s.prompt_ms += neg_ms, out.encode_ms += neg_ms;
   }
@@ -289,7 +288,7 @@ ConditioningResult run_conditioning(const model::Options& opts, model::Model& mo
 }
 
 std::vector<engine::Prompt> window_prompts(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
-                                           RenderState& s, const EncodeContext& ctx, engine::RenderResult& out) {
+                                           RenderState& s, cudaStream_t stream, engine::RenderResult& out) {
   std::vector<engine::Prompt> win_prompts;
   if (!s.eff.prompt) return win_prompts;
   const std::string_view prompt_sv(s.eff.prompt);
@@ -316,6 +315,15 @@ std::vector<engine::Prompt> window_prompts(const model::Options& opts, model::Mo
                   [](const engine::SheetGeometry& sh) { return sh.window_mask != 0; });
   if (!has_beats && !has_scoped_refs) return win_prompts;
 
+  const EncodeContext ctx{
+      .stream = stream,
+      .gazes = nullptr,
+      .keyframes = s.keyframes.empty() ? nullptr : &s.keyframes,
+      .prompt_frames = engine::window_pixel_frames(s.wplan.window_t),
+      .capture_saliency = false,
+      .picture_label = model.weights.has_audio ? model::prompt_format::k_video_picture_label
+                                               : model::prompt_format::k_image_picture_label,
+  };
   const auto sp_t0 = Clock::now();
   win_prompts.reserve(s.wplan.windows.size());
   for (std::size_t wi = 0; wi < s.wplan.windows.size(); ++wi) {
@@ -329,7 +337,7 @@ std::vector<engine::Prompt> window_prompts(const model::Options& opts, model::Mo
 }
 
 void pack_request(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
-                  const ConditioningResult& cond, std::size_t eff_budget_bytes, RenderState& s,
+                  const ConditioningResult& cond, std::size_t eff_budget_bytes, cudaStream_t stream, RenderState& s,
                   engine::RenderResult& out) {
   const auto mark = Clock::now();
   std::optional<engine::Encoded> augmented;
@@ -359,7 +367,7 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
     return;
   }
 
-  const std::vector<engine::Prompt> win_prompts = window_prompts(opts, model, codecs, s, cond.ctx, out);
+  const std::vector<engine::Prompt> win_prompts = window_prompts(opts, model, codecs, s, stream, out);
   s.wpacked = engine::pack_windows(*src_encoded, s.eff, s.eff_pack, s.wplan, opts.is_window_rope_global, win_prompts);
   s.wpacked.base_request.dwd_adapter = opts.dwd_adapter;
   const int steps = std::max(1, int(s.wpacked.base_request.sigmas.size()) - 1);
@@ -491,7 +499,7 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
   const std::size_t eff_budget_bytes = effective_budget_bytes(model, opts.device, opts.vram_budget_bytes);
   const ConditioningResult cond = run_conditioning(opts, model, codecs, cache, stream, s, out);
   encode_canvas(opts, model, codecs, s.geometry, s.canvas, stream, out);
-  pack_request(opts, model, codecs, cond, eff_budget_bytes, s, out);
+  pack_request(opts, model, codecs, cond, eff_budget_bytes, stream, s, out);
 }
 
 }
