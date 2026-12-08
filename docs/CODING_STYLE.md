@@ -11,13 +11,13 @@ Distilled from **TigerBeetle `TIGER_STYLE`** (explicit bounds, assertions, units
 Do not accept messy code merely because it works. Always prioritize structural simplification over cosmetic polish:
 
 1. **Code Judo first:** Before adding flags, modes, or helper layers, reframe the data or state model so whole branches, helpers, or layers disappear. Deleting complexity always beats rearranging it.
-2. **Split when necessary (Seam Test, `~1,000`-line smoke alarm):** Treat `~1,000` lines as a smoke alarm, not a mechanical knife. **Split when a file holds multiple independent domains or lifecycle phases that share almost no state (each subfile is idiomatic and self-contained). Keep one file when splitting would force a fat `internal.h`, chop one linear forward pass across tabs, or break NVCC inlining.** When splitting, keep one unchanged public header and zero-stutter subfolder names (never `pipeline/pipeline.cpp` or `os/os.cpp`):
+2. **Split when necessary (Seam Test, `~1,000`-line smoke alarm):** Treat `~1,000` lines as a smoke alarm, not a mechanical knife. **Split when a file holds multiple independent domains or lifecycle phases that share almost no state (each subfile is idiomatic and self-contained). Keep one file when splitting would force a fat `internal.h`, chop one linear forward pass across tabs, or break NVCC inlining.** Never drag a private `.cpp`-local class into an `internal.h` just to split its methods across files — extract ONLY pure, stateless free-function subfiles and keep the stateful implementation private in one `.cpp` file. When splitting, keep one unchanged public header and zero-stutter subfolder names (never `pipeline/pipeline.cpp` or `os/os.cpp`):
 
    | Case | Decision | Why |
    | :--- | :--- | :--- |
-   | `core/os.h` + `core/os/{mem,proc,term,fs}.cpp` | **Split** | 4 unrelated OS domains sharing near-zero state; each subfile implements pure functions from `core/os.h`. |
+   | `core/os.h` + `core/os/{mem,proc,term,fs}.cpp` | **Split** | 4 unrelated OS domains sharing near-zero state; each subfile implements pure functions from `core/os.h` with zero `internal.h`. |
    | `apps/tela/serve.h` + `serve/{http,routes,jobs}.cpp` | **Split** | 3 independent concerns (socket server, HTTP route parsing, async job queue) with a narrow seam. |
-   | `models/h3/pipeline.h` + `pipeline/{render,load,encode,inpaint}.cpp` | **Split** | 4 distinct lifecycle phases (delta loading, encoding, masking, sampling); pure subfiles isolate `ConfigurePlan` and `EncodeContext`. |
+   | `models/h3/pipeline.cpp` + `pipeline/{encode,inpaint}.cpp` | **Split (pure phases only)** | `encode.cpp` and `inpaint.cpp` are pure free functions (`EncodeContext`, `CanvasState`); keep `H3Pipeline` private in one `pipeline.cpp` (`< 1,000` L) with zero classes in `internal.h`. |
    | `models/h3/dit.cpp`, `models/h3/video_vae.cpp` | **Keep one file** | One cohesive neural architecture; reading the forward pass top-to-bottom beats tab-jumping through artificial `dit_block.cpp` / `dit_helpers.cpp`. |
    | `kernels/attn/dense.cu`, `kernels/linear/int8.cu` | **Keep one file** | Tightly coupled PTX/CUDA `__device__` helpers + kernels; cross-TU splits break inlining and risk register spills. |
 
@@ -34,7 +34,7 @@ Do not accept messy code merely because it works. Always prioritize structural s
    // BAD split: chopping one cohesive model into artificial fragments + fat internal.h.
    // models/h3/dit/{init,block,helpers,utils}.cpp  --> KEEP ONE models/h3/dit.cpp.
    ```
-3. **Zero scattered special-case `if`s:** Never bolt ad-hoc conditionals, multi-boolean flag soup, or feature-specific checks onto unrelated flows. Push policy into one typed plan/policy struct, state machine, or dedicated module.
+3. **Zero scattered special-case `if`s (and honest enums vs. bools):** Never bolt ad-hoc conditionals, multi-boolean flag soup, or feature-specific checks onto unrelated flows. Push policy into one typed plan/policy struct, state machine, or dedicated module. Use `enum class` for 3+ mutually exclusive states (`WeightAction`, `CodecAction`, `DeleteResult`) where booleans allow impossible combinations — never wrap a plain 2-state yes/no (`bool reopen_plan`, `bool reset_cache`) in a ceremony `enum class`.
 4. **Direct, boring code & the 3-Question Wrapper Bar:** Reject brittle "magic" abstractions, `utils/` dumps, and pass-through wrappers. A wrapper earns its place **only** if it:
    - Enforces a resource lifetime or invariant via RAII (`DeviceBuf`, `PinnedUploader`, `Bump`, `Ring::Guard`);
    - Isolates a hard OS / ABI / compiler boundary (`os::Process`, `extern "C"`, NVCC-free `.h` over `.cu`); or
