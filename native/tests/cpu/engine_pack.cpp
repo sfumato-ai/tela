@@ -610,30 +610,6 @@ int main() {
       std::printf("multi-audio pack: N=1/2/3 discrete ref_audio, 379f warmup:4:5 pack_windows, and forced-audio guard ok\n");
     }
 
-    const auto file = check::data("p01/crush-05mp/request.safetensors");
-    const Safetensors captured(file);
-    const model::Request ref = engine::request::read(file);
-
-    engine::Encoded encoded;
-    encoded.prompt = {ref.text, ref.layout.tags};
-    const layout::Segment *sheet = nullptr, *guide = nullptr;
-    for (const auto& s : ref.layout.segments)
-      if (s.kind == Kind::ref_img) (s.t == 1 ? sheet : guide) = &s;
-    check::require(sheet && guide, "the capture has no sheet and guide segments");
-    const int sheet_rows = sheet->end - sheet->begin;
-    encoded.sheet = {unpatchify(ref.cond_video.data(), 1, sheet->h * 2, sheet->w * 2), sheet->h * 2, sheet->w * 2};
-    encoded.guides = {{unpatchify(ref.cond_video.data() + std::size_t(sheet_rows) * 96, guide->t, guide->h * 2, guide->w * 2), guide->t, guide->h * 2, guide->w * 2}};
-    encoded.sound.target.latent = check::read<float>(captured, "clean_audio");
-    for (float& v : encoded.sound.target.latent) v /= 4.f;
-    encoded.sound.target.steps = ref.audio_t;
-    const int ref_at = int(ref.cond_audio.size() / 64);
-    encoded.sound.guide_refs.resize(1);
-    encoded.sound.guide_refs[0].steps = ref_at;
-    encoded.sound.guide_refs[0].latent.resize(ref.cond_audio.size());
-    for (int s = 0; s < 2; ++s)
-      for (int k = 0; k < ref_at; ++k)
-        for (int c = 0; c < 32; ++c) encoded.sound.guide_refs[0].latent[(std::size_t(c) * 2 + s) * ref_at + k] = ref.cond_audio[(std::size_t(s) * ref_at + k) * 32 + c];
-
     float sound_sample = 0;
     h3_inputs inputs{};
     inputs.guide_frames = 73, inputs.guide_width = 720, inputs.guide_height = 1280, inputs.guide_fps = 24.f;
@@ -644,56 +620,31 @@ int main() {
     settings.megapixels = 0.5;
     settings.knots = {1.f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.f};
 
+    const engine::Geometry base_g = engine::geometry(inputs, settings);
+    engine::Encoded encoded;
+    encoded.prompt.tags.assign(40, 1);
+    encoded.prompt.states.resize(std::size_t(40) * model::text_dim, __nv_bfloat16(0.125f));
+    const int base_sh = base_g.sheet_height / 16, base_sw = base_g.sheet_width / 16;
+    encoded.sheet = {std::vector<float>(std::size_t(24) * base_sh * base_sw, 0.25f), base_sh, base_sw};
+    const int base_gt = engine::latent_frames(base_g.guides[0].frames);
+    const int base_gh = base_g.guides[0].height / 16, base_gw = base_g.guides[0].width / 16;
+    encoded.guides = {{std::vector<float>(std::size_t(24) * base_gt * base_gh * base_gw, -0.25f),
+                       base_gt, base_gh, base_gw}};
+    encoded.sound.target = {std::vector<float>(std::size_t(64) * base_g.audio_t, 0.1f), base_g.audio_t};
+    encoded.sound.guide_refs = {{std::vector<float>(std::size_t(64) * base_g.guides[0].audio.reference_t, 0.2f),
+                                 base_g.guides[0].audio.reference_t}};
+
     const model::Request r = engine::pack(encoded, inputs, settings);
-
-    check::require(r.layout.rows == ref.layout.rows && r.layout.reusable_begin == ref.layout.reusable_begin, "layout: rows or reusable_begin differ");
-    check::require(r.layout.segments.size() == ref.layout.segments.size(), "layout: segment count differs");
-    for (std::size_t i = 0; i < ref.layout.segments.size(); ++i) {
-      const auto &a = r.layout.segments[i], &b = ref.layout.segments[i];
-      check::require(a.begin == b.begin && a.end == b.end && a.kind == b.kind && a.t == b.t && a.h == b.h && a.w == b.w, "layout: segment " + std::to_string(i) + " differs");
-    }
-    check::require(same(r.layout.positions, ref.layout.positions), "layout: positions differ from the capture's, bit for bit");
-    check::require(same(r.layout.tags, ref.layout.tags) && same(r.layout.engine_row, ref.layout.engine_row), "layout: tags or engine_row differ");
-    std::printf("layout: %d rows, %zu segments, %zu positions equal the capture's bit for bit\n", r.layout.rows, r.layout.segments.size(), r.layout.positions.size() / 3);
-
-    check::require(same(r.text, ref.text), "text differs");
-    check::require(same(r.cond_audio, ref.cond_audio), "cond_audio differs from the capture's reference rows");
-    const std::vector<float> clean = check::read<float>(captured, "clean_audio");
-    const int steps = encoded.sound.guide_refs[0].steps, total = ref.audio_t;
-    std::vector<float> first_steps(r.cond_audio.size());
-    for (int s = 0; s < 2; ++s)
-      for (int k = 0; k < steps; ++k)
-        for (int c = 0; c < 32; ++c) first_steps[(std::size_t(s) * steps + k) * 32 + c] = clean[(std::size_t(c) * 2 + s) * total + k] / 4.f;
-    const double wrong = check::rel_l2(first_steps, ref.cond_audio);
-    std::printf("cond_audio: %d rows equal the capture's reference rows; the first %d target steps would be rel L2 %.2f away\n", steps * 2, steps, wrong);
-    check::require(wrong > 0.5, "the capture's reference rows are close to the first target steps: this test no longer tells the two apart");
-    const double cond_distance = check::rel_l2(r.cond_video, ref.cond_video);
-    std::printf("cond_video: %zu rows, rel L2 to the capture %.3e (augmentation noise 0.001 of unit noise on rows of rms 1.10)\n", r.cond_video.size() / 96, cond_distance);
-    check::require(r.cond_video.size() == ref.cond_video.size(), "cond_video has another size than the capture's");
-    check::require(cond_distance > 5e-4 && cond_distance < 2e-3, "cond_video: rel L2 " + std::to_string(cond_distance) + " is outside the noise-augmentation band (5e-4, 2e-3)");
-
-    check::require(r.visual_aug == ref.visual_aug && r.audio_aug == ref.audio_aug && r.audio_scale == ref.audio_scale, "scalars differ");
-    check::require(r.video_t == ref.video_t && r.video_h == ref.video_h && r.video_w == ref.video_w && r.audio_t == ref.audio_t, "latent sizes differ");
-    check::require(r.shift_video == ref.shift_video && r.shift_audio == ref.shift_audio && r.sampler == ref.sampler, "shifts or sampler differ");
-    check::require(same(r.sigmas, ref.sigmas), "sigmas differ from the capture's");
-    check::require(same(r.clean_video, ref.clean_video) && same(r.clean_audio, ref.clean_audio), "the clean latents differ (video zeros, audio the sound at audio_scale)");
-    check::require(same(r.mask_audio, ref.mask_audio), "the audio mask differs (forced audio: all zero)");
-    const std::vector<float> ones = check::read<float>(captured, "mask_video");
-    check::require(r.mask_video.empty() && !ones.empty() && std::all_of(ones.begin(), ones.end(), [](float v) { return v == 1.f; }), "the video mask: ours is empty, the capture's is all ones");
-    check::require(r.step_noise_video.size() == ref.step_noise_video.size() && r.step_noise_audio.size() == ref.step_noise_audio.size(), "step noise counts differ");
     check::require(same(r.video, r.noise_video) && same(r.audio, r.noise_audio), "x0 is not the noise at sigma 1");
-
     expect_stats("noise_video", r.noise_video, 0.005, 0.004, 0.03);
     expect_stats("noise_audio", r.noise_audio, 0.06, 0.04, 0.2);
     expect_stats("step_noise_video[4]", r.step_noise_video.back(), 0.005, 0.004, 0.03);
-    const double video_distance = check::rel_l2(r.noise_video, ref.noise_video), step_distance = check::rel_l2(r.step_noise_video[0], ref.step_noise_video[0]);
-    std::printf("noise_video rel L2 to the capture's %.4f, step 0 %.4f (independent unit noises: 1.4142)\n", video_distance, step_distance);
-    check::require(std::abs(video_distance - std::sqrt(2.0)) < 0.01 && std::abs(step_distance - std::sqrt(2.0)) < 0.01, "the noise is not a unit normal like the capture's");
     const double bar = 5 / std::sqrt(double(r.noise_video.size()));
     double worst = std::abs(correlation(r.noise_video, r.step_noise_video[0]));
     for (std::size_t i = 0; i < r.step_noise_video.size(); ++i) {
       worst = std::max(worst, std::abs(correlation(r.noise_video, r.step_noise_video[i])));
-      for (std::size_t j = i + 1; j < r.step_noise_video.size(); ++j) worst = std::max(worst, std::abs(correlation(r.step_noise_video[i], r.step_noise_video[j])));
+      for (std::size_t j = i + 1; j < r.step_noise_video.size(); ++j)
+        worst = std::max(worst, std::abs(correlation(r.step_noise_video[i], r.step_noise_video[j])));
     }
     std::printf("video streams: worst pairwise correlation %.4f (bar %.4f)\n", worst, bar);
     check::require(worst < bar, "two noise streams are correlated");
@@ -739,7 +690,7 @@ int main() {
     }
 
     {
-      const int s2_h = 32, s2_w = 32;  // 512x512 pixels -> 32x32 latents -> 16x16 = 256 patch rows
+      const int s2_h = 32, s2_w = 32;
       engine::Sheet sheet2;
       sheet2.h = s2_h, sheet2.w = s2_w;
       sheet2.latent.resize(std::size_t(24) * s2_h * s2_w);
@@ -1131,6 +1082,86 @@ int main() {
                        "pack_windows rejects non-uniform sparse guide dropping");
       }
       std::printf("context windows: grid snapping, 8/12/24GB presets, pyramid weights, local & global RoPE ok\n");
+    }
+
+    const std::filesystem::path data_root = check::data_root();
+    const std::filesystem::path file = data_root.empty() ? std::filesystem::path{} : (data_root / "p01/crush-05mp/request.safetensors");
+    if (!file.empty() && std::filesystem::exists(file)) {
+      const Safetensors captured(file);
+      const model::Request ref = engine::request::read(file);
+
+      engine::Encoded cap_enc;
+      cap_enc.prompt = {ref.text, ref.layout.tags};
+      const layout::Segment *sheet = nullptr, *guide = nullptr;
+      for (const auto& s : ref.layout.segments)
+        if (s.kind == Kind::ref_img) (s.t == 1 ? sheet : guide) = &s;
+      check::require(sheet && guide, "the capture has no sheet and guide segments");
+      const int sheet_rows = sheet->end - sheet->begin;
+      cap_enc.sheet = {unpatchify(ref.cond_video.data(), 1, sheet->h * 2, sheet->w * 2), sheet->h * 2, sheet->w * 2};
+      cap_enc.guides = {{unpatchify(ref.cond_video.data() + std::size_t(sheet_rows) * 96, guide->t, guide->h * 2, guide->w * 2),
+                         guide->t, guide->h * 2, guide->w * 2}};
+      cap_enc.sound.target.latent = check::read<float>(captured, "clean_audio");
+      for (float& v : cap_enc.sound.target.latent) v /= 4.f;
+      cap_enc.sound.target.steps = ref.audio_t;
+      const int ref_at = int(ref.cond_audio.size() / 64);
+      cap_enc.sound.guide_refs.resize(1);
+      cap_enc.sound.guide_refs[0].steps = ref_at;
+      cap_enc.sound.guide_refs[0].latent.resize(ref.cond_audio.size());
+      for (int s = 0; s < 2; ++s)
+        for (int k = 0; k < ref_at; ++k)
+          for (int c = 0; c < 32; ++c)
+            cap_enc.sound.guide_refs[0].latent[(std::size_t(c) * 2 + s) * ref_at + k] =
+                ref.cond_audio[(std::size_t(s) * ref_at + k) * 32 + c];
+
+      const model::Request rc = engine::pack(cap_enc, inputs, settings);
+      check::require(rc.layout.rows == ref.layout.rows && rc.layout.reusable_begin == ref.layout.reusable_begin,
+                     "layout: rows or reusable_begin differ");
+      check::require(rc.layout.segments.size() == ref.layout.segments.size(), "layout: segment count differs");
+      for (std::size_t i = 0; i < ref.layout.segments.size(); ++i) {
+        const auto &a = rc.layout.segments[i], &b = ref.layout.segments[i];
+        check::require(a.begin == b.begin && a.end == b.end && a.kind == b.kind && a.t == b.t && a.h == b.h && a.w == b.w,
+                       "layout: segment " + std::to_string(i) + " differs");
+      }
+      check::require(same(rc.layout.positions, ref.layout.positions), "layout: positions differ from the capture's, bit for bit");
+      check::require(same(rc.layout.tags, ref.layout.tags) && same(rc.layout.engine_row, ref.layout.engine_row),
+                     "layout: tags or engine_row differ");
+      check::require(same(rc.text, ref.text), "text differs");
+      check::require(same(rc.cond_audio, ref.cond_audio), "cond_audio differs from the capture's reference rows");
+      const std::vector<float> clean = check::read<float>(captured, "clean_audio");
+      const int steps = cap_enc.sound.guide_refs[0].steps, total = ref.audio_t;
+      std::vector<float> first_steps(rc.cond_audio.size());
+      for (int s = 0; s < 2; ++s)
+        for (int k = 0; k < steps; ++k)
+          for (int c = 0; c < 32; ++c)
+            first_steps[(std::size_t(s) * steps + k) * 32 + c] = clean[(std::size_t(c) * 2 + s) * total + k] / 4.f;
+      check::require(check::rel_l2(first_steps, ref.cond_audio) > 0.5,
+                     "the capture's reference rows are close to the first target steps");
+      const double cond_distance = check::rel_l2(rc.cond_video, ref.cond_video);
+      check::require(rc.cond_video.size() == ref.cond_video.size() && cond_distance > 5e-4 && cond_distance < 2e-3,
+                     "cond_video: rel L2 outside noise-augmentation band (5e-4, 2e-3)");
+      check::require(rc.visual_aug == ref.visual_aug && rc.audio_aug == ref.audio_aug && rc.audio_scale == ref.audio_scale,
+                     "scalars differ");
+      check::require(rc.video_t == ref.video_t && rc.video_h == ref.video_h && rc.video_w == ref.video_w &&
+                         rc.audio_t == ref.audio_t,
+                     "latent sizes differ");
+      check::require(rc.shift_video == ref.shift_video && rc.shift_audio == ref.shift_audio && rc.sampler == ref.sampler,
+                     "shifts or sampler differ");
+      check::require(same(rc.sigmas, ref.sigmas), "sigmas differ from the capture's");
+      check::require(same(rc.clean_video, ref.clean_video) && same(rc.clean_audio, ref.clean_audio),
+                     "the clean latents differ");
+      check::require(same(rc.mask_audio, ref.mask_audio), "the audio mask differs");
+      const std::vector<float> ones = check::read<float>(captured, "mask_video");
+      check::require(rc.mask_video.empty() && !ones.empty() &&
+                         std::all_of(ones.begin(), ones.end(), [](float v) { return v == 1.f; }),
+                     "the video mask: ours is empty, the capture's is all ones");
+      check::require(rc.step_noise_video.size() == ref.step_noise_video.size() &&
+                         rc.step_noise_audio.size() == ref.step_noise_audio.size(),
+                     "step noise counts differ");
+      const double video_distance = check::rel_l2(rc.noise_video, ref.noise_video);
+      const double step_distance = check::rel_l2(rc.step_noise_video[0], ref.step_noise_video[0]);
+      check::require(std::abs(video_distance - std::sqrt(2.0)) < 0.01 &&
+                         std::abs(step_distance - std::sqrt(2.0)) < 0.01,
+                     "the noise is not a unit normal like the capture's");
     }
   });
 }

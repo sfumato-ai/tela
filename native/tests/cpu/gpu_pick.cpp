@@ -1,6 +1,7 @@
 #include "check.h"
 #include "core/os.h"
 #include "core/safetensors.h"
+#include "models/common/vram.h"
 #include "models/h3/options.h"
 #include "gpu/profile.h"
 
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace h3;
@@ -98,6 +100,24 @@ int main() {
       const gpu::Profile w4a8 = gpu::pick(row.facts, {.weights = linear::Format::int4, .linear = linear::Path::w4a8});
       check::require(gpu::name(w4a8.precision) == row.int4_precision,
                      std::string(row.gpu) + " explicit dit=w4a8, got " + gpu::name(w4a8.precision));
+    }
+
+    for (const auto& [name, cc, sms, l2, vram_gb, want_prec] :
+         std::vector<std::tuple<const char*, int, int, std::size_t, std::size_t, const char*>>{
+             {"rtx3070-8gb", 86, 46, 4, 8, "int8.base.mma_int8.mma_int8"},
+             {"rtx4070-12gb", 89, 46, 36, 12, "int8.base.mma_fp8.mma_fp8"},
+             {"rtx4080-16gb", 89, 76, 64, 16, "int8.base.mma_fp8.mma_fp8"},
+             {"rtx5080-16gb", 120, 84, 64, 16, "int8.base.mma_fp8.mma_fp8"},
+         }) {
+      const gpu::Facts consumer = facts(cc, sms, l2, vram_gb);
+      const gpu::Profile p = gpu::pick(consumer, {});
+      check::require(gpu::name(p.precision) == want_prec && p.facts.vram == (vram_gb << 30),
+                     std::string(name) + " precision and VRAM facts");
+      const std::size_t inflated_cuda_free = (vram_gb + 16) << 30;
+      const std::size_t physical_nvml_free = (vram_gb - 2) << 30;
+      const std::size_t wddm_budget = vram::usable_from_free(inflated_cuda_free, physical_nvml_free, true, 0, 0, 0);
+      check::require(wddm_budget == vram::budget_from_raw(physical_nvml_free) && wddm_budget < consumer.vram,
+                     std::string(name) + " WDDM free-VRAM clamp must stay below physical VRAM");
     }
 
     const gpu::Overrides explicit_w4a4{.weights = linear::Format::int4, .linear = linear::Path::base};

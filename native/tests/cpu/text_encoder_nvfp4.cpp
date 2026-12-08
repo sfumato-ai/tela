@@ -25,7 +25,8 @@ namespace fs = std::filesystem;
 
 struct TempDir {
   fs::path path;
-  explicit TempDir(const char* name) : path(fs::temp_directory_path() / name) {
+  explicit TempDir(const char* name)
+      : path(fs::temp_directory_path() / (std::string(name) + "_" + std::to_string(os::process_id()))) {
     std::error_code ec;
     fs::remove_all(path, ec);
     fs::create_directories(path);
@@ -445,13 +446,12 @@ void test_auto_text_encoder_selection() {
 }
 
 int main() {
-  std::printf("text_encoder_nvfp4\n");
-  test_nvfp4_layout();
-  test_checkpoint_detection();
-  test_int8_embed_tokens();
-  test_comfy_nvfp4_transforms();
-  test_auto_text_encoder_selection();
-  test_nvfp4_profile_gate();
-  std::printf("PASS\n");
-  return 0;
+  return check::run("text_encoder_nvfp4", [] {
+    test_nvfp4_layout();
+    test_checkpoint_detection();
+    test_int8_embed_tokens();
+    test_comfy_nvfp4_transforms();
+    test_auto_text_encoder_selection();
+    test_nvfp4_profile_gate();
+  });
 }

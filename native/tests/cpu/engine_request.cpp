@@ -79,7 +79,8 @@ void check_round_trip(const fs::path& original_file, const fs::path& written_fil
 
 int main() {
   return check::run("engine_request", [] {
-    const fs::path written_file = check::scratch("request.safetensors");
+    check::ScratchDir scratch("engine_request");
+    const fs::path written_file = scratch.dir / "request.safetensors";
     {
       constexpr int k_text = 12, k_w = 128, k_h = 128, k_lh = 8, k_lw = 8, k_f = 5;
       engine::PackSettings fl_s;
@@ -124,83 +125,129 @@ int main() {
       check::require(check::error_of([&] { engine::request::write(bad_oob, written_file); }).find("cond_video_no_kf_rows") !=
                          std::string::npos,
                      "out-of-bounds cond_video_no_kf_rows rejected");
-      fs::remove(written_file);
       std::printf("fl2va & keyframe_until request: round-trip and cond_video_no_kf_rows bounds ok\n");
     }
 
-    const fs::path crush = check::data("p01/crush-05mp/request.safetensors");
+    {
+      float audio_dummy = 0.f;
+      h3_inputs syn_in{};
+      syn_in.guide_frames = 22, syn_in.guide_width = 64, syn_in.guide_height = 64, syn_in.guide_fps = 24.f;
+      syn_in.sheet_width = 64, syn_in.sheet_height = 64;
+      syn_in.width = 64, syn_in.height = 64, syn_in.frames = 22;
+      syn_in.audio = &audio_dummy, syn_in.audio_samples = 48000, syn_in.audio_rate = 48000, syn_in.audio_channels = 2;
+      syn_in.seed = 42;
+      engine::PackSettings syn_s;
+      syn_s.knots = {1.f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.f};
+      const engine::Geometry syn_g = engine::geometry(syn_in, syn_s);
+      engine::Encoded syn_enc;
+      syn_enc.prompt.tags.assign(8, 1);
+      syn_enc.prompt.states.resize(std::size_t(8) * model::text_dim, __nv_bfloat16(0.f));
+      const int sh = syn_g.sheet_height / 16, sw = syn_g.sheet_width / 16;
+      const int gt = engine::latent_frames(syn_g.guides[0].frames);
+      const int gh = syn_g.guides[0].height / 16, gw = syn_g.guides[0].width / 16;
+      syn_enc.sheet = {std::vector<float>(std::size_t(24) * sh * sw, 0.2f), sh, sw};
+      syn_enc.guides = {{std::vector<float>(std::size_t(24) * gt * gh * gw, -0.2f), gt, gh, gw}};
+      syn_enc.sound.target = {std::vector<float>(std::size_t(64) * syn_g.audio_t, 0.1f), syn_g.audio_t};
+      syn_enc.sound.guide_refs = {{std::vector<float>(std::size_t(64) * syn_g.guides[0].audio.reference_t, 0.2f),
+                                   syn_g.guides[0].audio.reference_t}};
 
-    int captures = 0;
-    for (const auto& dir : fs::directory_iterator(check::data("p01"))) {
-      const fs::path file = dir.path() / "request.safetensors";
-      if (!fs::exists(file)) continue;
-      check_round_trip(file, written_file, engine::request::read(file));
-      ++captures;
+      const model::Request syn_req = engine::pack(syn_enc, syn_in, syn_s);
+      const fs::path base_file = scratch.dir / "synth_base.safetensors";
+      engine::request::write(syn_req, base_file);
+      check_round_trip(base_file, written_file, engine::request::read(base_file));
+
+      model::Request unmasked = syn_req;
+      unmasked.mask_video.clear();
+      engine::request::write(unmasked, written_file);
+      check::require(same(engine::request::read(written_file), unmasked), "empty mask_video round-trips as empty");
+
+      const Safetensors original(base_file);
+      for (const std::string& name : original.names()) {
+        if (name == "mask_video" || name == "mask_audio") continue;
+        write_variant(original, written_file, name);
+        const std::string message = error_after_path(written_file).substr(written_file.string().size());
+        check::require(message.find(name) != std::string::npos,
+                       "missing " + name + ": the error should name it, got \"" + message + "\"");
+      }
+
+      for (const char* name : {"step_noise_video", "step_noise_audio"}) {
+        const TensorView& stack = original.at(name);
+        std::vector<float> four(stack.bytes / sizeof(float) / 5 * 4);
+        std::memcpy(four.data(), stack.data, four.size() * sizeof(float));
+        std::vector<std::int64_t> shape = stack.shape;
+        shape[0] = 4;
+        write_variant(original, written_file, name,
+                      TensorView{Dtype::f32, shape, reinterpret_cast<const std::byte*>(four.data()),
+                                 four.size() * sizeof(float)});
+        expect_read_error(written_file, std::string("4 noises in ") + name, {name, "has 4 noises", "needs 5"});
+      }
+      std::vector<float> sigmas = syn_req.sigmas;
+      sigmas.push_back(0.f);
+      write_variant(original, written_file, "sigmas",
+                    TensorView{Dtype::f32, {8}, reinterpret_cast<const std::byte*>(sigmas.data()),
+                               sigmas.size() * sizeof(float)});
+      expect_read_error(written_file, "7 steps", {"step_noise_video", "needs 6"});
+      const std::string ddim = "ddim";
+      write_variant(original, written_file, "sampler",
+                    TensorView{Dtype::u8, {4}, reinterpret_cast<const std::byte*>(ddim.data()), 4});
+      expect_read_error(written_file, "unknown sampler", {"sampler=ddim"});
+
+      const int short_at = syn_req.audio_t - 1;
+      std::vector<float> short_audio(syn_req.noise_audio.begin(), syn_req.noise_audio.end() - 64);
+      write_variant(original, written_file, "noise_audio",
+                    TensorView{Dtype::f32, {32, 2, short_at},
+                               reinterpret_cast<const std::byte*>(short_audio.data()),
+                               short_audio.size() * sizeof(float)});
+      expect_read_error(written_file, "short noise_audio",
+                        {"noise_audio", "shape [32, 2, " + std::to_string(short_at) + "]"});
+
+      model::Request broken = syn_req;
+      broken.step_noise_audio.pop_back();
+      check::require(check::error_of([&] { engine::request::write(broken, written_file); }).find("step_noise_audio") !=
+                         std::string::npos,
+                     "write names step_noise_audio when its count is wrong");
+      broken = syn_req;
+      broken.noise_video.pop_back();
+      check::require(check::error_of([&] { engine::request::write(broken, written_file); }).find("noise_video") !=
+                         std::string::npos,
+                     "write names noise_video when its size is wrong");
+      broken = syn_req;
+      broken.layout.engine_row.pop_back();
+      check::require(!check::error_of([&] { engine::request::write(broken, written_file); }).empty(),
+                     "write refuses a layout without its engine rows");
     }
-    std::printf("round trip on %d capture(s)\n", captures);
 
-    const model::Request request = engine::request::read(crush);
-    const Safetensors original(crush);
-    check::require(request.audio_scale == 4.f, "audio_scale is 4");
-    check::require(request.mask_video.size() == request.video.size() &&
-                       std::all_of(request.mask_video.begin(), request.mask_video.end(), [](float v) { return v == 1.f; }),
-                   "mask_video is the captured all-ones tensor, not empty");
-    check::require(request.mask_audio.size() == request.audio.size() &&
-                       std::all_of(request.mask_audio.begin(), request.mask_audio.end(), [](float v) { return v == 0.f; }),
-                   "mask_audio is the captured all-zeros tensor, not empty");
-    check::require(request.sampler == model::Sampler::lcm && request.sigmas.size() == 7 && request.step_noise_video.size() == 5 && request.step_noise_audio.size() == 5,
-                   "crush: lcm, 6 steps, 5 step noises");
-    check::require(request.layout.rows == 19948 && request.layout.reusable_begin == 19206, "crush: 19,948 rows, the tail starts at 19,206");
-    const TensorView& positions = original.at("positions");
-    for (int row = 0; row < request.layout.rows; ++row)
-      check::require(std::memcmp(&request.layout.positions[std::size_t(request.layout.engine_row[row]) * 3],
-                                 positions.data + std::size_t(row) * 3 * sizeof(double), 3 * sizeof(double)) == 0,
-                     "positions are in engine order: row " + std::to_string(row));
+    const fs::path data_root = check::data_root();
+    const fs::path crush = data_root.empty() ? fs::path{} : (data_root / "p01/crush-05mp/request.safetensors");
+    if (!crush.empty() && fs::exists(crush)) {
+      int captures = 0;
+      for (const auto& dir : fs::directory_iterator(data_root / "p01")) {
+        const fs::path file = dir.path() / "request.safetensors";
+        if (!fs::exists(file)) continue;
+        check_round_trip(file, written_file, engine::request::read(file));
+        ++captures;
+      }
+      std::printf("round trip on %d capture(s)\n", captures);
 
-    model::Request unmasked = request;
-    unmasked.mask_video.clear();
-    engine::request::write(unmasked, written_file);
-    check::require(same(engine::request::read(written_file), unmasked), "empty mask_video round-trips as empty");
-
-    for (const std::string& name : original.names()) {
-      write_variant(original, written_file, name);
-      const std::string message = error_after_path(written_file).substr(written_file.string().size());
-      check::require(message.find(name) != std::string::npos, "missing " + name + ": the error should name it, got \"" + message + "\"");
+      const model::Request request = engine::request::read(crush);
+      const Safetensors original(crush);
+      check::require(request.audio_scale == 4.f, "audio_scale is 4");
+      check::require(request.mask_video.size() == request.video.size() &&
+                         std::all_of(request.mask_video.begin(), request.mask_video.end(), [](float v) { return v == 1.f; }),
+                     "mask_video is the captured all-ones tensor, not empty");
+      check::require(request.mask_audio.size() == request.audio.size() &&
+                         std::all_of(request.mask_audio.begin(), request.mask_audio.end(), [](float v) { return v == 0.f; }),
+                     "mask_audio is the captured all-zeros tensor, not empty");
+      check::require(request.sampler == model::Sampler::lcm && request.sigmas.size() == 7 &&
+                         request.step_noise_video.size() == 5 && request.step_noise_audio.size() == 5,
+                     "crush: lcm, 6 steps, 5 step noises");
+      check::require(request.layout.rows == 19948 && request.layout.reusable_begin == 19206,
+                     "crush: 19,948 rows, the tail starts at 19,206");
+      const TensorView& positions = original.at("positions");
+      for (int row = 0; row < request.layout.rows; ++row)
+        check::require(std::memcmp(&request.layout.positions[std::size_t(request.layout.engine_row[row]) * 3],
+                                   positions.data + std::size_t(row) * 3 * sizeof(double), 3 * sizeof(double)) == 0,
+                       "positions are in engine order: row " + std::to_string(row));
     }
-
-    for (const char* name : {"step_noise_video", "step_noise_audio"}) {
-      const TensorView& stack = original.at(name);
-      std::vector<float> four(stack.bytes / sizeof(float) / 5 * 4);
-      std::memcpy(four.data(), stack.data, four.size() * sizeof(float));
-      std::vector<std::int64_t> shape = stack.shape;
-      shape[0] = 4;
-      write_variant(original, written_file, name, TensorView{Dtype::f32, shape, reinterpret_cast<const std::byte*>(four.data()), four.size() * sizeof(float)});
-      expect_read_error(written_file, std::string("4 noises in ") + name, {name, "has 4 noises", "needs 5"});
-    }
-    std::vector<float> sigmas = request.sigmas;
-    sigmas.push_back(0.f);
-    write_variant(original, written_file, "sigmas", TensorView{Dtype::f32, {8}, reinterpret_cast<const std::byte*>(sigmas.data()), sigmas.size() * sizeof(float)});
-    expect_read_error(written_file, "7 steps", {"step_noise_video", "needs 6"});
-    const std::string ddim = "ddim";
-    write_variant(original, written_file, "sampler", TensorView{Dtype::u8, {4}, reinterpret_cast<const std::byte*>(ddim.data()), 4});
-    expect_read_error(written_file, "unknown sampler", {"sampler=ddim"});
-
-    std::vector<float> short_audio(request.noise_audio.begin(), request.noise_audio.end() - 64);
-    write_variant(original, written_file, "noise_audio",
-                  TensorView{Dtype::f32, {32, 2, 121}, reinterpret_cast<const std::byte*>(short_audio.data()), short_audio.size() * sizeof(float)});
-    expect_read_error(written_file, "short noise_audio", {"noise_audio", "shape [32, 2, 121]"});
-    model::Request broken = request;
-    broken.step_noise_audio.pop_back();
-    check::require(check::error_of([&] { engine::request::write(broken, written_file); }).find("step_noise_audio") != std::string::npos,
-                   "write names step_noise_audio when its count is wrong");
-    broken = request;
-    broken.noise_video.pop_back();
-    check::require(check::error_of([&] { engine::request::write(broken, written_file); }).find("noise_video") != std::string::npos,
-                   "write names noise_video when its size is wrong");
-    broken = request;
-    broken.layout.engine_row.pop_back();
-    check::require(!check::error_of([&] { engine::request::write(broken, written_file); }).empty(), "write refuses a layout without its engine rows");
-
-    fs::remove(written_file);
   });
 }

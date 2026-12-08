@@ -73,14 +73,38 @@ int main() {
     std::ofstream(ostris) << "x";
     require(model::find_default_image_vae(base) == ostris, "auto prefers ostris over official minimax");
 
+    {
+      const fs::path synth_img = base / "synth_img_vae.safetensors";
+      const fs::path synth_vid = base / "synth_vid_vae.safetensors";
+      const std::vector<std::uint16_t> proj_img(std::size_t(768) * 1024, 0);
+      const std::vector<std::uint16_t> qkv_img(std::size_t(3072) * 1024, 0);
+      const std::vector<std::pair<std::string, TensorView>> img_tensors = {
+          {"decoder.proj_out.weight",
+           {Dtype::f16, {768, 1024}, reinterpret_cast<const std::byte*>(proj_img.data()), proj_img.size() * 2}},
+          {"decoder.transformer_blocks.0.attn.to_qkv.weight",
+           {Dtype::f16, {3072, 1024}, reinterpret_cast<const std::byte*>(qkv_img.data()), qkv_img.size() * 2}}};
+      write_safetensors(synth_img, img_tensors);
+      require(vae::ImageDecoder::is_image_vae_file(synth_img),
+              "synthetic 2D image VAE safetensors must match is_image_vae_file");
+
+      const std::vector<std::pair<std::string, TensorView>> vid_tensors = {
+          {"decoder.proj_out.weight",
+           {Dtype::f16, {3072, 1024}, reinterpret_cast<const std::byte*>(qkv_img.data()), qkv_img.size() * 2}},
+          {"decoder.transformer_blocks.0.attn.to_qkv.weight",
+           {Dtype::f16, {3072, 1024}, reinterpret_cast<const std::byte*>(qkv_img.data()), qkv_img.size() * 2}}};
+      write_safetensors(synth_vid, vid_tensors);
+      require(!vae::ImageDecoder::is_image_vae_file(synth_vid),
+              "wrong-shape proj_out safetensors must NOT match is_image_vae_file");
+    }
+
     const fs::path default_models = check::models_dir();
     const fs::path real_official = default_models.empty() ? fs::path{} : (default_models / "vae" / model::k_minimax_image_vae_file);
-    if (fs::is_regular_file(real_official)) {
+    if (!real_official.empty() && fs::is_regular_file(real_official)) {
       require(vae::ImageDecoder::is_image_vae_file(real_official),
               "real minimax_h3_image_vae_fp16.safetensors must match is_image_vae_file");
     }
-    const fs::path real_video = default_models / "vae" / model::k_vae_fp16_file;
-    if (fs::is_regular_file(real_video)) {
+    const fs::path real_video = default_models.empty() ? fs::path{} : (default_models / "vae" / model::k_vae_fp16_file);
+    if (!real_video.empty() && fs::is_regular_file(real_video)) {
       require(!vae::ImageDecoder::is_image_vae_file(real_video),
               "3D video VAE must NOT match is_image_vae_file");
     }

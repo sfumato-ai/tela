@@ -3,6 +3,7 @@
 #include "core/safetensors.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
+#include "models/common/vram.h"
 #include "models/h3/dit_sampler.h"
 #include "models/h3/layout.h"
 #include "models/h3/options.h"
@@ -331,6 +332,12 @@ void test_resident_codec_vram_guard() {
   require(engine::allows_resident_codecs(true, 0, 24 * GiB), "auto budget on 24 GiB allows codec preload");
   require(engine::allows_resident_codecs(true, 24 * GiB, 24 * GiB), "24 GiB budget on 24 GiB allows codec preload");
   require(engine::allows_resident_codecs(true, 20 * GiB, 24 * GiB), "20 GiB budget on 24 GiB allows codec preload");
+
+  const std::size_t wddm_16gb_budget = vram::usable_from_free(30 * GiB, 14 * GiB, true, 0, 0, 0);
+  require(!engine::allows_resident_codecs(true, wddm_16gb_budget, 16 * GiB),
+          "WDDM 16 GiB (cuda_free=30G, nvml_free=14G) must disable resident codecs");
+  require(!engine::allows_resident_codecs(true, wddm_16gb_budget, 24 * GiB),
+          "WDDM-clamped 14 GiB budget must disable resident codecs even on 24 GiB nominal total");
 }
 
 }

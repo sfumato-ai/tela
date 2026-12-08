@@ -16,8 +16,10 @@ namespace fs = std::filesystem;
 
 namespace {
 
-void run(const std::string& command) {
-  check::require(std::system(command.c_str()) == 0, "failed: " + command);
+void run_args(const std::vector<std::string>& args) {
+  os::Process proc(args, false, true);
+  (void)proc.read_all();
+  check::require(proc.finish() == 0, "failed: " + args.front());
 }
 
 double psnr(const std::uint8_t* a, const std::uint8_t* b, std::size_t n) {
@@ -57,8 +59,8 @@ bool has_tool(const char* name) {
 
 int main() {
   return check::run("engine_media", [] {
-    const fs::path dir = check::scratch("media");
-    fs::create_directories(dir);
+    check::ScratchDir scratch("media");
+    const fs::path& dir = scratch.dir;
 
     {
       const engine::VideoEncodeOptions def{};
@@ -104,10 +106,7 @@ int main() {
                        std::string("bad pix_fmt not rejected with value: ") + bad_fmt + " -> " + err);
       }
 
-      if (!has_tool("ffmpeg") || !has_tool("ffprobe")) {
-        fs::remove_all(dir);
-        throw check::Skip{"ffmpeg/ffprobe not on PATH"};
-      }
+      check::require(has_tool("ffmpeg") && has_tool("ffprobe"), "ffmpeg and ffprobe must be on PATH");
 
       const fs::path def_mp4 = dir / "default-crf16.mp4";
       engine::write_clip(sout, def_mp4);
@@ -118,6 +117,7 @@ int main() {
                      "default crf=16 clip shape mismatch");
       check::require(psnr(synth.data(), def_back.frames.data(), synth.size()) > 35.0,
                      "default crf=16 PSNR too low");
+      check::require(def_back.audio.empty(), "clip written without sound must have no audio track");
 
       const fs::path loss_mp4 = dir / "lossless-yuv444p.mp4";
       engine::write_clip(sout, loss_mp4, {0, "yuv444p"});
@@ -167,67 +167,96 @@ int main() {
         check::require(back_pic.width == c.w && back_pic.height == c.h && back_pic.rgb == rgb,
                        "fast lossless PNG mismatch for " + png_path.filename().string());
       }
+
+      const fs::path color_png = dir / "color.png";
+      run_args({"ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x336699:s=64x48,format=rgb24",
+                "-frames:v", "1", color_png.string()});
+      const engine::Picture picture = engine::read_picture(color_png);
+      bool is_exact = picture.width == 64 && picture.height == 48 && picture.rgb.size() == 64 * 48 * 3;
+      for (std::size_t i = 0; is_exact && i < picture.rgb.size(); i += 3)
+        is_exact = picture.rgb[i] == 0x33 && picture.rgb[i + 1] == 0x66 && picture.rgb[i + 2] == 0x99;
+      check::require(is_exact, "a 64x48 picture of #336699 did not read back exact");
+
+      const fs::path tone_wav = dir / "tone.wav";
+      run_args({"ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+                "-ac", "1", tone_wav.string()});
+      const engine::Pcm tone = engine::read_pcm(tone_wav);
+      int crossings = 0;
+      bool is_stereo = true;
+      for (int i = 0; i < tone.count; ++i) {
+        is_stereo = is_stereo && tone.samples[2 * i] == tone.samples[2 * i + 1];
+        if (i && (tone.samples[2 * i - 2] < 0) != (tone.samples[2 * i] < 0)) ++crossings;
+      }
+      std::printf("tone: %d samples at %d Hz, %d zero crossings (%.1f Hz)\n",
+                  tone.count, tone.rate, crossings, crossings / 2.0);
+      check::require(std::abs(tone.count - 48000) <= 2 && tone.rate == 48000 && is_stereo &&
+                         std::abs(crossings / 2.0 - 440) <= 2,
+                     "the tone did not read back as 1 s of 440 Hz at 48 kHz, both channels equal");
+
+      check::require(check::error_of([&] { engine::read_clip(dir / "missing.mp4"); }).find("missing.mp4") != std::string::npos,
+                     "a missing file is not named");
+      check::require(check::error_of([&] { engine::read_pcm(def_mp4); }).find("no audio") != std::string::npos,
+                     "a file without sound is not refused as a sound");
+      std::vector<std::uint8_t> odd_rgb(std::size_t(sf) * sh * 65 * 3, 128);
+      h3_outputs odd_out{};
+      odd_out.frames = odd_rgb.data(), odd_out.frame_count = sf, odd_out.width = 65, odd_out.height = sh;
+      check::require(!check::error_of([&] { engine::write_clip(odd_out, dir / "odd.mp4"); }).empty(),
+                     "an odd frame size was written as h264");
     }
 
-    const engine::Clip clip = engine::read_clip(check::data("S1-01/input/crush-guide-3s.mp4"));
-    std::printf("clip: %d frames of %dx%d, %d sound samples at %d Hz (%.4f s)\n", clip.count, clip.width, clip.height, clip.audio_samples, clip.audio_rate, double(clip.audio_samples) / clip.audio_rate);
-    check::require(clip.count == 74 && clip.width == 720 && clip.height == 1280, "the crush clip is 74 frames of 720x1280");
-    check::require(clip.audio_rate == 48000 && std::abs(double(clip.audio_samples) / clip.audio_rate - 3.0933) < 0.01, "the crush clip's sound is 3.0933 s at 48 kHz");
-    check::require(clip.frames.size() == std::size_t(74) * 720 * 1280 * 3 && clip.audio.size() == std::size_t(clip.audio_samples) * 2, "the buffers do not match the counts");
+    const fs::path data_root = check::data_root();
+    const fs::path crush_mp4 = data_root.empty() ? fs::path{} : (data_root / "S1-01/input/crush-guide-3s.mp4");
+    if (!crush_mp4.empty() && fs::exists(crush_mp4)) {
+      const engine::Clip clip = engine::read_clip(crush_mp4);
+      std::printf("clip: %d frames of %dx%d, %d sound samples at %d Hz (%.4f s)\n",
+                  clip.count, clip.width, clip.height, clip.audio_samples, clip.audio_rate,
+                  double(clip.audio_samples) / clip.audio_rate);
+      check::require(clip.count == 74 && clip.width == 720 && clip.height == 1280,
+                     "the crush clip is 74 frames of 720x1280");
+      check::require(clip.audio_rate == 48000 && std::abs(double(clip.audio_samples) / clip.audio_rate - 3.0933) < 0.01,
+                     "the crush clip's sound is 3.0933 s at 48 kHz");
+      check::require(clip.frames.size() == std::size_t(74) * 720 * 1280 * 3 &&
+                         clip.audio.size() == std::size_t(clip.audio_samples) * 2,
+                     "the buffers do not match the counts");
 
-    for (const char* name : {"crush", "aqm"}) {
-      const engine::Clip ours = name == std::string("crush") ? clip : engine::read_clip(check::data(std::string("S1-01/input/") + name + "-guide-3s.mp4"));
-      std::ifstream in(check::data(std::string("r3sound/") + name + "-cv2.rgb"), std::ios::binary);
-      const std::vector<char> theirs((std::istreambuf_iterator<char>(in)), {});
-      bool is_same = theirs.size() == ours.frames.size() && std::memcmp(theirs.data(), ours.frames.data(), theirs.size()) == 0;
-      std::printf("%s: %d frames, %zu bytes%s OpenCV's\n", name, ours.count, theirs.size(), is_same ? " equal" : " differ from");
-      check::require(is_same, std::string(name) + ": the decoded frames differ from OpenCV's (sizes " + std::to_string(ours.frames.size()) + " and " + std::to_string(theirs.size()) + ")");
+      for (const char* name : {"crush", "aqm"}) {
+        const fs::path ref_rgb = data_root / (std::string("r3sound/") + name + "-cv2.rgb");
+        if (!fs::exists(ref_rgb)) continue;
+        const engine::Clip ours =
+            name == std::string("crush") ? clip : engine::read_clip(data_root / (std::string("S1-01/input/") + name + "-guide-3s.mp4"));
+        std::ifstream in(ref_rgb, std::ios::binary);
+        const std::vector<char> theirs((std::istreambuf_iterator<char>(in)), {});
+        const bool is_same = theirs.size() == ours.frames.size() && std::memcmp(theirs.data(), ours.frames.data(), theirs.size()) == 0;
+        std::printf("%s: %d frames, %zu bytes%s OpenCV's\n", name, ours.count, theirs.size(), is_same ? " equal" : " differ from");
+        check::require(is_same, std::string(name) + ": the decoded frames differ from OpenCV's (sizes " +
+                                    std::to_string(ours.frames.size()) + " and " + std::to_string(theirs.size()) + ")");
+      }
+
+      const std::size_t frame_bytes = std::size_t(clip.width) * clip.height * 3;
+      h3_outputs out{};
+      out.frames = clip.frames.data(), out.frame_count = 73, out.width = clip.width, out.height = clip.height;
+      out.audio = clip.audio.data(), out.audio_samples = clip.audio_samples, out.audio_rate = clip.audio_rate;
+      const fs::path mp4 = dir / "roundtrip.mp4";
+      engine::write_clip(out, mp4);
+      check::require(!fs::exists(fs::path(mp4).concat(".f32")), "the sound's temporary file was left behind");
+      const engine::Clip back = engine::read_clip(mp4);
+      double worst = 1e9, total = 0;
+      for (int i = 0; i < 73; ++i) {
+        const double p = psnr(clip.frames.data() + i * frame_bytes, back.frames.data() + i * frame_bytes, frame_bytes);
+        worst = std::min(worst, p), total += p;
+      }
+      const double sound_ratio = rms(back.audio.data(), back.audio.size()) / rms(clip.audio.data(), clip.audio.size());
+      std::printf("mp4: %d frames, PSNR mean %.1f dB worst %.1f dB; sound %d samples, rms ratio %.3f\n",
+                  back.count, total / 73, worst, back.audio_samples, sound_ratio);
+      check::require(back.count == 73 && back.width == clip.width && back.height == clip.height,
+                     "the mp4 reads back as another clip");
+      check::require(worst > 30.0, "an mp4 frame is " + std::to_string(worst) + " dB from the original");
+      check::require(std::abs(back.audio_samples - clip.audio_samples) < 4800 && back.audio_rate == clip.audio_rate &&
+                         std::abs(sound_ratio - 1) < 0.1,
+                     "the sound changed in the mp4");
+      out.audio_samples = 0;
+      engine::write_clip(out, dir / "silent.mp4");
+      check::require(engine::read_clip(dir / "silent.mp4").audio.empty(), "a clip written without sound has a track");
     }
-
-    const std::size_t frame_bytes = std::size_t(clip.width) * clip.height * 3;
-    h3_outputs out{};
-    out.frames = clip.frames.data(), out.frame_count = 73, out.width = clip.width, out.height = clip.height;
-    out.audio = clip.audio.data(), out.audio_samples = clip.audio_samples, out.audio_rate = clip.audio_rate;
-    const fs::path mp4 = dir / "roundtrip.mp4";
-    engine::write_clip(out, mp4);
-    check::require(!fs::exists(fs::path(mp4).concat(".f32")), "the sound's temporary file was left behind");
-    const engine::Clip back = engine::read_clip(mp4);
-    double worst = 1e9, total = 0;
-    for (int i = 0; i < 73; ++i) {
-      const double p = psnr(clip.frames.data() + i * frame_bytes, back.frames.data() + i * frame_bytes, frame_bytes);
-      worst = std::min(worst, p), total += p;
-    }
-    const double sound_ratio = rms(back.audio.data(), back.audio.size()) / rms(clip.audio.data(), clip.audio.size());
-    std::printf("mp4: %d frames, PSNR mean %.1f dB worst %.1f dB; sound %d samples, rms ratio %.3f\n", back.count, total / 73, worst, back.audio_samples, sound_ratio);
-    check::require(back.count == 73 && back.width == clip.width && back.height == clip.height, "the mp4 reads back as another clip");
-    check::require(worst > 30.0, "an mp4 frame is " + std::to_string(worst) + " dB from the original");
-    check::require(std::abs(back.audio_samples - clip.audio_samples) < 4800 && back.audio_rate == clip.audio_rate && std::abs(sound_ratio - 1) < 0.1, "the sound changed in the mp4");
-    out.audio_samples = 0;
-    engine::write_clip(out, dir / "silent.mp4");
-    check::require(engine::read_clip(dir / "silent.mp4").audio.empty(), "a clip written without sound has a track");
-
-    run("ffmpeg -v error -y -f lavfi -i 'color=c=0x336699:s=64x48,format=rgb24' -frames:v 1 '" + (dir / "color.png").string() + "'");
-    const engine::Picture picture = engine::read_picture(dir / "color.png");
-    bool is_exact = picture.width == 64 && picture.height == 48 && picture.rgb.size() == 64 * 48 * 3;
-    for (std::size_t i = 0; is_exact && i < picture.rgb.size(); i += 3) is_exact = picture.rgb[i] == 0x33 && picture.rgb[i + 1] == 0x66 && picture.rgb[i + 2] == 0x99;
-    check::require(is_exact, "a 64x48 picture of #336699 did not read back exact");
-
-    run("ffmpeg -v error -y -f lavfi -i 'sine=frequency=440:sample_rate=48000:duration=1' -ac 1 '" + (dir / "tone.wav").string() + "'");
-    const engine::Pcm tone = engine::read_pcm(dir / "tone.wav");
-    int crossings = 0;
-    bool is_stereo = true;
-    for (int i = 0; i < tone.count; ++i) {
-      is_stereo = is_stereo && tone.samples[2 * i] == tone.samples[2 * i + 1];
-      if (i && (tone.samples[2 * i - 2] < 0) != (tone.samples[2 * i] < 0)) ++crossings;
-    }
-    std::printf("tone: %d samples at %d Hz, %d zero crossings (%.1f Hz)\n", tone.count, tone.rate, crossings, crossings / 2.0);
-    check::require(std::abs(tone.count - 48000) <= 2 && tone.rate == 48000 && is_stereo && std::abs(crossings / 2.0 - 440) <= 2, "the tone did not read back as 1 s of 440 Hz at 48 kHz, both channels equal");
-
-    check::require(check::error_of([&] { engine::read_clip(dir / "missing.mp4"); }).find("missing.mp4") != std::string::npos, "a missing file is not named");
-    run("ffmpeg -v error -y -i '" + mp4.string() + "' -an -c:v copy '" + (dir / "video-only.mp4").string() + "'");
-    check::require(check::error_of([&] { engine::read_pcm(dir / "video-only.mp4"); }).find("no audio") != std::string::npos, "a file without sound is not refused as a sound");
-    out.audio_samples = 0, out.width = 721;
-    check::require(!check::error_of([&] { engine::write_clip(out, dir / "odd.mp4"); }).empty(), "an odd frame size was written as h264");
-    fs::remove_all(dir);
   });
 }

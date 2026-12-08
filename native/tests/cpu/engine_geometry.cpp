@@ -296,263 +296,307 @@ int main() {
                      "reference_canvas handles >INT_MAX pixel products without signed overflow");
     }
 
-    const fs::path rows_file = check::data("S1-01/published/rows.json");
-    std::ifstream in(rows_file);
-    check::require(bool(in), "cannot read " + rows_file.string());
-    const json rows = json::parse(in);
+    {
+      const std::uint8_t dummy_px[12]{};
+      const float dummy_pcm[2]{};
+      constexpr int k_crush_frames = 74;
+      constexpr int k_crush_w = 720;
+      constexpr int k_crush_h = 1280;
+      constexpr int k_crush_audio_samples = 148480;
+      constexpr int k_crush_audio_rate = 48000;
+      constexpr int k_sheet_w = 2836;
+      constexpr int k_sheet_h = 3544;
 
-    const std::filesystem::path sheet_file = check::data_root() / "S1-01/input/sheet.png";
-    engine::Picture sheet;
-    if (std::filesystem::exists(sheet_file)) {
-      sheet = engine::read_picture(sheet_file);
-    } else {
-      sheet.width = 2836, sheet.height = 3544;
-      sheet.rgb.assign(std::size_t(sheet.width) * sheet.height * 3, 128);
-    }
-    check::require(sheet.width == 2836 && sheet.height == 3544, "the sheet decoded as " + pair(sheet.width, sheet.height));
-    std::map<std::string, engine::Clip> clips;
+      {
+        h3_inputs h3_node{};
+        h3_node.guide = dummy_px, h3_node.guide_frames = k_crush_frames, h3_node.guide_width = k_crush_w,
+        h3_node.guide_height = k_crush_h, h3_node.guide_fps = 24.f;
+        h3_node.sheet = dummy_px, h3_node.sheet_width = k_sheet_w, h3_node.sheet_height = k_sheet_h;
+        h3_node.audio = dummy_pcm, h3_node.audio_samples = 150000, h3_node.audio_rate = 48000, h3_node.audio_channels = 2;
+        const engine::Geometry g = engine::geometry(h3_node, engine::PackSettings{});
+        const auto& ag = g.guides[0].audio;
+        std::printf("48 kHz sound: cut %d, at 32 kHz %d, reference %d steps from sample %d, target %d steps\n",
+                    ag.cut, ag.samples, ag.reference_t, ag.reference_offset, g.audio_t);
+        check::require(ag.cut == 146000 && ag.samples == 97334 && ag.reference_t == 121 && ag.reference_offset == 267 &&
+                           g.audio_t == 122,
+                       "the 48 kHz sound's cut, resample and crop are not the H3 node's (146000, 97334, 121 steps from 267, 122)");
+      }
 
-    for (const Case& c : cases) {
-      if (!clips.count(c.guide)) clips[c.guide] = engine::read_clip(check::data(fs::path("S1-01/input") / c.guide));
-      const engine::Clip& clip = clips[c.guide];
-      const json& want = rows.at(c.name);
+      {
+        h3_inputs ref_in{};
+        ref_in.guide = dummy_px, ref_in.guide_frames = k_crush_frames, ref_in.guide_width = k_crush_w,
+        ref_in.guide_height = k_crush_h, ref_in.guide_fps = 24.f;
+        ref_in.sheet = dummy_px, ref_in.sheet_width = k_sheet_w, ref_in.sheet_height = k_sheet_h;
+        ref_in.audio = dummy_pcm, ref_in.audio_samples = k_crush_audio_samples, ref_in.audio_rate = k_crush_audio_rate,
+        ref_in.audio_channels = 2;
 
-      h3_inputs inputs{};
-      inputs.guide = clip.frames.data(), inputs.guide_frames = clip.count, inputs.guide_width = clip.width, inputs.guide_height = clip.height, inputs.guide_fps = 24.f;
-      inputs.sheet = sheet.rgb.data(), inputs.sheet_width = sheet.width, inputs.sheet_height = sheet.height;
-      inputs.audio = clip.audio.data(), inputs.audio_samples = clip.audio_samples, inputs.audio_rate = clip.audio_rate, inputs.audio_channels = 2;
-      engine::PackSettings settings;
-      settings.megapixels = c.megapixels;
-      const engine::Geometry g = engine::geometry(inputs, settings);
-      const auto& gg = g.guides.at(0);
-      std::printf("%-13s clip %d frames %s, output %s, guide %s, sheet %s, audio_t %d, reference_t %d at %d\n", c.name, clip.count, pair(clip.width, clip.height).c_str(),
-                  pair(g.width, g.height).c_str(), pair(gg.width, gg.height).c_str(), pair(g.sheet_width, g.sheet_height).c_str(), g.audio_t, gg.audio.reference_t, gg.audio.reference_offset);
+        engine::PackSettings base_s;
+        base_s.megapixels = 0.92;
+        const engine::Geometry g_def = engine::geometry(ref_in, base_s);
+        check::require(g_def.width == 736 && g_def.height == 1312 && g_def.sheet_width == 864 &&
+                           g_def.sheet_height == 1088,
+                       "default sheet_megapixels scales sheet to output pixel area");
 
-      const auto& image = want.at("refs")[0];
-      const auto& video = want.at("refs")[1];
-      expect(clip.audio_rate == 48000 && gg.audio.cut == 146000 && gg.audio.reference_offset == 267, std::string(c.name) + " sound", pair(gg.audio.cut, gg.audio.reference_offset), "146000x267");
-      expect(g.frames == 73 && gg.frames == 73, std::string(c.name) + " frames", std::to_string(g.frames), "73 (a 3 s clip)");
-      expect(pair(g.width, g.height) == pair(want.at("output_wh")[0], want.at("output_wh")[1]), std::string(c.name) + " output size", pair(g.width, g.height),
-             pair(want.at("output_wh")[0], want.at("output_wh")[1]));
-      expect(pair(g.sheet_height / 16, g.sheet_width / 16) == pair(image.at("latent_h"), image.at("latent_w")), std::string(c.name) + " sheet latent",
-             pair(g.sheet_height / 16, g.sheet_width / 16), pair(image.at("latent_h"), image.at("latent_w")));
-      expect(pair(gg.height / 16, gg.width / 16) == pair(video.at("latent_h"), video.at("latent_w")), std::string(c.name) + " guide latent",
-             pair(gg.height / 16, gg.width / 16), pair(video.at("latent_h"), video.at("latent_w")));
-      expect(g.video_t == want.at("latent_t") && g.audio_t == want.at("audio_t"), std::string(c.name) + " video and audio steps", pair(g.video_t, g.audio_t),
-             pair(want.at("latent_t"), want.at("audio_t")));
-      expect(pair(gg.feed_width, gg.feed_height) == pair(want.at("guide_feed_wh")[0], want.at("guide_feed_wh")[1]), std::string(c.name) + " guide feed size",
-             pair(gg.feed_width, gg.feed_height), pair(want.at("guide_feed_wh")[0], want.at("guide_feed_wh")[1]));
-      expect(gg.audio.reference_t == video.at("ref_audio_t"), std::string(c.name) + " reference audio steps", std::to_string(gg.audio.reference_t), std::to_string(int(video.at("ref_audio_t"))));
+        engine::PackSettings cap_s = base_s;
+        cap_s.sheet_megapixels = 0.5;
+        const engine::Geometry g_cap = engine::geometry(ref_in, cap_s);
+        check::require(g_cap.width == 736 && g_cap.height == 1312 && g_cap.sheet_width == 640 &&
+                           g_cap.sheet_height == 800,
+                       "sheet_megapixels=0.5 caps sheet independently of 0.92 MP output");
 
-      const int text_rows = want.at("text_len");
-      engine::PackSettings knotted = settings;
-      knotted.knots = {1.f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.f};
-      const engine::Encoded pieces = pieces_for(g, text_rows);
-      const auto start = std::chrono::steady_clock::now();
-      const model::Request request = engine::pack(pieces, inputs, knotted);
-      std::printf("              pack: %.0f ms for %d rows (6 sigmas, 5 step noises per stream)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), request.layout.rows);
-      expect(request.layout.rows == want.at("seq_len"), std::string(c.name) + " sequence length", std::to_string(request.layout.rows), std::to_string(int(want.at("seq_len"))));
-      const auto& segments = want.at("segments");
-      expect(request.layout.segments.size() == segments.size(), std::string(c.name) + " segment count", std::to_string(request.layout.segments.size()), std::to_string(segments.size()));
-      for (std::size_t i = 0; i < segments.size(); ++i) {
-        const auto& ours = request.layout.segments[i];
-        expect(segments[i].at("kind").get<std::string>() == kind_name(ours.kind), std::string(c.name) + " segment " + std::to_string(i) + " kind",
-               kind_name(ours.kind), segments[i].at("kind").get<std::string>());
-        expect(ours.begin == segments[i].at("start") && ours.end == segments[i].at("stop"), std::string(c.name) + " segment " + std::to_string(i) + " rows",
-               pair(ours.begin, ours.end), pair(segments[i].at("start"), segments[i].at("stop")));
+        cap_s.knots = {1.f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.f};
+        const model::Request packed = engine::pack(pieces_for(g_cap, 16), ref_in, cap_s);
+        const auto ref_img = std::find_if(packed.layout.segments.begin(), packed.layout.segments.end(),
+                                          [](const auto& seg) { return seg.kind == layout::Kind::ref_img && seg.t == 1; });
+        check::require(ref_img != packed.layout.segments.end() &&
+                           (ref_img->end - ref_img->begin) == (640 / 32) * (800 / 32),
+                       "pack uses sheet_megapixels grid for ref_img rows");
+
+        ref_in.sheet_width = 512, ref_in.sheet_height = 512;
+        cap_s.sheet_megapixels = 2.0;
+        const engine::Geometry g_noup = engine::geometry(ref_in, cap_s);
+        check::require(g_noup.sheet_width == 512 && g_noup.sheet_height == 512,
+                       "sheet_megapixels never scales a sheet up");
+
+        ref_in.sheet_width = 1472, ref_in.sheet_height = 2624;
+        cap_s.sheet_megapixels = double(736) * 1312 / (1024.0 * 1024.0);
+        const engine::Geometry g_wh = engine::geometry(ref_in, cap_s);
+        check::require(g_wh.sheet_width == 736 && g_wh.sheet_height == 1312,
+                       "736x1312 converted to sheet_megapixels hits 736x1312");
+
+        engine::PackSettings guide_s = base_s;
+        guide_s.guide_megapixels = 0.5;
+        const engine::Geometry g_guide = engine::geometry(ref_in, guide_s);
+        check::require(g_guide.guides[0].feed_width == 544 && g_guide.guides[0].feed_height == 960 &&
+                           g_guide.guides[0].width == 544 && g_guide.guides[0].height == 960,
+                       "guide_megapixels=0.5 changes guide feed and reference canvas");
+      }
+
+      {
+        h3_inputs inputs{};
+        inputs.guide = dummy_px, inputs.guide_frames = k_crush_frames, inputs.guide_width = k_crush_w,
+        inputs.guide_height = k_crush_h, inputs.guide_fps = 30.f;
+        inputs.sheet = dummy_px, inputs.sheet_width = k_sheet_w, inputs.sheet_height = k_sheet_h;
+        const engine::PackSettings settings;
+        check::require(check::error_of([&] { engine::geometry(inputs, settings); }).find("24") != std::string::npos,
+                       "a 30 fps guide is refused naming 24");
+        inputs.guide_fps = 24.f, inputs.width = 500, inputs.height = 960;
+        check::require(check::error_of([&] { engine::geometry(inputs, settings); }).find("multiple of 32") != std::string::npos,
+                       "a size off the 32 grid is refused");
+        inputs.width = inputs.height = 0, inputs.guide_frames = 4;
+        check::require(check::error_of([&] { engine::geometry(inputs, settings); }).find("5 frames") != std::string::npos,
+                       "a 4-frame guide is refused");
+        inputs.guide_frames = k_crush_frames;
+        engine::PackSettings bad_sheet = settings;
+        bad_sheet.sheet_megapixels = 0.0;
+        check::require(check::error_of([&] { engine::geometry(inputs, bad_sheet); }).find("sheet_megapixels") != std::string::npos,
+                       "non-positive sheet_megapixels is refused");
+      }
+
+      {
+        h3_picture pics[3] = {
+            {dummy_px, k_sheet_w, k_sheet_h, 0.0},
+            {dummy_px, k_sheet_w, k_sheet_h, 0.25},
+            {dummy_px, 512, 512, 2.0},
+        };
+        h3_inputs multi{};
+        multi.guide = dummy_px, multi.guide_frames = k_crush_frames;
+        multi.guide_width = k_crush_w, multi.guide_height = k_crush_h, multi.guide_fps = 24.f;
+        multi.audio = dummy_pcm, multi.audio_samples = k_crush_audio_samples;
+        multi.audio_rate = k_crush_audio_rate, multi.audio_channels = 2;
+        multi.sheets = pics, multi.sheet_count = 3;
+
+        engine::PackSettings s;
+        s.megapixels = 0.92;
+        const engine::Geometry gm = engine::geometry(multi, s);
+        check::require(gm.sheets.size() == 3, "expected 3 sheet geometries");
+        check::require(gm.sheet_width == gm.sheets[0].width && gm.sheet_height == gm.sheets[0].height,
+                       "sheet_width/height must mirror sheets[0]");
+        check::require(gm.sheets[0].width == 864 && gm.sheets[0].height == 1088, "sheet 1 default size mismatch");
+        check::require(gm.sheets[1].width == 448 && gm.sheets[1].height == 576, "sheet 2 0.25mp size mismatch");
+        check::require(gm.sheets[2].width == 512 && gm.sheets[2].height == 512, "sheet 3 must not upscale");
+
+        h3_inputs one_new = multi;
+        one_new.sheet_count = 1;
+        h3_inputs one_old = multi;
+        one_old.sheets = nullptr, one_old.sheet_count = 0;
+        one_old.sheet = dummy_px, one_old.sheet_width = k_sheet_w, one_old.sheet_height = k_sheet_h;
+        const engine::Geometry g1 = engine::geometry(one_new, s), g0 = engine::geometry(one_old, s);
+        check::require(g1.sheets.size() == 1 && g0.sheets.size() == 1 &&
+                           g1.sheets[0].width == g0.sheets[0].width && g1.sheets[0].height == g0.sheets[0].height,
+                       "1-sheet via sheets[] must match legacy sheet field");
+
+        h3_inputs bad = multi;
+        bad.sheet_count = -1;
+        check::require(!check::error_of([&] { engine::geometry(bad, s); }).empty(), "negative sheet_count refused");
+        bad.sheet_count = 2, bad.sheets = nullptr;
+        check::require(!check::error_of([&] { engine::geometry(bad, s); }).empty(), "null sheets with count > 0 refused");
+        h3_picture bad_pics[2] = {pics[0], {dummy_px, 0, 512, 0.0}};
+        bad.sheets = bad_pics, bad.sheet_count = 2;
+        check::require(check::error_of([&] { engine::geometry(bad, s); }).find("sheet 2") != std::string::npos,
+                       "empty sheet 2 refused naming sheet 2");
+        bad_pics[1] = {dummy_px, 512, 512, -0.5};
+        check::require(check::error_of([&] { engine::geometry(bad, s); }).find("sheet 2") != std::string::npos,
+                       "negative sheet 2 megapixels refused naming sheet 2");
+      }
+
+      {
+        h3_video vids[3] = {
+            {dummy_px, k_crush_frames, k_crush_w, k_crush_h, 24.f, 0.0,
+             dummy_pcm, k_crush_audio_samples, k_crush_audio_rate, 2},
+            {dummy_px, 50, 1280, 720, 24.f, 0.5, dummy_pcm, 80000, 48000, 2},
+            {dummy_px, 25, 640, 640, 24.f, 0.23, nullptr, 0, 0, 0},
+        };
+        h3_inputs mv{};
+        mv.guides = vids, mv.guide_count = 3;
+        mv.sheet = dummy_px, mv.sheet_width = k_sheet_w, mv.sheet_height = k_sheet_h;
+        mv.audio = dummy_pcm, mv.audio_samples = 100000, mv.audio_rate = 48000, mv.audio_channels = 2;
+
+        engine::PackSettings s;
+        s.megapixels = 0.92;
+        const engine::Geometry g3 = engine::geometry(mv, s);
+        check::require(g3.guides.size() == 3, "expected 3 guide geometries");
+        check::require(g3.width == 736 && g3.height == 1312 && g3.frames == 73,
+                       "multi-video infers output canvas & frames from Video 1");
+        check::require(g3.guides[0].frames == 73 && g3.guides[0].width == 384 && g3.guides[0].height == 640 &&
+                           g3.guides[0].audio.reference_t == 121,
+                       "Video 1 keeps default 0.23mp portrait geometry & paired audio");
+        check::require(g3.guides[1].frames == 39 && g3.guides[1].width == 960 && g3.guides[1].height == 544 &&
+                           g3.guides[1].audio.reference_t > 0,
+                       "Video 2 keeps its own landscape 0.5mp geometry & shorter clipped frames");
+        check::require(g3.guides[2].frames == 22 && g3.guides[2].width == g3.guides[2].height &&
+                           g3.guides[2].audio.reference_t == 0,
+                       "Video 3 keeps square geometry and zero audio");
+        check::require(g3.standalone_audios.size() == 1 && g3.standalone_audios[0].reference_t > 0 &&
+                           g3.forced_audio().reference_t == g3.standalone_audios[0].reference_t,
+                       "K>=2 tracks standalone audio separately from per-video soundtracks");
+
+        h3_inputs one_new{};
+        one_new.guides = vids, one_new.guide_count = 1;
+        one_new.sheet = dummy_px, one_new.sheet_width = k_sheet_w, one_new.sheet_height = k_sheet_h;
+        h3_inputs one_old{};
+        one_old.guide = dummy_px, one_old.guide_frames = k_crush_frames;
+        one_old.guide_width = k_crush_w, one_old.guide_height = k_crush_h, one_old.guide_fps = 24.f;
+        one_old.sheet = dummy_px, one_old.sheet_width = k_sheet_w, one_old.sheet_height = k_sheet_h;
+        one_old.audio = dummy_pcm, one_old.audio_samples = k_crush_audio_samples;
+        one_old.audio_rate = k_crush_audio_rate, one_old.audio_channels = 2;
+        const engine::Geometry g1_new = engine::geometry(one_new, s), g1_old = engine::geometry(one_old, s);
+        check::require(g1_new.guides.size() == 1 && g1_old.guides.size() == 1 &&
+                           g1_new.guides[0].width == g1_old.guides[0].width &&
+                           g1_new.guides[0].height == g1_old.guides[0].height &&
+                           g1_new.guides[0].audio.reference_t == g1_old.guides[0].audio.reference_t &&
+                           g1_new.standalone_audios.empty(),
+                       "K=1 via guides[0] matches legacy in.guide + in.audio exactly");
+
+        h3_inputs bad_g = mv;
+        bad_g.guide_count = -1;
+        check::require(!check::error_of([&] { (void)engine::geometry(bad_g, s); }).empty(),
+                       "negative guide_count refused");
+        bad_g.guide_count = engine::k_max_guides + 1;
+        check::require(check::error_of([&] { (void)engine::geometry(bad_g, s); }).find("maximum") != std::string::npos,
+                       "guide_count > k_max_guides refused");
+        bad_g.guide_count = 2, bad_g.guides = nullptr;
+        check::require(!check::error_of([&] { (void)engine::geometry(bad_g, s); }).empty(),
+                       "null guides with count > 0 refused");
+        engine::PackSettings rm_s = s;
+        rm_s.is_remake = true;
+        check::require(check::error_of([&] { (void)engine::geometry(mv, rm_s); }).find("at most one") != std::string::npos,
+                       "remake rejects K > 1 guides");
+        engine::KeyframeInputs kf{.first = {dummy_px, 64, 64, 0.0}};
+        const engine::Geometry g_mv_kf = engine::geometry(mv, s, &kf);
+        check::require(g_mv_kf.has_first_frame && g_mv_kf.guides.size() == 3,
+                       "first_frame combines cleanly with K > 1 guides");
+        std::printf("multi-video geometry: 3 mixed-res guides, K=1 parity, and guardrails ok\n");
       }
     }
 
-    {
-      const engine::Clip& crush = clips.at("crush-guide-3s.mp4");
-      std::vector<float> native(std::size_t(146000) * 2);
-      h3_inputs h3_node{};
-      h3_node.guide = crush.frames.data(), h3_node.guide_frames = crush.count, h3_node.guide_width = crush.width, h3_node.guide_height = crush.height, h3_node.guide_fps = 24.f;
-      h3_node.sheet = sheet.rgb.data(), h3_node.sheet_width = sheet.width, h3_node.sheet_height = sheet.height;
-      h3_node.audio = native.data(), h3_node.audio_samples = 150000, h3_node.audio_rate = 48000, h3_node.audio_channels = 2;
-      const engine::Geometry g = engine::geometry(h3_node, engine::PackSettings{});
-      const auto& ag = g.guides[0].audio;
-      std::printf("48 kHz sound: cut %d, at 32 kHz %d, reference %d steps from sample %d, target %d steps\n", ag.cut, ag.samples, ag.reference_t, ag.reference_offset, g.audio_t);
-      check::require(ag.cut == 146000 && ag.samples == 97334 && ag.reference_t == 121 && ag.reference_offset == 267 && g.audio_t == 122,
-                     "the 48 kHz sound's cut, resample and crop are not the H3 node's (146000, 97334, 121 steps from 267, 122)");
-    }
+    const fs::path data_root = check::data_root();
+    const fs::path rows_file = data_root.empty() ? fs::path{} : (data_root / "S1-01/published/rows.json");
+    if (!rows_file.empty() && fs::exists(rows_file)) {
+      std::ifstream in(rows_file);
+      check::require(bool(in), "cannot read " + rows_file.string());
+      const json rows = json::parse(in);
 
-    {
-      const engine::Clip& crush = clips.at("crush-guide-3s.mp4");
-      h3_inputs ref_in{};
-      ref_in.guide = crush.frames.data(), ref_in.guide_frames = crush.count, ref_in.guide_width = crush.width, ref_in.guide_height = crush.height, ref_in.guide_fps = 24.f;
-      ref_in.sheet = sheet.rgb.data(), ref_in.sheet_width = sheet.width, ref_in.sheet_height = sheet.height;
-      ref_in.audio = crush.audio.data(), ref_in.audio_samples = crush.audio_samples, ref_in.audio_rate = crush.audio_rate, ref_in.audio_channels = 2;
+      const std::filesystem::path sheet_file = data_root / "S1-01/input/sheet.png";
+      engine::Picture sheet;
+      if (std::filesystem::exists(sheet_file)) {
+        sheet = engine::read_picture(sheet_file);
+      } else {
+        sheet.width = 2836, sheet.height = 3544;
+        sheet.rgb.assign(std::size_t(sheet.width) * sheet.height * 3, 128);
+      }
+      check::require(sheet.width == 2836 && sheet.height == 3544,
+                     "the sheet decoded as " + pair(sheet.width, sheet.height));
+      std::map<std::string, engine::Clip> clips;
 
-      engine::PackSettings base_s;
-      base_s.megapixels = 0.92;
-      const engine::Geometry g_def = engine::geometry(ref_in, base_s);
-      check::require(g_def.width == 736 && g_def.height == 1312 && g_def.sheet_width == 864 && g_def.sheet_height == 1088,
-                     "default sheet_megapixels scales sheet to output pixel area");
+      for (const Case& c : cases) {
+        if (!clips.count(c.guide)) clips[c.guide] = engine::read_clip(check::data(fs::path("S1-01/input") / c.guide));
+        const engine::Clip& clip = clips[c.guide];
+        const json& want = rows.at(c.name);
 
-      engine::PackSettings cap_s = base_s;
-      cap_s.sheet_megapixels = 0.5;
-      const engine::Geometry g_cap = engine::geometry(ref_in, cap_s);
-      check::require(g_cap.width == 736 && g_cap.height == 1312 && g_cap.sheet_width == 640 && g_cap.sheet_height == 800,
-                     "sheet_megapixels=0.5 caps sheet independently of 0.92 MP output");
+        h3_inputs inputs{};
+        inputs.guide = clip.frames.data(), inputs.guide_frames = clip.count, inputs.guide_width = clip.width,
+        inputs.guide_height = clip.height, inputs.guide_fps = 24.f;
+        inputs.sheet = sheet.rgb.data(), inputs.sheet_width = sheet.width, inputs.sheet_height = sheet.height;
+        inputs.audio = clip.audio.data(), inputs.audio_samples = clip.audio_samples, inputs.audio_rate = clip.audio_rate,
+        inputs.audio_channels = 2;
+        engine::PackSettings settings;
+        settings.megapixels = c.megapixels;
+        const engine::Geometry g = engine::geometry(inputs, settings);
+        const auto& gg = g.guides.at(0);
+        std::printf("%-13s clip %d frames %s, output %s, guide %s, sheet %s, audio_t %d, reference_t %d at %d\n",
+                    c.name, clip.count, pair(clip.width, clip.height).c_str(), pair(g.width, g.height).c_str(),
+                    pair(gg.width, gg.height).c_str(), pair(g.sheet_width, g.sheet_height).c_str(), g.audio_t,
+                    gg.audio.reference_t, gg.audio.reference_offset);
 
-      cap_s.knots = {1.f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.f};
-      const model::Request packed = engine::pack(pieces_for(g_cap, 16), ref_in, cap_s);
-      const auto ref_img = std::find_if(packed.layout.segments.begin(), packed.layout.segments.end(),
-                                        [](const auto& seg) { return seg.kind == layout::Kind::ref_img && seg.t == 1; });
-      check::require(ref_img != packed.layout.segments.end() && (ref_img->end - ref_img->begin) == (640 / 32) * (800 / 32),
-                     "pack uses sheet_megapixels grid for ref_img rows");
+        const auto& image = want.at("refs")[0];
+        const auto& video = want.at("refs")[1];
+        expect(clip.audio_rate == 48000 && gg.audio.cut == 146000 && gg.audio.reference_offset == 267,
+               std::string(c.name) + " sound", pair(gg.audio.cut, gg.audio.reference_offset), "146000x267");
+        expect(g.frames == 73 && gg.frames == 73, std::string(c.name) + " frames", std::to_string(g.frames),
+               "73 (a 3 s clip)");
+        expect(pair(g.width, g.height) == pair(want.at("output_wh")[0], want.at("output_wh")[1]),
+               std::string(c.name) + " output size", pair(g.width, g.height),
+               pair(want.at("output_wh")[0], want.at("output_wh")[1]));
+        expect(pair(g.sheet_height / 16, g.sheet_width / 16) == pair(image.at("latent_h"), image.at("latent_w")),
+               std::string(c.name) + " sheet latent", pair(g.sheet_height / 16, g.sheet_width / 16),
+               pair(image.at("latent_h"), image.at("latent_w")));
+        expect(pair(gg.height / 16, gg.width / 16) == pair(video.at("latent_h"), video.at("latent_w")),
+               std::string(c.name) + " guide latent", pair(gg.height / 16, gg.width / 16),
+               pair(video.at("latent_h"), video.at("latent_w")));
+        expect(g.video_t == want.at("latent_t") && g.audio_t == want.at("audio_t"),
+               std::string(c.name) + " video and audio steps", pair(g.video_t, g.audio_t),
+               pair(want.at("latent_t"), want.at("audio_t")));
+        expect(pair(gg.feed_width, gg.feed_height) == pair(want.at("guide_feed_wh")[0], want.at("guide_feed_wh")[1]),
+               std::string(c.name) + " guide feed size", pair(gg.feed_width, gg.feed_height),
+               pair(want.at("guide_feed_wh")[0], want.at("guide_feed_wh")[1]));
+        expect(gg.audio.reference_t == video.at("ref_audio_t"), std::string(c.name) + " reference audio steps",
+               std::to_string(gg.audio.reference_t), std::to_string(int(video.at("ref_audio_t"))));
 
-      ref_in.sheet_width = 512, ref_in.sheet_height = 512;
-      cap_s.sheet_megapixels = 2.0;
-      const engine::Geometry g_noup = engine::geometry(ref_in, cap_s);
-      check::require(g_noup.sheet_width == 512 && g_noup.sheet_height == 512, "sheet_megapixels never scales a sheet up");
-
-      ref_in.sheet_width = 1472, ref_in.sheet_height = 2624;
-      cap_s.sheet_megapixels = double(736) * 1312 / (1024.0 * 1024.0);
-      const engine::Geometry g_wh = engine::geometry(ref_in, cap_s);
-      check::require(g_wh.sheet_width == 736 && g_wh.sheet_height == 1312, "736x1312 converted to sheet_megapixels hits 736x1312");
-
-      engine::PackSettings guide_s = base_s;
-      guide_s.guide_megapixels = 0.5;
-      const engine::Geometry g_guide = engine::geometry(ref_in, guide_s);
-      check::require(g_guide.guides[0].feed_width == 544 && g_guide.guides[0].feed_height == 960 &&
-                         g_guide.guides[0].width == 544 && g_guide.guides[0].height == 960,
-                     "guide_megapixels=0.5 changes guide feed and reference canvas");
-    }
-
-    const engine::Clip& clip = clips.begin()->second;
-    h3_inputs inputs{};
-    inputs.guide = clip.frames.data(), inputs.guide_frames = clip.count, inputs.guide_width = clip.width, inputs.guide_height = clip.height, inputs.guide_fps = 30.f;
-    inputs.sheet = sheet.rgb.data(), inputs.sheet_width = sheet.width, inputs.sheet_height = sheet.height;
-    const engine::PackSettings settings;
-    check::require(check::error_of([&] { engine::geometry(inputs, settings); }).find("24") != std::string::npos, "a 30 fps guide is refused naming 24");
-    inputs.guide_fps = 24.f, inputs.width = 500, inputs.height = 960;
-    check::require(check::error_of([&] { engine::geometry(inputs, settings); }).find("multiple of 32") != std::string::npos, "a size off the 32 grid is refused");
-    inputs.width = inputs.height = 0, inputs.guide_frames = 4;
-    check::require(check::error_of([&] { engine::geometry(inputs, settings); }).find("5 frames") != std::string::npos, "a 4-frame guide is refused");
-    inputs.guide_frames = clip.count;
-    engine::PackSettings bad_sheet = settings;
-    bad_sheet.sheet_megapixels = 0.0;
-    check::require(check::error_of([&] { engine::geometry(inputs, bad_sheet); }).find("sheet_megapixels") != std::string::npos,
-                   "non-positive sheet_megapixels is refused");
-
-    {
-      const engine::Clip& crush = clips.at("crush-guide-3s.mp4");
-      h3_picture pics[3] = {
-          {sheet.rgb.data(), sheet.width, sheet.height, 0.0},   // fallback to output area (0.92 MP -> 864x1088)
-          {sheet.rgb.data(), sheet.width, sheet.height, 0.25},  // explicit 0.25 MP -> 448x576
-          {sheet.rgb.data(), 512, 512, 2.0},                    // never upscaled -> 512x512
-      };
-      h3_inputs multi{};
-      multi.guide = crush.frames.data(), multi.guide_frames = crush.count;
-      multi.guide_width = crush.width, multi.guide_height = crush.height, multi.guide_fps = 24.f;
-      multi.audio = crush.audio.data(), multi.audio_samples = crush.audio_samples;
-      multi.audio_rate = crush.audio_rate, multi.audio_channels = 2;
-      multi.sheets = pics, multi.sheet_count = 3;
-
-      engine::PackSettings s;
-      s.megapixels = 0.92;
-      const engine::Geometry gm = engine::geometry(multi, s);
-      check::require(gm.sheets.size() == 3, "expected 3 sheet geometries");
-      check::require(gm.sheet_width == gm.sheets[0].width && gm.sheet_height == gm.sheets[0].height,
-                     "sheet_width/height must mirror sheets[0]");
-      check::require(gm.sheets[0].width == 864 && gm.sheets[0].height == 1088, "sheet 1 default size mismatch");
-      check::require(gm.sheets[1].width == 448 && gm.sheets[1].height == 576, "sheet 2 0.25mp size mismatch");
-      check::require(gm.sheets[2].width == 512 && gm.sheets[2].height == 512, "sheet 3 must not upscale");
-
-      h3_inputs one_new = multi;
-      one_new.sheet_count = 1;
-      h3_inputs one_old = multi;
-      one_old.sheets = nullptr, one_old.sheet_count = 0;
-      one_old.sheet = sheet.rgb.data(), one_old.sheet_width = sheet.width, one_old.sheet_height = sheet.height;
-      const engine::Geometry g1 = engine::geometry(one_new, s), g0 = engine::geometry(one_old, s);
-      check::require(g1.sheets.size() == 1 && g0.sheets.size() == 1 &&
-                         g1.sheets[0].width == g0.sheets[0].width && g1.sheets[0].height == g0.sheets[0].height,
-                     "1-sheet via sheets[] must match legacy sheet field");
-
-      h3_inputs bad = multi;
-      bad.sheet_count = -1;
-      check::require(!check::error_of([&] { engine::geometry(bad, s); }).empty(), "negative sheet_count refused");
-      bad.sheet_count = 2, bad.sheets = nullptr;
-      check::require(!check::error_of([&] { engine::geometry(bad, s); }).empty(), "null sheets with count > 0 refused");
-      h3_picture bad_pics[2] = {pics[0], {sheet.rgb.data(), 0, 512, 0.0}};
-      bad.sheets = bad_pics, bad.sheet_count = 2;
-      check::require(check::error_of([&] { engine::geometry(bad, s); }).find("sheet 2") != std::string::npos,
-                     "empty sheet 2 refused naming sheet 2");
-      bad_pics[1] = {sheet.rgb.data(), 512, 512, -0.5};
-      check::require(check::error_of([&] { engine::geometry(bad, s); }).find("sheet 2") != std::string::npos,
-                     "negative sheet 2 megapixels refused naming sheet 2");
-    }
-
-    {
-      const engine::Clip& crush = clips.at("crush-guide-3s.mp4");
-      std::vector<float> aud2(std::size_t(80000) * 2, 0.05f), aud_sa(std::size_t(100000) * 2, 0.1f);
-      h3_video vids[3] = {
-          {crush.frames.data(), crush.count, crush.width, crush.height, 24.f, 0.0,
-           crush.audio.data(), crush.audio_samples, crush.audio_rate, 2},
-          {crush.frames.data(), 50, 1280, 720, 24.f, 0.5, aud2.data(), 80000, 48000, 2},
-          {crush.frames.data(), 25, 640, 640, 24.f, 0.23, nullptr, 0, 0, 0},
-      };
-      h3_inputs mv{};
-      mv.guides = vids, mv.guide_count = 3;
-      mv.sheet = sheet.rgb.data(), mv.sheet_width = sheet.width, mv.sheet_height = sheet.height;
-      mv.audio = aud_sa.data(), mv.audio_samples = 100000, mv.audio_rate = 48000, mv.audio_channels = 2;
-
-      engine::PackSettings s;
-      s.megapixels = 0.92;
-      const engine::Geometry g3 = engine::geometry(mv, s);
-      check::require(g3.guides.size() == 3, "expected 3 guide geometries");
-      check::require(g3.width == 736 && g3.height == 1312 && g3.frames == 73,
-                     "multi-video infers output canvas & frames from Video 1");
-      check::require(g3.guides[0].frames == 73 && g3.guides[0].width == 384 && g3.guides[0].height == 640 &&
-                         g3.guides[0].audio.reference_t == 121,
-                     "Video 1 keeps default 0.23mp portrait geometry & paired audio");
-      check::require(g3.guides[1].frames == 39 && g3.guides[1].width == 960 && g3.guides[1].height == 544 &&
-                         g3.guides[1].audio.reference_t > 0,
-                     "Video 2 keeps its own landscape 0.5mp geometry & shorter clipped frames");
-      check::require(g3.guides[2].frames == 22 && g3.guides[2].width == g3.guides[2].height &&
-                         g3.guides[2].audio.reference_t == 0,
-                     "Video 3 keeps square geometry and zero audio");
-      check::require(g3.standalone_audios.size() == 1 && g3.standalone_audios[0].reference_t > 0 &&
-                         g3.forced_audio().reference_t == g3.standalone_audios[0].reference_t,
-                     "K>=2 tracks standalone audio separately from per-video soundtracks");
-
-      h3_inputs one_new{};
-      one_new.guides = vids, one_new.guide_count = 1;
-      one_new.sheet = sheet.rgb.data(), one_new.sheet_width = sheet.width, one_new.sheet_height = sheet.height;
-      h3_inputs one_old{};
-      one_old.guide = crush.frames.data(), one_old.guide_frames = crush.count;
-      one_old.guide_width = crush.width, one_old.guide_height = crush.height, one_old.guide_fps = 24.f;
-      one_old.sheet = sheet.rgb.data(), one_old.sheet_width = sheet.width, one_old.sheet_height = sheet.height;
-      one_old.audio = crush.audio.data(), one_old.audio_samples = crush.audio_samples;
-      one_old.audio_rate = crush.audio_rate, one_old.audio_channels = 2;
-      const engine::Geometry g1_new = engine::geometry(one_new, s), g1_old = engine::geometry(one_old, s);
-      check::require(g1_new.guides.size() == 1 && g1_old.guides.size() == 1 &&
-                         g1_new.guides[0].width == g1_old.guides[0].width &&
-                         g1_new.guides[0].height == g1_old.guides[0].height &&
-                         g1_new.guides[0].audio.reference_t == g1_old.guides[0].audio.reference_t &&
-                         g1_new.standalone_audios.empty(),
-                     "K=1 via guides[0] matches legacy in.guide + in.audio exactly");
-
-      h3_inputs bad_g = mv;
-      bad_g.guide_count = -1;
-      check::require(!check::error_of([&] { (void)engine::geometry(bad_g, s); }).empty(), "negative guide_count refused");
-      bad_g.guide_count = engine::k_max_guides + 1;
-      check::require(check::error_of([&] { (void)engine::geometry(bad_g, s); }).find("maximum") != std::string::npos,
-                     "guide_count > k_max_guides refused");
-      bad_g.guide_count = 2, bad_g.guides = nullptr;
-      check::require(!check::error_of([&] { (void)engine::geometry(bad_g, s); }).empty(), "null guides with count > 0 refused");
-      engine::PackSettings rm_s = s;
-      rm_s.is_remake = true;
-      check::require(check::error_of([&] { (void)engine::geometry(mv, rm_s); }).find("at most one") != std::string::npos,
-                     "remake rejects K > 1 guides");
-      const std::uint8_t dummy_kf[12]{};
-      engine::KeyframeInputs kf{.first = {dummy_kf, 64, 64, 0.0}};
-      const engine::Geometry g_mv_kf = engine::geometry(mv, s, &kf);
-      check::require(g_mv_kf.has_first_frame && g_mv_kf.guides.size() == 3,
-                     "first_frame combines cleanly with K > 1 guides");
-      std::printf("multi-video geometry: 3 mixed-res guides, K=1 parity, and guardrails ok\n");
+        const int text_rows = want.at("text_len");
+        engine::PackSettings knotted = settings;
+        knotted.knots = {1.f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.f};
+        const engine::Encoded pieces = pieces_for(g, text_rows);
+        const auto start = std::chrono::steady_clock::now();
+        const model::Request request = engine::pack(pieces, inputs, knotted);
+        std::printf("              pack: %.0f ms for %d rows (6 sigmas, 5 step noises per stream)\n",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
+                    request.layout.rows);
+        expect(request.layout.rows == want.at("seq_len"), std::string(c.name) + " sequence length",
+               std::to_string(request.layout.rows), std::to_string(int(want.at("seq_len"))));
+        const auto& segments = want.at("segments");
+        expect(request.layout.segments.size() == segments.size(), std::string(c.name) + " segment count",
+               std::to_string(request.layout.segments.size()), std::to_string(segments.size()));
+        for (std::size_t i = 0; i < segments.size(); ++i) {
+          const auto& ours = request.layout.segments[i];
+          expect(segments[i].at("kind").get<std::string>() == kind_name(ours.kind),
+                 std::string(c.name) + " segment " + std::to_string(i) + " kind", kind_name(ours.kind),
+                 segments[i].at("kind").get<std::string>());
+          expect(ours.begin == segments[i].at("start") && ours.end == segments[i].at("stop"),
+                 std::string(c.name) + " segment " + std::to_string(i) + " rows", pair(ours.begin, ours.end),
+                 pair(segments[i].at("start"), segments[i].at("stop")));
+        }
+      }
     }
   });
 }

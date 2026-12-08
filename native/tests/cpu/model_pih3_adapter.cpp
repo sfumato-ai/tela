@@ -227,6 +227,25 @@ int main() {
                          fc1_ov->swap_row_halves,
                      "Diffusers full-weight ff.net.0.proj overlay flags swap_row_halves");
 
+      std::unordered_set<std::string> synth_non_lora;
+      for (const auto& [canonical, _] : head_expected) {
+        const auto m = model::detail::resolve_overlay_name(diff_st, root, canonical);
+        check::require(m.has_value(), "synthetic completeness head: " + std::string(canonical));
+        synth_non_lora.insert(m->name);
+      }
+      for (int i = 0; i < model::block_count; ++i) {
+        const auto m = model::detail::resolve_overlay_name(
+            diff_st, root, "blocks." + std::to_string(i) + ".adaln_proj.linear.weight");
+        check::require(m.has_value(), "synthetic completeness block adaln_proj");
+        synth_non_lora.insert(m->name);
+      }
+      synth_non_lora.insert(fc1_ov->name);
+      std::size_t synth_actual_non_lora = 0;
+      for (const std::string& n : diff_st.names())
+        if (n.find(".lora_") == std::string::npos) ++synth_actual_non_lora;
+      check::require(synth_non_lora.size() == 58 && synth_non_lora.size() == synth_actual_non_lora,
+                     "all 58 synthetic non-LoRA adapter tensors must resolve with zero ignored");
+
       check::require(model::has_dit_overlay_tensors(diff_vae), "Diffusers pi-H3 adapter detected as DiT overlay");
       check::require(model::has_dit_overlay_tensors(comfy_dwd), "ComfyUI DWD adapter detected as DiT overlay");
       check::require(!model::has_dit_overlay_tensors(plain_lora), "normal LoRA must NOT trigger DiT overlay");

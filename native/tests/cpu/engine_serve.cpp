@@ -464,7 +464,8 @@ void test_openai_images_generations_and_edits() {
           "multipart image[] with filename-before-name parses both uploads");
   for (const std::string& p : last_spec.refs) require(!fs::exists(p), "multipart temp cleaned up");
 
-  if (has_ffmpeg()) {
+  require(has_ffmpeg(), "ffmpeg required on PATH for RGBA mask test");
+  {
     const fs::path rgba_mask_path = tmp.dir / "rgba_mask.png";
     std::vector<std::uint8_t> rgba(4u * 4u * 4u, 0u);
     for (int y = 0; y < 4; ++y) {
@@ -572,14 +573,21 @@ void test_openai_videos_contract() {
   require(j1["remixed_from_video_id"].is_null(), "remixed_from_video_id present as null");
   const std::string id1 = j1["id"].get<std::string>();
 
-  nlohmann::json done1;
-  for (int i = 0; i < 100; ++i) {
-    const auto g = cli_http.Get("/v1/videos/" + id1);
-    require(g && g->status == 200, "GET /v1/videos/{id} 200");
-    done1 = nlohmann::json::parse(g->body);
-    if (done1["status"] == "completed") break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
+  const auto wait_video_status = [](httplib::Client& client, const std::string& id, std::string_view want,
+                                    const httplib::Headers& hdrs = {}) -> nlohmann::json {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    nlohmann::json last;
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto g = hdrs.empty() ? client.Get("/v1/videos/" + id) : client.Get("/v1/videos/" + id, hdrs);
+      require(g && g->status == 200, "GET /v1/videos/{id} 200");
+      last = nlohmann::json::parse(g->body);
+      if (last["status"].is_string() && last["status"].get<std::string>() == want) return last;
+      std::this_thread::yield();
+    }
+    return last;
+  };
+
+  const nlohmann::json done1 = wait_video_status(cli_http, id1, "completed");
   require(done1["status"] == "completed" && done1["seconds"].is_string() &&
               done1["completed_at"].is_number_integer() && done1["expires_at"].is_number_integer() &&
               done1["expires_at"].get<std::int64_t>() > done1["completed_at"].get<std::int64_t>(),
@@ -601,13 +609,7 @@ void test_openai_videos_contract() {
   const auto r_fail = cli_http.Post("/v1/videos", R"({"prompt":"boom","seconds":"8"})", "application/json");
   require(r_fail && r_fail->status == 202, "failing job queued with string seconds");
   const std::string id_fail = nlohmann::json::parse(r_fail->body)["id"].get<std::string>();
-  nlohmann::json failed_j;
-  for (int i = 0; i < 100; ++i) {
-    const auto g = cli_http.Get("/v1/videos/" + id_fail);
-    failed_j = nlohmann::json::parse(g->body);
-    if (failed_j["status"] == "failed") break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
+  const nlohmann::json failed_j = wait_video_status(cli_http, id_fail, "failed");
   require(failed_j["status"] == "failed" && failed_j["error"]["code"].is_string() &&
               failed_j["seconds"].is_string(),
           "failed Video error.code and seconds are JSON strings");
@@ -634,6 +636,7 @@ void test_openai_videos_contract() {
   }
   const auto r_hold = cli_http.Post("/v1/videos", R"({"prompt":"hold-job","frames":4})", "application/json");
   require(r_hold && r_hold->status == 202, "hold job queued");
+  const std::string id_hold = nlohmann::json::parse(r_hold->body)["id"].get<std::string>();
   {
     std::unique_lock<std::mutex> lk(gate_mu);
     gate_cv.wait(lk, [&] { return entered; });
@@ -650,7 +653,12 @@ void test_openai_videos_contract() {
     hold = false;
   }
   gate_cv.notify_all();
-  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  const nlohmann::json hold_done = wait_video_status(cli_http, id_hold, "completed");
+  require(hold_done["status"] == "completed", "hold-job completed after release");
+  const auto r_fence = cli_http.Post("/v1/videos", R"({"prompt":"fence-job","frames":4})", "application/json");
+  require(r_fence && r_fence->status == 202, "fence job queued");
+  const std::string id_fence = nlohmann::json::parse(r_fence->body)["id"].get<std::string>();
+  require(wait_video_status(cli_http, id_fence, "completed")["status"] == "completed", "fence job completed");
   {
     std::lock_guard<std::mutex> lk(gate_mu);
     require(std::find(rendered_prompts.begin(), rendered_prompts.end(), "never-run") == rendered_prompts.end(),
@@ -772,10 +780,18 @@ void test_prod_lifecycle_and_tsan_concurrency() {
   require(created && created->status == 202, "authenticated POST /v1/videos returns 202");
   const std::string vid = nlohmann::json::parse(created->body)["id"].get<std::string>();
 
-  for (int i = 0; i < 100; ++i) {
-    const auto g = cli_http.Get("/v1/videos/" + vid, auth);
-    if (g && g->status == 200 && nlohmann::json::parse(g->body)["status"] == "completed") break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    bool completed = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto g = cli_http.Get("/v1/videos/" + vid, auth);
+      if (g && g->status == 200 && nlohmann::json::parse(g->body)["status"] == "completed") {
+        completed = true;
+        break;
+      }
+      std::this_thread::yield();
+    }
+    require(completed, "toctou video completed before stress");
   }
 
   constexpr int k_readers = 8;
@@ -799,7 +815,7 @@ void test_prod_lifecycle_and_tsan_concurrency() {
   threads.emplace_back([&] {
     httplib::Client c("127.0.0.1", server.port());
     gate.arrive_and_wait();
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::yield();
     const auto del = c.Delete("/v1/videos/" + vid, auth);
     if (!del || del->status != 200) intact.store(false, std::memory_order_relaxed);
   });

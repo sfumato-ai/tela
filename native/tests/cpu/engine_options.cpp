@@ -42,11 +42,13 @@ void expect_rejected(const char* pair, const char* key) {
 }
 
 std::string preset_error(const std::string& text) {
-  const std::string file = "engine_options_preset.txt";
-  std::ofstream(file) << text;
-  const std::string message = check::error_of([&] { parse({"preset=" + file}); });
-  fs::remove(file);
-  return message;
+  check::ScratchDir scratch("engine_options_preset");
+  const fs::path file = scratch.dir / "engine_options_preset.txt";
+  {
+    std::ofstream out(file);
+    out << text;
+  }
+  return check::error_of([&] { parse({"preset=" + file.string()}); });
 }
 
 struct CliResult {
@@ -568,10 +570,13 @@ int main() {
     }
     require(preset_error("quant=vae-video-enc=fp16\nquant=attn-dense=int8\n").empty(), "quant works in preset files");
     {
-      const std::string qfile = "engine_options_quant_preset.txt";
-      std::ofstream(qfile) << "quant=vae-video-enc=fp16\nquant=attn-dense=int8\nquant=vae-video-dec=int8\n";
-      const model::Options qp = parse({"preset=" + qfile});
-      fs::remove(qfile);
+      check::ScratchDir scratch("engine_options_quant_preset");
+      const fs::path qfile = scratch.dir / "engine_options_quant_preset.txt";
+      {
+        std::ofstream out(qfile);
+        out << "quant=vae-video-enc=fp16\nquant=attn-dense=int8\nquant=vae-video-dec=int8\n";
+      }
+      const model::Options qp = parse({"preset=" + qfile.string()});
       require(!qp.is_vae_encode_int8 && qp.overrides.dense == attn::Path::mma_int8 &&
                   qp.vae_decode_precision == h3::vae::DecodePrecision::int8 &&
                   qp.video_vae_decode == model::k_vae_int8_file,
@@ -810,7 +815,7 @@ int main() {
     expect_cli(h3_bin, {"render", "--ref", "a.wav:0.5mp", "-o", "out.mp4"}, {"audio"});
     expect_cli(h3_bin, {"render", "--prompt", "@/no/such/prompt.txt", "-o", "out.mp4"}, {"cannot read"});
 
-    const fs::path scratch = fs::path("engine_options_cli_" + std::to_string(h3::os::process_id()));
+    const fs::path scratch = fs::temp_directory_path() / ("engine_options_cli_" + std::to_string(h3::os::process_id()));
     fs::create_directories(scratch);
     const auto cleanup = [&] { fs::remove_all(scratch); };
     try {

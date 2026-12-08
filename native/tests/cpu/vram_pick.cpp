@@ -182,6 +182,24 @@ void check_usable_from_free_wddm_clamp() {
   require(vram::usable_from_free(cuda_free, 12 * GiB, true, 0, 8 * GiB, 512 * MiB) ==
               vram::sat_sub(vram::budget_from_raw(8 * GiB - vram::k_ctx_overhead_bytes), 512 * MiB),
           "explicit cap_bytes and fixed_bytes still apply after NVML clamp");
+
+  const std::vector<std::size_t> blocks(50, 370 * MiB);
+  const std::vector<vram::Option> opts{
+      {.fixed_bytes = 5 * MiB, .workspace_bytes = 2900 * MiB, .ring_bytes = 740 * MiB, .extra_ms = 0.0},
+      {.fixed_bytes = 5 * MiB, .workspace_bytes = 1700 * MiB, .ring_bytes = 306 * MiB, .extra_ms = 2.0},
+  };
+  for (const auto& [tier_gb, nvml_free_gb] : std::array<std::pair<std::size_t, std::size_t>, 3>{
+           {{16, 14}, {12, 10}, {8, 6}}}) {
+    const std::size_t wddm_inflated = (tier_gb + 14) * GiB;
+    const std::size_t clamped_budget = vram::usable_from_free(wddm_inflated, nvml_free_gb * GiB, true, 0, 0, 0);
+    const std::size_t unclamped_budget = vram::usable_from_free(wddm_inflated, nvml_free_gb * GiB, false, 0, 0, 0);
+    const vram::Pick p_clamped = vram::pick(clamped_budget, blocks, opts, 24.0, 8.0);
+    const vram::Pick p_unclamped = vram::pick(unclamped_budget, blocks, opts, 24.0, 8.0);
+    require(p_clamped.index >= 0 && p_clamped.resident_blocks < 50 && p_clamped.peak_bytes <= nvml_free_gb * GiB,
+            "WDDM-clamped consumer GPU must stream blocks within physical NVML free VRAM");
+    require(p_clamped.resident_blocks < p_unclamped.resident_blocks,
+            "WDDM clamp must prevent inflated shared-RAM cuda_free from over-allocating resident blocks");
+  }
 }
 
 }

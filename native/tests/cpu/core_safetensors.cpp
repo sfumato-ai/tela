@@ -186,7 +186,8 @@ void test_safetensors_errors() {
   check::require(!check::error_of([] { Safetensors("/no/such/file.safetensors"); }).empty(),
                  "a missing file throws");
 
-  const fs::path overflow = check::scratch("overflow.safetensors");
+  TempDir root("safetensors_errors_test");
+  const fs::path overflow = root.path / "overflow.safetensors";
   const std::string hdr = R"({"bad":{"dtype":"I8","shape":[4294967296,4294967296],"data_offsets":[0,0]}})";
   const std::uint64_t n = hdr.size();
   std::FILE* fp = os::open_file_write(overflow);
@@ -194,7 +195,40 @@ void test_safetensors_errors() {
   check::require(std::fwrite(&n, 8, 1, fp) == 1 && std::fwrite(hdr.data(), 1, n, fp) == n, "write overflow");
   std::fclose(fp);
   check::require(!check::error_of([&] { Safetensors bad(overflow); }).empty(), "shape overflow throws");
-  fs::remove(overflow);
+
+  const fs::path synth = root.path / "synth_roundtrip.safetensors";
+  std::byte odd[3] = {std::byte{1}, std::byte{2}, std::byte{3}};
+  std::uint16_t f16_vals[4] = {0x3c00, 0x4000, 0x4200, 0x4400};
+  float f32_vals[3] = {1.5f, -2.25f, 3.75f};
+  double f64_vals[2] = {0.125, -4.5};
+  const std::vector<std::pair<std::string, TensorView>> tensors = {
+      {"odd", {Dtype::i8, {3}, odd, sizeof(odd)}},
+      {"half", {Dtype::f16, {4}, reinterpret_cast<const std::byte*>(f16_vals), sizeof(f16_vals)}},
+      {"single", {Dtype::f32, {3}, reinterpret_cast<const std::byte*>(f32_vals), sizeof(f32_vals)}},
+      {"wide", {Dtype::f64, {2}, reinterpret_cast<const std::byte*>(f64_vals), sizeof(f64_vals)}},
+  };
+  write_safetensors(synth, tensors);
+  {
+    Safetensors back(synth);
+    check::require(back.names().size() == tensors.size(), "synthetic roundtrip keeps every tensor");
+    for (const auto& [name, view] : tensors) {
+      const auto& got = back.at(name);
+      check::require(got.dtype == view.dtype && got.shape == view.shape && got.bytes == view.bytes &&
+                         std::memcmp(got.data, view.data, view.bytes) == 0,
+                     "synthetic roundtrip bytes of " + name);
+      const std::size_t align = view.dtype == Dtype::f32 || view.dtype == Dtype::i32 ? 4
+                                : view.dtype == Dtype::f64                           ? 8
+                                : view.dtype == Dtype::i8 || view.dtype == Dtype::u8 ? 1
+                                                                                     : 2;
+      check::require(reinterpret_cast<std::uintptr_t>(got.data) % align == 0, "aligned data of " + name);
+    }
+    const std::string missing = check::error_of([&] { (void)back.at("no.such.tensor"); });
+    check::require(missing.find(synth.string()) != std::string::npos &&
+                       missing.find("no.such.tensor") != std::string::npos,
+                   "missing tensor names file and tensor, got: " + missing);
+  }
+  fs::resize_file(synth, fs::file_size(synth) - 1);
+  check::require(!check::error_of([&] { Safetensors truncated(synth); }).empty(), "truncated synthetic file throws");
 }
 
 void test_safetensors_checkpoint() {

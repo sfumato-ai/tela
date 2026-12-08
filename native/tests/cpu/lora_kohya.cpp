@@ -250,5 +250,31 @@ int main() {
                   std::fabs(__bfloat162float(cfc1[0].b.back()) - (-3.5f)) < 1e-3f,
               "ComfyUI blocks.0.mlp.fc1 lora_B must NOT swap halves");
     }
+
+    {
+      const fs::path blocks_only = tmp.dir / "blocks_only_branch.safetensors";
+      constexpr std::int64_t r = 8;
+      std::vector<TensorBuf> bufs;
+      for (int blk : {0, 12, 49}) {
+        const std::string pfx = "diffusion_model.blocks." + std::to_string(blk) + ".attn.out_proj";
+        add_bf16(bufs, pfx + ".lora_A.weight", r, 7168);
+        add_bf16(bufs, pfx + ".lora_B.weight", 5376, r);
+      }
+      write_tensors(blocks_only, bufs);
+
+      const lora::Stack bstack =
+          lora::open(std::vector<lora::File>{{blocks_only, 0.9f, lora::Apply::branch}}, linears, model::lora_policy());
+      for (int blk : {0, 12, 49}) {
+        const std::string k = "diffusion_model.blocks." + std::to_string(blk) + ".attn.out_proj";
+        require(lora::factor_bytes(bstack, lora::Apply::branch, k) == expected_pair_bytes(5376, 7168, r),
+                "blocks-only :branch LoRA must report exact factor_bytes for patched block " + std::to_string(blk));
+      }
+      for (const lora::Linear& lin : linears) {
+        if (lin.key.find("diffusion_model.blocks.") != 0) {
+          require(lora::factor_bytes(bstack, lora::Apply::branch, lin.key) == 0,
+                  "blocks-only :branch LoRA must have 0 bytes on non-block key " + lin.key);
+        }
+      }
+    }
   });
 }

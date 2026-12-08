@@ -104,11 +104,22 @@ jobs:
           set -euo pipefail
           cmake --build build --parallel
 
-      - name: Run CPU tests
+      - name: Run CPU tests (zero skips allowed)
         shell: bash
         run: |
           set -euo pipefail
-          ctest --test-dir build -L cpu --output-on-failure
+          expected=$(ctest --test-dir build -L cpu -N | tr -d '\r' | awk '/Total Tests:/{print $3}')
+          test -n "${expected}" && test "${expected}" -gt 0
+          ctest --test-dir build -L cpu --no-tests=error --output-on-failure | tee ctest-cpu.log
+          if grep -qE '\*\*\*Skipped|Not Run|did not run' ctest-cpu.log || ! grep -qE "100% tests passed(, 0 tests failed)? out of ${expected}" ctest-cpu.log; then
+            echo "ERROR: expected ${expected}/${expected} CPU tests passed with 0 skipped" >&2
+            exit 1
+          fi
+          passed=$(grep -cE '   Passed[[:space:]]+[0-9]' ctest-cpu.log || true)
+          if [ "${passed}" -ne "${expected}" ]; then
+            echo "ERROR: counted ${passed} passed tests, expected ${expected}" >&2
+            exit 1
+          fi
 
   linux-cpu-asan:
     name: Linux CPU Tests (ASan + UBSan)
@@ -170,14 +181,25 @@ jobs:
           mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | awk '/#[0-9]+:/{print "test_" $3}')
           cmake --build build --parallel --target "${cpu_targets[@]}"
 
-      - name: Run CPU tests under ASan + UBSan
+      - name: Run CPU tests under ASan + UBSan (zero skips allowed)
         shell: bash
         env:
           ASAN_OPTIONS: protect_shadow_gap=0:detect_leaks=0:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
           set -euo pipefail
-          ctest --test-dir build -L cpu --output-on-failure
+          expected=$(ctest --test-dir build -L cpu -N | tr -d '\r' | awk '/Total Tests:/{print $3}')
+          test -n "${expected}" && test "${expected}" -gt 0
+          ctest --test-dir build -L cpu --no-tests=error --output-on-failure | tee ctest-cpu-asan.log
+          if grep -qE '\*\*\*Skipped|Not Run|did not run' ctest-cpu-asan.log || ! grep -qE "100% tests passed(, 0 tests failed)? out of ${expected}" ctest-cpu-asan.log; then
+            echo "ERROR: expected ${expected}/${expected} ASan CPU tests passed with 0 skipped" >&2
+            exit 1
+          fi
+          passed=$(grep -cE '   Passed[[:space:]]+[0-9]' ctest-cpu-asan.log || true)
+          if [ "${passed}" -ne "${expected}" ]; then
+            echo "ERROR: counted ${passed} passed ASan tests, expected ${expected}" >&2
+            exit 1
+          fi
 
       - name: Run pure-CPU spill/cgroup/vram/concurrency tests with LSan enabled
         shell: bash
@@ -248,16 +270,30 @@ jobs:
           mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | awk '/#[0-9]+:/{print "test_" $3}')
           cmake --build build --parallel --target "${cpu_targets[@]}"
 
-      - name: Run CPU tests under TSan (including 5x concurrency stress loops)
+      - name: Run CPU tests under TSan (zero skips + 5x concurrency stress loops)
         shell: bash
         env:
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
         run: |
           set -euo pipefail
-          ctest --test-dir build -L cpu --output-on-failure
+          expected=$(ctest --test-dir build -L cpu -N | tr -d '\r' | awk '/Total Tests:/{print $3}')
+          test -n "${expected}" && test "${expected}" -gt 0
+          ctest --test-dir build -L cpu --no-tests=error --output-on-failure | tee ctest-cpu-tsan.log
+          if grep -qE '\*\*\*Skipped|Not Run|did not run' ctest-cpu-tsan.log || ! grep -qE "100% tests passed(, 0 tests failed)? out of ${expected}" ctest-cpu-tsan.log; then
+            echo "ERROR: expected ${expected}/${expected} TSan CPU tests passed with 0 skipped" >&2
+            exit 1
+          fi
+          passed=$(grep -cE '   Passed[[:space:]]+[0-9]' ctest-cpu-tsan.log || true)
+          if [ "${passed}" -ne "${expected}" ]; then
+            echo "ERROR: counted ${passed} passed TSan tests, expected ${expected}" >&2
+            exit 1
+          fi
           for run in 1 2 3 4 5; do
             echo "=== TSan concurrency stress loop ${run}/5 ==="
             ./build/test_concurrency
+            ./build/test_engine_serve
+            ./build/test_engine_output_name
+            ./build/test_model_nvfp4_cache
           done
 
   windows-cpu-tests:
@@ -287,6 +323,25 @@ jobs:
           "CUDACXX=$cudaPath\bin\nvcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
+      - name: Install ffmpeg (for media, serve RGBA mask, and sampler tests)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installed = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            choco install ffmpeg --no-progress --yes
+            if ($LASTEXITCODE -eq 0) { $installed = $true; break }
+            Write-Warning "choco install ffmpeg attempt $attempt failed, retrying in 15s..."
+            Start-Sleep -Seconds 15
+          }
+          if (-not $installed) { throw "Failed to install ffmpeg via Chocolatey" }
+          $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+          $ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
+          $ffprobe = (Get-Command ffprobe -ErrorAction Stop).Source
+          (Split-Path -Parent $ffmpeg) | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & $ffmpeg -version
+          & $ffprobe -version
+
       - name: Setup MSVC 2022 environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -310,8 +365,19 @@ jobs:
           mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | awk '/#[0-9]+:/{print "test_" $3}')
           cmake --build build --parallel --target h3-cli "${cpu_targets[@]}"
 
-      - name: Run CPU tests
+      - name: Run CPU tests (zero skips allowed)
         shell: bash
         run: |
           set -euo pipefail
-          ctest --test-dir build -L cpu --output-on-failure
+          expected=$(ctest --test-dir build -L cpu -N | tr -d '\r' | awk '/Total Tests:/{print $3}')
+          test -n "${expected}" && test "${expected}" -gt 0
+          ctest --test-dir build -L cpu --no-tests=error --output-on-failure | tee ctest-cpu.log
+          if grep -qE '\*\*\*Skipped|Not Run|did not run' ctest-cpu.log || ! grep -qE "100% tests passed(, 0 tests failed)? out of ${expected}" ctest-cpu.log; then
+            echo "ERROR: expected ${expected}/${expected} CPU tests passed with 0 skipped" >&2
+            exit 1
+          fi
+          passed=$(grep -cE '   Passed[[:space:]]+[0-9]' ctest-cpu.log || true)
+          if [ "${passed}" -ne "${expected}" ]; then
+            echo "ERROR: counted ${passed} passed tests, expected ${expected}" >&2
+            exit 1
+          fi

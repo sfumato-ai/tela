@@ -204,13 +204,55 @@ void test_blur_curves_and_mask() {
               refmod::parse_retention_preset("weak_reference") == 0.15f,
           "retention presets");
 
-  const std::array<refmod::CurveShape, 11> all_shapes = {
+  const std::array<refmod::CurveShape, 8> monotonic_shapes = {
       refmod::CurveShape::linear, refmod::CurveShape::ease, refmod::CurveShape::sigmoid, refmod::CurveShape::tanh,
       refmod::CurveShape::quadratic, refmod::CurveShape::cubic, refmod::CurveShape::exponential,
-      refmod::CurveShape::stair, refmod::CurveShape::elastic, refmod::CurveShape::bump, refmod::CurveShape::dip};
-  for (refmod::CurveShape sh : all_shapes) {
-    const double mid = refmod::ease(sh, 0.5);
-    require(std::isfinite(mid), "ease finite at 0.5");
+      refmod::CurveShape::stair};
+  for (refmod::CurveShape sh : monotonic_shapes) {
+    const double y0 = refmod::ease(sh, 0.0);
+    const double y1 = refmod::ease(sh, 1.0);
+    const bool is_asymptotic = (sh == refmod::CurveShape::sigmoid || sh == refmod::CurveShape::tanh);
+    require(is_asymptotic ? (y0 >= 0.0 && y0 < 0.01 && y1 > 0.99 && y1 <= 1.0)
+                          : (std::abs(y0) < 1e-12 && std::abs(y1 - 1.0) < 1e-12),
+            "monotonic curve endpoints out of range");
+    double prev = -1.0;
+    for (int i = 0; i <= 20; ++i) {
+      const double y = refmod::ease(sh, double(i) / 20.0);
+      require(std::isfinite(y) && y >= -1e-12 && y <= 1.0 + 1e-12, "monotonic curve value out of [0,1]");
+      require(y + 1e-12 >= prev, "monotonic curve decreased");
+      prev = y;
+    }
+  }
+  {
+    require(std::abs(refmod::ease(refmod::CurveShape::elastic, 0.0)) < 1e-12 &&
+                std::abs(refmod::ease(refmod::CurveShape::elastic, 1.0) - 1.0) < 1e-12,
+            "elastic endpoints must be 0 and 1");
+    for (int i = 0; i <= 20; ++i) {
+      const double y = refmod::ease(refmod::CurveShape::elastic, double(i) / 20.0);
+      require(std::isfinite(y) && y >= -0.5 && y <= 1.5, "elastic curve bounded and finite");
+    }
+  }
+  {
+    require(std::abs(refmod::ease(refmod::CurveShape::bump, 0.0)) < 1e-12 &&
+                std::abs(refmod::ease(refmod::CurveShape::bump, 0.5) - 1.0) < 1e-12 &&
+                std::abs(refmod::ease(refmod::CurveShape::bump, 1.0)) < 1e-12,
+            "bump endpoints and peak");
+    require(std::abs(refmod::ease(refmod::CurveShape::dip, 0.0) - 1.0) < 1e-12 &&
+                std::abs(refmod::ease(refmod::CurveShape::dip, 0.5)) < 1e-12 &&
+                std::abs(refmod::ease(refmod::CurveShape::dip, 1.0) - 1.0) < 1e-12,
+            "dip endpoints and trough");
+    for (int i = 0; i < 10; ++i) {
+      const double a = double(i) / 20.0, b = double(i + 1) / 20.0;
+      require(refmod::ease(refmod::CurveShape::bump, b) >= refmod::ease(refmod::CurveShape::bump, a) - 1e-12,
+              "bump rises on [0, 0.5]");
+      require(refmod::ease(refmod::CurveShape::dip, b) <= refmod::ease(refmod::CurveShape::dip, a) + 1e-12,
+              "dip falls on [0, 0.5]");
+      const double c = 0.5 + a, d = 0.5 + b;
+      require(refmod::ease(refmod::CurveShape::bump, d) <= refmod::ease(refmod::CurveShape::bump, c) + 1e-12,
+              "bump falls on [0.5, 1]");
+      require(refmod::ease(refmod::CurveShape::dip, d) >= refmod::ease(refmod::CurveShape::dip, c) - 1e-12,
+              "dip rises on [0.5, 1]");
+    }
   }
   const refmod::CurveSpec start_c{refmod::CurveDirection::concept_at_start, refmod::CurveShape::linear, 1.0f, true};
   const auto s_vals = refmod::curve_strengths(start_c, 5);

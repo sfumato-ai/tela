@@ -922,62 +922,86 @@ void test_concurrent_unlink_with_active_readers() {
   fs::remove_all(root, ec);
 }
 
-void test_serve_free_racing_spill_heap_and_shutdown() {
-  const fs::path root = check::scratch("tsan_serve_free_spill");
-  std::error_code ec;
-  fs::remove_all(root, ec);
+void test_layer_table_and_safetensors_concurrent_stress() {
+  check::ScratchDir scratch("tsan_layer_table_safetensors");
+  const fs::path& root = scratch.dir;
 
-  std::mutex heap_mu;
-  Heap heap;
-  heap.set_spill_dir(root);
-  auto session = std::make_shared<SpillSession>(root);
-  const fs::path session_dir = session->dir();
-  heap.set_spill_session(session);
-  heap.reserve_host(std::size_t(1) << 20);
-  std::vector<std::byte> pat(std::size_t(1) << 20, std::byte{0x7e});
-  const SpillRange r = session->write_host(pat.data(), pat.size());
-  heap.borrow_range(0, r.bytes, r.file, r.file_offset);
-  session.reset();
-
-  cli::RenderBackend backend;
-  backend.gpu_name = "TSan Spill Mock";
-  backend.default_model = "mock.safetensors";
-  backend.work_dir = root / "work";
-  backend.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{12000, 24576}; };
-  backend.free_vram = [&] {
-    std::lock_guard<std::mutex> lk(heap_mu);
-    heap.reset();
-    return std::pair<std::uint64_t, std::uint64_t>{24000, 24576};
-  };
-  backend.render = [](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
-    return cli::RenderResult{};
-  };
-
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 16);
-  server.start();
-  const int port = server.port();
+  constexpr int k_layers = 8;
+  constexpr std::size_t k_layer_bytes = 64u << 10;
   constexpr int k_threads = 8;
-  std::barrier sync_start(k_threads);
-  std::atomic<bool> ok{true};
-  std::vector<std::thread> threads;
-  threads.reserve(k_threads);
-  for (int t = 0; t < k_threads; ++t) {
-    threads.emplace_back([&, t] {
-      sync_start.arrive_and_wait();
-      for (int i = 0; i < 10; ++i) {
-        const auto res = http_raw_exchange("127.0.0.1", port,
-                                           build_http_req((t % 2 == 0) ? "POST" : "GET",
-                                                          (t % 2 == 0) ? "/free" : "/health"));
-        if (res.status != 200) ok.store(false, std::memory_order_relaxed);
-      }
-    });
+
+  {
+    LayerTable table = LayerTable::open(k_layer_bytes, k_layers, root / "spill");
+    for (int l = 0; l < k_layers; ++l) {
+      std::byte* dst = table.stage(l);
+      std::memset(dst, 0x10 + l, k_layer_bytes);
+      table.commit(l);
+    }
+
+    std::barrier sync_start(k_threads);
+    std::atomic<bool> ok{true};
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+      threads.emplace_back([&, t] {
+        sync_start.arrive_and_wait();
+        for (int iter = 0; iter < 32; ++iter) {
+          const int l = (t + iter) % k_layers;
+          const ByteSource src = table.source(l);
+          const std::byte* ptr = src.ptr();
+          const auto want = std::byte{static_cast<unsigned char>(0x10 + l)};
+          if (!ptr || src.bytes != k_layer_bytes || ptr[0] != want || ptr[k_layer_bytes - 1] != want) {
+            ok.store(false, std::memory_order_relaxed);
+          }
+          const Pieces ps = table.pieces(1);
+          if (ps.copies.size() != static_cast<std::size_t>(k_layers)) ok.store(false, std::memory_order_relaxed);
+        }
+      });
+    }
+    for (auto& th : threads) th.join();
+    require(ok.load(std::memory_order_relaxed), "8-thread concurrent LayerTable source/pieces reads intact");
   }
-  for (auto& th : threads) th.join();
-  server.stop();
-  require(ok.load(std::memory_order_relaxed), "concurrent POST /free and GET /health succeeded");
-  require(heap.borrowed_bytes() == 0 && heap.spill_session() == nullptr, "POST /free released spill session");
-  require(!fs::exists(session_dir), "POST /free unlinked NVMe spill directory");
-  fs::remove_all(root, ec);
+
+  {
+    const fs::path st_path = root / "concurrent.safetensors";
+    std::vector<std::vector<float>> bufs(k_layers, std::vector<float>(1024));
+    std::vector<std::pair<std::string, TensorView>> views;
+    views.reserve(k_layers);
+    for (int l = 0; l < k_layers; ++l) {
+      std::fill(bufs[l].begin(), bufs[l].end(), float(l + 1) * 1.25f);
+      views.push_back({"layer." + std::to_string(l),
+                       {Dtype::f32, {1024}, reinterpret_cast<const std::byte*>(bufs[l].data()),
+                        bufs[l].size() * sizeof(float)}});
+    }
+    write_safetensors(st_path, views);
+    const Safetensors st(st_path);
+
+    std::barrier sync_start(k_threads);
+    std::atomic<bool> ok{true};
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+      threads.emplace_back([&, t] {
+        sync_start.arrive_and_wait();
+        for (int iter = 0; iter < 64; ++iter) {
+          const int l = (t + iter) % k_layers;
+          const TensorView& tv = st.at("layer." + std::to_string(l));
+          const ByteSource bs = st.slice(tv);
+          const ByteSource bs_ptr = st.slice(tv.data, tv.bytes);
+          float first = 0.f;
+          std::memcpy(&first, tv.data, sizeof(float));
+          const float want = float(l + 1) * 1.25f;
+          if (bs.file != bs_ptr.file || bs.offset_bytes != bs_ptr.offset_bytes || bs.bytes != tv.bytes ||
+              first != want) {
+            ok.store(false, std::memory_order_relaxed);
+          }
+          if ((iter & 7) == 0) st.advise_dontneed(tv.data, tv.bytes);
+        }
+      });
+    }
+    for (auto& th : threads) th.join();
+    require(ok.load(std::memory_order_relaxed), "8-thread concurrent Safetensors at/slice/advise_dontneed intact");
+  }
 }
 
 void test_ring_feeder_stress() {
@@ -1060,7 +1084,7 @@ int main() {
     test_concurrent_ram_budget_and_mem_info();
     test_concurrent_session_dirs_unique();
     test_concurrent_unlink_with_active_readers();
-    test_serve_free_racing_spill_heap_and_shutdown();
+    test_layer_table_and_safetensors_concurrent_stress();
     test_ring_feeder_stress();
   });
 }

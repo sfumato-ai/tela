@@ -61,8 +61,8 @@ void check_slot_layout_and_views() {
 }
 
 void check_checkpoint_detection() {
-  const fs::path dir = fs::temp_directory_path() / "h3_test_qwen3vl_w4a8_detect";
-  fs::create_directories(dir);
+  check::ScratchDir scratch("qwen3vl_w4a8_detect");
+  const fs::path& dir = scratch.dir;
   const fs::path i8_path = dir / "mock_i8.safetensors";
   const fs::path w4_path = dir / "mock_w4.safetensors";
 
@@ -95,12 +95,11 @@ void check_checkpoint_detection() {
     require(te::is_qwen3vl_checkpoint(st), "W4A8 mock must detect as Qwen3-VL");
     require(te::is_w4a8_checkpoint(st), "W4A8 mock must detect as W4A8");
   }
-  std::error_code ec;
-  fs::remove_all(dir, ec);
 }
 
 void check_embed_i8_scale_shapes_and_auto_pick() {
-  const fs::path dir = fs::temp_directory_path() / "h3_test_qwen3vl_embed_scale";
+  check::ScratchDir scratch("qwen3vl_embed_scale");
+  const fs::path& dir = scratch.dir;
   fs::create_directories(dir / "text_encoders");
 
   const auto touch = [](const fs::path& p) {
@@ -175,16 +174,20 @@ void check_embed_i8_scale_shapes_and_auto_pick() {
   });
   require(bad_err.find("embed_tokens.weight_scale") != std::string::npos,
           "mismatched embed_tokens.weight_scale must fail validation, got: " + bad_err);
-
-  std::error_code ec;
-  fs::remove_all(dir, ec);
 }
 
 void check_w4_tight_ram_spill_and_cache_mmap() {
-  const fs::path root = check::disk_scratch("qwen3vl_w4_spill_test");
+  const fs::path root = check::disk_scratch("qwen3vl_w4_spill_test_" + std::to_string(os::process_id()));
   std::error_code ec;
   fs::remove_all(root, ec);
   fs::create_directories(root, ec);
+  struct RootCleanup {
+    fs::path dir;
+    ~RootCleanup() noexcept {
+      std::error_code rm_ec;
+      fs::remove_all(dir, rm_ec);
+    }
+  } root_cleanup{root};
 
   const fs::path ckpt_path = root / "tiny_w4.safetensors";
   const fs::path spill_dir = root / "spill";
@@ -292,7 +295,6 @@ void check_w4_tight_ram_spill_and_cache_mmap() {
   spilled = {};
   cached = {};
   ram_host = {};
-  fs::remove_all(root, ec);
 }
 
 }

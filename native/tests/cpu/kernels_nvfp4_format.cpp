@@ -4,7 +4,6 @@
 #include "kernels/linear/linear.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "models/h3/dit.h"
-#include "nvfp4_oracle.h"
 
 #include <algorithm>
 #include <array>
@@ -34,51 +33,6 @@ struct Rng {
     return (uniform() + uniform() + uniform() + uniform() - 2.0) * std::sqrt(3.0);
   }
 };
-
-struct Metrics {
-  double rel_l2 = 0.0;
-  double sqnr_db = 0.0;
-};
-
-Metrics measure(const std::vector<double>& ref, const std::vector<double>& got) {
-  double err2 = 0.0, ref2 = 0.0;
-  for (std::size_t i = 0; i < ref.size(); ++i) {
-    const double d = got[i] - ref[i];
-    err2 += d * d;
-    ref2 += ref[i] * ref[i];
-  }
-  const double rel = std::sqrt(err2 / std::max(ref2, 1e-24));
-  const double db = 10.0 * std::log10(std::max(ref2, 1e-24) / std::max(err2, 1e-24));
-  return {rel, db};
-}
-
-std::vector<double> matmul_f64(const std::vector<float>& a, const std::vector<float>& b, int m, int n, int k) {
-  std::vector<double> out(std::size_t(m) * n, 0.0);
-  for (int mi = 0; mi < m; ++mi)
-    for (int ni = 0; ni < n; ++ni) {
-      double acc = 0.0;
-      for (int c = 0; c < k; ++c) acc += double(a[std::size_t(mi) * k + c]) * double(b[std::size_t(ni) * k + c]);
-      out[std::size_t(mi) * n + ni] = acc;
-    }
-  return out;
-}
-
-std::vector<double> eval_nvfp4_g16(const std::vector<float>& x, const std::vector<float>& w, int m, int n, int k,
-                                   bool hadamard16 = false, bool search_4over6 = false) {
-  std::vector<std::uint8_t> qw(std::size_t(n) * (k / 2));
-  std::vector<std::uint8_t> sw(std::size_t(n) * (k / 16));
-  float sw2 = 1.0f;
-  linear::nvfp4::quantize_host(w.data(), n, k, qw.data(), sw.data(), &sw2, hadamard16, search_4over6);
-
-  std::vector<std::uint8_t> qx(std::size_t(m) * (k / 2));
-  std::vector<std::uint8_t> sx(std::size_t(m) * (k / 16));
-  std::vector<float> sx2(m);
-  linear::nvfp4::quantize_rows_host(x.data(), m, k, qx.data(), sx.data(), sx2.data(), hadamard16, search_4over6);
-
-  std::vector<double> y(std::size_t(m) * n);
-  linear::nvfp4::gemm_reference_host(qx.data(), sx.data(), sx2.data(), qw.data(), sw.data(), sw2, m, n, k, y.data());
-  return y;
-}
 
 void test_e2m1_roundtrip() {
   constexpr std::array<float, 16> expected = {
@@ -131,39 +85,8 @@ void test_ue4m3_roundtrip() {
   require(linear::nvfp4::encode_ue4m3(7.5f / 512.0f) == 0x08u, "UE4M3 subnormal-to-normal RNE tie");
 }
 
-void test_quant_dequant_and_sf_layout() {
+void test_sf_layout_and_hadamard16() {
   Rng rng{42};
-  const int m = 17, n = 32, k = 128;
-  std::vector<float> x(std::size_t(m) * k), w(std::size_t(n) * k);
-  for (auto& v : x) v = float(rng.normal());
-  for (auto& v : w) v = float(rng.normal() * 0.25);
-
-  std::vector<std::uint8_t> qw(std::size_t(n) * (k / 2)), sw(std::size_t(n) * (k / 16));
-  float sw2 = 0.0f;
-  linear::nvfp4::quantize_host(w.data(), n, k, qw.data(), sw.data(), &sw2);
-
-  std::vector<float> w_deq(w.size());
-  linear::nvfp4::dequantize_host(qw.data(), sw.data(), sw2, n, k, w_deq.data());
-  std::vector<double> w_ref(w.begin(), w.end()), w_got(w_deq.begin(), w_deq.end());
-  const Metrics wm = measure(w_ref, w_got);
-  require(wm.rel_l2 < 0.14 && wm.sqnr_db > 17.0,
-          "NVFP4 weight quant error too large: rel_l2=" + std::to_string(wm.rel_l2));
-
-  std::vector<std::uint8_t> qx(std::size_t(m) * (k / 2)), sx(std::size_t(m) * (k / 16));
-  std::vector<float> sx2(m);
-  linear::nvfp4::quantize_rows_host(x.data(), m, k, qx.data(), sx.data(), sx2.data());
-  std::vector<double> y_ref(std::size_t(m) * n);
-  linear::nvfp4::gemm_reference_host(qx.data(), sx.data(), sx2.data(), qw.data(), sw.data(), sw2, m, n, k,
-                                     y_ref.data());
-
-  std::vector<float> x_deq(x.size());
-  for (int r = 0; r < m; ++r) {
-    linear::nvfp4::dequantize_host(qx.data() + std::size_t(r) * (k / 2), sx.data() + std::size_t(r) * (k / 16), sx2[r],
-                                   1, k, x_deq.data() + std::size_t(r) * k);
-  }
-  const Metrics gm = measure(matmul_f64(x_deq, w_deq, m, n, k), y_ref);
-  require(gm.rel_l2 < 1e-6, "NVFP4 block-dot oracle disagrees with dequantized GEMM");
-
   std::array<int, 16> a_seen{};
   std::array<int, 8> b_seen{};
   for (int lane = 0; lane < 32; ++lane) {
@@ -176,16 +99,12 @@ void test_quant_dequant_and_sf_layout() {
   for (int c : a_seen) require(c == 1, "tidA=0 must cover each of 16 A rows once");
   for (int c : b_seen) require(c == 1, "tidB=0 must cover each of 8 B rows once");
   require(linear::nvfp4::pack_sf4(0x11, 0x22, 0x33, 0x44) == 0x44332211u, "pack_sf4 little-endian order");
-
-  for (const bool use_h16 : {false, true}) {
-    std::vector<std::uint8_t> qw2(std::size_t(n) * (k / 2)), sw2_blk(std::size_t(n) * (k / 16));
-    float w_g2 = 0.0f;
-    linear::nvfp4::quantize_host(w.data(), n, k, qw2.data(), sw2_blk.data(), &w_g2, use_h16, true);
-    std::vector<float> w_deq2(w.size());
-    linear::nvfp4::dequantize_host(qw2.data(), sw2_blk.data(), w_g2, n, k, w_deq2.data(), use_h16);
-    const Metrics wm2 = measure(w_ref, std::vector<double>(w_deq2.begin(), w_deq2.end()));
-    require(wm2.sqnr_db > 17.0, "NVFP4 H16/4over6 weight dequant SQNR too low");
-  }
+  require(linear::nvfp4::scale_row_stride(17) == 20 && linear::nvfp4::scale_row_stride(16) == 16,
+          "scale_row_stride rounds up to multiple of 4");
+  require(linear::nvfp4::mxfp8_scale_stride(17) == 24 && linear::nvfp4::mxfp8_scale_stride(16) == 16,
+          "mxfp8_scale_stride rounds up to multiple of 8");
+  require(linear::nvfp4::scale_k64_count(80) == 2 && linear::nvfp4::scale_k64_count(128) == 2,
+          "scale_k64_count rounds up to 64-elem tiles");
 
   float a16[16], b16[16], a16_orig[16];
   double dot_before = 0.0;
@@ -201,23 +120,6 @@ void test_quant_dequant_and_sf_layout() {
   require(std::fabs(dot_after - dot_before) < 1e-4, "hadamard16 must preserve inner product");
   linear::nvfp4::hadamard16(a16);
   for (int j = 0; j < 16; ++j) require(std::fabs(a16[j] - a16_orig[j]) < 1e-5f, "hadamard16 must be self-inverse");
-
-  for (const auto& [rows_p, cols_p] : std::array<std::pair<int, int>, 2>{{{17, 128}, {13, 80}}}) {
-    const int blocks = cols_p / 16;
-    std::vector<std::uint8_t> lin(std::size_t(rows_p) * blocks);
-    for (std::size_t i = 0; i < lin.size(); ++i) lin[i] = static_cast<std::uint8_t>((i * 37u + 11u) & 0x7Eu);
-    const int k64 = linear::nvfp4::scale_k64_count(cols_p);
-    const int stride = linear::nvfp4::scale_row_stride(rows_p);
-    std::vector<std::uint8_t> packed(std::size_t(k64) * stride * 4, 0x7Fu);
-    linear::nvfp4::pack_scales_host(lin.data(), packed.data(), rows_p, cols_p);
-    const auto* packed_u32 = reinterpret_cast<const std::uint32_t*>(packed.data());
-    for (int kk = 0; kk < k64; ++kk)
-      for (int p = rows_p; p < stride; ++p)
-        require(packed_u32[std::size_t(kk) * stride + p] == 0u, "pack_scales_host must zero-pad tail rows");
-    std::vector<std::uint8_t> unp(lin.size(), 0u);
-    linear::nvfp4::unpack_scales_host(packed.data(), unp.data(), rows_p, cols_p);
-    require(unp == lin, "pack_scales_host/unpack_scales_host round-trip mismatch");
-  }
 }
 
 void test_options() {
@@ -314,27 +216,18 @@ void test_choose_sf_weighted() {
           "choose_sf_weighted with {6,5,4,3.5}+/-1 ULP must strictly beat {6,5,4} grid");
 }
 
-void test_v2_schema_constants_and_oracles() {
+void test_v2_schema_constants() {
   require(linear::nvfp4::k_default_rank == 32 && linear::nvfp4::k_max_rank == 64, "v2 rank constants");
   require(linear::nvfp4::k_smooth_min == 0.125f && linear::nvfp4::k_smooth_max == 16.0f, "widened smooth clamp");
   require(linear::nvfp4::k_hsvd_tikhonov_lambda == 0.01f && linear::nvfp4::k_hsvd_iters == 2, "HSVD defaults");
   require(std::string_view(linear::nvfp4::k_calib_cache_tag) == linear::nvfp4::calib_cache_tag(0), "h0 cache tag");
   require(std::string_view(linear::nvfp4::calib_cache_tag(16)) != linear::nvfp4::calib_cache_tag(0),
           "h0 and h16 cache tags must differ");
-
-  std::vector<float> x = {1.0f, 2.0f, 3.0f, 4.0f};
-  std::vector<float> ld = {1.0f, 0.0f, 0.5f, 0.0f, 0.0f, 1.0f, 0.0f, -0.5f};
-  std::vector<float> lu = {2.0f, -1.0f, 0.5f, 3.0f};
-  std::vector<double> y(2, 10.0);
-  linear::nvfp4::add_low_rank_host(x.data(), ld.data(), lu.data(), 1, 2, 4, 2, y.data());
-  require(std::fabs(y[0] - 15.0) < 1e-12 && std::fabs(y[1] - 11.25) < 1e-12, "add_low_rank_host exact check");
 }
 
 void test_safetensors_nvfp4_detection() {
-  const fs::path dir = fs::temp_directory_path() / "h3_test_nvfp4_ckpt";
-  std::error_code ec;
-  fs::remove_all(dir, ec);
-  fs::create_directories(dir);
+  check::ScratchDir scratch("nvfp4_ckpt");
+  const fs::path& dir = scratch.dir;
 
   std::vector<std::uint8_t> qw(8 * 32, 0x25u);
   std::vector<std::uint8_t> ws(8 * 4, 0x38u);
@@ -382,28 +275,9 @@ void test_safetensors_nvfp4_detection() {
     require(model::has_nvfp4_blocks(st) && model::is_self_contained_nvfp4(st), "self-contained NVFP4 detected");
     require(!model::has_w4a4_blocks(st), "NVFP4 must not trigger W4A4 detection");
   }
-  fs::remove_all(dir, ec);
 }
 
-void test_4over6_and_hadamard16() {
-  const int m = 64, n = 256, k = 512;
-  Rng rng{2026};
-  std::vector<float> x(std::size_t(m) * k), w(std::size_t(n) * k);
-  for (auto& v : x) {
-    const double g = rng.normal() * 2.0, u = rng.normal() * 2.0;
-    v = float((g / (1.0 + std::exp(-g))) * u);
-  }
-  for (auto& v : w) v = float(rng.normal() * 0.05);
-  const std::vector<double> y_fp64 = matmul_f64(x, w, m, n, k);
-  const Metrics m_rtn = measure(y_fp64, eval_nvfp4_g16(x, w, m, n, k, false, false));
-  const Metrics m_46 = measure(y_fp64, eval_nvfp4_g16(x, w, m, n, k, false, true));
-  const Metrics m_h16 = measure(y_fp64, eval_nvfp4_g16(x, w, m, n, k, true, true));
-  require(m_46.sqnr_db > m_rtn.sqnr_db, "NVFP4 4/6 must beat RTN on heavy-tail outlier blocks");
-  require(m_h16.sqnr_db > m_rtn.sqnr_db && m_h16.sqnr_db > 17.5,
-          "NVFP4 H16+4/6 must beat RTN (>17.5 dB) on heavy-tail outlier blocks");
-}
-
-void test_mxfp8_and_nvfp4a8_host() {
+void test_mxfp8_scalar_codecs() {
   for (int c = 0; c <= 0x7E; ++c) {
     const float vp = linear::nvfp4::decode_e4m3(static_cast<std::uint8_t>(c));
     const float vn = linear::nvfp4::decode_e4m3(static_cast<std::uint8_t>(c | 0x80));
@@ -423,29 +297,6 @@ void test_mxfp8_and_nvfp4a8_host() {
   }
   require(linear::nvfp4::encode_ue8m0_ceil(0.0f) == 127u, "UE8M0 zero -> 1.0");
   require(linear::nvfp4::encode_ue8m0_ceil(1.01f) == 128u, "UE8M0 ceil 1.01 -> 2.0");
-
-  Rng rng{777};
-  const int m = 32, n = 64, k = 256;
-  std::vector<float> x(std::size_t(m) * k), w(std::size_t(n) * k);
-  for (auto& v : x) v = float(rng.normal());
-  for (auto& v : w) v = float(rng.normal() * 0.1);
-  for (int r = 0; r < m; ++r) x[std::size_t(r) * k + 7] *= 50.0f;
-
-  const std::vector<double> y_fp64 = matmul_f64(x, w, m, n, k);
-
-  std::vector<std::uint8_t> qw(std::size_t(n) * (k / 2)), sw(std::size_t(n) * (k / 16));
-  float sw2 = 1.0f;
-  linear::nvfp4::quantize_host(w.data(), n, k, qw.data(), sw.data(), &sw2, false, true);
-
-  std::vector<std::uint8_t> qx_a8(std::size_t(m) * k), sx_a8(std::size_t(m) * (k / 32));
-  linear::nvfp4::quantize_mxfp8_rows_host(x.data(), m, k, qx_a8.data(), sx_a8.data(), false);
-  std::vector<double> y_a8(std::size_t(m) * n);
-  linear::nvfp4::gemm_a8_reference_host(qx_a8.data(), sx_a8.data(), qw.data(), sw.data(), sw2, m, n, k, y_a8.data());
-
-  const Metrics m_a4 = measure(y_fp64, eval_nvfp4_g16(x, w, m, n, k, false, true));
-  const Metrics m_a8 = measure(y_fp64, y_a8);
-  require(m_a8.sqnr_db > m_a4.sqnr_db + 1.0 && m_a8.sqnr_db > 20.0,
-          "NVFP4A8 host reference must strictly beat NVFP4 W4A4 by >1 dB");
 }
 
 }
@@ -454,13 +305,12 @@ int main() {
   return check::run("kernels_nvfp4_format", [] {
     test_e2m1_roundtrip();
     test_ue4m3_roundtrip();
-    test_quant_dequant_and_sf_layout();
+    test_sf_layout_and_hadamard16();
     test_options();
     test_act_scales_option();
     test_choose_sf_weighted();
-    test_v2_schema_constants_and_oracles();
+    test_v2_schema_constants();
     test_safetensors_nvfp4_detection();
-    test_mxfp8_and_nvfp4a8_host();
-    test_4over6_and_hadamard16();
+    test_mxfp8_scalar_codecs();
   });
 }

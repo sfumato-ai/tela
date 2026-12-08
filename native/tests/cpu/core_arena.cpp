@@ -91,5 +91,19 @@ int main() {
     require(!check::error_of([&] { h3::Bump::over(backing, m.offset - 1).alloc<std::byte>(m.offset); }).empty(),
             "overflow throws");
     require(!check::error_of([&] { (void)h3::Bump::over(nullptr, 16); }).empty(), "null base throws");
+
+    const h3::Placement empty_p = h3::arena::pack_slots({});
+    require(empty_p.offsets.empty() && empty_p.peak == 0, "empty slots pack to empty placement with peak=0");
+    const std::vector<Slot> one_slot = {{64, 0, 1}};
+    require(!check::error_of([&] { (void)h3::arena::pack_slots(one_slot, 0); }).empty(),
+            "align_bytes=0 must throw");
+    require(!check::error_of([&] { (void)h3::arena::pack_slots(one_slot, 3); }).empty(),
+            "non-power-of-two align_bytes must throw");
+    const std::vector<Slot> bad_range = {{64, 2, 1}};
+    require(!check::error_of([&] { (void)h3::arena::pack_slots(bad_range); }).empty(),
+            "inverted slot lifetime must throw");
+    const std::vector<Slot> huge = {{std::numeric_limits<std::size_t>::max(), 0, 0}, {256, 0, 0}};
+    require(!check::error_of([&] { (void)h3::arena::pack_slots(huge); }).empty(),
+            "SIZE_MAX slot overflow must throw");
   });
 }

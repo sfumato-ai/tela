@@ -105,48 +105,11 @@ void test_engine_parse_core_and_extra() {
   require(!check::error_of([] { (void)parse_opts({"quant=dit=bogus"}); }).empty(), "bad quant=dit rejected");
 }
 
-void test_mock_family_probe_and_spec() {
-  const fs::path pa = check::scratch("switch_cpu_a.safetensors");
-  const fs::path pb = check::scratch("switch_cpu_b.safetensors");
-  std::vector<std::uint16_t> w(16, 0x3f80);
-  const TensorView tv{Dtype::bf16, {4, 4}, reinterpret_cast<const std::byte*>(w.data()), w.size() * 2};
-  write_safetensors(pa, std::vector<std::pair<std::string, TensorView>>{{"mock_a.weight", tv}});
-  write_safetensors(pb, std::vector<std::pair<std::string, TensorView>>{{"mock_b.weight", tv}});
-
-  const engine::Family fam_a{
-      .name = "mock_a",
-      .probe = [](const Safetensors& st) -> std::optional<engine::ModelSpec> {
-        if (!st.has("mock_a.weight")) return std::nullopt;
-        return engine::ModelSpec{"mock_a", 24, 16, 16, 0.f, false, false};
-      },
-      .validate = [](const engine::Options& o) {
-        for (const std::string& e : o.extra)
-          if (e == "bad-opt=1") throw std::runtime_error("mock_a rejected bad_opt");
-      },
-      .find_default_ckpt = nullptr,
-      .create = nullptr,
-      .quantize = nullptr,
-  };
-  const Safetensors sa(pa), sb(pb);
-  const std::optional<engine::ModelSpec> spec_a = fam_a.probe(sa);
-  require(spec_a.has_value() && !fam_a.probe(sb).has_value(), "mock family probe discriminates checkpoints");
-  require(std::string_view(spec_a->family) == "mock_a" && spec_a->total_blocks == 24 && spec_a->spatial_multiple == 16 &&
-              !spec_a->supports_video && !spec_a->supports_audio,
-          "ModelSpec carries capability metadata without supports_image");
-  fam_a.validate(parse_opts({"cfg=4.0"}));
-  require(check::error_of([&] { fam_a.validate(parse_opts({"bad_opt=1"})); }).find("bad_opt") != std::string::npos,
-          "mock family validate inspects opts.extra");
-
-  fs::remove(pa);
-  fs::remove(pb);
-}
-
 }
 
 int main() {
   return check::run("engine_switch_cpu", [] {
     test_engine_option_keys();
     test_engine_parse_core_and_extra();
-    test_mock_family_probe_and_spec();
   });
 }

@@ -95,6 +95,52 @@ int main() {
     require(p_hf.has_value() && std::string_view(p_hf->family->name) == "h3" && !p_hf->spec.supports_video,
             "HF pipeline transformer/ subdir probed without error");
 
+    {
+      const fs::path h3_int8 = tmp.dir / "h3_int8.safetensors";
+      std::vector<std::int8_t> w_i8(16, 1);
+      std::vector<float> s_f32(1, 0.5f);
+      std::vector<std::uint8_t> cq(2, 0);
+      const std::vector<std::pair<std::string, TensorView>> i8_tensors = {
+          {"model.diffusion_model.blocks.0.attn.qkv_proj.weight",
+           {Dtype::i8, {4, 4}, reinterpret_cast<const std::byte*>(w_i8.data()), w_i8.size()}},
+          {"model.diffusion_model.blocks.0.attn.qkv_proj.weight_scale",
+           {Dtype::f32, {1}, reinterpret_cast<const std::byte*>(s_f32.data()), sizeof(float)}},
+          {"model.diffusion_model.blocks.0.attn.qkv_proj.comfy_quant",
+           {Dtype::u8, {2}, reinterpret_cast<const std::byte*>(cq.data()), cq.size()}},
+          {"model.diffusion_model.audio_patch_proj.weight",
+           {Dtype::f32, {1}, reinterpret_cast<const std::byte*>(s_f32.data()), sizeof(float)}}};
+      write_safetensors(h3_int8, i8_tensors);
+      const auto p_i8 = engine::probe_model(h3_int8);
+      require(p_i8.has_value() && std::string_view(p_i8->family->name) == "h3" && p_i8->spec.supports_video &&
+                  p_i8->spec.supports_audio,
+              "quantized INT8 H3 checkpoint probed cleanly");
+
+      const fs::path h3_nvfp4 = tmp.dir / "h3_nvfp4.safetensors";
+      std::vector<std::uint8_t> w_fp4(16, 0x25u);
+      std::vector<std::uint8_t> sf_fp4(4, 0x38u);
+      const std::vector<std::pair<std::string, TensorView>> fp4_tensors = {
+          {"model.diffusion_model.blocks.0.attn.qkv_proj.weight",
+           {Dtype::u8, {2, 8}, reinterpret_cast<const std::byte*>(w_fp4.data()), w_fp4.size()}},
+          {"model.diffusion_model.blocks.0.attn.qkv_proj.weight_scale",
+           {Dtype::f8_e4m3, {2, 2}, reinterpret_cast<const std::byte*>(sf_fp4.data()), sf_fp4.size()}},
+          {"model.diffusion_model.blocks.0.attn.qkv_proj.weight_scale_2",
+           {Dtype::f32, {1}, reinterpret_cast<const std::byte*>(s_f32.data()), sizeof(float)}}};
+      const std::vector<std::pair<std::string, std::string>> fp4_meta = {
+          {"format", "nvfp4"}, {"self_contained", "true"}};
+      write_safetensors(h3_nvfp4, fp4_tensors, fp4_meta);
+      const auto p_fp4 = engine::probe_model(h3_nvfp4);
+      require(p_fp4.has_value() && std::string_view(p_fp4->family->name) == "h3" && !p_fp4->spec.supports_video,
+              "quantized NVFP4 image H3 checkpoint probed cleanly");
+
+      const fs::path corrupt = tmp.dir / "corrupt.safetensors";
+      {
+        std::ofstream bad(corrupt, std::ios::binary);
+        bad << "not a valid safetensors header";
+      }
+      require(!engine::probe_model(corrupt).has_value(),
+              "corrupt safetensors header returns nullopt cleanly in probe_model");
+    }
+
     require(h3_abi_version() == 5u, "ABI version is 5");
     require(h3_outputs_bytes() == sizeof(h3_outputs), "h3_outputs_bytes matches sizeof(h3_outputs)");
     require(h3_audio_ref_bytes() == sizeof(h3_audio_ref), "h3_audio_ref_bytes matches sizeof(h3_audio_ref)");

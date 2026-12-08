@@ -1,7 +1,13 @@
 #include "check.h"
 #include "core/check.h"
+#include "core/os.h"
 
+#include <filesystem>
+#include <fstream>
 #include <string>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace {
 
@@ -77,6 +83,54 @@ void check_preflight_oom_wddm_unaccounted() {
   self_held.processes = {{4242, 5000, "tela"}};
   require(!h3::is_preflight_oom(self_held, 4096, 4242),
           "VRAM held by this process must not trigger external-process preflight OOM");
+
+  h3::GpuVramSnapshot exact_min;
+  exact_min.total_mib = 16384;
+  exact_min.used_mib = 12288;
+  exact_min.free_mib = 4096;
+  exact_min.processes = {{9001, 0, "dwm.exe"}};
+  require(!h3::is_preflight_oom(exact_min, 4096, 4242),
+          "free_mib == min_free_mib must not false-positive preflight OOM");
+
+  h3::GpuVramSnapshot unknown_total;
+  unknown_total.total_mib = 0;
+  unknown_total.free_mib = 0;
+  require(!h3::is_preflight_oom(unknown_total, 4096, 4242),
+          "total_mib == 0 must not false-positive preflight OOM");
+}
+
+void check_nvidia_smi_csv_parser_fixtures() {
+#ifndef _WIN32
+  check::ScratchDir scratch("oom_smi_csv");
+  const std::filesystem::path fake_smi = scratch.dir / "nvidia-smi";
+  {
+    std::ofstream out(fake_smi);
+    out << "#!/bin/sh\n"
+        << "case \"$*\" in\n"
+        << "  *--query-gpu=*)\n"
+        << "    printf 'malformed,line\\n'\n"
+        << "    printf '99, 00000000:FF:00.0, GPU-fake-uuid, NVIDIA GeForce RTX 4070, 11800, 480, 12288\\n'\n"
+        << "    ;;\n"
+        << "  *--query-compute-apps=*)\n"
+        << "    printf 'bad_row\\n'\n"
+        << "    printf 'GPU-fake-uuid, 7777, /usr/bin/python.exe, [N/A]\\n'\n"
+        << "    printf 'GPU-fake-uuid, 8888, /usr/bin/blender, 0\\n'\n"
+        << "    printf 'GPU-fake-uuid, 9999, /usr/bin/worker, 10240\\n'\n"
+        << "    ;;\n"
+        << "esac\n";
+  }
+  ::chmod(fake_smi.c_str(), 0755);
+  const std::string prev_path = h3::os::env_var("PATH");
+  check::EnvGuard path_guard("PATH", scratch.dir.string() + ":" + prev_path);
+  check::EnvGuard vis_guard("CUDA_VISIBLE_DEVICES", "");
+
+  const std::string msg = h3::oom_message(99, "wddm_csv");
+  require(msg.find("RTX 4070") != std::string::npos, "CSV parser extracted GPU name: " + msg);
+  require(msg.find("10,240 MiB") != std::string::npos && msg.find("worker") != std::string::npos,
+          "CSV parser extracted numeric process MiB: " + msg);
+  require(msg.find("7777") != std::string::npos && msg.find("python.exe") != std::string::npos,
+          "CSV parser tolerated WDDM [N/A] VRAM row: " + msg);
+#endif
 }
 
 }
@@ -87,5 +141,6 @@ int main() {
     check_oom_table_self_only();
     check_oom_no_smi_fallback();
     check_preflight_oom_wddm_unaccounted();
+    check_nvidia_smi_csv_parser_fixtures();
   });
 }

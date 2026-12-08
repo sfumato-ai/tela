@@ -43,7 +43,7 @@ int main() {
       in.frames = 1;
       engine::PackSettings s;
       s.knots = {1.0f, 0.5f, 0.0f};
-      s.audio_mode = engine::AudioMode::forced;  // T2I must ignore forced audio cleanly (audio_t == 0)
+      s.audio_mode = engine::AudioMode::forced;
       const engine::Geometry g = engine::geometry(in, s);
       check::require(g.frames == 1 && g.video_t == 1 && g.audio_t == 0, "T2I geometry frame/latent/audio counts");
       check::require(g.guides.empty() && g.sheets.empty() && g.sheet_width == 0 && g.sheet_height == 0,
@@ -266,7 +266,8 @@ int main() {
                   s2[0], s2[1], s2[2], s4[0], s4[3]);
     }
 
-    try {
+    {
+      check::ScratchDir scratch("modalities_write_image");
       const int w = 64, h = 48;
       std::vector<std::uint8_t> rgb(std::size_t(w) * h * 3);
       for (int y = 0; y < h; ++y) {
@@ -283,9 +284,8 @@ int main() {
       out.width = w;
       out.height = h;
 
-      const fs::path tmp_dir = fs::temp_directory_path();
-      const fs::path png = tmp_dir / "s10_01_test_image.png";
-      const fs::path jpg = tmp_dir / "s10_01_test_image.jpg";
+      const fs::path png = scratch.dir / "s10_01_test_image.png";
+      const fs::path jpg = scratch.dir / "s10_01_test_image.jpg";
       engine::write_image(out, png);
       const engine::Picture back_png = engine::read_picture(png);
       check::require(back_png.width == w && back_png.height == h && back_png.rgb == rgb,
@@ -293,13 +293,7 @@ int main() {
       engine::write_image(out, jpg);
       const engine::Picture back_jpg = engine::read_picture(jpg);
       check::require(back_jpg.width == w && back_jpg.height == h, "write_image JPG dimensions mismatch");
-      fs::remove(png);
-      fs::remove(jpg);
       std::printf("media::write_image PNG (bit-exact lossless) + JPG ok\n");
-    } catch (const std::exception& e) {
-      const std::string msg(e.what());
-      if (msg.find("ffmpeg") == std::string::npos && msg.find("ffprobe") == std::string::npos) throw;
-      std::printf("media::write_image skipped (%s)\n", e.what());
     }
   });
 }

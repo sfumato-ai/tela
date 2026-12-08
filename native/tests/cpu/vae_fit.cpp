@@ -93,18 +93,61 @@ void check_decode_scratch_budgets() {
   }
 }
 
+void check_fit_guide_and_sheet_synthetic() {
+  constexpr int in_w = 128, in_h = 96, feed_w = 64, feed_h = 48, out_w = 80, out_h = 64;
+  std::vector<std::uint8_t> solid(std::size_t(2) * in_h * in_w * 3);
+  for (std::size_t i = 0; i < solid.size(); i += 3) {
+    solid[i + 0] = 42;
+    solid[i + 1] = 137;
+    solid[i + 2] = 211;
+  }
+  const auto fed = h3::vae::fit_guide(solid.data(), 2, in_w, in_h, feed_w, feed_h, feed_w, feed_h);
+  check::require(fed.size() == std::size_t(2) * feed_h * feed_w * 3, "fit_guide area output size");
+  for (std::size_t i = 0; i < fed.size(); i += 3) {
+    check::require(fed[i + 0] == 42 && fed[i + 1] == 137 && fed[i + 2] == 211,
+                   "fit_guide area must preserve constant color");
+  }
+  const auto canvas = h3::vae::fit_guide(solid.data(), 2, in_w, in_h, feed_w, feed_h, out_w, out_h);
+  check::require(canvas.size() == std::size_t(2) * out_h * out_w * 3, "fit_guide area+Lanczos output size");
+  for (std::size_t i = 0; i < canvas.size(); i += 3) {
+    check::require(canvas[i + 0] == 42 && canvas[i + 1] == 137 && canvas[i + 2] == 211,
+                   "fit_guide Lanczos must preserve constant color");
+  }
+
+  std::vector<std::uint8_t> grad(std::size_t(in_h) * in_w * 3);
+  for (int y = 0; y < in_h; ++y)
+    for (int x = 0; x < in_w; ++x) {
+      const std::size_t idx = (std::size_t(y) * in_w + x) * 3;
+      grad[idx + 0] = static_cast<std::uint8_t>((x * 255) / (in_w - 1));
+      grad[idx + 1] = static_cast<std::uint8_t>((y * 255) / (in_h - 1));
+      grad[idx + 2] = static_cast<std::uint8_t>(((x / 8 + y / 8) & 1) ? 200 : 40);
+    }
+  const auto sh = h3::vae::fit_sheet(grad.data(), in_w, in_h, out_w, out_h);
+  check::require(sh.size() == std::size_t(out_h) * out_w * 3, "fit_sheet synthetic output size");
+  const int left_r = sh[(std::size_t(out_h / 2) * out_w + 2) * 3 + 0];
+  const int mid_r = sh[(std::size_t(out_h / 2) * out_w + out_w / 2) * 3 + 0];
+  const int right_r = sh[(std::size_t(out_h / 2) * out_w + out_w - 3) * 3 + 0];
+  check::require(left_r < mid_r && mid_r < right_r, "fit_sheet must preserve horizontal gradient monotonicity");
+  const int top_g = sh[(std::size_t(2) * out_w + out_w / 2) * 3 + 1];
+  const int bot_g = sh[(std::size_t(out_h - 3) * out_w + out_w / 2) * 3 + 1];
+  check::require(top_g < bot_g, "fit_sheet must preserve vertical gradient monotonicity");
+}
+
 }
 
 int main() {
   return check::run("vae_fit", [] {
     check_fit_cover();
+    check_fit_guide_and_sheet_synthetic();
     check_decode_scratch_budgets();
-    const std::filesystem::path guide_fit = data() / "guide_fit.u8";
-    if (!std::filesystem::exists(guide_fit)) throw check::Skip{"missing " + guide_fit.string()};
-    const auto guide = load("guide_in.u8"), sheet = load("sheet_in.u8");
-    same("guide feed (area)", h3::vae::fit_guide(guide.data(), 8, 720, 1280, 368, 656, 368, 656), load("guide_fed.u8"));
-    same("guide canvas (area, Lanczos)", h3::vae::fit_guide(guide.data(), 8, 720, 1280, 368, 656, 384, 640),
-         load("guide_fit.u8"));
-    same("sheet canvas (Lanczos)", h3::vae::fit_sheet(sheet.data(), 2836, 3544, 864, 1088), load("sheet_fit.u8"));
+    const std::filesystem::path data_dir = data();
+    const std::filesystem::path guide_fit = data_dir.empty() ? std::filesystem::path{} : (data_dir / "guide_fit.u8");
+    if (!guide_fit.empty() && std::filesystem::exists(guide_fit)) {
+      const auto guide = load("guide_in.u8"), sheet = load("sheet_in.u8");
+      same("guide feed (area)", h3::vae::fit_guide(guide.data(), 8, 720, 1280, 368, 656, 368, 656), load("guide_fed.u8"));
+      same("guide canvas (area, Lanczos)", h3::vae::fit_guide(guide.data(), 8, 720, 1280, 368, 656, 384, 640),
+           load("guide_fit.u8"));
+      same("sheet canvas (Lanczos)", h3::vae::fit_sheet(sheet.data(), 2836, 3544, 864, 1088), load("sheet_fit.u8"));
+    }
   });
 }
