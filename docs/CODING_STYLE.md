@@ -22,9 +22,9 @@ Do not accept messy code merely because it works. Always prioritize structural s
    - Isolates a hard OS / ABI / compiler boundary (`os::Process`, `extern "C"`, NVCC-free `.h` over `.cu`); or
    - Collapses duplicated error-prone invariants into one verified primitive (`ptx::rescale_o16`).
    - **Kill on sight:** 1-line pass-through forwarders, speculative virtual hierarchies (`IHeadAdapter` / `Manager` / `Factory`) for 2–3 closed variants (use `enum class` + value `struct` + exhaustive `switch`), and splitting a linear 40-line `validate -> plan -> launch` path into single-caller methods.
-5. **Explicit typed boundaries & zero hidden `this` state smuggling:** Eliminate unnecessary `std::optional`, casts, loosely-shaped parameter bags, and silent fallbacks that mask unclear invariants. Never stash temporary stack pointers on `this` (e.g., `active_gazes_`, `active_keyframes_`, `active_prompt_frames_`) for callbacks to read secretly — pass a plain typed context struct (`EncodeContext`).
+5. **Explicit typed boundaries & zero hidden `this` state smuggling:** Eliminate unnecessary `std::optional`, type-punning casts (`void*`, `reinterpret_cast`, `const_cast` boundary hacks — safe width promotions like `std::size_t(rows)` are fine), loosely-shaped parameter bags, and silent fallbacks that mask unclear invariants. Never stash temporary stack pointers on `this` (e.g., `active_gazes_`, `active_keyframes_`, `active_prompt_frames_`) for callbacks to read secretly — pass a plain typed context struct (`EncodeContext`).
 6. **Canonical layer & helper reuse:** Keep logic in the layer that owns the concept; never leak feature logic into shared paths. Never copy-paste CUDA or host primitives (`block_reduce`, `carve_layer`, `multiply_gate`, `from_f32`, `pcg32`) across files — put ONE verified copy in its canonical owner (`kernels/common/`, `core/`, `models/common/`).
-7. **Atomic plan-then-commit updates & clean concurrency:** Never mutate live engine/pipeline state across a sequence of fallible calls patched with hand-rolled `catch (...)` rollback. Build a typed plan (`ConfigurePlan`), allocate/load into locals, and commit atomically (`std::swap`/move). Run independent work in parallel when it simplifies orchestration rather than artificially serializing it.
+7. **Atomic plan-then-commit updates & clean concurrency:** Never mutate live engine/pipeline state across a sequence of fallible calls patched with hand-rolled `catch (...)` rollback. Build a typed plan (`ConfigurePlan`), load only newly built/rebuilt deltas into a local staging struct (or build a new state object for cheap state), and commit inside a `noexcept` commit step (`std::swap`/move) so unchanged move-only GPU weights survive without duplication. Run independent work in parallel when it simplifies orchestration rather than artificially serializing it.
 
 ---
 
@@ -67,7 +67,7 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> app
 ## 3. Structs, Headers & Control Flow
 
 - **Flat, data-oriented structs.** Prefer plain value structs (`gpu::Facts`, `Slot`, `DenseGemm`, `Bump`) over class hierarchies. Zero virtual dispatch or RTTI on inference paths.
-- **Keep `.h` NVCC-free.** Put host interfaces in `.h` (compiled by `g++`/`clang++`/`cl`) and `__device__`/PTX templates in `.cuh` (included only by `.cu`).
+- **Keep `.h` NVCC-free.** Put host interfaces in `.h` (compiled by `g++`/`clang++`/`cl`; CUDA Toolkit C headers like `<cuda_runtime_api.h>` and `<cuda_bf16.h>` are allowed, but zero `__device__`, `__global__`, `<<<>>>`, or PTX) and device/PTX templates in `.cuh` (included only by `.cu`).
 - **Explicit bounds everywhere.** Every arena, ring, cache, and loop carries an explicit byte or count bound (`Bump::limit`, `slot_bytes`, `k_max_*`). Zero unbounded host or VRAM allocations inside render loops.
 - **Short functions (~60 lines max).** Split by execution phase (`validate -> plan -> launch`), not arbitrary one-line wrappers.
 - **Runtime hardware dispatch, device-only ISA guards.** Select kernels, tiles, grids, and precision at runtime from `gpu::Facts` (`cc`, `sms`, `l2`, `smem`, `vram`, `has_fp8`, `has_fp4`) — never `#ifdef` or `if (sms >= 100)` / `if (cc == 89)` GPU-model branches in host code. `#if __CUDA_ARCH__ >= 890` is allowed **only** inside low-level `.cu`/`.cuh` PTX/intrinsic leaves.
@@ -131,11 +131,11 @@ Keep lifecycle and execution entry points uniform across every model family (`h3
 - **RAII owns every GPU resource.** Use `Heap`, `Arena`, `Bump`, `Pinned`, `Ring`, or local RAII descriptor guards (`linear::Descs`) with deleted copy and explicit move. No paired raw `cudaMalloc` / `cudaFree`.
 - **Zero stalls or allocations in hot loops.** Never call `cudaDeviceSynchronize`, `cudaMalloc`, `cudaFree`, `std::vector` reallocations, or uncached `cublasLtMatmulAlgoGetHeuristic` per block or per step. Pass non-owning views (`std::span<const T>`, raw pointers + counts).
 - **Cache cuBLASLt plans** keyed by `{m, n, k, dtype, bias, batches}` in `kernels/linear/blas.cpp` (`O(1)` hot-path lookup).
-- **Check every CUDA call and kernel launch.** Wrap CUDA APIs in `CUDA_CHECK(...)` and cuBLASLt in `check_blas(...)`. After `<<<...>>>` launches, call `CUDA_CHECK(cudaGetLastError())` — async, zero sync, immediate launch validation. Never swallow `cudaGetLastError()`.
+- **Check every CUDA call and kernel launch.** Wrap CUDA APIs in `CUDA_CHECK(...)` (`core/check.h`, throws `std::runtime_error` with `format_oom` on OOM) and cuBLASLt in `check_blas(...)`. After `<<<...>>>` launches, call `CUDA_CHECK(cudaGetLastError())` — async, zero sync, immediate launch validation. Never swallow `cudaGetLastError()`.
 - **Semantic cold-path helpers over inline pragmas.** `scripts/perf_lint.py --strict` scans `native/src/` and `native/apps/` with zero file-level exemptions. Never sprinkle `// perf-lint-ok:` in hot model/kernel/plan/LoRA files for routine cold paths — route through `core/check.h` (`gpu::sync_download`, `gpu::sync_setup`, `gpu::sync_diagnostic`, `gpu::drain_teardown`), `Arena`+`Bump`, and `h3::try_pin(bytes)`. Reserve `// perf-lint-ok: <reason>` strictly for genuinely irreducible raw barriers (`cudaDeviceSynchronize()` in VMM unmap teardown `core/heap.cpp` or benchmark timing fences in `native/apps/bench/`).
 - **Zero silent fallbacks — emit `[tela:perf]` once.** Every degraded path (VRAM staging skip, precision fallback, cuBLASLt fallback) must emit one structured `[tela:perf]` line latched per render (`bool`) or process (`std::call_once`).
 - **Pack scratch with `Arena` + `Bump`, not raw `cudaMalloc` lists.**
-- **Device kernel hygiene & zero hot spills:** Mark non-aliasing pointers `__restrict__`, pass tile/head dims as `template <int ...>`, vectorize loads (`float4`, `uint4`), never use STL on device, and verify `python3 scripts/check_spills.py <build_dir> --strict-hot` reports `0` hot register spills across all target arches (`sm_86`/`sm_89`/`sm_120`/`sm_120a`). Do not merge distinct hot `__global__` kernels with different tile shapes, `launch_bounds`, or L2 schedules into unreadable `if constexpr` mega-templates.
+- **Device kernel hygiene & zero hot spills:** Mark non-aliasing pointers `__restrict__`, pass tile/head dims as `template <int ...>`, vectorize loads (`float4`, `uint4`), never use STL containers/allocators on device (`<cstdint>`, `<cmath>`, `<cassert>`, `memcpy` are fine), and verify `python3 scripts/check_spills.py <build_dir> --strict-hot` reports `0` hot register spills across all target arches (`sm_86`/`sm_89`/`sm_120`/`sm_120a`). Do not merge distinct hot `__global__` kernels with different tile shapes, `launch_bounds`, or L2 schedules into unreadable `if constexpr` mega-templates.
 
 ---
 
@@ -143,7 +143,7 @@ Keep lifecycle and execution entry points uniform across every model family (`h3
 
 - **Three-tier assertions (strict on host, zero overhead in release kernels):**
   1. **Compile-time (`static_assert`):** Struct sizes, alignments, tile divisibility, and warp counts.
-  2. **Host boundaries (always on):** Check non-null pointers, positive dims, alignment, and non-overlapping workspaces *before* kernel launch.
+  2. **Host boundaries (always on, throw `std::runtime_error`):** Check non-null pointers, positive dims, alignment, and non-overlapping workspaces (when `__restrict__` requires disjointness) *before* kernel launch — never rely on `assert()`, which compiles out under `-DNDEBUG`.
   3. **Device hot loops:** **Zero** runtime `assert()` in Release `__global__`/`__device__` kernels; gate device invariant traps strictly behind `#ifndef NDEBUG`.
 - **Error propagation:** Throw `std::runtime_error` on runtime/CUDA/I/O/invalid-input errors; never throw from destructors (`noexcept`) or across `extern "C"` (`engine/c_api.cpp::guarded` catches and populates `h3_error()` / `tela_error()`). Validate invalid options and incompatible feature combinations upfront before loading weights.
 - **Concurrency & device discipline:** Every device-bound object stores its `device_` and wraps device ops in `gpu::DeviceGuard(device_)`. Protect shared mutable caches and HTTP/worker state cleanly — verify under ThreadSanitizer (`-fsanitize=thread`, `5×` loops, `0` reports) and ASan/UBSan.
@@ -157,7 +157,7 @@ Keep lifecycle and execution entry points uniform across every model family (`h3
 
 - **Zero explanatory prose comments.** Code must be self-documenting via crisp names (`namespace::verb`) and types. Delete every narration comment, section banner, and stale comment.
 - **Keep ONLY rare, verified non-obvious invariants (1–2 lines, verified against the code below):**
-  1. **Super-cryptic hardware / PTX / MMA / SMEM-swizzle / compiler-spill invariants** stating what breaks if removed:
+  1. **Super-cryptic hardware / PTX / MMA / SMEM-swizzle / compiler-spill / concurrency-TSan / ABI invariants** stating what breaks if removed:
      ```cpp
      // Zero-instruction dependency stops ptxas hoisting all 4 ni2 fb[4][4] sets (0 spills).
      asm volatile("" : "+r"(br) : "r"(dep));
