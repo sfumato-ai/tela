@@ -11,20 +11,20 @@ Distilled from **TigerBeetle `TIGER_STYLE`** (explicit bounds, assertions, units
 Do not accept messy code merely because it works. Always prioritize structural simplification over cosmetic polish:
 
 1. **Code Judo first:** Before adding flags, modes, or helper layers, reframe the data or state model so whole branches, helpers, or layers disappear. Deleting complexity always beats rearranging it.
-2. **Nuanced `< 1,000`-line file soft ceiling:** Treat pushing a file past `1,000` lines as a structural smell by default. Decompose multi-responsibility files into **zero-stutter subfolders** keeping one unchanged public header:
+2. **Nuanced `< 1,000`-line file soft ceiling:** Treat pushing a file past `1,000` lines as a structural smell by default. Decompose multi-responsibility files into **zero-stutter subfolders** keeping one unchanged public header (a small private `internal.h` inside the subfolder is fine):
    - `core/os.h` + `core/os/{mem,proc,term,fs}.cpp`
    - `apps/tela/serve.h` + `apps/tela/serve/{http,routes,jobs}.cpp`
    - `models/h3/pipeline.h` + `models/h3/pipeline/{render,load,encode,inpaint}.cpp`
-   - **Explicit waiver:** Cohesive single-model files or tightly coupled PTX/CUDA kernels where keeping one file is genuinely clearer and cleanly structured are waived.
+   - **Explicit waiver:** Tightly coupled PTX/CUDA kernels or cohesive single-responsibility model files where keeping one file is genuinely clearer are waived; multi-responsibility orchestrators (`pipeline.cpp`, `os.cpp`, `serve.cpp`) are never waived.
 3. **Zero scattered special-case `if`s:** Never bolt ad-hoc conditionals, multi-boolean flag soup, or feature-specific checks onto unrelated flows. Push policy into one typed plan/policy struct, state machine, or dedicated module.
 4. **Direct, boring code & the 3-Question Wrapper Bar:** Reject brittle "magic" abstractions, `utils/` dumps, and pass-through wrappers. A wrapper earns its place **only** if it:
    - Enforces a resource lifetime or invariant via RAII (`DeviceBuf`, `PinnedUploader`, `Bump`, `Ring::Guard`);
    - Isolates a hard OS / ABI / compiler boundary (`os::Process`, `extern "C"`, NVCC-free `.h` over `.cu`); or
    - Collapses duplicated error-prone invariants into one verified primitive (`ptx::rescale_o16`).
    - **Kill on sight:** 1-line pass-through forwarders, speculative virtual hierarchies (`IHeadAdapter` / `Manager` / `Factory`) for 2–3 closed variants (use `enum class` + value `struct` + exhaustive `switch`), and splitting a linear 40-line `validate -> plan -> launch` path into single-caller methods.
-5. **Explicit typed boundaries & zero hidden `this` state smuggling:** Eliminate unnecessary `std::optional`, type-punning casts (`void*`, `reinterpret_cast`, `const_cast` boundary hacks — safe width promotions like `std::size_t(rows)` are fine), loosely-shaped parameter bags, and silent fallbacks that mask unclear invariants. Never stash temporary stack pointers on `this` (e.g., `active_gazes_`, `active_keyframes_`, `active_prompt_frames_`) for callbacks to read secretly — pass a plain typed context struct (`EncodeContext`).
+5. **Explicit typed boundaries & zero hidden `this` state smuggling:** Eliminate unnecessary `std::optional` (keep `std::optional` for genuinely nullable lookups/overrides like `get(id)` or optional config overrides; avoid it when a clear default or enum removes branching), type-punning casts (`void*`, `reinterpret_cast`, `const_cast` boundary hacks — OS/C-ABI handles like `dlopen`/`GetProcAddress`, `uintptr_t` address keys, and safe width promotions like `std::size_t(rows)` are fine), loosely-shaped parameter bags, and silent fallbacks that mask unclear invariants. Never stash temporary stack pointers on `this` (e.g., `active_gazes_`, `active_keyframes_`, `active_prompt_frames_`) for callbacks to read secretly — pass a plain typed context struct (`EncodeContext`).
 6. **Canonical layer & helper reuse:** Keep logic in the layer that owns the concept; never leak feature logic into shared paths. Never copy-paste CUDA or host primitives (`block_reduce`, `carve_layer`, `multiply_gate`, `from_f32`, `pcg32`) across files — put ONE verified copy in its canonical owner (`kernels/common/`, `core/`, `models/common/`).
-7. **Atomic plan-then-commit updates & clean concurrency:** Never mutate live engine/pipeline state across a sequence of fallible calls patched with hand-rolled `catch (...)` rollback. Build a typed plan (`ConfigurePlan`), load only newly built/rebuilt deltas into a local staging struct (or build a new state object for cheap state), and commit inside a `noexcept` commit step (`std::swap`/move) so unchanged move-only GPU weights survive without duplication. Run independent work in parallel when it simplifies orchestration rather than artificially serializing it.
+7. **Atomic plan-then-commit updates & clean concurrency:** Never mutate live engine/pipeline state across a sequence of fallible calls patched with hand-rolled `catch (...)` rollback. Build a typed plan (`ConfigurePlan`), load only newly built/rebuilt deltas into a local staging struct (or build a new state object for cheap state), and commit inside a `noexcept` commit step (`std::swap`/move) so unchanged move-only GPU weights survive without duplication. Exception: a full same-GPU checkpoint swap releases old VRAM first (leaving `is_ready_ = false` cleanly on failure) rather than holding 2× checkpoint VRAM at once. Run independent work in parallel when it simplifies orchestration rather than artificially serializing it.
 
 ---
 
@@ -60,14 +60,14 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> app
   - Size every scratch arena through `nn::Ctx::measure()` and execute through `nn::Ctx::over(ptr, bytes, stream)` with scoped `c.scope()` lifetimes. Never pass a fake 0-byte `Ctx::over(ptr, 0, stream)` or keep legacy raw scratch structs alongside it.
   - Memory and residency mutators must be **bidirectional and convergent** (`Heap::pin_host_tail(from_bytes)`, `set_vram_budget(bytes)`), handling grow, shrink, and reset cleanly — never one-way `shrink_X()` mutators.
   - Route every stage's VRAM budget and residency selection through model-agnostic `models/common/vram.{h,cpp}` (`vram::usable_bytes()`, `vram::fit_resident()`, `vram::pick()`).
-  - Every execution-mode knob that changes kernel launch topology, strides, or base addresses (`device`, `rows`, `qkv_chunk`, `head_groups`, `swiglu_chunk`, precision, buffer pointers, `weights_hash`) MUST be a member of `GraphKey` and `WarmShapeKey`, and any residency/shape transition must clear `graph_cache`.
+  - Every shape/topology/precision knob (`device`, `rows`, `qkv_chunk`, `head_groups`, `swiglu_chunk`, precision) MUST be a member of both `WarmShapeKey` and `GraphKey`; live binding addresses (`buffer pointers`, `stream`, `weights_hash`) MUST be members of `GraphKey`, and any residency/shape transition must clear `graph_cache`.
 
 ---
 
 ## 3. Structs, Headers & Control Flow
 
 - **Flat, data-oriented structs.** Prefer plain value structs (`gpu::Facts`, `Slot`, `DenseGemm`, `Bump`) over class hierarchies. Zero virtual dispatch or RTTI on inference paths.
-- **Keep `.h` NVCC-free.** Put host interfaces in `.h` (compiled by `g++`/`clang++`/`cl`; CUDA Toolkit C headers like `<cuda_runtime_api.h>` and `<cuda_bf16.h>` are allowed, but zero `__device__`, `__global__`, `<<<>>>`, or PTX) and device/PTX templates in `.cuh` (included only by `.cu`).
+- **Keep `.h` and `.cpp` NVCC-free.** Put host interfaces/code in `.h`/`.cpp` (compiled by `g++`/`clang++`/`cl`; CUDA Toolkit C headers like `<cuda_runtime_api.h>` and `<cuda_bf16.h>` are allowed, but zero `__device__`, `__global__`, `<<<>>>`, or PTX) and device/PTX templates strictly in `.cu`/`.cuh`.
 - **Explicit bounds everywhere.** Every arena, ring, cache, and loop carries an explicit byte or count bound (`Bump::limit`, `slot_bytes`, `k_max_*`). Zero unbounded host or VRAM allocations inside render loops.
 - **Short functions (~60 lines max).** Split by execution phase (`validate -> plan -> launch`), not arbitrary one-line wrappers.
 - **Runtime hardware dispatch, device-only ISA guards.** Select kernels, tiles, grids, and precision at runtime from `gpu::Facts` (`cc`, `sms`, `l2`, `smem`, `vram`, `has_fp8`, `has_fp4`) — never `#ifdef` or `if (sms >= 100)` / `if (cc == 89)` GPU-model branches in host code. `#if __CUDA_ARCH__ >= 890` is allowed **only** inside low-level `.cu`/`.cuh` PTX/intrinsic leaves.
@@ -119,7 +119,7 @@ Keep lifecycle and execution entry points uniform across every model family (`h3
 
 | Role | Namespace / Class | Canonical Verbs | Contract |
 | --- | --- | --- | --- |
-| **Diffusion / DiT** | `models/<family>/dit.h` (`model::`) | `load`, `prepare`, `evaluate`, `render` | `load` weights; `prepare` scratch & layouts; `evaluate` one denoise step; `render` full sampling loop. |
+| **Diffusion / DiT** | `models/<family>/dit.h` (`<family>::`) | `load`, `prepare`, `evaluate`, `render` | `load` weights; `prepare` scratch & layouts; `evaluate` one denoise step; `render` full sampling loop. |
 | **Text / VLM Encoder** | `models/<encoder>/` (`text_encoder::`) | `open`, `load`, `encode` | `open` lazy handle + tokenizer; `load` eager host weights; overloaded `encode(...)` across input shapes. |
 | **Codecs / VAEs** | `vae::Encoder`, `vae::Decoder`, `vae::ImageDecoder`, `audio_vae::*`, `SolH3DWDHead` | `load`, `encode`, `decode` | Static `T::load(...)` returns `std::unique_ptr<T>`; overloaded `encode(...)` / `decode(...)` on distinct input types. |
 | **Layers** | `nn::` | `forward` (`operator()`) | Stateless layer compute over `nn::Ctx` (`RmsNorm`, `LayerNorm`, `Linear`, `Mlp`). |
