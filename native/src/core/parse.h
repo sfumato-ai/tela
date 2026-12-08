@@ -22,8 +22,14 @@
 
 namespace h3::parse {
 
+struct ValidationError : std::runtime_error {
+  std::string param;
+  ValidationError(const std::string& message, std::string param_in = {})
+      : std::runtime_error(message), param(std::move(param_in)) {}
+};
+
 [[noreturn]] inline void fail(std::string_view key, std::string_view value, const std::string& why) {
-  throw std::runtime_error(std::string(key) + "=" + std::string(value) + ": " + why);
+  throw ValidationError(std::string(key) + "=" + std::string(value) + ": " + why, std::string(key));
 }
 
 template <class T>

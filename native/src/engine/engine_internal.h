@@ -7,6 +7,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <memory>
 #include <span>
 #include <string>
@@ -26,6 +27,7 @@ struct h3_engine {
   h3::engine::RenderMeta last_meta;
   h3_output_spec last_spec{};
   bool is_ready = false;
+  std::atomic<bool> cancelled{false};
 
   h3_engine() = default;
   h3_engine(const h3_engine&) = delete;

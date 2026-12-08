@@ -155,7 +155,7 @@ void rethrow_if_extra_invalid(const Options& next) {
   if (next.extra.empty() || families().empty()) return;
   std::exception_ptr first_err;
   for (const Family& f : families()) {
-    if (!f.validate) return;
+    if (!f.validate) continue;
     try {
       f.validate(next);
       return;
@@ -324,6 +324,15 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   perf::state().gpu_limit = e.options.gpu_limit;
   gpu::DutyScope duty_scope(e.options.gpu_limit);
 
+  e.cancelled.store(false, std::memory_order_release);
+  e.pipeline->set_cancel_flag(&e.cancelled);
+  struct CancelReset {
+    h3_engine& eng;
+    ~CancelReset() noexcept {
+      eng.pipeline->set_cancel_flag(nullptr);
+      eng.cancelled.store(false, std::memory_order_release);
+    }
+  } cancel_reset{e};
   e.last_result = e.pipeline->render(in, e.stream, e.progress_fn, e.progress_ctx);
   e.last_meta = e.pipeline->meta();
   const ModelSpec ms = e.pipeline->spec();

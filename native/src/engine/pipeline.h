@@ -7,6 +7,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -20,6 +21,19 @@
 namespace h3::engine {
 
 struct Options;
+
+enum class OptionKind : std::uint8_t { flag, integer, number, text, model_asset, media_input, host_path };
+enum class HttpPolicy : std::uint8_t { deny, allow, bare_model_id, upload_only };
+enum class OptionRole : std::uint8_t { none, first_frame, last_frame, edit_canvas, edit_mask };
+
+struct OptionDef {
+  std::string_view key;
+  OptionKind kind = OptionKind::text;
+  HttpPolicy http = HttpPolicy::deny;
+  OptionRole role = OptionRole::none;
+  const char* model_subdir = nullptr;
+  bool repeatable = false;
+};
 
 struct ModelSpec {
   const char* family = "";
@@ -79,11 +93,13 @@ struct Pipeline {
       free_vram(stream);
     } catch (...) {}
   }
+  virtual void set_cancel_flag(const std::atomic<bool>* flag) noexcept { (void)flag; }
 };
 
 struct Family {
   const char* name = "";
   std::optional<ModelSpec> (*probe)(const Safetensors& ckpt) = nullptr;
+  std::span<const OptionDef> (*options)() noexcept = nullptr;
   void (*validate)(const Options& opts) = nullptr;
   std::filesystem::path (*find_default_ckpt)(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4) = nullptr;
   std::unique_ptr<Pipeline> (*create)() = nullptr;

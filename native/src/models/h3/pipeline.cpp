@@ -172,20 +172,22 @@ bool host_ram_tight_for(std::size_t next_stage_bytes) noexcept {
 void check_inpaint_options(const model::Options& opts) {
   if (opts.canvas.empty()) {
     if (!opts.mask.empty() || opts.pack.is_facefix)
-      throw std::runtime_error("inpaint: --mask and --facefix require --canvas <image|video>");
+      throw engine::ValidationError("inpaint: --mask and --facefix require --canvas <image|video>",
+                                    !opts.mask.empty() ? "mask" : "facefix");
     if (opts.pack.denoise < 1.f - 1e-6f)
-      throw std::runtime_error("inpaint: --denoise < 1.0 requires --canvas <image|video>");
+      throw engine::ValidationError("inpaint: --denoise < 1.0 requires --canvas <image|video>", "denoise");
     return;
   }
   engine::check_file(opts.canvas, "canvas");
   if (!opts.mask.empty()) engine::check_file(opts.mask.path, "mask");
   if (opts.pack.is_facefix) {
     if (opts.mask.empty())
-      throw std::runtime_error("inpaint: --facefix requires --mask <mask.png|mask.mp4>");
+      throw engine::ValidationError("inpaint: --facefix requires --mask <mask.png|mask.mp4>", "mask");
     if (opts.pack.is_remake)
-      throw std::runtime_error("inpaint: --facefix cannot be combined with --remake");
+      throw engine::ValidationError("inpaint: --facefix cannot be combined with --remake", "facefix");
     if (!opts.first_frame.empty() || !opts.last_frame.empty() || !opts.pack.pins.empty())
-      throw std::runtime_error("inpaint: --facefix cannot be combined with --first-frame, --last-frame, or --pins");
+      throw engine::ValidationError("inpaint: --facefix cannot be combined with --first-frame, --last-frame, or --pins",
+                                    "facefix");
   }
 }
 
@@ -246,10 +248,10 @@ void build_default_knots(model::Options& options, const char* head_source = null
   }
 }
 
-model::Options resolve_h3_options(model::Options options) {
+model::Options resolve_h3_options(model::Options options, bool query_gpu = true) {
   engine::apply_env_defaults(options);
   const auto roots = parse::model_search_roots(options.has_explicit_models ? options.models : fs::path{});
-  const bool has_fp4 = gpu::has_fp4_device(options.device);
+  const bool has_fp4 = query_gpu ? gpu::has_fp4_device(options.device) : false;
   if (options.checkpoint.empty() && !options.pack.is_remake)
     options.checkpoint = model::find_default_checkpoint(roots, has_fp4);
   if (options.checkpoint.empty())
@@ -374,6 +376,7 @@ void check_inputs(const h3_inputs& in) {
 struct ProgressRelay {
   h3_progress_fn fn = nullptr;
   void* ctx = nullptr;
+  const std::atomic<bool>* cancel = nullptr;
   h3_progress_event base{};
   void emit(h3_stage stage, double stage_ms = 0.0) {
     if (!fn) return;
@@ -697,8 +700,10 @@ class H3Pipeline final : public engine::Pipeline {
     const auto start = Clock::now();
     engine::RenderResult out;
 
+    check_cancelled();
     RenderState s;
     s.eff = in;
+    s.relay.cancel = cancel_flag_;
     s.eff_pack = options_.pack;
     s.eff_attn = effective_attention(options_);
     if (s.eff.frames == 0 && !model_.weights.has_audio) s.eff.frames = 1;
@@ -775,6 +780,13 @@ class H3Pipeline final : public engine::Pipeline {
     perf::state().emit(model::block_count - model_.resident_blocks, model::block_count,
                        in.request ? 0.0 : out.encode_ms, dit_ms, in.request ? 0.0 : out.decode_ms, total_ms);
     return out;
+  }
+
+  void set_cancel_flag(const std::atomic<bool>* flag) noexcept override { cancel_flag_ = flag; }
+
+  void check_cancelled() const {
+    if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire))
+      throw std::runtime_error("render cancelled");
   }
 
   void free_vram(cudaStream_t stream) override {
@@ -1364,7 +1376,7 @@ class H3Pipeline final : public engine::Pipeline {
     auto mark = Clock::now();
     model::Progress dit_progress{};
     auto attach_progress = [&](int packed_rows, int steps) {
-      if (!s.relay.fn) return;
+      if (!s.relay.fn && !s.relay.cancel) return;
       auto& b = s.relay.base;
       b.steps = steps, b.frames = vae::Decoder::output_frames(s.request.video_t);
       b.width = s.request.video_w * 16, b.height = s.request.video_h * 16;
@@ -1374,6 +1386,9 @@ class H3Pipeline final : public engine::Pipeline {
       dit_progress.ctx = &s.relay;
       dit_progress.on_block = [](void* ctx, int step, int steps_, int block, int blocks, cudaStream_t st) {
         auto* r = static_cast<ProgressRelay*>(ctx);
+        if (r->cancel && r->cancel->load(std::memory_order_acquire))
+          throw std::runtime_error("render cancelled");
+        if (!r->fn) return;
         h3_progress_event ev = r->base;
         ev.stage = H3_STAGE_BLOCK, ev.step = step, ev.steps = steps_, ev.block = block, ev.blocks = blocks, ev.cuda_stream = st;
         r->fn(r->ctx, &ev);
@@ -1381,6 +1396,9 @@ class H3Pipeline final : public engine::Pipeline {
       dit_progress.on_step_x0 = [](void* ctx, int step, int steps_, const float* denoised, bool is_device,
                                    int vt, int vh, int vw, double step_ms, cudaStream_t st) {
         auto* r = static_cast<ProgressRelay*>(ctx);
+        if (r->cancel && r->cancel->load(std::memory_order_acquire))
+          throw std::runtime_error("render cancelled");
+        if (!r->fn) return;
         r->base.dit_ms = (r->base.dit_ms < 0.0 ? 0.0 : r->base.dit_ms) + step_ms;
         h3_progress_event ev = r->base;
         ev.stage = H3_STAGE_STEP_X0, ev.step = step, ev.steps = steps_, ev.video_t = vt, ev.video_h = vh, ev.video_w = vw;
@@ -1522,10 +1540,16 @@ class H3Pipeline final : public engine::Pipeline {
   std::string gpu_name_;
   bool configured_ = false;
   bool is_ready_ = false;
+  const std::atomic<bool>* cancel_flag_ = nullptr;
 };
 
 void h3_validate(const engine::Options& common) {
-  const model::Options opts = resolve_h3_options(model::parse(common));
+  const model::Options parsed = model::parse(common);
+  if (parsed.checkpoint.empty()) {
+    check_inpaint_options(parsed);
+    return;
+  }
+  const model::Options opts = resolve_h3_options(parsed, false);
   check_h3_files(opts, true);
   std::error_code ec;
   if (fs::file_size(opts.checkpoint, ec) >= 8 && !ec) {
@@ -1587,6 +1611,7 @@ const engine::Family& family() {
         return engine::ModelSpec{"h3", model::block_count, 32, model::latent_channels,
                                  has_audio ? 24.f : 0.f, has_audio, has_audio};
       },
+      .options = &model::option_defs,
       .validate = &h3_validate,
       .find_default_ckpt = [](std::span<const parse::ModelRoot> roots, bool prefer_nvfp4) {
         return model::find_default_checkpoint(roots, prefer_nvfp4);

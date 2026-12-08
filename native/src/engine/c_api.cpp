@@ -89,4 +89,8 @@ int h3_get_output_spec(const h3_engine* engine, h3_output_spec* spec) {
   return 0;
 }
 
+void h3_cancel(h3_engine* engine) {
+  if (engine) engine->cancelled.store(true, std::memory_order_release);
+}
+
 }

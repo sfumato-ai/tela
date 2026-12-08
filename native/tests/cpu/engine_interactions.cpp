@@ -3,6 +3,7 @@
 #include "engine/options.h"
 #include "models/h3/options.h"
 #include "serve.h"
+#include <httplib.h>
 
 #include <algorithm>
 #include <cmath>
@@ -44,23 +45,11 @@ void write_stub_h3(const fs::path& path) {
                           });
 }
 
-cli::HttpRequest make_req(std::string method, std::string path, std::string body,
-                          std::string content_type = "application/json") {
-  cli::HttpRequest r;
-  r.method = std::move(method);
-  r.path = std::move(path);
-  r.body = std::move(body);
-  r.content_type = std::move(content_type);
-  r.content_length = r.body.size();
-  r.has_content_length = !r.body.empty();
-  return r;
-}
-
 struct FormField {
   std::string_view name, value, filename = {}, mime = {};
 };
 
-cli::HttpRequest make_multipart(std::string path, std::initializer_list<FormField> fields) {
+std::pair<std::string, std::string> build_multipart(std::initializer_list<FormField> fields) {
   static constexpr std::string_view k_b = "----IntBoundary";
   std::string body;
   for (const FormField& f : fields) {
@@ -71,7 +60,14 @@ cli::HttpRequest make_multipart(std::string path, std::initializer_list<FormFiel
     body += "\r\n" + std::string(f.value) + "\r\n";
   }
   body += "--" + std::string(k_b) + "--\r\n";
-  return make_req("POST", std::move(path), std::move(body), "multipart/form-data; boundary=" + std::string(k_b));
+  return {std::move(body), "multipart/form-data; boundary=" + std::string(k_b)};
+}
+
+void write_bytes_file(const fs::path& p, std::string_view data) {
+  std::FILE* fp = os::open_file_write(p);
+  require(fp != nullptr, "open_file_write failed");
+  const bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), fp) == data.size();
+  require(ok && std::fclose(fp) == 0, "write failed");
 }
 
 bool has_opt(const std::vector<std::string>& v, std::string_view x) {
@@ -249,94 +245,92 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
             "reset=on in startup options clears earlier preset options");
   }
 
-  const fs::path req_preset = tmp.dir / "req_preset.txt";
-  std::ofstream(req_preset) << "checkpoint=preset_model.safetensors\ncfg=2.5\n";
-
   const std::string fake_png("\x89PNG\r\n\x1a\n\x00\x00\x00\x0d" "IHDR", 16);
   cli::RenderJob last_job;
-  bool use_real_ref_loader = false;
   cli::RenderBackend backend;
   backend.default_model = "startup.safetensors";
   backend.models_dir = tmp.dir / "models";
   backend.work_dir = tmp.dir / "work";
   backend.render = [&](const cli::RenderJob& job, const cli::ProgressFn&) -> cli::RenderResult {
     last_job = job;
-    if (use_real_ref_loader) (void)cli::load_render_refs(cli::parse_refs(job.refs), job.frames);
-    cli::write_binary_file(job.out, fake_png);
+    write_bytes_file(job.out, fake_png);
     return {.out = job.out, .frames = 1, .width = 512, .height = 512};
   };
-  cli::ApiRouter router(std::move(backend));
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client http("127.0.0.1", server.port());
 
-  cli::ServeOptionPolicy policy;
-  cli::partition_startup_options({}, policy);
-  policy.startup_checkpoint = (diff_dir / "startup.safetensors").string();
-  policy.startup_family = "h3";
-  for (const auto& [req_model, want_ckpt] : std::vector<std::pair<std::string, std::string>>{
-           {"explicit_model", (diff_dir / "explicit_model.safetensors").string()},
-           {"startup.safetensors", (diff_dir / "startup.safetensors").string()},
+  const auto r_preset = http.Post("/v1/images/generations",
+                                  nlohmann::json{{"prompt", "hi"}, {"preset", "/etc/passwd"}}.dump(), "application/json");
+  require(r_preset && r_preset->status == 400 && nlohmann::json::parse(r_preset->body)["error"]["param"] == "preset",
+          "preset over HTTP rejected fail-closed with 400");
+
+  for (const auto& [req_model, want_id] : std::vector<std::pair<std::string, std::string>>{
+           {"explicit_model", "explicit_model.safetensors"},
+           {"startup.safetensors", "startup.safetensors"},
        }) {
-    const std::string body =
-        nlohmann::json{{"prompt", "hi"}, {"preset", req_preset.string()}, {"model", req_model}}.dump();
-    require(router.dispatch(make_req("POST", "/v1/images/generations", body)).status == 200,
-            "images/generations preset+model returns 200");
-    const engine::Options parsed = parse_strs(cli::build_effective_options(policy, want_ckpt, "h3", last_job.options));
-    require(parsed.checkpoint == want_ckpt && std::fabs(parsed.cfg_scale - 2.5f) < 1e-6f,
-            "explicit model overrides preset checkpoint while keeping preset cfg");
+    const std::string body = nlohmann::json{{"prompt", "hi"}, {"cfg", 2.5}, {"model", req_model}}.dump();
+    const auto r = http.Post("/v1/images/generations", body, "application/json");
+    require(r && r->status == 200 && last_job.model == want_id && std::fabs(last_job.cfg - 2.5f) < 1e-6f,
+            "images/generations explicit model+cfg returns 200");
   }
 
   const std::string data_uri = "data:image/png;base64," + cli::base64::encode(fake_png);
   {
-    const cli::HttpResponse r_mp = router.dispatch(make_multipart("/v1/images/edits", {
+    const auto [mp_body, mp_ct] = build_multipart({
         {"prompt", "inpaint"},
         {"image", fake_png, "base.png", "image/png"},
         {"ref", fake_png, "id.png", "image/png"},
         {"mask", fake_png, "m.png", "image/png"},
-    }));
-    require(r_mp.status == 200 && last_job.refs.size() == 1,
+    });
+    const auto r_mp = http.Post("/v1/images/edits", mp_body, mp_ct);
+    require(r_mp && r_mp->status == 200 && last_job.refs.size() == 1,
             "multipart edit with mask moves primary image to canvas and keeps extra ref");
     const model::Options o_mp = model::parse(parse_strs(last_job.options));
     require(!o_mp.canvas.empty() && !o_mp.mask.empty() && o_mp.codec_opsd.ref_mask.empty(),
             "multipart images/edits mask wires inpaint canvas+mask");
 
     const std::string json_edit = nlohmann::json{{"prompt", "inpaint"}, {"image", data_uri}, {"mask", data_uri}}.dump();
-    require(router.dispatch(make_req("POST", "/v1/images/edits", json_edit)).status == 200 && last_job.refs.empty(),
-            "JSON images/edits with mask wires canvas+mask");
+    const auto r_je = http.Post("/v1/images/edits", json_edit, "application/json");
+    require(r_je && r_je->status == 200 && last_job.refs.empty(), "JSON images/edits with mask wires canvas+mask");
     const model::Options o_json = model::parse(parse_strs(last_job.options));
     require(!o_json.canvas.empty() && !o_json.mask.empty() && o_json.codec_opsd.ref_mask.empty(),
             "JSON images/edits mask populates inpaint canvas+mask");
   }
 
   {
-    const cli::HttpResponse r1 = router.dispatch(make_multipart("/v1/images/edits", {
+    const auto [b1, ct1] = build_multipart({
         {"prompt", "edit"}, {"options", "spark=on"}, {"options[]", "step_cache=off"},
         {"image", fake_png, "a.png", "image/png"},
-    }));
-    require(r1.status == 200 && has_opt(last_job.options, "spark=on") && has_opt(last_job.options, "step_cache=off"),
+    });
+    const auto r1 = http.Post("/v1/images/edits", b1, ct1);
+    require(r1 && r1->status == 200 && has_opt(last_job.options, "spark=on") && has_opt(last_job.options, "step-cache=off"),
             "multipart repeated options and options[] parse as array");
 
-    const cli::HttpResponse r2 = router.dispatch(make_multipart("/v1/images/edits", {
+    const auto [b2, ct2] = build_multipart({
         {"prompt", "edit"}, {"options", R"(["spark=on","step_cache=off"])"},
         {"image", fake_png, "a.png", "image/png"},
-    }));
-    require(r2.status == 200 && has_opt(last_job.options, "spark=on") && has_opt(last_job.options, "step_cache=off"),
+    });
+    const auto r2 = http.Post("/v1/images/edits", b2, ct2);
+    require(r2 && r2->status == 200 && has_opt(last_job.options, "spark=on") && has_opt(last_job.options, "step-cache=off"),
             "multipart JSON array options parses cleanly");
 
-    const cli::HttpResponse r3 = router.dispatch(make_multipart("/v1/images/edits", {
+    const auto [b3, ct3] = build_multipart({
         {"prompt", "edit"}, {"options", "reset=on"},
         {"image", fake_png, "a.png", "image/png"},
-    }));
-    require(r3.status == 400 && nlohmann::json::parse(r3.body)["error"]["param"] == "options",
+    });
+    const auto r3 = http.Post("/v1/images/edits", b3, ct3);
+    require(r3 && r3->status == 400 && nlohmann::json::parse(r3->body)["error"]["param"] == "options",
             "multipart forbidden option still rejected with HTTP 400");
   }
 
-  use_real_ref_loader = true;
   for (const char* missing : {"/no/such/missing.png", "/no/such/missing.mp4", "/no/such/missing.wav"}) {
     const std::string body = nlohmann::json{{"prompt", "hi"}, {"refs", nlohmann::json::array({missing})}}.dump();
-    const cli::HttpResponse r = router.dispatch(make_req("POST", "/v1/images/generations", body));
-    require(r.status == 400 && nlohmann::json::parse(r.body)["error"]["param"] == "refs",
-            std::string("missing ref returns HTTP 400 with param=refs for ") + missing);
+    const auto r = http.Post("/v1/images/generations", body, "application/json");
+    require(r && r->status == 400 && nlohmann::json::parse(r->body)["error"]["param"] == "refs",
+            std::string("local path ref rejected with HTTP 400 param=refs for ") + missing);
   }
-  router.shutdown();
+  server.stop();
 }
 
 }

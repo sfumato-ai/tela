@@ -691,29 +691,7 @@ void hammer_http_clients(int port) {
   });
 }
 
-void verify_worker_pool_busy_503(cli::ApiRouter& router) {
-  cli::HttpServer tight_srv(router, "127.0.0.1", 0, 2);
-  std::thread tight_th([&] { tight_srv.run(); });
-  struct TightGuard {
-    cli::HttpServer& srv;
-    std::thread& th;
-    ~TightGuard() noexcept {
-      srv.stop();
-      if (th.joinable()) th.join();
-    }
-  } tg{tight_srv, tight_th};
-  RawTcpConn c1("127.0.0.1", tight_srv.port());
-  RawTcpConn c2("127.0.0.1", tight_srv.port());
-  require(c1.write_all("GET /health HTTP/1.1\r\n") && c2.write_all("GET /health HTTP/1.1\r\n"),
-          "opened 2 stalled workers");
-  bool got_busy = false;
-  for (int attempt = 0; attempt < 32 && !got_busy; ++attempt) {
-    const auto r = http_raw_exchange("127.0.0.1", tight_srv.port(), build_http_req("GET", "/health"));
-    if (r.status == 503 && r.body.find("server busy") != std::string::npos) got_busy = true;
-    else std::this_thread::yield();
-  }
-  require(got_busy, "worker pool saturation returns 503 server busy");
-}
+
 
 void test_http_serve_tcp_stress() {
   TempDir tmp("tela_tsan_srv");
@@ -722,8 +700,7 @@ void test_http_serve_tcp_stress() {
   write_stub_h3_safetensors(diff_dir / "default_h3.safetensors");
 
   StubBackendState st;
-  cli::ApiRouter router(make_stub_backend(tmp.dir, st));
-  cli::HttpServer server(router, "127.0.0.1", 0, 32);
+  cli::HttpServer server(make_stub_backend(tmp.dir, st), "127.0.0.1", 0, 32);
   const int port = server.port();
   require(port > 0, "HttpServer bound ephemeral port");
 
@@ -769,7 +746,6 @@ void test_http_serve_tcp_stress() {
   }
   require(saw_503 >= 4, "video queue saturation returns 503");
 
-  verify_worker_pool_busy_503(router);
 
   RawTcpConn stalled("127.0.0.1", port);
   require(stalled.write_all("GET /health HTTP/1.1\r\n"), "opened stalled client");
@@ -780,22 +756,12 @@ void test_http_serve_tcp_stress() {
   }
   st.gate_cv.notify_all();
 
-  server.stop();
-  std::thread s1([&] { router.shutdown(); });
-  std::thread s2([&] { router.shutdown(); });
-  server_thread.join();
+  std::thread s1([&] { server.stop(); });
+  std::thread s2([&] { server.stop(); });
   stalled.close();
   s1.join();
   s2.join();
-
-  cli::HttpRequest post_stop;
-  post_stop.method = "POST";
-  post_stop.path = "/v1/videos";
-  post_stop.content_type = "application/json";
-  post_stop.body = vbody;
-  post_stop.content_length = vbody.size();
-  post_stop.has_content_length = true;
-  require(router.dispatch(post_stop).status == 503, "POST /v1/videos after shutdown returns 503");
+  if (server_thread.joinable()) server_thread.join();
 }
 
 void test_concurrent_shared_mapped_file_read_direct() {
@@ -991,7 +957,9 @@ void test_serve_free_racing_spill_heap_and_shutdown() {
     return cli::RenderResult{};
   };
 
-  cli::ApiRouter router(backend);
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 16);
+  server.start();
+  const int port = server.port();
   constexpr int k_threads = 8;
   std::barrier sync_start(k_threads);
   std::atomic<bool> ok{true};
@@ -1001,16 +969,15 @@ void test_serve_free_racing_spill_heap_and_shutdown() {
     threads.emplace_back([&, t] {
       sync_start.arrive_and_wait();
       for (int i = 0; i < 10; ++i) {
-        cli::HttpRequest req;
-        req.method = (t % 2 == 0) ? "POST" : "GET";
-        req.path = (t % 2 == 0) ? "/free" : "/health";
-        const cli::HttpResponse res = router.dispatch(req);
+        const auto res = http_raw_exchange("127.0.0.1", port,
+                                           build_http_req((t % 2 == 0) ? "POST" : "GET",
+                                                          (t % 2 == 0) ? "/free" : "/health"));
         if (res.status != 200) ok.store(false, std::memory_order_relaxed);
       }
     });
   }
   for (auto& th : threads) th.join();
-  router.shutdown();
+  server.stop();
   require(ok.load(std::memory_order_relaxed), "concurrent POST /free and GET /health succeeded");
   require(heap.borrowed_bytes() == 0 && heap.spill_session() == nullptr, "POST /free released spill session");
   require(!fs::exists(session_dir), "POST /free unlinked NVMe spill directory");

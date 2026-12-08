@@ -327,7 +327,7 @@ void apply_h3_extra(Options& opts, std::string_view raw, ParseState& state) {
   const auto [norm, value, _] = split_pair(raw);
   if (norm == "lora") { apply_ref_lora(opts, norm, value); return; }
   if (norm == "quant") { apply_h3_quant(opts, value); return; }
-  if (!apply_h3_only_option(opts, norm, value, state)) throw std::runtime_error("unknown option '" + norm + "'");
+  if (!apply_h3_only_option(opts, norm, value, state)) throw engine::ValidationError("unknown option '" + norm + "'", norm);
 }
 
 void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
@@ -386,9 +386,62 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
     }
     return;
   }
-  throw std::runtime_error("unknown option '" + norm + "'");
+  throw engine::ValidationError("unknown option '" + norm + "'", norm);
 }
 
+}
+
+
+std::span<const engine::OptionDef> option_defs() noexcept {
+  using K = engine::OptionKind;
+  using H = engine::HttpPolicy;
+  using R = engine::OptionRole;
+  static constexpr engine::OptionDef k_defs[] = {
+      {"video-vae", K::model_asset, H::deny, R::none, "vae"},
+      {"video-vae-decode", K::model_asset, H::deny, R::none, "vae"},
+      {"image-vae", K::model_asset, H::deny, R::none, "vae"},
+      {"audio-vae", K::model_asset, H::deny, R::none, "vae"},
+      {"refmod", K::model_asset, H::bare_model_id, R::none, "refmods", true},
+      {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
+      {"window-frames", K::integer, H::allow},
+      {"window-overlap", K::integer, H::allow},
+      {"window-rope", K::text, H::allow},
+      {"window-blend", K::text, H::allow},
+      {"audio", K::text, H::allow},
+      {"knots", K::text, H::allow},
+      {"shift", K::text, H::allow},
+      {"guide-megapixels", K::number, H::allow},
+      {"sheet-megapixels", K::number, H::allow},
+      {"ref-tokens", K::text, H::allow},
+      {"ref-mask", K::media_input, H::upload_only},
+      {"first-frame", K::media_input, H::upload_only, R::first_frame},
+      {"last-frame", K::media_input, H::upload_only, R::last_frame},
+      {"ref-vlm-drop", K::flag, H::allow},
+      {"remake", K::flag, H::allow},
+      {"pins", K::text, H::allow},
+      {"keyframe-until", K::number, H::allow},
+      {"canvas", K::media_input, H::upload_only, R::edit_canvas},
+      {"mask", K::media_input, H::upload_only, R::edit_mask},
+      {"denoise", K::number, H::allow},
+      {"diff-diffusion", K::text, H::allow},
+      {"facefix", K::flag, H::allow},
+      {"spark", K::flag, H::allow},
+      {"spark-warmup", K::number, H::allow},
+      {"spark-min-rows", K::integer, H::allow},
+      {"spark-topk", K::number, H::allow},
+      {"spark-tau", K::number, H::allow},
+      {"step-cache", K::text, H::allow},
+      {"step-cache-thresh", K::number, H::allow},
+      {"step-cache-alpha", K::number, H::allow},
+      {"qkv-chunk", K::text, H::deny},
+      {"reuse-schedule", K::text, H::allow},
+      {"reuse", K::flag, H::allow},
+      {"reuse-blocks", K::integer, H::allow},
+      {"reuse-anchor", K::integer, H::allow},
+      {"cuda-graph", K::text, H::deny},
+      {"ref-cache", K::text, H::allow},
+  };
+  return k_defs;
 }
 
 std::filesystem::path find_default_checkpoint(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4) {

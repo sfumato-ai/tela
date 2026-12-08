@@ -73,6 +73,11 @@ std::vector<std::pair<int, std::string>> read_preset_lines(std::string_view valu
 bool apply_option(Options& opts, std::string_view normalized_key, std::string_view value, bool& has_loras);
 void apply_pairs(Options& opts, std::span<const std::string_view> pairs, bool& has_loras);
 Options parse(std::span<const std::string_view> pairs, Options base = {});
+using parse::ValidationError;
+
+std::span<const OptionDef> option_defs() noexcept;
+const OptionDef* find_option(std::string_view normalized_key, const Family* family = nullptr) noexcept;
+const OptionDef* find_option_by_role(OptionRole role, const Family* family = nullptr) noexcept;
 bool is_engine_option_key(std::string_view normalized_key) noexcept;
 std::filesystem::path find_preset(std::string_view name, const std::filesystem::path& exe_dir = {});
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir = {});

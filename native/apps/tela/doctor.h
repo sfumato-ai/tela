@@ -8,7 +8,7 @@
 #include "gpu/profile.h"
 #include "h3/engine.h"
 #include "kernels/common/l2.h"
-#include "serve.h"
+#include "render_spec.h"
 
 #include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
@@ -20,6 +20,7 @@
 #include <format>
 #include <map>
 #include <span>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -49,6 +50,8 @@ struct DoctorReport {
   std::filesystem::path models_dir, write_dir, preset_path, cache_dir;
   std::vector<DoctorRootEntry> roots;
   std::vector<DoctorFileEntry> checkpoints, cache_keys;
+  std::vector<std::string> text_encoders, vaes, loras, missing_components;
+  std::uint64_t models_free_bytes = 0, cache_free_bytes = 0;
   bool cache_writable = false;
 
   bool is_healthy() const {
@@ -111,6 +114,27 @@ inline void scan_models(DoctorReport& r, std::span<const parse::ModelRoot> activ
     }
   }
   std::sort(r.checkpoints.begin(), r.checkpoints.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
+  auto scan_subdir = [&](const char* sub, std::vector<std::string>& out) {
+    std::set<std::string> seen;
+    for (const parse::ModelRoot& rt : active_roots) {
+      std::error_code ec;
+      const fs::path d = rt.dir / sub;
+      if (!fs::is_directory(d, ec)) continue;
+      for (const auto& entry : fs::directory_iterator(d, ec)) {
+        std::error_code f_ec;
+        if (!fs::is_regular_file(entry.path(), f_ec)) continue;
+        const std::string fn = entry.path().filename().string();
+        if (ascii_lower(entry.path().extension().string()) == ".safetensors" && seen.insert(fn).second)
+          out.push_back(fn);
+      }
+    }
+    std::sort(out.begin(), out.end());
+  };
+  scan_subdir("text_encoders", r.text_encoders);
+  scan_subdir("vae", r.vaes);
+  scan_subdir("loras", r.loras);
+  if (r.text_encoders.empty()) r.missing_components.push_back("text_encoders");
+  if (r.vaes.empty()) r.missing_components.push_back("vae");
 }
 
 inline std::string format_cuda_version(int ver) {
@@ -166,6 +190,18 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
 
   r.cache_dir = parse::default_cache_dir() / "w4a4";
   std::error_code ec;
+  if (!r.models_dir.empty()) {
+    const auto sp = fs::space(r.models_dir, ec);
+    if (!ec) r.models_free_bytes = static_cast<std::uint64_t>(sp.available);
+  }
+  {
+    fs::path probe = parse::default_cache_dir();
+    while (!probe.empty() && !fs::exists(probe, ec) && probe != probe.parent_path()) probe = probe.parent_path();
+    if (!probe.empty()) {
+      const auto sp = fs::space(probe, ec);
+      if (!ec) r.cache_free_bytes = static_cast<std::uint64_t>(sp.available);
+    }
+  }
   if (fs::is_directory(r.cache_dir, ec)) {
     r.cache_writable = is_dir_writable(r.cache_dir);
     for (const auto& entry : fs::directory_iterator(r.cache_dir, ec)) {
@@ -209,6 +245,7 @@ inline nlohmann::json to_json(const DoctorReport& r) {
   if (!r.l2_hints && !r.l2_hints_reason.empty()) build_json["l2_hints_reason"] = r.l2_hints_reason;
   return {
       {"ok", r.is_healthy()},
+      {"version", H3_VERSION},
       {"abi_version", h3_abi_version()},
       {"build", std::move(build_json)},
       {"gpu", {{"ok", r.cuda_ok}, {"device", r.device}, {"name", r.gpu_name}, {"cc", r.cc},
@@ -220,8 +257,12 @@ inline nlohmann::json to_json(const DoctorReport& r) {
                  {"version", r.ffmpeg_version}}},
       {"assets", {{"default_preset", r.preset_path.string()}}},
       {"models", {{"dir", r.models_dir.string()}, {"write_dir", r.write_dir.string()},
-                  {"roots", roots}, {"checkpoints", ckpts}}},
-      {"cache", {{"dir", r.cache_dir.string()}, {"writable", r.cache_writable}, {"keys", keys}}},
+                  {"roots", roots}, {"checkpoints", ckpts},
+                  {"text_encoders", r.text_encoders}, {"vaes", r.vaes}, {"loras", r.loras},
+                  {"missing_components", r.missing_components},
+                  {"free_bytes", r.models_free_bytes}}},
+      {"cache", {{"dir", r.cache_dir.string()}, {"writable", r.cache_writable}, {"keys", keys},
+                 {"free_bytes", r.cache_free_bytes}}},
   };
 }
 

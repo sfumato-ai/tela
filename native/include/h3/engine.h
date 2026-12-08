@@ -177,6 +177,7 @@ H3_API int h3_get_output_spec(const h3_engine* engine, h3_output_spec* spec);
 H3_API size_t h3_output_spec_bytes(void);
 H3_API size_t h3_progress_event_bytes(void);
 H3_API size_t h3_audio_ref_bytes(void);
+H3_API void h3_cancel(h3_engine* engine);
 
 #ifdef __cplusplus
 }

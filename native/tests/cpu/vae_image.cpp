@@ -3,7 +3,7 @@
 #include "core/safetensors.h"
 #include "models/h3/options.h"
 #include "models/h3/image_vae.h"
-#include "serve.h"
+#include "render_spec.h"
 
 #include <filesystem>
 #include <fstream>
@@ -35,15 +35,19 @@ int main() {
     }
 
     {
-      const cli::RenderJob job = cli::parse_render_json(
-          R"({"refs":[],"prompt":"a portrait","frames":1,"image_vae":"off","out":"/tmp/out.png"})");
+      cli::RenderSpec spec;
+      cli::parse_spec_json(
+          nlohmann::json::parse(R"({"refs":[],"prompt":"a portrait","frames":1,"image_vae":"off","out":"/tmp/out.png"})"),
+          spec, cli::SpecPolicy::local_fs);
       bool found = false;
-      for (const std::string& o : job.options)
-        if (o == "image_vae=off") found = true;
-      require(found, "serve JSON must forward image_vae=off");
+      for (const std::string& o : spec.options)
+        if (o == "image-vae=off") found = true;
+      require(found, "local_fs spec JSON must forward image-vae=off");
 
       const std::string bad = check::error_of([] {
-        (void)cli::parse_render_json(R"({"refs":[],"prompt":"x","image_vae":123,"out":"/tmp/o.png"})");
+        cli::RenderSpec s2;
+        cli::parse_spec_json(nlohmann::json::parse(R"({"refs":[],"prompt":"x","image_vae":123,"out":"/tmp/o.png"})"),
+                             s2, cli::SpecPolicy::local_fs);
       });
       require(bad.find("image_vae") != std::string::npos, "non-string image_vae must error: " + bad);
     }
