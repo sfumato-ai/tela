@@ -1,4 +1,5 @@
 #include "check.h"
+#include "test_gpu_utils.h"
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
@@ -67,6 +68,9 @@ void verify_branch_out(const std::vector<__nv_bfloat16>& got_h, const std::vecto
                        const std::vector<__nv_bfloat16>& x_h, const std::vector<__nv_bfloat16>& a_h,
                        const std::vector<__nv_bfloat16>& b_h, int m, int cols, int out_cols, int row_off,
                        int slice_rows, int rank, float scale, const float* gate_tbl, const char* tag) {
+  std::vector<double> got_slice, ref_slice;
+  got_slice.reserve(std::size_t(m) * slice_rows);
+  ref_slice.reserve(std::size_t(m) * slice_rows);
   for (int r = 0; r < m; ++r) {
     for (int c = 0; c < out_cols; ++c) {
       const std::size_t idx = std::size_t(r) * out_cols + c;
@@ -85,11 +89,17 @@ void verify_branch_out(const std::vector<__nv_bfloat16>& got_h, const std::vecto
         const double mult = gate_tbl ? double(gate_tbl[c]) : 1.0;
         const double want = double(__bfloat162float(y0_h[idx])) + mult * double(scale) * delta;
         const double got = double(__bfloat162float(got_h[idx]));
-        check::require(std::abs(got - want) <= 0.03 * (1.0 + std::abs(want)),
+        got_slice.push_back(got);
+        ref_slice.push_back(want);
+        check::require(std::abs(got - want) <= 0.015 * (1.0 + std::abs(want)),
                        std::string(tag) + " sliced output matches FP64 reference (rank=" + std::to_string(rank) + ")");
       }
     }
   }
+  const auto p = test_gpu::compare_parity(got_slice.data(), ref_slice.data(), ref_slice.size());
+  check::require(p.rel_l2 < 8e-3 && p.rms_ratio >= 0.99 && p.rms_ratio <= 1.01,
+                 std::string(tag) + " sliced parity failed: rel_l2=" + std::to_string(p.rel_l2) +
+                     " rms_ratio=" + std::to_string(p.rms_ratio));
 }
 
 void test_branch_rank(int rank, cudaStream_t stream) {
@@ -307,8 +317,69 @@ int main() {
           y_ref[std::size_t(r) * in_dim + c] = acc;
         }
       }
-      const double err = check::rel_l2(y_got.data(), y_ref.data(), y_ref.size());
-      check::require(err < 0.02, "nn::Mlp with sliced fc1 branch matches FP64 reference, rel_l2=" + std::to_string(err));
+      const auto py = test_gpu::compare_parity(y_got.data(), y_ref.data(), y_ref.size());
+      check::require(py.rel_l2 < 8e-3 && py.rms_ratio >= 0.99 && py.rms_ratio <= 1.01,
+                     "nn::Mlp BF16 sliced fc1 branch parity failed: rel_l2=" + std::to_string(py.rel_l2));
+
+      {
+        constexpr int i_m = 8, i_in = 256, i_half = 256, i_fc1 = 512, i_rank = 8;
+        const auto ix_h = make_bf16(std::size_t(i_m) * i_in, 301);
+        const auto iw1_f = test_gpu::to_f32(make_bf16(std::size_t(i_fc1) * i_in, 302, 0.1f));
+        const auto iw2_f = test_gpu::to_f32(make_bf16(std::size_t(i_in) * i_half, 303, 0.1f));
+        const auto ia_h = make_bf16(std::size_t(i_rank) * i_in, 304, 0.15f);
+        const auto ib_h = make_bf16(std::size_t(i_half) * i_rank, 305, 0.15f);
+        const test_gpu::Int8DeviceWeight iw1(iw1_f, i_fc1, i_in), iw2(iw2_f, i_in, i_half);
+        const test_gpu::DeviceBuf<__nv_bfloat16> id_x(ix_h), id_a(ia_h), id_b(ib_h);
+        test_gpu::DeviceBuf<__nv_bfloat16> id_y(std::size_t(i_m) * i_in);
+        const std::vector<lora::Factors> ibr = {{id_a.ptr, id_b.ptr, i_rank, i_half, 0.5f, i_half}};
+        nn::Linear ifc1{.w = iw1.view, .format = linear::Format::int8, .path = linear::Path::base, .branch = ibr};
+        nn::Linear ifc2{.w = iw2.view, .format = linear::Format::int8, .path = linear::Path::base};
+        nn::Mlp imlp{.fc1 = ifc1, .fc2 = ifc2, .act = nn::Activation::swiglu};
+        nn::Ctx imeas = nn::Ctx::measure();
+        imlp.forward(imeas, {const_cast<__nv_bfloat16*>(id_x.ptr), i_m, i_in}, {id_y.ptr, i_m, i_in});
+        test_gpu::DeviceBuf<std::byte> id_ctx(imeas.peak_bytes);
+        nn::Ctx ictx = nn::Ctx::over(id_ctx.ptr, imeas.peak_bytes, stream);
+        imlp.forward(ictx, {const_cast<__nv_bfloat16*>(id_x.ptr), i_m, i_in}, {id_y.ptr, i_m, i_in});
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto iy_got = id_y.download();
+
+        std::vector<double> ifc1_ref(std::size_t(i_m) * i_fc1, 0.0);
+        for (int r = 0; r < i_m; ++r)
+          for (int c = 0; c < i_fc1; ++c) {
+            double acc = 0.0;
+            for (int kk = 0; kk < i_in; ++kk)
+              acc += double(__bfloat162float(ix_h[std::size_t(r) * i_in + kk])) * double(iw1_f[std::size_t(c) * i_in + kk]);
+            if (c >= i_half) {
+              double delta = 0.0;
+              for (int rk = 0; rk < i_rank; ++rk) {
+                double dot = 0.0;
+                for (int kk = 0; kk < i_in; ++kk)
+                  dot += double(__bfloat162float(ix_h[std::size_t(r) * i_in + kk])) *
+                         double(__bfloat162float(ia_h[std::size_t(rk) * i_in + kk]));
+                delta += double(__bfloat162float(ib_h[std::size_t(c - i_half) * i_rank + rk])) * dot;
+              }
+              acc += 0.5 * delta;
+            }
+            ifc1_ref[std::size_t(r) * i_fc1 + c] = acc;
+          }
+        std::vector<double> iact_ref(std::size_t(i_m) * i_half, 0.0);
+        for (int r = 0; r < i_m; ++r)
+          for (int c = 0; c < i_half; ++c) {
+            const double g = ifc1_ref[std::size_t(r) * i_fc1 + c];
+            const double v = ifc1_ref[std::size_t(r) * i_fc1 + i_half + c];
+            iact_ref[std::size_t(r) * i_half + c] = (g / (1.0 + std::exp(-g))) * v;
+          }
+        std::vector<double> iy_ref(std::size_t(i_m) * i_in, 0.0);
+        for (int r = 0; r < i_m; ++r)
+          for (int c = 0; c < i_in; ++c) {
+            double acc = 0.0;
+            for (int kk = 0; kk < i_half; ++kk) acc += iact_ref[std::size_t(r) * i_half + kk] * double(iw2_f[std::size_t(c) * i_half + kk]);
+            iy_ref[std::size_t(r) * i_in + c] = acc;
+          }
+        const auto ipy = test_gpu::compare_parity(iy_got.data(), iy_ref.data(), iy_ref.size());
+        check::require(ipy.rel_l2 < 3e-2 && ipy.rms_ratio >= 0.96 && ipy.rms_ratio <= 1.04,
+                       "nn::Mlp INT8 sliced fc1 branch parity failed: rel_l2=" + std::to_string(ipy.rel_l2));
+      }
     }
 
     {
@@ -368,13 +439,9 @@ int main() {
       add_ref(ka, kb, k_slice, k_slice, k_r256, 1.0);
       add_ref(va, vb, 2 * k_slice, k_slice, k_r256, 1.0);
       add_ref(sa, sb, 0, k_out, k_r32, 0.5);
-      double fd = 0.0, fn = 0.0;
-      for (std::size_t i = 0; i < w_ref.size(); ++i) {
-        const double d = double(w_got[i]) - w_ref[i];
-        fd += d * d;
-        fn += w_ref[i] * w_ref[i];
-      }
-      check::require(std::sqrt(fd / fn) < 0.015, "r=256 split-QKV + r=32 stacked fold matches FP64 oracle");
+      const auto pw = test_gpu::compare_parity(w_got.data(), w_ref.data(), w_ref.size());
+      check::require(pw.rel_l2 < 6e-3 && pw.rms_ratio >= 0.99 && pw.rms_ratio <= 1.01,
+                     "r=256 split-QKV + r=32 stacked fold matches FP64 oracle, rel_l2=" + std::to_string(pw.rel_l2));
 
       std::vector<double> y_ref(y0_h.size(), 0.0);
       for (int m_i = 0; m_i < k_m; ++m_i)
@@ -385,8 +452,9 @@ int main() {
                    (w_ref[std::size_t(c) * k_cols + j] - 0.1);
           y_ref[std::size_t(m_i) * k_out + c] = acc;
         }
-      check::require(check::rel_l2(y_got.data(), y_ref.data(), y_ref.size()) < 0.02,
-                     "r=256 split-QKV + r=32 stacked branch matches FP64 oracle");
+      const auto pbr = test_gpu::compare_parity(y_got.data(), y_ref.data(), y_ref.size());
+      check::require(pbr.rel_l2 < 8e-3 && pbr.rms_ratio >= 0.99 && pbr.rms_ratio <= 1.01,
+                     "r=256 split-QKV + r=32 stacked branch matches FP64 oracle, rel_l2=" + std::to_string(pbr.rel_l2));
     }
 
     std::error_code ec;

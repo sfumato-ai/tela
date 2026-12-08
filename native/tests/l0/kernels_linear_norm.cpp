@@ -256,8 +256,9 @@ void check_swiglu_quant_case(int m, int h, int k, bool with_bias, bool emit_act,
   const auto py = test_gpu::compare_parity(yg.data(), yr.data(), yr.size());
   const std::string name = "swiglu_quant m=" + std::to_string(m) + " h=" + std::to_string(h) + " k=" + std::to_string(k) +
                            (with_bias ? " bias" : "") + (emit_act ? " emit" : "");
-  std::printf("  %-48s fc2 y rel_l2 %.2e, max_abs %.2e\n", name.c_str(), py.rel_l2, py.max_abs);
-  require(py.rel_l2 <= 2e-2, name + ": fused swiglu_quant fc2 output diverged from unfused");
+  std::printf("  %-48s fc2 y rel_l2 %.2e, max_abs %.2e, rms_ratio %.4f\n", name.c_str(), py.rel_l2, py.max_abs, py.rms_ratio);
+  require(py.rel_l2 <= 1.8e-2 && py.rms_ratio >= 0.99 && py.rms_ratio <= 1.01,
+          name + ": fused swiglu_quant fc2 output diverged from unfused");
   if (emit_act) {
     const auto ar = act_ref.download(), ag = act_got.download();
     const auto pa = test_gpu::compare_parity(ag.data(), ar.data(), ar.size());
@@ -267,9 +268,24 @@ void check_swiglu_quant_case(int m, int h, int k, bool with_bias, bool emit_act,
 
 }
 
-int main() {
-  return test_gpu::run("kernels_linear_norm", [] {
+int main(int argc, char** argv) {
+  return test_gpu::run("kernels_linear_norm", [&] {
+    bool fast = false;
+    for (int i = 1; i < argc; ++i)
+      if (std::strcmp(argv[i], "--fast") == 0) fast = true;
     Rng rng(20261127);
+    if (fast) {
+      for (const Case& c : {Case{1, 1024, 0, 1, false}, {128, 1024, 0, 128, true}, {200, 1024, 64, 37, false}})
+        check_case(c, rng);
+      for (const GateCase& gc : {GateCase{1, 1024, 512, 0, 1}, {128, 1024, 512, 32, 64}})
+        check_gate_case(gc, rng);
+      for (const SwiGLUCase& sc : {SwiGLUCase{1, 256, 256, false}, {32, 256, 256, true}})
+        check_swiglu_case(sc, rng);
+      check_out_gate_norm_case(128, 1024, 512, 64, rng);
+      check_swiglu_quant_case(1, 256, 256, false, false, rng);
+      check_swiglu_quant_case(32, 256, 256, true, true, rng);
+      return;
+    }
     for (const Case& c : {Case{1, 5376, 0, 1, false}, {300, 5376, 0, 300, false}, {300, 5376, 0, 300, true},
                           {4096, 5376, 0, 4096, true}, {9000, 5376, 4096, 4096, true}, {9000, 5376, 8192, 808, true},
                           {700, 1024, 0, 700, true}, {700, 1024, 100, 37, false}})

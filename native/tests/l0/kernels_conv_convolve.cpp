@@ -104,14 +104,6 @@ std::vector<__half> normals(std::uint64_t seed, std::size_t count) {
 }
 
 template <class T>
-T* upload(const std::vector<T>& host) {
-  T* device = nullptr;
-  CUDA_CHECK(cudaMalloc(&device, host.size() * sizeof(T)));
-  CUDA_CHECK(cudaMemcpy(device, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice));
-  return device;
-}
-
-template <class T>
 std::vector<T> download(const void* device, std::size_t count) {
   std::vector<T> host(count);
   CUDA_CHECK(cudaMemcpy(host.data(), device, count * sizeof(T), cudaMemcpyDeviceToHost));
@@ -305,12 +297,15 @@ Result run(const Case& c, const Host& h, const Oracle& with, const Oracle& witho
   const TensorView& view = file.at(c.weight + ".weight");
 
   const int t_all = int(view.shape[2]), channels = int(view.shape[1]);
-  __half *d_stored = upload(std::vector<__half>(reinterpret_cast<const __half*>(view.data), reinterpret_cast<const __half*>(view.data) + std::size_t(c.k) * channels * t_all * c.r * c.s));
-  __half* d_bias = upload(std::vector<__half>(reinterpret_cast<const __half*>(file.at(c.weight + ".bias").data), reinterpret_cast<const __half*>(file.at(c.weight + ".bias").data) + c.k));
-  void* block = nullptr;
-  CUDA_CHECK(cudaMalloc(&block, conv::weight_bytes(format, c.k, c.t, c.r, c.s, padded)));
-  const conv::Weight w = carve(format, block, c.k, c.t, c.r, c.s, padded);
-  conv::prepare_weight(format, d_stored, d_bias, c.k, c.c, t_all, c.r, c.s, h.t_begin, w, nullptr);
+  const test_gpu::DeviceBuf<__half> d_stored(std::vector<__half>(
+      reinterpret_cast<const __half*>(view.data),
+      reinterpret_cast<const __half*>(view.data) + std::size_t(c.k) * channels * t_all * c.r * c.s));
+  const test_gpu::DeviceBuf<__half> d_bias(std::vector<__half>(
+      reinterpret_cast<const __half*>(file.at(c.weight + ".bias").data),
+      reinterpret_cast<const __half*>(file.at(c.weight + ".bias").data) + c.k));
+  test_gpu::DeviceBuf<std::byte> block(conv::weight_bytes(format, c.k, c.t, c.r, c.s, padded));
+  const conv::Weight w = carve(format, block.ptr, c.k, c.t, c.r, c.s, padded);
+  conv::prepare_weight(format, d_stored.ptr, d_bias.ptr, c.k, c.c, t_all, c.r, c.s, h.t_begin, w, nullptr);
   CUDA_CHECK(cudaDeviceSynchronize());
   if (is_int8) {
     const auto codes = download<std::int8_t>(w.codes, std::size_t(c.k) * c.t * c.r * c.s * padded);
@@ -325,20 +320,28 @@ Result run(const Case& c, const Host& h, const Oracle& with, const Oracle& witho
 
   conv::Input x;
   x.shape = {c.n, c.d, c.h, c.w, padded};
-  void* d_x = is_int8 ? static_cast<void*>(upload(pad_channels(h.x_code, c.c, padded))) : static_cast<void*>(upload(pad_channels(h.x, c.c, padded)));
-  x.codes = d_x;
-  if (is_int8) x.scale = upload(h.x_scale);
-  __half* d_residual = upload(h.residual);
-  __half* d_y = nullptr;
+  test_gpu::DeviceBuf<std::int8_t> d_x_i8;
+  test_gpu::DeviceBuf<__half> d_x_f16;
+  test_gpu::DeviceBuf<float> d_x_scale;
+  if (is_int8) {
+    d_x_i8 = test_gpu::DeviceBuf<std::int8_t>(pad_channels(h.x_code, c.c, padded));
+    d_x_scale = test_gpu::DeviceBuf<float>(h.x_scale);
+    x.codes = d_x_i8.ptr;
+    x.scale = d_x_scale.ptr;
+  } else {
+    d_x_f16 = test_gpu::DeviceBuf<__half>(pad_channels(h.x, c.c, padded));
+    x.codes = d_x_f16.ptr;
+  }
+  const test_gpu::DeviceBuf<__half> d_residual(h.residual);
   const std::size_t outputs = h.rows() * c.k;
-  CUDA_CHECK(cudaMalloc(&d_y, outputs * sizeof(__half)));
+  test_gpu::DeviceBuf<__half> d_y(outputs);
 
   Result result{c.name, is_int8 ? "int8" : "fp16"};
   for (const bool has_residual : {false, true}) {
-    CUDA_CHECK(cudaMemset(d_y, 0xFF, outputs * sizeof(__half)));
-    conv::convolve(conv::Path::base, format, x, w, c.stride_t, c.stride_hw, has_residual ? d_residual : nullptr, d_y, nullptr);
+    d_y.fill_byte(0xFF);
+    conv::convolve(conv::Path::base, format, x, w, c.stride_t, c.stride_hw, has_residual ? d_residual.ptr : nullptr, d_y.ptr, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
-    const auto got = download<__half>(d_y, outputs);
+    const auto got = d_y.download();
     if (!has_residual) hash = fold(hash, got);
     const Oracle& oracle = has_residual ? with : without;
     const Error own = compare(h, oracle, is_int8 ? oracle.exact_int8 : oracle.fp16, got);
@@ -368,7 +371,7 @@ Result run(const Case& c, const Host& h, const Oracle& with, const Oracle& witho
   CUDA_CHECK(cudaEventCreate(&begin)), CUDA_CHECK(cudaEventCreate(&end));
   for (int run = -2; run < timing_runs; ++run) {
     CUDA_CHECK(cudaEventRecord(begin));
-    conv::convolve(conv::Path::base, format, x, w, c.stride_t, c.stride_hw, nullptr, d_y, nullptr);
+    conv::convolve(conv::Path::base, format, x, w, c.stride_t, c.stride_hw, nullptr, d_y.ptr, nullptr);
     CUDA_CHECK(cudaEventRecord(end));
     CUDA_CHECK(cudaEventSynchronize(end));
     float elapsed = 0;
@@ -381,8 +384,6 @@ Result run(const Case& c, const Host& h, const Oracle& with, const Oracle& witho
   std::printf("  %-26s %.3f ms (%.3f-%.3f)  %.1f TFLOPS\n", tag.c_str(), result.ms, result.ms_min, result.ms_max, result.tflops);
 
   CUDA_CHECK(cudaEventDestroy(begin)), CUDA_CHECK(cudaEventDestroy(end));
-  for (void* p : {static_cast<void*>(d_stored), static_cast<void*>(d_bias), block, d_x, static_cast<void*>(d_residual), static_cast<void*>(d_y)}) CUDA_CHECK(cudaFree(p));
-  if (x.scale) CUDA_CHECK(cudaFree(const_cast<float*>(x.scale)));
   return result;
 }
 

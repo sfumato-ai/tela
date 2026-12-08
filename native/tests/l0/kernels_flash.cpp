@@ -190,8 +190,8 @@ struct ErrStats {
   double median = 0.0, max = 0.0;
 };
 
-template <class OracleT>
-ErrStats per_head_rel_l2(const std::vector<__nv_bfloat16>& got, const OracleT* oracle, int rows, int heads, int D) {
+template <class GotT, class OracleT>
+ErrStats per_head_rel_l2(const std::vector<GotT>& got, const OracleT* oracle, int rows, int heads, int D) {
   std::vector<double> vals(heads);
   for (int h = 0; h < heads; ++h) {
     double num = 0.0, den = 0.0;
@@ -199,7 +199,7 @@ ErrStats per_head_rel_l2(const std::vector<__nv_bfloat16>& got, const OracleT* o
       const std::size_t base = (std::size_t(r) * heads + h) * D;
       for (int d = 0; d < D; ++d) {
         const double o = double(oracle[base + d]);
-        const double diff = double(float(got[base + d])) - o;
+        const double diff = check::scalar_f64(got[base + d]) - o;
         num += diff * diff;
         den += o * o;
       }
@@ -332,10 +332,7 @@ HostCase make_random_case(std::uint64_t seed, int rows, int qh, int kvh, int D, 
 }
 
 void check_or_die(bool cond, const std::string& msg) {
-  if (!cond) {
-    std::fprintf(stderr, "FAIL: %s\n", msg.c_str());
-    std::exit(1);
-  }
+  if (!cond) throw std::runtime_error(msg);
 }
 
 void test_builtin_oracles() {
@@ -578,7 +575,62 @@ void test_golden_files() {
   }
 }
 
-void test_fp16_fused_oracles() {
+std::vector<double> run_fp64_oracle_f16(const std::vector<__half>& qkv, int rows, int heads, int D,
+                                        long long row_stride, long long head_stride, long long k_offset,
+                                        long long v_offset, flash::Norm norm, float eps,
+                                        const std::vector<float2>& rope, int rope_pairs,
+                                        const std::vector<std::int32_t>& segs) {
+  const double scale = 1.0 / std::sqrt(double(D));
+  std::vector<double> q64(std::size_t(rows) * heads * D), k64(std::size_t(rows) * heads * D),
+      v64(std::size_t(rows) * heads * D), tmp(D);
+  for (int r = 0; r < rows; ++r) {
+    const float2* rp = rope.empty() ? nullptr : (rope.data() + std::size_t(r) * rope_pairs);
+    for (int h = 0; h < heads; ++h) {
+      const __half* pq = qkv.data() + std::size_t(r) * row_stride + std::size_t(h) * head_stride;
+      for (int d = 0; d < D; ++d) tmp[d] = double(__half2float(pq[d]));
+      oracle_prepare_vec(tmp, norm, nullptr, eps, rp, rope_pairs);
+      std::copy(tmp.begin(), tmp.end(), q64.begin() + (std::size_t(r) * heads + h) * D);
+
+      const __half* pk = pq + k_offset;
+      for (int d = 0; d < D; ++d) tmp[d] = double(__half2float(pk[d]));
+      oracle_prepare_vec(tmp, norm, nullptr, eps, rp, rope_pairs);
+      std::copy(tmp.begin(), tmp.end(), k64.begin() + (std::size_t(r) * heads + h) * D);
+
+      const __half* pv = pq + v_offset;
+      for (int d = 0; d < D; ++d) v64[(std::size_t(r) * heads + h) * D + d] = double(__half2float(pv[d]));
+    }
+  }
+  std::vector<double> out(std::size_t(rows) * heads * D, 0.0);
+  for (std::size_t s = 0; s + 1 < segs.size(); ++s) {
+    const int sb = segs[s], se = segs[s + 1], slen = se - sb;
+    std::vector<double> scores(slen);
+    for (int h = 0; h < heads; ++h) {
+      for (int qi = 0; qi < slen; ++qi) {
+        const double* qv = &q64[(std::size_t(sb + qi) * heads + h) * D];
+        double peak = -INFINITY;
+        for (int ki = 0; ki < slen; ++ki) {
+          const double* kv = &k64[(std::size_t(sb + ki) * heads + h) * D];
+          double dot = 0.0;
+          for (int d = 0; d < D; ++d) dot += qv[d] * kv[d];
+          scores[ki] = dot * scale;
+          peak = std::max(peak, scores[ki]);
+        }
+        double sum = 0.0;
+        double* ov = &out[(std::size_t(sb + qi) * heads + h) * D];
+        for (int ki = 0; ki < slen; ++ki) {
+          const double w = std::exp(scores[ki] - peak);
+          sum += w;
+          const double* vv = &v64[(std::size_t(sb + ki) * heads + h) * D];
+          for (int d = 0; d < D; ++d) ov[d] += w * vv[d];
+        }
+        for (int d = 0; d < D; ++d) ov[d] /= sum;
+      }
+    }
+  }
+  return out;
+}
+
+void test_fp16_fused_oracles(bool fast = false) {
   std::printf("=== FP16 fused D=64 oracle tests (S<=288 & S>288) ===\n");
   struct Fp16Spec {
     const char* name;
@@ -586,20 +638,21 @@ void test_fp16_fused_oracles() {
     flash::Norm norm;
     std::vector<std::int32_t> segs;
   };
-  const std::vector<Fp16Spec> specs = {
-      {"fp16_img_vae_261x4", 4 * 261, 16, 16, flash::Norm::rms, {0, 261, 522, 783, 1044}},
-      {"fp16_img_vae_350_multi_cta", 350 + 131, 8, 16, flash::Norm::rms, {0, 350, 481}},
-      {"fp16_noprep_261", 261, 8, 0, flash::Norm::none, {0, 261}},
-  };
+  const std::vector<Fp16Spec> specs =
+      fast ? std::vector<Fp16Spec>{{"fp16_img_vae_350_multi_cta", 350 + 131, 4, 16, flash::Norm::rms, {0, 350, 481}}}
+           : std::vector<Fp16Spec>{
+                 {"fp16_img_vae_261x4", 4 * 261, 16, 16, flash::Norm::rms, {0, 261, 522, 783, 1044}},
+                 {"fp16_img_vae_350_multi_cta", 350 + 131, 8, 16, flash::Norm::rms, {0, 350, 481}},
+                 {"fp16_noprep_261", 261, 8, 0, flash::Norm::none, {0, 261}},
+             };
   for (const auto& sp : specs) {
     HostCase c = make_random_case(5050 + sp.rows, sp.rows, sp.heads, sp.heads, 64, true, sp.norm, 1e-5f,
                                   sp.rope_pairs, flash::Mask::full, sp.segs);
+    Rng rng(7070 + std::uint64_t(sp.rows));
     std::vector<__half> qkv_h(c.qkv.size());
-    for (std::size_t i = 0; i < c.qkv.size(); ++i) {
-      qkv_h[i] = __float2half_rn(float(c.qkv[i]));
-      c.qkv[i] = __float2bfloat16_rn(__half2float(qkv_h[i]));
-    }
-    const auto oracle = run_fp64_oracle(c);
+    for (std::size_t i = 0; i < qkv_h.size(); ++i) qkv_h[i] = __float2half_rn(rng.gauss());
+    const auto oracle = run_fp64_oracle_f16(qkv_h, c.rows, c.q_heads, 64, c.row_stride, c.head_stride, c.k_offset,
+                                            c.v_offset, c.norm, c.eps, c.rope, c.rope_pairs, c.segments);
 
     DevBuf<__half> d_qkv(qkv_h.size());
     d_qkv.upload(qkv_h.data(), qkv_h.size());
@@ -633,24 +686,27 @@ void test_fp16_fused_oracles() {
 
     std::vector<__half> got_h(d_out.n);
     d_out.download(got_h.data(), got_h.size());
-    std::vector<__nv_bfloat16> got_bf(got_h.size());
-    for (std::size_t i = 0; i < got_h.size(); ++i) got_bf[i] = __float2bfloat16_rn(__half2float(got_h[i]));
-    const auto err = per_head_rel_l2(got_bf, oracle.data(), c.rows, c.q_heads, 64);
-    std::printf("  %-26s med=%.5e max=%.5e bar=1.50e-02\n", sp.name, err.median, err.max);
-    check_or_die(std::isfinite(err.max) && err.max <= 1.5e-2, std::string(sp.name) + " exceeded FP64 oracle bar");
+    const auto err = per_head_rel_l2(got_h, oracle.data(), c.rows, c.q_heads, 64);
+    const auto p = test_gpu::compare_parity(got_h.data(), oracle.data(), oracle.size(), true);
+    std::printf("  %-26s med=%.5e max=%.5e rms_ratio=%.4f bar=5.00e-03\n", sp.name, err.median, err.max, p.rms_ratio);
+    check_or_die(std::isfinite(err.max) && err.max <= 5.0e-3 && p.rms_ratio >= 0.99 && p.rms_ratio <= 1.01,
+                 std::string(sp.name) + " exceeded FP16->FP64 oracle bar");
   }
 }
 
 }  // namespace
 
-int main() {
-  return test_gpu::run("kernels_flash", [] {
+int main(int argc, char** argv) {
+  const bool fast = argc > 1 && std::string_view(argv[1]) == "--fast";
+  return test_gpu::run("kernels_flash", [fast] {
     const auto facts = gpu::read(0);
     std::printf("GPU cc=%d sms=%d smem_per_sm=%zu KB\n", facts.cc, facts.sms, facts.smem_per_sm / 1024);
 
     test_builtin_oracles();
-    test_fp16_fused_oracles();
-    test_isolation_and_batch_identity();
-    test_golden_files();
+    test_fp16_fused_oracles(fast);
+    if (!fast) {
+      test_isolation_and_batch_identity();
+      test_golden_files();
+    }
   });
 }

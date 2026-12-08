@@ -50,11 +50,23 @@ TESTS=(
   "test_text_encoder_kernels"
   "test_nn_primitives"
   "test_kernels_linear_int8 --fast"
+  "test_kernels_linear_calibrate_int4 --fast"
+  "test_kernels_linear_int4 --fast"
+  "test_kernels_linear_w4a8 --fast"
+  "test_kernels_linear_norm --fast"
+  "test_kernels_linear_bf16 --fast"
+  "test_kernels_flash --fast"
   "test_kernels_attn_quad_overflow --fast"
+  "test_vae_dec_attn --fast"
+  "test_head_group_attn --fast"
   "test_lora_lokr_branch"
+  "test_lora_lokr_fold"
+  "test_lora_ref_branch"
   "test_lora_row_offset"
   "test_basis_head"
   "test_nvfp4_bf16_dequant"
+  "test_kernels_linear_nvfp4"
+  "test_kernels_attn_fp4"
 )
 
 START_S=$(date +%s.%N)

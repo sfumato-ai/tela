@@ -120,17 +120,6 @@ void check_accumulate_col_sq_bf16(Rng& rng, int rows, int cols) {
   require(max_rel < 1e-10, "accumulate_col_sq_bf16 drifted vs FP64 reference");
 }
 
-double cosine_f32(const std::vector<float>& a, const std::vector<float>& b) {
-  require(a.size() == b.size(), "cosine_f32 size mismatch");
-  double dot = 0.0, na = 0.0, nb = 0.0;
-  for (std::size_t i = 0; i < a.size(); ++i) {
-    dot += double(a[i]) * double(b[i]);
-    na += double(a[i]) * double(a[i]);
-    nb += double(b[i]) * double(b[i]);
-  }
-  return dot / std::sqrt(std::max(na * nb, 1e-30));
-}
-
 void check_nvfp4_dequant_and_swiglu(Rng& rng) {
   constexpr int rows = 32, cols = 512;
   const auto x_f32 = test_gpu::rand_uniform_f32(rng, sz(rows, cols), 1.5);
@@ -148,11 +137,13 @@ void check_nvfp4_dequant_and_swiglu(Rng& rng) {
       text_encoder::detail::dequantize_nvfp4_coded_f32(coded, path, d_deq.ptr, 0);
       CUDA_CHECK(cudaDeviceSynchronize());
       const auto deq = d_deq.download();
-      const double cos = cosine_f32(x_f32, deq);
-      const double bar = (path == linear::Path::w4a8) ? 0.999 : 0.990;
-      std::printf("  [PASS] nvfp4 coded dequant had=%-2d path=%-4s cosine=%.6f\n",
-                  had, path == linear::Path::w4a8 ? "w4a8" : "base", cos);
-      require(cos >= bar, "nvfp4 coded dequant cosine below bar");
+      const auto st = test_gpu::compare_parity(deq.data(), x_f32.data(), x_f32.size(), true);
+      const double rel_bar = (path == linear::Path::w4a8) ? 3.5e-2 : 1.5e-1;
+      const double max_bar = (path == linear::Path::w4a8) ? 1.5e-1 : 6.0e-1;
+      std::printf("  [PASS] nvfp4 coded dequant had=%-2d path=%-4s rel_l2=%.4e max_abs=%.4e rms_ratio=%.4f\n",
+                  had, path == linear::Path::w4a8 ? "w4a8" : "base", st.rel_l2, st.max_abs, st.rms_ratio);
+      require(st.rel_l2 <= rel_bar && st.max_abs <= max_bar && st.rms_ratio >= 0.95 && st.rms_ratio <= 1.05,
+              "nvfp4 coded dequant exceeded FP64 rel_l2/max_abs/rms_ratio bar");
     }
   }
 
@@ -162,20 +153,19 @@ void check_nvfp4_dequant_and_swiglu(Rng& rng) {
   text_encoder::detail::dual_swiglu_f32_to_bf16(d_gu.ptr, d_sw.ptr, rows, half_cols, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
   const auto sw = d_sw.download();
-  double err_sq = 0.0, ref_sq = 0.0;
+  std::vector<double> sw_ref(sz(rows, half_cols));
   for (int r = 0; r < rows; ++r) {
     for (int c = 0; c < half_cols; ++c) {
       const double g = x_f32[sz(r, cols) + sz(c)];
       const double u = x_f32[sz(r, cols) + sz(half_cols + c)];
-      const double want = (g / (1.0 + std::exp(-g))) * u;
-      const double got = float(sw[sz(r, half_cols) + sz(c)]);
-      err_sq += (got - want) * (got - want);
-      ref_sq += want * want;
+      sw_ref[sz(r, half_cols) + sz(c)] = (g / (1.0 + std::exp(-g))) * u;
     }
   }
-  const double rel = std::sqrt(err_sq / std::max(ref_sq, 1e-30));
-  std::printf("  [PASS] dual_swiglu_f32_to_bf16 rel_l2=%.3e\n", rel);
-  require(rel < 5e-3, "dual_swiglu_f32_to_bf16 drifted vs FP64 reference");
+  const auto sw_st = test_gpu::compare_parity(sw.data(), sw_ref.data(), sw_ref.size(), true);
+  std::printf("  [PASS] dual_swiglu_f32_to_bf16 rel_l2=%.3e max_abs=%.3e rms_ratio=%.4f\n",
+              sw_st.rel_l2, sw_st.max_abs, sw_st.rms_ratio);
+  require(sw_st.rel_l2 < 5e-3 && sw_st.max_abs < 2e-2 && sw_st.rms_ratio >= 0.98 && sw_st.rms_ratio <= 1.02,
+          "dual_swiglu_f32_to_bf16 drifted vs FP64 reference");
 
   const std::size_t wbytes = linear::nvfp4::weight_bytes(rows, cols);
   DeviceBuf<std::uint8_t> d_wmem(wbytes);
@@ -190,9 +180,11 @@ void check_nvfp4_dequant_and_swiglu(Rng& rng) {
   w2.block_scale = d_repacked.ptr;
   linear::nvfp4::dequantize_weight(w2, d_deq.ptr, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
-  const double wcos = cosine_f32(x_f32, d_deq.download());
-  std::printf("  [PASS] nvfp4 weight quant+unpack+pack+dequant had=16 cosine=%.6f\n", wcos);
-  require(wcos >= 0.992, "nvfp4 weight round-trip cosine below bar");
+  const auto wst = test_gpu::compare_parity(d_deq.download().data(), x_f32.data(), x_f32.size(), true);
+  std::printf("  [PASS] nvfp4 weight quant+unpack+pack+dequant had=16 rel_l2=%.4e max_abs=%.4e rms_ratio=%.4f\n",
+              wst.rel_l2, wst.max_abs, wst.rms_ratio);
+  require(wst.rel_l2 <= 1.3e-1 && wst.max_abs <= 5.5e-1 && wst.rms_ratio >= 0.95 && wst.rms_ratio <= 1.05,
+          "nvfp4 weight round-trip exceeded FP64 rel_l2/max_abs/rms_ratio bar");
 
   std::vector<__nv_bfloat16> pre_host(cols), smooth_host(cols);
   std::vector<float> scaled_ref(x_f32.size());
@@ -211,11 +203,13 @@ void check_nvfp4_dequant_and_swiglu(Rng& rng) {
         linear::nvfp4::quantize(linear::Input::plain, d_x.ptr, rows, cols, d_ws.ptr, 0, 0, d_smooth.ptr, path);
     text_encoder::detail::dequantize_nvfp4_coded_f32(coded, path, d_deq.ptr, 0);
     CUDA_CHECK(cudaDeviceSynchronize());
-    const double cos = cosine_f32(scaled_ref, d_deq.download());
-    const double bar = (path == linear::Path::w4a8) ? 0.999 : 0.990;
-    std::printf("  [PASS] nvfp4 pre_quant_scale path=%-4s cosine=%.6f\n",
-                path == linear::Path::w4a8 ? "w4a8" : "base", cos);
-    require(cos >= bar, "nvfp4 pre_quant_scale activation quant cosine below bar");
+    const auto pst = test_gpu::compare_parity(d_deq.download().data(), scaled_ref.data(), scaled_ref.size(), true);
+    const double rel_bar = (path == linear::Path::w4a8) ? 3.5e-2 : 1.5e-1;
+    const double max_bar = (path == linear::Path::w4a8) ? 5.0e-1 : 2.0;
+    std::printf("  [PASS] nvfp4 pre_quant_scale path=%-4s rel_l2=%.4e max_abs=%.4e rms_ratio=%.4f\n",
+                path == linear::Path::w4a8 ? "w4a8" : "base", pst.rel_l2, pst.max_abs, pst.rms_ratio);
+    require(pst.rel_l2 <= rel_bar && pst.max_abs <= max_bar && pst.rms_ratio >= 0.95 && pst.rms_ratio <= 1.05,
+            "nvfp4 pre_quant_scale activation quant exceeded FP64 bar");
   }
 }
 

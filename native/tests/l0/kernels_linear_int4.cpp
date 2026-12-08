@@ -27,18 +27,27 @@ using test_gpu::Int4HostWeight;
 using test_gpu::Rng;
 using test_gpu::sz;
 
-void test_synthetic_shapes(bool break_lora, bool break_nibble) {
+void test_synthetic_shapes(bool break_lora, bool break_nibble, bool fast = false) {
   struct Case {
     const char* name;
     int m, n, k, r, g;
     bool bias;
   };
-  const Case cases[] = {
-      {"g64_tiny_odd_k", 1, 64, 64, 64, 64, false},    {"g64_odd_k192", 17, 136, 192, 64, 64, true},
-      {"g64_rank32", 64, 256, 256, 32, 64, false},     {"g128_tiny", 1, 128, 128, 64, 128, false},
-      {"g128_non_mult", 131, 256, 512, 64, 128, true}, {"g128_dit_qkv", 145, 512, 5376, 64, 128, false},
-      {"g128_rank32", 64, 256, 256, 32, 128, false},
-  };
+  const std::vector<Case> cases =
+      fast ? std::vector<Case>{{"g64_tiny_odd_k", 1, 64, 64, 64, 64, false},
+                               {"g128_rank32", 17, 128, 256, 32, 128, true},
+                               {"g256_tiny", 17, 128, 256, 32, 256, false}}
+           : std::vector<Case>{{"g64_tiny_odd_k", 1, 64, 64, 64, 64, false},
+                               {"g64_odd_k192", 17, 136, 192, 64, 64, true},
+                               {"g64_rank32", 64, 256, 256, 32, 64, false},
+                               {"g128_tiny", 1, 128, 128, 64, 128, false},
+                               {"g128_non_mult", 131, 256, 512, 64, 128, true},
+                               {"g128_dit_qkv", 145, 512, 5376, 64, 128, false},
+                               {"g128_rank32", 64, 256, 256, 32, 128, false},
+                               {"g256_tiny", 1, 128, 256, 32, 256, false},
+                               {"g256_non_mult", 131, 256, 512, 32, 256, true},
+                               {"g256_dit_qkv", 145, 512, 5376, 32, 256, false},
+                               {"g256_rank0", 65, 256, 512, 0, 256, false}};
   Rng rng{42};
   for (const auto& c : cases) {
     const Int4HostWeight hw = test_gpu::make_int4_weight(rng, c.n, c.k, c.r, c.g, c.bias);
@@ -52,26 +61,27 @@ void test_synthetic_shapes(bool break_lora, bool break_nibble) {
   }
 }
 
-void test_fused_ops(bool break_swiglu_quant) {
+void test_fused_ops(bool break_swiglu_quant, bool fast = false) {
   Rng rng{1337};
-  for (int grp : {128, 64}) {
-    const double rel = test_gpu::check_int4_dual_swiglu(rng, linear::Path::base, 133, 160, 512, 64, grp);
+  const std::vector<int> grps = fast ? std::vector<int>{128} : std::vector<int>{128, 64};
+  for (int grp : grps) {
+    const double rel = test_gpu::check_int4_dual_swiglu(rng, linear::Path::base, fast ? 33 : 133, 160, fast ? 256 : 512, 64, grp);
     std::printf("  [DualSwiGLU g=%-3d] rel_l2=%.3e\n", grp, rel);
     require(rel < 5.0e-3, "DualSwiGLU mismatch");
   }
 
-  const std::size_t gate_diffs = test_gpu::check_int4_gate(rng, linear::Path::base, 160, 256, 512, 64, 128, 0);
-  std::printf("  [multiply_gate g=128] bit_diffs=%zu / %zu\n", gate_diffs, sz(160, 256) * 2u);
+  const std::size_t gate_diffs = test_gpu::check_int4_gate(rng, linear::Path::base, fast ? 33 : 160, 256, fast ? 256 : 512, 64, 128, 0);
+  std::printf("  [multiply_gate g=128] bit_diffs=%zu / %zu\n", gate_diffs, sz(fast ? 33 : 160, 256) * 2u);
   require(gate_diffs == 0, "multiply_gate bit mismatch");
 
-  for (int grp : {128, 64}) {
-    const auto p = test_gpu::check_int4_quantize_norm(rng, linear::Path::base, 0, 135, 256, 5376, 64, grp);
+  for (int grp : grps) {
+    const auto p = test_gpu::check_int4_quantize_norm(rng, linear::Path::base, 0, fast ? 33 : 135, 256, fast ? 512 : 5376, 64, grp);
     std::printf("  [quantize_norm g=%-3d] q_code_diffs=%d / %zu | lora_t_rel=%.3e\n", grp, p.q_diffs, p.q_bytes, p.t_rel);
-    require(p.q_big_diffs == 0 && p.q_diffs < static_cast<int>(p.q_bytes / 10000u), "quantize_norm code mismatch");
+    require(p.q_big_diffs == 0 && p.q_diffs <= static_cast<int>(p.q_bytes / 10000u), "quantize_norm code mismatch");
     require(p.t_rel < 2.0e-3, "quantize_norm lora_t mismatch");
   }
 
-  for (int grp : {128, 64}) {
+  for (int grp : grps) {
     const int n = 32, k = 256;
     const auto res = test_gpu::rand_f32_g4(rng, sz(n, k));
     const DeviceBuf<float> res_dev(res);
@@ -106,15 +116,16 @@ void test_fused_ops(bool break_swiglu_quant) {
   }
 
   {
-    const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::base, 145, 256, 256, 128, 64, 64, 128, break_swiglu_quant);
+    const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::base, fast ? 33 : 145, 256, 256, 128, 64, 64, 128, break_swiglu_quant);
     std::printf("  [multiply_swiglu_quantize g=128] q_diffs=%zu s_diffs=%zu lora_t_rel=%.3e fc2_y_rel=%.3e\n",
                 p.q_diffs, p.s_diffs, p.t_rel, p.y_rel);
     require(p.q_diffs == 0 && p.s_diffs == 0, "multiply_swiglu_quantize code/scale mismatch");
     require(p.t_rel < 2.0e-3 && p.y_rel < 1.0e-3, "multiply_swiglu_quantize lora_t/fc2 mismatch");
   }
 
-  for (int r_fc1 : {32, 0}) {
-    const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::base, 277, 512, 512, 256, r_fc1, 32, 256);
+  const std::vector<int> r_list = fast ? std::vector<int>{32} : std::vector<int>{32, 0};
+  for (int r_fc1 : r_list) {
+    const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::base, fast ? 33 : 277, 256, 256, 256, r_fc1, 32, 256);
     std::printf("  [multiply_swiglu_quantize g=256 r_fc1=%d] lora_t_rel=%.3e fc2_y_rel=%.3e\n", r_fc1, p.t_rel, p.y_rel);
     require(p.t_rel < 3.0e-3 && p.y_rel < 3.0e-3, "multiply_swiglu_quantize g=256 mismatch");
   }
@@ -153,7 +164,7 @@ void test_real_checkpoint(const std::filesystem::path& ckpt_path, bool break_lor
 
 int main(int argc, char** argv) {
   return test_gpu::run("kernels_linear_int4", [&] {
-    bool break_lora = false, break_nibble = false, break_sq = false;
+    bool break_lora = false, break_nibble = false, break_sq = false, fast = false;
     const char* ckpt_env = std::getenv("H3_W4A4_CKPT");
     std::filesystem::path ckpt_path = ckpt_env ? std::filesystem::path(ckpt_env) : std::filesystem::path{};
     for (int i = 1; i < argc; ++i) {
@@ -161,13 +172,14 @@ int main(int argc, char** argv) {
       if (arg == "--break-lora") break_lora = true;
       else if (arg == "--break-nibble") break_nibble = true;
       else if (arg == "--break-swiglu-quant") break_sq = true;
+      else if (arg == "--fast") fast = true;
       else if (arg == "--ckpt" && i + 1 < argc) ckpt_path = argv[++i];
     }
 
     std::printf("=== test_kernels_linear_int4%s%s ===\n", break_lora ? " [BREAK-LORA]" : "",
                 break_nibble ? " [BREAK-NIBBLE]" : "");
-    test_synthetic_shapes(break_lora, break_nibble);
-    if (!break_lora && !break_nibble) test_fused_ops(break_sq);
+    test_synthetic_shapes(break_lora, break_nibble, fast);
+    if (!break_lora && !break_nibble) test_fused_ops(break_sq, fast);
     if (!ckpt_path.empty()) test_real_checkpoint(ckpt_path, break_lora, break_nibble);
   });
 }

@@ -28,8 +28,11 @@ constexpr std::size_t MiB = std::size_t(1) << 20;
 constexpr std::size_t GiB = std::size_t(1) << 30;
 
 std::filesystem::path find_text_encoder() {
-  const std::filesystem::path p =
-      std::filesystem::path(os::env_var("HOME")) / ".tela/models/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
+  if (const std::string env = os::env_var("H3_TEXT_ENCODER"); !env.empty() && std::filesystem::is_regular_file(env))
+    return env;
+  const std::filesystem::path root = check::models_dir();
+  if (root.empty()) return {};
+  const std::filesystem::path p = root / "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
   return std::filesystem::is_regular_file(p) ? p : std::filesystem::path{};
 }
 

@@ -1,5 +1,6 @@
 #include "check.h"
 #include "core/check.h"
+#include "gpu/profile.h"
 #include "models/h3/prompt_format.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "test_gpu_utils.h"
@@ -24,6 +25,7 @@ struct CosineStats {
   double min_row_cos = 1.0;
   double median_row_cos = 0.0;
   double rel_l2 = 0.0;
+  double rms_ratio = 1.0;
 };
 
 CosineStats compare_states(const std::vector<__nv_bfloat16>& a, const std::vector<__nv_bfloat16>& b) {
@@ -54,6 +56,7 @@ CosineStats compare_states(const std::vector<__nv_bfloat16>& a, const std::vecto
       .min_row_cos = rcos.empty() ? 1.0 : rcos.front(),
       .median_row_cos = rcos.empty() ? 1.0 : rcos[rcos.size() / 2],
       .rel_l2 = std::sqrt(g_err / std::max(g_nb, 1e-30)),
+      .rms_ratio = std::sqrt(g_na / std::max(g_nb, 1e-30)),
   };
 }
 
@@ -65,8 +68,7 @@ fs::path env_path(const char* name, const fs::path& fallback) {
 }
 
 int main() {
-  const fs::path models_root =
-      env_path("TELA_MODELS", fs::path("/media/zuppif/Cancro/ComfyUI/models"));
+  const fs::path models_root = check::models_dir();
   const fs::path int8_path =
       env_path("H3_TE_INT8", models_root / "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors");
   const fs::path nvfp4_path =
@@ -113,18 +115,43 @@ int main() {
       }
     }
 
+    const bool has_fp4 = gpu::read(0).has_fp4;
+    if (has_fp4) {
+      for (const te::WeightPrecision prec : {te::WeightPrecision::nvfp4, te::WeightPrecision::nvfp4a8}) {
+        const char* pname = prec == te::WeightPrecision::nvfp4a8 ? "native_nvfp4a8" : "native_nvfp4";
+        const auto t0 = std::chrono::steady_clock::now();
+        auto enc_fp4 = te::open(
+            nvfp4_path, tok_dir,
+            te::OpenOptions{.precision = prec, .added_tokens = model::prompt_format::added_tokens()});
+        const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        for (std::size_t i = 0; i < clips.size(); ++i) {
+          auto batch = model::prompt_format::encode(*enc_fp4, std::span<const te::Picture>{}, std::span(&clips[i], 1),
+                                                    std::nullopt, stream, false);
+          const CosineStats st = compare_states(batch.prompts[0].states, oracle_prompts[i].states);
+          std::printf("  mode=%-14s prompt=%zu rows=%zu global_cos=%.6f rel_l2=%.4f rms_ratio=%.4f load_s=%.2f\n",
+                      pname, i, batch.prompts[0].tags.size(), st.global_cos, st.rel_l2, st.rms_ratio, load_s);
+          const double cos_bar = prec == te::WeightPrecision::nvfp4a8 ? 0.998 : 0.990;
+          const double rel_bar = prec == te::WeightPrecision::nvfp4a8 ? 0.08 : 0.16;
+          check::require(st.global_cos >= cos_bar && st.rel_l2 <= rel_bar &&
+                             st.rms_ratio >= 0.95 && st.rms_ratio <= 1.05,
+                         std::string(pname) + " prompt " + std::to_string(i) + " failed NVFP4 parity bar");
+        }
+      }
+    }
+
     struct Mode {
       const char* name;
       linear::Path proj;
       linear::Path down;
+      double cos_bar;
+      double rel_bar;
     };
     const Mode modes[3] = {
-        {"w4a4_all", linear::Path::base, linear::Path::base},
-        {"w4a4_down_w4a8", linear::Path::base, linear::Path::w4a8},
-        {"w4a8_all", linear::Path::w4a8, linear::Path::w4a8},
+        {"w4a4_all", linear::Path::base, linear::Path::base, 0.990, 0.16},
+        {"w4a4_down_w4a8", linear::Path::base, linear::Path::w4a8, 0.994, 0.12},
+        {"w4a8_all", linear::Path::w4a8, linear::Path::w4a8, 0.998, 0.08},
     };
 
-    double best_min_cos = 0.0;
     for (const Mode& m : modes) {
       const auto t0 = std::chrono::steady_clock::now();
       auto enc_fp4 =
@@ -132,6 +159,7 @@ int main() {
       const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       double mode_min_cos = 1.0;
       double mode_mean_cos = 0.0;
+      double mode_max_rel = 0.0;
       for (std::size_t i = 0; i < clips.size(); ++i) {
         const auto te0 = std::chrono::steady_clock::now();
         auto batch = model::prompt_format::encode(*enc_fp4, std::span<const te::Picture>{}, std::span(&clips[i], 1),
@@ -140,15 +168,19 @@ int main() {
         const CosineStats st = compare_states(batch.prompts[0].states, oracle_prompts[i].states);
         mode_min_cos = std::min(mode_min_cos, st.global_cos);
         mode_mean_cos += st.global_cos / double(clips.size());
-        std::printf("  mode=%-14s prompt=%zu rows=%zu global_cos=%.6f med_row_cos=%.6f min_row_cos=%.6f rel_l2=%.4f load_s=%.2f enc_s=%.2f\n",
+        mode_max_rel = std::max(mode_max_rel, st.rel_l2);
+        std::printf("  mode=%-14s prompt=%zu rows=%zu global_cos=%.6f med_row_cos=%.6f min_row_cos=%.6f rel_l2=%.4f rms_ratio=%.4f load_s=%.2f enc_s=%.2f\n",
                     m.name, i, batch.prompts[0].tags.size(), st.global_cos, st.median_row_cos, st.min_row_cos,
-                    st.rel_l2, load_s, enc_s);
+                    st.rel_l2, st.rms_ratio, load_s, enc_s);
+        check::require(st.rms_ratio >= 0.95 && st.rms_ratio <= 1.05,
+                       std::string(m.name) + ": rms_ratio out of [0.95, 1.05]");
       }
-      std::printf("SUMMARY mode=%-14s mean_cos=%.6f min_cos=%.6f load_s=%.2f\n", m.name, mode_mean_cos, mode_min_cos, load_s);
-      best_min_cos = std::max(best_min_cos, mode_min_cos);
+      std::printf("SUMMARY mode=%-14s mean_cos=%.6f min_cos=%.6f max_rel_l2=%.4f load_s=%.2f\n",
+                  m.name, mode_mean_cos, mode_min_cos, mode_max_rel, load_s);
+      check::require(mode_min_cos >= m.cos_bar && mode_max_rel <= m.rel_bar,
+                     std::string(m.name) + ": NVFP4 Qwen3-VL 32B hidden-state parity failed");
     }
 
     CUDA_CHECK(cudaStreamDestroy(stream));
-    check::require(best_min_cos >= 0.998, "NVFP4 Qwen3-VL 32B hidden-state cosine below 0.998 pass bar");
   });
 }

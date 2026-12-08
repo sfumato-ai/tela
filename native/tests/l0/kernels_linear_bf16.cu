@@ -170,8 +170,18 @@ void check_bit_lock() {
 
 }
 
-int main() {
-  return test_gpu::run("kernels_linear_bf16", [] {
+int main(int argc, char** argv) {
+  return test_gpu::run("kernels_linear_bf16", [&] {
+    bool fast = false;
+    for (int i = 1; i < argc; ++i)
+      if (std::strcmp(argv[i], "--fast") == 0) fast = true;
+    if (fast) {
+      check_gemm({"fast_small", 256, 512, true}, 37);
+      check_gemm({"fast_m1", 256, 512, false}, 1);
+      check_swiglu();
+      check_errors();
+      return;
+    }
     for (const Shape& shape : k_shapes)
       for (int rows : {k_crush_rows, 37, 1}) check_gemm(shape, rows);
     check_swiglu();

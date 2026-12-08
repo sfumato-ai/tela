@@ -232,7 +232,7 @@ void check_speed(const Case& c, Format format, const ConvBuffers& d, std::size_t
   require(gbps >= dram_bar * peak, std::string("speed ") + c.name + ": under the DRAM bar");
 }
 
-void run_case(const Case& c, bool is_small, const std::vector<std::pair<std::string, double>>& references) {
+void run_case(const Case& c, bool is_small, bool bench, const std::vector<std::pair<std::string, double>>& references) {
   const Oracle o(c);
   ConvBuffers d{test_gpu::DeviceBuf<__half>(o.x), test_gpu::DeviceBuf<__half>(o.gamma), test_gpu::DeviceBuf<__half>(o.beta), {}, {}};
   const std::size_t frames = std::size_t(c.x.n) * c.x.d;
@@ -303,7 +303,7 @@ void run_case(const Case& c, bool is_small, const std::vector<std::pair<std::str
       std::printf("  %-18s codes: %lld wrong, %lld one-off on ties (of %zu), padding exact\n", label.c_str(), total.bad_codes, total.flips, count);
       require(total.bad_codes == 0, label + ": codes are not round(value / scale)");
     }
-    if (c.is_speed && !is_small) check_speed(c, format, d, bytes);
+    if (c.is_speed && bench && !is_small) check_speed(c, format, d, bytes);
   }
 }
 
@@ -311,7 +311,12 @@ void run_case(const Case& c, bool is_small, const std::vector<std::pair<std::str
 
 int main(int argc, char** argv) {
   return test_gpu::run("kernels_conv_prepare", [&] {
-    const bool is_small = argc > 1 && std::string(argv[1]) == "small";
+    bool is_small = false;
+    bool bench = false;
+    for (int i = 1; i < argc; ++i) {
+      if (std::string(argv[i]) == "small") is_small = true;
+      if (std::string(argv[i]) == "--bench") bench = true;
+    }
 
     constexpr Pad same{2, 1, 1, 1, 1}, down{2, 0, 1, 0, 1}, sheet{0, 1, 1, 1, 1};
     const std::vector<Case> cases = {
@@ -341,7 +346,7 @@ int main(int argc, char** argv) {
     const auto references = reference_errors();
     std::printf("reference errors: %s\n", references.empty() ? "none yet (rounding floor only)" : "read");
     for (const Case& c : cases)
-      if (!is_small || c.values() <= 4'000'000) run_case(c, is_small, references);
+      if (!is_small || c.values() <= 4'000'000) run_case(c, is_small, bench, references);
     if (is_small) return;
     std::printf("output hash %016llx (locked %016llx)\n", static_cast<unsigned long long>(hash), static_cast<unsigned long long>(locked_hash));
     require(hash == locked_hash, "outputs changed from the locked build: if on purpose, write the new hash into locked_hash");

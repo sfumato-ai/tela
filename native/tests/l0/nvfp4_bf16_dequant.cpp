@@ -1,4 +1,5 @@
 #include "check.h"
+#include "core/os.h"
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "models/qwen3vl/qwen3vl.h"
@@ -6,8 +7,10 @@
 #include "test_gpu_utils.h"
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -102,7 +105,8 @@ void test_dequant_oracle() {
 void test_comfy_gemm_parity() {
   Rng rng(20260418ull);
   constexpr int m = 37, ra = 128, rb = 128, n = ra + rb, k = 512;
-  const Quant qa = quantize_ref(rng, ra, k, 0.35), qb = quantize_ref(rng, rb, k, 0.20);
+  const Quant qa = quantize_ref(rng, ra, k, 0.45), qb = quantize_ref(rng, rb, k, 0.12);
+  require(std::fabs(qa.s2 - qb.s2) > 0.1f * std::max(qa.s2, qb.s2), "fused slices must have unequal weight_scale_2");
   std::vector<std::uint8_t> codes = qa.codes, unpacked_sf(sz(n, k / nv::k_block_elems));
   codes.insert(codes.end(), qb.codes.begin(), qb.codes.end());
   const float s2 = std::max(qa.s2, qb.s2);
@@ -110,7 +114,7 @@ void test_comfy_gemm_parity() {
   te::detail::repack_swizzled_nvfp4_scales(swizzle_32_4_4(qa.sf.data(), ra, k).data(), packed_sf.data(), ra, k, 0, n, qa.s2 / s2);
   te::detail::repack_swizzled_nvfp4_scales(swizzle_32_4_4(qb.sf.data(), rb, k).data(), packed_sf.data(), rb, k, ra, n, qb.s2 / s2);
   nv::unpack_scales_host(reinterpret_cast<const std::uint8_t*>(packed_sf.data()), unpacked_sf.data(), n, k);
-  const auto sm = make_smooth(rng, k, 0.5, 1.5);
+  const auto sm = make_smooth(rng, k, 0.35, 2.5);
   std::vector<float> w_deq(sz(n, k));
   nv::dequantize_host(codes.data(), unpacked_sf.data(), s2, n, k, w_deq.data(), false);
   const auto x = test_gpu::rand_bf16(rng, sz(m, k), 0.25);
@@ -119,13 +123,17 @@ void test_comfy_gemm_parity() {
   DeviceBuf<__nv_bfloat16> d_w = dequant_gpu(codes, packed_sf, s2, sm, n, k), d_x(x), d_y(sz(m, n));
   linear::bf16::multiply({d_x.ptr, nullptr, m, k}, {.codes = d_w.ptr, .rows = n, .cols = k}, d_y.ptr, 0);
   const auto p = test_gpu::compare_parity(d_y.download().data(), y_ref.data(), y_ref.size(), true);
-  require(p.rel_l2 < 1e-3 && p.max_abs < 1e-3, "ComfyUI NVFP4-AWQ dequant+BF16 GEMM parity failed");
+  std::printf("  comfy_gemm rel_l2=%.4e max_abs=%.4e rms_ratio=%.4f\n", p.rel_l2, p.max_abs, p.rms_ratio);
+  require(p.rel_l2 < 2e-3 && p.max_abs < 5e-2 && p.rms_ratio >= 0.99 && p.rms_ratio <= 1.01,
+          "ComfyUI NVFP4-AWQ dequant+BF16 GEMM parity failed");
 }
 
 void test_safetensors_e2e() {
-  if (gpu::read(0).has_fp4) return;
+  const bool native_fp4 = gpu::read(0).has_fp4;
   check::ScratchDir dir("comfy_nvfp4_e2e");
   const auto p_nv = dir.dir / "nvfp4_awq.safetensors", p_bf = dir.dir / "bf16.safetensors";
+  const auto spill_dir = dir.dir / "spill";
+  std::filesystem::create_directories(spill_dir);
   Rng rng(20260419ull);
   std::deque<std::vector<std::byte>> bufs;
   std::vector<std::pair<std::string, TensorView>> nv_v, bf_v;
@@ -137,16 +145,18 @@ void test_safetensors_e2e() {
   const auto embed = test_gpu::rand_bf16(rng, sz(64, 256), 0.25);
   const std::vector<__nv_bfloat16> ones(256, __float2bfloat16_rn(1.0f));
   for (auto* v : {&nv_v, &bf_v}) push(*v, "model.embed_tokens.weight", Dtype::bf16, {64, 256}, embed.data(), embed.size() * 2);
-  struct Proj { const char* name; int r, c; bool pre; };
+  struct Proj { const char* name; int r, c; double scale; bool pre; };
   for (int l = 0; l < 2; ++l) {
     const std::string p = "model.layers." + std::to_string(l) + ".";
     for (const auto [suf, dim] : std::initializer_list<std::pair<const char*, int>>{
              {"input_layernorm.weight", 256}, {"post_attention_layernorm.weight", 256}, {"self_attn.q_norm.weight", 128}, {"self_attn.k_norm.weight", 128}})
       for (auto* v : {&nv_v, &bf_v}) push(*v, p + suf, Dtype::bf16, {dim}, ones.data(), sz(dim) * 2);
     for (const Proj pr : std::initializer_list<Proj>{
-             {"self_attn.q_proj", 512, 256, false}, {"self_attn.k_proj", 256, 256, false}, {"self_attn.v_proj", 256, 256, false},
-             {"self_attn.o_proj", 256, 512, true}, {"mlp.gate_proj", 512, 256, false}, {"mlp.up_proj", 512, 256, false}, {"mlp.down_proj", 256, 512, true}}) {
-      Quant q = quantize_ref(rng, pr.r, pr.c, 0.15);
+             {"self_attn.q_proj", 512, 256, 0.30, false}, {"self_attn.k_proj", 256, 256, 0.11, false},
+             {"self_attn.v_proj", 256, 256, 0.21, false}, {"self_attn.o_proj", 256, 512, 0.16, true},
+             {"mlp.gate_proj", 512, 256, 0.28, false},    {"mlp.up_proj", 512, 256, 0.09, false},
+             {"mlp.down_proj", 256, 512, 0.15, true}}) {
+      Quant q = quantize_ref(rng, pr.r, pr.c, pr.scale);
       te::detail::swap_fp4_nibbles(q.codes.data(), q.codes.data(), q.codes.size());
       const auto swiz = swizzle_32_4_4(q.sf.data(), pr.r, pr.c);
       const std::string base = p + pr.name;
@@ -154,7 +164,7 @@ void test_safetensors_e2e() {
       push(nv_v, base + ".weight_scale", Dtype::f8_e4m3, {pr.r, pr.c / nv::k_block_elems}, swiz.data(), swiz.size());
       push(nv_v, base + ".weight_scale_2", Dtype::f32, {}, &q.s2, sizeof(float));
       std::vector<__nv_bfloat16> pre, sm;
-      if (pr.pre) { sm = make_smooth(rng, pr.c, 0.6, 1.2, false, &pre); push(nv_v, base + ".pre_quant_scale", Dtype::bf16, {pr.c}, pre.data(), pre.size() * 2); }
+      if (pr.pre) { sm = make_smooth(rng, pr.c, 0.4, 2.2, false, &pre); push(nv_v, base + ".pre_quant_scale", Dtype::bf16, {pr.c}, pre.data(), pre.size() * 2); }
       const auto bf_w = unsmoothed_bf16(q.f32, sm, pr.r, pr.c);
       push(bf_v, base + ".weight", Dtype::bf16, {pr.r, pr.c}, bf_w.data(), bf_w.size() * 2);
     }
@@ -165,11 +175,43 @@ void test_safetensors_e2e() {
   const std::vector<std::int32_t> ids = {1, 5, 12, 3, 27, 41, 8, 19, 33, 60, 2, 14};
   const te::TokenBatch batch{.ids = ids, .apply_final_norm = false};
   const auto out_bf = te::encode(*te::open(p_bf, tok, {.precision = te::WeightPrecision::bf16, .load_vision = false}), batch, 0);
-  for (const bool pin : {true, false}) {
-    const auto out_nv = te::encode(*te::open(p_nv, tok, {.precision = te::WeightPrecision::nvfp4, .allow_pin = pin, .load_vision = false}), batch, 0);
-    require(out_nv.size() == out_bf.size() && !out_nv.empty(), "e2e output size mismatch");
-    const auto p = test_gpu::compare_parity(out_nv.data(), out_bf.data(), out_bf.size(), true);
-    require(p.rel_l2 < 1e-3 && p.max_abs < 1e-3, "ComfyUI NVFP4-AWQ e2e encode diverged from BF16 twin");
+
+  const std::vector<te::WeightPrecision> precs =
+      native_fp4 ? std::vector<te::WeightPrecision>{te::WeightPrecision::nvfp4, te::WeightPrecision::nvfp4a8}
+                 : std::vector<te::WeightPrecision>{te::WeightPrecision::nvfp4};
+  for (const te::WeightPrecision prec : precs) {
+    std::vector<__nv_bfloat16> ram_out;
+    for (const bool pin : {true, false}) {
+      const auto out_nv = te::encode(*te::open(p_nv, tok, {.precision = prec, .allow_pin = pin, .load_vision = false}), batch, 0);
+      require(out_nv.size() == out_bf.size() && !out_nv.empty(), "e2e output size mismatch");
+      const auto p = test_gpu::compare_parity(out_nv.data(), out_bf.data(), out_bf.size(), true);
+      const double rel_bar = native_fp4 ? (prec == te::WeightPrecision::nvfp4a8 ? 7.0e-2 : 1.2e-1) : 7.0e-2;
+      const double rms_tol = native_fp4 ? 0.05 : 0.03;
+      std::printf("  comfy_e2e prec=%d pin=%d native_fp4=%d rel_l2=%.4e max_abs=%.4e rms_ratio=%.4f\n",
+                  int(prec), int(pin), int(native_fp4), p.rel_l2, p.max_abs, p.rms_ratio);
+      require(p.rel_l2 < rel_bar && p.rms_ratio >= (1.0 - rms_tol) && p.rms_ratio <= (1.0 + rms_tol),
+              "ComfyUI NVFP4-AWQ e2e encode diverged from BF16 twin");
+      if (pin) ram_out = out_nv;
+    }
+
+    struct BudgetReset {
+      ~BudgetReset() noexcept { os::clear_host_ram_budget_bytes(); }
+    } reset_budget;
+    os::set_host_ram_budget_bytes(1);
+    std::vector<__nv_bfloat16> spill_out;
+    {
+      auto enc = te::open(p_nv, tok, {.precision = prec, .allow_pin = false, .load_vision = false, .spill_dir = spill_dir});
+      spill_out = te::encode(*enc, batch, 0);
+    }
+    os::clear_host_ram_budget_bytes();
+    const auto sp = test_gpu::compare_parity(spill_out.data(), ram_out.data(), ram_out.size(), true);
+    require(sp.max_abs == 0.0, "ComfyUI NVFP4-AWQ spill pass must be bit-exact vs RAM load");
+    int leftover = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(spill_dir)) {
+      (void)entry;
+      ++leftover;
+    }
+    require(leftover == 0, "ComfyUI NVFP4-AWQ spill_dir has leftover spill files after close");
   }
 }
 

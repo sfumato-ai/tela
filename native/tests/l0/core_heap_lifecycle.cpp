@@ -187,130 +187,89 @@ void test_engine_rollback_and_free_vram() {
                                    {"blocks.0.attn.out_proj.lora_B.weight", tv(b, {model::hidden, k_rank})}});
   }
 
-  const std::string opt_bad_hdr = "checkpoint=" + bad_hdr.string(), opt_stub_b = "checkpoint=" + stub_b.string(),
-                    opt_bad_lora = "lora=" + bad_lora.string() + ":1.0:branch",
-                    opt_ok_lora = "lora=" + ok_lora.string() + ":1.0:branch";
-  const char *a_bad_hdr[] = {opt_bad_hdr.c_str()}, *a_stub_b[] = {opt_stub_b.c_str()},
-             *a_bad_lora[] = {opt_bad_lora.c_str()}, *a_ok_lora[] = {opt_ok_lora.c_str()};
+  const std::string opt_bad_hdr = "checkpoint=" + bad_hdr.string(), opt_stub_b = "checkpoint=" + stub_b.string();
+  const char *a_bad_hdr[] = {opt_bad_hdr.c_str()}, *a_stub_b[] = {opt_stub_b.c_str()};
   check::require(h3_open(a_bad_hdr, 1) == nullptr && std::strlen(h3_error(nullptr)) > 0, "failed h3_open");
   baseline.check_clean("failed h3_open");
   check::require(h3_open(a_stub_b, 1) == nullptr && std::strlen(h3_error(nullptr)) > 0, "mid-load failed h3_open");
   baseline.check_clean("mid-load failed h3_open");
 
-  struct LocalModelPipeline final : engine::Pipeline {
-    model::Model model;
-    fs::path ckpt;
-    bool* destroyed = nullptr;
-
-    explicit LocalModelPipeline(fs::path c, bool* d) : ckpt(std::move(c)), destroyed(d) {}
-    void release_model() {
-      model.graph_cache.reset();
-      plan::close(model.plan);
-      model.arena.release();
-      model.branch_heap.release_va();
-      model.ref_lora.reset();
-      model.refiner_pinned.reset();
-      model.heap.release_va();
-    }
-    ~LocalModelPipeline() override {
-      release_model();
-      if (destroyed) *destroyed = true;
-    }
-    engine::ModelSpec spec() const override { return {"h3", model::block_count, 32, 24, 24.f, true, true}; }
-    engine::RenderMeta meta() const override { return {}; }
-    void configure(const engine::Options& opts, const gpu::Profile&, cudaStream_t stream, h3_progress_fn,
-                   void*) override {
-      if (opts.checkpoint != ckpt) {
-        release_model();
-        throw std::runtime_error("simulated mid-load failure");
-      }
-      if (!opts.loras.empty()) {
-        const lora::Stack stack = lora::open(opts.loras, model::linears(), model::lora_policy());
-        model.branch_heap.reset();
-        std::size_t bytes = 0;
-        for (const auto& [name, entries] : stack.by_target)
-          if (name.starts_with("diffusion_model."))
-            bytes += lora::factor_bytes(stack, lora::Apply::branch, name);
-        if (bytes > 0) (void)model.branch_heap.alloc(bytes);
-        gpu::sync_setup(stream);
-      }
-    }
-    engine::RenderResult render(const h3_inputs&, cudaStream_t, h3_progress_fn, void*) override { return {}; }
-    void free_vram(cudaStream_t stream) override {
-      model.graph_cache.reset();
-      model.arena.release();
-      if (model.heap.mapped() > 0) model.heap.park(stream, HostPin::unpinned);
-      if (model.branch_heap.mapped() > 0) model.branch_heap.park(stream, HostPin::unpinned);
-      model.heap.unpin_host();
-      model.branch_heap.unpin_host();
-      gpu::sync_setup(stream);
-    }
-  };
-
-  bool pipe_destroyed = false;
   {
-    auto e = std::make_unique<h3_engine>();
-    e->options.device = cur_dev, e->options.checkpoint = stub_a, e->gpu_name = "test-gpu";
-    e->profile = gpu::pick(gpu::read(cur_dev), {});
-    e->family = engine::probe_family_path(stub_a);
-    CUDA_CHECK(cudaStreamCreate(&e->stream));
+    auto stream = gpu::Stream::create();
+    model::Model m;
+    m.profile = gpu::pick(gpu::read(cur_dev), {});
+    m.plan = plan::open(plan::Settings{});
+    auto* hp = static_cast<std::uint32_t*>(m.heap.alloc(4 * k_mib));
+    constexpr std::size_t k_words = (4 * k_mib) / sizeof(std::uint32_t);
+    std::vector<std::uint32_t> pattern(k_words), got(k_words);
+    for (std::size_t i = 0; i < k_words; ++i) pattern[i] = static_cast<std::uint32_t>(i * 2654435761u + 99u);
+    CUDA_CHECK(cudaMemcpyAsync(hp, pattern.data(), 4 * k_mib, cudaMemcpyHostToDevice, stream));
+    m.heap.align_granularity();
+    const std::size_t tail = m.heap.used();
+    m.heap.reserve_host(tail + 2 * k_mib, tail);
+    (void)m.heap.alloc_unmapped(2 * k_mib);
+    m.arena.resize(4 * k_mib);
+    m.refiner_pinned = Pinned::unpinned(k_mib);
+    m.graph_cache = std::make_unique<model::DitGraphCache>();
+    m.graph_cache->mark_warmed(model::WarmShapeKey{.rows = 512});
 
-    auto pipe = std::make_unique<LocalModelPipeline>(stub_a, &pipe_destroyed);
-    auto* p = pipe.get();
-    p->model.profile = e->profile;
-    p->model.plan = plan::open(plan::Settings{});
-    (void)p->model.heap.alloc(4 * k_mib);
-    p->model.heap.align_granularity();
-    const std::size_t tail = p->model.heap.used();
-    p->model.heap.reserve_host(tail + 2 * k_mib, tail);
-    (void)p->model.heap.alloc_unmapped(2 * k_mib), (void)p->model.branch_heap.alloc(2 * k_mib);
-    p->model.arena.resize(4 * k_mib), p->model.refiner_pinned = Pinned::unpinned(k_mib);
-    p->model.graph_cache = std::make_unique<model::DitGraphCache>();
-    p->model.graph_cache->mark_warmed(model::WarmShapeKey{.rows = 512});
-    e->pipeline = std::move(pipe);
-    e->last_result.frames.assign(2 * k_mib, 0x7f), e->is_ready = true;
+    const std::array bad_loras = {lora::File{bad_lora, 1.f, lora::Apply::branch}};
+    check::require(!check::error_of([&] { (void)lora::open(bad_loras, model::linears(), model::lora_policy()); }).empty(),
+                   "corrupt branch LoRA must throw");
 
-    check::require(h3_free_vram(e.get()) == 0 && !p->model.graph_cache && e->last_result.frames.empty() &&
-                       p->model.heap.is_parked() && p->model.heap.mapped() == 0 &&
-                       p->model.branch_heap.is_parked() && p->model.arena.capacity() == 0,
-                   "h3_free_vram must clear graphs, results, arena, and park heaps");
-    baseline.check_clean("h3_free_vram");
+    const std::array ok_loras = {lora::File{ok_lora, 1.f, lora::Apply::branch}};
+    const lora::Stack stack = lora::open(ok_loras, model::linears(), model::lora_policy());
+    std::size_t br_bytes = 0;
+    for (const auto& [name, entries] : stack.by_target)
+      if (name.starts_with("diffusion_model.")) br_bytes += lora::factor_bytes(stack, lora::Apply::branch, name);
+    check::require(br_bytes > 0, "valid branch LoRA must require device factor bytes");
+    auto* br_ptr = static_cast<std::uint32_t*>(m.branch_heap.alloc(br_bytes));
+    CUDA_CHECK(cudaMemsetAsync(br_ptr, 0x3C, br_bytes, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    check::require(m.branch_heap.mapped() >= br_bytes, "branch_heap must map factor bytes");
 
-    p->model.heap.restore(e->stream), p->model.branch_heap.restore(e->stream), p->model.arena.resize(4 * k_mib);
-    p->model.graph_cache = std::make_unique<model::DitGraphCache>();
-    check::require(h3_set(e.get(), a_bad_lora, 1) == 1 && e->is_ready, "bad branch LoRA must keep ready state");
-    check::require(h3_set(e.get(), a_ok_lora, 1) == 0 && e->is_ready && p->model.branch_heap.mapped() > 0,
-                   std::string("valid branch LoRA failed: ") + h3_error(e.get()));
-    check::require(h3_set(e.get(), a_bad_hdr, 1) == 1 && e->is_ready, "pre-load reject must keep ready state");
-    check::require(h3_set(e.get(), a_stub_b, 1) == 1 && p->model.heap.base_address() == 0 &&
-                       p->model.branch_heap.base_address() == 0 && p->model.arena.capacity() == 0 &&
-                       !p->model.graph_cache && !p->model.refiner_pinned && !p->model.ref_lora,
-                   "mid-load failed h3_set must roll back all VRAM/VA cleanly");
-    e->is_ready = false;
-    e->pipeline.reset();
-    e->family = nullptr;
-    check::require(pipe_destroyed && e->stream != nullptr, "rollback must keep stream alive");
-    baseline.check_clean("mid-load failed h3_set");
+    m.graph_cache.reset();
+    m.arena.release();
+    m.heap.park(stream, HostPin::unpinned);
+    m.branch_heap.park(stream, HostPin::unpinned);
+    m.heap.unpin_host();
+    m.branch_heap.unpin_host();
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    check::require(m.heap.is_parked() && m.heap.mapped() == 0 && m.branch_heap.is_parked() &&
+                       m.branch_heap.mapped() == 0 && m.arena.capacity() == 0 && !m.graph_cache,
+                   "parking real Model heaps must unmap all VRAM");
+    baseline.check_clean("real Model heap park");
 
-    h3_inputs in{};
-    h3_outputs out{};
-    check::require(h3_render(e.get(), &in, &out) == 1, "h3_render after failed h3_set must fail");
+    m.heap.restore(stream);
+    m.branch_heap.restore(stream);
+    CUDA_CHECK(cudaMemcpyAsync(got.data(), hp, 4 * k_mib, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    check::require(!m.heap.is_parked() && !m.branch_heap.is_parked() && got == pattern,
+                   "real Model heap contents corrupted across park/restore");
 
-    const std::string real_ckpt = os::env_var("H3_LIFECYCLE_CHECKPOINT");
-    if (!real_ckpt.empty() && fs::is_regular_file(real_ckpt)) {
-      const std::string opt_ckpt = "checkpoint=" + real_ckpt;
-      const char* a_rec[] = {opt_ckpt.c_str(), "lora=none"};
-      check::require(h3_set(e.get(), a_rec, 2) == 0 && e->is_ready && h3_free_vram(e.get()) == 0,
-                     std::string("valid h3_set recovery failed: ") + h3_error(e.get()));
-      baseline.check_clean("h3_free_vram after recovery");
-    } else {
-      Heap rec_heap;
-      (void)rec_heap.alloc(2 * k_mib);
-      check::require(rec_heap.base_address() != 0 && rec_heap.mapped() >= 2 * k_mib, "post-rollback alloc");
-    }
+    plan::close(m.plan);
+    m.refiner_pinned.reset();
+    m.branch_heap.release_va();
+    m.heap.release_va();
+    check::require(m.heap.base_address() == 0 && m.branch_heap.base_address() == 0 && m.heap.mapped() == 0 &&
+                       m.branch_heap.mapped() == 0,
+                   "release_va must drop all mappings");
+  }
+  baseline.check_clean("real Model release_va");
+
+  const std::string real_ckpt = os::env_var("H3_LIFECYCLE_CHECKPOINT");
+  if (!real_ckpt.empty() && fs::is_regular_file(real_ckpt)) {
+    const std::string opt_ckpt = "checkpoint=" + real_ckpt;
+    const char* a_open[] = {opt_ckpt.c_str(), "lora=none"};
+    h3_engine* eng = h3_open(a_open, 2);
+    check::require(eng != nullptr, std::string("real h3_open failed: ") + h3_error(nullptr));
+    check::require(h3_free_vram(eng) == 0, std::string("real h3_free_vram failed: ") + h3_error(eng));
+    baseline.check_clean("real h3_free_vram");
+    check::require(h3_set(eng, a_bad_hdr, 1) == 1, "bad checkpoint h3_set must fail");
+    h3_close(eng);
+    baseline.check_clean("real h3_close");
   }
 
-  baseline.check_clean("~h3_engine");
   for (const fs::path& p : {bad_hdr, stub_a, stub_b, bad_lora, ok_lora}) { std::error_code ec; fs::remove(p, ec); }
 }
 

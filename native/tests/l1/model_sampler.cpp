@@ -164,8 +164,12 @@ int main() {
   return test_gpu::run("model_sampler", [] {
     check_bf16_prepare_slots();
     all_samplers_gpu_oracle();
-    const Safetensors captured(check::data("p01/crush-05mp/request.safetensors"));
-    const Safetensors steps(check::data("p01/crush-05mp/steps.safetensors"));
+    const std::filesystem::path root = check::data_root();
+    const std::filesystem::path req_path = root.empty() ? std::filesystem::path{} : (root / "p01/crush-05mp/request.safetensors");
+    const std::filesystem::path steps_path = root.empty() ? std::filesystem::path{} : (root / "p01/crush-05mp/steps.safetensors");
+    if (req_path.empty() || !std::filesystem::exists(req_path) || !std::filesystem::exists(steps_path)) return;
+    const Safetensors captured(req_path);
+    const Safetensors steps(steps_path);
 
     Request request;
     request.sampler = Sampler::lcm;

@@ -42,7 +42,10 @@ int main() {
 
     check::require(facts.cc == major * 10 + minor, "cc matches compute_cap");
     check::require(facts.has_fp8 == (facts.cc >= 89), "has_fp8 is cc >= 8.9");
+    check::require(facts.has_fp4 == (facts.cc >= 120), "has_fp4 is cc >= 12.0");
     check::require(facts.vram <= total && facts.vram > total / 100 * 95, "vram matches memory.total within the driver reserve");
     check::require(facts.sms > 0 && facts.l2 > 0 && facts.smem_per_sm > 0 && facts.smem > 0, "every size is filled");
+    check::require(!check::error_of([] { (void)gpu::read(-1); }).empty(), "gpu::read(-1) must throw");
+    check::require(!check::error_of([] { (void)gpu::read(999); }).empty(), "gpu::read(999) must throw");
   });
 }

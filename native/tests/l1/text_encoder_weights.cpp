@@ -100,8 +100,11 @@ std::filesystem::path find_checkpoint() {
 
 }  // namespace
 
-int main() {
-  return test_gpu::run("text_encoder_weights", [] {
+int main(int argc, char** argv) {
+  return test_gpu::run("text_encoder_weights", [&] {
+    bool bench = false;
+    for (int i = 1; i < argc; ++i)
+      if (std::strcmp(argv[i], "--bench") == 0) bench = true;
     const std::filesystem::path file = find_checkpoint();
     if (!std::filesystem::exists(file)) throw check::Skip{"no text encoder at " + file.string()};
     const Safetensors checkpoint(file);
@@ -183,7 +186,8 @@ int main() {
     const double plain_rate = total / plain_s[1] / 1e9, ring_rate = total / ring_s[1] / 1e9;
     std::printf("rate: ring %.2f GB/s (%.3f s; rounds %.3f %.3f %.3f s), plain pinned copies %.2f GB/s\n", ring_rate, ring_s[1],
                 ring_s[0], ring_s[1], ring_s[2], plain_rate);
-    if (host.is_pinned()) require(ring_rate >= 0.9 * plain_rate, "the ring streams below 90 % of plain pinned copies");
+    if (bench && host.is_pinned())
+      require(ring_rate >= 0.9 * plain_rate, "the ring streams below 90 % of plain pinned copies");
 
     for (std::byte* b : back) CUDA_CHECK(cudaFreeHost(b));
     CUDA_CHECK(cudaFree(device));

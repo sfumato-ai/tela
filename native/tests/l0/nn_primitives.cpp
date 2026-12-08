@@ -267,21 +267,98 @@ void test_norms_and_adds(Rng& rng, cudaStream_t stream) {
   check_out(nn::Tensor<__nv_bfloat16>{d_h.ptr, R, C}, gate_ref, 2e-2, "nn::add_gated broadcast");
 }
 
+std::vector<double> int4_effective_weight_f64(const test_gpu::Int4HostWeight& hw) {
+  const int n = hw.n, k = hw.k, grp = hw.grp, groups = k / grp;
+  std::vector<double> out(sz(n, k), 0.0), blk(sz(grp));
+  for (int row = 0; row < n; ++row) {
+    const std::uint8_t* qw_row = hw.q_weight.data() + sz(row, k / 2);
+    const __half* sw_row = hw.w_scale_nk.data() + sz(row, groups);
+    for (int g = 0; g < groups; ++g) {
+      const double sf = scalar_f64(sw_row[g]);
+      for (int j = 0; j < grp; ++j) {
+        const int col = g * grp + j;
+        blk[sz(j)] = double(test_gpu::unpack_s4(qw_row[col >> 1], col & 1)) * sf;
+      }
+      test_gpu::hadamard_f64(blk.data(), grp);
+      for (int j = 0; j < grp; ++j) out[sz(row, k) + sz(g * grp + j)] = blk[sz(j)];
+    }
+    for (int r = 0; r < hw.rank; ++r) {
+      const double u = scalar_f64(hw.lora_up[sz(row, hw.rank) + sz(r)]);
+      for (int c = 0; c < k; ++c) out[sz(row, k) + sz(c)] += u * scalar_f64(hw.lora_down[sz(r, k) + sz(c)]);
+    }
+    for (int c = 0; c < k; ++c) out[sz(row, k) + sz(c)] /= scalar_f64(hw.smooth_scale[sz(c)]);
+  }
+  return out;
+}
+
+std::vector<double> adanorm_ref_f64(const std::vector<double>& x, int rows, int cols,
+                                    const std::vector<__nv_bfloat16>& w_norm, float eps,
+                                    const std::vector<float>& table, int stride,
+                                    const std::vector<norm::Range>& ranges) {
+  std::vector<double> out(sz(rows, cols));
+  for (int r = 0; r < rows; ++r) {
+    const int mod = test_gpu::find_mod_host(ranges, r);
+    const float* sh = table.data() + sz(mod, stride);
+    const float* sc = sh + cols;
+    double ss = 0.0;
+    for (int c = 0; c < cols; ++c) ss += x[sz(r, cols) + sz(c)] * x[sz(r, cols) + sz(c)];
+    const double inv = 1.0 / std::sqrt(ss / double(cols) + double(eps));
+    for (int c = 0; c < cols; ++c)
+      out[sz(r, cols) + sz(c)] =
+          x[sz(r, cols) + sz(c)] * inv * scalar_f64(w_norm[sz(c)]) * (1.0 + double(sc[c])) + double(sh[c]);
+  }
+  return out;
+}
+
+std::vector<double> block_ref_f64(const std::vector<__nv_bfloat16>& h_init, int rows, int h_dim, int f_dim,
+                                  const std::vector<__nv_bfloat16>& w_norm, float eps,
+                                  const std::vector<float>& table, const std::vector<norm::Range>& ranges,
+                                  const std::vector<double>& w_lin, const std::vector<double>& w_fc1,
+                                  const std::vector<double>& w_fc2) {
+  const int stride = 6 * h_dim;
+  std::vector<double> h(sz(rows, h_dim));
+  for (std::size_t i = 0; i < h.size(); ++i) h[i] = scalar_f64(h_init[i]);
+  const auto n1 = adanorm_ref_f64(h, rows, h_dim, w_norm, eps, table, stride, ranges);
+  const auto y = test_gpu::gemm_ref_f64(n1.data(), w_lin.data(), rows, h_dim, h_dim);
+  const auto y2 = test_gpu::gemm_ref_f64(y.data(), w_lin.data(), rows, h_dim, h_dim);
+  for (int r = 0; r < rows; ++r) {
+    const float* g = table.data() + sz(test_gpu::find_mod_host(ranges, r), stride) + 2 * h_dim;
+    for (int c = 0; c < h_dim; ++c) h[sz(r, h_dim) + sz(c)] += y2[sz(r, h_dim) + sz(c)] * double(g[c]);
+  }
+  const auto n2 = adanorm_ref_f64(h, rows, h_dim, w_norm, eps, table, stride, ranges);
+  const auto fc1 = test_gpu::gemm_ref_f64(n2.data(), w_fc1.data(), rows, 2 * f_dim, h_dim);
+  std::vector<double> act(sz(rows, f_dim));
+  for (int r = 0; r < rows; ++r)
+    for (int c = 0; c < f_dim; ++c)
+      act[sz(r, f_dim) + sz(c)] =
+          test_gpu::silu(fc1[sz(r, 2 * f_dim) + sz(c)]) * fc1[sz(r, 2 * f_dim) + sz(f_dim + c)];
+  const auto fc2 = test_gpu::gemm_ref_f64(act.data(), w_fc2.data(), rows, h_dim, f_dim);
+  for (int r = 0; r < rows; ++r) {
+    const float* g = table.data() + sz(test_gpu::find_mod_host(ranges, r), stride) + 2 * h_dim;
+    for (int c = 0; c < h_dim; ++c) h[sz(r, h_dim) + sz(c)] += fc2[sz(r, h_dim) + sz(c)] * double(g[c]);
+  }
+  return h;
+}
+
 void test_linear_mlp_hooks_and_formats(Rng& rng, cudaStream_t stream) {
   constexpr int R = 48, H = 256, F = 512;
   constexpr float eps = 1e-5f;
 
   const auto h_host = rand_bf16(rng, sz(R, H), 0.4);
-  const DeviceBuf<__nv_bfloat16> d_wnorm(rand_bf16(rng, H, 0.9));
-  const DeviceBuf<float> d_table(rand_f32(rng, sz(2, 6 * H), 0.15));
-  const DeviceBuf<norm::Range> d_ranges(std::vector<norm::Range>{{0, 20, 0}, {20, R, 1}});
+  const auto wn_host = rand_bf16(rng, H, 0.9);
+  const auto tbl_host = rand_f32(rng, sz(2, 6 * H), 0.15);
+  const std::vector<norm::Range> ranges_host{{0, 20, 0}, {20, R, 1}};
+  const DeviceBuf<__nv_bfloat16> d_wnorm(wn_host);
+  const DeviceBuf<float> d_table(tbl_host);
+  const DeviceBuf<norm::Range> d_ranges(ranges_host);
 
   nn::AdaNorm ada{d_wnorm.ptr, eps, d_table.ptr, d_table.ptr + H, 6 * H, d_ranges.ptr, 2, false, std::nullopt};
   nn::RmsNorm<__nv_bfloat16> rms{d_wnorm.ptr, eps};
 
   auto check_format = [&](linear::Format fmt, linear::Path path, const linear::Weight& w_lin,
                           const linear::Weight& w_fc1, const linear::Weight& w_fc2, int fused_chunk,
-                          const char* label) {
+                          const std::vector<double>& ref_w1, const std::vector<double>& ref_fc1,
+                          const std::vector<double>& ref_fc2, double rel_bar, const char* label) {
     nn::Linear lin{.w = w_lin, .format = fmt, .path = path, .chunk_rows = 24};
     nn::Mlp mlp{.fc1 = {.w = w_fc1, .format = fmt, .path = path, .chunk_rows = 24},
                 .fc2 = {.w = w_fc2, .format = fmt, .path = path, .chunk_rows = 24},
@@ -308,35 +385,71 @@ void test_linear_mlp_hooks_and_formats(Rng& rng, cudaStream_t stream) {
     run_block(c, d_h.ptr);
     const auto out_h = d_h.download(stream);
     require(c.total_bytes() == ws_bytes, std::string(label) + ": Ctx::over peak != Ctx::measure peak");
-    for (const auto& v : out_h)
-      require(std::isfinite(__bfloat162float(v)), std::string(label) + ": non-finite output");
+    const auto ref = block_ref_f64(h_host, R, H, F, wn_host, eps, tbl_host, ranges_host, ref_w1, ref_fc1, ref_fc2);
+    const auto p = compare_parity(out_h.data(), ref.data(), ref.size(), true);
+    require(p.rel_l2 <= rel_bar && p.rms_ratio >= 0.95 && p.rms_ratio <= 1.05,
+            std::string(label) + ": FP64 oracle mismatch rel_l2=" + std::to_string(p.rel_l2) +
+                " rms_ratio=" + std::to_string(p.rms_ratio));
   };
 
   {
-    const DeviceBuf<__nv_bfloat16> b1(rand_bf16(rng, sz(H, H), 0.1));
-    const DeviceBuf<__nv_bfloat16> bfc1(rand_bf16(rng, sz(2 * F, H), 0.1));
-    const DeviceBuf<__nv_bfloat16> bfc2(rand_bf16(rng, sz(H, F), 0.1));
+    const auto h_b1 = rand_bf16(rng, sz(H, H), 0.1);
+    const auto h_bfc1 = rand_bf16(rng, sz(2 * F, H), 0.1);
+    const auto h_bfc2 = rand_bf16(rng, sz(H, F), 0.1);
+    const DeviceBuf<__nv_bfloat16> b1(h_b1), bfc1(h_bfc1), bfc2(h_bfc2);
     linear::Weight w1{.codes = b1.ptr, .rows = H, .cols = H};
     linear::Weight wf1{.codes = bfc1.ptr, .rows = 2 * F, .cols = H};
     linear::Weight wf2{.codes = bfc2.ptr, .rows = H, .cols = F};
-    check_format(linear::Format::bf16, linear::Path::base, w1, wf1, wf2, 0, "BF16");
+    const auto w1_64 = test_gpu::to_f64(h_b1.data(), h_b1.size());
+    const auto wf1_64 = test_gpu::to_f64(h_bfc1.data(), h_bfc1.size());
+    const auto wf2_64 = test_gpu::to_f64(h_bfc2.data(), h_bfc2.size());
+    check_format(linear::Format::bf16, linear::Path::base, w1, wf1, wf2, 0, w1_64, wf1_64, wf2_64, 1.5e-2, "BF16");
 
     Arena a;
     a.resize(2 << 20);
     DeviceBuf<__nv_bfloat16> dh(h_host);
     nn::Ctx c = nn::Ctx::over(a.at(0), a.capacity(), stream);
+    std::vector<double> h_ref(sz(R, H));
+    for (std::size_t i = 0; i < h_ref.size(); ++i) h_ref[i] = scalar_f64(h_host[i]);
     for (auto act : {nn::Activation::gelu_tanh, nn::Activation::gelu_exact, nn::Activation::silu}) {
       nn::Mlp m{.fc1 = {.w = w1, .chunk_rows = 24}, .fc2 = {.w = w1, .chunk_rows = 24}, .act = act, .chunk_rows = 24};
       m.add_to(c, rms, {dh.ptr, R, H});
+      std::vector<double> normed(sz(R, H));
+      for (int r = 0; r < R; ++r) {
+        double ss = 0.0;
+        for (int col = 0; col < H; ++col) ss += h_ref[sz(r, H) + sz(col)] * h_ref[sz(r, H) + sz(col)];
+        const double inv = 1.0 / std::sqrt(ss / double(H) + double(eps));
+        for (int col = 0; col < H; ++col)
+          normed[sz(r, H) + sz(col)] = h_ref[sz(r, H) + sz(col)] * inv * scalar_f64(wn_host[sz(col)]);
+      }
+      auto mid = test_gpu::gemm_ref_f64(normed.data(), w1_64.data(), R, H, H);
+      for (double& v : mid) {
+        if (act == nn::Activation::gelu_tanh)
+          v = 0.5 * v * (1.0 + std::tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)));
+        else if (act == nn::Activation::gelu_exact)
+          v = 0.5 * v * (1.0 + std::erf(v * 0.7071067811865475));
+        else
+          v = test_gpu::silu(v);
+      }
+      const auto delta = test_gpu::gemm_ref_f64(mid.data(), w1_64.data(), R, H, H);
+      for (std::size_t i = 0; i < h_ref.size(); ++i) h_ref[i] += delta[i];
     }
-    for (const auto& v : dh.download(stream)) require(std::isfinite(__bfloat162float(v)), "gelu/silu finite");
+    const auto p_act = compare_parity(dh.download(stream).data(), h_ref.data(), h_ref.size(), true);
+    require(p_act.rel_l2 <= 1.5e-2 && p_act.rms_ratio >= 0.97 && p_act.rms_ratio <= 1.03,
+            "nn::Mlp GELU/SiLU FP64 oracle mismatch: rel_l2=" + std::to_string(p_act.rel_l2));
   }
 
   {
-    const Int8DeviceWeight w1(rand_f32(rng, sz(H, H), 0.1), H, H);
-    const Int8DeviceWeight wf1(rand_f32(rng, sz(2 * F, H), 0.1), 2 * F, H);
-    const Int8DeviceWeight wf2(rand_f32(rng, sz(H, F), 0.1), H, F);
-    check_format(linear::Format::int8, linear::Path::base, w1.view, wf1.view, wf2.view, 32, "INT8");
+    const auto f_w1 = rand_f32(rng, sz(H, H), 0.1);
+    const auto f_wf1 = rand_f32(rng, sz(2 * F, H), 0.1);
+    const auto f_wf2 = rand_f32(rng, sz(H, F), 0.1);
+    const Int8DeviceWeight w1(f_w1, H, H);
+    const Int8DeviceWeight wf1(f_wf1, 2 * F, H);
+    const Int8DeviceWeight wf2(f_wf2, H, F);
+    const std::vector<double> w1_64(f_w1.begin(), f_w1.end()), wf1_64(f_wf1.begin(), f_wf1.end()),
+        wf2_64(f_wf2.begin(), f_wf2.end());
+    check_format(linear::Format::int8, linear::Path::base, w1.view, wf1.view, wf2.view, 32, w1_64, wf1_64, wf2_64,
+                 3.5e-2, "INT8");
 
     Arena a;
     a.resize(4 << 20);
@@ -388,20 +501,31 @@ void test_linear_mlp_hooks_and_formats(Rng& rng, cudaStream_t stream) {
     lin_i8.add_to(c2, {d_h.ptr, R, H}, nn::Gate::make({d_h2.ptr, R, H}, d_table.ptr + 2 * H));
     auto ct = lin_i8.quantize(c2, {d_h.ptr, R, H});
     lin_i8.forward_coded(c2, ct.slice(16, 16), {d_y_sub.ptr, 16, H});
-    for (const auto& v : d_y_sub.download(stream))
-      require(std::isfinite(__bfloat162float(v)), "CodedTensor::slice INT8 GEMM");
+    const auto h_after = d_h.download(stream);
+    const auto y_sub_ref = test_gpu::gemm_ref_f64(h_after.data() + sz(16, H), w1_64.data(), 16, H, H);
+    const auto p_sub = compare_parity(d_y_sub.download(stream).data(), y_sub_ref.data(), y_sub_ref.size(), true);
+    require(p_sub.rel_l2 <= 3.5e-2 && p_sub.rms_ratio >= 0.95 && p_sub.rms_ratio <= 1.05,
+            "CodedTensor::slice INT8 GEMM FP64 oracle mismatch: rel_l2=" + std::to_string(p_sub.rel_l2));
   }
 
   {
-    const Int4DeviceWeight ow1(make_int4_weight(rng, H, H, 32, 256));
-    const Int4DeviceWeight owfc1(make_int4_weight(rng, 2 * F, H, 32, 256));
-    const Int4DeviceWeight owfc2(make_int4_weight(rng, H, F, 32, 256));
-    check_format(linear::Format::int4, linear::Path::base, ow1.view, owfc1.view, owfc2.view, 32, "W4A4-g256-r32");
-    check_format(linear::Format::int4, linear::Path::w4a8, ow1.view, owfc1.view, owfc2.view, 32, "W4A8-g256-r32");
+    const auto hw1 = make_int4_weight(rng, H, H, 32, 256);
+    const auto hwfc1 = make_int4_weight(rng, 2 * F, H, 32, 256);
+    const auto hwfc2 = make_int4_weight(rng, H, F, 32, 256);
+    const Int4DeviceWeight ow1(hw1), owfc1(hwfc1), owfc2(hwfc2);
+    const auto r_w1 = int4_effective_weight_f64(hw1);
+    const auto r_fc1 = int4_effective_weight_f64(hwfc1);
+    const auto r_fc2 = int4_effective_weight_f64(hwfc2);
+    check_format(linear::Format::int4, linear::Path::base, ow1.view, owfc1.view, owfc2.view, 32, r_w1, r_fc1, r_fc2,
+                 2.0e-1, "W4A4-g256-r32");
+    check_format(linear::Format::int4, linear::Path::w4a8, ow1.view, owfc1.view, owfc2.view, 32, r_w1, r_fc1, r_fc2,
+                 5.0e-2, "W4A8-g256-r32");
 
-    Int4DeviceWeight ow_r0(make_int4_weight(rng, H, H, 0, 256));
+    const auto hw_r0 = make_int4_weight(rng, H, H, 0, 256);
+    Int4DeviceWeight ow_r0(hw_r0);
     ow_r0.view.lora_down = nullptr;
-    check_format(linear::Format::int4, linear::Path::base, ow_r0.view, owfc1.view, owfc2.view, 32, "W4A4-r0");
+    check_format(linear::Format::int4, linear::Path::base, ow_r0.view, owfc1.view, owfc2.view, 32,
+                 int4_effective_weight_f64(hw_r0), r_fc1, r_fc2, 2.0e-1, "W4A4-r0");
   }
 }
 
@@ -409,8 +533,10 @@ void test_flash_and_cuda_graph(Rng& rng, cudaStream_t stream) {
   constexpr int R = 32, H = 256, F = 512, QH = 4, KVH = 4, HD = 64;
   constexpr float eps = 1e-5f;
 
-  const DeviceBuf<__nv_bfloat16> d_qkv(rand_bf16(rng, sz(R, (QH + 2 * KVH) * HD), 0.3));
-  const DeviceBuf<__nv_bfloat16> d_qn(rand_bf16(rng, HD, 1.0)), d_kn(rand_bf16(rng, HD, 1.0));
+  const auto qkv_host = rand_bf16(rng, sz(R, (QH + 2 * KVH) * HD), 0.3);
+  const auto qn_host = rand_bf16(rng, HD, 1.0), kn_host = rand_bf16(rng, HD, 1.0);
+  const DeviceBuf<__nv_bfloat16> d_qkv(qkv_host);
+  const DeviceBuf<__nv_bfloat16> d_qn(qn_host), d_kn(kn_host);
   DeviceBuf<__nv_bfloat16> d_out(sz(R, QH * HD));
 
   nn::Ctx mc_f = nn::Ctx::measure();
@@ -423,7 +549,51 @@ void test_flash_and_cuda_graph(Rng& rng, cudaStream_t stream) {
   nn::attend(cf, nn::packed_qkv({d_qkv.ptr, R, (QH + 2 * KVH) * HD}, {d_out.ptr, R, QH * HD}, QH, KVH, HD)
                      .full()
                      .qk_norm(d_qn.ptr, d_kn.ptr, eps));
-  for (const auto& v : d_out.download(stream)) require(std::isfinite(__bfloat162float(v)), "nn::attend finite");
+  const auto out_got = d_out.download(stream);
+  std::vector<double> q_ref(sz(R, QH * HD)), k_ref(sz(R, KVH * HD)), v_ref(sz(R, KVH * HD));
+  const int row_stride = (QH + 2 * KVH) * HD;
+  auto norm_head = [&](const __nv_bfloat16* src, const std::vector<__nv_bfloat16>& w, double* dst) {
+    double ss = 0.0;
+    for (int d = 0; d < HD; ++d) ss += scalar_f64(src[d]) * scalar_f64(src[d]);
+    const double inv = 1.0 / std::sqrt(ss / double(HD) + double(eps));
+    for (int d = 0; d < HD; ++d) dst[d] = scalar_f64(src[d]) * inv * scalar_f64(w[sz(d)]);
+  };
+  for (int r = 0; r < R; ++r) {
+    const __nv_bfloat16* row = qkv_host.data() + sz(r, row_stride);
+    for (int h = 0; h < QH; ++h) norm_head(row + sz(h, HD), qn_host, q_ref.data() + sz(r, QH * HD) + sz(h, HD));
+    for (int h = 0; h < KVH; ++h) {
+      norm_head(row + sz(QH + h, HD), kn_host, k_ref.data() + sz(r, KVH * HD) + sz(h, HD));
+      for (int d = 0; d < HD; ++d)
+        v_ref[sz(r, KVH * HD) + sz(h, HD) + sz(d)] = scalar_f64(row[sz(QH + KVH + h, HD) + sz(d)]);
+    }
+  }
+  std::vector<double> attn_ref(sz(R, QH * HD), 0.0);
+  const double scale = 1.0 / std::sqrt(double(HD));
+  for (int h = 0; h < QH; ++h) {
+    for (int qi = 0; qi < R; ++qi) {
+      double scores[R], mx = -1e300;
+      for (int ki = 0; ki < R; ++ki) {
+        double dot = 0.0;
+        for (int d = 0; d < HD; ++d)
+          dot += q_ref[sz(qi, QH * HD) + sz(h, HD) + sz(d)] * k_ref[sz(ki, KVH * HD) + sz(h, HD) + sz(d)];
+        scores[ki] = dot * scale;
+        mx = std::max(mx, scores[ki]);
+      }
+      double den = 0.0;
+      for (int ki = 0; ki < R; ++ki) {
+        scores[ki] = std::exp(scores[ki] - mx);
+        den += scores[ki];
+      }
+      for (int ki = 0; ki < R; ++ki) {
+        const double w = scores[ki] / den;
+        for (int d = 0; d < HD; ++d)
+          attn_ref[sz(qi, QH * HD) + sz(h, HD) + sz(d)] += w * v_ref[sz(ki, KVH * HD) + sz(h, HD) + sz(d)];
+      }
+    }
+  }
+  const auto p_attn = compare_parity(out_got.data(), attn_ref.data(), attn_ref.size(), true);
+  require(p_attn.rel_l2 <= 1.5e-2 && p_attn.rms_ratio >= 0.97 && p_attn.rms_ratio <= 1.03,
+          "nn::attend FP64 oracle mismatch: rel_l2=" + std::to_string(p_attn.rel_l2));
 
   const auto h_host = rand_bf16(rng, sz(R, H), 0.4);
   const DeviceBuf<__nv_bfloat16> d_wn(rand_bf16(rng, H, 0.9));

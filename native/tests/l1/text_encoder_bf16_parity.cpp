@@ -288,11 +288,13 @@ void run_synth_bf16_parity(const SynthSpec& sp, const fs::path& tok_dir, cudaStr
         *enc, {.ids = ids, .positions = pos3d, .apply_final_norm = true}, stream);
     const auto ref_3d_norm = cpu_forward(cfg, pos3d, true);
     const double cos_3d_norm = cosine_bf16_vs_f64(gpu_3d_norm, ref_3d_norm);
+    const auto p_3d_norm = test_gpu::compare_parity(gpu_3d_norm.data(), ref_3d_norm.data(), ref_3d_norm.size(), true);
 
     const auto gpu_3d_raw = te::encode(
         *enc, {.ids = ids, .positions = pos3d, .apply_final_norm = false}, stream);
     const auto ref_3d_raw = cpu_forward(cfg, pos3d, false);
     const double cos_3d_raw = cosine_bf16_vs_f64(gpu_3d_raw, ref_3d_raw);
+    const auto p_3d_raw = test_gpu::compare_parity(gpu_3d_raw.data(), ref_3d_raw.data(), ref_3d_raw.size(), true);
 
     std::vector<float> pos1d(std::size_t(3) * rows);
     for (int a = 0; a < 3; ++a)
@@ -300,12 +302,20 @@ void run_synth_bf16_parity(const SynthSpec& sp, const fs::path& tok_dir, cudaStr
     const auto gpu_1d = te::encode(*enc, {.ids = ids, .apply_final_norm = true}, stream);
     const auto ref_1d = cpu_forward(cfg, pos1d, true);
     const double cos_1d = cosine_bf16_vs_f64(gpu_1d, ref_1d);
+    const auto p_1d = test_gpu::compare_parity(gpu_1d.data(), ref_1d.data(), ref_1d.size(), true);
 
-    std::printf("  [PASS] %-14s hidden=%d q=%d kv=%d qk_norm=%d qkv_bias=%d mrope=%s | cos_3d_norm=%.6f cos_3d_raw=%.6f cos_1d=%.6f\n",
+    std::printf("  [PASS] %-14s hidden=%d q=%d kv=%d qk_norm=%d qkv_bias=%d mrope=%s | cos=%.6f/%.6f/%.6f rel_l2=%.3e/%.3e/%.3e max=%.3e/%.3e/%.3e rms=%.4f/%.4f/%.4f\n",
                 sp.name, sp.hidden, sp.q_heads, sp.kv_heads, int(sp.has_qk_norm), int(sp.has_qkv_bias),
-                sp.mrope_interleaved ? "interleaved" : "contiguous", cos_3d_norm, cos_3d_raw, cos_1d);
-    require(cos_3d_norm >= 0.9999 && cos_3d_raw >= 0.9999 && cos_1d >= 0.9999,
-            std::string(sp.name) + ": BF16 parity cosine below 0.9999");
+                sp.mrope_interleaved ? "interleaved" : "contiguous", cos_3d_norm, cos_3d_raw, cos_1d,
+                p_3d_norm.rel_l2, p_3d_raw.rel_l2, p_1d.rel_l2, p_3d_norm.max_abs, p_3d_raw.max_abs, p_1d.max_abs,
+                p_3d_norm.rms_ratio, p_3d_raw.rms_ratio, p_1d.rms_ratio);
+    auto require_parity = [&](double cos, const test_gpu::Parity& p, const char* tag) {
+      require(cos >= 0.9999 && p.rel_l2 < 5e-3 && p.max_abs < 5e-2 && p.rms_ratio >= 0.99 && p.rms_ratio <= 1.01,
+              std::string(sp.name) + " " + tag + ": BF16 parity failed");
+    };
+    require_parity(cos_3d_norm, p_3d_norm, "3d_norm");
+    require_parity(cos_3d_raw, p_3d_raw, "3d_raw");
+    require_parity(cos_1d, p_1d, "1d");
   }
   require(Pinned::total_pinned_bytes() == pins_before,
           std::string(sp.name) + ": Pinned::total_pinned_bytes() leaked after Encoder close");

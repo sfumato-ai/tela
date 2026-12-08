@@ -23,47 +23,43 @@ constexpr int heads = 56;
 constexpr float topk = 0.2f;  // the default render's share of video key tiles
 
 template <class T>
-T* upload(const TensorView& view) {
-  T* device = nullptr;
-  CUDA_CHECK(cudaMalloc(&device, view.bytes));
-  CUDA_CHECK(cudaMemcpy(device, view.data, view.bytes, cudaMemcpyHostToDevice));
+test_gpu::DeviceBuf<T> upload(const TensorView& view) {
+  test_gpu::DeviceBuf<T> device(view.bytes / sizeof(T));
+  CUDA_CHECK(cudaMemcpy(device.ptr, view.data, view.bytes, cudaMemcpyHostToDevice));
   return device;
 }
 
 struct Case {
   std::string name;
   int rows = 0, video_tokens = 0;
-  __nv_bfloat16 *q = nullptr, *k = nullptr, *v = nullptr, *out = nullptr;
-  std::int32_t *query_permutation = nullptr, *key_permutation = nullptr;
-  void* workspace = nullptr;
+  test_gpu::DeviceBuf<__nv_bfloat16> q, k, v, out;
+  test_gpu::DeviceBuf<std::int32_t> query_permutation, key_permutation;
+  test_gpu::DeviceBuf<std::byte> workspace;
 
   Case(const std::string& label, const Safetensors& file) : name(label) {
     const TensorView& shape = file.at("q");
     require(shape.shape.size() == 4 && shape.shape[2] == heads && shape.shape[3] == attn::head_dim, name + ": q is not [1, rows, 56, 128]");
     rows = int(shape.shape[1]);
     video_tokens = int(file.at("query_permutation").shape[2]);
-    q = upload<__nv_bfloat16>(shape), k = upload<__nv_bfloat16>(file.at("k")), v = upload<__nv_bfloat16>(file.at("v"));
+    q = upload<__nv_bfloat16>(shape);
+    k = upload<__nv_bfloat16>(file.at("k"));
+    v = upload<__nv_bfloat16>(file.at("v"));
     query_permutation = upload<std::int32_t>(file.at("query_permutation"));
     key_permutation = upload<std::int32_t>(file.at("key_permutation"));
-    CUDA_CHECK(cudaMalloc(&out, std::size_t(rows) * heads * attn::head_dim * 2));
-    CUDA_CHECK(cudaMalloc(&workspace, attn::spark_bytes(rows, heads)));
+    out = test_gpu::DeviceBuf<__nv_bfloat16>(std::size_t(rows) * heads * attn::head_dim);
+    workspace = test_gpu::DeviceBuf<std::byte>(attn::spark_bytes(rows, heads));
   }
   Case(const Case&) = delete;
-  ~Case() {
-    for (void* p : {static_cast<void*>(q), static_cast<void*>(k), static_cast<void*>(v), static_cast<void*>(out),
-                    static_cast<void*>(query_permutation), static_cast<void*>(key_permutation), workspace})
-      cudaFree(p);
-  }
 
   attn::Source source() const {
-    return {.q = q, .k = k, .v = v, .row_stride = 1LL * heads * attn::head_dim, .head_stride = attn::head_dim,
+    return {.q = q.ptr, .k = k.ptr, .v = v.ptr, .row_stride = 1LL * heads * attn::head_dim, .head_stride = attn::head_dim,
             .input = attn::Input::normed, .queries = rows};
   }
   attn::SparkArgs args() const {
     return {.rows = rows, .heads = heads, .video_tokens = video_tokens, .topk = topk,
-            .query_permutation = query_permutation, .key_permutation = key_permutation};
+            .query_permutation = query_permutation.ptr, .key_permutation = key_permutation.ptr};
   }
-  void run() const { attn::spark::attend(source(), args(), workspace, out, nullptr); }
+  void run() const { attn::spark::attend(source(), args(), workspace.ptr, out.ptr, nullptr); }
 };
 
 float bf16_value(std::uint16_t bits) {
@@ -87,7 +83,7 @@ CompareStats compare(const Case& c, const Safetensors& file) {
   require(want.bytes == std::size_t(c.rows) * heads * attn::head_dim * 2, c.name + ": attn_core has another size than q");
   CompareStats st;
   st.got.resize(want.bytes / 2);
-  CUDA_CHECK(cudaMemcpy(st.got.data(), c.out, want.bytes, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(st.got.data(), c.out.ptr, want.bytes, cudaMemcpyDeviceToHost));
   const auto* ref = reinterpret_cast<const std::uint16_t*>(want.data);
   std::size_t first = st.got.size();
   double err_sq = 0.0, ref_sq = 0.0;
@@ -164,23 +160,17 @@ int main() {
     };
     const auto hq = permute_to_engine(f0.at("q")), hk = permute_to_engine(f0.at("k")), hv = permute_to_engine(f0.at("v"));
     const std::size_t bytes = hq.size() * 2;
-    __nv_bfloat16 *dq = nullptr, *dk = nullptr, *dv = nullptr, *dout = nullptr;
-    std::int32_t* dorder = nullptr;
-    CUDA_CHECK(cudaMalloc(&dq, bytes));
-    CUDA_CHECK(cudaMalloc(&dk, bytes));
-    CUDA_CHECK(cudaMalloc(&dv, bytes));
-    CUDA_CHECK(cudaMalloc(&dout, bytes));
-    CUDA_CHECK(cudaMalloc(&dorder, h_order.size() * sizeof(std::int32_t)));
-    CUDA_CHECK(cudaMemcpy(dq, hq.data(), bytes, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(dk, hk.data(), bytes, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(dv, hv.data(), bytes, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(dorder, h_order.data(), h_order.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice));
-    attn::Source src_eng{.q = dq, .k = dk, .v = dv, .row_stride = 1LL * heads * attn::head_dim,
+    test_gpu::DeviceBuf<__nv_bfloat16> dq(hq.size()), dk(hk.size()), dv(hv.size()), dout(hq.size());
+    test_gpu::DeviceBuf<std::int32_t> dorder(h_order);
+    CUDA_CHECK(cudaMemcpy(dq.ptr, hq.data(), bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dk.ptr, hk.data(), bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dv.ptr, hv.data(), bytes, cudaMemcpyHostToDevice));
+    attn::Source src_eng{.q = dq.ptr, .k = dk.ptr, .v = dv.ptr, .row_stride = 1LL * heads * attn::head_dim,
                          .head_stride = attn::head_dim, .input = attn::Input::normed, .queries = rows};
-    attn::spark::run_spark_ordered(src_eng, c0.args(), dorder, c0.workspace, dout, nullptr);
+    attn::spark::run_spark_ordered(src_eng, c0.args(), dorder.ptr, c0.workspace.ptr, dout.ptr, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
     std::vector<std::uint16_t> got(hq.size());
-    CUDA_CHECK(cudaMemcpy(got.data(), dout, bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got.data(), dout.ptr, bytes, cudaMemcpyDeviceToHost));
     const auto* ref = s2_b0_self.data();
     std::size_t order_diff = 0;
     for (int h = 0; h < heads; ++h)
@@ -193,11 +183,11 @@ int main() {
       }
     const std::uint16_t sentinel = 0xBEEFu;
     std::vector<std::uint16_t> init_out(hq.size(), sentinel);
-    CUDA_CHECK(cudaMemcpy(dout, init_out.data(), bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dout.ptr, init_out.data(), bytes, cudaMemcpyHostToDevice));
     src_eng.queries = active;
-    attn::spark::run_spark_ordered(src_eng, c0.args(), dorder, c0.workspace, dout, nullptr);
+    attn::spark::run_spark_ordered(src_eng, c0.args(), dorder.ptr, c0.workspace.ptr, dout.ptr, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMemcpy(got.data(), dout, bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got.data(), dout.ptr, bytes, cudaMemcpyDeviceToHost));
     std::size_t partial_diff = 0, sentinel_diff = 0;
     for (int h = 0; h < heads; ++h) {
       for (int s = 0; s < active; ++s) {
@@ -213,9 +203,6 @@ int main() {
           if (got[g_off + d] != sentinel) ++sentinel_diff;
       }
     }
-    for (void* ptr : {static_cast<void*>(dq), static_cast<void*>(dk), static_cast<void*>(dv), static_cast<void*>(dout),
-                      static_cast<void*>(dorder)})
-      cudaFree(ptr);
     std::printf("spark_s2_b0_ordered: order_diff %zu, partial_diff %zu, sentinel_diff %zu\n",
                 order_diff, partial_diff, sentinel_diff);
     if (order_diff + partial_diff + sentinel_diff) ++over_bar;

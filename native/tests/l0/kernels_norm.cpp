@@ -15,9 +15,10 @@ namespace {
 
 using namespace h3;
 using check::require;
+using test_gpu::DeviceBuf;
 using bf16 = __nv_bfloat16;
 
-constexpr int width = 5376;
+constexpr int k_default_width = 5376;
 constexpr float eps = 1e-5f;
 constexpr double floor_margin = 1.02;  // FP32 arithmetic flips a few BF16 roundings; the rest is the floor
 constexpr std::uint64_t locked_hash = 0xa555cc8d74b6d5b7ull;  // the outputs of the build that cleared this file's checks, written down on purpose
@@ -42,18 +43,8 @@ void lock(const std::vector<T>& values) {
 }
 
 template <class T>
-T* upload(const std::vector<T>& host) {
-  T* device = nullptr;
-  CUDA_CHECK(cudaMalloc(&device, host.size() * sizeof(T)));
-  CUDA_CHECK(cudaMemcpy(device, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice));
-  return device;
-}
-
-template <class T>
-std::vector<T> download(const T* device, std::size_t first, std::size_t count) {
-  std::vector<T> host(count);
-  CUDA_CHECK(cudaMemcpy(host.data(), device + first, count * sizeof(T), cudaMemcpyDeviceToHost));
-  return host;
+std::vector<T> download_slice(const DeviceBuf<T>& device, std::size_t first, std::size_t count) {
+  return test_gpu::download_vec<T>(device.ptr + first, count);
 }
 
 double rounded(double value) { return double(__bfloat162float(__float2bfloat16_rn(float(value)))); }
@@ -70,10 +61,10 @@ struct Error {
   }
 };
 
-std::vector<bf16> bf16_values(Random& random, std::size_t count, float scale, bool is_outlier) {
+std::vector<bf16> bf16_values(Random& random, std::size_t count, float scale, bool is_outlier, int w = k_default_width) {
   std::vector<bf16> out(count);
   for (std::size_t i = 0; i < count; ++i) {
-    const float big = is_outlier && (i % width) % 97 == 0 ? 40.f : 1.f;
+    const float big = is_outlier && (i % w) % 97 == 0 ? 40.f : 1.f;
     out[i] = __float2bfloat16_rn(random.uniform() * scale * big);
   }
   return out;
@@ -85,18 +76,17 @@ std::vector<float> float_values(Random& random, std::size_t count, float scale) 
   return out;
 }
 
-void check_project(int n, int outputs, std::uint64_t seed) {
+void check_project(int n, int outputs, std::uint64_t seed, bool do_lock = true) {
   Random random{seed};
   const std::vector<float> curve = float_values(random, std::size_t(n) * 8, 1.f), bias = float_values(random, outputs, 1.f);
   const std::vector<bf16> w = bf16_values(random, std::size_t(outputs) * 8, 1.f, false);
-  float *d_curve = upload(curve), *d_bias = upload(bias);
-  bf16* d_w = upload(w);
-  float* d_out = nullptr;
-  CUDA_CHECK(cudaMalloc(&d_out, std::size_t(n) * outputs * sizeof(float)));
-  norm::project_adaln(d_curve, n, d_w, d_bias, outputs, d_out, nullptr);
+  const DeviceBuf<float> d_curve(curve), d_bias(bias);
+  const DeviceBuf<bf16> d_w(w);
+  DeviceBuf<float> d_out(std::size_t(n) * outputs);
+  norm::project_adaln(d_curve.ptr, n, d_w.ptr, d_bias.ptr, outputs, d_out.ptr, nullptr);
   CUDA_CHECK(cudaDeviceSynchronize());
-  const std::vector<float> got = download(d_out, 0, std::size_t(n) * outputs);
-  lock(got);
+  const std::vector<float> got = d_out.download();
+  if (do_lock) lock(got);
   Error error;
   for (int r = 0; r < n; ++r)
     for (int o = 0; o < outputs; ++o) {
@@ -105,7 +95,6 @@ void check_project(int n, int outputs, std::uint64_t seed) {
       error.add(got[std::size_t(r) * outputs + o], want, double(float(want)));
     }
   error.require_floor("project_adaln n=" + std::to_string(n) + " outputs=" + std::to_string(outputs), floor_margin);
-  for (void* p : {static_cast<void*>(d_curve), static_cast<void*>(d_w), static_cast<void*>(d_bias), static_cast<void*>(d_out)}) CUDA_CHECK(cudaFree(p));
 }
 
 std::vector<norm::Range> make_ranges(Random& random, int rows, int mods) {
@@ -131,7 +120,7 @@ std::vector<int> sample(int rows, const std::vector<norm::Range>& ranges) {
   std::vector<int> picked;
   const int stride = rows <= 20000 ? 1 : 997;
   for (int r = 0; r < rows; r += stride) picked.push_back(r);
-  for (int r = 0; r < 64; ++r) picked.push_back(r), picked.push_back(rows - 1 - r);
+  for (int r = 0; r < 64 && r < rows; ++r) picked.push_back(r), picked.push_back(rows - 1 - r);
   for (const norm::Range& range : ranges)
     for (int r : {range.begin - 1, range.begin, range.end - 1, range.end})
       if (r >= 0 && r < rows) picked.push_back(r);
@@ -141,89 +130,87 @@ std::vector<int> sample(int rows, const std::vector<norm::Range>& ranges) {
 }
 
 struct Rows {
-  int rows, mods, stride;  // stride 0: one vector for every row (the refiner)
-  bool is_plain;           // zero shift and scale, gate of one
+  int rows, mods, stride;
+  bool is_plain;
   std::uint64_t seed;
+  int width = k_default_width;
+  bool do_lock = true;
 };
 
 void check_rows(const Rows& c) {
+  const int w = c.width;
   Random random{c.seed};
-  const int pattern_rows = std::min(c.rows, 4096);  // the data repeats every 4096 rows: big cases fill without a huge host copy
-  const std::vector<bf16> x = bf16_values(random, std::size_t(pattern_rows) * width, 1.f, true);
-  const std::vector<bf16> y = bf16_values(random, std::size_t(pattern_rows) * width, 3.f, true);
-  const std::vector<bf16> weight = bf16_values(random, width, 1.f, false);
-  const int table_stride = c.stride == 0 ? 0 : 6 * width;
-  std::vector<float> table = float_values(random, std::size_t(c.mods) * 6 * width, 1.5f);
+  const int pattern_rows = std::min(c.rows, 4096);
+  const std::vector<bf16> x = bf16_values(random, std::size_t(pattern_rows) * w, 1.f, true, w);
+  const std::vector<bf16> y = bf16_values(random, std::size_t(pattern_rows) * w, 3.f, true, w);
+  const std::vector<bf16> weight = bf16_values(random, w, 1.f, false, w);
+  const int table_stride = c.stride == 0 ? 0 : 6 * w;
+  std::vector<float> table = float_values(random, std::size_t(c.mods) * 6 * w, 1.5f);
   if (c.is_plain) {
-    std::fill(table.begin(), table.begin() + 2 * width, 0.f);
-    std::fill(table.begin() + 2 * width, table.begin() + 3 * width, 1.f);
+    std::fill(table.begin(), table.begin() + 2 * w, 0.f);
+    std::fill(table.begin() + 2 * w, table.begin() + 3 * w, 1.f);
   }
   const std::vector<norm::Range> ranges = c.is_plain ? std::vector<norm::Range>{{0, c.rows, 0}} : make_ranges(random, c.rows, c.mods);
   const std::vector<int> picked = sample(c.rows, ranges);
 
-  const std::size_t bytes = std::size_t(c.rows) * width * sizeof(bf16);
-  bf16 *d_x = nullptr, *d_y = nullptr, *d_out = nullptr;
-  CUDA_CHECK(cudaMalloc(&d_x, bytes)), CUDA_CHECK(cudaMalloc(&d_y, bytes)), CUDA_CHECK(cudaMalloc(&d_out, bytes));
-  CUDA_CHECK(cudaMemset(d_out, 0x7F, bytes));
+  const std::size_t elems = std::size_t(c.rows) * w;
+  DeviceBuf<bf16> d_x(elems), d_y(elems), d_out(elems);
+  d_out.fill_byte(0x7F);
   for (int r = 0; r < c.rows; r += pattern_rows) {
-    const std::size_t n = std::size_t(std::min(pattern_rows, c.rows - r)) * width;
-    CUDA_CHECK(cudaMemcpy(d_x + std::size_t(r) * width, x.data(), n * sizeof(bf16), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_y + std::size_t(r) * width, y.data(), n * sizeof(bf16), cudaMemcpyHostToDevice));
+    const std::size_t n = std::size_t(std::min(pattern_rows, c.rows - r)) * w;
+    CUDA_CHECK(cudaMemcpy(d_x.ptr + std::size_t(r) * w, x.data(), n * sizeof(bf16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_y.ptr + std::size_t(r) * w, y.data(), n * sizeof(bf16), cudaMemcpyHostToDevice));
   }
-  bf16* d_weight = upload(weight);
-  float* d_table = upload(table);
-  norm::Range* d_ranges = upload(ranges);
-  const float *shift = d_table, *scale = d_table + width, *gate = d_table + 2 * width;
+  const DeviceBuf<bf16> d_weight(weight);
+  const DeviceBuf<float> d_table(table);
+  const DeviceBuf<norm::Range> d_ranges(ranges);
+  const float *shift = d_table.ptr, *scale = d_table.ptr + w, *gate = d_table.ptr + 2 * w;
 
-  norm::modulate(d_x, d_weight, eps, shift, scale, table_stride, d_ranges, int(ranges.size()), width, d_out, nullptr);
+  norm::modulate(d_x.ptr, d_weight.ptr, eps, shift, scale, table_stride, d_ranges.ptr, int(ranges.size()), w, d_out.ptr, nullptr);
   CUDA_CHECK(cudaDeviceSynchronize());
   Error modulated, gated;
   std::vector<bf16> small_out, small_x;
   for (int row : picked) {
-    const std::vector<bf16> got = download(d_out, std::size_t(row) * width, width);
-    const bf16* in = &x[std::size_t(row % pattern_rows) * width];
+    const std::vector<bf16> got = download_slice(d_out, std::size_t(row) * w, w);
+    const bf16* in = &x[std::size_t(row % pattern_rows) * w];
     const norm::Range* range = range_of(ranges, row);
     if (!range) {
       for (const bf16& value : got) require(std::memcmp(&value, "\x7F\x7F", 2) == 0, "modulate wrote a row no range covers: row " + std::to_string(row));
       continue;
     }
     double sum = 0;
-    for (int i = 0; i < width; ++i) sum += double(__bfloat162float(in[i])) * double(__bfloat162float(in[i]));
-    const double inverse = 1.0 / std::sqrt(sum / width + double(eps));
+    for (int i = 0; i < w; ++i) sum += double(__bfloat162float(in[i])) * double(__bfloat162float(in[i]));
+    const double inverse = 1.0 / std::sqrt(sum / w + double(eps));
     const float* row_table = &table[std::size_t(range->mod) * table_stride];
-    for (int i = 0; i < width; ++i) {
-      const double want = double(__bfloat162float(in[i])) * inverse * double(__bfloat162float(weight[i])) * (1.0 + double(row_table[width + i])) + double(row_table[i]);
+    for (int i = 0; i < w; ++i) {
+      const double want = double(__bfloat162float(in[i])) * inverse * double(__bfloat162float(weight[i])) * (1.0 + double(row_table[w + i])) + double(row_table[i]);
       modulated.add(__bfloat162float(got[i]), want, rounded(want));
     }
     if (c.rows <= 20000) small_out.insert(small_out.end(), got.begin(), got.end());
   }
-  const std::string label = std::to_string(c.rows) + " rows, " + std::to_string(c.mods) + " mod" + (c.stride ? "" : ", stride 0");
+  const std::string label = std::to_string(c.rows) + "x" + std::to_string(w) + ", " + std::to_string(c.mods) + " mod" + (c.stride ? "" : ", stride 0");
   modulated.require_floor("modulate " + label, floor_margin);
-  lock(small_out);
+  if (c.do_lock) lock(small_out);
 
-  norm::gate(d_x, d_y, gate, table_stride, d_ranges, int(ranges.size()), width, nullptr);
+  norm::gate(d_x.ptr, d_y.ptr, gate, table_stride, d_ranges.ptr, int(ranges.size()), w, nullptr);
   CUDA_CHECK(cudaDeviceSynchronize());
   for (int row : picked) {
-    const std::vector<bf16> got = download(d_x, std::size_t(row) * width, width);
-    const std::size_t at = std::size_t(row % pattern_rows) * width;
+    const std::vector<bf16> got = download_slice(d_x, std::size_t(row) * w, w);
+    const std::size_t at = std::size_t(row % pattern_rows) * w;
     const norm::Range* range = range_of(ranges, row);
-    for (int i = 0; i < width; ++i) {
+    for (int i = 0; i < w; ++i) {
       if (!range) {
         require(std::memcmp(&got[i], &x[at + i], 2) == 0, "gate changed a row no range covers: row " + std::to_string(row));
         continue;
       }
       const double want = double(__bfloat162float(x[at + i])) +
-                          double(__bfloat162float(y[at + i])) * double(table[std::size_t(range->mod) * table_stride + 2 * width + i]);
+                          double(__bfloat162float(y[at + i])) * double(table[std::size_t(range->mod) * table_stride + 2 * w + i]);
       gated.add(__bfloat162float(got[i]), want, rounded(want));
     }
     if (c.rows <= 20000) small_x.insert(small_x.end(), got.begin(), got.end());
   }
   gated.require_floor("gate " + label, floor_margin);
-  lock(small_x);
-
-  for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_y), static_cast<void*>(d_out), static_cast<void*>(d_weight),
-                  static_cast<void*>(d_table), static_cast<void*>(d_ranges)})
-    CUDA_CHECK(cudaFree(p));
+  if (c.do_lock) lock(small_x);
 }
 
 }  // namespace
@@ -232,31 +219,36 @@ int main(int argc, char** argv) {
   const bool fast = argc > 1 && std::string_view(argv[1]) == "--fast";
   return test_gpu::run("kernels_norm", [fast] {
     if (fast) {
-      check_project(2, 1000, 7);
-      check_rows({.rows = 128, .mods = 3, .stride = 6 * width, .is_plain = false, .seed = 203u});
-      check_rows({.rows = 128, .mods = 1, .stride = 0, .is_plain = true, .seed = 300u});
+      check_project(2, 1000, 7, false);
+      check_rows({.rows = 128, .mods = 3, .stride = 6 * k_default_width, .is_plain = false, .seed = 203u, .do_lock = false});
+      check_rows({.rows = 128, .mods = 1, .stride = 0, .is_plain = true, .seed = 300u, .do_lock = false});
+      for (int w : {1024, 2048, 3584, 5120})
+        check_rows({.rows = 37, .mods = 2, .stride = 6 * w, .is_plain = false, .seed = 700u + std::uint64_t(w), .width = w, .do_lock = false});
     } else {
       for (int n : {1, 2, 4, 12}) check_project(n, 96768, 100 + n);
       check_project(3, 1000, 7);
-      for (int mods : {1, 2, 3, 5, 12}) check_rows({.rows = 3000 + 37 * mods, .mods = mods, .stride = 6 * width, .is_plain = false, .seed = 200u + mods});
+      for (int mods : {1, 2, 3, 5, 12}) check_rows({.rows = 3000 + 37 * mods, .mods = mods, .stride = 6 * k_default_width, .is_plain = false, .seed = 200u + mods});
       check_rows({.rows = 2500, .mods = 1, .stride = 0, .is_plain = true, .seed = 300});
-      check_rows({.rows = 410001, .mods = 12, .stride = 6 * width, .is_plain = false, .seed = 400});
+      check_rows({.rows = 410001, .mods = 12, .stride = 6 * k_default_width, .is_plain = false, .seed = 400});
 
       const bf16 dummy{};
       require(!check::error_of([&] { norm::modulate(&dummy, &dummy, eps, nullptr, nullptr, 0, nullptr, 0, 5375, nullptr, nullptr); }).empty(),
               "a width that is not a multiple of 8 must throw");
       std::printf("output hash %016llx (locked %016llx)\n", static_cast<unsigned long long>(hash), static_cast<unsigned long long>(locked_hash));
       require(hash == locked_hash, "outputs changed from the locked build: if on purpose, write the new hash into locked_hash");
+
+      for (int w : {1024, 2048, 3584, 5120})
+        check_rows({.rows = 137, .mods = 3, .stride = 6 * w, .is_plain = false, .seed = 700u + std::uint64_t(w), .width = w, .do_lock = false});
     }
 
     {
       Random rnd{999};
       const int n_rows = fast ? 64 : 512;
       constexpr int n_mods = 24;
-      const int stride = 6 * width;
-      const std::vector<bf16> x = bf16_values(rnd, std::size_t(n_rows) * width, 1.f, true);
-      const std::vector<bf16> y = bf16_values(rnd, std::size_t(n_rows) * width, 2.f, false);
-      const std::vector<bf16> w = bf16_values(rnd, width, 1.f, false);
+      const int stride = 6 * k_default_width;
+      const std::vector<bf16> x = bf16_values(rnd, std::size_t(n_rows) * k_default_width, 1.f, true);
+      const std::vector<bf16> y = bf16_values(rnd, std::size_t(n_rows) * k_default_width, 2.f, false);
+      const std::vector<bf16> w = bf16_values(rnd, k_default_width, 1.f, false);
       const std::vector<float> tbl = float_values(rnd, std::size_t(n_mods) * stride, 1.f);
       std::vector<std::int32_t> row_mod(n_rows);
       std::vector<norm::Range> ranges;
@@ -264,27 +256,21 @@ int main(int argc, char** argv) {
         row_mod[r] = (r * 7 + 3) % n_mods;
         ranges.push_back({r, r + 1, row_mod[r]});
       }
-      bf16 *dx = upload(x), *dx2 = upload(x), *dy = upload(y), *dw = upload(w), *do1 = nullptr, *do2 = nullptr;
-      CUDA_CHECK(cudaMalloc(&do1, x.size() * sizeof(bf16)));
-      CUDA_CHECK(cudaMalloc(&do2, x.size() * sizeof(bf16)));
-      float* dtbl = upload(tbl);
-      norm::Range* drng = upload(ranges);
-      std::int32_t* drm = upload(row_mod);
+      DeviceBuf<bf16> dx(x), dx2(x), dy(y), dw(w), do1(x.size()), do2(x.size());
+      const DeviceBuf<float> dtbl(tbl);
+      const DeviceBuf<norm::Range> drng(ranges);
+      const DeviceBuf<std::int32_t> drm(row_mod);
 
-      norm::modulate(dx, dw, eps, dtbl, dtbl + width, stride, drng, int(ranges.size()), width, do1, nullptr);
-      norm::modulate_rows(dx, dw, eps, dtbl, dtbl + width, stride, drm, n_rows, width, do2, nullptr);
-      norm::gate(dx, dy, dtbl + 2 * width, stride, drng, int(ranges.size()), width, nullptr);
-      norm::gate_rows(dx2, dy, dtbl + 2 * width, stride, drm, n_rows, width, nullptr);
+      norm::modulate(dx.ptr, dw.ptr, eps, dtbl.ptr, dtbl.ptr + k_default_width, stride, drng.ptr, int(ranges.size()), k_default_width, do1.ptr, nullptr);
+      norm::modulate_rows(dx.ptr, dw.ptr, eps, dtbl.ptr, dtbl.ptr + k_default_width, stride, drm.ptr, n_rows, k_default_width, do2.ptr, nullptr);
+      norm::gate(dx.ptr, dy.ptr, dtbl.ptr + 2 * k_default_width, stride, drng.ptr, int(ranges.size()), k_default_width, nullptr);
+      norm::gate_rows(dx2.ptr, dy.ptr, dtbl.ptr + 2 * k_default_width, stride, drm.ptr, n_rows, k_default_width, nullptr);
       CUDA_CHECK(cudaDeviceSynchronize());
 
-      const std::vector<bf16> o1 = download(do1, 0, x.size()), o2 = download(do2, 0, x.size());
-      const std::vector<bf16> g1 = download(dx, 0, x.size()), g2 = download(dx2, 0, x.size());
+      const std::vector<bf16> o1 = do1.download(), o2 = do2.download();
+      const std::vector<bf16> g1 = dx.download(), g2 = dx2.download();
       require(std::memcmp(o1.data(), o2.data(), o1.size() * sizeof(bf16)) == 0, "modulate_rows bit-identical to modulate");
       require(std::memcmp(g1.data(), g2.data(), g1.size() * sizeof(bf16)) == 0, "gate_rows bit-identical to gate");
-      for (void* p : {static_cast<void*>(dx), static_cast<void*>(dx2), static_cast<void*>(dy), static_cast<void*>(dw),
-                      static_cast<void*>(do1), static_cast<void*>(do2), static_cast<void*>(dtbl),
-                      static_cast<void*>(drng), static_cast<void*>(drm)})
-        CUDA_CHECK(cudaFree(p));
     }
   });
 }

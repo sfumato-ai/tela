@@ -324,6 +324,7 @@ struct EvalResult {
   double mean_rel_l2 = 0.0;
   double vision_global_cos = 0.0;
   double vision_med_row_cos = 0.0;
+  double vision_rel_l2 = 0.0;
   std::size_t non_finite = 0;
   double load_s = 0.0;
   double mean_enc_s = 0.0;
@@ -361,6 +362,7 @@ EvalResult evaluate_checkpoint(const fs::path& ckpt_path, const fs::path& tok_di
     const CosineStats st = compare_states(batch.prompts[0].states, oracle_mm.states);
     r.vision_global_cos = st.global_cos;
     r.vision_med_row_cos = st.median_row_cos;
+    r.vision_rel_l2 = st.rel_l2;
     r.non_finite += st.non_finite;
     std::printf("    vision_eval rows=%zu global_cos=%.6f med_row_cos=%.6f min_row_cos=%.6f rel_l2=%.4f\n",
                 batch.prompts[0].tags.size(), st.global_cos, st.median_row_cos, st.min_row_cos, st.rel_l2);
@@ -371,7 +373,7 @@ EvalResult evaluate_checkpoint(const fs::path& ckpt_path, const fs::path& tok_di
 }
 
 int main() {
-  const fs::path models_root = env_path("TELA_MODELS", fs::path("/media/zuppif/Cancro/ComfyUI/models"));
+  const fs::path models_root = check::models_dir();
   const fs::path int8_path =
       env_path("H3_TE_INT8", models_root / "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors");
   const fs::path int4_path =
@@ -516,5 +518,8 @@ int main() {
     check::require(res.non_finite == 0, "W4A8 Qwen3-VL produced NaN/Inf");
     check::require(res.mean_global_cos >= 0.998, "W4A8 Qwen3-VL mean global cosine below 0.998 pass bar");
     check::require(res.mean_med_row_cos >= 0.993, "W4A8 Qwen3-VL median row cosine below 0.993 pass bar");
+    check::require(res.mean_rel_l2 <= 0.08, "W4A8 Qwen3-VL mean rel_l2 exceeded 0.08 bar");
+    check::require(res.vision_global_cos >= 0.995 && res.vision_rel_l2 <= 0.12,
+                   "W4A8 Qwen3-VL vision parity failed");
   });
 }

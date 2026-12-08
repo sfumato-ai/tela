@@ -72,15 +72,12 @@ double vision_flops(std::span<const Span> spans, const Config& cfg) {
 
 void check_merger_gelu(cudaStream_t stream) {
   constexpr int n = 1024;
-  std::vector<float> in(n), got(n);
+  std::vector<float> in(n);
   for (int i = 0; i < n; ++i) in[i] = -4.0f + 8.0f * float(i) / float(n - 1);
-  float* d_buf = nullptr;
-  CUDA_CHECK(cudaMalloc(&d_buf, n * sizeof(float)));
-  CUDA_CHECK(cudaMemcpyAsync(d_buf, in.data(), n * sizeof(float), cudaMemcpyHostToDevice, stream));
-  norm::gelu_exact(d_buf, n, stream);
-  CUDA_CHECK(cudaMemcpyAsync(got.data(), d_buf, n * sizeof(float), cudaMemcpyDeviceToHost, stream));
+  test_gpu::DeviceBuf<float> d_buf(in);
+  norm::gelu_exact(d_buf.ptr, n, stream);
   CUDA_CHECK(cudaStreamSynchronize(stream));
-  CUDA_CHECK(cudaFree(d_buf));
+  const std::vector<float> got = d_buf.download();
   double max_abs = 0.0;
   for (int i = 0; i < n; ++i) {
     const double x = in[i];
@@ -224,12 +221,12 @@ void run_case(const char* name, const Config& cfg, const Host& host, cudaStream_
 
 int main() {
   return test_gpu::run("text_encoder_vision", [] {
-    const Safetensors checkpoint(te_test::checkpoint());
-    const Config cfg = Config::load(checkpoint);
-    const Host host = load(checkpoint, cfg);
     cudaStream_t stream;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     check_merger_gelu(stream);
+    const Safetensors checkpoint(te_test::checkpoint());
+    const Config cfg = Config::load(checkpoint);
+    const Host host = load(checkpoint, cfg);
     for (const char* name : te_test::cases) run_case(name, cfg, host, stream);
     CUDA_CHECK(cudaStreamDestroy(stream));
   });

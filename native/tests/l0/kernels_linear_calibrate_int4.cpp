@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -218,15 +219,50 @@ void test_h3_width_and_guards(cudaStream_t stream) {
   std::printf("  h3_width_5376_and_guards: ok\n");
 }
 
+void test_group_sizes_64_128(cudaStream_t stream, bool fast = false) {
+  const int k_n = fast ? 64 : 256, k_k = fast ? 256 : 512;
+  Rng rng(505);
+  const auto w = test_gpu::rand_f32_g4(rng, sz(k_n, k_k), 0.03);
+  std::vector<__nv_bfloat16> x_rms(sz(k_k));
+  for (int c = 0; c < k_k; ++c) x_rms[sz(c)] = __float2bfloat16_rn((c % 64 < 8) ? 14.0f : 0.35f);
+
+  const std::vector<int> grps = fast ? std::vector<int>{256} : std::vector<int>{64, 128};
+  for (int grp : grps) {
+    h3::linear::int4::CalibrateOptions rtn_opts{}, full_opts{};
+    rtn_opts.group_size = grp;
+    rtn_opts.gamma = 0.f;
+    rtn_opts.iters = 0;
+    rtn_opts.clip_w = 0.90f;
+    rtn_opts.diag_gptq = false;
+    full_opts.group_size = grp;
+    if (fast) full_opts.iters = 1;
+    const auto out_rtn = run_calibrator(w, x_rms, k_n, k_k, rtn_opts, 4, stream);
+    const auto out_full = run_calibrator(w, x_rms, k_n, k_k, full_opts, 4, stream);
+    check_finite_and_bounded(out_full, 50.f);
+    const double err_rtn = diag_hessian_rel_err(w, x_rms, out_rtn, k_n, k_k, full_opts.rank, grp, 0.01);
+    const double err_full = diag_hessian_rel_err(w, x_rms, out_full, k_n, k_k, full_opts.rank, grp, 0.01);
+    std::printf("  group_size=%-3d: rtn=%.5f full=%.5f\n", grp, err_rtn, err_full);
+    require(err_full < err_rtn, "calibrated g=" + std::to_string(grp) + " must strictly beat RTN");
+  }
 }
 
-int main() {
-  return test_gpu::run("kernels_linear_calibrate_int4", [] {
+}
+
+int main(int argc, char** argv) {
+  return test_gpu::run("kernels_linear_calibrate_int4", [&] {
     if (!gpu::supported(Format::int4, gpu::read(0))) throw check::Skip{"unsupported GPU"};
+    bool fast = false;
+    for (int i = 1; i < argc; ++i)
+      if (std::strcmp(argv[i], "--fast") == 0) fast = true;
     const auto stream = gpu::Stream::create(false);
+    if (fast) {
+      test_group_sizes_64_128(stream, true);
+      return;
+    }
     test_blowup_regression(stream);
     test_rank_deficient_quasar(stream);
     test_monotonic_and_l2_ablation(stream);
+    test_group_sizes_64_128(stream);
     test_h3_width_and_guards(stream);
   });
 }

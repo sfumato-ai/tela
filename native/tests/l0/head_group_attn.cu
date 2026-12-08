@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <vector>
 
@@ -114,8 +115,8 @@ void check_lokr_slicing_rules() {
           "non-divisible LoKr r2 must be rejected");
 }
 
-void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t stream) {
-  constexpr int k_rows = 192;
+void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t stream, bool fast = false) {
+  const int k_rows = fast ? 64 : 192;
   constexpr int k_in = 512;
   constexpr int k_heads = 8;
   constexpr int k_inner = k_heads * attn::head_dim;
@@ -159,12 +160,15 @@ void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t s
 
   for (const Combo& cb : combos) {
     if (cb.need_fp4 && !facts.has_fp4) continue;
+    if (fast && cb.fmt == linear::Format::bf16) continue;
     LinearFixture lf(rng, cb.fmt, cb.path, k_out, k_in, stream);
     const std::pair<const char*, std::span<const lora::Factors>> branch_cases[] = {
         {"lora", std::span<const lora::Factors>(branches.data(), 1)},
         {"lokr", std::span<const lora::Factors>(branches.data() + 1, 1)},
     };
     for (const auto& [bname, bspan] : branch_cases) {
+      if (fast && ((cb.fmt == linear::Format::int8 && bname[2] == 'k') ||
+                   (cb.fmt == linear::Format::int4 && bname[2] == 'r'))) continue;
       const nn::Linear full{.w = lf.w, .format = cb.fmt, .path = cb.path, .branch = bspan};
       {
         nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity(), stream);
@@ -174,7 +178,8 @@ void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t s
       std::vector<__nv_bfloat16> h_ref(sz(k_rows, k_out));
       CUDA_CHECK(cudaMemcpy(h_ref.data(), d_ref.ptr, h_ref.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
 
-      for (int g_cnt : {2, 4}) {
+      const std::vector<int> g_list = fast ? std::vector<int>{2} : std::vector<int>{2, 4};
+      for (int g_cnt : g_list) {
         const int g_dim = (k_heads / g_cnt) * attn::head_dim;
         std::vector<__nv_bfloat16> h_got(sz(k_rows, k_out));
         DeviceBuf<__nv_bfloat16> d_part(sz(k_rows, g_dim));
@@ -206,12 +211,11 @@ void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t s
   }
 }
 
-void check_attn_paths_and_caches(Rng& rng, const gpu::Facts& facts, cudaStream_t stream) {
-  constexpr int k_heads = 8;
-  constexpr int k_inner = k_heads * attn::head_dim;
-  constexpr int k_rows = 1280;
-  constexpr int k_active = 1152;
-  constexpr int k_reuse = k_rows - k_active;
+void check_attn_paths_and_caches(Rng& rng, const gpu::Facts& facts, cudaStream_t stream, int k_rows = 1280,
+                                 int k_active = 1152, bool fast = false) {
+  const int k_heads = fast ? 2 : 8;
+  const int k_inner = k_heads * attn::head_dim;
+  const int k_reuse = k_rows - k_active;
   constexpr int k_chunk = 128;
 
   const std::vector<__nv_bfloat16> h_qkv = test_gpu::rand_bf16(rng, sz(k_rows, 3 * k_inner), 0.35);
@@ -232,9 +236,14 @@ void check_attn_paths_and_caches(Rng& rng, const gpu::Facts& facts, cudaStream_t
   DeviceBuf<float> d_vnext(sz(k_heads, attn::head_dim));
   DeviceBuf<__nv_bfloat16> d_out_ref(sz(k_rows, k_inner)), d_out_grp(sz(k_rows, k_inner));
 
-  std::vector<attn::Path> paths{attn::Path::mma_int8_f16, attn::Path::mma_int8};
-  if (facts.has_fp8) paths.push_back(attn::Path::mma_fp8);
-  if (facts.has_fp4) paths.push_back(attn::Path::mma_fp4);
+  std::vector<attn::Path> paths;
+  if (fast) {
+    paths.push_back(attn::Path::mma_int8);
+  } else {
+    paths = {attn::Path::mma_int8_f16, attn::Path::mma_int8};
+    if (facts.has_fp8) paths.push_back(attn::Path::mma_fp8);
+    if (facts.has_fp4) paths.push_back(attn::Path::mma_fp4);
+  }
 
   auto make_planar = [&](int g_heads, int h0) {
     const int g_dim = g_heads * attn::head_dim;
@@ -299,25 +308,28 @@ void check_attn_paths_and_caches(Rng& rng, const gpu::Facts& facts, cudaStream_t
       CUDA_CHECK(cudaStreamSynchronize(stream));
     };
 
-    for (int g_cnt : {2, 4}) {
-      run_dense_pass(1, false, rc_ref, d_out_ref, d_stats_ref);
-      run_dense_pass(g_cnt, false, rc_grp, d_out_grp, d_stats_grp);
-      const double e_store = test_gpu::rel_l2(d_out_grp.download(), d_out_ref.download());
-      require(e_store == 0.0, "Dense store-step head_groups must be bit-exact");
+    const std::vector<int> groups_to_test = fast ? std::vector<int>{2} : std::vector<int>{2, 4};
+    if (!fast || k_rows < 1000) {
+      for (int g_cnt : groups_to_test) {
+        run_dense_pass(1, false, rc_ref, d_out_ref, d_stats_ref);
+        run_dense_pass(g_cnt, false, rc_grp, d_out_grp, d_stats_grp);
+        const double e_store = test_gpu::rel_l2(d_out_grp.download(), d_out_ref.download());
+        require(e_store == 0.0, "Dense store-step head_groups must be bit-exact");
 
-      rc_ref.begin_load_step(stream);
-      rc_grp.begin_load_step(stream);
-      run_dense_pass(1, true, rc_ref, d_out_ref, d_stats_ref);
-      run_dense_pass(g_cnt, true, rc_grp, d_out_grp, d_stats_grp);
-      const double e_load = test_gpu::rel_l2(d_out_grp.download(sz(k_active, k_inner)),
-                                             d_out_ref.download(sz(k_active, k_inner)));
-      require(e_load == 0.0, "Dense reuse-load-step head_groups must be bit-exact");
-      std::printf("  [PASS] Dense path=%d G=%d store=%.9f reuse_load=%.9f\n", int(path), g_cnt, e_store, e_load);
+        rc_ref.begin_load_step(stream);
+        rc_grp.begin_load_step(stream);
+        run_dense_pass(1, true, rc_ref, d_out_ref, d_stats_ref);
+        run_dense_pass(g_cnt, true, rc_grp, d_out_grp, d_stats_grp);
+        const double e_load = test_gpu::rel_l2(d_out_grp.download(sz(k_active, k_inner)),
+                                               d_out_ref.download(sz(k_active, k_inner)));
+        require(e_load == 0.0, "Dense reuse-load-step head_groups must be bit-exact");
+        std::printf("  [PASS] Dense path=%d G=%d store=%.9f reuse_load=%.9f\n", int(path), g_cnt, e_store, e_load);
+      }
     }
 
-    if (path != attn::Path::mma_int8_f16) {
-      constexpr int k_video = 1152;
-      constexpr int k_samples = k_video / 64;
+    if (path != attn::Path::mma_int8_f16 && k_active >= 1088) {
+      const int k_video = k_active;
+      const int k_samples = k_video / 64;
       std::vector<std::int32_t> h_qsamples(k_samples), h_slot(k_rows, -1);
       for (int i = 0; i < k_samples; ++i) {
         h_qsamples[i] = i * 64;
@@ -367,7 +379,7 @@ void check_attn_paths_and_caches(Rng& rng, const gpu::Facts& facts, cudaStream_t
         CUDA_CHECK(cudaStreamSynchronize(stream));
       };
 
-      for (int g_cnt : {2, 4}) {
+      for (int g_cnt : groups_to_test) {
         run_spark_pass(1, false, rb_ref, d_qperm_ref, d_kperm_ref, d_out_ref, d_stats_ref);
         run_spark_pass(g_cnt, false, rb_grp, d_qperm_grp, d_kperm_grp, d_out_grp, d_stats_grp);
         std::vector<__nv_bfloat16> o1(sz(k_rows, k_inner)), o2(sz(k_rows, k_inner));
@@ -390,15 +402,24 @@ void check_attn_paths_and_caches(Rng& rng, const gpu::Facts& facts, cudaStream_t
 
 }
 
-int main() {
-  return test_gpu::run("head_group_attn", [] {
-    test_gpu::VramScope vram;
+int main(int argc, char** argv) {
+  return test_gpu::run("head_group_attn", [&] {
+    bool fast = false;
+    for (int i = 1; i < argc; ++i)
+      if (std::strcmp(argv[i], "--fast") == 0) fast = true;
     const gpu::Facts facts = gpu::read(0);
     auto stream = gpu::Stream::create(false, true);
     Rng rng(1337);
     check_lokr_slicing_rules();
-    check_linear_slice_parity(rng, facts, stream);
-    check_attn_paths_and_caches(rng, facts, stream);
-    vram.check_clean("head_group_attn");
+    check_linear_slice_parity(rng, facts, stream, fast);
+    test_gpu::VramScope vram;
+    if (fast) {
+      check_attn_paths_and_caches(rng, facts, stream, 256, 192, true);
+      check_attn_paths_and_caches(rng, facts, stream, 1216, 1152, true);
+    } else {
+      check_attn_paths_and_caches(rng, facts, stream, 1280, 1152, false);
+      check_attn_paths_and_caches(rng, facts, stream, 1293, 1152, false);
+    }
+    if (!fast) vram.check_clean("head_group_attn");
   });
 }

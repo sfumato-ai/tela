@@ -281,6 +281,26 @@ void test_fold_tc_parity() {
                   c.rows, c.cols, c.rank, c.row_off, c.row_off + c.out_rows, 100.0 * double(exact) / double(wn), psnr);
       require(psnr >= 60.0, "lora::fold TC parity PSNR below 60 dB: " + std::to_string(psnr));
     } else {
+      if (ci == 2) {
+        const std::vector<float> got = dw.download();
+        double diff_sq = 0.0, ref_sq = 0.0;
+        for (int r = 0; r < c.rows; r += 32) {
+          for (int col = 0; col < c.cols; col += 16) {
+            const std::size_t idx = std::size_t(r) * c.cols + col;
+            double sum = 0.0;
+            for (int k = 0; k < c.rank; ++k)
+              sum += double(__bfloat162float(hb[std::size_t(r) * c.rank + k])) *
+                     double(__bfloat162float(ha[std::size_t(k) * c.cols + col]));
+            const double want = double(round_bf16(round_bf16(hw[idx]) + round_bf16(scale * round_bf16(float(sum)))));
+            const double d = double(got[idx]) - want;
+            diff_sq += d * d;
+            ref_sq += want * want;
+          }
+        }
+        const double rel = std::sqrt(diff_sq / std::max(ref_sq, 1e-12));
+        std::printf("lora_fold tc_parity [%dx%d r=%d]: sampled rel_l2=%.3e\n", c.rows, c.cols, c.rank, rel);
+        require(rel < 5e-3, "lora::fold 3072x3072 TC parity rel_l2 exceeded 5e-3: " + std::to_string(rel));
+      }
       cudaEvent_t t0, t1;
       CUDA_CHECK(cudaEventCreate(&t0));
       CUDA_CHECK(cudaEventCreate(&t1));

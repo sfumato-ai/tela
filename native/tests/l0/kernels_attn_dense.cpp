@@ -157,10 +157,9 @@ int verify_case(attn::Path path, const Case& c, const fs::path& oracle_file, con
   };
   const char* label = path == attn::Path::mma_fp8 ? "mma_fp8" : path == attn::Path::mma_int8 ? "mma_int8" : "mma_int8_f16";
   if (!has_arm) {
-    std::printf("%s %s: rows %d heads %d: rel L2 median %.3e max %.3e; not judged, no %s yet; hash %016llx\n", label,
-                c.name.c_str(), c.rows, c.heads, median(ours), *std::max_element(ours.begin(), ours.end()), arm.c_str(),
-                (unsigned long long)fnv1a(out));
-    return 0;
+    std::printf("%s %s: rows %d heads %d: missing reference arm %s in %s\n", label, c.name.c_str(), c.rows, c.heads,
+                arm.c_str(), ref_file.c_str());
+    return 1;
   }
   std::printf("%s %s: rows %d heads %d: rel L2 median %.3e max %.3e, bar median %.3e; %d of %d heads over; hash %016llx\n", label,
               c.name.c_str(), c.rows, c.heads, median(ours), *std::max_element(ours.begin(), ours.end()), median(bar), failed,
@@ -174,7 +173,7 @@ int main() {
   return test_gpu::run("kernels_attn_dense", [] {
     const gpu::Facts facts = gpu::read(0);
     if (!fs::exists(goldens)) throw check::Skip{goldens.string() + " is missing (attn-1's goldens)"};
-    int failed = 0;
+    int failed = 0, verified = 0;
     for (attn::Path path : {attn::Path::mma_int8_f16, attn::Path::mma_fp8, attn::Path::mma_int8}) {
       if (!gpu::supported(path, facts)) continue;
       if (const char* only_path = std::getenv("H3_PATH")) {
@@ -190,6 +189,7 @@ int main() {
         }
         Case c = upload(name, Safetensors(inputs));
         failed += verify_case(path, c, oracle, ref, shape);
+        ++verified;
       };
       for (int block : {0, 1, 24, 49}) {
         const std::string name = "dense_s0_b" + std::to_string(block);
@@ -199,6 +199,7 @@ int main() {
       for (const char* stress : {"long_real", "long_noise", "sink12"})
         run(std::string("stress_") + stress, goldens / ("stress_" + std::string(stress) + ".inputs.safetensors"));
     }
+    if (verified == 0) throw check::Skip{"no dense attention golden fixtures found in " + goldens.string()};
     check::require(failed == 0, std::to_string(failed) + " failing dense attention cases");
   });
 }

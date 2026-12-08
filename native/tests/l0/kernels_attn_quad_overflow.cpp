@@ -192,13 +192,11 @@ int main(int argc, char** argv) {
   const bool fast = argc > 1 && std::string_view(argv[1]) == "--fast";
   return test_gpu::run("kernels_attn_quad_overflow", [fast] {
     const gpu::Facts facts = gpu::read(0);
-    if (!gpu::supported(attn::Path::mma_fp8, facts)) {
-      throw check::Skip{"FP8 attention requires sm_89+ (current cc " + std::to_string(facts.cc) + ")"};
-    }
-
     int failed = 0;
+    constexpr double k_int8_rel = 2.5e-2, k_int8_max = 6.0e-2;
     constexpr double k_fp8_rel = 2.5e-2, k_fp8_max = 6.0e-2;
     constexpr double k_fp4_rel = 4.0e-2, k_fp4_max = 1.0e-1;
+    const bool has_fp8 = gpu::supported(attn::Path::mma_fp8, facts);
     const bool has_fp4 = gpu::supported(attn::Path::mma_fp4, facts);
 
     {
@@ -208,9 +206,17 @@ int main(int argc, char** argv) {
       std::vector<int> q_rows(64);
       for (int i = 0; i < 64; ++i) q_rows[i] = i * 16;
       const auto oracle = oracle_heads(heads, rows, qkv, q_rows);
-      check_bar("dense_fp8_quad_asym", rows,
-                compare_oracle(oracle, run_dense(attn::Path::mma_fp8, facts, heads, rows, qkv), heads, q_rows),
-                k_fp8_rel, k_fp8_max, failed);
+      check_bar("dense_int8_quad_asym", rows,
+                compare_oracle(oracle, run_dense(attn::Path::mma_int8, facts, heads, rows, qkv), heads, q_rows),
+                k_int8_rel, k_int8_max, failed);
+      check_bar("dense_int8_f16_quad_asym", rows,
+                compare_oracle(oracle, run_dense(attn::Path::mma_int8_f16, facts, heads, rows, qkv), heads, q_rows),
+                k_int8_rel, k_int8_max, failed);
+      if (has_fp8) {
+        check_bar("dense_fp8_quad_asym", rows,
+                  compare_oracle(oracle, run_dense(attn::Path::mma_fp8, facts, heads, rows, qkv), heads, q_rows),
+                  k_fp8_rel, k_fp8_max, failed);
+      }
       if (has_fp4) {
         check_bar("dense_fp4_quad_asym", rows,
                   compare_oracle(oracle, run_dense(attn::Path::mma_fp4, facts, heads, rows, qkv), heads, q_rows),
@@ -220,13 +226,17 @@ int main(int argc, char** argv) {
       std::vector<int> suffix_rows(32);
       for (int i = 0; i < 32; ++i) suffix_rows[i] = video_tokens + i * 4;
       const auto suffix_oracle = oracle_heads(heads, rows, qkv, suffix_rows);
-      const auto out_fp8 = run_spark(attn::Path::mma_fp8, heads, rows, video_tokens, 0.9f, qkv);
       const auto out_int8 = run_spark(attn::Path::mma_int8, heads, rows, video_tokens, 0.9f, qkv);
-      check_bar("spark_fp8_quad_asym_suffix", rows, compare_oracle(suffix_oracle, out_fp8, heads, suffix_rows),
-                k_fp8_rel, k_fp8_max, failed);
-      check_bar("spark_fp8_quad_asym_vs_int8", rows,
-                test_gpu::compare_parity(out_fp8.data(), out_int8.data(), out_fp8.size(), true), k_fp8_rel, k_fp8_max,
-                failed);
+      check_bar("spark_int8_quad_asym_suffix", rows, compare_oracle(suffix_oracle, out_int8, heads, suffix_rows),
+                k_int8_rel, k_int8_max, failed);
+      if (has_fp8) {
+        const auto out_fp8 = run_spark(attn::Path::mma_fp8, heads, rows, video_tokens, 0.9f, qkv);
+        check_bar("spark_fp8_quad_asym_suffix", rows, compare_oracle(suffix_oracle, out_fp8, heads, suffix_rows),
+                  k_fp8_rel, k_fp8_max, failed);
+        check_bar("spark_fp8_quad_asym_vs_int8", rows,
+                  test_gpu::compare_parity(out_fp8.data(), out_int8.data(), out_fp8.size(), true), k_fp8_rel, k_fp8_max,
+                  failed);
+      }
       if (has_fp4) {
         const auto out_fp4 = run_spark(attn::Path::mma_fp4, heads, rows, video_tokens, 0.9f, qkv);
         check_bar("spark_fp4_quad_asym_suffix", rows, compare_oracle(suffix_oracle, out_fp4, heads, suffix_rows),
@@ -234,7 +244,7 @@ int main(int argc, char** argv) {
       }
     }
 
-    if (!fast) {
+    if (!fast && has_fp8) {
       constexpr int heads = 2, rows = 24576;
       const Qkv qkv = make_long_seq_qkv(heads, rows);
       std::vector<int> q_rows(16);
@@ -245,22 +255,42 @@ int main(int argc, char** argv) {
                 k_fp8_rel, k_fp8_max, failed);
     }
 
-    if (!fast) {
-      constexpr int heads = 2, rows = 22400, video_tokens = 22144;
+    {
+      const int heads = 2;
+      const int rows = fast ? 2048 : 22400;
+      const int video_tokens = rows - 256;
       const Qkv qkv = make_coherent_v_qkv(heads, rows);
       std::vector<int> q_rows(16);
       for (int i = 0; i < 16; ++i) q_rows[i] = (i * rows) / 16;
       const auto oracle = oracle_heads(heads, rows, qkv, q_rows);
-      check_bar("dense_fp8_coherent_v_22400", rows,
-                compare_oracle(oracle, run_dense(attn::Path::mma_fp8, facts, heads, rows, qkv), heads, q_rows),
-                5.0e-3, 1.5e-2, failed);
       std::vector<int> suffix_rows(16);
       for (int i = 0; i < 16; ++i) suffix_rows[i] = video_tokens + i * 16;
       const auto suffix_oracle = oracle_heads(heads, rows, qkv, suffix_rows);
-      check_bar("spark_fp8_coherent_v_22400", rows,
-                compare_oracle(suffix_oracle, run_spark(attn::Path::mma_fp8, heads, rows, video_tokens, 0.9f, qkv),
+
+      check_bar("dense_int8_coherent_v", rows,
+                compare_oracle(oracle, run_dense(attn::Path::mma_int8, facts, heads, rows, qkv), heads, q_rows),
+                1.5e-2, 3.0e-2, failed);
+      check_bar("dense_int8_f16_coherent_v", rows,
+                compare_oracle(oracle, run_dense(attn::Path::mma_int8_f16, facts, heads, rows, qkv), heads, q_rows),
+                1.5e-2, 3.0e-2, failed);
+      check_bar("spark_int8_coherent_v", rows,
+                compare_oracle(suffix_oracle, run_spark(attn::Path::mma_int8, heads, rows, video_tokens, 0.9f, qkv),
                                heads, suffix_rows),
-                5.0e-3, 1.5e-2, failed);
+                1.5e-2, 3.0e-2, failed);
+      if (has_fp8) {
+        check_bar("dense_fp8_coherent_v", rows,
+                  compare_oracle(oracle, run_dense(attn::Path::mma_fp8, facts, heads, rows, qkv), heads, q_rows),
+                  5.0e-3, 1.5e-2, failed);
+        check_bar("spark_fp8_coherent_v", rows,
+                  compare_oracle(suffix_oracle, run_spark(attn::Path::mma_fp8, heads, rows, video_tokens, 0.9f, qkv),
+                                 heads, suffix_rows),
+                  5.0e-3, 1.5e-2, failed);
+      }
+      if (has_fp4) {
+        check_bar("dense_fp4_coherent_v", rows,
+                  compare_oracle(oracle, run_dense(attn::Path::mma_fp4, facts, heads, rows, qkv), heads, q_rows),
+                  3.0e-2, 8.0e-2, failed);
+      }
     }
 
     require(failed == 0, std::to_string(failed) + " failing quad-overflow attention case(s)");

@@ -13,20 +13,7 @@ namespace {
 
 using namespace h3;
 using namespace h3::text_encoder;
-
-template <class T>
-T* device(std::size_t count) {
-  void* p = nullptr;
-  CUDA_CHECK(cudaMalloc(&p, count * sizeof(T)));
-  return static_cast<T*>(p);
-}
-
-template <class T>
-T* put(const std::vector<T>& host) {
-  T* p = device<T>(host.size());
-  CUDA_CHECK(cudaMemcpy(p, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice));
-  return p;
-}
+using test_gpu::DeviceBuf;
 
 void run_case(const char* name, const Config& cfg, const Tokenizer& tok, const Host& host, cudaStream_t stream) {
   const Safetensors dump(check::data(std::string("r3cap/") + name + "/text.safetensors"));
@@ -44,11 +31,13 @@ void run_case(const char* name, const Config& cfg, const Tokenizer& tok, const H
   for (std::size_t i = 0; i < position.bytes / 8; ++i)
     tokens.positions.push_back(float(reinterpret_cast<const std::int64_t*>(position.data)[i]));
   const std::vector<std::int32_t> segments{0, rows - prefix};
-  const Rows r{.rows = rows, .prefix_rows = prefix, .cached_rows = prefix, .segments = put(segments), .clips = 1,
-               .rope = put(rope(tokens, cfg))};
-  float* d_h = device<float>(std::size_t(rows) * cfg.hidden);
-  __nv_bfloat16* d_prefix_kv = device<__nv_bfloat16>(std::size_t(2) * cfg.kv_heads * prefix * cfg.head_dim);
-  std::byte* slot = device<std::byte>(host.pieces.slot_bytes);
+  const DeviceBuf<std::int32_t> d_segments(segments);
+  const DeviceBuf<float2> d_rope(rope(tokens, cfg));
+  const Rows r{.rows = rows, .prefix_rows = prefix, .cached_rows = prefix, .segments = d_segments.ptr, .clips = 1,
+               .rope = d_rope.ptr};
+  DeviceBuf<float> d_h(std::size_t(rows) * cfg.hidden);
+  DeviceBuf<__nv_bfloat16> d_prefix_kv(std::size_t(2) * cfg.kv_heads * prefix * cfg.head_dim);
+  DeviceBuf<std::byte> slot(host.pieces.slot_bytes);
 
   nn::Ctx mc = nn::Ctx::measure();
   Layer dummy_w{};
@@ -64,14 +53,14 @@ void run_case(const char* name, const Config& cfg, const Tokenizer& tok, const H
   for (int layer : {0, 1, 48, 49}) {
     const std::string key = "lm.layer" + std::to_string(layer);
     const auto in_fp32 = check::read<float>(dump, key + ".in");
-    CUDA_CHECK(cudaMemcpy(d_h, in_fp32.data(), in_fp32.size() * sizeof(float), cudaMemcpyHostToDevice));
+    d_h.upload(in_fp32);
     const Pieces one{{host.pieces.copies[vision_pieces + layer]}, host.pieces.slot_bytes};
-    Ring ring(one, 1, slot, stream);
+    Ring ring(one, 1, slot.ptr, stream);
     nn::Ctx ctx = nn::Ctx::over(work_arena.at(0), work_arena.capacity(), stream);
-    forward_lm_layer(ctx, 0, cfg, layer_at(ring.acquire(0), cfg), r, d_h, d_prefix_kv);
+    forward_lm_layer(ctx, 0, cfg, layer_at(ring.acquire(0), cfg), r, d_h.ptr, d_prefix_kv.ptr);
     ring.release(0);
     std::vector<float> got(std::size_t(rows) * cfg.hidden);
-    CUDA_CHECK(cudaMemcpyAsync(got.data(), d_h, got.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(got.data(), d_h.ptr, got.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto want = check::read<float>(oracle, "layer" + std::to_string(layer) + ".oracle");
     const auto ours = te_test::rel_l2(got, want, is_vision, cfg.hidden);

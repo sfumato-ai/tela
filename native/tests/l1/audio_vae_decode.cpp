@@ -18,11 +18,7 @@ using namespace h3;
 int main() {
   return test_gpu::run("audio_vae_decode", [] {
     const char* env = std::getenv("H3_AUDIO_VAE");
-    const char* models_env = std::getenv("H3_MODELS");
-    const char* home = std::getenv("HOME");
-    const std::filesystem::path models_dir =
-        models_env && *models_env ? std::filesystem::path(models_env)
-                                  : (home && *home ? std::filesystem::path(home) / "ComfyUI/models" : std::filesystem::path{});
+    const std::filesystem::path models_dir = check::models_dir();
     const std::filesystem::path weights =
         env && *env ? std::filesystem::path(env) : (models_dir / "vae/minimax_h3_audio_vae_fp32.safetensors");
     const char* oracle_env = std::getenv("H3_AUDIO_DEC_ORACLE");
@@ -71,8 +67,9 @@ int main() {
                   steps, samples, double(scratch) / (1024.0 * 1024.0), ms, rel_l2, max_abs);
       check::require(rel_l2 < 1e-5, "BigVGAN decoder rel_l2 " + std::to_string(rel_l2) + " exceeds 1e-5 bar");
     } else {
-      std::printf("audio_vae_decode: oracle missing (%s), running chunk seam + 60s VRAM checks\n",
-                  oracle_path.string().c_str());
+      check::require(!(data_env && *data_env),
+                     "H3_DATA is set but BigVGAN decoder oracle is missing at " + oracle_path.string());
+      std::printf("audio_vae_decode: H3_DATA unset, running chunk seam + 60s VRAM checks\n");
     }
 
     const std::size_t sb_10s = audio_vae::decode_scratch_bytes(*dec, 400);

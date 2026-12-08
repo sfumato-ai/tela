@@ -625,6 +625,241 @@ void test_16layer_parity_and_nvfp4_and_av(Engine& eng, const std::filesystem::pa
   }
 }
 
+void hadamard_inplace_f64(double* row, int k, int grp) {
+  const double inv_sqrt = 1.0 / std::sqrt(double(grp));
+  for (int c0 = 0; c0 < k; c0 += grp) {
+    for (int s = 1; s < grp; s <<= 1) {
+      for (int i = 0; i < grp; i += 2 * s) {
+        for (int j = 0; j < s; ++j) {
+          const double a = row[c0 + i + j], b = row[c0 + i + j + s];
+          row[c0 + i + j] = a + b;
+          row[c0 + i + j + s] = a - b;
+        }
+      }
+    }
+    for (int j = 0; j < grp; ++j) row[c0 + j] *= inv_sqrt;
+  }
+}
+
+void test_fp64_gptq_oracle(cudaStream_t stream) {
+  const int k = 256;
+  Engine eng(64, k, 16);
+
+  Arena buf;
+  const std::size_t w_bytes = round_up(std::size_t(64) * k * sizeof(float), std::size_t(256));
+  const std::size_t h_bytes = round_up(std::size_t(k) * k * sizeof(double), std::size_t(256));
+  const std::size_t x_bytes = round_up(std::size_t(k) * sizeof(__nv_bfloat16), std::size_t(256));
+  buf.resize(w_bytes + h_bytes + h_bytes + x_bytes);
+  auto* d_w = reinterpret_cast<float*>(buf.at(0));
+  auto* d_h = reinterpret_cast<double*>(buf.at(w_bytes));
+  auto* d_l = reinterpret_cast<double*>(buf.at(w_bytes + h_bytes));
+  auto* d_x = reinterpret_cast<__nv_bfloat16*>(buf.at(w_bytes + 2 * h_bytes));
+
+  {
+    std::vector<double> h_ill(std::size_t(k) * k, 0.0);
+    for (int i = 0; i < k; ++i) {
+      h_ill[std::size_t(i) * k + i] = (i < 4) ? -1e-4 : (1.0 + 0.01 * double(i));
+      if (i + 1 < k) {
+        h_ill[std::size_t(i) * k + (i + 1)] = 0.25;
+        h_ill[std::size_t(i + 1) * k + i] = 0.25;
+      }
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_h, h_ill.data(), std::size_t(k) * k * sizeof(double), cudaMemcpyHostToDevice, stream));
+    const CholeskyResult r0 = eng.cholesky_lower_f64(d_h, d_l, k, 0.0, stream);
+    check::require(r0.damping_used > 0.0, "zero-base ill-conditioned Hessian must escalate damping");
+    double d_sum = 0.0;
+    for (int i = 0; i < k; ++i) d_sum += std::max(h_ill[std::size_t(i) * k + i], 0.0);
+    const double d_mean = std::max(d_sum / double(k), 1e-12);
+    for (int i = 0; i < k; ++i) h_ill[std::size_t(i) * k + i] += r0.damping_used * d_mean;
+    CUDA_CHECK(cudaMemcpyAsync(d_h, h_ill.data(), std::size_t(k) * k * sizeof(double), cudaMemcpyHostToDevice, stream));
+    const double rel_chol = eng.residual_cholesky_lower_f64(d_h, d_l, k, stream);
+    check::require(rel_chol < 1e-6, "zero-base escalated Cholesky residual too high: " + std::to_string(rel_chol));
+  }
+
+  for (const int grp : {64, 128, 256}) {
+    for (const int n : {7, 17, 64}) {
+      std::mt19937 rng(static_cast<std::uint32_t>(grp * 1000 + n));
+      std::normal_distribution<float> dist(0.0f, 1.0f);
+      std::vector<float> w(std::size_t(n) * k);
+      for (auto& v : w) v = dist(rng) * 0.08f;
+      std::vector<__nv_bfloat16> xrms(k);
+      std::vector<double> col_s(k);
+      for (int c = 0; c < k; ++c) {
+        col_s[c] = (c % 16 == 0) ? 4.0 : (0.5 + 0.01 * double(c % 19));
+        xrms[c] = __float2bfloat16_rn(static_cast<float>(col_s[c]));
+      }
+      std::vector<double> h(std::size_t(k) * k, 0.0);
+      for (int i = 0; i < k; ++i) {
+        h[std::size_t(i) * k + i] = col_s[i] * col_s[i];
+        if (i + 1 < k) {
+          const double cov = 0.25 * col_s[i] * col_s[i + 1];
+          h[std::size_t(i) * k + (i + 1)] = cov;
+          h[std::size_t(i + 1) * k + i] = cov;
+        }
+      }
+
+      CUDA_CHECK(cudaMemcpyAsync(d_w, w.data(), w.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(d_h, h.data(), h.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(d_x, xrms.data(), xrms.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+      gpu::sync_setup(stream);
+
+      Int4Config cfg;
+      cfg.rank = 0;
+      cfg.group_size = grp;
+      cfg.outer_iters = 1;
+      cfg.damping = 0.01;
+      cfg.smooth_alpha = 0.5f;
+      cfg.group_actorder = false;
+      cfg.compute_baseline = true;
+      cfg.clip_ratios = {1.0f};
+
+      const auto out = eng.calibrate_int4_layer(d_w, d_x, d_h, n, k, cfg, stream);
+      const int ng = k / grp;
+      check::require(out.q_weight.size() == std::size_t(n) * (k / 2), "q_weight size mismatch");
+      check::require(out.w_scale.size() == std::size_t(n) * ng, "w_scale size mismatch");
+      check::require(out.smooth_scale.size() == std::size_t(k), "smooth_scale size mismatch");
+
+      std::vector<double> s_f64(k);
+      for (int c = 0; c < k; ++c) {
+        s_f64[c] = double(__bfloat162float(out.smooth_scale[c]));
+        check::require(std::isfinite(s_f64[c]) && s_f64[c] > 0.0, "smooth_scale must be finite positive");
+      }
+
+      std::vector<double> hs(std::size_t(k) * k, 0.0);
+      double d_sum = 0.0;
+      for (int i = 0; i < k; ++i) {
+        for (int j = 0; j < k; ++j) hs[std::size_t(i) * k + j] = h[std::size_t(i) * k + j] / (s_f64[i] * s_f64[j]);
+        d_sum += std::max(hs[std::size_t(i) * k + i], 0.0);
+      }
+      const double d_mean = std::max(d_sum / double(k), 1e-12);
+      for (int i = 0; i < k; ++i) hs[std::size_t(i) * k + i] += cfg.damping * d_mean;
+
+      for (int r = 0; r < k; ++r) hadamard_inplace_f64(hs.data() + std::size_t(r) * k, k, grp);
+      std::vector<double> hs_t(std::size_t(k) * k);
+      for (int r = 0; r < k; ++r)
+        for (int c = 0; c < k; ++c) hs_t[std::size_t(c) * k + r] = hs[std::size_t(r) * k + c];
+      for (int r = 0; r < k; ++r) hadamard_inplace_f64(hs_t.data() + std::size_t(r) * k, k, grp);
+      for (int r = 0; r < k; ++r)
+        for (int c = 0; c < k; ++c) hs[std::size_t(r) * k + c] = hs_t[std::size_t(c) * k + r];
+
+      std::vector<double> u(std::size_t(k) * k, 0.0);
+      for (int i = k - 1; i >= 0; --i) {
+        double diag = hs[std::size_t(i) * k + i];
+        for (int m = i + 1; m < k; ++m) diag -= u[std::size_t(i) * k + m] * u[std::size_t(i) * k + m];
+        check::require(diag > 0.0, "FP64 UL Cholesky diagonal must be positive");
+        u[std::size_t(i) * k + i] = std::sqrt(diag);
+        for (int r = 0; r < i; ++r) {
+          double val = hs[std::size_t(r) * k + i];
+          for (int m = i + 1; m < k; ++m) val -= u[std::size_t(r) * k + m] * u[std::size_t(i) * k + m];
+          u[std::size_t(r) * k + i] = val / u[std::size_t(i) * k + i];
+        }
+      }
+      std::vector<double> hinv(std::size_t(k) * k, 0.0);
+      for (int i = k - 1; i >= 0; --i) {
+        hinv[std::size_t(i) * k + i] = 1.0 / u[std::size_t(i) * k + i];
+        for (int c = i + 1; c < k; ++c) {
+          double sum = 0.0;
+          for (int m = i + 1; m <= c; ++m) sum += u[std::size_t(i) * k + m] * hinv[std::size_t(m) * k + c];
+          hinv[std::size_t(i) * k + c] = -sum / u[std::size_t(i) * k + i];
+        }
+      }
+
+      std::vector<double> w_rot(std::size_t(n) * k);
+      for (int r = 0; r < n; ++r) {
+        for (int c = 0; c < k; ++c) w_rot[std::size_t(r) * k + c] = double(w[std::size_t(r) * k + c]) * s_f64[c];
+        hadamard_inplace_f64(w_rot.data() + std::size_t(r) * k, k, grp);
+      }
+
+      std::vector<double> w_work = w_rot;
+      std::vector<double> dq_ref(std::size_t(n) * k, 0.0);
+      for (int g = 0; g < ng; ++g) {
+        const int c0 = g * grp;
+        const int c1 = c0 + grp;
+        std::vector<double> err_blk(std::size_t(n) * grp, 0.0);
+        for (int r = 0; r < n; ++r) {
+          double pmax = 0.0, nmax = 0.0;
+          for (int j = 0; j < grp; ++j) {
+            const double v = w_work[std::size_t(r) * k + c0 + j];
+            pmax = std::max(pmax, v);
+            nmax = std::max(nmax, -v);
+          }
+          const float base_s = static_cast<float>(std::max(pmax / 7.0, nmax / 8.0));
+          const __half sh = __float2half_rn(std::min(std::max(base_s, 1e-7f), 65504.0f));
+          const double sf = double(__half2float(sh));
+          for (int j = 0; j < grp; ++j) {
+            const double v = w_work[std::size_t(r) * k + c0 + j];
+            const double q = std::clamp(std::nearbyint(v / sf), -8.0, 7.0);
+            const double dq = q * sf;
+            const double ej = (v - dq) / hinv[std::size_t(c0 + j) * k + (c0 + j)];
+            dq_ref[std::size_t(r) * k + c0 + j] = dq;
+            err_blk[std::size_t(r) * grp + j] = ej;
+            for (int c = j + 1; c < grp; ++c)
+              w_work[std::size_t(r) * k + c0 + c] -= ej * hinv[std::size_t(c0 + j) * k + (c0 + c)];
+          }
+        }
+        if (c1 < k) {
+          for (int r = 0; r < n; ++r)
+            for (int c = c1; c < k; ++c) {
+              double sum = 0.0;
+              for (int j = 0; j < grp; ++j)
+                sum += err_blk[std::size_t(r) * grp + j] * hinv[std::size_t(c0 + j) * k + c];
+              w_work[std::size_t(r) * k + c] -= sum;
+            }
+        }
+      }
+
+      std::vector<double> dq_gpu(std::size_t(n) * k, 0.0);
+      for (int r = 0; r < n; ++r) {
+        for (int g = 0; g < ng; ++g) {
+          const double sf = double(__half2float(out.w_scale[std::size_t(r) * ng + g]));
+          for (int j = 0; j < grp; j += 2) {
+            const std::uint8_t byte = out.q_weight[std::size_t(r) * (k / 2) + (g * grp + j) / 2];
+            int lo = int(byte & 0xFu), hi = int((byte >> 4) & 0xFu);
+            if (lo >= 8) lo -= 16;
+            if (hi >= 8) hi -= 16;
+            dq_gpu[std::size_t(r) * k + g * grp + j] = double(lo) * sf;
+            dq_gpu[std::size_t(r) * k + g * grp + j + 1] = double(hi) * sf;
+          }
+        }
+      }
+
+      double diff_sq = 0.0, ref_sq = 0.0, gpu_sq = 0.0;
+      for (std::size_t i = 0; i < dq_ref.size(); ++i) {
+        const double d = dq_gpu[i] - dq_ref[i];
+        diff_sq += d * d;
+        ref_sq += dq_ref[i] * dq_ref[i];
+        gpu_sq += dq_gpu[i] * dq_gpu[i];
+      }
+      const double rel = std::sqrt(diff_sq / std::max(ref_sq, 1e-12));
+      const double rms_ratio = std::sqrt(gpu_sq / std::max(ref_sq, 1e-12));
+
+      double err_num = 0.0, err_den = 0.0;
+      for (int r = 0; r < n; ++r) {
+        for (int c = 0; c < k; ++c) {
+          double du = 0.0, wu = 0.0;
+          for (int m = 0; m <= c; ++m) {
+            const double umc = u[std::size_t(m) * k + c];
+            du += (w_rot[std::size_t(r) * k + m] - dq_gpu[std::size_t(r) * k + m]) * umc;
+            wu += w_rot[std::size_t(r) * k + m] * umc;
+          }
+          err_num += du * du;
+          err_den += wu * wu;
+        }
+      }
+      const double oracle_err = std::sqrt(err_num / std::max(err_den, 1e-12));
+      std::printf("  [gptq-oracle g=%-3d n=%-2d] rel_l2=%.3e rms_ratio=%.4f err=%.5f (oracle=%.5f) rtn=%.5f\n", grp, n,
+                  rel, rms_ratio, out.final_rel_err, oracle_err, out.baseline_rtn_rel_err);
+      check::require(rel < 2.5e-2, "FP64 GPTQ oracle mismatch at g=" + std::to_string(grp) + " n=" + std::to_string(n) +
+                                       ": rel_l2=" + std::to_string(rel));
+      check::require(rms_ratio >= 0.97 && rms_ratio <= 1.03, "FP64 GPTQ oracle rms_ratio out of bounds");
+      check::require(std::fabs(out.final_rel_err - oracle_err) < 2.0e-3,
+                     "reported final_rel_err disagrees with FP64 Hessian-weighted error");
+      check::require(out.final_rel_err < out.baseline_rtn_rel_err,
+                     "GPTQ must strictly beat RTN at g=" + std::to_string(grp) + " n=" + std::to_string(n));
+    }
+  }
+}
+
 void test_synthetic_engine_and_guards(cudaStream_t stream) {
   const int n = 512, k = 512;
   Engine eng(n, k, 32);
@@ -713,6 +948,7 @@ int main() {
     CUDA_CHECK(cudaStreamCreate(&stream));
 
     test_capture_and_av_scales(stream);
+    test_fp64_gptq_oracle(stream);
     test_synthetic_engine_and_guards(stream);
 
     const std::filesystem::path hess_dir = os::env_var("H3_HESSIANS_DIR");

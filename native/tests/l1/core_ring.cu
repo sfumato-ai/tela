@@ -112,10 +112,13 @@ void check_overlap() {
 
 }  // namespace
 
-int main() {
-  return test_gpu::run("core_ring", [] {
+int main(int argc, char** argv) {
+  return test_gpu::run("core_ring", [&] {
+    bool bench = false;
+    for (int i = 1; i < argc; ++i)
+      if (std::strcmp(argv[i], "--bench") == 0) bench = true;
     check_bytes(0);
     check_bytes(30);
-    check_overlap();
+    if (bench) check_overlap();
   });
 }

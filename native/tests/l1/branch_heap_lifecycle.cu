@@ -30,9 +30,10 @@ constexpr std::size_t GiB = std::size_t(1) << 30;
 constexpr std::size_t MiB = std::size_t(1) << 20;
 
 std::filesystem::path find_first(std::initializer_list<const char*> rels) {
-  const std::filesystem::path home(os::env_var("HOME"));
+  const std::filesystem::path root = check::models_dir();
+  if (root.empty()) return {};
   for (const char* r : rels) {
-    const std::filesystem::path p = home / r;
+    const std::filesystem::path p = root / r;
     if (std::filesystem::is_regular_file(p)) return p;
   }
   return {};
@@ -77,13 +78,13 @@ Request make_request() {
 int main() {
   return test_gpu::run("branch_heap_lifecycle", [] {
     const std::filesystem::path ckpt = find_first({
-        ".tela/models/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
-        ".tela/models/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
     });
     const std::filesystem::path lora_path = find_first({
-        ".tela/models/loras/pika_h3_flex_ref2va_v1_bf16.safetensors",
-        ".tela/models/loras/minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors",
-        ".tela/models/loras/MMH3-RealismSlider-V1.safetensors",
+        "loras/pika_h3_flex_ref2va_v1_bf16.safetensors",
+        "loras/minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors",
+        "loras/MMH3-RealismSlider-V1.safetensors",
     });
     if (ckpt.empty() || lora_path.empty()) throw check::Skip{"DiT INT8 checkpoint or LoRA not found"};
 

@@ -21,13 +21,6 @@ namespace {
 using namespace h3;
 using check::require;
 
-float bf16_to_f32(std::uint16_t bits) {
-  const std::uint32_t u = std::uint32_t(bits) << 16;
-  float f;
-  std::memcpy(&f, &u, 4);
-  return f;
-}
-
 struct Rng {
   std::uint64_t s = 0x9E3779B97F4A7C15ull;
   double uniform() {
@@ -69,15 +62,18 @@ void make_realistic_qkv(int heads, int rows, std::vector<__nv_bfloat16>& q, std:
   }
 }
 
-std::vector<double> cpu_oracle_dense(int heads, int rows, const std::vector<__nv_bfloat16>& q,
-                                     const std::vector<__nv_bfloat16>& k, const std::vector<__nv_bfloat16>& v,
-                                     int check_rows) {
+using test_gpu::DeviceBuf;
+
+std::vector<double> cpu_oracle_rows(int heads, int rows, const std::vector<__nv_bfloat16>& q,
+                                    const std::vector<__nv_bfloat16>& k, const std::vector<__nv_bfloat16>& v,
+                                    const std::vector<int>& q_rows) {
   const double scale = 1.0 / std::sqrt(double(attn::head_dim));
-  std::vector<double> out(std::size_t(heads) * check_rows * attn::head_dim, 0.0);
+  const int nq = int(q_rows.size());
+  std::vector<double> out(std::size_t(heads) * nq * attn::head_dim, 0.0);
   std::vector<double> scores(rows);
   for (int h = 0; h < heads; ++h) {
-    for (int qi = 0; qi < check_rows; ++qi) {
-      const int qr = (qi * rows) / check_rows;
+    for (int qi = 0; qi < nq; ++qi) {
+      const int qr = q_rows[qi];
       double mx = -1e300;
       for (int kr = 0; kr < rows; ++kr) {
         double dot = 0.0;
@@ -100,50 +96,33 @@ std::vector<double> cpu_oracle_dense(int heads, int rows, const std::vector<__nv
           const float vf = __bfloat162float(v[(std::size_t(h) * rows + kr) * attn::head_dim + d]);
           acc += scores[kr] * double(vf);
         }
-        out[(std::size_t(h) * check_rows + qi) * attn::head_dim + d] = acc / den;
+        out[(std::size_t(h) * nq + qi) * attn::head_dim + d] = acc / den;
       }
     }
   }
   return out;
 }
 
-double rel_l2_vs_oracle(const std::vector<double>& oracle, const std::vector<std::uint16_t>& got, int heads, int rows,
-                        int check_rows) {
-  double diff = 0.0, norm = 0.0;
+test_gpu::Parity parity_vs_oracle_rows(const std::vector<double>& oracle, const std::vector<__nv_bfloat16>& got,
+                                       int heads, const std::vector<int>& q_rows) {
+  const int nq = int(q_rows.size());
+  double diff = 0.0, norm = 0.0, got2 = 0.0, max_abs = 0.0;
   for (int h = 0; h < heads; ++h) {
-    for (int qi = 0; qi < check_rows; ++qi) {
-      const int qr = (qi * rows) / check_rows;
+    for (int qi = 0; qi < nq; ++qi) {
+      const int qr = q_rows[qi];
       for (int d = 0; d < attn::head_dim; ++d) {
-        const double w = oracle[(std::size_t(h) * check_rows + qi) * attn::head_dim + d];
-        const double g = double(bf16_to_f32(got[(std::size_t(qr) * heads + h) * attn::head_dim + d]));
-        require(std::isfinite(g), "non-finite output element in dense attention");
+        const double w = oracle[(std::size_t(h) * nq + qi) * attn::head_dim + d];
+        const double g = check::scalar_f64(got[(std::size_t(qr) * heads + h) * attn::head_dim + d]);
+        require(std::isfinite(g), "non-finite output element in fp4 attention");
         const double e = g - w;
         diff += e * e;
         norm += w * w;
+        got2 += g * g;
+        max_abs = std::max(max_abs, std::fabs(e));
       }
     }
   }
-  return std::sqrt(diff / std::max(norm, 1e-30));
-}
-
-double rel_l2_bf16(const std::vector<std::uint16_t>& ref, const std::vector<std::uint16_t>& got) {
-  double diff = 0.0, norm = 0.0;
-  for (std::size_t i = 0; i < ref.size(); ++i) {
-    const double r = double(bf16_to_f32(ref[i]));
-    const double g = double(bf16_to_f32(got[i]));
-    require(std::isfinite(g), "non-finite output element");
-    const double e = g - r;
-    diff += e * e;
-    norm += r * r;
-  }
-  return std::sqrt(diff / std::max(norm, 1e-30));
-}
-
-template <class T>
-T* dev_alloc(std::size_t count) {
-  void* p = nullptr;
-  CUDA_CHECK(cudaMalloc(&p, count * sizeof(T)));
-  return static_cast<T*>(p);
+  return {max_abs, std::sqrt(diff / std::max(norm, 1e-30)), std::sqrt(got2 / std::max(norm, 1e-30))};
 }
 
 void test_dense_accuracy(const gpu::Facts& facts, int heads, int rows) {
@@ -151,85 +130,76 @@ void test_dense_accuracy(const gpu::Facts& facts, int heads, int rows) {
   std::vector<__nv_bfloat16> hq, hk, hv;
   make_realistic_qkv(heads, rows, hq, hk, hv, rng);
   const int check_rows = std::min(rows, 128);
-  const std::vector<double> oracle = cpu_oracle_dense(heads, rows, hq, hk, hv, check_rows);
+  std::vector<int> q_rows(check_rows);
+  for (int qi = 0; qi < check_rows; ++qi) q_rows[qi] = (qi * rows) / check_rows;
+  const std::vector<double> oracle = cpu_oracle_rows(heads, rows, hq, hk, hv, q_rows);
 
-  const std::size_t qkv_elems = hq.size();
-  auto* dq = dev_alloc<__nv_bfloat16>(qkv_elems);
-  auto* dk = dev_alloc<__nv_bfloat16>(qkv_elems);
-  auto* dv = dev_alloc<__nv_bfloat16>(qkv_elems);
-  CUDA_CHECK(cudaMemcpy(dq, hq.data(), qkv_elems * 2, cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(dk, hk.data(), qkv_elems * 2, cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(dv, hv.data(), qkv_elems * 2, cudaMemcpyHostToDevice));
-
+  const DeviceBuf<__nv_bfloat16> dq(hq), dk(hk), dv(hv);
   std::vector<std::int32_t> horder(std::size_t(heads) * rows);
   for (int h = 0; h < heads; ++h)
     for (int r = 0; r < rows; ++r) horder[std::size_t(h) * rows + r] = r;
-  auto* dorder = dev_alloc<std::int32_t>(horder.size());
-  CUDA_CHECK(cudaMemcpy(dorder, horder.data(), horder.size() * 4, cudaMemcpyHostToDevice));
+  const DeviceBuf<std::int32_t> dorder(horder);
 
   const std::size_t ws_bytes = std::max(attn::dense_bytes(attn::Path::mma_fp8, rows, heads),
                                         attn::dense_bytes(attn::Path::mma_fp4, rows, heads));
-  auto* dws = dev_alloc<char>(ws_bytes);
-  auto* dout = dev_alloc<__nv_bfloat16>(qkv_elems);
-  const attn::Source src{.q = dq,
-                         .k = dk,
-                         .v = dv,
+  DeviceBuf<char> dws(ws_bytes);
+  DeviceBuf<__nv_bfloat16> dout(hq.size());
+  const attn::Source src{.q = dq.ptr,
+                         .k = dk.ptr,
+                         .v = dv.ptr,
                          .row_stride = attn::head_dim,
                          .head_stride = 1LL * rows * attn::head_dim,
                          .input = attn::Input::normed,
                          .queries = rows};
   const attn::Device dev{facts.sms, facts.smem_per_sm, facts.l2};
 
-  std::vector<std::uint16_t> out_fp8(qkv_elems), out_hyb(qkv_elems), out_full(qkv_elems), out_alt(qkv_elems);
-
+  std::vector<__nv_bfloat16> out_fp8, out_hyb, out_full;
   {
-    const attn::DenseOperands ops = attn::carve_dense(attn::Path::mma_fp8, dws, rows, heads);
-    attn::prepare_dense(attn::Path::mma_fp8, src, dorder, rows, heads, ops, nullptr);
-    attn::run_dense(attn::Path::mma_fp8, src, dorder, rows, heads, ops, attn::pick_shape(attn::Path::mma_fp8, dev), dout,
-                    nullptr);
+    const attn::DenseOperands ops = attn::carve_dense(attn::Path::mma_fp8, dws.ptr, rows, heads);
+    attn::prepare_dense(attn::Path::mma_fp8, src, dorder.ptr, rows, heads, ops, nullptr);
+    attn::run_dense(attn::Path::mma_fp8, src, dorder.ptr, rows, heads, ops, attn::pick_shape(attn::Path::mma_fp8, dev),
+                    dout.ptr, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMemcpy(out_fp8.data(), dout, qkv_elems * 2, cudaMemcpyDeviceToHost));
+    out_fp8 = dout.download();
   }
   {
-    const attn::DenseOperands ops = attn::carve_dense(attn::Path::mma_fp4, dws, rows, heads);
-    attn::prepare_dense_fp4_120a(src, dorder, rows, heads, ops, attn::Fp4PvMode::fp8, nullptr);
-    attn::run_dense_fp4_120a(src, dorder, rows, heads, ops, attn::pick_fp4_shape_120a(dev, attn::Fp4PvMode::fp8),
-                             attn::Fp4PvMode::fp8, dout, nullptr);
+    const attn::DenseOperands ops = attn::carve_dense(attn::Path::mma_fp4, dws.ptr, rows, heads);
+    attn::prepare_dense_fp4_120a(src, dorder.ptr, rows, heads, ops, attn::Fp4PvMode::fp8, nullptr);
+    attn::run_dense_fp4_120a(src, dorder.ptr, rows, heads, ops, attn::pick_fp4_shape_120a(dev, attn::Fp4PvMode::fp8),
+                             attn::Fp4PvMode::fp8, dout.ptr, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMemcpy(out_hyb.data(), dout, qkv_elems * 2, cudaMemcpyDeviceToHost));
+    out_hyb = dout.download();
   }
   {
-    const attn::DenseOperands ops = attn::carve_dense(attn::Path::mma_fp4, dws, rows, heads);
-    attn::prepare_dense_fp4_120a(src, dorder, rows, heads, ops, attn::Fp4PvMode::fp4, nullptr);
-    attn::run_dense_fp4_120a(src, dorder, rows, heads, ops, attn::Shape{12, 3}, attn::Fp4PvMode::fp4, dout, nullptr);
+    const attn::DenseOperands ops = attn::carve_dense(attn::Path::mma_fp4, dws.ptr, rows, heads);
+    attn::prepare_dense_fp4_120a(src, dorder.ptr, rows, heads, ops, attn::Fp4PvMode::fp4, nullptr);
+    attn::run_dense_fp4_120a(src, dorder.ptr, rows, heads, ops, attn::Shape{12, 3}, attn::Fp4PvMode::fp4, dout.ptr,
+                             nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMemcpy(out_full.data(), dout, qkv_elems * 2, cudaMemcpyDeviceToHost));
+    out_full = dout.download();
     for (attn::Shape s : std::vector<attn::Shape>{{4, 3}, {8, 3}, {8, 4}}) {
-      attn::run_dense_fp4_120a(src, dorder, rows, heads, ops, s, attn::Fp4PvMode::fp4, dout, nullptr);
+      attn::run_dense_fp4_120a(src, dorder.ptr, rows, heads, ops, s, attn::Fp4PvMode::fp4, dout.ptr, nullptr);
       CUDA_CHECK(cudaDeviceSynchronize());
-      CUDA_CHECK(cudaMemcpy(out_alt.data(), dout, qkv_elems * 2, cudaMemcpyDeviceToHost));
-      require(out_alt == out_full, "fp4 dense full shape determinism mismatch");
+      const auto out_alt = dout.download();
+      require(test_gpu::count_diff_bytes(out_alt.data(), out_full.data(), out_full.size() * 2) == 0,
+              "fp4 dense full shape determinism mismatch");
     }
   }
 
-  const double e_fp8 = rel_l2_vs_oracle(oracle, out_fp8, heads, rows, check_rows);
-  const double e_hyb = rel_l2_vs_oracle(oracle, out_hyb, heads, rows, check_rows);
-  const double e_full = rel_l2_vs_oracle(oracle, out_full, heads, rows, check_rows);
-  const double hyb_vs_fp8 = rel_l2_bf16(out_fp8, out_hyb);
-  const double full_vs_fp8 = rel_l2_bf16(out_fp8, out_full);
+  const auto p_fp8 = parity_vs_oracle_rows(oracle, out_fp8, heads, q_rows);
+  const auto p_hyb = parity_vs_oracle_rows(oracle, out_hyb, heads, q_rows);
+  const auto p_full = parity_vs_oracle_rows(oracle, out_full, heads, q_rows);
+  const auto hyb_vs_fp8 = test_gpu::compare_parity(out_hyb.data(), out_fp8.data(), out_fp8.size(), true);
+  const auto full_vs_fp8 = test_gpu::compare_parity(out_full.data(), out_fp8.data(), out_fp8.size(), true);
   std::printf(
-      "dense accuracy (heads=%d rows=%d): fp8_oracle=%.4f | fp4_hybrid(FP4 QK + FP8 PV) oracle=%.4f vs_fp8=%.4f | "
-      "fp4_full(FP4 QK + FP4 PV) oracle=%.4f vs_fp8=%.4f\n",
-      heads, rows, e_fp8, e_hyb, hyb_vs_fp8, e_full, full_vs_fp8);
-  require(e_hyb < 0.09, "fp4 hybrid dense rel_l2 vs oracle too high");
-  require(e_full < 0.12, "fp4 full dense rel_l2 vs oracle too high");
-
-  CUDA_CHECK(cudaFree(dq));
-  CUDA_CHECK(cudaFree(dk));
-  CUDA_CHECK(cudaFree(dv));
-  CUDA_CHECK(cudaFree(dorder));
-  CUDA_CHECK(cudaFree(dws));
-  CUDA_CHECK(cudaFree(dout));
+      "dense accuracy (heads=%d rows=%d): fp8=%.4f | fp4_hyb=%.4f (rms=%.4f, vs_fp8=%.4f) | "
+      "fp4_full=%.4f (rms=%.4f, vs_fp8=%.4f)\n",
+      heads, rows, p_fp8.rel_l2, p_hyb.rel_l2, p_hyb.rms_ratio, hyb_vs_fp8.rel_l2, p_full.rel_l2, p_full.rms_ratio,
+      full_vs_fp8.rel_l2);
+  require(p_hyb.rel_l2 < 0.06 && p_hyb.rms_ratio >= 0.95 && p_hyb.rms_ratio <= 1.05,
+          "fp4 hybrid dense rel_l2/rms_ratio vs FP64 oracle failed");
+  require(p_full.rel_l2 < 0.09 && p_full.rms_ratio >= 0.95 && p_full.rms_ratio <= 1.05,
+          "fp4 full dense rel_l2/rms_ratio vs FP64 oracle failed");
 }
 
 void test_spark_accuracy(int heads, int rows, int video_tokens) {
@@ -247,26 +217,17 @@ void test_spark_accuracy(int heads, int rows, int video_tokens) {
                   &hv[(std::size_t(h) * rows + r) * attn::head_dim], attn::head_dim * 2);
     }
 
-  const std::size_t qkv_elems = rq.size();
-  auto* dq = dev_alloc<__nv_bfloat16>(qkv_elems);
-  auto* dk = dev_alloc<__nv_bfloat16>(qkv_elems);
-  auto* dv = dev_alloc<__nv_bfloat16>(qkv_elems);
-  CUDA_CHECK(cudaMemcpy(dq, rq.data(), qkv_elems * 2, cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(dk, rk.data(), qkv_elems * 2, cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(dv, rv.data(), qkv_elems * 2, cudaMemcpyHostToDevice));
-
+  const DeviceBuf<__nv_bfloat16> dq(rq), dk(rk), dv(rv);
   std::vector<std::int32_t> hperm(std::size_t(heads) * video_tokens);
   for (int h = 0; h < heads; ++h)
     for (int i = 0; i < video_tokens; ++i) hperm[std::size_t(h) * video_tokens + i] = i;
-  auto* dperm = dev_alloc<std::int32_t>(hperm.size());
-  CUDA_CHECK(cudaMemcpy(dperm, hperm.data(), hperm.size() * 4, cudaMemcpyHostToDevice));
+  const DeviceBuf<std::int32_t> dperm(hperm);
+  DeviceBuf<char> dws(attn::spark_bytes(rows, heads));
+  DeviceBuf<__nv_bfloat16> dout(rq.size());
 
-  auto* dws = dev_alloc<char>(attn::spark_bytes(rows, heads));
-  auto* dout = dev_alloc<__nv_bfloat16>(qkv_elems);
-
-  const attn::Source src{.q = dq,
-                         .k = dk,
-                         .v = dv,
+  const attn::Source src{.q = dq.ptr,
+                         .k = dk.ptr,
+                         .v = dv.ptr,
                          .row_stride = 1LL * heads * attn::head_dim,
                          .head_stride = attn::head_dim,
                          .input = attn::Input::normed,
@@ -275,38 +236,42 @@ void test_spark_accuracy(int heads, int rows, int video_tokens) {
                            .heads = heads,
                            .video_tokens = video_tokens,
                            .topk = 0.2f,
-                           .query_permutation = dperm,
-                           .key_permutation = dperm};
+                           .query_permutation = dperm.ptr,
+                           .key_permutation = dperm.ptr};
   const attn::spark::Dims dims = attn::spark::make_dims(rows, rows, heads, video_tokens, 0.2f);
-  const attn::spark::Buffers bufs = attn::spark::carve(dws, dims);
+  const attn::spark::Buffers bufs = attn::spark::carve(dws.ptr, dims);
 
-  std::vector<std::uint16_t> out_fp8(qkv_elems), out_hyb(qkv_elems), out_full(qkv_elems);
-
-  attn::spark::run_spark_ordered(src, sa, nullptr, dws, dout, attn::Path::mma_fp8, nullptr);
+  attn::spark::run_spark_ordered(src, sa, nullptr, dws.ptr, dout.ptr, attn::Path::mma_fp8, nullptr);
   CUDA_CHECK(cudaDeviceSynchronize());
-  CUDA_CHECK(cudaMemcpy(out_fp8.data(), dout, qkv_elems * 2, cudaMemcpyDeviceToHost));
+  const auto out_fp8 = dout.download();
 
-  attn::spark::run_spark_fp4_120a(src, dims, dperm, dperm, nullptr, bufs, dout, attn::Fp4PvMode::fp8, nullptr);
+  attn::spark::run_spark_fp4_120a(src, dims, dperm.ptr, dperm.ptr, nullptr, bufs, dout.ptr, attn::Fp4PvMode::fp8,
+                                  nullptr);
   CUDA_CHECK(cudaDeviceSynchronize());
-  CUDA_CHECK(cudaMemcpy(out_hyb.data(), dout, qkv_elems * 2, cudaMemcpyDeviceToHost));
+  const auto out_hyb = dout.download();
 
-  attn::spark::run_spark_fp4_120a(src, dims, dperm, dperm, nullptr, bufs, dout, attn::Fp4PvMode::fp4, nullptr);
+  attn::spark::run_spark_fp4_120a(src, dims, dperm.ptr, dperm.ptr, nullptr, bufs, dout.ptr, attn::Fp4PvMode::fp4,
+                                  nullptr);
   CUDA_CHECK(cudaDeviceSynchronize());
-  CUDA_CHECK(cudaMemcpy(out_full.data(), dout, qkv_elems * 2, cudaMemcpyDeviceToHost));
+  const auto out_full = dout.download();
 
-  const double hyb_vs_fp8 = rel_l2_bf16(out_fp8, out_hyb);
-  const double full_vs_fp8 = rel_l2_bf16(out_fp8, out_full);
-  std::printf("spark accuracy (heads=%d rows=%d vt=%d): fp4_hybrid vs_fp8=%.4f | fp4_full vs_fp8=%.4f\n", heads, rows,
-              video_tokens, hyb_vs_fp8, full_vs_fp8);
-  require(hyb_vs_fp8 < 0.12, "fp4 hybrid spark rel_l2 vs fp8 too high");
-  require(full_vs_fp8 < 0.15, "fp4 full spark rel_l2 vs fp8 too high");
+  std::vector<int> suffix_rows;
+  for (int r = video_tokens; r < rows; r += 4) suffix_rows.push_back(r);
+  const auto suffix_oracle = cpu_oracle_rows(heads, rows, hq, hk, hv, suffix_rows);
+  const auto p_hyb_orc = parity_vs_oracle_rows(suffix_oracle, out_hyb, heads, suffix_rows);
+  const auto p_full_orc = parity_vs_oracle_rows(suffix_oracle, out_full, heads, suffix_rows);
 
-  CUDA_CHECK(cudaFree(dq));
-  CUDA_CHECK(cudaFree(dk));
-  CUDA_CHECK(cudaFree(dv));
-  CUDA_CHECK(cudaFree(dperm));
-  CUDA_CHECK(cudaFree(dws));
-  CUDA_CHECK(cudaFree(dout));
+  const auto hyb_vs_fp8 = test_gpu::compare_parity(out_hyb.data(), out_fp8.data(), out_fp8.size(), true);
+  const auto full_vs_fp8 = test_gpu::compare_parity(out_full.data(), out_fp8.data(), out_fp8.size(), true);
+  std::printf(
+      "spark accuracy (heads=%d rows=%d vt=%d): hyb_orc=%.4f (vs_fp8=%.4f) | full_orc=%.4f (vs_fp8=%.4f)\n",
+      heads, rows, video_tokens, p_hyb_orc.rel_l2, hyb_vs_fp8.rel_l2, p_full_orc.rel_l2, full_vs_fp8.rel_l2);
+  require(p_hyb_orc.rel_l2 < 0.06 && p_hyb_orc.rms_ratio >= 0.95 && p_hyb_orc.rms_ratio <= 1.05,
+          "fp4 hybrid spark suffix FP64 oracle failed");
+  require(p_full_orc.rel_l2 < 0.09 && p_full_orc.rms_ratio >= 0.95 && p_full_orc.rms_ratio <= 1.05,
+          "fp4 full spark suffix FP64 oracle failed");
+  require(hyb_vs_fp8.rel_l2 < 0.08, "fp4 hybrid spark rel_l2 vs fp8 too high");
+  require(full_vs_fp8.rel_l2 < 0.11, "fp4 full spark rel_l2 vs fp8 too high");
 }
 
 }

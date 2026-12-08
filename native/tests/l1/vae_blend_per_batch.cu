@@ -18,10 +18,12 @@ using namespace h3;
 using check::require;
 
 std::filesystem::path find_video_vae() {
-  const std::string home = os::env_var("HOME");
+  if (const std::string env = os::env_var("H3_VAE"); !env.empty() && std::filesystem::is_regular_file(env)) return env;
+  const std::filesystem::path root = check::models_dir();
+  if (root.empty()) return {};
   const std::vector<std::filesystem::path> cands{
-      std::filesystem::path(home) / ".tela/models/vae/minimax_h3_video_vae_int8_convrot.safetensors",
-      std::filesystem::path(home) / ".tela/models/vae/minimax_h3_video_vae_fp16.safetensors",
+      root / "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+      root / "vae/minimax_h3_video_vae_fp16.safetensors",
   };
   for (const auto& p : cands)
     if (std::filesystem::is_regular_file(p)) return p;

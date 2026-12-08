@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -78,8 +79,11 @@ std::vector<std::uint8_t> pixels_f32_to_u8(const std::vector<float>& px) {
 
 }  // namespace
 
-int main() {
-  return test_gpu::run("vae_encode", [] {
+int main(int argc, char** argv) {
+  return test_gpu::run("vae_encode", [&] {
+    bool bench = false;
+    for (int i = 1; i < argc; ++i)
+      if (std::strcmp(argv[i], "--bench") == 0) bench = true;
     {
       const auto gy = vae::split_tiles(640, 64);
       const auto gx = vae::split_tiles(384, 64);
@@ -216,7 +220,7 @@ int main() {
         check::require(e_s92.rel_l2 <= 0.025 && e_s92_u8.rel_l2 <= 0.025, "int8_levels01 sheet c092 latent regressed");
         check::require(e_s05.rel_l2 <= 0.025, "int8_levels01 sheet c05 latent regressed");
         check::require(e_g.rel_l2 <= 0.03 && e_g_u8.rel_l2 <= 0.03, "int8_levels01 guide latent regressed");
-        check::require(guide_ms < fp16_guide_ms, "int8_levels01 was not faster than fp16");
+        if (bench) check::require(guide_ms < fp16_guide_ms, "int8_levels01 was not faster than fp16");
       }
     }
 

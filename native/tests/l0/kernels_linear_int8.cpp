@@ -221,29 +221,39 @@ std::uint64_t lock_case() {
 }
 
 void test_fast_shapes(Rng& rng) {
-  constexpr int m = 32, n = 256, k = 512;
-  const std::size_t w_elems = sz(n, k);
-  const DeviceBuf<float> device_w(test_gpu::rand_f32_g4(rng, w_elems, 0.02));
-  DeviceBuf<std::int8_t> codes(w_elems);
-  DeviceBuf<float> scale(sz(n)), back(w_elems);
-  const linear::Weight w_view{.codes = codes.ptr, .scale = scale.ptr, .rows = n, .cols = k};
-  linear::quantize_weight(linear::Format::int8, device_w.ptr, std::nullopt, w_view, 0);
-  linear::quantize_weight(linear::Format::int8, device_w.ptr, 77, w_view, 0);
-  linear::dequantize_weight(linear::Format::int8, w_view, back.ptr, 0);
-
-  const std::vector<__nv_bfloat16> bias_host(sz(n), __float2bfloat16(0.125f));
-  const DeviceBuf<__nv_bfloat16> device_bias(bias_host);
-  const linear::Weight w_bias{.codes = codes.ptr, .scale = scale.ptr, .bias = device_bias.ptr, .rows = n, .cols = k};
-
-  for (linear::Input input : {linear::Input::plain, linear::Input::swiglu}) {
-    const int cols_in = input == linear::Input::swiglu ? 2 * k : k;
-    const DeviceBuf<__nv_bfloat16> device_x(test_gpu::rand_outlier_rows(rng, m, cols_in, 1.0, 0, true));
-    DeviceBuf<std::uint8_t> memory(linear::coded_bytes(linear::Format::int8, input, m, k));
-    DeviceBuf<__nv_bfloat16> y(sz(m, n));
-    const linear::Coded coded = linear::quantize(linear::Format::int8, linear::Path::base, input, device_x.ptr, m, k, memory.ptr, 0);
-    linear::multiply(linear::Format::int8, linear::Path::base, coded, w_bias, y.ptr, 0);
+  const Shape fast_shapes[] = {
+      {"fast_plain", 256, 512, false},
+      {"fast_swiglu", 256, 512, true},
+      {"fast_m1_plain", 384, 768, false},
+      {"fast_m1_swiglu", 384, 768, true},
+  };
+  for (const Shape& shape : fast_shapes) {
+    const Weights weights(rng, shape.n, shape.k);
+    const int m = (shape.n == 256) ? 33 : 1;
+    const auto bias = (shape.n == 256 && !shape.is_swiglu) ? test_gpu::rand_bf16_g4(rng, sz(shape.n), 5.0)
+                                                           : std::vector<__nv_bfloat16>{};
+    const Errors errors = score(weights, shape, m, rng, bias, shape.name);
+    require(errors.ours <= k_floor_margin * errors.floor,
+            std::string(shape.name) + ": fast error above the INT8 floor");
   }
+
+  constexpr int rows = 32, cols = 512;
+  const auto w = test_gpu::rand_f32_g4(rng, sz(rows, cols), 0.02);
+  const DeviceBuf<float> device_w(w);
+  DeviceBuf<std::int8_t> codes(w.size());
+  DeviceBuf<float> scale(sz(rows)), back(w.size());
+  const Round nearest = code_weights(device_w, std::nullopt, rows, cols, codes, scale);
+  const Round seeded = code_weights(device_w, 77, rows, cols, codes, scale);
+  require(nearest.codes != seeded.codes, "fast seeded codes must differ from nearest");
+  codes.upload(nearest.codes);
+  scale.upload(nearest.scale);
+  linear::dequantize_weight(linear::Format::int8, {.codes = codes.ptr, .scale = scale.ptr, .rows = rows, .cols = cols},
+                            back.ptr, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
+  const auto got = back.download();
+  const auto p = test_gpu::compare_parity(got.data(), w.data(), w.size(), true);
+  require(p.rel_l2 < 5e-2 && p.rms_ratio >= 0.95 && p.rms_ratio <= 1.05,
+          "fast int8 weight round-trip drifted vs input");
 }
 
 }

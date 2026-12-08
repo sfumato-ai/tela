@@ -5,6 +5,7 @@
 #include "kernels/linear/nvfp4_format.h"
 #include "kernels/linear/nvfp4_internal.h"
 #include "kernels/norm/norm.h"
+#include "models/qwen3vl/qwen3vl.h"
 #include "nvfp4_oracle.h"
 #include "test_gpu_utils.h"
 
@@ -515,6 +516,84 @@ void test_hsvd_calibration_r32() {
   }
 }
 
+void test_comfy_awq_native_gemm() {
+  Rng rng{202607};
+  constexpr int m = 37, n0 = 128, n1 = 128, n = n0 + n1, k = 512;
+  const auto w0_f = test_gpu::rand_f32(rng, sz(n0, k), 0.12f);
+  const auto w1_f = test_gpu::rand_f32(rng, sz(n1, k), 0.04f);
+  std::vector<std::uint8_t> q0(sz(n0, k / 2)), s0(sz(n0, k / 16));
+  std::vector<std::uint8_t> q1(sz(n1, k / 2)), s1(sz(n1, k / 16));
+  float s2_0 = 1.0f, s2_1 = 1.0f;
+  linear::nvfp4::quantize_host(w0_f.data(), n0, k, q0.data(), s0.data(), &s2_0, false, true);
+  linear::nvfp4::quantize_host(w1_f.data(), n1, k, q1.data(), s1.data(), &s2_1, false, true);
+  require(std::fabs(s2_0 - s2_1) > 0.25f * std::min(s2_0, s2_1), "test requires unequal weight_scale_2 across fused slices");
+
+  std::vector<std::uint8_t> q0_comfy(q0.size()), q1_comfy(q1.size());
+  text_encoder::detail::swap_fp4_nibbles(q0.data(), q0_comfy.data(), q0.size());
+  text_encoder::detail::swap_fp4_nibbles(q1.data(), q1_comfy.data(), q1.size());
+
+  auto swizzle_cutlass = [](const std::vector<std::uint8_t>& lin, int rows, int cols) {
+    const int k_blk = cols / 16;
+    const int row_tiles = (rows + 127) / 128;
+    const int k_tiles = (k_blk + 3) / 4;
+    std::vector<std::uint8_t> out(std::size_t(row_tiles) * k_tiles * 512, 0);
+    for (int r = 0; r < rows; ++r)
+      for (int c = 0; c < k_blk; ++c) {
+        const std::size_t dst = ((std::size_t(r / 128) * k_tiles + (c / 4)) * 32 + (r % 32)) * 16 +
+                                std::size_t((r % 128) / 32) * 4 + (c % 4);
+        out[dst] = lin[std::size_t(r) * k_blk + c];
+      }
+    return out;
+  };
+  const auto sw0 = swizzle_cutlass(s0, n0, k);
+  const auto sw1 = swizzle_cutlass(s1, n1, k);
+
+  std::vector<__nv_bfloat16> pre_scale(k);
+  for (int c = 0; c < k; ++c) pre_scale[c] = __float2bfloat16_rn((c % 16 == 0) ? 2.5f : (0.5f + 0.01f * float(c % 31)));
+
+  DeviceBuf<std::uint8_t> w_mem(linear::nvfp4::weight_bytes(n, k, true, 0));
+  const linear::Weight w = linear::nvfp4::place_weight(w_mem.ptr, n, k, 0, true, 0);
+
+  std::vector<std::uint8_t> q_packed(sz(n, k / 2));
+  text_encoder::detail::swap_fp4_nibbles(q0_comfy.data(), q_packed.data(), q0_comfy.size());
+  text_encoder::detail::swap_fp4_nibbles(q1_comfy.data(), q_packed.data() + q0_comfy.size(), q1_comfy.size());
+
+  const float max_s2 = std::max(s2_0, s2_1);
+  const std::size_t packed_u32 = sz(linear::nvfp4::scale_k64_count(k), linear::nvfp4::scale_row_stride(n));
+  std::vector<std::uint32_t> s_packed(packed_u32, 0u);
+  text_encoder::detail::repack_swizzled_nvfp4_scales(sw0.data(), s_packed.data(), n0, k, 0, n, s2_0 / max_s2);
+  text_encoder::detail::repack_swizzled_nvfp4_scales(sw1.data(), s_packed.data(), n1, k, n0, n, s2_1 / max_s2);
+
+  std::vector<__nv_bfloat16> smooth_h(k);
+  text_encoder::detail::invert_pre_quant_scale(pre_scale.data(), smooth_h.data(), k);
+
+  test_gpu::upload_vec(const_cast<void*>(w.codes), q_packed);
+  test_gpu::upload_vec(const_cast<std::uint8_t*>(w.block_scale), s_packed);
+  CUDA_CHECK(cudaMemcpy(const_cast<float*>(w.scale), &max_s2, sizeof(float), cudaMemcpyHostToDevice));
+  test_gpu::upload_vec(const_cast<__nv_bfloat16*>(w.smooth_scale), smooth_h);
+
+  std::vector<float> deq_ref(sz(n, k));
+  linear::nvfp4::dequantize_host(q0.data(), s0.data(), s2_0, n0, k, deq_ref.data(), false);
+  linear::nvfp4::dequantize_host(q1.data(), s1.data(), s2_1, n1, k, deq_ref.data() + sz(n0, k), false);
+
+  const auto x_bf16 = test_gpu::rand_bf16(rng, sz(m, k), 0.5);
+  std::vector<float> x_scaled(sz(m, k));
+  for (int r = 0; r < m; ++r)
+    for (int c = 0; c < k; ++c)
+      x_scaled[sz(r, k) + c] = __bfloat162float(x_bf16[sz(r, k) + c]) * __bfloat162float(pre_scale[c]);
+  const auto y_fp64 = test_gpu::gemm_ref_f64(x_scaled.data(), deq_ref.data(), m, n, k);
+
+  for (const linear::Path path : {linear::Path::base, linear::Path::w4a8}) {
+    const auto y_got = run_linear(path, linear::Input::plain, x_bf16, w, m, k);
+    const auto p = test_gpu::compare_parity(y_got.data(), y_fp64.data(), y_fp64.size());
+    const double bar = (path == linear::Path::w4a8) ? 0.03 : 0.08;
+    std::printf("  [comfy-awq %-7s] m=%-3d n=%-3d k=%-3d rel_l2=%.4f rms_ratio=%.4f\n", path_tag(path), m, n, k, p.rel_l2,
+                p.rms_ratio);
+    require(p.rel_l2 < bar && p.rms_ratio >= 0.95 && p.rms_ratio <= 1.05,
+            std::string("Comfy AWQ native ") + path_tag(path) + " GEMM mismatch: rel_l2=" + std::to_string(p.rel_l2));
+  }
+}
+
 void run_bench() {
   constexpr int r32 = linear::nvfp4::k_default_rank;
   struct Shape {
@@ -580,6 +659,7 @@ int main(int argc, char** argv) {
     test_calibrated_smooth_gemm();
     test_svd_rank32_gemm();
     test_hsvd_calibration_r32();
+    test_comfy_awq_native_gemm();
     if (bench) run_bench();
   });
 }

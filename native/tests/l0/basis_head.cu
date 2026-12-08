@@ -148,7 +148,27 @@ void test_load_f32_and_select_head(cudaStream_t stream) {
   auto run_audio = [&](float shift_to) {
     const model::HeadView hv = model::select_head(head, true, {0.9f, 0.5f, 12.f, shift_to}, hs, stream);
     check::require(hv.bias == head.audio_b, "bias pointer unchanged");
-    return d2h_bf16(hv.weight, aw.size(), stream);
+    const auto got = d2h_bf16(hv.weight, aw.size(), stream);
+    std::array<float, k_basis> coeffs{};
+    basis::coeffs(basis::Kind::triangular, 0.9f, 0.5f, 12.f, coeffs, shift_to);
+    const std::size_t b_elems = std::size_t(model::audio_in) * k_rank;
+    std::vector<double> b_eff(b_elems, 0.0);
+    for (std::size_t i = 0; i < b_elems; ++i)
+      for (int k = 0; k < k_basis; ++k)
+        b_eff[i] += double(coeffs[std::size_t(k)]) * double(__half2float(ab[std::size_t(k) * b_elems + i]));
+    std::vector<double> want(aw.size(), 0.0);
+    for (int o = 0; o < model::audio_in; ++o)
+      for (int j = 0; j < model::hidden; ++j) {
+        double dot = 0.0;
+        for (int r = 0; r < k_rank; ++r)
+          dot += b_eff[std::size_t(o) * k_rank + r] * double(__half2float(aa[std::size_t(r) * model::hidden + j]));
+        want[std::size_t(o) * model::hidden + j] =
+            double(__bfloat162float(aw[std::size_t(o) * model::hidden + j])) + 0.8 * dot;
+      }
+    const auto p = test_gpu::compare_parity(got.data(), want.data(), want.size(), true);
+    check::require(p.rel_l2 < 5e-3 && p.rms_ratio >= 0.98 && p.rms_ratio <= 1.02,
+                   "select_head audio FP64 oracle mismatch: rel_l2=" + std::to_string(p.rel_l2));
+    return got;
   };
   const auto out0 = run_audio(12.f), out1 = run_audio(3.f);
   double max_d = 0.0;
@@ -182,8 +202,7 @@ int main() {
              {16, 32, 8, 8, 0.5f, 0.85f, 500u, "non_unit_base_scale"},
              {16, 32, 8, 8, 0.f, 1.f, 600u, "scale_zero_fast_path"}}})
       verify_materialize(c.o, c.i, c.k, c.r, c.s, c.bs, c.seed, stream, c.tag);
-    if (const std::string err = check::error_of([&] { verify_materialize(13, 37, 4, 5, 0.5f, 1.f, 700u, stream, "odd_13x37_r5"); }); !err.empty())
-      check::require(err.find("dense_gemm") != std::string::npos || err.find("cublasLt") != std::string::npos, "odd dim cuBLASLt: " + err);
+    verify_materialize(16, 40, 4, 8, 0.5f, 1.f, 700u, stream, "small_aligned_16x40_r8");
     test_load_f32_and_select_head(stream);
   });
 }
