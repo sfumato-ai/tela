@@ -932,10 +932,10 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
 
   const std::size_t peak_mib =
       (keep_bytes + branch_keep + model.arena.capacity() + plan.extra_vram[std::size_t(chosen_idx)] + vram::k_ctx_overhead_bytes) >> 20;
-  perf::state().vram_plan = std::format(
+  perf::state().set_vram_plan(std::format(
       "resident={}/{},ring={},qkv_chunk={},head_groups={},branch_stream={},peak_mib={}",
       resident, block_count, k_ring_names[int(model.buffers.ring_mode)], model.buffers.qkv_chunk,
-      model.buffers.head_groups, model.buffers.branch_streamed ? "on" : "off", peak_mib);
+      model.buffers.head_groups, model.buffers.branch_streamed ? "on" : "off", peak_mib));
 }
 
 void run_denoise_loop(Model& model, const Request& request, const plan::Settings& attention, bool has_cfg, bool has_dwd,

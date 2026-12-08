@@ -150,7 +150,14 @@ cublasLtHandle_t lt_handle(int device) {
     if (switched) (void)cudaSetDevice(prev);
     throw;
   }
-  if (switched) CUDA_CHECK(cudaSetDevice(prev));
+  if (switched) {
+    try {
+      CUDA_CHECK(cudaSetDevice(prev));
+    } catch (...) {
+      if (created) cublasLtDestroy(created);
+      throw;
+    }
+  }
   table[device].store(created, std::memory_order_release);
   return created;
 }

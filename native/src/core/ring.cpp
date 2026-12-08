@@ -68,6 +68,21 @@ PinPlan check_pin_budget(const PinBudget& b) noexcept {
   return PinPlan::ok;
 }
 
+PinPlan reserve_pin_budget(std::atomic<std::size_t>& total_pinned, PinBudget b) noexcept {
+  b.pinned_bytes = total_pinned.load(std::memory_order_relaxed);
+  for (;;) {
+    const PinPlan plan = check_pin_budget(b);
+    if (plan == PinPlan::low_host_ram || plan == PinPlan::pin_limit) return plan;
+    if (total_pinned.compare_exchange_weak(b.pinned_bytes, b.pinned_bytes + b.span_bytes,
+                                           std::memory_order_acq_rel, std::memory_order_relaxed))
+      return plan;
+  }
+}
+
+void release_pin_budget(std::atomic<std::size_t>& total_pinned, std::size_t span_bytes) noexcept {
+  if (span_bytes > 0) total_pinned.fetch_sub(span_bytes, std::memory_order_acq_rel);
+}
+
 Pinned::Pinned(std::size_t bytes, std::size_t headroom_bytes) : Pinned(bytes, UnpinnedTag{}) {
   (void)pin(0, size_, headroom_bytes, "host_pin_pageable");
 }
@@ -122,24 +137,18 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
       .residency = os::host_range_residency(data_ + start, span),
       .is_reserved = is_reserved_,
   };
-  PinPlan plan = PinPlan::ok;
-  for (;;) {
-    plan = check_pin_budget(budget);
-    if (plan == PinPlan::low_host_ram || plan == PinPlan::pin_limit) {
-      if (perf_key)
-        perf::state().note(perf_key, plan == PinPlan::low_host_ram ? "low_host_ram" : "cudaHostRegister_fallback");
-      return false;
-    }
-    if (g_pinned_bytes.compare_exchange_weak(budget.pinned_bytes, budget.pinned_bytes + span,
-                                             std::memory_order_acq_rel, std::memory_order_relaxed))
-      break;
+  const PinPlan plan = reserve_pin_budget(g_pinned_bytes, budget);
+  if (plan == PinPlan::low_host_ram || plan == PinPlan::pin_limit) {
+    if (perf_key)
+      perf::state().note(perf_key, plan == PinPlan::low_host_ram ? "low_host_ram" : "cudaHostRegister_fallback");
+    return false;
   }
   if (plan == PinPlan::trim_ws) os::trim_working_set(std::size_t(256) << 20);
   if (is_reserved_) {
     try {
       os::commit_host(data_, start, span);
     } catch (...) {
-      g_pinned_bytes.fetch_sub(span, std::memory_order_acq_rel);
+      release_pin_budget(g_pinned_bytes, span);
       throw;
     }
   }
@@ -150,7 +159,7 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
     is_pinned_ = true;
     return true;
   }
-  g_pinned_bytes.fetch_sub(span, std::memory_order_acq_rel);
+  release_pin_budget(g_pinned_bytes, span);
   (void)cudaGetLastError();
   if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
   return false;
@@ -159,7 +168,7 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
 void Pinned::unpin() noexcept {
   if (is_pinned_ && pinned_base_) {
     (void)cudaHostUnregister(pinned_base_);
-    g_pinned_bytes.fetch_sub(pinned_bytes_, std::memory_order_acq_rel);
+    release_pin_budget(g_pinned_bytes, pinned_bytes_);
   }
   pinned_base_ = nullptr;
   pinned_bytes_ = 0;
@@ -175,7 +184,11 @@ Pinned::~Pinned() noexcept {
 }
 
 Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader)
-    : pieces_(pieces), uploader_(uploader), slots_(slots), device_(device), compute_(compute) {
+    : pieces_(pieces),
+      uploader_(uploader),
+      window_{static_cast<int>(pieces.copies.size()), slots, 0, 0},
+      device_(device),
+      compute_(compute) {
   if (slots < 1 || pieces.copies.empty() || pieces.slot_bytes == 0)
     throw std::invalid_argument("Ring: needs slots, pieces and a slot size");
   for (const auto& copies : pieces.copies)
@@ -200,16 +213,16 @@ Ring::~Ring() noexcept = default;
 
 void Ring::issue() try {
   if (issue_error_) std::rethrow_exception(issue_error_);
-  const int count = static_cast<int>(pieces_.copies.size());
-  for (; issued_ < count && issued_ < released_ + slots_; ++issued_) {
-    const int piece = issued_;
-    if (piece >= slots_) freed_[static_cast<std::size_t>(piece - slots_)].wait_on(copy_);
-    std::byte* dst = device_ + static_cast<std::size_t>(piece % slots_) * pieces_.slot_bytes;
+  while (window_.can_issue()) {
+    const int piece = window_.issued;
+    if (piece >= window_.slots) freed_[static_cast<std::size_t>(piece - window_.slots)].wait_on(copy_);
+    std::byte* dst = device_ + static_cast<std::size_t>(window_.slot_of(piece)) * pieces_.slot_bytes;
     for (const Copy& copy : pieces_.copies[static_cast<std::size_t>(piece)]) {
       if (copy.file) uploader_->upload_streamed(dst + copy.offset, copy, copy_);
       else CUDA_CHECK(cudaMemcpyAsync(dst + copy.offset, copy.host, copy.bytes, cudaMemcpyHostToDevice, copy_));
     }
     copied_[static_cast<std::size_t>(piece)].record(copy_);
+    window_.next_issue();
   }
 } catch (...) {
   if (uploader_) {
@@ -220,31 +233,27 @@ void Ring::issue() try {
 }
 
 const std::byte* Ring::acquire(int piece) {
-  if (piece < 0 || piece >= static_cast<int>(pieces_.copies.size()))
-    throw std::out_of_range("Ring::acquire: no piece " + std::to_string(piece));
+  window_.check_acquire_range(piece);
   issue();
-  if (piece >= issued_)
-    throw std::logic_error("Ring::acquire: piece " + std::to_string(piece) + " waits for piece " +
-                           std::to_string(piece - slots_) + " to be released");
+  window_.check_acquired(piece);
   copied_[static_cast<std::size_t>(piece)].wait_on(compute_);
   return slot(piece);
 }
 
 void Ring::release(int piece) {
-  if (piece != released_)
-    throw std::logic_error("Ring::release: pieces are released in order, expected " + std::to_string(released_));
+  window_.check_release(piece);
   freed_[static_cast<std::size_t>(piece)].record(compute_);
-  ++released_;
+  ++window_.released;
   issue();
 }
 
 void Ring::release_nothrow(int piece) noexcept {
-  if (piece != released_) return;
+  if (piece != window_.released) return;
   if (cudaEventRecord(freed_[static_cast<std::size_t>(piece)], compute_) != cudaSuccess) {
     (void)cudaGetLastError();
     return;
   }
-  ++released_;
+  ++window_.released;
   try { issue(); } catch (...) { issue_error_ = std::current_exception(); }
 }
 

@@ -72,7 +72,7 @@ PinnedUploader::PinnedUploader(const char* note_tag, std::size_t slot_bytes, int
 PinnedUploader::~PinnedUploader() noexcept { release(); }
 
 bool PinnedUploader::ensure_gpu() {
-  if (gpu_init_attempted_) return ready_;
+  if (gpu_init_attempted_) return ready_.load(std::memory_order_acquire);
   gpu_init_attempted_ = true;
   const std::size_t alloc_bytes = slot_bytes_ + 2 * k_direct_align_bytes;
   auto fail = [&](const char* reason, bool clear) {
@@ -93,7 +93,7 @@ bool PinnedUploader::ensure_gpu() {
   } catch (const std::exception&) {
     return fail("pinned_alloc_failed", true);
   }
-  ready_ = true;
+  ready_.store(true, std::memory_order_release);
   return true;
 }
 
@@ -211,6 +211,7 @@ void PinnedUploader::upload_streamed(void* dst_dev, const Copy& copy, cudaStream
     upload(dst_dev, copy.host, copy.bytes, stream);
     return;
   }
+  std::lock_guard<std::mutex> op_lock(op_mu_);
   const auto offset = copy.file->offset_of(copy.host, copy.bytes);
   if (!offset) throw std::invalid_argument("upload_streamed: source outside checkpoint");
   if (ensure_gpu()) {
@@ -243,6 +244,7 @@ void PinnedUploader::upload_staged(void* dst_dev, const ByteSource& src, cudaStr
 }
 
 void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t stream) {
+  std::lock_guard<std::mutex> op_lock(op_mu_);
   const std::vector<std::size_t> order = sort_indices(copies);
   if (order.empty()) return;
   if (!ensure_gpu()) {
@@ -342,6 +344,7 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
 }
 
 void PinnedUploader::download(void* dst_host, const void* src_dev, std::size_t bytes, cudaStream_t stream) {
+  std::lock_guard<std::mutex> op_lock(op_mu_);
   if (bytes == 0) return;
   if (!dst_host || !src_dev) throw std::invalid_argument("PinnedUploader::download: null pointer");
   if (!ensure_gpu()) {
@@ -349,7 +352,7 @@ void PinnedUploader::download(void* dst_host, const void* src_dev, std::size_t b
     gpu::sync_setup(stream);
     return;
   }
-  drain();
+  drain_locked();
   auto* dst = static_cast<std::byte*>(dst_host);
   const auto* src = static_cast<const std::byte*>(src_dev);
   struct PendingD2h {
@@ -379,7 +382,7 @@ void PinnedUploader::download(void* dst_host, const void* src_dev, std::size_t b
     flush_slot(slot_);
     flush_slot(slot_ ^ 1);
   } catch (...) {
-    drain();
+    drain_locked();
     throw;
   }
 }
@@ -391,6 +394,7 @@ void PinnedUploader::read_host(void* dst_host, const ByteSource& src) {
 }
 
 void PinnedUploader::read_host_batch(std::span<const HostCopy> copies) {
+  std::lock_guard<std::mutex> op_lock(op_mu_);
   const std::vector<std::size_t> order = sort_indices(copies);
   if (order.empty()) return;
   for (std::size_t i = 0; i < order.size();) {
@@ -438,13 +442,18 @@ void PinnedUploader::read_host_batch(std::span<const HostCopy> copies) {
   }
 }
 
-void PinnedUploader::drain() noexcept {
+void PinnedUploader::drain_locked() noexcept {
   for (int i = 0; i < 2; ++i) {
     if (in_flight_[i] && done_[i]) {
       done_[i].sync_nothrow();
       in_flight_[i] = false;
     }
   }
+}
+
+void PinnedUploader::drain() noexcept {
+  std::lock_guard<std::mutex> op_lock(op_mu_);
+  drain_locked();
 }
 
 void PinnedUploader::run_slice(const Job& j, int tid, int nthreads) {
@@ -521,17 +530,22 @@ void PinnedUploader::worker_loop(int tid) {
 }
 
 void PinnedUploader::clear_gpu_buffers() noexcept {
-  drain();
+  drain_locked();
   for (int i = 0; i < 2; ++i) {
     done_[i].reset();
     buf_[i].reset();
   }
-  ready_ = false;
+  ready_.store(false, std::memory_order_release);
+}
+
+void PinnedUploader::release_gpu_locked() noexcept {
+  clear_gpu_buffers();
+  gpu_init_attempted_ = false;
 }
 
 void PinnedUploader::release_gpu() noexcept {
-  clear_gpu_buffers();
-  gpu_init_attempted_ = false;
+  std::lock_guard<std::mutex> op_lock(op_mu_);
+  release_gpu_locked();
 }
 
 void PinnedUploader::stop_workers() noexcept {
@@ -545,8 +559,8 @@ void PinnedUploader::stop_workers() noexcept {
   workers_.clear();
 }
 
-void PinnedUploader::release_staging() noexcept {
-  release_gpu();
+void PinnedUploader::release_staging_locked() noexcept {
+  release_gpu_locked();
   if (host_bounce_) {
     os::free_host(host_bounce_, host_bounce_alloc_bytes_);
     host_bounce_ = nullptr;
@@ -554,9 +568,15 @@ void PinnedUploader::release_staging() noexcept {
   }
 }
 
+void PinnedUploader::release_staging() noexcept {
+  std::lock_guard<std::mutex> op_lock(op_mu_);
+  release_staging_locked();
+}
+
 void PinnedUploader::release() noexcept {
+  std::lock_guard<std::mutex> op_lock(op_mu_);
   stop_workers();
-  release_staging();
+  release_staging_locked();
 }
 
 }

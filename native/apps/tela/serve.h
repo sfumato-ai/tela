@@ -1355,10 +1355,11 @@ class ApiRouter {
   ApiRouter& operator=(const ApiRouter&) = delete;
 
   void shutdown() noexcept {
+    std::lock_guard<std::mutex> slk(shutdown_mu_);
     {
       std::lock_guard<std::mutex> lk(jobs_mu_);
-      if (stopped_) return;
-      stopped_ = true;
+      if (stopped_.load(std::memory_order_acquire)) return;
+      stopped_.store(true, std::memory_order_release);
     }
     jobs_cv_.notify_all();
     if (worker_.joinable()) worker_.join();
@@ -1367,6 +1368,7 @@ class ApiRouter {
       for (const auto& [_, rec] : jobs_) remove_job_files(*rec);
       jobs_.clear();
       queue_.clear();
+      job_order_.clear();
     }
     {
       std::lock_guard<std::mutex> lk(img_mu_);
@@ -1595,6 +1597,11 @@ class ApiRouter {
 
   void store_image_artifact(const std::string& id, const std::filesystem::path& path, const std::string& mime) {
     std::lock_guard<std::mutex> lk(img_mu_);
+    if (stopped_.load(std::memory_order_acquire)) {
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+      return;
+    }
     images_[id] = {path, mime};
     image_order_.push_back(id);
     while (image_order_.size() > k_max_image_artifacts) {
@@ -1674,6 +1681,10 @@ class ApiRouter {
     nlohmann::json body;
     {
       std::lock_guard<std::mutex> lk(jobs_mu_);
+      if (stopped_.load(std::memory_order_acquire)) {
+        remove_job_files(*rec);
+        return json_response(503, openai_error(503, "server shutting down"));
+      }
       std::size_t active = 0;
       for (const auto& [_, e] : jobs_)
         if (e->status == VideoJobStatus::queued || e->status == VideoJobStatus::in_progress) ++active;
@@ -1781,8 +1792,8 @@ class ApiRouter {
       std::shared_ptr<VideoRecord> rec;
       {
         std::unique_lock<std::mutex> lk(jobs_mu_);
-        jobs_cv_.wait(lk, [&] { return stopped_ || !queue_.empty(); });
-        if (stopped_) return;
+        jobs_cv_.wait(lk, [&] { return stopped_.load(std::memory_order_acquire) || !queue_.empty(); });
+        if (stopped_.load(std::memory_order_acquire)) return;
         const std::string id = std::move(queue_.front());
         queue_.pop_front();
         const auto it = jobs_.find(id);
@@ -1799,6 +1810,17 @@ class ApiRouter {
         if (rec->status == VideoJobStatus::in_progress) rec->progress = std::clamp(pct, 1, 99);
       };
 
+      auto fail_job = [&](std::string msg) {
+        std::lock_guard<std::mutex> lk(jobs_mu_);
+        rec->error = std::move(msg);
+        rec->status = VideoJobStatus::failed;
+        rec->completed_at = unix_now();
+        rec->ended_tp = Clock::now();
+        rec->has_ended = true;
+        std::error_code ec;
+        std::filesystem::remove(rec->output_path, ec);
+      };
+
       try {
         RenderResult res = run_render(rec->job, on_progress);
         std::lock_guard<std::mutex> lk(jobs_mu_);
@@ -1809,14 +1831,9 @@ class ApiRouter {
         rec->ended_tp = Clock::now();
         rec->has_ended = true;
       } catch (const std::exception& e) {
-        std::lock_guard<std::mutex> lk(jobs_mu_);
-        rec->error = e.what();
-        rec->status = VideoJobStatus::failed;
-        rec->completed_at = unix_now();
-        rec->ended_tp = Clock::now();
-        rec->has_ended = true;
-        std::error_code ec;
-        std::filesystem::remove(rec->output_path, ec);
+        fail_job(e.what());
+      } catch (...) {
+        fail_job("unknown render error");
       }
 
       std::vector<std::filesystem::path> inputs_to_rm;
@@ -1834,9 +1851,10 @@ class ApiRouter {
   bool owns_work_dir_ = false;
   std::atomic<std::uint64_t> seq_{0}, renders_{0};
 
+  std::mutex shutdown_mu_;
   std::mutex jobs_mu_;
   std::condition_variable jobs_cv_;
-  bool stopped_ = false;
+  std::atomic<bool> stopped_{false};
   std::map<std::string, std::shared_ptr<VideoRecord>> jobs_;
   std::deque<std::string> job_order_, queue_;
   std::thread worker_;
@@ -1844,6 +1862,23 @@ class ApiRouter {
   std::mutex img_mu_;
   std::map<std::string, ImageArtifact> images_;
   std::deque<std::string> image_order_;
+};
+
+class HttpServer {
+ public:
+  HttpServer(ApiRouter& router, std::string host, int port, int max_workers = 64);
+  ~HttpServer() noexcept;
+  HttpServer(const HttpServer&) = delete;
+  HttpServer& operator=(const HttpServer&) = delete;
+
+  int port() const noexcept;
+  const std::string& host() const noexcept;
+  void run(const std::atomic<bool>* external_stop = nullptr);
+  void stop() noexcept;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 int serve(const ServeConfig& cfg);

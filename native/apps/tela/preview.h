@@ -4,6 +4,7 @@
 #include "h3/engine.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -128,9 +129,11 @@ class PreviewHud {
   void restore_terminal();
 
   mutable std::mutex mu_;
+  mutable std::mutex tty_mu_;
   std::condition_variable cv_;
   std::thread worker_;
-  bool running_ = false, dirty_ = false, is_finished_ = false, has_drawn_ = false, has_cal_line_ = false;
+  std::atomic<bool> is_finished_{false};
+  bool running_ = false, dirty_ = false, has_drawn_ = false, has_cal_line_ = false;
   int saved_stderr_fd_ = -1, term_cols_ = 80, term_rows_ = 0;
   std::FILE* tty_ = nullptr;
   bool has_grid_ = false, has_stream_work_ = false;
@@ -138,6 +141,7 @@ class PreviewHud {
 
   HudSnapshot snap_;
   PreviewGrid grid_;
+  std::uint64_t grid_gen_ = 0;
   std::chrono::steady_clock::time_point render_t0_{}, stage_t0_{}, last_anim_t_{};
 
   std::array<std::unique_ptr<Pinned>, 2> pinned_z0_;

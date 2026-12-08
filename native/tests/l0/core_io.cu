@@ -329,6 +329,21 @@ void run_cached_retry(const fs::path& path, const std::vector<std::uint8_t>& ref
 }
 #endif
 
+void run_download_roundtrip(const std::vector<std::uint8_t>& ref) {
+  constexpr std::size_t k_slot_bytes = std::size_t(4) << 20;
+  constexpr std::size_t k_bytes = (std::size_t(9) << 20) + 321;
+  h3::PinnedUploader up("test_core_io_download", k_slot_bytes, 4);
+  h3::Arena dev;
+  dev.resize(k_bytes);
+  h3::gpu::Stream stream = h3::gpu::Stream::create(true);
+  up.upload(dev.at(0), ref.data(), k_bytes, stream.get());
+  std::vector<std::uint8_t> back(k_bytes, 0);
+  up.download(back.data(), dev.at(0), k_bytes, stream.get());
+  require(up.ready(), "PinnedUploader::download exercised staged pinned path");
+  require(std::memcmp(back.data(), ref.data(), k_bytes) == 0, "PinnedUploader::download bit-exact parity");
+  up.release_staging();
+}
+
 }
 
 int main() {
@@ -350,6 +365,7 @@ int main() {
       run_parity_case(path, ref, false);
       run_parity_case(path, ref, true);
       run_edge_cases(path, ref);
+      run_download_roundtrip(ref);
 #ifdef _WIN32
       run_partial_upload_retry(path, ref);
       run_cached_retry(path, ref);

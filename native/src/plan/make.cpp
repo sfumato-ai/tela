@@ -194,7 +194,7 @@ void record_ref_cache_perf(const Settings& settings, const plan::Layout& layout,
   if (!ref_cache_active(settings, layout) || !resources.cache || resources.cache->host_bytes() == 0) return;
   const int reusable = layout.rows - reusable_begin(layout);
   const int ref_pct = int(std::lround(100.0 * double(reusable) / std::max(1, layout.rows)));
-  perf::state().ref_cache = {.active = true, .steps = ref_cache_steps_label(settings, steps), .ref_pct = ref_pct};
+  perf::state().set_ref_cache({.active = true, .steps = ref_cache_steps_label(settings, steps), .ref_pct = ref_pct});
 }
 
 int reuse_max_blocks(const Settings& settings, int blocks) {
