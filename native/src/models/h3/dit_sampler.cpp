@@ -941,6 +941,8 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
 void run_denoise_loop(Model& model, const Request& request, const plan::Settings& attention, bool has_cfg, bool has_dwd,
                       CfgState& cfg, Arena& dwd_cap_arena, DwdCapture& dwd_capture, Result& result,
                       const TimerEvents& timer, cudaStream_t stream) {
+  if (has_dwd && has_cfg)
+    throw std::runtime_error("dwd_adapter: --dwd-adapter does not support CFG (--cfg > 1.0); use --cfg 1.0 or omit --dwd-adapter");
   Buffers& b = model.buffers;
   const int steps = int(request.sigmas.size()) - 1;
   const int dwd_video_rows = video_segment_rows(request.layout);

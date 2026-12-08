@@ -97,7 +97,7 @@ std::vector<h3_picture> checked_sheets(const h3_inputs& in, const Geometry& g, c
 
 std::vector<h3_video> checked_guides(const h3_inputs& in, const Geometry& g, const char* stage) {
   if (g.guides.empty()) return {};
-  std::vector<h3_video> guides = input_guides(in);
+  std::vector<h3_video> guides = input_guides(in, g.audio_mode);
   if (guides.size() != g.guides.size())
     throw std::runtime_error(std::string(stage) + ": guide count does not match geometry");
   return guides;
@@ -105,7 +105,7 @@ std::vector<h3_video> checked_guides(const h3_inputs& in, const Geometry& g, con
 
 std::vector<h3_audio_ref> checked_standalone_audios(const h3_inputs& in, const Geometry& g, const char* stage) {
   if (g.standalone_audios.empty()) return {};
-  std::vector<h3_audio_ref> audios = standalone_audios(in);
+  std::vector<h3_audio_ref> audios = standalone_audios(in, g.audio_mode);
   if (audios.size() != g.standalone_audios.size())
     throw std::runtime_error(std::string(stage) + ": standalone audio count does not match geometry");
   return audios;
@@ -573,7 +573,8 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     for (std::size_t si = 0; si < pics.size(); ++si)
       if (window_scope_includes(g.sheets[si].window_mask, window_index)) pic_indices.push_back(int(si) + 1);
     for (int rm = 0; rm < g.visual_refmod_count; ++rm) pic_indices.push_back(int(pics.size()) + rm + 1);
-    clip.prefix_segments = remake_prefix_segments(g.frames, pic_indices, include_video);
+    const int prompt_frames = g.guides.empty() ? g.frames : g.guides[0].frames;
+    clip.prefix_segments = remake_prefix_segments(prompt_frames, pic_indices, include_video);
     log("text_encoder", "mode=remake_text_only");
     text_encoder::Encoder& enc = impl_->ensure_text();
     text_encoder::Batch batch =
@@ -589,14 +590,15 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     const int qh = g.sheets[i].vision_height > 0 ? g.sheets[i].vision_height : g.sheets[i].height;
     fitted.push_back({qw, qh, int(i) + 1, vae::fit_sheet(pics[i].rgb, pics[i].width, pics[i].height, qw, qh)});
   }
+  int next_label = int(pics.size()) + 1;
   if (g.has_first_frame) {
     if (!keyframes || !keyframes->first.rgb) throw std::runtime_error("encode_prompt: first_frame pixels missing");
-    fitted.push_back({g.width, g.height, 0,
-                      vae::fit_sheet(keyframes->first.rgb, keyframes->first.width, keyframes->first.height, g.width, g.height)});
+    fitted.push_back({g.width, g.height, next_label++,
+                      vae::fit_cover(keyframes->first.rgb, keyframes->first.width, keyframes->first.height, g.width, g.height)});
   }
   if (g.has_last_frame) {
     if (!keyframes || !keyframes->last.rgb) throw std::runtime_error("encode_prompt: last_frame pixels missing");
-    fitted.push_back({g.width, g.height, 0,
+    fitted.push_back({g.width, g.height, next_label++,
                       vae::fit_cover(keyframes->last.rgb, keyframes->last.width, keyframes->last.height, g.width, g.height)});
   }
 
@@ -721,26 +723,24 @@ std::vector<Keyframe> Codecs::encode_keyframes(const KeyframeInputs& keyframes, 
   vae::Encoder& enc = impl_->ensure_video_enc();
   ensure_arena(arena, enc.scratch_bytes(1, g.height, g.width));
   std::vector<Keyframe> out;
-  if (!g.pins.empty()) {
-    out.reserve(g.pins.size());
-    for (std::size_t i = 0; i < g.pins.size(); ++i) {
-      const h3_picture& pic = keyframes.pinned[i];
-      if (!pic.rgb) throw std::runtime_error("encode_keyframes: pinned sheet pixels missing");
-      const bool same_size = pic.width == g.width && pic.height == g.height;
-      const std::vector<std::uint8_t> rgb =
-          same_size ? std::vector<std::uint8_t>{} : vae::fit_cover(pic.rgb, pic.width, pic.height, g.width, g.height);
-      std::vector<float> latent =
-          enc.encode(same_size ? pic.rgb : rgb.data(), 1, g.height, g.width, arena.at(0), arena.capacity(), stream);
-      out.push_back(Keyframe{g.pins[i], std::move(latent), 1, g.height / 16, g.width / 16});
-    }
-    return out;
+  out.reserve(g.pins.size() + (g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0));
+  for (std::size_t i = 0; i < g.pins.size(); ++i) {
+    const h3_picture& pic = keyframes.pinned[i];
+    if (!pic.rgb) throw std::runtime_error("encode_keyframes: pinned sheet pixels missing");
+    const bool same_size = pic.width == g.width && pic.height == g.height;
+    const std::vector<std::uint8_t> rgb =
+        same_size ? std::vector<std::uint8_t>{} : vae::fit_cover(pic.rgb, pic.width, pic.height, g.width, g.height);
+    std::vector<float> latent =
+        enc.encode(same_size ? pic.rgb : rgb.data(), 1, g.height, g.width, arena.at(0), arena.capacity(), stream);
+    out.push_back(Keyframe{g.pins[i], std::move(latent), 1, g.height / 16, g.width / 16});
   }
-  out.reserve((g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0));
   std::vector<std::uint8_t> first_rgb;
+  std::size_t first_idx = 0;
   if (g.has_first_frame) {
     if (!keyframes.first.rgb) throw std::runtime_error("encode_keyframes: first_frame pixels missing");
-    first_rgb = vae::fit_sheet(keyframes.first.rgb, keyframes.first.width, keyframes.first.height, g.width, g.height);
+    first_rgb = vae::fit_cover(keyframes.first.rgb, keyframes.first.width, keyframes.first.height, g.width, g.height);
     std::vector<float> latent = enc.encode(first_rgb.data(), 1, g.height, g.width, arena.at(0), arena.capacity(), stream);
+    first_idx = out.size();
     out.push_back(Keyframe{0, std::move(latent), 1, g.height / 16, g.width / 16});
   }
   if (g.has_last_frame) {
@@ -749,7 +749,7 @@ std::vector<Keyframe> Codecs::encode_keyframes(const KeyframeInputs& keyframes, 
         vae::fit_cover(keyframes.last.rgb, keyframes.last.width, keyframes.last.height, g.width, g.height);
     std::vector<float> latent =
         (!first_rgb.empty() && last_rgb == first_rgb)
-            ? out.front().latent
+            ? out[first_idx].latent
             : enc.encode(last_rgb.data(), 1, g.height, g.width, arena.at(0), arena.capacity(), stream);
     out.push_back(Keyframe{g.frames - 1, std::move(latent), 1, g.height / 16, g.width / 16});
   }
@@ -1067,7 +1067,7 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
     if (out.audio.size() > target_samples * 2) out.audio.resize(target_samples * 2);
     return out;
   }
-  const h3_audio_ref src = forced_audio_source(in);
+  const h3_audio_ref src = forced_audio_source(in, g.audio_mode);
   const int cut = g.forced_audio().cut;
   if (src.pcm && cut > 0) {
     out.audio_rate = src.rate;

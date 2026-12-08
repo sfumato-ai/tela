@@ -64,6 +64,15 @@ struct WindowFit {
 };
 using WindowFitFn = std::function<WindowFit(int win_t)>;
 
+struct WindowTokenEstimate {
+  int media_tokens = 0;
+  int ref_video_tokens = 0;
+  int audio_t = 0;
+  std::size_t latent_floats = 0;
+};
+
+WindowTokenEstimate estimate_window_tokens(const Geometry& g, std::span<const RefModBlock> refmods, int win_t);
+
 WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audio_t,
                         int window_frames, int window_overlap, WindowFitFn fit_fn = {});
 

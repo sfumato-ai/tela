@@ -395,9 +395,9 @@ PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
   double sa_cursor = 0.0, refmod_cursor = 0.0;
   if (s.is_remake) {
     const double guide_span = s.guides.empty() ? 0.0 : time_span(s.guides[0].t);
-    if (!s.guides.empty()) guide_cursors.push_back(double(text_rows));
-    sheets_cursor = double(text_rows) + guide_span;
-    refmod_cursor = sheets_cursor + double(s.sheets.size()) + s.rope_shift;
+    if (!s.guides.empty()) guide_cursors.push_back(double(text_rows) + s.rope_shift);
+    sheets_cursor = double(text_rows) + s.rope_shift + guide_span;
+    refmod_cursor = sheets_cursor + double(s.sheets.size());
   } else {
     double cursor = double(text_rows) + double(s.sheets.size()) + s.rope_shift;
     for (const PackedGuide& pg : s.guides) {
@@ -888,6 +888,50 @@ PackedWindow pack_single_window(const PreparedInputs& p, const Encoded& e, std::
 
 }
 
+WindowTokenEstimate estimate_window_tokens(const Geometry& g, std::span<const RefModBlock> refmods, int win_t) {
+  const int vh = g.height / k_latent_pixels, vw = g.width / k_latent_pixels;
+  const int frame_tokens = (vh / patch) * (vw / patch);
+  const int audio_t = (g.video_t > 0 && g.audio_t > 0)
+                          ? std::max(1, (g.audio_t * win_t + g.video_t - 1) / g.video_t)
+                          : g.audio_t;
+  std::size_t ref_video_tokens = 0;
+  for (const GuideGeometry& gg : g.guides) {
+    const int guide_t = std::min(win_t, latent_frames(gg.frames));
+    ref_video_tokens += std::size_t(guide_t) * std::size_t(gg.height / (k_latent_pixels * patch)) *
+                        std::size_t(gg.width / (k_latent_pixels * patch));
+  }
+  std::size_t ref_img_tokens = 0;
+  for (const SheetGeometry& sh : g.sheets)
+    ref_img_tokens += std::size_t(sh.height / (k_latent_pixels * patch)) *
+                      std::size_t(sh.width / (k_latent_pixels * patch));
+  std::size_t refmod_tokens = 0;
+  for (const RefModBlock& rm : refmods) {
+    if (rm.kind == refmod::Kind::audio) refmod_tokens += std::size_t(rm.t) * audio_streams;
+    else refmod_tokens += std::size_t(rm.t) * std::size_t(rm.h / patch) * std::size_t(rm.w / patch);
+  }
+  std::vector<int> kf_frames;
+  kf_frames.reserve(g.pins.size() + 2);
+  if (g.has_first_frame) kf_frames.push_back(0);
+  if (g.has_last_frame) kf_frames.push_back(std::max(0, g.frames - 1));
+  kf_frames.insert(kf_frames.end(), g.pins.begin(), g.pins.end());
+  int max_win_kfs = 0;
+  if (!kf_frames.empty()) {
+    std::sort(kf_frames.begin(), kf_frames.end());
+    const int span = win_t >= g.video_t ? g.frames : window_pixel_frames(win_t);
+    for (std::size_t i = 0, j = 0; i < kf_frames.size(); ++i) {
+      while (j < kf_frames.size() && kf_frames[j] - kf_frames[i] < span) ++j;
+      max_win_kfs = std::max(max_win_kfs, int(j - i));
+    }
+  }
+  const int ref_aud_rows = g.total_ref_audio_t() * audio_streams;
+  const std::size_t media = std::size_t(win_t) * frame_tokens + std::size_t(audio_t) * audio_streams +
+                            ref_img_tokens + ref_video_tokens + refmod_tokens +
+                            std::size_t(max_win_kfs) * frame_tokens + std::size_t(ref_aud_rows);
+  const std::size_t floats = std::size_t(latent_channels) * win_t * vh * vw +
+                             std::size_t(audio_t) * audio_in * audio_streams;
+  return {int(media), int(ref_video_tokens), audio_t, floats};
+}
+
 WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audio_t,
                         int window_frames, int window_overlap, WindowFitFn fit_fn) {
   auto single = [&] {
@@ -1000,6 +1044,8 @@ PromptBeats split_prompt_for_windows(std::string_view prompt, const WindowPlan& 
 }
 
 void check_render_compat(const Geometry& g, const WindowPlan& wplan, const RenderCompat& c) {
+  if (c.has_dwd_adapter && c.cfg_scale > 1.0f)
+    fail("dwd_adapter: --dwd-adapter does not support CFG (--cfg > 1.0); use --cfg 1.0 or omit --dwd-adapter");
   if (g.guides.size() > 1) {
     if (c.ref_tokens_mode == RefTokensMode::pcrg)
       fail("multi-video rendering does not support --ref-tokens pcrg; use --ref-tokens full or --ref-tokens codec");

@@ -165,6 +165,7 @@ struct Geometry {
   bool has_first_frame = false;
   bool has_last_frame = false;
   bool is_remake = false;
+  AudioMode audio_mode = AudioMode::forced;
   int visual_refmod_count = 0;
   std::vector<int> pins;
   std::vector<int> pinned_sheets;
@@ -195,10 +196,10 @@ struct Geometry {
 };
 
 std::vector<h3_picture> input_sheets(const h3_inputs& inputs);
-std::vector<h3_video> input_guides(const h3_inputs& inputs);
+std::vector<h3_video> input_guides(const h3_inputs& inputs, AudioMode audio_mode = AudioMode::forced);
 std::vector<h3_audio_ref> input_audios(const h3_inputs& inputs);
-std::vector<h3_audio_ref> standalone_audios(const h3_inputs& inputs);
-h3_audio_ref forced_audio_source(const h3_inputs& inputs);
+std::vector<h3_audio_ref> standalone_audios(const h3_inputs& inputs, AudioMode audio_mode = AudioMode::forced);
+h3_audio_ref forced_audio_source(const h3_inputs& inputs, AudioMode audio_mode = AudioMode::forced);
 void resolve_render_audio(h3_inputs& eff, PackSettings& pack, bool has_explicit_audio_mode,
                           std::vector<float>& canvas_audio_buf, inpaint::CanvasMedia& canvas, int canvas_frames);
 

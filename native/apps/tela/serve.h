@@ -116,6 +116,7 @@ struct RenderBackend {
 struct ServeOptionPolicy {
   std::vector<std::string> global_options;
   std::vector<std::string> startup_family_options;
+  std::vector<std::string> auto_preset_options;
   std::string startup_checkpoint;
   std::string startup_family;
 };
@@ -126,12 +127,40 @@ inline bool has_option_key(std::span<const std::string> opts, std::string_view k
   });
 }
 
-inline void partition_startup_options(std::span<const std::string> engine_options, ServeOptionPolicy& policy) {
+inline void partition_startup_options(std::span<const std::string> engine_options, ServeOptionPolicy& policy,
+                                      const std::filesystem::path& default_preset = {}) {
   policy.global_options.clear();
   policy.startup_family_options.clear();
+  policy.auto_preset_options.clear();
+
+  std::size_t scan_from = 0;
+  for (std::size_t i = 0; i < engine_options.size(); ++i)
+    if (parse::split_pair(engine_options[i], true).key == "reset") scan_from = i + 1;
+  bool has_preset_or_ckpt = false;
+  for (std::size_t i = scan_from; i < engine_options.size(); ++i) {
+    const std::string_view k = parse::split_pair(engine_options[i], true).key;
+    if (k == "preset" || k == "checkpoint") { has_preset_or_ckpt = true; break; }
+  }
+  if (!has_preset_or_ckpt && !default_preset.empty()) {
+    for (const auto& [_, pair] : engine::read_preset_lines(default_preset.string())) {
+      if (parse::split_pair(pair, true).key != "checkpoint") policy.auto_preset_options.push_back(pair);
+    }
+  }
+
   std::vector<std::string_view> views(engine_options.begin(), engine_options.end());
   const engine::Options parsed = engine::parse(views);
-  policy.startup_family_options = parsed.extra;
+  for (const std::string& o : parsed.extra) {
+    const auto [k, v, has_eq] = parse::split_pair(o, true);
+    if (k == "lora" && has_eq) {
+      const std::string low = ascii_lower(v);
+      if (low == "none" || low == "off") {
+        std::erase_if(policy.startup_family_options,
+                      [](const std::string& prev) { return parse::split_pair(prev, true).key == "lora"; });
+        continue;
+      }
+    }
+    policy.startup_family_options.push_back(o);
+  }
 
   for (const engine::OptionEvent& ev : parsed.history) {
     if (ev.kind != engine::OptionEvent::Kind::pair) continue;
@@ -152,7 +181,23 @@ inline void partition_startup_options(std::span<const std::string> engine_option
 inline std::vector<std::string> build_effective_options(
     const ServeOptionPolicy& policy, const std::string& resolved_ckpt, const std::string& target_family,
     std::span<const std::string> job_opts) {
-  std::vector<std::string> eff = policy.global_options;
+  const bool use_auto_preset =
+      !policy.auto_preset_options.empty() &&
+      (policy.startup_checkpoint.empty() || resolved_ckpt == policy.startup_checkpoint) &&
+      !has_option_key(job_opts, "preset");
+  std::vector<std::string> eff;
+  eff.reserve(policy.global_options.size() + policy.auto_preset_options.size() +
+              policy.startup_family_options.size() + job_opts.size() + 1);
+  std::size_t g_start = 0;
+  if (!policy.global_options.empty() && policy.global_options.front() == "preload-codecs=on") {
+    eff.push_back(policy.global_options.front());
+    g_start = 1;
+  }
+  if (use_auto_preset) {
+    eff.insert(eff.end(), policy.auto_preset_options.begin(), policy.auto_preset_options.end());
+  }
+  eff.insert(eff.end(), policy.global_options.begin() + static_cast<std::ptrdiff_t>(g_start),
+             policy.global_options.end());
   const bool has_job_ckpt = has_option_key(job_opts, "checkpoint");
   if (!resolved_ckpt.empty() && !has_job_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
   if (!target_family.empty() && target_family == policy.startup_family) {
@@ -1093,6 +1138,7 @@ inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
       throw BadRequest("'audio' must be forced, generate, or none, got '" + *s + "'", "audio");
     job.audio = std::move(*s);
   }
+  r.fwd_str("canvas", "a path string", job.options);
   r.fwd_str("ref_mask", "a path string", job.options);
   r.fwd_str("ref_cache", "\"off\", \"auto\", \"dna\", or \"dna:<steps>\" (e.g. \"dna:0,3\")", job.options);
   r.fwd_str("first_frame", "a path string", job.options);
@@ -1251,6 +1297,13 @@ inline nlohmann::json parse_request_fields(const HttpRequest& req, const std::fi
         } else if (!part.data.empty()) {
           refs_out.push_back(resolve_inline_ref(part.data, tmp_dir, seq, tracked));
         }
+      } else if (part.name == "canvas") {
+        if (!part.filename.empty() || !part.content_type.empty())
+          j["canvas"] = materialize_upload(tmp_dir, seq, part.data, part.filename, tracked).string();
+        else if (!part.data.empty()) {
+          const std::string low = ascii_lower(part.data);
+          j["canvas"] = (low == "off" || low == "none") ? part.data : resolve_inline_ref(part.data, tmp_dir, seq, tracked);
+        }
       } else if (part.name == "mask") {
         if (!part.data.empty()) mask_out = materialize_upload(tmp_dir, seq, part.data, part.filename, tracked).string();
       } else {
@@ -1279,6 +1332,13 @@ inline nlohmann::json parse_request_fields(const HttpRequest& req, const std::fi
         refs_out.push_back(resolve_inline_ref(item.get_ref<const std::string&>(), tmp_dir, seq, tracked));
       }
     }
+  }
+  if (const auto it = j.find("canvas"); it != j.end() && !it->is_null()) {
+    if (!it->is_string() || it->get_ref<const std::string&>().empty())
+      throw BadRequest("'canvas' must be a non-empty string", "canvas");
+    const std::string& raw = it->get_ref<const std::string&>();
+    const std::string low = ascii_lower(raw);
+    if (low != "off" && low != "none") j["canvas"] = resolve_inline_ref(raw, tmp_dir, seq, tracked);
   }
   if (const auto it = j.find("mask"); it != j.end() && !it->is_null()) {
     if (!it->is_string() || it->get_ref<const std::string&>().empty())

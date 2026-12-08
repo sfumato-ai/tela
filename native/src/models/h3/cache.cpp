@@ -225,9 +225,9 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
 Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_bypass, const KeyframeInputs* kf,
                              PromptCacheKey pk) {
   const std::vector<h3_picture> pics = input_sheets(in);
-  const std::vector<h3_video> guides_in = g.guides.empty() ? std::vector<h3_video>{} : input_guides(in);
+  const std::vector<h3_video> guides_in = g.guides.empty() ? std::vector<h3_video>{} : input_guides(in, g.audio_mode);
   const std::vector<h3_audio_ref> audios_in =
-      g.standalone_audios.empty() ? std::vector<h3_audio_ref>{} : standalone_audios(in);
+      g.standalone_audios.empty() ? std::vector<h3_audio_ref>{} : standalone_audios(in, g.audio_mode);
   if (!in.prompt) throw std::runtime_error("cache: the prompt is required");
   if (guides_in.size() != g.guides.size()) throw std::runtime_error("cache: guide count does not match geometry");
   if (audios_in.size() != g.standalone_audios.size())

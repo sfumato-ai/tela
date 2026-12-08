@@ -533,7 +533,7 @@ int serve(const ServeConfig& cfg) {
   ServerState st;
   st.device = cfg.device;
   st.video_encode = cfg.video_encode;
-  partition_startup_options(cfg.engine_options, st.policy);
+  partition_startup_options(cfg.engine_options, st.policy, engine::find_default_preset(os::executable_dir()));
 
   std::vector<std::string> open_options;
   open_options.push_back("preload-codecs=on");

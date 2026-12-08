@@ -182,6 +182,8 @@ void check_inpaint_options(const model::Options& opts) {
   if (opts.pack.is_facefix) {
     if (opts.mask.empty())
       throw std::runtime_error("inpaint: --facefix requires --mask <mask.png|mask.mp4>");
+    if (opts.pack.is_remake)
+      throw std::runtime_error("inpaint: --facefix cannot be combined with --remake");
     if (!opts.first_frame.empty() || !opts.last_frame.empty() || !opts.pack.pins.empty())
       throw std::runtime_error("inpaint: --facefix cannot be combined with --first-frame, --last-frame, or --pins");
   }
@@ -1040,6 +1042,9 @@ class H3Pipeline final : public engine::Pipeline {
     const auto round32 = [](double v) { return std::max(32, int(std::nearbyint(v / 32.0)) * 32); };
     const int full_w = (s.eff.width || s.eff.height) ? s.eff.width : round32(cm.width * scale);
     const int full_h = (s.eff.width || s.eff.height) ? s.eff.height : round32(cm.height * scale);
+    if (full_w <= 0 || full_h <= 0 || full_w % 32 != 0 || full_h % 32 != 0)
+      throw std::runtime_error("inpaint: canvas output size " + std::to_string(full_w) + "x" +
+                               std::to_string(full_h) + " must be a positive multiple of 32");
 
     s.has_canvas = true;
     s.canvas_frames = full_frames, s.canvas_w = full_w, s.canvas_h = full_h;
@@ -1301,27 +1306,15 @@ class H3Pipeline final : public engine::Pipeline {
       strip_audio(s);
     }
     const std::size_t eff_budget_bytes = effective_budget_bytes();
-    std::size_t ref_video_tokens = 0;
-    for (const engine::GuideGeometry& gg : s.geometry.guides)
-      ref_video_tokens += std::size_t(engine::latent_frames(gg.frames)) * std::size_t(gg.height / 32) * std::size_t(gg.width / 32);
-    int ref_img_tokens = 0;
-    for (const engine::SheetGeometry& sh : s.geometry.sheets) ref_img_tokens += (sh.height / 32) * (sh.width / 32);
-    const int steps = std::max(1, int(s.eff_pack.knots.size()) - 1), vh = s.geometry.height / 16, vw = s.geometry.width / 16;
-    const int ref_aud_rows = s.geometry.total_ref_audio_t() * model::audio_streams;
+    const int steps = std::max(1, int(s.eff_pack.knots.size()) - 1);
     s.wplan = engine::plan_windows(
         s.geometry.video_t, s.geometry.audio_t, s.geometry.total_ref_audio_t(),
         options_.window_frames, options_.window_overlap,
         [&](int win_t) -> engine::WindowFit {
-          const int audio_t = (s.geometry.video_t > 0 && s.geometry.audio_t > 0)
-                                  ? std::max(1, (s.geometry.audio_t * win_t + s.geometry.video_t - 1) / s.geometry.video_t)
-                                  : s.geometry.audio_t;
-          const int media = win_t * (vh / 2) * (vw / 2) + audio_t * model::audio_streams + ref_img_tokens +
-                            int(ref_video_tokens) + ref_aud_rows;
-          const std::size_t floats = std::size_t(model::latent_channels) * win_t * vh * vw +
-                                     std::size_t(audio_t) * model::audio_in * model::audio_streams;
+          const engine::WindowTokenEstimate est = engine::estimate_window_tokens(s.geometry, s.refmod_blocks, win_t);
           const model::FitEstimate fe = model::estimate_fit(
-              model_, 1024 + media, 1024, int(ref_video_tokens), media, floats, steps,
-              s.eff_attn, s.eff.cfg_scale > 1.0f, !options_.dwd_adapter.empty());
+              model_, 1024 + est.media_tokens, 1024, est.ref_video_tokens, est.media_tokens, est.latent_floats,
+              steps, s.eff_attn, s.eff.cfg_scale > 1.0f, !options_.dwd_adapter.empty());
           return {fe.fits, fe.peak_bytes};
         });
     engine::check_render_compat(

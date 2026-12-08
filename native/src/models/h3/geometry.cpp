@@ -56,6 +56,12 @@ bool has_single_guide(const h3_inputs& in) noexcept {
          (in.guide_count == 0 && (in.guide || in.guide_frames > 0 || in.guide_width > 0 || in.guide_height > 0));
 }
 
+bool attaches_ext_to_single_guide(const h3_inputs& in, std::size_t ext_count, AudioMode audio_mode) noexcept {
+  if (ext_count != 1 || !has_single_guide(in)) return false;
+  if (in.guide_count == 0) return true;
+  return audio_mode == AudioMode::forced || !in.guides || in.guides[0].audio == nullptr;
+}
+
 }
 
 std::pair<int, int> size_short_edge(int width, int height, int low, int high) {
@@ -100,13 +106,13 @@ std::vector<h3_audio_ref> input_audios(const h3_inputs& in) {
   return {h3_audio_ref{in.audio, in.audio_samples, in.audio_rate, in.audio_channels}};
 }
 
-std::vector<h3_audio_ref> standalone_audios(const h3_inputs& in) {
+std::vector<h3_audio_ref> standalone_audios(const h3_inputs& in, AudioMode audio_mode) {
   std::vector<h3_audio_ref> ext = input_audios(in);
-  if (has_single_guide(in) && ext.size() == 1) return {};
+  if (attaches_ext_to_single_guide(in, ext.size(), audio_mode)) return {};
   return ext;
 }
 
-std::vector<h3_video> input_guides(const h3_inputs& in) {
+std::vector<h3_video> input_guides(const h3_inputs& in, AudioMode audio_mode) {
   if (in.guide_count < 0) throw std::runtime_error("inputs: guide_count must not be negative");
   if (in.guide_count > k_max_guides)
     throw std::runtime_error("inputs: guide_count exceeds maximum of " + std::to_string(k_max_guides));
@@ -114,7 +120,7 @@ std::vector<h3_video> input_guides(const h3_inputs& in) {
   if (in.guide_count > 0) {
     if (!in.guides) throw std::runtime_error("inputs: guides is NULL with positive guide_count");
     std::vector<h3_video> out(in.guides, in.guides + in.guide_count);
-    if (out.size() == 1 && ext.size() == 1) {
+    if (attaches_ext_to_single_guide(in, ext.size(), audio_mode)) {
       out[0].audio = ext[0].pcm;
       out[0].audio_samples = ext[0].samples;
       out[0].audio_rate = ext[0].rate;
@@ -128,9 +134,9 @@ std::vector<h3_video> input_guides(const h3_inputs& in) {
                    leg.pcm, leg.samples, leg.rate, leg.channels, 0}};
 }
 
-h3_audio_ref forced_audio_source(const h3_inputs& in) {
-  const std::vector<h3_video> guides = input_guides(in);
-  const std::vector<h3_audio_ref> sa = standalone_audios(in);
+h3_audio_ref forced_audio_source(const h3_inputs& in, AudioMode audio_mode) {
+  const std::vector<h3_video> guides = input_guides(in, audio_mode);
+  const std::vector<h3_audio_ref> sa = standalone_audios(in, audio_mode);
   if (guides.size() == 1 && sa.empty())
     return {guides[0].audio, guides[0].audio_samples, guides[0].audio_rate, guides[0].audio_channels};
   if (sa.size() == 1) return sa[0];
@@ -140,8 +146,8 @@ h3_audio_ref forced_audio_source(const h3_inputs& in) {
 void resolve_render_audio(h3_inputs& eff, PackSettings& pack, bool has_explicit_audio_mode,
                           std::vector<float>& canvas_audio_buf, inpaint::CanvasMedia& canvas, int canvas_frames) {
   if (pack.audio_mode == AudioMode::none) return;
-  const std::vector<h3_video> raw_guides = input_guides(eff);
-  const std::vector<h3_audio_ref> raw_sa = standalone_audios(eff);
+  const std::vector<h3_video> raw_guides = input_guides(eff, pack.audio_mode);
+  const std::vector<h3_audio_ref> raw_sa = standalone_audios(eff, pack.audio_mode);
   const bool has_external_audio = eff.audio != nullptr || eff.audio_ref_count > 0;
   const bool usable_canvas_audio =
       canvas_frames > 1 && raw_guides.empty() && !has_external_audio && pack.audio_mode == AudioMode::forced &&
@@ -156,7 +162,7 @@ void resolve_render_audio(h3_inputs& eff, PackSettings& pack, bool has_explicit_
     eff.audio_rate = canvas.audio_rate;
     eff.audio_channels = 2;
   }
-  const std::vector<h3_audio_ref> eff_sa = usable_canvas_audio ? standalone_audios(eff) : raw_sa;
+  const std::vector<h3_audio_ref> eff_sa = usable_canvas_audio ? standalone_audios(eff, pack.audio_mode) : raw_sa;
   const bool has_single_audio = (raw_guides.size() == 1 && raw_guides[0].audio != nullptr && eff_sa.empty()) ||
                                 (raw_guides.empty() && eff_sa.size() == 1);
   const bool scoped_single_guide = raw_guides.size() == 1 && raw_guides[0].window_mask != 0 && !has_external_audio;
@@ -167,7 +173,7 @@ void resolve_render_audio(h3_inputs& eff, PackSettings& pack, bool has_explicit_
 
 Geometry geometry(const h3_inputs& in, const PackSettings& settings, const KeyframeInputs* keyframes) {
   const auto refuse = [](const std::string& what) { throw std::runtime_error("inputs: " + what); };
-  const std::vector<h3_video> guides = input_guides(in);
+  const std::vector<h3_video> guides = input_guides(in, settings.audio_mode);
   for (std::size_t i = 0; i < guides.size(); ++i) {
     const std::string label = guides.size() == 1 ? "the guide" : "guide " + std::to_string(i + 1);
     if (guides[i].frames < 5 || std::min(guides[i].width, guides[i].height) <= 0)
@@ -198,11 +204,11 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
     if (pics.size() + std::size_t(visual_refmod_count) == 0)
       refuse("remake mode requires at least one reference image (--ref <image.png> or --refmod <name>)");
     if (in.frames == 1) refuse("remake mode requires video generation (--frames >= 5)");
-    if (has_first || has_last) refuse("remake mode uses --pins instead of --first-frame/--last-frame");
   }
 
   Geometry g;
   g.is_remake = settings.is_remake;
+  g.audio_mode = settings.audio_mode;
   g.visual_refmod_count = visual_refmod_count;
   if (in.frames == 1 || (in.frames == 0 && settings.is_image_model)) {
     g.frames = 1;
@@ -215,14 +221,14 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
   }
   if (!guides.empty() && g.frames < 5)
     refuse("guide video requires video generation (--frames >= 5)");
+  if (settings.is_facefix && settings.is_remake)
+    refuse("--facefix cannot be combined with --remake");
   if (settings.is_facefix && (has_first || has_last || !settings.pins.empty()))
     refuse("--facefix cannot be combined with --first-frame, --last-frame, or --pins");
   if (settings.is_remake && guides[0].frames < g.frames)
     refuse("remake guide has " + std::to_string(guides[0].frames) + " frames, " + std::to_string(g.frames) + " needed");
   if ((has_first || has_last) && g.frames < 5)
     refuse("first_frame and last_frame require video generation (--frames >= 5)");
-  if ((has_first || has_last) && (!guides.empty() || !pics.empty() || !settings.pins.empty()))
-    refuse("first_frame and last_frame cannot be combined with ref images, guide video, or --pins");
   if (!settings.pins.empty()) {
     if (g.frames < 5) refuse("--pins requires video generation (--frames >= 5)");
     if (settings.pins.size() != pics.size())
@@ -233,6 +239,11 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
       if (pin < -1 || pin >= g.frames)
         refuse("pin " + std::to_string(pin) + " must be in [0, " + std::to_string(g.frames) + ") or none");
       if (pin < 0) continue;
+      if (has_first && pin == 0) refuse("--pins index 0 collides with --first-frame");
+      if (has_last && pin == g.frames - 1)
+        refuse("--pins index " + std::to_string(pin) + " collides with --last-frame");
+      if (std::find(g.pins.begin(), g.pins.end(), pin) != g.pins.end())
+        refuse("duplicate keyframe index " + std::to_string(pin) + " in --pins");
       g.pins.push_back(pin);
       g.pinned_sheets.push_back(int(i));
     }
@@ -313,7 +324,7 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
   g.sheet_width = g.sheets.empty() ? 0 : g.sheets[0].width;
   g.sheet_height = g.sheets.empty() ? 0 : g.sheets[0].height;
 
-  const std::vector<h3_audio_ref> sa_in = standalone_audios(in);
+  const std::vector<h3_audio_ref> sa_in = standalone_audios(in, settings.audio_mode);
   const bool track_sa = g.audio_t > 0 && !settings.is_remake;
   if (track_sa) g.standalone_audios.reserve(sa_in.size());
   for (std::size_t i = 0; i < sa_in.size(); ++i) {

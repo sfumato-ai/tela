@@ -452,6 +452,8 @@ if(H3_TESTS)
 
   h3_add_test(cpu audio_vae_resample tests/cpu/audio_vae_resample.cpp h3_audio_vae)
   h3_add_test(cpu bench_samples tests/cpu/bench_samples.cpp)
+  h3_add_test(cpu cli_combinations tests/cpu/cli_combinations.cpp h3_engine)
+  add_dependencies(test_cli_combinations h3-cli)
   h3_add_test(cpu concurrency tests/cpu/concurrency.cpp h3_engine)
   target_sources(test_concurrency PRIVATE apps/tela/serve.cpp apps/tela/preview.cpp)
   if(WIN32)

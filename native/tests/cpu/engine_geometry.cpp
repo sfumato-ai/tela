@@ -109,8 +109,9 @@ int main() {
 
       h3_inputs mixed = kf_in;
       mixed.sheet = dummy, mixed.sheet_width = 512, mixed.sheet_height = 512;
-      check::require(check::error_of([&] { (void)engine::geometry(mixed, s, &kf_first); }).find("cannot be combined") != std::string::npos,
-                     "keyframes reject mixing with ref sheet");
+      const engine::Geometry g_mix = engine::geometry(mixed, s, &kf_first);
+      check::require(g_mix.has_first_frame && g_mix.sheets.size() == 1,
+                     "keyframes combine cleanly with ref sheet");
       std::printf("fl2va geometry: canvas inference, alignment, and mixing guards ok\n");
 
       engine::PackSettings rs;
@@ -191,8 +192,9 @@ int main() {
       r_short.frames = 124;
       check::require(check::error_of([&] { (void)engine::geometry(r_short, rs); }).find("124 needed") != std::string::npos,
                      "remake rejects guide shorter than requested frames");
-      check::require(check::error_of([&] { (void)engine::geometry(r_in, rs, &kf_first); }).find("--pins") != std::string::npos,
-                     "remake rejects mixing with --first-frame");
+      const engine::Geometry rg_ff = engine::geometry(r_in, rs, &kf_first);
+      check::require(rg_ff.is_remake && rg_ff.has_first_frame && rg_ff.guides.size() == 1,
+                     "remake combines cleanly with --first-frame");
 
       h3_inputs r_no_pic = r_in;
       r_no_pic.sheets = nullptr, r_no_pic.sheet_count = 0;
@@ -509,8 +511,9 @@ int main() {
                      "remake rejects K > 1 guides");
       const std::uint8_t dummy_kf[12]{};
       engine::KeyframeInputs kf{.first = {dummy_kf, 64, 64, 0.0}};
-      check::require(check::error_of([&] { (void)engine::geometry(mv, s, &kf); }).find("cannot be combined") != std::string::npos,
-                     "first_frame rejects K > 1 guides");
+      const engine::Geometry g_mv_kf = engine::geometry(mv, s, &kf);
+      check::require(g_mv_kf.has_first_frame && g_mv_kf.guides.size() == 3,
+                     "first_frame combines cleanly with K > 1 guides");
       std::printf("multi-video geometry: 3 mixed-res guides, K=1 parity, and guardrails ok\n");
     }
   });

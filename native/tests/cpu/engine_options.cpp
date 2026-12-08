@@ -1001,8 +1001,8 @@ int main() {
         expect_cli(h3_bin, {"render", "--last-frame", "/no/such/end.png", "--prompt", "hi", "-o", "out.mp4"},
                    {"no such last frame"});
         expect_cli(h3_bin,
-                   {"render", "--first-frame", sheet_bmp.string(), "--ref", sheet2_bmp.string(), "--prompt", "hi",
-                    "-o", (scratch / "out.mp4").string()},
+                   {"render", "--first-frame", sheet_bmp.string(), "--guides", batch_list.string(), "--prompt", "hi",
+                    "-o", (scratch / "out").string()},
                    {"cannot be combined"});
 
         const model::Options def_opts;

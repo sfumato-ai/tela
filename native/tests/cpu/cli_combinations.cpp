@@ -1,0 +1,512 @@
+#include "check.h"
+#include "core/os.h"
+#include "core/safetensors.h"
+#include "models/h3/options.h"
+#include "models/h3/pack.h"
+#include "models/h3/stages.h"
+#include "serve.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <mutex>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace engine = h3::engine;
+namespace model = h3::model;
+namespace layout = h3::layout;
+namespace refmod = h3::refmod;
+namespace cli = h3::cli;
+namespace fs = std::filesystem;
+using check::require;
+
+namespace {
+
+engine::Encoded make_encoded(const engine::Geometry& g, int text_rows = 4, std::span<const int> extra_kfs = {}) {
+  engine::Encoded e;
+  e.prompt.states.resize(std::size_t(text_rows) * model::text_dim);
+  e.prompt.tags.assign(std::size_t(text_rows), 0);
+  e.sheets.reserve(g.sheets.size());
+  for (const engine::SheetGeometry& sh : g.sheets) {
+    const int lh = sh.height / 16, lw = sh.width / 16;
+    e.sheets.push_back({std::vector<float>(std::size_t(24) * lh * lw, 0.1f), lh, lw, {}});
+  }
+  e.guides.reserve(g.guides.size());
+  for (const engine::GuideGeometry& gg : g.guides) {
+    const int lt = engine::latent_frames(gg.frames), lh = gg.height / 16, lw = gg.width / 16;
+    e.guides.push_back({std::vector<float>(std::size_t(24) * lt * lh * lw, 0.2f), lt, lh, lw, {}, {}});
+  }
+  e.sound.guide_refs.resize(g.guides.size());
+  for (std::size_t i = 0; i < g.guides.size(); ++i) {
+    const int rt = g.guides[i].audio.reference_t;
+    if (rt > 0) e.sound.guide_refs[i] = {std::vector<float>(std::size_t(64) * rt, 0.3f), rt};
+  }
+  e.sound.standalone_refs.resize(g.standalone_audios.size());
+  for (std::size_t i = 0; i < g.standalone_audios.size(); ++i) {
+    const int rt = g.standalone_audios[i].reference_t;
+    if (rt > 0) e.sound.standalone_refs[i] = {std::vector<float>(std::size_t(64) * rt, 0.4f), rt};
+  }
+  if (g.audio_t > 0 && (g.forced_audio().reference_t > 0 || g.target_audio_samples > 0))
+    e.sound.target = {std::vector<float>(std::size_t(64) * g.audio_t, 0.5f), g.audio_t};
+
+  auto push_kf = [&](int frame_idx) {
+    const int lh = g.height / 16, lw = g.width / 16;
+    e.keyframes.push_back({frame_idx, std::vector<float>(std::size_t(24) * lh * lw, 0.6f), 1, lh, lw});
+  };
+  for (int pin : g.pins) push_kf(pin);
+  if (g.has_first_frame) push_kf(0);
+  if (g.has_last_frame) push_kf(g.frames - 1);
+  for (int kf : extra_kfs) push_kf(kf);
+  return e;
+}
+
+int count_kind(const layout::Layout& lay, layout::Kind kind) {
+  int n = 0;
+  for (const layout::Segment& seg : lay.segments)
+    if (seg.kind == kind) ++n;
+  return n;
+}
+
+double first_time_of(const layout::Layout& lay, layout::Kind kind, int nth = 0) {
+  int seen = 0;
+  for (const layout::Segment& seg : lay.segments) {
+    if (seg.kind != kind) continue;
+    if (seen++ == nth) return lay.positions[std::size_t(seg.begin) * 3];
+  }
+  require(false, "missing expected layout segment");
+  return 0.0;
+}
+
+model::Options parse_model_opts(const std::vector<std::string>& opts) {
+  std::vector<std::string_view> views(opts.begin(), opts.end());
+  return model::parse(engine::parse(views));
+}
+
+void require_err(const std::string& label, const std::string& err, std::string_view needle) {
+  require(!err.empty(), label + ": expected error, got none");
+  require(err.find(needle) != std::string::npos,
+          label + ": expected  + std::string(needle) +  in  + err + ");
+}
+
+void write_ppm_bmp(const fs::path& path) {
+  std::array<std::uint8_t, 54> hdr = {0x42, 0x4D, 0x36, 0x0C, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0,
+                                      40,  0,   0,    0,    32, 0, 0, 0, 32, 0, 0, 0, 1, 0, 24};
+  std::vector<std::uint8_t> rgb(32 * 32 * 3, 96);
+  std::ofstream out(path, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(hdr.data()), hdr.size());
+  out.write(reinterpret_cast<const char*>(rgb.data()), rgb.size());
+}
+
+void write_stub_ckpt(const fs::path& path) {
+  std::array<std::uint16_t, 4> w = {0x3f80, 0x3f80, 0x3f80, 0x3f80};
+  const h3::TensorView tv{h3::Dtype::bf16, {1, 4}, reinterpret_cast<const std::byte*>(w.data()), sizeof(w)};
+  h3::write_safetensors(path, std::vector<std::pair<std::string, h3::TensorView>>{
+                                  {"blocks.0.attn.qkv_proj.weight", tv},
+                                  {"audio_patch_proj.weight", tv},
+                              });
+}
+
+std::pair<int, std::string> run_tela(const fs::path& bin, const std::vector<std::string>& args) {
+  std::vector<std::string> argv;
+  argv.reserve(args.size() + 1);
+  argv.push_back(bin.string());
+  argv.insert(argv.end(), args.begin(), args.end());
+  h3::os::Process proc(argv, false, true, true);
+  const std::vector<std::uint8_t> raw = proc.read_all();
+  const int code = proc.finish();
+  return {code, std::string(raw.begin(), raw.end())};
+}
+
+void test_hybrid_keyframes_and_pins() {
+  const std::uint8_t px[12]{};
+  const float pcm[4]{0.1f, -0.1f, 0.2f, -0.2f};
+  const h3_picture sheets2[2] = {{px, 512, 512, 0.0, 0}, {px, 640, 640, 0.0, 0}};
+  const h3_video guide1 = {px, 73, 720, 1280, 24.f, 0.0, pcm, 146000, 48000, 2, 0};
+
+  engine::PackSettings ps;
+  ps.knots = {1.0f, 0.5f, 0.0f};
+  ps.audio_mode = engine::AudioMode::generate;
+
+  engine::KeyframeInputs kf_both{.first = {px, 736, 1312, 0.0, 0}, .last = {px, 736, 1312, 0.0, 0}};
+
+  h3_inputs in_sheet{};
+  in_sheet.frames = 73;
+  in_sheet.sheets = sheets2;
+  in_sheet.sheet_count = 2;
+  const engine::Geometry g_sheet = engine::geometry(in_sheet, ps, &kf_both);
+  require(g_sheet.has_first_frame && g_sheet.has_last_frame && g_sheet.sheets.size() == 2,
+          "first+last frame accepted with multi-sheet refs");
+  const model::Request r_sheet = engine::pack(make_encoded(g_sheet), in_sheet, ps);
+  require(count_kind(r_sheet.layout, layout::Kind::cond) == 2 &&
+              count_kind(r_sheet.layout, layout::Kind::ref_img) == 2,
+          "pack emits both keyframes and both ref sheets");
+
+  h3_inputs in_vid = in_sheet;
+  in_vid.guides = &guide1;
+  in_vid.guide_count = 1;
+  const engine::Geometry g_vid = engine::geometry(in_vid, ps, &kf_both);
+  require(g_vid.has_first_frame && g_vid.has_last_frame && g_vid.guides.size() == 1 && g_vid.sheets.size() == 2,
+          "first+last frame accepted with guide video and ref sheets");
+  const model::Request r_vid = engine::pack(make_encoded(g_vid), in_vid, ps);
+  require(count_kind(r_vid.layout, layout::Kind::cond) == 2 &&
+              count_kind(r_vid.layout, layout::Kind::ref_img) == 3,
+          "pack emits keyframes + sheets + guide video");
+
+  engine::PackSettings ps_pins = ps;
+  ps_pins.pins = {24, -1};
+  const engine::Geometry g_pins = engine::geometry(in_vid, ps_pins, &kf_both);
+  require(g_pins.has_first_frame && g_pins.has_last_frame && g_pins.pins == std::vector<int>{24},
+          "non-colliding pins accepted alongside first+last frame");
+  const model::Request r_pins = engine::pack(make_encoded(g_pins), in_vid, ps_pins);
+  require(count_kind(r_pins.layout, layout::Kind::cond) == 3,
+          "pack emits all 3 non-colliding keyframes (pin 24, first 0, last 72)");
+
+  engine::PackSettings ps_remake = ps;
+  ps_remake.is_remake = true;
+  ps_remake.audio_mode = engine::AudioMode::forced;
+  ps_remake.pins = {36, -1};
+  const engine::Geometry g_rm = engine::geometry(in_vid, ps_remake, &kf_both);
+  require(g_rm.is_remake && g_rm.has_first_frame && g_rm.has_last_frame && g_rm.pins == std::vector<int>{36},
+          "remake accepts first+last frame + non-colliding pins");
+  const model::Request r_rm = engine::pack(make_encoded(g_rm), in_vid, ps_remake);
+  require(count_kind(r_rm.layout, layout::Kind::cond) == 3,
+          "remake pack emits all 3 keyframes");
+
+  engine::PackSettings ps_col = ps;
+  ps_col.pins = {0, -1};
+  require_err("pin 0 collides with first_frame",
+              check::error_of([&] { (void)engine::geometry(in_sheet, ps_col, &kf_both); }), "collides");
+  ps_col.pins = {-1, 72};
+  require_err("pin last collides with last_frame",
+              check::error_of([&] { (void)engine::geometry(in_sheet, ps_col, &kf_both); }), "collides");
+  ps_col.pins = {12, 12};
+  require_err("duplicate pins",
+              check::error_of([&] { (void)engine::geometry(in_sheet, ps_col); }), "duplicate");
+  std::printf("hybrid keyframes + non-colliding pins + remake + collision guards ok\n");
+}
+
+void test_serve_default_preset_and_lora_order() {
+  const check::ScratchDir tmp("cli_combos_serve");
+  const fs::path def_preset = tmp.dir / "default.txt";
+  std::ofstream(def_preset)
+      << "checkpoint=Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors\n"
+      << "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1\n"
+      << "knots=1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0\n"
+      << "spark=on\n";
+
+  cli::ServeOptionPolicy policy;
+  cli::partition_startup_options({}, policy, def_preset);
+  policy.startup_checkpoint = "/models/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors";
+  policy.startup_family = "h3";
+
+  const model::Options o_delta = parse_model_opts(
+      cli::build_effective_options(policy, policy.startup_checkpoint, "h3", std::vector<std::string>{"first-frame=/a.png"}));
+  require(o_delta.loras.size() == 1 && o_delta.loras[0].path == "pika_h3_flex_ref2va_v1_bf16.safetensors" &&
+              o_delta.pack.knots.size() == 7 && o_delta.attention.variant == h3::plan::Variant::spark && o_delta.first_frame == "/a.png",
+          "P0-1: serve preserves default.txt lora/knots/spark across per-request option deltas");
+
+  const model::Options o_other_ckpt = parse_model_opts(
+      cli::build_effective_options(policy, "/models/other_h3_image.safetensors", "h3", {}));
+  require(o_other_ckpt.loras.empty() && o_other_ckpt.pack.knots.empty(),
+          "P0-1: switching to another checkpoint drops default.txt lora/knots");
+
+  cli::ServeOptionPolicy lora_pol;
+  cli::partition_startup_options(
+      std::vector<std::string>{"checkpoint=/models/a.safetensors", "lora=none", "lora=my.safetensors:0.9"}, lora_pol);
+  lora_pol.startup_checkpoint = "/models/a.safetensors";
+  lora_pol.startup_family = "h3";
+  const model::Options o_lora = parse_model_opts(
+      cli::build_effective_options(lora_pol, lora_pol.startup_checkpoint, "h3", std::vector<std::string>{"cfg=1.5"}));
+  require(o_lora.loras.size() == 1 && o_lora.loras[0].path == "my.safetensors" &&
+              std::fabs(o_lora.loras[0].strength - 0.9f) < 1e-6f,
+          "P0-2: serve --lora none --lora X preserves X across h3_set");
+
+  cli::ServeOptionPolicy lora_ref_clear;
+  cli::partition_startup_options(
+      std::vector<std::string>{"checkpoint=/models/a.safetensors", "lora=old_ref.safetensors:1:ref", "lora=none",
+                               "lora=my.safetensors:1.0"},
+      lora_ref_clear);
+  lora_ref_clear.startup_checkpoint = "/models/a.safetensors";
+  lora_ref_clear.startup_family = "h3";
+  const model::Options o_ref_clr = parse_model_opts(
+      cli::build_effective_options(lora_ref_clear, lora_ref_clear.startup_checkpoint, "h3", {}));
+  require(o_ref_clr.loras.size() == 1 && o_ref_clr.loras[0].path == "my.safetensors" &&
+              o_ref_clr.codec_opsd.lora.empty(),
+          "P0-2: lora=none clears earlier :ref lora without wiping subsequent regular lora");
+
+  cli::ServeOptionPolicy lora_both;
+  cli::partition_startup_options(
+      std::vector<std::string>{"checkpoint=/models/a.safetensors", "lora=none", "lora=my.safetensors:1.0",
+                               "lora=new_ref.safetensors:0.75:ref"},
+      lora_both);
+  lora_both.startup_checkpoint = "/models/a.safetensors";
+  lora_both.startup_family = "h3";
+  const model::Options o_both = parse_model_opts(
+      cli::build_effective_options(lora_both, lora_both.startup_checkpoint, "h3", {}));
+  require(o_both.loras.size() == 1 && o_both.loras[0].path == "my.safetensors" &&
+              o_both.codec_opsd.lora == "new_ref.safetensors",
+          "P0-2: lora=none followed by regular + :ref lora preserves both");
+  std::printf("P0-1 default.txt preservation & P0-2 lora=none ordering ok\n");
+}
+
+void test_serve_videos_canvas_mask() {
+  const check::ScratchDir tmp("cli_combos_canvas");
+  const fs::path diff_dir = tmp.dir / "models" / "diffusion_models";
+  fs::create_directories(diff_dir);
+  write_stub_ckpt(diff_dir / "h3_stub.safetensors");
+
+  std::mutex mu;
+  std::condition_variable cv;
+  int completed = 0;
+  cli::RenderJob captured;
+  cli::RenderBackend backend;
+  backend.default_model = "h3_stub.safetensors";
+  backend.models_dir = tmp.dir / "models";
+  backend.work_dir = tmp.dir / "work";
+  backend.render = [&](const cli::RenderJob& job, const cli::ProgressFn&) -> cli::RenderResult {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      captured = job;
+      ++completed;
+    }
+    cv.notify_all();
+    cli::write_binary_file(job.out, "mp4");
+    return {.out = job.out, .frames = 22, .width = 512, .height = 512};
+  };
+  cli::ApiRouter router(std::move(backend));
+
+  auto wait_for_render = [&](int target) -> cli::RenderJob {
+    std::unique_lock<std::mutex> lk(mu);
+    require(cv.wait_for(lk, std::chrono::seconds(5), [&] { return completed >= target; }),
+            "P0-3: timed out waiting for /v1/videos worker");
+    return captured;
+  };
+
+  cli::HttpRequest req;
+  req.method = "POST";
+  req.path = "/v1/videos";
+  req.content_type = "application/json";
+  req.body = nlohmann::json{{"prompt", "edit sky"}, {"canvas", "/in/clip.mp4"}, {"mask", "/in/mask.png"}}.dump();
+  req.content_length = req.body.size();
+  req.has_content_length = true;
+  const cli::HttpResponse res = router.dispatch(req);
+  require(res.status == 200 || res.status == 202, "POST /v1/videos JSON canvas+mask accepted");
+  const cli::RenderJob got_json = wait_for_render(1);
+  const model::Options parsed = parse_model_opts(got_json.options);
+  require(parsed.canvas == "/in/clip.mp4" && parsed.mask.path == "/in/mask.png" && parsed.codec_opsd.ref_mask.empty(),
+          "P0-3: POST /v1/videos JSON parses canvas and routes mask to inpaint mask, never ref_mask");
+
+  const std::string b = "telaCanvasBoundary";
+  const std::string fake_png("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", 16);
+  const std::string mp_body =
+      "--" + b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nedit\r\n" +
+      "--" + b + "\r\nContent-Disposition: form-data; name=\"canvas\"; filename=\"base.png\"\r\nContent-Type: image/png\r\n\r\n" +
+      fake_png + "\r\n" +
+      "--" + b + "\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"m.png\"\r\nContent-Type: image/png\r\n\r\n" +
+      fake_png + "\r\n--" + b + "--\r\n";
+  cli::HttpRequest mp_req;
+  mp_req.method = "POST";
+  mp_req.path = "/v1/videos";
+  mp_req.content_type = "multipart/form-data; boundary=" + b;
+  mp_req.body = mp_body;
+  mp_req.content_length = mp_req.body.size();
+  mp_req.has_content_length = true;
+  const cli::HttpResponse mp_res = router.dispatch(mp_req);
+  require(mp_res.status == 200 || mp_res.status == 202, "POST /v1/videos multipart canvas+mask accepted");
+  const cli::RenderJob got_mp = wait_for_render(2);
+  const model::Options parsed_mp = parse_model_opts(got_mp.options);
+  require(!parsed_mp.canvas.empty() && !parsed_mp.mask.empty() && parsed_mp.codec_opsd.ref_mask.empty(),
+          "P0-3: POST /v1/videos multipart routes canvas+mask to inpaint, never ref_mask");
+  router.shutdown();
+
+  const cli::RenderJob rj =
+      cli::parse_render_json(R"({"prompt":"inpaint","out":"/o.mp4","canvas":"/c.mp4"})");
+  require(std::find(rj.options.begin(), rj.options.end(), "canvas=/c.mp4") != rj.options.end(),
+          "P0-3: parse_render_json forwards canvas");
+  std::printf("P0-3 POST /v1/videos canvas+mask routing ok\n");
+}
+
+void test_facefix_remake_and_dwd_cfg_guards() {
+  const std::uint8_t px[12]{};
+  h3_inputs in{};
+  in.guide = px, in.guide_frames = 73, in.guide_width = 512, in.guide_height = 512, in.guide_fps = 24.f;
+  in.sheet = px, in.sheet_width = 512, in.sheet_height = 512;
+
+  engine::PackSettings ps;
+  ps.is_remake = true;
+  ps.is_facefix = true;
+  require_err("P0-5 geometry remake+facefix", check::error_of([&] { (void)engine::geometry(in, ps); }), "--remake");
+
+  engine::Geometry g_t2v;
+  g_t2v.frames = 73, g_t2v.video_t = 22, g_t2v.audio_t = 122, g_t2v.width = 512, g_t2v.height = 512;
+  const engine::WindowPlan single = engine::plan_windows(22, 122, 0, 0, 0);
+  require_err("P0-6 dwd+cfg>1",
+              check::error_of([&] {
+                engine::check_render_compat(
+                    g_t2v, single, {.has_dwd_adapter = true, .cfg_scale = 2.0f, .audio_mode = engine::AudioMode::generate});
+              }),
+              "--dwd-adapter");
+  engine::check_render_compat(
+      g_t2v, single, {.has_dwd_adapter = true, .cfg_scale = 1.0f, .audio_mode = engine::AudioMode::generate});
+  std::printf("P0-5 remake+facefix & P0-6 dwd+cfg fail-fast ok\n");
+}
+
+void test_single_guide_plus_voice_audio_generate() {
+  const std::uint8_t px[12]{};
+  const float guide_pcm[4]{0.1f, 0.2f, 0.3f, 0.4f};
+  const float voice_pcm[4]{-0.5f, -0.4f, -0.3f, -0.2f};
+  const h3_video guide1 = {px, 73, 720, 1280, 24.f, 0.0, guide_pcm, 146000, 48000, 2, 0};
+  const h3_audio_ref voice1 = {voice_pcm, 96000, 48000, 2};
+
+  h3_inputs in{};
+  in.guides = &guide1, in.guide_count = 1;
+  in.audio_refs = &voice1, in.audio_ref_count = 1;
+  in.sheet = px, in.sheet_width = 512, in.sheet_height = 512;
+
+  const std::vector<h3_video> g_gen = engine::input_guides(in, engine::AudioMode::generate);
+  const std::vector<h3_audio_ref> sa_gen = engine::standalone_audios(in, engine::AudioMode::generate);
+  require(g_gen.size() == 1 && g_gen[0].audio == guide_pcm && sa_gen.size() == 1 && sa_gen[0].pcm == voice_pcm,
+          "P0-7: generate mode preserves guide soundtrack AND keeps voice ref as standalone audio");
+
+  engine::PackSettings ps_gen;
+  ps_gen.knots = {1.0f, 0.5f, 0.0f};
+  ps_gen.audio_mode = engine::AudioMode::generate;
+  const engine::Geometry geom_gen = engine::geometry(in, ps_gen);
+  require(geom_gen.guides.size() == 1 && geom_gen.guides[0].audio.reference_t > 0 &&
+              geom_gen.standalone_audios.size() == 1 && geom_gen.standalone_audios[0].reference_t > 0,
+          "P0-7: geometry retains both guide audio and standalone voice track in generate mode");
+  const model::Request req_gen = engine::pack(make_encoded(geom_gen), in, ps_gen);
+  require(count_kind(req_gen.layout, layout::Kind::ref_audio) == 2,
+          "P0-7: pack emits both ref_audio tracks in generate mode");
+
+  const std::vector<h3_video> g_forced = engine::input_guides(in, engine::AudioMode::forced);
+  const std::vector<h3_audio_ref> sa_forced = engine::standalone_audios(in, engine::AudioMode::forced);
+  require(g_forced.size() == 1 && g_forced[0].audio == voice_pcm && sa_forced.empty(),
+          "P0-7: forced mode still overrides guide soundtrack with explicit audio track");
+  std::printf("P0-7 guide+voice --audio generate preservation ok\n");
+}
+
+void test_remake_windowed_rope_and_token_estimator() {
+  const std::uint8_t px[12]{};
+  const h3_video guide1 = {px, 124, 832, 480, 24.f, 0.0, nullptr, 0, 0, 0, 0};
+  h3_inputs in{};
+  in.guides = &guide1, in.guide_count = 1;
+  in.sheet = px, in.sheet_width = 512, in.sheet_height = 512;
+
+  engine::PackSettings ps;
+  ps.knots = {1.0f, 0.5f, 0.0f};
+  ps.is_remake = true;
+  ps.audio_mode = engine::AudioMode::forced;
+  ps.megapixels = 0.38;
+
+  const engine::Geometry g = engine::geometry(in, ps);
+  const engine::WindowPlan wp = engine::plan_windows(g.video_t, g.audio_t, 0, 73, 0);
+  require(wp.is_windowed() && wp.windows.size() >= 2, "P0-8: 124f remake splits into multiple 73f windows");
+  const engine::WindowPackContext wctx = engine::pack_windows(make_encoded(g), in, ps, wp, true);
+  const double d0 = first_time_of(wctx.windows[0].layout, layout::Kind::video) -
+                    first_time_of(wctx.windows[0].layout, layout::Kind::ref_img, 0);
+  const double d1 = first_time_of(wctx.windows[1].layout, layout::Kind::video) -
+                    first_time_of(wctx.windows[1].layout, layout::Kind::ref_img, 0);
+  const double g0 = first_time_of(wctx.windows[0].layout, layout::Kind::ref_img, 0);
+  const double g1 = first_time_of(wctx.windows[1].layout, layout::Kind::ref_img, 0);
+  require(std::fabs(d1 - d0) < 1e-6 && std::fabs((g1 - g0) - wp.windows[1].time_origin) < 1e-6,
+          "P0-8: remake global RoPE shifts guide and target identically");
+
+  engine::Geometry g_long;
+  g_long.width = 768, g_long.height = 768, g_long.frames = 243, g_long.video_t = 72, g_long.audio_t = 405;
+  g_long.guides.push_back({.frames = 243, .width = 384, .height = 640});
+  const engine::WindowTokenEstimate est_12 = engine::estimate_window_tokens(g_long, {}, 12);
+  const engine::WindowTokenEstimate est_72 = engine::estimate_window_tokens(g_long, {}, 72);
+  require(est_12.ref_video_tokens * 6 == est_72.ref_video_tokens,
+          "P0-9: ref_video_tokens scales with min(win_t, guide_t)");
+
+  const std::array<engine::RefModBlock, 2> rms = {{
+      {.kind = refmod::Kind::image, .t = 1, .h = 32, .w = 32},
+      {.kind = refmod::Kind::audio, .t = 50},
+  }};
+  const engine::WindowTokenEstimate est_rm = engine::estimate_window_tokens(g_long, rms, 12);
+  require(est_rm.media_tokens - est_12.media_tokens == (16 * 16 + 50 * model::audio_streams),
+          "P0-9: auto-window estimator accounts for RefMod visual + audio tokens");
+
+  engine::Geometry g_kf = g_long;
+  g_kf.has_first_frame = true;
+  g_kf.has_last_frame = true;
+  g_kf.pins = {10};
+  const int frame_tok = (g_kf.height / 32) * (g_kf.width / 32);
+  const engine::WindowTokenEstimate est_kf_full = engine::estimate_window_tokens(g_kf, {}, 72);
+  const engine::WindowTokenEstimate est_kf_win = engine::estimate_window_tokens(g_kf, {}, 12);
+  require(est_kf_full.media_tokens - est_72.media_tokens == 3 * frame_tok,
+          "P0-9: single-pass estimate counts all 3 keyframes");
+  require(est_kf_win.media_tokens - est_12.media_tokens == 2 * frame_tok,
+          "P0-9: windowed estimate counts max keyframes fitting inside one window (0 and 10, not 242)");
+  std::printf("P0-8 remake global RoPE & P0-9 auto-window token estimator ok\n");
+}
+
+void test_shots_upfront_cli_guards() {
+#ifdef _WIN32
+  const fs::path bin = h3::os::executable_dir() / "tela.exe";
+#else
+  const fs::path bin = h3::os::executable_dir() / "tela";
+#endif
+  require(fs::exists(bin), "missing tela binary at " + bin.string());
+
+  const check::ScratchDir tmp("cli_combos_shots");
+  const fs::path img = tmp.dir / "ref.bmp";
+  const fs::path mask = tmp.dir / "mask.bmp";
+  write_ppm_bmp(img);
+  write_ppm_bmp(mask);
+
+  const fs::path batch = tmp.dir / "guides.txt";
+  std::ofstream(batch) << img.string() << "\n";
+
+  const fs::path shots_ok = tmp.dir / "shots_ok.json";
+  std::ofstream(shots_ok)
+      << R"([{"prompt":"shot 1","last_frame":"NONE"},{"prompt":"shot 2","ref":")"
+      << img.string() << R"("}])";
+
+  const fs::path shots_miss = tmp.dir / "shots_miss.json";
+  std::ofstream(shots_miss)
+      << R"([{"prompt":"shot 1"},{"prompt":"shot 2","ref":"/no/such/shot2_ref.png"}])";
+
+  auto expect_fail = [&](const std::vector<std::string>& args, std::string_view needle, const std::string& label) {
+    const auto [code, out] = run_tela(bin, args);
+    require(code == 1, label + ": expected exit 1, got " + std::to_string(code) + " out=" + out);
+    require(out.find(needle) != std::string::npos, label + ": expected  + std::string(needle) +  in " + out);
+  };
+
+  expect_fail({"render", "--shots", "@" + shots_ok.string(), "--guides", batch.string()},
+              "cannot be combined with --guides", "P0-4: --shots + --guides rejected");
+  expect_fail({"render", "--shots", "@" + shots_ok.string(), "--prompt", "hi"},
+              "cannot be combined with --prompt", "P0-4: --shots + --prompt rejected");
+  expect_fail({"render", "--shots", "@" + shots_ok.string(), "--ref", "/no/such/top_ref.png"},
+              "no such reference image", "P0-4: missing top-level --ref fails upfront");
+  expect_fail({"render", "--shots", "@" + shots_miss.string()},
+              "shot 2: no such reference image", "P0-4: missing shot 2 ref fails upfront before Shot 1");
+  expect_fail({"render", "--shots", "@" + shots_ok.string(), "--canvas", img.string(), "--mask", mask.string(),
+               "--facefix"},
+              "--facefix cannot be combined", "P0-4: --shots + --facefix with chaining fails upfront");
+  expect_fail({"render", "--shots", "@" + shots_ok.string(), "--models", tmp.dir.string()},
+              "checkpoint", "P0-4: case-insensitive last_frame NONE does not fail as missing file");
+  std::printf("P0-4 --shots upfront CLI guards ok\n");
+}
+
+}
+
+int main() {
+  return check::run("cli_combinations", [] {
+    test_hybrid_keyframes_and_pins();
+    test_serve_default_preset_and_lora_order();
+    test_serve_videos_canvas_mask();
+    test_facefix_remake_and_dwd_cfg_guards();
+    test_single_guide_plus_voice_audio_generate();
+    test_remake_windowed_rope_and_token_estimator();
+    test_shots_upfront_cli_guards();
+  });
+}
