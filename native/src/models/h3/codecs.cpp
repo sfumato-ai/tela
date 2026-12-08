@@ -207,7 +207,7 @@ struct Codecs::Impl {
         is_preload_codecs(p.is_preload_codecs.value_or(parse::default_preload_codecs())) {
     std::error_code ec;
     if (paths.text_precision != text_encoder::WeightPrecision::w4a8 && !paths.text_encoder.empty() &&
-        std::filesystem::is_regular_file(paths.text_encoder, ec) && !ec) {
+        std::filesystem::exists(paths.text_encoder, ec) && !ec) {
       try {
         if (text_encoder::is_w4a8_checkpoint(Safetensors(paths.text_encoder)))
           paths.text_precision = text_encoder::WeightPrecision::w4a8;
@@ -305,10 +305,12 @@ struct Codecs::Impl {
     const bool text_is_w4 = paths.text_precision == text_encoder::WeightPrecision::int4 ||
                             paths.text_precision == text_encoder::WeightPrecision::w4a8 ||
                             text_encoder::is_nvfp4_precision(paths.text_precision);
-    const std::size_t min_total = text_is_w4 ? (std::size_t(40) << 30) : (std::size_t(36) << 30);
+    const std::size_t text_bytes = text_encoder::estimate_host_bytes(paths.text_encoder, paths.text_precision);
+    const std::size_t min_total = text_is_w4 ? (text_bytes * 2) : ((text_bytes * 3) / 2);
     const std::size_t min_avail =
-        !any_resident ? (text_is_w4 ? (std::size_t(24) << 30) : (std::size_t(12) << 30))
-                      : ResidencyPolicy::k_resident_floor;
+        !any_resident ? (text_is_w4 ? (text_bytes + (std::size_t(2) << 30))
+                                    : std::min(text_bytes / 2, std::size_t(12) << 30))
+                      : std::min(text_bytes / 2, ResidencyPolicy::k_resident_floor);
     return total > min_total && avail >= min_avail;
   }
 
@@ -337,6 +339,8 @@ struct Codecs::Impl {
         .added_tokens = model::prompt_format::added_tokens(),
         .saliency_layers = {24, 40},
         .spill_dir = paths.spill_dir,
+        .plato_key = paths.plato_key,
+        .target_hidden = model::text_dim,
     };
     auto loaded = text_encoder::open(paths.text_encoder, tokenizer_dir, opts);
     std::lock_guard<std::mutex> lock(state_mu);
@@ -459,6 +463,7 @@ void Codecs::set_encode_overlap(bool active) noexcept {
 
 Codecs::Codecs(const CodecPaths& paths) {
   if (!paths.text_encoder.empty()) check_file(paths.text_encoder, "text encoder");
+  if (!paths.plato_key.empty()) check_file(paths.plato_key, "PlatoKey");
   if (!paths.image_vae.empty()) check_file(paths.image_vae, "image VAE");
   impl_ = std::make_unique<Impl>(paths);
 }
@@ -915,8 +920,14 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
   std::size_t text_need = 0;
   if (need_prompt) {
     const auto prec = impl_->paths.text_precision;
+    text_encoder::Config te_cfg = text_encoder::Config::qwen3vl_32b();
+    {
+      std::lock_guard<std::mutex> lock(impl_->state_mu);
+      if (impl_->text) te_cfg = text_encoder::config(*impl_->text);
+    }
     if (g.is_remake) {
-      text_need = text_encoder::estimate_vram_bytes(prec, 512, 0, 0, impl_->vram_budget.load(std::memory_order_acquire), false);
+      text_need = text_encoder::estimate_vram_bytes(prec, 512, 0, 0,
+                                                    impl_->vram_budget.load(std::memory_order_acquire), false, te_cfg);
     } else {
       int sheet_vtokens = 0;
       for (const SheetGeometry& s : g.sheets) {
@@ -936,7 +947,7 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
       const int extra_text = (g.guides.size() > 1 ? int(g.guides.size()) * 16 : 0) +
                              (g.standalone_audios.size() > 1 ? int(g.standalone_audios.size()) * 8 : 0);
       text_need = text_encoder::estimate_vram_bytes(prec, vision_rows + 160 + extra_text, vision_rows, cached_rows,
-                                                    impl_->vram_budget.load(std::memory_order_acquire), true);
+                                                    impl_->vram_budget.load(std::memory_order_acquire), true, te_cfg);
     }
   }
 

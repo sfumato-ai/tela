@@ -15,6 +15,7 @@
 #include "gpu/profile.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "kernels/norm/norm.h"
+#include "models/common/plato_key.h"
 #include "models/common/tokenizer.h"
 #include "models/common/vram.h"
 #include "models/qwen3vl/kernels/qwen3vl_kernels.h"
@@ -55,6 +56,7 @@ struct Encoder {
   Nvfp4Mode nvfp4_mode = Nvfp4Mode::native;
   std::size_t vram_budget = 0;
   std::array<int, 2> saliency_layers = {24, 40};
+  std::optional<PlatoKey> plato_key;
   Arena arena;
   detail::ActObserver act_observer{};
   mutable std::unique_ptr<Pinned> d2h_stage;
@@ -74,6 +76,19 @@ struct Encoder {
     file.emplace(checkpoint);
     embed = detail::read_embed_meta(*file);
     cfg = Config::load(*file);
+    saliency_layers = resolve_saliency_layers(cfg.layers, opts.saliency_layers);
+    if (!opts.plato_key.empty()) {
+      plato_key = PlatoKey::load(opts.plato_key, cfg.hidden, opts.target_hidden);
+      log("plato_key", "loaded " + opts.plato_key.filename().string() + " (" +
+                           std::to_string(plato_key->source_hidden()) + "->" +
+                           std::to_string(plato_key->target_hidden()) +
+                           (plato_key->has_vision() ? " +vision" : "") +
+                           (plato_key->has_token0_sink() ? " +sink" : "") + ")");
+    } else if (opts.target_hidden > 0 && cfg.hidden != opts.target_hidden) {
+      throw std::runtime_error(checkpoint.string() + ": text encoder hidden dim " + std::to_string(cfg.hidden) +
+                               " != target hidden dim " + std::to_string(opts.target_hidden) +
+                               " (pass --plato-key <path> to project into target space)");
+    }
     const bool load_vis = opts.load_vision && cfg.has_vision();
     const bool ckpt_is_w4a8 = is_w4a8_checkpoint(*file);
     const bool ckpt_is_nvfp4 = is_nvfp4_checkpoint(*file);
@@ -1552,6 +1567,37 @@ void set_act_observer(Encoder& encoder, ActObserver observer) { encoder.act_obse
 
 WeightPrecision default_precision() { return WeightPrecision::int8; }
 
+std::size_t checkpoint_store_bytes(const std::filesystem::path& path) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (path.empty() || !fs::exists(path, ec) || ec) return 0;
+  if (fs::is_regular_file(path, ec) && !ec) {
+    const auto sz = fs::file_size(path, ec);
+    return ec ? 0 : static_cast<std::size_t>(sz);
+  }
+  if (!fs::is_directory(path, ec) || ec) return 0;
+  std::size_t total = 0;
+  for (const auto& entry : fs::directory_iterator(path, ec)) {
+    std::error_code f_ec;
+    if (!fs::is_regular_file(entry.path(), f_ec) || f_ec) continue;
+    if (parse::ascii_lower(entry.path().extension().string()) != ".safetensors") continue;
+    const auto sz = fs::file_size(entry.path(), f_ec);
+    if (!f_ec) total += static_cast<std::size_t>(sz);
+  }
+  return total;
+}
+
+std::size_t estimate_host_bytes(const std::filesystem::path& path, WeightPrecision precision) {
+  const std::size_t store = checkpoint_store_bytes(path);
+  if (store == 0) {
+    const bool is_w4 =
+        precision == WeightPrecision::int4 || precision == WeightPrecision::w4a8 || is_nvfp4_precision(precision);
+    return is_w4 ? (std::size_t(16) << 30) : (std::size_t(24) << 30);
+  }
+  if (precision == WeightPrecision::int4) return (store * 5) / 8;
+  return store;
+}
+
 void Close::operator()(Encoder* encoder) const { delete encoder; }
 
 std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, const std::filesystem::path& tokenizer,
@@ -1567,6 +1613,7 @@ void set_vram_budget(Encoder& encoder, std::size_t bytes) { encoder.vram_budget 
 
 void release_scratch(Encoder& encoder) {
   encoder.arena.release();
+  if (encoder.plato_key) encoder.plato_key->release_gpu();
   if (encoder.uploader) encoder.uploader->release_gpu();
   encoder.d2h_stage.reset();
 }
@@ -1640,6 +1687,12 @@ std::vector<__nv_bfloat16> encode(Encoder& e, const TokenBatch& batch, cudaStrea
 
   std::vector<__nv_bfloat16> empty_kv;
   PassOut pass = run_pass(e, e.arena, s, 0, empty_kv, false, batch.apply_final_norm, stream);
+  if (e.plato_key) {
+    std::vector<std::uint8_t> tags(std::size_t(rows), 1);
+    for (int r = 0; r < rows; ++r)
+      if (is_vision[std::size_t(r)]) tags[std::size_t(r)] = 0;
+    return e.plato_key->project(pass.states, tags, stream, true);
+  }
   return std::move(pass.states);
 }
 
@@ -1731,15 +1784,25 @@ Batch encode(Encoder& e, const Tokens& head, std::span<const Picture> sheets,
     const bool need_kv = eff_save_prefix || (first + step < clips.size());
     const PassOut pass = run_pass(e, e.arena, s, out.prefix.rows, out.prefix.kv, need_kv, false, stream);
     if (computes_prefix) {
-      out.prefix.states.assign(pass.states.begin(), pass.states.begin() + std::size_t(s.prefix_rows) * cfg.hidden);
+      const std::span<const __nv_bfloat16> prefix_raw(pass.states.data(), std::size_t(s.prefix_rows) * cfg.hidden);
+      out.prefix.states = e.plato_key ? e.plato_key->project(prefix_raw, out.prefix.tags, stream, true)
+                                      : std::vector<__nv_bfloat16>(prefix_raw.begin(), prefix_raw.end());
     }
     for (std::size_t c = first, k = 0; c < std::min(first + step, clips.size()); ++c, ++k) {
       Prompt p;
       p.states = out.prefix.states;
       p.tags = out.prefix.tags;
-      const auto begin = pass.states.begin() + std::size_t(s.prefix_rows + s.segments[k]) * cfg.hidden;
       const std::size_t kept_n = clip_kept[c].tags.size();
-      p.states.insert(p.states.end(), begin, begin + kept_n * cfg.hidden);
+      const std::span<const __nv_bfloat16> clip_raw(
+          pass.states.data() + std::size_t(s.prefix_rows + s.segments[k]) * cfg.hidden,
+          kept_n * std::size_t(cfg.hidden));
+      if (e.plato_key) {
+        const std::vector<__nv_bfloat16> clip_proj =
+            e.plato_key->project(clip_raw, clip_kept[c].tags, stream, out.prefix.rows == 0);
+        p.states.insert(p.states.end(), clip_proj.begin(), clip_proj.end());
+      } else {
+        p.states.insert(p.states.end(), clip_raw.begin(), clip_raw.end());
+      }
       p.tags.insert(p.tags.end(), clip_kept[c].tags.begin(), clip_kept[c].tags.end());
       p.keep = join_keep(prefix_kept, clip_kept[c]);
       if (clips[c].capture_saliency && k == 0) {

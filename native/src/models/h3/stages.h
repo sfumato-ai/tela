@@ -227,6 +227,7 @@ struct Decoded {
 
 struct CodecPaths {
   std::filesystem::path text_encoder;
+  std::filesystem::path plato_key;
   std::filesystem::path video_vae;
   std::filesystem::path video_vae_decode;
   std::filesystem::path image_vae;

@@ -203,6 +203,7 @@ h3_apply_warnings(h3_vram)
 add_library(h3_common STATIC
   src/models/common/graph.cpp
   src/models/common/horizon_basis.cu
+  src/models/common/plato_key.cpp
   src/models/common/sampler.cu
   src/models/common/quantize.cpp
   src/models/common/hessian.cu
@@ -540,6 +541,7 @@ if(H3_TESTS)
   h3_add_test(cpu model_w4a4_checkpoint tests/cpu/model_w4a4_checkpoint.cpp h3_dit)
   h3_add_test(cpu plan_make tests/cpu/plan_make.cpp h3_plan h3_engine)
   h3_add_test(cpu plan_ratios tests/cpu/plan_ratios.cpp h3_plan)
+  h3_add_test(cpu plato_key tests/cpu/plato_key.cpp h3_common h3_qwen3vl h3_engine)
   h3_add_test(cpu text_encoder_nvfp4 tests/cpu/text_encoder_nvfp4.cpp h3_qwen3vl h3_engine)
   h3_add_test(cpu text_encoder_tokenizer tests/cpu/text_encoder_tokenizer.cpp h3_h3_pipeline h3_qwen3vl)
   h3_add_test(cpu text_encoder_tokens tests/cpu/text_encoder_tokens.cpp h3_h3_pipeline h3_qwen3vl)
@@ -588,6 +590,7 @@ if(H3_TESTS)
   h3_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp h3_nn)
   h3_add_test(l0 nvfp4_bf16_dequant tests/l0/nvfp4_bf16_dequant.cpp h3_qwen3vl)
   h3_add_test(l1 nvfp4_parity tests/l0/nvfp4_parity.cpp h3_dit)
+  h3_add_test(l0 plato_key_gpu tests/l0/plato_key_gpu.cpp h3_common)
   h3_add_test(l0 text_encoder_kernels tests/l0/text_encoder_kernels.cpp h3_qwen3vl)
   h3_add_test(l0 vae_dec_attn tests/l0/vae_dec_attn.cpp h3_video_vae)
   h3_add_test(l0 head_group_attn tests/l0/head_group_attn.cu h3_kernels h3_nn h3_lora h3_plan)

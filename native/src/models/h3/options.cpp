@@ -231,6 +231,8 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     apply_refmod(options, value, state);
   } else if (key == "dwd-adapter") {
     set_opt_path(options.dwd_adapter, key, value);
+  } else if (key == "plato-key") {
+    set_opt_path(options.plato_key, key, value);
   } else if (key == "window-frames") {
     options.window_frames = parse_nonneg_int(key, value);
   } else if (key == "window-overlap") {
@@ -403,6 +405,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"audio-vae", K::model_asset, H::deny, R::none, "vae"},
       {"refmod", K::model_asset, H::bare_model_id, R::none, "refmods", true},
       {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
+      {"plato-key", K::model_asset, H::deny, R::none, "plato_keys"},
       {"window-frames", K::integer, H::allow},
       {"window-overlap", K::integer, H::allow},
       {"window-rope", K::text, H::allow},
@@ -497,7 +500,7 @@ std::filesystem::path find_default_text_encoder(std::span<const parse::ModelRoot
 text_encoder::WeightPrecision resolve_text_precision(const Options& options, bool has_fp4) {
   if (options.has_explicit_text_precision) return options.text_precision;
   std::error_code ec;
-  if (!options.text_encoder.empty() && std::filesystem::is_regular_file(options.text_encoder, ec) && !ec) {
+  if (!options.text_encoder.empty() && std::filesystem::exists(options.text_encoder, ec) && !ec) {
     std::optional<Safetensors> st;
     try {
       st.emplace(options.text_encoder);
@@ -508,6 +511,7 @@ text_encoder::WeightPrecision resolve_text_precision(const Options& options, boo
       return has_fp4 ? text_encoder::WeightPrecision::nvfp4a8 : text_encoder::WeightPrecision::nvfp4;
     }
     if (text_encoder::is_w4a8_checkpoint(*st)) return text_encoder::WeightPrecision::w4a8;
+    if (text_encoder::is_bf16_checkpoint(*st)) return text_encoder::WeightPrecision::bf16;
     return text_encoder::WeightPrecision::int8;
   }
   return options.text_precision;
@@ -534,6 +538,7 @@ void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, b
 engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
   return {
       .text_encoder = refmod_only ? std::filesystem::path{} : o.text_encoder,
+      .plato_key = refmod_only ? std::filesystem::path{} : o.plato_key,
       .video_vae = o.video_vae,
       .video_vae_decode = o.video_vae_decode,
       .image_vae = refmod_only ? std::filesystem::path{} : o.image_vae,

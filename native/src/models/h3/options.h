@@ -49,6 +49,7 @@ struct Options : engine::Options {
   bool is_window_rope_global = false;
   engine::WindowBlend window_blend{};
   std::filesystem::path dwd_adapter;
+  std::filesystem::path plato_key;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;
   std::filesystem::path canvas;

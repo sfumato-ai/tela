@@ -533,7 +533,9 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
   const bool text_is_w4 = opts.text_precision == text_encoder::WeightPrecision::int4 ||
                           opts.text_precision == text_encoder::WeightPrecision::w4a8 ||
                           text_encoder::is_nvfp4_precision(opts.text_precision);
-  const std::size_t enc_host_need_bytes = text_is_w4 ? (std::size_t(16) << 30) : (std::size_t(3) << 30);
+  const std::size_t text_host_bytes = text_encoder::estimate_host_bytes(opts.text_encoder, opts.text_precision);
+  const std::size_t enc_host_need_bytes =
+      text_is_w4 ? text_host_bytes : std::min(text_host_bytes / 4, std::size_t(3) << 30);
   if (host_ram_tight_for(enc_host_need_bytes)) release_dit_host_pins(model, stream);
 
   const std::size_t eff_budget_bytes = effective_budget_bytes(model, opts.device, opts.vram_budget_bytes);

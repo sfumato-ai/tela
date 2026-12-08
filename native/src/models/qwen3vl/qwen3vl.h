@@ -114,7 +114,22 @@ struct OpenOptions {
   std::span<const std::pair<std::string_view, std::int32_t>> added_tokens = {};
   std::array<int, 2> saliency_layers = {24, 40};
   std::filesystem::path spill_dir;
+  std::filesystem::path plato_key;
+  int target_hidden = 0;
 };
+
+inline constexpr std::array<int, 2> resolve_saliency_layers(int layers,
+                                                            std::array<int, 2> requested = {24, 40}) noexcept {
+  if (layers <= 0) return {0, 0};
+  if (layers < 50 && (requested == std::array<int, 2>{24, 40} || requested[0] < 0 || requested[0] >= layers ||
+                      requested[1] < 0 || requested[1] >= layers)) {
+    const int l0 = static_cast<int>(0.48 * layers);
+    const int l1 = static_cast<int>(0.80 * layers);
+    return {l0 < 0 ? 0 : (l0 >= layers ? layers - 1 : l0), l1 < 0 ? 0 : (l1 >= layers ? layers - 1 : l1)};
+  }
+  return {requested[0] < 0 ? 0 : (requested[0] >= layers ? layers - 1 : requested[0]),
+          requested[1] < 0 ? 0 : (requested[1] >= layers ? layers - 1 : requested[1])};
+}
 
 struct Host {
   LayerTable store;
@@ -306,6 +321,8 @@ struct Close {
 };
 
 WeightPrecision default_precision();
+std::size_t checkpoint_store_bytes(const std::filesystem::path& path);
+std::size_t estimate_host_bytes(const std::filesystem::path& path, WeightPrecision precision);
 std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, const std::filesystem::path& tokenizer,
                                      const OpenOptions& opts = {});
 const Config& config(const Encoder& encoder) noexcept;
