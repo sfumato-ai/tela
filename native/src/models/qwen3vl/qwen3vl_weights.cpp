@@ -46,6 +46,7 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::size_t k_align = 256;
+static_assert(k_align == LayerTable::k_align_bytes);
 constexpr int k_pack_threads = 12;
 constexpr char k_w4_magic[8] = {'H', '3', 'T', 'E', 'W', '4', 'G', '3'};
 constexpr std::uint64_t k_w4_version = 5;
@@ -788,7 +789,7 @@ PieceLayout measure_pieces(const Config& cfg, int v_pieces, WalkLayer&& walk_lay
 void try_pin_table(LayerTable& store, bool allow_pin) {
   if (store.spilled() || !allow_pin) return;
   if (should_pin_host(store.total_bytes())) {
-    if (!store.pin(os::host_pin_headroom_bytes(), "text_weights_unpinned")) {
+    if (!store.pin(0, "text_weights_unpinned")) {
       log("[tela:perf]", "event=text_weights_pin_fallback reason=pinned_alloc_failed impact=pageable_bounce");
     }
   } else {

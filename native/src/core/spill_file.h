@@ -118,7 +118,6 @@ class LayerTable {
   Pieces pieces(int passes = 1) const;
 
   bool pin(std::size_t headroom_bytes = 0, const char* perf_key = "layer_table_pin");
-  void unpin() noexcept;
 
   explicit operator bool() const noexcept { return !sizes_.empty(); }
   bool spilled() const noexcept { return session_ != nullptr; }

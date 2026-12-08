@@ -12,7 +12,6 @@
 
 #include "core/check.h"
 #include "core/math.h"
-#include "core/log.h"
 #include "core/os.h"
 #include "core/pinned_uploader.h"
 

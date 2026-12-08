@@ -787,7 +787,7 @@ struct Decoder::Impl {
   void ensure_gpu_ready(bool resident) {
     const std::size_t headroom = os::host_pin_headroom_bytes();
     if (!pinned_io) pinned_io = try_pin(k_pinned_io_bytes, headroom);
-    if (!resident && !layers.is_pinned()) (void)layers.pin(headroom, "vae_dec_pin");
+    if (!resident) (void)layers.pin(headroom, "vae_dec_pin");
   }
 
   void upload_decode_inputs(const DecodePlan& p, const PersistentDecode& pers, bool resident, gpu::Stream& copy_stream,

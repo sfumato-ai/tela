@@ -269,8 +269,9 @@ LayerTable LayerTable::open(std::span<const std::size_t> layer_bytes, const fs::
 std::size_t LayerTable::ram_bytes(std::size_t layer_bytes, int count) noexcept {
   if (count <= 0 || layer_bytes == 0) return 0;
   constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+  const std::size_t aligned = (layer_bytes > k_max - (k_align_bytes - 1)) ? k_max : round_up(layer_bytes, k_align_bytes);
   const std::size_t n = static_cast<std::size_t>(count);
-  const std::size_t total = (layer_bytes > k_max / n) ? k_max : (layer_bytes * n);
+  const std::size_t total = (aligned > k_max / n) ? k_max : (aligned * n);
   return os::prefers_nvme_spill(total) ? layer_bytes : total;
 }
 
@@ -359,10 +360,6 @@ bool LayerTable::pin(std::size_t headroom_bytes, const char* perf_key) {
   if (session_ || !ram_ || total_bytes_ == 0) return false;
   if (ram_->is_pinned()) return true;
   return ram_->pin(0, total_bytes_, headroom_bytes, perf_key);
-}
-
-void LayerTable::unpin() noexcept {
-  if (ram_) ram_->unpin();
 }
 
 }

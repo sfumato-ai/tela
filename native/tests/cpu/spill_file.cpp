@@ -360,6 +360,8 @@ void test_layer_table_uniform_and_variable() {
     require(h3::LayerTable::ram_bytes(k_layer_bytes, k_layers) ==
                 (spill ? k_layer_bytes : k_layer_bytes * std::size_t(k_layers)),
             "ram_bytes matches spill policy");
+    require(h3::LayerTable::ram_bytes(300, 4) == (spill ? std::size_t(300) : std::size_t(2048)),
+            "ram_bytes aligns RAM mode to k_align_bytes");
     require(h3::LayerTable::ram_bytes(k_layer_bytes, 0) == 0 && h3::LayerTable::ram_bytes(0, 4) == 0,
             "ram_bytes rejects zero");
 

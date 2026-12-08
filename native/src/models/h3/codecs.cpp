@@ -966,13 +966,9 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
 
   std::size_t total_bytes = 0;
   for (Stage st : todo) {
-    if (st == Stage::video_dec) {
-      total_bytes += vae::Decoder::host_bytes(impl_->paths.vae_decode_precision);
-    } else if (st == Stage::image_dec) {
-      total_bytes += vae::ImageDecoder::host_bytes(impl_->paths.image_vae);
-    } else if (st == Stage::audio_dec) {
-      total_bytes += audio_vae::decode_weight_bytes();
-    }
+    if (st == Stage::video_dec) total_bytes += vae::Decoder::host_bytes(impl_->paths.vae_decode_precision);
+    else if (st == Stage::image_dec) total_bytes += vae::ImageDecoder::host_bytes(impl_->paths.image_vae);
+    else if (st == Stage::audio_dec) total_bytes += audio_vae::decode_weight_bytes();
   }
   const os::HostMemInfo mem = os::host_mem_info();
   const std::size_t headroom_bytes =

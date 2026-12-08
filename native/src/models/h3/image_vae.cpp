@@ -154,7 +154,7 @@ void run_image_layer(nn::Ctx& c, int layer, const ImageLayer& lw, const ImageSta
 }
 
 void run_decode(nn::Ctx& c, const ImagePlan& p, std::size_t static_bytes, std::size_t layer_bytes, int layers,
-                const std::byte* host_static, const LayerTable* layer_table, PinnedUploader* uploader,
+                const std::byte* host_static, const LayerTable* table, PinnedUploader* uploader,
                 const float* latent, std::vector<int>* tile_yx_host, std::vector<std::uint8_t>* out_host) {
   const std::size_t weights_bytes = static_bytes + std::size_t(p.resident ? layers : k_ring_slots) * layer_bytes;
   const int max_oy = p.y_tiles.overlap.empty() ? 0 : *std::max_element(p.y_tiles.overlap.begin(), p.y_tiles.overlap.end());
@@ -179,7 +179,7 @@ void run_decode(nn::Ctx& c, const ImagePlan& p, std::size_t static_bytes, std::s
     uploader->upload(weights_base, host_static, static_bytes, c.stream);
     if (p.resident) {
       for (int l = 0; l < layers; ++l) {
-        uploader->upload(weights_base + static_bytes + std::size_t(l) * layer_bytes, layer_table->source(l), c.stream);
+        uploader->upload(weights_base + static_bytes + std::size_t(l) * layer_bytes, table->source(l), c.stream);
       }
     }
     uploader->upload(dev_latent.data, latent, dev_latent.bytes(), c.stream);
@@ -203,7 +203,7 @@ void run_decode(nn::Ctx& c, const ImagePlan& p, std::size_t static_bytes, std::s
   std::unique_ptr<Ring> ring;
   if (!c.is_measuring() && !p.resident) {
     const int tile_groups = (p.total_tiles + p.batch_max - 1) / p.batch_max;
-    ring_pieces = layer_table->pieces(tile_groups);
+    ring_pieces = table->pieces(tile_groups);
     ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, weights_base + static_bytes, c.stream, uploader);
     ring->prefetch();
   }
@@ -351,7 +351,7 @@ struct ImageDecoder::Impl {
   int layers = 0;
   std::size_t static_bytes = 0, layer_bytes = 0, vram_budget_bytes = 0;
   std::unique_ptr<Pinned> static_buf;
-  LayerTable layer_table;
+  LayerTable table;
   mutable PinnedUploader uploader;
 
   explicit Impl(int threads = PinnedUploader::k_default_threads)
@@ -367,7 +367,7 @@ struct ImageDecoder::Impl {
     static_bytes = info.static_bytes;
     layer_bytes = info.layer_bytes;
     static_buf = Pinned::unpinned(static_bytes);
-    layer_table = LayerTable::open(layer_bytes, layers, spill_dir);
+    table = LayerTable::open(layer_bytes, layers, spill_dir);
 
     std::vector<HostCopy> batch;
     batch.reserve(64);
@@ -397,7 +397,7 @@ struct ImageDecoder::Impl {
       queue_or_convert(st, p + "norm2.weight", {k_img_dim}, sw.norm2 + off, batch);
       queue_or_convert(st, p + "scale2", {k_img_dim}, sw.scale2 + off, batch);
 
-      Bump lb = Bump::over(layer_table.stage(l), layer_bytes);
+      Bump lb = Bump::over(table.stage(l), layer_bytes);
       ImageLayer lw = carve_layer(lb);
       queue_or_convert(st, p + "attn.to_qkv.weight", {k_img_qkv_dim, k_img_dim}, lw.qkv_w, batch);
       queue_or_convert(st, p + "attn.to_qkv.bias", {k_img_qkv_dim}, lw.qkv_b, batch);
@@ -408,11 +408,11 @@ struct ImageDecoder::Impl {
       queue_or_convert(st, p + "ff.w2.weight", {k_img_dim, k_img_ff_dim}, lw.w2_w, batch);
       queue_or_convert(st, p + "ff.w2.bias", {k_img_dim}, lw.w2_b, batch);
 
-      if (!batch.empty() && (layer_table.spilled() || (l + 1) % 4 == 0 || l + 1 == layers)) {
+      if (!batch.empty() && (table.spilled() || (l + 1) % 4 == 0 || l + 1 == layers)) {
         uploader.read_host_batch(batch);
         batch.clear();
       }
-      layer_table.commit(l);
+      table.commit(l);
     }
     st.advise_dontneed();
     os::trim_working_set(std::size_t(256) << 20);
@@ -481,10 +481,8 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
                              std::to_string(p.scratch_bytes));
   }
 
-  if (!p.resident && !impl_->layer_table.is_pinned()) {
-    (void)impl_->layer_table.pin(0, "image_vae_pin");
-  }
-  Pinned::UnpinGuard unpin_guard(!p.resident ? impl_->layer_table.ram() : nullptr);
+  if (!p.resident) (void)impl_->table.pin(0, "image_vae_pin");
+  Pinned::UnpinGuard unpin_guard(!p.resident ? impl_->table.ram() : nullptr);
 
   std::vector<std::uint8_t> out_u8(std::size_t(p.H) * p.W * k_rgb_channels);
   std::vector<int> tile_yx(std::size_t(p.total_tiles) * 2);
@@ -492,7 +490,7 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
   PinnedUploader::DrainGuard drain_guard(impl_->uploader);
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
   run_decode(c, p, impl_->static_bytes, impl_->layer_bytes, impl_->layers, impl_->static_buf->data(),
-             &impl_->layer_table, &impl_->uploader, latent, &tile_yx, &out_u8);
+             &impl_->table, &impl_->uploader, latent, &tile_yx, &out_u8);
   gpu::sync_download(stream);
   impl_->uploader.drain();
   sync_guard.dismiss();
