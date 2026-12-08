@@ -29,10 +29,10 @@ using check::require;
 
 namespace {
 
-engine::Encoded make_encoded(const engine::Geometry& g, int text_rows = 4, std::span<const int> extra_kfs = {}) {
+engine::Encoded make_encoded(const engine::Geometry& g) {
   engine::Encoded e;
-  e.prompt.states.resize(std::size_t(text_rows) * model::text_dim);
-  e.prompt.tags.assign(std::size_t(text_rows), 0);
+  e.prompt.states.resize(std::size_t(4) * model::text_dim);
+  e.prompt.tags.assign(4, 0);
   e.sheets.reserve(g.sheets.size());
   for (const engine::SheetGeometry& sh : g.sheets) {
     const int lh = sh.height / 16, lw = sh.width / 16;
@@ -63,7 +63,6 @@ engine::Encoded make_encoded(const engine::Geometry& g, int text_rows = 4, std::
   for (int pin : g.pins) push_kf(pin);
   if (g.has_first_frame) push_kf(0);
   if (g.has_last_frame) push_kf(g.frames - 1);
-  for (int kf : extra_kfs) push_kf(kf);
   return e;
 }
 
@@ -92,10 +91,10 @@ model::Options parse_model_opts(const std::vector<std::string>& opts) {
 void require_err(const std::string& label, const std::string& err, std::string_view needle) {
   require(!err.empty(), label + ": expected error, got none");
   require(err.find(needle) != std::string::npos,
-          label + ": expected  + std::string(needle) +  in  + err + ");
+          label + ": expected '" + std::string(needle) + "' in '" + err + "'");
 }
 
-void write_ppm_bmp(const fs::path& path) {
+void write_bmp(const fs::path& path) {
   std::array<std::uint8_t, 54> hdr = {0x42, 0x4D, 0x36, 0x0C, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0,
                                       40,  0,   0,    0,    32, 0, 0, 0, 32, 0, 0, 0, 1, 0, 24};
   std::vector<std::uint8_t> rgb(32 * 32 * 3, 96);
@@ -217,39 +216,29 @@ void test_serve_default_preset_and_lora_order() {
   require(o_other_ckpt.loras.empty() && o_other_ckpt.pack.knots.empty(),
           "P0-1: switching to another checkpoint drops default.txt lora/knots");
 
-  cli::ServeOptionPolicy lora_pol;
-  cli::partition_startup_options(
-      std::vector<std::string>{"checkpoint=/models/a.safetensors", "lora=none", "lora=my.safetensors:0.9"}, lora_pol);
-  lora_pol.startup_checkpoint = "/models/a.safetensors";
-  lora_pol.startup_family = "h3";
-  const model::Options o_lora = parse_model_opts(
-      cli::build_effective_options(lora_pol, lora_pol.startup_checkpoint, "h3", std::vector<std::string>{"cfg=1.5"}));
+  auto resolve_startup = [](const std::vector<std::string>& startup,
+                            const std::vector<std::string>& job = {}) {
+    cli::ServeOptionPolicy pol;
+    cli::partition_startup_options(startup, pol);
+    pol.startup_checkpoint = "/models/a.safetensors";
+    pol.startup_family = "h3";
+    return parse_model_opts(cli::build_effective_options(pol, pol.startup_checkpoint, "h3", job));
+  };
+
+  const model::Options o_lora =
+      resolve_startup({"checkpoint=/models/a.safetensors", "lora=none", "lora=my.safetensors:0.9"}, {"cfg=1.5"});
   require(o_lora.loras.size() == 1 && o_lora.loras[0].path == "my.safetensors" &&
               std::fabs(o_lora.loras[0].strength - 0.9f) < 1e-6f,
           "P0-2: serve --lora none --lora X preserves X across h3_set");
 
-  cli::ServeOptionPolicy lora_ref_clear;
-  cli::partition_startup_options(
-      std::vector<std::string>{"checkpoint=/models/a.safetensors", "lora=old_ref.safetensors:1:ref", "lora=none",
-                               "lora=my.safetensors:1.0"},
-      lora_ref_clear);
-  lora_ref_clear.startup_checkpoint = "/models/a.safetensors";
-  lora_ref_clear.startup_family = "h3";
-  const model::Options o_ref_clr = parse_model_opts(
-      cli::build_effective_options(lora_ref_clear, lora_ref_clear.startup_checkpoint, "h3", {}));
+  const model::Options o_ref_clr = resolve_startup(
+      {"checkpoint=/models/a.safetensors", "lora=old_ref.safetensors:1:ref", "lora=none", "lora=my.safetensors:1.0"});
   require(o_ref_clr.loras.size() == 1 && o_ref_clr.loras[0].path == "my.safetensors" &&
               o_ref_clr.codec_opsd.lora.empty(),
           "P0-2: lora=none clears earlier :ref lora without wiping subsequent regular lora");
 
-  cli::ServeOptionPolicy lora_both;
-  cli::partition_startup_options(
-      std::vector<std::string>{"checkpoint=/models/a.safetensors", "lora=none", "lora=my.safetensors:1.0",
-                               "lora=new_ref.safetensors:0.75:ref"},
-      lora_both);
-  lora_both.startup_checkpoint = "/models/a.safetensors";
-  lora_both.startup_family = "h3";
-  const model::Options o_both = parse_model_opts(
-      cli::build_effective_options(lora_both, lora_both.startup_checkpoint, "h3", {}));
+  const model::Options o_both = resolve_startup(
+      {"checkpoint=/models/a.safetensors", "lora=none", "lora=my.safetensors:1.0", "lora=new_ref.safetensors:0.75:ref"});
   require(o_both.loras.size() == 1 && o_both.loras[0].path == "my.safetensors" &&
               o_both.codec_opsd.lora == "new_ref.safetensors",
           "P0-2: lora=none followed by regular + :ref lora preserves both");
@@ -289,15 +278,21 @@ void test_serve_videos_canvas_mask() {
     return captured;
   };
 
-  cli::HttpRequest req;
-  req.method = "POST";
-  req.path = "/v1/videos";
-  req.content_type = "application/json";
-  req.body = nlohmann::json{{"prompt", "edit sky"}, {"canvas", "/in/clip.mp4"}, {"mask", "/in/mask.png"}}.dump();
-  req.content_length = req.body.size();
-  req.has_content_length = true;
-  const cli::HttpResponse res = router.dispatch(req);
-  require(res.status == 200 || res.status == 202, "POST /v1/videos JSON canvas+mask accepted");
+  auto post_videos = [&](std::string content_type, std::string body, const char* label) {
+    cli::HttpRequest req;
+    req.method = "POST";
+    req.path = "/v1/videos";
+    req.content_type = std::move(content_type);
+    req.body = std::move(body);
+    req.content_length = req.body.size();
+    req.has_content_length = true;
+    const cli::HttpResponse res = router.dispatch(req);
+    require(res.status == 200 || res.status == 202, label);
+  };
+
+  post_videos("application/json",
+              nlohmann::json{{"prompt", "edit sky"}, {"canvas", "/in/clip.mp4"}, {"mask", "/in/mask.png"}}.dump(),
+              "POST /v1/videos JSON canvas+mask accepted");
   const cli::RenderJob got_json = wait_for_render(1);
   const model::Options parsed = parse_model_opts(got_json.options);
   require(parsed.canvas == "/in/clip.mp4" && parsed.mask.path == "/in/mask.png" && parsed.codec_opsd.ref_mask.empty(),
@@ -305,21 +300,13 @@ void test_serve_videos_canvas_mask() {
 
   const std::string b = "telaCanvasBoundary";
   const std::string fake_png("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", 16);
-  const std::string mp_body =
-      "--" + b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nedit\r\n" +
-      "--" + b + "\r\nContent-Disposition: form-data; name=\"canvas\"; filename=\"base.png\"\r\nContent-Type: image/png\r\n\r\n" +
-      fake_png + "\r\n" +
-      "--" + b + "\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"m.png\"\r\nContent-Type: image/png\r\n\r\n" +
-      fake_png + "\r\n--" + b + "--\r\n";
-  cli::HttpRequest mp_req;
-  mp_req.method = "POST";
-  mp_req.path = "/v1/videos";
-  mp_req.content_type = "multipart/form-data; boundary=" + b;
-  mp_req.body = mp_body;
-  mp_req.content_length = mp_req.body.size();
-  mp_req.has_content_length = true;
-  const cli::HttpResponse mp_res = router.dispatch(mp_req);
-  require(mp_res.status == 200 || mp_res.status == 202, "POST /v1/videos multipart canvas+mask accepted");
+  post_videos("multipart/form-data; boundary=" + b,
+              "--" + b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nedit\r\n" +
+                  "--" + b + "\r\nContent-Disposition: form-data; name=\"canvas\"; filename=\"base.png\"\r\nContent-Type: image/png\r\n\r\n" +
+                  fake_png + "\r\n" +
+                  "--" + b + "\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"m.png\"\r\nContent-Type: image/png\r\n\r\n" +
+                  fake_png + "\r\n--" + b + "--\r\n",
+              "POST /v1/videos multipart canvas+mask accepted");
   const cli::RenderJob got_mp = wait_for_render(2);
   const model::Options parsed_mp = parse_model_opts(got_mp.options);
   require(!parsed_mp.canvas.empty() && !parsed_mp.mask.empty() && parsed_mp.codec_opsd.ref_mask.empty(),
@@ -460,8 +447,8 @@ void test_shots_upfront_cli_guards() {
   const check::ScratchDir tmp("cli_combos_shots");
   const fs::path img = tmp.dir / "ref.bmp";
   const fs::path mask = tmp.dir / "mask.bmp";
-  write_ppm_bmp(img);
-  write_ppm_bmp(mask);
+  write_bmp(img);
+  write_bmp(mask);
 
   const fs::path batch = tmp.dir / "guides.txt";
   std::ofstream(batch) << img.string() << "\n";
@@ -478,7 +465,7 @@ void test_shots_upfront_cli_guards() {
   auto expect_fail = [&](const std::vector<std::string>& args, std::string_view needle, const std::string& label) {
     const auto [code, out] = run_tela(bin, args);
     require(code == 1, label + ": expected exit 1, got " + std::to_string(code) + " out=" + out);
-    require(out.find(needle) != std::string::npos, label + ": expected  + std::string(needle) +  in " + out);
+    require_err(label, out, needle);
   };
 
   expect_fail({"render", "--shots", "@" + shots_ok.string(), "--guides", batch.string()},

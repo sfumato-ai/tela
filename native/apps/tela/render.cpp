@@ -80,6 +80,31 @@ void check_refs_exist(const RefBundle& refs, const std::string& prefix = {}) {
     if (!fs::exists(a)) throw std::runtime_error(prefix + "no such audio " + a.string());
 }
 
+struct ShotFrames {
+  std::string first = "off";
+  std::string last = "off";
+  bool chains_prev = false;
+};
+
+ShotFrames resolve_shot_frames(const ShotSpec& sh, const RenderCli& cli, std::size_t idx, std::size_t total) {
+  ShotFrames out;
+  if (sh.first_frame) {
+    const std::string low = ascii_lower(*sh.first_frame);
+    if (low == "prev" || low == "chain") out.chains_prev = (idx > 0);
+    else if (!is_off_token(low)) out.first = *sh.first_frame;
+  } else if (idx == 0 && !cli.first_frame.empty()) {
+    out.first = cli.first_frame.string();
+  } else if (idx > 0 && sh.chain.value_or(true)) {
+    out.chains_prev = true;
+  }
+  if (sh.last_frame) {
+    if (!is_off_token(*sh.last_frame)) out.last = *sh.last_frame;
+  } else if (idx + 1 == total && !cli.last_frame.empty()) {
+    out.last = cli.last_frame.string();
+  }
+  return out;
+}
+
 RenderCli parse_args(const std::vector<std::string>& args) {
   RenderCli cli;
   bool has_crf = false;
@@ -488,30 +513,12 @@ void run_shots(const RenderCli& cli) {
     const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
     check_refs_exist(eff_refs, tag);
     check_audio_ref_mode(eff_refs.audios.size(), cli.options);
-    bool has_ff = false;
-    if (sh.first_frame) {
-      const std::string low = ascii_lower(*sh.first_frame);
-      if (low == "prev" || low == "chain") {
-        has_ff = (i > 0);
-      } else if (!is_off_token(low)) {
-        if (!fs::exists(*sh.first_frame)) throw std::runtime_error(tag + "no such first frame " + *sh.first_frame);
-        has_ff = true;
-      }
-    } else if (i == 0 && !cli.first_frame.empty()) {
-      has_ff = true;
-    } else if (i > 0 && sh.chain.value_or(true)) {
-      has_ff = true;
-    }
-    bool has_lf = false;
-    if (sh.last_frame) {
-      if (!is_off_token(*sh.last_frame)) {
-        if (!fs::exists(*sh.last_frame)) throw std::runtime_error(tag + "no such last frame " + *sh.last_frame);
-        has_lf = true;
-      }
-    } else if (i + 1 == shots.size() && !cli.last_frame.empty()) {
-      has_lf = true;
-    }
-    if (facefix && (has_ff || has_lf))
+    const ShotFrames sf = resolve_shot_frames(sh, cli, i, shots.size());
+    if (sh.first_frame && sf.first != "off" && !fs::exists(sf.first))
+      throw std::runtime_error(tag + "no such first frame " + sf.first);
+    if (sh.last_frame && sf.last != "off" && !fs::exists(sf.last))
+      throw std::runtime_error(tag + "no such last frame " + sf.last);
+    if (facefix && (sf.chains_prev || sf.first != "off" || sf.last != "off"))
       throw std::runtime_error(tag + "--facefix cannot be combined with --first-frame, --last-frame, or shot chaining");
   }
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
@@ -543,20 +550,10 @@ void run_shots(const RenderCli& cli) {
   for (std::size_t i = 0; i < shots.size(); ++i) {
     const ShotSpec& sh = shots[i];
     std::vector<std::string> delta;
-    std::string ff = "off";
-    if (sh.first_frame) {
-      const std::string low = ascii_lower(*sh.first_frame);
-      if (low == "prev" || low == "chain") ff = prev_last_frame.empty() ? "off" : prev_last_frame.string();
-      else if (!is_off_token(low)) ff = *sh.first_frame;
-    } else if (i == 0 && !cli.first_frame.empty()) {
-      ff = cli.first_frame.string();
-    } else if (i > 0 && !prev_last_frame.empty() && sh.chain.value_or(true)) {
-      ff = prev_last_frame.string();
-    }
+    const ShotFrames sf = resolve_shot_frames(sh, cli, i, shots.size());
+    const std::string ff = sf.chains_prev ? (prev_last_frame.empty() ? "off" : prev_last_frame.string()) : sf.first;
     delta.push_back("first-frame=" + ff);
-    const std::string lf = sh.last_frame ? (is_off_token(*sh.last_frame) ? "off" : *sh.last_frame)
-                                         : (i + 1 == shots.size() && !cli.last_frame.empty() ? cli.last_frame.string() : "off");
-    delta.push_back("last-frame=" + lf);
+    delta.push_back("last-frame=" + sf.last);
     const std::vector<std::string>& rms = sh.refmods ? *sh.refmods : cli.refmods;
     if (rms.empty()) delta.push_back("refmod=none");
     else for (const std::string& r : rms) delta.push_back("refmod=" + r);
