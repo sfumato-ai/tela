@@ -20,8 +20,11 @@ namespace {
 
 namespace fs = std::filesystem;
 using serve_detail::ArtifactFile;
+using serve_detail::ArtifactLookup;
 using serve_detail::Clock;
+using serve_detail::DeleteResult;
 using serve_detail::ImageArtifact;
+using serve_detail::ServerCore;
 using serve_detail::VideoJobStatus;
 using serve_detail::VideoRecord;
 
@@ -60,6 +63,39 @@ nlohmann::json format_video_job(const VideoRecord& rec) {
   return j;
 }
 
+bool evict_one_finished_locked(ServerCore& core) {
+  for (auto it = core.job_order.begin(); it != core.job_order.end(); ++it) {
+    const auto jt = core.jobs.find(*it);
+    if (jt != core.jobs.end() && (jt->second->status == VideoJobStatus::completed || jt->second->status == VideoJobStatus::failed)) {
+      core.jobs.erase(jt);
+      core.job_order.erase(it);
+      return true;
+    }
+  }
+  return false;
+}
+
+void reap_expired_locked(ServerCore& core) {
+  const std::int64_t now = unix_now();
+  for (auto it = core.job_order.begin(); it != core.job_order.end();) {
+    const auto jt = core.jobs.find(*it);
+    if (jt != core.jobs.end() && (jt->second->status == VideoJobStatus::completed || jt->second->status == VideoJobStatus::failed) &&
+        jt->second->expires_at && *jt->second->expires_at <= now) {
+      core.jobs.erase(jt);
+      it = core.job_order.erase(it);
+    } else ++it;
+  }
+  if (core.backend.max_work_mb > 0) {
+    const std::uint64_t cap = static_cast<std::uint64_t>(core.backend.max_work_mb) << 20;
+    auto total_bytes = [&] {
+      std::uint64_t sum = 0;
+      for (const auto& [_, rec] : core.jobs) if (rec->artifact) sum += rec->artifact->bytes;
+      return sum;
+    };
+    while (total_bytes() > cap && evict_one_finished_locked(core)) {}
+  }
+}
+
 }
 
 std::pair<int, int> serve_detail::ServerCore::count_active_jobs() {
@@ -72,46 +108,13 @@ std::pair<int, int> serve_detail::ServerCore::count_active_jobs() {
   return {queued, running};
 }
 
-bool serve_detail::ServerCore::evict_one_finished_locked() {
-  for (auto it = job_order.begin(); it != job_order.end(); ++it) {
-    const auto jt = jobs.find(*it);
-    if (jt != jobs.end() && (jt->second->status == VideoJobStatus::completed || jt->second->status == VideoJobStatus::failed)) {
-      jobs.erase(jt);
-      job_order.erase(it);
-      return true;
-    }
-  }
-  return false;
-}
-
-void serve_detail::ServerCore::reap_expired_locked() {
-  const std::int64_t now = unix_now();
-  for (auto it = job_order.begin(); it != job_order.end();) {
-    const auto jt = jobs.find(*it);
-    if (jt != jobs.end() && (jt->second->status == VideoJobStatus::completed || jt->second->status == VideoJobStatus::failed) &&
-        jt->second->expires_at && *jt->second->expires_at <= now) {
-      jobs.erase(jt);
-      it = job_order.erase(it);
-    } else ++it;
-  }
-  if (backend.max_work_mb > 0) {
-    const std::uint64_t cap = static_cast<std::uint64_t>(backend.max_work_mb) << 20;
-    auto total_bytes = [&] {
-      std::uint64_t sum = 0;
-      for (const auto& [_, rec] : jobs) if (rec->artifact) sum += rec->artifact->bytes;
-      return sum;
-    };
-    while (total_bytes() > cap && evict_one_finished_locked()) {}
-  }
-}
-
 std::optional<nlohmann::json> serve_detail::ServerCore::enqueue_video(const std::shared_ptr<VideoRecord>& rec) {
   nlohmann::json reply;
   {
     std::lock_guard<std::mutex> lk(jobs_mu);
-    reap_expired_locked();
+    reap_expired_locked(*this);
     while (jobs.size() >= backend.max_video_jobs) {
-      if (!evict_one_finished_locked()) return std::nullopt;
+      if (!evict_one_finished_locked(*this)) return std::nullopt;
     }
     reply = format_video_job(*rec);
     jobs.emplace(rec->id, rec);
@@ -125,7 +128,7 @@ std::optional<nlohmann::json> serve_detail::ServerCore::enqueue_video(const std:
 std::vector<nlohmann::json> serve_detail::ServerCore::list_videos(bool asc) {
   std::vector<nlohmann::json> ordered;
   std::lock_guard<std::mutex> lk(jobs_mu);
-  reap_expired_locked();
+  reap_expired_locked(*this);
   if (asc) {
     for (const std::string& id : job_order)
       if (const auto it = jobs.find(id); it != jobs.end()) ordered.push_back(format_video_job(*it->second));
@@ -138,45 +141,29 @@ std::vector<nlohmann::json> serve_detail::ServerCore::list_videos(bool asc) {
 
 std::optional<nlohmann::json> serve_detail::ServerCore::get_video_json(const std::string& id) {
   std::lock_guard<std::mutex> lk(jobs_mu);
-  reap_expired_locked();
+  reap_expired_locked(*this);
   const auto it = jobs.find(id);
   if (it == jobs.end()) return std::nullopt;
   return format_video_job(*it->second);
 }
 
-std::shared_ptr<ArtifactFile> serve_detail::ServerCore::get_video_artifact(const std::string& id, bool& not_found, bool& not_ready) {
-  not_found = false;
-  not_ready = false;
+ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& id) {
   std::lock_guard<std::mutex> lk(jobs_mu);
-  reap_expired_locked();
+  reap_expired_locked(*this);
   const auto it = jobs.find(id);
-  if (it == jobs.end()) {
-    not_found = true;
-    return nullptr;
-  }
-  if (it->second->status != VideoJobStatus::completed || !it->second->artifact) {
-    not_ready = true;
-    return nullptr;
-  }
-  return it->second->artifact;
+  if (it == jobs.end()) return {ArtifactLookup::Status::not_found, nullptr};
+  if (it->second->status != VideoJobStatus::completed || !it->second->artifact) return {ArtifactLookup::Status::not_ready, nullptr};
+  return {ArtifactLookup::Status::ok, it->second->artifact};
 }
 
-bool serve_detail::ServerCore::delete_video(const std::string& id, bool& not_found, bool& conflict) {
-  not_found = false;
-  conflict = false;
+DeleteResult serve_detail::ServerCore::delete_video(const std::string& id) {
   bool trigger_cancel = false;
   {
     std::lock_guard<std::mutex> lk(jobs_mu);
     const auto it = jobs.find(id);
-    if (it == jobs.end()) {
-      not_found = true;
-      return false;
-    }
+    if (it == jobs.end()) return DeleteResult::not_found;
     if (it->second->status == VideoJobStatus::in_progress) {
-      if (!backend.cancel) {
-        conflict = true;
-        return false;
-      }
+      if (!backend.cancel) return DeleteResult::conflict;
       it->second->cancelled = true;
       trigger_cancel = true;
     }
@@ -186,7 +173,7 @@ bool serve_detail::ServerCore::delete_video(const std::string& id, bool& not_fou
   }
   if (trigger_cancel) backend.cancel();
   events_cv.notify_all();
-  return true;
+  return DeleteResult::deleted;
 }
 
 void serve_detail::ServerCore::handle_video_events(httplib::Response& res, std::string_view id) {
@@ -247,7 +234,7 @@ void serve_detail::ServerCore::run_video_worker() {
     {
       std::unique_lock<std::mutex> lk(jobs_mu);
       jobs_cv.wait_for(lk, std::chrono::seconds(5), [&] { return worker_stop || !queue.empty(); });
-      reap_expired_locked();
+      reap_expired_locked(*this);
       if (worker_stop) return;
       if (queue.empty()) continue;
       const std::string id = std::move(queue.front());

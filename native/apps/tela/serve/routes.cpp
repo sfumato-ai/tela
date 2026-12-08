@@ -682,11 +682,12 @@ void serve_detail::ServerCore::register_routes() {
           if (!v.empty() && v != "video") throw BadRequest("unsupported variant '" + v + "'", "variant");
         }
         const std::string id(std::string_view(p).substr(11, p.size() - 19));
-        bool not_found = false, not_ready = false;
-        auto f = get_video_artifact(id, not_found, not_ready);
-        if (not_found) { send_json(res, 404, openai_error(404, "video job not found: " + id, "id")); return; }
-        if (not_ready || !f) { send_json(res, 409, openai_error(409, "video job is not completed yet", "id")); return; }
-        stream_artifact(res, std::move(f), "video/mp4", id + ".mp4");
+        auto lookup = get_video_artifact(id);
+        switch (lookup.status) {
+          case ArtifactLookup::Status::ok:        stream_artifact(res, std::move(lookup.file), "video/mp4", id + ".mp4"); break;
+          case ArtifactLookup::Status::not_found: send_json(res, 404, openai_error(404, "video job not found: " + id, "id")); break;
+          case ArtifactLookup::Status::not_ready: send_json(res, 409, openai_error(409, "video job is not completed yet", "id")); break;
+        }
         return;
       }
       if (p.size() > 18 && p.starts_with("/v1/videos/") && p.ends_with("/events")) {
@@ -723,13 +724,11 @@ void serve_detail::ServerCore::register_routes() {
       const std::string& p = req.path;
       if (p.starts_with("/v1/videos/") && !p.ends_with("/content") && !p.ends_with("/events")) {
         const std::string id(std::string_view(p).substr(11));
-        bool not_found = false, conflict = false;
-        if (!delete_video(id, not_found, conflict)) {
-          if (not_found) send_json(res, 404, openai_error(404, "video job not found: " + id, "id"));
-          else send_json(res, 409, openai_error(409, "cannot delete a video job while in_progress", "id"));
-          return;
+        switch (delete_video(id)) {
+          case DeleteResult::deleted:   send_json(res, 200, {{"id", id}, {"object", "video.deleted"}, {"deleted", true}}); break;
+          case DeleteResult::not_found: send_json(res, 404, openai_error(404, "video job not found: " + id, "id")); break;
+          case DeleteResult::conflict:  send_json(res, 409, openai_error(409, "cannot delete a video job while in_progress", "id")); break;
         }
-        send_json(res, 200, {{"id", id}, {"object", "video.deleted"}, {"deleted", true}});
         return;
       }
       send_not_found_or_405(*this, res, "DELETE", p);

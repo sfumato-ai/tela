@@ -214,7 +214,7 @@ def scan_file(path: Path) -> list[Finding]:
         if (rel.startswith("native/src/models/") or rel.startswith("native/src/engine/")) and ADVISE_DONTNEED_RE.search(code):
             if not has_nearby(lines, idx, ("trim_working_set",), 3):
                 out.append(Finding(rel, ln, "advise-without-trim", "advise_dontneed() without nearby os::trim_working_set()"))
-        if rel != "native/src/core/os.cpp" and not rel.startswith("native/src/core/os/") and WIN32_NARROW_IO_RE.search(code):
+        if not rel.startswith("native/src/core/os/") and WIN32_NARROW_IO_RE.search(code):
             out.append(Finding(rel, ln, "win32-narrow-fopen-or-rename", "use os::open_file_write() / os::atomic_replace() instead of raw fopen/fs::rename"))
         if is_dit and FUSION_GATE_RE.search(code):
             nxt = lines[idx + 1] if idx + 1 < len(lines) else ""

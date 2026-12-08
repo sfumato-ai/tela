@@ -120,7 +120,7 @@ def is_allowed_win32_file(rel: str) -> bool:
     norm = f"/{rel}"
     return (
         is_public_c_header(rel)
-        or name in ("os.h", "os.cpp", "check.cpp", "http.cpp")
+        or name in ("os.h", "check.cpp", "http.cpp")
         or "/core/os/" in norm
         or "/cli/" in norm
         or "/apps/" in norm
@@ -269,7 +269,7 @@ def scan_cpp_file(
         if not is_test_or_tool and WIN32_RE.search(code_part) and not is_allowed_win32_file(rel):
             hits.append({"line": idx, "rule": "win32_leak", "detail": stripped[:90]})
 
-        if not is_test_or_tool and NARROW_IO_RE.search(code_part) and Path(rel).name != "os.cpp" and "/core/os/" not in norm_rel:
+        if not is_test_or_tool and NARROW_IO_RE.search(code_part) and "/core/os/" not in norm_rel:
             hits.append({"line": idx, "rule": "narrow_io", "detail": stripped[:90]})
 
         if not is_test_or_tool and UNCHECKED_CUDA_RE.match(code_part):

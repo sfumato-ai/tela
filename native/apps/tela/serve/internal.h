@@ -49,6 +49,8 @@ struct ImageArtifact {
 };
 
 enum class VideoJobStatus : std::uint8_t { queued, in_progress, completed, failed };
+enum class DeleteResult : std::uint8_t { deleted, not_found, conflict };
+struct ArtifactLookup { enum class Status : std::uint8_t { ok, not_found, not_ready } status = Status::not_found; std::shared_ptr<ArtifactFile> file; };
 
 struct VideoRecord {
   std::string id, model, size_label;
@@ -91,12 +93,12 @@ struct ServerCore {
   std::mutex jobs_mu;
   std::condition_variable jobs_cv, events_cv;
   bool worker_stop = false;
-  std::map<std::string, std::shared_ptr<serve_detail::VideoRecord>> jobs;
+  std::map<std::string, std::shared_ptr<VideoRecord>> jobs;
   std::deque<std::string> job_order, queue;
   std::thread worker;
 
   std::mutex img_mu;
-  std::map<std::string, serve_detail::ImageArtifact> images;
+  std::map<std::string, ImageArtifact> images;
   std::deque<std::string> image_order;
 
   ServerCore(RenderBackend b, std::string h, int p, int workers);
@@ -107,16 +109,14 @@ struct ServerCore {
   void register_routes();
 
   std::pair<int, int> count_active_jobs();
-  bool evict_one_finished_locked();
-  void reap_expired_locked();
-  std::optional<nlohmann::json> enqueue_video(const std::shared_ptr<serve_detail::VideoRecord>& rec);
+  std::optional<nlohmann::json> enqueue_video(const std::shared_ptr<VideoRecord>& rec);
   std::vector<nlohmann::json> list_videos(bool asc);
   std::optional<nlohmann::json> get_video_json(const std::string& id);
-  std::shared_ptr<serve_detail::ArtifactFile> get_video_artifact(const std::string& id, bool& not_found, bool& not_ready);
-  bool delete_video(const std::string& id, bool& not_found, bool& conflict);
+  ArtifactLookup get_video_artifact(const std::string& id);
+  DeleteResult delete_video(const std::string& id);
   void handle_video_events(httplib::Response& res, std::string_view id);
-  void store_image_artifact(const std::string& id, std::shared_ptr<serve_detail::ArtifactFile> file, std::string content_type);
-  std::optional<serve_detail::ImageArtifact> find_image_artifact(const std::string& id);
+  void store_image_artifact(const std::string& id, std::shared_ptr<ArtifactFile> file, std::string content_type);
+  std::optional<ImageArtifact> find_image_artifact(const std::string& id);
   void run_video_worker();
   void stop_worker() noexcept;
 };
