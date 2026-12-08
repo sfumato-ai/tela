@@ -506,14 +506,10 @@ __global__ void __launch_bounds__(k_quant_threads)
       for (int i = 0; i < 4; ++i) dst4[i] = make_float4(v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
     } else {
       auto* dst = reinterpret_cast<uint4*>(row_out + std::size_t(b) * k_block_elems);
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        uint4 out_v;
-        auto* op = reinterpret_cast<__nv_bfloat162*>(&out_v);
-#pragma unroll
-        for (int k = 0; k < 4; ++k) op[k] = __floats2bfloat162_rn(v[h * 8 + 2 * k], v[h * 8 + 2 * k + 1]);
-        dst[h] = out_v;
-      }
+      uint4 r0, r1;
+      pack_bf16_8(*reinterpret_cast<const float (*)[8]>(v), r0);
+      pack_bf16_8(*reinterpret_cast<const float (*)[8]>(v + 8), r1);
+      dst[0] = r0, dst[1] = r1;
     }
   }
 }
@@ -1104,32 +1100,27 @@ void calibrate_weight(const float* w, const __nv_bfloat16* x_rms, const Weight& 
   calibrate_weight(w, x_rms, out, stream, nullptr);
 }
 
-void dequantize_weight(const Weight& w, float* out, cudaStream_t stream) {
+template <class OutT>
+void launch_dequantize_weight(const Weight& w, OutT* out, cudaStream_t stream) {
   validate_weight(w, out, "nvfp4 dequantize_weight");
-  const auto* codes = static_cast<const std::uint8_t*>(w.codes);
-  const auto* bs_u32 = reinterpret_cast<const std::uint32_t*>(w.block_scale);
-  dispatch_bool(w.hadamard == k_block_elems, [&]<bool H16>() {
-    dequantize_weight_kernel<float, H16, false><<<w.rows, k_quant_threads, 0, stream>>>(
-        codes, bs_u32, w.scale, nullptr, out, w.cols, scale_row_stride(w.rows));
-  });
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void dequantize_weight(const Weight& w, __nv_bfloat16* out, cudaStream_t stream, bool apply_smooth) {
-  validate_weight(w, out, "nvfp4 dequantize_weight");
-  const bool smoothed = apply_smooth && w.smooth_scale != nullptr;
+  const bool smoothed = std::is_same_v<OutT, __nv_bfloat16> && w.smooth_scale != nullptr;
   if (smoothed && !is_aligned_16(w.smooth_scale))
     throw std::invalid_argument("nvfp4 dequantize_weight: smooth_scale must be 16-byte aligned");
   const auto* codes = static_cast<const std::uint8_t*>(w.codes);
   const auto* bs_u32 = reinterpret_cast<const std::uint32_t*>(w.block_scale);
   dispatch_bool(w.hadamard == k_block_elems, [&]<bool H16>() {
     dispatch_bool(smoothed, [&]<bool Sm>() {
-      dequantize_weight_kernel<__nv_bfloat16, H16, Sm><<<w.rows, k_quant_threads, 0, stream>>>(
-          codes, bs_u32, w.scale, w.smooth_scale, out, w.cols, scale_row_stride(w.rows));
+      if constexpr (!std::is_same_v<OutT, float> || !Sm) {
+        dequantize_weight_kernel<OutT, H16, Sm><<<w.rows, k_quant_threads, 0, stream>>>(
+            codes, bs_u32, w.scale, w.smooth_scale, out, w.cols, scale_row_stride(w.rows));
+      }
     });
   });
   CUDA_CHECK(cudaGetLastError());
 }
+
+void dequantize_weight(const Weight& w, float* out, cudaStream_t stream) { launch_dequantize_weight(w, out, stream); }
+void dequantize_weight(const Weight& w, __nv_bfloat16* out, cudaStream_t stream) { launch_dequantize_weight(w, out, stream); }
 
 void pack_weight_scales(const std::uint8_t* linear_nk16, std::uint8_t* packed_k64n4, int rows, int cols,
                         cudaStream_t stream) {

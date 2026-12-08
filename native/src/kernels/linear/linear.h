@@ -206,7 +206,7 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
 void quantize_weight(const float* w, const Weight& out, cudaStream_t stream, bool search_4over6 = true);
 void calibrate_weight(const float* w, const __nv_bfloat16* x_rms, const Weight& out, cudaStream_t stream);
 void dequantize_weight(const Weight& w, float* out, cudaStream_t stream);
-void dequantize_weight(const Weight& w, __nv_bfloat16* out, cudaStream_t stream, bool apply_smooth = true);
+void dequantize_weight(const Weight& w, __nv_bfloat16* out, cudaStream_t stream);
 void pack_weight_scales(const std::uint8_t* linear_nk16, std::uint8_t* packed_k64n4, int rows, int cols,
                         cudaStream_t stream);
 void unpack_weight_scales(const std::uint8_t* packed_k64n4, std::uint8_t* linear_nk16, int rows, int cols,

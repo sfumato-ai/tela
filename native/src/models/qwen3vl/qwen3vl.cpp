@@ -43,19 +43,6 @@ namespace h3::text_encoder {
 
 enum class Nvfp4Mode : std::uint8_t { native, bf16_dequant, emulate };
 
-namespace {
-
-Nvfp4Mode detect_nvfp4_mode() noexcept {
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess) {
-    (void)cudaGetLastError();
-    dev = 0;
-  }
-  return gpu::has_fp4_device(dev) ? Nvfp4Mode::native : Nvfp4Mode::bf16_dequant;
-}
-
-}
-
 struct Encoder {
   std::optional<Safetensors> file;
   std::filesystem::path checkpoint_path;
@@ -126,6 +113,12 @@ struct Encoder {
 };
 
 namespace {
+
+Nvfp4Mode detect_nvfp4_mode() noexcept {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); dev = 0; }
+  return gpu::has_fp4_device(dev) ? Nvfp4Mode::native : Nvfp4Mode::bf16_dequant;
+}
 
 constexpr std::size_t k_align = 256;
 constexpr std::size_t k_cublas_workspace = std::size_t(4) << 20;
@@ -480,14 +473,14 @@ linear::Weight ensure_nvfp4_scales(nn::Ctx& c, const linear::Weight& src, bool s
   return out;
 }
 
-linear::Weight materialize_nvfp4_bf16(nn::Ctx& c, const linear::Weight& src, bool scales_packed) {
-  auto unpacked = c.alloc<__nv_bfloat16>(src.rows, src.cols);
+linear::Weight dequant_bf16(nn::Ctx& c, const linear::Weight& src, bool scales_packed) {
+  auto dst = c.alloc<__nv_bfloat16>(src.rows, src.cols);
   {
-    auto pack_sc = c.scope();
+    auto sc = c.scope();
     const linear::Weight packed = ensure_nvfp4_scales(c, src, scales_packed);
-    if (!c.is_measuring()) linear::nvfp4::dequantize_weight(packed, unpacked.data, c.stream, true);
+    if (!c.is_measuring()) linear::nvfp4::dequantize_weight(packed, dst.data, c.stream);
   }
-  return {.codes = unpacked.data, .rows = src.rows, .cols = src.cols};
+  return {.codes = dst.data, .rows = src.rows, .cols = src.cols};
 }
 
 void run_nvfp4_gemm(nn::Ctx& c, const linear::Coded& xq, const linear::Weight& w, __nv_bfloat16* y, linear::Path path,
@@ -519,7 +512,7 @@ void forward_lm_layer_nvfp4(nn::Ctx& c, int index, const Config& cfg, const Laye
                             Nvfp4Mode mode = Nvfp4Mode::native) {
   if (mode == Nvfp4Mode::bf16_dequant) {
     run_lm_layer_bf16(c, index, cfg, w, r, h, prefix_kv, capture, attn_chunk, mlp_chunk_rows, is_single_kv_slot,
-                      [&](const linear::Weight& lw) { return materialize_nvfp4_bf16(c, lw, w.scales_packed); });
+                      [&](const linear::Weight& lw) { return dequant_bf16(c, lw, w.scales_packed); });
     return;
   }
   const bool emulate = (mode == Nvfp4Mode::emulate);
@@ -822,11 +815,12 @@ LayerT dummy_lm_layer(const Config& cfg) {
 }
 
 std::size_t measure_lm_work(const Config& cfg, WeightPrecision precision, int rows, int attn_chunk, int mlp_chunk_rows,
+                            Nvfp4Mode nvfp4_mode = Nvfp4Mode::native,
                             int w4a8_group_size = linear::int4::default_group_size,
                             int w4a8_rank = linear::int4::default_rank, bool w4a8_has_smooth = true,
                             bool w4a8_prepared = true, linear::Path nvfp4_proj_path = linear::Path::base,
                             linear::Path nvfp4_down_path = linear::Path::w4a8, bool nvfp4_scales_packed = true,
-                            Nvfp4Mode nvfp4_mode = Nvfp4Mode::native, const detail::ActObserver* obs = nullptr) {
+                            const detail::ActObserver* obs = nullptr) {
   nn::Ctx c = nn::Ctx::measure();
   const Rows r{.rows = rows};
   if (precision == WeightPrecision::bf16) {
@@ -872,9 +866,7 @@ PassPlan make_pass_plan(const Config& cfg, WeightPrecision precision, std::size_
   const std::size_t ds_one = std::size_t(std::max(vision_rows, 0)) * row_bytes_of(cfg);
   base.offload_ds12 = (cfg.deepstack_count >= 3) && (ds_one > (std::size_t(64) << 20)) &&
                       (is_tight || ds_one > (std::size_t(100) << 20));
-  const std::size_t lm_work = measure_lm_work(
-      cfg, precision, clamped_rows, base.attn_chunk, base.mlp_chunk_rows, linear::int4::default_group_size,
-      linear::int4::default_rank, true, true, linear::Path::base, linear::Path::w4a8, true, nvfp4_mode);
+  const std::size_t lm_work = measure_lm_work(cfg, precision, clamped_rows, base.attn_chunk, base.mlp_chunk_rows, nvfp4_mode);
 
   std::vector<PassPlan> cands;
   std::vector<vram::Option> opts;
@@ -941,9 +933,9 @@ Layout lay_out(const Encoder& e, const Stack& s, int cached_rows, const PassPlan
   l.slots[Layout::embeds] = Slot{s.embeds.size() * sizeof(__nv_bfloat16), 1, 1};
   l.slots[Layout::h] = Slot{std::size_t(s.rows) * cfg.hidden * sizeof(float), 1, 2};
   l.slots[Layout::lm_work] = lm(measure_lm_work(
-      cfg, host.precision, s.rows, plan.attn_chunk, plan.mlp_chunk_rows, host.w4a8_group_size, host.w4a8_rank,
-      host.w4a8_has_smooth, host.w4a8_weights_prepared, e.nvfp4_proj_path, e.nvfp4_down_path, host.nvfp4_scales_packed,
-      e.nvfp4_mode, e.act_observer.observe ? &e.act_observer : nullptr));
+      cfg, host.precision, s.rows, plan.attn_chunk, plan.mlp_chunk_rows, e.nvfp4_mode, host.w4a8_group_size,
+      host.w4a8_rank, host.w4a8_has_smooth, host.w4a8_weights_prepared, e.nvfp4_proj_path, e.nvfp4_down_path,
+      host.nvfp4_scales_packed, e.act_observer.observe ? &e.act_observer : nullptr));
   l.slots[Layout::final_norm] =
       lm((apply_final_norm && cfg.has_final_norm && !host.final_norm.empty()) ? rbytes : 0);
   const std::size_t attn_bytes = s.capture_saliency ? std::size_t(cached_rows + s.capture_clip_rows) * sizeof(float) : 0;
@@ -1332,12 +1324,10 @@ std::size_t clips_per_pass(const Encoder& e, int prefix_rows, int clip_rows, std
       make_pass_plan(cfg, e.host.precision, e.host.pieces.slot_bytes, prefix_rows + clip_rows, prefix_rows + clip_rows,
                      0, prefix_rows, clips, save_prefix || clips > 1, avail, e.nvfp4_mode);
   const std::size_t kv_layers = p.is_single_kv_slot ? 1 : cfg.layers;
-  const std::size_t unpack =
+  const std::size_t unpack_elem =
       e.host.precision == WeightPrecision::int4
-          ? std::size_t(2) * cfg.ffn * cfg.hidden
-          : (is_nvfp4_precision(e.host.precision) && e.nvfp4_mode == Nvfp4Mode::bf16_dequant)
-                ? std::size_t(2) * cfg.ffn * cfg.hidden * sizeof(__nv_bfloat16)
-                : 0;
+          ? 1 : (is_nvfp4_precision(e.host.precision) && e.nvfp4_mode == Nvfp4Mode::bf16_dequant) ? sizeof(__nv_bfloat16) : 0;
+  const std::size_t unpack = std::size_t(2) * cfg.ffn * cfg.hidden * unpack_elem;
   const std::size_t fixed = std::size_t(p.ring_slots) * e.host.pieces.slot_bytes +
                             kv_layers * 2 * cfg.kv_heads * prefix_rows * cfg.head_dim * 2 +
                             std::size_t(p.mlp_chunk_rows) * (std::size_t(cfg.ffn) * 2 + std::size_t(cfg.hidden) * 3) +
@@ -1582,9 +1572,7 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
   const Nvfp4Mode mode = detect_nvfp4_mode();
   const PassPlan p =
       make_pass_plan(cfg, precision, slot_bytes, rows, vision_rows, patches, cached_rows, 1, save_prefix, usable, mode);
-  const std::size_t lm_work = measure_lm_work(
-      cfg, precision, std::max(rows, 1), p.attn_chunk, p.mlp_chunk_rows, linear::int4::default_group_size,
-      linear::int4::default_rank, true, true, linear::Path::base, linear::Path::w4a8, true, mode);
+  const std::size_t lm_work = measure_lm_work(cfg, precision, std::max(rows, 1), p.attn_chunk, p.mlp_chunk_rows, mode);
   return std::size_t(p.ring_slots) * slot_bytes +
          measure_pass_workspace(cfg, rows, vision_rows, patches, cached_rows, p, lm_work);
 }
