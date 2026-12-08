@@ -274,7 +274,7 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | awk '/#[0-9]+:/{print "test_" $3}')
-          cmake --build build --parallel --target tela "${cpu_targets[@]}"
+          cmake --build build --parallel --target h3-cli "${cpu_targets[@]}"
 
       - name: Run CPU tests
         shell: bash
