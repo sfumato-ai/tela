@@ -416,7 +416,7 @@ Gaze codec_gaze(const std::uint8_t* rgb, int t, int h, int w, std::optional<floa
 
   if (!has_codec_gazer())
     throw std::runtime_error("codecopsd: built without patched FFmpeg 5.1 codec_gazer static libraries "
-                             "(scripts/build_codec_gazer.sh, docs/DEVELOPMENT.md)");
+                             "(scripts/build_codec_gazer.sh, CONTRIBUTING.md)");
   const int hp = (h + k_token_px - 1) / k_token_px * k_token_px;
   const int wp = (w + k_token_px - 1) / k_token_px * k_token_px;
   std::vector<std::uint8_t> padded;

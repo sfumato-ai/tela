@@ -40,7 +40,7 @@ A natural question comes up immediately: if `la_dama_1mp.safetensors` stores a `
 
 **No. You bake a RefMod once and reuse it at any output resolution or aspect ratio.**
 
-The exact same `389 KB` `la_dama_1mp.safetensors` generated both the `1344×768` widescreen 16:9 Venice clip and the `864×1184` vertical 9:16 Milan Café edit in the showcase below. To see why that works cleanly without stretching or distortion, look at how MiniMax-H3 assigns 3D Rotary Position Embeddings (RoPE) in [`native/src/engine/pack.cpp`](../native/src/engine/pack.cpp).
+The exact same `389 KB` `la_dama_1mp.safetensors` generated both the `1344×768` widescreen 16:9 Venice clip and the `864×1184` vertical 9:16 Milan Café edit in the showcase below. To see why that works cleanly without stretching or distortion, look at how MiniMax-H3 assigns 3D Rotary Position Embeddings (RoPE) in [`native/src/models/h3/pack.cpp`](../native/src/models/h3/pack.cpp).
 
 Every token in the DiT sequence carries a 3D coordinate `(t, y, x)`:
 
@@ -284,4 +284,4 @@ Measured on RTX 4090 (`dit=w4a8`, `--spark on`, `50/50` blocks resident, `heap_p
 | **3 · Stacked `v4` + ComfyUI `v2` (Piazza, 16:9)** | `1344×768` (`0.98 MP`) | `73 f` (`3.0 s`) | `3,852` | `0.0 ms` | `29.0 s` | **`33.5 s`** |
 | **4 · 2-Shot Storyboard (Venice → Milan, 16:9)** | `1344×768` (`0.98 MP`) | `146 f` (`6.1 s`) | `1,036` / shot | `0.0 ms` | `50.0 s` | **`59.0 s`** |
 
-**Viggle Remake + `--refmod`:** Passing `--refmod <name>` with `--preset viggle-remake` works directly with zero raw character sheet PNG (`0.0 ms` sheet encode) — [`geometry.cpp`](../native/src/engine/geometry.cpp), [`codecs.cpp`](../native/src/engine/codecs.cpp), and [`pack.cpp`](../native/src/engine/pack.cpp) count visual RefMods cleanly alongside `--ref` sheets. Example: `tela render --preset viggle-remake --checkpoint viggle-remake-swap-int4.safetensors --quant dit=w4a8 --ref source.mp4:0.28mp --refmod la_dama_1mp --size 0.57mp --prompt @prompt.txt -o swap.mp4`.
+**Viggle Remake + `--refmod`:** Passing `--refmod <name>` with `--preset viggle-remake` works directly with zero raw character sheet PNG (`0.0 ms` sheet encode) — [`geometry.cpp`](../native/src/models/h3/geometry.cpp), [`codecs.cpp`](../native/src/models/h3/codecs.cpp), and [`pack.cpp`](../native/src/models/h3/pack.cpp) count visual RefMods cleanly alongside `--ref` sheets. Example: `tela render --preset viggle-remake --checkpoint viggle-remake-swap-int4.safetensors --quant dit=w4a8 --ref source.mp4:0.28mp --refmod la_dama_1mp --size 0.57mp --prompt @prompt.txt -o swap.mp4`.

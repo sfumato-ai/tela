@@ -668,10 +668,8 @@ For the full `/v1/*` API (`/v1/models`, `/v1/images/edits`, `/free`), see [`docs
 - [CLI Recipes, Context Windows, Server API, Flags & Env Vars](docs/cli.md)
 - [Native RefMods & Storyboards Guide](docs/refmod.md)
 - [Thin ComfyUI Custom Nodes (`comfyui/`)](comfyui/README.md)
-- [Full-Hessian Calibration & Audio+Video Balancing](docs/calibration.md)
-- [88 C++20 & CUDA Engineering Tricks](docs/tricks.md)
 - [Performance Profiling (`nsys`, `[tela:perf]`, `perf_lint`)](docs/PERF_ENGINEERING.md)
-- [Development Guide](docs/DEVELOPMENT.md)
+- [Contributing & Building from Source](CONTRIBUTING.md)
 - [Coding Style](docs/CODING_STYLE.md)
 
 ---
@@ -697,7 +695,7 @@ For the full `/v1/*` API (`/v1/models`, `/v1/images/edits`, `/free`), see [`docs
 | [`viggle_remake_swap_pruned_int8_convrot.safetensors`](https://huggingface.co/Viggle/Viggle-Remake/blob/main/int8/viggle_remake_swap_pruned_int8_convrot.safetensors) | `21.0 GB` | `dit=int8` | All | Official [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) 6-step sheet and pinned keyframe swap |
 | [`viggle_remake_edit_pruned_int8_convrot.safetensors`](https://huggingface.co/Viggle/Viggle-Remake/blob/main/int8/viggle_remake_edit_pruned_int8_convrot.safetensors) | `21.0 GB` | `dit=int8` | All | Official [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) 6-step pinned keyframe video editing |
 
-Audio tokens make up roughly 1% of MiniMax-H3's joint sequence, so video-only calibration misses `25×` to `52×` SwiGLU outliers in `blocks.41..49.mlp.fc2` and hurts lip-sync. Balancing trace-normalized video and audio Hessians via `H_bal = H_v/tr(H_v) + 0.15·H_a/tr(H_a)` and ratio-capped [`h3-act-scales.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/calibration/h3-act-scales.safetensors) cuts FL2VA audio Hessian error by `68.7%`. Full methodology lives in [`docs/calibration.md`](docs/calibration.md).
+Audio tokens make up roughly 1% of MiniMax-H3's joint sequence, so video-only calibration misses `25×` to `52×` SwiGLU outliers in `blocks.41..49.mlp.fc2` and hurts lip-sync. Balancing trace-normalized video and audio Hessians via `H_bal = H_v/tr(H_v) + 0.15·H_a/tr(H_a)` and ratio-capped [`h3-act-scales.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/calibration/h3-act-scales.safetensors) cuts FL2VA audio Hessian error by `68.7%`.
 
 ---
 
@@ -751,7 +749,7 @@ tela quantize --format nvfp4 --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8
 
 ## Architecture
 
-Everything in `tela` is written from scratch in C++20 and CUDA with zero register spills, zero compiler warnings, zero `scripts/perf_lint.py` violations, and full ASan/UBSan/TSan and GPU L0 test coverage in `native/tests`. For all 88 engineering techniques linked to exact `file:line` locations, see [`docs/tricks.md`](docs/tricks.md).
+Everything in `tela` is written from scratch in C++20 and CUDA with zero register spills, zero compiler warnings, zero `scripts/perf_lint.py` violations, and full ASan/UBSan/TSan and GPU L0 test coverage in `native/tests`.
 
 - **Memory and zero-OOM streaming:** 2 MiB hugepage-aligned pinned rings stream DiT blocks, Qwen3-VL, Video VAE, and `:ref` LoRAs at `26.9 GB/s` on RTX 4090 and `24.0 GB/s` on RTX 3090. A Roofline VRAM planner, linear-ring streaming, head-group QKV slicing, and sharded NVMe `O_DIRECT` spillover fit the 54B stack under `2.82 GiB` VRAM and `3.57 GiB` host RAM. A CUDA Driver VMM heap reclaims `12.69 GiB` on `POST /free` and restores in `473 ms`.
 - **Quantization and tri-mode LoRA:** Full-Hessian [SVDQuant](https://arxiv.org/abs/2411.05007)-style rank-32 residuals, [QuaRot](https://arxiv.org/abs/2404.00456)/[SpinQuant](https://arxiv.org/abs/2405.16406) rotations, and Group-ActOrder GPTQ run natively alongside `:fold`, `:branch`, and `:ref` LoRAs plus a zero-dependency `tela quantize` calibrator.

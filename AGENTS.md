@@ -1,113 +1,38 @@
 # `tela` Agent Instructions
 
-## Coding Style & Performance Engineering
+## Single Source of Truth (Read First)
 
-Before editing `native/src/` or `native/apps/`, follow both core engineering guides:
-- **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)** — five-layer architecture, adding a new model under `models/<family>/`, and build/test/sanitizer commands.
-- **[docs/CODING_STYLE.md](docs/CODING_STYLE.md)** — C++20/CUDA architecture, zero-stutter naming (`namespace = noun`, 1–2 word verb), RAII GPU resources, three-tier assertions, and comment/unslop discipline.
-- **[docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md)** — runtime `[tela:perf]` telemetry, static `perf_lint` CI rules, and Nsight Systems profiling.
-- **[docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md](docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md)** — first-try implementation standard for all production C++20/CUDA work (rewrite never wrap, one parameterized engine, PyTorch clarity + silicon speed, style hygiene from line 1, hostile self-review).
-- **[docs/HOUSE/BIG_CHIEF_UNSLOP.md](docs/HOUSE/BIG_CHIEF_UNSLOP.md)** — mandatory persona for `unslop` audits and refactors. **Unless specified otherwise, every `unslop` pass (audit or refactor) MUST be run by the `BIG_CHIEF_UNSLOP` agent defined in `docs/HOUSE/BIG_CHIEF_UNSLOP.md`.**
-- **[docs/HOUSE/GENERAL_OF_PRS.md](docs/HOUSE/GENERAL_OF_PRS.md)** — mandatory persona for PR reviews (verifies real problem/value, hunts code debt and `if/else` sprawl, scores `0–10`, and proposes a cleaner `CODING_STYLE.md` design for any PR below `9.0`).
-- **3 Coding Auditors (Architecture & Refactor Decisions):** When deciding how to structure or refactor code, run 3 independent coding auditors: (1) **Simplicity**, (2) **Maintainability**, and (3) **Composability / Extensibility**.
+Before touching a single line in `native/src/` or `native/apps/`, read:
+1. **[docs/CODING_STYLE.md](docs/CODING_STYLE.md)** — **THE single source of truth** for all C++20/CUDA architecture, structural Code Judo (`< 1,000`-line soft ceiling, zero scattered `if`s, zero hidden `this` pointers, atomic plan-then-commit, canonical helper reuse), layer boundaries, zero-stutter naming, RAII, assertions, comments, and Windows invariants.
+2. **[docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md)** — `[tela:perf]` telemetry, `scripts/perf_lint.py`, and `scripts/profile_nsys.sh` profiling.
 
-## Canonical `native/src/` & `native/apps/tela/` Layout
+## House Agents & Verification Gates
 
-Keep the five-layer dependency DAG strictly acyclic (`core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> apps/tela/`):
-
-- **Rule of Two:** Keep code used by 1 model inside `models/<family>/`; once 2+ models need it, promote it to `models/common/` or a shared encoder folder (`models/<encoder>/`).
-- **Strict isolation:** Only `engine/registry.cpp` includes `models/<family>/` headers. `native/src/` has **zero `argc`/`argv` parsing** (pass flat value structs like `engine::RefModBuild` across the `engine/` boundary).
-- **Single source of truth:** Derive shared encoder shapes via `Config::load(const Safetensors&)`; keep shared options in `engine::Options` and family options in `models/<family>/options.{h,cpp}`; keep generic BPE + `Tokenizer::special_id()` in `models/common/tokenizer.{h,cpp}` and chat templates in per-family `models/<family>/prompt_format.{h,cpp}`.
-
-```text
-native/
-├── src/
-│   ├── core/              # OS, GPU RAII, Arena/Bump/Heap/Ring, Safetensors, PinnedUploader
-│   ├── kernels/           # Hand-tuned CUDA/PTX kernels (linear/, flash/, attn/, norm/, conv/, embed/)
-│   ├── gpu/               # Hardware facts and precision/path selection
-│   ├── plan/              # Attention/reuse scheduling and Spark reblock cache
-│   ├── lora/              # LoRA folding and :branch fusion kernels
-│   ├── nn/                # One primitive per file pair (tensor.h, ctx.h, norm, linear, mlp, flash.h)
-│   ├── models/
-│   │   ├── common/        # 100% model-agnostic runtime (graph, sampler, quantize, hessian, tokenizer, fit, tile, resample)
-│   │   ├── qwen3vl/       # Shared Qwen-VL text/vision encoder (Config::load(Safetensors), qwen3vl*, kernels/)
-│   │   └── h3/            # MiniMax-H3 family (pipeline, options, prompt_format, layout, dit*, dwd_head, video/image/audio_vae*, refmod*, kernels/)
-│   └── engine/            # Family-agnostic pipeline.h (Family/Pipeline/ModelSpec), engine::Options, registry.cpp, media, inpaint, C ABI
-└── apps/
-    └── tela/              # Thin CLI & HTTP server (1 file per subcommand: main, render, quantize, refmod, serve, doctor, preview, output_name)
-```
-
-## Performance Engineering & Verification Tools
-
-Every PR touching `native/src/` or `native/apps/` must verify runtime telemetry and pass static perf-lint.
-
-### 1. Static Perf-Lint (`scripts/perf_lint.py`)
+Every House persona reads `docs/CODING_STYLE.md` first (never external skills) and uses repo-local scripts:
+- **[FUCKING_BIG_DICK_BUILDER](docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md)** — first-try production C++20/CUDA implementation standard.
+- **[BIG_CHIEF_UNSLOP](docs/HOUSE/BIG_CHIEF_UNSLOP.md)** — structural & code-hygiene PR auditor against `docs/CODING_STYLE.md`. **Run on big, architectural, multi-file, or external PRs; skip spawning a separate auditor subagent on small `< 250`-line PRs where CI covers it.**
+- **[GENERAL_OF_PRS](docs/HOUSE/GENERAL_OF_PRS.md)** — external PR gatekeeper (`0–10` score + `< 9.0` redesign).
+- **4 House Code Auditors** — [Simplicity](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md), [Maintainability](docs/HOUSE/AUDITOR_CODE_MAINTAINABILITY.md), [Extensibility](docs/HOUSE/AUDITOR_CODE_EXTENSIBILITY.md), [Test Rigor](docs/HOUSE/AUDITOR_TEST_RIGOR.md).
+- **[ROOFLINE_WARLORD](docs/HOUSE/ROOFLINE_WARLORD.md)** (silicon SOL ceilings) · **[THE_SEGFAULT_BUTCHER](docs/HOUSE/THE_SEGFAULT_BUTCHER.md)** (proof-backed adversarial bug hunter & live profiler).
 
 ```bash
-# CI gate (default & --strict) — fails (exit 1) on ANY unannotated violation (zero exemptions)
-python3 scripts/perf_lint.py
-
-# Full breakdown by rule and file (exits 0)
-python3 scripts/perf_lint.py --report
+python3 scripts/style_scan.py . --include-tests --strict   # coding style & duplicate scan
+python3 scripts/perf_lint.py --strict                      # hot-path sync/alloc/fallback lint
+python3 scripts/check_spills.py build --strict-hot         # 0 hot register spills on .cu/.cuh edits
+ctest --test-dir build --output-on-failure -L cpu          # CPU unit & concurrency suites (-L l0 for GPU)
 ```
 
-**Red flags (blocked unless refactored or justified inline with `// perf-lint-ok: <reason>`):**
-- `cudaDeviceSynchronize()` anywhere in `native/src/` or `native/apps/`.
-- Hot-loop `cudaStreamSynchronize()`, `cudaMalloc()`, or `cudaFree()` in `models/`, `kernels/`, `lora/`, `plan/`, or `nn/`.
-- Uncached `cublasLtMatmulAlgoGetHeuristic()` outside `kernels/linear/blas.cpp`.
-- Uncached `std::getenv()` inside hot kernel/model paths.
-- Unbounded `Pinned(` / `make_unique<Pinned>(` / `cudaHostRegister(` allocations without checking `host_mem_available_bytes()`.
-- Unlogged `branch[i].empty()` / `can_swiglu` / `can_fuse_*` fusion bypasses in `models/h3/dit*`, `models/common/`, or `nn/`.
-- Hardcoded magic eviction thresholds (e.g. `guide_frames > 80`) or per-encode codec evictions (`codecs.cpp`).
-- Unguarded optional-vector `.data()` reads (`base.noise_video.data()`, `base.clean_audio.data()`, etc.) without `.empty()`/`.size()` checks.
+## Pre-Code, Test & Benchmark Discipline
 
-### 2. Runtime Fast-Path Telemetry (`[tela:perf]`)
-
-Printed automatically to `stderr` at the end of every `tela render` run:
-
-```text
-[tela:perf] qkv_chunk=OFF(rows<=32k) quant_norm=ON attn_gate=ON swiglu_quant=ON mlp_gate=ON cuda_graph=OFF(disabled) text_evictions=0 heap_parks=0 streamed_blocks=0/50 overlap_encode=ON enc=1.42s dit=0.85s vae=0.21s total=2.55s
-```
-
-**Red flags to investigate immediately:**
-- Any fusion (`qkv_chunk`, `quant_norm`, `attn_gate`, `swiglu_quant`, `mlp_gate`) showing `OFF(<reason>)` unexpectedly (especially `branch_lora`, `group_rank`, `mode`, `ref_lora`).
-- `cuda_graph=OFF(capture_failed)` when `--cuda-graph on` or `--cuda-graph auto` is enabled on a static-shape workload.
-- `text_evictions > 0` (25.9 GB text encoder evicted after `encode_prompt`, causing cold reloads on CFG/multi-beat prompts).
-- `heap_parks > 0` (mid-render DiT weight eviction to host RAM).
-- `streamed_blocks > 0/50` on a GPU where the model should fit resident.
-- Any `[tela:perf:warn]` line (including `perf::state().note(...)` fallback alerts such as `w4a8_unfused_quant`, `lora_scalar_gemm`, or `text_pageable`).
-
-### 3. 1-Command Nsight Systems Profiler (`scripts/profile_nsys.sh`)
-
-```bash
-./scripts/profile_nsys.sh -o /tmp/tela_profile -- \
-  ./build/tela render --prompt "a red apple on a wooden table" --frames 1 --steps 1 -o /tmp/out.png
-```
-
-**Red flags in `nsys stats` / GUI timeline:**
-- GPU idle gaps **> 50 ms** between kernels (CPU sync stalls, pageable H2D/D2H transfers, or `cudaStreamSynchronize` barriers).
-- `nvtx_sum`: `dit_step` significantly larger than `attention + linear`, or unexpected spikes in `encode` / `vae_decode`.
-- `cuda_gpu_kern_sum`: naive/unfused fallback kernels (`small_gemm_bf16_kernel`, generic `quantize_act_*`) appearing near the top.
-- `cuda_gpu_mem_time_sum`: large unexpected `Host-to-Device` or `Device-to-Host` copy stalls during DiT steps.
-
-## Pre-Code & Test Discipline
-
-- **Cold pre-code audit:** Before implementing or tuning a subsystem, inspect its actual current code paths, default values, metadata, and callers from a clean read rather than trusting prior summaries.
-- **Production shapes, not toy sizes:** Benchmark and register-audit every kernel at full production tensor shapes, batch/token lengths, and target architectures (`ptxas -v` zero spills), never extrapolating solely from small unit-test shapes.
-- **Wide dynamic-range test data & zero untested knobs:** Exercise quantization, math, and calibration code on heavy-tailed, wide-dynamic-range, rank-deficient, and partial-warp inputs; every user-visible option or default must be covered by an automated test and verified end-to-end.
-- **Test failure, cache, and reload paths:** Explicitly test missing/unreadable files, corrupt or stale cache entries, concurrent writers, live option reloads, and unsupported-hardware skip/error paths rather than only the happy path.
-- **Clean-checkout reproducibility:** Verify builds, linters, tests, and CLI workflows from a clean build tree with no hidden local scripts, private machine paths, or stale build artifacts.
-
-## Apples-to-Apples Benchmarks
-
-- Every benchmark or comparison MUST be strictly apples-to-apples (identical task, inputs, resolution, frame count, attention/quant mode, and measured hardware — zero mixed workloads, zero unmeasured bars).
+- **Cold pre-code audit:** Read actual current code paths, defaults, and callers before editing — never trust stale summaries.
+- **Production shapes & failure paths:** Register-audit and benchmark at full production shapes (`0` hot spills), test wide-dynamic-range / partial-warp inputs, corrupt caches, concurrent writers, live reloads, and unsupported-hardware errors from a clean build tree.
+- **Apples-to-apples benchmarks only:** Identical task, inputs, resolution, frame count, attention/quant mode, cache state, and measured hardware — zero mixed workloads, zero unmeasured bars.
 
 ## Canonical Showcase & Benchmark Assets (HARD ZERO-INVENTION RULE)
 
-- **NEVER invent a prompt, seed, ref, or resolution** for ANY health check, regression check, A/B benchmark, or showcase render. No ad-hoc coffee tables, clockmakers, cyberpunk alleys, mugs, or improvised prompt rewrites — ever.
-- **EVERY render MUST use an EXACT verbatim scene** (ref + prompt + resolution + seed) from **[docs/calibration/canonical_scenes.md](docs/calibration/canonical_scenes.md)** (which mirrors `README.md` 1:1) — including `H3-Image` (`ig_01_diner_cara`, `ig_02_matcha_cafe_cara`, `ig_03_golden_hallway_cara`, `ig_04_boutique_flash_cara`, `ig_03_golden_hallway_t2i`, `dama_milan_cafe` at `3552×4736` 16.82 MP), `Ref2VA` (`1 · Full-Body Steps`, `2 · crush`, `3 · Night Car`, `4 · Cara Bed Whisper`), and `Viggle Remake` (`Brooklyn Bridge`). Reusing the exact README scenes makes visual regressions and PSNR/SSIM parity immediately auditable side-by-side.
+- **NEVER invent a prompt, seed, ref, or resolution** for ANY health check, regression check, A/B benchmark, or showcase render.
+- **EVERY render MUST use an EXACT verbatim scene** (ref + prompt + resolution + seed) from **[docs/calibration/canonical_scenes.md](docs/calibration/canonical_scenes.md)** (1:1 with `README.md`) — including `H3-Image` (`ig_01_diner_cara`, `ig_02_matcha_cafe_cara`, `ig_03_golden_hallway_cara`, `ig_04_boutique_flash_cara`, `ig_03_golden_hallway_t2i`, `dama_milan_cafe` at `3552×4736` 16.82 MP), `Ref2VA` (`1 · Full-Body Steps`, `2 · crush`, `3 · Night Car`, `4 · Cara Bed Whisper`), and `Viggle Remake` (`Brooklyn Bridge`).
 
-**Single source of truth for locked prompts, seeds, HF URLs, and local paths:** **[docs/calibration/canonical_scenes.md](docs/calibration/canonical_scenes.md)**.
 **Permanent HuggingFace canonical folder:** [`https://huggingface.co/datasets/sfumato-ai/tela-showcase/tree/main/canonical`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/tree/main/canonical)
 
 | Asset | HuggingFace Download URL (`canonical/`) | RTX 3090 (`workstation`) | RTX 4090 (`workstation-4090-remote`) |
@@ -132,16 +57,8 @@ Printed automatically to `stderr` at the end of every `tela render` run:
 | `prompts/09_ig_03_golden_hallway_t2i_h3image.txt` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/09_ig_03_golden_hallway_t2i_h3image.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/09_ig_03_golden_hallway_t2i_h3image.txt` | `~/h3-engine-data/showcase/canonical/prompts/09_ig_03_golden_hallway_t2i_h3image.txt` |
 | `prompts/10_dama_milan_cafe_h3image.txt` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/10_dama_milan_cafe_h3image.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/10_dama_milan_cafe_h3image.txt` | `~/h3-engine-data/showcase/canonical/prompts/10_dama_milan_cafe_h3image.txt` |
 
-Every task below MUST pull its exact inputs, prompt, resolution, and seed directly from that registry:
-
-- **Primary Ref2VA Benchmarks (`1 · Full-Body Steps`, `2 · crush`, `3 · Night Car`):** **La Dama** (`dama_sheet_final.png`, NEVER `dama_sheet_dressed_2x.png`) with `guide-steps-5s.mp4` (`seed 1489`, `124 f`), `guide-crush-3s.mp4` (`seed 1489`, `73 f`), and `drive-car-night-3s.mp4` (`seed 1490`, `73 f`).
-- **Photorealistic UGC Speech / Quant Parity (`4 · Cara Bed Whisper`):** **Cara Bed Whisper — *"You know... I do not exist."*** (`cara-face.png`, `MMH3-RealismSlider-V1.safetensors:1.0`, `seed 42`, `736×1312`, optional `7200K` Apple Neutral curve).
-- **H3-Image Stills (`README Section 4`, `3552×4736` 16.82 MP):** Exact verbatim `ig_01_diner_cara` (`seed 101`), `ig_02_matcha_cafe_cara` (`seed 202`), `ig_03_golden_hallway_cara` (`seed 303`), `ig_04_boutique_flash_cara` (`seed 404`) with `--ref cara-face.png:640x768`, Pure T2I `ig_03_golden_hallway_t2i` (`seed 303`, no `--ref`), or `dama_milan_cafe` (`seed 1491`, `--ref dama_sheet_final.png:640x768`) — always `--image-vae auto` (`ostris_h3_image_vae_fp16`), `--lora none`, `--spark on`, `--frames 1`.
-- **RefMod / Storyboard / Inpainting / FaceFix / Long Talking-Head:** **La Dama** (`dama_sheet_final.png`, `dama_4mp_milan_cafe.png`, `~/.tela/models/refmods/la_dama_1mp.safetensors`) paired with `dama_cafe_1mp_base.mp4`, `small_face_2_src.mp4`, `face_small_src.mp4`, or `dama_bridge_source_90f.mp4`.
-- **Viggle Remake:** Official author clips (`pineapple_source_226f.mp4`, `edit_turbines_source_226f.mp4`) or **La Dama · Brooklyn Bridge** (`dama_bridge_source_90f.mp4`).
-- **T2V / FL2VA:** Reuse the canonical prompts in `docs/calibration/video_audio_prompts.txt`, `docs/calibration/image_prompts.txt`, or `README.md` (and match `1.0 MP` resolution whenever showcasing video quality).
-- **Mandatory MiniMax-H3 Prompt Gate (No Gibberish / No Slop):**
-  - **NEVER** prompt H3 to speak/talk/sing in a language without putting exact verbatim dialogue inside `<d>[Language] ... </d>` with `(S1)` — otherwise H3 hallucinates gibberish audio.
-  - Language rule: **La Dama speaks Italian** (`<d>[Italian] ...</d>`); other subjects like **Cara** speak English (`<d>[English] ...</d>`) unless explicitly requested otherwise.
-  - **ALWAYS** use the 6-section H3 template (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`).
-  - For photorealistic UGC/human clips, **avoid** golden-hour glow, shallow bokeh, and fake freckles; use flat/slightly-cool overcast daylight, deep front-camera focus, matte phone exposure, and optional `MMH3-RealismSlider-V1:0.5`.
+- **Primary Ref2VA Benchmarks (`1 · Full-Body Steps`, `2 · crush`, `3 · Night Car`):** La Dama (`dama_sheet_final.png`, NEVER `dama_sheet_dressed_2x.png`) with `guide-steps-5s.mp4` (`seed 1489`, `124 f`), `guide-crush-3s.mp4` (`seed 1489`, `73 f`), and `drive-car-night-3s.mp4` (`seed 1490`, `73 f`).
+- **Photorealistic UGC Speech / Quant Parity (`4 · Cara Bed Whisper`):** `cara-face.png`, `MMH3-RealismSlider-V1.safetensors:1.0`, `seed 42`, `736×1312`, optional `7200K` Apple Neutral curve.
+- **H3-Image Stills (`3552×4736` 16.82 MP):** `ig_01_diner_cara` (`101`), `ig_02_matcha_cafe_cara` (`202`), `ig_03_golden_hallway_cara` (`303`), `ig_04_boutique_flash_cara` (`404`) with `--ref cara-face.png:640x768`, Pure T2I `ig_03_golden_hallway_t2i` (`303`, no `--ref`), or `dama_milan_cafe` (`1491`, `--ref dama_sheet_final.png:640x768`) — `--image-vae auto`, `--lora none`, `--spark on`, `--frames 1`.
+- **RefMod / Storyboard / Inpainting / FaceFix / Viggle / T2V:** Use canonical La Dama / Cara / Viggle assets and `docs/calibration/{video_audio_prompts.txt,image_prompts.txt}` from `docs/calibration/canonical_scenes.md`.
+- **Mandatory MiniMax-H3 Prompt Gate:** Always wrap spoken dialogue verbatim inside `<d>[Language] ... </d>` with `(S1)` (La Dama speaks `<d>[Italian] ...</d>`, Cara speaks `<d>[English] ...</d>`), use the 6-section H3 structure (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`), and keep photorealistic UGC flat/overcast daylight with deep front-camera focus (no golden-hour glow, shallow bokeh, or fake freckles).

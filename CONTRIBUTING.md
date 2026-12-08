@@ -2,6 +2,13 @@
 
 Thank you for your interest in contributing to **Tela**!
 
+## Read First (Humans & AI Agents)
+
+Before writing or reviewing a single line of code, **both human contributors and AI coding agents** must read:
+1. **[docs/CODING_STYLE.md](docs/CODING_STYLE.md)** — the single source of truth for C++20/CUDA architecture, structural Code Judo (`< 1,000`-line soft ceiling, zero scattered `if`s, explicit typed boundaries, canonical helper reuse, atomic plan-then-commit updates), zero-stutter naming, RAII, comments, and Windows invariants.
+2. **[docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md)** — required for any kernel, memory, or performance change (`[tela:perf]` telemetry, `perf_lint.py`, Nsight Systems profiling).
+3. **[AGENTS.md](AGENTS.md)** — repository agent rules, House personas, and canonical benchmark assets.
+
 ## Contributor License Agreement (CLA)
 
 Because Tela is dual-licensed under the **Business Source License 1.1** ([LICENSE](LICENSE)) and paid Commercial Licenses, all external contributors must sign the [Sfumato AI (ScrapeGraphAI Inc.) Contributor License Agreement](CLA.md) before their pull request can be merged.
@@ -13,6 +20,36 @@ I have read the CLA Document and I hereby sign the CLA
 ```
 
 You only need to sign once; the CLA covers present and future contributions across `sfumato-ai` repositories, and signing on one PR automatically rechecks any other open PRs you have in this repository.
+
+## Building from Source & Pre-PR Gates
+
+Run all applicable repo-local gates before opening a PR:
+
+```bash
+# 1. Static coding-style and performance linters (must exit 0 with 0 issues)
+python3 scripts/style_scan.py . --include-tests --strict
+python3 scripts/perf_lint.py --strict
+
+# 2. Configure, build Release, and run CPU unit + concurrency tests
+cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DH3_TESTS=ON
+cmake --build build --parallel
+ctest --test-dir build -L cpu --output-on-failure
+
+# 3. GPU test tiers & memory check (for CUDA / precision / pipeline changes)
+ctest --test-dir build -L l0 --output-on-failure
+compute-sanitizer --tool memcheck --leak-check full ./build/test_nn_primitives
+
+# 4. Register-spill gate (mandatory for any .cu / .cuh kernel change)
+python3 scripts/check_spills.py build --strict-hot
+
+# 5. Optional: CodecOPSD codec gazer (patched LGPL-2.1+ FFmpeg 5.1 for --ref-tokens codec)
+scripts/build_codec_gazer.sh "$HOME/.cache/tela/codec_gazer"
+cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DH3_CODEC_GAZER_ROOT="$HOME/.cache/tela/codec_gazer"
+H3_REQUIRE_CODEC_GAZER=1 ctest --test-dir build -L cpu --output-on-failure
+```
+
+- **`BIG_CHIEF_UNSLOP` audit:** Run [BIG_CHIEF_UNSLOP](docs/HOUSE/BIG_CHIEF_UNSLOP.md) against [docs/CODING_STYLE.md](docs/CODING_STYLE.md) on big, architectural, multi-file, or external PRs (small `< 250`-line PRs are covered by automated CI above).
+- **Architectural specs and multi-file PRs:** Review with the House Code Auditors: [Simplicity](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md), [Maintainability](docs/HOUSE/AUDITOR_CODE_MAINTAINABILITY.md), [Extensibility](docs/HOUSE/AUDITOR_CODE_EXTENSIBILITY.md), and [Test Rigor](docs/HOUSE/AUDITOR_TEST_RIGOR.md).
 
 ## Required PR Shape
 
@@ -51,32 +88,6 @@ tela render \
 
 (Attach Before vs After MP4/GIF renders here, or an L0 GPU parity table for kernel PRs.)
 ````
-
-## Pre-PR Gates & `BIG_CHIEF_UNSLOP`
-
-Run all applicable gates before opening a PR:
-
-```bash
-# 1. Static performance and coding-style linters (must report 0 issues)
-python3 scripts/perf_lint.py --strict
-python3 scripts/style_scan.py . --strict
-
-# 2. Build and run CPU unit tests
-cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DH3_TESTS=ON
-cmake --build build --parallel
-ctest --test-dir build -L cpu --output-on-failure
-
-# 3. Register-spill gate (mandatory for any .cu / .cuh kernel change)
-python3 scripts/check_spills.py build --strict-hot
-```
-
-- **GPU tests:** Run the relevant L0 GPU tests in `ctest --test-dir build` for any CUDA or precision change.
-- **`BIG_CHIEF_UNSLOP` audit:** Run [BIG_CHIEF_UNSLOP](docs/HOUSE/BIG_CHIEF_UNSLOP.md) against [docs/CODING_STYLE.md](docs/CODING_STYLE.md) before opening your PR. Verify zero prose or stale comments, crisp zero-stutter names, zero dead wrappers or copy-pasted boilerplate, and a clean git file tree.
-- **Architectural specs and multi-file PRs:** Review with the three House Code Auditors:
-  - [AUDITOR_CODE_SIMPLICITY.md](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md)
-  - [AUDITOR_CODE_MAINTAINABILITY.md](docs/HOUSE/AUDITOR_CODE_MAINTAINABILITY.md)
-  - [AUDITOR_CODE_EXTENSIBILITY.md](docs/HOUSE/AUDITOR_CODE_EXTENSIBILITY.md)
-- **Engine guidelines:** Read [AGENTS.md](AGENTS.md) before modifying core kernels or engine pipelines.
 
 ## Third-Party Dependencies
 
