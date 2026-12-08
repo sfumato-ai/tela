@@ -105,7 +105,7 @@ struct Encoder {
     } else {
       host = load(*file, cfg, load_vis, opts.allow_pin);
     }
-    if (host.region || !host.mapped_files.empty()) file.reset();
+    if (host.region || host.store || !host.mapped_files.empty()) file.reset();
   }
 };
 
@@ -935,7 +935,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
   std::jthread uploader([&] {
     try {
       CUDA_CHECK(cudaSetDevice(cuda_dev));
-      const bool from_mmap = !e.host.region;
+      const bool from_mmap = e.file.has_value();
       bool used_mmap = false;
       std::vector<DevCopy> batch;
       for (int layer = 0; layer < e.cfg.layers; ++layer) {

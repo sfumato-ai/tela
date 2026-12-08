@@ -7,6 +7,7 @@
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
+#include "core/spill_file.h"
 #include "models/h3/video_vae_config.h"
 #include "models/h3/kernels/video_vae_kernels.h"
 #include "models/h3/kernels/image_vae_kernels.h"
@@ -153,8 +154,8 @@ void run_image_layer(nn::Ctx& c, int layer, const ImageLayer& lw, const ImageSta
 }
 
 void run_decode(nn::Ctx& c, const ImagePlan& p, std::size_t static_bytes, std::size_t layer_bytes, int layers,
-                const std::byte* host_weights, const Pieces* ring_pieces, PinnedUploader* uploader, const float* latent,
-                std::vector<int>* tile_yx_host, std::vector<std::uint8_t>* out_host) {
+                const std::byte* host_static, const LayerTable* layer_table, PinnedUploader* uploader,
+                const float* latent, std::vector<int>* tile_yx_host, std::vector<std::uint8_t>* out_host) {
   const std::size_t weights_bytes = static_bytes + std::size_t(p.resident ? layers : k_ring_slots) * layer_bytes;
   const int max_oy = p.y_tiles.overlap.empty() ? 0 : *std::max_element(p.y_tiles.overlap.begin(), p.y_tiles.overlap.end());
   const int max_ox = p.x_tiles.overlap.empty() ? 0 : *std::max_element(p.x_tiles.overlap.begin(), p.x_tiles.overlap.end());
@@ -175,8 +176,12 @@ void run_decode(nn::Ctx& c, const ImagePlan& p, std::size_t static_bytes, std::s
   if (!c.is_measuring()) {
     Bump sb = Bump::over(weights_base, static_bytes);
     sw = carve_static(sb, layers);
-    const std::size_t up_bytes = p.resident ? (static_bytes + std::size_t(layers) * layer_bytes) : static_bytes;
-    uploader->upload(weights_base, host_weights, up_bytes, c.stream);
+    uploader->upload(weights_base, host_static, static_bytes, c.stream);
+    if (p.resident) {
+      for (int l = 0; l < layers; ++l) {
+        uploader->upload(weights_base + static_bytes + std::size_t(l) * layer_bytes, layer_table->source(l), c.stream);
+      }
+    }
     uploader->upload(dev_latent.data, latent, dev_latent.bytes(), c.stream);
     for (int i = 0; i < p.ny; ++i) {
       for (int j = 0; j < p.nx; ++j) {
@@ -194,7 +199,16 @@ void run_decode(nn::Ctx& c, const ImagePlan& p, std::size_t static_bytes, std::s
   __half *strip = dev_strip.data, *new_strip = dev_new_strip.data;
   const int tile_end = c.is_measuring() ? std::min(p.batch_max, p.total_tiles) : p.total_tiles;
 
-  for (int tg = 0; tg < tile_end; tg += p.batch_max) {
+  Pieces ring_pieces;
+  std::unique_ptr<Ring> ring;
+  if (!c.is_measuring() && !p.resident) {
+    const int tile_groups = (p.total_tiles + p.batch_max - 1) / p.batch_max;
+    ring_pieces = layer_table->pieces(tile_groups);
+    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, weights_base + static_bytes, c.stream, uploader);
+    ring->prefetch();
+  }
+
+  for (int tg = 0, pass = 0; tg < tile_end; tg += p.batch_max, ++pass) {
     auto batch_scope = c.scope();
     const int batch_tiles = std::min(p.batch_max, p.total_tiles - tg);
     auto x = c.alloc<__half>(batch_tiles * p.seq_len, k_img_dim);
@@ -210,17 +224,12 @@ void run_decode(nn::Ctx& c, const ImagePlan& p, std::size_t static_bytes, std::s
       }
     }
 
-    std::unique_ptr<Ring> ring;
-    if (!c.is_measuring() && !p.resident) {
-      ring = std::make_unique<Ring>(*ring_pieces, k_ring_slots, weights_base + static_bytes, c.stream);
-      ring->prefetch();
-    }
     for (int l = 0; l < (c.is_measuring() ? 1 : layers); ++l) {
       Ring::Guard lease;
       ImageLayer lw{};
       if (!c.is_measuring()) {
         const std::byte* l_ptr = p.resident ? (weights_base + static_bytes + std::size_t(l) * layer_bytes)
-                                            : (lease = ring->lease(l)).ptr;
+                                            : (lease = ring->lease(pass * layers + l)).ptr;
         Bump lb = Bump::over(const_cast<std::byte*>(l_ptr), layer_bytes);
         lw = carve_layer(lb);
       }
@@ -341,14 +350,15 @@ ImageHeaderInfo inspect_image_header(const Safetensors& st, const std::filesyste
 struct ImageDecoder::Impl {
   int layers = 0;
   std::size_t static_bytes = 0, layer_bytes = 0, vram_budget_bytes = 0;
-  std::unique_ptr<Pinned> pinned;
-  Pieces ring_pieces;
+  std::unique_ptr<Pinned> static_buf;
+  LayerTable layer_table;
   mutable PinnedUploader uploader;
 
   explicit Impl(int threads = PinnedUploader::k_default_threads)
       : uploader("image_vae_upload", k_upload_slot_bytes, threads) {}
 
-  bool populate_host(const std::filesystem::path& path, const std::atomic<bool>* cancel) {
+  bool populate_host(const std::filesystem::path& path, const std::atomic<bool>* cancel,
+                     const std::filesystem::path& spill_dir) {
     auto cancelled = [&] { return cancel && cancel->load(std::memory_order_acquire); };
     if (cancelled()) return false;
     const Safetensors st(path);
@@ -356,11 +366,12 @@ struct ImageDecoder::Impl {
     layers = info.layers;
     static_bytes = info.static_bytes;
     layer_bytes = info.layer_bytes;
-    pinned = Pinned::unpinned(static_bytes + std::size_t(layers) * layer_bytes);
+    static_buf = Pinned::unpinned(static_bytes);
+    layer_table = LayerTable::open(layer_bytes, layers, spill_dir);
 
     std::vector<HostCopy> batch;
     batch.reserve(64);
-    Bump sb = Bump::over(pinned->data(), static_bytes);
+    Bump sb = Bump::over(static_buf->data(), static_bytes);
     ImageStatic sw = carve_static(sb, layers);
     if (st.has("latents_mean")) queue_or_convert(st, "latents_mean", {k_latent_channels}, sw.latents_mean, batch);
     else std::memcpy(sw.latents_mean, k_default_latents_mean.data(), sizeof(k_default_latents_mean));
@@ -386,7 +397,7 @@ struct ImageDecoder::Impl {
       queue_or_convert(st, p + "norm2.weight", {k_img_dim}, sw.norm2 + off, batch);
       queue_or_convert(st, p + "scale2", {k_img_dim}, sw.scale2 + off, batch);
 
-      Bump lb = Bump::over(pinned->data() + static_bytes + std::size_t(l) * layer_bytes, layer_bytes);
+      Bump lb = Bump::over(layer_table.stage(l), layer_bytes);
       ImageLayer lw = carve_layer(lb);
       queue_or_convert(st, p + "attn.to_qkv.weight", {k_img_qkv_dim, k_img_dim}, lw.qkv_w, batch);
       queue_or_convert(st, p + "attn.to_qkv.bias", {k_img_qkv_dim}, lw.qkv_b, batch);
@@ -397,12 +408,14 @@ struct ImageDecoder::Impl {
       queue_or_convert(st, p + "ff.w2.weight", {k_img_dim, k_img_ff_dim}, lw.w2_w, batch);
       queue_or_convert(st, p + "ff.w2.bias", {k_img_dim}, lw.w2_b, batch);
 
-      if (!batch.empty() && ((l + 1) % 4 == 0 || l + 1 == layers)) {
+      if (!batch.empty() && (layer_table.spilled() || (l + 1) % 4 == 0 || l + 1 == layers)) {
         uploader.read_host_batch(batch);
         batch.clear();
       }
+      layer_table.commit(l);
     }
-    ring_pieces = Pieces::uniform(pinned->data() + static_bytes, layer_bytes, layers);
+    st.advise_dontneed();
+    os::trim_working_set(std::size_t(256) << 20);
     return !cancelled();
   }
 };
@@ -424,7 +437,7 @@ bool ImageDecoder::is_image_vae_file(const std::filesystem::path& path) {
 std::size_t ImageDecoder::host_bytes(const std::filesystem::path& checkpoint) {
   const Safetensors st(checkpoint);
   const ImageHeaderInfo info = inspect_image_header(st, checkpoint);
-  return info.static_bytes + std::size_t(info.layers) * info.layer_bytes;
+  return info.static_bytes + LayerTable::ram_bytes(info.layer_bytes, info.layers);
 }
 
 std::size_t ImageDecoder::scratch_bytes(const std::filesystem::path& checkpoint, int h_lat, int w_lat,
@@ -436,9 +449,10 @@ std::size_t ImageDecoder::scratch_bytes(const std::filesystem::path& checkpoint,
 }
 
 std::unique_ptr<ImageDecoder> ImageDecoder::load(const std::filesystem::path& checkpoint, int threads,
-                                                 const std::atomic<bool>* cancel) {
+                                                 const std::atomic<bool>* cancel,
+                                                 const std::filesystem::path& spill_dir) {
   auto impl = std::make_unique<Impl>(threads > 0 ? threads : PinnedUploader::k_default_threads);
-  if (!impl->populate_host(checkpoint, cancel)) return nullptr;
+  if (!impl->populate_host(checkpoint, cancel, spill_dir)) return nullptr;
   return std::unique_ptr<ImageDecoder>(new ImageDecoder(std::move(impl)));
 }
 
@@ -467,19 +481,18 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
                              std::to_string(p.scratch_bytes));
   }
 
-  if (!p.resident && impl_->pinned && !impl_->pinned->is_pinned()) {
-    (void)impl_->pinned->pin(impl_->static_bytes, std::size_t(impl_->layers) * impl_->layer_bytes,
-                             os::host_pin_headroom_bytes(), "image_vae_pin");
+  if (!p.resident && !impl_->layer_table.is_pinned()) {
+    (void)impl_->layer_table.pin(0, "image_vae_pin");
   }
-  Pinned::UnpinGuard unpin_guard(!p.resident ? impl_->pinned.get() : nullptr);
+  Pinned::UnpinGuard unpin_guard(!p.resident ? impl_->layer_table.ram() : nullptr);
 
   std::vector<std::uint8_t> out_u8(std::size_t(p.H) * p.W * k_rgb_channels);
   std::vector<int> tile_yx(std::size_t(p.total_tiles) * 2);
   gpu::StreamSyncGuard sync_guard(stream);
   PinnedUploader::DrainGuard drain_guard(impl_->uploader);
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
-  run_decode(c, p, impl_->static_bytes, impl_->layer_bytes, impl_->layers, impl_->pinned->data(), &impl_->ring_pieces,
-             &impl_->uploader, latent, &tile_yx, &out_u8);
+  run_decode(c, p, impl_->static_bytes, impl_->layer_bytes, impl_->layers, impl_->static_buf->data(),
+             &impl_->layer_table, &impl_->uploader, latent, &tile_yx, &out_u8);
   gpu::sync_download(stream);
   impl_->uploader.drain();
   sync_guard.dismiss();

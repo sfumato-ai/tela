@@ -496,13 +496,7 @@ void Heap::reset() {
 }
 
 SpillSession& Heap::ensure_spill_session(std::size_t min_free_bytes) {
-  if (!spill_session_) {
-    spill_session_ = SpillSession::open(spill_dir_, min_free_bytes);
-    static std::atomic<bool> logged{false};
-    if (!logged.exchange(true, std::memory_order_acq_rel)) {
-      log("[tela:perf]", "event=weight_spill reason=tight_host_ram impact=nvme_stream");
-    }
-  }
+  if (!spill_session_) spill_session_ = SpillSession::open(spill_dir_, min_free_bytes);
   return *spill_session_;
 }
 

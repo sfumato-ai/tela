@@ -255,13 +255,13 @@ void check_w4_tight_ram_spill_and_cache_mmap() {
 
   os::set_host_ram_budget_bytes(std::size_t(16) << 30);
   te::Host spilled = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
-  require(spilled.region == nullptr, "tight-RAM load_w4 spills without host Pinned region");
-  require(spilled.spill_session != nullptr && !spilled.mapped_files.empty(), "tight-RAM load_w4 owns SpillSession");
+  require(spilled.data() == nullptr && spilled.store.spilled(), "tight-RAM load_w4 spills via LayerTable");
   require(spilled.pieces.copies.size() == static_cast<std::size_t>(cfg.layers), "tight-RAM load_w4 piece count");
 
   os::set_host_ram_budget_bytes(std::size_t(64) << 30);
   te::Host ram_host = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
-  require(ram_host.region != nullptr, "roomy-RAM load_w4 populates Pinned region and writes W4 cache");
+  require(ram_host.store && !ram_host.store.spilled() && ram_host.data() != nullptr,
+          "roomy-RAM load_w4 populates LayerTable RAM and writes W4 cache");
 
   for (int l = 0; l < cfg.layers; ++l) {
     const Copy& c_sp = spilled.pieces.copies[static_cast<std::size_t>(l)][0];
@@ -272,7 +272,7 @@ void check_w4_tight_ram_spill_and_cache_mmap() {
 
   os::set_host_ram_budget_bytes(std::size_t(16) << 30);
   te::Host cached = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
-  require(cached.region == nullptr && cached.spill_session == nullptr && cached.mapped_files.size() == 1,
+  require(!cached.store && cached.data() == nullptr && cached.mapped_files.size() == 1,
           "tight-RAM load_w4 hits W4CacheHeader mmap cache with zero spill session");
   for (int l = 0; l < cfg.layers; ++l) {
     const Copy& c_hit = cached.pieces.copies[static_cast<std::size_t>(l)][0];

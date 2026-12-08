@@ -345,6 +345,179 @@ void test_ram_budget_tri_state_and_tela_env() {
           "prefers_nvme_spill(need_bytes) true when need exceeds available headroom");
 }
 
+void test_layer_table_uniform_and_variable() {
+  RamBudgetGuard guard;
+  const fs::path root = check::scratch("layer_table_roundtrip");
+  std::error_code ec;
+  fs::remove_all(root, ec);
+
+  h3::PinnedUploader loader("layer_table_test", std::size_t(1) << 20, 2);
+
+  for (bool spill : {false, true}) {
+    os::set_host_ram_budget_bytes(spill ? (std::size_t(16) << 30) : (std::size_t(64) << 30));
+    constexpr std::size_t k_layer_bytes = 5120;
+    constexpr int k_layers = 4;
+    require(h3::LayerTable::ram_bytes(k_layer_bytes, k_layers) ==
+                (spill ? k_layer_bytes : k_layer_bytes * std::size_t(k_layers)),
+            "ram_bytes matches spill policy");
+    require(h3::LayerTable::ram_bytes(k_layer_bytes, 0) == 0 && h3::LayerTable::ram_bytes(0, 4) == 0,
+            "ram_bytes rejects zero");
+
+    {
+      h3::LayerTable table = h3::LayerTable::open(k_layer_bytes, k_layers, root);
+      require(static_cast<bool>(table), "uniform table active");
+      require(table.spilled() == spill, "uniform table mode matches budget");
+      require(table.count() == k_layers && table.slot_bytes() == k_layer_bytes, "uniform metadata");
+      require(table.total_bytes() == k_layer_bytes * std::size_t(k_layers), "uniform total_bytes");
+      require((table.ram() != nullptr) == !spill, "uniform ram() accessor");
+
+      std::vector<std::vector<std::byte>> expected;
+      for (int l = 0; l < k_layers; ++l) {
+        expected.push_back(make_pattern(k_layer_bytes, static_cast<std::uint32_t>(100 + l)));
+        std::byte* dst = table.stage(l);
+        if (!spill) {
+          require(reinterpret_cast<std::uintptr_t>(dst) % h3::LayerTable::k_align_bytes == 0,
+                  "RAM stage slice is 256B-aligned");
+        } else {
+          require(table.stage_bytes() >= k_layer_bytes, "spill stage buffer allocated before final commit");
+          require(std::all_of(dst, dst + k_layer_bytes, [](std::byte b) { return b == std::byte{0}; }),
+                  "spill stage buffer zero-filled");
+        }
+        std::memcpy(dst, expected[static_cast<std::size_t>(l)].data(), k_layer_bytes);
+        table.commit(l);
+      }
+      require(!spill || table.stage_bytes() == 0, "spill stage buffer auto-freed after final commit");
+
+      for (int l = 0; l < k_layers; ++l) {
+        const h3::ByteSource src = table.source(l);
+        require(src.bytes == k_layer_bytes && (src.file != nullptr) == spill, "source metadata matches mode");
+        std::vector<std::byte> got(k_layer_bytes);
+        loader.read_host(got.data(), src);
+        require(std::memcmp(got.data(), expected[static_cast<std::size_t>(l)].data(), k_layer_bytes) == 0,
+                "source round-trip bit-exact");
+      }
+
+      const h3::Pieces pieces = table.pieces(2);
+      require(pieces.slot_bytes == k_layer_bytes && pieces.copies.size() == std::size_t(k_layers * 2),
+              "pieces(passes=2) shape");
+      for (int pass = 0; pass < 2; ++pass) {
+        for (int l = 0; l < k_layers; ++l) {
+          const h3::Copy& c = pieces.copies[static_cast<std::size_t>(pass * k_layers + l)][0];
+          require(c.offset == 0 && c.bytes == k_layer_bytes && (c.file != nullptr) == spill, "copy metadata");
+          require(std::memcmp(c.host, expected[static_cast<std::size_t>(l)].data(), k_layer_bytes) == 0,
+                  "pieces(2) payload matches");
+        }
+      }
+    }
+
+    {
+      const std::vector<std::size_t> sizes = {300, 4111, 8192, 1025};
+      h3::LayerTable table = h3::LayerTable::open(sizes, root);
+      require(table.spilled() == spill && table.count() == 4 && table.slot_bytes() == 8192, "variable metadata");
+      std::vector<std::vector<std::byte>> expected;
+      for (std::size_t i = 0; i < sizes.size(); ++i) {
+        expected.push_back(make_pattern(sizes[i], static_cast<std::uint32_t>(200 + i)));
+        if (i % 2 == 0) {
+          table.commit(static_cast<int>(i), expected[i].data());
+        } else {
+          std::byte* dst = table.stage(static_cast<int>(i));
+          std::memcpy(dst, expected[i].data(), sizes[i]);
+          table.commit(static_cast<int>(i));
+        }
+      }
+      require(!spill || table.stage_bytes() == 0, "variable spill stage auto-freed");
+      const h3::Pieces pieces = table.pieces(2);
+      require(pieces.slot_bytes == 8192 && pieces.copies.size() == 8, "variable pieces(2) shape");
+      for (int pass = 0; pass < 2; ++pass) {
+        for (std::size_t i = 0; i < sizes.size(); ++i) {
+          const h3::Copy& c = pieces.copies[static_cast<std::size_t>(pass) * sizes.size() + i][0];
+          require(c.bytes == sizes[i] && std::memcmp(c.host, expected[i].data(), sizes[i]) == 0,
+                  "variable pieces(2) payload matches");
+        }
+      }
+    }
+  }
+  fs::remove_all(root, ec);
+}
+
+void test_layer_table_unwind_boundaries_and_ring_guard() {
+  RamBudgetGuard guard;
+  os::set_host_ram_budget_bytes(std::size_t(16) << 30);
+
+  const fs::path root = check::scratch("layer_table_unwind");
+  std::error_code ec;
+  fs::remove_all(root, ec);
+  fs::create_directories(root, ec);
+
+  bool caught = false;
+  try {
+    h3::LayerTable table = h3::LayerTable::open(4096, 4, root);
+    std::byte* dst = table.stage(0);
+    dst[0] = std::byte{0x42};
+    table.commit(0);
+    throw std::runtime_error("cancel mid-pack");
+  } catch (const std::runtime_error&) {
+    caught = true;
+  }
+  require(caught, "exception propagated from partial LayerTable pack");
+  std::size_t leftovers = 0;
+  for (const auto& entry : fs::directory_iterator(root, ec)) {
+    const std::string name = entry.path().filename().string();
+    if (name.starts_with("run_")) ++leftovers;
+  }
+  require(leftovers == 0, "partial LayerTable unwind leaves zero run_* spill dirs");
+
+  require(!check::error_of([&] { (void)h3::LayerTable::open(4096, 0, root); }).empty(), "count=0 rejected");
+  require(!check::error_of([&] { (void)h3::LayerTable::open(4096, -1, root); }).empty(), "count<0 rejected");
+  require(!check::error_of([&] { (void)h3::LayerTable::open(0, 2, root); }).empty(), "layer_bytes=0 rejected");
+  require(!check::error_of([&] {
+            std::vector<std::size_t> empty;
+            (void)h3::LayerTable::open(empty, root);
+          }).empty(),
+          "empty span rejected");
+  require(!check::error_of([&] {
+            const std::vector<std::size_t> zero_mid = {4096, 0, 4096};
+            (void)h3::LayerTable::open(zero_mid, root);
+          }).empty(),
+          "zero element in span rejected");
+  require(!check::error_of([&] {
+            const std::size_t half = (std::numeric_limits<std::size_t>::max() / 2) + 4096;
+            const std::vector<std::size_t> big = {half, half};
+            (void)h3::LayerTable::open(big, root);
+          }).empty(),
+          "64-bit total overflow rejected");
+
+  {
+    h3::LayerTable table = h3::LayerTable::open(4096, 2, root);
+    require(!check::error_of([&] { (void)table.stage(-1); }).empty(), "stage(-1) rejected");
+    require(!check::error_of([&] { (void)table.stage(2); }).empty(), "stage(count) rejected");
+    require(!check::error_of([&] { table.commit(0); }).empty(), "commit without stage rejected in spill mode");
+    require(!check::error_of([&] { table.commit(0, nullptr); }).empty(), "commit(null) rejected");
+    require(!check::error_of([&] { (void)table.source(0); }).empty(), "uncommitted source rejected");
+    require(!check::error_of([&] { (void)table.pieces(1); }).empty(), "uncommitted pieces rejected");
+
+    const std::vector<std::byte> pat = make_pattern(4096, 99);
+    table.commit(0, pat.data());
+    table.commit(1, pat.data());
+    const h3::Pieces spilled_pieces = table.pieces(1);
+    const std::string ring_err = check::error_of([&] {
+      h3::Ring bad_ring(spilled_pieces, 2, nullptr, nullptr, nullptr);
+    });
+    require(ring_err.find("file-backed copy") != std::string::npos,
+            "Ring rejects file-backed Pieces when uploader is nullptr");
+
+    h3::Pieces overflow_pieces;
+    overflow_pieces.slot_bytes = 4096;
+    overflow_pieces.copies = {{h3::Copy{pat.data(), std::numeric_limits<std::size_t>::max() - 16, 32, nullptr}}};
+    require(!check::error_of([&] {
+              h3::Ring bad_ring(overflow_pieces, 2, nullptr, nullptr, nullptr);
+            }).empty(),
+            "Ring rejects 64-bit offset+bytes overflow");
+  }
+
+  fs::remove_all(root, ec);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -360,5 +533,7 @@ int main(int argc, char** argv) {
     test_spill_fd_budget_bound();
     test_failfast_and_stale_sweep();
     test_ram_budget_tri_state_and_tela_env();
+    test_layer_table_uniform_and_variable();
+    test_layer_table_unwind_boundaries_and_ring_guard();
   });
 }

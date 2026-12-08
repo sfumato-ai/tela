@@ -366,7 +366,7 @@ struct Codecs::Impl {
     consume_prefetch();
     return ensure_slot(image_dec, [&] {
       check_file(paths.image_vae, "image VAE");
-      return init_image_dec(vae::ImageDecoder::load(paths.image_vae));
+      return init_image_dec(vae::ImageDecoder::load(paths.image_vae, 0, nullptr, paths.spill_dir));
     });
   }
 
@@ -967,10 +967,7 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
   std::size_t total_bytes = 0;
   for (Stage st : todo) {
     if (st == Stage::video_dec) {
-      const std::size_t full_bytes = vae::Decoder::host_bytes(impl_->paths.vae_decode_precision);
-      total_bytes += os::prefers_nvme_spill(full_bytes)
-                         ? vae::Decoder::spilled_host_bytes(impl_->paths.vae_decode_precision)
-                         : full_bytes;
+      total_bytes += vae::Decoder::host_bytes(impl_->paths.vae_decode_precision);
     } else if (st == Stage::image_dec) {
       total_bytes += vae::ImageDecoder::host_bytes(impl_->paths.image_vae);
     } else if (st == Stage::audio_dec) {
@@ -994,7 +991,7 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
             res.video_dec =
                 vae::Decoder::load(paths.video_vae_decode, paths.vae_decode_precision, threads, cancel.get(), paths.spill_dir);
           else if (st == Stage::image_dec)
-            res.image_dec = vae::ImageDecoder::load(paths.image_vae, threads, cancel.get());
+            res.image_dec = vae::ImageDecoder::load(paths.image_vae, threads, cancel.get(), paths.spill_dir);
           else if (st == Stage::audio_dec)
             res.audio_dec = audio_vae::DecoderHostModel::load(paths.audio_vae, audio_vae::Math::tf32, threads, cancel.get());
         }

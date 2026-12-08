@@ -1,5 +1,6 @@
 #include "core/spill_file.h"
 
+#include "core/log.h"
 #include "core/math.h"
 #include "core/parse.h"
 #include "core/pinned_uploader.h"
@@ -8,6 +9,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -19,10 +21,10 @@ namespace fs = std::filesystem;
 
 std::atomic<std::uint64_t> g_session_seq{0};
 
-std::size_t checked_align_up(std::size_t bytes) {
-  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max() - (SpillSession::k_align_bytes - 1);
-  if (bytes > k_max) throw std::overflow_error("SpillSession: byte size overflow");
-  return round_up(bytes, SpillSession::k_align_bytes);
+std::size_t checked_align_up(std::size_t bytes, std::size_t align = SpillSession::k_align_bytes) {
+  const std::size_t max_bytes = std::numeric_limits<std::size_t>::max() - (align - 1);
+  if (bytes > max_bytes) throw std::overflow_error("SpillSession: byte size overflow");
+  return round_up(bytes, align);
 }
 
 std::size_t next_shard_capacity(std::size_t shard_index, std::size_t aligned_need) {
@@ -82,7 +84,13 @@ SpillSession::SpillSession(const fs::path& spill_root, std::size_t min_free_byte
 }
 
 std::shared_ptr<SpillSession> SpillSession::open(const fs::path& spill_dir, std::size_t min_free_bytes) {
-  return std::make_shared<SpillSession>(spill_dir.empty() ? parse::default_spill_dir() : spill_dir, min_free_bytes);
+  auto session = std::make_shared<SpillSession>(spill_dir.empty() ? parse::default_spill_dir() : spill_dir,
+                                                min_free_bytes);
+  static std::atomic<bool> logged{false};
+  if (!logged.exchange(true, std::memory_order_acq_rel)) {
+    log("[tela:perf]", "event=weight_spill reason=tight_host_ram impact=nvme_stream");
+  }
+  return session;
 }
 
 SpillSession::~SpillSession() noexcept {
@@ -216,6 +224,145 @@ void SpillSession::sweep_stale(const fs::path& spill_root) noexcept {
     }
   } catch (...) {
   }
+}
+
+LayerTable LayerTable::open(std::size_t layer_bytes, int count, const fs::path& spill_dir) {
+  if (count <= 0 || layer_bytes == 0)
+    throw std::invalid_argument("LayerTable::open: count and layer_bytes must be positive");
+  std::vector<std::size_t> sizes(static_cast<std::size_t>(count), layer_bytes);
+  return open(std::span<const std::size_t>(sizes), spill_dir);
+}
+
+LayerTable LayerTable::open(std::span<const std::size_t> layer_bytes, const fs::path& spill_dir) {
+  if (layer_bytes.empty() || layer_bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+    throw std::invalid_argument("LayerTable::open: invalid layer count");
+  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+  LayerTable t;
+  const std::size_t n = layer_bytes.size();
+  t.sizes_.resize(n);
+  t.offsets_.resize(n);
+  t.done_.assign(n, 0);
+  std::size_t spill_free_bytes = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const std::size_t sz = layer_bytes[i];
+    if (sz == 0) throw std::invalid_argument("LayerTable::open: zero-byte layer");
+    const std::size_t ram_aligned = checked_align_up(sz, k_align_bytes);
+    const std::size_t spill_aligned = checked_align_up(sz, SpillSession::k_align_bytes);
+    if (t.total_bytes_ > k_max - ram_aligned || spill_free_bytes > k_max - spill_aligned)
+      throw std::overflow_error("LayerTable::open: total byte size overflow");
+    t.sizes_[i] = sz;
+    t.offsets_[i] = t.total_bytes_;
+    t.total_bytes_ += ram_aligned;
+    spill_free_bytes += spill_aligned;
+    t.slot_bytes_ = std::max(t.slot_bytes_, sz);
+  }
+  if (os::prefers_nvme_spill(t.total_bytes_)) {
+    t.session_ = SpillSession::open(spill_dir, spill_free_bytes);
+    t.spilled_.resize(n);
+    t.stage_.resize(t.slot_bytes_);
+  } else {
+    t.ram_ = Pinned::unpinned(t.total_bytes_);
+  }
+  return t;
+}
+
+std::size_t LayerTable::ram_bytes(std::size_t layer_bytes, int count) noexcept {
+  if (count <= 0 || layer_bytes == 0) return 0;
+  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+  const std::size_t n = static_cast<std::size_t>(count);
+  const std::size_t total = (layer_bytes > k_max / n) ? k_max : (layer_bytes * n);
+  return os::prefers_nvme_spill(total) ? layer_bytes : total;
+}
+
+void LayerTable::check_layer(int layer, const char* fn) const {
+  if (layer < 0 || static_cast<std::size_t>(layer) >= sizes_.size())
+    throw std::out_of_range(std::string(fn) + ": layer " + std::to_string(layer) + " out of range");
+}
+
+void LayerTable::mark_committed(int layer) {
+  const std::size_t idx = static_cast<std::size_t>(layer);
+  if (!done_[idx]) {
+    done_[idx] = 1;
+    ++committed_;
+  }
+  if (session_ && committed_ == sizes_.size()) {
+    std::vector<std::byte>{}.swap(stage_);
+    staged_ = -1;
+  }
+}
+
+std::byte* LayerTable::stage(int layer) {
+  check_layer(layer, "LayerTable::stage");
+  const std::size_t idx = static_cast<std::size_t>(layer);
+  if (!session_) return ram_->data() + offsets_[idx];
+  if (stage_.size() < slot_bytes_) stage_.resize(slot_bytes_);
+  std::memset(stage_.data(), 0, sizes_[idx]);
+  staged_ = layer;
+  return stage_.data();
+}
+
+void LayerTable::commit(int layer) {
+  check_layer(layer, "LayerTable::commit");
+  const std::size_t idx = static_cast<std::size_t>(layer);
+  if (session_) {
+    if (staged_ != layer || stage_.size() < sizes_[idx])
+      throw std::logic_error("LayerTable::commit: layer not staged");
+    spilled_[idx] = session_->write_host(stage_.data(), sizes_[idx]);
+    staged_ = -1;
+  }
+  mark_committed(layer);
+}
+
+void LayerTable::commit(int layer, const std::byte* data) {
+  check_layer(layer, "LayerTable::commit");
+  if (!data) throw std::invalid_argument("LayerTable::commit: null data");
+  const std::size_t idx = static_cast<std::size_t>(layer);
+  if (session_) {
+    spilled_[idx] = session_->write_host(data, sizes_[idx]);
+    if (staged_ == layer) staged_ = -1;
+  } else {
+    std::byte* dst = ram_->data() + offsets_[idx];
+    if (dst != data) std::memcpy(dst, data, sizes_[idx]);
+  }
+  mark_committed(layer);
+}
+
+ByteSource LayerTable::source(int layer) const {
+  check_layer(layer, "LayerTable::source");
+  const std::size_t idx = static_cast<std::size_t>(layer);
+  if (session_) {
+    if (!spilled_[idx].file) throw std::logic_error("LayerTable::source: layer not committed");
+    return spilled_[idx].source();
+  }
+  return {ram_->data() + offsets_[idx], sizes_[idx], nullptr, 0};
+}
+
+Pieces LayerTable::pieces(int passes) const {
+  Pieces p;
+  if (sizes_.empty() || passes <= 0) return p;
+  p.slot_bytes = slot_bytes_;
+  p.copies.reserve(static_cast<std::size_t>(passes) * sizes_.size());
+  for (int pass = 0; pass < passes; ++pass) {
+    for (std::size_t i = 0; i < sizes_.size(); ++i) {
+      if (session_) {
+        if (!spilled_[i].file) throw std::logic_error("LayerTable::pieces: layer not committed");
+        p.copies.push_back({spilled_[i].copy()});
+      } else {
+        p.copies.push_back({Copy{ram_->data() + offsets_[i], 0, sizes_[i], nullptr}});
+      }
+    }
+  }
+  return p;
+}
+
+bool LayerTable::pin(std::size_t headroom_bytes, const char* perf_key) {
+  if (session_ || !ram_ || total_bytes_ == 0) return false;
+  if (ram_->is_pinned()) return true;
+  return ram_->pin(0, total_bytes_, headroom_bytes, perf_key);
+}
+
+void LayerTable::unpin() noexcept {
+  if (ram_) ram_->unpin();
 }
 
 }

@@ -117,7 +117,7 @@ struct OpenOptions {
 };
 
 struct Host {
-  std::shared_ptr<SpillSession> spill_session;
+  LayerTable store;
   std::vector<std::shared_ptr<const os::MappedFile>> mapped_files;
   std::unique_ptr<Pinned> region;
   Pieces pieces;
@@ -132,8 +132,11 @@ struct Host {
   bool nvfp4_has_pre_scale = false;
   std::vector<__nv_bfloat16> final_norm;
 
-  bool is_pinned() const { return region && region->is_pinned(); }
-  std::byte* data() const { return region ? region->data() : nullptr; }
+  bool is_pinned() const { return (region && region->is_pinned()) || store.is_pinned(); }
+  std::byte* data() const {
+    if (region) return region->data();
+    return store.ram() ? store.ram()->data() : nullptr;
+  }
 };
 
 struct Layer {

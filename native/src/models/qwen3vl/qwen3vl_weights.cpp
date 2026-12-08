@@ -760,6 +760,47 @@ int pick_vision_pieces(const Config& cfg, bool load_vision, bool prefer_w4) noex
   return (prefer_w4 && is_32b_vision_layout(cfg)) ? k_vision_pieces_w4 : vision_pieces;
 }
 
+struct PieceLayout {
+  std::vector<std::size_t> starts;
+  std::vector<std::size_t> ends;
+  std::size_t total = 0;
+  std::size_t slot = 0;
+};
+
+template <class WalkLayer>
+PieceLayout measure_pieces(const Config& cfg, int v_pieces, WalkLayer&& walk_layer) {
+  const int total_pieces = v_pieces + cfg.layers;
+  Placer sizing(std::vector<std::byte*>(static_cast<std::size_t>(total_pieces), nullptr));
+  if (v_pieces > 0) walk_vision(sizing, cfg, v_pieces);
+  for (int layer = 0; layer < cfg.layers; ++layer) walk_layer(sizing, v_pieces + layer);
+  PieceLayout out;
+  out.starts.resize(static_cast<std::size_t>(total_pieces));
+  out.ends.resize(static_cast<std::size_t>(total_pieces));
+  for (int p = 0; p < total_pieces; ++p) {
+    out.starts[std::size_t(p)] = out.total;
+    out.ends[std::size_t(p)] = sizing.end(p);
+    out.total += round_up(sizing.end(p), k_align);
+    out.slot = std::max(out.slot, sizing.end(p));
+  }
+  return out;
+}
+
+void try_pin_table(LayerTable& store, bool allow_pin) {
+  if (store.spilled() || !allow_pin) return;
+  if (should_pin_host(store.total_bytes())) {
+    if (!store.pin(os::host_pin_headroom_bytes(), "text_weights_unpinned")) {
+      log("[tela:perf]", "event=text_weights_pin_fallback reason=pinned_alloc_failed impact=pageable_bounce");
+    }
+  } else {
+    perf::state().note("text_weights_unpinned", "host_ram_budget_pageable");
+    log("[tela:perf]", "event=text_weights_pin_fallback reason=host_ram_budget impact=pageable_bounce");
+  }
+  if (!store.is_pinned()) {
+    log("text_weights", std::format("host=pageable gb={:.2f} slot_mb={:.1f} (using pinned bounce staging)",
+                                    double(store.total_bytes()) / 1e9, double(store.slot_bytes()) / 1048576.0));
+  }
+}
+
 struct AllocatedHost {
   Host host;
   std::vector<std::byte*> bases;
@@ -768,40 +809,17 @@ struct AllocatedHost {
 
 template <class WalkLayer>
 AllocatedHost allocate_host(const Config& cfg, WeightPrecision precision, int v_pieces, WalkLayer&& walk_layer_fn,
-                            bool allow_pageable = true, bool allow_pin = true) {
-  const int total_pieces = v_pieces + cfg.layers;
-  Placer sizing(std::vector<std::byte*>(std::size_t(total_pieces), nullptr));
-  if (v_pieces > 0) walk_vision(sizing, cfg, v_pieces);
-  for (int layer = 0; layer < cfg.layers; ++layer) walk_layer_fn(sizing, v_pieces + layer);
-
+                            bool allow_pin = true) {
+  const PieceLayout lay = measure_pieces(cfg, v_pieces, walk_layer_fn);
   AllocatedHost out;
   out.host.precision = precision;
   out.host.vision_piece_count = v_pieces;
-  std::vector<std::size_t> starts(static_cast<std::size_t>(total_pieces));
-  for (int p = 0; p < total_pieces; ++p) {
-    starts[std::size_t(p)] = out.total;
-    out.total += round_up(sizing.end(p), k_align);
-    out.host.pieces.slot_bytes = std::max(out.host.pieces.slot_bytes, sizing.end(p));
-  }
+  out.host.pieces.slot_bytes = lay.slot;
+  out.total = lay.total;
 
+  if (!allow_pin) return out;
   const std::size_t pin_headroom = os::host_pin_headroom_bytes();
-  if (allow_pageable) {
-    out.host.region = Pinned::unpinned(out.total);
-    if (allow_pin && should_pin_host(out.total)) {
-      if (!out.host.region->pin(0, out.total, pin_headroom, "text_weights_unpinned")) {
-        log("[tela:perf]", "event=text_weights_pin_fallback reason=pinned_alloc_failed impact=pageable_bounce");
-      }
-    } else if (allow_pin) {
-      perf::state().note("text_weights_unpinned", "host_ram_budget_pageable");
-      log("[tela:perf]", "event=text_weights_pin_fallback reason=host_ram_budget impact=pageable_bounce");
-    }
-    if (!out.host.is_pinned()) {
-      log("text_weights", std::format("host=pageable gb={:.2f} slot_mb={:.1f} (using pinned bounce staging)",
-                                        double(out.total) / 1e9, double(out.host.pieces.slot_bytes) / 1048576.0));
-    }
-  } else if (!allow_pin) {
-    return out;
-  } else if (should_pin_host(out.total)) {
+  if (should_pin_host(out.total)) {
     try {
       out.host.region = try_pin(out.total, pin_headroom);
       if (out.host.region && !out.host.region->is_pinned()) out.host.region.reset();
@@ -818,11 +836,11 @@ AllocatedHost allocate_host(const Config& cfg, WeightPrecision precision, int v_
 
   std::byte* const base = out.host.data();
   if (!base) return out;
-  out.bases.resize(std::size_t(total_pieces));
-  out.host.pieces.copies.resize(std::size_t(total_pieces));
-  for (int p = 0; p < total_pieces; ++p) {
-    out.bases[std::size_t(p)] = base + starts[std::size_t(p)];
-    out.host.pieces.copies[std::size_t(p)] = {{out.bases[std::size_t(p)], 0, sizing.end(p)}};
+  out.bases.resize(lay.starts.size());
+  out.host.pieces.copies.resize(lay.starts.size());
+  for (std::size_t p = 0; p < lay.starts.size(); ++p) {
+    out.bases[p] = base + lay.starts[p];
+    out.host.pieces.copies[p] = {{out.bases[p], 0, lay.ends[p]}};
   }
   return out;
 }
@@ -968,7 +986,7 @@ AllocatedHost load_host_layers(const Safetensors& checkpoint, const Config& cfg,
                                int v_pieces, const char* tag, bool allow_pin, WalkSize&& walk_size,
                                WalkLoad&& walk_load, PostPack&& post_pack, bool force_release_pages = false) {
   const std::string lm(cfg.lm_root());
-  AllocatedHost alloc = allocate_host(cfg, precision, v_pieces, walk_size, false, allow_pin);
+  AllocatedHost alloc = allocate_host(cfg, precision, v_pieces, walk_size, allow_pin);
   load_final_norm(checkpoint, cfg, alloc.host);
   if (!alloc.host.is_pinned()) {
     Placer view(std::vector<std::byte*>(std::size_t(v_pieces + cfg.layers), nullptr), &checkpoint);
@@ -992,48 +1010,23 @@ AllocatedHost load_host_layers(const Safetensors& checkpoint, const Config& cfg,
   return alloc;
 }
 
-struct PieceLayout {
-  std::vector<std::size_t> starts;
-  std::vector<std::size_t> ends;
-  std::size_t total = 0;
-  std::size_t slot = 0;
-};
-
-template <class WalkLayer>
-PieceLayout measure_pieces(const Config& cfg, int v_pieces, WalkLayer&& walk_layer) {
-  const int total_pieces = v_pieces + cfg.layers;
-  Placer sizing(std::vector<std::byte*>(static_cast<std::size_t>(total_pieces), nullptr));
-  if (v_pieces > 0) walk_vision(sizing, cfg, v_pieces);
-  for (int layer = 0; layer < cfg.layers; ++layer) walk_layer(sizing, v_pieces + layer);
-  PieceLayout out;
-  out.starts.resize(static_cast<std::size_t>(total_pieces));
-  out.ends.resize(static_cast<std::size_t>(total_pieces));
-  for (int p = 0; p < total_pieces; ++p) {
-    out.starts[std::size_t(p)] = out.total;
-    out.ends[std::size_t(p)] = sizing.end(p);
-    out.total += round_up(sizing.end(p), k_align);
-    out.slot = std::max(out.slot, sizing.end(p));
-  }
-  return out;
-}
-
-void spill_vision_pieces(const Safetensors& checkpoint, const Config& cfg, int v_pieces, const PieceLayout& lay,
-                         Host& host, PinnedUploader& loader) {
+void load_vision_pieces(const Safetensors& checkpoint, const Config& cfg, int v_pieces, const PieceLayout& lay,
+                        LayerTable& store, PinnedUploader& loader) {
   if (v_pieces <= 0) return;
-  std::size_t vis_total = 0;
-  for (int p = 0; p < v_pieces; ++p) vis_total += round_up(lay.ends[std::size_t(p)], k_align);
-  std::vector<std::byte> vis_buf(vis_total);
+  std::vector<std::byte> vis_buf;
   std::vector<std::byte*> bases(lay.starts.size(), nullptr);
-  for (int p = 0; p < v_pieces; ++p) bases[std::size_t(p)] = vis_buf.data() + lay.starts[std::size_t(p)];
+  if (store.spilled()) {
+    std::size_t vis_total = 0;
+    for (int p = 0; p < v_pieces; ++p) vis_total += round_up(lay.ends[std::size_t(p)], k_align);
+    vis_buf.resize(vis_total);
+    for (int p = 0; p < v_pieces; ++p) bases[std::size_t(p)] = vis_buf.data() + lay.starts[std::size_t(p)];
+  } else {
+    for (int p = 0; p < v_pieces; ++p) bases[std::size_t(p)] = store.stage(p);
+  }
   Placer vp(bases, &checkpoint);
   walk_vision(vp, cfg, v_pieces);
   loader.read_host_batch(to_host_copies(checkpoint, vp.jobs()));
-  for (int p = 0; p < v_pieces; ++p) {
-    const std::size_t bytes = lay.ends[std::size_t(p)];
-    SpillRange r = host.spill_session->write_host(vis_buf.data() + lay.starts[std::size_t(p)], bytes);
-    host.pieces.copies[std::size_t(p)] = {r.copy()};
-    host.mapped_files.push_back(std::move(r.file));
-  }
+  for (int p = 0; p < v_pieces; ++p) store.commit(p, bases[std::size_t(p)]);
 }
 
 void enqueue_comfy_nvfp4_layer(const Safetensors& checkpoint, const Config& cfg, const std::string& p,
@@ -1149,73 +1142,40 @@ Host load_comfy_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPr
   const PieceLayout lay = measure_pieces(cfg, v_pieces, [&](Placer& p, int slot) {
     walk_layer_nvfp4(p, slot, "", cfg, 0, true, has_pre_scale);
   });
-  if (os::prefers_nvme_spill(lay.total)) {
-    Host host;
-    host.precision = precision;
-    host.vision_piece_count = v_pieces;
-    host.pieces.slot_bytes = lay.slot;
-    host.pieces.copies.resize(lay.starts.size());
-    host.nvfp4_hadamard = 0;
-    host.nvfp4_scales_packed = true;
-    host.nvfp4_has_pre_scale = has_pre_scale;
-    load_final_norm(checkpoint, cfg, host);
-    host.spill_session = SpillSession::open(spill_dir, lay.total);
-    PinnedUploader loader("text_nvfp4_comfy_spill");
-    spill_vision_pieces(checkpoint, cfg, v_pieces, lay, host, loader);
-    std::vector<std::byte> layer_buf(lay.slot);
-    std::vector<HostCopy> copies;
-    std::vector<ComfyCodeSlice> code_slices;
-    std::vector<ComfyScaleJob> scale_jobs;
-    std::vector<PreScaleJob> pre_scale_jobs;
-    for (int layer = 0; layer < cfg.layers; ++layer) {
-      const std::size_t bytes = lay.ends[std::size_t(v_pieces + layer)];
-      std::memset(layer_buf.data(), 0, bytes);
-      copies.clear(), code_slices.clear(), scale_jobs.clear(), pre_scale_jobs.clear();
-      enqueue_comfy_nvfp4_layer(checkpoint, cfg, lm + "layers." + std::to_string(layer) + ".", layer_buf.data(),
-                                has_pre_scale, copies, code_slices, scale_jobs, pre_scale_jobs);
-      run_comfy_nvfp4_jobs(loader, copies, code_slices, scale_jobs, pre_scale_jobs);
-      SpillRange r = host.spill_session->write_host(layer_buf.data(), bytes);
-      host.pieces.copies[std::size_t(v_pieces + layer)] = {r.copy()};
-      host.mapped_files.push_back(std::move(r.file));
-      if ((layer + 1) % 4 == 0) release_checkpoint_pages(checkpoint);
-    }
-    release_checkpoint_pages(checkpoint);
-    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    log("text_nvfp4", std::format("layout=comfy_awq host=spill gb={:.2f} slot_mb={:.1f} pre_scale={} load_s={:.2f}",
-                                  double(lay.total) / 1e9, double(lay.slot) / 1048576.0, has_pre_scale ? "yes" : "no", sec));
-    return host;
-  }
+  Host host;
+  host.precision = precision;
+  host.vision_piece_count = v_pieces;
+  host.nvfp4_hadamard = 0;
+  host.nvfp4_scales_packed = true;
+  host.nvfp4_has_pre_scale = has_pre_scale;
+  load_final_norm(checkpoint, cfg, host);
+  host.store = LayerTable::open(lay.ends, spill_dir);
 
-  AllocatedHost alloc = allocate_host(
-      cfg, precision, v_pieces,
-      [&](Placer& p, int slot) { walk_layer_nvfp4(p, slot, "", cfg, 0, true, has_pre_scale); }, true, allow_pin);
-  load_final_norm(checkpoint, cfg, alloc.host);
-  alloc.host.nvfp4_hadamard = 0;
-  alloc.host.nvfp4_scales_packed = true;
-  alloc.host.nvfp4_has_pre_scale = has_pre_scale;
-
-  Placer vision_loading(alloc.bases, &checkpoint);
-  if (v_pieces > 0) walk_vision(vision_loading, cfg, v_pieces);
-  std::vector<HostCopy> copies = to_host_copies(checkpoint, vision_loading.jobs());
+  PinnedUploader loader("text_nvfp4_comfy_load");
+  load_vision_pieces(checkpoint, cfg, v_pieces, lay, host.store, loader);
+  std::vector<HostCopy> copies;
   std::vector<ComfyCodeSlice> code_slices;
   std::vector<ComfyScaleJob> scale_jobs;
   std::vector<PreScaleJob> pre_scale_jobs;
-  scale_jobs.reserve(std::size_t(cfg.layers) * 7);
-  if (has_pre_scale) pre_scale_jobs.reserve(std::size_t(cfg.layers) * 2);
   for (int layer = 0; layer < cfg.layers; ++layer) {
-    enqueue_comfy_nvfp4_layer(checkpoint, cfg, lm + "layers." + std::to_string(layer) + ".",
-                              alloc.bases[std::size_t(v_pieces + layer)], has_pre_scale, copies, code_slices,
-                              scale_jobs, pre_scale_jobs);
+    const int idx = v_pieces + layer;
+    copies.clear(), code_slices.clear(), scale_jobs.clear(), pre_scale_jobs.clear();
+    enqueue_comfy_nvfp4_layer(checkpoint, cfg, lm + "layers." + std::to_string(layer) + ".", host.store.stage(idx),
+                              has_pre_scale, copies, code_slices, scale_jobs, pre_scale_jobs);
+    run_comfy_nvfp4_jobs(loader, copies, code_slices, scale_jobs, pre_scale_jobs);
+    host.store.commit(idx);
+    if (host.store.spilled() && (layer + 1) % 4 == 0) release_checkpoint_pages(checkpoint);
   }
-  PinnedUploader loader("text_nvfp4_comfy_load");
-  run_comfy_nvfp4_jobs(loader, copies, code_slices, scale_jobs, pre_scale_jobs);
   release_checkpoint_pages(checkpoint);
+  try_pin_table(host.store, allow_pin);
+  host.pieces = host.store.pieces();
 
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  const char* host_kind = host.store.spilled() ? "spill" : (host.is_pinned() ? "pinned" : "pageable");
   log("text_nvfp4", std::format("layout=comfy_awq host={} gb={:.2f} slot_mb={:.1f} pre_scale={} load_s={:.2f}",
-                                alloc.host.is_pinned() ? "pinned" : "pageable", double(alloc.total) / 1e9,
-                                double(alloc.host.pieces.slot_bytes) / 1048576.0, has_pre_scale ? "yes" : "no", sec));
-  return std::move(alloc.host);
+                                host_kind, double(lay.total) / 1e9, double(lay.slot) / 1048576.0,
+                                has_pre_scale ? "yes" : "no", sec));
+  return host;
 }
 
 template <class T>
@@ -1728,72 +1688,58 @@ Host load_w4(const Safetensors& checkpoint, const Config& cfg, const fs::path& c
   const PieceLayout lay = measure_pieces(cfg, v_pieces, [&](Placer& p, int slot) { walk_layer_w4(p, slot, "", cfg); });
   std::uint64_t ckpt_bytes = 0, ckpt_mtime = 0;
   const fs::path cache = w4_cache_path(checkpoint_path, ckpt_bytes, ckpt_mtime);
+  Host host;
+  host.precision = WeightPrecision::int4;
+  host.vision_piece_count = v_pieces;
+  load_final_norm(checkpoint, cfg, host);
+
+  bool hit = false;
   if (os::prefers_nvme_spill(lay.total)) {
-    Host host;
-    host.precision = WeightPrecision::int4;
-    host.vision_piece_count = v_pieces;
-    host.pieces.slot_bytes = lay.slot;
-    host.pieces.copies.resize(lay.starts.size());
-    load_final_norm(checkpoint, cfg, host);
-    bool hit = false;
     if (auto mf = try_open_w4_cache_mapped(cache, lay.total, ckpt_bytes, ckpt_mtime)) {
       hit = true;
+      host.pieces.slot_bytes = lay.slot;
+      host.pieces.copies.resize(lay.starts.size());
       for (std::size_t p = 0; p < lay.starts.size(); ++p) {
         host.pieces.copies[p] = {{mf->data() + sizeof(W4CacheHeader) + lay.starts[p], 0, lay.ends[p], mf.get()}};
       }
       host.mapped_files.push_back(std::move(mf));
-    } else {
-      host.spill_session = SpillSession::open(spill_dir, lay.total);
-      PinnedUploader loader("text_w4_pack_spill");
-      spill_vision_pieces(checkpoint, cfg, v_pieces, lay, host, loader);
-      std::vector<std::byte> layer_buf(lay.slot);
+    }
+  }
+  if (!hit) {
+    host.store = LayerTable::open(lay.ends, spill_dir);
+    if (!host.store.spilled()) {
+      hit = try_load_w4_cache(cache, host.store.ram()->data(), host.store.total_bytes(), ckpt_bytes, ckpt_mtime);
+    }
+    if (!hit) {
+      PinnedUploader loader("text_w4_pack");
+      load_vision_pieces(checkpoint, cfg, v_pieces, lay, host.store, loader);
       for (int layer = 0; layer < cfg.layers; ++layer) {
-        const std::size_t idx = std::size_t(v_pieces + layer);
-        const std::size_t bytes = lay.ends[idx];
-        std::memset(layer_buf.data(), 0, bytes);
+        const int idx = v_pieces + layer;
         std::vector<std::byte*> bases(lay.starts.size(), nullptr);
-        bases[idx] = layer_buf.data();
+        bases[std::size_t(idx)] = host.store.stage(idx);
         Placer loading(bases, &checkpoint);
         std::vector<W4Job> w4_jobs;
         w4_jobs.reserve(7);
-        walk_layer_w4(loading, v_pieces + layer, lm + "layers." + std::to_string(layer) + ".", cfg, &w4_jobs);
+        walk_layer_w4(loading, idx, lm + "layers." + std::to_string(layer) + ".", cfg, &w4_jobs);
         run_w4_pack_jobs(checkpoint, loader, loading.jobs(), w4_jobs);
-        SpillRange r = host.spill_session->write_host(layer_buf.data(), bytes);
-        host.pieces.copies[idx] = {r.copy()};
-        host.mapped_files.push_back(std::move(r.file));
-        if ((layer + 1) % 4 == 0) release_checkpoint_pages(checkpoint);
+        host.store.commit(idx);
+        if (host.store.spilled() && (layer + 1) % 4 == 0) release_checkpoint_pages(checkpoint);
       }
       release_checkpoint_pages(checkpoint);
+      if (!host.store.spilled()) {
+        try_save_w4_cache(cache, host.store.ram()->data(), host.store.total_bytes(), ckpt_bytes, ckpt_mtime);
+      }
     }
-    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    log("text_w4", std::format("mode={} fmt=w4g32 host={} gb={:.2f} slot_mb={:.1f} load_s={:.2f} cache={}",
-                               hit ? "cache_hit" : "packed", hit ? "mmap" : "spill", double(lay.total) / 1e9,
-                               double(lay.slot) / 1048576.0, sec, cache.empty() ? "off" : cache.filename().string()));
-    return host;
-  }
-
-  AllocatedHost alloc =
-      allocate_host(cfg, WeightPrecision::int4, v_pieces, [&](Placer& p, int slot) { walk_layer_w4(p, slot, "", cfg); });
-  load_final_norm(checkpoint, cfg, alloc.host);
-  const bool hit = try_load_w4_cache(cache, alloc.host.data(), alloc.total, ckpt_bytes, ckpt_mtime);
-  if (!hit) {
-    Placer loading(alloc.bases, &checkpoint);
-    std::vector<W4Job> w4_jobs;
-    w4_jobs.reserve(std::size_t(cfg.layers) * 7);
-    if (v_pieces > 0) walk_vision(loading, cfg, v_pieces);
-    for (int layer = 0; layer < cfg.layers; ++layer)
-      walk_layer_w4(loading, v_pieces + layer, lm + "layers." + std::to_string(layer) + ".", cfg, &w4_jobs);
-    PinnedUploader loader("text_w4_pack");
-    run_w4_pack_jobs(checkpoint, loader, loading.jobs(), w4_jobs);
-    release_checkpoint_pages(checkpoint);
-    try_save_w4_cache(cache, alloc.host.data(), alloc.total, ckpt_bytes, ckpt_mtime);
+    try_pin_table(host.store, true);
+    host.pieces = host.store.pieces();
   }
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  const char* host_kind = !host.store ? "mmap"
+                                      : (host.store.spilled() ? "spill" : (host.is_pinned() ? "pinned" : "pageable"));
   log("text_w4", std::format("mode={} fmt=w4g32 host={} gb={:.2f} slot_mb={:.1f} load_s={:.2f} cache={}",
-                               hit ? "cache_hit" : "packed", alloc.host.is_pinned() ? "pinned" : "pageable",
-                               double(alloc.total) / 1e9, double(alloc.host.pieces.slot_bytes) / 1048576.0, sec,
-                               cache.empty() ? "off" : cache.filename().string()));
-  return std::move(alloc.host);
+                             hit ? "cache_hit" : "packed", host_kind, double(lay.total) / 1e9,
+                             double(lay.slot) / 1048576.0, sec, cache.empty() ? "off" : cache.filename().string()));
+  return host;
 }
 
 Host load_w4a8(const Safetensors& checkpoint, const Config& cfg, bool load_vision, bool allow_pin) {
