@@ -6,7 +6,6 @@
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "h3/engine.h"
-#include "output_name.h"
 
 #include <nlohmann/json.hpp>
 
@@ -49,8 +48,6 @@ struct RenderSpec {
   engine::VideoEncodeOptions video_encode{};
   bool has_crf = false;
 };
-
-using RenderJob = RenderSpec;
 
 struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };
 struct MediaRef { std::filesystem::path path; double mp = 0.0; std::uint64_t window_mask = 0; };

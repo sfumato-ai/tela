@@ -612,7 +612,7 @@ cli::RenderBackend make_stub_backend(const fs::path& root_dir, StubBackendState&
     return std::pair<std::uint64_t, std::uint64_t>{12288, 16384};
   };
   backend.warn_sink = [](std::string_view) {};
-  backend.render = [&](const cli::RenderJob& job, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn& on_progress) -> cli::RenderResult {
     const int id = st.render_calls.fetch_add(1, std::memory_order_relaxed);
     if (job.frames > 1) {
       if (on_progress) on_progress(25);
@@ -953,7 +953,7 @@ void test_serve_free_racing_spill_heap_and_shutdown() {
     heap.reset();
     return std::pair<std::uint64_t, std::uint64_t>{24000, 24576};
   };
-  backend.render = [](const cli::RenderJob&, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
     return cli::RenderResult{};
   };
 

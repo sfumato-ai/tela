@@ -52,6 +52,43 @@ void write_bytes(const fs::path& p, std::string_view data) {
   require(ok && rc == 0, "fwrite/fclose failed for " + p.string());
 }
 
+void write_test_rgba_png(const std::uint8_t* rgba, int width, int height, const fs::path& path) {
+  auto push_be32 = [](std::vector<std::uint8_t>& out, std::uint32_t v) {
+    out.push_back(static_cast<std::uint8_t>(v >> 24)), out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu)), out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+  };
+  auto crc32 = [](const std::uint8_t* p, std::size_t n) {
+    std::uint32_t c = 0xFFFFFFFFu;
+    for (std::size_t i = 0; i < n; ++i) {
+      c ^= p[i];
+      for (int b = 0; b < 8; ++b) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    }
+    return c ^ 0xFFFFFFFFu;
+  };
+  const std::size_t stride = std::size_t(width) * 4;
+  std::vector<std::uint8_t> raw;
+  for (int y = 0; y < height; ++y) {
+    raw.push_back(0);
+    raw.insert(raw.end(), rgba + std::size_t(y) * stride, rgba + std::size_t(y + 1) * stride);
+  }
+  std::uint32_t s1 = 1, s2 = 0;
+  for (std::uint8_t b : raw) { s1 = (s1 + b) % 65521u; s2 = (s2 + s1) % 65521u; }
+  std::vector<std::uint8_t> idat{'I', 'D', 'A', 'T', 0x78, 0x01, 0x01};
+  const std::uint16_t len = static_cast<std::uint16_t>(raw.size()), nlen = static_cast<std::uint16_t>(~len);
+  idat.insert(idat.end(), {static_cast<std::uint8_t>(len & 0xFFu), static_cast<std::uint8_t>(len >> 8),
+                           static_cast<std::uint8_t>(nlen & 0xFFu), static_cast<std::uint8_t>(nlen >> 8)});
+  idat.insert(idat.end(), raw.begin(), raw.end());
+  push_be32(idat, (s2 << 16) | s1);
+  std::vector<std::uint8_t> png = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+  std::uint8_t ihdr[17] = {'I', 'H', 'D', 'R', 0, 0, 0, static_cast<std::uint8_t>(width),
+                           0, 0, 0, static_cast<std::uint8_t>(height), 8, 6, 0, 0, 0};
+  push_be32(png, 13u); png.insert(png.end(), ihdr, ihdr + 17); push_be32(png, crc32(ihdr, 17));
+  push_be32(png, static_cast<std::uint32_t>(idat.size() - 4)); png.insert(png.end(), idat.begin(), idat.end());
+  push_be32(png, crc32(idat.data(), idat.size()));
+  push_be32(png, 0u); png.insert(png.end(), {'I', 'E', 'N', 'D'}); push_be32(png, 0xAE426082u);
+  write_bytes(path, std::string_view(reinterpret_cast<const char*>(png.data()), png.size()));
+}
+
 void write_stub_safetensors(const fs::path& path, std::initializer_list<std::string_view> keys, std::size_t elems = 4) {
   std::vector<std::uint16_t> w(elems, 0x3f80);
   const TensorView tv{Dtype::bf16, {1, static_cast<std::int64_t>(elems)},
@@ -92,14 +129,15 @@ std::string raw_tcp_exchange(int port, std::string_view payload) {
 
   std::size_t off = 0;
   while (off < payload.size()) {
-    const auto n = ::send(fd, payload.data() + off, payload.size() - off, 0);
+    const int chunk = static_cast<int>(std::min<std::size_t>(payload.size() - off, 65536u));
+    const auto n = ::send(fd, payload.data() + off, chunk, 0);
     require(n > 0, "raw TCP send failed");
     off += static_cast<std::size_t>(n);
   }
   std::string out;
   char buf[4096];
   for (;;) {
-    const auto n = ::recv(fd, buf, sizeof(buf), 0);
+    const auto n = ::recv(fd, buf, static_cast<int>(sizeof(buf)), 0);
     if (n <= 0) break;
     out.append(buf, static_cast<std::size_t>(n));
   }
@@ -354,9 +392,30 @@ void test_openai_images_generations_and_edits() {
     require(url.starts_with("https://api.example.com/v1/images/"), "X-Forwarded-Proto respected: " + url);
     require(fs::path(last_spec.out).extension() == ext, "output extension matches output_format");
     const std::string path = url.substr(url.find("/v1/images/"));
+    const std::string img_id = path.substr(11, path.size() - 19);
     const auto img = cli_http.Get(path);
     require(img && img->status == 200 && img->get_header_value("Content-Type") == ctype && img->body == fake_png,
             "image content returns exact Content-Type and bytes");
+    require(img->get_header_value("Content-Disposition") == "inline; filename=\"" + img_id + ext + "\"",
+            "image content sets CR/LF-safe Content-Disposition filename for " + fmt);
+  }
+
+  {
+    const auto r_wh = cli_http.Post("/v1/images/generations",
+                                    R"({"prompt":"cat","size":"1.5mp","width":640,"height":480})", "application/json");
+    require(r_wh && r_wh->status == 200 && last_spec.width == 640 && last_spec.height == 480 &&
+                !cli::has_option_key(last_spec.options, "megapixels"),
+            "explicit width+height overrides size and clears megapixels on /v1/images/generations");
+
+    const auto r_w_only = cli_http.Post("/v1/images/generations",
+                                        R"({"prompt":"cat","size":"512x512","width":640})", "application/json");
+    require(r_w_only && r_w_only->status == 400 && nlohmann::json::parse(r_w_only->body)["error"]["param"] == "width",
+            "width without height fails fast with 400 param=width");
+
+    const auto r_h_only = cli_http.Post("/v1/images/generations",
+                                        R"({"prompt":"cat","height":480})", "application/json");
+    require(r_h_only && r_h_only->status == 400 && nlohmann::json::parse(r_h_only->body)["error"]["param"] == "height",
+            "height without width fails fast with 400 param=height");
   }
 
   const auto bad_fmt = cli_http.Post("/v1/images/generations", R"({"prompt":"x","output_format":"bmp"})", "application/json");
@@ -404,7 +463,7 @@ void test_openai_images_generations_and_edits() {
       rgba[idx + 3] = (x < 2) ? 0u : 255u;
     }
   }
-  engine::write_rgba_png(rgba.data(), 4, 4, rgba_mask_path);
+  write_test_rgba_png(rgba.data(), 4, 4, rgba_mask_path);
   std::ifstream mask_in(rgba_mask_path, std::ios::binary);
   const std::string mask_bytes((std::istreambuf_iterator<char>(mask_in)), std::istreambuf_iterator<char>());
 
@@ -583,6 +642,14 @@ void test_openai_videos_contract() {
     require(std::find(rendered_prompts.begin(), rendered_prompts.end(), "never-run") == rendered_prompts.end(),
             "deleted queued video job never executed on backend");
   }
+
+  const auto vid_w_only = cli_http.Post("/v1/videos", R"({"prompt":"bad","size":"720x1280","width":640})", "application/json");
+  require(vid_w_only && vid_w_only->status == 400 && nlohmann::json::parse(vid_w_only->body)["error"]["param"] == "width",
+          "/v1/videos width without height returns 400 param=width");
+  const auto vid_wh = cli_http.Post("/v1/videos", R"({"prompt":"wh-win","size":"1.5mp","width":640,"height":480,"frames":4})",
+                                    "application/json");
+  require(vid_wh && vid_wh->status == 202 && nlohmann::json::parse(vid_wh->body)["size"] == "640x480",
+          "/v1/videos explicit width+height beats size");
 
   server.stop();
 }

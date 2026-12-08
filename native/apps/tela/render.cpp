@@ -51,18 +51,6 @@ bool is_off_token(std::string_view s) {
   return low.empty() || low == "none" || low == "off";
 }
 
-bool is_facefix_requested(std::span<const std::string> options) {
-  bool on = false;
-  for (const std::string& o : options) {
-    const auto [k, v, has_eq] = parse::split_pair(o, true);
-    if (k == "reset") { on = false; continue; }
-    if (k != "facefix") continue;
-    const std::string low = ascii_lower(v);
-    on = !has_eq || low.empty() || low == "on" || low == "1" || low == "true";
-  }
-  return on;
-}
-
 struct ShotFrames {
   std::string first = "off";
   std::string last = "off";
@@ -588,7 +576,6 @@ void run_shots(const RenderCli& cli) {
   const std::string lf_key = role_key(engine::OptionRole::last_frame);
   const std::string cli_ff = role_value(cli.spec.options, engine::OptionRole::first_frame);
   const std::string cli_lf = role_value(cli.spec.options, engine::OptionRole::last_frame);
-  const bool facefix = is_facefix_requested(cli.spec.options);
 
   const std::vector<ShotEntry> shots = load_shots_json(cli.shots);
   for (std::size_t i = 0; i < shots.size(); ++i) {
@@ -602,8 +589,15 @@ void run_shots(const RenderCli& cli) {
       throw std::runtime_error(tag + "no such first frame " + sf.first);
     if (sf.last != "off" && !fs::exists(sf.last))
       throw std::runtime_error(tag + "no such last frame " + sf.last);
-    if (facefix && (sf.chains_prev || sf.first != "off" || sf.last != "off"))
-      throw std::runtime_error(tag + "--facefix cannot be combined with --first-frame, --last-frame, or shot chaining");
+    std::vector<std::string> check_opts;
+    for (const auto& list : {cli.spec.options, sh.spec.options})
+      for (const std::string& o : list)
+        if (const std::string k = parse::split_pair(o, true).key; k != "checkpoint" && k != "preset")
+          check_opts.push_back(o);
+    if (!ff_key.empty() && (sf.chains_prev || sf.first != "off"))
+      check_opts.push_back(ff_key + "=" + (sf.chains_prev ? "chain" : sf.first));
+    if (!lf_key.empty() && sf.last != "off") check_opts.push_back(lf_key + "=" + sf.last);
+    preflight_validate_options(check_opts);
   }
   validate_shot_media_upfront(shots);
 

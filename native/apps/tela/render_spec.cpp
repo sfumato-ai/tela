@@ -1,6 +1,7 @@
 #include "render_spec.h"
 
 #include "core/safetensors.h"
+#include "output_name.h"
 
 #include <algorithm>
 #include <array>
@@ -101,9 +102,11 @@ std::string json_scalar_to_string(std::string_view param, const nlohmann::json& 
 }
 
 bool is_bare_asset_spec(std::string_view value, bool allow_colon_suffix) noexcept {
+  if (value.find("..") != std::string_view::npos || value.find('/') != std::string_view::npos ||
+      value.find('\\') != std::string_view::npos)
+    return false;
   const std::string_view base = allow_colon_suffix ? value.substr(0, value.find(':')) : value;
-  return !base.empty() && base.find("..") == std::string_view::npos && base.find('/') == std::string_view::npos &&
-         base.find('\\') == std::string_view::npos && parse::is_bare_filename(fs::path(base));
+  return !base.empty() && parse::is_bare_filename(fs::path(base));
 }
 
 fs::path extract_media_option_path(std::string_view value) {
@@ -157,11 +160,11 @@ std::string encode(std::string_view input) {
 }
 
 std::string decode(std::string_view input) {
-  static constexpr std::array<int8_t, 256> k_lut = [] {
-    std::array<int8_t, 256> t{};
+  static constexpr std::array<std::int8_t, 256> k_lut = [] {
+    std::array<std::int8_t, 256> t{};
     t.fill(-1);
-    for (int i = 0; i < 26; ++i) t[std::size_t('A' + i)] = int8_t(i), t[std::size_t('a' + i)] = int8_t(26 + i);
-    for (int i = 0; i < 10; ++i) t[std::size_t('0' + i)] = int8_t(52 + i);
+    for (int i = 0; i < 26; ++i) t[std::size_t('A' + i)] = std::int8_t(i), t[std::size_t('a' + i)] = std::int8_t(26 + i);
+    for (int i = 0; i < 10; ++i) t[std::size_t('0' + i)] = std::int8_t(52 + i);
     t[std::size_t('+')] = 62, t[std::size_t('/')] = 63;
     return t;
   }();
@@ -174,7 +177,7 @@ std::string decode(std::string_view input) {
     if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
     if (ch == '=') { seen_pad = true; continue; }
     if (seen_pad) throw BadRequest("invalid base64 padding");
-    const int8_t v = k_lut[static_cast<unsigned char>(ch)];
+    const std::int8_t v = k_lut[static_cast<unsigned char>(ch)];
     if (v < 0) throw BadRequest("invalid base64 character");
     acc = (acc << 6) | static_cast<std::uint32_t>(v);
     bits += 6;
@@ -647,14 +650,14 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
       }
       continue;
     }
-    if (norm == "refmod" && val.is_array()) {
+    const engine::OptionDef* def = find_known_option(norm, family);
+    if (def && def->repeatable && val.is_array()) {
       for (const auto& item : val) {
-        if (!item.is_string()) throw BadRequest("'refmod' entries must be strings", raw_key);
+        if (!item.is_string()) throw BadRequest("'" + raw_key + "' entries must be strings", raw_key);
         apply_spec_field(spec, raw_key, item.get<std::string>(), policy, family, resolver);
       }
       continue;
     }
-    const engine::OptionDef* def = find_known_option(norm, family);
     const bool must_be_string =
         norm == "prompt" || norm == "prompt-neg" || norm == "model" || norm == "out" || norm == "pix-fmt" ||
         (def && (def->kind == engine::OptionKind::media_input || def->kind == engine::OptionKind::model_asset ||

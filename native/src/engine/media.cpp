@@ -695,71 +695,6 @@ void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const V
   if (rc != 0) fail("ffmpeg concat failed (status " + std::to_string(rc) + ")");
 }
 
-
-void write_rgba_png(const std::uint8_t* rgba, int width, int height, const fs::path& path) {
-  if (!rgba || width <= 0 || height <= 0) fail("invalid RGBA image dimensions");
-  const std::size_t stride = std::size_t(width) * 4;
-  std::vector<std::uint8_t> raw;
-  raw.reserve(std::size_t(height) * (1 + stride));
-  for (int y = 0; y < height; ++y) {
-    raw.push_back(0);
-    const std::uint8_t* row = rgba + std::size_t(y) * stride;
-    raw.insert(raw.end(), row, row + stride);
-  }
-  std::uint32_t s1 = 1, s2 = 0;
-  for (std::uint8_t b : raw) {
-    s1 = (s1 + b) % 65521u;
-    s2 = (s2 + s1) % 65521u;
-  }
-  const std::uint32_t adler = (s2 << 16) | s1;
-
-  std::vector<std::uint8_t> idat{'I', 'D', 'A', 'T', 0x78, 0x01};
-  std::size_t pos = 0;
-  while (pos < raw.size()) {
-    const std::size_t chunk = std::min<std::size_t>(raw.size() - pos, 65535u);
-    const bool last = (pos + chunk == raw.size());
-    idat.push_back(last ? 0x01u : 0x00u);
-    const std::uint16_t len = static_cast<std::uint16_t>(chunk);
-    const std::uint16_t nlen = static_cast<std::uint16_t>(~len);
-    idat.push_back(static_cast<std::uint8_t>(len & 0xFFu));
-    idat.push_back(static_cast<std::uint8_t>(len >> 8));
-    idat.push_back(static_cast<std::uint8_t>(nlen & 0xFFu));
-    idat.push_back(static_cast<std::uint8_t>(nlen >> 8));
-    idat.insert(idat.end(), raw.begin() + static_cast<std::ptrdiff_t>(pos),
-                raw.begin() + static_cast<std::ptrdiff_t>(pos + chunk));
-    pos += chunk;
-  }
-  push_be32(idat, adler);
-
-  std::vector<std::uint8_t> png;
-  static constexpr std::uint8_t k_sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
-  png.insert(png.end(), k_sig, k_sig + 8);
-  std::uint8_t ihdr[17] = {'I', 'H', 'D', 'R', 0, 0, 0, 0, 0, 0, 0, 0, 8, 6, 0, 0, 0};
-  ihdr[4] = static_cast<std::uint8_t>((width >> 24) & 0xFFu);
-  ihdr[5] = static_cast<std::uint8_t>((width >> 16) & 0xFFu);
-  ihdr[6] = static_cast<std::uint8_t>((width >> 8) & 0xFFu);
-  ihdr[7] = static_cast<std::uint8_t>(width & 0xFFu);
-  ihdr[8] = static_cast<std::uint8_t>((height >> 24) & 0xFFu);
-  ihdr[9] = static_cast<std::uint8_t>((height >> 16) & 0xFFu);
-  ihdr[10] = static_cast<std::uint8_t>((height >> 8) & 0xFFu);
-  ihdr[11] = static_cast<std::uint8_t>(height & 0xFFu);
-  push_be32(png, 13u);
-  png.insert(png.end(), ihdr, ihdr + 17);
-  push_be32(png, crc32_update(0, ihdr, 17));
-
-  push_be32(png, static_cast<std::uint32_t>(idat.size() - 4));
-  png.insert(png.end(), idat.begin(), idat.end());
-  push_be32(png, crc32_update(0, idat.data(), idat.size()));
-
-  static constexpr std::uint8_t k_iend[12] = {0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
-  png.insert(png.end(), k_iend, k_iend + 12);
-
-  std::FILE* fp = os::open_file_write(path);
-  const bool ok = fp != nullptr && std::fwrite(png.data(), 1, png.size(), fp) == png.size();
-  const bool closed = fp == nullptr || std::fclose(fp) == 0;
-  if (!ok || !closed) fail("cannot write " + path.string());
-}
-
 bool convert_openai_rgba_mask(const fs::path& src, const fs::path& dst) {
   std::ifstream in(src, std::ios::binary);
   if (!in) return false;
@@ -770,9 +705,12 @@ bool convert_openai_rgba_mask(const fs::path& src, const fs::path& dst) {
   if (std::memcmp(hdr, k_sig, 8) != 0 || std::memcmp(hdr + 12, "IHDR", 4) != 0) return false;
   const std::uint8_t color_type = hdr[25];
   if (color_type != 4 && color_type != 6) return false;
-  const int w = (int(hdr[16]) << 24) | (int(hdr[17]) << 16) | (int(hdr[18]) << 8) | int(hdr[19]);
-  const int h = (int(hdr[20]) << 24) | (int(hdr[21]) << 16) | (int(hdr[22]) << 8) | int(hdr[23]);
-  if (w <= 0 || h <= 0) return false;
+  const std::uint32_t wu = (std::uint32_t(hdr[16]) << 24) | (std::uint32_t(hdr[17]) << 16) |
+                           (std::uint32_t(hdr[18]) << 8) | std::uint32_t(hdr[19]);
+  const std::uint32_t hu = (std::uint32_t(hdr[20]) << 24) | (std::uint32_t(hdr[21]) << 16) |
+                           (std::uint32_t(hdr[22]) << 8) | std::uint32_t(hdr[23]);
+  if (wu == 0 || hu == 0 || wu > 0x7FFFFFFFu || hu > 0x7FFFFFFFu) return false;
+  const int w = static_cast<int>(wu), h = static_cast<int>(hu);
 
   std::vector<std::uint8_t> rgba;
   try {

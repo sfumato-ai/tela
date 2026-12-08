@@ -246,12 +246,12 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
   }
 
   const std::string fake_png("\x89PNG\r\n\x1a\n\x00\x00\x00\x0d" "IHDR", 16);
-  cli::RenderJob last_job;
+  cli::RenderSpec last_job;
   cli::RenderBackend backend;
   backend.default_model = "startup.safetensors";
   backend.models_dir = tmp.dir / "models";
   backend.work_dir = tmp.dir / "work";
-  backend.render = [&](const cli::RenderJob& job, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn&) -> cli::RenderResult {
     last_job = job;
     write_bytes_file(job.out, fake_png);
     return {.out = job.out, .frames = 1, .width = 512, .height = 512};

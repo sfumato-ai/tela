@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -19,6 +20,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <locale>
 #include <map>
 #include <memory>
@@ -144,7 +146,8 @@ void stream_artifact(httplib::Response& res, std::shared_ptr<ArtifactFile> file,
   const auto end_pos = stream->tellg();
   if (end_pos < 0) { send_json(res, 404, openai_error(404, "artifact file unreadable")); return; }
   stream->seekg(0, std::ios::beg);
-  if (!disposition_name.empty() && !has_header_crlf(disposition_name))
+  if (!disposition_name.empty() && !has_header_crlf(disposition_name) &&
+      disposition_name.find('"') == std::string::npos && disposition_name.find('\\') == std::string::npos)
     res.set_header("Content-Disposition", "inline; filename=\"" + disposition_name + "\"");
   res.status = 200;
   res.set_content_provider(
@@ -221,6 +224,7 @@ std::pair<std::uint64_t, std::uint64_t> query_vram_mb(int device) {
 
 struct ServerState {
   h3_engine* engine = nullptr;
+  std::atomic<h3_engine*> cancel_engine{nullptr};
   int device = 0;
   engine::VideoEncodeOptions video_encode{};
   ServeOptionPolicy policy;
@@ -443,6 +447,49 @@ struct HttpServer::Impl {
     return id;
   }
 
+  static std::string take_json_geometry_dim(nlohmann::json& j, const char* key) {
+    const auto& v = j[key];
+    std::string out;
+    if (v.is_string()) out = v.get<std::string>();
+    else if (v.is_number_integer()) out = std::to_string(v.get<std::int64_t>());
+    else if (v.is_number_unsigned()) out = std::to_string(v.get<std::uint64_t>());
+    else throw BadRequest("'" + std::string(key) + "' must be a positive integer", key);
+    j.erase(key);
+    return out;
+  }
+
+  static void apply_http_geometry(RenderSpec& spec, const std::optional<std::string>& size_val,
+                                  const std::optional<std::string>& width_val,
+                                  const std::optional<std::string>& height_val, const engine::Family* family,
+                                  const MediaResolver& resolver) {
+    if (size_val) apply_spec_field(spec, "size", *size_val, SpecPolicy::http_upload, family, &resolver);
+    if (width_val.has_value() != height_val.has_value()) {
+      const char* param = width_val ? "width" : "height";
+      const char* missing = width_val ? "height" : "width";
+      throw BadRequest("'" + std::string(param) + "' requires '" + missing + "'", param);
+    }
+    if (width_val && height_val) {
+      apply_spec_field(spec, "width", *width_val, SpecPolicy::http_upload, family, &resolver);
+      apply_spec_field(spec, "height", *height_val, SpecPolicy::http_upload, family, &resolver);
+      spec.size = std::to_string(spec.width) + "x" + std::to_string(spec.height);
+      spec.options.erase(std::remove_if(spec.options.begin(), spec.options.end(), [](const std::string& o) {
+                           return parse::split_pair(o, true).key == "megapixels";
+                         }),
+                         spec.options.end());
+    }
+  }
+
+  void extract_json_geometry(nlohmann::json& j, std::optional<std::string>& size_val,
+                             std::optional<std::string>& width_val, std::optional<std::string>& height_val) const {
+    if (j.contains("size") && !j["size"].is_null()) {
+      if (!j["size"].is_string()) throw BadRequest("'size' must be a string", "size");
+      size_val = j["size"].get<std::string>();
+      j.erase("size");
+    }
+    if (j.contains("width") && !j["width"].is_null()) width_val = take_json_geometry_dim(j, "width");
+    if (j.contains("height") && !j["height"].is_null()) height_val = take_json_geometry_dim(j, "height");
+  }
+
   void apply_multipart_options(RenderSpec& spec, std::string_view raw, const engine::Family* family,
                                const MediaResolver& resolver) const {
     const std::string_view trimmed = parse::trim(raw);
@@ -554,6 +601,7 @@ struct HttpServer::Impl {
     std::string response_format = "b64_json", output_format = "png", mask_path;
     const engine::Family* family = nullptr;
 
+    std::optional<std::string> size_val, width_val, height_val;
     if (req.is_multipart_form_data()) {
       if (!is_edit) throw BadRequest("multipart/form-data is only supported on /v1/images/edits");
       spec.model = req.form.has_field("model") ? resolve_verified_model(req.form.get_field("model"), &family)
@@ -563,6 +611,9 @@ struct HttpServer::Impl {
         const std::string norm = ascii_lower(k);
         if (norm == "model" || is_openai_ignored_image_key(norm)) continue;
         if (norm == "prompt") { apply_spec_field(spec, "prompt", field.content, SpecPolicy::http_upload, family, &resolver); has_prompt = true; }
+        else if (norm == "size") size_val = field.content;
+        else if (norm == "width") width_val = field.content;
+        else if (norm == "height") height_val = field.content;
         else if (norm == "n") { int n = 0; if (!read_integer(field.content, n) || n != 1) throw BadRequest("only n=1 is supported", "n"); }
         else if (norm == "response_format") response_format = ascii_lower(field.content);
         else if (norm == "output_format") output_format = ascii_lower(field.content);
@@ -574,6 +625,7 @@ struct HttpServer::Impl {
         else apply_spec_field(spec, k, field.content, SpecPolicy::http_upload, family, &resolver);
       }
       if (!has_prompt) throw BadRequest("missing required field 'prompt'", "prompt");
+      apply_http_geometry(spec, size_val, width_val, height_val, family, resolver);
       for (const auto& [k, f] : req.form.files) {
         const std::string norm = ascii_lower(k);
         const std::string saved = resolver.materialize_upload(k, f.content, f.filename, f.content_type, ".png");
@@ -631,7 +683,9 @@ struct HttpServer::Impl {
           j.erase("mask");
         }
       }
+      extract_json_geometry(j, size_val, width_val, height_val);
       parse_spec_json(j, spec, SpecPolicy::http_upload, family, &resolver, true);
+      apply_http_geometry(spec, size_val, width_val, height_val, family, resolver);
       if (is_edit && spec.refs.empty()) throw BadRequest("missing required 'image' input", "image");
     }
 
@@ -737,6 +791,7 @@ struct HttpServer::Impl {
     const engine::Family* family = nullptr;
     std::optional<engine::ModelSpec> mspec;
 
+    std::optional<std::string> size_val, width_val, height_val;
     if (req.is_multipart_form_data()) {
       if (req.form.has_field("model")) rec->spec.model = resolve_verified_model(req.form.get_field("model"), &family, &mspec);
       else { family = resolve_family_for(backend.default_model); if (backend.resolve_spec) mspec = backend.resolve_spec({}); }
@@ -745,11 +800,15 @@ struct HttpServer::Impl {
         const std::string norm = ascii_lower(k);
         if (norm == "model") continue;
         if (norm == "prompt") { apply_spec_field(rec->spec, "prompt", field.content, SpecPolicy::http_upload, family, &resolver); has_prompt = true; }
+        else if (norm == "size") size_val = field.content;
+        else if (norm == "width") width_val = field.content;
+        else if (norm == "height") height_val = field.content;
         else if (norm == "input_reference") rec->spec.refs.push_back(resolver.resolve_media("input_reference", field.content, ".png"));
         else if (norm == "options" || norm == "options[]") apply_multipart_options(rec->spec, field.content, family, resolver);
         else apply_spec_field(rec->spec, k, field.content, SpecPolicy::http_upload, family, &resolver);
       }
       if (!has_prompt) throw BadRequest("missing required field 'prompt'", "prompt");
+      apply_http_geometry(rec->spec, size_val, width_val, height_val, family, resolver);
       for (const auto& [k, f] : req.form.files) {
         const std::string norm = ascii_lower(k);
         const std::string saved = resolver.materialize_upload(k, f.content, f.filename, f.content_type, ".png");
@@ -768,7 +827,9 @@ struct HttpServer::Impl {
         rec->spec.refs.push_back(resolver.resolve_media("input_reference", j["input_reference"].get<std::string>(), ".png"));
         j.erase("input_reference");
       }
+      extract_json_geometry(j, size_val, width_val, height_val);
       parse_spec_json(j, rec->spec, SpecPolicy::http_upload, family, &resolver, true);
+      apply_http_geometry(rec->spec, size_val, width_val, height_val, family, resolver);
     }
 
     if (mspec && !mspec->supports_video)
@@ -966,7 +1027,10 @@ struct HttpServer::Impl {
           std::shared_ptr<ArtifactFile> f; std::string ct;
           { std::lock_guard<std::mutex> lk(img_mu); if (auto it = images.find(id); it != images.end()) { f = it->second.file; ct = it->second.content_type; } }
           if (!f) send_json(res, 404, openai_error(404, "image artifact not found: " + id, "id"));
-          else stream_artifact(res, std::move(f), ct);
+          else {
+            const std::string name = f->path.filename().string();
+            stream_artifact(res, std::move(f), ct, name);
+          }
           return;
         }
         if (p == "/v1/videos") { handle_video_list(req, res); return; }
@@ -1201,7 +1265,7 @@ int serve(const ServeConfig& cfg) {
     if (h3_free_vram(st.engine)) throw std::runtime_error(h3_error(st.engine));
     return query_vram_mb(st.device);
   };
-  backend.cancel = [&] { if (st.engine) h3_cancel(st.engine); };
+  backend.cancel = [&] { if (h3_engine* eng = st.cancel_engine.load(std::memory_order_acquire)) h3_cancel(eng); };
   backend.render = [&](const RenderSpec& job, const ProgressFn& on_progress) { return execute_render(st, job, on_progress); };
 
   HttpServer server(std::move(backend), cfg.host, cfg.port);
@@ -1222,6 +1286,7 @@ int serve(const ServeConfig& cfg) {
       {
         std::lock_guard<std::mutex> rlk(st.render_mu);
         st.engine = eng;
+        st.cancel_engine.store(eng, std::memory_order_release);
         st.policy.startup_family = init_spec.family ? init_spec.family : "";
         st.policy.startup_checkpoint = engine::resolved_checkpoint(st.engine).string();
         st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
@@ -1243,7 +1308,7 @@ int serve(const ServeConfig& cfg) {
 
   server.run(&g_stop);
   if (loader.joinable()) loader.join();
-  { std::lock_guard<std::mutex> rlk(st.render_mu); if (st.engine) { h3_close(st.engine); st.engine = nullptr; } }
+  { std::lock_guard<std::mutex> rlk(st.render_mu); st.cancel_engine.store(nullptr, std::memory_order_release); if (st.engine) { h3_close(st.engine); st.engine = nullptr; } }
   if (load_error) std::rethrow_exception(load_error);
   std::fprintf(stderr, "tela serve: shutdown complete (renders=%llu)\n", static_cast<unsigned long long>(server.renders()));
   std::fflush(stderr);

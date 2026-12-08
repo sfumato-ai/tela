@@ -54,6 +54,5 @@ void write_image(const h3_outputs& outputs, const std::filesystem::path& image);
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,
                   const VideoEncodeOptions& encode = {});
 bool convert_openai_rgba_mask(const std::filesystem::path& src, const std::filesystem::path& dst);
-void write_rgba_png(const std::uint8_t* rgba, int width, int height, const std::filesystem::path& path);
 
 }

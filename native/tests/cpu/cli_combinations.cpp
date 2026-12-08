@@ -267,13 +267,13 @@ void test_serve_videos_canvas_mask() {
   std::mutex mu;
   std::condition_variable cv;
   int completed = 0;
-  cli::RenderJob captured;
+  cli::RenderSpec captured;
   cli::RenderBackend backend;
   backend.default_model = "h3_stub.safetensors";
   backend.models_dir = tmp.dir / "models";
   backend.work_dir = tmp.dir / "work";
   backend.allow_local_paths = true;
-  backend.render = [&](const cli::RenderJob& job, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn&) -> cli::RenderResult {
     {
       std::lock_guard<std::mutex> lk(mu);
       captured = job;
@@ -287,7 +287,7 @@ void test_serve_videos_canvas_mask() {
   server.start();
   httplib::Client http("127.0.0.1", server.port());
 
-  auto wait_for_render = [&](int target) -> cli::RenderJob {
+  auto wait_for_render = [&](int target) -> cli::RenderSpec {
     std::unique_lock<std::mutex> lk(mu);
     require(cv.wait_for(lk, std::chrono::seconds(5), [&] { return completed >= target; }),
             "P0-3: timed out waiting for /v1/videos worker");
@@ -302,7 +302,7 @@ void test_serve_videos_canvas_mask() {
   post_videos("application/json",
               nlohmann::json{{"prompt", "edit sky"}, {"canvas", in_clip.string()}, {"mask", in_mask.string()}}.dump(),
               "POST /v1/videos JSON canvas+mask accepted");
-  const cli::RenderJob got_json = wait_for_render(1);
+  const cli::RenderSpec got_json = wait_for_render(1);
   const model::Options parsed = parse_model_opts(got_json.options);
   require(parsed.canvas == in_clip && parsed.mask.path == in_mask && parsed.codec_opsd.ref_mask.empty(),
           "P0-3: POST /v1/videos JSON parses canvas and routes mask to inpaint mask, never ref_mask");
@@ -315,7 +315,7 @@ void test_serve_videos_canvas_mask() {
                   "--" + b + "\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"m.png\"\r\nContent-Type: image/png\r\n\r\n" +
                   fake_png + "\r\n--" + b + "--\r\n",
               "POST /v1/videos multipart canvas+mask accepted");
-  const cli::RenderJob got_mp = wait_for_render(2);
+  const cli::RenderSpec got_mp = wait_for_render(2);
   const model::Options parsed_mp = parse_model_opts(got_mp.options);
   require(!parsed_mp.canvas.empty() && !parsed_mp.mask.empty() && parsed_mp.codec_opsd.ref_mask.empty(),
           "P0-3: POST /v1/videos multipart routes canvas+mask to inpaint, never ref_mask");
@@ -463,11 +463,10 @@ void test_shots_upfront_cli_guards() {
   std::ofstream(batch) << img.string() << "\n";
 
   const fs::path shots_ok = tmp.dir / "shots_ok.json";
-  std::ofstream(shots_ok) << nlohmann::json::array({
-                                 {{"prompt", "shot 1"}, {"last_frame", "NONE"}},
-                                 {{"prompt", "shot 2"}, {"ref", img.string()}},
-                             })
-                                 .dump();
+  std::ofstream(shots_ok)
+      << nlohmann::json::array({{{"prompt", "shot 1"}, {"last_frame", "NONE"}},
+                                {{"prompt", "shot 2"}, {"ref", img.string()}}})
+             .dump();
 
   const fs::path shots_miss = tmp.dir / "shots_miss.json";
   std::ofstream(shots_miss)
