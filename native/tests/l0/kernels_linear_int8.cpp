@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -219,11 +220,42 @@ std::uint64_t lock_case() {
   return hash.value;
 }
 
+void test_fast_shapes(Rng& rng) {
+  constexpr int m = 32, n = 256, k = 512;
+  const std::size_t w_elems = sz(n, k);
+  const DeviceBuf<float> device_w(test_gpu::rand_f32_g4(rng, w_elems, 0.02));
+  DeviceBuf<std::int8_t> codes(w_elems);
+  DeviceBuf<float> scale(sz(n)), back(w_elems);
+  const linear::Weight w_view{.codes = codes.ptr, .scale = scale.ptr, .rows = n, .cols = k};
+  linear::quantize_weight(linear::Format::int8, device_w.ptr, std::nullopt, w_view, 0);
+  linear::quantize_weight(linear::Format::int8, device_w.ptr, 77, w_view, 0);
+  linear::dequantize_weight(linear::Format::int8, w_view, back.ptr, 0);
+
+  const std::vector<__nv_bfloat16> bias_host(sz(n), __float2bfloat16(0.125f));
+  const DeviceBuf<__nv_bfloat16> device_bias(bias_host);
+  const linear::Weight w_bias{.codes = codes.ptr, .scale = scale.ptr, .bias = device_bias.ptr, .rows = n, .cols = k};
+
+  for (linear::Input input : {linear::Input::plain, linear::Input::swiglu}) {
+    const int cols_in = input == linear::Input::swiglu ? 2 * k : k;
+    const DeviceBuf<__nv_bfloat16> device_x(test_gpu::rand_outlier_rows(rng, m, cols_in, 1.0, 0, true));
+    DeviceBuf<std::uint8_t> memory(linear::coded_bytes(linear::Format::int8, input, m, k));
+    DeviceBuf<__nv_bfloat16> y(sz(m, n));
+    const linear::Coded coded = linear::quantize(linear::Format::int8, linear::Path::base, input, device_x.ptr, m, k, memory.ptr, 0);
+    linear::multiply(linear::Format::int8, linear::Path::base, coded, w_bias, y.ptr, 0);
+  }
+  CUDA_CHECK(cudaDeviceSynchronize());
 }
 
-int main() {
-  return test_gpu::run("kernels_linear_int8", [] {
+}
+
+int main(int argc, char** argv) {
+  const bool fast = argc > 1 && std::string_view(argv[1]) == "--fast";
+  return test_gpu::run("kernels_linear_int8", [fast] {
     Rng rng(20261127);
+    if (fast) {
+      test_fast_shapes(rng);
+      return;
+    }
     test_weight_round_trip(rng);
     test_bias(rng);
     const std::uint64_t hash = lock_case();

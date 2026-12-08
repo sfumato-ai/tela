@@ -1,5 +1,6 @@
 #include "check.h"
 #include "core/os.h"
+#include "core/ring.h"
 #include "core/perf.h"
 #include "core/safetensors.h"
 
@@ -12,7 +13,9 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <cstddef>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -496,10 +499,164 @@ void test_async_prefaulter() {
   fs::remove(file, ec);
 }
 
+void write_text(const fs::path& p, const std::string& content) {
+  std::error_code ec;
+  fs::create_directories(p.parent_path(), ec);
+  std::FILE* fp = os::open_file_write(p);
+  require(fp != nullptr, "open synthetic cgroup file");
+  require(std::fwrite(content.data(), 1, content.size(), fp) == content.size(), "write synthetic cgroup file");
+  std::fclose(fp);
 }
 
-int main() {
-  return check::run("core_os", [] {
+void test_synthetic_cgroup_v2_parser() {
+  constexpr std::size_t k_gib = std::size_t(1) << 30;
+  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+  const fs::path root = check::scratch("cgroup_v2_synth");
+  std::error_code ec;
+  fs::remove_all(root, ec);
+
+  {
+    const fs::path cg_root = root / "case_ancestor";
+    const fs::path proc_cg = root / "proc_ancestor";
+    write_text(proc_cg, "0::/parent/leaf\n");
+    write_text(cg_root / "memory.max", std::to_string(16 * k_gib) + "\n");
+    write_text(cg_root / "memory.current", std::to_string(1 * k_gib) + "\n");
+    write_text(cg_root / "parent" / "memory.max", std::to_string(8 * k_gib) + "\n");
+    write_text(cg_root / "parent" / "memory.current", std::to_string(2 * k_gib) + "\n");
+    write_text(cg_root / "parent" / "memory.stat", "anon 1073741824\ninactive_file " + std::to_string(k_gib) + "\n");
+    write_text(cg_root / "parent" / "leaf" / "memory.max", std::to_string(12 * k_gib) + "\n");
+    write_text(cg_root / "parent" / "leaf" / "memory.current", std::to_string(2 * k_gib) + "\n");
+    const os::detail::CgroupMemCap cap = os::detail::read_cgroup_v2_mem_at(proc_cg, cg_root);
+    require(cap.limit == 8 * k_gib, "tighter ancestor limit wins");
+    require(cap.available == 7 * k_gib, "inactive_file added to available headroom");
+  }
+
+  {
+    const fs::path cg_root = root / "case_inactive_clamp";
+    const fs::path proc_cg = root / "proc_inactive_clamp";
+    write_text(proc_cg, "0::/slice\n");
+    write_text(cg_root / "slice" / "memory.max", std::to_string(4 * k_gib) + "\n");
+    write_text(cg_root / "slice" / "memory.current", std::to_string(1 * k_gib) + "\n");
+    write_text(cg_root / "slice" / "memory.stat", "inactive_file " + std::to_string(5 * k_gib) + "\n");
+    const os::detail::CgroupMemCap cap = os::detail::read_cgroup_v2_mem_at(proc_cg, cg_root);
+    require(cap.limit == 4 * k_gib && cap.available == 4 * k_gib, "inactive_file clamped to limit");
+  }
+
+  {
+    const fs::path cg_root = root / "case_over_max";
+    const fs::path proc_cg = root / "proc_over_max";
+    write_text(proc_cg, "0::/over\n");
+    write_text(cg_root / "over" / "memory.max", std::to_string(4 * k_gib) + "\n");
+    write_text(cg_root / "over" / "memory.current", std::to_string(5 * k_gib) + "\n");
+    const os::detail::CgroupMemCap cap = os::detail::read_cgroup_v2_mem_at(proc_cg, cg_root);
+    require(cap.limit == 4 * k_gib && cap.available == 0, "current > max saturates available to 0");
+  }
+
+  {
+    const fs::path cg_root = root / "case_unlimited";
+    const fs::path proc_cg = root / "proc_unlimited";
+    write_text(proc_cg, "0::/free\n");
+    write_text(cg_root / "memory.max", "max\n");
+    write_text(cg_root / "free" / "memory.max", "max\n");
+    const os::detail::CgroupMemCap cap = os::detail::read_cgroup_v2_mem_at(proc_cg, cg_root);
+    require(cap.limit == k_max && cap.available == k_max, "all max returns SIZE_MAX");
+  }
+
+  {
+    const fs::path cg_root = root / "case_corrupt";
+    const fs::path proc_cg = root / "proc_corrupt";
+    write_text(proc_cg, "1:name=systemd:/foo\n");
+    const os::detail::CgroupMemCap cap = os::detail::read_cgroup_v2_mem_at(proc_cg, cg_root);
+    require(cap.limit == k_max && cap.available == k_max, "missing 0:: line returns SIZE_MAX");
+  }
+
+  fs::remove_all(root, ec);
+}
+
+void test_cgroup_mem_info() {
+  const os::HostMemInfo info = os::host_mem_info();
+  require(info.total_bytes > 0, "total_bytes > 0");
+  require(info.available_bytes > 0 && info.available_bytes <= info.total_bytes, "0 < available_bytes <= total_bytes");
+  require(info.commit_available_bytes > 0, "commit_available_bytes > 0");
+  require(info.effective_available_bytes() > 0 && info.effective_available_bytes() <= info.total_bytes,
+          "0 < effective_available_bytes <= total_bytes");
+
+  const std::string expect_str = os::env_var("TELA_EXPECT_MAX_RAM_BYTES");
+  if (!expect_str.empty()) {
+    const std::size_t expect_max = static_cast<std::size_t>(std::strtoull(expect_str.c_str(), nullptr, 10));
+    require(expect_max > 0, "valid TELA_EXPECT_MAX_RAM_BYTES");
+    require(info.total_bytes <= expect_max, "cgroup total_bytes clamped <= MemoryMax");
+    require(info.available_bytes <= expect_max, "cgroup available_bytes clamped <= MemoryMax");
+    require(info.commit_available_bytes <= expect_max, "cgroup commit_available_bytes clamped <= MemoryMax");
+    if (expect_max <= (std::size_t(24) << 30)) {
+      require(os::prefers_nvme_spill(), "prefers_nvme_spill enabled under tight cgroup");
+      require(os::MappedFile::prefers_file_backed_tail(), "prefers_file_backed_tail enabled under tight cgroup");
+    }
+  }
+}
+
+
+void test_ring_pin_budget() {
+  constexpr std::size_t k_m = std::size_t(1) << 20;
+  constexpr std::size_t k_g = std::size_t(1) << 30;
+  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+  constexpr h3::os::HostMemInfo k_l16{16 * k_g, 5 * k_g, 5 * k_g, 0};
+  constexpr h3::os::HostMemInfo k_l32{32 * k_g, 12 * k_g, 12 * k_g, 0};
+  constexpr h3::os::HostMemInfo k_w16{16 * k_g, 5 * k_g, 10 * k_g, 3 * k_g};
+
+  struct Case {
+    const char* name;
+    h3::PinBudget in;
+    h3::PinPlan expect;
+  };
+  const Case cases[] = {
+      {"16g_prefaulted", {9 * k_g, 1 * k_g, 0, 12 * k_g, k_l16, {9 * k_g, 9 * k_g}, true}, h3::PinPlan::ok},
+      {"16g_unfaulted", {9 * k_g, 1 * k_g, 0, 12 * k_g, k_l16, {0, 0}, true}, h3::PinPlan::low_host_ram},
+      {"16g_partial", {9 * k_g, 1 * k_g, 0, 12 * k_g, k_l16, {6 * k_g, 6 * k_g}, true}, h3::PinPlan::ok},
+      {"16g_tight_headroom", {9 * k_g, 1 * k_g, 0, 12 * k_g, {16 * k_g, 512 * k_m, 512 * k_m, 0}, {9 * k_g, 9 * k_g}, true}, h3::PinPlan::low_host_ram},
+      {"32g_prefaulted", {14 * k_g, 2 * k_g, 0, 24 * k_g, k_l32, {14 * k_g, 14 * k_g}, true}, h3::PinPlan::ok},
+      {"32g_wddm_cap", {14 * k_g, 4 * k_g, 0, 16 * k_g, k_l32, {14 * k_g, 14 * k_g}, true}, h3::PinPlan::ok},
+      {"32g_at_pin_limit", {12 * k_g, 2 * k_g, 12 * k_g, 24 * k_g, k_l32, {12 * k_g, 12 * k_g}, true}, h3::PinPlan::ok},
+      {"32g_over_pin_limit", {12 * k_g + 4096, 2 * k_g, 12 * k_g, 24 * k_g, k_l32, {12 * k_g + 4096, 12 * k_g + 4096}, true}, h3::PinPlan::pin_limit},
+      {"win16g_no_trim", {7 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {7 * k_g, 7 * k_g}, true}, h3::PinPlan::ok},
+      {"win16g_over_wddm", {9 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {9 * k_g, 9 * k_g}, true}, h3::PinPlan::pin_limit},
+      {"win16g_ws_trim", {7 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {6 * k_g, 7 * k_g}, true}, h3::PinPlan::trim_ws},
+      {"win16g_paged_out", {7 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {2 * k_g, 7 * k_g}, true}, h3::PinPlan::low_host_ram},
+      {"win16g_tight_commit", {6 * k_g, 2 * k_g, 0, 8 * k_g, {16 * k_g, 8 * k_g, 5 * k_g, 0}, {2 * k_g, 2 * k_g}, true}, h3::PinPlan::low_host_ram},
+      {"unreserved_commit", {4 * k_g, 2 * k_g, 0, 8 * k_g, {16 * k_g, 4 * k_g, 512 * k_m, 0}, {4 * k_g, 4 * k_g}, false}, h3::PinPlan::ok},
+      {"residency_clamp", {4 * k_m, 1 * k_m, 0, 8 * k_m, {16 * k_m, 2 * k_m, 2 * k_m, 0}, {8 * k_m, 8 * k_m}, true}, h3::PinPlan::ok},
+      {"unknown_ram_limit", {4 * k_g, 1 * k_g, 6 * k_g, 8 * k_g, {}, {}, true}, h3::PinPlan::pin_limit},
+      {"pinned_overflow", {4 * k_m, 1 * k_m, k_max - k_m, k_max, {}, {}, false}, h3::PinPlan::pin_limit},
+  };
+  for (const Case& c : cases) {
+    require(h3::check_pin_budget(c.in) == c.expect, c.name);
+  }
+
+#if defined(__linux__) || defined(_WIN32)
+  auto buf = h3::Pinned::reserved(4 * k_m);
+  const auto zero = h3::os::host_range_residency(buf->data(), buf->size());
+  require(zero.resident_bytes == 0 && zero.committed_bytes == 0, "fresh Pinned::reserved zero residency");
+
+  buf->commit(2 * k_m, 2 * k_m);
+  std::memset(buf->data() + 2 * k_m, 0x5a, 2 * k_m);
+  const auto touched = h3::os::host_range_residency(buf->data() + 2 * k_m, 2 * k_m);
+  require(touched.resident_bytes == 2 * k_m && touched.committed_bytes == 2 * k_m, "touched tail exact residency");
+
+  buf->decommit(2 * k_m, 2 * k_m);
+  const auto cleared = h3::os::host_range_residency(buf->data() + 2 * k_m, 2 * k_m);
+  require(cleared.resident_bytes == 0 && cleared.committed_bytes == 0, "decommitted tail clears residency");
+#endif
+}
+
+}
+
+int main(int argc, char** argv) {
+  const bool cgroup_only = argc > 1 && std::string_view(argv[1]) == "--cgroup-only";
+  return check::run(cgroup_only ? "os_cgroup_mem_info" : "core_os", [cgroup_only] {
+    test_synthetic_cgroup_v2_parser();
+    test_cgroup_mem_info();
+    if (cgroup_only) return;
+    test_ring_pin_budget();
     test_mapped_file();
     test_alloc_host();
     test_copy_stream();

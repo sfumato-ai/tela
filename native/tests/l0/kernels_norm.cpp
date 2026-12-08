@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -227,23 +228,31 @@ void check_rows(const Rows& c) {
 
 }  // namespace
 
-int main() {
-  return test_gpu::run("kernels_norm", [] {
-    for (int n : {1, 2, 4, 12}) check_project(n, 96768, 100 + n);
-    check_project(3, 1000, 7);
-    for (int mods : {1, 2, 3, 5, 12}) check_rows({.rows = 3000 + 37 * mods, .mods = mods, .stride = 6 * width, .is_plain = false, .seed = 200u + mods});
-    check_rows({.rows = 2500, .mods = 1, .stride = 0, .is_plain = true, .seed = 300});
-    check_rows({.rows = 410001, .mods = 12, .stride = 6 * width, .is_plain = false, .seed = 400});
+int main(int argc, char** argv) {
+  const bool fast = argc > 1 && std::string_view(argv[1]) == "--fast";
+  return test_gpu::run("kernels_norm", [fast] {
+    if (fast) {
+      check_project(2, 1000, 7);
+      check_rows({.rows = 128, .mods = 3, .stride = 6 * width, .is_plain = false, .seed = 203u});
+      check_rows({.rows = 128, .mods = 1, .stride = 0, .is_plain = true, .seed = 300u});
+    } else {
+      for (int n : {1, 2, 4, 12}) check_project(n, 96768, 100 + n);
+      check_project(3, 1000, 7);
+      for (int mods : {1, 2, 3, 5, 12}) check_rows({.rows = 3000 + 37 * mods, .mods = mods, .stride = 6 * width, .is_plain = false, .seed = 200u + mods});
+      check_rows({.rows = 2500, .mods = 1, .stride = 0, .is_plain = true, .seed = 300});
+      check_rows({.rows = 410001, .mods = 12, .stride = 6 * width, .is_plain = false, .seed = 400});
 
-    const bf16 dummy{};
-    require(!check::error_of([&] { norm::modulate(&dummy, &dummy, eps, nullptr, nullptr, 0, nullptr, 0, 5375, nullptr, nullptr); }).empty(),
-            "a width that is not a multiple of 8 must throw");
-    std::printf("output hash %016llx (locked %016llx)\n", static_cast<unsigned long long>(hash), static_cast<unsigned long long>(locked_hash));
-    require(hash == locked_hash, "outputs changed from the locked build: if on purpose, write the new hash into locked_hash");
+      const bf16 dummy{};
+      require(!check::error_of([&] { norm::modulate(&dummy, &dummy, eps, nullptr, nullptr, 0, nullptr, 0, 5375, nullptr, nullptr); }).empty(),
+              "a width that is not a multiple of 8 must throw");
+      std::printf("output hash %016llx (locked %016llx)\n", static_cast<unsigned long long>(hash), static_cast<unsigned long long>(locked_hash));
+      require(hash == locked_hash, "outputs changed from the locked build: if on purpose, write the new hash into locked_hash");
+    }
 
     {
       Random rnd{999};
-      constexpr int n_rows = 512, n_mods = 24;
+      const int n_rows = fast ? 64 : 512;
+      constexpr int n_mods = 24;
       const int stride = 6 * width;
       const std::vector<bf16> x = bf16_values(rnd, std::size_t(n_rows) * width, 1.f, true);
       const std::vector<bf16> y = bf16_values(rnd, std::size_t(n_rows) * width, 2.f, false);

@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -187,8 +188,9 @@ void check_bar(const char* name, int rows, Parity st, double rel_bar, double max
 
 }
 
-int main() {
-  return test_gpu::run("kernels_attn_quad_overflow", [] {
+int main(int argc, char** argv) {
+  const bool fast = argc > 1 && std::string_view(argv[1]) == "--fast";
+  return test_gpu::run("kernels_attn_quad_overflow", [fast] {
     const gpu::Facts facts = gpu::read(0);
     if (!gpu::supported(attn::Path::mma_fp8, facts)) {
       throw check::Skip{"FP8 attention requires sm_89+ (current cc " + std::to_string(facts.cc) + ")"};
@@ -232,7 +234,7 @@ int main() {
       }
     }
 
-    {
+    if (!fast) {
       constexpr int heads = 2, rows = 24576;
       const Qkv qkv = make_long_seq_qkv(heads, rows);
       std::vector<int> q_rows(16);
@@ -243,7 +245,7 @@ int main() {
                 k_fp8_rel, k_fp8_max, failed);
     }
 
-    {
+    if (!fast) {
       constexpr int heads = 2, rows = 22400, video_tokens = 22144;
       const Qkv qkv = make_coherent_v_qkv(heads, rows);
       std::vector<int> q_rows(16);
