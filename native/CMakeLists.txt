@@ -282,7 +282,10 @@ add_library(h3_h3_pipeline STATIC
   src/models/h3/codecopsd.cpp
   src/models/h3/prompt_format.cpp
   src/models/h3/refmod_build.cpp
-  src/models/h3/pipeline.cpp
+  src/models/h3/pipeline/load.cpp
+  src/models/h3/pipeline/encode.cpp
+  src/models/h3/pipeline/inpaint.cpp
+  src/models/h3/pipeline/render.cpp
 )
 target_link_libraries(h3_h3_pipeline PUBLIC h3_dit h3_video_vae h3_audio_vae h3_qwen3vl h3_engine_util)
 target_include_directories(h3_h3_pipeline SYSTEM PRIVATE third_party)
@@ -516,6 +519,7 @@ if(H3_TESTS)
   h3_add_test(cpu model_refmod tests/cpu/model_refmod.cpp h3_dit h3_engine)
   h3_add_test(cpu model_sampler_names tests/cpu/model_sampler_names.cpp h3_dit)
   h3_add_test(cpu model_w4a4_checkpoint tests/cpu/model_w4a4_checkpoint.cpp h3_dit)
+  h3_add_test(cpu pipeline_configure_plan tests/cpu/pipeline_configure_plan.cpp h3_h3_pipeline)
   h3_add_test(cpu plan_make tests/cpu/plan_make.cpp h3_plan h3_engine)
   h3_add_test(cpu plan_ratios tests/cpu/plan_ratios.cpp h3_plan)
   h3_add_test(cpu text_encoder_nvfp4 tests/cpu/text_encoder_nvfp4.cpp h3_qwen3vl h3_engine)

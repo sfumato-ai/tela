@@ -42,7 +42,8 @@ class Cache {
   };
 
   Result refresh(const h3_inputs& inputs, const Geometry& geometry, bool is_bypass = false,
-                 const KeyframeInputs* keyframes = nullptr, PromptCacheKey prompt_key = {});
+                 const KeyframeInputs* keyframes = nullptr, PromptCacheKey prompt_key = {},
+                 const Encoders* encoders = nullptr);
 
  private:
   enum Piece { prompt, sheet, guide, sound, keyframes, piece_count };
@@ -58,7 +59,8 @@ class Cache {
                                                         const std::array<bool, piece_count>& need_piece,
                                                         const std::array<bool, piece_count>& cached,
                                                         const std::array<Digest, piece_count>& wanted,
-                                                        bool is_bypass, bool run_overlap);
+                                                        bool is_bypass, bool run_overlap,
+                                                        const Encoders& enc);
   std::string identity_;
   Encoders encoders_;
   Encoded encoded_;

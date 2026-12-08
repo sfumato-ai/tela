@@ -126,7 +126,7 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
 std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
     const h3_inputs& in, const Geometry& g, const KeyframeInputs* kf, const std::array<bool, piece_count>& need_piece,
     const std::array<bool, piece_count>& cached, const std::array<Digest, piece_count>& wanted,
-    bool is_bypass, bool run_overlap) {
+    bool is_bypass, bool run_overlap, const Encoders& enc) {
   auto commit_piece = [&](int piece) {
     if (is_bypass) keys_[piece].reset();
     else keys_[piece] = wanted[piece];
@@ -137,36 +137,36 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
     const auto t0 = Clock::now();
     switch (piece) {
       case prompt:
-        if (!encoders_.prompt) throw std::runtime_error("cache: prompt encoder is not bound");
-        encoded_.prompt = encoders_.prompt(in, g);
+        if (!enc.prompt) throw std::runtime_error("cache: prompt encoder is not bound");
+        encoded_.prompt = enc.prompt(in, g);
         break;
       case sheet:
         if (!need_piece[sheet]) { encoded_.sheets.clear(); encoded_.sheet = {}; }
         else {
-          if (!encoders_.sheets) throw std::runtime_error("cache: sheet encoder is not bound");
-          encoded_.sheets = encoders_.sheets(in, g);
+          if (!enc.sheets) throw std::runtime_error("cache: sheet encoder is not bound");
+          encoded_.sheets = enc.sheets(in, g);
         }
         break;
       case guide:
         if (!need_piece[guide]) { encoded_.guides.clear(); }
         else {
-          if (!encoders_.guides) throw std::runtime_error("cache: guide encoder is not bound");
-          encoded_.guides = encoders_.guides(in, g);
+          if (!enc.guides) throw std::runtime_error("cache: guide encoder is not bound");
+          encoded_.guides = enc.guides(in, g);
         }
         break;
       case sound:
         if (!need_piece[sound]) { encoded_.sound = {}; }
         else {
-          if (!encoders_.sound) throw std::runtime_error("cache: sound encoder is not bound");
-          encoded_.sound = encoders_.sound(in, g);
+          if (!enc.sound) throw std::runtime_error("cache: sound encoder is not bound");
+          encoded_.sound = enc.sound(in, g);
         }
         break;
       case keyframes:
         if (!need_piece[keyframes]) { encoded_.keyframes.clear(); }
         else {
-          if (!encoders_.keyframes) throw std::runtime_error("cache: keyframes encoder is not bound");
+          if (!enc.keyframes) throw std::runtime_error("cache: keyframes encoder is not bound");
           const KeyframeInputs empty_kf{};
-          encoded_.keyframes = encoders_.keyframes(kf ? *kf : empty_kf, g);
+          encoded_.keyframes = enc.keyframes(kf ? *kf : empty_kf, g);
         }
         break;
     }
@@ -181,7 +181,7 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
   }
 
   perf::state().overlap_encode = true;
-  if (!encoders_.prompt) throw std::runtime_error("cache: prompt encoder is not bound");
+  if (!enc.prompt) throw std::runtime_error("cache: prompt encoder is not bound");
   int dev = 0;
   const bool has_dev = (cudaGetDevice(&dev) == cudaSuccess);
   struct OverlapGuard {
@@ -192,13 +192,13 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
     ~OverlapGuard() {
       if (set_overlap) set_overlap(false);
     }
-  } guard(encoders_.set_overlap);
+  } guard(enc.set_overlap);
 
   double prompt_dur_ms = 0.0;
   auto prompt_fut = std::async(std::launch::async, [&] {
     if (has_dev) cudaSetDevice(dev);
     const auto t0 = Clock::now();
-    Prompt res = encoders_.prompt(in, g);
+    Prompt res = enc.prompt(in, g);
     prompt_dur_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     return res;
   });
@@ -223,7 +223,8 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
 }
 
 Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_bypass, const KeyframeInputs* kf,
-                             PromptCacheKey pk) {
+                             PromptCacheKey pk, const Encoders* encoders) {
+  const Encoders& enc = encoders ? *encoders : encoders_;
   const std::vector<h3_picture> pics = input_sheets(in);
   const std::vector<h3_video> guides_in = g.guides.empty() ? std::vector<h3_video>{} : input_guides(in, g.audio_mode);
   const std::vector<h3_audio_ref> audios_in =
@@ -261,12 +262,12 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
   const bool miss_guide = has_guide && !cached[guide];
   const bool miss_sound = has_sound && !cached[sound];
   const bool miss_keyframes = has_keyframes && !cached[keyframes];
-  if ((miss_prompt || miss_sheet || miss_guide || miss_sound || miss_keyframes) && encoders_.prepare)
-    encoders_.prepare(in, g, miss_prompt, miss_sheet, miss_guide, miss_sound, miss_keyframes);
+  if ((miss_prompt || miss_sheet || miss_guide || miss_sound || miss_keyframes) && enc.prepare)
+    enc.prepare(in, g, miss_prompt, miss_sheet, miss_guide, miss_sound, miss_keyframes);
 
-  const bool run_overlap = encoders_.prepare && encoders_.should_overlap && miss_prompt &&
-                           (miss_sheet || miss_guide || miss_sound || miss_keyframes) && encoders_.should_overlap();
-  const auto piece_ms = load_or_encode_pieces(in, g, kf, need_piece, cached, wanted, is_bypass, run_overlap);
+  const bool run_overlap = enc.prepare && enc.should_overlap && miss_prompt &&
+                           (miss_sheet || miss_guide || miss_sound || miss_keyframes) && enc.should_overlap();
+  const auto piece_ms = load_or_encode_pieces(in, g, kf, need_piece, cached, wanted, is_bypass, run_overlap, enc);
 
   const std::array<const char*, piece_count> names = {"prompt", "sheet", "guide", "sound", "keyframes"};
   std::string line;
