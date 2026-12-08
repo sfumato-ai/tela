@@ -97,6 +97,9 @@ struct ServerCore {
   std::deque<std::string> job_order, queue;
   std::thread worker;
 
+  mutable std::mutex model_mu;
+  std::string default_model;
+
   std::mutex img_mu;
   std::map<std::string, ImageArtifact> images;
   std::deque<std::string> image_order;
@@ -107,6 +110,14 @@ struct ServerCore {
   void start_bg();
   void stop() noexcept;
   void register_routes();
+  std::string current_default_model() const {
+    std::lock_guard<std::mutex> lk(model_mu);
+    return default_model;
+  }
+  void set_default_model(std::string model) {
+    std::lock_guard<std::mutex> lk(model_mu);
+    default_model = std::move(model);
+  }
 
   std::pair<int, int> count_active_jobs();
   std::optional<nlohmann::json> enqueue_video(const std::shared_ptr<VideoRecord>& rec);

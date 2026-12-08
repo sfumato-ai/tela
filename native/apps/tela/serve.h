@@ -106,6 +106,7 @@ class HttpServer {
   void stop() noexcept;
 
   void set_ready(bool ready) noexcept;
+  void set_default_model(std::string model);
   void set_draining(bool draining) noexcept;
   bool is_ready() const noexcept;
   std::uint64_t renders() const noexcept;

@@ -162,7 +162,8 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
 }
 
 serve_detail::ServerCore::ServerCore(RenderBackend b, std::string h, int p, int workers)
-    : backend(std::move(b)), bind_host(std::move(h)), max_workers(std::max(2, workers)) {
+    : backend(std::move(b)), bind_host(std::move(h)), max_workers(std::max(2, workers)),
+      default_model(backend.default_model) {
   if (has_header_crlf(backend.cors_origin))
     throw BadRequest("cors_origin must not contain CR or LF characters", "cors_origin");
   ready.store(backend.initially_ready, std::memory_order_release);
@@ -223,6 +224,7 @@ const std::string& HttpServer::host() const noexcept { return impl_->bind_host; 
 void HttpServer::start() { impl_->start_bg(); }
 void HttpServer::stop() noexcept { impl_->stop(); }
 void HttpServer::set_ready(bool r) noexcept { impl_->ready.store(r, std::memory_order_release); }
+void HttpServer::set_default_model(std::string model) { impl_->set_default_model(std::move(model)); }
 void HttpServer::set_draining(bool d) noexcept { impl_->draining.store(d, std::memory_order_release); }
 bool HttpServer::is_ready() const noexcept {
   return impl_->ready.load(std::memory_order_acquire) && !impl_->draining.load(std::memory_order_acquire);
@@ -319,6 +321,7 @@ int serve(const ServeConfig& cfg) {
       if (!st.policy.startup_checkpoint.empty()) { if (auto p = probe_cached(st.policy.startup_checkpoint)) sp = p->spec; }
       else sp = {init_spec.family ? init_spec.family : "", 0, 16, init_spec.latent_c, init_spec.fps, init_spec.fps > 0.f, false};
       { std::lock_guard<std::mutex> lk(meta_mu); active_model = loaded_name; startup_spec = sp; }
+      if (!loaded_name.empty()) server.set_default_model(loaded_name);
       server.set_ready(true);
       std::fprintf(stderr, "tela serve: ready model=%s ready_s=%.2f\n", loaded_name.c_str(), since_ms(start_tp) / 1000.0);
       std::fflush(stderr);

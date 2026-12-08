@@ -959,7 +959,8 @@ void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream
   }
 
   if (any_block_branch) {
-    const std::size_t gran = model.branch_heap.granularity();
+    const std::size_t gran = model.branch_heap.ensure_granularity();
+    if (gran == 0) throw std::runtime_error("model::attach_branches: branch_heap granularity is zero");
     std::size_t total_logical = w.branch_non_block_bytes;
     for (int i = 0; i < block_count; ++i) {
       std::size_t raw = 0;

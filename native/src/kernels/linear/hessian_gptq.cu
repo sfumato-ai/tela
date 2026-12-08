@@ -628,6 +628,7 @@ __global__ void __launch_bounds__(GroupSize)
 #pragma unroll
       for (int r = 0; r < k_bm; ++r) w[r] -= sh_err[r] * h_jc;
     }
+    __syncthreads();
   }
 
 #pragma unroll

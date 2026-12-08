@@ -190,20 +190,21 @@ std::string resolve_verified_model(const serve_detail::ServerCore& s, std::strin
                                    const engine::Family** out_family = nullptr,
                                    std::optional<engine::ModelSpec>* out_spec = nullptr) {
   const auto roots = active_roots(s);
+  const std::string def_model = s.current_default_model();
   if (requested.empty()) {
-    if (out_family) *out_family = resolve_family_for(s, s.backend.default_model);
+    if (out_family) *out_family = resolve_family_for(s, def_model);
     if (out_spec && s.backend.resolve_spec) *out_spec = s.backend.resolve_spec({});
     return {};
   }
   validate_model_id(requested);
   const std::string low = ascii_lower(requested);
-  if (low == "default" || low == "tela" || requested == s.backend.default_model ||
-      (std::string(requested) + ".safetensors") == s.backend.default_model) {
-    if (out_family) *out_family = resolve_family_for(s, s.backend.default_model);
-    if (out_spec && s.backend.resolve_spec) *out_spec = s.backend.resolve_spec(s.backend.default_model);
-    return s.backend.default_model;
+  if (low == "default" || low == "tela" || requested == def_model ||
+      (std::string(requested) + ".safetensors") == def_model) {
+    if (out_family) *out_family = resolve_family_for(s, def_model);
+    if (out_spec && s.backend.resolve_spec) *out_spec = s.backend.resolve_spec(def_model);
+    return def_model;
   }
-  const nlohmann::json catalog = s.backend.list_models ? s.backend.list_models() : scan_diffusion_models(roots, s.backend.default_model);
+  const nlohmann::json catalog = s.backend.list_models ? s.backend.list_models() : scan_diffusion_models(roots, def_model);
   const auto hit = find_model_entry(catalog, requested);
   if (!hit) throw BadRequest("model not found: " + std::string(requested), "model", 404, "model_not_found");
   const std::string id = (*hit)["id"].get<std::string>();
@@ -343,7 +344,7 @@ void handle_metrics(serve_detail::ServerCore& s, httplib::Response& res) {
 }
 
 void handle_models(const serve_detail::ServerCore& s, httplib::Response& res, std::string_view id_suffix) {
-  const nlohmann::json list = s.backend.list_models ? s.backend.list_models() : scan_diffusion_models(active_roots(s), s.backend.default_model);
+  const nlohmann::json list = s.backend.list_models ? s.backend.list_models() : scan_diffusion_models(active_roots(s), s.current_default_model());
   if (id_suffix.empty()) { send_json(res, 200, list); return; }
   if (const auto hit = find_model_entry(list, id_suffix)) { send_json(res, 200, *hit); return; }
   send_json(res, 404, openai_error(404, "model not found: " + std::string(id_suffix), "model", "model_not_found"));
@@ -361,7 +362,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   if (req.is_multipart_form_data()) {
     if (!is_edit) throw BadRequest("multipart/form-data is only supported on /v1/images/edits");
     spec.model = req.form.has_field("model") ? resolve_verified_model(s, req.form.get_field("model"), &family)
-                                             : (family = resolve_family_for(s, s.backend.default_model), std::string{});
+                                             : (family = resolve_family_for(s, s.current_default_model()), std::string{});
     bool has_prompt = false;
     for (const auto& [k, field] : req.form.fields) {
       const std::string norm = ascii_lower(k);
@@ -396,7 +397,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
       if (!j["model"].is_string()) throw BadRequest("'model' must be a string", "model");
       spec.model = resolve_verified_model(s, j["model"].get<std::string>(), &family);
       j.erase("model");
-    } else family = resolve_family_for(s, s.backend.default_model);
+    } else family = resolve_family_for(s, s.current_default_model());
 
     auto take_str = [&](const char* k, std::string& dst) {
       if (!j.contains(k) || j[k].is_null()) return;
@@ -489,7 +490,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   std::optional<std::string> size_val, width_val, height_val;
   if (req.is_multipart_form_data()) {
     if (req.form.has_field("model")) rec->spec.model = resolve_verified_model(s, req.form.get_field("model"), &family, &mspec);
-    else { family = resolve_family_for(s, s.backend.default_model); if (s.backend.resolve_spec) mspec = s.backend.resolve_spec({}); }
+    else { family = resolve_family_for(s, s.current_default_model()); if (s.backend.resolve_spec) mspec = s.backend.resolve_spec({}); }
     bool has_prompt = false;
     for (const auto& [k, field] : req.form.fields) {
       const std::string norm = ascii_lower(k);
@@ -516,7 +517,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
       if (!j["model"].is_string()) throw BadRequest("'model' must be a string", "model");
       rec->spec.model = resolve_verified_model(s, j["model"].get<std::string>(), &family, &mspec);
       j.erase("model");
-    } else { family = resolve_family_for(s, s.backend.default_model); if (s.backend.resolve_spec) mspec = s.backend.resolve_spec({}); }
+    } else { family = resolve_family_for(s, s.current_default_model()); if (s.backend.resolve_spec) mspec = s.backend.resolve_spec({}); }
     if (j.contains("input_reference") && !j["input_reference"].is_null()) {
       if (!j["input_reference"].is_string()) throw BadRequest("'input_reference' must be a string", "input_reference");
       rec->spec.refs.push_back(resolver.resolve_media("input_reference", j["input_reference"].get<std::string>(), ".png"));
@@ -527,15 +528,16 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
     apply_http_geometry(rec->spec, size_val, width_val, height_val, family, resolver);
   }
 
+  const std::string def_model = s.current_default_model();
   if (mspec && !mspec->supports_video)
-    throw BadRequest("model '" + (rec->spec.model.empty() ? s.backend.default_model : rec->spec.model) + "' does not support video", "model");
+    throw BadRequest("model '" + (rec->spec.model.empty() ? def_model : rec->spec.model) + "' does not support video", "model");
   const double fps = (mspec && mspec->default_fps > 0.f) ? double(mspec->default_fps) : double(k_default_video_fps);
   if (rec->spec.frames == 0 && rec->spec.seconds) rec->spec.frames = std::max(1, int(std::nearbyint(*rec->spec.seconds * fps)));
   validate_spec_geometry(rec->spec);
   preflight_validate_options(rec->spec.options, family);
 
   rec->id = next_id(s, "vid");
-  rec->model = rec->spec.model.empty() ? s.backend.default_model : rec->spec.model;
+  rec->model = rec->spec.model.empty() ? def_model : rec->spec.model;
   rec->size_label = !rec->spec.size.empty() ? rec->spec.size
                                             : (rec->spec.width > 0 ? std::to_string(rec->spec.width) + "x" + std::to_string(rec->spec.height) : std::string{});
   rec->created_at = unix_now();

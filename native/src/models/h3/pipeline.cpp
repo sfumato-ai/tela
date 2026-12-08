@@ -560,7 +560,7 @@ class H3Pipeline final : public engine::Pipeline {
       plan.weights = WeightAction::rebranch;
 
     model::Options normalized = next;
-    if (plan.weights == WeightAction::keep && !model_.weights.has_audio && model_.weights.head.kind == model::HeadKind::pdd &&
+    if (!plan.reloads_weights() && !model_.weights.has_audio && model_.weights.head.kind == model::HeadKind::pdd &&
         !normalized.has_explicit_image_vae && normalized.image_vae == "auto")
       normalized.image_vae = options_.image_vae;
     plan.effective_image_vae = normalized.image_vae;

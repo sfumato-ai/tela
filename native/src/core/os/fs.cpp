@@ -713,7 +713,13 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
 #ifdef _WIN32
   HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS,
-                         FILE_FLAG_WRITE_THROUGH, nullptr);
+                         FILE_FLAG_NO_BUFFERING, nullptr);
+  bool direct = (h != INVALID_HANDLE_VALUE);
+  if (!direct && GetLastError() == ERROR_INVALID_PARAMETER) {
+    h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL, nullptr);
+  }
   if (h == INVALID_HANDLE_VALUE) {
     throw std::runtime_error("DirectWriter: cannot create " + path.string() + " (win32 error " +
                              std::to_string(GetLastError()) + "); pass --spill-dir <dir>");
@@ -727,7 +733,7 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
                              std::to_string(err) + "); pass --spill-dir <dir>");
   }
   handle_ = h;
-  is_direct_.store(false, std::memory_order_release);
+  is_direct_.store(direct, std::memory_order_release);
 #else
   int fd = -1;
 #ifdef __linux__
@@ -877,7 +883,6 @@ void DirectWriter::flush_range(std::size_t aligned_offset, std::size_t aligned_b
   if (is_direct_.load(std::memory_order_acquire) || aligned_bytes == 0) return;
 #ifdef _WIN32
   (void)aligned_offset;
-  if (handle_) (void)FlushFileBuffers(static_cast<HANDLE>(handle_));
   trim_working_set(std::size_t(256) << 20);
 #elif defined(__linux__)
   if (fd_ >= 0) {

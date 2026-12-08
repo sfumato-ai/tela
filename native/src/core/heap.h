@@ -63,6 +63,7 @@ class Heap {
   std::size_t mapped_bytes() const noexcept { return mapped_; }
   std::size_t reserved() const noexcept { return reserved_; }
   std::size_t granularity() const noexcept { return granularity_; }
+  std::size_t ensure_granularity();
   std::size_t granularity_bytes() const noexcept { return granularity_; }
   std::uintptr_t base_address() const noexcept { return base_; }
   int device() const noexcept { return device_; }

@@ -253,6 +253,11 @@ void Heap::reserve(std::size_t bytes) {
   base_ = std::uintptr_t(address);
 }
 
+std::size_t Heap::ensure_granularity() {
+  ensure_reserved();
+  return granularity_;
+}
+
 void Heap::ensure_reserved() {
   if (base_ != 0) {
     if (used_ == 0 && handles_.empty()) {

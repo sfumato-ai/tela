@@ -156,7 +156,8 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
                     bool single_linear_stage = false, std::size_t expected_branch_bytes = 0,
                     std::size_t branch_non_block_bytes = 0) {
   Weights& w = model.weights;
-  const std::size_t gran = model.heap.granularity();
+  const std::size_t gran = model.heap.ensure_granularity();
+  if (gran == 0) throw std::runtime_error("model::load: heap granularity is zero");
   const std::size_t hdr_bytes = block_header_bytes();
   std::array<std::size_t, block_count> aligned_bytes{};
   std::size_t max_block_raw = 0, max_linear_out = 0, total_blocks = 0, total_logical = w.non_block_bytes;
@@ -185,8 +186,7 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
   for (int i = resident; i < block_count; ++i) non_res_bytes += aligned_bytes[i];
   const bool borrow_non_resident =
       (resident < block_count) && os::MappedFile::prefers_file_backed_tail(total_logical);
-  const bool spill_non_resident =
-      (resident < block_count) && os::prefers_nvme_spill(total_logical);
+  const bool spill_non_resident = (non_res_bytes > 0 && os::prefers_nvme_spill(non_res_bytes));
   if (spill_non_resident) {
     if (!l.spill_dir.empty()) model.heap.set_spill_dir(l.spill_dir);
     if (!host_direct_non_resident) (void)model.heap.ensure_spill_session(non_res_bytes);

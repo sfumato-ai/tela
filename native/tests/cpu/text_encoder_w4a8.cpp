@@ -253,10 +253,18 @@ void check_w4_tight_ram_spill_and_cache_mmap() {
 
   const Safetensors st(ckpt_path);
 
+  const fs::path blocked_cache = root / "blocked_cache_file";
+  { std::ofstream(blocked_cache) << "x"; }
+  os::set_env("TELA_CACHE", blocked_cache.string().c_str());
   os::set_host_ram_budget_bytes(std::size_t(16) << 30);
   te::Host spilled = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
-  require(spilled.data() == nullptr && spilled.store.spilled(), "tight-RAM load_w4 spills via LayerTable");
+  require(spilled.data() == nullptr && spilled.store.spilled(), "unwritable-cache tight-RAM load_w4 spills via LayerTable");
   require(spilled.pieces.copies.size() == static_cast<std::size_t>(cfg.layers), "tight-RAM load_w4 piece count");
+  os::set_env("TELA_CACHE", cache_dir.string().c_str());
+  te::Host streamed = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
+  require(!streamed.store && streamed.data() == nullptr && streamed.mapped_files.size() == 1,
+          "tight-RAM load_w4 streams directly into PackedLayerCache and mmaps it");
+  streamed = {};
 
   os::set_host_ram_budget_bytes(std::size_t(64) << 30);
   te::Host ram_host = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
