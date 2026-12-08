@@ -18,7 +18,7 @@ jobs:
       - name: Run perf_lint --strict
         run: python3 scripts/perf_lint.py --strict
       - name: Run style_scan --strict
-        run: python3 scripts/style_scan.py . --strict
+        run: python3 scripts/style_scan.py . --include-tests --strict
       - name: Verify seppia shared-source sync
         run: python3 scripts/verify_seppia_sync.py
 
@@ -28,12 +28,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux toolchain (g++-13, Ninja, CUDA 12.8, ffmpeg)
+      - name: Install Linux toolchain (g++-13, Ninja, ccache, CUDA 12.8, ffmpeg)
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y software-properties-common ninja-build curl ca-certificates gnupg ffmpeg
+          sudo apt-get install -y software-properties-common ninja-build ccache curl ca-certificates gnupg ffmpeg
           sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
           curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
           sudo dpkg -i /tmp/cuda-keyring.deb
@@ -50,6 +50,13 @@ jobs:
           echo "CXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime" >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: linux-release-sm86
+          max-size: 2G
 
       - name: Configure CMake (sm_86 Release)
         shell: bash
@@ -58,6 +65,9 @@ jobs:
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES=86 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
             -DH3_TESTS=ON
 
       - name: Build
@@ -78,12 +88,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux toolchain (g++-13, Ninja, CUDA 12.8, ffmpeg)
+      - name: Install Linux toolchain (g++-13, Ninja, ccache, CUDA 12.8, ffmpeg)
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y software-properties-common ninja-build curl ca-certificates gnupg ffmpeg
+          sudo apt-get install -y software-properties-common ninja-build ccache curl ca-certificates gnupg ffmpeg
           sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
           curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
           sudo dpkg -i /tmp/cuda-keyring.deb
@@ -100,6 +110,13 @@ jobs:
           echo "CXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime" >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: linux-asan-sm86
+          max-size: 2G
 
       - name: Configure CMake (ASan + UBSan on C++ host code)
         shell: bash
@@ -108,6 +125,9 @@ jobs:
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CUDA_ARCHITECTURES=86 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
             -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
@@ -144,12 +164,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux toolchain (g++-13, Ninja, CUDA 12.8, ffmpeg)
+      - name: Install Linux toolchain (g++-13, Ninja, ccache, CUDA 12.8, ffmpeg)
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y software-properties-common ninja-build curl ca-certificates gnupg ffmpeg
+          sudo apt-get install -y software-properties-common ninja-build ccache curl ca-certificates gnupg ffmpeg
           sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
           curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
           sudo dpkg -i /tmp/cuda-keyring.deb
@@ -166,6 +186,13 @@ jobs:
           echo "CXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime" >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: linux-tsan-sm86
+          max-size: 2G
 
       - name: Configure CMake (TSan on C++ host code)
         shell: bash
@@ -174,6 +201,9 @@ jobs:
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CUDA_ARCHITECTURES=86 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
             -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=thread" \
@@ -197,3 +227,57 @@ jobs:
             echo "=== TSan concurrency stress loop ${run}/5 ==="
             ./build/test_concurrency
           done
+
+  windows-cpu-tests:
+    name: Windows CPU Tests (MSVC + sm_86 Release)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Windows CUDA 12.8 Toolkit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installer = "$env:RUNNER_TEMP\cuda_cu128_windows_network.exe"
+          curl.exe -fsSL "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe" -o $installer
+          $p = Start-Process -FilePath $installer -ArgumentList "-s nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8 nvml_dev_12.8" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA 12.8 installer failed with exit code $($p.ExitCode)" }
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) { throw "nvcc.exe not found at $cudaPath\bin\nvcc.exe" }
+          foreach ($dll in @("cudart64_12.dll", "cublasLt64_12.dll")) {
+            if (-not (Test-Path "$cudaPath\bin\$dll")) { throw "Expected CUDA runtime DLL not found at $cudaPath\bin\$dll" }
+          }
+          & "$cudaPath\bin\nvcc.exe" --version
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_PATH_V12_8=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDACXX=$cudaPath\bin\nvcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Setup MSVC 2022 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure CMake (MSVC + sm_86 Release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S native -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES=86 \
+            -DCMAKE_C_COMPILER=cl \
+            -DCMAKE_CXX_COMPILER=cl \
+            -DH3_TESTS=ON
+
+      - name: Build CLI and CPU test targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | awk '/#[0-9]+:/{print "test_" $3}')
+          cmake --build build --parallel --target tela "${cpu_targets[@]}"
+
+      - name: Run CPU tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctest --test-dir build -L cpu --output-on-failure
