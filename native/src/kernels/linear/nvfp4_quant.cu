@@ -26,14 +26,12 @@ namespace h3::linear::nvfp4 {
 namespace {
 
 using detail::block16_amax;
-using detail::block_reduce;
 using detail::dispatch_bool;
 using detail::is_aligned_16;
 using detail::k_all_lanes;
 using detail::k_fast_threads;
 using detail::k_quant_threads;
 using detail::k_quant_warps;
-using detail::MaxOp;
 using detail::NormArgs;
 using detail::pack_block16_e2m1;
 using detail::quantize_activations_slow_kernel;
@@ -42,7 +40,6 @@ using detail::quantize_mxfp8_kernel;
 using detail::quantize_norm_mxfp8_slow_kernel;
 using detail::quantize_norm_slow_kernel;
 using detail::store_packed_sf4;
-using detail::SumOp;
 
 constexpr std::size_t k_blas_ws_bytes = 4ull << 20;
 
@@ -90,7 +87,7 @@ __global__ void __launch_bounds__(k_quant_threads)
     if constexpr (kHadamard16) hadamard16(v);
     local_max = block16_amax(v, local_max);
   }
-  const float blk_max = block_reduce(local_max, smem, MaxOp{});
+  const float blk_max = kernels::block_reduce_max<k_quant_threads>(local_max, smem);
   if (threadIdx.x == 0 && blk_max > 0.0f) atomicMax(amax_bits, __float_as_uint(blk_max));
 }
 
@@ -141,8 +138,8 @@ __global__ void __launch_bounds__(k_quant_threads)
     sum_lx += log(double(fmaxf(__bfloat162float(x_rms[c]), 1e-5f)));
     sum_lw += log(double(fmaxf(w_rms[c], 1e-5f)));
   }
-  const double lx = block_reduce(sum_lx, dsmem, SumOp{});
-  const double lw = block_reduce(sum_lw, dsmem, SumOp{});
+  const double lx = kernels::block_reduce_sum<k_quant_threads>(sum_lx, dsmem);
+  const double lw = kernels::block_reduce_sum<k_quant_threads>(sum_lw, dsmem);
   if (threadIdx.x == 0) {
     inv_gmeans[0] = float(exp(-lx / double(cols)));
     inv_gmeans[1] = float(exp(-lw / double(cols)));
@@ -177,7 +174,7 @@ __global__ void __launch_bounds__(k_quant_threads)
     const double a = double(a_eff[c]);
     sum_h += a * a;
   }
-  const double mean_h = block_reduce(sum_h, dsmem, SumOp{}) / double(cols);
+  const double mean_h = kernels::block_reduce_sum<k_quant_threads>(sum_h, dsmem) / double(cols);
   const double floor_h = fmax(double(lambda) * mean_h, 1e-10);
   for (int c = threadIdx.x; c < cols; c += k_quant_threads) {
     const double a = double(a_eff[c]);
@@ -200,7 +197,7 @@ __global__ void __launch_bounds__(k_quant_threads)
   __shared__ double dsmem[k_quant_warps];
   double acc = 0.0;
   for (int i = threadIdx.x; i < count; i += k_quant_threads) acc += src[i];
-  const double total = block_reduce(acc, dsmem, SumOp{});
+  const double total = kernels::block_reduce_sum<k_quant_threads>(acc, dsmem);
   if (threadIdx.x == 0) *dst = total * scale;
 }
 
@@ -239,7 +236,7 @@ __global__ void __launch_bounds__(k_quant_threads, 1)
     if constexpr (kHadamard16) hadamard16(v);
     row_max = block16_amax(v, row_max);
   }
-  const float s2 = global_scale_from_amax(block_reduce(row_max, smem, MaxOp{}));
+  const float s2 = global_scale_from_amax(kernels::block_reduce_max<k_quant_threads>(row_max, smem));
 
   double local_err = 0.0;
   for (int b = tid; b < b_loop; b += k_quant_threads) {
@@ -284,7 +281,7 @@ __global__ void __launch_bounds__(k_quant_threads, 1)
       local_err += double(rows_n) * ws * ws * (0.75 * d4 * d4 + 0.25 * d8 * d8);
     }
   }
-  const double out = block_reduce(local_err, dsmem, SumOp{});
+  const double out = kernels::block_reduce_sum<k_quant_threads>(local_err, dsmem);
   if (tid == 0) row_err[r] = out;
 }
 
@@ -336,7 +333,7 @@ __global__ void __launch_bounds__(k_quant_threads, 1)
       local_err += double(a_sq[j]) * d * d;
     }
   }
-  const double out = block_reduce(local_err, dsmem, SumOp{});
+  const double out = kernels::block_reduce_sum<k_quant_threads>(local_err, dsmem);
   if (threadIdx.x == 0) row_err[blockIdx.x] = out;
 }
 

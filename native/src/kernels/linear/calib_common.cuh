@@ -2,6 +2,8 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/common/reduce.cuh"
+#include "kernels/common/rng.cuh"
 #include "kernels/linear/blas.h"
 
 #include <cuda_bf16.h>
@@ -123,22 +125,9 @@ inline void gram_inv_sqrt_f32(const std::vector<float>& h_gram, std::vector<doub
   }
 }
 
-__device__ __forceinline__ std::uint32_t pcg32_dev(std::uint64_t key) {
-  std::uint32_t state = static_cast<std::uint32_t>(key ^ (key >> 32)) * 747796405u + 2891336453u;
-  std::uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-  return (word >> 22u) ^ word;
-}
-
 __device__ __forceinline__ double block_sum_256_f64(double val) {
-  __shared__ double smem[256];
-  const int tid = threadIdx.x;
-  smem[tid] = val;
-  __syncthreads();
-  for (int stride = 128; stride > 0; stride >>= 1) {
-    if (tid < stride) smem[tid] += smem[tid + stride];
-    __syncthreads();
-  }
-  return smem[0];
+  __shared__ double smem[8];
+  return kernels::block_reduce_sum<256>(val, smem);
 }
 
 [[maybe_unused]] static __global__ void fill_gaussian_f32_kernel(float* __restrict__ out, std::size_t count,
@@ -146,8 +135,8 @@ __device__ __forceinline__ double block_sum_256_f64(double val) {
   const std::size_t pair = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t i0 = pair * 2;
   if (i0 >= count) return;
-  const std::uint32_t r0 = pcg32_dev(seed + pair * 2 + 1);
-  const std::uint32_t r1 = pcg32_dev(seed + pair * 2 + 2);
+  const std::uint32_t r0 = kernels::pcg32(seed + pair * 2 + 1);
+  const std::uint32_t r1 = kernels::pcg32(seed + pair * 2 + 2);
   const float u1 = fmaxf((float(r0 >> 8) + 0.5f) * 0x1.0p-24f, 1e-7f);
   const float u2 = (float(r1 >> 8) + 0.5f) * 0x1.0p-24f;
   const float rad = sqrtf(-2.f * logf(u1));

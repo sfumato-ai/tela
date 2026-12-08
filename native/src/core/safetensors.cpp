@@ -1,5 +1,6 @@
 #include "core/safetensors.h"
 
+#include "core/cast.cuh"
 #include "core/check.h"
 #include "core/os.h"
 
@@ -65,13 +66,6 @@ constexpr Dtype float_dtype() {
 }
 
 template <class T>
-T from_float(float x) {
-  if constexpr (std::is_same_v<T, float>) return x;
-  else if constexpr (std::is_same_v<T, __half>) return __float2half_rn(x);
-  else return __float2bfloat16_rn(x);
-}
-
-template <class T>
 void read_float_into(const Safetensors& file, std::string_view name, T* dst, std::size_t count) {
   const TensorView& v = file.at(name);
   if (v.dtype == float_dtype<T>()) {
@@ -80,15 +74,15 @@ void read_float_into(const Safetensors& file, std::string_view name, T* dst, std
   } else if (v.dtype == Dtype::f32) {
     check_bytes(name, v, count, sizeof(float));
     const auto* src = reinterpret_cast<const float*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = from_float<T>(src[i]);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = from_f32<T>(src[i]);
   } else if (v.dtype == Dtype::f16) {
     check_bytes(name, v, count, sizeof(__half));
     const auto* src = reinterpret_cast<const __half*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = from_float<T>(__half2float(src[i]));
+    for (std::size_t i = 0; i < count; ++i) dst[i] = from_f32<T>(to_f32(src[i]));
   } else if (v.dtype == Dtype::bf16) {
     check_bytes(name, v, count, sizeof(__nv_bfloat16));
     const auto* src = reinterpret_cast<const __nv_bfloat16*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = from_float<T>(__bfloat162float(src[i]));
+    for (std::size_t i = 0; i < count; ++i) dst[i] = from_f32<T>(to_f32(src[i]));
   } else {
     throw std::runtime_error(std::string(name) + ": unsupported dtype " + dtype_name(v.dtype) + " for " +
                              dtype_name(float_dtype<T>()) + " read");

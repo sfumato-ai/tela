@@ -38,7 +38,7 @@ __device__ __forceinline__ void rms_norm_rotate_quantize(float (&v)[8], float ss
                                                          float* __restrict__ scale_out, float (&wbuf_ss)[8],
                                                          float (&wbuf_peak)[8]) {
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const float total_ss = block_reduce_sum_8(ss, wbuf_ss);
+  const float total_ss = kernels::block_reduce_sum<256, false>(ss, wbuf_ss);
   const float rstd = rsqrtf(total_ss * (1.f / float(k_dec_dim)) + k_dec_eps);
 
 #pragma unroll
@@ -48,14 +48,7 @@ __device__ __forceinline__ void rms_norm_rotate_quantize(float (&v)[8], float ss
   float peak = 0.f;
 #pragma unroll
   for (int j = 0; j < 8; ++j) peak = fmaxf(peak, fabsf(v[j]));
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) peak = fmaxf(peak, __shfl_xor_sync(k_all_lanes, peak, off));
-  if (lane == 0) wbuf_peak[warp] = peak;
-  __syncthreads();
-  float row_peak = 0.f;
-#pragma unroll
-  for (int w = 0; w < 8; ++w) row_peak = fmaxf(row_peak, wbuf_peak[w]);
-  const float top = fmaxf(row_peak, 1e-30f), inv = 127.f / top;
+  const float top = fmaxf(kernels::block_reduce_max<256, false>(peak, wbuf_peak), 1e-30f), inv = 127.f / top;
   if (threadIdx.x == 0) *scale_out = top / 127.f;
 #pragma unroll
   for (int j = 0; j < 8; ++j)

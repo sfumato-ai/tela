@@ -45,7 +45,7 @@ __global__ void __launch_bounds__(kThreads,
       load_block16<kHadamard16, kWriteSwiglu>(input, x, smooth_scale, swiglu_out, row, tid * 16, cols, pf, v);
       row_max = block16_amax(v, row_max);
     }
-    const float s2 = global_scale_from_amax(block_reduce<kThreads, false>(row_max, smem, MaxOp{}));
+    const float s2 = global_scale_from_amax(kernels::block_reduce_max<kThreads, false>(row_max, smem));
     kernels::pdl_launch_dependents();
     if (tid == 0) row_scale_2[row] = s2;
     if (tid < b_loop) {
@@ -90,7 +90,7 @@ __global__ void __launch_bounds__(kThreads,
       row_max = block16_amax(v, row_max);
     }
   }
-  const float s2 = global_scale_from_amax(block_reduce<kThreads, false>(row_max, smem, MaxOp{}));
+  const float s2 = global_scale_from_amax(kernels::block_reduce_max<kThreads, false>(row_max, smem));
   kernels::pdl_launch_dependents();
   if (tid == 0) row_scale_2[row] = s2;
 
@@ -134,14 +134,14 @@ __global__ void __launch_bounds__(kThreads,
     uint4 r0 = make_uint4(0u, 0u, 0u, 0u), r1 = make_uint4(0u, 0u, 0u, 0u);
     const float sum_sq = (tid < blocks_per_row) ? load_x_residual_raw16<HasResidual>(nr, tid * 16, pf, r0, r1) : 0.0f;
     const float inv_rms =
-        rsqrtf(block_reduce<kThreads, false>(sum_sq, smem0, SumOp{}) / static_cast<float>(cols) + a.eps);
+        rsqrtf(kernels::block_reduce_sum<kThreads, false>(sum_sq, smem0) / static_cast<float>(cols) + a.eps);
     float v[16];
     float row_max = 0.0f;
     if (tid < blocks_per_row) {
       norm_raw16<kHadamard16, kWriteNormOut>(a, nr, smooth_scale, norm_row, tid * 16, inv_rms, r0, r1, v);
       row_max = block16_amax(v);
     }
-    const float s2 = global_scale_from_amax(block_reduce<kThreads, false>(row_max, smem1, MaxOp{}));
+    const float s2 = global_scale_from_amax(kernels::block_reduce_max<kThreads, false>(row_max, smem1));
     kernels::pdl_launch_dependents();
     if (tid == 0) row_scale_2[index] = s2;
     if (tid < b_loop) {
@@ -162,7 +162,7 @@ __global__ void __launch_bounds__(kThreads,
     }
   }
   const float inv_rms =
-      rsqrtf(block_reduce<kThreads, false>(sum_sq, smem0, SumOp{}) / static_cast<float>(cols) + a.eps);
+      rsqrtf(kernels::block_reduce_sum<kThreads, false>(sum_sq, smem0) / static_cast<float>(cols) + a.eps);
 
   float row_max = 0.0f;
 #pragma unroll
@@ -175,7 +175,7 @@ __global__ void __launch_bounds__(kThreads,
       row_max = block16_amax(v, row_max);
     }
   }
-  const float s2 = global_scale_from_amax(block_reduce<kThreads, false>(row_max, smem1, MaxOp{}));
+  const float s2 = global_scale_from_amax(kernels::block_reduce_max<kThreads, false>(row_max, smem1));
   kernels::pdl_launch_dependents();
   if (tid == 0) row_scale_2[index] = s2;
 
@@ -216,7 +216,7 @@ __global__ void __launch_bounds__(kThreads, kThreads <= 256 ? 3 : 2)
   uint4 r0 = make_uint4(0u, 0u, 0u, 0u), r1 = make_uint4(0u, 0u, 0u, 0u);
   const float sum_sq = (tid < blocks16) ? load_x_residual_raw16<HasResidual>(nr, tid * 16, pf, r0, r1) : 0.0f;
   const float inv_rms =
-      rsqrtf(block_reduce<kThreads, false>(sum_sq, smem, SumOp{}) / static_cast<float>(cols) + a.eps);
+      rsqrtf(kernels::block_reduce_sum<kThreads, false>(sum_sq, smem) / static_cast<float>(cols) + a.eps);
   kernels::pdl_launch_dependents();
 
   if (tid < b16_loop) {

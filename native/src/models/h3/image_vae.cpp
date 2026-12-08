@@ -63,46 +63,33 @@ struct ImageStatic {
   float *norm1 = nullptr, *scale1 = nullptr, *norm2 = nullptr, *scale2 = nullptr;
   float *norm_out_w = nullptr, *norm_out_b = nullptr;
   __half *proj_out_w = nullptr, *proj_out_b = nullptr;
+
+  static ImageStatic carve(Bump& b, int layers) {
+    ImageStatic s{};
+    s.latents_mean = b.alloc<float>(k_latent_channels, 64);
+    s.latents_std = b.alloc<float>(k_latent_channels, 64);
+    carve_vit_static(b, s, {layers, k_img_dim, k_img_reg_tokens, k_img_proj_dim, 64, 128});
+    return s;
+  }
 };
 
 struct ImageLayer {
   __half *qkv_w = nullptr, *qkv_b = nullptr, *out_w = nullptr, *out_b = nullptr;
   __half *w1_w = nullptr, *w1_b = nullptr, *w2_w = nullptr, *w2_b = nullptr;
+
+  static ImageLayer carve(Bump& b) {
+    return {
+        .qkv_w = b.alloc<__half>(std::size_t(k_img_qkv_dim) * k_img_dim, 128),
+        .qkv_b = b.alloc<__half>(k_img_qkv_dim, 128),
+        .out_w = b.alloc<__half>(std::size_t(k_img_dim) * k_img_dim, 128),
+        .out_b = b.alloc<__half>(k_img_dim, 128),
+        .w1_w = b.alloc<__half>(std::size_t(k_img_ff_w1_dim) * k_img_dim, 128),
+        .w1_b = b.alloc<__half>(k_img_ff_w1_dim, 128),
+        .w2_w = b.alloc<__half>(std::size_t(k_img_dim) * k_img_ff_dim, 128),
+        .w2_b = b.alloc<__half>(k_img_dim, 128),
+    };
+  }
 };
-
-ImageStatic carve_static(Bump& b, int layers) {
-  const std::size_t vec_l = std::size_t(layers) * k_img_dim;
-  return {
-      .latents_mean = b.alloc<float>(k_latent_channels, 64),
-      .latents_std = b.alloc<float>(k_latent_channels, 64),
-      .post_q_w = b.alloc<float>(std::size_t(k_latent_channels) * k_latent_channels, 64),
-      .post_q_b = b.alloc<float>(k_latent_channels, 64),
-      .x_emb_w = b.alloc<float>(std::size_t(k_img_dim) * k_latent_channels, 64),
-      .x_emb_b = b.alloc<float>(k_img_dim, 64),
-      .reg_tokens = b.alloc<float>(std::size_t(k_img_reg_tokens) * k_img_dim, 64),
-      .norm1 = b.alloc<float>(vec_l, 64),
-      .scale1 = b.alloc<float>(vec_l, 64),
-      .norm2 = b.alloc<float>(vec_l, 64),
-      .scale2 = b.alloc<float>(vec_l, 64),
-      .norm_out_w = b.alloc<float>(k_img_dim, 64),
-      .norm_out_b = b.alloc<float>(k_img_dim, 64),
-      .proj_out_w = b.alloc<__half>(std::size_t(k_img_proj_dim) * k_img_dim, 128),
-      .proj_out_b = b.alloc<__half>(k_img_proj_dim, 128),
-  };
-}
-
-ImageLayer carve_layer(Bump& b) {
-  return {
-      .qkv_w = b.alloc<__half>(std::size_t(k_img_qkv_dim) * k_img_dim, 128),
-      .qkv_b = b.alloc<__half>(k_img_qkv_dim, 128),
-      .out_w = b.alloc<__half>(std::size_t(k_img_dim) * k_img_dim, 128),
-      .out_b = b.alloc<__half>(k_img_dim, 128),
-      .w1_w = b.alloc<__half>(std::size_t(k_img_ff_w1_dim) * k_img_dim, 128),
-      .w1_b = b.alloc<__half>(k_img_ff_w1_dim, 128),
-      .w2_w = b.alloc<__half>(std::size_t(k_img_dim) * k_img_ff_dim, 128),
-      .w2_b = b.alloc<__half>(k_img_dim, 128),
-  };
-}
 
 struct ImagePlan {
   int h_lat = 0, w_lat = 0, H = 0, W = 0;
@@ -175,7 +162,7 @@ void run_decode(nn::Ctx& c, const ImagePlan& p, std::size_t static_bytes, std::s
   ImageStatic sw{};
   if (!c.is_measuring()) {
     Bump sb = Bump::over(weights_base, static_bytes);
-    sw = carve_static(sb, layers);
+    sw = ImageStatic::carve(sb, layers);
     uploader->upload(weights_base, host_static, static_bytes, c.stream);
     if (p.resident) {
       for (int l = 0; l < layers; ++l) {
@@ -231,7 +218,7 @@ void run_decode(nn::Ctx& c, const ImagePlan& p, std::size_t static_bytes, std::s
         const std::byte* l_ptr = p.resident ? (weights_base + static_bytes + std::size_t(l) * layer_bytes)
                                             : (lease = ring->lease(pass * layers + l)).ptr;
         Bump lb = Bump::over(const_cast<std::byte*>(l_ptr), layer_bytes);
-        lw = carve_layer(lb);
+        lw = ImageLayer::carve(lb);
       }
       run_image_layer(c, l, lw, sw, x, dev_rope.data, dev_segs.data, blas_ws, batch_tiles);
     }
@@ -337,10 +324,10 @@ ImageHeaderInfo inspect_image_header(const Safetensors& st, const std::filesyste
   while (st.has("decoder.transformer_blocks." + std::to_string(info.layers) + ".norm1.weight")) ++info.layers;
   if (info.layers <= 0) throw std::runtime_error(path.string() + ": no decoder.transformer_blocks found");
   Bump ms = Bump::measure();
-  (void)carve_static(ms, info.layers);
+  (void)ImageStatic::carve(ms, info.layers);
   info.static_bytes = ms.bytes(256);
   Bump ml = Bump::measure();
-  (void)carve_layer(ml);
+  (void)ImageLayer::carve(ml);
   info.layer_bytes = ml.bytes(256);
   return info;
 }
@@ -372,7 +359,7 @@ struct ImageDecoder::Impl {
     std::vector<HostCopy> batch;
     batch.reserve(64);
     Bump sb = Bump::over(static_buf->data(), static_bytes);
-    ImageStatic sw = carve_static(sb, layers);
+    ImageStatic sw = ImageStatic::carve(sb, layers);
     if (st.has("latents_mean")) queue_or_convert(st, "latents_mean", {k_latent_channels}, sw.latents_mean, batch);
     else std::memcpy(sw.latents_mean, k_default_latents_mean.data(), sizeof(k_default_latents_mean));
     if (st.has("latents_std")) queue_or_convert(st, "latents_std", {k_latent_channels}, sw.latents_std, batch);
@@ -398,7 +385,7 @@ struct ImageDecoder::Impl {
       queue_or_convert(st, p + "scale2", {k_img_dim}, sw.scale2 + off, batch);
 
       Bump lb = Bump::over(table.stage(l), layer_bytes);
-      ImageLayer lw = carve_layer(lb);
+      ImageLayer lw = ImageLayer::carve(lb);
       queue_or_convert(st, p + "attn.to_qkv.weight", {k_img_qkv_dim, k_img_dim}, lw.qkv_w, batch);
       queue_or_convert(st, p + "attn.to_qkv.bias", {k_img_qkv_dim}, lw.qkv_b, batch);
       queue_or_convert(st, p + "attn.to_out.weight", {k_img_dim, k_img_dim}, lw.out_w, batch);

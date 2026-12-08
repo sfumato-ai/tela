@@ -2,6 +2,7 @@
 
 #include "kernels/common/l2.cuh"
 #include "kernels/common/pdl.cuh"
+#include "kernels/common/reduce.cuh"
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/int4_common.cuh"
 #include "kernels/linear/nvfp4_format.h"
@@ -18,26 +19,6 @@ inline constexpr int k_quant_warps = k_quant_threads / 32;
 inline constexpr int k_fast_threads = 512;
 inline constexpr int k_fast_warps = k_fast_threads / 32;
 inline constexpr unsigned k_all_lanes = 0xffffffffu;
-
-struct MaxOp { __device__ __forceinline__ float operator()(float a, float b) const { return fmaxf(a, b); } };
-struct SumOp { template <class T> __device__ __forceinline__ T operator()(T a, T b) const { return a + b; } };
-
-template <int kThreads = k_quant_threads, bool kSecondSync = true, class T, class Op>
-__device__ __forceinline__ T block_reduce(T val, T* smem, Op op) {
-  constexpr int kWarps = kThreads / 32;
-  constexpr int kRed =
-      kWarps <= 1 ? 1 : (kWarps <= 2 ? 2 : (kWarps <= 4 ? 4 : (kWarps <= 8 ? 8 : (kWarps <= 16 ? 16 : 32))));
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) val = op(val, __shfl_xor_sync(k_all_lanes, val, off));
-  if (lane == 0) smem[warp] = val;
-  __syncthreads();
-  T out = (lane < kWarps) ? smem[lane] : T(0);
-  if constexpr (kSecondSync) __syncthreads();
-#pragma unroll
-  for (int off = kRed >> 1; off > 0; off >>= 1) out = op(out, __shfl_xor_sync(k_all_lanes, out, off));
-  return __shfl_sync(k_all_lanes, out, 0);
-}
 
 __device__ __forceinline__ float block16_amax(const float (&v)[16], float acc = 0.0f) {
 #pragma unroll
@@ -373,7 +354,7 @@ __global__ void __launch_bounds__(k_quant_threads, kIs120a ? 2 : 1)
     load_block16<kHadamard16, kWriteSwiglu>(kInput, x, smooth_scale, swiglu_out, row, b * 16, cols, pf, v);
     row_max = block16_amax(v, row_max);
   }
-  const float s2 = global_scale_from_amax(block_reduce<k_quant_threads>(row_max, smem, MaxOp{}));
+  const float s2 = global_scale_from_amax(kernels::block_reduce_max<k_quant_threads>(row_max, smem));
   if constexpr (kIs120a) kernels::pdl_launch_dependents();
   if (tid == 0) row_scale_2[row] = s2;
 
@@ -409,7 +390,8 @@ __global__ void __launch_bounds__(k_fast_threads, 1)
     uint4 r0, r1;
     sum_sq += load_x_residual_raw16<HasResidual>(nr, b * 16, pf, r0, r1);
   }
-  const float inv_rms = rsqrtf(block_reduce<k_fast_threads>(sum_sq, smem, SumOp{}) / static_cast<float>(cols) + a.eps);
+  const float inv_rms =
+      rsqrtf(kernels::block_reduce_sum<k_fast_threads>(sum_sq, smem) / static_cast<float>(cols) + a.eps);
 
   float row_max = 0.0f;
   for (int b = tid; b < blocks_per_row; b += k_fast_threads) {
@@ -419,7 +401,7 @@ __global__ void __launch_bounds__(k_fast_threads, 1)
     norm_raw16<kHadamard16, kWriteNormOut>(a, nr, smooth_scale, norm_row, b * 16, inv_rms, r0, r1, v);
     row_max = block16_amax(v, row_max);
   }
-  const float s2 = global_scale_from_amax(block_reduce<k_fast_threads>(row_max, smem, MaxOp{}));
+  const float s2 = global_scale_from_amax(kernels::block_reduce_max<k_fast_threads>(row_max, smem));
   if constexpr (kIs120a) kernels::pdl_launch_dependents();
   if (tid == 0) row_scale_2[index] = s2;
 
@@ -484,7 +466,7 @@ __global__ void __launch_bounds__(k_fast_threads, 1)
     sum_sq += load_x_residual_raw16<HasResidual>(nr, b * 32, pf, r0, r1) +
               load_x_residual_raw16<HasResidual>(nr, b * 32 + 16, pf, r2, r3);
   }
-  const float inv_rms = rsqrtf(block_reduce<k_fast_threads>(sum_sq, smem, SumOp{}) / static_cast<float>(cols) + a.eps);
+  const float inv_rms = rsqrtf(kernels::block_reduce_sum<k_fast_threads>(sum_sq, smem) / static_cast<float>(cols) + a.eps);
   if constexpr (kIs120a) kernels::pdl_launch_dependents();
 
   for (int b = tid; b < b_loop; b += k_fast_threads) {

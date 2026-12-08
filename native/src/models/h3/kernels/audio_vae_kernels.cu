@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/reduce.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -12,20 +13,6 @@
 namespace h3::audio_vae {
 
 namespace {
-
-template <bool IsMax>
-__device__ float block_reduce(float value, float* shared) {
-  for (int off = 16; off > 0; off /= 2) {
-    const float other = __shfl_xor_sync(0xffffffffu, value, off);
-    value = IsMax ? fmaxf(value, other) : (value + other);
-  }
-  __syncthreads();
-  if (threadIdx.x % 32 == 0) shared[threadIdx.x / 32] = value;
-  __syncthreads();
-  float acc = IsMax ? shared[0] : 0.f;
-  for (int w = IsMax ? 1 : 0; w < k_audio_block / 32; ++w) acc = IsMax ? fmaxf(acc, shared[w]) : (acc + shared[w]);
-  return acc;
-}
 
 __global__ void __launch_bounds__(k_audio_block)
 stem_kernel(const float* __restrict__ wave, int length, const float* __restrict__ weight,
@@ -140,13 +127,13 @@ attention_kernel(const float* __restrict__ qkv, float* __restrict__ pooled, int 
     __syncthreads();
     float most = -INFINITY;
     for (int j = d; j <= n; j += k_audio_block) most = fmaxf(most, scores[j]);
-    most = block_reduce<true>(most, shared);
+    most = kernels::block_reduce_max<k_audio_block>(most, shared);
     float sum = 0.f;
     for (int j = d; j <= n; j += k_audio_block) {
       scores[j] = expf(scores[j] - most);
       sum += scores[j];
     }
-    const float denom = block_reduce<false>(sum, shared);
+    const float denom = kernels::block_reduce_sum<k_audio_block>(sum, shared);
     float out = 0.f;
     for (int j = 0; j <= n; ++j)
       out += scores[j] * qkv[(std::size_t(stream) * steps + j) * 3 * k_width + 2 * k_width + h * k_head_dim + d];

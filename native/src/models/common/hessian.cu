@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/safetensors.h"
+#include "kernels/common/rng.cuh"
 #include "kernels/linear/blas.h"
 
 #include <library_types.h>
@@ -25,12 +26,6 @@ namespace {
 constexpr std::size_t k_blas_ws_bytes = 16ull << 20;
 constexpr std::size_t k_stage_bytes = 16ull << 20;
 constexpr int k_threads = 256;
-
-std::uint32_t pcg32_host(std::uint64_t key) {
-  std::uint32_t state = static_cast<std::uint32_t>(key ^ (key >> 32)) * 747796405u + 2891336453u;
-  std::uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-  return (word >> 22u) ^ word;
-}
 
 __global__ void accum_sum_sq_f64_kernel(const __nv_bfloat16* __restrict__ x, double* __restrict__ sum_sq, int rows,
                                         int cols) {
@@ -334,7 +329,7 @@ void Capture::sample_reservoir(int layer_idx, const __nv_bfloat16* x_dev, int ro
       dst_slots.push_back(static_cast<int>(t));
       st.reservoir_count = std::max(st.reservoir_count, static_cast<int>(t) + 1);
     } else {
-      const std::uint64_t pick = static_cast<std::uint64_t>(pcg32_host(salt ^ t)) % (t + 1);
+      const std::uint64_t pick = static_cast<std::uint64_t>(kernels::pcg32(salt ^ t)) % (t + 1);
       if (pick < static_cast<std::uint64_t>(cap)) {
         src_rows.push_back(r);
         dst_slots.push_back(static_cast<int>(pick));

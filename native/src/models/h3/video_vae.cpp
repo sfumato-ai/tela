@@ -59,10 +59,6 @@ const TensorView& expect_scale_float(const Safetensors& st, std::string_view nam
   return st.at(name).shape.size() == 2 ? expect_float(st, name, {rows, 1}) : expect_float(st, name, {rows});
 }
 
-struct Layer {
-  nn::Linear qkv{}, out{}, w1{}, w2{};
-};
-
 nn::Linear carve_linear(Bump& b, int rows, int cols, bool is_int4, int group) {
   linear::Weight w{};
   w.rows = rows;
@@ -81,32 +77,25 @@ nn::Linear carve_linear(Bump& b, int rows, int cols, bool is_int4, int group) {
           .path = linear::Path::base, .branch = {}, .chunk_rows = 0};
 }
 
-Layer carve_layer(Bump& b, bool is_int4) {
-  return {.qkv = carve_linear(b, k_dec_qkv_dim, k_dec_dim, is_int4, k_w4_group),
-          .out = carve_linear(b, k_dec_dim, k_dec_dim, is_int4, k_w4_out_group),
-          .w1 = carve_linear(b, k_dec_ff_w1_dim, k_dec_dim, is_int4, k_w4_group),
-          .w2 = carve_linear(b, k_dec_dim, k_dec_ff_dim, is_int4, k_w4_group)};
+struct Layer {
+  nn::Linear qkv{}, out{}, w1{}, w2{};
+
+  static Layer carve(Bump& b, bool is_int4) {
+    return {.qkv = carve_linear(b, k_dec_qkv_dim, k_dec_dim, is_int4, k_w4_group),
+            .out = carve_linear(b, k_dec_dim, k_dec_dim, is_int4, k_w4_out_group),
+            .w1 = carve_linear(b, k_dec_ff_w1_dim, k_dec_dim, is_int4, k_w4_group),
+            .w2 = carve_linear(b, k_dec_dim, k_dec_ff_dim, is_int4, k_w4_group)};
+  }
+};
+
+StaticWeights carve_video_static(Bump& b) {
+  StaticWeights sw{};
+  carve_vit_static(b, sw, {k_dec_layers, k_dec_dim, k_dec_reg_tokens, k_dec_proj_out_dim});
+  return sw;
 }
 
-StaticWeights carve_static(Bump& b) {
-  const std::size_t vec36 = std::size_t(k_dec_layers) * k_dec_dim;
-  return {.post_q_w = b.alloc<float>(std::size_t(k_latent_channels) * k_latent_channels),
-          .post_q_b = b.alloc<float>(k_latent_channels),
-          .x_emb_w = b.alloc<float>(std::size_t(k_dec_dim) * k_latent_channels),
-          .x_emb_b = b.alloc<float>(k_dec_dim),
-          .reg_tokens = b.alloc<float>(std::size_t(k_dec_reg_tokens) * k_dec_dim),
-          .norm_out_w = b.alloc<float>(k_dec_dim),
-          .norm_out_b = b.alloc<float>(k_dec_dim),
-          .proj_out_b = b.alloc<float>(k_dec_proj_out_dim),
-          .proj_out_w = b.alloc<__half>(std::size_t(k_dec_proj_out_dim) * k_dec_dim),
-          .norm1 = b.alloc<float>(vec36),
-          .norm2 = b.alloc<float>(vec36),
-          .scale1 = b.alloc<float>(vec36),
-          .scale2 = b.alloc<float>(vec36)};
-}
-
-std::size_t static_weights_bytes() { Bump b = Bump::measure(); carve_static(b); return b.bytes(); }
-std::size_t layer_slot_bytes(bool is_int4) { Bump b = Bump::measure(); carve_layer(b, is_int4); return b.bytes(); }
+std::size_t static_weights_bytes() { Bump b = Bump::measure(); carve_video_static(b); return b.bytes(); }
+std::size_t layer_slot_bytes(bool is_int4) { Bump b = Bump::measure(); Layer::carve(b, is_int4); return b.bytes(); }
 
 std::size_t coded_bytes(bool is_int4, int rows, int cols, int group = k_w4_group) {
   return is_int4 ? linear::int4::coded_bytes(linear::Input::plain, rows, cols, 0, group)
@@ -471,7 +460,7 @@ AcquiredLayer acquire_layer(Ring* ring, const gpu::Event* layer_ready, std::byte
   Ring::Guard lease = ring ? ring->lease(piece) : Ring::Guard{};
   std::byte* ptr = dev_layers ? (dev_layers + std::size_t(l) * slot_bytes) : const_cast<std::byte*>(lease.ptr);
   Bump lb = Bump::over(ptr, slot_bytes);
-  return {std::move(lease), carve_layer(lb, is_int4)};
+  return {std::move(lease), Layer::carve(lb, is_int4)};
 }
 
 void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, DecodePrecision precision, int pass_idx,
@@ -486,7 +475,7 @@ void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, Decode
   if (!c.is_measuring()) {
     launch_build_rope(is_bf16_attn ? B : 1, T, H_lat, W_lat, pers.buf_rope, pers.buf_segs, c.stream);
     Bump sb = Bump::over(pers.dev_static, static_bytes);
-    sw = carve_static(sb);
+    sw = carve_video_static(sb);
   }
 
   auto batch_scope = c.scope();
@@ -501,7 +490,7 @@ void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, Decode
 
     if (c.is_measuring()) {
       Bump lb = Bump::measure();
-      const Layer lw = carve_layer(lb, is_int4);
+      const Layer lw = Layer::carve(lb, is_int4);
       if (is_int4)
         run_layer<true>(c, 0, sw, lw, pers, x, nullptr, nullptr, B, ff_slice, rows_per_tile, total_rows, attn_batch,
                         false);
@@ -919,7 +908,7 @@ struct Decoder::Impl {
     queue_or_convert(st, "latents_std", {k_latent_channels}, latents_std.data(), batch);
 
     Bump sb = Bump::over(static_buf->data(), static_bytes);
-    const StaticWeights sw = carve_static(sb);
+    const StaticWeights sw = carve_video_static(sb);
     queue_or_convert(st, "post_quant_conv.weight", {k_latent_channels, k_latent_channels, 1, 1, 1}, sw.post_q_w, batch);
     queue_or_convert(st, "post_quant_conv.bias", {k_latent_channels}, sw.post_q_b, batch);
     std::vector<float> tmp_emb(std::size_t(k_dec_dim) * k_latent_channels);
@@ -950,7 +939,7 @@ struct Decoder::Impl {
       queue_or_convert(st, p + ".scale2", {k_dec_dim}, sw.scale2 + std::size_t(l) * k_dec_dim, batch);
 
       Bump lb = Bump::over(layers.stage(l), slot_bytes);
-      const Layer lw = carve_layer(lb, is_int4);
+      const Layer lw = Layer::carve(lb, is_int4);
       auto load_lin = [&](const char* sub, const nn::Linear& lin) {
         const linear::Weight& w = lin.w;
         const std::string key = p + sub;

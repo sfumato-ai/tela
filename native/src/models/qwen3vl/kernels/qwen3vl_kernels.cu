@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/reduce.cuh"
 #include "kernels/linear/convrot.cuh"
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/nvfp4_format.h"
@@ -32,31 +33,6 @@ __global__ void scatter_rows(float* h, const __nv_bfloat16* features, const std:
       dst[c] = make_float2(a.x + b.x, a.y + b.y);
     }
   }
-}
-
-template <int Warps>
-__device__ __forceinline__ float block_reduce_sum(float val, float* warp_red, int warp, int lane) {
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) val += __shfl_xor_sync(0xffffffffu, val, off);
-  if (lane == 0) warp_red[warp] = val;
-  __syncthreads();
-  float tot = 0.0f;
-#pragma unroll
-  for (int w = 0; w < Warps; ++w) tot += warp_red[w];
-  __syncthreads();
-  return tot;
-}
-
-template <int Warps>
-__device__ __forceinline__ float block_reduce_max(float val, float* warp_red, int warp, int lane) {
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, off));
-  if (lane == 0) warp_red[warp] = val;
-  __syncthreads();
-#pragma unroll
-  for (int w = 0; w < Warps; ++w) val = fmaxf(val, warp_red[w]);
-  __syncthreads();
-  return val;
 }
 
 template <bool Stream>
@@ -128,15 +104,15 @@ rms_norm_quantize_int8_kernel(const float* __restrict__ x, const __nv_bfloat16* 
   const std::uint64_t pf = l2::policy<l2::Evict::first>(), pl = l2::policy<l2::Evict::last>();
 
   float v[16];
-  const float tot = block_reduce_sum<k_warps>(load16_ss<true>(x + std::size_t(row) * Hidden + col, pf, v),
-                                              warp_red, warp, lane);
+  const float tot =
+      kernels::block_reduce_sum<Hidden / 16>(load16_ss<true>(x + std::size_t(row) * Hidden + col, pf, v), warp_red);
   const float inv = rsqrtf(tot * (1.0f / float(Hidden)) + eps);
   rms_scale16_rot(v, weight + col, inv, pl, scratch + hw * linear::k_convrot_group16_smem_stride, t, half_mask);
 
   float peak = 0.0f;
 #pragma unroll
   for (int j = 0; j < 16; ++j) peak = fmaxf(peak, fabsf(v[j]));
-  const float top = fmaxf(block_reduce_max<k_warps>(peak, warp_red, warp, lane), 1e-30f);
+  const float top = fmaxf(kernels::block_reduce_max<Hidden / 16>(peak, warp_red), 1e-30f);
   if (tid == 0) scale[row] = top / 127.0f;
   quant16_store(v, 127.0f / top, codes + std::size_t(row) * Hidden + col, pf);
 }
@@ -160,7 +136,7 @@ rms_norm_quantize_int8_generic_kernel(const float* __restrict__ x, const __nv_bf
     const float4 f = *reinterpret_cast<const float4*>(row_base + c);
     ss = fmaf(f.x, f.x, fmaf(f.y, f.y, fmaf(f.z, f.z, fmaf(f.w, f.w, ss))));
   }
-  const float inv = rsqrtf(block_reduce_sum<k_warps>(ss, warp_red, warp, lane) * (1.0f / float(hidden)) + eps);
+  const float inv = rsqrtf(kernels::block_reduce_sum<k_block_threads>(ss, warp_red) * (1.0f / float(hidden)) + eps);
   float* smem_rot = scratch + local_hw * linear::k_convrot_group16_smem_stride;
 
   float peak = 0.0f;
@@ -174,7 +150,7 @@ rms_norm_quantize_int8_generic_kernel(const float* __restrict__ x, const __nv_bf
       for (int j = 0; j < 16; ++j) peak = fmaxf(peak, fabsf(v[j]));
     }
   }
-  const float top = fmaxf(block_reduce_max<k_warps>(peak, warp_red, warp, lane), 1e-30f), inv_s = 127.0f / top;
+  const float top = fmaxf(kernels::block_reduce_max<k_block_threads>(peak, warp_red), 1e-30f), inv_s = 127.0f / top;
   if (tid == 0) scale[row] = top / 127.0f;
 
   for (int base_hw = 0; base_hw < num_hw; base_hw += k_hw) {
@@ -197,12 +173,12 @@ rms_norm_f32_to_bf16_kernel(const float* __restrict__ x, const __nv_bfloat16* __
   constexpr int k_warps = Hidden / 512;
   __shared__ float warp_red[k_warps];
 
-  const int row = int(blockIdx.x), tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31, col = tid * 16;
+  const int row = int(blockIdx.x), tid = int(threadIdx.x), col = tid * 16;
   const std::uint64_t pf = l2::policy<l2::Evict::first>(), pl = l2::policy<l2::Evict::last>();
 
   float v[16];
-  const float tot = block_reduce_sum<k_warps>(load16_ss<true>(x + std::size_t(row) * Hidden + col, pf, v),
-                                              warp_red, warp, lane);
+  const float tot =
+      kernels::block_reduce_sum<Hidden / 16>(load16_ss<true>(x + std::size_t(row) * Hidden + col, pf, v), warp_red);
   uint4 o0, o1;
   rms_scale16_bf16(v, weight + col, rsqrtf(tot * (1.0f / float(Hidden)) + eps), pl, o0, o1);
   __nv_bfloat16* row_out = out + std::size_t(row) * Hidden + col;
@@ -216,7 +192,7 @@ rms_norm_f32_to_bf16_generic_kernel(const float* __restrict__ x, const __nv_bflo
   constexpr int k_warps = 8;
   __shared__ float warp_red[k_warps];
 
-  const int row = int(blockIdx.x), tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+  const int row = int(blockIdx.x), tid = int(threadIdx.x);
   const std::uint64_t pf = l2::policy<l2::Evict::first>(), pl = l2::policy<l2::Evict::last>();
   const float* row_base = x + std::size_t(row) * hidden;
   __nv_bfloat16* out_base = out + std::size_t(row) * hidden;
@@ -226,7 +202,7 @@ rms_norm_f32_to_bf16_generic_kernel(const float* __restrict__ x, const __nv_bflo
     float tmp[16];
     ss += load16_ss<false>(row_base + col, pf, tmp);
   }
-  const float inv = rsqrtf(block_reduce_sum<k_warps>(ss, warp_red, warp, lane) * (1.0f / float(hidden)) + eps);
+  const float inv = rsqrtf(kernels::block_reduce_sum<k_block_threads>(ss, warp_red) * (1.0f / float(hidden)) + eps);
 
   for (int col = tid * 16; col < hidden; col += k_block_threads * 16) {
     float v[16];

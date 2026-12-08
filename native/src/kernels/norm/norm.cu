@@ -1,9 +1,11 @@
 #include "kernels/norm/norm.h"
 #include "kernels/norm/find_mod.cuh"
 
+#include "core/cast.cuh"
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/reduce.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -21,42 +23,6 @@ constexpr int vector_width = 8;
 struct Floats8 {
   float v[vector_width];
 };
-
-__device__ __forceinline__ float to_f32(float v) { return v; }
-__device__ __forceinline__ float to_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
-__device__ __forceinline__ float to_f32(__half v) { return __half2float(v); }
-
-template <class T>
-__device__ __forceinline__ T from_f32(float v) {
-  if constexpr (std::is_same_v<T, float>) return v;
-  else if constexpr (std::is_same_v<T, __nv_bfloat16>) return __float2bfloat16_rn(v);
-  else return __float2half_rn(v);
-}
-
-template <int Threads>
-__device__ __forceinline__ float block_reduce_sum_n(float val, float* shared) {
-  constexpr int n_warps = Threads / warp_size;
-  const int lane = threadIdx.x & 31;
-  const int wid = threadIdx.x >> 5;
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) val += __shfl_xor_sync(0xffffffffu, val, offset);
-  if (lane == 0) shared[wid] = val;
-  __syncthreads();
-  if (wid == 0) {
-    float total = (lane < n_warps) ? shared[lane] : 0.f;
-#pragma unroll
-    for (int offset = n_warps / 2; offset > 0; offset >>= 1) total += __shfl_xor_sync(0xffffffffu, total, offset);
-    if (lane == 0) shared[0] = total;
-  }
-  __syncthreads();
-  const float result = shared[0];
-  __syncthreads();
-  return result;
-}
-
-__device__ __forceinline__ float block_reduce_sum(float val, float* shared) {
-  return block_reduce_sum_n<block_threads>(val, shared);
-}
 
 __device__ __forceinline__ Floats8 unpack(uint4 raw) {
   Floats8 out;
@@ -292,7 +258,7 @@ row_norm_vec8_kernel(const uint4* x, const WeightT* __restrict__ weight, const W
 
   float mean = 0.f;
   if constexpr (CenterMean) {
-    mean = block_reduce_sum_n<Threads>(sum, shared) / float(cols);
+    mean = kernels::block_reduce_sum<Threads>(sum, shared) / float(cols);
 #pragma unroll
     for (int i = 0; i < VecsPerThread; ++i) {
       const int v = tid + i * Threads;
@@ -306,7 +272,7 @@ row_norm_vec8_kernel(const uint4* x, const WeightT* __restrict__ weight, const W
       }
     }
   }
-  const float inv = rsqrtf(block_reduce_sum_n<Threads>(ss, shared) / float(cols) + eps);
+  const float inv = rsqrtf(kernels::block_reduce_sum<Threads>(ss, shared) / float(cols) + eps);
 
 #pragma unroll
   for (int i = 0; i < VecsPerThread; ++i) {
@@ -342,7 +308,7 @@ row_norm_kernel(const ActT* x, const WeightT* __restrict__ weight, const WeightT
   if constexpr (CenterMean) {
     float sum = 0.f;
     for (int c = threadIdx.x; c < cols; c += block_threads) sum += to_f32(xr[c]);
-    mean = block_reduce_sum(sum, shared) / float(cols);
+    mean = kernels::block_reduce_sum<block_threads>(sum, shared) / float(cols);
   }
 
   float ss = 0.f;
@@ -350,7 +316,7 @@ row_norm_kernel(const ActT* x, const WeightT* __restrict__ weight, const WeightT
     const float d = to_f32(xr[c]) - mean;
     ss = fmaf(d, d, ss);
   }
-  const float inv = rsqrtf(block_reduce_sum(ss, shared) / float(cols) + eps);
+  const float inv = rsqrtf(kernels::block_reduce_sum<block_threads>(ss, shared) / float(cols) + eps);
 
   for (int c = threadIdx.x; c < cols; c += block_threads) {
     const float w = weight ? to_f32(weight[c]) : 1.f;
@@ -420,7 +386,7 @@ ada_norm_kernel(__nv_bfloat16* h, const __nv_bfloat16* __restrict__ res_y, const
   if constexpr (CenterMean) {
     float sum = 0.f;
     for (int c = threadIdx.x; c < cols; c += block_threads) sum += __bfloat162float(hr[c]);
-    mean = block_reduce_sum(sum, shared) / float(cols);
+    mean = kernels::block_reduce_sum<block_threads>(sum, shared) / float(cols);
   }
 
   float ss = 0.f;
@@ -428,7 +394,7 @@ ada_norm_kernel(__nv_bfloat16* h, const __nv_bfloat16* __restrict__ res_y, const
     const float d = __bfloat162float(hr[c]) - mean;
     ss = fmaf(d, d, ss);
   }
-  const float inv = rsqrtf(block_reduce_sum(ss, shared) / float(cols) + eps);
+  const float inv = rsqrtf(kernels::block_reduce_sum<block_threads>(ss, shared) / float(cols) + eps);
   const float* row_shift = shift ? (shift + mod_off) : nullptr;
   const float* row_scale = scale ? (scale + mod_off) : nullptr;
 
