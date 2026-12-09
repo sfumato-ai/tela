@@ -6,8 +6,10 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
+#include "models/common/blob_store.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/h3/audio_vae.h"
+#include "models/h3/cache.h"
 #include "models/h3/image_vae.h"
 #include "models/h3/prompt_format.h"
 #include "models/h3/video_vae.h"
@@ -165,6 +167,7 @@ const char* vae_dec_label(vae::DecodePrecision prec) {
 struct Codecs::Impl {
   CodecPaths paths;
   fs::path tokenizer_dir;
+  BlobStore prompt_store;
   std::atomic<std::size_t> vram_budget{0};
   std::atomic<bool> is_preload_codecs{false};
   std::atomic<int> encode_overlap_count{0};
@@ -203,6 +206,7 @@ struct Codecs::Impl {
   explicit Impl(const CodecPaths& p)
       : paths(p),
         tokenizer_dir(find_tokenizer(p)),
+        prompt_store(p.prompt_dir, k_prompt_blob_version),
         vram_budget(p.vram_budget.value_or(parse::default_vram_budget_bytes())),
         is_preload_codecs(p.is_preload_codecs.value_or(parse::default_preload_codecs())) {
     std::error_code ec;
@@ -419,6 +423,34 @@ struct Codecs::Impl {
     if (!paths.audio_vae.empty() && fs::exists(paths.audio_vae)) ensure_audio();
   }
 
+  template <class RunLive>
+  Prompt encode_prompt_cached(bool use_cache, std::string_view picture_label,
+                              std::span<const text_encoder::Picture> sheets,
+                              const text_encoder::Clip& clip, RunLive&& run_live) {
+    const bool use_disk = use_cache && !clip.capture_saliency && prompt_store.enabled();
+    std::string key;
+    if (use_disk) {
+      key = prompt_blob_key({
+          .text_encoder = paths.text_encoder,
+          .tokenizer_dir = tokenizer_dir,
+          .plato_key = paths.plato_key,
+          .text_precision = paths.text_precision,
+          .picture_label = picture_label,
+          .sheets = sheets,
+          .clip = &clip,
+      });
+      std::vector<std::byte> blob;
+      Prompt hit;
+      if (prompt_store.load(key, blob) && unpack_prompt(blob, hit)) {
+        log("text_encoder", "prompt_cache=hit");
+        return hit;
+      }
+    }
+    Prompt out = run_live();
+    if (use_disk) prompt_store.store(key, pack_prompt(out));
+    return out;
+  }
+
   void apply_budget(std::size_t budget, bool preload) {
     cancel_and_drain();
     {
@@ -568,12 +600,13 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
                              bool use_prefix_cache, const GazeSet* gazes, bool capture_saliency,
                              std::string_view picture_label, const KeyframeInputs* keyframes, int window_index) {
 
-  const bool overlapped = impl_->encode_overlap_count.load(std::memory_order_acquire) > 0;
-  if (!overlapped) arena.release();
-  cudaStream_t run_stream = overlapped ? impl_->ensure_prompt_stream() : stream;
-
   const std::vector<h3_picture> pics = checked_sheets(in, g, "encode_prompt");
   const std::vector<h3_video> guides = checked_guides(in, g, "encode_prompt");
+  auto acquire_run_stream = [&] {
+    const bool overlapped = impl_->encode_overlap_count.load(std::memory_order_acquire) > 0;
+    if (!overlapped) arena.release();
+    return overlapped ? impl_->ensure_prompt_stream() : stream;
+  };
   if (g.is_remake) {
     text_encoder::Clip clip;
     clip.prompt = in.prompt;
@@ -585,12 +618,15 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     for (int rm = 0; rm < g.visual_refmod_count; ++rm) pic_indices.push_back(int(pics.size()) + rm + 1);
     const int prompt_frames = g.guides.empty() ? g.frames : g.guides[0].frames;
     clip.prefix_segments = remake_prefix_segments(prompt_frames, pic_indices, include_video);
-    log("text_encoder", "mode=remake_text_only");
-    text_encoder::Encoder& enc = impl_->ensure_text();
-    text_encoder::Batch batch =
-        model::prompt_format::encode(enc, std::span<const text_encoder::Picture>{}, std::span(&clip, 1), std::nullopt,
-                                     run_stream, false, picture_label);
-    return Prompt{std::move(batch.prompts[0].states), std::move(batch.prompts[0].tags)};
+    return impl_->encode_prompt_cached(use_prefix_cache, picture_label, {}, clip, [&] {
+      cudaStream_t run_stream = acquire_run_stream();
+      log("text_encoder", "mode=remake_text_only");
+      text_encoder::Encoder& enc = impl_->ensure_text();
+      text_encoder::Batch batch =
+          model::prompt_format::encode(enc, std::span<const text_encoder::Picture>{}, std::span(&clip, 1), std::nullopt,
+                                       run_stream, false, picture_label);
+      return Prompt{std::move(batch.prompts[0].states), std::move(batch.prompts[0].tags)};
+    });
   }
   std::vector<Impl::PrefixSheet> fitted;
   fitted.reserve(pics.size() + (g.has_first_frame ? 1 : 0) + (g.has_last_frame ? 1 : 0));
@@ -669,42 +705,46 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     }
   }
 
-  const bool is_prefix_hit = use_prefix_cache && impl_->prefix && impl_->prefix_sheets == fitted && impl_->prefix_vkeep == cur_vkeep && impl_->prefix_picture_label == picture_label;
-  std::optional<text_encoder::Prefix> cached;
-  if (is_prefix_hit) {
-    cached = std::move(*impl_->prefix);
-    impl_->prefix.reset();
-  }
-  log("text_encoder", std::string("prefix=") + (is_prefix_hit ? "hit" : "miss"));
-
   std::vector<text_encoder::Picture> sheet_pics;
   sheet_pics.reserve(fitted.size());
   for (std::size_t i = 0; i < fitted.size(); ++i)
     sheet_pics.push_back({fitted[i].rgb.data(), fitted[i].height, fitted[i].width,
                           gazes ? cur_vkeep[i] : std::vector<std::uint8_t>{}, fitted[i].label_index});
 
-  text_encoder::Encoder& enc = impl_->ensure_text();
-  text_encoder::Batch batch = model::prompt_format::encode(enc, sheet_pics, std::span(&clip, 1), std::move(cached),
-                                                           run_stream, use_prefix_cache, picture_label);
-  if (use_prefix_cache && !batch.prefix.kv.empty()) {
-    impl_->prefix = std::move(batch.prefix);
-    impl_->prefix_sheets = std::move(fitted);
-    impl_->prefix_vkeep = std::move(cur_vkeep);
-    impl_->prefix_picture_label = std::string(picture_label);
-  }
+  return impl_->encode_prompt_cached(use_prefix_cache, picture_label, sheet_pics, clip, [&] {
+    cudaStream_t run_stream = acquire_run_stream();
+    const bool is_prefix_hit = use_prefix_cache && impl_->prefix && impl_->prefix_sheets == fitted &&
+                               impl_->prefix_vkeep == cur_vkeep && impl_->prefix_picture_label == picture_label;
+    std::optional<text_encoder::Prefix> cached;
+    if (is_prefix_hit) {
+      cached = std::move(*impl_->prefix);
+      impl_->prefix.reset();
+    }
+    log("text_encoder", std::string("prefix=") + (is_prefix_hit ? "hit" : "miss"));
 
-  Prompt out;
-  out.states = std::move(batch.prompts[0].states);
-  out.tags = std::move(batch.prompts[0].tags);
-  out.keep = std::move(batch.prompts[0].keep);
-  if (capture_saliency) {
-    out.attn_l24 = std::move(batch.prompts[0].attn_l24);
-    out.attn_l40 = std::move(batch.prompts[0].attn_l40);
-    out.vision_rows = std::move(batch.prompts[0].vision_rows);
-    out.sheet_vision_count = batch.prompts[0].sheet_vision_count;
-    out.guide_blocks = (clip.videos.size() == 1) ? int((clip.videos[0].frames.size() + 1) / 2) : 0;
-  }
-  return out;
+    text_encoder::Encoder& enc = impl_->ensure_text();
+    text_encoder::Batch batch = model::prompt_format::encode(enc, sheet_pics, std::span(&clip, 1), std::move(cached),
+                                                             run_stream, use_prefix_cache, picture_label);
+    if (use_prefix_cache && !batch.prefix.kv.empty()) {
+      impl_->prefix = std::move(batch.prefix);
+      impl_->prefix_sheets = std::move(fitted);
+      impl_->prefix_vkeep = std::move(cur_vkeep);
+      impl_->prefix_picture_label = std::string(picture_label);
+    }
+
+    Prompt out;
+    out.states = std::move(batch.prompts[0].states);
+    out.tags = std::move(batch.prompts[0].tags);
+    out.keep = std::move(batch.prompts[0].keep);
+    if (capture_saliency) {
+      out.attn_l24 = std::move(batch.prompts[0].attn_l24);
+      out.attn_l40 = std::move(batch.prompts[0].attn_l40);
+      out.vision_rows = std::move(batch.prompts[0].vision_rows);
+      out.sheet_vision_count = batch.prompts[0].sheet_vision_count;
+      out.guide_blocks = (clip.videos.size() == 1) ? int((clip.videos[0].frames.size() + 1) / 2) : 0;
+    }
+    return out;
+  });
 }
 
 std::vector<Sheet> Codecs::encode_sheets(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream) {

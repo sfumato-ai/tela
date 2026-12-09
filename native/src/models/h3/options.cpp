@@ -552,6 +552,7 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
       .vram_budget = o.vram_budget_bytes,
       .is_preload_codecs = o.is_preload_codecs,
       .spill_dir = o.spill_dir,
+      .prompt_dir = refmod_only ? std::filesystem::path{} : (parse::default_cache_dir() / "prompts"),
   };
 }
 

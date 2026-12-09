@@ -10,7 +10,9 @@
 #include <chrono>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <future>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -41,6 +43,28 @@ void hash_bulk(Sha256& out, const void* data, std::size_t bytes) {
 }
 
 std::size_t picture_bytes(int width, int height) { return std::size_t(width) * height * 3; }
+
+void hash_file_stamp(Sha256& out, const std::filesystem::path& path) {
+  out.update_len_str(path.filename().string());
+  std::error_code ec;
+  const bool exists = !path.empty() && std::filesystem::is_regular_file(path, ec) && !ec;
+  out.update_val(std::uint8_t(exists ? 1 : 0));
+  if (!exists) return;
+  const std::uint64_t bytes = std::filesystem::file_size(path, ec);
+  out.update_val(ec ? std::uint64_t(0) : bytes);
+  ec.clear();
+  const auto mtime = std::filesystem::last_write_time(path, ec);
+  const std::int64_t ticks = ec ? std::int64_t(0) : static_cast<std::int64_t>(mtime.time_since_epoch().count());
+  out.update_val(ticks);
+}
+
+void hash_picture(Sha256& out, const text_encoder::Picture& pic) {
+  out.update_val(pic.h).update_val(pic.w).update_val(pic.label_index).update_val(pic.vision_keep.size());
+  if (!pic.vision_keep.empty()) out.update(pic.vision_keep.data(), pic.vision_keep.size());
+  const std::size_t bytes = (pic.rgb && pic.h > 0 && pic.w > 0) ? picture_bytes(pic.w, pic.h) : 0;
+  out.update_val(bytes);
+  if (bytes > 0) hash_bulk(out, pic.rgb, bytes);
+}
 
 }
 
@@ -280,6 +304,87 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
   if (run_overlap) line += " overlap=on";
   log("cache", line);
   return {encoded_, is_hit, piece_ms[prompt], piece_ms[sheet], piece_ms[guide], piece_ms[sound], piece_ms[keyframes]};
+}
+
+std::string prompt_blob_key(const PromptKeyInputs& in) {
+  Sha256 h;
+  h.update_len_str(in.version);
+  hash_file_stamp(h, in.text_encoder);
+  hash_file_stamp(h, in.tokenizer_dir.empty() ? std::filesystem::path{} : in.tokenizer_dir / "vocab.json");
+  hash_file_stamp(h, in.tokenizer_dir.empty() ? std::filesystem::path{} : in.tokenizer_dir / "merges.txt");
+  h.update_val(static_cast<std::uint8_t>(in.text_precision));
+  hash_file_stamp(h, in.plato_key);
+  h.update_len_str(in.picture_label);
+  h.update_val(in.sheets.size());
+  for (const text_encoder::Picture& pic : in.sheets) hash_picture(h, pic);
+  if (in.clip) {
+    const text_encoder::Clip& clip = *in.clip;
+    h.update_len_str(clip.prompt).update_val(clip.standalone_audio_count).update_val(clip.prefix_segments.size());
+    for (const std::string& seg : clip.prefix_segments) h.update_len_str(seg);
+    h.update_val(clip.videos.size());
+    for (const text_encoder::Video& v : clip.videos) {
+      h.update_val(std::uint8_t(v.has_soundtrack ? 1 : 0))
+       .update_val(v.label_index).update_val(v.audio_label_index).update_val(v.vision_keep.size());
+      if (!v.vision_keep.empty()) h.update(v.vision_keep.data(), v.vision_keep.size());
+      h.update_val(v.frames.size());
+      for (const text_encoder::Picture& frame : v.frames) hash_picture(h, frame);
+    }
+  }
+  return h.hex();
+}
+
+std::vector<std::byte> pack_prompt(const Prompt& prompt) {
+  const std::uint64_t state_count = prompt.states.size();
+  const std::uint64_t tag_bytes = prompt.tags.size();
+  const std::uint64_t keep_bytes = prompt.keep.size();
+  const std::size_t state_bytes = prompt.states.size() * sizeof(__nv_bfloat16);
+  std::vector<std::byte> out(24 + state_bytes + prompt.tags.size() + prompt.keep.size());
+  std::memcpy(out.data(), &state_count, 8);
+  std::memcpy(out.data() + 8, &tag_bytes, 8);
+  std::memcpy(out.data() + 16, &keep_bytes, 8);
+  std::size_t off = 24;
+  if (state_bytes > 0) {
+    std::memcpy(out.data() + off, prompt.states.data(), state_bytes);
+    off += state_bytes;
+  }
+  if (!prompt.tags.empty()) {
+    std::memcpy(out.data() + off, prompt.tags.data(), prompt.tags.size());
+    off += prompt.tags.size();
+  }
+  if (!prompt.keep.empty()) std::memcpy(out.data() + off, prompt.keep.data(), prompt.keep.size());
+  return out;
+}
+
+bool unpack_prompt(std::span<const std::byte> blob, Prompt& out) {
+  if (blob.size() < 24) return false;
+  std::uint64_t state_count = 0, tag_bytes = 0, keep_bytes = 0;
+  std::memcpy(&state_count, blob.data(), 8);
+  std::memcpy(&tag_bytes, blob.data() + 8, 8);
+  std::memcpy(&keep_bytes, blob.data() + 16, 8);
+  constexpr std::uint64_t k_dim = static_cast<std::uint64_t>(model::text_dim);
+  if (tag_bytes > std::numeric_limits<std::uint64_t>::max() / k_dim || state_count != tag_bytes * k_dim) return false;
+  if (keep_bytes != 0 && keep_bytes < tag_bytes) return false;
+  if (state_count > std::numeric_limits<std::uint64_t>::max() / sizeof(__nv_bfloat16)) return false;
+  const std::uint64_t state_bytes = state_count * sizeof(__nv_bfloat16);
+  if (blob.size() - 24 < state_bytes || blob.size() - 24 - state_bytes < tag_bytes ||
+      blob.size() - 24 - state_bytes - tag_bytes != keep_bytes)
+    return false;
+  Prompt parsed;
+  parsed.states.resize(static_cast<std::size_t>(state_count));
+  parsed.tags.resize(static_cast<std::size_t>(tag_bytes));
+  parsed.keep.resize(static_cast<std::size_t>(keep_bytes));
+  std::size_t off = 24;
+  if (state_bytes > 0) {
+    std::memcpy(parsed.states.data(), blob.data() + off, static_cast<std::size_t>(state_bytes));
+    off += static_cast<std::size_t>(state_bytes);
+  }
+  if (tag_bytes > 0) {
+    std::memcpy(parsed.tags.data(), blob.data() + off, static_cast<std::size_t>(tag_bytes));
+    off += static_cast<std::size_t>(tag_bytes);
+  }
+  if (keep_bytes > 0) std::memcpy(parsed.keep.data(), blob.data() + off, static_cast<std::size_t>(keep_bytes));
+  out = std::move(parsed);
+  return true;
 }
 
 }

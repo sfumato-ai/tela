@@ -201,6 +201,7 @@ target_link_libraries(h3_vram PUBLIC h3_core CUDA::cudart)
 h3_apply_warnings(h3_vram)
 
 add_library(h3_common STATIC
+  src/models/common/blob_store.cpp
   src/models/common/graph.cpp
   src/models/common/horizon_basis.cu
   src/models/common/plato_key.cpp
@@ -532,6 +533,7 @@ if(H3_TESTS)
   h3_add_test(cpu layout_regroup tests/cpu/layout_regroup.cpp h3_dit)
   h3_add_test(cpu lora_kohya tests/cpu/lora_kohya.cpp h3_lora h3_dit)
   h3_add_test(cpu model_anyflow2 tests/cpu/model_anyflow2.cpp h3_dit h3_engine)
+  h3_add_test(cpu model_blob_store tests/cpu/model_blob_store.cpp h3_common h3_h3_pipeline)
   h3_add_test(cpu model_linears tests/cpu/model_linears.cpp h3_dit)
   h3_add_test(cpu model_modulation tests/cpu/model_modulation.cpp h3_dit h3_engine)
   h3_add_test(cpu model_nvfp4_cache tests/cpu/model_nvfp4_cache.cpp h3_dit h3_engine)

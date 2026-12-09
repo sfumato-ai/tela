@@ -3,10 +3,14 @@
 #include "models/h3/stages.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace h3::engine {
@@ -66,5 +70,22 @@ class Cache {
   Encoded encoded_;
   std::array<std::optional<Digest>, piece_count> keys_;
 };
+
+inline constexpr std::uint32_t k_prompt_blob_version = 1;
+
+struct PromptKeyInputs {
+  std::string_view version = H3_VERSION;
+  std::filesystem::path text_encoder;
+  std::filesystem::path tokenizer_dir;
+  std::filesystem::path plato_key;
+  text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;
+  std::string_view picture_label;
+  std::span<const text_encoder::Picture> sheets;
+  const text_encoder::Clip* clip = nullptr;
+};
+
+std::string prompt_blob_key(const PromptKeyInputs& inputs);
+std::vector<std::byte> pack_prompt(const Prompt& prompt);
+bool unpack_prompt(std::span<const std::byte> blob, Prompt& out);
 
 }
