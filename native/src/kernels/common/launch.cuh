@@ -48,6 +48,8 @@ inline int device_sm_count(int dev = -1) { return device_attr<cudaDevAttrMultiPr
 
 inline int device_smem_per_sm(int dev = -1) { return device_attr<cudaDevAttrMaxSharedMemoryPerMultiprocessor>(dev); }
 
+inline int device_smem_per_block_optin(int dev = -1) { return device_attr<cudaDevAttrMaxSharedMemoryPerBlockOptin>(dev); }
+
 inline int device_cc(int dev = -1) {
   if (dev < 0) CUDA_CHECK(cudaGetDevice(&dev));
   return device_attr<cudaDevAttrComputeCapabilityMajor>(dev) * 10 + device_attr<cudaDevAttrComputeCapabilityMinor>(dev);

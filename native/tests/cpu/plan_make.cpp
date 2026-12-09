@@ -1,9 +1,13 @@
 #include "check.h"
 #include "core/math.h"
 #include "core/safetensors.h"
+#include "kernels/attn/attn.h"
+#include "kernels/attn/phases.h"
+#include "kernels/attn/spark/reblock.h"
 #include "models/h3/request.h"
 #include "models/h3/stages.h"
 #include "plan/plan.h"
+#include "reblock_probe.h"
 
 #include <nlohmann/json.hpp>
 
@@ -184,11 +188,100 @@ void test_spark_state_bytes() {
   }
 }
 
+void test_reblock_smem_caps() {
+  check::require(attn::reblock_max_node_rows_for_smem(0, false) == 0, "0 smem -> 0 rows");
+  check::require(attn::reblock_max_node_rows_for_smem(32 * 1024, false) == 0, "32 KiB smem -> 0 rows");
+  check::require(attn::reblock_max_node_rows_for_smem(39236, false) == 0, "fixed-overhead smem -> 0 rows");
+  check::require(attn::reblock_max_node_rows_for_smem(48 * 1024, false) == 1920, "48 KiB smem -> 1920 rows");
+  check::require(attn::reblock_max_node_rows_for_smem(64 * 1024, false) == 5184, "64 KiB smem -> 5184 rows");
+  check::require(attn::reblock_max_node_rows_for_smem(99 * 1024, false) == 12352, "99 KiB smem -> 12352 rows");
+  check::require(attn::reblock_max_node_rows_for_smem(163 * 1024, false) == 25472, "163 KiB smem -> 25472 rows");
+  check::require(attn::reblock_max_node_rows_for_smem(227 * 1024, false) == 38528, "227 KiB smem -> 38528 rows");
+  check::require(attn::reblock_max_node_rows_for_smem(std::numeric_limits<std::size_t>::max(), false) ==
+                     attn::k_spark_max_rows,
+                 "SIZE_MAX smem clamps cleanly to k_spark_max_rows");
+  check::require(attn::reblock_max_node_rows_for_smem(99 * 1024, true) >= 4096,
+                 "99 KiB teacher mode fits at least 4096 rows");
+  check::require(!check::error_of([] { (void)attn::reblock_max_node_rows(-2, false); }).empty(),
+                 "reblock_max_node_rows rejects device < -1");
+}
+
+void test_plan_spark_range() {
+  plan::Settings spark;
+  spark.variant = plan::Variant::spark;
+  spark.warmup = 0.f;
+  spark.min_rows = 0;
+
+  auto make_lay = [](int sparse_rows, int extra_dense) {
+    plan::Layout lay;
+    lay.rows = sparse_rows + extra_dense;
+    lay.reusable_begin = lay.rows;
+    lay.segments = {{0, sparse_rows, true}};
+    if (extra_dense > 0) lay.segments.push_back({sparse_rows, lay.rows, false});
+    return lay;
+  };
+
+  for (const int rows : {197632, 197696, 220000, attn::k_spark_max_rows}) {
+    const plan::Layout lay = make_lay(rows, 0);
+    const plan::Position at{0, 6, 0, k_blocks, &lay};
+    check::require(!plan::is_dense_step(spark, at), "Spark must remain active at " + std::to_string(rows) + " rows");
+    check::require(plan::scratch_bytes(spark, lay, heads) > 0, "Spark scratch_bytes > 0 at " + std::to_string(rows));
+    check::require(plan::state_bytes(spark, lay, k_dims) > plan::dense_state_bytes(lay, heads),
+                   "Spark state_bytes includes spark tables at " + std::to_string(rows));
+  }
+
+  for (const plan::Layout& lay : {make_lay(attn::k_spark_min_sparse_rows - 1, 0),
+                                  make_lay(attn::k_spark_max_rows, 64),
+                                  make_lay(attn::k_spark_max_rows + 64, 0)}) {
+    const plan::Position at{0, 6, 0, k_blocks, &lay};
+    check::require(plan::is_dense_step(spark, at),
+                   "Spark must fall back to dense at rows=" + std::to_string(lay.rows));
+    check::require(plan::scratch_bytes(spark, lay, heads) == 0, "dense fallback needs zero spark scratch");
+    check::require(plan::state_bytes(spark, lay, k_dims) == plan::dense_state_bytes(lay, heads),
+                   "dense fallback needs only dense state");
+  }
+}
+
+void test_reblock_bytes_bounds() {
+  check::require(attn::reblock_bytes(0, heads) == 0, "reblock_bytes(0, h) == 0");
+  check::require(attn::reblock_bytes(-1, heads) == 0, "reblock_bytes(-1, h) == 0");
+  check::require(attn::reblock_bytes(2048, 0) == 0, "reblock_bytes(n, 0) == 0");
+  std::size_t prev = 0;
+  for (const int n : {1088, 16500, 40000, 83008, 197632, 197696, 220000, 491584, attn::k_spark_max_rows}) {
+    const std::size_t rb = attn::reblock_bytes(n, heads);
+    const std::size_t sb = attn::spark_bytes(n, heads);
+    check::require(rb > prev, "reblock_bytes strictly increases at n=" + std::to_string(n));
+    check::require(rb <= sb, "reblock_bytes <= spark_bytes at n=" + std::to_string(n));
+    check::require(attn::workspace_bytes(attn::Path::mma_int8, n, heads) >= rb,
+                   "workspace_bytes covers reblock_bytes at n=" + std::to_string(n));
+    prev = rb;
+  }
+}
+
+void test_hilbert_bits22_order() {
+  const std::vector<std::int32_t> samples = attn::hilbert_samples({1, 1, 2097216});
+  check::require(samples.size() == 32769, "hilbert_samples({1,1,2097216}) has 32769 entries");
+  check::require(samples.front() == 47,
+                 "hilbert_samples({1,1,2097216}).front() expected 47, got " + std::to_string(samples.front()));
+  check::require(samples.back() == 2097184,
+                 "hilbert_samples({1,1,2097216}).back() expected 2097184, got " + std::to_string(samples.back()));
+  check::require(!check::error_of([] { (void)attn::hilbert_samples({0, 1, 64}); }).empty(),
+                 "hilbert_samples rejects zero dim");
+  check::require(!check::error_of([] { (void)attn::hilbert_samples({1, 1, -5}); }).empty(),
+                 "hilbert_samples rejects negative dim");
+  check::require(!check::error_of([] { (void)attn::hilbert_samples({4096, 4096, 4096}); }).empty(),
+                 "hilbert_samples rejects int32 volume overflow");
+}
+
 }  // namespace
 
 int main() {
   return check::run("plan_make", [] {
     test_spark_state_bytes();
+    test_reblock_smem_caps();
+    test_plan_spark_range();
+    test_reblock_bytes_bounds();
+    test_hilbert_bits22_order();
     {
       plan::Layout lay;
       lay.rows = 1000, lay.reusable_begin = 500;

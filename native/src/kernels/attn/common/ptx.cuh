@@ -343,6 +343,7 @@ using h3::kernels::device_cc;
 using h3::kernels::device_has_fp4;
 using h3::kernels::device_has_fp8;
 using h3::kernels::device_sm_count;
+using h3::kernels::device_smem_per_block_optin;
 
 inline int wave_split(int base_ctas, int k_tiles, int sms, int ctas_per_sm, int max_splits, int min_tiles_per_split) {
   if (base_ctas <= 0 || sms <= 0 || ctas_per_sm <= 0 || max_splits <= 1) return 1;

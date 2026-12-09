@@ -15,8 +15,6 @@ namespace {
 using spark::Buffers;
 using spark::Dims;
 
-constexpr int max_tiles = 65535;
-
 Dims dims_of(int rows, int heads) {
   Dims dims;
   dims.rows = rows, dims.queries = rows, dims.heads = heads;
@@ -36,7 +34,7 @@ Dims validate(const Source& src, const SparkArgs& a) {
     throw std::runtime_error("run_spark: Input::qkv requires q_norm, k_norm, and rope");
   if (a.rows < 1 || a.heads < 1 || a.heads > 65535) throw std::runtime_error("run_spark: rows and heads must be positive");
   if (src.queries < 1 || src.queries > a.rows) throw std::runtime_error("run_spark: queries outside [1, rows]");
-  if (div_up(a.rows, tile) > max_tiles) throw std::runtime_error("run_spark: more rows than 16-bit key tile ids reach");
+  if (div_up(a.rows, tile) > k_spark_max_tiles) throw std::runtime_error("run_spark: more rows than 16-bit key tile ids reach");
   if (a.video_tokens < 1 || a.video_tokens > a.rows) throw std::runtime_error("run_spark: video_tokens outside [1, rows]");
   if (!(a.topk > 0.f && a.topk < 1.f)) throw std::runtime_error("run_spark: topk must be in (0, 1)");
   if (!a.query_permutation || !a.key_permutation) throw std::runtime_error("run_spark: the reblock permutations are required");

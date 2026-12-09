@@ -57,6 +57,7 @@ TESTS=(
   "test_kernels_linear_bf16 --fast"
   "test_kernels_flash --fast"
   "test_kernels_attn_quad_overflow --fast"
+  "test_kernels_attn_reblock_large --fast"
   "test_vae_dec_attn --fast"
   "test_head_group_attn --fast"
   "test_lora_lokr_branch"

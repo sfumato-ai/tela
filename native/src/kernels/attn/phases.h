@@ -12,6 +12,9 @@ namespace h3::attn {
 
 inline constexpr int k_head_dim = 128;
 inline constexpr int head_dim = k_head_dim;
+inline constexpr int k_spark_min_sparse_rows = 17 * tile;
+inline constexpr int k_spark_max_tiles = 65535;
+inline constexpr int k_spark_max_rows = k_spark_max_tiles * tile;
 
 enum class Input : std::uint8_t {
   qkv,

@@ -1,6 +1,7 @@
 #include "kernels/attn/attn.h"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/buffers.h"
+#include "kernels/attn/spark/reblock.h"
 
 #include "core/math.h"
 
@@ -38,9 +39,9 @@ Source source(const Args& args, int queries) {
 
 std::size_t workspace_bytes(Path path, int rows, int heads) {
   const std::size_t dense = dense_bytes(path, rows, heads);
-  return (path == Path::mma_int8 || path == Path::mma_fp8 || path == Path::mma_fp4)
-             ? std::max(dense, spark_bytes(rows, heads))
-             : dense;
+  if (path != Path::mma_int8 && path != Path::mma_fp8 && path != Path::mma_fp4) return dense;
+  const std::size_t rb = (rows >= k_spark_min_sparse_rows && rows <= k_spark_max_rows) ? reblock_bytes(rows, heads) : 0;
+  return std::max({dense, spark_bytes(rows, heads), rb});
 }
 
 void attend(const Args& args, const Plan& plan, cudaStream_t stream) {

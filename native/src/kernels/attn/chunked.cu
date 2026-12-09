@@ -858,7 +858,7 @@ std::size_t spark_workspace_bytes(int rows, int sparse_rows, int heads, bool una
   const std::size_t inv_bytes = 2 * round_up(std::size_t(heads) * rows * sizeof(std::int32_t), 256);
   const std::size_t odd_total = round_up(b0.bytes, 256) + inv_bytes;
 
-  const std::size_t rb_bytes = sparse_rows >= 17 * tile ? round_up(reblock_bytes(sparse_rows, heads), 256) : 0;
+  const std::size_t rb_bytes = sparse_rows >= k_spark_min_sparse_rows ? round_up(reblock_bytes(sparse_rows, heads), 256) : 0;
   const std::size_t vt_off = reinterpret_cast<std::uintptr_t>(b0.v_t);
   const std::size_t even_q_off = std::max(rb_bytes, vt_off);
   const int sample_cnt = std::max(1, sparse_rows / tile);
@@ -1007,7 +1007,7 @@ SparkCtx spark_begin(Path path, int rows, int queries, int heads, int video_toke
       CUDA_CHECK(cudaGetLastError());
     }
   } else {
-    const std::size_t rb_bytes = video_tokens >= 17 * tile ? round_up(reblock_bytes(video_tokens, heads), 256) : 0;
+    const std::size_t rb_bytes = video_tokens >= k_spark_min_sparse_rows ? round_up(reblock_bytes(video_tokens, heads), 256) : 0;
     const std::size_t vt_off = reinterpret_cast<std::uintptr_t>(ctx.b.v_t) - reinterpret_cast<std::uintptr_t>(workspace);
     char* p = static_cast<char*>(workspace) + std::max(rb_bytes, vt_off);
     ctx.q_eng = reinterpret_cast<std::int8_t*>(p);
