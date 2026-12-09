@@ -109,7 +109,6 @@ class RelayFlashVae {
   void clear_graph_cache() noexcept { graph_cache_.clear(); }
 
  private:
-  void check_cancelled() const;
   void ensure_state(int h_lat, int w_lat, int h_in, int w_in, int out_h, int out_w, bool need_f32_out,
                     cudaStream_t stream);
   void run_prepare_condition(const __nv_bfloat16* z0_hwc_dev, int cond_slot, int h_lat, int w_lat, cudaStream_t stream);

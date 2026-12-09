@@ -47,10 +47,6 @@ nn::Linear make_block_linear(const std::byte* base, const LinearOffsets& off, in
 
 RelayDit::~RelayDit() noexcept { release_vram(); }
 
-void RelayDit::check_cancelled() const {
-  if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) throw std::runtime_error("cancelled");
-}
-
 void RelayDit::free_vram(cudaStream_t stream) {
   gpu::DeviceGuard dg(device_);
   clear_graph_cache();
@@ -94,17 +90,21 @@ void RelayDit::ensure_restored(cudaStream_t stream) {
   heap_.restore(stream);
   for (int i = 0; i < resident_blocks_; ++i) {
     const BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
-    if (blk.needs_f16_cast) {
-      detail::cast_block_f16_ranges(blk, reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset, stream);
+    if (!blk.f16_ranges.empty()) {
+      quant::cast_f16_ranges(blk.f16_ranges, reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset, stream);
     }
   }
   if (resident_blocks_ < arch_.depth) {
     heap_.pin_host_tail(blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset);
-    detail::build_ring_pieces(heap_, blocks_, resident_blocks_, ring_pieces_);
+    quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
     ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
   }
-  weights_hash_ = detail::hash_weights(arch_, reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
-                                       heap_.base_address(), resident_blocks_);
+  weights_hash_ = quant::hash_weights_fnv1a({static_cast<std::uint64_t>(arch_.depth),
+                                             static_cast<std::uint64_t>(arch_.dim),
+                                             static_cast<std::uint64_t>(arch_.ffn_dim),
+                                             static_cast<std::uint64_t>(arch_.weight_format),
+                                             reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
+                                             heap_.base_address(), static_cast<std::uint64_t>(resident_blocks_)});
 }
 
 void RelayDit::ensure_rope(int k_frames, int hp, int wp, cudaStream_t stream) {
@@ -409,7 +409,7 @@ void RelayDit::run_chunk(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw
   }
 
   for (int i = 0; i < arch_.depth; ++i) {
-    if (!all_resident) check_cancelled();
+    if (!all_resident) throw_if_cancelled(cancel_flag_);
     const BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
     float* mod_ptr = mod_staging_dev_ + std::size_t(i) * mod_stride;
 
@@ -418,8 +418,8 @@ void RelayDit::run_chunk(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw
     } else {
       auto guard = ring->lease(i - resident_blocks_);
       const std::byte* slot_ptr = guard.ptr;
-      if (blk.needs_f16_cast) {
-        detail::cast_block_f16_ranges(blk, const_cast<std::byte*>(slot_ptr), stream);
+      if (!blk.f16_ranges.empty()) {
+        quant::cast_f16_ranges(blk.f16_ranges, const_cast<std::byte*>(slot_ptr), stream);
       }
       ops::stage_wan_block_mod(e0_dev_, reinterpret_cast<const __nv_bfloat16*>(slot_ptr + blk.modulation), mod_ptr, d,
                                stream);
@@ -596,7 +596,7 @@ void RelayDit::forward(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw_d
   }
 
   for (int start = 0; start < k_frames; start += chunk) {
-    check_cancelled();
+    throw_if_cancelled(cancel_flag_);
     const int end = std::min(start + chunk, k_frames);
     const int fc = end - start;
     const norm::Range r0{0, fc * hp * wp, 0};

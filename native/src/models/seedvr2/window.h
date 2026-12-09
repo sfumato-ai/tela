@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -45,6 +47,10 @@ struct TemporalChunk {
   bool operator==(const TemporalChunk&) const = default;
 };
 
+struct TileRange {
+  int y0 = 0, y1 = 0, x0 = 0, x1 = 0;
+};
+
 int round_half_to_even(double v) noexcept;
 std::pair<int, int> pad_spatial_dims(int h, int w, int factor = 16) noexcept;
 int pad_temporal_frames(int frames) noexcept;
@@ -54,5 +60,12 @@ WindowPlan build_window_plan(int t, int h, int w, int txt_len, bool shifted);
 
 std::vector<TemporalChunk> make_temporal_chunks(int t_lat, int batch_frames, int overlap, int& effective_overlap);
 std::vector<float> hann_crossfade_weights(int fade);
+
+std::vector<TileRange> build_tile_ranges(int h, int w, int ti_h, int ti_w, int ov_h, int ov_w);
+std::vector<TileRange> pick_auto_tile_grid(int h, int w, int ov, int align, std::size_t budget_bytes,
+                                           const std::function<std::size_t(int, int)>& measure_tile_bytes);
+void accumulate_tile_weights(int tile_h, int tile_w, int ys, int xs, bool has_top, bool has_bottom, bool has_left,
+                             bool has_right, int full_w, int blend_ov, std::vector<float>& wh, std::vector<float>& ww,
+                             std::vector<float>& weight_acc);
 
 }

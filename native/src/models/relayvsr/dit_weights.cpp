@@ -7,13 +7,11 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
-#include "kernels/norm/norm.h"
 #include "models/common/quantize.h"
 #include "models/common/vram.h"
 #include "models/relayvsr/schedule.h"
 
 #include <algorithm>
-#include <cstring>
 #include <format>
 #include <stdexcept>
 #include <string>
@@ -24,26 +22,11 @@ namespace {
 
 constexpr std::size_t k_align = 256;
 
-void read_tensor_bytes(const Safetensors& st, const std::string& key, void* dst, std::size_t expected_bytes) {
-  const TensorView& tv = st.at(key);
-  if (tv.bytes != expected_bytes) throw std::runtime_error("relayvsr dit: byte size mismatch on " + key);
-  const ByteSource src = st.slice(tv);
-  if (src.file) src.file->read_cached(src.offset_bytes, dst, src.bytes);
-  else std::memcpy(dst, tv.data, src.bytes);
-}
-
-std::size_t advance_off(std::size_t& cur, std::size_t bytes) noexcept {
-  cur = round_up(cur, k_align);
-  const std::size_t off = cur;
-  cur += bytes;
-  return off;
-}
-
 void layout_linear(int rows, int cols, bool is_i8, std::size_t& cur, LinearOffsets& out) {
   const std::size_t w_elem = is_i8 ? sizeof(std::int8_t) : sizeof(__nv_bfloat16);
-  out.w = advance_off(cur, std::size_t(rows) * cols * w_elem);
-  if (is_i8) out.scale = advance_off(cur, std::size_t(rows) * sizeof(float));
-  out.bias = advance_off(cur, std::size_t(rows) * sizeof(__nv_bfloat16));
+  out.w = quant::advance_offset(cur, std::size_t(rows) * cols * w_elem, k_align);
+  if (is_i8) out.scale = quant::advance_offset(cur, std::size_t(rows) * sizeof(float), k_align);
+  out.bias = quant::advance_offset(cur, std::size_t(rows) * sizeof(__nv_bfloat16), k_align);
 }
 
 void layout_block(const ArchConfig& arch, BlockLayout& blk) {
@@ -51,13 +34,13 @@ void layout_block(const ArchConfig& arch, BlockLayout& blk) {
   const std::size_t d_bf16 = std::size_t(arch.dim) * sizeof(__nv_bfloat16);
   std::size_t cur = 0;
 
-  blk.modulation = advance_off(cur, std::size_t(6) * d_bf16);
-  blk.sa_norm_q = advance_off(cur, d_bf16);
-  blk.sa_norm_k = advance_off(cur, d_bf16);
-  blk.ca_norm_q = advance_off(cur, d_bf16);
-  blk.ca_norm_k = advance_off(cur, d_bf16);
-  blk.norm3_w = advance_off(cur, d_bf16);
-  blk.norm3_b = advance_off(cur, d_bf16);
+  blk.modulation = quant::advance_offset(cur, std::size_t(6) * d_bf16, k_align);
+  blk.sa_norm_q = quant::advance_offset(cur, d_bf16, k_align);
+  blk.sa_norm_k = quant::advance_offset(cur, d_bf16, k_align);
+  blk.ca_norm_q = quant::advance_offset(cur, d_bf16, k_align);
+  blk.ca_norm_k = quant::advance_offset(cur, d_bf16, k_align);
+  blk.norm3_w = quant::advance_offset(cur, d_bf16, k_align);
+  blk.norm3_b = quant::advance_offset(cur, d_bf16, k_align);
 
   layout_linear(arch.dim, arch.dim, is_i8, cur, blk.sa_q);
   layout_linear(arch.dim, arch.dim, is_i8, cur, blk.sa_k);
@@ -71,12 +54,6 @@ void layout_block(const ArchConfig& arch, BlockLayout& blk) {
   layout_linear(arch.dim, arch.ffn_dim, is_i8, cur, blk.ffn2);
 
   blk.bytes = round_up(cur, k_align);
-}
-
-void push_f16_range(BlockLayout& blk, std::size_t off, std::size_t elems) {
-  H3_CHECK(blk.f16_range_count < int(blk.f16_ranges.size()), "relayvsr dit: f16_ranges overflow");
-  blk.f16_ranges[static_cast<std::size_t>(blk.f16_range_count++)] = {off, elems};
-  blk.needs_f16_cast = true;
 }
 
 struct BlockLinearRef {
@@ -126,27 +103,8 @@ void queue_block_resident(const Safetensors& st, const ArchConfig& arch, const s
   pack_block_small_bf16(arch, bp, blk, stage_bf16);
 
   for (const BlockLinearRef& lr : block_linears(arch, blk)) {
-    const std::string stem = bp + lr.stem;
-    const std::string w_key = stem + ".weight";
-    const TensorView& tv = st.at(w_key);
-    const std::size_t elems = std::size_t(lr.rows) * lr.cols;
-    if (arch.weight_format == linear::Format::int8) {
-      if (tv.bytes != elems) throw std::runtime_error("relayvsr dit: byte size mismatch on " + w_key);
-      copies.push_back({dst_dev + lr.off.w, st.slice(tv)});
-      auto* sc =
-          reinterpret_cast<float*>(small.alloc_patch(dst_dev + lr.off.scale, std::size_t(lr.rows) * sizeof(float)));
-      quant::read_int8_row_scales(st, stem, lr.rows, sc);
-    } else if (tv.dtype == Dtype::f16) {
-      if (tv.bytes != elems * sizeof(__half)) throw std::runtime_error("relayvsr dit: byte size mismatch on " + w_key);
-      copies.push_back({dst_dev + lr.off.w, st.slice(tv)});
-      push_f16_range(blk, lr.off.w, elems);
-    } else if (tv.dtype == Dtype::bf16) {
-      if (tv.bytes != elems * sizeof(__nv_bfloat16))
-        throw std::runtime_error("relayvsr dit: byte size mismatch on " + w_key);
-      copies.push_back({dst_dev + lr.off.w, st.slice(tv)});
-    } else {
-      stage_bf16(w_key, lr.off.w, elems);
-    }
+    quant::queue_matrix_resident(st, bp + lr.stem, lr.rows, lr.cols, arch.weight_format, dst_dev, lr.off.w,
+                                 lr.off.scale, small, copies, blk.f16_ranges, "relayvsr dit");
   }
 }
 
@@ -160,76 +118,17 @@ void populate_block_unmapped(const std::shared_ptr<const Safetensors>& st_owner,
   pack_block_small_bf16(arch, bp, blk, write_bf16);
 
   for (const BlockLinearRef& lr : block_linears(arch, blk)) {
-    const std::string stem = bp + lr.stem;
-    const std::string w_key = stem + ".weight";
-    const TensorView& tv = st.at(w_key);
-    const ByteSource bs = st.slice(tv);
-    const std::size_t elems = std::size_t(lr.rows) * lr.cols;
-    if (arch.weight_format == linear::Format::int8) {
-      if (bs.file) {
-        heap.borrow_range(blk.heap_offset + lr.off.w, elems, {st_owner, bs.file}, bs.offset_bytes);
-      } else {
-        read_tensor_bytes(st, w_key, heap.host_mut_at(blk.heap_offset + lr.off.w, elems), elems);
-      }
-      auto* sc = reinterpret_cast<float*>(
-          heap.host_mut_at(blk.heap_offset + lr.off.scale, std::size_t(lr.rows) * sizeof(float)));
-      quant::read_int8_row_scales(st, stem, lr.rows, sc);
-    } else if (tv.dtype == Dtype::f16 && bs.file) {
-      heap.borrow_range(blk.heap_offset + lr.off.w, elems * sizeof(__half), {st_owner, bs.file}, bs.offset_bytes);
-      push_f16_range(blk, lr.off.w, elems);
-    } else if (tv.dtype == Dtype::bf16 && bs.file) {
-      heap.borrow_range(blk.heap_offset + lr.off.w, elems * sizeof(__nv_bfloat16), {st_owner, bs.file},
-                        bs.offset_bytes);
-    } else {
-      const std::size_t bytes = elems * sizeof(__nv_bfloat16);
-      read_into(st, w_key, reinterpret_cast<__nv_bfloat16*>(heap.host_mut_at(blk.heap_offset + lr.off.w, bytes)),
-                elems);
-    }
+    quant::populate_matrix_unmapped(st_owner, bp + lr.stem, lr.rows, lr.cols, arch.weight_format, heap,
+                                    blk.heap_offset, lr.off.w, lr.off.scale, blk.f16_ranges, "relayvsr dit");
   }
 }
 
-}
-
-namespace detail {
-
-void cast_block_f16_ranges(const BlockLayout& blk, std::byte* dev_base, cudaStream_t stream) {
-  if (!blk.needs_f16_cast) return;
-  for (int r = 0; r < blk.f16_range_count; ++r) {
-    const F16Range& rg = blk.f16_ranges[static_cast<std::size_t>(r)];
-    norm::f16_to_bf16_inplace(dev_base + rg.offset, rg.elems, stream);
-  }
-}
-
-void build_ring_pieces(const Heap& heap, const std::vector<BlockLayout>& blocks, int resident_blocks,
-                       Pieces& out_pieces) {
-  out_pieces.copies.clear();
-  out_pieces.slot_bytes = 0;
-  for (int i = resident_blocks; i < int(blocks.size()); ++i) {
-    out_pieces.slot_bytes = std::max(out_pieces.slot_bytes, blocks[static_cast<std::size_t>(i)].bytes);
-  }
-  if (out_pieces.slot_bytes == 0) return;
-  out_pieces.copies.reserve(static_cast<std::size_t>(blocks.size() - resident_blocks));
-  for (int i = resident_blocks; i < int(blocks.size()); ++i) {
-    const BlockLayout& blk = blocks[static_cast<std::size_t>(i)];
-    out_pieces.copies.push_back(heap.host_copies(blk.heap_offset, blk.bytes));
-  }
-}
-
-std::uint64_t hash_weights(const ArchConfig& arch, std::uintptr_t fixed_base, std::uintptr_t heap_base,
-                           int resident_blocks) noexcept {
-  std::uint64_t h = 14695981039346656037ull;
-  auto mix = [&](std::uint64_t v) {
-    h ^= v;
-    h *= 1099511628211ull;
-  };
-  mix(static_cast<std::uint64_t>(arch.depth));
-  mix(static_cast<std::uint64_t>(arch.dim));
-  mix(static_cast<std::uint64_t>(arch.ffn_dim));
-  mix(static_cast<std::uint64_t>(arch.weight_format));
-  mix(static_cast<std::uint64_t>(fixed_base));
-  mix(static_cast<std::uint64_t>(heap_base));
-  mix(static_cast<std::uint64_t>(resident_blocks));
-  return h;
+std::uint64_t hash_relay_weights(const ArchConfig& arch, std::uintptr_t fixed_base, std::uintptr_t heap_base,
+                                 int resident_blocks) noexcept {
+  return quant::hash_weights_fnv1a({static_cast<std::uint64_t>(arch.depth), static_cast<std::uint64_t>(arch.dim),
+                                    static_cast<std::uint64_t>(arch.ffn_dim),
+                                    static_cast<std::uint64_t>(arch.weight_format), fixed_base, heap_base,
+                                    static_cast<std::uint64_t>(resident_blocks)});
 }
 
 }
@@ -393,7 +292,7 @@ void RelayDit::load(std::shared_ptr<const Safetensors> st_owner, const ArchConfi
     const bool spill_tail = (unmapped_total > 0) && os::prefers_nvme_spill(unmapped_total);
 
     for (int i = 0; i < arch_.depth; ++i) {
-      check_cancelled();
+      throw_if_cancelled(cancel_flag_);
       BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
       if (i == resident_blocks_) heap_.align_granularity();
       const bool res = (i < resident_blocks_);
@@ -430,7 +329,7 @@ void RelayDit::load(std::shared_ptr<const Safetensors> st_owner, const ArchConfi
     quant::StagedSmall small;
     std::vector<DevCopy> copies;
     for (int i = 0; i < arch_.depth; ++i) {
-      check_cancelled();
+      throw_if_cancelled(cancel_flag_);
       BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
       if (i == resident_blocks_) heap_.align_granularity();
       const bool res = (i < resident_blocks_);
@@ -453,11 +352,10 @@ void RelayDit::load(std::shared_ptr<const Safetensors> st_owner, const ArchConfi
     }
     for (int i = 0; i < resident_blocks_; ++i) {
       BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
-      if (blk.needs_f16_cast) {
+      if (!blk.f16_ranges.empty()) {
         std::byte* dst_dev = reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset;
-        detail::cast_block_f16_ranges(blk, dst_dev, stream);
-        blk.needs_f16_cast = false;
-        blk.f16_range_count = 0;
+        quant::cast_f16_ranges(blk.f16_ranges, dst_dev, stream);
+        blk.f16_ranges.clear();
       }
     }
   }
@@ -469,15 +367,15 @@ void RelayDit::load(std::shared_ptr<const Safetensors> st_owner, const ArchConfi
       perf::state().note("relayvsr_host_pin_degraded",
                          "RelayVSR DiT streaming tail running pageable under host RAM cap");
     }
-    detail::build_ring_pieces(heap_, blocks_, resident_blocks_, ring_pieces_);
+    quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
     ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
   } else {
     ring_pieces_ = {};
     ring_arena_.release();
   }
 
-  weights_hash_ = detail::hash_weights(arch_, reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
-                                       heap_.base_address(), resident_blocks_);
+  weights_hash_ = hash_relay_weights(arch_, reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
+                                     heap_.base_address(), resident_blocks_);
   loaded_ = true;
 }
 
@@ -505,20 +403,20 @@ void RelayDit::rebudget(std::size_t vram_budget_bytes, cudaStream_t stream) {
 
   for (int i = old_res; i < target_res; ++i) {
     BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
-    if (blk.needs_f16_cast) {
-      detail::cast_block_f16_ranges(blk, reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset, stream);
+    if (!blk.f16_ranges.empty()) {
+      quant::cast_f16_ranges(blk.f16_ranges, reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset, stream);
     }
   }
   resident_blocks_ = target_res;
   ring_slots_ = target_slots;
   if (resident_blocks_ < arch_.depth) {
-    detail::build_ring_pieces(heap_, blocks_, resident_blocks_, ring_pieces_);
+    quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
     ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
   } else {
     ring_pieces_ = {};
   }
-  weights_hash_ = detail::hash_weights(arch_, reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
-                                       heap_.base_address(), resident_blocks_);
+  weights_hash_ = hash_relay_weights(arch_, reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
+                                     heap_.base_address(), resident_blocks_);
 }
 
 }

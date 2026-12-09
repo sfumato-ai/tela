@@ -487,52 +487,6 @@ __global__ void __launch_bounds__(128, 4)
   }
 }
 
-__global__ void __launch_bounds__(k_threads)
-    rmsnorm_hd64_kernel(const __nv_bfloat16* __restrict__ src, const __nv_bfloat16* __restrict__ weight,
-                        __nv_bfloat16* __restrict__ dst, int rows, int heads, float eps) {
-  constexpr int k_warps_per_blk = k_threads / 32;
-  const int warp = int(threadIdx.x) >> 5;
-  const int lane = int(threadIdx.x) & 31;
-  const std::size_t wid = std::size_t(blockIdx.x) * k_warps_per_blk + warp;
-  if (wid >= std::size_t(rows) * heads) return;
-
-  const auto* s2 = reinterpret_cast<const __nv_bfloat162*>(src + wid * 64);
-  const auto* w2 = reinterpret_cast<const __nv_bfloat162*>(weight);
-  auto* d2 = reinterpret_cast<__nv_bfloat162*>(dst + wid * 64);
-  const float2 v = __bfloat1622float2(s2[lane]);
-  const float ss = kernels::warp_reduce_sum(v.x * v.x + v.y * v.y);
-  const float inv = rsqrtf(ss * (1.0f / 64.0f) + eps);
-  const float2 w = __bfloat1622float2(w2[lane]);
-  d2[lane] = __floats2bfloat162_rn(v.x * inv * w.x, v.y * inv * w.y);
-}
-
-__global__ void __launch_bounds__(k_threads)
-    rmsnorm_hd64_and_rope_kernel(const __nv_bfloat16* __restrict__ src, const __nv_bfloat16* __restrict__ weight,
-                                 const float2* __restrict__ rope, __nv_bfloat16* __restrict__ dst_raw,
-                                 __nv_bfloat16* __restrict__ dst_rot, int rows, int heads, float eps) {
-  constexpr int k_warps_per_blk = k_threads / 32;
-  const int warp = int(threadIdx.x) >> 5;
-  const int lane = int(threadIdx.x) & 31;
-  const std::size_t wid = std::size_t(blockIdx.x) * k_warps_per_blk + warp;
-  if (wid >= std::size_t(rows) * heads) return;
-
-  const int row = int(wid / heads);
-  const auto* s2 = reinterpret_cast<const __nv_bfloat162*>(src + wid * 64);
-  const auto* w2 = reinterpret_cast<const __nv_bfloat162*>(weight);
-  const float2 v = __bfloat1622float2(s2[lane]);
-  const float ss = kernels::warp_reduce_sum(v.x * v.x + v.y * v.y);
-  const float inv = rsqrtf(ss * (1.0f / 64.0f) + eps);
-  const float2 w = __bfloat1622float2(w2[lane]);
-  const __nv_bfloat162 normed = __floats2bfloat162_rn(v.x * inv * w.x, v.y * inv * w.y);
-  if (dst_raw != nullptr) {
-    reinterpret_cast<__nv_bfloat162*>(dst_raw + wid * 64)[lane] = normed;
-  }
-  const float2 nv = __bfloat1622float2(normed);
-  const float2 cs = rope[std::size_t(row) * 32 + lane];
-  reinterpret_cast<__nv_bfloat162*>(dst_rot + wid * 64)[lane] =
-      __floats2bfloat162_rn(fmaf(nv.x, cs.x, -(nv.y * cs.y)), fmaf(nv.x, cs.y, nv.y * cs.x));
-}
-
 __device__ __forceinline__ void eval_bicubic_x2_pixel(const __nv_bfloat16* __restrict__ lr_padded, int h_lq, int w_lq,
                                                       int y, int x, float (&out_rgb)[3]) {
   constexpr float k_w_even[4] = {-9.0f / 256.0f, 67.0f / 256.0f, 225.0f / 256.0f, -27.0f / 256.0f};
@@ -813,26 +767,6 @@ void apply_rope_hd64(const __nv_bfloat16* src, const float2* rope, __nv_bfloat16
   constexpr int k_warps_per_blk = k_threads / 32;
   apply_rope_hd64_kernel<<<blocks_for(static_cast<std::size_t>(rows), k_warps_per_blk), k_threads, 0, stream>>>(
       src, rope, dst, rows, heads);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void rmsnorm_hd64(const __nv_bfloat16* src, const __nv_bfloat16* weight, __nv_bfloat16* dst, int rows, int heads,
-                  float eps, cudaStream_t stream) {
-  H3_CHECK(src && weight && dst && rows > 0 && heads > 0, "relayvsr::rmsnorm_hd64: invalid args");
-  constexpr int k_warps_per_blk = k_threads / 32;
-  const std::size_t total = std::size_t(rows) * heads;
-  rmsnorm_hd64_kernel<<<blocks_for(total, k_warps_per_blk), k_threads, 0, stream>>>(src, weight, dst, rows, heads, eps);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void rmsnorm_hd64_and_rope(const __nv_bfloat16* src, const __nv_bfloat16* weight, const float2* rope,
-                           __nv_bfloat16* dst_raw, __nv_bfloat16* dst_rot, int rows, int heads, float eps,
-                           cudaStream_t stream) {
-  H3_CHECK(src && weight && rope && dst_rot && rows > 0 && heads > 0, "relayvsr::rmsnorm_hd64_and_rope: invalid args");
-  constexpr int k_warps_per_blk = k_threads / 32;
-  const std::size_t total = std::size_t(rows) * heads;
-  rmsnorm_hd64_and_rope_kernel<<<blocks_for(total, k_warps_per_blk), k_threads, 0, stream>>>(
-      src, weight, rope, dst_raw, dst_rot, rows, heads, eps);
   CUDA_CHECK(cudaGetLastError());
 }
 

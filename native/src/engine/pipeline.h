@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -120,5 +121,48 @@ std::optional<ProbedModel> probe_model(const std::filesystem::path& path);
 std::filesystem::path resolve_upscaler_path(const std::filesystem::path& spec,
                                             std::span<const parse::ModelRoot> roots);
 bool codec_gazer_available();
+
+inline double elapsed_ms(std::chrono::steady_clock::time_point t0) noexcept {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+inline void emit_progress(h3_progress_fn fn, void* ctx, h3_stage stage, int step = 0, int steps = 0, int block = 0,
+                          int blocks = 0, int width = 0, int height = 0, int frames = 0) noexcept {
+  if (!fn) return;
+  h3_progress_event ev{};
+  ev.stage = stage;
+  ev.step = step;
+  ev.steps = steps;
+  ev.block = block;
+  ev.blocks = blocks;
+  ev.width = width;
+  ev.height = height;
+  ev.frames = frames;
+  fn(ctx, &ev);
+}
+
+struct MediaInputView {
+  const std::uint8_t* rgb = nullptr;
+  int frames = 0;
+  int height = 0;
+  int width = 0;
+  float fps = 0.f;
+};
+
+inline MediaInputView require_media_input(const h3_inputs& in, std::string_view tag) {
+  if (in.guide && in.guide_frames > 0 && in.guide_width > 0 && in.guide_height > 0) {
+    return {in.guide, in.guide_frames, in.guide_height, in.guide_width, in.guide_fps};
+  }
+  if (in.sheet && in.sheet_width > 0 && in.sheet_height > 0) {
+    return {in.sheet, 1, in.sheet_height, in.sheet_width, 0.f};
+  }
+  throw parse::ValidationError(std::string(tag) + ": requires -i / --ref <image|video> input");
+}
+
+inline std::size_t current_vram_used_bytes() noexcept {
+  std::size_t free_b = 0, total_b = 0;
+  if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= free_b) return total_b - free_b;
+  return 0;
+}
 
 }

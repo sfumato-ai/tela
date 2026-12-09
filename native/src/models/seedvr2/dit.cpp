@@ -88,10 +88,6 @@ void upload_window_plan(const WindowPlan& plan, WindowGpu& dst, cudaStream_t str
 
 SeedVr2Dit::~SeedVr2Dit() noexcept { release_vram(); }
 
-void SeedVr2Dit::check_cancelled() const {
-  if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) throw std::runtime_error("cancelled");
-}
-
 void SeedVr2Dit::free_vram(cudaStream_t stream) {
   gpu::DeviceGuard dg(device_);
   clear_graph_cache();
@@ -128,17 +124,21 @@ void SeedVr2Dit::ensure_restored(cudaStream_t stream) {
   heap_.restore(stream);
   for (int i = 0; i < resident_blocks_; ++i) {
     const BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
-    if (blk.needs_f16_cast) {
-      detail::cast_block_f16_ranges(blk, reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset, stream);
+    if (!blk.f16_ranges.empty()) {
+      quant::cast_f16_ranges(blk.f16_ranges, reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset, stream);
     }
   }
   if (resident_blocks_ < arch_.depth) {
     heap_.pin_host_tail(blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset);
-    detail::build_ring_pieces(heap_, blocks_, resident_blocks_, ring_pieces_);
+    quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
     ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
   }
-  weights_hash_ = detail::hash_weights(arch_, reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
-                                       heap_.base_address(), resident_blocks_);
+  weights_hash_ = quant::hash_weights_fnv1a({static_cast<std::uint64_t>(arch_.depth),
+                                             static_cast<std::uint64_t>(arch_.dim),
+                                             static_cast<std::uint64_t>(arch_.mm_layers),
+                                             static_cast<std::uint64_t>(arch_.weight_format),
+                                             reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
+                                             heap_.base_address(), static_cast<std::uint64_t>(resident_blocks_)});
 }
 
 void SeedVr2Dit::prepare_windows(int t_lat, int h_lat, int w_lat, int txt_len, cudaStream_t stream) {
@@ -316,7 +316,7 @@ void SeedVr2Dit::run_body(const float* x_cthw_dev, const float* cond_cthw_dev, f
   }
 
   for (int i = 0; i < arch_.depth; ++i) {
-    if (!all_resident) check_cancelled();
+    if (!all_resident) throw_if_cancelled(cancel_flag_);
     const BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
     const WindowGpu& win = ((i & 1) == 0) ? win_even_ : win_odd_;
     const bool is_final = (i == arch_.depth - 1);
@@ -328,8 +328,8 @@ void SeedVr2Dit::run_body(const float* x_cthw_dev, const float* cond_cthw_dev, f
     } else {
       auto guard = ring->lease(i - resident_blocks_);
       const std::byte* slot_ptr = guard.ptr;
-      if (blk.needs_f16_cast) {
-        detail::cast_block_f16_ranges(blk, const_cast<std::byte*>(slot_ptr), stream);
+      if (!blk.f16_ranges.empty()) {
+        quant::cast_f16_ranges(blk.f16_ranges, const_cast<std::byte*>(slot_ptr), stream);
       }
       ops::stage_ada_single(
           emb_6d_dev_, reinterpret_cast<const __nv_bfloat16*>(slot_ptr + blk.vid.attn_shift),

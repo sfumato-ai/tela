@@ -32,10 +32,6 @@ namespace h3::models::relayvsr {
 
 RelayFlashVae::~RelayFlashVae() noexcept { release_vram(); }
 
-void RelayFlashVae::check_cancelled() const {
-  if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) throw std::runtime_error("cancelled");
-}
-
 void RelayFlashVae::release_vram() noexcept {
   gpu::NothrowDeviceGuard dg(device_);
   clear_graph_cache();
@@ -623,7 +619,7 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, const std::uint8_t
   };
 
   for (int win = 0; win < num_windows; ++win) {
-    check_cancelled();
+    throw_if_cancelled(cancel_flag_);
     const int first = keyframes[static_cast<std::size_t>(win)];
     const int last = (num_kf > 1) ? keyframes[static_cast<std::size_t>(win + 1)] : keyframes[0];
     int end_slot = start_slot;
@@ -636,7 +632,7 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, const std::uint8_t
     bool has_past = false;
 
     for (int f = first; f <= last; ++f) {
-      check_cancelled();
+      throw_if_cancelled(cancel_flag_);
       const bool emit = (win == 0) || (f > first);
       const std::uint8_t* src_u8 = lr_rgb_u8_host + std::size_t(f) * in_frame_bytes;
       if (async_u8) {

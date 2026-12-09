@@ -7,6 +7,7 @@
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
 #include "models/common/graph.h"
+#include "models/common/quantize.h"
 #include "models/relayvsr/config.h"
 #include "nn/linear.h"
 #include "plan/plan.h"
@@ -30,17 +31,10 @@ struct LinearOffsets {
   std::size_t bias = 0;
 };
 
-struct F16Range {
-  std::size_t offset = 0;
-  std::size_t elems = 0;
-};
-
 struct BlockLayout {
   std::size_t heap_offset = 0;
   std::size_t bytes = 0;
-  bool needs_f16_cast = false;
-  int f16_range_count = 0;
-  std::array<F16Range, 10> f16_ranges{};
+  std::vector<quant::F16Range> f16_ranges;
 
   std::size_t modulation = 0;
   std::size_t sa_norm_q = 0;
@@ -159,7 +153,6 @@ class RelayDit {
   void clear_graph_cache() noexcept { graph_cache_.clear(); }
 
  private:
-  void check_cancelled() const;
   void ensure_restored(cudaStream_t stream);
   void ensure_rope(int k_frames, int hp, int wp, cudaStream_t stream);
   void ensure_kv_cache(int hp, int wp, bool needed);
@@ -210,13 +203,5 @@ class RelayDit {
   Arena scratch_;
   model::GraphCache<GraphKey, std::monostate, 4, WarmShapeKey, 16> graph_cache_;
 };
-
-namespace detail {
-void cast_block_f16_ranges(const BlockLayout& blk, std::byte* dev_base, cudaStream_t stream);
-void build_ring_pieces(const Heap& heap, const std::vector<BlockLayout>& blocks, int resident_blocks,
-                       Pieces& out_pieces);
-std::uint64_t hash_weights(const ArchConfig& arch, std::uintptr_t fixed_base, std::uintptr_t heap_base,
-                           int resident_blocks) noexcept;
-}
 
 }

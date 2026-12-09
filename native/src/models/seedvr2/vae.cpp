@@ -19,7 +19,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -192,105 +191,38 @@ void run_mid_attn(nn::Ctx& c, const VaeMidAttnW& attn, __nv_bfloat16* x, int fra
   }
 }
 
-struct TileRange {
-  int y0 = 0, y1 = 0, x0 = 0, x1 = 0;
+enum class MemState : std::uint8_t { disabled, initializing, active };
+
+struct CacheSlot {
+  __nv_bfloat16* dev = nullptr;
+  std::size_t elems = 0;
 };
 
-std::vector<TileRange> build_tile_ranges(int h, int w, int ti_h, int ti_w, int ov_h, int ov_w) {
-  const int stride_h = std::max(1, ti_h - ov_h);
-  const int stride_w = std::max(1, ti_w - ov_w);
-  std::vector<TileRange> out;
-  for (int y0 = 0; y0 < h; y0 += stride_h) {
-    const int y1 = std::min(y0 + ti_h, h);
-    if (y0 > 0 && (y1 - y0) <= ov_h) continue;
-    for (int x0 = 0; x0 < w; x0 += stride_w) {
-      const int x1 = std::min(x0 + ti_w, w);
-      if (x0 > 0 && (x1 - x0) <= ov_w) continue;
-      out.push_back({y0, y1, x0, x1});
-    }
-  }
-  return out;
-}
+struct CausalCache {
+  std::vector<CacheSlot> slots;
+  int cursor = 0;
+  Bump bump{};
+  bool measuring = false;
+  bool save = true;
 
-std::vector<TileRange> build_grid_tiles(int h, int w, int ny, int nx, int ov, int align) {
-  auto axis_ranges = [&](int len, int n) {
-    std::vector<std::pair<int, int>> out;
-    if (n <= 1) {
-      out.push_back({0, len});
-      return out;
-    }
-    const int eff_ov = std::min(ov, std::max(0, len / (n + 1)));
-    const int ti = std::min(len, int(round_up(std::size_t((len + (n - 1) * eff_ov + n - 1) / n), std::size_t(align))));
-    const int stride = std::max(align, ti - eff_ov);
-    for (int p0 = 0; p0 < len; p0 += stride) {
-      int p1 = std::min(p0 + ti, len);
-      if (p0 > 0 && (p1 - p0) <= eff_ov) break;
-      if (p1 == len && p0 > 0) {
-        const int aligned_len = int(round_up(std::size_t(p1 - p0), std::size_t(align)));
-        p0 = std::max(0, len - aligned_len);
-      }
-      out.push_back({p0, p1});
-      if (p1 >= len) break;
-    }
-    return out;
-  };
-  const auto ys = axis_ranges(h, ny);
-  const auto xs = axis_ranges(w, nx);
-  std::vector<TileRange> out;
-  out.reserve(ys.size() * xs.size());
-  for (const auto& [y0, y1] : ys)
-    for (const auto& [x0, x1] : xs) out.push_back({y0, y1, x0, x1});
-  return out;
-}
-
-template <class MeasureFn>
-std::vector<TileRange> pick_auto_tile_grid(int h, int w, int ov, int align, std::size_t budget_bytes,
-                                           MeasureFn&& measure_tile_bytes) {
-  if (measure_tile_bytes(h, w) <= budget_bytes) return {{0, h, 0, w}};
-  struct Cand {
-    int ny, nx;
-    std::size_t area;
-    std::vector<TileRange> tiles;
-    int max_h, max_w;
-  };
-  std::vector<Cand> cands;
-  for (int ny = 1; ny <= 8; ++ny) {
-    for (int nx = 1; nx <= 8; ++nx) {
-      if (ny == 1 && nx == 1) continue;
-      auto tiles = build_grid_tiles(h, w, ny, nx, ov, align);
-      std::size_t area = 0;
-      int mh = 0, mw = 0;
-      for (const TileRange& t : tiles) {
-        mh = std::max(mh, t.y1 - t.y0);
-        mw = std::max(mw, t.x1 - t.x0);
-        area += std::size_t(t.y1 - t.y0) * std::size_t(t.x1 - t.x0);
-      }
-      cands.push_back({ny, nx, area, std::move(tiles), mh, mw});
+  void reset(int num_slots) {
+    slots.assign(static_cast<std::size_t>(num_slots), {});
+    cursor = 0;
+    bump = {};
+    measuring = false;
+    save = true;
+  }
+  void begin_slice() noexcept { cursor = 0; }
+  CacheSlot& next() { return slots[static_cast<std::size_t>(cursor++)]; }
+  void materialize(Arena& arena) {
+    if (bump.bytes() == 0) return;
+    arena.resize(bump.bytes());
+    Bump cb = Bump::over(arena.at(0), arena.capacity());
+    for (CacheSlot& s : slots) {
+      if (s.elems > 0) s.dev = cb.alloc<__nv_bfloat16>(s.elems);
     }
   }
-  std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
-    if (a.area != b.area) return a.area < b.area;
-    return a.tiles.size() < b.tiles.size();
-  });
-  for (Cand& c : cands) {
-    if (measure_tile_bytes(c.max_h, c.max_w) <= budget_bytes) return std::move(c.tiles);
-  }
-  const int ti = std::max(align * 4, 256);
-  return build_tile_ranges(h, w, ti, ti, std::min(ov, ti - align), std::min(ov, ti - align));
-}
-
-std::vector<float> make_cosine_ramp(int steps) {
-  std::vector<float> r(static_cast<std::size_t>(steps), 1.0f);
-  if (steps <= 1) {
-    if (steps == 1) r[0] = 0.0f;
-    return r;
-  }
-  for (int i = 0; i < steps; ++i) {
-    const double t = double(i) / double(steps - 1);
-    r[static_cast<std::size_t>(i)] = static_cast<float>(0.5 - 0.5 * std::cos(t * std::numbers::pi));
-  }
-  return r;
-}
+};
 
 void update_gpu_cache_slot(__nv_bfloat16* dst, const __nv_bfloat16* x, int frames_in, int cache_sz,
                            std::size_t frame_elems, bool has_prev, cudaStream_t stream) {
@@ -313,10 +245,132 @@ void update_gpu_cache_slot(__nv_bfloat16* dst, const __nv_bfloat16* x, int frame
                              cudaMemcpyDeviceToDevice, stream));
 }
 
+int run_causal_conv(nn::Ctx& c, const VaeConvW& w, const __nv_bfloat16* x, int frames_in, int h_in, int w_in,
+                    int stride_t, int stride_s, int pad_s, __nv_bfloat16* out, const __nv_bfloat16* residual,
+                    MemState state, CausalCache& cache) {
+  auto sc = c.scope();
+  const int cache_sz = w.kt - stride_t;
+  const bool use_cache = (cache_sz > 0 && state != MemState::disabled);
+  const std::size_t frame_elems = std::size_t(h_in) * w_in * w.c_in;
+  CacheSlot* slot = (use_cache && (cache.measuring || !c.is_measuring())) ? &cache.next() : nullptr;
+  if (cache.measuring && slot != nullptr) {
+    slot->elems = std::size_t(cache_sz) * frame_elems;
+    (void)cache.bump.alloc<__nv_bfloat16>(slot->elems);
+  }
+  const bool has_prev = (state == MemState::active && cache_sz > 0);
+  const int pad_t = (w.kt == 1) ? 0 : (has_prev ? cache_sz : 2);
+  const int frames_out = (w.kt == 1) ? frames_in : ((frames_in + pad_t - w.kt) / stride_t + 1);
+  const int h_out = (stride_s == 1) ? h_in : (h_in / stride_s);
+  const int w_out = (stride_s == 1) ? w_in : (w_in / stride_s);
+
+  const bool t1_collapse =
+      (frames_in == 1 && state == MemState::disabled && w.kt == 3 && stride_t == 1 && !w.im2col_layout);
+  nn::Tensor<__nv_bfloat16> w_t1{};
+  if (t1_collapse) w_t1 = c.alloc<__nv_bfloat16>(w.c_out * 9, w.c_in);
+
+  if (w.im2col_layout) {
+    const int rows_out = frames_out * h_out * w_out;
+    const int k_cols = w.kt * 9 * w.c_in;
+    auto col = c.alloc<__nv_bfloat16>(rows_out, k_cols);
+    auto ws = c.alloc_ws(k_blas_ws_bytes);
+    if (c.is_measuring()) return frames_out;
+    conv::im2col_3d(x, has_prev ? slot->dev : nullptr, col.data, frames_out, frames_in, has_prev ? cache_sz : 0, h_in,
+                    w_in, w.c_in, w.kt, stride_t, pad_t, !has_prev && w.kt == 3, stride_s, pad_s, pad_s, h_out, w_out,
+                    c.stream);
+    if (residual != nullptr && residual != out) {
+      CUDA_CHECK(cudaMemcpyAsync(out, residual, std::size_t(rows_out) * w.c_out * sizeof(__nv_bfloat16),
+                                 cudaMemcpyDeviceToDevice, c.stream));
+    }
+    linear::DenseGemm g{};
+    g.w = w.w;
+    g.x = col.data;
+    g.y = out;
+    g.bias = w.b_bf16;
+    g.m = rows_out;
+    g.n = w.c_out;
+    g.k = k_cols;
+    g.ab_type = CUDA_R_16BF;
+    g.cd_type = CUDA_R_16BF;
+    g.compute = CUBLAS_COMPUTE_32F;
+    g.beta = (residual != nullptr) ? 1.0f : 0.0f;
+    g.trans_w = true;
+    g.trans_x = false;
+    g.workspace = ws.data;
+    g.workspace_bytes = ws.bytes;
+    linear::dense_gemm(g, c.stream);
+  } else {
+    if (c.is_measuring()) return frames_out;
+    const __nv_bfloat16* w_ptr = w.w;
+    int eff_kt = w.kt;
+    int eff_pad_t = pad_t;
+    bool eff_rep = (!has_prev && w.kt == 3);
+    if (t1_collapse) {
+      vae_ops::collapse_temporal_weights_t1(w.w, w_t1.data, std::size_t(w.c_out) * 9 * w.c_in, c.stream);
+      w_ptr = w_t1.data;
+      eff_kt = 1;
+      eff_pad_t = 0;
+      eff_rep = false;
+    }
+    conv::Conv3dParams cp{};
+    cp.x = x;
+    cp.cache = has_prev ? slot->dev : nullptr;
+    cp.weight = w_ptr;
+    cp.bias = w.b;
+    cp.residual = residual;
+    cp.out = out;
+    cp.frames = frames_out;
+    cp.c_len = has_prev ? cache_sz : 0;
+    cp.h_in = h_in;
+    cp.w_in = w_in;
+    cp.h_out = h_out;
+    cp.w_out = w_out;
+    cp.c_in = w.c_in;
+    cp.c_out = w.c_out;
+    cp.kt = eff_kt;
+    cp.stride = stride_s;
+    cp.pad_top = pad_s;
+    cp.pad_left = pad_s;
+    cp.stride_t = stride_t;
+    cp.frames_in = frames_in;
+    cp.replicate_first_frame = eff_rep;
+    cp.pad_t = eff_pad_t;
+    conv::conv3d_bf16(cp, c.stream);
+  }
+
+  if (use_cache && cache.save && slot != nullptr && slot->dev != nullptr) {
+    update_gpu_cache_slot(slot->dev, x, frames_in, cache_sz, frame_elems, has_prev, c.stream);
+  }
+  return frames_out;
 }
 
-void SeedVr2Vae::check_cancelled() const {
-  if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) throw std::runtime_error("cancelled");
+void run_resnet(nn::Ctx& c, const VaeResnetW& r, __nv_bfloat16* x, __nv_bfloat16* out, int f, int h, int w_dim,
+                MemState st, std::size_t act_elems, CausalCache& cache) {
+  auto sc = c.scope();
+  const std::size_t out_elems = round_up(std::size_t(f) * h * w_dim * r.norm2.channels, std::size_t(128));
+  const bool reuse_h2 = (act_elems > 0) && (out_elems * 2 <= act_elems);
+  __nv_bfloat16* h2_ptr =
+      reuse_h2 ? (out + out_elems) : c.alloc<__nv_bfloat16>(f * h * w_dim, r.norm2.channels).data;
+  if (r.has_shortcut) {
+    run_linear_1x1(c, r.shortcut, x, f * h * w_dim, out);
+    run_group_norm(c, r.norm1, x, x, f, h, w_dim, true);
+    run_causal_conv(c, r.conv1, x, f, h, w_dim, 1, 1, 1, h2_ptr, nullptr, st, cache);
+    run_group_norm(c, r.norm2, h2_ptr, h2_ptr, f, h, w_dim, true);
+    run_causal_conv(c, r.conv2, h2_ptr, f, h, w_dim, 1, 1, 1, out, out, st, cache);
+  } else {
+    const std::size_t x_elems = round_up(std::size_t(f) * h * w_dim * r.norm1.channels, std::size_t(128));
+    const bool reuse_h1 = (act_elems > 0) && (x_elems * 2 <= act_elems);
+    {
+      auto sc1 = c.scope();
+      __nv_bfloat16* h1_ptr =
+          reuse_h1 ? (x + x_elems) : c.alloc<__nv_bfloat16>(f * h * w_dim, r.norm1.channels).data;
+      run_group_norm(c, r.norm1, x, h1_ptr, f, h, w_dim, true);
+      run_causal_conv(c, r.conv1, h1_ptr, f, h, w_dim, 1, 1, 1, h2_ptr, nullptr, st, cache);
+    }
+    run_group_norm(c, r.norm2, h2_ptr, h2_ptr, f, h, w_dim, true);
+    run_causal_conv(c, r.conv2, h2_ptr, f, h, w_dim, 1, 1, 1, out, x, st, cache);
+  }
+}
+
 }
 
 std::vector<float> SeedVr2Vae::encode_tile(const std::uint8_t* rgb_u8, int src_h, int src_w, int y0, int x0, int t_in,
@@ -359,129 +413,6 @@ std::vector<float> SeedVr2Vae::encode_tile(const std::uint8_t* rgb_u8, int src_h
 
   CausalCache cache;
   cache.reset(k_enc_cache_slots);
-  Bump cache_bump{};
-  bool measuring_cache = false;
-  bool save_cache = true;
-
-  auto run_causal_conv = [&](nn::Ctx& c, const VaeConvW& w, const __nv_bfloat16* x, int frames_in, int h_in, int w_in,
-                             int stride_t, int stride_s, int pad_s, __nv_bfloat16* out, const __nv_bfloat16* residual,
-                             MemState state) -> int {
-    auto sc = c.scope();
-    const int cache_sz = w.kt - stride_t;
-    const bool use_cache = (cache_sz > 0 && state != MemState::disabled);
-    const std::size_t frame_elems = std::size_t(h_in) * w_in * w.c_in;
-    CacheSlot* slot = (use_cache && (measuring_cache || !c.is_measuring())) ? &cache.next() : nullptr;
-    if (measuring_cache && slot != nullptr) {
-      slot->elems = std::size_t(cache_sz) * frame_elems;
-      (void)cache_bump.alloc<__nv_bfloat16>(slot->elems);
-    }
-    const bool has_prev = (state == MemState::active && cache_sz > 0);
-    const int pad_t = (w.kt == 1) ? 0 : (has_prev ? cache_sz : 2);
-    const int frames_out = (w.kt == 1) ? frames_in : ((frames_in + pad_t - w.kt) / stride_t + 1);
-    const int h_out = (stride_s == 1) ? h_in : (h_in / stride_s);
-    const int w_out = (stride_s == 1) ? w_in : (w_in / stride_s);
-
-    const bool t1_collapse =
-        (frames_in == 1 && state == MemState::disabled && w.kt == 3 && stride_t == 1 && !w.im2col_layout);
-    nn::Tensor<__nv_bfloat16> w_t1{};
-    if (t1_collapse) w_t1 = c.alloc<__nv_bfloat16>(w.c_out * 9, w.c_in);
-
-    if (w.im2col_layout) {
-      const int rows_out = frames_out * h_out * w_out;
-      const int k_cols = w.kt * 9 * w.c_in;
-      auto col = c.alloc<__nv_bfloat16>(rows_out, k_cols);
-      auto ws = c.alloc_ws(k_blas_ws_bytes);
-      if (c.is_measuring()) return frames_out;
-      conv::im2col_3d(x, has_prev ? slot->dev : nullptr, col.data, frames_out, frames_in, has_prev ? cache_sz : 0,
-                      h_in, w_in, w.c_in, w.kt, stride_t, pad_t, !has_prev && w.kt == 3, stride_s, pad_s, pad_s, h_out,
-                      w_out, c.stream);
-      if (residual != nullptr && residual != out) {
-        CUDA_CHECK(cudaMemcpyAsync(out, residual, std::size_t(rows_out) * w.c_out * sizeof(__nv_bfloat16),
-                                   cudaMemcpyDeviceToDevice, c.stream));
-      }
-      linear::DenseGemm g{};
-      g.w = w.w;
-      g.x = col.data;
-      g.y = out;
-      g.bias = w.b_bf16;
-      g.m = rows_out;
-      g.n = w.c_out;
-      g.k = k_cols;
-      g.ab_type = CUDA_R_16BF;
-      g.cd_type = CUDA_R_16BF;
-      g.compute = CUBLAS_COMPUTE_32F;
-      g.beta = (residual != nullptr) ? 1.0f : 0.0f;
-      g.trans_w = true;
-      g.trans_x = false;
-      g.workspace = ws.data;
-      g.workspace_bytes = ws.bytes;
-      linear::dense_gemm(g, c.stream);
-    } else {
-      if (c.is_measuring()) return frames_out;
-      const __nv_bfloat16* w_ptr = w.w;
-      int eff_kt = w.kt;
-      int eff_pad_t = pad_t;
-      bool eff_rep = (!has_prev && w.kt == 3);
-      if (t1_collapse) {
-        vae_ops::collapse_temporal_weights_t1(w.w, w_t1.data, std::size_t(w.c_out) * 9 * w.c_in, c.stream);
-        w_ptr = w_t1.data;
-        eff_kt = 1;
-        eff_pad_t = 0;
-        eff_rep = false;
-      }
-      conv::Conv3dParams cp{};
-      cp.x = x;
-      cp.cache = has_prev ? slot->dev : nullptr;
-      cp.weight = w_ptr;
-      cp.bias = w.b;
-      cp.residual = residual;
-      cp.out = out;
-      cp.frames = frames_out;
-      cp.c_len = has_prev ? cache_sz : 0;
-      cp.h_in = h_in;
-      cp.w_in = w_in;
-      cp.h_out = h_out;
-      cp.w_out = w_out;
-      cp.c_in = w.c_in;
-      cp.c_out = w.c_out;
-      cp.kt = eff_kt;
-      cp.stride = stride_s;
-      cp.pad_top = pad_s;
-      cp.pad_left = pad_s;
-      cp.stride_t = stride_t;
-      cp.frames_in = frames_in;
-      cp.replicate_first_frame = eff_rep;
-      cp.pad_t = eff_pad_t;
-      conv::conv3d_bf16(cp, c.stream);
-    }
-
-    if (use_cache && save_cache && slot != nullptr && slot->dev != nullptr) {
-      update_gpu_cache_slot(slot->dev, x, frames_in, cache_sz, frame_elems, has_prev, c.stream);
-    }
-    return frames_out;
-  };
-
-  auto run_resnet = [&](nn::Ctx& c, const VaeResnetW& r, __nv_bfloat16* x, __nv_bfloat16* out, int f, int h,
-                        int w_dim, MemState st) {
-    auto sc = c.scope();
-    auto h2 = c.alloc<__nv_bfloat16>(f * h * w_dim, r.norm2.channels);
-    if (r.has_shortcut) {
-      run_linear_1x1(c, r.shortcut, x, f * h * w_dim, out);
-      run_group_norm(c, r.norm1, x, x, f, h, w_dim, true);
-      run_causal_conv(c, r.conv1, x, f, h, w_dim, 1, 1, 1, h2.data, nullptr, st);
-      run_group_norm(c, r.norm2, h2.data, h2.data, f, h, w_dim, true);
-      run_causal_conv(c, r.conv2, h2.data, f, h, w_dim, 1, 1, 1, out, out, st);
-    } else {
-      {
-        auto sc1 = c.scope();
-        auto h1 = c.alloc<__nv_bfloat16>(f * h * w_dim, r.norm1.channels);
-        run_group_norm(c, r.norm1, x, h1.data, f, h, w_dim, true);
-        run_causal_conv(c, r.conv1, h1.data, f, h, w_dim, 1, 1, 1, h2.data, nullptr, st);
-      }
-      run_group_norm(c, r.norm2, h2.data, h2.data, f, h, w_dim, true);
-      run_causal_conv(c, r.conv2, h2.data, f, h, w_dim, 1, 1, 1, out, x, st);
-    }
-  };
 
   auto run_encode_slice = [&](nn::Ctx& c, const std::uint8_t* slice_u8, int f_in, int f_pad_slice, MemState st,
                               float* lat_slice_dev) {
@@ -504,14 +435,14 @@ std::vector<float> SeedVr2Vae::encode_tile(const std::uint8_t* rgb_u8, int src_h
         vae_ops::rgb_u8_to_bf16_pad(u8_dev.data, x_rgb.data, f_in, tile_h, tile_w, f_pad_slice, tile_h, tile_w,
                                     c.stream);
       }
-      run_causal_conv(c, enc_.conv_in, x_rgb.data, cur_f, cur_h, cur_w, 1, 1, 1, cur_ptr, nullptr, st);
+      run_causal_conv(c, enc_.conv_in, x_rgb.data, cur_f, cur_h, cur_w, 1, 1, 1, cur_ptr, nullptr, st, cache);
     }
 
     for (int bi = 0; bi < 4; ++bi) {
       const VaeDownBlockW& blk = enc_.down[bi];
-      run_resnet(c, blk.resnets[0], cur_ptr, nxt_ptr, cur_f, cur_h, cur_w, st);
+      run_resnet(c, blk.resnets[0], cur_ptr, nxt_ptr, cur_f, cur_h, cur_w, st, 0, cache);
       std::swap(cur_ptr, nxt_ptr);
-      run_resnet(c, blk.resnets[1], cur_ptr, nxt_ptr, cur_f, cur_h, cur_w, st);
+      run_resnet(c, blk.resnets[1], cur_ptr, nxt_ptr, cur_f, cur_h, cur_w, st, 0, cache);
       std::swap(cur_ptr, nxt_ptr);
       if (blk.has_downsample) {
         const int st_t = blk.temporal_down ? 2 : 1;
@@ -519,7 +450,7 @@ std::vector<float> SeedVr2Vae::encode_tile(const std::uint8_t* rgb_u8, int src_h
         const int next_f = blk.temporal_down ? ((cur_f + pad_t - 3) / 2 + 1) : cur_f;
         const int next_h = cur_h / 2;
         const int next_w = cur_w / 2;
-        run_causal_conv(c, blk.downsample, cur_ptr, cur_f, cur_h, cur_w, st_t, 2, 0, nxt_ptr, nullptr, st);
+        run_causal_conv(c, blk.downsample, cur_ptr, cur_f, cur_h, cur_w, st_t, 2, 0, nxt_ptr, nullptr, st, cache);
         std::swap(cur_ptr, nxt_ptr);
         cur_f = next_f;
         cur_h = next_h;
@@ -527,14 +458,14 @@ std::vector<float> SeedVr2Vae::encode_tile(const std::uint8_t* rgb_u8, int src_h
       }
     }
 
-    run_resnet(c, enc_.mid.resnet0, cur_ptr, nxt_ptr, cur_f, cur_h, cur_w, st);
+    run_resnet(c, enc_.mid.resnet0, cur_ptr, nxt_ptr, cur_f, cur_h, cur_w, st, 0, cache);
     std::swap(cur_ptr, nxt_ptr);
     run_mid_attn(c, enc_.mid.attn, cur_ptr, cur_f, cur_h, cur_w);
-    run_resnet(c, enc_.mid.resnet1, cur_ptr, nxt_ptr, cur_f, cur_h, cur_w, st);
+    run_resnet(c, enc_.mid.resnet1, cur_ptr, nxt_ptr, cur_f, cur_h, cur_w, st, 0, cache);
     std::swap(cur_ptr, nxt_ptr);
     run_group_norm(c, enc_.norm_out, cur_ptr, cur_ptr, cur_f, cur_h, cur_w, true);
 
-    run_causal_conv(c, enc_.conv_out, cur_ptr, cur_f, cur_h, cur_w, 1, 1, 1, nxt_ptr, nullptr, st);
+    run_causal_conv(c, enc_.conv_out, cur_ptr, cur_f, cur_h, cur_w, 1, 1, 1, nxt_ptr, nullptr, st, cache);
     if (!c.is_measuring()) {
       vae_ops::split_latent_mean_scale(nxt_ptr, lat_slice_dev, cur_f, cur_h, cur_w, k_vae_scale, c.stream);
     }
@@ -544,29 +475,23 @@ std::vector<float> SeedVr2Vae::encode_tile(const std::uint8_t* rgb_u8, int src_h
   for (std::size_t si = 0; si < slices.size(); ++si) {
     const SliceSpec& sl = slices[si];
     nn::Ctx m = nn::Ctx::measure();
-    measuring_cache = (si == 0 && sl.state != MemState::disabled);
-    if (measuring_cache) cache.begin_slice();
+    cache.measuring = (si == 0 && sl.state != MemState::disabled);
+    if (cache.measuring) cache.begin_slice();
     const int f_real = std::max(1, std::min(t_in - sl.f_start, sl.f_count));
     auto lat_dev = m.alloc<float>(k_latent_channels * sl.lat_count * h_lat, w_lat);
     run_encode_slice(m, nullptr, f_real, sl.f_count, sl.state, lat_dev.data);
-    measuring_cache = false;
+    cache.measuring = false;
     max_scratch = std::max(max_scratch, m.total_bytes());
   }
   scratch_.resize(max_scratch);
-  if (cache_bump.bytes() > 0) {
-    cache_arena_.resize(cache_bump.bytes());
-    Bump cb = Bump::over(cache_arena_.at(0), cache_arena_.capacity());
-    for (CacheSlot& s : cache.slots) {
-      if (s.elems > 0) s.dev = cb.alloc<__nv_bfloat16>(s.elems);
-    }
-  }
+  cache.materialize(cache_arena_);
 
   std::vector<std::uint8_t> tile_u8;
   for (std::size_t si = 0; si < slices.size(); ++si) {
     const SliceSpec& sl = slices[si];
-    check_cancelled();
+    throw_if_cancelled(cancel_flag_);
     cache.begin_slice();
-    save_cache = (si + 1 < slices.size());
+    cache.save = (si + 1 < slices.size());
     const int f_real = std::max(1, std::min(t_in - sl.f_start, sl.f_count));
     tile_u8.assign(std::size_t(f_real) * tile_h * tile_w * 3, 0);
     parallel_for_int(f_real, [&](int f0, int f1) {
@@ -654,7 +579,7 @@ std::vector<float> SeedVr2Vae::encode(const std::uint8_t* rgb_u8, int t_in, int 
   const int blend_ov = ov / 8;
 
   for (const TileRange& tr : tiles) {
-    check_cancelled();
+    throw_if_cancelled(cancel_flag_);
     const int th = tr.y1 - tr.y0;
     const int tw = tr.x1 - tr.x0;
     const std::vector<float> t_lat_buf = encode_tile(rgb_u8, h_in, w_in, tr.y0, tr.x0, t_in, th, tw, t_pad, slice_lat,
@@ -663,28 +588,9 @@ std::vector<float> SeedVr2Vae::encode(const std::uint8_t* rgb_u8, int t_in, int 
     const int tw_l = tw / 8;
     const int ys = tr.y0 / 8;
     const int xs = tr.x0 / 8;
-    const int cur_ov_h = std::min(blend_ov, th_l / 2);
-    const int cur_ov_w = std::min(blend_ov, tw_l / 2);
-
-    std::vector<float> wh(static_cast<std::size_t>(th_l), 1.0f);
-    std::vector<float> ww(static_cast<std::size_t>(tw_l), 1.0f);
-    if (cur_ov_h > 0) {
-      const auto r = make_cosine_ramp(cur_ov_h);
-      if (tr.y0 > 0) std::copy(r.begin(), r.end(), wh.begin());
-      if (tr.y1 < h_pad)
-        for (int i = 0; i < cur_ov_h; ++i) wh[static_cast<std::size_t>(th_l - cur_ov_h + i)] = 1.0f - r[i];
-    }
-    if (cur_ov_w > 0) {
-      const auto r = make_cosine_ramp(cur_ov_w);
-      if (tr.x0 > 0) std::copy(r.begin(), r.end(), ww.begin());
-      if (tr.x1 < w_pad)
-        for (int i = 0; i < cur_ov_w; ++i) ww[static_cast<std::size_t>(tw_l - cur_ov_w + i)] = 1.0f - r[i];
-    }
-    for (int y = 0; y < th_l; ++y) {
-      const float wy = wh[static_cast<std::size_t>(y)];
-      float* w_row = weight_acc.data() + std::size_t(ys + y) * w_lat + xs;
-      for (int x = 0; x < tw_l; ++x) w_row[x] += wy * ww[static_cast<std::size_t>(x)];
-    }
+    std::vector<float> wh, ww;
+    accumulate_tile_weights(th_l, tw_l, ys, xs, tr.y0 > 0, tr.y1 < h_pad, tr.x0 > 0, tr.x1 < w_pad, w_lat, blend_ov, wh,
+                            ww, weight_acc);
     for (int ch = 0; ch < k_latent_channels; ++ch) {
       for (int f = 0; f < t_lat; ++f) {
         for (int y = 0; y < th_l; ++y) {
@@ -748,97 +654,6 @@ void SeedVr2Vae::decode_tile_slices(const float* lat_cthw, int full_h_lat, int f
 
   CausalCache cache;
   cache.reset(k_dec_cache_slots);
-  Bump cache_bump{};
-  bool measuring_cache = false;
-  bool save_cache = true;
-
-  auto run_causal_conv = [&](nn::Ctx& c, const VaeConvW& w, const __nv_bfloat16* x, int f, int h, int w_dim,
-                             __nv_bfloat16* out, const __nv_bfloat16* residual, MemState state) {
-    auto sc = c.scope();
-    const int cache_sz = 2;
-    const bool use_cache = (state != MemState::disabled);
-    const std::size_t frame_elems = std::size_t(h) * w_dim * w.c_in;
-    CacheSlot* slot = (use_cache && (measuring_cache || !c.is_measuring())) ? &cache.next() : nullptr;
-    if (measuring_cache && slot != nullptr) {
-      slot->elems = std::size_t(cache_sz) * frame_elems;
-      (void)cache_bump.alloc<__nv_bfloat16>(slot->elems);
-    }
-    const bool has_prev = (state == MemState::active);
-
-    const bool t1_collapse = (f == 1 && state == MemState::disabled);
-    nn::Tensor<__nv_bfloat16> w_t1{};
-    if (t1_collapse) w_t1 = c.alloc<__nv_bfloat16>(w.c_out * 9, w.c_in);
-    if (c.is_measuring()) return;
-
-    const __nv_bfloat16* w_ptr = w.w;
-    int eff_kt = 3;
-    int eff_pad_t = 2;
-    bool eff_rep = !has_prev;
-    if (t1_collapse) {
-      vae_ops::collapse_temporal_weights_t1(w.w, w_t1.data, std::size_t(w.c_out) * 9 * w.c_in, c.stream);
-      w_ptr = w_t1.data;
-      eff_kt = 1;
-      eff_pad_t = 0;
-      eff_rep = false;
-    }
-
-    conv::Conv3dParams cp{};
-    cp.x = x;
-    cp.cache = has_prev ? slot->dev : nullptr;
-    cp.weight = w_ptr;
-    cp.bias = w.b;
-    cp.residual = residual;
-    cp.out = out;
-    cp.frames = f;
-    cp.c_len = has_prev ? cache_sz : 0;
-    cp.h_in = h;
-    cp.w_in = w_dim;
-    cp.h_out = h;
-    cp.w_out = w_dim;
-    cp.c_in = w.c_in;
-    cp.c_out = w.c_out;
-    cp.kt = eff_kt;
-    cp.stride = 1;
-    cp.pad_top = 1;
-    cp.pad_left = 1;
-    cp.stride_t = 1;
-    cp.frames_in = f;
-    cp.replicate_first_frame = eff_rep;
-    cp.pad_t = eff_pad_t;
-    conv::conv3d_bf16(cp, c.stream);
-
-    if (use_cache && save_cache && slot != nullptr && slot->dev != nullptr) {
-      update_gpu_cache_slot(slot->dev, x, f, cache_sz, frame_elems, has_prev, c.stream);
-    }
-  };
-
-  auto run_resnet = [&](nn::Ctx& c, const VaeResnetW& r, __nv_bfloat16* x, __nv_bfloat16* out, int f, int h,
-                        int w_dim, MemState st, std::size_t act_elems) {
-    auto sc = c.scope();
-    const std::size_t x_elems = round_up(std::size_t(f) * h * w_dim * r.norm1.channels, std::size_t(128));
-    const std::size_t out_elems = round_up(std::size_t(f) * h * w_dim * r.norm2.channels, std::size_t(128));
-    const bool reuse_h2 = (out_elems * 2 <= act_elems);
-    __nv_bfloat16* h2_ptr =
-        reuse_h2 ? (out + out_elems) : c.alloc<__nv_bfloat16>(f * h * w_dim, r.norm2.channels).data;
-    if (r.has_shortcut) {
-      run_linear_1x1(c, r.shortcut, x, f * h * w_dim, out);
-      run_group_norm(c, r.norm1, x, x, f, h, w_dim, true);
-      run_causal_conv(c, r.conv1, x, f, h, w_dim, h2_ptr, nullptr, st);
-      run_group_norm(c, r.norm2, h2_ptr, h2_ptr, f, h, w_dim, true);
-      run_causal_conv(c, r.conv2, h2_ptr, f, h, w_dim, out, out, st);
-    } else {
-      const bool reuse_h1 = (x_elems * 2 <= act_elems);
-      {
-        auto sc1 = c.scope();
-        __nv_bfloat16* h1_ptr =
-            reuse_h1 ? (x + x_elems) : c.alloc<__nv_bfloat16>(f * h * w_dim, r.norm1.channels).data;
-        run_group_norm(c, r.norm1, x, h1_ptr, f, h, w_dim, true);
-        run_causal_conv(c, r.conv1, h1_ptr, f, h, w_dim, h2_ptr, nullptr, st);
-      }
-      run_group_norm(c, r.norm2, h2_ptr, h2_ptr, f, h, w_dim, true);
-      run_causal_conv(c, r.conv2, h2_ptr, f, h, w_dim, out, x, st);
-    }
-  };
 
   auto run_decode_slice = [&](nn::Ctx& c, const float* lat_slice_host, int l_cnt, int f_out, MemState st,
                               float* pix_slice_dev) {
@@ -864,20 +679,20 @@ void SeedVr2Vae::decode_tile_slices(const float* lat_cthw, int full_h_lat, int f
         vae_ops::unscale_latent_to_ndhwc(lat_f32.data, z_bf16.data, l_cnt, th_lat, tw_lat, 1.0f / k_vae_scale,
                                          c.stream);
       }
-      run_causal_conv(c, dec_.conv_in, z_bf16.data, cur_f, cur_h, cur_w, cur_ptr, nullptr, st);
+      run_causal_conv(c, dec_.conv_in, z_bf16.data, cur_f, cur_h, cur_w, 1, 1, 1, cur_ptr, nullptr, st, cache);
     }
 
-    run_resnet(c, dec_.mid.resnet0, cur_ptr, nxt_ptr, cur_f, cur_h, cur_w, st, act_elems);
+    run_resnet(c, dec_.mid.resnet0, cur_ptr, nxt_ptr, cur_f, cur_h, cur_w, st, act_elems, cache);
     std::swap(cur_ptr, nxt_ptr);
     run_mid_attn(c, dec_.mid.attn, cur_ptr, cur_f, cur_h, cur_w);
-    run_resnet(c, dec_.mid.resnet1, cur_ptr, nxt_ptr, cur_f, cur_h, cur_w, st, act_elems);
+    run_resnet(c, dec_.mid.resnet1, cur_ptr, nxt_ptr, cur_f, cur_h, cur_w, st, act_elems, cache);
     std::swap(cur_ptr, nxt_ptr);
 
     for (int bi = 0; bi < 4; ++bi) {
       const VaeUpBlockW& blk = dec_.up[bi];
       const int c_out = k_dec_ch[bi];
       for (int ri = 0; ri < 3; ++ri) {
-        run_resnet(c, blk.resnets[ri], cur_ptr, nxt_ptr, cur_f, cur_h, cur_w, st, act_elems);
+        run_resnet(c, blk.resnets[ri], cur_ptr, nxt_ptr, cur_f, cur_h, cur_w, st, act_elems, cache);
         std::swap(cur_ptr, nxt_ptr);
       }
       if (blk.has_upsample) {
@@ -901,7 +716,7 @@ void SeedVr2Vae::decode_tile_slices(const float* lat_cthw, int full_h_lat, int f
           }
           std::swap(cur_ptr, nxt_ptr);
         }
-        run_causal_conv(c, blk.conv, cur_ptr, next_f, next_h, next_w, nxt_ptr, nullptr, st);
+        run_causal_conv(c, blk.conv, cur_ptr, next_f, next_h, next_w, 1, 1, 1, nxt_ptr, nullptr, st, cache);
         std::swap(cur_ptr, nxt_ptr);
         cur_f = next_f;
         cur_h = next_h;
@@ -910,7 +725,7 @@ void SeedVr2Vae::decode_tile_slices(const float* lat_cthw, int full_h_lat, int f
     }
 
     run_group_norm(c, dec_.norm_out, cur_ptr, cur_ptr, cur_f, cur_h, cur_w, true);
-    run_causal_conv(c, dec_.conv_out, cur_ptr, cur_f, cur_h, cur_w, nxt_ptr, nullptr, st);
+    run_causal_conv(c, dec_.conv_out, cur_ptr, cur_f, cur_h, cur_w, 1, 1, 1, nxt_ptr, nullptr, st, cache);
     if (!c.is_measuring()) {
       vae_ops::bf16_to_f32_crop(nxt_ptr, pix_slice_dev, f_out, cur_h, cur_w, cur_h, cur_w, c.stream);
     }
@@ -920,21 +735,15 @@ void SeedVr2Vae::decode_tile_slices(const float* lat_cthw, int full_h_lat, int f
   for (std::size_t si = 0; si < slices.size(); ++si) {
     const SliceSpec& sl = slices[si];
     nn::Ctx m = nn::Ctx::measure();
-    measuring_cache = (si == 0 && sl.state != MemState::disabled);
-    if (measuring_cache) cache.begin_slice();
+    cache.measuring = (si == 0 && sl.state != MemState::disabled);
+    if (cache.measuring) cache.begin_slice();
     auto pix_dev = m.alloc<float>(sl.f_count * th_pix * tw_pix, 3);
     run_decode_slice(m, nullptr, sl.l_count, sl.f_count, sl.state, pix_dev.data);
-    measuring_cache = false;
+    cache.measuring = false;
     max_scratch = std::max(max_scratch, m.total_bytes());
   }
   scratch_.resize(max_scratch);
-  if (cache_bump.bytes() > 0) {
-    cache_arena_.resize(cache_bump.bytes());
-    Bump cb = Bump::over(cache_arena_.at(0), cache_arena_.capacity());
-    for (CacheSlot& s : cache.slots) {
-      if (s.elems > 0) s.dev = cb.alloc<__nv_bfloat16>(s.elems);
-    }
-  }
+  cache.materialize(cache_arena_);
 
   int max_f_count = 0;
   for (const SliceSpec& sl : slices) max_f_count = std::max(max_f_count, sl.f_count);
@@ -947,9 +756,9 @@ void SeedVr2Vae::decode_tile_slices(const float* lat_cthw, int full_h_lat, int f
   std::vector<float> lat_slice;
   for (std::size_t si = 0; si < slices.size(); ++si) {
     const SliceSpec& sl = slices[si];
-    check_cancelled();
+    throw_if_cancelled(cancel_flag_);
     cache.begin_slice();
-    save_cache = (si + 1 < slices.size());
+    cache.save = (si + 1 < slices.size());
     lat_slice.resize(std::size_t(k_latent_channels) * sl.l_count * th_lat * tw_lat);
     for (int ch = 0; ch < k_latent_channels; ++ch) {
       for (int fi = 0; fi < sl.l_count; ++fi) {
@@ -1036,35 +845,16 @@ std::vector<float> SeedVr2Vae::decode(const float* lat_cthw, int t_lat, int h_la
     const int blend_ov = ov_l * 8;
 
     for (const TileRange& tr : tiles) {
-      check_cancelled();
+      throw_if_cancelled(cancel_flag_);
       const int th_l = tr.y1 - tr.y0;
       const int tw_l = tr.x1 - tr.x0;
       const int th = th_l * 8;
       const int tw = tw_l * 8;
       const int ys = tr.y0 * 8;
       const int xs = tr.x0 * 8;
-      const int cur_ov_h = std::min(blend_ov, th / 2);
-      const int cur_ov_w = std::min(blend_ov, tw / 2);
-
-      std::vector<float> wh(static_cast<std::size_t>(th), 1.0f);
-      std::vector<float> ww(static_cast<std::size_t>(tw), 1.0f);
-      if (cur_ov_h > 0) {
-        const auto r = make_cosine_ramp(cur_ov_h);
-        if (tr.y0 > 0) std::copy(r.begin(), r.end(), wh.begin());
-        if (tr.y1 < h_lat)
-          for (int i = 0; i < cur_ov_h; ++i) wh[static_cast<std::size_t>(th - cur_ov_h + i)] = 1.0f - r[i];
-      }
-      if (cur_ov_w > 0) {
-        const auto r = make_cosine_ramp(cur_ov_w);
-        if (tr.x0 > 0) std::copy(r.begin(), r.end(), ww.begin());
-        if (tr.x1 < w_lat)
-          for (int i = 0; i < cur_ov_w; ++i) ww[static_cast<std::size_t>(tw - cur_ov_w + i)] = 1.0f - r[i];
-      }
-      for (int y = 0; y < th; ++y) {
-        const float wy = wh[static_cast<std::size_t>(y)];
-        float* w_row = weight_acc.data() + std::size_t(ys + y) * w_pad + xs;
-        for (int x = 0; x < tw; ++x) w_row[x] += wy * ww[static_cast<std::size_t>(x)];
-      }
+      std::vector<float> wh, ww;
+      accumulate_tile_weights(th, tw, ys, xs, tr.y0 > 0, tr.y1 < h_lat, tr.x0 > 0, tr.x1 < w_lat, w_pad, blend_ov, wh,
+                              ww, weight_acc);
 
       struct BlendCtx {
         float* full_pad;

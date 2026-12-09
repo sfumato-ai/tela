@@ -250,32 +250,6 @@ __global__ void coalesce_txt_vec8_kernel(const uint4* __restrict__ out_win,
   txt_out[idx] = kernels::pack_bf16x8(acc);
 }
 
-__global__ void f16_to_bf16_vec8_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst, std::size_t n_vec8) {
-  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= n_vec8) return;
-  const uint4 u = src[i];
-  const std::uint32_t words[4] = {u.x, u.y, u.z, u.w};
-  std::uint32_t out_w[4];
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&words[k]));
-    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x, f.y);
-    out_w[k] = *reinterpret_cast<const std::uint32_t*>(&b);
-  }
-  dst[i] = make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
-}
-
-__global__ void f16_to_bf16_scalar_kernel(const __half* __restrict__ src, __nv_bfloat16* __restrict__ dst,
-                                          std::size_t count) {
-  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < count) dst[i] = __float2bfloat16(__half2float(src[i]));
-}
-
-__global__ void fill_bf16_kernel(__nv_bfloat16* __restrict__ dst, std::size_t count, __nv_bfloat16 val) {
-  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < count) dst[i] = val;
-}
-
 __global__ void scale_f32_kernel(float* __restrict__ data, std::size_t count, float scale) {
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < count) data[i] *= scale;
@@ -368,37 +342,13 @@ void unpack_window_out(const __nv_bfloat16* out_win, const std::int32_t* vid_sca
   }
 }
 
-void f16_to_bf16(const __half* src, __nv_bfloat16* dst, std::size_t count, cudaStream_t stream) {
-  if (count == 0) return;
-  H3_CHECK(src && dst, "seedvr2::f16_to_bf16: null pointer");
-  if ((count & 7u) == 0 && kernels::is_aligned16(src) && kernels::is_aligned16(dst)) {
-    const std::size_t n8 = count >> 3;
-    f16_to_bf16_vec8_kernel<<<blocks_for(n8, k_threads), k_threads, 0, stream>>>(
-        reinterpret_cast<const uint4*>(src), reinterpret_cast<uint4*>(dst), n8);
-  } else {
-    f16_to_bf16_scalar_kernel<<<blocks_for(count, k_threads), k_threads, 0, stream>>>(src, dst, count);
-  }
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void fill_bf16_constant(__nv_bfloat16* dst, std::size_t count, float value, cudaStream_t stream) {
-  if (count == 0) return;
-  H3_CHECK(dst != nullptr, "seedvr2::fill_bf16_constant: null pointer");
-  fill_bf16_kernel<<<blocks_for(count, k_threads), k_threads, 0, stream>>>(dst, count, from_f32<__nv_bfloat16>(value));
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void scale_f32(float* data, std::size_t count, float scale, cudaStream_t stream) {
-  if (count == 0) return;
-  H3_CHECK(data != nullptr, "seedvr2::scale_f32: null pointer");
-  scale_f32_kernel<<<blocks_for(count, k_threads), k_threads, 0, stream>>>(data, count, scale);
-  CUDA_CHECK(cudaGetLastError());
-}
-
 void fill_normal(float* out, std::size_t count, std::uint64_t seed, float scale, cudaStream_t stream) {
   if (count == 0) return;
   kernels::fill_normal_philox(out, count, seed, 0, stream);
-  if (scale != 1.0f) scale_f32(out, count, scale, stream);
+  if (scale != 1.0f) {
+    scale_f32_kernel<<<blocks_for(count, k_threads), k_threads, 0, stream>>>(out, count, scale);
+    CUDA_CHECK(cudaGetLastError());
+  }
 }
 
 }

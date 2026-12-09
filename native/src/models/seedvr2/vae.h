@@ -114,25 +114,6 @@ class SeedVr2Vae {
                             bool* used_tiling = nullptr);
 
  private:
-  enum class MemState : std::uint8_t { disabled, initializing, active };
-
-  struct CacheSlot {
-    __nv_bfloat16* dev = nullptr;
-    std::size_t elems = 0;
-  };
-
-  struct CausalCache {
-    std::vector<CacheSlot> slots;
-    int cursor = 0;
-    void reset(int num_slots) {
-      slots.assign(static_cast<std::size_t>(num_slots), {});
-      cursor = 0;
-    }
-    void begin_slice() noexcept { cursor = 0; }
-    CacheSlot& next() { return slots[static_cast<std::size_t>(cursor++)]; }
-  };
-
-  void check_cancelled() const;
   std::vector<float> encode_tile(const std::uint8_t* rgb_u8, int src_h, int src_w, int y0, int x0, int t_in, int tile_h,
                                  int tile_w, int t_pad, int slice_latents, cudaStream_t stream);
   void decode_tile_slices(const float* lat_cthw, int full_h_lat, int full_w_lat, int ly0, int lx0, int t_lat,

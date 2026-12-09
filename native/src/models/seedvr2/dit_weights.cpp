@@ -25,59 +25,38 @@ namespace {
 
 constexpr std::size_t k_align = 256;
 
-void read_tensor_bytes(const Safetensors& st, const std::string& key, void* dst, std::size_t expected_bytes) {
-  const TensorView& tv = st.at(key);
-  if (tv.bytes != expected_bytes) throw std::runtime_error("seedvr2 dit: byte size mismatch on " + key);
-  const ByteSource src = st.slice(tv);
-  if (src.file) src.file->read_cached(src.offset_bytes, dst, src.bytes);
-  else std::memcpy(dst, tv.data, src.bytes);
-}
-
-std::size_t advance_off(std::size_t& cur, std::size_t bytes) noexcept {
-  cur = round_up(cur, k_align);
-  const std::size_t off = cur;
-  cur += bytes;
-  return off;
-}
-
 void layout_branch(const ArchConfig& arch, bool skip_mlp, std::size_t& cur, BranchOffsets& out) {
   const std::size_t d_bf16 = std::size_t(arch.dim) * sizeof(__nv_bfloat16);
   const std::size_t hd_bf16 = std::size_t(arch.head_dim) * sizeof(__nv_bfloat16);
-  out.attn_shift = advance_off(cur, d_bf16);
-  out.attn_scale = advance_off(cur, d_bf16);
-  out.attn_gate = advance_off(cur, d_bf16);
-  out.mlp_shift = advance_off(cur, d_bf16);
-  out.mlp_scale = advance_off(cur, d_bf16);
-  out.mlp_gate = advance_off(cur, d_bf16);
-  out.norm_q = advance_off(cur, hd_bf16);
-  out.norm_k = advance_off(cur, hd_bf16);
+  out.attn_shift = quant::advance_offset(cur, d_bf16, k_align);
+  out.attn_scale = quant::advance_offset(cur, d_bf16, k_align);
+  out.attn_gate = quant::advance_offset(cur, d_bf16, k_align);
+  out.mlp_shift = quant::advance_offset(cur, d_bf16, k_align);
+  out.mlp_scale = quant::advance_offset(cur, d_bf16, k_align);
+  out.mlp_gate = quant::advance_offset(cur, d_bf16, k_align);
+  out.norm_q = quant::advance_offset(cur, hd_bf16, k_align);
+  out.norm_k = quant::advance_offset(cur, hd_bf16, k_align);
 
   const bool is_i8 = (arch.weight_format == linear::Format::int8);
   const std::size_t w_elem = is_i8 ? sizeof(std::int8_t) : sizeof(__nv_bfloat16);
-  out.qkv_w = advance_off(cur, std::size_t(3) * arch.dim * arch.dim * w_elem);
-  if (is_i8) out.qkv_scale = advance_off(cur, std::size_t(3) * arch.dim * sizeof(float));
+  out.qkv_w = quant::advance_offset(cur, std::size_t(3) * arch.dim * arch.dim * w_elem, k_align);
+  if (is_i8) out.qkv_scale = quant::advance_offset(cur, std::size_t(3) * arch.dim * sizeof(float), k_align);
 
-  out.out_w = advance_off(cur, std::size_t(arch.dim) * arch.dim * w_elem);
-  if (is_i8) out.out_scale = advance_off(cur, std::size_t(arch.dim) * sizeof(float));
-  out.out_bias = advance_off(cur, d_bf16);
+  out.out_w = quant::advance_offset(cur, std::size_t(arch.dim) * arch.dim * w_elem, k_align);
+  if (is_i8) out.out_scale = quant::advance_offset(cur, std::size_t(arch.dim) * sizeof(float), k_align);
+  out.out_bias = quant::advance_offset(cur, d_bf16, k_align);
 
   if (skip_mlp) return;
 
   const int fc1_rows = (arch.mlp_kind == MlpKind::swiglu) ? (2 * arch.mlp_hidden) : arch.mlp_hidden;
-  out.fc1_w = advance_off(cur, std::size_t(fc1_rows) * arch.dim * w_elem);
-  if (is_i8) out.fc1_scale = advance_off(cur, std::size_t(fc1_rows) * sizeof(float));
+  out.fc1_w = quant::advance_offset(cur, std::size_t(fc1_rows) * arch.dim * w_elem, k_align);
+  if (is_i8) out.fc1_scale = quant::advance_offset(cur, std::size_t(fc1_rows) * sizeof(float), k_align);
   out.has_mlp_bias = (arch.mlp_kind == MlpKind::gelu_tanh);
-  if (out.has_mlp_bias) out.fc1_bias = advance_off(cur, std::size_t(fc1_rows) * sizeof(__nv_bfloat16));
+  if (out.has_mlp_bias) out.fc1_bias = quant::advance_offset(cur, std::size_t(fc1_rows) * sizeof(__nv_bfloat16), k_align);
 
-  out.fc2_w = advance_off(cur, std::size_t(arch.dim) * arch.mlp_hidden * w_elem);
-  if (is_i8) out.fc2_scale = advance_off(cur, std::size_t(arch.dim) * sizeof(float));
-  if (out.has_mlp_bias) out.fc2_bias = advance_off(cur, d_bf16);
-}
-
-void push_f16_range(BlockLayout& blk, std::size_t off, std::size_t elems) {
-  H3_CHECK(blk.f16_range_count < int(blk.f16_ranges.size()), "seedvr2 dit: f16_ranges overflow");
-  blk.f16_ranges[static_cast<std::size_t>(blk.f16_range_count++)] = {off, elems};
-  blk.needs_f16_cast = true;
+  out.fc2_w = quant::advance_offset(cur, std::size_t(arch.dim) * arch.mlp_hidden * w_elem, k_align);
+  if (is_i8) out.fc2_scale = quant::advance_offset(cur, std::size_t(arch.dim) * sizeof(float), k_align);
+  if (out.has_mlp_bias) out.fc2_bias = quant::advance_offset(cur, d_bf16, k_align);
 }
 
 void pack_branch_small_bf16(const ArchConfig& arch, const std::string& bp, const char* branch,
@@ -109,26 +88,8 @@ void queue_branch_resident(const Safetensors& st, const ArchConfig& arch, const 
   pack_branch_small_bf16(arch, bp, branch, skip_mlp, off, stage_bf16);
 
   auto queue_mat = [&](const std::string& stem, std::size_t w_off, std::size_t sc_off, int rows, int cols) {
-    const std::string w_key = stem + ".weight";
-    const TensorView& tv = st.at(w_key);
-    const std::size_t elems = std::size_t(rows) * cols;
-    if (arch.weight_format == linear::Format::int8) {
-      if (tv.bytes != elems) throw std::runtime_error("seedvr2 dit: byte size mismatch on " + w_key);
-      copies.push_back({dst_dev + w_off, st.slice(tv)});
-      auto* sc =
-          reinterpret_cast<float*>(small.alloc_patch(dst_dev + sc_off, std::size_t(rows) * sizeof(float)));
-      quant::read_int8_row_scales(st, stem, rows, sc);
-    } else if (tv.dtype == Dtype::f16) {
-      if (tv.bytes != elems * sizeof(__half)) throw std::runtime_error("seedvr2 dit: byte size mismatch on " + w_key);
-      copies.push_back({dst_dev + w_off, st.slice(tv)});
-      push_f16_range(blk, w_off, elems);
-    } else if (tv.dtype == Dtype::bf16) {
-      if (tv.bytes != elems * sizeof(__nv_bfloat16))
-        throw std::runtime_error("seedvr2 dit: byte size mismatch on " + w_key);
-      copies.push_back({dst_dev + w_off, st.slice(tv)});
-    } else {
-      stage_bf16(w_key, w_off, elems);
-    }
+    quant::queue_matrix_resident(st, stem, rows, cols, arch.weight_format, dst_dev, w_off, sc_off, small, copies,
+                                 blk.f16_ranges, "seedvr2 dit");
   };
 
   queue_mat(bp + "attn.proj_qkv." + branch, off.qkv_w, off.qkv_scale, 3 * arch.dim, arch.dim);
@@ -139,32 +100,10 @@ void queue_branch_resident(const Safetensors& st, const ArchConfig& arch, const 
   if (arch.mlp_kind == MlpKind::swiglu) {
     const int h = arch.mlp_hidden;
     const std::size_t half_elems = std::size_t(h) * arch.dim;
-    if (arch.weight_format == linear::Format::int8) {
-      const TensorView& tv_g = st.at(mp + "proj_in_gate.weight");
-      const TensorView& tv_u = st.at(mp + "proj_in.weight");
-      if (tv_g.bytes != half_elems || tv_u.bytes != half_elems)
-        throw std::runtime_error("seedvr2 dit: swiglu byte size mismatch on " + mp);
-      copies.push_back({dst_dev + off.fc1_w, st.slice(tv_g)});
-      copies.push_back({dst_dev + off.fc1_w + half_elems, st.slice(tv_u)});
-      auto* sc = reinterpret_cast<float*>(
-          small.alloc_patch(dst_dev + off.fc1_scale, std::size_t(2 * h) * sizeof(float)));
-      quant::read_int8_row_scales(st, mp + "proj_in_gate", h, sc);
-      quant::read_int8_row_scales(st, mp + "proj_in", h, sc + h);
-    } else {
-      auto queue_half = [&](const std::string& key, std::size_t rel_off) {
-        const TensorView& tv = st.at(key);
-        if (tv.dtype == Dtype::f16) {
-          copies.push_back({dst_dev + rel_off, st.slice(tv)});
-          push_f16_range(blk, rel_off, half_elems);
-        } else if (tv.dtype == Dtype::bf16) {
-          copies.push_back({dst_dev + rel_off, st.slice(tv)});
-        } else {
-          stage_bf16(key, rel_off, half_elems);
-        }
-      };
-      queue_half(mp + "proj_in_gate.weight", off.fc1_w);
-      queue_half(mp + "proj_in.weight", off.fc1_w + half_elems * sizeof(__nv_bfloat16));
-    }
+    const std::size_t w_elem = (arch.weight_format == linear::Format::int8) ? sizeof(std::int8_t) : sizeof(__nv_bfloat16);
+    queue_mat(mp + "proj_in_gate", off.fc1_w, off.fc1_scale, h, arch.dim);
+    queue_mat(mp + "proj_in", off.fc1_w + half_elems * w_elem, off.fc1_scale + std::size_t(h) * sizeof(float), h,
+              arch.dim);
   } else {
     queue_mat(mp + "proj_in", off.fc1_w, off.fc1_scale, arch.mlp_hidden, arch.dim);
   }
@@ -182,27 +121,8 @@ void populate_branch_unmapped(const std::shared_ptr<const Safetensors>& st_owner
   pack_branch_small_bf16(arch, bp, branch, skip_mlp, off, write_bf16);
 
   auto load_mat = [&](const std::string& stem, std::size_t w_off, std::size_t sc_off, int rows, int cols) {
-    const std::string w_key = stem + ".weight";
-    const TensorView& tv = st.at(w_key);
-    const ByteSource bs = st.slice(tv);
-    const std::size_t elems = std::size_t(rows) * cols;
-    if (arch.weight_format == linear::Format::int8) {
-      if (bs.file) {
-        heap.borrow_range(blk_heap_off + w_off, elems, {st_owner, bs.file}, bs.offset_bytes);
-      } else {
-        read_tensor_bytes(st, w_key, heap.host_mut_at(blk_heap_off + w_off, elems), elems);
-      }
-      auto* sc = reinterpret_cast<float*>(heap.host_mut_at(blk_heap_off + sc_off, std::size_t(rows) * sizeof(float)));
-      quant::read_int8_row_scales(st, stem, rows, sc);
-    } else if (tv.dtype == Dtype::f16 && bs.file) {
-      heap.borrow_range(blk_heap_off + w_off, elems * sizeof(__half), {st_owner, bs.file}, bs.offset_bytes);
-      push_f16_range(blk, w_off, elems);
-    } else if (tv.dtype == Dtype::bf16 && bs.file) {
-      heap.borrow_range(blk_heap_off + w_off, elems * sizeof(__nv_bfloat16), {st_owner, bs.file}, bs.offset_bytes);
-    } else {
-      const std::size_t bytes = elems * sizeof(__nv_bfloat16);
-      read_into(st, w_key, reinterpret_cast<__nv_bfloat16*>(heap.host_mut_at(blk_heap_off + w_off, bytes)), elems);
-    }
+    quant::populate_matrix_unmapped(st_owner, stem, rows, cols, arch.weight_format, heap, blk_heap_off, w_off, sc_off,
+                                    blk.f16_ranges, "seedvr2 dit");
   };
 
   load_mat(bp + "attn.proj_qkv." + branch, off.qkv_w, off.qkv_scale, 3 * arch.dim, arch.dim);
@@ -213,29 +133,10 @@ void populate_branch_unmapped(const std::shared_ptr<const Safetensors>& st_owner
   if (arch.mlp_kind == MlpKind::swiglu) {
     const int h = arch.mlp_hidden;
     const std::size_t half_elems = std::size_t(h) * arch.dim;
-    if (arch.weight_format == linear::Format::int8) {
-      const TensorView& tv_g = st.at(mp + "proj_in_gate.weight");
-      const TensorView& tv_u = st.at(mp + "proj_in.weight");
-      const ByteSource bs_g = st.slice(tv_g);
-      const ByteSource bs_u = st.slice(tv_u);
-      if (bs_g.file && bs_u.file) {
-        heap.borrow_range(blk_heap_off + off.fc1_w, half_elems, {st_owner, bs_g.file}, bs_g.offset_bytes);
-        heap.borrow_range(blk_heap_off + off.fc1_w + half_elems, half_elems, {st_owner, bs_u.file}, bs_u.offset_bytes);
-      } else {
-        std::byte* w_dst = heap.host_mut_at(blk_heap_off + off.fc1_w, 2 * half_elems);
-        read_tensor_bytes(st, mp + "proj_in_gate.weight", w_dst, half_elems);
-        read_tensor_bytes(st, mp + "proj_in.weight", w_dst + half_elems, half_elems);
-      }
-      auto* sc =
-          reinterpret_cast<float*>(heap.host_mut_at(blk_heap_off + off.fc1_scale, std::size_t(2 * h) * sizeof(float)));
-      quant::read_int8_row_scales(st, mp + "proj_in_gate", h, sc);
-      quant::read_int8_row_scales(st, mp + "proj_in", h, sc + h);
-    } else {
-      const std::size_t bytes = 2 * half_elems * sizeof(__nv_bfloat16);
-      auto* w_dst = reinterpret_cast<__nv_bfloat16*>(heap.host_mut_at(blk_heap_off + off.fc1_w, bytes));
-      read_into(st, mp + "proj_in_gate.weight", w_dst, half_elems);
-      read_into(st, mp + "proj_in.weight", w_dst + half_elems, half_elems);
-    }
+    const std::size_t w_elem = (arch.weight_format == linear::Format::int8) ? sizeof(std::int8_t) : sizeof(__nv_bfloat16);
+    load_mat(mp + "proj_in_gate", off.fc1_w, off.fc1_scale, h, arch.dim);
+    load_mat(mp + "proj_in", off.fc1_w + half_elems * w_elem, off.fc1_scale + std::size_t(h) * sizeof(float), h,
+             arch.dim);
   } else {
     load_mat(mp + "proj_in", off.fc1_w, off.fc1_scale, arch.mlp_hidden, arch.dim);
   }
@@ -276,48 +177,12 @@ void quantize_branch_on_gpu(const Safetensors& st, const ArchConfig& arch, const
                      reinterpret_cast<float*>(blk_dev + off.fc2_scale), stream);
 }
 
-}
-
-namespace detail {
-
-void cast_block_f16_ranges(const BlockLayout& blk, std::byte* dev_base, cudaStream_t stream) {
-  if (!blk.needs_f16_cast) return;
-  for (int r = 0; r < blk.f16_range_count; ++r) {
-    const F16Range& rg = blk.f16_ranges[static_cast<std::size_t>(r)];
-    norm::f16_to_bf16_inplace(dev_base + rg.offset, rg.elems, stream);
-  }
-}
-
-void build_ring_pieces(const Heap& heap, const std::vector<BlockLayout>& blocks, int resident_blocks,
-                       Pieces& out_pieces) {
-  out_pieces.copies.clear();
-  out_pieces.slot_bytes = 0;
-  for (int i = resident_blocks; i < int(blocks.size()); ++i) {
-    out_pieces.slot_bytes = std::max(out_pieces.slot_bytes, blocks[static_cast<std::size_t>(i)].bytes);
-  }
-  if (out_pieces.slot_bytes == 0) return;
-  out_pieces.copies.reserve(static_cast<std::size_t>(blocks.size() - resident_blocks));
-  for (int i = resident_blocks; i < int(blocks.size()); ++i) {
-    const BlockLayout& blk = blocks[static_cast<std::size_t>(i)];
-    out_pieces.copies.push_back(heap.host_copies(blk.heap_offset, blk.bytes));
-  }
-}
-
-std::uint64_t hash_weights(const ArchConfig& arch, std::uintptr_t fixed_base, std::uintptr_t heap_base,
-                           int resident_blocks) noexcept {
-  std::uint64_t h = 14695981039346656037ull;
-  auto mix = [&](std::uint64_t v) {
-    h ^= v;
-    h *= 1099511628211ull;
-  };
-  mix(static_cast<std::uint64_t>(arch.depth));
-  mix(static_cast<std::uint64_t>(arch.dim));
-  mix(static_cast<std::uint64_t>(arch.mm_layers));
-  mix(static_cast<std::uint64_t>(arch.weight_format));
-  mix(static_cast<std::uint64_t>(fixed_base));
-  mix(static_cast<std::uint64_t>(heap_base));
-  mix(static_cast<std::uint64_t>(resident_blocks));
-  return h;
+std::uint64_t hash_seedvr2_weights(const ArchConfig& arch, std::uintptr_t fixed_base, std::uintptr_t heap_base,
+                                   int resident_blocks) noexcept {
+  return quant::hash_weights_fnv1a({static_cast<std::uint64_t>(arch.depth), static_cast<std::uint64_t>(arch.dim),
+                                    static_cast<std::uint64_t>(arch.mm_layers),
+                                    static_cast<std::uint64_t>(arch.weight_format), fixed_base, heap_base,
+                                    static_cast<std::uint64_t>(resident_blocks)});
 }
 
 }
@@ -478,7 +343,7 @@ void SeedVr2Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchCon
     const bool spill_tail = (unmapped_total > 0) && os::prefers_nvme_spill(unmapped_total);
 
     for (int i = 0; i < arch_.depth; ++i) {
-      check_cancelled();
+      throw_if_cancelled(cancel_flag_);
       BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
       if (i == resident_blocks_) heap_.align_granularity();
       const bool res = (i < resident_blocks_);
@@ -508,7 +373,7 @@ void SeedVr2Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchCon
     quant::StagedSmall small;
     std::vector<DevCopy> copies;
     for (int i = 0; i < arch_.depth; ++i) {
-      check_cancelled();
+      throw_if_cancelled(cancel_flag_);
       BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
       if (i == resident_blocks_) heap_.align_granularity();
       const bool res = (i < resident_blocks_);
@@ -541,11 +406,10 @@ void SeedVr2Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchCon
     }
     for (int i = 0; i < resident_blocks_; ++i) {
       BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
-      if (blk.needs_f16_cast) {
+      if (!blk.f16_ranges.empty()) {
         std::byte* dst_dev = reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset;
-        detail::cast_block_f16_ranges(blk, dst_dev, stream);
-        blk.needs_f16_cast = false;
-        blk.f16_range_count = 0;
+        quant::cast_f16_ranges(blk.f16_ranges, dst_dev, stream);
+        blk.f16_ranges.clear();
       }
     }
   }
@@ -556,14 +420,14 @@ void SeedVr2Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchCon
     if (!heap_.host_is_pinned() && heap_.borrowed_bytes() == 0) {
       perf::state().note("seedvr2_host_pin_degraded", "SeedVR2 DiT streaming tail running pageable under host RAM cap");
     }
-    detail::build_ring_pieces(heap_, blocks_, resident_blocks_, ring_pieces_);
+    quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
     ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
   } else {
     ring_pieces_ = {};
     ring_arena_.release();
   }
 
-  weights_hash_ = detail::hash_weights(arch_, reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
+  weights_hash_ = hash_seedvr2_weights(arch_, reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
                                        heap_.base_address(), resident_blocks_);
   loaded_ = true;
 }
@@ -592,19 +456,19 @@ void SeedVr2Dit::rebudget(std::size_t vram_budget_bytes, cudaStream_t stream) {
 
   for (int i = old_res; i < target_res; ++i) {
     BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
-    if (blk.needs_f16_cast) {
-      detail::cast_block_f16_ranges(blk, reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset, stream);
+    if (!blk.f16_ranges.empty()) {
+      quant::cast_f16_ranges(blk.f16_ranges, reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset, stream);
     }
   }
   resident_blocks_ = target_res;
   ring_slots_ = target_slots;
   if (resident_blocks_ < arch_.depth) {
-    detail::build_ring_pieces(heap_, blocks_, resident_blocks_, ring_pieces_);
+    quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
     ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
   } else {
     ring_pieces_ = {};
   }
-  weights_hash_ = detail::hash_weights(arch_, reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
+  weights_hash_ = hash_seedvr2_weights(arch_, reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
                                        heap_.base_address(), resident_blocks_);
 }
 

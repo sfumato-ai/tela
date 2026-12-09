@@ -8,6 +8,7 @@
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
 #include "models/common/graph.h"
+#include "models/common/quantize.h"
 #include "models/seedvr2/config.h"
 #include "models/seedvr2/window.h"
 #include "nn/linear.h"
@@ -51,19 +52,12 @@ struct BranchOffsets {
   bool has_mlp_bias = false;
 };
 
-struct F16Range {
-  std::size_t offset = 0;
-  std::size_t elems = 0;
-};
-
 struct BlockLayout {
   std::size_t heap_offset = 0;
   std::size_t bytes = 0;
   bool shared = false;
   bool last_vid_only = false;
-  bool needs_f16_cast = false;
-  int f16_range_count = 0;
-  std::array<F16Range, 12> f16_ranges{};
+  std::vector<quant::F16Range> f16_ranges;
   BranchOffsets vid{};
   BranchOffsets txt{};
 };
@@ -170,7 +164,6 @@ class SeedVr2Dit {
   void clear_graph_cache() noexcept { graph_cache_.clear(); }
 
  private:
-  void check_cancelled() const;
   void ensure_restored(cudaStream_t stream);
   void prepare_windows(int t_lat, int h_lat, int w_lat, int txt_len, cudaStream_t stream);
   void stage_all_resident_mods(cudaStream_t stream);
@@ -212,13 +205,5 @@ class SeedVr2Dit {
 
   model::GraphCache<GraphKey, std::monostate, 4, WarmShapeKey, 16> graph_cache_;
 };
-
-namespace detail {
-void cast_block_f16_ranges(const BlockLayout& blk, std::byte* dev_base, cudaStream_t stream);
-void build_ring_pieces(const Heap& heap, const std::vector<BlockLayout>& blocks, int resident_blocks,
-                       Pieces& out_pieces);
-std::uint64_t hash_weights(const ArchConfig& arch, std::uintptr_t fixed_base, std::uintptr_t heap_base,
-                           int resident_blocks) noexcept;
-}
 
 }

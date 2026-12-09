@@ -31,12 +31,6 @@ void pixel_shuffle_3d(const __nv_bfloat16* src, __nv_bfloat16* dst, int frames, 
 void collapse_temporal_weights_t1(const __nv_bfloat16* w_3d, __nv_bfloat16* w_2d, std::size_t elems_per_dt,
                                   cudaStream_t stream);
 
-void f32_bias_to_bf16(const float* src, const float* bias, const __nv_bfloat16* residual, __nv_bfloat16* dst, int rows,
-                      int cols, cudaStream_t stream);
-
-void softmax_rows_f32_to_bf16(const float* scores, __nv_bfloat16* probs, int rows, int cols, float scale,
-                              cudaStream_t stream);
-
 void online_softmax_block_f32_to_bf16(const float* scores, __nv_bfloat16* probs, float* row_max, float* row_sum,
                                       float* row_alpha, int rows, int cols, float scale, bool first_block,
                                       bool single_block, cudaStream_t stream);

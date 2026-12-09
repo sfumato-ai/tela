@@ -32,11 +32,6 @@ std::string detect_prefix(const Safetensors& st) {
   throw parse::ValidationError(st.path().string() + ": " + msg, "upscaler");
 }
 
-const TensorView& need_tensor(const Safetensors& st, const std::string& name) {
-  if (!st.has(name)) bad_ckpt(st, "missing required tensor " + name);
-  return st.at(name);
-}
-
 ColorFixKind parse_color_fix(std::string_view value) {
   const std::string low = ascii_lower(value);
   if (low == "lab") return ColorFixKind::lab;
@@ -44,48 +39,6 @@ ColorFixKind parse_color_fix(std::string_view value) {
   if (low == "adain") return ColorFixKind::adain;
   if (low == "off" || low == "none") return ColorFixKind::off;
   fail("upscaler", value, "color-fix must be one of lab, wavelet, adain, off");
-}
-
-std::optional<linear::Format> parse_quant(std::string_view value) {
-  const std::string low = ascii_lower(value);
-  if (low == "auto") return std::nullopt;
-  if (low == "int8") return linear::Format::int8;
-  if (low == "bf16" || low == "fp16") return linear::Format::bf16;
-  fail("upscaler:quant", value, "must be one of auto, int8, bf16, fp16");
-}
-
-fs::path find_matching_file(std::span<const parse::ModelRoot> roots, std::span<const std::string_view> folders,
-                            std::span<const std::string_view> preferred, std::string_view substr_a,
-                            std::string_view substr_b) {
-  std::error_code ec;
-  for (const std::string_view name : preferred) {
-    for (const parse::ModelRoot& rt : roots) {
-      if (rt.dir.empty()) continue;
-      for (const std::string_view folder : folders) {
-        const fs::path cand = rt.dir / folder / name;
-        if (fs::is_regular_file(cand, ec) && !ec) return cand;
-      }
-    }
-  }
-  std::vector<fs::path> hits;
-  for (const parse::ModelRoot& rt : roots) {
-    if (rt.dir.empty()) continue;
-    for (const std::string_view folder : folders) {
-      const fs::path dir = rt.dir / folder;
-      if (!fs::is_directory(dir, ec) || ec) continue;
-      for (const auto& de : fs::directory_iterator(dir, ec)) {
-        if (!fs::is_regular_file(de.path(), ec) || ec) continue;
-        const std::string low = ascii_lower(de.path().filename().string());
-        if (!low.ends_with(".safetensors")) continue;
-        if (!substr_a.empty() && low.find(substr_a) == std::string::npos) continue;
-        if (!substr_b.empty() && low.find(substr_b) == std::string::npos) continue;
-        hits.push_back(de.path());
-      }
-    }
-  }
-  if (hits.empty()) return {};
-  std::sort(hits.begin(), hits.end());
-  return hits.front();
 }
 
 }
@@ -99,12 +52,12 @@ std::optional<ArchConfig> probe_arch(const Safetensors& st) {
   ArchConfig cfg;
   cfg.prefix = pfx;
 
-  const TensorView& vid_in_w = need_tensor(st, pfx + "vid_in.proj.weight");
-  const TensorView& vid_out_w = need_tensor(st, pfx + "vid_out.proj.weight");
-  const TensorView& txt_in_w = need_tensor(st, pfx + "txt_in.weight");
-  const TensorView& emb_out_w = need_tensor(st, pfx + "emb_in.proj_out.weight");
-  const TensorView& pos_cond = need_tensor(st, pfx + "positive_conditioning");
-  const TensorView& neg_cond = need_tensor(st, pfx + "negative_conditioning");
+  const TensorView& vid_in_w = quant::require_tensor(st, pfx + "vid_in.proj.weight");
+  const TensorView& vid_out_w = quant::require_tensor(st, pfx + "vid_out.proj.weight");
+  const TensorView& txt_in_w = quant::require_tensor(st, pfx + "txt_in.weight");
+  const TensorView& emb_out_w = quant::require_tensor(st, pfx + "emb_in.proj_out.weight");
+  const TensorView& pos_cond = quant::require_tensor(st, pfx + "positive_conditioning");
+  const TensorView& neg_cond = quant::require_tensor(st, pfx + "negative_conditioning");
 
   if (vid_in_w.shape.size() != 2 || vid_in_w.shape[1] != k_vid_in_patch_cols)
     bad_ckpt(st, "vid_in.proj.weight must have shape [D, 132]");
@@ -136,13 +89,13 @@ std::optional<ArchConfig> probe_arch(const Safetensors& st) {
   }
 
   const std::string b0_branch = (cfg.mm_layers > 0) ? "vid" : "all";
-  const TensorView& nq0 = need_tensor(st, pfx + "blocks.0.attn.norm_q." + b0_branch + ".weight");
+  const TensorView& nq0 = quant::require_tensor(st, pfx + "blocks.0.attn.norm_q." + b0_branch + ".weight");
   if (nq0.shape.size() != 1 || nq0.shape[0] <= 0) bad_ckpt(st, "invalid norm_q weight shape");
   cfg.head_dim = static_cast<int>(nq0.shape[0]);
   if (cfg.dim % cfg.head_dim != 0) bad_ckpt(st, "dim must be divisible by head_dim");
   cfg.heads = cfg.dim / cfg.head_dim;
 
-  const TensorView& freqs0 = need_tensor(st, pfx + "blocks.0.attn.rope.rope.freqs");
+  const TensorView& freqs0 = quant::require_tensor(st, pfx + "blocks.0.attn.rope.rope.freqs");
   if (freqs0.shape.size() != 1 || freqs0.shape[0] <= 0) bad_ckpt(st, "invalid rope freqs shape");
   cfg.rope_freqs_per_axis = static_cast<int>(freqs0.shape[0]);
   cfg.rot_dim = 6 * cfg.rope_freqs_per_axis;
@@ -151,19 +104,19 @@ std::optional<ArchConfig> probe_arch(const Safetensors& st) {
 
   const bool has_gate = st.has(pfx + "blocks.0.mlp." + b0_branch + ".proj_in_gate.weight");
   cfg.mlp_kind = has_gate ? MlpKind::swiglu : MlpKind::gelu_tanh;
-  const TensorView& mlp_in = need_tensor(st, pfx + "blocks.0.mlp." + b0_branch + ".proj_in.weight");
+  const TensorView& mlp_in = quant::require_tensor(st, pfx + "blocks.0.mlp." + b0_branch + ".proj_in.weight");
   if (mlp_in.shape.size() != 2 || mlp_in.shape[1] != cfg.dim || mlp_in.shape[0] <= 0)
     bad_ckpt(st, "invalid blocks.0.mlp proj_in shape");
   cfg.mlp_hidden = static_cast<int>(mlp_in.shape[0]);
 
   cfg.has_vid_out_norm = st.has(pfx + "vid_out_norm.weight");
   if (cfg.has_vid_out_norm) {
-    (void)need_tensor(st, pfx + "vid_out_ada.out_scale");
-    (void)need_tensor(st, pfx + "vid_out_ada.out_shift");
+    (void)quant::require_tensor(st, pfx + "vid_out_ada.out_scale");
+    (void)quant::require_tensor(st, pfx + "vid_out_ada.out_shift");
   }
   cfg.is_last_layer_vid_only = (cfg.dim != k_dim_7b);
 
-  const TensorView& qkv0 = need_tensor(st, pfx + "blocks.0.attn.proj_qkv." + b0_branch + ".weight");
+  const TensorView& qkv0 = quant::require_tensor(st, pfx + "blocks.0.attn.proj_qkv." + b0_branch + ".weight");
   if (qkv0.dtype == Dtype::i8) {
     cfg.weight_format = linear::Format::int8;
     try {
@@ -260,7 +213,7 @@ Options parse(const engine::Options& base) {
     } else if (k == "seed") {
       opts.seed = number<std::uint64_t>("upscaler:seed", v, v);
     } else if (k == "quant") {
-      opts.quant = parse_quant(v);
+      opts.quant = quant::parse_dit_quant(v);
     } else {
       fail("upscaler", k + "=" + v,
            "unsupported SeedVR2 modifier '" + k +
@@ -271,19 +224,8 @@ Options parse(const engine::Options& base) {
 }
 
 linear::Format resolve_weight_format(const ArchConfig& arch, const Options& opts) {
-  if (!opts.quant) return arch.weight_format;
-  const linear::Format req = *opts.quant;
-  if (arch.weight_format == linear::Format::int8 && req == linear::Format::bf16) {
-    throw parse::ValidationError(
-        "seedvr2: checkpoint is pre-quantized INT8; :quant=bf16 requires an FP16/BF16 checkpoint", "upscaler");
-  }
-  if (req != linear::Format::int8 && req != linear::Format::bf16) {
-    throw parse::ValidationError("seedvr2: unsupported quant (allowed: int8, bf16)", "upscaler");
-  }
-  if (req == linear::Format::int8 && ((arch.dim % 256) != 0 || (arch.mlp_hidden % 256) != 0)) {
-    throw parse::ValidationError("seedvr2: on-the-fly INT8 requires dim and mlp_hidden divisible by 256", "upscaler");
-  }
-  return req;
+  return quant::resolve_dit_weight_format(arch.weight_format, opts.quant, arch.dim, arch.mlp_hidden, "seedvr2",
+                                          "mlp_hidden");
 }
 
 fs::path resolve_alias(std::string_view alias, std::span<const parse::ModelRoot> roots) {
@@ -295,7 +237,7 @@ fs::path resolve_alias(std::string_view alias, std::span<const parse::ModelRoot>
         "seedvr2_ema_3b_fp16.safetensors",
         "seedvr2_ema_3b_fp8_e4m3fn.safetensors",
     };
-    return find_matching_file(roots, k_folders, k_pref, "seedvr2", "3b");
+    return quant::find_matching_safetensors(roots, k_folders, k_pref, "seedvr2", "3b");
   }
   if (low == "seedvr2-7b" || low == "seedvr2_7b" || low == "seedvr2-7b-sharp") {
     static constexpr std::string_view k_pref[] = {
@@ -303,7 +245,7 @@ fs::path resolve_alias(std::string_view alias, std::span<const parse::ModelRoot>
         "seedvr2_ema_7b_sharp_fp16.safetensors",
         "seedvr2_ema_7b_fp16.safetensors",
     };
-    return find_matching_file(roots, k_folders, k_pref, "seedvr2", "7b");
+    return quant::find_matching_safetensors(roots, k_folders, k_pref, "seedvr2", "7b");
   }
   return {};
 }
@@ -315,25 +257,16 @@ fs::path resolve_vae_path(const engine::Options& base, const Options& opts) {
     return parse::resolve_model(opts.vae, "vae", roots, "seedvr2 vae");
   }
 
-  std::vector<parse::ModelRoot> search = roots;
-  if (!base.checkpoint.empty()) {
-    std::error_code ec;
-    const fs::path ckpt_dir = base.checkpoint.parent_path();
-    const fs::path sibling_root = ckpt_dir.parent_path();
-    if (!sibling_root.empty() && fs::is_directory(sibling_root / "vae", ec))
-      search.insert(search.begin(), {sibling_root, "sibling"});
-    if (!ckpt_dir.empty() && fs::is_directory(ckpt_dir, ec)) search.push_back({ckpt_dir, "ckpt_dir"});
-  }
-
+  const std::vector<parse::ModelRoot> search = quant::vae_search_roots(roots, base.checkpoint);
   static constexpr std::string_view k_folders[] = {"vae", "."};
   static constexpr std::string_view k_pref[] = {
       "seedvr2_ema_vae_fp16.safetensors",
       "ema_vae_fp16.safetensors",
       "seedvr2_ema_vae_bf16.safetensors",
   };
-  const fs::path found = find_matching_file(search, k_folders, k_pref, "seedvr2", "vae");
+  const fs::path found = quant::find_matching_safetensors(search, k_folders, k_pref, "seedvr2", "vae");
   if (!found.empty()) return found;
-  return find_matching_file(search, k_folders, k_pref, "ema_vae", "");
+  return quant::find_matching_safetensors(search, k_folders, k_pref, "ema_vae", "");
 }
 
 void validate(const engine::Options& base) {

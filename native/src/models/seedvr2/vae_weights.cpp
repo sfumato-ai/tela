@@ -216,9 +216,11 @@ void SeedVr2Vae::load_encoder(const Safetensors& st, cudaStream_t stream) {
   VaePacker pack{&st, Bump::over(enc_arena_.at(0), bytes), host.data()};
   pack.pack_encoder(enc_);
 
-  PinnedUploader up("seedvr2_vae_enc_unpinned");
-  up.upload(enc_arena_.at(0), host.data(), bytes, stream);
-  up.drain();
+  {
+    PinnedUploader up("seedvr2_vae_enc_unpinned");
+    PinnedUploader::DrainGuard drain(up);
+    up.upload(enc_arena_.at(0), host.data(), bytes, stream);
+  }
   has_enc_ = true;
 }
 
@@ -235,9 +237,11 @@ void SeedVr2Vae::load_decoder(const Safetensors& st, cudaStream_t stream) {
   VaePacker pack{&st, Bump::over(dec_arena_.at(0), bytes), host.data()};
   pack.pack_decoder(dec_);
 
-  PinnedUploader up("seedvr2_vae_dec_unpinned");
-  up.upload(dec_arena_.at(0), host.data(), bytes, stream);
-  up.drain();
+  {
+    PinnedUploader up("seedvr2_vae_dec_unpinned");
+    PinnedUploader::DrainGuard drain(up);
+    up.upload(dec_arena_.at(0), host.data(), bytes, stream);
+  }
   has_dec_ = true;
 }
 

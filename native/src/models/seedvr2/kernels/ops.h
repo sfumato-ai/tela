@@ -4,7 +4,6 @@
 #include "models/seedvr2/window.h"
 
 #include <cuda_bf16.h>
-#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -33,12 +32,6 @@ void pack_window_qkv(const __nv_bfloat16* vid_qkv, const __nv_bfloat16* txt_qkv,
 void unpack_window_out(const __nv_bfloat16* out_win, const std::int32_t* vid_scatter_src,
                        const std::int32_t* txt_win_offsets, __nv_bfloat16* vid_out, __nv_bfloat16* txt_out,
                        int vid_rows, int txt_rows, int num_windows, int dim, cudaStream_t stream);
-
-void f16_to_bf16(const __half* src, __nv_bfloat16* dst, std::size_t count, cudaStream_t stream);
-
-void fill_bf16_constant(__nv_bfloat16* dst, std::size_t count, float value, cudaStream_t stream);
-
-void scale_f32(float* data, std::size_t count, float scale, cudaStream_t stream);
 
 void fill_normal(float* out, std::size_t count, std::uint64_t seed, float scale, cudaStream_t stream);
 

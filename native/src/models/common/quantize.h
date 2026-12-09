@@ -2,17 +2,22 @@
 
 #include "core/arena.h"
 #include "core/cuda_raii.h"
+#include "core/heap.h"
 #include "core/math.h"
 #include "core/parse.h"
 #include "core/pinned_uploader.h"
+#include "core/ring.h"
 #include "core/safetensors.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/linear.h"
 #include "lora/lora.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -80,6 +85,47 @@ std::size_t sweep_stale_temps(const std::filesystem::path& cache_dir, std::strin
 void verify_convrot_256(const Safetensors& st, std::string_view prefix, int cols);
 void read_int8_row_scales(const Safetensors& st, std::string_view prefix, int rows, float* dst);
 
+struct F16Range {
+  std::size_t offset = 0;
+  std::size_t elems = 0;
+};
+
+void cast_f16_ranges(std::span<const F16Range> ranges, std::byte* dev_base, cudaStream_t stream);
+void read_tensor_bytes(const Safetensors& st, const std::string& key, void* dst, std::size_t expected_bytes,
+                       std::string_view tag);
+
+inline std::size_t advance_offset(std::size_t& cur, std::size_t bytes, std::size_t align = 256) noexcept {
+  cur = round_up(cur, align);
+  const std::size_t off = cur;
+  cur += bytes;
+  return off;
+}
+
+inline std::uint64_t hash_weights_fnv1a(std::initializer_list<std::uint64_t> values) noexcept {
+  std::uint64_t h = 14695981039346656037ull;
+  for (std::uint64_t v : values) {
+    h ^= v;
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+template <class BlockT>
+void build_block_ring_pieces(const Heap& heap, std::span<const BlockT> blocks, int resident_blocks,
+                             Pieces& out_pieces) {
+  out_pieces.copies.clear();
+  out_pieces.slot_bytes = 0;
+  for (int i = resident_blocks; i < int(blocks.size()); ++i) {
+    out_pieces.slot_bytes = std::max(out_pieces.slot_bytes, blocks[static_cast<std::size_t>(i)].bytes);
+  }
+  if (out_pieces.slot_bytes == 0) return;
+  out_pieces.copies.reserve(static_cast<std::size_t>(blocks.size() - resident_blocks));
+  for (int i = resident_blocks; i < int(blocks.size()); ++i) {
+    const BlockT& blk = blocks[static_cast<std::size_t>(i)];
+    out_pieces.copies.push_back(heap.host_copies(blk.heap_offset, blk.bytes));
+  }
+}
+
 struct StagedSmall {
   std::vector<std::byte> buf;
   struct Patch {
@@ -129,6 +175,26 @@ class OnTheFlyInt8Stage {
   int next_slot_ = 0;
   PinnedUploader uploader_;
 };
+
+void queue_matrix_resident(const Safetensors& st, const std::string& stem, int rows, int cols, linear::Format fmt,
+                           std::byte* dst_dev, std::size_t w_off, std::size_t sc_off, StagedSmall& small,
+                           std::vector<DevCopy>& copies, std::vector<F16Range>& f16_ranges, std::string_view tag);
+
+void populate_matrix_unmapped(const std::shared_ptr<const Safetensors>& st_owner, const std::string& stem, int rows,
+                              int cols, linear::Format fmt, Heap& heap, std::size_t blk_heap_off, std::size_t w_off,
+                              std::size_t sc_off, std::vector<F16Range>& f16_ranges, std::string_view tag);
+
+const TensorView& require_tensor(const Safetensors& st, const std::string& name, std::string_view param = "upscaler");
+std::optional<linear::Format> parse_dit_quant(std::string_view value);
+linear::Format resolve_dit_weight_format(linear::Format ckpt_format, std::optional<linear::Format> requested, int dim,
+                                         int hidden_dim, std::string_view tag, std::string_view hidden_label);
+std::filesystem::path find_matching_safetensors(std::span<const parse::ModelRoot> roots,
+                                                std::span<const std::string_view> folders,
+                                                std::span<const std::string_view> preferred, std::string_view substr_a,
+                                                std::string_view substr_b, std::string_view exclude_a = {},
+                                                std::string_view exclude_b = {});
+std::vector<parse::ModelRoot> vae_search_roots(std::span<const parse::ModelRoot> roots,
+                                               const std::filesystem::path& checkpoint);
 
 namespace detail {
 

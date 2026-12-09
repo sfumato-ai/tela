@@ -31,25 +31,8 @@ namespace {
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
-
-double elapsed_ms(Clock::time_point t0) noexcept {
-  return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-}
-
-void emit_progress(h3_progress_fn fn, void* ctx, h3_stage stage, int step = 0, int steps = 0, int block = 0,
-                   int blocks = 0, int width = 0, int height = 0, int frames = 0) noexcept {
-  if (!fn) return;
-  h3_progress_event ev{};
-  ev.stage = stage;
-  ev.step = step;
-  ev.steps = steps;
-  ev.block = block;
-  ev.blocks = blocks;
-  ev.width = width;
-  ev.height = height;
-  ev.frames = frames;
-  fn(ctx, &ev);
-}
+using engine::elapsed_ms;
+using engine::emit_progress;
 
 enum class WeightAction : std::uint8_t { keep, rebudget, reload };
 
@@ -206,25 +189,14 @@ class RelayVsrPipeline final : public engine::Pipeline {
   engine::RenderResult render(const h3_inputs& in, cudaStream_t stream, h3_progress_fn fn, void* ctx) override {
     if (!configured_) throw std::runtime_error("relayvsr: pipeline is not configured");
     gpu::DeviceGuard dg(device_);
-    check_cancelled();
+    throw_if_cancelled(cancel_flag_);
 
-    const std::uint8_t* src_rgb = nullptr;
-    int t_in = 0, h_in = 0, w_in = 0;
-    float in_fps = 0.f;
-    if (in.guide && in.guide_frames > 0 && in.guide_width > 0 && in.guide_height > 0) {
-      src_rgb = in.guide;
-      t_in = in.guide_frames;
-      h_in = in.guide_height;
-      w_in = in.guide_width;
-      in_fps = in.guide_fps;
-    } else if (in.sheet && in.sheet_width > 0 && in.sheet_height > 0) {
-      src_rgb = in.sheet;
-      t_in = 1;
-      h_in = in.sheet_height;
-      w_in = in.sheet_width;
-    } else {
-      throw parse::ValidationError("relayvsr: requires -i / --ref <image|video> input");
-    }
+    const engine::MediaInputView media = engine::require_media_input(in, "relayvsr");
+    const std::uint8_t* src_rgb = media.rgb;
+    const int t_in = media.frames;
+    const int h_in = media.height;
+    const int w_in = media.width;
+    const float in_fps = media.fps;
 
     const int native_h = h_in * arch_.upscale_factor;
     const int native_w = w_in * arch_.upscale_factor;
@@ -237,11 +209,7 @@ class RelayVsrPipeline final : public engine::Pipeline {
     const auto t_total0 = Clock::now();
     engine::RenderResult res{};
     std::size_t peak_vram = 0;
-    auto sample_peak = [&] {
-      std::size_t free_b = 0, total_b = 0;
-      if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= free_b)
-        peak_vram = std::max(peak_vram, total_b - free_b);
-    };
+    auto sample_peak = [&] { peak_vram = std::max(peak_vram, engine::current_vram_used_bytes()); };
 
     emit_progress(fn, ctx, H3_STAGE_ENCODE_START, 0, 1, 0, arch_.depth, out_w, out_h, t_in);
     const auto t_enc0 = Clock::now();
@@ -258,7 +226,7 @@ class RelayVsrPipeline final : public engine::Pipeline {
     res.encode_ms = elapsed_ms(t_enc0);
     emit_progress(fn, ctx, H3_STAGE_ENCODE_DONE, 0, 1, 0, arch_.depth, out_w, out_h, t_in);
 
-    check_cancelled();
+    throw_if_cancelled(cancel_flag_);
     const auto t_samp0 = Clock::now();
     emit_progress(fn, ctx, H3_STAGE_SAMPLE_START, 0, 1, 0, arch_.depth, out_w, out_h, t_in);
 
@@ -321,7 +289,7 @@ class RelayVsrPipeline final : public engine::Pipeline {
     }
     res.sample_ms = elapsed_ms(t_samp0);
 
-    check_cancelled();
+    throw_if_cancelled(cancel_flag_);
     const auto t_dec0 = Clock::now();
     emit_progress(fn, ctx, H3_STAGE_DECODE_START, 1, 1, 0, arch_.depth, out_w, out_h, t_in);
 
@@ -369,10 +337,6 @@ class RelayVsrPipeline final : public engine::Pipeline {
   }
 
  private:
-  void check_cancelled() const {
-    if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) throw std::runtime_error("cancelled");
-  }
-
   void release_vram_impl() noexcept {
     gpu::NothrowDeviceGuard dg(device_);
     dit_.release_vram();

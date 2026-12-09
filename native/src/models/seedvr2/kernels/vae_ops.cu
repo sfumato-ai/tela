@@ -241,37 +241,6 @@ __global__ void collapse_t1_kernel(const __nv_bfloat16* __restrict__ w0, const _
   if (i < elems) out[i] = from_f32<__nv_bfloat16>(to_f32(w0[i]) + to_f32(w1[i]) + to_f32(w2[i]));
 }
 
-__global__ void f32_bias_to_bf16_kernel(const float* __restrict__ src, const float* __restrict__ bias,
-                                        const __nv_bfloat16* __restrict__ residual, __nv_bfloat16* __restrict__ dst,
-                                        std::size_t total, int cols) {
-  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= total) return;
-  float v = src[i];
-  if (bias != nullptr) v += bias[i % cols];
-  if (residual != nullptr) v += to_f32(residual[i]);
-  dst[i] = from_f32<__nv_bfloat16>(v);
-}
-
-__global__ void softmax_rows_kernel(const float* __restrict__ scores, __nv_bfloat16* __restrict__ probs, int cols,
-                                    float scale) {
-  const int row = int(blockIdx.x);
-  const float* src = scores + std::size_t(row) * cols;
-  __nv_bfloat16* dst = probs + std::size_t(row) * cols;
-
-  float local_max = -1e30f;
-  for (int c = int(threadIdx.x); c < cols; c += k_threads) local_max = fmaxf(local_max, src[c] * scale);
-  __shared__ float s_buf[k_threads / 32];
-  const float row_max = kernels::block_reduce_max<k_threads>(local_max, s_buf);
-
-  float local_sum = 0.0f;
-  for (int c = int(threadIdx.x); c < cols; c += k_threads) local_sum += __expf(src[c] * scale - row_max);
-  const float row_sum = kernels::block_reduce_sum<k_threads>(local_sum, s_buf);
-  const float inv = 1.0f / fmaxf(row_sum, 1e-30f);
-
-  for (int c = int(threadIdx.x); c < cols; c += k_threads)
-    dst[c] = from_f32<__nv_bfloat16>(__expf(src[c] * scale - row_max) * inv);
-}
-
 // Single-pass register-resident online softmax for cols <= 4096 (16 floats/thread at 256 threads).
 template <bool SingleBlock>
 __global__ void __launch_bounds__(k_threads, 4)
@@ -504,22 +473,6 @@ void collapse_temporal_weights_t1(const __nv_bfloat16* w_3d, __nv_bfloat16* w_2d
   H3_CHECK(w_3d && w_2d && elems_per_dt > 0, "seedvr2::collapse_temporal_weights_t1: invalid args");
   collapse_t1_kernel<<<blocks_for(elems_per_dt, k_threads), k_threads, 0, stream>>>(
       w_3d, w_3d + elems_per_dt, w_3d + 2 * elems_per_dt, w_2d, elems_per_dt);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void f32_bias_to_bf16(const float* src, const float* bias, const __nv_bfloat16* residual, __nv_bfloat16* dst, int rows,
-                      int cols, cudaStream_t stream) {
-  H3_CHECK(src && dst && rows > 0 && cols > 0, "seedvr2::f32_bias_to_bf16: invalid args");
-  const std::size_t total = std::size_t(rows) * cols;
-  f32_bias_to_bf16_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(src, bias, residual, dst, total,
-                                                                                   cols);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void softmax_rows_f32_to_bf16(const float* scores, __nv_bfloat16* probs, int rows, int cols, float scale,
-                              cudaStream_t stream) {
-  H3_CHECK(scores && probs && rows > 0 && cols > 0, "seedvr2::softmax_rows_f32_to_bf16: invalid args");
-  softmax_rows_kernel<<<static_cast<unsigned>(rows), k_threads, 0, stream>>>(scores, probs, cols, scale);
   CUDA_CHECK(cudaGetLastError());
 }
 

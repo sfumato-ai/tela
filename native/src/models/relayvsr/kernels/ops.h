@@ -53,13 +53,6 @@ void rms_norm_add_embed(const __nv_bfloat16* x, const __nv_bfloat16* weight, con
 void apply_rope_hd64(const __nv_bfloat16* src, const float2* rope, __nv_bfloat16* dst, int rows, int heads,
                      cudaStream_t stream);
 
-void rmsnorm_hd64(const __nv_bfloat16* src, const __nv_bfloat16* weight, __nv_bfloat16* dst, int rows, int heads,
-                  float eps, cudaStream_t stream);
-
-void rmsnorm_hd64_and_rope(const __nv_bfloat16* src, const __nv_bfloat16* weight, const float2* rope,
-                           __nv_bfloat16* dst_raw, __nv_bfloat16* dst_rot, int rows, int heads, float eps,
-                           cudaStream_t stream);
-
 void qkv_rope_norm_hd64(const __nv_bfloat16* qkv_in, const __nv_bfloat16* key_norm, const __nv_bfloat16* val_norm,
                         const float2* rope, __nv_bfloat16* q_out, __nv_bfloat16* k_raw_out, __nv_bfloat16* k_rot_out,
                         __nv_bfloat16* v_out, int rows, int q_heads, int kv_heads, float eps, cudaStream_t stream);

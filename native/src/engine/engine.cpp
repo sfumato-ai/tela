@@ -603,7 +603,7 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
       xfer.spilled_frames = xfer.spill_session->write_host(
           reinterpret_cast<const std::byte*>(xfer.frames.data()), xfer.frames.size());
       std::vector<std::uint8_t>().swap(xfer.frames);
-      perf::state().note("seedvr2_stage_spilled", "StageTransfer frames spilled to disk to stay under host RAM cap");
+      perf::state().note("upscaler_stage_spilled", "StageTransfer frames spilled to disk to stay under host RAM cap");
     }
 
     std::size_t free_before = 0, total_vram = 0;

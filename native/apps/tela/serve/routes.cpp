@@ -212,6 +212,24 @@ std::optional<engine::ModelSpec> probe_upscaler_opt_spec(const serve_detail::Ser
   return std::nullopt;
 }
 
+bool validate_http_upscaler_and_prompt(const serve_detail::ServerCore& s, const RenderSpec& spec,
+                                       const std::optional<engine::ModelSpec>& mspec, const engine::Family* family,
+                                       bool has_prompt, bool is_video, bool is_json) {
+  const auto up_spec = probe_upscaler_opt_spec(s, spec.options);
+  const bool standalone_up = spec.model.empty() && up_spec.has_value();
+  const bool require_prompt = standalone_up ? up_spec->requires_prompt : (mspec ? mspec->requires_prompt : true);
+  if (require_prompt && !has_prompt && !has_prompt_source(spec.options, family)) {
+    throw BadRequest(is_json ? "missing required string field 'prompt'" : "missing required field 'prompt'", "prompt");
+  }
+  if (up_spec) {
+    if (is_video && !up_spec->supports_video)
+      throw BadRequest("upscaler does not support multi-frame video output", "upscaler");
+    if (!is_video && !up_spec->supports_image)
+      throw BadRequest("upscaler does not support single-frame image output", "upscaler");
+  }
+  return standalone_up;
+}
+
 std::string take_json_geometry_dim(nlohmann::json& j, const char* key) {
   const auto& v = j[key];
   std::string out;
@@ -381,13 +399,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
       else if (norm == "options" || norm == "options[]") apply_multipart_options(spec, field.content, family, resolver);
       else apply_spec_field(spec, k, field.content, SpecPolicy::http_upload, family, &resolver);
     }
-    const auto up_spec = probe_upscaler_opt_spec(s, spec.options);
-    const bool standalone_up = spec.model.empty() && up_spec.has_value();
-    const bool require_prompt = standalone_up ? up_spec->requires_prompt : (mspec ? mspec->requires_prompt : true);
-    if (require_prompt && !has_prompt && !has_prompt_source(spec.options, family))
-      throw BadRequest("missing required field 'prompt'", "prompt");
-    if (up_spec && !up_spec->supports_image)
-      throw BadRequest("upscaler does not support single-frame image output", "upscaler");
+    (void)validate_http_upscaler_and_prompt(s, spec, mspec, family, has_prompt, false, false);
     apply_http_geometry(spec, size_val, width_val, height_val, family, resolver);
     for (const auto& [k, f] : req.form.files) {
       const std::string norm = ascii_lower(k);
@@ -448,13 +460,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
     }
     extract_json_geometry(j, size_val, width_val, height_val);
     parse_spec_json(j, spec, SpecPolicy::http_upload, family, &resolver, false);
-    const auto up_spec = probe_upscaler_opt_spec(s, spec.options);
-    const bool standalone_up = spec.model.empty() && up_spec.has_value();
-    const bool require_prompt = standalone_up ? up_spec->requires_prompt : (mspec ? mspec->requires_prompt : true);
-    if (require_prompt && spec.prompt.empty() && !has_prompt_source(spec.options, family))
-      throw BadRequest("missing required string field 'prompt'", "prompt");
-    if (up_spec && !up_spec->supports_image)
-      throw BadRequest("upscaler does not support single-frame image output", "upscaler");
+    (void)validate_http_upscaler_and_prompt(s, spec, mspec, family, !spec.prompt.empty(), false, true);
     apply_http_geometry(spec, size_val, width_val, height_val, family, resolver);
     if (is_edit && spec.refs.empty()) throw BadRequest("missing required 'image' input", "image");
   }
@@ -501,6 +507,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   std::optional<engine::ModelSpec> mspec;
 
   std::optional<std::string> size_val, width_val, height_val;
+  bool standalone_up_vid = false;
   if (req.is_multipart_form_data()) {
     if (req.form.has_field("model")) rec->spec.model = resolve_verified_model(s, req.form.get_field("model"), &family, &mspec);
     else { family = resolve_family_for(s, s.current_default_model()); if (s.backend.resolve_spec) mspec = s.backend.resolve_spec({}); }
@@ -516,13 +523,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
       else if (norm == "options" || norm == "options[]") apply_multipart_options(rec->spec, field.content, family, resolver);
       else apply_spec_field(rec->spec, k, field.content, SpecPolicy::http_upload, family, &resolver);
     }
-    const auto up_spec = probe_upscaler_opt_spec(s, rec->spec.options);
-    const bool standalone_up = rec->spec.model.empty() && up_spec.has_value();
-    const bool require_prompt = standalone_up ? up_spec->requires_prompt : (mspec ? mspec->requires_prompt : true);
-    if (require_prompt && !has_prompt && !has_prompt_source(rec->spec.options, family))
-      throw BadRequest("missing required field 'prompt'", "prompt");
-    if (up_spec && !up_spec->supports_video)
-      throw BadRequest("upscaler does not support multi-frame video output", "upscaler");
+    standalone_up_vid = validate_http_upscaler_and_prompt(s, rec->spec, mspec, family, has_prompt, true, false);
     apply_http_geometry(rec->spec, size_val, width_val, height_val, family, resolver);
     for (const auto& [k, f] : req.form.files) {
       const std::string norm = ascii_lower(k);
@@ -544,19 +545,11 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
     }
     extract_json_geometry(j, size_val, width_val, height_val);
     parse_spec_json(j, rec->spec, SpecPolicy::http_upload, family, &resolver, false);
-    const auto up_spec = probe_upscaler_opt_spec(s, rec->spec.options);
-    const bool standalone_up = rec->spec.model.empty() && up_spec.has_value();
-    const bool require_prompt = standalone_up ? up_spec->requires_prompt : (mspec ? mspec->requires_prompt : true);
-    if (require_prompt && rec->spec.prompt.empty() && !has_prompt_source(rec->spec.options, family))
-      throw BadRequest("missing required string field 'prompt'", "prompt");
-    if (up_spec && !up_spec->supports_video)
-      throw BadRequest("upscaler does not support multi-frame video output", "upscaler");
+    standalone_up_vid = validate_http_upscaler_and_prompt(s, rec->spec, mspec, family, !rec->spec.prompt.empty(), true, true);
     apply_http_geometry(rec->spec, size_val, width_val, height_val, family, resolver);
   }
 
   const std::string def_model = s.current_default_model();
-  const auto up_spec_vid = probe_upscaler_opt_spec(s, rec->spec.options);
-  const bool standalone_up_vid = rec->spec.model.empty() && up_spec_vid.has_value();
   if (!standalone_up_vid && mspec && !mspec->supports_video)
     throw BadRequest("model '" + (rec->spec.model.empty() ? def_model : rec->spec.model) + "' does not support video", "model");
   const double fps = (mspec && mspec->default_fps > 0.f) ? double(mspec->default_fps) : double(k_default_video_fps);
