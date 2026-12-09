@@ -407,7 +407,15 @@ void test_read_cached_and_atomic_replace() {
   fs::remove(tmp, ec);
 }
 
-void test_paths_env_tty() {
+void test_paths_env_tty(int argc, char** argv) {
+  os::init_console_utf8();
+  const std::vector<std::string> cli_args = os::command_line_args(argc, argv);
+  require(!cli_args.empty() && !cli_args[0].empty(), "command_line_args returns non-empty argv[0]");
+  if (!os::k_is_windows) {
+    require(cli_args.size() == static_cast<std::size_t>(argc), "command_line_args preserves POSIX argc");
+    require(os::command_line_args(0, nullptr).empty(), "command_line_args(0, nullptr) is empty on POSIX");
+  }
+
   const fs::path exe_dir = os::executable_dir();
   require(!exe_dir.empty() && fs::is_directory(exe_dir), "executable_dir is an existing directory");
 
@@ -652,7 +660,7 @@ void test_ring_pin_budget() {
 
 int main(int argc, char** argv) {
   const bool cgroup_only = argc > 1 && std::string_view(argv[1]) == "--cgroup-only";
-  return check::run(cgroup_only ? "os_cgroup_mem_info" : "core_os", [cgroup_only] {
+  return check::run(cgroup_only ? "os_cgroup_mem_info" : "core_os", [cgroup_only, argc, argv] {
     test_synthetic_cgroup_v2_parser();
     test_cgroup_mem_info();
     if (cgroup_only) return;
@@ -666,7 +674,7 @@ int main(int argc, char** argv) {
     test_host_memory();
     test_reserved_host_va();
     test_read_cached_and_atomic_replace();
-    test_paths_env_tty();
+    test_paths_env_tty(argc, argv);
     test_subprocess();
     test_async_prefaulter();
   });

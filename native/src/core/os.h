@@ -195,6 +195,8 @@ void* load_library(const char* name) noexcept;
 void* load_symbol(void* lib, const char* name) noexcept;
 
 bool is_tty(int fd) noexcept;
+void init_console_utf8() noexcept;
+std::vector<std::string> command_line_args(int argc, char** argv);
 std::filesystem::path executable_dir();
 std::filesystem::path home_dir();
 std::string env_var(const char* name);

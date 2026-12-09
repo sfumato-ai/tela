@@ -136,6 +136,7 @@ std::vector<std::pair<int, std::string>> read_preset_lines(std::string_view valu
   std::vector<std::pair<int, std::string>> out;
   std::string text;
   for (int line = 1; std::getline(file, text); ++line) {
+    if (line == 1 && text.starts_with("\xEF\xBB\xBF")) text.erase(0, 3);
     const std::string_view pair = trim(text);
     if (pair.empty() || pair.front() == '#') continue;
     if (pair.substr(0, pair.find('=')) == "preset") {

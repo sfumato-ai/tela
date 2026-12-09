@@ -11,6 +11,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -21,6 +22,7 @@
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
+#  include <shellapi.h>
 #else
 #  include <cerrno>
 #  include <csignal>
@@ -60,6 +62,15 @@ std::wstring utf8_to_wide(const std::string& s) {
   if (n <= 0) throw std::runtime_error("os: MultiByteToWideChar failed");
   std::wstring out(static_cast<std::size_t>(n), L'\0');
   MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+  return out;
+}
+
+std::string wide_to_utf8(std::wstring_view s) {
+  if (s.empty()) return {};
+  const int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
+  if (n <= 0) throw std::runtime_error("os: WideCharToMultiByte failed");
+  std::string out(static_cast<std::size_t>(n), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n, nullptr, nullptr);
   return out;
 }
 
@@ -321,6 +332,33 @@ void* load_symbol(void* lib, const char* name) noexcept {
 #else
   return ::dlsym(lib, name);
 #endif
+}
+
+std::vector<std::string> command_line_args(int argc, char** argv) {
+#ifdef _WIN32
+  const LPCWSTR cmd = GetCommandLineW();
+  if (cmd && *cmd) {
+    int wargc = 0;
+    struct ArgvGuard {
+      LPWSTR* ptr = nullptr;
+      ~ArgvGuard() noexcept {
+        if (ptr) LocalFree(ptr);
+      }
+    } guard{CommandLineToArgvW(cmd, &wargc)};
+    if (guard.ptr && wargc > 0) {
+      std::vector<std::string> out;
+      out.reserve(static_cast<std::size_t>(wargc));
+      for (int i = 0; i < wargc; ++i) out.push_back(wide_to_utf8(guard.ptr[i]));
+      return out;
+    }
+  }
+#endif
+  std::vector<std::string> out;
+  if (argc > 0 && argv) {
+    out.reserve(static_cast<std::size_t>(argc));
+    for (int i = 0; i < argc; ++i) out.emplace_back(argv[i] ? argv[i] : "");
+  }
+  return out;
 }
 
 fs::path executable_dir() {

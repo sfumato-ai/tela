@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace engine = h3::engine;
@@ -494,6 +495,131 @@ void test_shots_upfront_cli_guards() {
   std::printf("P0-4 --shots upfront CLI guards ok\n");
 }
 
+fs::path path_from_utf8(std::string_view utf8) {
+  std::u8string u8;
+  u8.reserve(utf8.size());
+  for (char c : utf8) u8.push_back(static_cast<char8_t>(static_cast<unsigned char>(c)));
+  return fs::path(u8);
+}
+
+std::string path_to_utf8(const fs::path& p) {
+  const std::u8string u8 = p.u8string();
+  std::string out;
+  out.reserve(u8.size());
+  for (char8_t c : u8) out.push_back(static_cast<char>(c));
+  return out;
+}
+
+std::string encode_utf16_bom(const std::vector<std::uint16_t>& units, bool little_endian) {
+  std::string out;
+  out.reserve(2 + units.size() * 2);
+  out.push_back(static_cast<char>(little_endian ? 0xFF : 0xFE));
+  out.push_back(static_cast<char>(little_endian ? 0xFE : 0xFF));
+  for (std::uint16_t u : units) {
+    if (little_endian) {
+      out.push_back(static_cast<char>(u & 0xFFu));
+      out.push_back(static_cast<char>((u >> 8) & 0xFFu));
+    } else {
+      out.push_back(static_cast<char>((u >> 8) & 0xFFu));
+      out.push_back(static_cast<char>(u & 0xFFu));
+    }
+  }
+  return out;
+}
+
+void write_raw_file(const fs::path& p, std::string_view bytes) {
+  std::ofstream out(p, std::ios::binary | std::ios::trunc);
+  require(bool(out), "cannot open scratch file for write");
+  out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  require(bool(out), "failed writing scratch file");
+}
+
+void test_utf8_chinese_cli_and_prompt_files() {
+#ifdef _WIN32
+  const fs::path bin = h3::os::executable_dir() / "tela.exe";
+#else
+  const fs::path bin = h3::os::executable_dir() / "tela";
+#endif
+  require(fs::exists(bin), "missing tela binary at " + bin.string());
+
+  const check::ScratchDir tmp("cli_utf8_chinese");
+  const fs::path empty_models = tmp.dir / "empty_models";
+  fs::create_directories(empty_models);
+  const std::string models_utf8 = path_to_utf8(empty_models);
+
+  const std::string zh_prompt =
+      "(S1) \xe7\xac\x91\xe7\x9d\x80\xe8\xaf\xb4\xef\xbc\x9a<d>[Chinese] "
+      "\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c\xef\xbc\x81"
+      "\xe2\x80\x9c\xe4\xbb\x8a\xe5\xa4\xa9\xe5\xa4\xa9\xe6\xb0\x94\xe7\x9c\x9f\xe5\xa5\xbd\xef\xbc\x8c"
+      "\xe6\x88\x91\xe4\xbb\xac\xe5\x8e\xbb\xe6\x95\xa3\xe6\xad\xa5\xe5\x90\xa7\xe3\x80\x82\xe2\x80\x9d</d>";
+  const std::string zh_neg = "\xe6\xa8\xa1\xe7\xb3\x8a\xef\xbc\x8c\xe4\xbd\x8e\xe7\x94\xbb\xe8\xb4\xa8";
+
+  {
+    const auto [code, out] = run_tela(
+        bin, {"render", "--prompt", zh_prompt, "--prompt-neg", zh_neg, "--models", models_utf8, "--dry-run"});
+    require(code == 0, "inline Chinese --prompt --dry-run failed: " + out);
+    const nlohmann::json doc = nlohmann::json::parse(out);
+    require(doc.at("prompt").get<std::string>() == zh_prompt, "inline Chinese prompt corrupted in dry-run JSON");
+    require(doc.at("prompt_neg").get<std::string>() == zh_neg, "inline Chinese prompt_neg corrupted in dry-run JSON");
+  }
+
+  {
+    const fs::path zh_file = tmp.dir / path_from_utf8("\xe6\x8f\x90\xe7\xa4\xba\xe8\xaf\x8d.txt");
+    const fs::path zh_out = tmp.dir / path_from_utf8("\xe8\xbe\x93\xe5\x87\xba.mp4");
+    const std::string bom_crlf = "\xEF\xBB\xBF" + zh_prompt + "\r\n[Shot 2]\r\n" + zh_neg + "\r\n";
+    write_raw_file(zh_file, bom_crlf);
+    const auto [code, out] = run_tela(
+        bin, {"render", "--prompt", "@" + path_to_utf8(zh_file), "-o", path_to_utf8(zh_out), "--models", models_utf8,
+              "--dry-run"});
+    require(code == 0, "UTF-8 BOM @Chinese-filename --dry-run failed: " + out);
+    const nlohmann::json doc = nlohmann::json::parse(out);
+    const std::string want = zh_prompt + "\n[Shot 2]\n" + zh_neg;
+    require(doc.at("prompt").get<std::string>() == want, "UTF-8 BOM / CRLF prompt file mismatch");
+    const std::string got_out = doc.at("output").get<std::string>();
+    require(got_out.ends_with("\xe8\xbe\x93\xe5\x87\xba.mp4"), "UTF-8 Chinese -o output path corrupted: " + got_out);
+  }
+
+  {
+    const std::vector<std::uint16_t> u16 = {
+        '<', 'd', '>', '[', 'C', 'h', 'i', 'n', 'e', 's', 'e', ']', ' ',
+        0x4F60, 0x597D, 0xFF01, 0xD83C, 0xDFAC, '<', '/', 'd', '>', '\r', '\n',
+    };
+    const std::string want = "<d>[Chinese] \xe4\xbd\xa0\xe5\xa5\xbd\xef\xbc\x81\xf0\x9f\x8e\xac</d>";
+    const fs::path u16_le = tmp.dir / "prompt_utf16le.txt";
+    const fs::path u16_be = tmp.dir / "prompt_utf16be.txt";
+    write_raw_file(u16_le, encode_utf16_bom(u16, true));
+    write_raw_file(u16_be, encode_utf16_bom(u16, false));
+    require(h3::cli::resolve_prompt_text("@" + u16_le.string()) == want, "UTF-16 LE BOM prompt decode mismatch");
+    require(h3::cli::resolve_prompt_text("@" + u16_be.string()) == want, "UTF-16 BE BOM prompt decode mismatch");
+    const auto [code, out] =
+        run_tela(bin, {"render", "--prompt", "@" + path_to_utf8(u16_le), "--models", models_utf8, "--dry-run"});
+    require(code == 0, "UTF-16 LE BOM @prompt --dry-run failed: " + out);
+    require(nlohmann::json::parse(out).at("prompt").get<std::string>() == want, "UTF-16 LE dry-run prompt mismatch");
+  }
+
+  {
+    const fs::path shots_bom = tmp.dir / "shots_bom.json";
+    write_raw_file(shots_bom, "\xEF\xBB\xBF" + nlohmann::json::array({{{"prompt", zh_prompt}}}).dump() + "\r\n");
+    const auto [code, out] =
+        run_tela(bin, {"render", "--shots", "@" + path_to_utf8(shots_bom), "--models", models_utf8, "--dry-run"});
+    require(code == 0, "UTF-8 BOM --shots --dry-run failed: " + out);
+    require(nlohmann::json::parse(out).at("shots_count").get<std::size_t>() == 1, "BOM --shots count mismatch");
+  }
+
+  {
+    const fs::path gbk_file = tmp.dir / "prompt_gbk.txt";
+    write_raw_file(gbk_file, std::string_view("\xC4\xE3\xBA\xC3", 4));
+    const std::string err = check::error_of([&] { (void)h3::cli::resolve_prompt_text("@" + gbk_file.string()); });
+    require_err("GBK prompt file rejected", err, "not valid UTF-8");
+    const auto [code, out] =
+        run_tela(bin, {"render", "--prompt", "@" + path_to_utf8(gbk_file), "--models", models_utf8, "--dry-run"});
+    require(code == 1, "GBK @prompt must fail fast");
+    require_err("GBK CLI error message", out, "not valid UTF-8");
+  }
+
+  std::printf("UTF-8 Chinese CLI & prompt file tests ok\n");
+}
+
 }
 
 int main() {
@@ -505,5 +631,6 @@ int main() {
     test_single_guide_plus_voice_audio_generate();
     test_remake_windowed_rope_and_token_estimator();
     test_shots_upfront_cli_guards();
+    test_utf8_chinese_cli_and_prompt_files();
   });
 }

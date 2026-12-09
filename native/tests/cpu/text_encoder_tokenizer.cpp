@@ -4,6 +4,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -65,6 +66,28 @@ int main() {
       check::require(dialog.size() >= 4 && dialog.front() == h3_tok.special_id("<d>") &&
                          dialog.back() == h3_tok.special_id("</d>"),
                      "H3 dialog special tokens must delimit BPE content");
+      const std::string zh_dialog =
+          "(S1) \xe7\xac\x91\xe7\x9d\x80\xe8\xaf\xb4\xef\xbc\x9a<d>[Chinese] "
+          "\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c\xef\xbc\x81"
+          "\xe2\x80\x9c\xe4\xbb\x8a\xe5\xa4\xa9\xe5\xa4\xa9\xe6\xb0\x94\xe7\x9c\x9f\xe5\xa5\xbd\xef\xbc\x8c"
+          "\xe6\x88\x91\xe4\xbb\xac\xe5\x8e\xbb\xe6\x95\xa3\xe6\xad\xa5\xe5\x90\xa7\xe3\x80\x82\xe2\x80\x9d</d>";
+      const auto zh_ids = h3_tok.encode(zh_dialog);
+      const std::int32_t d_open = h3_tok.special_id("<d>");
+      const std::int32_t d_close = h3_tok.special_id("</d>");
+      const auto open_it = std::find(zh_ids.begin(), zh_ids.end(), d_open);
+      const auto close_it = std::find(zh_ids.begin(), zh_ids.end(), d_close);
+      check::require(open_it != zh_ids.end() && close_it != zh_ids.end() && close_it > open_it + 3 &&
+                         zh_ids.back() == d_close && zh_ids == h3_tok.encode(zh_dialog),
+                     "Chinese dialogue with full-width punctuation must preserve <d>...</d> boundaries");
+      const auto fffd_ids = h3_tok.encode("\xef\xbf\xbd");
+      check::require(!fffd_ids.empty() &&
+                         std::search(zh_ids.begin(), zh_ids.end(), fffd_ids.begin(), fffd_ids.end()) == zh_ids.end(),
+                     "Valid UTF-8 Chinese dialogue must not produce U+FFFD replacement tokens");
+      h3::text_encoder::Clip zh_clip;
+      zh_clip.prompt = zh_dialog;
+      const h3::text_encoder::Tokens zh_fmt =
+          h3::model::prompt_format::format_clip(h3_tok, zh_clip, h3::text_encoder::Config{}, 0, 0.f);
+      check::require(zh_fmt.ids == zh_ids, "prompt_format::format_clip must preserve Chinese dialogue tokens");
       const auto utf8_ids = h3_tok.encode("Caff\xc3\xa8 \xe4\xb8\x96\xe7\x95\x8c \xf0\x9f\x8e\xac");
       check::require(utf8_ids.size() >= 4 && utf8_ids == base_tok.encode("Caff\xc3\xa8 \xe4\xb8\x96\xe7\x95\x8c \xf0\x9f\x8e\xac"),
                      "UTF-8 multibyte text encodes consistently");

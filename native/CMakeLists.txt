@@ -133,6 +133,8 @@ target_include_directories(h3_core SYSTEM PRIVATE third_party)
 target_link_libraries(h3_core PUBLIC CUDA::cudart)
 if(UNIX AND NOT APPLE)
   target_link_libraries(h3_core PRIVATE ${CMAKE_DL_LIBS})
+elseif(WIN32)
+  target_link_libraries(h3_core PRIVATE shell32)
 endif()
 
 file(GLOB_RECURSE _h3_kernel_sources CONFIGURE_DEPENDS src/kernels/*.cpp src/kernels/*.cu)
@@ -369,6 +371,9 @@ target_include_directories(tela_w4a4
   PRIVATE src ${CUDAToolkit_INCLUDE_DIRS}
 )
 target_link_libraries(tela_w4a4 PRIVATE CUDA::cublasLt)
+if(WIN32)
+  target_link_libraries(tela_w4a4 PRIVATE shell32)
+endif()
 h3_apply_warnings(tela_w4a4)
 set_target_properties(tela_w4a4 PROPERTIES
   CUDA_RUNTIME_LIBRARY Static
@@ -401,6 +406,9 @@ set_target_properties(h3-cli PROPERTIES OUTPUT_NAME tela)
 target_include_directories(h3-cli PRIVATE apps/tela)
 target_include_directories(h3-cli SYSTEM PRIVATE third_party)
 target_link_libraries(h3-cli PRIVATE httplib::httplib)
+if(MSVC)
+  target_sources(h3-cli PRIVATE apps/tela/tela.manifest)
+endif()
 
 add_executable(h3-validate apps/validate/main.cpp)
 set(_h3_apps h3-cli h3-validate)

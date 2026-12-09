@@ -184,7 +184,9 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   for (const fs::path& list : guide_lists) {
     std::ifstream in(list);
     if (!in) throw std::runtime_error("cannot read " + list.string());
-    for (std::string line; std::getline(in, line);) {
+    bool first_line = true;
+    for (std::string line; std::getline(in, line); first_line = false) {
+      if (first_line && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
       const std::string_view t = parse::trim(line);
       if (!t.empty() && t.front() != '#') cli.batch_guides.emplace_back(t);
     }

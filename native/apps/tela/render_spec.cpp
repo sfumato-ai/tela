@@ -138,6 +138,100 @@ std::optional<engine::ProbedModel> probe_in_roots(std::string_view model, std::s
   return std::nullopt;
 }
 
+bool is_valid_utf8(std::string_view s) noexcept {
+  const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
+  const std::size_t n = s.size();
+  for (std::size_t i = 0; i < n;) {
+    const std::uint8_t b0 = p[i];
+    if (b0 < 0x80u) { ++i; continue; }
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+      if (i + 1 >= n || (p[i + 1] & 0xC0u) != 0x80u) return false;
+      i += 2;
+    } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+      if (i + 2 >= n || (p[i + 1] & 0xC0u) != 0x80u || (p[i + 2] & 0xC0u) != 0x80u) return false;
+      if ((b0 == 0xE0u && p[i + 1] < 0xA0u) || (b0 == 0xEDu && p[i + 1] >= 0xA0u)) return false;
+      i += 3;
+    } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+      if (i + 3 >= n || (p[i + 1] & 0xC0u) != 0x80u || (p[i + 2] & 0xC0u) != 0x80u || (p[i + 3] & 0xC0u) != 0x80u)
+        return false;
+      if ((b0 == 0xF0u && p[i + 1] < 0x90u) || (b0 == 0xF4u && p[i + 1] >= 0x90u)) return false;
+      i += 4;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string decode_utf16_bom(std::string_view raw, bool little_endian, const fs::path& file) {
+  if (raw.size() < 2 || (raw.size() & 1u) != 0)
+    throw std::runtime_error("prompt file has truncated UTF-16 data: " + file.string());
+  const auto* b = reinterpret_cast<const std::uint8_t*>(raw.data());
+  auto unit = [&](std::size_t off) noexcept -> std::uint16_t {
+    return little_endian ? static_cast<std::uint16_t>(b[off] | (std::uint16_t(b[off + 1]) << 8))
+                         : static_cast<std::uint16_t>((std::uint16_t(b[off]) << 8) | b[off + 1]);
+  };
+  std::string out;
+  out.reserve(raw.size());
+  for (std::size_t off = 2; off < raw.size(); off += 2) {
+    std::uint32_t cp = unit(off);
+    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+      if (off + 2 >= raw.size()) throw std::runtime_error("prompt file has invalid UTF-16 surrogate: " + file.string());
+      const std::uint32_t lo = unit(off + 2);
+      if (lo < 0xDC00u || lo > 0xDFFFu)
+        throw std::runtime_error("prompt file has invalid UTF-16 surrogate: " + file.string());
+      cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+      off += 2;
+    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+      throw std::runtime_error("prompt file has invalid UTF-16 surrogate: " + file.string());
+    }
+    if (cp < 0x80u) {
+      out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800u) {
+      out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+      out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+      out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+      out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+      out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+      out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+      out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+      out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+      out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+  }
+  return out;
+}
+
+void normalize_prompt_file_bytes(std::string& text, const fs::path& file) {
+  const auto byte_at = [&](std::size_t i) noexcept { return static_cast<std::uint8_t>(text[i]); };
+  if (text.size() >= 3 && byte_at(0) == 0xEFu && byte_at(1) == 0xBBu && byte_at(2) == 0xBFu) {
+    text.erase(0, 3);
+  } else if (text.size() >= 2 && ((byte_at(0) == 0xFFu && byte_at(1) == 0xFEu) ||
+                                  (byte_at(0) == 0xFEu && byte_at(1) == 0xFFu))) {
+    text = decode_utf16_bom(text, byte_at(0) == 0xFFu, file);
+  }
+  if (!is_valid_utf8(text) || text.find('\0') != std::string::npos)
+    throw std::runtime_error("prompt file is not valid UTF-8: " + file.string() + " (save the file as UTF-8)");
+  if (text.find('\r') != std::string::npos) {
+    std::string norm;
+    norm.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+      if (text[i] == '\r') {
+        if (i + 1 < text.size() && text[i + 1] == '\n') ++i;
+        norm.push_back('\n');
+      } else {
+        norm.push_back(text[i]);
+      }
+    }
+    text = std::move(norm);
+  }
+  const auto end = text.find_last_not_of(" \t\r\n");
+  if (end == std::string::npos) text.clear();
+  else text.erase(end + 1);
+}
+
 }
 
 namespace base64 {
@@ -359,15 +453,14 @@ std::string resolve_prompt_text(const std::string& value) {
     const auto got = static_cast<std::size_t>(in.gcount());
     if (got > k_max_prompt_bytes) throw std::runtime_error("prompt file exceeds 1 MiB limit: " + file.string());
     text.resize(got);
-    const auto end = text.find_last_not_of(" \t\r\n");
-    if (end == std::string::npos) text.clear();
-    else text.erase(end + 1);
+    normalize_prompt_file_bytes(text, file);
     return text;
   };
   if (!value.empty() && value.front() == '@') {
     if (value.size() == 1) throw std::runtime_error("--prompt '@' is missing a file path");
     return read_file(fs::path(value.substr(1)));
   }
+  if (value.find('\n') != std::string::npos || value.find('\r') != std::string::npos) return value;
   std::error_code ec;
   return fs::is_regular_file(fs::path(value), ec) ? read_file(fs::path(value)) : value;
 }
