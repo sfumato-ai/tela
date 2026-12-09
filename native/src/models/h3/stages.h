@@ -118,6 +118,22 @@ struct WindowBlend {
   bool operator==(const WindowBlend&) const = default;
 };
 
+struct AudioWindow {
+  int start_ms = -1;
+  int end_ms = -1;
+
+  constexpr bool active() const noexcept { return start_ms >= 0 && end_ms > start_ms; }
+  bool operator==(const AudioWindow&) const noexcept = default;
+};
+
+constexpr bool is_partial_audio_lock(AudioMode mode, AudioWindow window) noexcept {
+  return mode == AudioMode::forced && window.active();
+}
+
+constexpr bool needs_audio_decode(AudioMode mode, AudioWindow window) noexcept {
+  return mode == AudioMode::generate || is_partial_audio_lock(mode, window);
+}
+
 struct PackSettings {
   model::Sampler sampler = model::Sampler::lcm;
   std::vector<float> knots;
@@ -128,6 +144,7 @@ struct PackSettings {
   std::optional<double> sheet_megapixels;
   float visual_aug = 0.999f, audio_aug = 1.f;
   AudioMode audio_mode = AudioMode::forced;
+  AudioWindow audio_window{};
   bool is_image_model = false;
   bool is_remake = false;
   int visual_refmod_count = 0;
@@ -136,6 +153,10 @@ struct PackSettings {
   float denoise = 1.f;
   DiffDiffusion diff_diffusion = DiffDiffusion::auto_;
   bool is_facefix = false;
+
+  bool has_audio_window() const noexcept { return audio_window.active(); }
+  bool is_partial_audio_lock() const noexcept { return engine::is_partial_audio_lock(audio_mode, audio_window); }
+  bool needs_audio_decode() const noexcept { return engine::needs_audio_decode(audio_mode, audio_window); }
 };
 
 struct AudioGeometry {
@@ -316,16 +337,20 @@ class Codecs {
   std::size_t encode_scratch_bytes(const Geometry& geometry, bool need_prompt, bool need_sheet, bool need_guide,
                                    bool need_sound, bool need_keyframes = false) const;
   [[nodiscard]] PrefetchGuard prefetch(std::span<const Stage> stages, int threads = 4) const;
-  std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced) const;
+  std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced,
+                                   AudioWindow audio_window = {}) const;
   Decoded decode(const model::Result& result, const model::Request& request, const h3_inputs& inputs,
                  const Geometry& geometry, Arena& arena, cudaStream_t stream,
-                 AudioMode audio_mode = AudioMode::forced) const;
+                 AudioMode audio_mode = AudioMode::forced, AudioWindow audio_window = {}) const;
 
  private:
   friend class PrefetchGuard;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+void splice_audio_window(std::vector<float>& decoded_stereo, int decoded_rate, const h3_audio_ref& src,
+                         int src_cut_samples, AudioWindow window);
 
 model::Request pack(const Encoded& encoded, const h3_inputs& inputs, const PackSettings& settings);
 

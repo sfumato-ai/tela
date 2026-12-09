@@ -68,7 +68,7 @@ curl -fsS -X POST http://127.0.0.1:8765/v1/images/edits \
 
 JSON fields:
 - Media arrays (`"refs"`, `"images"`, `"videos"`, `"audios"`): arrays of local paths (supporting `:size` and `:w<spec>`), raw base64, or `data:` URIs. Multi-video (`>= 2`) auto-defaults `"audio"` to `"generate"`.
-- Rendering controls: `"frames"` (int), `"size"` (`"WxH"` or `"0.92mp"`), `"seed"` (int, `-1` random), `"audio"` (`"forced"|"generate"|"none"`), `"sampler"`, `"steps"`, `"cfg"`, `"quant"` (CSV string or string array), `"crf"` (`0..51`), `"pix_fmt"` (`"yuv420p"|"yuv444p"`), `"window_frames"`, `"window_overlap"`, `"window_blend"`, `"window_rope"`, `"first_frame"`, `"last_frame"`, `"remake"`, `"pins"`, `"keyframe_until"`, `"options"` (`["key=value", ...]`).
+- Rendering controls: `"frames"` (int), `"size"` (`"WxH"` or `"0.92mp"`), `"seed"` (int, `-1` random), `"audio"` (`"forced"|"forced:<start>-<end>"|"generate"|"none"` with `s`/`ms` units), `"sampler"`, `"steps"`, `"cfg"`, `"quant"` (CSV string or string array), `"crf"` (`0..51`), `"pix_fmt"` (`"yuv420p"|"yuv444p"`), `"window_frames"`, `"window_overlap"`, `"window_blend"`, `"window_rope"`, `"first_frame"`, `"last_frame"`, `"remake"`, `"pins"`, `"keyframe_until"`, `"options"` (`["key=value", ...]`).
 - Multipart accepts repeatable `-F "image=@..."`, `-F "video=@..."`, `-F "audio=@..."`, `-F "ref=@..."`, `-F "options=key=value"`.
 
 ```bash

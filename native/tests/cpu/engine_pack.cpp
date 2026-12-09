@@ -1084,6 +1084,224 @@ int main() {
       std::printf("context windows: grid snapping, 8/12/24GB presets, pyramid weights, local & global RoPE ok\n");
     }
 
+    {
+      engine::PackSettings aw_settings = settings;
+      aw_settings.audio_mode = engine::AudioMode::forced;
+      aw_settings.audio_window = {300, 800};
+      const model::Request aw_req = engine::pack(encoded, inputs, aw_settings);
+      const int lanes = model::audio_in * model::audio_streams;
+      check::require(aw_req.audio_t == 122 && aw_req.mask_audio.size() == std::size_t(lanes) * 122,
+                     "audio-window pack mask_audio shape");
+      const bool all_zero =
+          std::all_of(aw_req.mask_audio.begin(), aw_req.mask_audio.end(), [](float v) { return v == 0.f; });
+      check::require(!all_zero, "audio-window leaves audio_forced false so audio head runs");
+      for (int c = 0; c < lanes; ++c) {
+        for (int t = 0; t < aw_req.audio_t; ++t) {
+          const float want = (t >= 12 && t < 32) ? 0.f : 1.f;
+          check::require(aw_req.mask_audio[std::size_t(c) * aw_req.audio_t + t] == want,
+                         "audio-window lane-major mask_audio layout");
+        }
+      }
+      engine::PackSettings gen_aw = aw_settings;
+      gen_aw.audio_mode = engine::AudioMode::generate;
+      check::require(check::error_of([&] { (void)engine::pack(encoded, inputs, gen_aw); }).find("forced audio") !=
+                         std::string::npos,
+                     "pack rejects audio-window without forced audio");
+      engine::PackSettings past_aw = aw_settings;
+      past_aw.audio_window = {3100, 3500};
+      check::require(check::error_of([&] { (void)engine::pack(encoded, inputs, past_aw); }).find("output duration") !=
+                         std::string::npos,
+                     "pack rejects audio-window starting past output duration");
+
+      model::Request base_win;
+      base_win.video_t = 32;
+      base_win.video_h = 4;
+      base_win.video_w = 4;
+      base_win.audio_t = 200;
+      base_win.sigmas = {1.f, 0.5f, 0.f};
+      base_win.shift_video = 12.f;
+      base_win.shift_audio = 3.f;
+      base_win.audio_scale = 4.f;
+      const std::size_t base_af = std::size_t(lanes) * base_win.audio_t;
+      base_win.clean_audio.resize(base_af);
+      base_win.mask_audio.assign(base_af, 1.f);
+      for (int c = 0; c < lanes; ++c) {
+        for (int t = 0; t < base_win.audio_t; ++t) {
+          base_win.clean_audio[std::size_t(c) * base_win.audio_t + t] = float(c * 1000 + t);
+          if (t >= 50 && t < 110) base_win.mask_audio[std::size_t(c) * base_win.audio_t + t] = 0.f;
+        }
+      }
+      auto make_win = [&](int a_beg, int a_len, model::PinSpan pin_a = {}) {
+        model::ContextWindow w;
+        w.video_begin = 0;
+        w.video_len = 12;
+        w.audio_begin = a_beg;
+        w.audio_len = a_len;
+        w.pin_audio = pin_a;
+        w.layout = aw_req.layout;
+        return w;
+      };
+      auto check_win_slice = [&](const model::ContextWindow& w, const char* label) {
+        const model::Request wr = model::make_window_request(base_win, w);
+        check::require(wr.mask_audio.size() == std::size_t(lanes) * w.audio_len &&
+                           wr.clean_audio.size() == std::size_t(lanes) * w.audio_len,
+                       std::string(label) + ": sliced audio buffer size");
+        for (int c = 0; c < lanes; ++c) {
+          for (int t = 0; t < w.audio_len; ++t) {
+            const int global_t = w.audio_begin + t;
+            const bool in_lock = global_t >= 50 && global_t < 110;
+            const bool in_pin = !w.pin_audio.empty() && t >= w.pin_audio.begin && t < w.pin_audio.end;
+            const float want_m = (in_lock || in_pin) ? 0.f : 1.f;
+            const float got_m = wr.mask_audio[std::size_t(c) * w.audio_len + t];
+            check::require(got_m == want_m, std::string(label) + ": mask_audio mismatch");
+            const float got_c = wr.clean_audio[std::size_t(c) * w.audio_len + t];
+            check::require(got_c == float(c * 1000 + global_t), std::string(label) + ": clean_audio mismatch");
+          }
+        }
+      };
+      const std::vector<model::ContextWindow> probe_wins = {
+          make_win(0, 40),
+          make_win(30, 50),
+          make_win(55, 40),
+          make_win(90, 50),
+          make_win(140, 60),
+          make_win(30, 50, {0, 10}),
+          make_win(90, 50, {0, 15}),
+      };
+      check_win_slice(probe_wins[0], "window before lock");
+      check_win_slice(probe_wins[1], "window overlapping lock start");
+      check_win_slice(probe_wins[2], "window inside lock");
+      check_win_slice(probe_wins[3], "window overlapping lock end");
+      check_win_slice(probe_wins[4], "window after lock");
+      check_win_slice(probe_wins[5], "window overlapping lock start + carry pin");
+      check_win_slice(probe_wins[6], "window overlapping lock end + carry pin");
+
+      const std::vector<model::ContextWindow> uniform_wins = {
+          make_win(0, 50), make_win(30, 50, {0, 10}), make_win(60, 50, {0, 10}), make_win(150, 50, {0, 10}),
+      };
+      const model::Request tmpl = model::make_window_request(base_win, uniform_wins, 1);
+      check::require(!tmpl.mask_audio.empty() && tmpl.min_timesteps >= 3,
+                     "make_window_request keeps mask_audio allocated and sizes modulation for partial audio windows");
+
+      constexpr int k_rate = 32000;
+      constexpr int k_out_frames = 32000;
+      std::vector<float> base_gen(std::size_t(k_out_frames) * 2);
+      for (int i = 0; i < k_out_frames; ++i) {
+        base_gen[2 * std::size_t(i)] = 0.25f * std::sin(2.0f * 3.14159265f * 130.0f * float(i) / float(k_rate));
+        base_gen[2 * std::size_t(i) + 1] = -0.25f * std::cos(2.0f * 3.14159265f * 190.0f * float(i) / float(k_rate));
+      }
+      auto check_untouched = [&](const std::vector<float>& out, int first_f, int last_f, const char* label) {
+        for (int i = 0; i < k_out_frames; ++i) {
+          if (i >= first_f && i < last_f) continue;
+          check::require(out[2 * std::size_t(i)] == base_gen[2 * std::size_t(i)] &&
+                             out[2 * std::size_t(i) + 1] == base_gen[2 * std::size_t(i) + 1],
+                         std::string(label) + ": samples outside window were modified");
+        }
+      };
+
+      std::vector<float> src_32k_st(std::size_t(k_out_frames) * 2);
+      std::vector<float> src_32k_mono(k_out_frames);
+      for (int i = 0; i < k_out_frames; ++i) {
+        const float l = 0.8f * std::sin(2.0f * 3.14159265f * 440.0f * float(i) / float(k_rate));
+        const float r = 0.6f * std::sin(2.0f * 3.14159265f * 660.0f * float(i) / float(k_rate));
+        src_32k_st[2 * std::size_t(i)] = l;
+        src_32k_st[2 * std::size_t(i) + 1] = r;
+        src_32k_mono[i] = l;
+      }
+      {
+        std::vector<float> out = base_gen;
+        const h3_audio_ref ref{src_32k_st.data(), k_out_frames, k_rate, 2};
+        engine::splice_audio_window(out, k_rate, ref, k_out_frames, {300, 800});
+        const int f0 = 9600, f1 = 25600;
+        check_untouched(out, f0, f1, "32k stereo");
+        for (int i = f0; i < f1; ++i) {
+          check::require(out[2 * std::size_t(i)] == src_32k_st[2 * std::size_t(i)] &&
+                             out[2 * std::size_t(i) + 1] == src_32k_st[2 * std::size_t(i) + 1],
+                         "32k stereo splice must be bit-exact");
+        }
+      }
+      {
+        std::vector<float> out = base_gen;
+        const h3_audio_ref ref{src_32k_mono.data(), k_out_frames, k_rate, 1};
+        engine::splice_audio_window(out, k_rate, ref, k_out_frames, {300, 800});
+        const int f0 = 9600, f1 = 25600;
+        check_untouched(out, f0, f1, "32k mono");
+        for (int i = f0; i < f1; ++i) {
+          check::require(out[2 * std::size_t(i)] == src_32k_mono[i] &&
+                             out[2 * std::size_t(i) + 1] == src_32k_mono[i],
+                         "32k mono splice must duplicate bit-exact to L/R");
+        }
+      }
+      {
+        constexpr int k_rate48 = 48000;
+        std::vector<float> src_48k_mono(k_rate48);
+        for (int i = 0; i < k_rate48; ++i)
+          src_48k_mono[i] = 0.8f * std::sin(2.0f * 3.14159265f * 440.0f * float(i) / float(k_rate48));
+        std::vector<float> out = base_gen;
+        const h3_audio_ref ref{src_48k_mono.data(), k_rate48, k_rate48, 1};
+        engine::splice_audio_window(out, k_rate, ref, k_rate48, {300, 800});
+        const int f0 = 9600, f1 = 25600;
+        check_untouched(out, f0, f1, "48k mono");
+        std::vector<float> got_l, got_r, want;
+        for (int i = f0; i < f1; ++i) {
+          got_l.push_back(out[2 * std::size_t(i)]);
+          got_r.push_back(out[2 * std::size_t(i) + 1]);
+          want.push_back(0.8f * std::sin(2.0f * 3.14159265f * 440.0f * float(i) / float(k_rate)));
+        }
+        check::require(same(got_l, got_r), "48k mono resample must match L and R");
+        check::require(correlation(got_l, want) > 0.9999, "48k mono resampled splice correlation > 0.9999");
+      }
+      {
+        constexpr int k_rate44 = 44100;
+        std::vector<float> src_44k_st(std::size_t(k_rate44) * 2);
+        for (int i = 0; i < k_rate44; ++i) {
+          src_44k_st[2 * std::size_t(i)] = 0.8f * std::sin(2.0f * 3.14159265f * 440.0f * float(i) / float(k_rate44));
+          src_44k_st[2 * std::size_t(i) + 1] =
+              0.6f * std::sin(2.0f * 3.14159265f * 660.0f * float(i) / float(k_rate44));
+        }
+        std::vector<float> out = base_gen;
+        const h3_audio_ref ref{src_44k_st.data(), k_rate44, k_rate44, 2};
+        engine::splice_audio_window(out, k_rate, ref, k_rate44, {250, 750});
+        const int f0 = 8000, f1 = 24000;
+        check_untouched(out, f0, f1, "44.1k stereo");
+        std::vector<float> got_l, got_r, want_l, want_r;
+        for (int i = f0; i < f1; ++i) {
+          got_l.push_back(out[2 * std::size_t(i)]);
+          got_r.push_back(out[2 * std::size_t(i) + 1]);
+          want_l.push_back(0.8f * std::sin(2.0f * 3.14159265f * 440.0f * float(i) / float(k_rate)));
+          want_r.push_back(0.6f * std::sin(2.0f * 3.14159265f * 660.0f * float(i) / float(k_rate)));
+        }
+        check::require(correlation(got_l, want_l) > 0.9999 && correlation(got_r, want_r) > 0.9999,
+                       "44.1k stereo resampled splice correlation > 0.9999 on both channels");
+      }
+      {
+        std::vector<float> out = base_gen;
+        const h3_audio_ref ref{src_32k_st.data(), k_out_frames, k_rate, 2};
+        engine::splice_audio_window(out, k_rate, ref, k_out_frames, {800, 5000});
+        check_untouched(out, 25600, k_out_frames, "clamped end_ms");
+        for (int i = 25600; i < k_out_frames; ++i) {
+          check::require(out[2 * std::size_t(i)] == src_32k_st[2 * std::size_t(i)] &&
+                             out[2 * std::size_t(i) + 1] == src_32k_st[2 * std::size_t(i) + 1],
+                         "clamped end_ms overwrites to end of track");
+        }
+      }
+      {
+        std::vector<float> out = base_gen;
+        const h3_audio_ref ref{src_32k_st.data(), k_out_frames, k_rate, 2};
+        check::require(check::error_of([&] { engine::splice_audio_window(out, k_rate, ref, k_out_frames, {1000, 1500}); })
+                               .find("output duration") != std::string::npos,
+                       "splice_audio_window rejects start_ms >= output duration");
+        check::require(check::error_of([&] { engine::splice_audio_window(out, k_rate, ref, 16000, {600, 900}); })
+                               .find("input audio duration") != std::string::npos,
+                       "splice_audio_window rejects start_ms >= input audio duration");
+        const h3_audio_ref bad_ch{src_32k_st.data(), k_out_frames, k_rate, 3};
+        check::require(check::error_of([&] { engine::splice_audio_window(out, k_rate, bad_ch, k_out_frames, {300, 800}); })
+                               .find("channel") != std::string::npos,
+                       "splice_audio_window rejects unsupported channel count");
+      }
+      std::printf("audio-window: pack mask, windowed slicing, and PCM resample splice ok\n");
+    }
+
     const std::filesystem::path data_root = check::data_root();
     const std::filesystem::path file = data_root.empty() ? std::filesystem::path{} : (data_root / "p01/crush-05mp/request.safetensors");
     if (!file.empty() && std::filesystem::exists(file)) {

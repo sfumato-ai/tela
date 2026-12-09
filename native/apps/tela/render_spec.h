@@ -140,7 +140,14 @@ std::int64_t unix_now() noexcept;
 inline std::filesystem::path path_from_utf8(std::string_view s) {
   return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(s.data()), s.size()));
 }
+struct AudioSpec {
+  bool is_mode = false;
+  std::string path;
+  std::string option_value;
+};
+
 bool is_audio_mode_word(std::string_view value);
+AudioSpec parse_audio_spec(std::string_view raw);
 std::optional<SizeSpec> parse_size(std::string_view text);
 std::optional<RefKind> classify_media_ext(std::string_view ext) noexcept;
 ParsedRef parse_ref_spec(const std::string& spec);

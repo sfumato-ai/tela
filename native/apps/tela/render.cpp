@@ -141,11 +141,18 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       cli.spec.refs.push_back(val);
       cli.refs.sheets.push_back({val, 0.0, 0});
     } else if (norm == "audio") {
-      const std::string val = cur.need(key, eq);
-      if (is_audio_mode_word(val)) apply_spec_field(cli.spec, "audio", ascii_lower(val), SpecPolicy::local_fs);
-      else {
-        cli.spec.refs.push_back(val);
-        cli.refs.audios.push_back(val);
+      try {
+        const AudioSpec parsed = parse_audio_spec(cur.need(key, eq));
+        if (parsed.is_mode) {
+          apply_spec_field(cli.spec, "audio", parsed.option_value, SpecPolicy::local_fs);
+        } else {
+          cli.spec.refs.push_back(parsed.path);
+          cli.refs.audios.push_back(parsed.path);
+          if (!parsed.option_value.empty())
+            apply_spec_field(cli.spec, "audio", parsed.option_value, SpecPolicy::local_fs);
+        }
+      } catch (const std::exception& e) {
+        usage(e.what());
       }
     } else if (norm == "output") {
       cli.output = cur.need(key, eq);

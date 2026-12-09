@@ -3,6 +3,7 @@
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "doctor.h"
+#include "render_spec.h"
 #include "h3/engine.h"
 #include "models/common/quantize.h"
 #include "engine/options.h"
@@ -685,6 +686,75 @@ int main() {
                                  "window-blend=warmup:4:5:extra"}) {
         expect_rejected(bad_wb, "window-blend");
       }
+    }
+    {
+      using engine::AudioWindow;
+      require(!base.pack.has_audio_window() && !base.pack.is_partial_audio_lock(),
+              "audio window defaults to off");
+      const model::Options aw_s = parse({"audio=forced:0.4s-2.8s"});
+      require(aw_s.pack.audio_mode == engine::AudioMode::forced && aw_s.pack.audio_window == AudioWindow{400, 2800} &&
+                  aw_s.pack.has_audio_window() && aw_s.pack.is_partial_audio_lock() && aw_s.pack.needs_audio_decode(),
+              "audio=forced:0.4s-2.8s parses float seconds");
+      const model::Options aw_ms = parse({"audio=forced:400ms-2800ms"});
+      require(aw_ms.pack.audio_window == AudioWindow{400, 2800}, "audio=forced:400ms-2800ms parses integer ms");
+      const model::Options aw_mix = parse({"audio=FORCED:0s-1500ms"});
+      require(aw_mix.pack.audio_window == AudioWindow{0, 1500}, "audio=FORCED:0s-1500ms accepts mixed units and case");
+      require(!parse({"audio=forced"}, aw_s).pack.has_audio_window() &&
+                  !parse({"audio=generate"}, aw_s).pack.has_audio_window() &&
+                  !parse({"audio=none"}, aw_s).pack.has_audio_window() &&
+                  !parse({"reset=on"}, aw_s).pack.has_audio_window(),
+              "audio=forced/generate/none and reset=on clear previous audio window");
+      for (const char* bad_aw : {"audio=generate:0.4s-2.8s", "audio=none:0.4s-2.8s", "audio=forced:",
+                                 "audio=forced:300-800", "audio=forced:0.4s", "audio=forced:0.4s-0.4s",
+                                 "audio=forced:2.8s-0.4s", "audio=forced:400ms-400ms", "audio=forced:800ms-300ms",
+                                 "audio=forced:-0.4s-2.8s", "audio=forced:0.4s--2.8s", "audio=forced:400.5ms-800ms",
+                                 "audio=forced:0.4s-", "audio=forced:-2.8s", "audio=forced:0.1s-0.2s-0.3s",
+                                 "audio=forced:abc-def", "audio=forced:999999999s-1000000000s",
+                                 "audio=forced:999999999999ms-9999999999999ms", "audio-window=300-800"}) {
+        expect_rejected(bad_aw, "audio");
+      }
+
+      const cli::AudioSpec s1 = cli::parse_audio_spec("voice.wav:0.4s-2.8s");
+      require(!s1.is_mode && s1.path == "voice.wav" && s1.option_value == "forced:0.4s-2.8s",
+              "parse_audio_spec splits voice.wav:0.4s-2.8s");
+      const cli::AudioSpec s2 = cli::parse_audio_spec(R"(D:\audio\voice.wav:400ms-2800ms)");
+      require(!s2.is_mode && s2.path == R"(D:\audio\voice.wav)" && s2.option_value == "forced:400ms-2800ms",
+              "parse_audio_spec handles Windows drive path with :START-END");
+      const cli::AudioSpec s3 = cli::parse_audio_spec(R"(C:\dir\voice.wav)");
+      require(!s3.is_mode && s3.path == R"(C:\dir\voice.wav)" && s3.option_value.empty(),
+              "parse_audio_spec preserves Windows path without range");
+      const cli::AudioSpec s4 = cli::parse_audio_spec("C:voice.wav");
+      require(!s4.is_mode && s4.path == "C:voice.wav" && s4.option_value.empty(),
+              "parse_audio_spec preserves Windows drive-relative path without range");
+      const cli::AudioSpec s5 = cli::parse_audio_spec("C:voice.wav:0.4s-2.8s");
+      require(!s5.is_mode && s5.path == "C:voice.wav" && s5.option_value == "forced:0.4s-2.8s",
+              "parse_audio_spec splits Windows drive-relative path with range");
+      const cli::AudioSpec s6 = cli::parse_audio_spec("clip-1-2.wav");
+      require(!s6.is_mode && s6.path == "clip-1-2.wav" && s6.option_value.empty(),
+              "parse_audio_spec preserves hyphenated filename without range");
+      const cli::AudioSpec s7 = cli::parse_audio_spec("my:clip.wav");
+      require(!s7.is_mode && s7.path == "my:clip.wav" && s7.option_value.empty(),
+              "parse_audio_spec preserves colon filename when suffix is not a time window");
+      const cli::AudioSpec s8 = cli::parse_audio_spec("forced:0.4s-2.8s");
+      require(s8.is_mode && s8.path.empty() && s8.option_value == "forced:0.4s-2.8s",
+              "parse_audio_spec parses forced:0.4s-2.8s");
+      for (const char* bad_spec : {"", "generate:0.4s-2.8s", "none:0.4s-2.8s", "voice.wav:300-800",
+                                   "voice.wav:2.8s-0.4s", "voice.wav:0.4s-0.4s", ":0.4s-2.8s",
+                                   R"(C:\dir\voice.wav:300-800)"}) {
+        bool threw = false;
+        try {
+          (void)cli::parse_audio_spec(bad_spec);
+        } catch (const std::exception&) {
+          threw = true;
+        }
+        require(threw, std::string("parse_audio_spec rejects ") + bad_spec);
+      }
+
+      cli::RenderSpec spec;
+      cli::apply_spec_field(spec, "audio", R"(D:\audio\voice.wav:0.4s-2.8s)", cli::SpecPolicy::local_fs);
+      require(spec.refs.size() == 1 && spec.refs[0] == R"(D:\audio\voice.wav)" &&
+                  spec.options.size() == 1 && spec.options[0] == "audio=forced:0.4s-2.8s",
+              "apply_spec_field splits local audio path and forced window");
     }
 
     const model::Options two = parse({"lora=a", "lora=b:0.5:branch"});

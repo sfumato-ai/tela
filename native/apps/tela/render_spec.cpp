@@ -259,6 +259,45 @@ bool is_audio_mode_word(std::string_view value) {
   return l == "forced" || l == "generate" || l == "none";
 }
 
+AudioSpec parse_audio_spec(std::string_view raw) {
+  const std::string_view trimmed = parse::trim(raw);
+  if (trimmed.empty()) parse::fail("audio", raw, "is empty");
+  const std::string low = ascii_lower(trimmed);
+  if (is_audio_mode_word(low)) return {true, {}, low};
+  const std::size_t first_colon = trimmed.find(':');
+  if (first_colon != std::string_view::npos && is_audio_mode_word(trimmed.substr(0, first_colon))) {
+    const std::string mode = ascii_lower(trimmed.substr(0, first_colon));
+    if (mode != "forced")
+      parse::fail("audio", raw, "audio window is only valid with forced audio (use forced:START-END or <path>:START-END)");
+    const std::string_view range = trimmed.substr(first_colon + 1);
+    (void)parse::time_window_ms("audio", raw, range);
+    return {true, {}, "forced:" + std::string(range)};
+  }
+  const std::size_t sep = trimmed.find_last_of("/\\");
+  const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;
+  const std::size_t last_colon = trimmed.rfind(':');
+  const bool has_suffix_colon =
+      last_colon != std::string_view::npos && last_colon >= base_start &&
+      !(sep == std::string_view::npos && last_colon == 1 &&
+        std::isalpha(static_cast<unsigned char>(trimmed[0])) != 0);
+  if (has_suffix_colon) {
+    const std::string_view path_part = trimmed.substr(0, last_colon);
+    const std::string_view tail = trimmed.substr(last_colon + 1);
+    parse::TimeWindowMs win{};
+    if (parse::try_time_window_ms(tail, win)) {
+      if (path_part.empty())
+        parse::fail("audio", raw, "missing audio path or 'forced' before :" + std::string(tail));
+      return {false, std::string(path_part), "forced:" + std::string(tail)};
+    }
+    if (parse::looks_like_time_window(tail)) {
+      if (path_part.empty())
+        parse::fail("audio", raw, "missing audio path or 'forced' before :" + std::string(tail));
+      (void)parse::time_window_ms("audio", raw, tail);
+    }
+  }
+  return {false, std::string(trimmed), {}};
+}
+
 std::optional<SizeSpec> parse_size(std::string_view text) {
   if (text.size() > 2 && ascii_lower(text.substr(text.size() - 2)) == "mp") {
     const std::string_view num = text.substr(0, text.size() - 2);
@@ -498,7 +537,10 @@ void check_audio_ref_mode(std::size_t audio_ref_count, std::span<const std::stri
   bool is_forced = false;
   for (const std::string& o : opts) {
     const auto [k, v, has_eq] = parse::split_pair(o, true);
-    if (has_eq && k == "audio" && is_audio_mode_word(v)) is_forced = ascii_lower(v) == "forced";
+    if (!has_eq || k != "audio") continue;
+    const std::string low = ascii_lower(v);
+    if (low == "forced" || low.starts_with("forced:")) is_forced = true;
+    else if (low == "generate" || low == "none") is_forced = false;
   }
   if (is_forced)
     throw std::runtime_error("forced audio takes a single soundtrack, got " + std::to_string(audio_ref_count) +
@@ -658,7 +700,20 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
     spec.options.push_back(key + "=" + std::string(value));
     return;
   }
-  if (key == "audio" && !is_audio_mode_word(value)) { spec.refs.emplace_back(value); return; }
+  if (key == "audio") {
+    try {
+      const AudioSpec parsed = parse_audio_spec(value);
+      if (parsed.is_mode) {
+        spec.options.push_back("audio=" + parsed.option_value);
+        return;
+      }
+      spec.refs.push_back(parsed.path);
+      if (!parsed.option_value.empty()) spec.options.push_back("audio=" + parsed.option_value);
+      return;
+    } catch (const parse::ValidationError& e) {
+      throw BadRequest(e.what(), param, 400, "invalid_value");
+    }
+  }
   if (def->allow_at_file) {
     spec.options.push_back(key + "=" + res.resolve_prompt(param, value, true));
     return;

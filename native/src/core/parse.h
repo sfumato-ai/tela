@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -88,6 +89,79 @@ inline bool toggle(std::string_view key, std::string_view value, bool allow_true
   if (value.empty() || value == "on" || value == "1" || (allow_true_false && value == "true")) return true;
   if (value == "off" || value == "0" || (allow_true_false && value == "false")) return false;
   fail(key, value, "on or off");
+}
+
+struct TimeWindowMs {
+  int start_ms = -1;
+  int end_ms = -1;
+
+  bool operator==(const TimeWindowMs&) const noexcept = default;
+};
+
+inline bool try_parse_time_ms(std::string_view token, int& out_ms) noexcept {
+  if (token.size() < 2) return false;
+  const char last = token.back();
+  if (last != 's' && last != 'S') return false;
+  const bool is_ms = token.size() >= 3 && (token[token.size() - 2] == 'm' || token[token.size() - 2] == 'M');
+  if (is_ms) {
+    const std::string_view digits = token.substr(0, token.size() - 2);
+    if (digits.empty() ||
+        !std::all_of(digits.begin(), digits.end(), [](unsigned char c) { return std::isdigit(c) != 0; }))
+      return false;
+    int ms = 0;
+    const auto [stop, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), ms);
+    if (ec != std::errc{} || stop != digits.data() + digits.size() || ms < 0) return false;
+    out_ms = ms;
+    return true;
+  }
+  const std::string_view num = token.substr(0, token.size() - 1);
+  const unsigned char c0 = static_cast<unsigned char>(num.front());
+  if (!std::isdigit(c0) && c0 != '.') return false;
+  if (!std::all_of(num.begin(), num.end(), [](unsigned char c) { return std::isdigit(c) != 0 || c == '.'; }))
+    return false;
+  double sec = 0.0;
+  const auto [stop, ec] = std::from_chars(num.data(), num.data() + num.size(), sec);
+  if (ec != std::errc{} || stop != num.data() + num.size() || !std::isfinite(sec) || sec < 0.0) return false;
+  const double ms_d = std::round(sec * 1000.0);
+  if (!std::isfinite(ms_d) || ms_d < 0.0 || ms_d > double(std::numeric_limits<int>::max())) return false;
+  out_ms = int(ms_d);
+  return true;
+}
+
+inline bool looks_like_time_window(std::string_view text) noexcept {
+  if (text.empty() || text.find('-') == std::string_view::npos) return false;
+  bool has_digit = false;
+  for (unsigned char c : text) {
+    if (std::isdigit(c) != 0) {
+      has_digit = true;
+      continue;
+    }
+    if (c == '.' || c == '-' || c == '+' || c == 's' || c == 'S' || c == 'm' || c == 'M') continue;
+    return false;
+  }
+  return has_digit;
+}
+
+inline bool try_time_window_ms(std::string_view range, TimeWindowMs& out) noexcept {
+  const std::size_t dash = range.find('-');
+  if (dash == std::string_view::npos || range.find('-', dash + 1) != std::string_view::npos) return false;
+  int start_ms = -1, end_ms = -1;
+  if (!try_parse_time_ms(range.substr(0, dash), start_ms) || !try_parse_time_ms(range.substr(dash + 1), end_ms))
+    return false;
+  if (start_ms < 0 || end_ms <= start_ms) return false;
+  out = {start_ms, end_ms};
+  return true;
+}
+
+inline TimeWindowMs time_window_ms(std::string_view key, std::string_view value, std::string_view range) {
+  const std::vector<std::string_view> parts = split(range, '-');
+  if (parts.size() != 2 || parts[0].empty() || parts[1].empty())
+    fail(key, value, "wanted START-END with explicit 's' or 'ms' units (e.g. 0.4s-2.8s or 400ms-2800ms)");
+  int start_ms = -1, end_ms = -1;
+  if (!try_parse_time_ms(parts[0], start_ms) || !try_parse_time_ms(parts[1], end_ms))
+    fail(key, value, "wanted START-END with explicit 's' or 'ms' units (e.g. 0.4s-2.8s or 400ms-2800ms)");
+  if (end_ms <= start_ms) fail(key, value, "wanted 0 <= START < END");
+  return {start_ms, end_ms};
 }
 
 template <class T = float>

@@ -509,6 +509,7 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
        .ref_tokens_mode = opts.codec_opsd.mode,
        .has_ref_mask = !opts.codec_opsd.ref_mask.empty(),
        .audio_mode = s.eff_pack.audio_mode,
+       .audio_window = s.eff_pack.audio_window,
        .sampler = s.eff_pack.sampler,
        .window_blend = opts.window_blend,
        .steps = steps});
@@ -527,7 +528,7 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
   const bool use_dwd = !opts.dwd_adapter.empty();
   const bool need_image_dec = !use_dwd && s.geometry.video_t == 1 && !opts.image_vae.empty();
   const bool need_audio = s.geometry.has_any_audio() ||
-                          (s.eff_pack.audio_mode == engine::AudioMode::generate && s.geometry.audio_t > 0) ||
+                          (s.eff_pack.needs_audio_decode() && s.geometry.audio_t > 0) ||
                           (s.geometry.is_remake && s.geometry.audio_t > 0 && s.geometry.target_audio_samples > 0);
   codecs.check_required(need_video_enc, !use_dwd && !need_image_dec, need_image_dec, need_audio);
 

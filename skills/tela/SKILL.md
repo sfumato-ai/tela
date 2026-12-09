@@ -44,7 +44,7 @@ Universal `tela render` flags:
 | `--ref <path[:size][:w<spec>]>` | Repeatable image, video, or audio reference |
 | `--prompt <text\|@file>` | Prompt text or `@/abs/prompt.txt` (CLI only; HTTP endpoints take literal strings) |
 | `--size <WxH\|Xmp>` / `--frames <N>` | Output resolution (multiples of 32) and frame count (`1` for stills) |
-| `--audio <forced\|generate\|none\|path>` | Reuse guide audio (`forced`), synthesize audio (`generate`), mute (`none`), or attach an audio file |
+| `--audio <forced\|generate\|none\|path>[:<start>-<end>]` | Reuse guide audio (`forced`), synthesize audio (`generate`), mute (`none`), or attach an audio file; append `:<start>-<end>` with `s`/`ms` units for partial dialogue locks (`MiniMaxH3DialogueAudioLock` parity) keeping `[start, end)` sample-exact while regenerating ambience/SFX around it (e.g. `--audio voice.wav:0.4s-2.8s`, `--audio voice.wav:400ms-2800ms`, or `--audio forced:0.4s-2.8s` with a guide/`--canvas` video) |
 | `--sampler <name>` / `--steps <N>` / `--knots <csv>` / `--shift <V/A>` | Flow-matching solver, step count or explicit sigma ladder (mutually exclusive), and shift |
 | `--quant <part>=<type>` | Repeatable precision override (`dit=...`, `text=...`, `attn=...`, `vae-video-dec=...`) |
 | `--spark <on\|off>` | Block-sparse top-k attention for long videos and high-res stills |

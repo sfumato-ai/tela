@@ -62,6 +62,14 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
 int text_rows(const Request& request);
 bool is_all(const std::vector<float>& values, float value);
 
+inline bool is_audio_forced(const Request& request) noexcept {
+  return !request.mask_audio.empty() && is_all(request.mask_audio, 0.f);
+}
+
+inline bool has_partial_audio_mask(const Request& request, std::size_t expected_floats) noexcept {
+  return expected_floats > 0 && request.mask_audio.size() >= expected_floats && !is_audio_forced(request);
+}
+
 template <class T>
 void upload(T* to, const std::vector<T>& from, cudaStream_t stream) {
   if (from.empty()) return;

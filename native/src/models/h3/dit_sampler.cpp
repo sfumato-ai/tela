@@ -455,8 +455,7 @@ struct StepCacheRunner {
       throw std::runtime_error("sampler: taylor prev2 device buffer was not prepared");
 
     sums_dev = reinterpret_cast<double*>(prev_dev + round_up(total_floats, std::size_t(2)));
-    const bool audio_forced = !request.mask_audio.empty() && detail::is_all(request.mask_audio, 0.f);
-    cache_audio = !audio_forced && audio_floats > 0;
+    cache_audio = !detail::is_audio_forced(request) && audio_floats > 0;
     active_floats = cache_audio ? total_floats : video_floats;
   }
 

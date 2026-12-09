@@ -209,7 +209,15 @@ void test_render_compat_matrix() {
   engine::Geometry g_guide = g_t2v;
   g_guide.guides.push_back({73, 384, 640, 384, 640, {}});
   engine::Geometry g_guide_aud = g_guide;
+  g_guide_aud.guides[0].audio.cut = 97333;
+  g_guide_aud.guides[0].audio.samples = 97333;
   g_guide_aud.guides[0].audio.reference_t = 121;
+  engine::Geometry g_guide_short_aud = g_guide;
+  g_guide_short_aud.guides[0].audio.cut = 32000;
+  g_guide_short_aud.guides[0].audio.samples = 32000;
+  g_guide_short_aud.guides[0].audio.reference_t = 40;
+  engine::Geometry g_still{};
+  g_still.frames = 1, g_still.video_t = 1, g_still.audio_t = 0;
   engine::Geometry g_kf = g_t2v;
   g_kf.has_first_frame = true;
   engine::Geometry g_mv = g_guide;
@@ -220,6 +228,7 @@ void test_render_compat_matrix() {
   g_ma3.standalone_audios = {{48000, 48000, 40, 0}, {48000, 48000, 40, 0}, {48000, 48000, 40, 0}};
 
   using AM = engine::AudioMode;
+  using AW = engine::AudioWindow;
   using RT = engine::RefTokensMode;
   using S = model::Sampler;
   using WBM = engine::WindowBlendMode;
@@ -257,6 +266,16 @@ void test_render_compat_matrix() {
       {"windowed avg + euler_ancestral ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::euler_ancestral, .window_blend = {WBM::average}, .steps = 10}, ""},
       {"multi-audio N=3 forced rejected", &g_ma3, &single, {.audio_mode = AM::forced}, "3 audio refs"},
       {"multi-audio N=3 windowed generate ok", &g_ma3, &win, {.audio_mode = AM::generate}, ""},
+      {"audio-window + generate rejected", &g_guide_aud, &single, {.audio_mode = AM::generate, .audio_window = AW{300, 800}}, "forced audio"},
+      {"audio-window + none rejected", &g_guide_aud, &single, {.audio_mode = AM::none, .audio_window = AW{300, 800}}, "forced audio"},
+      {"audio-window + frames 1 rejected", &g_still, &single, {.audio_mode = AM::forced, .audio_window = AW{300, 800}}, "--frames >= 5"},
+      {"audio-window + silent guide rejected", &g_guide, &single, {.audio_mode = AM::forced, .audio_window = AW{300, 800}}, "forced audio"},
+      {"audio-window + silent remake rejected", &g_remake, &single, {.audio_mode = AM::forced, .audio_window = AW{300, 800}}, "--remake"},
+      {"audio-window start past output duration rejected", &g_guide_aud, &single, {.audio_mode = AM::forced, .audio_window = AW{3042, 3500}}, "output duration"},
+      {"audio-window start past input duration rejected", &g_guide_short_aud, &single, {.audio_mode = AM::forced, .audio_window = AW{1500, 2000}}, "input audio duration"},
+      {"audio-window forced 1-guide ok", &g_guide_aud, &single, {.audio_mode = AM::forced, .audio_window = AW{300, 800}}, ""},
+      {"audio-window end past duration ok (clamped)", &g_guide_aud, &single, {.audio_mode = AM::forced, .audio_window = AW{1000, 5000}}, ""},
+      {"audio-window windowed forced ok", &g_guide_aud, &win, {.audio_mode = AM::forced, .audio_window = AW{300, 800}}, ""},
   };
   for (const Case& tc : cases)
     expect(tc.name, check::error_of([&] { engine::check_render_compat(*tc.g, *tc.wp, tc.c); }), tc.needle);
