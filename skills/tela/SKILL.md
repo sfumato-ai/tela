@@ -47,6 +47,7 @@ Universal `tela render` flags:
 | `--audio <forced\|generate\|none\|path>[:<start>-<end>]` | Reuse guide audio (`forced`), synthesize audio (`generate`), mute (`none`), or attach an audio file; append `:<start>-<end>` with `s`/`ms` units for partial dialogue locks (`MiniMaxH3DialogueAudioLock` parity) keeping `[start, end)` sample-exact while regenerating ambience/SFX around it (e.g. `--audio voice.wav:0.4s-2.8s`, `--audio voice.wav:400ms-2800ms`, or `--audio forced:0.4s-2.8s` with a guide/`--canvas` video) |
 | `--sampler <name>` / `--steps <N>` / `--knots <csv>` / `--shift <V/A>` | Flow-matching solver, step count or explicit sigma ladder (mutually exclusive), and shift |
 | `--quant <part>=<type>` | Repeatable precision override (`dit=...`, `text=...`, `attn=...`, `vae-video-dec=...`) |
+| `--text-encoder <path>` / `--plato-key <path>` | Override Qwen3-VL encoder (auto-sizes `2B/4B/8B/32B` `.safetensors` or HF directory); pair smaller encoders (`hidden != 5120`) with a calibrated Plato Key `.safetensors` (standard `weight`/`mu_x`/`mu_y` + `weight_vision` or Procrustes `R` schema, optional `token0_sink`; mint custom keys with `tools/calibrate_plato_key.py`) |
 | `--spark <on\|off>` | Block-sparse top-k attention for long videos and high-res stills |
 | `-o <path>` / `--name <tmpl>` / `--seed <N\|-1>` | Output file or folder (auto-created; omit `-o` for `~/tela-output/`); `--seed` defaults to `0` (`-1` or `random` picks a random 32-bit seed) |
 
@@ -59,7 +60,7 @@ Universal `tela render` flags:
 3. `$COMFYUI_MODELS` (auto-discovers `~/ComfyUI/models`, or `%USERPROFILE%\Documents\ComfyUI\models` on Windows) — read-only fallback (`COMFYUI_MODELS=off` disables).
 4. Explicit paths (`/abs/...`, `./...`) load directly with zero search.
 
-Expected subfolders under a root: `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `refmods/`.
+Expected subfolders under a root: `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `refmods/`, `plato_keys/`.
 
 ## Universal golden rules
 

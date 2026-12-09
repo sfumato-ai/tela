@@ -55,6 +55,8 @@ Override version or prefix with `TELA_VERSION` (default `latest`) and `TELA_INST
 │   └── minimax_h3_audio_vae_fp32.safetensors                      # BigVGAN Audio VAE
 ├── refmods/
 │   └── <name>.safetensors                                         # reusable pre-encoded RefMod latents (`tela refmod`)
+├── plato_keys/
+│   └── <key>.safetensors                                          # optional Plato Key linear projections (`--plato-key`)
 └── loras/
     ├── anyflow2_h3_ref2va_33b_4step_bf16.safetensors              # Apache-2.0 4-step AnyFlow 2.0 Ref2VA basis LoRA
     ├── anyflow2_h3_t2va_33b_4step_bf16.safetensors                # Apache-2.0 4-step AnyFlow 2.0 T2VA basis LoRA
@@ -720,14 +722,63 @@ curl -s http://127.0.0.1:8765/v1/models -H "x-api-key: s3cret"
 
 ---
 
+## Plato Keys (`--plato-key` & `tools/calibrate_plato_key.py`)
+
+`tela` natively supports [Plato's Keys](https://github.com/sfumato-ai/tela) linear manifold projections so you can swap the 25.6 GB `Qwen3-VL-32B` encoder for a much smaller `Qwen3-VL-2B` (`3.63 GB`), `Qwen3-VL-4B` (`8.10 GB`), or `Qwen3-VL-8B` (`15.04 GB`) encoder without touching DiT weights.
+
+- **Dynamic Qwen3-VL auto-sizing:** `Config::load` derives `hidden`, `layers`, `q_heads`, `kv_heads`, `ffn`, and vision tower dimensions (`vision_blocks`, `vision_hidden`, `deepstack_blocks`) directly from the safetensors header (both single-file `.safetensors` and sharded Hugging Face checkpoint directories). If `cfg.hidden != 5120`, `tela` fails fast unless `--plato-key` is supplied and matches `(d_source == cfg.hidden, d_target == 5120)`.
+- **Auto-detected key schemas (compatible with both `tela` and ComfyUI-PlatoKeys):**
+  - **Standard / Ridge:** `weight` `[d_target, d_source]`, `mu_x` `[d_source]`, `mu_y` `[d_target]`, optional `weight_vision` / `mu_x_vision` / `mu_y_vision` for multimodal image/video tokens (`tag == 0`).
+  - **H3 / Procrustes:** `R` `[d_source, d_target]`, `donor_mean`, `target_mean`, optional scalar `scale`, optional `vision_R` / `vision_donor_mean` / `vision_target_mean` / `vision_scale`.
+  - **Optional anchors & metadata:** `token0_sink` `[d_target]` (replaces row 0's outlier attention sink verbatim) and `plato.contrast` / `contrast` float metadata.
+- **Model resolution & L2 disk cache:** Bare `--plato-key` filenames resolve inside `$TELA_MODELS/plato_keys/` (and `$COMFYUI_MODELS/plato_keys/`), while explicit paths load directly. Both the encoder and Plato Key file stamps are hashed into the on-disk prompt `BlobStore` cache.
+
+```bash
+# 1. CLI render with Qwen3-VL-2B + Plato Key (works down to --vram-budget 3gb)
+tela render \
+  --text-encoder /path/to/Qwen3-VL-2B-Instruct \
+  --plato-key qwen3vl_2b_to_h3_32b_ridge.safetensors \
+  --vram-budget 3gb \
+  --ref sheet.png:0.92mp --ref guide.mp4 --audio forced --seed 1489 \
+  --prompt @prompt.txt -o swap_2b_3gb.mp4
+
+# 2. Persistent server (`tela serve`) using a small encoder + Plato Key
+tela serve \
+  --text-encoder /path/to/Qwen3-VL-4B-Instruct \
+  --plato-key qwen3vl_4b_to_h3_32b_ridge.safetensors \
+  --listen 127.0.0.1:8765
+
+# 3a. Calibrate a Plato Key directly from a Hugging Face model pair (closed-form FP64 Ridge)
+python3 tools/calibrate_plato_key.py \
+  --source Qwen/Qwen3-VL-4B-Instruct \
+  --target Qwen/Qwen3-VL-32B-Instruct \
+  --prompts-file prompts.txt \
+  --capture-token0-sink \
+  --save-dtype fp16 \
+  -o ~/.tela/models/plato_keys/qwen3vl_4b_to_h3_32b.safetensors
+
+# 3b. Calibrate a dual-modality (text + vision + token0_sink) key from pre-extracted embeddings
+python3 tools/calibrate_plato_key.py \
+  --train-x train_text_src.safetensors --train-y train_text_tgt.safetensors \
+  --val-x val_text_src.safetensors --val-y val_text_tgt.safetensors \
+  --vision-x train_vis_src.safetensors --vision-y train_vis_tgt.safetensors \
+  --vision-val-x val_vis_src.safetensors --vision-val-y val_vis_tgt.safetensors \
+  --token0-sink token0_sink_tgt.safetensors \
+  --save-dtype fp16 \
+  -o ~/.tela/models/plato_keys/qwen3vl_4b_to_h3_32b_dual.safetensors
+```
+
+---
+
 ## Core Flags
 
 | Flag | Default | Values & Purpose |
 |---|---|---|
-| `--models <dir>` | `$TELA_MODELS` → `$COMFYUI_MODELS` / `~/ComfyUI/models` | Strict single-root model directory override (disables ComfyUI fallback); expects `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `refmods/` |
+| `--models <dir>` | `$TELA_MODELS` → `$COMFYUI_MODELS` / `~/ComfyUI/models` | Strict single-root model directory override (disables ComfyUI fallback); expects `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `refmods/`, `plato_keys/` |
 | `--preset <name\|path>` | `default` | Named preset in `presets/` (e.g. `anyflow2-ref2va`, `anyflow2-t2va`, `viggle-remake`) or path to a `key=value` preset file |
 | `--checkpoint <file>` | preset default | DiT `.safetensors` checkpoint, INT4, NVFP4, or INT8 |
-| `--text-encoder <path>` | auto in `text_encoders/`: `nvfp4_awq` → `nvfp4` on Blackwell, then `int4` → `int8_convrot` → `bf16` | Qwen3-VL-32B `.safetensors` text encoder override; bare filenames resolve in `text_encoders/` across active model roots and explicit paths load directly; accepts third-party standard-layout Qwen3-VL-32B encoders with unrotated `BF16` or `I8` `embed_tokens` and fails fast when `embed_tokens.comfy_quant` enables `convrot` |
+| `--text-encoder <path>` | auto in `text_encoders/`: `nvfp4_awq` → `nvfp4` on Blackwell, then `int4` → `int8_convrot` → `bf16` | Qwen3-VL text encoder override (`.safetensors` file or sharded Hugging Face directory); auto-sizes `2B / 4B / 8B / 32B` dimensions from the checkpoint header (`hidden != 5120` requires `--plato-key`); accepts unrotated `BF16` or `I8` `embed_tokens` and fails fast when `embed_tokens.comfy_quant` enables `convrot` |
+| `--plato-key <path>` | off | Linear Plato Key `.safetensors` projecting a smaller Qwen3-VL encoder (`2B/4B/8B`) into H3's `5120`-d space; bare filenames resolve in `plato_keys/` across active model roots; supports standard (`weight`/`mu_x`/`mu_y` + `weight_vision`) and H3/Procrustes (`R`/`donor_mean`/`target_mean`/`scale` + `vision_R`) schemas, optional `token0_sink`, and `plato.contrast` metadata |
 | `--ref <path[:size][:w<spec>]>` | none, repeatable | Reference image `<Picture 1..N>` (`:WxH` or `:Xmp`), reference video `<Video 1..K>` (`:Xmp`, up to 16 videos in one Ref2VA render; each keeps its own aspect ratio and soundtrack `<Audio j>`), or standalone audio `<Audio 1..N>` (up to 16 discrete voice tracks; `N >= 2` auto-switches to `--audio generate` and rejects `--audio forced`; works with `--window-blend warmup:4:5`); optional `:w0`, `:w0-2`, or `:w0,2` scopes an image or video ref to specific 0-based context windows (default: all windows) |
 | `--refmod <name\|path>[:strength[:copies]]` | none, repeatable | Pre-encoded RefMod `.safetensors` module (`strength` in `[0, 1]`, `copies` in `1..10`); bare names resolve inside `$TELA_MODELS/refmods/`; pass `none`/`off` to clear |
 | `--shots <@storyboard.json>` | off | Render a multi-shot JSON storyboard on one warm engine instance and concatenate the shots into `-o` |

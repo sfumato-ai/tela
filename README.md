@@ -112,6 +112,37 @@ Same-seed visual and speech parity against the 27.14 GB INT8 oracle with zero sp
 | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/qwen3vl/cara_int8.gif" width="210" alt="Cara Bed Whisper 4.46s Qwen3-VL INT8 baseline">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/qwen3vl/cara_int8.mp4)<br>**Cara Bed Whisper** · `4.46 s` · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/qwen3vl/cara_int8.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/qwen3vl/cara_w4a8.gif" width="210" alt="Cara Bed Whisper 4.46s Qwen3-VL INT4 W4A8">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/qwen3vl/cara_w4a8.mp4)<br>**30.1 dB** · **`2.15×`** enc · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/qwen3vl/cara_w4a8.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/qwen3vl/cara_nvfp4.gif" width="210" alt="Cara Bed Whisper 4.46s Qwen3-VL NVFP4-AWQ">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/qwen3vl/cara_nvfp4.mp4)<br>**27.6 dB** · **`1.88×`** enc · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/qwen3vl/cara_nvfp4.mp4) |
 | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/qwen3vl/dama_int8.gif" width="210" alt="La Dama Espresso 3.0s Qwen3-VL INT8 baseline">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/qwen3vl/dama_int8.mp4)<br>**La Dama Espresso** · `3.0 s` · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/qwen3vl/dama_int8.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/qwen3vl/dama_w4a8.gif" width="210" alt="La Dama Espresso 3.0s Qwen3-VL INT4 W4A8">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/qwen3vl/dama_w4a8.mp4)<br>**`1.70×`** enc · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/qwen3vl/dama_w4a8.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/qwen3vl/dama_nvfp4.gif" width="210" alt="La Dama Espresso 3.0s Qwen3-VL NVFP4-AWQ">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/qwen3vl/dama_nvfp4.mp4)<br>**`1.72×`** enc · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/qwen3vl/dama_nvfp4.mp4) |
 
+### Plato Keys (`--plato-key`) · Small Qwen3-VL (`2B / 4B / 8B`) Encoders
+
+`tela` dynamically auto-sizes any `Qwen3-VL` (`2B / 4B / 8B / 32B`) checkpoint directly from its safetensors header and projects smaller donor hidden states into MiniMax-H3's `5120`-d conditioning space with a single `--plato-key <file.safetensors>` (~41–81 MB). Both standard (`weight`/`mu_x`/`mu_y` + optional `weight_vision`) and H3/Procrustes (`R`/`donor_mean`/`target_mean`/`scale` + optional `vision_R`) schemas are auto-detected, along with `token0_sink` attention-sink replacement and `plato.contrast` metadata.
+
+All 24 cells below ran cold (`prompt_cache=miss`) on an idle **RTX 3090 (`sm_86`)** with `--quant dit=int8` across 4 verbatim canonical scenes using closed-form `float64` Ridge keys calibrated on 240 strictly held-out multimodal prompts ([keys & renders](https://huggingface.co/datasets/sfumato-ai/tela-showcase/tree/main/plato-keys)):
+
+| Text Encoder (Disk / Host) | `2 · crush` (Ref2VA 73f) | `3 · Night Car` (Ref2VA 73f) | `Cara Bed Whisper` (UGC 73f) | `ig_01_diner_cara` (16.82 MP) |
+|---|---|---|---|---|
+| **Qwen3-VL-32B INT8** (`25.59 GB`, base) | `93.9 s` · te `8.82 s` · `22.2 GB` | `94.5 s` · te `9.24 s` · `22.2 GB` | `75.0 s` · te `9.67 s` · `23.0 GB` | `43.5 s` · te `8.05 s` · `22.1 GB` |
+| **Qwen3-VL-32B INT4** (`13.95 GB`) | `89.6 s` · te `4.55 s` · `25.0 dB` | `90.2 s` · te `4.78 s` · `31.8 dB` | `69.8 s` · te `4.56 s` · `29.3 dB` | `38.9 s` · te `3.54 s` · `17.3 dB` |
+| **Qwen3-VL-8B + PlatoKey** (`15.04 GB` + `81 MB`) | `90.4 s` · te `6.64 s` · `17.9 dB` | `91.6 s` · te `6.71 s` · `29.9 dB` | `71.3 s` · te `6.49 s` · `16.2 dB` | `41.7 s` · te `7.00 s` · `8.5 dB` |
+| **Qwen3-VL-4B + PlatoKey** (`8.10 GB` + `51 MB`) | `88.6 s` · te `4.02 s` · `16.3 dB` | `89.2 s` · te `4.07 s` · `30.3 dB` | `68.8 s` · te `3.94 s` · `12.9 dB` | `38.6 s` · te `3.72 s` · `10.1 dB` |
+| **Qwen3-VL-2B + PlatoKey** (`3.63 GB` + `41 MB`) | **`87.0 s`** · te **`2.33 s`** · `15.6 dB` | **`87.5 s`** · te **`2.33 s`** · **`30.3 dB`** | **`67.0 s`** · te **`2.16 s`** · `12.7 dB` | **`37.0 s`** · te **`2.04 s`** · `9.9 dB` |
+| **Qwen3-VL-2B + PK (`--vram-budget 3gb`)** | `89.2 s` · **`2.82 GiB`** · `15.5 dB` | `89.0 s` · **`2.83 GiB`** · `30.2 dB` | `68.1 s` · **`2.60 GiB`** · `12.1 dB` | `40.2 s` · **`2.51 GiB`** · `9.8 dB` |
+
+```bash
+# Run with a 2B / 4B / 8B Qwen3-VL encoder + calibrated Plato Key (bare filenames resolve in plato_keys/)
+tela render \
+  --text-encoder Qwen3-VL-2B-Instruct \
+  --plato-key qwen3vl_2b_to_h3_32b_ridge.safetensors \
+  --vram-budget 3gb --ref sheet.png:0.92mp --ref guide.mp4 --audio forced \
+  --prompt @prompt.txt -o out.mp4
+
+# Calibrate your own closed-form FP64 Ridge key (text + optional vision branch + token0_sink)
+python3 tools/calibrate_plato_key.py \
+  --source Qwen/Qwen3-VL-4B-Instruct --target Qwen/Qwen3-VL-32B-Instruct \
+  --prompts-file prompts.txt --capture-token0-sink -o my_4b_plato_key.safetensors
+```
+
+See [`docs/cli.md`](docs/cli.md#plato-keys---plato-key--toolscalibrate_plato_keypy) for supported schemas, pre-extracted multimodal calibration flags (`--train-x`/`--train-y`, `--vision-x`/`--vision-y`, `--token0-sink`), and `tela serve` usage.
+
 ### Sub-3 GB VRAM & 8 GiB Host RAM Scaling
 
 A unified Roofline planner coordinates DiT, Qwen3-VL, and Video VAE streaming down to `2.69 GiB` VRAM with zero temporal windowing, while sharded NVMe `O_DIRECT` spillover keeps host RAM below `3.7 GiB` under hard cgroup caps with swap disabled. Below are same-seed 8.0 s single-pass RTX 4090 Ref2VA clips at `736×1312` across all seven VRAM tiers; click any preview for the full HD MP4 with audio.

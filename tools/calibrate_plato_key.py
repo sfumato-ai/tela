@@ -317,6 +317,28 @@ def forward_hidden(
     apply_norm: bool,
 ) -> torch.Tensor:
     want_last = layer_spec.strip().lower() == "last"
+    layers = getattr(backbone, "layers", None)
+    if want_last and not apply_norm and getattr(backbone, "norm", None) is not None and layers is not None and len(layers) > 0:
+        captured: list[torch.Tensor] = []
+
+        def _capture_last(_module: Any, _inputs: Any, output: Any) -> None:
+            hs = output[0] if isinstance(output, tuple) else output
+            captured.append(hs)
+
+        handle = layers[-1].register_forward_hook(_capture_last)
+        try:
+            backbone(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                output_hidden_states=False,
+                use_cache=False,
+                return_dict=True,
+            )
+        finally:
+            handle.remove()
+        if captured:
+            return captured[0]
+
     out = backbone(
         input_ids=input_ids,
         attention_mask=attention_mask,
@@ -325,10 +347,7 @@ def forward_hidden(
         return_dict=True,
     )
     if want_last:
-        hs = out.last_hidden_state if getattr(out, "last_hidden_state", None) is not None else out.hidden_states[-1]
-        if not apply_norm and getattr(out, "hidden_states", None) is not None:
-            return out.hidden_states[-1]
-        return hs
+        return out.last_hidden_state if getattr(out, "last_hidden_state", None) is not None else out.hidden_states[-1]
     hs = out.hidden_states[int(layer_spec)]
     if apply_norm and getattr(backbone, "norm", None) is not None:
         hs = backbone.norm(hs)
@@ -375,6 +394,14 @@ def collect_hf_stats(args: argparse.Namespace) -> tuple[SufficientStats, torch.T
     dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float32
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+    start_tok = 1 if args.capture_token0_sink else 0
+
+    def _slice_rows(h_cpu: torch.Tensor, lens: list[int]) -> torch.Tensor:
+        parts = [h_cpu[r, start_tok:l] for r, l in enumerate(lens) if l > start_tok]
+        if not parts:
+            return h_cpu.new_empty((0, h_cpu.shape[-1]))
+        return torch.cat(parts, dim=0)
+
     cache_dir = Path(tempfile.mkdtemp(prefix="tela_plato_calib_"))
     try:
         src_model, src_bb = load_hf_backbone(args.source, dtype)
@@ -382,8 +409,8 @@ def collect_hf_stats(args: argparse.Namespace) -> tuple[SufficientStats, torch.T
         for split, batches in (("train", train_batches), ("val", val_batches)):
             for idx, (ids, mask, lens) in enumerate(batches):
                 hs = forward_hidden(src_bb, ids.to(device), mask.to(device), args.source_layer, args.source_layer_norm)
-                h_cpu = hs.detach().to(device="cpu", dtype=torch.float16)
-                flat = torch.cat([h_cpu[r, :l] for r, l in enumerate(lens)], dim=0)
+                h_cpu = hs.detach().to(device="cpu", dtype=torch.bfloat16)
+                flat = _slice_rows(h_cpu, lens)
                 d_source = int(flat.shape[-1])
                 torch.save({"x": flat, "n_prompts": len(lens)}, cache_dir / f"{split}_{idx:05d}.pt")
         del src_bb, src_model
@@ -402,7 +429,7 @@ def collect_hf_stats(args: argparse.Namespace) -> tuple[SufficientStats, torch.T
                 t0 = h_cpu[:, 0, :].to(torch.float64).sum(dim=0)
                 sink_sum = t0 if sink_sum is None else (sink_sum + t0)
                 sink_count += h_cpu.shape[0]
-            y_flat = torch.cat([h_cpu[r, :l] for r, l in enumerate(lens)], dim=0)
+            y_flat = _slice_rows(h_cpu, lens)
             chunk = torch.load(cache_dir / f"train_{idx:05d}.pt", map_location="cpu", weights_only=True)
             if stats is None:
                 stats = SufficientStats(d_source, int(y_flat.shape[-1]))
@@ -412,7 +439,7 @@ def collect_hf_stats(args: argparse.Namespace) -> tuple[SufficientStats, torch.T
         for idx, (ids, mask, lens) in enumerate(val_batches):
             hs = forward_hidden(tgt_bb, ids.to(device), mask.to(device), args.target_layer, args.target_layer_norm)
             h_cpu = hs.detach().to(device="cpu", dtype=torch.float32)
-            val_ys.append(torch.cat([h_cpu[r, :l] for r, l in enumerate(lens)], dim=0))
+            val_ys.append(_slice_rows(h_cpu, lens))
             val_xs.append(torch.load(cache_dir / f"val_{idx:05d}.pt", map_location="cpu", weights_only=True)["x"])
         del tgt_bb, tgt_model
         gc.collect()

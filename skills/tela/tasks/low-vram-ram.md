@@ -7,6 +7,7 @@
 | Goal | Mechanism | Exact Flags |
 |---|---|---|
 | **Tight VRAM (3–16 GB GPU)** | Roofline VRAM planner + async block streaming | `--vram-budget 6gb` (`3gb`, `4gb`, `8gb`, `12gb`, `5500mb`) |
+| **Smaller Text Encoder (`2B/4B/8B`)** | Dynamic Qwen3-VL sizing + linear Plato Key (`41–81 MB`) | `--text-encoder Qwen3-VL-2B-Instruct --plato-key <key.safetensors>` |
 | **Tight Host RAM (8–16 GiB RAM)** | NVMe `O_DIRECT` weight spillover + cgroup-v2 cap | `--ram-budget 8gb --spill-dir /var/tmp/tela-spill` |
 | **Block-sparse attention** | Top-k sparse attention for video and `>= 8 MP` stills | `--spark on` (tune `--spark-topk`, `--spark-warmup`) |
 | **Multi-step caching (25+ steps)** | TeaCache / Taylor / reuse step skipping | `--step-cache tea --step-cache-thresh 0.30` |
