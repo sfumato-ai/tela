@@ -362,7 +362,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
         };
 
         dit_.forward(x_dev, cond_dev, v_dev, ch.len, h_lat, w_lat, sigma * 1000.0f, false, cuda_graph_,
-                     vram_budget_bytes_, stream, fn ? on_blk : nullptr, &bcb);
+                     vram_budget_bytes_, stream, fn ? +on_blk : nullptr, &bcb);
         if (do_cfg) {
           dit_.forward(x_dev, cond_dev, v_neg_dev, ch.len, h_lat, w_lat, sigma * 1000.0f, true, cuda_graph_,
                        vram_budget_bytes_, stream, nullptr, nullptr);
