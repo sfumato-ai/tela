@@ -168,6 +168,12 @@ Keep lifecycle and execution entry points uniform across every model family (`h3
 - **Test oracle & production-code discipline:**
   - Tests execute **real production code** (zero toy simulators). Never place host reference oracles inside `native/src/` — put them in `native/tests/*_oracle.h`.
   - Derive numeric tolerances strictly from measured FP64/FP32 oracles (never loosen bars to pass), prove every new test once by breaking the code it guards, and never use wall-clock `sleep()` for thread synchronization.
+  - **Mandatory general regression test for every issue:** Every bug or user-issue fix must ship with a general regression test covering the full failure class (fails before the fix, passes after, `0` silent `exit 77` skips in `-L cpu` on Linux and Windows) — never a narrow single-case mock.
+- **Mandatory hardware proof gates (no optimization, memory policy, or kernel ships unverified):**
+  - **Determinism & CUDA Graph:** Any GEMM, SwiGLU, attention, or reduction change must pass `test_model_cuda_graph` bit-exact (`max_abs_diff == 0.0`, CFG=1 and CFG=2 — no cross-CTA FP `atomicAdd` non-determinism).
+  - **Multi-warp sanitizers & spills:** Every new or modified multi-warp CUDA kernel must be covered by `scripts/racecheck.sh` (`0` `synccheck`/`racecheck` hazards) and pass `scripts/check_spills.py <build_dir> --strict-hot` (`0` hot spills across target arches).
+  - **Host RAM, SSD writes & VRAM leaks:** Any loader, cache, mmap, NVMe spill, or VRAM/RAM planner change must pass `scripts/profile_mem.py` (including `--repeat 2 --warm-max-write-mb` and `--ram-cap`) with `0` VRAM leak and zero unexpected warm SSD writes; low-VRAM/low-RAM paths must never regress normal 16–24 GB VRAM / 32–64 GB RAM machines (test `50/50` resident `:branch` LoRA and warm repeat renders).
+  - **Dual-GPU visual & PSNR A/B renders:** Any precision, attention, quantization, LoRA, or sampler change must pass same-seed canonical renders (`docs/calibration/canonical_scenes.md`) on both `sm_86` and `sm_89` with measured PSNR/SSIM and visual verification before merge.
 
 ---
 

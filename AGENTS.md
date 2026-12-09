@@ -28,12 +28,15 @@ Every House persona reads `docs/CODING_STYLE.md` first (never external `~/.agent
 python3 scripts/style_scan.py . --include-tests --strict   # coding style & duplicate scan
 python3 scripts/perf_lint.py --strict                      # hot-path sync/alloc/fallback lint
 python3 scripts/check_spills.py build --strict-hot         # 0 hot register spills on .cu/.cuh edits
-ctest --test-dir build --output-on-failure -L cpu          # CPU unit & concurrency suites (-L l0 for GPU)
+bash scripts/racecheck.sh build                            # 0 synccheck/racecheck hazards on GPU edits
+python3 scripts/profile_mem.py --repeat 2 -- <cmd>         # host RAM, page faults, warm SSD writes, VRAM leak
+ctest --test-dir build --output-on-failure -L cpu          # 0-skip CPU suites (-L l0 for GPU)
 ```
 
 ## Code, Test & Benchmark Discipline
 
-- **When in doubt, check prior art:** Before inventing a custom pattern for model architecture, tokenization, quantization, memory/KV layout, or serving, check how **Hugging Face `transformers`**, **`llama.cpp`**, or **`vLLM`** solve the same problem.
+- **When in doubt, check prior art:** Before inventing a custom pattern for model architecture, tokenization, quantization, LoRA, memory/KV layout, or serving, check how **Hugging Face `transformers`**, **`llama.cpp`**, **`vLLM`**, or **ComfyUI** solve the same problem.
+- **Every issue gets a general regression test + hardware proof gate (`docs/CODING_STYLE.md` §6):** No bug fix merges without a general test covering the full failure class, and no optimization/kernel/memory PR merges without passing its matching gate (`test_model_cuda_graph`, `racecheck.sh`, `check_spills.py --strict-hot`, `profile_mem.py`, and dual-GPU `sm_86`+`sm_89` canonical A/B renders).
 - **Cold pre-code audit:** Read actual current code paths, defaults, and callers before editing — never trust stale summaries.
 - **Production shapes & unhappy paths:** Register-audit and benchmark at full production shapes (`0` hot spills); test wide-dynamic-range / partial-warp inputs, corrupt caches, concurrent writers, live reloads, and unsupported-hardware errors from a clean build.
 - **Apples-to-apples benchmarks only:** Identical task, inputs, resolution, frame count, attention/quant mode, cache state, and measured hardware — zero mixed workloads or unmeasured bars.
