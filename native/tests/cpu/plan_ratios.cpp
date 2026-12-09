@@ -1,14 +1,70 @@
 #include "check.h"
+#include "kernels/attn/spark/reblock.h"
 #include "plan/plan.h"
 
 #include <cstdint>
+#include <limits>
 #include <numeric>
 #include <vector>
 
 using namespace h3;
 
+namespace {
+
+void spark_limits() {
+  using check::require;
+  for (int bytes : {0, 32 * 1024, 48 * 1024}) {
+    require(attn::spark_max_node_rows_for_smem(bytes) == 0, "insufficient factor shared memory");
+    require(attn::spark_max_sparse_rows_for_smem(bytes) == 0, "ineligible Spark budget");
+  }
+  require(attn::spark_max_node_rows_for_smem(99 * 1024) == 12416, "99 KiB node");
+  require(attn::spark_max_node_rows_for_smem(163 * 1024) == 25472, "163 KiB node");
+  require(attn::spark_max_node_rows_for_smem(227 * 1024) == 38592, "227 KiB node");
+  require(attn::spark_max_sparse_rows_for_smem(99 * 1024) == 3178496, "99 KiB sparse rows");
+  for (int bytes : {163 * 1024, 227 * 1024, std::numeric_limits<int>::max()})
+    require(attn::spark_max_sparse_rows_for_smem(bytes) == 4194240, "16-bit tile cap");
+
+  const auto dense = [](int sparse, int total) {
+    plan::Settings settings{.variant = plan::Variant::spark, .warmup = 0.f, .min_rows = 0};
+    plan::Layout layout;
+    layout.rows = total;
+    layout.segments = {{0, sparse, true}, {sparse, total, false}};
+    return plan::is_dense_step(settings, {.steps = 1, .layout = &layout});
+  };
+  const int cap = attn::spark_max_sparse_rows();
+  if (attn::spark_device_smem_optin() >= attn::spark_smem_ceiling)
+    require(cap >= 3162112, "device or CPU fallback lost the 99 KiB capacity floor");
+  require(dense(218280, 218408) == (cap < 218280), "1080p Spark eligibility");
+  require(dense(17 * attn::tile - 1, 218408), "undersized root");
+  require(dense(cap + 1, cap + 1), "oversized sparse domain");
+  if (cap >= 218280) require(!dense(218280, attn::spark_max_total_rows), "last valid total row");
+  require(dense(218280, attn::spark_max_total_rows + 1), "text overflows tile domain");
+  require(dense(attn::spark_max_total_rows, attn::spark_max_total_rows + 1), "full sparse domain plus one text row");
+  require(attn::reblock_bytes(197632, 56) == 3554912256ULL, "legacy workspace");
+  require(attn::reblock_bytes(218280, 56) == 3926080768ULL, "lifted workspace");
+}
+
+void spark_samples() {
+  for (const int n : {218280, 2097153}) {
+    const auto samples = attn::hilbert_samples({1, 1, n});
+    check::require(int(samples.size()) == n / attn::tile, "one sample per full tile");
+    std::vector<bool> seen(n);
+    for (int row : samples) {
+      if (row < 0 || row >= n || seen[row]) throw std::runtime_error("invalid Hilbert sample");
+      seen[row] = true;
+    }
+    if (n == 2097153)
+      check::require(samples.front() == 47 && samples[16384] == 1572831 && samples.back() == 2097135,
+                     "22-bit Hilbert midpoint ranks");
+  }
+}
+
+}
+
 int main() {
   return check::run("plan_ratios", [] {
+    spark_limits();
+    spark_samples();
     {
       plan::Settings s;
       check::require(plan::set(s, "step-cache", "reuse", 50), "set step-cache=reuse (50)");

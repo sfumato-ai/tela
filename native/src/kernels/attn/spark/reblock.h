@@ -12,12 +12,17 @@
 
 namespace h3::attn {
 
-// One block sorts a whole node in shared memory, so the row cap is whatever level_layout() fits under the
-// per-block opt-in ceiling (99 KiB on sm_86/sm_89/sm_120). reblock.cu static_asserts the layout against it.
 inline constexpr int spark_fanout = 16;
 inline constexpr int spark_smem_ceiling = 99 * 1024;
-inline constexpr int spark_max_node_rows = 12352;
-inline constexpr int spark_max_sparse_rows = spark_fanout * spark_max_node_rows;
+inline constexpr int spark_max_tiles = 65535;
+inline constexpr int spark_max_total_rows = spark_max_tiles * tile;
+inline constexpr int spark_legacy_max_node_rows = 12352;
+
+int spark_max_node_rows_for_smem(int dyn_smem_bytes) noexcept;
+int spark_max_sparse_rows_for_smem(int dyn_smem_bytes) noexcept;
+int spark_max_node_rows();
+int spark_max_sparse_rows();
+int spark_device_smem_optin();
 
 struct Domain {
   const std::int32_t* rows = nullptr;

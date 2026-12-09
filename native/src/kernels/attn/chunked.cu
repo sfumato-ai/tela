@@ -981,6 +981,7 @@ SparkCtx spark_begin(Path path, int rows, int queries, int heads, int video_toke
                      const __nv_bfloat16* k_norm, const __nv_bfloat16* rope, float eps, float* lagged_k_mean,
                      float* lagged_v_peak, float* v_peak_next, cudaStream_t stream,
                      bool unaliased, int total_heads, int head_offset) {
+  if (div_up(rows, tile) > spark_max_tiles) throw std::runtime_error("spark_begin: more rows than 16-bit key tile ids reach");
   const spark::Dims dims = spark::make_dims(rows, queries, heads, video_tokens, topk);
   const int eff_total = total_heads > 0 ? total_heads : heads;
   SparkCtx ctx{

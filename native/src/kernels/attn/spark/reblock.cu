@@ -11,6 +11,7 @@
 #include <array>
 #include <climits>
 #include <cmath>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -64,7 +65,12 @@ void walk(int leaves, int level, std::vector<Level>& levels) {
   }
 }
 
-std::int64_t hilbert_distance(std::array<std::int64_t, 3> v, int bits) {
+struct HilbertKey {
+  std::uint64_t hi = 0, lo = 0;
+  bool operator<(const HilbertKey& other) const { return hi != other.hi ? hi < other.hi : lo < other.lo; }
+};
+
+HilbertKey hilbert_distance(std::array<std::int64_t, 3> v, int bits) {
   for (std::int64_t q = std::int64_t(1) << (bits - 1); q > 1; q >>= 1) {
     const std::int64_t mask = q - 1;
     for (int axis = 0; axis < 3; ++axis) {
@@ -83,9 +89,12 @@ std::int64_t hilbert_distance(std::array<std::int64_t, 3> v, int bits) {
   for (std::int64_t q = std::int64_t(1) << (bits - 1); q > 1; q >>= 1)
     if (v[2] & q) exchange ^= q - 1;
   for (auto& x : v) x ^= exchange;
-  std::int64_t distance = 0;
+  HilbertKey distance;
   for (int bit = bits - 1; bit >= 0; --bit)
-    for (int axis = 0; axis < 3; ++axis) distance = (distance << 1) | ((v[axis] >> bit) & 1);
+    for (int axis = 0; axis < 3; ++axis) {
+      distance.hi = (distance.hi << 1) | (distance.lo >> 63);
+      distance.lo = (distance.lo << 1) | std::uint64_t((v[axis] >> bit) & 1);
+    }
   return distance;
 }
 
@@ -416,6 +425,7 @@ __device__ void build_directions(Proxy& p, WarpScratch* scratch, const int* cum,
 }
 
 constexpr int gram_threads = 1024, gram_stride = head_dim + 1;
+constexpr int factor_bytes = (head_dim * gram_stride + 32 * head_dim) * sizeof(float);
 
 template <bool from_samples>
 __global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, const __nv_bfloat16* q_samples, const Domain domain, __nv_bfloat16* factor) {
@@ -763,7 +773,7 @@ struct LevelLayout {
   int rec_warps;
   bool direct_wanted;
 };
-__host__ __device__ constexpr LevelLayout level_layout(int rows, int max_children, bool has_teacher) {
+__host__ __device__ constexpr LevelLayout level_layout(int rows, int max_children, bool has_teacher, bool global_node = false) {
   std::size_t padded = 1;
   while (padded < std::size_t(rows)) padded *= 2;
   const bool direct_wanted = (max_children > 2);
@@ -791,6 +801,10 @@ __host__ __device__ constexpr LevelLayout level_layout(int rows, int max_childre
     at += (max_children - 1) * head_dim * sizeof(float);
   }
   l.cum = at;
+  if (global_node) {
+    l.total = at + std::size_t(max_children + 1) * sizeof(int);
+    return l;
+  }
   l.ids = l.cum + std::size_t(max_children + 1) * sizeof(int);
   l.tag = l.ids + rows * sizeof(int);
   l.forced = l.tag + rows;
@@ -798,16 +812,21 @@ __host__ __device__ constexpr LevelLayout level_layout(int rows, int max_childre
   return l;
 }
 
-static_assert(spark_max_node_rows % leaf == 0, "a node holds whole leaves");
-static_assert(level_layout(spark_max_node_rows, fanout, false).total <= spark_smem_ceiling,
-              "spark_max_node_rows overflows the per-block shared-memory opt-in ceiling");
+static_assert(spark_legacy_max_node_rows % leaf == 0, "a node holds whole leaves");
+static_assert(level_layout(spark_legacy_max_node_rows, fanout, false).total <= spark_smem_ceiling);
+static_assert(level_layout(0, fanout, false, true).total <= 48 * 1024);
 static_assert(level_layout(max_node_rows, fanout, true).total <= spark_smem_ceiling,
               "max_node_rows overflows the per-block shared-memory opt-in ceiling");
 
-template <int Threads>
+template <int Threads, bool GlobalNode = false>
 __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1) level_kernel(const __nv_bfloat16* kp, std::int32_t* perm, const std::int32_t* teacher,
                                                         float* scores, float* margin, int tokens, int leaves, int level,
-                                                        int max_rows, int max_children, Quant quant, int h0) {
+                                                        int max_rows, int max_children, Quant quant, int h0,
+                                                        std::int32_t* ids_global, unsigned char* tags_global) {
+  if constexpr (GlobalNode) {
+    teacher = nullptr;
+    max_children = fanout;
+  }
   const int h = h0 + blockIdx.y;
   int size = leaves, begin = 0;
   for (int k = 0; k < level; ++k) {
@@ -821,10 +840,10 @@ __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1
   const int n = size * leaf, children = children_of(size), active = tokens - tokens % leaf, bits = __ffs(children) - 1;
   int padded = 1;
   while (padded < n) padded *= 2;
-  const bool is_approx = n > 1024;
+  const bool is_approx = GlobalNode || n > 1024;
   extern __shared__ __align__(16) unsigned char raw[];
   const int threads = blockDim.x;
-  const LevelLayout layout = level_layout(max_rows, max_children, teacher != nullptr);
+  const LevelLayout layout = level_layout(GlobalNode ? 0 : max_rows, max_children, teacher != nullptr, GlobalNode);
   Proxy& p = *reinterpret_cast<Proxy*>(raw);
   Key* keys = reinterpret_cast<Key*>(raw);
   __half* wanted = reinterpret_cast<__half*>(raw + layout.wanted);
@@ -832,11 +851,12 @@ __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1
   WarpScratch* scratch = reinterpret_cast<WarpScratch*>(raw + layout.scratch);
   float* dirs = reinterpret_cast<float*>(raw + layout.dirs);
   int* cum = reinterpret_cast<int*>(raw + layout.cum);
-  int* ids = reinterpret_cast<int*>(raw + layout.ids);
-  unsigned char* tag = raw + layout.tag;
+  const std::size_t offset = std::size_t(h) * tokens + std::size_t(begin) * leaf;
+  int* ids = GlobalNode ? ids_global + offset : reinterpret_cast<int*>(raw + layout.ids);
+  unsigned char* tag = GlobalNode ? tags_global + offset : raw + layout.tag;
   unsigned char* forced = teacher ? (raw + layout.forced) : nullptr;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warps = threads / 32;
-  std::int32_t* node_rows = perm + std::size_t(h) * tokens + std::size_t(begin) * leaf;
+  std::int32_t* node_rows = perm + offset;
   const std::int32_t* node_source = teacher ? teacher + std::size_t(h) * tokens + std::size_t(begin) * leaf : node_rows;
   for (int i = threadIdx.x; i < n; i += threads) ids[i] = node_source[i], tag[i] = 0;
   fill_child_cum(size, children, cum);
@@ -866,7 +886,7 @@ __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1
     __syncthreads();
   }
 
-  const bool local_scores = (!layout.direct_wanted && children == 2 && n <= 256);
+  const bool local_scores = !layout.direct_wanted && children == 2 && n <= 256;
   float* node_scores = local_scores ? reinterpret_cast<float*>(raw + 28672)
                                     : (scores + std::size_t(h) * directions * active + std::size_t(begin) * leaf * directions);
   const int scorers = min(warps, max_children == 2 ? 4 : tile_warps);
@@ -959,7 +979,56 @@ struct Carve {
   std::size_t factor, kp, norms, aside, directions, scores, tags, total;
 };
 
-Carve carve(int tokens, int heads) {
+struct Smem {
+  int dev = kernels::try_device();
+  int optin = dev < 0 ? spark_smem_ceiling : kernels::device_smem_optin(dev);
+
+  template <auto Kernel>
+  int dynamic_bytes() const {
+    if (dev < 0) return optin;
+    const auto read = [] {
+      cudaFuncAttributes attr{};
+      CUDA_CHECK(cudaFuncGetAttributes(&attr, Kernel));
+      return int(attr.sharedSizeBytes);
+    };
+    static std::array<int, 64> bytes{};
+    static std::array<std::once_flag, 64> once{};
+    if (dev >= int(bytes.size())) return optin - read();
+    std::call_once(once[dev], [&] { bytes[dev] = read(); });
+    return optin - bytes[dev];
+  }
+
+  template <auto Kernel>
+  void configure(std::size_t bytes, const char* name) const {
+    if (std::int64_t(bytes) > dynamic_bytes<Kernel>())
+      throw std::runtime_error(std::string("reblock: ") + name + " exceeds per-block opt-in shared memory");
+    if (bytes) ptx::configure_smem<Kernel>(int(bytes));
+  }
+
+  static int node_rows(int bytes, bool needs_factor = true) noexcept {
+    constexpr int base = int(level_layout(0, fanout, false).total);
+    if (bytes <= base || (needs_factor && bytes < factor_bytes)) return 0;
+    int rows = (bytes - base) / int(sizeof(int) + 1) / leaf * leaf;
+    while (rows > 0 && level_layout(rows, fanout, false).total > std::size_t(bytes)) rows -= leaf;
+    return rows;
+  }
+
+  static int sparse_rows(int node_rows) noexcept {
+    const std::int64_t lifted = std::int64_t(fanout) * fanout * node_rows;
+    return node_rows < 2 * leaf ? 0 : int(std::min<std::int64_t>(lifted, spark_max_total_rows));
+  }
+
+  int node_cap;
+  explicit Smem(bool needs_factor = true)
+      : node_cap(node_rows(dynamic_bytes<level_kernel<small_level_threads>>(), needs_factor)) {}
+
+  int sparse_cap() const {
+    if (dynamic_bytes<factor_kernel<false>>() < factor_bytes || dynamic_bytes<factor_kernel<true>>() < factor_bytes) return 0;
+    return sparse_rows(node_cap);
+  }
+};
+
+Carve carve(int tokens, int heads, const Smem& smem) {
   Carve c{};
   std::size_t at = 0;
   const auto take = [&](std::size_t bytes) {
@@ -974,7 +1043,10 @@ Carve carve(int tokens, int heads) {
   c.aside = take(h * 64 * 4);
   c.directions = take(h * directions * head_dim * 4);
   c.scores = take(h * directions * n * 4);
-  c.tags = tokens > route_smem_max_tokens ? take(h * n) : 0;
+  const int leaves = tokens / leaf;
+  const bool global_node = div_up(leaves, children_of(leaves)) * leaf > smem.node_cap;
+  c.tags = tokens > route_smem_max_tokens || round_up(tokens, 16) > smem.dynamic_bytes<route_kernel>() || global_node
+               ? take(h * n) : 0;
   c.total = at;
   return c;
 }
@@ -992,34 +1064,52 @@ void check_call(const Source& src, const Domain& domain) {
   if (src.input == Input::centred) throw std::runtime_error("reblock: the planner reads q and k as Spark does, not k with its mean removed");
 }
 
-void launch_level(const __nv_bfloat16* kp, std::int32_t* perm, const std::int32_t* teacher, float* scores, float* margin, int tokens,
-                  int leaves, int level, const Level& shape, int h0, int g_heads, Quant quant, cudaStream_t stream) {
-  const int rows = shape.max_leaves * leaf;
-  const int limit = teacher ? max_node_rows : spark_max_node_rows;
-  if (rows > limit) throw std::runtime_error("reblock: a node of " + std::to_string(rows) + " rows at level " + std::to_string(level) + " is over the " + std::to_string(limit) + " the planner sorts");
-  const std::size_t bytes = level_layout(rows, shape.max_children, teacher != nullptr).total;
-  const dim3 grid(1u << (4 * level), g_heads);
-  if (rows > 512 && teacher) {
-    ptx::configure_smem<level_kernel<big_level_threads>>(int(bytes));
-    level_kernel<big_level_threads><<<grid, big_level_threads, bytes, stream>>>(kp, perm, teacher, scores, margin, tokens, leaves, level, rows, shape.max_children, quant, h0);
-  } else if (rows <= 256 && shape.max_children == 2 && !teacher) {
-    ptx::configure_smem<level_kernel<tiny_level_threads>>(int(bytes));
-    level_kernel<tiny_level_threads><<<grid, tiny_level_threads, bytes, stream>>>(kp, perm, teacher, scores, margin, tokens, leaves, level, rows, shape.max_children, quant, h0);
-  } else {
-    ptx::configure_smem<level_kernel<small_level_threads>>(int(bytes));
-    level_kernel<small_level_threads><<<grid, small_level_threads, bytes, stream>>>(kp, perm, teacher, scores, margin, tokens, leaves, level, rows, shape.max_children, quant, h0);
-  }
+template <bool FromSamples>
+void launch_factor(const Source& src, const __nv_bfloat16* samples, const Domain& domain, __nv_bfloat16* factor,
+                   const Smem& smem, cudaStream_t stream) {
+  smem.configure<factor_kernel<FromSamples>>(factor_bytes, "factor");
+  factor_kernel<FromSamples><<<domain.heads, gram_threads, factor_bytes, stream>>>(src, samples, domain, factor);
   CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_level(const __nv_bfloat16* kp, std::int32_t* perm, const std::int32_t* teacher, float* scores, float* margin, int tokens,
+                  int leaves, int level, const Level& shape, int h0, int g_heads, Quant quant, cudaStream_t stream,
+                  std::int32_t* ids_global, unsigned char* tags_global, const Smem& smem, bool force_global) {
+  const int rows = shape.max_leaves * leaf;
+  const dim3 grid(1u << (4 * level), g_heads);
+  const auto launch = [&]<int Threads, bool Global = false>() {
+    const auto bytes = level_layout(Global ? 0 : rows, shape.max_children, teacher != nullptr, Global).total;
+    smem.configure<level_kernel<Threads, Global>>(bytes, "level");
+    level_kernel<Threads, Global><<<grid, Threads, bytes, stream>>>(
+        kp, perm, teacher, scores, margin, tokens, leaves, level, rows, shape.max_children, quant, h0,
+        Global ? ids_global : nullptr, Global ? tags_global : nullptr);
+    CUDA_CHECK(cudaGetLastError());
+  };
+  if (!teacher && level == 1 && (rows > smem.node_cap || force_global)) {
+    if (!ids_global || !tags_global || (leaves / children_of(leaves)) * leaf <= 1024 || shape.max_children != fanout)
+      throw std::runtime_error("reblock: global level requires scratch and approximate multi-child nodes");
+    launch.template operator()<small_level_threads, true>();
+    return;
+  }
+  const int limit = teacher ? max_node_rows : smem.node_cap;
+  if (rows > limit) throw std::runtime_error("reblock: a node of " + std::to_string(rows) + " rows at level " + std::to_string(level) + " is over the " + std::to_string(limit) + " the planner sorts");
+  if (rows > 512 && teacher) launch.template operator()<big_level_threads>();
+  else if (rows <= 256 && shape.max_children == 2 && !teacher) launch.template operator()<tiny_level_threads>();
+  else launch.template operator()<small_level_threads>();
 }
 
 }
 
 std::vector<std::int32_t> hilbert_samples(std::array<int, 3> grid) {
-  const std::int64_t n = std::int64_t(grid[0]) * grid[1] * grid[2];
+  if (*std::min_element(grid.begin(), grid.end()) <= 0) return {};
+  if (std::int64_t(grid[0]) * grid[1] > INT_MAX / grid[2])
+    throw std::runtime_error("hilbert_samples: grid exceeds 32-bit row indices");
+  const int n = grid[0] * grid[1] * grid[2];
   const int count = int(n / leaf);
   int bits = 1;
   while ((std::int64_t(1) << bits) < *std::max_element(grid.begin(), grid.end())) ++bits;
-  std::vector<std::int64_t> distance(n);
+  static_assert(sizeof(int) * CHAR_BIT - 1 <= 42);
+  std::vector<HilbertKey> distance(n);
   for (std::int64_t i = 0; i < n; ++i)
     distance[i] = hilbert_distance({i / (std::int64_t(grid[1]) * grid[2]), (i / grid[2]) % grid[1], i % grid[2]}, bits);
   std::vector<std::int32_t> order(n);
@@ -1031,38 +1121,44 @@ std::vector<std::int32_t> hilbert_samples(std::array<int, 3> grid) {
   return samples;
 }
 
-std::size_t reblock_bytes(int video_tokens, int heads) { return carve(video_tokens, heads).total; }
+int spark_max_node_rows_for_smem(int bytes) noexcept { return Smem::node_rows(bytes); }
+int spark_max_sparse_rows_for_smem(int bytes) noexcept { return Smem::sparse_rows(Smem::node_rows(bytes)); }
+int spark_device_smem_optin() { return kernels::try_device_smem_optin(spark_smem_ceiling); }
+int spark_max_node_rows() { return Smem{}.node_cap; }
+int spark_max_sparse_rows() { return Smem{}.sparse_cap(); }
+
+std::size_t reblock_bytes(int video_tokens, int heads) { return carve(video_tokens, heads, Smem{}).total; }
 
 void fit_factor(const Source& src, const Domain& domain, __nv_bfloat16* factor, cudaStream_t stream) {
   check_call(src, domain);
-  const std::size_t bytes = (head_dim * gram_stride + 32 * head_dim) * sizeof(float);
-  ptx::configure_smem<factor_kernel<false>>(int(bytes));
-  factor_kernel<false><<<domain.heads, gram_threads, bytes, stream>>>(src, nullptr, domain, factor);
-  CUDA_CHECK(cudaGetLastError());
+  launch_factor<false>(src, nullptr, domain, factor, Smem{}, stream);
 }
 
 template <bool chunked>
 void run_reblock(const Source& src, const __nv_bfloat16* q_samples, const std::int8_t* k_int8, const float* k_scale,
                  const Domain& domain, const __nv_bfloat16* factor, void* scratch, std::int32_t* query_permutation,
-                 std::int32_t* key_permutation, float* margin, const std::int32_t* teacher, cudaStream_t stream) {
+                 std::int32_t* key_permutation, float* margin, const std::int32_t* teacher, cudaStream_t stream,
+                 bool force_global = false) {
   if constexpr (chunked) {
     if (domain.video_tokens < 17 * leaf) throw std::runtime_error("reblock_chunked: too few video rows");
   } else {
     check_call(src, domain);
   }
   const int tokens = domain.video_tokens, heads = domain.heads, leaves = tokens / leaf;
-  const Carve c = carve(tokens, heads);
+  const Smem smem(factor == nullptr);
+  if (tokens > spark_max_total_rows || (!teacher && tokens > Smem::sparse_rows(smem.node_cap)))
+    throw std::runtime_error("reblock: video rows exceed device capacity");
+  const Carve c = carve(tokens, heads, smem);
   unsigned char* base = static_cast<unsigned char*>(scratch);
+  unsigned char* tags = base && c.tags ? base + c.tags : nullptr;
+  if (force_global && !teacher && (!tags || (leaves / children_of(leaves)) * leaf <= 1024 || leaves < fanout * fanout))
+    throw std::runtime_error("reblock: global level requires scratch and approximate multi-child nodes");
+  unsigned char* route_tags = teacher ? nullptr : tags;
+  const std::size_t route_bytes = route_tags ? 0 : (teacher ? 2 : 1) * round_up(tokens, 16);
+  smem.configure<route_kernel>(route_bytes, "route");
   if (!factor) {
     __nv_bfloat16* dst_factor = reinterpret_cast<__nv_bfloat16*>(base + c.factor);
-    if constexpr (chunked) {
-      const std::size_t bytes = (head_dim * gram_stride + 32 * head_dim) * sizeof(float);
-      ptx::configure_smem<factor_kernel<true>>(int(bytes));
-      factor_kernel<true><<<heads, gram_threads, bytes, stream>>>(Source{}, q_samples, domain, dst_factor);
-      CUDA_CHECK(cudaGetLastError());
-    } else {
-      fit_factor(src, domain, dst_factor, stream);
-    }
+    launch_factor<chunked>(src, q_samples, domain, dst_factor, smem, stream);
     factor = dst_factor;
   }
   __nv_bfloat16* kp = reinterpret_cast<__nv_bfloat16*>(base + c.kp);
@@ -1080,10 +1176,6 @@ void run_reblock(const Source& src, const __nv_bfloat16* q_samples, const std::i
   ptx::configure_smem<root_kernel>(int(root_bytes));
 
   const std::size_t score_bytes = (tile_warps + 1) * 16 * tile_stride * sizeof(__half);
-  const bool route_global_tags = !teacher && tokens > route_smem_max_tokens;
-  const std::size_t route_bytes = route_global_tags ? 0 : (teacher ? 2 : 1) * round_up(tokens, 16);
-  unsigned char* route_tags = route_global_tags ? (base + c.tags) : nullptr;
-  if (route_bytes > 0) ptx::configure_smem<route_kernel>(int(route_bytes));
 
   std::vector<Level> levels;
   walk(leaves, 0, levels);
@@ -1104,20 +1196,21 @@ void run_reblock(const Source& src, const __nv_bfloat16* q_samples, const std::i
   CUDA_CHECK(cudaGetLastError());
 
   for (int level = 1; level < int(levels.size()); ++level)
-    launch_level(kp, key_permutation, teacher, scores, margin, tokens, leaves, level, levels[level], 0, heads, quant, stream);
+    launch_level(kp, key_permutation, teacher, scores, margin, tokens, leaves, level, levels[level], 0, heads, quant, stream,
+                 reinterpret_cast<std::int32_t*>(norms), tags, smem, force_global);
   if (query_permutation != key_permutation)
     CUDA_CHECK(cudaMemcpyAsync(query_permutation, key_permutation, std::size_t(heads) * tokens * sizeof(std::int32_t), cudaMemcpyDeviceToDevice, stream));
 }
 
 void reblock_probed(const Source& src, const Domain& domain, const __nv_bfloat16* factor, void* scratch, std::int32_t* query_permutation,
-                    std::int32_t* key_permutation, float* margin, const std::int32_t* teacher, cudaStream_t stream) {
+                    std::int32_t* key_permutation, float* margin, const std::int32_t* teacher, cudaStream_t stream, bool force_global) {
   run_reblock<false>(src, nullptr, nullptr, nullptr, domain, factor, scratch, query_permutation, key_permutation,
-                     margin, teacher, stream);
+                     margin, teacher, stream, force_global);
 }
 
 void reblock(const Source& src, const Domain& domain, const __nv_bfloat16* factor, void* scratch, std::int32_t* query_permutation,
              std::int32_t* key_permutation, cudaStream_t stream) {
-  reblock_probed(src, domain, factor, scratch, query_permutation, key_permutation, nullptr, nullptr, stream);
+  reblock_probed(src, domain, factor, scratch, query_permutation, key_permutation, nullptr, nullptr, stream, false);
 }
 
 void reblock_chunked(const __nv_bfloat16* q_samples, const std::int8_t* k_int8, const float* k_scale,

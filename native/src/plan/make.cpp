@@ -51,17 +51,18 @@ using parse::fail;
 using parse::number;
 
 constexpr int k_spark_min_sparse_rows = 17 * attn::tile;
-constexpr int k_spark_max_sparse_rows = attn::spark_max_sparse_rows;
 constexpr double k_ref_cache_auto_ratio = 0.35;
 
 bool spark_rows_in_range(const plan::Layout& layout) {
   const int sparse = spark::sparse_rows(layout);
-  return sparse >= k_spark_min_sparse_rows && sparse <= k_spark_max_sparse_rows;
+  return sparse >= k_spark_min_sparse_rows && sparse <= attn::spark_max_sparse_rows() &&
+         div_up(layout.rows, attn::tile) <= attn::spark_max_tiles;
 }
 
 void log_spark_fallback(const plan::Layout& layout) {
   log("plan", "spark_fallback=dense sparse_rows=" + std::to_string(spark::sparse_rows(layout)) +
-                  " valid=[" + std::to_string(k_spark_min_sparse_rows) + "," + std::to_string(k_spark_max_sparse_rows) + "]");
+                  " valid=[" + std::to_string(k_spark_min_sparse_rows) + "," + std::to_string(attn::spark_max_sparse_rows()) +
+                  "] total_rows=" + std::to_string(layout.rows) + " max_total_rows=" + std::to_string(attn::spark_max_total_rows));
 }
 
 int cached_reuse_blocks(const ReuseCache* cache, int reusable, int max_blocks) {

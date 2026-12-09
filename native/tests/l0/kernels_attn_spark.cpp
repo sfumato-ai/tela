@@ -2,8 +2,10 @@
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "gpu/profile.h"
+#include "kernels/attn/chunked.h"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/buffers.h"
+#include "reblock_probe.h"
 #include "test_gpu_utils.h"
 
 #include <algorithm>
@@ -11,16 +13,147 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
 
 using namespace h3;
 using check::require;
+using test_gpu::DeviceBuf;
 
 constexpr int heads = 56;
 constexpr float topk = 0.2f;  // the default render's share of video key tiles
+
+int key_amplitude(int row, int h, int tokens) {
+  if (row % attn::tile == attn::tile / 2) return 0;
+  if (row == tokens - 1 - h) return 12;
+  if (row % 4096 == 7 + h) return 9;
+  return 1 + (row + h) % 3;
+}
+
+template <class T>
+std::vector<T> synthetic_keys(int rows, int tokens, int group, int h0) {
+  std::vector<T> keys(std::size_t(rows) * group * attn::head_dim, T(0.f));
+  for (int r = 0; r < rows; ++r) {
+    for (int h = 0; h < group; ++h) {
+      const int amplitude = key_amplitude(r, h0 + h, tokens);
+      const int col = (r * 17 + r / 61 + h0 + h) % 64;
+      T* key = keys.data() + (std::size_t(r) * group + h) * attn::head_dim;
+      key[col] = T(float(amplitude));
+      key[64 + col] = T(float(r % 2 ? -amplitude : amplitude));
+    }
+  }
+  return keys;
+}
+
+void check_permutation(const std::vector<std::int32_t>& perm, int tokens, int group) {
+  const int rest = tokens % attn::tile;
+  for (int h = 0; h < group; ++h) {
+    auto first = perm.begin() + std::size_t(h) * tokens;
+    std::vector<bool> seen(tokens);
+    for (auto it = first; it != first + tokens; ++it) {
+      if (*it < 0 || *it >= tokens || seen[*it]) throw std::runtime_error("invalid Spark permutation at head " + std::to_string(h));
+      seen[*it] = true;
+    }
+    if (!rest) continue;
+    // All sampled queries are zero, so the fitted factor is a scalar identity. Norm ranks follow key amplitude.
+    std::vector<int> rank(tokens);
+    std::iota(rank.begin(), rank.end(), 0);
+    std::partial_sort(rank.begin(), rank.begin() + rest, rank.end(), [&](int a, int b) {
+      const int x = key_amplitude(a, h, tokens), y = key_amplitude(b, h, tokens);
+      return x == y ? a < b : x > y;
+    });
+    std::sort(rank.begin(), rank.begin() + rest);
+    require(std::equal(rank.begin(), rank.begin() + rest, first + tokens - rest), "Spark aside tail differs from top projected norms");
+  }
+}
+
+void check_chunked(const attn::Domain& domain, void* workspace, std::int32_t* perm) {
+  constexpr int group = 2;
+  const int tokens = domain.video_tokens;
+  DeviceBuf<__nv_bfloat16> q_samples(std::size_t(tokens / attn::tile) * group * attn::head_dim);
+  q_samples.zero();
+  DeviceBuf<float> scales(std::vector<float>(std::size_t(tokens) * group, 1.f));
+  for (int h0 = 0; h0 < domain.heads; h0 += group) {
+    DeviceBuf<std::int8_t> keys(synthetic_keys<std::int8_t>(tokens, tokens, group, h0));
+    attn::Domain local = domain;
+    local.heads = group;
+    attn::reblock_chunked(q_samples.ptr, keys.ptr, scales.ptr, local, workspace, perm + std::size_t(h0) * tokens, nullptr);
+  }
+}
+
+struct Synthetic {
+  int tokens, heads;
+  bool attend = false, chunked = false, parity = false;
+};
+
+void synthetic_case(Synthetic test) {
+  const int tokens = test.tokens, group = test.heads;
+  const int rows = tokens + 128;
+  std::vector<std::int32_t> order(tokens), samples(tokens / attn::tile);
+  std::iota(order.begin(), order.end(), 0);
+  for (int i = 0; i < int(samples.size()); ++i) samples[i] = (i * attn::tile) + attn::tile / 2;
+  DeviceBuf<std::int32_t> d_rows(order), d_samples(samples);
+  const attn::Domain domain{d_rows.ptr, d_samples.ptr, tokens, group};
+  DeviceBuf<__nv_bfloat16> keys(synthetic_keys<__nv_bfloat16>(rows, tokens, group, 0));
+  const attn::Source src{.q = keys.ptr, .k = keys.ptr, .v = keys.ptr, .row_stride = 1LL * group * attn::head_dim,
+                         .head_stride = attn::head_dim, .input = attn::Input::normed, .queries = rows};
+  DeviceBuf<std::int32_t> perm(std::size_t(tokens) * group);
+  {
+    DeviceBuf<std::byte> workspace(attn::reblock_bytes(tokens, group));
+    attn::reblock(src, domain, nullptr, workspace.ptr, perm.ptr, perm.ptr, nullptr);
+    const auto expected = perm.download();
+    check_permutation(expected, tokens, group);
+    if (test.parity) {
+      perm.fill_byte(0xff);
+      attn::reblock_probed(src, domain, nullptr, workspace.ptr, perm.ptr, perm.ptr, nullptr, nullptr, nullptr, true);
+      require(perm.download() == expected, "global and shared level permutations differ");
+    }
+    if (test.chunked) {
+      perm.fill_byte(0xff);
+      check_chunked(domain, workspace.ptr, perm.ptr);
+      require(perm.download() == expected, "grouped chunked and direct permutations differ");
+    }
+  }
+  if (test.attend) {
+    DeviceBuf<std::byte> workspace(attn::spark_bytes(rows, group));
+    DeviceBuf<__nv_bfloat16> out(keys.count);
+    out.fill_byte(0xff);
+    const attn::SparkArgs args{rows, group, tokens, 1.f / float(tokens / attn::tile), perm.ptr, perm.ptr};
+    attn::spark::attend(src, args, workspace.ptr, out.ptr, nullptr);
+    const auto values = out.download();
+    require(std::all_of(values.begin(), values.end(), [](auto x) { return std::isfinite(__bfloat162float(x)); }),
+            "Spark attention produced a nonfinite or unwritten row");
+  }
+}
+
+void synthetic_suite() {
+  const auto error = check::error_of([] {
+    attn::chunked::spark_begin(attn::Path::mma_int8, attn::spark_max_total_rows + 1, 1, 2, 218280, topk, false,
+                               false, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                               nullptr, nullptr, 0.f, nullptr, nullptr, nullptr, nullptr);
+  });
+  require(error == "spark_begin: more rows than 16-bit key tile ids reach", "chunked Spark total-row guard");
+  const int cap = attn::spark_max_sparse_rows();
+  const int node_cap = attn::spark_max_node_rows();
+  if (cap == 0) {
+    const auto capacity_error = check::error_of([] { synthetic_case({.tokens = 2048, .heads = 2}); });
+    require(capacity_error == "reblock: video rows exceed device capacity", "Spark zero-capacity reblock guard");
+    return;
+  }
+  synthetic_case({.tokens = 2048, .heads = 2});
+  synthetic_case({.tokens = 197632, .heads = 2});
+  const std::int64_t shared = std::int64_t(attn::spark_fanout) * node_cap;
+  if (shared <= attn::spark_max_total_rows && shared + attn::tile <= cap) {
+    synthetic_case({.tokens = int(shared), .heads = 2, .attend = true, .parity = true});
+    synthetic_case({.tokens = int(shared + attn::tile), .heads = 2, .attend = true});
+  }
+  for (const int group : {2, 4}) synthetic_case({.tokens = 218280, .heads = group, .attend = true, .chunked = true});
+  CUDA_CHECK(cudaGetLastError());
+}
 
 template <class T>
 test_gpu::DeviceBuf<T> upload(const TensorView& view) {
@@ -111,8 +244,12 @@ CompareStats compare(const Case& c, const Safetensors& file) {
 
 }  // namespace
 
-int main() {
-  return test_gpu::run("kernels_attn_spark", [] {
+int main(int argc, char** argv) {
+  return test_gpu::run("kernels_attn_spark", [&] {
+    const bool synthetic_only = argc == 2 && std::string_view(argv[1]) == "--synthetic-only";
+    require(argc == 1 || synthetic_only, "usage: test_kernels_attn_spark [--synthetic-only]");
+    synthetic_suite();
+    if (synthetic_only) return;
     const gpu::Facts facts = gpu::read(0);
     const bool use_fp8 = facts.cc >= 89;
     const double rel_bar = use_fp8 ? 2.5e-2 : 2.5e-3;

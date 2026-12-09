@@ -6,6 +6,7 @@
 
 #include <array>
 #include <atomic>
+#include <mutex>
 
 namespace h3::kernels {
 
@@ -15,18 +16,24 @@ inline int configure_smem(int dyn_bytes) {
   int dev = 0;
   CUDA_CHECK(cudaGetDevice(&dev));
   const int target = dyn_bytes > 0 ? dyn_bytes : 1;
-  if (dev < 0 || dev >= 64 || configured_bytes[dev].load(std::memory_order_acquire) < target) {
+  const bool cached = dev >= 0 && dev < 64;
+  if (cached && configured_bytes[dev].load(std::memory_order_acquire) >= target) return dev;
+  static std::mutex mu;
+  std::lock_guard<std::mutex> lock(mu);
+  if (!cached || configured_bytes[dev].load(std::memory_order_relaxed) < target) {
     if constexpr (MaxCarveout) {
       CUDA_CHECK(cudaFuncSetAttribute(Kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
                                       cudaSharedmemCarveoutMaxShared));
     }
     if (dyn_bytes > 0) {
+      if (!cached) {
+        cudaFuncAttributes attr{};
+        CUDA_CHECK(cudaFuncGetAttributes(&attr, Kernel));
+        if (attr.maxDynamicSharedSizeBytes >= dyn_bytes) return dev;
+      }
       CUDA_CHECK(cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn_bytes));
     }
-    if (dev >= 0 && dev < 64) {
-      int prev = configured_bytes[dev].load(std::memory_order_relaxed);
-      while (prev < target && !configured_bytes[dev].compare_exchange_weak(prev, target, std::memory_order_release)) {}
-    }
+    if (cached) configured_bytes[dev].store(target, std::memory_order_release);
   }
   return dev;
 }
@@ -47,6 +54,24 @@ inline int device_attr(int dev = -1) {
 inline int device_sm_count(int dev = -1) { return device_attr<cudaDevAttrMultiProcessorCount>(dev); }
 
 inline int device_smem_per_sm(int dev = -1) { return device_attr<cudaDevAttrMaxSharedMemoryPerMultiprocessor>(dev); }
+
+inline int device_smem_optin(int dev = -1) { return device_attr<cudaDevAttrMaxSharedMemoryPerBlockOptin>(dev); }
+
+inline int try_device() {
+  int dev = 0;
+  const cudaError_t err = cudaGetDevice(&dev);
+  if (err == cudaErrorNoDevice || err == cudaErrorInsufficientDriver) {
+    (void)cudaGetLastError();
+    return -1;
+  }
+  CUDA_CHECK(err);
+  return dev;
+}
+
+inline int try_device_smem_optin(int fallback_bytes) {
+  const int dev = try_device();
+  return dev < 0 ? fallback_bytes : device_smem_optin(dev);
+}
 
 inline int device_cc(int dev = -1) {
   if (dev < 0) CUDA_CHECK(cudaGetDevice(&dev));
