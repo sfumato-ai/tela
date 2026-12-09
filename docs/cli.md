@@ -582,6 +582,22 @@ Pass `--canvas <image|video>` to edit an existing still or video in latent space
 - **`--denoise <0..1>`:** Denoising strength (default `1.0`). Lower values (`0.55–0.75`) keep more underlying structure from the canvas.
 - **`--facefix`:** Computes the union bounding box of active mask pixels across all frames, crops with context padding, upscales and renders only that crop at high detail (`--size` or at least `0.26 MP`, `3–7×` faster DiT than full-frame), and feathers it back seamlessly onto `--canvas`.
 
+### Structure Control (`--controlnet`, `--control-video`)
+
+Pass a MiniMax-H3 Fun ControlNet-Union checkpoint and a control video (depth, pose skeleton or Canny edges) to make a Ref2VA / T2VA render follow its structure:
+
+```bash
+tela render --ref dancer.png:640x1120 --ref stage.png:640x1120 --size 640x1120 --frames 124 --steps 20 --sampler euler \
+  --controlnet minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors:1.5:0:0.75 \
+  --control-video depth.mp4 --prompt @prompt.txt -o out.mp4
+```
+
+- **`--controlnet <file>[:strength[:start[:end]]]`** (defaults `1.0`, `0.0`, `1.0`): bare names resolve in `model_patches/`. The format is detected from the file: v2 (10 blocks, `control_blocks_places` metadata) and v1 (5 blocks every 10 layers). Only the pruned `adaln_basis` files (Comfy-Org `*_pruned_*`) load; INT8 ConvRot and BF16 files both work with `--quant dit=int8` or `dit=bf16` (a mismatched file is converted once at load). `--control-strength`, `--control-start` and `--control-end` set the same three values as separate flags (and `tela serve` JSON fields `control_strength`, `control_start`, `control_end`).
+- **Schedule:** the branch runs on step `s` iff `shift(1 - end) <= sigma_s <= shift(1 - start)` with the video shift, so `end 0.75` on 20 Euler steps runs the first 16 steps; steps outside the window run the plain DiT (and can use CUDA graphs).
+- **`--control-video <video|image>`:** center-cropped to the render size (frame `i` reads source frame `min(i, frames - 1)`, so a short video holds its last frame and an image is held throughout), encoded with the video VAE. Reference-image rows get the "no control" row (`control_proj_in(0)`), audio rows never receive the control skip.
+- **Cost:** about 4.3 GB of VRAM for the INT8 v2 weights plus one `rows x 5376` BF16 buffer; the control blocks run dense attention (the DiT keeps `--spark`).
+- **Not yet supported (rejected upfront):** ControlNet inpaint (mask / source channels), context windowing, `--step-cache` / `--reuse` / `--ref-cache` / `--ref-tokens pcrg`, the CodecOPSD `:ref` LoRA, `--canvas` / `--mask` / `--facefix`, `--capture-hessians`, and DiT formats other than INT8 / BF16. Under `--spark` the control blocks run dense (one `[tela:perf] event=controlnet_dense_attention` line).
+
 ---
 
 ## Long Videos & Context Windows
@@ -785,6 +801,7 @@ curl -s http://127.0.0.1:8765/v1/models -H "x-api-key: s3cret"
 | Windowed render + guide video with `--ref-tokens codec`/`pcrg` or `--ref-mask` | Rejected upfront | Use `--ref-tokens full` (and omit `--ref-mask`) on windowed guide renders |
 | Multi-video (`>= 2` `--ref <video>`) + `--ref-tokens pcrg` or `--ref-mask` | Rejected upfront | Use `--ref-tokens full` or `--ref-tokens codec` (with CodecOPSD `:ref` LoRA) |
 | Colliding keyframe indices (`--first-frame` + `--pins 0`, `--last-frame` + `--pins <last>`, duplicate `--pins`) | Rejected upfront | Use disjoint frame indices across `--first-frame`, `--last-frame`, and `--pins` |
+| `--controlnet` + windowed render, `--step-cache`, `--reuse`, `--ref-cache`, `--ref-tokens pcrg`, CodecOPSD `:ref` LoRA, `--canvas`/`--facefix` or `--capture-hessians` | Rejected upfront | Render single-pass with the caches off |
 
 *Additional automatic guards:* `--guides <list.txt>` batch mode cannot combine with `--ref <video>`; `--ref-tokens codec` requires the CodecOPSD `:ref` LoRA; `:fold` LoRAs and DWD overlays require an INT8/BF16 base checkpoint (use `:branch` on pre-quantized INT4/NVFP4); and windowed renders automatically disable `--ref-cache` and `--step-cache` (`[tela:perf] event=windowed_cache_disable`).
 
@@ -850,6 +867,9 @@ python3 tools/calibrate_plato_key.py \
 | `--ref <path[:size][:w<spec>]>` | none, repeatable | Reference image `<Picture 1..N>` (`:WxH` or `:Xmp`), reference video `<Video 1..K>` (`:Xmp`, up to 16 videos in one Ref2VA render; each keeps its own aspect ratio and soundtrack `<Audio j>`), or standalone audio `<Audio 1..N>` (up to 16 discrete voice tracks; `N >= 2` auto-switches to `--audio generate` and rejects `--audio forced`; works with `--window-blend warmup:4:5`); optional `:w0`, `:w0-2`, or `:w0,2` scopes an image or video ref to specific 0-based context windows (default: all windows) |
 | `--refmod <name\|path>[:strength[:copies]]` | none, repeatable | Pre-encoded RefMod `.safetensors` module (`strength` in `[0, 1]`, `copies` in `1..10`); bare names resolve inside `$TELA_MODELS/refmods/`; pass `none`/`off` to clear |
 | `--shots <@storyboard.json>` | off | Render a multi-shot JSON storyboard on one warm engine instance and concatenate the shots into `-o` |
+| `--controlnet <file>[:strength[:start[:end]]]` | off | MiniMax-H3 Fun ControlNet-Union v1/v2 checkpoint (bare names resolve in `model_patches/`); needs `--control-video` |
+| `--control-video <path>` | off | Depth / pose / Canny control video or image for `--controlnet` |
+| `--control-strength`, `--control-start`, `--control-end` | `1.0`, `0.0`, `1.0` | Same values as the `--controlnet` suffix (`strength >= 0`, `0 <= start <= end <= 1`) |
 | `--canvas <path\|off>` | off | Base image or video canvas for localized inpainting or partial re-denoising |
 | `--mask <path>[:invert\|:grow=<px>\|:feather=<px>]` | off | Inpainting mask PNG or MP4 — reads RGB luminance (`0.299 R + 0.587 G + 0.114 B`, ignores alpha; white = edit, black = keep, gray = soft feather + auto Differential Diffusion); optional `:invert` (`:inv`), `:grow=<px>`, `:feather=<px>`; requires `--canvas` |
 | `--denoise <0..1>` | `1.0` | Denoising strength (`0 < d <= 1`); values `< 1.0` require `--canvas` |
