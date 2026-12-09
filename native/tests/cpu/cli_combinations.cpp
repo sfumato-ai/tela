@@ -510,23 +510,6 @@ std::string path_to_utf8(const fs::path& p) {
   return out;
 }
 
-std::string encode_utf16_bom(const std::vector<std::uint16_t>& units, bool little_endian) {
-  std::string out;
-  out.reserve(2 + units.size() * 2);
-  out.push_back(static_cast<char>(little_endian ? 0xFF : 0xFE));
-  out.push_back(static_cast<char>(little_endian ? 0xFE : 0xFF));
-  for (std::uint16_t u : units) {
-    if (little_endian) {
-      out.push_back(static_cast<char>(u & 0xFFu));
-      out.push_back(static_cast<char>((u >> 8) & 0xFFu));
-    } else {
-      out.push_back(static_cast<char>((u >> 8) & 0xFFu));
-      out.push_back(static_cast<char>(u & 0xFFu));
-    }
-  }
-  return out;
-}
-
 void write_raw_file(const fs::path& p, std::string_view bytes) {
   std::ofstream out(p, std::ios::binary | std::ios::trunc);
   require(bool(out), "cannot open scratch file for write");
@@ -603,25 +586,20 @@ void test_utf8_multilingual_cli_and_prompt_files() {
   }
 
   {
-    const std::vector<std::uint16_t> u16 = {
-        '<', 'd', '>', '[', 'C', 'h', 'i', 'n', 'e', 's', 'e', ']', ' ',
-        0x4F60, 0x597D, 0xFF01, ' ', 0x3053, 0x3093, ' ', 0xC548, 0xB155, ' ',
-        0x041F, 0x0440, ' ', 0x0645, 0x0631, ' ', 0x0928, 0x092E, ' ',
-        0x00E8, 0x00F1, 0x00FC, 0xD83C, 0xDFAC, '<', '/', 'd', '>', '\r', '\n',
-    };
-    const std::string want =
-        "<d>[Chinese] \xe4\xbd\xa0\xe5\xa5\xbd\xef\xbc\x81 \xe3\x81\x93\xe3\x82\x93 \xec\x95\x88\xeb\x85\x95 "
-        "\xd0\x9f\xd1\x80 \xd9\x85\xd8\xb1 \xe0\xa4\xa8\xe0\xa4\xae \xc3\xa8\xc3\xb1\xc3\xbc\xf0\x9f\x8e\xac</d>";
     const fs::path u16_le = tmp.dir / "prompt_utf16le.txt";
     const fs::path u16_be = tmp.dir / "prompt_utf16be.txt";
-    write_raw_file(u16_le, encode_utf16_bom(u16, true));
-    write_raw_file(u16_be, encode_utf16_bom(u16, false));
-    require(h3::cli::resolve_prompt_text("@" + u16_le.string()) == want, "UTF-16 LE BOM prompt decode mismatch");
-    require(h3::cli::resolve_prompt_text("@" + u16_be.string()) == want, "UTF-16 BE BOM prompt decode mismatch");
+    write_raw_file(u16_le, std::string_view("\xFF\xFE\x60\x4F\x7D\x59", 6));
+    write_raw_file(u16_be, std::string_view("\xFE\xFF\x4F\x60\x59\x7D", 6));
+    require_err("UTF-16 LE BOM rejected",
+                check::error_of([&] { (void)h3::cli::resolve_prompt_text("@" + u16_le.string()); }),
+                "UTF-16; save as UTF-8");
+    require_err("UTF-16 BE BOM rejected",
+                check::error_of([&] { (void)h3::cli::resolve_prompt_text("@" + u16_be.string()); }),
+                "UTF-16; save as UTF-8");
     const auto [code, out] =
         run_tela(bin, {"render", "--prompt", "@" + path_to_utf8(u16_le), "--models", models_utf8, "--dry-run"});
-    require(code == 0, "UTF-16 LE BOM @prompt --dry-run failed: " + out);
-    require(nlohmann::json::parse(out).at("prompt").get<std::string>() == want, "UTF-16 LE dry-run prompt mismatch");
+    require(code == 1, "UTF-16 LE BOM @prompt must fail fast");
+    require_err("UTF-16 CLI error message", out, "UTF-16; save as UTF-8");
   }
 
   {
