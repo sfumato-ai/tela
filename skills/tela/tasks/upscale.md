@@ -1,0 +1,64 @@
+# Upscaling Images & Videos (`--upscaler`)
+
+`tela` runs native bare-metal C++20/CUDA 2D and 3D upscaling behind **one unified `--upscaler` flag** — either **standalone** on any existing `.mp4` or `.png` with `-i` (`--input` / `--ref`, no `--checkpoint`, no `--prompt`, original FPS and AAC audio preserved), or **chained** directly after any generator (`MiniMax-H3`, etc.) with automatic hard VRAM deload down to `--vram-budget 3gb`.
+
+## Choosing an upscaler
+
+| Alias | Checkpoint & VAE (auto-discovered in `$TELA_MODELS` / `$COMFYUI_MODELS`) | Best for | RTX 4090 `73f 1472×2624` | RTX 4090 `2D 2244×2804` |
+|---|---|---|---|---|
+| `relayvsr:x2` *(default fast pick)* | `relayvsr_x2_lightx2v_int8_convrot.safetensors` + `relayvsr_flash_vae_x2_fp32.safetensors` | Speed, low VRAM, batch video/image upscaling (`2.61 GiB` @ `3gb`, bit-exact) | **`3.07 s`** (`auto`) / **`2.81 s`** (`3gb`) | **`1.03 s`** (`auto`) / **`0.88 s`** (`3gb`) |
+| `seedvr2:x2` (`seedvr2-3b:x2`) | `seedvr2_3b_int8_convrot.safetensors` + `seedvr2_ema_vae_fp16.safetensors` | Strong natural skin pores/texture, 3D temporal consistency | **`62.7 s`** (`18.4 GiB`) | **`2.79 s`** (`7.3 GiB`) / **`2.60 s`** (`3gb`) |
+| `seedvr2-7b:x2:quant=int8` | `seedvr2_7b_sharp_fp16.safetensors` (on-the-fly ConvRot-256 INT8) + `seedvr2_ema_vae_fp16.safetensors` | Highest-fidelity hero shots & cleanest pores at 2× faster DiT than BF16 | **`66.5 s`** (`18.4 GiB`) | **`3.92 s`** warm (`9.9 GiB`) |
+| `seedvr2-7b:x2` | `seedvr2_7b_sharp_fp16.safetensors` (BF16) + `seedvr2_ema_vae_fp16.safetensors` | Maximum reference parity (`39.1 dB` vs ComfyUI) | **`76.8 s`** (`21.1 GiB`) | **`4.61 s`** (`17.4 GiB`) |
+
+## 1. Standalone upscaling (existing video or image)
+
+Omit `--checkpoint` and `--prompt`. Pass `-i <path>` (`--input` or `--ref`):
+
+```bash
+# Fast 2x video upscale (RelayVSR, keeps native FPS and AAC audio track)
+tela render -i clip.mp4 --upscaler relayvsr:x2 -o clip_2x.mp4
+
+# Tune RelayVSR residual sharpness (detail in [0, 1], default 1.0)
+tela render -i clip.mp4 --upscaler relayvsr:x2:detail=0.85 -o clip_soft_2x.mp4
+
+# Ultra-low-VRAM 2x video upscale (fits in < 2.7 GiB VRAM, bit-exact)
+tela render -i clip.mp4 --upscaler relayvsr:x2 --vram-budget 3gb -o clip_2x.mp4
+
+# High-texture 2x video upscale with SeedVR2 3B INT8 or 7B Sharp INT8
+tela render -i clip.mp4 --upscaler seedvr2:x2 -o clip_seedvr2_3b.mp4
+tela render -i clip.mp4 --upscaler seedvr2-7b:x2:quant=int8:color-fix=lab -o clip_seedvr2_7b.mp4
+
+# 2D still upscale (T=1, works identically for RelayVSR and SeedVR2)
+tela render -i portrait.png --upscaler relayvsr:x2 -o portrait_2x.png
+tela render -i portrait.png --upscaler seedvr2-7b:x2:quant=int8 -o portrait_7b_2x.png
+```
+
+## 2. Chained generate → hard-deload → upscale
+
+Add `--upscaler <spec>` to any standard `tela render` command. `tela` finishes Stage A, transfers frames/audio into `StageTransfer`, hard-deloads Stage A VRAM, and runs the upscaler cleanly even on 3–8 GB GPUs:
+
+```bash
+# MiniMax-H3 still -> 2x RelayVSR inside 3 GB VRAM (2.47 GiB peak)
+tela render \
+  --checkpoint minimax_h3_image_v1_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --vram-budget 3gb \
+  --frames 1 --size 1024x1376 --seed 202 --prompt @prompt.txt \
+  --upscaler relayvsr:x2 -o out_2x.png
+
+# MiniMax-H3 video -> 2x RelayVSR or SeedVR2 (preserves generated audio & FPS)
+tela render \
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 \
+  --ref sheet.png:0.92mp --ref guide.mp4 --audio forced \
+  --prompt @prompt.txt --upscaler relayvsr:x2 -o out_2x.mp4
+```
+
+## Modifiers (`--upscaler <name|path|off>[:<modifier>...]`)
+
+- **Scale:** `:x2` (default `x2` if omitted; `:x1`, `:x2`, `:x4` supported per model).
+- **Precision:** `:quant=int8` (on-the-fly ConvRot-256 INT8 on FP16/BF16 checkpoints) or `:quant=bf16`.
+- **VAE override:** `:vae=<filename|path>` (optional; matching VAE is auto-discovered from `vae/` roots).
+- **RelayVSR knobs:** `:detail=<0..1>` (default `1.0`), `:interval=<int>` (keyframe stride, default `15`), `:seed=<n>`.
+- **SeedVR2 knobs:** `:color-fix=lab|wavelet|adain|off` (default `lab`), `:batch=<4k+1>` (temporal chunk pixel frames, `0` = auto), `:overlap=<n>` (latent overlap frames), `:tile=<px>` / `:tile-overlap=<px>`, `:noise=<f>`, `:seed=<n>`.
+- **HTTP (`tela serve`):** Pass `"upscaler": "relayvsr:x2"` (bare model name/alias only — path traversal rejected) on `/v1/images/generations`, `/v1/images/edits`, or `/v1/videos` (chained or standalone by omitting `model` and `prompt`).

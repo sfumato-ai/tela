@@ -1,7 +1,7 @@
 ---
 name: tela
 version: 0.5.18
-description: Run bare-metal multi-model video, audio, and high-resolution image generation with sfumato-ai/tela. Pick a model under models/ and tasks/<model>/, or an engine-wide playbook in tasks/ (low-vram-ram, serve, quantize).
+description: Run bare-metal multi-model video, audio, high-resolution image generation, and 2D/3D upscaling with sfumato-ai/tela. Pick a model under models/ and tasks/<model>/, or an engine-wide playbook in tasks/ (upscale, low-vram-ram, serve, quantize).
 ---
 
 # `tela` — Bare-Metal Multi-Model Inference Engine
@@ -16,13 +16,14 @@ Always read **both** your model's prompting guide (`models/<model>.md`) and its 
 | Model family | Prompting & model guide | Tasks folder |
 |---|---|---|
 | **MiniMax-H3** | [`models/minimax-h3.md`](models/minimax-h3.md) | [`tasks/minimax-h3/`](tasks/minimax-h3/) (`t2i`, `i2i`, `t2v`, `i2v`, `ref2v`, `v2v-edit`, `long-video`, `refmod`) |
-| **RelayVSR** (2D/3D Upscaler) | Unified `--upscaler relayvsr[:x2][:detail=<0..1>][:interval=<n>]` | Standalone (`-i clip.mp4 --upscaler relayvsr:x2 -o out.mp4`) or chained after any generator |
-| **SeedVR2** (2D/3D Upscaler) | Unified `--upscaler seedvr2[:x2]` / `seedvr2-7b[:x2][:quant=int8]` | Standalone (`-i clip.mp4 --upscaler seedvr2:x2 -o out.mp4`) or chained after any generator |
+| **RelayVSR** (2D/3D Upscaler) | Unified `--upscaler relayvsr[:x2][:detail=<0..1>][:interval=<n>]` | [`tasks/upscale.md`](tasks/upscale.md) (standalone `-i` or chained) |
+| **SeedVR2** (2D/3D Upscaler) | Unified `--upscaler seedvr2[:x2]` / `seedvr2-7b[:x2][:quant=int8]` | [`tasks/upscale.md`](tasks/upscale.md) (standalone `-i` or chained) |
 
 ## Engine-wide tasks
 
 | Task | When to use | Playbook |
 |---|---|---|
+| `upscale` | Standalone (`-i clip.mp4\|img.png`) or chained 2D/3D upscaling with **RelayVSR** (`2.8–3.1 s`) & **SeedVR2** (`3B`/`7B INT8`/`BF16`) down to `3 GB` VRAM | [`tasks/upscale.md`](tasks/upscale.md) |
 | `low-vram-ram` | Fit inside 3–16 GB VRAM or 8–16 GiB RAM (`--vram-budget`, `--ram-budget`, `--spill-dir`), sparse attention & step caching | [`tasks/low-vram-ram.md`](tasks/low-vram-ram.md) |
 | `serve` | Persistent OpenAI-compatible HTTP server (`tela serve` `/v1/*`) & ComfyUI thin nodes | [`tasks/serve.md`](tasks/serve.md) |
 | `quantize` | Export INT4/W4A8 or Blackwell NVFP4 checkpoints (`tela quantize`), capture & apply Full-Hessian calibration | [`tasks/quantize.md`](tasks/quantize.md) |
