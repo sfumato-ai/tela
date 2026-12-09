@@ -2,7 +2,7 @@
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "lora/lora.h"
-#include "models/qwenimage/stage.h"
+#include "models/common/stage.h"
 #include "models/qwenimage/config.h"
 #include "models/qwenimage/weights.h"
 

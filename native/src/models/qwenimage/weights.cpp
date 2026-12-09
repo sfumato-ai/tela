@@ -1,8 +1,8 @@
 #include "models/qwenimage/weights.h"
 
 #include "core/arena.h"
-#include "models/qwenimage/lora_fold.h"
-#include "models/qwenimage/stage.h"
+#include "models/common/lora_fold.h"
+#include "models/common/stage.h"
 
 #include <algorithm>
 #include <stdexcept>

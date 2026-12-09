@@ -46,6 +46,7 @@ struct Staging {
   const __nv_bfloat16* rope_paired(const std::string& name, std::int64_t rows, std::int64_t cols,
                                    int head_dim);
   const __nv_bfloat16* zero_centered(const std::string& name, std::int64_t elems);
+  const __nv_bfloat16* zero_centered_paired(const std::string& name, std::int64_t head_dim);
   Stacked stacked(const std::string& first, const std::string& second, std::int64_t rows, std::int64_t cols);
 
   static Stacked halves(const nn::Linear& both);

@@ -1,4 +1,4 @@
-#include "models/qwenimage/stage.h"
+#include "models/common/stage.h"
 
 #include <cstring>
 #include <stdexcept>
@@ -148,6 +148,20 @@ std::vector<__nv_bfloat16> Staging::fold_zero_centered(const std::string& name, 
 
 const __nv_bfloat16* Staging::zero_centered(const std::string& name, std::int64_t elems) {
   return adopt(fold_zero_centered(name, elems));
+}
+
+const __nv_bfloat16* Staging::zero_centered_paired(const std::string& name, std::int64_t head_dim) {
+  if (head_dim % 2 != 0)
+    throw std::runtime_error(st.path().string() + ": " + name + " has an odd head_dim " +
+                             std::to_string(head_dim) + ", which no rotary pairing can split");
+  const std::vector<__nv_bfloat16> folded = fold_zero_centered(name, head_dim);
+  const std::size_t half = folded.size() / 2;
+  std::vector<__nv_bfloat16> paired(folded.size());
+  for (std::size_t j = 0; j < half; ++j) {
+    paired[j] = folded[2 * j];
+    paired[half + j] = folded[2 * j + 1];
+  }
+  return adopt(std::move(paired));
 }
 
 }

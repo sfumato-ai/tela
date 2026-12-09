@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/qwenimage/kv_cache.h"
+#include "models/common/kv_cache.h"
 #include "models/qwenimage/layout.h"
 #include "models/qwenimage/weights.h"
 #include "nn/ctx.h"

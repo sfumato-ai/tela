@@ -1,5 +1,5 @@
 #include "core/check.h"
-#include "models/qwenimage/kernels/cast.h"
+#include "models/common/cast.h"
 
 namespace tela::cast {
 

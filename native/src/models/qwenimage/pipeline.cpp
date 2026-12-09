@@ -9,7 +9,7 @@
 #include "core/pinned_uploader.h"
 #include "core/safetensors.h"
 #include "engine/options.h"
-#include "models/qwenimage/kernels/cast.h"
+#include "models/common/cast.h"
 #include "models/common/fit.h"
 #include "models/common/noise.h"
 #include "models/common/sampler.h"

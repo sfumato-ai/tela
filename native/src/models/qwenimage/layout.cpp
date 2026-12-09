@@ -1,5 +1,7 @@
 #include "models/qwenimage/layout.h"
 
+#include "models/common/rope.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -13,12 +15,6 @@ namespace {
 
 [[noreturn]] void refuse(const std::string& what) {
   throw std::runtime_error("qwenimage: " + what);
-}
-
-std::vector<double> axis_inv_freqs(int dim, float theta) {
-  std::vector<double> inv(std::size_t(dim / 2));
-  for (std::size_t j = 0; j < inv.size(); ++j) inv[j] = 1.0 / std::pow(double(theta), double(2 * j) / double(dim));
-  return inv;
 }
 
 }
@@ -117,7 +113,7 @@ std::vector<float2> rope_table(const Config& cfg, const Layout& layout, std::spa
   int base = 0;
   for (int axis = 0; axis < 3; ++axis) {
     const std::vector<int>& pos = (axis == 0) ? frame : (axis == 1 ? height : width);
-    const std::vector<double> inv = axis_inv_freqs(cfg.rope_axes[std::size_t(axis)], cfg.rope_theta);
+    const std::vector<double> inv = rope::axis_inv_freqs(cfg.rope_axes[std::size_t(axis)], cfg.rope_theta);
     for (int r = 0; r < layout.rows; ++r) {
       float2* dst = out.data() + std::size_t(r) * std::size_t(pairs) + base;
       for (std::size_t j = 0; j < inv.size(); ++j) {

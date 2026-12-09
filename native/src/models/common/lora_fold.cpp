@@ -1,4 +1,4 @@
-#include "models/qwenimage/lora_fold.h"
+#include "models/common/lora_fold.h"
 
 #include "kernels/linear/linear.h"
 
