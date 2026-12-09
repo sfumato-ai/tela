@@ -306,6 +306,34 @@ std::unique_ptr<engine::Codecs> make_codecs(const model::Options& opts, bool pre
   return std::make_unique<engine::Codecs>(paths);
 }
 
+void warn_multistage_sampler_compat(const model::Options& opts, const model::Weights& weights) {
+  if (model::stage_count(opts.pack.sampler) <= 1) return;
+  const std::string_view name = parse::name_of(model::sampler_names, opts.pack.sampler);
+  if (weights.head.kind != model::HeadKind::plain) {
+    const char* head_label = weights.head.kind == model::HeadKind::pdd ? "PDD" : "AnyFlow 2.0 / horizon-basis";
+    write_text(std::format(
+        "tela: warning: --sampler {} is a 2-stage RK solver (2 NFEs/step) paired with a single-stage {} head; "
+        "prefer --sampler euler or --sampler lcm unless explicitly testing.",
+        name, head_label));
+    return;
+  }
+  static constexpr std::string_view k_single_stage_tags[] = {"turbo", "distill", "piflow", "pi_flow", "pi-flow",
+                                                             "anyflow", "lcm"};
+  for (const lora::File& lf : opts.loras) {
+    if (lf.strength == 0.f) continue;
+    const std::string fname = parse::ascii_lower(lf.path.filename().string());
+    for (const std::string_view tag : k_single_stage_tags) {
+      if (fname.find(tag) != std::string::npos) {
+        write_text(std::format(
+            "tela: warning: --sampler {} is a 2-stage RK solver (2 NFEs/step) paired with single-stage distilled/turbo "
+            "LoRA {}; prefer --sampler euler or --sampler lcm unless explicitly testing.",
+            name, lf.path.filename().string()));
+        return;
+      }
+    }
+  }
+}
+
 void log_head_config(const ConfigurePlan& plan, const model::Options& opts, const model::Weights& weights) {
   const int steps = opts.pack.knots.size() > 1 ? int(opts.pack.knots.size()) - 1 : 0;
   if (weights.head.kind == model::HeadKind::pdd && plan.reloads_weights()) {
@@ -450,6 +478,7 @@ class H3Pipeline final : public engine::Pipeline {
     const char* head_src = model::apply_head_defaults(stage.next_options, model_.weights.head, model_.weights.has_audio);
     build_default_knots(stage.next_options, head_src);
     log_head_config(plan, stage.next_options, model_.weights);
+    warn_multistage_sampler_compat(stage.next_options, model_.weights);
     if (plan.reset_cache) stage.next_cache.emplace(identity_of(stage.next_options));
     stage_codecs(plan, stage, stream);
 
@@ -477,7 +506,7 @@ class H3Pipeline final : public engine::Pipeline {
     if (fn) {
       s.relay.fn = fn, s.relay.ctx = ctx;
       auto& b = s.relay.base;
-      b.steps = options_.pack.knots.size() > 1 ? int(options_.pack.knots.size()) - 1 : 6;
+      b.steps = options_.pack.knots.size() > 1 ? model::nfe_count(options_.pack.sampler, options_.pack.knots) : 6;
       b.blocks = b.total_blocks = model::block_count, b.resident_blocks = model_.resident_blocks;
       b.is_spark = s.eff_attn.variant == plan::Variant::spark ? 1 : 0, b.spark_topk = s.eff_attn.topk;
       b.cc = model_.profile.facts.cc, b.gpu_name = gpu_name_.c_str(), b.quant = model::quant_label(model_.profile.precision);
@@ -677,7 +706,9 @@ class H3Pipeline final : public engine::Pipeline {
     write_text(engine::banner({.model = options_.checkpoint.stem().string(), .ready_s = ready_s, .gpu = gpu_name_,
                                .profile = model_.profile, .power_limit_w = {}, .loras = options_.loras,
                                .attention = options_.attention,
-                               .dense_steps = pack.knots.empty() ? 0 : plan::warmup_steps(options_.attention, int(pack.knots.size()) - 1),
+                               .dense_steps = pack.knots.size() > 1
+                                                  ? plan::warmup_steps(options_.attention, model::nfe_count(pack.sampler, pack.knots))
+                                                  : 0,
                                .weights_bytes = model_.heap.used(), .arena_bytes = model_.arena.capacity(),
                                .peak_bytes = model_.heap.mapped() + model_.branch_heap.mapped() + model_.arena.capacity(),
                                .vram_bytes = model_.profile.facts.vram, .is_colour = engine::has_colour(2),
@@ -716,10 +747,10 @@ class H3Pipeline final : public engine::Pipeline {
                      win_attn, 0, stream);
     gpu::sync_setup(stream);
     out.restore_ms = since_ms(mark);
-    const auto& base_sigmas = s.wplan.is_windowed() ? s.wpacked.base_request.sigmas : s.request.sigmas;
-    const int base_steps = std::max(1, int(base_sigmas.size()) - 1);
+    const auto& base_req = s.wplan.is_windowed() ? s.wpacked.base_request : s.request;
+    const int base_nfes = base_req.sigmas.size() >= 2 ? model::nfe_count(base_req.sampler, base_req.sigmas) : 1;
     attach_dit_progress(model_, s, dit_progress, s.wplan.is_windowed() ? s.ctx_windows[0].layout.rows : s.request.layout.rows,
-                        s.wplan.is_windowed() ? int(s.ctx_windows.size()) * base_steps : base_steps);
+                        s.wplan.is_windowed() ? int(s.ctx_windows.size()) * base_nfes : base_nfes);
     mark = Clock::now();
     model::Result dit_res =
         s.wplan.is_windowed()

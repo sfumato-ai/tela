@@ -1117,7 +1117,7 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
     const WindowSchedule ws = resolve_window_schedule(c.window_blend, steps, g.has_guides());
     if (ws.seq_steps < steps)
       fail("sampler: " + std::string(parse::name_of(model::sampler_names, c.sampler)) +
-           " is not supported with blended windowing; use --window-blend pin or a 0-history sampler (lcm, euler, euler_ancestral)");
+           " is not supported with blended windowing; use --window-blend pin or a 0-history sampler (lcm, euler, piflow, res_2s, euler_ancestral)");
   }
 }
 

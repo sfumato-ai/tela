@@ -90,6 +90,9 @@ struct StepHistory {
   }
 };
 
+void mask_input_at(const Request& request, const Latents& latents, const EvalPoint& eval, const float* x, float* x_in,
+                   cudaStream_t stream);
+
 void init_text_tables(Model& model, int n_text, cudaStream_t stream);
 void init_render_tables(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);
 

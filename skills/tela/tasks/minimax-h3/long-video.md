@@ -112,7 +112,7 @@ tela render \
 
 ## Gotchas & hard limits
 
-- **Blended windowing (`average` or `warmup`) rejects multistep samplers.** Only 0-history samplers (`lcm`, `euler`, `piflow`, `euler_ancestral`) work with `average`/`warmup`. Use `--window-blend pin` or single-pass for `res_multistep`, `er_sde`, `dpmpp_2m`, `dpmpp_2m_sde`, or `dpmpp_3m_sde`.
+- **Blended windowing (`average` or `warmup`) rejects multistep samplers.** Only 0-history samplers (`lcm`, `euler`, `piflow`, `res_2s`, `euler_ancestral`) work with `average`/`warmup`. Use `--window-blend pin` or single-pass for `res_multistep`, `er_sde`, `dpmpp_2m`, `dpmpp_2m_sde`, or `dpmpp_3m_sde`.
 - **Windowed render hard guards:**
   - Rejects `--cfg > 1.0`, `--dwd-adapter`, active `--keyframe-until > 0`, and guide videos combined with `--ref-tokens codec`/`pcrg` or `--ref-mask`.
   - Auto-disables `--ref-cache` and `--step-cache`.

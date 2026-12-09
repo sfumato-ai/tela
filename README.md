@@ -457,7 +457,7 @@ tela render --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --s
 
 ### 11 · Flow-Matching Samplers (`--sampler`)
 
-`tela` ships 9 Flow-Matching samplers unified in [`models/common/sampler.cu`](native/src/models/common/sampler.cu): `lcm`, `euler`, `piflow`, `res_multistep`, `er_sde`, `euler_ancestral`, `dpmpp_2m`, `dpmpp_2m_sde`, and `dpmpp_3m_sde`. All 6 Cara UGC clips below ran on RTX 4090 at `736×1312` and 22 frames with `dit=int8`, Pika 6-step `:fold`, and `seed 42`, finishing at the same `5.1 s` DiT time.
+`tela` ships 10 Flow-Matching samplers unified in [`models/common/sampler.cu`](native/src/models/common/sampler.cu): `lcm`, `euler`, `piflow`, `res_multistep`, `res_2s`, `er_sde`, `euler_ancestral`, `dpmpp_2m`, `dpmpp_2m_sde`, and `dpmpp_3m_sde`. All 6 Cara UGC clips below ran on RTX 4090 at `736×1312` and 22 frames with `dit=int8`, Pika 6-step `:fold`, and `seed 42`, finishing at the same `5.1 s` DiT time.
 
 | `euler` | `er_sde` | `euler_ancestral` | `dpmpp_2m` | `dpmpp_2m_sde` | `dpmpp_3m_sde` |
 |:---:|:---:|:---:|:---:|:---:|:---:|

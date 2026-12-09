@@ -143,6 +143,7 @@ void check_names_and_traits() {
       {"euler", Sampler::euler, 0, false},
       {"piflow", Sampler::piflow, 0, false},
       {"res_multistep", Sampler::res_multistep, 1, false},
+      {"res_2s", Sampler::res_2s, 0, false},
       {"er_sde", Sampler::er_sde, 2, true},
       {"euler_ancestral", Sampler::euler_ancestral, 0, true},
       {"dpmpp_2m", Sampler::dpmpp_2m, 1, false},
@@ -241,7 +242,10 @@ void check_schedules_and_invariants() {
         check::require(std::isfinite(c.c_x) && std::isfinite(c.w0) && std::isfinite(c.w1) &&
                            std::isfinite(c.w2) && std::isfinite(c.c_eps),
                        std::string("non-finite coeffs for ") + std::string(name) + " on " + sc.name);
-        if (history_count(smp) < 1 || i < 1) check::require(c.w1 == 0.f, "w1 must be zero when unused");
+        if (stage_count(smp) < 2 && (history_count(smp) < 1 || i < 1))
+          check::require(c.w1 == 0.f, "w1 must be zero when unused");
+        if (stage_count(smp) >= 2 && !has_substep(smp, sc.sigmas, i))
+          check::require(c.w1 == 0.f, "w1 must be zero on terminal multistage step");
         if (history_count(smp) < 2 || i < 2) check::require(c.w2 == 0.f, "w2 must be zero when unused");
         if (!needs_step_noise(smp)) check::require(c.c_eps == 0.f, "c_eps must be zero for deterministic sampler");
 
@@ -1024,7 +1028,7 @@ int main() {
                 "Round 10 cfg/prompt-neg/sampler/dwd-adapter parse");
         require(parse({"sampler=piflow"}).sampler_name == "piflow", "sampler=piflow");
         require(parse({"sampler=LCM"}).sampler_name == "lcm", "sampler=LCM");
-        for (const char* name : {"er_sde", "euler_ancestral", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_3m_sde"}) {
+        for (const char* name : {"res_2s", "er_sde", "euler_ancestral", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_3m_sde"}) {
           const model::Options parsed = parse({std::string("sampler=") + name});
           require(parsed.sampler_name == name && parsed.has_explicit_sampler, std::string("sampler=") + name);
         }

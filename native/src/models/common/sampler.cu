@@ -113,6 +113,24 @@ StepCoeffs euler_ancestral_coeffs(double sigma_s, double sigma_t) {
   return pack_coeffs(c_x, w0, 0.0, 0.0, c_eps);
 }
 
+void res_phi12(double h, double& phi1, double& phi2) noexcept {
+  if (std::fabs(h) < 1e-4) {
+    phi1 = 1.0 - h * (0.5 - h * (1.0 / 6.0 - h * (1.0 / 24.0 - h / 120.0)));
+    phi2 = 0.5 - h * (1.0 / 6.0 - h * (1.0 / 24.0 - h * (1.0 / 120.0 - h / 720.0)));
+    return;
+  }
+  phi1 = -std::expm1(-h) / h;
+  phi2 = (1.0 - phi1) / h;
+}
+
+double res_2s_step_h(double sigma_s, double sigma_t) {
+  if (!std::isfinite(sigma_s) || !std::isfinite(sigma_t))
+    throw std::runtime_error("sampler: sigmas must be finite");
+  if (!(sigma_t > 0.0 && sigma_t < sigma_s))
+    throw std::runtime_error("sampler: res_2s requires decreasing positive sigmas");
+  return std::log(sigma_s / sigma_t);
+}
+
 StepCoeffs res_multistep_coeffs(std::span<const float> sigmas, int step, double sigma_s, double sigma_t) {
   if (step == 0) return euler_coeffs(sigma_s, sigma_t);
   const double sigma_prev = double(sigmas[step - 1]);
@@ -121,11 +139,27 @@ StepCoeffs res_multistep_coeffs(std::span<const float> sigmas, int step, double 
   const double h = std::log(sigma_s / sigma_t);
   const double c2 = std::log(sigma_s / sigma_prev) / h;
   if (!(h > 0.0) || !(std::fabs(c2) > 1e-12)) return euler_coeffs(sigma_s, sigma_t);
-  const double phi1 = -std::expm1(-h) / h;
-  const double phi2 = (1.0 - phi1) / h;
+  double phi1 = 0.0, phi2 = 0.0;
+  res_phi12(h, phi1, phi2);
   const double b2 = phi2 / c2;
   const double b1 = phi1 - b2;
   return pack_coeffs(std::exp(-h), h * b1, h * b2);
+}
+
+StepCoeffs res_2s_coeffs(double sigma_s, double sigma_t) {
+  const double h = res_2s_step_h(sigma_s, sigma_t);
+  double phi1 = 0.0, phi2 = 0.0;
+  res_phi12(h, phi1, phi2);
+  const double b2 = phi2 / k_res_2s_c2;
+  const double b1 = phi1 - b2;
+  return pack_coeffs(std::exp(-h), h * b2, h * b1);
+}
+
+void validate_step_bounds(std::span<const float> sigmas, int step) {
+  if (sigmas.size() < 2) throw std::runtime_error("sampler: sigmas needs at least 2 entries");
+  if (step < 0 || std::size_t(step + 1) >= sigmas.size())
+    throw std::runtime_error("sampler: step " + std::to_string(step) + " out of range for " +
+                             std::to_string(sigmas.size()) + " sigmas");
 }
 
 StepCoeffs dpmpp_2m_coeffs(std::span<const float> sigmas, int step, double sigma_s, double sigma_t) {
@@ -257,11 +291,64 @@ int noise_count(Sampler sampler, std::span<const float> sigmas) {
   return sigmas.back() > 0.f ? int(sigmas.size()) - 1 : int(sigmas.size()) - 2;
 }
 
+bool has_substep(Sampler sampler, std::span<const float> sigmas, int step) {
+  validate_step_bounds(sigmas, step);
+  if (stage_count(sampler) < 2) return false;
+  const double sigma_s = double(sigmas[step]);
+  const double sigma_t = double(sigmas[step + 1]);
+  if (!std::isfinite(sigma_s) || !std::isfinite(sigma_t))
+    throw std::runtime_error("sampler: sigmas must be finite");
+  return sigma_t > 0.0;
+}
+
+int nfe_count(Sampler sampler, std::span<const float> sigmas) {
+  if (sigmas.size() < 2)
+    throw std::runtime_error("sampler: sigmas needs at least 2 entries, got " + std::to_string(sigmas.size()));
+  const int steps = int(sigmas.size()) - 1;
+  int total = 0;
+  for (int i = 0; i < steps; ++i) total += has_substep(sampler, sigmas, i) ? 2 : 1;
+  return total;
+}
+
+float substep_sigma(Sampler sampler, std::span<const float> sigmas, int step) {
+  validate_step_bounds(sigmas, step);
+  if (sampler != Sampler::res_2s)
+    throw std::runtime_error("sampler: substep_sigma is only defined for multi-stage samplers");
+  const double sigma_s = double(sigmas[step]);
+  const double sigma_t = double(sigmas[step + 1]);
+  const double h = res_2s_step_h(sigma_s, sigma_t);
+  return float(sigma_s * std::exp(-k_res_2s_c2 * h));
+}
+
+StepCoeffs substep_coeffs(Sampler sampler, std::span<const float> sigmas, int step) {
+  validate_step_bounds(sigmas, step);
+  if (sampler != Sampler::res_2s)
+    throw std::runtime_error("sampler: substep_coeffs is only defined for multi-stage samplers");
+  const double sigma_s = double(sigmas[step]);
+  const double sigma_t = double(sigmas[step + 1]);
+  const double h_sub = k_res_2s_c2 * res_2s_step_h(sigma_s, sigma_t);
+  return pack_coeffs(std::exp(-h_sub), -std::expm1(-h_sub));
+}
+
+std::vector<EvalPoint> eval_schedule(Sampler sampler, std::span<const float> sigmas) {
+  if (sigmas.size() < 2)
+    throw std::runtime_error("sampler: sigmas needs at least 2 entries, got " + std::to_string(sigmas.size()));
+  const int steps = int(sigmas.size()) - 1;
+  std::vector<EvalPoint> out;
+  out.reserve(std::size_t(steps) * std::size_t(stage_count(sampler)));
+  for (int i = 0; i < steps; ++i) {
+    const float s = sigmas[i], t = sigmas[i + 1];
+    out.push_back({i, 0, s, t});
+    if (has_substep(sampler, sigmas, i)) {
+      const float s_mid = substep_sigma(sampler, sigmas, i);
+      out.push_back({i, 1, s_mid, t});
+    }
+  }
+  return out;
+}
+
 StepCoeffs step_coeffs(Sampler sampler, std::span<const float> sigmas, int step, float shift) {
-  if (sigmas.size() < 2) throw std::runtime_error("sampler: sigmas needs at least 2 entries");
-  if (step < 0 || std::size_t(step + 1) >= sigmas.size())
-    throw std::runtime_error("sampler: step " + std::to_string(step) + " out of range for " +
-                             std::to_string(sigmas.size()) + " sigmas");
+  validate_step_bounds(sigmas, step);
   const double sigma_s = double(sigmas[step]);
   const double sigma_t = double(sigmas[step + 1]);
   if (!std::isfinite(sigma_s) || !std::isfinite(sigma_t))
@@ -273,6 +360,7 @@ StepCoeffs step_coeffs(Sampler sampler, std::span<const float> sigmas, int step,
     case Sampler::euler:
     case Sampler::piflow: return euler_coeffs(sigma_s, sigma_t);
     case Sampler::res_multistep: return res_multistep_coeffs(sigmas, step, sigma_s, sigma_t);
+    case Sampler::res_2s: return res_2s_coeffs(sigma_s, sigma_t);
     case Sampler::er_sde: return er_sde_coeffs(sigmas, step, sigma_t, shift);
     case Sampler::euler_ancestral: return euler_ancestral_coeffs(sigma_s, sigma_t);
     case Sampler::dpmpp_2m: return dpmpp_2m_coeffs(sigmas, step, sigma_s, sigma_t);

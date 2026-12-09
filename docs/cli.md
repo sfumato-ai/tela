@@ -548,21 +548,22 @@ tela render \
 
 ## Flow-Matching Samplers (`--sampler`)
 
-`tela` ships 9 Flow-Matching samplers unified in one CUDA step kernel with 1-slot noise staging (`0` extra VRAM for stochastic solvers):
+`tela` ships 10 Flow-Matching samplers unified in one CUDA step kernel with 1-slot noise staging (`0` extra VRAM for stochastic solvers):
 
-| Sampler | History Slots | Stochastic | Single-Pass & `--window-blend pin` | Blended Windowing (`average` / `warmup`) | Typical Use |
-|---|---:|:---:|:---:|:---:|---|
-| `lcm` *(default)* | `0` | yes | yes | yes | 6-step distilled Pika Ref2VA LoRA |
-| `euler` | `0` | no | yes | yes | 25-step base H3, AnyFlow 2.0 4-step, LightX2V 8-step, Viggle Remake, H3-Image, FastH3 Omni |
-| `piflow` | `0` | no | yes | yes | Stanford `pi-H3 1.5` 2/4/8-step DWD & Video VAE (`--shift 12/3`) |
-| `euler_ancestral` | `0` | yes | yes | yes | Stochastic ancestral Euler; full blended windowing support |
-| `res_multistep` | `1` | no | yes | no | ComfyUI second-order exponential integrator; distilled LoRAs trained on `res_multistep` |
-| `dpmpp_2m` | `1` | no | yes | no | Deterministic second-order multistep ODE solver |
-| `dpmpp_2m_sde` | `1` | yes | yes | no | Second-order multistep SDE solver |
-| `er_sde` | `2` | yes | yes | no | Extended Reverse-Time SDE solver (strong texture & motion detail) |
-| `dpmpp_3m_sde` | `2` | yes | yes | no | Third-order multistep SDE solver |
+| Sampler | History Slots | NFE / Step | Stochastic | Single-Pass & `--window-blend pin` | Blended Windowing (`average` / `warmup`) | Typical Use |
+|---|---:|---:|:---:|:---:|:---:|---|
+| `lcm` *(default)* | `0` | `1` | yes | yes | yes | 6-step distilled Pika Ref2VA LoRA |
+| `euler` | `0` | `1` | no | yes | yes | 25-step base H3, AnyFlow 2.0 4-step, LightX2V 8-step, Viggle Remake, H3-Image, FastH3 Omni |
+| `piflow` | `0` | `1` | no | yes | yes | Stanford `pi-H3 1.5` 2/4/8-step DWD & Video VAE (`--shift 12/3`) |
+| `res_2s` | `0` | `2` *(1 on `sigma=0`)* | no | yes | yes | RES4LYF 2-stage exponential RK (`c2=0.5`); 2nd-order from step 1, all windowing modes, auto-bypasses `--step-cache tea/taylor` |
+| `euler_ancestral` | `0` | `1` | yes | yes | yes | Stochastic ancestral Euler; full blended windowing support |
+| `res_multistep` | `1` | `1` | no | yes | no | ComfyUI second-order exponential integrator; distilled LoRAs trained on `res_multistep` |
+| `dpmpp_2m` | `1` | `1` | no | yes | no | Deterministic second-order multistep ODE solver |
+| `dpmpp_2m_sde` | `1` | `1` | yes | yes | no | Second-order multistep SDE solver |
+| `er_sde` | `2` | `1` | yes | yes | no | Extended Reverse-Time SDE solver (strong texture & motion detail) |
+| `dpmpp_3m_sde` | `2` | `1` | yes | yes | no | Third-order multistep SDE solver |
 
-Multistep solvers (`history >= 1`) require `--window-blend pin` when windowing; blended windowing (`average` or `warmup`) fails fast and recommends `pin` or a 0-history sampler (`lcm`, `euler`, `piflow`, `euler_ancestral`).
+Multistep solvers (`history >= 1`) require `--window-blend pin` when windowing; blended windowing (`average` or `warmup`) fails fast and recommends `pin` or a 0-history sampler (`lcm`, `euler`, `piflow`, `res_2s`, `euler_ancestral`). `res_2s` automatically disables whole-step `--step-cache tea`/`taylor` skipping (`[tela:perf] event=multistage_step_cache_disable`).
 
 ### Official Turbo / Distiller Knots
 
@@ -703,7 +704,7 @@ curl -s http://127.0.0.1:8765/v1/models -H "x-api-key: s3cret"
 | `--remake` + `> 1` guide video, `0` guides, `0` ref images/RefMods, or `--frames 1` | Viggle Remake expects `[1 guide, >= 1 sheet/RefMod]`, video output (`>= 5` frames), and an explicit `--checkpoint` | Pass one guide video and at least one `--ref` image or `--refmod` |
 | `--dwd-adapter` + `--cfg > 1.0` | `pi-H3` DWD decodes distilled `cfg=1.0` final-step hidden states directly to pixels | Use `--cfg 1.0` with `--dwd-adapter`, or omit `--dwd-adapter` for CFG renders |
 | Windowed render + `--dwd-adapter` | `pi-H3` DWD decodes single-pass latent grids directly to pixels without overlap blending | Render single-pass (omit `--window-frames`) or pass the adapter via `--lora` for Video VAE decode |
-| Blended windowing (`--window-blend average` or `warmup`) + multistep samplers (`res_multistep`, `er_sde`, `dpmpp_2m`, `dpmpp_2m_sde`, `dpmpp_3m_sde`) | Cross-window overlap averaging invalidates per-window multistep solver history | Use `--window-blend pin` or switch to a 0-history sampler (`lcm`, `euler`, `piflow`, `euler_ancestral`) |
+| Blended windowing (`--window-blend average` or `warmup`) + multistep samplers (`res_multistep`, `er_sde`, `dpmpp_2m`, `dpmpp_2m_sde`, `dpmpp_3m_sde`) | Cross-window overlap averaging invalidates per-window multistep solver history | Use `--window-blend pin` or switch to a 0-history sampler (`lcm`, `euler`, `piflow`, `res_2s`, `euler_ancestral`) |
 
 ### 2. Current `tela` Limits
 
@@ -750,7 +751,7 @@ curl -s http://127.0.0.1:8765/v1/models -H "x-api-key: s3cret"
 | `--width <px>`, `--height <px>` | from `--size` | Explicit width and height in pixels, multiples of 32 |
 | `--frames <N>` | auto: `1` for image ext, guide length for guided video, `73` otherwise | Frame count: `1` for stills, `17k+5` such as `73`, `124`, `209`, `243` for video |
 | `--seed <N>` | `0` | Deterministic RNG seed; `-1` picks a cryptographic random seed |
-| `--sampler <name>` | `lcm` | 9 Flow-Matching samplers: 0-history `lcm`, `euler`, `piflow`, `euler_ancestral` (all windowing modes); multistep `res_multistep`, `dpmpp_2m`, `dpmpp_2m_sde` (1-step history) and `er_sde`, `dpmpp_3m_sde` (2-step history; single-pass and `--window-blend pin` only) |
+| `--sampler <name>` | `lcm` | 10 Flow-Matching samplers: 0-history `lcm`, `euler`, `piflow`, `res_2s` (2-stage RK, 2 NFEs/step), `euler_ancestral` (all windowing modes); multistep `res_multistep`, `dpmpp_2m`, `dpmpp_2m_sde` (1-step history) and `er_sde`, `dpmpp_3m_sde` (2-step history; single-pass and `--window-blend pin` only) |
 | `--steps <N>` | schedule length | Step count for any sampler (e.g. `25` for base models, `4` for `pi-H3`, `8` for FastH3 Omni); automatically generates the shifted sigma schedule from `--shift` (preferred over hand-copied `--knots` for standard runs) |
 | `--knots <csv>` | Pika 6-step ladder | Comma-separated sigma schedule ending in `0.0`; overrides `--shift` for the **video** schedule while `--shift` still controls the `video -> audio` sigma mapping (use for custom distilled ladders like LightX2V 8-step, Viggle Remake, or legacy `pi-H3 1.0`) |
 | `--cfg <float>` | `1.0` | Classifier-free guidance scale; `>1.0` enables `--prompt-neg` |

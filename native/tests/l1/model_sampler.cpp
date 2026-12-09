@@ -67,6 +67,11 @@ void all_samplers_gpu_oracle() {
   }
 
   DeviceBuf<float> x_dev(floats), d0_dev(floats), prev_dev(floats), prev2_dev(floats), noise_slot(floats);
+  std::vector<std::vector<float>> den_mid(steps, std::vector<float>(floats));
+  for (int s = 0; s < steps; ++s)
+    for (std::size_t i = 0; i < floats; ++i)
+      den_mid[s][i] = -0.13f * float((i + std::size_t(s) * 11) % 17) + 0.6f - 0.08f * float(s);
+
   for (const auto& [name, smp] : sampler_names) {
     Request req;
     req.sampler = smp;
@@ -84,11 +89,33 @@ void all_samplers_gpu_oracle() {
     x_dev.upload(x_init);
     std::vector<double> x_cpu(floats);
     for (std::size_t i = 0; i < floats; ++i) x_cpu[i] = double(x_init[i]);
-    float* h1 = history_count(smp) >= 1 ? prev_dev.ptr : nullptr;
+    float* h1 = (history_count(smp) >= 1 || stage_count(smp) >= 2) ? prev_dev.ptr : nullptr;
     float* h2 = history_count(smp) >= 2 ? prev2_dev.ptr : nullptr;
 
     for (int step = 0; step < steps; ++step) {
       d0_dev.upload(den[step]);
+      if (has_substep(smp, sigmas, step)) {
+        CUDA_CHECK(cudaMemcpy(h1, d0_dev.ptr, floats * sizeof(float), cudaMemcpyDeviceToDevice));
+        const StepCoeffs sc = substep_coeffs(smp, sigmas, step);
+        steps::linear(d0_dev.ptr, x_dev.ptr, nullptr, nullptr, nullptr, floats, {sc.w0, sc.c_x, 0.f, 0.f, 0.f}, nullptr);
+        std::vector<float> want_mid(floats);
+        for (std::size_t i = 0; i < floats; ++i)
+          want_mid[i] = float(double(sc.c_x) * x_cpu[i] + double(sc.w0) * double(den[step][i]));
+        expect((std::string(name) + "_sub").c_str(), step, distance(d0_dev.download(), want_mid));
+
+        d0_dev.upload(den_mid[step]);
+        step_sampler(req, lat, step, d0_dev.ptr, h1, nullptr, x_dev.ptr, nullptr);
+        const StepCoeffs c = step_coeffs(smp, sigmas, step, req.shift_video);
+        std::vector<float> want(floats);
+        for (std::size_t i = 0; i < floats; ++i) {
+          const double acc = double(c.c_x) * x_cpu[i] + double(c.w0) * double(den_mid[step][i]) +
+                             double(c.w1) * double(den[step][i]);
+          x_cpu[i] = acc;
+          want[i] = float(acc);
+        }
+        expect(std::string(name).c_str(), step, distance(x_dev.download(), want));
+        continue;
+      }
       step_sampler(req, lat, step, d0_dev.ptr, step >= 1 ? h1 : nullptr, step >= 2 ? h2 : nullptr, x_dev.ptr, nullptr);
 
       const StepCoeffs c = step_coeffs(smp, sigmas, step, req.shift_video);
@@ -106,7 +133,7 @@ void all_samplers_gpu_oracle() {
         want[i] = float(acc);
       }
       expect(std::string(name).c_str(), step, distance(x_dev.download(), want));
-      if (step + 1 < steps && h1 != nullptr) {
+      if (step + 1 < steps && history_count(smp) >= 1 && h1 != nullptr) {
         if (h2 != nullptr) std::swap(h1, h2);
         CUDA_CHECK(cudaMemcpy(h1, d0_dev.ptr, floats * sizeof(float), cudaMemcpyDeviceToDevice));
       }
@@ -156,6 +183,18 @@ void check_bf16_prepare_slots() {
                  "prepare must allocate step_noise for 1-step stochastic schedule with sigmas.back() > 0");
   check::require(model.buffers.out_scratch != nullptr,
                  "BF16 out_scratch must remain non-null on stochastic prepare");
+
+  req.sampler = Sampler::res_2s;
+  req.sigmas = {1.0f, 0.6f, 0.3f, 0.0f};
+  plan::Settings tea{};
+  tea.step_cache = plan::StepCache::tea;
+  prepare(model, req, tea, 0, nullptr);
+  check::require(model.buffers.res_prev != nullptr && model.buffers.res_prev2 == nullptr,
+                 "prepare for res_2s must allocate exactly 1 stage buffer (res_prev)");
+  check::require(model.buffers.latents.step_noise == nullptr,
+                 "prepare for deterministic res_2s must not allocate step_noise");
+  check::require(model.plan.step_cache.prev_denoised == nullptr,
+                 "prepare for res_2s must bypass tea step_cache buffer allocation");
 }
 
 }
