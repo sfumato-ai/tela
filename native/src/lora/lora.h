@@ -66,29 +66,31 @@ struct Factors {
   bool dora_input_axis = false;
 
   struct Lora {
-    const __nv_bfloat16* a = nullptr;
-    const __nv_bfloat16* b = nullptr;
-    int rank = 0;
+    const __nv_bfloat16* a;
+    const __nv_bfloat16* b;
+    int rank;
   };
   struct Kron {
-    const __nv_bfloat16* w1 = nullptr;
-    const __nv_bfloat16* w2 = nullptr;
-    int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
-    bool swap_halves = false;
+    const __nv_bfloat16* w1;
+    const __nv_bfloat16* w2;
+    int r1, c1, r2, c2;
+    bool swap_halves;
   };
   struct Loha {
-    const __nv_bfloat16 *w1_a = nullptr, *w1_b = nullptr, *w2_a = nullptr, *w2_b = nullptr;
-    int r1 = 0, r2 = 0;
+    const __nv_bfloat16 *w1_a, *w1_b, *w2_a, *w2_b;
+    int r1, r2;
   };
   struct Diff {
-    const __nv_bfloat16* delta = nullptr;
+    const __nv_bfloat16* delta;
   };
   union {
-    Lora lora{};
+    Lora lora;
     Kron kron;
     Loha loha;
     Diff diff;
   };
+
+  constexpr Factors() noexcept : lora{} {}
 
   static Factors make_lora(const __nv_bfloat16* a, const __nv_bfloat16* b, int rank, int out_rows, float scale,
                            float alpha_scale, float strength, int row_offset = 0, const float* dora_scale = nullptr,
@@ -154,6 +156,7 @@ struct Factors {
     return f;
   }
 };
+static_assert(std::is_default_constructible_v<Factors>);
 static_assert(std::is_trivially_copyable_v<Factors>);
 
 struct HostFactors {
