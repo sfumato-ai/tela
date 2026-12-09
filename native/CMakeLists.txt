@@ -334,7 +334,9 @@ add_library(tela_common STATIC
   src/models/common/horizon_basis.cu
   src/models/common/liteca.cpp
   src/models/common/liteca.cu
+  src/models/common/noise.cpp
   src/models/common/plato_key.cpp
+  src/models/common/schedule.cpp
   src/models/common/sampler.cu
   src/models/common/guidance.cu
   src/models/common/spectral.cpp
@@ -434,8 +436,10 @@ add_library(tela_wan_vae STATIC
   src/models/wan_vae/encode.cpp
   src/models/wan_vae/lightvae_decode.cpp
   src/models/wan_vae/kernels/ops.cu
+  src/models/wan_vae/blocks.cpp
+  src/models/wan_vae/kernels/vae_kernels.cu
 )
-target_link_libraries(tela_wan_vae PUBLIC tela_common)
+target_link_libraries(tela_wan_vae PUBLIC tela_common tela_kernels tela_core)
 tela_apply_warnings(tela_wan_vae)
 
 add_library(tela_seedvr2 STATIC
@@ -846,6 +850,7 @@ if(TELA_TESTS)
   tela_add_test(cpu spectral_trace tests/cpu/sampler/spectral_trace.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu layout_regroup tests/cpu/models/layout_regroup.cpp tela_h3_dit)
   tela_add_test(cpu liteca_basis tests/cpu/sampler/liteca_basis.cpp tela_common)
+  tela_add_test(cpu noise tests/cpu/sampler/noise.cpp tela_common)
   tela_add_test(cpu liteca_solver tests/cpu/sampler/liteca_solver.cpp tela_common)
   tela_add_test(cpu liteca_forecast tests/cpu/sampler/liteca_forecast.cpp tela_common)
   tela_add_test(cpu liteca_compat_guards tests/cpu/sampler/liteca_compat_guards.cpp tela_h3_dit tela_engine)
