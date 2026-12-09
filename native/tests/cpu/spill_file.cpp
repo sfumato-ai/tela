@@ -354,7 +354,7 @@ void test_layer_table_uniform_and_variable() {
   h3::PinnedUploader loader("layer_table_test", std::size_t(1) << 20, 2);
 
   for (bool spill : {false, true}) {
-    os::set_host_ram_budget_bytes(spill ? (std::size_t(16) << 30) : (std::size_t(64) << 30));
+    os::set_host_ram_budget_bytes(spill ? (std::size_t(3) << 30) : (std::size_t(64) << 30));
     constexpr std::size_t k_layer_bytes = 5120;
     constexpr int k_layers = 4;
     require(h3::LayerTable::ram_bytes(k_layer_bytes, k_layers) ==
@@ -444,7 +444,7 @@ void test_layer_table_uniform_and_variable() {
 
 void test_layer_table_unwind_boundaries_and_ring_guard() {
   RamBudgetGuard guard;
-  os::set_host_ram_budget_bytes(std::size_t(16) << 30);
+  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
 
   const fs::path root = check::scratch("layer_table_unwind");
   std::error_code ec;

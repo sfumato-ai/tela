@@ -382,9 +382,9 @@ void test_read_cached_and_atomic_replace() {
   require(mf.prefers_cached_read(), "prefers_cached_read enabled on Win32 and Linux");
 #endif
 #if defined(__linux__)
-  if (!os::prefers_nvme_spill(mf.size()) && os::host_mem_available_bytes() > (std::size_t(8) << 30)) {
+  if (!os::prefers_nvme_spill() && os::host_mem_available_bytes() > (std::size_t(8) << 30)) {
     require(mf.prefers_cached_read_cold(), "small file prefers_cached_read_cold on Linux with RAM headroom");
-  } else if (os::prefers_nvme_spill(mf.size())) {
+  } else if (os::prefers_nvme_spill()) {
     require(!mf.prefers_cached_read_cold(), "tight host disables prefers_cached_read_cold");
   }
   {

@@ -255,17 +255,17 @@ void test_p0_2_load_w4_streaming_cache() {
   os::set_env("TELA_CACHE", cache_dir.string().c_str());
 
   const Safetensors st(ckpt_path);
-  os::set_host_ram_budget_bytes(std::size_t(24) << 30);
+  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
 
   te::Host run1 = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
   require(!run1.store && run1.data() == nullptr && run1.mapped_files.size() == 1,
-          "P0-2: Run 1 under 24 GiB must stream directly to PackedLayerCache and mmap it");
+          "P0-2: Run 1 under 3 GiB must stream directly to PackedLayerCache and mmap it");
   require(count_files(spill_dir) == 0, "P0-2: Run 1 must write 0 ephemeral spill files");
   require(count_files(cache_dir / "text-w4a16") == 1, "P0-2: Run 1 must create 1 persistent cache file");
 
   te::Host run2 = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
   require(!run2.store && run2.data() == nullptr && run2.mapped_files.size() == 1,
-          "P0-2: Run 2 under 24 GiB must hit mmap cache with no LayerTable");
+          "P0-2: Run 2 under 3 GiB must hit mmap cache with no LayerTable");
   require(count_files(spill_dir) == 0, "P0-2: Run 2 must write 0 ephemeral spill files");
   assert_hosts_bit_identical(run1, run2, "P0-2 run1 vs run2");
 
@@ -276,7 +276,7 @@ void test_p0_2_load_w4_streaming_cache() {
   const fs::path blocked_cache = tmp.dir / "blocked_cache";
   { std::ofstream(blocked_cache) << "x"; }
   os::set_env("TELA_CACHE", blocked_cache.string().c_str());
-  os::set_host_ram_budget_bytes(std::size_t(24) << 30);
+  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
   te::Host fallback = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
   require(fallback.store && fallback.store.spilled(), "P0-2: unwritable TELA_CACHE must fall back to LayerTable spill");
   assert_hosts_bit_identical(fallback, ram_ref, "P0-2 fallback vs RAM");
@@ -299,16 +299,16 @@ void test_p1_1_comfy_nvfp4_streaming_cache() {
   require(te::detail::is_comfy_nvfp4_checkpoint(st), "P1-1: synthetic checkpoint must detect as Comfy NVFP4");
   require(cfg.has_vision() && cfg.vision_blocks == 3, "P1-1: synthetic checkpoint must expose vision tower");
 
-  os::set_host_ram_budget_bytes(std::size_t(24) << 30);
+  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
   te::Host txt1 = te::load_nvfp4(st, cfg, te::WeightPrecision::nvfp4, false, false, spill_dir);
   require(!txt1.store && txt1.data() == nullptr && txt1.mapped_files.size() == 1,
-          "P1-1: Run 1 under 24 GiB must stream Comfy NVFP4 directly to PackedLayerCache and mmap it");
+          "P1-1: Run 1 under 3 GiB must stream Comfy NVFP4 directly to PackedLayerCache and mmap it");
   require(count_files(spill_dir) == 0, "P1-1: Run 1 must write 0 ephemeral spill files");
   require(count_files(cache_dir / "text-nvfp4-comfy") == 1, "P1-1: Run 1 must create 1 Comfy NVFP4 cache file");
 
   te::Host txt2 = te::load_nvfp4(st, cfg, te::WeightPrecision::nvfp4, false, false, spill_dir);
   require(!txt2.store && txt2.data() == nullptr && txt2.mapped_files.size() == 1,
-          "P1-1: Run 2 under 24 GiB must hit Comfy NVFP4 mmap cache");
+          "P1-1: Run 2 under 3 GiB must hit Comfy NVFP4 mmap cache");
   require(count_files(spill_dir) == 0, "P1-1: Run 2 must write 0 ephemeral spill files");
   assert_hosts_bit_identical(txt1, txt2, "P1-1 txt1 vs txt2");
 
@@ -327,7 +327,7 @@ void test_p1_1_comfy_nvfp4_streaming_cache() {
   const fs::path blocked_cache = tmp.dir / "blocked_cache";
   { std::ofstream(blocked_cache) << "x"; }
   os::set_env("TELA_CACHE", blocked_cache.string().c_str());
-  os::set_host_ram_budget_bytes(std::size_t(24) << 30);
+  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
   te::Host fallback = te::load_nvfp4(st, cfg, te::WeightPrecision::nvfp4, false, false, spill_dir);
   require(fallback.store && fallback.store.spilled(), "P1-1: unwritable TELA_CACHE must fall back to LayerTable spill");
   assert_hosts_bit_identical(fallback, ram_ref, "P1-1 fallback vs RAM");
@@ -514,6 +514,27 @@ void test_p2_1_pdd_branch_preserves_image_vae() {
   require(!plan.reset_cache, "P2-1: PDD :branch swap must preserve conditioning cache");
 }
 
+void test_size_aware_nvme_spill_decision() {
+  RamBudgetGuard ram_guard;
+  os::clear_host_ram_budget_bytes();
+  const os::HostMemInfo real_mem = os::host_mem_info();
+
+  os::set_host_ram_budget_bytes(std::size_t(16) << 30);
+  require(os::prefers_nvme_spill(0), "16 GiB cap keeps zero-arg tight-host spill query true");
+  if (real_mem.effective_available_bytes() >= (std::size_t(10) << 30)) {
+    require(!os::prefers_nvme_spill(std::size_t(768) << 20),
+            "16 GiB cap with >= 10 GiB headroom keeps 768 MiB allocation in RAM");
+    require(os::prefers_nvme_spill(std::size_t(14) << 30),
+            "16 GiB cap still spills 14 GiB allocation to NVMe/mmap cache");
+  }
+
+  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
+  require(os::prefers_nvme_spill(std::size_t(768) << 20),
+          "3 GiB cap below 4 GiB headroom spills 768 MiB allocation");
+  require(os::prefers_nvme_spill(std::size_t(1) << 20),
+          "3 GiB cap below 4 GiB headroom spills 1 MiB allocation");
+}
+
 }
 
 int main() {
@@ -525,5 +546,6 @@ int main() {
     test_p1_4_cli_seconds();
     test_p1_5_serve_async_default_model();
     test_p2_1_pdd_branch_preserves_image_vae();
+    test_size_aware_nvme_spill_decision();
   });
 }

@@ -353,7 +353,7 @@ void run_test() {
   struct BudgetGuard {
     ~BudgetGuard() noexcept { os::clear_host_ram_budget_bytes(); }
   } budget_guard;
-  os::set_host_ram_budget_bytes(std::size_t(12) << 30);
+  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
 
   {
     h3::gpu::Stream stream = h3::gpu::Stream::create();

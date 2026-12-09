@@ -623,12 +623,11 @@ bool prefers_nvme_spill(std::size_t need_bytes) noexcept {
   if (mem.total_bytes == 0) return false;
   constexpr std::size_t k_tight_host_bytes = std::size_t(24) << 30;
   constexpr std::size_t k_tail_headroom_bytes = std::size_t(4) << 30;
-  if (mem.total_bytes <= k_tight_host_bytes) return true;
   if (need_bytes > 0) {
     const std::size_t avail = mem.effective_available_bytes();
     return avail < k_tail_headroom_bytes || need_bytes > avail - k_tail_headroom_bytes;
   }
-  return false;
+  return mem.total_bytes <= k_tight_host_bytes;
 }
 
 bool prefers_parallel_direct() noexcept {
