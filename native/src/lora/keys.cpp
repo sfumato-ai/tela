@@ -202,7 +202,7 @@ bool try_slice_factors(std::span<const Factors> src, int row_begin, int count, s
   dst.clear();
   if (count <= 0) return true;
   for (const Factors& f : src) {
-    if (f.scale == 0.f) continue;
+    if (f.strength == 0.f || (f.dora_scale == nullptr && f.scale == 0.f)) continue;
     if (f.dora_scale != nullptr || (f.kind != AdapterKind::lora && f.kind != AdapterKind::kron)) {
       dst.clear();
       return false;

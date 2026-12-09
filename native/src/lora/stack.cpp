@@ -711,20 +711,30 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
         stack.impl->by_target[bare_target].push_back(std::move(e));
       }
 
+      bool bias_matched = false;
       if (has_diff_b) {
-        reject_branch_kernel("bias .diff_b");
         const std::string& bn = g.at(KeyRole::diff_b);
         const TensorView& vb = map.at(bn);
-        if (!is_adapter_dtype(vb.dtype) || vb.shape.size() != 1 || vb.shape[0] < 1)
-          throw std::runtime_error(where + "diff_b '" + bn + "' must be 1-D float/FP8");
-        check_out_rows(where, int(vb.shape[0]), lin, g.target.row_offset, g.target.from_alias);
-        if (g.target.swap_up_halves && (vb.shape[0] % 2 != 0))
-          throw std::runtime_error(where + "diff_b swap_up_halves requires even length");
-        stack.impl->bias_by_target[bare_target].push_back(
-            {file_idx, bn, g.target.row_offset, int(vb.shape[0]), g.target.swap_up_halves, file.strength});
+        if (!lin.has_bias) {
+          if (file.apply == Apply::branch && lin.branch == BranchKind::kernel) reject_branch_kernel("bias .diff_b");
+          params -= tensor_numel(vb);
+          record_skip(st, bn, vb);
+        } else {
+          reject_branch_kernel("bias .diff_b");
+          if (!is_adapter_dtype(vb.dtype) || vb.shape.size() != 1 || vb.shape[0] < 1)
+            throw std::runtime_error(where + "diff_b '" + bn + "' must be 1-D float/FP8");
+          check_out_rows(where, int(vb.shape[0]), lin, g.target.row_offset, g.target.from_alias);
+          if (g.target.swap_up_halves && (vb.shape[0] % 2 != 0))
+            throw std::runtime_error(where + "diff_b swap_up_halves requires even length");
+          stack.impl->bias_by_target[bare_target].push_back(
+              {file_idx, bn, g.target.row_offset, int(vb.shape[0]), g.target.swap_up_halves, file.strength});
+          bias_matched = true;
+        }
       }
-      ++st.matched_adapters;
-      st.matched_params += params;
+      if (family_count == 1 || bias_matched) {
+        ++st.matched_adapters;
+        st.matched_params += params;
+      }
     }
 
     if (st.matched_adapters == 0 && !claimed_by_policy) {

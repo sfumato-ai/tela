@@ -73,29 +73,48 @@ std::optional<lora::Alias> policy_alias(const void*, std::string_view raw_key) {
 bool policy_overlay(const void*, std::string_view name) { return is_h3_overlay_tensor(name); }
 bool policy_external(const void*, std::string_view name) { return is_h3_basis_tensor(name); }
 
+bool eq_sep(std::string_view input, std::string_view dotted, bool under) noexcept {
+  if (!under) return input == dotted;
+  if (input.size() != dotted.size()) return false;
+  for (std::size_t i = 0; i < dotted.size(); ++i)
+    if (input[i] != (dotted[i] == '.' ? '_' : dotted[i])) return false;
+  return true;
+}
+
 }
 
 std::optional<lora::Alias> h3_lora_alias(std::string_view raw_key) {
-  const std::string_view bare = lora::strip_prefixes(raw_key);
+  std::string_view bare = lora::strip_prefixes(raw_key);
+  bool under = false;
+  for (std::string_view pfx : {"lora_unet_", "lycoris_", "lora_transformer_"}) {
+    if (bare.starts_with(pfx)) {
+      bare.remove_prefix(pfx.size());
+      under = true;
+      break;
+    }
+  }
   for (const TopAlias& a : k_top_linear_aliases)
-    if (bare == a.diffusers) return lora::Alias{std::string(a.canonical), 0, false};
+    if (eq_sep(bare, a.diffusers, under)) return lora::Alias{std::string(a.canonical), 0, false};
 
+  const char sep = under ? '_' : '.';
+  const std::string_view blk_pfx = under ? "transformer_blocks_" : "transformer_blocks.";
+  const std::string_view ref_pfx = under ? "token_refiner_refiner_blocks_" : "token_refiner.refiner_blocks.";
   std::string_view out_prefix, rest;
-  if (bare.starts_with("transformer_blocks.")) {
+  if (bare.starts_with(blk_pfx)) {
     out_prefix = "blocks.";
-    rest = bare.substr(std::string_view("transformer_blocks.").size());
-  } else if (bare.starts_with("token_refiner.refiner_blocks.")) {
+    rest = bare.substr(blk_pfx.size());
+  } else if (bare.starts_with(ref_pfx)) {
     out_prefix = "token_refiner.blocks.";
-    rest = bare.substr(std::string_view("token_refiner.refiner_blocks.").size());
+    rest = bare.substr(ref_pfx.size());
   } else {
     return std::nullopt;
   }
 
-  const std::size_t dot = rest.find('.');
-  if (dot == std::string_view::npos) return std::nullopt;
+  const std::size_t dot = rest.find(sep);
+  if (dot == std::string_view::npos || dot == 0) return std::nullopt;
   const std::string_view idx = rest.substr(0, dot), tail = rest.substr(dot);
   for (const BlockTailMap& t : k_block_linear_tails) {
-    if (tail != t.diffusers) continue;
+    if (!eq_sep(tail, t.diffusers, under)) continue;
     std::string target;
     target.reserve(out_prefix.size() + idx.size() + t.canonical.size());
     target.append(out_prefix).append(idx).append(t.canonical);

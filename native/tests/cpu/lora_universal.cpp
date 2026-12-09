@@ -240,7 +240,12 @@ void test_h3_aliases_and_264_linears(const fs::path& dir, int& cases) {
            {"audio_proj_in", "audio_patch_proj", 0, false},
            {"norm_out.linear", "final_layer.adaln_proj.linear", 0, false},
            {"proj_out", "final_layer.video_out", 0, false},
-           {"audio_proj_out", "final_layer.audio_out", 0, false}}) {
+           {"audio_proj_out", "final_layer.audio_out", 0, false},
+           {"lora_unet_transformer_blocks_7_attn_to_q", "blocks.7.attn.qkv_proj", 0, false},
+           {"lycoris_transformer_blocks_7_ff_net_0_proj", "blocks.7.mlp.fc1", 0, true},
+           {"lora_transformer_norm_out_linear", "final_layer.adaln_proj.linear", 0, false},
+           {"lora_unet_token_refiner_refiner_blocks_0_attn_to_v", "token_refiner.blocks.0.attn.qkv_proj",
+            2 * model::heads * model::head_dim, false}}) {
     const auto a = model::h3_lora_alias(raw);
     require(a && a->target_key == target && a->row_offset == off && a->swap_up_halves == swap, std::string(raw));
   }
@@ -621,6 +626,42 @@ void test_warn_skip_and_fail_fast(const fs::path& dir, int& cases) {
     make_and_check("blocks.0.adaln_proj.linear", "shadow", true);
     ++cases;
   }
+  {
+    StBuilder st;
+    st.add_bf16("blocks.0.attn.out_proj.lora_A.weight", {R, K}, a);
+    st.add_bf16("blocks.0.attn.out_proj.lora_B.weight", {M, R}, b);
+    st.add_f32("blocks.0.attn.out_proj.diff_b", {M}, lora_oracle::rand_f32(rng, M));
+    const fs::path p = dir / "biasless_diffb_mixed.safetensors";
+    st.write(p);
+    const lora::Stack s = lora::open(std::array{lora::File{p, 1.f}}, lins);
+    require(s.stats[0].matched_adapters == 1 && s.stats[0].skipped_tensors == 1 &&
+                !lora::has_bias_entries(s, lora::Apply::fold, "blocks.0.attn.out_proj"),
+            "bias-less diff_b warns & skips");
+    ++cases;
+  }
+  {
+    StBuilder st;
+    st.add_f32("blocks.0.attn.out_proj.diff_b", {M}, lora_oracle::rand_f32(rng, M));
+    const fs::path p = dir / "biasless_diffb_only.safetensors";
+    st.write(p);
+    require(fails_with([&] { (void)lora::open(std::array{lora::File{p, 1.f}}, lins); }, "0 adapter tensors matched"),
+            "bias-less diff_b only fails 0-match");
+    ++cases;
+  }
+  {
+    const float dummy_dora = 1.f;
+    const __nv_bfloat16 dummy_w{};
+    const lora::Factors zero_alpha_dora =
+        lora::Factors::make_lora(&dummy_w, &dummy_w, 4, 16, 0.f, 0.f, 1.f, 0, &dummy_dora, false);
+    std::vector<lora::Factors> sliced;
+    require(!lora::try_slice_factors(std::span(&zero_alpha_dora, 1), 0, 8, sliced),
+            "try_slice_factors rejects scale==0 DoRA");
+    const lora::Factors zero_str_dora =
+        lora::Factors::make_lora(&dummy_w, &dummy_w, 4, 16, 0.f, 0.f, 0.f, 0, &dummy_dora, false);
+    require(lora::try_slice_factors(std::span(&zero_str_dora, 1), 0, 8, sliced) && sliced.empty(),
+            "try_slice_factors skips strength==0 DoRA");
+    ++cases;
+  }
 }
 
 void test_concurrent_open_tsan(const fs::path& dir) {
@@ -662,6 +703,6 @@ int main() {
     test_dtypes_and_alpha_encodings(scratch.dir, cases);
     test_warn_skip_and_fail_fast(scratch.dir, cases);
     test_concurrent_open_tsan(scratch.dir);
-    require(cases == 46, "expected 46 CPU matrix cases, ran " + std::to_string(cases));
+    require(cases == 49, "expected 49 CPU matrix cases, ran " + std::to_string(cases));
   });
 }

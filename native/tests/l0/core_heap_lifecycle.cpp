@@ -218,10 +218,11 @@ void test_engine_rollback_and_free_vram() {
                    "corrupt branch LoRA must throw");
 
     const std::array ok_loras = {lora::File{ok_lora, 1.f, lora::Apply::branch}};
-    const lora::Stack stack = lora::open(ok_loras, model::linears(), model::lora_policy());
+    const std::vector<lora::Linear> lins = model::linears();
+    const lora::Stack stack = lora::open(ok_loras, lins, model::lora_policy());
     std::size_t br_bytes = 0;
-    for (const auto& [name, entries] : stack.by_target)
-      if (name.starts_with("diffusion_model.")) br_bytes += lora::factor_bytes(stack, lora::Apply::branch, name);
+    for (const lora::Linear& lin : lins)
+      br_bytes += lora::factor_bytes(stack, lora::Apply::branch, lin.key);
     check::require(br_bytes > 0, "valid branch LoRA must require device factor bytes");
     auto* br_ptr = static_cast<std::uint32_t*>(m.branch_heap.alloc(br_bytes));
     CUDA_CHECK(cudaMemsetAsync(br_ptr, 0x3C, br_bytes, stream));

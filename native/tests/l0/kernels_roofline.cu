@@ -1049,8 +1049,8 @@ void bench_dit_gemm(BenchCtx& ctx, const ShapeCase& sc) {
     fill_bf16(d_a1.ptr, std::size_t(k_dit_rank) * k, 0.02f, ctx.stream);
     fill_bf16(d_b1.ptr, std::size_t(n) * k_dit_rank, 0.02f, ctx.stream);
     const std::array<lora::Factors, 2> stack = {{
-        {d_a0.as<__nv_bfloat16>(), d_b0.as<__nv_bfloat16>(), k_dit_rank, n, 1.0f, 0},
-        {d_a1.as<__nv_bfloat16>(), d_b1.as<__nv_bfloat16>(), k_dit_rank, n, 1.0f, 0},
+        lora::Factors::make_lora(d_a0.as<__nv_bfloat16>(), d_b0.as<__nv_bfloat16>(), k_dit_rank, n, 1.0f, 1.0f, 1.0f),
+        lora::Factors::make_lora(d_a1.as<__nv_bfloat16>(), d_b1.as<__nv_bfloat16>(), k_dit_rank, n, 1.0f, 1.0f, 1.0f),
     }};
     const std::size_t sc_b = align256(lora::branch_scratch_bytes(stack, m, k, linear::Input::plain, true, n));
     const std::size_t x_b = align256(std::size_t(m) * k * 2), h_b = align256(std::size_t(m) * n * 2);
