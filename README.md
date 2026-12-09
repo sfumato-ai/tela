@@ -653,6 +653,33 @@ curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID/content" -o out.mp4
 
 For the full `/v1/*` API (`/v1/models`, `/v1/images/edits`, `/free`), see [`docs/cli.md`](docs/cli.md#persistent-server--tela-serve). For zero-dependency ComfyUI nodes talking to `tela serve`, see [`comfyui/README.md`](comfyui/README.md).
 
+#### API Key Authentication (`--api-key`)
+
+`tela serve` is unauthenticated by default on `127.0.0.1`. When binding a non-loopback `--listen` address (or whenever you want access control), pass `--api-key`, `--api-key-file`, or `TELA_API_KEY` to require a key on every `/v1/*` route (as well as `/free` and `/render`):
+
+```bash
+# Key on the command line
+tela serve --listen 0.0.0.0:8765 --api-key "s3cret"
+
+# Or from a file (keeps the key out of shell history and the process list)
+tela serve --listen 0.0.0.0:8765 --api-key-file /etc/tela/api.key
+
+# Or from the environment when neither flag is passed
+TELA_API_KEY=s3cret tela serve --listen 0.0.0.0:8765
+```
+
+Both `Authorization: Bearer <key>` (case-insensitive scheme) and `x-api-key: <key>` headers are accepted:
+
+```bash
+curl -s http://127.0.0.1:8765/v1/models -H "Authorization: Bearer s3cret"
+curl -s http://127.0.0.1:8765/v1/models -H "x-api-key: s3cret"
+```
+
+- Missing or invalid keys return HTTP `401` with `WWW-Authenticate: Bearer` and an OpenAI-format JSON error body (`"type": "authentication_error"`).
+- Keys are compared in constant time and are never written to logs.
+- `/health`, `/livez`, `/readyz`, and `/metrics` remain open for orchestrator probes; binding a non-loopback host without a key logs a startup warning.
+- `--api-key` and `--api-key-file` are mutually exclusive, and an empty key or embedded newline fails closed at startup.
+
 #### Official Turbo / Distiller Knots
 
 | Model / Distiller | Preset / Mode | Steps | Sampler | CFG | `--knots` / Schedule |

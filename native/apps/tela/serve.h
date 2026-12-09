@@ -91,6 +91,7 @@ struct RenderBackend {
 
 bool has_header_crlf(std::string_view value) noexcept;
 std::pair<std::string, int> parse_listen_addr(std::string_view addr);
+ServeConfig parse_serve_args(const std::vector<std::string>& args);
 
 class HttpServer {
  public:

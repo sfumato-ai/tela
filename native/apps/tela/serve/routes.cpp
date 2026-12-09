@@ -1,9 +1,9 @@
 #include "serve/internal.h"
 
 #include "engine/pipeline.h"
+#include "serve/auth.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -52,32 +52,6 @@ using serve_detail::send_json;
 using serve_detail::since_ms;
 
 constexpr std::size_t k_stream_chunk_bytes = 64u << 10;
-
-bool keys_match(std::string_view presented, std::string_view expected) noexcept {
-  volatile unsigned char diff = (presented.size() == expected.size()) ? 0 : 1;
-  for (std::size_t i = 0; i < expected.size(); ++i) {
-    const unsigned char e = static_cast<unsigned char>(expected[i]);
-    const unsigned char p = i < presented.size() ? static_cast<unsigned char>(presented[i]) : e;
-    diff = static_cast<unsigned char>(diff | static_cast<unsigned char>(p ^ e));
-  }
-  return diff == 0;
-}
-
-std::string_view presented_key(std::string_view x_api_key, std::string_view authorization) noexcept {
-  const std::string_view direct = parse::trim(x_api_key);
-  if (!direct.empty()) return direct;
-  const std::string_view auth = parse::trim(authorization);
-  static constexpr std::string_view k_scheme = "bearer";
-  if (auth.size() <= k_scheme.size()) return {};
-  for (std::size_t i = 0; i < k_scheme.size(); ++i)
-    if (static_cast<char>(std::tolower(static_cast<unsigned char>(auth[i]))) != k_scheme[i]) return {};
-  const std::string_view rest = auth.substr(k_scheme.size());
-  return (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) ? parse::trim(rest) : std::string_view{};
-}
-
-bool route_needs_auth(std::string_view path) noexcept {
-  return path.starts_with("/v1/") || path == "/free" || path == "/render";
-}
 
 nlohmann::json parse_json_object(std::string_view body) {
   nlohmann::json j;
@@ -176,8 +150,9 @@ bool attach_request_id(serve_detail::ServerCore& s, const httplib::Request& req,
 }
 
 bool authorize(const serve_detail::ServerCore& s, const httplib::Request& req, httplib::Response& res, std::string_view path) {
-  if (s.backend.api_key.empty() || !route_needs_auth(path)) return true;
-  if (keys_match(presented_key(req.get_header_value("x-api-key"), req.get_header_value("Authorization")), s.backend.api_key))
+  if (s.backend.api_key.empty() || !auth::route_needs_key(path)) return true;
+  if (auth::keys_match(auth::presented_key(req.get_header_value("x-api-key"), req.get_header_value("Authorization")),
+                       s.backend.api_key))
     return true;
   res.set_header("WWW-Authenticate", "Bearer");
   send_json(res, 401, openai_error(401, "missing or invalid API key", std::nullopt, "invalid_api_key"));
