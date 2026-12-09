@@ -91,4 +91,9 @@ void geglu_tanh(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat1
                 cudaStream_t stream);
 void swiglu(const __nv_bfloat16* gate_up, __nv_bfloat16* out, int rows, int cols, cudaStream_t stream);
 
+std::size_t group_norm_workspace_bytes(int frames, int hw, int groups) noexcept;
+void group_norm_bf16(const __nv_bfloat16* x, const float* weight, const float* bias, __nv_bfloat16* out,
+                     void* workspace, int frames, int hw, int channels, int groups, float eps, bool silu,
+                     cudaStream_t stream);
+
 }

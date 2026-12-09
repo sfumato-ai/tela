@@ -191,7 +191,24 @@ std::vector<std::uint8_t> fit_sheet(const std::uint8_t* rgb, int width, int heig
   check_dims(width, height, w, h, "sheet");
   const LanczosPlan plan = make_lanczos_plan(width, height, w, h);
   std::vector<std::uint8_t> out(std::size_t(h) * w * k_rgb_channels), mid;
-  lanczos_into(rgb, plan, out.data(), mid,  true);
+  lanczos_into(rgb, plan, out.data(), mid, true);
+  return out;
+}
+
+std::vector<std::uint8_t> fit_frames(const std::uint8_t* frames, int count, int width, int height, int w, int h) {
+  if (count <= 0) throw std::invalid_argument("vae fit: frame count must be positive");
+  check_dims(width, height, w, h, "frames");
+  const std::size_t in_stride = std::size_t(height) * width * k_rgb_channels;
+  const std::size_t out_stride = std::size_t(h) * w * k_rgb_channels;
+  if (width == w && height == h) return std::vector<std::uint8_t>(frames, frames + std::size_t(count) * out_stride);
+  const LanczosPlan plan = make_lanczos_plan(width, height, w, h);
+  std::vector<std::uint8_t> out(std::size_t(count) * out_stride);
+  const bool parallel_rows = (count == 1);
+  parallel_for(count, [&](int f) {
+    std::vector<std::uint8_t> mid;
+    lanczos_into(frames + std::size_t(f) * in_stride, plan, out.data() + std::size_t(f) * out_stride, mid,
+                 parallel_rows);
+  });
   return out;
 }
 

@@ -418,6 +418,33 @@ tela render --preset viggle-remake \
   --ref edit_source.mp4 --ref edit_ref1.png --ref edit_ref2.png --pins 12,190 --frames 226 --seed 0 \
   --prompt @prompt_edit_remove_turbines.txt -o remake_edit.mp4
 
+# 10d. Native SeedVR2 2D Image & 3D Video Upscaling (ONE unified --upscaler flag; -i/--input aliases --ref)
+# Standalone 2D still or 3D video (preserves native FPS and original audio track untouched):
+tela render -i clip.mp4 --upscaler seedvr2:x2 -o clip_2x.mp4
+tela render -i face.png --upscaler seedvr2:x2 -o face_2x.png
+
+# SeedVR2 7B Sharp: native BF16 or on-the-fly ConvRot-256 INT8 (:quant=int8 or --quant dit=int8):
+tela render -i clip.mp4 --upscaler seedvr2-7b:x2:quant=int8 -o clip_7b_int8_2x.mp4
+tela render -i clip.mp4 --upscaler seedvr2-7b:x2 -o clip_7b_bf16_2x.mp4
+
+# Chained generator + upscaler with hard stage deload down to --vram-budget 3gb:
+tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --vram-budget 3gb \
+  --ref face.png --frames 73 --prompt @prompt.txt \
+  --upscaler seedvr2:x2 -o final_2x.mp4
+
+# SeedVR2 modifiers (all optional):
+#   :x<scale>               output scale factor (default x2)
+#   :vae=<path>             explicit EMA VAE path (auto-discovered in vae/ by default)
+#   :quant=auto|int8|bf16   on-the-fly ConvRot-256 INT8 or native BF16
+#   :color-fix=lab|wavelet|adain|off  (default lab)
+#   :batch=<4n+1>           temporal chunk size in frames (0 = auto)
+#   :overlap=<n>            temporal latent overlap frames (default 2)
+#   :tile=<px>              VAE spatial tile size (0 = auto)
+#   :tile-overlap=<px>      VAE spatial tile overlap (default 64)
+#   :noise=<f>              initial noise scale (default 1.0)
+#   :seed=<n>               override upscaler seed
+
 # 11a. Build a Reusable RefMod (bare -o name saves to $TELA_MODELS/refmods/dama.safetensors)
 tela refmod \
   --ref face.png:1mp --concept character --retention fully_preserved \

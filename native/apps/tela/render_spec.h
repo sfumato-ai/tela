@@ -115,6 +115,7 @@ struct MediaResolver {
 struct ServeOptionPolicy {
   std::vector<std::string> global_options, startup_family_options, default_preset_options;
   std::string startup_checkpoint, startup_family;
+  bool startup_is_upscaler = false;
 };
 
 namespace base64 {
@@ -137,9 +138,7 @@ inline bool read_integer(std::string_view text, T& out) {
 
 std::uint64_t random_seed();
 std::int64_t unix_now() noexcept;
-inline std::filesystem::path path_from_utf8(std::string_view s) {
-  return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(s.data()), s.size()));
-}
+using parse::path_from_utf8;
 struct AudioSpec {
   bool is_mode = false;
   std::string path;
@@ -166,8 +165,8 @@ h3_inputs build_inputs(const std::vector<h3_video>& guides, const std::vector<h3
                        const std::vector<h3_audio_ref>& audios, const std::string& prompt, int width, int height,
                        int frames, std::uint64_t seed, const std::string& prompt_neg = {}, float cfg_scale = 0.0f);
 RefBundle parse_refs(const std::vector<std::string>& refs);
-LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames);
-LoadedRefs load_render_refs(const RefBundle& refs, int frames);
+LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_target_fps = 24.0);
+LoadedRefs load_render_refs(const RefBundle& refs, int frames, double clip_target_fps = 24.0);
 void check_audio_ref_mode(std::size_t audio_ref_count, std::span<const std::string> opts);
 void check_refs_exist(const RefBundle& refs, const std::string& prefix = {});
 

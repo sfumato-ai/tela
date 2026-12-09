@@ -18,7 +18,7 @@ namespace h3::cli {
 
 inline std::string usage_text() {
   return
-      "usage: tela render [--ref <path>[:<size>][:w<range>] ...] [--refmod <name|path>[:strength[:copies]] ...] [--shots <@storyboard.json>]\n"
+      "usage: tela render [-i|--input <path>] [--ref <path>[:<size>][:w<range>] ...] [--refmod <name|path>[:strength[:copies]] ...] [--shots <@storyboard.json>]\n"
       "                   [--first-frame <path>] [--last-frame <path>] --prompt <text|@file> [--prompt-neg <text|@file>]\n"
       "                   [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n>] [--seed <n|-1>]\n"
       "                   [--sampler <lcm|euler|piflow|res_multistep|res_2s|er_sde|euler_ancestral|dpmpp_2m|dpmpp_2m_sde|dpmpp_3m_sde>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"
@@ -28,6 +28,7 @@ inline std::string usage_text() {
       "                   [--preset <name|path>] [--remake [on|off]] [--pins <\"\"|f0,none,...>] [--keyframe-until <0..1>]\n"
       "                   [--canvas <image|video|latent.safetensors>] [--mask <path>[:invert|:grow=<px>|:feather=<px>]] [--denoise <0..1>] [--diff-diffusion auto|on|off] [--facefix]\n"
       "                   [--cuda-graph off|on|auto] [--swiglu-quant on|off] [--capture-hessians <dir>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p]\n"
+      "                   [--upscaler <name|path|off>[:x<scale>][:vae=<path>][:quant=int8|bf16][:color-fix=lab|wavelet|adain|off][:batch=<4k+1>][:overlap=<n>][:tile=<px>][:tile-overlap=<px>][:noise=<f>][:seed=<n>]]\n"
       "                   [-o out.mp4|out.png|folder/] [--name <template>]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela refmod --ref <path>[:<size>] ... -o <name|path> [--name <label>] [--mask <path>] [--concept <type>] [--description <text>] [--retention <0..1|preset>] [--dtype f32|f16|bf16] [--models <dir>] [--device <n>]\n"
@@ -76,10 +77,13 @@ struct FlagCursor {
   bool short_o = true;
 
   bool done() const { return i >= args.size(); }
-  bool peek() const { return i < args.size() && !args[i].starts_with("--") && (!short_o || args[i] != "-o"); }
+  bool peek() const {
+    return i < args.size() && !args[i].starts_with("--") && (!short_o || (args[i] != "-o" && args[i] != "-i"));
+  }
   std::pair<std::string, std::optional<std::string>> next() {
     std::string raw = args[i++];
     if (short_o && raw == "-o") return {"output", std::nullopt};
+    if (short_o && raw == "-i") return {"input", std::nullopt};
     if (!raw.starts_with("--") || raw.size() == 2) usage("unexpected " + raw);
     raw.erase(0, 2);
     if (const std::size_t eq = raw.find('='); eq != std::string::npos) return {raw.substr(0, eq), raw.substr(eq + 1)};

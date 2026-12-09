@@ -526,35 +526,43 @@ void check_file(const fs::path& file, const char* what) {
 }
 
 Clip read_clip(const fs::path& video, int max_frames, double target_fps) {
-  if (!std::isfinite(target_fps) || target_fps <= 0.0) fail("target_fps must be positive and finite");
+  if (!std::isfinite(target_fps) || target_fps < 0.0) fail("target_fps must be finite and non-negative");
   const ClipProbe info = probe_clip(video);
+  const bool keep_native_fps = (target_fps == 0.0);
+  const double eff_fps = keep_native_fps ? info.fps : target_fps;
   Clip clip;
   clip.width = info.width;
   clip.height = info.height;
-  clip.fps = target_fps;
+  clip.fps = eff_fps;
 
   std::future<std::vector<float>> audio_fut;
   if (info.has_audio) {
     audio_fut = std::async(std::launch::async, [&] { return read_stereo_pcm(video); });
   }
-  const int src_limit = max_frames > 0 ? int(std::ceil(max_frames * info.fps / target_fps)) + 2 : 0;
+  const int src_limit =
+      max_frames > 0 ? (keep_native_fps ? max_frames : int(std::ceil(max_frames * info.fps / eff_fps)) + 2) : 0;
   int source_frames = 0;
   std::vector<std::uint8_t> source = read_rgb(video, clip.width, clip.height, &source_frames, src_limit);
-  std::vector<int> picked = pick_frames(source_frames, info.fps, target_fps);
-  if (max_frames > 0 && int(picked.size()) > max_frames) picked.resize(static_cast<std::size_t>(max_frames));
-  bool is_identity = int(picked.size()) == source_frames;
-  for (int k = 0; is_identity && k < source_frames; ++k)
-    if (picked[k] != k) is_identity = false;
-  if (is_identity) {
+  if (keep_native_fps) {
     clip.frames = std::move(source);
     clip.count = source_frames;
   } else {
-    const std::size_t frame_bytes = std::size_t(clip.width) * clip.height * 3;
-    clip.frames.reserve(picked.size() * frame_bytes);
-    for (const int i : picked) {
-      clip.frames.insert(clip.frames.end(), source.begin() + std::size_t(i) * frame_bytes,
-                         source.begin() + std::size_t(i + 1) * frame_bytes);
-      ++clip.count;
+    std::vector<int> picked = pick_frames(source_frames, info.fps, eff_fps);
+    if (max_frames > 0 && int(picked.size()) > max_frames) picked.resize(static_cast<std::size_t>(max_frames));
+    bool is_identity = int(picked.size()) == source_frames;
+    for (int k = 0; is_identity && k < source_frames; ++k)
+      if (picked[k] != k) is_identity = false;
+    if (is_identity) {
+      clip.frames = std::move(source);
+      clip.count = source_frames;
+    } else {
+      const std::size_t frame_bytes = std::size_t(clip.width) * clip.height * 3;
+      clip.frames.reserve(picked.size() * frame_bytes);
+      for (const int i : picked) {
+        clip.frames.insert(clip.frames.end(), source.begin() + std::size_t(i) * frame_bytes,
+                           source.begin() + std::size_t(i + 1) * frame_bytes);
+        ++clip.count;
+      }
     }
   }
   if (info.has_audio) {

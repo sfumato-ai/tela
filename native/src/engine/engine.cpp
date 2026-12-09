@@ -3,15 +3,20 @@
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/duty.h"
+#include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
+#include "core/spill_file.h"
 #include "engine/media.h"
 #include "gpu/profile.h"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -38,12 +43,17 @@ Options parse_with_auto_preset(const char* const* pairs, int count, const Option
     }
   }
   bool has_preset_or_ckpt = (!has_reset && !base.checkpoint.empty());
-  for (int i = scan_from; !has_preset_or_ckpt && i < count; ++i) {
-    const std::string_view p(pairs[i]), k = p.substr(0, p.find('='));
+  bool has_active_upscaler = (!has_reset && base.upscaler.has_value());
+  for (int i = scan_from; i < count; ++i) {
+    const auto [k, v, has_eq] = parse::split_pair(pairs[i], true);
     if (k == "preset" || k == "checkpoint") has_preset_or_ckpt = true;
+    if (k == "upscaler" && has_eq) {
+      const std::string low = parse::ascii_lower(v);
+      has_active_upscaler = (low != "off" && low != "none" && !low.empty());
+    }
   }
   std::string auto_preset;
-  if (allow_auto_preset && !has_preset_or_ckpt) {
+  if (allow_auto_preset && !has_preset_or_ckpt && !has_active_upscaler) {
     if (const fs::path p = find_default_preset(os::executable_dir()); !p.empty())
       auto_preset = "preset=" + p.string();
   }
@@ -141,15 +151,108 @@ void teardown_pipeline(Pipeline* pipe, cudaStream_t stream) noexcept {
 }
 
 void commit_engine_state(h3_engine& e, const Family* fam, std::unique_ptr<Pipeline> pipe, Options next,
-                         const gpu::Profile& profile) {
+                         const gpu::Profile& profile, const Family* up_fam, ModelSpec up_spec, Options up_opts,
+                         bool standalone_up) {
   if (pipe) e.pipeline = std::move(pipe);
   e.family = fam;
   e.options = std::move(next);
   e.profile = profile;
+  e.upscaler_family = up_fam;
+  e.upscaler_spec = up_spec;
+  e.upscaler_options = std::move(up_opts);
   e.last_meta = e.pipeline->meta();
   const ModelSpec ms = e.pipeline->spec();
   e.last_spec = {ms.default_fps, ms.latent_channels, 0, 0, 0, ms.family ? ms.family : ""};
   e.is_ready = true;
+  e.needs_reconfigure = false;
+  e.standalone_upscaler = standalone_up;
+}
+
+struct ResolvedUpscaler {
+  const Family* family = nullptr;
+  ModelSpec spec{};
+  Options options;
+  std::uint64_t total_bytes = 0;
+};
+
+Options make_upscaler_options(const Options& base, const fs::path& ckpt) {
+  Options up_opts;
+  up_opts.checkpoint = ckpt;
+  up_opts.models = base.models;
+  up_opts.has_explicit_models = base.has_explicit_models;
+  up_opts.device = base.device;
+  up_opts.vram_budget_bytes = base.vram_budget_bytes;
+  up_opts.has_explicit_vram_budget = base.has_explicit_vram_budget;
+  up_opts.ram_budget_bytes = base.ram_budget_bytes;
+  up_opts.has_explicit_ram_budget = base.has_explicit_ram_budget;
+  up_opts.spill_dir = base.spill_dir;
+  up_opts.has_explicit_spill_dir = base.has_explicit_spill_dir;
+  up_opts.gpu_limit = base.gpu_limit;
+  up_opts.has_explicit_gpu_limit = base.has_explicit_gpu_limit;
+  up_opts.is_oneshot = true;
+  up_opts.cuda_graph = base.cuda_graph;
+  up_opts.upscaler = base.upscaler;
+  return up_opts;
+}
+
+ResolvedUpscaler resolve_and_validate_upscaler(const Options& base, const ModelSpec& primary_spec) {
+  ResolvedUpscaler out;
+  if (!base.upscaler) return out;
+  if (primary_spec.is_upscaler)
+    throw parse::ValidationError("upscaler: cannot combine --upscaler with a primary upscaler checkpoint", "upscaler");
+
+  const auto roots = parse::model_search_roots(base.has_explicit_models ? base.models : fs::path{});
+  const fs::path ckpt = resolve_upscaler_path(base.upscaler->checkpoint, roots);
+  check_file(ckpt, "upscaler");
+  const auto probed = probe_model(ckpt);
+  if (!probed || !probed->family)
+    throw parse::ValidationError(ckpt.string() + ": unrecognized --upscaler checkpoint", "upscaler");
+  if (!probed->spec.is_upscaler)
+    throw parse::ValidationError(ckpt.string() + ": checkpoint is not an upscaler model", "upscaler");
+
+  Options up_opts = make_upscaler_options(base, ckpt);
+  if (probed->family->validate) probed->family->validate(up_opts);
+  out.family = probed->family;
+  out.spec = probed->spec;
+  out.options = std::move(up_opts);
+  out.total_bytes = probed->total_bytes;
+  return out;
+}
+
+struct StageTransfer {
+  std::vector<std::uint8_t> frames;
+  std::shared_ptr<SpillSession> spill_session;
+  SpillRange spilled_frames;
+  int frame_count = 0;
+  int width = 0;
+  int height = 0;
+  float fps = 0.f;
+  std::vector<float> audio;
+  int audio_rate = 0;
+  double encode_ms = 0.0;
+  double pack_ms = 0.0;
+  double sample_ms = 0.0;
+  double decode_ms = 0.0;
+  double restore_ms = 0.0;
+  std::vector<double> step_ms;
+  std::size_t peak_bytes = 0;
+
+  void materialize_frames() {
+    if (!frames.empty() || spilled_frames.bytes == 0 || !spilled_frames.file) return;
+    frames.resize(spilled_frames.bytes);
+    spilled_frames.file->read_cached(spilled_frames.file_offset, frames.data(), spilled_frames.bytes);
+    spilled_frames = {};
+    spill_session.reset();
+  }
+};
+
+void validate_upscaler_dimensionality(int frames, const ModelSpec& up_spec) {
+  if (frames <= 1 && !up_spec.supports_image)
+    throw parse::ValidationError("upscaler: 3D video upscaler requires multi-frame video output (frames > 1)",
+                                 "upscaler");
+  if (frames > 1 && !up_spec.supports_video)
+    throw parse::ValidationError("upscaler: 2D image upscaler requires single-frame image output (frames == 1)",
+                                 "upscaler");
 }
 
 void rethrow_if_extra_invalid(const Options& next) {
@@ -253,6 +356,38 @@ const Family* probe_family_path(const fs::path& path) {
   return probed ? probed->family : nullptr;
 }
 
+fs::path resolve_upscaler_path(const fs::path& spec, std::span<const parse::ModelRoot> roots) {
+  if (spec.empty()) throw parse::ValidationError("upscaler: checkpoint is empty", "upscaler");
+  if (!parse::is_bare_filename(spec)) return spec;
+  std::error_code ec;
+  for (const char* folder : {"diffusion_models", "upscale_models"}) {
+    for (const parse::ModelRoot& rt : roots) {
+      if (rt.dir.empty()) continue;
+      const fs::path cand = rt.dir / folder / spec;
+      if (fs::exists(cand, ec) && !ec) {
+        log("model", "upscaler=" + cand.string() + " [" + (rt.source ? rt.source : "") + "]");
+        return cand;
+      }
+      if (!spec.has_extension()) {
+        const fs::path with_ext = rt.dir / folder / (spec.string() + ".safetensors");
+        if (fs::exists(with_ext, ec) && !ec) {
+          log("model", "upscaler=" + with_ext.string() + " [" + (rt.source ? rt.source : "") + "]");
+          return with_ext;
+        }
+      }
+    }
+  }
+  const std::string alias = spec.string();
+  for (const Family& f : families()) {
+    if (!f.resolve_alias) continue;
+    if (const fs::path hit = f.resolve_alias(alias, roots); !hit.empty()) {
+      log("model", "upscaler=" + hit.string() + " [alias:" + alias + "]");
+      return hit;
+    }
+  }
+  return parse::resolve_model(spec, "diffusion_models", roots, "upscaler");
+}
+
 RenderMeta render_meta(const h3_engine* e) {
   if (!e) return {};
   return e->last_meta;
@@ -275,23 +410,64 @@ h3_engine* open(const char* const* options, int count, h3_progress_fn fn, void* 
 void set(h3_engine& e, const char* const* options, int count) {
   Options next = parse_with_auto_preset(options, count, e.options, true);
   RamBudgetGuard ram_guard(next, &e.options, !e.is_ready);
-  try {
-    const fs::path raw_ckpt = next.checkpoint;
-    next.checkpoint = resolve_checkpoint(next, e.family);
-    sync_resolved_checkpoint(next, raw_ckpt);
-    check_file(next.checkpoint, "checkpoint");
-  } catch (...) {
-    if (!e.family) rethrow_if_extra_invalid(next);
-    throw;
+  bool ckpt_passed = false;
+  for (int i = 0; i < count; ++i) {
+    const std::string k = parse::split_pair(options[i], true).key;
+    if (k == "reset") ckpt_passed = false;
+    else if (k == "checkpoint" || k == "preset") ckpt_passed = true;
+  }
+  if (e.standalone_upscaler && !ckpt_passed && !next.has_reset && next.upscaler.has_value()) next.checkpoint.clear();
+  const bool explicit_checkpoint = !next.checkpoint.empty();
+  const bool standalone_upscaler = !explicit_checkpoint && next.upscaler.has_value();
+
+  const Family* target = nullptr;
+  ModelSpec primary_spec{};
+  ResolvedUpscaler resolved_up;
+
+  if (standalone_upscaler) {
+    const auto roots = parse::model_search_roots(next.has_explicit_models ? next.models : fs::path{});
+    const fs::path ckpt = resolve_upscaler_path(next.upscaler->checkpoint, roots);
+    check_file(ckpt, "upscaler");
+    const auto probed = probe_model(ckpt);
+    if (!probed || !probed->family)
+      throw parse::ValidationError(ckpt.string() + ": unrecognized --upscaler checkpoint", "upscaler");
+    if (!probed->spec.is_upscaler)
+      throw parse::ValidationError(ckpt.string() + ": checkpoint is not an upscaler model", "upscaler");
+    next.checkpoint = ckpt;
+    target = probed->family;
+    primary_spec = probed->spec;
+    if (target->validate) target->validate(next);
+  } else {
+    try {
+      const fs::path raw_ckpt = next.checkpoint;
+      next.checkpoint = resolve_checkpoint(next, e.family);
+      sync_resolved_checkpoint(next, raw_ckpt);
+      check_file(next.checkpoint, "checkpoint");
+    } catch (...) {
+      if (!e.family) rethrow_if_extra_invalid(next);
+      throw;
+    }
+
+    const auto primary_probed = probe_model(next.checkpoint);
+    target = primary_probed ? primary_probed->family : probe_family_or_throw(next.checkpoint);
+    if (!target)
+      throw std::runtime_error(next.checkpoint.string() +
+                               ": unrecognized model checkpoint (no registered family matched)");
+    primary_spec = primary_probed ? primary_probed->spec : ModelSpec{};
+    if (explicit_checkpoint && primary_spec.is_upscaler) {
+      const std::string stem = next.checkpoint.stem().string();
+      throw parse::ValidationError(
+          next.checkpoint.filename().string() + " is an upscaler — use --upscaler " + stem + ":x2 --ref <input>",
+          "checkpoint");
+    }
+    if (target->validate) target->validate(next);
+    resolved_up = resolve_and_validate_upscaler(next, primary_spec);
   }
 
-  const Family* target = probe_family_or_throw(next.checkpoint);
-  if (!target)
-    throw std::runtime_error(next.checkpoint.string() + ": unrecognized model checkpoint (no registered family matched)");
-  if (target->validate) target->validate(next);
-
   const bool device_changed = !e.stream || (next.device != e.options.device);
-  if (device_changed) require_free_vram(next.device);
+  const std::uint64_t min_free_mib =
+      next.vram_budget_bytes > 0 ? std::clamp<std::uint64_t>(next.vram_budget_bytes >> 20, 1024, 4096) : 4096;
+  if (device_changed) require_free_vram(next.device, min_free_mib);
   select_device(next.device);
   const gpu::Profile profile = pick_profile(gpu::read(next.device), next);
 
@@ -304,13 +480,17 @@ void set(h3_engine& e, const char* const* options, int count) {
       recreate_stream_on_device(e, next.device);
       e.options.device = next.device;
     }
+    e.pipeline->set_cancel_flag(&e.cancelled);
     try {
       e.pipeline->configure(next, profile, e.stream, e.progress_fn, e.progress_ctx);
     } catch (...) {
+      e.pipeline->set_cancel_flag(nullptr);
       if (device_changed) e.is_ready = false;
       throw;
     }
-    commit_engine_state(e, target, nullptr, std::move(next), profile);
+    e.pipeline->set_cancel_flag(nullptr);
+    commit_engine_state(e, target, nullptr, std::move(next), profile, resolved_up.family, resolved_up.spec,
+                        std::move(resolved_up.options), standalone_upscaler);
     ram_guard.commit();
     return;
   }
@@ -320,10 +500,15 @@ void set(h3_engine& e, const char* const* options, int count) {
     teardown_pipeline(e.pipeline.get(), e.stream);
     e.pipeline.reset();
     e.family = nullptr;
+    e.upscaler_family = nullptr;
+    e.upscaler_spec = {};
+    e.upscaler_options = {};
     e.last_result = {};
     e.last_meta = {};
     e.last_spec = {};
     e.is_ready = false;
+    e.needs_reconfigure = false;
+    e.standalone_upscaler = false;
   }
 
   if (device_changed) {
@@ -334,16 +519,20 @@ void set(h3_engine& e, const char* const* options, int count) {
   }
 
   auto next_pipe = target->create();
+  next_pipe->set_cancel_flag(&e.cancelled);
   try {
     next_pipe->configure(next, profile, e.stream, e.progress_fn, e.progress_ctx);
   } catch (...) {
+    next_pipe->set_cancel_flag(nullptr);
     teardown_pipeline(next_pipe.get(), e.stream);
     e.pipeline.reset();
     e.family = nullptr;
     e.is_ready = false;
     throw;
   }
-  commit_engine_state(e, target, std::move(next_pipe), std::move(next), profile);
+  next_pipe->set_cancel_flag(nullptr);
+  commit_engine_state(e, target, std::move(next_pipe), std::move(next), profile, resolved_up.family, resolved_up.spec,
+                      std::move(resolved_up.options), standalone_upscaler);
   ram_guard.commit();
 }
 
@@ -352,6 +541,15 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
     throw std::runtime_error("the engine has no weights loaded: the last h3_set failed, set valid options again");
   CUDA_CHECK(cudaSetDevice(e.options.device));
   out = {};
+  if (e.upscaler_family && in.frames > 0) {
+    validate_upscaler_dimensionality(in.frames, e.upscaler_spec);
+  }
+  if (e.needs_reconfigure) {
+    e.pipeline->set_cancel_flag(&e.cancelled);
+    e.pipeline->configure(e.options, e.profile, e.stream, e.progress_fn, e.progress_ctx);
+    e.pipeline->set_cancel_flag(nullptr);
+    e.needs_reconfigure = false;
+  }
   perf::state().reset();
   perf::state().gpu_limit = e.options.gpu_limit;
   gpu::DutyScope duty_scope(e.options.gpu_limit);
@@ -361,13 +559,130 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   struct CancelReset {
     h3_engine& eng;
     ~CancelReset() noexcept {
-      eng.pipeline->set_cancel_flag(nullptr);
+      if (eng.pipeline) eng.pipeline->set_cancel_flag(nullptr);
       eng.cancelled.store(false, std::memory_order_release);
     }
   } cancel_reset{e};
-  e.last_result = e.pipeline->render(in, e.stream, e.progress_fn, e.progress_ctx);
-  e.last_meta = e.pipeline->meta();
+
+  RenderResult base = e.pipeline->render(in, e.stream, e.progress_fn, e.progress_ctx);
+  const RenderMeta base_meta = e.pipeline->meta();
   const ModelSpec ms = e.pipeline->spec();
+  if (ms.is_upscaler) {
+    if (base.audio.empty() && in.audio && in.audio_samples > 0 && in.audio_channels == 2 && in.audio_rate > 0) {
+      base.audio.assign(in.audio, in.audio + std::size_t(in.audio_samples) * 2);
+      base.audio_rate = in.audio_rate;
+    }
+    if (base.fps <= 0.f && in.guide_fps > 0.f) base.fps = in.guide_fps;
+  }
+
+  if (e.upscaler_family) {
+    validate_upscaler_dimensionality(base.frame_count, e.upscaler_spec);
+
+    StageTransfer xfer;
+    xfer.frames = std::move(base.frames);
+    xfer.frame_count = base.frame_count;
+    xfer.width = base.width;
+    xfer.height = base.height;
+    xfer.fps = base.fps;
+    xfer.audio = std::move(base.audio);
+    xfer.audio_rate = base.audio_rate;
+    xfer.encode_ms = base.encode_ms;
+    xfer.pack_ms = base.pack_ms;
+    xfer.sample_ms = base.sample_ms;
+    xfer.decode_ms = base.decode_ms;
+    xfer.restore_ms = base.restore_ms;
+    xfer.step_ms = std::move(base.step_ms);
+    xfer.peak_bytes = base.peak_bytes;
+    base = {};
+
+    const std::size_t avail_host = os::host_mem_info().effective_available_bytes();
+    if (!xfer.frames.empty() && avail_host > 0 && xfer.frames.size() > avail_host / 4) {
+      const fs::path spill_root =
+          e.options.has_explicit_spill_dir ? e.options.spill_dir : parse::default_spill_dir();
+      xfer.spill_session = SpillSession::open(spill_root, xfer.frames.size() + (std::size_t(64) << 20));
+      xfer.spilled_frames = xfer.spill_session->write_host(
+          reinterpret_cast<const std::byte*>(xfer.frames.data()), xfer.frames.size());
+      std::vector<std::uint8_t>().swap(xfer.frames);
+      perf::state().note("seedvr2_stage_spilled", "StageTransfer frames spilled to disk to stay under host RAM cap");
+    }
+
+    std::size_t free_before = 0, total_vram = 0;
+    const bool has_before = (cudaMemGetInfo(&free_before, &total_vram) == cudaSuccess);
+
+    constexpr std::size_t k_min_warm_host_ram_bytes = std::size_t(8) << 30;
+    const bool hard_deload =
+        e.options.is_oneshot || e.options.vram_budget_bytes > 0 || avail_host < k_min_warm_host_ram_bytes;
+    if (hard_deload) {
+      e.pipeline->release_vram(e.stream);
+      e.needs_reconfigure = true;
+    } else {
+      e.pipeline->free_vram(e.stream);
+    }
+    gpu::sync_setup(e.stream);
+
+    std::size_t free_after = 0;
+    if (has_before && cudaMemGetInfo(&free_after, &total_vram) == cudaSuccess) {
+      const std::size_t freed_mib = (free_after > free_before) ? ((free_after - free_before) >> 20) : 0;
+      log("upscaler",
+          std::format("deloaded base generator ({}): upscaler_deload_base_mib={} free_vram_mib={}",
+                      hard_deload ? "release_vram" : "free_vram", freed_mib, free_after >> 20));
+    }
+
+    if (e.cancelled.load(std::memory_order_acquire)) throw std::runtime_error("cancelled");
+
+    auto up = e.upscaler_family->create();
+    up->set_cancel_flag(&e.cancelled);
+    const int dev = e.options.device;
+    ScopeGuard up_guard([&] {
+      gpu::NothrowDeviceGuard dg(dev);
+      up->set_cancel_flag(nullptr);
+      up->release_vram(e.stream);
+      gpu::drain_teardown(e.stream);
+    });
+    up->configure(e.upscaler_options, e.profile, e.stream, e.progress_fn, e.progress_ctx);
+
+    xfer.materialize_frames();
+    h3_inputs up_in{};
+    up_in.width = 0;
+    up_in.height = 0;
+    up_in.seed = in.seed;
+    if (xfer.frame_count <= 1) {
+      up_in.sheet = xfer.frames.data();
+      up_in.sheet_width = xfer.width;
+      up_in.sheet_height = xfer.height;
+    } else {
+      up_in.guide = xfer.frames.data();
+      up_in.guide_frames = xfer.frame_count;
+      up_in.guide_width = xfer.width;
+      up_in.guide_height = xfer.height;
+      up_in.guide_fps = xfer.fps;
+    }
+
+    RenderResult hr = up->render(up_in, e.stream, e.progress_fn, e.progress_ctx);
+    hr.audio = std::move(xfer.audio);
+    hr.audio_rate = xfer.audio_rate;
+    if (hr.fps <= 0.f) hr.fps = xfer.fps;
+    hr.latent.clear();
+    hr.latent_c = 0;
+    hr.latent_t = 0;
+    hr.latent_h = 0;
+    hr.latent_w = 0;
+    hr.encode_ms += xfer.encode_ms;
+    hr.pack_ms += xfer.pack_ms;
+    hr.sample_ms += xfer.sample_ms;
+    hr.decode_ms += xfer.decode_ms;
+    hr.restore_ms += xfer.restore_ms;
+    hr.peak_bytes = std::max(xfer.peak_bytes, hr.peak_bytes);
+    if (!xfer.step_ms.empty()) {
+      xfer.step_ms.insert(xfer.step_ms.end(), hr.step_ms.begin(), hr.step_ms.end());
+      hr.step_ms = std::move(xfer.step_ms);
+    }
+    e.last_result = std::move(hr);
+  } else {
+    e.last_result = std::move(base);
+  }
+
+  e.last_meta = base_meta;
   e.last_spec = {
       e.last_result.fps > 0.f ? e.last_result.fps : ms.default_fps,
       e.last_result.latent_c > 0 ? e.last_result.latent_c : ms.latent_channels,

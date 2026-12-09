@@ -34,6 +34,7 @@ struct OptionDef {
   const char* model_subdir = nullptr;
   bool repeatable = false;
   bool allow_at_file = false;
+  bool allow_colon_suffix = false;
 };
 
 struct ModelSpec {
@@ -44,6 +45,9 @@ struct ModelSpec {
   float default_fps = 0.f;
   bool supports_video = false;
   bool supports_audio = false;
+  bool requires_prompt = true;
+  bool is_upscaler = false;
+  bool supports_image = true;
 };
 
 struct ProbedModel {
@@ -106,12 +110,15 @@ struct Family {
   std::unique_ptr<Pipeline> (*create)() = nullptr;
   void (*quantize)(const Options& opts, const std::filesystem::path& out, cudaStream_t stream,
                    h3_progress_fn fn, void* ctx) = nullptr;
+  std::filesystem::path (*resolve_alias)(std::string_view alias, std::span<const parse::ModelRoot> roots) = nullptr;
 };
 
 std::span<const Family> families();
 const Family* probe_family(const Safetensors& ckpt);
 const Family* probe_family_path(const std::filesystem::path& path);
 std::optional<ProbedModel> probe_model(const std::filesystem::path& path);
+std::filesystem::path resolve_upscaler_path(const std::filesystem::path& spec,
+                                            std::span<const parse::ModelRoot> roots);
 bool codec_gazer_available();
 
 }

@@ -16,6 +16,7 @@ Always read **both** your model's prompting guide (`models/<model>.md`) and its 
 | Model family | Prompting & model guide | Tasks folder |
 |---|---|---|
 | **MiniMax-H3** | [`models/minimax-h3.md`](models/minimax-h3.md) | [`tasks/minimax-h3/`](tasks/minimax-h3/) (`t2i`, `i2i`, `t2v`, `i2v`, `ref2v`, `v2v-edit`, `long-video`, `refmod`) |
+| **SeedVR2** (2D/3D Upscaler) | Unified `--upscaler seedvr2[:x2]` / `seedvr2-7b[:x2][:quant=int8]` | Standalone (`-i clip.mp4 --upscaler seedvr2:x2 -o out.mp4`) or chained after any generator |
 
 ## Engine-wide tasks
 
@@ -41,7 +42,8 @@ Universal `tela render` flags:
 |---|---|
 | `--checkpoint <file>` / `--preset <name>` | Select a diffusion checkpoint or named preset |
 | `--lora <file[:strength[:fold\|branch\|ref]]\|none>` | Load LoRA (repeatable); `:fold` on INT8/BF16, `:branch` on INT4/NVFP4, `:ref` for reference-row adapters |
-| `--ref <path[:size][:w<spec>]>` | Repeatable image, video, or audio reference |
+| `-i` / `--input` / `--ref <path[:size][:w<spec>]>` | Repeatable image, video, or audio input/reference (`-i`/`--input` aliases `--ref`) |
+| `--upscaler <name\|path\|off>[:x<f>][:quant=int8\|bf16][:vae=<p>][:<k>=<v>]` | Standalone or chained 2D/3D upscaler (`seedvr2`, `seedvr2-7b`); standalone omits `--checkpoint`/`--prompt` and preserves native FPS + audio |
 | `--prompt <text\|@file>` | Prompt text or `@/abs/prompt.txt` (CLI only; HTTP endpoints take literal strings) |
 | `--size <WxH\|Xmp>` / `--frames <N>` | Output resolution (multiples of 32) and frame count (`1` for stills) |
 | `--audio <forced\|generate\|none\|path>[:<start>-<end>]` | Reuse guide audio (`forced`), synthesize audio (`generate`), mute (`none`), or attach an audio file; append `:<start>-<end>` with `s`/`ms` units for partial dialogue locks (`MiniMaxH3DialogueAudioLock` parity) keeping `[start, end)` sample-exact while regenerating ambience/SFX around it (e.g. `--audio voice.wav:0.4s-2.8s`, `--audio voice.wav:400ms-2800ms`, or `--audio forced:0.4s-2.8s` with a guide/`--canvas` video) |

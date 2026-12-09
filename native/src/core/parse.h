@@ -261,6 +261,10 @@ inline bool has_drive_prefix(std::string_view s) noexcept {
   return s.size() >= 2 && std::isalpha(static_cast<unsigned char>(s[0])) != 0 && s[1] == ':';
 }
 
+inline std::filesystem::path path_from_utf8(std::string_view s) {
+  return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+
 inline bool is_bare_filename(const std::filesystem::path& p) {
   if (p.empty() || p.is_absolute() || p.has_parent_path() || p.has_root_name()) return false;
   const std::string s = p.string();

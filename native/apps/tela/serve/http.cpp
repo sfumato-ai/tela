@@ -113,10 +113,18 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   const auto t0 = Clock::now();
   const RefBundle refs = parse_refs(job.refs);
   check_audio_ref_mode(refs.audios.size(), job.options);
-  const LoadedRefs media = load_render_refs(refs, job.frames);
 
   const std::string req_model = !job.model.empty() ? job.model : find_option_value(job.options, "checkpoint");
-  std::string resolved_ckpt = st.policy.startup_checkpoint, target_family = st.policy.startup_family;
+  const std::string job_up = find_option_value(job.options, "upscaler");
+  const std::string job_up_low = ascii_lower(job_up);
+  const bool has_job_upscaler = !job_up.empty() && job_up_low != "off" && job_up_low != "none";
+  const bool standalone_http_upscale =
+      req_model.empty() &&
+      (st.policy.startup_is_upscaler || (has_job_upscaler && job.prompt.empty() && !has_prompt_source(job.options)));
+  const LoadedRefs media = load_render_refs(refs, job.frames, standalone_http_upscale ? 0.0 : 24.0);
+
+  std::string resolved_ckpt = standalone_http_upscale ? std::string{} : st.policy.startup_checkpoint;
+  std::string target_family = standalone_http_upscale ? std::string{} : st.policy.startup_family;
   if (!req_model.empty() && ascii_lower(req_model) != "default" && ascii_lower(req_model) != "tela") {
     const fs::path ckpt_path = parse::resolve_model(req_model, "diffusion_models", st.model_roots, "checkpoint");
     resolved_ckpt = ckpt_path.string();
@@ -330,6 +338,11 @@ int serve(const ServeConfig& cfg) {
       engine::ModelSpec sp{};
       if (!st.policy.startup_checkpoint.empty()) { if (auto p = probe_cached(st.policy.startup_checkpoint)) sp = p->spec; }
       else sp = {init_spec.family ? init_spec.family : "", 0, 16, init_spec.latent_c, init_spec.fps, init_spec.fps > 0.f, false};
+      {
+        std::lock_guard<std::mutex> rlk(st.render_mu);
+        st.policy.startup_is_upscaler = sp.is_upscaler;
+        st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
+      }
       { std::lock_guard<std::mutex> lk(meta_mu); active_model = loaded_name; startup_spec = sp; }
       if (!loaded_name.empty()) server.set_default_model(loaded_name);
       server.set_ready(true);

@@ -107,11 +107,29 @@ std::string json_scalar_to_string(std::string_view param, const nlohmann::json& 
 }
 
 bool is_bare_asset_spec(std::string_view value, bool allow_colon_suffix) noexcept {
-  if (value.find("..") != std::string_view::npos || value.find('/') != std::string_view::npos ||
-      value.find('\\') != std::string_view::npos)
+  if (parse::has_drive_prefix(value) || value.find("..") != std::string_view::npos ||
+      value.find('/') != std::string_view::npos || value.find('\\') != std::string_view::npos)
     return false;
-  const std::string_view base = allow_colon_suffix ? value.substr(0, value.find(':')) : value;
-  return !base.empty() && parse::is_bare_filename(fs::path(base));
+  const std::size_t first_colon = value.find(':');
+  const std::string_view base = allow_colon_suffix ? value.substr(0, first_colon) : value;
+  if (base.empty() || !parse::is_bare_filename(fs::path(base))) return false;
+  if (allow_colon_suffix && first_colon != std::string_view::npos) {
+    std::size_t pos = first_colon + 1;
+    while (pos <= value.size()) {
+      const std::size_t next = value.find(':', pos);
+      const std::string_view tok = value.substr(pos, next == std::string_view::npos ? next : next - pos);
+      if (const std::size_t eq = tok.find('='); eq != std::string_view::npos) {
+        const std::string_view mv = tok.substr(eq + 1);
+        if (parse::has_drive_prefix(mv) || mv.find(':') != std::string_view::npos) return false;
+        if (next != std::string_view::npos && mv.size() == 1 &&
+            std::isalpha(static_cast<unsigned char>(mv[0])) != 0)
+          return false;
+      }
+      if (next == std::string_view::npos) break;
+      pos = next + 1;
+    }
+  }
+  return true;
 }
 
 fs::path extract_media_option_path(std::string_view value) {
@@ -134,11 +152,18 @@ std::optional<engine::ProbedModel> probe_in_roots(std::string_view model, std::s
   std::error_code ec;
   for (const parse::ModelRoot& rt : roots) {
     if (rt.dir.empty()) continue;
-    for (const fs::path& cand : {rt.dir / "diffusion_models" / model,
-                                 rt.dir / "diffusion_models" / (std::string(model) + ".safetensors")}) {
-      if (fs::exists(cand, ec))
-        if (auto p = probe_cached(cand)) return p;
+    for (const char* folder : {"diffusion_models", "upscale_models"}) {
+      for (const fs::path& cand : {rt.dir / folder / model,
+                                   rt.dir / folder / (std::string(model) + ".safetensors")}) {
+        if (fs::exists(cand, ec))
+          if (auto p = probe_cached(cand)) return p;
+      }
     }
+  }
+  for (const engine::Family& f : engine::families()) {
+    if (!f.resolve_alias) continue;
+    if (const fs::path hit = f.resolve_alias(model, roots); !hit.empty())
+      if (auto p = probe_cached(hit)) return p;
   }
   return std::nullopt;
 }
@@ -508,16 +533,19 @@ RefBundle parse_refs(const std::vector<std::string>& refs) {
   return out;
 }
 
-LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames) {
+LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_target_fps) {
   LoadedRefs out;
   for (const SheetRef& s : refs.sheets) out.sheets.push_back(engine::read_picture(s.path));
   out.sheet_views = make_sheet_views(out.sheets, refs.sheets);
   if (refs.guides.size() <= 1) {
-    for (const GuideRef& g : refs.guides) out.clips.push_back(engine::read_clip(g.path, max_clip_frames));
+    for (const GuideRef& g : refs.guides)
+      out.clips.push_back(engine::read_clip(g.path, max_clip_frames, clip_target_fps));
   } else {
     std::vector<std::future<engine::Clip>> futs;
     for (const GuideRef& g : refs.guides)
-      futs.push_back(std::async(std::launch::async, [p = g.path, max_clip_frames] { return engine::read_clip(p, max_clip_frames); }));
+      futs.push_back(std::async(std::launch::async, [p = g.path, max_clip_frames, clip_target_fps] {
+        return engine::read_clip(p, max_clip_frames, clip_target_fps);
+      }));
     for (auto& f : futs) out.clips.push_back(f.get());
   }
   out.guide_views = make_guide_views(out.clips, refs.guides);
@@ -526,8 +554,8 @@ LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames) {
   return out;
 }
 
-LoadedRefs load_render_refs(const RefBundle& refs, int frames) {
-  try { return load_refs(refs, frames > 0 ? frames + 32 : 0); }
+LoadedRefs load_render_refs(const RefBundle& refs, int frames, double clip_target_fps) {
+  try { return load_refs(refs, frames > 0 ? frames + 32 : 0, clip_target_fps); }
   catch (const BadRequest&) { throw; }
   catch (const std::exception& e) { throw BadRequest(e.what(), "refs"); }
 }
@@ -680,7 +708,7 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
     if (def->http == engine::HttpPolicy::deny)
       throw BadRequest("option '" + key + "' is not allowed over HTTP", param, 400, "invalid_value");
     if (def->http == engine::HttpPolicy::bare_model_id && low != "none" && low != "off" &&
-        !is_bare_asset_spec(value, def->repeatable))
+        !is_bare_asset_spec(value, def->repeatable || def->allow_colon_suffix))
       throw BadRequest("'" + param + "' must be a bare model identifier without path separators", param, 400, "invalid_value");
     if (def->http == engine::HttpPolicy::upload_only && !trusted_upload_path && low != "off" && low != "none" &&
         !(res.allow_local_paths && !value.starts_with("data:"))) {
@@ -832,12 +860,17 @@ void partition_startup_options(std::span<const std::string> engine_options, Serv
   for (std::size_t i = 0; i < engine_options.size(); ++i)
     if (parse::split_pair(engine_options[i], true).key == "reset") scan_from = i + 1;
   bool has_preset_or_ckpt = false;
+  bool has_active_upscaler = false;
   for (std::size_t i = scan_from; i < engine_options.size(); ++i) {
-    const std::string k = parse::split_pair(engine_options[i], true).key;
-    if (k == "preset" || k == "checkpoint") { has_preset_or_ckpt = true; break; }
+    const auto [k, v, has_eq] = parse::split_pair(engine_options[i], true);
+    if (k == "preset" || k == "checkpoint") has_preset_or_ckpt = true;
+    if (k == "upscaler" && has_eq) {
+      const std::string low = ascii_lower(v);
+      has_active_upscaler = (low != "off" && low != "none" && !low.empty());
+    }
   }
 
-  if (!has_preset_or_ckpt) {
+  if (!has_preset_or_ckpt && !has_active_upscaler) {
     std::error_code ec;
     const fs::path preset_path =
         !default_preset.empty()
@@ -875,13 +908,15 @@ std::vector<std::string> build_effective_options(const ServeOptionPolicy& policy
   if (!policy.startup_checkpoint.empty() && (resolved_ckpt.empty() || resolved_ckpt == policy.startup_checkpoint))
     eff.insert(eff.end(), policy.default_preset_options.begin(), policy.default_preset_options.end());
   eff.insert(eff.end(), policy.global_options.begin(), policy.global_options.end());
+  const bool suppress_startup_ckpt =
+      policy.startup_is_upscaler && !resolved_ckpt.empty() && resolved_ckpt == policy.startup_checkpoint;
   const bool has_job_ckpt = has_option_key(job_opts, "checkpoint");
-  if (!resolved_ckpt.empty() && !has_job_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
+  if (!resolved_ckpt.empty() && !has_job_ckpt && !suppress_startup_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
   if (!target_family.empty() && target_family == policy.startup_family)
     eff.insert(eff.end(), policy.startup_family_options.begin(), policy.startup_family_options.end());
   for (const std::string& o : job_opts)
     if (parse::split_pair(o, true).key != "checkpoint") eff.push_back(o);
-  if (!resolved_ckpt.empty() && has_job_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
+  if (!resolved_ckpt.empty() && has_job_ckpt && !suppress_startup_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
   return eff;
 }
 
@@ -948,25 +983,28 @@ nlohmann::json scan_diffusion_models(std::span<const parse::ModelRoot> roots, st
   std::map<std::string, Entry> by_id;
   for (const parse::ModelRoot& rt : roots) {
     if (rt.dir.empty()) continue;
-    std::error_code ec;
-    const fs::path diff_dir = rt.dir / "diffusion_models";
-    if (!fs::is_directory(diff_dir, ec)) continue;
-    for (const auto& de : fs::directory_iterator(diff_dir, ec)) {
-      if (!is_probeable_model_entry(de.path())) continue;
-      const std::string name = de.path().filename().string();
-      if (by_id.contains(name)) continue;
-      const auto probed = probe_cached(de.path());
-      if (!probed || !probed->family) continue;
-      const std::string fam = probed->spec.family ? std::string(probed->spec.family) : std::string(probed->family->name);
-      std::error_code m_ec;
-      const fs::file_time_type ft = fs::last_write_time(de.path(), m_ec);
-      const std::int64_t created = m_ec ? k_fallback_model_created
-                                        : std::chrono::time_point_cast<std::chrono::seconds>(
-                                              ft - fs::file_time_type::clock::now() + std::chrono::system_clock::now())
-                                              .time_since_epoch()
-                                              .count();
-      by_id.emplace(name, Entry{name, fam, checkpoint_format_label(name), rt.source ? rt.source : "",
-                                probed->total_bytes, created, probed->spec});
+    for (const char* folder : {"diffusion_models", "upscale_models"}) {
+      std::error_code ec;
+      const fs::path diff_dir = rt.dir / folder;
+      if (!fs::is_directory(diff_dir, ec)) continue;
+      for (const auto& de : fs::directory_iterator(diff_dir, ec)) {
+        if (!is_probeable_model_entry(de.path())) continue;
+        const std::string name = de.path().filename().string();
+        if (by_id.contains(name)) continue;
+        const auto probed = probe_cached(de.path());
+        if (!probed || !probed->family) continue;
+        const std::string fam =
+            probed->spec.family ? std::string(probed->spec.family) : std::string(probed->family->name);
+        std::error_code m_ec;
+        const fs::file_time_type ft = fs::last_write_time(de.path(), m_ec);
+        const std::int64_t created = m_ec ? k_fallback_model_created
+                                          : std::chrono::time_point_cast<std::chrono::seconds>(
+                                                ft - fs::file_time_type::clock::now() + std::chrono::system_clock::now())
+                                                .time_since_epoch()
+                                                .count();
+        by_id.emplace(name, Entry{name, fam, checkpoint_format_label(name), rt.source ? rt.source : "",
+                                  probed->total_bytes, created, probed->spec});
+      }
     }
   }
   if (!active_model.empty() && !by_id.contains(std::string(active_model)))
@@ -976,7 +1014,11 @@ nlohmann::json scan_diffusion_models(std::span<const parse::ModelRoot> roots, st
   for (const auto& [_, e] : by_id) {
     data.push_back({{"id", e.id}, {"object", "model"}, {"created", e.created}, {"owned_by", "tela"},
                     {"family", e.family}, {"format", e.format}, {"bytes", e.bytes}, {"source", e.source},
-                    {"capabilities", {{"image", true}, {"video", e.spec.supports_video}, {"audio", e.spec.supports_audio}}},
+                    {"upscaler", e.spec.is_upscaler},
+                    {"capabilities",
+                     {{"image", e.spec.supports_image},
+                      {"video", e.spec.supports_video},
+                      {"audio", e.spec.supports_audio}}},
                     {"default_fps", e.spec.default_fps}});
   }
   return {{"object", "list"}, {"data", std::move(data)}};

@@ -288,11 +288,27 @@ add_library(h3_wan_vae STATIC
   src/models/wan_vae/wan_vae_weights.cpp
   src/models/wan_vae/wan_vae_encode.cpp
   src/models/wan_vae/lightvae_decode.cpp
-  src/models/wan_vae/kernels/conv.cu
   src/models/wan_vae/kernels/ops.cu
 )
 target_link_libraries(h3_wan_vae PUBLIC h3_common)
 h3_apply_warnings(h3_wan_vae)
+
+add_library(h3_seedvr2 STATIC
+  src/models/seedvr2/options.cpp
+  src/models/seedvr2/window.cpp
+  src/models/seedvr2/dit_weights.cpp
+  src/models/seedvr2/dit.cpp
+  src/models/seedvr2/vae.cpp
+  src/models/seedvr2/vae_weights.cpp
+  src/models/seedvr2/pipeline.cpp
+  src/models/seedvr2/kernels/ops.cu
+  src/models/seedvr2/kernels/vae_ops.cu
+  src/models/seedvr2/kernels/color_fix.cu
+)
+target_link_libraries(h3_seedvr2 PUBLIC h3_engine_util)
+target_include_directories(h3_seedvr2 SYSTEM PRIVATE third_party)
+target_compile_definitions(h3_seedvr2 PRIVATE H3_STATIC)
+h3_apply_warnings(h3_seedvr2)
 
 set(H3_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
 set(_h3_cg_ext "")
@@ -352,7 +368,7 @@ target_compile_definitions(h3_engine_core PUBLIC H3_STATIC)
 h3_apply_warnings(h3_engine_core)
 
 add_library(h3_engine_deps INTERFACE)
-target_link_libraries(h3_engine_deps INTERFACE h3_h3_pipeline h3_engine_util)
+target_link_libraries(h3_engine_deps INTERFACE h3_h3_pipeline h3_seedvr2 h3_engine_util)
 
 add_library(h3_engine STATIC $<TARGET_OBJECTS:h3_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(h3_engine PUBLIC h3_engine_deps)
@@ -583,8 +599,17 @@ if(H3_TESTS)
   h3_add_test(cpu regressions_v0518 tests/cpu/regressions_v0518.cpp h3_qwen3vl h3_engine httplib::httplib)
   target_sources(test_regressions_v0518 PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
   add_dependencies(test_regressions_v0518 h3-cli)
+  h3_add_test(cpu convrot_quant_ssot tests/cpu/convrot_quant_ssot.cpp h3_common)
+  h3_add_test(cpu seedvr2_probe_and_validation tests/cpu/seedvr2_probe_and_validation.cpp h3_seedvr2)
+  h3_add_test(cpu seedvr2_window_and_chunk tests/cpu/seedvr2_window_and_chunk.cpp h3_seedvr2)
+  h3_add_test(cpu upscaler_cli_and_policy tests/cpu/upscaler_cli_and_policy.cpp h3_engine)
+  target_sources(test_upscaler_cli_and_policy PRIVATE apps/tela/render_spec.cpp)
 
   h3_add_test(l0 basis_head tests/l0/basis_head.cu h3_dit)
+  h3_add_test(l0 seedvr2_ops tests/l0/seedvr2_ops.cpp h3_seedvr2)
+  h3_add_test(l0 seedvr2_color_fix tests/l0/seedvr2_color_fix.cpp h3_seedvr2)
+  h3_add_test(l0 seedvr2_vae tests/l0/seedvr2_vae.cpp h3_seedvr2)
+  h3_add_test(l0 seedvr2_dit_and_graph tests/l0/seedvr2_dit_and_graph.cpp h3_seedvr2)
   h3_add_test(l0 core_heap tests/l0/core_heap.cu h3_core)
   h3_add_test(l0 core_heap_alloc tests/l0/core_heap_alloc.cpp h3_core)
   h3_add_test(l0 core_heap_lifecycle tests/l0/core_heap_lifecycle.cpp h3_engine)

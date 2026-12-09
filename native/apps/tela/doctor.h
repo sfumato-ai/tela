@@ -40,6 +40,8 @@ struct DoctorFileEntry {
   std::vector<std::string> shadows;
   bool supports_video = false;
   bool supports_audio = false;
+  bool supports_image = true;
+  bool is_upscaler = false;
 };
 
 struct DoctorReport {
@@ -88,28 +90,32 @@ inline void scan_models(DoctorReport& r, std::span<const parse::ModelRoot> activ
   if (active_roots.empty()) return;
   std::map<std::string, std::size_t> ckpt_idx;
   for (const parse::ModelRoot& rt : active_roots) {
-    std::error_code d_ec;
-    const fs::path diff_dir = rt.dir / "diffusion_models";
-    if (!fs::is_directory(diff_dir, d_ec)) continue;
-    for (const auto& entry : fs::directory_iterator(diff_dir, d_ec)) {
-      if (!is_probeable_model_entry(entry.path())) continue;
-      const auto probed = engine::probe_model(entry.path());
-      if (!probed || !probed->family) continue;
-      const std::string name = entry.path().filename().string();
-      const auto [it, inserted] = ckpt_idx.emplace(name, r.checkpoints.size());
-      if (inserted) {
-        r.checkpoints.push_back({
-            name,
-            probed->spec.family ? std::string(probed->spec.family) : std::string(probed->family->name),
-            checkpoint_format_label(name),
-            probed->total_bytes,
-            rt.source ? rt.source : "",
-            {},
-            probed->spec.supports_video,
-            probed->spec.supports_audio,
-        });
-      } else {
-        r.checkpoints[it->second].shadows.push_back(entry.path().string());
+    for (const char* folder : {"diffusion_models", "upscale_models"}) {
+      std::error_code d_ec;
+      const fs::path diff_dir = rt.dir / folder;
+      if (!fs::is_directory(diff_dir, d_ec)) continue;
+      for (const auto& entry : fs::directory_iterator(diff_dir, d_ec)) {
+        if (!is_probeable_model_entry(entry.path())) continue;
+        const auto probed = engine::probe_model(entry.path());
+        if (!probed || !probed->family) continue;
+        const std::string name = entry.path().filename().string();
+        const auto [it, inserted] = ckpt_idx.emplace(name, r.checkpoints.size());
+        if (inserted) {
+          r.checkpoints.push_back({
+              name,
+              probed->spec.family ? std::string(probed->spec.family) : std::string(probed->family->name),
+              checkpoint_format_label(name),
+              probed->total_bytes,
+              rt.source ? rt.source : "",
+              {},
+              probed->spec.supports_video,
+              probed->spec.supports_audio,
+              probed->spec.supports_image,
+              probed->spec.is_upscaler,
+          });
+        } else {
+          r.checkpoints[it->second].shadows.push_back(entry.path().string());
+        }
       }
     }
   }
@@ -231,7 +237,8 @@ inline nlohmann::json to_json(const DoctorReport& r) {
         {"family", c.family},
         {"format", c.tag},
         {"bytes", c.bytes},
-        {"capabilities", {{"image", true}, {"video", c.supports_video}, {"audio", c.supports_audio}}},
+        {"upscaler", c.is_upscaler},
+        {"capabilities", {{"image", c.supports_image}, {"video", c.supports_video}, {"audio", c.supports_audio}}},
     };
     if (!c.source.empty()) item["source"] = c.source;
     if (!c.shadows.empty()) item["shadows"] = c.shadows;
@@ -308,9 +315,10 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
     const std::size_t show = std::min<std::size_t>(r.checkpoints.size(), 4);
     for (std::size_t i = 0; i < show; ++i) {
       const auto& c = r.checkpoints[i];
-      std::string caps = "image";
-      if (c.supports_video) caps += "+video";
-      if (c.supports_audio) caps += "+audio";
+      std::string caps = c.supports_image ? "image" : "";
+      if (c.supports_video) caps += (caps.empty() ? "video" : "+video");
+      if (c.supports_audio) caps += (caps.empty() ? "audio" : "+audio");
+      if (c.is_upscaler) caps += (caps.empty() ? "upscaler" : "+upscaler");
       std::string sh;
       for (std::size_t j = 0; j < c.shadows.size(); ++j) sh += (j ? ", " : " (shadows ") + c.shadows[j];
       if (!sh.empty()) sh += ")";
