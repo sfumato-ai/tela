@@ -87,6 +87,7 @@ struct Staging {
   Staging(const Safetensors& file, Heap& h, cudaStream_t s, int taps)
       : st(file), heap(h), stream(s), temporal_taps(taps) {}
 
+  void ensure_staging(std::size_t bytes);
   void* to_device(const void* host, std::size_t bytes);
 
   const __half* gamma(const std::string& name, int channels, int rank = 4);

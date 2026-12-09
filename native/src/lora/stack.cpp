@@ -71,6 +71,8 @@ void rope_pair_vec(std::vector<T>& v, std::size_t rows, std::size_t cols, int he
 struct RowOrder {
   bool swap_halves = false;
   int rope_head_dim = 0;
+
+  bool is_identity() const noexcept { return !swap_halves && rope_head_dim == 0; }
 };
 
 template <class T>
@@ -544,7 +546,8 @@ std::vector<Factors> emit_planned(const Stack& stack, const std::vector<PlannedI
   auto emit_view = [&](const Safetensors& map, const std::string& name, int dr, int dc, RowOrder order) {
     const TensorView& v = map.at(name);
     const std::size_t bytes = std::size_t(dr) * std::size_t(dc) * sizeof(__nv_bfloat16);
-    if (v.dtype == Dtype::bf16 && !swap_halves && v.shape[0] == dr && v.shape[1] == dc) return emit_raw(map, v, bytes);
+    if (v.dtype == Dtype::bf16 && order.is_identity() && v.shape[0] == dr && v.shape[1] == dc)
+      return emit_raw(map, v, bytes);
     return emit_bf16(read_bf16_2d(map, name, v, dr, dc, order));
   };
   std::vector<Factors> out;

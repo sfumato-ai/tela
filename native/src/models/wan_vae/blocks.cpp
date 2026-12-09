@@ -110,6 +110,10 @@ const __half* Staging::gamma(const std::string& name, int channels, int rank) {
   return static_cast<const __half*>(to_device(packed.data(), packed.size() * sizeof(__half)));
 }
 
+void Staging::ensure_staging(std::size_t bytes) {
+  if (bytes > device.capacity()) device.resize(bytes);
+}
+
 Conv Staging::conv_at(const std::string& name, int out_dim, int in_dim, int taps, bool flat) {
   const int k_pad = padded_channels(out_dim), c_pad = padded_channels(in_dim);
   const int taps_t = (flat || taps == 1) ? 1 : temporal_taps;
@@ -136,7 +140,7 @@ Conv Staging::conv_at(const std::string& name, int out_dim, int in_dim, int taps
   for (int o = 0; o < out_dim; ++o) packed[bias_off + std::size_t(o)] = __float2half_rn(raw[std::size_t(o)]);
 
   const std::size_t bytes = packed.size() * sizeof(__half);
-  if (bytes > device.capacity()) device.resize(bytes);
+  ensure_staging(bytes);
   const auto* staged = reinterpret_cast<const __half*>(device.at(0));
   CUDA_CHECK(cudaMemcpyAsync(device.at(0), packed.data(), bytes, cudaMemcpyHostToDevice, stream));
 
