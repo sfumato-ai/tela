@@ -24,6 +24,17 @@ std::uint64_t hash_weights(const Model& model) {
   mix(static_cast<std::uint64_t>(model.heap.mapped()));
   mix(static_cast<std::uint64_t>(model.branch_heap.base_address()));
   mix(static_cast<std::uint64_t>(model.branch_heap.mapped()));
+  mix(model.weights.branch_generation);
+  mix_ptr(model.weights.io.video_patch);
+  mix_ptr(model.weights.io.audio_patch);
+  mix_ptr(model.weights.io.head_adaln);
+  mix_ptr(model.weights.io.video_patch_bias);
+  mix_ptr(model.weights.io.audio_patch_bias);
+  mix_ptr(model.weights.io.head_adaln_bias);
+  mix_ptr(model.weights.head.video_w);
+  mix_ptr(model.weights.head.audio_w);
+  mix_ptr(model.weights.head.video_b);
+  mix_ptr(model.weights.head.audio_b);
 
   for (const Block& blk : model.weights.blocks) {
     mix_ptr(blk.qkv.codes);
@@ -43,21 +54,7 @@ std::uint64_t hash_weights(const Model& model) {
     for (int j = 0; j < 4; ++j) {
       mix_ptr(blk.branch[j].data());
       mix(static_cast<std::uint64_t>(blk.branch[j].size()));
-      for (const lora::Factors& f : blk.branch[j]) {
-        mix_ptr(f.a);
-        mix_ptr(f.b);
-        mix(std::uint64_t(f.rank));
-        mix(std::uint64_t(f.row_offset));
-        mix(std::uint64_t(f.out_rows));
-        mix(std::uint64_t(std::bit_cast<std::uint32_t>(f.scale)));
-        if (f.w1) {
-          mix_ptr(f.w1);
-          mix_ptr(f.w2);
-          mix((std::uint64_t(f.r1) << 32) | std::uint64_t(f.c1));
-          mix((std::uint64_t(f.r2) << 32) | std::uint64_t(f.c2));
-          mix(std::uint64_t(f.swap_kron_halves));
-        }
-      }
+      for (const lora::Factors& f : blk.branch[j]) mix(lora::hash(f));
     }
   }
   return h;

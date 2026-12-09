@@ -52,6 +52,7 @@ class Heap {
   void unpin_host() noexcept;
   void align_granularity();
   void reset();
+  void reset_nothrow() noexcept;
   void release_va() noexcept { release(); }
   void set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin = HostPin::tail);
   void park(cudaStream_t stream, HostPin pin = HostPin::tail);

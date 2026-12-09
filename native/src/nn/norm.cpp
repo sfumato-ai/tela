@@ -1,7 +1,5 @@
 #include "nn/norm.h"
 
-#include "lora/lora.h"
-
 #include <cstddef>
 #include <stdexcept>
 #include <string>
@@ -31,10 +29,6 @@ namespace detail {
 void ada_norm_chunk(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h, int r0, int n,
                     Tensor<__nv_bfloat16> out) {
   if (n <= 0 || h.cols <= 0 || c.is_measuring()) return;
-  if (norm.can_fuse_quant() && h.cols <= 6144 && (h.cols % 8) == 0) {
-    lora::norm_slice(norm.raw(), h.data, r0, n, h.cols, out.data, c.stream);
-    return;
-  }
   norm::ada_norm_slice(h.data, norm.residual ? norm.residual->y : nullptr,
                        norm.residual ? norm.residual->gate : nullptr, norm.weight, norm.eps,
                        norm.shift, norm.scale, norm.stride, norm.ranges, norm.count, r0, n, h.cols,
@@ -82,15 +76,11 @@ void add_gated(Ctx& c, const Gate& gate, Tensor<const __nv_bfloat16> y) {
       y.rows > gate.h.rows - gate.begin)
     throw std::invalid_argument("nn::add_gated: shape or range mismatch");
   if (y.empty() || c.is_measuring()) return;
-  if (gate.is_ranged() && (y.cols % 8) == 0) {
-    if (gate.begin == 0 && y.rows == gate.h.rows) {
-      if (gate.row_mod)
-        norm::gate_rows(gate.h.data, y.data, gate.scale, gate.stride, gate.row_mod, y.rows, y.cols, c.stream);
-      else
-        norm::gate(gate.h.data, y.data, gate.scale, gate.stride, gate.ranges, gate.count, y.cols, c.stream);
-    } else {
-      lora::gate_slice(gate.raw(), y.data, gate.begin, y.rows, y.cols, c.stream);
-    }
+  if (gate.is_ranged() && (y.cols % 8) == 0 && gate.begin == 0 && y.rows == gate.h.rows) {
+    if (gate.row_mod)
+      norm::gate_rows(gate.h.data, y.data, gate.scale, gate.stride, gate.row_mod, y.rows, y.cols, c.stream);
+    else
+      norm::gate(gate.h.data, y.data, gate.scale, gate.stride, gate.ranges, gate.count, y.cols, c.stream);
     return;
   }
   norm::gate_broadcast(gate.h.row(gate.begin), y.data, gate.scale, y.rows, y.cols, c.stream,

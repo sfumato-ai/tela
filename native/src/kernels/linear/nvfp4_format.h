@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/cast.cuh"
+
 #include <cstdint>
 #include <cstring>
 
@@ -45,25 +47,9 @@ H3_NVFP4_HD float global_scale_from_amax(float amax) {
   return raw > k_scale_min ? raw : k_scale_min;
 }
 
-H3_NVFP4_HD std::uint32_t float_to_bits(float x) {
-#if defined(__CUDA_ARCH__)
-  return __float_as_uint(x);
-#else
-  std::uint32_t u = 0;
-  std::memcpy(&u, &x, sizeof(u));
-  return u;
-#endif
-}
+H3_NVFP4_HD std::uint32_t float_to_bits(float x) { return ::h3::f32_to_bits(x); }
 
-H3_NVFP4_HD float bits_to_float(std::uint32_t u) {
-#if defined(__CUDA_ARCH__)
-  return __uint_as_float(u);
-#else
-  float x = 0.0f;
-  std::memcpy(&x, &u, sizeof(x));
-  return x;
-#endif
-}
+H3_NVFP4_HD float bits_to_float(std::uint32_t u) { return ::h3::bits_to_f32(u); }
 
 H3_NVFP4_HD float decode_e2m1(std::uint8_t code) {
   const std::uint32_t sign = (static_cast<std::uint32_t>(code) & 0x8u) << 28;
@@ -99,20 +85,7 @@ H3_NVFP4_HD std::uint8_t unpack_e2m1_lo(std::uint8_t byte) { return static_cast<
 
 H3_NVFP4_HD std::uint8_t unpack_e2m1_hi(std::uint8_t byte) { return static_cast<std::uint8_t>((byte >> 4) & 0xFu); }
 
-H3_NVFP4_HD float decode_ue4m3(std::uint8_t code) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-  std::uint32_t h2;
-  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(static_cast<std::uint16_t>(code & 0x7Fu)));
-  return __low2float(*reinterpret_cast<const __half2*>(&h2));
-#else
-  const std::uint8_t c = static_cast<std::uint8_t>(code & 0x7Fu);
-  if (c == 0x7Fu) return bits_to_float(0x7fc00000u);
-  const std::uint32_t exp = (c >> 3) & 0xFu;
-  const std::uint32_t mant = c & 0x7u;
-  if (exp == 0u) return static_cast<float>(mant) * (1.0f / 512.0f);
-  return bits_to_float(((exp + 120u) << 23) | (mant << 20));
-#endif
-}
+H3_NVFP4_HD float decode_ue4m3(std::uint8_t code) { return h3::decode_ue4m3(code); }
 
 H3_NVFP4_HD std::uint8_t encode_ue4m3(float x) {
   if (!(x > 0.0f)) return 0u;
@@ -141,10 +114,7 @@ H3_NVFP4_HD std::uint8_t encode_ue4m3(float x) {
 #endif
 }
 
-H3_NVFP4_HD float decode_e4m3(std::uint8_t code) {
-  const float mag = decode_ue4m3(static_cast<std::uint8_t>(code & 0x7Fu));
-  return (code & 0x80u) ? -mag : mag;
-}
+H3_NVFP4_HD float decode_e4m3(std::uint8_t code) { return h3::decode_e4m3(code); }
 
 H3_NVFP4_HD std::uint8_t encode_e4m3(float x) {
   const std::uint32_t bits = float_to_bits(x);

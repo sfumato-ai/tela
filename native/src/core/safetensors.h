@@ -88,6 +88,7 @@ inline const TensorView& expect_float(const Safetensors& file, std::string_view 
 void read_into(const Safetensors& file, std::string_view name, float* dst, std::size_t count);
 void read_into(const Safetensors& file, std::string_view name, __half* dst, std::size_t count);
 void read_into(const Safetensors& file, std::string_view name, __nv_bfloat16* dst, std::size_t count);
+double read_scalar_f64(const Safetensors& file, std::string_view name);
 
 template <class T>
 std::vector<T> read_as(const Safetensors& file, std::string_view name) {

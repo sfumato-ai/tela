@@ -125,10 +125,13 @@ const T* upload(const Load& l, const std::string& name, const std::vector<std::i
   return static_cast<const T*>(to);
 }
 
-const float* upload_adaln_bias(const Load& l, const std::string& name, std::int64_t count);
+const float* upload_adaln_bias(const Load& l, const std::string& name, std::int64_t count, std::string_view lora_key = {});
 linear::Weight wrap_weight(void* memory, linear::Format format, int rows, int cols);
 linear::Format check_linear(const Load& l, const lora::Linear& linear);
 linear::Weight load_linear(const Load& l, const lora::Linear& linear, linear::Format target);
+const __nv_bfloat16* load_bf16_weight(const Load& l, const lora::Linear& linear);
+const float* upload_bias_with_fold(const Load& l, const std::string& rel_name, std::int64_t count,
+                                   std::string_view lora_key, bool round_bf16 = false, bool allow_missing = false);
 void check_counts(const Load& l);
 void load_folded_fp32(const Load& l, const lora::Linear& linear);
 
@@ -286,8 +289,16 @@ inline bool has_non_block_tensors(const Safetensors& file) {
          file.has(r + "condition_proj.weight");
 }
 
+struct ExportBiasSpec {
+  ResolvedTensor src;
+  std::string lora_key;
+  Dtype out_dtype = Dtype::f32;
+};
+
 struct ExportPrefix {
   std::vector<ResolvedTensor> verbatim;
+  std::vector<ExportBiasSpec> folded_biases;
+  std::vector<lora::Linear> bf16_linears;
   std::vector<TensorSpec> specs;
   std::size_t max_value_bytes = 0;
   std::size_t max_stage_bytes = 0;
@@ -295,9 +306,8 @@ struct ExportPrefix {
   std::size_t max_ref_bf16_bytes = 0;
 };
 
-ExportPrefix prepare_export_prefix(const Load& l, const std::vector<lora::Linear>& linears, bool inspect_blocks);
-void write_export_prefix(Load& l, const std::vector<lora::Linear>& linears, const ExportPrefix& prefix,
-                         void* d_ref_out, SafetensorsStreamWriter& writer);
+ExportPrefix prepare_export_prefix(const Load& l, const H3Linears& linears, bool inspect_blocks);
+void write_export_prefix(Load& l, const ExportPrefix& prefix, void* d_ref_out, SafetensorsStreamWriter& writer);
 
 struct HessianSource {
   std::filesystem::path video_dir;
@@ -329,8 +339,9 @@ inline bool is_image_checkpoint(const Safetensors& file, const Load& l) {
 
 int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scratch,
                           const std::filesystem::path& checkpoint, bool self_contained, const W4A4LoadOptions& opts,
-                          const std::vector<lora::Linear>& linears, std::size_t effective_budget_bytes,
+                          const H3Linears& linears, std::size_t effective_budget_bytes,
                           std::size_t blk_value_bytes, std::size_t blk_stage_bytes, std::size_t blk_factor_bytes,
+                          std::size_t adaln_value_bytes, std::size_t adaln_stage_bytes, std::size_t adaln_factor_bytes,
                           std::chrono::steady_clock::time_point t_load_start,
                           std::size_t expected_branch_bytes = 0, std::size_t branch_non_block_bytes = 0);
 

@@ -154,7 +154,7 @@ void test_policy_prefixes_and_guards() {
   }
   for (auto [name, want] : std::array<std::pair<std::string_view, bool>, 4>{{
            {"proj_out.basis_proj.lora_A.weight", true}, {"base_model.model.audio_proj_out.basis_proj.lora_up.weight", true},
-           {"proj_out.basis_proj.junk.lora_A.weight", false}, {"proj_out.basis_proj.lora_A.real.weight", false}}})
+           {"proj_out.basis_proj.junk.lora_A.weight", false}, {"proj_out.basis_proj.lora_A.real.weight", true}}})
     require(model::is_h3_basis_tensor(name) == want, std::string(name));
 
   for (auto [tag, pfx, kohya] : std::array<std::tuple<std::string, std::string, bool>, 5>{{
@@ -172,12 +172,15 @@ void test_policy_prefixes_and_guards() {
   }
 
   for (const auto& [file, tensors, needle] : std::vector<std::tuple<const char*, std::vector<TensorRec>, const char*>>{
-           {"peft_basis.safetensors", {{"proj_out.basis_proj.lora_A.real.weight", {8, model::hidden}}}, "convert_anyflow2.py"},
-           {"peft_blk.safetensors", {{"transformer_blocks.0.attn.to_q.lora_A.real.weight", {8, model::hidden}}}, "convert_anyflow2.py"},
+           {"peft_blk.safetensors", {{"transformer_blocks.0.attn.to_q.lora_A.real.weight", {8, model::hidden}}}, "incomplete LoRA pair"},
            {"bogus.safetensors", {{"proj_out.basis_proj.junk.lora_A.weight", {8, model::hidden}},
-                                  {"proj_out.basis_proj.junk.lora_B.weight", {model::video_in, 8}}}, "names no linear"}}) {
+                                  {"proj_out.basis_proj.junk.lora_B.weight", {model::video_in, 8}}}, "0 adapter tensors matched"}}) {
     const fs::path p = write_mock_st(tmp.dir / file, tensors);
     require(fails([&] { (void)lora::open(std::array{lora::File{p, 1.f}}, linears, pol); }, needle), file);
+  }
+  {
+    const fs::path p = write_mock_st(tmp.dir / "peft_basis.safetensors", {{"proj_out.basis_proj.lora_A.real.weight", {8, model::hidden}}});
+    require(fails([&] { basis::validate_streams(Safetensors(p), p, model::basis_streams(false), 1.f); }, "no matching up weight"), "peft_basis");
   }
   const fs::path orphan = write_mock_st(tmp.dir / "orphan.safetensors", {{"proj_out.basis_proj.lora_B.weight", {4 * model::video_in, 8}}});
   require(fails([&] { basis::validate_streams(Safetensors(orphan), orphan, model::basis_streams(false), 1.f); }, "orphaned"), "orphan");
@@ -258,8 +261,8 @@ void test_export_round_trip() {
   const basis::Meta m = basis::parse_meta(rt, dst);
   basis::validate_streams(rt, dst, streams, 1.f);
   require(m.kind == basis::Kind::triangular && near(m.final_step_scale, 0.6f) && m.default_steps == 4 &&
-              near(lora::resolve_scale(rt, dst, "model.diffusion_model.proj_out.basis_proj", 8, 1.f), 0.75f) &&
-              near(lora::resolve_scale(rt, dst, "model.diffusion_model.audio_proj_out.basis_proj", 8, 1.f), 0.75f) &&
+              near(lora::resolve_scale(rt, dst, "model.diffusion_model.proj_out.basis_proj", "", 8, 1.f), 0.75f) &&
+              near(lora::resolve_scale(rt, dst, "model.diffusion_model.audio_proj_out.basis_proj", "", 8, 1.f), 0.75f) &&
               basis::prepare_export(src_st, src, std::span(streams).subspan(0, 1), 1.f, "model.diffusion_model.").specs.size() == 2,
           "export round-trip");
 }

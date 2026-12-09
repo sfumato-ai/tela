@@ -20,18 +20,6 @@ namespace {
 
 static_assert(video_in >= audio_in);
 
-PddConfig probe_checkpoint_pdd(const Safetensors& ckpt, bool& has_audio) {
-  const std::string root = ckpt.has("adaln_t_table") ? "" : "model.diffusion_model.";
-  has_audio = ckpt.has(root + "audio_patch_proj.weight");
-  auto rows_of = [&](std::string_view rel) -> std::int64_t {
-    const std::string full = root + std::string(rel);
-    return ckpt.has(full) && ckpt.at(full).shape.size() == 2 ? ckpt.at(full).shape[0] : 0;
-  };
-  const auto it = ckpt.metadata().find("config");
-  return parse_pdd_config(it != ckpt.metadata().end() ? std::string_view(it->second) : std::string_view{},
-                          rows_of("final_layer.video_out.weight"), rows_of("final_layer.audio_out.weight"));
-}
-
 basis::Meta validate_basis(const Safetensors& st, const std::filesystem::path& path,
                            std::span<const basis::StreamSpec> streams, float strength) {
   basis::validate_streams(st, path, streams, strength);
@@ -172,9 +160,21 @@ PddBlend plan_pdd_blend(std::span<const float> pdd_sigmas, int pdd_steps, float 
   return out;
 }
 
-void validate_head_compat(const std::filesystem::path& checkpoint, std::span<const lora::File> eff_loras,
-                          const std::filesystem::path& dwd_adapter, const std::filesystem::path& overlay) {
-  const Safetensors ckpt(checkpoint);
+PddConfig probe_checkpoint_pdd(const Safetensors& ckpt, bool& has_audio) {
+  const std::string root = ckpt.has("adaln_t_table") ? "" : "model.diffusion_model.";
+  has_audio = ckpt.has(root + "audio_patch_proj.weight");
+  auto rows_of = [&](std::string_view rel) -> std::int64_t {
+    const std::string full = root + std::string(rel);
+    return ckpt.has(full) && ckpt.at(full).shape.size() == 2 ? ckpt.at(full).shape[0] : 0;
+  };
+  const auto it = ckpt.metadata().find("config");
+  return parse_pdd_config(it != ckpt.metadata().end() ? std::string_view(it->second) : std::string_view{},
+                          rows_of("final_layer.video_out.weight"), rows_of("final_layer.audio_out.weight"));
+}
+
+void validate_head_compat(const Safetensors& ckpt, const std::filesystem::path& checkpoint,
+                          std::span<const lora::File> eff_loras, const std::filesystem::path& dwd_adapter,
+                          const std::filesystem::path& overlay) {
   bool has_audio = true;
   const PddConfig pdd = probe_checkpoint_pdd(ckpt, has_audio);
   const auto streams = basis_streams(has_audio);
@@ -192,6 +192,12 @@ void validate_head_compat(const std::filesystem::path& checkpoint, std::span<con
     basis_lora = f.path;
   }
   check_head_conflicts(checkpoint, pdd.steps, ckpt_basis, basis_lora, dwd_adapter, overlay);
+}
+
+void validate_head_compat(const std::filesystem::path& checkpoint, std::span<const lora::File> eff_loras,
+                          const std::filesystem::path& dwd_adapter, const std::filesystem::path& overlay) {
+  const Safetensors ckpt(checkpoint);
+  validate_head_compat(ckpt, checkpoint, eff_loras, dwd_adapter, overlay);
 }
 
 std::optional<BasisSource> find_basis_source(const lora::Stack& stack, std::optional<lora::Apply> filter,

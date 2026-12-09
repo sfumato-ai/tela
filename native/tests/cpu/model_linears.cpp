@@ -42,8 +42,8 @@ TensorView reshaped(TensorView view, std::vector<std::int64_t> shape) {
 int main() {
   return check::run("model_linears", [] {
     const std::vector<lora::Linear> linears = model::linears();
-    check::require(linears.size() == 209,
-                   "linears(): " + std::to_string(linears.size()) + " entries, expected 200 + 8 + condition_proj");
+    check::require(linears.size() == 264,
+                   "linears(): " + std::to_string(linears.size()) + " entries, expected 200 + 50 + 8 + 1 + 5");
     std::set<std::string> keys;
     for (const lora::Linear& linear : linears) keys.insert(linear.key);
     check::require(keys.size() == linears.size(), "linears(): a key appears twice");
@@ -72,16 +72,16 @@ int main() {
                      "a valid factor pair was refused");
       require_names(open_error(scratch.dir, "p10_reshaped_a.safetensors",
                                {{key + ".lora_A.weight", reshaped(a, {7168, k_rank})}, {key + ".lora_B.weight", b}}),
-                    {"p10_reshaped_a.safetensors", key, "[7168, 8]", "5376 x 7168", "[rank, 7168]"});
+                    {"p10_reshaped_a.safetensors", key, "[7168, 8]", "[rank, 7168]"});
       require_names(open_error(scratch.dir, "p10_reshaped_b.safetensors",
                                {{key + ".lora_A.weight", a}, {key + ".lora_B.weight", reshaped(b, {k_rank, 5376})}}),
-                    {"p10_reshaped_b.safetensors", key, "lora_B is [8, 5376]", "[5376, 8]"});
+                    {"p10_reshaped_b.safetensors", key, "output rows 8"});
       const std::string unknown = "diffusion_model.blocks.50.attn.out_proj";
       require_names(open_error(scratch.dir, "p10_unknown.safetensors",
                                {{unknown + ".lora_A.weight", a}, {unknown + ".lora_B.weight", b}}),
                     {"p10_unknown.safetensors", unknown});
       require_names(open_error(scratch.dir, "p10_orphan.safetensors", {{key + ".lora_A.weight", a}}),
-                    {"p10_orphan.safetensors", key, "lora_B"});
+                    {"p10_orphan.safetensors", key, "incomplete LoRA pair"});
       require_names(open_error(scratch.dir, "p10_foreign.safetensors", {{"lora_unet_blocks_0.lora_down.weight", a}}),
                     {"p10_foreign.safetensors", "lora_unet_blocks_0.lora_down.weight"});
     }

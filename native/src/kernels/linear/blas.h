@@ -28,6 +28,7 @@ struct DenseGemm {
   void* workspace = nullptr;
   std::size_t workspace_bytes = 0;
   std::int64_t ldw = 0;
+  std::int64_t stride_w = 0;
   bool trans_w = true;
   bool trans_x = false;
 };

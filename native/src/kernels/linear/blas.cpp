@@ -43,7 +43,7 @@ struct PrefGuard {
 
 struct AlgoKey {
   int device, m, n, k, batches;
-  std::int64_t ldw, ldx, ldy, stride_x, stride_y;
+  std::int64_t ldw, ldx, ldy, stride_w, stride_x, stride_y;
   int ab_type, cd_type, compute;
   std::uint32_t min_align;
   std::size_t ws_bytes;
@@ -61,6 +61,7 @@ struct AlgoKeyHash {
     mix(std::uint64_t(a.ldw));
     mix(std::uint64_t(a.ldx));
     mix(std::uint64_t(a.ldy));
+    mix(std::uint64_t(a.stride_w));
     mix(std::uint64_t(a.stride_x));
     mix(std::uint64_t(a.stride_y));
     mix((std::uint64_t(a.ab_type) << 16) | (std::uint64_t(a.cd_type) << 8) | std::uint64_t(a.compute));
@@ -245,7 +246,7 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
   CUDA_CHECK(cudaGetDevice(&device));
   const cublasLtHandle_t lt = lt_handle(device);
   const std::size_t ws_bytes = g.workspace != nullptr ? g.workspace_bytes : 0;
-  const AlgoKey key{device, g.m, g.n, g.k, g.batches, ldw, ldx, ldy, g.stride_x, g.stride_y, int(g.ab_type),
+  const AlgoKey key{device, g.m, g.n, g.k, g.batches, ldw, ldx, ldy, g.stride_w, g.stride_x, g.stride_y, int(g.ab_type),
                     int(g.cd_type), int(g.compute), g.min_align, ws_bytes, g.trans_w, g.trans_x, g.bias != nullptr,
                     g.beta != 0.f};
 
@@ -290,7 +291,7 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
                  "BATCH_OFFSET");
       }
     };
-    make_layout(&d.w, g.ab_type, w_rows, w_cols, ldw, 0);
+    make_layout(&d.w, g.ab_type, w_rows, w_cols, ldw, g.stride_w);
     make_layout(&d.x, g.ab_type, x_rows, x_cols, ldx, g.stride_x);
     make_layout(&d.y, g.cd_type, g.n, g.m, ldy, g.stride_y);
 
@@ -324,7 +325,9 @@ void dense_gemm(const DenseGemm& g, cudaStream_t stream) {
                              std::to_string(g.n) + " x " + std::to_string(g.k) + " (ab " +
                              std::to_string(int(g.ab_type)) + ", cd " + std::to_string(int(g.cd_type)) +
                              ", compute " + std::to_string(int(g.compute)) + ", ld " + std::to_string(g.ldw) +
-                             "/" + std::to_string(g.ldx) + "/" + std::to_string(g.ldy) + ", trans " +
+                             "/" + std::to_string(g.ldx) + "/" + std::to_string(g.ldy) + ", stride " +
+                             std::to_string(g.stride_w) + "/" + std::to_string(g.stride_x) + "/" +
+                             std::to_string(g.stride_y) + ", trans " +
                              std::to_string(int(g.trans_w)) + std::to_string(int(g.trans_x)) + ", batches " +
                              std::to_string(g.batches) + ", align " + std::to_string(g.min_align) + ", bias " +
                              std::to_string(g.bias != nullptr) + ", beta " + std::to_string(g.beta) + ")");

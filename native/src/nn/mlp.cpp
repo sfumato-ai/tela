@@ -59,8 +59,9 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
     if (!lora::can_branch_down(br, fc1.out_features())) return false;
     int n_active = 0;
     for (const lora::Factors& f : br) {
-      if (f.rank <= 0 || f.scale == 0.f) continue;
-      if (f.rank % 8 != 0 || ++n_active > k_max_fused_branches) return false;
+      if (f.scale == 0.f) continue;
+      if (f.kind != lora::AdapterKind::lora || f.lora.rank <= 0) continue;
+      if (f.lora.rank % 8 != 0 || ++n_active > k_max_fused_branches) return false;
     }
     return true;
   };
@@ -217,7 +218,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                           chunk_r0, n, fc1_out, nullptr, fc1_in.plain, linear::Input::plain, c.stream);
       if (mlp.act == Activation::swiglu) {
         if (need_sw_strip) {
-          if (!branch_act) lora::swiglu_strip(fc1_out.data, 0, n, fc2.in_features(), act_buf.data, c.stream);
+          if (!branch_act) norm::swiglu_strip(fc1_out.data, 0, n, fc2.in_features(), act_buf.data, c.stream);
           fc2_plain = act_buf;
         } else {
           fc2_plain = fc1_out;

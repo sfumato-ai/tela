@@ -8,7 +8,7 @@
 #include "kernels/norm/norm.h"
 #include "models/h3/layout.h"
 #include "lora/lora.h"
-#include "lora/ref_branch.h"
+#include "models/h3/ref_lora.h"
 #include "models/common/sampler.h"
 #include "models/h3/config.h"
 #include "models/h3/step_head.h"
@@ -105,8 +105,13 @@ struct Block {
   linear::Weight qkv, out, fc1, fc2;
   std::array<std::span<const lora::Factors>, 4> branch;
   const __nv_bfloat16 *norm1 = nullptr, *norm2 = nullptr, *q_norm = nullptr, *k_norm = nullptr;
-  const __nv_bfloat16* adaln = nullptr;
-  const float* adaln_bias = nullptr;
+  const __nv_bfloat16 *adaln = nullptr, *base_adaln = nullptr;
+  const float *adaln_bias = nullptr, *base_adaln_bias = nullptr;
+};
+
+struct HeadIoWeights {
+  const __nv_bfloat16 *video_patch = nullptr, *audio_patch = nullptr, *head_adaln = nullptr;
+  const float *video_patch_bias = nullptr, *audio_patch_bias = nullptr, *head_adaln_bias = nullptr;
 };
 
 struct RefinerBlock {
@@ -121,15 +126,14 @@ struct Weights {
   linear::Weight condition;
   std::span<const lora::Factors> condition_branch;
   const __nv_bfloat16* refiner_norm = nullptr;
-  const __nv_bfloat16 *video_patch = nullptr, *audio_patch = nullptr;
-  const float *video_patch_bias = nullptr, *audio_patch_bias = nullptr;
+  HeadIoWeights io{}, base_io{};
   const float* curve_table = nullptr;
   const float* inv_freq = nullptr;
-  const __nv_bfloat16 *head_norm = nullptr, *head_adaln = nullptr;
-  const float* head_adaln_bias = nullptr;
+  const __nv_bfloat16* head_norm = nullptr;
   bool has_audio = true;
   StepHead head;
   std::vector<lora::Factors> branch_factors;
+  std::uint64_t branch_generation = 0;
   std::array<std::size_t, block_count> block_offset{};
   std::array<std::size_t, block_count> block_bytes{};
   std::array<BlockSpan, block_count> block_span{};
@@ -224,7 +228,7 @@ struct Model {
   hessian::Capture* hessian_capture = nullptr;
   Pieces stream_pieces;
   std::unique_ptr<Pinned> refiner_pinned;
-  std::unique_ptr<lora::RefBranch> ref_lora;
+  std::unique_ptr<RefLora> ref_lora;
   std::unique_ptr<DitGraphCache> graph_cache;
 
   Model();
@@ -233,6 +237,24 @@ struct Model {
   Model& operator=(const Model&) = delete;
 };
 
+struct H3Linears {
+  std::vector<lora::Linear> all;
+  std::size_t block_gemms_begin = 0, block_gemms_count = 0;
+  std::size_t block_adalns_begin = 0, block_adalns_count = 0;
+  std::size_t refiner_gemms_begin = 0, refiner_gemms_count = 0;
+  std::size_t condition_idx = 0;
+  std::size_t head_io_begin = 0, head_io_count = 0;
+
+  std::span<const lora::Linear> block_gemms() const noexcept { return {all.data() + block_gemms_begin, block_gemms_count}; }
+  std::span<const lora::Linear> block_adalns() const noexcept { return {all.data() + block_adalns_begin, block_adalns_count}; }
+  std::span<const lora::Linear> refiner_gemms() const noexcept { return {all.data() + refiner_gemms_begin, refiner_gemms_count}; }
+  const lora::Linear& condition() const noexcept { return all[condition_idx]; }
+  std::span<const lora::Linear> head_io() const noexcept { return {all.data() + head_io_begin, head_io_count}; }
+};
+
+H3Linears linears_for(bool has_audio = true, int pdd_steps = 1, int pdd_audio_steps = 1);
+H3Linears linears_for(const Safetensors& ckpt);
+H3Linears linears_for(const Weights& w);
 std::vector<lora::Linear> linears();
 std::vector<hessian::LayerSpec> default_dit_layers(int blocks = block_count);
 

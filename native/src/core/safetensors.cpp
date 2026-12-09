@@ -91,6 +91,10 @@ void read_float_into(const Safetensors& file, std::string_view name, T* dst, std
     convert_float<__half>(name, v, dst, count);
   } else if (v.dtype == Dtype::bf16) {
     convert_float<__nv_bfloat16>(name, v, dst, count);
+  } else if (v.dtype == Dtype::f8_e4m3) {
+    check_bytes(name, v, count, 1);
+    for (std::size_t i = 0; i < count; ++i)
+      dst[i] = from_f32<T>(decode_e4m3(static_cast<std::uint8_t>(v.data[i])));
   } else {
     throw std::runtime_error(std::string(name) + ": unsupported dtype " + dtype_name(v.dtype) + " for " +
                              dtype_name(float_dtype<T>()) + " read");
@@ -454,6 +458,25 @@ void read_into(const Safetensors& file, std::string_view name, __half* dst, std:
 
 void read_into(const Safetensors& file, std::string_view name, __nv_bfloat16* dst, std::size_t count) {
   read_float_into(file, name, dst, count);
+}
+
+double read_scalar_f64(const Safetensors& file, std::string_view name) {
+  const TensorView& v = file.at(name);
+  const bool is_scalar = v.shape.empty() || (v.shape.size() == 1 && v.shape[0] == 1);
+  if (!is_scalar)
+    throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has shape " +
+                             format_shape(v.shape) + ", expected scalar [] or [1]");
+  switch (v.dtype) {
+    case Dtype::f32: check_bytes(name, v, 1, 4); return double(load_unaligned<float>(v.data));
+    case Dtype::f16: check_bytes(name, v, 1, 2); return double(to_f32(load_unaligned<__half>(v.data)));
+    case Dtype::bf16: check_bytes(name, v, 1, 2); return double(to_f32(load_unaligned<__nv_bfloat16>(v.data)));
+    case Dtype::f64: check_bytes(name, v, 1, 8); return load_unaligned<double>(v.data);
+    case Dtype::i32: check_bytes(name, v, 1, 4); return double(load_unaligned<std::int32_t>(v.data));
+    case Dtype::i64: check_bytes(name, v, 1, 8); return double(load_unaligned<std::int64_t>(v.data));
+    default:
+      throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has unsupported scalar dtype " +
+                               dtype_name(v.dtype));
+  }
 }
 
 std::string format_shape(std::span<const std::int64_t> shape) {

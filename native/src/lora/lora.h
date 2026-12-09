@@ -10,26 +10,36 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace h3::lora {
 
-enum class Apply : std::uint8_t {
-  fold,
-  branch,
-};
+enum class Apply : std::uint8_t { fold, branch };
 inline constexpr std::pair<std::string_view, Apply> apply_names[] = {{"fold", Apply::fold}, {"branch", Apply::branch}};
+
+enum class AdapterKind : std::uint8_t { lora, kron, loha, diff };
+enum class BranchKind : std::uint8_t { kernel, shadow_fold };
 
 struct File {
   std::filesystem::path path;
   float strength = 1.f;
   Apply apply = Apply::fold;
+};
+
+struct Linear {
+  std::string key;
+  int rows = 0;
+  int cols = 0;
+  int base_rows = 0;
+  BranchKind branch = BranchKind::kernel;
+  bool has_bias = false;
 };
 
 struct Alias {
@@ -38,111 +48,188 @@ struct Alias {
   bool swap_up_halves = false;
 };
 
-struct SuffixPair {
-  std::string_view down;
-  std::string_view up;
-};
-
 struct KeyPolicy {
-  std::optional<Alias> (*alias)(std::string_view raw_key) = nullptr;
-  bool (*is_overlay)(std::string_view tensor_name) = nullptr;
-  bool (*is_external_adapter)(std::string_view tensor_name) = nullptr;
+  const void* ctx = nullptr;
+  std::optional<Alias> (*alias)(const void* ctx, std::string_view raw_key) = nullptr;
+  bool (*is_overlay)(const void* ctx, std::string_view tensor_name) = nullptr;
+  bool (*is_external_adapter)(const void* ctx, std::string_view tensor_name) = nullptr;
 };
 
 struct Factors {
-  const __nv_bfloat16* a = nullptr;
-  const __nv_bfloat16* b = nullptr;
-  int rank = 0;
+  AdapterKind kind = AdapterKind::lora;
   int out_rows = 0;
-  float scale = 0;
   int row_offset = 0;
-  const __nv_bfloat16* w1 = nullptr;
-  const __nv_bfloat16* w2 = nullptr;
-  int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
-  bool swap_kron_halves = false;
+  float scale = 0.f;
+  float alpha_scale = 1.f;
+  float strength = 1.f;
+  const float* dora_scale = nullptr;
+  bool dora_input_axis = false;
+
+  struct Lora {
+    const __nv_bfloat16* a = nullptr;
+    const __nv_bfloat16* b = nullptr;
+    int rank = 0;
+  };
+  struct Kron {
+    const __nv_bfloat16* w1 = nullptr;
+    const __nv_bfloat16* w2 = nullptr;
+    int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+    bool swap_halves = false;
+  };
+  struct Loha {
+    const __nv_bfloat16 *w1_a = nullptr, *w1_b = nullptr, *w2_a = nullptr, *w2_b = nullptr;
+    int r1 = 0, r2 = 0;
+  };
+  struct Diff {
+    const __nv_bfloat16* delta = nullptr;
+  };
+  union {
+    Lora lora{};
+    Kron kron;
+    Loha loha;
+    Diff diff;
+  };
+
+  static Factors make_lora(const __nv_bfloat16* a, const __nv_bfloat16* b, int rank, int out_rows, float scale,
+                           float alpha_scale, float strength, int row_offset = 0, const float* dora_scale = nullptr,
+                           bool dora_input_axis = false) noexcept {
+    Factors f{};
+    f.kind = AdapterKind::lora;
+    f.out_rows = out_rows;
+    f.row_offset = row_offset;
+    f.scale = scale;
+    f.alpha_scale = alpha_scale;
+    f.strength = strength;
+    f.dora_scale = dora_scale;
+    f.dora_input_axis = dora_input_axis;
+    f.lora = {a, b, rank};
+    return f;
+  }
+
+  static Factors make_kron(const __nv_bfloat16* w1, const __nv_bfloat16* w2, int r1, int c1, int r2, int c2,
+                           bool swap_halves, float scale, float alpha_scale, float strength, int row_offset = 0,
+                           const float* dora_scale = nullptr, bool dora_input_axis = false) noexcept {
+    Factors f{};
+    f.kind = AdapterKind::kron;
+    f.out_rows = r1 * r2;
+    f.row_offset = row_offset;
+    f.scale = scale;
+    f.alpha_scale = alpha_scale;
+    f.strength = strength;
+    f.dora_scale = dora_scale;
+    f.dora_input_axis = dora_input_axis;
+    f.kron = {w1, w2, r1, c1, r2, c2, swap_halves};
+    return f;
+  }
+
+  static Factors make_loha(const __nv_bfloat16* w1_a, const __nv_bfloat16* w1_b, const __nv_bfloat16* w2_a,
+                           const __nv_bfloat16* w2_b, int r1, int r2, int out_rows, float scale, float alpha_scale,
+                           float strength, int row_offset = 0, const float* dora_scale = nullptr,
+                           bool dora_input_axis = false) noexcept {
+    Factors f{};
+    f.kind = AdapterKind::loha;
+    f.out_rows = out_rows;
+    f.row_offset = row_offset;
+    f.scale = scale;
+    f.alpha_scale = alpha_scale;
+    f.strength = strength;
+    f.dora_scale = dora_scale;
+    f.dora_input_axis = dora_input_axis;
+    f.loha = {w1_a, w1_b, w2_a, w2_b, r1, r2};
+    return f;
+  }
+
+  static Factors make_diff(const __nv_bfloat16* delta, int out_rows, float scale, float strength, int row_offset = 0,
+                           const float* dora_scale = nullptr, bool dora_input_axis = false) noexcept {
+    Factors f{};
+    f.kind = AdapterKind::diff;
+    f.out_rows = out_rows;
+    f.row_offset = row_offset;
+    f.scale = scale;
+    f.alpha_scale = 1.f;
+    f.strength = strength;
+    f.dora_scale = dora_scale;
+    f.dora_input_axis = dora_input_axis;
+    f.diff = {delta};
+    return f;
+  }
 };
+static_assert(std::is_trivially_copyable_v<Factors>);
 
 struct HostFactors {
-  std::vector<__nv_bfloat16> a;
-  std::vector<__nv_bfloat16> b;
-  int rank = 0;
-  int out_rows = 0;
-  float scale = 0;
-  int row_offset = 0;
-  std::vector<__nv_bfloat16> w1;
-  std::vector<__nv_bfloat16> w2;
-  int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
-  bool swap_kron_halves = false;
+  std::vector<std::byte> storage;
+  std::vector<Factors> items;
+  HostFactors() = default;
+  HostFactors(const HostFactors&) = delete;
+  HostFactors& operator=(const HostFactors&) = delete;
+  HostFactors(HostFactors&&) noexcept = default;
+  HostFactors& operator=(HostFactors&&) noexcept = default;
 };
 
-struct Linear {
-  std::string key;
-  int rows = 0;
-  int cols = 0;
-};
-
-struct StackEntry {
-  std::size_t file_idx = 0;
-  std::string stem;
-  std::string_view down_suffix;
-  std::string_view up_suffix;
-  int row_offset = 0;
-  bool swap_up_halves = false;
+struct FileStats {
+  std::size_t matched_adapters = 0;
+  std::size_t skipped_tensors = 0;
+  std::uint64_t matched_params = 0;
+  std::uint64_t skipped_params = 0;
+  std::vector<std::string> skipped_samples;
 };
 
 struct Stack {
+  struct Impl;
   std::vector<File> files;
   std::vector<Safetensors> maps;
-  std::unordered_map<std::string, std::vector<StackEntry>> by_target;
-  Stack() = default;
+  std::vector<FileStats> stats;
+  std::unique_ptr<Impl> impl;
+  Stack();
+  ~Stack();
   Stack(const Stack&) = delete;
   Stack& operator=(const Stack&) = delete;
-  Stack(Stack&&) noexcept = default;
-  Stack& operator=(Stack&&) noexcept = default;
+  Stack(Stack&&) noexcept;
+  Stack& operator=(Stack&&) noexcept;
 };
 
+enum class KeyRole : std::uint8_t {
+  lora_down, lora_up, lora_mid,
+  lokr_w1, lokr_w2, lokr_w1_a, lokr_w1_b, lokr_w2_a, lokr_w2_b, lokr_t2,
+  hada_w1_a, hada_w1_b, hada_w2_a, hada_w2_b, hada_t1, hada_t2,
+  diff, diff_b, alpha, dora_scale,
+};
+
+struct ParsedKey {
+  std::string_view stem;
+  std::string_view adapter_name;
+  KeyRole role = KeyRole::lora_down;
+};
+
+std::optional<ParsedKey> parse_adapter_key(std::string_view name) noexcept;
+std::string_view strip_prefixes(std::string_view sv) noexcept;
+float resolve_scale(const Safetensors& map, const std::filesystem::path& path, std::string_view stem,
+                    std::string_view adapter_name, int rank, float strength);
+
 Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPolicy policy = {});
-bool is_adapter_tensor(std::string_view name) noexcept;
-bool is_kron_tensor(std::string_view name) noexcept;
-std::optional<std::string_view> peft_infix_stem(std::string_view name) noexcept;
-inline bool has_peft_adapter_infix(std::string_view name) noexcept { return peft_infix_stem(name).has_value(); }
-std::optional<SuffixPair> find_suffix_pair(const Safetensors& map, std::string_view stem) noexcept;
-float resolve_scale(const Safetensors& map, const std::filesystem::path& path, std::string_view stem, int rank,
-                    float strength);
-
-inline std::string_view strip_prefixes(std::string_view sv) noexcept {
-  for (std::string_view pfx : {"base_model.", "model.", "diffusion_model.", "transformer."}) {
-    if (sv.starts_with(pfx)) sv.remove_prefix(pfx.size());
-  }
-  return sv;
-}
-
+bool has_entries(const Stack& stack, Apply apply, std::string_view key) noexcept;
+bool has_bias_entries(const Stack& stack, Apply apply, std::string_view key) noexcept;
 std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key);
 std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key, void* memory,
                                   cudaStream_t stream, PinnedUploader* uploader = nullptr);
 std::vector<Factors> read_factors_host(const Stack& stack, Apply apply, std::string_view key, std::byte* host_dst,
                                        std::uintptr_t va_base, PinnedUploader* uploader = nullptr);
-std::vector<HostFactors> read_host(const Stack& stack, Apply apply, std::string_view key);
+HostFactors read_host(const Stack& stack, Apply apply, std::string_view key);
+void fold_bias(const Stack& stack, Apply apply, std::string_view key, std::span<float> host_bias);
+
+Factors rebase(Factors f, std::uintptr_t old_base, std::uintptr_t new_base) noexcept;
+std::uint64_t hash(const Factors& f) noexcept;
 bool try_slice_factors(std::span<const Factors> src, int row_begin, int count, std::vector<Factors>& dst);
 
 void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream,
           void* scratch = nullptr, std::size_t scratch_bytes = 0);
 std::uint32_t seed_of(std::string_view key);
 
-void norm_slice(const linear::Norm& norm, __nv_bfloat16* h, int row_begin, int row_count, int width,
-                __nv_bfloat16* out, cudaStream_t stream);
-
-void swiglu_strip(const __nv_bfloat16* fc1, int row_begin, int row_count, int cols, __nv_bfloat16* out,
-                  cudaStream_t stream);
-
-void gate_slice(const linear::Gate& gate, const __nv_bfloat16* delta, int row_begin, int row_count, int width,
-                cudaStream_t stream);
-
 inline bool can_branch_down(std::span<const Factors> factors, int full_out_rows = 0) noexcept {
   for (const Factors& f : factors) {
     if (f.scale == 0.f) continue;
-    if (f.w1) return false;
-    if (f.rank <= 0) continue;
+    if (f.kind != AdapterKind::lora || f.dora_scale != nullptr) return false;
+    if (f.lora.rank <= 0) continue;
     if (f.row_offset != 0) return false;
     if (full_out_rows > 0 && f.out_rows != full_out_rows) return false;
   }

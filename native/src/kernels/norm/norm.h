@@ -73,6 +73,9 @@ void gate_broadcast(__nv_bfloat16* h, const __nv_bfloat16* y, const float* scale
                     cudaStream_t stream, int stride = 0, const Range* ranges = nullptr, int count = 0,
                     int row_begin = 0, const std::int32_t* row_mod = nullptr);
 
+void swiglu_strip(const __nv_bfloat16* fc1, int row_begin, int row_count, int cols, __nv_bfloat16* out,
+                  cudaStream_t stream);
+
 void gelu_tanh(__nv_bfloat16* x, std::size_t count, cudaStream_t stream);
 void gelu_tanh(float* x, std::size_t count, cudaStream_t stream);
 void gelu_exact(__nv_bfloat16* x, std::size_t count, cudaStream_t stream);

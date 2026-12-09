@@ -11,13 +11,13 @@
 #include "engine/media.h"
 #include "engine/options.h"
 #include "lora/lora.h"
-#include "lora/ref_branch.h"
 #include "models/common/sampler.h"
 #include "models/common/vram.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/dwd_head.h"
 #include "models/h3/hessian_h3.h"
 #include "models/h3/lora_policy.h"
+#include "models/h3/ref_lora.h"
 #include "models/h3/refmod.h"
 #include "models/h3/request.h"
 #include "models/h3/video_vae.h"
@@ -59,7 +59,7 @@ struct ConfigureStage {
   std::string next_gpu_name;
   std::optional<plan::Resources> next_plan;
   std::optional<lora::Stack> lora_stack;
-  std::optional<std::unique_ptr<lora::RefBranch>> next_ref_lora;
+  std::optional<std::unique_ptr<model::RefLora>> next_ref_lora;
   std::optional<std::unique_ptr<engine::Codecs>> next_codecs;
   std::optional<engine::Cache> next_cache;
 };
@@ -267,12 +267,12 @@ model::CalibrateProgress make_calibrate_cb(h3_progress_fn fn, void* ctx, int cc,
   };
 }
 
-std::unique_ptr<lora::RefBranch> open_ref_lora(const model::Options& options) {
+std::unique_ptr<model::RefLora> open_ref_lora(const model::Options& options) {
   if (options.codec_opsd.lora.empty()) return nullptr;
   engine::check_file(options.codec_opsd.lora, "Ref LoRA");
-  auto ref = lora::RefBranch::open(options.codec_opsd.lora,
-                                   {model::block_count, model::hidden, model::ffn, model::heads, model::head_dim},
-                                   options.codec_opsd.lora_strength);
+  auto ref = model::RefLora::open(options.codec_opsd.lora,
+                                  {model::block_count, model::hidden, model::ffn, model::heads, model::head_dim},
+                                  options.codec_opsd.lora_strength);
   log("codec_opsd", std::format("ref_lora={} pinned_mib={:.1f}", options.codec_opsd.lora.filename().string(),
                                 double(ref->host_bytes()) / (1024.0 * 1024.0)));
   return ref;
@@ -284,7 +284,7 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
   else plan::release_caches(model.plan);
   model.arena.release();
   if (release_va) model.branch_heap.release_va(), model.heap.release_va();
-  else model.branch_heap.reset(), model.heap.reset();
+  else model.branch_heap.reset_nothrow(), model.heap.reset_nothrow();
   model.ref_lora.reset(), model.refiner_pinned.reset();
   model.stream_pieces = {}, model.weights = {}, model.buffers = {}, model.resident_blocks = 0;
 }
@@ -419,7 +419,8 @@ class H3Pipeline final : public engine::Pipeline {
                     : std::vector<lora::File>{};
     const fs::path next_overlay = model::resolve_adapter_overlay(next);
     check_files(next);
-    model::validate_head_compat(next.checkpoint, next_eff, next.dwd_adapter, next_overlay);
+    const Safetensors ckpt_probe(next.checkpoint);
+    model::validate_head_compat(ckpt_probe, next.checkpoint, next_eff, next.dwd_adapter, next_overlay);
 
     const ConfigurePlan plan = plan_configure(next, profile.precision, cur_eff, next_eff);
     next.image_vae = plan.effective_image_vae;
@@ -429,7 +430,7 @@ class H3Pipeline final : public engine::Pipeline {
                          .next_gpu_name = gpu::device_name(next_device)};
     if (plan.reopen_plan) stage.next_plan.emplace(plan::open(effective_attention(stage.next_options)));
     if (plan.weights != WeightAction::keep)
-      stage.lora_stack.emplace(lora::open(next_eff, model::linears(), model::lora_policy()));
+      stage.lora_stack.emplace(lora::open(next_eff, model::linears_for(ckpt_probe).all, model::lora_policy()));
     if (plan.reload_ref_lora) stage.next_ref_lora.emplace(open_ref_lora(stage.next_options));
 
     const gpu::Profile prev_profile = model_.profile;
@@ -820,12 +821,13 @@ void quantize_model(const engine::Options& common, const fs::path& out_path, cud
   CUDA_CHECK(cudaGetDeviceProperties(&prop, opts.device));
   const fs::path overlay = model::resolve_adapter_overlay(opts);
   const std::vector<lora::File> eff_loras = effective_loras(opts, model::has_dit_adapter_tensors(opts.dwd_adapter));
-  model::validate_head_compat(opts.checkpoint, eff_loras, opts.dwd_adapter, overlay);
+  const Safetensors ckpt_probe(opts.checkpoint);
+  model::validate_head_compat(ckpt_probe, opts.checkpoint, eff_loras, opts.dwd_adapter, overlay);
   for (const lora::File& lf : eff_loras)
     if (lf.apply == lora::Apply::branch)
       throw std::runtime_error("tela quantize folds LoRAs into exported weights; drop :branch from --lora " +
                                lf.path.filename().string());
-  const lora::Stack stack = lora::open(eff_loras, model::linears(), model::lora_policy());
+  const lora::Stack stack = lora::open(eff_loras, model::linears_for(ckpt_probe).all, model::lora_policy());
   const model::W4A4LoadOptions w4a4_opts = make_w4a4_opts(
       opts, overlay,
       make_calibrate_cb(fn, ctx, prop.major * 10 + prop.minor, parse::clean_gpu_name(prop.name),

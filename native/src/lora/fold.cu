@@ -1,10 +1,14 @@
+#include "lora/lora.h"
+#include "lora/lora_internal.cuh"
+
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/math.h"
-#include "kernels/linear/blas.h"
-#include "lora/lora.h"
+#include "kernels/common/reduce.cuh"
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -12,195 +16,270 @@
 namespace h3::lora {
 namespace {
 
-constexpr int lanes = 16, per_lane = 4, tile = lanes * per_lane, chunk = 32, threads = lanes * lanes;
+constexpr int k_threads = 256;
 constexpr std::size_t k_default_scratch_bytes = std::size_t(64) << 20;
-constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
 
-__device__ float round_bf16(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+__device__ __forceinline__ float round_bf16(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 
-__global__ void __launch_bounds__(threads)
-    patch(float* w, const __nv_bfloat16* a, const __nv_bfloat16* b, int rows, int cols, int rank, float scale) {
-  __shared__ float shared_a[chunk][tile];
-  __shared__ float shared_b[chunk][tile + 1];  // +1 pads stores to avoid bank conflicts
-  const int row0 = blockIdx.y * tile, col0 = blockIdx.x * tile, thread = threadIdx.y * lanes + threadIdx.x;
-  float sum[per_lane][per_lane] = {};
-  for (int k0 = 0; k0 < rank; k0 += chunk) {
-    for (int i = thread; i < chunk * tile; i += threads) {
-      const int k = i / tile, c = i % tile;
-      shared_a[k][c] = k0 + k < rank && col0 + c < cols ? __bfloat162float(a[std::size_t(k0 + k) * cols + col0 + c]) : 0.f;
-    }
-    for (int i = thread; i < tile * chunk; i += threads) {
-      const int r = i / chunk, k = i % chunk;
-      shared_b[k][r] = k0 + k < rank && row0 + r < rows ? __bfloat162float(b[std::size_t(row0 + r) * rank + k0 + k]) : 0.f;
-    }
-    __syncthreads();
-#pragma unroll 8
-    for (int k = 0; k < chunk; ++k) {
-      float x[per_lane], y[per_lane];
-#pragma unroll
-      for (int i = 0; i < per_lane; ++i) x[i] = shared_b[k][threadIdx.y + i * lanes], y[i] = shared_a[k][threadIdx.x + i * lanes];
-#pragma unroll
-      for (int i = 0; i < per_lane; ++i)
-#pragma unroll
-        for (int j = 0; j < per_lane; ++j) sum[i][j] = fmaf(x[i], y[j], sum[i][j]);
-    }
-    __syncthreads();
-  }
-#pragma unroll
-  for (int i = 0; i < per_lane; ++i) {
-    const int r = row0 + threadIdx.y + i * lanes;
-#pragma unroll
-    for (int j = 0; j < per_lane; ++j) {
-      const int c = col0 + threadIdx.x + j * lanes;
-      if (r >= rows || c >= cols) continue;
-      float& value = w[std::size_t(r) * cols + c];
-      value = round_bf16(round_bf16(value) + round_bf16(scale * round_bf16(sum[i][j])));
-    }
-  }
-}
-
-__global__ void apply_delta_vec4(float* __restrict__ w, const __nv_bfloat16* __restrict__ delta, std::size_t n,
-                                 float scale) {
-  const std::size_t idx4 = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t base = idx4 * 4;
-  if (base + 3 < n) {
-    float4 wv = reinterpret_cast<const float4*>(w)[idx4];
-    const uint2 dv = reinterpret_cast<const uint2*>(delta)[idx4];
-    const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&dv.x));
-    const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&dv.y));
-    wv.x = round_bf16(round_bf16(wv.x) + round_bf16(scale * f01.x));
-    wv.y = round_bf16(round_bf16(wv.y) + round_bf16(scale * f01.y));
-    wv.z = round_bf16(round_bf16(wv.z) + round_bf16(scale * f23.x));
-    wv.w = round_bf16(round_bf16(wv.w) + round_bf16(scale * f23.y));
-    reinterpret_cast<float4*>(w)[idx4] = wv;
-  } else {
-    for (std::size_t i = base; i < n; ++i) {
-      w[i] = round_bf16(round_bf16(w[i]) + round_bf16(scale * __bfloat162float(delta[i])));
-    }
-  }
-}
-
-__global__ void __launch_bounds__(threads)
-    patch_kron(float* w, const __nv_bfloat16* w1, const __nv_bfloat16* w2, int rows, int cols,
-               int r2, int c2, int c1, int row_shift, float scale) {
+__global__ void __launch_bounds__(k_threads)
+mul_bf16_inplace_kernel(__nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b, std::size_t n) {
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= std::size_t(rows) * std::size_t(cols)) return;
-  const int row = int(i / std::size_t(cols)), col = int(i % std::size_t(cols));
-  const int src_row = row < rows - row_shift ? row + row_shift : row - (rows - row_shift);
-  const float delta = __bfloat162float(w1[std::size_t(src_row / r2) * c1 + col / c2]) *
-                      __bfloat162float(w2[std::size_t(src_row % r2) * c2 + col % c2]);
-  float& value = w[i];
-  value = round_bf16(round_bf16(value) + round_bf16(scale * round_bf16(delta)));
+  if (i < n) a[i] = __float2bfloat16_rn(__bfloat162float(a[i]) * __bfloat162float(b[i]));
 }
 
-__global__ void apply_delta_scalar(float* __restrict__ w, const __nv_bfloat16* __restrict__ delta, std::size_t n,
-                                   float scale) {
+__global__ void __launch_bounds__(k_threads)
+kron_strip_kernel(__nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ w1,
+                  const __nv_bfloat16* __restrict__ w2, int r0, int m, int eff_rows, int cols,
+                  int c1, int r2, int c2, int row_shift) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= std::size_t(m) * std::size_t(cols)) return;
+  const int row = r0 + int(i / std::size_t(cols)), col = int(i % std::size_t(cols));
+  const int src_row = row < eff_rows - row_shift ? row + row_shift : row - (eff_rows - row_shift);
+  const float v = __bfloat162float(w1[std::size_t(src_row / r2) * c1 + col / c2]) *
+                  __bfloat162float(w2[std::size_t(src_row % r2) * c2 + col % c2]);
+  out[i] = __float2bfloat16_rn(v);
+}
+
+__global__ void __launch_bounds__(k_threads)
+apply_delta_kernel(float* __restrict__ w, const __nv_bfloat16* __restrict__ delta, std::size_t n, float scale,
+                   bool aligned_vec4) {
+  if (aligned_vec4) {
+    const std::size_t idx4 = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t base = idx4 * 4;
+    if (base + 3 < n) {
+      float4 wv = reinterpret_cast<const float4*>(w)[idx4];
+      const uint2 dv = reinterpret_cast<const uint2*>(delta)[idx4];
+      const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&dv.x));
+      const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&dv.y));
+      wv.x = round_bf16(round_bf16(wv.x) + round_bf16(scale * f01.x));
+      wv.y = round_bf16(round_bf16(wv.y) + round_bf16(scale * f01.y));
+      wv.z = round_bf16(round_bf16(wv.z) + round_bf16(scale * f23.x));
+      wv.w = round_bf16(round_bf16(wv.w) + round_bf16(scale * f23.y));
+      reinterpret_cast<float4*>(w)[idx4] = wv;
+    } else {
+      for (std::size_t i = base; i < n; ++i)
+        w[i] = round_bf16(round_bf16(w[i]) + round_bf16(scale * __bfloat162float(delta[i])));
+    }
+    return;
+  }
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n) w[i] = round_bf16(round_bf16(w[i]) + round_bf16(scale * __bfloat162float(delta[i])));
 }
 
-void launch_apply_delta(float* w, const __nv_bfloat16* delta, std::size_t n, float scale, cudaStream_t stream) {
-  if (n == 0) return;
-  if ((reinterpret_cast<std::uintptr_t>(w) & 15u) == 0 && (reinterpret_cast<std::uintptr_t>(delta) & 7u) == 0) {
-    const std::size_t vecs = div_up(n, std::size_t(4));
-    apply_delta_vec4<<<blocks_for(vecs, 256), 256, 0, stream>>>(w, delta, n, scale);
-  } else {
-    apply_delta_scalar<<<blocks_for(n, 256), 256, 0, stream>>>(w, delta, n, scale);
+__global__ void __launch_bounds__(k_threads)
+apply_dora_row_kernel(float* __restrict__ w, const __nv_bfloat16* __restrict__ delta,
+                      const float* __restrict__ dora_scale, int r0, int m, int cols,
+                      float alpha_scale, float strength) {
+  const int r = int(blockIdx.x);
+  if (r >= m) return;
+  __shared__ float smem[k_threads / 32];
+  float* wr = w + std::size_t(r) * cols;
+  const __nv_bfloat16* dr = delta + std::size_t(r) * cols;
+  float ss = 0.f;
+  for (int c = int(threadIdx.x); c < cols; c += k_threads) {
+    const float v = fmaf(alpha_scale, __bfloat162float(dr[c]), wr[c]);
+    ss = fmaf(v, v, ss);
   }
-  CUDA_CHECK(cudaGetLastError());
+  const float norm = sqrtf(kernels::block_reduce_sum<k_threads>(ss, smem));
+  const float inv = (norm > 1e-12f) ? (dora_scale[r0 + r] / norm) : 0.f;
+  for (int c = int(threadIdx.x); c < cols; c += k_threads) {
+    const float wv = wr[c];
+    const float v = fmaf(alpha_scale, __bfloat162float(dr[c]), wv);
+    wr[c] = round_bf16(fmaf(strength, fmaf(v, inv, -wv), wv));
+  }
 }
 
-bool try_fold_gemm(float* dst, const Factors& f, int eff_rows, int cols, std::byte* scratch, std::size_t scratch_bytes,
-                   cudaStream_t stream) {
-  const std::size_t row_bytes = std::size_t(cols) * sizeof(__nv_bfloat16);
-  if (!scratch || row_bytes == 0 || scratch_bytes < row_bytes) return false;
-  void* ws = nullptr;
-  std::size_t ws_bytes = 0;
-  std::byte* delta_ptr = scratch;
-  std::size_t delta_bytes = scratch_bytes;
-  if (scratch_bytes >= k_blas_ws_bytes + row_bytes) {
-    ws = scratch;
-    ws_bytes = k_blas_ws_bytes;
-    delta_ptr = scratch + k_blas_ws_bytes;
-    delta_bytes = scratch_bytes - k_blas_ws_bytes;
+__global__ void __launch_bounds__(k_threads)
+dora_col_norm_accum_kernel(const float* __restrict__ w, const __nv_bfloat16* __restrict__ delta,
+                           float* __restrict__ col_sq, int m, int cols, float alpha_scale) {
+  const int c = int(blockIdx.x);
+  if (c >= cols) return;
+  __shared__ float smem[k_threads / 32];
+  float ss = 0.f;
+  for (int r = int(threadIdx.x); r < m; r += k_threads) {
+    const std::size_t idx = std::size_t(r) * cols + c;
+    const float v = fmaf(alpha_scale, __bfloat162float(delta[idx]), w[idx]);
+    ss = fmaf(v, v, ss);
   }
-  const int max_strip = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(eff_rows), delta_bytes / row_bytes));
-  if (max_strip < 1) return false;
-  auto* delta = reinterpret_cast<__nv_bfloat16*>(delta_ptr);
-  for (int r0 = 0; r0 < eff_rows; r0 += max_strip) {
-    const int m = std::min(max_strip, eff_rows - r0);
-    const linear::DenseGemm g{
-        .w = f.a,
-        .x = f.b + std::size_t(r0) * std::size_t(f.rank),
-        .y = delta,
-        .m = m,
-        .n = cols,
-        .k = f.rank,
-        .ab_type = CUDA_R_16BF,
-        .cd_type = CUDA_R_16BF,
-        .compute = CUBLAS_COMPUTE_32F,
-        .ldx = f.rank,
-        .ldy = cols,
-        .alpha = 1.f,
-        .beta = 0.f,
-        .workspace = ws,
-        .workspace_bytes = ws_bytes,
-        .ldw = cols,
-        .trans_w = false,
-        .trans_x = false,
-    };
-    if (!linear::try_dense_gemm(g, stream)) return r0 == 0 ? false : throw std::runtime_error("lora fold: mid-strip cuBLASLt failure");
-    launch_apply_delta(dst + std::size_t(r0) * std::size_t(cols), delta, std::size_t(m) * std::size_t(cols), f.scale,
-                       stream);
+  const float total = kernels::block_reduce_sum<k_threads>(ss, smem);
+  if (threadIdx.x == 0) col_sq[c] += total;
+}
+
+__global__ void __launch_bounds__(k_threads)
+apply_dora_col_kernel(float* __restrict__ w, const __nv_bfloat16* __restrict__ delta,
+                      const float* __restrict__ col_sq, const float* __restrict__ dora_scale,
+                      int m, int cols, float alpha_scale, float strength) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= std::size_t(m) * std::size_t(cols)) return;
+  const int c = int(i % std::size_t(cols));
+  const float norm = sqrtf(col_sq[c]);
+  const float inv = (norm > 1e-12f) ? (dora_scale[c] / norm) : 0.f;
+  const float wv = w[i];
+  const float v = fmaf(alpha_scale, __bfloat162float(delta[i]), wv);
+  w[i] = round_bf16(fmaf(strength, fmaf(v, inv, -wv), wv));
+}
+
+void validate_factor(const Factors& f, int eff_rows, int cols) {
+  switch (f.kind) {
+    case AdapterKind::lora:
+      if (f.lora.rank < 1 || !f.lora.a || !f.lora.b)
+        throw std::runtime_error("lora fold: invalid lora factor (rank=" + std::to_string(f.lora.rank) + ")");
+      return;
+    case AdapterKind::kron:
+      if (!f.kron.w1 || !f.kron.w2 || f.kron.r1 < 1 || f.kron.c1 < 1 || f.kron.r2 < 1 || f.kron.c2 < 1 ||
+          std::int64_t(f.kron.r1) * f.kron.r2 != eff_rows || std::int64_t(f.kron.c1) * f.kron.c2 != cols ||
+          (f.kron.swap_halves && eff_rows % 2 != 0))
+        throw std::runtime_error("lora fold: invalid kron factor shape");
+      return;
+    case AdapterKind::loha:
+      if (!f.loha.w1_a || !f.loha.w1_b || !f.loha.w2_a || !f.loha.w2_b || f.loha.r1 < 1 || f.loha.r2 < 1)
+        throw std::runtime_error("lora fold: invalid loha factor");
+      return;
+    case AdapterKind::diff:
+      if (!f.diff.delta) throw std::runtime_error("lora fold: null diff delta pointer");
+      return;
   }
-  return true;
+  throw std::runtime_error("lora fold: unknown adapter kind");
+}
+
+const __nv_bfloat16* materialize_strip(const Factors& f, int r0, int m, int eff_rows, int cols,
+                                       __nv_bfloat16* d1, __nv_bfloat16* d2, void* blas_ws,
+                                       std::size_t blas_ws_bytes, cudaStream_t stream) {
+  switch (f.kind) {
+    case AdapterKind::lora:
+      detail::bf16_gemm(f.lora.b + std::size_t(r0) * f.lora.rank, f.lora.a, d1, m, cols, f.lora.rank,
+                        f.lora.rank, cols, 1.f, 0.f, blas_ws, blas_ws_bytes, stream, false);
+      return d1;
+    case AdapterKind::loha: {
+      detail::bf16_gemm(f.loha.w1_a + std::size_t(r0) * f.loha.r1, f.loha.w1_b, d1, m, cols, f.loha.r1,
+                        f.loha.r1, cols, 1.f, 0.f, blas_ws, blas_ws_bytes, stream, false);
+      detail::bf16_gemm(f.loha.w2_a + std::size_t(r0) * f.loha.r2, f.loha.w2_b, d2, m, cols, f.loha.r2,
+                        f.loha.r2, cols, 1.f, 0.f, blas_ws, blas_ws_bytes, stream, false);
+      const std::size_t n = std::size_t(m) * cols;
+      mul_bf16_inplace_kernel<<<blocks_for(n, k_threads), k_threads, 0, stream>>>(d1, d2, n);
+      CUDA_CHECK(cudaGetLastError());
+      return d1;
+    }
+    case AdapterKind::kron: {
+      const int row_shift = f.kron.swap_halves ? eff_rows / 2 : 0;
+      const std::size_t n = std::size_t(m) * cols;
+      kron_strip_kernel<<<blocks_for(n, k_threads), k_threads, 0, stream>>>(
+          d1, f.kron.w1, f.kron.w2, r0, m, eff_rows, cols, f.kron.c1, f.kron.r2, f.kron.c2, row_shift);
+      CUDA_CHECK(cudaGetLastError());
+      return d1;
+    }
+    case AdapterKind::diff:
+      return f.diff.delta + std::size_t(r0) * cols;
+  }
+  return nullptr;
 }
 
 }
 
 void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream, void* scratch,
           std::size_t scratch_bytes) {
-  if (factors.empty()) return;
+  if (factors.empty() || rows <= 0 || cols <= 0) return;
+
+  const std::size_t row_bytes = std::size_t(cols) * sizeof(__nv_bfloat16);
+  const std::size_t col_sq_bytes = round_up(std::size_t(cols) * sizeof(float), detail::k_align);
+  std::size_t min_need = 0, ideal_need = 0;
+  for (const Factors& f : factors) {
+    if (f.strength == 0.f || (f.dora_scale == nullptr && f.scale == 0.f)) continue;
+    const int eff_rows = f.out_rows > 0 ? f.out_rows : rows;
+    const std::size_t strips = (f.kind == AdapterKind::loha) ? 2 : (f.kind == AdapterKind::diff ? 0 : 1);
+    const std::size_t ws = (f.kind == AdapterKind::lora || f.kind == AdapterKind::loha) ? detail::k_blas_ws_bytes : 0;
+    const std::size_t cs = (f.dora_scale && f.dora_input_axis) ? col_sq_bytes : 0;
+    const std::size_t one_strip = strips > 0 ? (strips * round_up(row_bytes, detail::k_align)) : 0;
+    const std::size_t full_strip =
+        strips > 0 ? (strips * round_up(std::size_t(std::max(1, eff_rows)) * row_bytes, detail::k_align)) : 0;
+    min_need = std::max(min_need, ws + cs + one_strip);
+    ideal_need = std::max(ideal_need, ws + cs + full_strip);
+  }
+
   Arena local_arena;
   auto* work = static_cast<std::byte*>(scratch);
   std::size_t work_bytes = scratch_bytes;
-  if (!work || work_bytes < std::size_t(cols) * sizeof(__nv_bfloat16)) {
-    std::size_t max_delta = 0;
-    for (const Factors& f : factors) {
-      if (f.w1) continue;
-      const int eff_rows = f.out_rows > 0 ? f.out_rows : rows;
-      max_delta = std::max(max_delta, std::size_t(std::max(0, eff_rows)) * std::size_t(cols) * sizeof(__nv_bfloat16));
-    }
-    const std::size_t need = std::min(k_default_scratch_bytes, round_up(max_delta, std::size_t(256)) + k_blas_ws_bytes);
-    if (max_delta > 0 && local_arena.try_resize(need)) {
-      work = local_arena.at(0);
-      work_bytes = local_arena.capacity();
-    }
+  if (min_need > 0 && (!work || work_bytes < min_need)) {
+    const std::size_t alloc_bytes = std::max(min_need, std::min(k_default_scratch_bytes, ideal_need));
+    local_arena.resize(alloc_bytes);
+    work = local_arena.at(0);
+    work_bytes = local_arena.capacity();
   }
+
   for (const Factors& f : factors) {
+    if (f.strength == 0.f || (f.dora_scale == nullptr && f.scale == 0.f)) continue;
     const int eff_rows = f.out_rows > 0 ? f.out_rows : rows;
     const auto end = std::int64_t(f.row_offset) + eff_rows;
     if (f.row_offset < 0 || eff_rows <= 0 || end > rows)
       throw std::out_of_range("lora fold: row slice [" + std::to_string(f.row_offset) + ", " +
                               std::to_string(end) + ") exceeds rows " + std::to_string(rows));
-    float* dst = w + std::size_t(f.row_offset) * std::size_t(cols);
-    if (f.w1) {
-      if (!f.w2 || f.r1 < 1 || f.r2 < 1 || f.c1 < 1 || f.c2 < 1 ||
-          std::int64_t(f.r1) * f.r2 != eff_rows || std::int64_t(f.c1) * f.c2 != cols ||
-          (f.swap_kron_halves && eff_rows % 2 != 0))
-        throw std::runtime_error("lora fold: invalid kron factor shape");
-      const int row_shift = f.swap_kron_halves ? eff_rows / 2 : 0;
-      const std::size_t n = std::size_t(eff_rows) * std::size_t(cols);
-      patch_kron<<<blocks_for(n, threads), threads, 0, stream>>>(
-          dst, f.w1, f.w2, eff_rows, cols, f.r2, f.c2, f.c1, row_shift, f.scale);
-    } else {
-      if (f.rank < 1 || !f.a || !f.b)
-        throw std::runtime_error("lora fold: factors with rank " + std::to_string(f.rank) + " or no data");
-      if (try_fold_gemm(dst, f, eff_rows, cols, work, work_bytes, stream)) continue;
-      patch<<<dim3(div_up(cols, tile), div_up(eff_rows, tile)), dim3(lanes, lanes), 0, stream>>>(
-          dst, f.a, f.b, eff_rows, cols, f.rank, f.scale);
+    validate_factor(f, eff_rows, cols);
+
+    float* dst = w + std::size_t(f.row_offset) * cols;
+    std::byte* cur = work;
+    std::size_t rem = work_bytes;
+    void* blas_ws = nullptr;
+    std::size_t blas_ws_bytes = 0;
+    if ((f.kind == AdapterKind::lora || f.kind == AdapterKind::loha) && rem >= detail::k_blas_ws_bytes + row_bytes) {
+      blas_ws = cur;
+      blas_ws_bytes = detail::k_blas_ws_bytes;
+      cur += detail::k_blas_ws_bytes;
+      rem -= detail::k_blas_ws_bytes;
     }
-    CUDA_CHECK(cudaGetLastError());
+    float* col_sq = nullptr;
+    if (f.dora_scale && f.dora_input_axis) {
+      col_sq = reinterpret_cast<float*>(cur);
+      cur += col_sq_bytes;
+      rem -= col_sq_bytes;
+      CUDA_CHECK(cudaMemsetAsync(col_sq, 0, std::size_t(cols) * sizeof(float), stream));
+    }
+
+    int strip = eff_rows;
+    __nv_bfloat16 *d1 = nullptr, *d2 = nullptr;
+    if (f.kind != AdapterKind::diff) {
+      const std::size_t n_strips = (f.kind == AdapterKind::loha) ? 2 : 1;
+      const std::size_t per_strip_bytes = (rem / n_strips) & ~(detail::k_align - 1);
+      strip = int(std::min<std::size_t>(std::size_t(eff_rows), per_strip_bytes / row_bytes));
+      if (strip < 1) throw std::runtime_error("lora fold: insufficient scratch for single row strip");
+      d1 = reinterpret_cast<__nv_bfloat16*>(cur);
+      if (n_strips == 2) d2 = reinterpret_cast<__nv_bfloat16*>(cur + per_strip_bytes);
+    }
+
+    if (f.dora_scale && f.dora_input_axis) {
+      for (int r0 = 0; r0 < eff_rows; r0 += strip) {
+        const int m = std::min(strip, eff_rows - r0);
+        const __nv_bfloat16* delta = materialize_strip(f, r0, m, eff_rows, cols, d1, d2, blas_ws, blas_ws_bytes, stream);
+        dora_col_norm_accum_kernel<<<cols, k_threads, 0, stream>>>(
+            dst + std::size_t(r0) * cols, delta, col_sq, m, cols, f.alpha_scale);
+        CUDA_CHECK(cudaGetLastError());
+      }
+      for (int r0 = 0; r0 < eff_rows; r0 += strip) {
+        const int m = std::min(strip, eff_rows - r0);
+        const __nv_bfloat16* delta = materialize_strip(f, r0, m, eff_rows, cols, d1, d2, blas_ws, blas_ws_bytes, stream);
+        const std::size_t n = std::size_t(m) * cols;
+        apply_dora_col_kernel<<<blocks_for(n, k_threads), k_threads, 0, stream>>>(
+            dst + std::size_t(r0) * cols, delta, col_sq, f.dora_scale, m, cols, f.alpha_scale, f.strength);
+        CUDA_CHECK(cudaGetLastError());
+      }
+      continue;
+    }
+
+    for (int r0 = 0; r0 < eff_rows; r0 += strip) {
+      const int m = std::min(strip, eff_rows - r0);
+      const __nv_bfloat16* delta = materialize_strip(f, r0, m, eff_rows, cols, d1, d2, blas_ws, blas_ws_bytes, stream);
+      float* dst_r = dst + std::size_t(r0) * cols;
+      if (f.dora_scale) {
+        apply_dora_row_kernel<<<m, k_threads, 0, stream>>>(dst_r, delta, f.dora_scale, r0, m, cols, f.alpha_scale,
+                                                           f.strength);
+      } else {
+        const std::size_t n = std::size_t(m) * cols;
+        const bool vec4 = ((reinterpret_cast<std::uintptr_t>(dst_r) & 15u) == 0) &&
+                          ((reinterpret_cast<std::uintptr_t>(delta) & 7u) == 0);
+        const std::size_t count = vec4 ? div_up(n, std::size_t(4)) : n;
+        apply_delta_kernel<<<blocks_for(count, k_threads), k_threads, 0, stream>>>(dst_r, delta, n, f.scale, vec4);
+      }
+      CUDA_CHECK(cudaGetLastError());
+    }
   }
   if (local_arena.capacity() > 0) gpu::sync_setup(stream);
 }

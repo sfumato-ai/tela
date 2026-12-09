@@ -234,8 +234,10 @@ h3_apply_warnings(h3_engine_util)
 add_library(h3_dit STATIC
   src/models/h3/layout.cpp
   src/models/h3/lora_policy.cpp
+  src/models/h3/ref_lora.cpp
   src/models/h3/step_head.cpp
   src/models/h3/dit.cpp
+  src/models/h3/dit_branch.cpp
   src/models/h3/dit_graph.cpp
   src/models/h3/dit_quantize.cpp
   src/models/h3/dit_weights.cpp
@@ -539,7 +541,7 @@ if(H3_TESTS)
   h3_add_test(cpu kernels_nvfp4_format tests/cpu/kernels_nvfp4_format.cpp h3_kernels h3_engine)
   h3_add_test(cpu kernels_w4a4_c tests/cpu/kernels_w4a4_c.cpp h3_kernels tela_w4a4)
   h3_add_test(cpu layout_regroup tests/cpu/layout_regroup.cpp h3_dit)
-  h3_add_test(cpu lora_kohya tests/cpu/lora_kohya.cpp h3_lora h3_dit)
+  h3_add_test(cpu lora_universal tests/cpu/lora_universal.cpp h3_lora h3_dit)
   h3_add_test(cpu model_anyflow2 tests/cpu/model_anyflow2.cpp h3_dit h3_engine)
   h3_add_test(cpu model_blob_store tests/cpu/model_blob_store.cpp h3_common h3_h3_pipeline)
   h3_add_test(cpu model_linears tests/cpu/model_linears.cpp h3_dit)
@@ -591,9 +593,9 @@ if(H3_TESTS)
   h3_add_test(l0 kernels_linear_w4a8 tests/l0/kernels_linear_w4a8.cu h3_kernels)
   h3_add_test(l0 kernels_norm tests/l0/kernels_norm.cpp h3_kernels)
   h3_add_test(bench kernels_roofline tests/l0/kernels_roofline.cu h3_kernels h3_video_vae h3_audio_vae h3_qwen3vl)
-  h3_add_test(l0 lora_lokr_branch tests/l0/lora_lokr_branch.cu h3_lora)
-  h3_add_test(l0 lora_ref_branch tests/l0/lora_ref_branch.cu h3_lora)
-  h3_add_test(l0 lora_row_offset tests/l0/lora_row_offset.cu h3_nn)
+  h3_add_test(l0 lora_fold_universal tests/l0/lora_fold_universal.cu h3_lora h3_dit)
+  h3_add_test(l0 lora_branch_universal tests/l0/lora_branch_universal.cu h3_lora h3_dit)
+  h3_add_test(l0 lora_h3_lifecycle tests/l0/lora_h3_lifecycle.cu h3_lora h3_dit)
   h3_add_test(l0 model_branch_heap tests/l0/model_branch_heap.cpp h3_dit)
   h3_add_test(l0 model_cuda_graph tests/l0/model_cuda_graph.cpp h3_dit)
   h3_add_test(l0 model_weight_backing tests/l0/model_weight_backing.cpp h3_dit)
@@ -615,7 +617,6 @@ if(H3_TESTS)
   h3_add_test(l1 kernels_linear_bf16_golden tests/l1/kernels_linear_bf16_golden.cu h3_kernels)
   h3_add_test(l1 kernels_linear_int8_golden tests/l1/kernels_linear_int8_golden.cpp h3_kernels)
   h3_add_test(l1 kernels_norm_golden tests/l1/kernels_norm_golden.cpp h3_kernels)
-  h3_add_test(l0 lora_lokr_fold tests/l1/lora_lokr_fold.cu h3_lora)
   h3_add_test(l1 model_block tests/l1/model_block.cpp h3_dit h3_engine)
   h3_add_test(l1 model_load tests/l1/model_load.cpp h3_dit)
   h3_add_test(l1 model_lora_fold tests/l1/model_lora_fold.cu h3_dit)

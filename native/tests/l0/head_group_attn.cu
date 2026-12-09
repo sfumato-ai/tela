@@ -91,26 +91,19 @@ struct LinearFixture {
 
 void check_lokr_slicing_rules() {
   std::vector<lora::Factors> dst;
-  lora::Factors ok_lokr{};
-  ok_lokr.w1 = reinterpret_cast<const __nv_bfloat16*>(0x10000);
-  ok_lokr.w2 = reinterpret_cast<const __nv_bfloat16*>(0x20000);
-  ok_lokr.r1 = 16;
-  ok_lokr.c1 = 8;
-  ok_lokr.r2 = 64;
-  ok_lokr.c2 = 32;
-  ok_lokr.out_rows = 1024;
-  ok_lokr.scale = 1.f;
-  ok_lokr.swap_kron_halves = false;
+  const lora::Factors ok_lokr = lora::Factors::make_kron(
+      reinterpret_cast<const __nv_bfloat16*>(0x10000), reinterpret_cast<const __nv_bfloat16*>(0x20000),
+      16, 8, 64, 32, false, 1.f, 1.f, 1.f, 0);
   require(lora::try_slice_factors(std::span(&ok_lokr, 1), 256, 256, dst), "divisible LoKr must slice");
-  require(dst.size() == 1 && dst[0].r1 == 4 && dst[0].out_rows == 256, "sliced LoKr shape mismatch");
+  require(dst.size() == 1 && dst[0].kron.r1 == 4 && dst[0].out_rows == 256, "sliced LoKr shape mismatch");
 
   lora::Factors bad_swap = ok_lokr;
-  bad_swap.swap_kron_halves = true;
+  bad_swap.kron.swap_halves = true;
   require(!lora::try_slice_factors(std::span(&bad_swap, 1), 256, 256, dst),
           "swap_kron_halves LoKr must be rejected");
 
   lora::Factors bad_div = ok_lokr;
-  bad_div.r2 = 96;
+  bad_div.kron.r2 = 96;
   require(!lora::try_slice_factors(std::span(&bad_div, 1), 256, 256, dst),
           "non-divisible LoKr r2 must be rejected");
 }
@@ -136,9 +129,8 @@ void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t s
   const DeviceBuf<__nv_bfloat16> d_w1(test_gpu::rand_bf16(rng, sz(k_out / 32, 4), 0.08));
   const DeviceBuf<__nv_bfloat16> d_w2(test_gpu::rand_bf16(rng, sz(32, k_in / 4), 0.08));
   std::vector<lora::Factors> branches(2);
-  branches[0] = {.a = d_lora_a.ptr, .b = d_lora_b.ptr, .rank = 8, .out_rows = k_out, .scale = 0.5f, .row_offset = 0};
-  branches[1] = {.out_rows = k_out, .scale = 0.25f, .row_offset = 0, .w1 = d_w1.ptr, .w2 = d_w2.ptr,
-                 .r1 = k_out / 32, .c1 = 4, .r2 = 32, .c2 = k_in / 4, .swap_kron_halves = false};
+  branches[0] = lora::Factors::make_lora(d_lora_a.ptr, d_lora_b.ptr, 8, k_out, 0.5f, 0.5f, 1.f, 0);
+  branches[1] = lora::Factors::make_kron(d_w1.ptr, d_w2.ptr, k_out / 32, 4, 32, k_in / 4, false, 0.25f, 0.25f, 1.f, 0);
 
   struct Combo {
     const char* name;

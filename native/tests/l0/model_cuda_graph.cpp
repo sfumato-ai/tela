@@ -10,7 +10,7 @@
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "models/h3/layout.h"
-#include "lora/ref_branch.h"
+#include "models/h3/ref_lora.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit.h"
 #include "models/h3/lora_policy.h"
@@ -236,6 +236,8 @@ struct SyntheticDit {
     shared.k_norm = alloc_bf16(head_dim, 0.05f, 1.0f);
     shared.adaln = alloc_bf16(std::size_t(k_adaln_rows) * curve_dim, 0.01f);
     shared.adaln_bias = alloc_f32(k_adaln_rows, 0.01f);
+    shared.base_adaln = shared.adaln;
+    shared.base_adaln_bias = shared.adaln_bias;
     for (int i = 0; i < block_count; ++i) model.weights.blocks[i] = shared;
 
     RefinerBlock rblk{};
@@ -264,17 +266,22 @@ struct SyntheticDit {
     w.has_audio = true;
     w.head.kind = HeadKind::plain;
     w.head.pdd_steps = 1;
-    w.video_patch = alloc_bf16(std::size_t(hidden) * video_in, 0.01f);
-    w.video_patch_bias = alloc_f32(hidden, 0.01f);
-    w.audio_patch = alloc_bf16(std::size_t(hidden) * audio_in, 0.01f);
-    w.audio_patch_bias = alloc_f32(hidden, 0.01f);
+    w.io.video_patch = alloc_bf16(std::size_t(hidden) * video_in, 0.01f);
+    w.io.video_patch_bias = alloc_f32(hidden, 0.01f);
+    w.io.audio_patch = alloc_bf16(std::size_t(hidden) * audio_in, 0.01f);
+    w.io.audio_patch_bias = alloc_f32(hidden, 0.01f);
     w.head_norm = alloc_bf16(hidden, 0.05f, 1.0f);
-    w.head_adaln = alloc_bf16(std::size_t(2 * hidden) * curve_dim, 0.01f);
-    w.head_adaln_bias = alloc_f32(2 * hidden, 0.01f);
+    w.io.head_adaln = alloc_bf16(std::size_t(2 * hidden) * curve_dim, 0.01f);
+    w.io.head_adaln_bias = alloc_f32(2 * hidden, 0.01f);
+    w.base_io = w.io;
     w.head.video_w = alloc_bf16(std::size_t(video_in) * hidden, 0.01f);
     w.head.video_b = alloc_f32(video_in, 0.01f);
     w.head.audio_w = alloc_bf16(std::size_t(audio_in) * hidden, 0.01f);
     w.head.audio_b = alloc_f32(audio_in, 0.01f);
+    w.head.base_video_w = w.head.video_w;
+    w.head.base_video_b = w.head.video_b;
+    w.head.base_audio_w = w.head.audio_w;
+    w.head.base_audio_b = w.head.audio_b;
     CUDA_CHECK(cudaStreamSynchronize(stream));
   }
 };
@@ -583,7 +590,7 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
   {
     const std::filesystem::path lora_path = write_dummy_ref_lora();
     const Request ref_req = make_request(16, 1, 8, 8, 8, sigmas, 0.f, 0, 16);
-    dit.model.ref_lora = lora::RefBranch::open(lora_path, {block_count, hidden, ffn, heads, head_dim}, 1.0f);
+    dit.model.ref_lora = model::RefLora::open(lora_path, {block_count, hidden, ffn, heads, head_dim}, 1.0f);
     plan::Settings on_attn;
     on_attn.cuda_graph = plan::CudaGraph::on;
     perf::state().reset();

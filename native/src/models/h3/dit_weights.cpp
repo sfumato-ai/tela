@@ -1,6 +1,7 @@
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit_weights_internal.h"
 #include "models/h3/dit_sampler_internal.h"
+#include "models/h3/lora_policy.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -110,22 +111,50 @@ linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format tar
   return out;
 }
 
+const __nv_bfloat16* load_bf16_weight(const Load& l, const lora::Linear& linear) {
+  if (lora::has_entries(l.stack, lora::Apply::fold, linear.key)) {
+    Load fold_l = l;
+    fold_l.block_dev_copies = nullptr;
+    return static_cast<const __nv_bfloat16*>(load_linear(fold_l, linear, Format::bf16).codes);
+  }
+  return upload<__nv_bfloat16>(l, strip_diffusion_prefix(linear.key) + ".weight", {linear.rows, linear.cols});
+}
+
+const float* upload_bias_with_fold(const Load& l, const std::string& rel_name, std::int64_t count,
+                                   std::string_view lora_key, bool round_bf16, bool allow_missing) {
+  std::vector<float> values(static_cast<std::size_t>(count), 0.f);
+  if (!allow_missing || has_tensor(l, rel_name)) {
+    const ResolvedTensor res = resolve_tensor(l, rel_name);
+    ::h3::expect_float(*res.file, res.name, {count});
+    read_into(*res.file, res.name, values.data(), static_cast<std::size_t>(count));
+  }
+  if (!lora_key.empty() && lora::has_bias_entries(l.stack, lora::Apply::fold, lora_key))
+    lora::fold_bias(l.stack, lora::Apply::fold, lora_key, values);
+  if (round_bf16) {
+    for (float& v : values) v = __bfloat162float(__float2bfloat16_rn(v));
+  }
+  void* to = l.alloc(values.size() * sizeof(float));
+  upload(l, to, values.data(), values.size() * sizeof(float));
+  return static_cast<const float*>(to);
+}
+
 namespace {
 
-void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Linear>& linears,
-                         std::size_t& refiner_idx, void* out_stage) {
+void load_refiner_pinned(Model& model, const Load& l, const H3Linears& h3_lin, void* out_stage) {
   using bf16 = __nv_bfloat16;
+  const auto ref_lins = h3_lin.refiner_gemms();
+  const lora::Linear& cond_lin = h3_lin.condition();
   Bump measure = Bump::measure();
-  std::size_t idx = refiner_idx;
+  std::size_t idx = 0;
   for (int i = 0; i < refiner_block_count; ++i) {
     measure.alloc<bf16>(hidden);
     measure.alloc<bf16>(hidden);
     measure.alloc<bf16>(head_dim);
     measure.alloc<bf16>(head_dim);
     for (int j = 0; j < 4; ++j, ++idx)
-      measure.alloc<std::byte>(linear::weight_bytes(Format::bf16, linears[idx].rows, linears[idx].cols));
+      measure.alloc<std::byte>(linear::weight_bytes(Format::bf16, ref_lins[idx].rows, ref_lins[idx].cols));
   }
-  measure.alloc<std::byte>(linear::weight_bytes(Format::bf16, linears[idx].rows, linears[idx].cols));
+  measure.alloc<std::byte>(linear::weight_bytes(Format::bf16, cond_lin.rows, cond_lin.cols));
   model.refiner_pinned = Pinned::unpinned(measure.bytes());
   Bump host = Bump::over(model.refiner_pinned->data(), model.refiner_pinned->size());
   auto alloc_host = [&](std::size_t b) { return host.alloc<std::byte>(b); };
@@ -140,8 +169,7 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
   };
 
   std::vector<bf16> host_tmp;
-  auto load_host_linear = [&](linear::Weight& dst_w) {
-    const lora::Linear& lin = linears[refiner_idx++];
+  auto load_host_linear = [&](const lora::Linear& lin, linear::Weight& dst_w) {
     std::byte* dst = alloc_host(linear::weight_bytes(Format::bf16, lin.rows, lin.cols));
     const Bf16Materialized m = materialize_bf16_linear(l, lin, out_stage, reinterpret_cast<bf16*>(dst), host_tmp);
     if (m.kind == Bf16Source::raw_host) {
@@ -156,6 +184,7 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
     }
     dst_w = wrap_weight(dst, Format::bf16, lin.rows, lin.cols);
   };
+  std::size_t ridx = 0;
   for (int i = 0; i < refiner_block_count; ++i) {
     const std::string at = "token_refiner.blocks." + std::to_string(i) + ".";
     RefinerBlock& block = model.weights.refiner[i];
@@ -163,9 +192,10 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
     block.norm2 = copy_tensor_to_host(at + "norm2.weight", {hidden});
     block.q_norm = copy_tensor_to_host(at + "attn.q_norm.weight", {head_dim});
     block.k_norm = copy_tensor_to_host(at + "attn.k_norm.weight", {head_dim});
-    for (linear::Weight* weight : {&block.qkv, &block.out, &block.fc1, &block.fc2}) load_host_linear(*weight);
+    for (linear::Weight* weight : {&block.qkv, &block.out, &block.fc1, &block.fc2})
+      load_host_linear(ref_lins[ridx++], *weight);
   }
-  load_host_linear(model.weights.condition);
+  load_host_linear(cond_lin, model.weights.condition);
   if (!host_batch.empty()) read_host_batch(l, host_batch);
 }
 
@@ -186,80 +216,9 @@ std::string_view detect_overlay_root(const Safetensors& file) {
 
 std::optional<OverlayMatch> resolve_overlay_name(const Safetensors& overlay, std::string_view overlay_root,
                                                  std::string_view rel_name) {
-  auto check = [&](std::string_view candidate, bool swap) -> std::optional<OverlayMatch> {
-    std::string full;
-    full.reserve(overlay_root.size() + candidate.size());
-    full.append(overlay_root).append(candidate);
-    if (overlay.has(full)) return OverlayMatch{std::move(full), swap};
-    return std::nullopt;
-  };
-  if (auto hit = check(rel_name, false)) return hit;
-
-  constexpr std::pair<std::string_view, std::string_view> k_basic_aliases[] = {
-      {"video_patch_proj.weight", "proj_in.weight"},
-      {"video_patch_proj.bias", "proj_in.bias"},
-      {"audio_patch_proj.weight", "audio_proj_in.weight"},
-      {"audio_patch_proj.bias", "audio_proj_in.bias"},
-      {"condition_proj.weight", "context_embedder.weight"},
-      {"condition_proj.bias", "context_embedder.bias"},
-      {"adaln_t_table", "time_embedder.table"},
-      {"final_layer.norm.weight", "norm_out.norm.weight"},
-      {"final_layer.adaln_proj.linear.weight", "norm_out.linear.weight"},
-      {"final_layer.adaln_proj.linear.bias", "norm_out.linear.bias"},
-      {"final_layer.adaln_proj.linear.bias", "norm_out.folded_bias"},
-      {"final_layer.video_out.weight", "proj_out.weight"},
-      {"final_layer.video_out.bias", "proj_out.bias"},
-      {"final_layer.audio_out.weight", "audio_proj_out.weight"},
-      {"final_layer.audio_out.bias", "audio_proj_out.bias"},
-  };
-  for (const auto& [canonical, alias] : k_basic_aliases) {
-    if (rel_name == canonical) {
-      if (auto hit = check(alias, false)) return hit;
-    }
-  }
-
-  std::string_view diff_prefix;
-  std::string_view rest;
-  if (rel_name.starts_with("blocks.")) {
-    diff_prefix = "transformer_blocks.";
-    rest = rel_name.substr(std::string_view("blocks.").size());
-  } else if (rel_name.starts_with("token_refiner.blocks.")) {
-    diff_prefix = "token_refiner.refiner_blocks.";
-    rest = rel_name.substr(std::string_view("token_refiner.blocks.").size());
-  } else {
-    return std::nullopt;
-  }
-
-  const std::size_t dot = rest.find('.');
-  if (dot == std::string_view::npos) return std::nullopt;
-  const std::string_view idx = rest.substr(0, dot);
-  const std::string_view tail = rest.substr(dot);
-
-  auto try_block = [&](std::string_view mapped_tail, bool swap) -> std::optional<OverlayMatch> {
-    std::string alias;
-    alias.reserve(diff_prefix.size() + idx.size() + mapped_tail.size());
-    alias.append(diff_prefix).append(idx).append(mapped_tail);
-    return check(alias, swap);
-  };
-
-  struct TailAlias { std::string_view canonical, alias; bool swap; };
-  constexpr TailAlias k_block_tails[] = {
-      {".norm1.weight", ".norm1.weight", false},
-      {".norm2.weight", ".norm2.weight", false},
-      {".adaln_proj.linear.weight", ".adaln_proj.linear.weight", false},
-      {".adaln_proj.linear.bias", ".adaln_proj.linear.bias", false},
-      {".adaln_proj.linear.bias", ".adaln_proj.folded_bias", false},
-      {".attn.q_norm.weight", ".attn.norm_q.weight", false},
-      {".attn.k_norm.weight", ".attn.norm_k.weight", false},
-      {".attn.qkv_proj.weight", ".attn.to_qkv.weight", false},
-      {".attn.out_proj.weight", ".attn.to_out.0.weight", false},
-      {".mlp.fc1.weight", ".ff.net.0.proj.weight", true},
-      {".mlp.fc2.weight", ".ff.net.2.weight", false},
-  };
-  for (const TailAlias& t : k_block_tails)
-    if (tail == t.canonical)
-      if (auto hit = try_block(t.alias, t.swap)) return hit;
-  return std::nullopt;
+  auto hit = resolve_h3_overlay_name(overlay, overlay_root, rel_name);
+  if (!hit) return std::nullopt;
+  return OverlayMatch{std::move(hit->name), hit->swap_row_halves};
 }
 
 std::string strip_diffusion_prefix(std::string_view key) {
@@ -347,15 +306,8 @@ void drain_uploader(const Load& l) {
   if (l.uploader) l.uploader->drain();
 }
 
-const float* upload_adaln_bias(const Load& l, const std::string& name, std::int64_t count) {
-  const ResolvedTensor res = resolve_tensor(l, name);
-  ::h3::expect_float(*res.file, res.name, {count});
-  std::vector<float> values(static_cast<std::size_t>(count));
-  read_into(*res.file, res.name, values.data(), static_cast<std::size_t>(count));
-  for (std::int64_t i = 0; i < count; ++i) values[i] = __bfloat162float(__float2bfloat16_rn(values[i]));
-  void* to = l.alloc(static_cast<std::size_t>(count) * sizeof(float));
-  upload(l, to, values.data(), static_cast<std::size_t>(count) * sizeof(float));
-  return static_cast<const float*>(to);
+const float* upload_adaln_bias(const Load& l, const std::string& name, std::int64_t count, std::string_view lora_key) {
+  return upload_bias_with_fold(l, name, count, lora_key, true, false);
 }
 
 linear::Weight wrap_weight(void* memory, Format format, int rows, int cols) {
@@ -449,12 +401,14 @@ std::size_t block_header_bytes() {
 void load_block_header(const Load& l, int i, Block& block) {
   using bf16 = __nv_bfloat16;
   const std::string at = "blocks." + std::to_string(i) + ".";
+  const std::string adaln_key = "diffusion_model." + at + "adaln_proj.linear";
+  const lora::Linear adaln_lin{adaln_key, int(k_adaln_rows), curve_dim, 0, lora::BranchKind::shadow_fold, true};
   block.norm1 = upload<bf16>(l, at + "norm1.weight", {hidden});
   block.norm2 = upload<bf16>(l, at + "norm2.weight", {hidden});
   block.q_norm = upload<bf16>(l, at + "attn.q_norm.weight", {head_dim});
   block.k_norm = upload<bf16>(l, at + "attn.k_norm.weight", {head_dim});
-  block.adaln = upload<bf16>(l, at + "adaln_proj.linear.weight", {k_adaln_rows, curve_dim});
-  block.adaln_bias = upload_adaln_bias(l, at + "adaln_proj.linear.bias", k_adaln_rows);
+  block.adaln = load_bf16_weight(l, adaln_lin);
+  block.adaln_bias = upload_adaln_bias(l, at + "adaln_proj.linear.bias", k_adaln_rows, adaln_key);
 }
 
 void finish_block(Model& model, Load& l, int i, std::byte* stage_buf) {
@@ -555,6 +509,7 @@ struct ResidencyPlan {
   bool offload_refiner = false;
   std::size_t ref_value_bytes = 0, ref_stage_bytes = 0, ref_factor_bytes = 0, ref_out_bytes = 0;
   std::size_t blk_value_bytes = 0, blk_stage_bytes = 0, blk_factor_bytes = 0;
+  std::size_t adaln_value_bytes = 0, adaln_stage_bytes = 0, adaln_factor_bytes = 0;
   bool blk_needs_fold_or_convert = false;
 };
 
@@ -606,31 +561,33 @@ void validate_quantized_checkpoint(const std::filesystem::path& checkpoint, cons
 void load_output_head(const detail::Load& l, std::string_view prefix, int out_dim, int pdd_steps,
                       const __nv_bfloat16*& weight, const float*& bias, bool allow_missing_bias = false) {
   using bf16 = __nv_bfloat16;
+  const std::string key = "diffusion_model." + std::string(prefix);
   const std::string w_name = std::string(prefix) + ".weight", b_name = std::string(prefix) + ".bias";
-  const bool has_bias = !allow_missing_bias || detail::has_tensor(l, b_name);
+  const lora::Linear lin{key, std::max(1, pdd_steps) * out_dim, hidden, out_dim, lora::BranchKind::shadow_fold, true};
   if (pdd_steps <= 1) {
-    weight = detail::upload<bf16>(l, w_name, {out_dim, hidden});
-    if (has_bias) {
-      bias = detail::upload<float>(l, b_name, {out_dim});
-    } else {
-      const std::vector<float> zeros(std::size_t(out_dim), 0.f);
-      void* dev_b = l.alloc(zeros.size() * sizeof(float));
-      detail::upload(l, dev_b, zeros.data(), zeros.size() * sizeof(float));
-      bias = static_cast<const float*>(dev_b);
-    }
+    weight = detail::load_bf16_weight(l, lin);
+    bias = detail::upload_bias_with_fold(l, b_name, out_dim, key, false, allow_missing_bias);
     return;
   }
   const std::size_t one_w = std::size_t(out_dim) * hidden, one_b = std::size_t(out_dim);
   const std::size_t total_w = std::size_t(pdd_steps) * one_w, total_b = std::size_t(pdd_steps) * one_b;
-  const detail::ResolvedTensor rw = detail::resolve_tensor(l, w_name);
-  expect_float(*rw.file, rw.name, {std::int64_t(pdd_steps) * out_dim, hidden});
   std::vector<float> raw_w(total_w), raw_b(total_b, 0.f);
-  read_into(*rw.file, rw.name, raw_w.data(), total_w);
-  if (has_bias) {
+  if (lora::has_entries(l.stack, lora::Apply::fold, key)) {
+    detail::load_folded_fp32(l, lin);
+    CUDA_CHECK(cudaMemcpyAsync(raw_w.data(), l.values, total_w * sizeof(float), cudaMemcpyDeviceToHost, l.stream));
+    gpu::sync_download(l.stream);
+  } else {
+    const detail::ResolvedTensor rw = detail::resolve_tensor(l, w_name);
+    expect_float(*rw.file, rw.name, {std::int64_t(pdd_steps) * out_dim, hidden});
+    read_into(*rw.file, rw.name, raw_w.data(), total_w);
+  }
+  if (!allow_missing_bias || detail::has_tensor(l, b_name)) {
     const detail::ResolvedTensor rb = detail::resolve_tensor(l, b_name);
     expect_float(*rb.file, rb.name, {std::int64_t(pdd_steps) * out_dim});
     read_into(*rb.file, rb.name, raw_b.data(), total_b);
   }
+  if (lora::has_bias_entries(l.stack, lora::Apply::fold, key))
+    lora::fold_bias(l.stack, lora::Apply::fold, key, raw_b);
   std::vector<bf16> bank_w(total_w);
   for (int k = 0; k < pdd_steps; ++k) {
     for (std::size_t i = 0; i < one_w; ++i)
@@ -655,18 +612,29 @@ void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weig
   w.head.pdd_steps = pdd.steps;
   w.head.pdd_audio_steps = w.has_audio ? pdd.audio_steps : 1;
   w.head.pdd_sigmas = pdd.sigmas;
-  w.video_patch = detail::upload<bf16>(l, "video_patch_proj.weight", {hidden, video_in});
-  w.video_patch_bias = detail::upload<float>(l, "video_patch_proj.bias", {hidden});
+
+  const lora::Linear vp{"diffusion_model.video_patch_proj", hidden, video_in, 0, lora::BranchKind::shadow_fold, true};
+  w.io.video_patch = detail::load_bf16_weight(l, vp);
+  w.io.video_patch_bias = detail::upload_bias_with_fold(l, "video_patch_proj.bias", hidden, vp.key);
   if (w.has_audio) {
-    w.audio_patch = detail::upload<bf16>(l, "audio_patch_proj.weight", {hidden, audio_in});
-    w.audio_patch_bias = detail::upload<float>(l, "audio_patch_proj.bias", {hidden});
+    const lora::Linear ap{"diffusion_model.audio_patch_proj", hidden, audio_in, 0, lora::BranchKind::shadow_fold, true};
+    w.io.audio_patch = detail::load_bf16_weight(l, ap);
+    w.io.audio_patch_bias = detail::upload_bias_with_fold(l, "audio_patch_proj.bias", hidden, ap.key);
   }
   w.head_norm = detail::upload<bf16>(l, "final_layer.norm.weight", {hidden});
-  w.head_adaln = detail::upload<bf16>(l, "final_layer.adaln_proj.linear.weight", {2 * hidden, curve_dim});
-  w.head_adaln_bias = detail::upload_adaln_bias(l, "final_layer.adaln_proj.linear.bias", 2 * hidden);
+  const lora::Linear ha{"diffusion_model.final_layer.adaln_proj.linear", 2 * hidden, curve_dim, 0,
+                        lora::BranchKind::shadow_fold, true};
+  w.io.head_adaln = detail::load_bf16_weight(l, ha);
+  w.io.head_adaln_bias = detail::upload_adaln_bias(l, "final_layer.adaln_proj.linear.bias", 2 * hidden, ha.key);
+  w.base_io = w.io;
+
   load_output_head(l, "final_layer.video_out", video_in, w.head.pdd_steps, w.head.video_w, w.head.video_b);
   if (w.has_audio)
     load_output_head(l, "final_layer.audio_out", audio_in, w.head.pdd_audio_steps, w.head.audio_w, w.head.audio_b, true);
+  w.head.base_video_w = w.head.video_w;
+  w.head.base_video_b = w.head.video_b;
+  w.head.base_audio_w = w.head.audio_w;
+  w.head.base_audio_b = w.head.audio_b;
   if (w.head.pdd_steps > 1) {
     w.head.kind = HeadKind::pdd;
     log("pdd", std::format("loaded PDD head bank: video_steps={} audio_steps={} sigmas={} has_audio={}",
@@ -680,44 +648,80 @@ void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weig
   w.refiner_norm = detail::upload<bf16>(l, "token_refiner.final_norm.weight", {hidden});
 }
 
-ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, const std::vector<lora::Linear>& linears,
+std::size_t shadow_fold_branch_bytes(const lora::Stack& stack, const lora::Linear& lin) {
+  std::size_t bytes = 0;
+  if (lora::has_entries(stack, lora::Apply::branch, lin.key))
+    bytes += round_up(std::size_t(lin.rows) * std::size_t(lin.cols) * sizeof(__nv_bfloat16), std::size_t(256));
+  if (lin.has_bias && lora::has_bias_entries(stack, lora::Apply::branch, lin.key))
+    bytes += round_up(std::size_t(lin.rows) * sizeof(float), std::size_t(256));
+  return bytes;
+}
+
+ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, const H3Linears& h3_lin,
                                  const lora::Stack& stack, const W4A4LoadOptions& w4a4, bool self_contained) {
   using linear::Format;
   ResidencyPlan plan;
   const std::size_t owned = model.heap.mapped() + model.arena.capacity() + model.branch_heap.mapped();
   plan.effective_budget_bytes = vram::usable_bytes(model.heap.device(), owned, w4a4.vram_budget);
 
-  const std::size_t block_linear_count = std::size_t(block_count) * 4;
   std::size_t total_blocks_est = std::size_t(block_count) * detail::block_header_bytes();
   std::size_t refiner_cond_bytes = 0;
   const Format target = model.profile.precision.weights;
-  for (std::size_t i = 0; i < linears.size(); ++i) {
-    const lora::Linear& linear = linears[i];
-    const std::size_t br_bytes = round_up(lora::factor_bytes(stack, lora::Apply::branch, linear.key), std::size_t(256));
+
+  for (const lora::Linear& lin : h3_lin.block_gemms()) {
+    const std::size_t br_bytes = round_up(lora::factor_bytes(stack, lora::Apply::branch, lin.key), std::size_t(256));
     plan.expected_branch_bytes += br_bytes;
-    if (i < block_linear_count) {
-      total_blocks_est += linear::weight_bytes(target, linear.rows, linear.cols);
-      if (self_contained) continue;
-    } else {
-      plan.branch_non_block_bytes += br_bytes;
-      refiner_cond_bytes += linear::weight_bytes(Format::bf16, linear.rows, linear.cols);
-    }
-    const Format stored = detail::check_linear(l, linear);
-    const std::size_t vbytes = std::size_t(linear.rows) * linear.cols * sizeof(float);
-    const std::size_t sbytes = linear::weight_bytes(stored, linear.rows, linear.cols);
-    const std::size_t fbytes = lora::factor_bytes(stack, lora::Apply::fold, linear.key);
-    if (i < block_linear_count) {
+    total_blocks_est += linear::weight_bytes(target, lin.rows, lin.cols);
+    if (self_contained) continue;
+    const Format stored = detail::check_linear(l, lin);
+    const std::size_t vbytes = std::size_t(lin.rows) * lin.cols * sizeof(float);
+    const std::size_t sbytes = linear::weight_bytes(stored, lin.rows, lin.cols);
+    const std::size_t fbytes = lora::factor_bytes(stack, lora::Apply::fold, lin.key);
+    plan.blk_value_bytes = std::max(plan.blk_value_bytes, vbytes);
+    plan.blk_stage_bytes = std::max(plan.blk_stage_bytes, sbytes);
+    plan.blk_factor_bytes = std::max(plan.blk_factor_bytes, fbytes);
+    if (fbytes > 0 || stored != target) plan.blk_needs_fold_or_convert = true;
+  }
+
+  for (const lora::Linear& lin : h3_lin.block_adalns()) {
+    const std::size_t br_bytes = shadow_fold_branch_bytes(stack, lin);
+    plan.expected_branch_bytes += br_bytes;
+    plan.branch_non_block_bytes += br_bytes;
+    const std::size_t fbytes = lora::factor_bytes(stack, lora::Apply::fold, lin.key);
+    if (fbytes > 0) {
+      const Format stored = detail::check_linear(l, lin);
+      const std::size_t vbytes = std::size_t(lin.rows) * lin.cols * sizeof(float);
+      const std::size_t sbytes = linear::weight_bytes(stored, lin.rows, lin.cols);
       plan.blk_value_bytes = std::max(plan.blk_value_bytes, vbytes);
       plan.blk_stage_bytes = std::max(plan.blk_stage_bytes, sbytes);
       plan.blk_factor_bytes = std::max(plan.blk_factor_bytes, fbytes);
-      if (fbytes > 0 || stored != target) plan.blk_needs_fold_or_convert = true;
-    } else if (fbytes > 0 || stored != Format::bf16) {
-      plan.ref_value_bytes = std::max(plan.ref_value_bytes, vbytes);
-      plan.ref_stage_bytes = std::max(plan.ref_stage_bytes, sbytes);
-      plan.ref_factor_bytes = std::max(plan.ref_factor_bytes, fbytes);
-      plan.ref_out_bytes = std::max(plan.ref_out_bytes, linear::weight_bytes(Format::bf16, linear.rows, linear.cols));
+      plan.adaln_value_bytes = std::max(plan.adaln_value_bytes, vbytes);
+      plan.adaln_stage_bytes = std::max(plan.adaln_stage_bytes, sbytes);
+      plan.adaln_factor_bytes = std::max(plan.adaln_factor_bytes, fbytes);
+      plan.blk_needs_fold_or_convert = true;
     }
   }
+
+  auto scan_non_block = [&](const lora::Linear& lin, bool is_refiner_or_cond) {
+    const std::size_t br_bytes = lin.branch == lora::BranchKind::shadow_fold
+                                     ? shadow_fold_branch_bytes(stack, lin)
+                                     : round_up(lora::factor_bytes(stack, lora::Apply::branch, lin.key), std::size_t(256));
+    plan.expected_branch_bytes += br_bytes;
+    plan.branch_non_block_bytes += br_bytes;
+    if (is_refiner_or_cond) refiner_cond_bytes += linear::weight_bytes(Format::bf16, lin.rows, lin.cols);
+    const std::size_t fbytes = lora::factor_bytes(stack, lora::Apply::fold, lin.key);
+    const Format stored = (is_refiner_or_cond || fbytes > 0) ? detail::check_linear(l, lin) : Format::bf16;
+    if (fbytes > 0 || stored != Format::bf16) {
+      plan.ref_value_bytes = std::max(plan.ref_value_bytes, std::size_t(lin.rows) * lin.cols * sizeof(float));
+      plan.ref_stage_bytes = std::max(plan.ref_stage_bytes, linear::weight_bytes(stored, lin.rows, lin.cols));
+      plan.ref_factor_bytes = std::max(plan.ref_factor_bytes, fbytes);
+      plan.ref_out_bytes = std::max(plan.ref_out_bytes, linear::weight_bytes(Format::bf16, lin.rows, lin.cols));
+    }
+  };
+  for (const lora::Linear& lin : h3_lin.refiner_gemms()) scan_non_block(lin, true);
+  scan_non_block(h3_lin.condition(), true);
+  for (const lora::Linear& lin : h3_lin.head_io()) scan_non_block(lin, false);
+
   const std::size_t arena_floor = detail::load_arena_floor_bytes(model);
   plan.offload_refiner =
       (total_blocks_est + refiner_cond_bytes + plan.expected_branch_bytes + arena_floor) > plan.effective_budget_bytes;
@@ -726,18 +730,20 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
 
 void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::filesystem::path& checkpoint,
                        bool self_contained_w4a4, bool self_contained_nvfp4, const W4A4LoadOptions& w4a4,
-                       const std::vector<lora::Linear>& linears, const ResidencyPlan& plan,
+                       const H3Linears& h3_lin, const ResidencyPlan& plan,
                        std::chrono::steady_clock::time_point t_load_start) {
   using linear::Format;
   Weights& w = model.weights;
+  const auto blk_gemms = h3_lin.block_gemms();
   int resident = block_count;
   if (model.profile.precision.weights == Format::int4 || model.profile.precision.weights == Format::nvfp4) {
     const bool is_nvfp4 = model.profile.precision.weights == Format::nvfp4;
     resident = detail::load_quantized_blocks(
         is_nvfp4 ? quant::Format::nvfp4 : quant::Format::w4a4, model, l, scratch, checkpoint,
-        is_nvfp4 ? self_contained_nvfp4 : self_contained_w4a4, w4a4, linears, plan.effective_budget_bytes,
-        plan.blk_value_bytes, plan.blk_stage_bytes, plan.blk_factor_bytes, t_load_start,
-        plan.expected_branch_bytes, plan.branch_non_block_bytes);
+        is_nvfp4 ? self_contained_nvfp4 : self_contained_w4a4, w4a4, h3_lin, plan.effective_budget_bytes,
+        plan.blk_value_bytes, plan.blk_stage_bytes, plan.blk_factor_bytes, plan.adaln_value_bytes,
+        plan.adaln_stage_bytes, plan.adaln_factor_bytes, t_load_start, plan.expected_branch_bytes,
+        plan.branch_non_block_bytes);
   } else {
     const Format target = model.profile.precision.weights;
     constexpr std::size_t k_fold_gemm_scratch = std::size_t(64) << 20;
@@ -750,7 +756,7 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
     resident = detail::load_dit_blocks(
         model, l, scratch, plan.effective_budget_bytes, fold_scratch,
         [&](int i, int j) {
-          const lora::Linear& lin = linears[std::size_t(i) * 4 + j];
+          const lora::Linear& lin = blk_gemms[std::size_t(i) * 4 + j];
           return linear::weight_bytes(target, lin.rows, lin.cols);
         },
         [&](int) {
@@ -764,7 +770,7 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
             }
           }
         },
-        [&](int, int, std::size_t idx) { return detail::load_linear(l, linears[idx], target); },
+        [&](int, int, std::size_t idx) { return detail::load_linear(l, blk_gemms[idx], target); },
         [&](int i) {
           if (w4a4.on_calibrate) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load_start).count();
@@ -831,10 +837,11 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   model.vram_budget = w4a4.vram_budget;
   Weights& w = model.weights = {};
 
-  const std::vector<lora::Linear> linears = model::linears();
+  const bool has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
+  const PddConfig pdd = detail::detect_pdd_config(file, l);
+  const H3Linears h3_lin = linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1);
   const ResidencyPlan plan =
-      plan_dit_residency(model, l, linears, stack, w4a4, self_contained_w4a4 || self_contained_nvfp4);
-  load_non_block_weights(file, l, w);
+      plan_dit_residency(model, l, h3_lin, stack, w4a4, self_contained_w4a4 || self_contained_nvfp4);
 
   Heap scratch;
   void* ref_out_stage = nullptr;
@@ -846,13 +853,16 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
       l.fold_scratch_bytes = std::size_t(64) << 20;
       l.fold_scratch = scratch.alloc(l.fold_scratch_bytes);
     }
-    if (plan.offload_refiner) ref_out_stage = scratch.alloc(plan.ref_out_bytes);
+    if (plan.offload_refiner && plan.ref_out_bytes > 0) ref_out_stage = scratch.alloc(plan.ref_out_bytes);
   }
 
-  std::size_t refiner_idx = std::size_t(block_count) * 4;
+  load_non_block_weights(file, l, w);
+
+  const auto ref_lins = h3_lin.refiner_gemms();
   if (plan.offload_refiner) {
-    detail::load_refiner_pinned(model, l, linears, refiner_idx, ref_out_stage);
+    detail::load_refiner_pinned(model, l, h3_lin, ref_out_stage);
   } else {
+    std::size_t ridx = 0;
     for (int i = 0; i < refiner_block_count; ++i) {
       const std::string at = "token_refiner.blocks." + std::to_string(i) + ".";
       RefinerBlock& block = w.refiner[i];
@@ -861,11 +871,24 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
       block.q_norm = detail::upload<bf16>(l, at + "attn.q_norm.weight", {head_dim});
       block.k_norm = detail::upload<bf16>(l, at + "attn.k_norm.weight", {head_dim});
       for (linear::Weight* weight : {&block.qkv, &block.out, &block.fc1, &block.fc2})
-        *weight = detail::load_linear(l, linears[refiner_idx++], Format::bf16);
+        *weight = detail::load_linear(l, ref_lins[ridx++], Format::bf16);
     }
-    w.condition = detail::load_linear(l, linears[refiner_idx++], Format::bf16);
+    w.condition = detail::load_linear(l, h3_lin.condition(), Format::bf16);
   }
-  w.condition.bias = detail::upload<bf16>(l, "condition_proj.bias", {hidden});
+  if (lora::has_bias_entries(l.stack, lora::Apply::fold, h3_lin.condition().key)) {
+    const detail::ResolvedTensor rb = detail::resolve_tensor(l, "condition_proj.bias");
+    expect_float(*rb.file, rb.name, {hidden});
+    std::vector<float> f32(hidden);
+    read_into(*rb.file, rb.name, f32.data(), hidden);
+    lora::fold_bias(l.stack, lora::Apply::fold, h3_lin.condition().key, f32);
+    std::vector<bf16> folded(hidden);
+    for (int i = 0; i < hidden; ++i) folded[i] = __float2bfloat16_rn(f32[i]);
+    void* to = l.alloc(std::size_t(hidden) * sizeof(bf16));
+    detail::upload(l, to, folded.data(), std::size_t(hidden) * sizeof(bf16));
+    w.condition.bias = static_cast<const bf16*>(to);
+  } else {
+    w.condition.bias = detail::upload<bf16>(l, "condition_proj.bias", {hidden});
+  }
 
   if (scratch.used() > 0) {
     gpu::sync_setup(stream);
@@ -877,8 +900,12 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   model.heap.align_granularity();
   w.non_block_bytes = model.heap.used();
 
-  stream_dit_blocks(model, l, scratch, checkpoint, self_contained_w4a4, self_contained_nvfp4, w4a4, linears, plan,
+  stream_dit_blocks(model, l, scratch, checkpoint, self_contained_w4a4, self_contained_nvfp4, w4a4, h3_lin, plan,
                     t_load_start);
+  for (int i = 0; i < block_count; ++i) {
+    w.blocks[i].base_adaln = w.blocks[i].adaln;
+    w.blocks[i].base_adaln_bias = w.blocks[i].adaln_bias;
+  }
   if (overlay_owner && l.overlay_hits > 0) {
     log("adapter_overlay", std::format("applied {} weight overrides from {}", l.overlay_hits,
                                        w4a4.adapter_overlay.filename().string()));
@@ -892,133 +919,6 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   if (drop_page_cache) {
     file.advise_dontneed();
     os::trim_working_set(std::size_t(256) << 20);
-  }
-}
-
-void clear_branches(Model& model, bool release_va) noexcept {
-  model.graph_cache.reset();
-  Weights& w = model.weights;
-  w.branch_factors.clear();
-  w.branch_block_offset = {};
-  w.branch_block_bytes = {};
-  w.branch_non_block_bytes = 0;
-  for (int i = 0; i < block_count; ++i) {
-    w.blocks[i].branch = {};
-    w.block_span[i].branch_offset = {};
-    w.block_span[i].branch_bytes = {};
-  }
-  for (RefinerBlock& blk : w.refiner) blk.branch = {};
-  w.condition_branch = {};
-  model.branch_resident_blocks = block_count;
-  model.branch_rebase_buf.clear();
-  if (!w.head.basis_in_main_heap && w.head.kind == HeadKind::horizon_basis) {
-    w.head.kind = HeadKind::plain;
-    w.head.video_basis = {};
-    w.head.audio_basis = {};
-    w.head.default_final_step_scale = 0.5f;
-    w.head.default_steps = 4;
-  }
-  if (release_va) model.branch_heap.release_va();
-  else model.branch_heap.reset();
-}
-
-void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream) {
-  Weights& w = model.weights;
-  const auto branch_basis = resolve_branch_basis(stack, w.head, w.has_audio);
-  clear_branches(model, false);
-
-  const std::vector<lora::Linear> linears = model::linears();
-  const std::size_t block_linear_count = std::size_t(block_count) * 4;
-  struct Slice { std::size_t begin = 0, count = 0; };
-  std::vector<Slice> slices(linears.size());
-  std::vector<std::size_t> linear_bytes(linears.size(), 0);
-  bool any_block_branch = false;
-  for (std::size_t i = 0; i < linears.size(); ++i) {
-    linear_bytes[i] = lora::factor_bytes(stack, lora::Apply::branch, linears[i].key);
-    if (i < block_linear_count && linear_bytes[i] > 0) any_block_branch = true;
-  }
-
-  PinnedUploader uploader("lora_branch_unpinned");
-  std::size_t total_bytes = 0;
-  for (std::size_t i = block_linear_count; i < linears.size(); ++i) {
-    const std::size_t bytes = linear_bytes[i];
-    if (bytes == 0) continue;
-    void* mem = model.branch_heap.alloc(bytes, 256);
-    std::vector<lora::Factors> factors =
-        lora::read_factors(stack, lora::Apply::branch, linears[i].key, mem, stream, &uploader);
-    slices[i] = {w.branch_factors.size(), factors.size()};
-    w.branch_factors.insert(w.branch_factors.end(), factors.begin(), factors.end());
-    total_bytes += bytes;
-  }
-  if (branch_basis && w.head.has_output_head()) {
-    load_basis_head(*branch_basis, model.branch_heap, w.has_audio, w.head, false, stream, &uploader);
-  }
-  if (model.branch_heap.used() > 0 || any_block_branch) {
-    model.branch_heap.align_granularity();
-    w.branch_non_block_bytes = model.branch_heap.used();
-  }
-
-  if (any_block_branch) {
-    const std::size_t gran = model.branch_heap.ensure_granularity();
-    if (gran == 0) throw std::runtime_error("model::attach_branches: branch_heap granularity is zero");
-    std::size_t total_logical = w.branch_non_block_bytes;
-    for (int i = 0; i < block_count; ++i) {
-      std::size_t raw = 0;
-      for (int j = 0; j < 4; ++j)
-        if (const std::size_t lb = linear_bytes[std::size_t(i) * 4 + j]; lb > 0) raw = round_up(raw, std::size_t(256)) + lb;
-      total_logical += round_up(raw, gran);
-    }
-    const int init_resident = std::clamp(model.resident_blocks, 0, block_count);
-    for (int i = 0; i < block_count; ++i) {
-      model.branch_heap.align_granularity();
-      w.branch_block_offset[i] = model.branch_heap.used();
-      if (i == init_resident && total_logical > w.branch_non_block_bytes) model.branch_heap.reserve_host(total_logical);
-      for (int j = 0; j < 4; ++j) {
-        const std::size_t k = std::size_t(i) * 4 + j, bytes = linear_bytes[k];
-        if (bytes == 0) continue;
-        void* ptr = (i < init_resident) ? model.branch_heap.alloc(bytes, 256) : model.branch_heap.alloc_unmapped(bytes, 256);
-        const std::size_t off_in_heap = reinterpret_cast<std::uintptr_t>(ptr) - model.branch_heap.base_address();
-        w.block_span[i].branch_offset[j] = off_in_heap - w.branch_block_offset[i];
-        w.block_span[i].branch_bytes[j] = bytes;
-        auto factors = (i < init_resident)
-            ? lora::read_factors(stack, lora::Apply::branch, linears[k].key, ptr, stream, &uploader)
-            : lora::read_factors_host(stack, lora::Apply::branch, linears[k].key,
-                                      model.branch_heap.host_mut_at(off_in_heap), reinterpret_cast<std::uintptr_t>(ptr), &uploader);
-        slices[k] = {w.branch_factors.size(), factors.size()};
-        w.branch_factors.insert(w.branch_factors.end(), factors.begin(), factors.end());
-        total_bytes += bytes;
-      }
-      w.branch_block_bytes[i] = model.branch_heap.used() - w.branch_block_offset[i];
-    }
-    model.branch_heap.align_granularity();
-    model.branch_resident_blocks = init_resident;
-  }
-  uploader.drain();
-
-  std::size_t idx = 0;
-  auto span_at = [&](std::size_t k) -> std::span<const lora::Factors> {
-    if (slices[k].count == 0) return {};
-    return {w.branch_factors.data() + slices[k].begin, slices[k].count};
-  };
-  std::size_t max_blk_factors = 0;
-  for (int i = 0; i < block_count; ++i) {
-    std::size_t cnt = 0;
-    for (int j = 0; j < 4; ++j) {
-      w.blocks[i].branch[j] = span_at(idx++);
-      cnt += w.blocks[i].branch[j].size();
-    }
-    max_blk_factors = std::max(max_blk_factors, cnt);
-  }
-  model.branch_rebase_buf.reserve(max_blk_factors);
-  for (int i = 0; i < refiner_block_count; ++i)
-    for (int j = 0; j < 4; ++j) w.refiner[i].branch[j] = span_at(idx++);
-  w.condition_branch = span_at(idx++);
-
-  gpu::sync_setup(stream);
-  if (!w.branch_factors.empty()) {
-    log("lora_branch", std::format("attached {} factor pairs ({:.1f} MiB, mapped={:.1f} MiB)", w.branch_factors.size(),
-                                   double(total_bytes) / (1024.0 * 1024.0),
-                                   double(model.branch_heap.mapped()) / (1024.0 * 1024.0)));
   }
 }
 

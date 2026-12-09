@@ -173,6 +173,17 @@ void Heap::clear_allocations() noexcept {
 }
 
 void Heap::release() noexcept {
+  reset_nothrow();
+  if (base_ != 0) {
+    (void)driver().mem_address_free(CUdeviceptr(base_), reserved_);
+    base_ = 0;
+    reserved_ = 0;
+    granularity_ = 0;
+  }
+  device_ = -1;
+}
+
+void Heap::reset_nothrow() noexcept {
   if (!handles_.empty()) {
     int prev_device = -1;
     const bool switched = (device_ >= 0 && cudaGetDevice(&prev_device) == cudaSuccess && prev_device != device_);
@@ -182,13 +193,6 @@ void Heap::release() noexcept {
     (void)cudaGetLastError();
   }
   clear_allocations();
-  if (base_ != 0) {
-    (void)driver().mem_address_free(CUdeviceptr(base_), reserved_);
-    base_ = 0;
-    reserved_ = 0;
-    granularity_ = 0;
-  }
-  device_ = -1;
 }
 
 void Heap::unmap_from(std::size_t keep_chunks, bool is_nothrow) {

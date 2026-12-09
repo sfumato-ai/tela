@@ -20,10 +20,6 @@ namespace {
 
 constexpr int k_coeff_tile = 256, k_threads = 256;
 constexpr std::size_t k_align = 256, k_gemm_ws_bytes = std::size_t(4) << 20;
-constexpr lora::SuffixPair k_lora_pairs[] = {
-    {".lora_A.weight", ".lora_B.weight"}, {".lora_down.weight", ".lora_up.weight"}};
-constexpr std::string_view k_all_tails[] = {
-    ".lora_A.weight", ".lora_down.weight", ".lora_B.weight", ".lora_up.weight", ".alpha"};
 
 struct CoeffTile {
   float c[k_coeff_tile];
@@ -70,39 +66,39 @@ ScratchLayout scratch_layout(int out_dim, int rank, int basis_count) noexcept {
 }
 
 struct StreamTensors {
-  std::string stem, a_name, b_name;
+  std::string stem, adapter_name, a_name, b_name;
   const TensorView *a = nullptr, *b = nullptr;
 };
 
+bool matches_any_spec(std::string_view raw_stem, std::span<const StreamSpec> specs) noexcept {
+  const std::string_view bare = lora::strip_prefixes(raw_stem);
+  return std::any_of(specs.begin(), specs.end(), [&](const StreamSpec& sp) { return bare == sp.stem; });
+}
+
 std::optional<StreamTensors> find_stream(const Safetensors& st, std::string_view canonical_stem) {
+  std::optional<StreamTensors> found;
   for (const std::string& name : st.names()) {
-    const std::string_view sv(name);
-    for (const lora::SuffixPair& pair : k_lora_pairs) {
-      if (!sv.ends_with(pair.down)) continue;
-      const std::string_view raw = sv.substr(0, sv.size() - pair.down.size());
-      if (lora::strip_prefixes(raw) != canonical_stem) continue;
-      std::string stem(raw), b_name = stem + std::string(pair.up);
-      return StreamTensors{std::move(stem), name, b_name, &st.at(name), st.has(b_name) ? &st.at(b_name) : nullptr};
+    const auto pk = lora::parse_adapter_key(name);
+    if (!pk || (pk->role != lora::KeyRole::lora_down && pk->role != lora::KeyRole::lora_up)) continue;
+    if (lora::strip_prefixes(pk->stem) != canonical_stem) continue;
+    if (!found) found = StreamTensors{std::string(pk->stem), std::string(pk->adapter_name), {}, {}, nullptr, nullptr};
+    if (pk->role == lora::KeyRole::lora_down && !found->a) {
+      found->a_name = name;
+      found->a = &st.at(name);
+      if (!pk->adapter_name.empty()) found->adapter_name = std::string(pk->adapter_name);
+    } else if (pk->role == lora::KeyRole::lora_up && !found->b) {
+      found->b_name = name;
+      found->b = &st.at(name);
+      if (!pk->adapter_name.empty()) found->adapter_name = std::string(pk->adapter_name);
     }
   }
-  return std::nullopt;
+  return (found && found->a) ? found : std::nullopt;
 }
 
 template <class Fn>
 void for_each_stream(const Safetensors& st, std::span<const StreamSpec> specs, Fn&& fn) {
   for (std::size_t i = 0; i < specs.size(); ++i)
     if (const auto f = find_stream(st, specs[i].stem); f && f->b) fn(i, specs[i], *f);
-}
-
-std::optional<std::string_view> strip_tail(std::string_view sv, std::span<const std::string_view> tails) noexcept {
-  for (std::string_view t : tails)
-    if (sv.ends_with(t)) return sv.substr(0, sv.size() - t.size());
-  return std::nullopt;
-}
-
-bool matches_any_spec(std::string_view raw_stem, std::span<const StreamSpec> specs) noexcept {
-  const std::string_view bare = lora::strip_prefixes(raw_stem);
-  return std::any_of(specs.begin(), specs.end(), [&](const StreamSpec& sp) { return bare == sp.stem; });
 }
 
 std::optional<std::string_view> find_meta(const Safetensors& st, std::string_view k1, std::string_view k2 = "") {
@@ -214,8 +210,14 @@ Meta parse_meta(const Safetensors& st, const std::filesystem::path& path) {
 
 bool has_any_stream(const Safetensors& st, std::span<const StreamSpec> specs) noexcept {
   for (const std::string& name : st.names()) {
-    if (const auto p = lora::peft_infix_stem(name); p && matches_any_spec(*p, specs)) return true;
-    if (const auto s = strip_tail(name, k_all_tails); s && matches_any_spec(*s, specs)) return true;
+    const auto pk = lora::parse_adapter_key(name);
+    if (!pk) continue;
+    if (matches_any_spec(pk->stem, specs)) return true;
+    if (pk->role == lora::KeyRole::alpha) {
+      if (const std::size_t dot = pk->stem.rfind('.'); dot != std::string_view::npos &&
+          matches_any_spec(pk->stem.substr(0, dot), specs))
+        return true;
+    }
   }
   return false;
 }
@@ -223,13 +225,15 @@ bool has_any_stream(const Safetensors& st, std::span<const StreamSpec> specs) no
 void validate_streams(const Safetensors& st, const std::filesystem::path& path, std::span<const StreamSpec> specs,
                       float strength) {
   if (!std::isfinite(strength)) throw std::runtime_error(path.string() + ": non-finite LoRA strength");
-  const auto orphan_tails = std::span(k_all_tails).subspan(2);
   for (const std::string& name : st.names()) {
-    if (const auto p = lora::peft_infix_stem(name); p && matches_any_spec(*p, specs))
-      throw std::runtime_error(std::format("{}: unconverted PEFT adapter infix in '{}'; convert with scripts/convert_anyflow2.py",
-                                           path.string(), name));
-    if (const auto p = strip_tail(name, orphan_tails);
-        p && matches_any_spec(*p, specs) && !lora::find_suffix_pair(st, *p).has_value())
+    const auto pk = lora::parse_adapter_key(name);
+    if (!pk || pk->role == lora::KeyRole::lora_down) continue;
+    std::string_view stem = pk->stem;
+    if (pk->role == lora::KeyRole::alpha && !matches_any_spec(stem, specs)) {
+      if (const std::size_t dot = stem.rfind('.'); dot != std::string_view::npos) stem = stem.substr(0, dot);
+    }
+    if (!matches_any_spec(stem, specs)) continue;
+    if (!find_stream(st, lora::strip_prefixes(stem)).has_value())
       throw std::runtime_error(std::format("{}: orphaned basis_proj tensor '{}' has no matching lora_A/lora_down",
                                            path.string(), name));
   }
@@ -242,16 +246,18 @@ void validate_streams(const Safetensors& st, const std::filesystem::path& path, 
       continue;
     }
     if (!found->b)
-      throw std::runtime_error(std::format("{}: {} has no matching {}", path.string(), found->a_name, found->b_name));
+      throw std::runtime_error(std::format("{}: {} has no matching up weight", path.string(), found->a_name));
     const TensorView &a = *found->a, &b = *found->b;
-    const bool ok = is_float_dtype(a.dtype) && is_float_dtype(b.dtype) && a.shape.size() == 2 && b.shape.size() == 2 &&
+    const bool ok_dt = (is_float_dtype(a.dtype) || a.dtype == Dtype::f8_e4m3) &&
+                       (is_float_dtype(b.dtype) || b.dtype == Dtype::f8_e4m3);
+    const bool ok = ok_dt && a.shape.size() == 2 && b.shape.size() == 2 &&
                     a.shape[0] >= 1 && a.shape[1] == sp.in_dim && b.shape[1] == a.shape[0] &&
                     b.shape[0] >= sp.out_dim && (b.shape[0] % sp.out_dim) == 0;
     if (!ok)
       throw std::runtime_error(std::format("{}: {} shape/dtype mismatch (A={}, B={}, need in_dim={}, B rows divisible by {})",
                                            path.string(), sp.stem, format_shape(a.shape), format_shape(b.shape),
                                            sp.in_dim, sp.out_dim));
-    (void)lora::resolve_scale(st, path, found->stem, int(a.shape[0]), strength);
+    (void)lora::resolve_scale(st, path, found->stem, found->adapter_name, int(a.shape[0]), strength);
   }
 }
 
@@ -295,7 +301,7 @@ std::vector<Factors> load_factors(const Safetensors& st, const std::filesystem::
   for_each_stream(st, specs, [&](std::size_t i, const StreamSpec& sp, const StreamTensors& f) {
     const int rank = int(f.a->shape[0]);
     out[i] = {upload(f.a_name, *f.a), upload(f.b_name, *f.b), int(f.b->shape[0] / sp.out_dim),
-              sp.out_dim, sp.in_dim, rank, lora::resolve_scale(st, path, f.stem, rank, strength)};
+              sp.out_dim, sp.in_dim, rank, lora::resolve_scale(st, path, f.stem, f.adapter_name, rank, strength)};
   });
   if (uploader && !batch.empty()) uploader->upload_batch(batch, stream);
   else if (needs_sync) gpu::sync_setup(stream);
@@ -320,7 +326,7 @@ ExportData prepare_export(const Safetensors& st, const std::filesystem::path& pa
   };
   for_each_stream(st, specs, [&](std::size_t, const StreamSpec& sp, const StreamTensors& f) {
     const int rank = int(f.a->shape[0]);
-    const float scale = lora::resolve_scale(st, path, f.stem, rank, strength);
+    const float scale = lora::resolve_scale(st, path, f.stem, f.adapter_name, rank, strength);
     const std::string dst_stem = std::string(dst_root) + std::string(sp.stem);
     push_bf16(dst_stem + ".lora_A.weight", f.a_name, *f.a);
     push_bf16(dst_stem + ".lora_B.weight", f.b_name, *f.b);

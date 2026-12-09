@@ -169,8 +169,8 @@ nn::AdaNorm refiner_norm(const __nv_bfloat16* weight, const Buffers& b) noexcept
 }
 
 struct RefPostCtx {
-  const lora::RefBranch* ref_lora = nullptr;
-  const lora::RefBlock* blk = nullptr;
+  const RefLora* ref_lora = nullptr;
+  const RefBlock* blk = nullptr;
   const nn::AdaNorm* norm = nullptr;
   const __nv_bfloat16* h = nullptr;
   void* scratch = nullptr;
@@ -216,12 +216,8 @@ T* shift_ptr(T* ptr, std::intptr_t delta) noexcept {
 std::span<const lora::Factors> rebase_branch_span(std::span<const lora::Factors> src, std::uintptr_t old_base,
                                                   std::uintptr_t new_base, std::vector<lora::Factors>& dst) {
   if (src.empty()) return {};
-  const std::intptr_t d = std::intptr_t(new_base) - std::intptr_t(old_base);
   const std::size_t begin = dst.size();
-  for (lora::Factors f : src) {
-    f.a = shift_ptr(f.a, d); f.b = shift_ptr(f.b, d); f.w1 = shift_ptr(f.w1, d); f.w2 = shift_ptr(f.w2, d);
-    dst.push_back(f);
-  }
+  for (const lora::Factors& f : src) dst.push_back(lora::rebase(f, old_base, new_base));
   return {dst.data() + begin, src.size()};
 }
 
@@ -422,23 +418,23 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
         break;
       case layout::Kind::cond:
       case layout::Kind::ref_img:
-        embed::project(b.cond_video + std::size_t(cond_video) * video_in, n, video_in, w.video_patch,
-                       w.video_patch_bias, to, stream);
+        embed::project(b.cond_video + std::size_t(cond_video) * video_in, n, video_in, w.io.video_patch,
+                       w.io.video_patch_bias, to, stream);
         cond_video += n;
         break;
       case layout::Kind::cond_audio:
       case layout::Kind::ref_audio:
-        require_audio_stream(w.audio_patch != nullptr);
-        embed::project(b.cond_audio + std::size_t(cond_audio) * audio_in, n, audio_in, w.audio_patch,
-                       w.audio_patch_bias, to, stream);
+        require_audio_stream(w.io.audio_patch != nullptr);
+        embed::project(b.cond_audio + std::size_t(cond_audio) * audio_in, n, audio_in, w.io.audio_patch,
+                       w.io.audio_patch_bias, to, stream);
         cond_audio += n;
         break;
       case layout::Kind::audio:
-        require_audio_stream(w.audio_patch != nullptr);
-        embed::project(b.audio_rows, n, audio_in, w.audio_patch, w.audio_patch_bias, to, stream);
+        require_audio_stream(w.io.audio_patch != nullptr);
+        embed::project(b.audio_rows, n, audio_in, w.io.audio_patch, w.io.audio_patch_bias, to, stream);
         break;
       case layout::Kind::video:
-        embed::project(b.video_rows, n, video_in, w.video_patch, w.video_patch_bias, to, stream);
+        embed::project(b.video_rows, n, video_in, w.io.video_patch, w.io.video_patch_bias, to, stream);
         break;
     }
   }
@@ -531,7 +527,7 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
       CUDA_CHECK(cudaMemcpyAsync(capture->t_emb, curve + std::size_t(mod.video_t) * curve_dim,
                                  std::size_t(curve_dim) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   }
-  norm::project_adaln(curve, int(mod.timesteps.size()), w.head_adaln, w.head_adaln_bias, 2 * hidden, b.head_adaln,
+  norm::project_adaln(curve, int(mod.timesteps.size()), w.io.head_adaln, w.io.head_adaln_bias, 2 * hidden, b.head_adaln,
                       stream);
   const float sigma_next = request.sigmas[std::min(step + 1, int(request.sigmas.size()) - 1)];
   const int v_rows = video->end - video->begin;
@@ -730,15 +726,58 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
 
 }
 
-std::vector<lora::Linear> linears() {
-  std::vector<lora::Linear> out;
+H3Linears linears_for(bool has_audio, int pdd_steps, int pdd_audio_steps) {
+  H3Linears h{};
+  h.all.reserve(264);
+  h.block_gemms_begin = 0;
   for (int block = 0; block < block_count; ++block)
-    add_block_linears(out, "diffusion_model.blocks." + std::to_string(block) + ".");
+    add_block_linears(h.all, "diffusion_model.blocks." + std::to_string(block) + ".");
+  h.block_gemms_count = h.all.size() - h.block_gemms_begin;
+
+  h.block_adalns_begin = h.all.size();
+  for (int block = 0; block < block_count; ++block) {
+    h.all.push_back({"diffusion_model.blocks." + std::to_string(block) + ".adaln_proj.linear",
+                     6 * modalities * hidden, curve_dim, 0, lora::BranchKind::shadow_fold, true});
+  }
+  h.block_adalns_count = h.all.size() - h.block_adalns_begin;
+
+  h.refiner_gemms_begin = h.all.size();
   for (int block = 0; block < refiner_block_count; ++block)
-    add_block_linears(out, "diffusion_model.token_refiner.blocks." + std::to_string(block) + ".");
-  out.push_back({"diffusion_model.condition_proj", hidden, text_dim});
-  return out;
+    add_block_linears(h.all, "diffusion_model.token_refiner.blocks." + std::to_string(block) + ".");
+  h.refiner_gemms_count = h.all.size() - h.refiner_gemms_begin;
+
+  h.condition_idx = h.all.size();
+  h.all.push_back({"diffusion_model.condition_proj", hidden, text_dim, 0, lora::BranchKind::kernel, true});
+
+  h.head_io_begin = h.all.size();
+  h.all.push_back({"diffusion_model.video_patch_proj", hidden, video_in, 0, lora::BranchKind::shadow_fold, true});
+  if (has_audio)
+    h.all.push_back({"diffusion_model.audio_patch_proj", hidden, audio_in, 0, lora::BranchKind::shadow_fold, true});
+  h.all.push_back({"diffusion_model.final_layer.adaln_proj.linear", 2 * hidden, curve_dim, 0,
+                   lora::BranchKind::shadow_fold, true});
+  const int v_steps = std::max(1, pdd_steps);
+  h.all.push_back({"diffusion_model.final_layer.video_out", v_steps * video_in, hidden, video_in,
+                   lora::BranchKind::shadow_fold, true});
+  if (has_audio) {
+    const int a_steps = std::max(1, pdd_audio_steps);
+    h.all.push_back({"diffusion_model.final_layer.audio_out", a_steps * audio_in, hidden, audio_in,
+                     lora::BranchKind::shadow_fold, true});
+  }
+  h.head_io_count = h.all.size() - h.head_io_begin;
+  return h;
 }
+
+H3Linears linears_for(const Safetensors& ckpt) {
+  bool has_audio = true;
+  const PddConfig pdd = probe_checkpoint_pdd(ckpt, has_audio);
+  return linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1);
+}
+
+H3Linears linears_for(const Weights& w) {
+  return linears_for(w.has_audio, w.head.pdd_steps, w.has_audio ? w.head.pdd_audio_steps : 1);
+}
+
+std::vector<lora::Linear> linears() { return linears_for().all; }
 
 std::vector<hessian::LayerSpec> default_dit_layers(int blocks) {
   static constexpr std::pair<const char*, int> k_kinds[4] = {
@@ -882,7 +921,8 @@ Block rebase_block_header(const Block& src, std::uintptr_t old_base, std::uintpt
   Block dst = src;
   dst.norm1 = shift_ptr(src.norm1, d); dst.norm2 = shift_ptr(src.norm2, d);
   dst.q_norm = shift_ptr(src.q_norm, d); dst.k_norm = shift_ptr(src.k_norm, d);
-  dst.adaln = shift_ptr(src.adaln, d); dst.adaln_bias = shift_ptr(src.adaln_bias, d);
+  if (src.base_adaln == nullptr || src.adaln == src.base_adaln) dst.adaln = shift_ptr(src.adaln, d);
+  if (src.base_adaln_bias == nullptr || src.adaln_bias == src.base_adaln_bias) dst.adaln_bias = shift_ptr(src.adaln_bias, d);
   return dst;
 }
 
@@ -910,8 +950,8 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   const int ref_begin = h3_layout ? h3_layout->ref_video_begin : 0;
   const int ref_end = h3_layout ? std::min(h3_layout->ref_video_end, n) : 0;
   const bool ref_active = model.ref_lora != nullptr && ref_end > ref_begin && model.ref_lora->has_block(at.block);
-  const lora::RefBlock ref_blk =
-      ref_active ? model.ref_lora->acquire(at.block, b.ref_branch_scratch, stream) : lora::RefBlock{};
+  const RefBlock ref_blk =
+      ref_active ? model.ref_lora->acquire(at.block, b.ref_branch_scratch, stream) : RefBlock{};
   const norm::Range* ranges = b.use_step_staging ? b.step_ranges : (b.ranges + std::size_t(at.step) * b.range_count);
   const std::int32_t* row_mod =
       b.row_mod ? (b.use_step_staging ? b.step_row_mod : (b.row_mod + std::size_t(at.step) * b.row_mod_stride))
@@ -1018,8 +1058,8 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
     const nn::Mlp mlp = make_mlp(block.fc1, block.fc2, precision.weights, precision.linear, block.branch[2],
                                  block.branch[3], b.swiglu_chunk);
     const nn::MlpHooks mlp_hooks{.tap_fc1_slot = 2,
-                                 .post_fc1_pre_act = (ref_active && bool(ref_blk.fc1)) ? &post_ref_fc1 : nullptr,
-                                 .post_fc2 = (ref_active && bool(ref_blk.fc2)) ? &post_ref_fc2 : nullptr,
+                                 .post_fc1_pre_act = (ref_active && ref_blk.fc1.out_rows > 0) ? &post_ref_fc1 : nullptr,
+                                 .post_fc2 = (ref_active && ref_blk.fc2.out_rows > 0) ? &post_ref_fc2 : nullptr,
                                  .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
     perf::Range nvtx_lin("linear");
     nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);

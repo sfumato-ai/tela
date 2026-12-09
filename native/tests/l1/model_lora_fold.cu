@@ -200,12 +200,12 @@ void check_alpha(const Safetensors& pika_file, cudaStream_t stream) {
   Buffer<std::uint8_t> memory(lora::factor_bytes(stack, lora::Apply::fold, key));
   const std::vector<lora::Factors> factors = lora::read_factors(stack, lora::Apply::fold, key, memory.pointer, stream);
   CUDA_CHECK(cudaStreamSynchronize(stream));
-  require(factors.size() == 1 && factors[0].rank == 128, "alpha file: one factor of rank 128 expected");
+  require(factors.size() == 1 && factors[0].lora.rank == 128, "alpha file: one factor of rank 128 expected");
   require(factors[0].scale == 0.5f, "alpha file: scale is not strength * alpha / rank = 0.5, it is " + std::to_string(factors[0].scale));
   std::vector<std::uint8_t> back(std::max(a.bytes, b.bytes));
-  CUDA_CHECK(cudaMemcpy(back.data(), factors[0].a, a.bytes, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(back.data(), factors[0].lora.a, a.bytes, cudaMemcpyDeviceToHost));
   require(std::memcmp(back.data(), a.data, a.bytes) == 0, "alpha file: lora_A on the device is not the file's");
-  CUDA_CHECK(cudaMemcpy(back.data(), factors[0].b, b.bytes, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(back.data(), factors[0].lora.b, b.bytes, cudaMemcpyDeviceToHost));
   require(std::memcmp(back.data(), b.data, b.bytes) == 0, "alpha file: lora_B on the device is not the file's");
   std::filesystem::remove(file);
 }
@@ -248,7 +248,7 @@ void test_fold_tc_parity() {
     CUDA_CHECK(cudaMemcpy(dw.pointer, hw.data(), wn * sizeof(float), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(da.pointer, ha.data(), an * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(db.pointer, hb.data(), bn * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
-    const lora::Factors f{da.pointer, db.pointer, c.rank, c.out_rows, scale, c.row_off};
+    const lora::Factors f = lora::Factors::make_lora(da.pointer, db.pointer, c.rank, c.out_rows, scale, scale, 1.f, c.row_off);
     const lora::Factors arr[1] = {f};
 
     lora::fold(dw.pointer, c.rows, c.cols, arr, stream, scratch.pointer, scratch.count);

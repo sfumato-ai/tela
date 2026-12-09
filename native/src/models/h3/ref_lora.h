@@ -3,6 +3,7 @@
 #include "core/cuda_raii.h"
 #include "core/ring.h"
 #include "kernels/linear/linear.h"
+#include "lora/lora.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -14,7 +15,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::lora {
+namespace h3::model {
 
 struct RefDims {
   int blocks = 0;
@@ -28,35 +29,29 @@ struct RefDims {
   int qkv_dim() const noexcept { return 3 * inner_dim(); }
 };
 
-struct RefPair {
-  const __nv_bfloat16* a = nullptr;
-  const __nv_bfloat16* b = nullptr;
-  int rows = 0, cols = 0, rank = 0;
-  float scale = 0.f;
-  explicit operator bool() const { return a != nullptr && b != nullptr && rank > 0; }
-};
-
 struct RefBlock {
-  RefPair q, k, v, out, fc1, fc2;
-  bool has_qkv() const { return bool(q) || bool(k) || bool(v); }
+  lora::Factors q{}, k{}, v{}, out{}, fc1{}, fc2{};
+
+  static bool active(const lora::Factors& f) noexcept { return f.lora.a != nullptr && f.lora.rank > 0; }
+  bool has_qkv() const noexcept { return active(q) || active(k) || active(v); }
 };
 
-class RefBranch {
+class RefLora {
  public:
-  static std::unique_ptr<RefBranch> open(const std::filesystem::path& file, const RefDims& dims, float strength = 1.f);
-  ~RefBranch();
-  RefBranch(const RefBranch&) = delete;
-  RefBranch& operator=(const RefBranch&) = delete;
+  static std::unique_ptr<RefLora> open(const std::filesystem::path& file, const RefDims& dims, float strength = 1.f);
+  ~RefLora();
+  RefLora(const RefLora&) = delete;
+  RefLora& operator=(const RefLora&) = delete;
 
   std::size_t scratch_bytes(int ref_rows) const;
-  bool has_block(int block) const { return block >= 0 && block < dims_.blocks && blocks_[block].bytes > 0; }
-  bool has_fc1(int block) const {
-    return block >= 0 && block < dims_.blocks && blocks_[block].slots[4].rank > 0;
+  bool has_block(int block) const noexcept { return block >= 0 && block < dims_.blocks && blocks_[block].bytes > 0; }
+  bool has_fc1(int block) const noexcept {
+    return block >= 0 && block < dims_.blocks && blocks_[block].slots[4].lora.rank > 0;
   }
-  bool has_fc2(int block) const {
-    return block >= 0 && block < dims_.blocks && blocks_[block].slots[5].rank > 0;
+  bool has_fc2(int block) const noexcept {
+    return block >= 0 && block < dims_.blocks && blocks_[block].slots[5].lora.rank > 0;
   }
-  std::size_t host_bytes() const { return pinned_ ? pinned_->size() : 0; }
+  std::size_t host_bytes() const noexcept { return pinned_ ? pinned_->size() : 0; }
 
   RefBlock acquire(int block, void* scratch, cudaStream_t compute);
   void release(int block, cudaStream_t compute);
@@ -78,18 +73,14 @@ class RefBranch {
                     linear::Input input = linear::Input::swiglu) const;
 
  private:
-  RefBranch() = default;
+  RefLora() = default;
   void ensure_stream();
   void issue_copies();
+  std::size_t max_branch_ws_bytes(int strip_rows) const;
 
-  struct SlotMeta {
-    std::size_t a_off = 0, b_off = 0;
-    int rows = 0, cols = 0, rank = 0;
-    float scale = 0.f;
-  };
   struct BlockMeta {
     std::size_t host_off = 0, bytes = 0;
-    std::array<SlotMeta, 6> slots{};
+    std::array<lora::Factors, 6> slots{};
   };
 
   RefDims dims_{};
@@ -98,7 +89,6 @@ class RefBranch {
   std::vector<int> piece_index_;
   std::vector<int> active_blocks_;
   std::size_t slot_bytes_ = 0, slot_stride_ = 0;
-  int max_rank_ = 0;
 
   cudaStream_t compute_ = nullptr;
   gpu::Event start_ev_;

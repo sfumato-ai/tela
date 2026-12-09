@@ -407,6 +407,63 @@ ada_norm_kernel(__nv_bfloat16* h, const __nv_bfloat16* __restrict__ res_y, const
   }
 }
 
+template <bool HasResidual>
+__global__ void __launch_bounds__(block_threads, 1)
+ada_norm_slice_vec8_kernel(uint4* __restrict__ h, const uint4* __restrict__ res_y, const float* __restrict__ res_gate,
+                           const uint4* __restrict__ weight, float eps, const float* __restrict__ shift,
+                           const float* __restrict__ scale, int stride, const Range* __restrict__ ranges,
+                           int range_count, const std::int32_t* __restrict__ row_mod, int row_begin, int row_count,
+                           int width, uint4* __restrict__ out) {
+  constexpr int k_max_norm_vecs = 24;
+  const int vectors = width / vector_width, lane = int(threadIdx.x) & 31;
+  const int warp = (int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x)) >> 5;
+  const int warps = (int(gridDim.x) * int(blockDim.x)) >> 5;
+  for (int local = warp; local < row_count; local += warps) {
+    const int row = row_begin + local;
+    int mod = 0;
+    if (lane == 0) mod = find_mod(ranges, range_count, row_mod, row);
+    mod = __shfl_sync(0xffffffffu, mod, 0);
+    const std::size_t mod_off = std::size_t(mod) * stride;
+    uint4 held[k_max_norm_vecs];
+    float sum_sq = 0.f;
+#pragma unroll
+    for (int i = 0; i < k_max_norm_vecs; ++i) {
+      const int v = lane + i * warp_size;
+      if (v >= vectors) continue;
+      const std::size_t h_idx = std::size_t(row) * vectors + v;
+      held[i] = h[h_idx];
+      Floats8 a = unpack(held[i]);
+      if constexpr (HasResidual) {
+        const Floats8 yv = unpack(res_y[h_idx]);
+        const Floats8 gv = load_floats(res_gate + mod_off + v * vector_width);
+#pragma unroll
+        for (int k = 0; k < vector_width; ++k) a.v[k] = fmaf(yv.v[k], gv.v[k], a.v[k]);
+        held[i] = pack(a);
+        h[h_idx] = held[i];
+        a = unpack(held[i]);
+      }
+#pragma unroll
+      for (int k = 0; k < vector_width; ++k) sum_sq = fmaf(a.v[k], a.v[k], sum_sq);
+    }
+#pragma unroll
+    for (int offset = warp_size / 2; offset > 0; offset >>= 1) sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, offset);
+    const float inv = rsqrtf(sum_sq / float(width) + eps);
+#pragma unroll
+    for (int i = 0; i < k_max_norm_vecs; ++i) {
+      const int v = lane + i * warp_size;
+      if (v >= vectors) continue;
+      const Floats8 a = unpack(held[i]);
+      const Floats8 g = unpack(weight[v]);
+      const Floats8 sh = load_floats(shift + mod_off + v * vector_width);
+      const Floats8 sc = load_floats(scale + mod_off + v * vector_width);
+      Floats8 res;
+#pragma unroll
+      for (int k = 0; k < vector_width; ++k) res.v[k] = fmaf(a.v[k] * inv * g.v[k], 1.f + sc.v[k], sh.v[k]);
+      out[std::size_t(local) * vectors + v] = pack(res);
+    }
+  }
+}
+
 __global__ void __launch_bounds__(block_threads)
 gate_broadcast_vec8_kernel(uint4* __restrict__ h, const uint4* __restrict__ y, const float* __restrict__ scale,
                            int stride, const Range* __restrict__ ranges, int count,
@@ -508,6 +565,22 @@ __global__ void __launch_bounds__(block_threads)
 act_inplace_kernel(T* __restrict__ x, std::size_t count) {
   const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
   if (i < count) x[i] = from_f32<T>(apply_act<Kind, std::is_same_v<T, __nv_bfloat16>>(to_f32(x[i])));
+}
+
+__global__ void __launch_bounds__(block_threads)
+swiglu_strip_vec8_kernel(const __nv_bfloat16* __restrict__ fc1, int row_begin, int row_count, int cols,
+                         __nv_bfloat16* __restrict__ out) {
+  const std::size_t vecs = std::size_t(cols) / vector_width;
+  const std::size_t idx = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (idx >= std::size_t(row_count) * vecs) return;
+  const int row = row_begin + int(idx / vecs), col = int((idx % vecs) * vector_width);
+  const __nv_bfloat16* r = fc1 + std::size_t(row) * (std::size_t(cols) * 2);
+  const Floats8 g = unpack(*reinterpret_cast<const uint4*>(r + col));
+  const Floats8 u = unpack(*reinterpret_cast<const uint4*>(r + cols + col));
+  Floats8 res;
+#pragma unroll
+  for (int k = 0; k < vector_width; ++k) res.v[k] = apply_act<ActKind::silu, true>(g.v[k]) * u.v[k];
+  reinterpret_cast<uint4*>(out)[idx] = pack(res);
 }
 
 template <int Threads = block_threads, class Kernel>
@@ -739,7 +812,24 @@ void ada_norm_slice(__nv_bfloat16* h, const __nv_bfloat16* res_y, const float* r
                     int row_begin, int row_count, int cols, bool center_mean, __nv_bfloat16* out, cudaStream_t stream,
                     const std::int32_t* row_mod) {
   if (row_count <= 0 || cols <= 0) return;
-  if (center_mean) {
+  auto aligned16 = [](const void* p) noexcept { return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0; };
+  const bool fast_vec8 = !center_mean && cols <= 6144 && (cols % vector_width) == 0 && (stride % vector_width) == 0 &&
+                         weight != nullptr && shift != nullptr && scale != nullptr && aligned16(h) && aligned16(out) &&
+                         aligned16(weight) && aligned16(shift) && aligned16(scale) &&
+                         (!res_y || (res_gate != nullptr && aligned16(res_y) && aligned16(res_gate)));
+  if (fast_vec8) {
+    const int grid = std::min(1024, std::max(1, div_up(row_count, block_threads / warp_size)));
+    if (res_y) {
+      ada_norm_slice_vec8_kernel<true><<<grid, block_threads, 0, stream>>>(
+          reinterpret_cast<uint4*>(h), reinterpret_cast<const uint4*>(res_y), res_gate,
+          reinterpret_cast<const uint4*>(weight), eps, shift, scale, stride, ranges, count, row_mod, row_begin,
+          row_count, cols, reinterpret_cast<uint4*>(out));
+    } else {
+      ada_norm_slice_vec8_kernel<false><<<grid, block_threads, 0, stream>>>(
+          reinterpret_cast<uint4*>(h), nullptr, nullptr, reinterpret_cast<const uint4*>(weight), eps, shift, scale,
+          stride, ranges, count, row_mod, row_begin, row_count, cols, reinterpret_cast<uint4*>(out));
+    }
+  } else if (center_mean) {
     ada_norm_kernel<true><<<row_count, block_threads, 0, stream>>>(
         h, res_y, res_gate, weight, eps, shift, scale, stride, ranges, count, row_mod, row_begin, row_count, cols, out);
   } else {
@@ -781,6 +871,15 @@ void gate_broadcast(__nv_bfloat16* h, const __nv_bfloat16* y, const float* scale
     gate_broadcast_kernel<<<blocks_for(total, block_threads), block_threads, 0, stream>>>(
         h, y, scale, stride, ranges, count, row_mod, row_begin, rows, cols);
   }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void swiglu_strip(const __nv_bfloat16* fc1, int row_begin, int row_count, int cols, __nv_bfloat16* out,
+                  cudaStream_t stream) {
+  if (row_count <= 0 || cols <= 0) return;
+  if (cols % vector_width != 0) throw std::invalid_argument("norm::swiglu_strip: cols must be divisible by 8");
+  swiglu_strip_vec8_kernel<<<blocks_for(std::size_t(row_count) * (std::size_t(cols) / vector_width), block_threads),
+                             block_threads, 0, stream>>>(fc1, row_begin, row_count, cols, out);
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -33,6 +33,8 @@ struct StepHead {
   HeadKind kind = HeadKind::plain;
   const __nv_bfloat16 *video_w = nullptr, *audio_w = nullptr;
   const float *video_b = nullptr, *audio_b = nullptr;
+  const __nv_bfloat16 *base_video_w = nullptr, *base_audio_w = nullptr;
+  const float *base_video_b = nullptr, *base_audio_b = nullptr;
   int pdd_steps = 1, pdd_audio_steps = 1;
   std::vector<float> pdd_sigmas;
   basis::Kind basis_kind = basis::Kind::triangular;
@@ -55,6 +57,10 @@ std::vector<float> pdd_grid(int pdd_steps, float flow_shift);
 PddSpan pdd_span(std::span<const float> grid, int pdd_steps, float sigma, float sigma_next);
 PddBlend plan_pdd_blend(std::span<const float> pdd_sigmas, int pdd_steps, float cur_v, float next_v,
                         float shift_from = 0.f, float shift_to = 0.f);
+PddConfig probe_checkpoint_pdd(const Safetensors& ckpt, bool& has_audio);
+void validate_head_compat(const Safetensors& ckpt, const std::filesystem::path& checkpoint,
+                          std::span<const lora::File> eff_loras, const std::filesystem::path& dwd_adapter,
+                          const std::filesystem::path& overlay);
 void validate_head_compat(const std::filesystem::path& checkpoint, std::span<const lora::File> eff_loras,
                           const std::filesystem::path& dwd_adapter, const std::filesystem::path& overlay);
 std::optional<BasisSource> find_basis_source(const lora::Stack& stack, std::optional<lora::Apply> filter,
