@@ -401,11 +401,14 @@ std::string resolve_prompt_text(const std::string& value) {
   };
   if (!value.empty() && value.front() == '@') {
     if (value.size() == 1) throw std::runtime_error("--prompt '@' is missing a file path");
-    return read_file(fs::path(value.substr(1)));
+    return read_file(path_from_utf8(std::string_view(value).substr(1)));
   }
-  if (value.find('\n') != std::string::npos || value.find('\r') != std::string::npos) return value;
+  if (value.find('\n') != std::string::npos || value.find('\r') != std::string::npos ||
+      value.find('\0') != std::string::npos)
+    return value;
+  const fs::path probe = path_from_utf8(value);
   std::error_code ec;
-  return fs::is_regular_file(fs::path(value), ec) ? read_file(fs::path(value)) : value;
+  return fs::is_regular_file(probe, ec) ? read_file(probe) : value;
 }
 
 bool is_image_output_ext(const fs::path& path) { return output_name::detail::is_image_ext(path.extension().string()); }

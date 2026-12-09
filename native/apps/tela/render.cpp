@@ -206,9 +206,13 @@ std::vector<ShotEntry> load_shots_json(const std::string& raw) {
   std::string text;
   if (!raw.empty() && raw.front() == '@') {
     text = resolve_prompt_text(raw);
+  } else if (raw.empty() || raw.front() == '[' || raw.front() == '{' ||
+             raw.find('\n') != std::string::npos || raw.find('\r') != std::string::npos ||
+             raw.find('\0') != std::string::npos) {
+    text = raw;
   } else {
     std::error_code ec;
-    text = fs::is_regular_file(fs::path(raw), ec) ? resolve_prompt_text("@" + raw) : raw;
+    text = fs::is_regular_file(path_from_utf8(raw), ec) ? resolve_prompt_text("@" + raw) : raw;
   }
   const nlohmann::json doc = nlohmann::json::parse(text);
   const nlohmann::json* arr = doc.is_array() ? &doc
@@ -717,6 +721,10 @@ void run_shots(const RenderCli& cli) {
 namespace render {
 
 int run(const std::vector<std::string>& args) {
+  if (!args.empty() && (args[0] == "--help" || args[0] == "-h")) {
+    std::printf("sfumato tela %s (abi v%u)\n%s\n", H3_VERSION, h3_abi_version(), usage_text().c_str());
+    return 0;
+  }
   const RenderCli cli = parse_args(args);
   if (cli.dry_run) {
     run_dry_run(cli);

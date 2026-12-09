@@ -495,13 +495,6 @@ void test_shots_upfront_cli_guards() {
   std::printf("P0-4 --shots upfront CLI guards ok\n");
 }
 
-fs::path path_from_utf8(std::string_view utf8) {
-  std::u8string u8;
-  u8.reserve(utf8.size());
-  for (char c : utf8) u8.push_back(static_cast<char8_t>(static_cast<unsigned char>(c)));
-  return fs::path(u8);
-}
-
 std::string path_to_utf8(const fs::path& p) {
   const std::u8string u8 = p.u8string();
   std::string out;
@@ -568,9 +561,9 @@ void test_utf8_multilingual_cli_and_prompt_files() {
 
   {
     const fs::path uni_file =
-        tmp.dir / path_from_utf8("\xe6\x8f\x90\xe7\xa4\xba\xe8\xaf\x8d_\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e_"
-                                 "\xed\x95\x9c\xea\xb5\xad\xec\x96\xb4.txt");
-    const fs::path uni_out = tmp.dir / path_from_utf8("\xe8\xbe\x93\xe5\x87\xba_caf\xc3\xa9.mp4");
+        tmp.dir / cli::path_from_utf8("\xe6\x8f\x90\xe7\xa4\xba\xe8\xaf\x8d_\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e_"
+                                      "\xed\x95\x9c\xea\xb5\xad\xec\x96\xb4.txt");
+    const fs::path uni_out = tmp.dir / cli::path_from_utf8("\xe8\xbe\x93\xe5\x87\xba_caf\xc3\xa9.mp4");
     const std::string bom_crlf = "\xEF\xBB\xBF" + multi_prompt + "\r\n[Shot 2]\r\n" + multi_neg + "\r\n";
     write_raw_file(uni_file, bom_crlf);
     const auto [code, out] = run_tela(
@@ -625,6 +618,75 @@ void test_utf8_multilingual_cli_and_prompt_files() {
   std::printf("UTF-8 multilingual CLI & prompt file tests ok\n");
 }
 
+void test_chinese_shots_inline_and_ref_help() {
+#ifdef _WIN32
+  const fs::path bin = h3::os::executable_dir() / "tela.exe";
+#else
+  const fs::path bin = h3::os::executable_dir() / "tela";
+#endif
+  require(fs::exists(bin), "missing tela binary at " + bin.string());
+
+  const check::ScratchDir tmp("cli_cn_shots_help");
+  const fs::path empty_models = tmp.dir / "empty_models";
+  fs::create_directories(empty_models);
+  const std::string models_utf8 = path_to_utf8(empty_models);
+
+  const std::string cn_single = "\xe4\xbb\x8a\xe5\xa4\xa9\xe5\xa4\xa9\xe6\xb0\x94\xe5\xbe\x88\xe5\xa5\xbd";
+  const std::string cn_multi =
+      "\xe7\xac\xac\xe4\xb8\x80\xe8\xa1\x8c\xef\xbc\x9a\xe6\xb8\x85\xe6\x99\xa8\xe7\x9a\x84\xe8\xa1\x97\xe9\x81\x93\xe3\x80\x82\n"
+      "\xe7\xac\xac\xe4\xba\x8c\xe8\xa1\x8c\xef\xbc\x9a\xe5\xa5\xb9\xe5\xbe\xae\xe7\xac\x91\xe7\x9d\x80\xe7\x9c\x8b\xe5\x90\x91\xe9\x95\x9c\xe5\xa4\xb4\xe3\x80\x82";
+
+  {
+    const fs::path board = tmp.dir / "board_cn.json";
+    write_raw_file(board, nlohmann::json::array({{{"prompt", cn_multi}, {"frames", 25}, {"seed", 1}},
+                                                 {{"prompt", cn_single}, {"frames", 25}, {"seed", 2}}})
+                              .dump());
+    const auto [code, out] =
+        run_tela(bin, {"render", "--shots", "@" + path_to_utf8(board), "--models", models_utf8, "--dry-run"});
+    require(code == 0, "--shots @board_cn.json --dry-run failed: " + out);
+    require(nlohmann::json::parse(out).at("shots_count").get<std::size_t>() == 2,
+            "--shots @board_cn.json shots_count mismatch");
+  }
+
+  {
+    const std::string inline_shots =
+        nlohmann::json::array({{{"prompt", cn_single}, {"frames", 25}, {"seed", 1}}}).dump();
+    const auto [code, out] =
+        run_tela(bin, {"render", "--shots", inline_shots, "--models", models_utf8, "--dry-run"});
+    require(code == 0, "inline JSON --shots Chinese --dry-run failed: " + out);
+    require(nlohmann::json::parse(out).at("shots_count").get<std::size_t>() == 1,
+            "inline JSON --shots shots_count mismatch");
+  }
+
+  {
+    const auto [code, out] =
+        run_tela(bin, {"render", "--prompt", cn_single, "--models", models_utf8, "--dry-run"});
+    require(code == 0, "single-line Chinese --prompt --dry-run failed: " + out);
+    require(nlohmann::json::parse(out).at("prompt").get<std::string>() == cn_single,
+            "single-line Chinese --prompt corrupted in dry-run JSON");
+  }
+
+  {
+    const fs::path bare_uni = tmp.dir / cli::path_from_utf8("\xe6\x8f\x90\xe7\xa4\xba\xe8\xaf\x8d_\xe5\x8d\x95\xe8\xa1\x8c.txt");
+    write_raw_file(bare_uni, cn_single + "\n");
+    require(cli::resolve_prompt_text(path_to_utf8(bare_uni)) == cn_single,
+            "bare Unicode prompt path failed to resolve");
+    const std::string with_nul = cn_single + std::string("\0tail", 5);
+    require(cli::resolve_prompt_text(with_nul) == with_nul, "NUL-containing prompt must not probe filesystem");
+  }
+
+  {
+    const auto [code, out] = run_tela(bin, {"render", "--help"});
+    require(code == 0, "tela render --help failed: " + out);
+    require(out.find("--ref <path>[:<size>][:w<range>]") != std::string::npos &&
+                out.find(":w<n>") != std::string::npos && out.find(":w<a>-<b>") != std::string::npos &&
+                out.find(":w<a>,<b>") != std::string::npos,
+            "tela render --help missing --ref :w<range> docs: " + out);
+  }
+
+  std::printf("Chinese --shots/inline prompt and --ref :w<range> help tests ok\n");
+}
+
 }
 
 int main() {
@@ -637,5 +699,6 @@ int main() {
     test_remake_windowed_rope_and_token_estimator();
     test_shots_upfront_cli_guards();
     test_utf8_multilingual_cli_and_prompt_files();
+    test_chinese_shots_inline_and_ref_help();
   });
 }

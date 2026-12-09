@@ -137,6 +137,9 @@ inline bool read_integer(std::string_view text, T& out) {
 
 std::uint64_t random_seed();
 std::int64_t unix_now() noexcept;
+inline std::filesystem::path path_from_utf8(std::string_view s) {
+  return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
 bool is_audio_mode_word(std::string_view value);
 std::optional<SizeSpec> parse_size(std::string_view text);
 std::optional<RefKind> classify_media_ext(std::string_view ext) noexcept;
