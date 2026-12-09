@@ -6,6 +6,7 @@ namespace h3::model {
 
 inline constexpr int block_count = 50;
 inline constexpr int refiner_block_count = 2;
+inline constexpr int max_control_blocks = 10;
 inline constexpr int hidden = 5376;
 inline constexpr int heads = 56;
 inline constexpr int head_dim = 128;

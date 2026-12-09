@@ -1,4 +1,5 @@
 #include "models/h3/dit_sampler_internal.h"
+#include "models/h3/controlnet.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -427,6 +428,7 @@ void upload_request_inputs(Model& model, const Request& request, cudaStream_t st
   upload(b.text_states, request.text, stream);
   upload(b.cond_video, request.cond_video, stream);
   upload(b.cond_audio, request.cond_audio, stream);
+  if (b.control_latent != nullptr) upload(b.control_latent, request.control_latent, stream);
 }
 
 struct StepCacheRunner {
@@ -705,6 +707,7 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
       detail::measure_dit_scratch(model, s.rows, s.text, s.ref_rows, mode_attn, s.max_sparse_rows, mode);
 
   const int inner = heads * head_dim;
+  const bool has_control = request != nullptr && !request->control_latent.empty();
   b = {};
   b.timesteps = s.timesteps;
   b.range_count = s.range_count;
@@ -717,7 +720,7 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   b.branch_streamed = mode.stream_branch;
   b.skip_reuse = mode.skip_reuse;
   b.attn_scratch_bytes = sc.attn_scratch;
-  b.out_scratch_bytes = sc.out_scratch;
+  b.out_scratch_bytes = has_control ? std::max(sc.out_scratch, controlnet::scratch_bytes(model, s.rows)) : sc.out_scratch;
   b.mlp_scratch_bytes = sc.mlp_scratch;
   b.attn_ws_bytes = sc.attn_ws;
   b.latents.video_floats = s.video_floats;
@@ -763,7 +766,8 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.zeros, hidden, setup, head);
   slots.add(b.ones, hidden, setup, head);
   if (b.qkv_chunk > 0) {
-    slots.add(b.qkv_stats, std::size_t(block_count * 2) * attn::chunked::stats_floats_per_slot(heads), setup, head);
+    const int stat_blocks = block_count + (has_control ? max_control_blocks : 0);
+    slots.add(b.qkv_stats, std::size_t(stat_blocks * 2) * attn::chunked::stats_floats_per_slot(heads), setup, head);
     slots.add(b.qkv_v_peak_next, std::size_t(heads) * attn::head_dim, attention_in, attend);
   }
 
@@ -780,6 +784,8 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   }
 
   slots.add(b.h, std::size_t(s.rows) * hidden, inputs, head);
+  slots.add(b.control_latent, has_control ? s.video_floats : 0, setup, head);
+  slots.add(b.control_c, has_control ? std::size_t(s.rows) * hidden : 0, inputs, head);
   slots.add(b.video_rows, s.video_floats, inputs, inputs);
   slots.add(b.audio_rows, s.audio_floats, inputs, inputs);
   slots.add(b.adaln, std::size_t(s.timesteps) * modalities * 6 * hidden, attention_in, mlp);
@@ -850,8 +856,10 @@ DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Requ
 
   int device = 0;
   CUDA_CHECK(cudaGetDevice(&device));
-  out.budget = vram::usable_bytes(device, model.arena.capacity() + model.heap.mapped() + model.branch_heap.mapped(),
-                                  model.vram_budget);
+  const std::size_t control_bytes = model.controlnet ? model.controlnet->heap.mapped() : 0;
+  out.budget = vram::usable_bytes(device,
+                                  model.arena.capacity() + model.heap.mapped() + model.branch_heap.mapped() + control_bytes,
+                                  model.vram_budget, control_bytes);
   const double blk_ms = std::max(0.5, (double(std::max(shape.rows, 1)) / 30000.0) *
                                           (128.0 / double(std::max(1, model.profile.facts.sms))) * 8.0);
   out.opts.reserve(out.modes.size());
@@ -1194,6 +1202,7 @@ FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, i
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
              cudaStream_t stream) {
   const plan::Settings eff_attn = effective_step_attention(request, attention, false);
+  controlnet::prepare(model, request, eff_attn, stream);
   prepare_dit_plan(model, request, eff_attn, stage_bytes, stream);
 }
 

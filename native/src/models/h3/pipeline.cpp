@@ -13,6 +13,7 @@
 #include "lora/lora.h"
 #include "models/common/sampler.h"
 #include "models/common/vram.h"
+#include "models/h3/controlnet.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/dwd_head.h"
 #include "models/h3/hessian_h3.h"
@@ -62,6 +63,7 @@ struct ConfigureStage {
   std::optional<std::unique_ptr<model::RefLora>> next_ref_lora;
   std::optional<std::unique_ptr<engine::Codecs>> next_codecs;
   std::optional<engine::Cache> next_cache;
+  std::optional<std::unique_ptr<model::ControlNet>> next_controlnet;
 };
 
 void write_text(const std::string& text) {
@@ -135,6 +137,38 @@ std::string identity_of(const model::Options& o) {
   return id;
 }
 
+void check_control_options(const model::Options& opts, bool check_render_inputs) {
+  const bool has_net = !opts.controlnet.path.empty();
+  if (!has_net) {
+    if (check_render_inputs && !opts.control_video.empty())
+      throw engine::ValidationError("controlnet: --control-video needs --controlnet <file>", "controlnet");
+    return;
+  }
+  model::controlnet::check_schedule(opts.controlnet.schedule);
+  engine::check_file(opts.controlnet.path, "ControlNet");
+  (void)model::controlnet::probe(Safetensors(opts.controlnet.path), opts.controlnet.path);
+  const plan::Settings& a = opts.attention;
+  if (a.step_cache != plan::StepCache::off || a.reuse_blocks > 0 || a.ref_cache != plan::RefCache::off)
+    throw engine::ValidationError("controlnet: --step-cache, --reuse and --ref-cache are not supported with --controlnet yet",
+                                  "controlnet");
+  if (opts.window_frames > 0)
+    throw engine::ValidationError("controlnet: --window-frames is not supported with --controlnet yet", "window-frames");
+  if (opts.codec_opsd.mode == engine::RefTokensMode::pcrg)
+    throw engine::ValidationError("controlnet: --ref-tokens pcrg (block reuse) is not supported with --controlnet yet",
+                                  "ref-tokens");
+  if (!opts.canvas.empty())
+    throw engine::ValidationError("controlnet: --canvas, --mask and --facefix are not supported with --controlnet yet",
+                                  "canvas");
+  if (!opts.codec_opsd.lora.empty())
+    throw engine::ValidationError("controlnet: the CodecOPSD :ref LoRA is not supported with --controlnet yet", "lora");
+  if (!opts.capture_hessians.empty())
+    throw engine::ValidationError("controlnet: --capture-hessians is not supported with --controlnet", "controlnet");
+  if (!check_render_inputs) return;
+  if (opts.control_video.empty())
+    throw engine::ValidationError("controlnet: --controlnet needs --control-video <video|image>", "control-video");
+  engine::check_file(opts.control_video, "control video");
+}
+
 void check_files(const model::Options& opts, bool check_render_inputs = false) {
   engine::check_file(opts.checkpoint, "checkpoint");
   for (const lora::File& f : opts.loras) engine::check_file(f.path, "LoRA");
@@ -147,6 +181,7 @@ void check_files(const model::Options& opts, bool check_render_inputs = false) {
     model::LatentUpscaler::probe(opts.latent_upscaler.checkpoint);
   }
   if (!opts.plato_key.empty()) engine::check_file(opts.plato_key, "PlatoKey");
+  check_control_options(opts, check_render_inputs);
   if (!check_render_inputs) return;
   if (!opts.codec_opsd.lora.empty()) engine::check_file(opts.codec_opsd.lora, "Ref LoRA");
   if (!opts.codec_opsd.ref_mask.empty()) engine::check_file(opts.codec_opsd.ref_mask, "ref_mask");
@@ -247,6 +282,9 @@ model::Options resolve_options(model::Options options, bool query_gpu = true, bo
     }
   }
   for (refmod::Spec& rm : options.refmods) rm.path = refmod::resolve_path(rm.path.string(), roots, emit_log);
+  if (!options.controlnet.path.empty())
+    options.controlnet.path =
+        parse::resolve_model(options.controlnet.path, "model_patches", roots, "controlnet", true, emit_log);
   if (options.codec_opsd.mode == engine::RefTokensMode::codec &&
       (options.codec_opsd.lora.empty() || options.codec_opsd.lora_strength <= 0.f))
     throw std::runtime_error(
@@ -292,7 +330,7 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
   model.arena.release();
   if (release_va) model.branch_heap.release_va(), model.heap.release_va();
   else model.branch_heap.reset_nothrow(), model.heap.reset_nothrow();
-  model.ref_lora.reset(), model.refiner_pinned.reset();
+  model.ref_lora.reset(), model.refiner_pinned.reset(), model.controlnet.reset();
   model.stream_pieces = {}, model.weights = {}, model.buffers = {}, model.resident_blocks = 0;
 }
 
@@ -304,6 +342,8 @@ void park_heaps(model::Model& model, cudaStream_t stream, const char* reason = n
   if (model.heap.used() > 0 && !model.heap.is_parked()) model.heap.park(stream, HostPin::unpinned), parked = true;
   if (model.branch_heap.used() > 0 && !model.branch_heap.is_parked())
     model.branch_heap.park(stream, HostPin::unpinned), parked = true;
+  if (model.controlnet && model.controlnet->heap.used() > 0 && !model.controlnet->heap.is_parked())
+    model.controlnet->heap.park(stream, HostPin::unpinned), parked = true;
   model.heap.unpin_host(), model.branch_heap.unpin_host();
   if (parked && reason) {
     model.heap_parks.fetch_add(1, std::memory_order_relaxed);
@@ -447,6 +487,9 @@ class H3Pipeline final : public engine::Pipeline {
     const auto start = Clock::now();
     model::Options next = resolve_options(model::parse(common, false));
     const gpu::Profile profile = model::pick_profile(gpu::read(next.device), next);
+    if (!next.controlnet.path.empty() && profile.precision.weights != linear::Format::int8 &&
+        profile.precision.weights != linear::Format::bf16)
+      throw engine::ValidationError("controlnet: --controlnet needs --quant dit=int8 or dit=bf16", "controlnet");
     const std::vector<lora::File> next_eff = effective_loras(next, model::has_dit_adapter_tensors(next.dwd_adapter));
     const std::vector<lora::File> cur_eff =
         configured_ ? effective_loras(options_, model::has_dit_adapter_tensors(options_.dwd_adapter))
@@ -482,6 +525,7 @@ class H3Pipeline final : public engine::Pipeline {
     }};
 
     stage_weights(plan, next_overlay, next_eff, stage, stream, fn, ctx, weights_released, rebranch_started);
+    stage_controlnet(stage, stream);
     const char* head_src = model::apply_head_defaults(stage.next_options, model_.weights.head, model_.weights.has_audio);
     build_default_knots(stage.next_options, head_src);
     log_head_config(plan, stage.next_options, model_.weights);
@@ -739,6 +783,21 @@ class H3Pipeline final : public engine::Pipeline {
     else model_.branch_heap.reset();
   }
 
+  void stage_controlnet(ConfigureStage& stage, cudaStream_t stream) {
+    const std::filesystem::path& path = stage.next_options.controlnet.path;
+    const linear::Format format = stage.next_profile.precision.weights;
+    if (path.empty()) {
+      if (model_.controlnet) stage.next_controlnet.emplace(nullptr);
+      return;
+    }
+    if (model_.controlnet && model_.controlnet->path == path && model_.controlnet->format == format) return;
+    if (model_.controlnet) {
+      if (stream) gpu::sync_setup(stream);
+      model_.controlnet.reset();
+    }
+    stage.next_controlnet.emplace(model::controlnet::load(path, format, stream));
+  }
+
   void stage_codecs(const ConfigurePlan& plan, ConfigureStage& stage, cudaStream_t stream) {
     const model::Options& next = stage.next_options;
     if (plan.codecs == CodecAction::reset) codecs_.reset();
@@ -767,6 +826,7 @@ class H3Pipeline final : public engine::Pipeline {
     if (stage.next_codecs) codecs_ = std::move(*stage.next_codecs);
     else if (plan.codecs == CodecAction::reset) codecs_.reset();
     if (stage.next_cache) cache_ = std::move(*stage.next_cache);
+    if (stage.next_controlnet) model_.controlnet = std::move(*stage.next_controlnet);
     configured_ = true, is_ready_ = true;
   }
 
@@ -959,7 +1019,10 @@ bool same_file_path(const fs::path& a, const fs::path& b) {
 }
 
 std::size_t effective_budget_bytes(const model::Model& model, int device, std::size_t vram_budget_bytes) {
-  return vram::usable_bytes(device, model.arena.capacity() + model.heap.mapped() + model.branch_heap.mapped(), vram_budget_bytes);
+  const std::size_t control_bytes = model.controlnet ? model.controlnet->heap.mapped() : 0;
+  return vram::usable_bytes(device,
+                            model.arena.capacity() + model.heap.mapped() + model.branch_heap.mapped() + control_bytes,
+                            vram_budget_bytes, control_bytes);
 }
 
 void release_dit_host_pins(model::Model& model, cudaStream_t stream) {

@@ -15,6 +15,11 @@ void pack_audio(const float* latent, int a, float scale, float* rows, cudaStream
 void project(const float* rows, int n, int k, const __nv_bfloat16* w, const float* b, __nv_bfloat16* y,
              cudaStream_t stream);
 
+void broadcast(const float* bias, int rows, __nv_bfloat16* out, cudaStream_t stream);
+
+void add_control_skip(const __nv_bfloat16* skip, const float* bias, float scale, const __nv_bfloat16* base, int rows,
+                      __nv_bfloat16* out, cudaStream_t stream);
+
 void build_rope(const double* positions, int rows, const float* inv_freq, __nv_bfloat16* out, cudaStream_t stream);
 
 void sample_curve(const float* table, const float* t, int n, float* out, cudaStream_t stream);

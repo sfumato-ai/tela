@@ -4,6 +4,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "engine/media.h"
+#include "models/common/fit.h"
 #include "models/common/vram.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/pack.h"
@@ -329,6 +330,32 @@ std::vector<engine::Prompt> window_prompts(const model::Options& opts, model::Mo
   return win_prompts;
 }
 
+void encode_control(const model::Options& opts, model::Model& model, engine::Codecs& codecs, RenderState& s,
+                    cudaStream_t stream, engine::RenderResult& out) {
+  if (opts.controlnet.path.empty()) return;
+  if (opts.control_video.empty())
+    throw engine::ValidationError("controlnet: --controlnet needs --control-video <video|image>", "control-video");
+  engine::check_file(opts.control_video, "control video");
+  const auto c0 = Clock::now();
+  const engine::Geometry& g = s.geometry;
+  const engine::inpaint::CanvasMedia cm = engine::inpaint::load_canvas(opts.control_video, g.frames);
+  if (cm.count <= 0) throw std::runtime_error("controlnet: " + opts.control_video.string() + " has no frames");
+  const std::size_t frame_bytes = std::size_t(cm.width) * cm.height * 3;
+  std::vector<std::uint8_t> clamped(frame_bytes * std::size_t(g.frames));
+  for (int f = 0; f < g.frames; ++f)
+    std::copy_n(cm.frames.begin() + std::ptrdiff_t(frame_bytes * std::size_t(std::min(f, cm.count - 1))), frame_bytes,
+                clamped.begin() + std::ptrdiff_t(frame_bytes * std::size_t(f)));
+  const std::vector<std::uint8_t> rgb = vae::fit_cover(clamped.data(), g.frames, cm.width, cm.height, g.width, g.height);
+  ensure_vram(model, opts.device, opts.vram_budget_bytes, stream,
+              codecs.canvas_encode_scratch_bytes(g.frames, g.height, g.width), std::size_t(512) << 20);
+  s.control_latent = codecs.encode_canvas(rgb.data(), g.frames, g.height, g.width, model.arena, stream);
+  log("controlnet", std::format("video={} src={}x{}x{} canvas={}x{}x{} held_last={} strength={:g} start={:g} end={:g} ms={:.0f}",
+                                opts.control_video.filename().string(), cm.width, cm.height, cm.count, g.width,
+                                g.height, g.frames, std::max(0, g.frames - cm.count), opts.controlnet.schedule.strength,
+                                opts.controlnet.schedule.start, opts.controlnet.schedule.end, since_ms(c0)));
+  out.encode_ms += since_ms(c0);
+}
+
 }
 
 void pack_request_from_encoded(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
@@ -360,6 +387,8 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
     s.request = is_pcrg ? pack_pcrg(*src_encoded, s.eff, s.geometry, pack_opts)
                         : (gazes ? pack_gaze(*src_encoded, *gazes, gaze_ms, s.eff, s.geometry, pack_opts)
                                  : engine::pack(*src_encoded, s.eff, s.eff_pack));
+    s.request.control_latent = std::move(s.control_latent);
+    s.request.control = opts.controlnet.schedule;
     out.pack_ms += since_ms(mark);
     return;
   }
@@ -529,6 +558,9 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
         std::format("resume-step={} must be < total steps ({})", s.eff_pack.resume_step, steps), "resume-step");
   s.wplan = plan_h3_windows(opts, model, s.geometry, s.refmod_blocks, s.eff_attn, steps, s.eff.cfg_scale,
                             !opts.dwd_adapter.empty() && !s.two_stage.active);
+  if (!opts.controlnet.path.empty() && s.wplan.is_windowed())
+    throw std::runtime_error("controlnet: this render needs context windowing, which --controlnet does not support yet; "
+                             "lower --frames or --size, or raise --vram-budget");
   engine::check_render_compat(
       s.geometry, s.wplan,
       {.has_dwd_adapter = !opts.dwd_adapter.empty() && !s.two_stage.active,
@@ -553,7 +585,7 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
 void run_conditioning_and_pack(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                engine::Cache& cache, cudaStream_t stream, RenderState& s, engine::RenderResult& out) {
   const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.has_guides() || s.geometry.has_keyframes() ||
-                              (s.canvas.active && s.canvas.encoded.latent.empty());
+                              (s.canvas.active && s.canvas.encoded.latent.empty()) || !opts.controlnet.path.empty();
   const bool skip_decode = !opts.is_decode || opts.stop_after_step > 0;
   const bool use_dwd = !opts.dwd_adapter.empty();
   const bool need_image_dec = !skip_decode && !use_dwd && s.geometry.video_t == 1 && !opts.image_vae.empty();
@@ -579,6 +611,7 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
     s.stage2_has_guide = cond.has_guide;
     s.stage2_is_pcrg = cond.is_pcrg;
   }
+  encode_control(opts, model, codecs, s, stream, out);
   pack_request(opts, model, codecs, cond, eff_budget_bytes, stream, s, out);
 }
 

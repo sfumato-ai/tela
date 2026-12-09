@@ -1,4 +1,5 @@
 #include "models/h3/dit_graph.h"
+#include "models/h3/controlnet.h"
 
 #include "core/check.h"
 #include "core/duty.h"
@@ -184,6 +185,11 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   if (model.resident_blocks < block_count) return {false, "streamed_blocks"};
   if (model.buffers.branch_streamed) return {false, "streamed_branch"};
   if (request.layout_no_kf.rows > 0) return {false, "dynamic_layout"};
+  if (!request.control_latent.empty()) {
+    const std::vector<EvalPoint> evals = eval_schedule(request.sampler, request.sigmas);
+    if (step < 0 || step >= int(evals.size()) || controlnet::is_on(request, evals[std::size_t(step)].sigma))
+      return {false, "controlnet"};
+  }
 
   const layout::Layout& layout = request.layout;
   if (((plan::reuse_max_blocks(attention, block_count) > 0 && step >= attention.reuse_anchor) ||
