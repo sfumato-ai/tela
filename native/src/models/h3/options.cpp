@@ -317,6 +317,20 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     const float ku = number<float>(key, value, value);
     if (!(ku >= 0.f && ku <= 1.f)) fail(key, value, "must be in [0, 1]");
     options.pack.keyframe_until = ku;
+  } else if (key == "controlnet") {
+    const std::string low = ascii_lower(value);
+    options.controlnet = (low == "off" || low == "none") ? ControlSpec{}
+                                                         : controlnet::parse_spec(key, value, options.controlnet.schedule);
+  } else if (key == "control-video") {
+    set_opt_path(options.control_video, key, value);
+  } else if (key == "control-strength") {
+    const float strength = number<float>(key, value, value);
+    if (strength < 0.f) fail(key, value, "must be 0 or more");
+    options.controlnet.schedule.strength = strength;
+  } else if (key == "control-start" || key == "control-end") {
+    const float percent = number<float>(key, value, value);
+    if (!(percent >= 0.f && percent <= 1.f)) fail(key, value, "must be in [0, 1]");
+    (key == "control-start" ? options.controlnet.schedule.start : options.controlnet.schedule.end) = percent;
   } else if (key == "canvas") {
     set_opt_path(options.canvas, key, value);
   } else if (key == "mask") {
@@ -447,6 +461,11 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"remake", K::flag, H::allow},
       {"pins", K::text, H::allow},
       {"keyframe-until", K::number, H::allow},
+      {"controlnet", K::model_asset, H::bare_model_id, R::none, "model_patches"},
+      {"control-video", K::media_input, H::upload_only},
+      {"control-strength", K::number, H::allow},
+      {"control-start", K::number, H::allow},
+      {"control-end", K::number, H::allow},
       {"canvas", K::media_input, H::upload_only, R::edit_canvas},
       {"mask", K::media_input, H::upload_only, R::edit_mask},
       {"denoise", K::number, H::allow},

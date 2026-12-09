@@ -86,6 +86,9 @@ void validate(const Request& r) {
     for (const auto& noise : noises)
       if (noise.size() != floats_of(latent)) fail(std::string(name) + " has a noise of " + std::to_string(noise.size()) + " values, the latent has " + std::to_string(floats_of(latent)));
   };
+  if (!r.control_latent.empty() && r.control_latent.size() != floats_of(video_shape(r)))
+    fail("control_latent has " + std::to_string(r.control_latent.size()) + " values, the video latent has " +
+         std::to_string(floats_of(video_shape(r))));
   check_noise("step_noise_video", r.step_noise_video, video_shape(r));
   check_noise("step_noise_audio", r.step_noise_audio, audio_shape(r));
 }
@@ -210,6 +213,11 @@ model::Request read(const std::filesystem::path& file) {
     r.layout_no_kf = layout::regroup(read_segments(in, "segments_no_kf"),
                                      in.take<double>("positions_no_kf", Dtype::f64, {k_any, 3}), tags);
   }
+  if (in.has("control_latent")) {
+    r.control_latent = in.take<float>("control_latent", Dtype::f32, video);
+    const auto schedule = in.take<float>("control_schedule", Dtype::f32, {3});
+    r.control = {.strength = schedule[0], .start = schedule[1], .end = schedule[2]};
+  }
   if (in.has("segments_uncond_no_kf") && in.has("positions_uncond_no_kf") && in.has("tags_uncond_no_kf")) {
     r.layout_uncond_no_kf = layout::regroup(read_segments(in, "segments_uncond_no_kf"),
                                             in.take<double>("positions_uncond_no_kf", Dtype::f64, {k_any, 3}),
@@ -276,6 +284,11 @@ void write(const model::Request& r, const std::filesystem::path& file) {
     emit_layout(r.layout_no_kf, "_no_kf", false, no_kf_lay);
   }
   if (r.layout_uncond_no_kf.rows > 0) emit_layout(r.layout_uncond_no_kf, "_uncond_no_kf", true, uncond_no_kf_lay);
+  const float schedule[3] = {r.control.strength, r.control.start, r.control.end};
+  if (!r.control_latent.empty()) {
+    tensors.emplace_back("control_latent", view<float>(Dtype::f32, video, r.control_latent));
+    tensors.emplace_back("control_schedule", view<float>(Dtype::f32, {3}, std::span<const float>(schedule)));
+  }
   write_safetensors(file, tensors);
 }
 

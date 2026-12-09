@@ -1,5 +1,6 @@
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit.h"
+#include "models/h3/controlnet.h"
 #include "models/h3/hessian_h3.h"
 #include "models/h3/dit_sampler.h"
 #include "models/h3/dit_sampler_internal.h"
@@ -462,6 +463,8 @@ void run_dit_blocks_eager(Model& model, const Request& request, int eval_idx, in
     ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, ring_up);
     ring->prefetch();
   }
+  const bool control = controlnet::is_on(request, sigma);
+  if (control) controlnet::begin(model, request, layout, stream);
   gpu::PaceWindow pace_window;
   for (int block = 0; block < block_count; ++block) {
     const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};
@@ -483,6 +486,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, int eval_idx, in
       }
       run_block(model, local, at, mod, attention, b.h, stream, &layout);
     }
+    if (control) controlnet::inject(model, request, block, at, mod, layout, stream);
     gpu::pace(stream);
     if (allow_block_progress && model.progress && model.progress->on_block &&
         (((block + 1) % 5 == 0) || block + 1 == block_count)) {
@@ -962,28 +966,30 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                 : nullptr;
   const float* curve = b.use_step_staging ? b.step_curve : (b.curve + std::size_t(at.step) * b.timesteps * curve_dim);
 
-  const BlockSpan& sp = w.block_span[at.block];
-  const std::uintptr_t blk_old = model.heap.base_address() + w.block_offset[at.block];
-  const std::uintptr_t br_old = model.branch_heap.base_address() + w.branch_block_offset[at.block];
-
   Block block = block_in;
   auto bind_slot = [&](int j, linear::Weight& dst, const linear::Weight& src, const std::byte* base,
                        std::size_t lin_off) {
-    dst = rebase_linear(src, blk_old + sp.linear_offset[j], std::uintptr_t(base) + lin_off);
+    const BlockSpan& sp = w.block_span[at.block];
+    dst = rebase_linear(src, model.heap.base_address() + w.block_offset[at.block] + sp.linear_offset[j],
+                        std::uintptr_t(base) + lin_off);
     if (b.branch_streamed && sp.branch_bytes[j] > 0) {
       const std::size_t br_off = round_up(lin_off + sp.linear_bytes[j], std::size_t(256));
-      block.branch[j] = rebase_branch_span(block_in.branch[j], br_old + sp.branch_offset[j],
-                                           std::uintptr_t(base) + br_off, model.branch_rebase_buf);
+      block.branch[j] = rebase_branch_span(
+          block_in.branch[j], model.branch_heap.base_address() + w.branch_block_offset[at.block] + sp.branch_offset[j],
+          std::uintptr_t(base) + br_off, model.branch_rebase_buf);
     }
   };
   Ring::Guard g0;
   if (linear_ring) {
+    if (at.block >= block_count) throw std::logic_error("run_block: only DiT blocks stream through the linear ring");
     if (!b.block_hdr_stage) throw std::logic_error("run_block: block_hdr_stage not prepared for linear_2slot");
+    const std::size_t header_bytes = w.block_span[at.block].header_bytes;
     g0 = linear_ring->lease(linear_p_base + 0);
-    CUDA_CHECK(cudaMemcpyAsync(b.block_hdr_stage, g0.ptr, sp.header_bytes, cudaMemcpyDeviceToDevice, stream));
-    block = rebase_block_header(block_in, blk_old, std::uintptr_t(b.block_hdr_stage));
+    CUDA_CHECK(cudaMemcpyAsync(b.block_hdr_stage, g0.ptr, header_bytes, cudaMemcpyDeviceToDevice, stream));
+    block = rebase_block_header(block_in, model.heap.base_address() + w.block_offset[at.block],
+                                std::uintptr_t(b.block_hdr_stage));
     model.branch_rebase_buf.clear();
-    bind_slot(0, block.qkv, block_in.qkv, g0.ptr, round_up(sp.header_bytes, std::size_t(256)));
+    bind_slot(0, block.qkv, block_in.qkv, g0.ptr, round_up(header_bytes, std::size_t(256)));
   }
 
   constexpr int stride = 6 * hidden;

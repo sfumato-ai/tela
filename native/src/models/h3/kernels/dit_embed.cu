@@ -214,6 +214,40 @@ struct PddWeights {
   int count;
 };
 
+constexpr int k_vec = 8;
+static_assert(hidden % k_vec == 0);
+
+__global__ void __launch_bounds__(k_block) broadcast_kernel(const float* __restrict__ bias, std::size_t vectors,
+                                                            uint4* __restrict__ out) {
+  const std::size_t v = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (v >= vectors) return;
+  const int col = int(v % (hidden / k_vec)) * k_vec;
+  uint4 packed;
+  auto* lanes = reinterpret_cast<__nv_bfloat16*>(&packed);
+#pragma unroll
+  for (int k = 0; k < k_vec; ++k) lanes[k] = __float2bfloat16(bias[col + k]);
+  out[v] = packed;
+}
+
+__global__ void __launch_bounds__(k_block) add_control_skip_kernel(const uint4* __restrict__ skip,
+                                                                   const float* __restrict__ bias, float scale,
+                                                                   const uint4* base, std::size_t vectors, uint4* out) {
+  const std::size_t v = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (v >= vectors) return;
+  const int col = int(v % (hidden / k_vec)) * k_vec;
+  const uint4 s = skip[v], h = base[v];
+  const auto* s_lanes = reinterpret_cast<const __nv_bfloat16*>(&s);
+  const auto* h_lanes = reinterpret_cast<const __nv_bfloat16*>(&h);
+  uint4 packed;
+  auto* lanes = reinterpret_cast<__nv_bfloat16*>(&packed);
+#pragma unroll
+  for (int k = 0; k < k_vec; ++k) {
+    const float hint = round_bf16(round_bf16(__bfloat162float(s_lanes[k]) + bias[col + k]) * scale);
+    lanes[k] = __float2bfloat16(__bfloat162float(h_lanes[k]) + hint);
+  }
+  out[v] = packed;
+}
+
 template <class T>
 __global__ void blend_pdd_kernel(const T* bank, std::size_t stride, int start, PddWeights pw, T* out) {
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -232,6 +266,24 @@ __global__ void blend_pdd_kernel(const T* bank, std::size_t stride, int start, P
 void patchify(const float* latent, int t, int h, int w, float* rows, cudaStream_t stream) {
   require(t > 0 && h > 0 && w > 0 && h % 2 == 0 && w % 2 == 0, "patchify needs a positive latent with even height and width");
   patchify_kernel<<<blocks_for(std::size_t(t) * (h / 2) * (w / 2) * video_in, k_block), k_block, 0, stream>>>(latent, t, h, w, rows);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void broadcast(const float* bias, int rows, __nv_bfloat16* out, cudaStream_t stream) {
+  require(rows > 0 && bias && out, "broadcast needs rows, a bias and an output");
+  const std::size_t vectors = std::size_t(rows) * (hidden / k_vec);
+  broadcast_kernel<<<blocks_for(vectors, k_block), k_block, 0, stream>>>(bias, vectors, reinterpret_cast<uint4*>(out));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void add_control_skip(const __nv_bfloat16* skip, const float* bias, float scale, const __nv_bfloat16* base, int rows,
+                      __nv_bfloat16* out, cudaStream_t stream) {
+  require(rows > 0 && skip && bias && base && out, "add_control_skip needs rows, a skip, a bias, a base and an output");
+  require(skip != out, "add_control_skip writes out in place over base, never over skip");
+  const std::size_t vectors = std::size_t(rows) * (hidden / k_vec);
+  add_control_skip_kernel<<<blocks_for(vectors, k_block), k_block, 0, stream>>>(
+      reinterpret_cast<const uint4*>(skip), bias, scale, reinterpret_cast<const uint4*>(base), vectors,
+      reinterpret_cast<uint4*>(out));
   CUDA_CHECK(cudaGetLastError());
 }
 
