@@ -66,28 +66,52 @@ int main() {
       check::require(dialog.size() >= 4 && dialog.front() == h3_tok.special_id("<d>") &&
                          dialog.back() == h3_tok.special_id("</d>"),
                      "H3 dialog special tokens must delimit BPE content");
-      const std::string zh_dialog =
-          "(S1) \xe7\xac\x91\xe7\x9d\x80\xe8\xaf\xb4\xef\xbc\x9a<d>[Chinese] "
-          "\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c\xef\xbc\x81"
-          "\xe2\x80\x9c\xe4\xbb\x8a\xe5\xa4\xa9\xe5\xa4\xa9\xe6\xb0\x94\xe7\x9c\x9f\xe5\xa5\xbd\xef\xbc\x8c"
-          "\xe6\x88\x91\xe4\xbb\xac\xe5\x8e\xbb\xe6\x95\xa3\xe6\xad\xa5\xe5\x90\xa7\xe3\x80\x82\xe2\x80\x9d</d>";
-      const auto zh_ids = h3_tok.encode(zh_dialog);
       const std::int32_t d_open = h3_tok.special_id("<d>");
       const std::int32_t d_close = h3_tok.special_id("</d>");
-      const auto open_it = std::find(zh_ids.begin(), zh_ids.end(), d_open);
-      const auto close_it = std::find(zh_ids.begin(), zh_ids.end(), d_close);
-      check::require(open_it != zh_ids.end() && close_it != zh_ids.end() && close_it > open_it + 3 &&
-                         zh_ids.back() == d_close && zh_ids == h3_tok.encode(zh_dialog),
-                     "Chinese dialogue with full-width punctuation must preserve <d>...</d> boundaries");
       const auto fffd_ids = h3_tok.encode("\xef\xbf\xbd");
-      check::require(!fffd_ids.empty() &&
-                         std::search(zh_ids.begin(), zh_ids.end(), fffd_ids.begin(), fffd_ids.end()) == zh_ids.end(),
-                     "Valid UTF-8 Chinese dialogue must not produce U+FFFD replacement tokens");
-      h3::text_encoder::Clip zh_clip;
-      zh_clip.prompt = zh_dialog;
-      const h3::text_encoder::Tokens zh_fmt =
-          h3::model::prompt_format::format_clip(h3_tok, zh_clip, h3::text_encoder::Config{}, 0, 0.f);
-      check::require(zh_fmt.ids == zh_ids, "prompt_format::format_clip must preserve Chinese dialogue tokens");
+      check::require(!fffd_ids.empty(), "U+FFFD must encode to non-empty token sequence");
+      const std::pair<const char*, std::string> multilingual_dialogs[] = {
+          {"english", "(S1) says: <d>[English] Hello world! \"How are you?\"</d>"},
+          {"chinese",
+           "(S1) \xe7\xac\x91\xe7\x9d\x80\xe8\xaf\xb4\xef\xbc\x9a<d>[Chinese] "
+           "\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c\xef\xbc\x81"
+           "\xe2\x80\x9c\xe4\xbb\x8a\xe5\xa4\xa9\xe5\xa4\xa9\xe6\xb0\x94\xe7\x9c\x9f\xe5\xa5\xbd\xef\xbc\x8c"
+           "\xe6\x88\x91\xe4\xbb\xac\xe5\x8e\xbb\xe6\x95\xa3\xe6\xad\xa5\xe5\x90\xa7\xe3\x80\x82\xe2\x80\x9d</d>"},
+          {"japanese",
+           "(S1) says: <d>[Japanese] \xe3\x81\x93\xe3\x82\x93\xe3\x81\xab\xe3\x81\xa1\xe3\x81\xaf\xe4\xb8\x96\xe7\x95\x8c"
+           "\xef\xbc\x81\xe3\x80\x8c\xe5\x85\x83\xe6\xb0\x97\xe3\x81\xa7\xe3\x81\x99\xe3\x81\x8b\xef\xbc\x9f\xe3\x80\x8d</d>"},
+          {"korean",
+           "(S1) says: <d>[Korean] \xec\x95\x88\xeb\x85\x95\xed\x95\x98\xec\x84\xb8\xec\x9a\x94 \xec\x84\xb8\xea\xb3\x84! "
+           "\xe2\x80\x9c\xec\x98\xa4\xeb\x8a\x98 \xeb\x82\xa0\xec\x94\xa8\xea\xb0\x80 \xec\xa2\x8b\xeb\x84\xa4\xec\x9a\x94.\xe2\x80\x9d</d>"},
+          {"latin_accents",
+           "(S1) says: <d>[Italian] Caff\xc3\xa8, perch\xc3\xa9, pi\xc3\xb9, \xc3\xa0\xc3\xa8\xc3\xa9\xc3\xac\xc3\xb2\xc3\xb9"
+           " \xc3\xb1 \xc3\xa7 \xc3\xbc \xe2\x80\x94 cos\xc3\xac!</d>"},
+          {"russian",
+           "(S1) says: <d>[Russian] \xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82, \xd0\xbc\xd0\xb8\xd1\x80! "
+           "\xc2\xab\xd0\x9a\xd0\xb0\xd0\xba \xd0\xb4\xd0\xb5\xd0\xbb\xd0\xb0 \xd1\x81\xd0\xb5\xd0\xb3\xd0\xbe\xd0\xb4\xd0\xbd\xd1\x8f?\xc2\xbb</d>"},
+          {"arabic",
+           "(S1) says: <d>[Arabic] \xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7 \xd8\xa8\xd8\xa7\xd9\x84\xd8\xb9\xd8\xa7\xd9\x84\xd9\x85! "
+           "\xd9\x83\xd9\x8a\xd9\x81 \xd8\xad\xd8\xa7\xd9\x84\xd9\x83 \xd8\xa7\xd9\x84\xd9\x8a\xd9\x88\xd9\x85\xd8\x9f</d>"},
+          {"hindi",
+           "(S1) says: <d>[Hindi] \xe0\xa4\xa8\xe0\xa4\xae\xe0\xa4\xb8\xe0\xa5\x8d\xe0\xa4\xa4\xe0\xa5\x87 "
+           "\xe0\xa4\xa6\xe0\xa5\x81\xe0\xa4\xa8\xe0\xa4\xbf\xe0\xa4\xaf\xe0\xa4\xbe! "
+           "\xe0\xa4\x86\xe0\xa4\x9c \xe0\xa4\xae\xe0\xa5\x8c\xe0\xa4\xb8\xe0\xa4\xae \xe0\xa4\x85\xe0\xa4\x9a\xe0\xa5\x8d\xe0\xa4\x9b\xe0\xa4\xbe \xe0\xa4\xb9\xe0\xa5\x88\xe0\xa5\xa4</d>"},
+      };
+      for (const auto& [lang, text] : multilingual_dialogs) {
+        const auto ids = h3_tok.encode(text);
+        const auto open_it = std::find(ids.begin(), ids.end(), d_open);
+        const auto close_it = std::find(ids.begin(), ids.end(), d_close);
+        check::require(open_it != ids.end() && close_it != ids.end() && close_it > open_it + 3 &&
+                           ids.back() == d_close && ids == h3_tok.encode(text),
+                       std::string(lang) + " dialogue must preserve <d>...</d> boundaries");
+        check::require(std::search(ids.begin(), ids.end(), fffd_ids.begin(), fffd_ids.end()) == ids.end(),
+                       std::string(lang) + " valid UTF-8 dialogue must not produce U+FFFD replacement tokens");
+        h3::text_encoder::Clip clip;
+        clip.prompt = text;
+        const h3::text_encoder::Tokens fmt =
+            h3::model::prompt_format::format_clip(h3_tok, clip, h3::text_encoder::Config{}, 0, 0.f);
+        check::require(fmt.ids == ids, std::string(lang) + " prompt_format::format_clip must preserve dialogue tokens");
+      }
       const auto utf8_ids = h3_tok.encode("Caff\xc3\xa8 \xe4\xb8\x96\xe7\x95\x8c \xf0\x9f\x8e\xac");
       check::require(utf8_ids.size() >= 4 && utf8_ids == base_tok.encode("Caff\xc3\xa8 \xe4\xb8\x96\xe7\x95\x8c \xf0\x9f\x8e\xac"),
                      "UTF-8 multibyte text encodes consistently");
