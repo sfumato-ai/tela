@@ -82,6 +82,7 @@ TESTS=(
   "test_kernels_attn_window2d --fast"
   "test_relayvsr_ops"
   "test_relayvsr_dit_and_flash_vae"
+  "test_kernels_controlnet"
 )
 
 START_S=$(date +%s.%N)

@@ -161,6 +161,20 @@ int main() {
       engine::request::write(unmasked, written_file);
       check::require(same(engine::request::read(written_file), unmasked), "empty mask_video round-trips as empty");
 
+      model::Request controlled = syn_req;
+      controlled.control_latent.assign(controlled.video.size(), 0.25f);
+      controlled.control = {.strength = 1.5f, .start = 0.1f, .end = 0.75f};
+      engine::request::write(controlled, written_file);
+      const model::Request controlled_back = engine::request::read(written_file);
+      check::require(same(controlled_back, controlled) && controlled_back.control_latent == controlled.control_latent &&
+                         controlled_back.control == controlled.control,
+                     "control_latent and its schedule round-trip");
+      model::Request short_control = controlled;
+      short_control.control_latent.pop_back();
+      check::require(check::error_of([&] { engine::request::write(short_control, written_file); }).find("control_latent") !=
+                         std::string::npos,
+                     "a control_latent that does not match the video latent is rejected");
+
       const Safetensors original(base_file);
       for (const std::string& name : original.names()) {
         if (name == "mask_video" || name == "mask_audio") continue;
