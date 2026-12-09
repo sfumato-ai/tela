@@ -422,7 +422,7 @@ __device__ __forceinline__ bool load_q_stage(const Params& p, unsigned char* sme
     }
   } else {
     for (int i = 0; i < 16; ++i) {
-      const int r = row0 + i, e = r < p.rows ? p.order[std::size_t(h) * p.rows + r] : -1;
+      const int r = row0 + i, e = r < p.rows ? (p.order ? p.order[std::size_t(h) * p.rows + r] : r) : -1;
       float x[4] = {0.f, 0.f, 0.f, 0.f};
       if (e >= 0 && e < p.src.queries) {
         any_query = true;
@@ -640,7 +640,7 @@ void prepare_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const 
   throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
 }
 void run_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Shape, Fp4PvMode,
-                        __nv_bfloat16*, cudaStream_t, int) {
+                        __nv_bfloat16*, cudaStream_t, int, int) {
   throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
 }
 void repack_dense_int8_to_fp4_120a(const DenseOperands&, int, int, cudaStream_t) {
@@ -683,18 +683,20 @@ void dispatch(const Params& p, Shape shape, cudaStream_t stream) {
 }
 
 void run_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-               Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads) {
+               Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads, int kv_rows) {
   const int eff_out_heads = out_heads > 0 ? out_heads : heads;
+  const int eff_kv = kv_rows > 0 ? kv_rows : rows;
   auto make_params = [&](float pv_tau) {
     const float pv_eps = pv_tau > -120.f ? std::exp2(pv_tau) : 0.f;
-    return Params{src, order, ops, rows, div_up(rows, tile), heads, eff_out_heads, out, pv_tau, pv_eps, true};
+    return Params{src, order, ops, rows, div_up(eff_kv, tile), heads, eff_out_heads, out, pv_tau, pv_eps, true};
   };
   switch (path) {
     case Path::mma_int8_f16: return dispatch<PvF16>(make_params(PvF16::pv_tau), shape, stream);
     case Path::mma_fp8: return dispatch<PvFp8>(make_params(PvFp8::pv_tau), shape, stream);
     case Path::mma_int8: return dispatch<PvInt8>(make_params(PvInt8::pv_tau), shape, stream);
     case Path::mma_fp4:
-      return run_dense_fp4_120a(src, order, rows, heads, ops, shape, k_default_fp4_pv_mode, out, stream, eff_out_heads);
+      return run_dense_fp4_120a(src, order, rows, heads, ops, shape, k_default_fp4_pv_mode, out, stream, eff_out_heads,
+                                eff_kv);
   }
 }
 

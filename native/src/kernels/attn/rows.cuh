@@ -102,9 +102,14 @@ __device__ __forceinline__ void apply_norm_rope(float (&x)[4], const __nv_bfloat
   apply_pair(is_low ? t1.z : t1.w, 3);
 }
 
+__device__ __forceinline__ long long kv_stride_of(const Source& src) noexcept {
+  return src.kv_row_stride ? src.kv_row_stride : src.row_stride;
+}
+
 __device__ __forceinline__ void load_head_row(const __nv_bfloat16* base, const __nv_bfloat16* norm, const Source& src,
                                               int e, int h, int lane, float (&x)[4]) {
-  unpack_bf16x4(l2::load_u32x2_cs(base + e * src.row_stride + h * src.head_stride + 4 * lane), x);
+  const long long stride = (base == src.q) ? src.row_stride : kv_stride_of(src);
+  unpack_bf16x4(l2::load_u32x2_cs(base + e * stride + h * src.head_stride + 4 * lane), x);
   if (src.input != Input::qkv || (src.reuse_tail && e >= src.queries)) return;
   apply_norm_rope(x, norm, src.rope, src.eps, e, lane);
 }

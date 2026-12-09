@@ -49,7 +49,6 @@ using models::h3::ConfigurePlan;
 using models::h3::ConfigureSnapshot;
 using models::h3::ProgressRelay;
 using models::h3::RenderState;
-using models::h3::ScopeGuard;
 using models::h3::WeightAction;
 using models::h3::since_ms;
 
@@ -827,6 +826,8 @@ void quantize_model(const engine::Options& common, const fs::path& out_path, cud
     if (lf.apply == lora::Apply::branch)
       throw std::runtime_error("tela quantize folds LoRAs into exported weights; drop :branch from --lora " +
                                lf.path.filename().string());
+  if (opts.quantize_format != linear::Format::int4 && opts.quantize_format != linear::Format::nvfp4)
+    throw std::runtime_error("tela quantize: H3 checkpoints support --format int4 or --format nvfp4");
   const lora::Stack stack = lora::open(eff_loras, model::linears_for(ckpt_probe).all, model::lora_policy());
   const model::W4A4LoadOptions w4a4_opts = make_w4a4_opts(
       opts, overlay,

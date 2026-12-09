@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -39,12 +40,13 @@ struct TensorView {
 
 class Safetensors {
  public:
-  explicit Safetensors(const std::filesystem::path& file);
+  explicit Safetensors(const std::filesystem::path& file, std::string_view key_prefix = {});
   ~Safetensors();
   Safetensors(const Safetensors&) = delete;
   Safetensors& operator=(const Safetensors&) = delete;
   Safetensors(Safetensors&& other) noexcept;
 
+  static std::optional<std::filesystem::path> try_resolve_checkpoint_path(const std::filesystem::path& path) noexcept;
   static std::filesystem::path resolve_checkpoint_path(const std::filesystem::path& path);
 
   bool has(std::string_view name) const;
@@ -60,10 +62,11 @@ class Safetensors {
   const std::vector<std::string>& names() const { return names_; }
   const std::unordered_map<std::string, std::string>& metadata() const { return metadata_; }
   void advise_dontneed(const std::byte* data = nullptr, std::size_t bytes = 0) const noexcept;
+  void drop_pages(std::size_t trim_min_bytes = std::size_t(256) << 20) const noexcept;
 
  private:
-  void load_shard(const std::filesystem::path& shard_path, std::uint16_t shard_idx);
-  void load_index(const std::filesystem::path& index_path);
+  void load_shard(const std::filesystem::path& shard_path, std::uint16_t shard_idx, std::string_view key_prefix);
+  void load_index(const std::filesystem::path& index_path, std::string_view key_prefix);
 
   std::filesystem::path file_;
   std::vector<std::unique_ptr<os::MappedFile>> maps_;

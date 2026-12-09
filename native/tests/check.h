@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -125,6 +126,15 @@ std::vector<T> read(const h3::Safetensors& file, const std::string& name) {
   std::vector<T> out(view.bytes / sizeof(T));
   std::memcpy(out.data(), view.data, view.bytes);
   return out;
+}
+
+inline void write_text(const std::filesystem::path& path, std::string_view content) {
+  if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path());
+  std::FILE* fp = h3::os::open_file_write(path);
+  require(fp != nullptr, "open_file_write failed: " + path.string());
+  require(content.empty() || std::fwrite(content.data(), 1, content.size(), fp) == content.size(),
+          "fwrite failed: " + path.string());
+  require(std::fclose(fp) == 0, "fclose failed: " + path.string());
 }
 
 inline std::filesystem::path scratch(const std::string& name) {

@@ -30,7 +30,7 @@ __device__ __forceinline__ std::uint8_t v_code(Path path, float x) {
 }
 
 __device__ __forceinline__ void load_v(const Source& src, int e, int h, int lane, float (&v)[4]) {
-  unpack_bf16x4(*reinterpret_cast<const uint2*>(src.v + e * src.row_stride + h * src.head_stride + 4 * lane), v);
+  unpack_bf16x4(*reinterpret_cast<const uint2*>(src.v + e * kv_stride_of(src) + h * src.head_stride + 4 * lane), v);
 }
 
 template <Path path>
@@ -81,7 +81,7 @@ __global__ void __launch_bounds__(warps * 32)
   for (int i = 0; i < rows_per_warp; ++i) {
     const int r = t * tile + warp * rows_per_warp + i;
     if (r < rows) {
-      const int e = order[std::size_t(h) * rows + r];
+      const int e = order ? order[std::size_t(h) * rows + r] : r;
       float x[4];
       load_head_row(src.k, src.k_norm, src, e, h, lane, x);
 #pragma unroll
@@ -175,10 +175,10 @@ __global__ void __launch_bounds__(warps * 32)
     float x[4] = {0.f, 0.f, 0.f, 0.f}, v[4] = {0.f, 0.f, 0.f, 0.f};
     uint2 vraw = make_uint2(0u, 0u);
     if (r < rows) {
-      const int e = order[std::size_t(h) * rows + r];
+      const int e = order ? order[std::size_t(h) * rows + r] : r;
       load_head_row(src.k, src.k_norm, src, e, h, lane, x);
       x[0] -= mean.x, x[1] -= mean.y, x[2] -= mean.z, x[3] -= mean.w;
-      vraw = *reinterpret_cast<const uint2*>(src.v + e * src.row_stride + h * src.head_stride + 4 * lane);
+      vraw = *reinterpret_cast<const uint2*>(src.v + e * kv_stride_of(src) + h * src.head_stride + 4 * lane);
       unpack_bf16x4(vraw, v);
     }
     *reinterpret_cast<uint2*>(smem.sv + key * head_dim + 4 * lane) = vraw;
@@ -229,7 +229,7 @@ __global__ void __launch_bounds__(warps * 32, 4)
     const int r = t * tile + warp * rows_per_warp + i;
     float v[4] = {0.f, 0.f, 0.f, 0.f};
     if (r < rows) {
-      const int e = order[std::size_t(h) * rows + r];
+      const int e = order ? order[std::size_t(h) * rows + r] : r;
       if (do_k) {
         float x[4];
         load_head_row(src.k, src.k_norm, src, e, h, lane, x);
@@ -310,11 +310,11 @@ __global__ void __launch_bounds__(warps * 32)
     float x[4] = {0.f, 0.f, 0.f, 0.f};
     uint2 vraw = make_uint2(0u, 0u);
     if (r < rows) {
-      const int e = order[std::size_t(h) * rows + r];
+      const int e = order ? order[std::size_t(h) * rows + r] : r;
       load_head_row(src.k, src.k_norm, src, e, h, lane, x);
       x[0] -= mean.x, x[1] -= mean.y, x[2] -= mean.z, x[3] -= mean.w;
       if constexpr (path == Path::mma_fp8) {
-        vraw = *reinterpret_cast<const uint2*>(src.v + e * src.row_stride + h * src.head_stride + 4 * lane);
+        vraw = *reinterpret_cast<const uint2*>(src.v + e * kv_stride_of(src) + h * src.head_stride + 4 * lane);
       }
     }
     if constexpr (path == Path::mma_fp8) {

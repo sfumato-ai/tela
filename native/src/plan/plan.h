@@ -129,6 +129,7 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
 void finish(const Settings& settings, const Position& at, const attn::Plan& plan, Resources& resources, void* state,
             __nv_bfloat16* out, cudaStream_t stream);
 
+CudaGraph parse_cuda_graph(std::string_view key, std::string_view value);
 bool set(Settings& settings, std::string_view key, std::string_view value, int max_blocks);
 
 int warmup_steps(const Settings& settings, int steps);

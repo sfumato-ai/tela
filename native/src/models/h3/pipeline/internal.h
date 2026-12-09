@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/check.h"
 #include "engine/inpaint.h"
 #include "engine/pipeline.h"
 #include "models/h3/cache.h"
@@ -24,7 +25,6 @@ namespace h3::models::h3 {
 
 using Clock = std::chrono::steady_clock;
 inline double since_ms(Clock::time_point start) { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); }
-template <class Fn> struct ScopeGuard { Fn fn; ~ScopeGuard() { fn(); } };
 
 struct ProgressRelay {
   h3_progress_fn fn = nullptr;

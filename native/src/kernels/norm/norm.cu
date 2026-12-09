@@ -895,4 +895,122 @@ H3_DEFINE_ACT(gelu_exact)
 H3_DEFINE_ACT(silu)
 #undef H3_DEFINE_ACT
 
+namespace {
+
+__global__ void __launch_bounds__(block_threads)
+add_f32_to_bf16_kernel(__nv_bfloat16* __restrict__ dst, const float* __restrict__ src, std::size_t count) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i < count) dst[i] = __float2bfloat16_rn(__bfloat162float(dst[i]) + src[i]);
+}
+
+__global__ void __launch_bounds__(block_threads)
+f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, std::size_t count) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i < count) dst[i] = __float2bfloat16_rn(src[i]);
+}
+
+__global__ void __launch_bounds__(block_threads)
+bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ x, float* __restrict__ out, std::size_t count) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i < count) out[i] = __bfloat162float(x[i]);
+}
+
+__global__ void __launch_bounds__(block_threads)
+add_bias_bf16_kernel(__nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restrict__ bias, int rows, int cols) {
+  const int row = static_cast<int>(blockIdx.x);
+  if (row >= rows) return;
+  __nv_bfloat16* yr = y + std::size_t(row) * cols;
+  for (int c = static_cast<int>(blockIdx.y) * block_threads + static_cast<int>(threadIdx.x);
+       c < cols; c += static_cast<int>(gridDim.y) * block_threads) {
+    yr[c] = __float2bfloat16_rn(__bfloat162float(yr[c]) + __bfloat162float(bias[c]));
+  }
+}
+
+__global__ void __launch_bounds__(block_threads)
+geglu_tanh_split_kernel(const __nv_bfloat16* gate, const __nv_bfloat16* __restrict__ up, __nv_bfloat16* out,
+                        std::size_t count) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i >= count) return;
+  const float g = apply_act<ActKind::gelu_tanh, false>(__bfloat162float(gate[i]));
+  out[i] = __float2bfloat16_rn(g * __bfloat162float(up[i]));
+}
+
+__global__ void __launch_bounds__(block_threads)
+swiglu_packed_kernel(const __nv_bfloat16* __restrict__ gate_up, __nv_bfloat16* __restrict__ out, int rows, int cols) {
+  const std::size_t total = std::size_t(rows) * std::size_t(cols);
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i >= total) return;
+  const std::size_t r = i / std::size_t(cols);
+  const std::size_t c = i % std::size_t(cols);
+  const __nv_bfloat16* row_ptr = gate_up + r * (std::size_t(cols) * 2u);
+  const float g = apply_act<ActKind::silu, false>(__bfloat162float(row_ptr[c]));
+  out[i] = __float2bfloat16_rn(g * __bfloat162float(row_ptr[std::size_t(cols) + c]));
+}
+
+}  // namespace
+
+void add_f32_to_bf16(__nv_bfloat16* dst, const float* src, std::size_t count, cudaStream_t stream) {
+  if (count == 0) return;
+  H3_CHECK(dst != nullptr && src != nullptr, "norm::add_f32_to_bf16: null pointer");
+  H3_CHECK(!h3::overlaps(dst, count * sizeof(__nv_bfloat16), src, count * sizeof(float)),
+           "norm::add_f32_to_bf16: dst overlaps src");
+  add_f32_to_bf16_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(dst, src, count);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void f32_to_bf16(const float* src, __nv_bfloat16* dst, std::size_t count, cudaStream_t stream) {
+  if (count == 0) return;
+  H3_CHECK(src != nullptr && dst != nullptr, "norm::f32_to_bf16: null pointer");
+  H3_CHECK(!h3::overlaps(src, count * sizeof(float), dst, count * sizeof(__nv_bfloat16)),
+           "norm::f32_to_bf16: src overlaps dst");
+  f32_to_bf16_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(src, dst, count);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void bf16_to_f32(const __nv_bfloat16* x, float* out, std::size_t count, cudaStream_t stream) {
+  if (count == 0) return;
+  H3_CHECK(x != nullptr && out != nullptr, "norm::bf16_to_f32: null pointer");
+  H3_CHECK(!h3::overlaps(x, count * sizeof(__nv_bfloat16), out, count * sizeof(float)),
+           "norm::bf16_to_f32: x overlaps out");
+  bf16_to_f32_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(x, out, count);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void add_bias(__nv_bfloat16* y, const __nv_bfloat16* bias, int rows, int cols, cudaStream_t stream) {
+  H3_CHECK(rows >= 0 && cols >= 0, "norm::add_bias: negative rows or cols");
+  if (rows == 0 || cols == 0 || bias == nullptr) return;
+  H3_CHECK(y != nullptr, "norm::add_bias: null y");
+  const std::size_t y_bytes = std::size_t(rows) * std::size_t(cols) * sizeof(__nv_bfloat16);
+  const std::size_t b_bytes = std::size_t(cols) * sizeof(__nv_bfloat16);
+  H3_CHECK(!h3::overlaps(y, y_bytes, bias, b_bytes), "norm::add_bias: y overlaps bias");
+  const unsigned grid_y = blocks_for(static_cast<std::size_t>(cols), block_threads);
+  H3_CHECK(grid_y <= 65535u, "norm::add_bias: grid.y exceeds 65535");
+  const dim3 grid(static_cast<unsigned>(rows), grid_y);
+  add_bias_bf16_kernel<<<grid, block_threads, 0, stream>>>(y, bias, rows, cols);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void geglu_tanh(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out, std::size_t count,
+                cudaStream_t stream) {
+  if (count == 0) return;
+  H3_CHECK(gate != nullptr && up != nullptr && out != nullptr, "norm::geglu_tanh: null pointer");
+  const std::size_t bytes = count * sizeof(__nv_bfloat16);
+  H3_CHECK(!h3::overlaps(up, bytes, out, bytes) && (gate == out || !h3::overlaps(gate, bytes, out, bytes)),
+           "norm::geglu_tanh: overlapping buffers");
+  geglu_tanh_split_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(gate, up, out, count);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void swiglu(const __nv_bfloat16* gate_up, __nv_bfloat16* out, int rows, int cols, cudaStream_t stream) {
+  H3_CHECK(rows >= 0 && cols >= 0, "norm::swiglu: negative rows or cols");
+  if (rows == 0 || cols == 0) return;
+  H3_CHECK(gate_up != nullptr && out != nullptr, "norm::swiglu: null pointer");
+  const std::size_t total = std::size_t(rows) * std::size_t(cols);
+  const std::size_t out_bytes = total * sizeof(__nv_bfloat16);
+  H3_CHECK(!h3::overlaps(gate_up, out_bytes * 2u, out, out_bytes), "norm::swiglu: gate_up overlaps out");
+  swiglu_packed_kernel<<<blocks_for(total, block_threads), block_threads, 0, stream>>>(
+      gate_up, out, rows, cols);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 }

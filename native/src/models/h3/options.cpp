@@ -366,16 +366,23 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
   const std::filesystem::path prev_ckpt = options.checkpoint;
   const std::size_t extra_before = options.extra.size();
   if (engine::apply_option(options, norm, value, state.has_loras)) {
-    for (std::size_t i = extra_before; i < options.extra.size(); ++i) apply_h3_extra(options, options.extra[i], state);
-    const std::size_t added_extra = options.extra.size() - extra_before;
+    std::size_t added_extra = 0;
+    if (options.extra.size() > extra_before) {
+      for (std::size_t i = extra_before; i < options.extra.size(); ++i) apply_h3_extra(options, options.extra[i], state);
+      added_extra = options.extra.size() - extra_before;
+      options.extra.resize(extra_before);
+    }
     const bool pushed_extra = added_extra > 0;
     state.extra_seen += added_extra;
-    options.extra.resize(extra_before);
-    if (norm == "checkpoint" && !prev_ckpt.empty() && options.checkpoint != prev_ckpt && !state.has_knots) {
+    if (norm == "lora") {
+      const std::string low = ascii_lower(value);
+      if (low == "none" || low == "off") options.codec_opsd.lora.clear();
+    } else if (norm == "cuda-graph" && options.cuda_graph) {
+      options.attention.cuda_graph = *options.cuda_graph;
+    } else if (norm == "checkpoint" && !prev_ckpt.empty() && options.checkpoint != prev_ckpt && !state.has_knots) {
       options.pack.knots.clear();
       if (options.steps == 0) options.has_explicit_knots = false;
-    }
-    else if (norm == "quant" && !pushed_extra && ascii_lower(value).starts_with("text="))
+    } else if (norm == "quant" && !pushed_extra && ascii_lower(value).starts_with("text="))
       apply_text_quant(options, value, options.text_quant);
     else if (norm == "sampler")
       apply_sampler(options, norm, options.sampler_name, state);
@@ -441,7 +448,6 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"reuse", K::flag, H::allow},
       {"reuse-blocks", K::integer, H::allow},
       {"reuse-anchor", K::integer, H::allow},
-      {"cuda-graph", K::text, H::deny},
       {"ref-cache", K::text, H::allow},
   };
   return k_defs;

@@ -29,10 +29,11 @@ using parse::trim;
 using parse::budget_bytes;
 
 void apply_lora(Options& opts, std::string_view key, std::string_view value, bool& has_loras) {
-  if (value == "none" || value == "off") {
+  const std::string low = ascii_lower(value);
+  if (low == "none" || low == "off") {
     opts.loras.clear();
     opts.auto_preset_lora_count = 0;
-    opts.extra.push_back("lora=none");
+    std::erase_if(opts.extra, [](const std::string& e) { return split_pair(e, true).key == "lora"; });
     has_loras = true;
     return;
   }
@@ -159,7 +160,7 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
   if (norm == "lora") { apply_lora(opts, norm, value, has_loras); return true; }
   if (norm == "format") {
     static constexpr std::pair<std::string_view, linear::Format> k_formats[] = {
-        {"int4", linear::Format::int4}, {"nvfp4", linear::Format::nvfp4},
+        {"int4", linear::Format::int4}, {"int8", linear::Format::int8}, {"nvfp4", linear::Format::nvfp4},
     };
     opts.quantize_format = named(norm, value, k_formats, ascii_lower(value));
     return true;
@@ -241,6 +242,10 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     opts.has_explicit_megapixels = true;
     return true;
   }
+  if (norm == "cuda-graph") {
+    opts.cuda_graph = plan::parse_cuda_graph(norm, value);
+    return true;
+  }
   return false;
 }
 
@@ -275,6 +280,7 @@ std::span<const OptionDef> option_defs() noexcept {
       {"sampler", OptionKind::text, HttpPolicy::allow},
       {"steps", OptionKind::integer, HttpPolicy::allow},
       {"megapixels", OptionKind::number, HttpPolicy::allow},
+      {"cuda-graph", OptionKind::text, HttpPolicy::deny},
   };
   return k_defs;
 }

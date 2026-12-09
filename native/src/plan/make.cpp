@@ -412,6 +412,14 @@ void finish(const Settings&, const Position&, const attn::Plan&, Resources& reso
   if (resources.reblock_cache) resources.reblock_cache->wait_d2h(stream);
 }
 
+CudaGraph parse_cuda_graph(std::string_view key, std::string_view value) {
+  const std::string v = parse::ascii_lower(value);
+  if (v.empty() || v == "on" || v == "1" || v == "true") return CudaGraph::on;
+  if (v == "off" || v == "0" || v == "false") return CudaGraph::off;
+  if (v == "auto") return CudaGraph::auto_;
+  fail(key, value, "off, on, or auto");
+}
+
 bool set(Settings& settings, std::string_view key, std::string_view value, int max_blocks) {
   std::string k(key);
   std::replace(k.begin(), k.end(), '_', '-');
@@ -499,12 +507,6 @@ bool set(Settings& settings, std::string_view key, std::string_view value, int m
     const int n = number<int>(key, value, value);
     if (n < 0) fail(key, value, "must be 0 or more");
     settings.reuse_anchor = n;
-  } else if (k == "cuda-graph") {
-    const std::string v = parse::ascii_lower(value);
-    if (v.empty() || v == "on" || v == "1" || v == "true") settings.cuda_graph = CudaGraph::on;
-    else if (v == "off" || v == "0" || v == "false") settings.cuda_graph = CudaGraph::off;
-    else if (v == "auto") settings.cuda_graph = CudaGraph::auto_;
-    else fail(key, value, "off, on, or auto");
   } else if (k == "ref-cache") {
     parse_ref_cache(settings, key, value);
   } else {

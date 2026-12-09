@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
+#include "kernels/common/mma.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -14,7 +15,7 @@
 namespace h3::attn::ptx {
 
 __device__ __forceinline__ std::uint32_t to_smem(const void* p) {
-  return static_cast<std::uint32_t>(__cvta_generic_to_shared(p));
+  return h3::kernels::smem_addr(p);
 }
 
 using h3::l2::cp_async16;
@@ -35,36 +36,30 @@ __device__ __forceinline__ void cp_async16_evict(std::uint32_t dst, const void* 
 }
 
 __device__ __forceinline__ void cp_async16_z(std::uint32_t dst, const void* src, int src_bytes) {
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "r"(src_bytes));
+  h3::kernels::cp_async16(dst, src, src_bytes);
 }
 
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;"); }
+__device__ __forceinline__ void cp_commit() { h3::kernels::cp_async_commit(); }
 
 template <int N>
 __device__ __forceinline__ void cp_wait() {
-  asm volatile("cp.async.wait_group %0;" ::"n"(N));
+  h3::kernels::cp_async_wait<N>();
 }
 
 __device__ __forceinline__ void ldsm2(std::uint32_t (&r)[2], std::uint32_t addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(r[0]), "=r"(r[1]) : "r"(addr));
+  h3::kernels::ldmatrix_x2(r, addr);
 }
 
 __device__ __forceinline__ void ldsm4(std::uint32_t (&r)[4], std::uint32_t addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(addr));
+  h3::kernels::ldmatrix_x4(r, addr);
 }
 
 __device__ __forceinline__ void ldsm4_t(std::uint32_t (&r)[4], std::uint32_t addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(addr));
+  h3::kernels::ldmatrix_x4_trans(r, addr);
 }
 
 __device__ __forceinline__ void mma_s8(int (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
-  asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  h3::kernels::mma_m16n8k32_s8(d, a, b0, b1);
 }
 
 __device__ __forceinline__ void mma_s8_sat(std::int32_t (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0,
@@ -88,9 +83,7 @@ __device__ __forceinline__ void mma_u8s8_sat(std::int32_t (&d)[4], const std::ui
 }
 
 __device__ __forceinline__ void mma_f16(float (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  h3::kernels::mma_m16n8k16_f16(d, a, b0, b1);
 }
 
 __device__ __forceinline__ void mma_f16_f16(std::uint32_t (&d)[2], const std::uint32_t (&a)[4], std::uint32_t b0,
@@ -101,9 +94,7 @@ __device__ __forceinline__ void mma_f16_f16(std::uint32_t (&d)[2], const std::ui
 }
 
 __device__ __forceinline__ void mma_bf16(float (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  h3::kernels::mma_m16n8k16_bf16(d, a, b0, b1);
 }
 
 __device__ __forceinline__ void mma_e4m3_f16(std::uint32_t (&d)[2], const std::uint32_t (&a)[4], std::uint32_t b0,
@@ -232,7 +223,7 @@ __device__ __forceinline__ void store_dense_output(const float (&o)[16][4], floa
   }
 #pragma unroll
   for (int rr = 0; rr < 2; ++rr) {
-    const int r = row0 + gid + 8 * rr, e = r < rows ? order[std::size_t(h) * rows + r] : -1;
+    const int r = row0 + gid + 8 * rr, e = r < rows ? (order ? order[std::size_t(h) * rows + r] : r) : -1;
     if (e < 0 || e >= queries) continue;
     const float inv = ClampDen ? (1.f / fmaxf(l[rr], 1e-30f)) : (1.f / l[rr]);
     __nv_bfloat16* dst = out + std::size_t(e) * (out_heads * 128) + h * 128 + 2 * t4;

@@ -29,8 +29,15 @@ constexpr std::size_t usable_from_free(std::size_t cuda_free_bytes, std::size_t 
 }
 
 std::size_t usable_bytes(int device, std::size_t owned_bytes, std::size_t cap_bytes, std::size_t fixed_bytes = 0);
+std::size_t usable_bytes_or_fallback(int device, std::size_t owned_bytes, std::size_t cap_bytes,
+                                     std::size_t fixed_bytes = 0);
 int fit_resident(std::size_t avail_bytes, std::span<const std::size_t> block_bytes,
                  std::span<const std::size_t> extra_block_bytes = {}) noexcept;
+
+struct RingPlan {
+  int resident_layers = 0;
+  int ring_slots = 0;
+};
 
 struct Option {
   std::size_t fixed_bytes = 0, workspace_bytes = 0, ring_bytes = 0;
@@ -42,5 +49,7 @@ struct Pick { int index = -1, resident_blocks = 0; std::size_t peak_bytes = 0; }
 
 Pick pick(std::size_t budget_bytes, std::span<const std::size_t> block_bytes, std::span<const Option> options,
           double pcie_gbps, double block_compute_ms) noexcept;
+RingPlan pick_ring_plan(std::size_t avail_bytes, std::span<const std::size_t> layer_bytes,
+                        std::size_t ring_slot_bytes, double pcie_gbps, double block_compute_ms) noexcept;
 
 }

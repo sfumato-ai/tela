@@ -192,10 +192,15 @@ void test_option_schema_completeness() {
         require(def.http == engine::HttpPolicy::upload_only,
                 "family media_input must be upload_only: " + std::string(def.key));
     }
-    require(engine::find_option_by_role(engine::OptionRole::first_frame, &fam) != nullptr, "first_frame role present");
-    require(engine::find_option_by_role(engine::OptionRole::last_frame, &fam) != nullptr, "last_frame role present");
-    require(engine::find_option_by_role(engine::OptionRole::edit_canvas, &fam) != nullptr, "edit_canvas role present");
-    require(engine::find_option_by_role(engine::OptionRole::edit_mask, &fam) != nullptr, "edit_mask role present");
+    if (std::string_view(fam.name) == "h3") {
+      require(engine::find_option_by_role(engine::OptionRole::first_frame, &fam) != nullptr, "first_frame role present");
+      require(engine::find_option_by_role(engine::OptionRole::last_frame, &fam) != nullptr, "last_frame role present");
+      require(engine::find_option_by_role(engine::OptionRole::edit_canvas, &fam) != nullptr, "edit_canvas role present");
+      require(engine::find_option_by_role(engine::OptionRole::edit_mask, &fam) != nullptr, "edit_mask role present");
+    } else if (std::string_view(fam.name) == "vidu_s3") {
+      require(engine::find_option_by_role(engine::OptionRole::prompt_source, &fam) != nullptr,
+              "vidu_s3 prompt_source role present");
+    }
   }
 
   TempDir tmp("tela_schema_policy");
@@ -525,11 +530,15 @@ void test_openai_images_generations_and_edits() {
       "--" + mp_boundary + "\r\nContent-Disposition: form-data; filename=\"a.png\"; name=\"image[]\"\r\nContent-Type: image/png\r\n\r\n" +
       fake_png + "\r\n--" + mp_boundary +
       "\r\nContent-Disposition: form-data; filename=\"b.png\"; name=\"image[]\"\r\nContent-Type: image/png\r\n\r\n" +
-      fake_png + "\r\n--" + mp_boundary + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nblend two\r\n--" +
+      fake_png + "\r\n--" + mp_boundary +
+      "\r\nContent-Disposition: form-data; name=\"partial_images\"\r\n\r\n0\r\n--" + mp_boundary +
+      "\r\nContent-Disposition: form-data; name=\"input_fidelity\"\r\n\r\nhigh\r\n--" + mp_boundary +
+      "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nblend two\r\n--" +
       mp_boundary + "--\r\n";
   const auto r_mp_multi = cli_http.Post("/v1/images/edits", mp_multi_body, "multipart/form-data; boundary=" + mp_boundary);
   require(r_mp_multi && r_mp_multi->status == 200 && last_spec.refs.size() == 2,
-          "multipart image[] with filename-before-name parses both uploads");
+          "multipart image[] + partial_images + input_fidelity must return 200: " +
+              (r_mp_multi ? r_mp_multi->body : std::string("null")));
   for (const std::string& p : last_spec.refs) require(!fs::exists(p), "multipart temp cleaned up");
 
   require(has_ffmpeg(), "ffmpeg required on PATH for RGBA mask test");

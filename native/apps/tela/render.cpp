@@ -269,7 +269,8 @@ void run_dry_run(const RenderCli& cli) {
     shots = load_shots_json(cli.shots);
     validate_shot_media_upfront(shots);
   } else if (cli.request.empty()) {
-    if (!cli.has_prompt || cli.spec.prompt.empty()) usage("--prompt is missing");
+    if ((!cli.has_prompt || cli.spec.prompt.empty()) && !has_prompt_source(cli.spec.options))
+      usage("--prompt is missing");
     for (const fs::path& g : cli.batch_guides) engine::check_file(g, "guide");
     validate_local_media_inputs(cli.spec);
   } else {
@@ -464,7 +465,8 @@ void run_request(const RenderCli& cli) {
 }
 
 void run_clips(const RenderCli& cli) {
-  if (!cli.has_prompt || cli.spec.prompt.empty()) usage("--prompt is missing");
+  if ((!cli.has_prompt || cli.spec.prompt.empty()) && !has_prompt_source(cli.spec.options))
+    usage("--prompt is missing");
   for (const fs::path& g : cli.batch_guides) engine::check_file(g, "guide");
   validate_local_media_inputs(cli.spec);
 

@@ -31,7 +31,6 @@ struct Act {
 };
 
 void launch_stem(const float* wave, int length, const float* weight, const float* bias, Act y, cudaStream_t stream);
-void launch_snake(Act x, Act y, const float* alpha, cudaStream_t stream);
 void launch_attention(const float* qkv, float* pooled, int steps, cudaStream_t stream);
 void launch_gate(const float* gate_up, float* y, std::size_t count, cudaStream_t stream);
 void launch_latent(const float* z, const float* mean, const float* stddev, float* latent, int steps,

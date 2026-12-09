@@ -4,6 +4,8 @@
 #include "core/math.h"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/reduce.cuh"
+#include "kernels/conv/conv1d.h"
+#include "kernels/conv/conv1d_device.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -26,86 +28,6 @@ stem_kernel(const float* __restrict__ wave, int length, const float* __restrict_
     if (at >= 0 && at < length) sum += weight[j * y.cols + o] * wave[std::size_t(s) * length + at];
   }
   y.at(s, t)[o] = sum;
-}
-
-__device__ __forceinline__ float sin_sq_fast(float x) {
-  constexpr float k_inv_pi = 0.31830988618379067154f;
-  constexpr float k_pi_hi = 3.1416015625f;
-  constexpr float k_pi_lo = -8.908910206761537e-6f;
-  const float k = rintf(x * k_inv_pi);
-  const float r = fmaf(-k, k_pi_lo, fmaf(-k, k_pi_hi, x));
-  const float r2 = r * r;
-  float p = fmaf(r2, 2.601903036e-6f, -1.980741872e-4f);
-  p = fmaf(r2, p, 8.333025139e-3f);
-  p = fmaf(r2, p, -1.666665668e-1f);
-  const float sn = fmaf(r * r2, p, r);
-  return sn * sn;
-}
-
-__global__ void __launch_bounds__(k_audio_block)
-snake_kernel(Act x, Act y, const float* __restrict__ alpha) {
-  const std::size_t i = std::size_t(blockIdx.x) * k_audio_block + threadIdx.x;
-  if (i >= std::size_t(k_streams) * x.rows * x.cols) return;
-  const int c = int(i % x.cols), r = int(i / x.cols % x.rows), s = int(i / x.cols / x.rows);
-  const float v = x.at(s, r)[c], a = alpha[c];
-  y.at(s, r)[c] = fmaf(sin_sq_fast(a * v), 1.f / (a + 1e-9f), v);
-}
-
-__device__ __forceinline__ float rcp_fast(float x) {
-  float r;
-  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
-  return fmaf(r, fmaf(-x, r, 1.f), r);
-}
-
-__global__ void __launch_bounds__(k_audio_block, 4)
-snake_vec4_rows4_kernel(Act x, Act y, const float* __restrict__ alpha) {
-  const int vcols = x.cols >> 2;
-  const int rows_per_cta = k_audio_block / vcols;
-  const int vc = int(threadIdx.x) % vcols;
-  const int r_in = int(threadIdx.x) / vcols;
-  const int base_r = int(blockIdx.x) * (rows_per_cta * 4) + r_in;
-  if (base_r >= x.rows) return;
-  const int s = int(blockIdx.y);
-  const float4 a = __ldg(reinterpret_cast<const float4*>(alpha) + vc);
-  const float4 ia = make_float4(rcp_fast(a.x + 1e-9f), rcp_fast(a.y + 1e-9f), rcp_fast(a.z + 1e-9f), rcp_fast(a.w + 1e-9f));
-  const auto* xs = reinterpret_cast<const float4*>(x.at(s));
-  auto* ys = reinterpret_cast<float4*>(y.at(s));
-  auto apply = [&](const float4& v) -> float4 {
-    return make_float4(fmaf(sin_sq_fast(a.x * v.x), ia.x, v.x), fmaf(sin_sq_fast(a.y * v.y), ia.y, v.y),
-                       fmaf(sin_sq_fast(a.z * v.z), ia.z, v.z), fmaf(sin_sq_fast(a.w * v.w), ia.w, v.w));
-  };
-#pragma unroll
-  for (int p = 0; p < 2; ++p) {
-    const int r0 = base_r + (2 * p) * rows_per_cta;
-    const int r1 = base_r + (2 * p + 1) * rows_per_cta;
-    const bool ok0 = r0 < x.rows, ok1 = r1 < x.rows;
-    const std::size_t vi0 = std::size_t(r0) * vcols + vc;
-    const std::size_t vi1 = std::size_t(r1) * vcols + vc;
-    const float4 v0 = ok0 ? xs[vi0] : make_float4(0.f, 0.f, 0.f, 0.f);
-    const float4 v1 = ok1 ? xs[vi1] : make_float4(0.f, 0.f, 0.f, 0.f);
-    if (ok0) ys[vi0] = apply(v0);
-    if (ok1) ys[vi1] = apply(v1);
-  }
-}
-
-__global__ void __launch_bounds__(k_audio_block, 4)
-snake_vec4_kernel(Act x, Act y, const float* __restrict__ alpha) {
-  const int vcols = x.cols >> 2;
-  const std::size_t total = std::size_t(x.rows) * vcols;
-  const std::size_t vi = std::size_t(blockIdx.x) * k_audio_block + threadIdx.x;
-  if (vi >= total) return;
-  const int s = int(blockIdx.y);
-  const int vc = int(vi % vcols);
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
-  const uint4 raw = l2::ld_stream<l2::Evict::first>(reinterpret_cast<const uint4*>(x.at(s)) + vi, pol);
-  const float4 v = make_float4(__uint_as_float(raw.x), __uint_as_float(raw.y), __uint_as_float(raw.z), __uint_as_float(raw.w));
-  const float4 a = __ldg(reinterpret_cast<const float4*>(alpha) + vc);
-  const float4 out = make_float4(
-      fmaf(sin_sq_fast(a.x * v.x), rcp_fast(a.x + 1e-9f), v.x),
-      fmaf(sin_sq_fast(a.y * v.y), rcp_fast(a.y + 1e-9f), v.y),
-      fmaf(sin_sq_fast(a.z * v.z), rcp_fast(a.z + 1e-9f), v.z),
-      fmaf(sin_sq_fast(a.w * v.w), rcp_fast(a.w + 1e-9f), v.w));
-  l2::store_f32x4_cs(reinterpret_cast<float*>(reinterpret_cast<uint4*>(y.at(s)) + vi), out);
 }
 
 __global__ void __launch_bounds__(k_audio_block, 2)
@@ -180,7 +102,7 @@ __device__ __forceinline__ uint4 as_u4(float4 f) {
 }
 
 __device__ __forceinline__ float snake_eval(float val, float a, float ib) {
-  return fmaf(sin_sq_fast(a * val), ib, val);
+  return fmaf(kernels::sin_sq_fast(a * val), ib, val);
 }
 
 __global__ void __launch_bounds__(k_audio_block)
@@ -292,24 +214,6 @@ conv_post_kernel(Act x, const float* __restrict__ weight, float* __restrict__ pc
 void launch_stem(const float* wave, int length, const float* weight, const float* bias, Act y, cudaStream_t stream) {
   stem_kernel<<<blocks_for(std::size_t(k_streams) * length * y.cols, k_audio_block), k_audio_block, 0, stream>>>(
       wave, length, weight, bias, y);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void launch_snake(Act x, Act y, const float* alpha, cudaStream_t stream) {
-  if ((x.cols & 3) == 0 && aligned16(x.at(0)) && aligned16(y.at(0)) && aligned16(alpha)) {
-    const int vcols = x.cols >> 2;
-    if (vcols > 0 && k_audio_block % vcols == 0) {
-      const int rows_per_cta = (k_audio_block / vcols) * 4;
-      const dim3 grid(blocks_for(std::size_t(x.rows), rows_per_cta), k_streams);
-      snake_vec4_rows4_kernel<<<grid, k_audio_block, 0, stream>>>(x, y, alpha);
-    } else {
-      const dim3 grid(blocks_for(std::size_t(x.rows) * vcols, k_audio_block), k_streams);
-      snake_vec4_kernel<<<grid, k_audio_block, 0, stream>>>(x, y, alpha);
-    }
-  } else {
-    snake_kernel<<<blocks_for(std::size_t(k_streams) * x.rows * x.cols, k_audio_block), k_audio_block, 0, stream>>>(
-        x, y, alpha);
-  }
   CUDA_CHECK(cudaGetLastError());
 }
 

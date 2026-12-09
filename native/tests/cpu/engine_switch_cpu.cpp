@@ -26,7 +26,7 @@ void test_engine_option_keys() {
   for (const char* k : {"reset", "preset", "checkpoint", "models", "text-encoder", "tokenizer", "act-scales",
                         "hessians", "capture-hessians", "lora", "format", "hadamard", "device", "encode-cache",
                         "preload-codecs", "vram-budget", "gpu-limit", "preview", "residency", "cfg", "prompt-neg",
-                        "quant", "sampler", "steps", "megapixels"}) {
+                        "quant", "sampler", "steps", "megapixels", "cuda-graph"}) {
     require(engine::is_engine_option_key(k), std::string("expected engine key: ") + k);
   }
   for (const char* k : {"video-vae", "video-vae-decode", "image-vae", "audio-vae", "knots", "shift", "refmod",
@@ -75,8 +75,15 @@ void test_engine_parse_core_and_extra() {
   require(o.extra == expected_extra, "non-engine options forwarded in order to opts.extra");
 
   const engine::Options cleared = parse_opts({"lora=none"}, o);
-  require(cleared.loras.empty() && !cleared.extra.empty() && cleared.extra.back() == "lora=none",
-          "lora=none clears loras and records marker in extra");
+  const std::vector<std::string> expected_cleared_extra = {
+      "quant=vae-video-enc=fp16",
+      "video-vae=custom_vae.safetensors",
+      "spark",
+      "custom-flag=42",
+  };
+  require(cleared.loras.empty() && cleared.extra == expected_cleared_extra,
+          "lora=none clears loras and strips prior lora=* entries in-place");
+  require(parse_opts({"lora=none"}).extra.empty(), "standalone lora=none leaves opts.extra empty");
 
   const engine::Options reset = parse_opts({"reset=on", "cfg=1.0"}, o);
   require(reset.has_reset && reset.checkpoint.empty() && reset.extra.empty() && reset.loras.empty() &&

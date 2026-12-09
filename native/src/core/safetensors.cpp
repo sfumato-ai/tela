@@ -106,6 +106,23 @@ namespace fs = std::filesystem;
 constexpr std::string_view k_index_suffix = ".safetensors.index.json";
 constexpr std::string_view k_safetensors_suffix = ".safetensors";
 
+bool ends_with_ci(std::string_view text, std::string_view suffix) noexcept {
+  if (text.size() < suffix.size()) return false;
+  const std::size_t off = text.size() - suffix.size();
+  for (std::size_t i = 0; i < suffix.size(); ++i) {
+    unsigned char a = static_cast<unsigned char>(text[off + i]);
+    unsigned char b = static_cast<unsigned char>(suffix[i]);
+    if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a + 32);
+    if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b + 32);
+    if (a != b) return false;
+  }
+  return true;
+}
+
+bool is_checkpoint_filename(std::string_view fname) noexcept {
+  return ends_with_ci(fname, k_safetensors_suffix) || ends_with_ci(fname, k_index_suffix);
+}
+
 bool is_safe_relative_shard(const std::string& name) {
   if (name.empty() || !name.ends_with(k_safetensors_suffix)) return false;
   const fs::path p(name);
@@ -116,53 +133,99 @@ bool is_safe_relative_shard(const std::string& name) {
   return true;
 }
 
-fs::path resolve_checkpoint_dir(const fs::path& dir, bool allow_transformer_subdir) {
-  auto find_named = [&](std::initializer_list<const char*> names) -> fs::path {
-    for (const char* name : names)
-      if (const fs::path cand = dir / name; fs::is_regular_file(cand)) return cand;
-    return {};
+std::optional<fs::path> resolve_checkpoint_dir(const fs::path& dir, bool allow_subdirs, std::string* err) {
+  auto find_named = [&](std::initializer_list<const char*> names) -> std::optional<fs::path> {
+    std::error_code ec;
+    for (const char* name : names) {
+      if (const fs::path cand = dir / name; fs::is_regular_file(cand, ec)) return cand;
+    }
+    return std::nullopt;
   };
-  if (auto hit = find_named({"diffusion_pytorch_model.safetensors.index.json", "model.safetensors.index.json"}); !hit.empty())
+  if (auto hit = find_named({"diffusion_pytorch_model.safetensors.index.json", "model.safetensors.index.json"}))
     return hit;
 
+  std::error_code iter_ec;
   std::vector<fs::path> index_files, single_files;
-  for (const auto& entry : fs::directory_iterator(dir)) {
-    if (!entry.is_regular_file()) continue;
+  for (const auto& entry : fs::directory_iterator(dir, iter_ec)) {
+    std::error_code entry_ec;
+    if (!entry.is_regular_file(entry_ec)) continue;
     const std::string fname = entry.path().filename().string();
-    if (fname.ends_with(k_index_suffix)) index_files.push_back(entry.path());
-    else if (fname.ends_with(k_safetensors_suffix)) single_files.push_back(entry.path());
+    if (ends_with_ci(fname, k_index_suffix)) index_files.push_back(entry.path());
+    else if (ends_with_ci(fname, k_safetensors_suffix)) single_files.push_back(entry.path());
+  }
+  if (iter_ec) {
+    if (err) *err = "failed listing directory: " + iter_ec.message();
+    return std::nullopt;
   }
   if (index_files.size() == 1) return index_files[0];
-  if (index_files.size() > 1) fail(dir, "ambiguous .safetensors.index.json files in directory");
+  if (index_files.size() > 1) {
+    if (err) *err = "ambiguous .safetensors.index.json files in directory";
+    return std::nullopt;
+  }
 
-  if (auto hit = find_named({"diffusion_pytorch_model.safetensors", "model.safetensors"}); !hit.empty()) return hit;
+  if (auto hit = find_named({"diffusion_pytorch_model.safetensors", "model.safetensors"})) return hit;
   if (single_files.size() == 1) return single_files[0];
 
-  if (allow_transformer_subdir) {
-    if (const fs::path sub = dir / "transformer"; fs::is_directory(sub)) return resolve_checkpoint_dir(sub, false);
+  if (allow_subdirs) {
+    std::error_code sub_ec;
+    for (const char* sub_name : {"transformer", "backbone"}) {
+      const fs::path sub = dir / sub_name;
+      if (!fs::is_directory(sub, sub_ec)) continue;
+      std::string sub_err;
+      if (auto hit = resolve_checkpoint_dir(sub, false, &sub_err)) return hit;
+      if (sub_err.find("ambiguous") != std::string::npos) {
+        if (err) *err = std::move(sub_err);
+        return std::nullopt;
+      }
+    }
   }
-  fail(dir, "directory contains no .safetensors or .safetensors.index.json");
+  if (err) *err = "directory contains no .safetensors or .safetensors.index.json";
+  return std::nullopt;
 }
 
+}
+
+std::optional<std::filesystem::path> Safetensors::try_resolve_checkpoint_path(
+    const std::filesystem::path& path) noexcept {
+  try {
+    std::error_code ec;
+    if (fs::is_regular_file(path, ec)) {
+      if (is_checkpoint_filename(path.filename().string())) return path;
+      return std::nullopt;
+    }
+    if (fs::is_directory(path, ec)) return resolve_checkpoint_dir(path, true, nullptr);
+    return std::nullopt;
+  } catch (...) {
+    return std::nullopt;
+  }
 }
 
 std::filesystem::path Safetensors::resolve_checkpoint_path(const std::filesystem::path& path) {
   std::error_code ec;
   if (fs::is_regular_file(path, ec)) return path;
-  if (fs::is_directory(path, ec)) return resolve_checkpoint_dir(path, true);
+  if (fs::is_directory(path, ec)) {
+    std::string err;
+    if (auto hit = resolve_checkpoint_dir(path, true, &err)) return *hit;
+    fail(path, err);
+  }
   fail(path, "no such file or directory");
 }
 
-Safetensors::Safetensors(const std::filesystem::path& input) : file_(resolve_checkpoint_path(input)) {
-  if (file_.filename().string().ends_with(k_index_suffix)) {
-    load_index(file_);
+Safetensors::Safetensors(const std::filesystem::path& input, std::string_view key_prefix)
+    : file_(resolve_checkpoint_path(input)) {
+  if (ends_with_ci(file_.filename().string(), k_index_suffix)) {
+    load_index(file_, key_prefix);
   } else {
     maps_.push_back(std::make_unique<os::MappedFile>(file_));
-    load_shard(file_, 0);
+    load_shard(file_, 0, key_prefix);
+  }
+  if (!key_prefix.empty() && tensors_.empty()) {
+    fail(file_, "no tensors matching prefix '" + std::string(key_prefix) + "'");
   }
 }
 
-void Safetensors::load_shard(const std::filesystem::path& shard_path, std::uint16_t shard_idx) {
+void Safetensors::load_shard(const std::filesystem::path& shard_path, std::uint16_t shard_idx,
+                             std::string_view key_prefix) {
   const os::MappedFile& map = *maps_[shard_idx];
   if (map.size() < 8) fail(shard_path, "not a safetensors file (shorter than the 8-byte header length)");
   const std::size_t map_bytes = map.size();
@@ -187,6 +250,7 @@ void Safetensors::load_shard(const std::filesystem::path& shard_path, std::uint1
       }
       continue;
     }
+    if (!key_prefix.empty() && !name.starts_with(key_prefix)) continue;
     const std::string who = "tensor " + name + ": ";
     if (!entry.is_object() || !entry.contains("dtype") || !entry.contains("shape") || !entry.contains("data_offsets") ||
         !entry["dtype"].is_string() || !entry["shape"].is_array() || !entry["data_offsets"].is_array() ||
@@ -219,7 +283,7 @@ void Safetensors::load_shard(const std::filesystem::path& shard_path, std::uint1
   }
 }
 
-void Safetensors::load_index(const std::filesystem::path& index_path) {
+void Safetensors::load_index(const std::filesystem::path& index_path, std::string_view key_prefix) {
   const os::MappedFile idx_map(index_path);
   const auto root = nlohmann::ordered_json::parse(reinterpret_cast<const char*>(idx_map.data()),
                                                   reinterpret_cast<const char*>(idx_map.data() + idx_map.size()),
@@ -231,13 +295,18 @@ void Safetensors::load_index(const std::filesystem::path& index_path) {
 
   std::set<std::string> unique_shards;
   for (const auto& [tensor_name, shard_val] : weight_map.items()) {
+    if (!key_prefix.empty() && !tensor_name.starts_with(key_prefix)) continue;
     if (!shard_val.is_string()) fail(index_path, "weight_map entry for " + tensor_name + " is not a string");
     const std::string shard_name = shard_val.get<std::string>();
     if (!is_safe_relative_shard(shard_name))
       fail(index_path, "unsafe or invalid shard filename: " + shard_name);
     unique_shards.insert(shard_name);
   }
-  if (unique_shards.empty() || unique_shards.size() > std::numeric_limits<std::uint16_t>::max())
+  if (unique_shards.empty()) {
+    if (!key_prefix.empty()) fail(index_path, "no tensors matching prefix '" + std::string(key_prefix) + "'");
+    fail(index_path, "invalid shard count 0");
+  }
+  if (unique_shards.size() > std::numeric_limits<std::uint16_t>::max())
     fail(index_path, "invalid shard count " + std::to_string(unique_shards.size()));
 
   std::vector<std::string> shard_files(unique_shards.begin(), unique_shards.end());
@@ -250,9 +319,10 @@ void Safetensors::load_index(const std::filesystem::path& index_path) {
   maps_.reserve(shard_files.size());
   for (const std::string& name : shard_files) maps_.push_back(std::make_unique<os::MappedFile>(dir / name));
   for (std::size_t i = 0; i < shard_files.size(); ++i)
-    load_shard(dir / shard_files[i], static_cast<std::uint16_t>(i));
+    load_shard(dir / shard_files[i], static_cast<std::uint16_t>(i), key_prefix);
 
   for (const auto& [tensor_name, shard_val] : weight_map.items()) {
+    if (!key_prefix.empty() && !tensor_name.starts_with(key_prefix)) continue;
     const auto found = tensors_.find(tensor_name);
     const std::uint16_t expected_shard = shard_index_of.at(shard_val.get<std::string>());
     if (found == tensors_.end() || found->second.shard != expected_shard)
@@ -335,6 +405,11 @@ void Safetensors::advise_dontneed(const std::byte* data, std::size_t bytes) cons
       return;
     }
   }
+}
+
+void Safetensors::drop_pages(std::size_t trim_min_bytes) const noexcept {
+  advise_dontneed();
+  os::trim_working_set(trim_min_bytes);
 }
 
 void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors,

@@ -6,6 +6,16 @@
 
 #include <cstdint>
 
+#if (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) ||               \
+     defined(__CUDA_ARCH_FEAT_SM100_ALL) ||                                                       \
+     (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000)) &&        \
+    defined(__CUDACC_VER_MAJOR__) &&                                                              \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
+#define H3_HAS_BLACKWELL_FP8_BF16_CVT 1
+#else
+#define H3_HAS_BLACKWELL_FP8_BF16_CVT 0
+#endif
+
 namespace h3::kernels::fp8x {
 
 __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t u) {
@@ -24,7 +34,7 @@ __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t u) {
 }
 
 __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if H3_HAS_BLACKWELL_FP8_BF16_CVT
     uint32_t r;
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(static_cast<unsigned short>(u)));
     return r;

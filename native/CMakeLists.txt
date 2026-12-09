@@ -211,6 +211,7 @@ add_library(h3_common STATIC
   src/models/common/quantize.cpp
   src/models/common/hessian.cu
   src/models/common/tokenizer.cpp
+  src/models/common/tokenizer_load.cpp
   src/models/common/fit.cpp
   src/models/common/tile.cpp
   src/models/common/resample.cpp
@@ -282,6 +283,16 @@ add_library(h3_qwen3vl STATIC
 target_link_libraries(h3_qwen3vl PUBLIC h3_common)
 target_include_directories(h3_qwen3vl SYSTEM PRIVATE third_party)
 h3_apply_warnings(h3_qwen3vl)
+
+add_library(h3_wan_vae STATIC
+  src/models/wan_vae/wan_vae_weights.cpp
+  src/models/wan_vae/wan_vae_encode.cpp
+  src/models/wan_vae/lightvae_decode.cpp
+  src/models/wan_vae/kernels/conv.cu
+  src/models/wan_vae/kernels/ops.cu
+)
+target_link_libraries(h3_wan_vae PUBLIC h3_common)
+h3_apply_warnings(h3_wan_vae)
 
 set(H3_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
 set(_h3_cg_ext "")
@@ -563,6 +574,8 @@ if(H3_TESTS)
   target_sources(test_vae_image PRIVATE apps/tela/render_spec.cpp)
   h3_add_test(cpu vram_pick tests/cpu/vram_pick.cpp h3_vram)
   h3_add_test(cpu spill_file_lifecycle_and_stale_sweep tests/cpu/spill_file.cpp h3_core)
+  h3_add_test(cpu safetensors_prefix_filter tests/cpu/safetensors_prefix_filter.cpp h3_core)
+  h3_add_test(cpu tokenizer_gemma tests/cpu/tokenizer_gemma.cpp h3_common)
   h3_add_test(cpu regressions_v0518 tests/cpu/regressions_v0518.cpp h3_qwen3vl h3_engine httplib::httplib)
   target_sources(test_regressions_v0518 PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
   add_dependencies(test_regressions_v0518 h3-cli)
@@ -608,6 +621,10 @@ if(H3_TESTS)
   h3_add_test(l0 vae_dec_attn tests/l0/vae_dec_attn.cpp h3_video_vae)
   h3_add_test(l0 head_group_attn tests/l0/head_group_attn.cu h3_kernels h3_nn h3_lora h3_plan)
   h3_add_test(l0 heap_fold_spill_under_cgroup tests/l0/heap_fold_spill_under_cgroup.cu h3_core h3_vram)
+  h3_add_test(l0 kernels_gqa_flash tests/l0/kernels_gqa_flash.cu h3_kernels)
+  h3_add_test(l0 kernels_int8_rope tests/l0/kernels_int8_rope.cu h3_kernels)
+  h3_add_test(l0 kernels_philox tests/l0/kernels_philox.cu h3_kernels)
+  h3_add_test(l0 kernels_w4a8_moe tests/l0/kernels_w4a8_moe.cu h3_gpu)
 
   h3_add_test(l1 audio_vae_decode tests/l1/audio_vae_decode.cpp h3_audio_vae)
   h3_add_test(l1 audio_vae_encode tests/l1/audio_vae_encode.cpp h3_audio_vae)
@@ -638,4 +655,5 @@ if(H3_TESTS)
   h3_add_test(l1 branch_heap_lifecycle tests/l1/branch_heap_lifecycle.cu h3_dit h3_engine)
   h3_add_test(l1 qwen3vl_prefix_hotswap tests/l1/qwen3vl_prefix_hotswap.cu h3_h3_pipeline h3_qwen3vl h3_engine)
   h3_add_test(l1 vae_blend_per_batch tests/l1/vae_blend_per_batch.cu h3_video_vae)
+  h3_add_test(l1 wan_vae_parity tests/l1/wan_vae_parity.cpp h3_wan_vae)
 endif()

@@ -28,13 +28,29 @@ struct ReduceMax {
   }
 };
 
+template <class T, class Op>
+__device__ __forceinline__ T warp_reduce(T val, Op op) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) val = op(val, __shfl_xor_sync(0xffffffffu, val, off));
+  return val;
+}
+
+template <class T>
+__device__ __forceinline__ T warp_reduce_sum(T val) {
+  return warp_reduce(val, ReduceSum{});
+}
+
+template <class T>
+__device__ __forceinline__ T warp_reduce_max(T val) {
+  return warp_reduce(val, ReduceMax{});
+}
+
 template <int kThreads, bool kReuseSync = true, class T, class Op>
 __device__ __forceinline__ T block_reduce(T val, T* smem, Op op) {
   static_assert(kThreads > 0 && (kThreads % 32) == 0 && kThreads <= 1024);
   constexpr int k_warps = kThreads / 32;
   constexpr unsigned k_all_lanes = 0xffffffffu;
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) val = op(val, __shfl_xor_sync(k_all_lanes, val, off));
+  val = warp_reduce(val, op);
   if constexpr (k_warps == 1) return val;
   constexpr int k_red =
       k_warps <= 2 ? 2 : (k_warps <= 4 ? 4 : (k_warps <= 8 ? 8 : (k_warps <= 16 ? 16 : 32)));

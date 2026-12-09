@@ -6,6 +6,7 @@
 #include "kernels/attn/attn.h"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/buffers.h"
+#include "kernels/conv/conv1d.h"
 #include "kernels/flash/flash.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/linear.h"
@@ -959,8 +960,8 @@ void bench_vae_hbm(BenchCtx& ctx) {
     fill_f32(d_x.ptr, (act_b * n_slots) / 4, 0.25f, ctx.stream);
     fill_f32(d_alpha.ptr, cols, 1.5f, ctx.stream);
     auto t = measure_kernel_3way(n_slots, ctx.stream, [&](int slot, cudaStream_t s) {
-      audio_vae::launch_snake({d_x.as<float>(slot * act_b), rows, cols, pad},
-                              {d_y.as<float>(slot * act_b), rows, cols, pad}, d_alpha.as<float>(), s);
+      kernels::snake1d({d_x.as<float>(slot * act_b), rows, cols, pad, audio_vae::k_streams}, d_alpha.as<float>(),
+                       {d_y.as<float>(slot * act_b), rows, cols, pad, audio_vae::k_streams}, s);
     });
     ctx.record_hbm("audio_vae::snake", "2x65536x128", 2ull * audio_vae::k_streams * rows * cols * 4, t);
   }

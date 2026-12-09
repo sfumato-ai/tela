@@ -2,13 +2,16 @@
 
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "core/log.h"
 #include "core/os.h"
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cassert>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -97,6 +100,20 @@ std::size_t usable_bytes(int device, std::size_t owned_bytes, std::size_t cap_by
   return usable_from_free(free_bytes, nvml_free_bytes, has_nvml_free, owned_bytes, cap_bytes, fixed_bytes);
 }
 
+std::size_t usable_bytes_or_fallback(int device, std::size_t owned_bytes, std::size_t cap_bytes,
+                                     std::size_t fixed_bytes) {
+  try {
+    return usable_bytes(device, owned_bytes, cap_bytes, fixed_bytes);
+  } catch (...) {
+    static std::once_flag logged_once;
+    std::call_once(logged_once, [] {
+      log("[tela:perf]", "event=vram_estimate_fallback reason=cudaMemGetInfo_failed impact=assume_24gb");
+    });
+    const std::size_t raw = cap_bytes > 0 ? sat_sub(cap_bytes, k_ctx_overhead_bytes) : (std::size_t(24) << 30);
+    return sat_sub(budget_from_raw(raw), fixed_bytes);
+  }
+}
+
 int fit_resident(std::size_t avail_bytes, std::span<const std::size_t> block_bytes,
                  std::span<const std::size_t> extra_block_bytes) noexcept {
   return fit_prefix(avail_bytes, block_bytes, extra_block_bytes).first;
@@ -141,6 +158,20 @@ Pick pick(std::size_t budget_bytes, std::span<const std::size_t> block_bytes, st
   }
   if (best.index < 0 && has_infeasible) best.peak_bytes = min_infeasible;
   return best;
+}
+
+RingPlan pick_ring_plan(std::size_t avail_bytes, std::span<const std::size_t> layer_bytes,
+                        std::size_t ring_slot_bytes, double pcie_gbps, double block_compute_ms) noexcept {
+  const int n = static_cast<int>(layer_bytes.size());
+  if (n <= 0) return {0, 0};
+  const std::array<Option, 2> options = {{
+      {.ring_bytes = sat_add(ring_slot_bytes, ring_slot_bytes), .extra_ms = 0.0},
+      {.ring_bytes = ring_slot_bytes, .extra_ms = 50.0},
+  }};
+  const Pick chosen = pick(avail_bytes, layer_bytes, options, pcie_gbps, block_compute_ms);
+  if (chosen.index >= 0 && chosen.resident_blocks >= n) return {n, 0};
+  if (chosen.index >= 0) return {chosen.resident_blocks, chosen.index == 0 ? 2 : 1};
+  return {0, 1};
 }
 
 }

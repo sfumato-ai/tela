@@ -6,8 +6,57 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
+#include <type_traits>
 
 namespace h3::kernels {
+
+__host__ __device__ __forceinline__ bool is_aligned8(const void* p) noexcept {
+  return (reinterpret_cast<std::uintptr_t>(p) & 7u) == 0u;
+}
+
+__host__ __device__ __forceinline__ bool is_aligned16(const void* p) noexcept {
+  return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+}
+
+struct FastDiv {
+  std::uint32_t d = 1;
+  std::uint32_t mul = 0;
+  std::uint32_t shift = 0;
+
+  static FastDiv make(std::uint32_t divisor) noexcept {
+    FastDiv fd{};
+    fd.d = divisor;
+    if (divisor <= 1u) return fd;
+    std::uint32_t l = 0;
+    std::uint32_t v = divisor - 1u;
+    while (v > 0u) {
+      v >>= 1;
+      ++l;
+    }
+    fd.shift = l;
+    const std::uint64_t pow2 = std::uint64_t{1} << (32 + l);
+    fd.mul = static_cast<std::uint32_t>((pow2 + divisor - 1u) / divisor - (std::uint64_t{1} << 32));
+    return fd;
+  }
+
+  __device__ __forceinline__ std::uint32_t div(std::uint32_t n) const {
+    if (d == 1u) return n;
+    const std::uint32_t t = __umulhi(mul, n);
+    return (t + ((n - t) >> 1)) >> (shift - 1u);
+  }
+
+  __device__ __forceinline__ void divmod(std::uint32_t n, std::uint32_t& q, std::uint32_t& r) const {
+    q = div(n);
+    r = n - q * d;
+  }
+};
+
+template <class Fn>
+inline void dispatch_bool(bool flag, Fn&& fn) {
+  if (flag) fn(std::true_type{});
+  else fn(std::false_type{});
+}
 
 template <auto Kernel, bool MaxCarveout = false>
 inline int configure_smem(int dyn_bytes) {

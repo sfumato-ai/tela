@@ -189,29 +189,60 @@ void populate_outputs(const RenderResult& r, h3_outputs& out) noexcept {
   out.peak_bytes = r.peak_bytes;
 }
 
+std::optional<ProbedModel> probe_all_families(const Safetensors& st, std::exception_ptr* captured_err) noexcept {
+  for (const Family& f : families()) {
+    if (!f.probe) continue;
+    try {
+      if (std::optional<ModelSpec> spec = f.probe(st)) {
+        if (!spec->family || !*spec->family) spec->family = f.name;
+        return ProbedModel{&f, *spec, static_cast<std::uint64_t>(st.total_bytes())};
+      }
+    } catch (const parse::ValidationError&) {
+      if (captured_err && !*captured_err) *captured_err = std::current_exception();
+    } catch (...) {}
+  }
+  return std::nullopt;
+}
+
+const Family* probe_family_or_throw(const fs::path& path) {
+  if (path.empty()) return nullptr;
+  std::optional<Safetensors> st;
+  try {
+    st.emplace(path);
+  } catch (...) {
+    return nullptr;
+  }
+  std::exception_ptr err;
+  if (const auto probed = probe_all_families(*st, &err)) return probed->family;
+  if (err) std::rethrow_exception(err);
+  return nullptr;
+}
+
+fs::path resolve_quantize_input(const Options& opts) {
+  const auto roots = parse::model_search_roots(opts.has_explicit_models ? opts.models : fs::path{});
+  if (opts.checkpoint.empty()) return resolve_checkpoint(opts, nullptr);
+  if (!parse::is_bare_filename(opts.checkpoint)) return opts.checkpoint;
+  try {
+    return parse::resolve_model(opts.checkpoint, "diffusion_models", roots, "checkpoint");
+  } catch (...) {
+    return parse::resolve_model(opts.checkpoint, "text_encoders", roots, "checkpoint");
+  }
+}
+
 }
 
 std::span<const Family> families() { return detail::builtin_families(); }
 
 const Family* probe_family(const Safetensors& ckpt) {
-  for (const Family& f : families()) {
-    if (f.probe && f.probe(ckpt).has_value()) return &f;
-  }
-  return nullptr;
+  const auto probed = probe_all_families(ckpt, nullptr);
+  return probed ? probed->family : nullptr;
 }
 
 std::optional<ProbedModel> probe_model(const fs::path& path) {
   if (path.empty()) return std::nullopt;
   try {
     const Safetensors st(path);
-    for (const Family& f : families()) {
-      if (!f.probe) continue;
-      if (std::optional<ModelSpec> spec = f.probe(st)) {
-        if (!spec->family || !*spec->family) spec->family = f.name;
-        return ProbedModel{&f, *spec, static_cast<std::uint64_t>(st.total_bytes())};
-      }
-    }
-    return std::nullopt;
+    return probe_all_families(st, nullptr);
   } catch (...) {
     return std::nullopt;
   }
@@ -254,7 +285,7 @@ void set(h3_engine& e, const char* const* options, int count) {
     throw;
   }
 
-  const Family* target = probe_family_path(next.checkpoint);
+  const Family* target = probe_family_or_throw(next.checkpoint);
   if (!target)
     throw std::runtime_error(next.checkpoint.string() + ": unrecognized model checkpoint (no registered family matched)");
   if (target->validate) target->validate(next);
@@ -361,7 +392,7 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
     throw std::runtime_error("h3_quantize_checkpoint: out_path must not be empty");
   Options opts = parse_with_auto_preset(options, count, {}, false);
   RamBudgetGuard ram_guard(opts, nullptr, true);
-  opts.checkpoint = resolve_checkpoint(opts, nullptr);
+  opts.checkpoint = resolve_quantize_input(opts);
   check_file(opts.checkpoint, "checkpoint");
 
   require_free_vram(opts.device);

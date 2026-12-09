@@ -3,6 +3,7 @@
 #include "engine/pipeline.h"
 #include "gpu/profile.h"
 #include "lora/lora.h"
+#include "plan/plan.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -48,6 +49,7 @@ struct Options {
   double megapixels = 0.0;
   linear::Format quantize_format = linear::Format::int4;
   bool is_nvfp4_hadamard = false;
+  std::optional<plan::CudaGraph> cuda_graph;
   gpu::Overrides overrides;
   std::string text_quant;
   std::vector<std::string> extra;

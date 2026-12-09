@@ -515,18 +515,22 @@ int main() {
 
       plan::Settings cg;
       check::require(cg.cuda_graph == plan::CudaGraph::off, "cuda-graph defaults to off");
-      check::require(plan::set(cg, "cuda-graph", "on", k_blocks) && cg.cuda_graph == plan::CudaGraph::on &&
-                         plan::set(cg, "cuda_graph", "off", k_blocks) && cg.cuda_graph == plan::CudaGraph::off &&
-                         plan::set(cg, "cuda-graph", "auto", k_blocks) && cg.cuda_graph == plan::CudaGraph::auto_ &&
-                         plan::set(cg, "cuda-graph", "1", k_blocks) && cg.cuda_graph == plan::CudaGraph::on &&
-                         plan::set(cg, "cuda-graph", "0", k_blocks) && cg.cuda_graph == plan::CudaGraph::off &&
-                         plan::set(cg, "cuda-graph", "true", k_blocks) && cg.cuda_graph == plan::CudaGraph::on &&
-                         plan::set(cg, "cuda-graph", "false", k_blocks) && cg.cuda_graph == plan::CudaGraph::off &&
-                         plan::set(cg, "cuda-graph", "", k_blocks) && cg.cuda_graph == plan::CudaGraph::on &&
-                         plan::set(cg, "cuda-graph", "AUTO", k_blocks) && cg.cuda_graph == plan::CudaGraph::auto_,
-                     "cuda-graph parses on/off/auto aliases");
-      expect_rejected("cuda-graph", "maybe");
-      expect_rejected("cuda-graph", "2");
+      check::require(!plan::set(cg, "cuda-graph", "on", k_blocks),
+                     "plan::set no longer handles cuda-graph (owned by engine::Options)");
+      check::require(plan::parse_cuda_graph("cuda-graph", "on") == plan::CudaGraph::on &&
+                         plan::parse_cuda_graph("cuda_graph", "off") == plan::CudaGraph::off &&
+                         plan::parse_cuda_graph("cuda-graph", "auto") == plan::CudaGraph::auto_ &&
+                         plan::parse_cuda_graph("cuda-graph", "1") == plan::CudaGraph::on &&
+                         plan::parse_cuda_graph("cuda-graph", "0") == plan::CudaGraph::off &&
+                         plan::parse_cuda_graph("cuda-graph", "true") == plan::CudaGraph::on &&
+                         plan::parse_cuda_graph("cuda-graph", "false") == plan::CudaGraph::off &&
+                         plan::parse_cuda_graph("cuda-graph", "") == plan::CudaGraph::on &&
+                         plan::parse_cuda_graph("cuda-graph", "AUTO") == plan::CudaGraph::auto_,
+                     "parse_cuda_graph parses on/off/auto aliases");
+      check::require(!check::error_of([] { (void)plan::parse_cuda_graph("cuda-graph", "maybe"); }).empty(),
+                     "parse_cuda_graph rejects maybe");
+      check::require(!check::error_of([] { (void)plan::parse_cuda_graph("cuda-graph", "2"); }).empty(),
+                     "parse_cuda_graph rejects 2");
 
       {
         plan::Settings rc;

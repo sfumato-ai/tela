@@ -115,9 +115,15 @@ void stream_artifact(httplib::Response& res, std::shared_ptr<ArtifactFile> file,
       });
 }
 
+constexpr const char* k_openai_ignored_image_keys[] = {
+    "quality", "background", "style", "user", "partial_images", "input_fidelity", "moderation",
+};
+
 bool is_openai_ignored_image_key(std::string_view key) noexcept {
-  return key == "quality" || key == "background" || key == "style" || key == "user" || key == "partial-images" ||
-         key == "input-fidelity" || key == "moderation";
+  for (const char* k : k_openai_ignored_image_keys) {
+    if (key == k) return true;
+  }
+  return false;
 }
 
 std::string safe_url_base(const httplib::Request& req) {
@@ -381,7 +387,8 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
       else if (norm == "options" || norm == "options[]") apply_multipart_options(spec, field.content, family, resolver);
       else apply_spec_field(spec, k, field.content, SpecPolicy::http_upload, family, &resolver);
     }
-    if (!has_prompt) throw BadRequest("missing required field 'prompt'", "prompt");
+    if (!has_prompt && !has_prompt_source(spec.options, family))
+      throw BadRequest("missing required field 'prompt'", "prompt");
     apply_http_geometry(spec, size_val, width_val, height_val, family, resolver);
     for (const auto& [k, f] : req.form.files) {
       const std::string norm = ascii_lower(k);
@@ -420,7 +427,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
     }
     take_str("response_format", response_format);
     take_str("output_format", output_format);
-    for (const char* k : {"quality", "background", "style", "user", "partial_images", "input_fidelity", "moderation"}) j.erase(k);
+    for (const char* k : k_openai_ignored_image_keys) j.erase(k);
     if (is_edit) {
       for (const char* field : {"image", "images"}) {
         if (!j.contains(field) || j[field].is_null()) continue;
@@ -503,7 +510,8 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
       else if (norm == "options" || norm == "options[]") apply_multipart_options(rec->spec, field.content, family, resolver);
       else apply_spec_field(rec->spec, k, field.content, SpecPolicy::http_upload, family, &resolver);
     }
-    if (!has_prompt) throw BadRequest("missing required field 'prompt'", "prompt");
+    if (!has_prompt && !has_prompt_source(rec->spec.options, family))
+      throw BadRequest("missing required field 'prompt'", "prompt");
     apply_http_geometry(rec->spec, size_val, width_val, height_val, family, resolver);
     for (const auto& [k, f] : req.form.files) {
       const std::string norm = ascii_lower(k);

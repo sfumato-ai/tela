@@ -6,9 +6,32 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace h3 {
+
+template <class Fn>
+class ScopeGuard {
+ public:
+  explicit ScopeGuard(Fn fn) noexcept(std::is_nothrow_move_constructible_v<Fn>) : fn_(std::move(fn)) {}
+  ~ScopeGuard() noexcept {
+    if (!active_) return;
+    try {
+      fn_();
+    } catch (...) {}
+  }
+  ScopeGuard(const ScopeGuard&) = delete;
+  ScopeGuard& operator=(const ScopeGuard&) = delete;
+  void dismiss() noexcept { active_ = false; }
+
+ private:
+  Fn fn_;
+  bool active_ = true;
+};
+template <class Fn>
+ScopeGuard(Fn) -> ScopeGuard<Fn>;
 
 struct GpuProcess {
   std::uint64_t pid = 0;

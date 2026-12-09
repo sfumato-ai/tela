@@ -87,7 +87,7 @@ constexpr int fp4_min_ctas =
         : ((2 * (fp4_smem_bytes<PvMode, Warps, Stages> + 1024) <= 100 * 1024 && 2 * Warps <= 8) ? 2 : 1);
 
 __device__ __forceinline__ void load_v_row(const Source& src, int e, int h, int lane, float (&v)[4]) {
-  unpack_bf16x4(l2::load_u32x2_cs(src.v + e * src.row_stride + h * src.head_stride + 4 * lane), v);
+  unpack_bf16x4(l2::load_u32x2_cs(src.v + e * kv_stride_of(src) + h * src.head_stride + 4 * lane), v);
 }
 
 __global__ void __launch_bounds__(k_prep_threads, 4)
@@ -104,7 +104,7 @@ __global__ void __launch_bounds__(k_prep_threads, 4)
   for (int i = 0; i < k_rows_per_warp; ++i) {
     const int r = t * tile + warp * k_rows_per_warp + i;
     if (r < rows) {
-      const int e = order[std::size_t(h) * rows + r];
+      const int e = order ? order[std::size_t(h) * rows + r] : r;
       if (do_k) {
         float x[4];
         load_head_row(src.k, src.k_norm, src, e, h, lane, x);
@@ -221,11 +221,11 @@ __global__ void __launch_bounds__(k_prep_threads, 4)
     float x[4] = {0.f, 0.f, 0.f, 0.f};
     uint2 vraw = make_uint2(0u, 0u);
     if (r < rows) {
-      const int e = order[std::size_t(h) * rows + r];
+      const int e = order ? order[std::size_t(h) * rows + r] : r;
       load_head_row(src.k, src.k_norm, src, e, h, lane, x);
       x[0] -= mean.x, x[1] -= mean.y, x[2] -= mean.z, x[3] -= mean.w;
       rotate(x, lane);
-      vraw = l2::load_u32x2_cs(src.v + e * src.row_stride + h * src.head_stride + 4 * lane);
+      vraw = l2::load_u32x2_cs(src.v + e * kv_stride_of(src) + h * src.head_stride + 4 * lane);
     }
     *reinterpret_cast<uint2*>(smem.sv + key * head_dim + 4 * lane) = vraw;
 #pragma unroll
@@ -334,7 +334,7 @@ struct Fp4Params {
   Source src;
   const std::int32_t* order;
   DenseOperands ops;
-  int rows, tiles, heads, out_heads;
+  int rows, kv_rows, tiles, heads, out_heads;
   __nv_bfloat16* out;
   float pv_tau;
 };
@@ -586,7 +586,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
       }
     } else {
       for (int i = 0; i < 16; ++i) {
-        const int r = row0 + i, e = r < p.rows ? p.order[std::size_t(h) * p.rows + r] : -1;
+        const int r = row0 + i, e = r < p.rows ? (p.order ? p.order[std::size_t(h) * p.rows + r] : r) : -1;
         float x[4] = {0.f, 0.f, 0.f, 0.f};
         const bool live = e >= 0 && e < p.src.queries;
         if (live) {
@@ -671,7 +671,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
     cp_commit();
   }
 
-  const int tail_rem = p.rows - (p.tiles - 1) * tile;
+  const int tail_rem = p.kv_rows - (p.tiles - 1) * tile;
   if constexpr (PvMode == Fp4PvMode::fp4) {
     float o[16][4];
 #pragma unroll
@@ -767,7 +767,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
     for (int r = 0; r < 2; ++r) {
       const int row = row0 + gid + 8 * r;
       if (row >= p.rows) continue;
-      const int e = p.order[std::size_t(h) * p.rows + row];
+      const int e = p.order ? p.order[std::size_t(h) * p.rows + row] : row;
       if (e >= p.src.queries) continue;
       const float inv = l[r] > 0.f ? (1.f / l[r]) : 0.f;
       __nv_bfloat16* dst = p.out + (std::size_t(e) * p.out_heads + h) * head_dim;
@@ -929,10 +929,12 @@ void repack_dense_int8_to_fp4_120a(const DenseOperands& ops, int rows, int heads
 }
 
 void run_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-                        Shape shape, Fp4PvMode pv_mode, __nv_bfloat16* out, cudaStream_t stream, int out_heads) {
+                        Shape shape, Fp4PvMode pv_mode, __nv_bfloat16* out, cudaStream_t stream, int out_heads,
+                        int kv_rows) {
   if (!ptx::device_has_fp4()) throw std::runtime_error("mma_fp4 requires Blackwell (sm_120 / sm_121)");
   const int eff_out_heads = out_heads > 0 ? out_heads : heads;
-  const Fp4Params params{src, order, ops, rows, div_up(rows, tile), heads, eff_out_heads, out, k_pv_tau};
+  const int eff_kv = kv_rows > 0 ? kv_rows : rows;
+  const Fp4Params params{src, order, ops, rows, eff_kv, div_up(eff_kv, tile), heads, eff_out_heads, out, k_pv_tau};
   if (pv_mode == Fp4PvMode::fp4) dispatch_fp4<Fp4PvMode::fp4>(params, shape, stream);
   else dispatch_fp4<Fp4PvMode::fp8>(params, shape, stream);
 }
