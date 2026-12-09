@@ -10,8 +10,14 @@ namespace h3::linear {
 
 __device__ inline float swiglu(float gate, float up) { return gate / (1.f + __expf(-gate)) * up; }
 
+__device__ __forceinline__ float gelu_tanh_f32(float x) {
+  constexpr float k = 0.7978845608028654f;
+  return 0.5f * x * (1.0f + tanhf(k * (x + 0.044715f * x * x * x)));
+}
+
 __device__ inline float load_elem(Input input, const __nv_bfloat16* x, int row, int col, int cols) {
   if (input == Input::plain) return __bfloat162float(x[std::size_t(row) * cols + col]);
+  if (input == Input::gelu_tanh) return gelu_tanh_f32(__bfloat162float(x[std::size_t(row) * cols + col]));
   const __nv_bfloat16* r = x + std::size_t(row) * 2 * cols;
   return swiglu(__bfloat162float(r[col]), __bfloat162float(r[cols + col]));
 }
@@ -40,6 +46,12 @@ __device__ __forceinline__ void load_floats8(const float* p, float (&v)[8]) {
 
 __device__ inline void read_input8(Input input, const __nv_bfloat16* x, int row, int col, int cols, float (&v)[8]) {
   if (input == Input::plain) return unpack_bf16(*reinterpret_cast<const uint4*>(x + std::size_t(row) * cols + col), v);
+  if (input == Input::gelu_tanh) {
+    unpack_bf16(*reinterpret_cast<const uint4*>(x + std::size_t(row) * cols + col), v);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) v[k] = gelu_tanh_f32(v[k]);
+    return;
+  }
   const __nv_bfloat16* r = x + std::size_t(row) * 2 * cols;
   float up[8];
   unpack_bf16(*reinterpret_cast<const uint4*>(r + col), v);

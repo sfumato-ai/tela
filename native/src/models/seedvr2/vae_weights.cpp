@@ -3,12 +3,15 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "core/pinned_uploader.h"
 #include "models/seedvr2/config.h"
 
 #include <cuda_bf16.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace h3::models::seedvr2 {
@@ -49,35 +52,61 @@ struct VaePacker {
     const std::size_t w_elems = std::size_t(c_out) * c_in * kt * kh * kw;
     out.w = bump.alloc<__nv_bfloat16>(w_elems);
     out.b = bump.alloc<float>(static_cast<std::size_t>(c_out));
+    const bool need_bf16_bias = (kt == 1 && kh == 1 && kw == 1) || im2col_layout;
+    out.b_bf16 = need_bf16_bias ? bump.alloc<__nv_bfloat16>(static_cast<std::size_t>(c_out)) : nullptr;
     if (!host_base) return;
 
     tmp.resize(w_elems);
     read_into(*st, prefix + ".weight", tmp.data(), w_elems);
     __nv_bfloat16* dst = host_ptr(out.w);
-    if (kt == 1 && kh == 1 && kw == 1) {
-      for (std::size_t i = 0; i < w_elems; ++i) dst[i] = __float2bfloat16_rn(tmp[i]);
-    } else if (im2col_layout) {
-      for (int co = 0; co < c_out; ++co)
-        for (int ci = 0; ci < c_in; ++ci)
-          for (int dt = 0; dt < kt; ++dt)
-            for (int dh = 0; dh < kh; ++dh)
-              for (int dw = 0; dw < kw; ++dw) {
-                const std::size_t s = (((std::size_t(co) * c_in + ci) * kt + dt) * kh + dh) * kw + dw;
-                const std::size_t d = (((std::size_t(co) * kt + dt) * kh + dh) * kw + dw) * c_in + ci;
-                dst[d] = __float2bfloat16_rn(tmp[s]);
-              }
+    const float* src = tmp.data();
+    const int k_threads = (w_elems >= (1u << 18)) ? std::min(8, std::max(1, int(std::thread::hardware_concurrency()))) : 1;
+    auto run_range = [&](int co0, int co1) {
+      if (kt == 1 && kh == 1 && kw == 1) {
+        const std::size_t begin = std::size_t(co0) * c_in;
+        const std::size_t end = std::size_t(co1) * c_in;
+        for (std::size_t i = begin; i < end; ++i) dst[i] = __float2bfloat16_rn(src[i]);
+      } else if (im2col_layout) {
+        for (int co = co0; co < co1; ++co)
+          for (int ci = 0; ci < c_in; ++ci)
+            for (int dt = 0; dt < kt; ++dt)
+              for (int dh = 0; dh < kh; ++dh)
+                for (int dw = 0; dw < kw; ++dw) {
+                  const std::size_t s = (((std::size_t(co) * c_in + ci) * kt + dt) * kh + dh) * kw + dw;
+                  const std::size_t d = (((std::size_t(co) * kt + dt) * kh + dh) * kw + dw) * c_in + ci;
+                  dst[d] = __float2bfloat16_rn(src[s]);
+                }
+      } else {
+        for (int co = co0; co < co1; ++co)
+          for (int ci = 0; ci < c_in; ++ci)
+            for (int dt = 0; dt < kt; ++dt)
+              for (int dh = 0; dh < kh; ++dh)
+                for (int dw = 0; dw < kw; ++dw) {
+                  const std::size_t s = (((std::size_t(co) * c_in + ci) * kt + dt) * kh + dh) * kw + dw;
+                  const std::size_t d = (((std::size_t(dt) * c_out + co) * kh + dh) * kw + dw) * c_in + ci;
+                  dst[d] = __float2bfloat16_rn(src[s]);
+                }
+      }
+    };
+    if (k_threads <= 1 || c_out < k_threads) {
+      run_range(0, c_out);
     } else {
-      for (int co = 0; co < c_out; ++co)
-        for (int ci = 0; ci < c_in; ++ci)
-          for (int dt = 0; dt < kt; ++dt)
-            for (int dh = 0; dh < kh; ++dh)
-              for (int dw = 0; dw < kw; ++dw) {
-                const std::size_t s = (((std::size_t(co) * c_in + ci) * kt + dt) * kh + dh) * kw + dw;
-                const std::size_t d = (((std::size_t(dt) * c_out + co) * kh + dh) * kw + dw) * c_in + ci;
-                dst[d] = __float2bfloat16_rn(tmp[s]);
-              }
+      std::vector<std::thread> workers;
+      workers.reserve(static_cast<std::size_t>(k_threads));
+      const int chunk = (c_out + k_threads - 1) / k_threads;
+      for (int t = 0; t < k_threads; ++t) {
+        const int c0 = t * chunk;
+        const int c1 = std::min(c_out, c0 + chunk);
+        if (c0 < c1) workers.emplace_back(run_range, c0, c1);
+      }
+      for (std::thread& w : workers) w.join();
     }
-    read_into(*st, prefix + ".bias", host_ptr(out.b), static_cast<std::size_t>(c_out));
+    float* b_dst = host_ptr(out.b);
+    read_into(*st, prefix + ".bias", b_dst, static_cast<std::size_t>(c_out));
+    if (need_bf16_bias) {
+      __nv_bfloat16* b16 = host_ptr(out.b_bf16);
+      for (int i = 0; i < c_out; ++i) b16[i] = __float2bfloat16_rn(b_dst[i]);
+    }
   }
 
   void resnet(const std::string& p, int c_in, int c_out, VaeResnetW& out) {
@@ -187,10 +216,9 @@ void SeedVr2Vae::load_encoder(const Safetensors& st, cudaStream_t stream) {
   VaePacker pack{&st, Bump::over(enc_arena_.at(0), bytes), host.data()};
   pack.pack_encoder(enc_);
 
-  {
-    gpu::StreamSyncGuard sg(stream);
-    CUDA_CHECK(cudaMemcpyAsync(enc_arena_.at(0), host.data(), bytes, cudaMemcpyHostToDevice, stream));
-  }
+  PinnedUploader up("seedvr2_vae_enc_unpinned");
+  up.upload(enc_arena_.at(0), host.data(), bytes, stream);
+  up.drain();
   has_enc_ = true;
 }
 
@@ -207,10 +235,9 @@ void SeedVr2Vae::load_decoder(const Safetensors& st, cudaStream_t stream) {
   VaePacker pack{&st, Bump::over(dec_arena_.at(0), bytes), host.data()};
   pack.pack_decoder(dec_);
 
-  {
-    gpu::StreamSyncGuard sg(stream);
-    CUDA_CHECK(cudaMemcpyAsync(dec_arena_.at(0), host.data(), bytes, cudaMemcpyHostToDevice, stream));
-  }
+  PinnedUploader up("seedvr2_vae_dec_unpinned");
+  up.upload(dec_arena_.at(0), host.data(), bytes, stream);
+  up.drain();
   has_dec_ = true;
 }
 

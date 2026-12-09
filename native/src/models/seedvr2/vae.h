@@ -16,6 +16,7 @@ namespace h3::models::seedvr2 {
 struct VaeConvW {
   const __nv_bfloat16* w = nullptr;
   const float* b = nullptr;
+  const __nv_bfloat16* b_bf16 = nullptr;
   int c_out = 0;
   int c_in = 0;
   int kt = 3;
@@ -134,8 +135,10 @@ class SeedVr2Vae {
   void check_cancelled() const;
   std::vector<float> encode_tile(const std::uint8_t* rgb_u8, int src_h, int src_w, int y0, int x0, int t_in, int tile_h,
                                  int tile_w, int t_pad, int slice_latents, cudaStream_t stream);
-  std::vector<float> decode_tile(const float* lat_cthw, int full_h_lat, int full_w_lat, int ly0, int lx0, int t_lat,
-                                 int th_lat, int tw_lat, int slice_latents, cudaStream_t stream);
+  void decode_tile_slices(const float* lat_cthw, int full_h_lat, int full_w_lat, int ly0, int lx0, int t_lat,
+                          int th_lat, int tw_lat, int slice_latents, cudaStream_t stream,
+                          void (*on_slice)(void* ctx, int f_start, int f_count, const float* slice_host),
+                          void* on_slice_ctx);
 
   int device_ = 0;
   const std::atomic<bool>* cancel_flag_ = nullptr;

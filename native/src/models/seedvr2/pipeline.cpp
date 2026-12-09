@@ -5,7 +5,9 @@
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/log.h"
+#include "core/os.h"
 #include "core/perf.h"
+#include "core/ring.h"
 #include "core/safetensors.h"
 #include "models/common/fit.h"
 #include "models/common/sampler.h"
@@ -437,6 +439,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     (void)cf_m.alloc<float>(target_frame_elems);
     (void)cf_m.alloc<float>(target_frame_elems);
     (void)cf_m.alloc<float>(target_frame_elems);
+    (void)cf_m.alloc<std::uint8_t>(target_frame_elems);
     (void)cf_m.alloc<std::uint8_t>(out_frame_bytes);
     if (cf_ws > 0) (void)cf_m.alloc<std::byte>(cf_ws);
     Arena cf_arena;
@@ -446,31 +449,40 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     float* content_dev = cf_b.alloc<float>(target_frame_elems);
     float* style_dev = cf_b.alloc<float>(target_frame_elems);
     float* fixed_dev = cf_b.alloc<float>(target_frame_elems);
+    auto* style_u8_dev = cf_b.alloc<std::uint8_t>(target_frame_elems);
     auto* u8_dev = cf_b.alloc<std::uint8_t>(out_frame_bytes);
     void* ws_dev = cf_ws > 0 ? cf_b.alloc<std::byte>(cf_ws) : nullptr;
 
-    std::vector<float> style_host(target_frame_elems);
+    const std::size_t content_bytes = target_frame_elems * sizeof(float);
+    const std::size_t cf_stage_bytes =
+        round_up(content_bytes, std::size_t(256)) + round_up(target_frame_elems, std::size_t(256)) +
+        round_up(out_frame_bytes, std::size_t(256));
+    const std::size_t cf_headroom = os::host_pin_headroom_bytes();
+    std::unique_ptr<Pinned> cf_stage =
+        (os::host_mem_available_bytes() >= cf_stage_bytes + cf_headroom)
+            ? std::make_unique<Pinned>(cf_stage_bytes, cf_headroom)
+            : Pinned::unpinned(cf_stage_bytes);
+    auto* content_pin = reinterpret_cast<float*>(cf_stage->data());
+    auto* style_u8_pin = reinterpret_cast<std::uint8_t*>(cf_stage->data() + round_up(content_bytes, std::size_t(256)));
+    auto* out_u8_pin = reinterpret_cast<std::uint8_t*>(cf_stage->data() + round_up(content_bytes, std::size_t(256)) +
+                                                       round_up(target_frame_elems, std::size_t(256)));
+
     for (int f = 0; f < t_in; ++f) {
       check_cancelled();
       const float* dec_frame = dec_f32.data() + std::size_t(f) * target_frame_elems;
       const std::uint8_t* ref_u8 = resized_u8.data() + std::size_t(f) * target_frame_elems;
-      for (std::size_t i = 0; i < target_frame_elems; ++i)
-        style_host[i] = (float(ref_u8[i]) * (1.0f / 255.0f)) * 2.0f - 1.0f;
-
-      {
-        gpu::StreamSyncGuard sg(stream);
-        CUDA_CHECK(cudaMemcpyAsync(content_dev, dec_frame, target_frame_elems * sizeof(float), cudaMemcpyHostToDevice,
-                                   stream));
-        CUDA_CHECK(cudaMemcpyAsync(style_dev, style_host.data(), target_frame_elems * sizeof(float),
-                                   cudaMemcpyHostToDevice, stream));
-      }
+      std::memcpy(content_pin, dec_frame, content_bytes);
+      std::memcpy(style_u8_pin, ref_u8, target_frame_elems);
+      CUDA_CHECK(cudaMemcpyAsync(content_dev, content_pin, content_bytes, cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(style_u8_dev, style_u8_pin, target_frame_elems, cudaMemcpyHostToDevice, stream));
+      vae_ops::rgb_u8_to_f32_norm(style_u8_dev, style_dev, target_frame_elems, stream);
       color_fix::apply(content_dev, style_dev, fixed_dev, ws_dev, cf_ws, target_h, target_w, opts_.color_fix, stream);
       vae_ops::f32_to_rgb_u8(fixed_dev, u8_dev, 1, target_h, target_w, out_h, out_w, stream);
       {
         gpu::StreamSyncGuard sg(stream);
-        CUDA_CHECK(cudaMemcpyAsync(res.frames.data() + std::size_t(f) * out_frame_bytes, u8_dev, out_frame_bytes,
-                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(out_u8_pin, u8_dev, out_frame_bytes, cudaMemcpyDeviceToHost, stream));
       }
+      std::memcpy(res.frames.data() + std::size_t(f) * out_frame_bytes, out_u8_pin, out_frame_bytes);
     }
     sample_peak();
     res.decode_ms = elapsed_ms(t_dec0);

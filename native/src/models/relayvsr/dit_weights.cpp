@@ -6,6 +6,7 @@
 #include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "core/pinned_uploader.h"
 #include "kernels/norm/norm.h"
 #include "models/common/quantize.h"
 #include "models/common/vram.h"
@@ -116,25 +117,35 @@ void pack_block_small_bf16(const ArchConfig& arch, const std::string& bp, const 
   }
 }
 
-void populate_block_resident(const Safetensors& st, const ArchConfig& arch, const std::string& bp, BlockLayout& blk,
-                             std::byte* host_blk, bool keep_f16_for_gpu_cast) {
-  auto write_bf16 = [&](const std::string& key, std::size_t rel_off, std::size_t elems) {
-    read_into(st, key, reinterpret_cast<__nv_bfloat16*>(host_blk + rel_off), elems);
+void queue_block_resident(const Safetensors& st, const ArchConfig& arch, const std::string& bp, BlockLayout& blk,
+                          std::byte* dst_dev, quant::StagedSmall& small, std::vector<DevCopy>& copies) {
+  auto stage_bf16 = [&](const std::string& key, std::size_t rel_off, std::size_t elems) {
+    const std::size_t bytes = elems * sizeof(__nv_bfloat16);
+    read_into(st, key, reinterpret_cast<__nv_bfloat16*>(small.alloc_patch(dst_dev + rel_off, bytes)), elems);
   };
-  pack_block_small_bf16(arch, bp, blk, write_bf16);
+  pack_block_small_bf16(arch, bp, blk, stage_bf16);
 
   for (const BlockLinearRef& lr : block_linears(arch, blk)) {
     const std::string stem = bp + lr.stem;
     const std::string w_key = stem + ".weight";
+    const TensorView& tv = st.at(w_key);
     const std::size_t elems = std::size_t(lr.rows) * lr.cols;
     if (arch.weight_format == linear::Format::int8) {
-      read_tensor_bytes(st, w_key, host_blk + lr.off.w, elems);
-      quant::read_int8_row_scales(st, stem, lr.rows, reinterpret_cast<float*>(host_blk + lr.off.scale));
-    } else if (keep_f16_for_gpu_cast && st.at(w_key).dtype == Dtype::f16) {
-      read_tensor_bytes(st, w_key, host_blk + lr.off.w, elems * sizeof(__half));
+      if (tv.bytes != elems) throw std::runtime_error("relayvsr dit: byte size mismatch on " + w_key);
+      copies.push_back({dst_dev + lr.off.w, st.slice(tv)});
+      auto* sc =
+          reinterpret_cast<float*>(small.alloc_patch(dst_dev + lr.off.scale, std::size_t(lr.rows) * sizeof(float)));
+      quant::read_int8_row_scales(st, stem, lr.rows, sc);
+    } else if (tv.dtype == Dtype::f16) {
+      if (tv.bytes != elems * sizeof(__half)) throw std::runtime_error("relayvsr dit: byte size mismatch on " + w_key);
+      copies.push_back({dst_dev + lr.off.w, st.slice(tv)});
       push_f16_range(blk, lr.off.w, elems);
+    } else if (tv.dtype == Dtype::bf16) {
+      if (tv.bytes != elems * sizeof(__nv_bfloat16))
+        throw std::runtime_error("relayvsr dit: byte size mismatch on " + w_key);
+      copies.push_back({dst_dev + lr.off.w, st.slice(tv)});
     } else {
-      read_into(st, w_key, reinterpret_cast<__nv_bfloat16*>(host_blk + lr.off.w), elems);
+      stage_bf16(w_key, lr.off.w, elems);
     }
   }
 }
@@ -176,56 +187,6 @@ void populate_block_unmapped(const std::shared_ptr<const Safetensors>& st_owner,
     }
   }
 }
-
-struct OnTheFlyQuantStage {
-  Arena arena;
-  std::byte* raw_dev = nullptr;
-  float* f32_dev = nullptr;
-  std::byte* blk_dev = nullptr;
-  std::vector<std::byte> raw_host;
-
-  void init(std::size_t max_elems, std::size_t blk_bytes) {
-    Bump m{};
-    (void)m.alloc<float>(max_elems);
-    (void)m.alloc<float>(max_elems);
-    if (blk_bytes > 0) (void)m.alloc<std::byte>(blk_bytes);
-    arena.resize(m.bytes());
-    Bump b = Bump::over(arena.at(0), arena.capacity());
-    raw_dev = reinterpret_cast<std::byte*>(b.alloc<float>(max_elems));
-    f32_dev = b.alloc<float>(max_elems);
-    blk_dev = blk_bytes > 0 ? b.alloc<std::byte>(blk_bytes) : nullptr;
-  }
-
-  void quantize_matrix(const Safetensors& st, const std::string& w_key, int rows, int cols, std::byte* dst_codes,
-                       float* dst_scale, cudaStream_t stream) {
-    const TensorView& tv = st.at(w_key);
-    const std::size_t elems = std::size_t(rows) * cols;
-    raw_host.resize(tv.bytes);
-    read_tensor_bytes(st, w_key, raw_host.data(), tv.bytes);
-    {
-      gpu::StreamSyncGuard sg(stream);
-      CUDA_CHECK(cudaMemcpyAsync(raw_dev, raw_host.data(), tv.bytes, cudaMemcpyHostToDevice, stream));
-    }
-    const float* w_f32 = nullptr;
-    if (tv.dtype == Dtype::f32) {
-      w_f32 = reinterpret_cast<const float*>(raw_dev);
-    } else if (tv.dtype == Dtype::f16) {
-      norm::f16_to_f32(reinterpret_cast<const __half*>(raw_dev), f32_dev, elems, stream);
-      w_f32 = f32_dev;
-    } else if (tv.dtype == Dtype::bf16) {
-      norm::bf16_to_f32(reinterpret_cast<const __nv_bfloat16*>(raw_dev), f32_dev, elems, stream);
-      w_f32 = f32_dev;
-    } else {
-      throw std::runtime_error("relayvsr dit: unsupported dtype for on-the-fly INT8 on " + w_key);
-    }
-    linear::Weight out_w{};
-    out_w.codes = dst_codes;
-    out_w.scale = dst_scale;
-    out_w.rows = rows;
-    out_w.cols = cols;
-    linear::int8::quantize_weight(w_f32, std::nullopt, out_w, stream);
-  }
-};
 
 }
 
@@ -422,8 +383,10 @@ void RelayDit::load(std::shared_ptr<const Safetensors> st_owner, const ArchConfi
     log("relayvsr", std::format("quantizing {} blocks on-the-fly to ConvRot-256 INT8 (resident={}/{})", arch_.depth,
                                 resident_blocks_, arch_.depth));
     const std::size_t max_mat_elems = std::max(std::size_t(arch_.dim) * arch_.dim, std::size_t(arch_.ffn_dim) * arch_.dim);
-    OnTheFlyQuantStage qs;
-    qs.init(max_mat_elems, resident_blocks_ < arch_.depth ? max_blk_bytes : 0);
+    const std::string probe_key = pfx + "blocks.0.self_attn.q.weight";
+    const std::size_t elem_b = (st.has(probe_key) && st.at(probe_key).dtype == Dtype::f32) ? sizeof(float) : 2u;
+    quant::OnTheFlyInt8Stage qs("relayvsr_otf_upload");
+    qs.init(max_mat_elems * elem_b, resident_blocks_ < arch_.depth ? max_blk_bytes : 0);
 
     std::size_t unmapped_total = 0;
     for (int i = resident_blocks_; i < arch_.depth; ++i) unmapped_total += blk_sizes[static_cast<std::size_t>(i)];
@@ -437,16 +400,17 @@ void RelayDit::load(std::shared_ptr<const Safetensors> st_owner, const ArchConfi
       void* ptr = res ? heap_.alloc(blk.bytes, k_align) : heap_.alloc_unmapped(blk.bytes, k_align);
       blk.heap_offset = static_cast<std::size_t>(reinterpret_cast<std::uintptr_t>(ptr) - heap_.base_address());
 
-      std::byte* dst_dev = res ? (reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset) : qs.blk_dev;
+      std::byte* dst_dev = res ? (reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset) : qs.blk_dev();
       const std::string bp = pfx + "blocks." + std::to_string(i) + ".";
-      auto upload_bf16 = [&](const std::string& key, std::size_t rel_off, std::size_t elems) {
-        std::vector<__nv_bfloat16> tmp(elems);
-        read_into(st, key, tmp.data(), elems);
-        gpu::StreamSyncGuard sg(stream);
-        CUDA_CHECK(cudaMemcpyAsync(dst_dev + rel_off, tmp.data(), elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice,
-                                   stream));
+      quant::StagedSmall small;
+      auto stage_bf16 = [&](const std::string& key, std::size_t rel_off, std::size_t elems) {
+        const std::size_t bytes = elems * sizeof(__nv_bfloat16);
+        read_into(st, key, reinterpret_cast<__nv_bfloat16*>(small.alloc_patch(dst_dev + rel_off, bytes)), elems);
       };
-      pack_block_small_bf16(arch_, bp, blk, upload_bf16);
+      pack_block_small_bf16(arch_, bp, blk, stage_bf16);
+      std::vector<DevCopy> small_copies;
+      small.append_copies(small_copies);
+      if (!small_copies.empty()) qs.upload_batch(small_copies, stream);
       for (const BlockLinearRef& lr : block_linears(arch_, blk)) {
         qs.quantize_matrix(st, bp + lr.stem + ".weight", lr.rows, lr.cols, dst_dev + lr.off.w,
                            reinterpret_cast<float*>(dst_dev + lr.off.scale), stream);
@@ -461,8 +425,10 @@ void RelayDit::load(std::shared_ptr<const Safetensors> st_owner, const ArchConfi
         }
       }
     }
+    qs.finish(stream);
   } else {
-    std::vector<std::byte> res_host_stage;
+    quant::StagedSmall small;
+    std::vector<DevCopy> copies;
     for (int i = 0; i < arch_.depth; ++i) {
       check_cancelled();
       BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
@@ -473,18 +439,25 @@ void RelayDit::load(std::shared_ptr<const Safetensors> st_owner, const ArchConfi
 
       const std::string bp = pfx + "blocks." + std::to_string(i) + ".";
       if (res) {
-        res_host_stage.resize(blk.bytes);
-        populate_block_resident(st, arch_, bp, blk, res_host_stage.data(), true);
         std::byte* dst_dev = reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset;
-        {
-          gpu::StreamSyncGuard sg(stream);
-          CUDA_CHECK(cudaMemcpyAsync(dst_dev, res_host_stage.data(), blk.bytes, cudaMemcpyHostToDevice, stream));
-        }
+        queue_block_resident(st, arch_, bp, blk, dst_dev, small, copies);
+      } else {
+        populate_block_unmapped(st_owner, arch_, bp, blk, heap_);
+      }
+    }
+    small.append_copies(copies);
+    if (!copies.empty()) {
+      PinnedUploader uploader("relayvsr_dit_upload");
+      PinnedUploader::DrainGuard drain(uploader);
+      uploader.upload_batch(copies, stream);
+    }
+    for (int i = 0; i < resident_blocks_; ++i) {
+      BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
+      if (blk.needs_f16_cast) {
+        std::byte* dst_dev = reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset;
         detail::cast_block_f16_ranges(blk, dst_dev, stream);
         blk.needs_f16_cast = false;
         blk.f16_range_count = 0;
-      } else {
-        populate_block_unmapped(st_owner, arch_, bp, blk, heap_);
       }
     }
   }

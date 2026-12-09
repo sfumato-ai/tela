@@ -50,6 +50,7 @@ struct Weight {
 enum class Input : std::uint8_t {
   plain,
   swiglu,
+  gelu_tanh,
 };
 
 struct Coded {
@@ -134,6 +135,8 @@ std::size_t swiglu_quant_scratch_bytes(int rows, int h);
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_mem, void* scratch_f32,
                                cudaStream_t stream, __nv_bfloat16* act_out = nullptr);
 void quantize_weight(const float* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream);
+void quantize_weight_f16(const __half* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream);
+void quantize_weight_bf16(const __nv_bfloat16* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream);
 void dequantize_weight(const Weight& w, float* out, cudaStream_t stream);
 }
 
@@ -141,6 +144,7 @@ namespace bf16 {
 std::size_t coded_bytes(Input input, int rows, int cols);
 Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* memory, cudaStream_t stream);
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
+void multiply_add(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 void quantize_weight(const float* w, const Weight& out, cudaStream_t stream);
 void dequantize_weight(const Weight& w, float* out, cudaStream_t stream);
 }

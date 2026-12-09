@@ -97,8 +97,11 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
        (!fuse_qnorm || emit_norm || detail::needs_qnorm_tmp(fc1.format, fc1.path, fc1.w)));
   const bool fuse_fc2_gate =
       (out_mode == detail::OutMode::add_gate) && linear::is_quantized(fc2.format) && gate_out->is_ranged();
+  const bool fuse_fc2_add_h =
+      (out_mode == detail::OutMode::add_h) && (fc2.format == linear::Format::bf16) && !fc2.has_branch() &&
+      hooks.post_fc2 == nullptr;
   const bool need_y_tmp =
-      (out_mode == detail::OutMode::add_h) || (out_mode == detail::OutMode::add_gate && !fuse_fc2_gate);
+      (out_mode == detail::OutMode::add_h && !fuse_fc2_add_h) || (out_mode == detail::OutMode::add_gate && !fuse_fc2_gate);
 
   const int end_row = r0_base + total_rows;
   for (int r0 = r0_base; r0 < end_row;) {
@@ -121,8 +124,11 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
         mlp.act == Activation::swiglu && !use_fused_swiglu &&
         (c.tap.active() || fc2.format == linear::Format::int4 ||
          (fc2.format == linear::Format::nvfp4 && (fc2.has_branch() || chunk_post_fc2)));
+    const bool fuse_gelu_tanh = mlp.act == Activation::gelu_tanh && fc2.format == linear::Format::int8 &&
+                                !c.tap.active() && !fc2.has_branch() && !chunk_post_fc2;
     const linear::Input fc2_in_kind =
         (mlp.act == Activation::swiglu && !use_fused_swiglu && !need_sw_strip) ? linear::Input::swiglu
+        : fuse_gelu_tanh                                                       ? linear::Input::gelu_tanh
                                                                                : linear::Input::plain;
 
     auto norm_tmp = need_norm_tmp ? c.alloc<__nv_bfloat16>(n, in_cols) : Tensor<__nv_bfloat16>{};
@@ -228,7 +234,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
           fc2_plain = fc1_out;
         }
       } else {
-        run_activation_inplace(mlp.act, fc1_out, c.stream);
+        if (!fuse_gelu_tanh) run_activation_inplace(mlp.act, fc1_out, c.stream);
         fc2_plain = fc1_out;
       }
       if (c.tap.active() && fc2_in_kind == linear::Input::plain)

@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
 #include "kernels/common/philox.cuh"
 
@@ -105,127 +106,126 @@ __global__ void stage_vid_out_ada_kernel(const __nv_bfloat16* __restrict__ emb_6
   out_scale_f32[d] = (to_f32(emb_6d[e0 + 1]) + to_f32(out_scale[d])) - 1.0f;
 }
 
-__device__ __forceinline__ void load_bf16x4(const __nv_bfloat16* p, float (&v)[4]) {
-  const uint2 u = *reinterpret_cast<const uint2*>(p);
-  const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
-  const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
-  v[0] = a.x;
-  v[1] = a.y;
-  v[2] = b.x;
-  v[3] = b.y;
-}
-
-__device__ __forceinline__ void store_bf16x4(__nv_bfloat16* p, const float (&v)[4]) {
-  const __nv_bfloat162 a = __floats2bfloat162_rn(v[0], v[1]);
-  const __nv_bfloat162 b = __floats2bfloat162_rn(v[2], v[3]);
-  uint2 u;
-  u.x = *reinterpret_cast<const std::uint32_t*>(&a);
-  u.y = *reinterpret_cast<const std::uint32_t*>(&b);
-  *reinterpret_cast<uint2*>(p) = u;
-}
-
-__device__ __forceinline__ float warp_reduce_sum(float v) {
+__device__ __forceinline__ float half_warp_reduce_sum(float v, unsigned half_mask) {
 #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+  for (int off = 8; off > 0; off >>= 1) v += __shfl_xor_sync(half_mask, v, off);
   return v;
 }
 
 template <RopeKind Kind>
-__device__ __forceinline__ void apply_rope_pair(float& qa, float& qb, float& ka, float& kb, int pair, int rot_pairs,
-                                                int rope_freqs_per_axis, int txt_len, bool is_txt,
-                                                const WindowRowMeta& m, const float* __restrict__ rope_freqs) {
-  if (pair >= rot_pairs) return;
-  if constexpr (Kind == RopeKind::mm_lang_3d) {
-    const int axis = pair / rope_freqs_per_axis;
-    const int fi = pair - axis * rope_freqs_per_axis;
-    const float pos = is_txt ? float(m.ft)
-                             : ((axis == 0) ? float(txt_len + m.ft) : ((axis == 1) ? float(m.fh) : float(m.fw)));
-    float s, c;
-    __sincosf(pos * __ldg(&rope_freqs[fi]), &s, &c);
-    const float q0 = qa, q1 = qb, k0 = ka, k1 = kb;
-    qa = q0 * c - q1 * s;
-    qb = q0 * s + q1 * c;
-    ka = k0 * c - k1 * s;
-    kb = k0 * s + k1 * c;
-  } else {
-    if (!is_txt) {
-      const int axis = pair / rope_freqs_per_axis;
-      const int fi = pair - axis * rope_freqs_per_axis;
-      const int idx_a = (axis == 0) ? m.ft : ((axis == 1) ? m.fh : m.fw);
-      const int n_a = (axis == 0) ? m.win_t : ((axis == 1) ? m.win_h : m.win_w);
-      const float pos = (n_a <= 1) ? -1.0f : (-1.0f + 2.0f * float(idx_a) / float(n_a - 1));
-      float s, c;
-      __sincosf(pos * __ldg(&rope_freqs[fi]), &s, &c);
-      const float q0 = qa, q1 = qb, k0 = ka, k1 = kb;
-      qa = q0 * c - q1 * s;
-      qb = q0 * s + q1 * c;
-      ka = k0 * c - k1 * s;
-      kb = k0 * s + k1 * c;
-    }
-  }
-}
-
-template <RopeKind Kind>
-__global__ void __launch_bounds__(k_pack_threads)
+__global__ void __launch_bounds__(k_pack_threads, 4)
     pack_window_qkv_hd128_kernel(const __nv_bfloat16* __restrict__ vid_qkv, const __nv_bfloat16* __restrict__ txt_qkv,
                                  const __nv_bfloat16* __restrict__ norm_q_vid,
                                  const __nv_bfloat16* __restrict__ norm_k_vid,
                                  const __nv_bfloat16* __restrict__ norm_q_txt,
                                  const __nv_bfloat16* __restrict__ norm_k_txt, const float* __restrict__ rope_freqs,
                                  const WindowRowMeta* __restrict__ row_meta, __nv_bfloat16* __restrict__ qkv_win,
-                                 int total_rows, int heads, int rope_freqs_per_axis, int txt_len, float eps) {
-  const int warp_in_blk = int(threadIdx.x) >> 5;
-  const int lane = int(threadIdx.x) & 31;
-  const std::size_t warp_id = std::size_t(blockIdx.x) * k_pack_warps + warp_in_blk;
-  const std::size_t total_warps = std::size_t(total_rows) * heads;
-  if (warp_id >= total_warps) return;
+                                 int heads, int rope_freqs_per_axis, int txt_len, float eps) {
+  __shared__ float s_cos[64];
+  __shared__ float s_sin[64];
 
-  const int row = int(warp_id / heads);
-  const int head = int(warp_id - std::size_t(row) * heads);
-  const int dim = heads * 128;
-  const int d0 = lane << 2;
-
+  const int row = int(blockIdx.x);
+  const int tid = int(threadIdx.x);
   const WindowRowMeta m = row_meta[row];
   const bool is_txt = (m.is_txt != 0);
-  const __nv_bfloat16* src_row = (is_txt ? txt_qkv : vid_qkv) + std::size_t(m.src_idx) * (3 * dim);
-
-  float q[4], k[4], v[4];
-  load_bf16x4(src_row + 0 * dim + head * 128 + d0, q);
-  load_bf16x4(src_row + 1 * dim + head * 128 + d0, k);
-  load_bf16x4(src_row + 2 * dim + head * 128 + d0, v);
-
-  const float sq_q = warp_reduce_sum(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-  const float sq_k = warp_reduce_sum(k[0] * k[0] + k[1] * k[1] + k[2] * k[2] + k[3] * k[3]);
-  const float inv_q = rsqrtf(sq_q * (1.0f / 128.0f) + eps);
-  const float inv_k = rsqrtf(sq_k * (1.0f / 128.0f) + eps);
-
-  float nq[4], nk[4];
-  load_bf16x4((is_txt ? norm_q_txt : norm_q_vid) + d0, nq);
-  load_bf16x4((is_txt ? norm_k_txt : norm_k_vid) + d0, nk);
-  float q0 = q[0] * inv_q * nq[0], q1 = q[1] * inv_q * nq[1], q2 = q[2] * inv_q * nq[2], q3 = q[3] * inv_q * nq[3];
-  float k0 = k[0] * inv_k * nk[0], k1 = k[1] * inv_k * nk[1], k2 = k[2] * inv_k * nk[2], k3 = k[3] * inv_k * nk[3];
-
   const int rot_pairs = 3 * rope_freqs_per_axis;
-  apply_rope_pair<Kind>(q0, q1, k0, k1, lane << 1, rot_pairs, rope_freqs_per_axis, txt_len, is_txt, m, rope_freqs);
-  apply_rope_pair<Kind>(q2, q3, k2, k3, (lane << 1) + 1, rot_pairs, rope_freqs_per_axis, txt_len, is_txt, m, rope_freqs);
 
-  float q_out[4] = {q0, q1, q2, q3};
-  float k_out[4] = {k0, k1, k2, k3};
+  if (tid < 64) {
+    float c = 1.0f;
+    float s = 0.0f;
+    if (tid < rot_pairs) {
+      if constexpr (Kind == RopeKind::mm_lang_3d) {
+        const int axis = tid / rope_freqs_per_axis;
+        const int fi = tid - axis * rope_freqs_per_axis;
+        const float pos = is_txt ? float(m.ft)
+                                 : ((axis == 0) ? float(txt_len + m.ft) : ((axis == 1) ? float(m.fh) : float(m.fw)));
+        __sincosf(pos * __ldg(&rope_freqs[fi]), &s, &c);
+      } else {
+        if (!is_txt) {
+          const int axis = tid / rope_freqs_per_axis;
+          const int fi = tid - axis * rope_freqs_per_axis;
+          const int idx_a = (axis == 0) ? m.ft : ((axis == 1) ? m.fh : m.fw);
+          const int n_a = (axis == 0) ? m.win_t : ((axis == 1) ? m.win_h : m.win_w);
+          const float pos = (n_a <= 1) ? -1.0f : (-1.0f + 2.0f * float(idx_a) / float(n_a - 1));
+          __sincosf(pos * __ldg(&rope_freqs[fi]), &s, &c);
+        }
+      }
+    }
+    s_cos[tid] = c;
+    s_sin[tid] = s;
+  }
+  __syncthreads();
+
+  const int hw = tid >> 4;
+  const int t = tid & 15;
+  const unsigned half_mask = (hw & 1) ? 0xffff0000u : 0x0000ffffu;
+  const int dim = heads * 128;
+  const int d0 = t << 3;
+
+  float nq[8], nk[8];
+  kernels::unpack_bf16x8(*reinterpret_cast<const uint4*>((is_txt ? norm_q_txt : norm_q_vid) + d0), nq);
+  kernels::unpack_bf16x8(*reinterpret_cast<const uint4*>((is_txt ? norm_k_txt : norm_k_vid) + d0), nk);
+
+  float rc[4], rs[4];
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    rc[p] = s_cos[(t << 2) + p];
+    rs[p] = s_sin[(t << 2) + p];
+  }
+
+  const __nv_bfloat16* src_row = (is_txt ? txt_qkv : vid_qkv) + std::size_t(m.src_idx) * (3 * dim);
   __nv_bfloat16* dst_row = qkv_win + std::size_t(row) * (3 * dim);
-  store_bf16x4(dst_row + 0 * dim + head * 128 + d0, q_out);
-  store_bf16x4(dst_row + 1 * dim + head * 128 + d0, k_out);
-  store_bf16x4(dst_row + 2 * dim + head * 128 + d0, v);
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+
+  for (int head = hw; head < heads; head += 8) {
+    const int h_off = head * 128 + d0;
+    const uint4 q_raw = l2::ld_stream<l2::Evict::first>(src_row + 0 * dim + h_off, pol);
+    const uint4 k_raw = l2::ld_stream<l2::Evict::first>(src_row + 1 * dim + h_off, pol);
+    const uint4 v_raw = l2::ld_stream<l2::Evict::first>(src_row + 2 * dim + h_off, pol);
+    l2::st16<l2::Evict::first>(reinterpret_cast<uint4*>(dst_row + 2 * dim + h_off), v_raw, pol);
+
+    float q[8], k[8];
+    kernels::unpack_bf16x8(q_raw, q);
+    kernels::unpack_bf16x8(k_raw, k);
+
+    float sq_q = 0.0f;
+    float sq_k = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      sq_q = fmaf(q[i], q[i], sq_q);
+      sq_k = fmaf(k[i], k[i], sq_k);
+    }
+    const float inv_q = rsqrtf(half_warp_reduce_sum(sq_q, half_mask) * (1.0f / 128.0f) + eps);
+    const float inv_k = rsqrtf(half_warp_reduce_sum(sq_k, half_mask) * (1.0f / 128.0f) + eps);
+
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const float q0 = q[2 * p] * inv_q * nq[2 * p];
+      const float q1 = q[2 * p + 1] * inv_q * nq[2 * p + 1];
+      const float k0 = k[2 * p] * inv_k * nk[2 * p];
+      const float k1 = k[2 * p + 1] * inv_k * nk[2 * p + 1];
+      q[2 * p] = q0 * rc[p] - q1 * rs[p];
+      q[2 * p + 1] = q0 * rs[p] + q1 * rc[p];
+      k[2 * p] = k0 * rc[p] - k1 * rs[p];
+      k[2 * p + 1] = k0 * rs[p] + k1 * rc[p];
+    }
+
+    l2::st16<l2::Evict::first>(reinterpret_cast<uint4*>(dst_row + 0 * dim + h_off), kernels::pack_bf16x8(q), pol);
+    l2::st16<l2::Evict::first>(reinterpret_cast<uint4*>(dst_row + 1 * dim + h_off), kernels::pack_bf16x8(k), pol);
+  }
 }
 
-__global__ void unpack_vid_vec8_kernel(const uint4* __restrict__ out_win, const std::int32_t* __restrict__ scatter_src,
-                                       uint4* __restrict__ vid_out, int vid_rows, int dim_vec8) {
-  const std::size_t total = std::size_t(vid_rows) * dim_vec8;
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
-  const int r = int(idx / dim_vec8);
-  const int c = int(idx - std::size_t(r) * dim_vec8);
-  const int src_row = scatter_src[r];
-  vid_out[idx] = out_win[std::size_t(src_row) * dim_vec8 + c];
+__global__ void __launch_bounds__(k_threads)
+    unpack_vid_vec8_kernel(const uint4* __restrict__ out_win, const std::int32_t* __restrict__ scatter_src,
+                           uint4* __restrict__ vid_out, int dim_vec8) {
+  const int r = int(blockIdx.x);
+  const int src_row = __ldg(&scatter_src[r]);
+  const uint4* src = out_win + std::size_t(src_row) * dim_vec8;
+  uint4* dst = vid_out + std::size_t(r) * dim_vec8;
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  for (int c = int(threadIdx.x); c < dim_vec8; c += blockDim.x) {
+    l2::st16<l2::Evict::first>(dst + c, l2::ld_kv<l2::Evict::first>(src + c, pol), pol);
+  }
 }
 
 __global__ void coalesce_txt_vec8_kernel(const uint4* __restrict__ out_win,
@@ -329,20 +329,19 @@ void pack_window_qkv(const __nv_bfloat16* vid_qkv, const __nv_bfloat16* txt_qkv,
            "seedvr2::pack_window_qkv: null pointer");
   H3_CHECK(head_dim == 128 && total_rows > 0 && heads > 0 && rope_freqs_per_axis > 0 && txt_len > 0,
            "seedvr2::pack_window_qkv: invalid dimensions (head_dim must be 128)");
-  H3_CHECK(kernels::is_aligned8(vid_qkv) && kernels::is_aligned8(txt_qkv) && kernels::is_aligned8(qkv_win) &&
-               kernels::is_aligned8(norm_q_vid) && kernels::is_aligned8(norm_k_vid) &&
-               kernels::is_aligned8(norm_q_txt) && kernels::is_aligned8(norm_k_txt),
-           "seedvr2::pack_window_qkv: buffers must be 8-byte aligned");
-  const std::size_t total_warps = std::size_t(total_rows) * heads;
-  const unsigned grid = blocks_for(total_warps, k_pack_warps);
+  H3_CHECK(kernels::is_aligned16(vid_qkv) && kernels::is_aligned16(txt_qkv) && kernels::is_aligned16(qkv_win) &&
+               kernels::is_aligned16(norm_q_vid) && kernels::is_aligned16(norm_k_vid) &&
+               kernels::is_aligned16(norm_q_txt) && kernels::is_aligned16(norm_k_txt),
+           "seedvr2::pack_window_qkv: buffers must be 16-byte aligned");
+  const unsigned grid = static_cast<unsigned>(total_rows);
   if (rope_kind == RopeKind::mm_lang_3d) {
     pack_window_qkv_hd128_kernel<RopeKind::mm_lang_3d><<<grid, k_pack_threads, 0, stream>>>(
-        vid_qkv, txt_qkv, norm_q_vid, norm_k_vid, norm_q_txt, norm_k_txt, rope_freqs, row_meta, qkv_win, total_rows,
-        heads, rope_freqs_per_axis, txt_len, eps);
+        vid_qkv, txt_qkv, norm_q_vid, norm_k_vid, norm_q_txt, norm_k_txt, rope_freqs, row_meta, qkv_win, heads,
+        rope_freqs_per_axis, txt_len, eps);
   } else {
     pack_window_qkv_hd128_kernel<RopeKind::pixel_3d><<<grid, k_pack_threads, 0, stream>>>(
-        vid_qkv, txt_qkv, norm_q_vid, norm_k_vid, norm_q_txt, norm_k_txt, rope_freqs, row_meta, qkv_win, total_rows,
-        heads, rope_freqs_per_axis, txt_len, eps);
+        vid_qkv, txt_qkv, norm_q_vid, norm_k_vid, norm_q_txt, norm_k_txt, rope_freqs, row_meta, qkv_win, heads,
+        rope_freqs_per_axis, txt_len, eps);
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -355,9 +354,8 @@ void unpack_window_out(const __nv_bfloat16* out_win, const std::int32_t* vid_sca
   H3_CHECK(kernels::is_aligned16(out_win) && kernels::is_aligned16(vid_out),
            "seedvr2::unpack_window_out: 16-byte alignment required");
   const int dim_vec8 = dim >> 3;
-  const std::size_t vid_total = std::size_t(vid_rows) * dim_vec8;
-  unpack_vid_vec8_kernel<<<blocks_for(vid_total, k_threads), k_threads, 0, stream>>>(
-      reinterpret_cast<const uint4*>(out_win), vid_scatter_src, reinterpret_cast<uint4*>(vid_out), vid_rows, dim_vec8);
+  unpack_vid_vec8_kernel<<<static_cast<unsigned>(vid_rows), k_threads, 0, stream>>>(
+      reinterpret_cast<const uint4*>(out_win), vid_scatter_src, reinterpret_cast<uint4*>(vid_out), dim_vec8);
   CUDA_CHECK(cudaGetLastError());
 
   if (txt_out != nullptr && txt_rows > 0) {

@@ -1,6 +1,10 @@
 #pragma once
 
+#include "core/arena.h"
+#include "core/cuda_raii.h"
+#include "core/math.h"
 #include "core/parse.h"
+#include "core/pinned_uploader.h"
 #include "core/safetensors.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/linear.h"
@@ -75,6 +79,56 @@ std::size_t sweep_stale_temps(const std::filesystem::path& cache_dir, std::strin
 
 void verify_convrot_256(const Safetensors& st, std::string_view prefix, int cols);
 void read_int8_row_scales(const Safetensors& st, std::string_view prefix, int rows, float* dst);
+
+struct StagedSmall {
+  std::vector<std::byte> buf;
+  struct Patch {
+    std::size_t host_off;
+    std::byte* dst_dev;
+    std::size_t bytes;
+  };
+  std::vector<Patch> patches;
+
+  std::byte* alloc_patch(std::byte* dst_dev, std::size_t bytes) {
+    const std::size_t off = round_up(buf.size(), std::size_t(16));
+    buf.resize(off + bytes);
+    patches.push_back({off, dst_dev, bytes});
+    return buf.data() + off;
+  }
+
+  void append_copies(std::vector<DevCopy>& out) const {
+    for (const Patch& p : patches) {
+      out.push_back({p.dst_dev, ByteSource{buf.data() + p.host_off, p.bytes, nullptr, 0}});
+    }
+  }
+};
+
+class OnTheFlyInt8Stage {
+ public:
+  explicit OnTheFlyInt8Stage(const char* note_tag = "int8_otf_upload");
+  ~OnTheFlyInt8Stage() noexcept;
+  OnTheFlyInt8Stage(const OnTheFlyInt8Stage&) = delete;
+  OnTheFlyInt8Stage& operator=(const OnTheFlyInt8Stage&) = delete;
+
+  void init(std::size_t max_raw_bytes, std::size_t blk_bytes);
+  void upload_batch(std::span<const DevCopy> copies, cudaStream_t stream);
+  void quantize_matrix(const Safetensors& st, const std::string& w_key, int rows, int cols, std::byte* dst_codes,
+                       float* dst_scale, cudaStream_t compute_stream);
+  void finish(cudaStream_t compute_stream);
+
+  std::byte* blk_dev() const noexcept { return blk_dev_; }
+
+ private:
+  Arena arena_;
+  std::byte* raw_dev_[2] = {nullptr, nullptr};
+  std::byte* blk_dev_ = nullptr;
+  gpu::Stream copy_stream_;
+  gpu::Event h2d_done_[2];
+  gpu::Event compute_done_[2];
+  bool slot_busy_[2] = {false, false};
+  int next_slot_ = 0;
+  PinnedUploader uploader_;
+};
 
 namespace detail {
 

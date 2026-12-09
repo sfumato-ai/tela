@@ -3,6 +3,7 @@
 #include "core/cast.cuh"
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
 #include "kernels/common/philox.cuh"
 #include "kernels/common/reduce.cuh"
@@ -20,7 +21,7 @@ constexpr int k_unshuffle_cols = 3 * k_unshuffle * k_unshuffle;
 constexpr int k_flash_res_cols = 768;
 constexpr float k_bf16_tiny = 1.17549435e-38f;
 
-__device__ __forceinline__ float silu_f32(float v) { return v / (1.0f + expf(-v)); }
+__device__ __forceinline__ float silu_f32(float v) { return v / (1.0f + __expf(-v)); }
 
 __global__ void u8_to_lq_unshuffle8_kernel(const std::uint8_t* __restrict__ rgb_u8,
                                            __nv_bfloat16* __restrict__ out_rows, int frames, int h_in, int w_in,
@@ -139,6 +140,41 @@ __global__ void __launch_bounds__(k_threads)
   const auto* wr2 = reinterpret_cast<const __nv_bfloat162*>(weight);
   const float2* row_rope = rope ? (rope + std::size_t(row) * 64) : nullptr;
   __shared__ float smem[k_threads / 32];
+  __shared__ float2 s_rope[64];
+  if (row_rope != nullptr && tid < 64) s_rope[tid] = row_rope[tid];
+
+  if (pairs <= k_threads * 4) {
+    float2 vals[4];
+    float ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int p = tid + i * k_threads;
+      if (p < pairs) {
+        const float2 v = __bfloat1622float2(xr2[p]);
+        vals[i] = v;
+        ss = fmaf(v.x, v.x, fmaf(v.y, v.y, ss));
+      }
+    }
+    const float inv = rsqrtf(kernels::block_reduce_sum<k_threads>(ss, smem) / float(dim) + eps);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int p = tid + i * k_threads;
+      if (p < pairs) {
+        const float2 w = __bfloat1622float2(wr2[p]);
+        float y0 = vals[i].x * inv * w.x;
+        float y1 = vals[i].y * inv * w.y;
+        if (row_rope != nullptr) {
+          const float2 cs = s_rope[p & 63];
+          const float r0 = fmaf(y0, cs.x, -(y1 * cs.y));
+          const float r1 = fmaf(y0, cs.y, y1 * cs.x);
+          y0 = r0;
+          y1 = r1;
+        }
+        xr2[p] = __floats2bfloat162_rn(y0, y1);
+      }
+    }
+    return;
+  }
 
   float ss = 0.0f;
   for (int p = tid; p < pairs; p += k_threads) {
@@ -152,7 +188,7 @@ __global__ void __launch_bounds__(k_threads)
     float y0 = v.x * inv * w.x;
     float y1 = v.y * inv * w.y;
     if (row_rope != nullptr) {
-      const float2 cs = row_rope[p & 63];
+      const float2 cs = s_rope[p & 63];
       const float r0 = fmaf(y0, cs.x, -(y1 * cs.y));
       const float r1 = fmaf(y0, cs.y, y1 * cs.x);
       y0 = r0;
@@ -290,39 +326,55 @@ __global__ void __launch_bounds__(256)
     conv2d_3ch_s2_silu_c64_kernel(const __nv_bfloat16* __restrict__ x_hwc3, const __nv_bfloat16* __restrict__ w_ohwi,
                                   const float* __restrict__ bias_f32, __nv_bfloat16* __restrict__ out_hwc, int h_in,
                                   int w_in, int h_out, int w_out) {
-  __shared__ float s_patch[4][27];
+  __shared__ __nv_bfloat16 s_w[64][28];
+  __shared__ float s_b[64];
+  __shared__ float s_patch[4][28];
+
   const int co = int(threadIdx.x);
   const int ty = int(threadIdx.y);
-  const int pix = int(blockIdx.x) * 4 + ty;
-  const int total_pix = h_out * w_out;
-  const int oh = (pix < total_pix) ? (pix / w_out) : 0;
-  const int ow = (pix < total_pix) ? (pix - oh * w_out) : 0;
-
-  if (co < 27) {
-    float val = 0.0f;
-    if (pix < total_pix) {
-      const int c = co % 3;
-      const int tap = co / 3;
-      const int kh = tap / 3;
-      const int kw = tap - kh * 3;
-      const int ih = oh * 2 + kh - 1;
-      const int iw = ow * 2 + kw - 1;
-      if (ih >= 0 && ih < h_in && iw >= 0 && iw < w_in) {
-        val = __bfloat162float(x_hwc3[(std::size_t(ih) * w_in + iw) * 3 + c]);
-      }
-    }
-    s_patch[ty][co] = val;
+  const int tid = ty * 64 + co;
+  for (int idx = tid; idx < 64 * 27; idx += 256) {
+    const int o = idx / 27;
+    const int k = idx - o * 27;
+    s_w[o][k] = w_ohwi[idx];
   }
+  if (tid < 64) s_b[tid] = bias_f32[tid];
   __syncthreads();
-  if (pix >= total_pix) return;
 
-  const __nv_bfloat16* wr = w_ohwi + std::size_t(co) * 27;
-  float acc = bias_f32[co];
+  const int total_pix = h_out * w_out;
+  const int base_pix = int(blockIdx.x) * 16;
+  const float bias = s_b[co];
 #pragma unroll
-  for (int k = 0; k < 27; ++k) {
-    acc = fmaf(s_patch[ty][k], __bfloat162float(wr[k]), acc);
+  for (int grp = 0; grp < 4; ++grp) {
+    const int pix = base_pix + grp * 4 + ty;
+    if (co < 27) {
+      float val = 0.0f;
+      if (pix < total_pix) {
+        const int oh = pix / w_out;
+        const int ow = pix - oh * w_out;
+        const int c = co % 3;
+        const int tap = co / 3;
+        const int kh = tap / 3;
+        const int kw = tap - kh * 3;
+        const int ih = oh * 2 + kh - 1;
+        const int iw = ow * 2 + kw - 1;
+        if (ih >= 0 && ih < h_in && iw >= 0 && iw < w_in) {
+          val = __bfloat162float(x_hwc3[(std::size_t(ih) * w_in + iw) * 3 + c]);
+        }
+      }
+      s_patch[ty][co] = val;
+    }
+    __syncthreads();
+    if (pix < total_pix) {
+      float acc = bias;
+#pragma unroll
+      for (int k = 0; k < 27; ++k) {
+        acc = fmaf(s_patch[ty][k], __bfloat162float(s_w[co][k]), acc);
+      }
+      out_hwc[std::size_t(pix) * 64 + co] = __float2bfloat16_rn(silu_f32(acc));
+    }
+    __syncthreads();
   }
-  out_hwc[std::size_t(pix) * 64 + co] = __float2bfloat16_rn(silu_f32(acc));
 }
 
 __global__ void __launch_bounds__(k_threads)
@@ -367,15 +419,72 @@ __global__ void __launch_bounds__(k_threads)
   constexpr int k_warps_per_blk = k_threads / 32;
   const int warp = int(threadIdx.x) >> 5;
   const int lane = int(threadIdx.x) & 31;
-  const std::size_t wid = std::size_t(blockIdx.x) * k_warps_per_blk + warp;
-  if (wid >= std::size_t(rows) * heads) return;
+  const int row = int(blockIdx.x) * k_warps_per_blk + warp;
+  if (row >= rows) return;
 
-  const int row = int(wid / heads);
   const float2 cs = rope[std::size_t(row) * 32 + lane];
-  const auto* s2 = reinterpret_cast<const __nv_bfloat162*>(src + wid * 64);
-  auto* d2 = reinterpret_cast<__nv_bfloat162*>(dst + wid * 64);
-  const float2 v = __bfloat1622float2(s2[lane]);
-  d2[lane] = __floats2bfloat162_rn(fmaf(v.x, cs.x, -(v.y * cs.y)), fmaf(v.x, cs.y, v.y * cs.x));
+  const std::size_t base = std::size_t(row) * heads * 64;
+  for (int h = 0; h < heads; ++h) {
+    const auto* s2 = reinterpret_cast<const __nv_bfloat162*>(src + base + std::size_t(h) * 64);
+    auto* d2 = reinterpret_cast<__nv_bfloat162*>(dst + base + std::size_t(h) * 64);
+    const float2 v = __bfloat1622float2(s2[lane]);
+    d2[lane] = __floats2bfloat162_rn(fmaf(v.x, cs.x, -(v.y * cs.y)), fmaf(v.x, cs.y, v.y * cs.x));
+  }
+}
+
+__global__ void __launch_bounds__(128, 4)
+    qkv_rope_norm_hd64_kernel(const __nv_bfloat16* __restrict__ qkv_in, const __nv_bfloat16* __restrict__ key_norm,
+                              const __nv_bfloat16* __restrict__ val_norm, const float2* __restrict__ rope,
+                              __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* __restrict__ k_raw_out,
+                              __nv_bfloat16* __restrict__ k_rot_out, __nv_bfloat16* __restrict__ v_out, int q_heads,
+                              int kv_heads, float eps) {
+  const int row = int(blockIdx.x);
+  const int warp = int(threadIdx.x) >> 5;
+  const int lane = int(threadIdx.x) & 31;
+
+  const int q_dim = q_heads * 64;
+  const int kv_dim = kv_heads * 64;
+  const int qkv_stride = q_dim + 2 * kv_dim;
+  const __nv_bfloat16* row_in = qkv_in + std::size_t(row) * qkv_stride;
+
+  const float2 cs = rope[std::size_t(row) * 32 + lane];
+  const float2 kw = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(key_norm)[lane]);
+  const float2 vw = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(val_norm)[lane]);
+
+  __nv_bfloat16* q_row = q_out + std::size_t(row) * q_dim;
+  for (int h = warp; h < q_heads; h += 4) {
+    const auto* s2 = reinterpret_cast<const __nv_bfloat162*>(row_in + h * 64);
+    auto* d2 = reinterpret_cast<__nv_bfloat162*>(q_row + h * 64);
+    const float2 v = __bfloat1622float2(s2[lane]);
+    d2[lane] = __floats2bfloat162_rn(fmaf(v.x, cs.x, -(v.y * cs.y)), fmaf(v.x, cs.y, v.y * cs.x));
+  }
+
+  const __nv_bfloat16* k_in = row_in + q_dim;
+  const __nv_bfloat16* v_in = k_in + kv_dim;
+  __nv_bfloat16* k_raw_row = k_raw_out ? (k_raw_out + std::size_t(row) * kv_dim) : nullptr;
+  __nv_bfloat16* k_rot_row = k_rot_out + std::size_t(row) * kv_dim;
+  __nv_bfloat16* v_row = v_out + std::size_t(row) * kv_dim;
+
+  for (int h = warp; h < kv_heads; h += 4) {
+    const auto* ks2 = reinterpret_cast<const __nv_bfloat162*>(k_in + h * 64);
+    const float2 kv = __bfloat1622float2(ks2[lane]);
+    const float kss = kernels::warp_reduce_sum(kv.x * kv.x + kv.y * kv.y);
+    const float kinv = rsqrtf(kss * (1.0f / 64.0f) + eps);
+    const __nv_bfloat162 knorm = __floats2bfloat162_rn(kv.x * kinv * kw.x, kv.y * kinv * kw.y);
+    if (k_raw_row != nullptr) {
+      reinterpret_cast<__nv_bfloat162*>(k_raw_row + h * 64)[lane] = knorm;
+    }
+    const float2 kn = __bfloat1622float2(knorm);
+    reinterpret_cast<__nv_bfloat162*>(k_rot_row + h * 64)[lane] =
+        __floats2bfloat162_rn(fmaf(kn.x, cs.x, -(kn.y * cs.y)), fmaf(kn.x, cs.y, kn.y * cs.x));
+
+    const auto* vs2 = reinterpret_cast<const __nv_bfloat162*>(v_in + h * 64);
+    const float2 vv = __bfloat1622float2(vs2[lane]);
+    const float vss = kernels::warp_reduce_sum(vv.x * vv.x + vv.y * vv.y);
+    const float vinv = rsqrtf(vss * (1.0f / 64.0f) + eps);
+    reinterpret_cast<__nv_bfloat162*>(v_row + h * 64)[lane] =
+        __floats2bfloat162_rn(vv.x * vinv * vw.x, vv.y * vinv * vw.y);
+  }
 }
 
 __global__ void __launch_bounds__(k_threads)
@@ -461,16 +570,58 @@ __device__ __forceinline__ void eval_bicubic_x2_pixel(const __nv_bfloat16* __res
   out_rgb[2] = acc[2];
 }
 
-__global__ void fused_residual_bicubic_x2_u8_kernel(const __nv_bfloat16* __restrict__ res_tokens,
-                                                    const __nv_bfloat16* __restrict__ lr_padded,
-                                                    std::uint8_t* __restrict__ out_rgb_u8, int h_lat, int w_lat,
-                                                    int out_h, int out_w, float detail) {
-  const int x = int(blockIdx.x) * 16 + int(threadIdx.x);
-  const int y = int(blockIdx.y) * 16 + int(threadIdx.y);
+__global__ void __launch_bounds__(256)
+    fused_residual_bicubic_x2_u8_kernel(const __nv_bfloat16* __restrict__ res_tokens,
+                                        const __nv_bfloat16* __restrict__ lr_padded,
+                                        std::uint8_t* __restrict__ out_rgb_u8, int h_lat, int w_lat, int out_h,
+                                        int out_w, float detail) {
+  __shared__ float s_lr[12][12][3];
+  const int h_lq = h_lat * 8;
+  const int w_lq = w_lat * 8;
+  const int tile_x0 = int(blockIdx.x) * 16;
+  const int tile_y0 = int(blockIdx.y) * 16;
+  const int kx_base = (tile_x0 >> 1) - 2;
+  const int ky_base = (tile_y0 >> 1) - 2;
+  const int tid = int(threadIdx.y) * 16 + int(threadIdx.x);
+  if (tid < 144) {
+    const int sy_l = tid / 12;
+    const int sx_l = tid - sy_l * 12;
+    const int sy = min(max(ky_base + sy_l, 0), h_lq - 1);
+    const int sx = min(max(kx_base + sx_l, 0), w_lq - 1);
+    const __nv_bfloat16* px = lr_padded + (std::size_t(sy) * w_lq + sx) * 3;
+    s_lr[sy_l][sx_l][0] = __bfloat162float(px[0]);
+    s_lr[sy_l][sx_l][1] = __bfloat162float(px[1]);
+    s_lr[sy_l][sx_l][2] = __bfloat162float(px[2]);
+  }
+  __syncthreads();
+
+  const int x = tile_x0 + int(threadIdx.x);
+  const int y = tile_y0 + int(threadIdx.y);
   if (x >= out_w || y >= out_h) return;
 
-  float rgb[3];
-  eval_bicubic_x2_pixel(lr_padded, h_lat * 8, w_lat * 8, y, x, rgb);
+  constexpr float k_w_even[4] = {-9.0f / 256.0f, 67.0f / 256.0f, 225.0f / 256.0f, -27.0f / 256.0f};
+  constexpr float k_w_odd[4] = {-27.0f / 256.0f, 225.0f / 256.0f, 67.0f / 256.0f, -9.0f / 256.0f};
+  const bool y_odd = (y & 1) != 0;
+  const bool x_odd = (x & 1) != 0;
+  const int ly0 = ((int(threadIdx.y) >> 1) + (y_odd ? 1 : 0));
+  const int lx0 = ((int(threadIdx.x) >> 1) + (x_odd ? 1 : 0));
+
+  float rgb[3] = {0.0f, 0.0f, 0.0f};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float wy = y_odd ? k_w_odd[i] : k_w_even[i];
+    float row_acc[3] = {0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float wx = x_odd ? k_w_odd[j] : k_w_even[j];
+      row_acc[0] = fmaf(s_lr[ly0 + i][lx0 + j][0], wx, row_acc[0]);
+      row_acc[1] = fmaf(s_lr[ly0 + i][lx0 + j][1], wx, row_acc[1]);
+      row_acc[2] = fmaf(s_lr[ly0 + i][lx0 + j][2], wx, row_acc[2]);
+    }
+    rgb[0] = fmaf(row_acc[0], wy, rgb[0]);
+    rgb[1] = fmaf(row_acc[1], wy, rgb[1]);
+    rgb[2] = fmaf(row_acc[2], wy, rgb[2]);
+  }
 
   if (detail != 0.0f && res_tokens != nullptr) {
     const int ly = y >> 4;
@@ -641,7 +792,7 @@ void conv2d_3ch_s2_silu(const __nv_bfloat16* x_hwc3, const __nv_bfloat16* w_ohwi
   const int w_out = w_in >> 1;
   const int total_pix = h_out * w_out;
   const dim3 block(64, 4);
-  const unsigned grid = static_cast<unsigned>((total_pix + 3) / 4);
+  const unsigned grid = static_cast<unsigned>((total_pix + 15) / 16);
   conv2d_3ch_s2_silu_c64_kernel<<<grid, block, 0, stream>>>(x_hwc3, w_ohwi, bias_f32, out_hwc, h_in, w_in, h_out,
                                                             w_out);
   CUDA_CHECK(cudaGetLastError());
@@ -660,8 +811,8 @@ void apply_rope_hd64(const __nv_bfloat16* src, const float2* rope, __nv_bfloat16
                      cudaStream_t stream) {
   H3_CHECK(src && rope && dst && rows > 0 && heads > 0, "relayvsr::apply_rope_hd64: invalid args");
   constexpr int k_warps_per_blk = k_threads / 32;
-  const std::size_t total = std::size_t(rows) * heads;
-  apply_rope_hd64_kernel<<<blocks_for(total, k_warps_per_blk), k_threads, 0, stream>>>(src, rope, dst, rows, heads);
+  apply_rope_hd64_kernel<<<blocks_for(static_cast<std::size_t>(rows), k_warps_per_blk), k_threads, 0, stream>>>(
+      src, rope, dst, rows, heads);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -682,6 +833,17 @@ void rmsnorm_hd64_and_rope(const __nv_bfloat16* src, const __nv_bfloat16* weight
   const std::size_t total = std::size_t(rows) * heads;
   rmsnorm_hd64_and_rope_kernel<<<blocks_for(total, k_warps_per_blk), k_threads, 0, stream>>>(
       src, weight, rope, dst_raw, dst_rot, rows, heads, eps);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void qkv_rope_norm_hd64(const __nv_bfloat16* qkv_in, const __nv_bfloat16* key_norm, const __nv_bfloat16* val_norm,
+                        const float2* rope, __nv_bfloat16* q_out, __nv_bfloat16* k_raw_out, __nv_bfloat16* k_rot_out,
+                        __nv_bfloat16* v_out, int rows, int q_heads, int kv_heads, float eps, cudaStream_t stream) {
+  H3_CHECK(qkv_in && key_norm && val_norm && rope && q_out && k_rot_out && v_out && rows > 0 && q_heads > 0 &&
+               kv_heads > 0,
+           "relayvsr::qkv_rope_norm_hd64: invalid args");
+  qkv_rope_norm_hd64_kernel<<<static_cast<unsigned>(rows), 128, 0, stream>>>(
+      qkv_in, key_norm, val_norm, rope, q_out, k_raw_out, k_rot_out, v_out, q_heads, kv_heads, eps);
   CUDA_CHECK(cudaGetLastError());
 }
 

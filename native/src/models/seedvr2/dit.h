@@ -63,7 +63,7 @@ struct BlockLayout {
   bool last_vid_only = false;
   bool needs_f16_cast = false;
   int f16_range_count = 0;
-  std::array<F16Range, 8> f16_ranges{};
+  std::array<F16Range, 12> f16_ranges{};
   BranchOffsets vid{};
   BranchOffsets txt{};
 };

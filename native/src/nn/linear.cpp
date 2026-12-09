@@ -195,6 +195,10 @@ void finish_linear_out(const Linear& lin, Ctx& c, OutMode out_mode, const linear
     emit_post(post, post_ctx, post_begin, post_end, global_r0, n, {}, &cg, plain, in_kind, c.stream);
     return;
   }
+  if (out_mode == OutMode::add_h && lin.format == linear::Format::bf16 && !lin.has_branch() && post == nullptr) {
+    linear::bf16::multiply_add(coded, lin.w, h_out.slice(global_r0, n).data, c.stream);
+    return;
+  }
   Tensor<__nv_bfloat16> dst = (out_mode == OutMode::write_y) ? y_out.slice(local, n) : y_tmp;
   linear::multiply(lin.format, lin.path, coded, lin.w, dst.data, c.stream);
   run_branch(dst, nullptr);

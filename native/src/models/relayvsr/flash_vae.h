@@ -22,11 +22,8 @@ namespace h3::models::relayvsr {
 struct FlashBlockWeights {
   const __nv_bfloat16* attn_norm = nullptr;
   const __nv_bfloat16* ffn_norm = nullptr;
-  nn::Linear query{};
-  nn::Linear key{};
-  nn::Linear value{};
-  nn::Linear cond_key{};
-  nn::Linear cond_value{};
+  nn::Linear qkv{};
+  nn::Linear cond_qkv{};
   const __nv_bfloat16* key_norm = nullptr;
   const __nv_bfloat16* value_norm = nullptr;
   nn::Linear output{};

@@ -3,7 +3,11 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "core/math.h"
+#include "core/os.h"
 #include "core/perf.h"
+#include "core/pinned_uploader.h"
+#include "core/ring.h"
 #include "kernels/attn/window2d.h"
 #include "kernels/conv/conv3d_bf16.h"
 #include "kernels/norm/norm.h"
@@ -20,6 +24,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -60,89 +65,151 @@ void RelayFlashVae::load(const Safetensors& st, int expected_upscale_factor, cud
   const int d = cfg_.dim;
   const int kv_dim = cfg_.kv_groups * cfg_.head_dim;
 
-  auto pack = [&](Bump& b, std::byte* host_base) {
-    auto hptr = [&](auto* dev) {
-      return host_base ? reinterpret_cast<decltype(dev)>(
-                             host_base + static_cast<std::size_t>(reinterpret_cast<const std::byte*>(dev) - b.base))
-                       : nullptr;
-    };
-    auto alloc_bf16 = [&](const std::string& key, std::size_t elems) -> __nv_bfloat16* {
-      auto* dev = b.alloc<__nv_bfloat16>(elems);
-      if (host_base) read_into(st, key, hptr(dev), elems);
-      return dev;
-    };
-    auto alloc_f32 = [&](const std::string& key, std::size_t elems) -> float* {
-      auto* dev = b.alloc<float>(elems);
-      if (host_base) read_into(st, key, hptr(dev), elems);
-      return dev;
-    };
-    auto alloc_conv3x3 = [&](const std::string& key, int c_out, int c_in) -> __nv_bfloat16* {
-      const std::size_t elems = std::size_t(c_out) * c_in * 9;
-      auto* dev = b.alloc<__nv_bfloat16>(elems);
-      if (host_base) {
-        std::vector<__nv_bfloat16> oihw(elems);
-        read_into(st, key, oihw.data(), elems);
-        transpose_conv2d_oihw_to_ohwi(oihw.data(), hptr(dev), c_out, c_in, 3, 3);
-      }
-      return dev;
-    };
-    auto make_lin = [&](const std::string& stem, int rows, int cols, bool with_bias) -> nn::Linear {
+  auto layout = [&](Bump& b) {
+    auto alloc_bf16 = [&](std::size_t elems) -> __nv_bfloat16* { return b.alloc<__nv_bfloat16>(elems); };
+    auto alloc_f32 = [&](std::size_t elems) -> float* { return b.alloc<float>(elems); };
+    auto make_lin = [&](int rows, int cols, bool with_bias) -> nn::Linear {
       nn::Linear l{};
       l.format = linear::Format::bf16;
-      l.w.codes = alloc_bf16(stem + ".weight", std::size_t(rows) * cols);
-      if (with_bias) l.w.bias = alloc_bf16(stem + ".bias", static_cast<std::size_t>(rows));
+      l.w.codes = alloc_bf16(std::size_t(rows) * cols);
+      if (with_bias) l.w.bias = alloc_bf16(static_cast<std::size_t>(rows));
       l.w.rows = rows;
       l.w.cols = cols;
       l.chunk_rows = 8192;
       return l;
     };
 
-    w_.lr_conv0_w = alloc_conv3x3("lr_encoder.layers.0.weight", 64, 3);
-    w_.lr_conv0_b = alloc_f32("lr_encoder.layers.0.bias", 64);
-    w_.lr_conv2_w = alloc_conv3x3("lr_encoder.layers.2.weight", 128, 64);
-    w_.lr_conv2_b = alloc_f32("lr_encoder.layers.2.bias", 128);
-    w_.lr_conv4_w = alloc_conv3x3("lr_encoder.layers.4.weight", 128, 128);
-    w_.lr_conv4_b = alloc_f32("lr_encoder.layers.4.bias", 128);
-    w_.lr_conv6 = make_lin("lr_encoder.layers.6", d, 128, true);
-    w_.lr_norm = alloc_bf16("lr_encoder.norm.weight", static_cast<std::size_t>(d));
+    w_.lr_conv0_w = alloc_bf16(std::size_t(64) * 3 * 9);
+    w_.lr_conv0_b = alloc_f32(64);
+    w_.lr_conv2_w = alloc_bf16(std::size_t(128) * 64 * 9);
+    w_.lr_conv2_b = alloc_f32(128);
+    w_.lr_conv4_w = alloc_bf16(std::size_t(128) * 128 * 9);
+    w_.lr_conv4_b = alloc_f32(128);
+    w_.lr_conv6 = make_lin(d, 128, true);
+    w_.lr_norm = alloc_bf16(static_cast<std::size_t>(d));
 
-    w_.cond_proj = make_lin("condition_encoder.projection", d, cfg_.latent_channels, true);
-    w_.cond_norm = alloc_bf16("condition_encoder.norm.weight", static_cast<std::size_t>(d));
-    w_.video_type_embed = alloc_bf16("video_type_embedding", static_cast<std::size_t>(d));
-    w_.cond_type_embed = alloc_bf16("condition_type_embedding", static_cast<std::size_t>(d));
+    w_.cond_proj = make_lin(d, cfg_.latent_channels, true);
+    w_.cond_norm = alloc_bf16(static_cast<std::size_t>(d));
+    w_.video_type_embed = alloc_bf16(static_cast<std::size_t>(d));
+    w_.cond_type_embed = alloc_bf16(static_cast<std::size_t>(d));
 
-    w_.spatial_head = make_lin("spatial_head.0", cfg_.spatial_head_dim, d, true);
-    w_.residual_proj = make_lin("residual_projection", k_flash_residual_channels, cfg_.spatial_head_dim, true);
+    w_.spatial_head = make_lin(cfg_.spatial_head_dim, d, true);
+    w_.residual_proj = make_lin(k_flash_residual_channels, cfg_.spatial_head_dim, true);
 
+    const int qkv_rows = d + 2 * kv_dim;
     w_.blocks.resize(static_cast<std::size_t>(cfg_.depth));
     for (int i = 0; i < cfg_.depth; ++i) {
-      const std::string bp = "backbone.blocks." + std::to_string(i) + ".";
       FlashBlockWeights& blk = w_.blocks[static_cast<std::size_t>(i)];
-      blk.attn_norm = alloc_bf16(bp + "attention_norm.weight", static_cast<std::size_t>(d));
-      blk.ffn_norm = alloc_bf16(bp + "feed_forward_norm.weight", static_cast<std::size_t>(d));
-      blk.query = make_lin(bp + "attention.query", d, d, true);
-      blk.key = make_lin(bp + "attention.key", kv_dim, d, true);
-      blk.value = make_lin(bp + "attention.value", kv_dim, d, true);
-      blk.cond_key = make_lin(bp + "attention.condition_key", kv_dim, d, true);
-      blk.cond_value = make_lin(bp + "attention.condition_value", kv_dim, d, true);
-      blk.key_norm = alloc_bf16(bp + "attention.key_norm.weight", static_cast<std::size_t>(cfg_.head_dim));
-      blk.value_norm = alloc_bf16(bp + "attention.value_norm.weight", static_cast<std::size_t>(cfg_.head_dim));
-      blk.output = make_lin(bp + "attention.output", d, d, true);
-      blk.gate_up = make_lin(bp + "feed_forward.gate_up_proj", 2 * cfg_.hidden_dim, d, false);
-      blk.down = make_lin(bp + "feed_forward.down", d, cfg_.hidden_dim, false);
+      blk.attn_norm = alloc_bf16(static_cast<std::size_t>(d));
+      blk.ffn_norm = alloc_bf16(static_cast<std::size_t>(d));
+      blk.qkv = make_lin(qkv_rows, d, true);
+      blk.cond_qkv = make_lin(qkv_rows, d, true);
+      blk.key_norm = alloc_bf16(static_cast<std::size_t>(cfg_.head_dim));
+      blk.value_norm = alloc_bf16(static_cast<std::size_t>(cfg_.head_dim));
+      blk.output = make_lin(d, d, true);
+      blk.gate_up = make_lin(2 * cfg_.hidden_dim, d, false);
+      blk.down = make_lin(d, cfg_.hidden_dim, false);
     }
   };
 
   Bump m{};
-  pack(m, nullptr);
+  layout(m);
   const std::size_t bytes = m.bytes();
   weights_arena_.resize(bytes);
   std::vector<std::byte> host(bytes);
   Bump real = Bump::over(weights_arena_.at(0), bytes);
-  pack(real, host.data());
+  layout(real);
+  auto hptr = [&](const void* dev) -> std::byte* {
+    return host.data() + static_cast<std::size_t>(reinterpret_cast<const std::byte*>(dev) -
+                                                  reinterpret_cast<const std::byte*>(weights_arena_.at(0)));
+  };
+  auto fill_bf16 = [&](const std::string& key, const __nv_bfloat16* dev, std::size_t elems) {
+    read_into(st, key, reinterpret_cast<__nv_bfloat16*>(hptr(dev)), elems);
+  };
+  auto fill_f32 = [&](const std::string& key, const float* dev, std::size_t elems) {
+    read_into(st, key, reinterpret_cast<float*>(hptr(dev)), elems);
+  };
+  auto fill_conv3x3 = [&](const std::string& key, const __nv_bfloat16* dev, int c_out, int c_in) {
+    const std::size_t elems = std::size_t(c_out) * c_in * 9;
+    std::vector<__nv_bfloat16> oihw(elems);
+    read_into(st, key, oihw.data(), elems);
+    transpose_conv2d_oihw_to_ohwi(oihw.data(), reinterpret_cast<__nv_bfloat16*>(hptr(dev)), c_out, c_in, 3, 3);
+  };
+  auto fill_lin = [&](const std::string& stem, const nn::Linear& l, bool with_bias) {
+    read_into(st, stem + ".weight", reinterpret_cast<__nv_bfloat16*>(hptr(l.w.codes)),
+              std::size_t(l.w.rows) * l.w.cols);
+    if (with_bias) {
+      read_into(st, stem + ".bias", reinterpret_cast<__nv_bfloat16*>(hptr(l.w.bias)),
+                static_cast<std::size_t>(l.w.rows));
+    }
+  };
+  auto fill_qkv = [&](const std::string& q_stem, const std::string& k_stem, const std::string& v_stem,
+                      const nn::Linear& l) {
+    auto* wh = reinterpret_cast<__nv_bfloat16*>(hptr(l.w.codes));
+    auto* bh = reinterpret_cast<__nv_bfloat16*>(hptr(l.w.bias));
+    read_into(st, q_stem + ".weight", wh, std::size_t(d) * d);
+    read_into(st, k_stem + ".weight", wh + std::size_t(d) * d, std::size_t(kv_dim) * d);
+    read_into(st, v_stem + ".weight", wh + std::size_t(d + kv_dim) * d, std::size_t(kv_dim) * d);
+    read_into(st, q_stem + ".bias", bh, static_cast<std::size_t>(d));
+    read_into(st, k_stem + ".bias", bh + d, static_cast<std::size_t>(kv_dim));
+    read_into(st, v_stem + ".bias", bh + d + kv_dim, static_cast<std::size_t>(kv_dim));
+  };
+
+  fill_conv3x3("lr_encoder.layers.0.weight", w_.lr_conv0_w, 64, 3);
+  fill_f32("lr_encoder.layers.0.bias", w_.lr_conv0_b, 64);
+  fill_conv3x3("lr_encoder.layers.2.weight", w_.lr_conv2_w, 128, 64);
+  fill_f32("lr_encoder.layers.2.bias", w_.lr_conv2_b, 128);
+  fill_conv3x3("lr_encoder.layers.4.weight", w_.lr_conv4_w, 128, 128);
+  fill_f32("lr_encoder.layers.4.bias", w_.lr_conv4_b, 128);
+  fill_lin("lr_encoder.layers.6", w_.lr_conv6, true);
+  fill_bf16("lr_encoder.norm.weight", w_.lr_norm, static_cast<std::size_t>(d));
+  fill_lin("condition_encoder.projection", w_.cond_proj, true);
+  fill_bf16("condition_encoder.norm.weight", w_.cond_norm, static_cast<std::size_t>(d));
+  fill_bf16("video_type_embedding", w_.video_type_embed, static_cast<std::size_t>(d));
+  fill_bf16("condition_type_embedding", w_.cond_type_embed, static_cast<std::size_t>(d));
+  fill_lin("spatial_head.0", w_.spatial_head, true);
+  fill_lin("residual_projection", w_.residual_proj, true);
+
+  const int n_threads = std::min(cfg_.depth, std::min(8, std::max(1, int(std::thread::hardware_concurrency()))));
+  std::exception_ptr first_err;
+  std::atomic<bool> failed{false};
+  auto load_range = [&](int begin, int end) {
+    try {
+      for (int i = begin; i < end; ++i) {
+        const std::string bp = "backbone.blocks." + std::to_string(i) + ".";
+        const FlashBlockWeights& blk = w_.blocks[static_cast<std::size_t>(i)];
+        fill_bf16(bp + "attention_norm.weight", blk.attn_norm, static_cast<std::size_t>(d));
+        fill_bf16(bp + "feed_forward_norm.weight", blk.ffn_norm, static_cast<std::size_t>(d));
+        fill_qkv(bp + "attention.query", bp + "attention.key", bp + "attention.value", blk.qkv);
+        fill_qkv(bp + "attention.query", bp + "attention.condition_key", bp + "attention.condition_value", blk.cond_qkv);
+        fill_bf16(bp + "attention.key_norm.weight", blk.key_norm, static_cast<std::size_t>(cfg_.head_dim));
+        fill_bf16(bp + "attention.value_norm.weight", blk.value_norm, static_cast<std::size_t>(cfg_.head_dim));
+        fill_lin(bp + "attention.output", blk.output, true);
+        fill_lin(bp + "feed_forward.gate_up_proj", blk.gate_up, false);
+        fill_lin(bp + "feed_forward.down", blk.down, false);
+      }
+    } catch (...) {
+      if (!failed.exchange(true)) first_err = std::current_exception();
+    }
+  };
+  if (n_threads <= 1) {
+    load_range(0, cfg_.depth);
+  } else {
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<std::size_t>(n_threads));
+    const int chunk = (cfg_.depth + n_threads - 1) / n_threads;
+    for (int t = 0; t < n_threads; ++t) {
+      const int begin = t * chunk;
+      const int end = std::min(cfg_.depth, begin + chunk);
+      if (begin < end) workers.emplace_back(load_range, begin, end);
+    }
+    for (std::thread& w : workers) w.join();
+  }
+  if (first_err) std::rethrow_exception(first_err);
   {
-    gpu::StreamSyncGuard sg(stream);
-    CUDA_CHECK(cudaMemcpyAsync(weights_arena_.at(0), host.data(), host.size(), cudaMemcpyHostToDevice, stream));
+    PinnedUploader uploader("relayvsr_flash_vae_upload");
+    PinnedUploader::DrainGuard drain(uploader);
+    uploader.upload(weights_arena_.at(0), host.data(), host.size(), stream);
   }
   loaded_ = true;
 }
@@ -261,20 +328,15 @@ void RelayFlashVae::run_cond_block(nn::Ctx& ctx, int blk_idx, nn::Tensor<__nv_bf
     auto u = ctx.alloc<__nv_bfloat16>(rows, d);
     nn::RmsNorm<__nv_bfloat16>{blk.attn_norm, cfg_.eps}.forward(ctx, x, u);
 
+    auto qkv = ctx.alloc<__nv_bfloat16>(rows, d + 2 * kv_dim);
+    blk.cond_qkv.forward(ctx, u, qkv);
     auto q = ctx.alloc<__nv_bfloat16>(rows, d);
-    auto k_tmp = ctx.alloc<__nv_bfloat16>(rows, kv_dim);
-    auto v_tmp = ctx.alloc<__nv_bfloat16>(rows, kv_dim);
-    blk.query.forward(ctx, u, q);
-    blk.cond_key.forward(ctx, u, k_tmp);
-    blk.cond_value.forward(ctx, u, v_tmp);
 
     __nv_bfloat16* k_dst = cond_slots_[cond_slot].k[static_cast<std::size_t>(blk_idx)];
     __nv_bfloat16* v_dst = cond_slots_[cond_slot].v[static_cast<std::size_t>(blk_idx)];
     if (!ctx.is_measuring()) {
-      ops::apply_rope_hd64(q.data, freqs_curr_dev_, q.data, rows, cfg_.num_heads, ctx.stream);
-      ops::rmsnorm_hd64_and_rope(k_tmp.data, blk.key_norm, freqs_curr_dev_, nullptr, k_dst, rows, cfg_.kv_groups,
-                                 cfg_.eps, ctx.stream);
-      ops::rmsnorm_hd64(v_tmp.data, blk.value_norm, v_dst, rows, cfg_.kv_groups, cfg_.eps, ctx.stream);
+      ops::qkv_rope_norm_hd64(qkv.data, blk.key_norm, blk.value_norm, freqs_curr_dev_, q.data, nullptr, k_dst, v_dst,
+                              rows, cfg_.num_heads, cfg_.kv_groups, cfg_.eps, ctx.stream);
     }
 
     auto y = ctx.alloc<__nv_bfloat16>(rows, d);
@@ -292,9 +354,8 @@ void RelayFlashVae::run_cond_block(nn::Ctx& ctx, int blk_idx, nn::Tensor<__nv_bf
       wa.num_planes = 1;
       wa.planes[0] = {k_dst, v_dst, cfg_.cond_win_h, cfg_.cond_win_w};
       attn::window2d::attend(wa, ctx.stream);
+      linear::bf16::multiply_add({y.data, nullptr, rows, d}, blk.output.w, x.data, ctx.stream);
     }
-    blk.output.forward(ctx, y, u);
-    nn::add_inplace(ctx, x, u);
   }
 
   const nn::Mlp mlp{blk.gate_up, blk.down, nn::Activation::swiglu, 8192, 0, false};
@@ -316,24 +377,18 @@ void RelayFlashVae::run_video_block(nn::Ctx& ctx, int blk_idx, nn::Tensor<__nv_b
     auto u = ctx.alloc<__nv_bfloat16>(rows, d);
     nn::RmsNorm<__nv_bfloat16>{blk.attn_norm, cfg_.eps}.forward(ctx, x, u);
 
+    auto qkv = ctx.alloc<__nv_bfloat16>(rows, d + 2 * kv_dim);
+    blk.qkv.forward(ctx, u, qkv);
     auto q = ctx.alloc<__nv_bfloat16>(rows, d);
-    auto k_tmp = ctx.alloc<__nv_bfloat16>(rows, kv_dim);
-    auto v_tmp = ctx.alloc<__nv_bfloat16>(rows, kv_dim);
     auto k_curr_rot = ctx.alloc<__nv_bfloat16>(rows, kv_dim);
     nn::Tensor<__nv_bfloat16> k_past_rot{};
     if (has_past) k_past_rot = ctx.alloc<__nv_bfloat16>(rows, kv_dim);
 
-    blk.query.forward(ctx, u, q);
-    blk.key.forward(ctx, u, k_tmp);
-    blk.value.forward(ctx, u, v_tmp);
-
     __nv_bfloat16* k_raw_dst = hist_slots_[hist_out_slot].k[li];
     __nv_bfloat16* v_dst = hist_slots_[hist_out_slot].v[li];
     if (!ctx.is_measuring()) {
-      ops::apply_rope_hd64(q.data, freqs_curr_dev_, q.data, rows, cfg_.num_heads, ctx.stream);
-      ops::rmsnorm_hd64_and_rope(k_tmp.data, blk.key_norm, freqs_curr_dev_, k_raw_dst, k_curr_rot.data, rows,
-                                 cfg_.kv_groups, cfg_.eps, ctx.stream);
-      ops::rmsnorm_hd64(v_tmp.data, blk.value_norm, v_dst, rows, cfg_.kv_groups, cfg_.eps, ctx.stream);
+      ops::qkv_rope_norm_hd64(qkv.data, blk.key_norm, blk.value_norm, freqs_curr_dev_, q.data, k_raw_dst,
+                              k_curr_rot.data, v_dst, rows, cfg_.num_heads, cfg_.kv_groups, cfg_.eps, ctx.stream);
       if (has_past) {
         ops::apply_rope_hd64(hist_slots_[hist_in_slot].k[li], freqs_past_dev_, k_past_rot.data, rows, cfg_.kv_groups,
                              ctx.stream);
@@ -363,10 +418,8 @@ void RelayFlashVae::run_video_block(nn::Ctx& ctx, int blk_idx, nn::Tensor<__nv_b
       wa.planes[np++] = {k_curr_rot.data, v_dst, cfg_.vid_win_h, cfg_.vid_win_w};
       wa.num_planes = np;
       attn::window2d::attend(wa, ctx.stream);
+      linear::bf16::multiply_add({y.data, nullptr, rows, d}, blk.output.w, x.data, ctx.stream);
     }
-
-    blk.output.forward(ctx, y, u);
-    nn::add_inplace(ctx, x, u);
   }
 
   const nn::Mlp mlp{blk.gate_up, blk.down, nn::Activation::swiglu, 8192, 0, false};
@@ -512,8 +565,62 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, const std::uint8_t
   const bool want_graph = (stream != nullptr) && (graph_mode != plan::CudaGraph::off) && !need_f32 && (frames > 1);
   const std::uint32_t detail_bits = std::bit_cast<std::uint32_t>(detail);
 
+  const bool async_u8 = (out_rgb_u8_host != nullptr && !need_f32 && frames > 1);
+  const std::size_t in_stride = round_up(in_frame_bytes, std::size_t(256));
+  const std::size_t out_stride = round_up(out_frame_bytes, std::size_t(256));
+  const std::size_t stage_bytes = async_u8 ? (2 * (in_stride + out_stride)) : 0u;
+  const std::size_t pin_headroom = os::host_pin_headroom_bytes();
+  std::unique_ptr<Pinned> host_stage;
+  gpu::Stream copy_stream;
+  gpu::Event in_consumed[2];
+  gpu::Event out_ready[2];
+  gpu::Event d2h_done[2];
+  bool in_busy[2] = {false, false};
+  bool d2h_busy[2] = {false, false};
+  int pending_frame[2] = {-1, -1};
+  std::uint8_t* in_pin[2] = {nullptr, nullptr};
+  std::uint8_t* out_pin[2] = {nullptr, nullptr};
+  if (async_u8) {
+    host_stage = (os::host_mem_available_bytes() >= stage_bytes + pin_headroom)
+                     ? std::make_unique<Pinned>(stage_bytes, pin_headroom)
+                     : Pinned::unpinned(stage_bytes);
+    auto* base = reinterpret_cast<std::uint8_t*>(host_stage->data());
+    in_pin[0] = base;
+    in_pin[1] = base + in_stride;
+    out_pin[0] = base + 2 * in_stride;
+    out_pin[1] = base + 2 * in_stride + out_stride;
+    copy_stream = gpu::Stream::create(cudaStreamNonBlocking);
+    for (int s = 0; s < 2; ++s) {
+      in_consumed[s] = gpu::Event::create(cudaEventDisableTiming);
+      out_ready[s] = gpu::Event::create(cudaEventDisableTiming);
+      d2h_done[s] = gpu::Event::create(cudaEventDisableTiming);
+    }
+  }
+  struct AsyncDrainGuard {
+    gpu::Stream* cs;
+    cudaStream_t compute;
+    ~AsyncDrainGuard() noexcept {
+      if (cs && *cs) {
+        gpu::drain_teardown(*cs);
+        gpu::drain_teardown(compute);
+      }
+    }
+  } async_guard{async_u8 ? &copy_stream : nullptr, stream};
+
   int done_frames = 0;
   int out_buf_idx = 0;
+  int in_buf_idx = 0;
+
+  auto retire_d2h_slot = [&](int slot) {
+    if (!d2h_busy[slot]) return;
+    d2h_done[slot].sync();
+    d2h_busy[slot] = false;
+    const int pf = pending_frame[slot];
+    pending_frame[slot] = -1;
+    std::memcpy(out_rgb_u8_host + std::size_t(pf) * out_frame_bytes, out_pin[slot], out_frame_bytes);
+    ++done_frames;
+    if (on_frame) on_frame(on_frame_ctx, done_frames, frames);
+  };
 
   for (int win = 0; win < num_windows; ++win) {
     check_cancelled();
@@ -532,12 +639,29 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, const std::uint8_t
       check_cancelled();
       const bool emit = (win == 0) || (f > first);
       const std::uint8_t* src_u8 = lr_rgb_u8_host + std::size_t(f) * in_frame_bytes;
-      {
-        gpu::StreamSyncGuard sg(stream);
-        CUDA_CHECK(cudaMemcpyAsync(u8_in_dev_, src_u8, in_frame_bytes, cudaMemcpyHostToDevice, stream));
+      if (async_u8) {
+        const int islot = in_buf_idx;
+        if (in_busy[islot]) {
+          in_consumed[islot].sync();
+          in_busy[islot] = false;
+        }
+        std::memcpy(in_pin[islot], src_u8, in_frame_bytes);
+        CUDA_CHECK(cudaMemcpyAsync(u8_in_dev_, in_pin[islot], in_frame_bytes, cudaMemcpyHostToDevice, stream));
+        ops::u8_to_lr_padded(u8_in_dev_, lr_padded_dev_, 1, h_in, w_in, h_lq, w_lq, stream);
+        in_consumed[islot].record(stream);
+        in_busy[islot] = true;
+        in_buf_idx ^= 1;
+      } else {
+        {
+          gpu::StreamSyncGuard sg(stream);
+          CUDA_CHECK(cudaMemcpyAsync(u8_in_dev_, src_u8, in_frame_bytes, cudaMemcpyHostToDevice, stream));
+        }
+        ops::u8_to_lr_padded(u8_in_dev_, lr_padded_dev_, 1, h_in, w_in, h_lq, w_lq, stream);
       }
-      ops::u8_to_lr_padded(u8_in_dev_, lr_padded_dev_, 1, h_in, w_in, h_lq, w_lq, stream);
 
+      if (async_u8 && emit && d2h_busy[out_buf_idx]) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream, d2h_done[out_buf_idx], 0));
+      }
       std::uint8_t* dst_u8_dev = (emit && out_rgb_u8_host != nullptr) ? u8_out_dev_[out_buf_idx] : nullptr;
       float* dst_f32_dev = (emit && need_f32) ? f32_out_dev_ : nullptr;
 
@@ -577,25 +701,42 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, const std::uint8_t
       }
 
       if (emit) {
-        if (out_rgb_u8_host != nullptr) {
-          gpu::StreamSyncGuard sg(stream);
-          CUDA_CHECK(cudaMemcpyAsync(out_rgb_u8_host + std::size_t(f) * out_frame_bytes, dst_u8_dev, out_frame_bytes,
-                                     cudaMemcpyDeviceToHost, stream));
+        if (async_u8) {
+          const int prev_slot = out_buf_idx ^ 1;
+          retire_d2h_slot(prev_slot);
+          out_ready[out_buf_idx].record(stream);
+          CUDA_CHECK(cudaStreamWaitEvent(copy_stream, out_ready[out_buf_idx], 0));
+          CUDA_CHECK(cudaMemcpyAsync(out_pin[out_buf_idx], dst_u8_dev, out_frame_bytes, cudaMemcpyDeviceToHost,
+                                     copy_stream));
+          d2h_done[out_buf_idx].record(copy_stream);
+          d2h_busy[out_buf_idx] = true;
+          pending_frame[out_buf_idx] = f;
           out_buf_idx ^= 1;
+        } else {
+          if (out_rgb_u8_host != nullptr) {
+            gpu::StreamSyncGuard sg(stream);
+            CUDA_CHECK(cudaMemcpyAsync(out_rgb_u8_host + std::size_t(f) * out_frame_bytes, dst_u8_dev, out_frame_bytes,
+                                       cudaMemcpyDeviceToHost, stream));
+            out_buf_idx ^= 1;
+          }
+          if (need_f32) {
+            gpu::StreamSyncGuard sg(stream);
+            CUDA_CHECK(cudaMemcpyAsync(out_f32_chw_host + std::size_t(f) * out_frame_bytes, dst_f32_dev,
+                                       out_frame_bytes * sizeof(float), cudaMemcpyDeviceToHost, stream));
+          }
+          ++done_frames;
+          if (on_frame) on_frame(on_frame_ctx, done_frames, frames);
         }
-        if (need_f32) {
-          gpu::StreamSyncGuard sg(stream);
-          CUDA_CHECK(cudaMemcpyAsync(out_f32_chw_host + std::size_t(f) * out_frame_bytes, dst_f32_dev,
-                                     out_frame_bytes * sizeof(float), cudaMemcpyDeviceToHost, stream));
-        }
-        ++done_frames;
-        if (on_frame) on_frame(on_frame_ctx, done_frames, frames);
       }
 
       hist_in_slot ^= 1;
       has_past = true;
     }
     start_slot = end_slot;
+  }
+  if (async_u8) {
+    retire_d2h_slot(out_buf_idx ^ 1);
+    retire_d2h_slot(out_buf_idx);
   }
 }
 

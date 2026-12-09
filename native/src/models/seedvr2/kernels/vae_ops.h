@@ -11,6 +11,8 @@ namespace h3::models::seedvr2::vae_ops {
 void rgb_u8_to_bf16_pad(const std::uint8_t* rgb_u8, __nv_bfloat16* out_bf16, int t_in, int h_in, int w_in, int t_pad,
                         int h_pad, int w_pad, cudaStream_t stream);
 
+void rgb_u8_to_f32_norm(const std::uint8_t* rgb_u8, float* out_f32, std::size_t count, cudaStream_t stream);
+
 void bf16_to_f32_crop(const __nv_bfloat16* in_bf16, float* out_f32, int t_out, int h_pad, int w_pad, int h_out,
                       int w_out, cudaStream_t stream);
 
@@ -34,5 +36,15 @@ void f32_bias_to_bf16(const float* src, const float* bias, const __nv_bfloat16* 
 
 void softmax_rows_f32_to_bf16(const float* scores, __nv_bfloat16* probs, int rows, int cols, float scale,
                               cudaStream_t stream);
+
+void online_softmax_block_f32_to_bf16(const float* scores, __nv_bfloat16* probs, float* row_max, float* row_sum,
+                                      float* row_alpha, int rows, int cols, float scale, bool first_block,
+                                      bool single_block, cudaStream_t stream);
+
+void online_attn_accum_f32(float* acc, const float* pv_tile, const float* row_alpha, int rows, int cols,
+                           bool first_block, cudaStream_t stream);
+
+void online_attn_finalize_bf16(const float* acc, const float* row_sum, __nv_bfloat16* out, int rows, int cols,
+                               cudaStream_t stream);
 
 }

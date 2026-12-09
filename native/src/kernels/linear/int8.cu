@@ -42,17 +42,23 @@ __device__ __forceinline__ void unpack_bf16_ptr(uint4 raw, float* dst) {
   }
 }
 
+template <Input In>
 struct Activations {
-  Input input;
   const __nv_bfloat16* x;
   template <bool Hint = true>
   __device__ void load_impl(int row, int col, int cols, float (&v)[16]) const {
     if constexpr (Hint) {
       const std::uint64_t pol = l2::policy<l2::Evict::first>();
-      if (input == Input::plain) {
+      if constexpr (In == Input::plain) {
         const __nv_bfloat16* base = x + std::size_t(row) * cols + col;
         unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(base, pol), v);
         unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(base + 8, pol), v + 8);
+      } else if constexpr (In == Input::gelu_tanh) {
+        const __nv_bfloat16* base = x + std::size_t(row) * cols + col;
+        unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(base, pol), v);
+        unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(base + 8, pol), v + 8);
+#pragma unroll
+        for (int k = 0; k < 16; ++k) v[k] = gelu_tanh_f32(v[k]);
       } else {
         const __nv_bfloat16* r = x + std::size_t(row) * 2 * cols;
         float up[8];
@@ -67,14 +73,19 @@ struct Activations {
       }
     } else {
       float a[8], b[8];
-      read_input8(input, x, row, col, cols, a);
-      read_input8(input, x, row, col + 8, cols, b);
+      read_input8(In, x, row, col, cols, a);
+      read_input8(In, x, row, col + 8, cols, b);
 #pragma unroll
       for (int i = 0; i < 8; ++i) v[i] = a[i], v[i + 8] = b[i];
     }
   }
   __device__ void operator()(int row, int col, int cols, float (&v)[16]) const { load_impl<true>(row, col, cols, v); }
 };
+template <class T>
+inline constexpr bool k_is_activations = false;
+template <Input In>
+inline constexpr bool k_is_activations<Activations<In>> = true;
+
 struct Weights {
   const float* w;
   __device__ void operator()(int row, int col, int cols, float (&v)[16]) const {
@@ -84,6 +95,33 @@ struct Weights {
       const float4 f = p[i];
       v[4 * i] = f.x, v[4 * i + 1] = f.y, v[4 * i + 2] = f.z, v[4 * i + 3] = f.w;
     }
+  }
+};
+struct WeightsF16 {
+  const __half* w;
+  __device__ void operator()(int row, int col, int cols, float (&v)[16]) const {
+    const std::uint64_t pol = l2::policy<l2::Evict::first>();
+    const __half* base = w + std::size_t(row) * cols + col;
+    auto unpack8 = [](uint4 raw, float* dst) {
+      const auto* p = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float2 pair = __half22float2(p[i]);
+        dst[2 * i] = pair.x;
+        dst[2 * i + 1] = pair.y;
+      }
+    };
+    unpack8(l2::ld_stream<l2::Evict::first>(base, pol), v);
+    unpack8(l2::ld_stream<l2::Evict::first>(base + 8, pol), v + 8);
+  }
+};
+struct WeightsBf16 {
+  const __nv_bfloat16* w;
+  __device__ void operator()(int row, int col, int cols, float (&v)[16]) const {
+    const std::uint64_t pol = l2::policy<l2::Evict::first>();
+    const __nv_bfloat16* base = w + std::size_t(row) * cols + col;
+    unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(base, pol), v);
+    unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(base + 8, pol), v + 8);
   }
 };
 
@@ -127,7 +165,7 @@ __global__ void __launch_bounds__(Warps * 32, Passes <= 2 ? 4 : (Passes <= 6 ? 2
   for (int p = 0; p < Passes; ++p) {
     const int g = hw + p * k_hw;
     if (g >= n_groups) continue;
-    if constexpr (std::is_same_v<Load, Activations> && Passes > 4) load.template load_impl<false>(row, g * group + 16 * t, cols, v[p]);
+    if constexpr (k_is_activations<Load> && Passes > 4) load.template load_impl<false>(row, g * group + 16 * t, cols, v[p]);
     else load(row, g * group + 16 * t, cols, v[p]);
     rotate_group16(v[p], sm, t, half_mask);
 #pragma unroll
@@ -234,43 +272,57 @@ __global__ void __launch_bounds__(warps * 32, 4)
   }
 }
 
-template <int Passes = 1, class Load>
+template <int Passes = 1, bool AllowStochastic = true, class Load>
 void launch_quantize_rows(int passes, Load load, std::int8_t* codes, float* scale, int rows, int cols, bool is_stochastic,
                           std::uint64_t seed, cudaStream_t stream) {
   if (passes <= Passes) {
-    if (is_stochastic)
-      quantize_rows<Passes, warps, true><<<rows, warps * 32, 0, stream>>>(load, codes, scale, cols, seed);
-    else
-      quantize_rows<Passes, warps, false><<<rows, warps * 32, 0, stream>>>(load, codes, scale, cols, seed);
+    if constexpr (AllowStochastic) {
+      if (is_stochastic) {
+        quantize_rows<Passes, warps, true><<<rows, warps * 32, 0, stream>>>(load, codes, scale, cols, seed);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+      }
+    }
+    quantize_rows<Passes, warps, false><<<rows, warps * 32, 0, stream>>>(load, codes, scale, cols, seed);
     CUDA_CHECK(cudaGetLastError());
   } else if constexpr (Passes < max_passes) {
-    launch_quantize_rows<Passes + 1>(passes, load, codes, scale, rows, cols, is_stochastic, seed, stream);
+    launch_quantize_rows<Passes + 1, AllowStochastic>(passes, load, codes, scale, rows, cols, is_stochastic, seed, stream);
   } else {
     throw std::runtime_error("int8 rows: " + std::to_string(cols) + " columns exceed the quantizer's " + std::to_string(group * half_warps * max_passes));
   }
 }
 
-template <class Load>
+template <bool AllowStochastic = true, class Load>
 void quantize_to(Load load, std::int8_t* codes, float* scale, int rows, int cols, bool is_stochastic, std::uint64_t seed, cudaStream_t stream) {
   if (cols % group != 0) throw std::runtime_error("int8 rows: " + std::to_string(cols) + " columns are not a multiple of " + std::to_string(group));
   if (rows == 0) return;
   const int n_groups = cols / group;
-  if constexpr (std::is_same_v<Load, Activations>) {
-    if (n_groups == 21 && load.input == Input::plain && !is_stochastic) {
+  if constexpr (std::is_same_v<Load, Activations<Input::plain>>) {
+    if (n_groups == 21 && !is_stochastic) {
       quantize_rows_pair_g21<<<div_up(rows, 2), warps * 32, 0, stream>>>(load.x, rows, codes, scale, cols);
       CUDA_CHECK(cudaGetLastError());
       return;
     }
   }
   auto run_fixed = [&]<int P, int W>() {
-    if (is_stochastic) quantize_rows<P, W, true><<<rows, W * 32, 0, stream>>>(load, codes, scale, cols, seed);
-    else quantize_rows<P, W, false><<<rows, W * 32, 0, stream>>>(load, codes, scale, cols, seed);
+    if constexpr (AllowStochastic) {
+      if (is_stochastic) {
+        quantize_rows<P, W, true><<<rows, W * 32, 0, stream>>>(load, codes, scale, cols, seed);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+      }
+    }
+    quantize_rows<P, W, false><<<rows, W * 32, 0, stream>>>(load, codes, scale, cols, seed);
     CUDA_CHECK(cudaGetLastError());
   };
+  if (n_groups == 6) { run_fixed.template operator()<1, 3>(); return; }
   if (n_groups == 8) { run_fixed.template operator()<1, 4>(); return; }
+  if (n_groups == 10) { run_fixed.template operator()<1, 5>(); return; }
+  if (n_groups == 12) { run_fixed.template operator()<1, 6>(); return; }
   if (n_groups == 16) { run_fixed.template operator()<1, 8>(); return; }
-  if (n_groups == 32) { run_fixed.template operator()<2, 8>(); return; }
-  launch_quantize_rows(div_up(n_groups, half_warps), load, codes, scale, rows, cols, is_stochastic, seed, stream);
+  if (n_groups == 30 || n_groups == 32) { run_fixed.template operator()<2, 8>(); return; }
+  if (n_groups == 48) { run_fixed.template operator()<3, 8>(); return; }
+  launch_quantize_rows<1, AllowStochastic>(div_up(n_groups, half_warps), load, codes, scale, rows, cols, is_stochastic, seed, stream);
 }
 
 __global__ void __launch_bounds__(warps * 32) dequantize_rows(const std::int8_t* codes, const float* scale, float* out, int cols) {
@@ -1562,7 +1614,13 @@ CodedBuf coded_at(void* memory, int rows, int cols) {
 
 Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* memory, cudaStream_t stream) {
   const CodedBuf out = coded_at(memory, rows, cols);
-  quantize_to(Activations{input, x}, out.codes, out.scale, rows, cols, false, 0, stream);
+  if (input == Input::plain) {
+    quantize_to<false>(Activations<Input::plain>{x}, out.codes, out.scale, rows, cols, false, 0, stream);
+  } else if (input == Input::gelu_tanh) {
+    quantize_to<false>(Activations<Input::gelu_tanh>{x}, out.codes, out.scale, rows, cols, false, 0, stream);
+  } else {
+    quantize_to<false>(Activations<Input::swiglu>{x}, out.codes, out.scale, rows, cols, false, 0, stream);
+  }
   return out.view();
 }
 
@@ -1726,7 +1784,15 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_
 }
 
 void quantize_weight(const float* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream) {
-  quantize_to(Weights{w}, static_cast<std::int8_t*>(out.codes), out.scale, out.rows, out.cols, seed.has_value(), seed.value_or(0), stream);
+  quantize_to<true>(Weights{w}, static_cast<std::int8_t*>(out.codes), out.scale, out.rows, out.cols, seed.has_value(), seed.value_or(0), stream);
+}
+
+void quantize_weight_f16(const __half* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream) {
+  quantize_to<true>(WeightsF16{w}, static_cast<std::int8_t*>(out.codes), out.scale, out.rows, out.cols, seed.has_value(), seed.value_or(0), stream);
+}
+
+void quantize_weight_bf16(const __nv_bfloat16* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream) {
+  quantize_to<true>(WeightsBf16{w}, static_cast<std::int8_t*>(out.codes), out.scale, out.rows, out.cols, seed.has_value(), seed.value_or(0), stream);
 }
 
 void dequantize_weight(const Weight& w, float* out, cudaStream_t stream) {

@@ -60,6 +60,10 @@ void rmsnorm_hd64_and_rope(const __nv_bfloat16* src, const __nv_bfloat16* weight
                            __nv_bfloat16* dst_raw, __nv_bfloat16* dst_rot, int rows, int heads, float eps,
                            cudaStream_t stream);
 
+void qkv_rope_norm_hd64(const __nv_bfloat16* qkv_in, const __nv_bfloat16* key_norm, const __nv_bfloat16* val_norm,
+                        const float2* rope, __nv_bfloat16* q_out, __nv_bfloat16* k_raw_out, __nv_bfloat16* k_rot_out,
+                        __nv_bfloat16* v_out, int rows, int q_heads, int kv_heads, float eps, cudaStream_t stream);
+
 void fused_residual_bicubic_x2_u8(const __nv_bfloat16* res_tokens, const __nv_bfloat16* lr_padded,
                                   std::uint8_t* out_rgb_u8, int h_lat, int w_lat, int out_h, int out_w, float detail,
                                   cudaStream_t stream);

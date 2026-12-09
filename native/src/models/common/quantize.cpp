@@ -1,5 +1,7 @@
 #include "models/common/quantize.h"
 
+#include "core/bump.h"
+#include "core/check.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -354,6 +356,88 @@ void read_int8_row_scales(const Safetensors& st, std::string_view prefix, int ro
     if (!std::isfinite(dst[i]) || dst[i] <= 0.0f)
       throw std::runtime_error(st.path().string() + ": " + key + " contains non-finite or non-positive scale at row " +
                                std::to_string(i));
+  }
+}
+
+OnTheFlyInt8Stage::OnTheFlyInt8Stage(const char* note_tag) : uploader_(note_tag) {}
+
+OnTheFlyInt8Stage::~OnTheFlyInt8Stage() noexcept {
+  uploader_.drain();
+  if (copy_stream_) gpu::drain_teardown(copy_stream_);
+  for (int s = 0; s < 2; ++s) {
+    if (slot_busy_[s] && compute_done_[s]) {
+      try {
+        compute_done_[s].sync();
+      } catch (...) {
+      }
+      slot_busy_[s] = false;
+    }
+  }
+}
+
+void OnTheFlyInt8Stage::init(std::size_t max_raw_bytes, std::size_t blk_bytes) {
+  Bump m{};
+  (void)m.alloc<std::byte>(max_raw_bytes);
+  (void)m.alloc<std::byte>(max_raw_bytes);
+  if (blk_bytes > 0) (void)m.alloc<std::byte>(blk_bytes);
+  arena_.resize(m.bytes());
+  Bump b = Bump::over(arena_.at(0), arena_.capacity());
+  raw_dev_[0] = b.alloc<std::byte>(max_raw_bytes);
+  raw_dev_[1] = b.alloc<std::byte>(max_raw_bytes);
+  blk_dev_ = blk_bytes > 0 ? b.alloc<std::byte>(blk_bytes) : nullptr;
+  if (!copy_stream_) copy_stream_ = gpu::Stream::create(cudaStreamNonBlocking);
+  for (int s = 0; s < 2; ++s) {
+    if (!h2d_done_[s]) h2d_done_[s] = gpu::Event::create(cudaEventDisableTiming);
+    if (!compute_done_[s]) compute_done_[s] = gpu::Event::create(cudaEventDisableTiming);
+    slot_busy_[s] = false;
+  }
+  next_slot_ = 0;
+}
+
+void OnTheFlyInt8Stage::upload_batch(std::span<const DevCopy> copies, cudaStream_t stream) {
+  uploader_.upload_batch(copies, stream);
+}
+
+void OnTheFlyInt8Stage::quantize_matrix(const Safetensors& st, const std::string& w_key, int rows, int cols,
+                                        std::byte* dst_codes, float* dst_scale, cudaStream_t compute_stream) {
+  const TensorView& tv = st.at(w_key);
+  const int s = next_slot_;
+  next_slot_ ^= 1;
+  if (slot_busy_[s]) {
+    CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, compute_done_[s], 0));
+  }
+  uploader_.upload(raw_dev_[s], st.slice(tv), copy_stream_);
+  h2d_done_[s].record(copy_stream_);
+  CUDA_CHECK(cudaStreamWaitEvent(compute_stream, h2d_done_[s], 0));
+
+  linear::Weight out_w{};
+  out_w.codes = dst_codes;
+  out_w.scale = dst_scale;
+  out_w.rows = rows;
+  out_w.cols = cols;
+  if (tv.dtype == Dtype::f16) {
+    linear::int8::quantize_weight_f16(reinterpret_cast<const __half*>(raw_dev_[s]), std::nullopt, out_w,
+                                      compute_stream);
+  } else if (tv.dtype == Dtype::bf16) {
+    linear::int8::quantize_weight_bf16(reinterpret_cast<const __nv_bfloat16*>(raw_dev_[s]), std::nullopt, out_w,
+                                       compute_stream);
+  } else if (tv.dtype == Dtype::f32) {
+    linear::int8::quantize_weight(reinterpret_cast<const float*>(raw_dev_[s]), std::nullopt, out_w, compute_stream);
+  } else {
+    throw std::runtime_error("on-the-fly INT8: unsupported dtype on " + w_key);
+  }
+  compute_done_[s].record(compute_stream);
+  slot_busy_[s] = true;
+}
+
+void OnTheFlyInt8Stage::finish(cudaStream_t compute_stream) {
+  uploader_.drain();
+  for (int s = 0; s < 2; ++s) {
+    if (slot_busy_[s]) {
+      CUDA_CHECK(cudaStreamWaitEvent(compute_stream, compute_done_[s], 0));
+      compute_done_[s].sync();
+      slot_busy_[s] = false;
+    }
   }
 }
 

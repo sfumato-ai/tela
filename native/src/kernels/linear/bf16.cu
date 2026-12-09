@@ -100,6 +100,20 @@ void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t st
              stream);
 }
 
+void multiply_add(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
+  if (x.cols != w.cols)
+    throw std::invalid_argument("bf16 multiply_add: x has " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
+  if (x.rows == 0) return;
+  require_aligned(x.codes, "x");
+  require_aligned(w.codes, "the weight");
+  require_aligned(y, "y");
+  if (w.bias) require_aligned(w.bias, "the bias");
+  dense_gemm({.w = w.codes, .x = x.codes, .y = y, .bias = w.bias, .m = x.rows, .n = w.rows, .k = w.cols,
+              .ab_type = CUDA_R_16BF, .cd_type = CUDA_R_16BF, .compute = CUBLAS_COMPUTE_32F, .beta = 1.0f,
+              .min_align = alignment},
+             stream);
+}
+
 void quantize_weight(const float* w, const Weight& out, cudaStream_t stream) {
   const std::size_t n = std::size_t(out.rows) * out.cols;
   round_kernel<<<blocks_for(n, block), block, 0, stream>>>(w, static_cast<__nv_bfloat16*>(out.codes), n);
