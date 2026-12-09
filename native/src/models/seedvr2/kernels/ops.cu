@@ -271,29 +271,6 @@ __global__ void f16_to_bf16_scalar_kernel(const __half* __restrict__ src, __nv_b
   if (i < count) dst[i] = __float2bfloat16(__half2float(src[i]));
 }
 
-__global__ void f16_to_bf16_inplace_vec8_kernel(uint4* data, std::size_t n_vec8) {
-  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= n_vec8) return;
-  const uint4 u = data[i];
-  const std::uint32_t words[4] = {u.x, u.y, u.z, u.w};
-  std::uint32_t out_w[4];
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&words[k]));
-    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x, f.y);
-    out_w[k] = *reinterpret_cast<const std::uint32_t*>(&b);
-  }
-  data[i] = make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
-}
-
-__global__ void f16_to_bf16_inplace_scalar_kernel(std::uint16_t* data, std::size_t count) {
-  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= count) return;
-  const __half h = *reinterpret_cast<const __half*>(&data[i]);
-  const __nv_bfloat16 b = __float2bfloat16(__half2float(h));
-  data[i] = *reinterpret_cast<const std::uint16_t*>(&b);
-}
-
 __global__ void fill_bf16_kernel(__nv_bfloat16* __restrict__ dst, std::size_t count, __nv_bfloat16 val) {
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < count) dst[i] = val;
@@ -403,32 +380,6 @@ void f16_to_bf16(const __half* src, __nv_bfloat16* dst, std::size_t count, cudaS
   } else {
     f16_to_bf16_scalar_kernel<<<blocks_for(count, k_threads), k_threads, 0, stream>>>(src, dst, count);
   }
-  CUDA_CHECK(cudaGetLastError());
-}
-
-__global__ void f16_to_f32_kernel(const __half* __restrict__ src, float* __restrict__ dst, std::size_t count) {
-  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < count) dst[i] = __half2float(src[i]);
-}
-
-void f16_to_bf16_inplace(void* data, std::size_t count, cudaStream_t stream) {
-  if (count == 0) return;
-  H3_CHECK(data != nullptr, "seedvr2::f16_to_bf16_inplace: null pointer");
-  if ((count & 7u) == 0 && kernels::is_aligned16(data)) {
-    const std::size_t n8 = count >> 3;
-    f16_to_bf16_inplace_vec8_kernel<<<blocks_for(n8, k_threads), k_threads, 0, stream>>>(
-        static_cast<uint4*>(data), n8);
-  } else {
-    f16_to_bf16_inplace_scalar_kernel<<<blocks_for(count, k_threads), k_threads, 0, stream>>>(
-        static_cast<std::uint16_t*>(data), count);
-  }
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void f16_to_f32(const __half* src, float* dst, std::size_t count, cudaStream_t stream) {
-  if (count == 0) return;
-  H3_CHECK(src && dst, "seedvr2::f16_to_f32: null pointer");
-  f16_to_f32_kernel<<<blocks_for(count, k_threads), k_threads, 0, stream>>>(src, dst, count);
   CUDA_CHECK(cudaGetLastError());
 }
 

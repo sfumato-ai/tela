@@ -35,8 +35,6 @@ void unpack_window_out(const __nv_bfloat16* out_win, const std::int32_t* vid_sca
                        int vid_rows, int txt_rows, int num_windows, int dim, cudaStream_t stream);
 
 void f16_to_bf16(const __half* src, __nv_bfloat16* dst, std::size_t count, cudaStream_t stream);
-void f16_to_bf16_inplace(void* data, std::size_t count, cudaStream_t stream);
-void f16_to_f32(const __half* src, float* dst, std::size_t count, cudaStream_t stream);
 
 void fill_bf16_constant(__nv_bfloat16* dst, std::size_t count, float value, cudaStream_t stream);
 

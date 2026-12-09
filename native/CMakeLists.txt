@@ -310,6 +310,20 @@ target_include_directories(h3_seedvr2 SYSTEM PRIVATE third_party)
 target_compile_definitions(h3_seedvr2 PRIVATE H3_STATIC)
 h3_apply_warnings(h3_seedvr2)
 
+add_library(h3_relayvsr STATIC
+  src/models/relayvsr/options.cpp
+  src/models/relayvsr/schedule.cpp
+  src/models/relayvsr/dit_weights.cpp
+  src/models/relayvsr/dit.cpp
+  src/models/relayvsr/flash_vae.cpp
+  src/models/relayvsr/pipeline.cpp
+  src/models/relayvsr/kernels/ops.cu
+)
+target_link_libraries(h3_relayvsr PUBLIC h3_engine_util)
+target_include_directories(h3_relayvsr SYSTEM PRIVATE third_party)
+target_compile_definitions(h3_relayvsr PRIVATE H3_STATIC)
+h3_apply_warnings(h3_relayvsr)
+
 set(H3_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
 set(_h3_cg_ext "")
 foreach(_cg_cand "${H3_CODEC_GAZER_ROOT}" "$ENV{H3_CODEC_GAZER_ROOT}" "$ENV{H3_DATA}/tools/codec_gazer")
@@ -368,7 +382,7 @@ target_compile_definitions(h3_engine_core PUBLIC H3_STATIC)
 h3_apply_warnings(h3_engine_core)
 
 add_library(h3_engine_deps INTERFACE)
-target_link_libraries(h3_engine_deps INTERFACE h3_h3_pipeline h3_seedvr2 h3_engine_util)
+target_link_libraries(h3_engine_deps INTERFACE h3_h3_pipeline h3_seedvr2 h3_relayvsr h3_engine_util)
 
 add_library(h3_engine STATIC $<TARGET_OBJECTS:h3_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(h3_engine PUBLIC h3_engine_deps)
@@ -602,6 +616,8 @@ if(H3_TESTS)
   h3_add_test(cpu convrot_quant_ssot tests/cpu/convrot_quant_ssot.cpp h3_common)
   h3_add_test(cpu seedvr2_probe_and_validation tests/cpu/seedvr2_probe_and_validation.cpp h3_seedvr2)
   h3_add_test(cpu seedvr2_window_and_chunk tests/cpu/seedvr2_window_and_chunk.cpp h3_seedvr2)
+  h3_add_test(cpu relayvsr_probe_and_validation tests/cpu/relayvsr_probe_and_validation.cpp h3_relayvsr)
+  h3_add_test(cpu relayvsr_schedule_and_rope tests/cpu/relayvsr_schedule_and_rope.cpp h3_relayvsr)
   h3_add_test(cpu upscaler_cli_and_policy tests/cpu/upscaler_cli_and_policy.cpp h3_engine)
   target_sources(test_upscaler_cli_and_policy PRIVATE apps/tela/render_spec.cpp)
 
@@ -610,6 +626,9 @@ if(H3_TESTS)
   h3_add_test(l0 seedvr2_color_fix tests/l0/seedvr2_color_fix.cpp h3_seedvr2)
   h3_add_test(l0 seedvr2_vae tests/l0/seedvr2_vae.cpp h3_seedvr2)
   h3_add_test(l0 seedvr2_dit_and_graph tests/l0/seedvr2_dit_and_graph.cpp h3_seedvr2)
+  h3_add_test(l0 kernels_attn_window2d tests/l0/kernels_attn_window2d.cpp h3_kernels)
+  h3_add_test(l0 relayvsr_ops tests/l0/relayvsr_ops.cpp h3_relayvsr)
+  h3_add_test(l0 relayvsr_dit_and_flash_vae tests/l0/relayvsr_dit_and_flash_vae.cpp h3_relayvsr)
   h3_add_test(l0 core_heap tests/l0/core_heap.cu h3_core)
   h3_add_test(l0 core_heap_alloc tests/l0/core_heap_alloc.cpp h3_core)
   h3_add_test(l0 core_heap_lifecycle tests/l0/core_heap_lifecycle.cpp h3_engine)

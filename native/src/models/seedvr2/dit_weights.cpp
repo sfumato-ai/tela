@@ -249,7 +249,7 @@ struct OnTheFlyQuantStage {
     if (tv.dtype == Dtype::f32) {
       w_f32 = reinterpret_cast<const float*>(raw_dev);
     } else if (tv.dtype == Dtype::f16) {
-      ops::f16_to_f32(reinterpret_cast<const __half*>(raw_dev), f32_dev, elems, stream);
+      norm::f16_to_f32(reinterpret_cast<const __half*>(raw_dev), f32_dev, elems, stream);
       w_f32 = f32_dev;
     } else if (tv.dtype == Dtype::bf16) {
       norm::bf16_to_f32(reinterpret_cast<const __nv_bfloat16*>(raw_dev), f32_dev, elems, stream);
@@ -307,7 +307,7 @@ void cast_block_f16_ranges(const BlockLayout& blk, std::byte* dev_base, cudaStre
   if (!blk.needs_f16_cast) return;
   for (int r = 0; r < blk.f16_range_count; ++r) {
     const F16Range& rg = blk.f16_ranges[static_cast<std::size_t>(r)];
-    ops::f16_to_bf16_inplace(dev_base + rg.offset, rg.elems, stream);
+    norm::f16_to_bf16_inplace(dev_base + rg.offset, rg.elems, stream);
   }
 }
 

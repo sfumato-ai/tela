@@ -73,6 +73,9 @@ TESTS=(
   "test_seedvr2_color_fix"
   "test_seedvr2_vae --fast"
   "test_seedvr2_dit_and_graph"
+  "test_kernels_attn_window2d --fast"
+  "test_relayvsr_ops"
+  "test_relayvsr_dit_and_flash_vae"
 )
 
 START_S=$(date +%s.%N)

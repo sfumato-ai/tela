@@ -916,6 +916,37 @@ bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ x, float* __restrict__ out,
 }
 
 __global__ void __launch_bounds__(block_threads)
+f16_to_f32_kernel(const __half* __restrict__ src, float* __restrict__ dst, std::size_t count) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i < count) dst[i] = __half2float(src[i]);
+}
+
+__global__ void __launch_bounds__(block_threads)
+f16_to_bf16_inplace_vec8_kernel(uint4* data, std::size_t n_vec8) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i >= n_vec8) return;
+  const uint4 u = data[i];
+  const std::uint32_t words[4] = {u.x, u.y, u.z, u.w};
+  std::uint32_t out_w[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&words[k]));
+    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x, f.y);
+    out_w[k] = *reinterpret_cast<const std::uint32_t*>(&b);
+  }
+  data[i] = make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
+}
+
+__global__ void __launch_bounds__(block_threads)
+f16_to_bf16_inplace_scalar_kernel(std::uint16_t* data, std::size_t count) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i >= count) return;
+  const __half h = *reinterpret_cast<const __half*>(&data[i]);
+  const __nv_bfloat16 b = __float2bfloat16_rn(__half2float(h));
+  data[i] = *reinterpret_cast<const std::uint16_t*>(&b);
+}
+
+__global__ void __launch_bounds__(block_threads)
 add_bias_bf16_kernel(__nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restrict__ bias, int rows, int cols) {
   const int row = static_cast<int>(blockIdx.x);
   if (row >= rows) return;
@@ -973,6 +1004,29 @@ void bf16_to_f32(const __nv_bfloat16* x, float* out, std::size_t count, cudaStre
   H3_CHECK(!h3::overlaps(x, count * sizeof(__nv_bfloat16), out, count * sizeof(float)),
            "norm::bf16_to_f32: x overlaps out");
   bf16_to_f32_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(x, out, count);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void f16_to_f32(const __half* src, float* dst, std::size_t count, cudaStream_t stream) {
+  if (count == 0) return;
+  H3_CHECK(src != nullptr && dst != nullptr, "norm::f16_to_f32: null pointer");
+  H3_CHECK(!h3::overlaps(src, count * sizeof(__half), dst, count * sizeof(float)),
+           "norm::f16_to_f32: src overlaps dst");
+  f16_to_f32_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(src, dst, count);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void f16_to_bf16_inplace(void* data, std::size_t count, cudaStream_t stream) {
+  if (count == 0) return;
+  H3_CHECK(data != nullptr, "norm::f16_to_bf16_inplace: null pointer");
+  if ((count & 7u) == 0 && (reinterpret_cast<std::uintptr_t>(data) & 15u) == 0) {
+    const std::size_t n8 = count >> 3;
+    f16_to_bf16_inplace_vec8_kernel<<<blocks_for(n8, block_threads), block_threads, 0, stream>>>(
+        static_cast<uint4*>(data), n8);
+  } else {
+    f16_to_bf16_inplace_scalar_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(
+        static_cast<std::uint16_t*>(data), count);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
