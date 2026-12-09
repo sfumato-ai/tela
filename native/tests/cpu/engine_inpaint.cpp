@@ -1,14 +1,21 @@
 #include "check.h"
+#include "core/safetensors.h"
 #include "engine/inpaint.h"
 #include "models/h3/dit.h"
 #include "models/h3/dit_sampler.h"
 #include "models/h3/options.h"
 #include "models/h3/pack.h"
+#include "models/h3/pipeline/internal.h"
 #include "models/h3/stages.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <limits>
+#include <numeric>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -16,6 +23,183 @@ using namespace h3;
 using namespace h3::engine;
 
 namespace {
+
+namespace pipeline = h3::models::h3;
+
+template <class T>
+void write_canvas_fixture(const std::filesystem::path& path, Dtype dtype, const std::vector<std::int64_t>& shape,
+                          const std::vector<T>& values, const std::string& key = "video") {
+  const auto bytes = std::as_bytes(std::span(values));
+  const std::pair<std::string, TensorView> tensor{key, {dtype, shape, bytes.data(), bytes.size()}};
+  write_safetensors(path, std::span(&tensor, 1));
+}
+
+void test_latent_canvas() {
+  const check::ScratchDir tmp("latent_canvas");
+  model::Options opts;
+  opts.pack.audio_mode = AudioMode::none;
+  opts.pack.knots = {1.f, 0.f};
+  pipeline::CanvasState canvas;
+  inpaint::CanvasMedia cm;
+  cm.frames = {255};
+  Encoded enc;
+  enc.prompt.tags = {1};
+  enc.prompt.states.resize(model::text_dim);
+  struct Case { Dtype dtype; int t, frames, requested; bool explicit_size; };
+  for (const Case c : {Case{Dtype::f32, 7, 22, 0, false}, Case{Dtype::f16, 7, 22, 6, true},
+                       Case{Dtype::bf16, 2, 5, 0, false}, Case{Dtype::f32, 1, 1, 0, false},
+                       Case{Dtype::bf16, 1, 1, 1, true}}) {
+    opts.canvas = tmp.dir / (std::to_string(c.t) + dtype_name(c.dtype) + ".SAFETENSORS");
+    const std::vector<std::int64_t> shape{model::latent_channels, c.t, 2, 4};
+    std::vector<float> expected(std::size_t(model::latent_channels) * c.t * 2 * 4);
+    for (std::size_t i = 0; i < expected.size(); ++i)
+      expected[i] = std::ldexp(float(128 + i % 128), int(i / 128) - 9) * (c.explicit_size ? -1.f : 1.f);
+    if (c.dtype == Dtype::f32) write_canvas_fixture(opts.canvas, c.dtype, shape, expected);
+    else if (c.dtype == Dtype::f16)
+      write_canvas_fixture(opts.canvas, c.dtype, shape, std::vector<__half>(expected.begin(), expected.end()));
+    else
+      write_canvas_fixture(opts.canvas, c.dtype, shape, std::vector<__nv_bfloat16>(expected.begin(), expected.end()));
+
+    h3_inputs eff{};
+    eff.width = c.explicit_size ? 64 : 0, eff.height = c.explicit_size ? 32 : 0, eff.frames = c.requested;
+    pipeline::check_canvas_options(opts);
+    pipeline::prepare_canvas(opts, opts.pack, eff, canvas, cm);
+    check::require(canvas.active && canvas.frames == c.frames && canvas.width == 64 && canvas.height == 32 &&
+                       eff.frames == c.frames && eff.width == 64 && eff.height == 32, "latent canvas geometry");
+    check::require(cm.frames.empty() && cm.audio.empty() && canvas.orig_rgb.empty(), "latent canvas has no pixel media");
+    enc.canvas = canvas.encoded;
+    const auto req = pack(enc, eff, opts.pack);
+    check::require(req.clean_video == expected && req.mask_video.empty(), "packed canvas preserves CTHW values");
+  }
+}
+
+void test_unaligned_canvas() {
+  const check::ScratchDir tmp("unaligned_canvas");
+  model::Options opts;
+  opts.canvas = tmp.dir / "odd.safetensors";
+  std::vector<float> expected(model::latent_channels * 2 * 2);
+  std::iota(expected.begin(), expected.end(), -48.f);
+  const std::vector<__half> half(expected.begin(), expected.end());
+  const auto check_video = [&](Dtype dtype, const auto& values) {
+    const auto bytes = std::as_bytes(std::span(values));
+    const TensorSpec specs[] = {{"pad", "U8", {1}, 1},
+                                {"video", dtype_name(dtype), {model::latent_channels, 1, 2, 2}, bytes.size()}};
+    SafetensorsStreamWriter writer(opts.canvas, specs);
+    const std::byte pad{};
+    writer.write_host(&pad, sizeof(pad));
+    writer.write_host(bytes.data(), bytes.size());
+    writer.finish();
+
+    const Safetensors st(opts.canvas);
+    check::require(st.slice(st.at("video")).offset_bytes % 2 == 1, "video payload starts at an odd file offset");
+    check::require(read_as<float>(st, "video") == expected, "unaligned video reads exactly as F32");
+    check::require(read_as<__half>(st, "video") == half, "unaligned video reads exactly as F16");
+    h3_inputs eff{};
+    pipeline::CanvasState canvas;
+    inpaint::CanvasMedia cm;
+    pipeline::prepare_canvas(opts, opts.pack, eff, canvas, cm);
+    check::require(canvas.encoded.latent == expected, "unaligned canvas preserves every latent");
+  };
+  check_video(Dtype::f16, half);
+  check_video(Dtype::bf16, std::vector<__nv_bfloat16>(expected.begin(), expected.end()));
+  check_video(Dtype::f32, expected);
+}
+
+void test_long_window_audio() {
+  const Geometry g{.width = 16384, .height = 16384, .frames = 68005, .video_t = 20002, .audio_t = 113342};
+  const auto est = estimate_window_tokens(g, {}, g.video_t);
+  check::require(est.audio_t == 113342, "full window retains all 113342 audio ticks");
+  check::require(est.media_tokens == 5'243'630'972ULL && !window_tokens_fit_int(est, 1024),
+                 "full window retains its media token count and exceeds the int row limit");
+  const WindowFitFn fit = [&](int win_t) -> WindowFit {
+    return {window_tokens_fit_int(estimate_window_tokens(g, {}, win_t), 1024), 0};
+  };
+  const WindowPlan plan = plan_windows(g.video_t, g.audio_t, 0, 0, 0, fit);
+  check::require(plan.auto_windowed && plan.is_windowed() && plan.window_t < g.video_t && fit(plan.window_t).fits,
+                 "auto-windowing shrinks an oversized window to a representable one");
+  constexpr std::size_t k_max = std::size_t(std::numeric_limits<int>::max());
+  static_assert(!window_tokens_fit_int({.media_tokens = k_max - 1023}, 1024));
+  static_assert(window_tokens_fit_int({.media_tokens = k_max - 1024}, 1024));
+
+  h3_inputs in{};
+  in.width = 32, in.height = 32, in.frames = 1'288'490'185;
+  check::require(geometry(in, {}).audio_t == 2'147'483'642, "last representable audio duration");
+  ++in.frames;
+  check::require(check::error_of([&] { geometry(in, {}); }).find("audio tick count") != std::string::npos,
+                 "next frame grid exceeds the audio tick limit");
+}
+
+void test_remake_audio_sample_limit() {
+  h3_inputs in{};
+  in.frames = in.guide_frames = 1'615'005;
+  in.width = in.height = in.guide_width = in.guide_height = 32;
+  in.guide_fps = 24;
+  const PackSettings settings{.audio_mode = AudioMode::forced, .is_remake = true, .visual_refmod_count = 1};
+  check::require(check::error_of([&] { geometry(in, settings); }).find("audio sample count") != std::string::npos,
+                 "forced-audio remake rejects an unrepresentable sample count");
+}
+
+void test_latent_canvas_rejections() {
+  const check::ScratchDir tmp("invalid_latent_canvas");
+  model::Options opts;
+  opts.canvas = tmp.dir / "bad.safetensors";
+  h3_inputs eff{};
+  pipeline::CanvasState canvas;
+  inpaint::CanvasMedia cm;
+  const auto prepare = [&] { pipeline::prepare_canvas(opts, opts.pack, eff, canvas, cm); };
+  const auto rejects = [&](std::string_view reason) {
+    const std::string error = check::error_of(prepare);
+    check::require(error.find(reason) != std::string::npos, "expected " + std::string(reason) + ", got: " + error);
+  };
+  constexpr int channels = model::latent_channels;
+  const std::vector<std::int64_t> valid{channels, 2, 2, 2};
+  std::vector<float> values(channels * 8, 0.25f);
+  write_canvas_fixture(opts.canvas, Dtype::f32, valid, values, "audio");
+  rejects("missing 'video'");
+  write_canvas_fixture(opts.canvas, Dtype::i32, valid, std::vector<std::int32_t>(values.size()));
+  rejects("F32, F16 or BF16");
+  struct InvalidGrid { std::vector<std::int64_t> shape; const char* reason; };
+  for (const auto& [shape, reason] : std::initializer_list<InvalidGrid>{
+           {{channels, 2, 2}, "shape"}, {{1, channels, 2, 2, 2}, "shape"}, {{4, 2, 2, 2}, "shape"},
+           {{channels, 0, 2, 2}, "time"}, {{channels, 3, 2, 2}, "time"}, {{channels, 4, 2, 2}, "time"},
+           {{channels, 1, 3, 2}, "spatial"}, {{channels, 1, 0, 2}, "spatial"}, {{channels, 1, 2, 3}, "spatial"},
+           {{channels, (std::int64_t{1} << 32) + 1, 0, 2}, "time"}}) {
+    const auto count = std::accumulate(shape.begin(), shape.end(), std::size_t{1}, std::multiplies<>{});
+    write_canvas_fixture(opts.canvas, Dtype::f32, shape, std::vector<float>(count));
+    rejects(reason);
+  }
+  for (float v : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+    values.back() = v;
+    write_canvas_fixture(opts.canvas, Dtype::f32, valid, values);
+    rejects("non-finite");
+  }
+  values.back() = -0.5f;
+  write_canvas_fixture(opts.canvas, Dtype::f32, valid, values);
+  prepare();
+  opts.has_explicit_megapixels = true;
+  rejects("32x32");
+  opts.has_explicit_megapixels = false;
+  eff.width = 64;
+  rejects("requested 64x32, latent --canvas is 32x32");
+  eff.width = 32;
+  for (int frames : {1, 22}) {
+    eff.frames = frames;
+    rejects("requested " + std::to_string(frames) + " frames, latent --canvas has 5");
+  }
+  eff.frames = 5;
+  for (const std::string param : {"mask", "facefix"}) {
+    if (param == "mask") opts.mask.path = tmp.dir / "mask.png";
+    else opts.mask = {}, opts.pack.is_facefix = true;
+    check::require(check::error_of([&] { pipeline::check_canvas_options(opts); }).find("cannot be combined") !=
+                       std::string::npos, "latent canvas preflight rejects " + param);
+    rejects("cannot be combined");
+  }
+  opts.pack.is_facefix = false;
+  std::filesystem::resize_file(opts.canvas, std::filesystem::file_size(opts.canvas) - 1);
+  rejects("data_offsets run past the file");
+  check::require(canvas.active && canvas.encoded.latent == values && canvas.frames == 5 &&
+                     canvas.width == 32 && canvas.height == 32, "failed preparation preserves the previous canvas");
+}
 
 std::vector<std::uint8_t> make_rgb(int frames, int h, int w, std::uint8_t r, std::uint8_t g, std::uint8_t b) {
   std::vector<std::uint8_t> out(std::size_t(frames) * h * w * 3);
@@ -321,6 +505,11 @@ void test_pack_and_modulation_invariants() {
 
 int main() {
   return check::run("engine_inpaint", [] {
+    test_latent_canvas();
+    test_unaligned_canvas();
+    test_long_window_audio();
+    test_remake_audio_sample_limit();
+    test_latent_canvas_rejections();
     test_mask_spec_and_options();
     test_mask_ops_and_latent_reduction();
     test_denoise_sigmas();

@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <vector>
 
 namespace h3::engine {
@@ -65,11 +66,18 @@ struct WindowFit {
 using WindowFitFn = std::function<WindowFit(int win_t)>;
 
 struct WindowTokenEstimate {
-  int media_tokens = 0;
-  int ref_video_tokens = 0;
+  std::size_t media_tokens = 0;
+  std::size_t ref_video_tokens = 0;
   int audio_t = 0;
   std::size_t latent_floats = 0;
 };
+
+constexpr bool window_tokens_fit_int(const WindowTokenEstimate& est, int text_tokens = 1024) noexcept {
+  constexpr std::size_t k_max = std::size_t(std::numeric_limits<int>::max());
+  if (text_tokens < 0) return false;
+  const std::size_t text = std::size_t(text_tokens);
+  return text <= k_max && est.media_tokens <= k_max - text && est.ref_video_tokens <= k_max;
+}
 
 WindowTokenEstimate estimate_window_tokens(const Geometry& g, std::span<const RefModBlock> refmods, int win_t);
 

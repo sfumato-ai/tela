@@ -65,6 +65,20 @@ constexpr Dtype float_dtype() {
   else return Dtype::bf16;
 }
 
+template <class Src>
+Src load_unaligned(const std::byte* p) {
+  Src val;
+  std::memcpy(&val, p, sizeof(Src));
+  return val;
+}
+
+template <class Src, class T>
+void convert_float(std::string_view name, const TensorView& v, T* dst, std::size_t count) {
+  check_bytes(name, v, count, sizeof(Src));
+  for (std::size_t i = 0; i < count; ++i)
+    dst[i] = from_f32<T>(to_f32(load_unaligned<Src>(v.data + i * sizeof(Src))));
+}
+
 template <class T>
 void read_float_into(const Safetensors& file, std::string_view name, T* dst, std::size_t count) {
   const TensorView& v = file.at(name);
@@ -72,17 +86,11 @@ void read_float_into(const Safetensors& file, std::string_view name, T* dst, std
     check_bytes(name, v, count, sizeof(T));
     if (v.bytes > 0) std::memcpy(dst, v.data, v.bytes);
   } else if (v.dtype == Dtype::f32) {
-    check_bytes(name, v, count, sizeof(float));
-    const auto* src = reinterpret_cast<const float*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = from_f32<T>(src[i]);
+    convert_float<float>(name, v, dst, count);
   } else if (v.dtype == Dtype::f16) {
-    check_bytes(name, v, count, sizeof(__half));
-    const auto* src = reinterpret_cast<const __half*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = from_f32<T>(to_f32(src[i]));
+    convert_float<__half>(name, v, dst, count);
   } else if (v.dtype == Dtype::bf16) {
-    check_bytes(name, v, count, sizeof(__nv_bfloat16));
-    const auto* src = reinterpret_cast<const __nv_bfloat16*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = from_f32<T>(to_f32(src[i]));
+    convert_float<__nv_bfloat16>(name, v, dst, count);
   } else {
     throw std::runtime_error(std::string(name) + ": unsupported dtype " + dtype_name(v.dtype) + " for " +
                              dtype_name(float_dtype<T>()) + " read");

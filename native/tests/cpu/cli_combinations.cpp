@@ -435,7 +435,7 @@ void test_remake_windowed_rope_and_token_estimator() {
   g_kf.has_first_frame = true;
   g_kf.has_last_frame = true;
   g_kf.pins = {10};
-  const int frame_tok = (g_kf.height / 32) * (g_kf.width / 32);
+  const std::size_t frame_tok = std::size_t(g_kf.height / 32) * (g_kf.width / 32);
   const engine::WindowTokenEstimate est_kf_full = engine::estimate_window_tokens(g_kf, {}, 72);
   const engine::WindowTokenEstimate est_kf_win = engine::estimate_window_tokens(g_kf, {}, 12);
   require(est_kf_full.media_tokens - est_72.media_tokens == 3 * frame_tok,

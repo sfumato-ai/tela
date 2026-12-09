@@ -1,19 +1,79 @@
 #include "models/h3/pipeline/internal.h"
 
 #include "core/log.h"
+#include "core/parse.h"
+#include "core/safetensors.h"
 #include "engine/media.h"
 #include "engine/options.h"
 #include "models/h3/video_vae.h"
+#include "models/h3/video_vae_config.h"
 
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace h3::models::h3 {
+namespace {
+
+bool is_latent_canvas(const std::filesystem::path& path) {
+  return parse::ascii_lower(path.extension().string()) == ".safetensors";
+}
+
+CanvasState read_latent_canvas(const model::Options& opts, const h3_inputs& eff) {
+  const Safetensors st(opts.canvas);
+  if (!st.has("video")) throw engine::ValidationError("inpaint: latent --canvas missing 'video' tensor", "canvas");
+  const TensorView& info = st.at("video");
+  if (!is_float_dtype(info.dtype))
+    throw engine::ValidationError("inpaint: latent --canvas needs F32, F16 or BF16 'video' values", "canvas");
+  if (info.shape.size() != 4 || info.shape[0] != model::latent_channels)
+    throw engine::ValidationError(std::format("inpaint: latent --canvas needs 'video' shape [{},T,H,W], got {}",
+                                              model::latent_channels, format_shape(info.shape)), "canvas");
+  const std::int64_t t = info.shape[1], h = info.shape[2], w = info.shape[3];
+  constexpr int k_int_max = std::numeric_limits<int>::max();
+  if (t < 1 || t > ((k_int_max - 5) / vae::k_clip_length) * 5 + 2 || (t != 1 && (t - 2) % 5 != 0))
+    throw engine::ValidationError(std::format("inpaint: invalid latent --canvas time dimension {}", t), "canvas");
+  if (h < model::patch || w < model::patch || h % model::patch || w % model::patch ||
+      h > k_int_max / vae::k_vae_ratio || w > k_int_max / vae::k_vae_ratio)
+    throw engine::ValidationError(std::format("inpaint: invalid latent --canvas spatial dimensions {}x{}", w, h), "canvas");
+
+  CanvasState next;
+  next.frames = vae::Decoder::output_frames(int(t));
+  next.width = int(w) * vae::k_vae_ratio, next.height = int(h) * vae::k_vae_ratio;
+  if (engine::latent_frames(next.frames) != int(t))
+    throw engine::ValidationError("inpaint: latent --canvas frames do not round-trip", "canvas");
+  if (opts.has_explicit_megapixels)
+    throw engine::ValidationError(std::format("inpaint: cannot resize {}x{} latent --canvas via megapixels",
+                                              next.width, next.height), "size");
+  if ((eff.width || eff.height) && (eff.width != next.width || eff.height != next.height))
+    throw engine::ValidationError(std::format("inpaint: requested {}x{}, latent --canvas is {}x{}",
+                                              eff.width, eff.height, next.width, next.height), "size");
+  if (eff.frames != 0 && (eff.frames == 1 ? 1 : engine::round_up_frames(eff.frames)) != next.frames)
+    throw engine::ValidationError(std::format("inpaint: requested {} frames, latent --canvas has {}",
+                                              eff.frames, next.frames), "frames");
+
+  std::size_t count = 1;
+  for (const auto dim : info.shape) {
+    if (count > next.encoded.latent.max_size() / std::size_t(dim))
+      throw engine::ValidationError("inpaint: latent --canvas exceeds float storage limit", "canvas");
+    count *= std::size_t(dim);
+  }
+  next.encoded.latent = read_as<float>(st, "video");
+  if (next.encoded.latent.size() != count)
+    throw engine::ValidationError("inpaint: latent --canvas element count mismatch", "canvas");
+  if (!std::ranges::all_of(next.encoded.latent, [](float v) { return std::isfinite(v); }))
+    throw engine::ValidationError("inpaint: latent --canvas contains non-finite values", "canvas");
+  next.encoded.t = int(t), next.encoded.h = int(h), next.encoded.w = int(w);
+  next.active = true;
+  return next;
+}
+
+}
 
 void check_canvas_options(const model::Options& opts) {
   if (opts.canvas.empty()) {
@@ -21,10 +81,13 @@ void check_canvas_options(const model::Options& opts) {
       throw engine::ValidationError("inpaint: --mask and --facefix require --canvas <image|video>",
                                     !opts.mask.empty() ? "mask" : "facefix");
     if (opts.pack.denoise < 1.f - 1e-6f)
-      throw engine::ValidationError("inpaint: --denoise < 1.0 requires --canvas <image|video>", "denoise");
+      throw engine::ValidationError("inpaint: --denoise < 1.0 requires --canvas", "denoise");
     return;
   }
   engine::check_file(opts.canvas, "canvas");
+  if ((!opts.mask.empty() || opts.pack.is_facefix) && is_latent_canvas(opts.canvas))
+    throw engine::ValidationError("inpaint: latent --canvas cannot be combined with --mask or --facefix",
+                                  !opts.mask.empty() ? "mask" : "facefix");
   if (!opts.mask.empty()) engine::check_file(opts.mask.path, "mask");
   if (opts.pack.is_facefix) {
     if (opts.mask.empty())
@@ -41,6 +104,17 @@ void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack
                     engine::inpaint::CanvasMedia& cm) {
   if (opts.canvas.empty()) {
     check_canvas_options(opts);
+    return;
+  }
+  if (is_latent_canvas(opts.canvas)) {
+    check_canvas_options(opts);
+    CanvasState next = read_latent_canvas(opts, eff);
+    log("inpaint", std::format("mode=canvas_latent shape={}x{}x{}x{} size={}x{} frames={} denoise={:.2f}",
+                               model::latent_channels, next.encoded.t, next.encoded.h, next.encoded.w,
+                               next.width, next.height, next.frames, pack.denoise));
+    canvas = std::move(next);
+    cm = {};
+    eff.width = canvas.width, eff.height = canvas.height, eff.frames = canvas.frames;
     return;
   }
   const int max_frames = eff.frames > 0 ? engine::round_up_frames(eff.frames) : 0;
@@ -91,7 +165,7 @@ void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack
 
 void encode_canvas(const model::Options& opts, model::Model& model, engine::Codecs& codecs, const engine::Geometry& g,
                    CanvasState& canvas, cudaStream_t stream, engine::RenderResult& out) {
-  if (!canvas.active) return;
+  if (!canvas.active || !canvas.encoded.latent.empty()) return;
   const auto c0 = Clock::now();
   const std::uint8_t* rgb = canvas.crop_plan.active ? canvas.render_rgb.data() : canvas.orig_rgb.data();
   const std::span<const float> mask =

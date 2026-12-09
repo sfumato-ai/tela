@@ -275,7 +275,12 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
   g.has_first_frame = has_first;
   g.has_last_frame = has_last;
   g.video_t = latent_frames(g.frames);
-  g.audio_t = (g.frames == 1) ? 0 : int(std::nearbyint(g.frames / k_fps * k_audio_hz));
+  if (g.frames > 1) {
+    const double audio_ticks = std::nearbyint(g.frames / k_fps * k_audio_hz);
+    if (!std::isfinite(audio_ticks) || audio_ticks < 0.0 || audio_ticks > double(std::numeric_limits<int>::max()))
+      refuse("audio tick count exceeds maximum supported value");
+    g.audio_t = int(audio_ticks);
+  }
 
   if (!guides.empty() && g.frames >= 5) {
     g.guides.reserve(guides.size());
@@ -341,8 +346,13 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
     if (track_sa) g.standalone_audios.push_back(compute_audio(sa_in[i].samples, sa_in[i].rate, sa_in[i].channels, g.frames, false));
   }
   if (settings.is_remake && settings.audio_mode == AudioMode::forced && g.audio_t > 0) {
-    const int target_32k = int(std::nearbyint(double(g.frames + 1) / k_fps * k_audio_vae_rate));
-    g.target_audio_samples = ((target_32k + k_samples_per_step - 1) / k_samples_per_step) * k_samples_per_step;
+    const std::int64_t target_32k =
+        std::int64_t(std::nearbyint(double(std::int64_t(g.frames) + 1) / k_fps * k_audio_vae_rate));
+    const std::int64_t aligned =
+        ((target_32k + k_samples_per_step - 1) / k_samples_per_step) * k_samples_per_step;
+    if (aligned > std::numeric_limits<int>::max())
+      refuse("audio sample count exceeds maximum supported value");
+    g.target_audio_samples = int(aligned);
   }
   return g;
 }

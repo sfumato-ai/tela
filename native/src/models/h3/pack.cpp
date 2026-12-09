@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <numbers>
 #include <span>
 #include <stdexcept>
@@ -890,10 +892,13 @@ PackedWindow pack_single_window(const PreparedInputs& p, const Encoded& e, std::
 
 WindowTokenEstimate estimate_window_tokens(const Geometry& g, std::span<const RefModBlock> refmods, int win_t) {
   const int vh = g.height / k_latent_pixels, vw = g.width / k_latent_pixels;
-  const int frame_tokens = (vh / patch) * (vw / patch);
-  const int audio_t = (g.video_t > 0 && g.audio_t > 0)
-                          ? std::max(1, (g.audio_t * win_t + g.video_t - 1) / g.video_t)
-                          : g.audio_t;
+  const std::size_t frame_tokens = std::size_t(vh / patch) * std::size_t(vw / patch);
+  int audio_t = g.audio_t;
+  if (g.video_t > 0 && g.audio_t > 0) {
+    const std::int64_t ticks = (std::int64_t(g.audio_t) * win_t + g.video_t - 1) / g.video_t;
+    if (ticks > std::numeric_limits<int>::max()) fail("window audio tick count exceeds maximum supported value");
+    audio_t = int(std::max<std::int64_t>(1, ticks));
+  }
   std::size_t ref_video_tokens = 0;
   for (const GuideGeometry& gg : g.guides) {
     const int guide_t = std::min(win_t, latent_frames(gg.frames));
@@ -923,13 +928,13 @@ WindowTokenEstimate estimate_window_tokens(const Geometry& g, std::span<const Re
       max_win_kfs = std::max(max_win_kfs, int(j - i));
     }
   }
-  const int ref_aud_rows = g.total_ref_audio_t() * audio_streams;
+  const std::size_t ref_aud_rows = std::size_t(g.total_ref_audio_t()) * audio_streams;
   const std::size_t media = std::size_t(win_t) * frame_tokens + std::size_t(audio_t) * audio_streams +
                             ref_img_tokens + ref_video_tokens + refmod_tokens +
-                            std::size_t(max_win_kfs) * frame_tokens + std::size_t(ref_aud_rows);
+                            std::size_t(max_win_kfs) * frame_tokens + ref_aud_rows;
   const std::size_t floats = std::size_t(latent_channels) * win_t * vh * vw +
                              std::size_t(audio_t) * audio_in * audio_streams;
-  return {int(media), int(ref_video_tokens), audio_t, floats};
+  return {media, ref_video_tokens, audio_t, floats};
 }
 
 WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audio_t,
