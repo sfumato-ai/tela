@@ -57,6 +57,10 @@ Options resolve(const engine::Options& base) {
   if (base.megapixels <= 0.0) out.megapixels = k_default_megapixels;
   for (const std::string& pair : base.extra) apply_extra(out, pair);
   if (out.knots.empty() && base.steps <= 0) out.steps = k_default_steps;
+  if (!out.canvas.empty()) throw std::runtime_error("tela qwenimage: --canvas is not read by this family; edit with --ref");
+  if (!out.mask.empty()) throw std::runtime_error("tela qwenimage: --mask is not read by this family");
+  if (out.denoise < 1.f - 1e-6f)
+    throw std::runtime_error("tela qwenimage: --denoise needs a --canvas, which this family does not read");
   return out;
 }
 

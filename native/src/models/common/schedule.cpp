@@ -26,6 +26,8 @@ std::vector<float> parse_knots(std::string_view key, std::string_view value) {
 
 std::vector<float> flow_sigmas(int steps, double mu, double terminal) {
   TELA_CHECK(steps > 0, "schedule: a render needs at least one step");
+  // A single step leaves the ramp at sigma 1, and stretching that to a terminal divides by zero --
+  // the reference scheduler returns NaN here rather than an image.
   TELA_CHECK(terminal <= 0.0 || steps > 1, "schedule: a stretched schedule needs at least two steps");
   TELA_CHECK(terminal < 1.0, "schedule: the terminal sigma must be below one");
 

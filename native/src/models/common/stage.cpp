@@ -109,6 +109,10 @@ const __nv_bfloat16* Staging::adopt(std::vector<__nv_bfloat16>&& host) {
   return static_cast<const __nv_bfloat16*>(dst);
 }
 
+// The flash kernel rotates channel `d` against `d + head_dim/2`, while these checkpoints pair `2j`
+// with `2j+1`. Permuting the rows once here makes the two agree at no runtime cost: q and k get the
+// same permutation so their dot product is unchanged, v is left alone, and the output projection
+// consumes v's layout, not q's. A per-head q/k norm rides along as a single column.
 const __nv_bfloat16* Staging::rope_paired(const std::string& name, std::int64_t rows,
                                           std::int64_t cols, int head_dim) {
   const TensorView& view =
@@ -119,6 +123,7 @@ const __nv_bfloat16* Staging::rope_paired(const std::string& name, std::int64_t 
 
   const std::size_t width = std::size_t(cols);
   const int half = head_dim / 2;
+  // The permutation reads bf16, so an f32 checkpoint is narrowed before it is reordered.
   const std::vector<__nv_bfloat16> narrowed =
       view.dtype == Dtype::bf16 ? std::vector<__nv_bfloat16>{} : narrow(name, view);
   std::vector<__nv_bfloat16> dst(std::size_t(rows) * width);

@@ -498,6 +498,23 @@ target_link_libraries(tela_ideogram4 PUBLIC tela_qwen3vl tela_engine_util)
 target_include_directories(tela_ideogram4 SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_ideogram4 PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 tela_apply_warnings(tela_ideogram4)
+add_library(tela_krea2 STATIC
+  src/models/krea2/config.cpp
+  src/models/krea2/dit.cpp
+  src/models/krea2/kernels/blocks.cu
+  src/models/krea2/layout.cpp
+  src/models/krea2/options.cpp
+  src/models/krea2/pipeline.cpp
+  src/models/krea2/prompt_format.cpp
+  src/models/krea2/schedule.cpp
+  src/models/krea2/vae.cpp
+  src/models/krea2/weights.cpp
+)
+target_link_libraries(tela_krea2 PUBLIC tela_wan_vae tela_qwen3vl tela_common tela_engine_util tela_nn
+                                        tela_kernels tela_core)
+target_include_directories(tela_krea2 SYSTEM PRIVATE third_party)
+tela_apply_warnings(tela_krea2)
+
 add_library(tela_qwenimage STATIC
   src/models/qwenimage/config.cpp
   src/models/qwenimage/dit.cpp
@@ -609,7 +626,7 @@ tela_apply_warnings(tela_engine_core)
 
 add_library(tela_engine_deps INTERFACE)
 target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr
-                                              tela_ideogram4 tela_qwenimage tela_engine_util)
+                                              tela_ideogram4 tela_qwenimage tela_krea2 tela_engine_util)
 
 add_library(tela_engine STATIC $<TARGET_OBJECTS:tela_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(tela_engine PUBLIC tela_engine_deps)
@@ -945,6 +962,12 @@ if(TELA_TESTS)
   tela_add_test(cpu qwenimage_lora tests/cpu/models/qwenimage_lora.cpp tela_qwenimage tela_common)
   tela_add_test(cpu qwenimage_prompt tests/cpu/models/qwenimage_prompt.cpp tela_qwenimage)
   tela_add_test(cpu qwenimage_schedule tests/cpu/models/qwenimage_schedule.cpp tela_qwenimage)
+  tela_add_test(cpu krea2_config tests/cpu/models/krea2_config.cpp tela_krea2 tela_core)
+  tela_add_test(cpu krea2_layout tests/cpu/models/krea2_layout.cpp tela_krea2 tela_core)
+  tela_add_test(cpu krea2_lora tests/cpu/models/krea2_lora.cpp tela_krea2 tela_lora tela_core)
+  tela_add_test(cpu krea2_options tests/cpu/models/krea2_options.cpp tela_krea2 tela_core)
+  tela_add_test(cpu krea2_prompt tests/cpu/models/krea2_prompt.cpp tela_krea2 tela_qwen3vl tela_core)
+  tela_add_test(cpu krea2_schedule tests/cpu/models/krea2_schedule.cpp tela_krea2 tela_core)
   add_dependencies(test_regressions_v0518 tela-cli)
   tela_add_test(cpu convrot_quant_ssot tests/cpu/kernels/convrot_quant_ssot.cpp tela_common)
   tela_add_test(cpu seedvr2_probe_and_validation tests/cpu/models/seedvr2_probe_and_validation.cpp tela_seedvr2)
@@ -1127,6 +1150,9 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_embed tests/l0/kernels_embed.cpp tela_kernels tela_h3_dit)
   tela_add_test(l0 kernels_flash tests/l0/kernels_flash.cpp tela_kernels)
   tela_add_test(l0 kernels_fuzz tests/l0/kernels_fuzz.cpp tela_kernels)
+  tela_add_test(l0 krea2_dit tests/l0/krea2_dit.cpp tela_krea2)
+  tela_add_test(l0 krea2_inpaint tests/l0/krea2_inpaint.cpp tela_krea2)
+  tela_add_test(l0 krea2_vae tests/l0/krea2_vae.cpp tela_krea2)
   tela_add_test(l0 qwenimage_dit tests/l0/qwenimage_dit.cpp tela_qwenimage)
   tela_add_test(l0 qwenimage_vae tests/l0/qwenimage_vae.cpp tela_qwenimage)
   tela_add_test(l0 kernels_hessian_gptq tests/l0/kernels_hessian_gptq.cpp tela_kernels tela_h3_dit test_common_kernels)

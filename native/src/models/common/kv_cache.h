@@ -6,6 +6,14 @@
 
 namespace tela::kv {
 
+// Keys and values held across attention calls, one run per transformer block, in the layout
+// `flash::Args::write_kv` writes and `prefix_kv` reads:
+// [k head][row][head_dim] then [v head][row][head_dim].
+//
+// The keys are already normed and rotated when they land here, so a reader attends to them as they
+// are and passes no rotary table of its own for them. What a family caches differs -- Qwen-Image
+// holds the block-causal prefix it reuses from one sampling step to the next, Krea 2 holds the
+// reference pictures it encodes once before the first step -- but the arithmetic is the same.
 struct Cache {
   __nv_bfloat16* kv = nullptr;
   int rows = 0;        // rows per head the buffer holds
