@@ -2540,6 +2540,15 @@ int main(int argc, char** argv) {
                       mr_comfy / "text_encoders" / "qwen2-tokenizer",
                   "resolve_model finds directory assets via fs::exists");
 
+          {
+            std::vector<lora::File> files{{.path = "only_comfy.safetensors", .strength = 1.f},
+                                          {.path = "shared.safetensors", .strength = 0.5f}};
+            engine::resolve_loras(files, roots, false);
+            require(files[0].path == mr_comfy / "loras" / "only_comfy.safetensors" &&
+                        files[1].path == mr_tela / "loras" / "shared.safetensors",
+                    "resolve_loras(span) resolves a bare filename for a family that holds its own options");
+          }
+
           const std::string miss_err = check::error_of([&] {
             (void)tela::parse::resolve_model("cwd_only.safetensors", "loras", roots, "lora");
           });

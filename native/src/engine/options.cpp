@@ -616,9 +616,13 @@ void dedupe_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_
   auto_preset_lora_count = kept_preset;
 }
 
-void resolve_loras(Options& opts, std::span<const parse::ModelRoot> roots, bool emit_warnings, bool emit_log) {
-  for (lora::File& file : opts.loras)
+void resolve_loras(std::span<lora::File> loras, std::span<const parse::ModelRoot> roots, bool emit_log) {
+  for (lora::File& file : loras)
     file.path = parse::resolve_model(file.path, "loras", roots, "lora", true, emit_log);
+}
+
+void resolve_loras(Options& opts, std::span<const parse::ModelRoot> roots, bool emit_warnings, bool emit_log) {
+  resolve_loras(std::span<lora::File>(opts.loras), roots, emit_log);
   dedupe_loras(opts.loras, opts.auto_preset_lora_count, emit_warnings);
 }
 

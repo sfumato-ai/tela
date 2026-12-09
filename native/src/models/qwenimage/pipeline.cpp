@@ -98,6 +98,7 @@ struct Pipe final : engine::Pipeline {
                    : parse::resolve_model(opts.checkpoint, "diffusion_models", roots, "qwen-image transformer");
     vae_path = parse::resolve_model(opts.vae, "vae", roots, "qwen-image autoencoder");
     text_path = parse::resolve_model(opts.text_encoder, "text_encoders", roots, "qwen-image text encoder");
+    engine::resolve_loras(opts.loras, roots);
     tokenizer_path =
         tela::text::find_tokenizer_dir(opts.tokenizer, opts.models, opts.has_explicit_models,
                                          k_tokenizer_dir);

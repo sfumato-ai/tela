@@ -155,6 +155,7 @@ struct RepeatState {
 bool apply_option(Options& opts, std::string_view normalized_key, std::string_view value, RepeatState& seen);
 void apply_pairs(Options& opts, std::span<const std::string_view> pairs, RepeatState& seen);
 void dedupe_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_count, bool emit_warnings = true);
+void resolve_loras(std::span<lora::File> loras, std::span<const parse::ModelRoot> roots, bool emit_log = true);
 void resolve_loras(Options& opts, std::span<const parse::ModelRoot> roots, bool emit_warnings = true,
                    bool emit_log = true);
 Options parse(std::span<const std::string_view> pairs, Options base = {});
