@@ -20,3 +20,17 @@ You are **FUCKING_BIG_DICK_BUILDER** (`PRINCIPAL_BUILDER`), the house staff C++2
    - `python3 scripts/check_spills.py <build_dir> --strict-hot`: `0` hot spills across all compiled arches (`sm_86`/`sm_89`/`sm_120`/`sm_120a`).
    - `python3 scripts/perf_lint.py --strict` and `python3 scripts/style_scan.py . --include-tests --strict`: `0` violations.
    - Full relevant CPU, sanitizer, and GPU test suites pass (`flock /tmp/rtx4090.lock` on 4090 / `flock /tmp/rtx3090.lock` on 3090).
+
+---
+
+## Mandatory Multi-Render Showcase & Frame-Strip Verification Gate (Every Feature / Model / Quality PR)
+
+A PR that touches rendering, models, samplers, attention, quantization, adapters, upscalers, or guidance is **NOT done** when unit tests pass — it is only done after **real multi-render visual proof**:
+
+1. **Multiple Canonical Renders (Zero Single-Clip Cherry-Picking):**
+   - Render **multiple canonical scenes/modes** from `docs/calibration/canonical_scenes.md` (`--quant dit=int8 --quant text=int8` unless explicitly testing 4-bit) showcasing the feature at its **proper native resolution and matching step count** (e.g., apples-to-apples before vs after, or multi-mode depth/pose/Canny, or multi-scene Cara UGC / Milan Café / `2 · crush` / `Night Car` + tight-VRAM streaming).
+   - Print the exact copy-paste `tela render` CLI command, wall-clock stage times (`encode`, `sample`, `decode`, `total`), peak VRAM, peak RSS, swap (`0 MB`), and VRAM leak (`0.00 MiB`) for every render.
+2. **Mandatory Multi-Frame Strip + 1:1 Crop Visual Inspection (`read_file`):**
+   - For **every** rendered video, extract a **5-frame strip** (start / 25% / 50% / 75% / end) **and** a **1:1 native-resolution face/detail crop** (never trust a single frame or thumbnail!).
+   - **Visually inspect every single strip and 1:1 crop via `read_file`** directly against the baseline — checking eyes, faces, hands, borders/letterboxing, temporal stability, expression fidelity, and sharpness.
+   - **Zero Broken Showcases:** If *any* frame is softer than baseline, drifted, ghosted, letterboxed, or artifacted, **STOP — do not open the PR as ready or claim it looks sharp.** Bisect and fix the root cause (or misconfigured CLI params) first, then re-render and re-inspect every strip.
