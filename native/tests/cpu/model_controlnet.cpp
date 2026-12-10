@@ -1,5 +1,5 @@
 #include "check.h"
-#include "synth_safetensors.h"
+#include "controlnet_synth.h"
 #include "core/safetensors.h"
 #include "models/common/sampler.h"
 #include "models/h3/controlnet.h"
@@ -16,10 +16,10 @@
 using namespace h3;
 namespace fs = std::filesystem;
 using check::require;
+using test_controlnet::FakeNet;
+using test_controlnet::write_net;
 
 namespace {
-
-constexpr int k_adaln_rows = 6 * model::modalities * model::hidden;
 
 void expect_error(auto&& call, std::string_view part, const std::string& what) {
   const std::string message = check::error_of(call);
@@ -67,35 +67,6 @@ void test_options() {
     for (const engine::OptionDef& def : model::option_defs()) found = found || def.key == key;
     require(found, std::string(key) + " is a registered h3 option (CLI, serve and C ABI share the table)");
   }
-}
-
-struct FakeNet {
-  int blocks = 10;
-  int proj_cols = 4 * 49;
-  int adaln_cols = model::curve_dim;
-  std::vector<std::pair<std::string, std::string>> metadata = {
-      {"minimax_h3_fun_controlnet", "adaln_basis"},
-      {"control_blocks_places", "[0, 5, 10, 15, 20, 25, 30, 35, 40, 45]"},
-      {"inpaint_masked_pixel_mode", "post_norm"}};
-  std::vector<std::string> drop;
-};
-
-fs::path write_net(const fs::path& dir, const std::string& name, const FakeNet& net) {
-  test_synth::StBuilder st;
-  const std::vector<float> one(1, 0.f);
-  st.add_zeros("control_proj_in.weight", Dtype::f32, {model::hidden, net.proj_cols});
-  st.add_zeros("control_blocks.0.adaln_proj.linear.weight", Dtype::f32, {k_adaln_rows, net.adaln_cols});
-  for (const char* key : {"control_blocks.0.before_proj.weight", "control_blocks.0.attn.qkv_proj.weight",
-                          "control_blocks.0.attn.q_norm.weight", "control_blocks.0.mlp.fc1.weight"})
-    st.add_f32(key, {1}, one);
-  for (int n = 0; n < net.blocks; ++n)
-    st.add_f32("control_blocks." + std::to_string(n) + ".after_proj.weight", {1}, one);
-  test_synth::StBuilder kept;
-  for (auto& [key, view] : st.views)
-    if (std::find(net.drop.begin(), net.drop.end(), key) == net.drop.end()) kept.views.emplace_back(key, view);
-  const fs::path path = dir / name;
-  kept.write(path, net.metadata);
-  return path;
 }
 
 model::ControlHeader probe(const fs::path& path) { return model::controlnet::probe(Safetensors(path), path); }
