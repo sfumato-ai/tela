@@ -122,7 +122,7 @@ void test_shadow_fold_parity_and_pdd(const fs::path& dir, cudaStream_t stream, i
   st.write(lp);
 
   const auto h3_lin = model::linears_for(m.weights);
-  const lora::Stack br_stack = lora::open(std::array{lora::File{lp, 0.8f, lora::Apply::branch}}, h3_lin.all, model::lora_policy());
+  const lora::Stack br_stack = lora::open(std::array<lora::File, 1>{lora::File{lp, 0.8f, lora::Apply::branch}}, h3_lin.all, model::lora_policy());
   model::attach_branches(m, br_stack, stream);
   require(m.weights.blocks[0].adaln != m.weights.blocks[0].base_adaln, "adaln shadow-folded");
   require(m.weights.blocks[0].adaln_bias != m.weights.blocks[0].base_adaln_bias, "adaln_bias shadow-folded");
@@ -159,7 +159,7 @@ void test_shadow_fold_parity_and_pdd(const fs::path& dir, cudaStream_t stream, i
   stp.add_f32("final_layer.video_out.diff_b", {model::video_in}, db_vo);
   const fs::path pp = dir / "pdd4_single_dora.safetensors";
   stp.write(pp);
-  const lora::Stack p_stack = lora::open(std::array{lora::File{pp, 0.7f, lora::Apply::branch}}, p_h3.all, model::lora_policy());
+  const lora::Stack p_stack = lora::open(std::array<lora::File, 1>{lora::File{pp, 0.7f, lora::Apply::branch}}, p_h3.all, model::lora_policy());
   model::attach_branches(mp, p_stack, stream);
   const auto got_vo_b = test_gpu::download_vec<float>(mp.weights.head.video_b, p_vo_b_bank.size(), stream);
   for (int k = 0; k < 4; ++k) {
@@ -224,8 +224,8 @@ void test_streamed_parked_borrowed_rollback_clear_hotswap(const fs::path& dir, c
   const fs::path pa = dir / "swap_a.safetensors", pb = dir / "swap_b.safetensors";
   st_a.write(pa);
   st_b.write(pb);
-  const lora::Stack sa = lora::open(std::array{lora::File{pa, 1.f, lora::Apply::branch}}, h3_lin.all, model::lora_policy());
-  const lora::Stack sb = lora::open(std::array{lora::File{pb, 1.f, lora::Apply::branch}}, h3_lin.all, model::lora_policy());
+  const lora::Stack sa = lora::open(std::array<lora::File, 1>{lora::File{pa, 1.f, lora::Apply::branch}}, h3_lin.all, model::lora_policy());
+  const lora::Stack sb = lora::open(std::array<lora::File, 1>{lora::File{pb, 1.f, lora::Apply::branch}}, h3_lin.all, model::lora_policy());
 
   m.heap.park(stream);
   require(m.heap.is_parked() && m.heap.mapped() == 0, "heap parked");
@@ -271,7 +271,7 @@ void test_streamed_parked_borrowed_rollback_clear_hotswap(const fs::path& dir, c
     bad_basis.add_bf16("proj_out.basis_proj.lora_A.weight", {8, model::hidden}, lora_oracle::rand_f32(rng, 8 * model::hidden, 0.05f));
     const fs::path bad_p = dir / "bad_basis_rollback.safetensors";
     bad_basis.write(bad_p);
-    const lora::Stack bad_stack = lora::open(std::array{lora::File{bad_p, 1.f, lora::Apply::branch}}, h3_lin.all, model::lora_policy());
+    const lora::Stack bad_stack = lora::open(std::array<lora::File, 1>{lora::File{bad_p, 1.f, lora::Apply::branch}}, h3_lin.all, model::lora_policy());
     const std::string err = check::error_of([&] { model::attach_branches(m, bad_stack, stream); });
     require(!err.empty(), "bad_basis must throw");
     require(m.weights.branch_generation == prev_gen && m.weights.blocks[0].adaln == prev_adaln &&
@@ -318,7 +318,7 @@ void test_quantize_export_cond_bias_and_blas_stride_w(const fs::path& dir, cudaS
     st.add_bf16("blocks.0.adaln_proj.linear.lora_B.weight", {k_adaln_rows, 4}, lora_oracle::rand_f32(rng, k_adaln_rows * 4, 0.1f));
     const fs::path lp = dir / "adaln_only_fold.safetensors";
     st.write(lp);
-    const lora::Stack stack = lora::open(std::array{lora::File{lp, 1.f, lora::Apply::fold}}, h3_lin.all, model::lora_policy());
+    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{lp, 1.f, lora::Apply::fold}}, h3_lin.all, model::lora_policy());
     require(lora::factor_bytes(stack, lora::Apply::fold, h3_lin.block_adalns()[0].key) > 0, "adaln-only fold factor_bytes > 0");
     require(lora::factor_bytes(stack, lora::Apply::fold, h3_lin.block_gemms()[0].key) == 0, "block gemms untouched");
     ++cases;
@@ -391,7 +391,7 @@ void test_quantize_export_cond_bias_and_blas_stride_w(const fs::path& dir, cudaS
 
     const Safetensors st_ckpt(ckpt_p);
     const auto h3_lin = model::linears_for(false, 1, 1);
-    const lora::Stack stack = lora::open(std::array{lora::File{lp, 1.f, lora::Apply::fold}}, h3_lin.all, model::lora_policy());
+    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{lp, 1.f, lora::Apply::fold}}, h3_lin.all, model::lora_policy());
     std::optional<Safetensors> ov;
     Heap dummy_heap, sc;
     auto load = model::detail::make_load(ckpt_p, st_ckpt, stack, dummy_heap, stream, {}, ov);

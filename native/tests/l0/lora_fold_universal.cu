@@ -65,7 +65,7 @@ void test_lora_ranks_and_stacks(const fs::path& dir, cudaStream_t stream, int& c
     const fs::path p = dir / ("fold_r" + std::to_string(r) + ".safetensors");
     st.write(p);
 
-    const lora::Stack stack = lora::open(std::array{lora::File{p, 0.5f}}, lins);
+    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{p, 0.5f}}, lins);
     const auto got = run_fold_gpu(stack, lins[0].key, rows, cols, w0, stream);
     auto want = lora_oracle::f32_to_f64(w0);
     const auto delta = lora_oracle::matmul(lora_oracle::bf16_to_f64(lora_oracle::to_bf16(b)), rows, r,
@@ -90,7 +90,7 @@ void test_lora_ranks_and_stacks(const fs::path& dir, cudaStream_t stream, int& c
     const fs::path p1 = dir / "mix_1.safetensors", p2 = dir / "mix_2.safetensors";
     st1.write(p1);
     st2.write(p2);
-    const lora::Stack stack = lora::open(std::array{lora::File{p1, 0.8f}, lora::File{p2, -0.4f}}, lins);
+    const lora::Stack stack = lora::open(std::array<lora::File, 2>{lora::File{p1, 0.8f}, lora::File{p2, -0.4f}}, lins);
     const auto got = run_fold_gpu(stack, lins[0].key, rows, cols, w0, stream);
     auto want = lora_oracle::f32_to_f64(w0);
     const auto d1 = lora_oracle::matmul(lora_oracle::bf16_to_f64(lora_oracle::to_bf16(b1)), rows, 3,
@@ -120,7 +120,7 @@ void test_lora_ranks_and_stacks(const fs::path& dir, cudaStream_t stream, int& c
     st.add_bf16("k.lora_B.weight", {slice, R}, bk);
     const fs::path p = dir / "qkv_k_only.safetensors";
     st.write(p);
-    const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f}}, lins, pol);
+    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{p, 1.f}}, lins, pol);
     const auto got = run_fold_gpu(stack, lins[0].key, rows, cols, w0, stream);
     auto want = lora_oracle::f32_to_f64(w0);
     const auto dk = lora_oracle::matmul(lora_oracle::bf16_to_f64(lora_oracle::to_bf16(bk)), slice, R,
@@ -142,7 +142,7 @@ void test_lora_ranks_and_stacks(const fs::path& dir, cudaStream_t stream, int& c
     st.add_bf16("transformer_blocks.0.ff.net.0.proj.lora_B.weight", {rows, R}, b);
     const fs::path p = dir / "fc1_swap.safetensors";
     st.write(p);
-    const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f}}, lins, model::lora_policy());
+    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{p, 1.f}}, lins, model::lora_policy());
     const auto got = run_fold_gpu(stack, lins[0].key, rows, cols, w0, stream);
     auto want = lora_oracle::f32_to_f64(w0);
     const auto b_sw = lora_oracle::swap_halves_f64(lora_oracle::bf16_to_f64(lora_oracle::to_bf16(b)), rows, R);
@@ -166,7 +166,7 @@ void test_lokr_and_loha_fold(const fs::path& dir, cudaStream_t stream, int& case
     st.add_bf16("lycoris_blocks_0_attn_out_proj.lokr_w2", {r2, c2}, w2);
     const fs::path p = dir / "lokr_even.safetensors";
     st.write(p);
-    const lora::Stack stack = lora::open(std::array{lora::File{p, 0.7f}}, lins);
+    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{p, 0.7f}}, lins);
     const auto got = run_fold_gpu(stack, lins[0].key, rows, cols, w0, stream);
     auto want = lora_oracle::f32_to_f64(w0);
     const auto d = lora_oracle::kron_delta(lora_oracle::bf16_to_f64(lora_oracle::to_bf16(w1)), r1, c1,
@@ -186,7 +186,7 @@ void test_lokr_and_loha_fold(const fs::path& dir, cudaStream_t stream, int& case
     st.add_bf16("transformer_blocks.0.ff.net.0.proj.lokr_w2", {r2, c2}, w2);
     const fs::path p = dir / "lokr_odd_swap.safetensors";
     st.write(p);
-    const lora::Stack stack = lora::open(std::array{lora::File{p, 0.8f}}, lins, model::lora_policy());
+    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{p, 0.8f}}, lins, model::lora_policy());
     const auto got = run_fold_gpu(stack, lins[0].key, rows, cols, w0, stream);
     auto want = lora_oracle::f32_to_f64(w0);
     const auto d = lora_oracle::kron_delta(lora_oracle::bf16_to_f64(lora_oracle::to_bf16(w1)), r1, c1,
@@ -210,7 +210,7 @@ void test_lokr_and_loha_fold(const fs::path& dir, cudaStream_t stream, int& case
     st.add_scalar<float>("lycoris_blocks_0_attn_out_proj.alpha", Dtype::f32, 6.f);
     const fs::path p = dir / "lokr_decomp.safetensors";
     st.write(p);
-    const lora::Stack stack = lora::open(std::array{lora::File{p, 0.5f}}, lins);
+    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{p, 0.5f}}, lins);
     const auto got = run_fold_gpu(stack, lins[0].key, rows, cols, w0, stream);
     auto want = lora_oracle::f32_to_f64(w0);
     const auto w1 = lora_oracle::matmul(lora_oracle::bf16_to_f64(lora_oracle::to_bf16(w1a)), r1, 2,
@@ -237,7 +237,7 @@ void test_lokr_and_loha_fold(const fs::path& dir, cudaStream_t stream, int& case
     st.add_scalar<float>("lycoris_blocks_0_attn_out_proj.alpha", Dtype::f32, 4.f);
     const fs::path p = dir / "lokr_tucker_fold.safetensors";
     st.write(p);
-    const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f}}, lins);
+    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{p, 1.f}}, lins);
     const auto got = run_fold_gpu(stack, lins[0].key, rows, cols, w0, stream);
     auto want = lora_oracle::f32_to_f64(w0);
     const auto wa = lora_oracle::tucker_contract_wa(lora_oracle::bf16_to_f64(lora_oracle::to_bf16(w2a)), ra, r2,
@@ -286,7 +286,7 @@ void test_lokr_and_loha_fold(const fs::path& dir, cudaStream_t stream, int& case
     }
     const fs::path p = dir / (tucker ? "loha_tucker_fold.safetensors" : "loha_std_fold.safetensors");
     st.write(p);
-    const lora::Stack stack = lora::open(std::array{lora::File{p, 0.9f}}, lins);
+    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{p, 0.9f}}, lins);
     const auto got = run_fold_gpu(stack, lins[0].key, rows, cols, w0, stream);
     auto want = lora_oracle::f32_to_f64(w0);
     lora_oracle::apply_fold_f64(want, rows, cols, d, rows, 0, 0.9, 1.0, 0.9);
@@ -314,7 +314,7 @@ void test_dora_and_diff_and_h3_shapes(const fs::path& dir, cudaStream_t stream, 
     st.add_f32("blocks.0.attn.out_proj.dora_scale", {rows}, ds_out);
     const fs::path p = dir / ("dora_lora_" + std::to_string(int(strength * 10)) + ".safetensors");
     st.write(p);
-    const lora::Stack stack = lora::open(std::array{lora::File{p, strength}}, lins);
+    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{p, strength}}, lins);
     const auto got = run_fold_gpu(stack, lins[0].key, rows, cols, w0, stream);
     auto want = lora_oracle::f32_to_f64(w0);
     lora_oracle::apply_fold_f64(want, rows, cols, delta_lora, rows, 0, strength * 2.0, 2.0, strength,
@@ -330,7 +330,7 @@ void test_dora_and_diff_and_h3_shapes(const fs::path& dir, cudaStream_t stream, 
     st.add_f32("blocks.0.attn.out_proj.dora_scale", {rows, 1}, ds_out);
     const fs::path p = dir / "dora_diff.safetensors";
     st.write(p);
-    const lora::Stack stack = lora::open(std::array{lora::File{p, 0.75f}}, lins);
+    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{p, 0.75f}}, lins);
     const auto got = run_fold_gpu(stack, lins[0].key, rows, cols, w0, stream);
     auto want = lora_oracle::f32_to_f64(w0);
     lora_oracle::apply_fold_f64(want, rows, cols, lora_oracle::bf16_to_f64(lora_oracle::to_bf16(diff_w)), rows, 0,
@@ -352,7 +352,7 @@ void test_dora_and_diff_and_h3_shapes(const fs::path& dir, cudaStream_t stream, 
     st.add_f32("blocks.0.attn.out_proj.dora_scale", {1, in_cols}, dsi);
     const fs::path p = dir / "dora_input_multistrip.safetensors";
     st.write(p);
-    const lora::Stack stack = lora::open(std::array{lora::File{p, 0.7f}}, big_lins);
+    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{p, 0.7f}}, big_lins);
     const auto got1 = run_fold_gpu(stack, big_lins[0].key, in_rows, in_cols, wb, stream, std::size_t(1) << 20);
     const auto got2 = run_fold_gpu(stack, big_lins[0].key, in_rows, in_cols, wb, stream, std::size_t(1) << 20);
     require(got1 == got2, "input-axis DoRA 2-pass strip must be bit-deterministic");
@@ -371,7 +371,7 @@ void test_dora_and_diff_and_h3_shapes(const fs::path& dir, cudaStream_t stream, 
     st.add_f8("blocks.0.attn.out_proj.lora_B.weight", {rows, R}, b8);
     const fs::path p = dir / "fold_fp8.safetensors";
     st.write(p);
-    const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f}}, lins);
+    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{p, 1.f}}, lins);
     const auto got = run_fold_gpu(stack, lins[0].key, rows, cols, w0, stream);
     auto want = lora_oracle::f32_to_f64(w0);
     const auto d8 = lora_oracle::matmul(lora_oracle::e4m3_to_f64(b8), rows, R, lora_oracle::e4m3_to_f64(a8), cols);
@@ -399,7 +399,7 @@ void test_dora_and_diff_and_h3_shapes(const fs::path& dir, cudaStream_t stream, 
     st.add_bf16("diffusion_model.final_layer.video_out.lora_B.weight", {96, 4}, bp);
     const fs::path p = dir / "fold_h3_adaln_pdd.safetensors";
     st.write(p);
-    const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f}}, h3_lins);
+    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{p, 1.f}}, h3_lins);
     const auto got_a = run_fold_gpu(stack, h3_lins[0].key, adaln_rows, adaln_cols, wa, stream);
     auto want_a = lora_oracle::f32_to_f64(wa);
     const auto da = lora_oracle::matmul(lora_oracle::bf16_to_f64(lora_oracle::to_bf16(ba)), adaln_rows, ar,

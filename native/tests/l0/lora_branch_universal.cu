@@ -91,7 +91,7 @@ void test_lora_rank_sweeps(const fs::path& dir, cudaStream_t stream, int& cases)
       st.add_bf16("blocks.0.attn.out_proj.lora_B.weight", {ldy, r}, b_f);
       const fs::path p = dir / (std::string(tc.tag) + "_r" + std::to_string(r) + ".safetensors");
       st.write(p);
-      const lora::Stack stack = lora::open(std::array{lora::File{p, 0.7f, lora::Apply::branch}}, lins);
+      const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{p, 0.7f, lora::Apply::branch}}, lins);
       DeviceBuf<std::uint8_t> fmem(lora::factor_bytes(stack, lora::Apply::branch, lins[0].key));
       const auto factors = lora::read_factors(stack, lora::Apply::branch, lins[0].key, fmem.ptr, stream);
 
@@ -134,7 +134,7 @@ void test_stacks_slices_and_strip_cap(const fs::path& dir, cudaStream_t stream, 
     const fs::path p1 = dir / "br_mix1.safetensors", p2 = dir / "br_mix2.safetensors";
     s1.write(p1);
     s2.write(p2);
-    const lora::Stack stack = lora::open(std::array{lora::File{p1, 0.6f, lora::Apply::branch},
+    const lora::Stack stack = lora::open(std::array<lora::File, 2>{lora::File{p1, 0.6f, lora::Apply::branch},
                                                     lora::File{p2, -0.5f, lora::Apply::branch}}, lins);
     DeviceBuf<std::uint8_t> fmem(lora::factor_bytes(stack, lora::Apply::branch, lins[0].key));
     const auto factors = lora::read_factors(stack, lora::Apply::branch, lins[0].key, fmem.ptr, stream);
@@ -266,7 +266,7 @@ void test_lokr_mixed_and_branch_down(const fs::path& dir, cudaStream_t stream, i
     st.add_scalar<float>("lycoris_blocks_0_attn_out_proj.alpha", Dtype::f32, 3.f);
     const fs::path p = dir / "br_lokr_decomp.safetensors";
     st.write(p);
-    const lora::Stack stack = lora::open(std::array{lora::File{p, 0.8f, lora::Apply::branch}}, lins);
+    const lora::Stack stack = lora::open(std::array<lora::File, 1>{lora::File{p, 0.8f, lora::Apply::branch}}, lins);
     DeviceBuf<std::uint8_t> fmem(lora::factor_bytes(stack, lora::Apply::branch, lins[0].key));
     const auto factors = lora::read_factors(stack, lora::Apply::branch, lins[0].key, fmem.ptr, stream);
     const auto x_bf = lora_oracle::to_bf16(lora_oracle::rand_f32(rng, rows * cols, 0.35f));
