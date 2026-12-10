@@ -126,7 +126,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   std::string resolved_ckpt = standalone_http_upscale ? std::string{} : st.policy.startup_checkpoint;
   std::string target_family = standalone_http_upscale ? std::string{} : st.policy.startup_family;
   if (!req_model.empty() && ascii_lower(req_model) != "default" && ascii_lower(req_model) != "tela") {
-    const fs::path ckpt_path = parse::resolve_model(req_model, "diffusion_models", st.model_roots, "checkpoint");
+    const fs::path ckpt_path = parse::resolve_model(req_model, "diffusion_models", st.model_roots, "checkpoint", true, false);
     resolved_ckpt = ckpt_path.string();
     if (auto p = probe_cached(ckpt_path); p && p->family)
       target_family = p->spec.family ? std::string(p->spec.family) : std::string(p->family->name);
@@ -355,7 +355,14 @@ int serve(const ServeConfig& cfg) {
       { std::lock_guard<std::mutex> lk(meta_mu); active_model = loaded_name; startup_spec = sp; }
       if (!loaded_name.empty()) server.set_default_model(loaded_name);
       server.set_ready(true);
-      std::fprintf(stderr, "tela serve: ready model=%s ready_s=%.2f\n", loaded_name.c_str(), since_ms(start_tp) / 1000.0);
+      const std::string preset = engine::resolved_preset_label(eng);
+      if (preset.empty()) {
+        std::fprintf(stderr, "tela serve: ready model=%s ready_s=%.2f\n", loaded_name.c_str(),
+                     since_ms(start_tp) / 1000.0);
+      } else {
+        std::fprintf(stderr, "tela serve: ready model=%s preset=%s ready_s=%.2f\n", loaded_name.c_str(), preset.c_str(),
+                     since_ms(start_tp) / 1000.0);
+      }
       std::fflush(stderr);
     } catch (...) {
       load_error = std::current_exception();

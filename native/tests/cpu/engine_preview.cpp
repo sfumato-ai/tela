@@ -1,5 +1,6 @@
 #include "check.h"
 #include "engine/options.h"
+#include "engine/pipeline.h"
 #include "preview.h"
 
 #ifndef _WIN32
@@ -541,6 +542,42 @@ void test_preview_hud_branches() {
     require(snap.step == 5 && snap.steps == 10 && std::fabs(snap.last_step_ms - 125.0) < 1e-6 &&
                 std::fabs(snap.dit_ms - 750.0) < 1e-6,
             "Branch 3 null denoised and null decoded_rgb still advances timing");
+  }
+
+  {
+    const cli::HudSnapshot def_snap{};
+    require(def_snap.quant == "INT8", "HudSnapshot::quant default must be INT8, got: " + def_snap.quant);
+
+    h3_progress_event captured{};
+    auto cap_cb = [](void* raw, const h3_progress_event* ev) { *static_cast<h3_progress_event*>(raw) = *ev; };
+    engine::emit_progress(cap_cb, &captured, H3_STAGE_ENCODE_START, 0, 1, 0, 24, 1280, 720, 25);
+    require(captured.encode_ms < 0.0 && captured.dit_ms < 0.0 && captured.decode_ms < 0.0,
+            "emit_progress defaults encode_ms/dit_ms/decode_ms to -1.0");
+
+    cli::PreviewHud hud("upscaled.mp4");
+    engine::ProgressMeta pm{
+        .gpu_name = "RTX 4090",
+        .quant = "INT8",
+        .cc = 89,
+        .resident_blocks = 24,
+        .total_blocks = 24,
+        .vram_budget = std::size_t(16) << 30,
+    };
+    engine::emit_progress(cli::PreviewHud::callback, &hud, H3_STAGE_ENCODE_START, 0, 1, 0, 24, 1280, 720, 25, pm);
+    const cli::HudSnapshot snap = hud.snapshot();
+    hud.finish();
+    require(snap.gpu_name == "RTX 4090" && snap.cc == 89 && snap.quant == "INT8" &&
+                snap.resident_blocks == 24 && snap.total_blocks == 24 &&
+                snap.encode_ms < 0.0 && snap.dit_ms < 0.0 && snap.decode_ms < 0.0,
+            "emit_progress with ProgressMeta populates GPU/quant and keeps uncompleted stage timers < 0");
+    const auto lines = cli::format_hud_lines(snap);
+    const std::string line1 = strip_ansi(lines[0]);
+    const std::string line5 = strip_ansi(lines[4]);
+    require(line1.find("RTX 4090 (sm_89)") != std::string::npos && line1.find("INT8") != std::string::npos,
+            "HUD line 1 renders real GPU and quant: " + line1);
+    require(line5.find("enc --") != std::string::npos && line5.find("dit --") != std::string::npos &&
+                line5.find("dec --") != std::string::npos,
+            "HUD line 5 shows -- instead of 0.0 s before stages complete: " + line5);
   }
 }
 

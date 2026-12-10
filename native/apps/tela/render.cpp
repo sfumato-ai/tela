@@ -338,8 +338,7 @@ ProbedCliTarget probe_cli_target(const std::vector<std::string>& options) {
   views.reserve(options.size());
   for (const std::string& o : options) views.emplace_back(o);
   try {
-    out.parsed = engine::parse(views);
-    engine::apply_env_defaults(out.parsed);
+    out.parsed = engine::parse_with_auto_preset(views);
   } catch (...) {
     return out;
   }
@@ -347,12 +346,12 @@ ProbedCliTarget probe_cli_target(const std::vector<std::string>& options) {
   if (!out.parsed.checkpoint.empty()) {
     out.checkpoint = out.parsed.checkpoint;
     try {
-      out.checkpoint = parse::resolve_model(out.checkpoint, "diffusion_models", roots, "checkpoint");
+      out.checkpoint = parse::resolve_model(out.checkpoint, "diffusion_models", roots, "checkpoint", true, false);
     } catch (...) {}
   } else if (out.parsed.upscaler) {
     out.standalone_upscaler = true;
     try {
-      out.checkpoint = engine::resolve_upscaler_path(out.parsed.upscaler->checkpoint, roots);
+      out.checkpoint = engine::resolve_upscaler_path(out.parsed.upscaler->checkpoint, roots, false);
     } catch (...) {}
   } else {
     for (const engine::Family& f : engine::families()) {
@@ -388,8 +387,7 @@ void run_dry_run(const RenderCli& cli) {
   std::vector<std::string_view> views;
   views.reserve(cli.spec.options.size());
   for (const std::string& o : cli.spec.options) views.emplace_back(o);
-  engine::Options parsed = engine::parse(views);
-  engine::apply_env_defaults(parsed);
+  engine::Options parsed = engine::parse_with_auto_preset(views);
 
   const fs::path& resolved_ckpt = target.checkpoint;
   const auto& probed = target.probed;
@@ -403,6 +401,8 @@ void run_dry_run(const RenderCli& cli) {
   nlohmann::json plan = {
       {"dry_run", true},
       {"version", H3_VERSION},
+      {"preset", parse::utf8_from_path(parsed.preset)},
+      {"preset_auto", parsed.is_auto_preset},
       {"checkpoint", resolved_ckpt.string()},
       {"family", probed && probed->family ? std::string(probed->family->name) : std::string{}},
       {"format", checkpoint_format_label(resolved_ckpt.filename().string())},

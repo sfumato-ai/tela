@@ -38,7 +38,7 @@ std::optional<ArchConfig> probe_arch(const Safetensors& st);
 std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st);
 Options parse(const engine::Options& base);
 std::filesystem::path resolve_alias(std::string_view alias, std::span<const parse::ModelRoot> roots);
-std::filesystem::path resolve_vae_path(const engine::Options& base, const Options& opts);
+std::filesystem::path resolve_vae_path(const engine::Options& base, const Options& opts, bool emit_log = true);
 void validate(const engine::Options& base);
 
 }

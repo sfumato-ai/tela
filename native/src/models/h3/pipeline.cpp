@@ -192,7 +192,7 @@ void build_default_knots(model::Options& options, const char* head_source = null
   }
 }
 
-model::Options resolve_options(model::Options options, bool query_gpu = true) {
+model::Options resolve_options(model::Options options, bool query_gpu = true, bool emit_log = true) {
   engine::apply_env_defaults(options);
   const auto roots = parse::model_search_roots(options.has_explicit_models ? options.models : fs::path{});
   const bool has_fp4 = query_gpu ? gpu::has_fp4_device(options.device) : false;
@@ -202,38 +202,38 @@ model::Options resolve_options(model::Options options, bool query_gpu = true) {
     throw std::runtime_error(options.pack.is_remake
                                  ? "remake mode requires an explicit --checkpoint (e.g. viggle_remake_swap_*)"
                                  : "the checkpoint is not set (--checkpoint, or a preset that names it)");
-  options.checkpoint = parse::resolve_model(options.checkpoint, "diffusion_models", roots, "checkpoint");
+  options.checkpoint = parse::resolve_model(options.checkpoint, "diffusion_models", roots, "checkpoint", true, emit_log);
   if (!options.has_explicit_text_encoder) {
     if (!options.has_explicit_text_precision) {
       options.text_encoder = model::find_default_text_encoder(roots, has_fp4);
     } else if (text_encoder::is_nvfp4_precision(options.text_precision)) {
       std::error_code ec;
-      if (!fs::is_regular_file(parse::resolve_model(options.text_encoder, "text_encoders", roots, "text_encoder", false), ec)) {
-        const fs::path awq = parse::resolve_model(model::k_text_nvfp4_awq_file, "text_encoders", roots, "text_encoder", false);
+      if (!fs::is_regular_file(parse::resolve_model(options.text_encoder, "text_encoders", roots, "text_encoder", false, false), ec)) {
+        const fs::path awq = parse::resolve_model(model::k_text_nvfp4_awq_file, "text_encoders", roots, "text_encoder", false, false);
         if (fs::is_regular_file(awq, ec)) options.text_encoder = awq;
       }
     }
   }
-  options.text_encoder = parse::resolve_model(options.text_encoder, "text_encoders", roots, "text_encoder", false);
+  options.text_encoder = parse::resolve_model(options.text_encoder, "text_encoders", roots, "text_encoder", false, emit_log);
   options.text_precision = model::resolve_text_precision(options, has_fp4);
   if (!options.plato_key.empty())
-    options.plato_key = parse::resolve_model(options.plato_key, "plato_keys", roots, "plato_key");
-  model::resolve_vae_paths(options, roots, true);
+    options.plato_key = parse::resolve_model(options.plato_key, "plato_keys", roots, "plato_key", true, emit_log);
+  model::resolve_vae_paths(options, roots, true, emit_log);
   if (!options.tokenizer.empty())
-    options.tokenizer = parse::resolve_model(options.tokenizer, "text_encoders", roots, "tokenizer");
+    options.tokenizer = parse::resolve_model(options.tokenizer, "text_encoders", roots, "tokenizer", true, emit_log);
   if (!options.dwd_adapter.empty()) {
     const fs::path dm = parse::resolve_model(options.dwd_adapter, "diffusion_models", roots, "dwd_adapter",
-                                             !parse::is_bare_filename(options.dwd_adapter));
+                                             !parse::is_bare_filename(options.dwd_adapter), emit_log);
     std::error_code ec;
     options.dwd_adapter = (!parse::is_bare_filename(options.dwd_adapter) || (fs::exists(dm, ec) && !ec))
                               ? dm
-                              : parse::resolve_model(options.dwd_adapter, "loras", roots, "dwd_adapter");
+                              : parse::resolve_model(options.dwd_adapter, "loras", roots, "dwd_adapter", true, emit_log);
   }
   if (options.latent_upscaler.active()) {
     options.latent_upscaler.checkpoint = parse::resolve_model(
-        options.latent_upscaler.checkpoint, "latent_upscale_models", roots, "latent_upscaler");
+        options.latent_upscaler.checkpoint, "latent_upscale_models", roots, "latent_upscaler", true, emit_log);
   }
-  engine::resolve_loras(options, roots, query_gpu);
+  engine::resolve_loras(options, roots, query_gpu, emit_log);
   if (options.auto_preset_lora_count > 0 && options.auto_preset_lora_count <= options.loras.size()) {
     bool user_has_basis = false;
     for (std::size_t i = options.auto_preset_lora_count; i < options.loras.size(); ++i)
@@ -243,10 +243,10 @@ model::Options resolve_options(model::Options options, bool query_gpu = true) {
                           options.loras.begin() + static_cast<std::ptrdiff_t>(options.auto_preset_lora_count));
       if (!options.has_explicit_knots) options.pack.knots.clear();
       options.auto_preset_lora_count = 0;
-      log("anyflow2", "replaced implicit default preset LoRA with AnyFlow 2.0 adapter");
+      if (emit_log) log("anyflow2", "replaced implicit default preset LoRA with AnyFlow 2.0 adapter");
     }
   }
-  for (refmod::Spec& rm : options.refmods) rm.path = refmod::resolve_path(rm.path.string(), roots);
+  for (refmod::Spec& rm : options.refmods) rm.path = refmod::resolve_path(rm.path.string(), roots, emit_log);
   if (options.codec_opsd.mode == engine::RefTokensMode::codec &&
       (options.codec_opsd.lora.empty() || options.codec_opsd.lora_strength <= 0.f))
     throw std::runtime_error(
@@ -254,7 +254,7 @@ model::Options resolve_options(model::Options options, bool query_gpu = true) {
         "HikariDawn/CodecOPSD-H3-Ref2VA codecopsd_minimax_h3_ref2va.safetensors --local-dir \"$TELA_MODELS/loras\" "
         "then add --lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref");
   if (!options.codec_opsd.lora.empty())
-    options.codec_opsd.lora = parse::resolve_model(options.codec_opsd.lora, "loras", roots, "ref_lora");
+    options.codec_opsd.lora = parse::resolve_model(options.codec_opsd.lora, "loras", roots, "ref_lora", true, emit_log);
   return options;
 }
 
@@ -911,7 +911,7 @@ void validate_options(const engine::Options& common) {
   const model::Options parsed = model::parse(common, false);
   models::h3::check_latent_upscaler_guards(parsed, common);
   if (parsed.checkpoint.empty()) { models::h3::check_canvas_options(parsed); return; }
-  const model::Options opts = resolve_options(parsed, false);
+  const model::Options opts = resolve_options(parsed, false, false);
   check_files(opts, true);
   std::error_code ec;
   if (fs::file_size(opts.checkpoint, ec) >= 8 && !ec) {
@@ -1045,7 +1045,7 @@ const char* quant_label(const gpu::Precision& p) noexcept {
     case linear::Format::bf16: return "BF16";
     case linear::Format::nvfp4: return p.linear == linear::Path::w4a8 ? "NVFP4A8" : "NVFP4";
   }
-  return "W4A4";
+  return "INT8";
 }
 
 std::filesystem::path resolve_adapter_overlay(const Options& options) {

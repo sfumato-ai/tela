@@ -1735,6 +1735,185 @@ int main() {
                         m2.loras[1].strength == 0.4f && err2.find("warning: duplicate LoRA") == std::string::npos,
                     "two distinct explicit LoRAs preserved untouched with zero warning");
           }
+
+          {
+            const fs::path log_models = scratch / "silent_probe_models";
+            fs::create_directories(log_models / "diffusion_models");
+            fs::create_directories(log_models / "vae");
+            fs::create_directories(log_models / "loras");
+            fs::create_directories(log_models / "refmods");
+            fs::create_directories(log_models / "text_encoders");
+            const fs::path ckpt_f = log_models / "diffusion_models" / "minimax-h3-test.safetensors";
+            const fs::path vae_f = log_models / "vae" / model::k_vae_fp16_file;
+            const fs::path vae_d = log_models / "vae" / model::k_vae_int8_file;
+            const fs::path aud_f = log_models / "vae" / "minimax_h3_audio_vae_fp32.safetensors";
+            const fs::path lora_f = log_models / "loras" / "test_lora.safetensors";
+            const fs::path ref_f = log_models / "refmods" / "test_rm.safetensors";
+            const fs::path up_f = log_models / "diffusion_models" / "seedvr2_test.safetensors";
+            write_h3_stub(ckpt_f, true);
+            {
+              const std::uint16_t z = 0x3f80;
+              const h3::TensorView tv{h3::Dtype::bf16, {1, 1}, reinterpret_cast<const std::byte*>(&z), sizeof(z)};
+              const std::vector<std::pair<std::string, h3::TensorView>> lt = {
+                  {"blocks.0.attn.qkv_proj.lora_down.weight", tv}};
+              h3::write_safetensors(lora_f, lt);
+            }
+            std::ofstream(vae_f) << "v";
+            std::ofstream(vae_d) << "vd";
+            std::ofstream(aud_f) << "a";
+            std::ofstream(ref_f) << "r";
+            std::ofstream(up_f) << "u";
+            const h3::parse::ModelRoot lroot{log_models, "test"};
+            const std::span<const h3::parse::ModelRoot> lroots(&lroot, 1);
+
+            const std::string silent_rm = capture_stderr([&] {
+              require(h3::parse::resolve_model("minimax-h3-test.safetensors", "diffusion_models", lroots, "checkpoint",
+                                               true, false) == ckpt_f,
+                      "silent resolve_model resolves bare filename");
+              require(engine::resolve_upscaler_path("seedvr2_test.safetensors", lroots, false) == up_f,
+                      "silent resolve_upscaler_path resolves bare filename");
+              require(h3::refmod::resolve_path("test_rm", lroots, false) == ref_f,
+                      "silent refmod::resolve_path resolves bare name");
+              model::Options mo{};
+              model::resolve_vae_paths(mo, lroots, true, false);
+              engine::Options eo{};
+              eo.loras.push_back({.path = "test_lora.safetensors", .strength = 1.f});
+              engine::resolve_loras(eo, lroots, true, false);
+            });
+            require(silent_rm.empty(), "emit_log=false must suppress all model resolution logs, got: " + silent_rm);
+
+            const std::string loud_rm = capture_stderr([&] {
+              (void)h3::parse::resolve_model("minimax-h3-test.safetensors", "diffusion_models", lroots, "checkpoint",
+                                             true, true);
+            });
+            require(count_substr(loud_rm, "model checkpoint=") == 1,
+                    "emit_log=true must emit checkpoint log exactly once, got: " + loud_rm);
+
+            const engine::Family* h3_fam = nullptr;
+            for (const engine::Family& f : engine::families()) {
+              if (std::string_view(f.name) == "h3") h3_fam = &f;
+            }
+            require(h3_fam != nullptr && h3_fam->validate != nullptr, "h3 family available");
+            const std::string val_ckpt = "checkpoint=" + ckpt_f.string();
+            const std::string val_models = "models=" + log_models.string();
+            const std::vector<std::string_view> val_pairs = {
+                val_ckpt, val_models, "lora=test_lora.safetensors:1.0", "refmod=test_rm"};
+            const engine::Options val_opts = engine::parse(val_pairs);
+            const std::string val_stderr = capture_stderr([&] { h3_fam->validate(val_opts); });
+            require(val_stderr.find("model ") == std::string::npos && val_stderr.find("anyflow2") == std::string::npos,
+                    "h3 validate_options must emit zero model/anyflow2 logs, got: " + val_stderr);
+
+            const CliResult dry_auto = run_h3(
+                h3_bin, {"render", "--prompt", "hi", "--models", log_models.string(), "--dry-run"});
+            require(dry_auto.code == 0, "--dry-run auto preset succeeded: " + dry_auto.output);
+            require(dry_auto.output.find("model ") == std::string::npos,
+                    "--dry-run must not leak model logs to stderr/stdout: " + dry_auto.output);
+            const auto dry_auto_j = nlohmann::json::parse(dry_auto.output);
+            require(dry_auto_j.contains("preset") && dry_auto_j.contains("preset_auto") &&
+                        dry_auto_j["preset"].is_string() && dry_auto_j["preset_auto"].is_boolean(),
+                    "--dry-run JSON exposes preset and preset_auto");
+            if (!engine::find_default_preset(h3_bin.parent_path()).empty()) {
+              require(!dry_auto_j["preset"].get<std::string>().empty() && dry_auto_j["preset_auto"].get<bool>(),
+                      "--dry-run auto-loads default.txt when installed");
+            }
+
+            const CliResult dry_explicit = run_h3(
+                h3_bin,
+                {"render", "--prompt", "hi", "--preset", custom_preset.string(), "--models", log_models.string(),
+                 "--dry-run"});
+            require(dry_explicit.code == 0, "--dry-run explicit preset succeeded: " + dry_explicit.output);
+            const auto dry_exp_j = nlohmann::json::parse(dry_explicit.output);
+            require(dry_exp_j["preset"].get<std::string>().find("custom_preset.txt") != std::string::npos &&
+                        !dry_exp_j["preset_auto"].get<bool>(),
+                    "--dry-run explicit --preset reports path with preset_auto=false");
+
+            const CliResult dry_ckpt = run_h3(
+                h3_bin,
+                {"render", "--prompt", "hi", "--checkpoint", ckpt_f.string(), "--models", log_models.string(),
+                 "--dry-run"});
+            require(dry_ckpt.code == 0, "--dry-run explicit checkpoint succeeded: " + dry_ckpt.output);
+            const auto dry_ckpt_j = nlohmann::json::parse(dry_ckpt.output);
+            require(dry_ckpt_j["preset"].get<std::string>().empty() && !dry_ckpt_j["preset_auto"].get<bool>(),
+                    "--dry-run explicit --checkpoint clears preset and preset_auto");
+          }
+
+          {
+            const fs::path doc_cache = scratch / "doc_cache";
+            const fs::path doc_spill = scratch / "doc_spill";
+            fs::create_directories(doc_cache / "w4a4");
+            fs::create_directories(doc_cache / "nvfp4");
+            fs::create_directories(doc_cache / "text-w4a16");
+            fs::create_directories(doc_cache / "prompts");
+            fs::create_directories(doc_spill);
+            std::ofstream(doc_cache / "nvfp4" / "k1.safetensors") << std::string(1024, 'a');
+            std::ofstream(doc_cache / "text-w4a16" / "t1.bin") << std::string(2048, 'b');
+            std::ofstream(doc_cache / "prompts" / "p1.bin") << std::string(512, 'c');
+
+            check::EnvGuard g_tc("TELA_CACHE", doc_cache.string()),
+                            g_sd("TELA_SPILL_DIR", doc_spill.string()),
+                            g_rb("TELA_RAM_BUDGET", "12gb"),
+                            g_vb("TELA_VRAM_BUDGET", "16gb"),
+                            g_pc("TELA_PRELOAD_CODECS", "on");
+
+            const cli::DoctorReport drep = cli::collect_doctor_report(0, scratch / "no_models_here");
+            require(drep.os_name == (h3::os::k_is_windows ? "windows" : "linux"), "doctor reports OS");
+            require(drep.spill_dir == doc_spill && drep.spill_writable && drep.spill_free_bytes > 0,
+                    "doctor probes spill_dir writable and free bytes");
+            require(drep.ram_budget_bytes == (std::size_t(12) << 30), "doctor reports TELA_RAM_BUDGET");
+            require(drep.env_overrides.count("TELA_RAM_BUDGET") == 1 &&
+                        drep.env_overrides.count("TELA_VRAM_BUDGET") == 1 &&
+                        drep.env_overrides.count("TELA_SPILL_DIR") == 1 &&
+                        drep.env_overrides.count("TELA_PRELOAD_CODECS") == 1,
+                    "doctor captures all active env overrides");
+            require(drep.cache_subdirs.size() >= 3, "doctor scans additional cache subdirs");
+            const auto djson = cli::doctor::to_json(drep);
+            require(djson["host"]["os"] == drep.os_name &&
+                        djson["host"].contains("effective_available_bytes") &&
+                        djson["host"].contains("pin_free_bytes") &&
+                        djson["host"].contains("allow_pin") &&
+                        djson["host"]["ram_budget_bytes"] == (std::size_t(12) << 30) &&
+                        djson["host"].contains("unified") &&
+                        djson["host"]["env"]["TELA_RAM_BUDGET"] == "12gb" &&
+                        djson["spill"]["dir"] == doc_spill.string() &&
+                        djson["spill"]["writable"] == true &&
+                        djson["assets"].contains("presets") &&
+                        djson["cache"].contains("subdirs") &&
+                        djson["gpu"].contains("unified"),
+                    "doctor JSON includes all upgraded diagnostics");
+
+            cli::DoctorReport rich = drep;
+            rich.cuda_ok = true;
+            rich.gpu_name = "RTX 4090";
+            rich.cc = 89;
+            rich.driver_version = 12080;
+            rich.runtime_version = 12080;
+            rich.support_status = "supported";
+            rich.vram_free_bytes = 20ull << 30;
+            rich.vram_total_bytes = 24ull << 30;
+            rich.models_dir = scratch;
+            rich.models_free_bytes = 50ull << 30;
+            rich.roots = {{scratch, "explicit", true}};
+            rich.missing_components = {"text_encoders", "vae"};
+            rich.presets = {"default.txt", "viggle-remake.txt"};
+            rich.codec_gazer = true;
+            const std::string rich_txt = cli::format_doctor_text(rich, false);
+            require(rich_txt.find("driver=12.8/rt=12.8") != std::string::npos &&
+                        rich_txt.find("te=0 vae=0 lora=0") != std::string::npos &&
+                        rich_txt.find("missing=text_encoders,vae") != std::string::npos &&
+                        rich_txt.find("free=50.0 GB") != std::string::npos &&
+                        rich_txt.find("codec_gazer=on") != std::string::npos &&
+                        rich_txt.find("os=" + rich.os_name) != std::string::npos &&
+                        rich_txt.find("TELA_RAM_BUDGET=12.0 GB") != std::string::npos &&
+                        rich_txt.find("spill") != std::string::npos &&
+                        rich_txt.find("presets=[default.txt, viggle-remake.txt]") != std::string::npos &&
+                        rich_txt.find("nvfp4=1") != std::string::npos,
+                    "doctor text renders all upgraded diagnostics cleanly:\n" + rich_txt);
+
+            const CliResult hlp_env = run_h3(h3_bin, {"--help"});
+            require(hlp_env.code == 0 && hlp_env.output.find("TELA_RAM_BUDGET") != std::string::npos &&
+                        hlp_env.output.find("TELA_SPILL_DIR") != std::string::npos,
+                    "--help env lists TELA_RAM_BUDGET and TELA_SPILL_DIR");
+          }
         }
 
         const fs::path aud_a = scratch / "voice1.wav", aud_b = scratch / "voice2.wav";

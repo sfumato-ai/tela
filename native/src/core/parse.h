@@ -389,10 +389,10 @@ inline std::vector<ModelRoot> model_search_roots(const std::filesystem::path& ex
 
 inline std::filesystem::path resolve_model(const std::filesystem::path& spec, std::string_view folder,
                                            std::span<const ModelRoot> roots, std::string_view role,
-                                           bool required = true) {
+                                           bool required = true, bool emit_log = true) {
   namespace fs = std::filesystem;
   if (spec.empty() || !is_bare_filename(spec)) {
-    if (!spec.empty()) log("model", std::string(role) + "=" + utf8_from_path(spec) + " [path]");
+    if (!spec.empty() && emit_log) log("model", std::string(role) + "=" + utf8_from_path(spec) + " [path]");
     return spec;
   }
   std::error_code ec;
@@ -411,8 +411,10 @@ inline std::filesystem::path resolve_model(const std::filesystem::path& spec, st
     }
   }
   if (!hit.empty()) {
-    log("model", std::string(role) + "=" + utf8_from_path(hit) + " [" + hit_src + "]" +
-                     (shadows.empty() ? "" : " (shadows " + shadows + ")"));
+    if (emit_log) {
+      log("model", std::string(role) + "=" + utf8_from_path(hit) + " [" + hit_src + "]" +
+                       (shadows.empty() ? "" : " (shadows " + shadows + ")"));
+    }
     return hit;
   }
   if (!required) return roots.empty() ? spec : roots.front().dir / sub / spec;

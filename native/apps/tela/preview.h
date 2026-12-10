@@ -45,7 +45,7 @@ enum class HudPhase : std::uint8_t { calibrate, encode, sample, decode, done };
 
 struct HudSnapshot {
   HudPhase phase = HudPhase::encode;
-  std::string calibrate_label, output_name = "out.mp4", gpu_name = "GPU", quant = "W4A4";
+  std::string calibrate_label, output_name = "out.mp4", gpu_name = "GPU", quant = "INT8";
   int cc = 0, frames = 0, width = 0, height = 0;
   int step = 0, steps = 6, block = 0, blocks = 50, packed_rows = 0, resident_blocks = 50, total_blocks = 50;
   bool is_spark = true, has_decode = true;

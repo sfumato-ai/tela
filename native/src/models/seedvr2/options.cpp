@@ -250,11 +250,11 @@ fs::path resolve_alias(std::string_view alias, std::span<const parse::ModelRoot>
   return {};
 }
 
-fs::path resolve_vae_path(const engine::Options& base, const Options& opts) {
+fs::path resolve_vae_path(const engine::Options& base, const Options& opts, bool emit_log) {
   const auto roots = parse::model_search_roots(base.has_explicit_models ? base.models : fs::path{});
   if (!opts.vae.empty()) {
     if (!parse::is_bare_filename(opts.vae)) return opts.vae;
-    return parse::resolve_model(opts.vae, "vae", roots, "seedvr2 vae");
+    return parse::resolve_model(opts.vae, "vae", roots, "seedvr2 vae", true, emit_log);
   }
 
   const std::vector<parse::ModelRoot> search = quant::vae_search_roots(roots, base.checkpoint);
@@ -281,7 +281,7 @@ void validate(const engine::Options& base) {
 
   const Options opts = parse(base);
   if (!base.checkpoint.empty()) {
-    const fs::path vae_path = resolve_vae_path(base, opts);
+    const fs::path vae_path = resolve_vae_path(base, opts, false);
     if (vae_path.empty())
       throw parse::ValidationError(
           "seedvr2: EMA VAE not found (place seedvr2_ema_vae_fp16.safetensors in vae/ or pass :vae=<path>)", "upscaler");

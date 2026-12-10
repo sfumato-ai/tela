@@ -13,7 +13,7 @@
 Every generation run writes one structured summary line to `stderr` right after the render line:
 
 ```text
-[tela:perf] qkv_chunk=OFF(rows<=32k) quant_norm=ON attn_gate=ON swiglu_quant=ON mlp_gate=ON text_evictions=1 heap_parks=0 streamed_blocks=0/50 overlap_encode=OFF enc=1.42s dit=0.85s vae=0.21s total=2.55s
+[tela:perf] qkv_chunk=OFF(rows<=32k) quant_norm=ON attn_gate=ON swiglu_quant=ON mlp_gate=ON cuda_graph=ON(replays=5) ref_cache=OFF text_evictions=1 heap_parks=0 streamed_blocks=0/50 overlap_encode=OFF enc=1.42s dit=0.85s vae=0.21s total=2.55s vram_plan=resident=50/50
 [tela:perf:warn] text_evictions=1 (text_encoder evicted after encode_prompt)
 ```
 
@@ -22,11 +22,15 @@ Every generation run writes one structured summary line to `stderr` right after 
 | Field | Meaning |
 |---|---|
 | `qkv_chunk`, `quant_norm`, `attn_gate`, `swiglu_quant`, `mlp_gate` | Status of the 5 DiT block fusions: `ON`, `OFF(<reason>)` (e.g. `user`, `branch_lora`, `ref_lora`, `bf16`, `mode`, `small_l2`, `group_rank`, `rows<=32k`), or `N/A`. |
+| `cuda_graph` | CUDA Graph capture/replay status: `ON(replays=N)`, `ON(replays=N,partial=<reason>)`, `OFF(<reason>)`, or `N/A`. |
+| `ref_cache` | Reference token KV cache status: `ON(steps=<list>,ref=<pct>%)` or `OFF`. |
 | `text_evictions` | Number of times `text_encoder` was evicted after `encode_prompt()` (`0` is ideal; `> 0` reloads 25.9 GB on repeat/CFG/windowed prompts). |
 | `heap_parks` | Mid-render DiT weight evictions to host RAM (`0` is ideal; `> 0` triggers a multi-second D2H/H2D roundtrip). |
 | `streamed_blocks` | DiT blocks streamed over PCIe per step (`0/50` = all 50 blocks resident in VRAM). |
 | `overlap_encode` | `ON` when prompt encoding overlapped with Video/Audio VAE encoding on a separate CUDA stream. |
+| `gpu_limit` | Active GPU duty-cycle ceiling percentage (printed when `< 100%`, e.g., `gpu_limit=60%`). |
 | `enc`, `dit`, `vae`, `total` | Wall-clock stage durations in seconds (lower is better). |
+| `vram_plan` | Active VRAM residency plan summary selected by the planner (omitted when unset). |
 
 Whenever any fusion unexpectedly drops to `OFF`, `text_evictions > 0`, `heap_parks > 0`, or a fallback note fires, `tela` emits a `[tela:perf:warn]` line explaining why.
 

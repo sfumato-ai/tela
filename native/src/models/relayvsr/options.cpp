@@ -302,11 +302,11 @@ fs::path resolve_alias(std::string_view alias, std::span<const parse::ModelRoot>
   return {};
 }
 
-fs::path resolve_vae_path(const engine::Options& base, const Options& opts, int upscale_factor) {
+fs::path resolve_vae_path(const engine::Options& base, const Options& opts, int upscale_factor, bool emit_log) {
   const auto roots = parse::model_search_roots(base.has_explicit_models ? base.models : fs::path{});
   if (!opts.vae.empty()) {
     if (!parse::is_bare_filename(opts.vae)) return opts.vae;
-    return parse::resolve_model(opts.vae, "vae", roots, "relayvsr vae");
+    return parse::resolve_model(opts.vae, "vae", roots, "relayvsr vae", true, emit_log);
   }
 
   const std::vector<parse::ModelRoot> search = quant::vae_search_roots(roots, base.checkpoint);
@@ -348,7 +348,7 @@ void validate(const engine::Options& base) {
         }
       }
     }
-    const fs::path vae_path = resolve_vae_path(base, opts, upscale_factor);
+    const fs::path vae_path = resolve_vae_path(base, opts, upscale_factor, false);
     if (vae_path.empty()) {
       throw parse::ValidationError(
           "relayvsr: Flash VAE not found (place relayvsr_flash_vae_x" + std::to_string(upscale_factor) +

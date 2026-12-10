@@ -587,17 +587,18 @@ Spec parse_spec(std::string_view text) {
   return spec;
 }
 
-fs::path resolve_path(std::string_view spec, std::span<const parse::ModelRoot> roots) {
+fs::path resolve_path(std::string_view spec, std::span<const parse::ModelRoot> roots, bool emit_log) {
   if (spec.empty()) fail("refmod path is empty");
   if (spec == "." || spec == "..") fail("invalid refmod path '" + std::string(spec) + "'");
   const fs::path p = parse::path_from_utf8(spec);
-  if (!parse::is_bare_filename(p)) return parse::resolve_model(p, "refmods", roots, "refmod");
-  return parse::resolve_model(parse::path_from_utf8(ensure_safetensors_ext(spec)), "refmods", roots, "refmod");
+  if (!parse::is_bare_filename(p)) return parse::resolve_model(p, "refmods", roots, "refmod", true, emit_log);
+  return parse::resolve_model(parse::path_from_utf8(ensure_safetensors_ext(spec)), "refmods", roots, "refmod", true,
+                              emit_log);
 }
 
-fs::path resolve_path(std::string_view spec, const fs::path& explicit_models_dir) {
+fs::path resolve_path(std::string_view spec, const fs::path& explicit_models_dir, bool emit_log) {
   const auto roots = parse::model_search_roots(explicit_models_dir);
-  return resolve_path(spec, roots);
+  return resolve_path(spec, roots, emit_log);
 }
 
 fs::path resolve_save_path(std::string_view out_spec, const fs::path& explicit_models_dir) {

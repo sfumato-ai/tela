@@ -44,17 +44,28 @@ struct DoctorFileEntry {
   bool is_upscaler = false;
 };
 
+struct DoctorCacheSubdir {
+  std::string name;
+  std::size_t files = 0;
+  std::uint64_t bytes = 0;
+};
+
 struct DoctorReport {
   bool cuda_ok = false, ffmpeg_ok = false, ffprobe_ok = false, codec_gazer = false, l2_hints = false;
+  bool unified_memory = false, allow_pin = true;
   int device = 0, cc = 0, driver_version = 0, runtime_version = 0;
+  std::string os_name = os::k_is_windows ? "windows" : "linux";
   std::string gpu_name, support_status = "unknown", ffmpeg_version, cuda_toolkit, l2_hints_reason;
   std::uint64_t vram_free_bytes = 0, vram_total_bytes = 0, ram_total_bytes = 0, ram_avail_bytes = 0;
-  std::filesystem::path models_dir, write_dir, preset_path, cache_dir;
+  std::uint64_t pin_free_bytes = 0, ram_budget_bytes = 0;
+  std::filesystem::path models_dir, write_dir, preset_path, cache_dir, spill_dir;
   std::vector<DoctorRootEntry> roots;
   std::vector<DoctorFileEntry> checkpoints, cache_keys;
-  std::vector<std::string> text_encoders, vaes, loras, missing_components;
-  std::uint64_t models_free_bytes = 0, cache_free_bytes = 0;
-  bool cache_writable = false;
+  std::vector<DoctorCacheSubdir> cache_subdirs;
+  std::vector<std::string> text_encoders, vaes, loras, missing_components, presets;
+  std::map<std::string, std::string> env_overrides;
+  std::uint64_t models_free_bytes = 0, cache_free_bytes = 0, spill_free_bytes = 0;
+  bool cache_writable = false, spill_writable = false;
 
   bool is_healthy() const {
     return cuda_ok && ffmpeg_ok && ffprobe_ok && (!models_dir.empty() || !roots.empty()) && !checkpoints.empty();
@@ -83,6 +94,25 @@ inline bool is_dir_writable(const std::filesystem::path& dir) {
     return true;
   }
   return false;
+}
+
+inline std::filesystem::path existing_ancestor(std::filesystem::path p) {
+  std::error_code ec;
+  while (!p.empty() && !std::filesystem::exists(p, ec) && p != p.parent_path()) p = p.parent_path();
+  return (!p.empty() && std::filesystem::exists(p, ec) && !ec) ? p : std::filesystem::path{};
+}
+
+inline std::uint64_t probe_free_bytes(const std::filesystem::path& p) {
+  const auto base = existing_ancestor(p);
+  if (base.empty()) return 0;
+  std::error_code ec;
+  const auto sp = std::filesystem::space(base, ec);
+  return ec ? 0ull : static_cast<std::uint64_t>(sp.available);
+}
+
+inline bool probe_dir_writable(const std::filesystem::path& p) {
+  const auto base = existing_ancestor(p);
+  return !base.empty() && is_dir_writable(base);
 }
 
 inline void scan_models(DoctorReport& r, std::span<const parse::ModelRoot> active_roots) {
@@ -170,6 +200,7 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
       r.cuda_ok = true, r.gpu_name = parse::clean_gpu_name(prop.name), r.cc = prop.major * 10 + prop.minor;
+      r.unified_memory = (prop.integrated != 0);
       std::size_t free_b = 0, total_b = 0;
       if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) r.vram_free_bytes = free_b, r.vram_total_bytes = total_b;
       (void)cudaDriverGetVersion(&r.driver_version);
@@ -178,11 +209,20 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
     }
   }
 
-  r.ram_total_bytes = os::host_mem_total_bytes(), r.ram_avail_bytes = os::host_mem_available_bytes();
+  r.os_name = os::k_is_windows ? "windows" : "linux";
+  const os::HostBudget budget = os::probe_host_budget(!r.unified_memory);
+  r.ram_total_bytes = budget.total_bytes, r.ram_avail_bytes = budget.avail_bytes;
+  r.pin_free_bytes = budget.pin_free_bytes, r.allow_pin = budget.allow_pin;
+  r.ram_budget_bytes = os::host_ram_budget_bytes();
+  for (const char* env_name : {"TELA_VRAM_BUDGET", "TELA_RAM_BUDGET", "TELA_SPILL_DIR", "TELA_PRELOAD_CODECS"}) {
+    if (const std::string val = os::env_var(env_name); !val.empty()) r.env_overrides.emplace(env_name, val);
+  }
   r.ffmpeg_version = probe_command_line("ffmpeg -version 2>&1");
   r.ffmpeg_ok = !r.ffmpeg_version.empty();
   r.ffprobe_ok = !probe_command_line("ffprobe -version 2>&1").empty();
-  r.preset_path = engine::find_default_preset(os::executable_dir());
+  const fs::path exe_dir = os::executable_dir();
+  r.preset_path = engine::find_default_preset(exe_dir);
+  r.presets = engine::list_presets(exe_dir);
   const auto active_roots = parse::model_search_roots(models_override);
   r.models_dir = parse::resolve_models_dir(models_override);
   r.write_dir = parse::writable_models_dir(models_override);
@@ -194,20 +234,14 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
 
   scan_models(r, active_roots);
 
-  r.cache_dir = parse::default_cache_dir() / "w4a4";
+  const fs::path cache_root = parse::default_cache_dir();
+  r.cache_dir = cache_root / "w4a4";
+  r.spill_dir = parse::default_spill_dir();
+  r.models_free_bytes = r.models_dir.empty() ? 0ull : probe_free_bytes(r.models_dir);
+  r.cache_free_bytes = probe_free_bytes(cache_root);
+  r.spill_free_bytes = probe_free_bytes(r.spill_dir);
+  r.spill_writable = probe_dir_writable(r.spill_dir);
   std::error_code ec;
-  if (!r.models_dir.empty()) {
-    const auto sp = fs::space(r.models_dir, ec);
-    if (!ec) r.models_free_bytes = static_cast<std::uint64_t>(sp.available);
-  }
-  {
-    fs::path probe = parse::default_cache_dir();
-    while (!probe.empty() && !fs::exists(probe, ec) && probe != probe.parent_path()) probe = probe.parent_path();
-    if (!probe.empty()) {
-      const auto sp = fs::space(probe, ec);
-      if (!ec) r.cache_free_bytes = static_cast<std::uint64_t>(sp.available);
-    }
-  }
   if (fs::is_directory(r.cache_dir, ec)) {
     r.cache_writable = is_dir_writable(r.cache_dir);
     for (const auto& entry : fs::directory_iterator(r.cache_dir, ec)) {
@@ -218,10 +252,22 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
       r.cache_keys.push_back({entry.path().stem().string(), "", "W4A4", sz});
     }
     std::sort(r.cache_keys.begin(), r.cache_keys.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
-  } else if (r.cache_dir.has_parent_path()) {
-    fs::path probe = r.cache_dir.parent_path();
-    while (!probe.empty() && !fs::exists(probe, ec) && probe != probe.parent_path()) probe = probe.parent_path();
-    r.cache_writable = !probe.empty() && is_dir_writable(probe);
+  } else {
+    r.cache_writable = probe_dir_writable(r.cache_dir);
+  }
+  for (const char* sub : {"nvfp4", "text-w4a16", "text-nvfp4-comfy", "prompts", "spill"}) {
+    std::error_code d_ec;
+    const fs::path d = cache_root / sub;
+    if (!fs::is_directory(d, d_ec) || d_ec) continue;
+    DoctorCacheSubdir info{.name = sub};
+    for (const auto& entry : fs::recursive_directory_iterator(d, fs::directory_options::skip_permission_denied, d_ec)) {
+      std::error_code f_ec;
+      if (!entry.is_regular_file(f_ec) || f_ec) continue;
+      ++info.files;
+      const std::uint64_t sz = fs::file_size(entry.path(), f_ec);
+      if (!f_ec) info.bytes += sz;
+    }
+    r.cache_subdirs.push_back(std::move(info));
   }
   return r;
 }
@@ -229,7 +275,8 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
 namespace doctor {
 
 inline nlohmann::json to_json(const DoctorReport& r) {
-  nlohmann::json ckpts = nlohmann::json::array(), keys = nlohmann::json::array(), roots = nlohmann::json::array();
+  nlohmann::json ckpts = nlohmann::json::array(), keys = nlohmann::json::array(), roots = nlohmann::json::array(),
+                 subdirs = nlohmann::json::array(), env_json = nlohmann::json::object();
   for (const auto& rt : r.roots) roots.push_back({{"path", rt.path.string()}, {"source", rt.source}, {"exists", rt.exists}});
   for (const auto& c : r.checkpoints) {
     nlohmann::json item = {
@@ -245,6 +292,8 @@ inline nlohmann::json to_json(const DoctorReport& r) {
     ckpts.push_back(std::move(item));
   }
   for (const auto& k : r.cache_keys) keys.push_back({{"key", k.name}, {"bytes", k.bytes}});
+  for (const auto& s : r.cache_subdirs) subdirs.push_back({{"name", s.name}, {"files", s.files}, {"bytes", s.bytes}});
+  for (const auto& [k, v] : r.env_overrides) env_json[k] = v;
   nlohmann::json build_json = {
       {"cuda_toolkit", r.cuda_toolkit},
       {"l2_hints", r.l2_hints},
@@ -258,18 +307,23 @@ inline nlohmann::json to_json(const DoctorReport& r) {
       {"gpu", {{"ok", r.cuda_ok}, {"device", r.device}, {"name", r.gpu_name}, {"cc", r.cc},
                {"support", r.support_status}, {"vram_free_mb", r.vram_free_bytes >> 20},
                {"vram_total_mb", r.vram_total_bytes >> 20}, {"driver_version", r.driver_version},
-               {"runtime_version", r.runtime_version}}},
-      {"host", {{"ram_total_mb", r.ram_total_bytes >> 20}, {"ram_avail_mb", r.ram_avail_bytes >> 20}}},
+               {"runtime_version", r.runtime_version}, {"unified", r.unified_memory}}},
+      {"host", {{"os", r.os_name}, {"ram_total_mb", r.ram_total_bytes >> 20},
+                {"ram_avail_mb", r.ram_avail_bytes >> 20}, {"effective_available_bytes", r.ram_avail_bytes},
+                {"pin_free_bytes", r.pin_free_bytes}, {"allow_pin", r.allow_pin},
+                {"ram_budget_bytes", r.ram_budget_bytes}, {"unified", r.unified_memory},
+                {"env", std::move(env_json)}}},
       {"media", {{"ffmpeg", r.ffmpeg_ok}, {"ffprobe", r.ffprobe_ok}, {"codec_gazer", r.codec_gazer},
                  {"version", r.ffmpeg_version}}},
-      {"assets", {{"default_preset", r.preset_path.string()}}},
+      {"assets", {{"default_preset", r.preset_path.string()}, {"presets", r.presets}}},
       {"models", {{"dir", r.models_dir.string()}, {"write_dir", r.write_dir.string()},
                   {"roots", roots}, {"checkpoints", ckpts},
                   {"text_encoders", r.text_encoders}, {"vaes", r.vaes}, {"loras", r.loras},
                   {"missing_components", r.missing_components},
                   {"free_bytes", r.models_free_bytes}}},
       {"cache", {{"dir", r.cache_dir.string()}, {"writable", r.cache_writable}, {"keys", keys},
-                 {"free_bytes", r.cache_free_bytes}}},
+                 {"subdirs", std::move(subdirs)}, {"free_bytes", r.cache_free_bytes}}},
+      {"spill", {{"dir", r.spill_dir.string()}, {"writable", r.spill_writable}, {"free_bytes", r.spill_free_bytes}}},
   };
 }
 
@@ -290,15 +344,43 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
                         ? std::format("{}{}sfumato \xc2\xb7 tela doctor{}  {}v{} (abi v{}){}\n",
                                       mark, pal::bone_bold, pal::reset, pal::smoke400, H3_VERSION, h3_abi_version(), pal::reset)
                         : std::format("{}sfumato - tela doctor  v{} (abi v{})\n", mark, H3_VERSION, h3_abi_version());
-  out += row(1, "gpu", r.cuda_ok ? std::format("{} (sm_{}){}{} / {} free{}{}", r.gpu_name, r.cc, sep,
-                                               fmt_gb(r.vram_free_bytes), fmt_gb(r.vram_total_bytes), sep, r.support_status)
-                                 : std::string("not detected (CUDA device unavailable)"));
+  std::string gpu_str;
+  if (r.cuda_ok) {
+    gpu_str = std::format("{} (sm_{}){}{} / {} free{}{}", r.gpu_name, r.cc, sep,
+                          fmt_gb(r.vram_free_bytes), fmt_gb(r.vram_total_bytes), sep, r.support_status);
+    if (r.driver_version > 0 || r.runtime_version > 0) {
+      const std::string drv = r.driver_version > 0 ? format_cuda_version(r.driver_version) : "?";
+      const std::string rt = r.runtime_version > 0 ? format_cuda_version(r.runtime_version) : "?";
+      gpu_str += std::format("{}driver={}/rt={}", sep, drv, rt);
+    }
+    if (r.unified_memory) gpu_str += std::format("{}unified", sep);
+  } else {
+    gpu_str = "not detected (CUDA device unavailable)";
+  }
+  out += row(1, "gpu", gpu_str);
   const std::string cuda_str = r.cuda_toolkit.empty() ? std::string("CUDA unknown") : std::format("CUDA {}", r.cuda_toolkit);
   const std::string l2_str =
       r.l2_hints ? std::string("l2_hints=on")
                  : std::format("l2_hints=off ({})", r.l2_hints_reason.empty() ? "needs CUDA 13.4+ toolkit" : r.l2_hints_reason);
   out += row(2, "build", std::format("{}{}{}", cuda_str, sep, l2_str));
-  out += row(3, "host", r.ram_total_bytes > 0 ? std::format("{} / {} free RAM", fmt_gb(r.ram_avail_bytes), fmt_gb(r.ram_total_bytes)) : "unknown");
+  std::string host_str =
+      r.ram_total_bytes > 0 ? std::format("{} / {} free RAM", fmt_gb(r.ram_avail_bytes), fmt_gb(r.ram_total_bytes)) : "unknown";
+  if (!r.os_name.empty()) host_str += std::format("{}os={}", sep, r.os_name);
+  if (r.ram_total_bytes > 0 || r.pin_free_bytes > 0 || !r.allow_pin) {
+    host_str += r.allow_pin ? std::format("{}pin=on ({} free)", sep, fmt_gb(r.pin_free_bytes))
+                            : std::format("{}pin=off", sep);
+  }
+  if (r.unified_memory) host_str += std::format("{}unified=on", sep);
+  if (r.ram_budget_bytes > 0) host_str += std::format("{}TELA_RAM_BUDGET={}", sep, fmt_gb(r.ram_budget_bytes));
+  if (!r.env_overrides.empty()) {
+    std::string env_s;
+    for (const auto& [k, v] : r.env_overrides) {
+      if (!env_s.empty()) env_s += ",";
+      env_s += k + "=" + v;
+    }
+    host_str += std::format("{}env={}", sep, env_s);
+  }
+  out += row(3, "host", host_str);
   std::string roots_str;
   for (std::size_t i = 0; i < r.roots.size(); ++i) {
     if (i) roots_str += ", ";
@@ -306,10 +388,23 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
   }
   if (roots_str.empty()) roots_str = r.models_dir.string();
   const std::string write_part = r.write_dir.empty() ? std::string{} : (std::string(sep) + "write=" + r.write_dir.string());
-  out += row(4, "models",
-             roots_str.empty()
-                 ? std::string("not found (create ~/.tela/models/{diffusion_models,text_encoders,vae,loras}, set TELA_MODELS / COMFYUI_MODELS, or pass --models <dir>)")
-                 : std::format("{}{}{}{} checkpoints", roots_str, write_part, sep, r.checkpoints.size()));
+  std::string models_str;
+  if (roots_str.empty()) {
+    models_str = "not found (create ~/.tela/models/{diffusion_models,text_encoders,vae,loras}, set TELA_MODELS / COMFYUI_MODELS, or pass --models <dir>)";
+  } else {
+    models_str = std::format("{}{}{}{} checkpoints{}te={} vae={} lora={}", roots_str, write_part, sep,
+                             r.checkpoints.size(), sep, r.text_encoders.size(), r.vaes.size(), r.loras.size());
+    if (r.models_free_bytes > 0) models_str += std::format("{}free={}", sep, fmt_gb(r.models_free_bytes));
+    if (!r.missing_components.empty()) {
+      std::string miss;
+      for (std::size_t i = 0; i < r.missing_components.size(); ++i) {
+        if (i) miss += ",";
+        miss += r.missing_components[i];
+      }
+      models_str += std::format("{}missing={}", sep, miss);
+    }
+  }
+  out += row(4, "models", models_str);
   if (!r.checkpoints.empty()) {
     std::string list;
     const std::size_t show = std::min<std::size_t>(r.checkpoints.size(), 4);
@@ -341,12 +436,30 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
     if (r.cache_keys.size() > show) cache_str += ", ...";
     cache_str += "]";
   }
+  for (const auto& sub : r.cache_subdirs) {
+    if (sub.files > 0) cache_str += std::format("{}{}={} ({})", sep, sub.name, sub.files, fmt_gb(sub.bytes));
+  }
+  if (r.cache_free_bytes > 0) cache_str += std::format("{}free={}", sep, fmt_gb(r.cache_free_bytes));
   out += row(6, "cache", cache_str);
-  out += row(7, "assets", std::format("preset={}", r.preset_path.empty() ? "none" : r.preset_path.string()));
+  if (!r.spill_dir.empty()) {
+    std::string spill_str = std::format("{}{}{}", r.spill_dir.string(), sep, r.spill_writable ? "writable" : "read-only");
+    if (r.spill_free_bytes > 0) spill_str += std::format("{}free={}", sep, fmt_gb(r.spill_free_bytes));
+    out += row(7, "spill", spill_str);
+  }
+  std::string assets_str = std::format("preset={}", r.preset_path.empty() ? "none" : r.preset_path.string());
+  if (!r.presets.empty()) {
+    std::string plist;
+    for (std::size_t i = 0; i < r.presets.size(); ++i) {
+      if (i) plist += ", ";
+      plist += r.presets[i];
+    }
+    assets_str += std::format("{}presets=[{}]", sep, plist);
+  }
+  out += row(8, "assets", assets_str);
   const std::string ff_short = r.ffmpeg_ok ? r.ffmpeg_version.substr(0, r.ffmpeg_version.find(" Copyright")) : "missing";
-  out += row(8, "media", std::format("ffmpeg={} ({}ffprobe={})", r.ffmpeg_ok ? "ok" : "missing",
+  out += row(9, "media", std::format("ffmpeg={} ({}ffprobe={}){}codec_gazer={}", r.ffmpeg_ok ? "ok" : "missing",
                                      r.ffmpeg_ok ? ff_short + std::string(sep) : std::string{},
-                                     r.ffprobe_ok ? "ok" : "missing"));
+                                     r.ffprobe_ok ? "ok" : "missing", sep, r.codec_gazer ? "on" : "off"));
   return out;
 }
 

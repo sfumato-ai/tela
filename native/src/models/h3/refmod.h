@@ -111,8 +111,10 @@ void apply_mask(Item& item, std::span<const std::uint8_t> rgb_mask, int mask_w, 
                 float bg_retention = 0.0f);
 
 Spec parse_spec(std::string_view text);
-std::filesystem::path resolve_path(std::string_view spec, std::span<const parse::ModelRoot> roots);
-std::filesystem::path resolve_path(std::string_view spec, const std::filesystem::path& explicit_models_dir = {});
+std::filesystem::path resolve_path(std::string_view spec, std::span<const parse::ModelRoot> roots,
+                                   bool emit_log = true);
+std::filesystem::path resolve_path(std::string_view spec, const std::filesystem::path& explicit_models_dir = {},
+                                   bool emit_log = true);
 std::filesystem::path resolve_save_path(std::string_view out_spec, const std::filesystem::path& explicit_models_dir = {});
 
 std::vector<Item> load(const std::filesystem::path& path, ComponentFilter filter = ComponentFilter::all);

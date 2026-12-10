@@ -631,17 +631,18 @@ std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> r
   return parse::find_first_file(roots, "vae", k_order);
 }
 
-void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae) {
+void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae, bool emit_log) {
   namespace fs = std::filesystem;
-  opts.video_vae = parse::resolve_model(opts.video_vae, "vae", roots, "video_vae", false);
-  opts.video_vae_decode = parse::resolve_model(opts.video_vae_decode, "vae", roots, "video_vae_decode", false);
+  opts.video_vae = parse::resolve_model(opts.video_vae, "vae", roots, "video_vae", false, emit_log);
+  opts.video_vae_decode = parse::resolve_model(opts.video_vae_decode, "vae", roots, "video_vae_decode", false, emit_log);
   if (!opts.has_explicit_video_vae && !fs::exists(opts.video_vae) && fs::exists(opts.video_vae_decode))
     opts.video_vae = opts.video_vae_decode;
   if (include_image_vae) {
     if (opts.image_vae == "auto") opts.image_vae = find_default_image_vae(roots);
-    else if (!opts.image_vae.empty()) opts.image_vae = parse::resolve_model(opts.image_vae, "vae", roots, "image_vae");
+    else if (!opts.image_vae.empty())
+      opts.image_vae = parse::resolve_model(opts.image_vae, "vae", roots, "image_vae", true, emit_log);
   }
-  opts.audio_vae = parse::resolve_model(opts.audio_vae, "vae", roots, "audio_vae", false);
+  opts.audio_vae = parse::resolve_model(opts.audio_vae, "vae", roots, "audio_vae", false, emit_log);
 }
 
 engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {

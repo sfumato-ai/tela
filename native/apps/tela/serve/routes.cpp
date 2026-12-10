@@ -206,7 +206,7 @@ std::optional<engine::ModelSpec> probe_upscaler_opt_spec(const serve_detail::Ser
   if (raw.empty() || low == "off" || low == "none") return std::nullopt;
   try {
     const engine::UpscalerSpec us = engine::parse_upscaler_spec("upscaler", raw);
-    const fs::path ckpt = engine::resolve_upscaler_path(us.checkpoint, active_roots(s));
+    const fs::path ckpt = engine::resolve_upscaler_path(us.checkpoint, active_roots(s), false);
     if (const auto p = probe_cached(ckpt)) return p->spec;
   } catch (...) {}
   return std::nullopt;

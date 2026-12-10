@@ -105,7 +105,6 @@ class SeedVr2Pipeline final : public engine::Pipeline {
 
   void configure(const engine::Options& base, const gpu::Profile& profile, cudaStream_t stream, h3_progress_fn fn,
                  void* ctx) override {
-    (void)profile;
     (void)fn;
     (void)ctx;
 
@@ -190,6 +189,8 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     ckpt_path_ = std::move(plan.ckpt_path);
     vae_path_ = std::move(plan.vae_path);
     spill_dir_ = std::move(plan.spill_dir);
+    gpu_name_ = gpu::device_name(device_);
+    cc_ = profile.facts.cc;
     arch_ = plan.arch;
     target_format_ = plan.target_format;
     opts_ = plan.opts;
@@ -226,7 +227,15 @@ class SeedVr2Pipeline final : public engine::Pipeline {
 
     const int out_h = (t_in > 1) ? (target_h & ~1) : target_h;
     const int out_w = (t_in > 1) ? (target_w & ~1) : target_w;
-    emit_progress(fn, ctx, H3_STAGE_ENCODE_START, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in);
+    engine::ProgressMeta pm{
+        .gpu_name = gpu_name_.empty() ? nullptr : gpu_name_.c_str(),
+        .quant = (target_format_ == linear::Format::int8) ? "INT8" : "BF16",
+        .cc = cc_,
+        .resident_blocks = dit_.is_loaded() ? dit_.resident_blocks() : arch_.depth,
+        .total_blocks = arch_.depth,
+        .vram_budget = vram_budget_bytes_,
+    };
+    emit_progress(fn, ctx, H3_STAGE_ENCODE_START, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
 
     const std::vector<std::uint8_t> resized_u8 = h3::vae::fit_frames(src_rgb, t_in, w_in, h_in, target_w, target_h);
     const auto [h_pad, w_pad] = pad_spatial_dims(target_h, target_w, 16);
@@ -256,16 +265,20 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     else
       vae_.release_encoder();
     res.encode_ms = elapsed_ms(t_enc0);
-    emit_progress(fn, ctx, H3_STAGE_ENCODE_DONE, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in);
+    pm.encode_ms = res.encode_ms;
+    pm.stage_ms = res.encode_ms;
+    emit_progress(fn, ctx, H3_STAGE_ENCODE_DONE, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
 
     throw_if_cancelled(cancel_flag_);
     const auto t_samp0 = Clock::now();
-    emit_progress(fn, ctx, H3_STAGE_SAMPLE_START, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in);
+    pm.stage_ms = 0.0;
+    emit_progress(fn, ctx, H3_STAGE_SAMPLE_START, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
 
     if (!dit_.is_loaded()) {
       auto dit_st = std::make_shared<const Safetensors>(ckpt_path_);
       dit_.load(std::move(dit_st), arch_, target_format_, vram_budget_bytes_, spill_dir_, stream);
     }
+    pm.resident_blocks = dit_.resident_blocks();
     const int streamed_blocks = arch_.depth - dit_.resident_blocks();
     const std::size_t dit_avail = vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_);
     const int eff_batch = (opts_.batch_frames > 0) ? opts_.batch_frames
@@ -330,10 +343,11 @@ class SeedVr2Pipeline final : public engine::Pipeline {
           int step;
           int steps;
           int w, h, f;
-        } bcb{fn, ctx, k, steps, out_w, out_h, t_in};
+          const engine::ProgressMeta* pm;
+        } bcb{fn, ctx, k, steps, out_w, out_h, t_in, &pm};
         auto on_blk = [](void* raw, int blk, int tot) {
           auto* b = static_cast<BlockCb*>(raw);
-          emit_progress(b->fn, b->ctx, H3_STAGE_BLOCK, b->step, b->steps, blk, tot, b->w, b->h, b->f);
+          emit_progress(b->fn, b->ctx, H3_STAGE_BLOCK, b->step, b->steps, blk, tot, b->w, b->h, b->f, *b->pm);
         };
 
         dit_.forward(x_dev, cond_dev, v_dev, ch.len, h_lat, w_lat, sigma * 1000.0f, false, cuda_graph_,
@@ -346,8 +360,11 @@ class SeedVr2Pipeline final : public engine::Pipeline {
         model::steps::linear(x_dev, v_dev, nullptr, nullptr, nullptr, chunk_elems, {1.0f, dt, 0.f, 0.f, 0.f}, stream);
         gpu::sync_download(stream);
         sample_peak();
-        res.step_ms.push_back(elapsed_ms(t_step0));
-        emit_progress(fn, ctx, H3_STAGE_STEP_X0, k, steps, arch_.depth, arch_.depth, out_w, out_h, t_in);
+        const double step_elapsed = elapsed_ms(t_step0);
+        res.step_ms.push_back(step_elapsed);
+        pm.dit_ms = (pm.dit_ms < 0.0 ? 0.0 : pm.dit_ms) + step_elapsed;
+        pm.stage_ms = step_elapsed;
+        emit_progress(fn, ctx, H3_STAGE_STEP_X0, k, steps, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
       }
 
       std::vector<float> chunk_out(chunk_elems);
@@ -395,10 +412,12 @@ class SeedVr2Pipeline final : public engine::Pipeline {
         dit_.free_vram(stream);
     }
     res.sample_ms = elapsed_ms(t_samp0);
+    pm.dit_ms = res.sample_ms;
 
     throw_if_cancelled(cancel_flag_);
     const auto t_dec0 = Clock::now();
-    emit_progress(fn, ctx, H3_STAGE_DECODE_START, opts_.steps, opts_.steps, 0, arch_.depth, out_w, out_h, t_in);
+    pm.stage_ms = 0.0;
+    emit_progress(fn, ctx, H3_STAGE_DECODE_START, opts_.steps, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
 
     vae_.load_decoder(vae_st, stream);
     bool dec_tiled = false;
@@ -466,11 +485,13 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     res.fps = in_fps;
     res.peak_bytes = peak_vram;
 
-    perf::state().emit(streamed_blocks, arch_.depth, res.encode_ms, res.sample_ms, res.decode_ms,
-                       elapsed_ms(t_total0));
-
-    emit_progress(fn, ctx, H3_STAGE_DECODE_DONE, opts_.steps, opts_.steps, arch_.depth, arch_.depth, out_w, out_h, t_in);
-    emit_progress(fn, ctx, H3_STAGE_DONE, opts_.steps, opts_.steps, arch_.depth, arch_.depth, out_w, out_h, t_in);
+    const double total_ms = elapsed_ms(t_total0);
+    pm.decode_ms = res.decode_ms;
+    pm.stage_ms = res.decode_ms;
+    emit_progress(fn, ctx, H3_STAGE_DECODE_DONE, opts_.steps, opts_.steps, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
+    pm.stage_ms = total_ms;
+    emit_progress(fn, ctx, H3_STAGE_DONE, opts_.steps, opts_.steps, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
+    perf::state().emit(streamed_blocks, arch_.depth, res.encode_ms, res.sample_ms, res.decode_ms, total_ms);
     return res;
   }
 
@@ -506,6 +527,8 @@ class SeedVr2Pipeline final : public engine::Pipeline {
   }
 
   int device_ = 0;
+  int cc_ = 0;
+  std::string gpu_name_;
   bool configured_ = false;
   fs::path ckpt_path_;
   fs::path vae_path_;

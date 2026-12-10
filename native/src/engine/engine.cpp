@@ -42,10 +42,10 @@ Options parse_c_options(const char* const* pairs, int count, const Options& base
   return parse_with_auto_preset(views, base, allow_auto_preset);
 }
 
-fs::path resolve_checkpoint(const Options& opts, const Family* prefer_family) {
+fs::path resolve_checkpoint(const Options& opts, const Family* prefer_family, bool emit_log = false) {
   const auto roots = parse::model_search_roots(opts.has_explicit_models ? opts.models : fs::path{});
   if (!opts.checkpoint.empty()) {
-    return parse::resolve_model(opts.checkpoint, "diffusion_models", roots, "checkpoint");
+    return parse::resolve_model(opts.checkpoint, "diffusion_models", roots, "checkpoint", true, emit_log);
   }
   const bool fp4 = gpu::has_fp4_device(opts.device);
   if (prefer_family && prefer_family->find_default_ckpt) {
@@ -324,7 +324,7 @@ const Family* probe_family_path(const fs::path& path) {
   return probed ? probed->family : nullptr;
 }
 
-fs::path resolve_upscaler_path(const fs::path& spec, std::span<const parse::ModelRoot> roots) {
+fs::path resolve_upscaler_path(const fs::path& spec, std::span<const parse::ModelRoot> roots, bool emit_log) {
   if (spec.empty()) throw parse::ValidationError("upscaler: checkpoint is empty", "upscaler");
   if (!parse::is_bare_filename(spec)) return spec;
   std::error_code ec;
@@ -333,13 +333,13 @@ fs::path resolve_upscaler_path(const fs::path& spec, std::span<const parse::Mode
       if (rt.dir.empty()) continue;
       const fs::path cand = rt.dir / folder / spec;
       if (fs::exists(cand, ec) && !ec) {
-        log("model", "upscaler=" + cand.string() + " [" + (rt.source ? rt.source : "") + "]");
+        if (emit_log) log("model", "upscaler=" + cand.string() + " [" + (rt.source ? rt.source : "") + "]");
         return cand;
       }
       if (!spec.has_extension()) {
         const fs::path with_ext = rt.dir / folder / (spec.string() + ".safetensors");
         if (fs::exists(with_ext, ec) && !ec) {
-          log("model", "upscaler=" + with_ext.string() + " [" + (rt.source ? rt.source : "") + "]");
+          if (emit_log) log("model", "upscaler=" + with_ext.string() + " [" + (rt.source ? rt.source : "") + "]");
           return with_ext;
         }
       }
@@ -349,11 +349,11 @@ fs::path resolve_upscaler_path(const fs::path& spec, std::span<const parse::Mode
   for (const Family& f : families()) {
     if (!f.resolve_alias) continue;
     if (const fs::path hit = f.resolve_alias(alias, roots); !hit.empty()) {
-      log("model", "upscaler=" + hit.string() + " [alias:" + alias + "]");
+      if (emit_log) log("model", "upscaler=" + hit.string() + " [alias:" + alias + "]");
       return hit;
     }
   }
-  return parse::resolve_model(spec, "diffusion_models", roots, "upscaler");
+  return parse::resolve_model(spec, "diffusion_models", roots, "upscaler", true, emit_log);
 }
 
 RenderMeta render_meta(const h3_engine* e) {
@@ -369,6 +369,10 @@ ResidencyStatus residency_status(const h3_engine* e) noexcept {
 
 fs::path resolved_checkpoint(const h3_engine* e) {
   return e ? e->options.checkpoint : fs::path{};
+}
+
+std::string resolved_preset_label(const h3_engine* e) {
+  return e ? preset_label(e->options) : std::string{};
 }
 
 namespace detail {
@@ -583,7 +587,6 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
       xfer.spilled_frames = xfer.spill_session->write_host(
           reinterpret_cast<const std::byte*>(xfer.frames.data()), xfer.frames.size());
       std::vector<std::uint8_t>().swap(xfer.frames);
-      perf::state().note("upscaler_stage_spilled", "StageTransfer frames spilled to disk to stay under host RAM cap");
     }
 
     std::size_t free_before = 0, total_vram = 0;
@@ -621,6 +624,12 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
     }
 
     if (e.cancelled.load(std::memory_order_acquire)) throw std::runtime_error("cancelled");
+
+    perf::state().reset();
+    perf::state().gpu_limit = e.options.gpu_limit;
+    if (xfer.spilled_frames.bytes > 0) {
+      perf::state().note("upscaler_stage_spilled", "StageTransfer frames spilled to disk to stay under host RAM cap");
+    }
 
     auto up = e.upscaler_family->create();
     up->set_cancel_flag(&e.cancelled);

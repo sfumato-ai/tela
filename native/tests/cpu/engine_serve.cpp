@@ -26,6 +26,12 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 using namespace h3;
 namespace fs = std::filesystem;
 using check::require;
@@ -939,6 +945,73 @@ void test_prod_lifecycle_and_tsan_concurrency() {
   server.stop();
 }
 
+void test_video_job_failure_logging() {
+  TempDir tmp("serve_video_err_log");
+  auto run_mode = [&](std::string log_fmt) {
+    const fs::path log_file = tmp.dir / ("err_" + log_fmt + ".log");
+#ifdef _WIN32
+    auto fd_dup = _dup;
+    auto fd_dup2 = _dup2;
+    auto fd_close = _close;
+    auto fd_fileno = _fileno;
+#else
+    auto fd_dup = ::dup;
+    auto fd_dup2 = ::dup2;
+    auto fd_close = ::close;
+    auto fd_fileno = ::fileno;
+#endif
+    std::fflush(stderr);
+    const int saved = fd_dup(2);
+    std::FILE* out = std::fopen(log_file.string().c_str(), "w");
+    require(out != nullptr && saved >= 0, "stderr capture open");
+    fd_dup2(fd_fileno(out), 2);
+    try {
+      cli::RenderBackend backend;
+      backend.work_dir = tmp.dir / ("work_" + log_fmt);
+      backend.log_format = log_fmt;
+      backend.initially_ready = true;
+      backend.render = [](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
+        throw std::runtime_error("boom_gpu_oom");
+      };
+      cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
+      server.start();
+      httplib::Client c("127.0.0.1", server.port());
+      const auto post = c.Post("/v1/videos", R"({"prompt":"boom"})", "application/json");
+      require(post && post->status == 202, "enqueue failing video job");
+      const std::string vid = nlohmann::json::parse(post->body).at("id").get<std::string>();
+      bool failed = false;
+      for (int i = 0; i < 200; ++i) {
+        const auto get = c.Get("/v1/videos/" + vid);
+        if (get && get->status == 200 && nlohmann::json::parse(get->body).at("status") == "failed") {
+          failed = true;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      server.stop();
+      require(failed, "failing video job reached failed status");
+    } catch (...) {
+      std::fflush(stderr);
+      fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
+      throw;
+    }
+    std::fflush(stderr);
+    fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
+    std::ifstream in(log_file);
+    return std::string((std::istreambuf_iterator<char>(in)), {});
+  };
+
+  const std::string text_log = run_mode("text");
+  require(text_log.find("tela serve: video job ") != std::string::npos &&
+              text_log.find("boom_gpu_oom") != std::string::npos,
+          "text log-format logs video job failure: " + text_log);
+
+  const std::string json_log = run_mode("json");
+  require(json_log.find("\"event\":\"video_job_failed\"") != std::string::npos &&
+              json_log.find("boom_gpu_oom") != std::string::npos,
+          "json log-format logs video_job_failed JSON: " + json_log);
+}
+
 }
 
 int main() {
@@ -951,5 +1024,6 @@ int main() {
     test_openai_videos_contract();
     test_http_smuggling_fail_closed();
     test_prod_lifecycle_and_tsan_concurrency();
+    test_video_job_failure_logging();
   });
 }

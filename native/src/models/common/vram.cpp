@@ -106,11 +106,13 @@ std::size_t usable_bytes_or_fallback(int device, std::size_t owned_bytes, std::s
   try {
     return usable_bytes(device, owned_bytes, cap_bytes, fixed_bytes);
   } catch (...) {
-    static std::once_flag logged_once;
-    std::call_once(logged_once, [] {
-      log("[tela:perf]", "event=vram_estimate_fallback reason=cudaMemGetInfo_failed impact=assume_24gb");
-    });
     const std::size_t raw = cap_bytes > 0 ? sat_sub(cap_bytes, k_ctx_overhead_bytes) : (std::size_t(24) << 30);
+    static std::once_flag logged_once;
+    std::call_once(logged_once, [cap_bytes] {
+      log("[tela:perf]",
+          cap_bytes > 0 ? "event=vram_estimate_fallback reason=cudaMemGetInfo_failed impact=use_vram_budget"
+                        : "event=vram_estimate_fallback reason=cudaMemGetInfo_failed impact=assume_24gb");
+    });
     return sat_sub(budget_from_raw(raw), fixed_bytes);
   }
 }

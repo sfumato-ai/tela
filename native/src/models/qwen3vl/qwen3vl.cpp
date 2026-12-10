@@ -576,17 +576,7 @@ struct PassPlan {
 constexpr std::size_t k_sub3gb_budget_bytes = std::size_t(3) << 30;
 
 std::size_t query_text_usable_bytes(std::size_t owned_bytes, std::size_t cap_bytes) {
-  std::size_t usable = 0;
-  try {
-    usable = vram::usable_bytes(-1, owned_bytes, cap_bytes);
-  } catch (...) {
-    static std::once_flag logged_vram_fallback;
-    std::call_once(logged_vram_fallback, [] {
-      log("[tela:perf]", "event=text_vram_estimate_fallback reason=cudaMemGetInfo_failed impact=assume_24gb_vram");
-    });
-    usable = vram::budget_from_raw(cap_bytes > 0 ? vram::sat_sub(cap_bytes, vram::k_ctx_overhead_bytes)
-                                                 : (std::size_t(24) << 30));
-  }
+  const std::size_t usable = vram::usable_bytes_or_fallback(-1, owned_bytes, cap_bytes);
   return (cap_bytes > 0 && cap_bytes <= k_sub3gb_budget_bytes) ? usable / 2 : usable;
 }
 
