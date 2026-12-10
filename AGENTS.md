@@ -15,12 +15,18 @@ Every House persona reads `docs/CODING_STYLE.md` first (never external `~/.agent
 | **[FUCKING_BIG_DICK_BUILDER](docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md)** | Writing or refactoring C++20/CUDA features, kernels, or structural splits. | Default implementation standard for all code tasks. |
 | **[BIG_CHIEF_UNSLOP](docs/HOUSE/BIG_CHIEF_UNSLOP.md)** | Pre-merge structural & hygiene audit on big (`>= 250` L), architectural, multi-file, or external PRs. | Skip separate auditor subagent on small `< 250`-line internal PRs covered by CI. |
 | **[GENERAL_OF_PRS](docs/HOUSE/GENERAL_OF_PRS.md)** | Reviewing, scoring (`0–10`), or redesigning external contributor PRs. | Any PR scoring `< 9.0` gets a clean redesign before merge. |
+| **[THE_ISSUE_SURGEON](docs/HOUSE/THE_ISSUE_SURGEON.md)** | Triaging, reproducing, classifying, and fixing GitHub issues. | 6-step protocol + 4-way Anti-Band-Aid gate; run the 3 auditors when unsure. |
 | **[AUDITOR_CODE_SIMPLICITY](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md)** | Locking a new spec, major refactor, or multi-module architecture. | Run in parallel with Maintainability + Extensibility ("the 3 auditors"). |
 | **[AUDITOR_CODE_MAINTAINABILITY](docs/HOUSE/AUDITOR_CODE_MAINTAINABILITY.md)** | Checking single source of truth, RAII, atomic commits, CUDA/thread safety. | Part of the 3-auditor spec/PR panel. |
 | **[AUDITOR_CODE_EXTENSIBILITY](docs/HOUSE/AUDITOR_CODE_EXTENSIBILITY.md)** | Checking multi-model boundaries, Rule of Two, C ABI, Windows portability. | Part of the 3-auditor spec/PR panel. |
-| **[AUDITOR_TEST_RIGOR](docs/HOUSE/AUDITOR_TEST_RIGOR.md)** | Designing or auditing concurrency (`5×` TSan), sanitizer, or FP64/FP32 oracle tests. | Add to the 3 auditors whenever tests or concurrency are in scope. |
 | **[ROOFLINE_WARLORD](docs/HOUSE/ROOFLINE_WARLORD.md)** | CUDA/PTX kernel optimization, register-spill audits, or silicon SOL ceilings. | Always verify `0` hot spills and apples-to-apples timings. |
 | **[THE_SEGFAULT_BUTCHER](docs/HOUSE/THE_SEGFAULT_BUTCHER.md)** | Adversarial bug hunts, live `nsys`/`perf`/`compute-sanitizer` profiling, OOM/race/security audits. | Isolated worktree off `origin/main`; Iron Proof Law (zero speculation). |
+
+## Autonomous GitHub Loop & `/gh-check`
+
+- **Zero-token delta polling:** Run `python3 docs/HOUSE/gh_poll.py check --exit-code` (ETag-cached; state in `~/.cache/tela/gh_loop_state.json`, never in the repo). Exit `0` (`NOOP`) burns zero tokens; exit `10` returns only new/changed PRs, issues, or external comments.
+- **Routing:** External PRs -> **`GENERAL_OF_PRS`**; GitHub issues -> **`THE_ISSUE_SURGEON`**. Record completed work with `mark-pr`, `mark-issue`, or `ignore-pr` so parked or already-triaged items never re-trigger.
+- **`/gh-check` escalations:** Only escalate to Francesco / `/gh-check` when human judgment or a visual A/B pick is needed — always written in plain **first-year CS English** (what broke, why, what was tested, and the exact decision needed).
 
 ## Pre-Merge Verification Gates
 

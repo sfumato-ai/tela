@@ -55,13 +55,13 @@ Most open-source video and image generation still lives inside Python node graph
 
 What ships in the binary:
 
-- **Pre-calibrated 4-bit weights:** Universal `11.8 GB` [`MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) and [`Viggle-Remake-INT4`](https://huggingface.co/sfumato-ai/Viggle-Remake-INT4) DiTs calibrated with Full-Hessian [HSVDQuant](https://arxiv.org/abs/2610.11315) and Hadamard-[GPTQ](https://arxiv.org/abs/2210.17323), plus Blackwell `12.8 GB` [`MiniMax-H3-NVFP4`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4) and [`Viggle-Remake-NVFP4`](https://huggingface.co/sfumato-ai/Viggle-Remake-NVFP4) using [SmoothQuant](https://arxiv.org/abs/2211.10438), [AWQ](https://arxiv.org/abs/2306.00978), rank-32 [SVDQuant](https://arxiv.org/abs/2411.05007), and [Four Over Six](https://arxiv.org/abs/2512.02010). Includes 4-bit [Qwen3-VL](https://huggingface.co/Qwen) 32B text encoders for all GPUs and Blackwell [`Comfy-Org/MiniMax-H3`](https://huggingface.co/Comfy-Org/MiniMax-H3) NVFP4-AWQ.
-- **Faster than ComfyUI 0.45 across every modality:** 2.7× to 4.0× faster cold boot and 1.38× to 1.60× faster dense INT8 inference on RTX 4090. Calibrated W4A8 runs 1.33× to 1.51× faster at 34% to 43% less VRAM, with built-in [Spark](https://arxiv.org/abs/2611.24256) sparse attention and [TeaCache](https://arxiv.org/abs/2411.19108).
-- **Zero-spill CUDA and PTX kernels:** Native Blackwell `NVFP4` and `NVFP4A8` GEMMs, [SageAttention3](https://arxiv.org/abs/2505.11594)-style micro-scaled NVFP4 attention, `W4A8` Tensor Core GEMMs, [SageAttention](https://arxiv.org/abs/2410.02367) FP8/INT8, [FlashAttention-2](https://arxiv.org/abs/2307.08691), and [SpargeAttn](https://arxiv.org/abs/2502.18137) PV-Skip.
-- **Native 2D/3D upscaling (`--upscaler`):** Built-in **RelayVSR** (`2.81–3.07 s` for 73f `1472×2624`, **`2.87×` faster than ComfyUI**, `0.88 s` 2D) and **SeedVR2** (`3B INT8-ConvRot` + `7B Sharp` with default on-the-fly ConvRot-256 `INT8` or `:quant=bf16`, **`1.75×–2.02×` faster than ComfyUI**). Defaults to **`×2` and `INT8-ConvRot`**; accepts short aliases (`relayvsr`, `seedvr2`, `seedvr2-7b`) or explicit filepaths, standalone (`-i clip.mp4`, preserving audio & FPS) or chained after any generator down to `3 GB` VRAM.
-- **Native Plato Keys (`--plato-key`) & dynamic encoder sizing:** Swap the `25.6 GB` `Qwen3-VL-32B` text encoder for any `Qwen3-VL` `8B`, `4B`, or `2B` checkpoint (`3.63 GB`, **−85.8% disk**) using a `41–81 MB` affine projection key (`tools/calibrate_plato_key.py`), cutting cold prompt encode **3.8–4.5×** (`8.1–9.7 s → 2.0–2.3 s`) while fitting full Ref2VA and 16.82 MP stills inside **`2.51–2.83 GiB` VRAM** under `--vram-budget 3gb`.
+- **Faster than ComfyUI 0.45 across every modality:** 2.7×–4.0× faster cold boot and 1.38×–1.60× faster dense **INT8** inference on RTX 4090 (full-fidelity default: `--quant dit=int8 --quant text=int8`), with built-in [Spark](https://arxiv.org/abs/2611.24256) sparse attention and [TeaCache](https://arxiv.org/abs/2411.19108).
+- **Zero-spill CUDA and PTX kernels:** [SageAttention](https://arxiv.org/abs/2410.02367) FP8/INT8, [FlashAttention-2](https://arxiv.org/abs/2307.08691), [SpargeAttn](https://arxiv.org/abs/2502.18137) PV-Skip, `W4A8` Tensor Core GEMMs, and native Blackwell `NVFP4`/`NVFP4A8` GEMMs + [SageAttention3](https://arxiv.org/abs/2505.11594)-style micro-scaled NVFP4 attention.
+- **Native 2D/3D upscaling (`--upscaler`):** Built-in **RelayVSR** (`2.81–3.07 s` for 73f `1472×2624`, **`2.87×` faster than ComfyUI**, `0.88 s` 2D) and **SeedVR2** (`3B INT8-ConvRot` + `7B Sharp` with default on-the-fly ConvRot-256 `INT8` or `:quant=bf16`, **`1.75×–2.02×` faster than ComfyUI**). Defaults to **`×2` and `INT8-ConvRot`**; run standalone (`-i clip.mp4`, preserving audio & FPS) or chained down to `3 GB` VRAM.
+- **Native Plato Keys (`--plato-key`) & dynamic encoder sizing:** Swap the `25.6 GB` `Qwen3-VL-32B` text encoder for any `Qwen3-VL` `8B`, `4B`, or `2B` checkpoint (`3.63 GB`, **−85.8% disk**) using a `41–81 MB` affine key (`tools/calibrate_plato_key.py`), cutting cold prompt encode **3.8–4.5×** (`8.1–9.7 s → 2.0–2.3 s`) while fitting Ref2VA and 16.82 MP stills inside **`2.51–2.83 GiB` VRAM**.
 - **3 GB VRAM and 8 GiB Host RAM scaling:** Roofline VRAM streaming and sharded NVMe `O_DIRECT` spillover run the full 54B stack under `2.82 GiB` VRAM and `3.57 GiB` host RAM with zero swap. Includes flat-VRAM [MultiDiffusion](https://arxiv.org/abs/2302.08113) up to 60 s+, localized inpainting, `--facefix`, reusable `--refmod` latents, `--shots` storyboards, decoder-free [pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) DWD, and native 16.82 MP stills via [Ostris 2D Image VAE](https://huggingface.co/ostris/ostris_h3_image_vae).
-- **Zero-symlink model lookup and serving:** One binary handles `tela render`, `tela refmod`, `tela serve`, `tela doctor`, and `tela quantize`. It searches `$TELA_MODELS` first, falls back read-only to `$COMFYUI_MODELS`, serves OpenAI-compatible `/v1/*` endpoints with a warm Qwen3-VL KV prefix cache, drives thin ComfyUI nodes in [`comfyui/`](comfyui/README.md), and renders inline [Kitty Graphics](https://sw.kovidgoyal.net/kitty/graphics-protocol/) previews.
+- **Optional 4-bit low-VRAM quantization:** Universal `11.8 GB` [`MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) / [`Viggle-Remake-INT4`](https://huggingface.co/sfumato-ai/Viggle-Remake-INT4) (`W4A8`, `34%–43%` less VRAM, Full-Hessian [HSVDQuant](https://arxiv.org/abs/2610.11315) + Hadamard-[GPTQ](https://arxiv.org/abs/2210.17323)), Blackwell `12.8 GB` [`MiniMax-H3-NVFP4`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4) / [`Viggle-Remake-NVFP4`](https://huggingface.co/sfumato-ai/Viggle-Remake-NVFP4) ([SmoothQuant](https://arxiv.org/abs/2211.10438), [AWQ](https://arxiv.org/abs/2306.00978), rank-32 [SVDQuant](https://arxiv.org/abs/2411.05007), [Four Over Six](https://arxiv.org/abs/2512.02010)), and optional 4-bit [Qwen3-VL](https://huggingface.co/Qwen) 32B text encoders.
+- **Zero-symlink model lookup and serving:** One binary handles `tela render`, `tela refmod`, `tela serve`, `tela doctor`, and `tela quantize`. Searches `$TELA_MODELS` first, falls back read-only to `$COMFYUI_MODELS`, serves OpenAI-compatible `/v1/*` endpoints with a warm Qwen3-VL KV prefix cache, drives thin ComfyUI nodes in [`comfyui/`](comfyui/README.md), and renders inline [Kitty Graphics](https://sw.kovidgoyal.net/kitty/graphics-protocol/) previews.
 
 ---
 
@@ -93,7 +93,7 @@ tela render -i clip.mp4 --upscaler seedvr2-7b -o clip_7b_int8_2x.mp4
 tela render -i face.png --upscaler /path/to/seedvr2_7b_sharp_fp16.safetensors:x2:quant=bf16 -o face_2x.png
 
 # 2. Chained: generate with MiniMax-H3 -> hard-deload -> 2x upscale in one command (works down to 3 GB VRAM)
-tela render --checkpoint minimax_h3_image_v1_int8_convrot.safetensors \
+tela render --checkpoint minimax_h3_image_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 --vram-budget 3gb \
   --frames 1 --size 1024x1376 --prompt @prompt.txt \
   --upscaler relayvsr -o out_2x.png
@@ -120,13 +120,13 @@ All Blackwell numbers below were measured warm on a rented **NVIDIA RTX PRO 6000
 
 Passing `--quant attn=fp4` on Blackwell swaps FP8 attention for micro-scaled NVFP4 `m16n8k64` kernels across both Dense and Spark-H3 Sparse attention at `0` register spills and `0 MiB` extra VRAM. Dense attention hits **`837.3 TFLOPS`**, running `1.44×` faster than `mma_fp8` by cutting a 56-head 30,433-token step from `45.6 ms` to `31.7 ms`. Spark sparse attention drops from `20.7 ms` to **`15.9 ms`**, and Ref2VA `crush` keeps `23.10 dB` PSNR against `attn=fp8`.
 
-### 4-Bit Qwen3-VL 32B Text Encoders
+### Optional 4-Bit Qwen3-VL 32B Text Encoders
 
 <p align="center">
   <img src="docs/assets/fig_text_encoder_4bit.png" alt="Qwen3-VL 32B 4-Bit Text Encoders Prompt Encode and Total Render Time Across RTX 3090, RTX 4090, and RTX PRO 6000 Blackwell" width="100%">
 </p>
 
-On 60–64 GB workstations, the `27.14 GB` INT8 Qwen3-VL 32B encoder overflows the pinned-RAM budget alongside a DiT checkpoint and falls back to `mmap_stream`, turning prompt encoding into a multi-second bottleneck. Compressing Qwen3-VL 32B to 4-bit shrinks disk and host RAM by `42%` to `46%` so it stays pinned in RAM while matching INT8 hidden states above `0.9999` cosine similarity.
+**INT8 (`--quant text=int8`) is the default for full fidelity.** On 60–64 GB workstations where the `27.14 GB` INT8 Qwen3-VL 32B encoder overflows the pinned-RAM budget alongside a DiT checkpoint and falls back to `mmap_stream`, optional 4-bit Qwen3-VL weights shrink disk and host RAM by `42%–46%` so the encoder stays pinned in RAM while matching INT8 hidden states above `0.9999` cosine similarity (pass `--quant text=int8` whenever you want INT8 while 4-bit weights are installed):
 
 - **All GPUs (`sm_86` / `sm_89` / `sm_120`):** Drop [`qwen3vl_32b_minimax_h3_int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors) into `text_encoders/`. `tela` auto-selects `text=w4a8`, cutting warm uncached prompt encode from `9.81 s` to **`0.54–0.58 s`** on RTX 3090 and from `5.32 s` to **`0.49–0.53 s`** on RTX 4090 at `31.88 dB` T2V parity.
 - **Blackwell (`sm_120` / `sm_121`):** Drop official [`Comfy-Org/MiniMax-H3`](https://huggingface.co/Comfy-Org/MiniMax-H3) [`qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`](https://huggingface.co/Comfy-Org/MiniMax-H3/blob/main/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors) into `text_encoders/`. `tela` loads it with zero conversion as `text=nvfp4a8`, cutting pinned 3-prompt encode `1.74×` from `0.452 s` to **`0.260 s`**.
@@ -161,7 +161,7 @@ All 24 renders below ran cold (`prompt_cache=miss`) on an idle **RTX 3090 (`sm_8
 
 ```bash
 # Run with a 2B / 4B / 8B Qwen3-VL encoder + calibrated Plato Key (bare filenames resolve in plato_keys/)
-tela render \
+tela render --quant dit=int8 \
   --text-encoder Qwen3-VL-2B-Instruct \
   --plato-key qwen3vl_2b_to_h3_32b_ridge.safetensors \
   --vram-budget 3gb --ref sheet.png:0.92mp --ref guide.mp4 --audio forced \
@@ -184,7 +184,8 @@ A unified Roofline planner coordinates DiT, Qwen3-VL, and Video VAE streaming do
 | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/vram_3gb/cara_8s_24gb.gif" width="110" alt="RTX 4090 24 GB 8.0 s Cara Ref2VA">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/vram_3gb/cara_8s_24gb.mp4)<br>75.9 s · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/vram_3gb/cara_8s_24gb.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/vram_3gb/cara_8s_16gb.gif" width="110" alt="RTX 4090 16 GB 8.0 s Cara Ref2VA">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/vram_3gb/cara_8s_16gb.mp4)<br>77.9 s · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/vram_3gb/cara_8s_16gb.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/vram_3gb/cara_8s_12gb.gif" width="110" alt="RTX 4090 12 GB 8.0 s Cara Ref2VA">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/vram_3gb/cara_8s_12gb.mp4)<br>77.6 s · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/vram_3gb/cara_8s_12gb.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/vram_3gb/cara_8s_8gb.gif" width="110" alt="RTX 4090 8 GB 8.0 s Cara Ref2VA">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/vram_3gb/cara_8s_8gb.mp4)<br>77.4 s · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/vram_3gb/cara_8s_8gb.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/vram_3gb/cara_8s_6gb.gif" width="110" alt="RTX 4090 6 GB 8.0 s Cara Ref2VA">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/vram_3gb/cara_8s_6gb.mp4)<br>76.8 s · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/vram_3gb/cara_8s_6gb.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/vram_3gb/cara_8s_4gb.gif" width="110" alt="RTX 4090 4 GB 8.0 s Cara Ref2VA">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/vram_3gb/cara_8s_4gb.mp4)<br>79.0 s · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/vram_3gb/cara_8s_4gb.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/vram_3gb/cara_8s_3gb.gif" width="110" alt="RTX 4090 3 GB 8.0 s Cara Ref2VA">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/vram_3gb/cara_8s_3gb.mp4)<br>89.5 s · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/vram_3gb/cara_8s_3gb.mp4) |
 
 ```bash
-# Single-pass 8.0 s render inside 3 GB VRAM and 8 GiB Host RAM
+# Single-pass 8.0 s INT8 render inside 3 GB VRAM and 8 GiB Host RAM
+# (Wrap with `systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0 --` on Linux to verify under a hard zero-swap cgroup cap)
 tela render \
   --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 \
@@ -198,22 +199,6 @@ tela render \
   --prompt @cara_nightcar_8s_lateral.txt \
   --vram-budget 3gb --ram-budget 8gb \
   -o cara_8s_3gb_8gb.mp4
-
-# Hard Linux cgroup v2 verification with zero swap (MemoryMax=16G or 32G work identically)
-systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0 -- \
-  tela render \
-    --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
-    --quant dit=int8 --quant text=int8 \
-    --lora none \
-    --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold \
-    --lora MMH3-RealismSlider-V1.safetensors:1.0:fold \
-    --sampler lcm --knots 1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0 \
-    --spark on --preview auto --encode-cache off --audio generate \
-    --ref cara_sheet_camel_turtleneck.png:0.92mp \
-    --size 736x1312 --frames 192 --seed 42 \
-    --prompt @cara_nightcar_8s_lateral.txt \
-    --vram-budget 3gb --ram-budget 8gb \
-    -o cara_8s_3gb_8gb.mp4
 ```
 
 <p align="center">
@@ -294,23 +279,29 @@ Repeat standalone audio refs like `--ref voice1.wav --ref voice2.wav` up to 16 t
 ```bash
 # Pure 2-video multi-character fusion with automatic dual-voice audio generation
 tela render \
-  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
-  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold \
   --ref cara_input_v1.mp4:0.23mp --ref dama_espresso_input_v2.mp4:0.23mp \
   --size 1312x736 --frames 107 --seed 1489 \
   --prompt @cara_and_dama_cafe_prompt.txt -o cara_and_dama_cafe_out.mp4
 
 # 2-video + character sheet (<Picture 1> identity + <Video 1> motion + <Video 2> scene & lighting)
 tela render \
-  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
-  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold \
   --ref dama_sheet_final.png:0.92mp --ref crush_input_v1.mp4 --ref night_car_input_v2.mp4:0.23mp \
   --frames 73 --seed 1489 \
   --prompt @dama_crush_nightcar_prompt.txt -o dama_crush_nightcar_out.mp4
 
 # Discrete multi-speaker standalone audio refs (<Audio 1..N>, auto-switches to --audio generate)
-tela render --checkpoint minimax-h3-ref2va-int4.safetensors --spark on --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
-  --ref speaker1.png:0.92mp --ref speaker2.png:0.92mp --ref voice1.wav --ref voice2.wav --frames 107 --prompt @dialogue.txt -o dialogue.mp4
+tela render \
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold \
+  --ref speaker1.png:0.92mp --ref speaker2.png:0.92mp --ref voice1.wav --ref voice2.wav \
+  --frames 107 --prompt @dialogue.txt -o dialogue.mp4
 ```
 
 ### 3 · Long-Video Windowing From 6 s to 60 s (`average`, `pin` & `warmup`)
@@ -433,21 +424,24 @@ Measured on RTX 3090 with `dit=int8`, `vae-video-dec=int8`, Spark ON, 50/50 bloc
 | **La Dama · Brooklyn Bridge** | `576×1024` | `58.2 s` | `92.1 s` | **`66.7 s`** | **`−27.6%`** |
 
 ```bash
-# 1. Character-sheet swap at 0.57 MP with calibrated 11.78 GB W4A8 (-27.5% wall time with guide:0.28mp)
+# 1. Character-sheet swap at 0.57 MP (-27.5% wall time with guide:0.28mp)
 tela render --preset viggle-remake \
-  --checkpoint viggle-remake-swap-int4.safetensors --quant dit=w4a8 \
+  --checkpoint viggle_remake_swap_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 \
   --ref source.mp4:0.28mp --ref Musk_sheet.png --size 0.57mp --frames 90 --seed 104 \
   --prompt @prompt_sheet_swap.txt -o musk_swap.mp4
 
 # 2. Pinned keyframe swap (use --pins none,0 to leave sheet.png unpinned and pin frame0.png at frame 0)
 tela render --preset viggle-remake \
-  --checkpoint viggle-remake-swap-int4.safetensors --quant dit=w4a8 \
+  --checkpoint viggle_remake_swap_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 \
   --ref source.mp4 --ref ref1.png --ref ref2.png --pins 12,184 --frames 226 --seed 0 \
   --prompt @prompt_pineapple.txt -o pinned_swap.mp4
 
-# 3. Video editing with viggle-remake-edit-int4 and official edit sigma knots
+# 3. Video editing with official edit sigma knots
 tela render --preset viggle-remake \
-  --checkpoint viggle-remake-edit-int4.safetensors --quant dit=w4a8 \
+  --checkpoint viggle_remake_edit_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 \
   --knots 1.0,0.983607,0.96,0.923077,0.857143,0.705882,0.0 \
   --ref edit_source.mp4 --ref edit_ref1.png --ref edit_ref2.png --pins 12,190 --frames 226 --seed 0 \
   --prompt @prompt_edit_remove_turbines.txt -o edit_remove_turbines.mp4
@@ -468,8 +462,9 @@ All four 1.0 MP clips below ran on RTX 4090 with `dit=w4a8` and `--spark on` fro
 tela refmod --ref dama_sheet_final.png:1.0mp --name "La Dama 1.0 MP" --concept character -o la_dama_1mp
 
 # Reuse at 16:9, 9:16, stacked with ComfyUI-MiniMaxH3Mod, or inside --shots @storyboard.json
-tela render --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --spark on \
-  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold \
   --refmod la_dama_1mp --refmod vanellope_example.safetensors:0.85 \
   --size 1344x768 --frames 73 --audio generate --prompt "..." -o dama_vanellope_1mp_stack.mp4
 ```
@@ -502,16 +497,18 @@ tela render --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --s
 
 ```bash
 # Localized video inpainting (locks untouched pixels, preserves base clip audio via --audio)
-tela render --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --spark on \
-  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold \
   --canvas dama_cafe_1mp_base.mp4 --mask mask_ermine.png:feather=16 \
   --refmod la_dama_1mp --denoise 1.0 --audio dama_cafe_1mp_base.mp4 --seed 42 \
   --prompt "A fluffy ginger tabby kitten blinks on the marble cafe table beside the woman." \
   -o dama_cafe_1mp_edit.mp4
 
 # High-detail FaceFix crop-and-paste (auto-crops mask bbox, upscales, renders, feathers back)
-tela render --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --spark on \
-  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold \
   --canvas base_swap.mp4 --mask face_mask_bw.mp4:feather=12 --facefix \
   --refmod la_dama_1mp --denoise 0.65 --audio base_swap.mp4 --seed 42 \
   --prompt "Close sharp portrait preserving her exact eyes, nose, lips, and natural skin texture." \
@@ -527,10 +524,12 @@ tela render --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --s
 | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr141/pr141_cara22f_euler.gif" width="125" alt="euler sampler">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr141/pr141_cara22f_euler.mp4)<br>DiT 5.1 s · Total 8.0 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr141/pr141_cara22f_er_sde.gif" width="125" alt="er_sde sampler">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr141/pr141_cara22f_er_sde.mp4)<br>DiT 5.1 s · Total 8.8 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr141/pr141_cara22f_euler_ancestral.gif" width="125" alt="euler_ancestral sampler">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr141/pr141_cara22f_euler_ancestral.mp4)<br>DiT 5.1 s · Total 8.9 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr141/pr141_cara22f_dpmpp_2m.gif" width="125" alt="dpmpp_2m sampler">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr141/pr141_cara22f_dpmpp_2m.mp4)<br>DiT 5.1 s · Total 10.1 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr141/pr141_cara22f_dpmpp_2m_sde.gif" width="125" alt="dpmpp_2m_sde sampler">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr141/pr141_cara22f_dpmpp_2m_sde.mp4)<br>DiT 5.1 s · Total 9.1 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr141/pr141_cara22f_dpmpp_3m_sde.gif" width="125" alt="dpmpp_3m_sde sampler">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr141/pr141_cara22f_dpmpp_3m_sde.mp4)<br>DiT 5.1 s · Total 8.9 s |
 
 ```bash
-tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors --quant dit=int8 \
+# Any of the 10 samplers (e.g. er_sde, res_2s, dpmpp_2m, dpmpp_3m_sde)
+tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 \
   --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold --spark on \
   --ref cara-face.png:0.5mp --size 736x1312 --frames 22 --audio generate --seed 42 \
-  --sampler er_sde --prompt @04_cara_bed_whisper_ugc.txt -o cara_er_sde.mp4
+  --sampler res_2s --prompt @04_cara_bed_whisper_ugc.txt -o cara_res_2s.mp4
 ```
 
 ### 12 · AnyFlow 2.0
@@ -560,24 +559,12 @@ tela quantize --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
 
 ### 1. Install the Binary
 
-Prebuilt Linux and Windows releases ship as multi-arch fatbins for `sm_86`, `sm_89`, and `sm_120` in two CUDA builds: `cu134` for CUDA 13.0+ drivers and `cu128` for CUDA 12.8+ drivers. The installers inspect `nvidia-smi` to select the right build automatically and require `ffmpeg` and `ffprobe` on `PATH`.
-
-```bash
-# Linux (x86_64)
-curl -fsSL https://raw.githubusercontent.com/sfumato-ai/tela/main/install.sh | sh
-```
-
-```powershell
-# Windows (x86_64, PowerShell)
-irm https://raw.githubusercontent.com/sfumato-ai/tela/main/install.ps1 | iex
-```
-
-Optional environment variables: `TELA_CUDA` (`cu134` or `cu128`), `TELA_VERSION` (default `latest`), and `TELA_INSTALL_DIR` (default `~/.local` on Linux, `%LOCALAPPDATA%\tela` on Windows).
+Use the one-liner in [Quick Install](#quick-install) above. Prebuilt Linux and Windows releases ship as multi-arch fatbins (`sm_86`, `sm_89`, `sm_120`) in `cu134` (CUDA 13.0+) and `cu128` (CUDA 12.8+) builds, auto-selected from `nvidia-smi` (`ffmpeg` and `ffprobe` required on `PATH`). Optional overrides: `TELA_CUDA`, `TELA_VERSION`, `TELA_INSTALL_DIR`.
 
 <details>
 <summary><strong>Manual tarball / zip download</strong></summary>
 
-Download `tela-linux-x86_64-cu134.tar.gz` or `tela-windows-x86_64-cu134.zip` for CUDA 13.0+ drivers, or the `-cu128` archives for CUDA 12.8+ drivers, from [GitHub Releases](https://github.com/sfumato-ai/tela/releases/latest):
+Download `tela-linux-x86_64-cu134.tar.gz` or `tela-windows-x86_64-cu134.zip` (or `-cu128` for CUDA 12.8+ drivers) from [GitHub Releases](https://github.com/sfumato-ai/tela/releases/latest):
 
 ```bash
 tar -xzf tela-linux-x86_64-cu134.tar.gz -C ~/.local
@@ -603,51 +590,32 @@ cmake --build build --parallel && cmake --install build --prefix ~/.local
 ctest --test-dir build -L cpu --output-on-failure
 ```
 
-For portable release fatbins, replace `-DCMAKE_CUDA_ARCHITECTURES=native` with `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"`. On Windows, run the same commands from an **x64 Native Tools Command Prompt for VS 2022**.
+For portable release fatbins, replace `-DCMAKE_CUDA_ARCHITECTURES=native` with `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"`. On Windows, run from an **x64 Native Tools Command Prompt for VS 2022**.
 
 </details>
 
-### 2. Download Weights
+### 2. Download Weights (INT8 Default Stack)
 
-`tela` resolves bare model filenames across `~/.tela/models` (or `$TELA_MODELS`) first and falls back read-only to `$COMFYUI_MODELS` or `~/ComfyUI/models` with zero symlinks. Set `COMFYUI_MODELS=off` to disable fallback, or pass `--models <dir>` to isolate one root. Explicit paths load directly, and writes such as `tela refmod` always land in `$TELA_MODELS`.
+`tela` resolves bare model filenames across `~/.tela/models` (`$TELA_MODELS`) first and falls back read-only to `$COMFYUI_MODELS` or `~/ComfyUI/models` with zero symlinks (`COMFYUI_MODELS=off` disables fallback; `--models <dir>` isolates one root). Need smaller downloads or tighter VRAM/RAM? See [Optional: Low-VRAM / 4-Bit Quantization](#optional-low-vram--4-bit-quantization-w4a8--blackwell-nvfp4).
 
 ```bash
 export TELA_MODELS="${TELA_MODELS:-$HOME/.tela/models}"
 mkdir -p "$TELA_MODELS"/{diffusion_models,text_encoders,vae,loras,refmods}
 
-# 1. Universal 4-bit Qwen3-VL 32B text encoder (14.73 GB, auto-selected on RTX 3090 / 4090 / 50xx)
-huggingface-cli download sfumato-ai/MiniMax-H3-INT4 \
-  text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors \
-  --local-dir "$TELA_MODELS"
-
-# 1b. Optional Blackwell-only (sm_120/sm_121) 15.69 GB NVFP4-AWQ text encoder (auto-selected on Blackwell)
+# 1. Official INT8 base stack: Qwen3-VL 32B INT8, Video VAE (INT8 convrot includes full encoder), BigVGAN Audio VAE, Ref2VA & FL2VA INT8 DiTs
 huggingface-cli download Comfy-Org/MiniMax-H3 \
-  text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors \
-  --local-dir "$TELA_MODELS"
-
-# 2. Video VAE (INT8 convrot includes full encoder) + BigVGAN Audio VAE
-huggingface-cli download Comfy-Org/MiniMax-H3 \
+  text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors \
   vae/minimax_h3_video_vae_int8_convrot.safetensors \
   vae/minimax_h3_audio_vae_fp32.safetensors \
+  diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  loras/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors \
   --local-dir "$TELA_MODELS"
 
-# 3. Calibrated 11.8 GB Sfumato INT4/W4A8 DiT trio (universal sm_86/sm_89/sm_120/sm_121, 1.37 s load)
-huggingface-cli download sfumato-ai/MiniMax-H3-INT4 \
-  dit/minimax-h3-ref2va-int4.safetensors \
-  dit/minimax-h3-fl2va-int4.safetensors \
-  dit/minimax-h3-image-int4.safetensors \
-  --local-dir /tmp/h3-dl
-mv /tmp/h3-dl/dit/minimax-h3-*.safetensors "$TELA_MODELS/diffusion_models/"
-
-# 3b. Optional: Blackwell-only (sm_120/sm_121) 12.8 GB NVFP4 trio (auto-selected on Blackwell)
-huggingface-cli download sfumato-ai/MiniMax-H3-NVFP4 \
-  dit/minimax-h3-ref2va-nvfp4.safetensors \
-  dit/minimax-h3-fl2va-nvfp4.safetensors \
-  dit/minimax-h3-image-nvfp4.safetensors \
-  --local-dir /tmp/h3-nvfp4
-mv /tmp/h3-nvfp4/dit/minimax-h3-*.safetensors "$TELA_MODELS/diffusion_models/"
-
-# 4. Ostris 2D Image VAE (1.11 GB, default for all stills)
+# 2. Native 16.82 MP Image DiT (INT8) + Ostris 2D Image VAE (1.11 GB, default for stills)
+huggingface-cli download Comfy-Org/MiniMax-H3-Image \
+  diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors \
+  --local-dir "$TELA_MODELS"
 huggingface-cli download ostris/ostris_h3_image_vae \
   ostris_h3_image_vae_fp16.safetensors \
   --local-dir "$TELA_MODELS/vae"
@@ -655,51 +623,44 @@ huggingface-cli download ostris/ostris_h3_image_vae \
 
 ### 3. Run via CLI or OpenAI-Compatible Server
 
-> **Prompting tip:** For production `Ref2VA` swaps and multi-reference videos, read the official MiniMax-H3 [Ref2VA prompting guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md) and [Base video prompting guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md), and pass full six-section prompts via `--prompt @prompt.txt`. Complete templates live in [`docs/cli.md#prompting-minimax-h3`](docs/cli.md#prompting-minimax-h3).
+> **Prompting tip:** For `Ref2VA` swaps and multi-reference videos, read the official MiniMax-H3 [Ref2VA guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md) and [Base video guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md), and pass six-section prompts via `--prompt @prompt.txt`. Templates live in [`docs/cli.md#prompting-minimax-h3`](docs/cli.md#prompting-minimax-h3).
+
+All default commands below use full-fidelity **INT8** (`--quant dit=int8 --quant text=int8`) and `:fold` LoRAs (`0 ms` runtime overhead). Passing `--quant text=int8` explicitly keeps INT8 even if optional 4-bit text encoders are also installed on disk.
 
 ```bash
 # Native 16.82 MP still with zero-shot face reference
 tela render \
-  --checkpoint minimax-h3-image-int4.safetensors --quant dit=w4a8 --lora none --image-vae auto \
+  --checkpoint minimax_h3_image_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --lora none --image-vae auto \
   --ref face.png:640x768 --size 3552x4736 --seed -1 \
   --prompt "Candid 35mm direct-flash portrait of the woman from <Picture 1> in Milan." \
   -o portrait_16mp.png
 
 # Ref2VA character swap with guide motion and audio (auto-sizes from guide when --size is omitted)
 tela render \
-  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 \
-  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold \
   --ref sheet.png:0.92mp --ref guide.mp4 --audio forced --seed 1489 \
   --prompt "Replace the person in <Video 1> with the woman from <Picture 1>, matching motion and lighting." \
   -o swap.mp4
 
-# Blackwell (RTX 5090 / RTX PRO 6000 / DGX Spark): 16.82 MP still with NVFP4 (auto-selected on load)
-tela render \
-  --checkpoint minimax-h3-image-nvfp4.safetensors --lora none --image-vae auto \
-  --ref face.png:640x768 --size 3552x4736 --seed 303 \
-  --prompt "Candid 35mm direct-flash portrait of the woman from <Picture 1> in Milan."
-
 # FL2VA first/last-frame transition with synchronized audio (omit --last-frame for I2V, or pass the same file for a loop)
 tela render \
-  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors --quant dit=int8 --quant vae-video-dec=int8 --spark on \
-  --lora minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors:1.0 \
+  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 --spark on \
+  --lora minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors:1.0:fold \
   --sampler euler --cfg 1.0 --shift 6/3 \
   --knots 1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0 \
   --first-frame start.png --last-frame end.png --frames 124 --audio generate --seed 42 \
   --prompt "Smooth handheld transition as she raises the skincare bottle toward the camera." \
   -o transition.mp4
 
-# Blackwell: Ref2VA swap with 8-bit MXFP8 activations (dit=nvfp4a8) on the same 12.8 GB NVFP4 checkpoint
-tela render \
-  --checkpoint minimax-h3-ref2va-nvfp4.safetensors --quant dit=nvfp4a8 --quant vae-video-dec=int8 \
-  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
-  --ref sheet.png:0.92mp --ref guide.mp4 --audio forced --seed 1489 \
-  --prompt "Replace the person in <Video 1> with the woman from <Picture 1>, matching motion and lighting."
-
 # Persistent OpenAI-compatible HTTP server (also powers the thin ComfyUI nodes in comfyui/)
 tela serve \
-  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 \
-  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold \
   --listen 127.0.0.1:8765
 
 # Synchronous image generation (/v1/images/generations)
@@ -718,30 +679,12 @@ For the full `/v1/*` API (`/v1/models`, `/v1/images/edits`, `/free`), see [`docs
 
 #### API Key Authentication (`--api-key`)
 
-`tela serve` is unauthenticated by default on `127.0.0.1`. When binding a non-loopback `--listen` address (or whenever you want access control), pass `--api-key`, `--api-key-file`, or `TELA_API_KEY` to require a key on every `/v1/*` route (as well as `/free` and `/render`):
+`tela serve` is unauthenticated on `127.0.0.1` by default. Gate all `/v1/*`, `/free`, and `/render` routes with `--api-key <key>`, `--api-key-file <path>`, or `TELA_API_KEY` (`/health`, `/livez`, `/readyz`, and `/metrics` remain open; keys are compared in constant time and never logged):
 
 ```bash
-# Key on the command line
-tela serve --listen 0.0.0.0:8765 --api-key "s3cret"
-
-# Or from a file (keeps the key out of shell history and the process list)
 tela serve --listen 0.0.0.0:8765 --api-key-file /etc/tela/api.key
-
-# Or from the environment when neither flag is passed
-TELA_API_KEY=s3cret tela serve --listen 0.0.0.0:8765
+curl -s http://127.0.0.1:8765/v1/models -H "Authorization: Bearer s3cret"   # or -H "x-api-key: s3cret"
 ```
-
-Both `Authorization: Bearer <key>` (case-insensitive scheme) and `x-api-key: <key>` headers are accepted:
-
-```bash
-curl -s http://127.0.0.1:8765/v1/models -H "Authorization: Bearer s3cret"
-curl -s http://127.0.0.1:8765/v1/models -H "x-api-key: s3cret"
-```
-
-- Missing or invalid keys return HTTP `401` with `WWW-Authenticate: Bearer` and an OpenAI-format JSON error body (`"type": "authentication_error"`).
-- Keys are compared in constant time and are never written to logs.
-- `/health`, `/livez`, `/readyz`, and `/metrics` remain open for orchestrator probes; binding a non-loopback host without a key logs a startup warning.
-- `--api-key` and `--api-key-file` are mutually exclusive, and an empty key or embedded newline fails closed at startup.
 
 #### Official Turbo / Distiller Knots
 
@@ -768,76 +711,95 @@ curl -s http://127.0.0.1:8765/v1/models -H "x-api-key: s3cret"
 
 ---
 
-## Pre-Calibrated Checkpoints
+## Optional: Low-VRAM / 4-Bit Quantization (`w4a8` & Blackwell `nvfp4`)
+
+**INT8 (`--quant dit=int8 --quant text=int8`) is the default for full fidelity.** When you want smaller downloads (`11.8 GB` vs `21.0 GB`), `34%–43%` lower VRAM, tighter host RAM, or maximum Blackwell throughput, `tela` ships optional pre-calibrated **INT4/W4A8** (all GPUs) and **Blackwell NVFP4** (`sm_120`/`sm_121`) checkpoints plus a zero-Python C++/CUDA calibrator (`tela quantize`). Note: LoRAs on pre-quantized 4-bit checkpoints use `:branch` instead of `:fold`.
+
+```bash
+# Optional universal 4-bit weights (sm_86 / sm_89 / sm_120 / sm_121)
+huggingface-cli download sfumato-ai/MiniMax-H3-INT4 \
+  text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors \
+  dit/minimax-h3-ref2va-int4.safetensors \
+  dit/minimax-h3-fl2va-int4.safetensors \
+  dit/minimax-h3-image-int4.safetensors \
+  --local-dir /tmp/h3-int4
+mv /tmp/h3-int4/text_encoders/* "$TELA_MODELS/text_encoders/"
+mv /tmp/h3-int4/dit/* "$TELA_MODELS/diffusion_models/"
+
+# Optional Blackwell-only (sm_120 / sm_121) 12.8 GB NVFP4 trio + 15.7 GB NVFP4-AWQ text encoder
+huggingface-cli download sfumato-ai/MiniMax-H3-NVFP4 \
+  dit/minimax-h3-ref2va-nvfp4.safetensors \
+  dit/minimax-h3-fl2va-nvfp4.safetensors \
+  dit/minimax-h3-image-nvfp4.safetensors \
+  --local-dir /tmp/h3-nvfp4
+mv /tmp/h3-nvfp4/dit/* "$TELA_MODELS/diffusion_models/"
+huggingface-cli download Comfy-Org/MiniMax-H3 \
+  text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors \
+  --local-dir "$TELA_MODELS"
+
+# Optional W4A8 Ref2VA swap (use :branch on 4-bit checkpoints)
+tela render \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --ref sheet.png:0.92mp --ref guide.mp4 --audio forced --seed 1489 \
+  --prompt @prompt.txt -o swap_w4a8.mp4
+
+# Optional Blackwell NVFP4 / NVFP4A8 (dit=nvfp4 auto-selected; dit=nvfp4a8 adds MXFP8 activations)
+tela render \
+  --checkpoint minimax-h3-ref2va-nvfp4.safetensors --quant dit=nvfp4a8 --quant vae-video-dec=int8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --ref sheet.png:0.92mp --ref guide.mp4 --audio forced --seed 1489 \
+  --prompt @prompt.txt -o swap_nvfp4a8.mp4
+```
+
+### Checkpoints (INT8 Defaults & Optional 4-Bit)
 
 | Checkpoint | Size | Precision | Arch | Calibration & Role |
 |---|---:|---|---|---|
-| [`minimax-h3-ref2va-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-ref2va-int4.safetensors) | `11.77 GB` | `dit=w4a8` | All | Full-Hessian HSVDQuant + Hadamard-GPTQ of `Singularity v1.3` for Ref2VA and I2V |
-| [`minimax-h3-fl2va-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-fl2va-int4.safetensors) | `11.78 GB` | `dit=w4a8` | All | Audio+Video balanced Full-Hessian quant of `FL2VA`; 50/50 resident on 24 GB up to 25 s |
-| [`minimax-h3-image-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-image-int4.safetensors) | `11.79 GB` | `dit=w4a8` | All | Native 8–16 MP T2I and `--ref` Full-Hessian quant · `−59.7%` Hessian error · `13.1 GiB` VRAM |
-| [`minimax-h3-ref2va-nvfp4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4/blob/main/dit/minimax-h3-ref2va-nvfp4.safetensors) | `12.83 GB` | `dit=nvfp4` | `sm_120`/`121` | Full-Hessian Schur-Replay + rank-32 SVDQuant Ref2VA · `24.67 dB` mean PSNR |
-| [`minimax-h3-fl2va-nvfp4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4/blob/main/dit/minimax-h3-fl2va-nvfp4.safetensors) | `12.83 GB` | `dit=nvfp4` | `sm_120`/`121` | Full-Hessian Schur-Replay + rank-32 SVDQuant FL2VA for T2V, first/last-frame, and speech |
-| [`minimax-h3-image-nvfp4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4/blob/main/dit/minimax-h3-image-nvfp4.safetensors) | `12.84 GB` | `dit=nvfp4` | `sm_120`/`121` | Full-Hessian Schur-Replay + rank-32 SVDQuant H3-Image · `7.3–8.2 s` DiT at 16.82 MP |
-| [`viggle-remake-swap-int4.safetensors`](https://huggingface.co/sfumato-ai/Viggle-Remake-INT4/blob/main/dit/viggle-remake-swap-int4.safetensors) | `11.78 GB` | `dit=w4a8` | All | Calibrated [Viggle Remake](https://huggingface.co/sfumato-ai/Viggle-Remake-INT4) swap · `30.07 dB` vs INT8 · `−9.1 GB` VRAM |
-| [`viggle-remake-edit-int4.safetensors`](https://huggingface.co/sfumato-ai/Viggle-Remake-INT4/blob/main/dit/viggle-remake-edit-int4.safetensors) | `11.78 GB` | `dit=w4a8` | All | Calibrated [Viggle Remake](https://huggingface.co/sfumato-ai/Viggle-Remake-INT4) video edit · `36.99 dB` vs INT8 |
-| [`viggle-remake-swap-nvfp4.safetensors`](https://huggingface.co/sfumato-ai/Viggle-Remake-NVFP4/blob/main/dit/viggle-remake-swap-nvfp4.safetensors) | `12.83 GB` | `dit=nvfp4` | `sm_120`/`121` | Blackwell calibrated [Viggle Remake](https://huggingface.co/sfumato-ai/Viggle-Remake-NVFP4) swap |
-| [`viggle-remake-edit-nvfp4.safetensors`](https://huggingface.co/sfumato-ai/Viggle-Remake-NVFP4/blob/main/dit/viggle-remake-edit-nvfp4.safetensors) | `12.83 GB` | `dit=nvfp4` | `sm_120`/`121` | Blackwell calibrated [Viggle Remake](https://huggingface.co/sfumato-ai/Viggle-Remake-NVFP4) video edit |
-| [`qwen3vl_32b_minimax_h3_int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors) | `14.73 GB` | `text=w4a8` | All | Universal 4-bit Qwen3-VL 32B · `0.999951` cos · `0.49–0.58 s` pinned encode |
-| [`qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`](https://huggingface.co/Comfy-Org/MiniMax-H3/blob/main/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors) | `15.69 GB` | `text=nvfp4a8` | `sm_120`/`121` | Official `Comfy-Org` NVFP4-AWQ Qwen3-VL 32B · `0.260 s` encode · `0.999904` cos |
-| [`minimax_h3_fl2va_pruned_int8_convrot.safetensors`](https://huggingface.co/Comfy-Org/MiniMax-H3) | `21.0 GB` | `dit=int8` | All | Official FL2VA INT8 oracle for T2V, LightX2V 8-step turbo, and [`pi-H3 1.5`](https://huggingface.co/Lakonik/pi-H3) |
-| `Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors` | `21.0 GB` | `dit=int8` | All | Ref2VA INT8 oracle for character swaps, I2V, and 25-step 4–16 MP stills |
-| [`viggle_remake_swap_pruned_int8_convrot.safetensors`](https://huggingface.co/Viggle/Viggle-Remake/blob/main/int8/viggle_remake_swap_pruned_int8_convrot.safetensors) | `21.0 GB` | `dit=int8` | All | Official [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) 6-step sheet and pinned keyframe swap |
-| [`viggle_remake_edit_pruned_int8_convrot.safetensors`](https://huggingface.co/Viggle/Viggle-Remake/blob/main/int8/viggle_remake_edit_pruned_int8_convrot.safetensors) | `21.0 GB` | `dit=int8` | All | Official [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) 6-step pinned keyframe video editing |
+| [`minimax_h3_ref2va_pruned_int8_convrot.safetensors`](https://huggingface.co/Comfy-Org/MiniMax-H3) | `21.0 GB` | `dit=int8` *(default)* | All | Official Ref2VA INT8 oracle for swaps, multi-ref, and I2V |
+| [`minimax_h3_fl2va_pruned_int8_convrot.safetensors`](https://huggingface.co/Comfy-Org/MiniMax-H3) | `21.0 GB` | `dit=int8` *(default)* | All | Official FL2VA INT8 oracle for T2V, LightX2V 8-step turbo, and [`pi-H3 1.5`](https://huggingface.co/Lakonik/pi-H3) |
+| [`minimax_h3_image_pruned_int8_convrot.safetensors`](https://huggingface.co/Comfy-Org/MiniMax-H3-Image) | `21.0 GB` | `dit=int8` *(default)* | All | Official native 8–16 MP H3-Image INT8 oracle |
+| `Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors` | `21.0 GB` | `dit=int8` *(default)* | All | Singularity v1.3 Ref2VA INT8 oracle (used by `presets/default.txt`) |
+| [`viggle_remake_swap_pruned_int8_convrot.safetensors`](https://huggingface.co/Viggle/Viggle-Remake/blob/main/int8/viggle_remake_swap_pruned_int8_convrot.safetensors) | `21.0 GB` | `dit=int8` *(default)* | All | Official [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) 6-step sheet and pinned keyframe swap |
+| [`viggle_remake_edit_pruned_int8_convrot.safetensors`](https://huggingface.co/Viggle/Viggle-Remake/blob/main/int8/viggle_remake_edit_pruned_int8_convrot.safetensors) | `21.0 GB` | `dit=int8` *(default)* | All | Official [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) 6-step pinned keyframe video editing |
+| [`qwen3vl_32b_minimax_h3_int8_convrot.safetensors`](https://huggingface.co/Comfy-Org/MiniMax-H3) | `27.14 GB` | `text=int8` *(default)* | All | Official Qwen3-VL 32B INT8 text/vision encoder oracle |
+| [`minimax-h3-ref2va-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-ref2va-int4.safetensors) | `11.77 GB` | `dit=w4a8` *(opt)* | All | Full-Hessian HSVDQuant + Hadamard-GPTQ of `Singularity v1.3` for Ref2VA and I2V |
+| [`minimax-h3-fl2va-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-fl2va-int4.safetensors) | `11.78 GB` | `dit=w4a8` *(opt)* | All | Audio+Video balanced Full-Hessian quant of `FL2VA`; 50/50 resident on 24 GB up to 25 s |
+| [`minimax-h3-image-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-image-int4.safetensors) | `11.79 GB` | `dit=w4a8` *(opt)* | All | Native 8–16 MP T2I and `--ref` Full-Hessian quant · `−59.7%` Hessian error · `13.1 GiB` VRAM |
+| [`minimax-h3-ref2va-nvfp4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4/blob/main/dit/minimax-h3-ref2va-nvfp4.safetensors) | `12.83 GB` | `dit=nvfp4` *(opt)* | `sm_120`/`121` | Full-Hessian Schur-Replay + rank-32 SVDQuant Ref2VA · `24.67 dB` mean PSNR |
+| [`minimax-h3-fl2va-nvfp4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4/blob/main/dit/minimax-h3-fl2va-nvfp4.safetensors) | `12.83 GB` | `dit=nvfp4` *(opt)* | `sm_120`/`121` | Full-Hessian Schur-Replay + rank-32 SVDQuant FL2VA for T2V, first/last-frame, and speech |
+| [`minimax-h3-image-nvfp4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4/blob/main/dit/minimax-h3-image-nvfp4.safetensors) | `12.84 GB` | `dit=nvfp4` *(opt)* | `sm_120`/`121` | Full-Hessian Schur-Replay + rank-32 SVDQuant H3-Image · `7.3–8.2 s` DiT at 16.82 MP |
+| [`viggle-remake-swap-int4.safetensors`](https://huggingface.co/sfumato-ai/Viggle-Remake-INT4/blob/main/dit/viggle-remake-swap-int4.safetensors) | `11.78 GB` | `dit=w4a8` *(opt)* | All | Calibrated [Viggle Remake](https://huggingface.co/sfumato-ai/Viggle-Remake-INT4) swap · `30.07 dB` vs INT8 · `−9.1 GB` VRAM |
+| [`viggle-remake-edit-int4.safetensors`](https://huggingface.co/sfumato-ai/Viggle-Remake-INT4/blob/main/dit/viggle-remake-edit-int4.safetensors) | `11.78 GB` | `dit=w4a8` *(opt)* | All | Calibrated [Viggle Remake](https://huggingface.co/sfumato-ai/Viggle-Remake-INT4) video edit · `36.99 dB` vs INT8 |
+| [`viggle-remake-swap-nvfp4.safetensors`](https://huggingface.co/sfumato-ai/Viggle-Remake-NVFP4/blob/main/dit/viggle-remake-swap-nvfp4.safetensors) | `12.83 GB` | `dit=nvfp4` *(opt)* | `sm_120`/`121` | Blackwell calibrated [Viggle Remake](https://huggingface.co/sfumato-ai/Viggle-Remake-NVFP4) swap |
+| [`viggle-remake-edit-nvfp4.safetensors`](https://huggingface.co/sfumato-ai/Viggle-Remake-NVFP4/blob/main/dit/viggle-remake-edit-nvfp4.safetensors) | `12.83 GB` | `dit=nvfp4` *(opt)* | `sm_120`/`121` | Blackwell calibrated [Viggle Remake](https://huggingface.co/sfumato-ai/Viggle-Remake-NVFP4) video edit |
+| [`qwen3vl_32b_minimax_h3_int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors) | `14.73 GB` | `text=w4a8` *(opt)* | All | Universal 4-bit Qwen3-VL 32B · `0.999951` cos · `0.49–0.58 s` pinned encode |
+| [`qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`](https://huggingface.co/Comfy-Org/MiniMax-H3/blob/main/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors) | `15.69 GB` | `text=nvfp4a8` *(opt)* | `sm_120`/`121` | Official `Comfy-Org` NVFP4-AWQ Qwen3-VL 32B · `0.260 s` encode · `0.999904` cos |
 
-Audio tokens make up roughly 1% of MiniMax-H3's joint sequence, so video-only calibration misses `25×` to `52×` SwiGLU outliers in `blocks.41..49.mlp.fc2` and hurts lip-sync. Balancing trace-normalized video and audio Hessians via `H_bal = H_v/tr(H_v) + 0.15·H_a/tr(H_a)` and ratio-capped [`h3-act-scales.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/calibration/h3-act-scales.safetensors) cuts FL2VA audio Hessian error by `68.7%`.
+Audio tokens make up roughly 1% of MiniMax-H3's joint sequence, so video-only calibration misses `25×–52×` SwiGLU outliers in `blocks.41..49.mlp.fc2`. Balancing trace-normalized video and audio Hessians (`H_bal = H_v/tr(H_v) + 0.15·H_a/tr(H_a)`) and ratio-capped [`h3-act-scales.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/calibration/h3-act-scales.safetensors) cuts FL2VA audio Hessian error by `68.7%`.
 
----
+### Native C++/CUDA Calibration (`tela quantize`)
 
-## Calibration
-
-`tela` calibrates both **INT4/W4A8** and **Blackwell NVFP4/NVFP4A8** natively in C++ and CUDA with zero Python dependencies.
-
-### 1. Fast Zero-Dataset Calibration (`tela quantize`)
-
-Bundled activation scales live in `native/assets/` (`h3-act-scales.safetensors` for video/audio models and `h3-image-act-scales.safetensors` for `MiniMax-H3-Image`) and are selected automatically by checkpoint modality:
+Bundled activation scales in `native/assets/` (`h3-act-scales.safetensors` and `h3-image-act-scales.safetensors`) are selected automatically by checkpoint modality. For exact empirical `[K × K]` Hessians `H = E[X^T X]`, capture with `--capture-hessians <dir>` (`< 1 GB` extra VRAM, multi-run accumulative, auto-splits `<dir>/video/` and `<dir>/audio/`) using starter prompts in [`docs/calibration/`](docs/calibration/), then pass `--hessians <dir>` to `tela quantize`:
 
 ```bash
-# Fast INT4/W4A8 (~30 s on RTX 4090)
+# 1. Fast zero-dataset calibration (~30 s on RTX 4090 for INT4/W4A8; ~19 s on RTX PRO 6000 for NVFP4)
 tela quantize --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors -o my-ref2va-int4.safetensors
-
-# Fast Blackwell NVFP4 with rank-32 BF16 SVDQuant (~19 s on RTX PRO 6000)
 tela quantize --format nvfp4 --in minimax_h3_image_pruned_int8_convrot.safetensors -o my-image-nvfp4.safetensors
-```
 
-### 2. Capturing Your Own Full Hessians (`--capture-hessians`)
-
-To calibrate with exact empirical `[K × K]` activation Hessians `H = E[X^T X]`, run `tela render --capture-hessians <dir>` over a prompt list. Starter prompt sets ship in [`docs/calibration/video_audio_prompts.txt`](docs/calibration/video_audio_prompts.txt) and [`docs/calibration/image_prompts.txt`](docs/calibration/image_prompts.txt):
-
-```bash
+# 2. Optional: capture empirical Hessians and run native FP64 Cholesky Full-Hessian GPTQ
 while IFS= read -r p; do
   [[ -z "$p" || "$p" == \#* ]] && continue
   tela render --checkpoint minimax_h3_image_pruned_int8_convrot.safetensors \
+    --quant dit=int8 --quant text=int8 \
     --capture-hessians ./calib_hessians --frames 1 --size 1024x1024 --prompt "$p" -o /tmp/calib.png
 done < docs/calibration/image_prompts.txt
-```
 
-Capture adds less than 1 GB of VRAM via a reusable GPU Gram arena and streams packed FP32 upper triangles directly to disk, using `20–30 GB` for all 200 DiT layers. Repeated runs against the same directory accumulate seamlessly, and video and audio tokens partition automatically into `<dir>/video/` and `<dir>/audio/`.
-
-### 3. Native Full-Hessian Calibration (`--hessians`)
-
-Pass `--hessians <dir>` to `tela quantize` to run native zero-cuSOLVER GPU FP64 Cholesky, coupled Full-Hessian HSVDQuant, and Group-ActOrder Hadamard-GPTQ for INT4 or Schur-Replay `4/6` GPTQ for NVFP4:
-
-```bash
-# Full-Hessian INT4/W4A8
 tela quantize --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
   --hessians ./calib_hessians -o my-ref2va-full-hessian-int4.safetensors
-
-# Full-Hessian Blackwell NVFP4 with rank-32 BF16 SVDQuant
 tela quantize --format nvfp4 --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
   --hessians ./calib_hessians -o my-ref2va-full-hessian-nvfp4.safetensors
 ```
-
-`--hessians <dir>` accepts either a flat directory containing `block_00.bin`..`block_49.bin` and `manifest.json`, or a captured root containing `video/` and optional `audio/`, which blend automatically with trace-normalized audio/video balance.
 
 ---
 

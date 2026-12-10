@@ -49,7 +49,7 @@ H3_REQUIRE_CODEC_GAZER=1 ctest --test-dir build -L cpu --output-on-failure
 ```
 
 - **`BIG_CHIEF_UNSLOP` audit:** Run [BIG_CHIEF_UNSLOP](docs/HOUSE/BIG_CHIEF_UNSLOP.md) against [docs/CODING_STYLE.md](docs/CODING_STYLE.md) on big, architectural, multi-file, or external PRs (small `< 250`-line PRs are covered by automated CI above).
-- **Architectural specs and multi-file PRs:** Review with the House Code Auditors: [Simplicity](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md), [Maintainability](docs/HOUSE/AUDITOR_CODE_MAINTAINABILITY.md), [Extensibility](docs/HOUSE/AUDITOR_CODE_EXTENSIBILITY.md), and [Test Rigor](docs/HOUSE/AUDITOR_TEST_RIGOR.md).
+- **Architectural specs and multi-file PRs:** Review with the 3 House Code Auditors: [Simplicity](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md), [Maintainability](docs/HOUSE/AUDITOR_CODE_MAINTAINABILITY.md), and [Extensibility](docs/HOUSE/AUDITOR_CODE_EXTENSIBILITY.md).
 
 ## Required PR Shape
 
