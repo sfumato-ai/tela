@@ -334,6 +334,15 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
   model.stream_pieces = {}, model.weights = {}, model.buffers = {}, model.resident_blocks = 0;
 }
 
+std::size_t mapped_vram_bytes(const model::Model& model) noexcept {
+  return model.heap.mapped() + model.branch_heap.mapped() + model::controlnet::mapped_bytes(model) + model.arena.capacity();
+}
+
+void unpin_dit_hosts(model::Model& model) noexcept {
+  model.heap.unpin_host(), model.branch_heap.unpin_host();
+  if (model.controlnet) model.controlnet->heap.unpin_host();
+}
+
 void park_heaps(model::Model& model, cudaStream_t stream, const char* reason = nullptr) {
   if (stream) gpu::sync_setup(stream);
   plan::release_caches(model.plan);
@@ -344,7 +353,7 @@ void park_heaps(model::Model& model, cudaStream_t stream, const char* reason = n
     model.branch_heap.park(stream, HostPin::unpinned), parked = true;
   if (model.controlnet && model.controlnet->heap.used() > 0 && !model.controlnet->heap.is_parked())
     model.controlnet->heap.park(stream, HostPin::unpinned), parked = true;
-  model.heap.unpin_host(), model.branch_heap.unpin_host();
+  unpin_dit_hosts(model);
   if (parked && reason) {
     model.heap_parks.fetch_add(1, std::memory_order_relaxed);
     perf::state().record_heap_park(reason);
@@ -610,7 +619,7 @@ class H3Pipeline final : public engine::Pipeline {
     engine::Decoded decoded;
     if (!in.request && !skip_decode) decoded = decode_outputs(s, dit_result, stream, out);
 
-    out.peak_bytes = std::max(s.dit_peak_bytes, model_.heap.mapped() + model_.branch_heap.mapped() + model_.arena.capacity());
+    out.peak_bytes = std::max(s.dit_peak_bytes, mapped_vram_bytes(model_));
     if (!options_.is_oneshot && model_.profile.residency == gpu::Residency::park) park_heaps(model_, stream);
 
     out.frames = std::move(decoded.frames), out.frame_count = decoded.frame_count;
@@ -648,7 +657,7 @@ class H3Pipeline final : public engine::Pipeline {
   void release_vram(cudaStream_t stream) noexcept override { release_resources(stream); }
 
   std::size_t vram_mapped_bytes() const noexcept override {
-    return model_.heap.mapped() + model_.branch_heap.mapped() + model_.arena.capacity();
+    return mapped_vram_bytes(model_);
   }
 
   engine::ResidencyStatus residency_status() const noexcept override {
@@ -840,7 +849,7 @@ class H3Pipeline final : public engine::Pipeline {
                                                   ? plan::warmup_steps(options_.attention, model::nfe_count(pack.sampler, pack.knots))
                                                   : 0,
                                .weights_bytes = model_.heap.used(), .arena_bytes = model_.arena.capacity(),
-                               .peak_bytes = model_.heap.mapped() + model_.branch_heap.mapped() + model_.arena.capacity(),
+                               .peak_bytes = mapped_vram_bytes(model_),
                                .vram_bytes = model_.profile.facts.vram, .is_colour = engine::has_colour(2),
                                .resident_blocks = model_.resident_blocks, .total_blocks = model::block_count}));
   }
@@ -898,8 +907,7 @@ class H3Pipeline final : public engine::Pipeline {
       hessian_cap->finalize();
       log("hessian", std::format("finalized Hessians in {}", options_.capture_hessians.string()));
     }
-    s.dit_peak_bytes =
-        std::max(s.dit_peak_bytes, model_.heap.mapped() + model_.branch_heap.mapped() + model_.arena.capacity());
+    s.dit_peak_bytes = std::max(s.dit_peak_bytes, mapped_vram_bytes(model_));
     return dit_res;
   }
 
@@ -1019,7 +1027,7 @@ bool same_file_path(const fs::path& a, const fs::path& b) {
 }
 
 std::size_t effective_budget_bytes(const model::Model& model, int device, std::size_t vram_budget_bytes) {
-  const std::size_t control_bytes = model.controlnet ? model.controlnet->heap.mapped() : 0;
+  const std::size_t control_bytes = model::controlnet::mapped_bytes(model);
   return vram::usable_bytes(device,
                             model.arena.capacity() + model.heap.mapped() + model.branch_heap.mapped() + control_bytes,
                             vram_budget_bytes, control_bytes);
@@ -1028,7 +1036,7 @@ std::size_t effective_budget_bytes(const model::Model& model, int device, std::s
 void release_dit_host_pins(model::Model& model, cudaStream_t stream) {
   if (stream) gpu::sync_setup(stream);
   plan::release_caches(model.plan);
-  model.heap.unpin_host(), model.branch_heap.unpin_host();
+  unpin_dit_hosts(model);
 }
 
 void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes, cudaStream_t stream,

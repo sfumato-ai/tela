@@ -238,6 +238,12 @@ std::size_t scratch_bytes(const Model& model, int rows) {
   return c.total_bytes();
 }
 
+std::size_t mapped_bytes(const Model& model) noexcept { return model.controlnet ? model.controlnet->heap.mapped() : 0; }
+
+std::size_t buffer_bytes(int rows, std::size_t video_floats) noexcept {
+  return std::size_t(rows) * hidden * sizeof(bf16) + video_floats * sizeof(float);
+}
+
 void prepare(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
   if (request.control_latent.empty()) return;
   if (!model.controlnet) throw std::runtime_error("controlnet: the request carries a control latent but no --controlnet is loaded");

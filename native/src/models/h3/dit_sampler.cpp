@@ -856,7 +856,7 @@ DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Requ
 
   int device = 0;
   CUDA_CHECK(cudaGetDevice(&device));
-  const std::size_t control_bytes = model.controlnet ? model.controlnet->heap.mapped() : 0;
+  const std::size_t control_bytes = controlnet::mapped_bytes(model);
   out.budget = vram::usable_bytes(device,
                                   model.arena.capacity() + model.heap.mapped() + model.branch_heap.mapped() + control_bytes,
                                   model.vram_budget, control_bytes);
@@ -1183,7 +1183,7 @@ void step_sampler(const Request& request, const Latents& latents, int step, cons
 
 FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, int max_sparse_rows,
                          std::size_t floats, int steps, const plan::Settings& attention,
-                         bool has_cfg, bool has_dwd) {
+                         bool has_cfg, bool has_dwd, bool has_control) {
   const DitShape shape{.rows = rows, .text = std::max(1, text), .ref_rows = ref_rows,
                        .max_sparse_rows = max_sparse_rows, .steps = std::max(1, steps),
                        .timesteps = 4, .hist = 1, .floats = floats, .video_floats = floats, .has_mask = true};
@@ -1194,6 +1194,7 @@ FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, i
                std::size_t(rows) * 3 * rope_freqs * 4 * sizeof(__nv_bfloat16);
     if (ma.reuse_blocks > 0 || ma.step_cache == plan::StepCache::reuse)
       extra += std::size_t(rows) * heads * head_dim * sizeof(__nv_bfloat16);
+    if (has_control) extra += controlnet::buffer_bytes(rows, floats);
     return extra;
   });
   return {r.picked.index >= 0, r.picked.peak_bytes + vram::k_ctx_overhead_bytes};
