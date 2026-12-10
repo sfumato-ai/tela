@@ -85,6 +85,22 @@ inline std::vector<std::string_view> split(std::string_view text, char separator
   }
 }
 
+inline std::vector<std::string_view> split_colon_modifiers(std::string_view value) {
+  std::vector<std::string_view> tokens;
+  std::size_t start = 0;
+  for (std::size_t i = 0; i < value.size(); ++i) {
+    if (value[i] != ':') continue;
+    const bool drive_at_start = (i == 1 && std::isalpha(static_cast<unsigned char>(value[0])) != 0);
+    const bool drive_after_eq =
+        (i >= 2 && value[i - 2] == '=' && std::isalpha(static_cast<unsigned char>(value[i - 1])) != 0);
+    if (drive_at_start || drive_after_eq) continue;
+    tokens.push_back(value.substr(start, i - start));
+    start = i + 1;
+  }
+  tokens.push_back(value.substr(start));
+  return tokens;
+}
+
 inline bool toggle(std::string_view key, std::string_view value, bool allow_true_false = true) {
   if (value.empty() || value == "on" || value == "1" || (allow_true_false && value == "true")) return true;
   if (value == "off" || value == "0" || (allow_true_false && value == "false")) return false;

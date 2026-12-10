@@ -109,6 +109,7 @@ struct RenderCompat {
   model::Sampler sampler = model::Sampler::lcm;
   WindowBlend window_blend{};
   int steps = 0;
+  int stop_after_step = 0;
 };
 
 void check_render_compat(const Geometry& g, const WindowPlan& wplan, const RenderCompat& c);

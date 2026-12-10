@@ -67,7 +67,7 @@ struct ConvKIter {
 template <int BM, int BN, int BK, int WarpsM, int WarpsN, int Stages, int MinBlocks, bool NearUp2x, bool CIn12 = false>
 __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
     implicit_gemm_kernel(Conv3dParams p, int hw_out, int grid_hw, int grid_n, std::size_t in_frame,
-                         std::size_t dt_stride, bool aligned_out16, int eff_pad_t) {
+                         std::size_t dt_stride, bool aligned_out16, int eff_pad_t, int eff_frames_in) {
   constexpr int k_warps = WarpsM * WarpsN;
   constexpr int k_threads = k_warps * 32;
   constexpr int k_wm = BM / WarpsM;
@@ -166,7 +166,8 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
   auto resolve_frame = [&](int dt) -> const __nv_bfloat16* {
     if (dt >= p.kt) return nullptr;
     const int src_t = to * p.stride_t - eff_pad_t + dt;
-    if (src_t >= 0) return p.x + std::size_t(src_t) * in_frame;
+    if (src_t >= 0 && src_t < eff_frames_in) return p.x + std::size_t(src_t) * in_frame;
+    if (src_t >= eff_frames_in) return nullptr;
     if (src_t + p.c_len >= 0) return p.cache + std::size_t(src_t + p.c_len) * in_frame;
     if (p.replicate_first_frame) return p.x;
     return nullptr;
@@ -430,10 +431,12 @@ void launch_implicit_gemm(const Conv3dParams& p, cudaStream_t stream) {
     kernels::configure_smem<implicit_gemm_kernel<BM, BN, BK, WarpsM, WarpsN, Stages, MinBlocks, NearUp2x, CIn12>>(
         k_smem_bytes);
   }
+  const int eff_frames_in = (p.frames_in > 0) ? p.frames_in : p.frames;
   const int eff_pad_t = (p.pad_t >= 0) ? p.pad_t : (p.kt - 1);
   implicit_gemm_kernel<BM, BN, BK, WarpsM, WarpsN, Stages, MinBlocks, NearUp2x, CIn12>
       <<<static_cast<unsigned>(blocks), k_threads, k_smem_bytes, stream>>>(p, hw_out, grid_hw, grid_n, in_frame,
-                                                                           dt_stride, aligned_out16, eff_pad_t);
+                                                                           dt_stride, aligned_out16, eff_pad_t,
+                                                                           eff_frames_in);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -520,8 +523,9 @@ void conv3d_bf16(const Conv3dParams& p, cudaStream_t stream) {
   const int eff_frames_in = (p.frames_in > 0) ? p.frames_in : p.frames;
   const int eff_pad_t = (p.pad_t >= 0) ? p.pad_t : (p.kt - 1);
   H3_CHECK(eff_pad_t >= 0 && p.c_len <= eff_pad_t, "conv3d_bf16: invalid pad_t or c_len > pad_t");
-  H3_CHECK((p.frames - 1) * p.stride_t - eff_pad_t + (p.kt - 1) < eff_frames_in,
-           "conv3d_bf16: temporal receptive field exceeds frames_in");
+  H3_CHECK(p.pad_t_back >= 0, "conv3d_bf16: pad_t_back must be non-negative");
+  H3_CHECK((p.frames - 1) * p.stride_t - eff_pad_t + (p.kt - 1) < eff_frames_in + p.pad_t_back,
+           "conv3d_bf16: temporal receptive field exceeds frames_in + pad_t_back");
   H3_CHECK((p.c_in % 16 == 0) || p.c_in == k_patch_channels, "conv3d_bf16: c_in must be 12 or a multiple of 16");
   if (p.c_len > 0) H3_CHECK(p.cache != nullptr, "conv3d_bf16: c_len > 0 requires non-null cache");
   if (p.nearest_up_2x) {

@@ -16,6 +16,7 @@
 #include "models/h3/dit_graph.h"
 #include "models/h3/dwd_head.h"
 #include "models/h3/hessian_h3.h"
+#include "models/h3/latent_upscaler.h"
 #include "models/h3/lora_policy.h"
 #include "models/h3/ref_lora.h"
 #include "models/h3/refmod.h"
@@ -141,6 +142,10 @@ void check_files(const model::Options& opts, bool check_render_inputs = false) {
     engine::check_file(opts.dwd_adapter, "DWD adapter");
     model::SolH3DWDHead::validate(opts.dwd_adapter);
   }
+  if (opts.latent_upscaler.active()) {
+    engine::check_file(opts.latent_upscaler.checkpoint, "latent_upscaler");
+    model::LatentUpscaler::probe(opts.latent_upscaler.checkpoint);
+  }
   if (!opts.plato_key.empty()) engine::check_file(opts.plato_key, "PlatoKey");
   if (!check_render_inputs) return;
   if (!opts.codec_opsd.lora.empty()) engine::check_file(opts.codec_opsd.lora, "Ref LoRA");
@@ -223,6 +228,10 @@ model::Options resolve_options(model::Options options, bool query_gpu = true) {
     options.dwd_adapter = (!parse::is_bare_filename(options.dwd_adapter) || (fs::exists(dm, ec) && !ec))
                               ? dm
                               : parse::resolve_model(options.dwd_adapter, "loras", roots, "dwd_adapter");
+  }
+  if (options.latent_upscaler.active()) {
+    options.latent_upscaler.checkpoint = parse::resolve_model(
+        options.latent_upscaler.checkpoint, "latent_upscale_models", roots, "latent_upscaler");
   }
   engine::resolve_loras(options, roots, query_gpu);
   if (options.auto_preset_lora_count > 0 && options.auto_preset_lora_count <= options.loras.size()) {
@@ -394,11 +403,13 @@ void attach_dit_progress(model::Model& model, RenderState& s, model::Progress& d
 
 void emit_summary(const model::Model& model, const h3_inputs& in, RenderState& s, const engine::Decoded& decoded,
                   const engine::RenderResult& out, double dit_ms, double total_ms) {
-  if (!in.request && !s.relay.fn)
+  if (!in.request && !s.relay.fn) {
+    const std::string up_str = s.upscale_ms > 0.0 ? std::format(" upscale_ms={:.1f}", s.upscale_ms) : std::string{};
     log("stages", std::format("prompt_ms={:.1f} sheet_ms={:.1f} keyframe_ms={:.1f} guide_ms={:.1f} sound_ms={:.1f} pack_ms={:.1f} "
-                              "restore_ms={:.1f} sample_ms={:.1f} decode_ms={:.1f}",
+                              "restore_ms={:.1f}{} sample_ms={:.1f} decode_ms={:.1f}",
                               s.prompt_ms, s.sheet_ms, s.keyframe_ms, s.guide_ms, s.sound_ms, out.pack_ms,
-                              out.restore_ms, out.sample_ms, out.decode_ms));
+                              out.restore_ms, up_str, out.sample_ms, out.decode_ms));
+  }
   if (s.relay.fn) s.relay.base.dit_ms = dit_ms, s.relay.emit(H3_STAGE_DONE, total_ms);
   const int frames = vae::Decoder::output_frames(s.request.video_t);
   engine::RenderLine line{.name = s.name, .output_s = frames <= 1 ? 0.0 : frames / 24.0,
@@ -522,20 +533,38 @@ class H3Pipeline final : public engine::Pipeline {
       }
     }
 
-    engine::Codecs::PrefetchGuard prep_guard;
-    if (!in.request) {
+    const bool skip_decode = !options_.is_decode || options_.stop_after_step > 0;
+    auto start_decode_prefetch = [&]() -> engine::Codecs::PrefetchGuard {
+      if (in.request || skip_decode) return {};
       std::vector<engine::Stage> stages;
       if (s.request.dwd_adapter.empty() && options_.dwd_adapter.empty())
         stages.push_back((s.request.video_t == 1 && !options_.image_vae.empty()) ? engine::Stage::image_dec
                                                                                 : engine::Stage::video_dec);
-      if (s.eff_pack.needs_audio_decode() && s.request.audio_t > 0)
-        stages.push_back(engine::Stage::audio_dec);
-      if (!stages.empty()) prep_guard = ensure_codecs().prefetch(stages, model_.resident_blocks < model::block_count ? 2 : 4);
-    }
+      if (s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) stages.push_back(engine::Stage::audio_dec);
+      return stages.empty() ? engine::Codecs::PrefetchGuard{}
+                            : ensure_codecs().prefetch(stages, model_.resident_blocks < model::block_count ? 2 : 4);
+    };
+
+    engine::Codecs::PrefetchGuard prep_guard;
+    if (!s.two_stage.active) prep_guard = start_decode_prefetch();
 
     model::Result dit_result = run_dit(s, in, stream, out);
+    if (s.two_stage.active) {
+      const bool run_stage2 =
+          models::h3::run_latent_upscale_handoff(options_, model_, ensure_codecs(), dit_result, stream, s, out);
+      s.two_stage.active = false;
+      prep_guard = start_decode_prefetch();
+      if (run_stage2) {
+        const double s1_refiner = dit_result.refiner_ms, s1_sample = out.sample_ms, s1_restore = out.restore_ms;
+        std::vector<double> s1_steps = std::move(dit_result.step_ms);
+        dit_result = run_dit(s, in, stream, out);
+        out.sample_ms += s1_sample, out.restore_ms += s1_restore, dit_result.refiner_ms += s1_refiner;
+        s1_steps.insert(s1_steps.end(), dit_result.step_ms.begin(), dit_result.step_ms.end());
+        dit_result.step_ms = std::move(s1_steps);
+      }
+    }
     engine::Decoded decoded;
-    if (!in.request) decoded = decode_outputs(s, dit_result, stream, out);
+    if (!in.request && !skip_decode) decoded = decode_outputs(s, dit_result, stream, out);
 
     out.peak_bytes = std::max(s.dit_peak_bytes, model_.heap.mapped() + model_.branch_heap.mapped() + model_.arena.capacity());
     if (!options_.is_oneshot && model_.profile.residency == gpu::Residency::park) park_heaps(model_, stream);
@@ -546,6 +575,15 @@ class H3Pipeline final : public engine::Pipeline {
     out.audio = std::move(decoded.audio), out.audio_rate = decoded.audio_rate;
     out.latent = std::move(dit_result.video), out.latent_c = model::latent_channels;
     out.latent_t = s.request.video_t, out.latent_h = s.request.video_h, out.latent_w = s.request.video_w;
+    if (!dit_result.audio.empty() && s.request.audio_t > 0 && s.eff_pack.audio_mode != engine::AudioMode::none) {
+      out.audio_latent = std::move(dit_result.audio);
+      if (s.request.audio_scale != 1.f && s.request.audio_scale != 0.f) {
+        const float inv = 1.f / s.request.audio_scale;
+        for (float& v : out.audio_latent) v *= inv;
+      }
+      out.audio_latent_shape = {model::audio_in, model::audio_streams, s.request.audio_t, 0};
+      out.audio_latent_ndim = 3;
+    }
     out.step_ms = std::move(dit_result.step_ms);
 
     const double dit_ms = dit_result.refiner_ms + std::accumulate(out.step_ms.begin(), out.step_ms.end(), 0.0);
@@ -768,7 +806,8 @@ class H3Pipeline final : public engine::Pipeline {
     if (s.wplan.is_windowed() && !(win_attn == s.eff_attn))
       log("[tela:perf]", "event=windowed_cache_disable reason=windowed impact=reuse_ref_and_step_cache_off");
     const std::size_t stage_bytes =
-        (s.wplan.is_windowed() || in.request || !s.request.dwd_adapter.empty())
+        (s.wplan.is_windowed() || in.request || !s.request.dwd_adapter.empty() || !options_.is_decode ||
+         options_.stop_after_step > 0 || s.two_stage.active)
             ? 0
             : ensure_codecs().decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
                                                    s.request.audio_t, s.eff_pack.audio_mode, s.eff_pack.audio_window);
@@ -780,7 +819,11 @@ class H3Pipeline final : public engine::Pipeline {
     gpu::sync_setup(stream);
     out.restore_ms = since_ms(mark);
     const auto& base_req = s.wplan.is_windowed() ? s.wpacked.base_request : s.request;
-    const int base_nfes = base_req.sigmas.size() >= 2 ? model::nfe_count(base_req.sampler, base_req.sigmas) : 1;
+    std::span<const float> prog_sigmas(base_req.sigmas);
+    if (!s.wplan.is_windowed() && base_req.stop_after_step > 0 &&
+        base_req.stop_after_step + 1 < int(prog_sigmas.size()))
+      prog_sigmas = prog_sigmas.first(std::size_t(base_req.stop_after_step + 1));
+    const int base_nfes = prog_sigmas.size() >= 2 ? model::nfe_count(base_req.sampler, prog_sigmas) : 1;
     attach_dit_progress(model_, s, dit_progress, s.wplan.is_windowed() ? s.ctx_windows[0].layout.rows : s.request.layout.rows,
                         s.wplan.is_windowed() ? int(s.ctx_windows.size()) * base_nfes : base_nfes);
     mark = Clock::now();
@@ -795,7 +838,8 @@ class H3Pipeline final : public engine::Pipeline {
       hessian_cap->finalize();
       log("hessian", std::format("finalized Hessians in {}", options_.capture_hessians.string()));
     }
-    s.dit_peak_bytes = model_.heap.mapped() + model_.branch_heap.mapped() + model_.arena.capacity();
+    s.dit_peak_bytes =
+        std::max(s.dit_peak_bytes, model_.heap.mapped() + model_.branch_heap.mapped() + model_.arena.capacity());
     return dit_res;
   }
 
@@ -865,6 +909,7 @@ class H3Pipeline final : public engine::Pipeline {
 
 void validate_options(const engine::Options& common) {
   const model::Options parsed = model::parse(common, false);
+  models::h3::check_latent_upscaler_guards(parsed, common);
   if (parsed.checkpoint.empty()) { models::h3::check_canvas_options(parsed); return; }
   const model::Options opts = resolve_options(parsed, false);
   check_files(opts, true);

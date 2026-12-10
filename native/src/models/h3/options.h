@@ -30,6 +30,22 @@ inline constexpr std::string_view k_vae_int8_file = "minimax_h3_video_vae_int8_c
 inline constexpr std::string_view k_ostris_image_vae_file = "ostris_h3_image_vae_fp16.safetensors";
 inline constexpr std::string_view k_minimax_image_vae_file = "minimax_h3_image_vae_fp16.safetensors";
 
+struct LatentUpscalerSpec {
+  std::filesystem::path checkpoint;
+  enum class Mode : std::uint8_t { upscale_only, split, refine };
+  Mode mode = Mode::upscale_only;
+  int stage1_steps = 0;
+  int stage2_steps = 0;
+  float split_sigma = 0.f;
+  float denoise = 0.f;
+  float scale = 2.0f;
+  int width = 0, height = 0;
+  bool active() const noexcept { return !checkpoint.empty(); }
+  bool operator==(const LatentUpscalerSpec&) const = default;
+};
+
+using LatentUpscaleMode = LatentUpscalerSpec::Mode;
+
 struct Options : engine::Options {
   Options() {
     text_encoder = k_text_int8_file;
@@ -49,6 +65,8 @@ struct Options : engine::Options {
   bool is_window_rope_global = false;
   engine::WindowBlend window_blend{};
   std::filesystem::path dwd_adapter;
+  LatentUpscalerSpec latent_upscaler;
+  int stop_after_step = 0;
   std::filesystem::path plato_key;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;
@@ -89,6 +107,7 @@ inline std::filesystem::path find_default_image_vae(const std::filesystem::path&
 }
 
 std::span<const engine::OptionDef> option_defs() noexcept;
+LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_view value);
 Options parse(const engine::Options& common, bool dedupe_loras = true);
 Options parse(std::span<const std::string_view> pairs, Options options = {});
 

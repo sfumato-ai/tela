@@ -48,6 +48,16 @@ struct CanvasState {
   engine::Canvas encoded;
 };
 
+struct TwoStagePlan {
+  bool active = false;
+  int target_width = 0;
+  int target_height = 0;
+  std::vector<float> stage1_knots;
+  std::vector<float> stage2_knots;
+  int stage1_stop_after_step = 0;
+  float split_sigma = 0.f;
+};
+
 struct RenderState {
   h3_inputs eff{};
   std::vector<h3_video> eff_guides;
@@ -64,8 +74,14 @@ struct RenderState {
   engine::KeyframeInputs keyframes;
   CanvasState canvas;
   std::vector<engine::RefModBlock> refmod_blocks;
+  TwoStagePlan two_stage;
+  std::optional<engine::Encoded> stage2_encoded;
+  std::optional<engine::GazeSet> stage2_gazes;
+  double stage2_gaze_ms = 0.0;
+  bool stage2_has_guide = false;
+  bool stage2_is_pcrg = false;
   std::string name = "render";
-  double prompt_ms = 0, sheet_ms = 0, guide_ms = 0, sound_ms = 0, keyframe_ms = 0;
+  double prompt_ms = 0, sheet_ms = 0, guide_ms = 0, sound_ms = 0, keyframe_ms = 0, upscale_ms = 0;
   std::size_t dit_peak_bytes = 0;
 };
 
@@ -75,6 +91,7 @@ void release_dit_host_pins(model::Model& model, cudaStream_t stream);
 void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes, cudaStream_t stream,
                  std::size_t need_bytes, std::size_t headroom_bytes, const char* reason = "ensure_vram");
 
+bool is_latent_canvas_path(const std::filesystem::path& path);
 void check_canvas_options(const model::Options& opts);
 void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack, h3_inputs& eff, CanvasState& canvas,
                     engine::inpaint::CanvasMedia& cm);
@@ -108,8 +125,23 @@ ConfigurePlan plan_configure(const ConfigureSnapshot& cur, const model::Options&
                              const std::vector<lora::File>& next_eff);
 
 void check_inputs(const h3_inputs& in);
+engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
+                                   std::span<const engine::RefModBlock> refmods, const plan::Settings& attn, int steps,
+                                   float cfg_scale, bool has_dwd);
 void resolve_inputs(const model::Options& opts, const model::Model& model, RenderState& s);
 void run_conditioning_and_pack(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                engine::Cache& cache, cudaStream_t stream, RenderState& s, engine::RenderResult& out);
+
+std::pair<int, int> resolve_upscale_target_size(const model::LatentUpscalerSpec& spec, int src_w, int src_h);
+void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common);
+TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head);
+void check_two_stage_upfront(const model::Options& opts, const model::Model& model, RenderState& s);
+void pack_request_from_encoded(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
+                               const engine::Encoded& encoded, bool has_guide, bool is_pcrg,
+                               const engine::GazeSet* gazes, double gaze_ms, std::size_t eff_budget_bytes,
+                               cudaStream_t stream, RenderState& s, engine::RenderResult& out);
+bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
+                                model::Result& stage1_res, cudaStream_t stream, RenderState& s,
+                                engine::RenderResult& out);
 
 }

@@ -93,4 +93,25 @@ void h3_cancel(h3_engine* engine) {
   if (engine) engine->cancelled.store(true, std::memory_order_release);
 }
 
+int h3_get_audio_latent(const h3_engine* engine, const float** data, size_t* floats, int shape[4], int* ndim) {
+  if (!engine || !data) {
+    return guarded(open_error, [] { throw std::runtime_error("h3_get_audio_latent: engine and data must not be NULL"); });
+  }
+  const auto& r = engine->last_result;
+  if (r.audio_latent.empty() || r.audio_latent_ndim <= 0) {
+    *data = nullptr;
+    if (floats) *floats = 0;
+    if (shape) shape[0] = shape[1] = shape[2] = shape[3] = 0;
+    if (ndim) *ndim = 0;
+    return 0;
+  }
+  *data = r.audio_latent.data();
+  if (floats) *floats = r.audio_latent.size();
+  if (shape) {
+    for (int i = 0; i < 4; ++i) shape[i] = r.audio_latent_shape[std::size_t(i)];
+  }
+  if (ndim) *ndim = r.audio_latent_ndim;
+  return 0;
+}
+
 }

@@ -207,6 +207,10 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     opts.is_oneshot = toggle(norm, value);
     return true;
   }
+  if (norm == "decode") {
+    opts.is_decode = toggle(norm, value);
+    return true;
+  }
   if (norm == "vram-budget") {
     opts.vram_budget_bytes = budget_bytes(norm, value);
     opts.has_explicit_vram_budget = true;
@@ -293,6 +297,7 @@ std::span<const OptionDef> option_defs() noexcept {
       {"preload-codecs", OptionKind::flag, HttpPolicy::deny},
       {"one-shot", OptionKind::flag, HttpPolicy::deny},
       {"oneshot", OptionKind::flag, HttpPolicy::deny},
+      {"decode", OptionKind::flag, HttpPolicy::deny},
       {"vram-budget", OptionKind::text, HttpPolicy::deny},
       {"ram-budget", OptionKind::text, HttpPolicy::deny},
       {"spill-dir", OptionKind::host_path, HttpPolicy::deny},
@@ -485,19 +490,7 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
 UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value) {
   if (value.empty()) fail(key, value, "wanted <name|path|off>[:x<scale>][:vae=<path>][:<k>=<v>...]");
 
-  std::vector<std::string_view> tokens;
-  std::size_t start = 0;
-  for (std::size_t i = 0; i < value.size(); ++i) {
-    if (value[i] != ':') continue;
-    const bool drive_at_start = (i == 1 && std::isalpha(static_cast<unsigned char>(value[0])) != 0);
-    const bool drive_after_eq =
-        (i >= 2 && value[i - 2] == '=' && std::isalpha(static_cast<unsigned char>(value[i - 1])) != 0);
-    if (drive_at_start || drive_after_eq) continue;
-    tokens.push_back(value.substr(start, i - start));
-    start = i + 1;
-  }
-  tokens.push_back(value.substr(start));
-
+  const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
   if (tokens.empty() || tokens[0].empty()) fail(key, value, "missing upscaler checkpoint before ':'");
 
   UpscalerSpec spec;

@@ -58,6 +58,61 @@ bool is_off_token(std::string_view s) {
   return low.empty() || low == "none" || low == "off";
 }
 
+bool is_latent_output_ext(const fs::path& path) {
+  return !path.empty() && ascii_lower(path.extension().string()) == ".safetensors";
+}
+
+bool is_inactive_latent_only_val(std::string_view v) {
+  const std::string low = ascii_lower(parse::trim(v));
+  return low.empty() || low == "0" || low == "off" || low == "none" || low == "false";
+}
+
+std::string active_latent_only_key(std::span<const std::string> opts) {
+  std::vector<std::pair<std::string, std::string>> last;
+  for (const std::string& o : opts) {
+    const auto [k, v, has_eq] = parse::split_pair(o, true);
+    const engine::OptionDef* def = find_known_option(k);
+    if (!def || def->role != engine::OptionRole::latent_only) continue;
+    const std::string val = has_eq ? std::string(v) : std::string("1");
+    auto it = std::find_if(last.begin(), last.end(), [&](const auto& p) { return p.first == k; });
+    if (it != last.end()) it->second = val;
+    else last.emplace_back(k, val);
+  }
+  for (const auto& [k, v] : last)
+    if (!is_inactive_latent_only_val(v)) return k;
+  return {};
+}
+
+bool is_decode_disabled(std::span<const std::string> opts) {
+  const std::string v = find_option_value(opts, "decode");
+  return !v.empty() && is_inactive_latent_only_val(v);
+}
+
+void write_latent_output(const h3_engine* eng, const h3_outputs& out, const h3_output_spec& spec,
+                         const fs::path& dst) {
+  if (!out.latent || out.latent_floats == 0 || spec.latent_c <= 0 || spec.latent_t <= 0 || spec.latent_h <= 0 ||
+      spec.latent_w <= 0)
+    throw std::runtime_error("render produced no latent tensor for " + parse::utf8_from_path(dst));
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  tensors.emplace_back(
+      "video", TensorView{Dtype::f32, {spec.latent_c, spec.latent_t, spec.latent_h, spec.latent_w},
+                          reinterpret_cast<const std::byte*>(out.latent), out.latent_floats * sizeof(float)});
+  const float* audio_data = nullptr;
+  std::size_t audio_floats = 0;
+  int audio_shape[4]{};
+  int audio_ndim = 0;
+  if (h3_get_audio_latent(eng, &audio_data, &audio_floats, audio_shape, &audio_ndim) == 0 && audio_data != nullptr &&
+      audio_floats > 0 && audio_ndim > 0) {
+    std::vector<std::int64_t> ashape(audio_shape, audio_shape + audio_ndim);
+    tensors.emplace_back("audio", TensorView{Dtype::f32, std::move(ashape),
+                                             reinterpret_cast<const std::byte*>(audio_data),
+                                             audio_floats * sizeof(float)});
+  }
+  std::vector<std::pair<std::string, std::string>> meta = {{"format", "tela_av_latent_v1"}};
+  if (spec.family && *spec.family) meta.emplace_back("family", spec.family);
+  write_safetensors(dst, tensors, meta);
+}
+
 struct ShotFrames {
   std::string first = "off";
   std::string last = "off";
@@ -541,6 +596,11 @@ void run_clips(const RenderCli& cli) {
   const bool is_batch = !cli.batch_guides.empty();
   const std::size_t run_count = is_batch ? cli.batch_guides.size() : 1;
   const bool is_image_out = !cli.output.empty() && is_image_output_ext(cli.output);
+  const bool is_latent_out = is_latent_output_ext(cli.output);
+  if (const std::string lkey = active_latent_only_key(cli.spec.options); !lkey.empty() && !is_latent_out)
+    throw std::runtime_error("--" + lkey + " outputs latents and requires -o <path.safetensors>");
+  if (is_decode_disabled(cli.spec.options) && !is_latent_out)
+    throw std::runtime_error("--decode=off outputs latents and requires -o <path.safetensors>");
   const bool is_upscaler = pre_target.standalone_upscaler || (pre_probed && pre_probed->spec.is_upscaler);
   const bool image_only_model = pre_probed && !pre_probed->spec.supports_video;
   const bool upscaler_image_in = is_upscaler && cli.refs.guides.empty() && !is_batch && !cli.refs.sheets.empty();
@@ -585,6 +645,7 @@ void run_clips(const RenderCli& cli) {
   std::vector<std::string> engine_options = cli.spec.options;
   if (run_count == 1 && !has_option_key(engine_options, "one-shot") && !has_option_key(engine_options, "oneshot"))
     engine_options.push_back("one-shot=on");
+  if (is_latent_out && !has_option_key(engine_options, "decode")) engine_options.push_back("decode=off");
 
   std::unique_ptr<PreviewHud> open_hud;
   if (is_preview_enabled(requested_preview_mode(engine_options), 2))
@@ -632,19 +693,28 @@ void run_clips(const RenderCli& cli) {
       h3_get_output_spec(engine.handle, &out_meta);
       const double fps = out_meta.fps > 0.f ? double(out_meta.fps) : 24.0;
       flush_write();
-      const output_name::Fields post_fields = make_fields(i, meta, out.width, out.height, out.frame_count);
+      const output_name::Fields post_fields =
+          is_latent_out ? pre_fields : make_fields(i, meta, out.width, out.height, out.frame_count);
       auto reserved = std::make_shared<output_name::ReservedPath>(output_name::reserve(out_spec, post_fields));
       const fs::path dst = reserved->path();
-      if (i + 1 < run_count) {
-        auto owned = std::make_shared<OwnedOutput>(copy_output(out));
-        const engine::VideoEncodeOptions encode = cli.spec.video_encode;
-        pending_write = std::async(std::launch::async, [owned, reserved, encode, fps] {
-          write_output_media(owned->view(), reserved->path(), encode, fps);
-          reserved->commit();
-        });
-      } else {
-        write_output_media(out, dst, cli.spec.video_encode, fps);
+      if (is_latent_out) {
+        write_latent_output(engine.handle, out, out_meta, dst);
         reserved->commit();
+      } else {
+        if (!out.frames && out.latent)
+          throw std::runtime_error(
+              "render produced latents without decoded frames; pass -o <path.safetensors> or remove --decode=off");
+        if (i + 1 < run_count) {
+          auto owned = std::make_shared<OwnedOutput>(copy_output(out));
+          const engine::VideoEncodeOptions encode = cli.spec.video_encode;
+          pending_write = std::async(std::launch::async, [owned, reserved, encode, fps] {
+            write_output_media(owned->view(), reserved->path(), encode, fps);
+            reserved->commit();
+          });
+        } else {
+          write_output_media(out, dst, cli.spec.video_encode, fps);
+          reserved->commit();
+        }
       }
       if (!had_preview) {
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -669,6 +739,12 @@ void run_clips(const RenderCli& cli) {
 void run_shots(const RenderCli& cli) {
   if (!cli.batch_guides.empty()) throw std::runtime_error("--shots cannot be combined with --guides");
   if (cli.has_prompt) throw std::runtime_error("--shots cannot be combined with --prompt");
+  if (is_latent_output_ext(cli.output))
+    throw std::runtime_error("--shots cannot be combined with .safetensors latent output");
+  if (const std::string lkey = active_latent_only_key(cli.spec.options); !lkey.empty())
+    throw std::runtime_error("--shots cannot be combined with --" + lkey);
+  if (is_decode_disabled(cli.spec.options))
+    throw std::runtime_error("--shots cannot be combined with --decode=off");
   check_refs_exist(cli.refs);
   validate_local_media_inputs(cli.spec);
 
@@ -681,6 +757,10 @@ void run_shots(const RenderCli& cli) {
   for (std::size_t i = 0; i < shots.size(); ++i) {
     const ShotEntry& sh = shots[i];
     const std::string tag = "--shots: shot " + std::to_string(i + 1) + ": ";
+    if (const std::string lkey = active_latent_only_key(sh.spec.options); !lkey.empty())
+      throw std::runtime_error(tag + "cannot use --" + lkey + " in --shots");
+    if (is_decode_disabled(sh.spec.options))
+      throw std::runtime_error(tag + "cannot use --decode=off in --shots");
     const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
     check_refs_exist(eff_refs, tag);
     check_audio_ref_mode(eff_refs.audios.size(), cli.spec.options);
@@ -726,6 +806,7 @@ void run_shots(const RenderCli& cli) {
   std::vector<fs::path> shot_mp4s;
   shot_mp4s.reserve(shots.size());
   fs::path prev_last_frame;
+  const int req_w = cli.spec.width, req_h = cli.spec.height;
   int final_w = cli.spec.width, final_h = cli.spec.height, total_frames = 0;
 
   for (std::size_t i = 0; i < shots.size(); ++i) {
@@ -747,7 +828,7 @@ void run_shots(const RenderCli& cli) {
     const float cfg = sh.has_cfg ? sh.spec.cfg : cli.spec.cfg;
     const std::string& pneg = sh.spec.prompt_neg.empty() ? cli.spec.prompt_neg : sh.spec.prompt_neg;
     const h3_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, sh.spec.prompt,
-                                          final_w, final_h, eff_frames, seed, pneg, cfg);
+                                          req_w, req_h, eff_frames, seed, pneg, cfg);
     bool had_preview = false;
     const std::string label = "shot_" + std::to_string(i + 1) + "_" + std::to_string(shots.size());
     const h3_outputs out = render_with_hud(engine, inputs, label, cli.preview_scale, detach, had_preview);

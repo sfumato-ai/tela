@@ -150,11 +150,19 @@ h3_audio_ref forced_audio_source(const h3_inputs& in, AudioMode audio_mode) {
 }
 
 void resolve_render_audio(h3_inputs& eff, PackSettings& pack, bool has_explicit_audio_mode,
-                          std::vector<float>& canvas_audio_buf, inpaint::CanvasMedia& canvas, int canvas_frames) {
+                          std::vector<float>& canvas_audio_buf, inpaint::CanvasMedia& canvas, int canvas_frames,
+                          bool has_canvas_audio_latent) {
   if (pack.audio_mode == AudioMode::none) return;
   const std::vector<h3_video> raw_guides = input_guides(eff, pack.audio_mode);
   const std::vector<h3_audio_ref> raw_sa = standalone_audios(eff, pack.audio_mode);
   const bool has_external_audio = eff.audio != nullptr || eff.audio_ref_count > 0;
+  if (has_canvas_audio_latent && raw_guides.empty() && !has_external_audio) {
+    if (!has_explicit_audio_mode)
+      pack.audio_mode = pack.resume_step > 0 ? AudioMode::generate : AudioMode::locked_latent;
+    else if (pack.audio_mode == AudioMode::forced)
+      pack.audio_mode = AudioMode::locked_latent;
+    return;
+  }
   const bool usable_canvas_audio =
       canvas_frames > 1 && raw_guides.empty() && !has_external_audio && pack.audio_mode == AudioMode::forced &&
       canvas.audio_samples > 0 && canvas.audio_rate > 0 &&

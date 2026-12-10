@@ -274,6 +274,13 @@ add_library(h3_audio_vae STATIC
 target_link_libraries(h3_audio_vae PUBLIC h3_common)
 h3_apply_warnings(h3_audio_vae)
 
+add_library(h3_latent_upscaler STATIC
+  src/models/h3/latent_upscaler.cpp
+  src/models/h3/kernels/latent_upscaler_kernels.cu
+)
+target_link_libraries(h3_latent_upscaler PUBLIC h3_common)
+h3_apply_warnings(h3_latent_upscaler)
+
 add_library(h3_qwen3vl STATIC
   src/models/qwen3vl/qwen3vl.cpp
   src/models/qwen3vl/qwen3vl_weights.cpp
@@ -351,8 +358,9 @@ add_library(h3_h3_pipeline STATIC
   src/models/h3/pipeline.cpp
   src/models/h3/pipeline/encode.cpp
   src/models/h3/pipeline/inpaint.cpp
+  src/models/h3/pipeline/upscale.cpp
 )
-target_link_libraries(h3_h3_pipeline PUBLIC h3_dit h3_video_vae h3_audio_vae h3_qwen3vl h3_engine_util)
+target_link_libraries(h3_h3_pipeline PUBLIC h3_dit h3_video_vae h3_audio_vae h3_latent_upscaler h3_qwen3vl h3_engine_util)
 target_include_directories(h3_h3_pipeline SYSTEM PRIVATE third_party)
 target_compile_definitions(h3_h3_pipeline PRIVATE H3_STATIC H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 if(_h3_cg_dir)
@@ -627,6 +635,8 @@ if(H3_TESTS)
   h3_add_test(cpu cgroup_mem tests/cpu/cgroup_mem.cpp h3_core)
   h3_add_test(cpu health_residency tests/cpu/health_residency.cpp h3_engine httplib::httplib)
   target_sources(test_health_residency PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
+  h3_add_test(cpu latent_upscaler_cpu tests/cpu/latent_upscaler_cpu.cpp h3_engine)
+  target_sources(test_latent_upscaler_cpu PRIVATE apps/tela/render_spec.cpp)
 
   h3_add_test(l0 basis_head tests/l0/basis_head.cu h3_dit)
   h3_add_test(l0 seedvr2_ops tests/l0/seedvr2_ops.cpp h3_seedvr2)
@@ -680,6 +690,7 @@ if(H3_TESTS)
   h3_add_test(l0 kernels_int8_rope tests/l0/kernels_int8_rope.cu h3_kernels)
   h3_add_test(l0 kernels_philox tests/l0/kernels_philox.cu h3_kernels)
   h3_add_test(l0 kernels_w4a8_moe tests/l0/kernels_w4a8_moe.cu h3_gpu)
+  h3_add_test(l0 h3_latent_upscaler tests/l0/latent_upscaler_gpu.cu h3_latent_upscaler)
 
   h3_add_test(l1 audio_vae_decode tests/l1/audio_vae_decode.cpp h3_audio_vae)
   h3_add_test(l1 audio_vae_encode tests/l1/audio_vae_encode.cpp h3_audio_vae)
@@ -711,4 +722,5 @@ if(H3_TESTS)
   h3_add_test(l1 qwen3vl_prefix_hotswap tests/l1/qwen3vl_prefix_hotswap.cu h3_h3_pipeline h3_qwen3vl h3_engine)
   h3_add_test(l1 vae_blend_per_batch tests/l1/vae_blend_per_batch.cu h3_video_vae)
   h3_add_test(l1 wan_vae_parity tests/l1/wan_vae_parity.cpp h3_wan_vae)
+  h3_add_test(l1 h3_latent_upscaler_parity tests/l1/latent_upscaler_parity.cpp h3_latent_upscaler)
 endif()

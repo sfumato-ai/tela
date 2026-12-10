@@ -88,7 +88,9 @@ struct KeyframeInputs {
 struct Canvas {
   std::vector<float> latent;
   std::vector<float> mask;
+  std::vector<float> audio_latent;
   int t = 0, h = 0, w = 0;
+  int audio_t = 0;
   bool empty() const noexcept { return latent.empty(); }
 };
 struct RefModBlock {
@@ -108,7 +110,7 @@ struct Encoded {
   std::vector<RefModBlock> refmods;
 };
 
-enum class AudioMode : std::uint8_t { forced, generate, none };
+enum class AudioMode : std::uint8_t { forced, generate, none, locked_latent };
 enum class DiffDiffusion : std::uint8_t { auto_, on, off };
 enum class WindowBlendMode : std::uint8_t { auto_, average, pin, warmup };
 
@@ -132,7 +134,7 @@ constexpr bool is_partial_audio_lock(AudioMode mode, AudioWindow window) noexcep
 }
 
 constexpr bool needs_audio_decode(AudioMode mode, AudioWindow window) noexcept {
-  return mode == AudioMode::generate || is_partial_audio_lock(mode, window);
+  return mode == AudioMode::generate || mode == AudioMode::locked_latent || is_partial_audio_lock(mode, window);
 }
 
 struct PackSettings {
@@ -152,6 +154,7 @@ struct PackSettings {
   std::vector<int> pins;
   float keyframe_until = 0.f;
   float denoise = 1.f;
+  int resume_step = 0;
   DiffDiffusion diff_diffusion = DiffDiffusion::auto_;
   bool is_facefix = false;
 
@@ -224,7 +227,8 @@ std::vector<h3_audio_ref> input_audios(const h3_inputs& inputs);
 std::vector<h3_audio_ref> standalone_audios(const h3_inputs& inputs, AudioMode audio_mode = AudioMode::forced);
 h3_audio_ref forced_audio_source(const h3_inputs& inputs, AudioMode audio_mode = AudioMode::forced);
 void resolve_render_audio(h3_inputs& eff, PackSettings& pack, bool has_explicit_audio_mode,
-                          std::vector<float>& canvas_audio_buf, inpaint::CanvasMedia& canvas, int canvas_frames);
+                          std::vector<float>& canvas_audio_buf, inpaint::CanvasMedia& canvas, int canvas_frames,
+                          bool has_canvas_audio_latent = false);
 
 Geometry geometry(const h3_inputs& inputs, const PackSettings& settings, const KeyframeInputs* keyframes = nullptr);
 

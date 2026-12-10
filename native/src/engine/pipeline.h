@@ -8,6 +8,7 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -27,7 +28,7 @@ struct Options;
 
 enum class OptionKind : std::uint8_t { flag, integer, number, text, model_asset, media_input, host_path };
 enum class HttpPolicy : std::uint8_t { deny, allow, bare_model_id, upload_only };
-enum class OptionRole : std::uint8_t { none, first_frame, last_frame, edit_canvas, edit_mask, prompt_source };
+enum class OptionRole : std::uint8_t { none, first_frame, last_frame, edit_canvas, edit_mask, prompt_source, latent_only };
 
 struct OptionDef {
   std::string_view key;
@@ -92,6 +93,9 @@ struct RenderResult {
   int latent_t = 0;
   int latent_h = 0;
   int latent_w = 0;
+  std::vector<float> audio_latent;
+  std::array<int, 4> audio_latent_shape{};
+  int audio_latent_ndim = 0;
   int is_cache_hit = 0;
   double encode_ms = 0.0;
   double pack_ms = 0.0;

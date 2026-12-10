@@ -271,6 +271,10 @@ void check_pieces(const Encoded& e, const Geometry& g, AudioMode audio_mode) {
          g.height / k_latent_pixels, g.width / k_latent_pixels);
     if (!e.canvas.mask.empty() && e.canvas.mask.size() != e.canvas.latent.size())
       refuse("the canvas mask size does not match the canvas latent");
+    if (!e.canvas.audio_latent.empty() &&
+        (g.audio_t <= 0 || e.canvas.audio_t != g.audio_t ||
+         e.canvas.audio_latent.size() != std::size_t(audio_in) * audio_streams * g.audio_t))
+      refuse("the canvas audio latent shape does not match audio_t " + std::to_string(g.audio_t));
   }
   for (std::size_t i = 0; i < e.keyframes.size(); ++i) {
     const Keyframe& kf = e.keyframes[i];
@@ -306,6 +310,9 @@ void check_pieces(const Encoded& e, const Geometry& g, AudioMode audio_mode) {
       check_ref(e.sound.standalone_refs, i, g.standalone_audios[i].reference_t,
                 g.standalone_audios.size() == 1 ? "the sound's reference" : "audio ref " + std::to_string(i + 1));
   }
+  if (eff_audio == AudioMode::locked_latent &&
+      (e.canvas.audio_t != g.audio_t || e.canvas.audio_latent.size() != latent_size(g.audio_t)))
+    refuse("locked_latent audio requires a canvas audio latent matching audio_t " + std::to_string(g.audio_t));
   if (eff_audio == AudioMode::forced &&
       (e.sound.target.steps != g.audio_t || e.sound.target.latent.size() != latent_size(e.sound.target.steps)))
     refuse("the sound's target has " + std::to_string(e.sound.target.steps) + " audio steps, the target needs " + std::to_string(g.audio_t));
@@ -586,14 +593,29 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
       } else {
         r.mask_audio.assign(audio_floats, 0.f);
       }
+    } else if (eff_audio == AudioMode::locked_latent) {
+      r.clean_audio = e.canvas.audio_latent;
+      for (float& value : r.clean_audio) value *= r.audio_scale;
+      r.mask_audio.assign(audio_floats, 0.f);
+    } else if (eff_audio == AudioMode::generate && !e.canvas.audio_latent.empty()) {
+      r.clean_audio = e.canvas.audio_latent;
+      for (float& value : r.clean_audio) value *= r.audio_scale;
+      r.mask_audio.clear();
     } else {
       r.clean_audio.assign(audio_floats, 0.f);
       r.mask_audio.clear();
     }
   }
-  r.sigmas = (settings.denoise < 1.f - 1e-6f)
-                 ? inpaint::denoise_sigmas(settings.knots, settings.denoise, settings.shift_video)
-                 : settings.knots;
+  if (settings.resume_step > 0) {
+    if (settings.resume_step >= int(settings.knots.size()) - 1)
+      fail("pack: resume_step " + std::to_string(settings.resume_step) + " must be < total steps " +
+           std::to_string(int(settings.knots.size()) - 1));
+    r.sigmas.assign(settings.knots.begin() + settings.resume_step, settings.knots.end());
+  } else {
+    r.sigmas = (settings.denoise < 1.f - 1e-6f)
+                   ? inpaint::denoise_sigmas(settings.knots, settings.denoise, settings.shift_video)
+                   : settings.knots;
+  }
   r.diff_diffusion = !r.mask_video.empty() &&
                      (settings.diff_diffusion == DiffDiffusion::on ||
                       (settings.diff_diffusion == DiffDiffusion::auto_ && inpaint::has_soft_mask(r.mask_video)));
@@ -1104,6 +1126,8 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
     }
   }
   if (!wplan.is_windowed()) return;
+  if (c.stop_after_step > 0)
+    fail("sampler: render_windowed does not support --stop-after-step; increase --window-frames");
   if (c.has_dwd_adapter)
     fail("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
   if (c.cfg_scale > 1.0f)

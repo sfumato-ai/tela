@@ -19,11 +19,12 @@
 #include <vector>
 
 namespace h3::models::h3 {
-namespace {
 
-bool is_latent_canvas(const std::filesystem::path& path) {
+bool is_latent_canvas_path(const std::filesystem::path& path) {
   return parse::ascii_lower(path.extension().string()) == ".safetensors";
 }
+
+namespace {
 
 CanvasState read_latent_canvas(const model::Options& opts, const h3_inputs& eff) {
   const Safetensors st(opts.canvas);
@@ -69,6 +70,22 @@ CanvasState read_latent_canvas(const model::Options& opts, const h3_inputs& eff)
   if (!std::ranges::all_of(next.encoded.latent, [](float v) { return std::isfinite(v); }))
     throw engine::ValidationError("inpaint: latent --canvas contains non-finite values", "canvas");
   next.encoded.t = int(t), next.encoded.h = int(h), next.encoded.w = int(w);
+  if (st.has("audio")) {
+    const TensorView& ainfo = st.at("audio");
+    if (!is_float_dtype(ainfo.dtype))
+      throw engine::ValidationError("inpaint: latent --canvas needs F32, F16 or BF16 'audio' values", "canvas");
+    if (ainfo.shape.size() != 3 || ainfo.shape[0] != model::audio_in || ainfo.shape[1] != model::audio_streams ||
+        ainfo.shape[2] <= 0 || ainfo.shape[2] > k_int_max)
+      throw engine::ValidationError(std::format("inpaint: latent --canvas needs 'audio' shape [{},{},A], got {}",
+                                                model::audio_in, model::audio_streams, format_shape(ainfo.shape)),
+                                    "canvas");
+    next.encoded.audio_t = int(ainfo.shape[2]);
+    next.encoded.audio_latent = read_as<float>(st, "audio");
+    if (next.encoded.audio_latent.size() != std::size_t(model::audio_in) * model::audio_streams * next.encoded.audio_t)
+      throw engine::ValidationError("inpaint: latent --canvas 'audio' element count mismatch", "canvas");
+    if (!std::ranges::all_of(next.encoded.audio_latent, [](float v) { return std::isfinite(v); }))
+      throw engine::ValidationError("inpaint: latent --canvas 'audio' contains non-finite values", "canvas");
+  }
   next.active = true;
   return next;
 }
@@ -85,7 +102,7 @@ void check_canvas_options(const model::Options& opts) {
     return;
   }
   engine::check_file(opts.canvas, "canvas");
-  if ((!opts.mask.empty() || opts.pack.is_facefix) && is_latent_canvas(opts.canvas))
+  if ((!opts.mask.empty() || opts.pack.is_facefix) && is_latent_canvas_path(opts.canvas))
     throw engine::ValidationError("inpaint: latent --canvas cannot be combined with --mask or --facefix",
                                   !opts.mask.empty() ? "mask" : "facefix");
   if (!opts.mask.empty()) engine::check_file(opts.mask.path, "mask");
@@ -106,7 +123,7 @@ void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack
     check_canvas_options(opts);
     return;
   }
-  if (is_latent_canvas(opts.canvas)) {
+  if (is_latent_canvas_path(opts.canvas)) {
     check_canvas_options(opts);
     CanvasState next = read_latent_canvas(opts, eff);
     log("inpaint", std::format("mode=canvas_latent shape={}x{}x{}x{} size={}x{} frames={} denoise={:.2f}",

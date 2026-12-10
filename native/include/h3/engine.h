@@ -178,6 +178,11 @@ H3_API size_t h3_output_spec_bytes(void);
 H3_API size_t h3_progress_event_bytes(void);
 H3_API size_t h3_audio_ref_bytes(void);
 H3_API void h3_cancel(h3_engine* engine);
+// Returns 0 on success (1 if engine or data is NULL, populating h3_error(NULL)).
+// Sets *data = NULL, *floats = 0, *ndim = 0 if the last render produced no audio latent.
+// Optional floats/shape/ndim pointers may be NULL. Audio latent is in canonical VAE-normalized
+// space (F32, engine-owned until next h3_render / h3_free_vram / h3_close).
+H3_API int h3_get_audio_latent(const h3_engine* engine, const float** data, size_t* floats, int shape[4], int* ndim);
 
 #ifdef __cplusplus
 }

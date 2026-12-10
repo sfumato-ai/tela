@@ -658,6 +658,9 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
     hr.latent_t = 0;
     hr.latent_h = 0;
     hr.latent_w = 0;
+    hr.audio_latent.clear();
+    hr.audio_latent_shape = {};
+    hr.audio_latent_ndim = 0;
     hr.encode_ms += xfer.encode_ms;
     hr.pack_ms += xfer.pack_ms;
     hr.sample_ms += xfer.sample_ms;
