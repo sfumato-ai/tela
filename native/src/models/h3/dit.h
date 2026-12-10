@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/heap.h"
 #include "core/ring.h"
+#include "engine/options.h"
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
@@ -38,11 +39,6 @@ struct DitGraphCache;
 struct ControlNet;
 namespace hessian { class Capture; struct LayerSpec; }
 
-struct ControlSchedule {
-  float strength = 1.f, start = 0.f, end = 1.f;
-  bool operator==(const ControlSchedule&) const = default;
-};
-
 struct Request {
   layout::Layout layout;
   std::vector<__nv_bfloat16> text;
@@ -75,7 +71,7 @@ struct Request {
   int stop_after_step = 0;
   std::vector<layout::Layout> extra_layouts;
   std::vector<float> control_latent;
-  ControlSchedule control;
+  engine::ControlSchedule control;
 
   bool use_no_kf_layout(float sigma) const noexcept {
     return layout_no_kf.rows > 0 && keyframe_until > 0.f && sigma < keyframe_until;

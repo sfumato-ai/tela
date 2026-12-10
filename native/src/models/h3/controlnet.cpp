@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/log.h"
+#include "core/math.h"
 #include "core/parse.h"
 #include "models/common/sampler.h"
 #include "models/h3/dit_weights_internal.h"
@@ -133,29 +134,6 @@ ControlBlock load_block(const detail::Load& l, linear::Format format, int n, int
 
 namespace controlnet {
 
-ControlSpec parse_spec(std::string_view key, std::string_view value, const ControlSchedule& base) {
-  const std::size_t sep = value.find_last_of("/\\");
-  const std::size_t base_begin = sep == std::string_view::npos ? 0 : sep + 1;
-  const std::vector<std::string_view> tail = parse::split(value.substr(base_begin), ':');
-  if (tail.empty() || tail[0].empty() || tail.size() > 4) parse::fail(key, value, "wanted file[:strength[:start[:end]]]");
-  ControlSpec spec{.path = parse::path_from_utf8(value.substr(0, base_begin + tail[0].size())), .schedule = base};
-  float* fields[3] = {&spec.schedule.strength, &spec.schedule.start, &spec.schedule.end};
-  for (std::size_t i = 1; i < tail.size(); ++i)
-    if (!tail[i].empty()) *fields[i - 1] = parse::number<float>(key, value, tail[i]);
-  if (spec.schedule.strength < 0.f) parse::fail(key, value, "strength must be 0 or more");
-  if (!(spec.schedule.start >= 0.f && spec.schedule.start <= 1.f && spec.schedule.end >= 0.f && spec.schedule.end <= 1.f))
-    parse::fail(key, value, "start and end must be in [0, 1]");
-  return spec;
-}
-
-void check_schedule(const ControlSchedule& s) {
-  if (!(std::isfinite(s.strength) && s.strength >= 0.f))
-    throw parse::ValidationError("controlnet: strength must be finite and 0 or more", "controlnet");
-  if (!(s.start >= 0.f && s.start <= s.end && s.end <= 1.f))
-    throw parse::ValidationError(std::format("controlnet: wanted 0 <= start <= end <= 1, got start={:g} end={:g}",
-                                             s.start, s.end), "controlnet");
-}
-
 ControlHeader probe(const Safetensors& file, const std::filesystem::path& path) {
   for (const std::string_view key : k_required)
     if (!file.has(key)) reject(path, "not a MiniMax-H3 Fun ControlNet-Union checkpoint (missing " + std::string(key) + ")");
@@ -184,11 +162,28 @@ ControlHeader probe(const Safetensors& file, const std::filesystem::path& path) 
   return header;
 }
 
-std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Format format, cudaStream_t stream) {
+std::size_t estimate_bytes(const std::filesystem::path& path, linear::Format format) {
+  const Safetensors file(path);
+  const ControlHeader header = probe(file, path);
+  std::size_t per_block = detail::block_header_bytes() +
+                          round_up(linear::weight_bytes(linear::Format::bf16, hidden, hidden), std::size_t(256)) +
+                          round_up(std::size_t(hidden) * sizeof(float), std::size_t(256));
+  for (const LinearShape& s : k_block_linears)
+    per_block += round_up(linear::weight_bytes(format, s.rows, s.cols), std::size_t(256));
+  const std::size_t shared =
+      round_up(linear::weight_bytes(linear::Format::bf16, hidden, hidden), std::size_t(256)) +
+      round_up(std::size_t(hidden) * video_in * sizeof(bf16), std::size_t(256)) +
+      2 * round_up(std::size_t(hidden) * sizeof(float), std::size_t(256));
+  return std::size_t(header.blocks) * per_block + shared;
+}
+
+std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Format format, cudaStream_t stream,
+                                 const std::filesystem::path& spill_dir) {
   if (format != linear::Format::int8 && format != linear::Format::bf16)
     throw std::runtime_error("controlnet: control blocks run --quant dit=int8 or dit=bf16; the DiT runs another format");
   const Safetensors file(path);
   auto net = std::make_unique<ControlNet>();
+  net->heap.set_spill_dir(spill_dir);
   net->path = path, net->format = format, net->header = probe(file, path);
   net->block_at_layer.fill(-1);
 
@@ -240,6 +235,8 @@ std::size_t scratch_bytes(const Model& model, int rows) {
 
 std::size_t mapped_bytes(const Model& model) noexcept { return model.controlnet ? model.controlnet->heap.mapped() : 0; }
 
+std::size_t used_bytes(const Model& model) noexcept { return model.controlnet ? model.controlnet->heap.used() : 0; }
+
 std::size_t buffer_bytes(int rows, std::size_t video_floats) noexcept {
   return std::size_t(rows) * hidden * sizeof(bf16) + video_floats * sizeof(float);
 }
@@ -252,7 +249,7 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
   if (request.control_latent.size() != request.video.size())
     throw std::runtime_error(std::format("controlnet: control latent has {} values, the video latent {}",
                                          request.control_latent.size(), request.video.size()));
-  check_schedule(request.control);
+  engine::validate_control_schedule(request.control);
   const bool any_cache = attention.step_cache != plan::StepCache::off || attention.reuse_blocks > 0 ||
                          plan::ref_cache_active(attention, request.layout.plan);
   if (any_cache)

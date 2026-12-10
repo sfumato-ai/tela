@@ -487,7 +487,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   if (is_edit) wire_edit_canvas_and_mask(s, spec, mask_path, temps, family);
   spec.frames = 1;
   validate_spec_geometry(spec);
-  preflight_validate_options(spec.options, family);
+  preflight_validate_options(spec.options, family, mspec ? &*mspec : nullptr);
 
   const std::string img_id = next_id(s, "img");
   const std::string ext = (output_format == "jpeg") ? ".jpg" : (output_format == "webp" ? ".webp" : ".png");
@@ -568,7 +568,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   const double fps = (mspec && mspec->default_fps > 0.f) ? double(mspec->default_fps) : double(k_default_video_fps);
   if (rec->spec.frames == 0 && rec->spec.seconds) rec->spec.frames = std::max(1, int(std::nearbyint(*rec->spec.seconds * fps)));
   validate_spec_geometry(rec->spec);
-  preflight_validate_options(rec->spec.options, family);
+  preflight_validate_options(rec->spec.options, family, mspec ? &*mspec : nullptr);
 
   rec->id = next_id(s, "vid");
   rec->model = rec->spec.model.empty() ? def_model : rec->spec.model;

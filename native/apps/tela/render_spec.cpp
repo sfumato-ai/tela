@@ -807,14 +807,22 @@ void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* f
   }
 }
 
-void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family) {
+void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family,
+                                const engine::ModelSpec* spec) {
   std::vector<std::string_view> views(opts.begin(), opts.end());
   try {
     const engine::Options parsed = engine::parse(views);
     const engine::Family* target = family;
+    std::optional<engine::ModelSpec> probed_spec;
     if (!target && !parsed.checkpoint.empty()) {
-      if (const auto probed = probe_cached(parsed.checkpoint); probed && probed->family) target = probed->family;
+      if (const auto probed = probe_cached(parsed.checkpoint); probed && probed->family) {
+        target = probed->family;
+        probed_spec = probed->spec;
+      }
     }
+    const engine::ModelSpec* eff_spec = spec ? spec : (probed_spec ? &*probed_spec : nullptr);
+    if (eff_spec && (!parsed.controlnet.empty() || !parsed.control.empty()) && !eff_spec->supports_controlnet)
+      engine::validate_control(parsed, *eff_spec, false);
     if (target && target->validate) { target->validate(parsed); return; }
     std::exception_ptr first_err;
     bool ran_any = false;
@@ -1002,7 +1010,8 @@ nlohmann::json scan_diffusion_models(std::span<const parse::ModelRoot> roots, st
                     {"capabilities",
                      {{"image", e.spec.supports_image},
                       {"video", e.spec.supports_video},
-                      {"audio", e.spec.supports_audio}}},
+                      {"audio", e.spec.supports_audio},
+                      {"controlnet", e.spec.supports_controlnet}}},
                     {"default_fps", e.spec.default_fps}});
   }
   return {{"object", "list"}, {"data", std::move(data)}};

@@ -291,6 +291,15 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     else opts.upscaler = parse_upscaler_spec(norm, value);
     return true;
   }
+  if (norm == "controlnet") {
+    const std::string low = ascii_lower(value);
+    opts.controlnet = (low == "off" || low == "none") ? ControlSpec{} : parse_control_spec(norm, value);
+    return true;
+  }
+  if (norm == "control") {
+    parse::set_opt_path(opts.control, norm, value);
+    return true;
+  }
   return false;
 }
 
@@ -329,6 +338,9 @@ std::span<const OptionDef> option_defs() noexcept {
       {"cuda-graph", OptionKind::text, HttpPolicy::deny},
       {"upscaler", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "diffusion_models", false,
        false, true},
+      {"controlnet", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "model_patches", false,
+       false, true},
+      {"control", OptionKind::media_input, HttpPolicy::upload_only},
   };
   return k_defs;
 }
@@ -547,6 +559,39 @@ UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value) {
     }
   }
   return spec;
+}
+
+ControlSpec parse_control_spec(std::string_view key, std::string_view value) {
+  const std::size_t sep = value.find_last_of("/\\");
+  std::size_t base_begin = (sep == std::string_view::npos) ? 0 : sep + 1;
+  if (base_begin == 0 && parse::has_drive_prefix(value)) base_begin = 2;
+  const std::vector<std::string_view> tail = split(value.substr(base_begin), ':');
+  if (tail.empty() || tail[0].empty() || tail.size() > 4) fail(key, value, "wanted file[:strength[:start[:end]]]");
+  ControlSpec spec{.path = parse::path_from_utf8(value.substr(0, base_begin + tail[0].size()))};
+  float* fields[3] = {&spec.schedule.strength, &spec.schedule.start, &spec.schedule.end};
+  for (std::size_t i = 1; i < tail.size(); ++i)
+    if (!tail[i].empty()) *fields[i - 1] = number<float>(key, value, tail[i]);
+  if (spec.schedule.strength < 0.f) fail(key, value, "strength must be 0 or more");
+  if (!(spec.schedule.start >= 0.f && spec.schedule.start <= 1.f && spec.schedule.end >= 0.f &&
+        spec.schedule.end <= 1.f))
+    fail(key, value, "start and end must be in [0, 1]");
+  validate_control_schedule(spec.schedule);
+  return spec;
+}
+
+void validate_control(const Options& opts, const ModelSpec& spec, bool require_media) {
+  const bool has_net = !opts.controlnet.empty();
+  const bool has_media = !opts.control.empty();
+  if (!has_net && !has_media) return;
+  if (!spec.supports_controlnet) {
+    const std::string family = (spec.family && *spec.family) ? std::string(spec.family) : std::string("this model");
+    throw ValidationError("controlnet: " + family + " does not support --controlnet / --control",
+                          has_net ? "controlnet" : "control");
+  }
+  if (!has_net) throw ValidationError("controlnet: --control needs --controlnet <file>", "controlnet");
+  validate_control_schedule(opts.controlnet.schedule);
+  if (require_media && !has_media)
+    throw ValidationError("controlnet: --controlnet needs --control <image|video>", "control");
 }
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts) {

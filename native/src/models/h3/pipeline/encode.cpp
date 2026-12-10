@@ -332,26 +332,18 @@ std::vector<engine::Prompt> window_prompts(const model::Options& opts, model::Mo
 
 void encode_control(const model::Options& opts, model::Model& model, engine::Codecs& codecs, RenderState& s,
                     cudaStream_t stream, engine::RenderResult& out) {
-  if (opts.controlnet.path.empty()) return;
-  if (opts.control_video.empty())
-    throw engine::ValidationError("controlnet: --controlnet needs --control-video <video|image>", "control-video");
-  engine::check_file(opts.control_video, "control video");
+  if (opts.controlnet.empty()) return;
+  if (opts.control.empty())
+    throw engine::ValidationError("controlnet: --controlnet needs --control <image|video>", "control");
   const auto c0 = Clock::now();
   const engine::Geometry& g = s.geometry;
-  const engine::inpaint::CanvasMedia cm = engine::inpaint::load_canvas(opts.control_video, g.frames);
-  if (cm.count <= 0) throw std::runtime_error("controlnet: " + opts.control_video.string() + " has no frames");
-  const std::size_t frame_bytes = std::size_t(cm.width) * cm.height * 3;
-  std::vector<std::uint8_t> clamped(frame_bytes * std::size_t(g.frames));
-  for (int f = 0; f < g.frames; ++f)
-    std::copy_n(cm.frames.begin() + std::ptrdiff_t(frame_bytes * std::size_t(std::min(f, cm.count - 1))), frame_bytes,
-                clamped.begin() + std::ptrdiff_t(frame_bytes * std::size_t(f)));
-  const std::vector<std::uint8_t> rgb = vae::fit_cover(clamped.data(), g.frames, cm.width, cm.height, g.width, g.height);
+  const engine::ControlFrames cf = engine::load_control_frames(opts.control, g.frames, g.width, g.height);
   ensure_vram(model, opts.device, opts.vram_budget_bytes, stream,
               codecs.canvas_encode_scratch_bytes(g.frames, g.height, g.width), std::size_t(512) << 20);
-  s.control_latent = codecs.encode_canvas(rgb.data(), g.frames, g.height, g.width, model.arena, stream);
-  log("controlnet", std::format("video={} src={}x{}x{} canvas={}x{}x{} held_last={} strength={:g} start={:g} end={:g} ms={:.0f}",
-                                opts.control_video.filename().string(), cm.width, cm.height, cm.count, g.width,
-                                g.height, g.frames, std::max(0, g.frames - cm.count), opts.controlnet.schedule.strength,
+  s.control_latent = codecs.encode_canvas(cf.rgb.data(), cf.frames, cf.height, cf.width, model.arena, stream);
+  log("controlnet", std::format("control={} src={}x{}x{} canvas={}x{}x{} held_last={} strength={:g} start={:g} end={:g} ms={:.0f}",
+                                opts.control.filename().string(), cf.src_width, cf.src_height, cf.src_frames,
+                                cf.width, cf.height, cf.frames, cf.held_last, opts.controlnet.schedule.strength,
                                 opts.controlnet.schedule.start, opts.controlnet.schedule.end, since_ms(c0)));
   out.encode_ms += since_ms(c0);
 }

@@ -102,7 +102,7 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
   const std::string miss_png = (tmp.dir / "missing.png").string();
   const std::string miss_st = (tmp.dir / "missing.safetensors").string();
   const std::string cn = "controlnet=" + write_controlnet(tmp.dir / "union.safetensors");
-  const std::string cn_video = "control-video=" + touch(tmp.dir / "depth.mp4");
+  const std::string cn_media = "control=" + touch(tmp.dir / "depth.mp4");
   const std::string bad_cn = "controlnet=" + write_st(tmp.dir / "not_cn.safetensors", {"blocks.0.attn.out_proj.weight"});
 
   struct Case {
@@ -126,18 +126,18 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
       {"facefix + pins", {canvas, mask, "facefix=on", "pins=0"}, "--facefix"},
       {"dwd missing tensors", {bad_dwd}, "dwd"},
       {"dwd 0 blocks", {noblk_dwd}, "dwd"},
-      {"missing controlnet", {"controlnet=" + miss_st, cn_video}, "ControlNet"},
-      {"controlnet not a ControlNet", {bad_cn, cn_video}, "missing control_proj_in.weight"},
-      {"controlnet without control-video", {cn}, "--control-video"},
-      {"control-video without controlnet", {cn_video}, "--controlnet"},
-      {"missing control-video", {cn, "control-video=" + miss_png}, "control video"},
-      {"controlnet start after end", {cn, cn_video, "control-start=0.8", "control-end=0.2"}, "start <= end"},
-      {"controlnet + step-cache", {cn, cn_video, "step-cache=tea"}, "--step-cache"},
-      {"controlnet + window-frames", {cn, cn_video, "window-frames=49"}, "--window-frames"},
-      {"controlnet + ref-cache", {cn, cn_video, "ref-cache=on"}, "--ref-cache"},
-      {"controlnet + reuse", {cn, cn_video, "reuse-blocks=10"}, "--reuse"},
-      {"controlnet + canvas", {cn, cn_video, canvas}, "--canvas"},
-      {"valid controlnet", {cn + ":1.5:0:0.75", cn_video}, ""},
+      {"missing controlnet", {"controlnet=" + miss_st, cn_media}, "ControlNet"},
+      {"controlnet not a ControlNet", {bad_cn, cn_media}, "missing control_proj_in.weight"},
+      {"controlnet without control", {cn}, "--control"},
+      {"control without controlnet", {cn_media}, "--controlnet"},
+      {"missing control", {cn, "control=" + miss_png}, "control"},
+      {"controlnet start after end", {cn + ":1.0:0.8:0.2", cn_media}, "start <= end"},
+      {"controlnet + step-cache", {cn, cn_media, "step-cache=tea"}, "--step-cache"},
+      {"controlnet + window-frames", {cn, cn_media, "window-frames=49"}, "--window-frames"},
+      {"controlnet + ref-cache", {cn, cn_media, "ref-cache=on"}, "--ref-cache"},
+      {"controlnet + reuse", {cn, cn_media, "reuse-blocks=10"}, "--reuse"},
+      {"controlnet + canvas", {cn, cn_media, canvas}, "--canvas"},
+      {"valid controlnet", {cn + ":1.5:0:0.75", cn_media}, ""},
       {"valid full inpaint+dwd", {canvas, mask, "denoise=0.6", ref_mask, refmod, good_dwd}, ""},
       {"valid facefix", {canvas, mask, "facefix=on", "denoise=0.5"}, ""},
   };

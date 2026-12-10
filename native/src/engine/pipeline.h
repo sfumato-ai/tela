@@ -65,6 +65,7 @@ struct ModelSpec {
   bool requires_prompt = true;
   bool is_upscaler = false;
   bool supports_image = true;
+  bool supports_controlnet = false;
   std::size_t min_vram_bytes = 0;
 };
 

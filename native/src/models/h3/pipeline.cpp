@@ -138,13 +138,9 @@ std::string identity_of(const model::Options& o) {
 }
 
 void check_control_options(const model::Options& opts, bool check_render_inputs) {
-  const bool has_net = !opts.controlnet.path.empty();
-  if (!has_net) {
-    if (check_render_inputs && !opts.control_video.empty())
-      throw engine::ValidationError("controlnet: --control-video needs --controlnet <file>", "controlnet");
-    return;
-  }
-  model::controlnet::check_schedule(opts.controlnet.schedule);
+  const engine::ModelSpec h3_spec{.family = "h3", .supports_controlnet = true};
+  engine::validate_control(opts, h3_spec, check_render_inputs);
+  if (opts.controlnet.empty()) return;
   engine::check_file(opts.controlnet.path, "ControlNet");
   (void)model::controlnet::probe(Safetensors(opts.controlnet.path), opts.controlnet.path);
   const plan::Settings& a = opts.attention;
@@ -163,10 +159,7 @@ void check_control_options(const model::Options& opts, bool check_render_inputs)
     throw engine::ValidationError("controlnet: the CodecOPSD :ref LoRA is not supported with --controlnet yet", "lora");
   if (!opts.capture_hessians.empty())
     throw engine::ValidationError("controlnet: --capture-hessians is not supported with --controlnet", "controlnet");
-  if (!check_render_inputs) return;
-  if (opts.control_video.empty())
-    throw engine::ValidationError("controlnet: --controlnet needs --control-video <video|image>", "control-video");
-  engine::check_file(opts.control_video, "control video");
+  if (check_render_inputs) engine::check_file(opts.control, "control");
 }
 
 void check_files(const model::Options& opts, bool check_render_inputs = false) {
@@ -482,7 +475,14 @@ class H3Pipeline final : public engine::Pipeline {
 
   engine::ModelSpec spec() const override {
     const bool has_audio = model_.weights.has_audio;
-    return {"h3", model::block_count, 32, model::latent_channels, has_audio ? 24.f : 0.f, has_audio, has_audio};
+    return {.family = "h3",
+            .total_blocks = model::block_count,
+            .spatial_multiple = 32,
+            .latent_channels = model::latent_channels,
+            .default_fps = has_audio ? 24.f : 0.f,
+            .supports_video = has_audio,
+            .supports_audio = has_audio,
+            .supports_controlnet = has_audio};
   }
 
   engine::RenderMeta meta() const override {
@@ -505,6 +505,22 @@ class H3Pipeline final : public engine::Pipeline {
                     : std::vector<lora::File>{};
     const fs::path next_overlay = model::resolve_adapter_overlay(next);
     check_files(next);
+    if (!next.controlnet.empty()) {
+      const std::size_t cn_bytes = model::controlnet::estimate_bytes(next.controlnet.path, profile.precision.weights);
+      const std::size_t avail = vram::usable_bytes(
+          next.device,
+          model_.arena.capacity() + model_.heap.mapped() + model_.branch_heap.mapped() +
+              model::controlnet::mapped_bytes(model_),
+          next.vram_budget_bytes);
+      if (cn_bytes > avail)
+        throw engine::ValidationError(
+            std::format("controlnet: {} requires {:.2f} GiB VRAM ({}) which exceeds the {:.2f} GiB usable VRAM budget; "
+                        "raise --vram-budget or drop --controlnet",
+                        next.controlnet.path.filename().string(), double(cn_bytes) / double(std::size_t(1) << 30),
+                        profile.precision.weights == linear::Format::int8 ? "int8" : "bf16",
+                        double(avail) / double(std::size_t(1) << 30)),
+            "vram-budget");
+    }
     const Safetensors ckpt_probe(next.checkpoint);
     model::validate_head_compat(ckpt_probe, next.checkpoint, next_eff, next.dwd_adapter, next_overlay);
 
@@ -671,8 +687,10 @@ class H3Pipeline final : public engine::Pipeline {
       st.aux_tier = os::HostTier::disk;
       st.degraded_reason = options_.is_preload_codecs ? "" : "preload_disabled";
     }
-    st.host_resident_bytes += model_.heap.host_shadow_bytes() + model_.branch_heap.host_shadow_bytes();
-    st.spill_bytes += model_.heap.spill_bytes() + model_.branch_heap.spill_bytes();
+    st.host_resident_bytes += model_.heap.host_shadow_bytes() + model_.branch_heap.host_shadow_bytes() +
+                              (model_.controlnet ? model_.controlnet->heap.host_shadow_bytes() : 0);
+    st.spill_bytes += model_.heap.spill_bytes() + model_.branch_heap.spill_bytes() +
+                      (model_.controlnet ? model_.controlnet->heap.spill_bytes() : 0);
     st.heap_parks = model_.heap_parks.load(std::memory_order_relaxed);
     return st;
   }
@@ -726,10 +744,12 @@ class H3Pipeline final : public engine::Pipeline {
   std::size_t dit_peer_host_need(const model::Options& opts) const noexcept {
     if (model_.heap.used() > 0) return 0;
     std::error_code ec;
-    const std::size_t dit_est =
+    std::size_t dit_est =
         (!opts.checkpoint.empty() && fs::is_regular_file(opts.checkpoint, ec) && !ec)
             ? static_cast<std::size_t>(fs::file_size(opts.checkpoint, ec))
             : 0;
+    if (!opts.controlnet.empty() && fs::is_regular_file(opts.controlnet.path, ec) && !ec)
+      dit_est = vram::sat_add(dit_est, static_cast<std::size_t>(fs::file_size(opts.controlnet.path, ec)));
     const std::size_t vram_avail = vram::usable_bytes_or_fallback(opts.device, 0, opts.vram_budget_bytes);
     return vram::sat_sub(dit_est, vram_avail);
   }
@@ -806,7 +826,10 @@ class H3Pipeline final : public engine::Pipeline {
       controlnet_released = true;
       model_.controlnet.reset();
     }
-    stage.next_controlnet.emplace(model::controlnet::load(path, format, stream));
+    const std::size_t est_bytes = model::controlnet::estimate_bytes(path, format);
+    models::h3::ensure_vram(model_, stage.next_options.device, stage.next_options.vram_budget_bytes, stream,
+                            est_bytes, std::size_t(512) << 20, nullptr);
+    stage.next_controlnet.emplace(model::controlnet::load(path, format, stream, stage.next_options.spill_dir));
   }
 
   void stage_codecs(const ConfigurePlan& plan, ConfigureStage& stage, cudaStream_t stream) {
@@ -930,6 +953,7 @@ class H3Pipeline final : public engine::Pipeline {
         model_.graph_cache.reset();
         plan::release_caches(model_.plan);
         model_.arena.release(), model_.branch_heap.release(), model_.heap.release();
+        model_.controlnet.reset();
         is_ready_ = false;
       } else {
         models::h3::ensure_vram(model_, options_.device, options_.vram_budget_bytes, stream, decode_scratch,
@@ -1056,23 +1080,24 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
     model.branch_heap.park(stream, HostPin::unpinned), evicted = true;
   const std::size_t branch_mapped = model.branch_heap.mapped();
   const std::size_t heap_budget_bytes = keep_budget_bytes > branch_mapped ? keep_budget_bytes - branch_mapped : 0;
-  if (model.heap.mapped() <= heap_budget_bytes) {
-    if (evicted && reason) {
-      model.heap_parks.fetch_add(1, std::memory_order_relaxed);
-      perf::state().record_heap_park(reason);
+  if (model.heap.mapped() > heap_budget_bytes) {
+    const auto& w = model.weights;
+    std::size_t keep_bytes = 0;
+    if (heap_budget_bytes > 0 && model.heap.used() > 0) {
+      for (int r = model::block_count - 1; r >= 1; --r)
+        if (w.block_offset[r] > 0 && w.block_offset[r] <= heap_budget_bytes) { keep_bytes = w.block_offset[r]; break; }
+      if (keep_bytes == 0 && w.non_block_bytes > 0 && w.non_block_bytes <= heap_budget_bytes)
+        keep_bytes = w.non_block_bytes;
     }
-    return;
+    model.heap.set_resident(keep_bytes, stream, HostPin::unpinned);
+    evicted = true;
   }
-  const auto& w = model.weights;
-  std::size_t keep_bytes = 0;
-  if (heap_budget_bytes > 0 && model.heap.used() > 0) {
-    for (int r = model::block_count - 1; r >= 1; --r)
-      if (w.block_offset[r] > 0 && w.block_offset[r] <= heap_budget_bytes) { keep_bytes = w.block_offset[r]; break; }
-    if (keep_bytes == 0 && w.non_block_bytes > 0 && w.non_block_bytes <= heap_budget_bytes)
-      keep_bytes = w.non_block_bytes;
+  if (need_bytes + headroom_bytes > budget && model.controlnet && model.controlnet->heap.mapped() > 0 &&
+      !model.controlnet->heap.is_parked()) {
+    model.controlnet->heap.park(stream, HostPin::unpinned);
+    evicted = true;
   }
-  model.heap.set_resident(keep_bytes, stream, HostPin::unpinned);
-  if (reason) {
+  if (evicted && reason) {
     model.heap_parks.fetch_add(1, std::memory_order_relaxed);
     perf::state().record_heap_park(reason);
   }
@@ -1093,8 +1118,14 @@ const engine::Family& family() {
             has_any_key(st, {"model.diffusion_model.audio_patch_proj.weight", "diffusion_model.audio_patch_proj.weight",
                              "audio_patch_proj.weight", "transformer.audio_proj_in.weight", "audio_proj_in.weight",
                              "model.diffusion_model.audio_proj_in.weight"});
-        return engine::ModelSpec{"h3", model::block_count, 32, model::latent_channels,
-                                 has_audio ? 24.f : 0.f, has_audio, has_audio};
+        return engine::ModelSpec{.family = "h3",
+                                 .total_blocks = model::block_count,
+                                 .spatial_multiple = 32,
+                                 .latent_channels = model::latent_channels,
+                                 .default_fps = has_audio ? 24.f : 0.f,
+                                 .supports_video = has_audio,
+                                 .supports_audio = has_audio,
+                                 .supports_controlnet = has_audio};
       },
       .options = &model::option_defs,
       .validate = &validate_options,

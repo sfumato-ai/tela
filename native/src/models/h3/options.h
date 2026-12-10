@@ -6,7 +6,6 @@
 #include "gpu/profile.h"
 #include "lora/lora.h"
 #include "models/h3/codecopsd.h"
-#include "models/h3/controlnet.h"
 #include "models/h3/refmod.h"
 #include "models/h3/stages.h"
 #include "models/qwen3vl/qwen3vl.h"
@@ -73,8 +72,6 @@ struct Options : engine::Options {
   std::filesystem::path last_frame;
   std::filesystem::path canvas;
   engine::MaskSpec mask;
-  ControlSpec controlnet;
-  std::filesystem::path control_video;
   bool has_explicit_audio_mode = false;
   bool has_explicit_knots = false;
   bool has_explicit_video_vae = false;

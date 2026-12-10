@@ -418,6 +418,7 @@ void set(h3_engine& e, const char* const* options, int count) {
     next.checkpoint = ckpt;
     target = probed->family;
     primary_spec = probed->spec;
+    validate_control(next, primary_spec, true);
     if (target->validate) target->validate(next);
   } else {
     try {
@@ -442,6 +443,7 @@ void set(h3_engine& e, const char* const* options, int count) {
           next.checkpoint.filename().string() + " is an upscaler — use --upscaler " + stem + ":x2 --ref <input>",
           "checkpoint");
     }
+    validate_control(next, primary_spec, true);
     if (target->validate) target->validate(next);
     resolved_up = resolve_and_validate_upscaler(next, primary_spec);
   }

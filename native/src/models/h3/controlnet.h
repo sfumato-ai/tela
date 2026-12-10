@@ -17,12 +17,6 @@
 
 namespace h3::model {
 
-struct ControlSpec {
-  std::filesystem::path path;
-  ControlSchedule schedule;
-  bool operator==(const ControlSpec&) const = default;
-};
-
 struct ControlHeader {
   int blocks = 0;
   std::vector<int> injection_layers;
@@ -52,16 +46,16 @@ struct ControlNet {
 
 namespace controlnet {
 
-ControlSpec parse_spec(std::string_view key, std::string_view value, const ControlSchedule& base = {});
-void check_schedule(const ControlSchedule& schedule);
-
 ControlHeader probe(const Safetensors& file, const std::filesystem::path& path);
-std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Format format, cudaStream_t stream);
+std::size_t estimate_bytes(const std::filesystem::path& path, linear::Format format);
+std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Format format, cudaStream_t stream,
+                                 const std::filesystem::path& spill_dir = {});
 
 bool is_on(const Request& request, float sigma) noexcept;
 bool receives_skip(layout::Kind kind) noexcept;
 std::size_t scratch_bytes(const Model& model, int rows);
 std::size_t mapped_bytes(const Model& model) noexcept;
+std::size_t used_bytes(const Model& model) noexcept;
 std::size_t buffer_bytes(int rows, std::size_t video_floats) noexcept;
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);

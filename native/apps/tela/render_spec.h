@@ -185,7 +185,8 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
                      bool require_prompt = true);
 void validate_spec_geometry(const RenderSpec& spec);
 void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* family = nullptr);
-void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family = nullptr);
+void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family = nullptr,
+                                const engine::ModelSpec* spec = nullptr);
 
 void partition_startup_options(std::span<const std::string> engine_options, ServeOptionPolicy& policy,
                                const std::filesystem::path& default_preset = {});

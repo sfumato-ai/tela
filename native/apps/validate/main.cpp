@@ -28,7 +28,7 @@ struct Options {
   int dense_steps = 2;
 };
 
-Options parse(int argc, char** argv) {
+Options parse_args(int argc, char** argv) {
   const char* usage = "usage: h3-validate --request r.safetensors --steps steps.safetensors --bar-step <rel L2> --bar-final <rel L2> "
                       "[--option key=value ...] [--dense-steps n] [--save file] [--previous file]";
   Options options;
@@ -122,7 +122,7 @@ class Scratch {
 
 int main(int argc, char** argv) {
   try {
-    const Options options = parse(argc, argv);
+    const Options options = parse_args(argc, argv);
     const model::Request base = engine::request::read(options.request);
     const Safetensors reference(options.steps);
     const int steps = int(base.sigmas.size()) - 1;

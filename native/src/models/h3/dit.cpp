@@ -452,6 +452,9 @@ void run_dit_blocks_eager(Model& model, const Request& request, int eval_idx, in
   const Weights& w = model.weights;
   const Buffers& b = model.buffers;
   const layout::Layout& layout = request.active_layout(sigma);
+  const bool control = controlnet::is_on(request, sigma);
+  // Avoid aliasing race: controlnet::begin writes b.video_rows, which aliases b.stream_ring.
+  if (control) controlnet::begin(model, request, layout, stream);
   std::optional<Ring> ring;
   const bool linear_2slot = b.ring_mode == RingMode::linear_2slot;
   const std::size_t pieces_per_block = linear_2slot ? 4 : 1;
@@ -463,8 +466,6 @@ void run_dit_blocks_eager(Model& model, const Request& request, int eval_idx, in
     ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, ring_up);
     ring->prefetch();
   }
-  const bool control = controlnet::is_on(request, sigma);
-  if (control) controlnet::begin(model, request, layout, stream);
   gpu::PaceWindow pace_window;
   for (int block = 0; block < block_count; ++block) {
     const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};

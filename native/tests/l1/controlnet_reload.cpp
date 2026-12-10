@@ -1,7 +1,11 @@
 #include "test_gpu_utils.h"
 #include "controlnet_synth.h"
+#include "core/check.h"
 #include "h3/engine.h"
 
+#include <cuda_runtime.h>
+
+#include <cstddef>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -22,7 +26,12 @@ int set_opts(h3_engine* engine, std::initializer_list<std::string> kvs) {
   return h3_set(engine, ptrs.data(), int(ptrs.size()));
 }
 
-// A missing request file fails right after the readiness check, so no render runs.
+std::size_t vram_used_bytes() {
+  std::size_t free_b = 0, total_b = 0;
+  CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+  return total_b - free_b;
+}
+
 std::string render_error(h3_engine* engine, const fs::path& missing_request) {
   const std::string request = missing_request.string();
   h3_inputs in{};
@@ -43,18 +52,38 @@ int main() {
     const fs::path control = scratch.dir / "control.png";
     std::ofstream(control) << "never decoded: no render runs";
 
-    const std::string opt_ckpt = "checkpoint=" + ckpt.string(), opt_net = "controlnet=" + net.string(),
-                      opt_control = "control-video=" + control.string();
-    const char* opts[] = {opt_ckpt.c_str(), "quant=dit=int8", opt_net.c_str(), opt_control.c_str()};
-    h3_engine* engine = h3_open(opts, 4);
+    const std::string opt_ckpt = "checkpoint=" + ckpt.string();
+    const std::string opt_net = "controlnet=" + net.string();
+    const std::string opt_control = "control=" + control.string();
+
+    const char* base_opts[] = {opt_ckpt.c_str(), "quant=dit=int8"};
+    h3_engine* engine = h3_open(base_opts, 2);
     if (!engine) throw std::runtime_error(h3_error(nullptr));
     struct Guard {
       h3_engine* e;
       ~Guard() { h3_close(e); }
     } guard{engine};
+
+    const std::size_t base_vram = vram_used_bytes();
+    check::require(set_opts(engine, {opt_net, opt_control}) == 0,
+                   std::string("loading ControlNet: ") + h3_error(engine));
+    const std::size_t loaded_vram = vram_used_bytes();
+    const double added_mib = double(loaded_vram > base_vram ? loaded_vram - base_vram : 0) / (1024.0 * 1024.0);
+    std::printf("ControlNet loaded: +%.1f MiB VRAM\n", added_mib);
+    check::require(added_mib > 2000.0, "loading INT8 ControlNet v2 must allocate > 2 GiB VRAM");
     check::require(render_error(engine, missing).find("no weights loaded") == std::string::npos,
                    "a configured engine with a ControlNet must be ready");
 
+    check::require(set_opts(engine, {"controlnet=off", "control=off"}) == 0,
+                   std::string("unloading ControlNet: ") + h3_error(engine));
+    const std::size_t unloaded_vram = vram_used_bytes();
+    const double leak_mib =
+        double(unloaded_vram > base_vram ? unloaded_vram - base_vram : 0) / (1024.0 * 1024.0);
+    std::printf("ControlNet unloaded: delta_vs_base=%.2f MiB VRAM\n", leak_mib);
+    check::require(leak_mib <= 16.0, "unloading ControlNet via controlnet=off must free its VRAM heap cleanly");
+
+    check::require(set_opts(engine, {opt_net, opt_control}) == 0,
+                   std::string("re-attaching ControlNet: ") + h3_error(engine));
     check::require(set_opts(engine, {"controlnet=" + broken.string()}) == 1,
                    "a ControlNet that passes probe but fails to load must fail h3_set");
     const std::string after_fail = render_error(engine, missing);
@@ -64,6 +93,6 @@ int main() {
     check::require(set_opts(engine, {opt_net}) == 0, std::string("reloading the good ControlNet: ") + h3_error(engine));
     check::require(render_error(engine, missing).find("no weights loaded") == std::string::npos,
                    "a successful ControlNet reload must make the engine ready again");
-    std::printf("failed reload clears readiness, good reload restores it\n");
+    std::printf("load/unload frees VRAM cleanly, failed reload clears readiness, good reload restores it\n");
   });
 }

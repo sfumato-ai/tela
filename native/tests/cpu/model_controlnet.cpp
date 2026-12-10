@@ -1,13 +1,18 @@
 #include "check.h"
 #include "controlnet_synth.h"
 #include "core/safetensors.h"
+#include "engine/media.h"
+#include "engine/options.h"
+#include "engine/pipeline.h"
 #include "models/common/sampler.h"
 #include "models/h3/controlnet.h"
 #include "models/h3/options.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -28,45 +33,120 @@ void expect_error(auto&& call, std::string_view part, const std::string& what) {
 }
 
 void test_parse_spec() {
-  using model::controlnet::parse_spec;
-  const model::ControlSpec bare = parse_spec("controlnet", "union.safetensors");
-  require(bare.path == "union.safetensors" && bare.schedule == model::ControlSchedule{}, "bare file keeps the defaults");
-  const model::ControlSpec full = parse_spec("controlnet", "union.safetensors:1.5:0.1:0.75");
-  require(full.schedule == model::ControlSchedule{1.5f, 0.1f, 0.75f}, "strength, start and end parse in order");
-  const model::ControlSpec gap = parse_spec("controlnet", "union.safetensors:1.5::0.6");
-  require(gap.schedule == model::ControlSchedule{1.5f, 0.f, 0.6f}, "an empty field keeps its default");
-  const model::ControlSpec win = parse_spec("controlnet", "C:\\models\\model_patches\\union.safetensors:2");
+  using engine::ControlSchedule;
+  using engine::ControlSpec;
+  using engine::parse_control_spec;
+
+  const ControlSpec bare = parse_control_spec("controlnet", "union.safetensors");
+  require(bare.path == "union.safetensors" && bare.schedule == ControlSchedule{}, "bare file keeps the defaults");
+  const ControlSpec full = parse_control_spec("controlnet", "union.safetensors:1.5:0.1:0.75");
+  require(full.schedule == ControlSchedule{1.5f, 0.1f, 0.75f}, "strength, start and end parse in order");
+  const ControlSpec gap = parse_control_spec("controlnet", "union.safetensors:1.5::0.6");
+  require(gap.schedule == ControlSchedule{1.5f, 0.f, 0.6f}, "an empty field keeps its default");
+  const ControlSpec win = parse_control_spec("controlnet", "C:\\models\\model_patches\\union.safetensors:2");
   require(win.path == "C:\\models\\model_patches\\union.safetensors" && win.schedule.strength == 2.f,
           "a Windows drive colon is part of the path");
-  const model::ControlSpec kept = parse_spec("controlnet", "union.safetensors", {1.25f, 0.f, 0.5f});
-  require(kept.schedule == model::ControlSchedule{1.25f, 0.f, 0.5f}, "fields without a suffix keep the base schedule");
-  expect_error([] { parse_spec("controlnet", "union.safetensors:strong"); }, "not a number", "non-numeric strength");
-  expect_error([] { parse_spec("controlnet", "union.safetensors:-1"); }, "0 or more", "negative strength");
-  expect_error([] { parse_spec("controlnet", "union.safetensors:1:0:1.5"); }, "[0, 1]", "end above 1");
-  expect_error([] { parse_spec("controlnet", "union.safetensors:1:0:1:9"); }, "file[:strength", "five fields");
-  expect_error([] { parse_spec("controlnet", ":1.5"); }, "file[:strength", "empty file");
-  expect_error([] { model::controlnet::check_schedule({1.f, 0.8f, 0.2f}); }, "start <= end", "start after end");
+  const ControlSpec drive_rel = parse_control_spec("controlnet", "C:union.safetensors:1.25:0.2:0.8");
+  require(drive_rel.path == "C:union.safetensors" && drive_rel.schedule == ControlSchedule{1.25f, 0.2f, 0.8f},
+          "drive-relative path preserves Windows drive colon");
+
+  expect_error([] { parse_control_spec("controlnet", "union.safetensors:strong"); }, "not a number", "non-numeric strength");
+  expect_error([] { parse_control_spec("controlnet", "union.safetensors:-1"); }, "0 or more", "negative strength");
+  expect_error([] { parse_control_spec("controlnet", "union.safetensors:1:0:1.5"); }, "[0, 1]", "end above 1");
+  expect_error([] { parse_control_spec("controlnet", "union.safetensors:1:0.8:0.2"); }, "start <= end", "start after end");
+  expect_error([] { parse_control_spec("controlnet", "union.safetensors:1:0:1:9"); }, "file[:strength", "five fields");
+  expect_error([] { parse_control_spec("controlnet", ":1.5"); }, "file[:strength", "empty file");
+  expect_error([] { engine::validate_control_schedule({1.f, 0.8f, 0.2f}); }, "start <= end", "validate start > end");
+  expect_error([] { engine::validate_control_schedule({std::numeric_limits<float>::quiet_NaN(), 0.f, 1.f}); },
+               "finite", "validate NaN strength");
 }
 
-void test_options() {
-  const std::string_view pairs[] = {"controlnet=union.safetensors:1.5:0:0.75", "control-video=depth.mp4",
-                                    "control-strength=2"};
-  const model::Options opts = model::parse(pairs);
-  require(opts.controlnet.path == "union.safetensors" && opts.control_video == "depth.mp4", "controlnet options parse");
-  require(opts.controlnet.schedule == model::ControlSchedule{2.f, 0.f, 0.75f}, "a later --control-strength wins");
-  const std::string_view reorder[] = {"control-end=0.5", "controlnet=union.safetensors"};
-  require(model::parse(reorder).controlnet.schedule.end == 0.5f, "--controlnet without a suffix keeps an earlier --control-end");
-  const std::string_view off[] = {"controlnet=union.safetensors:2", "controlnet=off"};
-  require(model::parse(off).controlnet == model::ControlSpec{}, "controlnet=off clears the spec");
-  const std::string_view bad_start[] = {"control-start=1.5"};
-  expect_error([&] { model::parse(bad_start); }, "[0, 1]", "--control-start above 1");
-  const std::string_view bad_strength[] = {"control-strength=-0.5"};
-  expect_error([&] { model::parse(bad_strength); }, "0 or more", "negative --control-strength");
-  for (const std::string_view key : {"controlnet", "control-video", "control-strength", "control-start", "control-end"}) {
-    bool found = false;
-    for (const engine::OptionDef& def : model::option_defs()) found = found || def.key == key;
-    require(found, std::string(key) + " is a registered h3 option (CLI, serve and C ABI share the table)");
+void test_engine_options_and_capability_gate() {
+  const std::string_view pairs[] = {"controlnet=union.safetensors:1.5:0:0.75", "control=depth.mp4"};
+  const engine::Options opts = engine::parse(pairs);
+  require(opts.controlnet.path == "union.safetensors" && opts.control == "depth.mp4",
+          "model-agnostic engine::parse handles controlnet and control");
+  require(opts.controlnet.schedule == engine::ControlSchedule{1.5f, 0.f, 0.75f}, "schedule parses into engine::Options");
+
+  const model::Options h3_opts = model::parse(opts);
+  require(h3_opts.controlnet == opts.controlnet && h3_opts.control == opts.control,
+          "h3::model::parse preserves engine controlnet and control");
+
+  const std::string_view off[] = {"controlnet=union.safetensors:2", "control=depth.mp4", "controlnet=off", "control=none"};
+  const engine::Options cleared = engine::parse(off);
+  require(cleared.controlnet.empty() && cleared.control.empty(), "off/none clears controlnet and control");
+
+  const engine::OptionDef* cn_def = engine::find_option("controlnet");
+  const engine::OptionDef* ctrl_def = engine::find_option("control");
+  require(cn_def != nullptr && cn_def->kind == engine::OptionKind::model_asset &&
+              cn_def->http == engine::HttpPolicy::bare_model_id && cn_def->allow_colon_suffix &&
+              cn_def->model_subdir != nullptr && std::string_view(cn_def->model_subdir) == "model_patches",
+          "controlnet is registered in engine::option_defs with bare_model_id + allow_colon_suffix + model_patches");
+  require(ctrl_def != nullptr && ctrl_def->kind == engine::OptionKind::media_input &&
+              ctrl_def->http == engine::HttpPolicy::upload_only,
+          "control is registered in engine::option_defs as upload_only media_input");
+
+  for (const std::string_view removed : {"control-video", "control-strength", "control-start", "control-end"}) {
+    require(engine::find_option(removed) == nullptr,
+            "removed duplicate flag must not exist in engine::option_defs: " + std::string(removed));
+    for (const engine::OptionDef& def : model::option_defs())
+      require(def.key != removed, "removed duplicate flag must not exist in h3 option_defs: " + std::string(removed));
   }
+
+  const engine::ModelSpec unsupported{.family = "seedvr2", .supports_controlnet = false};
+  const engine::ModelSpec h3_image{.family = "h3", .supports_video = false, .supports_controlnet = false};
+  const engine::ModelSpec h3_video{.family = "h3", .supports_video = true, .supports_controlnet = true};
+
+  expect_error([&] { engine::validate_control(opts, unsupported, true); }, "does not support",
+               "non-ControlNet model rejects --controlnet + --control");
+  expect_error([&] { engine::validate_control(opts, h3_image, true); }, "does not support",
+               "image-only H3 rejects --controlnet + --control");
+  const std::string_view only_ctrl[] = {"control=depth.mp4"};
+  expect_error([&] { engine::validate_control(engine::parse(only_ctrl), unsupported, true); },
+               "does not support", "non-ControlNet model rejects bare --control");
+  expect_error([&] { engine::validate_control(engine::parse(only_ctrl), h3_video, true); },
+               "--controlnet", "bare --control on supported model needs --controlnet");
+  const std::string_view only_net[] = {"controlnet=union.safetensors"};
+  expect_error([&] { engine::validate_control(engine::parse(only_net), h3_video, true); },
+               "--control", "bare --controlnet on supported model needs --control");
+  require(check::error_of([&] { engine::validate_control(opts, h3_video, true); }).empty(),
+          "valid controlnet + control passes on ControlNet-capable model");
+  require(check::error_of([&] { engine::validate_control(engine::Options{}, unsupported, true); }).empty(),
+          "unset controlnet passes on non-ControlNet model");
+}
+
+void test_fit_control_frames() {
+  std::vector<std::uint8_t> two_frames(2 * 4 * 8 * 3, 0);
+  for (int y = 0; y < 4; ++y)
+    for (int x = 0; x < 8; ++x) {
+      const std::size_t p0 = (std::size_t(y) * 8 + x) * 3;
+      const std::size_t p1 = (std::size_t(4 * 8) + std::size_t(y) * 8 + x) * 3;
+      two_frames[p0 + 0] = 10;
+      two_frames[p0 + 1] = 20;
+      two_frames[p0 + 2] = 30;
+      two_frames[p1 + 0] = 200;
+      two_frames[p1 + 1] = 150;
+      two_frames[p1 + 2] = 100;
+    }
+
+  const engine::ControlFrames held = engine::fit_control_frames(two_frames.data(), 2, 8, 4, 5, 4, 4);
+  require(held.frames == 5 && held.width == 4 && held.height == 4 && held.held_last == 3 &&
+              held.src_frames == 2 && held.src_width == 8 && held.src_height == 4,
+          "short guide holds last frame to target frame count");
+  require(held.rgb.size() == 5 * 4 * 4 * 3, "fitted buffer size matches target dims");
+  const std::size_t fb = 4 * 4 * 3;
+  require(held.rgb[0] == 10 && held.rgb[1] == 20 && held.rgb[2] == 30, "frame 0 keeps frame 0 pixels");
+  for (int f = 1; f < 5; ++f) {
+    require(held.rgb[std::size_t(f) * fb + 0] == 200 && held.rgb[std::size_t(f) * fb + 1] == 150 &&
+                held.rgb[std::size_t(f) * fb + 2] == 100,
+            "frames >= src_frames hold the last source frame");
+  }
+
+  const engine::ControlFrames truncated = engine::fit_control_frames(two_frames.data(), 2, 8, 4, 1, 4, 4);
+  require(truncated.frames == 1 && truncated.held_last == 0 && truncated.rgb.size() == fb && truncated.rgb[0] == 10,
+          "longer guide truncates to target frame count");
+
+  expect_error([&] { (void)engine::fit_control_frames(nullptr, 1, 4, 4, 1, 4, 4); }, "invalid", "null rgb rejected");
 }
 
 model::ControlHeader probe(const fs::path& path) { return model::controlnet::probe(Safetensors(path), path); }
@@ -126,7 +206,7 @@ void test_probe(const fs::path& dir) {
   }
 }
 
-model::Request scheduled(model::ControlSchedule schedule, int steps, float shift) {
+model::Request scheduled(engine::ControlSchedule schedule, int steps, float shift) {
   model::Request r;
   r.control_latent.assign(1, 0.f);
   r.control = schedule;
@@ -191,7 +271,8 @@ int main() {
   return check::run("model_controlnet", [] {
     check::ScratchDir scratch("model_controlnet");
     test_parse_spec();
-    test_options();
+    test_engine_options_and_capability_gate();
+    test_fit_control_frames();
     test_probe(scratch.dir);
     test_schedule();
     test_skip_rows();

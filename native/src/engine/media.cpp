@@ -2,6 +2,8 @@
 
 #include "core/os.h"
 #include "core/parse.h"
+#include "engine/inpaint.h"
+#include "models/common/fit.h"
 
 #include <algorithm>
 #include <array>
@@ -747,6 +749,35 @@ bool convert_openai_rgba_mask(const fs::path& src, const fs::path& dst) {
   }
   write_png_fast(rgb.data(), w, h, dst);
   return true;
+}
+
+ControlFrames fit_control_frames(const std::uint8_t* src_rgb, int src_frames, int src_w, int src_h,
+                                 int target_frames, int target_w, int target_h) {
+  if (!src_rgb || src_frames <= 0 || src_w <= 0 || src_h <= 0 || target_frames <= 0 || target_w <= 0 || target_h <= 0)
+    throw std::invalid_argument("controlnet: invalid control frame dimensions");
+  const int used = std::min(src_frames, target_frames);
+  std::vector<std::uint8_t> rgb = vae::fit_cover(src_rgb, used, src_w, src_h, target_w, target_h);
+  const int held_last = std::max(0, target_frames - src_frames);
+  if (held_last > 0) {
+    const std::size_t frame_bytes = std::size_t(target_w) * std::size_t(target_h) * 3;
+    rgb.resize(frame_bytes * std::size_t(target_frames));
+    const std::uint8_t* last = rgb.data() + frame_bytes * std::size_t(used - 1);
+    for (int f = used; f < target_frames; ++f)
+      std::memcpy(rgb.data() + frame_bytes * std::size_t(f), last, frame_bytes);
+  }
+  return {std::move(rgb), src_w, src_h, src_frames, target_w, target_h, target_frames, held_last};
+}
+
+ControlFrames load_control_frames(const std::filesystem::path& path, int target_frames, int target_w, int target_h,
+                                  double target_fps) {
+  check_file(path, "control");
+  if (inpaint::is_image_path(path)) {
+    const Picture pic = read_picture(path);
+    return fit_control_frames(pic.rgb.data(), 1, pic.width, pic.height, target_frames, target_w, target_h);
+  }
+  const Clip clip = read_clip(path, target_frames, target_fps);
+  if (clip.count <= 0) throw std::runtime_error("controlnet: " + path.string() + " has no frames");
+  return fit_control_frames(clip.frames.data(), clip.count, clip.width, clip.height, target_frames, target_w, target_h);
 }
 
 }

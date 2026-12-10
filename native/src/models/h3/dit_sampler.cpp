@@ -856,10 +856,11 @@ DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Requ
 
   int device = 0;
   CUDA_CHECK(cudaGetDevice(&device));
-  const std::size_t control_bytes = controlnet::mapped_bytes(model);
+  const std::size_t control_mapped = controlnet::mapped_bytes(model);
+  const std::size_t control_fixed = controlnet::used_bytes(model);
   out.budget = vram::usable_bytes(device,
-                                  model.arena.capacity() + model.heap.mapped() + model.branch_heap.mapped() + control_bytes,
-                                  model.vram_budget, control_bytes);
+                                  model.arena.capacity() + model.heap.mapped() + model.branch_heap.mapped() + control_mapped,
+                                  model.vram_budget, control_fixed);
   const double blk_ms = std::max(0.5, (double(std::max(shape.rows, 1)) / 30000.0) *
                                           (128.0 / double(std::max(1, model.profile.facts.sms))) * 8.0);
   out.opts.reserve(out.modes.size());
