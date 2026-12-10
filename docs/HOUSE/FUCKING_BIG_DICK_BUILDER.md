@@ -34,3 +34,9 @@ A PR that touches rendering, models, samplers, attention, quantization, adapters
    - For **every** rendered video, extract a **5-frame strip** (start / 25% / 50% / 75% / end) **and** a **1:1 native-resolution face/detail crop** (never trust a single frame or thumbnail!).
    - **Visually inspect every single strip and 1:1 crop via `read_file`** directly against the baseline — checking eyes, faces, hands, borders/letterboxing, temporal stability, expression fidelity, and sharpness.
    - **Zero Broken Showcases:** If *any* frame is softer than baseline, drifted, ghosted, letterboxed, or artifacted, **STOP — do not open the PR as ready or claim it looks sharp.** Bisect and fix the root cause (or misconfigured CLI params) first, then re-render and re-inspect every strip.
+
+### Golden Video Feature Gate (1 s Fail-Fast → All 4 Canonical Videos)
+
+For every video feature or optimization PR:
+1. **1-second fail-fast gate first:** Run a 1-second (`--frames 25`) smoke render, compare its 5-frame strip and pixel/runtime stats against the existing cached INT8 baseline on disk (never waste GPU time re-rendering baselines already cached), and **halt immediately** if quality explodes, washes out, or regresses.
+2. **All 4 canonical video scenes:** Once the 1-second gate is clean, render all 4 canonical video scenes from `docs/calibration/canonical_scenes.md` (`Scene 1: 2 · crush`, `Scene 2: 3 · Night Car`, `Scene 3: La Dama Milan Café`, `Scene 4: Cara Bed Whisper`), inspect every 5-frame strip (`0/25%/50%/75%/100%`) + 1:1 native detail crop via `read_file`, and hand off playable `.mp4`s + comparison plates ready to publish on `/gh-check`.
