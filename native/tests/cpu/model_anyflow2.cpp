@@ -221,28 +221,22 @@ void test_defaults_and_auto_preset() {
               o2.pack.sampler == model::Sampler::lcm && o2.cfg_scale == 3.f, "explicit preserved");
 
   const std::string preset_arg = "preset=" + def_preset.string();
-  const std::string_view psv(preset_arg);
-  auto sim_auto = [&](std::vector<std::string_view> head, std::vector<std::string_view> tail) {
-    engine::Options p;
-    bool has_loras = false;
-    engine::apply_pairs(p, head, has_loras);
-    engine::apply_pairs(p, std::span(&psv, 1), has_loras);
-    p.auto_preset_lora_count = p.loras.size();
-    p.auto_preset_extra_count = p.extra.size();
-    engine::apply_pairs(p, tail, has_loras);
-    return model::parse(p);
+  auto parse_auto = [&](std::vector<std::string_view> pairs) {
+    return model::parse(engine::parse_with_auto_preset(pairs, {}, true, def_preset));
   };
-  model::Options m1 = sim_auto({}, {"lora=style.safetensors:0.5", "lora=anyflow2.safetensors:1.0"});
-  require(m1.auto_preset_lora_count == 1 && m1.loras.size() == 3 && !m1.has_explicit_knots &&
+  model::Options m1 = parse_auto({"lora=style.safetensors:0.5", "lora=anyflow2.safetensors:1.0"});
+  require(m1.auto_preset_lora_count == 1 && m1.loras.size() == 3 && !m1.has_explicit_knots && m1.is_auto_preset &&
+              engine::preset_label(m1) == "default.txt (auto)" &&
               m1.loras[0].path == "pika.safetensors" && m1.loras[1].path == "style.safetensors" &&
               m1.loras[2].path == "anyflow2.safetensors" && is_af(model::apply_head_defaults(m1, af, true)) &&
               m1.pack.knots.size() == 5, "auto default.txt + style + anyflow2");
-  model::Options m2 = sim_auto({}, {"lora=none", "lora=anyflow2.safetensors:1.0"});
+  model::Options m2 = parse_auto({"lora=none", "lora=anyflow2.safetensors:1.0"});
   require(m2.auto_preset_lora_count == 0 && m2.loras.size() == 1 && m2.loras[0].path == "anyflow2.safetensors", "lora=none");
-  model::Options m3 = sim_auto({"lora=old.safetensors", "reset=on"}, {"lora=anyflow2.safetensors:1.0"});
+  model::Options m3 = parse_auto({"lora=old.safetensors", "reset=on", "lora=anyflow2.safetensors:1.0"});
   require(m3.auto_preset_lora_count == 1 && m3.loras.size() == 2 && m3.loras[1].path == "anyflow2.safetensors", "reset=on");
   const model::Options ep = model::parse(engine::parse(std::vector<std::string_view>{preset_arg, "lora=anyflow2.safetensors:1.0"}));
-  require(ep.auto_preset_lora_count == 0 && ep.has_explicit_knots && ep.pack.knots.size() == 7, "explicit preset");
+  require(ep.auto_preset_lora_count == 0 && ep.has_explicit_knots && !ep.is_auto_preset &&
+              engine::preset_label(ep) == "default.txt" && ep.pack.knots.size() == 7, "explicit preset");
 }
 
 void test_export_round_trip() {

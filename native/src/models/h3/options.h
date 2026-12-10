@@ -89,7 +89,7 @@ inline std::filesystem::path find_default_image_vae(const std::filesystem::path&
 }
 
 std::span<const engine::OptionDef> option_defs() noexcept;
-Options parse(const engine::Options& common);
+Options parse(const engine::Options& common, bool dedupe_loras = true);
 Options parse(std::span<const std::string_view> pairs, Options options = {});
 
 const char* apply_head_defaults(Options& options, const StepHead& head, bool has_audio);

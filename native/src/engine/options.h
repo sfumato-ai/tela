@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/parse.h"
 #include "engine/pipeline.h"
 #include "gpu/profile.h"
 #include "lora/lora.h"
@@ -27,7 +28,7 @@ struct UpscalerSpec {
 };
 
 struct OptionEvent {
-  enum class Kind : std::uint8_t { pair, call_break, preset_begin, preset_end };
+  enum class Kind : std::uint8_t { pair, call_break, preset_begin, preset_end, auto_preset_begin, auto_preset_end };
   Kind kind = Kind::pair;
   std::string text;
 };
@@ -75,16 +76,23 @@ struct Options {
   bool has_explicit_cfg = false;
   bool has_explicit_sampler = false;
   bool has_explicit_megapixels = false;
+  std::filesystem::path preset;
+  bool is_auto_preset = false;
   std::size_t auto_preset_lora_count = 0;
-  std::size_t auto_preset_extra_count = 0;
 };
 
 void apply_env_defaults(Options& opts);
+std::filesystem::path resolve_preset_path(std::string_view value);
 std::vector<std::pair<int, std::string>> read_preset_lines(std::string_view value);
+std::string preset_label(const Options& opts);
 bool apply_option(Options& opts, std::string_view normalized_key, std::string_view value, bool& has_loras);
 void apply_pairs(Options& opts, std::span<const std::string_view> pairs, bool& has_loras);
-void dedupe_auto_preset_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_count);
+void dedupe_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_count, bool emit_warnings = true);
+void resolve_loras(Options& opts, std::span<const parse::ModelRoot> roots, bool emit_warnings = true);
 Options parse(std::span<const std::string_view> pairs, Options base = {});
+Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options base = {},
+                               bool allow_auto_preset = true,
+                               const std::filesystem::path& default_preset = {});
 UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value);
 using parse::ValidationError;
 

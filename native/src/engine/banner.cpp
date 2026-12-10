@@ -3,9 +3,9 @@
 #include "core/os.h"
 #include "h3/engine.h"
 
-#include <array>
 #include <format>
 #include <string_view>
+#include <vector>
 
 namespace h3::engine {
 namespace {
@@ -81,14 +81,15 @@ std::string banner(const Banner& b) {
       std::format("{} of {} in use{}arena {}", gb(b.peak_bytes), gb(b.vram_bytes), sep, gb(b.arena_bytes));
   const std::string license = std::format("BUSL-1.1 (free < $1M){}enterprise@scrapegraphai.com", sep);
 
-  const std::array<std::pair<std::string_view, std::string>, 6> fields = {{
-      {"gpu", gpu},
-      {"weights", weights},
-      {"LoRAs", loras},
-      {"attention", attention},
-      {"memory", memory},
-      {"license", license},
-  }};
+  std::vector<std::pair<std::string_view, std::string>> fields;
+  fields.reserve(7);
+  fields.emplace_back("gpu", gpu);
+  if (!b.preset.empty()) fields.emplace_back("preset", b.preset);
+  fields.emplace_back("weights", weights);
+  fields.emplace_back("LoRAs", loras);
+  fields.emplace_back("attention", attention);
+  fields.emplace_back("memory", memory);
+  fields.emplace_back("license", license);
 
   constexpr std::string_view k_blank = "               ";
   auto gutter = [&](int row) -> std::string {

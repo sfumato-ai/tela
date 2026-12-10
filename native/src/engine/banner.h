@@ -30,6 +30,7 @@ inline constexpr std::string_view sfumato_mark =
 
 struct Banner {
   std::string model;
+  std::string preset;
   double ready_s = 0;
   std::string gpu;
   gpu::Profile profile;

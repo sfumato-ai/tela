@@ -30,56 +30,16 @@ namespace {
 
 namespace fs = std::filesystem;
 
-Options parse_with_auto_preset(const char* const* pairs, int count, const Options& base, bool allow_auto_preset) {
+Options parse_c_options(const char* const* pairs, int count, const Options& base, bool allow_auto_preset) {
   if (count < 0 || (count > 0 && !pairs))
     throw std::runtime_error("options: a negative count or a missing list");
-  int scan_from = 0;
-  bool has_reset = false;
+  std::vector<std::string_view> views;
+  views.reserve(std::size_t(count));
   for (int i = 0; i < count; ++i) {
     if (!pairs[i]) throw std::runtime_error("options: null entry at " + std::to_string(i));
-    const std::string_view p(pairs[i]);
-    if (p.substr(0, p.find('=')) == "reset") {
-      has_reset = true;
-      scan_from = i + 1;
-    }
+    views.emplace_back(pairs[i]);
   }
-  bool has_preset_or_ckpt = (!has_reset && !base.checkpoint.empty());
-  bool has_active_upscaler = (!has_reset && base.upscaler.has_value());
-  for (int i = scan_from; i < count; ++i) {
-    const auto [k, v, has_eq] = parse::split_pair(pairs[i], true);
-    if (k == "preset" || k == "checkpoint") has_preset_or_ckpt = true;
-    if (k == "upscaler" && has_eq) {
-      const std::string low = parse::ascii_lower(v);
-      has_active_upscaler = (low != "off" && low != "none" && !low.empty());
-    }
-  }
-  std::string auto_preset;
-  if (allow_auto_preset && !has_preset_or_ckpt && !has_active_upscaler) {
-    if (const fs::path p = find_default_preset(os::executable_dir()); !p.empty())
-      auto_preset = "preset=" + p.string();
-  }
-  std::vector<std::string_view> head;
-  head.reserve(std::size_t(scan_from));
-  for (int i = 0; i < scan_from; ++i) head.emplace_back(pairs[i]);
-  std::vector<std::string_view> tail;
-  tail.reserve(std::size_t(count - scan_from));
-  for (int i = scan_from; i < count; ++i) tail.emplace_back(pairs[i]);
-
-  Options parsed = base;
-  if ((count > 0 || !auto_preset.empty()) && !parsed.history.empty())
-    parsed.history.push_back({OptionEvent::Kind::call_break, {}});
-  bool has_loras = false;
-  apply_pairs(parsed, head, has_loras);
-  if (!auto_preset.empty()) {
-    const std::string_view preset_sv(auto_preset);
-    apply_pairs(parsed, std::span(&preset_sv, 1), has_loras);
-    parsed.auto_preset_lora_count = parsed.loras.size();
-    parsed.auto_preset_extra_count = parsed.extra.size();
-  }
-  apply_pairs(parsed, tail, has_loras);
-  dedupe_auto_preset_loras(parsed.loras, parsed.auto_preset_lora_count);
-  apply_env_defaults(parsed);
-  return parsed;
+  return parse_with_auto_preset(views, base, allow_auto_preset);
 }
 
 fs::path resolve_checkpoint(const Options& opts, const Family* prefer_family) {
@@ -423,7 +383,10 @@ h3_engine* open(const char* const* options, int count, h3_progress_fn fn, void* 
 
 void set(h3_engine& e, const char* const* options, int count) {
   ScopeGuard sync_status([&] { publish_residency_status(e); });
-  Options next = parse_with_auto_preset(options, count, e.options, true);
+  Options next = parse_c_options(options, count, e.options, true);
+  if (!next.preset.empty() &&
+      (!e.is_ready || next.preset != e.options.preset || next.is_auto_preset != e.options.is_auto_preset))
+    log("model", "preset=" + parse::utf8_from_path(next.preset) + (next.is_auto_preset ? " (auto)" : ""));
   RamBudgetGuard ram_guard(next, &e.options, !e.is_ready);
   bool ckpt_passed = false;
   for (int i = 0; i < count; ++i) {
@@ -734,7 +697,9 @@ void free_vram(h3_engine& e) {
 void quantize_checkpoint(const char* const* options, int count, const char* out_path, h3_progress_fn fn, void* ctx) {
   if (!out_path || !*out_path)
     throw std::runtime_error("h3_quantize_checkpoint: out_path must not be empty");
-  Options opts = parse_with_auto_preset(options, count, {}, false);
+  Options opts = parse_c_options(options, count, {}, false);
+  if (!opts.preset.empty())
+    log("model", "preset=" + parse::utf8_from_path(opts.preset) + (opts.is_auto_preset ? " (auto)" : ""));
   RamBudgetGuard ram_guard(opts, nullptr, true);
   opts.checkpoint = resolve_quantize_input(opts);
   check_file(opts.checkpoint, "checkpoint");

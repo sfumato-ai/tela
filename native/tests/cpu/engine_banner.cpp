@@ -112,6 +112,18 @@ void check_alignment() {
   streamed.resident_blocks = 19;
   streamed.total_blocks = 50;
   require(banner(streamed).find("streamed (19/50)") != std::string::npos, "streamed block residency");
+
+  Banner with_auto_preset = short_banner();
+  with_auto_preset.preset = "default.txt (auto)";
+  const auto preset_rows = lines_of(banner(with_auto_preset));
+  require(preset_rows.size() == 8 && preset_rows[2].ends_with("preset     default.txt (auto)"),
+          "auto preset row rendered in banner");
+
+  Banner with_explicit_preset = short_banner();
+  with_explicit_preset.preset = "viggle-remake.txt";
+  const auto exp_rows = lines_of(banner(with_explicit_preset));
+  require(exp_rows.size() == 8 && exp_rows[2].ends_with("preset     viggle-remake.txt"),
+          "explicit preset row rendered in banner");
 }
 
 void check_colour_monochrome_doctrine() {

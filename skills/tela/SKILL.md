@@ -42,8 +42,8 @@ Universal `tela render` flags:
 
 | Flag | What it does |
 |---|---|
-| `--checkpoint <file>` / `--preset <name>` | Select a diffusion checkpoint or named preset |
-| `--lora <file[:strength[:fold\|branch\|ref]]\|none>` | Load LoRA (repeatable); `:fold` on INT8/BF16, `:branch` on INT4/NVFP4, `:ref` for reference-row adapters |
+| `--checkpoint <file>` / `--preset <name>` | Select a diffusion checkpoint or named preset; omitting both auto-loads `presets/default.txt` (default checkpoint, 6-step Pika LoRA, knots, `spark=on`) and logs `default.txt (auto)` at startup |
+| `--lora <file[:strength[:fold\|branch\|ref]]\|none>` | Load LoRA (repeatable); `:fold` on INT8/BF16, `:branch` on INT4/NVFP4, `:ref` for reference-row adapters; duplicate `--lora` files are automatically deduplicated (last wins) with a warning — raise `:<strength>` (e.g. `--lora <file>:2.0`) instead of passing the same file twice |
 | `-i` / `--input` / `--ref <path[:size][:w<spec>]>` | Repeatable image, video, or audio input/reference (`-i`/`--input` aliases `--ref`) |
 | `--upscaler <name\|path\|off>[:x<f>][:quant=int8\|bf16][:vae=<p>][:<k>=<v>]` | Standalone or chained 2D/3D upscaler (`relayvsr`, `relayvsr-x2`, `seedvr2`, `seedvr2-7b`); standalone omits `--checkpoint`/`--prompt` and preserves native FPS + audio |
 | `--prompt <text\|@file>` | Prompt text or `@/abs/prompt.txt` (CLI only; HTTP endpoints take literal strings) |

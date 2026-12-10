@@ -38,8 +38,7 @@ struct ParseState {
   bool has_loras = false;
   bool has_knots = false;
   bool has_refmods = false;
-  std::size_t extra_seen = 0;
-  std::size_t auto_preset_extra_count = 0;
+  bool in_auto_preset = false;
 };
 
 int parse_nonneg_int(std::string_view key, std::string_view value) {
@@ -271,7 +270,7 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
   } else if (key == "knots") {
     options.pack.knots = parse_knots(key, value);
     options.steps = 0, state.has_knots = true;
-    if (state.extra_seen >= state.auto_preset_extra_count) options.has_explicit_knots = true;
+    if (!state.in_auto_preset) options.has_explicit_knots = true;
   } else if (key == "shift") {
     const std::vector<std::string_view> parts = split(value, '/');
     if (parts.size() != 2) fail(key, value, "wanted video/audio");
@@ -354,10 +353,8 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
 
   if (norm == "reset") {
     if (value.empty() || value == "on" || value == "1" || value == "true") {
-      const std::size_t keep_auto = state.auto_preset_extra_count;
       options = Options{};
       state = {};
-      state.auto_preset_extra_count = keep_auto;
     } else {
       fail(norm, value, "on");
     }
@@ -365,6 +362,7 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
   }
   if (norm == "preset") {
     const bool saved_has_knots = state.has_knots;
+    const std::filesystem::path preset_path = engine::resolve_preset_path(value);
     for (const auto& [line, p] : engine::read_preset_lines(value)) {
       try {
         apply_h3_pair(options, p, state);
@@ -372,25 +370,22 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
         throw std::runtime_error(std::string(value) + ":" + std::to_string(line) + ": " + error.what());
       }
     }
+    options.preset = preset_path;
+    options.is_auto_preset = false;
+    options.auto_preset_lora_count = 0;
     state.has_knots = saved_has_knots;
     return;
   }
-  if (apply_h3_only_option(options, norm, value, state)) {
-    ++state.extra_seen;
-    return;
-  }
+  if (apply_h3_only_option(options, norm, value, state)) return;
 
   const std::filesystem::path prev_ckpt = options.checkpoint;
   const std::size_t extra_before = options.extra.size();
   if (engine::apply_option(options, norm, value, state.has_loras)) {
-    std::size_t added_extra = 0;
-    if (options.extra.size() > extra_before) {
+    const bool pushed_extra = options.extra.size() > extra_before;
+    if (pushed_extra) {
       for (std::size_t i = extra_before; i < options.extra.size(); ++i) apply_h3_extra(options, options.extra[i], state);
-      added_extra = options.extra.size() - extra_before;
       options.extra.resize(extra_before);
     }
-    const bool pushed_extra = added_extra > 0;
-    state.extra_seen += added_extra;
     if (norm == "lora") {
       const std::string low = ascii_lower(value);
       if (low == "none" || low == "off") options.codec_opsd.lora.clear();
@@ -406,7 +401,7 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
     else if (norm == "steps") {
       options.pack.knots.clear();
       state.has_knots = false;
-      options.has_explicit_knots = true;
+      if (!state.in_auto_preset) options.has_explicit_knots = true;
     } else if (norm == "megapixels") {
       options.pack.megapixels = options.megapixels;
     }
@@ -581,10 +576,9 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
   };
 }
 
-Options parse(const engine::Options& common) {
+Options parse(const engine::Options& common, bool dedupe_loras) {
   Options opts;
   ParseState state;
-  state.auto_preset_extra_count = common.auto_preset_extra_count;
   bool saved_has_knots = false;
   for (const engine::OptionEvent& ev : common.history) {
     if (ev.kind == engine::OptionEvent::Kind::call_break) {
@@ -593,15 +587,26 @@ Options parse(const engine::Options& common) {
       state.has_refmods = false;
     } else if (ev.kind == engine::OptionEvent::Kind::preset_begin) {
       saved_has_knots = state.has_knots;
+      opts.preset = parse::path_from_utf8(ev.text);
+      opts.is_auto_preset = false;
     } else if (ev.kind == engine::OptionEvent::Kind::preset_end) {
       state.has_knots = saved_has_knots;
+      opts.auto_preset_lora_count = 0;
+    } else if (ev.kind == engine::OptionEvent::Kind::auto_preset_begin) {
+      saved_has_knots = state.has_knots;
+      state.in_auto_preset = true;
+      opts.preset = parse::path_from_utf8(ev.text);
+      opts.is_auto_preset = true;
+    } else if (ev.kind == engine::OptionEvent::Kind::auto_preset_end) {
+      state.has_knots = saved_has_knots;
+      state.in_auto_preset = false;
+      opts.auto_preset_lora_count = opts.loras.size();
     } else {
       apply_h3_pair(opts, ev.text, state);
     }
   }
+  if (dedupe_loras) engine::dedupe_loras(opts.loras, opts.auto_preset_lora_count, false);
   opts.has_reset = common.has_reset;
-  opts.auto_preset_lora_count = common.auto_preset_lora_count;
-  opts.auto_preset_extra_count = common.auto_preset_extra_count;
   if (!common.checkpoint.empty()) opts.checkpoint = common.checkpoint;
   if (!common.has_explicit_models && !common.models.empty()) opts.models = common.models;
   if (!common.has_explicit_vram_budget && common.vram_budget_bytes != 0) opts.vram_budget_bytes = common.vram_budget_bytes;
@@ -615,6 +620,7 @@ Options parse(const engine::Options& common) {
 Options parse(std::span<const std::string_view> pairs, Options options) {
   ParseState state;
   for (const std::string_view pair : pairs) apply_h3_pair(options, pair, state);
+  engine::dedupe_loras(options.loras, options.auto_preset_lora_count, false);
   return options;
 }
 

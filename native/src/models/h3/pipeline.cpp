@@ -224,8 +224,7 @@ model::Options resolve_options(model::Options options, bool query_gpu = true) {
                               ? dm
                               : parse::resolve_model(options.dwd_adapter, "loras", roots, "dwd_adapter");
   }
-  for (lora::File& file : options.loras) file.path = parse::resolve_model(file.path, "loras", roots, "lora");
-  engine::dedupe_auto_preset_loras(options.loras, options.auto_preset_lora_count);
+  engine::resolve_loras(options, roots, query_gpu);
   if (options.auto_preset_lora_count > 0 && options.auto_preset_lora_count <= options.loras.size()) {
     bool user_has_basis = false;
     for (std::size_t i = options.auto_preset_lora_count; i < options.loras.size(); ++i)
@@ -435,7 +434,7 @@ class H3Pipeline final : public engine::Pipeline {
   void configure(const engine::Options& common, const gpu::Profile&, cudaStream_t stream, h3_progress_fn fn,
                  void* ctx) override {
     const auto start = Clock::now();
-    model::Options next = resolve_options(model::parse(common));
+    model::Options next = resolve_options(model::parse(common, false));
     const gpu::Profile profile = model::pick_profile(gpu::read(next.device), next);
     const std::vector<lora::File> next_eff = effective_loras(next, model::has_dit_adapter_tensors(next.dwd_adapter));
     const std::vector<lora::File> cur_eff =
@@ -735,7 +734,8 @@ class H3Pipeline final : public engine::Pipeline {
 
   void write_banner(double ready_s) const {
     const engine::PackSettings& pack = options_.pack;
-    write_text(engine::banner({.model = options_.checkpoint.stem().string(), .ready_s = ready_s, .gpu = gpu_name_,
+    write_text(engine::banner({.model = options_.checkpoint.stem().string(), .preset = engine::preset_label(options_),
+                               .ready_s = ready_s, .gpu = gpu_name_,
                                .profile = model_.profile, .power_limit_w = {}, .loras = options_.loras,
                                .attention = options_.attention,
                                .dense_steps = pack.knots.size() > 1
@@ -864,7 +864,7 @@ class H3Pipeline final : public engine::Pipeline {
 };
 
 void validate_options(const engine::Options& common) {
-  const model::Options parsed = model::parse(common);
+  const model::Options parsed = model::parse(common, false);
   if (parsed.checkpoint.empty()) { models::h3::check_canvas_options(parsed); return; }
   const model::Options opts = resolve_options(parsed, false);
   check_files(opts, true);
@@ -877,7 +877,7 @@ void validate_options(const engine::Options& common) {
 
 void quantize_model(const engine::Options& common, const fs::path& out_path, cudaStream_t stream, h3_progress_fn fn,
                     void* ctx) {
-  const model::Options opts = resolve_options(model::parse(common));
+  const model::Options opts = resolve_options(model::parse(common, false));
   check_files(opts);
   cudaDeviceProp prop{};
   CUDA_CHECK(cudaGetDeviceProperties(&prop, opts.device));
