@@ -28,6 +28,22 @@ Every House persona reads `docs/CODING_STYLE.md` first (never external `~/.agent
 - **Routing:** External PRs -> **`GENERAL_OF_PRS`**; GitHub issues -> **`THE_ISSUE_SURGEON`**. Record completed work with `mark-pr`, `mark-issue`, or `ignore-pr` so parked or already-triaged items never re-trigger.
 - **`/gh-check` escalations:** Only escalate to Francesco / `/gh-check` when human judgment or a visual A/B pick is needed — always written in plain **first-year CS English** (what broke, why, what was tested, and the exact decision needed).
 
+## Clear Technical Explanations
+
+Every update, PR summary, bug report, or architecture note for Francesco must be understandable cold on the first read by a general software engineer (knows RAM, GPU memory, latency, caching, trees, pixels, and compression — **zero** ML, transformer, diffusion, or CUDA background).
+
+- **Always cover four beats, in order:**
+  1. **What works today** — state the shipped baseline so new work is never confused with existing features.
+  2. **The problem** — what is slow, blurry, broken, or missing, and why it matters.
+  3. **What this changes** — plain-English system behavior only; skip math/kernel internals.
+  4. **What it buys & tradeoffs** — concrete numbers (runtime, GPU/host memory, quality, reliability) and caveats.
+- **Translate by purpose, never leak jargon or mystery numbers:**
+  - Never assume ML/CUDA terms are common knowledge (`attention`, `Q/K/V`, `tokens`, `latent`, `denoising`, `sigma`, `covariance`, `whitening`, `dense sink`, `PSNR/dB`, `3D-conv`, `register spills`). Explain what the step *accomplishes* in plain engineering terms — don't just parenthesize jargon or do awkward word-for-word swaps.
+  - Only keep a proper name (`Spark`, `GQA`, `Refiner`) or CLI flag when the reader needs it to distinguish features or run a command — define it in one plain phrase on first use.
+  - Never leave uninterpretable shorthand or bare metric numbers (`2+1`, `split=0.72`, `18.59 -> 18.87`, `std=0.94`). Either decode them inline (`2+1` = 2 low-res passes then 1 high-res pass; `~40%` wider spread) or state the direction/impact in plain English (e.g., "small fidelity gain vs. exact reference").
+  - Drop raw math/tensor notation (`Σ_Q`, `Q == KV`, `lat_t=0`, `z_prev`), internal filenames, kernel names, scene IDs, and low-level tuning constants (tree arity, landmark counts, on-chip memory bytes) unless explicitly asked for code-level detail.
+- **Dead-clean, adult, scannable prose:** Target ~150–250 words for a single-topic update (short bullets or tight 1–2 sentence paragraphs). Direct engineering tone — zero walls of text, zero filler, zero childish analogies ("imagine a...", "think of it like...").
+
 ## Pre-Merge Verification Gates
 
 ```bash
