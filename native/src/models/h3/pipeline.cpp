@@ -521,9 +521,10 @@ class H3Pipeline final : public engine::Pipeline {
 
     const gpu::Profile prev_profile = model_.profile;
     const std::size_t prev_vram_budget = model_.vram_budget;
-    bool committed = false, weights_released = false, rebranch_started = false;
+    bool committed = false, weights_released = false, rebranch_started = false, controlnet_released = false;
     ScopeGuard on_abort{[&] {
       if (committed) return;
+      if (controlnet_released) is_ready_ = false;
       if (weights_released) {
         release_resources(stream);
         model_.profile = prev_profile, model_.vram_budget = prev_vram_budget;
@@ -534,7 +535,7 @@ class H3Pipeline final : public engine::Pipeline {
     }};
 
     stage_weights(plan, next_overlay, next_eff, stage, stream, fn, ctx, weights_released, rebranch_started);
-    stage_controlnet(stage, stream);
+    stage_controlnet(stage, stream, controlnet_released);
     const char* head_src = model::apply_head_defaults(stage.next_options, model_.weights.head, model_.weights.has_audio);
     build_default_knots(stage.next_options, head_src);
     log_head_config(plan, stage.next_options, model_.weights);
@@ -792,7 +793,7 @@ class H3Pipeline final : public engine::Pipeline {
     else model_.branch_heap.reset();
   }
 
-  void stage_controlnet(ConfigureStage& stage, cudaStream_t stream) {
+  void stage_controlnet(ConfigureStage& stage, cudaStream_t stream, bool& controlnet_released) {
     const std::filesystem::path& path = stage.next_options.controlnet.path;
     const linear::Format format = stage.next_profile.precision.weights;
     if (path.empty()) {
@@ -802,6 +803,7 @@ class H3Pipeline final : public engine::Pipeline {
     if (model_.controlnet && model_.controlnet->path == path && model_.controlnet->format == format) return;
     if (model_.controlnet) {
       if (stream) gpu::sync_setup(stream);
+      controlnet_released = true;
       model_.controlnet.reset();
     }
     stage.next_controlnet.emplace(model::controlnet::load(path, format, stream));
