@@ -85,7 +85,7 @@ class ReservedPath {
 };
 
 inline fs::path default_dir() {
-  if (const std::string env = os::env_var("TELA_OUTPUT_DIR"); !env.empty()) return fs::path(env);
+  if (const std::string env = os::env_var("TELA_OUTPUT_DIR"); !env.empty()) return parse::path_from_utf8(env);
   const fs::path home = os::home_dir();
   return home.empty() ? fs::path("tela-output") : (home / "tela-output");
 }
@@ -272,7 +272,7 @@ inline void validate_tokens(std::string_view tmpl, bool allow_trailing_slash = f
 inline std::pair<fs::path, std::string_view> split_tokenized_output(std::string_view raw) {
   const std::size_t slash = raw.find_last_of("/\\", raw.find('%'));
   if (slash == std::string_view::npos) return {{}, raw};
-  return {fs::path(raw.substr(0, slash == 0 ? 1 : slash)), raw.substr(slash + 1)};
+  return {parse::path_from_utf8(raw.substr(0, slash == 0 ? 1 : slash)), raw.substr(slash + 1)};
 }
 
 inline std::vector<std::string_view> split_components(std::string_view tmpl) {
@@ -341,7 +341,7 @@ inline void append_expanded_dirs(fs::path& dir, const std::vector<std::string_vi
     bool hc = false;
     const std::string sub = expand_component(comps[ci], f, tm, cw, hc);
     if (hc) throw std::runtime_error("%counter% is only allowed in the filename");
-    if (!sub.empty()) { check_no_traversal(sub); dir /= sub; }
+    if (!sub.empty()) { check_no_traversal(sub); dir /= parse::path_from_utf8(sub); }
   }
 }
 
@@ -364,7 +364,7 @@ inline ExpandedPattern expand_in(const fs::path& base_dir, std::string_view tmpl
     const std::string sub = file_stem.substr(0, s);
     if (sub.find('\x01') != std::string::npos) throw std::runtime_error("%counter% is only allowed in the filename");
     check_no_traversal(sub);
-    pat.dir /= sub;
+    pat.dir /= parse::path_from_utf8(sub);
     file_stem.erase(0, s + 1);
   }
   if (file_stem.empty()) file_stem = "tela";
@@ -377,7 +377,7 @@ inline ExpandedPattern plan_pattern(const Spec& spec, const Fields& f) {
   const fs::path def_dir = spec.default_dir_override.empty() ? default_dir() : spec.default_dir_override;
   const std::string eff_tmpl = spec.name_template.empty() ? default_template() : spec.name_template;
   if (spec.output.empty()) return expand_in(def_dir, eff_tmpl, f);
-  const std::string raw = spec.output.string();
+  const std::string raw = parse::utf8_from_path(spec.output);
   const bool trailing_sep = !raw.empty() && is_slash(raw.back());
   if (has_tokens(raw)) {
     auto [dir, tail] = split_tokenized_output(raw);
@@ -392,13 +392,14 @@ inline ExpandedPattern plan_pattern(const Spec& spec, const Fields& f) {
   if (trailing_sep || fs::is_directory(spec.output, ec) || (spec.is_batch && !spec.output.has_extension())) {
     std::string dir_str = raw;
     while (dir_str.size() > 1 && is_slash(dir_str.back())) dir_str.pop_back();
-    return expand_in(fs::path(dir_str), eff_tmpl, f);
+    return expand_in(parse::path_from_utf8(dir_str), eff_tmpl, f);
   }
   if (!spec.output.has_extension()) {
-    const std::string pfx = spec.output.filename().string(), ext = (f.frames == 1) ? ".png" : ".mp4";
+    const std::string pfx = parse::utf8_from_path(spec.output.filename()), ext = (f.frames == 1) ? ".png" : ".mp4";
     return {spec.output.parent_path(), pfx + ((!pfx.empty() && is_sep(pfx.back())) ? "" : "_") + "\x01" + ext, ext, k_default_counter_width, true};
   }
-  return {spec.output.parent_path(), spec.output.filename().string(), spec.output.extension().string(), k_default_counter_width, false};
+  return {spec.output.parent_path(), parse::utf8_from_path(spec.output.filename()),
+          parse::utf8_from_path(spec.output.extension()), k_default_counter_width, false};
 }
 
 inline std::string format_counter(std::uint64_t n, int width) {
@@ -424,7 +425,7 @@ inline std::uint64_t scan_next_counter(const fs::path& dir, std::string_view pre
   const std::string want_ext = parse::ascii_lower(exact_ext);
   for (const auto& entry : fs::directory_iterator(scan, ec)) {
     if (ec) break;
-    const std::string name = entry.path().filename().string();
+    const std::string name = parse::utf8_from_path(entry.path().filename());
     if (name.size() <= prefix.size() || !std::string_view(name).starts_with(prefix)) continue;
     std::size_t pos = prefix.size();
     while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9') ++pos;
@@ -464,12 +465,13 @@ inline CreateStatus try_create_exclusive(const fs::path& path) {
 template <class MakeName>
 inline ReservedPath reserve_loop(const fs::path& dir, std::uint64_t start_n, MakeName&& make_name) {
   for (int i = 0; i < k_max_reserve_attempts; ++i) {
-    fs::path cand = dir / make_name(start_n + std::uint64_t(i));
+    fs::path cand = dir / parse::path_from_utf8(make_name(start_n + std::uint64_t(i)));
     const CreateStatus st = try_create_exclusive(cand);
     if (st == CreateStatus::created) return ReservedPath{std::move(cand), true};
-    if (st == CreateStatus::error) throw std::runtime_error("cannot create output file " + cand.string());
+    if (st == CreateStatus::error)
+      throw std::runtime_error("cannot create output file " + parse::utf8_from_path(cand));
   }
-  throw std::runtime_error("exhausted output reservation retries in " + dir.string());
+  throw std::runtime_error("exhausted output reservation retries in " + parse::utf8_from_path(dir));
 }
 
 }
@@ -478,31 +480,32 @@ inline void validate_template(std::string_view tmpl) { detail::validate_tokens(t
 
 inline void validate_output_spec(const fs::path& output, std::string_view name_template) {
   if (!name_template.empty()) detail::validate_tokens(name_template, false);
-  const std::string raw = output.string();
+  const std::string raw = parse::utf8_from_path(output);
   if (!raw.empty() && has_tokens(raw)) detail::validate_tokens(detail::split_tokenized_output(raw).second, true);
 }
 
 inline bool has_explicit_image_ext(const fs::path& output, std::string_view name_template, bool is_batch = false) {
   const std::string eff = name_template.empty() ? default_template() : std::string(name_template);
   if (output.empty()) return detail::is_image_ext(detail::split_media_ext(eff).second);
-  const std::string raw = output.string();
+  const std::string raw = parse::utf8_from_path(output);
   const bool trailing_sep = !raw.empty() && detail::is_slash(raw.back());
   if (has_tokens(raw)) return detail::is_image_ext(detail::split_media_ext(trailing_sep ? std::string_view(eff) : std::string_view(raw)).second);
   std::error_code ec;
   if (trailing_sep || fs::is_directory(output, ec) || (is_batch && !output.has_extension()))
     return detail::is_image_ext(detail::split_media_ext(eff).second);
-  return output.has_extension() && detail::is_image_ext(output.extension().string());
+  return output.has_extension() && detail::is_image_ext(parse::utf8_from_path(output.extension()));
 }
 
 inline fs::path preview(const Spec& spec, const Fields& fields) {
   const detail::ExpandedPattern pat = detail::plan_pattern(spec, fields);
-  if (pat.has_counter) return pat.dir / detail::apply_counter(pat.file_pattern, detail::next_counter_for(pat), pat.counter_width);
-  const fs::path exact = pat.dir / pat.file_pattern;
+  if (pat.has_counter)
+    return pat.dir / parse::path_from_utf8(detail::apply_counter(pat.file_pattern, detail::next_counter_for(pat), pat.counter_width));
+  const fs::path exact = pat.dir / parse::path_from_utf8(pat.file_pattern);
   std::error_code ec;
   if (spec.overwrite || !fs::exists(exact, ec)) return exact;
   const std::string stem = pat.file_pattern.substr(0, pat.file_pattern.size() - pat.ext.size());
   const std::uint64_t n = detail::scan_next_counter(pat.dir, stem + "_", pat.ext);
-  return pat.dir / (stem + "_" + detail::format_counter(n, k_default_counter_width) + pat.ext);
+  return pat.dir / parse::path_from_utf8(stem + "_" + detail::format_counter(n, k_default_counter_width) + pat.ext);
 }
 
 inline ReservedPath reserve(const Spec& spec, const Fields& fields) {
@@ -510,14 +513,16 @@ inline ReservedPath reserve(const Spec& spec, const Fields& fields) {
   if (!pat.dir.empty()) fs::create_directories(pat.dir);
   if (pat.has_counter) {
     const std::uint64_t n = detail::next_counter_for(pat);
-    if (spec.overwrite) return ReservedPath{pat.dir / detail::apply_counter(pat.file_pattern, n, pat.counter_width), false};
+    if (spec.overwrite)
+      return ReservedPath{pat.dir / parse::path_from_utf8(detail::apply_counter(pat.file_pattern, n, pat.counter_width)), false};
     return detail::reserve_loop(pat.dir, n, [&](std::uint64_t k) { return detail::apply_counter(pat.file_pattern, k, pat.counter_width); });
   }
-  fs::path exact = pat.dir / pat.file_pattern;
+  fs::path exact = pat.dir / parse::path_from_utf8(pat.file_pattern);
   if (spec.overwrite) return ReservedPath{std::move(exact), false};
   const detail::CreateStatus first = detail::try_create_exclusive(exact);
   if (first == detail::CreateStatus::created) return ReservedPath{std::move(exact), true};
-  if (first == detail::CreateStatus::error) throw std::runtime_error("cannot create output file " + exact.string());
+  if (first == detail::CreateStatus::error)
+    throw std::runtime_error("cannot create output file " + parse::utf8_from_path(exact));
   const std::string stem = pat.file_pattern.substr(0, pat.file_pattern.size() - pat.ext.size());
   return detail::reserve_loop(pat.dir, detail::scan_next_counter(pat.dir, stem + "_", pat.ext), [&](std::uint64_t k) {
     return stem + "_" + detail::format_counter(k, k_default_counter_width) + pat.ext;

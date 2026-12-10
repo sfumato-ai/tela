@@ -117,10 +117,7 @@ inline std::string resolve_key(bool has_inline, std::string_view inline_key, boo
   }
   if (has_file) {
     if (file_path.empty()) throw std::runtime_error("--api-key-file path must not be empty");
-    std::u8string u8(file_path.size(), u8'\0');
-    for (std::size_t i = 0; i < file_path.size(); ++i)
-      u8[i] = static_cast<char8_t>(static_cast<unsigned char>(file_path[i]));
-    std::string key(parse::trim(read_key_file(std::filesystem::path(u8))));
+    std::string key(parse::trim(read_key_file(parse::path_from_utf8(file_path))));
     if (key.empty()) throw std::runtime_error("--api-key-file is empty");
     if (has_crlf(key)) throw std::runtime_error("--api-key-file must not contain a newline");
     return key;

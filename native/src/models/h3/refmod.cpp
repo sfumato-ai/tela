@@ -573,7 +573,7 @@ Spec parse_spec(std::string_view text) {
   if (tail[0].empty() || tail.size() > 3)
     parse::fail("refmod", text, "wanted <name|path>[:strength[:copies]]");
   Spec spec;
-  spec.path = fs::path(text.substr(0, base_start + tail[0].size()));
+  spec.path = parse::path_from_utf8(text.substr(0, base_start + tail[0].size()));
   if (tail.size() > 1 && !tail[1].empty()) {
     spec.strength = parse::number<float>("refmod", text, tail[1]);
     if (!(spec.strength >= 0.0f && spec.strength <= 1.0f))
@@ -590,9 +590,9 @@ Spec parse_spec(std::string_view text) {
 fs::path resolve_path(std::string_view spec, std::span<const parse::ModelRoot> roots) {
   if (spec.empty()) fail("refmod path is empty");
   if (spec == "." || spec == "..") fail("invalid refmod path '" + std::string(spec) + "'");
-  const fs::path p(spec);
+  const fs::path p = parse::path_from_utf8(spec);
   if (!parse::is_bare_filename(p)) return parse::resolve_model(p, "refmods", roots, "refmod");
-  return parse::resolve_model(fs::path(ensure_safetensors_ext(spec)), "refmods", roots, "refmod");
+  return parse::resolve_model(parse::path_from_utf8(ensure_safetensors_ext(spec)), "refmods", roots, "refmod");
 }
 
 fs::path resolve_path(std::string_view spec, const fs::path& explicit_models_dir) {
@@ -602,7 +602,7 @@ fs::path resolve_path(std::string_view spec, const fs::path& explicit_models_dir
 
 fs::path resolve_save_path(std::string_view out_spec, const fs::path& explicit_models_dir) {
   if (out_spec.empty()) fail("output path or name is empty");
-  const fs::path p(out_spec);
+  const fs::path p = parse::path_from_utf8(out_spec);
   const bool drive_rel = (parse::has_drive_prefix(out_spec) &&
                           (out_spec.size() == 2 || (out_spec[2] != '/' && out_spec[2] != '\\'))) ||
                          (p.has_root_name() && !p.is_absolute());
@@ -611,9 +611,9 @@ fs::path resolve_save_path(std::string_view out_spec, const fs::path& explicit_m
   if (parse::is_bare_filename(p)) {
     const fs::path dir = parse::writable_models_dir(explicit_models_dir);
     if (dir.empty()) fail("cannot resolve $TELA_MODELS/refmods/ for bare name '" + std::string(out_spec) + "'");
-    return dir / "refmods" / ensure_safetensors_ext(out_spec);
+    return dir / "refmods" / parse::path_from_utf8(ensure_safetensors_ext(out_spec));
   }
-  return p.has_extension() ? p : fs::path(ensure_safetensors_ext(out_spec));
+  return p.has_extension() ? p : parse::path_from_utf8(ensure_safetensors_ext(out_spec));
 }
 
 std::vector<Item> load(const fs::path& path, ComponentFilter filter) {

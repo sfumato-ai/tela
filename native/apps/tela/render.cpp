@@ -494,11 +494,11 @@ std::string asset_stem(std::string_view spec) {
   const std::size_t sep = spec.find_last_of("/\\");
   const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;
   const std::size_t colon = spec.find(':', base_start);
-  return fs::path(spec.substr(0, colon)).stem().string();
+  return parse::utf8_from_path(parse::path_from_utf8(spec.substr(0, colon)).stem());
 }
 
 void run_request(const RenderCli& cli) {
-  const Safetensors request(cli.request);
+  const Safetensors request(parse::path_from_utf8(cli.request));
   const auto scalar = [&](const char* name) { return *reinterpret_cast<const std::int32_t*>(request.at(name).data); };
   std::unique_ptr<PreviewHud> open_hud;
   if (is_preview_enabled(requested_preview_mode(cli.spec.options), 2))

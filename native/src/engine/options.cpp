@@ -47,7 +47,7 @@ void apply_lora(Options& opts, std::string_view key, std::string_view value, boo
     opts.extra.push_back("lora=" + std::string(value));
     return;
   }
-  lora::File file{.path = std::filesystem::path(path_sv), .strength = strength};
+  lora::File file{.path = parse::path_from_utf8(path_sv), .strength = strength};
   if (tail.size() > 2) file.apply = named(key, value, lora::apply_names, tail[2]);
   if (!has_loras) {
     opts.loras.clear();
@@ -132,7 +132,7 @@ void apply_pair(Options& opts, std::string_view pair, bool& has_loras) {
 
 std::vector<std::pair<int, std::string>> read_preset_lines(std::string_view value) {
   const std::filesystem::path resolved = find_preset(value, os::executable_dir());
-  std::ifstream file{resolved.empty() ? std::filesystem::path(value) : resolved};
+  std::ifstream file{resolved.empty() ? parse::path_from_utf8(value) : resolved};
   if (!file) fail("preset", value, "cannot read the file");
   std::vector<std::pair<int, std::string>> out;
   std::string text;
@@ -322,10 +322,10 @@ std::filesystem::path find_preset(std::string_view name, const std::filesystem::
   namespace fs = std::filesystem;
   if (name.empty()) return {};
   std::error_code ec;
-  const fs::path literal(name);
+  const fs::path literal = parse::path_from_utf8(name);
   if (fs::is_regular_file(literal, ec)) return fs::weakly_canonical(literal, ec);
   if (name.find('/') != std::string_view::npos || name.find('\\') != std::string_view::npos) return {};
-  const std::string file = name.ends_with(".txt") ? std::string(name) : std::string(name) + ".txt";
+  const fs::path file = parse::path_from_utf8(name.ends_with(".txt") ? std::string(name) : std::string(name) + ".txt");
   std::vector<fs::path> candidates;
   if (!exe_dir.empty()) {
     for (const char* rel : {"../presets", "presets", "../../presets", "../../native/presets"})
@@ -334,7 +334,7 @@ std::filesystem::path find_preset(std::string_view name, const std::filesystem::
   candidates.push_back(fs::path("native/presets") / file);
   candidates.push_back(fs::path("presets") / file);
 #ifdef H3_ASSETS_DIR
-  candidates.push_back(fs::path(H3_ASSETS_DIR) / "../presets" / file);
+  candidates.push_back(parse::path_from_utf8(H3_ASSETS_DIR) / "../presets" / file);
 #endif
   for (const fs::path& p : candidates) {
     if (fs::is_regular_file(p, ec)) return fs::weakly_canonical(p, ec);

@@ -514,7 +514,7 @@ class H3Pipeline final : public engine::Pipeline {
       perf::Range nvtx_encode("encode");
       if (s.eff.request) {
         s.request = engine::request::read(s.eff.request);
-        s.name = fs::path(s.eff.request).parent_path().filename().string();
+        s.name = parse::utf8_from_path(parse::path_from_utf8(s.eff.request).parent_path().filename());
       } else {
         models::h3::resolve_inputs(options_, model_, s);
         engine::Codecs& codecs = ensure_codecs(stream);

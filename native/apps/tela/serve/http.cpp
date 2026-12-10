@@ -335,13 +335,17 @@ int serve(const ServeConfig& cfg) {
         st.engine = eng;
         st.live_engine.store(eng, std::memory_order_release);
         st.policy.startup_family = init_spec.family ? init_spec.family : "";
-        st.policy.startup_checkpoint = engine::resolved_checkpoint(st.engine).string();
+        st.policy.startup_checkpoint = parse::utf8_from_path(engine::resolved_checkpoint(st.engine));
         st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
       }
-      const std::string loaded_name = !st.policy.startup_checkpoint.empty() ? fs::path(st.policy.startup_checkpoint).filename().string()
-                                                                           : engine::render_meta(eng).model;
+      const std::string loaded_name =
+          !st.policy.startup_checkpoint.empty()
+              ? parse::utf8_from_path(parse::path_from_utf8(st.policy.startup_checkpoint).filename())
+              : engine::render_meta(eng).model;
       engine::ModelSpec sp{};
-      if (!st.policy.startup_checkpoint.empty()) { if (auto p = probe_cached(st.policy.startup_checkpoint)) sp = p->spec; }
+      if (!st.policy.startup_checkpoint.empty()) {
+        if (auto p = probe_cached(parse::path_from_utf8(st.policy.startup_checkpoint))) sp = p->spec;
+      }
       else sp = {init_spec.family ? init_spec.family : "", 0, 16, init_spec.latent_c, init_spec.fps, init_spec.fps > 0.f, false};
       {
         std::lock_guard<std::mutex> rlk(st.render_mu);

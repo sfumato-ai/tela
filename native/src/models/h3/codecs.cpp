@@ -79,7 +79,7 @@ fs::path find_tokenizer(const CodecPaths& paths) {
   if (!paths.has_explicit_models && !paths.models.empty())
     candidates.push_back(paths.models / "text_encoders" / "qwen2-tokenizer");
 #ifdef H3_ASSETS_DIR
-  candidates.push_back(fs::path(H3_ASSETS_DIR) / "qwen2-tokenizer");
+  candidates.push_back(parse::path_from_utf8(H3_ASSETS_DIR) / "qwen2-tokenizer");
 #endif
   for (const fs::path& candidate : candidates)
     if (is_tokenizer_dir(candidate)) return candidate;

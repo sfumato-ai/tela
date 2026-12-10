@@ -408,6 +408,34 @@ void test_read_cached_and_atomic_replace() {
   fs::remove(tmp, ec);
 }
 
+void test_utf8_env_and_paths() {
+  const std::string samples[] = {
+      "\xE8\xBD\xAF\xE4\xBB\xB6_\xE6\xA8\xA1\xE5\x9E\x8B.safetensors",
+      "\xD0\xBC\xD0\xBE\xD0\xB4\xD0\xB5\xD0\xBB\xD1\x8C_\xD1\x82\xD0\xB5\xD1\x81\xD1\x82.safetensors",
+      "caf\xC3\xA9_r\xC3\xA9sum\xC3\xA9_\xF0\x9F\x8E\xAC.png",
+  };
+  check::EnvGuard guard("TELA_UTF8_ROUNDTRIP_TEST");
+  for (const std::string& sample : samples) {
+    os::set_env("TELA_UTF8_ROUNDTRIP_TEST", sample.c_str());
+    require(os::env_var("TELA_UTF8_ROUNDTRIP_TEST") == sample, "env_var round-trips UTF-8 value");
+
+    const fs::path p = h3::parse::path_from_utf8(sample);
+    require(h3::parse::utf8_from_path(p) == sample, "path_from_utf8/utf8_from_path round-trip");
+    require(h3::parse::is_bare_filename(p), "is_bare_filename accepts UTF-8 bare filename");
+
+    const std::string nested = "\xE6\xA8\xA1\xE5\x9E\x8B/" + sample;
+    const fs::path nested_p = h3::parse::path_from_utf8(nested);
+    require(h3::parse::utf8_from_path(nested_p) == nested, "nested UTF-8 path round-trip");
+    require(!h3::parse::is_bare_filename(nested_p), "is_bare_filename rejects nested UTF-8 path");
+  }
+  os::unset_env("TELA_UTF8_ROUNDTRIP_TEST");
+  require(os::env_var("TELA_UTF8_ROUNDTRIP_TEST").empty(), "unset_env clears UTF-8 var");
+
+  const fs::path expanded = h3::parse::expand_env_path("~/\xE6\xA8\xA1\xE5\x9E\x8B/\xD1\x82\xD0\xB5\xD1\x81\xD1\x82");
+  require(expanded == (os::home_dir() / h3::parse::path_from_utf8("\xE6\xA8\xA1\xE5\x9E\x8B/\xD1\x82\xD0\xB5\xD1\x81\xD1\x82")),
+          "expand_env_path preserves UTF-8 segments");
+}
+
 void test_paths_env_tty(int argc, char** argv) {
   os::init_console_utf8();
   const std::vector<std::string> cli_args = os::command_line_args(argc, argv);
@@ -676,6 +704,7 @@ int main(int argc, char** argv) {
     test_host_memory();
     test_reserved_host_va();
     test_read_cached_and_atomic_replace();
+    test_utf8_env_and_paths();
     test_paths_env_tty(argc, argv);
     test_subprocess();
     test_async_prefaulter();

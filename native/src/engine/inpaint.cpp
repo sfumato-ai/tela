@@ -169,7 +169,7 @@ MaskSpec parse_mask_spec(std::string_view key, std::string_view value) {
   }
   if (parts[0].empty()) parse::fail(key, value, "wanted path[:invert|:grow=<px>|:feather=<px>]");
   MaskSpec spec;
-  spec.path = std::filesystem::path(value.substr(0, base_start + parts[0].size()));
+  spec.path = parse::path_from_utf8(value.substr(0, base_start + parts[0].size()));
   for (std::size_t i = 1; i < parts.size(); ++i) {
     const std::string_view mod = parts[i];
     if (mod.empty()) continue;

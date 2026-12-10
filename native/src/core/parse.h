@@ -171,9 +171,43 @@ inline T positive(std::string_view key, std::string_view value, std::string_view
   return parsed;
 }
 
+inline std::size_t utf8_char_len(std::string_view s, std::size_t i) noexcept {
+  const auto b0 = static_cast<unsigned char>(s[i]);
+  if (b0 < 0x80u) return 1;
+  const std::size_t len = (b0 >= 0xC2u && b0 <= 0xDFu) ? 2 : (b0 >= 0xE0u && b0 <= 0xEFu) ? 3
+                                                           : (b0 >= 0xF0u && b0 <= 0xF4u) ? 4 : 0;
+  if (len == 0 || i + len > s.size()) return 0;
+  for (std::size_t k = 1; k < len; ++k) {
+    if ((static_cast<unsigned char>(s[i + k]) & 0xC0u) != 0x80u) return 0;
+  }
+  const auto b1 = static_cast<unsigned char>(s[i + 1]);
+  if ((b0 == 0xE0u && b1 < 0xA0u) || (b0 == 0xEDu && b1 >= 0xA0u) ||
+      (b0 == 0xF0u && b1 < 0x90u) || (b0 == 0xF4u && b1 >= 0x90u))
+    return 0;
+  return len;
+}
+
+inline bool is_valid_utf8(std::string_view s) noexcept {
+  for (std::size_t i = 0; i < s.size();) {
+    const std::size_t n = utf8_char_len(s, i);
+    if (n == 0) return false;
+    i += n;
+  }
+  return true;
+}
+
+inline std::filesystem::path path_from_utf8(std::string_view s) {
+  return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+
+inline std::string utf8_from_path(const std::filesystem::path& p) {
+  const std::u8string u8 = p.u8string();
+  return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
 inline void set_path(std::filesystem::path& target, std::string_view key, std::string_view value) {
   if (value.empty()) fail(key, value, "is empty");
-  target = value;
+  target = path_from_utf8(value);
 }
 
 inline void set_opt_path(std::filesystem::path& target, std::string_view key, std::string_view value) {
@@ -261,13 +295,9 @@ inline bool has_drive_prefix(std::string_view s) noexcept {
   return s.size() >= 2 && std::isalpha(static_cast<unsigned char>(s[0])) != 0 && s[1] == ':';
 }
 
-inline std::filesystem::path path_from_utf8(std::string_view s) {
-  return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(s.data()), s.size()));
-}
-
 inline bool is_bare_filename(const std::filesystem::path& p) {
   if (p.empty() || p.is_absolute() || p.has_parent_path() || p.has_root_name()) return false;
-  const std::string s = p.string();
+  const std::string s = utf8_from_path(p);
   return s != "." && s != ".." && s.find('\\') == std::string::npos && !has_drive_prefix(s);
 }
 
@@ -290,9 +320,9 @@ inline std::filesystem::path expand_env_path(std::string_view raw) {
   if (s == "~") return os::home_dir();
   if (s.size() >= 2 && s[0] == '~' && (s[1] == '/' || s[1] == '\\')) {
     if (const std::filesystem::path home = os::home_dir(); !home.empty())
-      return home / std::filesystem::path(s.substr(2));
+      return home / path_from_utf8(s.substr(2));
   }
-  return std::filesystem::path(s);
+  return path_from_utf8(s);
 }
 
 inline std::filesystem::path normalize_comfy_models(const std::filesystem::path& p) {
@@ -346,40 +376,43 @@ inline std::filesystem::path resolve_model(const std::filesystem::path& spec, st
                                            bool required = true) {
   namespace fs = std::filesystem;
   if (spec.empty() || !is_bare_filename(spec)) {
-    if (!spec.empty()) log("model", std::string(role) + "=" + spec.string() + " [path]");
+    if (!spec.empty()) log("model", std::string(role) + "=" + utf8_from_path(spec) + " [path]");
     return spec;
   }
   std::error_code ec;
   fs::path hit;
   const char* hit_src = nullptr;
   std::string shadows, tried;
+  const fs::path sub = path_from_utf8(folder);
   for (const ModelRoot& r : roots) {
-    const fs::path cand = r.dir / folder / spec;
+    const fs::path cand = r.dir / sub / spec;
     if (fs::exists(cand, ec) && !ec) {
       if (hit.empty()) { hit = cand; hit_src = r.source; }
-      else { if (!shadows.empty()) shadows += ", "; shadows += cand.string(); }
+      else { if (!shadows.empty()) shadows += ", "; shadows += utf8_from_path(cand); }
     } else {
       if (!tried.empty()) tried += ", ";
-      tried += cand.string() + " [" + r.source + "]";
+      tried += utf8_from_path(cand) + " [" + r.source + "]";
     }
   }
   if (!hit.empty()) {
-    log("model", std::string(role) + "=" + hit.string() + " [" + hit_src + "]" +
+    log("model", std::string(role) + "=" + utf8_from_path(hit) + " [" + hit_src + "]" +
                      (shadows.empty() ? "" : " (shadows " + shadows + ")"));
     return hit;
   }
-  if (!required) return roots.empty() ? spec : roots.front().dir / folder / spec;
-  throw std::runtime_error(std::string(role) + " '" + spec.string() + "' not found" +
+  if (!required) return roots.empty() ? spec : roots.front().dir / sub / spec;
+  throw std::runtime_error(std::string(role) + " '" + utf8_from_path(spec) + "' not found" +
                            (tried.empty() ? " (set TELA_MODELS or pass --models)" : " (searched: " + tried + ")"));
 }
 
 inline std::filesystem::path find_first_file(std::span<const ModelRoot> roots, std::string_view folder,
                                              std::span<const std::string_view> names) {
   std::error_code ec;
+  const std::filesystem::path sub = path_from_utf8(folder);
   for (const std::string_view name : names) {
+    const std::filesystem::path leaf = path_from_utf8(name);
     for (const ModelRoot& rt : roots) {
       if (rt.dir.empty()) continue;
-      const std::filesystem::path cand = rt.dir / folder / name;
+      const std::filesystem::path cand = rt.dir / sub / leaf;
       if (std::filesystem::is_regular_file(cand, ec) && !ec) return cand;
     }
   }
@@ -395,13 +428,13 @@ inline std::filesystem::path resolve_models_dir(const std::filesystem::path& exp
 
 inline std::filesystem::path default_cache_dir() {
   namespace fs = std::filesystem;
-  if (const std::string env = os::env_var("TELA_CACHE"); !env.empty()) return fs::path(env);
+  if (const std::string env = os::env_var("TELA_CACHE"); !env.empty()) return path_from_utf8(env);
   if (const fs::path home = os::home_dir(); !home.empty()) return home / ".cache" / "h3";
   return fs::temp_directory_path() / "h3";
 }
 
 inline std::filesystem::path default_spill_dir() {
-  if (const std::string env = os::env_var("TELA_SPILL_DIR"); !env.empty()) return std::filesystem::path(env);
+  if (const std::string env = os::env_var("TELA_SPILL_DIR"); !env.empty()) return path_from_utf8(env);
   return default_cache_dir() / "spill";
 }
 

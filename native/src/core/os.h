@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace h3::os {
@@ -242,6 +243,7 @@ void* load_symbol(void* lib, const char* name) noexcept;
 
 bool is_tty(int fd) noexcept;
 void init_console_utf8() noexcept;
+std::string system_acp_to_utf8(std::string_view raw) noexcept;
 std::vector<std::string> command_line_args(int argc, char** argv);
 std::filesystem::path executable_dir();
 std::filesystem::path home_dir();

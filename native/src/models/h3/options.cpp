@@ -193,7 +193,7 @@ void apply_ref_lora(Options& options, std::string_view key, std::string_view val
   const std::vector<std::string_view> tail = split(value.substr(base_start), ':');
   if (tail[0].empty() || tail.size() != 3 || ascii_lower(tail[2]) != "ref")
     fail(key, value, "wanted file[:strength[:fold|branch|ref]]");
-  options.codec_opsd.lora = std::filesystem::path(value.substr(0, base_start + tail[0].size()));
+  options.codec_opsd.lora = parse::path_from_utf8(value.substr(0, base_start + tail[0].size()));
   options.codec_opsd.lora_strength = !tail[1].empty() ? number<float>(key, value, tail[1]) : 1.f;
 }
 
@@ -518,7 +518,7 @@ std::filesystem::path find_default_text_encoder(std::span<const parse::ModelRoot
   const auto order = prefer_nvfp4 ? std::span<const std::string_view>(k_blackwell_order)
                                   : std::span<const std::string_view>(k_fallback_order);
   const auto hit = parse::find_first_file(roots, "text_encoders", order);
-  return hit.empty() ? std::filesystem::path(k_text_int8_file) : hit;
+  return hit.empty() ? parse::path_from_utf8(k_text_int8_file) : hit;
 }
 
 text_encoder::WeightPrecision resolve_text_precision(const Options& options, bool has_fp4) {

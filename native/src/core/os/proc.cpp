@@ -56,7 +56,7 @@ void ignore_sigpipe_once() noexcept {
   std::call_once(once, [] { std::signal(SIGPIPE, SIG_IGN); });
 }
 #else
-std::wstring utf8_to_wide(const std::string& s) {
+std::wstring utf8_to_wide(std::string_view s) {
   if (s.empty()) return {};
   const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
   if (n <= 0) throw std::runtime_error("os: MultiByteToWideChar failed");
@@ -72,6 +72,21 @@ std::string wide_to_utf8(std::wstring_view s) {
   std::string out(static_cast<std::size_t>(n), '\0');
   WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n, nullptr, nullptr);
   return out;
+}
+
+std::wstring win_env_wide(const wchar_t* name) {
+  DWORD cap = GetEnvironmentVariableW(name, nullptr, 0);
+  while (cap > 0) {
+    std::wstring out(static_cast<std::size_t>(cap), L'\0');
+    const DWORD got = GetEnvironmentVariableW(name, out.data(), cap);
+    if (got == 0) return {};
+    if (got < cap) {
+      out.resize(got);
+      return out;
+    }
+    cap = got;
+  }
+  return {};
 }
 
 std::wstring quote_win_arg(const std::wstring& arg) {
@@ -304,14 +319,14 @@ const char* cuda_driver_library_name() noexcept {
 
 void* load_nvml_library() noexcept {
 #ifdef _WIN32
-  if (void* lib = load_library("nvml.dll")) return lib;
-  char pf[384] = {};
-  const DWORD pf_len = GetEnvironmentVariableA("ProgramFiles", pf, DWORD(sizeof(pf)));
-  if (pf_len > 0 && pf_len < sizeof(pf)) {
-    char path[512] = {};
-    const int n = std::snprintf(path, sizeof(path), "%s\\NVIDIA Corporation\\NVSMI\\nvml.dll", pf);
-    if (n > 0 && std::size_t(n) < sizeof(path)) return load_library(path);
-  }
+  if (HMODULE lib = LoadLibraryW(L"nvml.dll")) return static_cast<void*>(lib);
+  try {
+    const std::wstring pf = win_env_wide(L"ProgramFiles");
+    if (!pf.empty()) {
+      const std::wstring path = pf + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll";
+      return static_cast<void*>(LoadLibraryW(path.c_str()));
+    }
+  } catch (...) {}
 #endif
   return nullptr;
 }
@@ -319,7 +334,11 @@ void* load_nvml_library() noexcept {
 void* load_library(const char* name) noexcept {
   if (!name || !*name) return nullptr;
 #ifdef _WIN32
-  return static_cast<void*>(LoadLibraryA(name));
+  try {
+    return static_cast<void*>(LoadLibraryW(utf8_to_wide(name).c_str()));
+  } catch (...) {
+    return nullptr;
+  }
 #else
   return ::dlopen(name, RTLD_LAZY | RTLD_LOCAL);
 #endif
@@ -331,6 +350,40 @@ void* load_symbol(void* lib, const char* name) noexcept {
   return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(lib), name));
 #else
   return ::dlsym(lib, name);
+#endif
+}
+
+std::string system_acp_to_utf8(std::string_view raw) noexcept {
+#ifdef _WIN32
+  if (raw.empty() || raw.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return {};
+  try {
+    // Win32 UTF-8 manifest overrides GetACP()/CP_ACP to 65001; query the OS system default ACP directly.
+    DWORD acp = 0;
+    if (GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
+                        reinterpret_cast<LPWSTR>(&acp), static_cast<int>(sizeof(acp) / sizeof(wchar_t))) == 0 ||
+        acp == 0 || acp == CP_UTF8) {
+      return {};
+    }
+    const UINT cp = static_cast<UINT>(acp);
+    const int wn =
+        MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    if (wn <= 0) return {};
+    std::wstring wide(static_cast<std::size_t>(wn), L'\0');
+    if (MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, raw.data(), static_cast<int>(raw.size()), wide.data(), wn) <= 0)
+      return {};
+    const int un =
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), wn, nullptr, 0, nullptr, nullptr);
+    if (un <= 0) return {};
+    std::string out(static_cast<std::size_t>(un), '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), wn, out.data(), un, nullptr, nullptr) <= 0)
+      return {};
+    return out;
+  } catch (...) {
+    return {};
+  }
+#else
+  (void)raw;
+  return {};
 #endif
 }
 
@@ -382,8 +435,9 @@ fs::path executable_dir() {
 
 fs::path home_dir() {
 #ifdef _WIN32
-  if (const std::string p = env_var("USERPROFILE"); !p.empty()) return fs::path(p);
-  const std::string drive = env_var("HOMEDRIVE"), path = env_var("HOMEPATH");
+  if (const std::wstring p = win_env_wide(L"USERPROFILE"); !p.empty()) return fs::path(p);
+  const std::wstring drive = win_env_wide(L"HOMEDRIVE");
+  const std::wstring path = win_env_wide(L"HOMEPATH");
   if (!drive.empty() && !path.empty()) return fs::path(drive + path);
   return {};
 #else
@@ -395,12 +449,15 @@ fs::path home_dir() {
 std::string env_var(const char* name) {
   if (!name || !*name) return {};
 #ifdef _WIN32
-  char* buf = nullptr;
+  const std::wstring wname = utf8_to_wide(name);
+  wchar_t* buf = nullptr;
   std::size_t len = 0;
-  if (_dupenv_s(&buf, &len, name) != 0 || !buf) return {};
-  std::string out(buf);
-  std::free(buf);
-  return out;
+  if (_wdupenv_s(&buf, &len, wname.c_str()) != 0 || !buf) return {};
+  struct FreeGuard {
+    wchar_t* ptr = nullptr;
+    ~FreeGuard() noexcept { std::free(ptr); }
+  } guard{buf};
+  return wide_to_utf8(guard.ptr);
 #else
   const char* val = std::getenv(name);
   return val ? std::string(val) : std::string{};
@@ -410,7 +467,9 @@ std::string env_var(const char* name) {
 void set_env(const char* name, const char* value) {
   if (!name || !*name) return;
 #ifdef _WIN32
-  _putenv_s(name, value ? value : "");
+  const std::wstring wname = utf8_to_wide(name);
+  const std::wstring wval = value ? utf8_to_wide(value) : std::wstring{};
+  _wputenv_s(wname.c_str(), wval.c_str());
 #else
   if (value) ::setenv(name, value, 1);
   else ::unsetenv(name);
@@ -420,7 +479,8 @@ void set_env(const char* name, const char* value) {
 void unset_env(const char* name) {
   if (!name || !*name) return;
 #ifdef _WIN32
-  _putenv_s(name, "");
+  const std::wstring wname = utf8_to_wide(name);
+  _wputenv_s(wname.c_str(), L"");
 #else
   ::unsetenv(name);
 #endif

@@ -3,6 +3,7 @@
 #include "core/cast.cuh"
 #include "core/check.h"
 #include "core/os.h"
+#include "core/parse.h"
 
 #include <nlohmann/json.hpp>
 
@@ -125,7 +126,7 @@ bool is_checkpoint_filename(std::string_view fname) noexcept {
 
 bool is_safe_relative_shard(const std::string& name) {
   if (name.empty() || !name.ends_with(k_safetensors_suffix)) return false;
-  const fs::path p(name);
+  const fs::path p = parse::path_from_utf8(name);
   if (p.is_absolute() || p.has_root_name() || p.has_root_directory()) return false;
   for (const auto& part : p) {
     if (part == "..") return false;
@@ -317,9 +318,10 @@ void Safetensors::load_index(const std::filesystem::path& index_path, std::strin
 
   const fs::path dir = index_path.parent_path();
   maps_.reserve(shard_files.size());
-  for (const std::string& name : shard_files) maps_.push_back(std::make_unique<os::MappedFile>(dir / name));
+  for (const std::string& name : shard_files)
+    maps_.push_back(std::make_unique<os::MappedFile>(dir / parse::path_from_utf8(name)));
   for (std::size_t i = 0; i < shard_files.size(); ++i)
-    load_shard(dir / shard_files[i], static_cast<std::uint16_t>(i), key_prefix);
+    load_shard(dir / parse::path_from_utf8(shard_files[i]), static_cast<std::uint16_t>(i), key_prefix);
 
   for (const auto& [tensor_name, shard_val] : weight_map.items()) {
     if (!key_prefix.empty() && !tensor_name.starts_with(key_prefix)) continue;

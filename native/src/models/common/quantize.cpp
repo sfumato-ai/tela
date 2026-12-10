@@ -56,7 +56,7 @@ std::optional<std::filesystem::path> probe_act_scales_file(std::string_view file
     for (const char* rel : {"assets", "../assets", "../../assets", "../../../assets"}) check(exe_dir / rel);
   }
 #ifdef H3_ASSETS_DIR
-  check(std::filesystem::path(H3_ASSETS_DIR));
+  check(parse::path_from_utf8(H3_ASSETS_DIR));
 #endif
   check(extra_dir);
   check("native/assets");

@@ -58,12 +58,13 @@ std::string find_codec_ffmpeg(const fs::path& override_path) {
     return override_path.string();
   }
   if (const std::string env = os::env_var("H3_CODEC_FFMPEG"); !env.empty()) {
-    if (!usable(env)) throw std::runtime_error("codecopsd: H3_CODEC_FFMPEG not executable: " + env);
+    if (!usable(parse::path_from_utf8(env)))
+      throw std::runtime_error("codecopsd: H3_CODEC_FFMPEG not executable: " + env);
     return env;
   }
   if (const std::string data = os::env_var("H3_DATA"); !data.empty()) {
-    const fs::path cand = fs::path(data) / "tools/ffmpeg-7.0.2";
-    if (usable(cand)) return cand.string();
+    const fs::path cand = parse::path_from_utf8(data) / "tools/ffmpeg-7.0.2";
+    if (usable(cand)) return parse::utf8_from_path(cand);
   }
   if (const fs::path dir = os::executable_dir(); !dir.empty()) {
     for (const char* rel : {"tools/ffmpeg-7.0.2", "../tools/ffmpeg-7.0.2", "../../tools/ffmpeg-7.0.2"}) {
@@ -90,7 +91,7 @@ fs::path make_temp_mp4() {
   static std::atomic<std::uint64_t> counter{0};
   std::error_code ec;
   const std::string tmp = os::env_var("TMPDIR");
-  const fs::path dir = !tmp.empty() ? fs::path(tmp) : fs::temp_directory_path(ec);
+  const fs::path dir = !tmp.empty() ? parse::path_from_utf8(tmp) : fs::temp_directory_path(ec);
   fs::create_directories(dir, ec);
   return dir / ("h3_codecopsd_" + std::to_string(os::process_id()) + "_" + std::to_string(++counter) + ".mp4");
 }

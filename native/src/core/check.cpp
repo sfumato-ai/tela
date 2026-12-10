@@ -6,7 +6,6 @@
 #include <array>
 #include <charconv>
 #include <cstdio>
-#include <filesystem>
 #include <format>
 #include <fstream>
 #include <sstream>
@@ -70,12 +69,20 @@ std::vector<std::string> run_lines(const std::string& cmd) {
   return lines;
 }
 
-std::string short_path(std::string_view raw) {
-  raw = trim(raw);
-  if (raw.empty()) return "?";
-  const std::filesystem::path p(raw);
-  const std::string base = p.filename().string();
-  return base.empty() ? std::string(raw) : base;
+std::string sanitize_utf8(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (std::size_t i = 0; i < s.size();) {
+    const std::size_t n = parse::utf8_char_len(s, i);
+    if (n > 0) {
+      out.append(s.substr(i, n));
+      i += n;
+    } else {
+      out.push_back('?');
+      ++i;
+    }
+  }
+  return out;
 }
 
 bool is_interpreter(std::string_view name) {
@@ -84,7 +91,7 @@ bool is_interpreter(std::string_view name) {
 }
 
 std::string readable_process_name(std::uint64_t pid, std::string_view fallback) {
-  std::string name = short_path(fallback);
+  std::string name = short_process_name(fallback);
 #if !defined(_WIN32) && !defined(__APPLE__)
   std::ifstream in("/proc/" + std::to_string(pid) + "/cmdline", std::ios::binary);
   if (in.is_open()) {
@@ -100,17 +107,21 @@ std::string readable_process_name(std::uint64_t pid, std::string_view fallback) 
     }
     if (!args.empty()) {
       std::size_t idx = 0;
-      if (is_interpreter(short_path(args[0])) && args.size() > 1) {
+      if (is_interpreter(short_process_name(args[0])) && args.size() > 1) {
         idx = 1;
         while (idx + 1 < args.size() && (args[idx] == "-m" || args[idx] == "-u" || args[idx].starts_with("-"))) ++idx;
       }
-      name = short_path(args[idx]);
+      name = short_process_name(args[idx]);
       if (idx + 1 < args.size() && !args[idx + 1].starts_with("-") && args[idx + 1].size() <= 20)
-        name += " " + short_path(args[idx + 1]);
+        name += " " + short_process_name(args[idx + 1]);
     }
   }
 #endif
-  if (name.size() > k_max_proc_name) name = name.substr(0, k_max_proc_name - 1) + "~";
+  if (name.size() > k_max_proc_name) {
+    std::size_t cut = k_max_proc_name - 1;
+    while (cut > 0 && (static_cast<unsigned char>(name[cut]) & 0xC0u) == 0x80u) --cut;
+    name = name.substr(0, cut) + "~";
+  }
   return name;
 }
 
@@ -143,40 +154,7 @@ bool bus_id_matches(std::string_view cuda_bus, std::string_view smi_bus) {
   return a == b || b.ends_with(a) || a.ends_with(b);
 }
 
-GpuVramSnapshot query_vram(int device) {
-  GpuVramSnapshot snap;
-  snap.device = device;
-  char bus_buf[64] = {};
-  std::string cuda_bus;
-  if (cudaDeviceGetPCIBusId(bus_buf, sizeof(bus_buf), device) == cudaSuccess) cuda_bus = bus_buf;
-  else (void)cudaGetLastError();
-
-  const int phys_fallback = visible_gpu_index(device);
-  int matched_phys = -1;
-  std::string matched_uuid;
-  const std::string gpu_cmd =
-      std::string("nvidia-smi --query-gpu=index,pci.bus_id,uuid,name,memory.used,memory.free,memory.total "
-                  "--format=csv,noheader,nounits") +
-      k_null_err;
-  for (const std::string& line : run_lines(gpu_cmd)) {
-    const auto f = split_csv(line);
-    if (f.size() < 7) continue;
-    std::uint64_t idx = 0, used = 0, free = 0, total = 0;
-    if (!parse_u64(f[0], idx)) continue;
-    const bool match = !cuda_bus.empty() ? bus_id_matches(cuda_bus, f[1]) : (int(idx) == phys_fallback);
-    if (!match) continue;
-    matched_phys = int(idx);
-    matched_uuid = std::string(f[2]);
-    snap.name = parse::clean_gpu_name(f[3]);
-    (void)parse_u64(f[4], used);
-    (void)parse_u64(f[5], free);
-    (void)parse_u64(f[6], total);
-    snap.used_mib = used;
-    snap.free_mib = free;
-    snap.total_mib = total;
-    break;
-  }
-
+void query_vram_processes(int matched_phys, std::string_view matched_uuid, GpuVramSnapshot& snap) {
   std::unordered_map<std::uint64_t, GpuProcess> by_pid;
   if (!matched_uuid.empty()) {
     const std::string apps_cmd =
@@ -226,9 +204,72 @@ GpuVramSnapshot query_vram(int device) {
   std::sort(snap.processes.begin(), snap.processes.end(), [](const GpuProcess& a, const GpuProcess& b) {
     return a.used_mib != b.used_mib ? a.used_mib > b.used_mib : a.pid < b.pid;
   });
+}
+
+GpuVramSnapshot query_vram(int device, bool include_processes = true) noexcept {
+  GpuVramSnapshot snap;
+  snap.device = device;
+  try {
+    char bus_buf[64] = {};
+    std::string cuda_bus;
+    if (cudaDeviceGetPCIBusId(bus_buf, sizeof(bus_buf), device) == cudaSuccess) cuda_bus = bus_buf;
+    else (void)cudaGetLastError();
+
+    const int phys_fallback = visible_gpu_index(device);
+    int matched_phys = -1;
+    std::string matched_uuid;
+    const std::string gpu_cmd =
+        std::string("nvidia-smi --query-gpu=index,pci.bus_id,uuid,name,memory.used,memory.free,memory.total "
+                    "--format=csv,noheader,nounits") +
+        k_null_err;
+    for (const std::string& line : run_lines(gpu_cmd)) {
+      const auto f = split_csv(line);
+      if (f.size() < 7) continue;
+      std::uint64_t idx = 0, used = 0, free = 0, total = 0;
+      if (!parse_u64(f[0], idx)) continue;
+      const bool match = !cuda_bus.empty() ? bus_id_matches(cuda_bus, f[1]) : (int(idx) == phys_fallback);
+      if (!match) continue;
+      matched_phys = int(idx);
+      matched_uuid = std::string(f[2]);
+      snap.name = parse::clean_gpu_name(f[3]);
+      (void)parse_u64(f[4], used);
+      (void)parse_u64(f[5], free);
+      (void)parse_u64(f[6], total);
+      snap.used_mib = used;
+      snap.free_mib = free;
+      snap.total_mib = total;
+      break;
+    }
+
+    if (include_processes) query_vram_processes(matched_phys, matched_uuid, snap);
+  } catch (...) {
+    return snap;
+  }
   return snap;
 }
 
+}
+
+std::string short_process_name(std::string_view raw) noexcept {
+  try {
+    raw = trim(raw);
+    if (raw.empty()) return "?";
+    std::string normalized;
+    if (parse::is_valid_utf8(raw)) {
+      normalized.assign(raw);
+    } else {
+      normalized = os::system_acp_to_utf8(raw);
+      if (normalized.empty() || !parse::is_valid_utf8(normalized)) normalized = sanitize_utf8(raw);
+    }
+    const std::string_view view = trim(normalized);
+    if (view.empty()) return "?";
+    const std::size_t sep = view.find_last_of("/\\");
+    if (sep == std::string_view::npos) return std::string(view);
+    const std::string_view base = trim(view.substr(sep + 1));
+    return base.empty() ? std::string(view) : std::string(base);
+  } catch (...) {
+    return "?";
+  }
 }
 
 std::string format_oom(const GpuVramSnapshot& snap, std::string_view detail, std::uint64_t self_pid) {
@@ -292,7 +333,9 @@ bool is_preflight_oom(const GpuVramSnapshot& snap, std::uint64_t min_free_mib, s
 }
 
 void require_free_vram(int device, std::uint64_t min_free_mib) {
-  const GpuVramSnapshot snap = query_vram(device);
+  const GpuVramSnapshot quick = query_vram(device, false);
+  if (quick.total_mib == 0 || (quick.free_mib >= k_min_context_mib && quick.free_mib >= min_free_mib)) return;
+  const GpuVramSnapshot snap = query_vram(device, true);
   const std::uint64_t self_pid = os::process_id();
   if (is_preflight_oom(snap, min_free_mib, self_pid))
     throw std::runtime_error(format_oom(snap, "preflight", self_pid));

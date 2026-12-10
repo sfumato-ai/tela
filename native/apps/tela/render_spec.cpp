@@ -39,7 +39,7 @@ std::string pick_upload_ext(std::string_view filename, std::string_view content_
   if (allow_latent && (low == "application/x-safetensors" || low == "application/vnd.safetensors"))
     return ".safetensors";
   if (!filename.empty()) {
-    const std::string ext = ascii_lower(fs::path(filename).extension().string());
+    const std::string ext = ascii_lower(parse::utf8_from_path(parse::path_from_utf8(filename).extension()));
     if (allow_latent && ext == ".safetensors") return ext;
     if (std::find(std::begin(k_exts), std::end(k_exts), ext) != std::end(k_exts)) return ext;
   }
@@ -112,7 +112,7 @@ bool is_bare_asset_spec(std::string_view value, bool allow_colon_suffix) noexcep
     return false;
   const std::size_t first_colon = value.find(':');
   const std::string_view base = allow_colon_suffix ? value.substr(0, first_colon) : value;
-  if (base.empty() || !parse::is_bare_filename(fs::path(base))) return false;
+  if (base.empty() || !parse::is_bare_filename(parse::path_from_utf8(base))) return false;
   if (allow_colon_suffix && first_colon != std::string_view::npos) {
     std::size_t pos = first_colon + 1;
     while (pos <= value.size()) {
@@ -144,17 +144,18 @@ fs::path extract_media_option_path(std::string_view value) {
     if (sfx == "invert" || sfx.starts_with("grow=") || sfx.starts_with("feather=")) path_str.erase(colon);
     else break;
   }
-  return fs::path(path_str);
+  return parse::path_from_utf8(path_str);
 }
 
 std::optional<engine::ProbedModel> probe_in_roots(std::string_view model, std::span<const parse::ModelRoot> roots) {
   if (model.empty()) return std::nullopt;
   std::error_code ec;
+  const fs::path model_name = parse::path_from_utf8(model);
+  const fs::path model_st = parse::path_from_utf8(std::string(model) + ".safetensors");
   for (const parse::ModelRoot& rt : roots) {
     if (rt.dir.empty()) continue;
     for (const char* folder : {"diffusion_models", "upscale_models"}) {
-      for (const fs::path& cand : {rt.dir / folder / model,
-                                   rt.dir / folder / (std::string(model) + ".safetensors")}) {
+      for (const fs::path& cand : {rt.dir / folder / model_name, rt.dir / folder / model_st}) {
         if (fs::exists(cand, ec))
           if (auto p = probe_cached(cand)) return p;
       }
@@ -168,29 +169,12 @@ std::optional<engine::ProbedModel> probe_in_roots(std::string_view model, std::s
   return std::nullopt;
 }
 
-bool is_valid_utf8(std::string_view s) noexcept {
-  const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
-  for (std::size_t i = 0, n = s.size(); i < n;) {
-    const std::uint8_t b0 = p[i];
-    if (b0 < 0x80u) { ++i; continue; }
-    const std::size_t len = (b0 >= 0xC2u && b0 <= 0xDFu) ? 2 : (b0 >= 0xE0u && b0 <= 0xEFu) ? 3
-                                                             : (b0 >= 0xF0u && b0 <= 0xF4u) ? 4 : 0;
-    if (len == 0 || i + len > n) return false;
-    for (std::size_t k = 1; k < len; ++k) if ((p[i + k] & 0xC0u) != 0x80u) return false;
-    if ((b0 == 0xE0u && p[i + 1] < 0xA0u) || (b0 == 0xEDu && p[i + 1] >= 0xA0u) ||
-        (b0 == 0xF0u && p[i + 1] < 0x90u) || (b0 == 0xF4u && p[i + 1] >= 0x90u))
-      return false;
-    i += len;
-  }
-  return true;
-}
-
 void normalize_prompt_file_bytes(std::string& text, const fs::path& file) {
   if (text.starts_with("\xEF\xBB\xBF")) text.erase(0, 3);
   else if (text.starts_with("\xFF\xFE") || text.starts_with("\xFE\xFF"))
-    throw std::runtime_error("prompt file is UTF-16; save as UTF-8: " + file.string());
-  if (!is_valid_utf8(text) || text.find('\0') != std::string::npos)
-    throw std::runtime_error("prompt file is not valid UTF-8; save as UTF-8: " + file.string());
+    throw std::runtime_error("prompt file is UTF-16; save as UTF-8: " + parse::utf8_from_path(file));
+  if (!parse::is_valid_utf8(text) || text.find('\0') != std::string::npos)
+    throw std::runtime_error("prompt file is not valid UTF-8; save as UTF-8: " + parse::utf8_from_path(file));
   for (std::size_t r = 0, w = 0;;) {
     if (r == text.size()) { text.resize(w); break; }
     if (text[r] == '\r') { if (r + 1 < text.size() && text[r + 1] == '\n') ++r; text[w++] = '\n'; }
@@ -380,8 +364,8 @@ ParsedRef parse_ref_spec(const std::string& spec) {
     }
     break;
   }
-  const fs::path p(path_str);
-  const std::string ext = ascii_lower(p.extension().string());
+  const fs::path p = parse::path_from_utf8(path_str);
+  const std::string ext = ascii_lower(parse::utf8_from_path(p.extension()));
   const std::optional<RefKind> kind = classify_media_ext(ext);
   if (!kind)
     throw BadRequest("unsupported --ref extension '" + ext + "' in '" + spec +

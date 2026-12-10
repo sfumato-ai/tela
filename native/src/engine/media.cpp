@@ -616,7 +616,8 @@ void write_clip(const h3_outputs& out, const fs::path& mp4, const VideoEncodeOpt
   const std::string fps_str = (std::abs(fps - std::round(fps)) < 1e-6)
                                   ? std::to_string(static_cast<long long>(std::llround(fps)))
                                   : std::format("{:.6g}", fps);
-  const fs::path sound = fs::path(mp4).concat(".f32");
+  fs::path sound = mp4;
+  sound.concat(".f32");
   const bool is_sound = out.audio_samples > 0;
   Args args = {"ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", std::to_string(out.width) + "x" + std::to_string(out.height), "-r", fps_str, "-i", "-"};
   if (is_sound) {
@@ -670,7 +671,8 @@ void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const V
   validate_video_encode(encode);
   if (inputs.empty()) fail("concat_clips: no input clips");
   if (!mp4.parent_path().empty()) fs::create_directories(mp4.parent_path());
-  const fs::path list_file = fs::path(mp4).concat(".concat.txt");
+  fs::path list_file = mp4;
+  list_file.concat(".concat.txt");
   std::string body;
   for (const fs::path& p : inputs) {
     const std::string abs = fs::absolute(p).string();
