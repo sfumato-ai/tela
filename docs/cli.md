@@ -419,26 +419,29 @@ tela render --preset viggle-remake \
   --prompt @prompt_edit_remove_turbines.txt -o remake_edit.mp4
 
 # 10d. Native 2D Image & 3D Video Upscaling: RelayVSR & SeedVR2 (ONE unified --upscaler flag; -i/--input aliases --ref)
+# Defaults: x2 scale and INT8-ConvRot (pre-quantized or automatic on-the-fly ConvRot-256 on FP16/BF16 checkpoints).
+# Accepts short aliases (relayvsr, seedvr2, seedvr2-7b), bare filenames, or full filepaths (/path/to/ckpt.safetensors).
 # Standalone 2D still or 3D video (preserves native FPS and original audio track untouched):
-tela render -i clip.mp4 --upscaler relayvsr:x2 -o clip_relay_2x.mp4
-tela render -i face.png --upscaler relayvsr:x2 -o face_relay_2x.png
-tela render -i clip.mp4 --upscaler seedvr2:x2 -o clip_2x.mp4
-tela render -i face.png --upscaler seedvr2:x2 -o face_2x.png
+tela render -i clip.mp4 --upscaler relayvsr -o clip_relay_2x.mp4
+tela render -i face.png --upscaler relayvsr -o face_relay_2x.png
+tela render -i clip.mp4 --upscaler seedvr2 -o clip_2x.mp4
+tela render -i face.png --upscaler seedvr2 -o face_2x.png
 
-# SeedVR2 7B Sharp: native BF16 or on-the-fly ConvRot-256 INT8 (:quant=int8 or --quant dit=int8):
-tela render -i clip.mp4 --upscaler seedvr2-7b:x2:quant=int8 -o clip_7b_int8_2x.mp4
-tela render -i clip.mp4 --upscaler seedvr2-7b:x2 -o clip_7b_bf16_2x.mp4
+# SeedVR2 7B Sharp (defaults to x2 + on-the-fly ConvRot-256 INT8; pass :quant=bf16 for BF16 or an explicit filepath):
+tela render -i clip.mp4 --upscaler seedvr2-7b -o clip_7b_int8_2x.mp4
+tela render -i clip.mp4 --upscaler seedvr2-7b:quant=bf16 -o clip_7b_bf16_2x.mp4
+tela render -i clip.mp4 --upscaler /path/to/seedvr2_7b_sharp_fp16.safetensors:x2:vae=/path/to/seedvr2_ema_vae_fp16.safetensors -o clip_2x.mp4
 
 # Chained generator + upscaler with hard stage deload down to --vram-budget 3gb:
 tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 --vram-budget 3gb \
   --ref face.png --frames 73 --prompt @prompt.txt \
-  --upscaler relayvsr:x2 -o final_2x.mp4
+  --upscaler relayvsr -o final_2x.mp4
 
 # Common upscaler modifiers (all optional):
 #   :x<scale>               output scale factor (default x2; relayvsr auto-matches checkpoint factor)
 #   :vae=<path>             explicit VAE / Flash decoder path (auto-discovered in vae/ by default)
-#   :quant=auto|int8|bf16   on-the-fly ConvRot-256 INT8 or native BF16
+#   :quant=auto|int8|bf16   default auto = INT8-ConvRot (pre-quantized or on-the-fly on 256-aligned FP16/BF16); :quant=bf16 opts out
 #   :seed=<n>               override upscaler seed
 # RelayVSR modifiers (`relayvsr`, `relayvsr-x2`, `relayvsr-x4`):
 #   :detail=<0..1>          Flash decoder residual detail strength over bicubic ×2 (default 1.0)

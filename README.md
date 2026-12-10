@@ -99,7 +99,7 @@ tela render --checkpoint minimax_h3_image_v1_int8_convrot.safetensors \
   --upscaler relayvsr -o out_2x.png
 ```
 
-See [`docs/cli.md`](docs/cli.md#upscalers---upscaler) and [`skills/tela/tasks/upscale.md`](skills/tela/tasks/upscale.md) for explicit filepaths, modifiers (`:x<scale>`, `:quant=int8|bf16`, `:detail=`, `:interval=`, `:color-fix=`, `:batch=`, `:overlap=`, `:tile=`, `:vae=`), and `tela serve` HTTP `/v1/*` usage.
+See [`docs/cli.md`](docs/cli.md) (`10d`) and [`skills/tela/tasks/upscale.md`](skills/tela/tasks/upscale.md) for explicit filepaths, modifiers (`:x<scale>`, `:quant=int8|bf16`, `:detail=`, `:interval=`, `:color-fix=`, `:batch=`, `:overlap=`, `:tile=`, `:vae=`), and `tela serve` HTTP `/v1/*` usage.
 
 ### Blackwell `NVFP4` & `NVFP4A8` on Rented RTX PRO 6000
 

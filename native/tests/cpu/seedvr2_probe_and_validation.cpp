@@ -219,6 +219,28 @@ void test_family_and_validation() {
     require(!error_of([&] { validate(o); }).empty(), "quant dit=w4a4 must fail");
   }
   {
+    const std::vector<std::string_view> q_def = {"upscaler=seedvr2-7b"};
+    engine::Options o = engine::parse(q_def);
+    const Options s = h3::models::seedvr2::parse(o);
+    require(!s.quant.has_value(), "default quant unset (auto -> int8)");
+    ArchConfig fp16_arch{};
+    fp16_arch.dim = 3072;
+    fp16_arch.mlp_hidden = 12288;
+    fp16_arch.weight_format = linear::Format::bf16;
+    require(resolve_weight_format(fp16_arch, s) == linear::Format::int8,
+            "7B FP16 defaults to on-the-fly ConvRot-256 INT8");
+    const std::vector<std::string_view> q_bf16 = {"upscaler=seedvr2-7b:quant=bf16"};
+    const Options s_bf16 = h3::models::seedvr2::parse(engine::parse(q_bf16));
+    require(resolve_weight_format(fp16_arch, s_bf16) == linear::Format::bf16,
+            "7B FP16 :quant=bf16 opts out to BF16");
+    ArchConfig small_arch{};
+    small_arch.dim = 64;
+    small_arch.mlp_hidden = 128;
+    small_arch.weight_format = linear::Format::bf16;
+    require(resolve_weight_format(small_arch, s) == linear::Format::bf16,
+            "non-256-aligned FP16 falls back to BF16");
+  }
+  {
     const std::vector<std::string_view> q_i8 = {"upscaler=seedvr2-7b:x2:quant=int8"};
     engine::Options o = engine::parse(q_i8);
     const Options s = h3::models::seedvr2::parse(o);

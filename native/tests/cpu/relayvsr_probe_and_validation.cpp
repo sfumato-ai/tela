@@ -278,6 +278,17 @@ void test_options_and_aliases() {
   engine::Options bad_q = base;
   bad_q.upscaler = engine::parse_upscaler_spec("upscaler", "relayvsr:quant=bf16");
   require(!error_of([&] { validate(bad_q); }).empty(), "reject :quant=bf16 on I8 checkpoint");
+
+  ArchConfig bf_arch{};
+  bf_arch.dim = 3072;
+  bf_arch.ffn_dim = 14336;
+  bf_arch.weight_format = linear::Format::bf16;
+  Options def_opts{};
+  require(resolve_weight_format(bf_arch, def_opts) == linear::Format::int8,
+          "BF16 256-aligned RelayVSR defaults to INT8");
+  def_opts.quant = linear::Format::bf16;
+  require(resolve_weight_format(bf_arch, def_opts) == linear::Format::bf16,
+          "BF16 RelayVSR :quant=bf16 opts out to BF16");
 }
 
 }

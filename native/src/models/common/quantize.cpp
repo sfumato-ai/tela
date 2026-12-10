@@ -530,7 +530,12 @@ std::optional<linear::Format> parse_dit_quant(std::string_view value) {
 
 linear::Format resolve_dit_weight_format(linear::Format ckpt_format, std::optional<linear::Format> requested, int dim,
                                          int hidden_dim, std::string_view tag, std::string_view hidden_label) {
-  if (!requested) return ckpt_format;
+  if (!requested) {
+    if (ckpt_format == linear::Format::bf16 && (dim % 256) == 0 && (hidden_dim % 256) == 0) {
+      return linear::Format::int8;
+    }
+    return ckpt_format;
+  }
   const linear::Format req = *requested;
   if (ckpt_format == linear::Format::int8 && req == linear::Format::bf16) {
     throw parse::ValidationError(
