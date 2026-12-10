@@ -32,6 +32,7 @@ Every House persona reads `docs/CODING_STYLE.md` first (never external `~/.agent
 
 Every update, PR summary, bug report, or architecture note for Francesco must be understandable cold on the first read by a general software engineer (knows RAM, GPU memory, latency, caching, trees, pixels, and compression — **zero** ML, transformer, diffusion, or CUDA background).
 
+- **Proactive by default (never wait to be asked):** Whenever you introduce a new feature, PR, bug, fix, or progress update, include the plain-English explanation automatically so someone dropping into the chat cold immediately understands what is happening and why — without having to ask follow-up questions.
 - **Always cover four beats, in order:**
   1. **What works today** — state the shipped baseline so new work is never confused with existing features.
   2. **The problem** — what is slow, blurry, broken, or missing, and why it matters.
