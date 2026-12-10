@@ -61,6 +61,8 @@ std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Form
 bool is_on(const Request& request, float sigma) noexcept;
 bool receives_skip(layout::Kind kind) noexcept;
 std::size_t scratch_bytes(const Model& model, int rows);
+std::size_t mapped_bytes(const Model& model) noexcept;
+std::size_t buffer_bytes(int rows, std::size_t video_floats) noexcept;
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);
 void begin(Model& model, const Request& request, const layout::Layout& layout, cudaStream_t stream);

@@ -311,7 +311,7 @@ struct FitEstimate {
 
 FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, int max_sparse_rows,
                          std::size_t floats, int steps, const plan::Settings& attention,
-                         bool has_cfg = false, bool has_dwd = false);
+                         bool has_cfg = false, bool has_dwd = false, bool has_control = false);
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
              cudaStream_t stream = nullptr);

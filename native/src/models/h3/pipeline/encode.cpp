@@ -517,7 +517,8 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
         if (!engine::window_tokens_fit_int(est, 1024)) return {false, 0};
         const model::FitEstimate fe = model::estimate_fit(
             model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
-            est.latent_floats, steps, s.eff_attn, s.eff.cfg_scale > 1.0f, !opts.dwd_adapter.empty());
+            est.latent_floats, steps, s.eff_attn, s.eff.cfg_scale > 1.0f, !opts.dwd_adapter.empty(),
+            !opts.controlnet.path.empty());
         return {fe.fits, fe.peak_bytes};
       });
   if (!opts.controlnet.path.empty() && s.wplan.is_windowed())
