@@ -1,10 +1,15 @@
 #include "check.h"
 #include "core/check.h"
 #include "core/os.h"
+#include "core/parse.h"
 
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 #ifndef _WIN32
 #include <sys/stat.h>
 #endif
@@ -189,15 +194,131 @@ void check_nvidia_smi_csv_parser_fixtures() {
 #endif
 }
 
+int mock_smi(int argc, char** argv) {
+  const std::string_view mode(argv[1]);
+  if (mode.starts_with("--query-gpu=")) {
+    std::puts("0, 00000000:FF:00.0, GPU-other, NVIDIA Other, 1, 999, 1000");
+    std::puts("7, 00000000:01:00.0, GPU-test, NVIDIA Test, 3000, 3000, 6000");
+    std::puts("8, 00000000:02:00.0, GPU-sentinel, NVIDIA Sentinel, 4294967295, 4294967295, 4294967295");
+    return 0;
+  }
+  if (mode.starts_with("--query-compute-apps=")) {
+    if (argc < 4 || std::string_view(argv[2]) != "-i" || std::string_view(argv[3]) != "7") return 23;
+    std::puts("GPU-other, 999, wrong-device, 4096");
+    std::puts("GPU-test, 100, sentinel-compute, 4294967295");
+    std::puts("GPU-test, 101, unavailable-compute, [N/A]");
+    std::puts("GPU-test, 102, overflow-compute, 18446744073709551615");
+    std::puts("GPU-test, 104, valid-compute, 256");
+    return 0;
+  }
+  if (mode == "pmon") {
+    if (argc != 8 || std::string_view(argv[2]) != "-i" || std::string_view(argv[3]) != "7") return 24;
+    if (h3::os::env_var("TELA_TEST_SMI_FAIL") == "hang") {
+      std::atomic<int> blocked{0};
+      blocked.wait(0);
+    }
+    std::puts("# gpu pid type fb ccpm command");
+    std::puts("0 999 C 4096 0 wrong-device");
+    std::puts("7 100 C 4294967295 4294967295 sentinel-pmon");
+    std::puts("7 101 C - - unavailable-pmon");
+    std::puts("7 102 C 18446744073709551615 0 overflow-pmon");
+    std::puts("7 103 C 1024 0 valid-pmon");
+    return h3::os::env_var("TELA_TEST_SMI_FAIL").empty() ? 0 : 25;
+  }
+  return 26;
 }
 
-int main() {
-  return check::run("core_oom_report", [] {
+void check_monitoring(const std::string& self) {
+  check::EnvGuard vis_guard("CUDA_VISIBLE_DEVICES", "0");
+  check::EnvGuard fail_guard("TELA_TEST_SMI_FAIL", "");
+
+  const auto quick = h3::gpu::detail::query_vram(0, "0000:01:00.0", self, false);
+  require(quick.total_mib == 6000 && quick.free_mib == 3000 && quick.processes.empty(),
+          "include_processes=false returns device memory without querying processes");
+
+  const auto sentinel_gpu = h3::gpu::detail::query_vram(0, "0000:02:00.0", self, false);
+  require(sentinel_gpu.total_mib == 0 && sentinel_gpu.free_mib == 0 && sentinel_gpu.used_mib == 0,
+          "UINT32_MAX sentinel GPU memory values are ignored");
+
+  const auto snap = h3::gpu::detail::query_vram(0, "0000:01:00.0", self);
+  require(snap.total_mib == 6000 && snap.free_mib == 3000, "PCI match preserves device memory");
+  require(snap.processes.size() == 5, "only matched GPU processes retained");
+  require(snap.processes.front().pid == 103 && snap.processes.front().used_mib == 1024,
+          "pmon must use matched nonzero physical index");
+  for (const auto& proc : snap.processes) {
+    if (proc.pid == 104) require(proc.used_mib == 256, "valid compute-apps memory retained");
+    else require(proc.pid == 103 || proc.used_mib == 0, "unavailable or UINT32_MAX process memory must be ignored");
+  }
+  require(h3::is_preflight_oom(snap, 4096), "device-level memory safety remains enabled");
+
+  h3::os::set_env("TELA_TEST_SMI_FAIL", "1");
+  const auto failed = h3::gpu::detail::query_vram(0, "0000:01:00.0", self);
+  require(failed.processes.size() == 4, "nonzero pmon exit must discard partial output");
+  require(h3::is_preflight_oom(failed, 4096), "failed process query preserves device-level safety");
+
+  h3::os::set_env("TELA_TEST_SMI_FAIL", "hang");
+  const auto start = std::chrono::steady_clock::now();
+  const auto stalled = h3::gpu::detail::query_vram(0, "0000:01:00.0", self);
+  require(std::chrono::steady_clock::now() - start < std::chrono::seconds(8),
+          "pmon deadline bounds query_vram without hanging");
+  require(stalled.processes.size() == 4 && h3::is_preflight_oom(stalled, 4096),
+          "stalled pmon preserves device-level safety");
+}
+
+void check_process_deadlines(const std::string& self) {
+  for (const std::string mode : {"--block", "--closed-output"}) {
+    const auto start = std::chrono::steady_clock::now();
+    std::string error;
+    {
+      h3::os::Process proc({self, mode}, true, true);
+      error = check::error_of([&] {
+        (void)proc.read_all(200);
+        (void)proc.finish(200);
+      });
+    }
+    require(error.find("timed out") != std::string::npos, "blocked child must report timeout: " + error);
+    require(std::chrono::steady_clock::now() - start < std::chrono::seconds(5),
+            "timeout must bound destruction and reap the child");
+  }
+  {
+    h3::os::Process output({self, "--large-output"}, false, true);
+    require(check::error_of([&] { (void)output.read_all(-1); }).find("negative") != std::string::npos,
+            "negative read_all timeout rejected");
+    require(check::error_of([&] { (void)output.finish(-1); }).find("negative") != std::string::npos,
+            "negative finish timeout rejected");
+    require(output.read_all(5000).size() == 131072, "drain output exceeding pipe capacity");
+    require(output.finish(5000) == 0, "successful child exit");
+  }
+}
+
+}
+
+int main(int argc, char** argv) {
+  if (argc > 1) {
+    const std::string_view mode(argv[1]);
+    if (mode == "--block" || mode == "--closed-output") {
+      if (mode == "--closed-output") std::fclose(stdout);
+      std::atomic<int> blocked{0};
+      blocked.wait(0);
+      return 1;
+    }
+    if (mode == "--large-output") {
+      const std::string bytes(131072, 'x');
+      return std::fwrite(bytes.data(), 1, bytes.size(), stdout) == bytes.size() ? 0 : 1;
+    }
+    return mock_smi(argc, argv);
+  }
+  const auto cli_args = h3::os::command_line_args(argc, argv);
+  const std::string self =
+      h3::parse::utf8_from_path(std::filesystem::absolute(h3::parse::path_from_utf8(cli_args.at(0))));
+  return check::run("core_oom_report", [&] {
     check_short_process_name_utf8_and_gbk();
     check_oom_table_with_other_processes();
     check_oom_table_self_only();
     check_oom_no_smi_fallback();
     check_preflight_oom_wddm_unaccounted();
     check_nvidia_smi_csv_parser_fixtures();
+    check_monitoring(self);
+    check_process_deadlines(self);
   });
 }

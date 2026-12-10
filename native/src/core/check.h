@@ -71,6 +71,11 @@ inline void throw_if_cancelled(const std::atomic<bool>* flag) {
 
 namespace h3::gpu {
 
+namespace detail {
+GpuVramSnapshot query_vram(int device, std::string_view cuda_bus, std::string_view smi = "nvidia-smi",
+                           bool include_processes = true) noexcept;
+}
+
 inline void sync_download(cudaStream_t stream) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
 inline void sync_setup(cudaStream_t stream) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
 inline void sync_diagnostic(cudaStream_t stream) { CUDA_CHECK(cudaStreamSynchronize(stream)); }

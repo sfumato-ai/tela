@@ -110,8 +110,8 @@ class Process {
   Process& operator=(const Process&) = delete;
 
   void write_all(const void* data, std::size_t bytes) const;
-  std::vector<std::uint8_t> read_all() const;
-  int finish();
+  std::vector<std::uint8_t> read_all(int timeout_ms = 0) const;
+  int finish(int timeout_ms = 0);
 
  private:
   std::string name_;
