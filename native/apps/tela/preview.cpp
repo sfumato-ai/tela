@@ -638,7 +638,7 @@ void PreviewHud::ensure_buffers(int video_h, int video_w, int num_frames) {
   const std::size_t floats = std::size_t(num_frames) * 24u * std::size_t(video_h) * std::size_t(video_w);
   if (floats <= pinned_floats_) return;
   const std::size_t need_bytes = floats * sizeof(float);
-  const std::size_t avail_bytes = os::host_mem_available_bytes();
+  const std::size_t avail_bytes = os::host_mem_info().effective_available_bytes();
   if (avail_bytes > 0 && need_bytes * 2 > avail_bytes / 4) return;
   sync_stream();
   std::lock_guard<std::mutex> lock(mu_);

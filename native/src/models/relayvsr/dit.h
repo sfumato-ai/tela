@@ -143,6 +143,13 @@ class RelayDit {
   const ArchConfig& arch() const noexcept { return arch_; }
   int resident_blocks() const noexcept { return resident_blocks_; }
   int ring_slots() const noexcept { return ring_slots_; }
+  std::size_t vram_mapped_bytes() const noexcept {
+    return fixed_arena_.capacity() + heap_.mapped() + ring_arena_.capacity() + step_arena_.capacity() +
+           rope_arena_.capacity() + kv_cache_arena_.capacity() + scratch_.capacity();
+  }
+  std::size_t host_bytes() const noexcept { return heap_.used() + fixed_arena_.capacity(); }
+  std::size_t host_shadow_bytes() const noexcept { return heap_.host_shadow_bytes(); }
+  std::size_t spill_bytes() const noexcept { return heap_.spill_bytes(); }
 
   void forward(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw_dev, __nv_bfloat16* z0_fhwc_dev,
                float* v_out_cthw_dev, int k_frames, int h_in, int w_in, float timestep, plan::CudaGraph graph_mode,

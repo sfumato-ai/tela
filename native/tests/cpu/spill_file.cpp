@@ -107,7 +107,7 @@ void test_alignment_and_lifecycle() {
 
 void test_o_direct_bypasses_page_cache() {
   RamBudgetGuard guard;
-  os::set_host_ram_budget_bytes(std::size_t(16) << 30);
+  os::set_host_ram_budget_bytes(1);
 
   const fs::path root = check::disk_scratch("spill_odirect_root");
   std::error_code ec;
@@ -306,7 +306,7 @@ void test_ram_budget_tri_state_and_tela_env() {
   os::set_env("TELA_RAM_BUDGET", "8gb");
   require(os::host_ram_env_bytes() == (std::size_t(8) << 30), "TELA_RAM_BUDGET parsed by host_ram_env_bytes");
   require(os::host_mem_info().total_bytes <= (std::size_t(8) << 30), "TELA_RAM_BUDGET caps host_mem_info");
-  require(os::prefers_nvme_spill(), "TELA_RAM_BUDGET=8gb enables prefers_nvme_spill");
+  require(os::prefers_nvme_spill(std::size_t(8) << 30), "TELA_RAM_BUDGET=8gb spills 8 GiB need");
 
   os::set_env("H3_HOST_RAM_MB", "4096");
   os::set_env("TELA_RAM_BUDGET", "auto");
@@ -315,22 +315,23 @@ void test_ram_budget_tri_state_and_tela_env() {
 
   os::set_env("H3_HOST_RAM_MB", "8192");
   require(os::host_mem_info().total_bytes <= (std::size_t(8) << 30), "env H3_HOST_RAM_MB caps host_mem_info");
-  require(os::prefers_nvme_spill(), "8 GiB env cap enables prefers_nvme_spill");
+  require(os::prefers_nvme_spill(std::size_t(8) << 30), "8 GiB env cap spills 8 GiB need");
 
   os::set_host_ram_budget_bytes(0);
   require(os::host_mem_info().total_bytes == real_mem.total_bytes,
           "explicit --ram-budget auto (0) overrides H3_HOST_RAM_MB env");
 
-  if (real_mem.total_bytes > (std::size_t(24) << 30)) {
+  if (real_mem.effective_available_bytes() > (std::size_t(12) << 30)) {
     os::set_host_ram_budget_bytes(std::size_t(64) << 30);
-    require(!os::prefers_nvme_spill(0), "64 GiB ram-budget does not force prefers_nvme_spill");
+    require(!os::prefers_nvme_spill(std::size_t(4) << 30), "64 GiB ram-budget keeps 4 GiB need in RAM");
   }
 
   os::set_host_ram_budget_bytes(std::size_t(16) << 30);
   require(os::host_ram_budget_bytes() == (std::size_t(16) << 30), "set_host_ram_budget_bytes updates getter");
   require(os::host_mem_info().total_bytes <= (std::size_t(16) << 30), "host_mem_info honors 16 GiB cap");
-  require(os::prefers_nvme_spill(), "prefers_nvme_spill true under 16 GiB cap");
-  require(os::MappedFile::prefers_file_backed_tail(), "prefers_file_backed_tail true under 16 GiB cap");
+  require(os::prefers_nvme_spill(std::size_t(15) << 30), "prefers_nvme_spill true for 15 GiB under 16 GiB cap");
+  require(os::MappedFile::prefers_file_backed_tail(std::size_t(15) << 30),
+          "prefers_file_backed_tail true for 15 GiB under 16 GiB cap");
 
   os::unset_env("H3_HOST_RAM_MB");
   require(os::host_ram_env_bytes() == 0, "host_ram_env_bytes never reads runtime g_host_ram_budget_bytes");
@@ -354,7 +355,7 @@ void test_layer_table_uniform_and_variable() {
   h3::PinnedUploader loader("layer_table_test", std::size_t(1) << 20, 2);
 
   for (bool spill : {false, true}) {
-    os::set_host_ram_budget_bytes(spill ? (std::size_t(3) << 30) : (std::size_t(64) << 30));
+    os::set_host_ram_budget_bytes(spill ? std::size_t(1) : (std::size_t(64) << 30));
     constexpr std::size_t k_layer_bytes = 5120;
     constexpr int k_layers = 4;
     require(h3::LayerTable::ram_bytes(k_layer_bytes, k_layers) ==
@@ -444,7 +445,7 @@ void test_layer_table_uniform_and_variable() {
 
 void test_layer_table_unwind_boundaries_and_ring_guard() {
   RamBudgetGuard guard;
-  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
+  os::set_host_ram_budget_bytes(1);
 
   const fs::path root = check::scratch("layer_table_unwind");
   std::error_code ec;

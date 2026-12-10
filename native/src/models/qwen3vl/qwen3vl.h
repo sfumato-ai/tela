@@ -116,6 +116,7 @@ struct OpenOptions {
   std::filesystem::path spill_dir;
   std::filesystem::path plato_key;
   int target_hidden = 0;
+  std::size_t peer_host_need_bytes = 0;
 };
 
 inline constexpr std::array<int, 2> resolve_saliency_layers(int layers,
@@ -225,13 +226,18 @@ bool is_qwen3vl_checkpoint(const Safetensors& checkpoint);
 bool is_w4a8_checkpoint(const Safetensors& checkpoint);
 bool is_nvfp4_checkpoint(const Safetensors& checkpoint);
 bool is_bf16_checkpoint(const Safetensors& checkpoint);
-Host load(const Safetensors& checkpoint, const Config& cfg, bool load_vision = true, bool allow_pin = true);
-Host load_bf16(const Safetensors& checkpoint, const Config& cfg, bool load_vision = true, bool allow_pin = true);
+Host load(const Safetensors& checkpoint, const Config& cfg, bool load_vision = true, bool allow_pin = true,
+          std::size_t peer_host_need_bytes = 0);
+Host load_bf16(const Safetensors& checkpoint, const Config& cfg, bool load_vision = true, bool allow_pin = true,
+               std::size_t peer_host_need_bytes = 0);
 Host load_w4(const Safetensors& checkpoint, const Config& cfg, const std::filesystem::path& checkpoint_path = {},
-             bool load_vision = true, const std::filesystem::path& spill_dir = {});
-Host load_w4a8(const Safetensors& checkpoint, const Config& cfg, bool load_vision = true, bool allow_pin = true);
+             bool load_vision = true, const std::filesystem::path& spill_dir = {},
+             std::size_t peer_host_need_bytes = 0);
+Host load_w4a8(const Safetensors& checkpoint, const Config& cfg, bool load_vision = true, bool allow_pin = true,
+               std::size_t peer_host_need_bytes = 0);
 Host load_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision = WeightPrecision::nvfp4,
-                bool load_vision = true, bool allow_pin = true, const std::filesystem::path& spill_dir = {});
+                bool load_vision = true, bool allow_pin = true, const std::filesystem::path& spill_dir = {},
+                std::size_t peer_host_need_bytes = 0);
 void export_w4a8(const std::filesystem::path& checkpoint, const std::filesystem::path& out_path, cudaStream_t stream,
                  const W4A8ExportOptions& opts = {});
 void export_nvfp4(const std::filesystem::path& checkpoint, const std::filesystem::path& out_path, cudaStream_t stream,
@@ -330,6 +336,9 @@ const Tokenizer& tokenizer(const Encoder& encoder) noexcept;
 
 void set_vram_budget(Encoder& encoder, std::size_t bytes);
 void release_scratch(Encoder& encoder);
+std::size_t host_allocated_bytes(const Encoder& encoder) noexcept;
+std::size_t host_spill_bytes(const Encoder& encoder) noexcept;
+os::HostTier host_tier(const Encoder& encoder) noexcept;
 
 std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_rows, int cached_rows,
                                 std::size_t vram_budget = 0, bool save_prefix = true,

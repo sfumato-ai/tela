@@ -623,16 +623,8 @@ bool MappedFile::prefers_cached_read() const noexcept {
 bool MappedFile::prefers_cached_read_cold() const noexcept {
 #ifdef __linux__
   if (!direct_ || size_ == 0 || path_.empty()) return false;
-  if (prefers_nvme_spill()) return false;
   std::call_once(direct_->cache_fit_once, [&] {
-    const HostMemInfo mem = host_mem_info();
-    if (mem.total_bytes == 0) {
-      direct_->cold_use_cached = false;
-      return;
-    }
-    const std::size_t headroom = std::clamp(mem.total_bytes / 8, std::size_t(2) << 30, std::size_t(8) << 30);
-    const std::size_t avail = mem.effective_available_bytes();
-    direct_->cold_use_cached = avail > headroom && size_ <= (avail - headroom);
+    direct_->cold_use_cached = plan_host_tier(size_, 0, probe_host_budget(false)) != HostTier::disk;
   });
   return direct_->cold_use_cached;
 #else

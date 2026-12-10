@@ -10,6 +10,7 @@
 #include "core/spill_file.h"
 #include "engine/media.h"
 #include "gpu/profile.h"
+#include "models/common/vram.h"
 
 #include <cuda_runtime.h>
 
@@ -150,9 +151,15 @@ void teardown_pipeline(Pipeline* pipe, cudaStream_t stream) noexcept {
   gpu::drain_teardown(stream);
 }
 
+void publish_residency_status(h3_engine& e) noexcept {
+  const ResidencyStatus st = (e.is_ready && e.pipeline) ? e.pipeline->residency_status() : ResidencyStatus{};
+  std::lock_guard<std::mutex> lk(e.status_mu);
+  e.cached_status = st;
+}
+
 void commit_engine_state(h3_engine& e, const Family* fam, std::unique_ptr<Pipeline> pipe, Options next,
                          const gpu::Profile& profile, const Family* up_fam, ModelSpec up_spec, Options up_opts,
-                         bool standalone_up) {
+                         std::uint64_t up_ckpt_bytes, bool standalone_up) {
   if (pipe) e.pipeline = std::move(pipe);
   e.family = fam;
   e.options = std::move(next);
@@ -160,6 +167,7 @@ void commit_engine_state(h3_engine& e, const Family* fam, std::unique_ptr<Pipeli
   e.upscaler_family = up_fam;
   e.upscaler_spec = up_spec;
   e.upscaler_options = std::move(up_opts);
+  e.upscaler_ckpt_bytes = up_ckpt_bytes;
   e.last_meta = e.pipeline->meta();
   const ModelSpec ms = e.pipeline->spec();
   e.last_spec = {ms.default_fps, ms.latent_channels, 0, 0, 0, ms.family ? ms.family : ""};
@@ -393,6 +401,12 @@ RenderMeta render_meta(const h3_engine* e) {
   return e->last_meta;
 }
 
+ResidencyStatus residency_status(const h3_engine* e) noexcept {
+  if (!e) return {};
+  std::lock_guard<std::mutex> lk(e->status_mu);
+  return e->cached_status;
+}
+
 fs::path resolved_checkpoint(const h3_engine* e) {
   return e ? e->options.checkpoint : fs::path{};
 }
@@ -408,6 +422,7 @@ h3_engine* open(const char* const* options, int count, h3_progress_fn fn, void* 
 }
 
 void set(h3_engine& e, const char* const* options, int count) {
+  ScopeGuard sync_status([&] { publish_residency_status(e); });
   Options next = parse_with_auto_preset(options, count, e.options, true);
   RamBudgetGuard ram_guard(next, &e.options, !e.is_ready);
   bool ckpt_passed = false;
@@ -490,7 +505,7 @@ void set(h3_engine& e, const char* const* options, int count) {
     }
     e.pipeline->set_cancel_flag(nullptr);
     commit_engine_state(e, target, nullptr, std::move(next), profile, resolved_up.family, resolved_up.spec,
-                        std::move(resolved_up.options), standalone_upscaler);
+                        std::move(resolved_up.options), resolved_up.total_bytes, standalone_upscaler);
     ram_guard.commit();
     return;
   }
@@ -503,6 +518,7 @@ void set(h3_engine& e, const char* const* options, int count) {
     e.upscaler_family = nullptr;
     e.upscaler_spec = {};
     e.upscaler_options = {};
+    e.upscaler_ckpt_bytes = 0;
     e.last_result = {};
     e.last_meta = {};
     e.last_spec = {};
@@ -532,11 +548,12 @@ void set(h3_engine& e, const char* const* options, int count) {
   }
   next_pipe->set_cancel_flag(nullptr);
   commit_engine_state(e, target, std::move(next_pipe), std::move(next), profile, resolved_up.family, resolved_up.spec,
-                      std::move(resolved_up.options), standalone_upscaler);
+                      std::move(resolved_up.options), resolved_up.total_bytes, standalone_upscaler);
   ram_guard.commit();
 }
 
 void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
+  ScopeGuard sync_status([&] { publish_residency_status(e); });
   if (!e.is_ready || !e.pipeline)
     throw std::runtime_error("the engine has no weights loaded: the last h3_set failed, set valid options again");
   CUDA_CHECK(cudaSetDevice(e.options.device));
@@ -609,16 +626,28 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
     std::size_t free_before = 0, total_vram = 0;
     const bool has_before = (cudaMemGetInfo(&free_before, &total_vram) == cudaSuccess);
 
-    constexpr std::size_t k_min_warm_host_ram_bytes = std::size_t(8) << 30;
-    const bool hard_deload =
-        e.options.is_oneshot || e.options.vram_budget_bytes > 0 || avail_host < k_min_warm_host_ram_bytes;
+    const int dev = e.options.device;
+    const std::size_t base_bytes = e.pipeline->vram_mapped_bytes();
+    const std::size_t post_park_vram = vram::usable_bytes_or_fallback(dev, base_bytes, e.options.vram_budget_bytes);
+    const std::size_t up_host_need =
+        vram::sat_sub(static_cast<std::size_t>(e.upscaler_ckpt_bytes), post_park_vram);
+    const os::HostBudget budget = vram::probe_host_budget(dev);
+    bool hard_deload =
+        e.options.is_oneshot ||
+        os::plan_host_tier(vram::sat_add(base_bytes, up_host_need), 0, budget) == os::HostTier::disk;
+    if (!hard_deload) {
+      e.pipeline->free_vram(e.stream);
+      gpu::sync_setup(e.stream);
+      if (e.upscaler_spec.min_vram_bytes > 0 &&
+          vram::usable_bytes_or_fallback(dev, 0, e.options.vram_budget_bytes) < e.upscaler_spec.min_vram_bytes) {
+        hard_deload = true;
+      }
+    }
     if (hard_deload) {
       e.pipeline->release_vram(e.stream);
       e.needs_reconfigure = true;
-    } else {
-      e.pipeline->free_vram(e.stream);
+      gpu::sync_setup(e.stream);
     }
-    gpu::sync_setup(e.stream);
 
     std::size_t free_after = 0;
     if (has_before && cudaMemGetInfo(&free_after, &total_vram) == cudaSuccess) {
@@ -632,7 +661,6 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
 
     auto up = e.upscaler_family->create();
     up->set_cancel_flag(&e.cancelled);
-    const int dev = e.options.device;
     ScopeGuard up_guard([&] {
       gpu::NothrowDeviceGuard dg(dev);
       up->set_cancel_flag(nullptr);
@@ -695,6 +723,7 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
 }
 
 void free_vram(h3_engine& e) {
+  ScopeGuard sync_status([&] { publish_residency_status(e); });
   CUDA_CHECK(cudaSetDevice(e.options.device));
   if (e.stream) gpu::sync_setup(e.stream);
   if (e.pipeline) e.pipeline->free_vram(e.stream);

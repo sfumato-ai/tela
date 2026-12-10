@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -231,6 +232,7 @@ struct Model {
   std::unique_ptr<Pinned> refiner_pinned;
   std::unique_ptr<RefLora> ref_lora;
   std::unique_ptr<DitGraphCache> graph_cache;
+  std::atomic<std::uint64_t> heap_parks{0};
 
   Model();
   ~Model();

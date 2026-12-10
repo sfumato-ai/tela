@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "engine/inpaint.h"
 #include "engine/media.h"
+#include "engine/pipeline.h"
 #include "h3/engine.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/config.h"
@@ -261,24 +262,15 @@ struct CodecPaths {
   text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;
   std::optional<std::size_t> vram_budget;
   std::optional<bool> is_preload_codecs;
+  int device = 0;
+  std::size_t peer_host_need_bytes = 0;
   std::filesystem::path spill_dir;
   std::filesystem::path prompt_dir;
 };
 
 enum class Stage : std::uint8_t { video_dec, image_dec, audio_dec };
 
-constexpr std::size_t k_tight_codec_vram_bytes = std::size_t(16) << 30;
 constexpr std::size_t k_codec_preload_vram_bytes = std::size_t(1) << 30;
-
-constexpr bool allows_resident_codecs(bool is_preload_codecs, std::size_t vram_budget_bytes,
-                                      std::size_t device_total_bytes) noexcept {
-  if (!is_preload_codecs) return false;
-  const std::size_t effective_bytes =
-      vram_budget_bytes > 0
-          ? (device_total_bytes > 0 ? std::min(vram_budget_bytes, device_total_bytes) : vram_budget_bytes)
-          : device_total_bytes;
-  return effective_bytes > k_tight_codec_vram_bytes;
-}
 
 class Codecs {
  public:
@@ -308,7 +300,11 @@ class Codecs {
   Codecs(const Codecs&) = delete;
   Codecs& operator=(const Codecs&) = delete;
 
-  void configure(std::size_t vram_budget, bool is_preload_codecs);
+  void configure(std::size_t vram_budget, bool is_preload_codecs, std::size_t peer_host_need_bytes = 0);
+  void set_peer_host_need(std::size_t peer_host_need_bytes) noexcept;
+  static bool host_fits_codecs(const CodecPaths& paths) noexcept;
+  bool has_resident_text() const noexcept;
+  ResidencyStatus residency_status() const noexcept;
   void check_required(bool need_video_enc, bool need_video_dec, bool need_image_dec, bool need_audio) const;
   bool should_overlap_encode() const;
   void set_encode_overlap(bool active) noexcept;

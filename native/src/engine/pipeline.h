@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/os.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "gpu/profile.h"
@@ -17,6 +18,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace h3::engine {
@@ -38,6 +40,19 @@ struct OptionDef {
   bool allow_colon_suffix = false;
 };
 
+struct ResidencyStatus {
+  bool has_aux_stages = false;
+  bool preload_requested = false;
+  bool aux_resident = false;
+  os::HostTier aux_tier = os::HostTier::none;
+  std::size_t host_resident_bytes = 0;
+  std::size_t spill_bytes = 0;
+  std::uint64_t aux_evictions = 0;
+  std::uint64_t heap_parks = 0;
+  const char* degraded_reason = "";
+};
+static_assert(std::is_trivially_copyable_v<ResidencyStatus>);
+
 struct ModelSpec {
   const char* family = "";
   int total_blocks = 0;
@@ -49,6 +64,7 @@ struct ModelSpec {
   bool requires_prompt = true;
   bool is_upscaler = false;
   bool supports_image = true;
+  std::size_t min_vram_bytes = 0;
 };
 
 struct ProbedModel {
@@ -100,6 +116,8 @@ struct Pipeline {
     } catch (...) {}
   }
   virtual void set_cancel_flag(const std::atomic<bool>* flag) noexcept { (void)flag; }
+  virtual std::size_t vram_mapped_bytes() const noexcept { return 0; }
+  virtual ResidencyStatus residency_status() const noexcept { return {}; }
 };
 
 struct Family {

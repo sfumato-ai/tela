@@ -226,14 +226,16 @@ void SpillSession::sweep_stale(const fs::path& spill_root) noexcept {
   }
 }
 
-LayerTable LayerTable::open(std::size_t layer_bytes, int count, const fs::path& spill_dir) {
+LayerTable LayerTable::open(std::size_t layer_bytes, int count, const fs::path& spill_dir,
+                            std::size_t peer_host_need_bytes) {
   if (count <= 0 || layer_bytes == 0)
     throw std::invalid_argument("LayerTable::open: count and layer_bytes must be positive");
   std::vector<std::size_t> sizes(static_cast<std::size_t>(count), layer_bytes);
-  return open(std::span<const std::size_t>(sizes), spill_dir);
+  return open(std::span<const std::size_t>(sizes), spill_dir, peer_host_need_bytes);
 }
 
-LayerTable LayerTable::open(std::span<const std::size_t> layer_bytes, const fs::path& spill_dir) {
+LayerTable LayerTable::open(std::span<const std::size_t> layer_bytes, const fs::path& spill_dir,
+                            std::size_t peer_host_need_bytes) {
   if (layer_bytes.empty() || layer_bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
     throw std::invalid_argument("LayerTable::open: invalid layer count");
   constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
@@ -256,7 +258,9 @@ LayerTable LayerTable::open(std::span<const std::size_t> layer_bytes, const fs::
     spill_free_bytes += spill_aligned;
     t.slot_bytes_ = std::max(t.slot_bytes_, sz);
   }
-  if (os::prefers_nvme_spill(t.total_bytes_)) {
+  const std::size_t need =
+      (t.total_bytes_ > k_max - peer_host_need_bytes) ? k_max : (t.total_bytes_ + peer_host_need_bytes);
+  if (os::prefers_nvme_spill(need)) {
     t.session_ = SpillSession::open(spill_dir, spill_free_bytes);
     t.spilled_.resize(n);
     t.stage_.resize(t.slot_bytes_);

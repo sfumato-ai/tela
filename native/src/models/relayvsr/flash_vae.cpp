@@ -565,7 +565,6 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, const std::uint8_t
   const std::size_t in_stride = round_up(in_frame_bytes, std::size_t(256));
   const std::size_t out_stride = round_up(out_frame_bytes, std::size_t(256));
   const std::size_t stage_bytes = async_u8 ? (2 * (in_stride + out_stride)) : 0u;
-  const std::size_t pin_headroom = os::host_pin_headroom_bytes();
   std::unique_ptr<Pinned> host_stage;
   gpu::Stream copy_stream;
   gpu::Event in_consumed[2];
@@ -577,9 +576,7 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, const std::uint8_t
   std::uint8_t* in_pin[2] = {nullptr, nullptr};
   std::uint8_t* out_pin[2] = {nullptr, nullptr};
   if (async_u8) {
-    host_stage = (os::host_mem_available_bytes() >= stage_bytes + pin_headroom)
-                     ? std::make_unique<Pinned>(stage_bytes, pin_headroom)
-                     : Pinned::unpinned(stage_bytes);
+    host_stage = try_pin(stage_bytes, os::host_pin_headroom_bytes());
     auto* base = reinterpret_cast<std::uint8_t*>(host_stage->data());
     in_pin[0] = base;
     in_pin[1] = base + in_stride;

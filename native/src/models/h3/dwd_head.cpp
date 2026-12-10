@@ -464,6 +464,26 @@ int SolH3DWDHead::validate(const std::filesystem::path& path) {
   return validate_dwd_header(st, path);
 }
 
+std::size_t SolH3DWDHead::working_set_bytes(const std::filesystem::path& path, int video_t, int video_h_lat,
+                                            int video_w_lat) {
+  const Safetensors st(path);
+  const int num_layers = validate_dwd_header(st, path);
+  Impl dry;
+  dry.blocks.resize(num_layers);
+  Bump m = Bump::measure();
+  dry.place_weights(m, st, num_layers, nullptr);
+  std::size_t total = m.bytes();
+  if (video_t > 0 && video_h_lat > 0 && video_w_lat > 0 && (video_h_lat % 2) == 0 && (video_w_lat % 2) == 0) {
+    const int ph = video_h_lat / 2, pw = video_w_lat / 2;
+    const DwdGeometry geo = build_geometry(video_t, video_h_lat, video_w_lat);
+    const nn::Tensor<const __nv_bfloat16> video_view{nullptr, video_t * ph * pw, k_dit_hidden};
+    nn::Ctx measure_ctx = nn::Ctx::measure();
+    dry.run_decode(measure_ctx, geo, video_view, nullptr, ph, pw, nullptr);
+    total += measure_ctx.total_bytes();
+  }
+  return total;
+}
+
 std::unique_ptr<SolH3DWDHead> SolH3DWDHead::load(const std::filesystem::path& path, cudaStream_t stream) {
   Safetensors st(path);
   const int num_layers = validate_dwd_header(st, path);

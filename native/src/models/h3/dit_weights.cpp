@@ -910,11 +910,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   }
   uploader.drain();
   gpu::sync_setup(stream);
-  const os::HostMemInfo mem = os::host_mem_info();
-  const bool drop_page_cache =
-      mem.total_bytes > 0 &&
-      (mem.total_bytes < (std::size_t(48) << 30) || mem.effective_available_bytes() < file.total_bytes() + (std::size_t(16) << 30));
-  if (drop_page_cache) {
+  if (os::plan_host_tier(file.total_bytes(), 0, vram::probe_host_budget(model.heap.device())) == os::HostTier::disk) {
     file.advise_dontneed();
     os::trim_working_set(std::size_t(256) << 20);
   }

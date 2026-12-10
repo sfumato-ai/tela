@@ -100,6 +100,9 @@ class RelayFlashVae {
 
   bool is_loaded() const noexcept { return loaded_; }
   const FlashConfig& config() const noexcept { return cfg_; }
+  std::size_t vram_mapped_bytes() const noexcept {
+    return weights_arena_.capacity() + state_arena_.capacity() + scratch_.capacity();
+  }
 
   void decode(const __nv_bfloat16* z0_fhwc_host, const std::uint8_t* lr_rgb_u8_host, int frames, int h_in, int w_in,
               const std::vector<int>& keyframes, float detail, plan::CudaGraph graph_mode, std::uint8_t* out_rgb_u8_host,

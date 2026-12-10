@@ -1,12 +1,14 @@
 #include "models/h3/stages.h"
 
 #include "core/check.h"
+#include "core/cuda_raii.h"
 #include "core/duty.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
 #include "models/common/blob_store.h"
+#include "models/common/vram.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/h3/audio_vae.h"
 #include "models/h3/cache.h"
@@ -33,12 +35,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
-struct ResidencyPolicy {
-  static constexpr std::size_t k_overlap_min_vram = std::size_t(18) << 30;
-  static constexpr std::size_t k_overlap_min_free = std::size_t(7680) << 20;
-  static constexpr std::size_t k_resident_floor = std::size_t(8) << 30;
-  static constexpr std::size_t k_overlap_headroom = std::size_t(512) << 20;
-};
+constexpr std::size_t k_overlap_headroom_bytes = std::size_t(512) << 20;
 
 std::vector<std::string> remake_prefix_segments(int frames, std::span<const int> picture_indices, bool include_video) {
   std::vector<std::string> segs;
@@ -168,10 +165,16 @@ struct Codecs::Impl {
   CodecPaths paths;
   fs::path tokenizer_dir;
   BlobStore prompt_store;
+  int device = 0;
+  std::size_t text_est_bytes = 0;
   std::atomic<std::size_t> vram_budget{0};
+  std::atomic<std::size_t> peer_host_need{0};
   std::atomic<bool> is_preload_codecs{false};
   std::atomic<int> encode_overlap_count{0};
   mutable std::atomic<std::size_t> overlap_need_bytes{0};
+  mutable std::atomic<std::uint64_t> aux_evictions{0};
+  mutable std::atomic<const char*> degraded_reason{""};
+  mutable std::atomic<bool> logged_degraded{false};
 
   mutable std::mutex state_mu;
   cudaStream_t prompt_stream = nullptr;
@@ -207,7 +210,9 @@ struct Codecs::Impl {
       : paths(p),
         tokenizer_dir(find_tokenizer(p)),
         prompt_store(p.prompt_dir, k_prompt_blob_version),
+        device(p.device),
         vram_budget(p.vram_budget.value_or(parse::default_vram_budget_bytes())),
+        peer_host_need(p.peer_host_need_bytes),
         is_preload_codecs(p.is_preload_codecs.value_or(parse::default_preload_codecs())) {
     std::error_code ec;
     if (paths.text_precision != text_encoder::WeightPrecision::w4a8 && !paths.text_encoder.empty() &&
@@ -218,6 +223,9 @@ struct Codecs::Impl {
       } catch (const std::exception&) {
       }
     }
+    text_est_bytes = paths.text_encoder.empty()
+                         ? 0
+                         : text_encoder::estimate_host_bytes(paths.text_encoder, paths.text_precision);
     if (can_keep_resident()) preload_all();
   }
 
@@ -287,35 +295,41 @@ struct Codecs::Impl {
     return prompt_stream;
   }
 
-  bool can_keep_resident() const {
+  bool can_keep_resident() const noexcept {
     const bool preload = is_preload_codecs.load(std::memory_order_acquire);
-    const std::size_t budget = vram_budget.load(std::memory_order_acquire);
-    if (!preload) return false;
-    std::size_t free_bytes = 0, total_bytes = 0;
-    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
-      (void)cudaGetLastError();
-      total_bytes = 0;
+    if (!preload) {
+      degraded_reason.store("preload_disabled", std::memory_order_release);
+      return false;
     }
-    if (!allows_resident_codecs(preload, budget, total_bytes)) return false;
-    bool any_resident = false;
+    bool warm = false;
+    std::size_t text_owned_ram = 0;
     {
       std::lock_guard<std::mutex> lock(state_mu);
-      any_resident = text || video_enc || video_dec || image_dec || audio || audio_dec;
+      warm = (text != nullptr);
+      if (text) text_owned_ram = text_encoder::host_allocated_bytes(*text);
     }
-    const os::HostMemInfo mem = os::host_mem_info();
-    const std::size_t avail = mem.effective_available_bytes();
-    const std::size_t total = mem.total_bytes;
-    if (total == 0) return true;
-    const bool text_is_w4 = paths.text_precision == text_encoder::WeightPrecision::int4 ||
-                            paths.text_precision == text_encoder::WeightPrecision::w4a8 ||
-                            text_encoder::is_nvfp4_precision(paths.text_precision);
-    const std::size_t text_bytes = text_encoder::estimate_host_bytes(paths.text_encoder, paths.text_precision);
-    const std::size_t min_total = text_is_w4 ? (text_bytes * 2) : ((text_bytes * 3) / 2);
-    const std::size_t min_avail =
-        !any_resident ? (text_is_w4 ? (text_bytes + (std::size_t(2) << 30))
-                                    : std::min(text_bytes / 2, std::size_t(12) << 30))
-                      : std::min(text_bytes / 2, ResidencyPolicy::k_resident_floor);
-    return total > min_total && avail >= min_avail;
+    const std::size_t peer = peer_host_need.load(std::memory_order_acquire);
+    const std::size_t extra_ram = (text_owned_ram > 0) ? peer : vram::sat_add(text_est_bytes, peer);
+    os::HostBudget b = vram::probe_host_budget(device);
+    if (warm && b.total_bytes > 0) {
+      const std::size_t k_hyst = std::min(std::size_t(256) << 20, os::host_reserve_bytes(b.total_bytes) / 2);
+      b.avail_bytes = vram::sat_add(b.avail_bytes, k_hyst);
+    }
+    if (os::plan_host_tier(extra_ram, 0, b) != os::HostTier::disk) {
+      degraded_reason.store("", std::memory_order_release);
+      logged_degraded.store(false, std::memory_order_release);
+      return true;
+    }
+    degraded_reason.store("host_ram_insufficient", std::memory_order_release);
+    if (!logged_degraded.exchange(true, std::memory_order_acq_rel)) {
+      log("codecs",
+          std::format("preload_codecs degraded to disk (reason=host_ram_insufficient need_gib={:.2f} avail_gib={:.2f} "
+                      "total_gib={:.2f})",
+                      double(extra_ram) / double(std::size_t(1) << 30),
+                      double(b.avail_bytes) / double(std::size_t(1) << 30),
+                      double(b.total_bytes) / double(std::size_t(1) << 30)));
+    }
+    return false;
   }
 
   template <class Ptr, class Loader>
@@ -345,6 +359,7 @@ struct Codecs::Impl {
         .spill_dir = paths.spill_dir,
         .plato_key = paths.plato_key,
         .target_hidden = model::text_dim,
+        .peer_host_need_bytes = peer_host_need.load(std::memory_order_acquire),
     };
     auto loaded = text_encoder::open(paths.text_encoder, tokenizer_dir, opts);
     std::lock_guard<std::mutex> lock(state_mu);
@@ -451,12 +466,14 @@ struct Codecs::Impl {
     return out;
   }
 
-  void apply_budget(std::size_t budget, bool preload) {
+  void apply_budget(std::size_t budget, bool preload, std::size_t peer_need) {
     cancel_and_drain();
     {
       std::lock_guard<std::mutex> lock(state_mu);
       vram_budget.store(budget, std::memory_order_release);
       is_preload_codecs.store(preload, std::memory_order_release);
+      peer_host_need.store(peer_need, std::memory_order_release);
+      logged_degraded.store(false, std::memory_order_release);
       if (text) text_encoder::set_vram_budget(*text, budget);
       if (video_enc) video_enc->set_vram_budget(budget);
       if (video_dec) video_dec->set_vram_budget(budget);
@@ -479,13 +496,16 @@ struct Codecs::Impl {
 bool Codecs::should_overlap_encode() const {
   if (gpu::is_paced()) return false;
   if (!impl_->has_resident_text()) return false;
-  const std::size_t budget = impl_->vram_budget.load(std::memory_order_acquire);
-  if (budget > 0 && budget < ResidencyPolicy::k_overlap_min_vram) return false;
-  std::size_t free_b = 0, total_b = 0;
-  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-  const std::size_t need =
-      std::max(ResidencyPolicy::k_overlap_min_free, impl_->overlap_need_bytes.load(std::memory_order_acquire));
-  return total_b >= ResidencyPolicy::k_overlap_min_vram && free_b >= need;
+  const std::size_t need = impl_->overlap_need_bytes.load(std::memory_order_acquire);
+  if (need == 0) return false;
+  try {
+    gpu::DeviceGuard dg(impl_->device);
+    const std::size_t usable =
+        vram::usable_bytes(impl_->device, 0, impl_->vram_budget.load(std::memory_order_acquire));
+    return usable >= need;
+  } catch (...) {
+    return false;
+  }
 }
 
 void Codecs::set_encode_overlap(bool active) noexcept {
@@ -502,8 +522,48 @@ Codecs::Codecs(const CodecPaths& paths) {
 
 Codecs::~Codecs() = default;
 
-void Codecs::configure(std::size_t vram_budget, bool is_preload_codecs) {
-  impl_->apply_budget(vram_budget, is_preload_codecs);
+void Codecs::configure(std::size_t vram_budget, bool is_preload_codecs, std::size_t peer_host_need_bytes) {
+  impl_->apply_budget(vram_budget, is_preload_codecs, peer_host_need_bytes);
+}
+
+void Codecs::set_peer_host_need(std::size_t peer_host_need_bytes) noexcept {
+  impl_->peer_host_need.store(peer_host_need_bytes, std::memory_order_release);
+}
+
+bool Codecs::host_fits_codecs(const CodecPaths& paths) noexcept {
+  const std::size_t text_bytes =
+      paths.text_encoder.empty() ? 0 : text_encoder::estimate_host_bytes(paths.text_encoder, paths.text_precision);
+  return os::plan_host_tier(vram::sat_add(text_bytes, paths.peer_host_need_bytes), 0,
+                            vram::probe_host_budget(paths.device)) != os::HostTier::disk;
+}
+
+bool Codecs::has_resident_text() const noexcept { return impl_->has_resident_text(); }
+
+ResidencyStatus Codecs::residency_status() const noexcept {
+  ResidencyStatus st{};
+  st.has_aux_stages = true;
+  st.preload_requested = impl_->is_preload_codecs.load(std::memory_order_acquire);
+  st.aux_evictions = impl_->aux_evictions.load(std::memory_order_relaxed);
+  st.degraded_reason = impl_->degraded_reason.load(std::memory_order_acquire);
+  std::lock_guard<std::mutex> lock(impl_->state_mu);
+  const bool has_text = (impl_->text != nullptr);
+  const bool has_any_vae = (impl_->video_enc != nullptr || impl_->video_dec != nullptr || impl_->image_dec != nullptr ||
+                            impl_->audio != nullptr || impl_->audio_dec != nullptr);
+  st.aux_resident = has_text || has_any_vae;
+  if (has_text) {
+    st.aux_tier = text_encoder::host_tier(*impl_->text);
+    st.host_resident_bytes += text_encoder::host_allocated_bytes(*impl_->text);
+    st.spill_bytes += text_encoder::host_spill_bytes(*impl_->text);
+  } else if (has_any_vae) {
+    st.aux_tier = os::HostTier::host_pageable;
+  } else {
+    st.aux_tier = os::HostTier::disk;
+  }
+  if (impl_->video_dec) st.host_resident_bytes += vae::Decoder::host_bytes(impl_->paths.vae_decode_precision);
+  if (impl_->image_dec) st.host_resident_bytes += vae::ImageDecoder::host_bytes(impl_->paths.image_vae);
+  if (impl_->audio_dec) st.host_resident_bytes += audio_vae::decode_weight_bytes();
+  if (impl_->audio) st.host_resident_bytes += impl_->audio->weight_bytes;
+  return st;
 }
 
 void Codecs::check_required(bool need_video_enc, bool need_video_dec, bool need_image_dec, bool need_audio) const {
@@ -549,6 +609,7 @@ void Codecs::finish_encode() {
     impl_->video_enc.reset();
     impl_->audio.reset();
     if (had_text) {
+      impl_->aux_evictions.fetch_add(1, std::memory_order_relaxed);
       perf::state().text_evictions.fetch_add(1, std::memory_order_relaxed);
       log("codecs", "evicted text_encoder after encode");
     }
@@ -992,7 +1053,7 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
   }
 
   impl_->overlap_need_bytes.store(
-      (need_prompt && vae_need > 0) ? (vae_need + text_need + ResidencyPolicy::k_overlap_headroom) : 0,
+      (need_prompt && vae_need > 0) ? (vae_need + text_need + k_overlap_headroom_bytes) : 0,
       std::memory_order_release);
   return std::max(vae_need, text_need);
 }
@@ -1026,11 +1087,7 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
     else if (st == Stage::image_dec) total_bytes += vae::ImageDecoder::host_bytes(impl_->paths.image_vae);
     else if (st == Stage::audio_dec) total_bytes += audio_vae::decode_weight_bytes();
   }
-  const os::HostMemInfo mem = os::host_mem_info();
-  const std::size_t headroom_bytes =
-      mem.total_bytes > 0 ? std::min(std::size_t(4) << 30, mem.total_bytes / 4) : (std::size_t(4) << 30);
-  const std::size_t avail_bytes = mem.effective_available_bytes();
-  if (mem.total_bytes > 0 && avail_bytes < total_bytes + headroom_bytes) return {};
+  if (os::plan_host_tier(total_bytes, 0, vram::probe_host_budget(impl_->device)) == os::HostTier::disk) return {};
 
   auto cancel = std::make_shared<std::atomic<bool>>(false);
   auto fut = std::async(

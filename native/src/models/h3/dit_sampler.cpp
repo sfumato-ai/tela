@@ -528,15 +528,19 @@ void run_dwd_head(Model& model, const Request& request, const DwdCapture& captur
   if (model.graph_cache) model.graph_cache->clear();
   cfg.arena.release();
   model.arena.release();
-  std::size_t free_b = 0, total_b = 0;
-  CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-  const bool tight_dwd =
-      (model.vram_budget > 0 && model.vram_budget <= (std::size_t(12) << 30)) || (free_b < (std::size_t(4) << 30));
-  if (tight_dwd) {
+  const std::size_t dwd_need =
+      SolH3DWDHead::working_set_bytes(request.dwd_adapter, request.video_t, request.video_h, request.video_w);
+  int dev = model.heap.device();
+  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); dev = 0; }
+  const std::size_t usable = vram::usable_bytes_or_fallback(dev, 0, model.vram_budget);
+  if (usable < vram::sat_add(dwd_need, std::size_t(256) << 20)) {
     bool parked = false;
     if (model.heap.used() > 0 && !model.heap.is_parked()) { model.heap.park(stream, HostPin::unpinned); parked = true; }
     if (model.branch_heap.used() > 0 && !model.branch_heap.is_parked()) { model.branch_heap.park(stream, HostPin::unpinned); parked = true; }
-    if (parked) perf::state().record_heap_park("dwd_vram");
+    if (parked) {
+      model.heap_parks.fetch_add(1, std::memory_order_relaxed);
+      perf::state().record_heap_park("dwd_vram");
+    }
   }
   const std::unique_ptr<SolH3DWDHead> head = SolH3DWDHead::load(request.dwd_adapter, stream);
   DwdOutput dwd = head->decode(capture.video_h, capture.t_emb, request.video_t, request.video_h, request.video_w,

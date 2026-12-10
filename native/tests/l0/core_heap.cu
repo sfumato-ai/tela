@@ -254,7 +254,9 @@ void test_host_pin_budgets() {
 
   {
     h3::perf::state().reset();
-    h3::os::set_env("H3_HOST_RAM_MB", "10");
+    const std::size_t priv_mb = (h3::os::process_private_rss_bytes() + MiB - 1) / MiB;
+    const std::size_t target_mb = std::max<std::size_t>(10, ((priv_mb + 8) * 4 + 2) / 3);
+    h3::os::set_env("H3_HOST_RAM_MB", std::to_string(target_mb).c_str());
     h3::Heap heap;
     heap.reserve_host(12 * MiB, 8 * MiB);
     require(heap.has_host() && heap.host_is_pinned() && heap.host_pinned_offset() == 8 * MiB &&

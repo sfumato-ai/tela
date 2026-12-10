@@ -645,12 +645,8 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l,
       false, false, expected_branch_bytes, branch_non_block_bytes);
   detail::drain_uploader(l);
   gpu::sync_setup(l.stream);
-  const os::HostMemInfo mem = os::host_mem_info();
-  const bool drop_page_cache =
-      mem.total_bytes > 0 &&
-      (mem.total_bytes < (std::size_t(48) << 30) ||
-       mem.effective_available_bytes() < src_owner->total_bytes() + (std::size_t(16) << 30));
-  if (drop_page_cache) {
+  if (os::plan_host_tier(src_owner->total_bytes(), 0, vram::probe_host_budget(model.heap.device())) ==
+      os::HostTier::disk) {
     src_owner->advise_dontneed();
     os::trim_working_set(std::size_t(256) << 20);
   }

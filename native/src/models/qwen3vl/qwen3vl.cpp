@@ -55,6 +55,7 @@ struct Encoder {
   linear::Path nvfp4_down_path = linear::Path::w4a8;
   Nvfp4Mode nvfp4_mode = Nvfp4Mode::native;
   std::size_t vram_budget = 0;
+  std::size_t peer_host_need_bytes = 0;
   std::array<int, 2> saliency_layers = {24, 40};
   std::optional<PlatoKey> plato_key;
   Arena arena;
@@ -72,6 +73,7 @@ struct Encoder {
         nvfp4_down_path(opts.precision == WeightPrecision::nvfp4a8 ? linear::Path::w4a8 : down_path),
         nvfp4_mode(emulate ? Nvfp4Mode::emulate : Nvfp4Mode::native),
         vram_budget(opts.vram_budget_bytes),
+        peer_host_need_bytes(opts.peer_host_need_bytes),
         saliency_layers(opts.saliency_layers) {
     file.emplace(checkpoint);
     embed = detail::read_embed_meta(*file);
@@ -105,23 +107,23 @@ struct Encoder {
                                  std::to_string(facts.cc) + " impact=dequant_nvfp4_to_bf16");
         }
       }
-      host = load_nvfp4(*file, cfg, opts.precision, load_vis, opts.allow_pin, opts.spill_dir);
+      host = load_nvfp4(*file, cfg, opts.precision, load_vis, opts.allow_pin, opts.spill_dir, opts.peer_host_need_bytes);
     } else if (ckpt_is_nvfp4) {
       throw std::runtime_error(checkpoint.string() +
                                ": checkpoint is NVFP4; pass --quant text=nvfp4 or --quant text=nvfp4a8");
     } else if (ckpt_is_w4a8) {
-      host = load_w4a8(*file, cfg, load_vis, opts.allow_pin);
+      host = load_w4a8(*file, cfg, load_vis, opts.allow_pin, opts.peer_host_need_bytes);
     } else if (opts.precision == WeightPrecision::w4a8) {
       throw std::runtime_error(checkpoint.string() +
                                ": --quant text=w4a8 requires a W4A8 INT4 text encoder checkpoint; export one via "
                                "`tela quantize --format int4 --in <int8_ckpt> -o <out.safetensors>`");
     } else if (opts.precision == WeightPrecision::bf16 ||
                (ckpt_is_bf16 && opts.precision == WeightPrecision::int8)) {
-      host = load_bf16(*file, cfg, load_vis, opts.allow_pin);
+      host = load_bf16(*file, cfg, load_vis, opts.allow_pin, opts.peer_host_need_bytes);
     } else if (opts.precision == WeightPrecision::int4) {
-      host = load_w4(*file, cfg, checkpoint, load_vis, opts.spill_dir);
+      host = load_w4(*file, cfg, checkpoint, load_vis, opts.spill_dir, opts.peer_host_need_bytes);
     } else {
-      host = load(*file, cfg, load_vis, opts.allow_pin);
+      host = load(*file, cfg, load_vis, opts.allow_pin, opts.peer_host_need_bytes);
     }
     if (host.region || host.store || !host.mapped_files.empty()) file.reset();
   }
@@ -138,7 +140,6 @@ Nvfp4Mode detect_nvfp4_mode() noexcept {
 constexpr std::size_t k_align = 256;
 constexpr std::size_t k_cublas_workspace = std::size_t(4) << 20;
 constexpr std::size_t k_tight_vram_bytes = std::size_t(12) << 30;
-constexpr std::size_t k_auto_tight_total_vram = std::size_t(13) << 30;
 
 std::size_t row_bytes_of(const Config& cfg) noexcept { return std::size_t(cfg.hidden) * sizeof(__nv_bfloat16); }
 
@@ -1039,7 +1040,11 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
         }
         cv.notify_all();
       }
-      if (used_mmap && e.file) detail::release_checkpoint_pages(*e.file);
+      if (used_mmap && e.file &&
+          os::plan_host_tier(vram::sat_add(e.file->total_bytes(), e.peer_host_need_bytes), 0,
+                             vram::probe_host_budget()) == os::HostTier::disk) {
+        detail::release_checkpoint_pages(*e.file);
+      }
     } catch (...) {
       {
         std::lock_guard<std::mutex> lk(mu);
@@ -1616,6 +1621,33 @@ void release_scratch(Encoder& encoder) {
   if (encoder.plato_key) encoder.plato_key->release_gpu();
   if (encoder.uploader) encoder.uploader->release_gpu();
   encoder.d2h_stage.reset();
+}
+
+std::size_t host_allocated_bytes(const Encoder& encoder) noexcept {
+  if (encoder.host.region) return encoder.host.region->size();
+  if (encoder.host.store && !encoder.host.store.spilled() && encoder.host.store.ram())
+    return encoder.host.store.ram()->size();
+  return 0;
+}
+
+std::size_t host_spill_bytes(const Encoder& encoder) noexcept {
+  if (encoder.host.store && encoder.host.store.spilled()) return encoder.host.store.total_bytes();
+  return 0;
+}
+
+os::HostTier host_tier(const Encoder& encoder) noexcept {
+  if (encoder.host.is_pinned()) return os::HostTier::host_pinned;
+  if (encoder.host.region || (encoder.host.store && !encoder.host.store.spilled()))
+    return os::HostTier::host_pageable;
+  if (encoder.host.store && encoder.host.store.spilled()) return os::HostTier::disk;
+  std::size_t file_bytes = encoder.file ? encoder.file->total_bytes() : 0;
+  for (const auto& mf : encoder.host.mapped_files)
+    if (mf) file_bytes = vram::sat_add(file_bytes, mf->size());
+  if (file_bytes == 0) return os::HostTier::disk;
+  return os::plan_host_tier(vram::sat_add(file_bytes, encoder.peer_host_need_bytes), 0,
+                            vram::probe_host_budget()) != os::HostTier::disk
+             ? os::HostTier::host_pageable
+             : os::HostTier::disk;
 }
 
 std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_rows, int cached_rows,

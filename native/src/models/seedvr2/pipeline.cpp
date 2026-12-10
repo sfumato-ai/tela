@@ -235,21 +235,26 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     const int h_lat = h_pad / 8;
     const int w_lat = w_pad / 8;
 
-    const bool tight_budget = (vram_budget_bytes_ > 0 && vram_budget_bytes_ <= (std::size_t(6) << 30)) || is_oneshot_;
-
-    const auto t_enc0 = Clock::now();
-    if (tight_budget && dit_.is_loaded()) {
-      dit_.release_vram();
-    }
     const Safetensors vae_st(vae_path_);
+    const std::size_t enc_need = vram::sat_add(vae_st.total_bytes(), std::size_t(1) << 30);
+    const auto t_enc0 = Clock::now();
+    if (dit_.is_loaded() && (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < enc_need)) {
+      if (is_oneshot_ || os::plan_host_tier(dit_.host_bytes(), 0, vram::probe_host_budget(device_)) == os::HostTier::disk)
+        dit_.release_vram();
+      else
+        dit_.free_vram(stream);
+    }
     vae_.load_encoder(vae_st, stream);
     bool enc_tiled = false;
     const std::vector<float> z_cond =
         vae_.encode(resized_u8.data(), t_in, target_h, target_w, opts_.tile_size, opts_.tile_overlap,
                     vram_budget_bytes_, stream, &enc_tiled);
     sample_peak();
-    if (tight_budget) vae_.release_vram();
-    else vae_.release_encoder();
+    if (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) <
+                           vram::sat_add(dit_.host_bytes(), std::size_t(512) << 20))
+      vae_.release_vram();
+    else
+      vae_.release_encoder();
     res.encode_ms = elapsed_ms(t_enc0);
     emit_progress(fn, ctx, H3_STAGE_ENCODE_DONE, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in);
 
@@ -380,9 +385,14 @@ class SeedVr2Pipeline final : public engine::Pipeline {
       }
     }
     chunk_arena.release();
-    if (tight_budget) dit_.release_vram();
-    else if (vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < (std::size_t(3) << 30)) {
-      dit_.free_vram(stream);
+    const std::size_t dec_need = vram::sat_add(vae_st.total_bytes(), std::size_t(1536) << 20);
+    if (is_oneshot_) {
+      dit_.release_vram();
+    } else if (vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < dec_need) {
+      if (os::plan_host_tier(dit_.host_bytes(), 0, vram::probe_host_budget(device_)) == os::HostTier::disk)
+        dit_.release_vram();
+      else
+        dit_.free_vram(stream);
     }
     res.sample_ms = elapsed_ms(t_samp0);
 
@@ -425,11 +435,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     const std::size_t cf_stage_bytes =
         round_up(content_bytes, std::size_t(256)) + round_up(target_frame_elems, std::size_t(256)) +
         round_up(out_frame_bytes, std::size_t(256));
-    const std::size_t cf_headroom = os::host_pin_headroom_bytes();
-    std::unique_ptr<Pinned> cf_stage =
-        (os::host_mem_available_bytes() >= cf_stage_bytes + cf_headroom)
-            ? std::make_unique<Pinned>(cf_stage_bytes, cf_headroom)
-            : Pinned::unpinned(cf_stage_bytes);
+    std::unique_ptr<Pinned> cf_stage = try_pin(cf_stage_bytes, os::host_pin_headroom_bytes());
     auto* content_pin = reinterpret_cast<float*>(cf_stage->data());
     auto* style_u8_pin = reinterpret_cast<std::uint8_t*>(cf_stage->data() + round_up(content_bytes, std::size_t(256)));
     auto* out_u8_pin = reinterpret_cast<std::uint8_t*>(cf_stage->data() + round_up(content_bytes, std::size_t(256)) +
@@ -477,6 +483,19 @@ class SeedVr2Pipeline final : public engine::Pipeline {
   void release_vram(cudaStream_t stream) noexcept override {
     (void)stream;
     release_vram_impl();
+  }
+
+  std::size_t vram_mapped_bytes() const noexcept override {
+    return dit_.vram_mapped_bytes() + vae_.encoder_weight_bytes() + vae_.decoder_weight_bytes();
+  }
+
+  engine::ResidencyStatus residency_status() const noexcept override {
+    return {
+        .has_aux_stages = false,
+        .aux_tier = os::HostTier::none,
+        .host_resident_bytes = dit_.host_shadow_bytes(),
+        .spill_bytes = dit_.spill_bytes(),
+    };
   }
 
  private:

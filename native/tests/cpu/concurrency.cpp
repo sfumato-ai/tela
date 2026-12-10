@@ -764,7 +764,7 @@ void test_concurrent_shared_mapped_file_read_direct() {
   struct ResetGuard {
     ~ResetGuard() noexcept { os::clear_host_ram_budget_bytes(); }
   } guard;
-  os::set_host_ram_budget_bytes(std::size_t(16) << 30);
+  os::set_host_ram_budget_bytes(1);
 
   const fs::path root = check::disk_scratch("tsan_spill_direct");
   std::error_code ec;

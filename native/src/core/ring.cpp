@@ -16,7 +16,6 @@ namespace h3 {
 namespace {
 
 constexpr std::size_t k_huge_bytes = std::size_t(2) << 20;
-std::atomic<std::size_t> g_pinned_bytes{0};
 
 std::size_t align_page_checked(std::size_t bytes) {
   if (bytes == 0) throw std::invalid_argument("Pinned: size must be nonzero");
@@ -49,7 +48,7 @@ std::unique_ptr<Pinned> Pinned::reserved(std::size_t bytes) {
   return std::unique_ptr<Pinned>(new Pinned(bytes, ReservedTag{}));
 }
 
-std::size_t Pinned::total_pinned_bytes() noexcept { return g_pinned_bytes.load(std::memory_order_relaxed); }
+std::size_t Pinned::total_pinned_bytes() noexcept { return os::currently_pinned_bytes(); }
 
 PinPlan check_pin_budget(const PinBudget& b) noexcept {
   const auto fits = [&](std::size_t need, std::size_t avail) noexcept {
@@ -128,16 +127,17 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
   if (is_pinned_ && pinned_base_ == data_ + start && pinned_bytes_ == span) return true;
 
   unpin();
+  auto& pinned_counter = os::detail::pinned_bytes_counter();
   PinBudget budget{
       .span_bytes = span,
       .headroom_bytes = headroom_bytes > 0 ? headroom_bytes : os::host_pin_headroom_bytes(),
-      .pinned_bytes = g_pinned_bytes.load(std::memory_order_relaxed),
+      .pinned_bytes = pinned_counter.load(std::memory_order_relaxed),
       .pin_limit_bytes = os::host_pin_limit_bytes(),
       .mem = os::host_mem_info(),
       .residency = os::host_range_residency(data_ + start, span),
       .is_reserved = is_reserved_,
   };
-  const PinPlan plan = reserve_pin_budget(g_pinned_bytes, budget);
+  const PinPlan plan = reserve_pin_budget(pinned_counter, budget);
   if (plan == PinPlan::low_host_ram || plan == PinPlan::pin_limit) {
     if (perf_key)
       perf::state().note(perf_key, plan == PinPlan::low_host_ram ? "low_host_ram" : "cudaHostRegister_fallback");
@@ -148,7 +148,7 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
     try {
       os::commit_host(data_, start, span);
     } catch (...) {
-      release_pin_budget(g_pinned_bytes, span);
+      release_pin_budget(pinned_counter, span);
       throw;
     }
   }
@@ -159,7 +159,7 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
     is_pinned_ = true;
     return true;
   }
-  release_pin_budget(g_pinned_bytes, span);
+  release_pin_budget(pinned_counter, span);
   (void)cudaGetLastError();
   if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
   return false;
@@ -168,7 +168,7 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
 void Pinned::unpin() noexcept {
   if (is_pinned_ && pinned_base_) {
     (void)cudaHostUnregister(pinned_base_);
-    release_pin_budget(g_pinned_bytes, pinned_bytes_);
+    release_pin_budget(os::detail::pinned_bytes_counter(), pinned_bytes_);
   }
   pinned_base_ = nullptr;
   pinned_bytes_ = 0;

@@ -96,6 +96,7 @@ std::filesystem::path find_preset(std::string_view name, const std::filesystem::
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir = {});
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts);
 RenderMeta render_meta(const h3_engine* engine);
+ResidencyStatus residency_status(const h3_engine* engine) noexcept;
 std::filesystem::path resolved_checkpoint(const h3_engine* engine);
 enum class RefModKind : std::uint8_t { image, video, audio };
 

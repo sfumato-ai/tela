@@ -106,8 +106,10 @@ class LayerTable {
   LayerTable& operator=(LayerTable&&) noexcept = default;
   ~LayerTable() noexcept = default;
 
-  static LayerTable open(std::size_t layer_bytes, int count, const std::filesystem::path& spill_dir = {});
-  static LayerTable open(std::span<const std::size_t> layer_bytes, const std::filesystem::path& spill_dir = {});
+  static LayerTable open(std::size_t layer_bytes, int count, const std::filesystem::path& spill_dir = {},
+                         std::size_t peer_host_need_bytes = 0);
+  static LayerTable open(std::span<const std::size_t> layer_bytes, const std::filesystem::path& spill_dir = {},
+                         std::size_t peer_host_need_bytes = 0);
   static std::size_t ram_bytes(std::size_t layer_bytes, int count) noexcept;
 
   std::byte* stage(int layer);

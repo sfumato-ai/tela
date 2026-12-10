@@ -230,8 +230,10 @@ class RelayVsrPipeline final : public engine::Pipeline {
     const auto t_samp0 = Clock::now();
     emit_progress(fn, ctx, H3_STAGE_SAMPLE_START, 0, 1, 0, arch_.depth, out_w, out_h, t_in);
 
-    const bool tight_budget = (vram_budget_bytes_ > 0 && vram_budget_bytes_ <= (std::size_t(7) << 30)) || is_oneshot_;
-    if (tight_budget && vae_.is_loaded()) vae_.release_vram();
+    if (vae_.is_loaded() &&
+        (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) <
+                            vram::sat_add(dit_.host_bytes(), std::size_t(512) << 20)))
+      vae_.release_vram();
     if (!dit_.is_loaded()) {
       auto dit_st = std::make_shared<const Safetensors>(ckpt_path_);
       dit_.load(std::move(dit_st), arch_, target_format_, vram_budget_bytes_, spill_dir_, stream);
@@ -282,10 +284,17 @@ class RelayVsrPipeline final : public engine::Pipeline {
       emit_progress(fn, ctx, H3_STAGE_STEP_X0, 0, 1, arch_.depth, arch_.depth, out_w, out_h, t_in);
     }
 
-    if (tight_budget) {
+    std::error_code vae_ec;
+    const std::size_t vae_file_bytes =
+        fs::is_regular_file(vae_path_, vae_ec) ? static_cast<std::size_t>(fs::file_size(vae_path_, vae_ec)) : 0;
+    const std::size_t vae_need = vram::sat_add(vae_file_bytes, std::size_t(768) << 20);
+    if (is_oneshot_) {
       dit_.release_vram();
-    } else if (vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < (std::size_t(1) << 30)) {
-      dit_.free_vram(stream);
+    } else if (vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < vae_need) {
+      if (os::plan_host_tier(dit_.host_bytes(), 0, vram::probe_host_budget(device_)) == os::HostTier::disk)
+        dit_.release_vram();
+      else
+        dit_.free_vram(stream);
     }
     res.sample_ms = elapsed_ms(t_samp0);
 
@@ -302,7 +311,7 @@ class RelayVsrPipeline final : public engine::Pipeline {
     vae_.decode(z0_host.data(), src_rgb, t_in, h_in, w_in, keyframes, opts_.detail, cuda_graph_, native_out.data(),
                 stream);
     sample_peak();
-    if (tight_budget) vae_.release_vram();
+    if (is_oneshot_) vae_.release_vram();
 
     if (out_h == native_h && out_w == native_w) {
       res.frames = std::move(native_out);
@@ -334,6 +343,19 @@ class RelayVsrPipeline final : public engine::Pipeline {
   void release_vram(cudaStream_t stream) noexcept override {
     (void)stream;
     release_vram_impl();
+  }
+
+  std::size_t vram_mapped_bytes() const noexcept override {
+    return dit_.vram_mapped_bytes() + vae_.vram_mapped_bytes();
+  }
+
+  engine::ResidencyStatus residency_status() const noexcept override {
+    return {
+        .has_aux_stages = false,
+        .aux_tier = os::HostTier::none,
+        .host_resident_bytes = dit_.host_shadow_bytes(),
+        .spill_bytes = dit_.spill_bytes(),
+    };
   }
 
  private:

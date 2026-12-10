@@ -210,6 +210,33 @@ std::size_t read_cgroup_stat_field(const fs::path& path, const char* field) noex
   return 0;
 }
 
+std::size_t read_cgroup_v1_inactive_file(const fs::path& path) noexcept {
+  try {
+    std::ifstream in(path);
+    std::string key;
+    unsigned long long val = 0;
+    std::size_t fallback = 0;
+    while (in >> key >> val) {
+      if (key == "total_inactive_file") return static_cast<std::size_t>(val);
+      if (key == "inactive_file") fallback = static_cast<std::size_t>(val);
+    }
+    return fallback;
+  } catch (...) {
+  }
+  return 0;
+}
+
+bool cgroup_controllers_has_memory(std::string_view controllers) noexcept {
+  while (!controllers.empty()) {
+    const std::size_t comma = controllers.find(',');
+    const std::string_view tok = (comma == std::string_view::npos) ? controllers : controllers.substr(0, comma);
+    if (tok == "memory") return true;
+    if (comma == std::string_view::npos) break;
+    controllers.remove_prefix(comma + 1);
+  }
+  return false;
+}
+
 #ifndef _WIN32
 std::size_t round_up_page(std::size_t bytes) noexcept {
   const std::size_t pg = page_size_bytes();
@@ -315,12 +342,13 @@ struct ProcessMemoryCountersEx {
   SIZE_T private_usage;
 };
 
-std::size_t query_reclaimable_ws_bytes() noexcept {
-  constexpr std::size_t k_dll_allowance_bytes = std::size_t(64) << 20;
-  auto reclaim_above = [](std::size_t ws, std::size_t priv) noexcept -> std::size_t {
-    const std::size_t shared = ws > priv ? (ws - priv) : 0;
-    return shared > k_dll_allowance_bytes ? (shared - k_dll_allowance_bytes) : 0;
-  };
+struct WinProcMem {
+  std::size_t ws_bytes = 0;
+  std::size_t priv_bytes = 0;
+  bool ok = false;
+};
+
+WinProcMem query_win_proc_mem() noexcept {
   using NtQueryInfoProcFn = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
   static const NtQueryInfoProcFn nt_query = []() noexcept -> NtQueryInfoProcFn {
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
@@ -331,7 +359,8 @@ std::size_t query_reclaimable_ws_bytes() noexcept {
     ULONG ret_len = 0;
     const LONG status = nt_query(GetCurrentProcess(), 3UL, &vm, static_cast<ULONG>(sizeof(vm)), &ret_len);
     if (status >= 0 && ret_len >= offsetof(VmCountersEx2, private_working_set_size) + sizeof(SIZE_T))
-      return reclaim_above(vm.working_set_size, vm.private_working_set_size);
+      return {static_cast<std::size_t>(vm.working_set_size),
+              static_cast<std::size_t>(vm.private_working_set_size), true};
   }
   using K32GetMemInfoFn = BOOL(WINAPI*)(HANDLE, void*, DWORD);
   static const K32GetMemInfoFn k32_mem = []() noexcept -> K32GetMemInfoFn {
@@ -341,9 +370,19 @@ std::size_t query_reclaimable_ws_bytes() noexcept {
   if (k32_mem) {
     ProcessMemoryCountersEx pmc{};
     pmc.cb = static_cast<DWORD>(sizeof(pmc));
-    if (k32_mem(GetCurrentProcess(), &pmc, pmc.cb)) return reclaim_above(pmc.working_set_size, pmc.private_usage);
+    if (k32_mem(GetCurrentProcess(), &pmc, pmc.cb))
+      return {static_cast<std::size_t>(pmc.working_set_size),
+              static_cast<std::size_t>(pmc.private_usage), true};
   }
-  return 0;
+  return {};
+}
+
+std::size_t query_reclaimable_ws_bytes() noexcept {
+  constexpr std::size_t k_dll_allowance_bytes = std::size_t(64) << 20;
+  const WinProcMem pm = query_win_proc_mem();
+  if (!pm.ok) return 0;
+  const std::size_t shared = pm.ws_bytes > pm.priv_bytes ? (pm.ws_bytes - pm.priv_bytes) : 0;
+  return shared > k_dll_allowance_bytes ? (shared - k_dll_allowance_bytes) : 0;
 }
 
 std::string win_alloc_error(const char* fn, std::size_t bytes) {
@@ -497,6 +536,50 @@ std::size_t page_size_bytes() noexcept {
   return page;
 }
 
+std::size_t process_private_rss_bytes() noexcept {
+#ifdef _WIN32
+  return query_win_proc_mem().priv_bytes;
+#elif defined(__linux__)
+  std::size_t anon_kb = 0, shmem_kb = 0;
+  bool got_anon = false, got_shmem = false;
+  try {
+    std::ifstream in("/proc/self/status");
+    for (std::string line; std::getline(in, line);) {
+      if (line.rfind("RssAnon:", 0) == 0) {
+        anon_kb = static_cast<std::size_t>(std::strtoull(line.c_str() + 8, nullptr, 10));
+        got_anon = true;
+      } else if (line.rfind("RssShmem:", 0) == 0) {
+        shmem_kb = static_cast<std::size_t>(std::strtoull(line.c_str() + 9, nullptr, 10));
+        got_shmem = true;
+      }
+      if (got_anon && got_shmem) break;
+    }
+  } catch (...) {
+  }
+  constexpr std::size_t k_max_kb = std::numeric_limits<std::size_t>::max() >> 10;
+  const std::size_t sum_kb = anon_kb > k_max_kb - shmem_kb ? k_max_kb : (anon_kb + shmem_kb);
+  return sum_kb << 10;
+#else
+  return 0;
+#endif
+}
+
+std::size_t currently_pinned_bytes() noexcept {
+  return detail::pinned_bytes_counter().load(std::memory_order_relaxed);
+}
+
+HostBudget probe_host_budget(bool allow_pin) noexcept {
+  const HostMemInfo mem = host_mem_info();
+  const std::size_t pin_limit = host_pin_limit_bytes();
+  const std::size_t pinned = currently_pinned_bytes();
+  return {
+      .total_bytes = mem.total_bytes,
+      .avail_bytes = mem.effective_available_bytes(),
+      .pin_free_bytes = pin_limit > pinned ? (pin_limit - pinned) : 0,
+      .allow_pin = allow_pin && (pin_limit > 0),
+  };
+}
+
 HostMemInfo host_mem_info() noexcept {
   HostMemInfo info{};
 #ifdef _WIN32
@@ -519,7 +602,11 @@ HostMemInfo host_mem_info() noexcept {
   info.commit_available_bytes = lm.available;
   info.reclaimable_ws_bytes = 0;
 #ifdef __linux__
-  const detail::CgroupMemCap cg = detail::read_cgroup_v2_mem_at("/proc/self/cgroup", "/sys/fs/cgroup");
+  detail::CgroupMemCap cg = detail::read_cgroup_v2_mem_at("/proc/self/cgroup", "/sys/fs/cgroup");
+  if (cg.limit == std::numeric_limits<std::size_t>::max()) {
+    const std::size_t host_total = info.total_bytes > 0 ? info.total_bytes : std::numeric_limits<std::size_t>::max();
+    cg = detail::read_cgroup_v1_mem_at("/proc/self/cgroup", "/sys/fs/cgroup", host_total);
+  }
   if (cg.limit < std::numeric_limits<std::size_t>::max()) {
     info.total_bytes = info.total_bytes > 0 ? std::min(info.total_bytes, cg.limit) : cg.limit;
     info.available_bytes = std::min(info.available_bytes, cg.available);
@@ -528,9 +615,12 @@ HostMemInfo host_mem_info() noexcept {
 #endif
 #endif
   if (const std::size_t over = host_mem_override_bytes(); over > 0) {
+    const std::size_t priv_rss = process_private_rss_bytes();
+    const std::size_t cap_avail = over > priv_rss ? (over - priv_rss) : 0;
     info.total_bytes = over;
-    info.available_bytes = info.available_bytes > 0 ? std::min(info.available_bytes, over) : over;
-    info.commit_available_bytes = info.commit_available_bytes > 0 ? std::min(info.commit_available_bytes, over) : over;
+    info.available_bytes = info.available_bytes > 0 ? std::min(info.available_bytes, cap_avail) : cap_avail;
+    info.commit_available_bytes =
+        info.commit_available_bytes > 0 ? std::min(info.commit_available_bytes, cap_avail) : cap_avail;
     info.reclaimable_ws_bytes = std::min(info.reclaimable_ws_bytes, info.available_bytes);
   }
   return info;
@@ -619,15 +709,7 @@ void clear_host_ram_budget_bytes() noexcept {
 }
 
 bool prefers_nvme_spill(std::size_t need_bytes) noexcept {
-  const HostMemInfo mem = host_mem_info();
-  if (mem.total_bytes == 0) return false;
-  constexpr std::size_t k_tight_host_bytes = std::size_t(24) << 30;
-  constexpr std::size_t k_tail_headroom_bytes = std::size_t(4) << 30;
-  if (need_bytes > 0) {
-    const std::size_t avail = mem.effective_available_bytes();
-    return avail < k_tail_headroom_bytes || need_bytes > avail - k_tail_headroom_bytes;
-  }
-  return mem.total_bytes <= k_tight_host_bytes;
+  return plan_host_tier(need_bytes, 0, probe_host_budget(false)) == HostTier::disk;
 }
 
 bool prefers_parallel_direct() noexcept {
@@ -639,6 +721,11 @@ bool prefers_parallel_direct() noexcept {
 }
 
 namespace detail {
+
+std::atomic<std::size_t>& pinned_bytes_counter() noexcept {
+  static std::atomic<std::size_t> g_pinned_bytes{0};
+  return g_pinned_bytes;
+}
 
 CgroupMemCap read_cgroup_v2_mem_at(const fs::path& proc_cgroup_path, const fs::path& cgroup_root) noexcept {
   CgroupMemCap cap;
@@ -678,31 +765,73 @@ CgroupMemCap read_cgroup_v2_mem_at(const fs::path& proc_cgroup_path, const fs::p
   return cap;
 }
 
+CgroupMemCap read_cgroup_v1_mem_at(const fs::path& proc_cgroup_path, const fs::path& cgroup_root,
+                                   std::size_t host_total_bytes) noexcept {
+  CgroupMemCap cap;
+  constexpr std::size_t k_unlimited_sentinel = std::size_t(1) << 60;
+  try {
+    std::ifstream cg(proc_cgroup_path);
+    if (!cg) return cap;
+    std::string rel;
+    bool found = false;
+    for (std::string line; std::getline(cg, line);) {
+      const std::size_t c1 = line.find(':');
+      if (c1 == std::string::npos) continue;
+      const std::size_t c2 = line.find(':', c1 + 1);
+      if (c2 == std::string::npos) continue;
+      const std::string_view ctrls(line.data() + c1 + 1, c2 - c1 - 1);
+      if (cgroup_controllers_has_memory(ctrls)) {
+        rel = line.substr(c2 + 1);
+        found = true;
+        break;
+      }
+    }
+    if (!found) return cap;
+    while (!rel.empty() && (rel.back() == '\r' || rel.back() == '\n')) rel.pop_back();
+    while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
+    std::error_code ec;
+    fs::path root_dir = cgroup_root / "memory";
+    if (!fs::is_directory(root_dir, ec) || ec) root_dir = cgroup_root;
+    fs::path dir = rel.empty() ? root_dir : (root_dir / rel);
+    for (int depth = 0; depth < 64; ++depth) {
+      if (const auto lim = read_cgroup_u64(dir / "memory.limit_in_bytes")) {
+        if (*lim > 0 && *lim < k_unlimited_sentinel && *lim < host_total_bytes) {
+          cap.limit = std::min(cap.limit, *lim);
+          const std::size_t cur = read_cgroup_u64(dir / "memory.usage_in_bytes").value_or(0);
+          const std::size_t inactive_file = read_cgroup_v1_inactive_file(dir / "memory.stat");
+          const std::size_t free_part = *lim > cur ? *lim - cur : std::size_t(0);
+          const std::size_t avail =
+              inactive_file >= *lim - free_part ? *lim : (free_part + inactive_file);
+          cap.available = std::min(cap.available, avail);
+        }
+      }
+      if (dir == root_dir) break;
+      const fs::path parent = dir.parent_path();
+      if (parent.empty() || parent == dir) break;
+      dir = parent;
+    }
+  } catch (...) {
+  }
+  return cap;
+}
+
 }
 
 std::size_t host_pin_limit_bytes() noexcept {
   if (const auto parsed = parse_env_mb_bytes("H3_HOST_PIN_LIMIT_MB")) return *parsed;
   const std::size_t total = host_mem_total_bytes();
   if (total == 0) return std::numeric_limits<std::size_t>::max();
-  constexpr std::size_t k_os_reserve_bytes = std::size_t(4) << 30;
+  const std::size_t reserve = host_reserve_bytes(total);
 #ifdef _WIN32
   // WDDM pins share the 50% physical RAM non-paged / GPU lock ceiling.
-  return total > k_os_reserve_bytes ? std::min(total / 2, total - k_os_reserve_bytes) : total / 2;
+  return std::min(total / 2, total - reserve);
 #else
-  return total > k_os_reserve_bytes ? std::min((total / 4) * 3, total - k_os_reserve_bytes) : total / 2;
+  return std::min((total / 4) * 3, total - reserve);
 #endif
 }
 
 std::size_t host_pin_headroom_bytes() noexcept {
-  const std::size_t total = host_mem_total_bytes();
-  if (total == 0) return 0;
-  constexpr std::size_t k_small_host_bytes = std::size_t(4) << 30;
-  if (total < k_small_host_bytes) return total / 4;
-#ifdef _WIN32
-  return std::clamp(total / 8, std::size_t(2) << 30, std::size_t(4) << 30);
-#else
-  return std::clamp(total / 16, std::size_t(1) << 30, std::size_t(2) << 30);
-#endif
+  return host_reserve_bytes(host_mem_total_bytes());
 }
 
 void trim_working_set(std::size_t min_reclaimable_bytes) noexcept {

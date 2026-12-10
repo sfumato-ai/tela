@@ -748,11 +748,7 @@ void SeedVr2Vae::decode_tile_slices(const float* lat_cthw, int full_h_lat, int f
   int max_f_count = 0;
   for (const SliceSpec& sl : slices) max_f_count = std::max(max_f_count, sl.f_count);
   const std::size_t max_slice_bytes = std::size_t(max_f_count) * th_pix * tw_pix * 3 * sizeof(float);
-  const std::size_t pin_headroom = os::host_pin_headroom_bytes();
-  std::unique_ptr<Pinned> host_stage =
-      (os::host_mem_available_bytes() >= max_slice_bytes + pin_headroom)
-          ? std::make_unique<Pinned>(max_slice_bytes, pin_headroom)
-          : Pinned::unpinned(max_slice_bytes);
+  std::unique_ptr<Pinned> host_stage = try_pin(max_slice_bytes, os::host_pin_headroom_bytes());
   std::vector<float> lat_slice;
   for (std::size_t si = 0; si < slices.size(); ++si) {
     const SliceSpec& sl = slices[si];

@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -29,10 +30,13 @@ struct h3_engine {
   const h3::engine::Family* upscaler_family = nullptr;
   h3::engine::ModelSpec upscaler_spec{};
   h3::engine::Options upscaler_options;
+  std::uint64_t upscaler_ckpt_bytes = 0;
   bool is_ready = false;
   bool needs_reconfigure = false;
   bool standalone_upscaler = false;
   std::atomic<bool> cancelled{false};
+  mutable std::mutex status_mu;
+  h3::engine::ResidencyStatus cached_status{};
 
   h3_engine() = default;
   h3_engine(const h3_engine&) = delete;

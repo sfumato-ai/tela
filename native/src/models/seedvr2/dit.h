@@ -155,6 +155,12 @@ class SeedVr2Dit {
   int ring_slots() const noexcept { return ring_slots_; }
   std::size_t fixed_weight_bytes() const noexcept { return fixed_arena_.capacity(); }
   std::size_t block_bytes(int idx) const noexcept { return blocks_[static_cast<std::size_t>(idx)].bytes; }
+  std::size_t vram_mapped_bytes() const noexcept {
+    return fixed_arena_.capacity() + heap_.mapped() + ring_arena_.capacity() + step_arena_.capacity() + scratch_.capacity();
+  }
+  std::size_t host_bytes() const noexcept { return heap_.used() + fixed_arena_.capacity(); }
+  std::size_t host_shadow_bytes() const noexcept { return heap_.host_shadow_bytes(); }
+  std::size_t spill_bytes() const noexcept { return heap_.spill_bytes(); }
 
   void forward(const float* x_cthw_dev, const float* cond_cthw_dev, float* v_out_cthw_dev, int t_lat, int h_lat,
                int w_lat, float timestep, bool negative_cond, plan::CudaGraph graph_mode,

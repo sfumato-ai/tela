@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/os.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <limits>
@@ -31,6 +33,8 @@ constexpr std::size_t usable_from_free(std::size_t cuda_free_bytes, std::size_t 
 std::size_t usable_bytes(int device, std::size_t owned_bytes, std::size_t cap_bytes, std::size_t fixed_bytes = 0);
 std::size_t usable_bytes_or_fallback(int device, std::size_t owned_bytes, std::size_t cap_bytes,
                                      std::size_t fixed_bytes = 0);
+bool is_unified_memory(int device = -1) noexcept;
+os::HostBudget probe_host_budget(int device = -1) noexcept;
 int fit_resident(std::size_t avail_bytes, std::span<const std::size_t> block_bytes,
                  std::span<const std::size_t> extra_block_bytes = {}) noexcept;
 

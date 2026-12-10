@@ -255,7 +255,7 @@ void test_p0_2_load_w4_streaming_cache() {
   os::set_env("TELA_CACHE", cache_dir.string().c_str());
 
   const Safetensors st(ckpt_path);
-  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
+  os::set_host_ram_budget_bytes(1);
 
   te::Host run1 = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
   require(!run1.store && run1.data() == nullptr && run1.mapped_files.size() == 1,
@@ -276,7 +276,7 @@ void test_p0_2_load_w4_streaming_cache() {
   const fs::path blocked_cache = tmp.dir / "blocked_cache";
   { std::ofstream(blocked_cache) << "x"; }
   os::set_env("TELA_CACHE", blocked_cache.string().c_str());
-  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
+  os::set_host_ram_budget_bytes(1);
   te::Host fallback = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
   require(fallback.store && fallback.store.spilled(), "P0-2: unwritable TELA_CACHE must fall back to LayerTable spill");
   assert_hosts_bit_identical(fallback, ram_ref, "P0-2 fallback vs RAM");
@@ -299,7 +299,7 @@ void test_p1_1_comfy_nvfp4_streaming_cache() {
   require(te::detail::is_comfy_nvfp4_checkpoint(st), "P1-1: synthetic checkpoint must detect as Comfy NVFP4");
   require(cfg.has_vision() && cfg.vision_blocks == 3, "P1-1: synthetic checkpoint must expose vision tower");
 
-  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
+  os::set_host_ram_budget_bytes(1);
   te::Host txt1 = te::load_nvfp4(st, cfg, te::WeightPrecision::nvfp4, false, false, spill_dir);
   require(!txt1.store && txt1.data() == nullptr && txt1.mapped_files.size() == 1,
           "P1-1: Run 1 under 3 GiB must stream Comfy NVFP4 directly to PackedLayerCache and mmap it");
@@ -327,7 +327,7 @@ void test_p1_1_comfy_nvfp4_streaming_cache() {
   const fs::path blocked_cache = tmp.dir / "blocked_cache";
   { std::ofstream(blocked_cache) << "x"; }
   os::set_env("TELA_CACHE", blocked_cache.string().c_str());
-  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
+  os::set_host_ram_budget_bytes(1);
   te::Host fallback = te::load_nvfp4(st, cfg, te::WeightPrecision::nvfp4, false, false, spill_dir);
   require(fallback.store && fallback.store.spilled(), "P1-1: unwritable TELA_CACHE must fall back to LayerTable spill");
   assert_hosts_bit_identical(fallback, ram_ref, "P1-1 fallback vs RAM");
@@ -396,7 +396,7 @@ void test_p1_4_cli_seconds() {
   auto run_tela = [&](const std::vector<std::string>& extra) -> std::pair<int, std::string> {
     std::vector<std::string> argv{bin.string()};
     argv.insert(argv.end(), extra.begin(), extra.end());
-    os::Process proc(argv, false, true, true);
+    os::Process proc(argv, false, true, false);
     const std::vector<std::uint8_t> raw = proc.read_all();
     const int rc = proc.finish();
     return {rc, std::string(raw.begin(), raw.end())};
@@ -520,19 +520,23 @@ void test_size_aware_nvme_spill_decision() {
   const os::HostMemInfo real_mem = os::host_mem_info();
 
   os::set_host_ram_budget_bytes(std::size_t(16) << 30);
-  require(os::prefers_nvme_spill(0), "16 GiB cap keeps zero-arg tight-host spill query true");
   if (real_mem.effective_available_bytes() >= (std::size_t(10) << 30)) {
     require(!os::prefers_nvme_spill(std::size_t(768) << 20),
             "16 GiB cap with >= 10 GiB headroom keeps 768 MiB allocation in RAM");
     require(os::prefers_nvme_spill(std::size_t(14) << 30),
-            "16 GiB cap still spills 14 GiB allocation to NVMe/mmap cache");
+            "16 GiB cap spills 14 GiB allocation to NVMe/mmap cache");
   }
 
   os::set_host_ram_budget_bytes(std::size_t(3) << 30);
-  require(os::prefers_nvme_spill(std::size_t(768) << 20),
-          "3 GiB cap below 4 GiB headroom spills 768 MiB allocation");
+  if (real_mem.effective_available_bytes() >= (std::size_t(3) << 30)) {
+    require(!os::prefers_nvme_spill(std::size_t(768) << 20),
+            "3 GiB cap (512 MiB reserve) keeps 768 MiB allocation in RAM");
+    require(os::prefers_nvme_spill((std::size_t(26) << 30) / 10),
+            "3 GiB cap (512 MiB reserve) spills 2.6 GiB allocation");
+  }
+  os::set_host_ram_budget_bytes(1);
   require(os::prefers_nvme_spill(std::size_t(1) << 20),
-          "3 GiB cap below 4 GiB headroom spills 1 MiB allocation");
+          "exhausted RAM cap spills 1 MiB allocation");
 }
 
 }

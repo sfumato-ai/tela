@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -53,7 +54,7 @@ class MappedFile {
   void advise_dontneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
   std::optional<std::size_t> offset_of(const void* ptr, std::size_t bytes) const noexcept;
   bool is_cached(std::size_t offset_bytes, std::size_t bytes) const noexcept;
-  static bool prefers_file_backed_tail(std::size_t need_bytes = 0) noexcept;
+  static bool prefers_file_backed_tail(std::size_t need_bytes) noexcept;
   bool prefers_cached_read() const noexcept;
   bool prefers_cached_read_cold() const noexcept;
   std::size_t direct_align_bytes() const noexcept;
@@ -134,7 +135,48 @@ void release_host(void* ptr, std::size_t bytes) noexcept;
 void copy_stream(void* dst, const void* src, std::size_t bytes) noexcept;
 std::size_t page_size_bytes() noexcept;
 
+enum class HostTier : std::uint8_t {
+  none,
+  host_pinned,
+  host_pageable,
+  disk,
+};
+
+struct HostBudget {
+  std::size_t total_bytes = 0;
+  std::size_t avail_bytes = 0;
+  std::size_t pin_free_bytes = 0;
+  bool allow_pin = true;
+};
+
+inline std::size_t host_reserve_bytes(std::size_t total_bytes) noexcept {
+  if (total_bytes == 0) return 0;
+  return std::min(total_bytes / 4, std::clamp(total_bytes / 8, std::size_t(512) << 20, std::size_t(4) << 30));
+}
+
+inline HostTier plan_host_tier(std::size_t extra_ram_bytes, std::size_t extra_pin_bytes,
+                               const HostBudget& b) noexcept {
+  if (b.total_bytes == 0) return b.allow_pin ? HostTier::host_pinned : HostTier::host_pageable;
+  const std::size_t reserve = host_reserve_bytes(b.total_bytes);
+  if (b.avail_bytes <= reserve || extra_ram_bytes > b.avail_bytes - reserve) return HostTier::disk;
+  if (b.allow_pin && extra_pin_bytes <= b.pin_free_bytes) return HostTier::host_pinned;
+  return HostTier::host_pageable;
+}
+
+inline const char* tier_name(HostTier t) noexcept {
+  switch (t) {
+    case HostTier::none: return "none";
+    case HostTier::host_pinned: return "host_pinned";
+    case HostTier::host_pageable: return "host_pageable";
+    case HostTier::disk: return "disk";
+  }
+  return "disk";
+}
+
 HostMemInfo host_mem_info() noexcept;
+std::size_t process_private_rss_bytes() noexcept;
+std::size_t currently_pinned_bytes() noexcept;
+HostBudget probe_host_budget(bool allow_pin = true) noexcept;
 HostRangeResidency host_range_residency(const void* ptr, std::size_t bytes) noexcept;
 std::size_t host_mem_available_bytes() noexcept;
 std::size_t host_mem_total_bytes() noexcept;
@@ -142,16 +184,20 @@ std::size_t host_ram_env_bytes() noexcept;
 std::size_t host_ram_budget_bytes() noexcept;
 void set_host_ram_budget_bytes(std::size_t bytes) noexcept;
 void clear_host_ram_budget_bytes() noexcept;
-bool prefers_nvme_spill(std::size_t need_bytes = 0) noexcept;
+bool prefers_nvme_spill(std::size_t need_bytes) noexcept;
 bool prefers_parallel_direct() noexcept;
 
 namespace detail {
+std::atomic<std::size_t>& pinned_bytes_counter() noexcept;
 struct CgroupMemCap {
   std::size_t limit = std::numeric_limits<std::size_t>::max();
   std::size_t available = std::numeric_limits<std::size_t>::max();
 };
 CgroupMemCap read_cgroup_v2_mem_at(const std::filesystem::path& proc_cgroup_path,
                                    const std::filesystem::path& cgroup_root) noexcept;
+CgroupMemCap read_cgroup_v1_mem_at(const std::filesystem::path& proc_cgroup_path,
+                                   const std::filesystem::path& cgroup_root,
+                                   std::size_t host_total_bytes = std::numeric_limits<std::size_t>::max()) noexcept;
 }
 std::size_t host_pin_limit_bytes() noexcept;
 std::size_t host_pin_headroom_bytes() noexcept;

@@ -56,6 +56,7 @@ Facts read(int device) {
   facts.vram = props.totalGlobalMem;
   facts.has_fp8 = facts.cc >= 89;
   facts.has_fp4 = facts.cc == 120 || facts.cc == 121;
+  facts.is_integrated = props.integrated != 0;
   return facts;
 }
 

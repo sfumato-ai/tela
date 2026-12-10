@@ -17,8 +17,7 @@
 namespace h3::plan {
 namespace {
 
-constexpr double k_max_host_pin_fraction = 0.35;
-constexpr double k_tight_host_pin_fraction = 0.25;
+constexpr double k_max_host_pin_fraction = 0.30;
 
 std::size_t raw_kv_bytes(int reusable_rows, int heads, int head_dim) {
   return std::size_t(reusable_rows) * std::size_t(heads) *
@@ -51,21 +50,19 @@ __global__ void forecast_x0_kernel(const float* prev, const float* prev2, float*
 }
 
 std::size_t host_pin_budget_bytes(std::size_t current_owned_bytes) noexcept {
-  const os::HostMemInfo mem = os::host_mem_info();
-  if (mem.total_bytes == 0) return std::numeric_limits<std::size_t>::max();
-  const std::size_t avail = mem.effective_available_bytes();
-  constexpr std::size_t k_min_headroom_bytes = std::size_t(2) << 30;
-  const std::size_t pool = avail + current_owned_bytes;
-  if (pool <= k_min_headroom_bytes) return 0;
-  const double frac = os::prefers_nvme_spill() ? k_tight_host_pin_fraction : k_max_host_pin_fraction;
-  const std::size_t raw = std::min(pool - k_min_headroom_bytes, std::size_t(double(pool) * frac));
-  const std::size_t pin_lim = os::host_pin_limit_bytes();
-  const std::size_t cur_pin = Pinned::total_pinned_bytes();
-  const std::size_t headroom_pin = pin_lim > cur_pin ? (pin_lim - cur_pin) : std::size_t(0);
-  const std::size_t pin_rem =
-      headroom_pin > (std::numeric_limits<std::size_t>::max() - current_owned_bytes)
+  const os::HostBudget b = os::probe_host_budget(true);
+  if (b.total_bytes == 0) return std::numeric_limits<std::size_t>::max();
+  const std::size_t reserve = os::host_reserve_bytes(b.total_bytes);
+  const std::size_t pool =
+      b.avail_bytes > (std::numeric_limits<std::size_t>::max() - current_owned_bytes)
           ? std::numeric_limits<std::size_t>::max()
-          : (headroom_pin + current_owned_bytes);
+          : (b.avail_bytes + current_owned_bytes);
+  if (pool <= reserve) return 0;
+  const std::size_t raw = std::min(pool - reserve, std::size_t(double(pool) * k_max_host_pin_fraction));
+  const std::size_t pin_rem =
+      b.pin_free_bytes > (std::numeric_limits<std::size_t>::max() - current_owned_bytes)
+          ? std::numeric_limits<std::size_t>::max()
+          : (b.pin_free_bytes + current_owned_bytes);
   return std::min(raw, pin_rem);
 }
 

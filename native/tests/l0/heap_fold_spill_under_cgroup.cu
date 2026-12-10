@@ -342,6 +342,71 @@ void test_vram_usable_bytes_l0() {
   require(u_owned >= u0, "usable_bytes adds owned_bytes to hardware free VRAM");
 }
 
+void test_heap_spill_and_shadow_telemetry_park_restore_park(const fs::path& spill_root, cudaStream_t stream) {
+  h3::Heap main_heap;
+  main_heap.set_spill_dir(spill_root);
+  const std::size_t g = main_heap.ensure_granularity();
+  const std::size_t main_bytes = 2 * g;
+  void* d_main0 = main_heap.alloc(g, 256);
+  void* d_main1 = main_heap.alloc(g, 256);
+  CUDA_CHECK(cudaMemsetAsync(d_main0, 0x5a, g, stream));
+  CUDA_CHECK(cudaMemsetAsync(d_main1, 0x5a, g, stream));
+
+  h3::Heap branch_heap;
+  branch_heap.set_spill_dir(spill_root);
+  const std::size_t branch_bytes = g;
+  void* d_branch = branch_heap.alloc(branch_bytes, 256);
+  CUDA_CHECK(cudaMemsetAsync(d_branch, 0x33, branch_bytes, stream));
+  h3::gpu::sync_setup(stream);
+
+  require(main_heap.spill_bytes() == 0 && main_heap.host_shadow_bytes() == 0,
+          "fresh mapped heap reports 0 spill_bytes and 0 host_shadow_bytes");
+
+  main_heap.park(stream, h3::HostPin::unpinned);
+  require(main_heap.spill_bytes() == main_bytes && main_heap.host_shadow_bytes() == 0,
+          "park 1 under tight RAM reports exact spill_bytes and 0 host_shadow_bytes");
+
+  branch_heap.set_spill_session(main_heap.spill_session());
+  branch_heap.park(stream, h3::HostPin::unpinned);
+  require(branch_heap.spill_bytes() == branch_bytes, "branch_heap reports its own spill_bytes");
+  require(main_heap.spill_bytes() + branch_heap.spill_bytes() == main_bytes + branch_bytes,
+          "shared SpillSession does not double-count across main_heap + branch_heap");
+
+  main_heap.set_resident(g, stream, h3::HostPin::unpinned);
+  require(main_heap.spill_bytes() == main_bytes && main_heap.host_shadow_bytes() == 0,
+          "partial set_resident keeps spill_bytes exact and 0 host_shadow_bytes");
+
+  main_heap.restore(stream);
+  require(main_heap.spill_bytes() == main_bytes && main_heap.host_shadow_bytes() == 0,
+          "restore 1 preserves spill_bytes and reports 0 host_shadow_bytes");
+
+  const std::size_t written_before_park2 = main_heap.spill_session()->written_bytes();
+  main_heap.park(stream, h3::HostPin::unpinned);
+  require(main_heap.spill_bytes() == main_bytes, "park 2 keeps spill_bytes exact without doubling");
+  require(main_heap.spill_session()->written_bytes() == written_before_park2,
+          "park 2 skips redundant NVMe re-write of already-spilled range");
+
+  os::set_host_ram_budget_bytes(std::size_t(64) << 30);
+  if (os::host_mem_info().effective_available_bytes() > main_bytes + (std::size_t(4) << 30)) {
+    h3::Heap ram_heap;
+    void* d_ram0 = ram_heap.alloc(g, 256);
+    void* d_ram1 = ram_heap.alloc(g, 256);
+    CUDA_CHECK(cudaMemsetAsync(d_ram0, 0x11, g, stream));
+    CUDA_CHECK(cudaMemsetAsync(d_ram1, 0x11, g, stream));
+    h3::gpu::sync_setup(stream);
+    ram_heap.set_resident(g, stream, h3::HostPin::unpinned);
+    require(ram_heap.spill_bytes() == 0 && ram_heap.host_shadow_bytes() == g,
+            "partial RAM shadow reports exact host_shadow_bytes");
+    ram_heap.park(stream, h3::HostPin::unpinned);
+    require(ram_heap.spill_bytes() == 0 && ram_heap.host_shadow_bytes() == main_bytes,
+            "full RAM park reports full host_shadow_bytes");
+    ram_heap.restore(stream);
+    require(ram_heap.spill_bytes() == 0 && ram_heap.host_shadow_bytes() == 0,
+            "RAM restore clears host_shadow_bytes to 0");
+  }
+  os::set_host_ram_budget_bytes(1);
+}
+
 void run_test() {
   CUDA_CHECK(cudaFree(0));
   test_gpu::VramScope scope;
@@ -353,7 +418,7 @@ void run_test() {
   struct BudgetGuard {
     ~BudgetGuard() noexcept { os::clear_host_ram_budget_bytes(); }
   } budget_guard;
-  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
+  os::set_host_ram_budget_bytes(1);
 
   {
     h3::gpu::Stream stream = h3::gpu::Stream::create();
@@ -363,6 +428,7 @@ void run_test() {
     test_restore_failure_rollback(spill_root, stream);
     test_async_ring_with_spilled_ranges(spill_root, stream);
     test_unaligned_upload_streamed_both_modes(spill_root, stream);
+    test_heap_spill_and_shadow_telemetry_park_restore_park(spill_root, stream);
     test_vram_usable_bytes_l0();
   }
 

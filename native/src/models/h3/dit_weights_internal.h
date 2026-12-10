@@ -188,7 +188,7 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
   std::size_t non_res_bytes = 0;
   for (int i = resident; i < block_count; ++i) non_res_bytes += aligned_bytes[i];
   const bool borrow_non_resident =
-      (resident < block_count) && os::MappedFile::prefers_file_backed_tail(total_logical);
+      (resident < block_count) && os::MappedFile::prefers_file_backed_tail(non_res_bytes);
   const bool spill_non_resident = (non_res_bytes > 0 && os::prefers_nvme_spill(non_res_bytes));
   if (spill_non_resident) {
     if (!l.spill_dir.empty()) model.heap.set_spill_dir(l.spill_dir);

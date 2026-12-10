@@ -65,6 +65,7 @@ struct RenderBackend {
   std::function<RenderResult(const RenderSpec&, const ProgressFn&)> render;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> free_vram;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> vram_mb;
+  std::function<engine::ResidencyStatus()> residency_status;
   std::function<void()> cancel;
   std::function<nlohmann::json()> list_models;
   std::function<std::optional<engine::ModelSpec>(std::string_view)> resolve_spec;

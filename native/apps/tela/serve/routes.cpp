@@ -337,12 +337,25 @@ void handle_health(serve_detail::ServerCore& s, httplib::Response& res) {
   const auto [free_mb, total_mb] = s.backend.vram_mb ? s.backend.vram_mb() : std::pair<std::uint64_t, std::uint64_t>{0, 0};
   const auto [queued, running] = s.count_active_jobs();
   const bool is_r = s.ready.load(std::memory_order_acquire) && !s.draining.load(std::memory_order_acquire);
+  const bool has_live = static_cast<bool>(s.backend.residency_status);
+  const engine::ResidencyStatus rs = has_live ? s.backend.residency_status() : engine::ResidencyStatus{};
+  const bool eff_preload = has_live ? (rs.has_aux_stages ? rs.aux_resident : false) : s.backend.preload_codecs;
   send_json(res, 200,
             {{"status", is_r ? "ok" : (s.draining.load(std::memory_order_acquire) ? "draining" : "loading")},
              {"ok", true}, {"ready", is_r}, {"version", H3_VERSION}, {"abi_version", h3_abi_version()},
              {"gpu", s.backend.gpu_name}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb},
-             {"preload_codecs", s.backend.preload_codecs}, {"renders", s.renders.load(std::memory_order_relaxed)},
-             {"jobs_queued", queued}, {"jobs_in_progress", running}});
+             {"preload_codecs", eff_preload}, {"renders", s.renders.load(std::memory_order_relaxed)},
+             {"jobs_queued", queued}, {"jobs_in_progress", running},
+             {"residency",
+              {{"has_aux_stages", rs.has_aux_stages},
+               {"preload_requested", has_live ? rs.preload_requested : s.backend.preload_codecs},
+               {"aux_resident", rs.aux_resident},
+               {"aux_tier", os::tier_name(rs.aux_tier)},
+               {"host_resident_bytes", rs.host_resident_bytes},
+               {"spill_bytes", rs.spill_bytes},
+               {"aux_evictions", rs.aux_evictions},
+               {"heap_parks", rs.heap_parks},
+               {"degraded_reason", rs.degraded_reason ? rs.degraded_reason : ""}}}});
 }
 
 void handle_metrics(serve_detail::ServerCore& s, httplib::Response& res) {

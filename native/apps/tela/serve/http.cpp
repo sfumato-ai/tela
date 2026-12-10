@@ -72,7 +72,7 @@ std::pair<std::uint64_t, std::uint64_t> query_vram_mb(int device) {
 
 struct ServerState {
   h3_engine* engine = nullptr;
-  std::atomic<h3_engine*> cancel_engine{nullptr};
+  std::atomic<h3_engine*> live_engine{nullptr};
   int device = 0;
   engine::VideoEncodeOptions video_encode{};
   ServeOptionPolicy policy;
@@ -294,13 +294,18 @@ int serve(const ServeConfig& cfg) {
                                                                                   : probe_model_in_roots(model, st.model_roots);
   };
   backend.vram_mb = [&] { return query_vram_mb(st.device); };
+  const bool want_preload = backend.preload_codecs;
+  backend.residency_status = [&st, want_preload]() -> engine::ResidencyStatus {
+    if (h3_engine* eng = st.live_engine.load(std::memory_order_acquire)) return engine::residency_status(eng);
+    return {.preload_requested = want_preload};
+  };
   backend.free_vram = [&] {
     std::lock_guard<std::mutex> lock(st.render_mu);
     if (!st.engine) throw std::runtime_error("engine is not loaded");
     if (h3_free_vram(st.engine)) throw std::runtime_error(h3_error(st.engine));
     return query_vram_mb(st.device);
   };
-  backend.cancel = [&] { if (h3_engine* eng = st.cancel_engine.load(std::memory_order_acquire)) h3_cancel(eng); };
+  backend.cancel = [&] { if (h3_engine* eng = st.live_engine.load(std::memory_order_acquire)) h3_cancel(eng); };
   backend.render = [&](const RenderSpec& job, const ProgressFn& on_progress) { return execute_render(st, job, on_progress); };
 
   HttpServer server(std::move(backend), cfg.host, cfg.port);
@@ -328,7 +333,7 @@ int serve(const ServeConfig& cfg) {
       {
         std::lock_guard<std::mutex> rlk(st.render_mu);
         st.engine = eng;
-        st.cancel_engine.store(eng, std::memory_order_release);
+        st.live_engine.store(eng, std::memory_order_release);
         st.policy.startup_family = init_spec.family ? init_spec.family : "";
         st.policy.startup_checkpoint = engine::resolved_checkpoint(st.engine).string();
         st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
@@ -356,7 +361,7 @@ int serve(const ServeConfig& cfg) {
 
   server.run(&g_stop);
   if (loader.joinable()) loader.join();
-  { std::lock_guard<std::mutex> rlk(st.render_mu); st.cancel_engine.store(nullptr, std::memory_order_release); if (st.engine) { h3_close(st.engine); st.engine = nullptr; } }
+  { std::lock_guard<std::mutex> rlk(st.render_mu); st.live_engine.store(nullptr, std::memory_order_release); if (st.engine) { h3_close(st.engine); st.engine = nullptr; } }
   if (load_error) std::rethrow_exception(load_error);
   std::fprintf(stderr, "tela serve: shutdown complete (renders=%llu)\n", static_cast<unsigned long long>(server.renders()));
   std::fflush(stderr);

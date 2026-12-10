@@ -294,7 +294,8 @@ void test_host_memory() {
           "host_pin_headroom_bytes positive and below total");
 
   os::set_env("H3_HOST_RAM_MB", "10");
-  require(os::host_pin_limit_bytes() == (std::size_t(5) << 20), "small host pin limit scales to total / 2");
+  constexpr std::size_t k_small_pin_limit = os::k_is_windows ? (std::size_t(5) << 20) : ((std::size_t(10) << 20) / 4) * 3;
+  require(os::host_pin_limit_bytes() == k_small_pin_limit, "small host pin limit scales continuously");
   require(os::host_pin_headroom_bytes() == (std::size_t(10) << 20) / 4, "small host pin headroom scales to total / 4");
 
   os::set_env("H3_HOST_PIN_LIMIT_MB", "128");
@@ -302,7 +303,7 @@ void test_host_memory() {
   os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
   require(os::host_pin_limit_bytes() == 0, "H3_HOST_PIN_LIMIT_MB=0 sets pin limit to 0");
   os::set_env("H3_HOST_PIN_LIMIT_MB", "128abc");
-  require(os::host_pin_limit_bytes() == (std::size_t(5) << 20), "trailing garbage in H3_HOST_PIN_LIMIT_MB ignored");
+  require(os::host_pin_limit_bytes() == k_small_pin_limit, "trailing garbage in H3_HOST_PIN_LIMIT_MB ignored");
   os::set_env("H3_HOST_PIN_LIMIT_MB", "99999999999999999999");
   require(os::host_pin_limit_bytes() == std::numeric_limits<std::size_t>::max(), "H3_HOST_PIN_LIMIT_MB overflow clamps");
   os::unset_env("H3_HOST_PIN_LIMIT_MB");
@@ -382,13 +383,13 @@ void test_read_cached_and_atomic_replace() {
   require(mf.prefers_cached_read(), "prefers_cached_read enabled on Win32 and Linux");
 #endif
 #if defined(__linux__)
-  if (!os::prefers_nvme_spill() && os::host_mem_available_bytes() > (std::size_t(8) << 30)) {
+  if (!os::prefers_nvme_spill(mf.size()) && os::host_mem_available_bytes() > (std::size_t(8) << 30)) {
     require(mf.prefers_cached_read_cold(), "small file prefers_cached_read_cold on Linux with RAM headroom");
-  } else if (os::prefers_nvme_spill()) {
+  } else if (os::prefers_nvme_spill(mf.size())) {
     require(!mf.prefers_cached_read_cold(), "tight host disables prefers_cached_read_cold");
   }
   {
-    check::EnvGuard guard("H3_HOST_RAM_MB", "512");
+    check::EnvGuard guard("H3_HOST_RAM_MB", "1");
     os::MappedFile mf_tight(dst);
     require(!mf_tight.prefers_cached_read_cold(), "tight RAM disables prefers_cached_read_cold");
   }
@@ -597,8 +598,9 @@ void test_cgroup_mem_info() {
     require(info.available_bytes <= expect_max, "cgroup available_bytes clamped <= MemoryMax");
     require(info.commit_available_bytes <= expect_max, "cgroup commit_available_bytes clamped <= MemoryMax");
     if (expect_max <= (std::size_t(24) << 30)) {
-      require(os::prefers_nvme_spill(), "prefers_nvme_spill enabled under tight cgroup");
-      require(os::MappedFile::prefers_file_backed_tail(), "prefers_file_backed_tail enabled under tight cgroup");
+      require(os::prefers_nvme_spill(expect_max), "prefers_nvme_spill enabled when need exceeds tight cgroup");
+      require(os::MappedFile::prefers_file_backed_tail(expect_max),
+              "prefers_file_backed_tail enabled when need exceeds tight cgroup");
     }
   }
 }

@@ -14,6 +14,7 @@
 #include "kernels/linear/nvfp4_format.h"
 #include "models/common/hessian.h"
 #include "models/common/quantize.h"
+#include "models/common/vram.h"
 #include "models/qwen3vl/kernels/qwen3vl_kernels.h"
 
 #include <cuda_fp16.h>
@@ -184,14 +185,8 @@ void run_parallel(int num_threads, std::size_t count, Fn&& fn) {
   }
 }
 
-bool should_pin_host(std::size_t bytes) {
-  if (os::prefers_nvme_spill(bytes)) return false;
-  if (bytes > os::host_pin_limit_bytes()) return false;
-  const os::HostMemInfo mem = os::host_mem_info();
-  if (mem.total_bytes == 0) return true;
-  const std::size_t available = mem.effective_available_bytes();
-  constexpr std::size_t k_reserve_bytes = std::size_t(40) << 30;
-  return mem.total_bytes > bytes + k_reserve_bytes && available > bytes + (std::size_t(8) << 30);
+bool should_pin_host(std::size_t extra_ram_bytes, std::size_t extra_pin_bytes) noexcept {
+  return os::plan_host_tier(extra_ram_bytes, extra_pin_bytes, vram::probe_host_budget()) == os::HostTier::host_pinned;
 }
 
 class Placer {
@@ -900,7 +895,7 @@ PieceLayout measure_pieces(const Config& cfg, int v_pieces, WalkLayer&& walk_lay
 
 void try_pin_table(LayerTable& store, bool allow_pin) {
   if (store.spilled() || !allow_pin) return;
-  if (should_pin_host(store.total_bytes())) {
+  if (should_pin_host(0, store.total_bytes())) {
     if (!store.pin(0, "text_weights_unpinned")) {
       log("[tela:perf]", "event=text_weights_pin_fallback reason=pinned_alloc_failed impact=pageable_bounce");
     }
@@ -922,7 +917,7 @@ struct AllocatedHost {
 
 template <class WalkLayer>
 AllocatedHost allocate_host(const Config& cfg, WeightPrecision precision, int v_pieces, WalkLayer&& walk_layer_fn,
-                            bool allow_pin = true) {
+                            bool allow_pin = true, std::size_t peer_host_need_bytes = 0) {
   const PieceLayout lay = measure_pieces(cfg, v_pieces, walk_layer_fn);
   AllocatedHost out;
   out.host.precision = precision;
@@ -932,7 +927,7 @@ AllocatedHost allocate_host(const Config& cfg, WeightPrecision precision, int v_
 
   if (!allow_pin) return out;
   const std::size_t pin_headroom = os::host_pin_headroom_bytes();
-  if (should_pin_host(out.total)) {
+  if (should_pin_host(vram::sat_add(out.total, peer_host_need_bytes), out.total)) {
     try {
       out.host.region = try_pin(out.total, pin_headroom);
       if (out.host.region && !out.host.region->is_pinned()) out.host.region.reset();
@@ -1097,9 +1092,10 @@ void log_export_progress(const char* tag, int layer, int total_layers, std::chro
 template <class WalkSize, class WalkLoad, class PostPack>
 AllocatedHost load_host_layers(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision,
                                int v_pieces, const char* tag, bool allow_pin, WalkSize&& walk_size,
-                               WalkLoad&& walk_load, PostPack&& post_pack, bool force_release_pages = false) {
+                               WalkLoad&& walk_load, PostPack&& post_pack, bool force_release_pages = false,
+                               std::size_t peer_host_need_bytes = 0) {
   const std::string lm(cfg.lm_root());
-  AllocatedHost alloc = allocate_host(cfg, precision, v_pieces, walk_size, allow_pin);
+  AllocatedHost alloc = allocate_host(cfg, precision, v_pieces, walk_size, allow_pin, peer_host_need_bytes);
   load_final_norm(checkpoint, cfg, alloc.host);
   if (!alloc.host.is_pinned()) {
     Placer view(std::vector<std::byte*>(std::size_t(v_pieces + cfg.layers), nullptr), &checkpoint);
@@ -1154,8 +1150,9 @@ void bind_packed_cache(Host& host, const PieceLayout& lay, std::shared_ptr<const
 template <class PackLayerFn>
 bool load_packed_layers(const Safetensors& checkpoint, const Config& cfg, int v_pieces, const PieceLayout& lay,
                         const PackedCacheSpec& spec, const fs::path& spill_dir, bool allow_pin, const char* pack_tag,
-                        Host& host, PackLayerFn&& pack_layer) {
-  if (os::prefers_nvme_spill(lay.total)) {
+                        Host& host, PackLayerFn&& pack_layer, std::size_t peer_host_need_bytes = 0) {
+  if (os::plan_host_tier(vram::sat_add(lay.total, peer_host_need_bytes), 0, vram::probe_host_budget()) ==
+      os::HostTier::disk) {
     if (auto mf = PackedLayerCache::open_mapped(spec, lay.total)) {
       bind_packed_cache(host, lay, std::move(mf));
       return true;
@@ -1197,7 +1194,7 @@ bool load_packed_layers(const Safetensors& checkpoint, const Config& cfg, int v_
     }
   }
 
-  host.store = LayerTable::open(lay.ends, spill_dir);
+  host.store = LayerTable::open(lay.ends, spill_dir, peer_host_need_bytes);
   bool hit = false;
   if (!host.store.spilled()) hit = PackedLayerCache::load_ram(spec, host.store.ram()->data(), lay.total);
   if (!hit) {
@@ -1310,7 +1307,7 @@ void run_w4_pack_jobs(const Safetensors& checkpoint, PinnedUploader& loader, con
 }
 
 Host load_comfy_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision, bool load_vision,
-                      bool allow_pin, const fs::path& spill_dir) {
+                      bool allow_pin, const fs::path& spill_dir, std::size_t peer_host_need_bytes) {
   const auto t0 = std::chrono::steady_clock::now();
   const std::string lm(cfg.lm_root());
   bool has_pre_scale = false;
@@ -1350,7 +1347,8 @@ Host load_comfy_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPr
         enqueue_comfy_nvfp4_layer(checkpoint, cfg, lm + "layers." + std::to_string(layer) + ".", dst, has_pre_scale,
                                   copies, code_slices, scale_jobs, pre_scale_jobs);
         run_comfy_nvfp4_jobs(loader, copies, code_slices, scale_jobs, pre_scale_jobs);
-      });
+      },
+      peer_host_need_bytes);
 
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   const char* host_kind = !host.store ? "mmap"
@@ -1836,12 +1834,13 @@ Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2, 
   return vision_at(ptrs, cfg);
 }
 
-Host load(const Safetensors& checkpoint, const Config& cfg, bool load_vision, bool allow_pin) {
+Host load(const Safetensors& checkpoint, const Config& cfg, bool load_vision, bool allow_pin,
+          std::size_t peer_host_need_bytes) {
   AllocatedHost alloc = load_host_layers(
       checkpoint, cfg, WeightPrecision::int8, pick_vision_pieces(cfg, load_vision, false), "text_load", allow_pin,
       [&](Placer& p, int slot) { walk_dense_layer<Dtype::i8>(p, slot, "", cfg); },
       [&](Placer& p, int slot, const std::string& pref, bool) { walk_dense_layer<Dtype::i8>(p, slot, pref, cfg); },
-      [] {});
+      [] {}, false, peer_host_need_bytes);
   if (!alloc.host.is_pinned()) {
     log("text_weights", std::format("host=mmap gb={:.2f} slot_mb={:.1f} pieces={}", double(alloc.total) / 1e9,
                                     double(alloc.host.pieces.slot_bytes) / 1048576.0,
@@ -1850,13 +1849,14 @@ Host load(const Safetensors& checkpoint, const Config& cfg, bool load_vision, bo
   return std::move(alloc.host);
 }
 
-Host load_bf16(const Safetensors& checkpoint, const Config& cfg, bool load_vision, bool allow_pin) {
+Host load_bf16(const Safetensors& checkpoint, const Config& cfg, bool load_vision, bool allow_pin,
+               std::size_t peer_host_need_bytes) {
   const auto t0 = std::chrono::steady_clock::now();
   AllocatedHost alloc = load_host_layers(
       checkpoint, cfg, WeightPrecision::bf16, pick_vision_pieces(cfg, load_vision, false), "text_bf16_load", allow_pin,
       [&](Placer& p, int slot) { walk_dense_layer<Dtype::bf16>(p, slot, "", cfg); },
       [&](Placer& p, int slot, const std::string& pref, bool) { walk_dense_layer<Dtype::bf16>(p, slot, pref, cfg); },
-      [] {});
+      [] {}, false, peer_host_need_bytes);
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   log("text_bf16", std::format("host={} gb={:.2f} slot_mb={:.1f} pieces={} load_s={:.2f}",
                                alloc.host.is_pinned() ? "pinned" : "mmap", double(alloc.total) / 1e9,
@@ -1865,7 +1865,7 @@ Host load_bf16(const Safetensors& checkpoint, const Config& cfg, bool load_visio
 }
 
 Host load_w4(const Safetensors& checkpoint, const Config& cfg, const fs::path& checkpoint_path, bool load_vision,
-             const fs::path& spill_dir) {
+             const fs::path& spill_dir, std::size_t peer_host_need_bytes) {
   const auto t0 = std::chrono::steady_clock::now();
   const int v_pieces = pick_vision_pieces(cfg, load_vision, true);
   const std::string lm(cfg.lm_root());
@@ -1886,7 +1886,8 @@ Host load_w4(const Safetensors& checkpoint, const Config& cfg, const fs::path& c
         w4_jobs.reserve(7);
         walk_layer_w4(loading, idx, lm + "layers." + std::to_string(layer) + ".", cfg, &w4_jobs);
         run_w4_pack_jobs(checkpoint, loader, loading.jobs(), w4_jobs);
-      });
+      },
+      peer_host_need_bytes);
 
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   const char* host_kind = !host.store ? "mmap"
@@ -1897,7 +1898,8 @@ Host load_w4(const Safetensors& checkpoint, const Config& cfg, const fs::path& c
   return host;
 }
 
-Host load_w4a8(const Safetensors& checkpoint, const Config& cfg, bool load_vision, bool allow_pin) {
+Host load_w4a8(const Safetensors& checkpoint, const Config& cfg, bool load_vision, bool allow_pin,
+               std::size_t peer_host_need_bytes) {
   const auto t0 = std::chrono::steady_clock::now();
   const W4A8ShapeInfo info = inspect_w4a8_shapes(checkpoint, cfg);
   std::vector<W4A8PrepJob> prep_jobs;
@@ -1909,7 +1911,8 @@ Host load_w4a8(const Safetensors& checkpoint, const Config& cfg, bool load_visio
       },
       [&] {
         run_parallel(k_pack_threads, prep_jobs.size(), [&](std::size_t i) { run_w4a8_prep_job(prep_jobs[i]); });
-      });
+      },
+      false, peer_host_need_bytes);
   alloc.host.w4a8_group_size = info.group_size;
   alloc.host.w4a8_rank = info.rank;
   alloc.host.w4a8_has_smooth = info.has_smooth;
@@ -2112,7 +2115,7 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
 }
 
 Host load_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision, bool load_vision,
-                bool allow_pin, const fs::path& spill_dir) {
+                bool allow_pin, const fs::path& spill_dir, std::size_t peer_host_need_bytes) {
   if (!is_nvfp4_precision(precision))
     throw std::invalid_argument("load_nvfp4: expected WeightPrecision::nvfp4 or nvfp4a8");
   if (!is_nvfp4_checkpoint(checkpoint)) {
@@ -2120,7 +2123,7 @@ Host load_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecisio
                              ": checkpoint is not NVFP4 Qwen3-VL; export via `tela quantize --format nvfp4`");
   }
   if (detail::is_comfy_nvfp4_checkpoint(checkpoint))
-    return load_comfy_nvfp4(checkpoint, cfg, precision, load_vision, allow_pin, spill_dir);
+    return load_comfy_nvfp4(checkpoint, cfg, precision, load_vision, allow_pin, spill_dir, peer_host_need_bytes);
   const auto t0 = std::chrono::steady_clock::now();
   const int hadamard = quant::detail::parse_nvfp4_hadamard(checkpoint, checkpoint.path());
   std::vector<Nvfp4ScaleJob> scale_jobs;
@@ -2133,7 +2136,7 @@ Host load_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecisio
       [&] {
         run_parallel(k_pack_threads, scale_jobs.size(), [&](std::size_t i) { pack_nvfp4_scales_cpu(scale_jobs[i]); });
       },
-      true);
+      true, peer_host_need_bytes);
   alloc.host.nvfp4_hadamard = hadamard;
   alloc.host.nvfp4_scales_packed = alloc.host.is_pinned();
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
