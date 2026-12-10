@@ -821,8 +821,7 @@ void preflight_validate_options(std::span<const std::string> opts, const engine:
       }
     }
     const engine::ModelSpec* eff_spec = spec ? spec : (probed_spec ? &*probed_spec : nullptr);
-    if (eff_spec && (!parsed.controlnet.empty() || !parsed.control.empty()) && !eff_spec->supports_controlnet)
-      engine::validate_control(parsed, *eff_spec, false);
+    if (eff_spec) engine::validate_control(parsed, *eff_spec, true);
     if (target && target->validate) { target->validate(parsed); return; }
     std::exception_ptr first_err;
     bool ran_any = false;

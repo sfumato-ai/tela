@@ -4,6 +4,7 @@
 #include "core/log.h"
 #include "core/math.h"
 #include "core/parse.h"
+#include "core/perf.h"
 #include "models/common/sampler.h"
 #include "models/h3/dit_weights_internal.h"
 #include "models/h3/kernels/dit_embed.h"
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <format>
 #include <optional>
 #include <stdexcept>
@@ -55,7 +57,7 @@ std::string metadata_of(const Safetensors& file, const std::string& key) {
 }
 
 [[noreturn]] void reject(const std::filesystem::path& path, const std::string& why) {
-  throw std::runtime_error("controlnet: " + path.string() + ": " + why);
+  throw std::runtime_error("controlnet: " + parse::utf8_from_path(path) + ": " + why);
 }
 
 std::vector<int> read_layers(const Safetensors& file, const std::filesystem::path& path, int blocks) {
@@ -68,7 +70,10 @@ std::vector<int> read_layers(const Safetensors& file, const std::filesystem::pat
     if (!parsed.is_array()) reject(path, "control_blocks_places is not a JSON array");
     for (const nlohmann::json& v : parsed) {
       if (!v.is_number_integer()) reject(path, "control_blocks_places holds a non-integer");
-      layers.push_back(v.get<int>());
+      const std::int64_t layer = v.get<std::int64_t>();
+      if (layer < 0 || layer >= block_count)
+        reject(path, std::format("control_blocks_places entry {} is outside [0, {})", layer, block_count));
+      layers.push_back(static_cast<int>(layer));
     }
   }
   if (int(layers.size()) != blocks)
@@ -177,6 +182,13 @@ std::size_t estimate_bytes(const std::filesystem::path& path, linear::Format for
   return std::size_t(header.blocks) * per_block + shared;
 }
 
+bool needs_conversion(const std::filesystem::path& path, linear::Format format) {
+  const Safetensors file(path);
+  const linear::Format stored =
+      file.at("control_blocks.0.mlp.fc1.weight").dtype == Dtype::i8 ? linear::Format::int8 : linear::Format::bf16;
+  return stored != format;
+}
+
 std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Format format, cudaStream_t stream,
                                  const std::filesystem::path& spill_dir) {
   if (format != linear::Format::int8 && format != linear::Format::bf16)
@@ -208,7 +220,7 @@ std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Form
   net->proj_in_bias = detail::upload<float>(l, std::string(k_root) + "proj_in.bias", {hidden});
   gpu::sync_setup(stream);
   log("controlnet", std::format("loaded {} blocks={} in_channels={} post_norm={} format={} vram_mib={:.0f}",
-                                path.filename().string(), net->header.blocks, net->header.in_channels,
+                                parse::utf8_from_path(path.filename()), net->header.blocks, net->header.in_channels,
                                 net->header.inpaint_post_norm ? "on" : "off",
                                 format == linear::Format::int8 ? "int8" : "bf16",
                                 double(net->heap.mapped()) / (1024.0 * 1024.0)));
@@ -258,7 +270,7 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
   if (model.ref_lora) throw std::runtime_error("controlnet: the CodecOPSD :ref LoRA is not supported with a ControlNet");
   if (model.hessian_capture) throw std::runtime_error("controlnet: --capture-hessians is not supported with a ControlNet");
   if (attention.variant == plan::Variant::spark)
-    log("[tela:perf]", "event=controlnet_dense_attention reason=spark_plan_keyed_per_dit_block impact=control_blocks_run_dense");
+    perf::state().note("controlnet_dense_attention", "spark_plan_keyed_per_dit_block: control blocks run dense");
   if (model.controlnet->heap.is_parked()) model.controlnet->heap.restore(stream);
 }
 

@@ -571,10 +571,6 @@ ControlSpec parse_control_spec(std::string_view key, std::string_view value) {
   float* fields[3] = {&spec.schedule.strength, &spec.schedule.start, &spec.schedule.end};
   for (std::size_t i = 1; i < tail.size(); ++i)
     if (!tail[i].empty()) *fields[i - 1] = number<float>(key, value, tail[i]);
-  if (spec.schedule.strength < 0.f) fail(key, value, "strength must be 0 or more");
-  if (!(spec.schedule.start >= 0.f && spec.schedule.start <= 1.f && spec.schedule.end >= 0.f &&
-        spec.schedule.end <= 1.f))
-    fail(key, value, "start and end must be in [0, 1]");
   validate_control_schedule(spec.schedule);
   return spec;
 }

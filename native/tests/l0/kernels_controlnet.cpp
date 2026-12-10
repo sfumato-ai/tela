@@ -59,11 +59,21 @@ void test_add_control_skip(std::mt19937& rng) {
       require(out_of_place == 0 && in_place == 0, "add_control_skip must match the host BF16 rounding sequence bit for bit");
     }
   }
-  const DeviceBuf<bf16> d_rows(static_cast<std::size_t>(hidden));
+  const DeviceBuf<bf16> d_rows(static_cast<std::size_t>(hidden) * 3);
   require(!check::error_of([&] { embed::add_control_skip(d_rows.ptr, d_bias.ptr, 1.f, d_rows.ptr, 1, d_rows.ptr, nullptr); }).empty(),
           "add_control_skip refuses to overwrite its skip input");
+  require(!check::error_of([&] {
+             embed::add_control_skip(d_rows.ptr, d_bias.ptr, 1.f, d_rows.ptr + hidden, 2, d_rows.ptr + hidden, nullptr);
+           }).empty(),
+          "add_control_skip refuses a partially overlapping skip/out interval");
+  require(!check::error_of([&] {
+             embed::add_control_skip(d_rows.ptr + 1, d_bias.ptr, 1.f, d_rows.ptr + hidden, 1, d_rows.ptr + hidden, nullptr);
+           }).empty(),
+          "add_control_skip refuses misaligned uint4 pointers");
   require(!check::error_of([&] { embed::add_control_skip(d_rows.ptr, d_bias.ptr, 1.f, d_rows.ptr, 0, d_rows.ptr, nullptr); }).empty(),
           "add_control_skip refuses an empty row range");
+  require(!check::error_of([&] { embed::broadcast(d_bias.ptr, 1, d_rows.ptr + 1, nullptr); }).empty(),
+          "broadcast refuses misaligned uint4 output pointer");
 }
 
 void test_broadcast(std::mt19937& rng) {

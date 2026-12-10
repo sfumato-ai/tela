@@ -48,6 +48,7 @@ namespace controlnet {
 
 ControlHeader probe(const Safetensors& file, const std::filesystem::path& path);
 std::size_t estimate_bytes(const std::filesystem::path& path, linear::Format format);
+bool needs_conversion(const std::filesystem::path& path, linear::Format format);
 std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Format format, cudaStream_t stream,
                                  const std::filesystem::path& spill_dir = {});
 

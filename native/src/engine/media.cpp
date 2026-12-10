@@ -776,7 +776,7 @@ ControlFrames load_control_frames(const std::filesystem::path& path, int target_
     return fit_control_frames(pic.rgb.data(), 1, pic.width, pic.height, target_frames, target_w, target_h);
   }
   const Clip clip = read_clip(path, target_frames, target_fps);
-  if (clip.count <= 0) throw std::runtime_error("controlnet: " + path.string() + " has no frames");
+  if (clip.count <= 0) throw std::runtime_error("controlnet: " + parse::utf8_from_path(path) + " has no frames");
   return fit_control_frames(clip.frames.data(), clip.count, clip.width, clip.height, target_frames, target_w, target_h);
 }
 

@@ -1,4 +1,5 @@
 #include "check.h"
+#include "controlnet_synth.h"
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "engine/options.h"
@@ -52,25 +53,6 @@ std::string write_st(const fs::path& path, std::initializer_list<std::string_vie
   return path.string();
 }
 
-std::string write_controlnet(const fs::path& path) {
-  const std::vector<float> proj(std::size_t(model::hidden) * 4 * 49, 0.f);
-  const std::vector<float> adaln(std::size_t(6 * model::modalities * model::hidden) * model::curve_dim, 0.f);
-  const std::vector<float> one(1, 0.f);
-  const auto bytes = [](const std::vector<float>& v) { return reinterpret_cast<const std::byte*>(v.data()); };
-  std::vector<std::pair<std::string, TensorView>> tensors = {
-      {"control_proj_in.weight", {Dtype::f32, {model::hidden, 4 * 49}, bytes(proj), proj.size() * sizeof(float)}},
-      {"control_blocks.0.adaln_proj.linear.weight",
-       {Dtype::f32, {6 * model::modalities * model::hidden, model::curve_dim}, bytes(adaln), adaln.size() * sizeof(float)}}};
-  for (const char* key : {"control_blocks.0.after_proj.weight", "control_blocks.0.before_proj.weight",
-                          "control_blocks.0.attn.qkv_proj.weight", "control_blocks.0.attn.q_norm.weight",
-                          "control_blocks.0.mlp.fc1.weight"})
-    tensors.emplace_back(key, TensorView{Dtype::f32, {1}, bytes(one), sizeof(float)});
-  const std::pair<std::string, std::string> metadata[] = {{"minimax_h3_fun_controlnet", "adaln_basis"},
-                                                          {"control_blocks_places", "[0]"}};
-  write_safetensors(path, tensors, metadata);
-  return path.string();
-}
-
 void expect(const char* name, const std::string& err, const char* needle) {
   if (!*needle) require(err.empty(), std::string(name) + " must pass, got: " + err);
   else require(err.find(needle) != std::string::npos, std::string(name) + " must name '" + needle + "', got: " + err);
@@ -101,7 +83,13 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
                                                                "dwd_pixel_refiner.blocks.0.norm1.weight"});
   const std::string miss_png = (tmp.dir / "missing.png").string();
   const std::string miss_st = (tmp.dir / "missing.safetensors").string();
-  const std::string cn = "controlnet=" + write_controlnet(tmp.dir / "union.safetensors");
+  const std::string cn = "controlnet=" +
+                         test_controlnet::write_net(
+                             tmp.dir, "union.safetensors",
+                             test_controlnet::FakeNet{.blocks = 1,
+                                                      .metadata = {{"minimax_h3_fun_controlnet", "adaln_basis"},
+                                                                   {"control_blocks_places", "[0]"}}})
+                             .string();
   const std::string cn_media = "control=" + touch(tmp.dir / "depth.mp4");
   const std::string bad_cn = "controlnet=" + write_st(tmp.dir / "not_cn.safetensors", {"blocks.0.attn.out_proj.weight"});
 

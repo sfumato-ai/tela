@@ -11,7 +11,7 @@ Bare-metal C++20 and CUDA inference for MiniMax-H3 video, audio, and 16 MP still
 </h3>
 
 <p align="center">
-| <a href="#about"><b>Why tela</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#native-2d3d-upscaling---upscaler--relayvsr--seedvr2"><b>Upscalers</b></a> | <a href="#plato-keys---plato-key--small-qwen3-vl-2b--4b--8b-encoders"><b>Plato Keys</b></a> | <a href="#visual-showcase"><b>Showcase</b></a> | <a href="#getting-started"><b>Quickstart</b></a> | <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><b>INT4 Weights</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4"><b>NVFP4 Weights</b></a> | <a href="skills/tela/SKILL.md"><b>Agent Skill</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
+| <a href="#about"><b>Why tela</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#native-2d3d-upscaling---upscaler--relayvsr--seedvr2"><b>Upscalers</b></a> | <a href="#plato-keys---plato-key--small-qwen3-vl-2b--4b--8b-encoders"><b>Plato Keys</b></a> | <a href="#controlnet---controlnet--control"><b>ControlNet</b></a> | <a href="#visual-showcase"><b>Showcase</b></a> | <a href="#getting-started"><b>Quickstart</b></a> | <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><b>INT4 Weights</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4"><b>NVFP4 Weights</b></a> | <a href="skills/tela/SKILL.md"><b>Agent Skill</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
 </p>
 
 > **Supported GPUs:** **NVIDIA RTX 30 / 40 / 50 series only** (`sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` / `sm_121` Blackwell, RTX PRO 6000, and DGX Spark). Older architectures (`sm_75` Turing / RTX 20xx, `sm_80` A100/H100) are not supported.
@@ -174,6 +174,26 @@ python3 tools/calibrate_plato_key.py \
 ```
 
 See [`docs/cli.md`](docs/cli.md#plato-keys---plato-key--toolscalibrate_plato_keypy) for supported schemas, pre-extracted multimodal calibration flags (`--train-x`/`--train-y`, `--vision-x`/`--vision-y`, `--token0-sink`), and `tela serve` usage.
+
+### ControlNet (`--controlnet` & `--control`)
+
+`tela` exposes a model-agnostic ControlNet interface (`--controlnet <file>[:strength[:start[:end]]]` + `--control <image|video>`) with upfront capability gating, shared guide-media loading/clamping (`fit_cover`), and full integration into dynamic VRAM/RAM residency — starting with **MiniMax-H3 Fun ControlNet-Union v2** (`Depth`, `Pose`, `Canny`, `INT8`/`BF16`, bare filenames resolve in `model_patches/`).
+
+ControlNet runs with **`0.00 MiB` VRAM leak** and bit-exact streaming parity across full residency (`auto`), 16 GB GPUs (`--vram-budget 13.5gb`, `12.65 GiB` peak), and tight budgets down to **`--vram-budget 6gb --ram-budget 16gb`** (`6.50 GiB` peak, `0 MB` swap), and fails fast upfront with an exact byte-budget explanation whenever the requested `--vram-budget` cannot fit the ControlNet weights (`4.20 GiB` in INT8). Click any preview for the full side-by-side MP4 (`Guide | Output`):
+
+| La Dama · Depth (`auto` VRAM) | La Dama · Depth (`13.5gb` VRAM sim) | La Dama · Pose (`auto` VRAM) | Cara · Canny (`auto` VRAM) |
+|:---:|:---:|:---:|:---:|
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/controlnet/previews/pair_dama_depth_auto.jpg" width="210" alt="La Dama Depth ControlNet auto VRAM">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/controlnet/pair_dama_depth_auto.mp4)<br>Full VRAM · `0.00 MiB` leak<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/controlnet/pair_dama_depth_auto.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/controlnet/previews/pair_dama_depth_13_5gb.jpg" width="210" alt="La Dama Depth ControlNet 13.5 GB VRAM">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/controlnet/pair_dama_depth_13_5gb.mp4)<br>`13.5gb` sim · `34.05 dB` parity<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/controlnet/pair_dama_depth_13_5gb.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/controlnet/previews/pair_dama_pose_auto.jpg" width="210" alt="La Dama Pose ControlNet auto VRAM">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/controlnet/pair_dama_pose_auto.mp4)<br>Full VRAM · Pose guide<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/controlnet/pair_dama_pose_auto.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/controlnet/previews/pair_cara_canny_auto.jpg" width="210" alt="Cara Canny ControlNet auto VRAM">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/controlnet/pair_cara_canny_auto.mp4)<br>Full VRAM · Canny guide<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/controlnet/pair_cara_canny_auto.mp4) |
+
+```bash
+# Model-agnostic ControlNet: bare checkpoint resolves in model_patches/, defaults to :1.0:0.0:1.0
+tela render \
+  --quant dit=int8 --quant text=int8 --vram-budget 13.5gb \
+  --controlnet minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors:1.0:0.0:1.0 \
+  --control /abs/depth_guide.mp4 \
+  --ref /abs/character_sheet.png --frames 73 --size 640x1120 \
+  --prompt @prompt.txt -o out_controlnet.mp4
+```
 
 ### Sub-3 GB VRAM & 8 GiB Host RAM Scaling
 

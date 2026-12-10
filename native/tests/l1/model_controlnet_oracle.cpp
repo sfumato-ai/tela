@@ -1,5 +1,6 @@
 #include "test_gpu_utils.h"
 #include "core/check.h"
+#include "core/cuda_raii.h"
 #include "core/safetensors.h"
 #include "models/h3/controlnet.h"
 #include "models/h3/dit.h"
@@ -143,8 +144,7 @@ int main() {
     model::Model model;
     model.profile = gpu::pick(gpu::read(0), {});
     if (model.profile.precision.weights != linear::Format::int8) throw check::Skip{"the oracle case runs an INT8 DiT"};
-    cudaStream_t stream;
-    CUDA_CHECK(cudaStreamCreate(&stream));
+    gpu::Stream stream = gpu::Stream::create(false);
     model.controlnet = model::controlnet::load(check::model(k_controlnet), linear::Format::int8, stream);
 
     const model::Request request = make_request(golden);
@@ -192,6 +192,5 @@ int main() {
 
     plan::close(model.plan);
     model.controlnet.reset();
-    CUDA_CHECK(cudaStreamDestroy(stream));
   });
 }

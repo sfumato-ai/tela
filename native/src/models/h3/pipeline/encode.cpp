@@ -4,7 +4,6 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "engine/media.h"
-#include "models/common/fit.h"
 #include "models/common/vram.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/pack.h"
@@ -342,7 +341,7 @@ void encode_control(const model::Options& opts, model::Model& model, engine::Cod
               codecs.canvas_encode_scratch_bytes(g.frames, g.height, g.width), std::size_t(512) << 20);
   s.control_latent = codecs.encode_canvas(cf.rgb.data(), cf.frames, cf.height, cf.width, model.arena, stream);
   log("controlnet", std::format("control={} src={}x{}x{} canvas={}x{}x{} held_last={} strength={:g} start={:g} end={:g} ms={:.0f}",
-                                opts.control.filename().string(), cf.src_width, cf.src_height, cf.src_frames,
+                                parse::utf8_from_path(opts.control.filename()), cf.src_width, cf.src_height, cf.src_frames,
                                 cf.width, cf.height, cf.frames, cf.held_last, opts.controlnet.schedule.strength,
                                 opts.controlnet.schedule.start, opts.controlnet.schedule.end, since_ms(c0)));
   out.encode_ms += since_ms(c0);

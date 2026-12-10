@@ -137,12 +137,8 @@ std::string identity_of(const model::Options& o) {
   return id;
 }
 
-void check_control_options(const model::Options& opts, bool check_render_inputs) {
-  const engine::ModelSpec h3_spec{.family = "h3", .supports_controlnet = true};
-  engine::validate_control(opts, h3_spec, check_render_inputs);
+void check_control_compat(const model::Options& opts) {
   if (opts.controlnet.empty()) return;
-  engine::check_file(opts.controlnet.path, "ControlNet");
-  (void)model::controlnet::probe(Safetensors(opts.controlnet.path), opts.controlnet.path);
   const plan::Settings& a = opts.attention;
   if (a.step_cache != plan::StepCache::off || a.reuse_blocks > 0 || a.ref_cache != plan::RefCache::off)
     throw engine::ValidationError("controlnet: --step-cache, --reuse and --ref-cache are not supported with --controlnet yet",
@@ -159,6 +155,15 @@ void check_control_options(const model::Options& opts, bool check_render_inputs)
     throw engine::ValidationError("controlnet: the CodecOPSD :ref LoRA is not supported with --controlnet yet", "lora");
   if (!opts.capture_hessians.empty())
     throw engine::ValidationError("controlnet: --capture-hessians is not supported with --controlnet", "controlnet");
+}
+
+void check_control_options(const model::Options& opts, bool check_render_inputs) {
+  const engine::ModelSpec h3_spec{.family = "h3", .supports_controlnet = true};
+  engine::validate_control(opts, h3_spec, check_render_inputs);
+  if (opts.controlnet.empty()) return;
+  engine::check_file(opts.controlnet.path, "ControlNet");
+  (void)model::controlnet::probe(Safetensors(opts.controlnet.path), opts.controlnet.path);
+  check_control_compat(opts);
   if (check_render_inputs) engine::check_file(opts.control, "control");
 }
 
@@ -505,18 +510,16 @@ class H3Pipeline final : public engine::Pipeline {
                     : std::vector<lora::File>{};
     const fs::path next_overlay = model::resolve_adapter_overlay(next);
     check_files(next);
+    std::size_t cn_bytes = 0;
     if (!next.controlnet.empty()) {
-      const std::size_t cn_bytes = model::controlnet::estimate_bytes(next.controlnet.path, profile.precision.weights);
-      const std::size_t avail = vram::usable_bytes(
-          next.device,
-          model_.arena.capacity() + model_.heap.mapped() + model_.branch_heap.mapped() +
-              model::controlnet::mapped_bytes(model_),
-          next.vram_budget_bytes);
+      cn_bytes = model::controlnet::estimate_bytes(next.controlnet.path, profile.precision.weights);
+      const std::size_t avail = vram::usable_bytes(next.device, mapped_vram_bytes(model_), next.vram_budget_bytes);
       if (cn_bytes > avail)
         throw engine::ValidationError(
             std::format("controlnet: {} requires {:.2f} GiB VRAM ({}) which exceeds the {:.2f} GiB usable VRAM budget; "
                         "raise --vram-budget or drop --controlnet",
-                        next.controlnet.path.filename().string(), double(cn_bytes) / double(std::size_t(1) << 30),
+                        parse::utf8_from_path(next.controlnet.path.filename()),
+                        double(cn_bytes) / double(std::size_t(1) << 30),
                         profile.precision.weights == linear::Format::int8 ? "int8" : "bf16",
                         double(avail) / double(std::size_t(1) << 30)),
             "vram-budget");
@@ -551,7 +554,7 @@ class H3Pipeline final : public engine::Pipeline {
     }};
 
     stage_weights(plan, next_overlay, next_eff, stage, stream, fn, ctx, weights_released, rebranch_started);
-    stage_controlnet(stage, stream, controlnet_released);
+    stage_controlnet(stage, cn_bytes, stream, controlnet_released);
     const char* head_src = model::apply_head_defaults(stage.next_options, model_.weights.head, model_.weights.has_audio);
     build_default_knots(stage.next_options, head_src);
     log_head_config(plan, stage.next_options, model_.weights);
@@ -813,7 +816,7 @@ class H3Pipeline final : public engine::Pipeline {
     else model_.branch_heap.reset();
   }
 
-  void stage_controlnet(ConfigureStage& stage, cudaStream_t stream, bool& controlnet_released) {
+  void stage_controlnet(ConfigureStage& stage, std::size_t cn_bytes, cudaStream_t stream, bool& controlnet_released) {
     const std::filesystem::path& path = stage.next_options.controlnet.path;
     const linear::Format format = stage.next_profile.precision.weights;
     if (path.empty()) {
@@ -826,9 +829,10 @@ class H3Pipeline final : public engine::Pipeline {
       controlnet_released = true;
       model_.controlnet.reset();
     }
-    const std::size_t est_bytes = model::controlnet::estimate_bytes(path, format);
+    const std::size_t headroom_bytes =
+        model::controlnet::needs_conversion(path, format) ? (std::size_t(1024) << 20) : (std::size_t(512) << 20);
     models::h3::ensure_vram(model_, stage.next_options.device, stage.next_options.vram_budget_bytes, stream,
-                            est_bytes, std::size_t(512) << 20, nullptr);
+                            cn_bytes, headroom_bytes, nullptr);
     stage.next_controlnet.emplace(model::controlnet::load(path, format, stream, stage.next_options.spill_dir));
   }
 
@@ -1004,7 +1008,11 @@ class H3Pipeline final : public engine::Pipeline {
 void validate_options(const engine::Options& common) {
   const model::Options parsed = model::parse(common, false);
   models::h3::check_latent_upscaler_guards(parsed, common);
-  if (parsed.checkpoint.empty()) { models::h3::check_canvas_options(parsed); return; }
+  if (parsed.checkpoint.empty()) {
+    models::h3::check_canvas_options(parsed);
+    check_control_compat(parsed);
+    return;
+  }
   const model::Options opts = resolve_options(parsed, false, false);
   check_files(opts, true);
   std::error_code ec;
@@ -1053,10 +1061,7 @@ bool same_file_path(const fs::path& a, const fs::path& b) {
 }
 
 std::size_t effective_budget_bytes(const model::Model& model, int device, std::size_t vram_budget_bytes) {
-  const std::size_t control_bytes = model::controlnet::mapped_bytes(model);
-  return vram::usable_bytes(device,
-                            model.arena.capacity() + model.heap.mapped() + model.branch_heap.mapped() + control_bytes,
-                            vram_budget_bytes, control_bytes);
+  return vram::usable_bytes(device, mapped_vram_bytes(model), vram_budget_bytes, model::controlnet::mapped_bytes(model));
 }
 
 void release_dit_host_pins(model::Model& model, cudaStream_t stream) {

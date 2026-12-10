@@ -52,7 +52,7 @@ void test_parse_spec() {
 
   expect_error([] { parse_control_spec("controlnet", "union.safetensors:strong"); }, "not a number", "non-numeric strength");
   expect_error([] { parse_control_spec("controlnet", "union.safetensors:-1"); }, "0 or more", "negative strength");
-  expect_error([] { parse_control_spec("controlnet", "union.safetensors:1:0:1.5"); }, "[0, 1]", "end above 1");
+  expect_error([] { parse_control_spec("controlnet", "union.safetensors:1:0:1.5"); }, "0 <= start <= end <= 1", "end above 1");
   expect_error([] { parse_control_spec("controlnet", "union.safetensors:1:0.8:0.2"); }, "start <= end", "start after end");
   expect_error([] { parse_control_spec("controlnet", "union.safetensors:1:0:1:9"); }, "file[:strength", "five fields");
   expect_error([] { parse_control_spec("controlnet", ":1.5"); }, "file[:strength", "empty file");
@@ -168,8 +168,12 @@ void test_probe(const fs::path& dir) {
           "custom places are honoured");
 
   const std::pair<std::string, std::string> bad_places[] = {
-      {"[0, 5, 10]", "injection layers"}, {"[1, 5, 10, 15, 20, 25, 30, 35, 40, 45]", "start at 0"},
-      {"[0, 5, 5, 15, 20, 25, 30, 35, 40, 45]", "strictly increase"}, {"[0, 5, 10, 15, 20, 25, 30, 35, 40, 50]", "below"},
+      {"[0, 5, 10]", "injection layers"},
+      {"[1, 5, 10, 15, 20, 25, 30, 35, 40, 45]", "start at 0"},
+      {"[0, 5, 5, 15, 20, 25, 30, 35, 40, 45]", "strictly increase"},
+      {"[0, 5, 10, 15, 20, 25, 30, 35, 40, 50]", "outside [0, 50)"},
+      {"[0, 5, 10, 15, 20, 25, 30, 35, 40, 5000000000]", "outside [0, 50)"},
+      {"[-1, 5, 10, 15, 20, 25, 30, 35, 40, 45]", "outside [0, 50)"},
       {"{\"a\": 1}", "JSON array"}};
   for (const auto& [places, part] : bad_places) {
     FakeNet net;

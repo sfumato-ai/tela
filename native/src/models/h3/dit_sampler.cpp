@@ -539,6 +539,10 @@ void run_dwd_head(Model& model, const Request& request, const DwdCapture& captur
     bool parked = false;
     if (model.heap.used() > 0 && !model.heap.is_parked()) { model.heap.park(stream, HostPin::unpinned); parked = true; }
     if (model.branch_heap.used() > 0 && !model.branch_heap.is_parked()) { model.branch_heap.park(stream, HostPin::unpinned); parked = true; }
+    if (model.controlnet && model.controlnet->heap.used() > 0 && !model.controlnet->heap.is_parked()) {
+      model.controlnet->heap.park(stream, HostPin::unpinned);
+      parked = true;
+    }
     if (parked) {
       model.heap_parks.fetch_add(1, std::memory_order_relaxed);
       perf::state().record_heap_park("dwd_vram");

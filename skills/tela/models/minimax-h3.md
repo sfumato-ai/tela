@@ -202,6 +202,7 @@ Candid 35mm documentary portrait of the young woman from <Picture 1>, keeping he
 - **`text_encoders/`:** `qwen3vl_32b_minimax_h3_int4.safetensors` (universal 14.73 GB W4A8), `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` (Blackwell 15.69 GB), or `qwen3vl_32b_minimax_h3_int8_convrot.safetensors` (27.14 GB INT8 oracle).
 - **`vae/`:** `minimax_h3_video_vae_int8_convrot.safetensors` (includes full FP16/FP32 encoder), `minimax_h3_audio_vae_fp32.safetensors` (BigVGAN 32 kHz stereo), `ostris_h3_image_vae_fp16.safetensors` (recommended 2D Image VAE; falls back to `minimax_h3_image_vae_fp16.safetensors`).
 - **`loras/`:** `pika_h3_flex_ref2va_v1_bf16.safetensors` (6-step Ref2VA), `anyflow2_h3_ref2va_33b_4step_bf16.safetensors` (4-step Ref2VA), `anyflow2_h3_t2va_33b_4step_bf16.safetensors` (4-step T2VA/FL2VA), `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors` (8-step FL2VA), `pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors` / `pi_h3_1_5_4step_adapter/diffusion_pytorch_model.safetensors` (`pi-H3 1.5`), `codecopsd_minimax_h3_ref2va.safetensors` (`--ref-tokens codec`).
+- **`model_patches/`:** `minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors` (4.3 GB INT8 Fun ControlNet-Union v2 for Depth, Pose, Canny on MiniMax-H3 video checkpoints).
 
 ### Critical H3 engine quirks
 
@@ -214,6 +215,13 @@ Candid 35mm documentary portrait of the young woman from <Picture 1>, keeping he
   - Omitting `--frames` inherits `<Video 1>` or video `--canvas` clipped **down** to `17k + 5` (e.g., 5.0 s / 120 f → `107 f`), or defaults to `73` without a video input. Explicit `--frames > 1` rounds **up** (`120` → `124`).
   - Aspect ratio priority when `--size` is omitted or `:Xmp`: `explicit WxH` → **`<Video 1>`** → `--first-frame` → `--last-frame` → `<Picture 1>` → `1:1` (stills) → `16:9` (pure T2V).
 - **Hardware precision guards:** Never pass `dit=w4a4` or `vae-video-dec=int4` on Blackwell (`sm_120`/`sm_121`; `s4x4` MMA was removed on `sm_90+`). Never pass `nvfp4`, `nvfp4a8`, or `attn=fp4` on Ampere/Ada (`sm_86`/`sm_89`).
+- **ControlNet (`--controlnet` & `--control`):** Supported on MiniMax-H3 video checkpoints in `INT8` or `BF16` (`--quant dit=int8 --quant text=int8`; image-only H3 and non-ControlNet families reject it upfront). Pass `--controlnet <file>[:strength[:start[:end]]]` (defaults `1.0:0.0:1.0`, bare names resolve in `model_patches/`, `off`/`none` clears) paired with `--control <depth|pose|canny.mp4|img.png>` (automatically `fit_cover`-cropped and last-frame-clamped to `--frames`). Incompatible with `--step-cache`, `--reuse-blocks`, `--ref-cache`, `--window-frames`, `--canvas`, `--ref-tokens pcrg`, and `:ref` LoRAs. Streams cleanly down to `--vram-budget 6gb --ram-budget 16gb` with `0.00 MiB` VRAM leak:
+  ```bash
+  tela render --quant dit=int8 --quant text=int8 \
+    --controlnet minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors:1.0:0.0:1.0 \
+    --control /abs/depth.mp4 --ref /abs/sheet.png --frames 73 --size 640x1120 \
+    --prompt @/abs/prompt.txt -o /abs/out_controlnet.mp4
+  ```
 
 ### Hardware precision matrix
 

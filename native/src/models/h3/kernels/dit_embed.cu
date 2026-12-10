@@ -5,6 +5,7 @@
 #include "models/h3/config.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -271,6 +272,7 @@ void patchify(const float* latent, int t, int h, int w, float* rows, cudaStream_
 
 void broadcast(const float* bias, int rows, __nv_bfloat16* out, cudaStream_t stream) {
   require(rows > 0 && bias && out, "broadcast needs rows, a bias and an output");
+  require(reinterpret_cast<std::uintptr_t>(out) % alignof(uint4) == 0, "broadcast output must be 16-byte aligned");
   const std::size_t vectors = std::size_t(rows) * (hidden / k_vec);
   broadcast_kernel<<<blocks_for(vectors, k_block), k_block, 0, stream>>>(bias, vectors, reinterpret_cast<uint4*>(out));
   CUDA_CHECK(cudaGetLastError());
@@ -279,7 +281,13 @@ void broadcast(const float* bias, int rows, __nv_bfloat16* out, cudaStream_t str
 void add_control_skip(const __nv_bfloat16* skip, const float* bias, float scale, const __nv_bfloat16* base, int rows,
                       __nv_bfloat16* out, cudaStream_t stream) {
   require(rows > 0 && skip && bias && base && out, "add_control_skip needs rows, a skip, a bias, a base and an output");
-  require(skip != out, "add_control_skip writes out in place over base, never over skip");
+  const std::uintptr_t skip_lo = reinterpret_cast<std::uintptr_t>(skip);
+  const std::uintptr_t out_lo = reinterpret_cast<std::uintptr_t>(out);
+  const std::size_t bytes = std::size_t(rows) * hidden * sizeof(__nv_bfloat16);
+  require(out_lo + bytes <= skip_lo || skip_lo + bytes <= out_lo,
+          "add_control_skip output range must not overlap skip");
+  require((skip_lo | reinterpret_cast<std::uintptr_t>(base) | out_lo) % alignof(uint4) == 0,
+          "add_control_skip pointers must be 16-byte aligned");
   const std::size_t vectors = std::size_t(rows) * (hidden / k_vec);
   add_control_skip_kernel<<<blocks_for(vectors, k_block), k_block, 0, stream>>>(
       reinterpret_cast<const uint4*>(skip), bias, scale, reinterpret_cast<const uint4*>(base), vectors,
