@@ -138,7 +138,7 @@ ControlSpec parse_spec(std::string_view key, std::string_view value, const Contr
   const std::size_t base_begin = sep == std::string_view::npos ? 0 : sep + 1;
   const std::vector<std::string_view> tail = parse::split(value.substr(base_begin), ':');
   if (tail.empty() || tail[0].empty() || tail.size() > 4) parse::fail(key, value, "wanted file[:strength[:start[:end]]]");
-  ControlSpec spec{.path = std::filesystem::path(value.substr(0, base_begin + tail[0].size())), .schedule = base};
+  ControlSpec spec{.path = parse::path_from_utf8(value.substr(0, base_begin + tail[0].size())), .schedule = base};
   float* fields[3] = {&spec.schedule.strength, &spec.schedule.start, &spec.schedule.end};
   for (std::size_t i = 1; i < tail.size(); ++i)
     if (!tail[i].empty()) *fields[i - 1] = parse::number<float>(key, value, tail[i]);
