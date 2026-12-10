@@ -1,3 +1,3 @@
 1d246a763bd19631e1735a8d8f3e54691e8703cac3a5cc2e23acd7bcd74b6895  native/src/models/common/vram.h  native/src/models/common/vram.h
-6ca97b4a27098effd437e7fcb62c541ac34d59a00be730eb124de249dafb7e56  native/src/models/common/vram.cpp  native/src/models/common/vram.cpp
+2bfedb54ba865fe89af7c2df0f94ee5b7e330c5499a44db62ee0f5c41444e678  native/src/models/common/vram.cpp  native/src/models/common/vram.cpp
 0d063c05d875818bfeacced0917a23b8827233658cd5536228346d792eb6b928  tools/vram_balloon.cu  tools/vram_balloon.cu
