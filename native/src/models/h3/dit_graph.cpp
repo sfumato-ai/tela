@@ -176,7 +176,7 @@ void DitGraphCache::evict_branch(int cfg_branch) noexcept {
   evict_if([&](const GraphEntry& e) { return e.key.cfg_branch == cfg_branch; });
 }
 
-GraphGate check_graph_gate(const Model& model, const Request& request, int step, int steps,
+GraphGate check_graph_gate(const Model& model, const Request& request, int step, int steps, float sigma,
                            const plan::Settings& attention, cudaStream_t stream) {
   if (attention.cuda_graph == plan::CudaGraph::off) return {false, "disabled"};
   if (gpu::is_paced()) return {false, "gpu_limit"};
@@ -185,11 +185,7 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   if (model.resident_blocks < block_count) return {false, "streamed_blocks"};
   if (model.buffers.branch_streamed) return {false, "streamed_branch"};
   if (request.layout_no_kf.rows > 0) return {false, "dynamic_layout"};
-  if (!request.control_latent.empty()) {
-    const std::vector<EvalPoint> evals = eval_schedule(request.sampler, request.sigmas);
-    if (step < 0 || step >= int(evals.size()) || controlnet::is_on(request, evals[std::size_t(step)].sigma))
-      return {false, "controlnet"};
-  }
+  if (controlnet::is_on(request, sigma)) return {false, "controlnet"};
 
   const layout::Layout& layout = request.layout;
   if (((plan::reuse_max_blocks(attention, block_count) > 0 && step >= attention.reuse_anchor) ||
@@ -217,9 +213,9 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   return {true, nullptr};
 }
 
-void dispatch_dit_blocks(Model& model, const Request& request, int step, int steps, const plan::Settings& attention,
-                         cudaStream_t stream, EagerBlocksFn run_eager, void* ctx) {
-  const GraphGate gate = check_graph_gate(model, request, step, steps, attention, stream);
+void dispatch_dit_blocks(Model& model, const Request& request, int step, int steps, float sigma,
+                         const plan::Settings& attention, cudaStream_t stream, EagerBlocksFn run_eager, void* ctx) {
+  const GraphGate gate = check_graph_gate(model, request, step, steps, sigma, attention, stream);
   if (!gate.eligible) {
     perf::state().cuda_graph.record_off(gate.reason);
     run_eager(ctx, true);

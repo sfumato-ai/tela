@@ -509,7 +509,7 @@ void run_dit_blocks(Model& model, const Request& request, int eval_idx, int eval
   };
   EagerCtx ctx{&model, &request, eval_idx, eval_count, sigma, &mod, &attention, stream};
   dispatch_dit_blocks(
-      model, request, eval_idx, eval_count, attention, stream,
+      model, request, eval_idx, eval_count, sigma, attention, stream,
       [](void* raw, bool allow_block_progress) {
         auto* c = static_cast<EagerCtx*>(raw);
         run_dit_blocks_eager(*c->model, *c->request, c->eval_idx, c->eval_count, c->sigma, *c->mod, *c->attention,

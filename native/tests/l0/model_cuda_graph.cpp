@@ -657,7 +657,7 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
     on_attn.cuda_graph = plan::CudaGraph::on;
     prepare(dit.model, req, on_attn, 0, stream);
     dit.model.resident_blocks = block_count - 1;
-    const GraphGate g_stream = check_graph_gate(dit.model, req, 1, 4, on_attn, stream);
+    const GraphGate g_stream = check_graph_gate(dit.model, req, 1, 4, 0.5f, on_attn, stream);
     check::require(!g_stream.eligible && std::strcmp(g_stream.reason, "streamed_blocks") == 0,
                    "streamed_blocks gate mismatch");
     dit.model.resident_blocks = block_count;
@@ -669,7 +669,7 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
     plan::set(spark_attn, "spark-min-rows", "64", block_count);
     plan::set(spark_attn, "spark-warmup", "0", block_count);
     spark_attn.cuda_graph = plan::CudaGraph::on;
-    const GraphGate g_spark = check_graph_gate(dit.model, spark_req, 1, 4, spark_attn, stream);
+    const GraphGate g_spark = check_graph_gate(dit.model, spark_req, 1, 4, 0.5f, spark_attn, stream);
     check::require(!g_spark.eligible && std::strcmp(g_spark.reason, "spark_reblock") == 0,
                    std::string("spark_reblock gate mismatch: ") + (g_spark.reason ? g_spark.reason : "eligible"));
 
@@ -677,7 +677,7 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
     big_req.layout.rows = k_auto_max_tokens + 1;
     plan::Settings auto_big;
     auto_big.cuda_graph = plan::CudaGraph::auto_;
-    const GraphGate g_big = check_graph_gate(dit.model, big_req, 1, 4, auto_big, stream);
+    const GraphGate g_big = check_graph_gate(dit.model, big_req, 1, 4, 0.5f, auto_big, stream);
     check::require(!g_big.eligible && std::strcmp(g_big.reason, "tokens_above_auto") == 0,
                    "tokens_above_auto gate mismatch");
   }
