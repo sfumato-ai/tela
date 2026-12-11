@@ -420,7 +420,7 @@ class Magi2Pipeline final : public engine::Pipeline {
         .temporal_ratio = wan_vae::k_temporal_ratio,
         .preview_fps = preview_cfg_.fps,
     });
-    note_stage_plan(plan, ref_steps);
+    note_stage_plan(plan, ref_steps, opts_.refiner_cfg);
 
     const float video_cfg = (in.cfg_scale > 0.0f) ? in.cfg_scale : opts_.cfg_scale;
     const char* qlabel = weight_kind_label(preview_cfg_.weight_kind);
@@ -502,7 +502,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     if (cancel_ && cancel_->load(std::memory_order_acquire)) throw std::runtime_error("magi2: render cancelled");
   }
 
-  static void note_stage_plan(const m2::StagePlan& plan, int ref_steps) {
+  static void note_stage_plan(const m2::StagePlan& plan, int ref_steps, float refiner_cfg) {
     if (plan.auto_disabled_refiner) {
       const std::string msg = "auto-disabled Refiner for sub-1080p output (" + std::to_string(plan.final_w) + "x" +
                               std::to_string(plan.final_h) + "); pass --refiner=on to force";
@@ -517,6 +517,10 @@ class Magi2Pipeline final : public engine::Pipeline {
       const std::string msg =
           "Refiner steps=" + std::to_string(ref_steps) + " (<5); upstream Refiner uses 5 steps";
       perf::state().note("magi2.refiner_low_steps", msg.c_str());
+    }
+    if (plan.use_refiner && refiner_cfg == 0.0f) {
+      perf::state().note("magi2.refiner_cfg_zero",
+                         "refiner_cfg=0.0 runs negative-prompt-only; use 1.0 for positive-only or 2.0 default");
     }
   }
 
