@@ -207,6 +207,14 @@ struct ParsedKey {
 
 std::optional<ParsedKey> parse_adapter_key(std::string_view name) noexcept;
 std::string_view strip_prefixes(std::string_view sv) noexcept;
+inline bool eq_sep(std::string_view input, std::string_view dotted, bool under) noexcept {
+  if (!under) return input == dotted;
+  if (input.size() != dotted.size()) return false;
+  for (std::size_t i = 0; i < dotted.size(); ++i) {
+    if (input[i] != (dotted[i] == '.' ? '_' : dotted[i])) return false;
+  }
+  return true;
+}
 float resolve_scale(const Safetensors& map, const std::filesystem::path& path, std::string_view stem,
                     std::string_view adapter_name, int rank, float strength);
 
