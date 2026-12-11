@@ -32,21 +32,36 @@ __device__ __forceinline__ uint4 load_bf16x8_slow(const __nv_bfloat16* base, int
 
 // SWAR BF16->FP16 (Turing has no BF16 MMA). `& 0x7ff87ff8` clears bits [2:0] per lane: BF16 has 7 mantissa
 // bits, so FP16 bits [2:0] must be 000 -- leaving them in lets the low lane's <<3 carry bleed into the high
-// lane's mantissa (+0.39% on every odd element). The mask saturates |x| >= 2^14 into the rescaled path above
-// and flushes |x| < 2^-14 to zero, which is FP16-subnormal loss only; the overflow flag makes the caller
-// rewrite the tile with an exact scale.
-__device__ __forceinline__ std::uint32_t bf16x2_to_f16x2_swar(std::uint32_t u, std::uint32_t& ovf_bits) {
+// lane's mantissa (+0.39% on every odd element). Lanes below the FP16 normal range are reported through
+// sub_bits and converted exactly by the caller (this trick cannot encode subnormals); |x| >= 2^14 goes
+// through the rescaled rewrite instead.
+__device__ __forceinline__ std::uint32_t bf16x2_to_f16x2_swar(std::uint32_t u, std::uint32_t& ovf_bits,
+                                                              std::uint32_t& sub_bits) {
   const std::uint32_t abs2 = u & 0x7fff7fffu;
   ovf_bits |= (abs2 + 0x397f397fu);
   const std::uint32_t ge = (abs2 + 0x47804780u) & 0x80008000u;
+  sub_bits |= (0x80008000u ^ ge);
   const std::uint32_t mask = (ge - (ge >> 15)) | ge;
   const std::uint32_t body = (((abs2 | 0x80008000u) - 0x38003800u) << 3) & 0x7ff87ff8u;
   return ((u & 0x80008000u) | body) & mask;
 }
 
 __device__ __forceinline__ uint4 bf16x8_to_f16x8(uint4 raw, std::uint32_t& ovf_bits) {
-  return make_uint4(bf16x2_to_f16x2_swar(raw.x, ovf_bits), bf16x2_to_f16x2_swar(raw.y, ovf_bits),
-                    bf16x2_to_f16x2_swar(raw.z, ovf_bits), bf16x2_to_f16x2_swar(raw.w, ovf_bits));
+  std::uint32_t sub = 0u;
+  const uint4 bits = make_uint4(bf16x2_to_f16x2_swar(raw.x, ovf_bits, sub),
+                                bf16x2_to_f16x2_swar(raw.y, ovf_bits, sub),
+                                bf16x2_to_f16x2_swar(raw.z, ovf_bits, sub),
+                                bf16x2_to_f16x2_swar(raw.w, ovf_bits, sub));
+  if ((sub & 0x80008000u) == 0u) return bits;
+  const auto* src = reinterpret_cast<const __nv_bfloat162*>(&raw);
+  uint4 out;
+  auto* dst = reinterpret_cast<__half2*>(&out);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 f = __bfloat1622float2(src[i]);
+    dst[i] = __floats2half2_rn(f.x, f.y);
+  }
+  return out;
 }
 
 __device__ __forceinline__ float bf16x8_amax(uint4 raw) {
