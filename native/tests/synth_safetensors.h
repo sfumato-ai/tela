@@ -23,54 +23,54 @@ namespace test_synth {
 
 struct StBuilder {
   std::deque<std::vector<std::byte>> owned;
-  std::vector<std::pair<std::string, h3::TensorView>> views;
+  std::vector<std::pair<std::string, tela::TensorView>> views;
 
   template <class T>
-  void add_raw(std::string name, h3::Dtype dtype, std::vector<std::int64_t> shape, std::span<const T> vals) {
+  void add_raw(std::string name, tela::Dtype dtype, std::vector<std::int64_t> shape, std::span<const T> vals) {
     const std::size_t nbytes = vals.size() * sizeof(T);
     auto& buf = owned.emplace_back(nbytes);
     if (nbytes > 0) std::memcpy(buf.data(), vals.data(), nbytes);
-    views.emplace_back(std::move(name), h3::TensorView{dtype, std::move(shape), buf.data(), nbytes, 0});
+    views.emplace_back(std::move(name), tela::TensorView{dtype, std::move(shape), buf.data(), nbytes, 0});
   }
 
   void add_bf16(std::string name, std::vector<std::int64_t> shape, std::span<const __nv_bfloat16> vals) {
-    add_raw(std::move(name), h3::Dtype::bf16, std::move(shape), vals);
+    add_raw(std::move(name), tela::Dtype::bf16, std::move(shape), vals);
   }
 
   void add_f32(std::string name, std::vector<std::int64_t> shape, std::span<const float> vals) {
-    add_raw(std::move(name), h3::Dtype::f32, std::move(shape), vals);
+    add_raw(std::move(name), tela::Dtype::f32, std::move(shape), vals);
   }
 
   void add_i8(std::string name, std::vector<std::int64_t> shape, std::span<const std::int8_t> vals) {
-    add_raw(std::move(name), h3::Dtype::i8, std::move(shape), vals);
+    add_raw(std::move(name), tela::Dtype::i8, std::move(shape), vals);
   }
 
   void add_u8(std::string name, std::vector<std::int64_t> shape, std::span<const std::uint8_t> vals) {
-    add_raw(std::move(name), h3::Dtype::u8, std::move(shape), vals);
+    add_raw(std::move(name), tela::Dtype::u8, std::move(shape), vals);
   }
 
   void add_u8(std::string name, std::string_view text) {
     auto& buf = owned.emplace_back(text.size());
     if (!text.empty()) std::memcpy(buf.data(), text.data(), text.size());
     views.emplace_back(std::move(name),
-                       h3::TensorView{h3::Dtype::u8, {static_cast<std::int64_t>(text.size())}, buf.data(), buf.size(), 0});
+                       tela::TensorView{tela::Dtype::u8, {static_cast<std::int64_t>(text.size())}, buf.data(), buf.size(), 0});
   }
 
-  void add_zeros(std::string name, h3::Dtype dtype, std::vector<std::int64_t> shape) {
+  void add_zeros(std::string name, tela::Dtype dtype, std::vector<std::int64_t> shape) {
     const std::size_t elem_bytes =
-        (dtype == h3::Dtype::f32 || dtype == h3::Dtype::i32) ? 4u
-        : (dtype == h3::Dtype::f64 || dtype == h3::Dtype::i64) ? 8u
-        : (dtype == h3::Dtype::i8 || dtype == h3::Dtype::u8 || dtype == h3::Dtype::f8_e4m3) ? 1u : 2u;
+        (dtype == tela::Dtype::f32 || dtype == tela::Dtype::i32) ? 4u
+        : (dtype == tela::Dtype::f64 || dtype == tela::Dtype::i64) ? 8u
+        : (dtype == tela::Dtype::i8 || dtype == tela::Dtype::u8 || dtype == tela::Dtype::f8_e4m3) ? 1u : 2u;
     std::size_t count = 1;
     for (std::int64_t d : shape) count *= static_cast<std::size_t>(d);
     auto& buf = owned.emplace_back(count * elem_bytes, std::byte{0});
-    views.emplace_back(std::move(name), h3::TensorView{dtype, std::move(shape), buf.data(), buf.size(), 0});
+    views.emplace_back(std::move(name), tela::TensorView{dtype, std::move(shape), buf.data(), buf.size(), 0});
   }
 
   void write(const std::filesystem::path& path,
              std::span<const std::pair<std::string, std::string>> metadata = {}) const {
     if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path());
-    h3::write_safetensors(path, views, metadata);
+    tela::write_safetensors(path, views, metadata);
   }
 
   void write_sharded(const std::filesystem::path& dir,
@@ -144,7 +144,7 @@ inline bool all_index_shards_present(const std::filesystem::path& dir) {
   std::error_code ec;
   const std::filesystem::path idx = dir / "model.safetensors.index.json";
   if (!std::filesystem::is_regular_file(idx, ec)) return false;
-  h3::os::MappedFile map(idx);
+  tela::os::MappedFile map(idx);
   const std::string_view text(reinterpret_cast<const char*>(map.data()), map.size());
   const nlohmann::json root = nlohmann::json::parse(text.begin(), text.end(), nullptr, false);
   if (!root.is_object() || !root.contains("weight_map") || !root["weight_map"].is_object()) return false;
@@ -161,7 +161,7 @@ inline bool all_index_shards_present(const std::filesystem::path& dir) {
 }
 
 inline std::filesystem::path find_optional_model(const char* env_name, const std::filesystem::path& rel_under_models) {
-  if (const std::string env = h3::os::env_var(env_name); !env.empty()) return std::filesystem::path(env);
+  if (const std::string env = tela::os::env_var(env_name); !env.empty()) return std::filesystem::path(env);
   const std::filesystem::path root = check::models_dir();
   return root.empty() ? std::filesystem::path{} : (root / rel_under_models);
 }

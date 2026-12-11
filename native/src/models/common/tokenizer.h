@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::text_encoder {
+namespace tela::text_encoder {
 
 enum class PreTokenizer : std::uint8_t { gpt2_bpe, sentencepiece_bpe };
 enum class PrependMetaspace : std::uint8_t { never, first, always };

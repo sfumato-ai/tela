@@ -26,11 +26,11 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::require;
 namespace fs = std::filesystem;
-namespace te = h3::text_encoder;
-namespace nv = h3::linear::nvfp4;
+namespace te = tela::text_encoder;
+namespace nv = tela::linear::nvfp4;
 
 struct EnvGuard {
   std::string name;

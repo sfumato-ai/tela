@@ -20,7 +20,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace h3::models::seedvr2 {
+namespace tela::models::seedvr2 {
 namespace {
 
 constexpr int k_default_mlp_chunk = 8192;
@@ -371,8 +371,8 @@ void SeedVr2Dit::forward(const float* x_cthw_dev, const float* cond_cthw_dev, fl
                          int h_lat, int w_lat, float timestep, bool negative_cond, plan::CudaGraph graph_mode,
                          std::size_t vram_budget_bytes, cudaStream_t stream,
                          void (*on_block)(void* ctx, int block, int total), void* on_block_ctx) {
-  H3_CHECK(loaded_, "seedvr2 dit: weights not loaded");
-  H3_CHECK(x_cthw_dev && cond_cthw_dev && v_out_cthw_dev && t_lat > 0 && h_lat > 0 && w_lat > 0 && (h_lat % 2) == 0 &&
+  TELA_CHECK(loaded_, "seedvr2 dit: weights not loaded");
+  TELA_CHECK(x_cthw_dev && cond_cthw_dev && v_out_cthw_dev && t_lat > 0 && h_lat > 0 && w_lat > 0 && (h_lat % 2) == 0 &&
                (w_lat % 2) == 0,
            "seedvr2 dit::forward: invalid args");
   gpu::DeviceGuard dg(device_);

@@ -11,7 +11,7 @@
 #include <span>
 #include <vector>
 
-namespace h3::linear::hessian_gptq {
+namespace tela::linear::hessian_gptq {
 
 inline constexpr int k_default_rank = 32;
 inline constexpr int k_default_group_size = 256;

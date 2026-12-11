@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-namespace h3::nn {
+namespace tela::nn {
 namespace {
 
 struct LinearCall {

@@ -13,7 +13,7 @@
 
 #include <algorithm>
 
-namespace h3::attn {
+namespace tela::attn {
 namespace {
 
 constexpr int warps = 8, rows_per_warp = tile / warps;
@@ -214,7 +214,7 @@ __global__ void __launch_bounds__(warps * 32)
   __syncthreads();
 
   transpose_store_v<Path::mma_int8>(smem.sv, smem.vt, inv_u_s[tid & (head_dim - 1)], ops.v, h, t, tiles, tid);
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 template <Path path>
@@ -334,7 +334,7 @@ __global__ void __launch_bounds__(warps * 32)
     transpose_store_v<Path::mma_fp8>(smem.sv, smem.vt, 1.f / ops.v_scale[h * head_dim + (tid & (head_dim - 1))],
                                      ops.v, h, t, tiles, tid);
   }
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 template <Path path>

@@ -14,7 +14,7 @@
 #include <thread>
 #include <vector>
 
-namespace h3::models::seedvr2 {
+namespace tela::models::seedvr2 {
 namespace {
 
 constexpr int k_enc_ch[4] = {128, 256, 512, 512};

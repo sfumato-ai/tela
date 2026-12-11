@@ -19,7 +19,7 @@ namespace {
 namespace fs = std::filesystem;
 using check::error_of;
 using check::require;
-using namespace h3;
+using namespace tela;
 
 struct TempDir {
   fs::path dir;

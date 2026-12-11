@@ -37,7 +37,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::vae {
+namespace tela::vae {
 namespace {
 
 constexpr int k_tile_overlap = 32;

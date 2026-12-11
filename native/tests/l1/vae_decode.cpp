@@ -21,7 +21,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 
 struct Err {
   double rel_l2 = 0;
@@ -199,7 +199,7 @@ Quality compare_frames(const std::uint8_t* a, const std::uint8_t* b, int F, int 
 
 
 std::filesystem::path find_vae_int8() {
-  if (const std::string env = h3::os::env_var("H3_VAE_INT8"); !env.empty()) {
+  if (const std::string env = tela::os::env_var("H3_VAE_INT8"); !env.empty()) {
     if (std::filesystem::exists(env)) return env;
     throw check::Skip{"missing " + env};
   }
@@ -312,8 +312,8 @@ int main() {
         const Quality q_fp16 = compare_frames(frames.data(), r_fp16.data(), 73, H, W);
         const Quality q_int8 = compare_frames(frames.data(), r_int8.data(), 73, H, W);
         std::printf("[%s] 73x%dx%d  median=%.1f ms (min=%.1f, max=%.1f)\n", label, H, W, med, mn, mx);
-        const double seam_ours = h3::test::seam_grad_ratio(frames.data(), 73, H, W);
-        const double seam_ref = h3::test::seam_grad_ratio(r_fp16.data(), 73, H, W);
+        const double seam_ours = tela::test::seam_grad_ratio(frames.data(), 73, H, W);
+        const double seam_ref = tela::test::seam_grad_ratio(r_fp16.data(), 73, H, W);
         std::printf("  vs FP16 ref: PSNR mean=%.2f dB (min=%.2f)  SSIM mean=%.5f (min=%.5f)  MAE=%.3f  max_u8_diff=%d  seam=%.4f (ref=%.4f)\n",
                     q_fp16.psnr_mean, q_fp16.psnr_min, q_fp16.ssim_mean, q_fp16.ssim_min, q_fp16.mae, q_fp16.max_diff,
                     seam_ours, seam_ref);

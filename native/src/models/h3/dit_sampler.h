@@ -10,7 +10,7 @@
 #include <span>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 
 struct DwdCapture {
   __nv_bfloat16* video_h = nullptr;

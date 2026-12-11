@@ -86,6 +86,6 @@ tela --version && tela doctor --json
 
 Environment variables (CLI flags always override env):
 
-- `TELA_MODELS` (`~/.tela/models`), `COMFYUI_MODELS` (`~/ComfyUI/models`, `off` disables), `TELA_CACHE` (`~/.cache/h3`)
+- `TELA_MODELS` (`~/.tela/models`), `COMFYUI_MODELS` (`~/ComfyUI/models`, `off` disables), `TELA_CACHE` (`~/.cache/tela`)
 - `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME` (`%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%`), `TELA_OVERWRITE` (`0`)
 - `TELA_CRF` (`16`, `libx264` `0..51`), `TELA_VRAM_BUDGET` (`auto`), `TELA_RAM_BUDGET` (`auto`), `TELA_SPILL_DIR`, `TELA_GPU_LIMIT` (`100`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto`), `TELA_API_KEY` (optional `tela serve` auth key), `NO_COLOR`

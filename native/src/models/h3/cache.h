@@ -13,18 +13,18 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::engine {
+namespace tela::engine {
 
 struct Encoders {
-  std::function<void(const h3_inputs&, const Geometry&, bool need_prompt, bool need_sheet, bool need_guide,
+  std::function<void(const tela_inputs&, const Geometry&, bool need_prompt, bool need_sheet, bool need_guide,
                      bool need_sound, bool need_keyframes)>
       prepare;
   std::function<bool()> should_overlap;
   std::function<void(bool)> set_overlap;
-  std::function<Prompt(const h3_inputs&, const Geometry&)> prompt;
-  std::function<std::vector<Sheet>(const h3_inputs&, const Geometry&)> sheets;
-  std::function<std::vector<Guide>(const h3_inputs&, const Geometry&)> guides;
-  std::function<Sound(const h3_inputs&, const Geometry&)> sound;
+  std::function<Prompt(const tela_inputs&, const Geometry&)> prompt;
+  std::function<std::vector<Sheet>(const tela_inputs&, const Geometry&)> sheets;
+  std::function<std::vector<Guide>(const tela_inputs&, const Geometry&)> guides;
+  std::function<Sound(const tela_inputs&, const Geometry&)> sound;
   std::function<std::vector<Keyframe>(const KeyframeInputs&, const Geometry&)> keyframes;
 };
 
@@ -45,20 +45,20 @@ class Cache {
     double prompt_ms = 0, sheet_ms = 0, guide_ms = 0, sound_ms = 0, keyframe_ms = 0;
   };
 
-  Result refresh(const h3_inputs& inputs, const Geometry& geometry, bool is_bypass = false,
+  Result refresh(const tela_inputs& inputs, const Geometry& geometry, bool is_bypass = false,
                  const KeyframeInputs* keyframes = nullptr, PromptCacheKey prompt_key = {},
                  const Encoders* encoders = nullptr);
 
  private:
   enum Piece { prompt, sheet, guide, sound, keyframes, piece_count };
   using Digest = std::array<std::uint8_t, 32>;
-  std::array<Digest, piece_count> compute_piece_digests(const h3_inputs& in, const Geometry& g,
-                                                        const std::vector<h3_picture>& pics,
-                                                        const std::vector<h3_video>& guides_in,
-                                                        const std::vector<h3_audio_ref>& audios_in,
+  std::array<Digest, piece_count> compute_piece_digests(const tela_inputs& in, const Geometry& g,
+                                                        const std::vector<tela_picture>& pics,
+                                                        const std::vector<tela_video>& guides_in,
+                                                        const std::vector<tela_audio_ref>& audios_in,
                                                         const KeyframeInputs* kf,
                                                         PromptCacheKey pk) const;
-  std::array<double, piece_count> load_or_encode_pieces(const h3_inputs& in, const Geometry& g,
+  std::array<double, piece_count> load_or_encode_pieces(const tela_inputs& in, const Geometry& g,
                                                         const KeyframeInputs* kf,
                                                         const std::array<bool, piece_count>& need_piece,
                                                         const std::array<bool, piece_count>& cached,
@@ -74,7 +74,7 @@ class Cache {
 inline constexpr std::uint32_t k_prompt_blob_version = 1;
 
 struct PromptKeyInputs {
-  std::string_view version = H3_VERSION;
+  std::string_view version = TELA_VERSION;
   std::filesystem::path text_encoder;
   std::filesystem::path tokenizer_dir;
   std::filesystem::path plato_key;

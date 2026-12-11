@@ -9,7 +9,7 @@
 #include <cstddef>
 #include <type_traits>
 
-namespace h3::vae {
+namespace tela::vae {
 
 inline constexpr int k_clip_length = 17;
 inline constexpr int k_token_drop = 3;

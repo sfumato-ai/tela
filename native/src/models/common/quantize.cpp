@@ -30,7 +30,7 @@
 #include <string_view>
 #include <utility>
 
-namespace h3::quant {
+namespace tela::quant {
 namespace {
 
 bool is_readable_file(const std::filesystem::path& path) {
@@ -55,8 +55,8 @@ std::optional<std::filesystem::path> probe_act_scales_file(std::string_view file
   if (const auto exe_dir = os::executable_dir(); !exe_dir.empty()) {
     for (const char* rel : {"assets", "../assets", "../../assets", "../../../assets"}) check(exe_dir / rel);
   }
-#ifdef H3_ASSETS_DIR
-  check(parse::path_from_utf8(H3_ASSETS_DIR));
+#ifdef TELA_ASSETS_DIR
+  check(parse::path_from_utf8(TELA_ASSETS_DIR));
 #endif
   check(extra_dir);
   check("native/assets");

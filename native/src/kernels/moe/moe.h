@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace h3::kernels::moe {
+namespace tela::kernels::moe {
 
 inline constexpr std::size_t k_workspace_align_bytes = 256;
 
@@ -66,7 +66,7 @@ constexpr int tile_rows(int tokens) noexcept { return tokens <= 512 ? 32 : 128; 
 constexpr int max_tiles(int tokens, const Shape& shape) noexcept {
   if (tokens <= 0 || shape.experts <= 0 || shape.top_k <= 0) return 0;
   const std::int64_t pairs = static_cast<std::int64_t>(tokens) * static_cast<std::int64_t>(shape.top_k);
-  return static_cast<int>(h3::div_up(pairs, static_cast<std::int64_t>(tile_rows(tokens)))) + shape.experts;
+  return static_cast<int>(tela::div_up(pairs, static_cast<std::int64_t>(tile_rows(tokens)))) + shape.experts;
 }
 
 constexpr int tiles_capacity(int max_tokens, const Shape& shape) noexcept {
@@ -81,11 +81,11 @@ constexpr std::size_t route_bytes(int max_tokens, const Shape& shape) noexcept {
   const std::size_t pairs = static_cast<std::size_t>(max_tokens) * static_cast<std::size_t>(shape.top_k);
   const std::size_t cap_tiles = static_cast<std::size_t>(tiles_capacity(max_tokens, shape));
   std::size_t bytes = 0;
-  bytes += h3::round_up(static_cast<std::size_t>(shape.experts) * sizeof(std::int32_t), k_workspace_align_bytes);
-  bytes += h3::round_up(sizeof(std::int32_t), k_workspace_align_bytes);
-  bytes += h3::round_up(cap_tiles * sizeof(TileDesc), k_workspace_align_bytes);
-  bytes += h3::round_up(pairs * sizeof(std::int32_t), k_workspace_align_bytes);
-  bytes += h3::round_up(pairs * sizeof(std::int32_t), k_workspace_align_bytes);
+  bytes += tela::round_up(static_cast<std::size_t>(shape.experts) * sizeof(std::int32_t), k_workspace_align_bytes);
+  bytes += tela::round_up(sizeof(std::int32_t), k_workspace_align_bytes);
+  bytes += tela::round_up(cap_tiles * sizeof(TileDesc), k_workspace_align_bytes);
+  bytes += tela::round_up(pairs * sizeof(std::int32_t), k_workspace_align_bytes);
+  bytes += tela::round_up(pairs * sizeof(std::int32_t), k_workspace_align_bytes);
   return bytes;
 }
 
@@ -97,14 +97,14 @@ inline std::size_t wgemm_workspace_bytes(int tokens, const Shape& shape, const E
 }
 
 inline RouteWork bind_route_work(void* scratch, std::size_t scratch_bytes, int max_tokens, const Shape& shape) {
-  H3_CHECK(max_tokens > 0 && shape.experts > 0 && shape.top_k > 0, "moe::bind_route_work: invalid shape");
+  TELA_CHECK(max_tokens > 0 && shape.experts > 0 && shape.top_k > 0, "moe::bind_route_work: invalid shape");
   const std::size_t need = route_bytes(max_tokens, shape);
-  H3_CHECK(scratch != nullptr && scratch_bytes >= need, "moe::bind_route_work: insufficient scratch");
+  TELA_CHECK(scratch != nullptr && scratch_bytes >= need, "moe::bind_route_work: insufficient scratch");
   auto* base = static_cast<std::uint8_t*>(scratch);
   std::size_t off = 0;
   auto take = [&](std::size_t n_bytes) -> void* {
     void* p = base + off;
-    off += h3::round_up(n_bytes, k_workspace_align_bytes);
+    off += tela::round_up(n_bytes, k_workspace_align_bytes);
     return p;
   };
   const int cap_tiles = tiles_capacity(max_tokens, shape);

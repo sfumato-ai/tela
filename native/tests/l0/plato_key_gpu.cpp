@@ -20,8 +20,8 @@ namespace {
 using check::require;
 namespace fs = std::filesystem;
 
-h3::TensorView view_f32(const std::vector<float>& v, std::vector<std::int64_t> shape) {
-  return {h3::Dtype::f32, std::move(shape), reinterpret_cast<const std::byte*>(v.data()), v.size() * sizeof(float)};
+tela::TensorView view_f32(const std::vector<float>& v, std::vector<std::int64_t> shape) {
+  return {tela::Dtype::f32, std::move(shape), reinterpret_cast<const std::byte*>(v.data()), v.size() * sizeof(float)};
 }
 
 std::vector<double> oracle_affine_f64(std::span<const __nv_bfloat16> x_bf16, int rows, int d_src, int d_dst,
@@ -89,15 +89,15 @@ void test_single_matrix_outlier_parity(const fs::path& dir, cudaStream_t stream)
   }
 
   const fs::path p = dir / "single.safetensors";
-  h3::write_safetensors(p,
-                        std::vector<std::pair<std::string, h3::TensorView>>{
+  tela::write_safetensors(p,
+                        std::vector<std::pair<std::string, tela::TensorView>>{
                             {"weight", view_f32(w, {k_dst, k_src})},
                             {"mu_x", view_f32(mu_x, {k_src})},
                             {"mu_y", view_f32(mu_y, {k_dst})},
                         },
                         std::vector<std::pair<std::string, std::string>>{{"plato.contrast", "1.15"}});
 
-  const h3::PlatoKey key = h3::PlatoKey::load(p, k_src, k_dst);
+  const tela::PlatoKey key = tela::PlatoKey::load(p, k_src, k_dst);
   const std::vector<__nv_bfloat16> got = key.project(x, {}, stream);
   const std::vector<double> ref = oracle_affine_f64(x, k_rows, k_src, k_dst, w, mu_x, mu_y, k_contrast);
   check_parity(got, ref, k_rows, k_dst, 0.9999, 2e-2, "single_matrix_outlier");
@@ -142,7 +142,7 @@ void test_dual_vision_and_sink_parity(const fs::path& dir, cudaStream_t stream) 
 
   const std::vector<float> scale_vec = {k_scale};
   const fs::path p = dir / "dual_h3.safetensors";
-  h3::write_safetensors(p, std::vector<std::pair<std::string, h3::TensorView>>{
+  tela::write_safetensors(p, std::vector<std::pair<std::string, tela::TensorView>>{
                                {"R", view_f32(r_mat, {k_src, k_dst})},
                                {"donor_mean", view_f32(mx_t, {k_src})},
                                {"target_mean", view_f32(my_t, {k_dst})},
@@ -153,7 +153,7 @@ void test_dual_vision_and_sink_parity(const fs::path& dir, cudaStream_t stream) 
                                {"token0_sink", view_f32(sink, {k_dst})},
                            });
 
-  const h3::PlatoKey key = h3::PlatoKey::load(p, k_src, k_dst);
+  const tela::PlatoKey key = tela::PlatoKey::load(p, k_src, k_dst);
   const std::vector<double> ref_text = oracle_affine_f64(x, k_rows, k_src, k_dst, w_text, mx_t, my_t, 1.0);
   const std::vector<double> ref_vis = oracle_affine_f64(x, k_rows, k_src, k_dst, w_vis, mx_v, my_v, 1.0);
 
@@ -188,13 +188,13 @@ void test_production_shape_h3(const fs::path& dir, cudaStream_t stream) {
   for (auto& v : x) v = __float2bfloat16_rn(dist(rng));
 
   const fs::path p = dir / "prod_2560_5120.safetensors";
-  h3::write_safetensors(p, std::vector<std::pair<std::string, h3::TensorView>>{
+  tela::write_safetensors(p, std::vector<std::pair<std::string, tela::TensorView>>{
                                {"weight", view_f32(w, {k_dst, k_src})},
                                {"mu_x", view_f32(mx, {k_src})},
                                {"mu_y", view_f32(my, {k_dst})},
                            });
 
-  const h3::PlatoKey key = h3::PlatoKey::load(p, k_src, k_dst);
+  const tela::PlatoKey key = tela::PlatoKey::load(p, k_src, k_dst);
   const std::vector<__nv_bfloat16> got = key.project(x, {}, stream);
   const std::vector<double> ref = oracle_affine_f64(x, k_rows, k_src, k_dst, w, mx, my, 1.0);
   check_parity(got, ref, k_rows, k_dst, 0.9999, 2e-2, "production_2560_to_5120");
@@ -205,7 +205,7 @@ void test_production_shape_h3(const fs::path& dir, cudaStream_t stream) {
 int main() {
   return check::run("plato_key_gpu", [] {
     check::ScratchDir tmp("plato_key_gpu");
-    h3::gpu::Stream stream = h3::gpu::Stream::create(true, true);
+    tela::gpu::Stream stream = tela::gpu::Stream::create(true, true);
     test_single_matrix_outlier_parity(tmp.dir, stream);
     test_dual_vision_and_sink_parity(tmp.dir, stream);
     test_production_shape_h3(tmp.dir, stream);

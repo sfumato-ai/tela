@@ -31,7 +31,7 @@
 #include <type_traits>
 #include <utility>
 
-namespace h3::model {
+namespace tela::model {
 
 namespace detail {
 

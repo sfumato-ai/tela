@@ -20,7 +20,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace h3::model::hessian {
+namespace tela::model::hessian {
 namespace {
 
 constexpr std::size_t k_blas_ws_bytes = 16ull << 20;

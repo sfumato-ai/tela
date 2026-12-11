@@ -68,7 +68,7 @@ PIN_CALL_START_RE = re.compile(r"(?:\btry_pin|\bmake_unique\s*<\s*Pinned\s*>)\s*
 BAD_TRIM_GATE_RE = re.compile(r"direct_align_bytes\s*\(\s*\)\s*==\s*0[^\n]*trim_working_set")
 ADVISE_DONTNEED_RE = re.compile(r"(?:\.|->)advise_dontneed\s*\(")
 WIN32_NARROW_IO_RE = re.compile(r"(?:(?:\bstd::|(?<!\w)::)\s*fopen\s*\(|\b(?:std::filesystem|fs)::rename\s*\()")
-LAYER_INCLUDE_LEAK_RE = re.compile(r'#\s*include\s*["<](?:models/|engine/|h3/engine\.h)')
+LAYER_INCLUDE_LEAK_RE = re.compile(r'#\s*include\s*["<](?:models/|engine/|tela/engine\.h|h3/engine\.h)')
 MODEL_PRED_LEAK_RE = re.compile(
     r"\bis_(?:h3|qwen\w*|pih3|dit|vae|minimax|wan\w*|flux\w*|magi\w*|hunyuan\w*|ltx\w*)\s*\(",
     re.IGNORECASE,

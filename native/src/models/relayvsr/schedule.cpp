@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <vector>
 
-namespace h3::models::relayvsr {
+namespace tela::models::relayvsr {
 namespace {
 
 std::vector<double> axis_omegas(int axis_dim, double theta) {
@@ -24,7 +24,7 @@ std::vector<double> axis_omegas(int axis_dim, double theta) {
 }
 
 std::vector<int> relay_keyframes(int frames, int interval) {
-  H3_CHECK(frames > 0 && interval > 0, "relay_keyframes: frames and interval must be positive");
+  TELA_CHECK(frames > 0 && interval > 0, "relay_keyframes: frames and interval must be positive");
   std::vector<int> kf;
   for (int f = 0; f < frames - 1; f += interval) kf.push_back(f);
   kf.push_back(frames - 1);
@@ -32,7 +32,7 @@ std::vector<int> relay_keyframes(int frames, int interval) {
 }
 
 std::pair<int, int> relay_latent_size(int height, int width, int latent_stride) {
-  H3_CHECK(height > 0 && width > 0 && latent_stride > 0, "relay_latent_size: non-positive dims");
+  TELA_CHECK(height > 0 && width > 0 && latent_stride > 0, "relay_latent_size: non-positive dims");
   const int stride = latent_stride * 2;
   const int h_lat = ((height + stride - 1) / stride) * 2;
   const int w_lat = ((width + stride - 1) / stride) * 2;
@@ -40,7 +40,7 @@ std::pair<int, int> relay_latent_size(int height, int width, int latent_stride) 
 }
 
 int relay_chunk_size(int num_keyframes, int hp, int wp) {
-  H3_CHECK(num_keyframes > 0 && hp > 0 && wp > 0, "relay_chunk_size: non-positive dims");
+  TELA_CHECK(num_keyframes > 0 && hp > 0 && wp > 0, "relay_chunk_size: non-positive dims");
   const int tokens = hp * wp;
   const int chunk = std::max(1, k_wan_chunk_tokens / tokens);
   if (num_keyframes <= chunk + k_wan_cache_keyframes) return num_keyframes;
@@ -48,7 +48,7 @@ int relay_chunk_size(int num_keyframes, int hp, int wp) {
 }
 
 std::vector<float> sinusoidal_embedding_1d_f32(int dim, float position) {
-  H3_CHECK(dim > 0 && (dim % 2) == 0, "sinusoidal_embedding_1d: dim must be positive even");
+  TELA_CHECK(dim > 0 && (dim % 2) == 0, "sinusoidal_embedding_1d: dim must be positive even");
   const int half = dim / 2;
   std::vector<float> out(static_cast<std::size_t>(dim));
   const double pos = double(position);
@@ -69,7 +69,7 @@ std::vector<__nv_bfloat16> sinusoidal_embedding_1d_bf16(int dim, float position)
 }
 
 std::vector<float2> build_dit_rope_3d(int frames, int hp, int wp) {
-  H3_CHECK(frames > 0 && hp > 0 && wp > 0, "build_dit_rope_3d: non-positive dims");
+  TELA_CHECK(frames > 0 && hp > 0 && wp > 0, "build_dit_rope_3d: non-positive dims");
   const auto om_t = axis_omegas(k_dit_rope_axes[0], k_rope_theta);
   const auto om_h = axis_omegas(k_dit_rope_axes[1], k_rope_theta);
   const auto om_w = axis_omegas(k_dit_rope_axes[2], k_rope_theta);
@@ -120,7 +120,7 @@ std::vector<float2> build_dit_rope_3d(int frames, int hp, int wp) {
 }
 
 std::vector<float2> build_flash_rope_3d(int t_val, int h_lat, int w_lat) {
-  H3_CHECK(h_lat > 0 && w_lat > 0, "build_flash_rope_3d: non-positive dims");
+  TELA_CHECK(h_lat > 0 && w_lat > 0, "build_flash_rope_3d: non-positive dims");
   const auto om_t = axis_omegas(k_flash_rope_axes[0], k_rope_theta);
   const auto om_h = axis_omegas(k_flash_rope_axes[1], k_rope_theta);
   const auto om_w = axis_omegas(k_flash_rope_axes[2], k_rope_theta);

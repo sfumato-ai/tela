@@ -11,7 +11,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-using namespace h3;
+using namespace tela;
 using check::require;
 
 model::Options parse_opts(std::vector<std::string_view> pairs, model::Options base = {}) {

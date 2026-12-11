@@ -25,7 +25,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace h3::model::detail {
+namespace tela::model::detail {
 
 inline constexpr std::string_view root = "model.diffusion_model.";
 
@@ -35,7 +35,7 @@ struct Load {
   const lora::Stack& stack;
   Heap& heap;
   cudaStream_t stream;
-  ::h3::PinnedUploader* uploader = nullptr;
+  ::tela::PinnedUploader* uploader = nullptr;
   std::shared_ptr<const Safetensors> checkpoint_owner{};
   std::string_view root = detail::root;
   const std::filesystem::path* overlay_path = nullptr;
@@ -96,7 +96,7 @@ std::optional<OverlayMatch> resolve_overlay_name(const Safetensors& overlay, std
 std::string strip_diffusion_prefix(std::string_view key);
 Load make_load(const std::filesystem::path& checkpoint, const Safetensors& file, const lora::Stack& stack,
                Heap& heap, cudaStream_t stream, const std::filesystem::path& adapter_overlay,
-               std::optional<Safetensors>& overlay_owner, ::h3::PinnedUploader* uploader = nullptr);
+               std::optional<Safetensors>& overlay_owner, ::tela::PinnedUploader* uploader = nullptr);
 ResolvedTensor resolve_tensor(const Load& l, std::string_view rel_name, bool count_hit = true);
 bool has_tensor(const Load& l, std::string_view rel_name);
 
@@ -110,7 +110,7 @@ template <class T>
 const T* upload(const Load& l, const std::string& name, const std::vector<std::int64_t>& shape) {
   constexpr Dtype target_dtype = std::is_same_v<T, float> ? Dtype::f32 : Dtype::bf16;
   const ResolvedTensor res = resolve_tensor(l, name);
-  const TensorView& view = ::h3::expect_float(*res.file, res.name, shape);
+  const TensorView& view = ::tela::expect_float(*res.file, res.name, shape);
   std::size_t count = 1;
   for (std::int64_t d : shape) count *= static_cast<std::size_t>(d);
   const std::size_t bytes = count * sizeof(T);

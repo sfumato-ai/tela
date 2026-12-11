@@ -8,7 +8,7 @@
 #include <string>
 #include <thread>
 
-namespace h3::vae {
+namespace tela::vae {
 namespace {
 
 constexpr int k_precision_bits = 32 - 8 - 2;

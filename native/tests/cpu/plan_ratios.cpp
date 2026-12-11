@@ -5,7 +5,7 @@
 #include <numeric>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 
 int main() {
   return check::run("plan_ratios", [] {

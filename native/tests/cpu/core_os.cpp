@@ -26,7 +26,7 @@
 
 using check::require;
 namespace fs = std::filesystem;
-namespace os = h3::os;
+namespace os = tela::os;
 
 namespace {
 
@@ -196,31 +196,31 @@ void test_direct_io() {
 }
 
 void test_perf_notes_uaf() {
-  h3::perf::state().reset();
+  tela::perf::state().reset();
   const std::string expected_tag = std::string(64, 'k') + "_tag";
   const std::string expected_reason = std::string(64, 'r') + "_reason";
   {
     std::string tag = expected_tag;
     std::string reason = expected_reason;
-    h3::perf::state().note(tag.c_str(), reason.c_str());
-    h3::perf::state().note(tag.c_str(), "second_reason_ignored");
+    tela::perf::state().note(tag.c_str(), reason.c_str());
+    tela::perf::state().note(tag.c_str(), "second_reason_ignored");
     std::fill(tag.begin(), tag.end(), 'X');
     std::fill(reason.begin(), reason.end(), 'Y');
   }
   std::vector<std::string> churn(32, std::string(72, 'Z'));
-  h3::perf::state().note(nullptr, nullptr);
+  tela::perf::state().note(nullptr, nullptr);
   {
-    std::lock_guard<std::mutex> lk(h3::perf::state().notes_mu);
-    const auto it = h3::perf::state().notes.find(expected_tag);
-    require(it != h3::perf::state().notes.end(), "perf::State::notes preserved owned key after tag freed");
+    std::lock_guard<std::mutex> lk(tela::perf::state().notes_mu);
+    const auto it = tela::perf::state().notes.find(expected_tag);
+    require(it != tela::perf::state().notes.end(), "perf::State::notes preserved owned key after tag freed");
     require(it->second.first == 2, "perf::State::notes counted repeated note");
     require(it->second.second == expected_reason, "perf::State::notes preserved owned reason after reason freed");
-    const auto unk = h3::perf::state().notes.find("unknown");
-    require(unk != h3::perf::state().notes.end() && unk->second.first == 1 && unk->second.second.empty(),
+    const auto unk = tela::perf::state().notes.find("unknown");
+    require(unk != tela::perf::state().notes.end() && unk->second.first == 1 && unk->second.second.empty(),
             "perf::State::note(nullptr, nullptr) recorded under unknown with empty reason");
   }
   (void)churn;
-  h3::perf::state().reset();
+  tela::perf::state().reset();
 }
 
 void test_write_safetensors_roundtrip() {
@@ -229,35 +229,35 @@ void test_write_safetensors_roundtrip() {
   fs::remove(path, ec);
 
   const std::vector<float> seed_f32 = {99.0f};
-  const std::vector<std::pair<std::string, h3::TensorView>> initial = {
-      {"old", {h3::Dtype::f32, {1}, reinterpret_cast<const std::byte*>(seed_f32.data()), sizeof(float)}}};
-  h3::write_safetensors(path, initial);
+  const std::vector<std::pair<std::string, tela::TensorView>> initial = {
+      {"old", {tela::Dtype::f32, {1}, reinterpret_cast<const std::byte*>(seed_f32.data()), sizeof(float)}}};
+  tela::write_safetensors(path, initial);
 
   const std::vector<float> f32_vals = {1.25f, -2.5f, 3.75f, 0.0f};
   const std::vector<std::int8_t> i8_vals = {10, -20, 30, -40, 50};
   const std::vector<std::int32_t> i32_vals = {100000, -200000, 300000};
-  const std::vector<std::pair<std::string, h3::TensorView>> tensors = {
-      {"b_i8", {h3::Dtype::i8, {5}, reinterpret_cast<const std::byte*>(i8_vals.data()), i8_vals.size()}},
-      {"a_f32", {h3::Dtype::f32, {2, 2}, reinterpret_cast<const std::byte*>(f32_vals.data()), f32_vals.size() * sizeof(float)}},
-      {"c_i32", {h3::Dtype::i32, {3}, reinterpret_cast<const std::byte*>(i32_vals.data()), i32_vals.size() * sizeof(std::int32_t)}},
+  const std::vector<std::pair<std::string, tela::TensorView>> tensors = {
+      {"b_i8", {tela::Dtype::i8, {5}, reinterpret_cast<const std::byte*>(i8_vals.data()), i8_vals.size()}},
+      {"a_f32", {tela::Dtype::f32, {2, 2}, reinterpret_cast<const std::byte*>(f32_vals.data()), f32_vals.size() * sizeof(float)}},
+      {"c_i32", {tela::Dtype::i32, {3}, reinterpret_cast<const std::byte*>(i32_vals.data()), i32_vals.size() * sizeof(std::int32_t)}},
   };
   const std::vector<std::pair<std::string, std::string>> meta = {{"format", "pt"}, {"tag", "atomic"}};
-  h3::write_safetensors(path, tensors, meta);
+  tela::write_safetensors(path, tensors, meta);
 
-  const h3::Safetensors st(path);
+  const tela::Safetensors st(path);
   require(!st.has("old"), "atomic write_safetensors replaced prior file");
   require(st.has("a_f32") && st.has("b_i8") && st.has("c_i32"), "round-trip tensor names present");
   require(st.metadata().at("format") == "pt" && st.metadata().at("tag") == "atomic", "round-trip metadata intact");
 
   std::vector<float> got_f32(f32_vals.size(), 0.f);
-  h3::read_into(st, "a_f32", got_f32.data(), got_f32.size());
+  tela::read_into(st, "a_f32", got_f32.data(), got_f32.size());
   require(got_f32 == f32_vals, "round-trip f32 values match");
-  const h3::TensorView& got_i8 = st.at("b_i8");
-  require(got_i8.dtype == h3::Dtype::i8 && got_i8.bytes == i8_vals.size() &&
+  const tela::TensorView& got_i8 = st.at("b_i8");
+  require(got_i8.dtype == tela::Dtype::i8 && got_i8.bytes == i8_vals.size() &&
               std::memcmp(got_i8.data, i8_vals.data(), i8_vals.size()) == 0,
           "round-trip i8 bytes match");
-  const h3::TensorView& got_i32 = st.at("c_i32");
-  require(got_i32.dtype == h3::Dtype::i32 && got_i32.bytes == i32_vals.size() * sizeof(std::int32_t) &&
+  const tela::TensorView& got_i32 = st.at("c_i32");
+  require(got_i32.dtype == tela::Dtype::i32 && got_i32.bytes == i32_vals.size() * sizeof(std::int32_t) &&
               std::memcmp(got_i32.data, i32_vals.data(), got_i32.bytes) == 0,
           "round-trip i32 bytes match");
 
@@ -419,20 +419,20 @@ void test_utf8_env_and_paths() {
     os::set_env("TELA_UTF8_ROUNDTRIP_TEST", sample.c_str());
     require(os::env_var("TELA_UTF8_ROUNDTRIP_TEST") == sample, "env_var round-trips UTF-8 value");
 
-    const fs::path p = h3::parse::path_from_utf8(sample);
-    require(h3::parse::utf8_from_path(p) == sample, "path_from_utf8/utf8_from_path round-trip");
-    require(h3::parse::is_bare_filename(p), "is_bare_filename accepts UTF-8 bare filename");
+    const fs::path p = tela::parse::path_from_utf8(sample);
+    require(tela::parse::utf8_from_path(p) == sample, "path_from_utf8/utf8_from_path round-trip");
+    require(tela::parse::is_bare_filename(p), "is_bare_filename accepts UTF-8 bare filename");
 
     const std::string nested = "\xE6\xA8\xA1\xE5\x9E\x8B/" + sample;
-    const fs::path nested_p = h3::parse::path_from_utf8(nested);
-    require(h3::parse::utf8_from_path(nested_p) == nested, "nested UTF-8 path round-trip");
-    require(!h3::parse::is_bare_filename(nested_p), "is_bare_filename rejects nested UTF-8 path");
+    const fs::path nested_p = tela::parse::path_from_utf8(nested);
+    require(tela::parse::utf8_from_path(nested_p) == nested, "nested UTF-8 path round-trip");
+    require(!tela::parse::is_bare_filename(nested_p), "is_bare_filename rejects nested UTF-8 path");
   }
   os::unset_env("TELA_UTF8_ROUNDTRIP_TEST");
   require(os::env_var("TELA_UTF8_ROUNDTRIP_TEST").empty(), "unset_env clears UTF-8 var");
 
-  const fs::path expanded = h3::parse::expand_env_path("~/\xE6\xA8\xA1\xE5\x9E\x8B/\xD1\x82\xD0\xB5\xD1\x81\xD1\x82");
-  require(expanded == (os::home_dir() / h3::parse::path_from_utf8("\xE6\xA8\xA1\xE5\x9E\x8B/\xD1\x82\xD0\xB5\xD1\x81\xD1\x82")),
+  const fs::path expanded = tela::parse::expand_env_path("~/\xE6\xA8\xA1\xE5\x9E\x8B/\xD1\x82\xD0\xB5\xD1\x81\xD1\x82");
+  require(expanded == (os::home_dir() / tela::parse::path_from_utf8("\xE6\xA8\xA1\xE5\x9E\x8B/\xD1\x82\xD0\xB5\xD1\x81\xD1\x82")),
           "expand_env_path preserves UTF-8 segments");
 }
 
@@ -638,50 +638,50 @@ void test_ring_pin_budget() {
   constexpr std::size_t k_m = std::size_t(1) << 20;
   constexpr std::size_t k_g = std::size_t(1) << 30;
   constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
-  constexpr h3::os::HostMemInfo k_l16{16 * k_g, 5 * k_g, 5 * k_g, 0};
-  constexpr h3::os::HostMemInfo k_l32{32 * k_g, 12 * k_g, 12 * k_g, 0};
-  constexpr h3::os::HostMemInfo k_w16{16 * k_g, 5 * k_g, 10 * k_g, 3 * k_g};
+  constexpr tela::os::HostMemInfo k_l16{16 * k_g, 5 * k_g, 5 * k_g, 0};
+  constexpr tela::os::HostMemInfo k_l32{32 * k_g, 12 * k_g, 12 * k_g, 0};
+  constexpr tela::os::HostMemInfo k_w16{16 * k_g, 5 * k_g, 10 * k_g, 3 * k_g};
 
   struct Case {
     const char* name;
-    h3::PinBudget in;
-    h3::PinPlan expect;
+    tela::PinBudget in;
+    tela::PinPlan expect;
   };
   const Case cases[] = {
-      {"16g_prefaulted", {9 * k_g, 1 * k_g, 0, 12 * k_g, k_l16, {9 * k_g, 9 * k_g}, true}, h3::PinPlan::ok},
-      {"16g_unfaulted", {9 * k_g, 1 * k_g, 0, 12 * k_g, k_l16, {0, 0}, true}, h3::PinPlan::low_host_ram},
-      {"16g_partial", {9 * k_g, 1 * k_g, 0, 12 * k_g, k_l16, {6 * k_g, 6 * k_g}, true}, h3::PinPlan::ok},
-      {"16g_tight_headroom", {9 * k_g, 1 * k_g, 0, 12 * k_g, {16 * k_g, 512 * k_m, 512 * k_m, 0}, {9 * k_g, 9 * k_g}, true}, h3::PinPlan::low_host_ram},
-      {"32g_prefaulted", {14 * k_g, 2 * k_g, 0, 24 * k_g, k_l32, {14 * k_g, 14 * k_g}, true}, h3::PinPlan::ok},
-      {"32g_wddm_cap", {14 * k_g, 4 * k_g, 0, 16 * k_g, k_l32, {14 * k_g, 14 * k_g}, true}, h3::PinPlan::ok},
-      {"32g_at_pin_limit", {12 * k_g, 2 * k_g, 12 * k_g, 24 * k_g, k_l32, {12 * k_g, 12 * k_g}, true}, h3::PinPlan::ok},
-      {"32g_over_pin_limit", {12 * k_g + 4096, 2 * k_g, 12 * k_g, 24 * k_g, k_l32, {12 * k_g + 4096, 12 * k_g + 4096}, true}, h3::PinPlan::pin_limit},
-      {"win16g_no_trim", {7 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {7 * k_g, 7 * k_g}, true}, h3::PinPlan::ok},
-      {"win16g_over_wddm", {9 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {9 * k_g, 9 * k_g}, true}, h3::PinPlan::pin_limit},
-      {"win16g_ws_trim", {7 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {6 * k_g, 7 * k_g}, true}, h3::PinPlan::trim_ws},
-      {"win16g_paged_out", {7 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {2 * k_g, 7 * k_g}, true}, h3::PinPlan::low_host_ram},
-      {"win16g_tight_commit", {6 * k_g, 2 * k_g, 0, 8 * k_g, {16 * k_g, 8 * k_g, 5 * k_g, 0}, {2 * k_g, 2 * k_g}, true}, h3::PinPlan::low_host_ram},
-      {"unreserved_commit", {4 * k_g, 2 * k_g, 0, 8 * k_g, {16 * k_g, 4 * k_g, 512 * k_m, 0}, {4 * k_g, 4 * k_g}, false}, h3::PinPlan::ok},
-      {"residency_clamp", {4 * k_m, 1 * k_m, 0, 8 * k_m, {16 * k_m, 2 * k_m, 2 * k_m, 0}, {8 * k_m, 8 * k_m}, true}, h3::PinPlan::ok},
-      {"unknown_ram_limit", {4 * k_g, 1 * k_g, 6 * k_g, 8 * k_g, {}, {}, true}, h3::PinPlan::pin_limit},
-      {"pinned_overflow", {4 * k_m, 1 * k_m, k_max - k_m, k_max, {}, {}, false}, h3::PinPlan::pin_limit},
+      {"16g_prefaulted", {9 * k_g, 1 * k_g, 0, 12 * k_g, k_l16, {9 * k_g, 9 * k_g}, true}, tela::PinPlan::ok},
+      {"16g_unfaulted", {9 * k_g, 1 * k_g, 0, 12 * k_g, k_l16, {0, 0}, true}, tela::PinPlan::low_host_ram},
+      {"16g_partial", {9 * k_g, 1 * k_g, 0, 12 * k_g, k_l16, {6 * k_g, 6 * k_g}, true}, tela::PinPlan::ok},
+      {"16g_tight_headroom", {9 * k_g, 1 * k_g, 0, 12 * k_g, {16 * k_g, 512 * k_m, 512 * k_m, 0}, {9 * k_g, 9 * k_g}, true}, tela::PinPlan::low_host_ram},
+      {"32g_prefaulted", {14 * k_g, 2 * k_g, 0, 24 * k_g, k_l32, {14 * k_g, 14 * k_g}, true}, tela::PinPlan::ok},
+      {"32g_wddm_cap", {14 * k_g, 4 * k_g, 0, 16 * k_g, k_l32, {14 * k_g, 14 * k_g}, true}, tela::PinPlan::ok},
+      {"32g_at_pin_limit", {12 * k_g, 2 * k_g, 12 * k_g, 24 * k_g, k_l32, {12 * k_g, 12 * k_g}, true}, tela::PinPlan::ok},
+      {"32g_over_pin_limit", {12 * k_g + 4096, 2 * k_g, 12 * k_g, 24 * k_g, k_l32, {12 * k_g + 4096, 12 * k_g + 4096}, true}, tela::PinPlan::pin_limit},
+      {"win16g_no_trim", {7 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {7 * k_g, 7 * k_g}, true}, tela::PinPlan::ok},
+      {"win16g_over_wddm", {9 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {9 * k_g, 9 * k_g}, true}, tela::PinPlan::pin_limit},
+      {"win16g_ws_trim", {7 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {6 * k_g, 7 * k_g}, true}, tela::PinPlan::trim_ws},
+      {"win16g_paged_out", {7 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {2 * k_g, 7 * k_g}, true}, tela::PinPlan::low_host_ram},
+      {"win16g_tight_commit", {6 * k_g, 2 * k_g, 0, 8 * k_g, {16 * k_g, 8 * k_g, 5 * k_g, 0}, {2 * k_g, 2 * k_g}, true}, tela::PinPlan::low_host_ram},
+      {"unreserved_commit", {4 * k_g, 2 * k_g, 0, 8 * k_g, {16 * k_g, 4 * k_g, 512 * k_m, 0}, {4 * k_g, 4 * k_g}, false}, tela::PinPlan::ok},
+      {"residency_clamp", {4 * k_m, 1 * k_m, 0, 8 * k_m, {16 * k_m, 2 * k_m, 2 * k_m, 0}, {8 * k_m, 8 * k_m}, true}, tela::PinPlan::ok},
+      {"unknown_ram_limit", {4 * k_g, 1 * k_g, 6 * k_g, 8 * k_g, {}, {}, true}, tela::PinPlan::pin_limit},
+      {"pinned_overflow", {4 * k_m, 1 * k_m, k_max - k_m, k_max, {}, {}, false}, tela::PinPlan::pin_limit},
   };
   for (const Case& c : cases) {
-    require(h3::check_pin_budget(c.in) == c.expect, c.name);
+    require(tela::check_pin_budget(c.in) == c.expect, c.name);
   }
 
 #if defined(__linux__) || defined(_WIN32)
-  auto buf = h3::Pinned::reserved(4 * k_m);
-  const auto zero = h3::os::host_range_residency(buf->data(), buf->size());
+  auto buf = tela::Pinned::reserved(4 * k_m);
+  const auto zero = tela::os::host_range_residency(buf->data(), buf->size());
   require(zero.resident_bytes == 0 && zero.committed_bytes == 0, "fresh Pinned::reserved zero residency");
 
   buf->commit(2 * k_m, 2 * k_m);
   std::memset(buf->data() + 2 * k_m, 0x5a, 2 * k_m);
-  const auto touched = h3::os::host_range_residency(buf->data() + 2 * k_m, 2 * k_m);
+  const auto touched = tela::os::host_range_residency(buf->data() + 2 * k_m, 2 * k_m);
   require(touched.resident_bytes == 2 * k_m && touched.committed_bytes == 2 * k_m, "touched tail exact residency");
 
   buf->decommit(2 * k_m, 2 * k_m);
-  const auto cleared = h3::os::host_range_residency(buf->data() + 2 * k_m, 2 * k_m);
+  const auto cleared = tela::os::host_range_residency(buf->data() + 2 * k_m, 2 * k_m);
   require(cleared.resident_bytes == 0 && cleared.committed_bytes == 0, "decommitted tail clears residency");
 #endif
 }

@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::cli {
+namespace tela::cli {
 
 namespace serve_detail {
 
@@ -342,7 +342,7 @@ void handle_health(serve_detail::ServerCore& s, httplib::Response& res) {
   const bool eff_preload = has_live ? (rs.has_aux_stages ? rs.aux_resident : false) : s.backend.preload_codecs;
   send_json(res, 200,
             {{"status", is_r ? "ok" : (s.draining.load(std::memory_order_acquire) ? "draining" : "loading")},
-             {"ok", true}, {"ready", is_r}, {"version", H3_VERSION}, {"abi_version", h3_abi_version()},
+             {"ok", true}, {"ready", is_r}, {"version", TELA_VERSION}, {"abi_version", tela_abi_version()},
              {"gpu", s.backend.gpu_name}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb},
              {"preload_codecs", eff_preload}, {"renders", s.renders.load(std::memory_order_relaxed)},
              {"jobs_queued", queued}, {"jobs_in_progress", running},

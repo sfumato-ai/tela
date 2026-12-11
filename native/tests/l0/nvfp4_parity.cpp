@@ -23,7 +23,7 @@
 namespace {
 
 namespace fs = std::filesystem;
-using namespace h3;
+using namespace tela;
 using check::require;
 
 std::array<std::uint8_t, 32> sha256_bytes(const void* data, std::size_t bytes) {

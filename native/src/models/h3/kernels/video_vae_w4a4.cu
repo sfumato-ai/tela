@@ -5,11 +5,11 @@
 
 #include <cstddef>
 
-namespace h3::vae {
+namespace tela::vae {
 namespace {
 
-namespace ptx = h3::attn::ptx;
-namespace w4 = h3::linear::int4::detail;
+namespace ptx = tela::attn::ptx;
+namespace w4 = tela::linear::int4::detail;
 
 // 2-stage BM=64 BN=256 BK=128 union (41.25 KB) overlays epilogue on main to fit 2 CTAs/SM at 100 KB carveout with 0 spills.
 

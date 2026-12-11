@@ -12,7 +12,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::text_encoder {
+namespace tela::text_encoder {
 namespace {
 
 constexpr int k_block_threads = 256;

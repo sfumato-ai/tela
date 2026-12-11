@@ -7,7 +7,7 @@
 #include "core/safetensors.h"
 #include "engine/engine_internal.h"
 #include "gpu/profile.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 #include "kernels/linear/blas.h"
 #include "lora/lora.h"
 #include "models/h3/cache.h"
@@ -29,7 +29,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 constexpr std::size_t k_mib = std::size_t(1) << 20;
 
@@ -137,21 +137,21 @@ void test_graph_cache_blas_and_overlap() {
   int saw_a = 0, saw_b = 0;
   auto make_enc = [](std::atomic<int>& active, bool enable, int& saw) {
     engine::Encoders enc{};
-    enc.prepare = [](const h3_inputs&, const engine::Geometry&, bool, bool, bool, bool, bool) {};
+    enc.prepare = [](const tela_inputs&, const engine::Geometry&, bool, bool, bool, bool, bool) {};
     enc.should_overlap = [enable] { return enable; };
     enc.set_overlap = [&active](bool on) { active.fetch_add(on ? 1 : -1, std::memory_order_acq_rel); };
-    enc.prompt = [&active, &saw](const h3_inputs&, const engine::Geometry&) {
+    enc.prompt = [&active, &saw](const tela_inputs&, const engine::Geometry&) {
       saw = active.load(std::memory_order_acquire);
       return engine::Prompt{std::vector<__nv_bfloat16>(std::size_t(4) * model::text_dim), std::vector<std::uint8_t>(4, 1)};
     };
-    enc.sheets = [](const h3_inputs&, const engine::Geometry& g) {
+    enc.sheets = [](const tela_inputs&, const engine::Geometry& g) {
       const int h = g.sheets[0].height / 16, w = g.sheets[0].width / 16;
       return std::vector<engine::Sheet>{{std::vector<float>(std::size_t(24) * h * w, 1.f), h, w, {}}};
     };
     return enc;
   };
   std::vector<std::uint8_t> rgb(std::size_t(64) * 64 * 3, 42);
-  h3_inputs in{};
+  tela_inputs in{};
   in.prompt = "overlap", in.sheet = rgb.data(), in.sheet_width = 64, in.sheet_height = 64, in.width = 64, in.height = 64,
   in.frames = 1;
   engine::PackSettings ps{};
@@ -189,10 +189,10 @@ void test_engine_rollback_and_free_vram() {
 
   const std::string opt_bad_hdr = "checkpoint=" + bad_hdr.string(), opt_stub_b = "checkpoint=" + stub_b.string();
   const char *a_bad_hdr[] = {opt_bad_hdr.c_str()}, *a_stub_b[] = {opt_stub_b.c_str()};
-  check::require(h3_open(a_bad_hdr, 1) == nullptr && std::strlen(h3_error(nullptr)) > 0, "failed h3_open");
-  baseline.check_clean("failed h3_open");
-  check::require(h3_open(a_stub_b, 1) == nullptr && std::strlen(h3_error(nullptr)) > 0, "mid-load failed h3_open");
-  baseline.check_clean("mid-load failed h3_open");
+  check::require(tela_open(a_bad_hdr, 1) == nullptr && std::strlen(tela_error(nullptr)) > 0, "failed tela_open");
+  baseline.check_clean("failed tela_open");
+  check::require(tela_open(a_stub_b, 1) == nullptr && std::strlen(tela_error(nullptr)) > 0, "mid-load failed tela_open");
+  baseline.check_clean("mid-load failed tela_open");
 
   {
     auto stream = gpu::Stream::create();
@@ -262,13 +262,13 @@ void test_engine_rollback_and_free_vram() {
   if (!real_ckpt.empty() && fs::is_regular_file(real_ckpt)) {
     const std::string opt_ckpt = "checkpoint=" + real_ckpt;
     const char* a_open[] = {opt_ckpt.c_str(), "lora=none"};
-    h3_engine* eng = h3_open(a_open, 2);
-    check::require(eng != nullptr, std::string("real h3_open failed: ") + h3_error(nullptr));
-    check::require(h3_free_vram(eng) == 0, std::string("real h3_free_vram failed: ") + h3_error(eng));
-    baseline.check_clean("real h3_free_vram");
-    check::require(h3_set(eng, a_bad_hdr, 1) == 1, "bad checkpoint h3_set must fail");
-    h3_close(eng);
-    baseline.check_clean("real h3_close");
+    tela_engine* eng = tela_open(a_open, 2);
+    check::require(eng != nullptr, std::string("real tela_open failed: ") + tela_error(nullptr));
+    check::require(tela_free_vram(eng) == 0, std::string("real tela_free_vram failed: ") + tela_error(eng));
+    baseline.check_clean("real tela_free_vram");
+    check::require(tela_set(eng, a_bad_hdr, 1) == 1, "bad checkpoint tela_set must fail");
+    tela_close(eng);
+    baseline.check_clean("real tela_close");
   }
 
   for (const fs::path& p : {bad_hdr, stub_a, stub_b, bad_lora, ok_lora}) { std::error_code ec; fs::remove(p, ec); }

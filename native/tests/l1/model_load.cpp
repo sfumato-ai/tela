@@ -18,7 +18,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::require;
 using linear::Format;
 using oracle::Buffer;

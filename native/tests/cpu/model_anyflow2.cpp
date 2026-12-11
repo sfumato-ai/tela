@@ -25,7 +25,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 using check::require;
 struct TensorRec { std::string name; std::vector<std::int64_t> shape; float val = 0.01f; };

@@ -28,9 +28,9 @@
 #include <unordered_map>
 #include <vector>
 
-using namespace h3;
-using namespace h3::linear::hessian_gptq;
-namespace hess = h3::model::hessian;
+using namespace tela;
+using namespace tela::linear::hessian_gptq;
+namespace hess = tela::model::hessian;
 
 namespace {
 

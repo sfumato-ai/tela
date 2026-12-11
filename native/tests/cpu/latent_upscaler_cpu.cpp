@@ -5,7 +5,7 @@
 #include "engine/engine_internal.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 #include "models/common/sampler.h"
 #include "models/common/vram.h"
 #include "models/h3/config.h"
@@ -36,7 +36,7 @@ namespace {
 namespace fs = std::filesystem;
 using check::error_of;
 using check::require;
-using namespace h3;
+using namespace tela;
 
 struct TempDir {
   fs::path dir;
@@ -299,7 +299,7 @@ void test_probe_slab_schedule_and_audio_math() {
 
 void test_stage2_geometry_sheet_mp_and_audio_resolve() {
   std::vector<std::uint8_t> dummy_sheet(std::size_t(2048) * 2048 * 3, 128);
-  h3_inputs in1{};
+  tela_inputs in1{};
   in1.width = 736;
   in1.height = 1312;
   in1.frames = 73;
@@ -309,7 +309,7 @@ void test_stage2_geometry_sheet_mp_and_audio_resolve() {
   engine::PackSettings p1{};
   const engine::Geometry g1 = engine::geometry(in1, p1);
 
-  h3_inputs in2 = in1;
+  tela_inputs in2 = in1;
   in2.width = 1472;
   in2.height = 2624;
   engine::PackSettings p2 = p1;
@@ -318,7 +318,7 @@ void test_stage2_geometry_sheet_mp_and_audio_resolve() {
   require(g2.sheet_width == g1.sheet_width && g2.sheet_height == g1.sheet_height,
           "stage2 preserves stage1 sheet dimensions");
 
-  h3_inputs ea{};
+  tela_inputs ea{};
   engine::PackSettings pa{};
   pa.audio_mode = engine::AudioMode::forced;
   pa.resume_step = 3;
@@ -379,23 +379,23 @@ void test_vram_planner_and_c_api_null_guards() {
   std::size_t floats = 99;
   int shape[4] = {1, 2, 3, 4};
   int ndim = 9;
-  require(h3_get_audio_latent(nullptr, &data, &floats, shape, &ndim) == 1, "null engine returns 1");
-  require(std::string_view(h3_error(nullptr)).find("h3_get_audio_latent") != std::string_view::npos,
-          "h3_error populated on null engine");
+  require(tela_get_audio_latent(nullptr, &data, &floats, shape, &ndim) == 1, "null engine returns 1");
+  require(std::string_view(tela_error(nullptr)).find("tela_get_audio_latent") != std::string_view::npos,
+          "tela_error populated on null engine");
 
-  h3_engine eng;
+  tela_engine eng;
   eng.family = &models::h3::family();
   eng.pipeline = eng.family->create();
-  require(h3_get_audio_latent(&eng, nullptr, &floats, shape, &ndim) == 1, "valid engine + null data returns 1");
-  require(std::string_view(h3_error(nullptr)).find("h3_get_audio_latent") != std::string_view::npos,
-          "h3_error(NULL) populated on null data");
-  require(h3_get_audio_latent(&eng, &data, &floats, shape, &ndim) == 0 && data == nullptr && floats == 0 && ndim == 0,
+  require(tela_get_audio_latent(&eng, nullptr, &floats, shape, &ndim) == 1, "valid engine + null data returns 1");
+  require(std::string_view(tela_error(nullptr)).find("tela_get_audio_latent") != std::string_view::npos,
+          "tela_error(NULL) populated on null data");
+  require(tela_get_audio_latent(&eng, &data, &floats, shape, &ndim) == 0 && data == nullptr && floats == 0 && ndim == 0,
           "valid engine empty audio returns 0 with null/zero");
 
   eng.last_result.audio_latent.assign(64, 0.5f);
   eng.last_result.audio_latent_shape = {32, 2, 1, 0};
   eng.last_result.audio_latent_ndim = 3;
-  require(h3_get_audio_latent(&eng, &data, &floats, shape, &ndim) == 0 && data == eng.last_result.audio_latent.data() &&
+  require(tela_get_audio_latent(&eng, &data, &floats, shape, &ndim) == 0 && data == eng.last_result.audio_latent.data() &&
               floats == 64 && ndim == 3 && shape[0] == 32 && shape[1] == 2 && shape[2] == 1,
           "valid engine populated audio returns pointer and shape");
 
@@ -408,9 +408,9 @@ void test_vram_planner_and_c_api_null_guards() {
   const std::string opt_up = "latent-upscaler=" + bad_up.string() + ":2+1";
   const char* raw_opts[] = {opt_up.c_str()};
   eng.options.steps = 6;
-  require(h3_set(&eng, raw_opts, 1) == 1, "h3_set with corrupt upscaler returns error");
-  require(!std::string_view(h3_error(&eng)).empty(), "h3_set populates h3_error");
-  require(eng.options.steps == 6 && eng.options.extra.empty(), "h3_set leaves prior engine options intact on failure");
+  require(tela_set(&eng, raw_opts, 1) == 1, "tela_set with corrupt upscaler returns error");
+  require(!std::string_view(tela_error(&eng)).empty(), "tela_set populates tela_error");
+  require(eng.options.steps == 6 && eng.options.extra.empty(), "tela_set leaves prior engine options intact on failure");
 }
 
 }

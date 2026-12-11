@@ -10,7 +10,7 @@
 #include <span>
 #include <vector>
 
-namespace h3 {
+namespace tela {
 
 struct PlatoAffine {
   std::vector<float> weight;

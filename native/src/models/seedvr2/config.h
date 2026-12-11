@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <string>
 
-namespace h3::models::seedvr2 {
+namespace tela::models::seedvr2 {
 
 inline constexpr float k_vae_scale = 0.9152f;
 inline constexpr int k_latent_channels = 16;

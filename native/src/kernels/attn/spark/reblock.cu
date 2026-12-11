@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::attn {
+namespace tela::attn {
 namespace {
 
 using Key = unsigned long long;

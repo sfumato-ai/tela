@@ -33,7 +33,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 namespace {
 
 constexpr int k_default_slab = 16;
@@ -592,9 +592,9 @@ LatentUpscalerConfig LatentUpscaler::probe(const std::filesystem::path& path) {
 std::vector<float> LatentUpscaler::upscale(const std::filesystem::path& checkpoint, std::span<const float> video_latent,
                                            int t, int h1, int w1, int h2, int w2, const UpscaleExecOpts& opts,
                                            cudaStream_t stream) {
-  H3_CHECK(t > 0 && h1 > 0 && w1 > 0 && h2 > 0 && w2 > 0, "latent_upscaler::upscale: invalid latent shape");
+  TELA_CHECK(t > 0 && h1 > 0 && w1 > 0 && h2 > 0 && w2 > 0, "latent_upscaler::upscale: invalid latent shape");
   const std::size_t in_floats = std::size_t(model::latent_channels) * t * h1 * w1;
-  H3_CHECK(video_latent.size() == in_floats, "latent_upscaler::upscale: video_latent size mismatch");
+  TELA_CHECK(video_latent.size() == in_floats, "latent_upscaler::upscale: video_latent size mismatch");
   if (h2 == h1 && w2 == w1) return {video_latent.begin(), video_latent.end()};
 
   check_cancelled(opts.cancel_flag);

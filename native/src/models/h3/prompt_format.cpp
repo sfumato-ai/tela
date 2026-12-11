@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::model::prompt_format {
+namespace tela::model::prompt_format {
 namespace {
 
 std::string unescape_parens(std::string_view text) {

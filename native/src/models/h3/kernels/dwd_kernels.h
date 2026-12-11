@@ -5,7 +5,7 @@
 
 #include <cstdint>
 
-namespace h3::model::dwd {
+namespace tela::model::dwd {
 
 inline constexpr int k_dit_hidden = 5376;
 inline constexpr int k_t_dim = 8;

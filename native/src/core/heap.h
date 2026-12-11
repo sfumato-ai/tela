@@ -12,7 +12,7 @@
 #include <memory>
 #include <vector>
 
-namespace h3 {
+namespace tela {
 
 enum class HostPin : std::uint8_t { tail, unpinned };
 

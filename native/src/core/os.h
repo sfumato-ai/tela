@@ -14,7 +14,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::os {
+namespace tela::os {
 
 #ifdef _WIN32
 inline constexpr bool k_is_windows = true;
@@ -261,7 +261,7 @@ int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin
 
 }
 
-namespace h3 {
+namespace tela {
 
 struct ByteSource {
   const std::byte* data = nullptr;

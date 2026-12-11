@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::vae {
+namespace tela::vae {
 
 inline constexpr int k_img_dim = 1024;
 inline constexpr int k_img_heads = 16;

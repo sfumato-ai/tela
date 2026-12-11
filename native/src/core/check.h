@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3 {
+namespace tela {
 
 template <class Fn>
 class ScopeGuard {
@@ -63,13 +63,13 @@ inline void throw_if_cancelled(const std::atomic<bool>* flag) {
 
 }
 
-#define CUDA_CHECK(expr) ::h3::check((expr), #expr, __FILE__, __LINE__)
-#define H3_CHECK(cond, msg)            \
+#define CUDA_CHECK(expr) ::tela::check((expr), #expr, __FILE__, __LINE__)
+#define TELA_CHECK(cond, msg)            \
   do {                                 \
     if (!(cond)) throw std::runtime_error(msg); \
   } while (0)
 
-namespace h3::gpu {
+namespace tela::gpu {
 
 namespace detail {
 GpuVramSnapshot query_vram(int device, std::string_view cuda_bus, std::string_view smi = "nvidia-smi",

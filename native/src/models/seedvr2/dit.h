@@ -25,7 +25,7 @@
 #include <memory>
 #include <vector>
 
-namespace h3::models::seedvr2 {
+namespace tela::models::seedvr2 {
 
 struct BranchOffsets {
   std::size_t attn_shift = 0;

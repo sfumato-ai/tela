@@ -8,7 +8,7 @@
 #include <string>
 #include <type_traits>
 
-namespace h3::linear {
+namespace tela::linear {
 namespace {
 
 using namespace int4::detail;

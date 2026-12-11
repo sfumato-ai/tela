@@ -11,7 +11,7 @@
 
 #include <algorithm>
 
-namespace h3::attn::spark {
+namespace tela::attn::spark {
 namespace {
 
 constexpr int warps = tile / 16, threads = warps * 32;
@@ -20,7 +20,7 @@ constexpr int pv_chunks = tile / 32;
 constexpr int tile_bytes = tile * head_dim;
 constexpr int fp8_flush_tiles = 4;
 
-namespace ptx = h3::attn::ptx;
+namespace ptx = tela::attn::ptx;
 using ptx::k_i2f_bias;
 using ptx::s32_to_f32_biased;
 
@@ -475,7 +475,7 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
   const int tid = int(threadIdx.x), lane = tid & 31, h = int(blockIdx.y);
   const int local_block_row0 = int(blockIdx.x) * (d_warps * 16);
   const int block_row0 = pm.sink_first * tile + local_block_row0;
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
 
   if (pm.queries < pm.rows) {
     bool any_active = false;
@@ -597,7 +597,7 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
   }
 
   if (acc_n > 0) ptx::flush_f16(o16, o_acc);
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
   // Fresh %ctaid.x/%tid.x reads prevent ptxas spilling prologue row0 across the KV loop on sm_120 (0 spills).
   int t_ep, bx_ep;
   asm volatile("mov.u32 %0, %%tid.x; mov.u32 %1, %%ctaid.x;" : "=r"(t_ep), "=r"(bx_ep));
@@ -615,7 +615,7 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_int8_kernel(const
   const int tid = int(threadIdx.x), lane = tid & 31, h = int(blockIdx.y);
   const int local_block_row0 = int(blockIdx.x) * (d_warps * 16);
   const int block_row0 = pm.sink_first * tile + local_block_row0;
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
 
   if (pm.queries < pm.rows) {
     bool any_active = false;
@@ -683,7 +683,7 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_int8_kernel(const
     tile_softmax_pv_int8<false>(p, bmax, has, sbase + tile_bytes, lane, pm.pv_tau, m_r, l_r, c_r, o_acc);
   }
   wait_copies<0>();
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
   if constexpr (IsSplit)
     store_split_part_f32(pm, int(blockIdx.z), h, q_row0 - pm.sink_first * tile, lane, c_r, l_r, o_acc);
   else
@@ -693,7 +693,7 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_int8_kernel(const
 __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const ExactParams pm) {
   const int tid = int(threadIdx.x), lane = tid & 31;
   const int q_block = int(blockIdx.x), h = int(blockIdx.y);
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
 
   if (pm.queries < pm.rows) {
     bool any_active = false;
@@ -809,7 +809,7 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const Exac
     wait_copies<0>();
   }
   if (acc_n > 0) ptx::flush_f16(o16, o_acc);
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
   {
     // Fresh %ctaid.x/%tid.x reads prevent ptxas spilling prologue q_block*tile across both loops on sm_120 (0 spills).
     int t_ep, qb_ep;
@@ -822,7 +822,7 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const Exac
 __global__ void __launch_bounds__(threads, 2) exact_sparse_int8_kernel(const ExactParams pm) {
   const int tid = int(threadIdx.x), lane = tid & 31;
   const int q_block = int(blockIdx.x), h = int(blockIdx.y);
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
 
   if (pm.queries < pm.rows) {
     bool any_active = false;
@@ -930,7 +930,7 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_int8_kernel(const Exa
     cur ^= 1;
   }
   wait_copies<0>();
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
   store_epilogue<false>(pm, h, q_row0, lane, l_r, o_acc);
 }
 
@@ -1029,7 +1029,7 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
 
 }
 
-#if !defined(H3_HAVE_SM120_ARCH)
+#if !defined(TELA_HAVE_SM120_ARCH)
 void run_spark_fp4_120a(const Source&, const Dims&, const std::int32_t*, const std::int32_t*, const std::int32_t*,
                         const Buffers&, __nv_bfloat16*, Fp4PvMode, cudaStream_t, int) {
   throw std::runtime_error("mma_fp4 Spark requires a build with Blackwell sm_120/sm_121 support");

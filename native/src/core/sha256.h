@@ -8,7 +8,7 @@
 #include <string>
 #include <string_view>
 
-namespace h3 {
+namespace tela {
 
 class Sha256 {
  public:

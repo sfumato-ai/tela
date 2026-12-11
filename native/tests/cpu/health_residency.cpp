@@ -18,9 +18,9 @@
 
 namespace {
 
-namespace cli = h3::cli;
-namespace engine = h3::engine;
-namespace os = h3::os;
+namespace cli = tela::cli;
+namespace engine = tela::engine;
+namespace os = tela::os;
 using check::require;
 
 nlohmann::json get_health(int port) {
@@ -90,9 +90,9 @@ void test_health_lifecycle_and_families() {
     require(r.at("degraded_reason").get<std::string>().empty(), "healthy H3 has empty degraded_reason");
   }
 
-  h3::perf::state().text_evictions.store(1, std::memory_order_relaxed);
-  h3::perf::state().reset();
-  require(h3::perf::state().text_evictions.load() == 0, "perf::state().reset() clears global per-render counter");
+  tela::perf::state().text_evictions.store(1, std::memory_order_relaxed);
+  tela::perf::state().reset();
+  require(tela::perf::state().text_evictions.load() == 0, "perf::state().reset() clears global per-render counter");
   {
     std::lock_guard<std::mutex> lk(st_mu);
     live.aux_resident = false;

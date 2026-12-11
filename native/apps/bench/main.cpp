@@ -1,7 +1,7 @@
 #include "core/arena.h"
 #include "core/check.h"
 #include "gpu/profile.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 #include "samples.h"
 
 #include <nvml.h>
@@ -46,7 +46,7 @@ bool nvml_supported(const char* expr, nvmlReturn_t result) {
   return true;
 }
 
-using namespace h3::bench;
+using namespace tela::bench;
 
 class Sampler {
  public:
@@ -140,7 +140,7 @@ double trapezoid(const std::vector<Sample>& samples) {
 
 void run_load(double seconds) {
   constexpr std::size_t k_load_bytes = std::size_t{1} << 30;
-  h3::Arena buffer;
+  tela::Arena buffer;
   buffer.resize(k_load_bytes);
   for (auto end = Clock::now() + std::chrono::duration<double>(seconds); Clock::now() < end;) {
     for (int i = 0; i < 64; ++i) CUDA_CHECK(cudaMemsetAsync(buffer.at(0), i, k_load_bytes));
@@ -165,13 +165,13 @@ void print_load(const Sampler& sampler, const Trace& trace) {
 void run_renders(const Options& options, Sampler& sampler) {
   std::vector<const char*> pairs;
   for (const std::string& pair : options.engine) pairs.push_back(pair.c_str());
-  std::unique_ptr<h3_engine, decltype(&h3_close)> engine(h3_open(pairs.data(), int(pairs.size())), &h3_close);
-  if (!engine) throw std::runtime_error(h3_error(nullptr));
-  h3_inputs inputs{};
+  std::unique_ptr<tela_engine, decltype(&tela_close)> engine(tela_open(pairs.data(), int(pairs.size())), &tela_close);
+  if (!engine) throw std::runtime_error(tela_error(nullptr));
+  tela_inputs inputs{};
   inputs.request = options.request.c_str();
-  h3_outputs out{};
+  tela_outputs out{};
   const auto render = [&] {
-    if (h3_render(engine.get(), &inputs, &out)) throw std::runtime_error(h3_error(engine.get()));
+    if (tela_render(engine.get(), &inputs, &out)) throw std::runtime_error(tela_error(engine.get()));
   };
   render();
   const double warmup_ms = out.sample_ms;
@@ -201,14 +201,14 @@ void run_renders(const Options& options, Sampler& sampler) {
 
   std::string given;
   for (const std::string& pair : options.engine) given += (given.empty() ? "\"" : ", \"") + pair + "\"";
-  const std::string precision = h3::gpu::name(h3::gpu::pick(h3::gpu::read(0), {}).precision);
+  const std::string precision = tela::gpu::name(tela::gpu::pick(tela::gpu::read(0), {}).precision);
   std::printf("{%s, \"build\": \"%s\", \"precision\": \"%s\", \"request\": \"%s\", \"options\": [%s], \"warmup_sample_ms\": %.1f,\n \"renders\": [%s\n ]}\n",
               sampler.describe().c_str(), options.build.c_str(), precision.c_str(), options.request.c_str(), given.c_str(), warmup_ms,
               renders.c_str());
 }
 
 Options parse(int argc, char** argv) {
-  const char* usage = "usage: h3-bench --coverage | --load <seconds> [--hz <n>] | --request r.safetensors [--runs n] [--build hash] [--option key=value ...]";
+  const char* usage = "usage: tela-bench --coverage | --load <seconds> [--hz <n>] | --request r.safetensors [--runs n] [--build hash] [--option key=value ...]";
   Options options;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
@@ -244,7 +244,7 @@ int main(int argc, char** argv) {
     print_load(sampler, sampler.stop());
     return 0;
   } catch (const std::exception& error) {
-    std::fprintf(stderr, "h3-bench: %s\n", error.what());
+    std::fprintf(stderr, "tela-bench: %s\n", error.what());
     return 1;
   }
 }

@@ -90,7 +90,7 @@ std::vector<float> grouped_gemm_cpu(const std::vector<std::int8_t>& a, const std
 }
 
 void test_groupwise_int8_case(Rng& rng, int m, int n, int k, int group_size, bool heavy_tail, bool inject_nan) {
-  namespace gi = h3::linear::int8_groupwise;
+  namespace gi = tela::linear::int8_groupwise;
   const int groups = k / group_size;
   std::vector<__nv_bfloat16> x(sz(m, k));
   for (int r = 0; r < m; ++r) {
@@ -163,7 +163,7 @@ void test_groupwise_int8_case(Rng& rng, int m, int n, int k, int group_size, boo
 }
 
 void test_swiglu_quantize(Rng& rng) {
-  namespace gi = h3::linear::int8_groupwise;
+  namespace gi = tela::linear::int8_groupwise;
   const int m = 37;
   const int hidden = 10880;
   const int n = 128;
@@ -227,10 +227,10 @@ void test_norm_additions_and_neox_rope(Rng& rng) {
   DeviceBuf<__nv_bfloat16> d_conv(sz(rows, cols));
   DeviceBuf<float> d_back_f32(sz(rows, cols));
 
-  h3::norm::f32_to_bf16(d_src.ptr, d_conv.ptr, a_f32.size(), 0);
-  h3::norm::bf16_to_f32(d_conv.ptr, d_back_f32.ptr, a_f32.size(), 0);
-  h3::norm::add_f32_to_bf16(d_dst.ptr, d_src.ptr, a_f32.size(), 0);
-  h3::norm::add_bias(d_dst.ptr, d_bias.ptr, rows, cols, 0);
+  tela::norm::f32_to_bf16(d_src.ptr, d_conv.ptr, a_f32.size(), 0);
+  tela::norm::bf16_to_f32(d_conv.ptr, d_back_f32.ptr, a_f32.size(), 0);
+  tela::norm::add_f32_to_bf16(d_dst.ptr, d_src.ptr, a_f32.size(), 0);
+  tela::norm::add_bias(d_dst.ptr, d_bias.ptr, rows, cols, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
 
   const auto got_conv = d_conv.download();
@@ -249,11 +249,11 @@ void test_norm_additions_and_neox_rope(Rng& rng) {
 
   DeviceBuf<float> d_ovl(sz(rows, cols));
   require(!check::error_of([&] {
-            h3::norm::f32_to_bf16(d_ovl.ptr, reinterpret_cast<__nv_bfloat16*>(d_ovl.ptr), a_f32.size(), 0);
+            tela::norm::f32_to_bf16(d_ovl.ptr, reinterpret_cast<__nv_bfloat16*>(d_ovl.ptr), a_f32.size(), 0);
           }).empty(),
           "norm::f32_to_bf16 must reject overlapping src/dst");
   require(!check::error_of([&] {
-            h3::norm::bf16_to_f32(reinterpret_cast<const __nv_bfloat16*>(d_ovl.ptr), d_ovl.ptr, a_f32.size(), 0);
+            tela::norm::bf16_to_f32(reinterpret_cast<const __nv_bfloat16*>(d_ovl.ptr), d_ovl.ptr, a_f32.size(), 0);
           }).empty(),
           "norm::bf16_to_f32 must reject overlapping x/out");
 
@@ -261,7 +261,7 @@ void test_norm_additions_and_neox_rope(Rng& rng) {
   const auto up = test_gpu::rand_bf16(rng, sz(rows, cols), 2.0);
   const DeviceBuf<__nv_bfloat16> d_g(gate), d_u(up);
   DeviceBuf<__nv_bfloat16> d_geglu_split(sz(rows, cols));
-  h3::norm::geglu_tanh(d_g.ptr, d_u.ptr, d_geglu_split.ptr, sz(rows, cols), 0);
+  tela::norm::geglu_tanh(d_g.ptr, d_u.ptr, d_geglu_split.ptr, sz(rows, cols), 0);
   CUDA_CHECK(cudaDeviceSynchronize());
   const auto got_gs = d_geglu_split.download();
   for (std::size_t i = 0; i < got_gs.size(); ++i) {
@@ -280,7 +280,7 @@ void test_norm_additions_and_neox_rope(Rng& rng) {
   const auto q_in = test_gpu::rand_bf16(rng, sz(neox_toks, q_heads * hd), 1.5);
   const auto k_in = test_gpu::rand_bf16(rng, sz(neox_toks, kv_heads * hd), 1.5);
   DeviceBuf<__nv_bfloat16> d_q(q_in), d_k(k_in);
-  h3::kernels::rope::Args rargs{};
+  tela::kernels::rope::Args rargs{};
   rargs.q = d_q.ptr;
   rargs.k = d_k.ptr;
   rargs.tokens = neox_toks;
@@ -288,7 +288,7 @@ void test_norm_additions_and_neox_rope(Rng& rng) {
   rargs.kv_heads = kv_heads;
   rargs.params.theta = 10000.0f;
   rargs.params.head_dim = hd;
-  h3::kernels::rope::apply_neox(rargs, 0);
+  tela::kernels::rope::apply_neox(rargs, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
   const auto q_out = d_q.download();
   const auto k_out = d_k.download();
@@ -331,7 +331,7 @@ void test_norm_additions_and_neox_rope(Rng& rng) {
   DeviceBuf<__nv_bfloat16> d_yq(yq_in), d_yk(yk_in);
   const DeviceBuf<std::int64_t> d_pos(pos_buf);
 
-  h3::kernels::rope::Args yargs{};
+  tela::kernels::rope::Args yargs{};
   yargs.q = d_yq.ptr;
   yargs.k = d_yk.ptr;
   yargs.tokens = yarn_toks;
@@ -347,7 +347,7 @@ void test_norm_additions_and_neox_rope(Rng& rng) {
   yargs.params.yarn_attn_scale = 1.15f;
   yargs.params.yarn_beta_fast = 32.0f;
   yargs.params.yarn_beta_slow = 1.0f;
-  h3::kernels::rope::apply_neox(yargs, 0);
+  tela::kernels::rope::apply_neox(yargs, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
 
   const auto yq_out = d_yq.download();
@@ -392,25 +392,25 @@ void test_norm_additions_and_neox_rope(Rng& rng) {
   {
     auto bad = yargs;
     bad.pos_stride = -1;
-    require(!check::error_of([&] { h3::kernels::rope::apply_neox(bad, 0); }).empty(),
+    require(!check::error_of([&] { tela::kernels::rope::apply_neox(bad, 0); }).empty(),
             "apply_neox must reject negative pos_stride");
   }
   {
     auto bad = yargs;
     bad.q_row_stride = yarn_qh * yarn_hd - 1;
-    require(!check::error_of([&] { h3::kernels::rope::apply_neox(bad, 0); }).empty(),
+    require(!check::error_of([&] { tela::kernels::rope::apply_neox(bad, 0); }).empty(),
             "apply_neox must reject undersized q_row_stride");
   }
   {
     auto bad = yargs;
     bad.params.yarn_beta_fast = 0.0f;
-    require(!check::error_of([&] { h3::kernels::rope::apply_neox(bad, 0); }).empty(),
+    require(!check::error_of([&] { tela::kernels::rope::apply_neox(bad, 0); }).empty(),
             "apply_neox must reject non-positive yarn_beta_fast");
   }
   {
     auto bad = yargs;
     bad.params.yarn_attn_scale = std::numeric_limits<float>::quiet_NaN();
-    require(!check::error_of([&] { h3::kernels::rope::apply_neox(bad, 0); }).empty(),
+    require(!check::error_of([&] { tela::kernels::rope::apply_neox(bad, 0); }).empty(),
             "apply_neox must reject NaN yarn_attn_scale");
   }
   std::printf("  neox_rope(YaRN + pos_stride=3) ok\n");

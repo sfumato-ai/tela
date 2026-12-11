@@ -9,8 +9,8 @@
 #include <thread>
 #include <vector>
 
-using namespace h3::cli;
-namespace on = h3::cli::output_name;
+using namespace tela::cli;
+namespace on = tela::cli::output_name;
 namespace fs = std::filesystem;
 
 namespace {
@@ -157,9 +157,9 @@ int main() {
     }
     check::require(fs::exists(exact) && fs::file_size(exact) == 4, "overwrite guard never unlinks existing file");
 
-    h3::os::set_env("TELA_OVERWRITE", "1");
+    tela::os::set_env("TELA_OVERWRITE", "1");
     check::require(on::overwrite_enabled(), "TELA_OVERWRITE=1 env");
-    h3::os::unset_env("TELA_OVERWRITE");
+    tela::os::unset_env("TELA_OVERWRITE");
     check::require(!on::overwrite_enabled(), "TELA_OVERWRITE unset");
 
     const fs::path pfx_base = root / "pfx" / "shot";
@@ -202,12 +202,12 @@ int main() {
       check::require(b.path() == no_ctr_dir / "red_fox_s42_00001.mp4", "existing dir without counter auto-bumps run 2");
     }
 
-    h3::os::set_env("TELA_OUTPUT_NAME", "env_%prompt%_%counter%");
+    tela::os::set_env("TELA_OUTPUT_NAME", "env_%prompt%_%counter%");
     check::require(on::default_template() == "env_%prompt%_%counter%", "TELA_OUTPUT_NAME env fallback");
     check::require(on::preview(on::Spec{fs::path((root / "envdir").string() + "/"), "", {}}, still) ==
                        root / "envdir" / "env_red_fox_00001.png",
                    "trailing slash dir uses TELA_OUTPUT_NAME");
-    h3::os::unset_env("TELA_OUTPUT_NAME");
+    tela::os::unset_env("TELA_OUTPUT_NAME");
 
     fs::path aborted_path;
     {

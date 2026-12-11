@@ -27,7 +27,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 namespace detail {
 namespace {
 
@@ -125,7 +125,7 @@ const float* upload_bias_with_fold(const Load& l, const std::string& rel_name, s
   std::vector<float> values(static_cast<std::size_t>(count), 0.f);
   if (!allow_missing || has_tensor(l, rel_name)) {
     const ResolvedTensor res = resolve_tensor(l, rel_name);
-    ::h3::expect_float(*res.file, res.name, {count});
+    ::tela::expect_float(*res.file, res.name, {count});
     read_into(*res.file, res.name, values.data(), static_cast<std::size_t>(count));
   }
   if (!lora_key.empty() && lora::has_bias_entries(l.stack, lora::Apply::fold, lora_key))
@@ -228,7 +228,7 @@ std::string strip_diffusion_prefix(std::string_view key) {
 
 Load make_load(const std::filesystem::path& checkpoint, const Safetensors& file, const lora::Stack& stack,
                Heap& heap, cudaStream_t stream, const std::filesystem::path& adapter_overlay,
-               std::optional<Safetensors>& overlay_owner, ::h3::PinnedUploader* uploader) {
+               std::optional<Safetensors>& overlay_owner, ::tela::PinnedUploader* uploader) {
   if (!adapter_overlay.empty()) overlay_owner.emplace(adapter_overlay);
   Load l{
       .path = checkpoint,
@@ -324,11 +324,11 @@ Format check_linear(const Load& l, const lora::Linear& linear) {
   const std::int64_t shape[2] = {linear.rows, linear.cols};
   const Dtype dtype = res.file->at(res.name).dtype;
   if (dtype == Dtype::bf16 || dtype == Dtype::f16 || dtype == Dtype::f32) {
-    ::h3::expect_float(*res.file, res.name, shape);
+    ::tela::expect_float(*res.file, res.name, shape);
     return Format::bf16;
   }
-  ::h3::expect_tensor(*res.file, res.name, Dtype::i8, shape);
-  ::h3::expect_tensor(*res.file, stem + ".weight_scale", Dtype::f32, {linear.rows, 1});
+  ::tela::expect_tensor(*res.file, res.name, Dtype::i8, shape);
+  ::tela::expect_tensor(*res.file, stem + ".weight_scale", Dtype::f32, {linear.rows, 1});
   quant::verify_convrot_256(*res.file, stem, linear.cols);
   return Format::int8;
 }

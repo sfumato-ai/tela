@@ -9,23 +9,23 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::linear::w4a8_signmag {
+namespace tela::linear::w4a8_signmag {
 
 inline constexpr std::size_t k_ws_align_bytes = 256;
 
 constexpr std::size_t signmag_q_bytes(std::size_t rows, int padded_cols, int q_ranks) noexcept {
-  return h3::round_up(static_cast<std::size_t>(q_ranks) * rows * static_cast<std::size_t>(padded_cols),
+  return tela::round_up(static_cast<std::size_t>(q_ranks) * rows * static_cast<std::size_t>(padded_cols),
                       k_ws_align_bytes);
 }
 
 constexpr std::size_t signmag_workspace_bytes(std::size_t rows, int cols, int padded_cols, int num_ranks,
                                               bool row_sharded) noexcept {
   if (rows == 0 || cols <= 0) return 0;
-  const int pcols = padded_cols > 0 ? padded_cols : h3::round_up(cols, 128);
+  const int pcols = padded_cols > 0 ? padded_cols : tela::round_up(cols, 128);
   const int q_ranks = row_sharded ? (num_ranks > 0 ? num_ranks : 1) : 1;
   const std::size_t q_bytes = signmag_q_bytes(rows, pcols, q_ranks);
   const std::size_t s_bytes =
-      h3::round_up(static_cast<std::size_t>(q_ranks) * rows * sizeof(float), k_ws_align_bytes);
+      tela::round_up(static_cast<std::size_t>(q_ranks) * rows * sizeof(float), k_ws_align_bytes);
   return q_bytes + s_bytes;
 }
 
@@ -54,7 +54,7 @@ __device__ __forceinline__ std::uint32_t quant_pack_i8x4(float a, float b, float
 __device__ __forceinline__ void store_bf16_pair(__nv_bfloat16* dst, int col0, int cols, float v0, float v1,
                                                 bool u32_ok) {
   if (col0 + 1 < cols && u32_ok) {
-    *reinterpret_cast<std::uint32_t*>(dst) = h3::kernels::pack_bf16x2(v0, v1);
+    *reinterpret_cast<std::uint32_t*>(dst) = tela::kernels::pack_bf16x2(v0, v1);
   } else {
     dst[0] = __float2bfloat16_rn(v0);
     if (col0 + 1 < cols) dst[1] = __float2bfloat16_rn(v1);

@@ -9,7 +9,7 @@
 
 #include <cstdint>
 
-namespace h3::attn::spark {
+namespace tela::attn::spark {
 
 constexpr float k_neg = -3.0e38f;
 constexpr float k_fp8_v_max = 0.98f;

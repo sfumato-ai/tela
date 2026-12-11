@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3 {
+namespace tela {
 
 class PinnedUploader;
 

@@ -22,7 +22,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace h3::linear::nvfp4 {
+namespace tela::linear::nvfp4 {
 namespace {
 
 using detail::block16_amax;
@@ -650,7 +650,7 @@ Coded layout_coded(void* memory, Input input, int rows, int cols, int hadamard, 
 void dispatch_gemm(detail::EpilogueKind epilogue, const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate,
                    cudaStream_t stream, Path path, const SwiGLUBranch* branches = nullptr, int branch_count = 0) {
   check_sm120_device();
-#if defined(H3_HAVE_SM120_ARCH)
+#if defined(TELA_HAVE_SM120_ARCH)
   detail::launch_gemm_120a(epilogue, x, w, y, gate, stream, path, branches, branch_count);
 #else
   (void)epilogue; (void)x; (void)w; (void)y; (void)gate; (void)stream; (void)path;
@@ -751,7 +751,7 @@ Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, const We
   __nv_bfloat16* swiglu_buf = nullptr;
   const Coded out = layout_coded(memory, input, rows, cols, w.hadamard, path, w.rank, &swiglu_buf);
   if (rows > 0) {
-#if defined(H3_HAVE_SM120_ARCH)
+#if defined(TELA_HAVE_SM120_ARCH)
     if (kernels::device_has_fp4()) {
       detail::launch_quantize_120a(input, x, rows, cols, w, out, swiglu_buf, stream, path);
       return out;
@@ -829,7 +829,7 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
   if (rows > 0) {
     NormArgs args{norm.weight, norm.eps, norm.shift, norm.scale, norm.residual ? norm.residual->gate : nullptr,
                   norm.residual ? norm.residual->y : nullptr, norm.stride, norm.count, norm.ranges, norm.row_mod};
-#if defined(H3_HAVE_SM120_ARCH)
+#if defined(TELA_HAVE_SM120_ARCH)
     if (kernels::device_has_fp4()) {
       detail::launch_quantize_norm_120a(args, norm.residual.has_value(), x, begin, rows, cols, w, out, norm_out,
                                         stream, path);

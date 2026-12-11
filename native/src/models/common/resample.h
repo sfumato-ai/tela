@@ -2,7 +2,7 @@
 
 #include <vector>
 
-namespace h3::media {
+namespace tela::media {
 
 struct ResampledAudio {
   int count = 0;

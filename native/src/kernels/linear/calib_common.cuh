@@ -17,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::linear::calib {
+namespace tela::linear::calib {
 
 inline void jacobi_sym_f64(std::vector<double>& a, std::vector<double>& v, std::vector<double>& evals, int q,
                            int max_sweeps = 25) {

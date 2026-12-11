@@ -23,7 +23,7 @@
 #include <memory>
 #include <vector>
 
-namespace h3::models::relayvsr {
+namespace tela::models::relayvsr {
 
 struct LinearOffsets {
   std::size_t w = 0;

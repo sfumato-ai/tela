@@ -13,7 +13,7 @@
 #include <filesystem>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 
 int main() {
   return test_gpu::run("audio_vae_decode", [] {

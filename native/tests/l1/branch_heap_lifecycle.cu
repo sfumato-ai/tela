@@ -22,8 +22,8 @@
 
 namespace {
 
-using namespace h3;
-using namespace h3::model;
+using namespace tela;
+using namespace tela::model;
 using check::require;
 
 constexpr std::size_t GiB = std::size_t(1) << 30;

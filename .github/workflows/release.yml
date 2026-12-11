@@ -150,7 +150,7 @@ jobs:
             EXTRA_FLAGS+=(
               -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
               -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
-              -DH3_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer"
+              -DTELA_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer"
             )
           else
             EXTRA_FLAGS+=(
@@ -161,7 +161,7 @@ jobs:
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
-            -DH3_TESTS=ON \
+            -DTELA_TESTS=ON \
             ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
 
       - name: Build binaries, shared libraries, and CPU tests
@@ -197,9 +197,9 @@ jobs:
             echo "ERROR: tela binary leaks host/build libs or has unresolved shared libraries" >&2
             exit 1
           fi
-          ldd ./stage/lib/libh3.so
-          if ldd ./stage/lib/libh3.so | grep -E "not found|/usr/local/cuda|$RUNNER_TEMP"; then
-            echo "ERROR: libh3.so leaks host/build libs or has unresolved shared libraries" >&2
+          ldd ./stage/lib/libtela.so
+          if ldd ./stage/lib/libtela.so | grep -E "not found|/usr/local/cuda|$RUNNER_TEMP"; then
+            echo "ERROR: libtela.so leaks host/build libs or has unresolved shared libraries" >&2
             exit 1
           fi
           ldd ./stage/lib/libtela_w4a4.so

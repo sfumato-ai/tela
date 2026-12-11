@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::nn {
+namespace tela::nn {
 
 namespace detail {
 

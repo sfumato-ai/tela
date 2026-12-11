@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace h3::nn {
+namespace tela::nn {
 
 namespace detail {
 [[noreturn]] void throw_oob(const char* op, std::int64_t r0, std::int64_t n, int rows);

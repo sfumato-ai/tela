@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::linear::w4a8_signmag {
+namespace tela::linear::w4a8_signmag {
 
 struct Weight {
   const std::uint8_t* packed = nullptr;

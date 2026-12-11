@@ -20,7 +20,7 @@
 namespace {
 
 namespace fs = std::filesystem;
-using namespace h3;
+using namespace tela;
 
 const fs::path data = std::getenv("H3_DATA") ? fs::path(std::getenv("H3_DATA")) : fs::path{};
 const fs::path dumps = data / "S1-01/h5-dumps/crush05-dump/dump";

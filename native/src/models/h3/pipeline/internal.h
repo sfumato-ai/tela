@@ -21,19 +21,19 @@
 #include <string>
 #include <vector>
 
-namespace h3::models::h3 {
+namespace tela::models::h3 {
 
 using Clock = std::chrono::steady_clock;
 inline double since_ms(Clock::time_point start) { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); }
 
 struct ProgressRelay {
-  h3_progress_fn fn = nullptr;
+  tela_progress_fn fn = nullptr;
   void* ctx = nullptr;
   const std::atomic<bool>* cancel = nullptr;
-  h3_progress_event base{};
-  void emit(h3_stage stage, double stage_ms = 0.0) {
+  tela_progress_event base{};
+  void emit(tela_stage stage, double stage_ms = 0.0) {
     if (!fn) return;
-    h3_progress_event ev = base;
+    tela_progress_event ev = base;
     ev.stage = stage, ev.stage_ms = stage_ms;
     fn(ctx, &ev);
   }
@@ -59,8 +59,8 @@ struct TwoStagePlan {
 };
 
 struct RenderState {
-  h3_inputs eff{};
-  std::vector<h3_video> eff_guides;
+  tela_inputs eff{};
+  std::vector<tela_video> eff_guides;
   engine::PackSettings eff_pack;
   plan::Settings eff_attn;
   model::Request request;
@@ -94,7 +94,7 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
 
 bool is_latent_canvas_path(const std::filesystem::path& path);
 void check_canvas_options(const model::Options& opts);
-void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack, h3_inputs& eff, CanvasState& canvas,
+void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack, tela_inputs& eff, CanvasState& canvas,
                     engine::inpaint::CanvasMedia& cm);
 void encode_canvas(const model::Options& opts, model::Model& model, engine::Codecs& codecs, const engine::Geometry& g,
                    CanvasState& canvas, cudaStream_t stream, engine::RenderResult& out);
@@ -125,7 +125,7 @@ ConfigurePlan plan_configure(const ConfigureSnapshot& cur, const model::Options&
                              const gpu::Precision& next_precision, const std::vector<lora::File>& cur_eff,
                              const std::vector<lora::File>& next_eff);
 
-void check_inputs(const h3_inputs& in);
+void check_inputs(const tela_inputs& in);
 engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
                                    std::span<const engine::RefModBlock> refmods, const plan::Settings& attn, int steps,
                                    float cfg_scale, bool has_dwd);

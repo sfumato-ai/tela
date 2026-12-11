@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 using check::require;
 using test_controlnet::FakeNet;
@@ -70,7 +70,7 @@ void test_engine_options_and_capability_gate() {
 
   const model::Options h3_opts = model::parse(opts);
   require(h3_opts.controlnet == opts.controlnet && h3_opts.control == opts.control,
-          "h3::model::parse preserves engine controlnet and control");
+          "tela::model::parse preserves engine controlnet and control");
 
   const std::string_view off[] = {"controlnet=union.safetensors:2", "control=depth.mp4", "controlnet=off", "control=none"};
   const engine::Options cleared = engine::parse(off);
@@ -95,7 +95,7 @@ void test_engine_options_and_capability_gate() {
 
   const engine::ModelSpec unsupported{.family = "seedvr2", .supports_controlnet = false};
   const engine::ModelSpec h3_image{.family = "h3", .supports_video = false, .supports_controlnet = false};
-  const engine::ModelSpec h3_video{.family = "h3", .supports_video = true, .supports_controlnet = true};
+  const engine::ModelSpec tela_video{.family = "h3", .supports_video = true, .supports_controlnet = true};
 
   expect_error([&] { engine::validate_control(opts, unsupported, true); }, "does not support",
                "non-ControlNet model rejects --controlnet + --control");
@@ -104,12 +104,12 @@ void test_engine_options_and_capability_gate() {
   const std::string_view only_ctrl[] = {"control=depth.mp4"};
   expect_error([&] { engine::validate_control(engine::parse(only_ctrl), unsupported, true); },
                "does not support", "non-ControlNet model rejects bare --control");
-  expect_error([&] { engine::validate_control(engine::parse(only_ctrl), h3_video, true); },
+  expect_error([&] { engine::validate_control(engine::parse(only_ctrl), tela_video, true); },
                "--controlnet", "bare --control on supported model needs --controlnet");
   const std::string_view only_net[] = {"controlnet=union.safetensors"};
-  expect_error([&] { engine::validate_control(engine::parse(only_net), h3_video, true); },
+  expect_error([&] { engine::validate_control(engine::parse(only_net), tela_video, true); },
                "--control", "bare --controlnet on supported model needs --control");
-  require(check::error_of([&] { engine::validate_control(opts, h3_video, true); }).empty(),
+  require(check::error_of([&] { engine::validate_control(opts, tela_video, true); }).empty(),
           "valid controlnet + control passes on ControlNet-capable model");
   require(check::error_of([&] { engine::validate_control(engine::Options{}, unsupported, true); }).empty(),
           "unset controlnet passes on non-ControlNet model");

@@ -20,8 +20,8 @@
 
 namespace {
 
-using namespace h3;
-namespace te = h3::text_encoder;
+using namespace tela;
+namespace te = tela::text_encoder;
 namespace fs = std::filesystem;
 
 struct CosineStats {

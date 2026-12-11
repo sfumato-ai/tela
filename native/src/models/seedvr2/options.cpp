@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace h3::models::seedvr2 {
+namespace tela::models::seedvr2 {
 namespace {
 
 namespace fs = std::filesystem;

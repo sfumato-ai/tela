@@ -3,7 +3,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-namespace h3::conv {
+namespace tela::conv {
 
 struct Conv3dParams {
   const __nv_bfloat16* x = nullptr;

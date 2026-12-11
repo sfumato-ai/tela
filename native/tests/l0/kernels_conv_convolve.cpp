@@ -21,7 +21,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::require;
 using conv::Format;
 
@@ -279,7 +279,7 @@ std::unordered_map<std::string, double> load_reference_errors() {
 }
 
 std::filesystem::path find_checkpoint() {
-  if (const std::string env = h3::os::env_var("H3_VAE_CHECKPOINT"); !env.empty()) return env;
+  if (const std::string env = tela::os::env_var("H3_VAE_CHECKPOINT"); !env.empty()) return env;
   return check::models_dir() / "vae/minimax_h3_video_vae_fp16.safetensors";
 }
 }  // namespace

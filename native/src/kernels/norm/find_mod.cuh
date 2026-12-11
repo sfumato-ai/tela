@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-namespace h3::norm {
+namespace tela::norm {
 
 __device__ __forceinline__ int find_mod(const Range* ranges, int count, const std::int32_t* row_mod, int row) {
   if (row_mod) return row_mod[row];

@@ -41,7 +41,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::text_encoder {
+namespace tela::text_encoder {
 namespace {
 
 namespace fs = std::filesystem;

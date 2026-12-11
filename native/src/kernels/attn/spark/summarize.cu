@@ -4,7 +4,7 @@
 
 #include "core/check.h"
 
-namespace h3::attn::spark {
+namespace tela::attn::spark {
 namespace {
 
 constexpr int warps = 8, threads = warps * 32;
@@ -20,7 +20,7 @@ __global__ void __launch_bounds__(threads)
     uint32_t vt[head_dim * vt_stride];
   } smem;
   __shared__ SummaryScratch sc;
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
 
   const int h = int(blockIdx.y) * 8 + (int(blockIdx.x) & 7);
   const int kb = int(blockIdx.z) * tile + (int(blockIdx.x) >> 3);
@@ -151,7 +151,7 @@ __global__ void __launch_bounds__(threads)
     const uint32_t* p = smem.vt + c_out * vt_stride + q4 * 4;
     l2::st16<l2::Evict::first>(v_dst + c_out * tile + q4 * 16, make_uint4(p[0], p[1], p[2], p[3]), pol);
   }
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 template <bool is_qkv, bool is_fp8_v, bool fuse_pool>

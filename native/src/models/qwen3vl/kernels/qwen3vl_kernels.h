@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::text_encoder::vision_ops {
+namespace tela::text_encoder::vision_ops {
 
 void patchify_span(const std::uint8_t* rgb0, int h0, int w0, const std::uint8_t* rgb1, int h1, int w1, int grid_h,
                    int grid_w, int patch_size, int temporal_patch, int spatial_merge, float* out, cudaStream_t stream);

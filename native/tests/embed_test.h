@@ -17,8 +17,8 @@
 
 namespace embed_test {
 
-using h3::Dtype;
-using h3::TensorView;
+using tela::Dtype;
+using tela::TensorView;
 
 inline std::vector<double> values(const TensorView& view) {
   std::size_t count = 1;

@@ -15,7 +15,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::plan {
+namespace tela::plan {
 
 inline constexpr int k_reuse_auto = -1;
 inline constexpr double k_default_reuse_ratio = 0.60;

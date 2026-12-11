@@ -21,7 +21,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::require;
 
 constexpr std::size_t MiB = std::size_t(1) << 20;
@@ -86,7 +86,7 @@ void check_codecs_hotswap(const std::filesystem::path& ckpt, cudaStream_t stream
   codecs.configure(24 * GiB, false);
 
   std::vector<std::uint8_t> rgb(std::size_t(1024) * 1024 * 3, 128);
-  h3_inputs in{};
+  tela_inputs in{};
   in.prompt = "A calm studio portrait in cool overcast daylight.";
   in.frames = 1;
   in.width = 512;

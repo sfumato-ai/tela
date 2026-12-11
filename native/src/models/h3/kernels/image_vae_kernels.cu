@@ -8,7 +8,7 @@
 #include <numbers>
 #include <stdexcept>
 
-namespace h3::vae {
+namespace tela::vae {
 
 namespace {
 

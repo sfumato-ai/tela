@@ -16,7 +16,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using bf16 = __nv_bfloat16;
 
 constexpr const char* k_controlnet = "model_patches/minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors";

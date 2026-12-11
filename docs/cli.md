@@ -933,7 +933,7 @@ Explicit CLI flags override environment variables.
 |---|---|---|
 | `TELA_MODELS` | `~/.tela/models` | Primary model root and default write target (`refmods/`). Bare filenames search here first. Overridden by `--models`. |
 | `COMFYUI_MODELS` | `~/ComfyUI/models` (plus `%USERPROFILE%\Documents\ComfyUI\models` on Windows) | Optional read-only fallback root for ComfyUI weights. Accepts a `models/` folder, a ComfyUI root, or a Windows Portable root; set `off` or `none` to disable. Ignored when `--models` is passed. |
-| `TELA_CACHE` | `~/.cache/h3`, fallback `<tmp>/h3` | Cache root for auto-calibrated DiT weights in `w4a4/` and `nvfp4/`, and packed W4A16 text encoder weights in `text-w4a16/`. |
+| `TELA_CACHE` | `~/.cache/tela`, fallback `<tmp>/tela` | Cache root for auto-calibrated DiT weights in `w4a4/` and `nvfp4/`, and packed W4A16 text encoder weights in `text-w4a16/`. |
 | `TELA_OUTPUT_DIR` | `~/tela-output` | Output folder used when `-o` is omitted on `tela render`. |
 | `TELA_OUTPUT_NAME` | `%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%` | Default ComfyUI-style filename template when `-o` is omitted or a directory. Overridden by `--name`. |
 | `TELA_OVERWRITE` | `0` | Set `1` to overwrite explicit `-o <file>` targets instead of auto-bumping (`file_00001.ext`). |

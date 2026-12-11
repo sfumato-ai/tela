@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace h3::plan {
+namespace tela::plan {
 
 struct Segment {
   int begin = 0;

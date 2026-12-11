@@ -8,7 +8,7 @@
 #include "core/safetensors.h"
 #include "core/spill_file.h"
 #include "engine/pipeline.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 #include "preview.h"
 #include "serve.h"
 
@@ -47,7 +47,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::require;
 namespace fs = std::filesystem;
 
@@ -319,24 +319,24 @@ void test_c_api_tls_and_registry_stress() {
     for (int i = 0; i < k_iters; ++i) {
       switch ((t + i) % 4) {
         case 0:
-          require(h3_set(nullptr, nullptr, 0) == 1, "h3_set(nullptr) must fail");
-          require(std::string_view(h3_error(nullptr)).find("h3_set") != std::string_view::npos,
-                  "TLS open_error isolated for h3_set");
+          require(tela_set(nullptr, nullptr, 0) == 1, "tela_set(nullptr) must fail");
+          require(std::string_view(tela_error(nullptr)).find("tela_set") != std::string_view::npos,
+                  "TLS open_error isolated for tela_set");
           break;
         case 1:
-          require(h3_render(nullptr, nullptr, nullptr) == 1, "h3_render(nullptr) must fail");
-          require(std::string_view(h3_error(nullptr)).find("h3_render") != std::string_view::npos,
-                  "TLS open_error isolated for h3_render");
+          require(tela_render(nullptr, nullptr, nullptr) == 1, "tela_render(nullptr) must fail");
+          require(std::string_view(tela_error(nullptr)).find("tela_render") != std::string_view::npos,
+                  "TLS open_error isolated for tela_render");
           break;
         case 2:
-          require(h3_free_vram(nullptr) == 1, "h3_free_vram(nullptr) must fail");
-          require(std::string_view(h3_error(nullptr)).find("h3_free_vram") != std::string_view::npos,
-                  "TLS open_error isolated for h3_free_vram");
+          require(tela_free_vram(nullptr) == 1, "tela_free_vram(nullptr) must fail");
+          require(std::string_view(tela_error(nullptr)).find("tela_free_vram") != std::string_view::npos,
+                  "TLS open_error isolated for tela_free_vram");
           break;
         default:
-          require(h3_get_output_spec(nullptr, nullptr) == 1, "h3_get_output_spec(nullptr) must fail");
-          require(std::string_view(h3_error(nullptr)).find("h3_get_output_spec") != std::string_view::npos,
-                  "TLS open_error isolated for h3_get_output_spec");
+          require(tela_get_output_spec(nullptr, nullptr) == 1, "tela_get_output_spec(nullptr) must fail");
+          require(std::string_view(tela_error(nullptr)).find("tela_get_output_spec") != std::string_view::npos,
+                  "TLS open_error isolated for tela_get_output_spec");
           break;
       }
       require(!engine::families().empty(), "builtin families non-empty");
@@ -536,15 +536,15 @@ void test_preview_hud_worker_stress() {
 
   gate.arrive_and_wait();
   for (int round = 0; round < 6; ++round) {
-    h3_progress_event cal{};
-    cal.stage = H3_STAGE_CALIBRATE;
+    tela_progress_event cal{};
+    cal.stage = TELA_STAGE_CALIBRATE;
     cal.block = round;
     cal.blocks = 6;
     cal.label = "cal";
     cli::PreviewHud::callback(&hud, &cal);
 
-    for (h3_stage st : {H3_STAGE_ENCODE_START, H3_STAGE_SAMPLE_START}) {
-      h3_progress_event ev{};
+    for (tela_stage st : {TELA_STAGE_ENCODE_START, TELA_STAGE_SAMPLE_START}) {
+      tela_progress_event ev{};
       ev.stage = st;
       ev.width = 64;
       ev.height = 64;
@@ -556,8 +556,8 @@ void test_preview_hud_worker_stress() {
     }
 
     for (int step = 0; step < 4; ++step) {
-      h3_progress_event x0{};
-      x0.stage = H3_STAGE_STEP_X0;
+      tela_progress_event x0{};
+      x0.stage = TELA_STAGE_STEP_X0;
       x0.step = step;
       x0.steps = 4;
       x0.video_t = T;
@@ -571,8 +571,8 @@ void test_preview_hud_worker_stress() {
       cli::PreviewHud::callback(&hud, &x0);
     }
 
-    h3_progress_event dec{};
-    dec.stage = H3_STAGE_DECODE_DONE;
+    tela_progress_event dec{};
+    dec.stage = TELA_STAGE_DECODE_DONE;
     dec.decoded_rgb = rgb.data();
     dec.decoded_w = 32;
     dec.decoded_h = 32;

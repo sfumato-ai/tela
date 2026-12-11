@@ -23,8 +23,8 @@
 namespace {
 
 using check::require;
-using namespace h3;
-using namespace h3::models::seedvr2;
+using namespace tela;
+using namespace tela::models::seedvr2;
 
 void test_conv3d_causal_stride2_active(cudaStream_t stream) {
   constexpr int T = 9, H = 8, W = 8, C_in = 16, C_out = 16;

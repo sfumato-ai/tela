@@ -22,7 +22,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 
 constexpr const char* k_h3_image_cfg =
@@ -96,15 +96,15 @@ int main() {
       require(img_opts.pack.audio_mode == engine::AudioMode::none, "PDD default audio=none");
       require(img_opts.pack.is_image_model && img_opts.pack.megapixels == 16.0, "H3-Image default 16 MP");
 
-      h3_inputs t2i{};
+      tela_inputs t2i{};
       t2i.prompt = "portrait";
       t2i.frames = 1;
       const engine::Geometry g_t2i = engine::geometry(t2i, img_opts.pack);
       require(g_t2i.width == 4096 && g_t2i.height == 4096, "16 MP pure T2I must be 4096x4096");
 
       const std::vector<std::uint8_t> dummy_rgb(3 * 300 * 400, 0);
-      h3_picture ref34{dummy_rgb.data(), 300, 400, 0.0};
-      h3_inputs edit34{};
+      tela_picture ref34{dummy_rgb.data(), 300, 400, 0.0};
+      tela_inputs edit34{};
       edit34.prompt = "edit";
       edit34.frames = 1;
       edit34.sheets = &ref34;
@@ -146,8 +146,8 @@ int main() {
       ps.is_image_model = true;
       ps.megapixels = 16.0;
       const std::vector<std::uint8_t> dummy_rgb(3 * 640 * 768, 0);
-      h3_picture explicit_ref{dummy_rgb.data(), 640, 768, double(640 * 768) / (1024.0 * 1024.0)};
-      h3_inputs in{};
+      tela_picture explicit_ref{dummy_rgb.data(), 640, 768, double(640 * 768) / (1024.0 * 1024.0)};
+      tela_inputs in{};
       in.prompt = "edit";
       in.frames = 1;
       in.width = 1024;
@@ -303,7 +303,7 @@ int main() {
                   omni_opts.pack.sampler == model::Sampler::euler && omni_opts.sampler_name == "euler" &&
                   omni_opts.cfg_scale == 1.0f && omni_opts.pack.megapixels == 0.92,
               "Omni PDD defaults keep video/audio mode, 0.92 MP, euler, cfg=1");
-      h3_inputs default_frames_in{};
+      tela_inputs default_frames_in{};
       default_frames_in.prompt = "clip";
       require(engine::geometry(default_frames_in, omni_opts.pack).frames == 73,
               "Omni PDD with frames=0 keeps 73-frame video default");

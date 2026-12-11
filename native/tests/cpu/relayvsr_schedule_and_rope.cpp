@@ -8,7 +8,7 @@
 namespace {
 
 using check::require;
-using namespace h3::models::relayvsr;
+using namespace tela::models::relayvsr;
 
 void test_keyframes_and_sizes() {
   require((relay_keyframes(1) == std::vector<int>{0}), "T=1");

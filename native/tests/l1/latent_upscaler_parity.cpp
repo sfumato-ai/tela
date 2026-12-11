@@ -19,7 +19,7 @@ namespace {
 
 namespace fs = std::filesystem;
 using check::require;
-using namespace h3;
+using namespace tela;
 
 void verify_checkpoint(const fs::path& ckpt, cudaStream_t stream) {
   const auto cfg = model::LatentUpscaler::probe(ckpt);

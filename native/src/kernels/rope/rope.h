@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace h3::kernels::rope {
+namespace tela::kernels::rope {
 
 struct Params {
   float theta = 10000.0f;
@@ -40,4 +40,4 @@ static_assert(!std::is_polymorphic_v<Args>);
 
 void apply_neox(const Args& args, cudaStream_t stream);
 
-}  // namespace h3::kernels::rope
+}  // namespace tela::kernels::rope

@@ -15,7 +15,7 @@
 #include <set>
 #include <stdexcept>
 
-namespace h3 {
+namespace tela {
 namespace {
 
 struct DtypeInfo {

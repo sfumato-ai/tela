@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-namespace h3::model::hessian {
+namespace tela::model::hessian {
 
 inline constexpr int k_default_reservoir_tokens = 256;
 

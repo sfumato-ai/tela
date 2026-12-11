@@ -12,7 +12,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::audio_vae {
+namespace tela::audio_vae {
 
 namespace {
 

@@ -18,7 +18,7 @@
 #include <thread>
 #include <vector>
 
-namespace h3 {
+namespace tela {
 
 struct DevCopy {
   void* dst_dev = nullptr;

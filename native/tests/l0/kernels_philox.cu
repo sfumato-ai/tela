@@ -21,7 +21,7 @@ using test_gpu::DeviceBuf;
 
 std::uint64_t refiner_frame_seed(std::uint64_t seed, int frame_idx) {
   const std::string key = "astra-windowed-refiner-v1:" + std::to_string(seed) + ":" + std::to_string(frame_idx);
-  const auto digest = h3::Sha256::bytes(key.data(), key.size());
+  const auto digest = tela::Sha256::bytes(key.data(), key.size());
   std::uint64_t raw = 0;
   for (int i = 0; i < 8; ++i) raw |= static_cast<std::uint64_t>(digest[i]) << (8 * i);
   return raw & ((std::uint64_t{1} << 63) - 1u);
@@ -49,15 +49,15 @@ std::vector<float> pytorch_philox_cpu_oracle(std::size_t count, std::uint64_t se
 
   for (std::uint64_t idx = 0; idx < stride; ++idx) {
     uint4 ctr = make_uint4(0u, 0u, static_cast<std::uint32_t>(idx), static_cast<std::uint32_t>(idx >> 32));
-    h3::kernels::detail::philox_add_ctr(ctr, offset >> 2);
-    uint4 cur = h3::kernels::detail::philox4x32_10_eval(ctr, key);
+    tela::kernels::detail::philox_add_ctr(ctr, offset >> 2);
+    uint4 cur = tela::kernels::detail::philox4x32_10_eval(ctr, key);
     for (std::uint64_t linear = idx; linear < rounded; linear += step) {
       uint4 words = cur;
       const bool need_next = (phase != 0u) || (linear + step < rounded);
       uint4 nxt{};
       if (need_next) {
-        h3::kernels::detail::philox_add_ctr(ctr, 1u);
-        nxt = h3::kernels::detail::philox4x32_10_eval(ctr, key);
+        tela::kernels::detail::philox_add_ctr(ctr, 1u);
+        nxt = tela::kernels::detail::philox4x32_10_eval(ctr, key);
       }
       if (phase == 1u) words = make_uint4(cur.y, cur.z, cur.w, nxt.x);
       else if (phase == 2u) words = make_uint4(cur.z, cur.w, nxt.x, nxt.y);
@@ -81,7 +81,7 @@ int main() {
   return test_gpu::run("vidu_philox_parity", [] {
     test_gpu::VramScope vram;
 
-    const uint4 kat = h3::kernels::detail::philox4x32_10_eval(make_uint4(0u, 0u, 0u, 0u), make_uint2(0u, 0u));
+    const uint4 kat = tela::kernels::detail::philox4x32_10_eval(make_uint4(0u, 0u, 0u, 0u), make_uint2(0u, 0u));
     require(kat.x == 0x6627e8d5u && kat.y == 0xe169c58du && kat.z == 0xbc57ac4cu && kat.w == 0x9b00dbd8u,
             "Philox4x32-10 zero-key/counter KAT mismatch");
 
@@ -99,14 +99,14 @@ int main() {
 
     constexpr std::size_t k_frame_elems = std::size_t{48} * 64u * 64u;
     constexpr int k_frames = 3;
-    const std::uint64_t frame_grid = h3::kernels::philox_grid_x(k_frame_elems);
+    const std::uint64_t frame_grid = tela::kernels::philox_grid_x(k_frame_elems);
 
     {
       DeviceBuf<float> d_frames(k_frames * k_frame_elems);
     for (int f = 0; f < k_frames; ++f) {
       const std::uint64_t frame_seed = refiner_frame_seed(42ULL, f);
       require(frame_seed == k_expected_seeds[f], "Sha256 refiner frame seed mismatch");
-      h3::kernels::fill_normal_philox(d_frames.ptr + f * k_frame_elems, k_frame_elems, frame_seed, 0ULL, 0);
+      tela::kernels::fill_normal_philox(d_frames.ptr + f * k_frame_elems, k_frame_elems, frame_seed, 0ULL, 0);
     }
     CUDA_CHECK(cudaDeviceSynchronize());
     const auto all_frames = d_frames.download();
@@ -142,11 +142,11 @@ int main() {
     const std::size_t multi_count = std::size_t{k_frames} * k_frame_elems;
     DeviceBuf<float> d_multi(multi_count);
     for (std::uint64_t off : {0ULL, 4ULL, 1ULL, 3ULL, 12ULL}) {
-      h3::kernels::fill_normal_philox(d_multi.ptr, multi_count, 0x123456789ABCDEF0ULL, off, 0);
+      tela::kernels::fill_normal_philox(d_multi.ptr, multi_count, 0x123456789ABCDEF0ULL, off, 0);
       CUDA_CHECK(cudaDeviceSynchronize());
       const auto got = d_multi.download();
       const auto oracle =
-          pytorch_philox_cpu_oracle(multi_count, 0x123456789ABCDEF0ULL, off, h3::kernels::philox_grid_x(multi_count));
+          pytorch_philox_cpu_oracle(multi_count, 0x123456789ABCDEF0ULL, off, tela::kernels::philox_grid_x(multi_count));
       float max_abs = 0.0f;
       for (std::size_t i = 0; i < multi_count; ++i) max_abs = std::max(max_abs, std::fabs(got[i] - oracle[i]));
       require(max_abs <= 5e-6f, "fill_normal_philox multi-iter/offset parity failed");
@@ -154,17 +154,17 @@ int main() {
 
     for (std::size_t edge : {std::size_t{1}, std::size_t{7}, std::size_t{255}, std::size_t{257}, std::size_t{1025}}) {
       DeviceBuf<float> d_edge(edge);
-      h3::kernels::fill_normal_philox(d_edge.ptr, edge, 999ULL, 0ULL, 0);
+      tela::kernels::fill_normal_philox(d_edge.ptr, edge, 999ULL, 0ULL, 0);
       CUDA_CHECK(cudaDeviceSynchronize());
       const auto got = d_edge.download();
-      const auto oracle = pytorch_philox_cpu_oracle(edge, 999ULL, 0ULL, h3::kernels::philox_grid_x(edge));
+      const auto oracle = pytorch_philox_cpu_oracle(edge, 999ULL, 0ULL, tela::kernels::philox_grid_x(edge));
       for (std::size_t i = 0; i < edge; ++i) {
         require(std::fabs(got[i] - oracle[i]) <= 5e-6f, "fill_normal_philox edge count parity failed");
       }
     }
 
-    h3::kernels::fill_normal_philox(nullptr, 0, 0ULL, 0ULL, 0);
-      require(!check::error_of([] { h3::kernels::fill_normal_philox(nullptr, 16, 0ULL, 0ULL, 0); }).empty(),
+    tela::kernels::fill_normal_philox(nullptr, 0, 0ULL, 0ULL, 0);
+      require(!check::error_of([] { tela::kernels::fill_normal_philox(nullptr, 16, 0ULL, 0ULL, 0); }).empty(),
               "fill_normal_philox must reject null out for count > 0");
     }
     vram.check_clean("kernels_philox");

@@ -1,6 +1,6 @@
 #include "core/safetensors.h"
 #include "models/h3/request.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 
 #include "core/os.h"
 
@@ -17,7 +17,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 
 struct Options {
@@ -29,7 +29,7 @@ struct Options {
 };
 
 Options parse_args(int argc, char** argv) {
-  const char* usage = "usage: h3-validate --request r.safetensors --steps steps.safetensors --bar-step <rel L2> --bar-final <rel L2> "
+  const char* usage = "usage: tela-validate --request r.safetensors --steps steps.safetensors --bar-step <rel L2> --bar-final <rel L2> "
                       "[--option key=value ...] [--dense-steps n] [--save file] [--previous file]";
   Options options;
   for (int i = 1; i < argc; ++i) {
@@ -62,15 +62,15 @@ class Engine {
 
     pairs.push_back("quant=dit=int8");
     for (const std::string& option : options) pairs.push_back(option.c_str());
-    handle_ = h3_open(pairs.data(), int(pairs.size()));
-    if (!handle_) throw std::runtime_error(h3_error(nullptr));
+    handle_ = tela_open(pairs.data(), int(pairs.size()));
+    if (!handle_) throw std::runtime_error(tela_error(nullptr));
   }
-  ~Engine() { h3_close(handle_); }
+  ~Engine() { tela_close(handle_); }
   Engine(const Engine&) = delete;
 
   void set(const std::string& pair) {
     const char* text = pair.c_str();
-    if (h3_set(handle_, &text, 1)) throw std::runtime_error(h3_error(handle_));
+    if (tela_set(handle_, &text, 1)) throw std::runtime_error(tela_error(handle_));
   }
 
   struct Render {
@@ -78,16 +78,16 @@ class Engine {
     double sample_ms;
   };
   Render render(const fs::path& request) {
-    h3_inputs inputs{};
+    tela_inputs inputs{};
     const std::string path = request.string();
     inputs.request = path.c_str();
-    h3_outputs out{};
-    if (h3_render(handle_, &inputs, &out)) throw std::runtime_error(h3_error(handle_));
+    tela_outputs out{};
+    if (tela_render(handle_, &inputs, &out)) throw std::runtime_error(tela_error(handle_));
     return {{out.latent, out.latent + out.latent_floats}, out.sample_ms};
   }
 
  private:
-  h3_engine* handle_ = nullptr;
+  tela_engine* handle_ = nullptr;
 };
 
 std::vector<float> take(const Safetensors& file, const std::string& name, std::size_t floats) {
@@ -110,7 +110,7 @@ double rel_l2(const std::vector<float>& got, const std::vector<float>& want) {
 
 class Scratch {
  public:
-  Scratch() : path_(fs::temp_directory_path() / ("h3-validate-" + std::to_string(os::process_id()) + ".safetensors")) {}
+  Scratch() : path_(fs::temp_directory_path() / ("tela-validate-" + std::to_string(os::process_id()) + ".safetensors")) {}
   ~Scratch() { std::error_code ignored; fs::remove(path_, ignored); }
   const fs::path& path() const { return path_; }
 
@@ -185,10 +185,10 @@ int main(int argc, char** argv) {
       }
     }
     if (first_over.empty()) return 0;
-    std::fprintf(stderr, "h3-validate: first over the bar: %s\n", first_over.c_str());
+    std::fprintf(stderr, "tela-validate: first over the bar: %s\n", first_over.c_str());
     return 1;
   } catch (const std::exception& error) {
-    std::fprintf(stderr, "h3-validate: %s\n", error.what());
+    std::fprintf(stderr, "tela-validate: %s\n", error.what());
     return 2;
   }
 }

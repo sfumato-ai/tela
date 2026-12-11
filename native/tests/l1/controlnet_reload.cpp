@@ -1,7 +1,7 @@
 #include "test_gpu_utils.h"
 #include "controlnet_synth.h"
 #include "core/check.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 
 #include <cuda_runtime.h>
 
@@ -20,10 +20,10 @@ namespace {
 
 constexpr const char* k_controlnet = "model_patches/minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors";
 
-int set_opts(h3_engine* engine, std::initializer_list<std::string> kvs) {
+int set_opts(tela_engine* engine, std::initializer_list<std::string> kvs) {
   std::vector<const char*> ptrs;
   for (const std::string& kv : kvs) ptrs.push_back(kv.c_str());
-  return h3_set(engine, ptrs.data(), int(ptrs.size()));
+  return tela_set(engine, ptrs.data(), int(ptrs.size()));
 }
 
 std::size_t vram_used_bytes() {
@@ -32,12 +32,12 @@ std::size_t vram_used_bytes() {
   return total_b - free_b;
 }
 
-std::string render_error(h3_engine* engine, const fs::path& missing_request) {
+std::string render_error(tela_engine* engine, const fs::path& missing_request) {
   const std::string request = missing_request.string();
-  h3_inputs in{};
+  tela_inputs in{};
   in.request = request.c_str();
-  h3_outputs out{};
-  return h3_render(engine, &in, &out) ? std::string(h3_error(engine)) : std::string();
+  tela_outputs out{};
+  return tela_render(engine, &in, &out) ? std::string(tela_error(engine)) : std::string();
 }
 
 }  // namespace
@@ -57,16 +57,16 @@ int main() {
     const std::string opt_control = "control=" + control.string();
 
     const char* base_opts[] = {opt_ckpt.c_str(), "quant=dit=int8"};
-    h3_engine* engine = h3_open(base_opts, 2);
-    if (!engine) throw std::runtime_error(h3_error(nullptr));
+    tela_engine* engine = tela_open(base_opts, 2);
+    if (!engine) throw std::runtime_error(tela_error(nullptr));
     struct Guard {
-      h3_engine* e;
-      ~Guard() { h3_close(e); }
+      tela_engine* e;
+      ~Guard() { tela_close(e); }
     } guard{engine};
 
     const std::size_t base_vram = vram_used_bytes();
     check::require(set_opts(engine, {opt_net, opt_control}) == 0,
-                   std::string("loading ControlNet: ") + h3_error(engine));
+                   std::string("loading ControlNet: ") + tela_error(engine));
     const std::size_t loaded_vram = vram_used_bytes();
     const double added_mib = double(loaded_vram > base_vram ? loaded_vram - base_vram : 0) / (1024.0 * 1024.0);
     std::printf("ControlNet loaded: +%.1f MiB VRAM\n", added_mib);
@@ -75,7 +75,7 @@ int main() {
                    "a configured engine with a ControlNet must be ready");
 
     check::require(set_opts(engine, {"controlnet=off", "control=off"}) == 0,
-                   std::string("unloading ControlNet: ") + h3_error(engine));
+                   std::string("unloading ControlNet: ") + tela_error(engine));
     const std::size_t unloaded_vram = vram_used_bytes();
     const double leak_mib =
         double(unloaded_vram > base_vram ? unloaded_vram - base_vram : 0) / (1024.0 * 1024.0);
@@ -83,14 +83,14 @@ int main() {
     check::require(leak_mib <= 16.0, "unloading ControlNet via controlnet=off must free its VRAM heap cleanly");
 
     check::require(set_opts(engine, {opt_net, opt_control}) == 0,
-                   std::string("re-attaching ControlNet: ") + h3_error(engine));
+                   std::string("re-attaching ControlNet: ") + tela_error(engine));
     check::require(set_opts(engine, {"controlnet=" + broken.string()}) == 1,
-                   "a ControlNet that passes probe but fails to load must fail h3_set");
+                   "a ControlNet that passes probe but fails to load must fail tela_set");
     const std::string after_fail = render_error(engine, missing);
     check::require(after_fail.find("no weights loaded") != std::string::npos,
                    "after a failed ControlNet reload the engine must not render (got \"" + after_fail + "\")");
 
-    check::require(set_opts(engine, {opt_net}) == 0, std::string("reloading the good ControlNet: ") + h3_error(engine));
+    check::require(set_opts(engine, {opt_net}) == 0, std::string("reloading the good ControlNet: ") + tela_error(engine));
     check::require(render_error(engine, missing).find("no weights loaded") == std::string::npos,
                    "a successful ControlNet reload must make the engine ready again");
     std::printf("load/unload frees VRAM cleanly, failed reload clears readiness, good reload restores it\n");

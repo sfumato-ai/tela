@@ -1,4 +1,4 @@
-// The H3 engine's C API: raw inputs in, frames and sound out. The CLI (apps/tela) and any server call these functions.
+// The Tela engine's C API: raw inputs in, frames and sound out. The CLI (apps/tela) and any server call these functions.
 #pragma once
 
 #include <stddef.h>
@@ -9,35 +9,35 @@ extern "C" {
 #endif
 
 #ifdef _WIN32
-#  ifdef H3_BUILDING_SHARED
-#    define H3_API __declspec(dllexport)
-#  elif defined(H3_STATIC)
-#    define H3_API
+#  ifdef TELA_BUILDING_SHARED
+#    define TELA_API __declspec(dllexport)
+#  elif defined(TELA_STATIC)
+#    define TELA_API
 #  else
-#    define H3_API __declspec(dllimport)
+#    define TELA_API __declspec(dllimport)
 #  endif
 #else
 #  if defined(__GNUC__) || defined(__clang__)
-#    define H3_API __attribute__((visibility("default")))
+#    define TELA_API __attribute__((visibility("default")))
 #  else
-#    define H3_API
+#    define TELA_API
 #  endif
 #endif
 
-#define H3_VERSION "0.5.19"
-#define H3_ABI_VERSION 5u
+#define TELA_VERSION "0.5.19"
+#define TELA_ABI_VERSION 5u
 
-typedef struct h3_engine h3_engine;
+typedef struct tela_engine tela_engine;
 
 // One reference picture (<Picture 1..N>), RGB24 [height, width].
-typedef struct h3_picture {
+typedef struct tela_picture {
   const uint8_t* rgb;
   int width, height;
   double megapixels;
   uint64_t window_mask;
-} h3_picture;
+} tela_picture;
 
-typedef struct h3_video {
+typedef struct tela_video {
   const uint8_t* rgb;
   int frames, width, height;
   float fps;
@@ -45,12 +45,12 @@ typedef struct h3_video {
   const float* audio;
   int audio_samples, audio_rate, audio_channels;
   uint64_t window_mask;
-} h3_video;
+} tela_video;
 
-typedef struct h3_audio_ref {
+typedef struct tela_audio_ref {
   const float* pcm;
   int samples, rate, channels;
-} h3_audio_ref;
+} tela_audio_ref;
 
 // One render's raw inputs, decoded by the caller (the CLI decodes mp4/png/wav). Preparing them (drawing the guide,
 // building the sheet) is the caller's job, not the engine's.
@@ -66,17 +66,17 @@ typedef struct {
   int width, height, frames;  // output size; 0 = from the guide at the `megapixels` option, all guide frames
   uint64_t seed;
   const char* request;   // a captured DiT request (request.safetensors) replacing encode + pack; NULL = from the raw inputs
-  const struct h3_picture* sheets;  // optional multi-picture list (<Picture 1..N>); sheet_count == 0 uses sheet/sheet_width/sheet_height
+  const struct tela_picture* sheets;  // optional multi-picture list (<Picture 1..N>); sheet_count == 0 uses sheet/sheet_width/sheet_height
   int sheet_count;
   const char* prompt_neg;  // optional negative prompt for CFG (NULL = none)
   float cfg_scale;         // <= 1.0 disables CFG (default 0)
-  const struct h3_video* guides;
+  const struct tela_video* guides;
   int guide_count;
-  const struct h3_audio_ref* audio_refs;
+  const struct tela_audio_ref* audio_refs;
   int audio_ref_count;
-} h3_inputs;
+} tela_inputs;
 
-// Engine-owned until the next h3_render or h3_close.
+// Engine-owned until the next tela_render or tela_close.
 typedef struct {
   const uint8_t* frames;  // RGB24 [frame_count, height, width]
   int frame_count, width, height;
@@ -89,35 +89,35 @@ typedef struct {
   const double* step_ms;  // [steps]
   int steps;
   size_t peak_bytes;
-} h3_outputs;
+} tela_outputs;
 
-typedef struct h3_output_spec {
+typedef struct tela_output_spec {
   float fps;
   int latent_c;
   int latent_t;
   int latent_h;
   int latent_w;
   const char* family;
-} h3_output_spec;
+} tela_output_spec;
 
-// Live render stage events delivered to h3_set_progress() when registered.
-typedef enum h3_stage {
-  H3_STAGE_ENCODE_START = 0,
-  H3_STAGE_ENCODE_DONE = 1,
-  H3_STAGE_SAMPLE_START = 2,
-  H3_STAGE_BLOCK = 3,
-  H3_STAGE_STEP_X0 = 4,
-  H3_STAGE_DECODE_START = 5,
-  H3_STAGE_DECODE_DONE = 6,
-  H3_STAGE_DONE = 7,
-  H3_STAGE_CALIBRATE = 8
-} h3_stage;
+// Live render stage events delivered to tela_set_progress() when registered.
+typedef enum tela_stage {
+  TELA_STAGE_ENCODE_START = 0,
+  TELA_STAGE_ENCODE_DONE = 1,
+  TELA_STAGE_SAMPLE_START = 2,
+  TELA_STAGE_BLOCK = 3,
+  TELA_STAGE_STEP_X0 = 4,
+  TELA_STAGE_DECODE_START = 5,
+  TELA_STAGE_DECODE_DONE = 6,
+  TELA_STAGE_DONE = 7,
+  TELA_STAGE_CALIBRATE = 8
+} tela_stage;
 
 // Snapshot passed to the optional progress callback (valid only for the duration of the call).
-typedef struct h3_progress_event {
-  h3_stage stage;
+typedef struct tela_progress_event {
+  tela_stage stage;
   int step, steps;                 // 0-based step index and total steps
-  int block, blocks;               // 1-based completed blocks (H3_STAGE_BLOCK) and total blocks
+  int block, blocks;               // 1-based completed blocks (TELA_STAGE_BLOCK) and total blocks
   int frames, width, height;       // output frames and pixels
   int video_t, video_h, video_w;   // latent grid dimensions
   int packed_rows;                 // active DiT sequence rows M (for live TOPS)
@@ -131,58 +131,58 @@ typedef struct h3_progress_event {
   size_t stream_bytes;             // streamed weight bytes per step when resident_blocks < total_blocks
   double stage_ms;                 // elapsed ms for the completed stage / step
   double encode_ms, dit_ms, decode_ms;  // < 0 until the stage completes
-  const float* denoised;           // H3_STAGE_STEP_X0: planar [24, video_t, video_h, video_w] normalized float32
-  int is_device;                   // H3_STAGE_STEP_X0: 1 if denoised is on GPU, 0 if host
+  const float* denoised;           // TELA_STAGE_STEP_X0: planar [24, video_t, video_h, video_w] normalized float32
+  int is_device;                   // TELA_STAGE_STEP_X0: 1 if denoised is on GPU, 0 if host
   void* cuda_stream;               // active cudaStream_t
   const char* label;               // optional sub-stage / calibration cache key label
   const uint8_t* decoded_rgb;
   int decoded_w, decoded_h;
   int latent_channels;
   double step_tflops;
-} h3_progress_event;
+} tela_progress_event;
 
-typedef void (*h3_progress_fn)(void* ctx, const h3_progress_event* event);
+typedef void (*tela_progress_fn)(void* ctx, const tela_progress_event* event);
 
-// Reads "key=value" options (the CLI's --key value) and loads the weights. NULL on failure: see h3_error(NULL).
-H3_API h3_engine* h3_open(const char* const* options, int count);
+// Reads "key=value" options (the CLI's --key value) and loads the weights. NULL on failure: see tela_error(NULL).
+TELA_API tela_engine* tela_open(const char* const* options, int count);
 // Replaces options; the engine reloads what a change needs (checkpoint, fold LoRAs, weight format) and only updates the rest.
-H3_API int h3_set(h3_engine* engine, const char* const* options, int count);
-H3_API int h3_render(h3_engine* engine, const h3_inputs* inputs, h3_outputs* outputs);
-H3_API void h3_close(h3_engine* engine);
-// The last error of `engine`, or of this thread's last h3_open when NULL; "" when none.
-H3_API const char* h3_error(const h3_engine* engine);
-// sizeof(h3_inputs): a binding written in another language checks itself against it.
-H3_API size_t h3_inputs_bytes(void);
+TELA_API int tela_set(tela_engine* engine, const char* const* options, int count);
+TELA_API int tela_render(tela_engine* engine, const tela_inputs* inputs, tela_outputs* outputs);
+TELA_API void tela_close(tela_engine* engine);
+// The last error of `engine`, or of this thread's last tela_open when NULL; "" when none.
+TELA_API const char* tela_error(const tela_engine* engine);
+// sizeof(tela_inputs): a binding written in another language checks itself against it.
+TELA_API size_t tela_inputs_bytes(void);
 // Registers or clears (fn == NULL) an optional live progress/preview callback; zero overhead when NULL.
-H3_API void h3_set_progress(h3_engine* engine, h3_progress_fn fn, void* ctx);
-typedef enum h3_preview {
-  H3_PREVIEW_AUTO = 0,
-  H3_PREVIEW_ON = 1,
-  H3_PREVIEW_OFF = 2
-} h3_preview;
+TELA_API void tela_set_progress(tela_engine* engine, tela_progress_fn fn, void* ctx);
+typedef enum tela_preview {
+  TELA_PREVIEW_AUTO = 0,
+  TELA_PREVIEW_ON = 1,
+  TELA_PREVIEW_OFF = 2
+} tela_preview;
 
-// Returns the parsed preview option (H3_PREVIEW_AUTO, H3_PREVIEW_ON, or H3_PREVIEW_OFF).
-H3_API int h3_preview_mode(const h3_engine* engine);
+// Returns the parsed preview option (TELA_PREVIEW_AUTO, TELA_PREVIEW_ON, or TELA_PREVIEW_OFF).
+TELA_API int tela_preview_mode(const tela_engine* engine);
 
 // ABI v2 additive exports (self-contained W4A4 quantization, calibration progress, VRAM eviction).
-H3_API uint32_t h3_abi_version(void);
-H3_API size_t h3_outputs_bytes(void);
-H3_API size_t h3_picture_bytes(void);
-H3_API size_t h3_video_bytes(void);
-H3_API h3_engine* h3_open_ex(const char* const* options, int count, h3_progress_fn fn, void* ctx);
-H3_API int h3_free_vram(h3_engine* engine);
-H3_API int h3_quantize_checkpoint(const char* const* options, int count, const char* out_path,
-                                  h3_progress_fn fn, void* ctx);
-H3_API int h3_get_output_spec(const h3_engine* engine, h3_output_spec* spec);
-H3_API size_t h3_output_spec_bytes(void);
-H3_API size_t h3_progress_event_bytes(void);
-H3_API size_t h3_audio_ref_bytes(void);
-H3_API void h3_cancel(h3_engine* engine);
-// Returns 0 on success (1 if engine or data is NULL, populating h3_error(NULL)).
+TELA_API uint32_t tela_abi_version(void);
+TELA_API size_t tela_outputs_bytes(void);
+TELA_API size_t tela_picture_bytes(void);
+TELA_API size_t tela_video_bytes(void);
+TELA_API tela_engine* tela_open_ex(const char* const* options, int count, tela_progress_fn fn, void* ctx);
+TELA_API int tela_free_vram(tela_engine* engine);
+TELA_API int tela_quantize_checkpoint(const char* const* options, int count, const char* out_path,
+                                  tela_progress_fn fn, void* ctx);
+TELA_API int tela_get_output_spec(const tela_engine* engine, tela_output_spec* spec);
+TELA_API size_t tela_output_spec_bytes(void);
+TELA_API size_t tela_progress_event_bytes(void);
+TELA_API size_t tela_audio_ref_bytes(void);
+TELA_API void tela_cancel(tela_engine* engine);
+// Returns 0 on success (1 if engine or data is NULL, populating tela_error(NULL)).
 // Sets *data = NULL, *floats = 0, *ndim = 0 if the last render produced no audio latent.
 // Optional floats/shape/ndim pointers may be NULL. Audio latent is in canonical VAE-normalized
-// space (F32, engine-owned until next h3_render / h3_free_vram / h3_close).
-H3_API int h3_get_audio_latent(const h3_engine* engine, const float** data, size_t* floats, int shape[4], int* ndim);
+// space (F32, engine-owned until next tela_render / tela_free_vram / tela_close).
+TELA_API int tela_get_audio_latent(const tela_engine* engine, const float** data, size_t* floats, int shape[4], int* ndim);
 
 #ifdef __cplusplus
 }

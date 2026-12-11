@@ -5,7 +5,7 @@
 
 #include <cstdint>
 
-namespace h3::attn::window2d {
+namespace tela::attn::window2d {
 
 inline constexpr int k_max_planes = 8;
 

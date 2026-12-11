@@ -10,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::engine {
+namespace tela::engine {
 
 namespace palette {
 inline constexpr std::string_view smoke700 = "\x1b[38;2;57;52;49m";

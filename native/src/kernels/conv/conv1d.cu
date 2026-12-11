@@ -11,7 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::kernels {
+namespace tela::kernels {
 
 namespace {
 
@@ -193,7 +193,7 @@ transpose1d_kernel(Seq1d x, const float* __restrict__ weight, const float* __res
 }
 
 void zero_seq1d_halos(const Seq1d& seq, cudaStream_t stream) {
-  H3_CHECK(seq.data != nullptr && seq.rows >= 0 && seq.cols > 0 && seq.pad >= 0 && seq.streams > 0,
+  TELA_CHECK(seq.data != nullptr && seq.rows >= 0 && seq.cols > 0 && seq.pad >= 0 && seq.streams > 0,
              "zero_seq1d_halos: invalid Seq1d");
   if (seq.pad == 0) return;
   const std::size_t pad_bytes = std::size_t(seq.pad) * std::size_t(seq.cols) * sizeof(float);
@@ -204,9 +204,9 @@ void zero_seq1d_halos(const Seq1d& seq, cudaStream_t stream) {
 }
 
 void snake1d(const Seq1d& x, const float* alpha, const Seq1d& y, cudaStream_t stream) {
-  H3_CHECK(x.data != nullptr && alpha != nullptr && y.data != nullptr, "snake1d: null pointer");
-  H3_CHECK(x.rows > 0 && x.cols > 0 && x.streams > 0, "snake1d: invalid shape");
-  H3_CHECK(x.rows == y.rows && x.cols == y.cols && x.streams == y.streams, "snake1d: shape mismatch");
+  TELA_CHECK(x.data != nullptr && alpha != nullptr && y.data != nullptr, "snake1d: null pointer");
+  TELA_CHECK(x.rows > 0 && x.cols > 0 && x.streams > 0, "snake1d: invalid shape");
+  TELA_CHECK(x.rows == y.rows && x.cols == y.cols && x.streams == y.streams, "snake1d: shape mismatch");
   if ((x.cols & 3) == 0 && is_aligned16(x.at(0)) && is_aligned16(y.at(0)) && is_aligned16(alpha)) {
     const int vcols = x.cols >> 2;
     if (vcols > 0 && (k_block % vcols) == 0) {
@@ -226,7 +226,7 @@ void snake1d(const Seq1d& x, const float* alpha, const Seq1d& y, cudaStream_t st
 
 void tanh_f32(const float* x, float* y, std::size_t count, cudaStream_t stream) {
   if (count == 0) return;
-  H3_CHECK(x != nullptr && y != nullptr, "tanh_f32: null pointer");
+  TELA_CHECK(x != nullptr && y != nullptr, "tanh_f32: null pointer");
   if ((count & 3u) == 0u && is_aligned16(x) && is_aligned16(y)) {
     const std::size_t vecs = count >> 2;
     tanh_f32_vec4_kernel<<<blocks_for(vecs, k_block), k_block, 0, stream>>>(x, y, vecs);
@@ -238,8 +238,8 @@ void tanh_f32(const float* x, float* y, std::size_t count, cudaStream_t stream) 
 
 void group_norm_1d_f32(const float* x, const float* weight, const float* bias, int rows, int cols, int groups,
                        float eps, float* y, cudaStream_t stream) {
-  H3_CHECK(x != nullptr && y != nullptr, "group_norm_1d_f32: null pointer");
-  H3_CHECK(rows > 0 && cols > 0 && groups > 0 && (cols % groups) == 0 && eps >= 0.f,
+  TELA_CHECK(x != nullptr && y != nullptr, "group_norm_1d_f32: null pointer");
+  TELA_CHECK(rows > 0 && cols > 0 && groups > 0 && (cols % groups) == 0 && eps >= 0.f,
              "group_norm_1d_f32: invalid shape or eps");
   group_norm_1d_kernel<<<unsigned(groups), k_block, 0, stream>>>(x, weight, bias, rows, cols, groups, eps, y);
   CUDA_CHECK(cudaGetLastError());

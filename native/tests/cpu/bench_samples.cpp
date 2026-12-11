@@ -6,7 +6,7 @@
 #include <optional>
 #include <string>
 
-using namespace h3;
+using namespace tela;
 
 int main() {
   return check::run("bench_samples", [] {

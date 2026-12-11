@@ -21,7 +21,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::parse {
+namespace tela::parse {
 
 struct ValidationError : std::runtime_error {
   std::string param;
@@ -447,8 +447,8 @@ inline std::filesystem::path resolve_models_dir(const std::filesystem::path& exp
 inline std::filesystem::path default_cache_dir() {
   namespace fs = std::filesystem;
   if (const std::string env = os::env_var("TELA_CACHE"); !env.empty()) return path_from_utf8(env);
-  if (const fs::path home = os::home_dir(); !home.empty()) return home / ".cache" / "h3";
-  return fs::temp_directory_path() / "h3";
+  if (const fs::path home = os::home_dir(); !home.empty()) return home / ".cache" / "tela";
+  return fs::temp_directory_path() / "tela";
 }
 
 inline std::filesystem::path default_spill_dir() {

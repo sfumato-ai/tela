@@ -55,4 +55,4 @@ mingw32-make AWK=gawk $make_no_dep -j"$(nproc 2>/dev/null || echo 8)"
 mingw32-make AWK=gawk $make_no_dep install
 # CMake consumes a Windows-style path; convert the MSYS prefix so the hint is copy-pasteable.
 PREFIX_WIN="$(cygpath -m "$PREFIX" 2>/dev/null || echo "$PREFIX")"
-echo "codec gazer installed in $PREFIX: configure tela with -DH3_CODEC_GAZER_ROOT=$PREFIX_WIN"
+echo "codec gazer installed in $PREFIX: configure tela with -DTELA_CODEC_GAZER_ROOT=$PREFIX_WIN"

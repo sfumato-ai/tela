@@ -25,7 +25,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::vae {
+namespace tela::vae {
 namespace {
 
 constexpr int k_levels = 6;

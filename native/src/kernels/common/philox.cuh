@@ -9,7 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::kernels {
+namespace tela::kernels {
 
 namespace detail {
 
@@ -125,9 +125,9 @@ inline unsigned philox_grid_x(std::size_t count) {
 inline void fill_normal_philox(float* out, std::size_t count, std::uint64_t seed, std::uint64_t offset,
                                cudaStream_t stream) {
   if (count == 0) return;
-  H3_CHECK(out != nullptr, "fill_normal_philox: null out");
+  TELA_CHECK(out != nullptr, "fill_normal_philox: null out");
   detail::normal_philox_kernel<256><<<philox_grid_x(count), 256, 0, stream>>>(out, count, seed, offset);
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace h3::kernels
+}  // namespace tela::kernels

@@ -18,7 +18,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 
 inline constexpr std::string_view k_text_nvfp4_awq_file = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
 inline constexpr std::string_view k_text_nvfp4_file = "qwen3vl_32b_minimax_h3_nvfp4.safetensors";

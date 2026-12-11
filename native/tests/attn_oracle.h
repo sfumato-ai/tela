@@ -7,7 +7,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace h3::oracle {
+namespace tela::oracle {
 
 inline constexpr int head_dim = 128;
 
@@ -56,4 +56,4 @@ std::vector<double> exact(const T* q, const T* k, const T* v, int rows, double s
   return out;
 }
 
-}  // namespace h3::oracle
+}  // namespace tela::oracle

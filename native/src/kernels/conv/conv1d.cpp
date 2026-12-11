@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <string>
 
-namespace h3::kernels {
+namespace tela::kernels {
 
 namespace {
 
@@ -37,14 +37,14 @@ TransposePhase transpose_phase(int tap, int pad, int stride) noexcept {
 }
 
 void validate_seq_pair(const Seq1d& x, const float* weight, const Conv1dParams& p, const Seq1d& y, const char* op) {
-  H3_CHECK(x.data != nullptr && weight != nullptr && y.data != nullptr, std::string(op) + ": null tensor pointer");
-  H3_CHECK(x.rows > 0 && y.rows > 0 && x.streams > 0 && x.streams == y.streams, std::string(op) + ": invalid shape");
-  H3_CHECK(x.pad >= 0 && y.pad >= 0, std::string(op) + ": negative pad");
-  H3_CHECK(p.in_ch > 0 && p.out_ch > 0 && p.taps > 0 && p.stride >= 1 && p.dilation >= 1 && p.pad >= 0 &&
+  TELA_CHECK(x.data != nullptr && weight != nullptr && y.data != nullptr, std::string(op) + ": null tensor pointer");
+  TELA_CHECK(x.rows > 0 && y.rows > 0 && x.streams > 0 && x.streams == y.streams, std::string(op) + ": invalid shape");
+  TELA_CHECK(x.pad >= 0 && y.pad >= 0, std::string(op) + ": negative pad");
+  TELA_CHECK(p.in_ch > 0 && p.out_ch > 0 && p.taps > 0 && p.stride >= 1 && p.dilation >= 1 && p.pad >= 0 &&
                  p.groups >= 1,
              std::string(op) + ": invalid params");
-  H3_CHECK(x.cols == p.in_ch && y.cols == p.out_ch, std::string(op) + ": channel mismatch");
-  H3_CHECK(p.in_ch % p.groups == 0 && p.out_ch % p.groups == 0, std::string(op) + ": channels not divisible by groups");
+  TELA_CHECK(x.cols == p.in_ch && y.cols == p.out_ch, std::string(op) + ": channel mismatch");
+  TELA_CHECK(p.in_ch % p.groups == 0 && p.out_ch % p.groups == 0, std::string(op) + ": channels not divisible by groups");
 }
 
 }
@@ -94,7 +94,7 @@ void conv1d(const Seq1d& x, const float* weight, const float* bias, const Conv1d
 void conv_transpose1d(const Seq1d& x, const float* weight, const float* bias, const Conv1dParams& p, const Seq1d& y,
                       void* workspace, std::size_t workspace_bytes, cudaStream_t stream) {
   validate_seq_pair(x, weight, p, y, "conv_transpose1d");
-  H3_CHECK(p.groups == 1 && p.dilation == 1, "conv_transpose1d: only groups=1 and dilation=1 supported");
+  TELA_CHECK(p.groups == 1 && p.dilation == 1, "conv_transpose1d: only groups=1 and dilation=1 supported");
 
   int left_need = 0;
   int right_need = 0;
@@ -149,9 +149,9 @@ void conv_transpose1d(const Seq1d& x, const float* weight, const float* bias, co
 }
 
 void weight_norm_fold(const float* g, const float* v, int dim0, int dim1, int dim2, int norm_dim, float* out) {
-  H3_CHECK(g != nullptr && v != nullptr && out != nullptr, "weight_norm_fold: null pointer");
-  H3_CHECK(dim0 > 0 && dim1 > 0 && dim2 > 0, "weight_norm_fold: dims must be positive");
-  H3_CHECK(norm_dim >= 0 && norm_dim <= 2, "weight_norm_fold: norm_dim must be in [0, 2]");
+  TELA_CHECK(g != nullptr && v != nullptr && out != nullptr, "weight_norm_fold: null pointer");
+  TELA_CHECK(dim0 > 0 && dim1 > 0 && dim2 > 0, "weight_norm_fold: dims must be positive");
+  TELA_CHECK(norm_dim >= 0 && norm_dim <= 2, "weight_norm_fold: norm_dim must be in [0, 2]");
 
   const std::size_t dims[3] = {std::size_t(dim0), std::size_t(dim1), std::size_t(dim2)};
   std::size_t outer = 1;
@@ -179,8 +179,8 @@ void weight_norm_fold(const float* g, const float* v, int dim0, int dim1, int di
 }
 
 void pack_conv1d_weight(const float* src, float* dst, int out_ch, int in_per_group, int taps, bool transposed) {
-  H3_CHECK(src != nullptr && dst != nullptr, "pack_conv1d_weight: null pointer");
-  H3_CHECK(out_ch > 0 && in_per_group > 0 && taps > 0, "pack_conv1d_weight: dims must be positive");
+  TELA_CHECK(src != nullptr && dst != nullptr, "pack_conv1d_weight: null pointer");
+  TELA_CHECK(out_ch > 0 && in_per_group > 0 && taps > 0, "pack_conv1d_weight: dims must be positive");
   const std::size_t oc_n = std::size_t(out_ch);
   const std::size_t ic_n = std::size_t(in_per_group);
   const std::size_t t_n = std::size_t(taps);

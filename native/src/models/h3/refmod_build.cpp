@@ -24,7 +24,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::refmod {
+namespace tela::refmod {
 namespace {
 
 namespace fs = std::filesystem;
@@ -47,8 +47,8 @@ Item encode_source(const engine::RefModSource& src, const model::Options& opts, 
     const engine::Picture pic = engine::read_picture(src.path);
     const double mp = src.short_edge > 0 ? engine::ref_short_edge_megapixels(pic.width, pic.height, src.short_edge)
                                          : src.megapixels;
-    const h3_picture view{pic.rgb.data(), pic.width, pic.height, mp};
-    h3_inputs in{};
+    const tela_picture view{pic.rgb.data(), pic.width, pic.height, mp};
+    tela_inputs in{};
     in.sheet = view.rgb, in.sheet_width = view.width, in.sheet_height = view.height;
     in.sheets = &view, in.sheet_count = 1, in.frames = 1;
     engine::Sheet encoded = codecs.encode_sheets(in, engine::geometry(in, opts.pack), arena, stream).at(0);
@@ -56,8 +56,8 @@ Item encode_source(const engine::RefModSource& src, const model::Options& opts, 
   } else if (kind == Kind::video) {
     const engine::Clip clip =
         engine::read_clip(src.path, req.max_frames <= 0 ? 0 : engine::round_up_frames(req.max_frames));
-    const h3_video vid{clip.frames.data(), clip.count, clip.width, clip.height, 24.f, src.megapixels, nullptr, 0, 0, 0};
-    h3_inputs in{};
+    const tela_video vid{clip.frames.data(), clip.count, clip.width, clip.height, 24.f, src.megapixels, nullptr, 0, 0, 0};
+    tela_inputs in{};
     in.guides = &vid, in.guide_count = 1, in.frames = req.max_frames;
     engine::Guide encoded = codecs.encode_guides(in, engine::geometry(in, opts.pack), arena, stream).at(0);
     item.t = encoded.t, item.h = encoded.h, item.w = encoded.w, item.latent = std::move(encoded.latent), item.source = "video";

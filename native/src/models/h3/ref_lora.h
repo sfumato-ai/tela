@@ -15,7 +15,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 
 struct RefDims {
   int blocks = 0;

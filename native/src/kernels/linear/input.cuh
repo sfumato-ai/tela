@@ -6,7 +6,7 @@
 
 #include <cstddef>
 
-namespace h3::linear {
+namespace tela::linear {
 
 __device__ inline float swiglu(float gate, float up) { return gate / (1.f + __expf(-gate)) * up; }
 

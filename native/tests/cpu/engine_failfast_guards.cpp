@@ -20,7 +20,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-using namespace h3;
+using namespace tela;
 using check::require;
 
 namespace {
@@ -175,7 +175,7 @@ void test_windowed_attention_and_vram_invariants() {
 void test_geometry_and_cli_guards(const TempDir& tmp) {
   const std::uint8_t dummy[16]{};
 
-  h3_inputs gv{};
+  tela_inputs gv{};
   gv.guide = dummy, gv.guide_frames = 22, gv.guide_width = 128, gv.guide_height = 128, gv.guide_fps = 24.f, gv.frames = 1;
   expect("guide + frames=1", check::error_of([&] { (void)engine::geometry(gv, {}); }), "--frames >= 5");
 
@@ -191,7 +191,7 @@ void test_geometry_and_cli_guards(const TempDir& tmp) {
 
   engine::PackSettings ff_s;
   ff_s.is_facefix = true;
-  h3_inputs ff_in{};
+  tela_inputs ff_in{};
   ff_in.frames = 22, ff_in.width = 512, ff_in.height = 512;
   const engine::KeyframeInputs kf_f{.first = {dummy, 512, 512, 0.0}};
   const engine::KeyframeInputs kf_l{.last = {dummy, 512, 512, 0.0}};
@@ -205,7 +205,7 @@ void test_geometry_and_cli_guards(const TempDir& tmp) {
   (void)model::apply_head_defaults(non_pdd_img, model::StepHead{}, false);
   require(non_pdd_img.pack.is_image_model && non_pdd_img.pack.audio_mode == engine::AudioMode::none,
           "non-PDD !has_audio checkpoint marked image-only");
-  h3_inputs img_in{};
+  tela_inputs img_in{};
   img_in.frames = 22;
   expect("image-only frames>1", check::error_of([&] { (void)engine::geometry(img_in, non_pdd_img.pack); }), "--frames 1");
   img_in.frames = 0;
@@ -336,7 +336,7 @@ void test_canvas_audio_matrix() {
       {"silent video canvas explicit forced", AM::forced, true, false, false, 73, nullptr, 0, AM::forced, false},
   };
   for (const Case& tc : cases) {
-    h3_inputs eff{};
+    tela_inputs eff{};
     if (tc.has_audio) eff.audio = explicit_pcm.data(), eff.audio_samples = 48000, eff.audio_rate = 48000, eff.audio_channels = 2;
     if (tc.has_guide) eff.guide = dummy_rgb, eff.guide_frames = 22, eff.guide_width = 64, eff.guide_height = 64, eff.guide_fps = 24.f;
     engine::PackSettings pack;
@@ -350,9 +350,9 @@ void test_canvas_audio_matrix() {
     require((!buf.empty() && eff.audio == buf.data() && eff.audio_channels == 2) == tc.want_attached,
             std::string(tc.name) + ": canvas audio attachment mismatch");
   }
-  const h3_audio_ref ma3[3] = {
+  const tela_audio_ref ma3[3] = {
       {explicit_pcm.data(), 48000, 48000, 2}, {explicit_pcm.data(), 48000, 48000, 2}, {explicit_pcm.data(), 48000, 48000, 2}};
-  h3_inputs ma_eff{};
+  tela_inputs ma_eff{};
   ma_eff.audio_refs = ma3, ma_eff.audio_ref_count = 3;
   engine::PackSettings ma_pack;
   ma_pack.audio_mode = AM::forced;

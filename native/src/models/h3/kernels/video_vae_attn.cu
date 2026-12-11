@@ -8,10 +8,10 @@
 
 #include <cstddef>
 
-namespace h3::vae {
+namespace tela::vae {
 namespace {
 
-namespace ptx = h3::attn::ptx;
+namespace ptx = tela::attn::ptx;
 
 constexpr int k_attn_tile = 64;
 constexpr float k_log2_e = 1.4426950408889634f;
@@ -202,7 +202,7 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
     auto* vt_tile = reinterpret_cast<uint4*>(bufs.vt_q + vt_tile_base * k_attn_tile);
     l2::st16<l2::Evict::first>(vt_tile + tid, reinterpret_cast<const uint4*>(sm_out)[tid], pol);
   }
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 // The FP8 path accumulates in FP32, which needs two registers more than a 4-CTA
@@ -218,7 +218,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
   __shared__ __align__(128) std::uint8_t kv_smem[kStages * 2 * kTileBytes];
   __shared__ float vs_smem[IsFp8 ? 1 : kStages][IsFp8 ? 1 : k_dec_head_dim];
 
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   if constexpr (!IsFp8) {
@@ -479,7 +479,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
   const float out_scale = IsFp8 ? k_fp8_v_scale : 1.f;
   const float inv_l0 = l[0] > 0.f ? (out_scale / l[0]) : 0.f;
   const float inv_l1 = l[1] > 0.f ? (out_scale / l[1]) : 0.f;
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 
   if constexpr (OutputBf16) {
     const int r_segs[2] = {r0_seg, r1_seg};
@@ -521,9 +521,9 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
           const float4 a4 = *reinterpret_cast<const float4*>(&epi_w[r_loc * 68 + l8 * 8]);
           const float4 b4 = *reinterpret_cast<const float4*>(&epi_w[r_loc * 68 + l8 * 8 + 4]);
           float v[8] = {a4.x, a4.y, a4.z, a4.w, b4.x, b4.y, b4.z, b4.w};
-          h3::linear::int4::detail::walsh_hadamard<64>(v, l8);
+          tela::linear::int4::detail::walsh_hadamard<64>(v, l8);
           __half sh;
-          const std::uint32_t packed = h3::linear::int4::detail::quantize_group_pack<64>(v, 1.0f, sh);
+          const std::uint32_t packed = tela::linear::int4::detail::quantize_group_pack<64>(v, 1.0f, sh);
           const int g_row = b * S + r_seg;
           l2::store_u32_cs(q_out + std::size_t(g_row) * (k_dec_dim / 2) + h * 32 + l8 * 4, packed);
           if (l8 == 0) s_out[std::size_t(h) * s_out_stride + g_row] = sh;

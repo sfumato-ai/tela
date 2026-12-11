@@ -9,7 +9,7 @@
 #include <memory>
 #include <vector>
 
-namespace h3::vae {
+namespace tela::vae {
 
 class ImageDecoder {
  public:

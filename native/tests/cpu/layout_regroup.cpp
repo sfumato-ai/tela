@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 using layout::Kind;
 using layout::Segment;
 

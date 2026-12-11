@@ -11,12 +11,12 @@
      (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000)) &&        \
     defined(__CUDACC_VER_MAJOR__) &&                                                              \
     (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
-#define H3_HAS_BLACKWELL_FP8_BF16_CVT 1
+#define TELA_HAS_BLACKWELL_FP8_BF16_CVT 1
 #else
-#define H3_HAS_BLACKWELL_FP8_BF16_CVT 0
+#define TELA_HAS_BLACKWELL_FP8_BF16_CVT 0
 #endif
 
-namespace h3::kernels::fp8x {
+namespace tela::kernels::fp8x {
 
 __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t u) {
 #if __CUDA_ARCH__ >= 890
@@ -34,7 +34,7 @@ __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t u) {
 }
 
 __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
-#if H3_HAS_BLACKWELL_FP8_BF16_CVT
+#if TELA_HAS_BLACKWELL_FP8_BF16_CVT
     uint32_t r;
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(static_cast<unsigned short>(u)));
     return r;
@@ -101,4 +101,4 @@ __device__ __forceinline__ float e4m3_round(float x) {
         __nv_cvt_fp8_to_halfraw(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3), __NV_E4M3)));
 }
 
-}  // namespace h3::kernels::fp8x
+}  // namespace tela::kernels::fp8x

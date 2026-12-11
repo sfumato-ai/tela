@@ -15,7 +15,7 @@
 #include <span>
 #include <type_traits>
 
-namespace h3::nn {
+namespace tela::nn {
 
 struct LinearHooks {
   int tap_slot = 0;

@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 
 enum class Sampler : std::uint8_t {
   lcm,

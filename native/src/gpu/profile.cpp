@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <type_traits>
 
-namespace h3::gpu {
+namespace tela::gpu {
 namespace {
 
 std::string_view label(linear::Format format) { return parse::name_of(linear::format_names, format); }

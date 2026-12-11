@@ -16,7 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::linear::nvfp4::detail {
+namespace tela::linear::nvfp4::detail {
 namespace {
 
 using int4::detail::rcp_approx;

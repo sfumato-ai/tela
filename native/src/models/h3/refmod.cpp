@@ -14,7 +14,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace h3::refmod {
+namespace tela::refmod {
 namespace {
 
 namespace fs = std::filesystem;

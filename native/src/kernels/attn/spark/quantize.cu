@@ -6,7 +6,7 @@
 
 #include <algorithm>
 
-namespace h3::attn::spark {
+namespace tela::attn::spark {
 namespace {
 
 constexpr int threads = head_dim;
@@ -18,7 +18,7 @@ __global__ void __launch_bounds__(gather_threads)
     reduce_kv(const Source src, float* pool_mean, float* v_scale, int rows, int padded,
               const std::int32_t* key_permutation, const std::int32_t* order, int video_tokens) {
   const int h = blockIdx.x, n = blockIdx.y, tid = threadIdx.x;
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
   const int t0 = n * tile, len = min(tile, rows - t0);
   if constexpr (!is_qkv) {
     if (tid >= head_dim) return;
@@ -66,7 +66,7 @@ __global__ void __launch_bounds__(gather_threads)
         atomicMax(reinterpret_cast<unsigned int*>(&v_scale[h * head_dim + tid]), __float_as_uint(peak));
     }
   }
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 template <bool is_qkv>
@@ -106,25 +106,25 @@ __global__ void __launch_bounds__(gather_threads)
   }
   __syncthreads();
   store_tile_centroid(staged, scratch, len, tid, h, qb, gridDim.y, padded, b);
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 __global__ void reduce_pool_and_anchor(const float* pool_mean, const float* centroid_mean, float* k_mean, float* v_scale,
                                        float* anchor, int tiles, int video_tokens, int padded) {
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
   const int h = blockIdx.x, d = threadIdx.x;
   float ksum = 0.f;
   for (int n = 0; n < tiles; ++n) ksum += pool_mean[(std::size_t(h) * padded + n) * head_dim + d];
   k_mean[h * head_dim + d] = ksum / static_cast<float>(tiles);
   v_scale[h * head_dim + d] = fmaxf(v_scale[h * head_dim + d] / 127.0f, 1e-8f);
   reduce_anchor(centroid_mean, anchor, h, d, video_tokens, padded);
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 __global__ void quantize_pool(const float* pool_mean, const float* k_mean, std::int8_t* pool_k, float* pool_scale, int tiles,
                               int padded) {
   __shared__ float scratch[head_dim];
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
   const int n = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
   const std::size_t o = (std::size_t(h) * padded + n) * head_dim + d;
   const bool is_live = n < tiles;
@@ -132,7 +132,7 @@ __global__ void quantize_pool(const float* pool_mean, const float* k_mean, std::
   const float scale = fmaxf(max_of_block(fabsf(x), scratch) / 127.0f, 1e-12f);
   if (d == 0) pool_scale[std::size_t(h) * padded + n] = is_live ? scale : 0.f;
   pool_k[(std::size_t(h) * padded + n) * head_dim + permute_dim(d)] = is_live ? to_int8(x, 1.f / scale) : std::int8_t(0);
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 template <bool is_qkv>
@@ -143,7 +143,7 @@ __global__ void __launch_bounds__(gather_threads)
   __shared__ __align__(16) __nv_bfloat16 staged[tile * head_dim];
   __shared__ float v_peak[4][head_dim];
   __shared__ __align__(16) float scratch[head_dim];
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
 
   const int h = blockIdx.x, qb = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -217,11 +217,11 @@ __global__ void __launch_bounds__(gather_threads)
   if (do_k) reduce_warp8_to_pool(v_peak, ksum, warp, lane, tid, len, h, qb, k_stride, padded, b.pool_mean);
 
   store_tile_centroid(staged, scratch, len, tid, h, qb, tiles, padded, b);
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 __global__ void reduce_anchor_kmean_vscale(Buffers b, int tiles, int video_tokens, int padded, int n_samples) {
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
   const int h = blockIdx.x, d = threadIdx.x;
   float ksum = 0.f;
   for (int s = 0; s < n_samples; ++s) ksum += b.pool_mean[(std::size_t(h) * padded + s) * head_dim + d];
@@ -229,7 +229,7 @@ __global__ void reduce_anchor_kmean_vscale(Buffers b, int tiles, int video_token
   b.v_scale[h * head_dim + d] = fmaxf(b.v_scale[h * head_dim + d] / 127.0f, 1e-8f);
   reduce_anchor(b.centroid_mean, b.anchor, h, d, video_tokens, padded);
   zero_pool_pad(b, h, d, tiles, padded);
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 }

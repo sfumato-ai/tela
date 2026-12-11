@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::engine {
+namespace tela::engine {
 namespace {
 
 using parse::ascii_lower;
@@ -153,8 +153,8 @@ std::vector<std::filesystem::path> preset_search_dirs(const std::filesystem::pat
   }
   dirs.emplace_back("native/presets");
   dirs.emplace_back("presets");
-#ifdef H3_ASSETS_DIR
-  dirs.push_back(parse::path_from_utf8(H3_ASSETS_DIR) / "../presets");
+#ifdef TELA_ASSETS_DIR
+  dirs.push_back(parse::path_from_utf8(TELA_ASSETS_DIR) / "../presets");
 #endif
   return dirs;
 }

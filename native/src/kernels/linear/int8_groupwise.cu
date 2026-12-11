@@ -12,7 +12,7 @@
 #include <limits>
 #include <string>
 
-namespace h3::linear::int8_groupwise {
+namespace tela::linear::int8_groupwise {
 namespace {
 
 constexpr std::size_t k_align_bytes = 256;
@@ -38,7 +38,7 @@ __device__ __forceinline__ void load_bf16x8(const __nv_bfloat16* ptr, bool align
     asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w)
                  : "l"(ptr));
-    h3::kernels::unpack_bf16x8(raw, out);
+    tela::kernels::unpack_bf16x8(raw, out);
   } else {
 #pragma unroll
     for (int i = 0; i < 8; ++i) out[i] = __bfloat162float(ptr[i]);
@@ -79,7 +79,7 @@ __device__ __forceinline__ void finish_quant_subwarp(const float (&v)[8], bool a
   const float inv_scale = __frcp_rn(scale);
   const std::uint32_t lo = quant_pack_inv_i8x4(v[0], v[1], v[2], v[3], scale, inv_scale);
   const std::uint32_t hi = quant_pack_inv_i8x4(v[4], v[5], v[6], v[7], scale, inv_scale);
-  h3::l2::store_u32x2_cs(codes_dst, make_uint2(lo, hi));
+  tela::l2::store_u32x2_cs(codes_dst, make_uint2(lo, hi));
   if (sub_lane == 0) {
     asm volatile("st.global.cs.f32 [%0], %1;" :: "l"(scale_dst), "f"(scale) : "memory");
   }
@@ -180,7 +180,7 @@ __device__ __forceinline__ void store_epilogue_smem(__nv_bfloat16* epi, const fl
   }
   __syncthreads();
 
-  const bool vec8_ok = ((n & 7) == 0) && h3::kernels::is_aligned16(y_ptr);
+  const bool vec8_ok = ((n & 7) == 0) && tela::kernels::is_aligned16(y_ptr);
   if (vec8_ok) {
     constexpr int k_vecs = (k_bm * k_bn) / 8;
     constexpr int k_cvecs = k_bn / 8;
@@ -192,7 +192,7 @@ __device__ __forceinline__ void store_epilogue_smem(__nv_bfloat16* epi, const fl
       const int gn = n_cta + c;
       if (gm < m && gn < n) {
         const float4 vo = *reinterpret_cast<const float4*>(epi + r * k_ld + c);
-        h3::l2::store_f32x4_cs(reinterpret_cast<float*>(y_ptr + static_cast<std::size_t>(gm) * n + gn), vo);
+        tela::l2::store_f32x4_cs(reinterpret_cast<float*>(y_ptr + static_cast<std::size_t>(gm) * n + gn), vo);
       }
     }
   } else {
@@ -233,7 +233,7 @@ __device__ __forceinline__ void load_scale_chunk(std::uint32_t sm_base, const fl
       const bool ok = (gr < row_limit) && (gc < groups);
       const float* src = ok ? (g_scales + static_cast<std::size_t>(gr) * groups + gc) : g_scales;
       const std::uint32_t dst = sm_base + static_cast<std::uint32_t>((r * k_gstride + c) * 4);
-      h3::kernels::cp_async16(dst, src, ok ? 16 : 0);
+      tela::kernels::cp_async16(dst, src, ok ? 16 : 0);
     }
   } else {
     const int r0 = tid >> 3;
@@ -247,7 +247,7 @@ __device__ __forceinline__ void load_scale_chunk(std::uint32_t sm_base, const fl
         const bool ok = (gr < row_limit) && (gc < groups);
         const float* src = ok ? (g_scales + static_cast<std::size_t>(gr) * groups + gc) : g_scales;
         const std::uint32_t dst = sm_base + static_cast<std::uint32_t>((r * k_gstride + c) * 4);
-        h3::kernels::cp_async4(dst, src, ok ? 4 : 0);
+        tela::kernels::cp_async4(dst, src, ok ? 4 : 0);
       }
     }
   }
@@ -289,8 +289,8 @@ grouped_gemm_k64_kernel(const std::int8_t* __restrict__ a_ptr, const float* __re
   const int g_lane = lane >> 2;
   const int t_lane = lane & 3;
 
-  const std::uint32_t a_base_u = h3::kernels::smem_addr(sm.main.a[0]);
-  const std::uint32_t b_base_u = h3::kernels::smem_addr(sm.main.b[0]);
+  const std::uint32_t a_base_u = tela::kernels::smem_addr(sm.main.a[0]);
+  const std::uint32_t b_base_u = tela::kernels::smem_addr(sm.main.b[0]);
   const std::uint32_t a_off0 = static_cast<std::uint32_t>(swizzle_k64(m_warp + (lane & 15), lane >> 4));
   const std::uint32_t b_off0 =
       static_cast<std::uint32_t>(swizzle_k64(n_warp + ((lane >> 4) << 3) + (lane & 7), (lane >> 3) & 1));
@@ -318,8 +318,8 @@ grouped_gemm_k64_kernel(const std::int8_t* __restrict__ a_ptr, const float* __re
     gb[i] = b_ok[i] ? (b_ptr + static_cast<std::size_t>(gn) * k + ld_c * 16) : b_ptr;
   }
 
-  const std::uint32_t sa_sm_base = h3::kernels::smem_addr(&sm.main.sa[0][0][0]);
-  const std::uint32_t sb_sm_base = h3::kernels::smem_addr(&sm.main.sb[0][0][0]);
+  const std::uint32_t sa_sm_base = tela::kernels::smem_addr(&sm.main.sa[0][0][0]);
+  const std::uint32_t sb_sm_base = tela::kernels::smem_addr(&sm.main.sb[0][0][0]);
   const int total_stages = groups * k_subs;
 
   auto load_stage = [&](int st, int buf) {
@@ -329,11 +329,11 @@ grouped_gemm_k64_kernel(const std::int8_t* __restrict__ a_ptr, const float* __re
     const std::uint32_t bd = b_base_u + static_cast<std::uint32_t>(buf * k_bn * 64);
 #pragma unroll
     for (int i = 0; i < k_a_iters; ++i) {
-      h3::kernels::cp_async16(ad + s_ld[i], a_ok[i] ? (ga[i] + ko) : a_ptr, (ok && a_ok[i]) ? 16 : 0);
+      tela::kernels::cp_async16(ad + s_ld[i], a_ok[i] ? (ga[i] + ko) : a_ptr, (ok && a_ok[i]) ? 16 : 0);
     }
 #pragma unroll
     for (int i = 0; i < k_b_iters; ++i) {
-      h3::kernels::cp_async16(bd + s_ld[i], b_ok[i] ? (gb[i] + ko) : b_ptr, (ok && b_ok[i]) ? 16 : 0);
+      tela::kernels::cp_async16(bd + s_ld[i], b_ok[i] ? (gb[i] + ko) : b_ptr, (ok && b_ok[i]) ? 16 : 0);
     }
   };
   auto load_scales = [&](int g_base, int sbuf) {
@@ -355,21 +355,21 @@ grouped_gemm_k64_kernel(const std::int8_t* __restrict__ a_ptr, const float* __re
 
   load_scales(0, 0);
   load_stage(0, 0);
-  h3::kernels::cp_async_commit();
+  tela::kernels::cp_async_commit();
 #pragma unroll
   for (int p = 1; p < k_stages - 1; ++p) {
     load_stage(p, p);
-    h3::kernels::cp_async_commit();
+    tela::kernels::cp_async_commit();
   }
-  h3::kernels::cp_async_wait<k_stages - 2>();
+  tela::kernels::cp_async_wait<k_stages - 2>();
   __syncthreads();
 
   std::uint32_t fa[2][k_wm][4];
   std::uint32_t fb[2][k_wn2][4];
 #pragma unroll
-  for (int mi = 0; mi < k_wm; ++mi) h3::kernels::ldmatrix_x4(fa[0][mi], a_base_u + a_off0 + mi * 1024);
+  for (int mi = 0; mi < k_wm; ++mi) tela::kernels::ldmatrix_x4(fa[0][mi], a_base_u + a_off0 + mi * 1024);
 #pragma unroll
-  for (int ni2 = 0; ni2 < k_wn2; ++ni2) h3::kernels::ldmatrix_x4(fb[0][ni2], b_base_u + b_off0 + ni2 * 1024);
+  for (int ni2 = 0; ni2 < k_wn2; ++ni2) tela::kernels::ldmatrix_x4(fb[0][ni2], b_base_u + b_off0 + ni2 * 1024);
 
   int cur = 0;
   int iss = k_stages - 1;
@@ -388,12 +388,12 @@ grouped_gemm_k64_kernel(const std::int8_t* __restrict__ a_ptr, const float* __re
       const std::uint32_t bs = b_base_u + static_cast<std::uint32_t>(cur * k_bn * 64);
 
       load_stage(st + k_stages - 1, iss);
-      h3::kernels::cp_async_commit();
+      tela::kernels::cp_async_commit();
 
 #pragma unroll
-      for (int mi = 0; mi < k_wm; ++mi) h3::kernels::ldmatrix_x4(fa[1][mi], as + (a_off0 ^ 32u) + mi * 1024);
+      for (int mi = 0; mi < k_wm; ++mi) tela::kernels::ldmatrix_x4(fa[1][mi], as + (a_off0 ^ 32u) + mi * 1024);
 #pragma unroll
-      for (int ni2 = 0; ni2 < k_wn2; ++ni2) h3::kernels::ldmatrix_x4(fb[1][ni2], bs + (b_off0 ^ 32u) + ni2 * 1024);
+      for (int ni2 = 0; ni2 < k_wn2; ++ni2) tela::kernels::ldmatrix_x4(fb[1][ni2], bs + (b_off0 ^ 32u) + ni2 * 1024);
 
 #pragma unroll
       for (int mi = 0; mi < k_wm; ++mi) {
@@ -404,15 +404,15 @@ grouped_gemm_k64_kernel(const std::int8_t* __restrict__ a_ptr, const float* __re
             mma_m16n8k32_s8_zero(dot[mi][2 * ni2], fa[0][mi], fb[0][ni2][0], fb[0][ni2][1]);
             mma_m16n8k32_s8_zero(dot[mi][2 * ni2 + 1], fa[0][mi], fb[0][ni2][2], fb[0][ni2][3]);
           } else {
-            h3::kernels::mma_m16n8k32_s8(dot[mi][2 * ni2], fa[0][mi], fb[0][ni2][0], fb[0][ni2][1]);
-            h3::kernels::mma_m16n8k32_s8(dot[mi][2 * ni2 + 1], fa[0][mi], fb[0][ni2][2], fb[0][ni2][3]);
+            tela::kernels::mma_m16n8k32_s8(dot[mi][2 * ni2], fa[0][mi], fb[0][ni2][0], fb[0][ni2][1]);
+            tela::kernels::mma_m16n8k32_s8(dot[mi][2 * ni2 + 1], fa[0][mi], fb[0][ni2][2], fb[0][ni2][3]);
           }
         }
       }
 
       // Prevents ptxas from hoisting DEPBAR.LE above kk=0 IMMAs.
       asm volatile("" :: "r"(dot[k_wm - 1][0][0]) : "memory");
-      h3::kernels::cp_async_wait<k_stages - 2>();
+      tela::kernels::cp_async_wait<k_stages - 2>();
       __syncthreads();
 
       if (s == 0 && g_in == 0 && grp + k_gchunk < groups) load_scales(grp + k_gchunk, sbuf ^ 1);
@@ -420,9 +420,9 @@ grouped_gemm_k64_kernel(const std::int8_t* __restrict__ a_ptr, const float* __re
       const std::uint32_t as_n = a_base_u + static_cast<std::uint32_t>(nxt * k_bm * 64);
       const std::uint32_t bs_n = b_base_u + static_cast<std::uint32_t>(nxt * k_bn * 64);
 #pragma unroll
-      for (int mi = 0; mi < k_wm; ++mi) h3::kernels::ldmatrix_x4(fa[0][mi], as_n + a_off0 + mi * 1024);
+      for (int mi = 0; mi < k_wm; ++mi) tela::kernels::ldmatrix_x4(fa[0][mi], as_n + a_off0 + mi * 1024);
 #pragma unroll
-      for (int ni2 = 0; ni2 < k_wn2; ++ni2) h3::kernels::ldmatrix_x4(fb[0][ni2], bs_n + b_off0 + ni2 * 1024);
+      for (int ni2 = 0; ni2 < k_wn2; ++ni2) tela::kernels::ldmatrix_x4(fb[0][ni2], bs_n + b_off0 + ni2 * 1024);
 
       float ws0[k_wn];
       float ws1[k_wn];
@@ -440,8 +440,8 @@ grouped_gemm_k64_kernel(const std::int8_t* __restrict__ a_ptr, const float* __re
 #pragma unroll
         for (int ni2_i = 0; ni2_i < k_wn2; ++ni2_i) {
           const int ni2 = (mi & 1) ? (k_wn2 - 1 - ni2_i) : ni2_i;
-          h3::kernels::mma_m16n8k32_s8(dot[mi][2 * ni2], fa[1][mi], fb[1][ni2][0], fb[1][ni2][1]);
-          h3::kernels::mma_m16n8k32_s8(dot[mi][2 * ni2 + 1], fa[1][mi], fb[1][ni2][2], fb[1][ni2][3]);
+          tela::kernels::mma_m16n8k32_s8(dot[mi][2 * ni2], fa[1][mi], fb[1][ni2][0], fb[1][ni2][1]);
+          tela::kernels::mma_m16n8k32_s8(dot[mi][2 * ni2 + 1], fa[1][mi], fb[1][ni2][2], fb[1][ni2][3]);
         }
         if (s == k_subs - 1 && mi > 0) {
           const int pm = mi - 1;
@@ -476,7 +476,7 @@ grouped_gemm_k64_kernel(const std::int8_t* __restrict__ a_ptr, const float* __re
     }
   }
 
-  h3::kernels::cp_async_wait<0>();
+  tela::kernels::cp_async_wait<0>();
   __syncthreads();
   store_epilogue_smem<k_bm, k_bn, k_wm, k_wn>(sm.epi, acc, y_ptr, m, n, m_cta, n_cta, m_warp, n_warp, tid, g_lane,
                                               t_lane);
@@ -509,7 +509,7 @@ grouped_gemm_16x64_kernel(const std::int8_t* __restrict__ a_ptr, const float* __
       const int gm = m_cta + r;
       const bool ok = gm < m;
       const std::int8_t* src = ok ? (a_ptr + static_cast<std::size_t>(gm) * k + k_base + c * 16) : a_ptr;
-      h3::kernels::cp_async16(smem_a[buf] + swizzle_k64(r, c), src, ok ? 16 : 0);
+      tela::kernels::cp_async16(smem_a[buf] + swizzle_k64(r, c), src, ok ? 16 : 0);
     }
 #pragma unroll
     for (int i = tid; i < k_bn * 4; i += k_threads) {
@@ -518,14 +518,14 @@ grouped_gemm_16x64_kernel(const std::int8_t* __restrict__ a_ptr, const float* __
       const int gn = n_cta + r;
       const bool ok = gn < n;
       const std::int8_t* src = ok ? (b_ptr + static_cast<std::size_t>(gn) * k + k_base + c * 16) : b_ptr;
-      h3::kernels::cp_async16(smem_b[buf] + swizzle_k64(r, c), src, ok ? 16 : 0);
+      tela::kernels::cp_async16(smem_b[buf] + swizzle_k64(r, c), src, ok ? 16 : 0);
     }
   };
 
   float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
   const int total_stages = groups * k_subs;
   load_stage(0, 0);
-  h3::kernels::cp_async_commit();
+  tela::kernels::cp_async_commit();
 
   const int g_lane = lane >> 2;
   const int t_lane = lane & 3;
@@ -539,10 +539,10 @@ grouped_gemm_16x64_kernel(const std::int8_t* __restrict__ a_ptr, const float* __
       const int nxt = cur ^ 1;
       if (st + 1 < total_stages) {
         load_stage(st + 1, nxt);
-        h3::kernels::cp_async_commit();
-        h3::kernels::cp_async_wait<1>();
+        tela::kernels::cp_async_commit();
+        tela::kernels::cp_async_wait<1>();
       } else {
-        h3::kernels::cp_async_wait<0>();
+        tela::kernels::cp_async_wait<0>();
       }
       __syncthreads();
 
@@ -550,16 +550,16 @@ grouped_gemm_16x64_kernel(const std::int8_t* __restrict__ a_ptr, const float* __
       for (int kk = 0; kk < 2; ++kk) {
         const int k_chunk = kk * 2;
         std::uint32_t a_frag[4];
-        h3::kernels::ldmatrix_x4(a_frag, smem_a[cur] + swizzle_k64(lane & 15, k_chunk + (lane >> 4)));
+        tela::kernels::ldmatrix_x4(a_frag, smem_a[cur] + swizzle_k64(lane & 15, k_chunk + (lane >> 4)));
         const int b_row = n_warp + ((lane >> 4) << 3) + (lane & 7);
         std::uint32_t b_frag[4];
-        h3::kernels::ldmatrix_x4(b_frag, smem_b[cur] + swizzle_k64(b_row, k_chunk + ((lane >> 3) & 1)));
+        tela::kernels::ldmatrix_x4(b_frag, smem_b[cur] + swizzle_k64(b_row, k_chunk + ((lane >> 3) & 1)));
         if (s == 0 && kk == 0) {
           mma_m16n8k32_s8_zero(dot[0], a_frag, b_frag[0], b_frag[1]);
           mma_m16n8k32_s8_zero(dot[1], a_frag, b_frag[2], b_frag[3]);
         } else {
-          h3::kernels::mma_m16n8k32_s8(dot[0], a_frag, b_frag[0], b_frag[1]);
-          h3::kernels::mma_m16n8k32_s8(dot[1], a_frag, b_frag[2], b_frag[3]);
+          tela::kernels::mma_m16n8k32_s8(dot[0], a_frag, b_frag[0], b_frag[1]);
+          tela::kernels::mma_m16n8k32_s8(dot[1], a_frag, b_frag[2], b_frag[3]);
         }
       }
       if (st + 1 < total_stages) __syncthreads();
@@ -604,9 +604,9 @@ grouped_gemm_16x64_kernel(const std::int8_t* __restrict__ a_ptr, const float* __
 }
 
 void validate_group_dims(int rows, int cols, int group_size, const char* caller) {
-  H3_CHECK(rows >= 0 && cols >= 0, std::string(caller) + ": negative rows or cols");
-  H3_CHECK(group_size == 64 || group_size == 128, std::string(caller) + ": group_size must be 64 or 128");
-  H3_CHECK(cols % group_size == 0, std::string(caller) + ": cols must be divisible by group_size");
+  TELA_CHECK(rows >= 0 && cols >= 0, std::string(caller) + ": negative rows or cols");
+  TELA_CHECK(group_size == 64 || group_size == 128, std::string(caller) + ": group_size must be 64 or 128");
+  TELA_CHECK(cols % group_size == 0, std::string(caller) + ": cols must be divisible by group_size");
 }
 
 template <int k_group, bool k_swiglu>
@@ -617,28 +617,28 @@ Coded launch_quant(const __nv_bfloat16* x, int rows, int cols, void* mem, cudaSt
   out.group_size = k_group;
   if (rows == 0 || cols == 0) return out;
 
-  H3_CHECK(x != nullptr && mem != nullptr, "int8_groupwise::quantize: null pointer");
-  H3_CHECK(h3::kernels::is_aligned16(mem), "int8_groupwise::quantize: mem must be 16-byte aligned");
+  TELA_CHECK(x != nullptr && mem != nullptr, "int8_groupwise::quantize: null pointer");
+  TELA_CHECK(tela::kernels::is_aligned16(mem), "int8_groupwise::quantize: mem must be 16-byte aligned");
 
   const int groups = cols / k_group;
   const std::size_t codes_bytes = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
-  const std::size_t scale_off = h3::round_up(codes_bytes, k_align_bytes);
+  const std::size_t scale_off = tela::round_up(codes_bytes, k_align_bytes);
   const std::size_t total_out_bytes =
-      scale_off + h3::round_up(static_cast<std::size_t>(rows) * static_cast<std::size_t>(groups) * sizeof(float),
+      scale_off + tela::round_up(static_cast<std::size_t>(rows) * static_cast<std::size_t>(groups) * sizeof(float),
                                  k_align_bytes);
   const std::size_t x_bytes =
       static_cast<std::size_t>(rows) * static_cast<std::size_t>(k_swiglu ? (cols * 2) : cols) * sizeof(__nv_bfloat16);
-  H3_CHECK(!h3::overlaps(mem, total_out_bytes, x, x_bytes), "int8_groupwise::quantize: mem overlaps x");
+  TELA_CHECK(!tela::overlaps(mem, total_out_bytes, x, x_bytes), "int8_groupwise::quantize: mem overlaps x");
   auto* codes = static_cast<std::int8_t*>(mem);
   auto* scales = reinterpret_cast<float*>(static_cast<std::uint8_t*>(mem) + scale_off);
 
   const std::size_t threads_per_row = static_cast<std::size_t>(groups) * static_cast<std::size_t>(k_group / 8);
-  const std::size_t blocks_x = h3::div_up(threads_per_row, static_cast<std::size_t>(k_quant_threads));
-  const int max_y = std::max(1, std::min(rows, std::min(65535, h3::kernels::device_sm_count() * 8)));
-  H3_CHECK(blocks_x <= std::numeric_limits<unsigned>::max(),
+  const std::size_t blocks_x = tela::div_up(threads_per_row, static_cast<std::size_t>(k_quant_threads));
+  const int max_y = std::max(1, std::min(rows, std::min(65535, tela::kernels::device_sm_count() * 8)));
+  TELA_CHECK(blocks_x <= std::numeric_limits<unsigned>::max(),
              "int8_groupwise::quantize: grid exceeds hardware limits");
 
-  const bool x_aligned16 = h3::kernels::is_aligned16(x);
+  const bool x_aligned16 = tela::kernels::is_aligned16(x);
   const dim3 grid(static_cast<unsigned>(blocks_x), static_cast<unsigned>(max_y));
   quantize_groups_kernel<k_group, k_swiglu><<<grid, k_quant_threads, 0, stream>>>(
       x, rows, cols, groups, x_aligned16, codes, scales);
@@ -652,12 +652,12 @@ Coded launch_quant(const __nv_bfloat16* x, int rows, int cols, void* mem, cudaSt
 template <int k_bm, int k_bn, int k_stages, int k_subs, int k_min_blocks, int k_gstride>
 void launch_k64_tile(const Coded& x, const Weight& w, __nv_bfloat16* y, int groups, std::int64_t ctas, int scale_vec,
                      cudaStream_t stream) {
-  H3_CHECK(ctas > 0 && ctas <= std::numeric_limits<unsigned>::max(),
+  TELA_CHECK(ctas > 0 && ctas <= std::numeric_limits<unsigned>::max(),
              "int8_groupwise::multiply: grid exceeds UINT_MAX");
   constexpr int k_smem = static_cast<int>(sizeof(typename TileSmemK64<k_bm, k_bn, k_stages, k_gstride>::Storage));
   auto launch = [&](auto sc_tag) {
     constexpr int k_sc = decltype(sc_tag)::value;
-    h3::kernels::configure_smem<grouped_gemm_k64_kernel<k_bm, k_bn, k_stages, k_subs, k_min_blocks, k_sc, k_gstride>>(
+    tela::kernels::configure_smem<grouped_gemm_k64_kernel<k_bm, k_bn, k_stages, k_subs, k_min_blocks, k_sc, k_gstride>>(
         k_smem);
     grouped_gemm_k64_kernel<k_bm, k_bn, k_stages, k_subs, k_min_blocks, k_sc, k_gstride>
         <<<static_cast<unsigned>(ctas), 256, k_smem, stream>>>(
@@ -675,9 +675,9 @@ void dispatch_grouped_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, in
   const int k = x.cols;
 
   if (m < 32) {
-    const unsigned gx = static_cast<unsigned>(h3::div_up(m, 16));
-    const unsigned gy = static_cast<unsigned>(h3::div_up(n, 64));
-    H3_CHECK(gy <= 65535u, "int8_groupwise::multiply: N grid exceeds 65535");
+    const unsigned gx = static_cast<unsigned>(tela::div_up(m, 16));
+    const unsigned gy = static_cast<unsigned>(tela::div_up(n, 64));
+    TELA_CHECK(gy <= 65535u, "int8_groupwise::multiply: N grid exceeds 65535");
     grouped_gemm_16x64_kernel<k_subs><<<dim3(gx, gy), 128, 0, stream>>>(
         x.codes, x.scale, w.codes, w.scale, y, m, n, k, groups);
     CUDA_CHECK(cudaGetLastError());
@@ -685,16 +685,16 @@ void dispatch_grouped_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, in
   }
 
   const int scale_vec =
-      ((groups & 3) == 0 && h3::kernels::is_aligned16(x.scale) && h3::kernels::is_aligned16(w.scale)) ? 4 : 1;
+      ((groups & 3) == 0 && tela::kernels::is_aligned16(x.scale) && tela::kernels::is_aligned16(w.scale)) ? 4 : 1;
 
-  const int sms = h3::kernels::device_sm_count();
-  const std::int64_t ctas_128x128 = static_cast<std::int64_t>(h3::div_up(m, 128)) * h3::div_up(n, 128);
+  const int sms = tela::kernels::device_sm_count();
+  const std::int64_t ctas_128x128 = static_cast<std::int64_t>(tela::div_up(m, 128)) * tela::div_up(n, 128);
   if (m >= 128 && ctas_128x128 >= static_cast<std::int64_t>(sms) * 2) {
     launch_k64_tile<128, 128, 4, k_subs, 1, 12>(x, w, y, groups, ctas_128x128, scale_vec, stream);
     return;
   }
 
-  const std::int64_t ctas_64x128 = static_cast<std::int64_t>(h3::div_up(m, 64)) * h3::div_up(n, 128);
+  const std::int64_t ctas_64x128 = static_cast<std::int64_t>(tela::div_up(m, 64)) * tela::div_up(n, 128);
   launch_k64_tile<64, 128, 3, k_subs, 1, 12>(x, w, y, groups, ctas_64x128, scale_vec, stream);
 }
 
@@ -706,7 +706,7 @@ std::size_t coded_bytes(int rows, int cols, int group_size) {
   const std::size_t codes = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
   const std::size_t scales =
       static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / group_size) * sizeof(float);
-  return h3::round_up(codes, k_align_bytes) + h3::round_up(scales, k_align_bytes);
+  return tela::round_up(codes, k_align_bytes) + tela::round_up(scales, k_align_bytes);
 }
 
 Coded quantize(const __nv_bfloat16* x, int rows, int cols, int group_size, void* mem, cudaStream_t stream) {
@@ -722,13 +722,13 @@ Coded swiglu_quantize_g64(const __nv_bfloat16* gate_up, int rows, int hidden, vo
 
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   validate_group_dims(x.rows, x.cols, x.group_size, "int8_groupwise::multiply");
-  H3_CHECK(w.rows > 0 && w.cols == x.cols && w.group_size == x.group_size,
+  TELA_CHECK(w.rows > 0 && w.cols == x.cols && w.group_size == x.group_size,
              "int8_groupwise::multiply: weight shape or group_size mismatch");
   if (x.rows == 0 || x.cols == 0) return;
 
-  H3_CHECK(x.codes != nullptr && x.scale != nullptr && w.codes != nullptr && w.scale != nullptr && y != nullptr,
+  TELA_CHECK(x.codes != nullptr && x.scale != nullptr && w.codes != nullptr && w.scale != nullptr && y != nullptr,
              "int8_groupwise::multiply: null pointer");
-  H3_CHECK(h3::kernels::is_aligned16(x.codes) && h3::kernels::is_aligned16(w.codes),
+  TELA_CHECK(tela::kernels::is_aligned16(x.codes) && tela::kernels::is_aligned16(w.codes),
              "int8_groupwise::multiply: codes pointers must be 16-byte aligned");
 
   const int groups = x.cols / x.group_size;
@@ -737,14 +737,14 @@ void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t st
   const std::size_t x_scale_bytes = static_cast<std::size_t>(x.rows) * static_cast<std::size_t>(groups) * sizeof(float);
   const std::size_t w_codes_bytes = static_cast<std::size_t>(w.rows) * static_cast<std::size_t>(w.cols);
   const std::size_t w_scale_bytes = static_cast<std::size_t>(w.rows) * static_cast<std::size_t>(groups) * sizeof(float);
-  H3_CHECK(!h3::overlaps(y, y_bytes, x.codes, x_codes_bytes) &&
-                 !h3::overlaps(y, y_bytes, x.scale, x_scale_bytes) &&
-                 !h3::overlaps(y, y_bytes, w.codes, w_codes_bytes) &&
-                 !h3::overlaps(y, y_bytes, w.scale, w_scale_bytes),
+  TELA_CHECK(!tela::overlaps(y, y_bytes, x.codes, x_codes_bytes) &&
+                 !tela::overlaps(y, y_bytes, x.scale, x_scale_bytes) &&
+                 !tela::overlaps(y, y_bytes, w.codes, w_codes_bytes) &&
+                 !tela::overlaps(y, y_bytes, w.scale, w_scale_bytes),
              "int8_groupwise::multiply: output overlaps input or weight");
 
   if (x.group_size == 64) dispatch_grouped_gemm<1>(x, w, y, groups, stream);
   else dispatch_grouped_gemm<2>(x, w, y, groups, stream);
 }
 
-}  // namespace h3::linear::int8_groupwise
+}  // namespace tela::linear::int8_groupwise

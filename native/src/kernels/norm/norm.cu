@@ -13,7 +13,7 @@
 #include <string>
 #include <type_traits>
 
-namespace h3::norm {
+namespace tela::norm {
 namespace {
 
 constexpr int warp_size = 32;
@@ -757,33 +757,33 @@ void gate_rows(__nv_bfloat16* x, const __nv_bfloat16* y, const float* gate, int 
   CUDA_CHECK(cudaGetLastError());
 }
 
-#define H3_DEFINE_RMS_NORM(ActT, WeightT)                                                           \
+#define TELA_DEFINE_RMS_NORM(ActT, WeightT)                                                           \
   void rms_norm(const ActT* x, const WeightT* weight, int rows, int cols, float eps, ActT* out,     \
                 cudaStream_t stream) {                                                              \
     launch_row_norm<false>(x, weight, static_cast<const WeightT*>(nullptr), rows, cols, eps, out,   \
                            stream);                                                                 \
   }
-H3_DEFINE_RMS_NORM(__nv_bfloat16, __nv_bfloat16)
-H3_DEFINE_RMS_NORM(__half, __half)
-H3_DEFINE_RMS_NORM(__nv_bfloat16, float)
-H3_DEFINE_RMS_NORM(__half, float)
-#undef H3_DEFINE_RMS_NORM
+TELA_DEFINE_RMS_NORM(__nv_bfloat16, __nv_bfloat16)
+TELA_DEFINE_RMS_NORM(__half, __half)
+TELA_DEFINE_RMS_NORM(__nv_bfloat16, float)
+TELA_DEFINE_RMS_NORM(__half, float)
+#undef TELA_DEFINE_RMS_NORM
 
-#define H3_DEFINE_LAYER_NORM(ActT, WeightT)                                                         \
+#define TELA_DEFINE_LAYER_NORM(ActT, WeightT)                                                         \
   void layer_norm(const ActT* x, const WeightT* weight, const WeightT* bias, int rows, int cols,    \
                   float eps, ActT* out, cudaStream_t stream) {                                      \
     launch_row_norm<true>(x, weight, bias, rows, cols, eps, out, stream);                           \
   }
-H3_DEFINE_LAYER_NORM(__nv_bfloat16, __nv_bfloat16)
-H3_DEFINE_LAYER_NORM(__nv_bfloat16, __half)
-H3_DEFINE_LAYER_NORM(__nv_bfloat16, float)
-H3_DEFINE_LAYER_NORM(__half, __nv_bfloat16)
-H3_DEFINE_LAYER_NORM(__half, __half)
-H3_DEFINE_LAYER_NORM(__half, float)
-H3_DEFINE_LAYER_NORM(float, __nv_bfloat16)
-H3_DEFINE_LAYER_NORM(float, __half)
-H3_DEFINE_LAYER_NORM(float, float)
-#undef H3_DEFINE_LAYER_NORM
+TELA_DEFINE_LAYER_NORM(__nv_bfloat16, __nv_bfloat16)
+TELA_DEFINE_LAYER_NORM(__nv_bfloat16, __half)
+TELA_DEFINE_LAYER_NORM(__nv_bfloat16, float)
+TELA_DEFINE_LAYER_NORM(__half, __nv_bfloat16)
+TELA_DEFINE_LAYER_NORM(__half, __half)
+TELA_DEFINE_LAYER_NORM(__half, float)
+TELA_DEFINE_LAYER_NORM(float, __nv_bfloat16)
+TELA_DEFINE_LAYER_NORM(float, __half)
+TELA_DEFINE_LAYER_NORM(float, float)
+#undef TELA_DEFINE_LAYER_NORM
 
 void add_inplace(__nv_bfloat16* dst, const __nv_bfloat16* src, std::size_t count, cudaStream_t stream) {
   if (count == 0) return;
@@ -883,17 +883,17 @@ void swiglu_strip(const __nv_bfloat16* fc1, int row_begin, int row_count, int co
   CUDA_CHECK(cudaGetLastError());
 }
 
-#define H3_DEFINE_ACT(Name)                                                      \
+#define TELA_DEFINE_ACT(Name)                                                      \
   void Name(__nv_bfloat16* x, std::size_t count, cudaStream_t stream) {          \
     launch_act<__nv_bfloat16, ActKind::Name>(x, count, stream);                  \
   }                                                                              \
   void Name(float* x, std::size_t count, cudaStream_t stream) {                  \
     launch_act<float, ActKind::Name>(x, count, stream);                          \
   }
-H3_DEFINE_ACT(gelu_tanh)
-H3_DEFINE_ACT(gelu_exact)
-H3_DEFINE_ACT(silu)
-#undef H3_DEFINE_ACT
+TELA_DEFINE_ACT(gelu_tanh)
+TELA_DEFINE_ACT(gelu_exact)
+TELA_DEFINE_ACT(silu)
+#undef TELA_DEFINE_ACT
 
 namespace {
 
@@ -982,8 +982,8 @@ swiglu_packed_kernel(const __nv_bfloat16* __restrict__ gate_up, __nv_bfloat16* _
 
 void add_f32_to_bf16(__nv_bfloat16* dst, const float* src, std::size_t count, cudaStream_t stream) {
   if (count == 0) return;
-  H3_CHECK(dst != nullptr && src != nullptr, "norm::add_f32_to_bf16: null pointer");
-  H3_CHECK(!h3::overlaps(dst, count * sizeof(__nv_bfloat16), src, count * sizeof(float)),
+  TELA_CHECK(dst != nullptr && src != nullptr, "norm::add_f32_to_bf16: null pointer");
+  TELA_CHECK(!tela::overlaps(dst, count * sizeof(__nv_bfloat16), src, count * sizeof(float)),
            "norm::add_f32_to_bf16: dst overlaps src");
   add_f32_to_bf16_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(dst, src, count);
   CUDA_CHECK(cudaGetLastError());
@@ -991,8 +991,8 @@ void add_f32_to_bf16(__nv_bfloat16* dst, const float* src, std::size_t count, cu
 
 void f32_to_bf16(const float* src, __nv_bfloat16* dst, std::size_t count, cudaStream_t stream) {
   if (count == 0) return;
-  H3_CHECK(src != nullptr && dst != nullptr, "norm::f32_to_bf16: null pointer");
-  H3_CHECK(!h3::overlaps(src, count * sizeof(float), dst, count * sizeof(__nv_bfloat16)),
+  TELA_CHECK(src != nullptr && dst != nullptr, "norm::f32_to_bf16: null pointer");
+  TELA_CHECK(!tela::overlaps(src, count * sizeof(float), dst, count * sizeof(__nv_bfloat16)),
            "norm::f32_to_bf16: src overlaps dst");
   f32_to_bf16_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(src, dst, count);
   CUDA_CHECK(cudaGetLastError());
@@ -1000,8 +1000,8 @@ void f32_to_bf16(const float* src, __nv_bfloat16* dst, std::size_t count, cudaSt
 
 void bf16_to_f32(const __nv_bfloat16* x, float* out, std::size_t count, cudaStream_t stream) {
   if (count == 0) return;
-  H3_CHECK(x != nullptr && out != nullptr, "norm::bf16_to_f32: null pointer");
-  H3_CHECK(!h3::overlaps(x, count * sizeof(__nv_bfloat16), out, count * sizeof(float)),
+  TELA_CHECK(x != nullptr && out != nullptr, "norm::bf16_to_f32: null pointer");
+  TELA_CHECK(!tela::overlaps(x, count * sizeof(__nv_bfloat16), out, count * sizeof(float)),
            "norm::bf16_to_f32: x overlaps out");
   bf16_to_f32_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(x, out, count);
   CUDA_CHECK(cudaGetLastError());
@@ -1009,8 +1009,8 @@ void bf16_to_f32(const __nv_bfloat16* x, float* out, std::size_t count, cudaStre
 
 void f16_to_f32(const __half* src, float* dst, std::size_t count, cudaStream_t stream) {
   if (count == 0) return;
-  H3_CHECK(src != nullptr && dst != nullptr, "norm::f16_to_f32: null pointer");
-  H3_CHECK(!h3::overlaps(src, count * sizeof(__half), dst, count * sizeof(float)),
+  TELA_CHECK(src != nullptr && dst != nullptr, "norm::f16_to_f32: null pointer");
+  TELA_CHECK(!tela::overlaps(src, count * sizeof(__half), dst, count * sizeof(float)),
            "norm::f16_to_f32: src overlaps dst");
   f16_to_f32_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(src, dst, count);
   CUDA_CHECK(cudaGetLastError());
@@ -1018,7 +1018,7 @@ void f16_to_f32(const __half* src, float* dst, std::size_t count, cudaStream_t s
 
 void f16_to_bf16_inplace(void* data, std::size_t count, cudaStream_t stream) {
   if (count == 0) return;
-  H3_CHECK(data != nullptr, "norm::f16_to_bf16_inplace: null pointer");
+  TELA_CHECK(data != nullptr, "norm::f16_to_bf16_inplace: null pointer");
   if ((count & 7u) == 0 && (reinterpret_cast<std::uintptr_t>(data) & 15u) == 0) {
     const std::size_t n8 = count >> 3;
     f16_to_bf16_inplace_vec8_kernel<<<blocks_for(n8, block_threads), block_threads, 0, stream>>>(
@@ -1031,14 +1031,14 @@ void f16_to_bf16_inplace(void* data, std::size_t count, cudaStream_t stream) {
 }
 
 void add_bias(__nv_bfloat16* y, const __nv_bfloat16* bias, int rows, int cols, cudaStream_t stream) {
-  H3_CHECK(rows >= 0 && cols >= 0, "norm::add_bias: negative rows or cols");
+  TELA_CHECK(rows >= 0 && cols >= 0, "norm::add_bias: negative rows or cols");
   if (rows == 0 || cols == 0 || bias == nullptr) return;
-  H3_CHECK(y != nullptr, "norm::add_bias: null y");
+  TELA_CHECK(y != nullptr, "norm::add_bias: null y");
   const std::size_t y_bytes = std::size_t(rows) * std::size_t(cols) * sizeof(__nv_bfloat16);
   const std::size_t b_bytes = std::size_t(cols) * sizeof(__nv_bfloat16);
-  H3_CHECK(!h3::overlaps(y, y_bytes, bias, b_bytes), "norm::add_bias: y overlaps bias");
+  TELA_CHECK(!tela::overlaps(y, y_bytes, bias, b_bytes), "norm::add_bias: y overlaps bias");
   const unsigned grid_y = blocks_for(static_cast<std::size_t>(cols), block_threads);
-  H3_CHECK(grid_y <= 65535u, "norm::add_bias: grid.y exceeds 65535");
+  TELA_CHECK(grid_y <= 65535u, "norm::add_bias: grid.y exceeds 65535");
   const dim3 grid(static_cast<unsigned>(rows), grid_y);
   add_bias_bf16_kernel<<<grid, block_threads, 0, stream>>>(y, bias, rows, cols);
   CUDA_CHECK(cudaGetLastError());
@@ -1047,21 +1047,21 @@ void add_bias(__nv_bfloat16* y, const __nv_bfloat16* bias, int rows, int cols, c
 void geglu_tanh(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out, std::size_t count,
                 cudaStream_t stream) {
   if (count == 0) return;
-  H3_CHECK(gate != nullptr && up != nullptr && out != nullptr, "norm::geglu_tanh: null pointer");
+  TELA_CHECK(gate != nullptr && up != nullptr && out != nullptr, "norm::geglu_tanh: null pointer");
   const std::size_t bytes = count * sizeof(__nv_bfloat16);
-  H3_CHECK(!h3::overlaps(up, bytes, out, bytes) && (gate == out || !h3::overlaps(gate, bytes, out, bytes)),
+  TELA_CHECK(!tela::overlaps(up, bytes, out, bytes) && (gate == out || !tela::overlaps(gate, bytes, out, bytes)),
            "norm::geglu_tanh: overlapping buffers");
   geglu_tanh_split_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(gate, up, out, count);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void swiglu(const __nv_bfloat16* gate_up, __nv_bfloat16* out, int rows, int cols, cudaStream_t stream) {
-  H3_CHECK(rows >= 0 && cols >= 0, "norm::swiglu: negative rows or cols");
+  TELA_CHECK(rows >= 0 && cols >= 0, "norm::swiglu: negative rows or cols");
   if (rows == 0 || cols == 0) return;
-  H3_CHECK(gate_up != nullptr && out != nullptr, "norm::swiglu: null pointer");
+  TELA_CHECK(gate_up != nullptr && out != nullptr, "norm::swiglu: null pointer");
   const std::size_t total = std::size_t(rows) * std::size_t(cols);
   const std::size_t out_bytes = total * sizeof(__nv_bfloat16);
-  H3_CHECK(!h3::overlaps(gate_up, out_bytes * 2u, out, out_bytes), "norm::swiglu: gate_up overlaps out");
+  TELA_CHECK(!tela::overlaps(gate_up, out_bytes * 2u, out, out_bytes), "norm::swiglu: gate_up overlaps out");
   swiglu_packed_kernel<<<blocks_for(total, block_threads), block_threads, 0, stream>>>(
       gate_up, out, rows, cols);
   CUDA_CHECK(cudaGetLastError());

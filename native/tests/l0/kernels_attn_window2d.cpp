@@ -19,7 +19,7 @@
 namespace {
 
 using check::require;
-using namespace h3;
+using namespace tela;
 
 bool g_fast = false;
 

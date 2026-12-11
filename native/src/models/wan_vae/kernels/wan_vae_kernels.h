@@ -5,7 +5,7 @@
 
 #include <cstddef>
 
-namespace h3::wan_vae::ops {
+namespace tela::wan_vae::ops {
 
 struct FeatherSpec {
   int y0 = 0;

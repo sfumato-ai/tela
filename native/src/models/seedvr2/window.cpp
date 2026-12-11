@@ -8,7 +8,7 @@
 #include <numbers>
 #include <stdexcept>
 
-namespace h3::models::seedvr2 {
+namespace tela::models::seedvr2 {
 
 int round_half_to_even(double v) noexcept {
   const double fl = std::floor(v);

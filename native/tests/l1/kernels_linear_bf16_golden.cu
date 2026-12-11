@@ -15,9 +15,9 @@
 namespace {
 
 using check::require;
-using h3::linear::Coded;
-using h3::linear::Input;
-using h3::linear::Weight;
+using tela::linear::Coded;
+using tela::linear::Input;
+using tela::linear::Weight;
 using test_gpu::DeviceBuf;
 
 constexpr const char* lora_set = "pika_1+slider_1.5/";  // the render's LoRA list; the slider leaves the refiner untouched
@@ -39,8 +39,8 @@ constexpr Case cases[] = {
     {"fc2 (swiglu)", "refiner0.mlp.fc1.out", "refiner0.mlp.fc2.out", "token_refiner.blocks.0.mlp.fc2.weight", nullptr, Input::swiglu},
 };
 
-void upload(DeviceBuf<__nv_bfloat16>& device, const h3::TensorView& view) {
-  require(view.dtype == h3::Dtype::bf16, "a golden tensor is not BF16");
+void upload(DeviceBuf<__nv_bfloat16>& device, const tela::TensorView& view) {
+  require(view.dtype == tela::Dtype::bf16, "a golden tensor is not BF16");
   CUDA_CHECK(cudaMemcpy(device.ptr, view.data, view.bytes, cudaMemcpyHostToDevice));
 }
 
@@ -60,26 +60,26 @@ Distance distance(const std::vector<__nv_bfloat16>& a, const std::vector<__nv_bf
   return {std::sqrt(diff / norm), 100.0 * double(equal) / double(a.size())};
 }
 
-void check_case(const Case& c, const h3::Safetensors& ops, const h3::Safetensors& weights, double bar) {
-  const h3::TensorView &in = ops.at(c.in), &out = ops.at(c.out), &stored = weights.at(lora_set + std::string(c.weight));
+void check_case(const Case& c, const tela::Safetensors& ops, const tela::Safetensors& weights, double bar) {
+  const tela::TensorView &in = ops.at(c.in), &out = ops.at(c.out), &stored = weights.at(lora_set + std::string(c.weight));
   const int rows = int(in.shape[0]), cols = int(stored.shape[1]), n = int(stored.shape[0]);
   require(in.shape[1] == (c.input == Input::swiglu ? 2 * cols : cols) && out.shape[0] == rows && out.shape[1] == n, std::string(c.name) + ": golden shapes do not fit");
 
   DeviceBuf<__nv_bfloat16> w(std::size_t(n) * cols), bias(c.bias ? n : 1), stored_codes(std::size_t(n) * cols), x(in.bytes / 2), y(std::size_t(rows) * n);
   DeviceBuf<float> scratch(std::size_t(n) * cols);
   upload(stored_codes, stored);
-  h3::linear::bf16::dequantize_weight({stored_codes.ptr, nullptr, nullptr, n, cols}, scratch.ptr, nullptr);
-  h3::linear::bf16::quantize_weight(scratch.ptr, {w.ptr, nullptr, nullptr, n, cols}, nullptr);
+  tela::linear::bf16::dequantize_weight({stored_codes.ptr, nullptr, nullptr, n, cols}, scratch.ptr, nullptr);
+  tela::linear::bf16::quantize_weight(scratch.ptr, {w.ptr, nullptr, nullptr, n, cols}, nullptr);
   CUDA_CHECK(cudaDeviceSynchronize());
   const Distance load = distance(w.download(), stored_codes.download());
   require(load.equal_pct == 100.0, std::string(c.name) + ": weight changed on the dequantize + quantize round trip");
   if (c.bias) upload(bias, weights.at(lora_set + std::string(c.bias)));
   upload(x, in);
 
-  DeviceBuf<__nv_bfloat16> memory(h3::linear::bf16::coded_bytes(c.input, rows, cols) / 2 + 1);
+  DeviceBuf<__nv_bfloat16> memory(tela::linear::bf16::coded_bytes(c.input, rows, cols) / 2 + 1);
   const Weight weight{w.ptr, nullptr, c.bias ? bias.ptr : nullptr, n, cols};
-  const Coded coded = h3::linear::bf16::quantize(c.input, x.ptr, rows, cols, memory.ptr, nullptr);
-  h3::linear::bf16::multiply(coded, weight, y.ptr, nullptr);
+  const Coded coded = tela::linear::bf16::quantize(c.input, x.ptr, rows, cols, memory.ptr, nullptr);
+  tela::linear::bf16::multiply(coded, weight, y.ptr, nullptr);
   CUDA_CHECK(cudaDeviceSynchronize());
 
   DeviceBuf<__nv_bfloat16> golden(std::size_t(rows) * n);
@@ -92,13 +92,13 @@ void check_case(const Case& c, const h3::Safetensors& ops, const h3::Safetensors
   require(e.a.rel <= e.b.rel + e.b.spread, std::string(c.name) + ": error vs FP64 above the reference's");
 }
 
-void check_activation(const h3::Safetensors& ops, double bar) {
-  const h3::TensorView &fc1 = ops.at("refiner0.mlp.fc1.out"), &fc2_in = ops.at("refiner0.mlp.fc2.in");
+void check_activation(const tela::Safetensors& ops, double bar) {
+  const tela::TensorView &fc1 = ops.at("refiner0.mlp.fc1.out"), &fc2_in = ops.at("refiner0.mlp.fc2.in");
   const int rows = int(fc2_in.shape[0]), cols = int(fc2_in.shape[1]);
   DeviceBuf<__nv_bfloat16> x(fc1.bytes / 2), memory(std::size_t(rows) * cols), golden(std::size_t(rows) * cols);
   upload(x, fc1);
   upload(golden, fc2_in);
-  const Coded coded = h3::linear::bf16::quantize(Input::swiglu, x.ptr, rows, cols, memory.ptr, nullptr);
+  const Coded coded = tela::linear::bf16::quantize(Input::swiglu, x.ptr, rows, cols, memory.ptr, nullptr);
   CUDA_CHECK(cudaDeviceSynchronize());
   const Distance d = distance(test_gpu::download_vec<__nv_bfloat16>(coded.codes, std::size_t(rows) * cols), golden.download());
   std::printf("  swiglu input   rel L2 to the reference's fc2 input %.3e (%.1f %% equal)\n", d.rel, d.equal_pct);
@@ -115,7 +115,7 @@ int main() {
     std::ifstream stream(spread_file);
     const double bar = nlohmann::json::parse(stream)["kernel_only"]["data"]["L1_blocks"]["step0/block0"]["x_out_rel_l2"];
     std::printf("  bar: block 0 of the spread, rel L2 %.3e\n", bar);
-    const h3::Safetensors ops(ops_file), weights(weights_file);
+    const tela::Safetensors ops(ops_file), weights(weights_file);
     for (const Case& c : cases) check_case(c, ops, weights, bar);
     check_activation(ops, bar);
   });

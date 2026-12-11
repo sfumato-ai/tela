@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 using check::require;
 
@@ -335,10 +335,10 @@ void test_resolve_options_and_pack(const fs::path& dir) {
   engine::PackSettings ps;
   ps.knots = {1.f, 0.5f, 0.f};
   ps.audio_mode = engine::AudioMode::generate;
-  h3_inputs in{};
+  tela_inputs in{};
   in.width = 256, in.height = 256, in.frames = 5, in.seed = 7, in.prompt = "refmod parity";
   std::vector<std::uint8_t> dummy_rgb(256 * 256 * 3, 128);
-  h3_inputs in_sheet = in;
+  tela_inputs in_sheet = in;
   in_sheet.sheet = dummy_rgb.data(), in_sheet.sheet_width = 256, in_sheet.sheet_height = 256;
 
   engine::Encoded e_sheet;

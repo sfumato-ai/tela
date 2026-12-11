@@ -18,7 +18,7 @@ namespace te_test {
 inline const char* const cases[] = {"crush-05mp", "crush-092mp"};
 
 inline std::filesystem::path checkpoint() {
-  if (const std::string path = h3::os::env_var("H3_TE_CHECKPOINT"); !path.empty()) {
+  if (const std::string path = tela::os::env_var("H3_TE_CHECKPOINT"); !path.empty()) {
     if (std::filesystem::exists(path)) return path;
     throw check::Skip{"no text encoder checkpoint at " + path};
   }

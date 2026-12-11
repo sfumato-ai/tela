@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::layout {
+namespace tela::layout {
 
 namespace {
 

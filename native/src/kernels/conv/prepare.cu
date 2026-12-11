@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::conv {
+namespace tela::conv {
 namespace {
 
 constexpr int block_threads = 256;
@@ -296,7 +296,7 @@ write_kernel(Job job, const __half* __restrict__ x, const float2* __restrict__ s
   throw std::runtime_error("conv: no prepare kernels for path " + std::to_string(int(path)));
 }
 
-void require(bool is_ok, const char* message) { H3_CHECK(is_ok, std::string("conv: ") + message); }
+void require(bool is_ok, const char* message) { TELA_CHECK(is_ok, std::string("conv: ") + message); }
 
 void require_aligned(const void* pointer, const char* name) {
   require(reinterpret_cast<std::uintptr_t>(pointer) % 16 == 0, (std::string(name) + " needs a 16-byte aligned pointer").c_str());

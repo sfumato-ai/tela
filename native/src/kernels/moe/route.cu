@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <limits>
 
-namespace h3::kernels::moe {
+namespace tela::kernels::moe {
 namespace {
 
 constexpr int k_topk8 = 8;
@@ -343,17 +343,17 @@ combine_scalar_kernel(const __nv_bfloat16* __restrict__ down, const float* __res
 
 void topk(const float* logits_f32, const float* bias_f32, int tokens, std::int32_t* idx, float* wts,
           std::int32_t* counts, cudaStream_t stream, const Shape& shape, float weight_scale) {
-  H3_CHECK(tokens >= 0, "moe::topk: negative tokens");
+  TELA_CHECK(tokens >= 0, "moe::topk: negative tokens");
   if (tokens == 0) return;
-  H3_CHECK(shape.experts > 0 && shape.top_k > 0 && shape.top_k <= k_max_generic_topk &&
+  TELA_CHECK(shape.experts > 0 && shape.top_k > 0 && shape.top_k <= k_max_generic_topk &&
                shape.top_k <= shape.experts,
            "moe::topk: invalid shape");
-  H3_CHECK(logits_f32 != nullptr && idx != nullptr && wts != nullptr, "moe::topk: null pointer");
+  TELA_CHECK(logits_f32 != nullptr && idx != nullptr && wts != nullptr, "moe::topk: null pointer");
   const std::size_t logits_bytes = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(shape.experts) * sizeof(float);
   const std::size_t out_bytes = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(shape.top_k) * sizeof(float);
-  H3_CHECK(!h3::overlaps(idx, out_bytes, logits_f32, logits_bytes) &&
-                 !h3::overlaps(wts, out_bytes, logits_f32, logits_bytes) &&
-                 !h3::overlaps(idx, out_bytes, wts, out_bytes),
+  TELA_CHECK(!tela::overlaps(idx, out_bytes, logits_f32, logits_bytes) &&
+                 !tela::overlaps(wts, out_bytes, logits_f32, logits_bytes) &&
+                 !tela::overlaps(idx, out_bytes, wts, out_bytes),
              "moe::topk: output overlaps logits or other output");
   if (counts != nullptr) {
     CUDA_CHECK(cudaMemsetAsync(counts, 0, static_cast<std::size_t>(shape.experts) * sizeof(std::int32_t), stream));
@@ -364,19 +364,19 @@ void topk(const float* logits_f32, const float* bias_f32, int tokens, std::int32
 }
 
 void route(const std::int32_t* idx, int tokens, const RouteWork& work, cudaStream_t stream) {
-  H3_CHECK(tokens >= 0, "moe::route: negative tokens");
+  TELA_CHECK(tokens >= 0, "moe::route: negative tokens");
   if (tokens == 0) return;
-  H3_CHECK(idx != nullptr && work.tiles_n != nullptr && work.tiles != nullptr && work.pair_token != nullptr &&
+  TELA_CHECK(idx != nullptr && work.tiles_n != nullptr && work.tiles != nullptr && work.pair_token != nullptr &&
                work.pair_dst != nullptr,
            "moe::route: null pointer");
   const Shape& s = work.shape;
-  H3_CHECK(s.experts > 0 && s.top_k > 0, "moe::route: invalid shape");
+  TELA_CHECK(s.experts > 0 && s.top_k > 0, "moe::route: invalid shape");
   const int tr = work.tile_rows > 0 ? work.tile_rows : tile_rows(tokens);
-  H3_CHECK(tr == 32 || tr == 128, "moe::route: tile_rows must be 32 or 128");
+  TELA_CHECK(tr == 32 || tr == 128, "moe::route: tile_rows must be 32 or 128");
   const std::int64_t pairs = static_cast<std::int64_t>(tokens) * static_cast<std::int64_t>(s.top_k);
-  H3_CHECK(pairs <= std::numeric_limits<int>::max(), "moe::route: tokens * top_k exceeds INT_MAX");
+  TELA_CHECK(pairs <= std::numeric_limits<int>::max(), "moe::route: tokens * top_k exceeds INT_MAX");
   const std::int64_t need_tiles = (pairs + tr - 1) / tr + s.experts;
-  H3_CHECK(work.max_tiles == 0 || static_cast<std::int64_t>(work.max_tiles) >= need_tiles,
+  TELA_CHECK(work.max_tiles == 0 || static_cast<std::int64_t>(work.max_tiles) >= need_tiles,
            "moe::route: work.tiles capacity too small");
   if (s.experts <= k_max_smem_experts) {
     const bool aligned_u4 = (reinterpret_cast<std::uintptr_t>(idx) & 15u) == 0u;
@@ -387,7 +387,7 @@ void route(const std::int32_t* idx, int tokens, const RouteWork& work, cudaStrea
       smem_scatter_kernel<false><<<1, 1024, smem_bytes, stream>>>(idx, tokens, s.experts, s.top_k, tr, work);
     }
   } else {
-    H3_CHECK(work.counts != nullptr, "moe::route: generic route requires counts");
+    TELA_CHECK(work.counts != nullptr, "moe::route: generic route requires counts");
     generic_scatter_kernel<<<1, 256, 0, stream>>>(idx, tokens, s.experts, s.top_k, tr, work);
   }
   CUDA_CHECK(cudaGetLastError());
@@ -395,15 +395,15 @@ void route(const std::int32_t* idx, int tokens, const RouteWork& work, cudaStrea
 
 void combine(const __nv_bfloat16* down, const float* wts, int tokens, __nv_bfloat16* out, cudaStream_t stream,
              const Shape& shape) {
-  H3_CHECK(tokens >= 0, "moe::combine: negative tokens");
+  TELA_CHECK(tokens >= 0, "moe::combine: negative tokens");
   if (tokens == 0) return;
-  H3_CHECK(shape.hidden > 0 && shape.top_k > 0, "moe::combine: invalid shape");
-  H3_CHECK(down != nullptr && wts != nullptr && out != nullptr, "moe::combine: null pointer");
+  TELA_CHECK(shape.hidden > 0 && shape.top_k > 0, "moe::combine: invalid shape");
+  TELA_CHECK(down != nullptr && wts != nullptr && out != nullptr, "moe::combine: null pointer");
   const std::size_t down_bytes = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(shape.top_k) *
                                  static_cast<std::size_t>(shape.hidden) * sizeof(__nv_bfloat16);
   const std::size_t wts_bytes = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(shape.top_k) * sizeof(float);
   const std::size_t out_bytes = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(shape.hidden) * sizeof(__nv_bfloat16);
-  H3_CHECK(!h3::overlaps(out, out_bytes, down, down_bytes) && !h3::overlaps(out, out_bytes, wts, wts_bytes),
+  TELA_CHECK(!tela::overlaps(out, out_bytes, down, down_bytes) && !tela::overlaps(out, out_bytes, wts, wts_bytes),
              "moe::combine: out overlaps down or wts");
   const bool vec_ok = ((shape.hidden & 7) == 0) && ((reinterpret_cast<std::uintptr_t>(down) & 15u) == 0u) &&
                       ((reinterpret_cast<std::uintptr_t>(out) & 15u) == 0u);

@@ -18,8 +18,8 @@
 namespace {
 
 using check::require;
-using namespace h3;
-using namespace h3::models::relayvsr;
+using namespace tela;
+using namespace tela::models::relayvsr;
 
 void test_unshuffle_and_patch_flow() {
   const int f = 2, h_in = 13, w_in = 19;

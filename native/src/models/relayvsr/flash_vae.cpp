@@ -28,7 +28,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::models::relayvsr {
+namespace tela::models::relayvsr {
 
 RelayFlashVae::~RelayFlashVae() noexcept { release_vram(); }
 
@@ -526,8 +526,8 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, const std::uint8_t
                            std::uint8_t* out_rgb_u8_host, cudaStream_t stream,
                            void (*on_frame)(void* ctx, int frame, int total), void* on_frame_ctx,
                            float* out_f32_chw_host) {
-  H3_CHECK(loaded_, "relayvsr flash_vae: weights not loaded");
-  H3_CHECK(z0_fhwc_host && lr_rgb_u8_host && (out_rgb_u8_host || out_f32_chw_host) && frames > 0 && h_in > 0 &&
+  TELA_CHECK(loaded_, "relayvsr flash_vae: weights not loaded");
+  TELA_CHECK(z0_fhwc_host && lr_rgb_u8_host && (out_rgb_u8_host || out_f32_chw_host) && frames > 0 && h_in > 0 &&
                w_in > 0 && !keyframes.empty(),
            "relayvsr flash_vae::decode: invalid args");
   gpu::DeviceGuard dg(device_);

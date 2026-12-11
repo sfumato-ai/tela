@@ -19,7 +19,7 @@ namespace {
 
 using check::require;
 namespace fs = std::filesystem;
-namespace os = h3::os;
+namespace os = tela::os;
 
 struct RamBudgetGuard {
   std::string prev_mb;
@@ -67,21 +67,21 @@ void test_alignment_and_lifecycle() {
 
   fs::path session_dir;
   {
-    auto session = std::make_shared<h3::SpillSession>(root, 4096);
+    auto session = std::make_shared<tela::SpillSession>(root, 4096);
     session_dir = session->dir();
     require(fs::is_directory(session_dir), "session dir created");
 
     const std::vector<std::byte> payload = make_pattern(13579, 7);
-    const h3::SpillRange r = session->write_host(payload.data(), payload.size());
+    const tela::SpillRange r = session->write_host(payload.data(), payload.size());
     require(r.file != nullptr, "write_host returns MappedFile");
-    require(r.file_offset % h3::SpillSession::k_align_bytes == 0, "file_offset 4096B aligned");
-    require(r.file->size() % h3::SpillSession::k_align_bytes == 0, "spill file size 4096B aligned");
+    require(r.file_offset % tela::SpillSession::k_align_bytes == 0, "file_offset 4096B aligned");
+    require(r.file->size() % tela::SpillSession::k_align_bytes == 0, "spill file size 4096B aligned");
     require(r.bytes == payload.size(), "logical byte size preserved");
     require(std::memcmp(r.file->data() + r.file_offset, payload.data(), payload.size()) == 0, "payload bytes match");
     require(session->written_bytes() == payload.size(), "written_bytes tracks logical bytes");
 
     std::vector<std::byte> direct_out(payload.size());
-    h3::PinnedUploader loader("spill_read_test", std::size_t(1) << 20, 2);
+    tela::PinnedUploader loader("spill_read_test", std::size_t(1) << 20, 2);
     loader.read_host(direct_out.data(), r.source());
     require(std::memcmp(direct_out.data(), payload.data(), payload.size()) == 0, "PinnedUploader read_host matches");
   }
@@ -90,10 +90,10 @@ void test_alignment_and_lifecycle() {
   fs::path unwind_dir;
   bool caught = false;
   try {
-    h3::SpillSession session(root);
+    tela::SpillSession session(root);
     unwind_dir = session.dir();
     const std::vector<std::byte> payload = make_pattern(8192, 19);
-    const h3::SpillRange r = session.write_host(payload.data(), payload.size());
+    const tela::SpillRange r = session.write_host(payload.data(), payload.size());
     require(r.file != nullptr, "unwind spill created");
     throw std::runtime_error("simulated unwind");
   } catch (const std::runtime_error&) {
@@ -114,14 +114,14 @@ void test_o_direct_bypasses_page_cache() {
   fs::remove_all(root, ec);
 
   {
-    h3::SpillSession session(root, std::size_t(4) << 20);
+    tela::SpillSession session(root, std::size_t(4) << 20);
     const std::vector<std::byte> payload = make_pattern(std::size_t(2) << 20, 41);
-    const h3::SpillRange r = session.write_host(payload.data(), payload.size());
+    const tela::SpillRange r = session.write_host(payload.data(), payload.size());
     require(r.file != nullptr, "direct write_host returns MappedFile");
     const bool cached_after_write = r.file->is_cached(r.file_offset, r.bytes);
 
     std::vector<std::byte> out(payload.size());
-    h3::PinnedUploader loader("spill_odirect_read", std::size_t(1) << 20, 2);
+    tela::PinnedUploader loader("spill_odirect_read", std::size_t(1) << 20, 2);
     loader.read_host(out.data(), r.source());
     require(std::memcmp(out.data(), payload.data(), payload.size()) == 0, "O_DIRECT read matches payload");
     if (r.file->direct_align_bytes() > 0) {
@@ -142,10 +142,10 @@ void test_decommit_and_close_before_unlink() {
   std::weak_ptr<const os::MappedFile> wp_a;
   std::weak_ptr<const os::MappedFile> wp_b;
   {
-    auto session = std::make_shared<h3::SpillSession>(root);
+    auto session = std::make_shared<tela::SpillSession>(root);
     session_dir = session->dir();
 
-    auto shadow = h3::Pinned::reserved(2 * k_span);
+    auto shadow = tela::Pinned::reserved(2 * k_span);
     shadow->commit(0, 2 * k_span);
     std::memset(shadow->data(), 0x5a, 2 * k_span);
     const os::HostRangeResidency before = os::host_range_residency(shadow->data(), 2 * k_span);
@@ -154,14 +154,14 @@ void test_decommit_and_close_before_unlink() {
     const os::HostRangeResidency after = os::host_range_residency(shadow->data(), 2 * k_span);
     require(after.resident_bytes < before.resident_bytes, "decommit releases shadow host pages");
 
-    h3::Heap heap;
+    tela::Heap heap;
     heap.set_spill_session(session);
     heap.reserve_host(2 * k_span);
 
     const std::vector<std::byte> a = make_pattern(k_span, 11);
     const std::vector<std::byte> b = make_pattern(k_span, 23);
-    h3::SpillRange ra = session->write_host(a.data(), a.size());
-    h3::SpillRange rb = session->write_host(b.data(), b.size());
+    tela::SpillRange ra = session->write_host(a.data(), a.size());
+    tela::SpillRange rb = session->write_host(b.data(), b.size());
     wp_a = ra.file;
     wp_b = rb.file;
 
@@ -195,9 +195,9 @@ void test_mid_write_failure_and_boundaries() {
   std::error_code ec;
   fs::remove_all(root, ec);
 
-  h3::SpillSession session(root);
+  tela::SpillSession session(root);
   const std::vector<std::byte> payload = make_pattern(4096, 3);
-  const h3::SpillRange zhost = session.write_host(payload.data(), 0);
+  const tela::SpillRange zhost = session.write_host(payload.data(), 0);
   require(zhost.file == nullptr && zhost.bytes == 0, "write_host zero bytes returns empty range");
   require(!check::error_of([&] { (void)session.write_host(nullptr, 4096); }).empty(),
           "write_host null ptr throws");
@@ -205,16 +205,16 @@ void test_mid_write_failure_and_boundaries() {
             (void)session.write_host(payload.data(), std::numeric_limits<std::size_t>::max());
           }).empty(),
           "write_host SIZE_MAX overflows checked_align_up");
-  h3::PinnedUploader dummy_up("bounds", std::size_t(1) << 20, 1);
-  const h3::SpillRange zdev = session.write_device(payload.data(), 0, nullptr, dummy_up);
+  tela::PinnedUploader dummy_up("bounds", std::size_t(1) << 20, 1);
+  const tela::SpillRange zdev = session.write_device(payload.data(), 0, nullptr, dummy_up);
   require(zdev.file == nullptr && zdev.bytes == 0, "write_device zero bytes returns empty range");
   require(!check::error_of([&] { (void)session.write_device(nullptr, 4096, nullptr, dummy_up); }).empty(),
           "write_device null ptr throws");
 
-  const h3::SpillRange ok = session.write_host(payload.data(), payload.size());
+  const tela::SpillRange ok = session.write_host(payload.data(), payload.size());
   require(ok.file != nullptr, "valid write_host succeeds before close");
 
-  h3::Heap heap;
+  tela::Heap heap;
   heap.reserve_host(8192);
   require(!check::error_of([&] { heap.borrow_range(0, 0, ok.file, 0); }).empty(), "borrow zero throws");
   require(!check::error_of([&] { heap.borrow_range(0, 4096, nullptr, 0); }).empty(), "borrow null file throws");
@@ -237,8 +237,8 @@ void test_spill_fd_budget_bound() {
   constexpr std::size_t k_spans = 600;
   constexpr std::size_t k_span_bytes = 16384;
   {
-    h3::SpillSession session(root);
-    std::vector<h3::SpillRange> ranges;
+    tela::SpillSession session(root);
+    std::vector<tela::SpillRange> ranges;
     ranges.reserve(k_spans);
     for (std::size_t i = 0; i < k_spans; ++i) {
       const std::vector<std::byte> pat = make_pattern(k_span_bytes, static_cast<std::uint32_t>(i + 1));
@@ -265,7 +265,7 @@ void test_failfast_and_stale_sweep() {
   fs::create_directories(root, ec);
 
   const std::string space_err = check::error_of([&] {
-    h3::SpillSession bad(root, std::numeric_limits<std::size_t>::max());
+    tela::SpillSession bad(root, std::numeric_limits<std::size_t>::max());
   });
   require(space_err.find("--spill-dir") != std::string::npos, "insufficient free space names --spill-dir");
 
@@ -275,7 +275,7 @@ void test_failfast_and_stale_sweep() {
     require(fp != nullptr, "create blocker file");
     std::fclose(fp);
   }
-  require(!check::error_of([&] { h3::SpillSession bad(file_as_dir); }).empty(), "unwritable spill_root fails fast");
+  require(!check::error_of([&] { tela::SpillSession bad(file_as_dir); }).empty(), "unwritable spill_root fails fast");
   fs::remove(file_as_dir, ec);
 
   const fs::path dead_dir = root / "run_999999999_stale";
@@ -288,7 +288,7 @@ void test_failfast_and_stale_sweep() {
     std::fclose(fp);
   }
 
-  h3::SpillSession::sweep_stale(root);
+  tela::SpillSession::sweep_stale(root);
   require(!fs::exists(dead_dir), "sweep_stale removes dead PID dir");
   require(fs::exists(live_dir), "sweep_stale spares live self PID dir");
 
@@ -352,22 +352,22 @@ void test_layer_table_uniform_and_variable() {
   std::error_code ec;
   fs::remove_all(root, ec);
 
-  h3::PinnedUploader loader("layer_table_test", std::size_t(1) << 20, 2);
+  tela::PinnedUploader loader("layer_table_test", std::size_t(1) << 20, 2);
 
   for (bool spill : {false, true}) {
     os::set_host_ram_budget_bytes(spill ? std::size_t(1) : (std::size_t(64) << 30));
     constexpr std::size_t k_layer_bytes = 5120;
     constexpr int k_layers = 4;
-    require(h3::LayerTable::ram_bytes(k_layer_bytes, k_layers) ==
+    require(tela::LayerTable::ram_bytes(k_layer_bytes, k_layers) ==
                 (spill ? k_layer_bytes : k_layer_bytes * std::size_t(k_layers)),
             "ram_bytes matches spill policy");
-    require(h3::LayerTable::ram_bytes(300, 4) == (spill ? std::size_t(300) : std::size_t(2048)),
+    require(tela::LayerTable::ram_bytes(300, 4) == (spill ? std::size_t(300) : std::size_t(2048)),
             "ram_bytes aligns RAM mode to k_align_bytes");
-    require(h3::LayerTable::ram_bytes(k_layer_bytes, 0) == 0 && h3::LayerTable::ram_bytes(0, 4) == 0,
+    require(tela::LayerTable::ram_bytes(k_layer_bytes, 0) == 0 && tela::LayerTable::ram_bytes(0, 4) == 0,
             "ram_bytes rejects zero");
 
     {
-      h3::LayerTable table = h3::LayerTable::open(k_layer_bytes, k_layers, root);
+      tela::LayerTable table = tela::LayerTable::open(k_layer_bytes, k_layers, root);
       require(static_cast<bool>(table), "uniform table active");
       require(table.spilled() == spill, "uniform table mode matches budget");
       require(table.count() == k_layers && table.slot_bytes() == k_layer_bytes, "uniform metadata");
@@ -379,7 +379,7 @@ void test_layer_table_uniform_and_variable() {
         expected.push_back(make_pattern(k_layer_bytes, static_cast<std::uint32_t>(100 + l)));
         std::byte* dst = table.stage(l);
         if (!spill) {
-          require(reinterpret_cast<std::uintptr_t>(dst) % h3::LayerTable::k_align_bytes == 0,
+          require(reinterpret_cast<std::uintptr_t>(dst) % tela::LayerTable::k_align_bytes == 0,
                   "RAM stage slice is 256B-aligned");
         } else {
           require(table.stage_bytes() >= k_layer_bytes, "spill stage buffer allocated before final commit");
@@ -392,7 +392,7 @@ void test_layer_table_uniform_and_variable() {
       require(!spill || table.stage_bytes() == 0, "spill stage buffer auto-freed after final commit");
 
       for (int l = 0; l < k_layers; ++l) {
-        const h3::ByteSource src = table.source(l);
+        const tela::ByteSource src = table.source(l);
         require(src.bytes == k_layer_bytes && (src.file != nullptr) == spill, "source metadata matches mode");
         std::vector<std::byte> got(k_layer_bytes);
         loader.read_host(got.data(), src);
@@ -400,12 +400,12 @@ void test_layer_table_uniform_and_variable() {
                 "source round-trip bit-exact");
       }
 
-      const h3::Pieces pieces = table.pieces(2);
+      const tela::Pieces pieces = table.pieces(2);
       require(pieces.slot_bytes == k_layer_bytes && pieces.copies.size() == std::size_t(k_layers * 2),
               "pieces(passes=2) shape");
       for (int pass = 0; pass < 2; ++pass) {
         for (int l = 0; l < k_layers; ++l) {
-          const h3::Copy& c = pieces.copies[static_cast<std::size_t>(pass * k_layers + l)][0];
+          const tela::Copy& c = pieces.copies[static_cast<std::size_t>(pass * k_layers + l)][0];
           require(c.offset == 0 && c.bytes == k_layer_bytes && (c.file != nullptr) == spill, "copy metadata");
           require(std::memcmp(c.host, expected[static_cast<std::size_t>(l)].data(), k_layer_bytes) == 0,
                   "pieces(2) payload matches");
@@ -415,7 +415,7 @@ void test_layer_table_uniform_and_variable() {
 
     {
       const std::vector<std::size_t> sizes = {300, 4111, 8192, 1025};
-      h3::LayerTable table = h3::LayerTable::open(sizes, root);
+      tela::LayerTable table = tela::LayerTable::open(sizes, root);
       require(table.spilled() == spill && table.count() == 4 && table.slot_bytes() == 8192, "variable metadata");
       std::vector<std::vector<std::byte>> expected;
       for (std::size_t i = 0; i < sizes.size(); ++i) {
@@ -429,11 +429,11 @@ void test_layer_table_uniform_and_variable() {
         }
       }
       require(!spill || table.stage_bytes() == 0, "variable spill stage auto-freed");
-      const h3::Pieces pieces = table.pieces(2);
+      const tela::Pieces pieces = table.pieces(2);
       require(pieces.slot_bytes == 8192 && pieces.copies.size() == 8, "variable pieces(2) shape");
       for (int pass = 0; pass < 2; ++pass) {
         for (std::size_t i = 0; i < sizes.size(); ++i) {
-          const h3::Copy& c = pieces.copies[static_cast<std::size_t>(pass) * sizes.size() + i][0];
+          const tela::Copy& c = pieces.copies[static_cast<std::size_t>(pass) * sizes.size() + i][0];
           require(c.bytes == sizes[i] && std::memcmp(c.host, expected[i].data(), sizes[i]) == 0,
                   "variable pieces(2) payload matches");
         }
@@ -454,7 +454,7 @@ void test_layer_table_unwind_boundaries_and_ring_guard() {
 
   bool caught = false;
   try {
-    h3::LayerTable table = h3::LayerTable::open(4096, 4, root);
+    tela::LayerTable table = tela::LayerTable::open(4096, 4, root);
     std::byte* dst = table.stage(0);
     dst[0] = std::byte{0x42};
     table.commit(0);
@@ -470,28 +470,28 @@ void test_layer_table_unwind_boundaries_and_ring_guard() {
   }
   require(leftovers == 0, "partial LayerTable unwind leaves zero run_* spill dirs");
 
-  require(!check::error_of([&] { (void)h3::LayerTable::open(4096, 0, root); }).empty(), "count=0 rejected");
-  require(!check::error_of([&] { (void)h3::LayerTable::open(4096, -1, root); }).empty(), "count<0 rejected");
-  require(!check::error_of([&] { (void)h3::LayerTable::open(0, 2, root); }).empty(), "layer_bytes=0 rejected");
+  require(!check::error_of([&] { (void)tela::LayerTable::open(4096, 0, root); }).empty(), "count=0 rejected");
+  require(!check::error_of([&] { (void)tela::LayerTable::open(4096, -1, root); }).empty(), "count<0 rejected");
+  require(!check::error_of([&] { (void)tela::LayerTable::open(0, 2, root); }).empty(), "layer_bytes=0 rejected");
   require(!check::error_of([&] {
             std::vector<std::size_t> empty;
-            (void)h3::LayerTable::open(empty, root);
+            (void)tela::LayerTable::open(empty, root);
           }).empty(),
           "empty span rejected");
   require(!check::error_of([&] {
             const std::vector<std::size_t> zero_mid = {4096, 0, 4096};
-            (void)h3::LayerTable::open(zero_mid, root);
+            (void)tela::LayerTable::open(zero_mid, root);
           }).empty(),
           "zero element in span rejected");
   require(!check::error_of([&] {
             const std::size_t half = (std::numeric_limits<std::size_t>::max() / 2) + 4096;
             const std::vector<std::size_t> big = {half, half};
-            (void)h3::LayerTable::open(big, root);
+            (void)tela::LayerTable::open(big, root);
           }).empty(),
           "64-bit total overflow rejected");
 
   {
-    h3::LayerTable table = h3::LayerTable::open(4096, 2, root);
+    tela::LayerTable table = tela::LayerTable::open(4096, 2, root);
     require(!check::error_of([&] { (void)table.stage(-1); }).empty(), "stage(-1) rejected");
     require(!check::error_of([&] { (void)table.stage(2); }).empty(), "stage(count) rejected");
     require(!check::error_of([&] { table.commit(0); }).empty(), "commit without stage rejected in spill mode");
@@ -502,18 +502,18 @@ void test_layer_table_unwind_boundaries_and_ring_guard() {
     const std::vector<std::byte> pat = make_pattern(4096, 99);
     table.commit(0, pat.data());
     table.commit(1, pat.data());
-    const h3::Pieces spilled_pieces = table.pieces(1);
+    const tela::Pieces spilled_pieces = table.pieces(1);
     const std::string ring_err = check::error_of([&] {
-      h3::Ring bad_ring(spilled_pieces, 2, nullptr, nullptr, nullptr);
+      tela::Ring bad_ring(spilled_pieces, 2, nullptr, nullptr, nullptr);
     });
     require(ring_err.find("file-backed copy") != std::string::npos,
             "Ring rejects file-backed Pieces when uploader is nullptr");
 
-    h3::Pieces overflow_pieces;
+    tela::Pieces overflow_pieces;
     overflow_pieces.slot_bytes = 4096;
-    overflow_pieces.copies = {{h3::Copy{pat.data(), std::numeric_limits<std::size_t>::max() - 16, 32, nullptr}}};
+    overflow_pieces.copies = {{tela::Copy{pat.data(), std::numeric_limits<std::size_t>::max() - 16, 32, nullptr}}};
     require(!check::error_of([&] {
-              h3::Ring bad_ring(overflow_pieces, 2, nullptr, nullptr, nullptr);
+              tela::Ring bad_ring(overflow_pieces, 2, nullptr, nullptr, nullptr);
             }).empty(),
             "Ring rejects 64-bit offset+bytes overflow");
   }
@@ -525,7 +525,7 @@ void test_layer_table_unwind_boundaries_and_ring_guard() {
 
 int main(int argc, char** argv) {
   if (argc == 3 && std::strcmp(argv[1], "--sweep-dir") == 0) {
-    h3::SpillSession::sweep_stale(fs::path(argv[2]));
+    tela::SpillSession::sweep_stale(fs::path(argv[2]));
     return 0;
   }
   return check::run("spill_file_lifecycle_and_stale_sweep", [] {

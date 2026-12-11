@@ -17,7 +17,7 @@
 #include <type_traits>
 #include <utility>
 
-namespace h3::vram {
+namespace tela::vram {
 namespace {
 
 struct NvmlMemory {

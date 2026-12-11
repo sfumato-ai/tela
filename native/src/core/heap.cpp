@@ -15,7 +15,7 @@
 #include "core/os.h"
 #include "core/pinned_uploader.h"
 
-namespace h3 {
+namespace tela {
 namespace {
 
 template <class T>

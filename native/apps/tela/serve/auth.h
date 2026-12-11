@@ -9,7 +9,7 @@
 #include <string>
 #include <string_view>
 
-namespace h3::cli::auth {
+namespace tela::cli::auth {
 
 inline constexpr std::size_t k_max_key_bytes = 64u << 10;
 

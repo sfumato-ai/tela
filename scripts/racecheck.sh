@@ -96,7 +96,7 @@ for entry in "${TESTS[@]}"; do
   bin="${BUILD_DIR}/${parts[0]}"
   args=("${parts[@]:1}")
   if [[ ! -x "${bin}" ]]; then
-    echo "error: missing test binary: ${bin} (build with -DH3_TESTS=ON)" >&2
+    echo "error: missing test binary: ${bin} (build with -DTELA_TESTS=ON)" >&2
     exit 1
   fi
 

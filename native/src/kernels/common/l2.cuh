@@ -15,7 +15,7 @@
 #endif
 #endif
 
-namespace h3::l2 {
+namespace tela::l2 {
 
 enum class Evict : uint8_t {
     none,
@@ -374,4 +374,4 @@ __device__ __forceinline__ void cp_async16(uint32_t dst, const void* gmem) {
 #endif
 }
 
-}  // namespace h3::l2
+}  // namespace tela::l2

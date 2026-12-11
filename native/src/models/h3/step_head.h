@@ -17,7 +17,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 
 enum class HeadKind : std::uint8_t { plain, pdd, horizon_basis };
 

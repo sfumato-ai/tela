@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::wan_vae {
+namespace tela::wan_vae {
 namespace {
 
 constexpr int k_default_enc_tile_px = 512;
@@ -34,14 +34,14 @@ void run_downsample_time(nn::Ctx& c, const detail::ConvWeights& time_conv, const
     return;
   }
 
-  H3_CHECK(frames >= 2 && (frames % 2 == 0), "wan_vae::Encoder: temporal downsample requires even frames >= 2");
+  TELA_CHECK(frames >= 2 && (frames % 2 == 0), "wan_vae::Encoder: temporal downsample requires even frames >= 2");
   auto sc = c.scope();
   const int t_out = frames / 2;
   auto y_f32 = c.alloc<float>(t_out * hw, time_conv.c_out);
   auto ws = c.alloc_ws(k_blas_ws_bytes);
   if (c.is_measuring()) return;
 
-  H3_CHECK(slot != nullptr && slot->kind == CacheKind::frames && slot->frames >= 1,
+  TELA_CHECK(slot != nullptr && slot->kind == CacheKind::frames && slot->frames >= 1,
              "wan_vae::Encoder: missing temporal cache in downsample3d");
   const std::size_t out_frame = std::size_t(hw) * time_conv.c_out;
   const std::size_t tap_stride = std::size_t(time_conv.c_out) * time_conv.c_in;
@@ -157,19 +157,19 @@ void run_encoder_chunk(nn::Ctx& c, const Config& cfg, const detail::EncoderWeigh
 void encode_impl(nn::Ctx& c, const Config& cfg, const detail::EncoderWeights& w, int device, const float* rgb_tchw,
                  int frames, int height, int width, float* latent_cthw, StreamState* state, bool stateless_frame,
                  int tile_px, cudaStream_t stream) {
-  H3_CHECK(frames > 0 && height > 0 && width > 0, "wan_vae::Encoder: invalid dimensions");
-  H3_CHECK(height % k_spatial_ratio == 0 && width % k_spatial_ratio == 0,
+  TELA_CHECK(frames > 0 && height > 0 && width > 0, "wan_vae::Encoder: invalid dimensions");
+  TELA_CHECK(height % k_spatial_ratio == 0 && width % k_spatial_ratio == 0,
              "wan_vae::Encoder: height and width must be multiples of 16");
   const bool fresh = stateless_frame || (state == nullptr) || !state->started();
   if (stateless_frame) {
-    H3_CHECK(frames == 1, "wan_vae::Encoder::encode_frame: expects 1 frame");
+    TELA_CHECK(frames == 1, "wan_vae::Encoder::encode_frame: expects 1 frame");
   } else if (fresh) {
-    H3_CHECK((frames - 1) % k_temporal_ratio == 0, "wan_vae::Encoder: fresh clip frames must satisfy (T-1)%4==0");
+    TELA_CHECK((frames - 1) % k_temporal_ratio == 0, "wan_vae::Encoder: fresh clip frames must satisfy (T-1)%4==0");
   } else {
-    H3_CHECK(frames % k_temporal_ratio == 0, "wan_vae::Encoder: continuation frames must be a multiple of 4");
+    TELA_CHECK(frames % k_temporal_ratio == 0, "wan_vae::Encoder: continuation frames must be a multiple of 4");
   }
   if (!c.is_measuring()) {
-    H3_CHECK(rgb_tchw != nullptr && latent_cthw != nullptr, "wan_vae::Encoder: null I/O buffer");
+    TELA_CHECK(rgb_tchw != nullptr && latent_cthw != nullptr, "wan_vae::Encoder: null I/O buffer");
   }
 
   const int eff_tile = tile_px > 0 ? tile_px : k_default_enc_tile_px;
@@ -280,7 +280,7 @@ bool Encoder::is_loaded() const noexcept { return impl_ && impl_->loaded; }
 const Config& Encoder::config() const noexcept { return impl_->cfg; }
 
 std::size_t Encoder::scratch_bytes(int frames, int height, int width, bool has_external_state, int tile_px) const {
-  H3_CHECK(is_loaded(), "wan_vae::Encoder: weights not loaded");
+  TELA_CHECK(is_loaded(), "wan_vae::Encoder: weights not loaded");
   nn::Ctx m = nn::Ctx::measure();
   StreamState dummy;
   if (has_external_state && frames % k_temporal_ratio == 0) dummy.mark_started();
@@ -290,7 +290,7 @@ std::size_t Encoder::scratch_bytes(int frames, int height, int width, bool has_e
 }
 
 std::size_t Encoder::frame_scratch_bytes(int height, int width, int tile_px) const {
-  H3_CHECK(is_loaded(), "wan_vae::Encoder: weights not loaded");
+  TELA_CHECK(is_loaded(), "wan_vae::Encoder: weights not loaded");
   nn::Ctx m = nn::Ctx::measure();
   encode_impl(m, impl_->cfg, impl_->w, impl_->device, nullptr, 1, height, width, nullptr, nullptr, true, tile_px,
               nullptr);
@@ -299,7 +299,7 @@ std::size_t Encoder::frame_scratch_bytes(int height, int width, int tile_px) con
 
 void Encoder::encode(nn::Ctx& c, const float* rgb_tchw, int frames, int height, int width, float* latent_cthw,
                      StreamState* state, cudaStream_t stream, int tile_px) const {
-  H3_CHECK(is_loaded(), "wan_vae::Encoder: weights not loaded");
+  TELA_CHECK(is_loaded(), "wan_vae::Encoder: weights not loaded");
   gpu::DeviceGuard dg(impl_->device);
   const cudaStream_t s = stream ? stream : c.stream;
   encode_impl(c, impl_->cfg, impl_->w, impl_->device, rgb_tchw, frames, height, width, latent_cthw, state, false,
@@ -308,7 +308,7 @@ void Encoder::encode(nn::Ctx& c, const float* rgb_tchw, int frames, int height, 
 
 void Encoder::encode_frame(nn::Ctx& c, const float* rgb_chw, int height, int width, float* latent_chw,
                            cudaStream_t stream, int tile_px) const {
-  H3_CHECK(is_loaded(), "wan_vae::Encoder: weights not loaded");
+  TELA_CHECK(is_loaded(), "wan_vae::Encoder: weights not loaded");
   gpu::DeviceGuard dg(impl_->device);
   const cudaStream_t s = stream ? stream : c.stream;
   encode_impl(c, impl_->cfg, impl_->w, impl_->device, rgb_chw, 1, height, width, latent_chw, nullptr, true, tile_px, s);

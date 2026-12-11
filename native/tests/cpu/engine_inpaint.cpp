@@ -19,12 +19,12 @@
 #include <string>
 #include <vector>
 
-using namespace h3;
-using namespace h3::engine;
+using namespace tela;
+using namespace tela::engine;
 
 namespace {
 
-namespace pipeline = h3::models::h3;
+namespace pipeline = tela::models::h3;
 
 template <class T>
 void write_canvas_fixture(const std::filesystem::path& path, Dtype dtype, const std::vector<std::int64_t>& shape,
@@ -60,7 +60,7 @@ void test_latent_canvas() {
     else
       write_canvas_fixture(opts.canvas, c.dtype, shape, std::vector<__nv_bfloat16>(expected.begin(), expected.end()));
 
-    h3_inputs eff{};
+    tela_inputs eff{};
     eff.width = c.explicit_size ? 64 : 0, eff.height = c.explicit_size ? 32 : 0, eff.frames = c.requested;
     pipeline::check_canvas_options(opts);
     pipeline::prepare_canvas(opts, opts.pack, eff, canvas, cm);
@@ -94,7 +94,7 @@ void test_unaligned_canvas() {
     check::require(st.slice(st.at("video")).offset_bytes % 2 == 1, "video payload starts at an odd file offset");
     check::require(read_as<float>(st, "video") == expected, "unaligned video reads exactly as F32");
     check::require(read_as<__half>(st, "video") == half, "unaligned video reads exactly as F16");
-    h3_inputs eff{};
+    tela_inputs eff{};
     pipeline::CanvasState canvas;
     inpaint::CanvasMedia cm;
     pipeline::prepare_canvas(opts, opts.pack, eff, canvas, cm);
@@ -121,7 +121,7 @@ void test_long_window_audio() {
   static_assert(!window_tokens_fit_int({.media_tokens = k_max - 1023}, 1024));
   static_assert(window_tokens_fit_int({.media_tokens = k_max - 1024}, 1024));
 
-  h3_inputs in{};
+  tela_inputs in{};
   in.width = 32, in.height = 32, in.frames = 1'288'490'185;
   check::require(geometry(in, {}).audio_t == 2'147'483'642, "last representable audio duration");
   ++in.frames;
@@ -130,7 +130,7 @@ void test_long_window_audio() {
 }
 
 void test_remake_audio_sample_limit() {
-  h3_inputs in{};
+  tela_inputs in{};
   in.frames = in.guide_frames = 1'615'005;
   in.width = in.height = in.guide_width = in.guide_height = 32;
   in.guide_fps = 24;
@@ -143,7 +143,7 @@ void test_latent_canvas_rejections() {
   const check::ScratchDir tmp("invalid_latent_canvas");
   model::Options opts;
   opts.canvas = tmp.dir / "bad.safetensors";
-  h3_inputs eff{};
+  tela_inputs eff{};
   pipeline::CanvasState canvas;
   inpaint::CanvasMedia cm;
   const auto prepare = [&] { pipeline::prepare_canvas(opts, opts.pack, eff, canvas, cm); };
@@ -391,7 +391,7 @@ void test_pack_and_modulation_invariants() {
     }
   }
 
-  h3_inputs in{};
+  tela_inputs in{};
   in.prompt = "test";
   in.width = lw * 16, in.height = lh * 16, in.frames = 22, in.seed = 42;
   PackSettings settings;

@@ -8,7 +8,7 @@
 
 #include <cstddef>
 
-namespace h3::nn {
+namespace tela::nn {
 
 namespace detail {
 inline flash::Args make_qkv_args(Tensor<__nv_bfloat16> qkv, Tensor<__nv_bfloat16> out,

@@ -12,7 +12,7 @@
 #include <span>
 #include <string_view>
 
-namespace h3::models::relayvsr {
+namespace tela::models::relayvsr {
 
 struct Options {
   std::filesystem::path vae;

@@ -6,7 +6,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::models::seedvr2 {
+namespace tela::models::seedvr2 {
 
 struct WindowSlice {
   int t0 = 0, t1 = 0;

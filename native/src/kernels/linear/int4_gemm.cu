@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::linear::int4 {
+namespace tela::linear::int4 {
 namespace {
 
 using namespace detail;
@@ -714,7 +714,7 @@ void run_lora_down(const __nv_bfloat16* x_bf16, const Weight& w, int rows, __nv_
 template <EpilogueKind Epilogue>
 void launch_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
   if (x.rows == 0 || w.rows == 0) {
-    H3_CHECK(x.cols == w.cols, "int4 gemm: activations have " + std::to_string(x.cols) + " cols, weight has " +
+    TELA_CHECK(x.cols == w.cols, "int4 gemm: activations have " + std::to_string(x.cols) + " cols, weight has " +
                                    std::to_string(w.cols));
     return;
   }

@@ -4,7 +4,7 @@
 #include "core/safetensors.h"
 #include "doctor.h"
 #include "render_spec.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 #include "models/common/quantize.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
@@ -30,14 +30,14 @@
 #include <unistd.h>
 #endif
 
-namespace engine = h3::engine;
-namespace model = h3::model;
-namespace cli = h3::cli;
-namespace plan = h3::plan;
-namespace lora = h3::lora;
-namespace linear = h3::linear;
-namespace attn = h3::attn;
-namespace gpu = h3::gpu;
+namespace engine = tela::engine;
+namespace model = tela::model;
+namespace cli = tela::cli;
+namespace plan = tela::plan;
+namespace lora = tela::lora;
+namespace linear = tela::linear;
+namespace attn = tela::attn;
+namespace gpu = tela::gpu;
 using check::require;
 namespace fs = std::filesystem;
 
@@ -70,7 +70,7 @@ CliResult run_h3(const fs::path& bin, const std::vector<std::string>& args) {
   argv.reserve(args.size() + 1);
   argv.push_back(bin.string());
   argv.insert(argv.end(), args.begin(), args.end());
-  h3::os::Process proc(argv, false, true, true);
+  tela::os::Process proc(argv, false, true, true);
   const std::vector<std::uint8_t> raw = proc.read_all();
   const int code = proc.finish();
   return {code, std::string(raw.begin(), raw.end())};
@@ -94,18 +94,18 @@ void write_bmp32(const fs::path& path) {
 
 void write_h3_stub(const fs::path& path, bool with_audio = true, std::size_t elems = 4) {
   std::vector<std::uint16_t> w(elems, 0x3f80);
-  const h3::TensorView tv{h3::Dtype::bf16, {1, static_cast<std::int64_t>(elems)},
+  const tela::TensorView tv{tela::Dtype::bf16, {1, static_cast<std::int64_t>(elems)},
                           reinterpret_cast<const std::byte*>(w.data()), w.size() * 2};
-  std::vector<std::pair<std::string, h3::TensorView>> tensors = {{"blocks.0.attn.qkv_proj.weight", tv}};
+  std::vector<std::pair<std::string, tela::TensorView>> tensors = {{"blocks.0.attn.qkv_proj.weight", tv}};
   if (with_audio) tensors.emplace_back("audio_patch_proj.weight", tv);
-  h3::write_safetensors(path, tensors);
+  tela::write_safetensors(path, tensors);
 }
 
 }
 
 namespace sampler_tests {
 
-using namespace h3::model;
+using namespace tela::model;
 
 std::vector<float> make_shifted_sigmas(int steps, float shift) {
   std::vector<float> out;
@@ -163,9 +163,9 @@ void check_names_and_traits() {
   const std::vector<float> one_nonzero{1.0f, 0.5f};
   const std::vector<float> two_nonzero{1.0f, 0.6f, 0.3f};
   for (const TraitCase& tc : cases) {
-    check::require(h3::parse::named("sampler", tc.name, sampler_names) == tc.sampler,
+    check::require(tela::parse::named("sampler", tc.name, sampler_names) == tc.sampler,
                    std::string("parse failed for ") + tc.name);
-    check::require(h3::parse::name_of(sampler_names, tc.sampler) == tc.name,
+    check::require(tela::parse::name_of(sampler_names, tc.sampler) == tc.name,
                    std::string("name_of failed for ") + tc.name);
     check::require(history_count(tc.sampler) == tc.hist, std::string("history_count mismatch for ") + tc.name);
     check::require(needs_step_noise(tc.sampler) == tc.noise, std::string("needs_step_noise mismatch for ") + tc.name);
@@ -178,10 +178,10 @@ void check_names_and_traits() {
     check::require(noise_count(tc.sampler, two_nonzero) == (tc.noise ? 2 : 0),
                    std::string("noise_count(two_nonzero) mismatch for ") + tc.name);
   }
-  const std::string refused = check::error_of([] { h3::parse::named("sampler", "heun", sampler_names); });
+  const std::string refused = check::error_of([] { tela::parse::named("sampler", "heun", sampler_names); });
   check::require(refused.find("heun") != std::string::npos && refused.find("er_sde") != std::string::npos,
                  "unknown sampler error must list known samplers: " + refused);
-  check::require(!check::error_of([] { h3::parse::named("sampler", "", sampler_names); }).empty(), "empty sampler must throw");
+  check::require(!check::error_of([] { tela::parse::named("sampler", "", sampler_names); }).empty(), "empty sampler must throw");
   const std::vector<float> too_short{1.0f}, nan_end{1.0f, std::numeric_limits<float>::quiet_NaN()};
   check::require(!check::error_of([&] { (void)noise_count(Sampler::lcm, too_short); }).empty(),
                  "noise_count with < 2 sigmas must throw");
@@ -313,14 +313,14 @@ void check_schedules_and_invariants() {
 
 void check_bf16_zero_scratch_ctx() {
   Model model;
-  model.profile.precision.weights = h3::linear::Format::bf16;
-  model.profile.precision.linear = h3::linear::Path::base;
-  const detail::DitScratchBytes sc = detail::measure_dit_scratch(model, 64, 16, 0, h3::plan::Settings{}, 0);
+  model.profile.precision.weights = tela::linear::Format::bf16;
+  model.profile.precision.linear = tela::linear::Path::base;
+  const detail::DitScratchBytes sc = detail::measure_dit_scratch(model, 64, 16, 0, tela::plan::Settings{}, 0);
   check::require(sc.out_scratch == 0, "BF16 DiT without branch LoRA must measure 0 out_scratch bytes");
   alignas(256) std::byte floor_buf[256]{};
-  h3::nn::Ctx ok = h3::nn::Ctx::over(floor_buf, sc.out_scratch, nullptr);
+  tela::nn::Ctx ok = tela::nn::Ctx::over(floor_buf, sc.out_scratch, nullptr);
   check::require(!ok.is_measuring(), "non-null 256 B floor buffer with 0 limit must not be measuring");
-  check::require(!check::error_of([&] { (void)h3::nn::Ctx::over(nullptr, sc.out_scratch, nullptr); }).empty(),
+  check::require(!check::error_of([&] { (void)tela::nn::Ctx::over(nullptr, sc.out_scratch, nullptr); }).empty(),
                  "null scratch buffer must still throw in nn::Ctx::over");
 }
 
@@ -336,7 +336,7 @@ void run() {
 
 namespace capability_tests {
 
-using namespace h3;
+using namespace tela;
 
 struct TempFiles {
   fs::path dir;
@@ -525,9 +525,9 @@ int main() {
     expect_rejected("encode-cache=maybe", "encode-cache");
     require(base.is_vae_encode_int8 && loaded.is_vae_encode_int8 && engine::CodecPaths{}.is_vae_encode_int8,
             "vae-video-enc defaults to int8");
-    require(base.vae_decode_precision == h3::vae::DecodePrecision::int8 &&
-                loaded.vae_decode_precision == h3::vae::DecodePrecision::int8 &&
-                engine::CodecPaths{}.vae_decode_precision == h3::vae::DecodePrecision::int8,
+    require(base.vae_decode_precision == tela::vae::DecodePrecision::int8 &&
+                loaded.vae_decode_precision == tela::vae::DecodePrecision::int8 &&
+                engine::CodecPaths{}.vae_decode_precision == tela::vae::DecodePrecision::int8,
             "vae-video-dec defaults to seam-free int8");
     expect_rejected("quant=vae-video-dec=int8:tile", "vae-video-dec");
     expect_rejected("quant=vae-video-dec=int4:tile", "vae-video-dec");
@@ -541,7 +541,7 @@ int main() {
                                      "quant=vae-video-enc=fp16", "quant=vae-video-dec=int8", "quant=text=int8"});
     require(q.overrides.weights == linear::Format::bf16 && q.overrides.dense == attn::Path::mma_fp8 &&
                 q.overrides.sparse == attn::Path::mma_int8 && !q.is_vae_encode_int8 &&
-                q.vae_decode_precision == h3::vae::DecodePrecision::int8 &&
+                q.vae_decode_precision == tela::vae::DecodePrecision::int8 &&
                 q.video_vae_decode == model::k_vae_int8_file,
             "repeatable quant=<part>=<type> sets all targets");
     const model::Options qa = parse({"quant=attn=fp8"});
@@ -557,15 +557,15 @@ int main() {
     require(qai.overrides.dense == attn::Path::mma_int8 && qai.overrides.sparse == attn::Path::mma_int8,
             "quant=attn=int8 sets both dense and sparse");
     require(parse({"quant=attn-sparse=fp8", "quant=vae-video-dec=int4"}).overrides.sparse == attn::Path::mma_fp8 &&
-                parse({"quant=vae-video-dec=int4"}).vae_decode_precision == h3::vae::DecodePrecision::int4 &&
-                parse({"quant=vae-video-dec=int8:bf16"}).vae_decode_precision == h3::vae::DecodePrecision::int8_bf16 &&
-                parse({"quant=VAE-VIDEO-DEC=INT8:BF16"}).vae_decode_precision == h3::vae::DecodePrecision::int8_bf16 &&
-                parse({"quant=vae-video-dec=int8"}).vae_decode_precision == h3::vae::DecodePrecision::int8,
+                parse({"quant=vae-video-dec=int4"}).vae_decode_precision == tela::vae::DecodePrecision::int4 &&
+                parse({"quant=vae-video-dec=int8:bf16"}).vae_decode_precision == tela::vae::DecodePrecision::int8_bf16 &&
+                parse({"quant=VAE-VIDEO-DEC=INT8:BF16"}).vae_decode_precision == tela::vae::DecodePrecision::int8_bf16 &&
+                parse({"quant=vae-video-dec=int8"}).vae_decode_precision == tela::vae::DecodePrecision::int8,
             "quant=attn-sparse=fp8 and quant=vae-video-dec=int8|int8:bf16|int4 parse cleanly");
     const model::Options q2 = parse({"quant=DIT=INT8", "quant=ATTN-DENSE=INT8", "quant=VAE-VIDEO-DEC=INT8"}, q);
     require(q2.overrides.weights == linear::Format::int8 && q2.overrides.dense == attn::Path::mma_int8 &&
                 q2.video_vae_decode == model::k_vae_int8_file && !q2.is_vae_encode_int8,
-            "incremental quant updates (h3_set path) and case-insensitivity");
+            "incremental quant updates (tela_set path) and case-insensitivity");
     require(parse({"quant=attn-dense=f16"}).overrides.dense == attn::Path::mma_int8_f16, "quant=attn-dense=f16");
     require(parse({"quant=dit=w4a4"}).overrides.weights == linear::Format::int4 &&
                 parse({"quant=DIT=W4A4"}).overrides.weights == linear::Format::int4 &&
@@ -591,7 +591,7 @@ int main() {
       }
       const model::Options qp = parse({"preset=" + qfile.string()});
       require(!qp.is_vae_encode_int8 && qp.overrides.dense == attn::Path::mma_int8 &&
-                  qp.vae_decode_precision == h3::vae::DecodePrecision::int8 &&
+                  qp.vae_decode_precision == tela::vae::DecodePrecision::int8 &&
                   qp.video_vae_decode == model::k_vae_int8_file,
               "quant lines in preset file apply cleanly");
     }
@@ -605,21 +605,21 @@ int main() {
             "step-cache=reuse keeps explicit reuse_blocks");
     require(parse({"step-cache=reuse", "step-cache=off"}).attention.reuse_blocks == 0,
             "step-cache=off resets reuse_blocks to 0");
-    require(base.text_precision == h3::text_encoder::WeightPrecision::int8 &&
+    require(base.text_precision == tela::text_encoder::WeightPrecision::int8 &&
                 !base.has_explicit_text_precision &&
-                parse({"quant=text=int4"}).text_precision == h3::text_encoder::WeightPrecision::int4 &&
-                parse({"quant=text=w4a8"}).text_precision == h3::text_encoder::WeightPrecision::w4a8 &&
+                parse({"quant=text=int4"}).text_precision == tela::text_encoder::WeightPrecision::int4 &&
+                parse({"quant=text=w4a8"}).text_precision == tela::text_encoder::WeightPrecision::w4a8 &&
                 parse({"quant=text=w4a8"}).text_encoder == model::k_text_w4a8_file &&
-                parse({"quant=text=nvfp4"}).text_precision == h3::text_encoder::WeightPrecision::nvfp4 &&
+                parse({"quant=text=nvfp4"}).text_precision == tela::text_encoder::WeightPrecision::nvfp4 &&
                 parse({"quant=text=nvfp4"}).text_encoder == model::k_text_nvfp4_file &&
-                parse({"quant=text=nvfp4a8"}).text_precision == h3::text_encoder::WeightPrecision::nvfp4a8 &&
+                parse({"quant=text=nvfp4a8"}).text_precision == tela::text_encoder::WeightPrecision::nvfp4a8 &&
                 parse({"quant=text=nvfp4a8"}).text_encoder == model::k_text_nvfp4_file &&
-                parse({"quant=text=bf16"}).text_precision == h3::text_encoder::WeightPrecision::bf16 &&
+                parse({"quant=text=bf16"}).text_precision == tela::text_encoder::WeightPrecision::bf16 &&
                 parse({"quant=text=bf16"}).text_encoder == model::k_text_bf16_file &&
                 !parse({"quant=text=nvfp4", "quant=text=auto"}).has_explicit_text_precision &&
                 parse({"text-encoder=custom.safetensors", "quant=text=w4a8"}).text_encoder == "custom.safetensors" &&
                 parse({"text-encoder=custom.safetensors", "quant=text=nvfp4"}).text_encoder == "custom.safetensors" &&
-                parse({"quant=text=int4", "quant=text=int8"}).text_precision == h3::text_encoder::WeightPrecision::int8,
+                parse({"quant=text=int4", "quant=text=int8"}).text_precision == tela::text_encoder::WeightPrecision::int8,
             "quant=text=auto|int8|int4|w4a8|nvfp4|nvfp4a8 toggles text precision and default checkpoint");
     require(base.codec_opsd.mode == engine::RefTokensMode::full && !base.codec_opsd.is_enabled, "ref-tokens defaults to full");
     {
@@ -687,11 +687,11 @@ int main() {
               "window-blend parses auto|average|pin[:carry]|warmup[:steps[:carry]]");
       const model::Options p22 = parse({"window-blend=pin:22"});
       require(parse({"window-blend=pin"}, p22).window_blend == WindowBlend{WindowBlendMode::pin, -1, 0},
-              "h3_set window-blend=pin resets carry_frames from pin:22");
+              "tela_set window-blend=pin resets carry_frames from pin:22");
       const model::Options w4 = parse({"window-blend=warmup:4:22"});
       require(parse({"window-blend=auto"}, w4).window_blend == WindowBlend{WindowBlendMode::auto_, -1, 0} &&
                   parse({"reset=on"}, w4).window_blend == WindowBlend{WindowBlendMode::auto_, -1, 0},
-              "h3_set window-blend=auto and reset=on converge cleanly");
+              "tela_set window-blend=auto and reset=on converge cleanly");
       for (const char* bad_wb : {"window-blend=", "window-blend=bogus", "window-blend=average:4",
                                  "window-blend=auto:1", "window-blend=pin:3", "window-blend=pin:22:extra",
                                  "window-blend=warmup:0", "window-blend=warmup:-1", "window-blend=warmup:4:3",
@@ -796,11 +796,11 @@ int main() {
 
       engine::Picture pic;
       pic.width = 4096, pic.height = 2304;
-      const std::vector<h3_picture> views = cli::make_sheet_views({pic}, bundle.sheets);
+      const std::vector<tela_picture> views = cli::make_sheet_views({pic}, bundle.sheets);
       require(views.size() == 1 &&
                   std::abs(views[0].megapixels - 4096.0 * 2048.0 / 2304.0 * 2048.0 / (1024.0 * 1024.0)) < 1e-9,
               "make_sheet_views folds a :max short edge into the picture megapixels");
-      const std::vector<h3_picture> matched = cli::make_sheet_views({pic}, {cli::SheetRef{}});
+      const std::vector<tela_picture> matched = cli::make_sheet_views({pic}, {cli::SheetRef{}});
       require(matched.size() == 1 && matched[0].megapixels == 0.0,
               "make_sheet_views leaves a plain image ref at the generation area");
       for (const char* bad_ref : {"face.png:max:max", "face.png:match:match", "face.png:max:match",
@@ -906,9 +906,9 @@ int main() {
     require(preset_error("# only a comment\nlora=a\n").empty(), "comments and blank lines parse");
 
 #ifdef _WIN32
-    const fs::path h3_bin = h3::os::executable_dir() / "tela.exe";
+    const fs::path h3_bin = tela::os::executable_dir() / "tela.exe";
 #else
-    const fs::path h3_bin = h3::os::executable_dir() / "tela";
+    const fs::path h3_bin = tela::os::executable_dir() / "tela";
 #endif
     require(fs::exists(h3_bin), "missing tela binary at " + h3_bin.string());
 
@@ -949,7 +949,7 @@ int main() {
     expect_cli(h3_bin, {"render", "--ref", "a.wav:0.5mp", "-o", "out.mp4"}, {"audio"});
     expect_cli(h3_bin, {"render", "--prompt", "@/no/such/prompt.txt", "-o", "out.mp4"}, {"cannot read"});
 
-    const fs::path scratch = fs::temp_directory_path() / ("engine_options_cli_" + std::to_string(h3::os::process_id()));
+    const fs::path scratch = fs::temp_directory_path() / ("engine_options_cli_" + std::to_string(tela::os::process_id()));
     fs::create_directories(scratch);
     const auto cleanup = [&] { fs::remove_all(scratch); };
     try {
@@ -1067,15 +1067,15 @@ int main() {
                   "--window-rope", "bogus", "-o", (scratch / "out.mp4").string()},
                  {"window-rope"});
       {
-        require(h3_abi_version() == 5u, "h3_abi_version == 5");
-        require(h3_inputs_bytes() == sizeof(h3_inputs), "h3_inputs_bytes");
-        require(h3_outputs_bytes() == sizeof(h3_outputs), "h3_outputs_bytes");
-        require(h3_picture_bytes() == sizeof(h3_picture), "h3_picture_bytes");
-        require(h3_video_bytes() == sizeof(h3_video), "h3_video_bytes");
-        require(h3_audio_ref_bytes() == sizeof(h3_audio_ref), "h3_audio_ref_bytes");
-        require(h3_output_spec_bytes() == sizeof(h3_output_spec), "h3_output_spec_bytes");
-        require(h3_progress_event_bytes() == sizeof(h3_progress_event), "h3_progress_event_bytes");
-        require(h3_free_vram(nullptr) == 1, "h3_free_vram(NULL) fails cleanly");
+        require(tela_abi_version() == 5u, "tela_abi_version == 5");
+        require(tela_inputs_bytes() == sizeof(tela_inputs), "tela_inputs_bytes");
+        require(tela_outputs_bytes() == sizeof(tela_outputs), "tela_outputs_bytes");
+        require(tela_picture_bytes() == sizeof(tela_picture), "tela_picture_bytes");
+        require(tela_video_bytes() == sizeof(tela_video), "tela_video_bytes");
+        require(tela_audio_ref_bytes() == sizeof(tela_audio_ref), "tela_audio_ref_bytes");
+        require(tela_output_spec_bytes() == sizeof(tela_output_spec), "tela_output_spec_bytes");
+        require(tela_progress_event_bytes() == sizeof(tela_progress_event), "tela_progress_event_bytes");
+        require(tela_free_vram(nullptr) == 1, "tela_free_vram(NULL) fails cleanly");
 
         const model::Options r10 = parse({"cfg=3.5", "prompt-neg=blurry, deformed", "sampler=euler", "dwd-adapter=pi_dwd.safetensors"});
         require(r10.cfg_scale == 3.5f && r10.prompt_neg == "blurry, deformed" &&
@@ -1165,7 +1165,7 @@ int main() {
 
       {
         const CliResult ver = run_h3(h3_bin, {"--version"});
-        require(ver.code == 0 && ver.output.find("sfumato tela " H3_VERSION " (abi v5)") != std::string::npos,
+        require(ver.code == 0 && ver.output.find("sfumato tela " TELA_VERSION " (abi v5)") != std::string::npos,
                 "--version output: " + ver.output);
         const CliResult hlp = run_h3(h3_bin, {"--help"});
         require(hlp.code == 0 && hlp.output.find("tela doctor") != std::string::npos &&
@@ -1232,28 +1232,28 @@ int main() {
                                g_tm("TELA_MODELS"), g_cm("COMFYUI_MODELS"), g_tc("TELA_CACHE"),
                                g_tv("TELA_VRAM_BUDGET"), g_gl("TELA_GPU_LIMIT"), g_tp("TELA_PRELOAD_CODECS");
 
-        require(h3::parse::resolve_models_dir().empty(), "empty models dir when none exist");
+        require(tela::parse::resolve_models_dir().empty(), "empty models dir when none exist");
         const std::string miss_doc = cli::format_doctor_text(cli::DoctorReport{}, false);
         require(miss_doc.find("~/.tela/models") != std::string::npos, "doctor missing-models hints ~/.tela/models: " + miss_doc);
 
         const fs::path comfy = fake_home / "ComfyUI" / "models";
         fs::create_directories(comfy);
-        require(h3::parse::resolve_models_dir() == comfy, "fallback to ~/ComfyUI/models");
+        require(tela::parse::resolve_models_dir() == comfy, "fallback to ~/ComfyUI/models");
 
-        const fs::path tela = fake_home / ".tela" / "models";
-        fs::create_directories(tela);
-        require(h3::parse::resolve_models_dir() == tela, "~/.tela/models beats ~/ComfyUI/models");
+        const fs::path tela_home_dir = fake_home / ".tela" / "models";
+        fs::create_directories(tela_home_dir);
+        require(tela::parse::resolve_models_dir() == tela_home_dir, "~/.tela/models beats ~/ComfyUI/models");
 
         const fs::path tela_dir = scratch / "env_tela_models";
-        h3::os::set_env("TELA_MODELS", tela_dir.string().c_str());
-        require(h3::parse::resolve_models_dir() == tela_dir, "$TELA_MODELS beats ~/.tela/models");
+        tela::os::set_env("TELA_MODELS", tela_dir.string().c_str());
+        require(tela::parse::resolve_models_dir() == tela_dir, "$TELA_MODELS beats ~/.tela/models");
 
         auto parse_eng = [](std::initializer_list<std::string_view> p, engine::Options b = {}) {
           std::vector<std::string_view> v(p);
           return engine::parse(v, std::move(b));
         };
         const fs::path cli_dir = scratch / "cli_models";
-        require(h3::parse::resolve_models_dir(cli_dir) == cli_dir, "--models beats $TELA_MODELS");
+        require(tela::parse::resolve_models_dir(cli_dir) == cli_dir, "--models beats $TELA_MODELS");
         const std::string opt_cli_str = "models=" + cli_dir.string();
         engine::Options opt_cli = parse_eng({opt_cli_str});
         engine::apply_env_defaults(opt_cli);
@@ -1262,15 +1262,15 @@ int main() {
         engine::apply_env_defaults(opt_env);
         require(opt_env.models == tela_dir, "apply_env_defaults picks $TELA_MODELS when unset");
 
-        require(h3::parse::default_cache_dir() == fake_home / ".cache" / "h3", "default cache dir is ~/.cache/h3");
-        h3::os::set_env("TELA_CACHE", "/tmp/tela_cache_test");
-        require(h3::parse::default_cache_dir() == fs::path("/tmp/tela_cache_test"), "$TELA_CACHE overrides default");
+        require(tela::parse::default_cache_dir() == fake_home / ".cache" / "tela", "default cache dir is ~/.cache/tela");
+        tela::os::set_env("TELA_CACHE", "/tmp/tela_cache_test");
+        require(tela::parse::default_cache_dir() == fs::path("/tmp/tela_cache_test"), "$TELA_CACHE overrides default");
 
-        h3::os::set_env("TELA_VRAM_BUDGET", "12gb");
-        h3::os::set_env("TELA_RAM_BUDGET", "16gb");
-        h3::os::set_env("TELA_SPILL_DIR", "/tmp/tela_spill_env");
-        h3::os::set_env("TELA_GPU_LIMIT", "60%");
-        h3::os::set_env("TELA_PRELOAD_CODECS", "on");
+        tela::os::set_env("TELA_VRAM_BUDGET", "12gb");
+        tela::os::set_env("TELA_RAM_BUDGET", "16gb");
+        tela::os::set_env("TELA_SPILL_DIR", "/tmp/tela_spill_env");
+        tela::os::set_env("TELA_GPU_LIMIT", "60%");
+        tela::os::set_env("TELA_PRELOAD_CODECS", "on");
         engine::Options env_tela = parse_eng({});
         engine::apply_env_defaults(env_tela);
         require(env_tela.vram_budget_bytes == (std::size_t(12) << 30) &&
@@ -1286,16 +1286,16 @@ int main() {
                     cli_override.has_explicit_ram_budget && cli_override.gpu_limit == 100 &&
                     !cli_override.is_preload_codecs,
                 "explicit auto/off CLI options beat env vars");
-        h3::os::unset_env("TELA_RAM_BUDGET");
-        h3::os::unset_env("TELA_SPILL_DIR");
+        tela::os::unset_env("TELA_RAM_BUDGET");
+        tela::os::unset_env("TELA_SPILL_DIR");
 
-        h3::os::set_env("TELA_GPU_LIMIT", "5");
-        const std::string bad_env_gl = check::error_of([] { (void)h3::parse::default_gpu_limit(); });
+        tela::os::set_env("TELA_GPU_LIMIT", "5");
+        const std::string bad_env_gl = check::error_of([] { (void)tela::parse::default_gpu_limit(); });
         require(bad_env_gl.find("TELA_GPU_LIMIT") != std::string::npos, "invalid TELA_GPU_LIMIT throws naming env var: " + bad_env_gl);
-        h3::os::set_env("TELA_GPU_LIMIT", "off");
-        require(h3::parse::default_gpu_limit() == 100, "TELA_GPU_LIMIT=off resolves to 100");
-        h3::os::set_env("TELA_GPU_LIMIT", "auto");
-        require(h3::parse::default_gpu_limit() == 100, "TELA_GPU_LIMIT=auto resolves to 100");
+        tela::os::set_env("TELA_GPU_LIMIT", "off");
+        require(tela::parse::default_gpu_limit() == 100, "TELA_GPU_LIMIT=off resolves to 100");
+        tela::os::set_env("TELA_GPU_LIMIT", "auto");
+        require(tela::parse::default_gpu_limit() == 100, "TELA_GPU_LIMIT=auto resolves to 100");
 
         require(parse({}).attention.ref_cache == plan::RefCache::off, "ref-cache defaults to off");
         require(parse({"ref-cache=dna"}).attention.ref_cache == plan::RefCache::on &&
@@ -1331,55 +1331,55 @@ int main() {
         check::EnvGuard g_home("HOME", mr_home.string()), g_up("USERPROFILE", mr_home.string()),
                                g_tm("TELA_MODELS"), g_cm("COMFYUI_MODELS");
 
-        require(h3::parse::is_bare_filename("foo.safetensors") && h3::parse::is_bare_filename("qwen2-tokenizer"),
+        require(tela::parse::is_bare_filename("foo.safetensors") && tela::parse::is_bare_filename("qwen2-tokenizer"),
                 "bare filenames detected");
         for (const char* non_bare : {"", "/abs/foo.safetensors", "./foo.safetensors", "../foo.safetensors",
                                      "sub/foo.safetensors", R"(sub\foo.safetensors)", R"(C:\foo.safetensors)",
                                      "C:foo.safetensors", ".", ".."}) {
-          require(!h3::parse::is_bare_filename(non_bare),
+          require(!tela::parse::is_bare_filename(non_bare),
                   std::string("non-bare path rejected: '") + non_bare + "'");
         }
 
-        require(h3::parse::expand_env_path("  \"~/custom/models\"  ") == mr_home / "custom/models",
+        require(tela::parse::expand_env_path("  \"~/custom/models\"  ") == mr_home / "custom/models",
                 "expand_env_path trims quotes/whitespace and expands ~/");
-        require(h3::parse::expand_env_path(R"(  '~\win_models'  )") == mr_home / "win_models",
+        require(tela::parse::expand_env_path(R"(  '~\win_models'  )") == mr_home / "win_models",
                 "expand_env_path trims single quotes and expands ~\\");
 
         const fs::path comfy_root = mr_base / "comfy_root";
         fs::create_directories(comfy_root / "models" / "loras");
-        require(h3::parse::normalize_comfy_models(comfy_root) == comfy_root / "models",
+        require(tela::parse::normalize_comfy_models(comfy_root) == comfy_root / "models",
                 "normalize_comfy_models detects ComfyUI/models");
         const fs::path comfy_port = mr_base / "comfy_portable";
         fs::create_directories(comfy_port / "ComfyUI" / "models" / "vae");
-        require(h3::parse::normalize_comfy_models(comfy_port) == comfy_port / "ComfyUI" / "models",
+        require(tela::parse::normalize_comfy_models(comfy_port) == comfy_port / "ComfyUI" / "models",
                 "normalize_comfy_models detects Windows Portable ComfyUI/models");
-        require(h3::parse::normalize_comfy_models(comfy_root / "models") == comfy_root / "models",
+        require(tela::parse::normalize_comfy_models(comfy_root / "models") == comfy_root / "models",
                 "normalize_comfy_models keeps direct models dir");
 
         fs::create_directories(mr_comfy / "diffusion_models");
         fs::create_directories(mr_comfy / "text_encoders" / "qwen2-tokenizer");
         fs::create_directories(mr_comfy / "vae");
         fs::create_directories(mr_comfy / "loras");
-        require(h3::parse::writable_models_dir() == mr_tela,
+        require(tela::parse::writable_models_dir() == mr_tela,
                 "writable_models_dir never targets ComfyUI even when ~/.tela/models does not exist yet");
 
         fs::create_directories(mr_tela / "diffusion_models");
         fs::create_directories(mr_tela / "loras");
         fs::create_directories(mr_tela / "vae");
-        const auto roots = h3::parse::model_search_roots();
+        const auto roots = tela::parse::model_search_roots();
         require(roots.size() == 2 && roots[0].dir == mr_tela && std::string_view(roots[0].source) == "tela" &&
                     roots[1].dir == mr_comfy && std::string_view(roots[1].source) == "comfyui",
                 "model_search_roots orders [tela, comfyui]");
 
-        h3::os::set_env("COMFYUI_MODELS", "off");
-        require(h3::parse::model_search_roots().size() == 1, "COMFYUI_MODELS=off disables ComfyUI fallback");
-        h3::os::set_env("COMFYUI_MODELS", " NONE ");
-        require(h3::parse::model_search_roots().size() == 1, "COMFYUI_MODELS=none disables ComfyUI fallback");
-        h3::os::set_env("COMFYUI_MODELS", ("\"" + comfy_port.string() + "\"").c_str());
-        const auto port_roots = h3::parse::model_search_roots();
+        tela::os::set_env("COMFYUI_MODELS", "off");
+        require(tela::parse::model_search_roots().size() == 1, "COMFYUI_MODELS=off disables ComfyUI fallback");
+        tela::os::set_env("COMFYUI_MODELS", " NONE ");
+        require(tela::parse::model_search_roots().size() == 1, "COMFYUI_MODELS=none disables ComfyUI fallback");
+        tela::os::set_env("COMFYUI_MODELS", ("\"" + comfy_port.string() + "\"").c_str());
+        const auto port_roots = tela::parse::model_search_roots();
         require(port_roots.size() == 2 && port_roots[1].dir == comfy_port / "ComfyUI" / "models",
                 "COMFYUI_MODELS smart-normalizes quoted portable root");
-        h3::os::unset_env("COMFYUI_MODELS");
+        tela::os::unset_env("COMFYUI_MODELS");
 
         {
           const fs::path link_home = fs::absolute(scratch / "link_home");
@@ -1389,7 +1389,7 @@ int main() {
           fs::create_directory_symlink(link_home / "ComfyUI" / "models", link_home / ".tela" / "models", sym_ec);
           if (!sym_ec) {
             check::EnvGuard g_lh("HOME", link_home.string()), g_lup("USERPROFILE", link_home.string());
-            const auto dedup = h3::parse::model_search_roots();
+            const auto dedup = tela::parse::model_search_roots();
             require(dedup.size() == 1 && std::string_view(dedup[0].source) == "tela",
                     "symlinked ~/.tela/models -> ~/ComfyUI/models deduplicates to 1 root");
           }
@@ -1415,18 +1415,18 @@ int main() {
           { std::ofstream(mr_cwd / "only_comfy.safetensors") << "cwd_hijack"; }
           { std::ofstream(mr_cwd / "cwd_only.safetensors") << "cwd_only"; }
 
-          require(h3::parse::resolve_model("only_comfy.safetensors", "loras", roots, "lora") ==
+          require(tela::parse::resolve_model("only_comfy.safetensors", "loras", roots, "lora") ==
                       mr_comfy / "loras" / "only_comfy.safetensors",
                   "bare filename resolves from comfyui and is never hijacked by CWD");
-          require(h3::parse::resolve_model("shared.safetensors", "loras", roots, "lora") ==
+          require(tela::parse::resolve_model("shared.safetensors", "loras", roots, "lora") ==
                       mr_tela / "loras" / "shared.safetensors",
                   "tela root wins over comfyui on collision");
-          require(h3::parse::resolve_model("qwen2-tokenizer", "text_encoders", roots, "tokenizer") ==
+          require(tela::parse::resolve_model("qwen2-tokenizer", "text_encoders", roots, "tokenizer") ==
                       mr_comfy / "text_encoders" / "qwen2-tokenizer",
                   "resolve_model finds directory assets via fs::exists");
 
           const std::string miss_err = check::error_of([&] {
-            (void)h3::parse::resolve_model("cwd_only.safetensors", "loras", roots, "lora");
+            (void)tela::parse::resolve_model("cwd_only.safetensors", "loras", roots, "lora");
           });
           require(miss_err.find("lora") != std::string::npos &&
                       miss_err.find("cwd_only.safetensors") != std::string::npos &&
@@ -1435,18 +1435,18 @@ int main() {
                   "missing bare asset throws listing role, filename, and all searched roots: " + miss_err);
 
           for (const char* exp_p : {"./only_comfy.safetensors", "../x.safetensors", "/abs/x.safetensors", "C:x.safetensors"}) {
-            require(h3::parse::resolve_model(exp_p, "loras", roots, "lora") == fs::path(exp_p),
+            require(tela::parse::resolve_model(exp_p, "loras", roots, "lora") == fs::path(exp_p),
                     std::string("explicit path bypasses roots with zero fallback: ") + exp_p);
           }
         }
 
         fs::create_directories(mr_explicit / "loras");
-        const auto iso_roots = h3::parse::model_search_roots(mr_explicit);
+        const auto iso_roots = tela::parse::model_search_roots(mr_explicit);
         require(iso_roots.size() == 1 && iso_roots[0].dir == mr_explicit &&
                     std::string_view(iso_roots[0].source) == "explicit",
                 "--models enforces strict single-root isolation");
         const std::string iso_err = check::error_of([&] {
-          (void)h3::parse::resolve_model("only_comfy.safetensors", "loras", iso_roots, "lora");
+          (void)tela::parse::resolve_model("only_comfy.safetensors", "loras", iso_roots, "lora");
         });
         require(iso_err.find("[explicit]") != std::string::npos && iso_err.find("[comfyui]") == std::string::npos,
                 "--models isolation never falls back to ComfyUI: " + iso_err);
@@ -1456,11 +1456,11 @@ int main() {
         require(model::find_default_image_vae(roots) == mr_comfy / "vae" / model::k_ostris_image_vae_file,
                 "find_default_image_vae falls back to comfyui");
 
-        require(h3::quant::resolve_act_scales({}, {}, {.primary_filename = "custom-act-scales.safetensors", .model_label = "H3"},
+        require(tela::quant::resolve_act_scales({}, {}, {.primary_filename = "custom-act-scales.safetensors", .model_label = "H3"},
                                               nullptr, roots) == mr_comfy / "custom-act-scales.safetensors",
                 "resolve_act_scales scans multi-root fallback");
         require(!check::error_of([&] {
-                  (void)h3::quant::resolve_act_scales({}, {}, {.primary_filename = "custom-act-scales.safetensors", .model_label = "H3"},
+                  (void)tela::quant::resolve_act_scales({}, {}, {.primary_filename = "custom-act-scales.safetensors", .model_label = "H3"},
                                                       nullptr, iso_roots);
                 }).empty(),
                 "resolve_act_scales respects --models isolation");
@@ -1475,11 +1475,11 @@ int main() {
         require(hset_base.models == mr_tela && !hset_base.has_explicit_models,
                 "apply_env_defaults sets models without marking has_explicit_models");
         const engine::Options hset_next = parse_eng2({"lora=only_comfy.safetensors"}, hset_base);
-        require(!hset_next.has_explicit_models, "h3_set preserves ComfyUI fallback when --models was not passed");
+        require(!hset_next.has_explicit_models, "tela_set preserves ComfyUI fallback when --models was not passed");
         const std::string hset_exp_str = "models=" + mr_explicit.string();
         const engine::Options hset_exp = parse_eng2({hset_exp_str}, hset_next);
         require(hset_exp.has_explicit_models && parse_eng2({"lora=a.safetensors"}, hset_exp).has_explicit_models,
-                "explicit --models sets and retains has_explicit_models across h3_set");
+                "explicit --models sets and retains has_explicit_models across tela_set");
         require(!parse_eng2({"reset=on"}, hset_exp).has_explicit_models, "reset=on clears has_explicit_models");
 
         const cli::DoctorReport dr_multi = cli::collect_doctor_report(0);
@@ -1529,12 +1529,12 @@ int main() {
                 "default keyframe_until is 0.f (FL2VA never drops keyframes)");
 
         const model::Options preset_only = parse({"preset=viggle-remake"});
-        require(preset_only.pack.is_remake && preset_only.pack.sampler == h3::model::Sampler::euler &&
+        require(preset_only.pack.is_remake && preset_only.pack.sampler == tela::model::Sampler::euler &&
                     preset_only.cfg_scale == 1.0f && preset_only.pack.knots.size() == 7 &&
                     preset_only.pack.audio_mode == engine::AudioMode::forced &&
                     std::abs(preset_only.pack.megapixels - 0.38) < 1e-6 &&
                     preset_only.pack.keyframe_until == 0.9f &&
-                    preset_only.attention.variant == h3::plan::Variant::spark &&
+                    preset_only.attention.variant == tela::plan::Variant::spark &&
                     preset_only.loras.empty() && preset_only.checkpoint.empty(),
                 "--preset viggle-remake resolves by name and sets all remake fields");
 
@@ -1651,8 +1651,8 @@ int main() {
           std::error_code sym_ec;
           fs::create_symlink(fs::absolute(pika_file), pika_link, sym_ec);
 
-          const h3::parse::ModelRoot root{fake_models, "test"};
-          const std::span<const h3::parse::ModelRoot> roots(&root, 1);
+          const tela::parse::ModelRoot root{fake_models, "test"};
+          const std::span<const tela::parse::ModelRoot> roots(&root, 1);
 
           {
             const std::vector<std::string_view> args = {"lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1.0"};
@@ -1665,7 +1665,7 @@ int main() {
             require(m_direct.loras.size() == 1 && m_direct.auto_preset_lora_count == 0 &&
                         m_direct.loras[0].strength == 1.0f && m_direct.is_auto_preset &&
                         engine::preset_label(m_direct) == "default.txt (auto)" && !m_direct.has_explicit_knots,
-                    "h3::model::parse replay must keep exactly 1 Pika LoRA (not 2) and preserve preset metadata");
+                    "tela::model::parse replay must keep exactly 1 Pika LoRA (not 2) and preserve preset metadata");
 
             model::Options m_resolved = model::parse(eng, false);
             const std::string err = capture_stderr([&] { engine::resolve_loras(m_resolved, roots, true); });
@@ -1800,26 +1800,26 @@ int main() {
             write_h3_stub(ckpt_f, true);
             {
               const std::uint16_t z = 0x3f80;
-              const h3::TensorView tv{h3::Dtype::bf16, {1, 1}, reinterpret_cast<const std::byte*>(&z), sizeof(z)};
-              const std::vector<std::pair<std::string, h3::TensorView>> lt = {
+              const tela::TensorView tv{tela::Dtype::bf16, {1, 1}, reinterpret_cast<const std::byte*>(&z), sizeof(z)};
+              const std::vector<std::pair<std::string, tela::TensorView>> lt = {
                   {"blocks.0.attn.qkv_proj.lora_down.weight", tv}};
-              h3::write_safetensors(lora_f, lt);
+              tela::write_safetensors(lora_f, lt);
             }
             std::ofstream(vae_f) << "v";
             std::ofstream(vae_d) << "vd";
             std::ofstream(aud_f) << "a";
             std::ofstream(ref_f) << "r";
             std::ofstream(up_f) << "u";
-            const h3::parse::ModelRoot lroot{log_models, "test"};
-            const std::span<const h3::parse::ModelRoot> lroots(&lroot, 1);
+            const tela::parse::ModelRoot lroot{log_models, "test"};
+            const std::span<const tela::parse::ModelRoot> lroots(&lroot, 1);
 
             const std::string silent_rm = capture_stderr([&] {
-              require(h3::parse::resolve_model("minimax-h3-test.safetensors", "diffusion_models", lroots, "checkpoint",
+              require(tela::parse::resolve_model("minimax-h3-test.safetensors", "diffusion_models", lroots, "checkpoint",
                                                true, false) == ckpt_f,
                       "silent resolve_model resolves bare filename");
               require(engine::resolve_upscaler_path("seedvr2_test.safetensors", lroots, false) == up_f,
                       "silent resolve_upscaler_path resolves bare filename");
-              require(h3::refmod::resolve_path("test_rm", lroots, false) == ref_f,
+              require(tela::refmod::resolve_path("test_rm", lroots, false) == ref_f,
                       "silent refmod::resolve_path resolves bare name");
               model::Options mo{};
               model::resolve_vae_paths(mo, lroots, true, false);
@@ -1830,7 +1830,7 @@ int main() {
             require(silent_rm.empty(), "emit_log=false must suppress all model resolution logs, got: " + silent_rm);
 
             const std::string loud_rm = capture_stderr([&] {
-              (void)h3::parse::resolve_model("minimax-h3-test.safetensors", "diffusion_models", lroots, "checkpoint",
+              (void)tela::parse::resolve_model("minimax-h3-test.safetensors", "diffusion_models", lroots, "checkpoint",
                                              true, true);
             });
             require(count_substr(loud_rm, "model checkpoint=") == 1,
@@ -1903,7 +1903,7 @@ int main() {
                             g_pc("TELA_PRELOAD_CODECS", "on");
 
             const cli::DoctorReport drep = cli::collect_doctor_report(0, scratch / "no_models_here");
-            require(drep.os_name == (h3::os::k_is_windows ? "windows" : "linux"), "doctor reports OS");
+            require(drep.os_name == (tela::os::k_is_windows ? "windows" : "linux"), "doctor reports OS");
             require(drep.spill_dir == doc_spill && drep.spill_writable && drep.spill_free_bytes > 0,
                     "doctor probes spill_dir writable and free bytes");
             require(drep.ram_budget_bytes == (std::size_t(12) << 30), "doctor reports TELA_RAM_BUDGET");

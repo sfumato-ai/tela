@@ -41,7 +41,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3 {
+namespace tela {
 namespace {
 
 namespace fs = std::filesystem;
@@ -294,15 +294,15 @@ model::Options resolve_options(model::Options options, bool query_gpu = true, bo
   return options;
 }
 
-model::CalibrateProgress make_calibrate_cb(h3_progress_fn fn, void* ctx, int cc, std::string gpu_name,
+model::CalibrateProgress make_calibrate_cb(tela_progress_fn fn, void* ctx, int cc, std::string gpu_name,
                                            const char* quant, std::size_t vram_budget, cudaStream_t stream,
                                            std::string fallback_label) {
   if (!fn) return {};
   return [fn, ctx, cc, gpu_name = std::move(gpu_name), quant, vram_budget, stream,
           fallback_label = std::move(fallback_label)](int done, int total, double elapsed_ms, std::string_view label) {
     const std::string lbl = label.empty() ? fallback_label : std::string(label);
-    h3_progress_event ev{};
-    ev.stage = H3_STAGE_CALIBRATE, ev.block = done, ev.blocks = ev.total_blocks = total, ev.cc = cc;
+    tela_progress_event ev{};
+    ev.stage = TELA_STAGE_CALIBRATE, ev.block = done, ev.blocks = ev.total_blocks = total, ev.cc = cc;
     ev.gpu_name = gpu_name.c_str(), ev.quant = quant, ev.vram_budget = vram_budget, ev.stage_ms = elapsed_ms;
     ev.encode_ms = ev.dit_ms = ev.decode_ms = -1.0, ev.cuda_stream = stream;
     ev.label = lbl.empty() ? nullptr : lbl.c_str();
@@ -424,14 +424,14 @@ void attach_dit_progress(model::Model& model, RenderState& s, model::Progress& d
   b.width = s.request.video_w * 16, b.height = s.request.video_h * 16;
   b.video_t = s.request.video_t, b.video_h = s.request.video_h, b.video_w = s.request.video_w;
   b.packed_rows = packed_rows, b.resident_blocks = model.resident_blocks, b.stream_bytes = streamed_bytes(model);
-  s.relay.emit(H3_STAGE_SAMPLE_START);
+  s.relay.emit(TELA_STAGE_SAMPLE_START);
   dit_progress.ctx = &s.relay;
   dit_progress.on_block = [](void* ctx, int step, int steps_, int block, int blocks, cudaStream_t st) {
     auto* r = static_cast<ProgressRelay*>(ctx);
     if (r->cancel && r->cancel->load(std::memory_order_acquire)) throw std::runtime_error("render cancelled");
     if (!r->fn) return;
-    h3_progress_event ev = r->base;
-    ev.stage = H3_STAGE_BLOCK, ev.step = step, ev.steps = steps_, ev.block = block, ev.blocks = blocks, ev.cuda_stream = st;
+    tela_progress_event ev = r->base;
+    ev.stage = TELA_STAGE_BLOCK, ev.step = step, ev.steps = steps_, ev.block = block, ev.blocks = blocks, ev.cuda_stream = st;
     r->fn(r->ctx, &ev);
   };
   dit_progress.on_step_x0 = [](void* ctx, int step, int steps_, const float* denoised, bool is_device,
@@ -440,15 +440,15 @@ void attach_dit_progress(model::Model& model, RenderState& s, model::Progress& d
     if (r->cancel && r->cancel->load(std::memory_order_acquire)) throw std::runtime_error("render cancelled");
     if (!r->fn) return;
     r->base.dit_ms = (r->base.dit_ms < 0.0 ? 0.0 : r->base.dit_ms) + step_ms;
-    h3_progress_event ev = r->base;
-    ev.stage = H3_STAGE_STEP_X0, ev.step = step, ev.steps = steps_, ev.video_t = vt, ev.video_h = vh, ev.video_w = vw;
+    tela_progress_event ev = r->base;
+    ev.stage = TELA_STAGE_STEP_X0, ev.step = step, ev.steps = steps_, ev.video_t = vt, ev.video_h = vh, ev.video_w = vw;
     ev.stage_ms = step_ms, ev.denoised = denoised, ev.is_device = is_device ? 1 : 0, ev.cuda_stream = st;
     r->fn(r->ctx, &ev);
   };
   model.progress = &dit_progress;
 }
 
-void emit_summary(const model::Model& model, const h3_inputs& in, RenderState& s, const engine::Decoded& decoded,
+void emit_summary(const model::Model& model, const tela_inputs& in, RenderState& s, const engine::Decoded& decoded,
                   const engine::RenderResult& out, double dit_ms, double total_ms) {
   if (!in.request && !s.relay.fn) {
     const std::string up_str = s.upscale_ms > 0.0 ? std::format(" upscale_ms={:.1f}", s.upscale_ms) : std::string{};
@@ -457,7 +457,7 @@ void emit_summary(const model::Model& model, const h3_inputs& in, RenderState& s
                               s.prompt_ms, s.sheet_ms, s.keyframe_ms, s.guide_ms, s.sound_ms, out.pack_ms,
                               out.restore_ms, up_str, out.sample_ms, out.decode_ms));
   }
-  if (s.relay.fn) s.relay.base.dit_ms = dit_ms, s.relay.emit(H3_STAGE_DONE, total_ms);
+  if (s.relay.fn) s.relay.base.dit_ms = dit_ms, s.relay.emit(TELA_STAGE_DONE, total_ms);
   const int frames = vae::Decoder::output_frames(s.request.video_t);
   engine::RenderLine line{.name = s.name, .output_s = frames <= 1 ? 0.0 : frames / 24.0,
                           .megapixels = double(s.request.video_h) * 16 * s.request.video_w * 16 / (1024.0 * 1024.0),
@@ -496,7 +496,7 @@ class H3Pipeline final : public engine::Pipeline {
             .quant = meta_quant_name(model_.profile.precision)};
   }
 
-  void configure(const engine::Options& common, const gpu::Profile&, cudaStream_t stream, h3_progress_fn fn,
+  void configure(const engine::Options& common, const gpu::Profile&, cudaStream_t stream, tela_progress_fn fn,
                  void* ctx) override {
     const auto start = Clock::now();
     model::Options next = resolve_options(model::parse(common, false));
@@ -568,9 +568,9 @@ class H3Pipeline final : public engine::Pipeline {
       write_banner(since_ms(start) / 1000.0);
   }
 
-  engine::RenderResult render(const h3_inputs& in, cudaStream_t stream, h3_progress_fn fn, void* ctx) override {
+  engine::RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) override {
     if (!is_ready_)
-      throw std::runtime_error("the engine has no weights loaded: the last h3_set failed, set valid options again");
+      throw std::runtime_error("the engine has no weights loaded: the last tela_set failed, set valid options again");
     models::h3::check_inputs(in);
     const auto start = Clock::now();
     engine::RenderResult out;
@@ -776,7 +776,7 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   void stage_weights(const ConfigurePlan& plan, const fs::path& overlay, std::span<const lora::File> next_eff,
-                     ConfigureStage& stage, cudaStream_t stream, h3_progress_fn fn, void* ctx,
+                     ConfigureStage& stage, cudaStream_t stream, tela_progress_fn fn, void* ctx,
                      bool& weights_released, bool& rebranch_started) {
     if (plan.weights == WeightAction::keep) return;
     if (plan.weights == WeightAction::rebranch) {
@@ -883,7 +883,7 @@ class H3Pipeline final : public engine::Pipeline {
                                .resident_blocks = model_.resident_blocks, .total_blocks = model::block_count}));
   }
 
-  model::Result run_dit(RenderState& s, const h3_inputs& in, cudaStream_t stream, engine::RenderResult& out) {
+  model::Result run_dit(RenderState& s, const tela_inputs& in, cudaStream_t stream, engine::RenderResult& out) {
     auto mark = Clock::now();
     model::Progress dit_progress{};
     ScopeGuard detach_progress{[&] { model_.progress = nullptr; }};
@@ -967,7 +967,7 @@ class H3Pipeline final : public engine::Pipeline {
     models::h3::release_dit_host_pins(model_, stream);
     if (s.relay.fn) {
       s.relay.base.dit_ms = dit_res.refiner_ms + std::accumulate(dit_res.step_ms.begin(), dit_res.step_ms.end(), 0.0);
-      s.relay.emit(H3_STAGE_DECODE_START);
+      s.relay.emit(TELA_STAGE_DECODE_START);
     }
     const auto mark = Clock::now();
     engine::Decoded decoded;
@@ -988,7 +988,7 @@ class H3Pipeline final : public engine::Pipeline {
           s.relay.base.decoded_w = decoded.width, s.relay.base.decoded_h = decoded.height;
         }
       }
-      s.relay.emit(H3_STAGE_DECODE_DONE, out.decode_ms);
+      s.relay.emit(TELA_STAGE_DECODE_DONE, out.decode_ms);
     }
     return decoded;
   }
@@ -1022,7 +1022,7 @@ void validate_options(const engine::Options& common) {
   }
 }
 
-void quantize_model(const engine::Options& common, const fs::path& out_path, cudaStream_t stream, h3_progress_fn fn,
+void quantize_model(const engine::Options& common, const fs::path& out_path, cudaStream_t stream, tela_progress_fn fn,
                     void* ctx) {
   const model::Options opts = resolve_options(model::parse(common, false));
   check_files(opts);

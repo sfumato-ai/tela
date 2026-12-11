@@ -24,7 +24,7 @@ namespace {
 
 using check::require;
 namespace fs = std::filesystem;
-namespace os = h3::os;
+namespace os = tela::os;
 
 __global__ void fill_block_pattern(std::uint32_t* out, std::size_t words, std::uint32_t seed) {
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -56,8 +56,8 @@ void verify_device_pattern(const void* dev_ptr, std::size_t bytes, std::uint32_t
 
 void test_heap_shadow_decommit_on_borrow(const fs::path& spill_root) {
   constexpr std::size_t k_span = std::size_t(4) << 20;
-  auto session = std::make_shared<h3::SpillSession>(spill_root, k_span * 2);
-  h3::Heap heap;
+  auto session = std::make_shared<tela::SpillSession>(spill_root, k_span * 2);
+  tela::Heap heap;
   heap.set_spill_session(session);
   heap.reserve(std::size_t(32) << 20);
   (void)heap.alloc_unmapped(k_span, 256, {}, 0, false);
@@ -67,13 +67,13 @@ void test_heap_shadow_decommit_on_borrow(const fs::path& spill_root) {
   require(before.resident_bytes > 0, "Heap shadow pages resident after write");
 
   std::vector<std::byte> payload(k_span, std::byte{0x33});
-  const h3::SpillRange r = session->write_host(payload.data(), payload.size());
+  const tela::SpillRange r = session->write_host(payload.data(), payload.size());
   heap.borrow_range(0, k_span, r.file, r.file_offset);
   const os::HostRangeResidency after = os::host_range_residency(host_ptr, k_span);
   require(after.resident_bytes == 0, "Heap::borrow_range decommits Heap shadow pages to 0 resident");
 }
 
-void test_large_multi_chunk_and_unborrowed_park(const fs::path& spill_root, h3::gpu::Stream& stream) {
+void test_large_multi_chunk_and_unborrowed_park(const fs::path& spill_root, tela::gpu::Stream& stream) {
   constexpr std::size_t k_big_bytes = std::size_t(80) << 20;
   constexpr std::size_t k_blk_bytes = std::size_t(64) << 20;
   constexpr int k_extra_blocks = 8;
@@ -83,10 +83,10 @@ void test_large_multi_chunk_and_unborrowed_park(const fs::path& spill_root, h3::
   const std::size_t hwm_before = read_vm_hwm_bytes();
   fs::path session_dir;
   {
-    auto session = std::make_shared<h3::SpillSession>(spill_root, k_total_spilled + k_unborrowed_bytes);
+    auto session = std::make_shared<tela::SpillSession>(spill_root, k_total_spilled + k_unborrowed_bytes);
     session_dir = session->dir();
 
-    h3::Heap heap;
+    tela::Heap heap;
     heap.set_spill_session(session);
     heap.reserve(std::size_t(2) << 30);
 
@@ -152,20 +152,20 @@ void test_large_multi_chunk_and_unborrowed_park(const fs::path& spill_root, h3::
   require(!fs::exists(session_dir), "0 leftover spill files after multi-chunk teardown");
 }
 
-void test_mixed_partial_span_and_rollback(const fs::path& spill_root, h3::gpu::Stream& stream) {
+void test_mixed_partial_span_and_rollback(const fs::path& spill_root, tela::gpu::Stream& stream) {
   constexpr std::size_t k_part = std::size_t(4) << 20;
   constexpr std::size_t k_total = 3 * k_part;
   const std::size_t part_words = k_part / sizeof(std::uint32_t);
 
-  auto session = std::make_shared<h3::SpillSession>(spill_root, k_total * 2);
-  h3::Heap heap;
+  auto session = std::make_shared<tela::SpillSession>(spill_root, k_total * 2);
+  tela::Heap heap;
   heap.set_spill_session(session);
   heap.reserve(std::size_t(64) << 20);
   (void)heap.alloc_unmapped(k_total, 256, {}, 0, true);
 
   std::vector<std::uint32_t> mid_host(part_words);
   for (std::size_t w = 0; w < part_words; ++w) mid_host[w] = static_cast<std::uint32_t>(w * 2654435761u + 222u);
-  const h3::SpillRange mid_range = session->write_host(reinterpret_cast<const std::byte*>(mid_host.data()), k_part);
+  const tela::SpillRange mid_range = session->write_host(reinterpret_cast<const std::byte*>(mid_host.data()), k_part);
   heap.borrow_range(k_part, k_part, mid_range.file, mid_range.file_offset);
 
   test_gpu::DeviceBuf<std::uint32_t> stage(k_total / sizeof(std::uint32_t));
@@ -196,17 +196,17 @@ void test_mixed_partial_span_and_rollback(const fs::path& spill_root, h3::gpu::S
   require(heap.borrowed_bytes() == borrowed_before, "failed spill_device_range preserves borrowed_");
 }
 
-void test_restore_failure_rollback(const fs::path& spill_root, h3::gpu::Stream& stream) {
+void test_restore_failure_rollback(const fs::path& spill_root, tela::gpu::Stream& stream) {
   constexpr std::size_t k_span = std::size_t(4) << 20;
-  auto session = std::make_shared<h3::SpillSession>(spill_root, k_span * 2);
+  auto session = std::make_shared<tela::SpillSession>(spill_root, k_span * 2);
   const fs::path shard_dir = session->dir();
-  h3::Heap heap;
+  tela::Heap heap;
   heap.set_spill_session(session);
   heap.reserve(std::size_t(32) << 20);
   (void)heap.alloc_unmapped(k_span, 256, {}, 0, true);
 
   std::vector<std::byte> payload(k_span, std::byte{0x6b});
-  const h3::SpillRange r = session->write_host(payload.data(), payload.size());
+  const tela::SpillRange r = session->write_host(payload.data(), payload.size());
   heap.borrow_range(0, k_span, r.file, r.file_offset);
   require(heap.mapped() == 0, "unmapped borrowed heap starts with mapped == 0");
 
@@ -219,16 +219,16 @@ void test_restore_failure_rollback(const fs::path& spill_root, h3::gpu::Stream& 
   require(heap.borrowed_bytes() == k_span, "failed restore preserves borrowed_bytes");
 }
 
-void test_async_ring_with_spilled_ranges(const fs::path& spill_root, h3::gpu::Stream& stream) {
+void test_async_ring_with_spilled_ranges(const fs::path& spill_root, tela::gpu::Stream& stream) {
   constexpr std::size_t k_slot = std::size_t(2) << 20;
   constexpr std::size_t k_half = k_slot / 2;
   constexpr int k_count = 8;
 
-  h3::SpillSession session(spill_root, k_slot * (k_count + 2));
-  h3::PinnedUploader uploader("l0_async_ring", std::size_t(1) << 20, 2);
+  tela::SpillSession session(spill_root, k_slot * (k_count + 2));
+  tela::PinnedUploader uploader("l0_async_ring", std::size_t(1) << 20, 2);
 
   std::vector<std::vector<std::uint32_t>> expected(k_count);
-  h3::Pieces pieces;
+  tela::Pieces pieces;
   pieces.slot_bytes = k_slot;
   pieces.copies.resize(k_count);
 
@@ -240,18 +240,18 @@ void test_async_ring_with_spilled_ranges(const fs::path& spill_root, h3::gpu::St
     }
     const auto* raw = reinterpret_cast<const std::byte*>(expected[i].data());
     if ((i & 1) == 0) {
-      const h3::SpillRange r = session.write_host(raw, k_slot);
+      const tela::SpillRange r = session.write_host(raw, k_slot);
       pieces.copies[i] = {r.copy(0)};
     } else {
-      const h3::SpillRange r0 = session.write_host(raw, k_half);
-      const h3::SpillRange r1 = session.write_host(raw + k_half, k_half);
+      const tela::SpillRange r0 = session.write_host(raw, k_half);
+      const tela::SpillRange r1 = session.write_host(raw + k_half, k_half);
       pieces.copies[i] = {r0.copy(0), r1.copy(k_half)};
     }
   }
 
   test_gpu::DeviceBuf<std::byte> dev_ring(2 * k_slot);
   {
-    h3::Ring ring(pieces, 2, dev_ring.ptr, stream, &uploader);
+    tela::Ring ring(pieces, 2, dev_ring.ptr, stream, &uploader);
     ring.prefetch();
     for (int i = 0; i < k_count; i += 2) {
       auto pair = ring.lease_pair(i, i + 1);
@@ -263,19 +263,19 @@ void test_async_ring_with_spilled_ranges(const fs::path& spill_root, h3::gpu::St
   }
 
   {
-    h3::Ring early(pieces, 2, dev_ring.ptr, stream, &uploader);
+    tela::Ring early(pieces, 2, dev_ring.ptr, stream, &uploader);
     early.prefetch();
     auto g0 = early.lease(0);
     verify_device_pattern(g0.ptr, k_slot, 5u, stream, "ring_early_unwind_p0");
   }
 
   {
-    h3::Pieces bad_pieces;
+    tela::Pieces bad_pieces;
     bad_pieces.slot_bytes = k_slot;
-    const h3::Copy good = pieces.copies[0][0];
-    const h3::Copy bad{good.host + good.file->size(), 0, good.bytes, good.file};
+    const tela::Copy good = pieces.copies[0][0];
+    const tela::Copy bad{good.host + good.file->size(), 0, good.bytes, good.file};
     bad_pieces.copies = {{good}, {bad}};
-    h3::Ring bad_ring(bad_pieces, 2, dev_ring.ptr, stream, &uploader);
+    tela::Ring bad_ring(bad_pieces, 2, dev_ring.ptr, stream, &uploader);
     bad_ring.prefetch();
     const std::string err = check::error_of([&] {
       auto g0 = bad_ring.lease(0);
@@ -287,15 +287,15 @@ void test_async_ring_with_spilled_ranges(const fs::path& spill_root, h3::gpu::St
   }
 }
 
-void test_unaligned_upload_streamed_both_modes(const fs::path& spill_root, h3::gpu::Stream& stream) {
+void test_unaligned_upload_streamed_both_modes(const fs::path& spill_root, tela::gpu::Stream& stream) {
   constexpr std::size_t k_file_bytes = std::size_t(1) << 20;
   std::vector<std::byte> payload(k_file_bytes);
   for (std::size_t i = 0; i < payload.size(); ++i) {
     payload[i] = static_cast<std::byte>((i * 197u + (i >> 5) + 3u) & 0xffu);
   }
 
-  h3::SpillSession session(spill_root, k_file_bytes * 2);
-  const h3::SpillRange r = session.write_host(payload.data(), payload.size());
+  tela::SpillSession session(spill_root, k_file_bytes * 2);
+  const tela::SpillRange r = session.write_host(payload.data(), payload.size());
 
   const std::string prev_pin = os::env_var("H3_HOST_PIN_LIMIT_MB");
   struct PinEnvGuard {
@@ -310,11 +310,11 @@ void test_unaligned_upload_streamed_both_modes(const fs::path& spill_root, h3::g
     if (mode == 1) os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
     else os::unset_env("H3_HOST_PIN_LIMIT_MB");
 
-    h3::PinnedUploader up("l0_unaligned", std::size_t(256) << 10, 2);
+    tela::PinnedUploader up("l0_unaligned", std::size_t(256) << 10, 2);
     for (std::size_t sub_off : {std::size_t(256), std::size_t(4608)}) {
       const std::size_t len = (std::size_t(300) << 10) + 128;
       test_gpu::DeviceBuf<std::byte> dst(len);
-      const h3::Copy cp{r.file->data() + r.file_offset + sub_off, 0, len, r.file.get()};
+      const tela::Copy cp{r.file->data() + r.file_offset + sub_off, 0, len, r.file.get()};
       up.upload_streamed(dst.ptr, cp, stream);
       up.drain();
       CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -333,17 +333,17 @@ void test_unaligned_upload_streamed_both_modes(const fs::path& spill_root, h3::g
 void test_vram_usable_bytes_l0() {
   constexpr std::size_t k_gib = std::size_t(1) << 30;
   constexpr std::size_t k_mib = std::size_t(1) << 20;
-  const std::size_t u3 = h3::vram::usable_bytes(0, 0, 3 * k_gib, 0);
-  require(u3 > 0 && u3 <= 3 * k_gib - h3::vram::k_ctx_overhead_bytes, "usable_bytes(3 GiB) bounded by cap - ctx");
-  require(h3::vram::usable_bytes(0, 0, 3 * k_gib, 100 * k_gib) == 0, "usable_bytes saturates to 0 on large fixed");
-  require(h3::vram::usable_bytes(0, 0, 128 * k_mib, 0) == 0, "usable_bytes clamps tiny cap to 0");
-  const std::size_t u0 = h3::vram::usable_bytes(0, 0, 0, 0);
-  const std::size_t u_owned = h3::vram::usable_bytes(0, k_gib, 0, 0);
+  const std::size_t u3 = tela::vram::usable_bytes(0, 0, 3 * k_gib, 0);
+  require(u3 > 0 && u3 <= 3 * k_gib - tela::vram::k_ctx_overhead_bytes, "usable_bytes(3 GiB) bounded by cap - ctx");
+  require(tela::vram::usable_bytes(0, 0, 3 * k_gib, 100 * k_gib) == 0, "usable_bytes saturates to 0 on large fixed");
+  require(tela::vram::usable_bytes(0, 0, 128 * k_mib, 0) == 0, "usable_bytes clamps tiny cap to 0");
+  const std::size_t u0 = tela::vram::usable_bytes(0, 0, 0, 0);
+  const std::size_t u_owned = tela::vram::usable_bytes(0, k_gib, 0, 0);
   require(u_owned >= u0, "usable_bytes adds owned_bytes to hardware free VRAM");
 }
 
 void test_heap_spill_and_shadow_telemetry_park_restore_park(const fs::path& spill_root, cudaStream_t stream) {
-  h3::Heap main_heap;
+  tela::Heap main_heap;
   main_heap.set_spill_dir(spill_root);
   const std::size_t g = main_heap.ensure_granularity();
   const std::size_t main_bytes = 2 * g;
@@ -352,27 +352,27 @@ void test_heap_spill_and_shadow_telemetry_park_restore_park(const fs::path& spil
   CUDA_CHECK(cudaMemsetAsync(d_main0, 0x5a, g, stream));
   CUDA_CHECK(cudaMemsetAsync(d_main1, 0x5a, g, stream));
 
-  h3::Heap branch_heap;
+  tela::Heap branch_heap;
   branch_heap.set_spill_dir(spill_root);
   const std::size_t branch_bytes = g;
   void* d_branch = branch_heap.alloc(branch_bytes, 256);
   CUDA_CHECK(cudaMemsetAsync(d_branch, 0x33, branch_bytes, stream));
-  h3::gpu::sync_setup(stream);
+  tela::gpu::sync_setup(stream);
 
   require(main_heap.spill_bytes() == 0 && main_heap.host_shadow_bytes() == 0,
           "fresh mapped heap reports 0 spill_bytes and 0 host_shadow_bytes");
 
-  main_heap.park(stream, h3::HostPin::unpinned);
+  main_heap.park(stream, tela::HostPin::unpinned);
   require(main_heap.spill_bytes() == main_bytes && main_heap.host_shadow_bytes() == 0,
           "park 1 under tight RAM reports exact spill_bytes and 0 host_shadow_bytes");
 
   branch_heap.set_spill_session(main_heap.spill_session());
-  branch_heap.park(stream, h3::HostPin::unpinned);
+  branch_heap.park(stream, tela::HostPin::unpinned);
   require(branch_heap.spill_bytes() == branch_bytes, "branch_heap reports its own spill_bytes");
   require(main_heap.spill_bytes() + branch_heap.spill_bytes() == main_bytes + branch_bytes,
           "shared SpillSession does not double-count across main_heap + branch_heap");
 
-  main_heap.set_resident(g, stream, h3::HostPin::unpinned);
+  main_heap.set_resident(g, stream, tela::HostPin::unpinned);
   require(main_heap.spill_bytes() == main_bytes && main_heap.host_shadow_bytes() == 0,
           "partial set_resident keeps spill_bytes exact and 0 host_shadow_bytes");
 
@@ -381,23 +381,23 @@ void test_heap_spill_and_shadow_telemetry_park_restore_park(const fs::path& spil
           "restore 1 preserves spill_bytes and reports 0 host_shadow_bytes");
 
   const std::size_t written_before_park2 = main_heap.spill_session()->written_bytes();
-  main_heap.park(stream, h3::HostPin::unpinned);
+  main_heap.park(stream, tela::HostPin::unpinned);
   require(main_heap.spill_bytes() == main_bytes, "park 2 keeps spill_bytes exact without doubling");
   require(main_heap.spill_session()->written_bytes() == written_before_park2,
           "park 2 skips redundant NVMe re-write of already-spilled range");
 
   os::set_host_ram_budget_bytes(std::size_t(64) << 30);
   if (os::host_mem_info().effective_available_bytes() > main_bytes + (std::size_t(4) << 30)) {
-    h3::Heap ram_heap;
+    tela::Heap ram_heap;
     void* d_ram0 = ram_heap.alloc(g, 256);
     void* d_ram1 = ram_heap.alloc(g, 256);
     CUDA_CHECK(cudaMemsetAsync(d_ram0, 0x11, g, stream));
     CUDA_CHECK(cudaMemsetAsync(d_ram1, 0x11, g, stream));
-    h3::gpu::sync_setup(stream);
-    ram_heap.set_resident(g, stream, h3::HostPin::unpinned);
+    tela::gpu::sync_setup(stream);
+    ram_heap.set_resident(g, stream, tela::HostPin::unpinned);
     require(ram_heap.spill_bytes() == 0 && ram_heap.host_shadow_bytes() == g,
             "partial RAM shadow reports exact host_shadow_bytes");
-    ram_heap.park(stream, h3::HostPin::unpinned);
+    ram_heap.park(stream, tela::HostPin::unpinned);
     require(ram_heap.spill_bytes() == 0 && ram_heap.host_shadow_bytes() == main_bytes,
             "full RAM park reports full host_shadow_bytes");
     ram_heap.restore(stream);
@@ -421,7 +421,7 @@ void run_test() {
   os::set_host_ram_budget_bytes(1);
 
   {
-    h3::gpu::Stream stream = h3::gpu::Stream::create();
+    tela::gpu::Stream stream = tela::gpu::Stream::create();
     test_heap_shadow_decommit_on_borrow(spill_root);
     test_large_multi_chunk_and_unborrowed_park(spill_root, stream);
     test_mixed_partial_span_and_rollback(spill_root, stream);

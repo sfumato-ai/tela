@@ -3,7 +3,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::linear::w4a8 {
+namespace tela::linear::w4a8 {
 namespace {
 
 using namespace detail;
@@ -146,7 +146,7 @@ void dispatch_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate,
 template <EpilogueKind Epilogue>
 void launch_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
   if (x.rows == 0 || w.rows == 0) {
-    H3_CHECK(x.cols == w.cols, "w4a8 gemm: activations have " + std::to_string(x.cols) + " cols, weight has " +
+    TELA_CHECK(x.cols == w.cols, "w4a8 gemm: activations have " + std::to_string(x.cols) + " cols, weight has " +
                                    std::to_string(w.cols));
     return;
   }

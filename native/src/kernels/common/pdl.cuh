@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <utility>
 
-namespace h3::kernels {
+namespace tela::kernels {
 
 __device__ __forceinline__ void pdl_launch_dependents() {
 #if __CUDA_ARCH__ >= 900

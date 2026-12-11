@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 using audio_vae::Stage;
 
 namespace {
@@ -47,7 +47,7 @@ std::size_t bit_diffs(const std::vector<float>& a, const std::vector<float>& b) 
 int main() {
   return test_gpu::run("audio_vae_encode", [] {
     const Safetensors oracle(check::data("vae5/audio_oracle.safetensors")), reference(check::data("vae5/audio_reference.safetensors"));
-    const std::string env = h3::os::env_var("H3_AUDIO_VAE");
+    const std::string env = tela::os::env_var("H3_AUDIO_VAE");
     const std::filesystem::path weights =
         !env.empty() ? std::filesystem::path(env) : check::model("vae/minimax_h3_audio_vae_fp32.safetensors");
     if (!std::filesystem::exists(weights)) throw check::Skip{"no audio VAE at " + weights.string()};

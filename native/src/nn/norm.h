@@ -11,7 +11,7 @@
 #include <optional>
 #include <type_traits>
 
-namespace h3::nn {
+namespace tela::nn {
 
 template <class ActT, class WeightT = ActT>
 struct RmsNorm {

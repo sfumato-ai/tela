@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the patched FFmpeg 5.1 that --ref-tokens codec decodes with (native/third_party/ffmpeg_gazer, LGPL-2.1+).
-# Usage: scripts/build_codec_gazer.sh <install-prefix>, then configure tela with -DH3_CODEC_GAZER_ROOT=<install-prefix>
+# Usage: scripts/build_codec_gazer.sh <install-prefix>, then configure tela with -DTELA_CODEC_GAZER_ROOT=<install-prefix>
 set -euo pipefail
 
 readonly URL="https://ffmpeg.org/releases/ffmpeg-5.1.tar.bz2"
@@ -30,4 +30,4 @@ patch -p1 < "$PATCH"
 printf '\nSHFLAGS += -Wl,-z,origin -Wl,-rpath,\x27$$$$ORIGIN\x27\n' >> ffbuild/config.mak
 make -j"$(nproc)"
 make install
-echo "codec gazer installed in $PREFIX: configure tela with -DH3_CODEC_GAZER_ROOT=$PREFIX"
+echo "codec gazer installed in $PREFIX: configure tela with -DTELA_CODEC_GAZER_ROOT=$PREFIX"

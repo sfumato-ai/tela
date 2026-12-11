@@ -16,7 +16,7 @@
 #include <string>
 #include <type_traits>
 
-namespace h3::kernels::moe {
+namespace tela::kernels::moe {
 namespace {
 
 enum class GemmDir : std::uint8_t { up, down };
@@ -434,13 +434,13 @@ signmag_grouped_kernel(const SignMagArgs g) {
 template <GemmDir k_dir>
 void launch_bf16(const ExpertWeight& weight, const __nv_bfloat16* x, const RouteWork& work, __nv_bfloat16* out,
                  int tr, int grid_x, int r_count, cudaStream_t stream, const char* tag) {
-  H3_CHECK(!weight.row_sharded || r_count == 1, std::string(tag) + ": bf16 weight cannot be multi-rank row_sharded");
-  H3_CHECK((weight.cols & 7) == 0, std::string(tag) + ": bf16 weight cols must be a multiple of 8");
-  H3_CHECK((reinterpret_cast<std::uintptr_t>(weight.weights) & 15u) == 0u &&
+  TELA_CHECK(!weight.row_sharded || r_count == 1, std::string(tag) + ": bf16 weight cannot be multi-rank row_sharded");
+  TELA_CHECK((weight.cols & 7) == 0, std::string(tag) + ": bf16 weight cols must be a multiple of 8");
+  TELA_CHECK((reinterpret_cast<std::uintptr_t>(weight.weights) & 15u) == 0u &&
                (reinterpret_cast<std::uintptr_t>(x) & 15u) == 0u,
            std::string(tag) + ": bf16 weights and input must be 16-byte aligned");
   const unsigned grid_y = static_cast<unsigned>(k_dir == GemmDir::up ? r_count : 1);
-  H3_CHECK(grid_y <= 65535u, std::string(tag) + ": bf16 grid.y exceeds 65535");
+  TELA_CHECK(grid_y <= 65535u, std::string(tag) + ": bf16 grid.y exceeds 65535");
   const Bf16Args g{static_cast<const __nv_bfloat16*>(weight.weights), x, out, work, weight.rows, weight.cols, r_count};
   const dim3 grid(static_cast<unsigned>(grid_x), grid_y);
   dispatch_bool(tr == 32, [&](auto tr32_c) {
@@ -457,27 +457,27 @@ void launch_signmag(const ExpertWeight& weight, const __nv_bfloat16* x, std::int
                     std::size_t out_bytes, const RouteWork& work, __nv_bfloat16* out, void* workspace, int tr,
                     int row_tiles, int grid_x, int r_count, cudaStream_t stream, const char* tag) {
   constexpr bool k_is_up = (k_dir == GemmDir::up);
-  const int padded_cols = weight.padded_cols > 0 ? weight.padded_cols : h3::round_up(weight.cols, 128);
-  H3_CHECK(padded_cols >= weight.cols && (padded_cols % 128) == 0,
+  const int padded_cols = weight.padded_cols > 0 ? weight.padded_cols : tela::round_up(weight.cols, 128);
+  TELA_CHECK(padded_cols >= weight.cols && (padded_cols % 128) == 0,
            std::string(tag) + ": signmag padded_cols must be >= cols and multiple of 128");
-  H3_CHECK(workspace != nullptr && weight.group_scale != nullptr && weight.channel_scale != nullptr &&
+  TELA_CHECK(workspace != nullptr && weight.group_scale != nullptr && weight.channel_scale != nullptr &&
                weight.inv_smooth != nullptr,
            std::string(tag) + ": signmag null workspace or scale pointer");
-  H3_CHECK((reinterpret_cast<std::uintptr_t>(weight.weights) & 15u) == 0u &&
+  TELA_CHECK((reinterpret_cast<std::uintptr_t>(weight.weights) & 15u) == 0u &&
                (reinterpret_cast<std::uintptr_t>(weight.group_scale) & 7u) == 0u &&
                (reinterpret_cast<std::uintptr_t>(workspace) & 15u) == 0u,
            std::string(tag) + ": signmag weights/workspace must be 16-byte aligned and group_scale 8-byte aligned");
 
-  H3_CHECK(pairs <= std::numeric_limits<int>::max(), std::string(tag) + ": tokens * top_k exceeds INT_MAX");
+  TELA_CHECK(pairs <= std::numeric_limits<int>::max(), std::string(tag) + ": tokens * top_k exceeds INT_MAX");
   const int total_pairs = static_cast<int>(pairs);
   const int q_ranks = weight.row_sharded ? r_count : 1;
-  H3_CHECK(static_cast<unsigned>(q_ranks) <= 65535u, std::string(tag) + ": signmag quantize grid.y exceeds 65535");
+  TELA_CHECK(static_cast<unsigned>(q_ranks) <= 65535u, std::string(tag) + ": signmag quantize grid.y exceeds 65535");
   const std::size_t ws_bytes = linear::w4a8_signmag::workspace_bytes(
       static_cast<std::size_t>(pairs), weight.cols, padded_cols, r_count, weight.row_sharded);
   const std::size_t inv_bytes = static_cast<std::size_t>(q_ranks) * static_cast<std::size_t>(work.shape.experts) *
                                 static_cast<std::size_t>(padded_cols) * sizeof(float);
-  H3_CHECK(!h3::overlaps(workspace, ws_bytes, x, x_bytes) && !h3::overlaps(workspace, ws_bytes, out, out_bytes) &&
-               !h3::overlaps(workspace, ws_bytes, weight.inv_smooth, inv_bytes),
+  TELA_CHECK(!tela::overlaps(workspace, ws_bytes, x, x_bytes) && !tela::overlaps(workspace, ws_bytes, out, out_bytes) &&
+               !tela::overlaps(workspace, ws_bytes, weight.inv_smooth, inv_bytes),
            std::string(tag) + ": signmag workspace overlaps x, out, or inv_smooth");
 
   const std::size_t q_bytes =
@@ -502,7 +502,7 @@ void launch_signmag(const ExpertWeight& weight, const __nv_bfloat16* x, std::int
                       padded_cols,
                       r_count};
   const unsigned grid_y = static_cast<unsigned>(weight.row_sharded ? 1 : r_count);
-  H3_CHECK(grid_y <= 65535u, std::string(tag) + ": signmag GEMM grid.y exceeds 65535");
+  TELA_CHECK(grid_y <= 65535u, std::string(tag) + ": signmag GEMM grid.y exceeds 65535");
   const dim3 grid(static_cast<unsigned>(grid_x), grid_y);
   auto run_cfg = [&](auto rsh_c) {
     constexpr bool k_rsh = std::decay_t<decltype(rsh_c)>::value;
@@ -525,43 +525,43 @@ template <GemmDir k_dir>
 void run_grouped(const ExpertWeight& weight, const __nv_bfloat16* x, int tokens, const RouteWork& work,
                  __nv_bfloat16* out, void* workspace, cudaStream_t stream, const char* tag) {
   constexpr bool k_is_up = (k_dir == GemmDir::up);
-  H3_CHECK(tokens >= 0, std::string(tag) + ": negative tokens");
+  TELA_CHECK(tokens >= 0, std::string(tag) + ": negative tokens");
   if (tokens == 0) return;
 
   const Shape& s = work.shape;
-  H3_CHECK(s.hidden > 0 && s.inter > 0 && s.experts > 0 && s.top_k > 0, std::string(tag) + ": invalid shape");
-  H3_CHECK(weight.weights != nullptr && x != nullptr && out != nullptr && work.tiles_n != nullptr &&
+  TELA_CHECK(s.hidden > 0 && s.inter > 0 && s.experts > 0 && s.top_k > 0, std::string(tag) + ": invalid shape");
+  TELA_CHECK(weight.weights != nullptr && x != nullptr && out != nullptr && work.tiles_n != nullptr &&
                work.tiles != nullptr && (k_is_up ? work.pair_token != nullptr : work.pair_dst != nullptr),
            std::string(tag) + ": null pointer");
-  H3_CHECK(weight.rows > 0 && weight.cols > 0 && weight.num_ranks > 0, std::string(tag) + ": invalid weight dims");
+  TELA_CHECK(weight.rows > 0 && weight.cols > 0 && weight.num_ranks > 0, std::string(tag) + ": invalid weight dims");
 
   const int r_count = weight.num_ranks;
   if constexpr (k_is_up) {
-    H3_CHECK(!weight.row_sharded && weight.cols == s.hidden,
+    TELA_CHECK(!weight.row_sharded && weight.cols == s.hidden,
              std::string(tag) + ": up weight must be col-sharded with cols == hidden");
-    H3_CHECK(weight.num_ranks * weight.rows == s.inter,
+    TELA_CHECK(weight.num_ranks * weight.rows == s.inter,
              std::string(tag) + ": up weight rows mismatch activation dim");
   } else {
-    H3_CHECK(weight.rows == s.hidden, std::string(tag) + ": down weight rows must equal hidden");
+    TELA_CHECK(weight.rows == s.hidden, std::string(tag) + ": down weight rows must equal hidden");
     if (weight.row_sharded) {
-      H3_CHECK(weight.num_ranks * weight.cols == s.inter,
+      TELA_CHECK(weight.num_ranks * weight.cols == s.inter,
                std::string(tag) + ": row-sharded down weight cols must sum to inter");
     } else {
-      H3_CHECK(weight.cols == s.inter && r_count == 1,
+      TELA_CHECK(weight.cols == s.inter && r_count == 1,
                std::string(tag) + ": unsharded down weight must have cols == inter and r_count == 1");
     }
   }
 
   const int tr = work.tile_rows > 0 ? work.tile_rows : tile_rows(tokens);
-  H3_CHECK(tr == 32 || tr == 128, std::string(tag) + ": tile_rows must be 32 or 128");
+  TELA_CHECK(tr == 32 || tr == 128, std::string(tag) + ": tile_rows must be 32 or 128");
   const std::int64_t pairs = static_cast<std::int64_t>(tokens) * static_cast<std::int64_t>(s.top_k);
   const std::int64_t row_tiles_64 = (pairs + tr - 1) / tr + s.experts;
-  H3_CHECK(row_tiles_64 <= std::numeric_limits<int>::max() &&
+  TELA_CHECK(row_tiles_64 <= std::numeric_limits<int>::max() &&
                  (work.max_tiles == 0 || row_tiles_64 <= work.max_tiles),
              std::string(tag) + ": row_tiles exceeds capacity");
   const int row_tiles = static_cast<int>(row_tiles_64);
-  const std::int64_t grid_x_64 = static_cast<std::int64_t>(h3::div_up(weight.rows, k_tn)) * row_tiles_64;
-  H3_CHECK(grid_x_64 <= std::numeric_limits<int>::max(), std::string(tag) + ": grid_x exceeds INT_MAX");
+  const std::int64_t grid_x_64 = static_cast<std::int64_t>(tela::div_up(weight.rows, k_tn)) * row_tiles_64;
+  TELA_CHECK(grid_x_64 <= std::numeric_limits<int>::max(), std::string(tag) + ": grid_x exceeds INT_MAX");
   const int grid_x = static_cast<int>(grid_x_64);
   const std::size_t x_bytes =
       static_cast<std::size_t>(k_is_up ? std::int64_t(tokens) : pairs) *
@@ -569,7 +569,7 @@ void run_grouped(const ExpertWeight& weight, const __nv_bfloat16* x, int tokens,
   const std::size_t out_bytes =
       static_cast<std::size_t>(pairs) * static_cast<std::size_t>(k_is_up ? s.inter : s.hidden) *
       sizeof(__nv_bfloat16);
-  H3_CHECK(!h3::overlaps(out, out_bytes, x, x_bytes), std::string(tag) + ": out overlaps x");
+  TELA_CHECK(!tela::overlaps(out, out_bytes, x, x_bytes), std::string(tag) + ": out overlaps x");
 
   if (s.fmt == Format::bf16) {
     launch_bf16<k_dir>(weight, x, work, out, tr, grid_x, r_count, stream, tag);

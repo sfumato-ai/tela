@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::attn {
+namespace tela::attn {
 namespace {
 
 std::size_t strided_span_bytes(int rows, long long stride, int heads) {

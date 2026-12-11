@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::lora {
+namespace tela::lora {
 
 enum class Apply : std::uint8_t { fold, branch };
 inline constexpr std::pair<std::string_view, Apply> apply_names[] = {{"fold", Apply::fold}, {"branch", Apply::branch}};

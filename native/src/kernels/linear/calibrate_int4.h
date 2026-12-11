@@ -14,11 +14,11 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::linear::calib {
+namespace tela::linear::calib {
 struct SvdBuffers;
 }
 
-namespace h3::linear::int4 {
+namespace tela::linear::int4 {
 
 struct CalibrateOptions {
   int rank = default_rank;

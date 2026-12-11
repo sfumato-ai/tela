@@ -8,7 +8,7 @@
 
 #include <cstdint>
 
-namespace h3::attn::fp4 {
+namespace tela::attn::fp4 {
 
 inline constexpr float k_e2m1_max = 6.0f;
 inline constexpr float k_ue4m3_max = 448.0f;

@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::base64 {
+namespace tela::base64 {
 
 namespace detail {
 
@@ -108,4 +108,4 @@ inline std::string decode_string(std::string_view input) {
   return out;
 }
 
-}  // namespace h3::base64
+}  // namespace tela::base64

@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::models::relayvsr::ops {
+namespace tela::models::relayvsr::ops {
 
 void u8_to_lq_unshuffle8(const std::uint8_t* rgb_u8, __nv_bfloat16* out_rows, int frames, int h_in, int w_in, int h_lat,
                          int w_lat, cudaStream_t stream);

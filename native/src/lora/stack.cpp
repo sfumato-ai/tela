@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::lora {
+namespace tela::lora {
 namespace {
 
 constexpr std::size_t k_align = 256;

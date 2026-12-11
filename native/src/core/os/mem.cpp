@@ -36,7 +36,7 @@
 #  include <unistd.h>
 #endif
 
-namespace h3::os {
+namespace tela::os {
 namespace {
 
 namespace fs = std::filesystem;

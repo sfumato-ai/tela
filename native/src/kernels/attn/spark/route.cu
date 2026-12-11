@@ -7,7 +7,7 @@
 
 #include <cuda_fp16.h>
 
-namespace h3::attn::spark {
+namespace tela::attn::spark {
 namespace {
 
 constexpr int score_threads = 128;
@@ -18,7 +18,7 @@ __global__ void __launch_bounds__(score_threads)
     score_keys(const std::int8_t* centroid, const float* centroid_scale, const std::int8_t* pool_k, const float* pool_scale,
                std::uint16_t* keys, int tiles, int padded) {
   __shared__ __align__(16) std::int8_t pooled[tile * head_dim];
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int g = lane >> 2, qd = lane & 3;
   const int h = blockIdx.y;
@@ -103,7 +103,7 @@ __global__ void __launch_bounds__(score_threads)
       }
     }
   }
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 __device__ __forceinline__ std::uint16_t ordered(__half x) {
@@ -117,7 +117,7 @@ __global__ void select_keys(std::uint16_t* keys, std::int32_t* key_count, std::u
   __shared__ std::uint32_t hist[256];
   __shared__ int warp_counts[select_warps];
   __shared__ int selected_hi, greater_hi, threshold_code;
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
 
   const int qb = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31;
@@ -235,7 +235,7 @@ __global__ void select_keys(std::uint16_t* keys, std::int32_t* key_count, std::u
     __syncthreads();
   }
   if (tid == 0) key_count[qs] = out_offset;
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 }

@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::linear {
+namespace tela::linear {
 
 std::size_t device_l2_bytes(int dev = -1);
 

@@ -8,7 +8,7 @@
 
 #include <cstdint>
 
-namespace h3::vae {
+namespace tela::vae {
 
 inline constexpr int k_dec_layers = 36, k_dec_heads = 32, k_dec_head_dim = 64;
 inline constexpr int k_dec_dim = k_dec_heads * k_dec_head_dim;

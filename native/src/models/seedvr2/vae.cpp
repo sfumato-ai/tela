@@ -25,7 +25,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::models::seedvr2 {
+namespace tela::models::seedvr2 {
 namespace {
 
 constexpr int k_enc_ch[4] = {128, 256, 512, 512};
@@ -532,8 +532,8 @@ std::vector<float> SeedVr2Vae::encode_tile(const std::uint8_t* rgb_u8, int src_h
 std::vector<float> SeedVr2Vae::encode(const std::uint8_t* rgb_u8, int t_in, int h_in, int w_in, int tile_px,
                                       int tile_overlap_px, std::size_t vram_budget_bytes, cudaStream_t stream,
                                       bool* used_tiling) {
-  H3_CHECK(has_enc_, "seedvr2 vae: encoder weights not loaded");
-  H3_CHECK(rgb_u8 && t_in > 0 && h_in > 0 && w_in > 0, "seedvr2 vae::encode: invalid inputs");
+  TELA_CHECK(has_enc_, "seedvr2 vae: encoder weights not loaded");
+  TELA_CHECK(rgb_u8 && t_in > 0 && h_in > 0 && w_in > 0, "seedvr2 vae::encode: invalid inputs");
   gpu::DeviceGuard dg(device_);
 
   const auto [h_pad, w_pad] = pad_spatial_dims(h_in, w_in, 16);
@@ -785,15 +785,15 @@ void SeedVr2Vae::decode_tile_slices(const float* lat_cthw, int full_h_lat, int f
 std::vector<float> SeedVr2Vae::decode(const float* lat_cthw, int t_lat, int h_lat, int w_lat, int t_out, int h_out,
                                       int w_out, int tile_px, int tile_overlap_px, std::size_t vram_budget_bytes,
                                       cudaStream_t stream, bool* used_tiling) {
-  H3_CHECK(has_dec_, "seedvr2 vae: decoder weights not loaded");
-  H3_CHECK(lat_cthw && t_lat > 0 && h_lat > 0 && w_lat > 0 && t_out > 0 && h_out > 0 && w_out > 0,
+  TELA_CHECK(has_dec_, "seedvr2 vae: decoder weights not loaded");
+  TELA_CHECK(lat_cthw && t_lat > 0 && h_lat > 0 && w_lat > 0 && t_out > 0 && h_out > 0 && w_out > 0,
            "seedvr2 vae::decode: invalid inputs");
   gpu::DeviceGuard dg(device_);
 
   const int h_pad = h_lat * 8;
   const int w_pad = w_lat * 8;
   const int t_pix_pad = std::max(1, (t_lat - 1) * 4 + 1);
-  H3_CHECK(t_out <= t_pix_pad && h_out <= h_pad && w_out <= w_pad, "seedvr2 vae::decode: crop exceeds decoded size");
+  TELA_CHECK(t_out <= t_pix_pad && h_out <= h_pad && w_out <= w_pad, "seedvr2 vae::decode: crop exceeds decoded size");
 
   const std::size_t usable =
       vram::usable_bytes_or_fallback(device_, scratch_.capacity() + cache_arena_.capacity(), vram_budget_bytes);

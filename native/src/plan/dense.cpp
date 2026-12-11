@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::plan::dense {
+namespace tela::plan::dense {
 
 std::vector<std::int32_t> order(const plan::Layout& layout, int heads) {
   const std::size_t rows = layout.rows;

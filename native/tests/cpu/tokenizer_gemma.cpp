@@ -15,8 +15,8 @@
 #include <utility>
 #include <vector>
 
-using h3::text_encoder::PreTokenizer;
-using h3::text_encoder::Tokenizer;
+using tela::text_encoder::PreTokenizer;
+using tela::text_encoder::Tokenizer;
 namespace fs = std::filesystem;
 
 namespace {
@@ -234,7 +234,7 @@ std::vector<std::string> build_200_prompts() {
 
 fs::path find_t5gemma_dir() {
   std::error_code ec;
-  if (const std::string env = h3::os::env_var("T5GEMMA_TOKENIZER_DIR"); !env.empty()) {
+  if (const std::string env = tela::os::env_var("T5GEMMA_TOKENIZER_DIR"); !env.empty()) {
     const fs::path p(env);
     if (fs::is_regular_file(p / "tokenizer.json", ec)) return p;
   }

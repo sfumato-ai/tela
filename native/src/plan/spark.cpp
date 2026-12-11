@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <stdexcept>
 
-namespace h3::plan::spark {
+namespace tela::plan::spark {
 namespace {
 
 bool is_sparse(const plan::Segment& s) { return s.is_sparse; }

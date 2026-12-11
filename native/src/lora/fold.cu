@@ -13,7 +13,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::lora {
+namespace tela::lora {
 namespace {
 
 constexpr int k_threads = 256;

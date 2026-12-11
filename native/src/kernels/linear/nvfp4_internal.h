@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::linear::nvfp4 {
+namespace tela::linear::nvfp4 {
 
 std::size_t weight_bytes(int rows, int cols, bool has_smooth, int rank);
 Weight place_weight(void* memory, int rows, int cols, int hadamard, bool has_smooth, int rank);

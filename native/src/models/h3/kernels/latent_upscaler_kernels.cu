@@ -12,7 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::model::latent_upscaler {
+namespace tela::model::latent_upscaler {
 namespace {
 
 constexpr int k_threads = 256;
@@ -212,13 +212,13 @@ __global__ void transpose_conv3d_weight_kernel(const SrcT* __restrict__ src, __n
 void renorm_video_to_ndhwc_bf16(const float* src_cthw, const float* mean, const float* std_dev,
                                 __nv_bfloat16* dst_ndhwc, int t, int h, int w, int c_in, int c_padded,
                                 cudaStream_t stream) {
-  H3_CHECK(src_cthw != nullptr && mean != nullptr && std_dev != nullptr && dst_ndhwc != nullptr,
+  TELA_CHECK(src_cthw != nullptr && mean != nullptr && std_dev != nullptr && dst_ndhwc != nullptr,
            "latent_upscaler::renorm_video_to_ndhwc_bf16: null pointer");
-  H3_CHECK(t > 0 && h > 0 && w > 0 && c_in > 0 && c_padded >= c_in,
+  TELA_CHECK(t > 0 && h > 0 && w > 0 && c_in > 0 && c_padded >= c_in,
            "latent_upscaler::renorm_video_to_ndhwc_bf16: invalid dimensions");
   const std::size_t thw = std::size_t(t) * h * w;
   const std::size_t total = thw * c_padded;
-  H3_CHECK(!overlaps(src_cthw, thw * c_in * sizeof(float), dst_ndhwc, total * sizeof(__nv_bfloat16)),
+  TELA_CHECK(!overlaps(src_cthw, thw * c_in * sizeof(float), dst_ndhwc, total * sizeof(__nv_bfloat16)),
            "latent_upscaler::renorm_video_to_ndhwc_bf16: dst overlaps src");
   renorm_video_to_ndhwc_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
       src_cthw, mean, std_dev, dst_ndhwc, total, thw, c_in, c_padded);
@@ -227,12 +227,12 @@ void renorm_video_to_ndhwc_bf16(const float* src_cthw, const float* mean, const 
 
 void unrenorm_ndhwc_bf16_to_video(const __nv_bfloat16* src_ndhwc, const float* mean, const float* std_dev,
                                   float* dst_cthw, int t, int h, int w, int c_out, cudaStream_t stream) {
-  H3_CHECK(src_ndhwc != nullptr && mean != nullptr && std_dev != nullptr && dst_cthw != nullptr,
+  TELA_CHECK(src_ndhwc != nullptr && mean != nullptr && std_dev != nullptr && dst_cthw != nullptr,
            "latent_upscaler::unrenorm_ndhwc_bf16_to_video: null pointer");
-  H3_CHECK(t > 0 && h > 0 && w > 0 && c_out > 0, "latent_upscaler::unrenorm_ndhwc_bf16_to_video: invalid dimensions");
+  TELA_CHECK(t > 0 && h > 0 && w > 0 && c_out > 0, "latent_upscaler::unrenorm_ndhwc_bf16_to_video: invalid dimensions");
   const std::size_t thw = std::size_t(t) * h * w;
   const std::size_t total = thw * c_out;
-  H3_CHECK(!overlaps(src_ndhwc, total * sizeof(__nv_bfloat16), dst_cthw, total * sizeof(float)),
+  TELA_CHECK(!overlaps(src_ndhwc, total * sizeof(__nv_bfloat16), dst_cthw, total * sizeof(float)),
            "latent_upscaler::unrenorm_ndhwc_bf16_to_video: dst overlaps src");
   unrenorm_ndhwc_to_video_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
       src_ndhwc, mean, std_dev, dst_cthw, total, thw, c_out);
@@ -242,14 +242,14 @@ void unrenorm_ndhwc_bf16_to_video(const __nv_bfloat16* src_ndhwc, const float* m
 void temporal_dwconv_ndhwc_bf16(const __nv_bfloat16* src, const float* weight, const float* bias, __nv_bfloat16* dst,
                                 int frames_in, int frames_out, int t_offset, int hw, int channels, int kt,
                                 cudaStream_t stream) {
-  H3_CHECK(src != nullptr && weight != nullptr && dst != nullptr,
+  TELA_CHECK(src != nullptr && weight != nullptr && dst != nullptr,
            "latent_upscaler::temporal_dwconv_ndhwc_bf16: null pointer");
-  H3_CHECK(frames_in > 0 && frames_out > 0 && t_offset >= 0 && t_offset + frames_out <= frames_in && hw > 0 &&
+  TELA_CHECK(frames_in > 0 && frames_out > 0 && t_offset >= 0 && t_offset + frames_out <= frames_in && hw > 0 &&
                channels > 0 && kt >= 1 && (kt & 1) == 1,
            "latent_upscaler::temporal_dwconv_ndhwc_bf16: invalid dimensions");
   const std::size_t in_bytes = std::size_t(frames_in) * hw * channels * sizeof(__nv_bfloat16);
   const std::size_t out_bytes = std::size_t(frames_out) * hw * channels * sizeof(__nv_bfloat16);
-  H3_CHECK(!overlaps(src, in_bytes, dst, out_bytes),
+  TELA_CHECK(!overlaps(src, in_bytes, dst, out_bytes),
            "latent_upscaler::temporal_dwconv_ndhwc_bf16: dst overlaps src");
 
   if ((channels & 7) == 0 && kernels::is_aligned16(src) && kernels::is_aligned16(dst)) {
@@ -268,12 +268,12 @@ void temporal_dwconv_ndhwc_bf16(const __nv_bfloat16* src, const float* weight, c
 
 void resize_bilinear_ndhwc_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst, int frames, int h_in, int w_in, int h_out,
                                 int w_out, int channels, cudaStream_t stream) {
-  H3_CHECK(src != nullptr && dst != nullptr, "latent_upscaler::resize_bilinear_ndhwc_bf16: null pointer");
-  H3_CHECK(frames > 0 && h_in > 0 && w_in > 0 && h_out > 0 && w_out > 0 && channels > 0,
+  TELA_CHECK(src != nullptr && dst != nullptr, "latent_upscaler::resize_bilinear_ndhwc_bf16: null pointer");
+  TELA_CHECK(frames > 0 && h_in > 0 && w_in > 0 && h_out > 0 && w_out > 0 && channels > 0,
            "latent_upscaler::resize_bilinear_ndhwc_bf16: invalid dimensions");
   const std::size_t in_bytes = std::size_t(frames) * h_in * w_in * channels * sizeof(__nv_bfloat16);
   const std::size_t out_bytes = std::size_t(frames) * h_out * w_out * channels * sizeof(__nv_bfloat16);
-  H3_CHECK(!overlaps(src, in_bytes, dst, out_bytes),
+  TELA_CHECK(!overlaps(src, in_bytes, dst, out_bytes),
            "latent_upscaler::resize_bilinear_ndhwc_bf16: dst overlaps src");
 
   const float scale_y = float(h_in) / float(h_out);
@@ -294,14 +294,14 @@ void resize_bilinear_ndhwc_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst, in
 
 void transpose_conv3d_weight_to_bf16(const void* src, Dtype src_dtype, __nv_bfloat16* dst, int c_out, int c_in,
                                      int c_in_padded, int kt, cudaStream_t stream) {
-  H3_CHECK(src != nullptr && dst != nullptr, "latent_upscaler::transpose_conv3d_weight_to_bf16: null pointer");
-  H3_CHECK(c_out > 0 && c_in > 0 && c_in_padded >= c_in && (kt == 1 || kt == 3),
+  TELA_CHECK(src != nullptr && dst != nullptr, "latent_upscaler::transpose_conv3d_weight_to_bf16: null pointer");
+  TELA_CHECK(c_out > 0 && c_in > 0 && c_in_padded >= c_in && (kt == 1 || kt == 3),
            "latent_upscaler::transpose_conv3d_weight_to_bf16: invalid dimensions");
-  H3_CHECK(is_float_dtype(src_dtype), "latent_upscaler::transpose_conv3d_weight_to_bf16: unsupported dtype");
+  TELA_CHECK(is_float_dtype(src_dtype), "latent_upscaler::transpose_conv3d_weight_to_bf16: unsupported dtype");
   const std::size_t elem_size = (src_dtype == Dtype::f32) ? 4u : 2u;
   const std::size_t src_bytes = std::size_t(c_out) * c_in * kt * 9 * elem_size;
   const std::size_t total = std::size_t(kt) * c_out * 9 * c_in_padded;
-  H3_CHECK(!overlaps(src, src_bytes, dst, total * sizeof(__nv_bfloat16)),
+  TELA_CHECK(!overlaps(src, src_bytes, dst, total * sizeof(__nv_bfloat16)),
            "latent_upscaler::transpose_conv3d_weight_to_bf16: dst overlaps src");
 
   const unsigned grid = blocks_for(total, k_threads);

@@ -14,8 +14,8 @@
 #include <string>
 #include <vector>
 
-using namespace h3;
-using namespace h3::model;
+using namespace tela;
+using namespace tela::model;
 
 namespace {
 

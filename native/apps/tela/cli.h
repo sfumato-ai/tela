@@ -1,7 +1,7 @@
 #pragma once
 
 #include "engine/media.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 #include "render_spec.h"
 
 #include <algorithm>
@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::cli {
+namespace tela::cli {
 
 inline std::string usage_text() {
   return
@@ -51,7 +51,7 @@ inline std::string usage_text() {
       "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/) using --name / $TELA_OUTPUT_NAME; never overwrites unless TELA_OVERWRITE=1\n"
       "hud:   --preview <auto|on|off> (default auto: live monochrome Sfumato preview HUD on TTY stderr)\n"
       "       --preview-scale <0.5..4> (default 1: scale live preview and final Kitty image)\n"
-      "env:   TELA_MODELS (primary/write root, default ~/.tela/models), COMFYUI_MODELS (read-only fallback, default ~/ComfyUI/models, set off to disable), TELA_CACHE (default ~/.cache/h3), TELA_SPILL_DIR (default $TELA_CACHE/spill), TELA_OUTPUT_DIR (default ~/tela-output), TELA_OUTPUT_NAME, TELA_OVERWRITE, TELA_CRF (default 16), TELA_VRAM_BUDGET, TELA_RAM_BUDGET, TELA_GPU_LIMIT, TELA_PRELOAD_CODECS, TELA_PREVIEW_PROTO, TELA_API_KEY";
+      "env:   TELA_MODELS (primary/write root, default ~/.tela/models), COMFYUI_MODELS (read-only fallback, default ~/ComfyUI/models, set off to disable), TELA_CACHE (default ~/.cache/tela), TELA_SPILL_DIR (default $TELA_CACHE/spill), TELA_OUTPUT_DIR (default ~/tela-output), TELA_OUTPUT_NAME, TELA_OVERWRITE, TELA_CRF (default 16), TELA_VRAM_BUDGET, TELA_RAM_BUDGET, TELA_GPU_LIMIT, TELA_PRELOAD_CODECS, TELA_PREVIEW_PROTO, TELA_API_KEY";
 }
 
 [[noreturn]] inline void usage(const std::string& problem) {
@@ -101,11 +101,11 @@ struct FlagCursor {
 };
 
 inline int requested_preview_mode(const std::vector<std::string>& options) {
-  int mode = H3_PREVIEW_AUTO;
+  int mode = TELA_PREVIEW_AUTO;
   for (const std::string& o : options) {
     if (!o.starts_with("preview=")) continue;
     const std::string v = ascii_lower(o.substr(8));
-    mode = v == "auto" ? H3_PREVIEW_AUTO : (v == "off" || v == "0" || v == "false") ? H3_PREVIEW_OFF : H3_PREVIEW_ON;
+    mode = v == "auto" ? TELA_PREVIEW_AUTO : (v == "off" || v == "0" || v == "false") ? TELA_PREVIEW_OFF : TELA_PREVIEW_ON;
   }
   return mode;
 }

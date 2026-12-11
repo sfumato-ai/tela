@@ -23,7 +23,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 
 fs::path repo_root() { return fs::path(__FILE__).parent_path() / "../../.."; }
@@ -66,7 +66,7 @@ int main() {
     const engine::Clip crush_clip = engine::read_clip(crush_video);
     const engine::Clip aqm_clip = engine::read_clip(aqm_video);
 
-    h3_inputs in{};
+    tela_inputs in{};
     in.guide = crush_clip.frames.data(), in.guide_frames = crush_clip.count;
     in.guide_width = crush_clip.width, in.guide_height = crush_clip.height, in.guide_fps = 24.f;
     in.sheet = sheet_pic.rgb.data(), in.sheet_width = sheet_pic.width, in.sheet_height = sheet_pic.height;
@@ -142,7 +142,7 @@ int main() {
       check::require(te_err <= 0.1456, "prompt states rel_l2 exceeded FP32 oracle bar");
     }
 
-    h3_inputs in_aqm = in;
+    tela_inputs in_aqm = in;
     in_aqm.guide = aqm_clip.frames.data(), in_aqm.guide_frames = aqm_clip.count;
     in_aqm.guide_width = aqm_clip.width, in_aqm.guide_height = aqm_clip.height;
     in_aqm.prompt = aqm_prompt.c_str();

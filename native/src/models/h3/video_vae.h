@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace h3::vae {
+namespace tela::vae {
 
 enum class EncodePrecision : std::uint8_t {
   fp16,

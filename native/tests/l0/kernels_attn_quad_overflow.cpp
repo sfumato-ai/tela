@@ -20,7 +20,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::require;
 using test_gpu::DeviceBuf;
 using test_gpu::Parity;
@@ -106,7 +106,7 @@ std::vector<double> oracle_heads(int heads, int rows, const Qkv& qkv, std::span<
   out.reserve(std::size_t(heads) * q_rows.size() * attn::head_dim);
   for (int h = 0; h < heads; ++h) {
     const std::size_t off = std::size_t(h) * head_elems;
-    const auto head = h3::oracle::exact(qkv.q.data() + off, qkv.k.data() + off, qkv.v.data() + off, rows, scale, q_rows);
+    const auto head = tela::oracle::exact(qkv.q.data() + off, qkv.k.data() + off, qkv.v.data() + off, rows, scale, q_rows);
     out.insert(out.end(), head.begin(), head.end());
   }
   return out;

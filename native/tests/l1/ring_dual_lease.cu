@@ -14,13 +14,13 @@
 namespace {
 
 using check::require;
-using h3::Copy;
-using h3::Pieces;
-using h3::Ring;
+using tela::Copy;
+using tela::Pieces;
+using tela::Ring;
 
 constexpr std::size_t k_slot_bytes = std::size_t(1) << 20;
 
-Pieces make_pieces(h3::Pinned& host, int count) {
+Pieces make_pieces(tela::Pinned& host, int count) {
   std::mt19937_64 rng(42);
   for (std::size_t i = 0; i < host.size() / 8; ++i)
     reinterpret_cast<std::uint64_t*>(host.data())[i] = rng();
@@ -36,15 +36,15 @@ Pieces make_pieces(h3::Pinned& host, int count) {
 void check_multi_block_dual_lease() {
   constexpr int k_blocks = 6;
   constexpr int k_pieces = k_blocks * 4;
-  h3::Pinned host(8 * k_slot_bytes);
+  tela::Pinned host(8 * k_slot_bytes);
   const Pieces pieces = make_pieces(host, k_pieces);
 
-  h3::Arena arena;
+  tela::Arena arena;
   arena.resize(2 * k_slot_bytes);
   auto* dev = static_cast<std::byte*>(arena.at(0));
-  auto stream = h3::gpu::Stream::create(false, true);
+  auto stream = tela::gpu::Stream::create(false, true);
 
-  h3::Pinned verify_a(k_slot_bytes), verify_b(k_slot_bytes);
+  tela::Pinned verify_a(k_slot_bytes), verify_b(k_slot_bytes);
   {
     Ring ring(pieces, 2, dev, stream);
     for (int blk = 0; blk < k_blocks; ++blk) {
@@ -79,10 +79,10 @@ void check_multi_block_dual_lease() {
 }
 
 struct RingFixture {
-  h3::Pinned host;
+  tela::Pinned host;
   Pieces pieces;
-  h3::Arena arena;
-  h3::gpu::Stream stream;
+  tela::Arena arena;
+  tela::gpu::Stream stream;
   explicit RingFixture(int n) : host(8 * k_slot_bytes), pieces(make_pieces(host, n)), stream(false, true) {
     arena.resize(2 * k_slot_bytes);
   }

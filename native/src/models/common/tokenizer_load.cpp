@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::text_encoder {
+namespace tela::text_encoder {
 
 namespace {
 
@@ -594,4 +594,4 @@ void Tokenizer::finalize_added(std::unordered_map<std::string, std::int32_t>& ad
   }
 }
 
-}  // namespace h3::text_encoder
+}  // namespace tela::text_encoder

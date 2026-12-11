@@ -4,7 +4,7 @@
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "gpu/profile.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 
 #include <cuda_runtime.h>
 
@@ -22,7 +22,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace h3::engine {
+namespace tela::engine {
 
 struct Options;
 
@@ -112,8 +112,8 @@ struct Pipeline {
   virtual ModelSpec spec() const = 0;
   virtual RenderMeta meta() const = 0;
   virtual void configure(const Options& opts, const gpu::Profile& profile, cudaStream_t stream,
-                         h3_progress_fn fn, void* ctx) = 0;
-  virtual RenderResult render(const h3_inputs& in, cudaStream_t stream, h3_progress_fn fn, void* ctx) = 0;
+                         tela_progress_fn fn, void* ctx) = 0;
+  virtual RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) = 0;
   virtual void free_vram(cudaStream_t stream) = 0;
   virtual void release_vram(cudaStream_t stream) noexcept {
     try {
@@ -133,7 +133,7 @@ struct Family {
   std::filesystem::path (*find_default_ckpt)(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4) = nullptr;
   std::unique_ptr<Pipeline> (*create)() = nullptr;
   void (*quantize)(const Options& opts, const std::filesystem::path& out, cudaStream_t stream,
-                   h3_progress_fn fn, void* ctx) = nullptr;
+                   tela_progress_fn fn, void* ctx) = nullptr;
   std::filesystem::path (*resolve_alias)(std::string_view alias, std::span<const parse::ModelRoot> roots) = nullptr;
 };
 
@@ -162,11 +162,11 @@ struct ProgressMeta {
   double decode_ms = -1.0;
 };
 
-inline void emit_progress(h3_progress_fn fn, void* ctx, h3_stage stage, int step = 0, int steps = 0, int block = 0,
+inline void emit_progress(tela_progress_fn fn, void* ctx, tela_stage stage, int step = 0, int steps = 0, int block = 0,
                           int blocks = 0, int width = 0, int height = 0, int frames = 0,
                           const ProgressMeta& meta = {}) noexcept {
   if (!fn) return;
-  h3_progress_event ev{};
+  tela_progress_event ev{};
   ev.stage = stage;
   ev.step = step;
   ev.steps = steps;
@@ -196,7 +196,7 @@ struct MediaInputView {
   float fps = 0.f;
 };
 
-inline MediaInputView require_media_input(const h3_inputs& in, std::string_view tag) {
+inline MediaInputView require_media_input(const tela_inputs& in, std::string_view tag) {
   if (in.guide && in.guide_frames > 0 && in.guide_width > 0 && in.guide_height > 0) {
     return {in.guide, in.guide_frames, in.guide_height, in.guide_width, in.guide_fps};
   }

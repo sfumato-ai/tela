@@ -13,7 +13,7 @@
 #  include <unistd.h>
 #endif
 
-namespace h3::os {
+namespace tela::os {
 
 bool is_tty(int fd) noexcept {
   if (fd < 0) return false;

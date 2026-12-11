@@ -18,7 +18,7 @@
 #include <iterator>
 #include <string>
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 
 namespace {
@@ -48,9 +48,9 @@ std::size_t picture_bytes(int w, int h) { return std::size_t(w) * h * 3; }
 
 engine::Encoders stand_ins(Counts& counts) {
   engine::Encoders e;
-  e.sheets = [&](const h3_inputs& in, const engine::Geometry& g) {
+  e.sheets = [&](const tela_inputs& in, const engine::Geometry& g) {
     ++counts.sheet;
-    const std::vector<h3_picture> pics = engine::input_sheets(in);
+    const std::vector<tela_picture> pics = engine::input_sheets(in);
     std::vector<engine::Sheet> out;
     out.reserve(pics.size());
     for (std::size_t i = 0; i < pics.size(); ++i) {
@@ -59,10 +59,10 @@ engine::Encoders stand_ins(Counts& counts) {
     }
     return out;
   };
-  e.guides = [&](const h3_inputs& in, const engine::Geometry& g) {
+  e.guides = [&](const tela_inputs& in, const engine::Geometry& g) {
     ++counts.guide;
     if (counts.is_guide_broken) throw std::runtime_error("the guide encoder failed");
-    const std::vector<h3_video> vids = engine::input_guides(in);
+    const std::vector<tela_video> vids = engine::input_guides(in);
     std::vector<engine::Guide> out;
     out.reserve(g.guides.size());
     for (std::size_t i = 0; i < g.guides.size(); ++i) {
@@ -74,10 +74,10 @@ engine::Encoders stand_ins(Counts& counts) {
     }
     return out;
   };
-  e.sound = [&](const h3_inputs& in, const engine::Geometry& g) {
+  e.sound = [&](const tela_inputs& in, const engine::Geometry& g) {
     ++counts.sound;
-    const std::vector<h3_video> vids = engine::input_guides(in);
-    const std::vector<h3_audio_ref> sa_in = engine::standalone_audios(in);
+    const std::vector<tela_video> vids = engine::input_guides(in);
+    const std::vector<tela_audio_ref> sa_in = engine::standalone_audios(in);
     engine::Sound out;
     out.guide_refs.resize(g.guides.size());
     for (std::size_t i = 0; i < g.guides.size(); ++i) {
@@ -101,11 +101,11 @@ engine::Encoders stand_ins(Counts& counts) {
     }
     return out;
   };
-  e.prompt = [&](const h3_inputs& in, const engine::Geometry& g) {
+  e.prompt = [&](const tela_inputs& in, const engine::Geometry& g) {
     ++counts.prompt;
     std::uint64_t h = hash_of(in.prompt, std::strlen(in.prompt));
-    for (const h3_picture& pic : engine::input_sheets(in)) h = hash_of(pic.rgb, picture_bytes(pic.width, pic.height), h);
-    const std::vector<h3_video> vids = engine::input_guides(in);
+    for (const tela_picture& pic : engine::input_sheets(in)) h = hash_of(pic.rgb, picture_bytes(pic.width, pic.height), h);
+    const std::vector<tela_video> vids = engine::input_guides(in);
     for (std::size_t i = 0; i < g.guides.size(); ++i)
       h = hash_of(vids[i].rgb, std::size_t(g.guides[i].frames) * picture_bytes(vids[i].width, vids[i].height), h);
     engine::Prompt p;
@@ -178,7 +178,7 @@ int main() {
   return check::run("engine_cache", [] {
     {
       std::vector<std::uint8_t> kf_a(std::size_t(64) * 64 * 3, 10), kf_b(std::size_t(64) * 64 * 3, 200);
-      h3_inputs kf_in{};
+      tela_inputs kf_in{};
       kf_in.prompt = "fl2va cache";
       kf_in.width = 64, kf_in.height = 64, kf_in.frames = 5;
       engine::PackSettings kf_s;
@@ -188,7 +188,7 @@ int main() {
 
       int prompt_calls = 0, kf_calls = 0;
       engine::Encoders enc{};
-      enc.prompt = [&](const h3_inputs&, const engine::Geometry&) {
+      enc.prompt = [&](const tela_inputs&, const engine::Geometry&) {
         ++prompt_calls;
         engine::Prompt p;
         p.tags.assign(4, 1);
@@ -217,8 +217,8 @@ int main() {
       expect_log(log, "prompt=miss sheet=hit guide=hit sound=hit keyframes=miss");
 
       std::vector<std::uint8_t> rm_guide(std::size_t(5) * 64 * 64 * 3, 42), rm_sh(std::size_t(64) * 64 * 3, 99);
-      h3_picture rm_pic{rm_sh.data(), 64, 64, 0.0};
-      h3_inputs rm_in{};
+      tela_picture rm_pic{rm_sh.data(), 64, 64, 0.0};
+      tela_inputs rm_in{};
       rm_in.prompt = "remake cache";
       rm_in.guide = rm_guide.data(), rm_in.guide_frames = 5, rm_in.guide_width = 64, rm_in.guide_height = 64, rm_in.guide_fps = 24.f;
       rm_in.sheets = &rm_pic, rm_in.sheet_count = 1;
@@ -228,19 +228,19 @@ int main() {
       const engine::Geometry g_rm = engine::geometry(rm_in, rm_s);
       int rm_p = 0, rm_sh_c = 0, rm_gd = 0, rm_sd = 0, rm_kf = 0;
       engine::Encoders rm_enc{};
-      rm_enc.prompt = [&](const h3_inputs&, const engine::Geometry&) {
+      rm_enc.prompt = [&](const tela_inputs&, const engine::Geometry&) {
         ++rm_p;
         return engine::Prompt{std::vector<__nv_bfloat16>(std::size_t(4) * model::text_dim), std::vector<std::uint8_t>(4, 1)};
       };
-      rm_enc.sheets = [&](const h3_inputs&, const engine::Geometry&) {
+      rm_enc.sheets = [&](const tela_inputs&, const engine::Geometry&) {
         ++rm_sh_c;
         return std::vector<engine::Sheet>{{std::vector<float>(24 * 16, 1.f), 4, 4}};
       };
-      rm_enc.guides = [&](const h3_inputs&, const engine::Geometry&) {
+      rm_enc.guides = [&](const tela_inputs&, const engine::Geometry&) {
         ++rm_gd;
         return std::vector<engine::Guide>{{std::vector<float>(24 * 2 * 16, 1.f), 2, 4, 4}};
       };
-      rm_enc.sound = [&](const h3_inputs&, const engine::Geometry& g) {
+      rm_enc.sound = [&](const tela_inputs&, const engine::Geometry& g) {
         ++rm_sd;
         return engine::Sound{{}, {}, {std::vector<float>(std::size_t(64) * g.audio_t, 0.f), g.audio_t}};
       };
@@ -264,8 +264,8 @@ int main() {
       check::require(!is_hit && rm_gd == 2, "toggling is_remake busts guide cache digest");
 
       std::vector<std::uint8_t> sh_a(std::size_t(64) * 64 * 3, 11), sh_b(std::size_t(64) * 64 * 3, 22);
-      h3_picture two_pics[2] = {{sh_a.data(), 64, 64, 0.0}, {sh_b.data(), 64, 64, 0.0}};
-      h3_inputs two_in = rm_in;
+      tela_picture two_pics[2] = {{sh_a.data(), 64, 64, 0.0}, {sh_b.data(), 64, 64, 0.0}};
+      tela_inputs two_in = rm_in;
       two_in.sheets = two_pics, two_in.sheet_count = 2;
       engine::PackSettings two_s = rm_s;
       two_s.pins = {-1, 0};
@@ -274,17 +274,17 @@ int main() {
       const engine::Geometry g_head = engine::geometry(two_in, two_s);
       int two_kf = 0;
       engine::Encoders two_enc{};
-      two_enc.prompt = [&](const h3_inputs&, const engine::Geometry&) {
+      two_enc.prompt = [&](const tela_inputs&, const engine::Geometry&) {
         return engine::Prompt{std::vector<__nv_bfloat16>(std::size_t(4) * model::text_dim), std::vector<std::uint8_t>(4, 1)};
       };
-      two_enc.sheets = [&](const h3_inputs&, const engine::Geometry&) {
+      two_enc.sheets = [&](const tela_inputs&, const engine::Geometry&) {
         return std::vector<engine::Sheet>{{std::vector<float>(24 * 16, 1.f), 4, 4},
                                           {std::vector<float>(24 * 16, 2.f), 4, 4}};
       };
-      two_enc.guides = [&](const h3_inputs&, const engine::Geometry&) {
+      two_enc.guides = [&](const tela_inputs&, const engine::Geometry&) {
         return std::vector<engine::Guide>{{std::vector<float>(24 * 2 * 16, 1.f), 2, 4, 4}};
       };
-      two_enc.sound = [&](const h3_inputs&, const engine::Geometry& g) {
+      two_enc.sound = [&](const tela_inputs&, const engine::Geometry& g) {
         return engine::Sound{{}, {}, {std::vector<float>(std::size_t(64) * g.audio_t, 0.f), g.audio_t}};
       };
       two_enc.keyframes = [&](const engine::KeyframeInputs&, const engine::Geometry&) {
@@ -305,9 +305,9 @@ int main() {
 
       std::vector<std::uint8_t> ma_sh(std::size_t(64) * 64 * 3, 77);
       std::vector<float> a1(48000 * 2, 0.1f), a2(48000 * 2, 0.2f), a3(32000 * 2, 0.3f);
-      const h3_audio_ref refs3[3] = {{a1.data(), 48000, 48000, 2}, {a2.data(), 48000, 48000, 2}, {a3.data(), 32000, 32000, 2}};
-      const h3_audio_ref refs2_swap[2] = {refs3[1], refs3[0]};
-      h3_inputs ma{};
+      const tela_audio_ref refs3[3] = {{a1.data(), 48000, 48000, 2}, {a2.data(), 48000, 48000, 2}, {a3.data(), 32000, 32000, 2}};
+      const tela_audio_ref refs2_swap[2] = {refs3[1], refs3[0]};
+      tela_inputs ma{};
       ma.sheet = ma_sh.data(), ma.sheet_width = 64, ma.sheet_height = 64, ma.prompt = "<Audio 1> <Audio 2>";
       ma.width = 128, ma.height = 128, ma.frames = 22, ma.audio_refs = refs3, ma.audio_ref_count = 2;
       engine::PackSettings ma_s;
@@ -316,26 +316,26 @@ int main() {
 
       Counts ac;
       engine::Cache acache("encoders-v1", stand_ins(ac));
-      auto step = [&](const char* label, const h3_inputs& in, const engine::Geometry& g, int p, int s, int sd, const char* want_log) {
+      auto step = [&](const char* label, const tela_inputs& in, const engine::Geometry& g, int p, int s, int sd, const char* want_log) {
         log = logged([&] { is_hit = acache.refresh(in, g).is_hit; });
         expect_counts(label, ac, p, s, 0, sd);
         expect_log(log, want_log);
       };
       step("2-audio cold", ma, gma2, 1, 1, 1, "prompt=miss sheet=miss guide=miss sound=miss");
       step("2-audio warm", ma, gma2, 1, 1, 1, "prompt=hit sheet=hit guide=hit sound=hit");
-      h3_inputs ma_swap = ma;
+      tela_inputs ma_swap = ma;
       ma_swap.audio_refs = refs2_swap;
       step("2-audio swapped", ma_swap, gma2, 1, 1, 2, "prompt=hit sheet=hit guide=hit sound=miss");
       a2[50] += 0.05f;
       step("2-audio ref2 edited", ma, gma2, 1, 1, 3, "prompt=hit sheet=hit guide=hit sound=miss");
-      h3_inputs ma3 = ma;
+      tela_inputs ma3 = ma;
       ma3.audio_ref_count = 3;
       step("2-audio -> 3-audio", ma3, engine::geometry(ma3, ma_s), 2, 1, 4, "prompt=miss sheet=hit guide=hit sound=miss");
     }
 
     {
       std::vector<std::uint8_t> aw_sh(std::size_t(64) * 64 * 3, 90), aw_gd(std::size_t(22) * 64 * 64 * 3, 40);
-      h3_inputs aw_in{};
+      tela_inputs aw_in{};
       aw_in.prompt = "auto-window test";
       aw_in.sheet = aw_sh.data(), aw_in.sheet_width = 64, aw_in.sheet_height = 64;
       aw_in.guide = aw_gd.data(), aw_in.guide_frames = 22, aw_in.guide_width = 64, aw_in.guide_height = 64, aw_in.guide_fps = 24.f;
@@ -348,7 +348,7 @@ int main() {
       Counts aw_counts;
       engine::Encoders aw_enc = stand_ins(aw_counts);
       auto base_prompt = std::move(aw_enc.prompt);
-      aw_enc.prompt = [&](const h3_inputs& in, const engine::Geometry& gm) {
+      aw_enc.prompt = [&](const tela_inputs& in, const engine::Geometry& gm) {
         engine::Prompt p = base_prompt(in, gm);
         p.guide_blocks = cur.prompt_frames;
         if (cur.capture_saliency) p.attn_l24 = {1.0f};
@@ -378,7 +378,7 @@ int main() {
                                    const engine::PackSettings& settings) {
       const std::string prompt = "<Subject 1> is the woman of <Picture 1>.";
 
-      h3_inputs a{};
+      tela_inputs a{};
       a.guide = clip.frames.data(), a.guide_frames = 73, a.guide_width = clip.width, a.guide_height = clip.height,
       a.guide_fps = 24.f;
       a.sheet = sheet.rgb.data(), a.sheet_width = sheet.width, a.sheet_height = sheet.height;
@@ -386,14 +386,14 @@ int main() {
       a.audio = clip.audio.data(), a.audio_samples = clip.audio_samples, a.audio_rate = clip.audio_rate,
       a.audio_channels = 2;
       a.seed = 1001;
-      h3_inputs b = a;
+      tela_inputs b = a;
       b.guide = clip.frames.data() + picture_bytes(clip.width, clip.height);
 
       const engine::Geometry g = engine::geometry(a, settings);
 
       Counts batch;
       engine::Cache cache("encoders-v1", stand_ins(batch));
-      const auto refresh = [&](const h3_inputs& in) { return cache.refresh(in, g); };
+      const auto refresh = [&](const tela_inputs& in) { return cache.refresh(in, g); };
       bool is_hit = true;
 
       std::string log = logged([&] { is_hit = refresh(a).is_hit; });
@@ -420,11 +420,11 @@ int main() {
       expect_log(log, "prompt=hit sheet=hit guide=hit sound=hit");
       check::require(is_hit, "the same inputs again were not a full hit");
 
-      h3_inputs seed = b;
+      tela_inputs seed = b;
       seed.seed = 1002;
       log = logged([&] { is_hit = refresh(seed).is_hit; });
       check::require(is_hit && batch.prompt == 2 && batch.guide == 2, "a new seed re-encoded something");
-      h3_inputs text = b;
+      tela_inputs text = b;
       const std::string other_prompt = prompt + " She waves.";
       text.prompt = other_prompt.c_str();
       log = logged([&] { refresh(text); });
@@ -438,7 +438,7 @@ int main() {
 
       engine::Picture touched = sheet;
       touched.rgb[picture_bytes(sheet.width, sheet.height) / 2] ^= 1;
-      h3_inputs one_byte = a;
+      tela_inputs one_byte = a;
       one_byte.sheet = touched.rgb.data();
       log = logged([&] { refresh(one_byte); });
       expect_counts("one sheet byte changed", batch, 6, 2, 3, 1);
@@ -461,11 +461,11 @@ int main() {
       {
         engine::Picture sheet2 = sheet;
         sheet2.rgb[0] ^= 0x5A;
-        h3_picture pics[2] = {
+        tela_picture pics[2] = {
             {sheet.rgb.data(), sheet.width, sheet.height, 0.0},
             {sheet2.rgb.data(), sheet2.width, sheet2.height, 0.25},
         };
-        h3_inputs m = a;
+        tela_inputs m = a;
         m.sheets = pics, m.sheet_count = 2;
         const engine::Geometry gm = engine::geometry(m, settings);
 
@@ -483,8 +483,8 @@ int main() {
 
         engine::Picture sheet2_mod = sheet2;
         sheet2_mod.rgb[picture_bytes(sheet2.width, sheet2.height) / 3] ^= 1;
-        h3_picture pics_mod[2] = {pics[0], {sheet2_mod.rgb.data(), sheet2_mod.width, sheet2_mod.height, 0.25}};
-        h3_inputs m_mod = m;
+        tela_picture pics_mod[2] = {pics[0], {sheet2_mod.rgb.data(), sheet2_mod.width, sheet2_mod.height, 0.25}};
+        tela_inputs m_mod = m;
         m_mod.sheets = pics_mod;
         log = logged([&] { is_hit = mcache.refresh(m_mod, gm).is_hit; });
         expect_counts("2-sheet, sheet 2 byte changed", mc, 2, 2, 1, 1);
@@ -500,11 +500,11 @@ int main() {
       {
         std::vector<std::uint8_t> v1_rgb(std::size_t(22) * 64 * 64 * 3, 20), v2_rgb(std::size_t(22) * 64 * 64 * 3, 80);
         std::vector<float> v1_aud(std::size_t(44000) * 2, 0.1f), v2_aud(std::size_t(44000) * 2, 0.2f);
-        h3_video vids[2] = {
+        tela_video vids[2] = {
             {v1_rgb.data(), 22, 64, 64, 24.f, 0.0, v1_aud.data(), 44000, 48000, 2},
             {v2_rgb.data(), 22, 64, 64, 24.f, 0.23, v2_aud.data(), 44000, 48000, 2},
         };
-        h3_inputs mv{};
+        tela_inputs mv{};
         mv.guides = vids, mv.guide_count = 2;
         mv.sheet = sheet.rgb.data(), mv.sheet_width = sheet.width, mv.sheet_height = sheet.height;
         mv.prompt = prompt.c_str();

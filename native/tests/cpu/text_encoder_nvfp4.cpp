@@ -18,9 +18,9 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::require;
-namespace te = h3::text_encoder;
+namespace te = tela::text_encoder;
 namespace fs = std::filesystem;
 
 struct TempDir {

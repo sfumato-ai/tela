@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace h3::kernels {
+namespace tela::kernels {
 
 struct Seq1d {
   float* data = nullptr;
@@ -73,4 +73,4 @@ void transpose1d_f32(const Seq1d& x, const float* weight, const float* bias, con
 void weight_norm_fold(const float* g, const float* v, int dim0, int dim1, int dim2, int norm_dim, float* out);
 void pack_conv1d_weight(const float* src, float* dst, int out_ch, int in_per_group, int taps, bool transposed);
 
-}  // namespace h3::kernels
+}  // namespace tela::kernels

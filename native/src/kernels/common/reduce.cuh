@@ -5,7 +5,7 @@
 #include <cmath>
 #include <type_traits>
 
-namespace h3::kernels {
+namespace tela::kernels {
 
 struct ReduceSum {
   template <class T>

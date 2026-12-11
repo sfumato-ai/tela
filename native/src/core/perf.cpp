@@ -5,7 +5,7 @@
 
 #include "core/log.h"
 
-namespace h3::perf {
+namespace tela::perf {
 namespace {
 
 std::string format_fusion(const Fusion& f) {

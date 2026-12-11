@@ -24,7 +24,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::quant {
+namespace tela::quant {
 
 enum class Format : std::uint8_t { w4a4, nvfp4 };
 

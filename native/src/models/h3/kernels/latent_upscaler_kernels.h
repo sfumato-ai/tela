@@ -5,7 +5,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime_api.h>
 
-namespace h3::model::latent_upscaler {
+namespace tela::model::latent_upscaler {
 
 void renorm_video_to_ndhwc_bf16(const float* src_cthw, const float* mean, const float* std_dev,
                                 __nv_bfloat16* dst_ndhwc, int t, int h, int w, int c_in, int c_padded,

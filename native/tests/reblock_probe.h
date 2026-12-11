@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::attn {
+namespace tela::attn {
 
 void reblock_probed(const Source& src, const Domain& domain, const __nv_bfloat16* factor, void* scratch,
                     std::int32_t* query_permutation, std::int32_t* key_permutation, float* margin,

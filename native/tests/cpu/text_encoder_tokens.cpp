@@ -21,9 +21,9 @@
 
 namespace {
 
-using namespace h3;
-using namespace h3::text_encoder;
-namespace pf = h3::model::prompt_format;
+using namespace tela;
+using namespace tela::text_encoder;
+namespace pf = tela::model::prompt_format;
 namespace fs = std::filesystem;
 
 std::string read_text(const fs::path& path) {

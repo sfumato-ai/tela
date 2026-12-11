@@ -1,6 +1,6 @@
 #include "kernels/linear/int4_common.cuh"
 
-namespace h3::linear::int4 {
+namespace tela::linear::int4 {
 namespace {
 
 using namespace detail;

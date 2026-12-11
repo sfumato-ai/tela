@@ -10,7 +10,7 @@
 #include <string>
 #include <type_traits>
 
-namespace h3::embed {
+namespace tela::embed {
 namespace {
 
 using model::audio_in;

@@ -7,7 +7,7 @@
 #include <cstdlib>
 #include <vector>
 
-namespace h3::test {
+namespace tela::test {
 
 inline double seam_grad_ratio(const std::uint8_t* frames, int F, int H, int W, int frame_step = 4) {
   const auto ty = vae::split_tiles(H, 32);

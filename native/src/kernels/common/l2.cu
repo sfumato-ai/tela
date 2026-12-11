@@ -1,7 +1,7 @@
 #include "kernels/common/l2.h"
 #include "kernels/common/l2.cuh"
 
-namespace h3::l2 {
+namespace tela::l2 {
 
 bool hints_enabled() {
   return TELA_L2_HINTS != 0;

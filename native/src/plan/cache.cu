@@ -14,7 +14,7 @@
 #include <string>
 #include <type_traits>
 
-namespace h3::plan {
+namespace tela::plan {
 namespace {
 
 constexpr double k_max_host_pin_fraction = 0.30;

@@ -12,13 +12,13 @@
 #include <stdexcept>
 #include <type_traits>
 
-namespace h3::attn {
+namespace tela::attn {
 namespace {
 
 constexpr int k_bytes = tile * head_dim;
 constexpr float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
 
-using namespace h3::attn::ptx;
+using namespace tela::attn::ptx;
 
 struct PvF16 {
   static constexpr float pv_tau = -11.0f, limit = 32768.f;
@@ -458,7 +458,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
   const int h = blockIdx.y, row0 = blockIdx.x * block_rows + warp * 16;
   const uint32_t base = to_smem(smem);
 
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
 
   uint32_t qa[4][4];
   float qs[2];
@@ -556,7 +556,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
     }
     cp_wait<0>();
     if (acc_n > 0) flush_f16(o16, o);
-    h3::kernels::pdl_launch_dependents();
+    tela::kernels::pdl_launch_dependents();
     store_dense_output<false, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.out_heads, p.order, p.out,
                                      [&](int d) { return PvFp8::v_scale2(p.ops, h, d); });
   } else {
@@ -617,7 +617,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
       }
     }
     cp_wait<0>();
-    h3::kernels::pdl_launch_dependents();
+    tela::kernels::pdl_launch_dependents();
     store_dense_output<false, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.out_heads, p.order, p.out,
                                      [&](int d) { return Pv::v_scale2(p.ops, h, d); });
   }
@@ -634,7 +634,7 @@ void launch(const Params& p, cudaStream_t stream) {
 
 }
 
-#if !defined(H3_HAVE_SM120_ARCH)
+#if !defined(TELA_HAVE_SM120_ARCH)
 Shape pick_fp4_shape_120a(const Device&, Fp4PvMode) { return Shape{8, 3}; }
 void prepare_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Fp4PvMode, cudaStream_t) {
   throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");

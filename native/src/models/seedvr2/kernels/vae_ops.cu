@@ -11,7 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::models::seedvr2::vae_ops {
+namespace tela::models::seedvr2::vae_ops {
 namespace {
 
 constexpr int k_threads = 256;
@@ -370,7 +370,7 @@ __global__ void __launch_bounds__(k_threads)
 
 void rgb_u8_to_bf16_pad(const std::uint8_t* rgb_u8, __nv_bfloat16* out_bf16, int t_in, int h_in, int w_in, int t_pad,
                         int h_pad, int w_pad, cudaStream_t stream) {
-  H3_CHECK(rgb_u8 && out_bf16 && t_in > 0 && h_in > 0 && w_in > 0 && t_pad >= t_in && h_pad >= h_in && w_pad >= w_in,
+  TELA_CHECK(rgb_u8 && out_bf16 && t_in > 0 && h_in > 0 && w_in > 0 && t_pad >= t_in && h_pad >= h_in && w_pad >= w_in,
            "seedvr2::rgb_u8_to_bf16_pad: invalid args");
   const std::size_t total = std::size_t(t_pad) * h_pad * w_pad * 3;
   rgb_u8_to_bf16_pad_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
@@ -380,7 +380,7 @@ void rgb_u8_to_bf16_pad(const std::uint8_t* rgb_u8, __nv_bfloat16* out_bf16, int
 
 void rgb_u8_to_f32_norm(const std::uint8_t* rgb_u8, float* out_f32, std::size_t count, cudaStream_t stream) {
   if (count == 0) return;
-  H3_CHECK(rgb_u8 && out_f32, "seedvr2::rgb_u8_to_f32_norm: null pointer");
+  TELA_CHECK(rgb_u8 && out_f32, "seedvr2::rgb_u8_to_f32_norm: null pointer");
   if ((count & 3u) == 0 && kernels::is_aligned16(out_f32) && (reinterpret_cast<std::uintptr_t>(rgb_u8) & 3u) == 0) {
     const std::size_t n4 = count >> 2;
     rgb_u8_to_f32_norm_vec4_kernel<<<blocks_for(n4, k_threads), k_threads, 0, stream>>>(
@@ -393,7 +393,7 @@ void rgb_u8_to_f32_norm(const std::uint8_t* rgb_u8, float* out_f32, std::size_t 
 
 void bf16_to_f32_crop(const __nv_bfloat16* in_bf16, float* out_f32, int t_out, int h_pad, int w_pad, int h_out,
                       int w_out, cudaStream_t stream) {
-  H3_CHECK(in_bf16 && out_f32 && t_out > 0 && h_out > 0 && w_out > 0 && h_pad >= h_out && w_pad >= w_out,
+  TELA_CHECK(in_bf16 && out_f32 && t_out > 0 && h_out > 0 && w_out > 0 && h_pad >= h_out && w_pad >= w_out,
            "seedvr2::bf16_to_f32_crop: invalid args");
   const std::size_t total = std::size_t(t_out) * h_out * w_out * 3;
   if (h_pad == h_out && w_pad == w_out && (total & 3u) == 0 && kernels::is_aligned8(in_bf16) &&
@@ -410,7 +410,7 @@ void bf16_to_f32_crop(const __nv_bfloat16* in_bf16, float* out_f32, int t_out, i
 
 void f32_to_rgb_u8(const float* in_f32, std::uint8_t* out_u8, int t, int h_in, int w_in, int h_out, int w_out,
                    cudaStream_t stream) {
-  H3_CHECK(in_f32 && out_u8 && t > 0 && h_out > 0 && w_out > 0 && h_in >= h_out && w_in >= w_out,
+  TELA_CHECK(in_f32 && out_u8 && t > 0 && h_out > 0 && w_out > 0 && h_in >= h_out && w_in >= w_out,
            "seedvr2::f32_to_rgb_u8: invalid args");
   const std::size_t total = std::size_t(t) * h_out * w_out * 3;
   if (h_in == h_out && w_in == w_out && (total & 3u) == 0 && kernels::is_aligned16(in_f32) &&
@@ -427,7 +427,7 @@ void f32_to_rgb_u8(const float* in_f32, std::uint8_t* out_u8, int t, int h_in, i
 
 void split_latent_mean_scale(const __nv_bfloat16* enc_out_ndhwc, float* lat_cthw, int t_lat, int h_lat, int w_lat,
                              float scale, cudaStream_t stream) {
-  H3_CHECK(enc_out_ndhwc && lat_cthw && t_lat > 0 && h_lat > 0 && w_lat > 0,
+  TELA_CHECK(enc_out_ndhwc && lat_cthw && t_lat > 0 && h_lat > 0 && w_lat > 0,
            "seedvr2::split_latent_mean_scale: invalid args");
   const std::size_t total = std::size_t(16) * t_lat * h_lat * w_lat;
   split_latent_mean_scale_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
@@ -437,7 +437,7 @@ void split_latent_mean_scale(const __nv_bfloat16* enc_out_ndhwc, float* lat_cthw
 
 void unscale_latent_to_ndhwc(const float* lat_cthw, __nv_bfloat16* dst_ndhwc, int t_lat, int h_lat, int w_lat,
                              float inv_scale, cudaStream_t stream) {
-  H3_CHECK(lat_cthw && dst_ndhwc && t_lat > 0 && h_lat > 0 && w_lat > 0,
+  TELA_CHECK(lat_cthw && dst_ndhwc && t_lat > 0 && h_lat > 0 && w_lat > 0,
            "seedvr2::unscale_latent_to_ndhwc: invalid args");
   const std::size_t total = std::size_t(t_lat) * h_lat * w_lat * 16;
   unscale_latent_to_ndhwc_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
@@ -447,10 +447,10 @@ void unscale_latent_to_ndhwc(const float* lat_cthw, __nv_bfloat16* dst_ndhwc, in
 
 void pixel_shuffle_3d(const __nv_bfloat16* src, __nv_bfloat16* dst, int frames, int h, int w, int channels,
                       int temporal_ratio, bool drop_head, cudaStream_t stream) {
-  H3_CHECK(src && dst && frames > 0 && h > 0 && w > 0 && channels > 0 && (temporal_ratio == 1 || temporal_ratio == 2),
+  TELA_CHECK(src && dst && frames > 0 && h > 0 && w > 0 && channels > 0 && (temporal_ratio == 1 || temporal_ratio == 2),
            "seedvr2::pixel_shuffle_3d: invalid args");
   const int frames_out = frames * temporal_ratio - (temporal_ratio == 2 && drop_head ? 1 : 0);
-  H3_CHECK(frames_out > 0, "seedvr2::pixel_shuffle_3d: non-positive frames_out");
+  TELA_CHECK(frames_out > 0, "seedvr2::pixel_shuffle_3d: non-positive frames_out");
   const bool drop = (temporal_ratio == 2 && drop_head);
   if ((channels & 7) == 0 && kernels::is_aligned16(src) && kernels::is_aligned16(dst) && (h << 1) <= 65535 &&
       frames_out <= 65535) {
@@ -470,7 +470,7 @@ void pixel_shuffle_3d(const __nv_bfloat16* src, __nv_bfloat16* dst, int frames, 
 
 void collapse_temporal_weights_t1(const __nv_bfloat16* w_3d, __nv_bfloat16* w_2d, std::size_t elems_per_dt,
                                   cudaStream_t stream) {
-  H3_CHECK(w_3d && w_2d && elems_per_dt > 0, "seedvr2::collapse_temporal_weights_t1: invalid args");
+  TELA_CHECK(w_3d && w_2d && elems_per_dt > 0, "seedvr2::collapse_temporal_weights_t1: invalid args");
   collapse_t1_kernel<<<blocks_for(elems_per_dt, k_threads), k_threads, 0, stream>>>(
       w_3d, w_3d + elems_per_dt, w_3d + 2 * elems_per_dt, w_2d, elems_per_dt);
   CUDA_CHECK(cudaGetLastError());
@@ -479,15 +479,15 @@ void collapse_temporal_weights_t1(const __nv_bfloat16* w_3d, __nv_bfloat16* w_2d
 void online_softmax_block_f32_to_bf16(const float* scores, __nv_bfloat16* probs, float* row_max, float* row_sum,
                                       float* row_alpha, int rows, int cols, float scale, bool first_block,
                                       bool single_block, cudaStream_t stream) {
-  H3_CHECK(scores && probs && rows > 0 && cols > 0 && cols <= 4096,
+  TELA_CHECK(scores && probs && rows > 0 && cols > 0 && cols <= 4096,
            "seedvr2::online_softmax_block_f32_to_bf16: invalid args");
-  H3_CHECK(kernels::is_aligned16(scores) && kernels::is_aligned8(probs),
+  TELA_CHECK(kernels::is_aligned16(scores) && kernels::is_aligned8(probs),
            "seedvr2::online_softmax_block_f32_to_bf16: alignment required");
   if (single_block) {
     online_softmax_block_reg_kernel<true><<<static_cast<unsigned>(rows), k_threads, 0, stream>>>(
         scores, probs, row_max, row_sum, row_alpha, cols, scale, true);
   } else {
-    H3_CHECK(row_max && row_sum && row_alpha, "seedvr2::online_softmax_block_f32_to_bf16: null stats buffer");
+    TELA_CHECK(row_max && row_sum && row_alpha, "seedvr2::online_softmax_block_f32_to_bf16: null stats buffer");
     online_softmax_block_reg_kernel<false><<<static_cast<unsigned>(rows), k_threads, 0, stream>>>(
         scores, probs, row_max, row_sum, row_alpha, cols, scale, first_block);
   }
@@ -496,10 +496,10 @@ void online_softmax_block_f32_to_bf16(const float* scores, __nv_bfloat16* probs,
 
 void online_attn_accum_f32(float* acc, const float* pv_tile, const float* row_alpha, int rows, int cols,
                            bool first_block, cudaStream_t stream) {
-  H3_CHECK(acc && pv_tile && rows > 0 && cols > 0 && (cols & 3) == 0 && kernels::is_aligned16(acc) &&
+  TELA_CHECK(acc && pv_tile && rows > 0 && cols > 0 && (cols & 3) == 0 && kernels::is_aligned16(acc) &&
                kernels::is_aligned16(pv_tile),
            "seedvr2::online_attn_accum_f32: invalid args");
-  if (!first_block) H3_CHECK(row_alpha != nullptr, "seedvr2::online_attn_accum_f32: null row_alpha");
+  if (!first_block) TELA_CHECK(row_alpha != nullptr, "seedvr2::online_attn_accum_f32: null row_alpha");
   const int c_vec4 = cols >> 2;
   const std::size_t total = std::size_t(rows) * c_vec4;
   online_attn_accum_vec4_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(
@@ -509,7 +509,7 @@ void online_attn_accum_f32(float* acc, const float* pv_tile, const float* row_al
 
 void online_attn_finalize_bf16(const float* acc, const float* row_sum, __nv_bfloat16* out, int rows, int cols,
                                cudaStream_t stream) {
-  H3_CHECK(acc && row_sum && out && rows > 0 && cols > 0 && (cols & 3) == 0 && kernels::is_aligned16(acc) &&
+  TELA_CHECK(acc && row_sum && out && rows > 0 && cols > 0 && (cols & 3) == 0 && kernels::is_aligned16(acc) &&
                kernels::is_aligned8(out),
            "seedvr2::online_attn_finalize_bf16: invalid args");
   const int c_vec4 = cols >> 2;

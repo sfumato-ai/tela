@@ -5,9 +5,9 @@
 #include "kernels/linear/int4_common.cuh"
 #include "models/h3/kernels/video_vae_kernels.h"
 
-namespace h3::vae {
+namespace tela::vae {
 
-inline constexpr unsigned k_all_lanes = h3::linear::int4::detail::kAllLanes;
+inline constexpr unsigned k_all_lanes = tela::linear::int4::detail::kAllLanes;
 
 __device__ __forceinline__ void rms_norm_quant_int4_128(
     float (&v)[8], float ss, int row, const float* __restrict__ norm_w,
@@ -20,9 +20,9 @@ __device__ __forceinline__ void rms_norm_quant_int4_128(
   const float nw[8] = {n0.x, n0.y, n0.z, n0.w, n1.x, n1.y, n1.z, n1.w};
 #pragma unroll
   for (int j = 0; j < 8; ++j) v[j] *= rstd * nw[j];
-  h3::linear::int4::detail::walsh_hadamard<128>(v, lane_in_grp);
+  tela::linear::int4::detail::walsh_hadamard<128>(v, lane_in_grp);
   __half sh;
-  const std::uint32_t packed = h3::linear::int4::detail::quantize_group_pack<128>(v, 1.0f, sh);
+  const std::uint32_t packed = tela::linear::int4::detail::quantize_group_pack<128>(v, 1.0f, sh);
   reinterpret_cast<std::uint32_t*>(q_codes + std::size_t(row) * (k_dec_dim / 2))[tid] = packed;
   if (lane_in_grp == 0) q_scale_gn[std::size_t(grp) * scale_stride + row] = sh;
 }

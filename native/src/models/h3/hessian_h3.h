@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-namespace h3::model::hessian {
+namespace tela::model::hessian {
 
 enum class Modality : std::uint8_t { video = 0, audio = 1 };
 

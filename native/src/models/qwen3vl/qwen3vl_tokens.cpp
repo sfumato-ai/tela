@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::text_encoder {
+namespace tela::text_encoder {
 
 std::pair<int, int> smart_resize(int height, int width, int patch, int merge) {
   if (height <= 0 || width <= 0) throw std::runtime_error("tokens: picture dimensions must be positive");

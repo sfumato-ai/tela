@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace h3::nn {
+namespace tela::nn {
 
 enum class Activation : std::uint8_t { swiglu, gelu_tanh, gelu_exact, silu };
 

@@ -12,13 +12,13 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::flash {
+namespace tela::flash {
 namespace {
 
 constexpr int k_tile = 64;
 constexpr float log2_e = 1.4426950408889634f;
 
-using namespace h3::attn::ptx;
+using namespace tela::attn::ptx;
 
 // D=72 pads to 176 B/row (44 banks = 12 mod 32) for conflict-free 8-row smem strides; D=64/128 use swizzle_xor8 at 0 byte overhead.
 template <int D>
@@ -668,7 +668,7 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
     else launch_attend<128, 4, false, T>(a, stream);
     return;
   } else {
-    if (h3::kernels::device_smem_per_sm() >= 2 * smem_bytes_for<D, 8> + 1024) {
+    if (tela::kernels::device_smem_per_sm() >= 2 * smem_bytes_for<D, 8> + 1024) {
       if (a.mask == Mask::causal) launch_attend<D, 8, true, T>(a, stream);
       else launch_attend<D, 8, false, T>(a, stream);
       return;
@@ -685,43 +685,43 @@ void dispatch_dtype(const Args& args, cudaStream_t stream) {
     case 72: return run_for_dim<72, T>(args, stream);
     case 128: return run_for_dim<128, T>(args, stream);
   }
-  H3_CHECK(false, "flash::attend: unsupported head_dim " + std::to_string(args.head_dim));
+  TELA_CHECK(false, "flash::attend: unsupported head_dim " + std::to_string(args.head_dim));
 }
 
 }
 
 void attend(const Args& args, cudaStream_t stream) {
   if (args.rows <= 0) return;
-  H3_CHECK(args.q && args.k && args.v, "flash::attend: null q, k or v pointer");
-  H3_CHECK(args.out || args.prepare_only, "flash::attend: null out pointer without prepare_only");
-  H3_CHECK(args.prefix_rows >= 0 && (args.prefix_rows == 0 || args.prefix),
+  TELA_CHECK(args.q && args.k && args.v, "flash::attend: null q, k or v pointer");
+  TELA_CHECK(args.out || args.prepare_only, "flash::attend: null out pointer without prepare_only");
+  TELA_CHECK(args.prefix_rows >= 0 && (args.prefix_rows == 0 || args.prefix),
            "flash::attend: prefix_rows " + std::to_string(args.prefix_rows) + " without a prefix pointer");
-  H3_CHECK(args.prefix_stride == 0 || args.prefix_stride >= args.prefix_rows,
+  TELA_CHECK(args.prefix_stride == 0 || args.prefix_stride >= args.prefix_rows,
            "flash::attend: prefix_stride " + std::to_string(args.prefix_stride) + " below prefix_rows " +
                std::to_string(args.prefix_rows));
-  H3_CHECK(!args.key_bias || args.segment_count <= 1,
+  TELA_CHECK(!args.key_bias || args.segment_count <= 1,
            "flash::attend: key_bias indexes one segment's keys, got segment_count " +
                std::to_string(args.segment_count));
-  H3_CHECK(!args.key_bias || (args.bias_row0 >= 0 && args.bias_row1 <= args.rows),
+  TELA_CHECK(!args.key_bias || (args.bias_row0 >= 0 && args.bias_row1 <= args.rows),
            "flash::attend: bias rows [" + std::to_string(args.bias_row0) + ", " + std::to_string(args.bias_row1) +
                ") outside [0, " + std::to_string(args.rows) + ")");
-  H3_CHECK(args.q_heads > 0 && args.kv_heads > 0 && args.q_heads % args.kv_heads == 0,
+  TELA_CHECK(args.q_heads > 0 && args.kv_heads > 0 && args.q_heads % args.kv_heads == 0,
            "flash::attend: invalid q_heads/kv_heads (" + std::to_string(args.q_heads) + "/" +
                std::to_string(args.kv_heads) + ")");
-  H3_CHECK(!args.rope || (args.rope_pairs >= 0 && 2 * args.rope_pairs <= args.head_dim),
+  TELA_CHECK(!args.rope || (args.rope_pairs >= 0 && 2 * args.rope_pairs <= args.head_dim),
            "flash::attend: invalid rope_pairs " + std::to_string(args.rope_pairs));
-  H3_CHECK(args.norm != Norm::rms_weight || (args.q_norm && args.k_norm),
+  TELA_CHECK(args.norm != Norm::rms_weight || (args.q_norm && args.k_norm),
            "flash::attend: Norm::rms_weight requires q_norm and k_norm");
-  H3_CHECK(args.kv_rows >= 0, "flash::attend: negative kv_rows");
-  H3_CHECK(args.kv_row_stride >= 0 && args.kv_head_stride >= 0, "flash::attend: negative kv stride");
+  TELA_CHECK(args.kv_rows >= 0, "flash::attend: negative kv_rows");
+  TELA_CHECK(args.kv_row_stride >= 0 && args.kv_head_stride >= 0, "flash::attend: negative kv stride");
   Args normalized = args;
   if (normalized.kv_rows <= 0) normalized.kv_rows = normalized.rows;
   if (normalized.kv_row_stride <= 0) normalized.kv_row_stride = normalized.row_stride;
   if (normalized.kv_head_stride <= 0) normalized.kv_head_stride = normalized.head_stride;
   const bool has_rope = (normalized.rope != nullptr && normalized.rope_pairs > 0);
-  H3_CHECK(!(has_rope && normalized.kv_rows != normalized.rows),
+  TELA_CHECK(!(has_rope && normalized.kv_rows != normalized.rows),
            "flash::attend: fused RoPE requires kv_rows == rows");
-  H3_CHECK(!(normalized.segments != nullptr && normalized.kv_rows != normalized.rows),
+  TELA_CHECK(!(normalized.segments != nullptr && normalized.kv_rows != normalized.rows),
            "flash::attend: segmented attention requires kv_rows == rows");
 
   if (normalized.dtype == Dtype::fp16) dispatch_dtype<__half>(normalized, stream);

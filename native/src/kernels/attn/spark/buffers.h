@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::attn::spark {
+namespace tela::attn::spark {
 
 struct Dims {
   int rows = 0, queries = 0, heads = 0, video_tokens = 0;

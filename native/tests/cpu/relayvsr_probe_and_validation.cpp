@@ -17,8 +17,8 @@ namespace {
 namespace fs = std::filesystem;
 using check::error_of;
 using check::require;
-using namespace h3;
-using namespace h3::models::relayvsr;
+using namespace tela;
+using namespace tela::models::relayvsr;
 
 struct TempDir {
   fs::path dir;
@@ -256,7 +256,7 @@ void test_options_and_aliases() {
   base.models = td.dir;
   base.has_explicit_models = true;
   base.upscaler = engine::parse_upscaler_spec("upscaler", "relayvsr:x2:detail=0.75:interval=10:seed=123:quant=int8");
-  const Options opts = h3::models::relayvsr::parse(base);
+  const Options opts = tela::models::relayvsr::parse(base);
   require(opts.scale && *opts.scale == 2.0f, "scale x2");
   require(opts.detail == 0.75f && opts.interval == 10 && opts.seed && *opts.seed == 123, "parsed modifiers");
   require(opts.quant && *opts.quant == linear::Format::int8, "quant int8");
@@ -269,11 +269,11 @@ void test_options_and_aliases() {
 
   engine::Options bad_param = base;
   bad_param.upscaler = engine::parse_upscaler_spec("upscaler", "relayvsr:bogus=1");
-  require(!error_of([&] { (void)h3::models::relayvsr::parse(bad_param); }).empty(), "reject unknown modifier");
+  require(!error_of([&] { (void)tela::models::relayvsr::parse(bad_param); }).empty(), "reject unknown modifier");
 
   engine::Options bad_detail = base;
   bad_detail.upscaler = engine::parse_upscaler_spec("upscaler", "relayvsr:detail=1.5");
-  require(!error_of([&] { (void)h3::models::relayvsr::parse(bad_detail); }).empty(), "reject detail > 1");
+  require(!error_of([&] { (void)tela::models::relayvsr::parse(bad_detail); }).empty(), "reject detail > 1");
 
   engine::Options bad_q = base;
   bad_q.upscaler = engine::parse_upscaler_spec("upscaler", "relayvsr:quant=bf16");

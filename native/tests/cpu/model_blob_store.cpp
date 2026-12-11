@@ -24,7 +24,7 @@
 namespace {
 
 namespace fs = std::filesystem;
-using namespace h3;
+using namespace tela;
 using check::require;
 
 struct ScratchDir {
@@ -321,7 +321,7 @@ void test_h3_prompt_key_and_pack(const fs::path& root) {
 
   auto make_base = [&] {
     return engine::PromptKeyInputs{
-        .version = H3_VERSION,
+        .version = TELA_VERSION,
         .text_encoder = ckpt_a,
         .tokenizer_dir = tok_dir,
         .plato_key = plato_a,
@@ -350,7 +350,7 @@ void test_h3_prompt_key_and_pack(const fs::path& root) {
     require(engine::prompt_blob_key(in) != base_key, std::string("prompt_blob_key must change when ") + what);
   };
 
-  check_diff("H3_VERSION changes", [](auto& in, auto&, auto&, auto&, auto&) { in.version = "9.9.9"; });
+  check_diff("TELA_VERSION changes", [](auto& in, auto&, auto&, auto&, auto&) { in.version = "9.9.9"; });
   check_diff("text_encoder filename changes", [&](auto& in, auto&, auto&, auto&, auto&) { in.text_encoder = ckpt_b; });
   check_diff("text_precision changes", [](auto& in, auto&, auto&, auto&, auto&) {
     in.text_precision = text_encoder::WeightPrecision::w4a8;

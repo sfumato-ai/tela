@@ -13,7 +13,7 @@
 #include <variant>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 
 inline constexpr std::size_t k_max_graph_entries = 4;
 inline constexpr std::size_t k_max_warm_shapes = 16;

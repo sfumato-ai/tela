@@ -3,7 +3,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::vae {
+namespace tela::vae {
 
 Tiles split_tiles(int input_len, int tile_overlap_min, int tile_px, int spatial_ratio) {
   if (spatial_ratio <= 0 || tile_px <= 0 || tile_overlap_min < 0 || tile_overlap_min >= tile_px ||

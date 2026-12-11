@@ -7,12 +7,12 @@
 
 #include "check.h"
 #include "engine/banner.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 
 namespace {
 
 using check::require;
-using namespace h3::engine;
+using namespace tela::engine;
 
 constexpr std::size_t gib = 1024ull * 1024 * 1024;
 constexpr std::size_t text_column = 15;  // 2 margin + 10 Bayer square + 3 gap
@@ -22,10 +22,10 @@ Banner short_banner() {
   b.model = "Singularity v1.3 INT8";
   b.ready_s = 7.9;
   b.gpu = "RTX 3090";
-  b.profile = h3::gpu::pick({.cc = 86, .sms = 82}, {});
+  b.profile = tela::gpu::pick({.cc = 86, .sms = 82}, {});
   b.power_limit_w = 300;
   b.loras = {{"loras/pika_h3_flex.safetensors", 1.0f}, {"loras/realism slider.safetensors", 1.5f}};
-  b.attention = {.variant = h3::plan::Variant::spark, .topk = 0.2f};
+  b.attention = {.variant = tela::plan::Variant::spark, .topk = 0.2f};
   b.dense_steps = 2;
   b.weights_bytes = std::size_t(19.5 * gib);
   b.arena_bytes = std::size_t(2.1 * gib);
@@ -37,11 +37,11 @@ Banner short_banner() {
 Banner long_banner() {
   Banner b = short_banner();
   b.gpu = "NVIDIA H100 80GB HBM3";
-  b.profile = h3::gpu::pick({.cc = 90, .sms = 132, .has_fp8 = true},
-                            {.dense = h3::attn::Path::mma_int8_f16, .residency = h3::gpu::Residency::park});
+  b.profile = tela::gpu::pick({.cc = 90, .sms = 132, .has_fp8 = true},
+                            {.dense = tela::attn::Path::mma_int8_f16, .residency = tela::gpu::Residency::park});
   b.power_limit_w.reset();
   b.loras = {};
-  b.attention = {.variant = h3::plan::Variant::dense, .reuse_blocks = 30};
+  b.attention = {.variant = tela::plan::Variant::dense, .reuse_blocks = 30};
   b.peak_bytes = 100 * gib;
   b.vram_bytes = 128 * gib;
   return b;
@@ -63,7 +63,7 @@ std::string strip_ansi(const std::string& text) {
 
 void check_fixed_text() {
   const std::string expected =
-      "  . : = +###   sfumato - tela v" H3_VERSION "  ready in 7.9 s\n"
+      "  . : = +###   sfumato - tela v" TELA_VERSION "  ready in 7.9 s\n"
       "   : = +####   gpu        RTX 3090 (sm_86, 25.8 GB) | int8.base.mma_int8.mma_int8 | 300 W\n"
       "  . : = +###   weights    Singularity v1.3 INT8 | 20.9 GB resident\n"
       "   : = +####   LoRAs      pika_h3_flex 1.0 fold | realism slider 1.5 fold\n"
@@ -143,7 +143,7 @@ void check_colour_monochrome_doctrine() {
   const std::string stripped = strip_ansi(text);
   const auto rows = lines_of(stripped);
   require(rows.size() == 7, "coloured banner has 7 rows");
-  require(rows[0].starts_with("  \xc2\xb7 \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   sfumato \xc2\xb7 tela v" H3_VERSION "  ready in 7.9 s"),
+  require(rows[0].starts_with("  \xc2\xb7 \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   sfumato \xc2\xb7 tela v" TELA_VERSION "  ready in 7.9 s"),
           "row 0 Bayer square lockup mismatch: " + rows[0]);
   require(rows[1].starts_with("   \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   gpu"),
           "row 1 Bayer odd phase mismatch: " + rows[1]);

@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::attn::detail {
+namespace tela::attn::detail {
 
 std::size_t factor_smem_bytes() noexcept;
 std::size_t project_smem_bytes() noexcept;

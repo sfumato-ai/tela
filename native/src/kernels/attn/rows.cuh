@@ -5,7 +5,7 @@
 
 #include <cuda_bf16.h>
 
-namespace h3::attn {
+namespace tela::attn {
 
 __host__ __device__ constexpr int key_of(int slot) {
   return 16 * (slot >> 4) + 4 * ((slot & 7) >> 1) + 2 * ((slot >> 3) & 1) + (slot & 1);

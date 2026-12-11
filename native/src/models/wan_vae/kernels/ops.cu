@@ -10,7 +10,7 @@
 #include <cmath>
 #include <cstdint>
 
-namespace h3::wan_vae::ops {
+namespace tela::wan_vae::ops {
 namespace {
 
 constexpr int k_block_threads = 256;
@@ -547,10 +547,10 @@ __global__ void denormalize_latent_kernel(const float* __restrict__ latent_cthw,
 
 void patchify2(const float* rgb_tchw, __nv_bfloat16* out_thwc, int frames, int full_h, int full_w, int y0, int x0,
                int tile_h, int tile_w, cudaStream_t stream) {
-  H3_CHECK(rgb_tchw != nullptr && out_thwc != nullptr, "patchify2: null pointer");
-  H3_CHECK(frames > 0 && tile_h > 0 && tile_w > 0 && (tile_h % 2 == 0) && (tile_w % 2 == 0),
+  TELA_CHECK(rgb_tchw != nullptr && out_thwc != nullptr, "patchify2: null pointer");
+  TELA_CHECK(frames > 0 && tile_h > 0 && tile_w > 0 && (tile_h % 2 == 0) && (tile_w % 2 == 0),
            "patchify2: invalid tile dimensions");
-  H3_CHECK(y0 >= 0 && x0 >= 0 && y0 + tile_h <= full_h && x0 + tile_w <= full_w,
+  TELA_CHECK(y0 >= 0 && x0 >= 0 && y0 + tile_h <= full_h && x0 + tile_w <= full_w,
            "patchify2: tile crop out of bounds");
   const int ph = tile_h >> 1;
   const int pw = tile_w >> 1;
@@ -563,10 +563,10 @@ void patchify2(const float* rgb_tchw, __nv_bfloat16* out_thwc, int frames, int f
 void unpatchify2(const __nv_bfloat16* in_thwc, float* rgb_tchw, float* weight_acc, int frames, int full_h, int full_w,
                  int tile_h, int tile_w, const FeatherSpec& feather, bool accumulate, bool clamp_output,
                  cudaStream_t stream) {
-  H3_CHECK(in_thwc != nullptr && rgb_tchw != nullptr, "unpatchify2: null pointer");
-  H3_CHECK(frames > 0 && tile_h > 0 && tile_w > 0 && (tile_h % 2 == 0) && (tile_w % 2 == 0),
+  TELA_CHECK(in_thwc != nullptr && rgb_tchw != nullptr, "unpatchify2: null pointer");
+  TELA_CHECK(frames > 0 && tile_h > 0 && tile_w > 0 && (tile_h % 2 == 0) && (tile_w % 2 == 0),
            "unpatchify2: invalid tile dimensions");
-  H3_CHECK(feather.y0 >= 0 && feather.x0 >= 0 && feather.y0 + tile_h <= full_h && feather.x0 + tile_w <= full_w,
+  TELA_CHECK(feather.y0 >= 0 && feather.x0 >= 0 && feather.y0 + tile_h <= full_h && feather.x0 + tile_w <= full_w,
            "unpatchify2: tile out of bounds");
   const std::size_t total = std::size_t(frames) * 3 * tile_h * tile_w;
   unpatchify2_kernel<<<blocks_for(total, k_block_threads), k_block_threads, 0, stream>>>(
@@ -576,8 +576,8 @@ void unpatchify2(const __nv_bfloat16* in_thwc, float* rgb_tchw, float* weight_ac
 
 void normalize_feathered(float* data, const float* weight_acc, int dim0, int dim1, int height, int width,
                          cudaStream_t stream) {
-  H3_CHECK(data != nullptr && weight_acc != nullptr, "normalize_feathered: null pointer");
-  H3_CHECK(dim0 > 0 && dim1 > 0 && height > 0 && width > 0, "normalize_feathered: invalid dimensions");
+  TELA_CHECK(data != nullptr && weight_acc != nullptr, "normalize_feathered: null pointer");
+  TELA_CHECK(dim0 > 0 && dim1 > 0 && height > 0 && width > 0, "normalize_feathered: invalid dimensions");
   const int planes = dim0 * dim1;
   const int hw = height * width;
   const std::size_t total = std::size_t(planes) * hw;
@@ -588,11 +588,11 @@ void normalize_feathered(float* data, const float* weight_acc, int dim0, int dim
 
 void rms_norm_3d(const __nv_bfloat16* x, const float* gamma, __nv_bfloat16* out, int rows, int cols, bool apply_silu,
                  cudaStream_t stream) {
-  H3_CHECK(x != nullptr && gamma != nullptr && out != nullptr, "rms_norm_3d: null pointer");
-  H3_CHECK(rows > 0 && cols > 0, "rms_norm_3d: invalid dimensions");
+  TELA_CHECK(x != nullptr && gamma != nullptr && out != nullptr, "rms_norm_3d: null pointer");
+  TELA_CHECK(rows > 0 && cols > 0, "rms_norm_3d: invalid dimensions");
   const std::size_t x_bytes = std::size_t(rows) * cols * sizeof(__nv_bfloat16);
   const std::size_t g_bytes = std::size_t(cols) * sizeof(float);
-  H3_CHECK(!overlaps(out, x_bytes, x, x_bytes) && !overlaps(out, x_bytes, gamma, g_bytes),
+  TELA_CHECK(!overlaps(out, x_bytes, x, x_bytes) && !overlaps(out, x_bytes, gamma, g_bytes),
            "rms_norm_3d: out overlaps x or gamma");
   const float scale = std::sqrt(float(cols));
   if ((cols % 8 == 0) && cols <= 768 && is_aligned16(x) && is_aligned16(gamma) && is_aligned16(out)) {
@@ -626,7 +626,7 @@ void rms_norm_3d(const __nv_bfloat16* x, const float* gamma, __nv_bfloat16* out,
 
 void f32_bias_to_bf16(const float* src, const float* bias, const __nv_bfloat16* residual, __nv_bfloat16* dst, int rows,
                       int cols, cudaStream_t stream) {
-  H3_CHECK(src != nullptr && dst != nullptr && rows > 0 && cols > 0, "f32_bias_to_bf16: invalid args");
+  TELA_CHECK(src != nullptr && dst != nullptr && rows > 0 && cols > 0, "f32_bias_to_bf16: invalid args");
   const std::size_t total = std::size_t(rows) * cols;
   if ((cols % 4 == 0) && is_aligned16(src) && is_aligned8(dst) && (bias == nullptr || is_aligned16(bias)) &&
       (residual == nullptr || is_aligned8(residual)) && (total / 4) <= 0x7fffffffu) {
@@ -650,7 +650,7 @@ void f32_bias_to_bf16(const float* src, const float* bias, const __nv_bfloat16* 
 
 void f32_bias_interleave_t2(const float* src, const float* bias, __nv_bfloat16* dst, int t_in, int hw, int channels,
                             cudaStream_t stream) {
-  H3_CHECK(src != nullptr && dst != nullptr && t_in > 0 && hw > 0 && channels > 0,
+  TELA_CHECK(src != nullptr && dst != nullptr && t_in > 0 && hw > 0 && channels > 0,
            "f32_bias_interleave_t2: invalid args");
   const std::size_t total = std::size_t(t_in * 2) * hw * channels;
   f32_bias_interleave_t2_kernel<<<blocks_for(total, k_block_threads), k_block_threads, 0, stream>>>(
@@ -660,12 +660,12 @@ void f32_bias_interleave_t2(const float* src, const float* bias, __nv_bfloat16* 
 
 void avg_down_3d(const __nv_bfloat16* x, __nv_bfloat16* y, int t_in, int h_in, int w_in, int in_c, int out_c,
                  int factor_t, int factor_s, bool accumulate, cudaStream_t stream) {
-  H3_CHECK(x != nullptr && y != nullptr, "avg_down_3d: null pointer");
-  H3_CHECK(t_in > 0 && h_in > 0 && w_in > 0 && in_c > 0 && out_c > 0 && factor_t > 0 && factor_s > 0,
+  TELA_CHECK(x != nullptr && y != nullptr, "avg_down_3d: null pointer");
+  TELA_CHECK(t_in > 0 && h_in > 0 && w_in > 0 && in_c > 0 && out_c > 0 && factor_t > 0 && factor_s > 0,
            "avg_down_3d: invalid dimensions");
-  H3_CHECK(h_in % factor_s == 0 && w_in % factor_s == 0, "avg_down_3d: spatial dims not divisible by factor_s");
+  TELA_CHECK(h_in % factor_s == 0 && w_in % factor_s == 0, "avg_down_3d: spatial dims not divisible by factor_s");
   const int factor = factor_t * factor_s * factor_s;
-  H3_CHECK((in_c * factor) % out_c == 0, "avg_down_3d: channels not divisible");
+  TELA_CHECK((in_c * factor) % out_c == 0, "avg_down_3d: channels not divisible");
   const int group_size = (in_c * factor) / out_c;
   const int pad_t = (factor_t - (t_in % factor_t)) % factor_t;
   const int t_out = (t_in + pad_t) / factor_t;
@@ -673,7 +673,7 @@ void avg_down_3d(const __nv_bfloat16* x, __nv_bfloat16* y, int t_in, int h_in, i
   const int w_out = w_in / factor_s;
   const std::size_t in_bytes = std::size_t(t_in) * h_in * w_in * in_c * sizeof(__nv_bfloat16);
   const std::size_t out_bytes = std::size_t(t_out) * h_out * w_out * out_c * sizeof(__nv_bfloat16);
-  H3_CHECK(!overlaps(y, out_bytes, x, in_bytes), "avg_down_3d: y overlaps x");
+  TELA_CHECK(!overlaps(y, out_bytes, x, in_bytes), "avg_down_3d: y overlaps x");
   const std::size_t gy_rows = std::size_t(t_out) * std::size_t(h_out);
   if (factor_t == 1 && factor_s == 2 && in_c == out_c && (out_c % 8 == 0) && is_aligned16(x) && is_aligned16(y) &&
       gy_rows <= 65535u) {
@@ -718,11 +718,11 @@ void avg_down_3d(const __nv_bfloat16* x, __nv_bfloat16* y, int t_in, int h_in, i
 
 void dup_up_3d(const __nv_bfloat16* x, __nv_bfloat16* y, int t_in, int h_in, int w_in, int in_c, int out_c,
                int factor_t, int factor_s, bool first_chunk, bool accumulate, cudaStream_t stream) {
-  H3_CHECK(x != nullptr && y != nullptr, "dup_up_3d: null pointer");
-  H3_CHECK(t_in > 0 && h_in > 0 && w_in > 0 && in_c > 0 && out_c > 0 && factor_t > 0 && factor_s > 0,
+  TELA_CHECK(x != nullptr && y != nullptr, "dup_up_3d: null pointer");
+  TELA_CHECK(t_in > 0 && h_in > 0 && w_in > 0 && in_c > 0 && out_c > 0 && factor_t > 0 && factor_s > 0,
            "dup_up_3d: invalid dimensions");
   const int factor = factor_t * factor_s * factor_s;
-  H3_CHECK((out_c * factor) % in_c == 0, "dup_up_3d: channels not divisible");
+  TELA_CHECK((out_c * factor) % in_c == 0, "dup_up_3d: channels not divisible");
   const int repeats = (out_c * factor) / in_c;
   const int t_start = first_chunk ? (factor_t - 1) : 0;
   const int t_out = t_in * factor_t - t_start;
@@ -730,7 +730,7 @@ void dup_up_3d(const __nv_bfloat16* x, __nv_bfloat16* y, int t_in, int h_in, int
   const int w_out = w_in * factor_s;
   const std::size_t in_bytes = std::size_t(t_in) * h_in * w_in * in_c * sizeof(__nv_bfloat16);
   const std::size_t out_bytes = std::size_t(t_out) * h_out * w_out * out_c * sizeof(__nv_bfloat16);
-  H3_CHECK(!overlaps(y, out_bytes, x, in_bytes), "dup_up_3d: y overlaps x");
+  TELA_CHECK(!overlaps(y, out_bytes, x, in_bytes), "dup_up_3d: y overlaps x");
   const std::size_t gy_rows = std::size_t(t_out) * std::size_t(h_out);
   if (in_c == out_c && factor_s == 2 && (factor_t == 1 || factor_t == 2) && (out_c % 8 == 0) && is_aligned16(x) &&
       is_aligned16(y) && gy_rows <= 65535u) {
@@ -772,11 +772,11 @@ void dup_up_3d(const __nv_bfloat16* x, __nv_bfloat16* y, int t_in, int h_in, int
 
 void nearest_up_2d(const __nv_bfloat16* x, __nv_bfloat16* y, int frames, int h_in, int w_in, int channels,
                    cudaStream_t stream) {
-  H3_CHECK(x != nullptr && y != nullptr && frames > 0 && h_in > 0 && w_in > 0 && channels > 0,
+  TELA_CHECK(x != nullptr && y != nullptr && frames > 0 && h_in > 0 && w_in > 0 && channels > 0,
            "nearest_up_2d: invalid args");
   const std::size_t in_bytes = std::size_t(frames) * h_in * w_in * channels * sizeof(__nv_bfloat16);
   const std::size_t total = std::size_t(frames) * (h_in * 2) * (w_in * 2) * channels;
-  H3_CHECK(!overlaps(y, total * sizeof(__nv_bfloat16), x, in_bytes), "nearest_up_2d: y overlaps x");
+  TELA_CHECK(!overlaps(y, total * sizeof(__nv_bfloat16), x, in_bytes), "nearest_up_2d: y overlaps x");
   nearest_up_2d_kernel<<<blocks_for(total, k_block_threads), k_block_threads, 0, stream>>>(
       x, y, frames, h_in, w_in, channels);
   CUDA_CHECK(cudaGetLastError());
@@ -784,7 +784,7 @@ void nearest_up_2d(const __nv_bfloat16* x, __nv_bfloat16* y, int frames, int h_i
 
 void softmax_rows_to_bf16(const float* scores, __nv_bfloat16* probs, int rows, int cols, int cols_pad,
                           cudaStream_t stream) {
-  H3_CHECK(scores != nullptr && probs != nullptr && rows > 0 && cols > 0 && cols_pad >= cols,
+  TELA_CHECK(scores != nullptr && probs != nullptr && rows > 0 && cols > 0 && cols_pad >= cols,
            "softmax_rows_to_bf16: invalid args");
   const unsigned grid = blocks_for(std::size_t(rows), k_warps_per_block);
   const unsigned threads = k_warps_per_block * k_warp_size;
@@ -795,11 +795,11 @@ void softmax_rows_to_bf16(const float* scores, __nv_bfloat16* probs, int rows, i
 void normalize_latent(const float* mu_hwc, const float* bias, const float* mean, const float* std_dev,
                       float* latent_cthw, float* weight_acc, int t_idx, int lat_t, int full_h, int full_w, int tile_h,
                       int tile_w, int z_dim, const FeatherSpec& feather, bool accumulate, cudaStream_t stream) {
-  H3_CHECK(mu_hwc != nullptr && mean != nullptr && std_dev != nullptr && latent_cthw != nullptr,
+  TELA_CHECK(mu_hwc != nullptr && mean != nullptr && std_dev != nullptr && latent_cthw != nullptr,
            "normalize_latent: null pointer");
-  H3_CHECK(t_idx >= 0 && t_idx < lat_t && tile_h > 0 && tile_w > 0 && z_dim > 0,
+  TELA_CHECK(t_idx >= 0 && t_idx < lat_t && tile_h > 0 && tile_w > 0 && z_dim > 0,
            "normalize_latent: invalid dimensions");
-  H3_CHECK(feather.y0 >= 0 && feather.x0 >= 0 && feather.y0 + tile_h <= full_h && feather.x0 + tile_w <= full_w,
+  TELA_CHECK(feather.y0 >= 0 && feather.x0 >= 0 && feather.y0 + tile_h <= full_h && feather.x0 + tile_w <= full_w,
            "normalize_latent: tile out of bounds");
   const std::size_t total = std::size_t(tile_h) * tile_w * z_dim;
   normalize_latent_kernel<<<blocks_for(total, k_block_threads), k_block_threads, 0, stream>>>(
@@ -811,11 +811,11 @@ void normalize_latent(const float* mu_hwc, const float* bias, const float* mean,
 void denormalize_latent(const float* latent_cthw, const float* mean, const float* std_dev, __nv_bfloat16* dst_hwc,
                         int t_idx, int lat_t, int full_h, int full_w, int y0, int x0, int tile_h, int tile_w, int z_dim,
                         cudaStream_t stream) {
-  H3_CHECK(latent_cthw != nullptr && mean != nullptr && std_dev != nullptr && dst_hwc != nullptr,
+  TELA_CHECK(latent_cthw != nullptr && mean != nullptr && std_dev != nullptr && dst_hwc != nullptr,
            "denormalize_latent: null pointer");
-  H3_CHECK(t_idx >= 0 && t_idx < lat_t && tile_h > 0 && tile_w > 0 && z_dim > 0,
+  TELA_CHECK(t_idx >= 0 && t_idx < lat_t && tile_h > 0 && tile_w > 0 && z_dim > 0,
            "denormalize_latent: invalid dimensions");
-  H3_CHECK(y0 >= 0 && x0 >= 0 && y0 + tile_h <= full_h && x0 + tile_w <= full_w,
+  TELA_CHECK(y0 >= 0 && x0 >= 0 && y0 + tile_h <= full_h && x0 + tile_w <= full_w,
            "denormalize_latent: tile out of bounds");
   const std::size_t total = std::size_t(tile_h) * tile_w * z_dim;
   denormalize_latent_kernel<<<blocks_for(total, k_block_threads), k_block_threads, 0, stream>>>(

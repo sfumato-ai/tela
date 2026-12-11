@@ -10,7 +10,7 @@
 namespace {
 
 using check::require;
-using namespace h3::models::seedvr2;
+using namespace tela::models::seedvr2;
 
 void test_round_half_to_even() {
   const int saved = std::fegetround();

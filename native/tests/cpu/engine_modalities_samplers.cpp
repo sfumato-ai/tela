@@ -11,7 +11,7 @@
 #include <filesystem>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 
 namespace {
@@ -38,7 +38,7 @@ engine::Guide make_guide(int frames, int h_px, int w_px) {
 int main() {
   return check::run("engine_modalities_samplers", [] {
     {
-      h3_inputs in{};
+      tela_inputs in{};
       in.prompt = "cinematic monochrome portrait";
       in.frames = 1;
       engine::PackSettings s;
@@ -65,8 +65,8 @@ int main() {
 
     {
       std::vector<std::uint8_t> rgb1(64 * 96 * 3, 128), rgb2(96 * 96 * 3, 64);
-      h3_picture pics[2] = {{rgb1.data(), 64, 96, 0.0}, {rgb2.data(), 96, 96, 0.0}};
-      h3_inputs in{};
+      tela_picture pics[2] = {{rgb1.data(), 64, 96, 0.0}, {rgb2.data(), 96, 96, 0.0}};
+      tela_inputs in{};
       in.prompt = "Edit <Picture 1> with glasses from <Picture 2>";
       in.sheets = pics;
       in.sheet_count = 2;
@@ -88,7 +88,7 @@ int main() {
     }
 
     {
-      h3_inputs in{};
+      tela_inputs in{};
       in.prompt = "ocean waves crashing at twilight";
       engine::PackSettings s;
       s.knots = {1.0f, 0.5f, 0.0f};
@@ -122,7 +122,7 @@ int main() {
 
     {
       std::vector<std::uint8_t> sheet_rgb(128 * 192 * 3, 200);
-      h3_inputs in{};
+      tela_inputs in{};
       in.prompt = "The subject slowly smiles";
       in.sheet = sheet_rgb.data();
       in.sheet_width = 128;
@@ -138,8 +138,8 @@ int main() {
 
       int prompt_calls = 0, sheet_calls = 0;
       engine::Encoders enc{};
-      enc.prompt = [&](const h3_inputs&, const engine::Geometry&) { ++prompt_calls; return make_prompt(16); };
-      enc.sheets = [&](const h3_inputs&, const engine::Geometry& gg) {
+      enc.prompt = [&](const tela_inputs&, const engine::Geometry&) { ++prompt_calls; return make_prompt(16); };
+      enc.sheets = [&](const tela_inputs&, const engine::Geometry& gg) {
         ++sheet_calls;
         return std::vector<engine::Sheet>{make_sheet(gg.sheets[0].height, gg.sheets[0].width)};
       };
@@ -157,8 +157,8 @@ int main() {
     {
       std::vector<std::uint8_t> r1(64 * 64 * 3, 10), r2(64 * 64 * 3, 20), r3(64 * 64 * 3, 30);
       std::vector<std::uint8_t> guide_rgb(22 * 64 * 64 * 3, 40);
-      h3_picture pics[3] = {{r1.data(), 64, 64, 0.0}, {r2.data(), 64, 64, 0.0}, {r3.data(), 64, 64, 0.0}};
-      h3_inputs in{};
+      tela_picture pics[3] = {{r1.data(), 64, 64, 0.0}, {r2.data(), 64, 64, 0.0}, {r3.data(), 64, 64, 0.0}};
+      tela_inputs in{};
       in.prompt = "<Picture 1> wearing <Picture 2> and <Picture 3> moving like <Video 1>";
       in.sheets = pics;
       in.sheet_count = 3;
@@ -183,7 +183,7 @@ int main() {
     }
 
     {
-      h3_inputs in{};
+      tela_inputs in{};
       in.prompt = "a detailed cinematic shot";
       in.frames = 1;
       in.width = 256;
@@ -238,7 +238,7 @@ int main() {
       check::require(model::noise_count(model::Sampler::euler, s1_nonzero) == 0, "1-step nonzero terminal Euler noise count");
 
       {
-        h3_inputs pin{};
+        tela_inputs pin{};
         pin.prompt = "minimal test";
         pin.frames = 1;
         pin.width = 256;
@@ -278,7 +278,7 @@ int main() {
           rgb[i + 2] = std::uint8_t(((x + y) * 3) & 255);
         }
       }
-      h3_outputs out{};
+      tela_outputs out{};
       out.frames = rgb.data();
       out.frame_count = 1;
       out.width = w;

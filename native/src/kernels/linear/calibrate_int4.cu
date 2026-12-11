@@ -21,7 +21,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::linear::int4 {
+namespace tela::linear::int4 {
 namespace {
 
 constexpr int k_svd_oversample = 32;
@@ -498,7 +498,7 @@ std::string compute_cache_key(const CacheKeyInputs& in, std::string_view tag_ove
 
 std::filesystem::path default_cache_path(std::string_view key, std::string_view subdir) {
   std::filesystem::path root = parse::default_cache_dir();
-  if (root.empty()) root = std::filesystem::temp_directory_path() / "h3";
+  if (root.empty()) root = std::filesystem::temp_directory_path() / "tela";
   return root / subdir / (std::string(key) + ".safetensors");
 }
 

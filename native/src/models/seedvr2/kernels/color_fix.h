@@ -6,7 +6,7 @@
 
 #include <cstddef>
 
-namespace h3::models::seedvr2::color_fix {
+namespace tela::models::seedvr2::color_fix {
 
 std::size_t workspace_bytes(int h, int w, ColorFixKind kind);
 

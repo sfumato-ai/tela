@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 namespace {
 
 static_assert(video_in >= audio_in);

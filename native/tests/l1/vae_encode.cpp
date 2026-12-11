@@ -18,7 +18,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 
 struct Err {
   double rel_l2 = 0;
@@ -63,7 +63,7 @@ Err compare_half_f32(const __half* a, const float* b, std::size_t n) {
 }
 
 std::filesystem::path find_vae_checkpoint() {
-  if (const std::string env = h3::os::env_var("H3_VAE"); !env.empty()) {
+  if (const std::string env = tela::os::env_var("H3_VAE"); !env.empty()) {
     if (std::filesystem::exists(env)) return env;
     throw check::Skip{"missing " + env};
   }

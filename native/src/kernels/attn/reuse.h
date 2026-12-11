@@ -7,7 +7,7 @@
 
 #include <cstdint>
 
-namespace h3::attn {
+namespace tela::attn {
 
 void extract_reuse_kv(const Source& src, int active_rows, int rows, int heads, __nv_bfloat16* reuse_kv,
                       cudaStream_t stream);

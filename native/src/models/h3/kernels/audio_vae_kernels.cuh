@@ -12,7 +12,7 @@
 #define H3_AUDIO_HD
 #endif
 
-namespace h3::audio_vae {
+namespace tela::audio_vae {
 
 inline constexpr int k_audio_block = 256;
 inline constexpr int k_halo = 32;

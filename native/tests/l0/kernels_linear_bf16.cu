@@ -16,9 +16,9 @@
 namespace {
 
 using check::require;
-using h3::linear::Coded;
-using h3::linear::Input;
-using h3::linear::Weight;
+using tela::linear::Coded;
+using tela::linear::Input;
+using tela::linear::Weight;
 using test_gpu::DeviceBuf;
 using test_gpu::Fnv1a64;
 using test_gpu::sz;
@@ -65,8 +65,8 @@ struct Case {
     weight = {w.ptr, nullptr, s.has_bias ? bias.ptr : nullptr, s.n, s.k};
   }
   void multiply() const {
-    const Coded coded = h3::linear::bf16::quantize(Input::plain, x.ptr, rows, weight.cols, nullptr, nullptr);
-    h3::linear::bf16::multiply(coded, weight, y.ptr, nullptr);
+    const Coded coded = tela::linear::bf16::quantize(Input::plain, x.ptr, rows, weight.cols, nullptr, nullptr);
+    tela::linear::bf16::multiply(coded, weight, y.ptr, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
   }
 };
@@ -85,11 +85,11 @@ void check_swiglu() {
   const std::size_t n = sz(rows, cols);
   DeviceBuf<__nv_bfloat16> x(2u * n), memory(n);
   fill(x.ptr, 2u * n, 11u, 6.f);
-  require(h3::linear::bf16::coded_bytes(Input::plain, rows, cols) == 0, "a plain view needs no memory");
-  require(h3::linear::bf16::coded_bytes(Input::swiglu, rows, cols) == n * 2u, "swiglu coded bytes");
-  require(h3::linear::bf16::quantize(Input::plain, x.ptr, rows, cols, nullptr, nullptr).codes == x.ptr, "plain must be a view of x");
+  require(tela::linear::bf16::coded_bytes(Input::plain, rows, cols) == 0, "a plain view needs no memory");
+  require(tela::linear::bf16::coded_bytes(Input::swiglu, rows, cols) == n * 2u, "swiglu coded bytes");
+  require(tela::linear::bf16::quantize(Input::plain, x.ptr, rows, cols, nullptr, nullptr).codes == x.ptr, "plain must be a view of x");
 
-  const Coded coded = h3::linear::bf16::quantize(Input::swiglu, x.ptr, rows, cols, memory.ptr, nullptr);
+  const Coded coded = tela::linear::bf16::quantize(Input::swiglu, x.ptr, rows, cols, memory.ptr, nullptr);
   CUDA_CHECK(cudaDeviceSynchronize());
   const auto in = x.download(), out = test_gpu::download_vec<__nv_bfloat16>(coded.codes, n);
   const auto want = test_gpu::swiglu_host(in.data(), rows, cols);
@@ -121,12 +121,12 @@ void check_weight_conversion() {
   DeviceBuf<float> back(n);
   DeviceBuf<__nv_bfloat16> codes(n);
   const Weight weight{codes.ptr, nullptr, nullptr, rows, cols};
-  h3::linear::bf16::quantize_weight(w.ptr, weight, nullptr);
+  tela::linear::bf16::quantize_weight(w.ptr, weight, nullptr);
   const auto first = test_gpu::download_vec<std::uint16_t>(codes.ptr, n);
   for (std::size_t i = 0; i < n; ++i)
     require(first[i] == round_bits(values[i]), "weight " + std::to_string(i) + " is not rounded to nearest even");
 
-  h3::linear::bf16::dequantize_weight(weight, back.ptr, nullptr);
+  tela::linear::bf16::dequantize_weight(weight, back.ptr, nullptr);
   const auto widened = back.download();
   for (std::size_t i = 0; i < n; ++i) {
     const std::uint32_t bits = static_cast<std::uint32_t>(first[i]) << 16;
@@ -139,9 +139,9 @@ void check_weight_conversion() {
 
 void check_errors() {
   const Case c(k_shapes[0], 8, 3u);
-  require(check::error_of([&] { h3::linear::bf16::multiply({c.x.ptr, nullptr, 8, k_shapes[0].k - 8}, c.weight, c.y.ptr, nullptr); }).find("columns") != std::string::npos,
+  require(check::error_of([&] { tela::linear::bf16::multiply({c.x.ptr, nullptr, 8, k_shapes[0].k - 8}, c.weight, c.y.ptr, nullptr); }).find("columns") != std::string::npos,
           "a column mismatch must throw");
-  require(check::error_of([&] { h3::linear::bf16::multiply({c.x.ptr, nullptr, 8, k_shapes[0].k}, c.weight, c.y.ptr + 1, nullptr); }).find("aligned") != std::string::npos,
+  require(check::error_of([&] { tela::linear::bf16::multiply({c.x.ptr, nullptr, 8, k_shapes[0].k}, c.weight, c.y.ptr + 1, nullptr); }).find("aligned") != std::string::npos,
           "a misaligned y must throw");
 }
 

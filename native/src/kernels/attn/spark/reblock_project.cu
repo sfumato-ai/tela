@@ -14,7 +14,7 @@
 #include <string>
 #include <utility>
 
-namespace h3::attn {
+namespace tela::attn {
 namespace {
 
 constexpr int k_leaf = tile;

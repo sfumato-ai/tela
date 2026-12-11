@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::conv {
+namespace tela::conv {
 
 enum class Path : std::uint8_t { base, fast };
 

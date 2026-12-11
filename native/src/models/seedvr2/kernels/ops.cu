@@ -11,7 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::models::seedvr2::ops {
+namespace tela::models::seedvr2::ops {
 namespace {
 
 constexpr int k_threads = 256;
@@ -259,16 +259,16 @@ __global__ void scale_f32_kernel(float* __restrict__ data, std::size_t count, fl
 
 void patchify_33ch(const float* x_cthw, const float* cond_cthw, __nv_bfloat16* out_tokens, int t, int h, int w,
                    cudaStream_t stream) {
-  H3_CHECK(x_cthw && cond_cthw && out_tokens, "seedvr2::patchify_33ch: null pointer");
-  H3_CHECK(t > 0 && h > 0 && w > 0 && (h % 2) == 0 && (w % 2) == 0, "seedvr2::patchify_33ch: invalid dims");
+  TELA_CHECK(x_cthw && cond_cthw && out_tokens, "seedvr2::patchify_33ch: null pointer");
+  TELA_CHECK(t > 0 && h > 0 && w > 0 && (h % 2) == 0 && (w % 2) == 0, "seedvr2::patchify_33ch: invalid dims");
   const std::size_t total = std::size_t(t) * (h >> 1) * (w >> 1) * k_vid_in_patch_cols;
   patchify_33ch_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(x_cthw, cond_cthw, out_tokens, t, h, w);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void unpatchify_16ch(const __nv_bfloat16* in_tokens, float* out_cthw, int t, int h, int w, cudaStream_t stream) {
-  H3_CHECK(in_tokens && out_cthw, "seedvr2::unpatchify_16ch: null pointer");
-  H3_CHECK(t > 0 && h > 0 && w > 0 && (h % 2) == 0 && (w % 2) == 0, "seedvr2::unpatchify_16ch: invalid dims");
+  TELA_CHECK(in_tokens && out_cthw, "seedvr2::unpatchify_16ch: null pointer");
+  TELA_CHECK(t > 0 && h > 0 && w > 0 && (h % 2) == 0 && (w % 2) == 0, "seedvr2::unpatchify_16ch: invalid dims");
   const std::size_t total = std::size_t(k_latent_channels) * t * h * w;
   unpatchify_16ch_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(in_tokens, out_cthw, t, h, w);
   CUDA_CHECK(cudaGetLastError());
@@ -277,7 +277,7 @@ void unpatchify_16ch(const __nv_bfloat16* in_tokens, float* out_cthw, int t, int
 void stage_ada_single(const __nv_bfloat16* emb_6d, const __nv_bfloat16* attn_shift, const __nv_bfloat16* attn_scale,
                       const __nv_bfloat16* attn_gate, const __nv_bfloat16* mlp_shift, const __nv_bfloat16* mlp_scale,
                       const __nv_bfloat16* mlp_gate, float* out_6d, int dim, cudaStream_t stream) {
-  H3_CHECK(emb_6d && attn_shift && attn_scale && attn_gate && mlp_shift && mlp_scale && mlp_gate && out_6d && dim > 0,
+  TELA_CHECK(emb_6d && attn_shift && attn_scale && attn_gate && mlp_shift && mlp_scale && mlp_gate && out_6d && dim > 0,
            "seedvr2::stage_ada_single: invalid args");
   stage_ada_single_kernel<<<blocks_for(static_cast<std::size_t>(dim), k_threads), k_threads, 0, stream>>>(
       emb_6d, attn_shift, attn_scale, attn_gate, mlp_shift, mlp_scale, mlp_gate, out_6d, dim);
@@ -286,7 +286,7 @@ void stage_ada_single(const __nv_bfloat16* emb_6d, const __nv_bfloat16* attn_shi
 
 void stage_vid_out_ada(const __nv_bfloat16* emb_6d, const __nv_bfloat16* out_shift, const __nv_bfloat16* out_scale,
                        float* out_shift_f32, float* out_scale_f32, int dim, cudaStream_t stream) {
-  H3_CHECK(emb_6d && out_shift && out_scale && out_shift_f32 && out_scale_f32 && dim > 0,
+  TELA_CHECK(emb_6d && out_shift && out_scale && out_shift_f32 && out_scale_f32 && dim > 0,
            "seedvr2::stage_vid_out_ada: invalid args");
   stage_vid_out_ada_kernel<<<blocks_for(static_cast<std::size_t>(dim), k_threads), k_threads, 0, stream>>>(
       emb_6d, out_shift, out_scale, out_shift_f32, out_scale_f32, dim);
@@ -298,12 +298,12 @@ void pack_window_qkv(const __nv_bfloat16* vid_qkv, const __nv_bfloat16* txt_qkv,
                      const float* rope_freqs, const WindowRowMeta* row_meta, __nv_bfloat16* qkv_win, int total_rows,
                      int heads, int head_dim, int rope_freqs_per_axis, int txt_len, float eps, RopeKind rope_kind,
                      cudaStream_t stream) {
-  H3_CHECK(vid_qkv && txt_qkv && norm_q_vid && norm_k_vid && norm_q_txt && norm_k_txt && rope_freqs && row_meta &&
+  TELA_CHECK(vid_qkv && txt_qkv && norm_q_vid && norm_k_vid && norm_q_txt && norm_k_txt && rope_freqs && row_meta &&
                qkv_win,
            "seedvr2::pack_window_qkv: null pointer");
-  H3_CHECK(head_dim == 128 && total_rows > 0 && heads > 0 && rope_freqs_per_axis > 0 && txt_len > 0,
+  TELA_CHECK(head_dim == 128 && total_rows > 0 && heads > 0 && rope_freqs_per_axis > 0 && txt_len > 0,
            "seedvr2::pack_window_qkv: invalid dimensions (head_dim must be 128)");
-  H3_CHECK(kernels::is_aligned16(vid_qkv) && kernels::is_aligned16(txt_qkv) && kernels::is_aligned16(qkv_win) &&
+  TELA_CHECK(kernels::is_aligned16(vid_qkv) && kernels::is_aligned16(txt_qkv) && kernels::is_aligned16(qkv_win) &&
                kernels::is_aligned16(norm_q_vid) && kernels::is_aligned16(norm_k_vid) &&
                kernels::is_aligned16(norm_q_txt) && kernels::is_aligned16(norm_k_txt),
            "seedvr2::pack_window_qkv: buffers must be 16-byte aligned");
@@ -323,9 +323,9 @@ void pack_window_qkv(const __nv_bfloat16* vid_qkv, const __nv_bfloat16* txt_qkv,
 void unpack_window_out(const __nv_bfloat16* out_win, const std::int32_t* vid_scatter_src,
                        const std::int32_t* txt_win_offsets, __nv_bfloat16* vid_out, __nv_bfloat16* txt_out,
                        int vid_rows, int txt_rows, int num_windows, int dim, cudaStream_t stream) {
-  H3_CHECK(out_win && vid_scatter_src && vid_out && vid_rows > 0 && num_windows > 0 && dim > 0 && (dim % 8) == 0,
+  TELA_CHECK(out_win && vid_scatter_src && vid_out && vid_rows > 0 && num_windows > 0 && dim > 0 && (dim % 8) == 0,
            "seedvr2::unpack_window_out: invalid args");
-  H3_CHECK(kernels::is_aligned16(out_win) && kernels::is_aligned16(vid_out),
+  TELA_CHECK(kernels::is_aligned16(out_win) && kernels::is_aligned16(vid_out),
            "seedvr2::unpack_window_out: 16-byte alignment required");
   const int dim_vec8 = dim >> 3;
   unpack_vid_vec8_kernel<<<static_cast<unsigned>(vid_rows), k_threads, 0, stream>>>(
@@ -333,7 +333,7 @@ void unpack_window_out(const __nv_bfloat16* out_win, const std::int32_t* vid_sca
   CUDA_CHECK(cudaGetLastError());
 
   if (txt_out != nullptr && txt_rows > 0) {
-    H3_CHECK(txt_win_offsets && kernels::is_aligned16(txt_out), "seedvr2::unpack_window_out: invalid txt args");
+    TELA_CHECK(txt_win_offsets && kernels::is_aligned16(txt_out), "seedvr2::unpack_window_out: invalid txt args");
     const std::size_t txt_total = std::size_t(txt_rows) * dim_vec8;
     coalesce_txt_vec8_kernel<<<blocks_for(txt_total, k_threads), k_threads, 0, stream>>>(
         reinterpret_cast<const uint4*>(out_win), txt_win_offsets, reinterpret_cast<uint4*>(txt_out), txt_rows,

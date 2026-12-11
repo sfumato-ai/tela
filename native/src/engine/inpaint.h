@@ -6,7 +6,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::engine {
+namespace tela::engine {
 
 struct MaskSpec {
   std::filesystem::path path;

@@ -16,8 +16,8 @@
 namespace {
 
 using check::require;
-using namespace h3;
-using namespace h3::models::seedvr2;
+using namespace tela;
+using namespace tela::models::seedvr2;
 
 std::vector<double> cpu_blur_2d(const std::vector<double>& img, int h, int w, int r) {
   std::vector<double> out(img.size(), 0.0);

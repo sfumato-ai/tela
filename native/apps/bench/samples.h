@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace h3::bench {
+namespace tela::bench {
 
 struct Sample {
   double seconds;

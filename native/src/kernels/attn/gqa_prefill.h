@@ -3,7 +3,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-namespace h3::kernels {
+namespace tela::kernels {
 
 struct GqaPrefill {
   const __nv_bfloat16* q = nullptr;

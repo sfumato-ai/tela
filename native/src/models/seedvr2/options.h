@@ -12,7 +12,7 @@
 #include <span>
 #include <string_view>
 
-namespace h3::models::seedvr2 {
+namespace tela::models::seedvr2 {
 
 struct Options {
   std::filesystem::path vae;

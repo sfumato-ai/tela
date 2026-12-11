@@ -12,8 +12,8 @@
 
 namespace {
 
-using namespace h3;
-using namespace h3::text_encoder;
+using namespace tela;
+using namespace tela::text_encoder;
 using check::require;
 
 struct Fetched {
@@ -94,7 +94,7 @@ std::size_t resident_bytes() {
 }
 
 std::filesystem::path find_checkpoint() {
-  if (const std::string env = h3::os::env_var("H3_TEXT_ENCODER"); !env.empty()) return env;
+  if (const std::string env = tela::os::env_var("H3_TEXT_ENCODER"); !env.empty()) return env;
   return check::models_dir() / "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
 }
 

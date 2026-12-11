@@ -34,6 +34,20 @@ NARROW_PATH_VAR_RE = re.compile(
 )
 UNCHECKED_CUDA_RE = re.compile(r"^\s*(?:cuda(?:Malloc|Free|Memcpy|MemcpyAsync|Memset|MemsetAsync|StreamSynchronize|DeviceSynchronize|EventSynchronize|HostRegister|HostUnregister))\s*\(")
 MARKER_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b|#\s*\[Agent\]|//\s*\[Agent\]")
+LEGACY_H3_RE = re.compile(
+    r"\bnamespace\s+h3\b"
+    r"|(?<![A-Za-z0-9_])::h3::"
+    r"|(?<![A-Za-z0-9_:])h3::"
+    r"|\binclude/h3/"
+    r'|["<]h3/(?:engine|w4a4_c)\.h[">]'
+    r"|\b(?:H3_CHECK|H3_ABI_VERSION|H3_API|H3_STATIC|H3_BUILDING_SHARED|H3_VERSION"
+    r"|H3_STAGE_[A-Z0-9_]+|H3_PREVIEW_[A-Z0-9_]+|H3_ASSETS_DIR|H3_TESTS)\b"
+    r"|\b(?:h3_engine|h3_inputs|h3_outputs|h3_picture|h3_video|h3_audio_ref"
+    r"|h3_output_spec|h3_progress_event|h3_progress_fn|h3_stage|h3_preview"
+    r"|h3_open|h3_open_ex|h3_set|h3_render|h3_close|h3_error|h3_free_vram"
+    r"|h3_cancel|h3_abi_version|h3_quantize_checkpoint|h3_get_output_spec"
+    r"|h3_get_audio_latent|h3_set_progress|h3_preview_mode)\b"
+)
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"')
 CONSTEXPR_VAR_RE = re.compile(
     r"^\s*(?:(?:inline|static)\s+)*constexpr\s+(?:[A-Za-z_][\w:<>,\s\*&]*?)\s+([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)?(?:=|\{)"
@@ -285,6 +299,9 @@ def scan_cpp_file(
         if not is_test_or_tool and UNCHECKED_CUDA_RE.match(code_part):
             hits.append({"line": idx, "rule": "unchecked_cuda", "detail": stripped[:90]})
 
+        if m := LEGACY_H3_RE.search(line.split("//", 1)[0]):
+            hits.append({"line": idx, "rule": "legacy_h3_symbol", "detail": f"use tela::/TELA_*/tela_* instead of '{m.group(0)}'"})
+
         in_ns_scope = all(s == "ns" for s in scope_stack)
         if not is_test_or_tool:
             cm = CONSTEXPR_VAR_RE.match(code_part)
@@ -434,6 +451,9 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
             for idx, line in enumerate(lines, 1):
                 if Path(rel).name != "style_scan.py" and MARKER_RE.search(line):
                     hits.append({"line": idx, "rule": "marker", "detail": line.strip()[:90]})
+                if not rel.startswith("docs/") and Path(rel).name != "style_scan.py":
+                    if m := LEGACY_H3_RE.search(line):
+                        hits.append({"line": idx, "rule": "legacy_h3_symbol", "detail": f"use tela::/TELA_*/tela_* instead of '{m.group(0)}'"})
 
         if hits:
             slice_files[sl].append({"file": rel, "loc": len(lines), "hit_count": len(hits), "hits": hits})

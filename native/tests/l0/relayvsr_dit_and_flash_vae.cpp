@@ -27,8 +27,8 @@ namespace {
 
 namespace fs = std::filesystem;
 using check::require;
-using namespace h3;
-using namespace h3::models::relayvsr;
+using namespace tela;
+using namespace tela::models::relayvsr;
 
 struct TempFile {
   fs::path path;

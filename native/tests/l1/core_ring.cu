@@ -17,9 +17,9 @@
 namespace {
 
 using check::require;
-using h3::Copy;
-using h3::Pieces;
-using h3::Ring;
+using tela::Copy;
+using tela::Pieces;
+using tela::Ring;
 
 constexpr std::size_t MiB = std::size_t(1) << 20;
 
@@ -34,7 +34,7 @@ __global__ void spin(unsigned long long ns) {
 void check_bytes(int spin_ms) {
   constexpr int count = 24, slots = 3;
   constexpr std::size_t slot_bytes = 4 * MiB;
-  h3::Pinned host(64 * MiB);
+  tela::Pinned host(64 * MiB);
   std::mt19937_64 random(7);
   for (std::size_t i = 0; i < host.size() / 8; ++i) reinterpret_cast<std::uint64_t*>(host.data())[i] = random();
   Pieces pieces;
@@ -49,13 +49,13 @@ void check_bytes(int spin_ms) {
     }
     pieces.copies.push_back(copies);
   }
-  h3::Arena device_arena;
+  tela::Arena device_arena;
   device_arena.resize(slots * slot_bytes);
   auto* device = static_cast<std::byte*>(device_arena.at(0));
-  auto stream = h3::gpu::Stream::create(false, true);
-  std::vector<std::unique_ptr<h3::Pinned>> got;
+  auto stream = tela::gpu::Stream::create(false, true);
+  std::vector<std::unique_ptr<tela::Pinned>> got;
   got.reserve(count);
-  for (int p = 0; p < count; ++p) got.push_back(std::make_unique<h3::Pinned>(slot_bytes));
+  for (int p = 0; p < count; ++p) got.push_back(std::make_unique<tela::Pinned>(slot_bytes));
   {
     Ring ring(pieces, slots, device, stream);
     for (int p = 0; p < count; ++p) {
@@ -92,14 +92,14 @@ double stream_seconds(const Pieces& pieces, std::byte* device, int spin_ms, cuda
 void check_overlap() {
   constexpr int count = 32, distinct = 4;
   constexpr std::size_t slot_bytes = 480 * MiB;
-  h3::Pinned host(distinct * slot_bytes);
+  tela::Pinned host(distinct * slot_bytes);
   Pieces pieces;
   pieces.slot_bytes = slot_bytes;
   for (int p = 0; p < count; ++p) pieces.copies.push_back({{host.data() + p % distinct * slot_bytes, 0, slot_bytes}});
-  h3::Arena device_arena;
+  tela::Arena device_arena;
   device_arena.resize(3 * slot_bytes);
   auto* device = static_cast<std::byte*>(device_arena.at(0));
-  auto stream = h3::gpu::Stream::create(false, true);
+  auto stream = tela::gpu::Stream::create(false, true);
   stream_seconds(pieces, device, 0, stream);
   const double copy = stream_seconds(pieces, device, 0, stream) / count;
   std::printf("rate: %.2f GB/s (%.2f ms per %zu MiB piece)\n", slot_bytes / copy / 1e9, copy * 1e3, slot_bytes / MiB);

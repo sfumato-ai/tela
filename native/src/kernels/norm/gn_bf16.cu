@@ -12,7 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::norm {
+namespace tela::norm {
 namespace {
 
 constexpr int k_gn_threads = 256;
@@ -349,12 +349,12 @@ std::size_t group_norm_workspace_bytes(int frames, int hw, int groups) noexcept 
 
 void group_norm_stats_bf16(const __nv_bfloat16* x, float2* stats_out, void* workspace, int frames, int hw,
                            int channels, int groups, float eps, cudaStream_t stream) {
-  H3_CHECK(x != nullptr && stats_out != nullptr && workspace != nullptr, "norm::group_norm_stats_bf16: null pointer");
-  H3_CHECK(frames > 0 && hw > 0 && channels > 0 && groups > 0 && (channels % groups) == 0,
+  TELA_CHECK(x != nullptr && stats_out != nullptr && workspace != nullptr, "norm::group_norm_stats_bf16: null pointer");
+  TELA_CHECK(frames > 0 && hw > 0 && channels > 0 && groups > 0 && (channels % groups) == 0,
            "norm::group_norm_stats_bf16: invalid dimensions");
-  H3_CHECK(eps > 0.0f && std::isfinite(eps), "norm::group_norm_stats_bf16: eps must be finite and > 0");
+  TELA_CHECK(eps > 0.0f && std::isfinite(eps), "norm::group_norm_stats_bf16: eps must be finite and > 0");
   const std::int64_t fg64 = std::int64_t(frames) * groups;
-  H3_CHECK(fg64 <= 65535, "norm::group_norm_stats_bf16: frames * groups exceeds grid.y limit");
+  TELA_CHECK(fg64 <= 65535, "norm::group_norm_stats_bf16: frames * groups exceeds grid.y limit");
   const int fg = int(fg64);
   const int c_per_g = channels / groups;
   const int tiles = gn_tile_count(hw);
@@ -362,9 +362,9 @@ void group_norm_stats_bf16(const __nv_bfloat16* x, float2* stats_out, void* work
   const std::size_t x_bytes = std::size_t(frames) * hw * channels * sizeof(__nv_bfloat16);
   const std::size_t stats_bytes = std::size_t(fg) * sizeof(float2);
   const std::size_t ws_bytes = group_norm_stats_workspace_bytes(frames, hw, groups);
-  H3_CHECK(!overlaps(x, x_bytes, stats_out, stats_bytes), "norm::group_norm_stats_bf16: stats_out overlaps x");
-  H3_CHECK(!overlaps(x, x_bytes, workspace, ws_bytes), "norm::group_norm_stats_bf16: workspace overlaps x");
-  H3_CHECK(!overlaps(stats_out, stats_bytes, workspace, ws_bytes),
+  TELA_CHECK(!overlaps(x, x_bytes, stats_out, stats_bytes), "norm::group_norm_stats_bf16: stats_out overlaps x");
+  TELA_CHECK(!overlaps(x, x_bytes, workspace, ws_bytes), "norm::group_norm_stats_bf16: workspace overlaps x");
+  TELA_CHECK(!overlaps(stats_out, stats_bytes, workspace, ws_bytes),
            "norm::group_norm_stats_bf16: stats_out overlaps workspace");
 
   auto* partials = static_cast<GnPartial*>(workspace);
@@ -392,23 +392,23 @@ void group_norm_stats_bf16(const __nv_bfloat16* x, float2* stats_out, void* work
 void group_norm_apply_bf16(const __nv_bfloat16* x, const float2* stats, const float* weight, const float* bias,
                            __nv_bfloat16* out, int frames, int hw, int channels, int groups, bool silu,
                            cudaStream_t stream) {
-  H3_CHECK(x != nullptr && stats != nullptr && out != nullptr, "norm::group_norm_apply_bf16: null pointer");
-  H3_CHECK(frames > 0 && hw > 0 && channels > 0 && groups > 0 && (channels % groups) == 0,
+  TELA_CHECK(x != nullptr && stats != nullptr && out != nullptr, "norm::group_norm_apply_bf16: null pointer");
+  TELA_CHECK(frames > 0 && hw > 0 && channels > 0 && groups > 0 && (channels % groups) == 0,
            "norm::group_norm_apply_bf16: invalid dimensions");
   const std::int64_t fg64 = std::int64_t(frames) * groups;
-  H3_CHECK(fg64 <= 65535, "norm::group_norm_apply_bf16: frames * groups exceeds grid.y limit");
+  TELA_CHECK(fg64 <= 65535, "norm::group_norm_apply_bf16: frames * groups exceeds grid.y limit");
 
   const std::size_t buf_bytes = std::size_t(frames) * hw * channels * sizeof(__nv_bfloat16);
   const std::size_t stats_bytes = std::size_t(fg64) * sizeof(float2);
-  H3_CHECK(x == out || !overlaps(x, buf_bytes, out, buf_bytes),
+  TELA_CHECK(x == out || !overlaps(x, buf_bytes, out, buf_bytes),
            "norm::group_norm_apply_bf16: out partially overlaps x");
-  H3_CHECK(!overlaps(out, buf_bytes, stats, stats_bytes), "norm::group_norm_apply_bf16: out overlaps stats");
+  TELA_CHECK(!overlaps(out, buf_bytes, stats, stats_bytes), "norm::group_norm_apply_bf16: out overlaps stats");
   if (weight != nullptr) {
-    H3_CHECK(!overlaps(out, buf_bytes, weight, std::size_t(channels) * sizeof(float)),
+    TELA_CHECK(!overlaps(out, buf_bytes, weight, std::size_t(channels) * sizeof(float)),
              "norm::group_norm_apply_bf16: out overlaps weight");
   }
   if (bias != nullptr) {
-    H3_CHECK(!overlaps(out, buf_bytes, bias, std::size_t(channels) * sizeof(float)),
+    TELA_CHECK(!overlaps(out, buf_bytes, bias, std::size_t(channels) * sizeof(float)),
              "norm::group_norm_apply_bf16: out overlaps bias");
   }
 
@@ -460,7 +460,7 @@ void group_norm_apply_bf16(const __nv_bfloat16* x, const float2* stats, const fl
 void group_norm_bf16(const __nv_bfloat16* x, const float* weight, const float* bias, __nv_bfloat16* out,
                      void* workspace, int frames, int hw, int channels, int groups, float eps, bool silu,
                      cudaStream_t stream) {
-  H3_CHECK(workspace != nullptr, "norm::group_norm_bf16: null workspace");
+  TELA_CHECK(workspace != nullptr, "norm::group_norm_bf16: null workspace");
   const std::size_t partial_bytes = group_norm_stats_workspace_bytes(frames, hw, groups);
   auto* stats = reinterpret_cast<float2*>(static_cast<std::byte*>(workspace) + partial_bytes);
   group_norm_stats_bf16(x, stats, workspace, frames, hw, channels, groups, eps, stream);

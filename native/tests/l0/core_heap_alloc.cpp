@@ -28,10 +28,10 @@ int main() {
       out.put('a').put('b');
       check::require(out.good(), "write heap retry fixture");
     }
-    auto file = std::make_shared<h3::os::MappedFile>(path);
+    auto file = std::make_shared<tela::os::MappedFile>(path);
     int failures = 0;
     for (;; ++failures) {
-      h3::Heap heap;
+      tela::Heap heap;
       heap.alloc(256);
       heap.align_granularity();
       const std::size_t start = heap.used();

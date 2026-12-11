@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/ring.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 
 #include <array>
 #include <atomic>
@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::cli {
+namespace tela::cli {
 
 inline constexpr float k_latent_to_rgb[3][24] = {
     {-1.835213f, -3.177103f, +52.738117f, +19.085371f, +12.508756f, +15.373006f, +3.237653f, +4.915442f,
@@ -98,19 +98,19 @@ class PreviewHud {
   void finish();
   HudSnapshot snapshot() const;
   bool has_decoded_preview() const;
-  static void callback(void* ctx, const h3_progress_event* event);
+  static void callback(void* ctx, const tela_progress_event* event);
 
  private:
   struct BlockTick { PreviewHud* hud; int step, steps, block, blocks; };
   struct StepReady { PreviewHud* hud; int buf_idx, step, steps, num_frames, video_h, video_w; double step_ms, dit_ms, step_tflops; };
 
-  void on_event(const h3_progress_event& ev);
-  void apply_common_locked(const h3_progress_event& ev);
-  void on_calibrate(const h3_progress_event& ev);
-  void on_stage_start(const h3_progress_event& ev, bool is_encode);
-  void on_step_x0(const h3_progress_event& ev);
-  void on_decode_done(const h3_progress_event& ev);
-  void on_done(const h3_progress_event& ev);
+  void on_event(const tela_progress_event& ev);
+  void apply_common_locked(const tela_progress_event& ev);
+  void on_calibrate(const tela_progress_event& ev);
+  void on_stage_start(const tela_progress_event& ev, bool is_encode);
+  void on_step_x0(const tela_progress_event& ev);
+  void on_decode_done(const tela_progress_event& ev);
+  void on_done(const tela_progress_event& ev);
   void on_block_host(const BlockTick& tick);
   void on_step_ready_host(const StepReady& ready);
   void sync_stream();

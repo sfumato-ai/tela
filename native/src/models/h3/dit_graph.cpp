@@ -9,7 +9,7 @@
 #include <bit>
 #include <memory>
 
-namespace h3::model {
+namespace tela::model {
 
 Model::Model() = default;
 Model::~Model() = default;

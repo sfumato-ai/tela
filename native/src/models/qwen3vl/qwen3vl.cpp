@@ -40,7 +40,7 @@
 #include <thread>
 #include <vector>
 
-namespace h3::text_encoder {
+namespace tela::text_encoder {
 
 enum class Nvfp4Mode : std::uint8_t { native, bf16_dequant, emulate };
 

@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <stdexcept>
 
-namespace h3::attn {
+namespace tela::attn {
 namespace {
 
 using spark::Buffers;

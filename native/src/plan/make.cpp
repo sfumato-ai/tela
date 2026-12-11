@@ -17,7 +17,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::plan {
+namespace tela::plan {
 
 struct AdaptiveBoundary {
   std::unique_ptr<Pinned> h_step1, h_step2;

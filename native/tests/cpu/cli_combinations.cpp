@@ -21,11 +21,11 @@
 #include <string_view>
 #include <vector>
 
-namespace engine = h3::engine;
-namespace model = h3::model;
-namespace layout = h3::layout;
-namespace refmod = h3::refmod;
-namespace cli = h3::cli;
+namespace engine = tela::engine;
+namespace model = tela::model;
+namespace layout = tela::layout;
+namespace refmod = tela::refmod;
+namespace cli = tela::cli;
 namespace fs = std::filesystem;
 using check::require;
 
@@ -107,8 +107,8 @@ void write_bmp(const fs::path& path) {
 
 void write_stub_ckpt(const fs::path& path) {
   std::array<std::uint16_t, 4> w = {0x3f80, 0x3f80, 0x3f80, 0x3f80};
-  const h3::TensorView tv{h3::Dtype::bf16, {1, 4}, reinterpret_cast<const std::byte*>(w.data()), sizeof(w)};
-  h3::write_safetensors(path, std::vector<std::pair<std::string, h3::TensorView>>{
+  const tela::TensorView tv{tela::Dtype::bf16, {1, 4}, reinterpret_cast<const std::byte*>(w.data()), sizeof(w)};
+  tela::write_safetensors(path, std::vector<std::pair<std::string, tela::TensorView>>{
                                   {"blocks.0.attn.qkv_proj.weight", tv},
                                   {"audio_patch_proj.weight", tv},
                               });
@@ -119,7 +119,7 @@ std::pair<int, std::string> run_tela(const fs::path& bin, const std::vector<std:
   argv.reserve(args.size() + 1);
   argv.push_back(bin.string());
   argv.insert(argv.end(), args.begin(), args.end());
-  h3::os::Process proc(argv, false, true, true);
+  tela::os::Process proc(argv, false, true, true);
   const std::vector<std::uint8_t> raw = proc.read_all();
   const int code = proc.finish();
   return {code, std::string(raw.begin(), raw.end())};
@@ -128,8 +128,8 @@ std::pair<int, std::string> run_tela(const fs::path& bin, const std::vector<std:
 void test_hybrid_keyframes_and_pins() {
   const std::uint8_t px[12]{};
   const float pcm[4]{0.1f, -0.1f, 0.2f, -0.2f};
-  const h3_picture sheets2[2] = {{px, 512, 512, 0.0, 0}, {px, 640, 640, 0.0, 0}};
-  const h3_video guide1 = {px, 73, 720, 1280, 24.f, 0.0, pcm, 146000, 48000, 2, 0};
+  const tela_picture sheets2[2] = {{px, 512, 512, 0.0, 0}, {px, 640, 640, 0.0, 0}};
+  const tela_video guide1 = {px, 73, 720, 1280, 24.f, 0.0, pcm, 146000, 48000, 2, 0};
 
   engine::PackSettings ps;
   ps.knots = {1.0f, 0.5f, 0.0f};
@@ -137,7 +137,7 @@ void test_hybrid_keyframes_and_pins() {
 
   engine::KeyframeInputs kf_both{.first = {px, 736, 1312, 0.0, 0}, .last = {px, 736, 1312, 0.0, 0}};
 
-  h3_inputs in_sheet{};
+  tela_inputs in_sheet{};
   in_sheet.frames = 73;
   in_sheet.sheets = sheets2;
   in_sheet.sheet_count = 2;
@@ -149,7 +149,7 @@ void test_hybrid_keyframes_and_pins() {
               count_kind(r_sheet.layout, layout::Kind::ref_img) == 2,
           "pack emits both keyframes and both ref sheets");
 
-  h3_inputs in_vid = in_sheet;
+  tela_inputs in_vid = in_sheet;
   in_vid.guides = &guide1;
   in_vid.guide_count = 1;
   const engine::Geometry g_vid = engine::geometry(in_vid, ps, &kf_both);
@@ -210,7 +210,7 @@ void test_serve_default_preset_and_lora_order() {
   const model::Options o_delta = parse_model_opts(
       cli::build_effective_options(policy, policy.startup_checkpoint, "h3", std::vector<std::string>{"first-frame=/a.png"}));
   require(o_delta.loras.size() == 1 && o_delta.loras[0].path == "pika_h3_flex_ref2va_v1_bf16.safetensors" &&
-              o_delta.pack.knots.size() == 7 && o_delta.attention.variant == h3::plan::Variant::spark && o_delta.first_frame == "/a.png",
+              o_delta.pack.knots.size() == 7 && o_delta.attention.variant == tela::plan::Variant::spark && o_delta.first_frame == "/a.png",
           "P0-1: serve preserves default.txt lora/knots/spark across per-request option deltas");
 
   const model::Options o_other_ckpt = parse_model_opts(
@@ -231,7 +231,7 @@ void test_serve_default_preset_and_lora_order() {
       resolve_startup({"checkpoint=/models/a.safetensors", "lora=none", "lora=my.safetensors:0.9"}, {"cfg=1.5"});
   require(o_lora.loras.size() == 1 && o_lora.loras[0].path == "my.safetensors" &&
               std::fabs(o_lora.loras[0].strength - 0.9f) < 1e-6f,
-          "P0-2: serve --lora none --lora X preserves X across h3_set");
+          "P0-2: serve --lora none --lora X preserves X across tela_set");
 
   const model::Options o_ref_clr = resolve_startup(
       {"checkpoint=/models/a.safetensors", "lora=old_ref.safetensors:1:ref", "lora=none", "lora=my.safetensors:1.0"});
@@ -256,7 +256,7 @@ void test_serve_videos_canvas_mask() {
   const fs::path in_clip = tmp.dir / "clip.mp4";
   const fs::path in_mask = tmp.dir / "mask.png";
   auto write_bin = [](const fs::path& p, std::string_view data) {
-    std::FILE* fp = h3::os::open_file_write(p);
+    std::FILE* fp = tela::os::open_file_write(p);
     require(fp != nullptr, "open_file_write failed");
     const bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), fp) == data.size();
     require(ok && std::fclose(fp) == 0, "write_bin failed");
@@ -332,7 +332,7 @@ void test_serve_videos_canvas_mask() {
 
 void test_facefix_remake_and_dwd_cfg_guards() {
   const std::uint8_t px[12]{};
-  h3_inputs in{};
+  tela_inputs in{};
   in.guide = px, in.guide_frames = 73, in.guide_width = 512, in.guide_height = 512, in.guide_fps = 24.f;
   in.sheet = px, in.sheet_width = 512, in.sheet_height = 512;
 
@@ -359,16 +359,16 @@ void test_single_guide_plus_voice_audio_generate() {
   const std::uint8_t px[12]{};
   const float guide_pcm[4]{0.1f, 0.2f, 0.3f, 0.4f};
   const float voice_pcm[4]{-0.5f, -0.4f, -0.3f, -0.2f};
-  const h3_video guide1 = {px, 73, 720, 1280, 24.f, 0.0, guide_pcm, 146000, 48000, 2, 0};
-  const h3_audio_ref voice1 = {voice_pcm, 96000, 48000, 2};
+  const tela_video guide1 = {px, 73, 720, 1280, 24.f, 0.0, guide_pcm, 146000, 48000, 2, 0};
+  const tela_audio_ref voice1 = {voice_pcm, 96000, 48000, 2};
 
-  h3_inputs in{};
+  tela_inputs in{};
   in.guides = &guide1, in.guide_count = 1;
   in.audio_refs = &voice1, in.audio_ref_count = 1;
   in.sheet = px, in.sheet_width = 512, in.sheet_height = 512;
 
-  const std::vector<h3_video> g_gen = engine::input_guides(in, engine::AudioMode::generate);
-  const std::vector<h3_audio_ref> sa_gen = engine::standalone_audios(in, engine::AudioMode::generate);
+  const std::vector<tela_video> g_gen = engine::input_guides(in, engine::AudioMode::generate);
+  const std::vector<tela_audio_ref> sa_gen = engine::standalone_audios(in, engine::AudioMode::generate);
   require(g_gen.size() == 1 && g_gen[0].audio == guide_pcm && sa_gen.size() == 1 && sa_gen[0].pcm == voice_pcm,
           "P0-7: generate mode preserves guide soundtrack AND keeps voice ref as standalone audio");
 
@@ -383,8 +383,8 @@ void test_single_guide_plus_voice_audio_generate() {
   require(count_kind(req_gen.layout, layout::Kind::ref_audio) == 2,
           "P0-7: pack emits both ref_audio tracks in generate mode");
 
-  const std::vector<h3_video> g_forced = engine::input_guides(in, engine::AudioMode::forced);
-  const std::vector<h3_audio_ref> sa_forced = engine::standalone_audios(in, engine::AudioMode::forced);
+  const std::vector<tela_video> g_forced = engine::input_guides(in, engine::AudioMode::forced);
+  const std::vector<tela_audio_ref> sa_forced = engine::standalone_audios(in, engine::AudioMode::forced);
   require(g_forced.size() == 1 && g_forced[0].audio == voice_pcm && sa_forced.empty(),
           "P0-7: forced mode still overrides guide soundtrack with explicit audio track");
   std::printf("P0-7 guide+voice --audio generate preservation ok\n");
@@ -392,8 +392,8 @@ void test_single_guide_plus_voice_audio_generate() {
 
 void test_remake_windowed_rope_and_token_estimator() {
   const std::uint8_t px[12]{};
-  const h3_video guide1 = {px, 124, 832, 480, 24.f, 0.0, nullptr, 0, 0, 0, 0};
-  h3_inputs in{};
+  const tela_video guide1 = {px, 124, 832, 480, 24.f, 0.0, nullptr, 0, 0, 0, 0};
+  tela_inputs in{};
   in.guides = &guide1, in.guide_count = 1;
   in.sheet = px, in.sheet_width = 512, in.sheet_height = 512;
 
@@ -448,9 +448,9 @@ void test_remake_windowed_rope_and_token_estimator() {
 
 void test_shots_upfront_cli_guards() {
 #ifdef _WIN32
-  const fs::path bin = h3::os::executable_dir() / "tela.exe";
+  const fs::path bin = tela::os::executable_dir() / "tela.exe";
 #else
-  const fs::path bin = h3::os::executable_dir() / "tela";
+  const fs::path bin = tela::os::executable_dir() / "tela";
 #endif
   require(fs::exists(bin), "missing tela binary at " + bin.string());
 
@@ -512,9 +512,9 @@ void write_raw_file(const fs::path& p, std::string_view bytes) {
 
 void test_utf8_multilingual_cli_and_prompt_files() {
 #ifdef _WIN32
-  const fs::path bin = h3::os::executable_dir() / "tela.exe";
+  const fs::path bin = tela::os::executable_dir() / "tela.exe";
 #else
-  const fs::path bin = h3::os::executable_dir() / "tela";
+  const fs::path bin = tela::os::executable_dir() / "tela";
 #endif
   require(fs::exists(bin), "missing tela binary at " + bin.string());
 
@@ -584,10 +584,10 @@ void test_utf8_multilingual_cli_and_prompt_files() {
     write_raw_file(u16_le, std::string_view("\xFF\xFE\x60\x4F\x7D\x59", 6));
     write_raw_file(u16_be, std::string_view("\xFE\xFF\x4F\x60\x59\x7D", 6));
     require_err("UTF-16 LE BOM rejected",
-                check::error_of([&] { (void)h3::cli::resolve_prompt_text("@" + u16_le.string()); }),
+                check::error_of([&] { (void)tela::cli::resolve_prompt_text("@" + u16_le.string()); }),
                 "UTF-16; save as UTF-8");
     require_err("UTF-16 BE BOM rejected",
-                check::error_of([&] { (void)h3::cli::resolve_prompt_text("@" + u16_be.string()); }),
+                check::error_of([&] { (void)tela::cli::resolve_prompt_text("@" + u16_be.string()); }),
                 "UTF-16; save as UTF-8");
     const auto [code, out] =
         run_tela(bin, {"render", "--prompt", "@" + path_to_utf8(u16_le), "--models", models_utf8, "--dry-run"});
@@ -607,7 +607,7 @@ void test_utf8_multilingual_cli_and_prompt_files() {
   {
     const fs::path gbk_file = tmp.dir / "prompt_gbk.txt";
     write_raw_file(gbk_file, std::string_view("\xC4\xE3\xBA\xC3", 4));
-    const std::string err = check::error_of([&] { (void)h3::cli::resolve_prompt_text("@" + gbk_file.string()); });
+    const std::string err = check::error_of([&] { (void)tela::cli::resolve_prompt_text("@" + gbk_file.string()); });
     require_err("GBK prompt file rejected", err, "not valid UTF-8");
     const auto [code, out] =
         run_tela(bin, {"render", "--prompt", "@" + path_to_utf8(gbk_file), "--models", models_utf8, "--dry-run"});
@@ -620,9 +620,9 @@ void test_utf8_multilingual_cli_and_prompt_files() {
 
 void test_chinese_shots_inline_and_ref_help() {
 #ifdef _WIN32
-  const fs::path bin = h3::os::executable_dir() / "tela.exe";
+  const fs::path bin = tela::os::executable_dir() / "tela.exe";
 #else
-  const fs::path bin = h3::os::executable_dir() / "tela";
+  const fs::path bin = tela::os::executable_dir() / "tela";
 #endif
   require(fs::exists(bin), "missing tela binary at " + bin.string());
 

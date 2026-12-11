@@ -10,9 +10,9 @@
 namespace {
 
 using check::require;
-using h3::gpu::DutyPacer;
-using h3::gpu::DutyScope;
-using h3::gpu::PaceWindow;
+using tela::gpu::DutyPacer;
+using tela::gpu::DutyScope;
+using tela::gpu::PaceWindow;
 
 void test_quantized_convergence() {
   constexpr double k_win_tick_ms = 15.625;
@@ -88,38 +88,38 @@ void test_stop_cancellation() {
 }
 
 void test_scopes_and_perf_reset() {
-  require(!h3::gpu::is_paced() && h3::gpu::active_pacer() == nullptr, "unpaced by default");
+  require(!tela::gpu::is_paced() && tela::gpu::active_pacer() == nullptr, "unpaced by default");
   {
     DutyScope noop(100);
-    require(!h3::gpu::is_paced() && h3::gpu::active_pacer() == nullptr, "DutyScope(100) is zero-op");
+    require(!tela::gpu::is_paced() && tela::gpu::active_pacer() == nullptr, "DutyScope(100) is zero-op");
     PaceWindow pw;
-    require(!h3::gpu::is_paced(), "PaceWindow when unpaced is zero-op");
+    require(!tela::gpu::is_paced(), "PaceWindow when unpaced is zero-op");
   }
   {
     DutyScope outer(60);
-    require(h3::gpu::is_paced() && h3::gpu::active_pacer()->duty() == 60, "outer DutyScope(60) installs pacer");
-    require(!h3::gpu::active_pacer()->is_armed(), "pacer starts disarmed");
+    require(tela::gpu::is_paced() && tela::gpu::active_pacer()->duty() == 60, "outer DutyScope(60) installs pacer");
+    require(!tela::gpu::active_pacer()->is_armed(), "pacer starts disarmed");
     {
       PaceWindow w1;
-      require(h3::gpu::active_pacer()->is_armed(), "PaceWindow arms pacer");
+      require(tela::gpu::active_pacer()->is_armed(), "PaceWindow arms pacer");
       {
         PaceWindow w2;
-        require(h3::gpu::active_pacer()->is_armed(), "nested PaceWindow keeps pacer armed");
+        require(tela::gpu::active_pacer()->is_armed(), "nested PaceWindow keeps pacer armed");
       }
-      require(h3::gpu::active_pacer()->is_armed(), "exiting inner PaceWindow preserves outer arm");
+      require(tela::gpu::active_pacer()->is_armed(), "exiting inner PaceWindow preserves outer arm");
     }
-    require(!h3::gpu::active_pacer()->is_armed(), "exiting outer PaceWindow disarms pacer");
+    require(!tela::gpu::active_pacer()->is_armed(), "exiting outer PaceWindow disarms pacer");
     {
       DutyScope inner(30);
-      require(h3::gpu::active_pacer()->duty() == 30, "nested DutyScope overrides slot");
+      require(tela::gpu::active_pacer()->duty() == 30, "nested DutyScope overrides slot");
     }
-    require(h3::gpu::active_pacer()->duty() == 60, "exiting nested DutyScope restores outer pacer");
+    require(tela::gpu::active_pacer()->duty() == 60, "exiting nested DutyScope restores outer pacer");
   }
-  require(!h3::gpu::is_paced() && h3::gpu::active_pacer() == nullptr, "exiting outer DutyScope clears slot");
+  require(!tela::gpu::is_paced() && tela::gpu::active_pacer() == nullptr, "exiting outer DutyScope clears slot");
 
-  h3::perf::state().gpu_limit = 50;
-  h3::perf::state().reset();
-  require(h3::perf::state().gpu_limit == 100, "perf::state().reset() resets gpu_limit to 100");
+  tela::perf::state().gpu_limit = 50;
+  tela::perf::state().reset();
+  require(tela::perf::state().gpu_limit == 100, "perf::state().reset() resets gpu_limit to 100");
 }
 
 }

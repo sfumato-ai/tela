@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::embed {
+namespace tela::embed {
 
 void patchify(const float* latent, int t, int h, int w, float* rows, cudaStream_t stream);
 

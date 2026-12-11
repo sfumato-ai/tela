@@ -2,7 +2,7 @@
 
 #include <cstring>
 
-namespace h3::model::detail {
+namespace tela::model::detail {
 
 bool is_capture_exception(const std::exception& e) noexcept {
   const char* msg = e.what();

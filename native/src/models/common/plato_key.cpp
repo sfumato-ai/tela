@@ -17,7 +17,7 @@
 #include <string_view>
 #include <utility>
 
-namespace h3 {
+namespace tela {
 namespace {
 
 constexpr int k_chunk_rows = 2048;

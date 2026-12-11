@@ -37,7 +37,7 @@
 extern char** environ;
 #endif
 
-namespace h3::os {
+namespace tela::os {
 namespace {
 
 namespace fs = std::filesystem;

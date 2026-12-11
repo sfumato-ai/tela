@@ -8,7 +8,7 @@
 #include <optional>
 #include <thread>
 
-namespace h3::gpu {
+namespace tela::gpu {
 
 class DutyPacer {
  public:

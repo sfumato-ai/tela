@@ -6,7 +6,7 @@
 
 #include <stdexcept>
 
-namespace h3::linear {
+namespace tela::linear {
 namespace {
 
 [[noreturn]] inline void unreachable() {

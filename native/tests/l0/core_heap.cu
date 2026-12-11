@@ -74,7 +74,7 @@ void dirty_free_pages() {
 }
 
 void test_random_allocations(std::mt19937& random) {
-  h3::Heap heap;
+  tela::Heap heap;
   const std::size_t aligns[] = {1, 16, 256, 4096, 2 * MiB};
   std::vector<std::pair<std::uintptr_t, std::size_t>> ranges;
   for (int i = 0; i < 200; ++i) {
@@ -92,7 +92,7 @@ void test_random_allocations(std::mt19937& random) {
 void test_park_restore_reset(std::mt19937& random) {
   cudaStream_t stream;
   CUDA_CHECK(cudaStreamCreate(&stream));
-  h3::Heap heap;
+  tela::Heap heap;
   std::vector<Buffer> buffers;
   auto add_buffers = [&](int count) {
     for (int i = 0; i < count; ++i) {
@@ -147,7 +147,7 @@ void test_park_restore_reset(std::mt19937& random) {
 void test_partial_residency(std::mt19937& random) {
   cudaStream_t stream;
   CUDA_CHECK(cudaStreamCreate(&stream));
-  h3::Heap heap;
+  tela::Heap heap;
   constexpr int k_blocks = 6;
   std::vector<Buffer> blocks;
   std::vector<std::size_t> offsets(k_blocks), sizes(k_blocks);
@@ -192,37 +192,37 @@ void test_partial_residency(std::mt19937& random) {
 struct EnvGuard {
   const char* name;
   std::string prev;
-  explicit EnvGuard(const char* key) : name(key), prev(h3::os::env_var(key)) {}
+  explicit EnvGuard(const char* key) : name(key), prev(tela::os::env_var(key)) {}
   ~EnvGuard() noexcept {
-    if (prev.empty()) h3::os::unset_env(name);
-    else h3::os::set_env(name, prev.c_str());
+    if (prev.empty()) tela::os::unset_env(name);
+    else tela::os::set_env(name, prev.c_str());
   }
   EnvGuard(const EnvGuard&) = delete;
   EnvGuard& operator=(const EnvGuard&) = delete;
 };
 
 bool has_perf_note(const char* key, const char* reason = nullptr) {
-  std::lock_guard<std::mutex> lk(h3::perf::state().notes_mu);
-  const auto it = h3::perf::state().notes.find(key);
-  if (it == h3::perf::state().notes.end()) return false;
+  std::lock_guard<std::mutex> lk(tela::perf::state().notes_mu);
+  const auto it = tela::perf::state().notes.find(key);
+  if (it == tela::perf::state().notes.end()) return false;
   return !reason || it->second.second == reason;
 }
 
 void test_pageable_host_fallback(std::mt19937& random) {
   EnvGuard pin_limit_guard("H3_HOST_PIN_LIMIT_MB");
   EnvGuard ram_guard("H3_HOST_RAM_MB");
-  h3::os::unset_env("H3_HOST_RAM_MB");
-  h3::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
+  tela::os::unset_env("H3_HOST_RAM_MB");
+  tela::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
 
-  h3::perf::state().reset();
-  h3::Pinned buf(4 * MiB);
+  tela::perf::state().reset();
+  tela::Pinned buf(4 * MiB);
   require(buf.data() != nullptr && !buf.is_pinned(), "H3_HOST_PIN_LIMIT_MB=0 must fall back to pageable host memory");
   require(has_perf_note("host_pin_pageable", "cudaHostRegister_fallback"),
           "H3_HOST_PIN_LIMIT_MB=0 must record cudaHostRegister_fallback note");
 
   cudaStream_t stream = nullptr;
   CUDA_CHECK(cudaStreamCreate(&stream));
-  h3::Heap heap;
+  tela::Heap heap;
   constexpr std::size_t words = 2 * MiB / 4;
   Buffer resident{static_cast<std::uint32_t*>(heap.alloc(words * 4)), words, std::uint32_t(random())};
   fill(stream, resident);
@@ -250,14 +250,14 @@ void test_pageable_host_fallback(std::mt19937& random) {
 void test_host_pin_budgets() {
   EnvGuard pin_limit_guard("H3_HOST_PIN_LIMIT_MB");
   EnvGuard ram_guard("H3_HOST_RAM_MB");
-  h3::os::unset_env("H3_HOST_PIN_LIMIT_MB");
+  tela::os::unset_env("H3_HOST_PIN_LIMIT_MB");
 
   {
-    h3::perf::state().reset();
-    const std::size_t priv_mb = (h3::os::process_private_rss_bytes() + MiB - 1) / MiB;
+    tela::perf::state().reset();
+    const std::size_t priv_mb = (tela::os::process_private_rss_bytes() + MiB - 1) / MiB;
     const std::size_t target_mb = std::max<std::size_t>(10, ((priv_mb + 8) * 4 + 2) / 3);
-    h3::os::set_env("H3_HOST_RAM_MB", std::to_string(target_mb).c_str());
-    h3::Heap heap;
+    tela::os::set_env("H3_HOST_RAM_MB", std::to_string(target_mb).c_str());
+    tela::Heap heap;
     heap.reserve_host(12 * MiB, 8 * MiB);
     require(heap.has_host() && heap.host_is_pinned() && heap.host_pinned_offset() == 8 * MiB &&
                 heap.host_pinned_bytes() == 4 * MiB,
@@ -266,23 +266,23 @@ void test_host_pin_budgets() {
   }
 
   {
-    h3::perf::state().reset();
-    h3::os::set_env("H3_HOST_RAM_MB", "4");
-    h3::Pinned buf(6 * MiB, 0);
+    tela::perf::state().reset();
+    tela::os::set_env("H3_HOST_RAM_MB", "4");
+    tela::Pinned buf(6 * MiB, 0);
     require(buf.data() != nullptr && !buf.is_pinned(), "Pinned over host RAM budget must fall back to pageable");
     require(has_perf_note("host_pin_pageable", "low_host_ram"), "Pinned over host RAM budget must note low_host_ram");
 
-    h3::perf::state().reset();
-    h3::Pinned buf_hr(4 * MiB, 2 * MiB);
+    tela::perf::state().reset();
+    tela::Pinned buf_hr(4 * MiB, 2 * MiB);
     require(buf_hr.data() != nullptr && !buf_hr.is_pinned(), "Pinned headroom over host RAM budget must fall back");
     require(has_perf_note("host_pin_pageable", "low_host_ram"), "Pinned headroom over host RAM must note low_host_ram");
   }
 
   {
-    h3::perf::state().reset();
-    h3::os::unset_env("H3_HOST_RAM_MB");
-    h3::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
-    h3::Pinned buf(4 * MiB);
+    tela::perf::state().reset();
+    tela::os::unset_env("H3_HOST_RAM_MB");
+    tela::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
+    tela::Pinned buf(4 * MiB);
     require(buf.data() != nullptr && !buf.is_pinned(), "Pinned over pin limit must fall back to pageable");
     require(has_perf_note("host_pin_pageable", "cudaHostRegister_fallback"),
             "Pinned over pin limit must note cudaHostRegister_fallback");
@@ -291,9 +291,9 @@ void test_host_pin_budgets() {
 
 
 void test_tail_pinning_pr25(std::mt19937& random) {
-  h3::perf::state().reset();
+  tela::perf::state().reset();
   {
-    auto p = h3::Pinned::unpinned(6 * MiB);
+    auto p = tela::Pinned::unpinned(6 * MiB);
     require(!p->is_pinned() && p->pinned_bytes() == 0, "Pinned::unpinned must start unpinned");
     require(p->pin(2 * MiB + 123, 2 * MiB + 456), "Pinned::pin unaligned subrange");
     require(p->is_pinned() && p->pinned_offset() == 2 * MiB && p->pinned_bytes() >= 2 * MiB + 456 &&
@@ -307,7 +307,7 @@ void test_tail_pinning_pr25(std::mt19937& random) {
   CUDA_CHECK(cudaStreamCreate(&stream));
 
   {
-    h3::Heap heap;
+    tela::Heap heap;
     constexpr int k_blocks = 6;
     constexpr std::size_t k_blk_bytes = 2 * MiB;
     std::vector<std::size_t> offsets(k_blocks);
@@ -360,7 +360,7 @@ void test_tail_pinning_pr25(std::mt19937& random) {
   }
 
   {
-    h3::Heap heap;
+    tela::Heap heap;
     constexpr int k_blocks = 6;
     constexpr std::size_t k_blk_bytes = 2 * MiB;
     std::vector<Buffer> blocks;
@@ -394,23 +394,23 @@ void test_tail_pinning_pr25(std::mt19937& random) {
   }
 
   {
-    std::lock_guard<std::mutex> lk(h3::perf::state().notes_mu);
-    require(h3::perf::state().notes.empty(), "happy-path tail pinning must emit zero perf:warn notes");
+    std::lock_guard<std::mutex> lk(tela::perf::state().notes_mu);
+    require(tela::perf::state().notes.empty(), "happy-path tail pinning must emit zero perf:warn notes");
   }
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
 std::size_t perf_note_count(const char* key) {
-  std::lock_guard<std::mutex> lk(h3::perf::state().notes_mu);
-  const auto it = h3::perf::state().notes.find(key);
-  return it == h3::perf::state().notes.end() ? 0 : it->second.first;
+  std::lock_guard<std::mutex> lk(tela::perf::state().notes_mu);
+  const auto it = tela::perf::state().notes.find(key);
+  return it == tela::perf::state().notes.end() ? 0 : it->second.first;
 }
 
 void test_tail_pin_idempotency_granularity(std::mt19937& random) {
-  h3::perf::state().reset();
+  tela::perf::state().reset();
   cudaStream_t stream = nullptr;
   CUDA_CHECK(cudaStreamCreate(&stream));
-  h3::Heap heap;
+  tela::Heap heap;
   constexpr std::size_t k_blk = 3 * MiB;
   for (int i = 0; i < 2; ++i) {
     heap.align_granularity();
@@ -439,11 +439,11 @@ void test_tail_pin_idempotency_granularity(std::mt19937& random) {
 void test_failed_pin_retry_latch() {
   EnvGuard pin_limit_guard("H3_HOST_PIN_LIMIT_MB");
   EnvGuard ram_guard("H3_HOST_RAM_MB");
-  h3::os::unset_env("H3_HOST_RAM_MB");
-  h3::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
-  h3::perf::state().reset();
+  tela::os::unset_env("H3_HOST_RAM_MB");
+  tela::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
+  tela::perf::state().reset();
 
-  h3::Heap heap;
+  tela::Heap heap;
   (void)heap.alloc(2 * MiB);
   heap.align_granularity();
   const std::size_t tail_off = heap.used();
@@ -458,7 +458,7 @@ void test_failed_pin_retry_latch() {
 void test_unpinned_evict_park_restore(std::mt19937& random) {
   cudaStream_t stream = nullptr;
   CUDA_CHECK(cudaStreamCreate(&stream));
-  h3::Heap heap;
+  tela::Heap heap;
   constexpr int k_blocks = 4;
   std::vector<Buffer> blocks;
   std::vector<std::size_t> offsets(k_blocks);
@@ -471,12 +471,12 @@ void test_unpinned_evict_park_restore(std::mt19937& random) {
   }
   CUDA_CHECK(cudaStreamSynchronize(stream));
 
-  heap.set_resident(offsets[2], stream, h3::HostPin::unpinned);
+  heap.set_resident(offsets[2], stream, tela::HostPin::unpinned);
   require(!heap.is_parked() && heap.mapped() == offsets[2] && !heap.host_is_pinned() && heap.host_pinned_bytes() == 0,
           "set_resident(HostPin::unpinned) evicts without pinning host tail");
   for (int i = 0; i < 2; ++i) require_pattern(blocks[i], "unpinned evict resident block " + std::to_string(i));
 
-  heap.park(stream, h3::HostPin::unpinned);
+  heap.park(stream, tela::HostPin::unpinned);
   require(heap.is_parked() && heap.mapped() == 0 && !heap.host_is_pinned() && heap.host_pinned_bytes() == 0,
           "park(HostPin::unpinned) parks with zero pinned bytes");
   dirty_free_pages();
@@ -492,12 +492,12 @@ void test_unpinned_evict_park_restore(std::mt19937& random) {
 void test_deferred_reserve_align_and_restore(std::mt19937& random) {
   EnvGuard pin_limit_guard("H3_HOST_PIN_LIMIT_MB");
   EnvGuard ram_guard("H3_HOST_RAM_MB");
-  h3::os::unset_env("H3_HOST_RAM_MB");
-  h3::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
+  tela::os::unset_env("H3_HOST_RAM_MB");
+  tela::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
 
   cudaStream_t stream = nullptr;
   CUDA_CHECK(cudaStreamCreate(&stream));
-  h3::Heap heap;
+  tela::Heap heap;
   constexpr std::size_t k_res_words = (2 * MiB) / 4;
   Buffer res{static_cast<std::uint32_t*>(heap.alloc(k_res_words * 4)), k_res_words, std::uint32_t(random())};
   fill(stream, res);
@@ -531,11 +531,11 @@ void test_deferred_reserve_align_and_restore(std::mt19937& random) {
   heap.align_granularity();
   require(!heap.host_is_pinned(), "deferred alloc_unmapped + align_granularity stays unpinned");
 
-  heap.park(stream, h3::HostPin::unpinned);
+  heap.park(stream, tela::HostPin::unpinned);
   require(heap.is_parked() && !heap.host_is_pinned(), "unpinned park after deferred reserve");
   dirty_free_pages();
 
-  heap.set_resident(heap.used(), stream, h3::HostPin::unpinned);
+  heap.set_resident(heap.used(), stream, tela::HostPin::unpinned);
   CUDA_CHECK(cudaStreamSynchronize(stream));
   require(!heap.is_parked() && !heap.host_is_pinned(), "unpinned restore after deferred reserve");
   require_pattern(res, "deferred reserve resident prefix after restore");
@@ -549,8 +549,8 @@ void test_deferred_reserve_align_and_restore(std::mt19937& random) {
 
 void test_borrowed_tail() {
   constexpr std::size_t chunk = 512 * 1024;
-  auto stream = h3::gpu::Stream::create(false, true);
-  h3::Heap heap;
+  auto stream = tela::gpu::Stream::create(false, true);
+  tela::Heap heap;
   void* prefix = heap.alloc(chunk);
   CUDA_CHECK(cudaMemsetAsync(prefix, 0x37, chunk, stream));
   heap.align_granularity();
@@ -566,8 +566,8 @@ void test_borrowed_tail() {
     out.write(data.data(), data.size());
     require(out.good(), "write borrowed heap fixture");
   }
-  auto file = std::make_shared<h3::os::MappedFile>(path);
-  std::weak_ptr<h3::os::MappedFile> lifetime = file;
+  auto file = std::make_shared<tela::os::MappedFile>(path);
+  std::weak_ptr<tela::os::MappedFile> lifetime = file;
   auto* first = heap.alloc_unmapped(chunk, 256, file);
   (void)heap.alloc_unmapped(chunk);
   std::fill_n(heap.host_mut_at(offset + chunk), chunk, std::byte{0x63});
@@ -576,26 +576,26 @@ void test_borrowed_tail() {
 
   heap.pin_host_tail(offset);
   require(heap.host_pinned_bytes() == 0 && heap.borrowed_bytes() == 2 * chunk, "borrowed holes must stay unpinned");
-  h3::Pieces pieces;
+  tela::Pieces pieces;
   pieces.slot_bytes = 3 * chunk;
   const auto copies = heap.host_copies(offset, pieces.slot_bytes);
   require(copies.size() == 3 && copies[0].file && !copies[1].file && copies[2].file,
           "mixed tail must keep both borrowed spans and its owned middle");
   pieces.copies.assign(3, copies);
-  h3::Arena slot;
+  tela::Arena slot;
   slot.resize(pieces.slot_bytes);
   std::vector<std::byte> got(pieces.slot_bytes);
-  require(check::error_of([&] { h3::Ring ring(pieces, 1, static_cast<std::byte*>(slot.at(0)), stream); })
+  require(check::error_of([&] { tela::Ring ring(pieces, 1, static_cast<std::byte*>(slot.at(0)), stream); })
               .find("file-backed copy needs an uploader") != std::string::npos, "file-backed copies need staged reads");
   auto verify = [&] {
     for (const auto& copy : copies)
       require(std::memcmp(got.data() + copy.offset, copy.host, copy.bytes) == 0, "mixed tail bytes differ");
   };
   EnvGuard pin_limit("H3_HOST_PIN_LIMIT_MB");
-  const auto pins_before = h3::Pinned::total_pinned_bytes();
-  h3::os::set_env("H3_HOST_PIN_LIMIT_MB", "256");
+  const auto pins_before = tela::Pinned::total_pinned_bytes();
+  tela::os::set_env("H3_HOST_PIN_LIMIT_MB", "256");
   auto replay = [&](int count) {
-    h3::Ring ring(pieces, 1, static_cast<std::byte*>(slot.at(0)), stream, heap.stream_uploader());
+    tela::Ring ring(pieces, 1, static_cast<std::byte*>(slot.at(0)), stream, heap.stream_uploader());
     for (int piece = 0; piece < count; ++piece) {
       auto guard = ring.lease(piece);
       CUDA_CHECK(cudaMemcpyAsync(got.data(), guard.ptr, got.size(), cudaMemcpyDeviceToHost, stream));
@@ -606,30 +606,30 @@ void test_borrowed_tail() {
 
   replay(1);
   const auto slot_pins = heap.stream_uploader()->ready()
-                             ? 2 * (h3::PinnedUploader::k_default_slot_bytes + 2 * h3::PinnedUploader::k_direct_align_bytes)
+                             ? 2 * (tela::PinnedUploader::k_default_slot_bytes + 2 * tela::PinnedUploader::k_direct_align_bytes)
                              : 0;
-  require(h3::Pinned::total_pinned_bytes() == pins_before + slot_pins, "ring slot pin count");
+  require(tela::Pinned::total_pinned_bytes() == pins_before + slot_pins, "ring slot pin count");
   if (slot_pins == 0) std::fputs("pinned replay unavailable; checking pageable replay and release\n", stderr);
-  heap.park(stream, h3::HostPin::unpinned);
-  require(h3::Pinned::total_pinned_bytes() == pins_before, "unmapped uploader pins survived park");
-  heap.set_resident(offset, stream, h3::HostPin::unpinned);
-  require(h3::Pinned::total_pinned_bytes() == pins_before, "partial restore retained staging under unpinned policy");
-  h3::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
+  heap.park(stream, tela::HostPin::unpinned);
+  require(tela::Pinned::total_pinned_bytes() == pins_before, "unmapped uploader pins survived park");
+  heap.set_resident(offset, stream, tela::HostPin::unpinned);
+  require(tela::Pinned::total_pinned_bytes() == pins_before, "partial restore retained staging under unpinned policy");
+  tela::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
   replay(3);
-  require(h3::Pinned::total_pinned_bytes() == pins_before, "pageable replay unexpectedly pinned pages");
+  require(tela::Pinned::total_pinned_bytes() == pins_before, "pageable replay unexpectedly pinned pages");
   heap.unpin_host();
-  h3::os::set_env("H3_HOST_PIN_LIMIT_MB", "256");
+  tela::os::set_env("H3_HOST_PIN_LIMIT_MB", "256");
   replay(3);
-  require(h3::Pinned::total_pinned_bytes() == pins_before + slot_pins,
+  require(tela::Pinned::total_pinned_bytes() == pins_before + slot_pins,
           "released uploader did not restore its previous pin count");
   heap.unpin_host();
-  require(h3::Pinned::total_pinned_bytes() == pins_before, "explicit host unpin retained staging");
+  require(tela::Pinned::total_pinned_bytes() == pins_before, "explicit host unpin retained staging");
   heap.park(stream);
   replay(1);
-  const auto pins_streaming = h3::Pinned::total_pinned_bytes();
+  const auto pins_streaming = tela::Pinned::total_pinned_bytes();
   require(pins_streaming == pins_before + slot_pins, "unexpected staging before full restore");
   heap.restore(stream);
-  const auto pins_restored = h3::Pinned::total_pinned_bytes();
+  const auto pins_restored = tela::Pinned::total_pinned_bytes();
   std::fprintf(stderr, "full restore pinned bytes: before=%zu streaming=%zu restored=%zu\n",
                pins_before, pins_streaming, pins_restored);
   require(pins_restored == pins_before, "full restore retained uploader staging");
@@ -646,13 +646,13 @@ void test_borrowed_tail() {
           "mixed backing corrupted the resident prefix");
   heap.reset();
   require(lifetime.expired(), "reset must release the source mapping");
-  require(h3::Pinned::total_pinned_bytes() == pins_before, "reset retained staging");
+  require(tela::Pinned::total_pinned_bytes() == pins_before, "reset retained staging");
   std::filesystem::remove(path);
 }
 
 void test_seppia_elastic_vmm(std::mt19937& random) {
-  auto stream = h3::gpu::Stream::create(false, true);
-  h3::Heap heap;
+  auto stream = tela::gpu::Stream::create(false, true);
+  tela::Heap heap;
   heap.reserve(64 * MiB);
   const std::size_t gran = heap.granularity();
   require(heap.reserved() >= 64 * MiB && heap.mapped() == 0 && gran > 0,
@@ -674,14 +674,14 @@ void test_seppia_elastic_vmm(std::mt19937& random) {
   require_pattern(b1, "elastic slice 1 before shrink");
 
   const std::size_t keep = (off2 / gran) * gran;
-  heap.set_resident(keep, stream, h3::HostPin::unpinned);
+  heap.set_resident(keep, stream, tela::HostPin::unpinned);
   require(heap.mapped() == keep, "partial unpinned set_resident shrinks to boundary");
-  heap.set_resident(heap.used(), stream, h3::HostPin::unpinned);
+  heap.set_resident(heap.used(), stream, tela::HostPin::unpinned);
   CUDA_CHECK(cudaStreamSynchronize(stream));
   require_pattern(b0, "elastic slice 0 after partial shrink+restore");
   require_pattern(b1, "elastic slice 1 after partial shrink+restore");
 
-  h3::Heap moved(std::move(heap));
+  tela::Heap moved(std::move(heap));
   require(heap.reserved() == 0 && heap.used() == 0 && moved.used() == off2 + 6 * MiB, "move ctor transfers Heap");
   require_pattern(b0, "moved Heap slice 0");
   require_pattern(b1, "moved Heap slice 1");

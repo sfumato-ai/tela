@@ -23,7 +23,7 @@
 #include <tuple>
 #include <utility>
 
-namespace h3::engine {
+namespace tela::engine {
 
 namespace {
 
@@ -610,7 +610,7 @@ int default_video_crf() {
   return crf;
 }
 
-void write_clip(const h3_outputs& out, const fs::path& mp4, const VideoEncodeOptions& encode, double fps) {
+void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeOptions& encode, double fps) {
   validate_video_encode(encode);
   if (!std::isfinite(fps) || fps <= 0.0) fail("fps must be positive and finite");
   if (out.frame_count <= 0 || out.width % 2 || out.height % 2) fail("the frames must be a positive, even size to encode as h264");
@@ -645,7 +645,7 @@ void write_clip(const h3_outputs& out, const fs::path& mp4, const VideoEncodeOpt
   if (is_sound) fs::remove(sound);
 }
 
-void write_image(const h3_outputs& out, const fs::path& image) {
+void write_image(const tela_outputs& out, const fs::path& image) {
   if (!out.frames || out.frame_count < 1 || out.width <= 0 || out.height <= 0)
     fail("no image frame to write");
   const std::string ext = parse::ascii_lower(image.extension().string());

@@ -15,7 +15,7 @@
 #include <string_view>
 #include <utility>
 
-namespace h3::wan_vae {
+namespace tela::wan_vae {
 namespace {
 
 constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
@@ -336,24 +336,24 @@ Config Config::load(const Safetensors& st) {
     cfg.is_student = false;
     cfg.use_ema = false;
   }
-  H3_CHECK(cfg.has_encoder || cfg.has_decoder, "wan_vae::Config::load: checkpoint has neither encoder nor decoder");
+  TELA_CHECK(cfg.has_encoder || cfg.has_decoder, "wan_vae::Config::load: checkpoint has neither encoder nor decoder");
 
   if (cfg.has_encoder) {
     const TensorView& c1 = st.at("encoder.conv1.weight");
     const TensorView& q1 = st.at("conv1.weight");
-    H3_CHECK(c1.shape.size() == 5 && q1.shape.size() == 5 && c1.shape[0] > 0 && q1.shape[0] > 0 &&
+    TELA_CHECK(c1.shape.size() == 5 && q1.shape.size() == 5 && c1.shape[0] > 0 && q1.shape[0] > 0 &&
                    (q1.shape[0] % 2 == 0),
                "wan_vae::Config::load: invalid encoder tensor shapes");
     cfg.enc_dim = int(c1.shape[0]);
     cfg.z_dim = int(q1.shape[0] / 2);
     int r = 0;
     while (st.has("encoder.downsamples.0.downsamples." + std::to_string(r) + ".residual.0.gamma")) ++r;
-    H3_CHECK(r > 0, "wan_vae::Config::load: zero encoder residual blocks");
+    TELA_CHECK(r > 0, "wan_vae::Config::load: zero encoder residual blocks");
     cfg.enc_res_blocks = r;
     for (int s = 0; s < 4; ++s) {
       const TensorView& wv =
           st.at("encoder.downsamples." + std::to_string(s) + ".downsamples.0.residual.2.weight");
-      H3_CHECK(wv.shape.size() == 5 && wv.shape[0] % cfg.enc_dim == 0,
+      TELA_CHECK(wv.shape.size() == 5 && wv.shape[0] % cfg.enc_dim == 0,
                  "wan_vae::Config::load: invalid encoder stage multiplier");
       cfg.dim_mult[std::size_t(s)] = int(wv.shape[0] / cfg.enc_dim);
     }
@@ -367,24 +367,24 @@ Config Config::load(const Safetensors& st) {
     const auto dk = [&](std::string_view suffix) { return resolve_dec_key(suffix, cfg.is_student, cfg.use_ema); };
     const TensorView& c2 = st.at(dk("conv2.weight"));
     const TensorView& hg = st.at(dk("decoder.head.0.gamma"));
-    H3_CHECK(c2.shape.size() == 5 && !hg.shape.empty() && c2.shape[0] > 0 && hg.shape[0] > 0,
+    TELA_CHECK(c2.shape.size() == 5 && !hg.shape.empty() && c2.shape[0] > 0 && hg.shape[0] > 0,
                "wan_vae::Config::load: invalid decoder tensor shapes");
     const int dec_z = int(c2.shape[0]);
-    if (cfg.has_encoder) H3_CHECK(dec_z == cfg.z_dim, "wan_vae::Config::load: encoder/decoder z_dim mismatch");
+    if (cfg.has_encoder) TELA_CHECK(dec_z == cfg.z_dim, "wan_vae::Config::load: encoder/decoder z_dim mismatch");
     cfg.z_dim = dec_z;
     cfg.dec_dim = int(hg.shape[0]);
     int r = 0;
     while (st.has(dk("decoder.upsamples.0.upsamples." + std::to_string(r) + ".residual.0.gamma"))) ++r;
-    H3_CHECK(r > 0, "wan_vae::Config::load: zero decoder residual blocks");
+    TELA_CHECK(r > 0, "wan_vae::Config::load: zero decoder residual blocks");
     cfg.dec_res_blocks = r;
     for (int s = 0; s < 4; ++s) {
       const TensorView& wv =
           st.at(dk("decoder.upsamples." + std::to_string(s) + ".upsamples.0.residual.2.weight"));
-      H3_CHECK(wv.shape.size() == 5 && wv.shape[0] % cfg.dec_dim == 0,
+      TELA_CHECK(wv.shape.size() == 5 && wv.shape[0] % cfg.dec_dim == 0,
                  "wan_vae::Config::load: invalid decoder stage multiplier");
       const int mult = int(wv.shape[0] / cfg.dec_dim);
       if (cfg.has_encoder) {
-        H3_CHECK(mult == cfg.dim_mult[std::size_t(3 - s)], "wan_vae::Config::load: dim_mult mismatch");
+        TELA_CHECK(mult == cfg.dim_mult[std::size_t(3 - s)], "wan_vae::Config::load: dim_mult mismatch");
       } else {
         cfg.dim_mult[std::size_t(3 - s)] = mult;
       }
@@ -451,7 +451,7 @@ void StreamState::ensure_configured(const Config& cfg, bool is_decoder, int num_
   };
   if (configured_) {
     if (started_) {
-      H3_CHECK(key_ == want, "StreamState: geometry or model changed during active stream; call reset() first");
+      TELA_CHECK(key_ == want, "StreamState: geometry or model changed during active stream; call reset() first");
       return;
     }
     if (key_ == want) return;
@@ -479,7 +479,7 @@ void StreamState::ensure_configured(const Config& cfg, bool is_decoder, int num_
 }
 
 std::span<CacheSlot> StreamState::tile_slots(int tile_idx) {
-  H3_CHECK(configured_ && tile_idx >= 0 && tile_idx < key_.num_tiles, "StreamState::tile_slots: out of range");
+  TELA_CHECK(configured_ && tile_idx >= 0 && tile_idx < key_.num_tiles, "StreamState::tile_slots: out of range");
   return {slots_.data() + std::size_t(tile_idx) * slots_per_tile_, std::size_t(slots_per_tile_)};
 }
 
@@ -487,19 +487,19 @@ namespace detail {
 
 void load_encoder_weights(const Safetensors& st, const Config& cfg, Arena& arena, EncoderWeights& out,
                           cudaStream_t stream) {
-  H3_CHECK(cfg.has_encoder, "wan_vae: checkpoint does not contain encoder weights");
+  TELA_CHECK(cfg.has_encoder, "wan_vae: checkpoint does not contain encoder weights");
   pack_and_upload_weights(st, arena, false, false, stream, [&](WeightPacker& p) { walk_encoder(p, cfg, out); });
 }
 
 void load_decoder_weights(const Safetensors& st, const Config& cfg, Arena& arena, DecoderWeights& out,
                           cudaStream_t stream) {
-  H3_CHECK(cfg.has_decoder, "wan_vae: checkpoint does not contain decoder weights");
+  TELA_CHECK(cfg.has_decoder, "wan_vae: checkpoint does not contain decoder weights");
   pack_and_upload_weights(st, arena, cfg.is_student, cfg.use_ema, stream,
                           [&](WeightPacker& p) { walk_decoder(p, cfg, out); });
 }
 
 TileGrid build_tile_grid(int height, int width, int tile_px, int overlap_px) {
-  H3_CHECK(tile_px >= k_spatial_ratio, "build_tile_grid: tile_px must be >= 16");
+  TELA_CHECK(tile_px >= k_spatial_ratio, "build_tile_grid: tile_px must be >= 16");
   if (height <= tile_px && width <= tile_px) {
     return {
         .ty = {.start = {0}, .length = {height}, .overlap = {}},
@@ -552,8 +552,8 @@ CacheSlot* prepare_tile_slots(const nn::Ctx& c, StreamState* state, std::vector<
 }
 
 void update_causal_cache(CacheSlot& slot, const __nv_bfloat16* x, int frames, int h, int w, cudaStream_t stream) {
-  H3_CHECK(frames > 0, "update_causal_cache: frames must be positive");
-  H3_CHECK(slot.h == h && slot.w == w, "update_causal_cache: spatial mismatch");
+  TELA_CHECK(frames > 0, "update_causal_cache: frames must be positive");
+  TELA_CHECK(slot.h == h && slot.w == w, "update_causal_cache: spatial mismatch");
   const std::size_t frame_elems = std::size_t(h) * w * slot.c;
   const std::size_t frame_bytes = frame_elems * sizeof(__nv_bfloat16);
   if (slot.max_frames == 1) {

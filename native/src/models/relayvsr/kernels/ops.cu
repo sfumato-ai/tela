@@ -12,7 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::models::relayvsr::ops {
+namespace tela::models::relayvsr::ops {
 namespace {
 
 constexpr int k_threads = 256;
@@ -627,7 +627,7 @@ __global__ void fused_residual_bicubic_x2_f32_kernel(const __nv_bfloat16* __rest
 
 void u8_to_lq_unshuffle8(const std::uint8_t* rgb_u8, __nv_bfloat16* out_rows, int frames, int h_in, int w_in, int h_lat,
                          int w_lat, cudaStream_t stream) {
-  H3_CHECK(rgb_u8 && out_rows && frames > 0 && h_in > 0 && w_in > 0 && h_lat > 0 && w_lat > 0,
+  TELA_CHECK(rgb_u8 && out_rows && frames > 0 && h_in > 0 && w_in > 0 && h_lat > 0 && w_lat > 0,
            "relayvsr::u8_to_lq_unshuffle8: invalid args");
   const std::size_t total = std::size_t(frames) * h_lat * w_lat * k_unshuffle_cols;
   u8_to_lq_unshuffle8_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(rgb_u8, out_rows, frames, h_in,
@@ -637,14 +637,14 @@ void u8_to_lq_unshuffle8(const std::uint8_t* rgb_u8, __nv_bfloat16* out_rows, in
 
 void rms_norm_silu(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* out, int rows, int cols,
                    float eps, cudaStream_t stream) {
-  H3_CHECK(x && weight && out && rows > 0 && cols > 0, "relayvsr::rms_norm_silu: invalid args");
+  TELA_CHECK(x && weight && out && rows > 0 && cols > 0, "relayvsr::rms_norm_silu: invalid args");
   rms_norm_silu_kernel<<<static_cast<unsigned>(rows), k_threads, 0, stream>>>(x, weight, out, cols, eps);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void patch_gather_2x2_f32(const float* x_cthw, float* out_f32, int total_frames, int start_frame, int frames, int h_lat,
                           int w_lat, int channels, cudaStream_t stream) {
-  H3_CHECK(x_cthw && out_f32 && total_frames > 0 && start_frame >= 0 && frames > 0 &&
+  TELA_CHECK(x_cthw && out_f32 && total_frames > 0 && start_frame >= 0 && frames > 0 &&
                start_frame + frames <= total_frames && h_lat > 0 && w_lat > 0 && (h_lat % 2) == 0 && (w_lat % 2) == 0 &&
                channels > 0,
            "relayvsr::patch_gather_2x2_f32: invalid args");
@@ -656,7 +656,7 @@ void patch_gather_2x2_f32(const float* x_cthw, float* out_f32, int total_frames,
 
 void add_f32_bias_to_bf16_sum(__nv_bfloat16* dst_bf16, const float* patch_f32, const float* bias_f32, int rows,
                               int cols, cudaStream_t stream) {
-  H3_CHECK(dst_bf16 && patch_f32 && bias_f32 && rows > 0 && cols > 0,
+  TELA_CHECK(dst_bf16 && patch_f32 && bias_f32 && rows > 0 && cols > 0,
            "relayvsr::add_f32_bias_to_bf16_sum: invalid args");
   const std::size_t total = std::size_t(rows) * cols;
   add_f32_bias_to_bf16_sum_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(dst_bf16, patch_f32, bias_f32,
@@ -666,7 +666,7 @@ void add_f32_bias_to_bf16_sum(__nv_bfloat16* dst_bf16, const float* patch_f32, c
 
 void stage_wan_block_mod(const __nv_bfloat16* e0_6d, const __nv_bfloat16* blk_mod_6d, float* out_6d, int dim,
                          cudaStream_t stream) {
-  H3_CHECK(e0_6d && blk_mod_6d && out_6d && dim > 0, "relayvsr::stage_wan_block_mod: invalid args");
+  TELA_CHECK(e0_6d && blk_mod_6d && out_6d && dim > 0, "relayvsr::stage_wan_block_mod: invalid args");
   stage_wan_block_mod_kernel<<<blocks_for(static_cast<std::size_t>(dim), k_threads), k_threads, 0, stream>>>(
       e0_6d, blk_mod_6d, out_6d, dim);
   CUDA_CHECK(cudaGetLastError());
@@ -674,7 +674,7 @@ void stage_wan_block_mod(const __nv_bfloat16* e0_6d, const __nv_bfloat16* blk_mo
 
 void stage_wan_head_mod(const __nv_bfloat16* e_1d, const __nv_bfloat16* head_mod_2d, float* out_shift, float* out_scale,
                         int dim, cudaStream_t stream) {
-  H3_CHECK(e_1d && head_mod_2d && out_shift && out_scale && dim > 0, "relayvsr::stage_wan_head_mod: invalid args");
+  TELA_CHECK(e_1d && head_mod_2d && out_shift && out_scale && dim > 0, "relayvsr::stage_wan_head_mod: invalid args");
   stage_wan_head_mod_kernel<<<blocks_for(static_cast<std::size_t>(dim), k_threads), k_threads, 0, stream>>>(
       e_1d, head_mod_2d, out_shift, out_scale, dim);
   CUDA_CHECK(cudaGetLastError());
@@ -682,7 +682,7 @@ void stage_wan_head_mod(const __nv_bfloat16* e_1d, const __nv_bfloat16* head_mod
 
 void full_rmsnorm_rope_hd128(__nv_bfloat16* x, const __nv_bfloat16* weight, const float2* rope, int rows, int dim,
                              float eps, cudaStream_t stream) {
-  H3_CHECK(x && weight && rows > 0 && dim > 0 && (dim % 128) == 0, "relayvsr::full_rmsnorm_rope_hd128: invalid args");
+  TELA_CHECK(x && weight && rows > 0 && dim > 0 && (dim % 128) == 0, "relayvsr::full_rmsnorm_rope_hd128: invalid args");
   full_rmsnorm_rope_hd128_kernel<<<static_cast<unsigned>(rows), k_threads, 0, stream>>>(x, weight, rope, dim, eps);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -691,7 +691,7 @@ void kv_cache_quantize(const __nv_bfloat16* src_k, const __nv_bfloat16* src_v, s
                        __nv_bfloat16* scale_k, std::int8_t* cache_v, __nv_bfloat16* scale_v, int src_frames,
                        int store_new, int dst_offset, int hw, int heads, int head_dim, cudaStream_t stream) {
   if (store_new <= 0) return;
-  H3_CHECK(src_k && src_v && cache_k && scale_k && cache_v && scale_v && head_dim == 128 && src_frames >= store_new &&
+  TELA_CHECK(src_k && src_v && cache_k && scale_k && cache_v && scale_v && head_dim == 128 && src_frames >= store_new &&
                dst_offset >= 0 && hw > 0 && heads > 0,
            "relayvsr::kv_cache_quantize: invalid args");
   constexpr int k_warps_per_blk = k_threads / 32;
@@ -705,7 +705,7 @@ void kv_cache_dequantize(const std::int8_t* cache_k, const __nv_bfloat16* scale_
                          const __nv_bfloat16* scale_v, __nv_bfloat16* dst_k, __nv_bfloat16* dst_v, int past_frames,
                          int hw, int heads, int head_dim, cudaStream_t stream) {
   if (past_frames <= 0) return;
-  H3_CHECK(cache_k && scale_k && cache_v && scale_v && dst_k && dst_v && head_dim == 128 && hw > 0 && heads > 0,
+  TELA_CHECK(cache_k && scale_k && cache_v && scale_v && dst_k && dst_v && head_dim == 128 && hw > 0 && heads > 0,
            "relayvsr::kv_cache_dequantize: invalid args");
   constexpr int k_warps_per_blk = k_threads / 32;
   const std::size_t total_rows = std::size_t(past_frames) * hw * heads;
@@ -717,7 +717,7 @@ void kv_cache_dequantize(const std::int8_t* cache_k, const __nv_bfloat16* scale_
 void unpatchify_and_flow_step(const __nv_bfloat16* head_out, const float* x1_cthw, __nv_bfloat16* z0_fhwc,
                               float* v_out_cthw, int total_frames, int start_frame, int frames, int h_lat, int w_lat,
                               int channels, cudaStream_t stream) {
-  H3_CHECK(head_out && (z0_fhwc != nullptr || v_out_cthw != nullptr) && (z0_fhwc == nullptr || x1_cthw != nullptr) &&
+  TELA_CHECK(head_out && (z0_fhwc != nullptr || v_out_cthw != nullptr) && (z0_fhwc == nullptr || x1_cthw != nullptr) &&
                total_frames > 0 && start_frame >= 0 && frames > 0 && start_frame + frames <= total_frames && h_lat > 0 &&
                w_lat > 0 && (h_lat % 2) == 0 && (w_lat % 2) == 0 && channels > 0,
            "relayvsr::unpatchify_and_flow_step: invalid args");
@@ -729,7 +729,7 @@ void unpatchify_and_flow_step(const __nv_bfloat16* head_out, const float* x1_cth
 
 void u8_to_lr_padded(const std::uint8_t* rgb_u8, __nv_bfloat16* out_bf16, int frames, int h_in, int w_in, int h_lq,
                      int w_lq, cudaStream_t stream) {
-  H3_CHECK(rgb_u8 && out_bf16 && frames > 0 && h_in > 0 && w_in > 0 && h_lq >= h_in && w_lq >= w_in,
+  TELA_CHECK(rgb_u8 && out_bf16 && frames > 0 && h_in > 0 && w_in > 0 && h_lq >= h_in && w_lq >= w_in,
            "relayvsr::u8_to_lr_padded: invalid args");
   const std::size_t total = std::size_t(frames) * h_lq * w_lq * 3;
   u8_to_lr_padded_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(rgb_u8, out_bf16, frames, h_in, w_in,
@@ -739,7 +739,7 @@ void u8_to_lr_padded(const std::uint8_t* rgb_u8, __nv_bfloat16* out_bf16, int fr
 
 void conv2d_3ch_s2_silu(const __nv_bfloat16* x_hwc3, const __nv_bfloat16* w_ohwi, const float* bias_f32,
                         __nv_bfloat16* out_hwc, int h_in, int w_in, int c_out, cudaStream_t stream) {
-  H3_CHECK(x_hwc3 && w_ohwi && bias_f32 && out_hwc && h_in > 0 && w_in > 0 && (h_in % 2) == 0 && (w_in % 2) == 0 &&
+  TELA_CHECK(x_hwc3 && w_ohwi && bias_f32 && out_hwc && h_in > 0 && w_in > 0 && (h_in % 2) == 0 && (w_in % 2) == 0 &&
                c_out == 64,
            "relayvsr::conv2d_3ch_s2_silu: invalid args (c_out must be 64)");
   const int h_out = h_in >> 1;
@@ -754,7 +754,7 @@ void conv2d_3ch_s2_silu(const __nv_bfloat16* x_hwc3, const __nv_bfloat16* w_ohwi
 
 void rms_norm_add_embed(const __nv_bfloat16* x, const __nv_bfloat16* weight, const __nv_bfloat16* embed,
                         __nv_bfloat16* out, int rows, int cols, float eps, cudaStream_t stream) {
-  H3_CHECK(x && weight && out && rows > 0 && cols > 0 && (cols % 2) == 0, "relayvsr::rms_norm_add_embed: invalid args");
+  TELA_CHECK(x && weight && out && rows > 0 && cols > 0 && (cols % 2) == 0, "relayvsr::rms_norm_add_embed: invalid args");
   constexpr int k_warps_per_blk = k_threads / 32;
   rms_norm_add_embed_kernel<<<blocks_for(static_cast<std::size_t>(rows), k_warps_per_blk), k_threads, 0, stream>>>(
       x, weight, embed, out, rows, cols, eps);
@@ -763,7 +763,7 @@ void rms_norm_add_embed(const __nv_bfloat16* x, const __nv_bfloat16* weight, con
 
 void apply_rope_hd64(const __nv_bfloat16* src, const float2* rope, __nv_bfloat16* dst, int rows, int heads,
                      cudaStream_t stream) {
-  H3_CHECK(src && rope && dst && rows > 0 && heads > 0, "relayvsr::apply_rope_hd64: invalid args");
+  TELA_CHECK(src && rope && dst && rows > 0 && heads > 0, "relayvsr::apply_rope_hd64: invalid args");
   constexpr int k_warps_per_blk = k_threads / 32;
   apply_rope_hd64_kernel<<<blocks_for(static_cast<std::size_t>(rows), k_warps_per_blk), k_threads, 0, stream>>>(
       src, rope, dst, rows, heads);
@@ -773,7 +773,7 @@ void apply_rope_hd64(const __nv_bfloat16* src, const float2* rope, __nv_bfloat16
 void qkv_rope_norm_hd64(const __nv_bfloat16* qkv_in, const __nv_bfloat16* key_norm, const __nv_bfloat16* val_norm,
                         const float2* rope, __nv_bfloat16* q_out, __nv_bfloat16* k_raw_out, __nv_bfloat16* k_rot_out,
                         __nv_bfloat16* v_out, int rows, int q_heads, int kv_heads, float eps, cudaStream_t stream) {
-  H3_CHECK(qkv_in && key_norm && val_norm && rope && q_out && k_rot_out && v_out && rows > 0 && q_heads > 0 &&
+  TELA_CHECK(qkv_in && key_norm && val_norm && rope && q_out && k_rot_out && v_out && rows > 0 && q_heads > 0 &&
                kv_heads > 0,
            "relayvsr::qkv_rope_norm_hd64: invalid args");
   qkv_rope_norm_hd64_kernel<<<static_cast<unsigned>(rows), 128, 0, stream>>>(
@@ -784,7 +784,7 @@ void qkv_rope_norm_hd64(const __nv_bfloat16* qkv_in, const __nv_bfloat16* key_no
 void fused_residual_bicubic_x2_u8(const __nv_bfloat16* res_tokens, const __nv_bfloat16* lr_padded,
                                   std::uint8_t* out_rgb_u8, int h_lat, int w_lat, int out_h, int out_w, float detail,
                                   cudaStream_t stream) {
-  H3_CHECK(lr_padded && out_rgb_u8 && h_lat > 0 && w_lat > 0 && out_h > 0 && out_w > 0 && out_h <= h_lat * 16 &&
+  TELA_CHECK(lr_padded && out_rgb_u8 && h_lat > 0 && w_lat > 0 && out_h > 0 && out_w > 0 && out_h <= h_lat * 16 &&
                out_w <= w_lat * 16,
            "relayvsr::fused_residual_bicubic_x2_u8: invalid args");
   const dim3 block(16, 16);
@@ -796,7 +796,7 @@ void fused_residual_bicubic_x2_u8(const __nv_bfloat16* res_tokens, const __nv_bf
 
 void fused_residual_bicubic_x2_f32(const __nv_bfloat16* res_tokens, const __nv_bfloat16* lr_padded, float* out_chw_f32,
                                    int h_lat, int w_lat, int out_h, int out_w, float detail, cudaStream_t stream) {
-  H3_CHECK(lr_padded && out_chw_f32 && h_lat > 0 && w_lat > 0 && out_h > 0 && out_w > 0 && out_h <= h_lat * 16 &&
+  TELA_CHECK(lr_padded && out_chw_f32 && h_lat > 0 && w_lat > 0 && out_h > 0 && out_w > 0 && out_h <= h_lat * 16 &&
                out_w <= w_lat * 16,
            "relayvsr::fused_residual_bicubic_x2_f32: invalid args");
   const dim3 block(16, 16);

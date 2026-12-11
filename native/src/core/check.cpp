@@ -11,7 +11,7 @@
 #include <sstream>
 #include <unordered_map>
 
-namespace h3 {
+namespace tela {
 namespace {
 
 constexpr std::size_t k_max_oom_procs = 8;

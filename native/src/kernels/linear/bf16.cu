@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::linear {
+namespace tela::linear {
 namespace {
 
 constexpr int block = 256;

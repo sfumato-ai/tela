@@ -13,11 +13,11 @@
 #include <cstdint>
 #include <stdexcept>
 
-namespace h3::attn::spark {
+namespace tela::attn::spark {
 namespace {
 
-namespace ptx = h3::attn::ptx;
-namespace fp4 = h3::attn::fp4;
+namespace ptx = tela::attn::ptx;
+namespace fp4 = tela::attn::fp4;
 
 constexpr int k_gather_warps = 8;
 constexpr int k_gather_threads = k_gather_warps * 32;
@@ -71,7 +71,7 @@ __global__ void __launch_bounds__(k_gather_threads, 4)
   __shared__ __align__(16) __nv_bfloat16 staged[tile * head_dim];
   __shared__ float v_red[4][head_dim];
   __shared__ __align__(16) float scratch[head_dim];
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
 
   const int h = blockIdx.x, qb = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -173,13 +173,13 @@ __global__ void __launch_bounds__(k_gather_threads, 4)
   if (do_k) reduce_warp8_to_pool(v_red, ksum, warp, lane, tid, len, h, qb, k_stride, padded, b.pool_mean);
 
   store_tile_centroid(staged, scratch, len, tid, h, qb, tiles, padded, b);
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 template <Fp4PvMode PvMode>
 __global__ void __launch_bounds__(head_dim)
     reduce_stats_fp4_spark_kernel(Buffers b, int rows, int tiles, int video_tokens, int padded, int n_samples) {
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
   const int h = blockIdx.x, d = threadIdx.x;
   float ksum = 0.f;
   for (int s = 0; s < n_samples; ++s) ksum += b.pool_mean[(std::size_t(h) * padded + s) * head_dim + d];
@@ -198,7 +198,7 @@ __global__ void __launch_bounds__(head_dim)
 
   reduce_anchor(b.centroid_mean, b.anchor, h, d, video_tokens, padded);
   zero_pool_pad(b, h, d, tiles, padded);
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 template <bool IsQkv, Fp4PvMode PvMode>
@@ -218,7 +218,7 @@ __global__ void __launch_bounds__(k_gather_threads, 3)
   __shared__ float reduce[2 * head_dim];
   __shared__ float warp_max[k_gather_warps];
   __shared__ float smax, sden, slm;
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
 
   const int h = blockIdx.x, kb = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -425,7 +425,7 @@ __global__ void __launch_bounds__(k_gather_threads, 3)
     l2::st16<l2::Evict::first>(v_tile + c_out * fp4::k_vt_row_bytes + half * 16, make_uint4(p[0], p[1], p[2], p[3]),
                                pol);
   }
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 template <Fp4PvMode PvMode>
@@ -866,7 +866,7 @@ __global__ void __launch_bounds__(DWarps * 32, MinBlocks) exact_dense_fp4_kernel
   using T = SparkFp4Traits<PvMode>;
   constexpr int d_threads = DWarps * 32;
   constexpr int stage_bytes = k_k_bytes + T::v_bytes + 512 + T::vs_bytes;
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
   const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31, t4 = lane & 3;
   const int h = int(blockIdx.y);
 
@@ -959,7 +959,7 @@ __global__ void __launch_bounds__(DWarps * 32, MinBlocks) exact_dense_fp4_kernel
       tile_softmax_pv_fp4_mode<false>(p, q_eff, has, sbase + k_k_bytes, vsf, lane, pm.pv_tau, m_r, l_r, o_acc);
     }
     wait_copies<0>();
-    h3::kernels::pdl_launch_dependents();
+    tela::kernels::pdl_launch_dependents();
     store_epilogue_fp4<Fp4PvMode::fp4>(pm, h, q_row_warp0 + (lane >> 2), lane, l_r, o_acc);
   } else {
     std::uint32_t o16[k_out_tiles][2];
@@ -1004,7 +1004,7 @@ __global__ void __launch_bounds__(DWarps * 32, MinBlocks) exact_dense_fp4_kernel
       tile_softmax_pv_fp8_mode<false>(p, q_eff, bmax, has, sbase + k_k_bytes, lane, pm.pv_tau, m_r, l_r, o16);
     }
     wait_copies<0>();
-    h3::kernels::pdl_launch_dependents();
+    tela::kernels::pdl_launch_dependents();
     store_epilogue_fp8_o16(pm, h, q_row_warp0 + (lane >> 2), lane, l_r, o16);
   }
 }
@@ -1012,7 +1012,7 @@ __global__ void __launch_bounds__(DWarps * 32, MinBlocks) exact_dense_fp4_kernel
 template <Fp4PvMode PvMode, int MinBlocks>
 __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_kernel(const ExactFp4Params pm) {
   using T = SparkFp4Traits<PvMode>;
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, t4 = lane & 3;
   const int q_block = int(blockIdx.x), h = blockIdx.y;
 
@@ -1197,7 +1197,7 @@ __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_k
     cur ^= 1;
   }
   wait_copies<0>();
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
   if constexpr (PvMode == Fp4PvMode::fp4)
     store_epilogue_fp4<Fp4PvMode::fp4>(pm, h, q_row_warp0 + (lane >> 2), lane, l_r, o_acc);
   else
@@ -1417,7 +1417,7 @@ void run_exact_fp4_from_int8_120a(const Dims& dims, const std::int32_t* query_pe
                                   const Buffers& b, __nv_bfloat16* out, Fp4PvMode, cudaStream_t stream,
                                   bool v_already_fp8, int out_heads) {
   if (!ptx::device_has_fp4()) throw std::runtime_error("mma_fp4 Spark requires Blackwell (sm_120 / sm_121)");
-  H3_CHECK(v_already_fp8, "run_exact_fp4_from_int8_120a requires fp8 V");
+  TELA_CHECK(v_already_fp8, "run_exact_fp4_from_int8_120a requires fp8 V");
   repack_q_int8_to_fp4_kernel<<<dim3(div_up(dims.rows, k_gather_warps), dims.heads), k_gather_threads, 0, stream>>>(
       b.q, b.q_scale, dims.rows);
   CUDA_CHECK(cudaGetLastError());

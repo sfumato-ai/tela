@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::models::h3 {
+namespace tela::models::h3 {
 
 bool is_latent_canvas_path(const std::filesystem::path& path) {
   return parse::ascii_lower(path.extension().string()) == ".safetensors";
@@ -26,7 +26,7 @@ bool is_latent_canvas_path(const std::filesystem::path& path) {
 
 namespace {
 
-CanvasState read_latent_canvas(const model::Options& opts, const h3_inputs& eff) {
+CanvasState read_latent_canvas(const model::Options& opts, const tela_inputs& eff) {
   const Safetensors st(opts.canvas);
   if (!st.has("video")) throw engine::ValidationError("inpaint: latent --canvas missing 'video' tensor", "canvas");
   const TensorView& info = st.at("video");
@@ -117,7 +117,7 @@ void check_canvas_options(const model::Options& opts) {
   }
 }
 
-void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack, h3_inputs& eff, CanvasState& canvas,
+void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack, tela_inputs& eff, CanvasState& canvas,
                     engine::inpaint::CanvasMedia& cm) {
   if (opts.canvas.empty()) {
     check_canvas_options(opts);

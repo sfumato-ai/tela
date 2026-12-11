@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::cli {
+namespace tela::cli {
 
 inline constexpr std::size_t k_max_video_jobs = 64;
 inline constexpr std::size_t k_max_image_artifacts = 32;

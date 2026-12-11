@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-namespace h3::basis {
+namespace tela::basis {
 namespace {
 
 constexpr int k_coeff_tile = 256, k_threads = 256;

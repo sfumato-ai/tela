@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::attn {
+namespace tela::attn {
 
 inline constexpr int k_head_dim = 128;
 inline constexpr int head_dim = k_head_dim;

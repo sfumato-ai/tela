@@ -27,7 +27,7 @@
 
 using check::require;
 namespace fs = std::filesystem;
-namespace os = h3::os;
+namespace os = tela::os;
 
 namespace {
 
@@ -110,9 +110,9 @@ void run_parity_case(const fs::path& path, const std::vector<std::uint8_t>& ref,
   std::size_t total_bytes = 0;
   for (const SliceSpec& s : specs) total_bytes += s.len;
 
-  h3::PinnedUploader host_loader("test_core_io_host");
+  tela::PinnedUploader host_loader("test_core_io_host");
   std::vector<std::byte> host_out(total_bytes, std::byte{0xdd});
-  std::vector<h3::HostCopy> host_batch;
+  std::vector<tela::HostCopy> host_batch;
   std::size_t dst_off = 0;
   for (const SliceSpec& s : specs) {
     host_batch.push_back({host_out.data() + dst_off, {mf.data() + s.off, s.len, &mf, s.off}});
@@ -138,11 +138,11 @@ void run_parity_case(const fs::path& path, const std::vector<std::uint8_t>& ref,
   os::free_host(aligned_dst, k_bypass_bytes);
 
   if (!warm) evict_cache(path);
-  h3::Arena dev_buf;
+  tela::Arena dev_buf;
   dev_buf.resize(total_bytes);
-  h3::gpu::Stream stream = h3::gpu::Stream::create();
-  h3::PinnedUploader dev_loader("test_core_io_dev");
-  std::vector<h3::DevCopy> dev_batch;
+  tela::gpu::Stream stream = tela::gpu::Stream::create();
+  tela::PinnedUploader dev_loader("test_core_io_dev");
+  std::vector<tela::DevCopy> dev_batch;
   dst_off = 0;
   for (const SliceSpec& s : specs) {
     dev_batch.push_back({dev_buf.at(dst_off), {mf.data() + s.off, s.len, &mf, s.off}});
@@ -174,7 +174,7 @@ void run_edge_cases(const fs::path& path, const std::vector<std::uint8_t>& ref) 
   evict_cache(path);
   os::MappedFile mf(path);
 
-  h3::PinnedUploader loader("test_core_io_edge");
+  tela::PinnedUploader loader("test_core_io_edge");
   std::vector<std::byte> bad_dst(std::size_t(1) << 20);
   if (mf.direct_align_bytes() > 0) {
     const std::string err = check::error_of([&] {
@@ -189,12 +189,12 @@ void run_edge_cases(const fs::path& path, const std::vector<std::uint8_t>& ref) 
 
   EnvRestore guard("H3_HOST_RAM_MB");
   os::set_env("H3_HOST_RAM_MB", "1");
-  h3::PinnedUploader low_ram_loader("test_core_io_lowram");
-  h3::Arena dev_buf;
+  tela::PinnedUploader low_ram_loader("test_core_io_lowram");
+  tela::Arena dev_buf;
   dev_buf.resize(std::size_t(1) << 20);
-  h3::gpu::Stream stream = h3::gpu::Stream::create();
-  const h3::DevCopy copy{dev_buf.at(0), {mf.data() + 123, std::size_t(1) << 20, &mf, 123}};
-  low_ram_loader.upload_batch(std::span<const h3::DevCopy>(&copy, 1), stream.get());
+  tela::gpu::Stream stream = tela::gpu::Stream::create();
+  const tela::DevCopy copy{dev_buf.at(0), {mf.data() + 123, std::size_t(1) << 20, &mf, 123}};
+  low_ram_loader.upload_batch(std::span<const tela::DevCopy>(&copy, 1), stream.get());
   require(!low_ram_loader.ready(), "low host RAM must fall back to ready() == false");
   std::vector<std::byte> back(std::size_t(1) << 20);
   CUDA_CHECK(cudaMemcpyAsync(back.data(), dev_buf.at(0), back.size(), cudaMemcpyDeviceToHost, stream.get()));
@@ -208,25 +208,25 @@ void run_edge_cases(const fs::path& path, const std::vector<std::uint8_t>& ref) 
 
 #ifdef _WIN32
 void run_partial_upload_retry(const fs::path& path, const std::vector<std::uint8_t>& ref) {
-  constexpr std::size_t off = 137, chunk = h3::PinnedUploader::k_default_slot_bytes;
+  constexpr std::size_t off = 137, chunk = tela::PinnedUploader::k_default_slot_bytes;
   const std::size_t len = ref.size() - off;
   require(len > chunk, "fixture must cross a staging slot");
   auto file = std::make_shared<os::MappedFile>(path);
-  auto stream = h3::gpu::Stream::create();
-  h3::Heap heap;
+  auto stream = tela::gpu::Stream::create();
+  tela::Heap heap;
   void* restored = heap.alloc_unmapped(len, 256, file, off);
   auto* up = heap.stream_uploader();
-  const h3::Pieces pieces{{heap.host_copies(0, len)}, len};
-  h3::Arena dev;
+  const tela::Pieces pieces{{heap.host_copies(0, len)}, len};
+  tela::Arena dev;
   dev.resize(len);
-  const auto baseline = h3::Pinned::total_pinned_bytes();
+  const auto baseline = tela::Pinned::total_pinned_bytes();
   EnvRestore limit("H3_HOST_PIN_LIMIT_MB");
   os::set_env("H3_HOST_PIN_LIMIT_MB", "256");
   auto prime = [&] { up->upload_streamed(dev.at(0), {file->data() + off, 0, 1, file.get()}, stream.get()); };
   prime();
   if (!up->ready()) throw check::Skip{"two pinned staging slots unavailable"};
-  const auto pins = h3::Pinned::total_pinned_bytes();
-  require(pins - baseline == 2 * (chunk + 2 * h3::PinnedUploader::k_direct_align_bytes), "two pinned slots required");
+  const auto pins = tela::Pinned::total_pinned_bytes();
+  require(pins - baseline == 2 * (chunk + 2 * tela::PinnedUploader::k_direct_align_bytes), "two pinned slots required");
   constexpr std::uint8_t sentinel = 0xd3;
   CUDA_CHECK(cudaMemsetAsync(dev.at(0), sentinel, len, stream.get()));
   std::vector<std::uint8_t> back(len);
@@ -236,7 +236,7 @@ void run_partial_upload_retry(const fs::path& path, const std::vector<std::uint8
   };
 
   auto lease_and_read = [&] {
-    h3::Ring ring(pieces, 1, static_cast<std::byte*>(dev.at(0)), stream.get(), up);
+    tela::Ring ring(pieces, 1, static_cast<std::byte*>(dev.at(0)), stream.get(), up);
     auto lease = ring.lease(0);
     download(lease.ptr);
   };
@@ -255,24 +255,24 @@ void run_partial_upload_retry(const fs::path& path, const std::vector<std::uint8
   require(std::memcmp(back.data(), ref.data() + off, chunk) == 0, "first DMA missing on failed lease");
   require(std::all_of(back.begin() + chunk, back.end(), [](auto b) { return b == sentinel; }),
           "failed second chunk changed the device slot");
-  const auto after_ring = h3::Pinned::total_pinned_bytes();
+  const auto after_ring = tela::Pinned::total_pinned_bytes();
 
   prime();
-  require(up->ready() && h3::Pinned::total_pinned_bytes() == pins, "restore test needs pinned staging");
-  const auto restore_error = check::error_of([&] { heap.set_resident(len, stream.get(), h3::HostPin::unpinned); });
+  require(up->ready() && tela::Pinned::total_pinned_bytes() == pins, "restore test needs pinned staging");
+  const auto restore_error = check::error_of([&] { heap.set_resident(len, stream.get(), tela::HostPin::unpinned); });
   require(restore_error == ring_error && heap.mapped() == 0, "restore must roll back and propagate the read failure");
-  const auto after_restore = h3::Pinned::total_pinned_bytes();
+  const auto after_restore = tela::Pinned::total_pinned_bytes();
   require(UnlockFileEx(raw, 0, 1, 0, &lock), "unlock second chunk");
 
   lease_and_read();
   require(std::memcmp(back.data(), ref.data() + off, len) == 0, "retry returned different bytes");
-  heap.set_resident(len, stream.get(), h3::HostPin::unpinned);
+  heap.set_resident(len, stream.get(), tela::HostPin::unpinned);
   download(restored);
   require(std::memcmp(back.data(), ref.data() + off, len) == 0, "restore retry returned different bytes");
   std::printf("partial DMA: %zu bytes copied, %zu sentinel; pins baseline=%zu ready=%zu ring_failure=%zu restore_failure=%zu retries=%zu bytes each\n",
               chunk, len - chunk, baseline, pins, after_ring, after_restore, len);
   require(after_ring == baseline && after_restore == baseline, "failed borrowed uploads retained staging pins");
-  require(h3::Pinned::total_pinned_bytes() == baseline, "unpinned restore retry retained staging pins");
+  require(tela::Pinned::total_pinned_bytes() == baseline, "unpinned restore retry retained staging pins");
 }
 
 void run_cached_retry(const fs::path& path, const std::vector<std::uint8_t>& ref) {
@@ -291,13 +291,13 @@ void run_cached_retry(const fs::path& path, const std::vector<std::uint8_t>& ref
 
   EnvRestore guard("H3_HOST_RAM_MB");
   os::set_env("H3_HOST_RAM_MB", "1");
-  h3::PinnedUploader up("test_streamed_pageable");
-  auto stream = h3::gpu::Stream::create();
+  tela::PinnedUploader up("test_streamed_pageable");
+  auto stream = tela::gpu::Stream::create();
   constexpr std::size_t off = 137;
-  constexpr std::size_t len = h3::PinnedUploader::k_host_bounce_bytes + 513;
-  h3::Arena dev;
+  constexpr std::size_t len = tela::PinnedUploader::k_host_bounce_bytes + 513;
+  tela::Arena dev;
   dev.resize(len);
-  const auto pinned = h3::Pinned::total_pinned_bytes();
+  const auto pinned = tela::Pinned::total_pinned_bytes();
   auto upload = [&](std::size_t n) {
     up.upload_streamed(dev.at(0), {file.data() + off, 0, n, &file}, stream.get());
   };
@@ -323,7 +323,7 @@ void run_cached_retry(const fs::path& path, const std::vector<std::uint8_t>& ref
     CUDA_CHECK(cudaMemcpyAsync(back.data(), dev.at(0), len, cudaMemcpyDeviceToHost, stream.get()));
     CUDA_CHECK(cudaStreamSynchronize(stream.get()));
     require(std::memcmp(back.data(), ref.data() + off, len) == 0, "pageable chunk retry read wrong file or offset");
-    require(!up.ready() && h3::Pinned::total_pinned_bytes() == pinned, "pageable retry acquired locked pages");
+    require(!up.ready() && tela::Pinned::total_pinned_bytes() == pinned, "pageable retry acquired locked pages");
     up.release_staging();
   }
 }
@@ -332,10 +332,10 @@ void run_cached_retry(const fs::path& path, const std::vector<std::uint8_t>& ref
 void run_download_roundtrip(const std::vector<std::uint8_t>& ref) {
   constexpr std::size_t k_slot_bytes = std::size_t(4) << 20;
   constexpr std::size_t k_bytes = (std::size_t(9) << 20) + 321;
-  h3::PinnedUploader up("test_core_io_download", k_slot_bytes, 4);
-  h3::Arena dev;
+  tela::PinnedUploader up("test_core_io_download", k_slot_bytes, 4);
+  tela::Arena dev;
   dev.resize(k_bytes);
-  h3::gpu::Stream stream = h3::gpu::Stream::create(true);
+  tela::gpu::Stream stream = tela::gpu::Stream::create(true);
   up.upload(dev.at(0), ref.data(), k_bytes, stream.get());
   std::vector<std::uint8_t> back(k_bytes, 0);
   up.download(back.data(), dev.at(0), k_bytes, stream.get());

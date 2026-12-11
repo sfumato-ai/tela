@@ -11,7 +11,7 @@
 #include <memory>
 #include <vector>
 
-namespace h3::plan {
+namespace tela::plan {
 
 std::size_t host_pin_budget_bytes(std::size_t current_owned_bytes) noexcept;
 void rel_l1_accum_gpu(const float* curr, const float* prev, std::size_t count, double* out_pair, cudaStream_t stream);

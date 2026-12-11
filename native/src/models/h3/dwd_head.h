@@ -10,7 +10,7 @@
 #include <memory>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 
 struct DwdOutput {
   std::vector<std::uint8_t> frames;

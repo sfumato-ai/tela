@@ -17,7 +17,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace h3::models::relayvsr {
+namespace tela::models::relayvsr {
 
 struct FlashBlockWeights {
   const __nv_bfloat16* attn_norm = nullptr;

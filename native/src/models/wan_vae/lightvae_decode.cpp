@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::wan_vae {
+namespace tela::wan_vae {
 namespace {
 
 constexpr int k_light_tile_px = 1024;
@@ -117,9 +117,9 @@ void run_decoder_step(nn::Ctx& c, const Config& cfg, const detail::DecoderWeight
 void decode_impl(nn::Ctx& c, const Config& cfg, const detail::DecoderWeights& w, int device, const float* latent_cthw,
                  int lat_t, int lat_h, int lat_w, float* rgb_tchw, StreamState* state, bool force_non_first_measure,
                  int tile_px, cudaStream_t stream) {
-  H3_CHECK(lat_t > 0 && lat_h > 0 && lat_w > 0, "wan_vae::Decoder: invalid latent dimensions");
+  TELA_CHECK(lat_t > 0 && lat_h > 0 && lat_w > 0, "wan_vae::Decoder: invalid latent dimensions");
   if (!c.is_measuring()) {
-    H3_CHECK(latent_cthw != nullptr && rgb_tchw != nullptr, "wan_vae::Decoder: null I/O buffer");
+    TELA_CHECK(latent_cthw != nullptr && rgb_tchw != nullptr, "wan_vae::Decoder: null I/O buffer");
   }
 
   const int full_h = lat_h * k_spatial_ratio;
@@ -238,7 +238,7 @@ int Decoder::output_frames(int lat_t, const StreamState* state) noexcept {
 }
 
 std::size_t Decoder::scratch_bytes(int lat_t, int lat_h, int lat_w, bool has_external_state, int tile_px) const {
-  H3_CHECK(is_loaded(), "wan_vae::Decoder: weights not loaded");
+  TELA_CHECK(is_loaded(), "wan_vae::Decoder: weights not loaded");
   nn::Ctx m = nn::Ctx::measure();
   StreamState dummy;
   decode_impl(m, impl_->cfg, impl_->w, impl_->device, nullptr, lat_t, lat_h, lat_w, nullptr,
@@ -248,7 +248,7 @@ std::size_t Decoder::scratch_bytes(int lat_t, int lat_h, int lat_w, bool has_ext
 
 void Decoder::decode(nn::Ctx& c, const float* latent_cthw, int lat_t, int lat_h, int lat_w, float* rgb_tchw,
                      StreamState* state, cudaStream_t stream, int tile_px) const {
-  H3_CHECK(is_loaded(), "wan_vae::Decoder: weights not loaded");
+  TELA_CHECK(is_loaded(), "wan_vae::Decoder: weights not loaded");
   gpu::DeviceGuard dg(impl_->device);
   const cudaStream_t s = stream ? stream : c.stream;
   decode_impl(c, impl_->cfg, impl_->w, impl_->device, latent_cthw, lat_t, lat_h, lat_w, rgb_tchw, state, false, tile_px,

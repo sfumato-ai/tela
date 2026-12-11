@@ -31,7 +31,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 
 inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidden};
 

@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <vector>
 
-namespace h3::test_oracle {
+namespace tela::test_oracle {
 
 inline double silu_f64(double v) noexcept { return v / (1.0 + std::exp(-v)); }
 

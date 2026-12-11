@@ -32,7 +32,7 @@ namespace {
 
 namespace fs = std::filesystem;
 using check::require;
-using namespace h3;
+using namespace tela;
 
 struct Metrics {
   double max_abs = 0.0;

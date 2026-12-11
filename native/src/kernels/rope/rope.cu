@@ -9,7 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::kernels::rope {
+namespace tela::kernels::rope {
 namespace {
 
 constexpr int k_block_threads = 256;
@@ -65,30 +65,30 @@ neox_rope_bf16_kernel(__nv_bfloat16* q, __nv_bfloat16* k, int q_heads,
 }  // namespace
 
 void apply_neox(const Args& args, cudaStream_t stream) {
-  H3_CHECK(args.tokens >= 0, "rope::apply_neox: negative tokens");
+  TELA_CHECK(args.tokens >= 0, "rope::apply_neox: negative tokens");
   if (args.tokens == 0) return;
   const int head_dim = args.params.head_dim;
   const int rotary_dim = args.params.rotary_dim > 0 ? args.params.rotary_dim : head_dim;
-  H3_CHECK(head_dim > 0 && rotary_dim > 0 && rotary_dim <= head_dim && (rotary_dim % 2 == 0),
+  TELA_CHECK(head_dim > 0 && rotary_dim > 0 && rotary_dim <= head_dim && (rotary_dim % 2 == 0),
            "rope::apply_neox: invalid head_dim or rotary_dim");
-  H3_CHECK(args.params.theta > 1.0f && std::isfinite(args.params.theta) &&
+  TELA_CHECK(args.params.theta > 1.0f && std::isfinite(args.params.theta) &&
                args.params.scale > 0.0f && std::isfinite(args.params.scale),
            "rope::apply_neox: invalid theta or scale");
-  H3_CHECK(args.params.yarn_attn_scale > 0.0f && std::isfinite(args.params.yarn_attn_scale),
+  TELA_CHECK(args.params.yarn_attn_scale > 0.0f && std::isfinite(args.params.yarn_attn_scale),
            "rope::apply_neox: invalid yarn_attn_scale");
-  H3_CHECK(args.params.yarn_beta_fast > 0.0f && std::isfinite(args.params.yarn_beta_fast) &&
+  TELA_CHECK(args.params.yarn_beta_fast > 0.0f && std::isfinite(args.params.yarn_beta_fast) &&
                args.params.yarn_beta_slow > 0.0f && std::isfinite(args.params.yarn_beta_slow),
            "rope::apply_neox: invalid yarn_beta_fast or yarn_beta_slow");
-  H3_CHECK(args.pos_stride >= 0, "rope::apply_neox: negative pos_stride");
-  H3_CHECK(args.q != nullptr && args.q_heads > 0, "rope::apply_neox: invalid q");
+  TELA_CHECK(args.pos_stride >= 0, "rope::apply_neox: negative pos_stride");
+  TELA_CHECK(args.q != nullptr && args.q_heads > 0, "rope::apply_neox: invalid q");
   const int active_kv_heads = args.k != nullptr ? args.kv_heads : 0;
-  H3_CHECK(args.k == nullptr || active_kv_heads > 0, "rope::apply_neox: invalid kv_heads");
+  TELA_CHECK(args.k == nullptr || active_kv_heads > 0, "rope::apply_neox: invalid kv_heads");
 
   const int min_q_stride = args.q_heads * head_dim;
   const int min_k_stride = active_kv_heads * head_dim;
-  H3_CHECK(args.q_row_stride == 0 || args.q_row_stride >= min_q_stride,
+  TELA_CHECK(args.q_row_stride == 0 || args.q_row_stride >= min_q_stride,
            "rope::apply_neox: q_row_stride negative or smaller than q_heads * head_dim");
-  H3_CHECK(args.k == nullptr || args.k_row_stride == 0 || args.k_row_stride >= min_k_stride,
+  TELA_CHECK(args.k == nullptr || args.k_row_stride == 0 || args.k_row_stride >= min_k_stride,
            "rope::apply_neox: k_row_stride negative or smaller than kv_heads * head_dim");
 
   const int half_dim = rotary_dim / 2;
@@ -120,10 +120,10 @@ void apply_neox(const Args& args, cudaStream_t stream) {
     yarn_inv_span = static_cast<float>(1.0 / span);
   }
 
-  const std::size_t blocks_y = h3::div_up(
+  const std::size_t blocks_y = tela::div_up(
       static_cast<std::size_t>(total_heads) * static_cast<std::size_t>(half_dim),
       static_cast<std::size_t>(k_block_threads));
-  H3_CHECK(blocks_y <= 65535u, "rope::apply_neox: grid.y exceeds 65535");
+  TELA_CHECK(blocks_y <= 65535u, "rope::apply_neox: grid.y exceeds 65535");
   const dim3 grid(static_cast<unsigned>(args.tokens), static_cast<unsigned>(blocks_y));
   neox_rope_bf16_kernel<<<grid, k_block_threads, 0, stream>>>(
       args.q, args.k, args.q_heads, total_heads, head_dim, half_dim, q_stride, k_stride,
@@ -132,4 +132,4 @@ void apply_neox(const Args& args, cudaStream_t stream) {
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace h3::kernels::rope
+}  // namespace tela::kernels::rope

@@ -10,7 +10,7 @@
 #include "core/check.h"
 #include "core/math.h"
 
-namespace h3 {
+namespace tela {
 namespace {
 
 bool is_overlapping(const Slot& a, const Slot& b) { return a.first <= b.last && b.first <= a.last; }

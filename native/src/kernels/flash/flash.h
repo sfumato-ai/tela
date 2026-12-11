@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::flash {
+namespace tela::flash {
 
 enum class Mask : std::uint8_t {
   causal,

@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::model {
+namespace tela::model {
 namespace {
 
 constexpr int k_threads = 256;

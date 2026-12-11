@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::models::seedvr2::vae_ops {
+namespace tela::models::seedvr2::vae_ops {
 
 void rgb_u8_to_bf16_pad(const std::uint8_t* rgb_u8, __nv_bfloat16* out_bf16, int t_in, int h_in, int w_in, int t_pad,
                         int h_pad, int w_pad, cudaStream_t stream);

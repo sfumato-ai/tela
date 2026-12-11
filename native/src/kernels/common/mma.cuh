@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-namespace h3::kernels {
+namespace tela::kernels {
 
 __device__ __forceinline__ uint32_t smem_addr(const void* ptr) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
@@ -111,4 +111,4 @@ __device__ __forceinline__ int swizzle_chunk(int row, int chunk) {
   return row * (k_chunks * 8) + ((chunk ^ (row & 7)) << 3);
 }
 
-}  // namespace h3::kernels
+}  // namespace tela::kernels

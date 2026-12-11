@@ -15,7 +15,7 @@
 #include <mutex>
 #include <random>
 
-namespace h3::cli {
+namespace tela::cli {
 namespace {
 
 namespace fs = std::filesystem;
@@ -189,11 +189,11 @@ void normalize_prompt_file_bytes(std::string& text, const fs::path& file) {
 
 namespace base64 {
 
-std::string encode(std::string_view input) { return h3::base64::encode(input); }
+std::string encode(std::string_view input) { return tela::base64::encode(input); }
 
 std::string decode(std::string_view input) {
   try {
-    return h3::base64::decode_string(input);
+    return tela::base64::decode_string(input);
   } catch (const std::runtime_error& e) {
     throw BadRequest(e.what());
   }
@@ -461,13 +461,13 @@ bool serves_preloaded_codecs(const std::vector<std::string>& engine_options) {
   return true;
 }
 
-void write_output_media(const h3_outputs& outputs, const fs::path& path, const engine::VideoEncodeOptions& encode, double fps) {
+void write_output_media(const tela_outputs& outputs, const fs::path& path, const engine::VideoEncodeOptions& encode, double fps) {
   if (is_image_output_ext(path)) engine::write_image(outputs, path);
   else engine::write_clip(outputs, path, encode, fps);
 }
 
-std::vector<h3_picture> make_sheet_views(const std::vector<engine::Picture>& sheets, const std::vector<SheetRef>& refs) {
-  std::vector<h3_picture> views;
+std::vector<tela_picture> make_sheet_views(const std::vector<engine::Picture>& sheets, const std::vector<SheetRef>& refs) {
+  std::vector<tela_picture> views;
   views.reserve(sheets.size());
   for (std::size_t i = 0; i < sheets.size(); ++i) {
     const double mp = i < refs.size() && refs[i].short_edge > 0
@@ -479,8 +479,8 @@ std::vector<h3_picture> make_sheet_views(const std::vector<engine::Picture>& she
   return views;
 }
 
-std::vector<h3_video> make_guide_views(const std::vector<engine::Clip>& clips, const std::vector<GuideRef>& refs) {
-  std::vector<h3_video> views;
+std::vector<tela_video> make_guide_views(const std::vector<engine::Clip>& clips, const std::vector<GuideRef>& refs) {
+  std::vector<tela_video> views;
   views.reserve(clips.size());
   for (std::size_t i = 0; i < clips.size(); ++i)
     views.push_back({clips[i].frames.data(), clips[i].count, clips[i].width, clips[i].height, float(clips[i].fps),
@@ -490,18 +490,18 @@ std::vector<h3_video> make_guide_views(const std::vector<engine::Clip>& clips, c
   return views;
 }
 
-std::vector<h3_audio_ref> make_audio_views(const std::vector<engine::Pcm>& sounds) {
-  std::vector<h3_audio_ref> views;
+std::vector<tela_audio_ref> make_audio_views(const std::vector<engine::Pcm>& sounds) {
+  std::vector<tela_audio_ref> views;
   views.reserve(sounds.size());
   for (const engine::Pcm& s : sounds)
     views.push_back({s.samples.empty() ? nullptr : s.samples.data(), s.count, s.rate, s.samples.empty() ? 0 : 2});
   return views;
 }
 
-h3_inputs build_inputs(const std::vector<h3_video>& guides, const std::vector<h3_picture>& sheets,
-                       const std::vector<h3_audio_ref>& audios, const std::string& prompt, int width, int height,
+tela_inputs build_inputs(const std::vector<tela_video>& guides, const std::vector<tela_picture>& sheets,
+                       const std::vector<tela_audio_ref>& audios, const std::string& prompt, int width, int height,
                        int frames, std::uint64_t seed, const std::string& prompt_neg, float cfg_scale) {
-  h3_inputs in{};
+  tela_inputs in{};
   if (!guides.empty()) {
     in.guide = guides[0].rgb, in.guide_frames = guides[0].frames, in.guide_width = guides[0].width;
     in.guide_height = guides[0].height, in.guide_fps = guides[0].fps;

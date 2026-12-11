@@ -8,7 +8,7 @@
 #include <string_view>
 #include <utility>
 
-namespace h3::attn {
+namespace tela::attn {
 
 inline constexpr int tile = 64;
 

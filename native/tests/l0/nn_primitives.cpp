@@ -29,7 +29,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::require;
 using test_gpu::DeviceBuf;
 using test_gpu::Int4DeviceWeight;

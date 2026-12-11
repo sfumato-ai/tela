@@ -6,7 +6,7 @@
 
 #include <cstddef>
 
-namespace h3::vae {
+namespace tela::vae {
 namespace {
 
 __device__ __forceinline__ void rotate_group_256(float (&x)[8]) {

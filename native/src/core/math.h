@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace h3 {
+namespace tela {
 
 constexpr bool is_pow2(std::size_t value) noexcept { return value != 0 && (value & (value - 1)) == 0; }
 

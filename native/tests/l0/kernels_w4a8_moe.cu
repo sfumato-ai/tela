@@ -18,7 +18,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::error_of;
 using check::require;
 using test_gpu::DeviceBuf;
@@ -71,7 +71,7 @@ HostSignMagWeight make_signmag_weight(Rng& rng, int rows, int cols, int num_rank
   HostSignMagWeight w;
   w.rows = rows;
   w.cols = cols;
-  w.padded_cols = h3::round_up(cols, 128);
+  w.padded_cols = tela::round_up(cols, 128);
   w.num_ranks = num_ranks;
   w.row_sharded = row_sharded;
 
@@ -271,13 +271,13 @@ void ref_topk_cpu(const std::vector<float>& logits, const std::vector<float>& bi
   }
 }
 
-std::pair<int, double> verify_route_and_combine(Rng& rng, const h3::kernels::moe::RouteWork& work,
-                                                const h3::kernels::moe::Shape& shape, int tokens,
+std::pair<int, double> verify_route_and_combine(Rng& rng, const tela::kernels::moe::RouteWork& work,
+                                                const tela::kernels::moe::Shape& shape, int tokens,
                                                 const std::vector<std::int32_t>& got_idx,
                                                 const std::vector<std::int32_t>& ref_counts,
                                                 const std::vector<float>& got_wts, const float* d_wts_ptr,
                                                 const char* tag) {
-  namespace moe = h3::kernels::moe;
+  namespace moe = tela::kernels::moe;
   const int experts = shape.experts, top_k = shape.top_k, hidden = shape.hidden;
   const auto route_counts = test_gpu::download_vec<std::int32_t>(work.counts, static_cast<std::size_t>(experts));
   require(route_counts == ref_counts, std::string(tag) + ": route counts mismatch");
@@ -326,7 +326,7 @@ std::pair<int, double> verify_route_and_combine(Rng& rng, const h3::kernels::moe
 }
 
 void test_moe_topk_route_combine(Rng& rng) {
-  namespace moe = h3::kernels::moe;
+  namespace moe = tela::kernels::moe;
   const int experts = 256, top_k = 8, hidden = 512;
   for (int tokens : {1, 37, 576}) {
     const moe::Shape shape{hidden, 256, experts, top_k, moe::Format::w4a8_signmag, moe::ActKind::gelu_exact};
@@ -367,7 +367,7 @@ void test_moe_topk_route_combine(Rng& rng) {
 }
 
 void test_moe_generic_scatter_and_nan_topk(Rng& rng) {
-  namespace moe = h3::kernels::moe;
+  namespace moe = tela::kernels::moe;
   {
     const int experts = 1152, top_k = 4, tokens = 129, hidden = 256;
     const moe::Shape shape{hidden, 128, experts, top_k, moe::Format::w4a8_signmag, moe::ActKind::gelu_exact};
@@ -439,7 +439,7 @@ void test_moe_generic_scatter_and_nan_topk(Rng& rng) {
 
 void run_moe_w4a8_case(Rng& rng, int tokens, int experts, int hidden, int inter_per_rank, int num_ranks,
                        const std::vector<int>& sample_tokens) {
-  namespace moe = h3::kernels::moe;
+  namespace moe = tela::kernels::moe;
   const int top_k = 8;
   const int inter = num_ranks * inter_per_rank;
   const moe::Shape shape{hidden, inter, experts, top_k, moe::Format::w4a8_signmag, moe::ActKind::gelu_exact};
@@ -549,7 +549,7 @@ void run_moe_w4a8_case(Rng& rng, int tokens, int experts, int hidden, int inter_
 }
 
 void test_moe_bf16_gelu(Rng& rng) {
-  namespace moe = h3::kernels::moe;
+  namespace moe = tela::kernels::moe;
   const int tokens = 41, experts = 32, top_k = 8, hidden = 512, inter = 256;
   const moe::Shape shape{hidden, inter, experts, top_k, moe::Format::bf16, moe::ActKind::gelu_exact};
   const auto h_logits = test_gpu::rand_f32_g4(rng, sz(tokens, experts), 2.0);

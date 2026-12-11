@@ -14,8 +14,8 @@
 
 namespace {
 
-using namespace h3;
-using namespace h3::text_encoder;
+using namespace tela;
+using namespace tela::text_encoder;
 
 struct Frames {
   std::vector<std::vector<std::uint8_t>> rgb;

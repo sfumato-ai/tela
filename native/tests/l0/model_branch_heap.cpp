@@ -20,7 +20,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::require;
 namespace fs = std::filesystem;
 

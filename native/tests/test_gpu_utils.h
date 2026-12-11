@@ -48,7 +48,7 @@ struct VramScope {
   bool discrete = false;
   std::size_t pins0 = 0, free0 = 0;
 
-  VramScope() : pins0(h3::Pinned::total_pinned_bytes()) {
+  VramScope() : pins0(tela::Pinned::total_pinned_bytes()) {
     int dev = 0, integrated = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
@@ -58,7 +58,7 @@ struct VramScope {
   }
 
   void check_clean(const char* label) const {
-    check::require(h3::Pinned::total_pinned_bytes() == pins0, std::string(label) + ": pinned bytes leaked");
+    check::require(tela::Pinned::total_pinned_bytes() == pins0, std::string(label) + ": pinned bytes leaked");
     if (!discrete) return;
     std::size_t free_now = 0, total = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_now, &total));
@@ -133,7 +133,7 @@ template <class Fn>
 inline double bench_ms(Fn&& fn, int warmup = 5, int iters = 20, cudaStream_t stream = 0) {
   for (int i = 0; i < warmup; ++i) fn();
   CUDA_CHECK(cudaStreamSynchronize(stream));
-  const auto t0 = h3::gpu::Event::create(0), t1 = h3::gpu::Event::create(0);
+  const auto t0 = tela::gpu::Event::create(0), t1 = tela::gpu::Event::create(0);
   t0.record(stream);
   for (int i = 0; i < iters; ++i) fn();
   t1.record(stream);
@@ -189,8 +189,8 @@ inline std::vector<__nv_bfloat16> rand_outlier_rows(Rng& rng, int rows, int cols
   return x;
 }
 
-inline std::vector<h3::norm::Range> rand_ranges(Rng& rng, int rows, int tables) {
-  std::vector<h3::norm::Range> out;
+inline std::vector<tela::norm::Range> rand_ranges(Rng& rng, int rows, int tables) {
+  std::vector<tela::norm::Range> out;
   for (int begin = 0; begin < rows;) {
     const int end = std::min(rows, begin + 1 + static_cast<int>(rng.uniform() * static_cast<double>(rows) / 3.0));
     out.push_back({begin, end, static_cast<int>(rng.uniform() * static_cast<double>(tables))});
@@ -351,9 +351,9 @@ inline std::vector<double> gemm_ref_f64(const X* x, const W* w, int m, int n, in
   return out;
 }
 
-inline int find_mod_host(const std::vector<h3::norm::Range>& ranges, int row) {
+inline int find_mod_host(const std::vector<tela::norm::Range>& ranges, int row) {
   int mod = 0;
-  for (const h3::norm::Range& r : ranges)
+  for (const tela::norm::Range& r : ranges)
     if (row >= r.begin && row < r.end) mod = r.mod;
   return mod;
 }
@@ -361,7 +361,7 @@ inline int find_mod_host(const std::vector<h3::norm::Range>& ranges, int row) {
 inline std::vector<float> rmsnorm_adaln_host(const std::vector<__nv_bfloat16>& x_init, int begin, int rows, int cols,
                                              const std::vector<__nv_bfloat16>& w_norm, float eps,
                                              const std::vector<float>& shift_h, const std::vector<float>& scale_h,
-                                             int stride, const std::vector<h3::norm::Range>& ranges,
+                                             int stride, const std::vector<tela::norm::Range>& ranges,
                                              const std::vector<__nv_bfloat16>* y_res = nullptr,
                                              const std::vector<float>* gate_h = nullptr,
                                              std::vector<double>* x_res_ref = nullptr) {
@@ -392,7 +392,7 @@ inline std::vector<float> rmsnorm_adaln_host(const std::vector<__nv_bfloat16>& x
 
 inline std::vector<double> gate_residual_host(const std::vector<__nv_bfloat16>& h_init, const std::vector<double>& y_ref,
                                               const std::vector<float>& table_h, int stride,
-                                              const std::vector<h3::norm::Range>& ranges, int begin, int rows, int cols) {
+                                              const std::vector<tela::norm::Range>& ranges, int begin, int rows, int cols) {
   const std::size_t cs = sz(cols), ss = sz(stride);
   std::vector<double> out(sz(rows) * cs);
   for (int r = 0; r < rows; ++r) {
@@ -410,17 +410,17 @@ struct Int8DeviceWeight {
   DeviceBuf<std::uint8_t> mem;
   DeviceBuf<__nv_bfloat16> bias_dev;
   std::size_t codes_bytes = 0;
-  h3::linear::Weight view{};
+  tela::linear::Weight view{};
 
   Int8DeviceWeight(const std::vector<float>& w_host, int rows, int cols,
                    const std::vector<__nv_bfloat16>& bias_host = {})
-      : mem(h3::linear::weight_bytes(h3::linear::Format::int8, rows, cols)),
+      : mem(tela::linear::weight_bytes(tela::linear::Format::int8, rows, cols)),
         bias_dev(bias_host),
         codes_bytes((sz(rows, cols) + 255u) / 256u * 256u) {
     const DeviceBuf<float> w_fp32(w_host);
     view = {.codes = mem.ptr, .scale = reinterpret_cast<float*>(mem.ptr + codes_bytes),
             .bias = bias_host.empty() ? nullptr : bias_dev.ptr, .rows = rows, .cols = cols};
-    h3::linear::quantize_weight(h3::linear::Format::int8, w_fp32.ptr, std::nullopt, view, 0);
+    tela::linear::quantize_weight(tela::linear::Format::int8, w_fp32.ptr, std::nullopt, view, 0);
   }
 };
 
@@ -450,30 +450,30 @@ inline Int4HostWeight make_int4_weight(Rng& rng, int n, int k, int rank, int grp
 struct Int4DeviceWeight {
   DeviceBuf<std::uint8_t> mem;
   DeviceBuf<__nv_bfloat16> bias_dev;
-  h3::linear::Weight view{};
+  tela::linear::Weight view{};
 
   explicit Int4DeviceWeight(const Int4HostWeight& h)
-      : mem(h3::linear::int4::weight_bytes(h.n, h.k, h.rank, h.grp)), bias_dev(h.bias) {
-    view = h3::linear::int4::place_weight(mem.ptr, h.n, h.k, h.rank, h.grp);
+      : mem(tela::linear::int4::weight_bytes(h.n, h.k, h.rank, h.grp)), bias_dev(h.bias) {
+    view = tela::linear::int4::place_weight(mem.ptr, h.n, h.k, h.rank, h.grp);
     upload_vec(const_cast<void*>(view.codes), h.q_weight);
     if (h.rank > 0) upload_vec(const_cast<__nv_bfloat16*>(view.lora_up), h.lora_up);
     const DeviceBuf<__half> ws_tmp(h.w_scale_nk);
     const DeviceBuf<__nv_bfloat16> ld_tmp(h.lora_down), sm_tmp(h.smooth_scale);
-    h3::linear::int4::prepare_weight(ws_tmp.ptr, h.rank > 0 ? ld_tmp.ptr : nullptr, sm_tmp.ptr, view, 0);
+    tela::linear::int4::prepare_weight(ws_tmp.ptr, h.rank > 0 ? ld_tmp.ptr : nullptr, sm_tmp.ptr, view, 0);
     if (!h.bias.empty()) view.bias = bias_dev.ptr;
     CUDA_CHECK(cudaDeviceSynchronize());
   }
 };
 
-inline std::size_t int4_coded_bytes(h3::linear::Path path, int m, int k, int rank, int grp) {
-  return path == h3::linear::Path::w4a8 ? h3::linear::w4a8::coded_bytes(h3::linear::Input::plain, m, k, rank, grp)
-                                        : h3::linear::int4::coded_bytes(h3::linear::Input::plain, m, k, rank, grp);
+inline std::size_t int4_coded_bytes(tela::linear::Path path, int m, int k, int rank, int grp) {
+  return path == tela::linear::Path::w4a8 ? tela::linear::w4a8::coded_bytes(tela::linear::Input::plain, m, k, rank, grp)
+                                        : tela::linear::int4::coded_bytes(tela::linear::Input::plain, m, k, rank, grp);
 }
 
-inline std::vector<double> oracle_row_int4(const __nv_bfloat16* x_row, const Int4HostWeight& hw, h3::linear::Path path,
+inline std::vector<double> oracle_row_int4(const __nv_bfloat16* x_row, const Int4HostWeight& hw, tela::linear::Path path,
                                            bool break_nibble = false) {
   const int n = hw.n, k = hw.k, rank = hw.rank, grp = hw.grp, groups = k / grp;
-  const bool is_w4a8 = (path == h3::linear::Path::w4a8);
+  const bool is_w4a8 = (path == tela::linear::Path::w4a8);
   std::vector<double> xs(sz(k)), sx(sz(groups)), blk(sz(grp)), t(sz(rank), 0.0), out(sz(n), 0.0);
   std::vector<int> qx(sz(k));
   for (int c = 0; c < k; ++c) xs[sz(c)] = scalar_f64(x_row[c]) / scalar_f64(hw.smooth_scale[sz(c)]);
@@ -518,17 +518,17 @@ inline std::vector<double> oracle_row_int4(const __nv_bfloat16* x_row, const Int
 }
 
 inline double run_int4_oracle(const Int4HostWeight& hw, const std::vector<__nv_bfloat16>& x_host, int m,
-                              h3::linear::Path path, const std::vector<int>& sample_rows, bool break_lora = false,
+                              tela::linear::Path path, const std::vector<int>& sample_rows, bool break_lora = false,
                               bool break_nibble = false) {
   const Int4DeviceWeight dw(hw);
-  h3::linear::Weight w_run = dw.view;
+  tela::linear::Weight w_run = dw.view;
   if (break_lora) w_run.lora_up = nullptr;
   const DeviceBuf<__nv_bfloat16> x_dev(x_host);
   DeviceBuf<std::uint8_t> coded_mem(int4_coded_bytes(path, m, hw.k, hw.rank, hw.grp));
   DeviceBuf<__nv_bfloat16> y_dev(sz(m, hw.n));
-  const h3::linear::Coded coded = h3::linear::quantize(h3::linear::Format::int4, path, h3::linear::Input::plain,
+  const tela::linear::Coded coded = tela::linear::quantize(tela::linear::Format::int4, path, tela::linear::Input::plain,
                                                        x_dev.ptr, m, hw.k, coded_mem.ptr, 0, &w_run);
-  h3::linear::multiply(h3::linear::Format::int4, path, coded, w_run, y_dev.ptr, 0);
+  tela::linear::multiply(tela::linear::Format::int4, path, coded, w_run, y_dev.ptr, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
   const auto y_host = y_dev.download();
   double worst = 0.0;
@@ -539,34 +539,34 @@ inline double run_int4_oracle(const Int4HostWeight& hw, const std::vector<__nv_b
   return worst;
 }
 
-inline double check_int4_dual_swiglu(Rng& rng, h3::linear::Path path, int m, int n_half, int k, int rank, int grp) {
+inline double check_int4_dual_swiglu(Rng& rng, tela::linear::Path path, int m, int n_half, int k, int rank, int grp) {
   const Int4DeviceWeight dw(make_int4_weight(rng, n_half * 2, k, rank, grp));
   const DeviceBuf<__nv_bfloat16> x_dev(rand_bf16_g4(rng, sz(m, k)));
   DeviceBuf<std::uint8_t> coded_mem(int4_coded_bytes(path, m, k, rank, grp));
-  const h3::linear::Coded coded = h3::linear::quantize(h3::linear::Format::int4, path, h3::linear::Input::plain,
+  const tela::linear::Coded coded = tela::linear::quantize(tela::linear::Format::int4, path, tela::linear::Input::plain,
                                                        x_dev.ptr, m, k, coded_mem.ptr, 0, &dw.view);
   DeviceBuf<__nv_bfloat16> y_full(sz(m, n_half * 2)), y_swi(sz(m, n_half));
-  h3::linear::multiply(h3::linear::Format::int4, path, coded, dw.view, y_full.ptr, 0);
-  h3::linear::multiply_swiglu(h3::linear::Format::int4, path, coded, dw.view, y_swi.ptr, 0);
+  tela::linear::multiply(tela::linear::Format::int4, path, coded, dw.view, y_full.ptr, 0);
+  tela::linear::multiply_swiglu(tela::linear::Format::int4, path, coded, dw.view, y_swi.ptr, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
   return rel_l2(y_swi.download(), swiglu_host(y_full.download().data(), m, n_half));
 }
 
-inline std::size_t check_int4_gate(Rng& rng, h3::linear::Path path, int m, int n, int k, int rank, int grp, int begin) {
+inline std::size_t check_int4_gate(Rng& rng, tela::linear::Path path, int m, int n, int k, int rank, int grp, int begin) {
   const Int4DeviceWeight dw(make_int4_weight(rng, n, k, rank, grp));
   const int total = begin + m;
   const DeviceBuf<__nv_bfloat16> x_dev(rand_bf16_g4(rng, sz(m, k)));
   const auto h_init = rand_bf16_g4(rng, sz(total, n));
   DeviceBuf<__nv_bfloat16> h_ref(h_init), h_fus(h_init), y_tmp(sz(m, n));
   const DeviceBuf<float> g_dev(rand_f32_g4(rng, sz(2, n), 0.5));
-  const DeviceBuf<h3::norm::Range> r_dev(std::vector<h3::norm::Range>{{0, begin + m / 2, 0}, {begin + m / 2, total, 1}});
-  const DeviceBuf<h3::norm::Range> r_ref_dev(std::vector<h3::norm::Range>{{0, m / 2, 0}, {m / 2, m, 1}});
+  const DeviceBuf<tela::norm::Range> r_dev(std::vector<tela::norm::Range>{{0, begin + m / 2, 0}, {begin + m / 2, total, 1}});
+  const DeviceBuf<tela::norm::Range> r_ref_dev(std::vector<tela::norm::Range>{{0, m / 2, 0}, {m / 2, m, 1}});
   DeviceBuf<std::uint8_t> coded_mem(int4_coded_bytes(path, m, k, rank, grp));
-  const h3::linear::Coded coded = h3::linear::quantize(h3::linear::Format::int4, path, h3::linear::Input::plain,
+  const tela::linear::Coded coded = tela::linear::quantize(tela::linear::Format::int4, path, tela::linear::Input::plain,
                                                        x_dev.ptr, m, k, coded_mem.ptr, 0, &dw.view);
-  h3::linear::multiply(h3::linear::Format::int4, path, coded, dw.view, y_tmp.ptr, 0);
-  h3::norm::gate(h_ref.ptr + sz(begin, n), y_tmp.ptr, g_dev.ptr, n, r_ref_dev.ptr, 2, n, 0);
-  h3::linear::multiply_gate(h3::linear::Format::int4, path, coded, dw.view, {h_fus.ptr, g_dev.ptr, n, r_dev.ptr, 2, begin}, 0);
+  tela::linear::multiply(tela::linear::Format::int4, path, coded, dw.view, y_tmp.ptr, 0);
+  tela::norm::gate(h_ref.ptr + sz(begin, n), y_tmp.ptr, g_dev.ptr, n, r_ref_dev.ptr, 2, n, 0);
+  tela::linear::multiply_gate(tela::linear::Format::int4, path, coded, dw.view, {h_fus.ptr, g_dev.ptr, n, r_dev.ptr, 2, begin}, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
   const auto a = h_ref.download(), b = h_fus.download();
   return count_diff_bytes(a.data(), b.data(), a.size() * sizeof(__nv_bfloat16));
@@ -580,7 +580,7 @@ struct Int4NormParity {
   double y_rel = 0.0;
 };
 
-inline Int4NormParity check_int4_quantize_norm(Rng& rng, h3::linear::Path path, int begin, int m, int n, int cols,
+inline Int4NormParity check_int4_quantize_norm(Rng& rng, tela::linear::Path path, int begin, int m, int n, int cols,
                                                int rank, int grp) {
   const Int4DeviceWeight dw(make_int4_weight(rng, n, cols, rank, grp));
   const int total = begin + m;
@@ -588,31 +588,31 @@ inline Int4NormParity check_int4_quantize_norm(Rng& rng, h3::linear::Path path, 
   const auto y_res = rand_bf16_g4(rng, sz(total, cols), 0.5);
   std::vector<__nv_bfloat16> nw(sz(cols));
   for (auto& v : nw) v = __float2bfloat16_rn(static_cast<float>(0.8 + 0.4 * rng.uniform()));
-  const auto ranges = begin == 0 ? std::vector<h3::norm::Range>{{0, total, 0}}
-                                 : std::vector<h3::norm::Range>{{0, begin + m / 2, 0}, {begin + m / 2, total, 1}};
+  const auto ranges = begin == 0 ? std::vector<tela::norm::Range>{{0, total, 0}}
+                                 : std::vector<tela::norm::Range>{{0, begin + m / 2, 0}, {begin + m / 2, total, 1}};
   const int n_tbl = static_cast<int>(ranges.size());
   DeviceBuf<__nv_bfloat16> x1(x_init), x2(x_init), y_d(y_res), nw_d(nw), mod_out(x_init.size()), sm_out(sz(m, cols));
   const DeviceBuf<float> sh_d(rand_f32_g4(rng, sz(n_tbl, cols), 0.1)), sc_d(rand_f32_g4(rng, sz(n_tbl, cols), 0.1));
   const DeviceBuf<float> gt_d(rand_f32_g4(rng, sz(n_tbl, cols), 0.3));
-  const DeviceBuf<h3::norm::Range> r_d(ranges);
+  const DeviceBuf<tela::norm::Range> r_d(ranges);
 
-  h3::norm::gate(x1.ptr, y_d.ptr, gt_d.ptr, cols, r_d.ptr, n_tbl, cols, 0);
-  h3::norm::modulate(x1.ptr, nw_d.ptr, 1e-6f, sh_d.ptr, sc_d.ptr, cols, r_d.ptr, n_tbl, cols, mod_out.ptr, 0);
+  tela::norm::gate(x1.ptr, y_d.ptr, gt_d.ptr, cols, r_d.ptr, n_tbl, cols, 0);
+  tela::norm::modulate(x1.ptr, nw_d.ptr, 1e-6f, sh_d.ptr, sc_d.ptr, cols, r_d.ptr, n_tbl, cols, mod_out.ptr, 0);
   const std::size_t cb = int4_coded_bytes(path, m, cols, rank, grp);
   DeviceBuf<std::uint8_t> mem1(cb), mem2(cb);
-  const h3::linear::Coded c1 = h3::linear::quantize(h3::linear::Format::int4, path, h3::linear::Input::plain,
+  const tela::linear::Coded c1 = tela::linear::quantize(tela::linear::Format::int4, path, tela::linear::Input::plain,
                                                     mod_out.ptr + sz(begin, cols), m, cols, mem1.ptr, 0, &dw.view);
-  const h3::linear::Norm ncfg{nw_d.ptr, 1e-6f, sh_d.ptr, sc_d.ptr, cols, r_d.ptr, n_tbl, h3::linear::Residual{y_d.ptr, gt_d.ptr}};
-  const h3::linear::Coded c2 = h3::linear::quantize_norm(h3::linear::Format::int4, path, ncfg, x2.ptr, begin, m, cols,
+  const tela::linear::Norm ncfg{nw_d.ptr, 1e-6f, sh_d.ptr, sc_d.ptr, cols, r_d.ptr, n_tbl, tela::linear::Residual{y_d.ptr, gt_d.ptr}};
+  const tela::linear::Coded c2 = tela::linear::quantize_norm(tela::linear::Format::int4, path, ncfg, x2.ptr, begin, m, cols,
                                                          mem2.ptr, 0, &dw.view, sm_out.ptr);
   DeviceBuf<__nv_bfloat16> y1(sz(m, n)), y2(sz(m, n));
-  h3::linear::multiply(h3::linear::Format::int4, path, c1, dw.view, y1.ptr, 0);
-  h3::linear::multiply(h3::linear::Format::int4, path, c2, dw.view, y2.ptr, 0);
+  tela::linear::multiply(tela::linear::Format::int4, path, c1, dw.view, y1.ptr, 0);
+  tela::linear::multiply(tela::linear::Format::int4, path, c2, dw.view, y2.ptr, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
 
   Int4NormParity out;
   out.y_rel = rel_l2(y2.download(), y1.download());
-  if (path == h3::linear::Path::base) {
+  if (path == tela::linear::Path::base) {
     out.q_bytes = sz(m, cols / 2);
     const auto q1 = download_vec<std::uint8_t>(c1.codes, out.q_bytes), q2 = download_vec<std::uint8_t>(c2.codes, out.q_bytes);
     for (std::size_t i = 0; i < out.q_bytes; ++i) {
@@ -635,33 +635,33 @@ struct SwiGluQuantParity {
   double y_rel = 0.0;
 };
 
-inline SwiGluQuantParity check_int4_swiglu_quantize(Rng& rng, h3::linear::Path path, int m, int k_fc1, int n_half,
+inline SwiGluQuantParity check_int4_swiglu_quantize(Rng& rng, tela::linear::Path path, int m, int k_fc1, int n_half,
                                                     int n_fc2, int r_fc1, int r_fc2, int grp, bool break_codes = false) {
   const Int4DeviceWeight d_fc1(make_int4_weight(rng, 2 * n_half, k_fc1, r_fc1, grp));
   const Int4DeviceWeight d_fc2(make_int4_weight(rng, n_fc2, n_half, r_fc2, grp));
   const DeviceBuf<__nv_bfloat16> x_dev(rand_bf16_g4(rng, sz(m, k_fc1), 0.4));
   DeviceBuf<std::uint8_t> c1_mem(int4_coded_bytes(path, m, k_fc1, r_fc1, grp));
-  const h3::linear::Coded c1 = h3::linear::quantize(h3::linear::Format::int4, path, h3::linear::Input::plain, x_dev.ptr,
+  const tela::linear::Coded c1 = tela::linear::quantize(tela::linear::Format::int4, path, tela::linear::Input::plain, x_dev.ptr,
                                                     m, k_fc1, c1_mem.ptr, 0, &d_fc1.view);
 
   DeviceBuf<__nv_bfloat16> mid(sz(m, n_half)), y_ref(sz(m, n_fc2)), y_fus(sz(m, n_fc2));
   DeviceBuf<std::uint8_t> c_ref_mem(int4_coded_bytes(path, m, n_half, r_fc2, grp));
   DeviceBuf<std::uint8_t> c_fus_mem(int4_coded_bytes(path, m, n_half, r_fc2, grp));
   DeviceBuf<float> scratch_f32(sz(m, n_half / grp) * sz(r_fc2));
-  h3::linear::multiply_swiglu(h3::linear::Format::int4, path, c1, d_fc1.view, mid.ptr, 0);
-  const h3::linear::Coded c_ref = h3::linear::quantize(h3::linear::Format::int4, path, h3::linear::Input::plain,
+  tela::linear::multiply_swiglu(tela::linear::Format::int4, path, c1, d_fc1.view, mid.ptr, 0);
+  const tela::linear::Coded c_ref = tela::linear::quantize(tela::linear::Format::int4, path, tela::linear::Input::plain,
                                                        mid.ptr, m, n_half, c_ref_mem.ptr, 0, &d_fc2.view);
-  h3::linear::multiply(h3::linear::Format::int4, path, c_ref, d_fc2.view, y_ref.ptr, 0);
+  tela::linear::multiply(tela::linear::Format::int4, path, c_ref, d_fc2.view, y_ref.ptr, 0);
 
-  const h3::linear::Coded c_fus =
-      path == h3::linear::Path::w4a8
-          ? h3::linear::w4a8::multiply_swiglu_quantize(c1, d_fc1.view, d_fc2.view, c_fus_mem.ptr, scratch_f32.ptr, 0)
-          : h3::linear::int4::multiply_swiglu_quantize(c1, d_fc1.view, d_fc2.view, c_fus_mem.ptr, scratch_f32.ptr, 0);
+  const tela::linear::Coded c_fus =
+      path == tela::linear::Path::w4a8
+          ? tela::linear::w4a8::multiply_swiglu_quantize(c1, d_fc1.view, d_fc2.view, c_fus_mem.ptr, scratch_f32.ptr, 0)
+          : tela::linear::int4::multiply_swiglu_quantize(c1, d_fc1.view, d_fc2.view, c_fus_mem.ptr, scratch_f32.ptr, 0);
   if (break_codes) CUDA_CHECK(cudaMemset(const_cast<void*>(c_fus.codes), 0, 64));
-  h3::linear::multiply(h3::linear::Format::int4, path, c_fus, d_fc2.view, y_fus.ptr, 0);
+  tela::linear::multiply(tela::linear::Format::int4, path, c_fus, d_fc2.view, y_fus.ptr, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
 
-  const std::size_t q_bytes = sz(m, path == h3::linear::Path::w4a8 ? n_half : (n_half / 2));
+  const std::size_t q_bytes = sz(m, path == tela::linear::Path::w4a8 ? n_half : (n_half / 2));
   const std::size_t s_elems = sz(n_half / grp, c_ref.scale_stride), t_elems = sz(m, r_fc2);
   return {count_diffs(download_vec<std::uint8_t>(c_ref.codes, q_bytes), download_vec<std::uint8_t>(c_fus.codes, q_bytes)),
           count_diffs(download_vec<std::uint16_t>(c_ref.group_scale, s_elems), download_vec<std::uint16_t>(c_fus.group_scale, s_elems)),

@@ -32,7 +32,7 @@
 #include <unistd.h>
 #endif
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 using check::require;
 
@@ -1018,7 +1018,7 @@ void test_controlnet_http_preflight() {
     if (std::string_view(f.name) == "h3") { h3_fam = &f; break; }
   require(h3_fam != nullptr, "h3 family registered");
 
-  const engine::ModelSpec h3_video{.family = "h3", .supports_video = true, .supports_controlnet = true};
+  const engine::ModelSpec tela_video{.family = "h3", .supports_video = true, .supports_controlnet = true};
   const engine::ModelSpec h3_image{.family = "h3", .supports_video = false, .supports_controlnet = false};
   const auto expect_bad = [&](std::vector<std::string> opts, const engine::ModelSpec& spec, std::string_view needle,
                               const char* label) {
@@ -1033,17 +1033,17 @@ void test_controlnet_http_preflight() {
     require(threw, std::string(label) + ": must reject upfront with BadRequest(400)");
   };
 
-  expect_bad({"controlnet=union.safetensors"}, h3_video, "--control", "controlnet without control on H3 video");
-  expect_bad({"control=depth.mp4"}, h3_video, "--controlnet", "control without controlnet on H3 video");
-  expect_bad({"controlnet=union.safetensors", "control=depth.mp4", "step-cache=tea"}, h3_video, "--step-cache",
+  expect_bad({"controlnet=union.safetensors"}, tela_video, "--control", "controlnet without control on H3 video");
+  expect_bad({"control=depth.mp4"}, tela_video, "--controlnet", "control without controlnet on H3 video");
+  expect_bad({"controlnet=union.safetensors", "control=depth.mp4", "step-cache=tea"}, tela_video, "--step-cache",
              "controlnet + step-cache on H3 video");
-  expect_bad({"controlnet=union.safetensors", "control=depth.mp4", "window-frames=49"}, h3_video, "--window-frames",
+  expect_bad({"controlnet=union.safetensors", "control=depth.mp4", "window-frames=49"}, tela_video, "--window-frames",
              "controlnet + window-frames on H3 video");
   expect_bad({"controlnet=union.safetensors", "control=depth.mp4"}, h3_image, "does not support",
              "controlnet on unsupported image-only H3");
 
   const std::vector<std::string> valid = {"controlnet=union.safetensors:1.0:0.0:1.0", "control=depth.mp4"};
-  cli::preflight_validate_options(valid, h3_fam, &h3_video);
+  cli::preflight_validate_options(valid, h3_fam, &tela_video);
 }
 
 }

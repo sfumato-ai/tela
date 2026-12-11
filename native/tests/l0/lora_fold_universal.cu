@@ -19,7 +19,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::require;
 using lora_oracle::Rng;
 using lora_oracle::StBuilder;

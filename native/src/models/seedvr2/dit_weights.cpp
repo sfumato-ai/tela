@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-namespace h3::models::seedvr2 {
+namespace tela::models::seedvr2 {
 namespace {
 
 constexpr std::size_t k_align = 256;
@@ -190,7 +190,7 @@ std::uint64_t hash_seedvr2_weights(const ArchConfig& arch, std::uintptr_t fixed_
 void SeedVr2Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchConfig& raw_arch,
                       linear::Format target_format, std::size_t vram_budget_bytes,
                       const std::filesystem::path& spill_dir, cudaStream_t stream) {
-  H3_CHECK(st_owner != nullptr, "seedvr2 dit::load: null safetensors owner");
+  TELA_CHECK(st_owner != nullptr, "seedvr2 dit::load: null safetensors owner");
   gpu::DeviceGuard dg(device_);
   release_vram();
   const Safetensors& st = *st_owner;

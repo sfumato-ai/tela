@@ -6,7 +6,7 @@
 #include <span>
 #include <vector>
 
-namespace h3::layout {
+namespace tela::layout {
 
 enum class Kind : std::uint8_t { text, cond, cond_audio, ref_img, ref_audio, audio, video };
 

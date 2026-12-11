@@ -4,7 +4,7 @@
 #include "engine/inpaint.h"
 #include "engine/media.h"
 #include "engine/pipeline.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/config.h"
 #include "models/h3/dit.h"
@@ -25,7 +25,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::engine {
+namespace tela::engine {
 
 inline constexpr int k_max_guides = 16;
 inline constexpr int k_max_audio_refs = 16;
@@ -76,9 +76,9 @@ struct Keyframe {
   int t = 1, h = 0, w = 0;
 };
 struct KeyframeInputs {
-  h3_picture first{};
-  h3_picture last{};
-  std::vector<h3_picture> pinned;
+  tela_picture first{};
+  tela_picture last{};
+  std::vector<tela_picture> pinned;
 
   bool has_first() const { return first.rgb != nullptr || first.width > 0 || first.height > 0; }
   bool has_last() const { return last.rgb != nullptr || last.width > 0 || last.height > 0; }
@@ -221,16 +221,16 @@ struct Geometry {
   }
 };
 
-std::vector<h3_picture> input_sheets(const h3_inputs& inputs);
-std::vector<h3_video> input_guides(const h3_inputs& inputs, AudioMode audio_mode = AudioMode::forced);
-std::vector<h3_audio_ref> input_audios(const h3_inputs& inputs);
-std::vector<h3_audio_ref> standalone_audios(const h3_inputs& inputs, AudioMode audio_mode = AudioMode::forced);
-h3_audio_ref forced_audio_source(const h3_inputs& inputs, AudioMode audio_mode = AudioMode::forced);
-void resolve_render_audio(h3_inputs& eff, PackSettings& pack, bool has_explicit_audio_mode,
+std::vector<tela_picture> input_sheets(const tela_inputs& inputs);
+std::vector<tela_video> input_guides(const tela_inputs& inputs, AudioMode audio_mode = AudioMode::forced);
+std::vector<tela_audio_ref> input_audios(const tela_inputs& inputs);
+std::vector<tela_audio_ref> standalone_audios(const tela_inputs& inputs, AudioMode audio_mode = AudioMode::forced);
+tela_audio_ref forced_audio_source(const tela_inputs& inputs, AudioMode audio_mode = AudioMode::forced);
+void resolve_render_audio(tela_inputs& eff, PackSettings& pack, bool has_explicit_audio_mode,
                           std::vector<float>& canvas_audio_buf, inpaint::CanvasMedia& canvas, int canvas_frames,
                           bool has_canvas_audio_latent = false);
 
-Geometry geometry(const h3_inputs& inputs, const PackSettings& settings, const KeyframeInputs* keyframes = nullptr);
+Geometry geometry(const tela_inputs& inputs, const PackSettings& settings, const KeyframeInputs* keyframes = nullptr);
 
 std::pair<int, int> size_short_edge(int width, int height, int low, int high);
 
@@ -313,24 +313,24 @@ class Codecs {
   bool should_overlap_encode() const;
   void set_encode_overlap(bool active) noexcept;
 
-  GazeSet gaze(const h3_inputs& inputs, const Geometry& geometry, const CodecOpsdSettings& settings) const;
+  GazeSet gaze(const tela_inputs& inputs, const Geometry& geometry, const CodecOpsdSettings& settings) const;
 
-  void start_prep(const h3_inputs& inputs, const Geometry& geometry, bool need_guide, bool need_sound);
+  void start_prep(const tela_inputs& inputs, const Geometry& geometry, bool need_guide, bool need_sound);
   void clear_prep();
   void finish_encode();
   void finish_decode();
-  Prompt encode_prompt(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream,
+  Prompt encode_prompt(const tela_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream,
                        bool use_prefix_cache = true, const GazeSet* gazes = nullptr, bool capture_saliency = false,
                        std::string_view picture_label = "<Picture %d>: ",
                        const KeyframeInputs* keyframes = nullptr, int window_index = -1);
-  std::vector<Sheet> encode_sheets(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
+  std::vector<Sheet> encode_sheets(const tela_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   std::vector<Keyframe> encode_keyframes(const KeyframeInputs& keyframes, const Geometry& geometry, Arena& arena,
                                          cudaStream_t stream);
-  std::vector<Guide> encode_guides(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
+  std::vector<Guide> encode_guides(const tela_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   std::vector<float> encode_canvas(const std::uint8_t* rgb, int frames, int height, int width, Arena& arena,
                                    cudaStream_t stream);
   std::size_t canvas_encode_scratch_bytes(int frames, int height, int width) const;
-  Sound encode_sound(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
+  Sound encode_sound(const tela_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   std::pair<std::vector<float>, int> encode_audio_ref(const float* pcm, int samples, int channels, int rate,
                                                       Arena& arena, cudaStream_t stream);
 
@@ -339,7 +339,7 @@ class Codecs {
   [[nodiscard]] PrefetchGuard prefetch(std::span<const Stage> stages, int threads = 4) const;
   std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced,
                                    AudioWindow audio_window = {}) const;
-  Decoded decode(const model::Result& result, const model::Request& request, const h3_inputs& inputs,
+  Decoded decode(const model::Result& result, const model::Request& request, const tela_inputs& inputs,
                  const Geometry& geometry, Arena& arena, cudaStream_t stream,
                  AudioMode audio_mode = AudioMode::forced, AudioWindow audio_window = {}) const;
 
@@ -349,9 +349,9 @@ class Codecs {
   std::unique_ptr<Impl> impl_;
 };
 
-void splice_audio_window(std::vector<float>& decoded_stereo, int decoded_rate, const h3_audio_ref& src,
+void splice_audio_window(std::vector<float>& decoded_stereo, int decoded_rate, const tela_audio_ref& src,
                          int src_cut_samples, AudioWindow window);
 
-model::Request pack(const Encoded& encoded, const h3_inputs& inputs, const PackSettings& settings);
+model::Request pack(const Encoded& encoded, const tela_inputs& inputs, const PackSettings& settings);
 
 }

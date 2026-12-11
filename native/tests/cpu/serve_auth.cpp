@@ -18,11 +18,11 @@ namespace {
 
 namespace fs = std::filesystem;
 using check::require;
-namespace auth = h3::cli::auth;
+namespace auth = tela::cli::auth;
 
 void write_bytes(const fs::path& p, std::string_view data) {
   if (p.has_parent_path()) fs::create_directories(p.parent_path());
-  std::FILE* fp = h3::os::open_file_write(p);
+  std::FILE* fp = tela::os::open_file_write(p);
   require(fp != nullptr, "open_file_write failed for " + p.string());
   const bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), fp) == data.size();
   const int rc = std::fclose(fp);
@@ -40,7 +40,7 @@ std::pair<int, std::string> run_tela(const fs::path& bin, const std::vector<std:
   argv.reserve(args.size() + 1);
   argv.push_back(bin.string());
   argv.insert(argv.end(), args.begin(), args.end());
-  h3::os::Process proc(argv, false, true, true);
+  tela::os::Process proc(argv, false, true, true);
   const std::vector<std::uint8_t> raw = proc.read_all();
   const int code = proc.finish();
   return {code, std::string(raw.begin(), raw.end())};
@@ -175,38 +175,38 @@ void test_resolve_key_and_cli_validation() {
 
   {
     check::EnvGuard clear_key("TELA_API_KEY", "");
-    require(h3::cli::parse_serve_args({}).api_key.empty(), "parse_serve_args default empty");
-    require(h3::cli::parse_serve_args({"--api-key", "k1"}).api_key == "k1", "parse_serve_args --api-key");
-    require(h3::cli::parse_serve_args({"--api-key-file", ok_file.string()}).api_key == "file-secret-42",
+    require(tela::cli::parse_serve_args({}).api_key.empty(), "parse_serve_args default empty");
+    require(tela::cli::parse_serve_args({"--api-key", "k1"}).api_key == "k1", "parse_serve_args --api-key");
+    require(tela::cli::parse_serve_args({"--api-key-file", ok_file.string()}).api_key == "file-secret-42",
             "parse_serve_args --api-key-file");
     require_err("parse_serve_args both",
                 check::error_of([&] {
-                  (void)h3::cli::parse_serve_args({"--api-key", "k1", "--api-key-file", ok_file.string()});
+                  (void)tela::cli::parse_serve_args({"--api-key", "k1", "--api-key-file", ok_file.string()});
                 }),
                 "not both");
     require_err("parse_serve_args empty inline",
-                check::error_of([&] { (void)h3::cli::parse_serve_args({"--api-key", ""}); }),
+                check::error_of([&] { (void)tela::cli::parse_serve_args({"--api-key", ""}); }),
                 "empty");
   }
   {
     check::EnvGuard set_key("TELA_API_KEY", "from-env-77");
-    require(h3::cli::parse_serve_args({}).api_key == "from-env-77", "parse_serve_args env fallback");
-    require(h3::cli::parse_serve_args({"--api-key", "override"}).api_key == "override",
+    require(tela::cli::parse_serve_args({}).api_key == "from-env-77", "parse_serve_args env fallback");
+    require(tela::cli::parse_serve_args({"--api-key", "override"}).api_key == "override",
             "parse_serve_args flag overrides env");
     require_err("parse_serve_args empty inline still fails closed with env set",
-                check::error_of([&] { (void)h3::cli::parse_serve_args({"--api-key="}); }),
+                check::error_of([&] { (void)tela::cli::parse_serve_args({"--api-key="}); }),
                 "empty");
   }
 
   require_err("HttpServer rejects CRLF api_key",
               check::error_of([&] {
-                h3::cli::RenderBackend bad;
+                tela::cli::RenderBackend bad;
                 bad.api_key = "bad\r\nkey";
-                h3::cli::HttpServer srv(std::move(bad), "127.0.0.1", 0);
+                tela::cli::HttpServer srv(std::move(bad), "127.0.0.1", 0);
               }),
               "api_key");
 
-  const fs::path bin = h3::os::executable_dir() / (h3::os::k_is_windows ? "tela.exe" : "tela");
+  const fs::path bin = tela::os::executable_dir() / (tela::os::k_is_windows ? "tela.exe" : "tela");
   require(fs::exists(bin), "missing tela binary at " + bin.string());
 
   auto expect_cli_fail = [&](const std::vector<std::string>& args, std::string_view needle, const std::string& label) {
@@ -236,7 +236,7 @@ void test_live_http_auth() {
   const std::string fake_png("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", 16);
 
   auto make_backend = [&](std::string api_key) {
-    h3::cli::RenderBackend b;
+    tela::cli::RenderBackend b;
     b.default_model = "test-model.safetensors";
     b.work_dir = tmp.dir / (api_key.empty() ? "work_open" : "work_auth");
     b.api_key = std::move(api_key);
@@ -246,7 +246,7 @@ void test_live_http_auth() {
     };
     b.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{8192, 24576}; };
     b.free_vram = [] { return std::pair<std::uint64_t, std::uint64_t>{16384, 24576}; };
-    b.render = [&](const h3::cli::RenderSpec& spec, const h3::cli::ProgressFn&) -> h3::cli::RenderResult {
+    b.render = [&](const tela::cli::RenderSpec& spec, const tela::cli::ProgressFn&) -> tela::cli::RenderResult {
       write_bytes(spec.out, fake_png);
       return {.out = spec.out, .frames = 1, .width = 64, .height = 64};
     };
@@ -254,7 +254,7 @@ void test_live_http_auth() {
   };
 
   {
-    h3::cli::HttpServer open_srv(make_backend(""), "127.0.0.1", 0, 4);
+    tela::cli::HttpServer open_srv(make_backend(""), "127.0.0.1", 0, 4);
     open_srv.start();
     httplib::Client cli("127.0.0.1", open_srv.port());
     const auto r_models = cli.Get("/v1/models");
@@ -267,7 +267,7 @@ void test_live_http_auth() {
   }
 
   const std::string key = "s3cret-key-99";
-  h3::cli::HttpServer srv(make_backend(key), "127.0.0.1", 0, 8);
+  tela::cli::HttpServer srv(make_backend(key), "127.0.0.1", 0, 8);
   srv.start();
   httplib::Client cli("127.0.0.1", srv.port());
 
@@ -326,7 +326,7 @@ void test_live_http_auth() {
   {
     const auto r_opt = cli.Options("/v1/models", httplib::Headers{{"Origin", "https://app.example.com"}});
     require(r_opt && r_opt->status == 204, "CORS OPTIONS preflight stays open");
-    const std::string allow_hdrs = h3::parse::ascii_lower(r_opt->get_header_value("Access-Control-Allow-Headers"));
+    const std::string allow_hdrs = tela::parse::ascii_lower(r_opt->get_header_value("Access-Control-Allow-Headers"));
     require(allow_hdrs.find("authorization") != std::string::npos &&
                 allow_hdrs.find("x-api-key") != std::string::npos,
             "CORS Access-Control-Allow-Headers includes authorization and x-api-key");

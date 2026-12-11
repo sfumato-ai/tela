@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace h3::models::seedvr2 {
+namespace tela::models::seedvr2 {
 
 struct VaeConvW {
   const __nv_bfloat16* w = nullptr;

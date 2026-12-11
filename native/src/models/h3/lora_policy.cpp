@@ -5,7 +5,7 @@
 #include <string>
 #include <utility>
 
-namespace h3::model {
+namespace tela::model {
 namespace {
 
 constexpr int k_inner = heads * head_dim;

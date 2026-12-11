@@ -17,7 +17,7 @@
 #include <string>
 #include <thread>
 
-namespace h3::engine {
+namespace tela::engine {
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -69,8 +69,8 @@ void hash_picture(Sha256& out, const text_encoder::Picture& pic) {
 }
 
 std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
-    const h3_inputs& in, const Geometry& g, const std::vector<h3_picture>& pics,
-    const std::vector<h3_video>& guides_in, const std::vector<h3_audio_ref>& audios_in,
+    const tela_inputs& in, const Geometry& g, const std::vector<tela_picture>& pics,
+    const std::vector<tela_video>& guides_in, const std::vector<tela_audio_ref>& audios_in,
     const KeyframeInputs* kf, PromptCacheKey pk) const {
   std::array<Digest, piece_count> wanted{};
   Sha256 sh, gd, sd, kh;
@@ -86,7 +86,7 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
   gd.update_len_str(identity_).update_val(is_remake).update_val(g.guides.size());
   for (std::size_t i = 0; i < g.guides.size(); ++i) {
     const GuideGeometry& gg = g.guides[i];
-    const h3_video& v = guides_in[i];
+    const tela_video& v = guides_in[i];
     gd.update_val(gg.frames).update_val(gg.feed_width).update_val(gg.feed_height)
       .update_val(gg.width).update_val(gg.height).update_val(v.width).update_val(v.height);
     const std::size_t rgb_bytes =
@@ -148,7 +148,7 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
 }
 
 std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
-    const h3_inputs& in, const Geometry& g, const KeyframeInputs* kf, const std::array<bool, piece_count>& need_piece,
+    const tela_inputs& in, const Geometry& g, const KeyframeInputs* kf, const std::array<bool, piece_count>& need_piece,
     const std::array<bool, piece_count>& cached, const std::array<Digest, piece_count>& wanted,
     bool is_bypass, bool run_overlap, const Encoders& enc) {
   auto commit_piece = [&](int piece) {
@@ -246,13 +246,13 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
   return piece_ms;
 }
 
-Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_bypass, const KeyframeInputs* kf,
+Cache::Result Cache::refresh(const tela_inputs& in, const Geometry& g, bool is_bypass, const KeyframeInputs* kf,
                              PromptCacheKey pk, const Encoders* encoders) {
   const Encoders& enc = encoders ? *encoders : encoders_;
-  const std::vector<h3_picture> pics = input_sheets(in);
-  const std::vector<h3_video> guides_in = g.guides.empty() ? std::vector<h3_video>{} : input_guides(in, g.audio_mode);
-  const std::vector<h3_audio_ref> audios_in =
-      g.standalone_audios.empty() ? std::vector<h3_audio_ref>{} : standalone_audios(in, g.audio_mode);
+  const std::vector<tela_picture> pics = input_sheets(in);
+  const std::vector<tela_video> guides_in = g.guides.empty() ? std::vector<tela_video>{} : input_guides(in, g.audio_mode);
+  const std::vector<tela_audio_ref> audios_in =
+      g.standalone_audios.empty() ? std::vector<tela_audio_ref>{} : standalone_audios(in, g.audio_mode);
   if (!in.prompt) throw std::runtime_error("cache: the prompt is required");
   if (guides_in.size() != g.guides.size()) throw std::runtime_error("cache: guide count does not match geometry");
   if (audios_in.size() != g.standalone_audios.size())

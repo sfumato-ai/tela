@@ -8,7 +8,7 @@
 #include <iostream>
 #include <string>
 
-using namespace h3;
+using namespace tela;
 
 int main() {
   return test_gpu::run("gpu_read", [] {

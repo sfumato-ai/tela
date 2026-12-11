@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace h3::vae {
+namespace tela::vae {
 
 inline constexpr int k_rgb_channels = 3;
 

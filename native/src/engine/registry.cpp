@@ -9,7 +9,7 @@
 
 #include <stdexcept>
 
-namespace h3::engine {
+namespace tela::engine {
 
 bool codec_gazer_available() {
   return has_codec_gazer();
@@ -35,7 +35,7 @@ std::span<const Family> builtin_families() {
 }
 
 bool try_quantize_encoder(const Options& opts, const std::filesystem::path& out_path,
-                          cudaStream_t stream, h3_progress_fn, void*) {
+                          cudaStream_t stream, tela_progress_fn, void*) {
   const Safetensors probe(opts.checkpoint);
   if (!text_encoder::is_qwen3vl_checkpoint(probe)) return false;
   if (opts.quantize_format != linear::Format::int4 && opts.quantize_format != linear::Format::nvfp4)

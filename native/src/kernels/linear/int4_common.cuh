@@ -15,7 +15,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace h3::linear::int4::detail {
+namespace tela::linear::int4::detail {
 
 using kernels::device_supports_pdl;
 
@@ -79,19 +79,19 @@ template <class QElem, bool AllowG128>
 inline SwiGLUQuantPlan<QElem> plan_swiglu_quant(const Coded& x, const Weight& fc1, const Weight& fc2,
                                                 void* fc2_codes_mem, void* scratch_f32, const SwiGLUBranch* branches,
                                                 int branch_count, __nv_bfloat16* act_out, const char* tag) {
-  H3_CHECK(x.cols == fc1.cols, std::string(tag) + ": x.cols != fc1.cols");
+  TELA_CHECK(x.cols == fc1.cols, std::string(tag) + ": x.cols != fc1.cols");
   const int grp = fc2.group_size;
   const bool ok_128 = AllowG128 && grp == 128 && fc1.group_size == 128 && fc2.rank == 64 &&
                       (fc1.rank == 0 || fc1.rank == 64);
   const bool ok_256 = grp == 256 && fc1.group_size == 256 && fc2.rank == 32 && (fc1.rank == 0 || fc1.rank == 32);
-  H3_CHECK(ok_128 || ok_256,
+  TELA_CHECK(ok_128 || ok_256,
            std::string(tag) + (AllowG128 ? ": requires (g=128, r=64) or (g=256, r=32)" : ": requires g=256 and r=32"));
-  H3_CHECK(fc1.rows == 2 * fc2.cols && fc2.cols % grp == 0 && fc1.cols % grp == 0 && fc2.lora_down != nullptr &&
+  TELA_CHECK(fc1.rows == 2 * fc2.cols && fc2.cols % grp == 0 && fc1.cols % grp == 0 && fc2.lora_down != nullptr &&
                fc1.bias == nullptr,
            std::string(tag) + ": invalid dimensions, lora_down, or bias");
-  H3_CHECK(branch_count >= 0 && branch_count <= kMaxSwiGLUBranches,
+  TELA_CHECK(branch_count >= 0 && branch_count <= kMaxSwiGLUBranches,
            std::string(tag) + ": branch_count out of range");
-  H3_CHECK(!ok_128 || (branch_count == 0 && act_out == nullptr),
+  TELA_CHECK(!ok_128 || (branch_count == 0 && act_out == nullptr),
            std::string(tag) + ": branch/act_out requires g=256");
 
   const int rows = x.rows, cols = fc2.cols, stride = align_stride(rows);
@@ -128,7 +128,7 @@ inline SwiGLUQuantPlan<QElem> plan_swiglu_quant(const Coded& x, const Weight& fc
   return {args, Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, fc2.rank, grp}, lora_t, cols / grp, ok_128};
 }
 
-using h3::kernels::configure_smem;
+using tela::kernels::configure_smem;
 
 struct WarpCoord {
   int tid, warp, lane, wm, wn, gid, t4;
@@ -142,15 +142,15 @@ __device__ __forceinline__ WarpCoord warp_coord() {
 
 template <EpilogueKind Epilogue>
 inline int validate_gemm_args(const Coded& x, const Weight& w, const char* tag) {
-  H3_CHECK(x.cols == w.cols, std::string(tag) + ": activations have " + std::to_string(x.cols) +
+  TELA_CHECK(x.cols == w.cols, std::string(tag) + ": activations have " + std::to_string(x.cols) +
                                  " cols, weight has " + std::to_string(w.cols));
   const int grp = (w.group_size == 256) ? 256 : ((w.group_size == 128) ? 128 : 64);
-  H3_CHECK(w.cols % grp == 0,
+  TELA_CHECK(w.cols % grp == 0,
            std::string(tag) + ": cols (" + std::to_string(w.cols) + ") must be divisible by " + std::to_string(grp));
   const int n_align = (Epilogue == EpilogueKind::DualSwiGLU) ? 16 : 8;
-  H3_CHECK(w.rows % n_align == 0, std::string(tag) + ": rows (" + std::to_string(w.rows) + ") must be divisible by " +
+  TELA_CHECK(w.rows % n_align == 0, std::string(tag) + ": rows (" + std::to_string(w.rows) + ") must be divisible by " +
                                       std::to_string(n_align));
-  H3_CHECK(w.rank % 8 == 0, std::string(tag) + ": rank (" + std::to_string(w.rank) + ") must be divisible by 8");
+  TELA_CHECK(w.rank % 8 == 0, std::string(tag) + ": rank (" + std::to_string(w.rank) + ") must be divisible by 8");
   return grp;
 }
 
@@ -656,7 +656,7 @@ void launch_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, c
 
 }
 
-namespace h3::linear::w4a8::detail {
+namespace tela::linear::w4a8::detail {
 
 using namespace int4::detail;
 

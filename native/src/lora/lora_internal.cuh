@@ -9,11 +9,11 @@
 #include <optional>
 #include <string_view>
 
-namespace h3 {
+namespace tela {
 class Safetensors;
 }
 
-namespace h3::lora::detail {
+namespace tela::lora::detail {
 
 inline constexpr std::size_t k_align = 256;
 inline constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;

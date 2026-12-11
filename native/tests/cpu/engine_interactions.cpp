@@ -18,7 +18,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 using check::require;
 
@@ -106,12 +106,12 @@ void test_pdd_non_reload_and_checkpoint_switch_matrix() {
     call.insert(call.end(), tc.set_pairs.begin(), tc.set_pairs.end());
     model::Options m = model::parse(engine::parse(call, pdd_open));
     (void)model::apply_head_defaults(m, pdd6, false);
-    if (tc.expect_pdd_knots) require(m.pack.knots == pdd_sigmas, "non-reload h3_set preserves PDD sigmas");
+    if (tc.expect_pdd_knots) require(m.pack.knots == pdd_sigmas, "non-reload tela_set preserves PDD sigmas");
     else require(m.pack.knots != pdd_sigmas, "explicit steps/knots overrides PDD sigmas");
     require(m.pack.sampler == tc.expect_sampler && std::fabs(m.cfg_scale - tc.expect_cfg) < 1e-6f &&
                 m.pack.is_image_model && std::fabs(m.pack.megapixels - tc.expect_mp) < 1e-6 &&
                 m.pack.audio_mode == engine::AudioMode::none,
-            "PDD non-reload h3_set preserves sampler/cfg/mp/audio invariants");
+            "PDD non-reload tela_set preserves sampler/cfg/mp/audio invariants");
   }
 
   const engine::Options open_a = parse_eng({"checkpoint=a.safetensors", "knots=1.0,0.8,0.4,0.0"});
@@ -138,7 +138,7 @@ void test_pdd_non_reload_and_checkpoint_switch_matrix() {
       require(m.pack.knots == pdd_sigmas, "cleared stale knots allow target PDD defaults");
       model::Options follow = model::parse(parse_eng({"cfg=1.5"}, next_eng));
       require(follow.pack.knots.empty() && !follow.has_explicit_knots,
-              "follow-up h3_set after checkpoint switch does not resurrect stale knots");
+              "follow-up tela_set after checkpoint switch does not resurrect stale knots");
     }
   }
 }
@@ -191,10 +191,10 @@ void test_refmod_and_vae_decode_matrix() {
   cur = parse_eng({"refmod=b.safetensors", "refmod=c.safetensors"}, cur);
   m = model::parse(cur);
   require(m.refmods.size() == 2 && m.refmods[0].path == "b.safetensors" && m.refmods[1].path == "c.safetensors",
-          "single h3_set stacks multiple refmods");
+          "single tela_set stacks multiple refmods");
 
   cur = parse_eng({"cfg=1.2"}, cur);
-  require(model::parse(cur).refmods.size() == 2, "unrelated h3_set retains active refmods");
+  require(model::parse(cur).refmods.size() == 2, "unrelated tela_set retains active refmods");
 
   cur = parse_eng({"refmod=none"}, cur);
   require(model::parse(cur).refmods.empty(), "refmod=none clears active refmods");

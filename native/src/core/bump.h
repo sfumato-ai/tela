@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3 {
+namespace tela {
 
 struct Bump {
   std::byte* base = nullptr;

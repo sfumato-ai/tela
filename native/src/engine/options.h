@@ -16,7 +16,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::engine {
+namespace tela::engine {
 
 enum class PreviewMode : std::uint8_t { auto_, on, off };
 
@@ -134,10 +134,10 @@ std::filesystem::path find_preset(std::string_view name, const std::filesystem::
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir = {});
 std::vector<std::string> list_presets(const std::filesystem::path& exe_dir = {});
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts);
-RenderMeta render_meta(const h3_engine* engine);
-ResidencyStatus residency_status(const h3_engine* engine) noexcept;
-std::filesystem::path resolved_checkpoint(const h3_engine* engine);
-std::string resolved_preset_label(const h3_engine* engine);
+RenderMeta render_meta(const tela_engine* engine);
+ResidencyStatus residency_status(const tela_engine* engine) noexcept;
+std::filesystem::path resolved_checkpoint(const tela_engine* engine);
+std::string resolved_preset_label(const tela_engine* engine);
 enum class RefModKind : std::uint8_t { image, video, audio };
 
 struct RefModSource {

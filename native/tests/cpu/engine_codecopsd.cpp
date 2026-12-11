@@ -14,8 +14,8 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-using namespace h3;
-using namespace h3::engine;
+using namespace tela;
+using namespace tela::engine;
 
 namespace {
 
@@ -58,7 +58,7 @@ void test_options() {
 
 struct PackCase {
   Encoded e;
-  h3_inputs in{};
+  tela_inputs in{};
   PackSettings ps;
   std::vector<float> audio = std::vector<float>(24000 * 2, 0.f);
   int sh = 0, sw = 0, gh = 0, gw = 0, gt = 0;
@@ -97,8 +97,8 @@ struct PackCase {
 };
 
 struct TwoGuideCase {
-  h3_video vids[2]{};
-  h3_inputs in{};
+  tela_video vids[2]{};
+  tela_inputs in{};
   PackSettings ps;
   Encoded e;
 
@@ -130,7 +130,7 @@ struct TwoGuideCase {
 void test_sparse_pack_and_spark() {
   PackCase c;
   Encoded& e = c.e;
-  const h3_inputs& in = c.in;
+  const tela_inputs& in = c.in;
   const PackSettings& ps = c.ps;
   const int sh = c.sh, sw = c.sw, gh = c.gh, gw = c.gw, gt = c.gt;
 
@@ -286,7 +286,7 @@ void test_vlm_drop_positions() {
   neg_full.tags.assign(6, 1);
   neg_full.states.resize(6 * model::text_dim);
   const std::vector<std::uint8_t> neg_keep = {1, 0, 1, 1, 0, 1};
-  h3_inputs cfg_in = c.in;
+  tela_inputs cfg_in = c.in;
   cfg_in.cfg_scale = 2.f;
 
   Encoded dense_cfg = c.e;
@@ -310,7 +310,7 @@ void test_vlm_drop_positions() {
 }
 
 void test_golden_parity() {
-  const std::string env = h3::os::env_var("H3_CODECOPSD_GOLDEN");
+  const std::string env = tela::os::env_var("H3_CODECOPSD_GOLDEN");
   const fs::path root = check::data_root();
   const fs::path golden_dir = !env.empty() ? fs::path(env) : (root.empty() ? fs::path{} : root / "S4-07/golden");
 
@@ -325,7 +325,7 @@ void test_golden_parity() {
       g = codec_gaze(rgb.data(), 17, 64, 64, 0.70f, true);
     } catch (const std::exception& error) {
       const std::string message = error.what();
-      const std::string req = h3::os::env_var("H3_REQUIRE_CODEC_GAZER");
+      const std::string req = tela::os::env_var("H3_REQUIRE_CODEC_GAZER");
       const bool require_gazer = !req.empty() && req != "0";
       const bool no_gazer =
           message.find("codec_gazer") != std::string::npos || message.find("ffmpeg") != std::string::npos;
@@ -435,7 +435,7 @@ void test_pcrg_three_tier() {
     std::copy(asgn.cache_mask.begin(), asgn.cache_mask.end(), g0.cache.begin() + std::size_t(tf) * ph * pw);
   }
   enc.guides = {std::move(g0)};
-  h3_inputs in{};
+  tela_inputs in{};
   const int gh = ph * 32, gw = pw * 32;
   std::vector<std::uint8_t> dummy_sheet(std::size_t(gh) * gw * 3, 128);
   std::vector<std::uint8_t> dummy_guide(std::size_t(22) * gh * gw * 3, 128);

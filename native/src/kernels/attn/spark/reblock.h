@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace h3::attn {
+namespace tela::attn {
 
 struct Domain {
   const std::int32_t* rows = nullptr;

@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace h3 {
+namespace tela {
 namespace {
 
 bool can_direct_into(const void* dst, std::size_t off, std::size_t bytes, std::size_t align) noexcept {

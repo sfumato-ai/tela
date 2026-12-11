@@ -10,7 +10,7 @@
 #include <string_view>
 #include <utility>
 
-namespace h3::gpu {
+namespace tela::gpu {
 
 struct Facts {
   int cc = 0;

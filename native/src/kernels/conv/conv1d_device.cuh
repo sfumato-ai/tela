@@ -4,7 +4,7 @@
 
 #include <cuda_runtime.h>
 
-namespace h3::kernels {
+namespace tela::kernels {
 
 __device__ __forceinline__ float* seq1d_at(const Seq1d& q, int stream, int row = 0) noexcept {
   return q.data + (std::ptrdiff_t(q.pad) + std::ptrdiff_t(stream) * std::ptrdiff_t(q.rows + q.pad) +
@@ -26,4 +26,4 @@ __device__ __forceinline__ float sin_sq_fast(float x) {
   return sn * sn;
 }
 
-}  // namespace h3::kernels
+}  // namespace tela::kernels

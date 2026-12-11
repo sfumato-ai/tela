@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 namespace {
 
 using parse::ascii_lower;

@@ -13,7 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::models::seedvr2::color_fix {
+namespace tela::models::seedvr2::color_fix {
 namespace {
 
 constexpr int k_threads = 256;
@@ -241,7 +241,7 @@ std::size_t workspace_bytes(int h, int w, ColorFixKind kind) {
 
 void apply(const float* content_hwc, const float* style_hwc, float* out_hwc, void* workspace,
            std::size_t workspace_size_bytes, int h, int w, ColorFixKind kind, cudaStream_t stream) {
-  H3_CHECK(content_hwc && style_hwc && out_hwc && h > 0 && w > 0, "seedvr2::color_fix::apply: invalid args");
+  TELA_CHECK(content_hwc && style_hwc && out_hwc && h > 0 && w > 0, "seedvr2::color_fix::apply: invalid args");
   const std::size_t n_px = std::size_t(h) * w;
   const std::size_t total = n_px * 3;
   if (kind == ColorFixKind::off) {
@@ -249,7 +249,7 @@ void apply(const float* content_hwc, const float* style_hwc, float* out_hwc, voi
       CUDA_CHECK(cudaMemcpyAsync(out_hwc, content_hwc, total * sizeof(float), cudaMemcpyDeviceToDevice, stream));
     return;
   }
-  H3_CHECK(workspace && workspace_size_bytes >= workspace_bytes(h, w, kind),
+  TELA_CHECK(workspace && workspace_size_bytes >= workspace_bytes(h, w, kind),
            "seedvr2::color_fix::apply: workspace too small");
   Bump bump = Bump::over(workspace, workspace_size_bytes);
 

@@ -14,7 +14,7 @@
 #include <stdexcept>
 #include <type_traits>
 
-namespace h3::attn::chunked {
+namespace tela::attn::chunked {
 namespace {
 
 constexpr int warps = 8, threads = warps * 32;

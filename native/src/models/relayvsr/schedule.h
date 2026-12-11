@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::models::relayvsr {
+namespace tela::models::relayvsr {
 
 std::vector<int> relay_keyframes(int frames, int interval = k_default_keyframe_interval);
 

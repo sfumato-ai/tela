@@ -17,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::audio_vae {
+namespace tela::audio_vae {
 
 constexpr int k_sample_rate = 32000;
 constexpr int k_step_samples = 800;

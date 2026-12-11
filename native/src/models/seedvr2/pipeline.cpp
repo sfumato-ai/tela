@@ -34,7 +34,7 @@
 #include <string>
 #include <vector>
 
-namespace h3::models::seedvr2 {
+namespace tela::models::seedvr2 {
 namespace {
 
 namespace fs = std::filesystem;
@@ -103,7 +103,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     vae_.set_cancel_flag(flag);
   }
 
-  void configure(const engine::Options& base, const gpu::Profile& profile, cudaStream_t stream, h3_progress_fn fn,
+  void configure(const engine::Options& base, const gpu::Profile& profile, cudaStream_t stream, tela_progress_fn fn,
                  void* ctx) override {
     (void)fn;
     (void)ctx;
@@ -201,7 +201,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     committed = true;
   }
 
-  engine::RenderResult render(const h3_inputs& in, cudaStream_t stream, h3_progress_fn fn, void* ctx) override {
+  engine::RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) override {
     if (!configured_) throw std::runtime_error("seedvr2: pipeline is not configured");
     gpu::DeviceGuard dg(device_);
     throw_if_cancelled(cancel_flag_);
@@ -235,9 +235,9 @@ class SeedVr2Pipeline final : public engine::Pipeline {
         .total_blocks = arch_.depth,
         .vram_budget = vram_budget_bytes_,
     };
-    emit_progress(fn, ctx, H3_STAGE_ENCODE_START, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
+    emit_progress(fn, ctx, TELA_STAGE_ENCODE_START, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
 
-    const std::vector<std::uint8_t> resized_u8 = h3::vae::fit_frames(src_rgb, t_in, w_in, h_in, target_w, target_h);
+    const std::vector<std::uint8_t> resized_u8 = tela::vae::fit_frames(src_rgb, t_in, w_in, h_in, target_w, target_h);
     const auto [h_pad, w_pad] = pad_spatial_dims(target_h, target_w, 16);
     const int t_pad = pad_temporal_frames(t_in);
     const int t_lat = (t_pad - 1) / 4 + 1;
@@ -267,12 +267,12 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     res.encode_ms = elapsed_ms(t_enc0);
     pm.encode_ms = res.encode_ms;
     pm.stage_ms = res.encode_ms;
-    emit_progress(fn, ctx, H3_STAGE_ENCODE_DONE, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
+    emit_progress(fn, ctx, TELA_STAGE_ENCODE_DONE, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
 
     throw_if_cancelled(cancel_flag_);
     const auto t_samp0 = Clock::now();
     pm.stage_ms = 0.0;
-    emit_progress(fn, ctx, H3_STAGE_SAMPLE_START, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
+    emit_progress(fn, ctx, TELA_STAGE_SAMPLE_START, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
 
     if (!dit_.is_loaded()) {
       auto dit_st = std::make_shared<const Safetensors>(ckpt_path_);
@@ -338,7 +338,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
         const float dt = sigma_next - sigma;
 
         struct BlockCb {
-          h3_progress_fn fn;
+          tela_progress_fn fn;
           void* ctx;
           int step;
           int steps;
@@ -347,7 +347,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
         } bcb{fn, ctx, k, steps, out_w, out_h, t_in, &pm};
         auto on_blk = [](void* raw, int blk, int tot) {
           auto* b = static_cast<BlockCb*>(raw);
-          emit_progress(b->fn, b->ctx, H3_STAGE_BLOCK, b->step, b->steps, blk, tot, b->w, b->h, b->f, *b->pm);
+          emit_progress(b->fn, b->ctx, TELA_STAGE_BLOCK, b->step, b->steps, blk, tot, b->w, b->h, b->f, *b->pm);
         };
 
         dit_.forward(x_dev, cond_dev, v_dev, ch.len, h_lat, w_lat, sigma * 1000.0f, false, cuda_graph_,
@@ -364,7 +364,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
         res.step_ms.push_back(step_elapsed);
         pm.dit_ms = (pm.dit_ms < 0.0 ? 0.0 : pm.dit_ms) + step_elapsed;
         pm.stage_ms = step_elapsed;
-        emit_progress(fn, ctx, H3_STAGE_STEP_X0, k, steps, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
+        emit_progress(fn, ctx, TELA_STAGE_STEP_X0, k, steps, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
       }
 
       std::vector<float> chunk_out(chunk_elems);
@@ -417,7 +417,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     throw_if_cancelled(cancel_flag_);
     const auto t_dec0 = Clock::now();
     pm.stage_ms = 0.0;
-    emit_progress(fn, ctx, H3_STAGE_DECODE_START, opts_.steps, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
+    emit_progress(fn, ctx, TELA_STAGE_DECODE_START, opts_.steps, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
 
     vae_.load_decoder(vae_st, stream);
     bool dec_tiled = false;
@@ -488,9 +488,9 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     const double total_ms = elapsed_ms(t_total0);
     pm.decode_ms = res.decode_ms;
     pm.stage_ms = res.decode_ms;
-    emit_progress(fn, ctx, H3_STAGE_DECODE_DONE, opts_.steps, opts_.steps, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
+    emit_progress(fn, ctx, TELA_STAGE_DECODE_DONE, opts_.steps, opts_.steps, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
     pm.stage_ms = total_ms;
-    emit_progress(fn, ctx, H3_STAGE_DONE, opts_.steps, opts_.steps, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
+    emit_progress(fn, ctx, TELA_STAGE_DONE, opts_.steps, opts_.steps, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
     perf::state().emit(streamed_blocks, arch_.depth, res.encode_ms, res.sample_ms, res.decode_ms, total_ms);
     return res;
   }

@@ -3,7 +3,7 @@
 #include "core/safetensors.h"
 #include "engine/media.h"
 #include "engine/options.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 #include "output_name.h"
 #include "preview.h"
 
@@ -21,7 +21,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::cli {
+namespace tela::cli {
 namespace {
 
 namespace fs = std::filesystem;
@@ -88,7 +88,7 @@ bool is_decode_disabled(std::span<const std::string> opts) {
   return !v.empty() && is_inactive_latent_only_val(v);
 }
 
-void write_latent_output(const h3_engine* eng, const h3_outputs& out, const h3_output_spec& spec,
+void write_latent_output(const tela_engine* eng, const tela_outputs& out, const tela_output_spec& spec,
                          const fs::path& dst) {
   if (!out.latent || out.latent_floats == 0 || spec.latent_c <= 0 || spec.latent_t <= 0 || spec.latent_h <= 0 ||
       spec.latent_w <= 0)
@@ -101,7 +101,7 @@ void write_latent_output(const h3_engine* eng, const h3_outputs& out, const h3_o
   std::size_t audio_floats = 0;
   int audio_shape[4]{};
   int audio_ndim = 0;
-  if (h3_get_audio_latent(eng, &audio_data, &audio_floats, audio_shape, &audio_ndim) == 0 && audio_data != nullptr &&
+  if (tela_get_audio_latent(eng, &audio_data, &audio_floats, audio_shape, &audio_ndim) == 0 && audio_data != nullptr &&
       audio_floats > 0 && audio_ndim > 0) {
     std::vector<std::int64_t> ashape(audio_shape, audio_shape + audio_ndim);
     tensors.emplace_back("audio", TensorView{Dtype::f32, std::move(ashape),
@@ -400,7 +400,7 @@ void run_dry_run(const RenderCli& cli) {
   const double dry_fps = (probed && probed->spec.default_fps > 0.f) ? double(probed->spec.default_fps) : 24.0;
   nlohmann::json plan = {
       {"dry_run", true},
-      {"version", H3_VERSION},
+      {"version", TELA_VERSION},
       {"preset", parse::utf8_from_path(parsed.preset)},
       {"preset_auto", parsed.is_auto_preset},
       {"checkpoint", resolved_ckpt.string()},
@@ -446,36 +446,36 @@ void run_dry_run(const RenderCli& cli) {
 }
 
 struct Engine {
-  h3_engine* handle = nullptr;
-  explicit Engine(const std::vector<std::string>& options, h3_progress_fn fn = nullptr, void* ctx = nullptr) {
+  tela_engine* handle = nullptr;
+  explicit Engine(const std::vector<std::string>& options, tela_progress_fn fn = nullptr, void* ctx = nullptr) {
     std::vector<const char*> pairs;
     pairs.reserve(options.size());
     for (const std::string& o : options) pairs.push_back(o.c_str());
-    handle = h3_open_ex(pairs.data(), int(pairs.size()), fn, ctx);
-    if (!handle) throw std::runtime_error(h3_error(nullptr));
+    handle = tela_open_ex(pairs.data(), int(pairs.size()), fn, ctx);
+    if (!handle) throw std::runtime_error(tela_error(nullptr));
   }
-  ~Engine() { h3_close(handle); }
+  ~Engine() { tela_close(handle); }
   Engine(const Engine&) = delete;
   void set(const std::vector<std::string>& options) const {
     std::vector<const char*> pairs;
     pairs.reserve(options.size());
     for (const std::string& o : options) pairs.push_back(o.c_str());
-    if (h3_set(handle, pairs.data(), int(pairs.size()))) throw std::runtime_error(h3_error(handle));
+    if (tela_set(handle, pairs.data(), int(pairs.size()))) throw std::runtime_error(tela_error(handle));
   }
-  h3_outputs render(const h3_inputs& inputs) const {
-    h3_outputs outputs{};
-    if (h3_render(handle, &inputs, &outputs)) throw std::runtime_error(h3_error(handle));
+  tela_outputs render(const tela_inputs& inputs) const {
+    tela_outputs outputs{};
+    if (tela_render(handle, &inputs, &outputs)) throw std::runtime_error(tela_error(handle));
     return outputs;
   }
 };
 
 struct HudDetachGuard {
-  h3_engine* handle = nullptr;
+  tela_engine* handle = nullptr;
   std::unique_ptr<PreviewHud>& hud;
   ~HudDetachGuard() { finish(); }
   void finish() {
     if (!hud) return;
-    if (handle) h3_set_progress(handle, nullptr, nullptr);
+    if (handle) tela_set_progress(handle, nullptr, nullptr);
     hud->finish();
     hud.reset();
   }
@@ -486,10 +486,10 @@ struct HudRelay {
   const output_name::Spec* spec = nullptr;
   output_name::Fields fields;
 
-  static void callback(void* ctx, const h3_progress_event* ev) {
+  static void callback(void* ctx, const tela_progress_event* ev) {
     if (!ctx || !ev) return;
     auto* r = static_cast<HudRelay*>(ctx);
-    if (ev->stage == H3_STAGE_ENCODE_START && r->spec && ev->width > 0 && ev->height > 0) {
+    if (ev->stage == TELA_STAGE_ENCODE_START && r->spec && ev->width > 0 && ev->height > 0) {
       try {
         r->fields.width = ev->width;
         r->fields.height = ev->height;
@@ -502,11 +502,11 @@ struct HudRelay {
 };
 
 struct RelayDetach {
-  h3_engine* handle = nullptr;
-  ~RelayDetach() { if (handle) h3_set_progress(handle, nullptr, nullptr); }
+  tela_engine* handle = nullptr;
+  ~RelayDetach() { if (handle) tela_set_progress(handle, nullptr, nullptr); }
 };
 
-h3_outputs render_with_hud(const Engine& engine, const h3_inputs& inputs, const std::string& name, float preview_scale,
+tela_outputs render_with_hud(const Engine& engine, const tela_inputs& inputs, const std::string& name, float preview_scale,
                            HudDetachGuard& open_guard, bool& had_preview,
                            const output_name::Spec* out_spec = nullptr,
                            const output_name::Fields* preview_fields = nullptr) {
@@ -514,26 +514,26 @@ h3_outputs render_with_hud(const Engine& engine, const h3_inputs& inputs, const 
     had_preview = true;
     open_guard.hud->set_output_name(name);
     HudRelay relay{open_guard.hud.get(), out_spec, preview_fields ? *preview_fields : output_name::Fields{}};
-    if (out_spec && preview_fields) h3_set_progress(engine.handle, HudRelay::callback, &relay);
+    if (out_spec && preview_fields) tela_set_progress(engine.handle, HudRelay::callback, &relay);
     const RelayDetach detach_relay{out_spec && preview_fields ? engine.handle : nullptr};
-    const h3_outputs out = engine.render(inputs);
+    const tela_outputs out = engine.render(inputs);
     open_guard.finish();
     return out;
   }
   std::unique_ptr<PreviewHud> clip_hud;
   HudRelay relay{nullptr, out_spec, preview_fields ? *preview_fields : output_name::Fields{}};
-  if (is_preview_enabled(h3_preview_mode(engine.handle), 2)) {
+  if (is_preview_enabled(tela_preview_mode(engine.handle), 2)) {
     clip_hud = std::make_unique<PreviewHud>(name, preview_scale);
     relay.hud = clip_hud.get();
-    if (out_spec && preview_fields) h3_set_progress(engine.handle, HudRelay::callback, &relay);
-    else h3_set_progress(engine.handle, PreviewHud::callback, clip_hud.get());
+    if (out_spec && preview_fields) tela_set_progress(engine.handle, HudRelay::callback, &relay);
+    else tela_set_progress(engine.handle, PreviewHud::callback, clip_hud.get());
   }
   HudDetachGuard clip_guard{engine.handle, clip_hud};
   had_preview = clip_hud != nullptr;
   return engine.render(inputs);
 }
 
-OwnedOutput copy_output(const h3_outputs& out) {
+OwnedOutput copy_output(const tela_outputs& out) {
   OwnedOutput owned;
   owned.meta = out;
   if (out.frames && out.frame_count > 0 && out.width > 0 && out.height > 0) {
@@ -560,12 +560,12 @@ void run_request(const RenderCli& cli) {
     open_hud = std::make_unique<PreviewHud>(cli.output.filename().string(), cli.preview_scale);
   const Engine engine(cli.spec.options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
   HudDetachGuard detach{engine.handle, open_hud};
-  h3_inputs inputs{};
+  tela_inputs inputs{};
   inputs.request = cli.request.c_str();
   bool had_preview = false;
-  const h3_outputs out = render_with_hud(engine, inputs, cli.output.filename().string(), cli.preview_scale, detach, had_preview);
-  h3_output_spec spec{};
-  h3_get_output_spec(engine.handle, &spec);
+  const tela_outputs out = render_with_hud(engine, inputs, cli.output.filename().string(), cli.preview_scale, detach, had_preview);
+  tela_output_spec spec{};
+  tela_get_output_spec(engine.handle, &spec);
   const std::vector<std::int64_t> shape = {
       spec.latent_c > 0 ? spec.latent_c : 24,
       spec.latent_t > 0 ? spec.latent_t : scalar("video_t"),
@@ -654,8 +654,8 @@ void run_clips(const RenderCli& cli) {
   const Engine engine(engine_options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
   HudDetachGuard detach{engine.handle, open_hud};
   const engine::RenderMeta meta = engine::render_meta(engine.handle);
-  h3_output_spec init_spec{};
-  h3_get_output_spec(engine.handle, &init_spec);
+  tela_output_spec init_spec{};
+  tela_get_output_spec(engine.handle, &init_spec);
   const double model_fps = init_spec.fps > 0.f ? double(init_spec.fps) : 24.0;
   const int eff_frames = (cli.spec.frames == 0 && !cli.spec.seconds &&
                           (is_image_out || image_only_model || upscaler_image_in))
@@ -680,17 +680,17 @@ void run_clips(const RenderCli& cli) {
           return engine::read_clip(next_guide, max_clip_frames, clip_target_fps);
         });
       }
-      const std::vector<h3_video> guide_views =
+      const std::vector<tela_video> guide_views =
           is_batch ? make_guide_views(run_clips_vec, {}) : make_guide_views(run_clips_vec, cli.refs.guides);
       const output_name::Fields pre_fields = make_fields(i, meta, cli.spec.width, cli.spec.height, eff_frames);
       const std::string hud_name = output_name::preview(out_spec, pre_fields).filename().string();
-      const h3_inputs inputs = build_inputs(guide_views, init.sheet_views, init.audio_views, cli.spec.prompt,
+      const tela_inputs inputs = build_inputs(guide_views, init.sheet_views, init.audio_views, cli.spec.prompt,
                                             cli.spec.width, cli.spec.height, eff_frames, cli.spec.seed,
                                             cli.spec.prompt_neg, cli.spec.cfg);
       bool had_preview = false;
-      const h3_outputs out = render_with_hud(engine, inputs, hud_name, cli.preview_scale, detach, had_preview, &out_spec, &pre_fields);
-      h3_output_spec out_meta{};
-      h3_get_output_spec(engine.handle, &out_meta);
+      const tela_outputs out = render_with_hud(engine, inputs, hud_name, cli.preview_scale, detach, had_preview, &out_spec, &pre_fields);
+      tela_output_spec out_meta{};
+      tela_get_output_spec(engine.handle, &out_meta);
       const double fps = out_meta.fps > 0.f ? double(out_meta.fps) : 24.0;
       flush_write();
       const output_name::Fields post_fields =
@@ -790,8 +790,8 @@ void run_shots(const RenderCli& cli) {
   const Engine engine(cli.spec.options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
   HudDetachGuard detach{engine.handle, open_hud};
   const engine::RenderMeta meta = engine::render_meta(engine.handle);
-  h3_output_spec init_spec{};
-  h3_get_output_spec(engine.handle, &init_spec);
+  tela_output_spec init_spec{};
+  tela_get_output_spec(engine.handle, &init_spec);
   const double shot_fps = init_spec.fps > 0.f ? double(init_spec.fps) : 24.0;
   const int cli_default_frames = resolve_frames_for_fps(cli.spec, shot_fps);
 
@@ -827,24 +827,24 @@ void run_shots(const RenderCli& cli) {
     const std::uint64_t seed = sh.has_seed ? sh.spec.seed : (cli.spec.seed + i);
     const float cfg = sh.has_cfg ? sh.spec.cfg : cli.spec.cfg;
     const std::string& pneg = sh.spec.prompt_neg.empty() ? cli.spec.prompt_neg : sh.spec.prompt_neg;
-    const h3_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, sh.spec.prompt,
+    const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, sh.spec.prompt,
                                           req_w, req_h, eff_frames, seed, pneg, cfg);
     bool had_preview = false;
     const std::string label = "shot_" + std::to_string(i + 1) + "_" + std::to_string(shots.size());
-    const h3_outputs out = render_with_hud(engine, inputs, label, cli.preview_scale, detach, had_preview);
+    const tela_outputs out = render_with_hud(engine, inputs, label, cli.preview_scale, detach, had_preview);
     final_w = out.width;
     final_h = out.height;
     total_frames += out.frame_count;
 
     const fs::path shot_mp4 = tmp_dir / (label + ".mp4");
-    h3_output_spec out_spec_v{};
-    h3_get_output_spec(engine.handle, &out_spec_v);
+    tela_output_spec out_spec_v{};
+    tela_get_output_spec(engine.handle, &out_spec_v);
     engine::write_clip(out, shot_mp4, cli.spec.video_encode, out_spec_v.fps > 0.f ? double(out_spec_v.fps) : shot_fps);
     shot_mp4s.push_back(shot_mp4);
 
     if (out.frames && out.frame_count > 0) {
       prev_last_frame = tmp_dir / (label + "_last.png");
-      h3_outputs last_view = out;
+      tela_outputs last_view = out;
       last_view.frames = out.frames + std::size_t(out.frame_count - 1) * out.width * out.height * 3;
       last_view.frame_count = 1;
       engine::write_image(last_view, prev_last_frame);
@@ -874,7 +874,7 @@ namespace render {
 
 int run(const std::vector<std::string>& args) {
   if (!args.empty() && (args[0] == "--help" || args[0] == "-h")) {
-    std::printf("sfumato tela %s (abi v%u)\n%s\n", H3_VERSION, h3_abi_version(), usage_text().c_str());
+    std::printf("sfumato tela %s (abi v%u)\n%s\n", TELA_VERSION, tela_abi_version(), usage_text().c_str());
     return 0;
   }
   const RenderCli cli = parse_args(args);

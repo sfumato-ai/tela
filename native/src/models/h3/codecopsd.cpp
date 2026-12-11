@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-#ifdef H3_HAVE_CODEC_GAZER
+#ifdef TELA_HAVE_CODEC_GAZER
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -26,7 +26,7 @@ extern "C" {
 }
 #endif
 
-namespace h3::engine {
+namespace tela::engine {
 namespace {
 
 namespace fs = std::filesystem;
@@ -144,7 +144,7 @@ struct Signals {
   std::vector<std::uint8_t> skip;
 };
 
-#ifdef H3_HAVE_CODEC_GAZER
+#ifdef TELA_HAVE_CODEC_GAZER
 struct AvSession {
   AVFormatContext* fmt = nullptr;
   AVCodecContext* ctx = nullptr;
@@ -248,7 +248,7 @@ void extract_motion_vectors(const AVFrame* frame, int mb_h, int mb_w, int grid_h
 #endif
 
 Signals decode_signals(const fs::path& mp4_path, int t, int h, int w) {
-#ifndef H3_HAVE_CODEC_GAZER
+#ifndef TELA_HAVE_CODEC_GAZER
   (void)mp4_path; (void)t; (void)h; (void)w;
   throw std::runtime_error("codecopsd: built without patched FFmpeg 5.1 codec_gazer static libraries");
 #else
@@ -402,7 +402,7 @@ std::vector<int> sampled_frames(int num_frames, double fps, double sample_fps) {
 }
 
 bool has_codec_gazer() {
-#ifdef H3_HAVE_CODEC_GAZER
+#ifdef TELA_HAVE_CODEC_GAZER
   return true;
 #else
   return false;

@@ -13,7 +13,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::engine::inpaint {
+namespace tela::engine::inpaint {
 namespace {
 
 constexpr int k_border_ramp_px = 8;

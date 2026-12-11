@@ -25,7 +25,7 @@ std::string format_ids(const std::vector<std::int32_t>& ids) {
   return s + "] (len " + std::to_string(ids.size()) + ")";
 }
 
-void check_case(const h3::text_encoder::Tokenizer& tok, const std::string& label, const std::string& text,
+void check_case(const tela::text_encoder::Tokenizer& tok, const std::string& label, const std::string& text,
                 const std::vector<std::int32_t>& want) {
   const std::vector<std::int32_t> got = tok.encode(text);
   check::require(got == want, label + ": got " + format_ids(got) + " != want " + format_ids(want));
@@ -37,10 +37,10 @@ int main() {
   return check::run("text_encoder_tokenizer", [] {
     const std::filesystem::path asset_dir = check::repo("native/assets/qwen2-tokenizer");
     {
-      const h3::text_encoder::Tokenizer base_tok(asset_dir);
-      const auto h3_tokens = h3::model::prompt_format::added_tokens();
+      const tela::text_encoder::Tokenizer base_tok(asset_dir);
+      const auto h3_tokens = tela::model::prompt_format::added_tokens();
       check::require(h3_tokens.size() == 7, "H3 prompt_format::added_tokens must return 7 tokens");
-      const h3::text_encoder::Tokenizer h3_tok(asset_dir, h3_tokens);
+      const tela::text_encoder::Tokenizer h3_tok(asset_dir, h3_tokens);
 
       check::require(base_tok.special_id("<|vision_start|>") == 151652, "special_id <|vision_start|> mismatch");
       check::require(base_tok.special_id("<|vision_end|>") == 151653, "special_id <|vision_end|> mismatch");
@@ -106,17 +106,17 @@ int main() {
                        std::string(lang) + " dialogue must preserve <d>...</d> boundaries");
         check::require(std::search(ids.begin(), ids.end(), fffd_ids.begin(), fffd_ids.end()) == ids.end(),
                        std::string(lang) + " valid UTF-8 dialogue must not produce U+FFFD replacement tokens");
-        h3::text_encoder::Clip clip;
+        tela::text_encoder::Clip clip;
         clip.prompt = text;
-        const h3::text_encoder::Tokens fmt =
-            h3::model::prompt_format::format_clip(h3_tok, clip, h3::text_encoder::Config{}, 0, 0.f);
+        const tela::text_encoder::Tokens fmt =
+            tela::model::prompt_format::format_clip(h3_tok, clip, tela::text_encoder::Config{}, 0, 0.f);
         check::require(fmt.ids == ids, std::string(lang) + " prompt_format::format_clip must preserve dialogue tokens");
       }
       const auto utf8_ids = h3_tok.encode("Caff\xc3\xa8 \xe4\xb8\x96\xe7\x95\x8c \xf0\x9f\x8e\xac");
       check::require(utf8_ids.size() >= 4 && utf8_ids == base_tok.encode("Caff\xc3\xa8 \xe4\xb8\x96\xe7\x95\x8c \xf0\x9f\x8e\xac"),
                      "UTF-8 multibyte text encodes consistently");
       const std::string err =
-          check::error_of([&] { h3::text_encoder::Tokenizer bad(check::repo("native/assets/does-not-exist")); });
+          check::error_of([&] { tela::text_encoder::Tokenizer bad(check::repo("native/assets/does-not-exist")); });
       check::require(!err.empty(), "missing tokenizer directory did not throw");
     }
 
@@ -131,7 +131,7 @@ int main() {
           goldens.at("eval_prompts").at("crush-prompt.txt").at("ids").get<std::vector<std::int32_t>>();
 
       const auto t0 = std::chrono::steady_clock::now();
-      const h3::text_encoder::Tokenizer tok(asset_dir, h3::model::prompt_format::added_tokens());
+      const tela::text_encoder::Tokenizer tok(asset_dir, tela::model::prompt_format::added_tokens());
       const auto t1 = std::chrono::steady_clock::now();
       const std::vector<std::int32_t> crush_got = tok.encode(crush_text);
       const auto t2 = std::chrono::steady_clock::now();

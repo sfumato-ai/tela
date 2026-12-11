@@ -5,7 +5,7 @@
 
 #include <cstddef>
 
-namespace h3::vae {
+namespace tela::vae {
 namespace {
 
 __global__ void __launch_bounds__(128)
@@ -63,7 +63,7 @@ quantize_weight_w4a4_kernel(const float* __restrict__ w, int rows, int cols, std
   const float4 a = *reinterpret_cast<const float4*>(w + std::size_t(row) * cols + col);
   const float4 b = *reinterpret_cast<const float4*>(w + std::size_t(row) * cols + col + 4);
   float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-  h3::linear::int4::detail::walsh_hadamard<GroupSize>(v, lane_in_grp);
+  tela::linear::int4::detail::walsh_hadamard<GroupSize>(v, lane_in_grp);
 
   float pmax = 0.f, nmax = 0.f;
 #pragma unroll
@@ -71,7 +71,7 @@ quantize_weight_w4a4_kernel(const float* __restrict__ w, int rows, int cols, std
     pmax = fmaxf(pmax, v[j]);
     nmax = fmaxf(nmax, -v[j]);
   }
-  const unsigned gm = h3::linear::int4::detail::subgroup_mask<GroupSize>();
+  const unsigned gm = tela::linear::int4::detail::subgroup_mask<GroupSize>();
   constexpr int kMaxMask = (GroupSize == 128) ? 8 : 4;
 #pragma unroll
   for (int mask = 1; mask <= kMaxMask; mask <<= 1) {

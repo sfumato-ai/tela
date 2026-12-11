@@ -4,7 +4,7 @@
 #include "core/check.h"
 #include "core/math.h"
 
-namespace h3::attn {
+namespace tela::attn {
 namespace {
 
 constexpr int warps = 8;

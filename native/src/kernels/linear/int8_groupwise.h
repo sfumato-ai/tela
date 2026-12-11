@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace h3::linear::int8_groupwise {
+namespace tela::linear::int8_groupwise {
 
 struct Weight {
   const std::int8_t* codes = nullptr;
@@ -36,4 +36,4 @@ Coded swiglu_quantize_g64(const __nv_bfloat16* gate_up, int rows, int hidden, vo
 
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 
-}  // namespace h3::linear::int8_groupwise
+}  // namespace tela::linear::int8_groupwise

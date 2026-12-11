@@ -22,11 +22,11 @@
 #include <utility>
 #include <vector>
 
-namespace h3::nn {
+namespace tela::nn {
 struct Ctx;
 }
 
-namespace h3::text_encoder {
+namespace tela::text_encoder {
 
 class Tokenizer;
 struct Tokens;

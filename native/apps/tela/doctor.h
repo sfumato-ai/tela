@@ -6,7 +6,7 @@
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "gpu/profile.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 #include "kernels/common/l2.h"
 #include "render_spec.h"
 
@@ -25,7 +25,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::cli {
+namespace tela::cli {
 
 struct DoctorRootEntry {
   std::filesystem::path path;
@@ -301,8 +301,8 @@ inline nlohmann::json to_json(const DoctorReport& r) {
   if (!r.l2_hints && !r.l2_hints_reason.empty()) build_json["l2_hints_reason"] = r.l2_hints_reason;
   return {
       {"ok", r.is_healthy()},
-      {"version", H3_VERSION},
-      {"abi_version", h3_abi_version()},
+      {"version", TELA_VERSION},
+      {"abi_version", tela_abi_version()},
       {"build", std::move(build_json)},
       {"gpu", {{"ok", r.cuda_ok}, {"device", r.device}, {"name", r.gpu_name}, {"cc", r.cc},
                {"support", r.support_status}, {"vram_free_mb", r.vram_free_bytes >> 20},
@@ -342,8 +342,8 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
 
   std::string out = is_colour
                         ? std::format("{}{}sfumato \xc2\xb7 tela doctor{}  {}v{} (abi v{}){}\n",
-                                      mark, pal::bone_bold, pal::reset, pal::smoke400, H3_VERSION, h3_abi_version(), pal::reset)
-                        : std::format("{}sfumato - tela doctor  v{} (abi v{})\n", mark, H3_VERSION, h3_abi_version());
+                                      mark, pal::bone_bold, pal::reset, pal::smoke400, TELA_VERSION, tela_abi_version(), pal::reset)
+                        : std::format("{}sfumato - tela doctor  v{} (abi v{})\n", mark, TELA_VERSION, tela_abi_version());
   std::string gpu_str;
   if (r.cuda_ok) {
     gpu_str = std::format("{} (sm_{}){}{} / {} free{}{}", r.gpu_name, r.cc, sep,

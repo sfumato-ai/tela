@@ -18,7 +18,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace h3::wan_vae {
+namespace tela::wan_vae {
 
 inline constexpr int k_cache_t = 2;
 inline constexpr int k_spatial_ratio = 16;

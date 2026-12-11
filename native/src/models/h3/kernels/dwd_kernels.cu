@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <numbers>
 
-namespace h3::model::dwd {
+namespace tela::model::dwd {
 namespace {
 
 __device__ __constant__ float k_color_mean[3] = {-0.03f, -0.088f, -0.188f};
@@ -128,7 +128,7 @@ indexed_attn_kernel(const __nv_bfloat16* __restrict__ q_ring, const __nv_bfloat1
                     const int* __restrict__ k_idx, const WindowDesc* __restrict__ descs,
                     const int* __restrict__ tile_win, const int* __restrict__ tile_q0, int total_tiles,
                     __nv_bfloat16* __restrict__ out_ring) {
-  namespace ptx = h3::attn::ptx;
+  namespace ptx = tela::attn::ptx;
   constexpr int k_tile = 64;
   constexpr int k_row_bytes = k_head_dim * 2;
   constexpr int k_half_bytes = k_tile * k_row_bytes;

@@ -11,8 +11,8 @@
 
 namespace {
 
-using namespace h3;
-using namespace h3::text_encoder;
+using namespace tela;
+using namespace tela::text_encoder;
 using test_gpu::DeviceBuf;
 
 void run_case(const char* name, const Config& cfg, const Tokenizer& tok, const Host& host, cudaStream_t stream) {

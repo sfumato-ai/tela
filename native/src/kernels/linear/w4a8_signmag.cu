@@ -14,10 +14,10 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::linear::w4a8_signmag {
+namespace tela::linear::w4a8_signmag {
 namespace {
 
-using namespace h3::kernels;
+using namespace tela::kernels;
 
 constexpr int k_tn = 128;
 constexpr int k_bk = 128;
@@ -276,10 +276,10 @@ __global__ void __launch_bounds__(k_nt, 2) signmag_gemm_kernel(const GemmParams 
 
 template <bool k_row_sharded>
 void launch_gemm_tile(const GemmParams& g, cudaStream_t stream) {
-  const unsigned grid_x = static_cast<unsigned>(h3::div_up(g.total_n, k_tn));
+  const unsigned grid_x = static_cast<unsigned>(tela::div_up(g.total_n, k_tn));
   const int tm = g.m <= 32 ? 32 : 64;
-  const unsigned grid_y = static_cast<unsigned>(h3::div_up(g.m, tm));
-  H3_CHECK(grid_y <= 65535u, "w4a8_signmag::multiply: GEMM grid.y exceeds 65535");
+  const unsigned grid_y = static_cast<unsigned>(tela::div_up(g.m, tm));
+  TELA_CHECK(grid_y <= 65535u, "w4a8_signmag::multiply: GEMM grid.y exceeds 65535");
   const dim3 grid(grid_x, grid_y);
   if (tm == 32) {
     signmag_gemm_kernel<32, k_row_sharded><<<grid, k_nt, 0, stream>>>(g);
@@ -301,23 +301,23 @@ std::size_t workspace_bytes(int m, const Weight& w) noexcept {
 }
 
 void multiply(const __nv_bfloat16* x, int m, const Weight& w, __nv_bfloat16* y, void* workspace, cudaStream_t stream) {
-  H3_CHECK(m >= 0, "w4a8_signmag::multiply: negative m");
-  H3_CHECK(w.rows > 0 && w.cols > 0 && w.num_ranks > 0, "w4a8_signmag::multiply: invalid weight dims");
-  const int padded_cols = w.padded_cols > 0 ? w.padded_cols : h3::round_up(w.cols, 128);
-  H3_CHECK(padded_cols >= w.cols && (padded_cols % 128) == 0, "w4a8_signmag::multiply: invalid padded_cols");
+  TELA_CHECK(m >= 0, "w4a8_signmag::multiply: negative m");
+  TELA_CHECK(w.rows > 0 && w.cols > 0 && w.num_ranks > 0, "w4a8_signmag::multiply: invalid weight dims");
+  const int padded_cols = w.padded_cols > 0 ? w.padded_cols : tela::round_up(w.cols, 128);
+  TELA_CHECK(padded_cols >= w.cols && (padded_cols % 128) == 0, "w4a8_signmag::multiply: invalid padded_cols");
   if (m == 0) return;
 
-  H3_CHECK(x != nullptr && y != nullptr && workspace != nullptr && w.packed != nullptr && w.group_scale != nullptr &&
+  TELA_CHECK(x != nullptr && y != nullptr && workspace != nullptr && w.packed != nullptr && w.group_scale != nullptr &&
                w.channel_scale != nullptr && w.inv_smooth != nullptr,
            "w4a8_signmag::multiply: null pointer");
-  H3_CHECK((reinterpret_cast<std::uintptr_t>(w.packed) & 15u) == 0u &&
+  TELA_CHECK((reinterpret_cast<std::uintptr_t>(w.packed) & 15u) == 0u &&
                (reinterpret_cast<std::uintptr_t>(w.group_scale) & 7u) == 0u &&
                (reinterpret_cast<std::uintptr_t>(workspace) & 15u) == 0u,
            "w4a8_signmag::multiply: unaligned weight or workspace pointer");
 
   const int r_count = w.num_ranks;
   const int q_ranks = w.row_sharded ? r_count : 1;
-  H3_CHECK(static_cast<unsigned>(q_ranks) <= 65535u, "w4a8_signmag::multiply: quantize grid.y exceeds 65535");
+  TELA_CHECK(static_cast<unsigned>(q_ranks) <= 65535u, "w4a8_signmag::multiply: quantize grid.y exceeds 65535");
 
   const int x_row_stride = w.row_sharded ? (r_count * w.cols) : w.cols;
   const int total_n = w.row_sharded ? w.rows : (r_count * w.rows);
@@ -332,11 +332,11 @@ void multiply(const __nv_bfloat16* x, int m, const Weight& w, __nv_bfloat16* y, 
   const std::size_t gs_bytes = static_cast<std::size_t>(r_count) * w.rows * gs_row_bytes;
   const std::size_t cs_bytes = static_cast<std::size_t>(r_count) * w.rows * sizeof(float);
   const std::size_t inv_bytes = static_cast<std::size_t>(q_ranks) * padded_cols * sizeof(float);
-  H3_CHECK(!h3::overlaps(y, y_bytes, x, x_bytes) && !h3::overlaps(y, y_bytes, workspace, ws_bytes) &&
-               !h3::overlaps(y, y_bytes, w.packed, packed_bytes) && !h3::overlaps(y, y_bytes, w.group_scale, gs_bytes) &&
-               !h3::overlaps(y, y_bytes, w.channel_scale, cs_bytes) && !h3::overlaps(y, y_bytes, w.inv_smooth, inv_bytes) &&
-               !h3::overlaps(workspace, ws_bytes, x, x_bytes) &&
-               !h3::overlaps(workspace, ws_bytes, w.inv_smooth, inv_bytes),
+  TELA_CHECK(!tela::overlaps(y, y_bytes, x, x_bytes) && !tela::overlaps(y, y_bytes, workspace, ws_bytes) &&
+               !tela::overlaps(y, y_bytes, w.packed, packed_bytes) && !tela::overlaps(y, y_bytes, w.group_scale, gs_bytes) &&
+               !tela::overlaps(y, y_bytes, w.channel_scale, cs_bytes) && !tela::overlaps(y, y_bytes, w.inv_smooth, inv_bytes) &&
+               !tela::overlaps(workspace, ws_bytes, x, x_bytes) &&
+               !tela::overlaps(workspace, ws_bytes, w.inv_smooth, inv_bytes),
            "w4a8_signmag::multiply: output or workspace overlaps input or weight");
 
   const std::size_t q_bytes = signmag_q_bytes(static_cast<std::size_t>(m), padded_cols, q_ranks);

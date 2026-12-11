@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace h3::gpu {
+namespace tela::gpu {
 
 class Stream {
  public:

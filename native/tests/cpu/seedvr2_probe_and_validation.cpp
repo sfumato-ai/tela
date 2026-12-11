@@ -23,8 +23,8 @@ namespace {
 namespace fs = std::filesystem;
 using check::error_of;
 using check::require;
-using namespace h3;
-using namespace h3::models::seedvr2;
+using namespace tela;
+using namespace tela::models::seedvr2;
 
 struct TempDir {
   fs::path dir;
@@ -196,7 +196,7 @@ void test_family_and_validation() {
     opts.has_explicit_models = true;
     opts.checkpoint = ckpt3b;
     validate(opts);
-    const Options s = h3::models::seedvr2::parse(opts);
+    const Options s = tela::models::seedvr2::parse(opts);
     require(s.scale == 2.0f && s.color_fix == ColorFixKind::lab && s.batch_frames == 21 && s.temporal_overlap == 2 &&
                 s.tile_size == 512 && s.noise_scale == 0.5f && s.seed == 42ull,
             "parsed SeedVR2 options");
@@ -221,7 +221,7 @@ void test_family_and_validation() {
   {
     const std::vector<std::string_view> q_def = {"upscaler=seedvr2-7b"};
     engine::Options o = engine::parse(q_def);
-    const Options s = h3::models::seedvr2::parse(o);
+    const Options s = tela::models::seedvr2::parse(o);
     require(!s.quant.has_value(), "default quant unset (auto -> int8)");
     ArchConfig fp16_arch{};
     fp16_arch.dim = 3072;
@@ -230,7 +230,7 @@ void test_family_and_validation() {
     require(resolve_weight_format(fp16_arch, s) == linear::Format::int8,
             "7B FP16 defaults to on-the-fly ConvRot-256 INT8");
     const std::vector<std::string_view> q_bf16 = {"upscaler=seedvr2-7b:quant=bf16"};
-    const Options s_bf16 = h3::models::seedvr2::parse(engine::parse(q_bf16));
+    const Options s_bf16 = tela::models::seedvr2::parse(engine::parse(q_bf16));
     require(resolve_weight_format(fp16_arch, s_bf16) == linear::Format::bf16,
             "7B FP16 :quant=bf16 opts out to BF16");
     ArchConfig small_arch{};
@@ -243,7 +243,7 @@ void test_family_and_validation() {
   {
     const std::vector<std::string_view> q_i8 = {"upscaler=seedvr2-7b:x2:quant=int8"};
     engine::Options o = engine::parse(q_i8);
-    const Options s = h3::models::seedvr2::parse(o);
+    const Options s = tela::models::seedvr2::parse(o);
     require(s.quant == linear::Format::int8, ":quant=int8 parsed");
     ArchConfig fp16_arch{};
     fp16_arch.dim = 3072;
@@ -254,7 +254,7 @@ void test_family_and_validation() {
   {
     const std::vector<std::string_view> q_bf16 = {"upscaler=seedvr2:x2:quant=bf16"};
     engine::Options o = engine::parse(q_bf16);
-    const Options s = h3::models::seedvr2::parse(o);
+    const Options s = tela::models::seedvr2::parse(o);
     ArchConfig i8_arch{};
     i8_arch.dim = 2560;
     i8_arch.mlp_hidden = 6912;

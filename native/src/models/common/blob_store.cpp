@@ -14,7 +14,7 @@
 #include <string>
 #include <utility>
 
-namespace h3 {
+namespace tela {
 namespace {
 
 namespace fs = std::filesystem;

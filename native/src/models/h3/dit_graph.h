@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 
 struct WarmShapeKey {
   int device = 0;

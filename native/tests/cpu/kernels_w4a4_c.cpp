@@ -1,11 +1,11 @@
 #include "check.h"
-#include "h3/w4a4_c.h"
+#include "tela/w4a4_c.h"
 #include "kernels/linear/linear.h"
 
 #include <cstring>
 #include <string>
 
-using namespace h3;
+using namespace tela;
 using check::require;
 
 int main() {

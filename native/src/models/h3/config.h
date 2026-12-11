@@ -2,7 +2,7 @@
 
 #include <string_view>
 
-namespace h3::model {
+namespace tela::model {
 
 inline constexpr int block_count = 50;
 inline constexpr int refiner_block_count = 2;

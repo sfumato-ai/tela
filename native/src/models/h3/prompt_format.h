@@ -12,7 +12,7 @@
 #include <string_view>
 #include <utility>
 
-namespace h3::model::prompt_format {
+namespace tela::model::prompt_format {
 
 inline constexpr std::string_view k_video_picture_label = "<Picture %d>: ";
 inline constexpr std::string_view k_image_picture_label = "Picture %d: ";

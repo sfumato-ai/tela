@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::cli {
+namespace tela::cli {
 namespace {
 
 constexpr const char* k_refmod_usage =

@@ -15,7 +15,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::linear::nvfp4::detail {
+namespace tela::linear::nvfp4::detail {
 namespace {
 
 constexpr int k_bm = 128;

@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::basis {
+namespace tela::basis {
 
 enum class Kind : std::uint8_t { triangular };
 

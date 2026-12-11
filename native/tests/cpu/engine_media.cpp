@@ -11,7 +11,7 @@
 #include <iterator>
 #include <string>
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 
 namespace {
@@ -93,7 +93,7 @@ int main() {
             synth[idx + 1] = static_cast<std::uint8_t>(20 + y * 4 + f * 2);
             synth[idx + 2] = static_cast<std::uint8_t>(30 + x + y * 2 + f * 3);
           }
-      h3_outputs sout{};
+      tela_outputs sout{};
       sout.frames = synth.data(), sout.frame_count = sf, sout.width = sw, sout.height = sh;
 
       check::require(check::error_of([&] { engine::write_clip(sout, dir / "bad1.mp4", {-1, "yuv420p"}); }).find("0..51") != std::string::npos,
@@ -156,7 +156,7 @@ int main() {
               }
             }
           }
-        h3_outputs pout{};
+        tela_outputs pout{};
         pout.frames = rgb.data();
         pout.frame_count = 1;
         pout.width = c.w;
@@ -198,7 +198,7 @@ int main() {
       check::require(check::error_of([&] { engine::read_pcm(def_mp4); }).find("no audio") != std::string::npos,
                      "a file without sound is not refused as a sound");
       std::vector<std::uint8_t> odd_rgb(std::size_t(sf) * sh * 65 * 3, 128);
-      h3_outputs odd_out{};
+      tela_outputs odd_out{};
       odd_out.frames = odd_rgb.data(), odd_out.frame_count = sf, odd_out.width = 65, odd_out.height = sh;
       check::require(!check::error_of([&] { engine::write_clip(odd_out, dir / "odd.mp4"); }).empty(),
                      "an odd frame size was written as h264");
@@ -233,7 +233,7 @@ int main() {
       }
 
       const std::size_t frame_bytes = std::size_t(clip.width) * clip.height * 3;
-      h3_outputs out{};
+      tela_outputs out{};
       out.frames = clip.frames.data(), out.frame_count = 73, out.width = clip.width, out.height = clip.height;
       out.audio = clip.audio.data(), out.audio_samples = clip.audio_samples, out.audio_rate = clip.audio_rate;
       const fs::path mp4 = dir / "roundtrip.mp4";

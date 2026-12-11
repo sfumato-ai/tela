@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace h3::kernels {
+namespace tela::kernels {
 
 __host__ __device__ __forceinline__ bool is_aligned8(const void* p) noexcept {
   return (reinterpret_cast<std::uintptr_t>(p) & 7u) == 0u;

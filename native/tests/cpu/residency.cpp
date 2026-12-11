@@ -15,8 +15,8 @@
 namespace {
 
 namespace fs = std::filesystem;
-namespace os = h3::os;
-namespace vram = h3::vram;
+namespace os = tela::os;
+namespace vram = tela::vram;
 using check::require;
 
 constexpr std::size_t MiB = std::size_t(1) << 20;

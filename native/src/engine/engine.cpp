@@ -25,7 +25,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::engine {
+namespace tela::engine {
 namespace {
 
 namespace fs = std::filesystem;
@@ -94,7 +94,7 @@ struct RamBudgetGuard {
   RamBudgetGuard& operator=(const RamBudgetGuard&) = delete;
 };
 
-void recreate_stream_on_device(h3_engine& e, int to_device) {
+void recreate_stream_on_device(tela_engine& e, int to_device) {
   if (e.stream) {
     (void)cudaSetDevice(e.options.device);
     (void)cudaStreamDestroy(e.stream);
@@ -111,13 +111,13 @@ void teardown_pipeline(Pipeline* pipe, cudaStream_t stream) noexcept {
   gpu::drain_teardown(stream);
 }
 
-void publish_residency_status(h3_engine& e) noexcept {
+void publish_residency_status(tela_engine& e) noexcept {
   const ResidencyStatus st = (e.is_ready && e.pipeline) ? e.pipeline->residency_status() : ResidencyStatus{};
   std::lock_guard<std::mutex> lk(e.status_mu);
   e.cached_status = st;
 }
 
-void commit_engine_state(h3_engine& e, const Family* fam, std::unique_ptr<Pipeline> pipe, Options next,
+void commit_engine_state(tela_engine& e, const Family* fam, std::unique_ptr<Pipeline> pipe, Options next,
                          const gpu::Profile& profile, const Family* up_fam, ModelSpec up_spec, Options up_opts,
                          std::uint64_t up_ckpt_bytes, bool standalone_up) {
   if (pipe) e.pipeline = std::move(pipe);
@@ -238,7 +238,7 @@ void rethrow_if_extra_invalid(const Options& next) {
   if (first_err) std::rethrow_exception(first_err);
 }
 
-void populate_outputs(const RenderResult& r, h3_outputs& out) noexcept {
+void populate_outputs(const RenderResult& r, tela_outputs& out) noexcept {
   out = {};
   out.frames = r.frames.empty() ? nullptr : r.frames.data();
   out.frame_count = r.frame_count;
@@ -356,36 +356,36 @@ fs::path resolve_upscaler_path(const fs::path& spec, std::span<const parse::Mode
   return parse::resolve_model(spec, "diffusion_models", roots, "upscaler", true, emit_log);
 }
 
-RenderMeta render_meta(const h3_engine* e) {
+RenderMeta render_meta(const tela_engine* e) {
   if (!e) return {};
   return e->last_meta;
 }
 
-ResidencyStatus residency_status(const h3_engine* e) noexcept {
+ResidencyStatus residency_status(const tela_engine* e) noexcept {
   if (!e) return {};
   std::lock_guard<std::mutex> lk(e->status_mu);
   return e->cached_status;
 }
 
-fs::path resolved_checkpoint(const h3_engine* e) {
+fs::path resolved_checkpoint(const tela_engine* e) {
   return e ? e->options.checkpoint : fs::path{};
 }
 
-std::string resolved_preset_label(const h3_engine* e) {
+std::string resolved_preset_label(const tela_engine* e) {
   return e ? preset_label(e->options) : std::string{};
 }
 
 namespace detail {
 
-h3_engine* open(const char* const* options, int count, h3_progress_fn fn, void* ctx) {
-  auto e = std::make_unique<h3_engine>();
+tela_engine* open(const char* const* options, int count, tela_progress_fn fn, void* ctx) {
+  auto e = std::make_unique<tela_engine>();
   e->progress_fn = fn;
   e->progress_ctx = ctx;
   set(*e, options, count);
   return e.release();
 }
 
-void set(h3_engine& e, const char* const* options, int count) {
+void set(tela_engine& e, const char* const* options, int count) {
   ScopeGuard sync_status([&] { publish_residency_status(e); });
   Options next = parse_c_options(options, count, e.options, true);
   if (!next.preset.empty() &&
@@ -521,10 +521,10 @@ void set(h3_engine& e, const char* const* options, int count) {
   ram_guard.commit();
 }
 
-void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
+void render(tela_engine& e, const tela_inputs& in, tela_outputs& out) {
   ScopeGuard sync_status([&] { publish_residency_status(e); });
   if (!e.is_ready || !e.pipeline)
-    throw std::runtime_error("the engine has no weights loaded: the last h3_set failed, set valid options again");
+    throw std::runtime_error("the engine has no weights loaded: the last tela_set failed, set valid options again");
   CUDA_CHECK(cudaSetDevice(e.options.device));
   out = {};
   if (e.upscaler_family && in.frames > 0) {
@@ -543,7 +543,7 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   e.cancelled.store(false, std::memory_order_release);
   e.pipeline->set_cancel_flag(&e.cancelled);
   struct CancelReset {
-    h3_engine& eng;
+    tela_engine& eng;
     ~CancelReset() noexcept {
       if (eng.pipeline) eng.pipeline->set_cancel_flag(nullptr);
       eng.cancelled.store(false, std::memory_order_release);
@@ -644,7 +644,7 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
     up->configure(e.upscaler_options, e.profile, e.stream, e.progress_fn, e.progress_ctx);
 
     xfer.materialize_frames();
-    h3_inputs up_in{};
+    tela_inputs up_in{};
     up_in.width = 0;
     up_in.height = 0;
     up_in.seed = in.seed;
@@ -699,7 +699,7 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   populate_outputs(e.last_result, out);
 }
 
-void free_vram(h3_engine& e) {
+void free_vram(tela_engine& e) {
   ScopeGuard sync_status([&] { publish_residency_status(e); });
   CUDA_CHECK(cudaSetDevice(e.options.device));
   if (e.stream) gpu::sync_setup(e.stream);
@@ -708,9 +708,9 @@ void free_vram(h3_engine& e) {
   if (e.stream) gpu::sync_setup(e.stream);
 }
 
-void quantize_checkpoint(const char* const* options, int count, const char* out_path, h3_progress_fn fn, void* ctx) {
+void quantize_checkpoint(const char* const* options, int count, const char* out_path, tela_progress_fn fn, void* ctx) {
   if (!out_path || !*out_path)
-    throw std::runtime_error("h3_quantize_checkpoint: out_path must not be empty");
+    throw std::runtime_error("tela_quantize_checkpoint: out_path must not be empty");
   Options opts = parse_c_options(options, count, {}, false);
   if (!opts.preset.empty())
     log("model", "preset=" + parse::utf8_from_path(opts.preset) + (opts.is_auto_preset ? " (auto)" : ""));

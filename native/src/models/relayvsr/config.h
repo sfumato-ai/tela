@@ -5,7 +5,7 @@
 #include <array>
 #include <string>
 
-namespace h3::models::relayvsr {
+namespace tela::models::relayvsr {
 
 inline constexpr int k_default_keyframe_interval = 15;
 inline constexpr int k_wan_context_frames = 4;

@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::text_encoder {
+namespace tela::text_encoder {
 
 namespace {
 
@@ -630,4 +630,4 @@ std::int32_t Tokenizer::special_id(std::string_view token) const {
   return *id;
 }
 
-}  // namespace h3::text_encoder
+}  // namespace tela::text_encoder

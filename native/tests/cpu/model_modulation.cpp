@@ -9,13 +9,13 @@
 #include <string>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 
 int main() {
   return check::run("model_modulation", [] {
     {
       float audio_dummy = 0.f;
-      h3_inputs syn_in{};
+      tela_inputs syn_in{};
       syn_in.guide_frames = 22, syn_in.guide_width = 64, syn_in.guide_height = 64, syn_in.guide_fps = 24.f;
       syn_in.sheet_width = 64, syn_in.sheet_height = 64;
       syn_in.width = 512, syn_in.height = 512, syn_in.frames = 22;

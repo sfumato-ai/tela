@@ -32,7 +32,7 @@
 #include <unistd.h>
 #endif
 
-namespace h3::cli::output_name {
+namespace tela::cli::output_name {
 
 namespace fs = std::filesystem;
 

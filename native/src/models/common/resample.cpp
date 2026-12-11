@@ -10,7 +10,7 @@
 #include <numeric>
 #include <stdexcept>
 
-namespace h3::media {
+namespace tela::media {
 
 ResampledAudio resample_polyphase(const float* pcm, int count, int in_channels, int in_rate, int out_channels,
                                   int out_rate) {

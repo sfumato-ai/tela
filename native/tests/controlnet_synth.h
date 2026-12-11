@@ -13,14 +13,14 @@ namespace test_controlnet {
 
 namespace fs = std::filesystem;
 
-constexpr int k_adaln_rows = 6 * h3::model::modalities * h3::model::hidden;
+constexpr int k_adaln_rows = 6 * tela::model::modalities * tela::model::hidden;
 
 // A ControlNet-Union file that passes controlnet::probe (keys, shapes, metadata) with 1-element block tensors, so
 // controlnet::load fails on it.
 struct FakeNet {
   int blocks = 10;
   int proj_cols = 4 * 49;
-  int adaln_cols = h3::model::curve_dim;
+  int adaln_cols = tela::model::curve_dim;
   std::vector<std::pair<std::string, std::string>> metadata = {
       {"minimax_h3_fun_controlnet", "adaln_basis"},
       {"control_blocks_places", "[0, 5, 10, 15, 20, 25, 30, 35, 40, 45]"},
@@ -31,8 +31,8 @@ struct FakeNet {
 inline fs::path write_net(const fs::path& dir, const std::string& name, const FakeNet& net) {
   test_synth::StBuilder st;
   const std::vector<float> one(1, 0.f);
-  st.add_zeros("control_proj_in.weight", h3::Dtype::f32, {h3::model::hidden, net.proj_cols});
-  st.add_zeros("control_blocks.0.adaln_proj.linear.weight", h3::Dtype::f32, {k_adaln_rows, net.adaln_cols});
+  st.add_zeros("control_proj_in.weight", tela::Dtype::f32, {tela::model::hidden, net.proj_cols});
+  st.add_zeros("control_blocks.0.adaln_proj.linear.weight", tela::Dtype::f32, {k_adaln_rows, net.adaln_cols});
   for (const char* key : {"control_blocks.0.before_proj.weight", "control_blocks.0.attn.qkv_proj.weight",
                           "control_blocks.0.attn.q_norm.weight", "control_blocks.0.mlp.fc1.weight"})
     st.add_f32(key, {1}, one);

@@ -12,7 +12,7 @@
 #include <string_view>
 #include <utility>
 
-namespace h3::linear {
+namespace tela::linear {
 
 enum class Format : std::uint8_t {
   int8,

@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::text_encoder {
+namespace tela::text_encoder {
 
 struct Tokens {
   std::vector<std::int32_t> ids;

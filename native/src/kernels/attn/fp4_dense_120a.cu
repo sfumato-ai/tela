@@ -17,11 +17,11 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::attn {
+namespace tela::attn {
 namespace {
 
-using namespace h3::attn::ptx;
-using namespace h3::attn::fp4;
+using namespace tela::attn::ptx;
+using namespace tela::attn::fp4;
 
 constexpr int k_prep_warps = 8;
 constexpr int k_prep_threads = k_prep_warps * 32;
@@ -94,7 +94,7 @@ __global__ void __launch_bounds__(k_prep_threads, 4)
     sum_kv_fp4_kernel(const Source src, const std::int32_t* order, int rows, int tiles, int k_stride,
                       DenseOperands ops, float* v_sum_tiles) {
   const int h = blockIdx.x, t = blockIdx.y;
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const bool do_k = (src.input != Input::centred) && (k_stride <= 1 || (t % k_stride == 0));
   __shared__ float part[4][head_dim];
@@ -162,14 +162,14 @@ __global__ void __launch_bounds__(k_prep_threads, 4)
   if (tid < head_dim) {
     ops.v_peak[idx] = fmaxf(fmaxf(part[0][tid], part[1][tid]), fmaxf(part[2][tid], part[3][tid]));
   }
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 template <Fp4PvMode PvMode>
 __global__ void __launch_bounds__(head_dim)
     reduce_kv_fp4_kernel(int rows, int tiles, int k_stride, bool is_centred, DenseOperands ops,
                          const float* v_sum_tiles) {
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
   const int h = blockIdx.x, d = threadIdx.x;
   float ksum = 0.f;
   int sampled_rows = 0;
@@ -193,7 +193,7 @@ __global__ void __launch_bounds__(head_dim)
   } else {
     ops.v_scale[h * head_dim + d] = vmost > 0.f ? vmost / k_fp8_v_max : 1.f;
   }
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 template <Fp4PvMode PvMode>
@@ -207,7 +207,7 @@ __global__ void __launch_bounds__(k_prep_threads, 4)
   } smem;
   __shared__ float warp_max[k_prep_warps];
   __shared__ std::uint32_t sf_hi_s[PvMode == Fp4PvMode::fp4 ? head_dim : 1];
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
 
   const int h = blockIdx.x, t = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -327,7 +327,7 @@ __global__ void __launch_bounds__(k_prep_threads, 4)
     const std::uint32_t* p = smem.vt4 + ch * k_vt4_stride + half * 4;
     l2::st16<l2::Evict::first>(v_dst + ch * k_vt_row_bytes + half * 16, make_uint4(p[0], p[1], p[2], p[3]), pol);
   }
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 struct Fp4Params {
@@ -536,7 +536,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
   using S = Fp4Smem<PvMode, Stages>;
   constexpr int threads = Warps * 32, block_rows = Warps * 16;
   extern __shared__ __align__(128) unsigned char smem[];
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, t4 = lane & 3;
   const int h = blockIdx.y, row0 = blockIdx.x * block_rows + warp * 16;
   const std::uint32_t base = to_smem(smem);
@@ -713,7 +713,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
       slot = slot + 1 == Stages ? 0 : slot + 1;
     }
     cp_wait<0>();
-    h3::kernels::pdl_launch_dependents();
+    tela::kernels::pdl_launch_dependents();
     store_dense_output<true, true>(
         o, l, row0, gid, t4, h, p.rows, p.src.queries, p.out_heads, p.order, p.out,
         [&](int d) { return *reinterpret_cast<const float2*>(p.ops.v_scale + h * head_dim + d); }, p.ops.v_mean);
@@ -757,7 +757,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
       slot = slot + 1 == Stages ? 0 : slot + 1;
     }
     cp_wait<0>();
-    h3::kernels::pdl_launch_dependents();
+    tela::kernels::pdl_launch_dependents();
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
       l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1);

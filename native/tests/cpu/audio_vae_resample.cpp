@@ -6,7 +6,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 
 }  // namespace
 

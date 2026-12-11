@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 namespace {
 
 using bf16 = __nv_bfloat16;

@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::audio_vae {
+namespace tela::audio_vae {
 
 namespace {
 

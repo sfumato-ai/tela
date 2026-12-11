@@ -19,8 +19,8 @@
 
 namespace {
 
-using namespace h3;
-using namespace h3::vae;
+using namespace tela;
+using namespace tela::vae;
 using test_gpu::DeviceBuf;
 using test_gpu::sz;
 

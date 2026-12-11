@@ -18,7 +18,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::require;
 
 struct Rng {

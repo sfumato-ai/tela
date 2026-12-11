@@ -8,7 +8,7 @@
 #include <string>
 #include <string_view>
 
-namespace h3::model {
+namespace tela::model {
 
 struct OverlayAliasMatch {
   std::string name;

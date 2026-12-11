@@ -15,7 +15,7 @@
 #include <span>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 
 enum class UpscalerBlockKind : std::uint8_t { res_block, temporal_conv };
 

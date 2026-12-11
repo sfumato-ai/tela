@@ -98,14 +98,14 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
-            -DH3_TESTS=ON
+            -DTELA_TESTS=ON
 
       - name: Configure CMake (all, Blackwell probe)
         shell: bash
         run: |
           set -euo pipefail
           cmake -S native -B build-all -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=all
-          grep -q 'H3_HAVE_SM120_ARCH' build-all/compile_commands.json
+          grep -q 'TELA_HAVE_SM120_ARCH' build-all/compile_commands.json
           grep -q '_120a\.cu' build-all/compile_commands.json
           rm -rf build-all
 
@@ -183,7 +183,7 @@ jobs:
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
             -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
-            -DH3_TESTS=ON
+            -DTELA_TESTS=ON
 
       - name: Build CPU test targets
         shell: bash
@@ -272,7 +272,7 @@ jobs:
             -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
             -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=thread" \
-            -DH3_TESTS=ON
+            -DTELA_TESTS=ON
 
       - name: Build CPU test targets
         shell: bash
@@ -367,14 +367,14 @@ jobs:
             -DCMAKE_CUDA_ARCHITECTURES=86 \
             -DCMAKE_C_COMPILER=cl \
             -DCMAKE_CXX_COMPILER=cl \
-            -DH3_TESTS=ON
+            -DTELA_TESTS=ON
 
       - name: Build CLI and CPU test targets
         shell: bash
         run: |
           set -euo pipefail
           mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | awk '/#[0-9]+:/{print "test_" $3}')
-          cmake --build build --parallel --target h3-cli "${cpu_targets[@]}"
+          cmake --build build --parallel --target tela-cli "${cpu_targets[@]}"
 
       - name: Run CPU tests (zero skips allowed)
         shell: bash

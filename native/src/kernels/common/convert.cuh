@@ -10,9 +10,9 @@
 #include <cmath>
 #include <cstdint>
 
-namespace h3::kernels {
+namespace tela::kernels {
 
-using h3::to_f32;
+using tela::to_f32;
 
 __device__ __forceinline__ float bf16_lo_to_f32(uint32_t u) {
   return __uint_as_float(u << 16);
@@ -100,4 +100,4 @@ __device__ __forceinline__ uint32_t unpack_argmax_index(uint64_t packed) {
   return 0xFFFFFFFFu - static_cast<uint32_t>(packed & 0xFFFFFFFFu);
 }
 
-}  // namespace h3::kernels
+}  // namespace tela::kernels

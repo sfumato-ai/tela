@@ -12,12 +12,12 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::engine {
+namespace tela::engine {
 struct RefModBuild;
 struct RefModSummary;
 }
 
-namespace h3::refmod {
+namespace tela::refmod {
 
 inline constexpr int k_max_bundle_members = 256;
 inline constexpr int k_max_copies = 10;

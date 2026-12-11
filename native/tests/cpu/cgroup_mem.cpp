@@ -10,7 +10,7 @@
 namespace {
 
 namespace fs = std::filesystem;
-namespace os = h3::os;
+namespace os = tela::os;
 using check::require;
 
 constexpr std::size_t GiB = std::size_t(1) << 30;

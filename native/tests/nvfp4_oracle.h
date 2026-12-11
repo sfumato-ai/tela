@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace h3::linear::nvfp4 {
+namespace tela::linear::nvfp4 {
 
 inline void pack_scales_host(const std::uint8_t* linear, std::uint8_t* packed, int rows, int cols) {
   const int blocks = cols / k_block_elems;

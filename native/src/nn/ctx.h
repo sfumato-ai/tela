@@ -9,7 +9,7 @@
 #include <cstddef>
 #include <utility>
 
-namespace h3::nn {
+namespace tela::nn {
 
 struct Gate;
 

@@ -2,7 +2,7 @@
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "engine/pipeline.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 
 #include <nlohmann/json.hpp>
 
@@ -15,7 +15,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-using namespace h3;
+using namespace tela;
 using check::require;
 
 namespace {
@@ -60,7 +60,7 @@ int main() {
   return check::run("engine_registry", [] {
     DirGuard tmp("tela_test_registry");
 
-    const fs::path h3_vid = tmp.dir / "h3_video.safetensors";
+    const fs::path h3_vid = tmp.dir / "tela_video.safetensors";
     write_tensors(h3_vid, {"blocks.0.attn.qkv_proj.weight", "audio_patch_proj.weight"});
     const auto p_vid = engine::probe_model(h3_vid);
     require(p_vid.has_value() && p_vid->family != nullptr, "H3 video checkpoint probed");
@@ -141,13 +141,13 @@ int main() {
               "corrupt safetensors header returns nullopt cleanly in probe_model");
     }
 
-    require(h3_abi_version() == 5u, "ABI version is 5");
-    require(h3_outputs_bytes() == sizeof(h3_outputs), "h3_outputs_bytes matches sizeof(h3_outputs)");
-    require(h3_audio_ref_bytes() == sizeof(h3_audio_ref), "h3_audio_ref_bytes matches sizeof(h3_audio_ref)");
-    require(h3_output_spec_bytes() == sizeof(h3_output_spec), "h3_output_spec_bytes matches sizeof(h3_output_spec)");
-    require(h3_progress_event_bytes() == sizeof(h3_progress_event),
-            "h3_progress_event_bytes matches sizeof(h3_progress_event)");
-    h3_output_spec spec{};
-    require(h3_get_output_spec(nullptr, &spec) == 1, "h3_get_output_spec(NULL, &spec) fails cleanly");
+    require(tela_abi_version() == 5u, "ABI version is 5");
+    require(tela_outputs_bytes() == sizeof(tela_outputs), "tela_outputs_bytes matches sizeof(tela_outputs)");
+    require(tela_audio_ref_bytes() == sizeof(tela_audio_ref), "tela_audio_ref_bytes matches sizeof(tela_audio_ref)");
+    require(tela_output_spec_bytes() == sizeof(tela_output_spec), "tela_output_spec_bytes matches sizeof(tela_output_spec)");
+    require(tela_progress_event_bytes() == sizeof(tela_progress_event),
+            "tela_progress_event_bytes matches sizeof(tela_progress_event)");
+    tela_output_spec spec{};
+    require(tela_get_output_spec(nullptr, &spec) == 1, "tela_get_output_spec(NULL, &spec) fails cleanly");
   });
 }

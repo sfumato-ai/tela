@@ -21,7 +21,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3 {
+namespace tela {
 
 enum class Dtype : std::uint8_t { f32, f16, bf16, i8, u8, i32, i64, f64, f8_e4m3 };
 const char* dtype_name(Dtype dtype);

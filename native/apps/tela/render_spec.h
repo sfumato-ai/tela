@@ -5,7 +5,7 @@
 #include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 
 #include <nlohmann/json.hpp>
 
@@ -22,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::cli {
+namespace tela::cli {
 
 using parse::ascii_lower;
 
@@ -73,19 +73,19 @@ struct RefBundle {
 
 struct LoadedRefs {
   std::vector<engine::Picture> sheets;
-  std::vector<h3_picture> sheet_views;
+  std::vector<tela_picture> sheet_views;
   std::vector<engine::Clip> clips;
-  std::vector<h3_video> guide_views;
+  std::vector<tela_video> guide_views;
   std::vector<engine::Pcm> sounds;
-  std::vector<h3_audio_ref> audio_views;
+  std::vector<tela_audio_ref> audio_views;
 };
 
 struct OwnedOutput {
   std::vector<std::uint8_t> frames;
   std::vector<float> audio;
-  h3_outputs meta{};
-  h3_outputs view() const noexcept {
-    h3_outputs v = meta;
+  tela_outputs meta{};
+  tela_outputs view() const noexcept {
+    tela_outputs v = meta;
     v.frames = frames.empty() ? nullptr : frames.data();
     v.audio = audio.empty() ? nullptr : audio.data();
     v.audio_samples = int(audio.size() / 2);
@@ -163,14 +163,14 @@ void apply_size_spec(const std::string& value, int& width, int& height, std::vec
 std::string resolve_prompt_text(const std::string& value, std::string_view param = "prompt");
 bool is_image_output_ext(const std::filesystem::path& path);
 bool serves_preloaded_codecs(const std::vector<std::string>& engine_options);
-void write_output_media(const h3_outputs& outputs, const std::filesystem::path& path,
+void write_output_media(const tela_outputs& outputs, const std::filesystem::path& path,
                         const engine::VideoEncodeOptions& encode = {}, double fps = 24.0);
 
-std::vector<h3_picture> make_sheet_views(const std::vector<engine::Picture>& sheets, const std::vector<SheetRef>& refs);
-std::vector<h3_video> make_guide_views(const std::vector<engine::Clip>& clips, const std::vector<GuideRef>& refs);
-std::vector<h3_audio_ref> make_audio_views(const std::vector<engine::Pcm>& sounds);
-h3_inputs build_inputs(const std::vector<h3_video>& guides, const std::vector<h3_picture>& sheets,
-                       const std::vector<h3_audio_ref>& audios, const std::string& prompt, int width, int height,
+std::vector<tela_picture> make_sheet_views(const std::vector<engine::Picture>& sheets, const std::vector<SheetRef>& refs);
+std::vector<tela_video> make_guide_views(const std::vector<engine::Clip>& clips, const std::vector<GuideRef>& refs);
+std::vector<tela_audio_ref> make_audio_views(const std::vector<engine::Pcm>& sounds);
+tela_inputs build_inputs(const std::vector<tela_video>& guides, const std::vector<tela_picture>& sheets,
+                       const std::vector<tela_audio_ref>& audios, const std::string& prompt, int width, int height,
                        int frames, std::uint64_t seed, const std::string& prompt_neg = {}, float cfg_scale = 0.0f);
 RefBundle parse_refs(const std::vector<std::string>& refs);
 LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_target_fps = 24.0);

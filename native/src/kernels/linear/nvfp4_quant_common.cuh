@@ -12,7 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::linear::nvfp4::detail {
+namespace tela::linear::nvfp4::detail {
 
 inline constexpr int k_quant_threads = 256;
 inline constexpr int k_quant_warps = k_quant_threads / 32;

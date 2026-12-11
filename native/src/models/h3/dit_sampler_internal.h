@@ -10,7 +10,7 @@
 #include <cstddef>
 #include <vector>
 
-namespace h3::model::detail {
+namespace tela::model::detail {
 
 struct RefinerStageLayout {
   std::size_t n1_bytes = 0;

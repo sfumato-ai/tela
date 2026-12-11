@@ -12,7 +12,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3 {
+namespace tela {
 namespace {
 
 constexpr std::size_t k_huge_bytes = std::size_t(2) << 20;

@@ -18,8 +18,8 @@ namespace {
 using check::require;
 using test_gpu::DeviceBuf;
 using bf16 = __nv_bfloat16;
-namespace embed = h3::embed;
-constexpr int hidden = h3::model::hidden;
+namespace embed = tela::embed;
+constexpr int hidden = tela::model::hidden;
 
 float round_bf16(float v) { return __bfloat162float(__float2bfloat16(v)); }
 

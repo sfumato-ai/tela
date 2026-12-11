@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::norm {
+namespace tela::norm {
 
 struct Range {
   int begin, end, mod;

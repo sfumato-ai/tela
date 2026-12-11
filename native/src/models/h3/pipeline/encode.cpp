@@ -23,7 +23,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::models::h3 {
+namespace tela::models::h3 {
 namespace {
 
 namespace fs = std::filesystem;
@@ -66,7 +66,7 @@ void strip_audio(RenderState& s) {
   s.eff.audio_refs = nullptr, s.eff.audio_ref_count = 0;
   if (s.eff.guide_count > 0 && s.eff.guides) {
     s.eff_guides.assign(s.eff.guides, s.eff.guides + s.eff.guide_count);
-    for (h3_video& v : s.eff_guides)
+    for (tela_video& v : s.eff_guides)
       v.audio = nullptr, v.audio_samples = v.audio_rate = v.audio_channels = 0;
     s.eff.guides = s.eff_guides.data();
   }
@@ -99,7 +99,7 @@ void apply_ref_mask_override(engine::Guide& g0, const fs::path& mask_path, int g
   }
 }
 
-model::Request pack_pcrg(const engine::Encoded& encoded, const h3_inputs& eff, const engine::Geometry& geometry,
+model::Request pack_pcrg(const engine::Encoded& encoded, const tela_inputs& eff, const engine::Geometry& geometry,
                          const model::Options& options) {
   engine::Encoded pruned = encoded;
   engine::Guide& g0 = pruned.guides.at(0);
@@ -136,7 +136,7 @@ model::Request pack_pcrg(const engine::Encoded& encoded, const h3_inputs& eff, c
 }
 
 model::Request pack_gaze(const engine::Encoded& encoded, const engine::GazeSet& gazes, double gaze_ms,
-                         const h3_inputs& eff, const engine::Geometry& geometry, const model::Options& options) {
+                         const tela_inputs& eff, const engine::Geometry& geometry, const model::Options& options) {
   engine::Encoded pruned = encoded;
   if (pruned.sheets.empty()) {
     if (!gazes.sheets.empty()) pruned.sheet.keep = gazes.sheets[0].keep;
@@ -183,7 +183,7 @@ std::vector<engine::RefModBlock> open_refmod_blocks(std::span<const refmod::Spec
 engine::Encoders make_encoders(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                EncodeContext ctx) {
   return {
-      .prepare = [&opts, &model, &codecs, ctx](const h3_inputs& in, const engine::Geometry& g, bool np, bool nsh,
+      .prepare = [&opts, &model, &codecs, ctx](const tela_inputs& in, const engine::Geometry& g, bool np, bool nsh,
                                                bool ng, bool ns, bool nkf) {
         int pf = 0;
         for (const engine::GuideGeometry& gg : g.guides)
@@ -196,20 +196,20 @@ engine::Encoders make_encoders(const model::Options& opts, model::Model& model, 
       },
       .should_overlap = [&codecs] { return codecs.should_overlap_encode(); },
       .set_overlap = [&codecs](bool active) { codecs.set_encode_overlap(active); },
-      .prompt = [&opts, &model, &codecs, ctx](const h3_inputs& in, const engine::Geometry& g) {
+      .prompt = [&opts, &model, &codecs, ctx](const tela_inputs& in, const engine::Geometry& g) {
         engine::Geometry pg = g;
         if (ctx.prompt_frames > 0)
           for (engine::GuideGeometry& gg : pg.guides) gg.frames = std::min(gg.frames, ctx.prompt_frames);
         return codecs.encode_prompt(in, pg, model.arena, ctx.stream, opts.is_cache, ctx.gazes,
                                     ctx.capture_saliency, ctx.picture_label, ctx.keyframes);
       },
-      .sheets = [&model, &codecs, ctx](const h3_inputs& in, const engine::Geometry& g) {
+      .sheets = [&model, &codecs, ctx](const tela_inputs& in, const engine::Geometry& g) {
         return codecs.encode_sheets(in, g, model.arena, ctx.stream);
       },
-      .guides = [&model, &codecs, ctx](const h3_inputs& in, const engine::Geometry& g) {
+      .guides = [&model, &codecs, ctx](const tela_inputs& in, const engine::Geometry& g) {
         return codecs.encode_guides(in, g, model.arena, ctx.stream);
       },
-      .sound = [&model, &codecs, ctx](const h3_inputs& in, const engine::Geometry& g) {
+      .sound = [&model, &codecs, ctx](const tela_inputs& in, const engine::Geometry& g) {
         return codecs.encode_sound(in, g, model.arena, ctx.stream);
       },
       .keyframes = [&model, &codecs, ctx](const engine::KeyframeInputs& kf, const engine::Geometry& g) {
@@ -221,7 +221,7 @@ engine::Encoders make_encoders(const model::Options& opts, model::Model& model, 
 engine::Prompt prompt_for_window(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                  const RenderState& s, const EncodeContext& ctx, const char* prompt_text,
                                  int window_index = -1) {
-  h3_inputs in = s.eff;
+  tela_inputs in = s.eff;
   in.prompt = prompt_text;
   engine::Geometry g = s.geometry;
   if (ctx.prompt_frames > 0)
@@ -263,7 +263,7 @@ ConditioningResult run_conditioning(const model::Options& opts, model::Model& mo
   out.encode_ms = since_ms(mark), out.is_cache_hit = encoded.is_hit;
   if (s.relay.fn) {
     s.relay.base.encode_ms = out.encode_ms;
-    s.relay.emit(H3_STAGE_ENCODE_DONE, out.encode_ms);
+    s.relay.emit(TELA_STAGE_ENCODE_DONE, out.encode_ms);
   }
   s.prompt_ms = encoded.prompt_ms, s.sheet_ms = encoded.sheet_ms, s.guide_ms = encoded.guide_ms,
   s.sound_ms = encoded.sound_ms, s.keyframe_ms = encoded.keyframe_ms;
@@ -453,11 +453,11 @@ void check_audio_fields(const float* audio, int samples, int rate, int channels)
 
 }
 
-void check_inputs(const h3_inputs& in) {
+void check_inputs(const tela_inputs& in) {
   if (in.request) return;
-  const std::vector<h3_video> guides = engine::input_guides(in);
+  const std::vector<tela_video> guides = engine::input_guides(in);
   for (std::size_t i = 0; i < guides.size(); ++i) {
-    const h3_video& g = guides[i];
+    const tela_video& g = guides[i];
     if (!g.rgb || g.frames <= 0 || g.width <= 0 || g.height <= 0)
       throw std::runtime_error(guides.size() == 1 ? "inputs: the guide is missing or empty"
                                                   : "inputs: guide " + std::to_string(i + 1) + " is missing or empty");
@@ -466,16 +466,16 @@ void check_inputs(const h3_inputs& in) {
   if (in.sheet_count < 0) throw std::runtime_error("inputs: sheet_count must be non-negative");
   if (in.sheet_count > 0 || in.sheet || in.sheet_width > 0 || in.sheet_height > 0) {
     if (in.sheet_count > 0 && !in.sheets) throw std::runtime_error("inputs: sheets pointer is null");
-    const std::vector<h3_picture> sheets = engine::input_sheets(in);
+    const std::vector<tela_picture> sheets = engine::input_sheets(in);
     for (std::size_t i = 0; i < sheets.size(); ++i)
       if (!sheets[i].rgb || sheets[i].width <= 0 || sheets[i].height <= 0)
         throw std::runtime_error(sheets.size() == 1 ? "inputs: the sheet is missing or empty"
                                                     : "inputs: sheet " + std::to_string(i + 1) + " is missing or empty");
   }
   if (!in.prompt) throw std::runtime_error("inputs: the prompt is missing");
-  const std::vector<h3_audio_ref> audios = engine::input_audios(in);
+  const std::vector<tela_audio_ref> audios = engine::input_audios(in);
   for (std::size_t i = 0; i < audios.size(); ++i) {
-    const h3_audio_ref& a = audios[i];
+    const tela_audio_ref& a = audios[i];
     if (!a.pcm || a.samples <= 0 || a.rate <= 0 || a.channels <= 0)
       throw std::runtime_error(audios.size() == 1
                                    ? "inputs: the audio has no samples, rate or channels"
@@ -529,7 +529,7 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
         [](const engine::RefModBlock& b) { return b.kind != refmod::Kind::audio; }));
   }
   if (!s.eff_pack.pins.empty()) {
-    const std::vector<h3_picture> sheets = engine::input_sheets(s.eff);
+    const std::vector<tela_picture> sheets = engine::input_sheets(s.eff);
     for (std::size_t i = 0; i < std::min(sheets.size(), s.eff_pack.pins.size()); ++i)
       if (s.eff_pack.pins[i] >= 0) s.keyframes.pinned.push_back(sheets[i]);
   }
@@ -569,7 +569,7 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
     s.relay.base.frames = s.geometry.frames, s.relay.base.width = s.geometry.width, s.relay.base.height = s.geometry.height;
     s.relay.base.video_t = s.geometry.video_t, s.relay.base.video_h = s.geometry.height / 16,
     s.relay.base.video_w = s.geometry.width / 16;
-    s.relay.emit(H3_STAGE_ENCODE_START);
+    s.relay.emit(TELA_STAGE_ENCODE_START);
   }
 }
 

@@ -40,7 +40,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 
 constexpr int k_dit_dim = 5376, k_dit_ffn = 14336, k_dit_heads = 56, k_dit_head_dim = attn::k_head_dim;
 constexpr int k_dit_attn_dim = k_dit_heads * k_dit_head_dim, k_dit_qkv_dim = 3 * k_dit_attn_dim;

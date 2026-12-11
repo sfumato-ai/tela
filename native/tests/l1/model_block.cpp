@@ -15,7 +15,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 
 constexpr int tested_blocks[] = {0, 49};
 struct Reference {

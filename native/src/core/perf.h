@@ -10,13 +10,13 @@
 
 #if defined(__has_include)
 #if __has_include(<nvtx3/nvToolsExt.h>)
-#define H3_HAS_NVTX 1
+#define TELA_HAS_NVTX 1
 #define NVTX_AS_SYSTEM_HEADER
 #include <nvtx3/nvToolsExt.h>
 #endif
 #endif
 
-namespace h3::perf {
+namespace tela::perf {
 
 struct Fusion {
   std::atomic<bool> seen{false};
@@ -132,7 +132,7 @@ struct State {
 State& state();
 
 struct Range {
-#ifdef H3_HAS_NVTX
+#ifdef TELA_HAS_NVTX
   explicit Range(const char* name) { nvtxRangePushA(name); }
   ~Range() { nvtxRangePop(); }
 #else

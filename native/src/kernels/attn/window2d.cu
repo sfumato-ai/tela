@@ -8,14 +8,14 @@
 #include <cstdint>
 #include <string>
 
-namespace h3::attn::window2d {
+namespace tela::attn::window2d {
 namespace {
 
 constexpr int k_tile = 64;
 constexpr float k_log2_e = 1.4426950408889634f;
 constexpr float k_neg_inf_guard = -1e30f;
 
-using namespace h3::attn::ptx;
+using namespace tela::attn::ptx;
 
 template <int D>
 constexpr int k_row_bytes = D * 2;
@@ -518,39 +518,39 @@ void dispatch_clamp(const Args& a, cudaStream_t stream) {
 }
 
 void attend(const Args& args, cudaStream_t stream) {
-  H3_CHECK(args.q != nullptr && args.out != nullptr, "window2d::attend: null q or out pointer");
-  H3_CHECK(args.t_q > 0 && args.height > 0 && args.width > 0, "window2d::attend: non-positive t_q/height/width");
-  H3_CHECK(args.height <= 32767 && args.width <= 32767, "window2d::attend: spatial dims exceed 32767");
-  H3_CHECK(args.q_heads > 0 && args.kv_heads > 0 && (args.q_heads % args.kv_heads) == 0,
+  TELA_CHECK(args.q != nullptr && args.out != nullptr, "window2d::attend: null q or out pointer");
+  TELA_CHECK(args.t_q > 0 && args.height > 0 && args.width > 0, "window2d::attend: non-positive t_q/height/width");
+  TELA_CHECK(args.height <= 32767 && args.width <= 32767, "window2d::attend: spatial dims exceed 32767");
+  TELA_CHECK(args.q_heads > 0 && args.kv_heads > 0 && (args.q_heads % args.kv_heads) == 0,
            "window2d::attend: invalid q_heads/kv_heads");
-  H3_CHECK(args.head_dim == 64 || args.head_dim == 128,
+  TELA_CHECK(args.head_dim == 64 || args.head_dim == 128,
            "window2d::attend: unsupported head_dim " + std::to_string(args.head_dim));
-  H3_CHECK(kernels::is_aligned16(args.q) && kernels::is_aligned16(args.out),
+  TELA_CHECK(kernels::is_aligned16(args.q) && kernels::is_aligned16(args.out),
            "window2d::attend: q and out must be 16-byte aligned");
 
   Args norm = args;
   if (norm.scale <= 0.0f) norm.scale = 1.0f / std::sqrt(float(norm.head_dim));
 
   if (norm.num_planes > 0) {
-    H3_CHECK(norm.t_q == 1 && norm.num_planes <= k_max_planes,
+    TELA_CHECK(norm.t_q == 1 && norm.num_planes <= k_max_planes,
              "window2d::attend: explicit plane mode requires t_q == 1 and num_planes <= k_max_planes");
     for (int i = 0; i < norm.num_planes; ++i) {
-      H3_CHECK(norm.planes[i].k != nullptr && norm.planes[i].v != nullptr, "window2d::attend: null plane k/v");
-      H3_CHECK(kernels::is_aligned16(norm.planes[i].k) && kernels::is_aligned16(norm.planes[i].v),
+      TELA_CHECK(norm.planes[i].k != nullptr && norm.planes[i].v != nullptr, "window2d::attend: null plane k/v");
+      TELA_CHECK(kernels::is_aligned16(norm.planes[i].k) && kernels::is_aligned16(norm.planes[i].v),
                "window2d::attend: plane k/v must be 16-byte aligned");
-      H3_CHECK(norm.planes[i].win_h > 0 && norm.planes[i].win_w > 0, "window2d::attend: non-positive plane window");
+      TELA_CHECK(norm.planes[i].win_h > 0 && norm.planes[i].win_w > 0, "window2d::attend: non-positive plane window");
     }
   } else {
-    H3_CHECK(norm.k != nullptr && norm.v != nullptr, "window2d::attend: null k or v");
-    H3_CHECK(kernels::is_aligned16(norm.k) && kernels::is_aligned16(norm.v),
+    TELA_CHECK(norm.k != nullptr && norm.v != nullptr, "window2d::attend: null k or v");
+    TELA_CHECK(kernels::is_aligned16(norm.k) && kernels::is_aligned16(norm.v),
              "window2d::attend: k and v must be 16-byte aligned");
-    H3_CHECK(norm.past_frames >= 0, "window2d::attend: negative past_frames");
+    TELA_CHECK(norm.past_frames >= 0, "window2d::attend: negative past_frames");
     if (norm.past_frames > 0) {
-      H3_CHECK(norm.k_past != nullptr && norm.v_past != nullptr, "window2d::attend: null k_past/v_past");
-      H3_CHECK(kernels::is_aligned16(norm.k_past) && kernels::is_aligned16(norm.v_past),
+      TELA_CHECK(norm.k_past != nullptr && norm.v_past != nullptr, "window2d::attend: null k_past/v_past");
+      TELA_CHECK(kernels::is_aligned16(norm.k_past) && kernels::is_aligned16(norm.v_past),
                "window2d::attend: k_past/v_past must be 16-byte aligned");
     }
-    H3_CHECK(norm.win_h > 0 && norm.win_w > 0, "window2d::attend: non-positive window");
+    TELA_CHECK(norm.win_h > 0 && norm.win_w > 0, "window2d::attend: non-positive window");
     if (norm.temporal_window <= 0) norm.temporal_window = norm.past_frames + norm.t_q;
   }
 

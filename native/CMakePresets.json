@@ -14,7 +14,7 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_CUDA_ARCHITECTURES": "86;89;120",
-        "H3_TESTS": "ON"
+        "TELA_TESTS": "ON"
       }
     },
     {
@@ -54,7 +54,7 @@
       "inherits": "dev",
       "displayName": "Release build without tests (sm_86, sm_89, sm_120)",
       "cacheVariables": {
-        "H3_TESTS": "OFF"
+        "TELA_TESTS": "OFF"
       }
     },
     {
@@ -65,7 +65,7 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "CMAKE_CUDA_ARCHITECTURES": "86",
-        "H3_TESTS": "ON",
+        "TELA_TESTS": "ON",
         "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined"
@@ -79,7 +79,7 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "CMAKE_CUDA_ARCHITECTURES": "86",
-        "H3_TESTS": "ON",
+        "TELA_TESTS": "ON",
         "CMAKE_CXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread"

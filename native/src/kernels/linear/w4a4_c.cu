@@ -1,4 +1,4 @@
-#include "h3/w4a4_c.h"
+#include "tela/w4a4_c.h"
 
 #include "core/check.h"
 #include "core/math.h"
@@ -18,8 +18,8 @@
 
 namespace {
 
-using namespace h3::linear;
-using namespace h3::linear::int4::detail;
+using namespace tela::linear;
+using namespace tela::linear::int4::detail;
 
 thread_local std::string g_last_error;
 
@@ -39,7 +39,7 @@ void validate_common_dims(const char* tag, int m, int k, int rank, int group_siz
   if (k % group_size != 0)
     throw std::invalid_argument(std::string(tag) + ": k (" + std::to_string(k) +
                                 ") must be divisible by group_size (" + std::to_string(group_size) + ")");
-  if (rank < 0 || rank > h3::linear::int4::max_rank || (rank % 8) != 0)
+  if (rank < 0 || rank > tela::linear::int4::max_rank || (rank % 8) != 0)
     throw std::invalid_argument(std::string(tag) + ": invalid rank " + std::to_string(rank) +
                                 " (must be 0..64, multiple of 8)");
 }
@@ -54,11 +54,11 @@ void check_aligned(const char* fn, std::initializer_list<std::pair<const char*, 
 bool is_bump_layout(const void* q_u8, const void* x_scale_f16, const void* lora_t_bf16, int m, int k, int rank,
                     int group_size) {
   const auto* base = static_cast<const std::uint8_t*>(q_u8);
-  const std::size_t off_scale = h3::round_up(std::size_t(m) * (k / 2), std::size_t(128));
+  const std::size_t off_scale = tela::round_up(std::size_t(m) * (k / 2), std::size_t(128));
   if (static_cast<const std::uint8_t*>(x_scale_f16) != base + off_scale) return false;
   if (rank == 0) return true;
   const int stride = align_stride(m);
-  const std::size_t off_lora = h3::round_up(off_scale + std::size_t(k / group_size) * stride * sizeof(__half), std::size_t(128));
+  const std::size_t off_lora = tela::round_up(off_scale + std::size_t(k / group_size) * stride * sizeof(__half), std::size_t(128));
   return static_cast<const std::uint8_t*>(lora_t_bf16) == base + off_lora;
 }
 
@@ -72,7 +72,7 @@ size_t scratch_bytes_impl(int m, int k, int rank, int group_size) {
     if constexpr (IsW4A8)
       return w4a8::coded_bytes(Input::plain, m, k, rank, group_size);
     else
-      return h3::linear::int4::coded_bytes(Input::plain, m, k, rank, group_size);
+      return tela::linear::int4::coded_bytes(Input::plain, m, k, rank, group_size);
   } catch (const std::exception& e) {
     g_last_error = e.what();
     return 0;
@@ -96,7 +96,7 @@ int run_quant_linear(const void* x_bf16, const void* smooth_bf16, const void* lo
       throw std::invalid_argument(std::string(kFn) + ": n (" + std::to_string(n) + ") must be > 0 and divisible by 8");
     if (m == 0) return 0;
     const std::size_t need = IsW4A8 ? w4a8::coded_bytes(Input::plain, m, k, rank, group_size)
-                                    : h3::linear::int4::coded_bytes(Input::plain, m, k, rank, group_size);
+                                    : tela::linear::int4::coded_bytes(Input::plain, m, k, rank, group_size);
     if (!scratch || scratch_bytes < need)
       throw std::invalid_argument(std::string(kFn) + ": scratch_bytes (" + std::to_string(scratch_bytes) +
                                   ") < required (" + std::to_string(need) + ")");
@@ -127,8 +127,8 @@ int run_quant_linear(const void* x_bf16, const void* smooth_bf16, const void* lo
       const Coded coded = w4a8::quantize(Input::plain, x, m, k, w, scratch, stream);
       w4a8::multiply(coded, w, y, stream);
     } else {
-      const Coded coded = h3::linear::int4::quantize(Input::plain, x, m, k, w, scratch, stream);
-      h3::linear::int4::multiply(coded, w, y, stream);
+      const Coded coded = tela::linear::int4::quantize(Input::plain, x, m, k, w, scratch, stream);
+      tela::linear::int4::multiply(coded, w, y, stream);
     }
     return 0;
   } catch (const std::exception& e) {
@@ -177,7 +177,7 @@ int tela_w4a4_quantize_down(const void* x_bf16, const void* smooth_bf16, const v
     w.group_size = group_size;
 
     if (is_bump_layout(q_u8, x_scale_f16, lora_t_bf16, m, k, rank, group_size)) {
-      h3::linear::int4::quantize(Input::plain, static_cast<const __nv_bfloat16*>(x_bf16), m, k, w, q_u8, stream);
+      tela::linear::int4::quantize(Input::plain, static_cast<const __nv_bfloat16*>(x_bf16), m, k, w, q_u8, stream);
       return 0;
     }
 
@@ -234,7 +234,7 @@ int tela_w4a4_gemm(const void* q_u8, const void* x_scale_f16, const void* lora_t
     w.group_size = group_size;
 
     auto stream = reinterpret_cast<cudaStream_t>(cuda_stream);
-    h3::linear::int4::multiply(x, w, static_cast<__nv_bfloat16*>(out_bf16), stream);
+    tela::linear::int4::multiply(x, w, static_cast<__nv_bfloat16*>(out_bf16), stream);
     return 0;
   } catch (const std::exception& e) {
     return set_error(e.what());

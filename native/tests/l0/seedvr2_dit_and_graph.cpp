@@ -25,8 +25,8 @@
 namespace {
 
 using check::require;
-using namespace h3;
-using namespace h3::models::seedvr2;
+using namespace tela;
+using namespace tela::models::seedvr2;
 namespace fs = std::filesystem;
 
 struct SyntheticDit {

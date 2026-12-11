@@ -9,7 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::models::seedvr2::ops {
+namespace tela::models::seedvr2::ops {
 
 void patchify_33ch(const float* x_cthw, const float* cond_cthw, __nv_bfloat16* out_tokens, int t, int h, int w,
                    cudaStream_t stream);

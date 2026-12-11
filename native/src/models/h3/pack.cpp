@@ -15,7 +15,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::engine {
+namespace tela::engine {
 namespace {
 
 using layout::Kind;
@@ -542,8 +542,8 @@ PackSettings effective_pack_settings(const PackSettings& settings, std::span<con
   return out;
 }
 
-h3_inputs inputs_with_keyframe_canvas(const h3_inputs& inputs, const Encoded& e) {
-  h3_inputs out = inputs;
+tela_inputs inputs_with_keyframe_canvas(const tela_inputs& inputs, const Encoded& e) {
+  tela_inputs out = inputs;
   if (out.width == 0 && out.height == 0 && !e.keyframes.empty()) {
     out.width = e.keyframes.front().w * k_latent_pixels;
     out.height = e.keyframes.front().h * k_latent_pixels;
@@ -552,7 +552,7 @@ h3_inputs inputs_with_keyframe_canvas(const h3_inputs& inputs, const Encoded& e)
 }
 
 void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, AudioMode eff_audio,
-                        const h3_inputs& inputs, const PackSettings& settings, bool allow_cfg) {
+                        const tela_inputs& inputs, const PackSettings& settings, bool allow_cfg) {
   const std::uint64_t seed = inputs.seed;
   r.text = e.prompt.states;
   r.visual_aug = settings.visual_aug, r.audio_aug = settings.audio_aug;
@@ -685,7 +685,7 @@ std::vector<PackedSheet> sheet_views(const PreparedInputs& p, int wi = -1) {
   return out;
 }
 
-PreparedInputs prepare_inputs(const Encoded& e, const h3_inputs& inputs, const PackSettings& settings, std::string_view who) {
+PreparedInputs prepare_inputs(const Encoded& e, const tela_inputs& inputs, const PackSettings& settings, std::string_view who) {
   PreparedInputs p;
   p.g = geometry(inputs_with_keyframe_canvas(inputs, e), effective_pack_settings(settings, e.refmods));
   check_pieces(e, p.g, settings.audio_mode);
@@ -729,7 +729,7 @@ std::vector<PackedAudio> standalone_audio_views(const PreparedInputs& p) {
 
 }
 
-model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSettings& settings) {
+model::Request pack(const Encoded& e, const tela_inputs& inputs, const PackSettings& settings) {
   const PreparedInputs p = prepare_inputs(e, inputs, settings, "pack");
   const std::vector<PackedRefMod> packed_rms = pack_refmod_views(e.refmods, p.rm_rows);
   const std::vector<PackedSheet> packed_sheets = sheet_views(p);
@@ -1145,7 +1145,7 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
   }
 }
 
-WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const PackSettings& settings,
+WindowPackContext pack_windows(const Encoded& e, const tela_inputs& inputs, const PackSettings& settings,
                                const WindowPlan& plan, bool is_window_rope_global,
                                std::span<const Prompt> window_prompts) {
   const PreparedInputs p = prepare_inputs(e, inputs, settings, "pack_windows");

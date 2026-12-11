@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::models::h3 {
+namespace tela::models::h3 {
 namespace {
 
 int round_to_32(double v) noexcept { return std::max(32, int(std::nearbyint(v / 32.0)) * 32); }
@@ -178,7 +178,7 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
 
   if (opts.latent_upscaler.mode == model::LatentUpscaleMode::upscale_only) return;
 
-  h3_inputs eff2 = s.eff;
+  tela_inputs eff2 = s.eff;
   eff2.width = w2;
   eff2.height = h2;
   engine::PackSettings pack2 = s.eff_pack;

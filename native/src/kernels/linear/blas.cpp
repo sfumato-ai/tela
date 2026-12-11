@@ -13,7 +13,7 @@
 #include <string>
 #include <unordered_map>
 
-namespace h3::linear {
+namespace tela::linear {
 namespace {
 
 struct Descs {

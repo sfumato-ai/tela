@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <stdexcept>
 
-namespace h3::nn {
+namespace tela::nn {
 namespace {
 
 int next_chunk_rows(int r0, int end_row, int base_chunk, int fused_step, const MlpHooks& hooks) noexcept {

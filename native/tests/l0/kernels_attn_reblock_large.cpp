@@ -17,7 +17,7 @@
 #include <string>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 using check::require;
 using test_gpu::DeviceBuf;
 
@@ -238,7 +238,7 @@ void test_boundary_and_spark_e2e(bool fast) {
           std::memcpy(&kh[std::size_t(r) * k_dim], &hk[(std::size_t(r) * heads + h) * k_dim], k_dim * 2);
           std::memcpy(&vh[std::size_t(r) * k_dim], &hv[(std::size_t(r) * heads + h) * k_dim], k_dim * 2);
         }
-        oracle_by_head.push_back(h3::oracle::exact(qh.data(), kh.data(), vh.data(), rows, scale, probe_queries));
+        oracle_by_head.push_back(tela::oracle::exact(qh.data(), kh.data(), vh.data(), rows, scale, probe_queries));
       }
     }
 

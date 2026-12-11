@@ -10,7 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::kernels {
+namespace tela::kernels {
 namespace {
 
 constexpr int k_gqa_d = 256;
@@ -292,25 +292,25 @@ void launch_dense(const GqaPrefill& a, float scale_log2e, float inv_softcap, flo
 }
 
 void gqa_prefill(const GqaPrefill& a, cudaStream_t stream) {
-  H3_CHECK(a.tokens > 0 && a.kv_len > 0, "gqa_prefill: tokens and kv_len must be positive");
-  H3_CHECK(a.pos0 >= 0, "gqa_prefill: negative pos0");
-  H3_CHECK(a.head_dim == k_gqa_d, "gqa_prefill: head_dim must be 256");
-  H3_CHECK(a.q_heads > 0 && a.kv_heads > 0 && (a.q_heads % a.kv_heads) == 0,
+  TELA_CHECK(a.tokens > 0 && a.kv_len > 0, "gqa_prefill: tokens and kv_len must be positive");
+  TELA_CHECK(a.pos0 >= 0, "gqa_prefill: negative pos0");
+  TELA_CHECK(a.head_dim == k_gqa_d, "gqa_prefill: head_dim must be 256");
+  TELA_CHECK(a.q_heads > 0 && a.kv_heads > 0 && (a.q_heads % a.kv_heads) == 0,
            "gqa_prefill: invalid q_heads/kv_heads");
-  H3_CHECK(a.q != nullptr && a.k != nullptr && a.v != nullptr && a.out != nullptr,
+  TELA_CHECK(a.q != nullptr && a.k != nullptr && a.v != nullptr && a.out != nullptr,
            "gqa_prefill: null q, k, v or out pointer");
-  H3_CHECK(is_aligned16(a.q) && is_aligned16(a.k) && is_aligned16(a.v) && is_aligned8(a.out),
+  TELA_CHECK(is_aligned16(a.q) && is_aligned16(a.k) && is_aligned16(a.v) && is_aligned8(a.out),
            "gqa_prefill: q/k/v must be 16-byte aligned and out must be 8-byte aligned");
-  H3_CHECK(a.window_size >= 0, "gqa_prefill: negative window_size");
-  H3_CHECK(a.softcap == 0.f || (std::isfinite(a.softcap) && a.softcap > 0.f),
+  TELA_CHECK(a.window_size >= 0, "gqa_prefill: negative window_size");
+  TELA_CHECK(a.softcap == 0.f || (std::isfinite(a.softcap) && a.softcap > 0.f),
            "gqa_prefill: softcap must be 0 or finite positive");
-  H3_CHECK(a.attn_scale == 0.f || (std::isfinite(a.attn_scale) && a.attn_scale > 0.f),
+  TELA_CHECK(a.attn_scale == 0.f || (std::isfinite(a.attn_scale) && a.attn_scale > 0.f),
            "gqa_prefill: attn_scale must be 0 or finite positive");
   const std::size_t q_bytes =
       static_cast<std::size_t>(a.tokens) * a.q_heads * k_gqa_d * sizeof(__nv_bfloat16);
   const std::size_t kv_bytes =
       static_cast<std::size_t>(a.kv_len) * a.kv_heads * k_gqa_d * sizeof(__nv_bfloat16);
-  H3_CHECK(!overlaps(a.out, q_bytes, a.q, q_bytes) && !overlaps(a.out, q_bytes, a.k, kv_bytes) &&
+  TELA_CHECK(!overlaps(a.out, q_bytes, a.q, q_bytes) && !overlaps(a.out, q_bytes, a.k, kv_bytes) &&
                !overlaps(a.out, q_bytes, a.v, kv_bytes),
            "gqa_prefill: out overlaps q, k, or v");
 
