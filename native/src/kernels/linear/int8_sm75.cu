@@ -50,6 +50,10 @@ __global__ void __launch_bounds__(256, (FastK && Mode != Sm75Int8Mode::dual_swig
                           const std::int8_t* __restrict__ w, const float* __restrict__ w_scale,
                           const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ y, Gate gate,
                           int swizzle_log_tile) {
+  // Turing-only: on sm_80+ the host side dispatches to the native INT8 path, so this body compiles only
+  // for < sm_80 (it otherwise spills into the sm_120 cubin).
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+
   __shared__ Sm75Int8Smem sm;
   cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<4> swizzle;
   const cutlass::gemm::GemmCoord tile = swizzle.get_tile_offset(swizzle_log_tile);
@@ -271,6 +275,8 @@ __global__ void __launch_bounds__(256, (FastK && Mode != Sm75Int8Mode::dual_swig
       if (half == 0) __syncthreads();
     }
   }
+
+#endif
 }
 
 template <Sm75Int8Mode Mode>

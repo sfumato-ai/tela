@@ -73,6 +73,7 @@ struct Tile {
       cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<8>, stages, typename Ops::Math,
       cutlass::conv::IteratorAlgorithm::kOptimized>::Kernel;
 
+  static constexpr bool legacy_sm75 = LegacySm75;
   static constexpr int threads = Kernel::kThreadCount;
   static constexpr int alignment = 128 / cutlass::sizeof_bits<Element>::value;
   static_assert(Kernel::WarpCount::kK == 1, "the epilogue reads one K partition per accumulator");
@@ -81,6 +82,14 @@ struct Tile {
 // Epilogue reuses freed mainloop smem as 16 x (warp_n + 4) FP32 slices (+4 float pad avoids bank conflicts) for coalesced uint4 FP16 stores.
 template <Format format, class Tile, bool EmitMoments>
 __global__ void __launch_bounds__(Tile::threads) convolve_kernel(typename Tile::Kernel::Params params, Epilogue epilogue) {
+  // Turing tiles and sm_80+ tiles are mutually exclusive per arch: compiling the dead one only inflates the
+  // cubin (LegacySm75 tiles spill ~1.9 KB of stack on sm_120, Sm80 tiles spill on sm_75).
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+  constexpr bool k_arch_legacy = true;
+#else
+  constexpr bool k_arch_legacy = false;
+#endif
+  if constexpr (Tile::legacy_sm75 == k_arch_legacy) {
   using Kernel = typename Tile::Kernel;
   using Mma = typename Kernel::Mma;
   constexpr int warp_n = Kernel::WarpShape::kN;
@@ -259,7 +268,11 @@ __global__ void __launch_bounds__(Tile::threads) convolve_kernel(typename Tile::
   if constexpr (EmitMoments) {
     if (col_valid) flush_moments();
   }
-}
+
+  } else {
+    (void)params;
+    (void)epilogue;
+  }}
 
 template <Format format, class Tile>
 void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const __half* residual, __half* y,

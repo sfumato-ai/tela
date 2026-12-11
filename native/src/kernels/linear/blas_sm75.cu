@@ -94,6 +94,9 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
                           int m, int n, int k, std::int64_t ldw, std::int64_t ldx, std::int64_t ldy,
                           std::int64_t stride_w, std::int64_t stride_x, std::int64_t stride_y, float alpha, float beta,
                           bool trans_w, bool trans_x, int log_tile) {
+  // Turing-only: on sm_80+ the host side dispatches to cuBLASLt, so this body compiles only for < sm_80.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+
   constexpr int k_warps = kThreads / 32;
   constexpr int k_wm_tiles = 2;
   constexpr int k_wn_tiles = (kBN == 128) ? 8 : 4;
@@ -304,6 +307,8 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
       }
     }
   }
+
+#endif
 }
 
 template <int kBM, int kBN, int kThreads, int kMinBlocks>
