@@ -38,6 +38,15 @@ C++/CUDA personas read `docs/CODING_STYLE.md` first (never external coding/style
   Cover 4 beats in order: (1) What works today, (2) The problem, (3) What this changes, (4) What it buys & tradeoffs.
 - **Technical reviews (`GENERAL_OF_PRS`, `BIG_CHIEF_UNSLOP`, PR proofs):** Keep exact `file:line`, CLI flags, and measured metrics.
 
+## Mandatory Visual Inspection Law (Zero-Lie Rule)
+
+Every agent touching a model, kernel, sampler, VAE, quantizer, or visual feature **MUST open and inspect the actual rendered frames itself** — never claim "clean", "works", or approve from metrics, subagent summaries, or zoomed-out contact sheets:
+
+1. **Open the real media + 1:1 crops:** Open the playable `.mp4` (or full `.png`) directly via `read_file`, **and** crop & open **1:1 native-resolution crops of faces, eyes, hands, held objects, and fine edges at start (`f0`), middle, and end**.
+2. **Defect checklist (ANY hit = FAIL / HOLD, zero exceptions):** zombie/dead/asymmetrical eyes; hollow, melted, or plastic faces; doubled/ghosted headbands, eyebrows, or hairlines; smeared, extra, or melted fingers/hands/held objects; Frame-0 blowup, color inversion, or fried highlights; block/mosaic/speckle artifacts; temporal flicker or warping backgrounds; softness, desaturation, or audio/lip-sync drift vs baseline or official PyTorch reference.
+3. **Read upstream repo before debugging a model:** Always read the upstream GitHub **README, PRs, and Issues** first (exact supported clip duration, step count, CFG/negative prompt, VAE decoder, prompt format) — never debug an unsupported duration/config and blame the port.
+4. **`/gh-check` publishing law:** Every media block on `/gh-check` **MUST** carry an explicit top badge (**`FINAL RENDER`** or **`DEBUG EXPERIMENT`** — never mix them, never put `✅` on anything with a visible defect) and **3 plain lines directly above it**: (a) exact engine/model/quant/VAE/resolution/duration/time, (b) what is being tested, (c) every defect observed in the 1:1 start/mid/end crops (or `0 defects on 1:1 start/mid/end crops`).
+
 ## Pre-Merge Gates & Code Discipline
 
 - **Build & verification (SSOT):** Run **[CONTRIBUTING.md Step 2](CONTRIBUTING.md#step-2--build--local-gates)** in order (static lints → full Release build → CPU/L0/spill/racecheck/roofline/memory gates).
