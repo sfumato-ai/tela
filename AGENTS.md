@@ -45,7 +45,12 @@ Every agent touching a model, kernel, sampler, VAE, quantizer, or visual feature
 1. **Open the real media + 1:1 crops:** Open the playable `.mp4` (or full `.png`) directly via `read_file`, **and** crop & open **1:1 native-resolution crops of faces, eyes, hands, held objects, and fine edges at start (`f0`), middle, and end**.
 2. **Defect checklist (ANY hit = FAIL / HOLD, zero exceptions):** zombie/dead/asymmetrical eyes; hollow, melted, or plastic faces; doubled/ghosted headbands, eyebrows, or hairlines; smeared, extra, or melted fingers/hands/held objects; Frame-0 blowup, color inversion, or fried highlights; block/mosaic/speckle artifacts; temporal flicker or warping backgrounds; softness, desaturation, or audio/lip-sync drift vs baseline or official PyTorch reference.
 3. **Read upstream repo before debugging a model:** Always read the upstream GitHub **README, PRs, and Issues** first (exact supported clip duration, step count, CFG/negative prompt, VAE decoder, prompt format) — never debug an unsupported duration/config and blame the port.
-4. **`/gh-check` publishing law:** Every media block on `/gh-check` **MUST** carry an explicit top badge (**`FINAL RENDER`** or **`DEBUG EXPERIMENT`** — never mix them, never put `✅` on anything with a visible defect) and **3 plain lines directly above it**: (a) exact engine/model/quant/VAE/resolution/duration/time, (b) what is being tested, (c) every defect observed in the 1:1 start/mid/end crops (or `0 defects on 1:1 start/mid/end crops`).
+4. **`/gh-check` publishing law (NON-NEGOTIABLE):** Every section on `/gh-check` **MUST** carry an explicit top badge (**`FINAL RENDER`** or **`DEBUG EXPERIMENT`** — never mix them, never put `✅` on anything with a visible defect) and **these 5 mandatory plain-English lines in exact order at the very top of the section (directly above the media)**:
+   - **`What it is:`** 1 plain-English sentence (zero ML/CUDA jargon) explaining what this PR, feature, or model actually is.
+   - **`What problem it solves:`** 1 plain-English sentence explaining what was broken, missing, or slow before and why it matters.
+   - **`Exact config & timings:`** exact engine/model/quant/VAE/resolution/duration/wall time/speedup/VRAM.
+   - **`What is being tested:`** what the renders compare or prove.
+   - **`1:1 crop & video verdict:`** every defect observed after opening the real `.mp4`/`.png` + 1:1 start/mid/end crops (or `0 defects on 1:1 start/mid/end crops`).
 
 ## Pre-Merge Gates & Code Discipline
 
