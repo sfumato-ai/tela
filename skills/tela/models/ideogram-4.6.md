@@ -63,7 +63,7 @@ Passing `--checkpoint ideogram_4.6_int8_convrot.safetensors` (or `ideogram_4.6_b
 | `--quant dit=...` | checkpoint native | Supports `int8` or `bf16` only (`int4`/`w4a8`/`nvfp4` fail fast). Pre-quantized INT8 checkpoints reject `dit=bf16`; BF16 checkpoints support both `dit=bf16` and on-the-fly ConvRot-256 `dit=int8`. |
 | `--quant text=...` | `auto` (`int8` preferred) | Supports `auto`, `int8`, `bf16`, `int4`, `w4a8`, `nvfp4`, `nvfp4a8`. |
 | `--vae <path>` | auto `flux2-vae.safetensors` | Explicit Flux.2 VAE path or bare filename in `vae/`. |
-| `--vram-budget <tier>` | `auto` | Streams cleanly down to `6gb` minimum (`8gb`, `12gb`, etc.), bit-exact (`0/2048` diff) with full residency. |
+| `--vram-budget <tier>` | `auto` | Streams cleanly down to **`3gb` VRAM + `8gb` RAM** (`2.03 GiB` 1K T2I, `2.64 GiB` `--ref` edit, `2.62 GiB` native 2K; `<1 GB` cgroup RAM), bit-exact (`0.0` MAE / `∞ dB` PSNR) with full 24 GB residency. |
 | `--cuda-graph <auto\|on\|off>` | `auto` | Static-shape CUDA Graph capture enabled automatically when resident. |
 | `--preset ideogram4.6` | optional | Sets `--steps 12 --sampler euler --width 1024 --height 1024 --quant dit=int8 --quant text=int8`. Omit `--preset ideogram4.6` on `--ref` edits if you want auto-sizing from `ref[0]` (because the preset pins `1024×1024`). |
 

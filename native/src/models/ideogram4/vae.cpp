@@ -452,6 +452,7 @@ void AutoEncoder::release_encoder() noexcept {
   enc_arena_.release();
   enc_ = {};
   has_enc_ = false;
+  if (!has_dec_) scratch_.release();
 }
 
 void AutoEncoder::release_decoder() noexcept {
@@ -459,6 +460,7 @@ void AutoEncoder::release_decoder() noexcept {
   dec_arena_.release();
   dec_ = {};
   has_dec_ = false;
+  if (!has_enc_) scratch_.release();
 }
 
 void AutoEncoder::release_vram() noexcept {
@@ -673,7 +675,7 @@ std::vector<float> AutoEncoder::encode(const std::uint8_t* rgb_u8, int height, i
   throw_if_cancelled(cancel_flag_);
 
   const std::size_t usable = vram::usable_bytes_or_fallback(device_, scratch_.capacity(), vram_budget_bytes);
-  const std::size_t est_bytes = std::size_t(height) * width * cfg_.ch * 6u + (std::size_t(256) << 20);
+  const std::size_t est_bytes = std::size_t(height) * width * cfg_.ch * 10u + (std::size_t(256) << 20);
   const bool need_tile = (std::int64_t(height) * width > 2048LL * 2048LL) || (est_bytes > usable);
   if (!need_tile) return encode_tile(rgb_u8, height, width, stream);
 

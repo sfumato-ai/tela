@@ -576,7 +576,7 @@ tela render --checkpoint ideogram_4.6_int8_convrot.safetensors \
   --prompt "Photograph of the woman from the first image wearing the tailored outfit from the second image inside the stone courtyard from the third image." \
   -o ideogram_3ref.png
 
-# 16d. Native 2048x2048 2K Poster, Low-VRAM Streaming (down to 6gb), BF16, and LoRA :fold
+# 16d. Native 2048x2048 2K Poster, Low-VRAM Streaming (down to 3gb VRAM + 8gb RAM), BF16, and LoRA :fold
 tela render --checkpoint ideogram_4.6_int8_convrot.safetensors --size 2048x2048 --steps 12 --seed 77 \
   --prompt 'High-fashion 2K campaign poster reading "ATELIER MILANO" at the top, travertine pavilion at dusk.' \
   -o ideogram_2k.png
