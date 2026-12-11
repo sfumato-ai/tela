@@ -51,6 +51,27 @@ H3_REQUIRE_CODEC_GAZER=1 ctest --test-dir build -L cpu --output-on-failure
 - **`BIG_CHIEF_UNSLOP` audit:** Run [BIG_CHIEF_UNSLOP](docs/HOUSE/BIG_CHIEF_UNSLOP.md) against [docs/CODING_STYLE.md](docs/CODING_STYLE.md) on big, architectural, multi-file, or external PRs (small `< 250`-line PRs are covered by automated CI above).
 - **Architectural specs and multi-file PRs:** Review with the 3 House Code Auditors: [Simplicity](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md), [Maintainability](docs/HOUSE/AUDITOR_CODE_MAINTAINABILITY.md), and [Extensibility](docs/HOUSE/AUDITOR_CODE_EXTENSIBILITY.md).
 
+## Writing Model-Agnostic Features (Where Code Goes)
+
+`tela` is a multi-model engine; never hardcode a general capability inside `models/h3/` when other model families can share its core. Place code in the layer that owns the concept (see [docs/CODING_STYLE.md](docs/CODING_STYLE.md) §2 for the full dependency graph):
+
+| Directory | Owns | Boundary Rule |
+| :--- | :--- | :--- |
+| `native/src/core/` | OS quarantine, CUDA RAII, allocators (`Arena`/`Bump`/`Heap`/`Ring`), `Safetensors`, `Perf` | Zero ML or tensor concepts. |
+| `native/src/kernels/` | Hand-tuned CUDA/PTX math primitives | Never includes `nn/` or `models/`. |
+| `native/src/lora/` | LoRA factor math & `:branch` fusion kernels | Zero hardcoded model dimensions. |
+| `native/src/models/common/` | Model-agnostic runtime (samplers, CUDA graph cache, quantizer, tokenizer, VRAM/fit planners, shared feature math & loaders) | Never includes `models/<family>/`. |
+| `native/src/engine/` | Family-agnostic runtime facade (`ModelSpec`, `Pipeline`, `Options`, C ABI, media/inpaint) | Only `engine/registry.cpp` includes `models/<family>/`. |
+| `native/src/models/<family>/` | Self-contained per-family architecture, config, options, prompt format, and thin feature adapters | Family-only wiring (e.g., `models/h3/`, `models/seedvr2/`, `models/relayvsr/`). |
+| `native/apps/tela/` | Thin CLI & HTTP server (`render`, `serve`, `quantize`) | Zero `models/<family>/` includes; passes plain value structs / C ABI into `engine/`. |
+
+**Checklist for adding a cross-model capability** (steering/dials, LoRA, ControlNet, caching, samplers, token/spectral acceleration):
+1. **Shared core first:** Put the math, kernels, and file/config loader in `native/src/models/common/`, `native/src/kernels/`, or `native/src/lora/` parameterized by explicit dimensions — never hardcoded H3 constants.
+2. **Capability flag on `ModelSpec`:** Expose a narrow boolean in `native/src/engine/pipeline.h` (e.g., `supports_controlnet`, `supports_dials`), defaulting to `false`, and opt in per family.
+3. **Fail fast upfront:** Check `ModelSpec` before loading weights and throw a clear `std::runtime_error` when an unsupported model receives the option — never silently ignore flags.
+4. **Tiny per-family adapter:** Keep `native/src/models/<family>/` limited to checkpoint-specific hook points, tensor names, and layout bindings.
+5. **Model-agnostic CPU unit test:** Add a `-L cpu` test in `native/tests/` exercising the shared core with a synthetic or second schema so it passes without H3 weights or GPU assumptions.
+
 ## Required PR Shape
 
 Every pull request must include three sections:
