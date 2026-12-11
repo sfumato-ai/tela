@@ -40,6 +40,8 @@ Five equal dimensions (`0–2` each):
 
 Calibration: **`9.0–10.0`** (`APPROVE / MERGE`) · **`7.0–8.9`** (`REVISE`) · **`4.0–6.9`** (`REDESIGN`) · **`0.0–3.9`** (`REJECT / CLOSE`).
 
+- **Mandatory `>= 9.0` Pre-Merge Handoff (`BIG_CHIEF_UNSLOP`):** Whenever a PR scores **`>= 9.0 / 10`** (for any `>= 250`-line, architectural, or multi-file PR), the verdict **MUST** explicitly instruct running **`BIG_CHIEF_UNSLOP`** (`docs/HOUSE/BIG_CHIEF_UNSLOP.md`) as the final pre-merge structural/hygiene check before merging (skip only small `< 250`-line PRs already covered by CI).
+
 ### Gate 4 — Mandatory `< 9.0` Better Design Proposal
 For any PR scoring **`< 9.0 / 10`**, deliver a concrete `docs/CODING_STYLE.md`-compliant redesign:
 - Exact files, functions, flags, or `if/else` trees to delete/collapse (with estimated `-LOC`).
