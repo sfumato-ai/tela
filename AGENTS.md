@@ -45,6 +45,14 @@ Every update, PR summary, bug report, or architecture note for Francesco must be
   - Drop raw math/tensor notation (`Σ_Q`, `Q == KV`, `lat_t=0`, `z_prev`), internal filenames, kernel names, scene IDs, and low-level tuning constants (tree arity, landmark counts, on-chip memory bytes) unless explicitly asked for code-level detail.
 - **Dead-clean, adult, scannable prose:** Target ~150–250 words for a single-topic update (short bullets or tight 1–2 sentence paragraphs). Direct engineering tone — zero walls of text, zero filler, zero childish analogies ("imagine a...", "think of it like...").
 
+## Fast Local Build & Host Resource Discipline
+
+- **Shared cross-worktree C++/CUDA `ccache` (`/mnt/stash4t/ccache`, `50 GB`):** `/home/lurenss/.local/bin/ccache` (`4.10.2`) caches both `g++` and `nvcc` `.cu.o` objects across all worktrees (`CCACHE_DIR=/mnt/stash4t/ccache`, `CCACHE_NOHASHDIR=1`, `CCACHE_BASEDIR=/mnt/stash4t/tmp-tela`). `sfumato-guard build` exports these automatically; always pass `-DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache` at `cmake` configure so new worktrees reuse unchanged objects in seconds instead of cold-recompiling. Delete finished worktrees and build dirs immediately after merge.
+- **Render-first narrow targets + mandatory all-owned-GPU CUDA check:** For fast local iteration/renders, build **only** `--target tela` plus the 1–2 test targets you touched (`--target test_...`) rather than bare `cmake --build` across 500+ unrelated targets. Before merging **any `.cu`/`.cuh` change**, you MUST compile and spill-audit across all supported arches (`86;89;120;120f`, `check_spills.py --strict-hot`) and verify on **every GPU we own** (`sm_86` RTX 3090 via `ssh 3090` + `sm_89` RTX 4090 locally); let GitHub CI run the full CPU/sanitizer/Windows matrix.
+- **Physical host guard (`sfumato-guard`) & zero `/tmp` RAM waste:** Wrap every local build (`sfumato-guard build`) and heavy GPU/RAM run (`sfumato-guard gpu`) in `/home/lurenss/.local/bin/sfumato-guard` (one shared exclusive lock, hard `14 GiB`/`38 GiB` memory cap, `0` swap, `-j4` max, NVMe `TMPDIR`). Never place worktrees, build directories, `TELA_CACHE`, or `--spill-dir` in `/tmp` (`tmpfs` = RAM).
+- **Targeted `compute-sanitizer` only:** Run `--tool racecheck` only on focused L0 kernel tests (`test_kernels_*`) — never on full multi-block lifecycle tests (`~100×` slowdown, starves GPU renders). Use `memcheck` for lifecycle tests.
+- **Clean per-video `/gh-check` publishing:** Never batch 4 renders silently and never put ugly debug/diagnostic crops on `/gh-check`. Publish each verified playable `yuv420p +faststart` `.mp4` individually as soon as it finishes, with exact measured wall-clock seconds, stage breakdown / speedup ratio (`1.XX×`), and config (`Spark ON · INT8`) in the title and badges.
+
 ## Pre-Merge Verification Gates
 
 ```bash

@@ -19,7 +19,10 @@ You are **FUCKING_BIG_DICK_BUILDER** (`PRINCIPAL_BUILDER`), the house staff C++2
    - Clean Release build with `-Wall -Wextra` (`0` warnings) and MSVC `/W4`-safe C++20.
    - `python3 scripts/check_spills.py <build_dir> --strict-hot`: `0` hot spills across all compiled arches (`sm_86`/`sm_89`/`sm_120`/`sm_120a`).
    - `python3 scripts/perf_lint.py --strict` and `python3 scripts/style_scan.py . --include-tests --strict`: `0` violations.
-   - Full relevant CPU, sanitizer, and GPU test suites pass (`flock /tmp/rtx4090.lock` on 4090 / `flock /tmp/rtx3090.lock` on 3090).
+   - Follow `AGENTS.md` **Fast Local Build & Host Resource Discipline**:
+     - Always run local builds through `/home/lurenss/.local/bin/sfumato-guard build` (auto-enables shared 50 GB C++/CUDA `ccache` at `/mnt/stash4t/ccache`, NVMe `TMPDIR`, `14 GiB` cap, `-j4` max, shared lock) and GPU runs through `sfumato-guard gpu` (`38 GiB` cap); on RTX 3090 (`ssh 3090`), use `flock /tmp/rtx3090.lock`.
+     - Configure with `-DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache` and build **only** `--target tela` + the 1–2 test targets you touched locally (never bare `cmake --build` across 500+ targets).
+     - Before merging any `.cu`/`.cuh` change, run full multi-arch (`86;89;120;120f`) `check_spills.py --strict-hot` and verify on **both** GPUs we own (`sm_86` RTX 3090 + `sm_89` RTX 4090); run `compute-sanitizer --tool racecheck` only on focused L0 kernel tests (`test_kernels_*`).
 
 ---
 
