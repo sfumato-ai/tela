@@ -1,115 +1,95 @@
 # Contributing to Tela
 
-Thank you for your interest in contributing to **Tela**!
+Thank you for contributing to **Tela**! Both **human contributors and AI coding agents** must follow this workflow on their own branch before opening a pull request or requesting review.
 
-## Read First (Humans & AI Agents)
+## Read First
 
-Before writing or reviewing a single line of code, **both human contributors and AI coding agents** must read:
-1. **[docs/CODING_STYLE.md](docs/CODING_STYLE.md)** — the single source of truth for C++20/CUDA architecture, structural Code Judo (`< 1,000`-line soft ceiling, zero scattered `if`s, explicit typed boundaries, canonical helper reuse, atomic plan-then-commit updates), zero-stutter naming, RAII, comments, and Windows invariants.
-2. **[docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md)** — required for any kernel, memory, or performance change (`[tela:perf]` telemetry, `perf_lint.py`, Nsight Systems profiling).
-3. **[AGENTS.md](AGENTS.md)** — repository agent rules, House personas, and canonical benchmark assets.
+1. **[docs/CODING_STYLE.md](docs/CODING_STYLE.md)** — single source of truth for C++20/CUDA architecture, Code Judo, layer boundaries, RAII, comments, and Windows invariants.
+2. **[docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md)** — required for kernel, memory, or performance changes (`[tela:perf]`, `perf_lint.py`, `nsys`).
+3. **[AGENTS.md](AGENTS.md)** — House personas and runbook index.
+4. **[docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md](docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md#canonical-visual-gate)** — full Canonical Visual Gate contract (required for any Visual PR).
 
-## Contributor License Agreement (CLA)
+## Pre-PR Loop (On Your Branch)
 
-Because Tela is dual-licensed under the **Business Source License 1.1** ([LICENSE](LICENSE)) and paid Commercial Licenses, all external contributors must sign the [Sfumato AI (ScrapeGraphAI Inc.) Contributor License Agreement](CLA.md) before their pull request can be merged.
+### Step 0 — Spec & 3 House Auditors (Before Coding)
+For any new capability, architectural change, or new model family, lock the spec BEFORE coding by running the 3 House Auditors in parallel: **[Simplicity](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md)**, **[Maintainability](docs/HOUSE/AUDITOR_CODE_MAINTAINABILITY.md)**, and **[Extensibility](docs/HOUSE/AUDITOR_CODE_EXTENSIBILITY.md)**.
 
-When you open a pull request, the CLA Assistant bot will comment automatically. To sign, simply reply on the PR with:
+### Step 1 — Scope & Model-Agnostic Placement
+Ensure the change earns its long-term maintenance cost (no one-off scripts, duplicate knobs, or untestable legacy GPUs). Follow **[docs/CODING_STYLE.md](docs/CODING_STYLE.md) §2** and the **Rule of Two** (1 model → `models/<family>/`; 2+ models or general capability → shared layer):
 
-```text
-I have read the CLA Document and I hereby sign the CLA
-```
+| Change Type | Placement & Contract |
+| :--- | :--- |
+| **Shared capability** (LoRA, ControlNet, steering/dials, samplers, caching, spectral/token accel, shared encoders/VAEs) | Put parameterized math/kernels/loaders in `models/common/`, `models/<component>/` (e.g. `qwen3vl/`, `wan_vae/`), `nn/`, `plan/`, `kernels/`, `lora/`, or `engine/` (shared CLI flags in `engine/options.{h,cpp}`; zero hardcoded H3 constants). When gated by model capability, add a narrow `ModelSpec` bool (`engine/pipeline.h`, default `false`; expose in `apps/tela/render_spec.cpp` if surfaced in `GET /v1/models` capabilities JSON) and fail fast (`parse::ValidationError` / `std::runtime_error`) when unsupported. Add a synthetic or second-schema `-L cpu` test in `native/tests/`. |
+| **Family-only option / wiring** | Live in `models/<family>/` (`OptionDef` / `Options::extra`, `config.h`, `prompt_format.{h,cpp}`, thin checkpoint hooks). Zero edits to `core/`, `models/common/`, `engine/engine.cpp`, or `apps/tela/`. |
+| **New model family** | Self-contained `models/<family>/` (family-only CUDA kernels in `models/<family>/kernels/`; zero edits to `kernels/` or `nn/` unless Rule-of-Two promotion applies) + **1** registration entry in `engine/registry.cpp` + explicit `CMakeLists.txt` target (`target_link_libraries(tela_<family> PUBLIC tela_engine_util)`, `target_include_directories(tela_<family> SYSTEM PRIVATE third_party)`, `TELA_STATIC`, `tela_apply_warnings(tela_<family>)`, linked into `tela_engine_deps`; zero `GLOB_RECURSE`). Zero edits to `core/`, `models/common/`, `engine/engine.cpp`, or `apps/tela/`. Add a `-L cpu` probe/validation test (e.g. `seedvr2_probe_and_validation`) and register new CUDA kernels per Step 4 below. |
 
-You only need to sign once; the CLA covers present and future contributions across `sfumato-ai` repositories, and signing on one PR automatically rechecks any other open PRs you have in this repository.
+- **C ABI contract (Shared Capabilities & New Families):** Route new knobs through `tela_open`/`tela_set` string options (`OptionDef`/`Options::extra`) with zero C ABI edits. For non-breaking additive C ABI (preserving `TELA_ABI_VERSION`), add new `TELA_API` functions and/or new structs + `tela_<struct>_bytes()` in `native/include/tela/engine.h` + `native/src/engine/c_api.cpp`; never reorder, remove, or grow existing C structs in-place without bumping `TELA_ABI_VERSION` and escalating to maintainers.
 
-## Building from Source & Pre-PR Gates
-
-Run all applicable repo-local gates before opening a PR:
+### Step 2 — Build & Local Gates
 
 ```bash
-# 1. Static coding-style and performance linters (must exit 0 with 0 issues)
+# 1. Fail-fast static style, hot-path lint, & sync checks (must exit 0; matches CI lint job)
 python3 scripts/style_scan.py . --include-tests --strict
 python3 scripts/perf_lint.py --strict
+python3 scripts/verify_seppia_sync.py
+python3 scripts/test_profile_mem.py
 
-# 2. Configure, build Release, and run CPU unit + concurrency tests
-cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DH3_TESTS=ON
-cmake --build build --parallel
-ctest --test-dir build -L cpu --output-on-failure
+# 2. Full Release build (-j4: nvcc uses 2-4 GB RAM/TU; CUDA 12.8+ for compute_120, auto-enables
+#    sm_120f/sm_120a on tela_kernels_120a; include 75 when editing sm_75-capable kernels) + CPU tests
+cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DTELA_TESTS=ON -DTELA_WARNINGS_AS_ERRORS=ON -DCMAKE_CUDA_ARCHITECTURES="86;89;120"
+cmake --build build --parallel 4
+ctest --test-dir build -L cpu --output-on-failure           # verify 0 ***Skipped; CI fails on exit-77 skips
 
-# 3. GPU test tiers & memory check (for CUDA / precision / pipeline changes)
+# 3. GPU / CUDA / memory gates (when touching CUDA, precision, loaders, or pipeline)
 ctest --test-dir build -L l0 --output-on-failure
-compute-sanitizer --tool memcheck --leak-check full ./build/test_nn_primitives
-
-# 4. Register-spill gate (mandatory for any .cu / .cuh kernel change)
-python3 scripts/check_spills.py build --strict-hot
-
-# 5. Optional: CodecOPSD codec gazer (patched LGPL-2.1+ FFmpeg 5.1 for --ref-tokens codec)
-scripts/build_codec_gazer.sh "$HOME/.cache/tela/codec_gazer"
-cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DH3_CODEC_GAZER_ROOT="$HOME/.cache/tela/codec_gazer"
-H3_REQUIRE_CODEC_GAZER=1 ctest --test-dir build -L cpu --output-on-failure
+python3 scripts/check_spills.py build --strict-hot          # mandatory on .cu/.cuh
+bash scripts/racecheck.sh build                             # requires full build above (all hardcoded test_* binaries in scripts/racecheck.sh)
+ctest --test-dir build -L bench -V --output-on-failure      # prints Silicon Ceilings & Cold-L2 % SOL (test_kernels_roofline + family harnesses; labeled `bench`, not `l0`)
+python3 scripts/profile_mem.py --repeat 2 -- <cmd>          # Linux: host RAM, warm SSD writes, 0.00 MiB VRAM leak
 ```
 
-- **`BIG_CHIEF_UNSLOP` audit:** Run [BIG_CHIEF_UNSLOP](docs/HOUSE/BIG_CHIEF_UNSLOP.md) against [docs/CODING_STYLE.md](docs/CODING_STYLE.md) on big, architectural, multi-file, or external PRs (small `< 250`-line PRs are covered by automated CI above).
-- **Architectural specs and multi-file PRs:** Review with the 3 House Code Auditors: [Simplicity](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md), [Maintainability](docs/HOUSE/AUDITOR_CODE_MAINTAINABILITY.md), and [Extensibility](docs/HOUSE/AUDITOR_CODE_EXTENSIBILITY.md).
+- **Fast dev iteration:** Build narrow targets (`cmake --build build --parallel 4 --target tela-cli test_<touched>`; `tela-cli` builds `./build/tela`) and run `compute-sanitizer --tool synccheck` / `--tool racecheck` directly on built `test_kernels_*` binaries (`--tool memcheck` for lifecycle tests). Note: `l0` is a CTest label, not a CMake target — run `cmake --build build --parallel 4` before `bash scripts/racecheck.sh build`.
+- **Windows MSVC checklist:** Keep `#ifdef _WIN32` strictly inside `core/os*`, route file I/O through `os::open_file_write()`/`os::atomic_replace()`, avoid VLAs/POSIX headers, and keep C++20 `/W4`-clean.
+- **Optional (H3 `--ref-tokens codec` only):** Build the patched LGPL-2.1+ FFmpeg 5.1 gazer and rebuild before testing:
+  ```bash
+  scripts/build_codec_gazer.sh "$HOME/.cache/tela/codec_gazer"
+  cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DTELA_TESTS=ON -DTELA_WARNINGS_AS_ERRORS=ON -DTELA_CODEC_GAZER_ROOT="$HOME/.cache/tela/codec_gazer"
+  cmake --build build --parallel 4
+  H3_REQUIRE_CODEC_GAZER=1 ctest --test-dir build -L cpu --output-on-failure
+  ```
 
-## Writing Model-Agnostic Features (Where Code Goes)
+### Step 3 — `BIG_CHIEF_UNSLOP` on Your Own Branch
+When triggered (see **[BIG_CHIEF_UNSLOP.md](docs/HOUSE/BIG_CHIEF_UNSLOP.md)**), run `BIG_CHIEF_UNSLOP` on your branch and resolve all `BUG` / `CUT` / structural blockers before opening or finalizing the PR.
 
-`tela` is a multi-model engine; never hardcode a general capability inside `models/h3/` when other model families can share its core. Place code in the layer that owns the concept (see [docs/CODING_STYLE.md](docs/CODING_STYLE.md) §2 for the full dependency graph):
+### Step 4 — `ROOFLINE_WARLORD` (Mandatory for `.cu`/`.cuh` Kernels)
+When adding or editing CUDA/PTX kernels, run **[ROOFLINE_WARLORD](docs/HOUSE/ROOFLINE_WARLORD.md)** alongside Step 2's CUDA gates (Cold-L2 CUDA Graph `% SOL` via `test_kernels_roofline` or a `bench`-labeled family Cold-L2 roofline harness, and registering new multi-warp L0 tests in `scripts/racecheck.sh`).
 
-| Directory | Owns | Boundary Rule |
-| :--- | :--- | :--- |
-| `native/src/core/` | OS quarantine, CUDA RAII, allocators (`Arena`/`Bump`/`Heap`/`Ring`), `Safetensors`, `Perf` | Zero ML or tensor concepts. |
-| `native/src/kernels/` | Hand-tuned CUDA/PTX math primitives | Never includes `nn/` or `models/`. |
-| `native/src/lora/` | LoRA factor math & `:branch` fusion kernels | Zero hardcoded model dimensions. |
-| `native/src/models/common/` | Model-agnostic runtime (samplers, CUDA graph cache, quantizer, tokenizer, VRAM/fit planners, shared feature math & loaders) | Never includes `models/<family>/`. |
-| `native/src/engine/` | Family-agnostic runtime facade (`ModelSpec`, `Pipeline`, `Options`, C ABI, media/inpaint) | Only `engine/registry.cpp` includes `models/<family>/`. |
-| `native/src/models/<family>/` | Self-contained per-family architecture, config, options, prompt format, and thin feature adapters | Family-only wiring (e.g., `models/h3/`, `models/seedvr2/`, `models/relayvsr/`). |
-| `native/apps/tela/` | Thin CLI & HTTP server (`render`, `serve`, `quantize`) | Zero `models/<family>/` includes; passes plain value structs / C ABI into `engine/`. |
+### Step 5 — Canonical Visual Gate & PR Proof
+Required for any **Visual** PR as classified in **[GENERAL_OF_PRS.md](docs/HOUSE/GENERAL_OF_PRS.md#visual-vs-non-visual-classification-fail-closed)** (full SSOT in **[FUCKING_BIG_DICK_BUILDER.md#canonical-visual-gate](docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md#canonical-visual-gate)**):
+- **H3 / Spark-capable video:** Run the `1 s` fast gate (`--frames 22`, never `--frames 25`, appended after copied scene flags) across all 4 canonical scenes with **BOTH `--spark off` (appended last) AND `--spark on --spark-min-rows 0`** (`--quant dit=int8 --quant text=int8` + any quant/feature mode touched by the PR; pass `--encode-cache off` if touching text-encoder/tokenizer/prompt/codec).
+- **Non-Spark video / upscalers / stills:** Omit unsupported `--spark` and `--quant text=...`; run a `1 s` native-FPS canonical clip on that family's inputs (or standalone `tela render -i <clip|still> --upscaler <alias>[:quant=int8|bf16] --seed <n>`, or `--frames 1` PNGs for stills) + PyTorch reference parity proof for any new model family.
+- **Normalize & watch actual `.mp4`s:** Normalize via `ffmpeg -y -i in.mp4 -c:v libx264 -pix_fmt yuv420p -movflags +faststart -c:a aac out.mp4`, **watch every actual `.mp4` directly** (never PNG strips alone), and inspect start (`f0`), mid, and end 1:1 native face/detail crops.
+- **PR description only (NEVER commit media, NEVER use `/gh-check`):** Never commit `.mp4` or `.png` files to git, and external contributors **never** publish to the maintainer-only local `/gh-check` server — drag-and-drop `< 10 MB` normalized `.mp4`s / PNGs + 1:1 crops directly into the PR description (or link public HuggingFace URLs).
+- Explicitly note any proprietary LoRA or GPU architecture (`sm_75`/`sm_86`/`sm_89`/`sm_120`) you lack so maintainers run the missing matrix leg.
 
-**Checklist for adding a cross-model capability** (steering/dials, LoRA, ControlNet, caching, samplers, token/spectral acceleration):
-1. **Shared core first:** Put the math, kernels, and file/config loader in `native/src/models/common/`, `native/src/kernels/`, or `native/src/lora/` parameterized by explicit dimensions — never hardcoded H3 constants.
-2. **Capability flag on `ModelSpec`:** Expose a narrow boolean in `native/src/engine/pipeline.h` (e.g., `supports_controlnet`, `supports_dials`), defaulting to `false`, and opt in per family.
-3. **Fail fast upfront:** Check `ModelSpec` before loading weights and throw a clear `std::runtime_error` when an unsupported model receives the option — never silently ignore flags.
-4. **Tiny per-family adapter:** Keep `native/src/models/<family>/` limited to checkpoint-specific hook points, tensor names, and layout bindings.
-5. **Model-agnostic CPU unit test:** Add a `-L cpu` test in `native/tests/` exercising the shared core with a synthetic or second schema so it passes without H3 weights or GPU assumptions.
+## Open PR & Land
+
+1. **Open a ready PR:** Draft PRs are not reviewed; mark **Ready for Review** once Steps 0–5 pass.
+2. **Sign the CLA:** Tela is dual-licensed under **Business Source License 1.1** ([LICENSE](LICENSE)) and Commercial Licenses. Reply once to the CLA Assistant bot comment:
+   ```text
+   I have read the CLA Document and I hereby sign the CLA
+   ```
+3. **Branch ownership:** Push all review fixes to your own branch. Maintainers do not push commits onto external forks uninvited.
+4. **How PRs land:** **[GENERAL_OF_PRS](docs/HOUSE/GENERAL_OF_PRS.md)** scores every PR (`0–10`) and routes PRs via its 4-outcome Escalation Matrix.
 
 ## Required PR Shape
 
-Every pull request must include three sections:
-
-1. **Summary & linked issue:** State what changed, why, and link the tracking issue (`Fixes #...` or `Refs #...`).
-2. **Reproducible CLI command & parameters:** Paste the exact `tela render` or `tela serve` command, including `--checkpoint`, `--quant`, `--lora`, `--size`, `--frames`, `--seed`, and GPU model.
-3. **Apples-to-apples proof:** Compare Before vs After using identical seed, size, frames, quant mode, and GPU.
-   - **Visual or feature PRs:** Attach Before vs After renders (image, GIF, or MP4) and a timing table with `Total`, `DiT`, `Encode`, and `Decode`.
-   - **Kernel or precision PRs:** Include an L0 GPU numerical parity table (`rel_l2`, max abs error, cosine similarity, or PSNR) alongside wall-time and VRAM numbers.
-
-Example PR body:
-
-````markdown
-## Summary
-Fixes #123. Fuse final FC1 Kronecker update into SwiGLU to remove one intermediate buffer pass.
-
-## Reproducible CLI & Parameters
-GPU: RTX 4090 (24 GB)
-
-```bash
-tela render \
-  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 \
-  --lora adapter_lokr.safetensors:1.0:branch \
-  --ref sheet.png:0.92mp --ref guide.mp4 --size 736x1024 --frames 73 --seed 1489 \
-  --prompt @prompt.txt -o out.mp4
-```
-
-## Before vs After Proof
-| Metric | Before (`main`) | After (PR) | Delta |
-|---|---:|---:|---:|
-| Total | 24.8 s | 22.1 s | -10.9% |
-| DiT | 19.4 s | 16.7 s | -13.9% |
-| Encode | 2.1 s | 2.1 s | 0.0% |
-| Decode | 3.3 s | 3.3 s | 0.0% |
-
-(Attach Before vs After MP4/GIF renders here, or an L0 GPU parity table for kernel PRs.)
-````
+1. **Summary & linked issue:** What changed, why, and `Fixes #...` / `Refs #...`.
+2. **Reproducible CLI & hardware:** Exact `tela render` / `tela serve` commands (`--checkpoint`, `--quant`, `--lora`, `--size`, `--frames`, `--seed`, or `--upscaler`) and GPU model.
+3. **Apples-to-apples Before vs After proof** *(or PyTorch reference parity for new model families)*: Identical seed, size, frames, quant, cache state, and GPU — timing table (`Total`, `DiT`, `Encode`, `Decode`) + PR-embedded `.mp4`s/PNGs & 1:1 crops (visual PRs) or L0 numerical parity & roofline table (kernel/precision PRs).
 
 ## Third-Party Dependencies
 
-Do not statically link GPL/LGPL code or vendor non-commercial code. Any new third-party dependency must be permissively licensed (MIT, BSD, or Apache-2.0) and documented in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
+Do not statically link GPL/LGPL code or vendor non-commercial code. New third-party dependencies must be permissively licensed (MIT, BSD, or Apache-2.0) and recorded in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
