@@ -352,7 +352,6 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     snapped_ref_sizes.reserve(refs.size());
     ref_grids.reserve(refs.size());
     for (std::size_t i = 0; i < refs.size(); ++i) {
-      check_image_size("reference image " + std::to_string(i + 1), refs[i].width, refs[i].height);
       const auto [rw, rh] = snap_reference_size(refs[i].width, refs[i].height);
       check_image_size("snapped reference image " + std::to_string(i + 1), rw, rh);
       const int gw = rw / k_ref_spatial_multiple;

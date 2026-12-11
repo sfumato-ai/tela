@@ -292,9 +292,9 @@ std::vector<std::uint8_t> apply_snapback(const std::uint8_t* out_rgb, const std:
   }
 
   std::vector<float> dist;
+  if (params.feather > 0.0f || params.shade_match) dist = euclidean_distance_transform(core, width, height);
   std::vector<float> alpha(npix);
   if (params.feather > 0.0f) {
-    dist = euclidean_distance_transform(core, width, height);
     const float inv_f = 1.0f / params.feather;
     for (std::size_t i = 0; i < npix; ++i) {
       const float u = std::clamp(1.0f - dist[i] * inv_f, 0.0f, 1.0f);
@@ -305,7 +305,7 @@ std::vector<std::uint8_t> apply_snapback(const std::uint8_t* out_rgb, const std:
   }
 
   std::vector<std::uint8_t> out_adj(out_rgb, out_rgb + npix * 3);
-  if (params.shade_match && params.feather > 0.0f) {
+  if (params.shade_match) {
     const float ring_rad = static_cast<float>(std::max(static_cast<int>(std::lround(params.feather)), 1));
     std::size_t ring_count = 0;
     double sum_dl = 0.0, sum_da = 0.0, sum_db = 0.0;

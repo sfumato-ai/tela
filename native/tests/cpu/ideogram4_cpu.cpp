@@ -298,6 +298,28 @@ void test_snapback_and_bicubic() {
   require(same == ref, "bicubic identity copy");
   const auto down = resize_rgb_bicubic(ref.data(), W, H, 48, 48);
   require(down.size() == 48u * 48u * 3u, "bicubic downsize");
+
+  SnapbackParams zero_feather{};
+  zero_feather.feather = 0.0f;
+  zero_feather.shade_match = true;
+  const auto snapped_zf = apply_snapback(edited.data(), ref.data(), W, H, zero_feather);
+  require(snapped_zf[0] == ref[0] && snapped_zf[center + 0] > 180, "zero-feather shade_match preserves edit and bg");
+
+  const auto [sw, sh] = snap_reference_size(6000, 4000);
+  require(sw % k_ref_spatial_multiple == 0 && sh % k_ref_spatial_multiple == 0, "oversized ref snaps to multiple of 32");
+  require(std::int64_t(sw) * sh <= k_max_image_pixels, "oversized >16.7MP ref auto-downscales within pixel cap");
+
+  ArchConfig bad_adaln{};
+  bad_adaln.adaln_dim = 384;
+  Options int8_opts{};
+  int8_opts.dit_quant = linear::Format::int8;
+  bool threw_adaln = false;
+  try {
+    (void)resolve_weight_format(bad_adaln, int8_opts);
+  } catch (const parse::ValidationError&) {
+    threw_adaln = true;
+  }
+  require(threw_adaln, "INT8 rejects adaln_dim not divisible by 256");
 }
 
 void test_convrot_and_embed_dequant() {

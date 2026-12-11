@@ -175,6 +175,7 @@ class Ideogram4Dit {
   ArchConfig arch_{};
   linear::Format format_ = linear::Format::bf16;
   bool loaded_ = false;
+  bool parked_ = false;
   std::uint64_t weights_hash_ = 0;
   std::uint64_t lora_generation_ = 0;
 

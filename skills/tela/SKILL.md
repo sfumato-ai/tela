@@ -16,6 +16,7 @@ Always read **both** your model's prompting guide (`models/<model>.md`) and its 
 | Model family | Prompting & model guide | Tasks folder |
 |---|---|---|
 | **MiniMax-H3** | [`models/minimax-h3.md`](models/minimax-h3.md) | [`tasks/minimax-h3/`](tasks/minimax-h3/) (`t2i`, `i2i`, `t2v`, `i2v`, `ref2v`, `v2v-edit`, `long-video`, `refmod`) |
+| **Ideogram 4.6 dev** (T2I & Multi-Ref Image Edit) | `--checkpoint ideogram_4.6_int8_convrot.safetensors` (`--steps 12`, `--snapback on\|off`, up to 2K; oversized `>16.7 MP` `--ref` images auto-downscale & snap to 32px) | Single-pass T2I, chained edits, 2–3 ref identity/outfit fusion |
 | **RelayVSR** (2D/3D Upscaler) | Unified `--upscaler relayvsr[:x2][:detail=<0..1>][:interval=<n>]` | [`tasks/upscale.md`](tasks/upscale.md) (standalone `-i` or chained) |
 | **SeedVR2** (2D/3D Upscaler) | Unified `--upscaler seedvr2[:x2]` / `seedvr2-7b[:x2][:quant=int8]` | [`tasks/upscale.md`](tasks/upscale.md) (standalone `-i` or chained) |
 

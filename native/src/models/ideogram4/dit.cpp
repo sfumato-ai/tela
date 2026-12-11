@@ -141,7 +141,10 @@ void Ideogram4Dit::free_vram(cudaStream_t stream) {
   cond_l_text_ = cond_l_ref_ = cond_l_img_ = 0;
   adaln_all_dev_ = final_silu_all_dev_ = adaln_slot_dev_ = final_silu_slot_dev_ = nullptr;
   prepared_steps_ = 0;
-  if (loaded_ && !heap_.is_parked()) heap_.park(stream, HostPin::unpinned);
+  if (loaded_ && !parked_) {
+    if (!heap_.is_parked()) heap_.park(stream, HostPin::unpinned);
+    parked_ = true;
+  }
 }
 
 void Ideogram4Dit::release_vram() noexcept {
@@ -167,17 +170,19 @@ void Ideogram4Dit::release_vram() noexcept {
   resident_blocks_ = 0;
   ring_slots_ = 0;
   loaded_ = false;
+  parked_ = false;
   logged_graph_disabled_ = false;
 }
 
 void Ideogram4Dit::ensure_restored(cudaStream_t stream) {
   TELA_CHECK(loaded_, "ideogram4 dit: weights are not loaded");
-  if (!heap_.is_parked()) return;
+  if (!parked_ && !heap_.is_parked()) return;
   clear_graph_cache();
   const bool all_res = (resident_blocks_ >= arch_.num_layers);
   const std::size_t keep_bytes =
       all_res ? heap_.used() : blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset;
   heap_.set_resident(keep_bytes, stream, all_res ? HostPin::unpinned : HostPin::tail);
+  if (!all_res && resident_blocks_ == 0) heap_.pin_host_tail(0);
   for (int i = 0; i < resident_blocks_; ++i) {
     BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
     if (!blk.f16_ranges.empty()) {
@@ -189,6 +194,7 @@ void Ideogram4Dit::ensure_restored(cudaStream_t stream) {
     quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
     ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
   }
+  parked_ = false;
   refresh_weights_hash();
 }
 

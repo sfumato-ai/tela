@@ -207,8 +207,10 @@ linear::Format resolve_weight_format(const ArchConfig& arch, const Options& opts
     throw parse::ValidationError("ideogram4: checkpoint is pre-quantized INT8; --quant dit=bf16 requires BF16 weights",
                                  "quant");
   }
-  if (req == linear::Format::int8 && ((arch.emb_dim % 256) != 0 || (arch.intermediate_size % 256) != 0)) {
-    throw parse::ValidationError("ideogram4: INT8 requires emb_dim and intermediate_size divisible by 256", "quant");
+  if (req == linear::Format::int8 &&
+      ((arch.emb_dim % 256) != 0 || (arch.intermediate_size % 256) != 0 || (arch.adaln_dim % 256) != 0)) {
+    throw parse::ValidationError(
+        "ideogram4: INT8 requires emb_dim, intermediate_size, and adaln_dim divisible by 256", "quant");
   }
   return req;
 }
