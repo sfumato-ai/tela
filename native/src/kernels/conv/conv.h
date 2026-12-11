@@ -20,8 +20,11 @@ struct Shape {
   int n = 0, d = 0, h = 0, w = 0, c = 0;
 };
 
+enum class Edge { reflect, zero };  // what a spatial pad samples outside; depth always pads zero
+
 struct Pad {
   int front = 0, top = 0, bottom = 0, left = 0, right = 0;
+  Edge edge = Edge::reflect;
 };
 
 struct Input {

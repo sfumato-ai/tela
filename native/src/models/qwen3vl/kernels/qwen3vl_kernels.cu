@@ -342,6 +342,20 @@ __device__ __forceinline__ std::uint32_t unpack_w4x4_to_i8x4(std::uint32_t nib4,
   return __byte_perm(b01, b23, 0x5410u);
 }
 
+__global__ void tap_states_kernel(const float* __restrict__ h, int hidden_vecs, int tap, int taps,
+                                  std::size_t vecs, uint2* __restrict__ out) {
+  const std::size_t i = std::size_t(blockIdx.x) * k_block_threads + threadIdx.x;
+  if (i >= vecs) return;
+  const std::size_t row = i / std::size_t(hidden_vecs);
+  const std::size_t col = i % std::size_t(hidden_vecs);
+  const float4 a = reinterpret_cast<const float4*>(h)[i];
+  uint2 packed;
+  auto* op = reinterpret_cast<__nv_bfloat162*>(&packed);
+  op[0] = __floats2bfloat162_rn(a.x, a.y);
+  op[1] = __floats2bfloat162_rn(a.z, a.w);
+  out[(row * std::size_t(taps) + std::size_t(tap)) * std::size_t(hidden_vecs) + col] = packed;
+}
+
 __global__ void __launch_bounds__(k_block_threads)
 unpack_w4g32_kernel(const std::uint32_t* __restrict__ codes, const std::uint16_t* __restrict__ params,
                     std::size_t chunks, uint2* __restrict__ out) {
@@ -664,6 +678,18 @@ void to_bf16(const float* h, __nv_bfloat16* out, std::size_t count, cudaStream_t
   if (count == 0) return;
   const std::size_t vecs = count / 4;
   to_bf16_kernel<<<blocks_for(vecs, k_block_threads), k_block_threads, 0, stream>>>(h, out, vecs);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void tap_states(const float* h, int rows, int hidden, int tap, int taps, __nv_bfloat16* out,
+                cudaStream_t stream) {
+  if (rows == 0 || hidden == 0) return;
+  TELA_CHECK(hidden % 4 == 0, "text_encoder::tap_states: hidden " + std::to_string(hidden) + " is not a multiple of 4");
+  TELA_CHECK(tap >= 0 && tap < taps,
+           "text_encoder::tap_states: tap " + std::to_string(tap) + " of " + std::to_string(taps));
+  const std::size_t vecs = std::size_t(rows) * std::size_t(hidden) / 4;
+  tap_states_kernel<<<blocks_for(vecs, k_block_threads), k_block_threads, 0, stream>>>(
+      h, hidden / 4, tap, taps, vecs, reinterpret_cast<uint2*>(out));
   CUDA_CHECK(cudaGetLastError());
 }
 

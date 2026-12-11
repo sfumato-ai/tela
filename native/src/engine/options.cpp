@@ -24,6 +24,7 @@ using parse::fail;
 using parse::named;
 using parse::number;
 using parse::positive;
+using parse::set_opt_path;
 using parse::set_path;
 using parse::split;
 using parse::split_pair;
@@ -300,6 +301,14 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     parse::set_opt_path(opts.control, norm, value);
     return true;
   }
+  if (norm == "canvas") { set_opt_path(opts.canvas, norm, value); return true; }
+  if (norm == "mask") { opts.mask = inpaint::parse_mask_spec(norm, value); return true; }
+  if (norm == "denoise") {
+    const float d = number<float>(norm, value, value);
+    if (!(d > 0.f && d <= 1.f)) fail(norm, value, "must be in (0, 1]");
+    opts.denoise = d;
+    return true;
+  }
   return false;
 }
 
@@ -341,6 +350,9 @@ std::span<const OptionDef> option_defs() noexcept {
       {"controlnet", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "model_patches", false,
        false, true},
       {"control", OptionKind::media_input, HttpPolicy::upload_only},
+      {"canvas", OptionKind::media_input, HttpPolicy::upload_only, OptionRole::edit_canvas},
+      {"mask", OptionKind::media_input, HttpPolicy::upload_only, OptionRole::edit_mask},
+      {"denoise", OptionKind::number, HttpPolicy::allow},
   };
   return k_defs;
 }
@@ -465,9 +477,13 @@ void dedupe_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_
   auto_preset_lora_count = kept_preset;
 }
 
-void resolve_loras(Options& opts, std::span<const parse::ModelRoot> roots, bool emit_warnings, bool emit_log) {
-  for (lora::File& file : opts.loras)
+void resolve_loras(std::span<lora::File> loras, std::span<const parse::ModelRoot> roots, bool emit_log) {
+  for (lora::File& file : loras)
     file.path = parse::resolve_model(file.path, "loras", roots, "lora", true, emit_log);
+}
+
+void resolve_loras(Options& opts, std::span<const parse::ModelRoot> roots, bool emit_warnings, bool emit_log) {
+  resolve_loras(std::span<lora::File>(opts.loras), roots, emit_log);
   dedupe_loras(opts.loras, opts.auto_preset_lora_count, emit_warnings);
 }
 

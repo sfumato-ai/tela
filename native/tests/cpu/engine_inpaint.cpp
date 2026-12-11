@@ -285,6 +285,7 @@ void test_mask_ops_and_latent_reduction() {
 void test_mean_reduction_keeps_a_feathered_edge() {
   constexpr int h = 32, w = 32, stride = 8;
   std::vector<float> pixels(std::size_t(h) * w, 0.f);
+  // One 8x8 cell a quarter covered, and a hard-edged one beside it for contrast.
   for (int y = 0; y < 4; ++y)
     for (int x = 0; x < 4; ++x) pixels[std::size_t(y) * w + x] = 1.f;
   for (int y = 0; y < stride; ++y)
@@ -304,6 +305,7 @@ void test_mean_reduction_keeps_a_feathered_edge() {
                  "a fully covered cell reads the same either way");
   check::require(by_peak[2] == 0.f && by_mean[2] == 0.f, "an untouched cell stays untouched either way");
 
+  // The default has to stay peak: the H3 path reads this positionally and was written against it.
   const std::vector<float> by_default =
       inpaint::reduce_mask_to_latent(pixels, 1, h, w, inpaint::MaskGrid{.latent_channels = 1,
                                                                        .spatial_stride = stride,

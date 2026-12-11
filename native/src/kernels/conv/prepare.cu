@@ -13,6 +13,7 @@ constexpr int block_threads = 256;
 constexpr int vector_width = 8;
 constexpr int rows_per_thread = 32;
 constexpr int max_channels = block_threads * vector_width;
+
 constexpr std::size_t alignment = 256;
 constexpr float int8_max = 127.f;
 
@@ -89,9 +90,12 @@ partial_kernel(const uint4* __restrict__ x, int rows, int vectors, int groups, f
   const int first = blockIdx.x * step * rows_per_thread, last = min(first + step * rows_per_thread, rows);
   const int channels = vectors * vector_width;
 
+  // `vectors` need not divide `block_threads`: the leftover lane group would repeat the first
+  // group's rows, so `row_group < step` sits it out while every bar.sync below stays uniform.
+  const int row_group = threadIdx.x / vectors;
   float mean[vector_width] = {}, m2[vector_width] = {};
   int count = 0;
-  for (int r = first + threadIdx.x / vectors; r < last; r += step) {
+  for (int r = first + row_group; row_group < step && r < last; r += step) {
     const float inverse = 1.f / ++count;
     const Floats8 v = unpack(x[(std::size_t(frame) * rows + r) * vectors + lane]);
     for (int i = 0; i < vector_width; ++i) {
@@ -217,8 +221,9 @@ magnitude_kernel(Job job, const __half* __restrict__ x, const float2* __restrict
   Affine a;
   if (stats) a = affine_of(stats + std::size_t(frame) * job.groups, gamma, beta, job.groups, job.c, lane);
 
+  const int group = threadIdx.x / vectors;
   float peak = 0.f;
-  for (int r = first + (threadIdx.x / vectors) * row_stride; r < last; r += step * row_stride) {
+  for (int r = first + group * row_stride; group < step && r < last; r += step * row_stride) {
     Floats8 v = load(x + (std::size_t(frame) * rows + r) * job.c, lane, job.c);
     if (stats) activate_all(a, v);
     if constexpr (is_rot) v = hadamard(v, lane, vectors);
@@ -275,11 +280,15 @@ write_kernel(Job job, const __half* __restrict__ x, const float2* __restrict__ s
   Affine a;
   if (is_real && stats) a = affine_of(stats + std::size_t(frame) * job.groups, gamma, beta, job.groups, job.c, lane);
 
-  for (int row = first + threadIdx.x / vectors; row < last; row += step) {
+  const int group = threadIdx.x / vectors;
+  for (int row = first + group; group < step && row < last; row += step) {
     Floats8 v = {};
-    if (is_real) {
-      const int y0 = row / w_out, x0 = row - y0 * w_out;
-      const int y = reflect(y0 - job.pad.top, job.h), xx = reflect(x0 - job.pad.left, job.w);
+    const int y0 = row / w_out, x0 = row - y0 * w_out;
+    const int y_in = y0 - job.pad.top, x_in = x0 - job.pad.left;
+    const bool inside = job.pad.edge == Edge::reflect ||
+                        (y_in >= 0 && y_in < job.h && x_in >= 0 && x_in < job.w);
+    if (is_real && inside) {
+      const int y = reflect(y_in, job.h), xx = reflect(x_in, job.w);
       v = load(x + ((std::size_t(frame) * job.h + y) * job.w + xx) * job.c, lane, job.c);
       if (stats) activate_all(a, v);
       if constexpr (is_rot) v = hadamard(v, lane, vectors);
@@ -305,7 +314,7 @@ void require_aligned(const void* pointer, const char* name) {
 int vectors_of(int channels) {
   require(channels > 0, "channels must be positive");
   const int vectors = div_up(channels, vector_width);
-  require(block_threads % vectors == 0, "a row of channels must be 1, 2, 4, ... 256 vectors of 8 wide");
+  require(vectors <= block_threads, "a row of channels must be at most 256 vectors of 8 wide");
   return vectors;
 }
 
@@ -374,7 +383,8 @@ Input prepare(Path path, Format format, const __half* x, Shape shape, const floa
   require(channels % vector_width == 0 && channels >= shape.c, "channels must be a multiple of 8 and at least the input's");
   require(vectors_in <= vectors_out, "channels must cover the input's");
   require(pad.front >= 0 && pad.top >= 0 && pad.bottom >= 0 && pad.left >= 0 && pad.right >= 0, "padding must not be negative");
-  require(pad.top < shape.h && pad.bottom < shape.h && pad.left < shape.w && pad.right < shape.w,
+  require(pad.edge == Edge::zero ||
+              (pad.top < shape.h && pad.bottom < shape.h && pad.left < shape.w && pad.right < shape.w),
           "reflect padding must be smaller than the input");
   require(shape.n > 0 && shape.d > 0 && std::int64_t(shape.n) * (shape.d + pad.front) <= 65535, "n * (d + front) frames must be at most 65535");
   if (stats) {
