@@ -190,6 +190,7 @@ __global__ void __launch_bounds__(256, (FastK && Mode != Sm75Int8Mode::dual_swig
       }
     }
   } else if constexpr (Mode == Sm75Int8Mode::plain) {
+    const bool vec2_y = (n & 1) == 0 && (reinterpret_cast<std::uintptr_t>(y) & 3u) == 0u;
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
@@ -205,7 +206,13 @@ __global__ void __launch_bounds__(256, (FastK && Mode != Sm75Int8Mode::dual_swig
           if (gc + 1 < n) {
             const float v1 = float(acc[mi][ni][2 * rr + 1]) * xs * w_scale[gc + 1] +
                              (bias ? __bfloat162float(bias[gc + 1]) : 0.f);
-            *reinterpret_cast<__nv_bfloat162*>(y + std::size_t(gr) * n + gc) = __floats2bfloat162_rn(v0, v1);
+            __nv_bfloat16* dst = y + std::size_t(gr) * n + gc;
+            if (vec2_y) {
+              *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(v0, v1);
+            } else {
+              dst[0] = __float2bfloat16_rn(v0);
+              dst[1] = __float2bfloat16_rn(v1);
+            }
           } else {
             y[std::size_t(gr) * n + gc] = __float2bfloat16_rn(v0);
           }

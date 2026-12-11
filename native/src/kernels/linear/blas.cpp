@@ -215,10 +215,9 @@ int resolve_device(int dev) {
 }  // namespace
 
 int device_sm(int dev) {
-  constexpr int k_max = 64;
-  static std::atomic<int> cache[k_max]{};
+  static std::atomic<int> cache[k_max_devices]{};
   dev = resolve_device(dev);
-  if (dev >= 0 && dev < k_max) {
+  if (dev >= 0 && dev < k_max_devices) {
     const int hit = cache[dev].load(std::memory_order_relaxed);
     if (hit != 0) return hit;
   }
@@ -226,21 +225,20 @@ int device_sm(int dev) {
   CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
   CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
   const int sm = major * 10 + minor;
-  if (dev >= 0 && dev < k_max) cache[dev].store(sm, std::memory_order_relaxed);
+  if (dev >= 0 && dev < k_max_devices) cache[dev].store(sm, std::memory_order_relaxed);
   return sm;
 }
 
 int device_smem_optin_bytes(int dev) {
-  constexpr int k_max = 64;
-  static std::atomic<int> cache[k_max]{};
+  static std::atomic<int> cache[k_max_devices]{};
   dev = resolve_device(dev);
-  if (dev >= 0 && dev < k_max) {
+  if (dev >= 0 && dev < k_max_devices) {
     const int hit = cache[dev].load(std::memory_order_relaxed);
     if (hit != 0) return hit;
   }
   int bytes = 0;
   CUDA_CHECK(cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
-  if (dev >= 0 && dev < k_max) cache[dev].store(bytes, std::memory_order_relaxed);
+  if (dev >= 0 && dev < k_max_devices) cache[dev].store(bytes, std::memory_order_relaxed);
   return bytes;
 }
 
