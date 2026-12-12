@@ -45,7 +45,7 @@ HOT_DOT_SYNC_RE = re.compile(r"(?<!\.)\.\s*sync(?:_nothrow)?\s*\(")
 PDL_WAIT_RE = re.compile(r"\bpdl_wait(?:_fenced)?\s*\(|griddepcontrol\.wait\b")
 PDL_LAUNCH_RE = re.compile(r"\bpdl_launch\s*\(")
 CUDA_QUAL_RE = re.compile(r"\b(__global__|__device__)\b")
-COMMENT_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*[\s\S]*?\*/')
+COMMENT_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|(?<![0-9A-Fa-f])\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*[\s\S]*?\*/')
 CALL_IDENT_RE = re.compile(r"\b([A-Za-z_]\w*)\s*(?:<[^;{}()]*>\s*)?\(")
 CUDA_SIG_SKIP = frozenset(
     {
@@ -374,9 +374,11 @@ def scan_file(
     path: Path,
     root: Path = ROOT,
     device_ranges: list[tuple[int, int]] | None = None,
+    lines: list[str] | None = None,
 ) -> list[Finding]:
     rel = path.relative_to(root).as_posix()
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if lines is None:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     out: list[Finding] = []
     in_block = in_encode = False
     is_hot, is_dit, is_pin = rel.startswith(HOT_DIRS), rel.startswith(DIT_PREFIXES), rel.startswith(PIN_DIRS)
@@ -430,9 +432,9 @@ def scan_file(
         if is_hot:
             if m := HOT_SYNC_ALLOC_RE.search(code):
                 out.append(Finding(rel, ln, "hot-path-sync-alloc", f"{m.group(1)}() in hot-path file"))
-            if HOT_EVENT_SYNC_RE.search(code):
+            if "cudaEventSynchronize" in code and HOT_EVENT_SYNC_RE.search(code):
                 out.append(Finding(rel, ln, "hot-event-sync", "cudaEventSynchronize() in hot-path file"))
-            elif not in_device_body(ln) and HOT_DOT_SYNC_RE.search(code):
+            elif "sync" in code and HOT_DOT_SYNC_RE.search(code) and not in_device_body(ln):
                 out.append(Finding(rel, ln, "hot-event-sync", "host event .sync()/.sync_nothrow() in hot-path file"))
             if path.name != "blas.cpp" and LT_HEURISTIC_RE.search(code):
                 out.append(Finding(rel, ln, "uncached-lt-heuristic", "cublasLtMatmulAlgoGetHeuristic() outside blas.cpp"))
@@ -530,9 +532,9 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
             counts["codecs_files"] += 1
 
         dev_spans = [(fn.start_line, fn.end_line) for fn in funcs_by_file.get(rel, ())]
-        findings.extend(scan_file(path, root=root, device_ranges=dev_spans))
+        findings.extend(scan_file(path, root=root, device_ranges=dev_spans, lines=raw_lines_by_file.get(rel)))
 
-        if rel in masked_by_file and rel != "native/src/kernels/common/pdl.cuh":
+        if rel in masked_by_file and rel != "native/src/kernels/common/pdl.cuh" and "pdl_launch" in masked_by_file[rel]:
             raw_lines = raw_lines_by_file[rel]
             for start_ln, end_ln, args in parse_pdl_launch_calls(masked_by_file[rel]):
                 if any(is_allowed(raw_lines, ln - 1) for ln in range(start_ln, end_ln + 1)):

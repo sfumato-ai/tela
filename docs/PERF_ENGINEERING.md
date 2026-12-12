@@ -63,7 +63,7 @@ When `<nvtx3/nvToolsExt.h>` is present at build time (standard CUDA Toolkit, hea
 
 ## 2. Static Perf-Lint (`scripts/perf_lint.py`)
 
-Stdlib-only Python static analyzer scanning `native/src/` and `native/apps/` in < 0.2 s with **zero file-level exemptions**.
+Stdlib-only Python static analyzer scanning `native/src/` and `native/apps/` in < 1 s with **zero file-level exemptions**.
 
 ```bash
 # CI gate (default & --strict): fail (exit 1) on ANY unannotated violation
@@ -144,7 +144,7 @@ scripts/profile_ncu.sh -o /tmp/ncu_still -n 20 -- \
 
 The summary table reports `Kernel | Time(us) | SM% | DRAM% | L2% | L1% | TC% | FMA% | XU% | LSU% | Occ% | Regs | Top-2 Stalls | Bottleneck` (`MEM-BOUND` / `COMPUTE-BOUND` / `STALL-BOUND`):
 
-- **`MEM-BOUND`** (`max(DRAM%, L2%, L1%) >= 60%`): DRAM/cache bandwidth saturated — delete HBM traffic by fusing producer/consumer passes or tightening cache eviction policies.
-- **`COMPUTE-BOUND`** (`max(SM%, TC%, FMA%, XU%, LSU%) >= 60%`): Math/Tensor Core pipe saturated — look at `TC%` vs `FMA%`/`XU%` to verify math lives on Tensor Cores rather than scalar ALU/SFU.
+- **`MEM-BOUND`** (`max(DRAM%, L2%, L1%, LSU%) >= 60%`): DRAM/cache/LSU bandwidth saturated — delete HBM traffic by fusing producer/consumer passes or tightening cache eviction policies.
+- **`COMPUTE-BOUND`** (`max(SM%, TC%, FMA%, XU%) >= 60%`): Math/Tensor Core pipe saturated — look at `TC%` vs `FMA%`/`XU%` to verify math lives on Tensor Cores rather than scalar ALU/SFU.
 - **`STALL-BOUND`**: Neither memory nor compute pipes are saturated — inspect **Top-2 Stalls** (`long_sb`, `short_sb`, `barrier`, `mio`, `lg`, `math_pipe`, `not_sel`) and `Occ%`/`Regs` to remove dependency chains, bank conflicts, or occupancy cliffs.
 - If `/proc/driver/nvidia/params` reports `RmProfilingAdminOnly != 0` for non-root users, the script stops immediately with the exact `NVreg_RestrictProfilingToAdminUsers=0` modprobe fix.

@@ -43,6 +43,8 @@ if [[ $# -eq 0 ]]; then
   exit 2
 fi
 
+OUT="${OUT%.ncu-rep}"
+
 if ! [[ "$LAUNCH_COUNT" =~ ^[0-9]+$ && "$LAUNCH_SKIP" =~ ^[0-9]+$ ]]; then
   echo "error: -n/--launch-count and -s/--launch-skip must be non-negative integers" >&2
   exit 2
@@ -113,6 +115,11 @@ NCU_ARGS+=(
 echo "==> Capturing Nsight Compute report to ${OUT}.ncu-rep" >&2
 "$NCU" "${NCU_ARGS[@]}" "$@"
 
+if [[ ! -f "${OUT}.ncu-rep" ]]; then
+  echo "error: expected report not found: ${OUT}.ncu-rep" >&2
+  exit 1
+fi
+
 echo ""
 echo "==> Nsight Compute Roofline & Stall Summary (${OUT}.ncu-rep)"
 "$NCU" --import "${OUT}.ncu-rep" --csv --page raw | python3 -c '
@@ -167,7 +174,7 @@ def parse_num(raw: str) -> float:
     except ValueError:
         return 0.0
 
-def shorten_kernel(name: str) -> str:
+def canonical_kernel(name: str) -> str:
     clean = re.sub(r"^void\s+", "", name.strip())
     clean = clean.replace("(anonymous namespace)::", "")
     depth = 0
@@ -179,9 +186,14 @@ def shorten_kernel(name: str) -> str:
         elif ch == "(" and depth == 0:
             clean = clean[:i]
             break
-    if len(clean) > 48:
-        clean = clean[:45] + "..."
-    return clean
+    return clean.strip()
+
+def display_kernel(clean: str, count: int) -> str:
+    head, sep, tail = clean.partition("<")
+    disp = head.rsplit("::", 1)[-1] + sep + tail
+    if len(disp) > 48:
+        disp = disp[:45] + "..."
+    return f"{disp} (x{count})" if count > 1 else disp
 
 raw_lines = sys.stdin.read().splitlines()
 header_idx = next((i for i, ln in enumerate(raw_lines) if "\"Kernel Name\"" in ln or "Kernel Name," in ln), None)
@@ -196,30 +208,37 @@ if len(rows) < 2:
 
 header = rows[0]
 col = {name: i for i, name in enumerate(header)}
+if "Kernel Name" not in col:
+    print("No profiled kernels found in report.")
+    sys.exit(0)
+
+k_idx = col["Kernel Name"]
+t_idx = col.get("gpu__time_duration.sum")
+reg_idx = col.get("launch__registers_per_thread")
+
 data_start = 1
 time_scale = 1.0
-if len(rows) > 1 and not rows[1][col["Kernel Name"]].strip():
+if len(rows) > 1 and len(rows[1]) > k_idx and not rows[1][k_idx].strip():
     units = rows[1]
-    t_idx = col.get("gpu__time_duration.sum")
     if t_idx is not None and t_idx < len(units):
         time_scale = TIME_SCALE.get(units[t_idx].strip().lower(), 1.0)
     data_start = 2
 
 agg = defaultdict(lambda: {"count": 0, "time_us": 0.0, "regs": 0, "weighted": defaultdict(float)})
 for r in rows[data_start:]:
-    if len(r) <= col["Kernel Name"]:
+    if len(r) <= k_idx:
         continue
-    kname = r[col["Kernel Name"]].strip()
+    kname = r[k_idx].strip()
     if not kname:
         continue
-    short = shorten_kernel(kname)
-    t_us = parse_num(r[col["gpu__time_duration.sum"]]) * time_scale if "gpu__time_duration.sum" in col else 0.0
+    key = canonical_kernel(kname)
+    t_us = parse_num(r[t_idx]) * time_scale if (t_idx is not None and t_idx < len(r)) else 0.0
     w = t_us if t_us > 0.0 else 1.0
-    st = agg[short]
+    st = agg[key]
     st["count"] += 1
     st["time_us"] += t_us
-    if "launch__registers_per_thread" in col and col["launch__registers_per_thread"] < len(r):
-        st["regs"] = max(st["regs"], int(round(parse_num(r[col["launch__registers_per_thread"]]))))
+    if reg_idx is not None and reg_idx < len(r):
+        st["regs"] = max(st["regs"], int(round(parse_num(r[reg_idx]))))
     for m in PCT_METRICS:
         idx = col.get(m)
         if idx is not None and idx < len(r):
@@ -235,7 +254,7 @@ headers = [
     "Top-2 Stalls", "Bottleneck",
 ]
 table = []
-for short, st in sorted(agg.items(), key=lambda kv: -kv[1]["time_us"]):
+for key, st in sorted(agg.items(), key=lambda kv: -kv[1]["time_us"]):
     w_tot = st["weighted"]["__w__"] or 1.0
     avg = lambda m: st["weighted"][m] / w_tot
     sm = avg("sm__throughput.avg.pct_of_peak_sustained_elapsed")
@@ -251,8 +270,8 @@ for short, st in sorted(agg.items(), key=lambda kv: -kv[1]["time_us"]):
     stalls = sorted(((avg(m), lbl) for m, lbl in STALL_LABELS), key=lambda x: -x[0])
     top2 = ", ".join(f"{lbl}:{val:.1f}%" for val, lbl in stalls[:2] if val > 0.0) or "-"
 
-    mem_peak = max(dram, l2, l1)
-    comp_peak = max(sm, tc, fma, xu, lsu)
+    mem_peak = max(dram, l2, l1, lsu)
+    comp_peak = max(sm, tc, fma, xu)
     if mem_peak >= 60.0 and mem_peak >= comp_peak:
         bottleneck = "MEM-BOUND"
     elif comp_peak >= 60.0:
@@ -261,7 +280,7 @@ for short, st in sorted(agg.items(), key=lambda kv: -kv[1]["time_us"]):
         bottleneck = "STALL-BOUND"
 
     cnt = st["count"]
-    label = f"{short} (x{cnt})" if cnt > 1 else short
+    label = display_kernel(key, cnt)
     mean_us = st["time_us"] / cnt
     table.append([
         label, f"{mean_us:.1f}", f"{sm:.1f}", f"{dram:.1f}", f"{l2:.1f}", f"{l1:.1f}",
