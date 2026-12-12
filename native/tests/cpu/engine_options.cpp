@@ -474,6 +474,154 @@ void run() {
 
 }
 
+namespace {
+
+void test_render_metadata(const fs::path& scratch, const fs::path& h3_bin) {
+  require(cli::parse_metadata_mode("none") == cli::MetadataMode::none, "parse none");
+  require(cli::parse_metadata_mode("NONE") == cli::MetadataMode::none, "parse NONE");
+  require(cli::parse_metadata_mode(" sidecar ") == cli::MetadataMode::sidecar, "parse sidecar");
+  require(cli::parse_metadata_mode("embed") == cli::MetadataMode::embed, "parse embed");
+  require(cli::parse_metadata_mode("Embed") == cli::MetadataMode::embed, "parse Embed");
+  require(std::string(cli::metadata_mode_name(cli::MetadataMode::none)) == "none", "mode name none");
+  require(std::string(cli::metadata_mode_name(cli::MetadataMode::sidecar)) == "sidecar", "mode name sidecar");
+  require(std::string(cli::metadata_mode_name(cli::MetadataMode::embed)) == "embed", "mode name embed");
+  for (const char* bad : {"", "off", "both", "json", "invalid"}) {
+    const std::string err = check::error_of([&] { (void)cli::parse_metadata_mode(bad); });
+    require(err.find("none") != std::string::npos && err.find("sidecar") != std::string::npos &&
+                err.find("embed") != std::string::npos,
+            std::string("invalid metadata mode must name allowed modes: ") + bad + " -> " + err);
+  }
+
+  cli::RenderSpec full;
+  full.prompt = "Sunlit Milanese cafe portrait";
+  full.prompt_neg = "blurry, oversaturated";
+  full.model = "minimax_h3_ref2va_pruned_int8_convrot.safetensors";
+  full.size = "736x1024";
+  full.width = 736;
+  full.height = 1024;
+  full.frames = 73;
+  full.cfg = 3.5f;
+  full.seed = 1489;
+  full.refs = {"face.png:0.92mp", "guide.mp4"};
+  full.options = {"spark=on", "steps=25", "quant=dit=int8"};
+  full.video_encode = {12, "yuv444p"};
+  full.has_crf = true;
+
+  const nlohmann::json full_json = cli::spec_to_json(full);
+  cli::RenderSpec full_back;
+  cli::parse_spec_json(full_json, full_back, cli::SpecPolicy::local_fs);
+  require(full_back.prompt == full.prompt && full_back.prompt_neg == full.prompt_neg &&
+              full_back.model == full.model && full_back.size == full.size &&
+              full_back.width == full.width && full_back.height == full.height &&
+              full_back.frames == full.frames && !full_back.seconds.has_value() &&
+              std::abs(full_back.cfg - full.cfg) < 1e-6f && full_back.seed == full.seed &&
+              full_back.refs == full.refs && full_back.options == full.options &&
+              full_back.has_crf && full_back.video_encode.crf == 12 &&
+              full_back.video_encode.pix_fmt == "yuv444p",
+          "render_spec_to_json full round-trip mismatch: " + full_json.dump());
+
+  cli::RenderSpec mp_spec;
+  mp_spec.prompt = "Megapixel spec";
+  cli::apply_spec_field(mp_spec, "size", "0.92mp", cli::SpecPolicy::local_fs);
+  mp_spec.seconds = 3.5;
+  mp_spec.seed = 7;
+  const nlohmann::json mp_json = cli::spec_to_json(mp_spec);
+  require(!mp_json.contains("crf") && !mp_json.contains("pix_fmt") && !mp_json.contains("width") &&
+              mp_json.at("size") == "0.92mp" && mp_json.at("seconds") == 3.5,
+          "megapixel RenderSpec JSON omits default video_encode and zero dims: " + mp_json.dump());
+  cli::RenderSpec mp_back;
+  cli::parse_spec_json(mp_json, mp_back, cli::SpecPolicy::local_fs);
+  require(mp_back.size == "0.92mp" && mp_back.width == 0 && mp_back.height == 0 &&
+              mp_back.seconds.has_value() && std::abs(*mp_back.seconds - 3.5) < 1e-9 &&
+              mp_back.options == std::vector<std::string>{"megapixels=0.92"},
+          "megapixel RenderSpec round-trip must not duplicate megapixels option");
+
+  cli::RenderSpec mixed = mp_spec;
+  mixed.width = 736;
+  mixed.height = 1312;
+  const nlohmann::json mixed_json = cli::spec_to_json(mixed);
+  require(!mixed_json.contains("size") && mixed_json.at("width") == 736 && mixed_json.at("height") == 1312,
+          "conflicting megapixel size omitted when concrete width/height are set");
+  cli::RenderSpec mixed_back;
+  cli::parse_spec_json(mixed_json, mixed_back, cli::SpecPolicy::local_fs);
+  cli::validate_spec_geometry(mixed_back);
+  require(mixed_back.width == 736 && mixed_back.height == 1312, "mixed spec round-trips valid geometry");
+
+  const fs::path meta_dir = scratch / "render_metadata";
+  fs::create_directories(meta_dir);
+  require(cli::metadata_sidecar_path(meta_dir / "out.png") == meta_dir / "out.json", "png sidecar path");
+  require(cli::metadata_sidecar_path(meta_dir / "clip.mp4") == meta_dir / "clip.json", "mp4 sidecar path");
+  require(cli::metadata_sidecar_path(meta_dir / "lat.safetensors") == meta_dir / "lat.json", "safetensors sidecar path");
+  require(cli::metadata_sidecar_path(meta_dir / "x.json") == meta_dir / "x.json.json", "json sidecar path avoids overwrite");
+
+  const fs::path out_png = meta_dir / "shot.png";
+  cli::write_metadata_sidecar(out_png, full);
+  const fs::path sidecar = meta_dir / "shot.json";
+  require(fs::exists(sidecar), "sidecar .json created");
+  for (const auto& de : fs::directory_iterator(meta_dir))
+    require(de.path().filename().string().find(".tmp.") == std::string::npos,
+            "no stale temp file after atomic sidecar write");
+  {
+    std::ifstream in(sidecar, std::ios::binary);
+    const nlohmann::json loaded = nlohmann::json::parse(in);
+    cli::RenderSpec sidecar_back;
+    cli::parse_spec_json(loaded, sidecar_back, cli::SpecPolicy::local_fs);
+    require(sidecar_back.prompt == full.prompt && sidecar_back.seed == full.seed &&
+                sidecar_back.width == full.width && sidecar_back.height == full.height &&
+                sidecar_back.frames == full.frames && sidecar_back.refs == full.refs &&
+                sidecar_back.options == full.options,
+            "sidecar JSON parses back into exact RenderSpec");
+  }
+
+  std::vector<std::uint8_t> rgb(16 * 16 * 3, 0x5A);
+  tela_outputs pout{};
+  pout.frames = rgb.data();
+  pout.frame_count = 1;
+  pout.width = 16;
+  pout.height = 16;
+  const fs::path embedded_png = meta_dir / "embedded.png";
+  cli::write_output_media(pout, embedded_png, {}, 24.0, full_json.dump());
+  {
+    std::ifstream in(embedded_png, std::ios::binary);
+    const std::vector<std::uint8_t> buf((std::istreambuf_iterator<char>(in)), {});
+    const std::size_t off = 8 + 25;
+    require(buf.size() > off + 12, "embedded PNG has chunk after IHDR");
+    const std::uint32_t len = (std::uint32_t(buf[off]) << 24) | (std::uint32_t(buf[off + 1]) << 16) |
+                              (std::uint32_t(buf[off + 2]) << 8) | std::uint32_t(buf[off + 3]);
+    require(std::string(reinterpret_cast<const char*>(buf.data() + off + 4), 4) == "tEXt",
+            "tEXt chunk follows IHDR");
+    const std::string data(reinterpret_cast<const char*>(buf.data() + off + 8), len);
+    require(data.starts_with(std::string("tela") + '\0'), "tEXt keyword is tela\\0");
+    cli::RenderSpec png_back;
+    cli::parse_spec_json(nlohmann::json::parse(data.substr(5)), png_back, cli::SpecPolicy::local_fs);
+    require(png_back.prompt == full.prompt && png_back.seed == full.seed &&
+                png_back.width == full.width && png_back.height == full.height &&
+                png_back.frames == full.frames && png_back.refs == full.refs &&
+                png_back.options == full.options,
+            "PNG embedded tEXt JSON parses back into exact RenderSpec");
+  }
+
+  if (!h3_bin.empty()) {
+    const fs::path empty_models = meta_dir / "models";
+    fs::create_directories(empty_models);
+    const CliResult def_dry = run_h3(h3_bin, {"render", "--prompt", "hi", "--models", empty_models.string(), "--dry-run"});
+    require(def_dry.code == 0 && nlohmann::json::parse(def_dry.output).at("metadata") == "none",
+            "default --metadata is none in dry-run: " + def_dry.output);
+    const CliResult sc_dry =
+        run_h3(h3_bin, {"render", "--prompt", "hi", "--metadata", "sidecar", "--models", empty_models.string(), "--dry-run"});
+    require(sc_dry.code == 0 && nlohmann::json::parse(sc_dry.output).at("metadata") == "sidecar",
+            "--metadata sidecar accepted in dry-run: " + sc_dry.output);
+    const CliResult em_dry =
+        run_h3(h3_bin, {"render", "--prompt", "hi", "--metadata=embed", "--models", empty_models.string(), "--dry-run"});
+    require(em_dry.code == 0 && nlohmann::json::parse(em_dry.output).at("metadata") == "embed",
+            "--metadata=embed accepted in dry-run: " + em_dry.output);
+    expect_cli(h3_bin, {"render", "--prompt", "hi", "--metadata", "bogus", "--dry-run"},
+               {"--metadata", "none", "sidecar", "embed"});
+  }
+}
+
+}
+
 int main() {
   return check::run("engine_options", [] {
     sampler_tests::run();
@@ -2095,6 +2243,7 @@ int main() {
                   {"forced audio", "2 audio refs", "--audio generate"}},
              })
           expect_cli(h3_bin, args, want);
+        test_render_metadata(scratch, h3_bin);
       }
       cleanup();
     } catch (...) {

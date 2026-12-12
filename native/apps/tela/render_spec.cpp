@@ -491,9 +491,47 @@ bool serves_preloaded_codecs(const std::vector<std::string>& engine_options) {
   return true;
 }
 
-void write_output_media(const tela_outputs& outputs, const fs::path& path, const engine::VideoEncodeOptions& encode, double fps) {
-  if (is_image_output_ext(path)) engine::write_image(outputs, path);
-  else engine::write_clip(outputs, path, encode, fps);
+void write_output_media(const tela_outputs& outputs, const fs::path& path, const engine::VideoEncodeOptions& encode,
+                        double fps, std::string_view metadata_json) {
+  if (is_image_output_ext(path)) engine::write_image(outputs, path, metadata_json);
+  else engine::write_clip(outputs, path, encode, fps, metadata_json);
+}
+
+MetadataMode parse_metadata_mode(std::string_view raw) {
+  const std::string low = ascii_lower(parse::trim(raw));
+  if (low == "none") return MetadataMode::none;
+  if (low == "sidecar") return MetadataMode::sidecar;
+  if (low == "embed") return MetadataMode::embed;
+  throw BadRequest("--metadata must be none, sidecar, or embed, got '" + std::string(raw) + "'", "metadata");
+}
+
+fs::path metadata_sidecar_path(const fs::path& output_path) {
+  fs::path p = output_path;
+  if (ascii_lower(parse::utf8_from_path(p.extension())) == ".json") p.concat(".json");
+  else p.replace_extension(".json");
+  return p;
+}
+
+void write_metadata_sidecar(const fs::path& output_path, const RenderSpec& spec) {
+  const fs::path dst = metadata_sidecar_path(output_path);
+  fs::path tmp = dst;
+  tmp.concat(".tmp." + std::to_string(os::process_id()) + "." + std::to_string(random_seed()));
+  const std::string body = spec_to_json(spec).dump(2) + "\n";
+  std::FILE* fp = os::open_file_write(tmp);
+  if (!fp) throw std::runtime_error("cannot write metadata sidecar: " + parse::utf8_from_path(dst));
+  try {
+    const bool ok = std::fwrite(body.data(), 1, body.size(), fp) == body.size();
+    if (ok) os::sync_file(fp, tmp);
+    const bool closed = std::fclose(fp) == 0;
+    fp = nullptr;
+    if (!ok || !closed) throw std::runtime_error("cannot write metadata sidecar: " + parse::utf8_from_path(dst));
+    os::atomic_replace(tmp, dst);
+  } catch (...) {
+    if (fp) std::fclose(fp);
+    std::error_code ec;
+    fs::remove(tmp, ec);
+    throw;
+  }
 }
 
 std::vector<tela_picture> make_sheet_views(const std::vector<engine::Picture>& sheets, const std::vector<SheetRef>& refs) {
@@ -841,6 +879,41 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
   }
   if (require_prompt && !has_prompt && !has_prompt_source(spec.options, family))
     throw BadRequest("missing required string field 'prompt'", "prompt");
+}
+
+nlohmann::json spec_to_json(const RenderSpec& spec) {
+  nlohmann::json j = nlohmann::json::object();
+  j["prompt"] = spec.prompt;
+  if (!spec.prompt_neg.empty()) j["prompt_neg"] = spec.prompt_neg;
+  if (!spec.model.empty()) j["model"] = spec.model;
+  std::string skip_mp_opt;
+  if (!spec.size.empty()) {
+    const std::optional<SizeSpec> parsed = parse_size(spec.size);
+    if ((spec.width <= 0 && spec.height <= 0) ||
+        (parsed && parsed->is_wh && parsed->w == spec.width && parsed->h == spec.height)) {
+      j["size"] = spec.size;
+      if (parsed && !parsed->is_wh) skip_mp_opt = "megapixels=" + parsed->mp_text;
+    }
+  }
+  if (spec.width > 0) j["width"] = spec.width;
+  if (spec.height > 0) j["height"] = spec.height;
+  if (spec.frames > 0) j["frames"] = spec.frames;
+  if (spec.seconds) j["seconds"] = *spec.seconds;
+  if (spec.cfg > 0.0f) j["cfg"] = spec.cfg;
+  j["seed"] = spec.seed;
+  if (!spec.refs.empty()) j["refs"] = spec.refs;
+  if (!spec.options.empty()) {
+    nlohmann::json opts = nlohmann::json::array();
+    for (const std::string& o : spec.options) {
+      if (!skip_mp_opt.empty() && o == skip_mp_opt) { skip_mp_opt.clear(); continue; }
+      opts.push_back(o);
+    }
+    if (!opts.empty()) j["options"] = std::move(opts);
+  }
+  if (spec.has_crf || spec.video_encode.crf != engine::k_default_video_crf) j["crf"] = spec.video_encode.crf;
+  if (!spec.video_encode.pix_fmt.empty() && spec.video_encode.pix_fmt != "yuv420p")
+    j["pix_fmt"] = spec.video_encode.pix_fmt;
+  return j;
 }
 
 void validate_spec_geometry(const RenderSpec& spec) {

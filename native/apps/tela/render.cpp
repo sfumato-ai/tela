@@ -35,6 +35,7 @@ struct RenderCli {
   bool has_prompt = false;
   bool has_name = false;
   bool dry_run = false;
+  MetadataMode metadata = MetadataMode::none;
   float preview_scale = 1.0f;
 };
 
@@ -89,7 +90,7 @@ bool is_decode_disabled(std::span<const std::string> opts) {
 }
 
 void write_latent_output(const tela_engine* eng, const tela_outputs& out, const tela_output_spec& spec,
-                         const fs::path& dst) {
+                         const fs::path& dst, std::string_view metadata_json = {}) {
   if (!out.latent || out.latent_floats == 0 || spec.latent_c <= 0 || spec.latent_t <= 0 || spec.latent_h <= 0 ||
       spec.latent_w <= 0)
     throw std::runtime_error("render produced no latent tensor for " + parse::utf8_from_path(dst));
@@ -110,7 +111,21 @@ void write_latent_output(const tela_engine* eng, const tela_outputs& out, const 
   }
   std::vector<std::pair<std::string, std::string>> meta = {{"format", "tela_av_latent_v1"}};
   if (spec.family && *spec.family) meta.emplace_back("family", spec.family);
+  if (!metadata_json.empty()) meta.emplace_back("tela", std::string(metadata_json));
   write_safetensors(dst, tensors, meta);
+}
+
+RenderSpec make_resolved_spec(const RenderSpec& base, const engine::RenderMeta& meta, const tela_engine* eng,
+                              int w, int h, int frames, const fs::path* batch_guide = nullptr) {
+  RenderSpec s = base;
+  if (s.model.empty()) {
+    const fs::path ckpt = engine::resolved_checkpoint(eng);
+    s.model = !ckpt.empty() ? parse::utf8_from_path(ckpt.filename()) : meta.model;
+  }
+  if (w > 0 && h > 0) { s.width = w; s.height = h; s.size = std::to_string(w) + "x" + std::to_string(h); }
+  if (frames > 0) { s.frames = frames; s.seconds.reset(); }
+  if (batch_guide) s.refs.push_back(parse::utf8_from_path(*batch_guide));
+  return s;
 }
 
 struct ShotFrames {
@@ -219,6 +234,9 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     } else if (norm == "preview-scale") {
       cli.preview_scale = parse_flag_float(key, cur.need(key, eq));
       if (cli.preview_scale < 0.5f || cli.preview_scale > 4.0f) usage("--preview-scale must be in [0.5, 4]");
+    } else if (norm == "metadata") {
+      try { cli.metadata = parse_metadata_mode(cur.need(key, eq)); }
+      catch (const std::exception& e) { usage(e.what()); }
     } else if (norm == "dry-run" || norm == "explain") {
       cli.dry_run = eq ? parse::toggle(key, *eq) : true;
     } else if (norm == "cfg" || norm == "size" || norm == "seed" || norm == "width" || norm == "height" ||
@@ -431,6 +449,7 @@ void run_dry_run(const RenderCli& cli) {
       {"refs", cli.spec.refs},
       {"options", cli.spec.options},
       {"output", cli.output.string()},
+      {"metadata", metadata_mode_name(cli.metadata)},
       {"shots_count", shots.size()},
   };
 
@@ -586,7 +605,10 @@ void run_request(const RenderCli& cli) {
   };
   const TensorView latent{Dtype::f32, shape, reinterpret_cast<const std::byte*>(out.latent),
                           out.latent_floats * sizeof(float)};
-  write_safetensors(cli.output, std::vector<std::pair<std::string, TensorView>>{{"video", latent}});
+  std::vector<std::pair<std::string, std::string>> meta;
+  if (cli.metadata == MetadataMode::embed) meta.emplace_back("tela", spec_to_json(cli.spec).dump());
+  write_safetensors(cli.output, std::vector<std::pair<std::string, TensorView>>{{"video", latent}}, meta);
+  if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(cli.output, cli.spec);
 }
 
 void run_clips(const RenderCli& cli) {
@@ -715,9 +737,15 @@ void run_clips(const RenderCli& cli) {
           is_latent_out ? pre_fields : make_fields(i, meta, out.width, out.height, out.frame_count);
       auto reserved = std::make_shared<output_name::ReservedPath>(output_name::reserve(out_spec, post_fields));
       const fs::path dst = reserved->path();
+      const RenderSpec resolved = make_resolved_spec(
+          cli.spec, meta, engine.handle, is_latent_out ? cli.spec.width : out.width,
+          is_latent_out ? cli.spec.height : out.height, is_latent_out ? eff_frames : out.frame_count,
+          is_batch ? &cli.batch_guides[i] : nullptr);
+      const std::string embed_json = cli.metadata == MetadataMode::embed ? spec_to_json(resolved).dump() : std::string{};
       if (is_latent_out) {
-        write_latent_output(engine.handle, out, out_meta, dst);
+        write_latent_output(engine.handle, out, out_meta, dst, embed_json);
         reserved->commit();
+        if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
       } else {
         if (!out.frames && out.latent)
           throw std::runtime_error(
@@ -725,13 +753,16 @@ void run_clips(const RenderCli& cli) {
         if (i + 1 < run_count) {
           auto owned = std::make_shared<OwnedOutput>(copy_output(out));
           const engine::VideoEncodeOptions encode = cli.spec.video_encode;
-          pending_write = std::async(std::launch::async, [owned, reserved, encode, fps] {
-            write_output_media(owned->view(), reserved->path(), encode, fps);
+          const MetadataMode meta_mode = cli.metadata;
+          pending_write = std::async(std::launch::async, [owned, reserved, encode, fps, embed_json, meta_mode, resolved] {
+            write_output_media(owned->view(), reserved->path(), encode, fps, embed_json);
             reserved->commit();
+            if (meta_mode == MetadataMode::sidecar) write_metadata_sidecar(reserved->path(), resolved);
           });
         } else {
-          write_output_media(out, dst, cli.spec.video_encode, fps);
+          write_output_media(out, dst, cli.spec.video_encode, fps, embed_json);
           reserved->commit();
+          if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
         }
       }
       if (!had_preview) {
@@ -884,8 +915,12 @@ void run_shots(const RenderCli& cli) {
   fields.height = final_h;
   fields.frames = total_frames;
   auto reserved = output_name::reserve(out_spec, fields);
-  engine::concat_clips(shot_mp4s, reserved.path(), cli.spec.video_encode);
+  RenderSpec resolved = make_resolved_spec(cli.spec, meta, engine.handle, final_w, final_h, total_frames);
+  if (resolved.prompt.empty() && !shots.empty()) resolved.prompt = shots[0].spec.prompt;
+  const std::string embed_json = cli.metadata == MetadataMode::embed ? spec_to_json(resolved).dump() : std::string{};
+  engine::concat_clips(shot_mp4s, reserved.path(), cli.spec.video_encode, embed_json);
   reserved.commit();
+  if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(reserved.path(), resolved);
   log("saved", reserved.path().string());
 }
 

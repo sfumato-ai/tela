@@ -73,10 +73,12 @@ ControlFrames load_control_frames(const std::filesystem::path& path, int target_
                                   double target_fps = 24.0);
 
 void write_clip(const tela_outputs& outputs, const std::filesystem::path& mp4,
-                const VideoEncodeOptions& encode = {}, double fps = 24.0);
-void write_image(const tela_outputs& outputs, const std::filesystem::path& image);
+                const VideoEncodeOptions& encode = {}, double fps = 24.0,
+                std::string_view metadata_comment = {});
+void write_image(const tela_outputs& outputs, const std::filesystem::path& image,
+                 std::string_view metadata_json = {});
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,
-                  const VideoEncodeOptions& encode = {});
+                  const VideoEncodeOptions& encode = {}, std::string_view metadata_comment = {});
 bool convert_openai_rgba_mask(const std::filesystem::path& src, const std::filesystem::path& dst);
 
 std::optional<std::string> find_media_tool(std::string_view name);
