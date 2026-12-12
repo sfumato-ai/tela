@@ -787,22 +787,27 @@ void dispatch_dense_path(Path path, Fn&& fn) {
   }
 }
 
+template <Path P, bool is_tail>
+void launch_dense_scatter_path(const DenseCtx& ctx, const QkvChunkView& src, int start_row, int count, dim3 grid,
+                               bool pdl, cudaStream_t stream) {
+  auto run = [&](auto reuse_v_scale) {
+    CUDA_CHECK(tela::kernels::pdl_launch(
+        dense_scatter_kernel<P, decltype(reuse_v_scale)::value, is_tail>, grid, dim3(warps * 32), 0, stream, pdl, src,
+        is_tail ? nullptr : ctx.q_norm, is_tail ? nullptr : ctx.k_norm, is_tail ? nullptr : ctx.rope,
+        is_tail ? 0.f : ctx.eps, start_row, count, ctx.rows, ctx.queries, ctx.heads, ctx.total_heads,
+        ctx.head_offset, ctx.tiles, ctx.dense_inv, ctx.ops, ctx.v_bf16_tmp, ctx.v_peak_next));
+  };
+  if constexpr (is_8bit(P)) tela::kernels::dispatch_bool(ctx.reuse_kv_stats, run);
+  else run(std::false_type{});
+}
+
 template <bool is_tail>
 void launch_dense_scatter(const DenseCtx& ctx, const QkvChunkView& src, int start_row, int count,
                           cudaStream_t stream) {
   const dim3 grid(div_up(count, tile), ctx.heads);
   const bool pdl = tela::kernels::device_supports_pdl();
   dispatch_dense_path(ctx.path, [&](auto tag) {
-    constexpr Path P = decltype(tag)::value;
-    auto run = [&](auto reuse_v_scale) {
-      CUDA_CHECK(tela::kernels::pdl_launch(
-          dense_scatter_kernel<P, decltype(reuse_v_scale)::value, is_tail>, grid, dim3(warps * 32), 0, stream, pdl, src,
-          is_tail ? nullptr : ctx.q_norm, is_tail ? nullptr : ctx.k_norm, is_tail ? nullptr : ctx.rope,
-          is_tail ? 0.f : ctx.eps, start_row, count, ctx.rows, ctx.queries, ctx.heads, ctx.total_heads,
-          ctx.head_offset, ctx.tiles, ctx.dense_inv, ctx.ops, ctx.v_bf16_tmp, ctx.v_peak_next));
-    };
-    if constexpr (is_8bit(P)) tela::kernels::dispatch_bool(ctx.reuse_kv_stats, run);
-    else run(std::false_type{});
+    launch_dense_scatter_path<decltype(tag)::value, is_tail>(ctx, src, start_row, count, grid, pdl, stream);
   });
 }
 
@@ -951,8 +956,10 @@ void dense_finish_and_run(const DenseCtx& ctx, Shape shape, __nv_bfloat16* out, 
   src.queries = ctx.queries;
   if (ctx.path == Path::mma_fp4) {
     repack_dense_int8_to_fp4_120a(ctx.ops, ctx.rows, ctx.heads, stream);
-    run_dense_fp4_120a(src, ctx.dense_order, ctx.rows, ctx.heads, ctx.ops,
-                       Shape{shape.warps > 8 ? 8 : shape.warps, 3}, Fp4PvMode::fp8, out, stream, eff_out_heads);
+    const Shape fp4_shape = pick_fp4_shape_120a(
+        Device{ptx::device_sm_count(), std::size_t(ptx::device_smem_per_block_optin()), 0}, Fp4PvMode::fp8);
+    run_dense_fp4_120a(src, ctx.dense_order, ctx.rows, ctx.heads, ctx.ops, fp4_shape, Fp4PvMode::fp8, out, stream,
+                       eff_out_heads);
     return;
   }
   run_dense(ctx.path, src, ctx.dense_order, ctx.rows, ctx.heads, ctx.ops, shape, out, stream, eff_out_heads);

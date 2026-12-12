@@ -17,6 +17,7 @@
 #include <cutlass/gemm/threadblock/threadblock_swizzle.h>
 #include <cutlass/epilogue/threadblock/fusion/visitors.hpp>
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 

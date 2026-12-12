@@ -7,6 +7,7 @@
 #include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 

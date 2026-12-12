@@ -310,7 +310,7 @@ jobs:
           done
 
   windows-cpu-tests:
-    name: Windows CPU Tests (MSVC + sm_86 Release)
+    name: Windows CPU Tests (MSVC + sm_86/sm_120 Release)
     needs: changes
     if: needs.changes.outputs.native == 'true'
     runs-on: windows-2022
@@ -360,13 +360,13 @@ jobs:
         with:
           arch: x64
 
-      - name: Configure CMake (MSVC + sm_86 Release)
+      - name: Configure CMake (MSVC + sm_86/sm_120 Release)
         shell: bash
         run: |
           set -euo pipefail
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_ARCHITECTURES=86 \
+            -DCMAKE_CUDA_ARCHITECTURES="86;120" \
             -DCMAKE_C_COMPILER=cl \
             -DCMAKE_CXX_COMPILER=cl \
             -DTELA_TESTS=ON

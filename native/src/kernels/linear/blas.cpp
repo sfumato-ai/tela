@@ -295,7 +295,7 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
     const cublasOperation_t op_x = g.trans_x ? CUBLAS_OP_T : CUBLAS_OP_N;
     check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_w, sizeof(op_w)), "TRANSA");
     check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_x, sizeof(op_x)), "TRANSB");
-    if (sm == 89 && is_fp8(g.ab_type)) {
+    if (sm >= 89 && is_fp8(g.ab_type)) {
       const std::int8_t fast_accum = 1;
       check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)),
                "FAST_ACCUM");

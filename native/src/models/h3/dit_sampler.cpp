@@ -546,16 +546,25 @@ void run_dwd_head(Model& model, const Request& request, const DwdCapture& captur
   if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); dev = 0; }
   const std::size_t usable = vram::usable_bytes_or_fallback(dev, 0, model.vram_budget);
   if (usable < vram::sat_add(dwd_need, std::size_t(256) << 20)) {
-    bool parked = false;
-    if (model.heap.used() > 0 && !model.heap.is_parked()) { model.heap.park(stream, HostPin::unpinned); parked = true; }
-    if (model.branch_heap.used() > 0 && !model.branch_heap.is_parked()) { model.branch_heap.park(stream, HostPin::unpinned); parked = true; }
-    if (model.controlnet && model.controlnet->heap.used() > 0 && !model.controlnet->heap.is_parked()) {
-      model.controlnet->heap.park(stream, HostPin::unpinned);
-      parked = true;
-    }
-    if (parked) {
-      model.heap_parks.fetch_add(1, std::memory_order_relaxed);
-      perf::state().record_heap_park("dwd_vram");
+    if (model.is_oneshot) {
+      if (stream) gpu::sync_setup(stream);
+      model.graph_cache.reset();
+      plan::release_caches(model.plan);
+      model.branch_heap.release();
+      model.heap.release();
+      model.controlnet.reset();
+    } else {
+      bool parked = false;
+      if (model.heap.used() > 0 && !model.heap.is_parked()) { model.heap.park(stream, HostPin::unpinned); parked = true; }
+      if (model.branch_heap.used() > 0 && !model.branch_heap.is_parked()) { model.branch_heap.park(stream, HostPin::unpinned); parked = true; }
+      if (model.controlnet && model.controlnet->heap.used() > 0 && !model.controlnet->heap.is_parked()) {
+        model.controlnet->heap.park(stream, HostPin::unpinned);
+        parked = true;
+      }
+      if (parked) {
+        model.heap_parks.fetch_add(1, std::memory_order_relaxed);
+        perf::state().record_heap_park("dwd_vram");
+      }
     }
   }
   const std::unique_ptr<SolH3DWDHead> head = SolH3DWDHead::load(request.dwd_adapter, stream);
