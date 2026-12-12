@@ -1,10 +1,11 @@
 # Performance Engineering & Observability
 
-`tela` ships three lightweight tools so silent fusion fallbacks, GPU pipeline stalls, and host-RAM evictions never go unnoticed:
+`tela` ships four lightweight tools so silent fusion fallbacks, GPU pipeline stalls, kernel bottlenecks, and host-RAM evictions never go unnoticed:
 
 1. **Runtime `[tela:perf]` telemetry + NVTX3 ranges** — printed automatically on every render.
-2. **Static `scripts/perf_lint.py`** — sub-second CI/local analyzer catching hot-path syncs, allocs, fallbacks, and empty-vector traps.
+2. **Static `scripts/perf_lint.py`** — sub-second CI/local analyzer catching hot-path syncs, allocs, fallbacks, PDL races, and empty-vector traps.
 3. **1-command `scripts/profile_nsys.sh`** — NVIDIA Nsight Systems timeline capture + plain-English summary tables.
+4. **1-command `scripts/profile_ncu.sh`** — NVIDIA Nsight Compute single-pass kernel roofline & warp-stall table.
 
 ---
 
@@ -62,7 +63,7 @@ When `<nvtx3/nvToolsExt.h>` is present at build time (standard CUDA Toolkit, hea
 
 ## 2. Static Perf-Lint (`scripts/perf_lint.py`)
 
-Stdlib-only Python static analyzer scanning `native/src/` and `native/apps/` in < 0.2 s with **zero file-level exemptions**.
+Stdlib-only Python static analyzer scanning `native/src/` and `native/apps/` in < 1 s with **zero file-level exemptions**.
 
 ```bash
 # CI gate (default & --strict): fail (exit 1) on ANY unannotated violation
@@ -75,7 +76,9 @@ python3 scripts/perf_lint.py --report
 ### Rules Checked
 
 - `device-sync`: `cudaDeviceSynchronize()` anywhere in `native/src/` or `native/apps/`.
-- `hot-path-sync-alloc`: `cudaStreamSynchronize()`, `cudaMalloc()`, or `cudaFree()` in runtime hot-path directories (`models/`, `kernels/`, `lora/`, `plan/`).
+- `hot-path-sync-alloc`: `cudaStreamSynchronize()`, `cudaMalloc()`, or `cudaFree()` in runtime hot-path directories (`models/`, `kernels/`, `lora/`, `plan/`, `nn/`).
+- `hot-event-sync`: raw `cudaEventSynchronize()` or host-side value-member `.sync()` / `.sync_nothrow()` in `HOT_DIRS` (`models/`, `kernels/`, `lora/`, `plan/`, `nn/`) outside `__global__`/`__device__` bodies — route justified cold/staging barriers through `gpu::sync_*` / `gpu::drain_teardown` (`core/cuda_raii.h`) or annotate irreducible barriers with `// perf-lint-ok: <reason>`.
+- `pdl-missing-wait`: `pdl_launch(kernel, ..., enable_pdl)` where `enable_pdl` is not literal `false`/`0` and the target `__global__` kernel (including transitive `__device__` helpers) never calls `pdl_wait()`, `pdl_wait_fenced()`, or `griddepcontrol.wait` — prevents `sm_90`/`sm_120` PDL read-before-write races.
 - `uncached-lt-heuristic`: `cublasLtMatmulAlgoGetHeuristic()` outside `blas.cpp`.
 - `hot-getenv`: uncached `std::getenv()` in kernel/model hot paths.
 - `unbounded-pin`: `Pinned` / `cudaHostRegister` without a nearby `host_mem_available_bytes()` check.
@@ -120,3 +123,28 @@ scripts/profile_nsys.sh -o /tmp/tela_video -- \
 4. **`cuda_api_sum`** — Host-side CUDA runtime API call counts and durations (`cudaGraphLaunch`, `cudaLaunchKernel`, `cudaLaunchKernelExC`, `cudaStreamSynchronize`, `cudaDeviceSynchronize`).
 5. **CUDA Graph & Sync Sanity Check** — Concise post-summary block parsed from `cuda_api_sum` CSV reporting `cudaGraphLaunch` calls, eager `cudaLaunchKernel` / `cudaLaunchKernelExC` counts, and top sync calls (`cudaStreamSynchronize`, `cudaDeviceSynchronize`). Automatically flags when `cudaGraphLaunch == 0` while eager kernel launches dominate or when any `cudaDeviceSynchronize` stall occurs.
 6. Open `<output>.nsys-rep` in the Nsight Systems GUI to inspect GPU idle bubbles and stream concurrency visually.
+
+---
+
+## 4. 1-Command Nsight Compute Kernel Profiler (`scripts/profile_ncu.sh`)
+
+Wraps any GPU binary or benchmark with a single-pass `ncu` capture (`--target-processes all --graph-profiling node --replay-mode kernel` across 21 verified roofline, pipe-utilization, occupancy, register, and warp-stall metrics) and prints a plain-English summary table:
+
+```bash
+# Profile a specific kernel regex inside a benchmark or render
+scripts/profile_ncu.sh -o /tmp/ncu_gemm -k "nvfp4_gemm|lora_down" -n 10 -s 2 -- \
+  ./build/test_kernels_roofline --gtest_filter="*nvfp4*"
+
+# Profile top kernels from a short render
+scripts/profile_ncu.sh -o /tmp/ncu_still -n 20 -- \
+  ./build/tela render --frames 1 --steps 1 -o /tmp/out.png
+```
+
+### Reading the Output
+
+The summary table reports `Kernel | Time(us) | SM% | DRAM% | L2% | L1% | TC% | FMA% | XU% | LSU% | Occ% | Regs | Top-2 Stalls | Bottleneck` (`MEM-BOUND` / `COMPUTE-BOUND` / `STALL-BOUND`):
+
+- **`MEM-BOUND`** (`max(DRAM%, L2%, L1%, LSU%) >= 60%`): DRAM/cache/LSU bandwidth saturated — delete HBM traffic by fusing producer/consumer passes or tightening cache eviction policies.
+- **`COMPUTE-BOUND`** (`max(SM%, TC%, FMA%, XU%) >= 60%`): Math/Tensor Core pipe saturated — look at `TC%` vs `FMA%`/`XU%` to verify math lives on Tensor Cores rather than scalar ALU/SFU.
+- **`STALL-BOUND`**: Neither memory nor compute pipes are saturated — inspect **Top-2 Stalls** (`long_sb`, `short_sb`, `barrier`, `mio`, `lg`, `math_pipe`, `not_sel`) and `Occ%`/`Regs` to remove dependency chains, bank conflicts, or occupancy cliffs.
+- If `/proc/driver/nvidia/params` reports `RmProfilingAdminOnly != 0` for non-root users, the script stops immediately with the exact `NVreg_RestrictProfilingToAdminUsers=0` modprobe fix.
