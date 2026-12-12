@@ -16,21 +16,10 @@
 #include <stdexcept>
 #include <type_traits>
 
-namespace tela::attn {
-void scatter_dense_fp4_120a(const __nv_bfloat16* q_src, const __nv_bfloat16* k_src, const __nv_bfloat16* v_src,
-                            std::size_t row_stride, const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm,
-                            const __nv_bfloat16* rope, float eps, int start_row, int count, int rows, int queries,
-                            int heads, int total_heads, int head_offset, int tiles, const std::int32_t* dense_inv,
-                            const DenseOperands& ops, __nv_bfloat16* v_bf16_tmp, float* v_peak_next,
-                            bool reuse_v_scale, bool is_tail, cudaStream_t stream);
-void pad_last_tile_fp4_120a(int rows, int heads, int tiles, const DenseOperands& ops, cudaStream_t stream);
-}
-
 namespace tela::attn::chunked {
 namespace {
 
 constexpr int warps = 8, threads = warps * 32;
-constexpr int vt_stride = tile / 4 + 1;  // 17 uint32 words per channel: bank-conflict-free 64x128 transpose
 
 __host__ __device__ constexpr bool is_8bit(Path path) { return path != Path::mma_int8_f16; }
 __host__ __device__ constexpr float dense_v_max(Path path) {
@@ -48,18 +37,6 @@ __device__ __forceinline__ std::uint8_t dense_v_code(Path path, float x) {
 __device__ __forceinline__ float e4m3_to_s8_unit(std::int8_t b) {
   const __half_raw hr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(b), __NV_E4M3);
   return __half2float(__half(hr)) * (127.0f / spark::k_fp8_v_max);
-}
-
-__device__ __forceinline__ void store_vt_tile(const uint32_t* vt, void* dst, int tid) {
-  auto* out = static_cast<unsigned char*>(dst);
-  const int c_sub = tid >> 2, q4 = tid & 3;
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
-#pragma unroll
-  for (int rep = 0; rep < 2; ++rep) {
-    const int ch = rep * 64 + c_sub;
-    const uint32_t* p = vt + ch * vt_stride + q4 * 4;
-    l2::st16<l2::Evict::first>(out + ch * tile + q4 * 16, make_uint4(p[0], p[1], p[2], p[3]), pol);
-  }
 }
 
 __device__ __forceinline__ float reduce_max128(float* s, int tid) {
@@ -92,25 +69,6 @@ __device__ __forceinline__ void load_chunk_qk(const __nv_bfloat16* base, std::si
   const std::size_t off = std::size_t(local_r) * row_stride + std::size_t(h) * head_dim + 4 * lane;
   unpack_bf16x4(*reinterpret_cast<const uint2*>(base + off), x);
   apply_norm_rope(x, norm, rope, eps, e, lane);
-}
-
-__device__ __forceinline__ void reduce_vpeak_cta(float (&v_smem)[4][head_dim], const float (&top)[4],
-                                                 float* dst, int tid, int warp, int lane) {
-  if (warp < 4) {
-#pragma unroll
-    for (int c = 0; c < 4; ++c) v_smem[warp][4 * lane + c] = top[c];
-  }
-  __syncthreads();
-  if (warp >= 4) {
-#pragma unroll
-    for (int c = 0; c < 4; ++c) v_smem[warp - 4][4 * lane + c] = fmaxf(v_smem[warp - 4][4 * lane + c], top[c]);
-  }
-  __syncthreads();
-  if (tid < head_dim) {
-    const float pk = fmaxf(fmaxf(v_smem[0][tid], v_smem[1][tid]), fmaxf(v_smem[2][tid], v_smem[3][tid]));
-    const unsigned int bits = __float_as_uint(pk);
-    if (bits > 0u) atomicMax(reinterpret_cast<unsigned int*>(dst + tid), bits);
-  }
 }
 
 __global__ void __launch_bounds__(warps * 32)
@@ -207,7 +165,7 @@ __global__ void __launch_bounds__(warps * 32)
   tela::kernels::pdl_wait();
   __shared__ __align__(16) union {
     unsigned char v_in[reuse_v_scale ? tile * head_dim : 16];
-    uint32_t vt[reuse_v_scale ? head_dim * vt_stride : 4];
+    uint32_t vt[reuse_v_scale ? head_dim * k_vt8_stride : 4];
   } smem_v;
   __shared__ float v_smem[4][head_dim];
   __shared__ int tile_id_s;
@@ -220,24 +178,12 @@ __global__ void __launch_bounds__(warps * 32)
   const std::int8_t* tail_base = reinterpret_cast<const std::int8_t*>(src.q);
   const float4 mean = *reinterpret_cast<const float4*>(ops.k_mean + h * head_dim + 4 * lane);
   float4 inv_vs{};
+  bool all_same = false;
   if constexpr (reuse_v_scale) {
     const float4 vs = *reinterpret_cast<const float4*>(ops.v_scale + h * head_dim + 4 * lane);
     inv_vs = make_float4(1.f / vs.x, 1.f / vs.y, 1.f / vs.z, 1.f / vs.w);
-    if (tid == 0) {
-      const int r_first = dense_inv[std::size_t(h) * rows + start_row + blk_r0];
-      const int t0 = r_first / tile;
-      const int tile_len = min(tile, rows - t0 * tile);
-      tile_id_s = t0;
-      same_tile_s = (len == tile_len) ? 1 : 0;
-    }
-    __syncthreads();
-    const int t0_ref = tile_id_s;
-    if (same_tile_s && tid < len) {
-      const int r_chk = dense_inv[std::size_t(h) * rows + start_row + blk_r0 + tid];
-      if ((r_chk / tile) != t0_ref) atomicAnd(&same_tile_s, 0);
-    }
-    __syncthreads();
-    if (same_tile_s && len < tile) {
+    all_same = detect_same_tile(dense_inv, h, rows, start_row, blk_r0, len, tid, tile_id_s, same_tile_s);
+    if (all_same && len < tile) {
 #pragma unroll
       for (int rep = 0; rep < 2; ++rep) {
         reinterpret_cast<uint4*>(smem_v.v_in)[rep * threads + tid] = make_uint4(0u, 0u, 0u, 0u);
@@ -245,7 +191,6 @@ __global__ void __launch_bounds__(warps * 32)
       __syncthreads();
     }
   }
-  const bool all_same = reuse_v_scale && (same_tile_s != 0);
   float top[4] = {0.f, 0.f, 0.f, 0.f};
 
   for (int i = warp; i < len; i += warps) {
@@ -320,24 +265,9 @@ __global__ void __launch_bounds__(warps * 32)
   if constexpr (reuse_v_scale) {
     if (all_same) {
       __syncthreads();
-      constexpr int half_g = tile / 8;
-      const int ch = tid & (head_dim - 1), half = tid >> 7;
-      uint32_t vq[half_g];
-#pragma unroll
-      for (int g = 0; g < half_g; ++g) {
-        const int base_i = (half * half_g + g) * 4;
-        const uint32_t b0 = smem_v.v_in[(base_i + 0) * head_dim + ch];
-        const uint32_t b1 = smem_v.v_in[(base_i + 1) * head_dim + ch];
-        const uint32_t b2 = smem_v.v_in[(base_i + 2) * head_dim + ch];
-        const uint32_t b3 = smem_v.v_in[(base_i + 3) * head_dim + ch];
-        vq[g] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-      }
-      __syncthreads();
-#pragma unroll
-      for (int g = 0; g < half_g; ++g) smem_v.vt[ch * vt_stride + half * half_g + g] = vq[g];
-      __syncthreads();
-      store_vt_tile(smem_v.vt,
-                    static_cast<unsigned char*>(ops.v) + (std::size_t(h) * tiles + tile_id_s) * (head_dim * tile), tid);
+      transpose_store_u8_tile(smem_v.v_in, smem_v.vt,
+                              static_cast<unsigned char*>(ops.v) + (std::size_t(h) * tiles + tile_id_s) * (head_dim * tile),
+                              tid);
     }
   }
   reduce_vpeak_cta(v_smem, top, v_peak_next + h * head_dim, tid, warp, lane);
@@ -399,7 +329,7 @@ __global__ void __launch_bounds__(warps * 32)
   const int t0 = t * tile, len = min(tile, rows - t0);
   __shared__ __align__(16) union {
     __nv_bfloat16 sv[tile * head_dim];
-    uint32_t vt[head_dim * vt_stride];
+    uint32_t vt[head_dim * k_vt8_stride];
   } smem;
   for (int key = warp; key < tile; key += warps) {
     uint2 vraw = make_uint2(0u, 0u);
@@ -437,10 +367,10 @@ __global__ void __launch_bounds__(warps * 32)
   __syncthreads();
   if (tid < head_dim) {
 #pragma unroll
-    for (int g = 0; g < tile / 4; ++g) smem.vt[tid * vt_stride + g] = vq[g];
+    for (int g = 0; g < tile / 4; ++g) smem.vt[tid * k_vt8_stride + g] = vq[g];
   }
   __syncthreads();
-  store_vt_tile(smem.vt, static_cast<unsigned char*>(ops.v) + (std::size_t(h) * tiles + t) * (head_dim * tile), tid);
+  store_vt8_tile(smem.vt, static_cast<unsigned char*>(ops.v) + (std::size_t(h) * tiles + t) * (head_dim * tile), tid);
   tela::kernels::pdl_launch_dependents();
 }
 
@@ -583,7 +513,7 @@ __global__ void __launch_bounds__(threads)
   __shared__ __align__(16) union {
     __nv_bfloat16 bf16[tile * head_dim];
     unsigned char v_in[tile * head_dim];
-    uint32_t vt[head_dim * vt_stride];
+    uint32_t vt[head_dim * k_vt8_stride];
   } smem;
   __shared__ spark::SummaryScratch sc;
 
@@ -699,10 +629,10 @@ __global__ void __launch_bounds__(threads)
   __syncthreads();
   if (tid < head_dim) {
 #pragma unroll
-    for (int g = 0; g < tile / 4; ++g) smem.vt[tid * vt_stride + g] = vq[g];
+    for (int g = 0; g < tile / 4; ++g) smem.vt[tid * k_vt8_stride + g] = vq[g];
   }
   __syncthreads();
-  store_vt_tile(smem.vt, v_tile, tid);
+  store_vt8_tile(smem.vt, v_tile, tid);
 }
 
 __global__ void __launch_bounds__(head_dim)
@@ -857,12 +787,6 @@ void dispatch_dense_path(Path path, Fn&& fn) {
   }
 }
 
-template <class Fn>
-void dispatch_bool(bool flag, Fn&& fn) {
-  if (flag) fn(std::true_type{});
-  else fn(std::false_type{});
-}
-
 template <bool is_tail>
 void launch_dense_scatter(const DenseCtx& ctx, const QkvChunkView& src, int start_row, int count,
                           cudaStream_t stream) {
@@ -885,7 +809,7 @@ void launch_dense_scatter(const DenseCtx& ctx, const QkvChunkView& src, int star
           is_tail ? 0.f : ctx.eps, start_row, count, ctx.rows, ctx.queries, ctx.heads, ctx.total_heads,
           ctx.head_offset, ctx.tiles, ctx.dense_inv, ctx.ops, ctx.v_bf16_tmp, ctx.v_peak_next));
     };
-    if constexpr (is_8bit(P)) dispatch_bool(ctx.reuse_kv_stats, run);
+    if constexpr (is_8bit(P)) tela::kernels::dispatch_bool(ctx.reuse_kv_stats, run);
     else run(std::false_type{});
   });
 }
@@ -894,7 +818,7 @@ template <bool is_tail>
 void launch_spark_consume(const SparkCtx& ctx, const QkvChunkView& src, int start_row, int count,
                           cudaStream_t stream) {
   const dim3 grid(div_up(count, tile), ctx.dims.heads);
-  dispatch_bool(ctx.is_fp8_v, [&](auto fp8) {
+  tela::kernels::dispatch_bool(ctx.is_fp8_v, [&](auto fp8) {
     if (ctx.odd_cached) {
       spark_odd_scatter_kernel<decltype(fp8)::value, is_tail><<<grid, warps * 32, 0, stream>>>(
           src, is_tail ? nullptr : ctx.q_norm, is_tail ? nullptr : ctx.k_norm, is_tail ? nullptr : ctx.rope,
@@ -1142,7 +1066,7 @@ void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t 
     CUDA_CHECK(cudaGetLastError());
     spark_reduce_anchor_kernel<<<ctx.dims.heads, head_dim, 0, stream>>>(ctx.dims, ctx.b);
     CUDA_CHECK(cudaGetLastError());
-    dispatch_bool(ctx.is_fp8_v, [&](auto fp8) {
+    tela::kernels::dispatch_bool(ctx.is_fp8_v, [&](auto fp8) {
       spark_summarize_kv_kernel<decltype(fp8)::value, false><<<tile_grid, threads, 0, stream>>>(
           nullptr, nullptr, nullptr, nullptr, nullptr, ctx.dims, ctx.b);
     });
@@ -1156,7 +1080,7 @@ void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t 
     CUDA_CHECK(cudaGetLastError());
     spark_reduce_anchor_kernel<<<ctx.dims.heads, head_dim, 0, stream>>>(ctx.dims, ctx.b);
     CUDA_CHECK(cudaGetLastError());
-    dispatch_bool(ctx.is_fp8_v, [&](auto fp8) {
+    tela::kernels::dispatch_bool(ctx.is_fp8_v, [&](auto fp8) {
       spark_summarize_kv_kernel<decltype(fp8)::value, true><<<tile_grid, threads, 0, stream>>>(
           ctx.k_eng, ctx.k_scale_eng, ctx.v_eng, ctx.key_perm, ctx.order, ctx.dims, ctx.b);
     });

@@ -640,7 +640,8 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
     float qs[2];
     if (!load_q_stage<warps, true, !k_fp8 && warps == 12 && stages == 3>(
             p, smem, h_init, row0_init, warp_init, lane, lane >> 2, qa, qs)) {
-      tela::kernels::fetch_next_tile(p.tile_counter, p.total_tiles, &meta[0], tid);
+      const int next_tile = tela::kernels::fetch_next_tile(p.tile_counter, p.total_tiles, &meta[0], tid);
+      if (next_tile >= p.total_tiles) tela::kernels::pdl_launch_dependents();
       continue;
     }
     const unsigned state = (qs[0] >= 0.f ? 1u : 0u) | (qs[1] >= 0.f ? 2u : 0u);
@@ -811,9 +812,6 @@ void run_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const Dens
                         __nv_bfloat16*, cudaStream_t, int, int) {
   throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
 }
-void repack_dense_int8_to_fp4_120a(const DenseOperands&, int, int, cudaStream_t) {
-  throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
-}
 void scatter_dense_fp4_120a(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, std::size_t,
                             const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, float, int, int, int,
                             int, int, int, int, int, const std::int32_t*, const DenseOperands&, __nv_bfloat16*, float*,
@@ -831,7 +829,7 @@ Shape pick_shape(Path path, const Device& device) {
       return device.smem_per_sm >= Smem<PvF16, 12, 3>::total_bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
     case Path::mma_fp8:
       if (device.smem_per_sm >= 2 * (Smem<PvFp8, 4, 2>::total_bytes + 1024)) return Shape{4, 2};
-      return device.smem_per_sm >= Smem<PvFp8, 8, 3>::total_bytes + 1024 ? Shape{8, 3} : Shape{4, 3};
+      return device.smem_per_sm >= Smem<PvFp8, 8, 3>::total_bytes + 1024 ? Shape{8, 3} : Shape{4, 2};
     case Path::mma_int8:
       if (device.smem_per_sm >= 2 * (Smem<PvInt8, 6, 2>::total_bytes + 1024)) return Shape{6, 2};
       return device.smem_per_sm >= Smem<PvInt8, 12, 3>::total_bytes + 1024 ? Shape{12, 3} : Shape{12, 2};

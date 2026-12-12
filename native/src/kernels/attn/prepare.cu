@@ -17,7 +17,6 @@ namespace tela::attn {
 namespace {
 
 constexpr int warps = 8, rows_per_warp = tile / warps;
-constexpr int vt_stride = tile / 4 + 1;  // 17 uint32 words per channel: bank-conflict-free V^T transpose in smem
 constexpr int k_sample_target = 31;
 constexpr int k_fp8_sum_group = 4;
 
@@ -31,25 +30,25 @@ __device__ __forceinline__ std::uint8_t v_code(Path path, float x) {
 }
 
 __device__ __forceinline__ void load_v(const Source& src, int e, int h, int lane, float (&v)[4]) {
-  unpack_bf16x4(l2::load_u32x2_cs(src.v + e * kv_stride_of(src) + h * src.head_stride + 4 * lane), v);
+  unpack_bf16x4(*reinterpret_cast<const uint2*>(src.v + e * kv_stride_of(src) + h * src.head_stride + 4 * lane), v);
 }
 
-__device__ __forceinline__ void store_k_row_128(std::int8_t* dst, uint32_t w0, int lane, std::uint64_t pol) {
+__device__ __forceinline__ void store_k_row_128(std::int8_t* dst, uint32_t w0, int lane) {
   const uint32_t w1 = __shfl_xor_sync(0xffffffffu, w0, 1);
   const uint32_t w2 = __shfl_xor_sync(0xffffffffu, w0, 2);
   const uint32_t w3 = __shfl_xor_sync(0xffffffffu, w1, 2);
   if ((lane & 3) == 0) {
-    l2::st16<l2::Evict::first>(dst + 4 * lane, make_uint4(w0, w1, w2, w3), pol);
+    l2::st16<l2::Evict::none>(dst + 4 * lane, make_uint4(w0, w1, w2, w3), 0ull);
   }
 }
 
-__device__ __forceinline__ void store_k_scales_tile(const float2* ks_s, float2* dst, int tid, std::uint64_t pol) {
+__device__ __forceinline__ void store_k_scales_tile(const float2* ks_s, float2* dst, int tid) {
   if (tid < tile / 2) {
     const float4 v = reinterpret_cast<const float4*>(ks_s)[tid];
-    l2::st16<l2::Evict::first>(dst + 2 * tid,
-                               make_uint4(__float_as_uint(v.x), __float_as_uint(v.y), __float_as_uint(v.z),
-                                          __float_as_uint(v.w)),
-                               pol);
+    l2::st16<l2::Evict::none>(dst + 2 * tid,
+                              make_uint4(__float_as_uint(v.x), __float_as_uint(v.y), __float_as_uint(v.z),
+                                         __float_as_uint(v.w)),
+                              0ull);
   }
 }
 
@@ -79,17 +78,9 @@ __device__ __forceinline__ void transpose_store_v(const __nv_bfloat16* sv, uint3
   }
   __syncthreads();
 #pragma unroll
-  for (int g = 0; g < half_g; ++g) vt[ch * vt_stride + half * half_g + g] = vq[g];
+  for (int g = 0; g < half_g; ++g) vt[ch * k_vt8_stride + half * half_g + g] = vq[g];
   __syncthreads();
-  unsigned char* v_dst = static_cast<unsigned char*>(v_out) + (std::size_t(h) * tiles + t) * (head_dim * tile);
-  const int c_sub = tid >> 2, q4 = tid & 3;
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
-#pragma unroll
-  for (int rep = 0; rep < 2; ++rep) {
-    const int c_out = rep * 64 + c_sub;
-    const uint32_t* p = vt + c_out * vt_stride + q4 * 4;
-    l2::st16<l2::Evict::first>(v_dst + c_out * tile + q4 * 16, make_uint4(p[0], p[1], p[2], p[3]), pol);
-  }
+  store_vt8_tile(vt, static_cast<unsigned char*>(v_out) + (std::size_t(h) * tiles + t) * (head_dim * tile), tid);
 }
 
 __global__ void __launch_bounds__(warps * 32)
@@ -182,7 +173,7 @@ __global__ void __launch_bounds__(warps * 32)
     prepare_kv_int8(const Source src, const std::int32_t* order, int rows, int tiles, bool is_centred, DenseOperands ops) {
   __shared__ __align__(16) union {
     __nv_bfloat16 sv[tile * head_dim];
-    uint32_t vt[head_dim * vt_stride];
+    uint32_t vt[head_dim * k_vt8_stride];
   } smem;
   __shared__ float peak[4][head_dim];
   __shared__ float inv_u_s[head_dim];
@@ -191,7 +182,6 @@ __global__ void __launch_bounds__(warps * 32)
   tela::kernels::pdl_wait();
   const int h = blockIdx.x, t = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
   const float4 mean = is_centred ? make_float4(0.f, 0.f, 0.f, 0.f)
                                  : *reinterpret_cast<const float4*>(ops.k_mean + h * head_dim + 4 * lane);
 
@@ -219,7 +209,7 @@ __global__ void __launch_bounds__(warps * 32)
     for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
     const float inv = a > 0.f ? 127.f / a : 0.f, scale = a / 127.f;
     store_k_row_128(k_tile + std::size_t(slot) * head_dim, pack_s8x4(x[0] * inv, x[1] * inv, x[2] * inv, x[3] * inv),
-                    lane, pol);
+                    lane);
     if (lane == 0) ks_s[slot] = r < rows ? make_float2(scale, -12582912.f * scale) : make_float2(0.f, -3e38f);
   }
 
@@ -232,7 +222,7 @@ __global__ void __launch_bounds__(warps * 32)
 #pragma unroll
     for (int c = 0; c < 4; ++c) peak[warp - 4][4 * lane + c] = fmaxf(peak[warp - 4][4 * lane + c], top[c]);
   }
-  store_k_scales_tile(ks_s, ops.k_scale + (std::size_t(h) * tiles + t) * tile, tid, pol);
+  store_k_scales_tile(ks_s, ops.k_scale + (std::size_t(h) * tiles + t) * tile, tid);
   __syncthreads();
 
   if (tid < head_dim) {
@@ -313,8 +303,6 @@ __global__ void __launch_bounds__(warps * 32, 4)
       if constexpr (path == Path::mma_fp8) {
         const unsigned int bits = __float_as_uint(most);
         if (bits > 0u) atomicMax(reinterpret_cast<unsigned int*>(ops.v_peak + std::size_t(h) * head_dim + tid), bits);
-      } else {
-        ops.v_peak[(std::size_t(h) * tiles + t_begin) * head_dim + tid] = most;
       }
     }
   }
@@ -364,10 +352,9 @@ __global__ void __launch_bounds__(warps * 32)
   tela::kernels::pdl_wait();
   const int h = h0 + blockIdx.x, t = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
   __shared__ __align__(16) union {
     __nv_bfloat16 sv[path == Path::mma_fp8 ? tile * head_dim : 8];
-    uint32_t vt[path == Path::mma_fp8 ? head_dim * vt_stride : 4];
+    uint32_t vt[path == Path::mma_fp8 ? head_dim * k_vt8_stride : 4];
   } smem;
   __shared__ __align__(16) float2 ks_s[tile];
   const float4 mean = *reinterpret_cast<const float4*>(ops.k_mean + h * head_dim + 4 * lane);
@@ -395,11 +382,11 @@ __global__ void __launch_bounds__(warps * 32)
     for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
     const float inv = a > 0.f ? 127.f / a : 0.f, scale = a / 127.f;
     store_k_row_128(k_tile + std::size_t(slot) * head_dim, pack_s8x4(x[0] * inv, x[1] * inv, x[2] * inv, x[3] * inv),
-                    lane, pol);
+                    lane);
     if (lane == 0) ks_s[slot] = r < rows ? make_float2(scale, -12582912.f * scale) : make_float2(0.f, -3e38f);
   }
   __syncthreads();
-  store_k_scales_tile(ks_s, ops.k_scale + (std::size_t(h) * tiles + t) * tile, tid, pol);
+  store_k_scales_tile(ks_s, ops.k_scale + (std::size_t(h) * tiles + t) * tile, tid);
   if constexpr (path == Path::mma_fp8) {
     transpose_store_v<Path::mma_fp8>(smem.sv, smem.vt, 1.f / ops.v_scale[h * head_dim + (tid & (head_dim - 1))],
                                      ops.v, h, t, tiles, tid);
@@ -422,20 +409,20 @@ void prepare(const Source& src, const std::int32_t* order, int rows, int heads, 
     }
     CUDA_CHECK(tela::kernels::pdl_launch(prepare_kv_int8, dim3(heads, tiles), dim3(warps * 32), 0, stream, pdl, src,
                                          order, rows, tiles, src.input == Input::centred, ops));
-    return;
+  } else {
+    const int k_stride = (path == Path::mma_fp8 && tiles > k_sample_target) ? std::max(1, tiles / k_sample_target) : 1;
+    const int t_group = (path == Path::mma_fp8 && k_stride >= k_fp8_sum_group) ? k_fp8_sum_group : 1;
+    const int sum_groups = div_up(tiles, t_group);
+    if constexpr (path == Path::mma_fp8) {
+      CUDA_CHECK(cudaMemsetAsync(ops.v_peak, 0, std::size_t(heads) * head_dim * sizeof(float), stream));
+    }
+    CUDA_CHECK(tela::kernels::pdl_launch(sum_k<path>, dim3(heads, sum_groups), dim3(warps * 32), 0, stream, pdl, src,
+                                         order, rows, tiles, 0, k_stride, t_group, ops));
+    CUDA_CHECK(tela::kernels::pdl_launch(reduce_tiles<path>, dim3(heads), dim3(head_dim), 0, stream, pdl, rows, tiles,
+                                         0, k_stride, t_group, sum_groups, src.input == Input::centred, ops));
+    CUDA_CHECK(tela::kernels::pdl_launch(quantize_k<path>, dim3(heads, tiles), dim3(warps * 32), 0, stream, pdl, src,
+                                         order, rows, tiles, 0, ops));
   }
-  const int k_stride = (path == Path::mma_fp8 && tiles > k_sample_target) ? std::max(1, tiles / k_sample_target) : 1;
-  const int t_group = (path == Path::mma_fp8 && k_stride >= k_fp8_sum_group) ? k_fp8_sum_group : 1;
-  const int sum_groups = div_up(tiles, t_group);
-  if constexpr (path == Path::mma_fp8) {
-    CUDA_CHECK(cudaMemsetAsync(ops.v_peak, 0, std::size_t(heads) * head_dim * sizeof(float), stream));
-  }
-  CUDA_CHECK(tela::kernels::pdl_launch(sum_k<path>, dim3(heads, sum_groups), dim3(warps * 32), 0, stream, pdl, src,
-                                       order, rows, tiles, 0, k_stride, t_group, ops));
-  CUDA_CHECK(tela::kernels::pdl_launch(reduce_tiles<path>, dim3(heads), dim3(head_dim), 0, stream, pdl, rows, tiles, 0,
-                                       k_stride, t_group, sum_groups, src.input == Input::centred, ops));
-  CUDA_CHECK(tela::kernels::pdl_launch(quantize_k<path>, dim3(heads, tiles), dim3(warps * 32), 0, stream, pdl, src,
-                                       order, rows, tiles, 0, ops));
 }
 
 DenseOperands layout_dense(Bump& b, Path path, int rows, int heads) {
