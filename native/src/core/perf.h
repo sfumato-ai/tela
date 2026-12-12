@@ -127,6 +127,7 @@ struct PdlStats {
   std::atomic<std::size_t> launches{0};
   std::atomic<const char*> off_reason{nullptr};
   std::atomic<bool> warn_off{false};
+  std::atomic<bool> force_off{false};
 
   void reset() noexcept {
     seen.store(false, std::memory_order_relaxed);
