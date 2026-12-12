@@ -28,10 +28,9 @@ Ensure the change earns its long-term maintenance cost (no one-off scripts, dupl
 ### Step 2 — Build & Local Gates
 
 ```bash
-# 1. Fail-fast static style, hot-path lint, & sync checks (must exit 0; matches CI lint job)
+# 1. Fail-fast static style & hot-path lint checks (must exit 0; matches CI lint job)
 python3 scripts/style_scan.py . --include-tests --strict
 python3 scripts/perf_lint.py --strict
-python3 scripts/verify_seppia_sync.py
 python3 scripts/test_profile_mem.py
 python3 scripts/test_style_scan.py
 python3 scripts/test_check_spills.py
