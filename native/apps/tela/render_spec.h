@@ -164,6 +164,11 @@ void apply_size_spec(const std::string& value, int& width, int& height, std::vec
                      const char* label = "--size");
 std::string resolve_prompt_text(const std::string& value, std::string_view param = "prompt");
 bool is_image_output_ext(const std::filesystem::path& path);
+inline bool output_needs_ffmpeg(const std::filesystem::path& path) {
+  if (path.empty()) return true;
+  const std::string ext = ascii_lower(parse::utf8_from_path(path.extension()));
+  return ext != ".safetensors" && ext != ".png";
+}
 bool serves_preloaded_codecs(const std::vector<std::string>& engine_options);
 void write_output_media(const tela_outputs& outputs, const std::filesystem::path& path,
                         const engine::VideoEncodeOptions& encode = {}, double fps = 24.0);
