@@ -716,7 +716,7 @@ void run_phase1_steps(Model& model, const Request& base, const WindowContext& ct
     wp.active_unit = int(wi) * ctx.seq_evals + eidx;
     std::unique_ptr<plan::ReblockCache> detached;
     if (win_can_reblock && eidx == ctx.seq_evals - 1 && model.plan.reblock_cache &&
-        !model.plan.reblock_cache->can_reuse(0, eidx, ctx.phase1_reblock_sparse, heads))
+        !model.plan.reblock_cache->has_any_reusable(eidx, ctx.phase1_reblock_sparse, heads))
       detached = std::move(model.plan.reblock_cache);
     detail::mask_input_at(ctx.win_reqs[wi], b.latents, ev, x_src, b.x_in, stream);
     evaluate_with_capture(model, ctx.win_reqs[wi], eidx, ctx.eval_count, ev, ctx.win_attn, b.x_in, b.denoised, nullptr,
@@ -876,9 +876,13 @@ void prepare_phase2_state(Model& model, const Request& base, std::span<const Con
   const int p2_spark_steps = ctx.eval_count - std::max(ctx.seq_evals, spark_warmup);
   if (ctx.win_attn.variant == plan::Variant::spark && ctx.win_attn.reblock_reuse && p2_spark_steps >= 2) {
     std::size_t total_bytes = 0;
+    int active_blocks = 0;
+    for (int blk = 0; blk < block_count; ++blk)
+      if (!plan::is_dense_block(ctx.win_attn, blk)) ++active_blocks;
     for (const ContextWindow& w : windows) {
       const int sp = plan::spark::sparse_rows(w.layout.plan);
-      total_bytes += std::size_t(block_count) * round_up(std::size_t(heads) * sp * sizeof(std::int32_t), std::size_t(256));
+      total_bytes += std::size_t(active_blocks) *
+                     round_up(std::size_t(heads) * sp * sizeof(std::int32_t), std::size_t(256));
     }
     const std::size_t owned = restore_reblock.phase1 ? restore_reblock.phase1->host_bytes() : 0;
     const std::size_t cap = std::min(std::size_t(4) << 30, plan::host_pin_budget_bytes(owned));
@@ -889,11 +893,13 @@ void prepare_phase2_state(Model& model, const Request& base, std::span<const Con
         restore_reblock.per_win[0] = std::move(restore_reblock.phase1);
       } else {
         restore_reblock.per_win[0] = std::make_unique<plan::ReblockCache>();
-        restore_reblock.per_win[0]->prepare(block_count, plan::spark::sparse_rows(windows[0].layout.plan), heads, true);
+        restore_reblock.per_win[0]->prepare(block_count, plan::spark::sparse_rows(windows[0].layout.plan), heads, true,
+                                            ctx.win_attn.dense_block_mask);
       }
       for (std::size_t wi = 1; wi < windows.size(); ++wi) {
         restore_reblock.per_win[wi] = std::make_unique<plan::ReblockCache>();
-        restore_reblock.per_win[wi]->prepare(block_count, plan::spark::sparse_rows(windows[wi].layout.plan), heads, false);
+        restore_reblock.per_win[wi]->prepare(block_count, plan::spark::sparse_rows(windows[wi].layout.plan), heads,
+                                             false, ctx.win_attn.dense_block_mask);
       }
       return;
     }

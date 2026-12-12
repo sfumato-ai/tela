@@ -1215,6 +1215,33 @@ int main() {
         require(engine::parse(os_on).is_oneshot, "one-shot=on sets is_oneshot");
         require(!engine::parse(os_off).is_oneshot, "oneshot=off clears is_oneshot");
 
+        const std::vector<std::string_view> cond_opts = {
+            "visual-cond-noise-aug=0.95", "audio-cond-noise-aug=0.92", "spark-dense-layers=0,1,48,49"};
+        const model::Options cond_parsed = model::parse(cond_opts);
+        require(cond_parsed.pack.visual_aug == 0.95f && cond_parsed.pack.audio_aug == 0.92f,
+                "visual/audio-cond-noise-aug parse into pack settings");
+        require(cond_parsed.attention.dense_block_mask == ((1ULL << 0) | (1ULL << 1) | (1ULL << 48) | (1ULL << 49)),
+                "spark-dense-layers parses into attention.dense_block_mask");
+        const std::vector<std::string_view> cond_aliases = {"visual-aug=0.9", "audio-aug=0.85"};
+        const model::Options alias_parsed = model::parse(cond_aliases);
+        require(alias_parsed.pack.visual_aug == 0.9f && alias_parsed.pack.audio_aug == 0.85f,
+                "visual-aug and audio-aug aliases parse cleanly");
+        const auto h3_defs = model::option_defs();
+        auto has_def = [&](std::string_view key) {
+          return std::any_of(h3_defs.begin(), h3_defs.end(), [&](const engine::OptionDef& d) { return d.key == key; });
+        };
+        require(has_def("visual-cond-noise-aug") && has_def("audio-cond-noise-aug") && has_def("spark-dense-layers"),
+                "H3 option_defs expose visual/audio-cond-noise-aug and spark-dense-layers");
+        require(has_def("visual-aug") && has_def("audio-aug"),
+                "H3 option_defs must also register the visual-aug/audio-aug aliases, otherwise find_known_option "
+                "rejects the documented --visual-aug/--audio-aug flags on both the CLI and the HTTP surface");
+        for (const char* bad_opt : {"visual-cond-noise-aug=-0.1", "visual-cond-noise-aug=1.1",
+                                    "audio-cond-noise-aug=-0.01", "audio-cond-noise-aug=1.5"}) {
+          const std::vector<std::string_view> one = {bad_opt};
+          require(!check::error_of([&] { (void)model::parse(one); }).empty(),
+                  std::string("out-of-range option must throw: ") + bad_opt);
+        }
+
         cli::DoctorReport dr{};
         dr.cuda_ok = true;
         dr.gpu_name = "RTX 4090";

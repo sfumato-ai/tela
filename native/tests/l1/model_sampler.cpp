@@ -214,6 +214,10 @@ int main() {
     request.sampler = Sampler::lcm;
     request.sigmas = check::read<float>(captured, "sigmas");
     request.visual_aug = scalar_of(captured, "visual_aug");
+    {
+      const std::vector<float> audio_aug = check::read<float>(captured, "audio_aug");
+      if (!audio_aug.empty()) request.audio_aug = audio_aug.at(0);
+    }
     request.audio_scale = scalar_of(captured, "audio_scale");
     request.shift_video = scalar_of(captured, "shift_video");
     request.shift_audio = scalar_of(captured, "shift_audio");

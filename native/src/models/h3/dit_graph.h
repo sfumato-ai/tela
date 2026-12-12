@@ -59,6 +59,7 @@ struct GraphKey {
   std::uintptr_t step_row_mod_ptr = 0;
   std::uintptr_t qkv_stats_ptr = 0;
   std::uintptr_t qkv_v_peak_next_ptr = 0;
+  std::uint64_t dense_block_mask = 0;
   std::uint64_t weights_hash = 0;
   bool operator==(const GraphKey&) const = default;
 };

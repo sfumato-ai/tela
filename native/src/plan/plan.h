@@ -43,6 +43,7 @@ struct Settings {
   float topk = 0.2f;
   float tau = 1.f;
   bool reblock_reuse = true;
+  std::uint64_t dense_block_mask = 0;
   StepCache step_cache = StepCache::off;
   int reuse_blocks = 0;
   int reuse_anchor = 0;
@@ -166,7 +167,9 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
 }
 
 bool wants_reblock_cache(const Settings& settings) noexcept;
+bool is_dense_block(const Settings& settings, int block) noexcept;
 bool is_dense_step(const Settings& settings, const Position& at);
+bool all_blocks_dense(const Settings& settings, int step, int steps, int blocks, const plan::Layout& layout);
 std::size_t dense_state_bytes(const plan::Layout& layout, int heads);
 
 }

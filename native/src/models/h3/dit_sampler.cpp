@@ -54,13 +54,16 @@ void init_text_tables(Model& model, int n_text, cudaStream_t stream) {
 
 void mask_input_at(const Request& request, const Latents& latents, const EvalPoint& eval, const float* x, float* x_in,
                    cudaStream_t stream) {
-  float audio_factor = 1.f;
+  float audio_factor = 1.f, audio_noise_factor = 1.f;
   if (latents.mask != nullptr && request.audio_scale != 1.f) {
     const float sigma_v = std::max(eval.sigma, 1e-6f);
     audio_factor = (sigma_v / shift_sigma(sigma_v, request.shift_video, request.shift_audio)) / request.audio_scale;
+    // Pre-divide noise by carry
+    audio_noise_factor = audio_factor * request.audio_scale;
   }
   steps::mask_input(x, latents.noise, latents.clean, latents.mask, x_in, latents.video_floats, latents.floats,
-                    request.visual_aug, audio_factor, stream, diff_threshold_for_step(request, eval.step, false));
+                    request.visual_aug, audio_factor, stream, diff_threshold_for_step(request, eval.step, false),
+                    request.audio_aug, audio_noise_factor);
 }
 
 void init_render_tables(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {

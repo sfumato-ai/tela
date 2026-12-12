@@ -226,25 +226,41 @@ void ReblockCache::release() noexcept {
   dev_stage_.release();
   blocks_ = sparse_ = heads_ = 0;
   cached_step_.clear();
+  slot_of_block_.clear();
+  active_blocks_.clear();
   prefetched_block_ = -1;
   d2h_pending_ = false;
 }
 
-void ReblockCache::prepare(int blocks, int sparse, int heads, bool use_stage) {
+void ReblockCache::prepare(int blocks, int sparse, int heads, bool use_stage, std::uint64_t dense_block_mask) {
   gpu::sync_setup(copy_);
   perm_bytes_ = std::size_t(heads) * sparse * sizeof(std::int32_t);
   slot_stride_ = round_up(perm_bytes_, 256);
-  const std::size_t need = std::size_t(blocks) * slot_stride_;
+  slot_of_block_.assign(std::size_t(std::max(0, blocks)), -1);
+  active_blocks_.clear();
+  for (int b = 0; b < blocks; ++b) {
+    const bool is_dense = b < 64 && ((dense_block_mask >> b) & 1ULL) != 0;
+    if (!is_dense) {
+      slot_of_block_[std::size_t(b)] = int(active_blocks_.size());
+      active_blocks_.push_back(b);
+    }
+  }
+  const std::size_t need = active_blocks_.size() * slot_stride_;
   const std::size_t cap = host_pin_budget_bytes(pinned_ ? pinned_->size() : 0);
-  if (need > cap) {
-    log("reblock_cache", std::format("disabled need_gib={:.2f} cap_gib={:.2f}",
-                                     double(need) / (1024.0 * 1024.0 * 1024.0), double(cap) / (1024.0 * 1024.0 * 1024.0)));
+  if (need == 0 || need > cap) {
+    if (need > cap) {
+      log("reblock_cache", std::format("disabled need_gib={:.2f} cap_gib={:.2f}",
+                                       double(need) / (1024.0 * 1024.0 * 1024.0),
+                                       double(cap) / (1024.0 * 1024.0 * 1024.0)));
+    }
     pinned_.reset();
     dev_stage_.release();
-    blocks_ = sparse_ = heads_ = 0, cached_step_.clear(), prefetched_block_ = -1, d2h_pending_ = false;
+    blocks_ = sparse_ = heads_ = 0;
+    cached_step_.clear(), slot_of_block_.clear(), active_blocks_.clear();
+    prefetched_block_ = -1, d2h_pending_ = false;
     return;
   }
-  if (need > 0 && (!pinned_ || pinned_->size() < need))
+  if (!pinned_ || pinned_->size() < need)
     pinned_ = try_pin(need, os::host_pin_headroom_bytes());
   if (!use_stage) {
     dev_stage_.release();
@@ -279,7 +295,13 @@ void ReblockCache::invalidate(cudaStream_t compute) {
 
 bool ReblockCache::can_reuse(int block, int step, int sparse, int heads) const {
   return sparse == sparse_ && heads == heads_ && block >= 0 && block < int(cached_step_.size()) &&
-         cached_step_[block] == step - 1;
+         slot_of_block_[std::size_t(block)] >= 0 && cached_step_[block] == step - 1;
+}
+
+bool ReblockCache::has_any_reusable(int step, int sparse, int heads) const {
+  for (int b : active_blocks_)
+    if (can_reuse(b, step, sparse, heads)) return true;
+  return false;
 }
 
 void ReblockCache::issue_prefetch_unlocked(int block) {
@@ -289,18 +311,21 @@ void ReblockCache::issue_prefetch_unlocked(int block) {
 }
 
 void ReblockCache::store_async(int block, int step, const std::int32_t* dev_perm, cudaStream_t compute) {
-  if (block < 0 || block >= int(cached_step_.size()) || perm_bytes_ == 0) return;
+  if (block < 0 || block >= int(cached_step_.size()) || slot_of_block_[std::size_t(block)] < 0 || perm_bytes_ == 0)
+    return;
   ready_.record(compute);
   ready_.wait_on(copy_);
   CUDA_CHECK(cudaMemcpyAsync(slot(block), dev_perm, perm_bytes_, cudaMemcpyDeviceToHost, copy_));
   cached_step_[block] = step, prefetched_block_ = -1;
   d2h_done_.record(copy_);
   d2h_pending_ = true;
-  if (dev_stage_.capacity() > 0 && block == blocks_ - 1 && blocks_ > 0 && cached_step_[0] == step)
-    issue_prefetch_unlocked(0);
+  if (dev_stage_.capacity() > 0 && !active_blocks_.empty() && block == active_blocks_.back() &&
+      cached_step_[active_blocks_.front()] == step)
+    issue_prefetch_unlocked(active_blocks_.front());
 }
 
 void ReblockCache::load_async(int block, int step, std::int32_t* dev_perm, cudaStream_t compute) {
+  if (block < 0 || block >= int(slot_of_block_.size()) || slot_of_block_[std::size_t(block)] < 0) return;
   if (dev_stage_.capacity() > 0 && prefetched_block_ == block) {
     done_.wait_on(compute);
     CUDA_CHECK(cudaMemcpyAsync(dev_perm, dev_stage_.at(0), perm_bytes_, cudaMemcpyDeviceToDevice, compute));
@@ -308,10 +333,14 @@ void ReblockCache::load_async(int block, int step, std::int32_t* dev_perm, cudaS
   } else {
     CUDA_CHECK(cudaMemcpyAsync(dev_perm, slot(block), perm_bytes_, cudaMemcpyHostToDevice, compute));
   }
-  if (dev_stage_.capacity() > 0 && step >= 0 && block + 1 < blocks_ && can_reuse(block + 1, step, sparse_, heads_)) {
-    ready_.record(compute);
-    ready_.wait_on(copy_);
-    issue_prefetch_unlocked(block + 1);
+  const int cur_slot = slot_of_block_[std::size_t(block)];
+  if (dev_stage_.capacity() > 0 && step >= 0 && cur_slot + 1 < int(active_blocks_.size())) {
+    const int next_block = active_blocks_[std::size_t(cur_slot + 1)];
+    if (can_reuse(next_block, step, sparse_, heads_)) {
+      ready_.record(compute);
+      ready_.wait_on(copy_);
+      issue_prefetch_unlocked(next_block);
+    }
   }
 }
 

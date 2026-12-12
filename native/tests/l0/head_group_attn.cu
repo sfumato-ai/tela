@@ -91,6 +91,39 @@ struct LinearFixture {
   }
 };
 
+// --spark-dense-layers compacts the host-pinned ReblockCache down to the sparse blocks only. Blocks carried in
+// `dense_block_mask` never get a slot, never report reusable, and must not disturb the roundtrip of the survivors.
+void check_masked_reblock_cache(cudaStream_t stream) {
+  constexpr int k_blocks = 6, k_sparse = 16384, k_heads = 4;
+  plan::ReblockCache full_rb, masked_rb;
+  full_rb.prepare(k_blocks, k_sparse, k_heads, true, 0ULL);
+  masked_rb.prepare(k_blocks, k_sparse, k_heads, true, (1ULL << 0) | (1ULL << 1));
+  require(masked_rb.active_slots() == 4, "masked ReblockCache keeps only the unmasked blocks");
+  require(masked_rb.host_bytes() < full_rb.host_bytes(), "masked ReblockCache reduces host pinned RAM");
+
+  const std::size_t count = sz(k_heads, k_sparse);
+  DeviceBuf<std::int32_t> d_src(count), d_dst(count);
+  std::vector<std::int32_t> h_src(count), h_dst(count);
+  for (int b = 2; b < k_blocks; ++b) {
+    for (std::size_t i = 0; i < count; ++i) h_src[i] = int(b * 10000 + int(i));
+    test_gpu::upload_vec(d_src.ptr, h_src, stream);
+    masked_rb.store_async(b, 0, d_src.ptr, stream);
+    masked_rb.wait_d2h(stream);
+  }
+  require(!masked_rb.can_reuse(0, 1, k_sparse, k_heads) && !masked_rb.can_reuse(1, 1, k_sparse, k_heads),
+          "dense blocks never report reusable");
+  require(masked_rb.has_any_reusable(1, k_sparse, k_heads), "unmasked blocks report reusable");
+  for (int b = 2; b < k_blocks; ++b) {
+    require(masked_rb.can_reuse(b, 1, k_sparse, k_heads), "unmasked block reusable at step 1");
+    masked_rb.load_async(b, 1, d_dst.ptr, stream);
+    h_dst = test_gpu::download_vec<std::int32_t>(d_dst.ptr, count, stream);
+    for (std::size_t i = 0; i < count; ++i)
+      require(h_dst[i] == int(b * 10000 + int(i)), "masked ReblockCache roundtrip mismatch");
+  }
+  masked_rb.sync();
+  full_rb.sync();
+}
+
 void check_lokr_slicing_rules() {
   std::vector<lora::Factors> dst;
   const lora::Factors ok_lokr = lora::Factors::make_kron(
@@ -405,6 +438,7 @@ int main(int argc, char** argv) {
     auto stream = gpu::Stream::create(false, true);
     Rng rng(1337);
     check_lokr_slicing_rules();
+    check_masked_reblock_cache(stream);
     check_linear_slice_parity(rng, facts, stream, fast);
     test_gpu::VramScope vram;
     if (fast) {

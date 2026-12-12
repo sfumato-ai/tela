@@ -95,6 +95,23 @@ int main() {
                        "both stereo streams share clean/active audio modulation rows");
       }
 
+      {
+        model::Request aug_req = r;
+        aug_req.visual_aug = 0.95f;
+        aug_req.audio_aug = 0.92f;
+        const int pin_a = 10;
+        const std::size_t a_lanes = std::size_t(model::audio_in) * model::audio_streams;
+        aug_req.mask_audio.assign(a_lanes * aug_req.audio_t, 1.f);
+        for (std::size_t l = 0; l < a_lanes; ++l)
+          std::fill_n(aug_req.mask_audio.data() + l * aug_req.audio_t, pin_a, 0.f);
+        const model::Modulation am = model::assign_modulation(aug_req, r.sigmas[1]);
+        const bool has_v_aug = std::find(am.timesteps.begin(), am.timesteps.end(), 0.95f) != am.timesteps.end();
+        const bool has_a_aug = std::find(am.timesteps.begin(), am.timesteps.end(), 0.92f) != am.timesteps.end();
+        const bool has_old_v = std::find(am.timesteps.begin(), am.timesteps.end(), 0.999f) != am.timesteps.end();
+        check::require(has_v_aug && has_a_aug && !has_old_v,
+                       "custom visual_aug/audio_aug propagate into pinned mask modulation timesteps");
+      }
+
       r.mask_video.assign(r.mask_video.size(), 1.f);
       r.mask_video[0] = 0.f;
       const model::Modulation sp_mod = model::assign_modulation(r, r.sigmas[1]);

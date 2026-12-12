@@ -34,8 +34,6 @@ namespace tela::model {
 namespace {
 
 constexpr int k_inner = heads * head_dim;
-constexpr float k_visual_pin = 0.999f;
-constexpr float k_audio_pin = 1.f;
 constexpr int k_mask_levels = 32;
 constexpr std::size_t k_row_mod_threshold = 16;
 
@@ -818,10 +816,10 @@ Modulation assign_modulation(const Request& request, float sigma, float diff_thr
   const float t_a = 1.f - shift_sigma(sigma_v, request.shift_video, request.shift_audio);
   const std::vector<float> video_rows_t =
       video_row_timesteps(request.mask_video, request.video_t, request.video_h, request.video_w, t_v, sigma_v,
-                          std::max(t_v, k_visual_pin), diff_threshold);
+                          std::max(t_v, request.visual_aug), diff_threshold);
   const std::vector<float> audio_frames_t =
       frame_timesteps(request.mask_audio, request.audio_t, std::size_t(audio_in) * audio_streams, t_a, 1.f - t_a,
-                      std::max(t_a, k_audio_pin));
+                      std::max(t_a, request.audio_aug));
   const float video = active_stream_timestep(video_rows_t, t_v);
   const float audio = active_stream_timestep(audio_frames_t, t_a);
 

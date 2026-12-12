@@ -111,7 +111,7 @@ namespace steps {
 
 void mask_input(const float* x, const float* noise, const float* clean, const float* mask, float* x_in,
                 std::size_t video_floats, std::size_t floats, float aug, float audio_factor, cudaStream_t stream,
-                float diff_threshold = -1.f);
+                float diff_threshold = -1.f, float audio_aug = 1.f, float audio_noise_factor = 1.f);
 void mask_output(const float* clean, const float* mask, float* denoised, std::size_t floats, cudaStream_t stream,
                  float diff_threshold = -1.f, std::size_t video_floats = 0);
 void linear(float* x, const float* d0, const float* d1, const float* d2, const float* eps, std::size_t floats,

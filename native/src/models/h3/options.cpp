@@ -324,6 +324,14 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     const float ku = number<float>(key, value, value);
     if (!(ku >= 0.f && ku <= 1.f)) fail(key, value, "must be in [0, 1]");
     options.pack.keyframe_until = ku;
+  } else if (key == "visual-cond-noise-aug" || key == "visual-aug") {
+    const float v = number<float>(key, value, value);
+    if (!(v >= 0.f && v <= 1.f)) fail(key, value, "must be in [0, 1]");
+    options.pack.visual_aug = v;
+  } else if (key == "audio-cond-noise-aug" || key == "audio-aug") {
+    const float v = number<float>(key, value, value);
+    if (!(v >= 0.f && v <= 1.f)) fail(key, value, "must be in [0, 1]");
+    options.pack.audio_aug = v;
   } else if (key == "canvas") {
     set_opt_path(options.canvas, key, value);
   } else if (key == "mask") {
@@ -455,6 +463,10 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"remake", K::flag, H::allow},
       {"pins", K::text, H::allow},
       {"keyframe-until", K::number, H::allow},
+      {"visual-cond-noise-aug", K::number, H::allow},
+      {"audio-cond-noise-aug", K::number, H::allow},
+      {"visual-aug", K::number, H::allow},
+      {"audio-aug", K::number, H::allow},
       {"canvas", K::media_input, H::upload_only, R::edit_canvas},
       {"mask", K::media_input, H::upload_only, R::edit_mask},
       {"denoise", K::number, H::allow},
@@ -466,6 +478,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"spark-topk", K::number, H::allow},
       {"spark-tau", K::number, H::allow},
       {"spark-reblock-reuse", K::flag, H::allow},
+      {"spark-dense-layers", K::text, H::allow},
       {"step-cache", K::text, H::allow},
       {"step-cache-thresh", K::number, H::allow},
       {"step-cache-alpha", K::number, H::allow},

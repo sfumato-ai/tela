@@ -75,7 +75,8 @@ WarmShapeKey make_warm_shape_key(const Model& model, int rows) {
           b.swiglu_quant, p.weights, p.linear, p.dense, p.sparse};
 }
 
-GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool has_lagged, cudaStream_t stream) {
+GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool has_lagged,
+                        std::uint64_t dense_block_mask, cudaStream_t stream) {
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
   return {
@@ -112,6 +113,7 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .step_row_mod_ptr = reinterpret_cast<std::uintptr_t>(b.row_mod ? b.step_row_mod : nullptr),
       .qkv_stats_ptr = reinterpret_cast<std::uintptr_t>(b.qkv_stats),
       .qkv_v_peak_next_ptr = reinterpret_cast<std::uintptr_t>(b.qkv_v_peak_next),
+      .dense_block_mask = dense_block_mask,
       .weights_hash = hash_weights(model),
   };
 }
@@ -194,8 +196,7 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
     return {false, "reuse_cache"};
   }
 
-  const plan::Position at0{.step = step, .steps = steps, .block = 0, .blocks = block_count, .layout = &layout.plan};
-  if (!plan::is_dense_step(attention, at0)) return {false, "spark_reblock"};
+  if (!plan::all_blocks_dense(attention, step, steps, block_count, layout.plan)) return {false, "spark_reblock"};
 
   const int ref_begin = layout.ref_video_begin;
   const int ref_end = std::min(layout.ref_video_end, layout.rows);
@@ -237,7 +238,7 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
     return;
   }
 
-  const GraphKey key = make_graph_key(model, layout, has_lagged, stream);
+  const GraphKey key = make_graph_key(model, layout, has_lagged, attention.dense_block_mask, stream);
   const bool cached = cache.contains(key);
   if (!cached) {
     if (!cache.is_warmed(shape)) {

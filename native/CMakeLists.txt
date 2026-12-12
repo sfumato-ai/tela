@@ -688,6 +688,7 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_philox tests/l0/kernels_philox.cu tela_kernels)
   tela_add_test(l0 kernels_w4a8_moe tests/l0/kernels_w4a8_moe.cu tela_gpu)
   tela_add_test(l0 h3_latent_upscaler tests/l0/latent_upscaler_gpu.cu tela_h3_latent_upscaler)
+  tela_add_test(l0 sampler_mask_input tests/l0/sampler_mask_input.cpp tela_h3_dit)
 
   tela_add_test(l1 audio_vae_decode tests/l1/audio_vae_decode.cpp tela_h3_audio_vae)
   tela_add_test(l1 audio_vae_encode tests/l1/audio_vae_encode.cpp tela_h3_audio_vae)

@@ -24,12 +24,19 @@ __device__ __forceinline__ float effective_mask(float m, std::size_t i, std::siz
 __global__ void mask_input_kernel(const float* __restrict__ x, const float* __restrict__ noise,
                                   const float* __restrict__ clean, const float* __restrict__ mask,
                                   float* __restrict__ x_in, std::size_t video_floats, std::size_t floats, float aug,
-                                  float audio_factor, float diff_threshold) {
+                                  float audio_factor, float diff_threshold, float audio_aug,
+                                  float audio_noise_factor) {
   const std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
   if (i >= floats) return;
   const float m = effective_mask(mask[i], i, video_floats, diff_threshold);
-  const float injected =
-      i < video_floats ? blend(aug, clean[i], 1.f - aug, noise[i]) : __fmul_rn(clean[i], audio_factor);
+  float injected = 0.f;
+  if (i < video_floats) {
+    injected = blend(aug, clean[i], 1.f - aug, noise[i]);
+  } else {
+    const float clean_a = __fmul_rn(clean[i], audio_factor);
+    injected = audio_aug < 1.f ? blend(audio_aug, clean_a, 1.f - audio_aug, __fmul_rn(noise[i], audio_noise_factor))
+                               : clean_a;
+  }
   x_in[i] = blend(x[i], m, injected, 1.f - m);
 }
 
@@ -404,11 +411,12 @@ namespace steps {
 
 void mask_input(const float* x, const float* noise, const float* clean, const float* mask, float* x_in,
                 std::size_t video_floats, std::size_t floats, float aug, float audio_factor, cudaStream_t stream,
-                float diff_threshold) {
+                float diff_threshold, float audio_aug, float audio_noise_factor) {
   if (mask == nullptr) return copy_floats(x, x_in, floats, stream);
   if (floats == 0) return;
   mask_input_kernel<<<blocks_for(floats, k_threads), k_threads, 0, stream>>>(
-      x, noise, clean, mask, x_in, video_floats, floats, aug, audio_factor, diff_threshold);
+      x, noise, clean, mask, x_in, video_floats, floats, aug, audio_factor, diff_threshold, audio_aug,
+      audio_noise_factor);
   CUDA_CHECK(cudaGetLastError());
 }
 

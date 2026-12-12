@@ -677,6 +677,20 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
     check::require(!g_spark.eligible && std::strcmp(g_spark.reason, "spark_reblock") == 0,
                    std::string("spark_reblock gate mismatch: ") + (g_spark.reason ? g_spark.reason : "eligible"));
 
+    plan::Settings partial_attn = spark_attn;
+    partial_attn.dense_block_mask = 1ULL << 0;
+    const GraphGate g_partial = check_graph_gate(dit.model, spark_req, 1, 4, 0.5f, partial_attn, stream);
+    check::require(!g_partial.eligible && std::strcmp(g_partial.reason, "spark_reblock") == 0,
+                   std::string("partial dense_block_mask must keep gating on spark_reblock, got ") +
+                       (g_partial.reason ? g_partial.reason : "eligible"));
+
+    plan::Settings all_dense = spark_attn;
+    all_dense.dense_block_mask = block_count >= 64 ? ~std::uint64_t(0) : ((std::uint64_t(1) << block_count) - 1ULL);
+    const GraphGate g_all_dense = check_graph_gate(dit.model, spark_req, 1, 4, 0.5f, all_dense, stream);
+    check::require(g_all_dense.eligible,
+                   std::string("an all-dense dense_block_mask must re-open graph capture, got ") +
+                       (g_all_dense.reason ? g_all_dense.reason : "eligible"));
+
     Request big_req;
     big_req.layout.rows = k_auto_max_tokens + 1;
     plan::Settings auto_big;
@@ -686,7 +700,8 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
                    "tokens_above_auto gate mismatch");
   }
 
-  std::printf("gates & qkv_chunk ok (disabled, default_stream, single_step, reuse_cache, ref_lora, streamed_blocks, spark_reblock, tokens_above_auto)\n");
+  std::printf("gates & qkv_chunk ok (disabled, default_stream, single_step, reuse_cache, ref_lora, streamed_blocks, "
+              "spark_reblock, partial_dense_layers, all_dense_layers, tokens_above_auto)\n");
 }
 
 void verify_horizon_basis_graph_and_hotswap(const gpu::Facts& facts, cudaStream_t stream) {

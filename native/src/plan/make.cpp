@@ -134,6 +134,60 @@ int step_reuse_max_blocks(const Settings& settings, int blocks) {
   return std::min(base, blocks);
 }
 
+bool all_blocks_masked(std::uint64_t mask, int blocks) noexcept {
+  if (blocks <= 0) return true;
+  if (blocks > 64) return false;
+  const std::uint64_t full = blocks == 64 ? ~std::uint64_t(0) : ((std::uint64_t(1) << blocks) - 1ULL);
+  return (mask & full) == full;
+}
+
+std::uint64_t parse_dense_layers(std::string_view key, std::string_view value, int max_blocks) {
+  const std::string low = parse::ascii_lower(parse::trim(value));
+  if (low.empty() || low == "off" || low == "none") return 0ULL;
+  const int limit = max_blocks > 0 ? std::min(max_blocks, 64) : 64;
+  const auto has_delim = low.find(',') != std::string::npos || low.find("..") != std::string::npos ||
+                         low.find('-') != std::string::npos;
+  if (!has_delim) {
+    const int n = number<int>(key, value, low);
+    if (n < 0 || n > limit)
+      fail(key, value, "count must be in [0, " + std::to_string(limit) + "]");
+    if (n == 0) return 0ULL;
+    return n == 64 ? ~std::uint64_t(0) : ((std::uint64_t(1) << n) - 1ULL);
+  }
+  std::uint64_t mask = 0ULL;
+  const std::string_view low_sv(low);
+  for (std::size_t from = 0;;) {
+    const std::size_t comma = low_sv.find(',', from);
+    const std::string_view part = parse::trim(low_sv.substr(from, comma == std::string_view::npos ? comma : comma - from));
+    if (part.empty()) fail(key, value, "wanted count N or block list/ranges (e.g. 4 or 0,1,48,49 or 0..3,48..49)");
+    std::size_t sep = part.find("..");
+    std::size_t sep_len = 2;
+    if (sep == std::string_view::npos) {
+      sep = part.find('-');
+      sep_len = 1;
+    }
+    if (sep != std::string_view::npos) {
+      const std::string_view lo_sv = parse::trim(part.substr(0, sep));
+      const std::string_view hi_sv = parse::trim(part.substr(sep + sep_len));
+      if (lo_sv.empty() || hi_sv.empty())
+        fail(key, value, "wanted valid block range a..b or a-b");
+      const int lo = number<int>(key, value, lo_sv);
+      const int hi = number<int>(key, value, hi_sv);
+      if (lo < 0 || hi >= limit || lo > hi)
+        fail(key, value, "block range must satisfy 0 <= a <= b < " + std::to_string(limit));
+      for (int b = lo; b <= hi; ++b) mask |= (std::uint64_t(1) << b);
+    } else {
+      const int b = number<int>(key, value, part);
+      if (b < 0 || b >= limit)
+        fail(key, value, "block index must be in [0, " + std::to_string(limit - 1) + "]");
+      mask |= (std::uint64_t(1) << b);
+    }
+    if (comma == std::string_view::npos) break;
+    from = comma + 1;
+  }
+  return mask;
+}
+
 }
 
 Resources::Resources() = default;
@@ -147,14 +201,26 @@ int resolve_qkv_chunk(const Settings& settings, int rows, std::size_t) {
   return rows > 32768 ? 4096 : 0;
 }
 
+bool is_dense_block(const Settings& settings, int block) noexcept {
+  return block >= 0 && block < 64 && ((settings.dense_block_mask >> block) & 1ULL) != 0;
+}
+
 bool is_dense_step(const Settings& settings, const Position& at) {
   if (settings.variant == Variant::dense || at.step < warmup_steps(settings, at.steps) || at.layout->rows < settings.min_rows)
     return true;
+  if (is_dense_block(settings, at.block)) return true;
   if (!spark_rows_in_range(*at.layout)) {
     if (at.block == 0 && at.step == warmup_steps(settings, at.steps)) log_spark_fallback(*at.layout);
     return true;
   }
   return false;
+}
+
+bool all_blocks_dense(const Settings& settings, int step, int steps, int blocks, const plan::Layout& layout) {
+  if (settings.variant == Variant::dense || step < warmup_steps(settings, steps) || layout.rows < settings.min_rows)
+    return true;
+  if (all_blocks_masked(settings.dense_block_mask, blocks)) return true;
+  return !spark_rows_in_range(layout);
 }
 
 std::size_t dense_state_bytes(const plan::Layout& layout, int heads) {
@@ -291,7 +357,9 @@ void sync(const Resources& resources) {
 }
 
 std::size_t state_bytes(const Settings& settings, const plan::Layout& layout, const ModelDims& dims) {
-  const bool use_spark = settings.variant == Variant::spark && spark_rows_in_range(layout);
+  const bool use_spark =
+      settings.variant == Variant::spark && !all_blocks_masked(settings.dense_block_mask, dims.blocks) &&
+      spark_rows_in_range(layout);
   std::size_t bytes = dense_state_bytes(layout, dims.heads) + (use_spark ? spark::state_bytes(layout, dims.heads) : 0);
   if (reuse_max_blocks(settings, layout, dims.blocks) > 0) {
     const int reusable = layout.rows - reusable_begin(layout);
@@ -310,17 +378,20 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
   CUDA_CHECK(cudaMemcpyAsync(state, tables.data(), tables.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
   std::size_t used = dense_state_bytes(layout, dims.heads);
   const bool ref_active = ref_cache_active(settings, layout);
-  if (settings.variant == Variant::spark) {
+  if (settings.variant == Variant::spark && !all_blocks_masked(settings.dense_block_mask, dims.blocks)) {
     if (spark_rows_in_range(layout)) {
       spark::begin(layout, dims.heads, static_cast<char*>(state) + used, stream, ref_active);
       if (prepare_reblock && settings.reblock_reuse) {
         if (!resources.reblock_cache) resources.reblock_cache = std::make_unique<ReblockCache>();
-        resources.reblock_cache->prepare(dims.blocks, spark::sparse_rows(layout), dims.heads);
+        resources.reblock_cache->prepare(dims.blocks, spark::sparse_rows(layout), dims.heads, true,
+                                         settings.dense_block_mask);
       }
       used += spark::state_bytes(layout, dims.heads);
     } else {
       log_spark_fallback(layout);
     }
+  } else if (resources.reblock_cache) {
+    resources.reblock_cache->release();
   }
   const int max_blocks = reuse_max_blocks(settings, layout, dims.blocks);
   const int reusable = max_blocks > 0 ? layout.rows - reusable_begin(layout) : 0;
@@ -453,6 +524,8 @@ bool set(Settings& settings, std::string_view key, std::string_view value, int m
     settings.tau = v;
   } else if (k == "spark-reblock-reuse") {
     settings.reblock_reuse = parse_on_off(key, value);
+  } else if (k == "spark-dense-layers") {
+    settings.dense_block_mask = parse_dense_layers(key, value, max_blocks);
   } else if (k == "step-cache") {
     if (value == "off") {
       settings.step_cache = StepCache::off;

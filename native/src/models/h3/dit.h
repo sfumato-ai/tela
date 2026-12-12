@@ -44,7 +44,7 @@ struct Request {
   std::vector<__nv_bfloat16> text;
   std::vector<float> cond_video;
   std::vector<float> cond_audio;
-  float visual_aug = 0, audio_aug = 0;
+  float visual_aug = 0.999f, audio_aug = 1.f;
   std::vector<float> video;
   int video_t = 0, video_h = 0, video_w = 0;
   std::vector<float> audio;

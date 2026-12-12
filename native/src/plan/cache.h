@@ -76,22 +76,26 @@ class ReblockCache {
   ReblockCache(const ReblockCache&) = delete;
   ReblockCache& operator=(const ReblockCache&) = delete;
 
-  void prepare(int blocks, int sparse, int heads, bool use_stage = true);
+  void prepare(int blocks, int sparse, int heads, bool use_stage = true, std::uint64_t dense_block_mask = 0);
   void wait_d2h(cudaStream_t compute);
   void invalidate(cudaStream_t compute);
   bool can_reuse(int block, int step, int sparse, int heads) const;
+  bool has_any_reusable(int step, int sparse, int heads) const;
   void store_async(int block, int step, const std::int32_t* dev_perm, cudaStream_t compute);
   void load_async(int block, int step, std::int32_t* dev_perm, cudaStream_t compute);
+  int active_slots() const noexcept { return int(active_blocks_.size()); }
   std::size_t host_bytes() const noexcept { return pinned_ ? pinned_->size() : 0; }
   void sync() const;
   void release() noexcept;
 
  private:
-  void* slot(int block) const { return pinned_->data() + std::size_t(block) * slot_stride_; }
+  void* slot(int block) const { return pinned_->data() + std::size_t(slot_of_block_[block]) * slot_stride_; }
   void issue_prefetch_unlocked(int block);
 
   std::unique_ptr<Pinned> pinned_;
   std::vector<int> cached_step_;
+  std::vector<int> slot_of_block_;
+  std::vector<int> active_blocks_;
   Arena dev_stage_;
   gpu::Stream copy_;
   gpu::Event ready_;
