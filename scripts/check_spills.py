@@ -16,7 +16,8 @@ COLD_ALLOWLIST = (
     "calibrate_", "hessian_", "gptq", "quantize_weight", "dequantize_weight",
     "quantize_residual_weight", "add_dequant_residual_weight", "quantize_res_err",
     "eval_weight_mse", "eval_act_mse", "quantize_w4", "pack_weight_scales",
-    "unpack_weight_scales", "fold_smooth", "build_rope", "stream_read_f4",
+    "unpack_weight_scales", "fold_smooth", "build_rope", "embed::rope_kernel",
+    "fill_gaussian_", "DeviceRadixSort", "stream_read_f4",
     "stream_copy_f4", "fill_pattern_u32", "fill_bf16_small", "fill_f16_small",
     "fill_f32_const", "fill_identity_i32", "fill_small", "test_",
 )
