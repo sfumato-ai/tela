@@ -510,7 +510,12 @@ void push_be32(std::vector<std::uint8_t>& out, std::uint32_t v) {
   out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
 }
 
-void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::path& path) {
+std::uint32_t read_be32(const std::uint8_t* p) noexcept {
+  return (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) | (std::uint32_t(p[2]) << 8) | std::uint32_t(p[3]);
+}
+
+void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::path& path,
+                    std::string_view png_text_json = {}) {
   const std::size_t raw_bytes = std::size_t(height) * (1 + std::size_t(width) * 3);
   const int hw = std::max(1, int(std::thread::hardware_concurrency()));
   const int stripes = raw_bytes >= (std::size_t(256) << 10) ? std::min({hw, 8, height}) : 1;
@@ -536,9 +541,12 @@ void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::pa
     adler = adler32_combine(adler, p.adler, p.raw_bytes);
   }
   if (idat_bytes > 0x7FFFFFFFu) fail("PNG exceeds 2 GiB IDAT chunk limit");
+  if (!png_text_json.empty() && 5 + png_text_json.size() > 0x7FFFFFFFu)
+    fail("PNG tEXt metadata exceeds 2 GiB chunk limit");
+  const std::size_t text_chunk_bytes = png_text_json.empty() ? 0 : (12 + 5 + png_text_json.size());
 
   std::vector<std::uint8_t> png;
-  png.reserve(8 + 25 + 12 + idat_bytes + 12);
+  png.reserve(8 + 25 + text_chunk_bytes + 12 + idat_bytes + 12);
   static constexpr std::uint8_t k_sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
   png.insert(png.end(), k_sig, k_sig + 8);
 
@@ -554,6 +562,14 @@ void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::pa
   push_be32(png, 13u);
   png.insert(png.end(), ihdr, ihdr + 17);
   push_be32(png, crc32_update(0, ihdr, 17));
+
+  if (!png_text_json.empty()) {
+    push_be32(png, static_cast<std::uint32_t>(5 + png_text_json.size()));
+    const std::size_t text_type_pos = png.size();
+    png.insert(png.end(), {'t', 'E', 'X', 't', 't', 'e', 'l', 'a', 0});
+    for (char ch : png_text_json) png.push_back(static_cast<std::uint8_t>(ch));
+    push_be32(png, crc32_update(0, png.data() + text_type_pos, png.size() - text_type_pos));
+  }
 
   push_be32(png, static_cast<std::uint32_t>(idat_bytes));
   const std::size_t idat_type_pos = png.size();
@@ -661,7 +677,8 @@ int default_video_crf() {
   return crf;
 }
 
-void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeOptions& encode, double fps) {
+void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeOptions& encode, double fps,
+                std::string_view metadata_comment) {
   validate_video_encode(encode);
   if (!std::isfinite(fps) || fps <= 0.0) fail("fps must be positive and finite");
   if (out.frame_count <= 0 || out.width % 2 || out.height % 2) fail("the frames must be a positive, even size to encode as h264");
@@ -684,7 +701,9 @@ void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeO
     }
     args.insert(args.end(), {"-f", "f32le", "-ar", std::to_string(out.audio_rate), "-ac", "2", "-i", sound.string(), "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k"});
   }
-  args.insert(args.end(), {"-c:v", "libx264", "-crf", std::to_string(encode.crf), "-pix_fmt", encode.pix_fmt, "-movflags", "+faststart", mp4.string()});
+  args.insert(args.end(), {"-c:v", "libx264", "-crf", std::to_string(encode.crf), "-pix_fmt", encode.pix_fmt, "-movflags", "+faststart"});
+  if (!metadata_comment.empty()) args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata_comment)});
+  args.push_back(mp4.string());
 
   try {
     const int rc = os::run_subprocess_stdin(args, out.frames, std::size_t(out.frame_count) * out.width * out.height * 3);
@@ -696,12 +715,12 @@ void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeO
   if (is_sound) fs::remove(sound);
 }
 
-void write_image(const tela_outputs& out, const fs::path& image) {
+void write_image(const tela_outputs& out, const fs::path& image, std::string_view metadata_json) {
   if (!out.frames || out.frame_count < 1 || out.width <= 0 || out.height <= 0)
     fail("no image frame to write");
   const std::string ext = parse::ascii_lower(image.extension().string());
   if (ext == ".png") {
-    write_png_fast(out.frames, out.width, out.height, image);
+    write_png_fast(out.frames, out.width, out.height, image, metadata_json);
     return;
   }
   if (ext != ".jpg" && ext != ".jpeg" && ext != ".webp")
@@ -714,13 +733,15 @@ void write_image(const tela_outputs& out, const fs::path& image) {
   } else {
     args.insert(args.end(), {"-c:v", "libwebp", "-quality", "95"});
   }
+  if (!metadata_json.empty()) args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata_json)});
   args.push_back(image.string());
 
   const int rc = os::run_subprocess_stdin(args, out.frames, std::size_t(out.width) * out.height * 3);
   if (rc != 0) fail("ffmpeg failed (status " + std::to_string(rc) + ")");
 }
 
-void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const VideoEncodeOptions& encode) {
+void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const VideoEncodeOptions& encode,
+                  std::string_view metadata_comment) {
   validate_video_encode(encode);
   if (inputs.empty()) fail("concat_clips: no input clips");
   const std::string ffmpeg_bin = require_media_tool("ffmpeg", "concatenating " + parse::utf8_from_path(mp4));
@@ -742,8 +763,10 @@ void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const V
     fs::remove(list_file, ec);
     fail("cannot write " + list_file.string());
   }
-  const Args copy_args = {ffmpeg_bin, "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", list_file.string(),
-                          "-c", "copy", "-movflags", "+faststart", mp4.string()};
+  Args copy_args = {ffmpeg_bin, "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", list_file.string(),
+                    "-c", "copy", "-movflags", "+faststart"};
+  if (!metadata_comment.empty()) copy_args.insert(copy_args.end(), {"-metadata", "comment=" + std::string(metadata_comment)});
+  copy_args.push_back(mp4.string());
   int rc = 1;
   try {
     os::Process proc(copy_args, false, true);
@@ -757,6 +780,51 @@ void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const V
   std::error_code ec;
   fs::remove(list_file, ec);
   if (rc != 0) fail("ffmpeg concat failed (status " + std::to_string(rc) + ")");
+}
+
+std::optional<std::string> read_png_metadata(const fs::path& png) {
+  constexpr std::uint32_t k_max_text_bytes = 4u << 20;
+  std::ifstream in(png, std::ios::binary);
+  if (!in) fail("cannot read " + parse::utf8_from_path(png));
+  std::uint8_t sig[8]{};
+  in.read(reinterpret_cast<char*>(sig), sizeof(sig));
+  if (in.gcount() != 8 || std::memcmp(sig, "\x89PNG\r\n\x1A\n", 8) != 0)
+    fail(parse::utf8_from_path(png) + " is not a valid PNG");
+  while (true) {
+    std::uint8_t hdr[8]{};
+    in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (in.gcount() == 0 && in.eof()) break;
+    if (in.gcount() != 8) fail("truncated PNG chunk header in " + parse::utf8_from_path(png));
+    const std::uint32_t len = read_be32(hdr);
+    if (len > 0x7FFFFFFFu) fail("invalid PNG chunk length in " + parse::utf8_from_path(png));
+    if (std::memcmp(hdr + 4, "tEXt", 4) == 0) {
+      if (len > k_max_text_bytes) fail("PNG tEXt metadata exceeds 4 MiB limit in " + parse::utf8_from_path(png));
+      std::vector<std::uint8_t> body(std::size_t(len) + 4);
+      in.read(reinterpret_cast<char*>(body.data()), static_cast<std::streamsize>(body.size()));
+      if (static_cast<std::size_t>(in.gcount()) != body.size())
+        fail("truncated PNG tEXt chunk in " + parse::utf8_from_path(png));
+      const std::uint32_t want_crc = read_be32(body.data() + len);
+      const std::uint32_t got_crc = crc32_update(crc32_update(0, hdr + 4, 4), body.data(), len);
+      if (got_crc != want_crc) fail("corrupt PNG tEXt CRC32 in " + parse::utf8_from_path(png));
+      if (len >= 5 && std::memcmp(body.data(), "tela\0", 5) == 0)
+        return std::string(body.begin() + 5, body.begin() + len);
+      continue;
+    }
+    if (std::memcmp(hdr + 4, "IEND", 4) == 0) break;
+    in.seekg(static_cast<std::streamoff>(len) + 4, std::ios::cur);
+    if (!in) fail("truncated PNG chunk in " + parse::utf8_from_path(png));
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> read_media_comment(const fs::path& file) {
+  if (!fs::exists(file)) fail("no such file " + parse::utf8_from_path(file));
+  const std::vector<std::uint8_t> raw =
+      capture({require_media_tool("ffprobe", "reading metadata from " + parse::utf8_from_path(file)), "-v", "error",
+               "-show_entries", "format_tags=comment", "-of", "default=nw=1:nk=1", file.string()});
+  std::string text(raw.begin(), raw.end());
+  while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+  return text.empty() ? std::nullopt : std::optional<std::string>(std::move(text));
 }
 
 bool convert_openai_rgba_mask(const fs::path& src, const fs::path& dst) {

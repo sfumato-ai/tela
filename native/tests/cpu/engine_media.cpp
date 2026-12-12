@@ -177,6 +177,139 @@ void test_media_tool_resolver(const fs::path& dir) {
   }
 }
 
+std::string probe_format_tag(const fs::path& file, const std::string& tag) {
+  os::Process proc({"ffprobe", "-v", "error", "-show_entries", "format_tags=" + tag,
+                    "-of", "default=nw=1:nk=1", file.string()},
+                   false, true);
+  const std::vector<std::uint8_t> out = proc.read_all();
+  check::require(proc.finish() == 0, "ffprobe failed on " + file.string());
+  std::string text(out.begin(), out.end());
+  while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+  return text;
+}
+
+std::uint32_t ieee_crc32(const std::uint8_t* data, std::size_t len) noexcept {
+  std::uint32_t c = 0xFFFFFFFFu;
+  for (std::size_t i = 0; i < len; ++i) {
+    c ^= data[i];
+    for (int b = 0; b < 8; ++b) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+  }
+  return ~c;
+}
+
+std::uint32_t read_be32(const std::uint8_t* p) noexcept {
+  return (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) | (std::uint32_t(p[2]) << 8) | std::uint32_t(p[3]);
+}
+
+std::vector<std::uint8_t> read_file_bytes(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  check::require(static_cast<bool>(in), "cannot open " + path.string());
+  return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(in)), {});
+}
+
+void test_png_and_mp4_metadata(const fs::path& dir) {
+  constexpr int w = 32, h = 24;
+  std::vector<std::uint8_t> rgb(std::size_t(w) * h * 3);
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x) {
+      const std::size_t i = (std::size_t(y) * w + x) * 3;
+      rgb[i + 0] = static_cast<std::uint8_t>(x * 7);
+      rgb[i + 1] = static_cast<std::uint8_t>(y * 9);
+      rgb[i + 2] = static_cast<std::uint8_t>((x + y) * 3);
+    }
+  tela_outputs pout{};
+  pout.frames = rgb.data();
+  pout.frame_count = 1;
+  pout.width = w;
+  pout.height = h;
+
+  const fs::path plain_a = dir / "meta_plain_a.png";
+  const fs::path plain_b = dir / "meta_plain_b.png";
+  const fs::path embed_png = dir / "meta_embed.png";
+  const std::string payload = R"({"frames":1,"prompt":"cafe portrait","seed":42,"width":32,"height":24})";
+  engine::write_image(pout, plain_a);
+  engine::write_image(pout, plain_b, {});
+  engine::write_image(pout, embed_png, payload);
+
+  const std::vector<std::uint8_t> raw_a = read_file_bytes(plain_a);
+  const std::vector<std::uint8_t> raw_b = read_file_bytes(plain_b);
+  check::require(raw_a == raw_b, "write_image with empty metadata must be byte-identical to default");
+
+  auto scan_png = [](const std::vector<std::uint8_t>& buf) {
+    check::require(buf.size() >= 8 && std::memcmp(buf.data(), "\x89PNG\r\n\x1a\n", 8) == 0, "valid PNG signature");
+    std::vector<std::pair<std::string, std::string>> chunks;
+    std::size_t pos = 8;
+    while (pos < buf.size()) {
+      check::require(pos + 12 <= buf.size(), "truncated PNG chunk header");
+      const std::uint32_t len = read_be32(buf.data() + pos);
+      check::require(pos + 12 + std::size_t(len) <= buf.size(), "truncated PNG chunk body");
+      const std::string type(reinterpret_cast<const char*>(buf.data() + pos + 4), 4);
+      const std::uint32_t want_crc = read_be32(buf.data() + pos + 8 + len);
+      const std::uint32_t got_crc = ieee_crc32(buf.data() + pos + 4, 4 + std::size_t(len));
+      check::require(got_crc == want_crc, "PNG CRC32 mismatch on chunk " + type);
+      chunks.emplace_back(type, std::string(reinterpret_cast<const char*>(buf.data() + pos + 8), len));
+      pos += 12 + std::size_t(len);
+    }
+    return chunks;
+  };
+
+  const auto plain_chunks = scan_png(raw_a);
+  for (const auto& [type, _] : plain_chunks)
+    check::require(type != "tEXt", "default write_image must emit no tEXt chunk");
+
+  const auto embed_chunks = scan_png(read_file_bytes(embed_png));
+  check::require(embed_chunks.size() >= 4 && embed_chunks[0].first == "IHDR" && embed_chunks[1].first == "tEXt",
+                 "embedded PNG must place tEXt chunk immediately after IHDR");
+  const std::string want_text = std::string("tela") + '\0' + payload;
+  check::require(embed_chunks[1].second == want_text, "PNG tEXt payload must equal tela\\0<json>");
+
+  const engine::Picture decoded = engine::read_picture(embed_png);
+  check::require(decoded.width == w && decoded.height == h && decoded.rgb == rgb,
+                 "embedded tEXt PNG must decode bit-exact lossless");
+  check::require(!engine::read_png_metadata(plain_a).has_value(), "read_png_metadata returns nullopt for plain PNG");
+  check::require(engine::read_png_metadata(embed_png) == payload,
+                 "read_png_metadata extracts exact JSON payload without ffmpeg");
+
+  {
+    std::vector<std::uint8_t> corrupt = read_file_bytes(embed_png);
+    corrupt[8 + 25 + 8] ^= 0xFFu;
+    const fs::path corrupt_png = dir / "meta_corrupt_crc.png";
+    std::FILE* fp = os::open_file_write(corrupt_png);
+    check::require(fp != nullptr && std::fwrite(corrupt.data(), 1, corrupt.size(), fp) == corrupt.size() &&
+                       std::fclose(fp) == 0,
+                   "write corrupt PNG fixture");
+    const std::string err = check::error_of([&] { (void)engine::read_png_metadata(corrupt_png); });
+    check::require(err.find("CRC32") != std::string::npos, "corrupt PNG tEXt CRC32 must fail loudly: " + err);
+    const fs::path not_png = dir / "not_a_png.png";
+    check::write_text(not_png, "not a png file");
+    check::require(check::error_of([&] { (void)engine::read_png_metadata(not_png); }).find("not a valid PNG") !=
+                       std::string::npos,
+                   "non-PNG file rejected by read_png_metadata");
+  }
+
+  constexpr int mf = 4;
+  std::vector<std::uint8_t> clip_rgb(std::size_t(mf) * h * w * 3);
+  for (int f = 0; f < mf; ++f)
+    std::memcpy(clip_rgb.data() + std::size_t(f) * rgb.size(), rgb.data(), rgb.size());
+  tela_outputs mout{};
+  mout.frames = clip_rgb.data();
+  mout.frame_count = mf;
+  mout.width = w;
+  mout.height = h;
+
+  const fs::path plain_mp4 = dir / "meta_plain.mp4";
+  const fs::path embed_mp4 = dir / "meta_embed.mp4";
+  engine::write_clip(mout, plain_mp4);
+  engine::write_clip(mout, embed_mp4, {}, 24.0, payload);
+  check::require(probe_format_tag(plain_mp4, "comment").empty(), "default write_clip must emit no comment tag");
+  check::require(probe_format_tag(embed_mp4, "comment") == payload,
+                 "write_clip with metadata_comment must embed exact JSON comment tag");
+  check::require(!engine::read_media_comment(plain_mp4).has_value(),
+                 "read_media_comment returns nullopt for plain MP4");
+  check::require(engine::read_media_comment(embed_mp4) == payload,
+                 "read_media_comment extracts exact JSON comment from MP4");
+}
+
 }  // namespace
 
 int main() {
@@ -251,6 +384,8 @@ int main() {
       std::printf("synth encode: default=%s crf0/yuv444p PSNR=%.1f dB\n",
                   def_fmt.c_str(), loss_psnr);
       check::require(loss_back.count == sf && loss_psnr > 45.0, "crf=0 yuv444p PSNR too low");
+
+      test_png_and_mp4_metadata(dir);
 
       const struct {
         int w;

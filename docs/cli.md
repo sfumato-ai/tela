@@ -598,6 +598,37 @@ tela render --ref dancer.png:640x1120 --ref stage.png:640x1120 --size 640x1120 -
 - **Cost:** about 4.3 GB of VRAM for the INT8 v2 weights plus one `rows x 5376` BF16 buffer; the control blocks run dense attention (the DiT keeps `--spark`).
 - **Not yet supported on H3 (rejected upfront):** ControlNet inpaint (mask / source channels), image-only H3 checkpoints, context windowing, `--step-cache` / `--reuse` / `--ref-cache` / `--ref-tokens pcrg`, the CodecOPSD `:ref` LoRA, `--canvas` / `--mask` / `--facefix`, `--capture-hessians`, and DiT formats other than INT8 / BF16. Under `--spark` the control blocks run dense (one `[tela:perf] event=controlnet_dense_attention` line).
 
+### Reproducible Metadata (`--metadata` & `--from`)
+
+By default `tela render` embeds the resolved `RenderSpec` JSON (including `"tela_version"`, resolved checkpoint, dimensions, frame count, seed, refs, and options) directly inside the output file (`--metadata embed`), so any render can be recreated 1:1 with `--from`. Pass `--metadata none` to opt out cleanly for social uploads, or `--metadata sidecar` to write an atomic `<out>.json` file beside the output:
+
+```bash
+# 1. Default (--metadata embed): embeds replayable RenderSpec JSON inside the output file
+#    (.png: PNG tEXt chunk "tela" | .mp4/.jpg/.webp: container "comment" tag | .safetensors: __metadata__["tela"])
+tela render --checkpoint minimax_h3_image_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --lora none --image-vae auto \
+  --ref cara-face.png:640x768 --size 1280x1706 --frames 1 --seed 101 \
+  --prompt @05_ig_01_diner_cara_h3image.txt -o hero.png
+
+# 2. Or write an atomic JSON sidecar beside the output (hero.json)
+tela render ... --metadata sidecar -o hero.png
+
+# 3. Clean social upload (--metadata none): writes zero embedded or sidecar metadata
+tela render ... --metadata none -o social_clean.png
+
+# 4. Exact 1:1 recreation from an embedded PNG/MP4/safetensors or a .json sidecar
+tela render --from hero.png -o replay.png
+tela render --from hero.json -o replay.png
+
+# 5. Remix: override any flag on top of the loaded RenderSpec (explicit CLI flags always win)
+tela render --from hero.png --seed 99 -o remix.png
+tela render --from hero.png --prompt "Same framing at golden hour" --size 1024x1360 -o remix_sunset.png
+```
+
+- `--from` clears any saved output path so it never overwrites the source file unless `-o` is explicitly passed.
+- Explicit CLI flags override the loaded `RenderSpec` (`--seed`, `--prompt`, `--size`, `--width`/`--height`, `--frames`/`--seconds`, `--steps`, `--cfg`, `--lora`, `--ref`, `--checkpoint`/`--model`, `--metadata`, `-o`).
+- If the target file has no embedded `tela` metadata, `--from` fails loudly instead of silently rendering defaults.
+
 ---
 
 ## Long Videos & Context Windows
@@ -884,6 +915,8 @@ python3 tools/calibrate_plato_key.py \
 | `--prompt-neg <text\|@file>` | empty | Negative prompt, used when `--cfg > 1.0` |
 | `-o <path>` | auto in `$TELA_OUTPUT_DIR` | Output `.mp4`, `.png`, `.jpg`, `.webp`, or directory |
 | `--name <template>` | `$TELA_OUTPUT_NAME` | Filename template when `-o` is omitted or a directory (supports `%date:...%`, `%time:...%`, `%counter%`, `%prompt%`, `%guide%`, `%ref%`, `%seed%`, `%model%`, `%quant%`, `%w%`, `%h%`, `%frames%`, and `/` subfolders) |
+| `--metadata <mode>` | `embed` | Render metadata export for `tela render`: `embed` (default: writes PNG `tEXt` chunk `tela`, MP4/image ffmpeg `comment` tag, or `.safetensors` header `tela` key with replayable `RenderSpec` JSON + `tela_version`), `sidecar` (atomically writes `<out>.json` beside the output), or `none` (clean output with no metadata for social uploads) |
+| `--from <path>` | off | Load a saved `RenderSpec` from an embedded `.png`, `.mp4`/`.mov`/`.mkv`/`.jpg`/`.webp`, `.safetensors`, or `.json` sidecar to recreate 1:1; any explicit CLI flags override the loaded fields (never overwrites the source file unless `-o` is given) |
 | `--crf <0..51>` | `16` (or `$TELA_CRF`) | H.264 `libx264` CRF quality for `.mp4` output; `0` = lossless |
 | `--pix-fmt <fmt>` | `yuv420p` | H.264 pixel format for `.mp4` output: `yuv420p` or `yuv444p` |
 | `--size <WxH\|Xmp>` | `0.92mp`, or `16mp` for `MiniMax-H3-Image` | Output resolution such as `1280x704`, `1728x2368`, `2432x3328`, `0.92mp`, `16mp` |
