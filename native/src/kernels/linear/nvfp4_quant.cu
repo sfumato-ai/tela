@@ -802,7 +802,12 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
   if ((norm.stride % 8) != 0)
     throw std::invalid_argument("nvfp4 quantize_norm: norm.stride must be a multiple of 8");
   const bool has_lora = (w.rank > 0 && w.lora_down != nullptr);
-  const bool fused_r32 = !is_a8 && has_lora && w.rank == k_default_rank && (cols % 256) == 0 && cols <= 5376;
+#if defined(TELA_HAVE_SM120_ARCH)
+  const bool has_fp4 = kernels::device_has_fp4();
+#else
+  const bool has_fp4 = false;
+#endif
+  const bool fused_r32 = has_fp4 && !is_a8 && has_lora && w.rank == k_default_rank && (cols % 256) == 0;
   if (w.rank > 0 && (!w.lora_down || (rows > 0 && !norm_out && !fused_r32)))
     throw std::invalid_argument("nvfp4 quantize_norm: rank-32 weight requires non-null lora_down and norm_out");
   if (rows > 0) {
