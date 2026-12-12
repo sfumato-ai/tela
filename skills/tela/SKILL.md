@@ -6,7 +6,7 @@ description: Run bare-metal multi-model video, audio, high-resolution image gene
 
 # `tela` — Bare-Metal Multi-Model Inference Engine
 
-Zero-Python C++20/CUDA inference engine ([`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)) for local video, audio, and high-resolution still generation.
+Zero-Python C++20/CUDA inference engine ([`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)) for MiniMax-H3 video/audio/16 MP stills, Ideogram 4.6 text-to-image & multi-ref image editing, and RelayVSR/SeedVR2 2D/3D upscaling.
 Runs on NVIDIA RTX 30 / 40 / 50 series GPUs — Ampere (`sm_86`), Ada (`sm_89`), and Blackwell (`sm_120`, `sm_121` DGX Spark) on Linux and Windows (`3–96 GB` VRAM, CUDA 12.8+, `ffmpeg` + `ffprobe`).
 
 Always read **both** your model's prompting guide (`models/<model>.md`) and its task playbook (`tasks/<model>/<task>.md`) before composing a command or prompt.
