@@ -72,7 +72,7 @@ struct ConfigurePlan {
 class SeedVr2Pipeline final : public engine::Pipeline {
  public:
   SeedVr2Pipeline() = default;
-  ~SeedVr2Pipeline() noexcept override { release_vram_impl(); }
+  ~SeedVr2Pipeline() noexcept override { release_vram_impl(nullptr); }
 
   engine::ModelSpec spec() const override {
     engine::ModelSpec ms;
@@ -158,12 +158,12 @@ class SeedVr2Pipeline final : public engine::Pipeline {
       return;
     }
 
-    release_vram_impl();
+    release_vram_impl(stream);
     configured_ = false;
     bool committed = false;
     ScopeGuard rollback([&] {
       if (!committed) {
-        release_vram_impl();
+        release_vram_impl(stream);
         configured_ = false;
       }
     });
@@ -497,14 +497,12 @@ class SeedVr2Pipeline final : public engine::Pipeline {
 
   void free_vram(cudaStream_t stream) override {
     gpu::DeviceGuard dg(device_);
+    if (stream) gpu::sync_setup(stream);
     dit_.free_vram(stream);
     vae_.release_vram();
   }
 
-  void release_vram(cudaStream_t stream) noexcept override {
-    (void)stream;
-    release_vram_impl();
-  }
+  void release_vram(cudaStream_t stream) noexcept override { release_vram_impl(stream); }
 
   std::size_t vram_mapped_bytes() const noexcept override {
     return dit_.vram_mapped_bytes() + vae_.encoder_weight_bytes() + vae_.decoder_weight_bytes();
@@ -520,8 +518,9 @@ class SeedVr2Pipeline final : public engine::Pipeline {
   }
 
  private:
-  void release_vram_impl() noexcept {
+  void release_vram_impl(cudaStream_t stream) noexcept {
     gpu::NothrowDeviceGuard dg(device_);
+    if (stream) gpu::drain_teardown(stream);
     dit_.release_vram();
     vae_.release_vram();
   }

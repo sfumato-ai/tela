@@ -865,7 +865,8 @@ class H3Pipeline final : public engine::Pipeline {
 
   void commit_configure(const ConfigurePlan& plan, ConfigureStage& stage) noexcept {
     options_ = std::move(stage.next_options), model_.profile = stage.next_profile;
-    model_.vram_budget = options_.vram_budget_bytes, gpu_name_ = std::move(stage.next_gpu_name);
+    model_.vram_budget = options_.vram_budget_bytes, model_.is_oneshot = options_.is_oneshot;
+    gpu_name_ = std::move(stage.next_gpu_name);
     if (stage.next_plan) model_.plan = std::move(*stage.next_plan);
     if (stage.next_ref_lora) model_.ref_lora = std::move(*stage.next_ref_lora);
     if (stage.next_codecs) codecs_ = std::move(*stage.next_codecs);
@@ -938,6 +939,7 @@ class H3Pipeline final : public engine::Pipeline {
                                      s.window_schedule.seq_steps)
             : model::render(model_, s.request, s.eff_attn, stream);
     out.sample_ms = since_ms(mark);
+    if (model_.is_oneshot && model_.heap.used() == 0) is_ready_ = false;
     if (hessian_cap) {
       gpu::sync_download(stream);
       hessian_cap->finalize();

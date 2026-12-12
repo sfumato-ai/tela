@@ -234,8 +234,13 @@ struct Codecs::Impl {
     cancel_and_drain();
     drain_future(prep_guides_rgb);
     drain_future(prep_sound_waves);
+    gpu::NothrowDeviceGuard dg(device);
+    if (prompt_stream) gpu::drain_teardown(prompt_stream);
     text.reset();
-    if (prompt_stream) cudaStreamDestroy(prompt_stream);
+    if (prompt_stream) {
+      (void)cudaStreamDestroy(prompt_stream);
+      prompt_stream = nullptr;
+    }
   }
 
   void cancel_and_drain() const noexcept {

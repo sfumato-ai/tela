@@ -8,6 +8,7 @@
 #include "kernels/common/launch.cuh"
 #include "kernels/common/reduce.cuh"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
