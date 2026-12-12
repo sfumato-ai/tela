@@ -508,6 +508,8 @@ void test_render_metadata(const fs::path& scratch, const fs::path& h3_bin) {
   full.has_crf = true;
 
   const nlohmann::json full_json = cli::spec_to_json(full);
+  require(full_json.at("tela_version") == TELA_VERSION,
+          "spec_to_json must embed TELA_VERSION: " + full_json.dump());
   cli::RenderSpec full_back;
   cli::parse_spec_json(full_json, full_back, cli::SpecPolicy::local_fs);
   require(full_back.prompt == full.prompt && full_back.prompt_neg == full.prompt_neg &&
@@ -580,33 +582,56 @@ void test_render_metadata(const fs::path& scratch, const fs::path& h3_bin) {
   pout.width = 16;
   pout.height = 16;
   const fs::path embedded_png = meta_dir / "embedded.png";
+  const fs::path plain_png = meta_dir / "plain.png";
   cli::write_output_media(pout, embedded_png, {}, 24.0, full_json.dump());
+  cli::write_output_media(pout, plain_png);
   {
-    std::ifstream in(embedded_png, std::ios::binary);
-    const std::vector<std::uint8_t> buf((std::istreambuf_iterator<char>(in)), {});
-    const std::size_t off = 8 + 25;
-    require(buf.size() > off + 12, "embedded PNG has chunk after IHDR");
-    const std::uint32_t len = (std::uint32_t(buf[off]) << 24) | (std::uint32_t(buf[off + 1]) << 16) |
-                              (std::uint32_t(buf[off + 2]) << 8) | std::uint32_t(buf[off + 3]);
-    require(std::string(reinterpret_cast<const char*>(buf.data() + off + 4), 4) == "tEXt",
-            "tEXt chunk follows IHDR");
-    const std::string data(reinterpret_cast<const char*>(buf.data() + off + 8), len);
-    require(data.starts_with(std::string("tela") + '\0'), "tEXt keyword is tela\\0");
-    cli::RenderSpec png_back;
-    cli::parse_spec_json(nlohmann::json::parse(data.substr(5)), png_back, cli::SpecPolicy::local_fs);
-    require(png_back.prompt == full.prompt && png_back.seed == full.seed &&
-                png_back.width == full.width && png_back.height == full.height &&
-                png_back.frames == full.frames && png_back.refs == full.refs &&
-                png_back.options == full.options,
-            "PNG embedded tEXt JSON parses back into exact RenderSpec");
+    const cli::RenderSpec from_json = cli::load_spec_file(sidecar);
+    require(from_json.prompt == full.prompt && from_json.seed == full.seed && from_json.width == full.width &&
+                from_json.height == full.height && from_json.frames == full.frames && from_json.refs == full.refs &&
+                from_json.options == full.options && from_json.out.empty(),
+            "load_spec_file(.json) round-trips exact RenderSpec with empty out");
+    const cli::RenderSpec from_png = cli::load_spec_file(embedded_png);
+    require(from_png.prompt == full.prompt && from_png.seed == full.seed && from_png.width == full.width &&
+                from_png.height == full.height && from_png.frames == full.frames && from_png.refs == full.refs &&
+                from_png.options == full.options && from_png.out.empty(),
+            "load_spec_file(.png) round-trips exact RenderSpec from tEXt chunk");
+
+    const float dummy_val = 1.0f;
+    const tela::TensorView tv{tela::Dtype::f32, {1}, reinterpret_cast<const std::byte*>(&dummy_val), sizeof(float)};
+    const fs::path meta_st = meta_dir / "latent_meta.safetensors";
+    const fs::path plain_st = meta_dir / "latent_plain.safetensors";
+    const std::vector<std::pair<std::string, std::string>> st_meta = {{"tela", full_json.dump()}};
+    tela::write_safetensors(meta_st, std::vector<std::pair<std::string, tela::TensorView>>{{"video", tv}}, st_meta);
+    tela::write_safetensors(plain_st, std::vector<std::pair<std::string, tela::TensorView>>{{"video", tv}});
+    const cli::RenderSpec from_st = cli::load_spec_file(meta_st);
+    require(from_st.prompt == full.prompt && from_st.seed == full.seed && from_st.width == full.width &&
+                from_st.height == full.height && from_st.frames == full.frames && from_st.options == full.options,
+            "load_spec_file(.safetensors) round-trips exact RenderSpec from __metadata__[tela]");
+
+    require(check::error_of([&] { (void)cli::load_spec_file(plain_png); }).find("no embedded tela metadata") !=
+                std::string::npos,
+            "load_spec_file rejects plain PNG without metadata");
+    require(check::error_of([&] { (void)cli::load_spec_file(plain_st); }).find("no embedded tela metadata") !=
+                std::string::npos,
+            "load_spec_file rejects plain safetensors without metadata");
+    const fs::path bad_ext = meta_dir / "notes.txt";
+    check::write_text(bad_ext, "{}");
+    require(check::error_of([&] { (void)cli::load_spec_file(bad_ext); }).find("unsupported --from extension") !=
+                std::string::npos,
+            "load_spec_file rejects unsupported extension");
   }
 
   if (!h3_bin.empty()) {
     const fs::path empty_models = meta_dir / "models";
     fs::create_directories(empty_models);
     const CliResult def_dry = run_h3(h3_bin, {"render", "--prompt", "hi", "--models", empty_models.string(), "--dry-run"});
-    require(def_dry.code == 0 && nlohmann::json::parse(def_dry.output).at("metadata") == "none",
-            "default --metadata is none in dry-run: " + def_dry.output);
+    require(def_dry.code == 0 && nlohmann::json::parse(def_dry.output).at("metadata") == "embed",
+            "default --metadata is embed in dry-run: " + def_dry.output);
+    const CliResult none_dry =
+        run_h3(h3_bin, {"render", "--prompt", "hi", "--metadata", "none", "--models", empty_models.string(), "--dry-run"});
+    require(none_dry.code == 0 && nlohmann::json::parse(none_dry.output).at("metadata") == "none",
+            "--metadata none accepted in dry-run: " + none_dry.output);
     const CliResult sc_dry =
         run_h3(h3_bin, {"render", "--prompt", "hi", "--metadata", "sidecar", "--models", empty_models.string(), "--dry-run"});
     require(sc_dry.code == 0 && nlohmann::json::parse(sc_dry.output).at("metadata") == "sidecar",
@@ -617,6 +642,47 @@ void test_render_metadata(const fs::path& scratch, const fs::path& h3_bin) {
             "--metadata=embed accepted in dry-run: " + em_dry.output);
     expect_cli(h3_bin, {"render", "--prompt", "hi", "--metadata", "bogus", "--dry-run"},
                {"--metadata", "none", "sidecar", "embed"});
+
+    cli::RenderSpec replay_spec;
+    replay_spec.prompt = "Canonical replay prompt";
+    replay_spec.width = 736;
+    replay_spec.height = 1024;
+    replay_spec.size = "736x1024";
+    replay_spec.frames = 1;
+    replay_spec.cfg = 2.5f;
+    replay_spec.seed = 1489;
+    replay_spec.options = {"steps=6", "quant=dit=int8"};
+    const fs::path replay_png = meta_dir / "replay_src.png";
+    const fs::path replay_json = meta_dir / "replay_src.json";
+    cli::write_output_media(pout, replay_png, {}, 24.0, cli::spec_to_json(replay_spec).dump());
+    cli::write_metadata_sidecar(replay_png, replay_spec);
+
+    const CliResult from_png_dry =
+        run_h3(h3_bin, {"render", "--from", replay_png.string(), "--models", empty_models.string(), "--dry-run"});
+    require(from_png_dry.code == 0, "--from PNG dry-run failed: " + from_png_dry.output);
+    const nlohmann::json fpj = nlohmann::json::parse(from_png_dry.output);
+    require(fpj.at("prompt") == replay_spec.prompt && fpj.at("seed") == 1489 && fpj.at("width") == 736 &&
+                fpj.at("height") == 1024 && fpj.at("frames") == 1 && fpj.at("output") == "" &&
+                fpj.at("metadata") == "embed",
+            "--from PNG dry-run preserves RenderSpec 1:1 with empty output: " + from_png_dry.output);
+
+    const CliResult override_dry = run_h3(
+        h3_bin, {"render", "--from", replay_json.string(), "--seed", "99", "--prompt", "Remixed prompt",
+                 "--models", empty_models.string(), "--dry-run"});
+    require(override_dry.code == 0, "--from JSON + overrides dry-run failed: " + override_dry.output);
+    const nlohmann::json ovj = nlohmann::json::parse(override_dry.output);
+    require(ovj.at("prompt") == "Remixed prompt" && ovj.at("seed") == 99 && ovj.at("width") == 736 &&
+                ovj.at("height") == 1024 && ovj.at("frames") == 1,
+            "--from JSON overrides seed & prompt while keeping saved geometry: " + override_dry.output);
+
+    const CliResult pre_override_dry = run_h3(
+        h3_bin, {"render", "--seed", "77", "--from", replay_png.string(), "--models", empty_models.string(), "--dry-run"});
+    require(pre_override_dry.code == 0 && nlohmann::json::parse(pre_override_dry.output).at("seed") == 77,
+            "explicit --seed before --from still overrides loaded seed: " + pre_override_dry.output);
+
+    expect_cli(h3_bin, {"render", "--from", plain_png.string(), "--dry-run"}, {"no embedded tela metadata"});
+    expect_cli(h3_bin, {"render", "--from", replay_png.string(), "--request", "req.safetensors", "-o", "lat.safetensors"},
+               {"--from", "--request"});
   }
 }
 

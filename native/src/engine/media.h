@@ -79,6 +79,8 @@ void write_image(const tela_outputs& outputs, const std::filesystem::path& image
                  std::string_view metadata_json = {});
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,
                   const VideoEncodeOptions& encode = {}, std::string_view metadata_comment = {});
+std::optional<std::string> read_png_metadata(const std::filesystem::path& png);
+std::optional<std::string> read_media_comment(const std::filesystem::path& file);
 bool convert_openai_rgba_mask(const std::filesystem::path& src, const std::filesystem::path& dst);
 
 std::optional<std::string> find_media_tool(std::string_view name);

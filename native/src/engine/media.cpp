@@ -510,6 +510,10 @@ void push_be32(std::vector<std::uint8_t>& out, std::uint32_t v) {
   out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
 }
 
+std::uint32_t read_be32(const std::uint8_t* p) noexcept {
+  return (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) | (std::uint32_t(p[2]) << 8) | std::uint32_t(p[3]);
+}
+
 void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::path& path,
                     std::string_view png_text_json = {}) {
   const std::size_t raw_bytes = std::size_t(height) * (1 + std::size_t(width) * 3);
@@ -776,6 +780,51 @@ void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const V
   std::error_code ec;
   fs::remove(list_file, ec);
   if (rc != 0) fail("ffmpeg concat failed (status " + std::to_string(rc) + ")");
+}
+
+std::optional<std::string> read_png_metadata(const fs::path& png) {
+  constexpr std::uint32_t k_max_text_bytes = 4u << 20;
+  std::ifstream in(png, std::ios::binary);
+  if (!in) fail("cannot read " + parse::utf8_from_path(png));
+  std::uint8_t sig[8]{};
+  in.read(reinterpret_cast<char*>(sig), sizeof(sig));
+  if (in.gcount() != 8 || std::memcmp(sig, "\x89PNG\r\n\x1A\n", 8) != 0)
+    fail(parse::utf8_from_path(png) + " is not a valid PNG");
+  while (true) {
+    std::uint8_t hdr[8]{};
+    in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (in.gcount() == 0 && in.eof()) break;
+    if (in.gcount() != 8) fail("truncated PNG chunk header in " + parse::utf8_from_path(png));
+    const std::uint32_t len = read_be32(hdr);
+    if (len > 0x7FFFFFFFu) fail("invalid PNG chunk length in " + parse::utf8_from_path(png));
+    if (std::memcmp(hdr + 4, "tEXt", 4) == 0) {
+      if (len > k_max_text_bytes) fail("PNG tEXt metadata exceeds 4 MiB limit in " + parse::utf8_from_path(png));
+      std::vector<std::uint8_t> body(std::size_t(len) + 4);
+      in.read(reinterpret_cast<char*>(body.data()), static_cast<std::streamsize>(body.size()));
+      if (static_cast<std::size_t>(in.gcount()) != body.size())
+        fail("truncated PNG tEXt chunk in " + parse::utf8_from_path(png));
+      const std::uint32_t want_crc = read_be32(body.data() + len);
+      const std::uint32_t got_crc = crc32_update(crc32_update(0, hdr + 4, 4), body.data(), len);
+      if (got_crc != want_crc) fail("corrupt PNG tEXt CRC32 in " + parse::utf8_from_path(png));
+      if (len >= 5 && std::memcmp(body.data(), "tela\0", 5) == 0)
+        return std::string(body.begin() + 5, body.begin() + len);
+      continue;
+    }
+    if (std::memcmp(hdr + 4, "IEND", 4) == 0) break;
+    in.seekg(static_cast<std::streamoff>(len) + 4, std::ios::cur);
+    if (!in) fail("truncated PNG chunk in " + parse::utf8_from_path(png));
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> read_media_comment(const fs::path& file) {
+  if (!fs::exists(file)) fail("no such file " + parse::utf8_from_path(file));
+  const std::vector<std::uint8_t> raw =
+      capture({require_media_tool("ffprobe", "reading metadata from " + parse::utf8_from_path(file)), "-v", "error",
+               "-show_entries", "format_tags=comment", "-of", "default=nw=1:nk=1", file.string()});
+  std::string text(raw.begin(), raw.end());
+  while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+  return text.empty() ? std::nullopt : std::optional<std::string>(std::move(text));
 }
 
 bool convert_openai_rgba_mask(const fs::path& src, const fs::path& dst) {

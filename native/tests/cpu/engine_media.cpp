@@ -266,6 +266,26 @@ void test_png_and_mp4_metadata(const fs::path& dir) {
   const engine::Picture decoded = engine::read_picture(embed_png);
   check::require(decoded.width == w && decoded.height == h && decoded.rgb == rgb,
                  "embedded tEXt PNG must decode bit-exact lossless");
+  check::require(!engine::read_png_metadata(plain_a).has_value(), "read_png_metadata returns nullopt for plain PNG");
+  check::require(engine::read_png_metadata(embed_png) == payload,
+                 "read_png_metadata extracts exact JSON payload without ffmpeg");
+
+  {
+    std::vector<std::uint8_t> corrupt = read_file_bytes(embed_png);
+    corrupt[8 + 25 + 8] ^= 0xFFu;
+    const fs::path corrupt_png = dir / "meta_corrupt_crc.png";
+    std::FILE* fp = os::open_file_write(corrupt_png);
+    check::require(fp != nullptr && std::fwrite(corrupt.data(), 1, corrupt.size(), fp) == corrupt.size() &&
+                       std::fclose(fp) == 0,
+                   "write corrupt PNG fixture");
+    const std::string err = check::error_of([&] { (void)engine::read_png_metadata(corrupt_png); });
+    check::require(err.find("CRC32") != std::string::npos, "corrupt PNG tEXt CRC32 must fail loudly: " + err);
+    const fs::path not_png = dir / "not_a_png.png";
+    check::write_text(not_png, "not a png file");
+    check::require(check::error_of([&] { (void)engine::read_png_metadata(not_png); }).find("not a valid PNG") !=
+                       std::string::npos,
+                   "non-PNG file rejected by read_png_metadata");
+  }
 
   constexpr int mf = 4;
   std::vector<std::uint8_t> clip_rgb(std::size_t(mf) * h * w * 3);
@@ -284,6 +304,10 @@ void test_png_and_mp4_metadata(const fs::path& dir) {
   check::require(probe_format_tag(plain_mp4, "comment").empty(), "default write_clip must emit no comment tag");
   check::require(probe_format_tag(embed_mp4, "comment") == payload,
                  "write_clip with metadata_comment must embed exact JSON comment tag");
+  check::require(!engine::read_media_comment(plain_mp4).has_value(),
+                 "read_media_comment returns nullopt for plain MP4");
+  check::require(engine::read_media_comment(embed_mp4) == payload,
+                 "read_media_comment extracts exact JSON comment from MP4");
 }
 
 }  // namespace

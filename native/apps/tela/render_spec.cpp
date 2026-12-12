@@ -836,6 +836,7 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
   for (const auto& [raw_key, val] : j.items()) {
     if (val.is_null()) continue;
     const std::string norm = normalize_key(raw_key);
+    if (norm == "tela-version") continue;
     if (norm == "prompt") {
       if (!val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);
       has_prompt = true;
@@ -883,6 +884,7 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
 
 nlohmann::json spec_to_json(const RenderSpec& spec) {
   nlohmann::json j = nlohmann::json::object();
+  j["tela_version"] = TELA_VERSION;
   j["prompt"] = spec.prompt;
   if (!spec.prompt_neg.empty()) j["prompt_neg"] = spec.prompt_neg;
   if (!spec.model.empty()) j["model"] = spec.model;
@@ -914,6 +916,49 @@ nlohmann::json spec_to_json(const RenderSpec& spec) {
   if (!spec.video_encode.pix_fmt.empty() && spec.video_encode.pix_fmt != "yuv420p")
     j["pix_fmt"] = spec.video_encode.pix_fmt;
   return j;
+}
+
+RenderSpec load_spec_file(const fs::path& path) {
+  std::error_code ec;
+  if (!fs::is_regular_file(path, ec))
+    throw std::runtime_error("cannot read --from file: " + parse::utf8_from_path(path));
+  const std::string ext = ascii_lower(parse::utf8_from_path(path.extension()));
+  std::optional<std::string> raw;
+  if (ext == ".json") {
+    constexpr std::size_t k_max_meta_bytes = 4u << 20;
+    if (const auto sz = fs::file_size(path, ec); !ec && sz > k_max_meta_bytes)
+      throw std::runtime_error("--from JSON exceeds 4 MiB limit: " + parse::utf8_from_path(path));
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot read --from file: " + parse::utf8_from_path(path));
+    std::string text((std::istreambuf_iterator<char>(in)), {});
+    if (text.starts_with("\xEF\xBB\xBF")) text.erase(0, 3);
+    raw = std::move(text);
+  } else if (ext == ".png") {
+    raw = engine::read_png_metadata(path);
+  } else if (ext == ".safetensors") {
+    const Safetensors st(path);
+    if (const auto it = st.metadata().find("tela"); it != st.metadata().end() && !it->second.empty())
+      raw = it->second;
+  } else if (ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".webm" || ext == ".avi" || ext == ".jpg" ||
+             ext == ".jpeg" || ext == ".webp") {
+    raw = engine::read_media_comment(path);
+  } else {
+    throw std::runtime_error("unsupported --from extension '" + ext +
+                             "' (expected .png, .json, .mp4, .mov, .mkv, .jpg, .webp, or .safetensors)");
+  }
+  if (!raw || raw->empty())
+    throw std::runtime_error("no embedded tela metadata found in " + parse::utf8_from_path(path) +
+                             " (re-render with --metadata embed or pass a .json sidecar)");
+  nlohmann::json doc;
+  try {
+    doc = nlohmann::json::parse(*raw);
+  } catch (const std::exception& e) {
+    throw std::runtime_error("invalid tela metadata JSON in " + parse::utf8_from_path(path) + ": " + e.what());
+  }
+  RenderSpec spec;
+  parse_spec_json(doc, spec, SpecPolicy::local_fs, nullptr, nullptr, false);
+  spec.out.clear();
+  return spec;
 }
 
 void validate_spec_geometry(const RenderSpec& spec) {

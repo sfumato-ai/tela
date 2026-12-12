@@ -31,11 +31,11 @@ struct RenderCli {
   RefBundle refs;
   std::vector<fs::path> batch_guides;
   fs::path output;
-  std::string request, name, shots;
+  std::string request, name, shots, from;
   bool has_prompt = false;
   bool has_name = false;
   bool dry_run = false;
-  MetadataMode metadata = MetadataMode::none;
+  MetadataMode metadata = MetadataMode::embed;
   float preview_scale = 1.0f;
 };
 
@@ -118,10 +118,12 @@ void write_latent_output(const tela_engine* eng, const tela_outputs& out, const 
 RenderSpec make_resolved_spec(const RenderSpec& base, const engine::RenderMeta& meta, const tela_engine* eng,
                               int w, int h, int frames, const fs::path* batch_guide = nullptr) {
   RenderSpec s = base;
-  if (s.model.empty()) {
-    const fs::path ckpt = engine::resolved_checkpoint(eng);
-    s.model = !ckpt.empty() ? parse::utf8_from_path(ckpt.filename()) : meta.model;
+  if (!has_option_key(s.options, "preset") && !has_option_key(s.options, "checkpoint") && s.model.empty()) {
+    if (engine::resolved_preset_label(eng).ends_with(" (auto)")) s.options.insert(s.options.begin(), "preset=default");
   }
+  const fs::path ckpt = engine::resolved_checkpoint(eng);
+  if (!ckpt.empty()) s.model = parse::utf8_from_path(ckpt.filename());
+  else if (!meta.model.empty()) s.model = meta.model;
   if (w > 0 && h > 0) { s.width = w; s.height = h; s.size = std::to_string(w) + "x" + std::to_string(h); }
   if (frames > 0) { s.frames = frames; s.seconds.reset(); }
   if (batch_guide) s.refs.push_back(parse::utf8_from_path(*batch_guide));
@@ -183,13 +185,40 @@ std::vector<std::string> collect_asset_values(std::span<const std::string> opts,
 
 RenderCli parse_args(const std::vector<std::string>& args) {
   RenderCli cli;
+  for (FlagCursor pre{args, 0, true}; !pre.done();) {
+    auto [key, eq] = pre.next();
+    std::string norm = ascii_lower(key);
+    std::replace(norm.begin(), norm.end(), '_', '-');
+    if (norm == "from") {
+      if (!cli.from.empty()) usage("--from may only be specified once");
+      cli.from = pre.need(key, eq);
+    } else if (!eq && pre.peek()) {
+      (void)pre.need(key, eq);
+    }
+  }
+  if (!cli.from.empty()) {
+    cli.spec = load_spec_file(path_from_utf8(cli.from));
+    cli.has_prompt = !cli.spec.prompt.empty();
+    cli.refs = parse_refs(cli.spec.refs);
+  }
+  bool cli_has_refs = false, cli_has_frames = false, cli_has_seconds = false, cli_has_model = false;
+  auto begin_ref_override = [&] {
+    if (!cli.from.empty() && !cli_has_refs) {
+      cli.spec.refs.clear();
+      cli.refs = {};
+    }
+    cli_has_refs = true;
+  };
   std::vector<fs::path> guide_lists;
   for (FlagCursor cur{args, 0, true}; !cur.done();) {
     auto [key, eq] = cur.next();
     std::string norm = ascii_lower(key);
     std::replace(norm.begin(), norm.end(), '_', '-');
 
-    if (norm == "ref" || norm == "input") {
+    if (norm == "from") {
+      (void)cur.need(key, eq);
+    } else if (norm == "ref" || norm == "input") {
+      begin_ref_override();
       const std::string val = cur.need(key, eq);
       cli.spec.refs.push_back(val);
       cli.refs.add(val);
@@ -201,12 +230,14 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     } else if (norm == "prompt-neg") {
       apply_spec_field(cli.spec, "prompt-neg", cur.need(key, eq), SpecPolicy::local_fs);
     } else if (norm == "guide") {
+      begin_ref_override();
       const std::string val = cur.need(key, eq);
       cli.spec.refs.push_back(val);
       cli.refs.guides.push_back({val, 0.0, 0});
     } else if (norm == "guides") {
       guide_lists.push_back(cur.need(key, eq));
     } else if (norm == "sheet") {
+      begin_ref_override();
       const std::string val = cur.need(key, eq);
       cli.spec.refs.push_back(val);
       cli.refs.sheets.push_back({val, 0.0, 0});
@@ -242,6 +273,10 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     } else if (norm == "cfg" || norm == "size" || norm == "seed" || norm == "width" || norm == "height" ||
                norm == "frames" || norm == "seconds" || norm == "crf" || norm == "pix-fmt" || norm == "model") {
       try {
+        if (norm == "frames") { if (!cli_has_seconds) cli.spec.seconds.reset(); cli_has_frames = true; }
+        else if (norm == "seconds") { if (!cli_has_frames) cli.spec.frames = 0; cli_has_seconds = true; }
+        else if (norm == "width" || norm == "height") { cli.spec.size.clear(); }
+        else if (norm == "model") { cli_has_model = true; }
         apply_spec_field(cli.spec, norm, cur.need(key, eq), SpecPolicy::local_fs);
       } catch (const std::exception& e) {
         usage(e.what());
@@ -258,7 +293,7 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     }
   }
   resolve_video_encode(cli.spec.video_encode, cli.spec.has_crf);
-  if (!cli.spec.model.empty() && !has_option_key(cli.spec.options, "checkpoint"))
+  if (!cli.spec.model.empty() && (cli_has_model || !has_option_key(cli.spec.options, "checkpoint")))
     cli.spec.options.push_back("checkpoint=" + cli.spec.model);
 
   for (const fs::path& list : guide_lists) {
@@ -277,6 +312,8 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   if (!cli.request.empty() && cli.output.empty()) usage("--request requires -o <latent.safetensors>");
   if (!cli.shots.empty() && !cli.batch_guides.empty()) usage("--shots cannot be combined with --guides");
   if (!cli.shots.empty() && !cli.request.empty()) usage("--shots cannot be combined with --request");
+  if (!cli.from.empty() && !cli.request.empty()) usage("--from cannot be combined with --request");
+  if (!cli.from.empty() && !cli.shots.empty()) usage("--from cannot be combined with --shots");
   if (cli.spec.frames > 0 && cli.spec.seconds) usage("--frames and --seconds cannot both be set");
   if (cli.spec.seed == 0) cli.spec.seed = random_seed();
   return cli;
