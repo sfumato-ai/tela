@@ -88,13 +88,18 @@ template <class... Params, class... Args>
 cudaError_t pdl_launch(void (*kernel)(Params...), dim3 grid, dim3 block, std::size_t smem_bytes,
                        cudaStream_t stream, bool enable_pdl, Args&&... args) {
 #if CUDART_VERSION >= 12040
+#ifndef TELA_W4A4_BUILDING_SHARED
+  const bool pdl_active = enable_pdl && !perf::state().pdl.force_off.load(std::memory_order_relaxed);
+#else
+  const bool pdl_active = enable_pdl;
+#endif
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = grid;
   cfg.blockDim = block;
   cfg.dynamicSmemBytes = smem_bytes;
   cfg.stream = stream;
   cudaLaunchAttribute attr[1]{};
-  if (enable_pdl) {
+  if (pdl_active) {
     attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = attr;
@@ -102,7 +107,7 @@ cudaError_t pdl_launch(void (*kernel)(Params...), dim3 grid, dim3 block, std::si
   }
   const cudaError_t err = cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
 #ifndef TELA_W4A4_BUILDING_SHARED
-  if (enable_pdl && err == cudaSuccess) perf::state().pdl.record_launch();
+  if (pdl_active && err == cudaSuccess) perf::state().pdl.record_launch();
 #endif
   return err;
 #else

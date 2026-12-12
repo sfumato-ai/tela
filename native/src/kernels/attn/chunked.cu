@@ -795,8 +795,9 @@ void launch_dense_scatter(const DenseCtx& ctx, const QkvChunkView& src, int star
   dispatch_dense_path(ctx.path, [&](auto tag) {
     constexpr Path P = decltype(tag)::value;
     auto run = [&](auto reuse_v_scale) {
+      constexpr Path P_inner = decltype(tag)::value;
       CUDA_CHECK(tela::kernels::pdl_launch(
-          dense_scatter_kernel<P, decltype(reuse_v_scale)::value, is_tail>, grid, dim3(warps * 32), 0, stream, pdl, src,
+          dense_scatter_kernel<P_inner, decltype(reuse_v_scale)::value, is_tail>, grid, dim3(warps * 32), 0, stream, pdl, src,
           is_tail ? nullptr : ctx.q_norm, is_tail ? nullptr : ctx.k_norm, is_tail ? nullptr : ctx.rope,
           is_tail ? 0.f : ctx.eps, start_row, count, ctx.rows, ctx.queries, ctx.heads, ctx.total_heads,
           ctx.head_offset, ctx.tiles, ctx.dense_inv, ctx.ops, ctx.v_bf16_tmp, ctx.v_peak_next));

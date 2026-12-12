@@ -505,8 +505,8 @@ void launch_signmag(const ExpertWeight& weight, const __nv_bfloat16* x, std::int
   TELA_CHECK(grid_y <= 65535u, std::string(tag) + ": signmag GEMM grid.y exceeds 65535");
   const dim3 grid(static_cast<unsigned>(grid_x), grid_y);
   auto run_cfg = [&](auto rsh_c) {
-    constexpr bool k_rsh = std::decay_t<decltype(rsh_c)>::value;
     dispatch_bool(tr == 32, [&](auto tr32_c) {
+      constexpr bool k_rsh = std::decay_t<decltype(rsh_c)>::value;
       constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 64;
       constexpr int k_smem = 2 * (k_tm * k_sm_bk + k_tn * k_sm_wstride);
       configure_smem<signmag_grouped_kernel<k_dir, k_tm, k_rsh>>(k_smem);

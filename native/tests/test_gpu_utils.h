@@ -123,6 +123,8 @@ struct DeviceBuf {
     else CUDA_CHECK(cudaMemsetAsync(ptr, value, bytes(), stream));
   }
   void zero(cudaStream_t stream = 0) { fill_byte(0, stream); }
+  void poison(std::uint8_t byte = 0xFF, cudaStream_t stream = 0) { fill_byte(int(byte), stream); }
+  void poison_nan(cudaStream_t stream = 0) { poison(0xFF, stream); }
   void upload(const T* src, std::size_t n, cudaStream_t stream = 0) { upload_vec(ptr, src, n, stream); }
   void upload(const std::vector<T>& host, cudaStream_t stream = 0) { upload_vec(ptr, host, stream); }
   std::vector<T> download(std::size_t n, cudaStream_t stream = 0) const { return download_vec<T>(ptr, n, stream); }
@@ -668,6 +670,63 @@ inline SwiGluQuantParity check_int4_swiglu_quantize(Rng& rng, tela::linear::Path
           count_diffs(download_vec<std::uint16_t>(c_ref.group_scale, s_elems), download_vec<std::uint16_t>(c_fus.group_scale, s_elems)),
           rel_l2(download_vec<__nv_bfloat16>(c_fus.lora_t, t_elems), download_vec<__nv_bfloat16>(c_ref.lora_t, t_elems), true),
           rel_l2(y_fus.download(), y_ref.download(), true)};
+}
+
+struct ScopedGraph {
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  ~ScopedGraph() noexcept {
+    if (exec) cudaGraphExecDestroy(exec);
+    if (graph) cudaGraphDestroy(graph);
+  }
+  ScopedGraph() = default;
+  ScopedGraph(const ScopedGraph&) = delete;
+  ScopedGraph& operator=(const ScopedGraph&) = delete;
+};
+
+template <class T, class CaptureFn, class PoisonFn>
+inline void verify_graph_capture_parity(cudaStream_t stream, CaptureFn&& fn, DeviceBuf<T>& out,
+                                        PoisonFn&& poison_scratch, const char* label = "graph_parity") {
+  out.poison_nan(stream);
+  poison_scratch();
+  fn();
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  const std::vector<T> eager_ref = out.download(stream);
+  for (const T& v : eager_ref) {
+    if constexpr (std::is_floating_point_v<T> || std::is_same_v<T, __nv_bfloat16> || std::is_same_v<T, __half>) {
+      check::require(std::isfinite(check::scalar_f64(v)), std::string(label) + ": non-finite eager output");
+    }
+  }
+  if (!eager_ref.empty()) {
+    const auto* raw = reinterpret_cast<const std::uint8_t*>(eager_ref.data());
+    const std::size_t n_bytes = eager_ref.size() * sizeof(T);
+    check::require(std::any_of(raw, raw + n_bytes, [](std::uint8_t b) { return b != 0xFFu; }),
+                   std::string(label) + ": eager output remained all-0xFF poison");
+  }
+
+  ScopedGraph g;
+  CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+  try {
+    fn();
+  } catch (...) {
+    cudaGraph_t aborted = nullptr;
+    (void)cudaStreamEndCapture(stream, &aborted);
+    if (aborted) cudaGraphDestroy(aborted);
+    throw;
+  }
+  CUDA_CHECK(cudaStreamEndCapture(stream, &g.graph));
+  CUDA_CHECK(cudaGraphInstantiate(&g.exec, g.graph, nullptr, nullptr, 0));
+
+  for (int replay = 0; replay < 2; ++replay) {
+    out.poison_nan(stream);
+    poison_scratch();
+    CUDA_CHECK(cudaGraphLaunch(g.exec, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const std::vector<T> graph_out = out.download(stream);
+    check::require(graph_out.size() == eager_ref.size(), std::string(label) + ": output size mismatch");
+    check::require(graph_out.empty() || std::memcmp(graph_out.data(), eager_ref.data(), graph_out.size() * sizeof(T)) == 0,
+                   std::string(label) + ": CUDA graph replay diverged from eager (replay " + std::to_string(replay) + ")");
+  }
 }
 
 }

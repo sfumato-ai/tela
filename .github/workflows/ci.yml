@@ -43,6 +43,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run perf_lint --strict
         run: python3 scripts/perf_lint.py --strict
+      - name: Run perf_lint self-test (MSVC nested lambda capture rules)
+        run: python3 scripts/test_perf_lint.py
       - name: Run style_scan --strict
         run: python3 scripts/style_scan.py . --include-tests --strict
       - name: Run style_scan self-test (empty scan surface fails closed)
@@ -72,11 +74,13 @@ jobs:
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
               sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-                g++-13 gcc-13 cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8 && break
+                g++-13 gcc-13 cuda-nvcc-12-8 cuda-cuobjdump-12-8 cuda-nvdisasm-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8 && break
             echo "apt attempt ${attempt} failed (Launchpad 503?), retrying in 15s..." >&2
             sleep 15
           done
           command -v g++-13 >/dev/null
+          /usr/local/cuda-12.8/bin/cuobjdump --version
+          /usr/local/cuda-12.8/bin/nvdisasm --version
           echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
           echo "CC=gcc-13" >> "$GITHUB_ENV"
           echo "CXX=g++-13" >> "$GITHUB_ENV"
@@ -117,6 +121,12 @@ jobs:
           set -euo pipefail
           cmake --build build --parallel
 
+      - name: Static SASS register spill check (sm_86)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_spills.py build --strict-hot
+
       - name: Run CPU tests (zero skips allowed)
         shell: bash
         run: |
@@ -154,11 +164,13 @@ jobs:
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
               sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-                g++-13 gcc-13 cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8 && break
+                g++-13 gcc-13 cuda-nvcc-12-8 cuda-cuobjdump-12-8 cuda-nvdisasm-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8 && break
             echo "apt attempt ${attempt} failed (Launchpad 503?), retrying in 15s..." >&2
             sleep 15
           done
           command -v g++-13 >/dev/null
+          /usr/local/cuda-12.8/bin/cuobjdump --version
+          /usr/local/cuda-12.8/bin/nvdisasm --version
           echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
           echo "CC=gcc-13" >> "$GITHUB_ENV"
           echo "CXX=g++-13" >> "$GITHUB_ENV"
@@ -243,11 +255,13 @@ jobs:
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
               sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-                g++-13 gcc-13 cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8 && break
+                g++-13 gcc-13 cuda-nvcc-12-8 cuda-cuobjdump-12-8 cuda-nvdisasm-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8 && break
             echo "apt attempt ${attempt} failed (Launchpad 503?), retrying in 15s..." >&2
             sleep 15
           done
           command -v g++-13 >/dev/null
+          /usr/local/cuda-12.8/bin/cuobjdump --version
+          /usr/local/cuda-12.8/bin/nvdisasm --version
           echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
           echo "CC=gcc-13" >> "$GITHUB_ENV"
           echo "CXX=g++-13" >> "$GITHUB_ENV"

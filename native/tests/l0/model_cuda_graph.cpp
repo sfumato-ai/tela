@@ -474,6 +474,10 @@ void verify_precision_parity(const gpu::Facts& facts, const char* label, linear:
   check::require(result_sha256(warm) == ref_sha, std::string(label) + ": warm graph SHA-256 mismatch");
   check::require(perf::state().quant_norm.seen && perf::state().attn_gate.seen && perf::state().mlp_gate.seen,
                  std::string(label) + ": warm graph replay must preserve fusion telemetry");
+  check::require((!linear::is_quantized(fmt) || !perf::state().quant_norm.warn_off) &&
+                     !perf::state().attn_gate.warn_off && !perf::state().mlp_gate.warn_off &&
+                     !perf::state().cuda_graph.warn_off,
+                 std::string(label) + ": unexpected warm fusion/graph warning: " + perf::state().format_warnings());
 
   const Request req_cfg2 = make_request(16, 1, 8, 8, 8, sigmas, 2.5f, 12);
   perf::state().reset();
