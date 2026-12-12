@@ -96,6 +96,9 @@ std::size_t usable_bytes(int device, std::size_t owned_bytes, std::size_t cap_by
   gpu::DeviceGuard scope(device);
   std::size_t free_bytes = 0, total_bytes = 0;
   CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+  if (is_unified_memory(device)) {
+    return usable_from_uma_free(free_bytes, total_bytes, os::host_mem_info(), owned_bytes, cap_bytes, fixed_bytes);
+  }
   std::size_t nvml_free_bytes = 0;
   const bool has_nvml_free = query_nvml_free_bytes(device, nvml_free_bytes);
   return usable_from_free(free_bytes, nvml_free_bytes, has_nvml_free, owned_bytes, cap_bytes, fixed_bytes);

@@ -181,6 +181,60 @@ void copy_nt_sse2(std::byte* d, const std::byte* s, std::size_t n) noexcept {
   // WC non-temporal stores are weakly ordered; sfence makes them visible to CUDA DMA.
   _mm_sfence();
 }
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+[[gnu::noinline]] void copy_nt_aarch64(std::byte* d, const std::byte* s, std::size_t n) noexcept {
+  const std::size_t head = (64u - static_cast<std::size_t>(reinterpret_cast<std::uintptr_t>(d) & 63u)) & 63u;
+  if (head > 0) {
+    std::memcpy(d, s, head);
+    d += head;
+    s += head;
+    n -= head;
+  }
+  while (n >= 128) {
+    asm volatile(
+        "ldp q0, q1, [%[src]]\n\t"
+        "ldp q2, q3, [%[src], #32]\n\t"
+        "ldp q4, q5, [%[src], #64]\n\t"
+        "ldp q6, q7, [%[src], #96]\n\t"
+        "stnp q0, q1, [%[dst]]\n\t"
+        "stnp q2, q3, [%[dst], #32]\n\t"
+        "stnp q4, q5, [%[dst], #64]\n\t"
+        "stnp q6, q7, [%[dst], #96]\n\t"
+        :
+        : [dst] "r"(d), [src] "r"(s)
+        : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "memory");
+    d += 128;
+    s += 128;
+    n -= 128;
+  }
+  while (n >= 64) {
+    asm volatile(
+        "ldp q0, q1, [%[src]]\n\t"
+        "ldp q2, q3, [%[src], #32]\n\t"
+        "stnp q0, q1, [%[dst]]\n\t"
+        "stnp q2, q3, [%[dst], #32]\n\t"
+        :
+        : [dst] "r"(d), [src] "r"(s)
+        : "v0", "v1", "v2", "v3", "memory");
+    d += 64;
+    s += 64;
+    n -= 64;
+  }
+  while (n >= 16) {
+    std::uint64_t lo, hi;
+    asm volatile(
+        "ldp %[lo], %[hi], [%[src]]\n\t"
+        "stnp %[lo], %[hi], [%[dst]]\n\t"
+        : [lo] "=&r"(lo), [hi] "=&r"(hi)
+        : [dst] "r"(d), [src] "r"(s)
+        : "memory");
+    d += 16;
+    s += 16;
+    n -= 16;
+  }
+  if (n > 0) std::memcpy(d, s, n);
+  asm volatile("dmb oshst" ::: "memory");
+}
 #endif
 
 std::optional<std::size_t> read_cgroup_u64(const fs::path& path) noexcept {
@@ -517,6 +571,8 @@ void copy_stream(void* dst, const void* src, std::size_t bytes) noexcept {
   const auto* s = static_cast<const std::byte*>(src);
   if (has_avx2) copy_nt_avx2(d, s, bytes);
   else copy_nt_sse2(d, s, bytes);
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+  copy_nt_aarch64(static_cast<std::byte*>(dst), static_cast<const std::byte*>(src), bytes);
 #else
   std::memcpy(dst, src, bytes);
 #endif

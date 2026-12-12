@@ -81,46 +81,22 @@ struct PvFp8 {
     float sum[2] = {0.f, 0.f};
     uint32_t pa0[4], pa1[4];
     pack_half(t, 0, qs, ref0, ref1, pa0, sum);
-
-    const uint32_t v_lo = v + swizzle64(lane & 7, (lane >> 3) & 1);
-    const uint32_t v_hi = v_lo ^ 32u;
-    uint32_t b[2][2];
-    ldsm2(b[0], v_lo);
-#pragma unroll
-    for (int nt = 0; nt < 16; ++nt) {
-      const int cur = nt & 1;
-      if (nt + 1 < 16) ldsm2(b[cur ^ 1], v_lo + uint32_t((nt + 1) * 8 * tile));
-      else ldsm2(b[cur ^ 1], v_hi);
-      mma_e4m3_f16(o16[nt], pa0, b[cur][0], b[cur][1]);
-      if (nt < 8 && (nt & 1) == 0) {
-        const int j = nt >> 1;
-        const float v0 = ex2(fmaf(t[4 + j][0], qs[0], ref0));
-        const float v1 = ex2(fmaf(t[4 + j][1], qs[0], ref0));
-        sum[0] += v0 + v1;
-        const uint32_t p0 = uint32_t(pack_e4m3x2(v0, v1));
-        if (j == 0) pa1[0] = p0;
-        else if (j == 1) pa1[0] |= p0 << 16;
-        else if (j == 2) pa1[2] = p0;
-        else pa1[2] |= p0 << 16;
-      } else if (nt < 8) {
-        const int j = nt >> 1;
-        const float v2 = ex2(fmaf(t[4 + j][2], qs[1], ref1));
-        const float v3 = ex2(fmaf(t[4 + j][3], qs[1], ref1));
-        sum[1] += v2 + v3;
-        const uint32_t p1 = uint32_t(pack_e4m3x2(v2, v3));
-        if (j == 0) pa1[1] = p1;
-        else if (j == 1) pa1[1] |= p1 << 16;
-        else if (j == 2) pa1[3] = p1;
-        else pa1[3] |= p1 << 16;
-      }
-    }
+    pack_half(t, 4, qs, ref0, ref1, pa1, sum);
     l[0] += sum[0];
     l[1] += sum[1];
+
+    const uint32_t v0 = v + swizzle64(lane & 7, lane >> 3);
+    uint32_t b0[4], b1[4];
+    ldsm4(b0, v0);
 #pragma unroll
-    for (int nt = 0; nt < 16; ++nt) {
-      const int cur = nt & 1;
-      if (nt + 1 < 16) ldsm2(b[cur ^ 1], v_hi + uint32_t((nt + 1) * 8 * tile));
-      mma_e4m3_f16(o16[nt], pa1, b[cur][0], b[cur][1]);
+    for (int np = 0; np < 8; ++np) {
+      const int nt0 = 2 * np, nt1 = nt0 + 1;
+      ldsm4(b1, v0 + uint32_t(nt1 * 8 * tile));
+      mma_e4m3_f16(o16[nt0], pa0, b0[0], b0[1]);
+      mma_e4m3_f16(o16[nt1], pa0, b1[0], b1[1]);
+      mma_e4m3_f16(o16[nt0], pa1, b0[2], b0[3]);
+      if (np + 1 < 8) ldsm4(b0, v0 + uint32_t((nt0 + 2) * 8 * tile));
+      mma_e4m3_f16(o16[nt1], pa1, b1[2], b1[3]);
     }
   }
 
@@ -514,27 +490,17 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
       o16[nt][0] = o16[nt][1] = 0u;
     }
     int slot = 0, next = stages - 1;
-    (void)slot;
-    (void)next;
     for (int j = 0; j < p.tiles; ++j) {
-      const int cur_slot = (stages == 2) ? (j & 1) : slot;
-      const int nxt_slot = (stages == 2) ? (cur_slot ^ 1) : next;
       cp_wait<stages - 2>();
       __syncthreads();
-      if (j + stages - 1 < p.tiles) issue(nxt_slot);
+      if (j + stages - 1 < p.tiles) issue(next);
       cp_commit();
-      if constexpr (stages != 2) {
-        slot = slot + 1 == stages ? 0 : slot + 1;
-        next = next + 1 == stages ? 0 : next + 1;
-      }
-      const uint32_t kt = base + cur_slot * S::stage;
-      const float2* ks = reinterpret_cast<const float2*>(smem + S::scales + cur_slot * S::per_stage);
+      next = next + 1 == stages ? 0 : next + 1;
+      const uint32_t kt = base + slot * S::stage;
+      const float2* ks = reinterpret_cast<const float2*>(smem + S::scales + slot * S::per_stage);
+      slot = slot + 1 == stages ? 0 : slot + 1;
       float t[8][4], top[2];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-      scores_and_scale<stages != 2>(kt, ks, qa, lane, t, top);
-#else
       scores_and_scale<true>(kt, ks, qa, lane, t, top);
-#endif
       reduce_top(top, qs);
       const bool active = __any_sync(0xffffffffu, ((live_q & 1u) && top[0] > m[0] + p.pv_tau) ||
                                                   ((live_q & 2u) && top[1] > m[1] + p.pv_tau));
@@ -626,7 +592,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
 template <class Pv, int warps, int stages>
 void launch(const Params& p, cudaStream_t stream) {
   constexpr int bytes = Smem<Pv, stages>::bytes;
-  configure_smem<attend_dense<Pv, warps, stages>>(bytes);
+  configure_smem<attend_dense<Pv, warps, stages>, true>(bytes);
   const dim3 grid((p.rows + warps * 16 - 1) / (warps * 16), p.heads);
   attend_dense<Pv, warps, stages><<<grid, warps * 32, bytes, stream>>>(p);
   CUDA_CHECK(cudaGetLastError());

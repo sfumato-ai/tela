@@ -22,6 +22,11 @@ __host__ __device__ constexpr int slot_fp4(int k) {
   return (((k >> 5) << 2) | ((k >> 1) & 3)) * 8 + (((k >> 3) & 3) << 1) + (k & 1);
 }
 
+// Pairs rows (r, r+8) inside each 16-row group for bank-conflict-free LDS.64/LDS.128 scale loads.
+__host__ __device__ constexpr int sf_pair_idx(int idx) {
+  return (idx & ~15) | ((idx & 7) << 1) | ((idx >> 3) & 1);
+}
+
 // XOR swizzle of 16-byte chunks for 32-byte rows (2 chunks/row; 4 rows span 128B).
 __device__ __forceinline__ std::uint32_t swizzle32(int r, int c) {
   return static_cast<std::uint32_t>(r * 32 + ((c ^ ((r >> 2) & 1)) << 4));
@@ -108,6 +113,29 @@ __device__ __forceinline__ float rcp_approx(float x) {
   return y;
 }
 
+__device__ __forceinline__ std::uint16_t encode_ue4m3x2_nonneg(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  const float clo = lo > 0.f ? lo : 0.f;
+  const float chi = hi > 0.f ? hi : 0.f;
+  std::uint16_t out;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(out) : "f"(chi), "f"(clo));
+  return static_cast<std::uint16_t>(out & 0x7F7Fu);
+#else
+  return static_cast<std::uint16_t>(encode_ue4m3(lo)) | (static_cast<std::uint16_t>(encode_ue4m3(hi)) << 8);
+#endif
+}
+
+__device__ __forceinline__ float2 decode_ue4m3x2(std::uint16_t packed) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  std::uint32_t h2;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(packed));
+  return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+#else
+  return make_float2(decode_ue4m3(static_cast<std::uint8_t>(packed & 0xFFu)),
+                     decode_ue4m3(static_cast<std::uint8_t>(packed >> 8)));
+#endif
+}
+
 __device__ __forceinline__ void decode_e2m1x4(std::uint16_t w, float (&out)[4]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
   std::uint32_t h0, h1;
@@ -155,14 +183,16 @@ __device__ __forceinline__ std::uint16_t quantize_row_128(const float (&x)[4], f
   bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 1));
   bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 2));
   const float inv_s2 = s2 > 0.f ? rcp_approx(s2) : 0.f;
-  const std::uint8_t sf6 = encode_ue4m3(bmax * (inv_s2 * (1.f / 6.0f)));
-  const std::uint8_t sf4 = encode_ue4m3(bmax * (inv_s2 * (1.f / 4.0f)));
-  const float eff6 = decode_ue4m3(sf6) * s2;
+  const std::uint16_t sf64 = encode_ue4m3x2_nonneg(bmax * (inv_s2 * (1.f / 6.0f)), bmax * (inv_s2 * (1.f / 4.0f)));
+  const std::uint8_t sf6 = static_cast<std::uint8_t>(sf64 & 0xFFu);
+  const std::uint8_t sf4 = static_cast<std::uint8_t>(sf64 >> 8);
+  const float2 dec64 = decode_ue4m3x2(sf64);
+  const float eff6 = dec64.x * s2;
   const float inv6 = eff6 > 0.f ? rcp_approx(eff6) : 0.f;
   std::uint16_t q_best = pack_e2m1x4(x[0] * inv6, x[1] * inv6, x[2] * inv6, x[3] * inv6);
   std::uint8_t sf_best = sf6;
   if (sf4 != sf6) {
-    const float eff4 = decode_ue4m3(sf4) * s2;
+    const float eff4 = dec64.y * s2;
     const float inv4 = eff4 > 0.f ? rcp_approx(eff4) : 0.f;
     const std::uint16_t q4 = pack_e2m1x4(x[0] * inv4, x[1] * inv4, x[2] * inv4, x[3] * inv4);
     float d6[4], d4[4];
@@ -210,32 +240,68 @@ __device__ __forceinline__ void store_row_64(std::uint8_t* dst, std::uint16_t q4
   }
 }
 
-__device__ __forceinline__ void accumulate_pv_fp4(const std::uint32_t (&a)[4], std::uint32_t (&vb)[2][4],
-                                                  std::uint32_t v_base, std::uint32_t v_off0,
-                                                  const std::uint32_t* vsf, std::uint8_t sf0_lo, std::uint8_t sf0_hi,
-                                                  std::uint8_t sf1_lo, std::uint8_t sf1_hi, int lane,
-                                                  float (&o)[16][4]) {
-  const int t4 = lane & 3;
-  const std::uint32_t my_lo = (t4 & 1) ? std::uint32_t(sf1_lo) : std::uint32_t(sf0_lo);
-  const std::uint32_t my_hi = (t4 & 1) ? std::uint32_t(sf1_hi) : std::uint32_t(sf0_hi);
-  const std::uint32_t ot_lo = __shfl_xor_sync(0xffffffffu, my_lo, 2);
-  const std::uint32_t ot_hi = __shfl_xor_sync(0xffffffffu, my_hi, 2);
-  const std::uint32_t b0 = (t4 & 2) ? ot_lo : my_lo;
-  const std::uint32_t b1 = (t4 & 2) ? my_lo : ot_lo;
-  const std::uint32_t b2 = (t4 & 2) ? ot_hi : my_hi;
-  const std::uint32_t b3 = (t4 & 2) ? my_hi : ot_hi;
-  const std::uint32_t sfa_p = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-
+__device__ __forceinline__ void scores_nvfp4(std::uint32_t kt, std::uint32_t ks_smem, const std::uint32_t (&qa)[2][4],
+                                             const std::uint32_t (&sfa)[2], int lane, float (&t)[8][4]) {
   const int sfb_l = sf_b_row(lane);
+  std::uint32_t ks_addr = ks_smem + std::uint32_t(sfb_l * 16);
+  const std::uint32_t k_off0 = ptx::swizzle64((lane & 7) + ((lane & 16) >> 1), (lane >> 3) & 1);
+  std::uint32_t kb0[4], kb1[4];
+  std::uint32_t sfb0_0, sfb0_1, sfb1_0, sfb1_1;
+  ptx::ldsm4(kb0, kt + k_off0);
+  ptx::ldsm4(kb1, kt + (k_off0 ^ 32u));
+  asm("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
+      : "=r"(sfb0_0), "=r"(sfb0_1), "=r"(sfb1_0), "=r"(sfb1_1)
+      : "r"(ks_addr));
+#pragma unroll
+  for (int ni2 = 0; ni2 < 4; ++ni2) {
+    const int n0 = 2 * ni2, n1 = n0 + 1;
+    t[n0][0] = t[n0][1] = t[n0][2] = t[n0][3] = 0.f;
+    t[n1][0] = t[n1][1] = t[n1][2] = t[n1][3] = 0.f;
+    mma_nvfp4(t[n0], qa[0], kb0[0], kb0[1], sfa[0], sfb0_0);
+    mma_nvfp4(t[n1], qa[0], kb0[2], kb0[3], sfa[0], sfb1_0);
+    mma_nvfp4(t[n0], qa[1], kb1[0], kb1[1], sfa[1], sfb0_1);
+    mma_nvfp4(t[n1], qa[1], kb1[2], kb1[3], sfa[1], sfb1_1);
+    if (ni2 + 1 < 4) {
+      const std::uint32_t nxt = k_off0 + std::uint32_t((ni2 + 1) * 16 * k_row_bytes);
+      // Zero-stall dependency on ready kb0[0] stops ptxas hoisting all 4 ni2 LDS.128 scale loads (0 spills).
+      asm volatile("" : "+r"(ks_addr) : "r"(kb0[0]));
+      ptx::ldsm4(kb0, kt + nxt);
+      ptx::ldsm4(kb1, kt + (nxt ^ 32u));
+      asm("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
+          : "=r"(sfb0_0), "=r"(sfb0_1), "=r"(sfb1_0), "=r"(sfb1_1)
+          : "r"(ks_addr + std::uint32_t((ni2 + 1) * 128)));
+    }
+  }
+}
+
+__device__ __forceinline__ void accumulate_pv_fp4(const std::uint32_t (&a)[4], std::uint32_t (&vb)[2][4],
+                                                  std::uint32_t v_base, std::uint32_t v_off0, std::uint32_t vsf_smem,
+                                                  std::uint32_t sfa_p, int lane, float (&o)[16][4]) {
+  const int sfb_l = sf_b_row(lane);
+  std::uint32_t vsf_addr = vsf_smem + std::uint32_t(sfb_l * 8);
+  std::uint32_t sfb[2][2];
+  asm("ld.shared.v2.u32 {%0, %1}, [%2];" : "=r"(sfb[0][0]), "=r"(sfb[0][1]) : "r"(vsf_addr));
 #pragma unroll
   for (int ni2 = 0; ni2 < 8; ++ni2) {
     const int cur = ni2 & 1;
-    if (ni2 + 1 < 8) ptx::ldsm4(vb[cur ^ 1], v_base + v_off0 + std::uint32_t((ni2 + 1) * 16 * k_vt_row_bytes));
-    const std::uint32_t sfb0 = vsf[ni2 * 16 + sfb_l];
-    const std::uint32_t sfb1 = vsf[ni2 * 16 + 8 + sfb_l];
-    mma_nvfp4(o[2 * ni2], a, vb[cur][0], vb[cur][1], sfa_p, sfb0);
-    mma_nvfp4(o[2 * ni2 + 1], a, vb[cur][2], vb[cur][3], sfa_p, sfb1);
+    if (ni2 + 1 < 8) {
+      // Zero-stall dependency on ready vb[cur][0] stops ptxas hoisting all 8 ni2 LDS.64 scale loads (0 spills).
+      asm volatile("" : "+r"(vsf_addr) : "r"(vb[cur][0]));
+      ptx::ldsm4(vb[cur ^ 1], v_base + v_off0 + std::uint32_t((ni2 + 1) * 16 * k_vt_row_bytes));
+      asm("ld.shared.v2.u32 {%0, %1}, [%2];"
+          : "=r"(sfb[cur ^ 1][0]), "=r"(sfb[cur ^ 1][1])
+          : "r"(vsf_addr + std::uint32_t((ni2 + 1) * 64)));
+    }
+    mma_nvfp4(o[2 * ni2], a, vb[cur][0], vb[cur][1], sfa_p, sfb[cur][0]);
+    mma_nvfp4(o[2 * ni2 + 1], a, vb[cur][2], vb[cur][3], sfa_p, sfb[cur][1]);
   }
+}
+
+__device__ __forceinline__ std::uint32_t pack_sfa_p(std::uint16_t sf0_p, std::uint16_t sf1_p, int lane) {
+  const int t4 = lane & 3;
+  const std::uint32_t my_sf = (t4 & 1) ? std::uint32_t(sf1_p) : std::uint32_t(sf0_p);
+  const std::uint32_t ot_sf = __shfl_xor_sync(0xffffffffu, my_sf, 2);
+  return (t4 & 2) ? __byte_perm(ot_sf, my_sf, 0x5140u) : __byte_perm(my_sf, ot_sf, 0x5140u);
 }
 
 __device__ __forceinline__ void unpack_row_128(const std::uint8_t* codes, std::uint32_t sf0, std::uint32_t sf1,

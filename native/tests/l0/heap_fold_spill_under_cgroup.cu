@@ -415,6 +415,8 @@ void run_test() {
   std::error_code ec;
   fs::remove_all(spill_root, ec);
 
+  test_vram_usable_bytes_l0();
+
   struct BudgetGuard {
     ~BudgetGuard() noexcept { os::clear_host_ram_budget_bytes(); }
   } budget_guard;
@@ -429,7 +431,6 @@ void run_test() {
     test_async_ring_with_spilled_ranges(spill_root, stream);
     test_unaligned_upload_streamed_both_modes(spill_root, stream);
     test_heap_spill_and_shadow_telemetry_park_restore_park(spill_root, stream);
-    test_vram_usable_bytes_l0();
   }
 
   fs::remove_all(spill_root, ec);

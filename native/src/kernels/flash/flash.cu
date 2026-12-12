@@ -356,6 +356,139 @@ constexpr int smem_bytes_for =
 template <int D, int warps>
 constexpr int min_ctas_for = (D == 64) ? 2 : ((D == 72 && warps == 8) ? 1 : (warps == 4 ? 2 : 1));
 
+template <class T>
+__device__ __forceinline__ void prep_smem_pair_d64(unsigned char* tile_base, int r0, int r1, int g0, int g1,
+                                                   bool v0, bool v1, Norm norm, float eps, const float2* rope,
+                                                   int rope_pairs, int hp, int partner, int pair0, int lane) {
+  using Tr = Traits<T>;
+  using Vec2 = typename Tr::Vec2;
+  const uint32_t lane_c = lane >> 2;
+  const uint32_t lane_sub = uint32_t((lane & 3) * 4);
+  Vec2* s0 = reinterpret_cast<Vec2*>(tile_base + swizzle_xor8(r0, lane_c, k_row_bytes<64>) + lane_sub);
+  Vec2* s1 = reinterpret_cast<Vec2*>(tile_base + swizzle_xor8(r1, lane_c, k_row_bytes<64>) + lane_sub);
+
+  float2 c00{}, c01{}, c10{}, c11{};
+  if (hp > 0 && lane < 2 * hp) {
+    if (v0) {
+      const std::size_t o0 = std::size_t(g0) * rope_pairs + pair0;
+      c00 = __ldg(rope + o0);
+      c01 = __ldg(rope + o0 + 1);
+    }
+    if (v1) {
+      const std::size_t o1 = std::size_t(g1) * rope_pairs + pair0;
+      c10 = __ldg(rope + o1);
+      c11 = __ldg(rope + o1 + 1);
+    }
+  }
+
+  float x00 = 0.f, x01 = 0.f, x10 = 0.f, x11 = 0.f;
+  if (v0) {
+    const float2 f0 = Tr::to_f2(*s0);
+    x00 = f0.x;
+    x01 = f0.y;
+  }
+  if (v1) {
+    const float2 f1 = Tr::to_f2(*s1);
+    x10 = f1.x;
+    x11 = f1.y;
+  }
+  if (norm == Norm::rms) {
+    float ss0 = x00 * x00 + x01 * x01;
+    float ss1 = x10 * x10 + x11 * x11;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      ss0 += __shfl_xor_sync(0xffffffffu, ss0, off);
+      ss1 += __shfl_xor_sync(0xffffffffu, ss1, off);
+    }
+    const float inv0 = rsqrtf(ss0 * (1.f / 64.f) + eps);
+    const float inv1 = rsqrtf(ss1 * (1.f / 64.f) + eps);
+    x00 *= inv0;
+    x01 *= inv0;
+    x10 *= inv1;
+    x11 *= inv1;
+  }
+  if (hp > 0) {
+    const float p00 = __shfl_sync(0xffffffffu, x00, partner);
+    const float p01 = __shfl_sync(0xffffffffu, x01, partner);
+    const float p10 = __shfl_sync(0xffffffffu, x10, partner);
+    const float p11 = __shfl_sync(0xffffffffu, x11, partner);
+    if (lane < hp) {
+      x00 = fmaf(x00, c00.x, -(p00 * c00.y));
+      x01 = fmaf(x01, c01.x, -(p01 * c01.y));
+      x10 = fmaf(x10, c10.x, -(p10 * c10.y));
+      x11 = fmaf(x11, c11.x, -(p11 * c11.y));
+    } else if (lane < 2 * hp) {
+      x00 = fmaf(p00, c00.y, x00 * c00.x);
+      x01 = fmaf(p01, c01.y, x01 * c01.x);
+      x10 = fmaf(p10, c10.y, x10 * c10.x);
+      x11 = fmaf(p11, c11.y, x11 * c11.x);
+    }
+  }
+  if (v0) *s0 = Tr::from_f2(x00, x01);
+  if (v1) *s1 = Tr::from_f2(x10, x11);
+}
+
+template <int Br, int warps>
+__device__ __forceinline__ void resolve_segment(const Args& a, int tile_idx, int tid, int warp, int lane,
+                                                int (&seg_info)[4], int (&warp_totals)[warps], int& seg_begin,
+                                                int& seg_end, int& q_local0) {
+  constexpr int threads = warps * 32;
+  if (a.segments == nullptr || a.segment_count <= 1) {
+    seg_begin = 0;
+    seg_end = a.rows;
+    q_local0 = tile_idx * Br;
+    return;
+  }
+  if (tid == 0) {
+    seg_info[0] = 0;
+    seg_info[1] = 0;
+    seg_info[2] = -1;
+  }
+  __syncthreads();
+  int acc = 0;
+  for (int base_s = 0; base_s < a.segment_count; base_s += threads) {
+    const int s = base_s + tid;
+    int b = 0, e = 0, nt = 0;
+    if (s < a.segment_count) {
+      b = a.segments[s];
+      e = a.segments[s + 1];
+      nt = (e - b + Br - 1) / Br;
+    }
+    int scan = nt;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const int v = __shfl_up_sync(0xffffffffu, scan, off);
+      if (lane >= off) scan += v;
+    }
+    if (lane == 31) warp_totals[warp] = scan;
+    __syncthreads();
+    if (warp == 0) {
+      int wt = (lane < warps) ? warp_totals[lane] : 0;
+#pragma unroll
+      for (int off = 1; off < warps; off <<= 1) {
+        const int v = __shfl_up_sync(0xffffffffu, wt, off);
+        if (lane >= off) wt += v;
+      }
+      if (lane < warps) warp_totals[lane] = wt;
+    }
+    __syncthreads();
+    const int w_prefix = (warp > 0) ? warp_totals[warp - 1] : 0;
+    const int end_tile = acc + w_prefix + scan;
+    const int beg_tile = end_tile - nt;
+    if (s < a.segment_count && tile_idx >= beg_tile && tile_idx < end_tile) {
+      seg_info[0] = b;
+      seg_info[1] = e;
+      seg_info[2] = (tile_idx - beg_tile) * Br;
+    }
+    acc += warp_totals[warps - 1];
+    __syncthreads();
+    if (tile_idx < acc) break;
+  }
+  seg_begin = seg_info[0];
+  seg_end = seg_info[1];
+  q_local0 = seg_info[2];
+}
+
 template <int D, int warps, bool is_causal, class T>
 __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_kernel(Args a, int max_tiles) {
   using Tr = Traits<T>;
@@ -375,6 +508,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
 
   extern __shared__ __align__(128) unsigned char smem[];
   __shared__ int seg_info[4];
+  __shared__ int warp_totals[warps];
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -386,33 +520,8 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   const int tile_idx = is_causal ? (max_tiles - 1 - int(blockIdx.x)) : int(blockIdx.x);
 
   int seg_begin = 0, seg_end = a.rows, q_local0 = tile_idx * Br;
-  if (a.segments != nullptr && a.segment_count > 1) {
-    if (tid == 0) {
-      int acc = 0, sb = 0, se = 0, ql = -1;
-      for (int s = 0; s < a.segment_count; ++s) {
-        const int b = a.segments[s];
-        const int e = a.segments[s + 1];
-        const int nt = (e - b + Br - 1) / Br;
-        if (tile_idx < acc + nt) {
-          sb = b;
-          se = e;
-          ql = (tile_idx - acc) * Br;
-          break;
-        }
-        acc += nt;
-      }
-      seg_info[0] = sb;
-      seg_info[1] = se;
-      seg_info[2] = ql;
-    }
-    __syncthreads();
-    seg_begin = seg_info[0];
-    seg_end = seg_info[1];
-    q_local0 = seg_info[2];
-    if (q_local0 < 0) return;
-  } else {
-    if (q_local0 >= seg_end) return;
-  }
+  resolve_segment<Br, warps>(a, tile_idx, tid, warp, lane, seg_info, warp_totals, seg_begin, seg_end, q_local0);
+  if (q_local0 < 0 || q_local0 >= seg_end - seg_begin) return;
 
   const int seg_len = seg_end - seg_begin;
   const uint32_t base = to_smem(smem);
@@ -637,6 +746,193 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   }
 }
 
+template <int warps, bool is_causal, class T>
+__global__ void __launch_bounds__(warps * 32, 2) attend_fused_d64_kernel(Args a, int max_tiles) {
+  using Tr = Traits<T>;
+  using Vec2 = typename Tr::Vec2;
+  constexpr int D = 64;
+  constexpr int threads = warps * 32;
+  constexpr int Br = warps * 16;
+  constexpr int chunks = D / 8;
+  constexpr int tile_bytes = k_tile * k_row_bytes<D>;
+  constexpr int stage_bytes = 2 * tile_bytes;
+  constexpr int stages = 3;
+  const float scale_log2 = (1.f / 8.f) * log2_e;
+
+  extern __shared__ __align__(128) unsigned char smem[];
+  __shared__ int seg_info[4];
+  __shared__ int warp_totals[warps];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+  const int h = int(blockIdx.y);
+  const int kv_h = h / (a.q_heads / a.kv_heads);
+  const int tile_idx = is_causal ? (max_tiles - 1 - int(blockIdx.x)) : int(blockIdx.x);
+
+  int seg_begin = 0, seg_end = a.rows, q_local0 = tile_idx * Br;
+  resolve_segment<Br, warps>(a, tile_idx, tid, warp, lane, seg_info, warp_totals, seg_begin, seg_end, q_local0);
+  const int seg_len = seg_end - seg_begin;
+  if (q_local0 < 0 || q_local0 >= seg_len) return;
+
+  const uint32_t base = to_smem(smem);
+  const uint32_t q_slot_u32 = base + uint32_t(2 * stage_bytes);
+  unsigned char* q_slot_ptr = smem + 2 * stage_bytes;
+  const int kv_len = (a.segments != nullptr && a.segment_count > 1) ? seg_len : a.kv_rows;
+  const T* q_seg = reinterpret_cast<const T*>(a.q) + std::size_t(seg_begin) * a.row_stride + std::size_t(h) * a.head_stride;
+  const T* sk_base = reinterpret_cast<const T*>(a.k) + std::size_t(seg_begin) * a.kv_row_stride + std::size_t(kv_h) * a.kv_head_stride;
+  const T* sv_base = reinterpret_cast<const T*>(a.v) + std::size_t(seg_begin) * a.kv_row_stride + std::size_t(kv_h) * a.kv_head_stride;
+  const int max_seg_k = is_causal ? min(kv_len, q_local0 + Br) : kv_len;
+  const int total_tiles = (max_seg_k + k_tile - 1) / k_tile;
+  const bool warp_active = (q_local0 + warp * 16 < seg_len);
+
+  {
+    constexpr int q_chunks = Br * chunks;
+    const bool full_rows = (q_local0 + Br <= seg_len);
+    const T* qtile = q_seg + std::size_t(q_local0) * a.row_stride;
+#pragma unroll
+    for (int idx = tid; idx < q_chunks; idx += threads) {
+      const int r = idx / chunks;
+      const int c = idx - r * chunks;
+      const bool valid = full_rows || (q_local0 + r < seg_len);
+      const T* src = valid ? (qtile + std::size_t(r) * a.row_stride + c * 8) : q_seg;
+      cp_async16_z(q_slot_u32 + swizzle<D>(r, c), src, valid ? 16 : 0);
+    }
+    cp_commit();
+  }
+
+  constexpr int kv_chunks = k_tile * chunks;
+  auto issue_kv = [&](int t, int slot) {
+    const int k0 = t * k_tile;
+    const bool full_rows = (k0 + k_tile <= kv_len);
+    const T* ktile = sk_base + std::size_t(k0) * a.kv_row_stride;
+    const T* vtile = sv_base + std::size_t(k0) * a.kv_row_stride;
+    const uint32_t kslot = base + uint32_t(slot * stage_bytes);
+    const uint32_t vslot = kslot + tile_bytes;
+    static_assert(kv_chunks % threads == 0);
+#pragma unroll
+    for (int st = 0; st < kv_chunks / threads; ++st) {
+      const int idx = tid + st * threads;
+      const int r = idx / chunks;
+      const int c = idx - r * chunks;
+      const bool valid = full_rows || (k0 + r < kv_len);
+      const uint32_t sw = swizzle<D>(r, c);
+      cp_async16_z(kslot + sw, valid ? (ktile + std::size_t(r) * a.kv_row_stride + c * 8) : sk_base, valid ? 16 : 0);
+      cp_async16_z(vslot + sw, valid ? (vtile + std::size_t(r) * a.kv_row_stride + c * 8) : sv_base, valid ? 16 : 0);
+    }
+  };
+
+#pragma unroll
+  for (int st = 0; st < stages - 1; ++st) {
+    if (st < total_tiles) issue_kv(st, st);
+    cp_commit();
+  }
+
+  cp_wait<stages - 1>();
+  __syncthreads();
+
+  const int hp = (a.rope != nullptr && a.rope_pairs > 0) ? (a.rope_pairs >> 1) : 0;
+  const int partner = (lane < hp) ? (lane + hp) : ((lane < 2 * hp) ? (lane - hp) : lane);
+  const int pair0 = (lane < hp ? lane : (lane - hp)) * 2;
+  uint32_t qa[4][4];
+  if (warp_active) {
+#pragma unroll 1
+    for (int i = 0; i < 16; i += 2) {
+      const int r0 = warp * 16 + i;
+      const int q0 = q_local0 + r0;
+      prep_smem_pair_d64<T>(q_slot_ptr, r0, r0 + 1, seg_begin + q0, seg_begin + q0 + 1, q0 < seg_len,
+                            q0 + 1 < seg_len, a.norm, a.eps, a.rope, a.rope_pairs, hp, partner, pair0, lane);
+    }
+    __syncwarp();
+    const int row_in_16 = ((lane >> 3) & 1) * 8 + (lane & 7);
+    const int half = lane >> 4;
+#pragma unroll
+    for (int kc = 0; kc < 4; ++kc) ldsm4(qa[kc], q_slot_u32 + swizzle<D>(warp * 16 + row_in_16, 2 * kc + half));
+  }
+
+  float o[8][4];
+#pragma unroll
+  for (int nt = 0; nt < 8; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.f;
+  float m[2] = {-3e38f, -3e38f}, l[2] = {0.f, 0.f};
+
+  int slot = 0, next_slot = stages - 1;
+  for (int t = 0; t < total_tiles; ++t) {
+    const int k0 = t * k_tile;
+    cp_wait<stages - 2>();
+    __syncthreads();
+    if (t + stages - 1 < total_tiles) issue_kv(t + stages - 1, next_slot);
+    cp_commit();
+    next_slot = (next_slot + 1 == stages) ? 0 : (next_slot + 1);
+
+#pragma unroll 1
+    for (int i = 0; i < k_tile / warps; i += 2) {
+      const int r0 = warp * (k_tile / warps) + i;
+      const int kr0 = k0 + r0;
+      prep_smem_pair_d64<T>(smem + std::size_t(slot) * stage_bytes, r0, r0 + 1, seg_begin + kr0, seg_begin + kr0 + 1,
+                            kr0 < kv_len, kr0 + 1 < kv_len, a.norm, a.eps, a.rope, a.rope_pairs, hp, partner, pair0,
+                            lane);
+    }
+    __syncthreads();
+
+    if (warp_active) {
+      const uint32_t cbase = base + uint32_t(slot * stage_bytes);
+      float s[8][4];
+      compute_qk<D, 4, T>(cbase, qa, (lane >> 4) * 8 + (lane & 7), (lane >> 3) & 1, s);
+      if constexpr (is_causal) {
+        if (k0 + k_tile - 1 > q_local0 || k0 + k_tile > kv_len) {
+          const int q_row_0 = q_local0 + warp * 16 + gid;
+          const int q_row_1 = q_row_0 + 8;
+#pragma unroll
+          for (int nt = 0; nt < 8; ++nt) {
+            const int c0 = k0 + nt * 8 + 2 * t4;
+            const int c1 = c0 + 1;
+            if (c0 > q_row_0 || c0 >= kv_len) s[nt][0] = -INFINITY;
+            if (c1 > q_row_0 || c1 >= kv_len) s[nt][1] = -INFINITY;
+            if (c0 > q_row_1 || c0 >= kv_len) s[nt][2] = -INFINITY;
+            if (c1 > q_row_1 || c1 >= kv_len) s[nt][3] = -INFINITY;
+          }
+        }
+      } else if (k0 + k_tile > kv_len) {
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+          const int c0 = k0 + nt * 8 + 2 * t4;
+          if (c0 >= kv_len) s[nt][0] = s[nt][2] = -INFINITY;
+          if (c0 + 1 >= kv_len) s[nt][1] = s[nt][3] = -INFINITY;
+        }
+      }
+      online_softmax_rescale<8>(s, scale_log2, m, l, o);
+      uint32_t pa[2][4];
+      float sum[2] = {0.f, 0.f};
+      pack_p_chunk<Tr::pack2>(s, 0, scale_log2, -m[0], -m[1], sum, pa[0]);
+      accumulate_pv_interleaved<D, 4, 8, T>(cbase + tile_bytes, s, scale_log2, m, l, lane, pa, sum, o);
+    }
+    slot = (slot + 1 == stages) ? 0 : (slot + 1);
+  }
+  cp_wait<0>();
+
+  if (!warp_active) return;
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1);
+    l[r] += __shfl_xor_sync(0xffffffffu, l[r], 2);
+  }
+  T* o_ptr = reinterpret_cast<T*>(a.out);
+#pragma unroll
+  for (int rr = 0; rr < 2; ++rr) {
+    const int ql = q_local0 + warp * 16 + gid + 8 * rr;
+    if (ql >= seg_len) continue;
+    const int qg = seg_begin + ql;
+    const float inv = l[rr] > 0.f ? (1.f / l[rr]) : 0.f;
+    T* dst = o_ptr + std::size_t(qg) * (a.q_heads * D) + std::size_t(h) * D + 2 * t4;
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      *reinterpret_cast<Vec2*>(dst + nt * 8) = Tr::from_f2(o[nt][2 * rr] * inv, o[nt][2 * rr + 1] * inv);
+    }
+  }
+}
+
 template <int D, int warps, bool is_causal, class T>
 void launch_attend(const Args& a, cudaStream_t stream) {
   constexpr int bytes = smem_bytes_for<D, warps>;
@@ -650,9 +946,38 @@ void launch_attend(const Args& a, cudaStream_t stream) {
   CUDA_CHECK(cudaGetLastError());
 }
 
+template <int warps, bool is_causal, class T>
+void launch_fused_d64(const Args& a, cudaStream_t stream) {
+  constexpr int tile_bytes = k_tile * k_row_bytes<64>;
+  constexpr int bytes = 6 * tile_bytes;
+  configure_smem<attend_fused_d64_kernel<warps, is_causal, T>, true>(bytes);
+  constexpr int Br = warps * 16;
+  const int segs = (a.segments != nullptr && a.segment_count > 0) ? a.segment_count : 1;
+  const int max_tiles = (a.rows + segs * (Br - 1)) / Br;
+  if (max_tiles <= 0) return;
+  const dim3 grid(max_tiles, a.q_heads);
+  attend_fused_d64_kernel<warps, is_causal, T><<<grid, warps * 32, bytes, stream>>>(a, max_tiles);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 template <int D, class T>
 void run_for_dim(const Args& a, cudaStream_t stream) {
   const bool need_prepare = (a.norm != Norm::none) || (a.rope != nullptr && a.rope_pairs > 0) || (a.kv_out != nullptr);
+  if constexpr (D == 64) {
+    const bool can_fuse = need_prepare && !a.prepare_only && a.kv_out == nullptr && a.prefix == nullptr &&
+                          a.key_bias == nullptr && a.norm != Norm::rms_weight &&
+                          (a.rope == nullptr || a.rope_pairs == 0 || (a.rope_pairs & 1) == 0);
+    if (can_fuse) {
+      if (tela::kernels::device_smem_per_sm() >= 2 * smem_bytes_for<64, 8> + 1024) {
+        if (a.mask == Mask::causal) launch_fused_d64<8, true, T>(a, stream);
+        else launch_fused_d64<8, false, T>(a, stream);
+        return;
+      }
+      if (a.mask == Mask::causal) launch_fused_d64<4, true, T>(a, stream);
+      else launch_fused_d64<4, false, T>(a, stream);
+      return;
+    }
+  }
   if (need_prepare) {
     const int eff_kv_rows = a.kv_rows > 0 ? a.kv_rows : a.rows;
     const int total_heads = a.q_heads + a.kv_heads + (a.kv_out != nullptr ? a.kv_heads : 0);
@@ -668,7 +993,8 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
     else launch_attend<128, 4, false, T>(a, stream);
     return;
   } else {
-    if (tela::kernels::device_smem_per_sm() >= 2 * smem_bytes_for<D, 8> + 1024) {
+    const int segs = (a.segments != nullptr && a.segment_count > 1) ? a.segment_count : 1;
+    if (a.rows / segs > 384 && tela::kernels::device_smem_per_sm() >= 2 * smem_bytes_for<D, 8> + 1024) {
       if (a.mask == Mask::causal) launch_attend<D, 8, true, T>(a, stream);
       else launch_attend<D, 8, false, T>(a, stream);
       return;

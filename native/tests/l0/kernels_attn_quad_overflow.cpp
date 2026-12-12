@@ -293,6 +293,36 @@ int main(int argc, char** argv) {
       }
     }
 
+    {
+      constexpr int heads = 2, rows = 1053, video_tokens = 896;
+      Qkv qkv = make_coherent_v_qkv(heads, rows);
+      for (int h = 0; h < heads; ++h)
+        for (int r : {0, 17, video_tokens, rows - 1})
+          for (int d = 0; d < attn::head_dim; ++d)
+            qkv.q[(std::size_t(h) * rows + r) * attn::head_dim + d] = __float2bfloat16(0.0f);
+      const std::vector<int> tail_q_rows = {0, 17, video_tokens, video_tokens + 1, rows - 1};
+      const auto oracle = oracle_heads(heads, rows, qkv, tail_q_rows);
+      check_bar("spark_int8_zero_q_tail", rows,
+                compare_oracle(oracle, run_spark(attn::Path::mma_int8, heads, rows, video_tokens, 0.9f, qkv), heads,
+                               tail_q_rows),
+                k_int8_rel, k_int8_max, failed);
+      if (has_fp8) {
+        check_bar("spark_fp8_zero_q_tail", rows,
+                  compare_oracle(oracle, run_spark(attn::Path::mma_fp8, heads, rows, video_tokens, 0.9f, qkv), heads,
+                                 tail_q_rows),
+                  k_fp8_rel, k_fp8_max, failed);
+      }
+      if (has_fp4) {
+        check_bar("dense_fp4_zero_q_tail", rows,
+                  compare_oracle(oracle, run_dense(attn::Path::mma_fp4, facts, heads, rows, qkv), heads, tail_q_rows),
+                  k_fp4_rel, k_fp4_max, failed);
+        check_bar("spark_fp4_zero_q_tail", rows,
+                  compare_oracle(oracle, run_spark(attn::Path::mma_fp4, heads, rows, video_tokens, 0.9f, qkv), heads,
+                                 tail_q_rows),
+                  k_fp4_rel, k_fp4_max, failed);
+      }
+    }
+
     require(failed == 0, std::to_string(failed) + " failing quad-overflow attention case(s)");
   });
 }

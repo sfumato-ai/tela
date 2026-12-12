@@ -1409,22 +1409,9 @@ dual_swiglu_quant_kernel(int m, int h, int k,
   const int tid = threadIdx.x;
   const int warp = __shfl_sync(all_lanes, tid / 32, 0);
   const int lane = tid & 31;
-  const int wm = warp & 1, wn = warp >> 1, is_up = wn >> 1;
-  const int g = lane >> 2, t4 = lane & 3;
-  const int row_in_step = tid >> 4, col_vec = (tid & 15) * 8;
-  const int sub_hw = lane >> 4, t16 = lane & 15, hw = warp * 2 + sub_hw;
-  const unsigned half_mask = sub_hw == 0 ? 0x0000ffffu : 0xffff0000u;
-  float* sm_rot = smem.rot.rot + hw * smem_group_stride;
-  const int c_off = (t16 & 7) * 16;
 
   DualSwiGLUQuant::IteratorA::Params params_a{cutlass::layout::RowMajor(k)};
   DualSwiGLUQuant::IteratorB::Params params_b{cutlass::layout::ColumnMajor(k)};
-  const int c0_b = DualSwiGLUQuant::IteratorB::ThreadMap::initial_offset(tid).strided();
-  const std::int8_t* ptr_b = c0_b >= 128 ? (w + std::int64_t(h - 128) * k) : w;
-  float (*dst_tile)[DualSwiGLUQuant::epi_stride] = is_up ? smem.epi.up : smem.epi.gate;
-  __nv_bfloat16* sx0_cta = sx0_slots + std::size_t(blockIdx.x) * (128 * 128);
-  const std::uint64_t pl = l2::policy<l2::Evict::last>();
-  const std::uint64_t pf = l2::policy<l2::Evict::first>();
 
 #pragma unroll 1
   for (int tile_id = int(blockIdx.x); tile_id < total_tiles; tile_id += int(gridDim.x)) {
@@ -1440,6 +1427,8 @@ dual_swiglu_quant_kernel(int m, int h, int k,
 #pragma unroll 1
     for (int sub = 0; sub < 2; ++sub) {
       const int bn = tg * 2 + sub;
+      const int c0_b = DualSwiGLUQuant::IteratorB::ThreadMap::initial_offset(tid).strided();
+      const std::int8_t* ptr_b = c0_b >= 128 ? (w + std::int64_t(h - 128) * k) : w;
       DualSwiGLUQuant::IteratorA iter_a(params_a, const_cast<std::int8_t*>(a), cutlass::MatrixCoord(m, k), tid,
                                         cutlass::MatrixCoord(bm * 128, 0));
       DualSwiGLUQuant::IteratorB iter_b(params_b, const_cast<std::int8_t*>(ptr_b), cutlass::MatrixCoord(k, 2 * h), tid,
@@ -1449,6 +1438,13 @@ dual_swiglu_quant_kernel(int m, int h, int k,
       accum.clear();
       mma((k + 63) / 64, accum, iter_a, iter_b, accum);
       __syncthreads();
+
+      const int wm = warp & 1, wn = warp >> 1, is_up = wn >> 1;
+      const int g = lane >> 2, t4 = lane & 3;
+      const int row_in_step = tid >> 4, col_vec = (tid & 15) * 8;
+      float (*dst_tile)[DualSwiGLUQuant::epi_stride] = is_up ? smem.epi.up : smem.epi.gate;
+      __nv_bfloat16* sx0_cta = sx0_slots + std::size_t(blockIdx.x) * (128 * 128);
+      const std::uint64_t pl = l2::policy<l2::Evict::last>();
 
       const int n_base = is_up * h + bn * 128 + (wn & 1) * 64;
       float ws0[8], ws1[8], b0[8], b1[8];
@@ -1509,7 +1505,7 @@ dual_swiglu_quant_kernel(int m, int h, int k,
             }
             if constexpr (EmitAct) {
               l2::store_f32x4_cs(
-                  reinterpret_cast<float*>(act_out + std::size_t(r_glob) * h + tg * 256 + sub * 128 + col_vec),
+                  reinterpret_cast<float*>(act_out + std::size_t(r_glob) * h + bn * 128 + col_vec),
                   *reinterpret_cast<const float4*>(&vo));
             }
           }
@@ -1517,6 +1513,13 @@ dual_swiglu_quant_kernel(int m, int h, int k,
         }
       }
     }
+
+    const int sub_hw = lane >> 4, t16 = lane & 15, hw = warp * 2 + sub_hw;
+    const unsigned half_mask = sub_hw == 0 ? 0x0000ffffu : 0xffff0000u;
+    float* sm_rot = smem.rot.rot + hw * smem_group_stride;
+    const int c_off = (t16 & 7) * 16;
+    __nv_bfloat16* sx0_cta = sx0_slots + std::size_t(blockIdx.x) * (128 * 128);
+    const std::uint64_t pf = l2::policy<l2::Evict::first>();
 
 #pragma unroll 1
     for (int ri = 0; ri < 8; ++ri) {

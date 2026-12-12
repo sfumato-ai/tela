@@ -147,7 +147,7 @@ __device__ __forceinline__ void tile_qk_summary_scores(uint32_t sk_base, const u
   }
 }
 
-template <bool is_guarded, bool double_buf = true>
+template <bool is_guarded>
 __device__ __forceinline__ void tile_softmax_pv_fp8(const float (&p)[k_score_tiles][4], float (&bmax)[2],
                                                     bool (&has)[2], uint32_t sv_base, int lane, float pv_tau,
                                                     float (&m_r)[2], float (&l_r)[2], float (&o_acc)[out_tiles][4],
@@ -188,87 +188,37 @@ __device__ __forceinline__ void tile_softmax_pv_fp8(const float (&p)[k_score_til
   const float ref0 = (is_guarded && !has[0]) ? -3.0e38f : (8.0f - m_r[0]);
   const float ref1 = (is_guarded && !has[1]) ? -3.0e38f : (8.0f - m_r[1]);
   uint32_t pa0[4], pa1[4];
-  {
-    const float e00 = ptx::ex2(p[0][0] + ref0), e01 = ptx::ex2(p[0][1] + ref0);
-    const float e10 = ptx::ex2(p[1][0] + ref0), e11 = ptx::ex2(p[1][1] + ref0);
-    const float e20 = ptx::ex2(p[2][0] + ref0), e21 = ptx::ex2(p[2][1] + ref0);
-    const float e30 = ptx::ex2(p[3][0] + ref0), e31 = ptx::ex2(p[3][1] + ref0);
+  auto pack_half = [&](int base_n, uint32_t (&pa)[4]) {
+    const float e00 = ptx::ex2(p[base_n + 0][0] + ref0), e01 = ptx::ex2(p[base_n + 0][1] + ref0);
+    const float e10 = ptx::ex2(p[base_n + 1][0] + ref0), e11 = ptx::ex2(p[base_n + 1][1] + ref0);
+    const float e20 = ptx::ex2(p[base_n + 2][0] + ref0), e21 = ptx::ex2(p[base_n + 2][1] + ref0);
+    const float e30 = ptx::ex2(p[base_n + 3][0] + ref0), e31 = ptx::ex2(p[base_n + 3][1] + ref0);
     l_r[0] += (e00 + e01) + (e10 + e11) + (e20 + e21) + (e30 + e31);
-    pa0[0] = ptx::pack_e4m3(e00, e01, e10, e11);
-    pa0[2] = ptx::pack_e4m3(e20, e21, e30, e31);
-    const float f02 = ptx::ex2(p[0][2] + ref1), f03 = ptx::ex2(p[0][3] + ref1);
-    const float f12 = ptx::ex2(p[1][2] + ref1), f13 = ptx::ex2(p[1][3] + ref1);
-    const float f22 = ptx::ex2(p[2][2] + ref1), f23 = ptx::ex2(p[2][3] + ref1);
-    const float f32 = ptx::ex2(p[3][2] + ref1), f33 = ptx::ex2(p[3][3] + ref1);
+    pa[0] = ptx::pack_e4m3(e00, e01, e10, e11);
+    pa[2] = ptx::pack_e4m3(e20, e21, e30, e31);
+    const float f02 = ptx::ex2(p[base_n + 0][2] + ref1), f03 = ptx::ex2(p[base_n + 0][3] + ref1);
+    const float f12 = ptx::ex2(p[base_n + 1][2] + ref1), f13 = ptx::ex2(p[base_n + 1][3] + ref1);
+    const float f22 = ptx::ex2(p[base_n + 2][2] + ref1), f23 = ptx::ex2(p[base_n + 2][3] + ref1);
+    const float f32 = ptx::ex2(p[base_n + 3][2] + ref1), f33 = ptx::ex2(p[base_n + 3][3] + ref1);
     l_r[1] += (f02 + f03) + (f12 + f13) + (f22 + f23) + (f32 + f33);
-    pa0[1] = ptx::pack_e4m3(f02, f03, f12, f13);
-    pa0[3] = ptx::pack_e4m3(f22, f23, f32, f33);
-  }
+    pa[1] = ptx::pack_e4m3(f02, f03, f12, f13);
+    pa[3] = ptx::pack_e4m3(f22, f23, f32, f33);
+  };
+  pack_half(0, pa0);
+  pack_half(4, pa1);
 
-  const uint32_t v_lo = sv_base + ptx::swizzle64(lane & 7, (lane >> 3) & 1);
-  const uint32_t v_hi = v_lo ^ 32u;
-  if constexpr (double_buf) {
-    uint32_t b[2][2];
-    ptx::ldsm2(b[0], v_lo);
+  const uint32_t v0 = sv_base + ptx::swizzle64(lane & 7, lane >> 3);
+  uint32_t b0[4], b1[4];
+  ptx::ldsm4(b0, v0);
 #pragma unroll
-    for (int nt = 0; nt < out_tiles; ++nt) {
-      const int cur = nt & 1;
-      if (nt + 1 < out_tiles) ptx::ldsm2(b[cur ^ 1], v_lo + uint32_t((nt + 1) * 8 * tile));
-      else ptx::ldsm2(b[cur ^ 1], v_hi);
-      ptx::mma_e4m3_f16(o16[nt], pa0, b[cur][0], b[cur][1]);
-      if (nt < 8 && (nt & 1) == 0) {
-        const int j = nt >> 1;
-        const float v0 = ptx::ex2(p[4 + j][0] + ref0);
-        const float v1 = ptx::ex2(p[4 + j][1] + ref0);
-        l_r[0] += v0 + v1;
-        const uint32_t pk = uint32_t(ptx::pack_e4m3x2(v0, v1));
-        if (j == 0) pa1[0] = pk;
-        else if (j == 1) pa1[0] |= pk << 16;
-        else if (j == 2) pa1[2] = pk;
-        else pa1[2] |= pk << 16;
-      } else if (nt < 8) {
-        const int j = nt >> 1;
-        const float v2 = ptx::ex2(p[4 + j][2] + ref1);
-        const float v3 = ptx::ex2(p[4 + j][3] + ref1);
-        l_r[1] += v2 + v3;
-        const uint32_t pk = uint32_t(ptx::pack_e4m3x2(v2, v3));
-        if (j == 0) pa1[1] = pk;
-        else if (j == 1) pa1[1] |= pk << 16;
-        else if (j == 2) pa1[3] = pk;
-        else pa1[3] |= pk << 16;
-      }
-    }
-#pragma unroll
-    for (int nt = 0; nt < out_tiles; ++nt) {
-      const int cur = nt & 1;
-      if (nt + 1 < out_tiles) ptx::ldsm2(b[cur ^ 1], v_hi + uint32_t((nt + 1) * 8 * tile));
-      ptx::mma_e4m3_f16(o16[nt], pa1, b[cur][0], b[cur][1]);
-    }
-  } else {
-    uint32_t b[2];
-#pragma unroll
-    for (int nt = 0; nt < out_tiles; ++nt) {
-      ptx::ldsm2(b, v_lo + uint32_t(nt * 8 * tile));
-      ptx::mma_e4m3_f16(o16[nt], pa0, b[0], b[1]);
-    }
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const float v0 = ptx::ex2(p[4 + j][0] + ref0), v1 = ptx::ex2(p[4 + j][1] + ref0);
-      const float v2 = ptx::ex2(p[4 + j][2] + ref1), v3 = ptx::ex2(p[4 + j][3] + ref1);
-      l_r[0] += v0 + v1;
-      l_r[1] += v2 + v3;
-      const uint32_t pk0 = uint32_t(ptx::pack_e4m3x2(v0, v1));
-      const uint32_t pk1 = uint32_t(ptx::pack_e4m3x2(v2, v3));
-      if (j == 0) pa1[0] = pk0, pa1[1] = pk1;
-      else if (j == 1) pa1[0] |= pk0 << 16, pa1[1] |= pk1 << 16;
-      else if (j == 2) pa1[2] = pk0, pa1[3] = pk1;
-      else pa1[2] |= pk0 << 16, pa1[3] |= pk1 << 16;
-    }
-#pragma unroll
-    for (int nt = 0; nt < out_tiles; ++nt) {
-      ptx::ldsm2(b, v_hi + uint32_t(nt * 8 * tile));
-      ptx::mma_e4m3_f16(o16[nt], pa1, b[0], b[1]);
-    }
+  for (int np = 0; np < out_tiles / 2; ++np) {
+    const int nt0 = 2 * np, nt1 = nt0 + 1;
+    ptx::ldsm4(b1, v0 + uint32_t(nt1 * 8 * tile));
+    ptx::mma_e4m3_f16(o16[nt0], pa0, b0[0], b0[1]);
+    ptx::mma_e4m3_f16(o16[nt1], pa0, b1[0], b1[1]);
+    ptx::mma_e4m3_f16(o16[nt0], pa1, b0[2], b0[3]);
+    if (np + 1 < out_tiles / 2) ptx::ldsm4(b0, v0 + uint32_t((nt0 + 2) * 8 * tile));
+    ptx::mma_e4m3_f16(o16[nt1], pa1, b1[2], b1[3]);
   }
   if (++acc_n == fp8_flush_tiles) {
     ptx::flush_f16(o16, o_acc);
@@ -802,7 +752,7 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const Exac
       bool has[2] = {false, false};
       tile_qk_summary_scores<true>(sbase, qa, pm.summary_scale + std::size_t(hb) * pm.padded + sum_base, qsc, lane,
                                    sum_base, pm.tiles, bits0, bits1, p, bmax, has);
-      tile_softmax_pv_fp8<true, false>(p, bmax, has, sbase + tile_bytes, lane, pm.pv_tau, m_r, l_r, o_acc, o16, acc_n);
+      tile_softmax_pv_fp8<true>(p, bmax, has, sbase + tile_bytes, lane, pm.pv_tau, m_r, l_r, o_acc, o16, acc_n);
       group = n_group;
       cur ^= 1;
     }
@@ -1019,8 +969,10 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
   }
   if (dims.sink_first > 0) {
     if constexpr (use_fp8) {
+      ptx::configure_smem<exact_sparse_fp8_kernel, true>(0);
       exact_sparse_fp8_kernel<<<dim3(dims.sink_first, dims.heads), threads, 0, stream>>>(pm);
     } else {
+      ptx::configure_smem<exact_sparse_int8_kernel, true>(0);
       exact_sparse_int8_kernel<<<dim3(dims.sink_first, dims.heads), threads, 0, stream>>>(pm);
     }
     CUDA_CHECK(cudaGetLastError());
