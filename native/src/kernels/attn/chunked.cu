@@ -951,8 +951,10 @@ void dense_finish_and_run(const DenseCtx& ctx, Shape shape, __nv_bfloat16* out, 
   src.queries = ctx.queries;
   if (ctx.path == Path::mma_fp4) {
     repack_dense_int8_to_fp4_120a(ctx.ops, ctx.rows, ctx.heads, stream);
-    run_dense_fp4_120a(src, ctx.dense_order, ctx.rows, ctx.heads, ctx.ops,
-                       Shape{shape.warps > 8 ? 8 : shape.warps, 3}, Fp4PvMode::fp8, out, stream, eff_out_heads);
+    const Shape fp4_shape = pick_fp4_shape_120a(
+        Device{ptx::device_sm_count(), std::size_t(ptx::device_smem_per_block_optin()), 0}, Fp4PvMode::fp8);
+    run_dense_fp4_120a(src, ctx.dense_order, ctx.rows, ctx.heads, ctx.ops, fp4_shape, Fp4PvMode::fp8, out, stream,
+                       eff_out_heads);
     return;
   }
   run_dense(ctx.path, src, ctx.dense_order, ctx.rows, ctx.heads, ctx.ops, shape, out, stream, eff_out_heads);
