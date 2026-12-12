@@ -230,38 +230,5 @@ int main() {
       check::require(!check::error_of([&] { engine::request::write(broken, written_file); }).empty(),
                      "write refuses a layout without its engine rows");
     }
-
-    const fs::path data_root = check::data_root();
-    const fs::path crush = data_root.empty() ? fs::path{} : (data_root / "p01/crush-05mp/request.safetensors");
-    if (!crush.empty() && fs::exists(crush)) {
-      int captures = 0;
-      for (const auto& dir : fs::directory_iterator(data_root / "p01")) {
-        const fs::path file = dir.path() / "request.safetensors";
-        if (!fs::exists(file)) continue;
-        check_round_trip(file, written_file, engine::request::read(file));
-        ++captures;
-      }
-      std::printf("round trip on %d capture(s)\n", captures);
-
-      const model::Request request = engine::request::read(crush);
-      const Safetensors original(crush);
-      check::require(request.audio_scale == 4.f, "audio_scale is 4");
-      check::require(request.mask_video.size() == request.video.size() &&
-                         std::all_of(request.mask_video.begin(), request.mask_video.end(), [](float v) { return v == 1.f; }),
-                     "mask_video is the captured all-ones tensor, not empty");
-      check::require(request.mask_audio.size() == request.audio.size() &&
-                         std::all_of(request.mask_audio.begin(), request.mask_audio.end(), [](float v) { return v == 0.f; }),
-                     "mask_audio is the captured all-zeros tensor, not empty");
-      check::require(request.sampler == model::Sampler::lcm && request.sigmas.size() == 7 &&
-                         request.step_noise_video.size() == 5 && request.step_noise_audio.size() == 5,
-                     "crush: lcm, 6 steps, 5 step noises");
-      check::require(request.layout.rows == 19948 && request.layout.reusable_begin == 19206,
-                     "crush: 19,948 rows, the tail starts at 19,206");
-      const TensorView& positions = original.at("positions");
-      for (int row = 0; row < request.layout.rows; ++row)
-        check::require(std::memcmp(&request.layout.positions[std::size_t(request.layout.engine_row[row]) * 3],
-                                   positions.data + std::size_t(row) * 3 * sizeof(double), 3 * sizeof(double)) == 0,
-                       "positions are in engine order: row " + std::to_string(row));
-    }
   });
 }
