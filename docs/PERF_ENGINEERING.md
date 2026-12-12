@@ -77,7 +77,7 @@ python3 scripts/perf_lint.py --report
 
 - `device-sync`: `cudaDeviceSynchronize()` anywhere in `native/src/` or `native/apps/`.
 - `hot-path-sync-alloc`: `cudaStreamSynchronize()`, `cudaMalloc()`, or `cudaFree()` in runtime hot-path directories (`models/`, `kernels/`, `lora/`, `plan/`, `nn/`).
-- `hot-event-sync`: raw `cudaEventSynchronize()` or host-side value-member `.sync()` / `.sync_nothrow()` in `HOT_DIRS` (`models/`, `kernels/`, `lora/`, `plan/`, `nn/`) outside `__global__`/`__device__` bodies — route justified cold/staging barriers through `gpu::sync_*` / `gpu::drain_teardown` (`core/cuda_raii.h`) or annotate irreducible barriers with `// perf-lint-ok: <reason>`.
+- `hot-event-sync`: raw `cudaEventSynchronize()` or host-side value-member `.sync()` / `.sync_nothrow()` in `HOT_DIRS` (`models/`, `kernels/`, `lora/`, `plan/`, `nn/`) outside `__global__`/`__device__` bodies — route justified cold/staging barriers through `gpu::sync_*` / `gpu::drain_teardown` (`core/check.h` for stream overloads, `core/cuda_raii.h` for `Event` overloads) or annotate irreducible barriers with `// perf-lint-ok: <reason>`.
 - `pdl-missing-wait`: `pdl_launch(kernel, ..., enable_pdl)` where `enable_pdl` is not literal `false`/`0` and the target `__global__` kernel (including transitive `__device__` helpers) never calls `pdl_wait()`, `pdl_wait_fenced()`, or `griddepcontrol.wait` — prevents `sm_90`/`sm_120` PDL read-before-write races.
 - `uncached-lt-heuristic`: `cublasLtMatmulAlgoGetHeuristic()` outside `blas.cpp`.
 - `hot-getenv`: uncached `std::getenv()` in kernel/model hot paths.
@@ -88,10 +88,11 @@ python3 scripts/perf_lint.py --report
 
 ### Annotating Justified Exceptions
 
-Every real cold-path sync or allocation must either be refactored to RAII `Arena`/`Bump` or explicitly justified inline on the same line (or the line directly above it):
+Route routine cold-path downloads/barriers through `gpu::sync_download(stream)` (`core/check.h`) / `gpu::sync_download(event)` (`core/cuda_raii.h`) and refactor allocations to RAII `Arena`/`Bump`. Reserve `// perf-lint-ok: <reason>` strictly for irreducible raw barriers (e.g. VMM unmap teardown `cudaDeviceSynchronize()` or benchmark timing fences), inline on the same line or directly above it:
 
 ```cpp
-CUDA_CHECK(cudaStreamSynchronize(stream));  // perf-lint-ok: final host download before return
+gpu::sync_download(stream);  // routine cold-path host download (core/check.h; Event overload in core/cuda_raii.h)
+CUDA_CHECK(cudaDeviceSynchronize());  // perf-lint-ok: VMM unmap teardown barrier before cuMemAddressFree
 ```
 
 GitHub Actions runs `python3 scripts/perf_lint.py --strict` automatically on every PR touching `native/src/` or `native/apps/` via `.github/workflows/perf-lint.yml`.
@@ -106,13 +107,14 @@ Wraps any `tela` command with `nsys profile` (`--trace=cuda,nvtx,osrt --cuda-gra
 # Install Nsight Systems CLI on Debian/Ubuntu if not present
 sudo apt install nsight-systems-cli
 
+# Use an NVMe scratch dir (not RAM-backed /tmp on workstations) and a verbatim prompt from docs/calibration/canonical_scenes.md
 # Profile a quick 1-step still
-scripts/profile_nsys.sh -o /tmp/tela_still -- \
-  ./build/tela render --prompt "a red apple on a wooden table" --frames 1 --steps 1 -o /tmp/out.png
+scripts/profile_nsys.sh -o <scratch>/tela_still -- \
+  ./build/tela render --prompt @<canonical_prompt.txt> --frames 1 --steps 1 -o <scratch>/out.png
 
 # Profile a video render
-scripts/profile_nsys.sh -o /tmp/tela_video -- \
-  tela render --prompt "ocean waves at sunset" --frames 22 --steps 4 -o /tmp/out.mp4
+scripts/profile_nsys.sh -o <scratch>/tela_video -- \
+  tela render --prompt @<canonical_prompt.txt> --frames 22 --steps 4 -o <scratch>/out.mp4
 ```
 
 ### Reading the Output
@@ -131,13 +133,14 @@ scripts/profile_nsys.sh -o /tmp/tela_video -- \
 Wraps any GPU binary or benchmark with a single-pass `ncu` capture (`--target-processes all --graph-profiling node --replay-mode kernel` across 21 verified roofline, pipe-utilization, occupancy, register, and warp-stall metrics) and prints a plain-English summary table:
 
 ```bash
+# Use an NVMe scratch dir (not RAM-backed /tmp on workstations)
 # Profile a specific kernel regex inside a benchmark or render
-scripts/profile_ncu.sh -o /tmp/ncu_gemm -k "nvfp4_gemm|lora_down" -n 10 -s 2 -- \
-  ./build/test_kernels_roofline --gtest_filter="*nvfp4*"
+scripts/profile_ncu.sh -o <scratch>/ncu_gemm -k "nvfp4_gemm|lora_down" -n 10 -s 2 -- \
+  ./build/test_kernels_roofline --filter nvfp4
 
-# Profile top kernels from a short render
-scripts/profile_ncu.sh -o /tmp/ncu_still -n 20 -- \
-  ./build/tela render --frames 1 --steps 1 -o /tmp/out.png
+# Profile top kernels from a short render (use a verbatim prompt from docs/calibration/canonical_scenes.md)
+scripts/profile_ncu.sh -o <scratch>/ncu_still -n 20 -- \
+  ./build/tela render --prompt @<canonical_prompt.txt> --frames 1 --steps 1 -o <scratch>/out.png
 ```
 
 ### Reading the Output
