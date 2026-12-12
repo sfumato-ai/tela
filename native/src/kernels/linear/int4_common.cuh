@@ -16,6 +16,16 @@
 #include <cstdint>
 #include <type_traits>
 
+#ifndef TELA_GRID_CONSTANT
+#if defined(__CUDACC__) && !defined(__clang__) && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 11 || (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 7)) && \
+    (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+#define TELA_GRID_CONSTANT const __grid_constant__
+#else
+#define TELA_GRID_CONSTANT const
+#endif
+#endif
+
 namespace tela::linear::int4::detail {
 
 using kernels::device_supports_pdl;
@@ -65,6 +75,7 @@ struct SwiGLUQuantArgs {
   int branch_count;
   int M, N_half, K, s_x_stride, fc2_s_stride, fc1_rank;
   bool n_serpentine;
+  bool m_major = false;
 };
 
 template <class QElem>
@@ -124,6 +135,7 @@ inline SwiGLUQuantPlan<QElem> plan_swiglu_quant(const Coded& x, const Weight& fc
       .fc2_s_stride = stride,
       .fc1_rank = fc1.rank,
       .n_serpentine = false,
+      .m_major = false,
   };
   for (int i = 0; i < branch_count; ++i) args.branches[i] = branches[i];
   return {args, Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, fc2.rank, grp}, lora_t, cols / grp, ok_128};
