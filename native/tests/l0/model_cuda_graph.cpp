@@ -503,6 +503,7 @@ void verify_precision_parity(const gpu::Facts& facts, const char* label, linear:
 
 void verify_swiglu_quant_toggle(const gpu::Facts& facts, cudaStream_t stream) {
   if (!linear::swiglu_quant_supported(linear::Format::int8, linear::Path::base)) {
+    check::require(facts.cc < 86, "swiglu_quant_supported(int8, base) must be true on sm_86+");
     std::printf("swiglu-quant toggle  skipped (requires sm_80+)\n");
     return;
   }
