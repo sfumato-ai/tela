@@ -639,6 +639,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   if (audio_floats > 0) r.audio = noise_scaling(r.sigmas.front(), r.noise_audio, r.clean_audio);
 
   r.sampler = settings.sampler;
+  r.guidance = settings.guidance;
   const int noises = model::noise_count(settings.sampler, r.sigmas);
   for (int i = 0; i < noises; ++i) {
     r.step_noise_video.push_back(normal(video_floats, seed, step_noise_stream + 2 * i));

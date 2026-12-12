@@ -875,6 +875,10 @@ python3 tools/calibrate_plato_key.py \
 | `--denoise <0..1>` | `1.0` | Denoising strength (`0 < d <= 1`); values `< 1.0` require `--canvas` |
 | `--diff-diffusion <auto\|on\|off>` | `auto` | Differential Diffusion per-token schedule for soft/feathered masks (`auto` activates when mask has intermediate grayscale values) |
 | `--facefix [on\|off]` | `off` | Crop tightly around the `--mask` bounding box, render at high detail, and blend seamlessly back into `--canvas`; requires `--canvas` and `--mask` |
+| `--guidance <mode>` | `linear` | Composable CFG combine mode (`linear`, `zero-star[:zero-init]`, or `apg[:eta[:norm_thresh[:momentum]]]`); requires `--cfg > 1.0`. Video and audio streams are reduced independently |
+| `--tcfg [on\|off]` | `off` | Enable TCFG tangential pre-CFG damping (`arXiv:2503.18137`) per stream; requires `--cfg > 1.0` |
+| `--cfg-norm <strength>[:pre]` | `off` | Per-spatial-token channel norm rescaling (`:post` attenuate-only by default, `:pre` rescales combined output toward `\|\|cond\|\|`); requires `--cfg > 1.0` |
+| `--slg-blocks <csv>` | `off` | Skip-Layer Guidance (SLG) DiT block indices (`0..49`, e.g. `7,8,9`); pairs with `--slg-scale` (default `3.0`), `--slg-range` (default `0.01..0.15`), and `--slg-rescale` (default `0.0`) |
 | `--first-frame <path>` | off | Opening keyframe image (`frame_index = 0`), center-cropped to canvas aspect; requires video (`--frames >= 5`); combines with `--ref` images/videos, `--remake`, and non-colliding `--pins` |
 | `--last-frame <path>` | off | Closing keyframe image (`frame_index = frames - 1`), center-cropped to canvas aspect; pass same file as `--first-frame` for a seamless loop; combines with `--ref` images/videos, `--remake`, and non-colliding `--pins` |
 | `--remake <on\|off>` | `off` (`on` in `--preset viggle-remake`) | Enable [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) pipeline (text-only 2 fps Qwen3-VL conditioning, 1:1 cover-cropped guide unless `:Xmp` is specified on `--ref`, `[guide, sheets]` ref order, held clean target audio); requires explicit `--checkpoint` |

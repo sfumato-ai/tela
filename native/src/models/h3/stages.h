@@ -159,6 +159,7 @@ struct PackSettings {
   int resume_step = 0;
   DiffDiffusion diff_diffusion = DiffDiffusion::auto_;
   bool is_facefix = false;
+  model::GuidanceConfig guidance;
   std::vector<float> dial_shift;
 
   bool is_prompt_sheet(std::size_t i) const noexcept {

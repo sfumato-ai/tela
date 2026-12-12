@@ -22,6 +22,7 @@ inline std::string usage_text() {
       "                   [--first-frame <path>] [--last-frame <path>] --prompt <text|@file> [--prompt-neg <text|@file>]\n"
       "                   [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n>] [--seed <n|-1>]\n"
       "                   [--sampler <lcm|euler|piflow|res_multistep|res_2s|er_sde|euler_ancestral|dpmpp_2m|dpmpp_2m_sde|dpmpp_3m_sde>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"
+      "                   [--guidance linear|zero-star[:zero-init]|apg[:eta[:norm_thresh[:momentum]]]] [--tcfg [on|off]] [--cfg-norm <strength>[:pre]] [--slg-blocks <csv>] [--slg-scale <f>] [--slg-range <a..b>] [--slg-rescale <0..1>]\n"
       "                   [--audio forced|generate|none|<path>[:<start>-<end>]]\n"
       "                   [--lora none|file[:s[:fold|branch|ref]]] [--dial none|<name|path>[:strength[:hold]] ...]\n"
       "                   [--quant <part>=<type> ...] [--text-encoder <file>] [--plato-key <path>] [--dwd-adapter <path>] [--image-vae auto|off|<path>]\n"

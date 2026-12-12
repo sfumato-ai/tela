@@ -4,6 +4,7 @@
 #include "core/safetensors.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <numeric>
 #include <span>
@@ -169,6 +170,48 @@ std::vector<float> stack(const std::vector<std::vector<float>>& noises) {
 
 namespace request {
 
+// guidance layout: 14 f32 fields.
+std::array<float, 14> guidance_fields(const model::GuidanceConfig& g) {
+  return {float(int(g.mode)),
+          g.zero_star_init_zero ? 1.f : 0.f,
+          g.apg_eta,
+          g.apg_norm_threshold,
+          g.apg_momentum,
+          g.tcfg ? 1.f : 0.f,
+          g.cfg_norm_strength,
+          g.cfg_norm_pre ? 1.f : 0.f,
+          float(g.slg_block_mask & 0xFFFFFFFFULL),
+          float(g.slg_block_mask >> 32),
+          g.slg_scale,
+          g.slg_start,
+          g.slg_end,
+          g.slg_rescale};
+}
+
+model::GuidanceConfig guidance_from_fields(std::span<const float> f) {
+  if (f.size() < 14) throw std::runtime_error("request: 'guidance' must hold 14 floats");
+  model::GuidanceConfig g;
+  const int mode = int(f[0]);
+  if (mode < int(model::CfgMode::linear) || mode > int(model::CfgMode::apg))
+    throw std::runtime_error("request: 'guidance' carries an unknown CfgMode " + std::to_string(mode));
+  g.mode = model::CfgMode(mode);
+  g.zero_star_init_zero = f[1] != 0.f;
+  g.apg_eta = f[2];
+  g.apg_norm_threshold = f[3];
+  g.apg_momentum = f[4];
+  g.tcfg = f[5] != 0.f;
+  g.cfg_norm_strength = f[6];
+  g.cfg_norm_pre = f[7] != 0.f;
+  const auto lo = std::uint32_t(f[8] < 0.f ? 0.f : f[8]);
+  const auto hi = std::uint32_t(f[9] < 0.f ? 0.f : f[9]);
+  g.slg_block_mask = (std::uint64_t(hi) << 32) | std::uint64_t(lo);
+  g.slg_scale = f[10];
+  g.slg_start = f[11];
+  g.slg_end = f[12];
+  g.slg_rescale = f[13];
+  return g;
+}
+
 model::Request read(const std::filesystem::path& file) {
   const Reader in(file);
   Request r;
@@ -212,6 +255,10 @@ model::Request read(const std::filesystem::path& file) {
     r.cond_video_no_kf_rows = in.scalar<std::int32_t>("cond_video_no_kf_rows", Dtype::i32);
     r.layout_no_kf = layout::regroup(read_segments(in, "segments_no_kf"),
                                      in.take<double>("positions_no_kf", Dtype::f64, {k_any, 3}), tags);
+  }
+  if (in.has("guidance")) {
+    const auto fields = in.take<float>("guidance", Dtype::f32, {14});
+    r.guidance = guidance_from_fields(fields);
   }
   if (in.has("control_latent")) {
     r.control_latent = in.take<float>("control_latent", Dtype::f32, video);
@@ -284,6 +331,8 @@ void write(const model::Request& r, const std::filesystem::path& file) {
     emit_layout(r.layout_no_kf, "_no_kf", false, no_kf_lay);
   }
   if (r.layout_uncond_no_kf.rows > 0) emit_layout(r.layout_uncond_no_kf, "_uncond_no_kf", true, uncond_no_kf_lay);
+  const std::array<float, 14> guidance = guidance_fields(r.guidance);
+  tensors.emplace_back("guidance", view<float>(Dtype::f32, {std::int64_t(guidance.size())}, guidance));
   const float schedule[3] = {r.control.strength, r.control.start, r.control.end};
   if (!r.control_latent.empty()) {
     tensors.emplace_back("control_latent", view<float>(Dtype::f32, video, r.control_latent));

@@ -38,6 +38,7 @@ struct ParseState {
   engine::RepeatState seen;
   bool has_knots = false;
   bool has_refmods = false;
+  bool has_slg_scale = false;
   bool in_auto_preset = false;
 };
 
@@ -341,6 +342,92 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.pack.diff_diffusion = named(key, value, k_diff, ascii_lower(value));
   } else if (key == "facefix") {
     options.pack.is_facefix = toggle(key, value);
+  } else if (key == "guidance") {
+    const std::string low = ascii_lower(trim(value));
+    const std::vector<std::string_view> parts = split(low, ':');
+    if (parts.empty() || parts[0].empty() || parts[0] == "linear" || parts[0] == "off") {
+      if (parts.size() > 1) fail(key, value, "linear takes no modifiers");
+      options.pack.guidance.mode = model::CfgMode::linear;
+      options.pack.guidance.zero_star_init_zero = false;
+    } else if (parts[0] == "zero-star" || parts[0] == "zero_star") {
+      options.pack.guidance.mode = model::CfgMode::zero_star;
+      options.pack.guidance.zero_star_init_zero = false;
+      if (parts.size() == 2) {
+        if (parts[1] == "zero-init" || parts[1] == "zero_init") options.pack.guidance.zero_star_init_zero = true;
+        else fail(key, value, "unknown zero-star modifier (wanted :zero-init)");
+      } else if (parts.size() > 2) {
+        fail(key, value, "too many modifiers for zero-star");
+      }
+    } else if (parts[0] == "apg") {
+      if (parts.size() > 4) fail(key, value, "wanted apg[:eta[:norm_thresh[:momentum]]]");
+      options.pack.guidance.mode = model::CfgMode::apg;
+      options.pack.guidance.apg_eta = parts.size() >= 2 ? number<float>(key, value, parts[1]) : 1.f;
+      options.pack.guidance.apg_norm_threshold = parts.size() >= 3 ? number<float>(key, value, parts[2]) : 5.f;
+      options.pack.guidance.apg_momentum = parts.size() >= 4 ? number<float>(key, value, parts[3]) : 0.f;
+      if (!std::isfinite(options.pack.guidance.apg_eta) || !std::isfinite(options.pack.guidance.apg_norm_threshold) ||
+          options.pack.guidance.apg_norm_threshold < 0.f || !std::isfinite(options.pack.guidance.apg_momentum))
+        fail(key, value, "apg parameters must be finite with norm_threshold >= 0");
+    } else {
+      fail(key, value, "wanted linear, zero-star[:zero-init], or apg[:eta[:norm_thresh[:momentum]]]");
+    }
+  } else if (key == "tcfg") {
+    options.pack.guidance.tcfg = toggle(key, value);
+  } else if (key == "cfg-norm") {
+    const std::string low = ascii_lower(trim(value));
+    if (low.empty() || low == "off" || low == "none" || low == "0") {
+      options.pack.guidance.cfg_norm_strength = 0.f;
+      options.pack.guidance.cfg_norm_pre = false;
+    } else {
+      const std::vector<std::string_view> parts = split(low, ':');
+      if (parts.size() > 2 || parts[0].empty()) fail(key, value, "wanted <strength>[:pre]");
+      const float s = number<float>(key, value, parts[0]);
+      if (!(s >= 0.f && std::isfinite(s))) fail(key, value, "strength must be finite and >= 0");
+      bool pre = false;
+      if (parts.size() == 2) {
+        if (parts[1] == "pre") pre = true;
+        else if (parts[1] == "post") pre = false;
+        else fail(key, value, "modifier must be :pre or :post");
+      }
+      options.pack.guidance.cfg_norm_strength = s;
+      options.pack.guidance.cfg_norm_pre = pre;
+    }
+  } else if (key == "slg-blocks") {
+    const std::string low = ascii_lower(trim(value));
+    if (low.empty() || low == "off" || low == "none") {
+      options.pack.guidance.slg_block_mask = 0;
+    } else {
+      std::uint64_t mask = 0;
+      for (const std::string_view tok : split(low, ',')) {
+        const std::string_view t = trim(tok);
+        if (t.empty()) fail(key, value, "empty block index in slg-blocks");
+        const int b = number<int>(key, value, t);
+        if (b < 0 || b >= block_count)
+          fail(key, value, "block index must be in [0, " + std::to_string(block_count - 1) + "]");
+        mask |= (std::uint64_t(1) << b);
+      }
+      options.pack.guidance.slg_block_mask = mask;
+      // slg-blocks: default 3
+      if (!state.has_slg_scale) options.pack.guidance.slg_scale = 3.f;
+    }
+  } else if (key == "slg-scale") {
+    const float s = number<float>(key, value, value);
+    if (!(s >= 0.f && std::isfinite(s))) fail(key, value, "must be finite and >= 0");
+    options.pack.guidance.slg_scale = s;
+    state.has_slg_scale = true;
+  } else if (key == "slg-range") {
+    const std::string low = ascii_lower(trim(value));
+    const std::size_t sep = low.find("..");
+    if (sep == std::string::npos) fail(key, value, "wanted <start>..<end> in [0, 1]");
+    const std::string_view low_sv(low);
+    const float a = number<float>(key, value, trim(low_sv.substr(0, sep)));
+    const float b = number<float>(key, value, trim(low_sv.substr(sep + 2)));
+    if (!(a >= 0.f && b <= 1.f && a <= b)) fail(key, value, "range must satisfy 0 <= start <= end <= 1");
+    options.pack.guidance.slg_start = a;
+    options.pack.guidance.slg_end = b;
+  } else if (key == "slg-rescale") {
+    const float r = number<float>(key, value, value);
+    if (!(r >= 0.f && r <= 1.f)) fail(key, value, "must be in [0, 1]");
+    options.pack.guidance.slg_rescale = r;
   } else if (plan::set(options.attention, key, value, block_count)) {
     return true;
   } else {
@@ -460,6 +547,13 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"denoise", K::number, H::allow},
       {"diff-diffusion", K::text, H::allow},
       {"facefix", K::flag, H::allow},
+      {"guidance", K::text, H::allow},
+      {"tcfg", K::flag, H::allow},
+      {"cfg-norm", K::text, H::allow},
+      {"slg-blocks", K::text, H::allow},
+      {"slg-scale", K::number, H::allow},
+      {"slg-range", K::text, H::allow},
+      {"slg-rescale", K::number, H::allow},
       {"spark", K::flag, H::allow},
       {"spark-warmup", K::number, H::allow},
       {"spark-min-rows", K::integer, H::allow},

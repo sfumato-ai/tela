@@ -169,6 +169,23 @@ int main() {
       check::require(same(controlled_back, controlled) && controlled_back.control_latent == controlled.control_latent &&
                          controlled_back.control == controlled.control,
                      "control_latent and its schedule round-trip");
+      model::Request guided = syn_req;
+      guided.guidance.mode = model::CfgMode::apg;
+      guided.guidance.apg_eta = 0.5f;
+      guided.guidance.apg_norm_threshold = 3.f;
+      guided.guidance.apg_momentum = -0.25f;
+      guided.guidance.tcfg = true;
+      guided.guidance.cfg_norm_strength = 0.8f;
+      guided.guidance.cfg_norm_pre = true;
+      guided.guidance.slg_block_mask = (1ULL << 7) | (1ULL << 40);
+      guided.guidance.slg_scale = 2.5f;
+      guided.guidance.slg_start = 0.05f;
+      guided.guidance.slg_end = 0.25f;
+      guided.guidance.slg_rescale = 0.6f;
+      engine::request::write(guided, written_file);
+      check::require(engine::request::read(written_file).guidance == guided.guidance,
+                     "the composable guidance stack round-trips through the packed request");
+
       model::Request short_control = controlled;
       short_control.control_latent.pop_back();
       check::require(check::error_of([&] { engine::request::write(short_control, written_file); }).find("control_latent") !=
@@ -177,7 +194,9 @@ int main() {
 
       const Safetensors original(base_file);
       for (const std::string& name : original.names()) {
-        if (name == "mask_video" || name == "mask_audio") continue;
+        // mask_* and guidance are optional: older packed requests predate them and must keep loading with the
+        // linear-CFG defaults.
+        if (name == "mask_video" || name == "mask_audio" || name == "guidance") continue;
         write_variant(original, written_file, name);
         const std::string message = error_after_path(written_file).substr(written_file.string().size());
         check::require(message.find(name) != std::string::npos,

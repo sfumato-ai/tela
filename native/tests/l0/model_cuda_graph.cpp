@@ -501,6 +501,54 @@ void verify_precision_parity(const gpu::Facts& facts, const char* label, linear:
               ref_cfg2_sha.substr(0, 12).c_str());
 }
 
+// SLG (layer-skipped guidance) must stay out of the CUDA Graph cache, actually change the output, and keep the
+// block-progress callback running all the way to block_count even though some blocks are skipped.
+void verify_slg_layer_skip(const gpu::Facts& facts, cudaStream_t stream) {
+  SyntheticDit dit;
+  dit.build(facts, linear::Format::bf16, linear::Path::base, stream);
+  const std::vector<float> sigmas = {1.0f, 0.75f, 0.50f, 0.25f, 0.0f};
+  const Request base = make_request(16, 1, 8, 8, 8, sigmas);
+
+  plan::Settings attn;
+  attn.cuda_graph = plan::CudaGraph::on;
+
+  perf::state().reset();
+  prepare(dit.model, base, attn, 0, stream);
+  const Result plain = render(dit.model, base, attn, stream);
+
+  Request slg = base;
+  slg.guidance.slg_block_mask = 1ULL << 3;
+  slg.guidance.slg_scale = 3.f;
+  slg.guidance.slg_start = 0.f;
+  slg.guidance.slg_end = 1.f;
+
+  HudProbe hud;
+  Progress prog{.ctx = &hud, .on_block = HudProbe::on_block, .on_step_x0 = HudProbe::on_step_x0};
+  dit.model.progress = &prog;
+  perf::state().reset();
+  prepare(dit.model, slg, attn, 0, stream);
+  const Result skipped = render(dit.model, slg, attn, stream);
+  dit.model.progress = nullptr;
+
+  // The main conditional pass may still replay a captured graph; what must never happen is capturing the
+  // layer-skipped pass itself (GraphKey carries no slot for the mask).
+  const std::string summary = perf::state().cuda_graph_summary();
+  check::require(summary.find("slg") != std::string::npos,
+                 std::string("the SLG pass must stay eager and show up as a partial reason, got ") + summary);
+  check::require(max_abs_diff(skipped.video, plain.video) > 1e-6,
+                 "SLG layer skipping must change the render (a silent no-op means guidance never ran)");
+  for (float v : skipped.video) check::require(std::isfinite(v), "SLG render produced a non-finite sample");
+  const int steps = int(sigmas.size()) - 1;
+  const int expected_blocks = steps * ((block_count + 4) / 5);
+  check::require(hud.block_cb_count.load() >= expected_blocks,
+                 "SLG must keep firing on_block progress through the last block (got " +
+                     std::to_string(hud.block_cb_count.load()) + ", want at least " + std::to_string(expected_blocks) +
+                     ")");
+  std::printf("slg layer skip ok (cuda_graph=%s, block_cb=%d, sha=%s)\n", summary.c_str(),
+              hud.block_cb_count.load(),
+              result_sha256(skipped).substr(0, 12).c_str());
+}
+
 void verify_swiglu_quant_toggle(const gpu::Facts& facts, cudaStream_t stream) {
   if (!linear::swiglu_quant_supported(linear::Format::int8, linear::Path::base)) {
     std::printf("swiglu-quant toggle  skipped (requires sm_80+)\n");
@@ -673,6 +721,8 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
     plan::set(spark_attn, "spark-min-rows", "64", block_count);
     plan::set(spark_attn, "spark-warmup", "0", block_count);
     spark_attn.cuda_graph = plan::CudaGraph::on;
+    const GraphGate g_slg = check_graph_gate(dit.model, req, 1, 4, 0.5f, on_attn, stream, 1ULL << 5);
+    check::require(!g_slg.eligible && std::strcmp(g_slg.reason, "slg") == 0, "slg gate mismatch");
     const GraphGate g_spark = check_graph_gate(dit.model, spark_req, 1, 4, 0.5f, spark_attn, stream);
     check::require(!g_spark.eligible && std::strcmp(g_spark.reason, "spark_reblock") == 0,
                    std::string("spark_reblock gate mismatch: ") + (g_spark.reason ? g_spark.reason : "eligible"));
@@ -686,7 +736,8 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
                    "tokens_above_auto gate mismatch");
   }
 
-  std::printf("gates & qkv_chunk ok (disabled, default_stream, single_step, reuse_cache, ref_lora, streamed_blocks, spark_reblock, tokens_above_auto)\n");
+  std::printf("gates & qkv_chunk ok (disabled, default_stream, single_step, reuse_cache, ref_lora, streamed_blocks, "
+              "spark_reblock, slg, tokens_above_auto)\n");
 }
 
 void verify_horizon_basis_graph_and_hotswap(const gpu::Facts& facts, cudaStream_t stream) {
@@ -779,6 +830,7 @@ int main() {
     verify_precision_parity(facts, "int8", linear::Format::int8, linear::Path::base, stream.handle);
     verify_precision_parity(facts, "bf16", linear::Format::bf16, linear::Path::base, stream.handle);
     verify_qkv_chunk_and_gates(facts, stream.handle);
+    verify_slg_layer_skip(facts, stream.handle);
     verify_swiglu_quant_toggle(facts, stream.handle);
     verify_horizon_basis_graph_and_hotswap(facts, stream.handle);
     if (gpu::supported(linear::Format::int4, linear::Path::w4a8, facts))

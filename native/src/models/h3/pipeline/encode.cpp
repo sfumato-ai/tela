@@ -499,7 +499,8 @@ engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Mode
         if (!engine::window_tokens_fit_int(est, 1024)) return {false, 0};
         const model::FitEstimate fe = model::estimate_fit(
             model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
-            est.latent_floats, steps, attn, cfg_scale > 1.0f, has_dwd, !opts.controlnet.path.empty());
+            est.latent_floats, steps, attn, cfg_scale > 1.0f, has_dwd, !opts.controlnet.path.empty(),
+            model::guidance_vram_bytes(opts.pack.guidance, est.latent_floats));
         return {fe.fits, fe.peak_bytes};
       });
 }
@@ -538,6 +539,13 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
       if (s.eff_pack.pins[i] >= 0) s.keyframes.pinned.push_back(sheets[i]);
   }
   s.geometry = engine::geometry(s.eff, s.eff_pack, s.keyframes.empty() ? nullptr : &s.keyframes);
+  if (s.eff_pack.guidance.needs_cfg() && s.eff.cfg_scale <= 1.0f)
+    throw engine::ValidationError(
+        "guidance: zero-star, apg, tcfg, and cfg-norm require --cfg > 1.0", "guidance");
+  if (s.eff_pack.guidance.has_slg() && !opts.controlnet.path.empty())
+    throw engine::ValidationError(
+        "guidance: --slg-blocks cannot be combined with --controlnet (skipped layers have no residual to inject into)",
+        "slg-blocks");
   if (s.geometry.frames == 1) {
     s.eff_pack.audio_mode = engine::AudioMode::none;
     strip_audio(s);

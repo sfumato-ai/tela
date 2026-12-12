@@ -254,13 +254,14 @@ struct QkvStatsBank {
 };
 
 void copy_qkv_stats_branch0_d2h(const Buffers& b, QkvStatsBank& bank, std::size_t wi, cudaStream_t stream) {
-  CUDA_CHECK(cudaMemcpy2DAsync(bank.stats[wi].data(), bank.slot_bytes, b.qkv_stats, 2 * bank.slot_bytes, bank.slot_bytes,
-                               block_count, cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaMemcpy2DAsync(bank.stats[wi].data(), bank.slot_bytes, b.qkv_stats,
+                               k_qkv_branches * bank.slot_bytes, bank.slot_bytes, block_count, cudaMemcpyDeviceToHost,
+                               stream));
 }
 
 void copy_qkv_stats_branch0_h2d(const Buffers& b, const QkvStatsBank& bank, std::size_t wi, cudaStream_t stream) {
-  CUDA_CHECK(cudaMemcpy2DAsync(b.qkv_stats, 2 * bank.slot_bytes, bank.stats[wi].data(), bank.slot_bytes, bank.slot_bytes,
-                               block_count, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpy2DAsync(b.qkv_stats, k_qkv_branches * bank.slot_bytes, bank.stats[wi].data(), bank.slot_bytes,
+                               bank.slot_bytes, block_count, cudaMemcpyHostToDevice, stream));
 }
 
 struct SeqStaging {
@@ -1208,6 +1209,11 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
     throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
   if (base.stop_after_step > 0)
     throw std::runtime_error("sampler: render_windowed does not support --stop-after-step; increase --window-frames");
+  // Guidance: fail fast.
+  if (!base.guidance.is_default())
+    throw std::runtime_error(
+        "sampler: render_windowed does not support guidance (--guidance/--tcfg/--cfg-norm/--slg-*); "
+        "increase --window-frames so the render fits one window, or drop the guidance flags");
   const int steps = int(base.sigmas.size()) - 1;
   if (steps < 1) throw std::runtime_error("sampler: render_windowed needs at least 2 sigmas");
 

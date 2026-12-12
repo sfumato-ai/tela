@@ -308,6 +308,19 @@ struct CfgState {
   }
 };
 
+// SLG pass qkv_stats layout: slot 2.
+constexpr int k_slg_qkv_branch = 2;
+static_assert(k_slg_qkv_branch < k_qkv_branches, "the SLG pass needs its own qkv_stats slot");
+
+struct QkvBranchGuard {
+  Buffers& buffers;
+  int prev;
+  QkvBranchGuard(Buffers& b, int branch) noexcept : buffers(b), prev(b.qkv_cfg_branch) { buffers.qkv_cfg_branch = branch; }
+  ~QkvBranchGuard() noexcept { buffers.qkv_cfg_branch = prev; }
+  QkvBranchGuard(const QkvBranchGuard&) = delete;
+  QkvBranchGuard& operator=(const QkvBranchGuard&) = delete;
+};
+
 struct CfgSwapGuard {
   Model& model;
   CfgState& cfg;
@@ -782,7 +795,8 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.dial_shift, hidden, setup, head);
   if (b.qkv_chunk > 0) {
     const int stat_blocks = block_count + (has_control ? max_control_blocks : 0);
-    slots.add(b.qkv_stats, std::size_t(stat_blocks * 2) * attn::chunked::stats_floats_per_slot(heads), setup, head);
+    slots.add(b.qkv_stats, std::size_t(stat_blocks * k_qkv_branches) * attn::chunked::stats_floats_per_slot(heads),
+              setup, head);
     slots.add(b.qkv_v_peak_next, std::size_t(heads) * attn::head_dim, attention_in, attend);
   }
 
@@ -917,7 +931,8 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
   const DitShape shape = make_dit_shape(request, evals);
   const DitPlanPick plan = eval_dit_modes(model, shape, &request, attention, true, [&](const plan::Settings& ma) {
     return cfg_vram_bytes(request, ma, evals, shape.floats) +
-           dwd_capture_bytes(request.layout, !request.dwd_adapter.empty());
+           dwd_capture_bytes(request.layout, !request.dwd_adapter.empty()) +
+           guidance_vram_bytes(request.guidance, shape.floats);
   });
 
   int chosen_idx = plan.picked.index;
@@ -1051,6 +1066,36 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
   StepNoiseStage noise_stage;
   if (b.latents.step_noise != nullptr && noise_count(request.sampler, request.sigmas) > 0) noise_stage.init(floats);
 
+  // layout slots reserved by guidance_vram_bytes().
+  Arena guidance_arena;
+  guidance::Workspace guidance_ws{};
+  float* guidance_saved_cond = nullptr;
+  float* guidance_slg_out = nullptr;
+  std::vector<guidance::StreamLayout> guidance_streams;
+  if (!request.guidance.is_default()) {
+    const std::size_t v_floats = b.latents.video_floats;
+    const std::size_t a_floats = floats - v_floats;
+    if (v_floats > 0)
+      guidance_streams.push_back(
+          {0, v_floats, latent_channels, std::size_t(request.video_t) * request.video_h * request.video_w});
+    if (a_floats > 0)
+      guidance_streams.push_back(
+          {v_floats, a_floats, audio_in, std::size_t(audio_streams) * std::size_t(request.audio_t)});
+    const bool need_saved = request.guidance.cfg_norm_strength > 0.f || request.guidance.has_slg();
+    const bool need_mom = request.guidance.mode == CfgMode::apg && request.guidance.apg_momentum != 0.f;
+    const bool need_slg_buf = request.guidance.has_slg() && !has_cfg;
+    std::size_t gbytes = 256;
+    if (need_saved) gbytes += round_up(floats * sizeof(float), std::size_t(256));
+    if (need_mom) gbytes += round_up(floats * sizeof(float), std::size_t(256));
+    if (need_slg_buf) gbytes += round_up(floats * sizeof(float), std::size_t(256));
+    guidance_arena.resize(gbytes);
+    Bump gb = Bump::over(guidance_arena.at(0), guidance_arena.capacity());
+    guidance_ws.scratch = gb.alloc<double>(guidance::k_scratch_doubles, 256);
+    if (need_saved) guidance_saved_cond = gb.alloc<float>(floats, 256);
+    if (need_mom) guidance_ws.apg_momentum = gb.alloc<float>(floats, 256);
+    if (need_slg_buf) guidance_slg_out = gb.alloc<float>(floats, 256);
+  }
+
   bool prev_no_kf = request.use_no_kf_layout(evals[0].sigma);
   auto eval_model = [&](int eval_idx, const EvalPoint& ev, const float* x_src, bool allow_dwd) {
     const bool cur_no_kf = request.use_no_kf_layout(ev.sigma);
@@ -1082,7 +1127,33 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
         CfgSwapGuard guard(model, cfg);
         evaluate_with_capture(model, cfg.req, eval_idx, eval_count, ev, attention, b.x_in, cfg.denoised, nullptr, stream);
       }
-      steps::cfg_combine(b.denoised, cfg.denoised, request.cfg_scale, floats, stream);
+      if (request.guidance.needs_cfg()) {
+        // eval_idx 0 only
+        guidance::apply_cfg_pipeline(request.guidance, b.x_in, b.denoised, cfg.denoised, guidance_saved_cond,
+                                     request.cfg_scale, eval_idx == 0, guidance_streams, guidance_ws, stream);
+      } else {
+        if (guidance_saved_cond)
+          CUDA_CHECK(cudaMemcpyAsync(guidance_saved_cond, b.denoised, floats * sizeof(float),
+                                     cudaMemcpyDeviceToDevice, stream));
+        steps::cfg_combine(b.denoised, cfg.denoised, request.cfg_scale, floats, stream);
+      }
+    } else if (guidance_saved_cond && request.guidance.slg_active(ev.sigma, request.shift_video)) {
+      CUDA_CHECK(cudaMemcpyAsync(guidance_saved_cond, b.denoised, floats * sizeof(float), cudaMemcpyDeviceToDevice,
+                                 stream));
+    }
+    if (request.guidance.slg_active(ev.sigma, request.shift_video)) {
+      float* slg_dst = has_cfg ? cfg.denoised : guidance_slg_out;
+      plan::Settings slg_attn = attention;
+      slg_attn.reuse_blocks = 0;
+      slg_attn.ref_cache = plan::RefCache::off;
+      // SLG: qkv_stats slot 2
+      const QkvBranchGuard branch_guard(b, k_slg_qkv_branch);
+      evaluate_with_capture(model, request, eval_idx, eval_count, ev, slg_attn, b.x_in, slg_dst, nullptr, stream,
+                            request.guidance.slg_block_mask);
+      for (const guidance::StreamLayout& st : guidance_streams) {
+        guidance::slg_combine(guidance_saved_cond, slg_dst, b.denoised, request.guidance.slg_scale,
+                              request.guidance.slg_rescale, st.offset, st.count, guidance_ws.scratch, stream);
+      }
     }
     mask_output(request, b.latents, ev.step, b.denoised, stream);
   };
@@ -1198,8 +1269,8 @@ void step_sampler(const Request& request, const Latents& latents, int step, cons
 }
 
 FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, int max_sparse_rows,
-                         std::size_t floats, int steps, const plan::Settings& attention,
-                         bool has_cfg, bool has_dwd, bool has_control) {
+                         std::size_t floats, int steps, const plan::Settings& attention, bool has_cfg, bool has_dwd,
+                         bool has_control, std::size_t guidance_bytes) {
   const DitShape shape{.rows = rows, .text = std::max(1, text), .ref_rows = ref_rows,
                        .max_sparse_rows = max_sparse_rows, .steps = std::max(1, steps),
                        .timesteps = 4, .hist = 1, .floats = floats, .video_floats = floats, .has_mask = true};
@@ -1211,7 +1282,7 @@ FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, i
     if (ma.reuse_blocks > 0 || ma.step_cache == plan::StepCache::reuse)
       extra += std::size_t(rows) * heads * head_dim * sizeof(__nv_bfloat16);
     if (has_control) extra += controlnet::buffer_bytes(rows, floats);
-    return extra;
+    return extra + guidance_bytes;
   });
   return {r.picked.index >= 0, r.picked.peak_bytes + vram::k_ctx_overhead_bytes};
 }
