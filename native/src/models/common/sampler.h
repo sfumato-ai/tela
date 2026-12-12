@@ -22,6 +22,7 @@ enum class Sampler : std::uint8_t {
   dpmpp_2m,
   dpmpp_2m_sde,
   dpmpp_3m_sde,
+  flow_unipc,
 };
 
 inline constexpr std::pair<std::string_view, Sampler> sampler_names[] = {
@@ -35,6 +36,7 @@ inline constexpr std::pair<std::string_view, Sampler> sampler_names[] = {
     {"dpmpp_2m", Sampler::dpmpp_2m},
     {"dpmpp_2m_sde", Sampler::dpmpp_2m_sde},
     {"dpmpp_3m_sde", Sampler::dpmpp_3m_sde},
+    {"flow_unipc", Sampler::flow_unipc},
 };
 
 inline constexpr double k_res_2s_c2 = 0.5;
@@ -48,7 +50,8 @@ constexpr int history_count(Sampler sampler) noexcept {
     case Sampler::euler_ancestral: return 0;
     case Sampler::res_multistep:
     case Sampler::dpmpp_2m:
-    case Sampler::dpmpp_2m_sde: return 1;
+    case Sampler::dpmpp_2m_sde:
+    case Sampler::flow_unipc: return 1;
     case Sampler::er_sde:
     case Sampler::dpmpp_3m_sde: return 2;
   }
@@ -70,7 +73,8 @@ constexpr bool needs_step_noise(Sampler sampler) noexcept {
     case Sampler::piflow:
     case Sampler::res_multistep:
     case Sampler::res_2s:
-    case Sampler::dpmpp_2m: return false;
+    case Sampler::dpmpp_2m:
+    case Sampler::flow_unipc: return false;
   }
   return false;
 }
@@ -117,6 +121,7 @@ void mask_output(const float* clean, const float* mask, float* denoised, std::si
 void linear(float* x, const float* d0, const float* d1, const float* d2, const float* eps, std::size_t floats,
             StepCoeffs coeffs, cudaStream_t stream);
 void cfg_combine(float* cond_in_out, const float* uncond, float cfg_scale, std::size_t floats, cudaStream_t stream);
+void fill_normal(float* dst, std::size_t floats, std::uint64_t seed, cudaStream_t stream);
 
 }
 
