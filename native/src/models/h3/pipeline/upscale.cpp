@@ -66,6 +66,13 @@ std::pair<int, int> resolve_upscale_target_size(const model::LatentUpscalerSpec&
   return {round_to_32(double(src_w) * spec.scale), round_to_32(double(src_h) * spec.scale)};
 }
 
+engine::AudioMode stage2_audio_mode(model::LatentUpscaleMode mode, engine::AudioMode stage1_mode,
+                                    bool has_audio_latent) noexcept {
+  if (mode != model::LatentUpscaleMode::upscale_only && stage1_mode == engine::AudioMode::generate && has_audio_latent)
+    return engine::AudioMode::locked_latent;
+  return stage1_mode;
+}
+
 void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common) {
   const auto& lu = parsed.latent_upscaler;
   if (lu.active() && common.upscaler.has_value())
@@ -188,8 +195,7 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
   if (!pack2.sheet_megapixels) {
     pack2.sheet_megapixels = double(s.geometry.width) * double(s.geometry.height) / (1024.0 * 1024.0);
   }
-  if (opts.latent_upscaler.mode == model::LatentUpscaleMode::refine && pack2.audio_mode == engine::AudioMode::generate)
-    pack2.audio_mode = engine::AudioMode::locked_latent;
+  pack2.audio_mode = stage2_audio_mode(opts.latent_upscaler.mode, pack2.audio_mode, s.geometry.audio_t > 0);
   const bool drop_kf = pack2.keyframe_until > 0.f && pack2.knots.front() < pack2.keyframe_until;
   if (drop_kf) {
     pack2.pins.clear();
@@ -283,10 +289,7 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   s.eff_pack.knots = s.two_stage.stage2_knots;
   s.eff_pack.denoise = 1.0f;
   s.eff_pack.resume_step = 0;
-  if (opts.latent_upscaler.mode == model::LatentUpscaleMode::refine &&
-      s.eff_pack.audio_mode == engine::AudioMode::generate && !audio_vae.empty()) {
-    s.eff_pack.audio_mode = engine::AudioMode::locked_latent;
-  }
+  s.eff_pack.audio_mode = stage2_audio_mode(opts.latent_upscaler.mode, s.eff_pack.audio_mode, !audio_vae.empty());
 
   s.canvas = {};
   s.canvas.active = true;
@@ -297,9 +300,7 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   s.canvas.encoded.t = t;
   s.canvas.encoded.h = h2;
   s.canvas.encoded.w = w2;
-  if ((s.eff_pack.audio_mode == engine::AudioMode::generate ||
-       s.eff_pack.audio_mode == engine::AudioMode::locked_latent) &&
-      !audio_vae.empty()) {
+  if (s.eff_pack.audio_mode == engine::AudioMode::locked_latent && !audio_vae.empty()) {
     s.canvas.encoded.audio_latent = std::move(audio_vae);
     s.canvas.encoded.audio_t = s.request.audio_t;
   }

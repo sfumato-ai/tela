@@ -170,9 +170,7 @@ void resolve_render_audio(tela_inputs& eff, PackSettings& pack, bool has_explici
     pack.audio_mode = AudioMode::generate;
   }
   if (has_canvas_audio_latent && raw_guides.empty() && !has_external_audio) {
-    if (!has_explicit_audio_mode)
-      pack.audio_mode = pack.resume_step > 0 ? AudioMode::generate : AudioMode::locked_latent;
-    else if (pack.audio_mode == AudioMode::forced)
+    if (!has_explicit_audio_mode || pack.audio_mode == AudioMode::forced)
       pack.audio_mode = AudioMode::locked_latent;
     return;
   }
