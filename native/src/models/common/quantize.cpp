@@ -328,6 +328,34 @@ void verify_convrot_256(const Safetensors& st, std::string_view prefix, int cols
     throw std::runtime_error(st.path().string() + ": " + key + " requires convrot_groupsize=256");
 }
 
+void convrot_256_inplace(float* x, int cols) {
+  constexpr int k_group = 256;
+  if (!x || cols <= 0 || (cols % k_group) != 0)
+    throw std::invalid_argument("convrot_256_inplace: requires non-null x and positive cols divisible by 256");
+  auto h4 = [](float& a0, float& a1, float& a2, float& a3, float scale) noexcept {
+    const float s = (a0 + a1) + (a2 + a3);
+    const float r0 = (s - 2.0f * a3) * scale;
+    const float r1 = (s - 2.0f * a2) * scale;
+    const float r2 = (s - 2.0f * a1) * scale;
+    const float r3 = (s - 2.0f * a0) * scale;
+    a0 = r0;
+    a1 = r1;
+    a2 = r2;
+    a3 = r3;
+  };
+  for (int base = 0; base < cols; base += k_group) {
+    float* b = x + base;
+    for (int i = 0; i < 64; ++i) h4(b[i], b[i + 64], b[i + 128], b[i + 192], 1.0f);
+    for (int j = 0; j < k_group; j += 64) {
+      for (int i = 0; i < 16; ++i) h4(b[j + i], b[j + i + 16], b[j + i + 32], b[j + i + 48], 1.0f);
+    }
+    for (int j = 0; j < k_group; j += 16) {
+      for (int i = 0; i < 4; ++i) h4(b[j + i], b[j + i + 4], b[j + i + 8], b[j + i + 12], 1.0f);
+    }
+    for (int j = 0; j < k_group; j += 4) h4(b[j], b[j + 1], b[j + 2], b[j + 3], 0.0625f);
+  }
+}
+
 void read_int8_row_scales(const Safetensors& st, std::string_view prefix, int rows, float* dst) {
   if (rows <= 0 || !dst) throw std::invalid_argument("read_int8_row_scales: invalid rows or null dst");
   const std::string key = std::string(prefix) + ".weight_scale";
@@ -605,6 +633,22 @@ std::vector<parse::ModelRoot> vae_search_roots(std::span<const parse::ModelRoot>
     if (!ckpt_dir.empty() && fs::is_directory(ckpt_dir, ec)) search.push_back({ckpt_dir, "ckpt_dir"});
   }
   return search;
+}
+
+std::filesystem::path resolve_vae_asset(const std::filesystem::path& explicit_vae,
+                                        const std::filesystem::path& checkpoint,
+                                        std::span<const parse::ModelRoot> roots, std::string_view log_tag,
+                                        std::span<const std::string_view> preferred, std::string_view primary_a,
+                                        std::string_view primary_b, std::string_view fallback_a, bool emit_log) {
+  if (!explicit_vae.empty()) {
+    if (!parse::is_bare_filename(explicit_vae)) return explicit_vae;
+    return parse::resolve_model(explicit_vae, "vae", roots, log_tag, true, emit_log);
+  }
+  const std::vector<parse::ModelRoot> search = vae_search_roots(roots, checkpoint);
+  static constexpr std::string_view k_folders[] = {"vae", "."};
+  const std::filesystem::path found = find_matching_safetensors(search, k_folders, preferred, primary_a, primary_b);
+  if (!found.empty()) return found;
+  return find_matching_safetensors(search, k_folders, preferred, fallback_a, "");
 }
 
 }

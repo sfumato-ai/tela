@@ -660,7 +660,7 @@ class EmbedReader {
     }
     const std::int8_t* codes = mapped_ ? (reinterpret_cast<const std::int8_t*>(mapped_) + row * std::size_t(hidden_))
                                        : (read_bytes(i8_buf_.data(), std::size_t(hidden_)), i8_buf_.data());
-    detail::dequant_embed_int8(codes, meta_.scales[row], dst.data() + at, hidden_);
+    detail::dequant_embed_int8(codes, meta_.scales[row], dst.data() + at, hidden_, meta_.convrot_256);
   }
 
  private:
@@ -959,10 +959,11 @@ struct PassOut {
 };
 
 template <class RunLayerFn>
-void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_slots, cudaStream_t compute,
-                            RunLayerFn&& run_layer_fn) {
+void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_slots, int layer_limit,
+                            cudaStream_t compute, RunLayerFn&& run_layer_fn) {
   if (ring_slots < 1 || ring_slots > 2)
     throw std::invalid_argument("stream_layers_pageable: ring_slots must be 1 or 2");
+  const int num_layers = (layer_limit > 0 && layer_limit < e.cfg.layers) ? layer_limit : e.cfg.layers;
   const std::size_t slot_bytes = e.host.pieces.slot_bytes;
   if (!e.uploader) e.uploader = std::make_unique<PinnedUploader>("text_layer_unpinned");
   std::byte* dev[2] = {ring_device, ring_slots > 1 ? ring_device + slot_bytes : nullptr};
@@ -995,7 +996,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
       const bool from_mmap = e.file.has_value();
       bool used_mmap = false;
       std::vector<DevCopy> batch;
-      for (int layer = 0; layer < e.cfg.layers; ++layer) {
+      for (int layer = 0; layer < num_layers; ++layer) {
         const int s = layer % ring_slots;
         if (layer >= ring_slots) {
           std::unique_lock<std::mutex> lk(mu);
@@ -1060,7 +1061,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
 
   {
     gpu::PaceWindow pace_window;
-    for (int layer = 0; layer < e.cfg.layers; ++layer) {
+    for (int layer = 0; layer < num_layers; ++layer) {
       const int s = layer % ring_slots;
       {
         std::unique_lock<std::mutex> lk(mu);
@@ -1105,12 +1106,14 @@ std::vector<std::pair<int, int>> extract_grids(const Tokens& t) {
   return out;
 }
 
+template <class OnLayerDone>
 void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack& s, int cached_rows,
                    const PassPlan& plan, const VisionOut& vout, const std::int32_t* segments,
                    const std::int32_t* vision, const AttnCapture* cap, const std::vector<__nv_bfloat16>& ds1_host,
                    const std::vector<__nv_bfloat16>& ds2_host, std::unique_ptr<Ring>& pinned_ring, int lm_piece_offset,
-                   cudaStream_t stream) {
+                   int layer_limit, cudaStream_t stream, OnLayerDone&& on_layer_done) {
   const Config& cfg = e.cfg;
+  const int num_layers = (layer_limit > 0 && layer_limit < cfg.layers) ? layer_limit : cfg.layers;
   const auto at = [&](int id) { return arena.at(l.placed.offsets[id]); };
   const auto bf = [&](int id) { return reinterpret_cast<__nv_bfloat16*>(at(id)); };
   auto* const h_ptr = reinterpret_cast<float*>(at(Layout::h));
@@ -1161,11 +1164,12 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
       }
       scatter(Scatter::add, h_ptr, ds_ptr, vision, int(s.vision.size()), cfg.hidden, stream);
     }
+    on_layer_done(layer);
   };
 
   if (pinned_ring) {
     gpu::PaceWindow pace_window;
-    for (int layer = 0; layer < cfg.layers; ++layer) {
+    for (int layer = 0; layer < num_layers; ++layer) {
       auto slot = pinned_ring->lease(lm_piece_offset + layer);
       exec_layer(layer, slot.ptr);
       slot.release();
@@ -1173,7 +1177,7 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
     }
     pinned_ring.reset();
   } else {
-    stream_layers_pageable(e, at(Layout::ring), std::clamp(plan.ring_slots, 1, 2), stream, exec_layer);
+    stream_layers_pageable(e, at(Layout::ring), std::clamp(plan.ring_slots, 1, 2), num_layers, stream, exec_layer);
   }
 }
 
@@ -1330,7 +1334,7 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
     scatter(Scatter::copy, h_ptr, vout.merged, vision, int(s.vision.size()), cfg.hidden, stream);
 
   run_lm_layers(e, arena, l, s, cached_rows, plan, vout, segments, vision, s.capture_saliency ? &cap : nullptr,
-                ds1_host, ds2_host, pinned_ring, lm_piece_offset, stream);
+                ds1_host, ds2_host, pinned_ring, lm_piece_offset, cfg.layers, stream, [](int) {});
   return readback_pass_outputs(e, arena, l, s, cached_rows, cap, prefix_kv, need_kv, apply_final_norm, stream);
 }
 
@@ -1716,6 +1720,166 @@ std::vector<__nv_bfloat16> encode(Encoder& e, const TokenBatch& batch, cudaStrea
     return e.plato_key->project(pass.states, tags, stream, true);
   }
   return std::move(pass.states);
+}
+
+std::vector<__nv_bfloat16> encode_taps(Encoder& e, const TapBatch& batch, cudaStream_t stream) {
+  const Config& cfg = e.cfg;
+  if (e.plato_key) {
+    throw std::invalid_argument("text_encoder::encode_taps: incompatible with plato_key");
+  }
+  if (batch.tap_layers.empty()) {
+    throw std::invalid_argument("text_encoder::encode_taps: tap_layers must not be empty");
+  }
+  for (std::size_t i = 0; i < batch.tap_layers.size(); ++i) {
+    const int layer = batch.tap_layers[i];
+    if (layer < 0 || layer >= cfg.layers) {
+      throw std::invalid_argument("text_encoder::encode_taps: tap layer out of range");
+    }
+    if (i > 0 && layer <= batch.tap_layers[i - 1]) {
+      throw std::invalid_argument("text_encoder::encode_taps: tap_layers must be strictly increasing");
+    }
+  }
+  if (batch.apply_final_norm_on_last && batch.tap_layers.back() != cfg.layers - 1) {
+    throw std::invalid_argument("text_encoder::encode_taps: apply_final_norm_on_last requires tapping the last layer");
+  }
+  if (batch.ids.empty()) return {};
+
+  const int rows = int(batch.ids.size());
+  std::vector<float> default_positions;
+  std::span<const float> pos_span = batch.positions;
+  if (pos_span.empty()) {
+    default_positions.resize(std::size_t(3) * rows);
+    for (int axis = 0; axis < 3; ++axis) {
+      for (int r = 0; r < rows; ++r) default_positions[std::size_t(axis) * rows + r] = float(r);
+    }
+    pos_span = default_positions;
+  } else if (pos_span.size() != std::size_t(3) * rows) {
+    throw std::invalid_argument("text_encoder::encode_taps: positions length must equal 3 * rows");
+  }
+
+  Stack s;
+  s.rows = rows;
+  s.prefix_rows = 0;
+  s.segments = {0, rows};
+  s.text.reserve(static_cast<std::size_t>(rows));
+  EmbedReader embeds(e);
+  for (int r = 0; r < rows; ++r) {
+    s.text.push_back(r);
+    embeds.append_row(batch.ids[static_cast<std::size_t>(r)], s.embeds);
+  }
+  s.rope = rope(pos_span, rows, cfg);
+
+  const std::size_t cap_bytes = resolve_vram_budget(e.vram_budget);
+  const std::size_t usable = query_text_usable_bytes(e.arena.capacity(), cap_bytes);
+  const PassPlan plan = make_pass_plan(cfg, e.host.precision, e.host.pieces.slot_bytes, s.rows, 0, 0, 0, 1, false,
+                                       usable, e.nvfp4_mode);
+  const Layout l = lay_out(e, s, 0, plan, batch.apply_final_norm_on_last);
+  if (e.arena.capacity() < l.placed.peak || (cap_bytes > 0 && e.arena.capacity() > l.placed.peak)) {
+    e.arena.resize(l.placed.peak);
+  }
+  const auto at = [&](int id) { return e.arena.at(l.placed.offsets[id]); };
+
+  Bump idx = Bump::over(at(Layout::indices), l.slots[Layout::indices].bytes);
+  const auto* segments = upload(s.segments, idx.alloc<std::int32_t>(s.segments.size()), stream);
+  const auto* text = upload(s.text, idx.alloc<std::int32_t>(s.text.size()), stream);
+
+  std::unique_ptr<Ring> pinned_ring;
+  std::unique_ptr<Pieces> lm_only_pieces;
+  int lm_piece_offset = e.host.vision_piece_count;
+  const int layer_limit = batch.tap_layers.back() + 1;
+  if (e.host.is_pinned()) {
+    const auto begin_it = e.host.pieces.copies.begin() + e.host.vision_piece_count;
+    lm_only_pieces = std::make_unique<Pieces>(
+        Pieces{{begin_it, begin_it + layer_limit}, e.host.pieces.slot_bytes});
+    pinned_ring = std::make_unique<Ring>(*lm_only_pieces, plan.ring_slots, at(Layout::ring), stream);
+    pinned_ring->prefetch();
+    lm_piece_offset = 0;
+  }
+
+  auto* const h_ptr = reinterpret_cast<float*>(at(Layout::h));
+  auto* const bf16_stage = reinterpret_cast<__nv_bfloat16*>(at(Layout::lm_work));
+  scatter(Scatter::copy, h_ptr, upload(s.embeds, at(Layout::embeds), stream), text, int(s.text.size()), cfg.hidden,
+          stream);
+
+  const bool use_final_norm = batch.apply_final_norm_on_last && cfg.has_final_norm && !e.host.final_norm.empty();
+  __nv_bfloat16* d_final_norm = nullptr;
+  if (use_final_norm) {
+    d_final_norm = reinterpret_cast<__nv_bfloat16*>(at(Layout::final_norm));
+    CUDA_CHECK(cudaMemcpyAsync(d_final_norm, e.host.final_norm.data(), row_bytes_of(cfg), cudaMemcpyHostToDevice,
+                               stream));
+  }
+
+  const std::size_t layer_elems = std::size_t(rows) * cfg.hidden;
+  const std::size_t layer_bytes = layer_elems * sizeof(__nv_bfloat16);
+  const std::size_t total_tap_bytes = batch.tap_layers.size() * layer_bytes;
+  constexpr std::size_t k_max_tap_dev_bytes = std::size_t(128) << 20;
+  constexpr std::size_t k_max_tap_d2h_bytes = std::size_t(16) << 20;
+
+  Arena tap_dev;
+  const bool stage_taps_on_dev = (total_tap_bytes > 0) && (total_tap_bytes <= k_max_tap_dev_bytes);
+  if (stage_taps_on_dev) tap_dev.resize(total_tap_bytes);
+
+  const std::size_t bounce_bytes = std::min(stage_taps_on_dev ? total_tap_bytes : layer_bytes, k_max_tap_d2h_bytes);
+  if (bounce_bytes > 0 && (!e.d2h_stage || e.d2h_stage->size() < bounce_bytes)) {
+    e.d2h_stage.reset();
+    try {
+      e.d2h_stage = try_pin(bounce_bytes, os::host_pin_headroom_bytes());
+      if (e.d2h_stage && !e.d2h_stage->is_pinned()) e.d2h_stage.reset();
+    } catch (const std::exception&) {
+      e.d2h_stage.reset();
+    }
+    if (!e.d2h_stage && !e.logged_d2h_fallback) {
+      e.logged_d2h_fallback = true;
+      perf::state().note("text_d2h_pageable", "pinned_alloc_failed");
+      log("[tela:perf]", "event=text_d2h_fallback reason=pinned_alloc_failed impact=pageable_d2h");
+    }
+  }
+
+  auto download_taps = [&](std::byte* dst_bytes, const std::byte* src_bytes, std::size_t bytes) {
+    if (e.d2h_stage && e.d2h_stage->size() >= bounce_bytes) {
+      for (std::size_t off = 0; off < bytes; off += bounce_bytes) {
+        const std::size_t chunk = std::min(bounce_bytes, bytes - off);
+        gpu::StreamSyncGuard d2h_guard{stream};
+        CUDA_CHECK(cudaMemcpyAsync(e.d2h_stage->data(), src_bytes + off, chunk, cudaMemcpyDeviceToHost, stream));
+        gpu::sync_download(stream);
+        d2h_guard.dismiss();
+        std::memcpy(dst_bytes + off, e.d2h_stage->data(), chunk);
+      }
+    } else {
+      gpu::StreamSyncGuard d2h_guard{stream};
+      CUDA_CHECK(cudaMemcpyAsync(dst_bytes, src_bytes, bytes, cudaMemcpyDeviceToHost, stream));
+      gpu::sync_download(stream);
+      d2h_guard.dismiss();
+    }
+  };
+
+  std::vector<__nv_bfloat16> out(batch.tap_layers.size() * layer_elems);
+  std::size_t tap_cursor = 0;
+  const VisionOut empty_vout{};
+  const std::vector<__nv_bfloat16> empty_ds;
+  run_lm_layers(e, e.arena, l, s, 0, plan, empty_vout, segments, nullptr, nullptr, empty_ds, empty_ds, pinned_ring,
+                lm_piece_offset, layer_limit, stream, [&](int layer) {
+                  if (tap_cursor >= batch.tap_layers.size() || batch.tap_layers[tap_cursor] != layer) return;
+                  __nv_bfloat16* tap_dst =
+                      stage_taps_on_dev
+                          ? (reinterpret_cast<__nv_bfloat16*>(tap_dev.at(0)) + tap_cursor * layer_elems)
+                          : bf16_stage;
+                  if (use_final_norm && layer == cfg.layers - 1) {
+                    rms_norm_f32_to_bf16(h_ptr, d_final_norm, rows, cfg.hidden, cfg.rms_eps, tap_dst, stream);
+                  } else {
+                    to_bf16(h_ptr, tap_dst, layer_elems, stream);
+                  }
+                  if (!stage_taps_on_dev) {
+                    download_taps(reinterpret_cast<std::byte*>(out.data() + tap_cursor * layer_elems),
+                                  reinterpret_cast<const std::byte*>(bf16_stage), layer_bytes);
+                  }
+                  ++tap_cursor;
+                });
+  if (stage_taps_on_dev) {
+    download_taps(reinterpret_cast<std::byte*>(out.data()), reinterpret_cast<const std::byte*>(tap_dev.at(0)),
+                  total_tap_bytes);
+  }
+  return out;
 }
 
 Batch encode(Encoder& e, const Tokens& head, std::span<const Picture> sheets,

@@ -16,6 +16,7 @@ Always read **both** your model's prompting guide (`models/<model>.md`) and its 
 | Model family | Prompting & model guide | Tasks folder |
 |---|---|---|
 | **MiniMax-H3** | [`models/minimax-h3.md`](models/minimax-h3.md) | [`tasks/minimax-h3/`](tasks/minimax-h3/) (`t2i`, `i2i`, `t2v`, `i2v`, `ref2v`, `v2v-edit`, `long-video`, `refmod`) |
+| **Ideogram 4.6 dev** (T2I & Multi-Ref Image Edit) | [`models/ideogram-4.6.md`](models/ideogram-4.6.md) | Single-pass T2I, typography, `--snapback` edits, chained edits, 2–3 ref fusion, native 2K |
 | **RelayVSR** (2D/3D Upscaler) | Unified `--upscaler relayvsr[:x2][:detail=<0..1>][:interval=<n>]` | [`tasks/upscale.md`](tasks/upscale.md) (standalone `-i` or chained) |
 | **SeedVR2** (2D/3D Upscaler) | Unified `--upscaler seedvr2[:x2]` / `seedvr2-7b[:x2][:quant=int8]` | [`tasks/upscale.md`](tasks/upscale.md) (standalone `-i` or chained) |
 
@@ -53,6 +54,7 @@ Universal `tela render` flags:
 | `--sampler <name>` / `--steps <N>` / `--knots <csv>` / `--shift <V/A>` | Flow-matching solver, step count or explicit sigma ladder (mutually exclusive), and shift |
 | `--quant <part>=<type>` | Repeatable precision override (default full-fidelity INT8: `--quant dit=int8 --quant text=int8`; optional low-VRAM 4-bit: `dit=w4a8\|nvfp4\|nvfp4a8`, `text=w4a8\|nvfp4a8`, `attn=fp8\|int8\|fp4`, `vae-video-dec=int8`) |
 | `--text-encoder <path>` / `--plato-key <path>` | Override Qwen3-VL encoder (auto-sizes `2B/4B/8B/32B` `.safetensors` or HF directory); pair smaller encoders (`hidden != 5120`) with a calibrated Plato Key `.safetensors` (standard `weight`/`mu_x`/`mu_y` + `weight_vision` or Procrustes `R` schema, optional `token0_sink`; mint custom keys with `tools/calibrate_plato_key.py`) |
+| `--snapback <on\|off>` / `--vae <path>` | Ideogram 4.6 dev pixel-exact background preservation on `--ref` edits (default `on` when output size matches `ref[0]`; pass `off` for global restyles or multi-ref fusion) and optional explicit Flux.2 VAE path (auto-discovered in `vae/`) |
 | `--spark <on\|off>` | Block-sparse top-k attention for long videos and high-res stills |
 | `-o <path>` / `--name <tmpl>` / `--seed <N\|-1>` | Output file or folder (auto-created; omit `-o` for `~/tela-output/`); `--seed` defaults to `0` (`-1` or `random` picks a random 32-bit seed) |
 

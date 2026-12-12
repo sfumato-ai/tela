@@ -11,7 +11,7 @@ Bare-metal C++20 and CUDA inference for MiniMax-H3 video, audio, and 16 MP still
 </h3>
 
 <p align="center">
-| <a href="#about"><b>Why tela</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#native-2d3d-upscaling---upscaler--relayvsr--seedvr2"><b>Upscalers</b></a> | <a href="#plato-keys---plato-key--small-qwen3-vl-2b--4b--8b-encoders"><b>Plato Keys</b></a> | <a href="#controlnet---controlnet--control"><b>ControlNet</b></a> | <a href="#visual-showcase"><b>Showcase</b></a> | <a href="#getting-started"><b>Quickstart</b></a> | <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><b>INT4 Weights</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4"><b>NVFP4 Weights</b></a> | <a href="skills/tela/SKILL.md"><b>Agent Skill</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
+| <a href="#about"><b>Why tela</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#ideogram-46-dev-t2i--multi-ref-image-editing"><b>Ideogram 4.6</b></a> | <a href="#native-2d3d-upscaling---upscaler--relayvsr--seedvr2"><b>Upscalers</b></a> | <a href="#plato-keys---plato-key--small-qwen3-vl-2b--4b--8b-encoders"><b>Plato Keys</b></a> | <a href="#controlnet---controlnet--control"><b>ControlNet</b></a> | <a href="#visual-showcase"><b>Showcase</b></a> | <a href="#getting-started"><b>Quickstart</b></a> | <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><b>INT4 Weights</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4"><b>NVFP4 Weights</b></a> | <a href="skills/tela/SKILL.md"><b>Agent Skill</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
 </p>
 
 > **Supported GPUs:** **NVIDIA RTX 30 / 40 / 50 series only** (`sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` / `sm_121` Blackwell, RTX PRO 6000, and DGX Spark). Older architectures (`sm_75` Turing / RTX 20xx, `sm_80` A100/H100) are not supported.
@@ -57,6 +57,7 @@ What ships in the binary:
 
 - **Faster than ComfyUI 0.45 across every modality:** 2.7×–4.0× faster cold boot and 1.38×–1.60× faster dense **INT8** inference on RTX 4090 (full-fidelity default: `--quant dit=int8 --quant text=int8`), with built-in [Spark](https://arxiv.org/abs/2611.24256) sparse attention and [TeaCache](https://arxiv.org/abs/2411.19108).
 - **Zero-spill CUDA and PTX kernels:** [SageAttention](https://arxiv.org/abs/2410.02367) FP8/INT8, [FlashAttention-2](https://arxiv.org/abs/2307.08691), [SpargeAttn](https://arxiv.org/abs/2502.18137) PV-Skip, `W4A8` Tensor Core GEMMs, and native Blackwell `NVFP4`/`NVFP4A8` GEMMs + [SageAttention3](https://arxiv.org/abs/2505.11594)-style micro-scaled NVFP4 attention.
+- **Native Ideogram 4.6 dev (T2I & Multi-Ref Image Editing):** Zero-Python 9.3B single-stream DiT (`D=256`, 12-step CFG-free Euler), Qwen3-VL-8B 13-layer taps, Flux.2 32-ch VAE, LoRA `:fold`/`:branch`, and C++20 `--snapback` pixel-exact background locking (`2.40 s` 1K DiT / `136.6 ms` VAE / `16.06 s` 2K on RTX 4090, `100.5%` SOL attention, streaming down to `6 GB` VRAM).
 - **Native 2D/3D upscaling (`--upscaler`):** Built-in **RelayVSR** (`2.81–3.07 s` for 73f `1472×2624`, **`2.87×` faster than ComfyUI**, `0.88 s` 2D) and **SeedVR2** (`3B INT8-ConvRot` + `7B Sharp` with default on-the-fly ConvRot-256 `INT8` or `:quant=bf16`, **`1.75×–2.02×` faster than ComfyUI**). Defaults to **`×2` and `INT8-ConvRot`**; run standalone (`-i clip.mp4`, preserving audio & FPS) or chained down to `3 GB` VRAM.
 - **Native Plato Keys (`--plato-key`) & dynamic encoder sizing:** Swap the `25.6 GB` `Qwen3-VL-32B` text encoder for any `Qwen3-VL` `8B`, `4B`, or `2B` checkpoint (`3.63 GB`, **−85.8% disk**) using a `41–81 MB` affine key (`tools/calibrate_plato_key.py`), cutting cold prompt encode **3.8–4.5×** (`8.1–9.7 s → 2.0–2.3 s`) while fitting Ref2VA and 16.82 MP stills inside **`2.51–2.83 GiB` VRAM**.
 - **3 GB VRAM and 8 GiB Host RAM scaling:** Roofline VRAM streaming and sharded NVMe `O_DIRECT` spillover run the full 54B stack under `2.82 GiB` VRAM and `3.57 GiB` host RAM with zero swap. Includes flat-VRAM [MultiDiffusion](https://arxiv.org/abs/2302.08113) up to 60 s+, localized inpainting, `--facefix`, reusable `--refmod` latents, `--shots` storyboards, decoder-free [pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) DWD, and native 16.82 MP stills via [Ostris 2D Image VAE](https://huggingface.co/ostris/ostris_h3_image_vae).
@@ -67,7 +68,57 @@ What ships in the binary:
 
 ## Benchmarks
 
-The hero chart above compares `tela` against ComfyUI 0.45 in identical dense mode with `--spark off` on an idle RTX 4090 at 400 W. Below are apples-to-apples benchmarks for Native 2D/3D Upscaling (`RelayVSR` & `SeedVR2`), Blackwell `NVFP4`, 4-bit Qwen3-VL, Plato Keys, Sub-3 GB VRAM and 8 GiB Host RAM scaling, and RTX 4090 duration scaling.
+The hero chart above compares `tela` against ComfyUI 0.45 in identical dense mode with `--spark off` on an idle RTX 4090 at 400 W. Below are apples-to-apples benchmarks for **Ideogram 4.6 dev**, Native 2D/3D Upscaling (`RelayVSR` & `SeedVR2`), Blackwell `NVFP4`, 4-bit Qwen3-VL, Plato Keys, Sub-3 GB VRAM and 8 GiB Host RAM scaling, and RTX 4090 duration scaling.
+
+### Ideogram 4.6 dev (T2I & Multi-Ref Image Editing)
+
+`tela` runs [**Ideogram 4.6 dev**](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) natively in bare-metal C++20/CUDA: 9.3B 34-layer single-stream DiT (`D=256`, 12 steps, CFG-free Euler, automatic per-resolution LogitNormal shift), **Qwen3-VL-8B** 13-layer tapped text conditioning (bundled `qwen2-tokenizer`), **Flux.2 32-ch VAE**, LoRA `:fold`/`:branch`, CUDA Graphs, streaming residency down to `6 GB` VRAM (`0/2048` bit-exact diff vs resident), and C++20 `--snapback` (`on` by default, `67.19 dB` / `98.76%` pixel-exact vs `snapback.py`).
+
+| Workload (12 Steps · INT8-ConvRot) | RTX 4090 (`sm_89`) | RTX 3090 (`sm_86`) |
+|---|---|---|
+| **`1024×1024` T2I** | DiT **`2.40 s`** · VAE **`136.6 ms`** · E2E **`6.25 s`** (`5.63 s` warm) | DiT **`5.00 s`** · VAE load `45 ms` |
+| **`1024×1280` 2-Ref Fusion** | DiT **`4.98 s`** · VAE **`136.0 ms`** · E2E **`7.44 s`** | DiT **`11.16 s`** |
+| **`2048×2048` Native 2K** (`16,384` tok) | DiT **`16.06 s`** · VAE **`341.2 ms`** · E2E **`17.89 s`** | DiT **`33.14 s`** |
+
+`attn_d256_f16` hits **`293.6 TF` (`100.5%` SOL)** on RTX 4090 and **`115.0 TF` (`87.4%` SOL)** on RTX 3090 with `0` hot register spills and `0` `compute-sanitizer` racecheck/synccheck hazards.
+
+```bash
+# 1. Download INT8-ConvRot weights (license-gated HF repo: accept license & run `huggingface-cli login`)
+#    Optional: also add diffusion_models/ideogram_4.6_bf16.safetensors for --quant dit=bf16.
+huggingface-cli download ideogram-ai/Ideogram-4.6-dev-Comfy \
+  diffusion_models/ideogram_4.6_int8_convrot.safetensors \
+  text_encoders/qwen3vl_8b_int8_convrot.safetensors \
+  vae/flux2-vae.safetensors \
+  --local-dir "${TELA_MODELS:-$HOME/.tela/models}"
+
+# 2. 1024x1024 Text-to-Image & typography (2.40 s DiT on RTX 4090)
+tela render --checkpoint ideogram_4.6_int8_convrot.safetensors --steps 12 --seed 42 \
+  --prompt 'Minimalist Swiss poster on warm cotton paper reading "MILANO DESIGN WEEK" in bold black grotesque.' \
+  -o poster_1k.png
+
+# 3. Single-ref edit (omit --size to match ref[0]; --snapback on [default] locks background pixel-exact)
+tela render --checkpoint ideogram_4.6_int8_convrot.safetensors --ref photo.png --snapback on --steps 12 --seed 42 \
+  --prompt "Change her denim jacket to a tailored charcoal wool blazer, keeping face, hair, and background unchanged." \
+  -o edit_blazer.png
+
+# 4. Multi-ref fusion (2-ref / 3-ref identity + outfit + scene; set --size & --snapback off)
+tela render --checkpoint ideogram_4.6_int8_convrot.safetensors \
+  --ref subject.png --ref outfit.png --ref courtyard.png --size 1024x1280 --snapback off --steps 12 --seed 42 \
+  --prompt "Photograph of the woman from the first image wearing the outfit from the second image inside the courtyard from the third image." \
+  -o fusion_3ref.png
+
+# 5. Native 2048x2048 2K poster (16.06 s DiT), low-VRAM streaming (--vram-budget 8gb), BF16, or LoRA :fold
+tela render --checkpoint ideogram_4.6_int8_convrot.safetensors --size 2048x2048 --steps 12 --seed 77 \
+  --prompt 'High-fashion 2K campaign poster reading "ATELIER MILANO" above a travertine pavilion at dusk.' -o poster_2k.png
+tela render --checkpoint ideogram_4.6_int8_convrot.safetensors --vram-budget 8gb --ref photo.png --snapback on \
+  --prompt "Replace the coffee mug with a matte black stoneware cup." -o edit_8gb.png
+tela render --checkpoint ideogram_4.6_bf16.safetensors --quant dit=bf16 --quant text=int8 --size 1024x1024 \
+  --prompt "Macro studio still life of brushed titanium watch gears on dark slate." -o out_bf16.png
+tela render --checkpoint ideogram_4.6_int8_convrot.safetensors --lora adapter.safetensors:1.0:fold --size 1024x1024 \
+  --prompt "Editorial portrait on warm grey seamless backdrop, 85mm lens." -o out_lora.png
+```
+
+See [`skills/tela/models/ideogram-4.6.md`](skills/tela/models/ideogram-4.6.md) for chained multi-turn edits (`e01 -> e02 -> e03`), `--snapback` tuning, oversized `>16.7 MP` ref auto-downscale rules, and full prompting craft, plus [`docs/cli.md`](docs/cli.md) for all flags.
 
 ### Native 2D/3D Upscaling (`--upscaler` · RelayVSR & SeedVR2)
 
@@ -786,6 +837,9 @@ tela render \
 | [`viggle_remake_swap_pruned_int8_convrot.safetensors`](https://huggingface.co/Viggle/Viggle-Remake/blob/main/int8/viggle_remake_swap_pruned_int8_convrot.safetensors) | `21.0 GB` | `dit=int8` *(default)* | All | Official [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) 6-step sheet and pinned keyframe swap |
 | [`viggle_remake_edit_pruned_int8_convrot.safetensors`](https://huggingface.co/Viggle/Viggle-Remake/blob/main/int8/viggle_remake_edit_pruned_int8_convrot.safetensors) | `21.0 GB` | `dit=int8` *(default)* | All | Official [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) 6-step pinned keyframe video editing |
 | [`qwen3vl_32b_minimax_h3_int8_convrot.safetensors`](https://huggingface.co/Comfy-Org/MiniMax-H3) | `27.14 GB` | `text=int8` *(default)* | All | Official Qwen3-VL 32B INT8 text/vision encoder oracle |
+| [`ideogram_4.6_int8_convrot.safetensors`](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) | `9.0 GB` | `dit=int8` *(default)* | All | Official [Ideogram 4.6 dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) 9.3B INT8-ConvRot DiT (`2.40 s` 1K, `16.06 s` 2K) |
+| [`ideogram_4.6_bf16.safetensors`](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) | `18.0 GB` | `dit=bf16` *(opt)* | All | Official Ideogram 4.6 dev BF16 DiT (native BF16 or on-the-fly ConvRot-256 INT8) |
+| [`qwen3vl_8b_int8_convrot.safetensors`](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) | `8.8 GB` | `text=int8` *(default)* | All | Official Qwen3-VL-8B INT8 text encoder for Ideogram 4.6 dev (13-layer taps) |
 | [`minimax-h3-ref2va-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-ref2va-int4.safetensors) | `11.77 GB` | `dit=w4a8` *(opt)* | All | Full-Hessian HSVDQuant + Hadamard-GPTQ of `Singularity v1.3` for Ref2VA and I2V |
 | [`minimax-h3-fl2va-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-fl2va-int4.safetensors) | `11.78 GB` | `dit=w4a8` *(opt)* | All | Audio+Video balanced Full-Hessian quant of `FL2VA`; 50/50 resident on 24 GB up to 25 s |
 | [`minimax-h3-image-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-image-int4.safetensors) | `11.79 GB` | `dit=w4a8` *(opt)* | All | Native 8–16 MP T2I and `--ref` Full-Hessian quant · `−59.7%` Hessian error · `13.1 GiB` VRAM |
@@ -858,6 +912,7 @@ Everything in `tela` is written from scratch in C++20 and CUDA with zero registe
 | Paper / Project | Reference | Usage in `tela` |
 |---|---|---|
 | **MiniMax-H3 & H3-Image** | [MiniMaxAI/MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) · [Comfy-Org/MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image) | 50-block 20B Ref2VA/FL2VA/Image DiT, 2.4B ViT3D Video VAE, 2D Image VAE, BigVGAN Audio VAE |
+| **Ideogram 4.6 dev & Flux.2 VAE** | [ideogram-ai/Ideogram-4.6-dev-Comfy](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) | 34-layer 9.3B single-stream DiT (`D=256`, 12-step CFG-free Euler), Qwen3-VL-8B 13-layer taps, Flux.2 32-ch VAE, `--snapback` |
 | **Ostris 2D Image VAE** | [ostris/ostris_h3_image_vae](https://huggingface.co/ostris/ostris_h3_image_vae) | Default `--image-vae auto` 2D FP16 decoder eliminating 16 px ViT patch seams at zero extra decode cost |
 | **HSVDQuant** | [`arXiv:2610.11315`](https://arxiv.org/abs/2610.11315) | Coupled Hadamard + low-rank SVD quantization with `g=256`, `r=32`, `T=3` alternating deflation |
 | **SVDQuant / Nunchaku** | [`arXiv:2411.05007`](https://arxiv.org/abs/2411.05007) | Rank-32 BF16 residual branch absorbing activation outliers alongside INT4 and Blackwell NVFP4 GEMMs |
