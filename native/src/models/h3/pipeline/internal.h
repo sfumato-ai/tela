@@ -134,6 +134,8 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
                                engine::Cache& cache, cudaStream_t stream, RenderState& s, engine::RenderResult& out);
 
 std::pair<int, int> resolve_upscale_target_size(const model::LatentUpscalerSpec& spec, int src_w, int src_h);
+engine::AudioMode stage2_audio_mode(model::LatentUpscaleMode mode, engine::AudioMode stage1_mode,
+                                    bool has_audio_latent) noexcept;
 void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common);
 TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head);
 void check_two_stage_upfront(const model::Options& opts, const model::Model& model, RenderState& s);
