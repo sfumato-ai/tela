@@ -43,6 +43,7 @@ if [[ $# -eq 0 ]]; then
   exit 2
 fi
 
+OUT="${OUT%.ncu-repz}"
 OUT="${OUT%.ncu-rep}"
 
 if ! [[ "$LAUNCH_COUNT" =~ ^[0-9]+$ && "$LAUNCH_SKIP" =~ ^[0-9]+$ ]]; then
@@ -112,17 +113,22 @@ NCU_ARGS+=(
   --launch-count "$LAUNCH_COUNT"
 )
 
-echo "==> Capturing Nsight Compute report to ${OUT}.ncu-rep" >&2
+echo "==> Capturing Nsight Compute report to ${OUT}.ncu-rep[z]" >&2
 "$NCU" "${NCU_ARGS[@]}" "$@"
 
-if [[ ! -f "${OUT}.ncu-rep" ]]; then
-  echo "error: expected report not found: ${OUT}.ncu-rep" >&2
+REPORT=""
+if [[ -f "${OUT}.ncu-rep" ]]; then
+  REPORT="${OUT}.ncu-rep"
+elif [[ -f "${OUT}.ncu-repz" ]]; then
+  REPORT="${OUT}.ncu-repz"
+else
+  echo "error: expected report not found: ${OUT}.ncu-rep or ${OUT}.ncu-repz" >&2
   exit 1
 fi
 
 echo ""
-echo "==> Nsight Compute Roofline & Stall Summary (${OUT}.ncu-rep)"
-"$NCU" --import "${OUT}.ncu-rep" --csv --page raw | python3 -c '
+echo "==> Nsight Compute Roofline & Stall Summary (${REPORT})"
+"$NCU" --import "$REPORT" --csv --page raw | python3 -c '
 import csv
 import io
 import re
@@ -301,4 +307,4 @@ for row in table:
     print(fmt_row(row))
 '
 echo ""
-echo "Report saved: ${OUT}.ncu-rep (open in Nsight Compute GUI for full roofline & source stalls)"
+echo "Report saved: ${REPORT} (open in Nsight Compute GUI for full roofline & source stalls)"
