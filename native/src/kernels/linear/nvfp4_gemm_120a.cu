@@ -97,7 +97,6 @@ struct GemmA8Args {
   int branch_count;
   int M, N, K, s_x_stride, s_w_stride, rank;
   bool small_l2;
-  bool m_major;
 };
 
 __device__ __forceinline__ void mma_nvfp4_m16n8k64(float& d0, float& d1, float& d2, float& d3, std::uint32_t a0,
@@ -247,26 +246,19 @@ __device__ __forceinline__ void run_a8_mainloop(SmemA8Main& main, const std::uin
   const bool a_v1 = (bm + a_r0 + 64) < M;
   const bool a_v2 = (bm + a_r0 + 128) < M;
   const bool a_v3 = (bm + a_r0 + 192) < M;
-  const std::uint8_t* a_ptr0 = q_x + w4a8::detail::wide_off(min(bm + a_r0, M - 1), K, a_c * 16);
-  const std::uint8_t* a_ptr1 = q_x + w4a8::detail::wide_off(min(bm + a_r0 + 64, M - 1), K, a_c * 16);
-  const std::uint8_t* a_ptr2 = q_x + w4a8::detail::wide_off(min(bm + a_r0 + 128, M - 1), K, a_c * 16);
-  const std::uint8_t* a_ptr3 = q_x + w4a8::detail::wide_off(min(bm + a_r0 + 192, M - 1), K, a_c * 16);
+  const int a_gr0 = min(bm + a_r0, M - 1);
+  const int a_gr1 = min(bm + a_r0 + 64, M - 1);
+  const int a_gr2 = min(bm + a_r0 + 128, M - 1);
+  const int a_gr3 = min(bm + a_r0 + 192, M - 1);
   const bool b_v0 = valid_n_row_a8<k_dual>(bn, N, n_half, b_r0);
   const int b_gr0 = min(map_n_row_a8<k_dual>(bn, n_half, b_r0), N - 1);
-  const std::uint8_t* b_ptr = q_w + w4a8::detail::wide_off(b_gr0, k_bytes, b_h * 16);
-  const std::uint32_t* sb_ptr = s_w_u32 + b_gr0;
 
-  auto issue_a01 = [&](int kt, int st) {
-    const int k_off = kt * 64;
-    w4a8::detail::cp_async_l2(main.A[st] + a_sm0, a_ptr0 + k_off, a_v0);
-    w4a8::detail::cp_async_l2(main.A[st] + a_sm0 + 4096, a_ptr1 + k_off, a_v1);
-  };
-  auto issue_a23 = [&](int kt, int st) {
-    const int k_off = kt * 64;
-    w4a8::detail::cp_async_l2(main.A[st] + a_sm0 + 8192, a_ptr2 + k_off, a_v2);
-    w4a8::detail::cp_async_l2(main.A[st] + a_sm0 + 12288, a_ptr3 + k_off, a_v3);
-  };
-  auto issue_sa_commit = [&](int kt, int st) {
+  auto issue_a = [&](int kt, int st) {
+    const int k_col = kt * 64 + a_c * 16;
+    w4a8::detail::cp_async_l2(main.A[st] + a_sm0, q_x + w4a8::detail::wide_off(a_gr0, K, k_col), a_v0);
+    w4a8::detail::cp_async_l2(main.A[st] + a_sm0 + 4096, q_x + w4a8::detail::wide_off(a_gr1, K, k_col), a_v1);
+    w4a8::detail::cp_async_l2(main.A[st] + a_sm0 + 8192, q_x + w4a8::detail::wide_off(a_gr2, K, k_col), a_v2);
+    w4a8::detail::cp_async_l2(main.A[st] + a_sm0 + 12288, q_x + w4a8::detail::wide_off(a_gr3, K, k_col), a_v3);
     if (tid < 32) {
       const int r = tid * 8;
       const bool pred = (bm + r) < M;
@@ -275,15 +267,12 @@ __device__ __forceinline__ void run_a8_mainloop(SmemA8Main& main, const std::uin
     }
     int4::detail::cp_async_commit();
   };
-  auto issue_a = [&](int kt, int st) {
-    issue_a01(kt, st);
-    issue_a23(kt, st);
-    issue_sa_commit(kt, st);
-  };
 
   auto load_b = [&](int kt, uint4& p0, std::uint16_t& sw0) {
-    p0 = b_v0 ? __ldg(reinterpret_cast<const uint4*>(b_ptr + kt * 32)) : make_uint4(0u, 0u, 0u, 0u);
-    const std::uint32_t w0 = b_v0 ? __ldg(sb_ptr + std::size_t(kt) * s_w_stride) : 0u;
+    const int k_col = kt * 32 + b_h * 16;
+    p0 = b_v0 ? __ldg(reinterpret_cast<const uint4*>(q_w + w4a8::detail::wide_off(b_gr0, k_bytes, k_col)))
+              : make_uint4(0u, 0u, 0u, 0u);
+    const std::uint32_t w0 = b_v0 ? __ldg(s_w_u32 + w4a8::detail::wide_off(kt, s_w_stride, b_gr0)) : 0u;
     sw0 = static_cast<std::uint16_t>(b_h == 0 ? (w0 & 0xFFFFu) : (w0 >> 16));
   };
 
@@ -300,8 +289,8 @@ __device__ __forceinline__ void run_a8_mainloop(SmemA8Main& main, const std::uin
 #pragma unroll
       for (int c = 0; c < 4; ++c) acc[mi][ni][c] = 0.0f;
 
-  uint4 bp0 = make_uint4(0u, 0u, 0u, 0u), bp_nxt = make_uint4(0u, 0u, 0u, 0u);
-  std::uint16_t sw0 = 0u, sw_nxt = 0u;
+  uint4 bp0 = make_uint4(0u, 0u, 0u, 0u);
+  std::uint16_t sw0 = 0u;
 
   issue_a(0, 0);
   load_b(0, bp0, sw0);
@@ -313,7 +302,6 @@ __device__ __forceinline__ void run_a8_mainloop(SmemA8Main& main, const std::uin
     unpack_full(bp0, sw0, 1);
   }
   if (num_k_tiles > 2) load_b(2, bp0, sw0);
-  if (num_k_tiles > 3) load_b(3, bp_nxt, sw_nxt);
   int4::detail::cp_async_wait<1>();
   __syncthreads();
 
@@ -349,12 +337,14 @@ __device__ __forceinline__ void run_a8_mainloop(SmemA8Main& main, const std::uin
     const std::uint8_t* sA = main.A[st];
     const std::uint8_t* sB = main.B_e4m3[st];
     std::uint8_t* dstB = main.B_e4m3[st_iss];
-    const bool has_k2 = (kt + 2 < num_k_tiles);
-    const bool has_k4 = (kt + 4 < num_k_tiles);
+
+    if (kt + 2 < num_k_tiles) issue_a(kt + 2, st_iss);
+    else int4::detail::cp_async_commit();
 
     float2 sc = make_float2(0.0f, 0.0f);
     uint2 lut = make_uint2(0u, 0u);
     uint4 u = make_uint4(0u, 0u, 0u, 0u);
+    const bool has_nxt_ld = (kt + 3 < num_k_tiles);
 #pragma unroll
     for (int ni2 = 0; ni2 < 4; ++ni2) {
       const int n0 = ni2 * 2;
@@ -366,22 +356,12 @@ __device__ __forceinline__ void run_a8_mainloop(SmemA8Main& main, const std::uin
                                  fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb[ni2][0], fb[ni2][1], sfa[m], sfb[ni2][0]);
         mma_mxfp8_m16n8k32<0, 0>(acc[m][n1][0], acc[m][n1][1], acc[m][n1][2], acc[m][n1][3],
                                  fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb[ni2][2], fb[ni2][3], sfa[m], sfb[ni2][1]);
-        if (ni2 == 0 && mi == 0) {
-          if (has_k2) issue_a01(kt + 2, st_iss);
-        } else if (ni2 == 0 && mi == 1) {
-          sc = rescale_sf_pair(sw0, main.sB[st_iss], b_r0, b_h);
-        } else if (ni2 == 0 && mi == 3) {
-          lut = build_e4m3_lut(sc.x);
-        } else if (ni2 == 1 && mi == 0) {
-          if (has_k2) issue_a23(kt + 2, st_iss);
-        } else if (ni2 == 1 && mi == 1) {
-          u.x = prmt_e2m1x8_to_e4m3x8(bp0.x, lut, u.y);
-        } else if (ni2 == 1 && mi == 3) {
+        if (ni2 == 0 && mi == 0) sc = rescale_sf_pair(sw0, main.sB[st_iss], b_r0, b_h);
+        else if (ni2 == 0 && mi == 2) lut = build_e4m3_lut(sc.x);
+        else if (ni2 == 1 && mi == 0) u.x = prmt_e2m1x8_to_e4m3x8(bp0.x, lut, u.y);
+        else if (ni2 == 1 && mi == 2) {
           u.z = prmt_e2m1x8_to_e4m3x8(bp0.y, lut, u.w);
           *reinterpret_cast<uint4*>(dstB + bs8_0a) = u;
-        } else if (ni2 == 2 && mi == 0) {
-          if (has_k2) issue_sa_commit(kt + 2, st_iss);
-          else int4::detail::cp_async_commit();
         }
         if (ni2 == 3) {
           int4::detail::ldmatrix_x4(fa[m][0], fa[m][1], fa[m][2], fa[m][3], sA + (a_off0 ^ 32) + m * 1024);
@@ -412,11 +392,8 @@ __device__ __forceinline__ void run_a8_mainloop(SmemA8Main& main, const std::uin
         else if (ni2 == 1 && mi == 0) {
           u.z = prmt_e2m1x8_to_e4m3x8(bp0.w, lut, u.w);
           *reinterpret_cast<uint4*>(dstB + (bs8_0a ^ 16)) = u;
-        } else if (ni2 == 2 && mi == 0) {
-          bp0 = bp_nxt;
-          sw0 = sw_nxt;
-          if (has_k4) load_b(kt + 4, bp_nxt, sw_nxt);
         }
+        if (ni2 == 2 && mi == 0 && has_nxt_ld) load_b(kt + 3, bp0, sw0);
         if (ni2 == 3 && kt + 1 < num_k_tiles) {
           int4::detail::ldmatrix_x4(fa[m][0], fa[m][1], fa[m][2], fa[m][3], sA_n + a_off0 + m * 1024);
           sfa[m] = main.sA[st_nxt][wm * 64 + m * 16 + sfa_lane];
@@ -529,8 +506,8 @@ __device__ __forceinline__ void store_epilogue_a8(__nv_bfloat16* sC, const float
         const int r = r_base + it * 32, c = t8 * 8;
         const int g_row = bm + half_m * 128 + r, g_col = bn + c;
         if (g_row < M && g_col < n_half) {
-          *reinterpret_cast<uint4*>(y + std::size_t(g_row) * n_half + g_col) =
-              *reinterpret_cast<const uint4*>(sC + r * kLD + c);
+          const float4 vo = *reinterpret_cast<const float4*>(sC + r * kLD + c);
+          l2::store_f32x4_cs(reinterpret_cast<float*>(y + std::size_t(g_row) * n_half + g_col), vo);
         }
       }
       if (half_m == 0) __syncthreads();
@@ -847,7 +824,7 @@ __global__ void __launch_bounds__(k_threads, 1) nvfp4_gemm_kernel(TELA_GRID_CONS
 }
 
 template <EpilogueKind Epilogue, bool HasBias, bool HasBranch = false>
-__global__ void __launch_bounds__(k_threads, 1) nvfp4a8_gemm_kernel(TELA_GRID_CONSTANT GemmA8Args a) {
+__global__ void __launch_bounds__(k_threads, 1) nvfp4a8_gemm_kernel(GemmA8Args a) {
   constexpr bool k_dual = (Epilogue == EpilogueKind::dual_swiglu);
   extern __shared__ std::uint8_t smem_raw[];
   SmemA8Union& sm = *reinterpret_cast<SmemA8Union*>(smem_raw);
@@ -855,77 +832,66 @@ __global__ void __launch_bounds__(k_threads, 1) nvfp4a8_gemm_kernel(TELA_GRID_CO
   const int n_half = a.N >> 1;
   const int n_tiles = k_dual ? ((n_half + 63) / 64) : ((a.N + k_a8_bn - 1) / k_a8_bn);
   const int m_tiles = (a.M + k_a8_bm - 1) / k_a8_bm;
-  const int total_tiles = m_tiles * n_tiles;
-  if (int(blockIdx.x) >= total_tiles) return;
+  int tile_m = 0, tile_n = 0;
+  w4a8::detail::map_cta(blockIdx.x, m_tiles, n_tiles, a.small_l2, tile_m, tile_n);
 
+  const int bm = tile_m * k_a8_bm;
+  const int bn = k_dual ? (tile_n * 64) : (tile_n * k_a8_bn);
   const auto [tid, warp, lane, wm, wn, gid, t4] = int4::detail::warp_coord<1>();
-  kernels::pdl_wait();
 
-  for (int cta_id = int(blockIdx.x); cta_id < total_tiles; cta_id += int(gridDim.x)) {
-    int tile_m = 0, tile_n = 0;
-    if (a.m_major) w4a8::detail::map_cta(cta_id, n_tiles, m_tiles, a.small_l2, tile_n, tile_m);
-    else w4a8::detail::map_cta(cta_id, m_tiles, n_tiles, a.small_l2, tile_m, tile_n);
+  if constexpr (!HasBranch) kernels::pdl_wait();
 
-    const int bm = tile_m * k_a8_bm;
-    const int bn = k_dual ? (tile_n * 64) : (tile_n * k_a8_bn);
+  float acc[4][8][4];
+  run_a8_mainloop<k_dual>(sm.main, a.q_x, a.s_x_u16, a.q_w, a.s_w_u32, a.M, a.N, a.K, a.s_x_stride, a.s_w_stride, bm,
+                          bn, acc);
 
-    float acc[4][8][4];
-    run_a8_mainloop<k_dual>(sm.main, a.q_x, a.s_x_u16, a.q_w, a.s_w_u32, a.M, a.N, a.K, a.s_x_stride, a.s_w_stride, bm,
-                            bn, acc);
-
-    const float w_s2 = *a.w_scale_2;
+  const float w_s2 = *a.w_scale_2;
 #pragma unroll
-    for (int mi = 0; mi < 4; ++mi)
+  for (int mi = 0; mi < 4; ++mi)
 #pragma unroll
-      for (int ni = 0; ni < 8; ++ni)
+    for (int ni = 0; ni < 8; ++ni)
 #pragma unroll
-        for (int c = 0; c < 4; ++c) acc[mi][ni][c] *= w_s2;
+      for (int c = 0; c < 4; ++c) acc[mi][ni][c] *= w_s2;
 
-    if (a.rank == k_default_rank && a.lora_t != nullptr && a.lora_up != nullptr)
-      add_lowrank_a8<k_dual>(smem_raw, a.lora_t, a.lora_up, a.M, a.N, k_default_rank, bm, bn, acc);
-    if constexpr (HasBranch) {
+  if (a.rank == k_default_rank && a.lora_t != nullptr && a.lora_up != nullptr)
+    add_lowrank_a8<k_dual>(smem_raw, a.lora_t, a.lora_up, a.M, a.N, k_default_rank, bm, bn, acc);
+  if constexpr (HasBranch) {
+    kernels::pdl_wait();
 #pragma unroll 1
-      for (int bi = 0; bi < a.branch_count; ++bi) {
-        const auto& br = a.branches[bi];
-        add_lowrank_a8<k_dual>(smem_raw, br.mid, br.up, a.M, a.N, br.rank, bm, bn, acc);
-      }
+    for (int bi = 0; bi < a.branch_count; ++bi) {
+      const auto& br = a.branches[bi];
+      add_lowrank_a8<k_dual>(smem_raw, br.mid, br.up, a.M, a.N, br.rank, bm, bn, acc);
     }
-
-    store_epilogue_a8<Epilogue, HasBias>(sm.epi.buf, acc, a.bias, a.y, a.gate, a.M, a.N, bm, bn, tid, wm, wn, gid, t4);
-    if (cta_id + int(gridDim.x) < total_tiles) __syncthreads();
   }
-  kernels::pdl_launch_dependents();
+
+  store_epilogue_a8<Epilogue, HasBias>(sm.epi.buf, acc, a.bias, a.y, a.gate, a.M, a.N, bm, bn, tid, wm, wn, gid, t4);
 }
 
 template <EpilogueKind Epilogue, bool HasBias, bool HasBranch = false>
 void launch_typed(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, int s_x_stride, cudaStream_t stream,
                   Path path, const SwiGLUBranch* branches = nullptr, int branch_count = 0) {
   const bool pdl = kernels::device_supports_pdl();
-  const int sm_count = kernels::device_sm_count();
-  const std::size_t l2_bytes = device_l2_bytes();
-  const std::size_t b_bytes = std::size_t(w.rows) * std::size_t(w.cols) / 2;
 
   if (path == Path::w4a8) {
     const int m_tiles = (x.rows + k_a8_bm - 1) / k_a8_bm;
     const int n_tiles =
         (Epilogue == EpilogueKind::dual_swiglu) ? (((w.rows / 2) + 63) / 64) : ((w.rows + k_a8_bn - 1) / k_a8_bn);
-    const int total_tiles = m_tiles * n_tiles;
-    if (total_tiles <= 0) return;
-    const std::size_t a_bytes = std::size_t(x.rows) * std::size_t(w.cols);
-    const bool m_major = (b_bytes <= l2_bytes) && (a_bytes > b_bytes) && (m_tiles > n_tiles);
-    const int grid = std::min(total_tiles, sm_count);
+    const int grid = m_tiles * n_tiles;
+    if (grid <= 0) return;
     const int dev = kernels::configure_smem<nvfp4a8_gemm_kernel<Epilogue, HasBias, HasBranch>, true>(int(k_smem_a8_bytes));
     GemmA8Args args{
         static_cast<const std::uint8_t*>(x.codes), reinterpret_cast<const std::uint16_t*>(x.block_scale),
         static_cast<const std::uint8_t*>(w.codes), reinterpret_cast<const std::uint32_t*>(w.block_scale), w.scale,
         x.lora_t, w.lora_up, w.bias, y, gate, {}, branch_count, x.rows, w.rows, w.cols, s_x_stride,
         scale_row_stride(w.scale_stride > 0 ? w.scale_stride : w.rows), w.rank, int4::detail::use_n_serpentine_swizzle(dev),
-        m_major,
     };
     for (int i = 0; i < branch_count; ++i) args.branches[i] = branches[i];
     CUDA_CHECK(kernels::pdl_launch(nvfp4a8_gemm_kernel<Epilogue, HasBias, HasBranch>, dim3(grid), dim3(k_threads),
                                    k_smem_a8_bytes, stream, pdl, args));
   } else {
+    const int sm_count = kernels::device_sm_count();
+    const std::size_t l2_bytes = device_l2_bytes();
+    const std::size_t b_bytes = std::size_t(w.rows) * std::size_t(w.cols) / 2;
     const int m_tiles = (x.rows + k_bm - 1) / k_bm;
     const int n_tiles =
         (Epilogue == EpilogueKind::dual_swiglu) ? (((w.rows / 2) + 127) / 128) : ((w.rows + k_bn - 1) / k_bn);

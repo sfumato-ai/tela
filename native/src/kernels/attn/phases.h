@@ -83,13 +83,7 @@ void prepare_dense_fp4_120a(const Source& src, const std::int32_t* order, int ro
 void run_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
                         Shape shape, Fp4PvMode pv_mode, __nv_bfloat16* out, cudaStream_t stream, int out_heads = 0,
                         int kv_rows = 0);
-void scatter_dense_fp4_120a(const __nv_bfloat16* q_src, const __nv_bfloat16* k_src, const __nv_bfloat16* v_src,
-                            std::size_t row_stride, const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm,
-                            const __nv_bfloat16* rope, float eps, int start_row, int count, int rows, int queries,
-                            int heads, int total_heads, int head_offset, int tiles, const std::int32_t* dense_inv,
-                            const DenseOperands& ops, __nv_bfloat16* v_bf16_tmp, float* v_peak_next,
-                            bool reuse_v_scale, bool is_tail, cudaStream_t stream);
-void pad_last_tile_fp4_120a(int rows, int heads, int tiles, const DenseOperands& ops, cudaStream_t stream);
+void repack_dense_int8_to_fp4_120a(const DenseOperands& ops, int rows, int heads, cudaStream_t stream);
 Shape pick_fp4_shape_120a(const Device& device, Fp4PvMode pv_mode);
 
 struct SparkArgs {

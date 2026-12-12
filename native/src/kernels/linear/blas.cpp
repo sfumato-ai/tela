@@ -176,12 +176,6 @@ bool select_algo(cublasLtHandle_t lt, int sm, const AlgoKey& key, const DenseGem
                                                   sizeof(ws_bytes)),
              "PREF_WORKSPACE");
   }
-  if (g.compute != CUBLAS_COMPUTE_16F) {
-    const std::uint32_t red_mask = CUBLASLT_REDUCTION_SCHEME_NONE | CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
-    check_lt(cublasLtMatmulPreferenceSetAttribute(pg.pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_mask,
-                                                  sizeof(red_mask)),
-             "PREF_REDUCTION");
-  }
   if (g.min_align > 0) {
     for (auto attr : {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
                       CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES}) {

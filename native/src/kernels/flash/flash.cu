@@ -475,9 +475,8 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     __syncthreads();
   }
 
-  const bool active_warp = (q_local0 + warp * 16) < seg_len;
   uint32_t qa[k_iters][4];
-  if (active_warp) {
+  {
     const int row_in_16 = ((lane >> 3) & 1) * 8 + (lane & 7);
     const int half = lane >> 4;
 #pragma unroll
@@ -610,18 +609,16 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
       cp_commit();
       next_slot = (next_slot + 1 == stages) ? 0 : (next_slot + 1);
 
-      if (active_warp) {
-        const uint32_t cur = base + uint32_t(slot * stage_bytes);
-        float s[8][4];
-        compute_qk<D, k_iters, T>(cur, qa, (lane >> 4) * 8 + (lane & 7), (lane >> 3) & 1, s);
-        apply_mask(t, s);
-        online_softmax_rescale<o_ntiles>(s, scale_log2, m, l, o);
-        uint32_t pa[2][4];
-        float sum[2] = {0.f, 0.f};
-        pack_p_chunk<Traits<T>::pack2>(s, 0, scale_log2, -m[0], -m[1], sum, pa[0]);
-        accumulate_pv_interleaved<D, k_iters, o_ntiles, T, !(D == 64 && warps == 8)>(
-            cur + half_bytes, s, scale_log2, m, l, lane, pa, sum, o);
-      }
+      const uint32_t cur = base + uint32_t(slot * stage_bytes);
+      float s[8][4];
+      compute_qk<D, k_iters, T>(cur, qa, (lane >> 4) * 8 + (lane & 7), (lane >> 3) & 1, s);
+      apply_mask(t, s);
+      online_softmax_rescale<o_ntiles>(s, scale_log2, m, l, o);
+      uint32_t pa[2][4];
+      float sum[2] = {0.f, 0.f};
+      pack_p_chunk<Traits<T>::pack2>(s, 0, scale_log2, -m[0], -m[1], sum, pa[0]);
+      accumulate_pv_interleaved<D, k_iters, o_ntiles, T, !(D == 64 && warps == 8)>(
+          cur + half_bytes, s, scale_log2, m, l, lane, pa, sum, o);
       slot = (slot + 1 == stages) ? 0 : (slot + 1);
     }
     cp_wait<0>();
@@ -639,24 +636,20 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
       cp_commit();
 
       float s[8][4];
+      compute_qk<D, k_iters, T>(base + uint32_t(sk * half_bytes), qa, (lane >> 4) * 8 + (lane & 7), (lane >> 3) & 1, s);
+      apply_mask(t, s);
+      online_softmax_rescale<o_ntiles>(s, scale_log2, m, l, o);
       uint32_t pa[2][4];
       float sum[2] = {0.f, 0.f};
-      if (active_warp) {
-        compute_qk<D, k_iters, T>(base + uint32_t(sk * half_bytes), qa, (lane >> 4) * 8 + (lane & 7), (lane >> 3) & 1, s);
-        apply_mask(t, s);
-        online_softmax_rescale<o_ntiles>(s, scale_log2, m, l, o);
-        pack_p_chunk<Traits<T>::pack2>(s, 0, scale_log2, -m[0], -m[1], sum, pa[0]);
-      }
+      pack_p_chunk<Traits<T>::pack2>(s, 0, scale_log2, -m[0], -m[1], sum, pa[0]);
 
       cp_wait<1>();
       __syncthreads();
       if (t + 1 < total_tiles) issue_half(t + 1, true, base + uint32_t(sk * half_bytes));
       cp_commit();
 
-      if (active_warp) {
-        accumulate_pv_interleaved<D, k_iters, o_ntiles, T>(base + uint32_t(sv * half_bytes), s, scale_log2, m, l, lane,
-                                                           pa, sum, o);
-      }
+      accumulate_pv_interleaved<D, k_iters, o_ntiles, T, false>(base + uint32_t(sv * half_bytes), s, scale_log2, m, l,
+                                                                lane, pa, sum, o);
       const int old_sk = sk, old_sv = sv, old_sf = sf;
       sk = old_sf;
       sv = old_sk;
@@ -664,7 +657,6 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     }
     cp_wait<0>();
   }
-  if (!active_warp) return;
 
 #pragma unroll
   for (int r = 0; r < 2; ++r) {

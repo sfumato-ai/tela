@@ -1172,7 +1172,6 @@ struct DualSwiGLU {
   static_assert(sizeof(EpiStorage) <= sizeof(typename Mma::SharedStorage), "epilogue must reuse mainloop smem");
 };
 
-template <bool StreamStore>
 __global__ void __launch_bounds__(256, 1)
 dual_swiglu_kernel(int m, int h, int k,
                    const std::int8_t* __restrict__ a, const float* __restrict__ x_scale,
@@ -1265,8 +1264,7 @@ dual_swiglu_kernel(int m, int h, int k,
                                       __fdividef(g1.y, 1.f + __expf(-g1.y)) * u1.y);
         po[3] = __floats2bfloat162_rn(__fdividef(g1.z, 1.f + __expf(-g1.z)) * u1.z,
                                       __fdividef(g1.w, 1.f + __expf(-g1.w)) * u1.w);
-        constexpr l2::Evict kEv = StreamStore ? l2::Evict::first : l2::Evict::none;
-        l2::st16<kEv>(y + std::size_t(r_glob) * h + bn * 128 + col_vec, vo, l2::policy<kEv>());
+        l2::st16<l2::Evict::first>(y + std::size_t(r_glob) * h + bn * 128 + col_vec, vo, l2::policy<l2::Evict::first>());
       }
     }
     if (mi < 3) __syncthreads();
@@ -1764,7 +1762,7 @@ void launch_direct_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, const
     if (stream_store) run.template operator()<Swz, true>();
     else run.template operator()<Swz, false>();
   };
-  if (small_l2 && m >= 8192) run_swz.template operator()<4>();
+  if (small_l2 && m >= 4096) run_swz.template operator()<4>();
   else run_swz.template operator()<8>();
 }
 
@@ -1776,7 +1774,7 @@ void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t st
     return;
   }
   const bool small_l2 = kernels::device_l2_bytes() < (32ull << 20);
-  const bool direct_ok = (w.rows >= DirectGemm::Tile::kN * 16) && (w.rows % 8 == 0) && (w.cols % 16 == 0) &&
+  const bool direct_ok = (w.rows >= 16384) && (w.rows % 8 == 0) && (w.cols % 16 == 0) &&
                          kernels::is_aligned16(x.codes) && kernels::is_aligned16(w.codes) &&
                          kernels::is_aligned16(y) && (reinterpret_cast<std::uintptr_t>(w.scale) % 8 == 0) &&
                          (!w.bias || (reinterpret_cast<std::uintptr_t>(w.bias) % 4 == 0));
@@ -1832,22 +1830,15 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
   }
   const int m = x.rows, h = w.rows / 2, k = w.cols;
   constexpr std::size_t smem_bytes = sizeof(DualSwiGLU::SharedStorage);
-  const std::size_t working_bytes = std::size_t(m) * std::size_t(k) + std::size_t(2 * h) * std::size_t(k) +
-                                    std::size_t(m) * std::size_t(h) * sizeof(__nv_bfloat16);
-  const bool stream_store = working_bytes > kernels::device_l2_bytes();
   const bool pdl_on = kernels::device_supports_pdl();
   DualSwiGLU::Swizzle swizzle;
   const cutlass::gemm::GemmCoord grid_shape = swizzle.get_tiled_shape({m, h, k}, {128, 128, 64}, 1);
   const dim3 grid = swizzle.get_grid_shape(grid_shape);
   const int log_tile = swizzle.get_log_tile(grid_shape);
-  auto run = [&]<bool StreamS>() {
-    kernels::configure_smem<dual_swiglu_kernel<StreamS>>(int(smem_bytes));
-    CUDA_CHECK(kernels::pdl_launch(dual_swiglu_kernel<StreamS>, grid, dim3(256), smem_bytes, stream, pdl_on, m, h, k,
-                                   static_cast<const std::int8_t*>(x.codes), x.scale,
-                                   static_cast<const std::int8_t*>(w.codes), w.scale, w.bias, y, log_tile));
-  };
-  if (stream_store) run.template operator()<true>();
-  else run.template operator()<false>();
+  kernels::configure_smem<dual_swiglu_kernel>(int(smem_bytes));
+  CUDA_CHECK(kernels::pdl_launch(dual_swiglu_kernel, grid, dim3(256), smem_bytes, stream, pdl_on, m, h, k,
+                                 static_cast<const std::int8_t*>(x.codes), x.scale,
+                                 static_cast<const std::int8_t*>(w.codes), w.scale, w.bias, y, log_tile));
 }
 
 std::size_t swiglu_quant_scratch_bytes(int rows, int h) {

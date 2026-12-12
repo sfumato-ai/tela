@@ -89,7 +89,7 @@ bool is_fused_int4_qnorm(linear::Format format, linear::Path path, const linear:
 
 bool is_fused_nvfp4_qnorm(linear::Format format, linear::Path path, const linear::Weight& w) noexcept {
   return format == linear::Format::nvfp4 && path != linear::Path::w4a8 && w.rank == 32 && w.lora_down != nullptr &&
-         (w.cols % 256) == 0;
+         (w.cols % 256) == 0 && w.cols <= 5376;
 }
 
 bool can_emit_qnorm(linear::Format format, linear::Path path, const linear::Weight& w) noexcept {

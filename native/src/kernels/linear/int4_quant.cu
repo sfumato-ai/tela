@@ -318,15 +318,17 @@ __global__ void __launch_bounds__(256, 3)
   }
 }
 
-template <bool ActS8, bool HasNorm, bool HasResidual, bool EmitNorm = false>
-__global__ void __launch_bounds__(256, HasNorm ? 3 : 4)
+template <bool ActS8, bool HasNorm, bool HasResidual, bool EmitNorm = false, int kInnerCfg = 2>
+__global__ void __launch_bounds__(256, kInnerCfg == 1 ? 4 : 3)
     fused_q256_lora_down_r32_kernel(__nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,
                                     const __nv_bfloat16* __restrict__ l_down,
                                     std::conditional_t<ActS8, std::int8_t, std::uint8_t>* __restrict__ q_x,
                                     __half* __restrict__ s_x, __nv_bfloat16* __restrict__ t_out, NormArgs norm_a,
                                     int begin, int rows, int cols, int scale_stride,
                                     __nv_bfloat16* __restrict__ norm_out = nullptr) {
-  constexpr int kBMQ = 16, kR = 32, kBKQ = 256;
+  constexpr int kInner = kInnerCfg;
+  constexpr int kOuter = 1;
+  constexpr int kTileM = 16, kStepM = kTileM * kInner, kBMQ = kStepM * kOuter, kR = 32, kBKQ = 256;
   const int bm = int(blockIdx.x) * kBMQ;
   if (bm >= rows) return;
 
@@ -337,90 +339,97 @@ __global__ void __launch_bounds__(256, HasNorm ? 3 : 4)
   const int wn = wid & 3;
   const int num_g = cols / kBKQ;
 
-  __shared__ __nv_bfloat16 sX[4][kBMQ * 64];
+  __shared__ __nv_bfloat16 sX[4][kStepM * 64];
   __shared__ __nv_bfloat16 sL[4][kR * 64];
-  __shared__ __half sSc[kBMQ];
+  __shared__ __half sSc[kStepM];
+
+  kernels::pdl_wait();
+
+  float inv_rms_row[kInner][2];
+  int mod_idx_row[kInner][2];
+  if constexpr (HasNorm) {
+    const std::uint64_t pf = l2::policy<l2::Evict::first>();
+    const std::uint64_t pl = l2::policy<l2::Evict::last>();
+#pragma unroll
+    for (int it = 0; it < kInner; ++it) {
+      const int lr0 = it * kTileM + wid, lr1 = lr0 + 8;
+      const bool v0 = (bm + lr0 < rows), v1 = (bm + lr1 < rows);
+      const int row0 = begin + (v0 ? (bm + lr0) : 0);
+      const int row1 = begin + (v1 ? (bm + lr1) : 0);
+      int m0 = 0, m1 = 0;
+      if (lane == 0) {
+        if (v0) m0 = norm::find_mod(norm_a.ranges, norm_a.count, norm_a.row_mod, row0);
+        if (v1) m1 = norm::find_mod(norm_a.ranges, norm_a.count, norm_a.row_mod, row1);
+      }
+      mod_idx_row[it][0] = __shfl_sync(kAllLanes, m0, 0);
+      mod_idx_row[it][1] = __shfl_sync(kAllLanes, m1, 0);
+      const std::size_t roff0 = std::size_t(row0) * cols;
+      const std::size_t roff1 = std::size_t(row1) * cols;
+      const std::size_t moff0 = std::size_t(mod_idx_row[it][0]) * norm_a.stride;
+      const std::size_t moff1 = std::size_t(mod_idx_row[it][1]) * norm_a.stride;
+      float sum0 = 0.f, sum1 = 0.f;
+      for (int g = 0; g < num_g; ++g) {
+        const int col = g * kBKQ + lane * 8;
+        uint4 raw0 = v0 ? l2::ld_kv<l2::Evict::last>(x + roff0 + col, pl) : make_uint4(0, 0, 0, 0);
+        uint4 raw1 = v1 ? l2::ld_kv<l2::Evict::last>(x + roff1 + col, pl) : make_uint4(0, 0, 0, 0);
+        if (v0) {
+          float vf[8];
+          unpack_bf16(raw0, vf);
+          if constexpr (HasResidual) {
+            float yv[8], gv[8];
+            unpack_bf16(l2::ld_stream_256b<l2::Evict::first>(norm_a.y + roff0 + col, pf), yv);
+            load_floats8(norm_a.gate + moff0 + col, gv);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) vf[j] = fmaf(yv[j], gv[j], vf[j]);
+            pack_bf16_8(vf, raw0);
+            l2::st16<l2::Evict::last>(x + roff0 + col, raw0, pl);
+            unpack_bf16(raw0, vf);
+          }
+#pragma unroll
+          for (int j = 0; j < 8; ++j) sum0 = fmaf(vf[j], vf[j], sum0);
+        }
+        if (v1) {
+          float vf[8];
+          unpack_bf16(raw1, vf);
+          if constexpr (HasResidual) {
+            float yv[8], gv[8];
+            unpack_bf16(l2::ld_stream_256b<l2::Evict::first>(norm_a.y + roff1 + col, pf), yv);
+            load_floats8(norm_a.gate + moff1 + col, gv);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) vf[j] = fmaf(yv[j], gv[j], vf[j]);
+            pack_bf16_8(vf, raw1);
+            l2::st16<l2::Evict::last>(x + roff1 + col, raw1, pl);
+            unpack_bf16(raw1, vf);
+          }
+#pragma unroll
+          for (int j = 0; j < 8; ++j) sum1 = fmaf(vf[j], vf[j], sum1);
+        }
+      }
+#pragma unroll
+      for (int mask = 16; mask > 0; mask >>= 1) {
+        sum0 += __shfl_xor_sync(kAllLanes, sum0, mask);
+        sum1 += __shfl_xor_sync(kAllLanes, sum1, mask);
+      }
+      inv_rms_row[it][0] = v0 ? rsqrtf(sum0 / float(cols) + norm_a.eps) : 0.f;
+      inv_rms_row[it][1] = v1 ? rsqrtf(sum1 / float(cols) + norm_a.eps) : 0.f;
+    }
+  }
+
+  float acc[kOuter][kInner][4];
+#pragma unroll
+  for (int ot = 0; ot < kOuter; ++ot)
+#pragma unroll
+    for (int it = 0; it < kInner; ++it) acc[ot][it][0] = acc[ot][it][1] = acc[ot][it][2] = acc[ot][it][3] = 0.f;
 
   const int a_r = lane & 15, a_c = (lane >> 4) << 3;
   const int b_r = wn * 8 + (lane & 7), b_c = ((lane >> 3) & 1) << 3;
   const int h_x = lane >> 3, c_x = (lane & 7) << 3;
   const int l_r = tid >> 3, l_c = (tid & 7) << 3;
-  const int gid = lane >> 2, t4 = lane & 3, c0 = wn * 8 + t4 * 2;
   const std::uint64_t pf = l2::policy<l2::Evict::first>();
   const std::uint64_t pl = l2::policy<l2::Evict::last>();
 
-  kernels::pdl_wait();
-
-  float inv_rms_row[2];
-  int mod_idx_row[2];
-  if constexpr (HasNorm) {
-    const int lr0 = wid, lr1 = wid + 8;
-    const bool v0 = (bm + lr0 < rows), v1 = (bm + lr1 < rows);
-    const int row0 = begin + (v0 ? (bm + lr0) : 0);
-    const int row1 = begin + (v1 ? (bm + lr1) : 0);
-    int m0 = 0, m1 = 0;
-    if (lane == 0) {
-      if (v0) m0 = norm::find_mod(norm_a.ranges, norm_a.count, norm_a.row_mod, row0);
-      if (v1) m1 = norm::find_mod(norm_a.ranges, norm_a.count, norm_a.row_mod, row1);
-    }
-    mod_idx_row[0] = __shfl_sync(kAllLanes, m0, 0);
-    mod_idx_row[1] = __shfl_sync(kAllLanes, m1, 0);
-    const std::size_t roff0 = std::size_t(row0) * cols;
-    const std::size_t roff1 = std::size_t(row1) * cols;
-    const std::size_t moff0 = std::size_t(mod_idx_row[0]) * norm_a.stride;
-    const std::size_t moff1 = std::size_t(mod_idx_row[1]) * norm_a.stride;
-    float sum0 = 0.f, sum1 = 0.f;
-    for (int g = 0; g < num_g; ++g) {
-      const int col = g * kBKQ + lane * 8;
-      uint4 raw0 = v0 ? l2::ld_kv<l2::Evict::last>(x + roff0 + col, pl) : make_uint4(0, 0, 0, 0);
-      uint4 raw1 = v1 ? l2::ld_kv<l2::Evict::last>(x + roff1 + col, pl) : make_uint4(0, 0, 0, 0);
-      if (v0) {
-        float vf[8];
-        unpack_bf16(raw0, vf);
-        if constexpr (HasResidual) {
-          float yv[8], gv[8];
-          unpack_bf16(l2::ld_stream_256b<l2::Evict::first>(norm_a.y + roff0 + col, pf), yv);
-          load_floats8(norm_a.gate + moff0 + col, gv);
-#pragma unroll
-          for (int j = 0; j < 8; ++j) vf[j] = fmaf(yv[j], gv[j], vf[j]);
-          pack_bf16_8(vf, raw0);
-          l2::st16<l2::Evict::last>(x + roff0 + col, raw0, pl);
-          unpack_bf16(raw0, vf);
-        }
-#pragma unroll
-        for (int j = 0; j < 8; ++j) sum0 = fmaf(vf[j], vf[j], sum0);
-      }
-      if (v1) {
-        float vf[8];
-        unpack_bf16(raw1, vf);
-        if constexpr (HasResidual) {
-          float yv[8], gv[8];
-          unpack_bf16(l2::ld_stream_256b<l2::Evict::first>(norm_a.y + roff1 + col, pf), yv);
-          load_floats8(norm_a.gate + moff1 + col, gv);
-#pragma unroll
-          for (int j = 0; j < 8; ++j) vf[j] = fmaf(yv[j], gv[j], vf[j]);
-          pack_bf16_8(vf, raw1);
-          l2::st16<l2::Evict::last>(x + roff1 + col, raw1, pl);
-          unpack_bf16(raw1, vf);
-        }
-#pragma unroll
-        for (int j = 0; j < 8; ++j) sum1 = fmaf(vf[j], vf[j], sum1);
-      }
-    }
-#pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-      sum0 += __shfl_xor_sync(kAllLanes, sum0, mask);
-      sum1 += __shfl_xor_sync(kAllLanes, sum1, mask);
-    }
-    inv_rms_row[0] = v0 ? rsqrtf(sum0 / float(cols) + norm_a.eps) : 0.f;
-    inv_rms_row[1] = v1 ? rsqrtf(sum1 / float(cols) + norm_a.eps) : 0.f;
-  }
-
-  float acc[4] = {0.f, 0.f, 0.f, 0.f};
-
   for (int g = 0; g < num_g; ++g) {
     const int k0 = g * kBKQ;
-    const int col = k0 + lane * 8;
 
 #pragma unroll
     for (int q = 0; q < 4; ++q)
@@ -429,104 +438,128 @@ __global__ void __launch_bounds__(256, HasNorm ? 3 : 4)
     cp_async_commit();
 
     float inv_sm[8];
-    load_inv_smooth(smooth_scale, col, inv_sm);
+    load_inv_smooth(smooth_scale, k0 + lane * 8, inv_sm);
 
     float wv[8];
-    if constexpr (HasNorm) unpack_bf16(l2::ld_cached<l2::Evict::last>(norm_a.weight + col, pl), wv);
-
-    const int lrow0 = bm + wid, lrow1 = bm + wid + 8;
-    uint4 raw0 = {0, 0, 0, 0}, raw1 = {0, 0, 0, 0};
-    if (lrow0 < rows) {
-      const std::size_t sr = HasNorm ? std::size_t(begin + lrow0) : std::size_t(lrow0);
-      raw0 = HasNorm ? l2::ld_kv<l2::Evict::first>(x + sr * cols + col, pf)
-                     : l2::ld_stream<l2::Evict::first>(x + sr * cols + col, pf);
-    }
-    if (lrow1 < rows) {
-      const std::size_t sr = HasNorm ? std::size_t(begin + lrow1) : std::size_t(lrow1);
-      raw1 = HasNorm ? l2::ld_kv<l2::Evict::first>(x + sr * cols + col, pf)
-                     : l2::ld_stream<l2::Evict::first>(x + sr * cols + col, pf);
-    }
-    if constexpr (!HasNorm) {
-      store_bf16_for_mma(&sX[h_x][swz_bf16_64(wid, c_x)], raw0);
-      store_bf16_for_mma(&sX[h_x][swz_bf16_64(wid + 8, c_x)], raw1);
-    }
+    if constexpr (HasNorm) unpack_bf16(__ldg(reinterpret_cast<const uint4*>(norm_a.weight + k0 + lane * 8)), wv);
 
 #pragma unroll
-    for (int ri = 0; ri < 2; ++ri) {
-      const int lr = wid + ri * 8;
-      const int local_row = bm + lr;
-      uint4 raw = (ri == 0) ? raw0 : raw1;
-      float v[8];
-      if (local_row < rows) {
-        unpack_bf16(raw, v);
-        if constexpr (HasNorm) {
-          const float ir = inv_rms_row[ri];
-          const std::size_t moff = std::size_t(mod_idx_row[ri]) * norm_a.stride + col;
-          float sc[8], sh[8];
-          load_floats8(norm_a.scale + moff, sc);
-          load_floats8(norm_a.shift + moff, sh);
+    for (int ot = 0; ot < kOuter; ++ot) {
+      const int bm_ot = bm + ot * kStepM;
 #pragma unroll
-          for (int j = 0; j < 8; ++j) v[j] = fmaf(v[j] * ir * wv[j], 1.f + sc[j], sh[j]);
-          pack_bf16_8(v, raw);
-          unpack_bf16(raw, v);
-          store_bf16_for_mma(&sX[h_x][swz_bf16_64(lr, c_x)], raw);
-          if constexpr (EmitNorm)
-            l2::store_f32x4_cs(reinterpret_cast<float*>(norm_out + std::size_t(local_row) * cols + col),
-                               *reinterpret_cast<const float4*>(&raw));
+      for (int it = 0; it < kInner; ++it) {
+        const int lr_base = it * kTileM;
+        const int bm_it = bm_ot + lr_base;
+        const int lrow0 = bm_it + wid, lrow1 = bm_it + wid + 8;
+        uint4 raw0 = {0, 0, 0, 0}, raw1 = {0, 0, 0, 0};
+        if (lrow0 < rows) {
+          const std::size_t sr = HasNorm ? std::size_t(begin + lrow0) : std::size_t(lrow0);
+          raw0 = HasNorm ? l2::ld_kv<l2::Evict::first>(x + sr * cols + k0 + lane * 8, pf)
+                         : l2::ld_stream<l2::Evict::first>(x + sr * cols + k0 + lane * 8, pf);
         }
-      } else {
+        if (lrow1 < rows) {
+          const std::size_t sr = HasNorm ? std::size_t(begin + lrow1) : std::size_t(lrow1);
+          raw1 = HasNorm ? l2::ld_kv<l2::Evict::first>(x + sr * cols + k0 + lane * 8, pf)
+                         : l2::ld_stream<l2::Evict::first>(x + sr * cols + k0 + lane * 8, pf);
+        }
+        if constexpr (!HasNorm) {
+          store_bf16_for_mma(&sX[h_x][swz_bf16_64(lr_base + wid, c_x)], raw0);
+          store_bf16_for_mma(&sX[h_x][swz_bf16_64(lr_base + wid + 8, c_x)], raw1);
+        }
+
 #pragma unroll
-        for (int j = 0; j < 8; ++j) v[j] = 0.f;
-        if constexpr (HasNorm) *reinterpret_cast<uint4*>(&sX[h_x][swz_bf16_64(lr, c_x)]) = raw;
+        for (int ri = 0; ri < 2; ++ri) {
+          const int lr = lr_base + wid + ri * 8;
+          const int local_row = bm_ot + lr;
+          uint4 raw = (ri == 0) ? raw0 : raw1;
+          float v[8];
+          if (local_row < rows) {
+            unpack_bf16(raw, v);
+            if constexpr (HasNorm) {
+              const std::size_t moff = std::size_t(mod_idx_row[it][ri]) * norm_a.stride;
+              float sc[8], sh[8];
+              load_floats8(norm_a.scale + moff + k0 + lane * 8, sc);
+              load_floats8(norm_a.shift + moff + k0 + lane * 8, sh);
+              const float ir = inv_rms_row[it][ri];
+#pragma unroll
+              for (int j = 0; j < 8; ++j) v[j] = v[j] * ir * wv[j] * (1.f + sc[j]) + sh[j];
+              pack_bf16_8(v, raw);
+              unpack_bf16(raw, v);
+              store_bf16_for_mma(&sX[h_x][swz_bf16_64(lr, c_x)], raw);
+              if constexpr (EmitNorm)
+                l2::store_f32x4_cs(reinterpret_cast<float*>(norm_out + std::size_t(local_row) * cols + k0 + lane * 8),
+                                   *reinterpret_cast<const float4*>(&raw));
+            }
+          } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = 0.f;
+            if constexpr (HasNorm) *reinterpret_cast<uint4*>(&sX[h_x][swz_bf16_64(lr, c_x)]) = raw;
+          }
+
+#pragma unroll
+          for (int j = 0; j < 8; ++j) v[j] *= inv_sm[j];
+          walsh_hadamard_unscaled<256>(v, lane);
+          const __half s_h = quantize_store_lane<ActS8, 256, true>(v, q_x, local_row, k0 + lane * 8, cols, local_row < rows);
+          if (local_row < rows && lane == 0) sSc[lr] = s_h;
+        }
       }
 
-#pragma unroll
-      for (int j = 0; j < 8; ++j) v[j] *= inv_sm[j];
-      walsh_hadamard_unscaled<256>(v, lane);
-      const __half s_h = quantize_store_lane<ActS8, 256, true>(v, q_x, local_row, col, cols, local_row < rows);
-      if (local_row < rows && lane == 0) sSc[lr] = s_h;
-    }
+      if (ot == 0) cp_async_wait<0>();
+      __syncthreads();
 
-    cp_async_wait<0>();
-    __syncthreads();
+      if (tid < kStepM && bm_ot + tid < scale_stride)
+        s_x[std::size_t(g) * scale_stride + bm_ot + tid] = (bm_ot + tid < rows) ? sSc[tid] : __float2half(0.f);
 
-    if (tid < kBMQ && bm + tid < scale_stride)
-      s_x[std::size_t(g) * scale_stride + bm + tid] = (bm + tid < rows) ? sSc[tid] : __float2half(0.f);
-
-    const int q_base = wk * 2;
+      const int q_base = wk * 2;
 #pragma unroll
-    for (int qi = 0; qi < 2; ++qi) {
-      const int hq = q_base + qi;
+      for (int qi = 0; qi < 2; ++qi) {
+        const int hq = q_base + qi;
 #pragma unroll
-      for (int ks = 0; ks < 4; ++ks) {
-        std::uint32_t b0, b1, a0, a1, a2, a3;
-        ldmatrix_x2(b0, b1, &sL[hq][swz_bf16_64(b_r, ks * 16 + b_c)]);
-        ldmatrix_x4(a0, a1, a2, a3, &sX[hq][swz_bf16_64(a_r, ks * 16 + a_c)]);
-        mma_bf16_staged_m16n8k16(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, b0, b1);
+        for (int ks = 0; ks < 4; ++ks) {
+          std::uint32_t b0, b1;
+          ldmatrix_x2(b0, b1, &sL[hq][swz_bf16_64(b_r, ks * 16 + b_c)]);
+#pragma unroll
+          for (int it = 0; it < kInner; ++it) {
+            std::uint32_t a0, a1, a2, a3;
+            ldmatrix_x4(a0, a1, a2, a3, &sX[hq][swz_bf16_64(it * kTileM + a_r, ks * 16 + a_c)]);
+            mma_bf16_staged_m16n8k16(acc[ot][it][0], acc[ot][it][1], acc[ot][it][2], acc[ot][it][3],
+                                     a0, a1, a2, a3, b0, b1);
+          }
+        }
       }
+      __syncthreads();
     }
-    __syncthreads();
   }
 
   kernels::pdl_launch_dependents();
 
   float* sRed = reinterpret_cast<float*>(&sX[0][0]);
+  const int gid = lane >> 2, t4 = lane & 3;
   const int lr0 = gid, lr1 = gid + 8;
-  if (wk == 1) {
-    sRed[lr0 * kR + c0] = acc[0];
-    sRed[lr0 * kR + c0 + 1] = acc[1];
-    sRed[lr1 * kR + c0] = acc[2];
-    sRed[lr1 * kR + c0 + 1] = acc[3];
-  }
-  __syncthreads();
-  if (wk == 0) {
-    const int r0 = bm + lr0, r1 = bm + lr1;
-    if (r0 < rows)
-      *reinterpret_cast<__nv_bfloat162*>(t_out + std::size_t(r0) * kR + c0) =
-          __floats2bfloat162_rn(acc[0] + sRed[lr0 * kR + c0], acc[1] + sRed[lr0 * kR + c0 + 1]);
-    if (r1 < rows)
-      *reinterpret_cast<__nv_bfloat162*>(t_out + std::size_t(r1) * kR + c0) =
-          __floats2bfloat162_rn(acc[2] + sRed[lr1 * kR + c0], acc[3] + sRed[lr1 * kR + c0 + 1]);
+  const int c0 = wn * 8 + t4 * 2;
+#pragma unroll
+  for (int ot = 0; ot < kOuter; ++ot) {
+#pragma unroll
+    for (int it = 0; it < kInner; ++it) {
+      const int bm_st = bm + (ot * kInner + it) * kTileM;
+      if (wk == 1) {
+        sRed[lr0 * kR + c0] = acc[ot][it][0];
+        sRed[lr0 * kR + c0 + 1] = acc[ot][it][1];
+        sRed[lr1 * kR + c0] = acc[ot][it][2];
+        sRed[lr1 * kR + c0 + 1] = acc[ot][it][3];
+      }
+      __syncthreads();
+      if (wk == 0) {
+        const int r0 = bm_st + lr0, r1 = bm_st + lr1;
+        if (r0 < rows)
+          *reinterpret_cast<__nv_bfloat162*>(t_out + std::size_t(r0) * kR + c0) =
+              __floats2bfloat162_rn(acc[ot][it][0] + sRed[lr0 * kR + c0], acc[ot][it][1] + sRed[lr0 * kR + c0 + 1]);
+        if (r1 < rows)
+          *reinterpret_cast<__nv_bfloat162*>(t_out + std::size_t(r1) * kR + c0) =
+              __floats2bfloat162_rn(acc[ot][it][2] + sRed[lr1 * kR + c0], acc[ot][it][3] + sRed[lr1 * kR + c0 + 1]);
+      }
+      if constexpr (kOuter * kInner > 1) __syncthreads();
+    }
   }
 }
 
@@ -577,9 +610,6 @@ __global__ void __launch_bounds__(512, 1)
   const int wid = tid >> 5;
   const int lane = tid & 31;
   const int num_g = cols / kBKQ;
-  const std::uint64_t pf = l2::policy<l2::Evict::first>();
-  const std::uint64_t pl = l2::policy<l2::Evict::last>();
-  const float inv_cols = rcp_fast(float(cols));
 
   auto resolve_mod = [&](bool valid_row, int r) -> int {
     int m = 0;
@@ -601,6 +631,7 @@ __global__ void __launch_bounds__(512, 1)
 
   auto fill_param = [&](int g, bool same_mod, int mod0) {
     const int col = g * kBKQ + lane * 8;
+    const std::uint64_t pl = l2::policy<l2::Evict::last>();
     if (wid == 0) {
       float inv_sm[8];
       load_inv_smooth(smooth_scale, col, inv_sm);
@@ -608,14 +639,17 @@ __global__ void __launch_bounds__(512, 1)
       sm.sP.inv_sm[1][lane] = make_float4(inv_sm[4], inv_sm[5], inv_sm[6], inv_sm[7]);
     } else if (wid == 1 && same_mod) {
       const std::size_t m0 = std::size_t(mod0) * norm_a.stride + col;
-      float wv[8];
-      unpack_bf16(l2::ld_cached<l2::Evict::last>(norm_a.weight + col, pl), wv);
+      const uint4 wraw = l2::ld_cached<l2::Evict::last>(norm_a.weight + col, pl);
+      const float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wraw.x));
+      const float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wraw.y));
       const float4 sc0 = load_f4_evict_last(norm_a.scale + m0, pl);
-      const float4 sc1 = load_f4_evict_last(norm_a.scale + m0 + 4, pl);
       sm.sP.w_sc[0][lane] =
-          make_float4(wv[0] * (1.f + sc0.x), wv[1] * (1.f + sc0.y), wv[2] * (1.f + sc0.z), wv[3] * (1.f + sc0.w));
+          make_float4(w0.x * (1.f + sc0.x), w0.y * (1.f + sc0.y), w1.x * (1.f + sc0.z), w1.y * (1.f + sc0.w));
+      const float2 w2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wraw.z));
+      const float2 w3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wraw.w));
+      const float4 sc1 = load_f4_evict_last(norm_a.scale + m0 + 4, pl);
       sm.sP.w_sc[1][lane] =
-          make_float4(wv[4] * (1.f + sc1.x), wv[5] * (1.f + sc1.y), wv[6] * (1.f + sc1.z), wv[7] * (1.f + sc1.w));
+          make_float4(w2.x * (1.f + sc1.x), w2.y * (1.f + sc1.y), w3.x * (1.f + sc1.z), w3.y * (1.f + sc1.w));
     } else if (wid == 2 && same_mod) {
       const std::size_t m0 = std::size_t(mod0) * norm_a.stride + col;
       sm.sP.sh[0][lane] = load_f4_evict_last(norm_a.shift + m0, pl);
@@ -657,25 +691,33 @@ __global__ void __launch_bounds__(512, 1)
   };
 
   auto apply_res_accum = [&](int g, std::size_t roff, int mod_i, uint4& raw, uint4 raw_y, float& sq) {
-    float vf[8];
-    unpack_bf16(raw, vf);
+    auto step_pair = [&](std::uint32_t& xw, std::uint32_t yw, float g0, float g1) {
+      float2 xv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xw));
+      if constexpr (HasResidual) {
+        const float2 yv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yw));
+        const __nv_bfloat162 p = __floats2bfloat162_rn(fmaf(yv.x, g0, xv.x), fmaf(yv.y, g1, xv.y));
+        xw = *reinterpret_cast<const std::uint32_t*>(&p);
+        xv = __bfloat1622float2(p);
+      }
+      sq = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, sq));
+    };
     if constexpr (HasResidual) {
       const int col = g * kBKQ + lane * 8;
       const std::size_t moff = std::size_t(mod_i) * norm_a.stride + col;
-      float yv[8];
-      unpack_bf16(raw_y, yv);
+      const std::uint64_t pl = l2::policy<l2::Evict::last>();
       const float4 g0 = load_f4_evict_last(norm_a.gate + moff, pl);
-      vf[0] = fmaf(yv[0], g0.x, vf[0]); vf[1] = fmaf(yv[1], g0.y, vf[1]);
-      vf[2] = fmaf(yv[2], g0.z, vf[2]); vf[3] = fmaf(yv[3], g0.w, vf[3]);
+      step_pair(raw.x, raw_y.x, g0.x, g0.y);
+      step_pair(raw.y, raw_y.y, g0.z, g0.w);
       const float4 g1 = load_f4_evict_last(norm_a.gate + moff + 4, pl);
-      vf[4] = fmaf(yv[4], g1.x, vf[4]); vf[5] = fmaf(yv[5], g1.y, vf[5]);
-      vf[6] = fmaf(yv[6], g1.z, vf[6]); vf[7] = fmaf(yv[7], g1.w, vf[7]);
-      pack_bf16_8(vf, raw);
+      step_pair(raw.z, raw_y.z, g1.x, g1.y);
+      step_pair(raw.w, raw_y.w, g1.z, g1.w);
       l2::store_f32x4_cs(reinterpret_cast<float*>(x + roff + col), *reinterpret_cast<const float4*>(&raw));
-      unpack_bf16(raw, vf);
+    } else {
+      step_pair(raw.x, 0u, 0.f, 0.f);
+      step_pair(raw.y, 0u, 0.f, 0.f);
+      step_pair(raw.z, 0u, 0.f, 0.f);
+      step_pair(raw.w, 0u, 0.f, 0.f);
     }
-#pragma unroll
-    for (int j = 0; j < 8; ++j) sq = fmaf(vf[j], vf[j], sq);
   };
 
   const int lr0_init = t_begin * kBMQ + wid;
@@ -692,6 +734,7 @@ __global__ void __launch_bounds__(512, 1)
 #pragma unroll 1
   for (int g = 0; g < num_g; ++g) {
     const int col = g * kBKQ + lane * 8;
+    const std::uint64_t pf = l2::policy<l2::Evict::first>();
     uint4 a0 = {}, y0 = {};
     if (v0_init) {
       a0 = HasResidual ? l2::ld_kv<l2::Evict::first>(x + roff0_init + col, pf)
@@ -703,7 +746,7 @@ __global__ void __launch_bounds__(512, 1)
   }
 #pragma unroll
   for (int mask = 16; mask > 0; mask >>= 1) sum0 += __shfl_xor_sync(kAllLanes, sum0, mask);
-  float inv_rms0 = v0_init ? rsqrtf(sum0 * inv_cols + norm_a.eps) : 0.f;
+  float inv_rms0 = v0_init ? rsqrtf(sum0 * rcp_fast(float(cols)) + norm_a.eps) : 0.f;
   __syncthreads();
 
 #pragma unroll 1
@@ -712,10 +755,8 @@ __global__ void __launch_bounds__(512, 1)
     const int lrow0 = bm + wid;
     const bool valid0 = (lrow0 < rows);
     const bool has_next = (t + 1 < t_end);
-    const int nlrow0 = (t + 1) * kBMQ + wid;
-    const bool nvalid0 = has_next && (nlrow0 < rows);
-    const int nrow0 = begin + (nvalid0 ? nlrow0 : 0);
-    const int nmod0 = has_next ? resolve_mod(nvalid0, nrow0) : 0;
+    const bool nvalid0 = has_next && (lrow0 + kBMQ < rows);
+    const int nmod0 = has_next ? resolve_mod(nvalid0, begin + (nvalid0 ? (lrow0 + kBMQ) : 0)) : 0;
 
     float nsum0 = 0.f;
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
@@ -727,12 +768,15 @@ __global__ void __launch_bounds__(512, 1)
 
       uint4 nx0 = {};
       if constexpr (!HasResidual) {
-        if (nvalid0) nx0 = l2::ld_stream_256b<l2::Evict::first>(x + std::size_t(nrow0) * cols + col, pf);
+        if (nvalid0)
+          nx0 = l2::ld_stream_256b<l2::Evict::first>(x + std::size_t(begin + lrow0 + kBMQ) * cols + col,
+                                                     l2::policy<l2::Evict::first>());
       }
 
       {
         const int l_q0 = (tid >> 8) * 2, t256 = tid & 255;
         const int l_r = t256 >> 3, l_c = (t256 & 7) << 3;
+        const std::uint64_t pl = l2::policy<l2::Evict::last>();
 #pragma unroll
         for (int q = 0; q < 2; ++q)
           l2::cp_async16<l2::Evict::last>(&sm.sL[l_q0 + q][swz_bf16_64(l_r, l_c)],
@@ -758,21 +802,25 @@ __global__ void __launch_bounds__(512, 1)
           v0[6] = fmaf(v0[6] * inv_rms0, ws1.z, sh1.z);
           v0[7] = fmaf(v0[7] * inv_rms0, ws1.w, sh1.w);
         } else {
-          float wv[8];
-          unpack_bf16(l2::ld_cached<l2::Evict::last>(norm_a.weight + col, pl), wv);
+          const std::uint64_t pl = l2::policy<l2::Evict::last>();
+          const uint4 wraw = l2::ld_cached<l2::Evict::last>(norm_a.weight + col, pl);
           const std::size_t moff = std::size_t(mod_idx0) * norm_a.stride + col;
+          const float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wraw.x));
+          const float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wraw.y));
           const float4 sc0 = load_f4_evict_last(norm_a.scale + moff, pl);
           const float4 sh0 = load_f4_evict_last(norm_a.shift + moff, pl);
-          v0[0] = fmaf(v0[0] * inv_rms0 * wv[0], 1.f + sc0.x, sh0.x);
-          v0[1] = fmaf(v0[1] * inv_rms0 * wv[1], 1.f + sc0.y, sh0.y);
-          v0[2] = fmaf(v0[2] * inv_rms0 * wv[2], 1.f + sc0.z, sh0.z);
-          v0[3] = fmaf(v0[3] * inv_rms0 * wv[3], 1.f + sc0.w, sh0.w);
+          v0[0] = fmaf(v0[0] * inv_rms0 * w0.x, 1.f + sc0.x, sh0.x);
+          v0[1] = fmaf(v0[1] * inv_rms0 * w0.y, 1.f + sc0.y, sh0.y);
+          v0[2] = fmaf(v0[2] * inv_rms0 * w1.x, 1.f + sc0.z, sh0.z);
+          v0[3] = fmaf(v0[3] * inv_rms0 * w1.y, 1.f + sc0.w, sh0.w);
+          const float2 w2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wraw.z));
+          const float2 w3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wraw.w));
           const float4 sc1 = load_f4_evict_last(norm_a.scale + moff + 4, pl);
           const float4 sh1 = load_f4_evict_last(norm_a.shift + moff + 4, pl);
-          v0[4] = fmaf(v0[4] * inv_rms0 * wv[4], 1.f + sc1.x, sh1.x);
-          v0[5] = fmaf(v0[5] * inv_rms0 * wv[5], 1.f + sc1.y, sh1.y);
-          v0[6] = fmaf(v0[6] * inv_rms0 * wv[6], 1.f + sc1.z, sh1.z);
-          v0[7] = fmaf(v0[7] * inv_rms0 * wv[7], 1.f + sc1.w, sh1.w);
+          v0[4] = fmaf(v0[4] * inv_rms0 * w2.x, 1.f + sc1.x, sh1.x);
+          v0[5] = fmaf(v0[5] * inv_rms0 * w2.y, 1.f + sc1.y, sh1.y);
+          v0[6] = fmaf(v0[6] * inv_rms0 * w3.x, 1.f + sc1.z, sh1.z);
+          v0[7] = fmaf(v0[7] * inv_rms0 * w3.y, 1.f + sc1.w, sh1.w);
         }
         pack_bf16_8(v0, raw);
         unpack_bf16(raw, v0);
@@ -804,7 +852,8 @@ __global__ void __launch_bounds__(512, 1)
       uint4 ny0 = {};
       if constexpr (HasResidual) {
         if (nvalid0) {
-          const std::size_t nroff0 = std::size_t(nrow0) * cols;
+          const std::uint64_t pf = l2::policy<l2::Evict::first>();
+          const std::size_t nroff0 = std::size_t(begin + lrow0 + kBMQ) * cols;
           nx0 = l2::ld_kv<l2::Evict::first>(x + nroff0 + col, pf);
           ny0 = l2::ld_stream_256b<l2::Evict::first>(norm_a.y + nroff0 + col, pf);
         }
@@ -827,7 +876,10 @@ __global__ void __launch_bounds__(512, 1)
         }
       }
 
-      if (nvalid0) { apply_res_accum(g, std::size_t(nrow0) * cols, nmod0, nx0, ny0, nsum0); set_slot(g, nx0); }
+      if (nvalid0) {
+        apply_res_accum(g, std::size_t(begin + lrow0 + kBMQ) * cols, nmod0, nx0, ny0, nsum0);
+        set_slot(g, nx0);
+      }
       __syncthreads();
     }
 
@@ -857,7 +909,7 @@ __global__ void __launch_bounds__(512, 1)
     if (has_next) {
 #pragma unroll
       for (int mask = 16; mask > 0; mask >>= 1) nsum0 += __shfl_xor_sync(kAllLanes, nsum0, mask);
-      inv_rms0 = nvalid0 ? rsqrtf(nsum0 * inv_cols + norm_a.eps) : 0.f;
+      inv_rms0 = nvalid0 ? rsqrtf(nsum0 * rcp_fast(float(cols)) + norm_a.eps) : 0.f;
       mod_idx0 = nmod0;
       same_mod = sync_same_mod(nvalid0, mod_idx0, mod0);
       if (num_g > 0) fill_param(0, same_mod, mod0);
@@ -1044,7 +1096,7 @@ Coded quantize_impl(Input input, const __nv_bfloat16* x, int rows, int cols, con
     const bool fused_128 = !ActS8 && input == Input::plain && grp == 128 && w.rank == 64 && w.lora_down != nullptr;
     if (input == Input::plain && grp == 256 && w.rank == 32 && w.lora_down != nullptr) {
       NormArgs dummy{};
-      const int grid = (rows + 15) / 16;
+      const int grid = (rows + 31) / 32;
       const bool pdl = kernels::device_supports_pdl();
       configure_smem<fused_q256_lora_down_r32_kernel<ActS8, false, false, false>, true>(0);
       CUDA_CHECK(kernels::pdl_launch(
@@ -1124,7 +1176,7 @@ Coded quantize_norm_impl(const Norm& norm, __nv_bfloat16* x, int begin, int rows
                                          dim3(512), kNormG21Smem, stream, pdl, x, w.smooth_scale, w.lora_down, codes,
                                          s_x, lora_t, args, begin, rows, cols, stride, Emit ? smooth_out : nullptr));
         } else {
-          const int grid = (rows + 15) / 16;
+          const int grid = (rows + 31) / 32;
           configure_smem<fused_q256_lora_down_r32_kernel<ActS8, true, Res, Emit>, true>(0);
           CUDA_CHECK(kernels::pdl_launch(fused_q256_lora_down_r32_kernel<ActS8, true, Res, Emit>, dim3(grid), dim3(256),
                                          0, stream, pdl, x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args,
