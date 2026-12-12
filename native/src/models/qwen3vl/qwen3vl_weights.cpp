@@ -963,19 +963,28 @@ std::vector<HostCopy> to_host_copies(const Safetensors& ckpt, const std::vector<
 void write_embed_i8(const Safetensors& src, const Config& cfg, const detail::EmbedMeta& embed_meta,
                     SafetensorsStreamWriter& writer, bool release_pages) {
   const TensorView& ev = src.at(std::string(cfg.lm_root()) + "embed_tokens.weight");
-  if (embed_meta.dtype == Dtype::i8) {
+  if (embed_meta.dtype == Dtype::i8 && !embed_meta.convrot_256) {
     writer.write_host(ev.data, ev.bytes);
     writer.write_host(embed_meta.scales.data(), embed_meta.scales.size() * sizeof(float));
   } else {
     constexpr std::size_t k_embed_chunk = 4096;
     const auto* src_bf16 = reinterpret_cast<const __nv_bfloat16*>(ev.data);
+    const auto* src_i8 = reinterpret_cast<const std::int8_t*>(ev.data);
     std::vector<float> scales(embed_meta.vocab_rows);
     std::vector<std::int8_t> chunk(std::min(k_embed_chunk, embed_meta.vocab_rows) * std::size_t(cfg.hidden));
     for (std::size_t row0 = 0; row0 < embed_meta.vocab_rows; row0 += k_embed_chunk) {
       const std::size_t count = std::min(k_embed_chunk, embed_meta.vocab_rows - row0);
       run_parallel(k_pack_threads, count, [&](std::size_t i) {
-        scales[row0 + i] = detail::quant_embed_int8(src_bf16 + (row0 + i) * std::size_t(cfg.hidden),
-                                                    chunk.data() + i * std::size_t(cfg.hidden), cfg.hidden);
+        const std::size_t row = row0 + i;
+        if (embed_meta.dtype == Dtype::i8) {
+          std::vector<__nv_bfloat16> unrot(static_cast<std::size_t>(cfg.hidden));
+          detail::dequant_embed_int8(src_i8 + row * std::size_t(cfg.hidden), embed_meta.scales[row], unrot.data(),
+                                     cfg.hidden, true);
+          scales[row] = detail::quant_embed_int8(unrot.data(), chunk.data() + i * std::size_t(cfg.hidden), cfg.hidden);
+        } else {
+          scales[row] = detail::quant_embed_int8(src_bf16 + row * std::size_t(cfg.hidden),
+                                                 chunk.data() + i * std::size_t(cfg.hidden), cfg.hidden);
+        }
       });
       writer.write_host(chunk.data(), count * std::size_t(cfg.hidden));
     }
@@ -1637,12 +1646,22 @@ EmbedMeta read_embed_meta(const Safetensors& checkpoint) {
     const std::string cq_key = base + ".comfy_quant";
     if (checkpoint.has(cq_key)) {
       const TensorView& cq = checkpoint.at(cq_key);
+      if (cq.dtype != Dtype::u8 || cq.shape.size() != 1 || cq.bytes == 0 || cq.bytes > 4096) {
+        throw std::runtime_error("text_encoder: " + cq_key + " must be 1D U8 with 1..4096 bytes");
+      }
       const auto* p = reinterpret_cast<const char*>(cq.data);
       const auto cq_json = nlohmann::json::parse(p, p + cq.bytes, nullptr, false);
-      if (cq_json.is_object() && cq_json.value("convrot", false)) {
-        throw std::runtime_error(
-            "text_encoder: embed_tokens uses unsupported ComfyUI convrot-256 int8 rotation; "
-            "use official BF16 or a canonical tela W4A8/NVFP4 checkpoint (see issue #99)");
+      if (cq_json.is_discarded() || !cq_json.is_object()) {
+        throw std::runtime_error("text_encoder: " + cq_key + " is not a valid JSON object");
+      }
+      if (cq_json.contains("convrot")) {
+        if (!cq_json["convrot"].is_boolean()) {
+          throw std::runtime_error("text_encoder: " + cq_key + " 'convrot' must be boolean");
+        }
+        if (cq_json["convrot"].get<bool>()) {
+          quant::verify_convrot_256(checkpoint, base, out.hidden);
+          out.convrot_256 = true;
+        }
       }
     }
     const TensorView& sv = checkpoint.at(base + ".weight_scale");
@@ -1684,8 +1703,18 @@ float quant_embed_int8(const __nv_bfloat16* src, std::int8_t* dst, int cols) {
   return scale;
 }
 
-void dequant_embed_int8(const std::int8_t* src, float scale, __nv_bfloat16* dst, int cols) {
-  for (int c = 0; c < cols; ++c) dst[c] = f32_to_bf16(static_cast<float>(src[c]) * scale);
+void dequant_embed_int8(const std::int8_t* src, float scale, __nv_bfloat16* dst, int cols, bool convrot_256) {
+  if (!convrot_256) {
+    for (int c = 0; c < cols; ++c) dst[c] = f32_to_bf16(static_cast<float>(src[c]) * scale);
+    return;
+  }
+  TELA_CHECK(cols >= 0 && (cols % 256) == 0, "dequant_embed_int8: convrot_256 requires cols divisible by 256");
+  alignas(64) float group_buf[256];
+  for (int base = 0; base < cols; base += 256) {
+    for (int i = 0; i < 256; ++i) group_buf[i] = static_cast<float>(src[base + i]) * scale;
+    quant::convrot_256_inplace(group_buf, 256);
+    for (int i = 0; i < 256; ++i) dst[base + i] = f32_to_bf16(group_buf[i]);
+  }
 }
 
 bool is_comfy_nvfp4_checkpoint(const Safetensors& checkpoint) {

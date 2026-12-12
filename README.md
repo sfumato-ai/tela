@@ -2,16 +2,16 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tela-banner-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/tela-banner-light.png">
-    <img alt="sfumato tela: bare-metal C++20 and CUDA inference engine for MiniMax-H3" src="docs/assets/tela-banner-dark.png" width="100%">
+    <img alt="sfumato tela: bare-metal C++20 and CUDA inference engine for MiniMax-H3 and Ideogram 4.6" src="docs/assets/tela-banner-dark.png" width="100%">
   </picture>
 </p>
 
 <h3 align="center">
-Bare-metal C++20 and CUDA inference for MiniMax-H3 video, audio, and 16 MP stills
+Bare-metal C++20 and CUDA inference for MiniMax-H3 video &amp; audio, Ideogram 4.6 image editing, and 2D/3D upscaling
 </h3>
 
 <p align="center">
-| <a href="#about"><b>Why tela</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#native-2d3d-upscaling---upscaler--relayvsr--seedvr2"><b>Upscalers</b></a> | <a href="#plato-keys---plato-key--small-qwen3-vl-2b--4b--8b-encoders"><b>Plato Keys</b></a> | <a href="#controlnet---controlnet--control"><b>ControlNet</b></a> | <a href="#visual-showcase"><b>Showcase</b></a> | <a href="#getting-started"><b>Quickstart</b></a> | <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><b>INT4 Weights</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4"><b>NVFP4 Weights</b></a> | <a href="skills/tela/SKILL.md"><b>Agent Skill</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
+| <a href="#about"><b>Why tela</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#ideogram-46-dev-t2i--multi-ref-image-editing"><b>Ideogram 4.6</b></a> | <a href="#native-2d3d-upscaling---upscaler--relayvsr--seedvr2"><b>Upscalers</b></a> | <a href="#plato-keys---plato-key--small-qwen3-vl-2b--4b--8b-encoders"><b>Plato Keys</b></a> | <a href="#controlnet---controlnet--control"><b>ControlNet</b></a> | <a href="#visual-showcase"><b>Showcase</b></a> | <a href="#getting-started"><b>Quickstart</b></a> | <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><b>INT4 Weights</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4"><b>NVFP4 Weights</b></a> | <a href="skills/tela/SKILL.md"><b>Agent Skill</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
 </p>
 
 > **Supported GPUs:** **NVIDIA RTX 30 / 40 / 50 series only** (`sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` / `sm_121` Blackwell, RTX PRO 6000, and DGX Spark). Older architectures (`sm_75` Turing / RTX 20xx, `sm_80` A100/H100) are not supported.
@@ -42,7 +42,7 @@ Installs the portable `sm_86`/`sm_89`/`sm_120` release fatbin and runs `tela doc
 
 **Agents do not connect nodes with wires. They run code.**
 
-Most open-source video and image generation still lives inside Python node graphs built for dragging wires by hand. `tela` is a zero-Python, single-binary C++20 and CUDA engine for the [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) model family: `Ref2VA`, `FL2VA`, [MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image), [FastH3 Omni](https://huggingface.co/FastVideo/FastH3-Omni-Comfy), [pi-H3](https://arxiv.org/abs/2611.22287), and [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake). It ships with predictable CLI flags, an OpenAI-compatible HTTP server, thin ComfyUI nodes, and an [agent skill](skills/tela/SKILL.md).
+Most open-source video and image generation still lives inside Python node graphs built for dragging wires by hand. `tela` is a zero-Python, single-binary C++20 and CUDA engine for [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) (`Ref2VA`, `FL2VA`, [MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image), [FastH3 Omni](https://huggingface.co/FastVideo/FastH3-Omni-Comfy), [pi-H3](https://arxiv.org/abs/2611.22287), [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake)), [Ideogram 4.6 dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) (text-to-image, typography, and multi-reference image editing), and native 2D/3D upscaling (`RelayVSR`, `SeedVR2`). It ships with predictable CLI flags, an OpenAI-compatible HTTP server, thin ComfyUI nodes, and a task-based [agent skill](skills/tela/SKILL.md).
 
 | Live RTX 4090 CLI HUD · Still | Live RTX 4090 CLI HUD · Video |
 |:---:|:---:|
@@ -57,6 +57,7 @@ What ships in the binary:
 
 - **Faster than ComfyUI 0.45 across every modality:** 2.7×–4.0× faster cold boot and 1.38×–1.60× faster dense **INT8** inference on RTX 4090 (full-fidelity default: `--quant dit=int8 --quant text=int8`), with built-in [Spark](https://arxiv.org/abs/2611.24256) sparse attention and [TeaCache](https://arxiv.org/abs/2411.19108).
 - **Zero-spill CUDA and PTX kernels:** [SageAttention](https://arxiv.org/abs/2410.02367) FP8/INT8, [FlashAttention-2](https://arxiv.org/abs/2307.08691), [SpargeAttn](https://arxiv.org/abs/2502.18137) PV-Skip, `W4A8` Tensor Core GEMMs, and native Blackwell `NVFP4`/`NVFP4A8` GEMMs + [SageAttention3](https://arxiv.org/abs/2505.11594)-style micro-scaled NVFP4 attention.
+- **Native Ideogram 4.6 dev (T2I & multi-ref image editing):** Text-to-image, crisp typography, and zero-mask photo editing with `--snapback` (locks untouched background pixels exact to your input photo). Runs on RTX 4090 in **`2.20 s`** DiT (`2.33 s` warm `tela serve`, `3.84 s` CLI) at 1K, **`4.05 s`** per edit, and **`11.98 s`** at native 2K — streaming down to **`3 GB` VRAM**.
 - **Native 2D/3D upscaling (`--upscaler`):** Built-in **RelayVSR** (`2.81–3.07 s` for 73f `1472×2624`, **`2.87×` faster than ComfyUI**, `0.88 s` 2D) and **SeedVR2** (`3B INT8-ConvRot` + `7B Sharp` with default on-the-fly ConvRot-256 `INT8` or `:quant=bf16`, **`1.75×–2.02×` faster than ComfyUI**). Defaults to **`×2` and `INT8-ConvRot`**; run standalone (`-i clip.mp4`, preserving audio & FPS) or chained down to `3 GB` VRAM.
 - **Native Plato Keys (`--plato-key`) & dynamic encoder sizing:** Swap the `25.6 GB` `Qwen3-VL-32B` text encoder for any `Qwen3-VL` `8B`, `4B`, or `2B` checkpoint (`3.63 GB`, **−85.8% disk**) using a `41–81 MB` affine key (`tools/calibrate_plato_key.py`), cutting cold prompt encode **3.8–4.5×** (`8.1–9.7 s → 2.0–2.3 s`) while fitting Ref2VA and 16.82 MP stills inside **`2.51–2.83 GiB` VRAM**.
 - **3 GB VRAM and 8 GiB Host RAM scaling:** Roofline VRAM streaming and sharded NVMe `O_DIRECT` spillover run the full 54B stack under `2.82 GiB` VRAM and `3.57 GiB` host RAM with zero swap. Includes flat-VRAM [MultiDiffusion](https://arxiv.org/abs/2302.08113) up to 60 s+, localized inpainting, `--facefix`, reusable `--refmod` latents, `--shots` storyboards, decoder-free [pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) DWD, and native 16.82 MP stills via [Ostris 2D Image VAE](https://huggingface.co/ostris/ostris_h3_image_vae).
@@ -67,7 +68,79 @@ What ships in the binary:
 
 ## Benchmarks
 
-The hero chart above compares `tela` against ComfyUI 0.45 in identical dense mode with `--spark off` on an idle RTX 4090 at 400 W. Below are apples-to-apples benchmarks for Native 2D/3D Upscaling (`RelayVSR` & `SeedVR2`), Blackwell `NVFP4`, 4-bit Qwen3-VL, Plato Keys, Sub-3 GB VRAM and 8 GiB Host RAM scaling, and RTX 4090 duration scaling.
+The hero chart above compares `tela` against ComfyUI 0.45 in identical dense mode with `--spark off` on an idle RTX 4090 at 400 W. Below are apples-to-apples benchmarks for **Ideogram 4.6 dev**, Native 2D/3D Upscaling (`RelayVSR` & `SeedVR2`), Blackwell `NVFP4`, 4-bit Qwen3-VL, Plato Keys, Sub-3 GB VRAM and 8 GiB Host RAM scaling, and RTX 4090 duration scaling.
+
+### Ideogram 4.6 dev (T2I & Multi-Ref Image Editing)
+
+`tela` runs [**Ideogram 4.6 dev**](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) natively in C++20/CUDA: 12-step text-to-image, zero-mask editing, multi-ref wardrobe transfers, LoRA `:fold`/`:branch`, and streaming down to `3 GB` VRAM. By default (`--snapback on`), untouched background pixels are locked directly to your input `--ref` photo so repeated edits stay sharp with zero VAE drift; pass `--snapback off` when you want to relight or replace the whole background.
+
+All examples below were rendered on an **RTX 4090 (`dit=int8 text=int8`)** — click any preview for the full lossless PNG ([HF dataset](https://huggingface.co/datasets/sfumato-ai/tela-showcase/tree/main/ideogram4-launch)):
+
+| Original (`1024×1408`) | Aperol Spritz (`4.05 s`) | Baby Dragon (`4.04 s`) | Candid Laugh (`4.05 s`) | 2-Ref Outfit Swap (`4.44 s`) |
+|:---:|:---:|:---:|:---:|:---:|
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/ideogram4-launch/previews/dama_00_original.jpg" width="165" alt="La Dama Original">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/dama_00_original.png)<br>**Original**<br>[PNG](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/dama_00_original.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/ideogram4-launch/previews/dama_01_aperol_spritz.jpg" width="165" alt="Aperol Spritz edit">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/dama_01_aperol_spritz.png)<br>`--snapback on` · **`4.05 s`**<br>[PNG](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/dama_01_aperol_spritz.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/ideogram4-launch/previews/dama_02_baby_dragon.jpg" width="165" alt="Baby Dragon edit">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/dama_02_baby_dragon.png)<br>`--snapback on` · **`4.04 s`**<br>[PNG](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/dama_02_baby_dragon.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/ideogram4-launch/previews/dama_03_laughing.jpg" width="165" alt="Candid Laugh edit">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/dama_03_laughing.png)<br>`--snapback on` · **`4.05 s`**<br>[PNG](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/dama_03_laughing.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/ideogram4-launch/previews/dama_04_outfit_2ref.jpg" width="165" alt="2-Ref Outfit Swap edit">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/dama_04_outfit_2ref.png)<br>2-ref `--snapback on` · **`4.44 s`**<br>[PNG](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/dama_04_outfit_2ref.png) |
+| **NASA Spacesuit (`4.05 s`)** | **Capybara in Shades (`4.05 s`)** | **Y2K Shades + Matcha (`4.05 s`)** | **Cyberpunk Milan Night (`4.06 s`)** | **2K `TELA` Cover (`9.46 s`)** |
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/ideogram4-launch/previews/dama_05_astronaut.jpg" width="165" alt="NASA Spacesuit edit">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/dama_05_astronaut.png)<br>`--snapback on` · **`4.05 s`**<br>[PNG](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/dama_05_astronaut.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/ideogram4-launch/previews/dama_06_capybara.jpg" width="165" alt="Capybara in Shades edit">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/dama_06_capybara.png)<br>`--snapback on` · **`4.05 s`**<br>[PNG](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/dama_06_capybara.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/ideogram4-launch/previews/dama_07_y2k_matcha.jpg" width="165" alt="Y2K Shades + Matcha edit">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/dama_07_y2k_matcha.png)<br>`--snapback on` · **`4.05 s`**<br>[PNG](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/dama_07_y2k_matcha.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/ideogram4-launch/previews/dama_08_cyberpunk_night.jpg" width="165" alt="Cyberpunk Milan Night relight">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/dama_08_cyberpunk_night.png)<br>`--snapback off` · **`4.06 s`**<br>[PNG](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/dama_08_cyberpunk_night.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/ideogram4-launch/previews/tela_cover_2k.jpg" width="165" alt="TELA 2K La Dama editorial cover">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/tela_cover_2k.png)<br>`1536×2048` · **`9.46 s`**<br>[PNG](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/tela_cover_2k.png) |
+
+**Multi-Ref Turnaround Outfit Transfer (`1920×960`, 2-Ref):**
+
+| Ref 1 (La Dama Sheet) | Ref 2 (Outfit) | Output (`5.98 s` DiT · Front + Back + Face Locked) |
+|:---:|:---:|:---:|
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/ideogram4-launch/previews/sheet_00_dama_orig.jpg" width="330" alt="Ref 1 La Dama Character Sheet">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/sheet_00_dama_orig.png)<br>`1920×960` turnaround · [PNG](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/sheet_00_dama_orig.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/ideogram4-launch/previews/sheet_01_outfit_ref.jpg" width="110" alt="Ref 2 Outfit Reference">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/sheet_01_outfit_ref.jpg)<br>Outfit ref · [JPG](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/sheet_01_outfit_ref.jpg) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/ideogram4-launch/previews/sheet_02_dama_outfit_swap.jpg" width="330" alt="La Dama Sheet Outfit Swap Output">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/sheet_02_dama_outfit_swap.png)<br>**`5.98 s`** DiT · Front + Back + Face Locked · [PNG](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/ideogram4-launch/sheet_02_dama_outfit_swap.png) |
+
+**Exact End-to-End Speed Table (12 Steps · `dit=int8 text=int8`):**
+
+| Workload | GPU | DiT (`sample_ms`) | VAE (`decode_ms`) | CLI Render (`s=`) | True CLI Wall | Warm `tela serve` |
+|---|---|---:|---:|---:|---:|---:|
+| **`1024×1024` T2I** (`TELA` 1K poster) | **RTX 4090 (`sm_89`)** | **`2.20–2.25 s`** | **`108 ms`** (`60 ms` warm) | **`3.52 s`** | **`3.84 s`** | **`2.33 s`** (`enc=0.03 s`) |
+| **`1024×1408` 1-Ref Edit** (`--snapback on`) | **RTX 4090 (`sm_89`)** | **`4.05 s`** | **`314 ms`** *(incl. snapback)* | **`5.68 s`** | **`~6.0 s`** | **`~4.4 s`** |
+| **`1024×1408` 1-Ref Relight** (`--snapback off`) | **RTX 4090 (`sm_89`)** | **`4.06 s`** | **`117 ms`** | **`5.47 s`** | **`~5.8 s`** | **`~4.2 s`** |
+| **`1024×1408` 2-Ref Outfit Swap** (`--snapback on`) | **RTX 4090 (`sm_89`)** | **`4.44 s`** | **`357 ms`** *(incl. snapback)* | **`6.71 s`** | **`~7.0 s`** | **`~4.8 s`** |
+| **`1920×960` 2-Ref Sheet Swap** (`3-panel`) | **RTX 4090 (`sm_89`)** | **`5.98 s`** | **`430 ms`** *(incl. snapback)* | **`7.80 s`** | **`~8.1 s`** | **`~6.4 s`** |
+| **`1536×2048` 2K Editorial Cover** (`TELA` 2K) | **RTX 4090 (`sm_89`)** | **`9.46 s`** | **`279 ms`** | **`11.47 s`** | **`~11.8 s`** | **`~9.8 s`** |
+| **`2048×2048` Native 2K T2I** (`16,384` tok) | **RTX 4090 (`sm_89`)** | **`11.98 s`** (`−25.5%`) | **`337 ms`** | **`13.55 s`** | **`13.90 s`** | **`~12.4 s`** |
+| **`1024×1024` T2I** (`attn_d256_f16` bit-exact) | **RTX 3090 (`sm_86`)** | **`6.19 s`** | **`219 ms`** | **`8.46 s`** | **`8.93 s`** | **`6.55 s`** (`enc=0.03 s`) |
+| **`2048×2048` Native 2K T2I** (`attn_d256_f16`) | **RTX 3090 (`sm_86`)** | **`40.18 s`** | **`766 ms`** | **`42.75 s`** | **`43.21 s`** | **`~41.0 s`** |
+
+On `sm_89+` (RTX 4090 / Blackwell), `attn_d256_fp8` (WHT256 `INT8-QK + FP8-PV`) makes attention **`1.95×`** faster and cuts native 2K DiT by **`−25.5%`** (`16.06 s → 11.98 s`), while RTX 3090 (`sm_86`) stays bit-exact on `attn_d256_f16`. Zero hot register spills (`sm_86`/`sm_89`/`sm_120`), zero `racecheck` hazards, `0.00 MiB` VRAM leak.
+
+```bash
+# 1. Download INT8-ConvRot weights (license-gated HF repo: accept license & run `huggingface-cli login`)
+#    Optional: also add diffusion_models/ideogram_4.6_bf16.safetensors for --quant dit=bf16.
+huggingface-cli download ideogram-ai/Ideogram-4.6-dev-Comfy \
+  diffusion_models/ideogram_4.6_int8_convrot.safetensors \
+  text_encoders/qwen3vl_8b_int8_convrot.safetensors \
+  vae/flux2-vae.safetensors \
+  --local-dir "${TELA_MODELS:-$HOME/.tela/models}"
+
+# 2. 1024x1024 Text-to-Image & typography (2.20 s DiT / 2.33 s warm serve on RTX 4090)
+tela render --checkpoint ideogram_4.6_int8_convrot.safetensors --steps 12 --seed 42 \
+  --prompt 'Minimalist Swiss brutalist tech launch poster on matte obsidian black paper reading "TELA" and "BARE-METAL C++20 / CUDA" with a minimalist GPU die diagram.' \
+  -o tela_poster_1k.png
+
+# 3. Single-ref edit (omit --size to match ref[0]; --snapback on [default] locks background pixel-exact)
+tela render --checkpoint ideogram_4.6_int8_convrot.safetensors --ref photo.png --snapback on --steps 12 --seed 42 \
+  --prompt "Change her denim jacket to a tailored charcoal wool blazer, keeping face, hair, and background unchanged." \
+  -o edit_blazer.png
+
+# 4. Multi-ref fusion / outfit transfer (pass --snapback on to lock ref[0] scene, or --snapback off for new scene)
+tela render --checkpoint ideogram_4.6_int8_convrot.safetensors \
+  --ref subject.png --ref outfit.png --ref courtyard.png --size 1024x1280 --snapback off --steps 12 --seed 42 \
+  --prompt "Photograph of the woman from the first image wearing the outfit from the second image inside the courtyard from the third image." \
+  -o fusion_3ref.png
+
+# 5. Native 2K editorial cover (9.46 s DiT), low-VRAM streaming (--vram-budget 8gb/3gb), BF16, or LoRA :fold
+tela render --checkpoint ideogram_4.6_int8_convrot.safetensors --ref portrait.png --size 1536x2048 --snapback off --steps 12 --seed 77 \
+  --prompt 'Editorial magazine cover of the woman from the first image with huge ivory Didot masthead "TELA" behind her head and footer "SFUMATO AI · MILANO".' -o tela_cover_2k.png
+tela render --checkpoint ideogram_4.6_int8_convrot.safetensors --vram-budget 8gb --ref photo.png --snapback on \
+  --prompt "Replace the coffee mug with a matte black stoneware cup." -o edit_8gb.png
+tela render --checkpoint ideogram_4.6_bf16.safetensors --quant dit=bf16 --quant text=int8 --size 1024x1024 \
+  --prompt "Macro studio still life of brushed titanium watch gears on dark slate." -o out_bf16.png
+tela render --checkpoint ideogram_4.6_int8_convrot.safetensors --lora adapter.safetensors:1.0:fold --size 1024x1024 \
+  --prompt "Editorial portrait on warm grey seamless backdrop, 85mm lens." -o out_lora.png
+```
+
+See [`skills/tela/tasks/image-edit.md`](skills/tela/tasks/image-edit.md) for the task-based image-editing playbook (Ideogram 4.6 vs MiniMax-H3 `i2i`, `--snapback on`/`off`, multi-ref outfit & turnaround sheet swaps, chained turns, and `--from` remixes), [`skills/tela/models/ideogram-4.6.md`](skills/tela/models/ideogram-4.6.md) for full model craft, and [`docs/cli.md`](docs/cli.md) for all flags.
 
 ### Native 2D/3D Upscaling (`--upscaler` · RelayVSR & SeedVR2)
 
@@ -786,6 +859,9 @@ tela render \
 | [`viggle_remake_swap_pruned_int8_convrot.safetensors`](https://huggingface.co/Viggle/Viggle-Remake/blob/main/int8/viggle_remake_swap_pruned_int8_convrot.safetensors) | `21.0 GB` | `dit=int8` *(default)* | All | Official [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) 6-step sheet and pinned keyframe swap |
 | [`viggle_remake_edit_pruned_int8_convrot.safetensors`](https://huggingface.co/Viggle/Viggle-Remake/blob/main/int8/viggle_remake_edit_pruned_int8_convrot.safetensors) | `21.0 GB` | `dit=int8` *(default)* | All | Official [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) 6-step pinned keyframe video editing |
 | [`qwen3vl_32b_minimax_h3_int8_convrot.safetensors`](https://huggingface.co/Comfy-Org/MiniMax-H3) | `27.14 GB` | `text=int8` *(default)* | All | Official Qwen3-VL 32B INT8 text/vision encoder oracle |
+| [`ideogram_4.6_int8_convrot.safetensors`](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) | `9.0 GB` | `dit=int8` *(default)* | All | Official [Ideogram 4.6 dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) 9.3B INT8-ConvRot DiT (`2.20 s` 1K, `11.98 s` 2K) |
+| [`ideogram_4.6_bf16.safetensors`](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) | `18.0 GB` | `dit=bf16` *(opt)* | All | Official Ideogram 4.6 dev BF16 DiT (native BF16 or on-the-fly ConvRot-256 INT8) |
+| [`qwen3vl_8b_int8_convrot.safetensors`](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) | `8.8 GB` | `text=int8` *(default)* | All | Official Qwen3-VL-8B INT8 text encoder for Ideogram 4.6 dev (13-layer taps) |
 | [`minimax-h3-ref2va-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-ref2va-int4.safetensors) | `11.77 GB` | `dit=w4a8` *(opt)* | All | Full-Hessian HSVDQuant + Hadamard-GPTQ of `Singularity v1.3` for Ref2VA and I2V |
 | [`minimax-h3-fl2va-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-fl2va-int4.safetensors) | `11.78 GB` | `dit=w4a8` *(opt)* | All | Audio+Video balanced Full-Hessian quant of `FL2VA`; 50/50 resident on 24 GB up to 25 s |
 | [`minimax-h3-image-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-image-int4.safetensors) | `11.79 GB` | `dit=w4a8` *(opt)* | All | Native 8–16 MP T2I and `--ref` Full-Hessian quant · `−59.7%` Hessian error · `13.1 GiB` VRAM |
@@ -858,6 +934,7 @@ Everything in `tela` is written from scratch in C++20 and CUDA with zero registe
 | Paper / Project | Reference | Usage in `tela` |
 |---|---|---|
 | **MiniMax-H3 & H3-Image** | [MiniMaxAI/MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) · [Comfy-Org/MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image) | 50-block 20B Ref2VA/FL2VA/Image DiT, 2.4B ViT3D Video VAE, 2D Image VAE, BigVGAN Audio VAE |
+| **Ideogram 4.6 dev & Flux.2 VAE** | [ideogram-ai/Ideogram-4.6-dev-Comfy](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) | 34-layer 9.3B single-stream DiT (`D=256`, 12-step CFG-free Euler), Qwen3-VL-8B 13-layer taps, Flux.2 32-ch VAE, `--snapback` |
 | **Ostris 2D Image VAE** | [ostris/ostris_h3_image_vae](https://huggingface.co/ostris/ostris_h3_image_vae) | Default `--image-vae auto` 2D FP16 decoder eliminating 16 px ViT patch seams at zero extra decode cost |
 | **HSVDQuant** | [`arXiv:2610.11315`](https://arxiv.org/abs/2610.11315) | Coupled Hadamard + low-rank SVD quantization with `g=256`, `r=32`, `T=3` alternating deflation |
 | **SVDQuant / Nunchaku** | [`arXiv:2411.05007`](https://arxiv.org/abs/2411.05007) | Rank-32 BF16 residual branch absorbing activation outliers alongside INT4 and Blackwell NVFP4 GEMMs |
