@@ -558,7 +558,7 @@ int main() {
       expect_rejected("reuse-schedule", "random");
 
       plan::Settings cg;
-      check::require(cg.cuda_graph == plan::CudaGraph::off, "cuda-graph defaults to off");
+      check::require(cg.cuda_graph == plan::CudaGraph::auto_, "cuda-graph defaults to auto");
       check::require(!plan::set(cg, "cuda-graph", "on", k_blocks),
                      "plan::set no longer handles cuda-graph (owned by engine::Options)");
       check::require(plan::parse_cuda_graph("cuda-graph", "on") == plan::CudaGraph::on &&

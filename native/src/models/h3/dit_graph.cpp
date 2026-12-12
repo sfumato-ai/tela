@@ -2,11 +2,15 @@
 #include "models/h3/controlnet.h"
 
 #include "core/check.h"
+#include "core/cuda_raii.h"
 #include "core/duty.h"
+#include "core/log.h"
 #include "core/perf.h"
+#include "models/common/vram.h"
 
 #include <algorithm>
 #include <bit>
+#include <format>
 #include <memory>
 
 namespace tela::model {
@@ -107,6 +111,8 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .attn_ws_bytes = b.attn_ws_bytes,
       .rope_ptr = reinterpret_cast<std::uintptr_t>(b.rope),
       .plan_state_ptr = reinterpret_cast<std::uintptr_t>(b.plan_state),
+      .plan_scratch_ptr = reinterpret_cast<std::uintptr_t>(b.plan_scratch),
+      .ref_branch_scratch_ptr = reinterpret_cast<std::uintptr_t>(b.ref_branch_scratch),
       .step_curve_ptr = reinterpret_cast<std::uintptr_t>(b.step_curve),
       .step_ranges_ptr = reinterpret_cast<std::uintptr_t>(b.step_ranges),
       .step_row_mod_ptr = reinterpret_cast<std::uintptr_t>(b.row_mod ? b.step_row_mod : nullptr),
@@ -207,14 +213,34 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
     return {false, "no_staging"};
   }
 
-  if (attention.cuda_graph == plan::CudaGraph::auto_ && layout.rows > k_auto_max_tokens)
-    return {false, "tokens_above_auto"};
+  if (attention.cuda_graph == plan::CudaGraph::auto_) {
+    constexpr int k_auto_large_tokens = 16384;
+    constexpr int k_auto_min_amortize_steps = 8;
+    if (model.profile.facts.cc < 90 && layout.rows > k_auto_large_tokens && steps < k_auto_min_amortize_steps)
+      return {false, "short_run"};
+    const std::size_t graph_headroom =
+        std::max<std::size_t>(std::size_t(block_count) * (2ull << 20), std::size_t(64) << 20);
+    const int dev = current_graph_device(model);
+    gpu::NothrowDeviceGuard dev_guard(dev);
+    std::size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+      const std::size_t owned = vram::sat_add(
+          vram::sat_add(model.heap.mapped(), model.branch_heap.mapped()),
+          vram::sat_add(model.arena.capacity(), vram::k_ctx_overhead_bytes));
+      const std::size_t avail =
+          model.vram_budget > 0 ? std::min(free_b, vram::sat_sub(model.vram_budget, owned)) : free_b;
+      if (avail < graph_headroom) return {false, "low_vram"};
+    } else {
+      (void)cudaGetLastError();
+    }
+  }
 
   return {true, nullptr};
 }
 
 void dispatch_dit_blocks(Model& model, const Request& request, int step, int steps, float sigma,
                          const plan::Settings& attention, cudaStream_t stream, EagerBlocksFn run_eager, void* ctx) {
+  const layout::Layout& layout = request.active_layout(sigma);
   const GraphGate gate = check_graph_gate(model, request, step, steps, sigma, attention, stream);
   if (!gate.eligible) {
     perf::state().cuda_graph.record_off(gate.reason);
@@ -225,7 +251,6 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
   if (!model.graph_cache) model.graph_cache = std::make_unique<DitGraphCache>();
   DitGraphCache& cache = *model.graph_cache;
   Buffers& b = model.buffers;
-  const layout::Layout& layout = request.layout;
   const WarmShapeKey shape = make_warm_shape_key(model, layout.rows);
   const bool chunked_qkv = b.qkv_chunk > 0 && linear::is_quantized(model.profile.precision.weights);
   const bool has_lagged = chunked_qkv && all_qkv_stats_valid(b);
@@ -255,10 +280,20 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
 
   stage_step_tables(b, step, stream);
   GraphPerfSnapshot saved_perf{};
+  std::size_t pdl_before = 0;
+  bool pdl_seen_before = false;
   if (!cached) {
     saved_perf = take_perf_snapshot();
     set_perf_fusions({});
+    pdl_before = perf::state().pdl.launches.load(std::memory_order_acquire);
+    pdl_seen_before = perf::state().pdl.seen.load(std::memory_order_acquire);
   }
+  auto rollback_capture_perf = [&] {
+    if (cached) return;
+    set_perf_fusions(saved_perf);
+    perf::state().pdl.launches.store(pdl_before, std::memory_order_relaxed);
+    perf::state().pdl.seen.store(pdl_seen_before, std::memory_order_release);
+  };
 
   GraphEntry* entry = nullptr;
   GraphCaptureResult res{};
@@ -270,19 +305,21 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
           run_eager(ctx, false);
         },
         [&] {
-          const GraphPerfSnapshot snap = take_perf_snapshot();
+          GraphPerfSnapshot snap = take_perf_snapshot();
+          const std::size_t pdl_after = perf::state().pdl.launches.load(std::memory_order_acquire);
+          snap.pdl_launches = pdl_after >= pdl_before ? (pdl_after - pdl_before) : 0;
           set_perf_fusions(saved_perf);
           return snap;
         },
         &entry);
   } catch (...) {
-    if (!cached) set_perf_fusions(saved_perf);
+    rollback_capture_perf();
     throw;
   }
 
   if (res.status == GraphReplay::fallback) {
     (void)cudaGetLastError();
-    if (!cached) set_perf_fusions(saved_perf);
+    rollback_capture_perf();
     perf::state().cuda_graph.record_off("capture_failed");
     if (attention.cuda_graph == plan::CudaGraph::on && res.error) perf::state().note("cuda_graph", res.error);
     run_eager(ctx, true);
@@ -291,7 +328,12 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
 
   merge_perf_snapshot(entry->payload);
   const int graph_nodes = entry->node_count;
-  if (res.status == GraphReplay::captured) perf::state().cuda_graph.record_capture(graph_nodes);
+  if (res.status == GraphReplay::captured) {
+    perf::state().cuda_graph.record_capture(graph_nodes);
+    log("cuda_graph", std::format("captured nodes={} rows={}", graph_nodes, layout.rows));
+  } else if (entry->payload.pdl_launches > 0) {
+    perf::state().pdl.record_launch(entry->payload.pdl_launches);
+  }
   perf::state().cuda_graph.record_replay(graph_nodes);
 }
 

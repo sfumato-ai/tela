@@ -17,7 +17,6 @@ namespace tela::model {
 
 inline constexpr std::size_t k_max_graph_entries = 4;
 inline constexpr std::size_t k_max_warm_shapes = 16;
-inline constexpr int k_auto_max_tokens = 16384;
 
 enum class GraphReplay : std::uint8_t { hit, captured, fallback };
 

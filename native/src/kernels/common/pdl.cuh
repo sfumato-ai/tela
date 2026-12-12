@@ -1,5 +1,9 @@
 #pragma once
 
+#ifndef TELA_W4A4_BUILDING_SHARED
+#include "core/perf.h"
+#endif
+
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -13,8 +17,6 @@ __device__ __forceinline__ void pdl_launch_dependents() {
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 }
-
-__device__ __forceinline__ void pdl_trigger() { pdl_launch_dependents(); }
 
 __device__ __forceinline__ void pdl_wait() {
 #if __CUDA_ARCH__ >= 900
@@ -75,9 +77,17 @@ __device__ __forceinline__ std::uint32_t atomic_add_acq_rel(std::uint32_t* addr,
 #endif
 }
 
+__device__ __forceinline__ int fetch_next_tile(std::uint32_t* tile_counter, int total_tiles, int* next_tile_s,
+                                               int tid) {
+  if (tid == 0) *next_tile_s = tile_counter ? int(atomicAdd(tile_counter, 1u) + gridDim.x) : total_tiles;
+  __syncthreads();
+  return *next_tile_s;
+}
+
 template <class... Params, class... Args>
 cudaError_t pdl_launch(void (*kernel)(Params...), dim3 grid, dim3 block, std::size_t smem_bytes,
                        cudaStream_t stream, bool enable_pdl, Args&&... args) {
+#if CUDART_VERSION >= 12040
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = grid;
   cfg.blockDim = block;
@@ -90,7 +100,16 @@ cudaError_t pdl_launch(void (*kernel)(Params...), dim3 grid, dim3 block, std::si
     cfg.attrs = attr;
     cfg.numAttrs = 1;
   }
-  return cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
+  const cudaError_t err = cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
+#ifndef TELA_W4A4_BUILDING_SHARED
+  if (enable_pdl && err == cudaSuccess) perf::state().pdl.record_launch();
+#endif
+  return err;
+#else
+  (void)enable_pdl;
+  kernel<<<grid, block, smem_bytes, stream>>>(std::forward<Args>(args)...);
+  return cudaGetLastError();
+#endif
 }
 
 }

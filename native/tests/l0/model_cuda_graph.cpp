@@ -678,15 +678,90 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
                    std::string("spark_reblock gate mismatch: ") + (g_spark.reason ? g_spark.reason : "eligible"));
 
     Request big_req;
-    big_req.layout.rows = k_auto_max_tokens + 1;
+    big_req.layout.rows = 30435;
     plan::Settings auto_big;
     auto_big.cuda_graph = plan::CudaGraph::auto_;
-    const GraphGate g_big = check_graph_gate(dit.model, big_req, 1, 4, 0.5f, auto_big, stream);
-    check::require(!g_big.eligible && std::strcmp(g_big.reason, "tokens_above_auto") == 0,
-                   "tokens_above_auto gate mismatch");
+
+    const int saved_cc = dit.model.profile.facts.cc;
+    dit.model.profile.facts.cc = 89;
+    const GraphGate g_short = check_graph_gate(dit.model, big_req, 1, 4, 0.5f, auto_big, stream);
+    check::require(!g_short.eligible && std::strcmp(g_short.reason, "short_run") == 0,
+                   std::string("sm<90 4-step large auto gate mismatch: ") +
+                       (g_short.reason ? g_short.reason : "eligible"));
+
+    const GraphGate g_long = check_graph_gate(dit.model, big_req, 1, 8, 0.5f, auto_big, stream);
+    check::require(g_long.eligible,
+                   std::string("sm<90 8-step large auto gate must be eligible, got: ") +
+                       (g_long.reason ? g_long.reason : "null"));
+
+    dit.model.profile.facts.cc = 120;
+    const GraphGate g_bw = check_graph_gate(dit.model, big_req, 1, 4, 0.5f, auto_big, stream);
+    check::require(g_bw.eligible,
+                   std::string("sm>=90 4-step large auto gate must be eligible, got: ") +
+                       (g_bw.reason ? g_bw.reason : "null"));
+    dit.model.profile.facts.cc = saved_cc;
+
+    const std::size_t saved_budget = dit.model.vram_budget;
+    dit.model.vram_budget = 1;
+    const GraphGate g_low = check_graph_gate(dit.model, big_req, 1, 8, 0.5f, auto_big, stream);
+    dit.model.vram_budget = saved_budget;
+    check::require(!g_low.eligible && std::strcmp(g_low.reason, "low_vram") == 0,
+                   std::string("low_vram gate mismatch: ") + (g_low.reason ? g_low.reason : "eligible"));
   }
 
-  std::printf("gates & qkv_chunk ok (disabled, default_stream, single_step, reuse_cache, ref_lora, streamed_blocks, spark_reblock, tokens_above_auto)\n");
+  std::printf("gates & qkv_chunk ok (disabled, default_stream, single_step, reuse_cache, ref_lora, streamed_blocks, spark_reblock, short_run, auto_vram_gate)\n");
+}
+
+void verify_graph_replay_and_pdl_telemetry(const gpu::Facts& facts, cudaStream_t stream) {
+  for (auto [label, fmt] :
+       std::array<std::pair<const char*, linear::Format>, 2>{{{"int8", linear::Format::int8},
+                                                              {"bf16", linear::Format::bf16}}}) {
+    SyntheticDit dit;
+    dit.build(facts, fmt, linear::Path::base, stream);
+    const std::vector<float> sigmas = {1.0f, 0.8f, 0.6f, 0.4f, 0.2f, 0.0f};
+    const Request req = make_request(16, 1, 8, 8, 8, sigmas);
+
+    plan::Settings eager_attn, auto_attn;
+    eager_attn.cuda_graph = plan::CudaGraph::off;
+    auto_attn.cuda_graph = plan::CudaGraph::auto_;
+
+    prepare(dit.model, req, eager_attn, 0, stream);
+    const Result ref = render(dit.model, req, eager_attn, stream);
+
+    for (int pass = 0; pass < 5; ++pass) {
+      perf::state().reset();
+      prepare(dit.model, req, auto_attn, 0, stream);
+      const Result got = render(dit.model, req, auto_attn, stream);
+      check::require(max_abs_diff(got.video, ref.video) == 0.0 && max_abs_diff(got.audio, ref.audio) == 0.0,
+                     std::string("graph_replay ") + label + " pass " + std::to_string(pass) +
+                         ": rel_l2 != 0 vs eager");
+      check::require(perf::state().cuda_graph.replays >= 4 && perf::state().cuda_graph.nodes > 0,
+                     std::string("graph_replay ") + label + " pass " + std::to_string(pass) +
+                         ": expected >=4 replays with nodes>0, got " + perf::state().cuda_graph_summary());
+    }
+
+    check::require(dit.model.graph_cache && !dit.model.graph_cache->entries.empty(),
+                   std::string("graph_replay ") + label + ": expected cached graph entry");
+    auto& cached_entry = dit.model.graph_cache->entries.front();
+    if (facts.cc >= 90) {
+      check::require(cached_entry.payload.pdl_launches > 0,
+                     std::string("graph_replay ") + label + ": expected captured pdl_launches > 0 on sm >= 90");
+    }
+    const std::size_t expected_pdl_per_step =
+        cached_entry.payload.pdl_launches > 0 ? cached_entry.payload.pdl_launches : 17u;
+    cached_entry.payload.pdl_launches = expected_pdl_per_step;
+    perf::state().reset();
+    prepare(dit.model, req, auto_attn, 0, stream);
+    const Result warm = render(dit.model, req, auto_attn, stream);
+    check::require(max_abs_diff(warm.video, ref.video) == 0.0 && max_abs_diff(warm.audio, ref.audio) == 0.0,
+                   std::string("graph_replay ") + label + " warm pdl pass: rel_l2 != 0");
+    const std::size_t warm_pdl = perf::state().pdl.launches.load(std::memory_order_acquire);
+    const bool pdl_ok =
+        facts.cc < 90 ? (warm_pdl == expected_pdl_per_step * 5u) : (warm_pdl >= expected_pdl_per_step * 5u);
+    check::require(pdl_ok,
+                   std::string("graph_replay ") + label + ": warm replay must accumulate pdl.launches per step");
+  }
+  std::printf("graph_replay_and_pdl_telemetry  5x capture+replay (int8+bf16) rel_l2=0  warm_pdl_replay  ok\n");
 }
 
 void verify_horizon_basis_graph_and_hotswap(const gpu::Facts& facts, cudaStream_t stream) {
@@ -779,6 +854,7 @@ int main() {
     verify_precision_parity(facts, "int8", linear::Format::int8, linear::Path::base, stream.handle);
     verify_precision_parity(facts, "bf16", linear::Format::bf16, linear::Path::base, stream.handle);
     verify_qkv_chunk_and_gates(facts, stream.handle);
+    verify_graph_replay_and_pdl_telemetry(facts, stream.handle);
     verify_swiglu_quant_toggle(facts, stream.handle);
     verify_horizon_basis_graph_and_hotswap(facts, stream.handle);
     if (gpu::supported(linear::Format::int4, linear::Path::w4a8, facts))
