@@ -58,7 +58,7 @@ struct Settings {
   bool operator==(const Settings&) const = default;
 };
 
-int resolve_qkv_chunk(const Settings& settings, int rows, std::size_t l2_bytes);
+int resolve_qkv_chunk(const Settings& settings, int rows, int sms, std::size_t l2_bytes);
 
 struct ModelDims {
   int blocks = 0;

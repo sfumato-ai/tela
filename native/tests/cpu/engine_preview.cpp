@@ -581,11 +581,49 @@ void test_preview_hud_branches() {
   }
 }
 
+void test_preview_defer_sync_race() {
+  constexpr int k_steps = 10;
+  constexpr int H = 16, W = 16, T = 4;
+  const std::size_t elems = std::size_t(24) * T * H * W;
+
+  cli::PreviewHud hud("defer_sync_host.mp4");
+  tela_progress_event start{};
+  start.stage = TELA_STAGE_SAMPLE_START;
+  start.steps = k_steps;
+  start.video_t = T;
+  start.video_h = H;
+  start.video_w = W;
+  start.latent_channels = 24;
+  cli::PreviewHud::callback(&hud, &start);
+
+  std::vector<float> z(elems, 0.f);
+  for (int s = 0; s < k_steps; ++s) {
+    std::fill(z.begin(), z.end(), float(s - 5) * 0.25f);
+    tela_progress_event ev{};
+    ev.stage = TELA_STAGE_STEP_X0;
+    ev.step = s;
+    ev.steps = k_steps;
+    ev.video_t = T;
+    ev.video_h = H;
+    ev.video_w = W;
+    ev.denoised = z.data();
+    ev.is_device = 0;
+    ev.latent_channels = 24;
+    ev.stage_ms = 0.0;
+    ev.dit_ms = double(s + 1) * 5.0;
+    cli::PreviewHud::callback(&hud, &ev);
+  }
+  hud.finish();
+  const cli::HudSnapshot snap = hud.snapshot();
+  require(snap.step == k_steps - 1 && snap.steps == k_steps, "preview_defer_sync_race host final step mismatch");
+}
+
 }  // namespace
 
 int main() {
   return check::run("engine_preview", [] {
     test_preview_hud_branches();
+    test_preview_defer_sync_race();
     test_preview_option_and_tty();
     test_latent_to_rgb_matrix();
     test_grid_and_resize();

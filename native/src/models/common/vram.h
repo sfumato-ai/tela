@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <span>
 
@@ -55,5 +56,10 @@ Pick pick(std::size_t budget_bytes, std::span<const std::size_t> block_bytes, st
           double pcie_gbps, double block_compute_ms) noexcept;
 RingPlan pick_ring_plan(std::size_t avail_bytes, std::span<const std::size_t> layer_bytes,
                         std::size_t ring_slot_bytes, double pcie_gbps, double block_compute_ms) noexcept;
+
+enum class CodecRetain : std::uint8_t { keep, host_ram_insufficient, vram_tight };
+
+CodecRetain eval_codec_retention(std::size_t extra_ram_bytes, const os::HostBudget& host_budget,
+                                 std::size_t usable_vram_bytes, bool preload_requested) noexcept;
 
 }

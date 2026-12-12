@@ -532,15 +532,20 @@ int main() {
       expect_rejected("step-cache-alpha", "2.5");
       expect_rejected("step-cache-alpha", "-1.5");
       plan::Settings qc;
-      check::require(qc.qkv_chunk == -1 && plan::resolve_qkv_chunk(qc, 90000, 72ull << 20) == 4096 &&
-                         plan::resolve_qkv_chunk(qc, 30312, 72ull << 20) == 0 &&
-                         plan::resolve_qkv_chunk(qc, 2048, 72ull << 20) == 0,
-                     "qkv-chunk default auto resolves to 4096 for long clips (>32768 rows) and off for short clips");
+      const int auto_128 = plan::resolve_qkv_chunk(qc, 90000, 128, 72ull << 20);
+      const int auto_82 = plan::resolve_qkv_chunk(qc, 90000, 82, 6ull << 20);
+      const int auto_188 = plan::resolve_qkv_chunk(qc, 90000, 188, 128ull << 20);
+      check::require(qc.qkv_chunk == -1 && auto_128 >= 4096 && auto_128 <= 8192 && (auto_128 % 128) == 0 &&
+                         auto_82 >= 4096 && auto_82 <= 8192 && (auto_82 % 128) == 0 &&
+                         auto_188 >= 4096 && auto_188 <= 8192 && (auto_188 % 128) == 0 &&
+                         plan::resolve_qkv_chunk(qc, 30312, 128, 72ull << 20) == 0 &&
+                         plan::resolve_qkv_chunk(qc, 2048, 82, 6ull << 20) == 0,
+                     "qkv-chunk auto resolves to SM-balanced 128-aligned chunk in [4096, 8192] for >32768 rows and off for short clips");
       check::require(plan::set(qc, "qkv-chunk", "off", k_blocks) && qc.qkv_chunk == 0 &&
-                         plan::resolve_qkv_chunk(qc, 90000, 72ull << 20) == 0,
+                         plan::resolve_qkv_chunk(qc, 90000, 128, 72ull << 20) == 0,
                      "qkv-chunk=off disables chunking");
       check::require(plan::set(qc, "qkv-chunk", "4096", k_blocks) && qc.qkv_chunk == 4096 &&
-                         plan::resolve_qkv_chunk(qc, 90000, 72ull << 20) == 4096 &&
+                         plan::resolve_qkv_chunk(qc, 90000, 128, 72ull << 20) == 4096 &&
                          plan::set(qc, "qkv-chunk", "auto", k_blocks) && qc.qkv_chunk == -1,
                      "qkv-chunk parses explicit multiples of 64 and auto");
       expect_rejected("qkv-chunk", "32");
