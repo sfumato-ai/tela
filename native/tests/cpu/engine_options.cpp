@@ -241,8 +241,12 @@ void run() {
 
 }
 
-int main() {
-  return check::run("engine_options", [] {
+int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "-version") {
+    std::puts("ffmpeg version stub");
+    return 0;
+  }
+  return check::run("engine_options", [argc, argv] {
     capability_tests::run();
     const fs::path preset = fs::path(__FILE__).parent_path() / "../../presets/default.txt";
     const model::Options base{}, loaded = parse({"preset=" + preset.string()});
@@ -1767,21 +1771,22 @@ int main() {
                       "doctor handles invalid TELA_FFMPEG/TELA_FFPROBE without crashing");
               require(bad_doc.env_overrides.count("TELA_FFMPEG") == 1 && bad_doc.env_overrides.count("TELA_FFPROBE") == 1,
                       "doctor records TELA_FFMPEG/TELA_FFPROBE overrides");
-              if (const auto real_ff = engine::find_media_tool("ffmpeg"); !real_ff.has_value()) {
-                tela::os::unset_env("TELA_FFMPEG");
-                if (const auto sys_ff = engine::find_media_tool("ffmpeg")) {
-                  const fs::path space_dir = scratch / "bin with spaces";
-                  fs::create_directories(space_dir);
-                  const fs::path copied_ff = space_dir / (tela::os::k_is_windows ? "ffmpeg.exe" : "ffmpeg");
-                  std::error_code cp_ec;
-                  fs::copy_file(tela::parse::path_from_utf8(*sys_ff), copied_ff, fs::copy_options::overwrite_existing, cp_ec);
-                  if (!cp_ec) {
-                    tela::os::set_env("TELA_FFMPEG", tela::parse::utf8_from_path(copied_ff).c_str());
-                    const cli::DoctorReport sp_doc = cli::collect_doctor_report(0, scratch / "no_models_here");
-                    require(sp_doc.ffmpeg_ok && !sp_doc.ffmpeg_version.empty(),
-                            "doctor probes TELA_FFMPEG with spaces via os::Process directly");
-                  }
-                }
+              {
+                const fs::path space_dir = scratch / "bin with spaces";
+                fs::create_directories(space_dir);
+                const fs::path copied_ff = space_dir / (tela::os::k_is_windows ? "ffmpeg.exe" : "ffmpeg");
+                fs::path self_exe = tela::os::executable_dir() /
+                                    (tela::os::k_is_windows ? "test_engine_options.exe" : "test_engine_options");
+                if (!fs::is_regular_file(self_exe) && argc > 0 && argv[0]) self_exe = tela::parse::path_from_utf8(argv[0]);
+                fs::copy_file(self_exe, copied_ff, fs::copy_options::overwrite_existing);
+                const std::string sep = tela::os::k_is_windows ? ";" : ":";
+                const std::string cur_path = tela::os::env_var("PATH");
+                const std::string exe_dir_str = tela::parse::utf8_from_path(tela::os::executable_dir());
+                check::EnvGuard g_path("PATH", cur_path.empty() ? exe_dir_str : (exe_dir_str + sep + cur_path));
+                check::EnvGuard g_sp_ff("TELA_FFMPEG", tela::parse::utf8_from_path(copied_ff));
+                const cli::DoctorReport sp_doc = cli::collect_doctor_report(0, scratch / "no_models_here");
+                require(sp_doc.ffmpeg_ok && sp_doc.ffmpeg_version.find("ffmpeg version stub") != std::string::npos,
+                        "doctor probes TELA_FFMPEG with spaces via os::Process directly");
               }
             }
             require(drep.spill_dir == doc_spill && drep.spill_writable && drep.spill_free_bytes > 0,
