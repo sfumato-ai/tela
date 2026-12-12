@@ -102,7 +102,9 @@ struct DevMem {
 
 struct PinnedHostMem {
   void* ptr = nullptr;
-  explicit PinnedHostMem(std::size_t n) { if (n > 0) CUDA_CHECK(cudaHostAlloc(&ptr, n, cudaHostAllocDefault)); }
+  explicit PinnedHostMem(std::size_t n) {
+    if (n > 0) CUDA_CHECK(cudaHostAlloc(&ptr, n, cudaHostAllocDefault));  // perf-lint-ok: benchmark PCIe DMA ceiling pinned buffer
+  }
   ~PinnedHostMem() { if (ptr) cudaFreeHost(ptr); }
   PinnedHostMem(const PinnedHostMem&) = delete;
   PinnedHostMem& operator=(const PinnedHostMem&) = delete;
@@ -644,13 +646,14 @@ linear::Weight make_nvfp4_device_weight(DevMem& mem, int rows, int cols, int ran
   return w;
 }
 
-void bench_int4_swiglu(BenchCtx& ctx, const ShapeCase& sc, bool is_w4a8, bool has_br) {
+void measure_int4_swiglu(BenchCtx& ctx, const ShapeCase& sc, bool is_w4a8, bool has_br) {
   const int m = sc.rows, n_half = k_dit_ffn, k = k_dit_dim;
   const std::string mtag = std::string(sc.tag) + ":" + std::to_string(m);
   const std::string kname = std::string(is_w4a8 ? "w4a8" : "int4") + "::swiglu_quant<HasBranch=" +
                             (has_br ? "true>" : "false>");
   const std::string shape = mtag + "x14336x5376";
   if (!ctx.want(kname, shape)) return;
+  if (!is_w4a8 && ctx.ceil.sm_arch >= 120) return;
   if (!linear::swiglu_quant_supported(linear::Format::int4, is_w4a8 ? linear::Path::w4a8 : linear::Path::base,
                                       k_dit_group))
     return;
@@ -733,7 +736,7 @@ void bench_int8_gemm(BenchCtx& ctx, const std::string& name, const std::string& 
   ctx.record_tc("GEMM", name, shape, 2.0 * double(m) * double(n) * double(k), t, "TC_INT8", ctx.ceil.tc_int8_tops);
 }
 
-void bench_dit_hbm(BenchCtx& ctx, const ShapeCase& sc) {
+void measure_dit_hbm(BenchCtx& ctx, const ShapeCase& sc) {
   const int m = sc.rows;
   const std::string mtag = std::string(sc.tag) + ":" + std::to_string(m);
 
@@ -909,7 +912,7 @@ void bench_dit_hbm(BenchCtx& ctx, const ShapeCase& sc) {
   }
 }
 
-void bench_vae_hbm(BenchCtx& ctx) {
+void measure_vae_hbm(BenchCtx& ctx) {
   if (ctx.want("vid_vae::add_scaled_rms_norm_quant")) {
     const int rows = k_vid_vae_m, cols = vae::k_dec_dim;
     const std::size_t x_b = align256(std::size_t(rows) * cols * 2), y_b = align256(std::size_t(rows) * cols * 2),
@@ -1005,12 +1008,12 @@ void bench_vae_hbm(BenchCtx& ctx) {
   }
 }
 
-void bench_dit_gemm(BenchCtx& ctx, const ShapeCase& sc) {
+void measure_dit_gemm(BenchCtx& ctx, const ShapeCase& sc) {
   const int m = sc.rows;
   const std::string mtag = std::string(sc.tag) + ":" + std::to_string(m);
 
   for (bool is_w4a8 : {true, false})
-    for (bool has_br : {false, true}) bench_int4_swiglu(ctx, sc, is_w4a8, has_br);
+    for (bool has_br : {false, true}) measure_int4_swiglu(ctx, sc, is_w4a8, has_br);
 
   for (const GemmSpec& gs : k_dit_gemms) {
     const std::string kname = std::string("w4a8::gemm(") + gs.tag + ")";
@@ -1109,7 +1112,7 @@ void bench_dit_gemm(BenchCtx& ctx, const ShapeCase& sc) {
   }
 }
 
-void bench_vae_gemm(BenchCtx& ctx) {
+void measure_vae_gemm(BenchCtx& ctx) {
   struct VaeGemmSpec { const char* name; int n, k; bool swiglu; };
   constexpr std::array<VaeGemmSpec, 4> k_vid = {{
       {"vid_vae::int8::gemm(qkv)", vae::k_dec_qkv_dim, vae::k_dec_dim, false},
@@ -1153,7 +1156,7 @@ void bench_vae_gemm(BenchCtx& ctx) {
   }
 }
 
-void bench_dit_attn(BenchCtx& ctx, const ShapeCase& sc) {
+void measure_dit_attn(BenchCtx& ctx, const ShapeCase& sc) {
   const attn::Device dev_info{ctx.ceil.sms, ctx.ceil.smem_optin_bytes, ctx.ceil.l2_bytes};
   const attn::Path dense_path = ctx.has_fp8 ? attn::Path::mma_fp8 : attn::Path::mma_int8;
   const char* dense_name = ctx.has_fp8 ? "attn::dense<PvFp8>" : "attn::dense<PvInt8>";
@@ -1289,7 +1292,7 @@ void bench_dit_attn(BenchCtx& ctx, const ShapeCase& sc) {
   }
 }
 
-void bench_vae_attn(BenchCtx& ctx) {
+void measure_vae_attn(BenchCtx& ctx) {
   if (ctx.want("vid_vae::dec_attend_quant")) {
     const int B = k_vid_vae_b, S = k_vid_vae_s, rows = B * S, s_stride = int(align256(rows));
     const std::size_t qkv_b = align256(std::size_t(rows) * vae::k_dec_qkv_dim * 2);
@@ -1352,7 +1355,7 @@ std::string json_escape(const std::string& s) {
 }
 
 void write_json(const std::string& path, const Ceilings& c, const std::vector<BenchRow>& rows) {
-  const std::filesystem::path p(path);
+  const std::filesystem::path p = parse::path_from_utf8(path);
   if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path());
   std::FILE* fp = os::open_file_write(p);
   if (!fp) throw std::runtime_error("failed to open json output: " + path);
@@ -1433,12 +1436,12 @@ int main(int argc, char** argv) {
     BenchCtx ctx{stream.s, ceil, filter, has_fp8, gpu::supported(linear::Format::nvfp4, facts),
                  attn_tc_ref, fp4_tc_ref, attn_tc_lbl, fp4_tc_lbl, {}};
 
-    for (const ShapeCase& sc : k_canonical_m) bench_dit_hbm(ctx, sc);
-    bench_vae_hbm(ctx);
-    for (const ShapeCase& sc : k_canonical_m) bench_dit_gemm(ctx, sc);
-    bench_vae_gemm(ctx);
-    for (const ShapeCase& sc : k_canonical_m) bench_dit_attn(ctx, sc);
-    bench_vae_attn(ctx);
+    for (const ShapeCase& sc : k_canonical_m) measure_dit_hbm(ctx, sc);
+    measure_vae_hbm(ctx);
+    for (const ShapeCase& sc : k_canonical_m) measure_dit_gemm(ctx, sc);
+    measure_vae_gemm(ctx);
+    for (const ShapeCase& sc : k_canonical_m) measure_dit_attn(ctx, sc);
+    measure_vae_attn(ctx);
 
     print_section_table("Section 2A — Memory-Bound Kernels (Cold-L2 CUDA Graph, Bar >=95% HBM_COPY)", ctx.rows, "HBM",
                         "Bytes (MiB)");
