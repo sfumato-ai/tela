@@ -2,6 +2,8 @@
 
 Weight setup, defaults, prompting craft, multi-reference editing, `--snapback` background locking, low-VRAM streaming, LoRA loading, and measured benchmarks for **Ideogram 4.6 dev** (`models/ideogram4/`).
 
+> **Task playbook:** For step-by-step image-editing recipes (when to pick Ideogram 4.6 vs MiniMax-H3 `i2i`, `--snapback on`/`off`, 2-ref outfit & character-sheet transfers, chained turns, and `--from` remixes), see [`../tasks/image-edit.md`](../tasks/image-edit.md).
+
 **Architecture:** 9.3B 34-layer single-stream flow-matching DiT (`head_dim = 256`, `patch_size = 2`, `ref_patch_size = 4`, 12 steps, CFG-free Euler), **Qwen3-VL-8B** text encoder (13-layer taps `{0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35}`, text-only), **Flux.2 32-ch VAE**, and native C++20 `--snapback`.
 
 ---
@@ -76,7 +78,7 @@ Passing `--checkpoint ideogram_4.6_int8_convrot.safetensors` (or `ideogram_4.6_b
 Omit `--size` for `1024×1024`, or pass any explicit `WxH` multiple of 16/32. Quote exact visible copy cleanly inside the prompt:
 
 ```bash
-# Default 1024x1024 T2I with clean editorial typography (2.40 s DiT on RTX 4090)
+# Default 1024x1024 T2I with clean editorial typography (2.20 s DiT / 2.33 s warm serve on RTX 4090)
 tela render \
   --checkpoint ideogram_4.6_int8_convrot.safetensors \
   --steps 12 --seed 42 \
@@ -158,7 +160,7 @@ tela render \
 
 ### 5. Native `2048×2048` 2K campaign poster
 
-Ideogram 4.6 dev generates crisp native 2K (`16,384` tokens, `16.06 s` DiT / `17.89 s` E2E on RTX 4090) with automatic LogitNormal resolution shifting and tiled Flux.2 VAE decode (`341.2 ms`):
+Ideogram 4.6 dev generates crisp native 2K (`16,384` tokens, **`11.98 s`** DiT / **`13.90 s`** CLI wall on RTX 4090 via `SM89+` `attn_d256_fp8`, **`−25.5%`** vs FP16) with automatic LogitNormal resolution shifting and tiled Flux.2 VAE decode (`337 ms`):
 
 ```bash
 tela render \
@@ -168,9 +170,9 @@ tela render \
   -o campaign_2k.png
 ```
 
-### 6. Low-VRAM streaming (`--vram-budget 12gb` / `8gb`) & BF16 mode (`--quant dit=bf16`)
+### 6. Low-VRAM streaming (`--vram-budget 12gb` / `8gb` / `3gb`) & BF16 mode (`--quant dit=bf16`)
 
-`Ideogram4Dit` streams transformer blocks over pinned host memory / NVMe spillover down to **`6 GB` VRAM** with bit-exact parity (`0/2048` diff vs resident):
+`Ideogram4Dit` streams transformer blocks over pinned host memory / NVMe spillover down to **`3 GB` VRAM + `8 GB` RAM** (`2.03 GiB` 1K T2I, `2.64 GiB` `--ref` edit, `2.62 GiB` native 2K) with bit-exact parity (`0.0` MAE / `∞ dB` PSNR vs 24 GB resident):
 
 ```bash
 # 12 GB VRAM budget (streams smoothly on RTX 3060 / 4070 / 4070 Ti)
@@ -180,7 +182,7 @@ tela render \
   --prompt "Candid 35mm portrait in a Milanese bookshop, flat window daylight, natural skin texture." \
   -o out_12gb.png
 
-# 8 GB VRAM budget (streams down to 6gb minimum)
+# 8 GB VRAM budget (streams smoothly down to --vram-budget 3gb --ram-budget 8gb)
 tela render \
   --checkpoint ideogram_4.6_int8_convrot.safetensors \
   --vram-budget 8gb --ref photo.png --snapback on --steps 12 --seed 42 \
@@ -233,13 +235,19 @@ tela render \
 
 ## 5. Measured benchmarks & PyTorch parity
 
-Measured with `TELA_PERF=1` on idle **RTX 4090 (`sm_89`)** and **RTX 3090 (`sm_86`)** at 12 steps (`ideogram_4.6_int8_convrot.safetensors` + `qwen3vl_8b_int8_convrot.safetensors` + `flux2-vae.safetensors`), `0` hot register spills, `0` `compute-sanitizer` racecheck/synccheck hazards:
+Measured with `TELA_PERF=1` on idle **RTX 4090 (`sm_89`)** and **RTX 3090 (`sm_86`)** at 12 steps (`ideogram_4.6_int8_convrot.safetensors` + `qwen3vl_8b_int8_convrot.safetensors` + `flux2-vae.safetensors`, `--quant dit=int8 --quant text=int8`), `0` hot register spills across `sm_86`/`sm_89`/`sm_120`, `0` `compute-sanitizer` racecheck/synccheck hazards, and `0.00 MiB` VRAM leak:
 
-| Workload (12 Steps · INT8-ConvRot) | RTX 4090 (`sm_89`) | RTX 3090 (`sm_86`) |
-|---|---|---|
-| **`1024×1024` T2I** | DiT **`2.40 s`** · VAE **`136.6 ms`** · E2E **`6.25 s`** (`5.63 s` warm) | DiT **`5.00 s`** · VAE load `45 ms` |
-| **`1024×1280` 2-Ref Fusion** | DiT **`4.98 s`** · VAE **`136.0 ms`** · E2E **`7.44 s`** | DiT **`11.16 s`** |
-| **`2048×2048` Native 2K** (`16,384` tok) | DiT **`16.06 s`** · VAE **`341.2 ms`** · E2E **`17.89 s`** | DiT **`33.14 s`** |
+| Workload (12 Steps · `dit=int8 text=int8`) | GPU | DiT (`sample_ms`) | VAE (`decode_ms`) | CLI Render (`s=`) | True CLI Wall | Warm `tela serve` |
+|---|---|---:|---:|---:|---:|---:|
+| **`1024×1024` T2I** (`MILANO DESIGN WEEK`) | **RTX 4090 (`sm_89`)** | **`2.20 s`** | **`108 ms`** (`60 ms` warm) | **`3.52 s`** | **`3.84 s`** | **`2.33 s`** (`enc=0.03 s`) |
+| **`1024×1408` 1-Ref Edit** (`--snapback on`) | **RTX 4090 (`sm_89`)** | **`4.05 s`** | **`314 ms`** *(incl. snapback)* | **`5.68 s`** | — | — |
+| **`1024×1408` 1-Ref Relight** (`--snapback off`) | **RTX 4090 (`sm_89`)** | **`4.06 s`** | **`117 ms`** | **`5.47 s`** | — | — |
+| **`1024×1408` 2-Ref Outfit Swap** (`--snapback on`) | **RTX 4090 (`sm_89`)** | **`4.44 s`** | — | — | — | — |
+| **`1122×1402` 1-Ref Edit** (`--snapback on`) | **RTX 4090 (`sm_89`)** | **`4.45 s`** | **`367 ms`** *(incl. snapback)* | **`6.17 s`** | **`6.50 s`** | — |
+| **`1920×960` 2-Ref Sheet Swap** (`Pick B`) | **RTX 4090 (`sm_89`)** | **`5.98 s`** | — | — | — | — |
+| **`2048×2048` Native 2K T2I** (`16,384` tok) | **RTX 4090 (`sm_89`)** | **`11.98 s`** (`−25.5%`) | **`337 ms`** | **`13.55 s`** | **`13.90 s`** | — |
+| **`1024×1024` T2I** (`attn_d256_f16` bit-exact) | **RTX 3090 (`sm_86`)** | **`6.19 s`** | — | — | **`8.93 s`** | **`6.55 s`** (`enc=0.03 s`) |
+| **`2048×2048` Native 2K T2I** (`attn_d256_f16`) | **RTX 3090 (`sm_86`)** | **`40.18 s`** | — | — | — | — |
 
-- **Kernel `% SOL`:** `attn_d256_f16` hits **`293.6 TF` (`100.5%` SOL)** on RTX 4090 and **`115.0 TF` (`87.4%` SOL)** on RTX 3090; `fused_qkv_f16` hits **`615.1 TOPS`**; `fused_res_q` & `int8::quantize` hit **`935 GB/s` (`97.9%` HBM SOL)**.
+- **Attention kernels (`0` hot spills across `sm_86`/`sm_89`/`sm_120`):** On `sm_89+` (RTX 4090 / Blackwell), WHT256 `INT8-QK + FP8-PV` `attn_d256_fp8` runs **`1.95×`** faster than FP16 attention, cutting native 2K DiT by **`−25.5%`** (`16.06 s → 11.98 s`); RTX 3090 (`sm_86`) runs bit-exact `attn_d256_f16`. `fused_qkv_f16` hits **`615.1 TOPS`**; `fused_res_q` & `int8::quantize` hit **`935 GB/s` (`97.9%` HBM SOL)**.
 - **PyTorch Oracle Parity:** Qwen3-VL 13-layer taps `cos = 0.999508`; Flux.2 VAE `53.03 dB` enc / `56.02 dB` dec; `snapback.cpp` vs `snapback.py` **`67.19 dB`** (`98.76%` pixel-exact); DiT BF16 `cos = 0.99985` (`47.17 dB`); DiT INT8-ConvRot `cos = 0.99923` (`0/2048` bit-exact resident vs streaming).

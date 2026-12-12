@@ -1,7 +1,7 @@
 ---
 name: tela
 version: 0.5.20
-description: Run bare-metal multi-model video, audio, high-resolution image generation, and 2D/3D upscaling with sfumato-ai/tela. Pick a model under models/ and tasks/<model>/, or an engine-wide playbook in tasks/ (upscale, low-vram-ram, serve, quantize).
+description: Run bare-metal multi-model video, audio, high-resolution image generation, multi-ref image editing, and 2D/3D upscaling with sfumato-ai/tela. Pick a model under models/ and tasks/<model>/, or an engine-wide playbook in tasks/ (image-edit, upscale, low-vram-ram, serve, quantize).
 ---
 
 # `tela` — Bare-Metal Multi-Model Inference Engine
@@ -16,7 +16,7 @@ Always read **both** your model's prompting guide (`models/<model>.md`) and its 
 | Model family | Prompting & model guide | Tasks folder |
 |---|---|---|
 | **MiniMax-H3** | [`models/minimax-h3.md`](models/minimax-h3.md) | [`tasks/minimax-h3/`](tasks/minimax-h3/) (`t2i`, `i2i`, `t2v`, `i2v`, `ref2v`, `v2v-edit`, `long-video`, `refmod`) |
-| **Ideogram 4.6 dev** (T2I & Multi-Ref Image Edit) | [`models/ideogram-4.6.md`](models/ideogram-4.6.md) | Single-pass T2I, typography, `--snapback` edits, chained edits, 2–3 ref fusion, native 2K |
+| **Ideogram 4.6 dev** (T2I & Multi-Ref Image Edit) | [`models/ideogram-4.6.md`](models/ideogram-4.6.md) | [`tasks/image-edit.md`](tasks/image-edit.md) (single-ref `--snapback`, multi-ref outfit/sheet swap, chained edits, relights, native 1K–2K) |
 | **RelayVSR** (2D/3D Upscaler) | Unified `--upscaler relayvsr[:x2][:detail=<0..1>][:interval=<n>]` | [`tasks/upscale.md`](tasks/upscale.md) (standalone `-i` or chained) |
 | **SeedVR2** (2D/3D Upscaler) | Unified `--upscaler seedvr2[:x2]` / `seedvr2-7b[:x2][:quant=int8]` | [`tasks/upscale.md`](tasks/upscale.md) (standalone `-i` or chained) |
 
@@ -24,6 +24,7 @@ Always read **both** your model's prompting guide (`models/<model>.md`) and its 
 
 | Task | When to use | Playbook |
 |---|---|---|
+| `image-edit` | Prompt-driven zero-mask edits, `--snapback on`/`off`, 2–3 ref outfit & character-sheet transfers, chained turns, `--from` remixes (Ideogram 4.6 vs MiniMax-H3 `i2i`) | [`tasks/image-edit.md`](tasks/image-edit.md) |
 | `upscale` | Standalone (`-i clip.mp4\|img.png`) or chained 2D/3D upscaling with **RelayVSR** (`2.8–3.1 s`) & **SeedVR2** (`3B`/`7B INT8`/`BF16`) down to `3 GB` VRAM | [`tasks/upscale.md`](tasks/upscale.md) |
 | `low-vram-ram` | Fit inside 3–16 GB VRAM or 8–16 GiB RAM (`--vram-budget`, `--ram-budget`, `--spill-dir`), sparse attention & step caching | [`tasks/low-vram-ram.md`](tasks/low-vram-ram.md) |
 | `serve` | Persistent OpenAI-compatible HTTP server (`tela serve` `/v1/*`) & ComfyUI thin nodes | [`tasks/serve.md`](tasks/serve.md) |
@@ -57,6 +58,7 @@ Universal `tela render` flags:
 | `--snapback <on\|off>` / `--vae <path>` | Ideogram 4.6 dev pixel-exact background preservation on `--ref` edits (default `on` when output size matches `ref[0]`; pass `off` for global restyles or multi-ref fusion) and optional explicit Flux.2 VAE path (auto-discovered in `vae/`) |
 | `--spark <on\|off>` | Block-sparse top-k attention for long videos and high-res stills |
 | `-o <path>` / `--name <tmpl>` / `--seed <N\|-1>` | Output file or folder (auto-created; omit `-o` for `~/tela-output/`); `--seed` defaults to `0` (`-1` or `random` picks a random 32-bit seed) |
+| `--metadata <embed\|sidecar\|none>` / `--from <file>` | Control replayable `RenderSpec` metadata (`embed` default inside PNG/MP4/safetensors, `sidecar` `<out>.json`, or `none` for clean uploads); `--from <file>` recreates a render 1:1 with any explicit CLI flags overriding loaded fields |
 
 ## Model roots (zero symlinks)
 
