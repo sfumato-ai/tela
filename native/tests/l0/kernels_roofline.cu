@@ -987,6 +987,25 @@ void bench_vae_hbm(BenchCtx& ctx) {
     ctx.record_hbm("audio_vae::upsample_snake", "2x32768x128->65536", 3ull * audio_vae::k_streams * rows * cols * 4, t);
   }
 
+  if (ctx.want("audio_vae::alias_free_snake")) {
+    const int rows = 32768, cols = 128, pad = audio_vae::k_halo;
+    const std::size_t act_b = align256(audio_vae::Act{nullptr, rows, cols, pad}.floats() * 4);
+    const int n_slots = choose_slots(act_b * 2, ctx.ceil.l2_bytes);
+    DevMem d_x(act_b * n_slots), d_y(act_b * n_slots), d_upf(align256(64)), d_dnf(align256(64)),
+        d_alpha(align256(cols * 4)), d_ib(align256(cols * 4));
+    fill_f32(d_x.ptr, (act_b * n_slots) / 4, 0.25f, ctx.stream);
+    fill_f32(d_upf.ptr, 16, 0.08f, ctx.stream);
+    fill_f32(d_dnf.ptr, 16, 0.08f, ctx.stream);
+    fill_f32(d_alpha.ptr, cols, 1.5f, ctx.stream);
+    fill_f32(d_ib.ptr, cols, 0.7f, ctx.stream);
+    auto t = measure_kernel_3way(n_slots, ctx.stream, [&](int slot, cudaStream_t s) {
+      audio_vae::launch_alias_free_snake({d_x.as<float>(slot * act_b), rows, cols, pad}, d_upf.as<float>(),
+                                         d_dnf.as<float>(), d_alpha.as<float>(), d_ib.as<float>(),
+                                         {d_y.as<float>(slot * act_b), rows, cols, pad}, s);
+    });
+    ctx.record_hbm("audio_vae::alias_free_snake", "2x32768x128(1x)", 2ull * audio_vae::k_streams * rows * cols * 4, t);
+  }
+
   if (ctx.want("qwen3vl::unpack_w4g32")) {
     const int rows = 5120, cols = k_dit_ffn;
     const std::size_t c_b = align256(std::size_t(rows) * cols / 2),

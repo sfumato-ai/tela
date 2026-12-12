@@ -190,6 +190,57 @@ transpose1d_kernel(Seq1d x, const float* __restrict__ weight, const float* __res
   *dst = p.accumulate ? (*dst + acc) : acc;
 }
 
+__global__ void __launch_bounds__(k_block, 4)
+repack_conv1d_taps_vec4_kernel(const float* __restrict__ src, float* __restrict__ dst, int out_ch, int vcols,
+                               int tap_start, int tap_step, int count, bool reverse) {
+  const std::size_t total = std::size_t(out_ch) * std::size_t(count) * std::size_t(vcols);
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  if (idx >= total) return;
+  const int vc = int(idx % std::size_t(vcols));
+  const std::size_t rem = idx / std::size_t(vcols);
+  const int slot = int(rem % std::size_t(count));
+  const int oc = int(rem / std::size_t(count));
+  const int tap = tap_start + (reverse ? (count - 1 - slot) : slot) * tap_step;
+  const std::size_t src_vi = (std::size_t(tap) * std::size_t(out_ch) + std::size_t(oc)) * std::size_t(vcols) +
+                             std::size_t(vc);
+  reinterpret_cast<float4*>(dst)[idx] = __ldg(reinterpret_cast<const float4*>(src) + src_vi);
+}
+
+__global__ void __launch_bounds__(k_block, 4)
+im2col_conv1d_vec4_kernel(Seq1d x, int r0, int m_chunk, int taps, int stride, int dilation, int pad,
+                          float* __restrict__ col) {
+  const int vcols = x.cols >> 2;
+  const std::size_t row_vecs = std::size_t(taps) * std::size_t(vcols);
+  const std::size_t stream_vecs = std::size_t(m_chunk) * row_vecs;
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  if (idx >= stream_vecs) return;
+  const int s = int(blockIdx.y);
+  const int r_loc = int(idx / row_vecs);
+  const std::size_t rem = idx - std::size_t(r_loc) * row_vecs;
+  const int tap = int(rem / std::size_t(vcols));
+  const int vc = int(rem - std::size_t(tap) * std::size_t(vcols));
+  const int in_row = (r0 + r_loc) * stride + tap * dilation - pad;
+  const float4 v = __ldg(reinterpret_cast<const float4*>(seq1d_at(x, s, in_row)) + vc);
+  reinterpret_cast<float4*>(col)[std::size_t(s) * stream_vecs + idx] = v;
+}
+
+__global__ void __launch_bounds__(k_block, 4)
+im2col_transpose1d_vec4_kernel(Seq1d x, int m0, int m_chunk, int delta_max, int count, float* __restrict__ col) {
+  const int vcols = x.cols >> 2;
+  const std::size_t row_vecs = std::size_t(count) * std::size_t(vcols);
+  const std::size_t stream_vecs = std::size_t(m_chunk) * row_vecs;
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  if (idx >= stream_vecs) return;
+  const int s = int(blockIdx.y);
+  const int m_loc = int(idx / row_vecs);
+  const std::size_t rem = idx - std::size_t(m_loc) * row_vecs;
+  const int slot = int(rem / std::size_t(vcols));
+  const int vc = int(rem - std::size_t(slot) * std::size_t(vcols));
+  const int in_row = m0 + m_loc - delta_max + slot;
+  const float4 v = __ldg(reinterpret_cast<const float4*>(seq1d_at(x, s, in_row)) + vc);
+  reinterpret_cast<float4*>(col)[std::size_t(s) * stream_vecs + idx] = v;
+}
+
 }
 
 void zero_seq1d_halos(const Seq1d& seq, cudaStream_t stream) {
@@ -256,6 +307,40 @@ void transpose1d_f32(const Seq1d& x, const float* weight, const float* bias, con
                      cudaStream_t stream) {
   const dim3 grid(blocks_for(std::size_t(y.rows) * std::size_t(p.out_ch), k_block), unsigned(x.streams));
   transpose1d_kernel<<<grid, k_block, 0, stream>>>(x, weight, bias, p, y);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void repack_conv1d_taps_f32(const float* src, float* dst, int out_ch, int in_ch, int tap_start, int tap_step,
+                            int count, bool reverse, cudaStream_t stream) {
+  TELA_CHECK(src != nullptr && dst != nullptr && is_aligned16(src) && is_aligned16(dst) && out_ch > 0 && in_ch > 0 &&
+                 (in_ch & 3) == 0 && count > 0,
+             "repack_conv1d_taps_f32: invalid args or alignment");
+  const int vcols = in_ch >> 2;
+  const std::size_t total = std::size_t(out_ch) * std::size_t(count) * std::size_t(vcols);
+  repack_conv1d_taps_vec4_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(
+      src, dst, out_ch, vcols, tap_start, tap_step, count, reverse);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void im2col_conv1d_f32(const Seq1d& x, int r0, int m_chunk, int taps, int stride, int dilation, int pad, float* col,
+                       cudaStream_t stream) {
+  TELA_CHECK(x.data != nullptr && col != nullptr && is_aligned16(x.at(0)) && is_aligned16(col) && m_chunk > 0 &&
+                 taps > 0 && (x.cols & 3) == 0,
+             "im2col_conv1d_f32: invalid args or alignment");
+  const std::size_t stream_vecs = std::size_t(m_chunk) * std::size_t(taps) * std::size_t(x.cols >> 2);
+  const dim3 grid(blocks_for(stream_vecs, k_block), unsigned(x.streams));
+  im2col_conv1d_vec4_kernel<<<grid, k_block, 0, stream>>>(x, r0, m_chunk, taps, stride, dilation, pad, col);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void im2col_transpose1d_f32(const Seq1d& x, int m0, int m_chunk, int delta_max, int count, float* col,
+                            cudaStream_t stream) {
+  TELA_CHECK(x.data != nullptr && col != nullptr && is_aligned16(x.at(0)) && is_aligned16(col) && m_chunk > 0 &&
+                 count > 0 && (x.cols & 3) == 0,
+             "im2col_transpose1d_f32: invalid args or alignment");
+  const std::size_t stream_vecs = std::size_t(m_chunk) * std::size_t(count) * std::size_t(x.cols >> 2);
+  const dim3 grid(blocks_for(stream_vecs, k_block), unsigned(x.streams));
+  im2col_transpose1d_vec4_kernel<<<grid, k_block, 0, stream>>>(x, m0, m_chunk, delta_max, count, col);
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -1,4 +1,5 @@
 #include "kernels/attn/common/ptx.cuh"
+#include "kernels/common/pdl.cuh"
 #include "kernels/flash/flash.h"
 
 #include "core/check.h"
@@ -176,14 +177,36 @@ __global__ void __launch_bounds__(256) prepare_kernel(Args a) {
       if (kv_dst != nullptr) reinterpret_cast<Vec2*>(kv_dst)[lane] = out;
       return;
     }
-    fmem[warp][2 * lane] = x0;
-    fmem[warp][2 * lane + 1] = x1;
-    __syncwarp();
     const int p = a.rope_pairs;
-    const Vec2 out = Tr::from_f2(rope_elem<D, T>(fmem[warp], s_rope, p, 2 * lane),
-                                 rope_elem<D, T>(fmem[warp], s_rope, p, 2 * lane + 1));
-    reinterpret_cast<Vec2*>(ptr)[lane] = out;
-    if (kv_dst != nullptr) reinterpret_cast<Vec2*>(kv_dst)[lane] = out;
+    if ((p & 1) == 0) {
+      const int p2 = p >> 1;
+      const int partner = lane < p2 ? (lane + p2) : (lane < 2 * p2 ? (lane - p2) : lane);
+      const float px0 = __shfl_sync(0xffffffffu, x0, partner);
+      const float px1 = __shfl_sync(0xffffffffu, x1, partner);
+      if (lane < p2) {
+        const float2 cs0 = s_rope[2 * lane];
+        const float2 cs1 = s_rope[2 * lane + 1];
+        x0 = fmaf(x0, cs0.x, -(px0 * cs0.y));
+        x1 = fmaf(x1, cs1.x, -(px1 * cs1.y));
+      } else if (lane < 2 * p2) {
+        const int pair0 = (lane - p2) * 2;
+        const float2 cs0 = s_rope[pair0];
+        const float2 cs1 = s_rope[pair0 + 1];
+        x0 = fmaf(px0, cs0.y, x0 * cs0.x);
+        x1 = fmaf(px1, cs1.y, x1 * cs1.x);
+      }
+      const Vec2 out = Tr::from_f2(x0, x1);
+      reinterpret_cast<Vec2*>(ptr)[lane] = out;
+      if (kv_dst != nullptr) reinterpret_cast<Vec2*>(kv_dst)[lane] = out;
+    } else {
+      fmem[warp][2 * lane] = x0;
+      fmem[warp][2 * lane + 1] = x1;
+      __syncwarp();
+      const Vec2 out = Tr::from_f2(rope_elem<D, T>(fmem[warp], s_rope, p, 2 * lane),
+                                   rope_elem<D, T>(fmem[warp], s_rope, p, 2 * lane + 1));
+      reinterpret_cast<Vec2*>(ptr)[lane] = out;
+      if (kv_dst != nullptr) reinterpret_cast<Vec2*>(kv_dst)[lane] = out;
+    }
   } else if constexpr (D == 128) {
     const uint2 raw = reinterpret_cast<const uint2*>(ptr)[lane];
     const Vec2* v2 = reinterpret_cast<const Vec2*>(&raw);
@@ -283,6 +306,7 @@ __global__ void __launch_bounds__(256) prepare_kernel(Args a) {
     __syncwarp();
     copy_head<D, T>(ptr, bmem[warp], lane, kv_dst);
   }
+  tela::kernels::pdl_launch_dependents();
 }
 
 template <int D, int k_iters, class T>
@@ -310,7 +334,7 @@ __device__ __forceinline__ void compute_qk(uint32_t k_smem, const uint32_t (&qa)
   }
 }
 
-template <int D, int k_iters, int o_ntiles, class T>
+template <int D, int k_iters, int o_ntiles, class T, bool DoubleBufB = true>
 __device__ __forceinline__ void accumulate_pv_interleaved(uint32_t v_smem, const float (&s)[8][4], float scale_log2,
                                                           const float (&m)[2], float (&l)[2], int lane,
                                                           uint32_t (&pa)[2][4], float (&sum)[2],
@@ -319,26 +343,42 @@ __device__ __forceinline__ void accumulate_pv_interleaved(uint32_t v_smem, const
   const int v_key_in_16 = ((lane >> 3) & 1) * 8 + (lane & 7);
   const int v_chunk_half = lane >> 4;
   const float ref0 = -m[0], ref1 = -m[1];
-  uint32_t b[2][4];
-  ldsm4_t(b[0], v_smem + swizzle<D>(v_key_in_16, v_chunk_half));
+  if constexpr (DoubleBufB) {
+    uint32_t b[2][4];
+    ldsm4_t(b[0], v_smem + swizzle<D>(v_key_in_16, v_chunk_half));
 #pragma unroll
-  for (int kk = 0; kk < 4; ++kk) {
-    const int pcur = kk & 1;
+    for (int kk = 0; kk < 4; ++kk) {
+      const int pcur = kk & 1;
 #pragma unroll
-    for (int dp = 0; dp < k_iters; ++dp) {
-      const int idx = kk * k_iters + dp;
-      const int bcur = idx & 1;
-      const int nxt = idx + 1;
-      if (nxt < 4 * k_iters) {
-        const int nkk = nxt / k_iters;
-        const int ndp = nxt - nkk * k_iters;
-        ldsm4_t(b[bcur ^ 1], v_smem + swizzle<D>(16 * nkk + v_key_in_16, 2 * ndp + v_chunk_half));
+      for (int dp = 0; dp < k_iters; ++dp) {
+        const int idx = kk * k_iters + dp;
+        const int bcur = idx & 1;
+        const int nxt = idx + 1;
+        if (nxt < 4 * k_iters) {
+          const int nkk = nxt / k_iters;
+          const int ndp = nxt - nkk * k_iters;
+          ldsm4_t(b[bcur ^ 1], v_smem + swizzle<D>(16 * nkk + v_key_in_16, 2 * ndp + v_chunk_half));
+        }
+        if (dp == 0 && kk + 1 < 4) {
+          pack_p_chunk<Traits<T>::pack2>(s, kk + 1, scale_log2, ref0, ref1, sum, pa[pcur ^ 1]);
+        }
+        Tr::mma(o[2 * dp], pa[pcur], b[bcur][0], b[bcur][1]);
+        Tr::mma(o[2 * dp + 1], pa[pcur], b[bcur][2], b[bcur][3]);
       }
-      if (dp == 0 && kk + 1 < 4) {
-        pack_p_chunk<Traits<T>::pack2>(s, kk + 1, scale_log2, ref0, ref1, sum, pa[pcur ^ 1]);
+    }
+  } else {
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+      if (kk > 0) {
+        pack_p_chunk<Traits<T>::pack2>(s, kk, scale_log2, ref0, ref1, sum, pa[0]);
       }
-      Tr::mma(o[2 * dp], pa[pcur], b[bcur][0], b[bcur][1]);
-      Tr::mma(o[2 * dp + 1], pa[pcur], b[bcur][2], b[bcur][3]);
+#pragma unroll
+      for (int dp = 0; dp < k_iters; ++dp) {
+        uint32_t b[4];
+        ldsm4_t(b, v_smem + swizzle<D>(16 * kk + v_key_in_16, 2 * dp + v_chunk_half));
+        Tr::mma(o[2 * dp], pa[0], b[0], b[1]);
+        Tr::mma(o[2 * dp + 1], pa[0], b[2], b[3]);
+      }
     }
   }
   l[0] += sum[0];
@@ -375,6 +415,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
 
   extern __shared__ __align__(128) unsigned char smem[];
   __shared__ int seg_info[4];
+  tela::kernels::pdl_wait();
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -434,8 +475,9 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     __syncthreads();
   }
 
+  const bool active_warp = (q_local0 + warp * 16) < seg_len;
   uint32_t qa[k_iters][4];
-  {
+  if (active_warp) {
     const int row_in_16 = ((lane >> 3) & 1) * 8 + (lane & 7);
     const int half = lane >> 4;
 #pragma unroll
@@ -454,10 +496,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   const int total_tiles = n_prefix_tiles + (max_seg_k + k_tile - 1) / k_tile;
 
   const int p_stride = (a.prefix_stride > 0) ? a.prefix_stride : prefix_rows;
-  const T* pk_base = (prefix_rows > 0) ? (p_ptr + std::size_t(kv_h) * p_stride * D) : k_ptr;
-  const T* pv_base = (prefix_rows > 0) ? (p_ptr + std::size_t(a.kv_heads + kv_h) * p_stride * D) : v_ptr;
-  const T* sk_base = k_ptr + std::size_t(seg_begin) * a.kv_row_stride + std::size_t(kv_h) * a.kv_head_stride;
-  const T* sv_base = v_ptr + std::size_t(seg_begin) * a.kv_row_stride + std::size_t(kv_h) * a.kv_head_stride;
+  const std::size_t seg_kv_off = std::size_t(seg_begin) * a.kv_row_stride + std::size_t(kv_h) * a.kv_head_stride;
 
   constexpr int kv_chunks = k_tile * chunks;
   constexpr int kv_steps = (kv_chunks + threads - 1) / threads;
@@ -479,10 +518,12 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
 
   auto issue_half = [&](int t, bool is_v, uint32_t slot_base) {
     if (t < n_prefix_tiles) {
-      issue_tile(is_v ? pv_base : pk_base, t * k_tile, prefix_rows, std::size_t(D), slot_base);
+      const T* pbase = p_ptr + std::size_t((is_v ? a.kv_heads : 0) + kv_h) * p_stride * D;
+      issue_tile(pbase, t * k_tile, prefix_rows, std::size_t(D), slot_base);
       return;
     }
-    issue_tile(is_v ? sv_base : sk_base, (t - n_prefix_tiles) * k_tile, kv_len, std::size_t(a.kv_row_stride), slot_base);
+    const T* sbase = (is_v ? v_ptr : k_ptr) + seg_kv_off;
+    issue_tile(sbase, (t - n_prefix_tiles) * k_tile, kv_len, std::size_t(a.kv_row_stride), slot_base);
   };
 
   float o[o_ntiles][4];
@@ -569,15 +610,18 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
       cp_commit();
       next_slot = (next_slot + 1 == stages) ? 0 : (next_slot + 1);
 
-      const uint32_t cur = base + uint32_t(slot * stage_bytes);
-      float s[8][4];
-      compute_qk<D, k_iters, T>(cur, qa, (lane >> 4) * 8 + (lane & 7), (lane >> 3) & 1, s);
-      apply_mask(t, s);
-      online_softmax_rescale<o_ntiles>(s, scale_log2, m, l, o);
-      uint32_t pa[2][4];
-      float sum[2] = {0.f, 0.f};
-      pack_p_chunk<Traits<T>::pack2>(s, 0, scale_log2, -m[0], -m[1], sum, pa[0]);
-      accumulate_pv_interleaved<D, k_iters, o_ntiles, T>(cur + half_bytes, s, scale_log2, m, l, lane, pa, sum, o);
+      if (active_warp) {
+        const uint32_t cur = base + uint32_t(slot * stage_bytes);
+        float s[8][4];
+        compute_qk<D, k_iters, T>(cur, qa, (lane >> 4) * 8 + (lane & 7), (lane >> 3) & 1, s);
+        apply_mask(t, s);
+        online_softmax_rescale<o_ntiles>(s, scale_log2, m, l, o);
+        uint32_t pa[2][4];
+        float sum[2] = {0.f, 0.f};
+        pack_p_chunk<Traits<T>::pack2>(s, 0, scale_log2, -m[0], -m[1], sum, pa[0]);
+        accumulate_pv_interleaved<D, k_iters, o_ntiles, T, !(D == 64 && warps == 8)>(
+            cur + half_bytes, s, scale_log2, m, l, lane, pa, sum, o);
+      }
       slot = (slot + 1 == stages) ? 0 : (slot + 1);
     }
     cp_wait<0>();
@@ -595,20 +639,24 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
       cp_commit();
 
       float s[8][4];
-      compute_qk<D, k_iters, T>(base + uint32_t(sk * half_bytes), qa, (lane >> 4) * 8 + (lane & 7), (lane >> 3) & 1, s);
-      apply_mask(t, s);
-      online_softmax_rescale<o_ntiles>(s, scale_log2, m, l, o);
       uint32_t pa[2][4];
       float sum[2] = {0.f, 0.f};
-      pack_p_chunk<Traits<T>::pack2>(s, 0, scale_log2, -m[0], -m[1], sum, pa[0]);
+      if (active_warp) {
+        compute_qk<D, k_iters, T>(base + uint32_t(sk * half_bytes), qa, (lane >> 4) * 8 + (lane & 7), (lane >> 3) & 1, s);
+        apply_mask(t, s);
+        online_softmax_rescale<o_ntiles>(s, scale_log2, m, l, o);
+        pack_p_chunk<Traits<T>::pack2>(s, 0, scale_log2, -m[0], -m[1], sum, pa[0]);
+      }
 
       cp_wait<1>();
       __syncthreads();
       if (t + 1 < total_tiles) issue_half(t + 1, true, base + uint32_t(sk * half_bytes));
       cp_commit();
 
-      accumulate_pv_interleaved<D, k_iters, o_ntiles, T>(base + uint32_t(sv * half_bytes), s, scale_log2, m, l, lane,
-                                                         pa, sum, o);
+      if (active_warp) {
+        accumulate_pv_interleaved<D, k_iters, o_ntiles, T>(base + uint32_t(sv * half_bytes), s, scale_log2, m, l, lane,
+                                                           pa, sum, o);
+      }
       const int old_sk = sk, old_sv = sv, old_sf = sf;
       sk = old_sf;
       sv = old_sk;
@@ -616,6 +664,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     }
     cp_wait<0>();
   }
+  if (!active_warp) return;
 
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
@@ -638,7 +687,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
 }
 
 template <int D, int warps, bool is_causal, class T>
-void launch_attend(const Args& a, cudaStream_t stream) {
+void launch_attend(const Args& a, cudaStream_t stream, bool use_pdl) {
   constexpr int bytes = smem_bytes_for<D, warps>;
   if constexpr (bytes >= 32 * 1024) configure_smem<attend_kernel<D, warps, is_causal, T>, true>(bytes);
   constexpr int Br = warps * 16;
@@ -646,35 +695,35 @@ void launch_attend(const Args& a, cudaStream_t stream) {
   const int max_tiles = (a.rows + segs * (Br - 1)) / Br;
   if (max_tiles <= 0) return;
   const dim3 grid(max_tiles, a.q_heads);
-  attend_kernel<D, warps, is_causal, T><<<grid, warps * 32, bytes, stream>>>(a, max_tiles);
-  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(tela::kernels::pdl_launch(attend_kernel<D, warps, is_causal, T>, grid, dim3(warps * 32), bytes, stream,
+                                       use_pdl, a, max_tiles));
 }
 
 template <int D, class T>
 void run_for_dim(const Args& a, cudaStream_t stream) {
   const bool need_prepare = (a.norm != Norm::none) || (a.rope != nullptr && a.rope_pairs > 0) || (a.kv_out != nullptr);
+  const bool use_pdl = need_prepare && !a.prepare_only && tela::kernels::device_supports_pdl();
   if (need_prepare) {
     const int eff_kv_rows = a.kv_rows > 0 ? a.kv_rows : a.rows;
     const int total_heads = a.q_heads + a.kv_heads + (a.kv_out != nullptr ? a.kv_heads : 0);
     const dim3 grid(std::max(a.rows, eff_kv_rows), (total_heads + 7) / 8);
-    prepare_kernel<D, T><<<grid, 256, 0, stream>>>(a);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(tela::kernels::pdl_launch(prepare_kernel<D, T>, grid, dim3(256), 0, stream, use_pdl, a));
   }
   if (a.prepare_only) return;
 
   // D<=72 uses 8 warps (Br=128) when 2 CTAs fit in SMEM; D=128 uses 4 warps (Br=64) so 2 CTAs fit in 100 KB SMEM at 0 spills.
   if constexpr (D == 128) {
-    if (a.mask == Mask::causal) launch_attend<128, 4, true, T>(a, stream);
-    else launch_attend<128, 4, false, T>(a, stream);
+    if (a.mask == Mask::causal) launch_attend<128, 4, true, T>(a, stream, use_pdl);
+    else launch_attend<128, 4, false, T>(a, stream, use_pdl);
     return;
   } else {
     if (tela::kernels::device_smem_per_sm() >= 2 * smem_bytes_for<D, 8> + 1024) {
-      if (a.mask == Mask::causal) launch_attend<D, 8, true, T>(a, stream);
-      else launch_attend<D, 8, false, T>(a, stream);
+      if (a.mask == Mask::causal) launch_attend<D, 8, true, T>(a, stream, use_pdl);
+      else launch_attend<D, 8, false, T>(a, stream, use_pdl);
       return;
     }
-    if (a.mask == Mask::causal) launch_attend<D, 4, true, T>(a, stream);
-    else launch_attend<D, 4, false, T>(a, stream);
+    if (a.mask == Mask::causal) launch_attend<D, 4, true, T>(a, stream, use_pdl);
+    else launch_attend<D, 4, false, T>(a, stream, use_pdl);
   }
 }
 
