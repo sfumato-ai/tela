@@ -207,14 +207,4 @@ RingPlan pick_ring_plan(std::size_t avail_bytes, std::span<const std::size_t> la
   return {0, 1};
 }
 
-CodecRetain eval_codec_retention(std::size_t extra_ram_bytes, const os::HostBudget& host_budget,
-                                 std::size_t usable_vram_bytes, bool preload_requested) noexcept {
-  if (os::plan_host_tier(extra_ram_bytes, 0, host_budget) == os::HostTier::disk)
-    return CodecRetain::host_ram_insufficient;
-  if (preload_requested) return CodecRetain::keep;
-  if (usable_vram_bytes < sat_add(k_max_safety_bytes, k_max_safety_bytes))
-    return CodecRetain::vram_tight;
-  return CodecRetain::keep;
-}
-
 }

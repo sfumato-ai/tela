@@ -8,6 +8,7 @@
 #include "core/parse.h"
 #include "core/perf.h"
 #include "models/common/blob_store.h"
+#include "models/common/codec_retain.h"
 #include "models/common/vram.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/h3/audio_vae.h"

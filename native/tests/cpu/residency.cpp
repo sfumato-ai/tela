@@ -1,5 +1,6 @@
 #include "check.h"
 #include "core/os.h"
+#include "models/common/codec_retain.h"
 #include "models/common/vram.h"
 
 #include <algorithm>
