@@ -6,7 +6,7 @@
 
 Before editing `native/src/` or `native/apps/`, read:
 1. **[docs/CODING_STYLE.md](docs/CODING_STYLE.md)** — C++20/CUDA architecture, Code Judo, layer boundaries, RAII, Windows invariants.
-2. **[docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md)** — `[tela:perf]`, `perf_lint.py`, and `nsys`.
+2. **[docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md)** — `[tela:perf]`, `perf_lint.py`, `nsys`, and `ncu`.
 
 ## House Personas
 
@@ -55,4 +55,5 @@ Every agent touching a model, kernel, sampler, VAE, quantizer, or visual feature
 ## Pre-Merge Gates & Code Discipline
 
 - **Build & verification (SSOT):** Run **[CONTRIBUTING.md Step 2](CONTRIBUTING.md#step-2--build--local-gates)** in order (static lints → full Release build → CPU/L0/spill/racecheck/roofline/memory gates).
+- **Mandatory nested `<wt>/build` + Ninja + native-arch dev loop (`ccache` 100% hit rule):** Always build in a nested `<wt>/build` directory inside the worktree with `-G Ninja -DCMAKE_CUDA_ARCHITECTURES=<native>` (e.g., `89` on RTX 4090, `86` on RTX 3090) during dev iteration so `CCACHE_BASEDIR` normalizes paths identically across worktrees for ~100% cross-worktree `ccache` hits; reserve multi-arch `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"` for the final pre-merge spill check (`scripts/check_spills.py build --strict-hot`).
 - **Code & benchmark discipline:** Check prior art (`transformers`, `llama.cpp`, `vLLM`, `ComfyUI`); read live callers first; add a general regression test per fix (`docs/CODING_STYLE.md` §6); apples-to-apples timings only.

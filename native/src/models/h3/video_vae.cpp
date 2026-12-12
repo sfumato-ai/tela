@@ -687,7 +687,7 @@ class D2hStager {
   };
   void flush(int idx) {
     if (!slots_[idx].active) return;
-    slots_[idx].ev.sync();
+    gpu::sync_download(slots_[idx].ev);
     std::memcpy(slots_[idx].dst, slots_[idx].src, slots_[idx].bytes);
     slots_[idx].active = false;
   }

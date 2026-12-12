@@ -370,10 +370,7 @@ OnTheFlyInt8Stage::~OnTheFlyInt8Stage() noexcept {
   if (copy_stream_) gpu::drain_teardown(copy_stream_);
   for (int s = 0; s < 2; ++s) {
     if (slot_busy_[s] && compute_done_[s]) {
-      try {
-        compute_done_[s].sync();
-      } catch (...) {
-      }
+      gpu::drain_teardown(compute_done_[s]);
       slot_busy_[s] = false;
     }
   }
@@ -439,7 +436,7 @@ void OnTheFlyInt8Stage::finish(cudaStream_t compute_stream) {
   for (int s = 0; s < 2; ++s) {
     if (slot_busy_[s]) {
       CUDA_CHECK(cudaStreamWaitEvent(compute_stream, compute_done_[s], 0));
-      compute_done_[s].sync();
+      gpu::sync_setup(compute_done_[s]);
       slot_busy_[s] = false;
     }
   }
