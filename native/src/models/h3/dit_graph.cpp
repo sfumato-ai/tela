@@ -217,7 +217,8 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
                          const plan::Settings& attention, cudaStream_t stream, EagerBlocksFn run_eager, void* ctx) {
   const GraphGate gate = check_graph_gate(model, request, step, steps, sigma, attention, stream);
   if (!gate.eligible) {
-    perf::state().cuda_graph.record_off(gate.reason);
+    const bool warn = attention.cuda_graph != plan::CudaGraph::off && !perf::CudaGraphStats::is_expected_off(gate.reason);
+    perf::state().cuda_graph.record_off(gate.reason, warn);
     run_eager(ctx, true);
     return;
   }
@@ -233,7 +234,7 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
   if (chunked_qkv && !has_lagged) {
     run_eager(ctx, true);
     cache.mark_warmed(shape);
-    if (steps < 2) perf::state().cuda_graph.record_off("single_step");
+    if (steps < 2) perf::state().cuda_graph.record_off("single_step", false);
     return;
   }
 
@@ -243,11 +244,11 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
     if (!cache.is_warmed(shape)) {
       run_eager(ctx, true);
       cache.mark_warmed(shape);
-      if (steps < 2) perf::state().cuda_graph.record_off("single_step");
+      if (steps < 2) perf::state().cuda_graph.record_off("single_step", false);
       return;
     }
     if (attention.cuda_graph == plan::CudaGraph::auto_ && steps < 2) {
-      perf::state().cuda_graph.record_off("single_step");
+      perf::state().cuda_graph.record_off("single_step", false);
       run_eager(ctx, true);
       return;
     }
@@ -283,16 +284,16 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
   if (res.status == GraphReplay::fallback) {
     (void)cudaGetLastError();
     if (!cached) set_perf_fusions(saved_perf);
-    const bool warn = attention.cuda_graph == plan::CudaGraph::on;
-    perf::state().cuda_graph.record_off("capture_failed", warn);
-    if (warn && res.error) perf::state().note("cuda_graph", res.error);
+    perf::state().cuda_graph.record_off("capture_failed");
+    if (attention.cuda_graph == plan::CudaGraph::on && res.error) perf::state().note("cuda_graph", res.error);
     run_eager(ctx, true);
     return;
   }
 
   merge_perf_snapshot(entry->payload);
-  if (res.status == GraphReplay::captured) perf::state().cuda_graph.record_capture();
-  perf::state().cuda_graph.record_replay();
+  const int graph_nodes = entry ? entry->node_count : 0;
+  if (res.status == GraphReplay::captured) perf::state().cuda_graph.record_capture(graph_nodes);
+  perf::state().cuda_graph.record_replay(graph_nodes);
 }
 
 }

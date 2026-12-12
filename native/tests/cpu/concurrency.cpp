@@ -255,9 +255,13 @@ void test_perf_and_log_stress() {
       st.attn_gate.hit((t & 1) == 0, "gate_off", (i & 3) == 0);
       st.swiglu_quant.hit(false, "fallback", true);
       st.mlp_gate.hit(true);
-      st.cuda_graph.record_capture();
-      st.cuda_graph.record_replay();
+      st.cuda_graph.record_capture(128);
+      st.cuda_graph.record_replay(128);
       if ((i & 7) == 0) st.cuda_graph.record_off("partial_reason", false);
+      st.pdl.record_launch();
+      if ((i & 7) == 0) st.pdl.record_off("sm<90");
+      st.l2_pin.record_on(32ull << 20, 72ull << 20);
+      if ((i & 7) == 0) st.l2_pin.record_off("small_l2");
       st.record_heap_park("vram_cap");
       st.text_evictions.fetch_add(1, std::memory_order_relaxed);
       st.overlap_encode.store((t & 1) == 0, std::memory_order_release);
@@ -266,6 +270,8 @@ void test_perf_and_log_stress() {
       const std::string dyn_tag = "tag_" + std::to_string(t % 4);
       st.note(dyn_tag.c_str(), "tsan_stress");
       (void)st.cuda_graph_summary();
+      (void)st.pdl_summary();
+      (void)st.l2_pin_summary();
       (void)st.ref_cache_summary();
     }
   });
@@ -275,6 +281,9 @@ void test_perf_and_log_stress() {
   require(st.text_evictions.load() == k_threads * k_iters, "perf text_evictions exact total");
   require(st.cuda_graph.captures.load() == k_threads * k_iters, "perf cuda_graph captures exact total");
   require(st.cuda_graph.replays.load() == k_threads * k_iters, "perf cuda_graph replays exact total");
+  require(st.cuda_graph.nodes.load() == 128, "perf cuda_graph nodes preserved");
+  require(st.pdl.launches.load() == std::size_t(k_threads * k_iters), "perf pdl launches exact total");
+  require(st.l2_pin.pinned_bytes.load() == (32ull << 20), "perf l2_pin pinned_bytes preserved");
   require(st.heap_park_reason.load() != nullptr && std::string_view(st.heap_park_reason.load()) == "vram_cap",
           "perf heap_park_reason preserved");
   {
@@ -294,7 +303,10 @@ void test_perf_and_log_stress() {
         perf::state().reset();
       } else if (t == 1 && (i & 3) == 0) {
         (void)perf::state().cuda_graph_summary();
+        (void)perf::state().pdl_summary();
+        (void)perf::state().l2_pin_summary();
         (void)perf::state().ref_cache_summary();
+        (void)perf::state().format_warnings();
       } else {
         perf::state().qkv_chunk.hit((i & 1) == 0, "mixed", true);
         perf::state().record_heap_park("mixed_park");

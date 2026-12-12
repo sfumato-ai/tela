@@ -13,7 +13,7 @@
 Every generation run writes one structured summary line to `stderr` right after the render line:
 
 ```text
-[tela:perf] qkv_chunk=OFF(rows<=32k) quant_norm=ON attn_gate=ON swiglu_quant=ON mlp_gate=ON cuda_graph=ON(replays=5) ref_cache=OFF text_evictions=1 heap_parks=0 streamed_blocks=0/50 overlap_encode=OFF enc=1.42s dit=0.85s vae=0.21s total=2.55s vram_plan=resident=50/50
+[tela:perf] qkv_chunk=OFF(rows<=32k) quant_norm=ON attn_gate=ON swiglu_quant=ON mlp_gate=ON cuda_graph=ON(nodes=412,replays=5) pdl=ON(launches=250) l2_pin=ON(48.0/72.0MiB) ref_cache=OFF text_evictions=1 heap_parks=0 streamed_blocks=0/50 overlap_encode=OFF enc=1.42s dit=0.85s vae=0.21s total=2.55s vram_plan=resident=50/50
 [tela:perf:warn] text_evictions=1 (text_encoder evicted after encode_prompt)
 ```
 
@@ -22,7 +22,9 @@ Every generation run writes one structured summary line to `stderr` right after 
 | Field | Meaning |
 |---|---|
 | `qkv_chunk`, `quant_norm`, `attn_gate`, `swiglu_quant`, `mlp_gate` | Status of the 5 DiT block fusions: `ON`, `OFF(<reason>)` (e.g. `user`, `branch_lora`, `ref_lora`, `bf16`, `mode`, `small_l2`, `group_rank`, `rows<=32k`), or `N/A`. |
-| `cuda_graph` | CUDA Graph capture/replay status: `ON(replays=N)`, `ON(replays=N,partial=<reason>)`, `OFF(<reason>)`, or `N/A`. |
+| `cuda_graph` | CUDA Graph capture/replay status: `ON(nodes=<N>,replays=<M>)`, `ON(nodes=<N>,replays=<M>,partial=<reason>)`, `OFF(<reason>)` (e.g. `user`, `disabled`, `tokens_above_auto`, `streamed_branch`, `spark_reblock`, `capture_failed`, `not_applicable`), or `N/A`. |
+| `pdl` | Programmatic Dependent Launch (PDL) status: `ON(launches=<N>)`, `OFF(<reason>)` (e.g. `sm<90`, `not_enabled`, `user`, `unsupported_driver`), or `N/A`. |
+| `l2_pin` | L2 cache persistence pinning status: `ON(<MiB>/<l2_MiB>MiB)`, `OFF(<reason>)` (e.g. `small_l2`, `not_enabled`, `user`, `unsupported`, `not_applicable`), or `N/A`. |
 | `ref_cache` | Reference token KV cache status: `ON(steps=<list>,ref=<pct>%)` or `OFF`. |
 | `text_evictions` | Number of times `text_encoder` was evicted after `encode_prompt()` (`0` is ideal; `> 0` reloads 25.9 GB on repeat/CFG/windowed prompts). |
 | `heap_parks` | Mid-render DiT weight evictions to host RAM (`0` is ideal; `> 0` triggers a multi-second D2H/H2D roundtrip). |
@@ -32,7 +34,15 @@ Every generation run writes one structured summary line to `stderr` right after 
 | `enc`, `dit`, `vae`, `total` | Wall-clock stage durations in seconds (lower is better). |
 | `vram_plan` | Active VRAM residency plan summary selected by the planner (omitted when unset). |
 
-Whenever any fusion unexpectedly drops to `OFF`, `text_evictions > 0`, `heap_parks > 0`, or a fallback note fires, `tela` emits a `[tela:perf:warn]` line explaining why.
+### Automatic `[tela:perf:warn]` Triggers
+
+`tela` emits a `[tela:perf:warn]` line automatically whenever any of the following occur:
+
+- Any DiT fusion (`qkv_chunk`, `quant_norm`, `attn_gate`, `swiglu_quant`, `mlp_gate`) unexpectedly drops to `OFF`.
+- `cuda_graph` unexpectedly drops to `OFF` (any reason other than `user`, `not_applicable`, or explicit `--cuda-graph off`).
+- `pdl` is `OFF` on `sm >= 90` (any reason other than `sm<90` or `user`).
+- `l2_pin` unexpectedly fails or stays disabled when hardware supports it (any reason other than `small_l2`, `not_applicable`, or `user`).
+- `text_evictions > 0`, `heap_parks > 0`, or any `perf::state().note(...)` fallback fires.
 
 ### Adding a New Fallback Hook
 
@@ -87,7 +97,7 @@ GitHub Actions runs `python3 scripts/perf_lint.py --strict` automatically on eve
 
 ## 3. 1-Command Nsight Systems Profiler (`scripts/profile_nsys.sh`)
 
-Wraps any `tela` command with `nsys profile` (`cuda,nvtx,osrt` + CUDA memory tracking) and prints summary tables for GPU kernels, H2D/D2H memory copy stalls, and NVTX stages:
+Wraps any `tela` command with `nsys profile` (`--trace=cuda,nvtx,osrt --cuda-graph-trace=node --cuda-memory-usage=true`), prints summary tables for GPU kernels, H2D/D2H memory copy stalls, CUDA API calls, and NVTX stages, and runs an automatic **CUDA Graph & Sync Sanity Check**:
 
 ```bash
 # Install Nsight Systems CLI on Debian/Ubuntu if not present
@@ -107,4 +117,6 @@ scripts/profile_nsys.sh -o /tmp/tela_video -- \
 1. **`nvtx_sum`** — Wall time spent in `encode`, `dit_step`, `attention`, `linear`, and `vae_decode`. Look for unexpected gaps where `dit_step` is much larger than `attention + linear`.
 2. **`cuda_gpu_kern_sum`** — Top GPU kernels by total time (`%`). Watch for naive/unfused fallback kernels (`small_gemm_bf16_kernel`, generic `quantize_act_*`) climbing into the top 10.
 3. **`cuda_gpu_mem_time_sum`** — Host↔Device copy stalls (`HtoD`, `DtoH`). Unexpected large transfers point to block streaming, pageable RAM copies, or `heap_parks`.
-4. Open `<output>.nsys-rep` in the Nsight Systems GUI to inspect GPU idle bubbles and stream concurrency visually.
+4. **`cuda_api_sum`** — Host-side CUDA runtime API call counts and durations (`cudaGraphLaunch`, `cudaLaunchKernel`, `cudaLaunchKernelExC`, `cudaStreamSynchronize`, `cudaDeviceSynchronize`).
+5. **CUDA Graph & Sync Sanity Check** — Concise post-summary block parsed from `cuda_api_sum` CSV reporting `cudaGraphLaunch` calls, eager `cudaLaunchKernel` / `cudaLaunchKernelExC` counts, and top sync calls (`cudaStreamSynchronize`, `cudaDeviceSynchronize`). Automatically flags when `cudaGraphLaunch == 0` while eager kernel launches dominate or when any `cudaDeviceSynchronize` stall occurs.
+6. Open `<output>.nsys-rep` in the Nsight Systems GUI to inspect GPU idle bubbles and stream concurrency visually.
