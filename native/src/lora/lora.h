@@ -40,12 +40,17 @@ struct Linear {
   int base_rows = 0;
   BranchKind branch = BranchKind::kernel;
   bool has_bias = false;
+  // Non-zero when this projection's rows carry the rotary-pair permutation the flash kernel wants: an
+  // adapter's output rows must make the same move, or its delta lands on the wrong channels. Last,
+  // because the families ahead of it build a `Linear` positionally.
+  int rope_head_dim = 0;
 };
 
 struct Alias {
   std::string target_key;
   int row_offset = 0;
   bool swap_up_halves = false;
+  int rope_head_dim = 0;
 };
 
 struct KeyPolicy {

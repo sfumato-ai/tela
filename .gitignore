@@ -1,5 +1,7 @@
 work/
 *.safetensors
+!native/assets/*.safetensors
+!native/tests/data/*.safetensors
 *.mp4
 *.npy
 *.pt

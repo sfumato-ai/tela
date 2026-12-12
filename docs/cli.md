@@ -546,6 +546,85 @@ tela render \
 
 ---
 
+## Qwen-Image 2.1 Reference Editing
+
+`tela` picks a family by probing the checkpoint, so pointing `--checkpoint` at a Qwen-Image 2.1
+transformer switches the whole pipeline over. The family is text-to-image and reference-image
+editing; it has no video, audio, or RefMod path.
+
+```bash
+# Weights, under any model root (--models <dir> or $TELA_MODELS)
+#   diffusion_models/qwen_image_2.1_bf16.safetensors      14.2 GB  transformer (32 blocks, 7.12 B)
+#   text_encoders/qwen3vl_8b_bf16.safetensors             17.5 GB  Qwen3-VL 8B text encoder (default)
+#   (the ComfyUI INT8 build of that encoder is convrot-256, which tela does not read; quantize the
+#    bf16 one yourself with `tela quantize --in qwen3vl_8b_bf16.safetensors --format int4`)
+#   vae/qwen_image_2.1_vae_bf16.safetensors                0.7 GB  autoencoder (16x, 64 latent channels)
+
+# 1. Reference-image edit: the reference enters both the text encoder's vision tower and the VAE
+tela render \
+  --checkpoint qwen_image_2.1_bf16.safetensors \
+  --ref cara-face.png \
+  --prompt @prompt.txt \
+  --seed 101 \
+  -o /tmp/edit.png
+
+# 2. Pure text-to-image at the reference pipeline's own default area (1024x1024)
+tela render --checkpoint qwen_image_2.1_bf16.safetensors \
+  --prompt "..." --size 1.05mp -o /tmp/still.png
+
+# 3. Multi-reference edit: each --ref becomes a literal <imageN> label in the prompt, in order
+tela render --checkpoint qwen_image_2.1_bf16.safetensors \
+  --ref subject.png --ref prop.png --prompt "..." -o /tmp/composed.png
+
+# 4. A quantized text encoder, so both stages stay resident on a smaller card
+tela render --checkpoint qwen_image_2.1_bf16.safetensors \
+  --text-encoder qwen3vl_8b_int4.safetensors --ref ref.png --prompt "..." -o /tmp/edit.png
+```
+
+**Family options:**
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--vae <path\|name>` | `qwen_image_2.1_vae_bf16.safetensors` | The autoencoder. A bare name resolves under `<model root>/vae/`. |
+| `--knots <s0,s1,...>` | -- | An explicit sigma ladder, when the checkpoint ships one. The distilled turbo build is shaped exactly like the base model -- same 265 tensors, same 32 blocks -- so nothing in the file says which schedule it wants, and the ladder it was distilled on has to be named here. It also sets the step count, so `--steps` would only disagree with it. |
+
+**How the request maps onto the model:**
+
+- **Size.** Every reference is resized once -- holding its aspect ratio, matching the output's area,
+  landing on a multiple of 32 -- and that one resize feeds both the text encoder and the VAE.
+  `--width/--height` set the output; without them it inherits the last reference's fitted size, and
+  with neither it falls back to `--size`, default `1.05mp` (1024x1024, the reference pipeline's own
+  `output_resolution`). Sides snap down to a multiple of 32.
+- **Prompt.** The family builds Qwen-Image 2.1's own chat-template string rather than going through
+  a processor: a fixed system turn (dropped from the hidden states), a literal `<image1>` label and
+  vision block per reference, then the prompt.
+- **Steps and guidance.** `--steps` defaults to 40 and `--cfg` to 1.0, which is the reference
+  pipeline's own `true_cfg_scale`: guidance is off until you pass both `--cfg` above 1 and a
+  `--prompt-neg` to guide against, and then it costs a second transformer pass per step with its own
+  KV cache. `--steps 1` is refused -- a one-step schedule has nothing to stretch to the terminal
+  sigma and the reference scheduler returns NaN there. This checkpoint is not trained for strong
+  guidance: `--cfg 4.0` blows out highlights, especially at low step counts. Start near 1.5.
+- **Caching.** The text rows and every reference's latents modulate from `t=0`, so their keys and
+  values do not move with the timestep: step 0 prefills them and later steps recompute only the
+  target image's own rows.
+- **Adapters.** `--lora <path>[:<weight>]` is repeatable and folds into the resident weights before
+  the first step, so it costs nothing per step. The shipped adapters are named against the diffusers
+  module names and need no conversion. One thing to know if you write your own: this checkpoint
+  fuses the two SwiGLU inputs into a single `img_mlp.gate_up` plane, while every adapter names them
+  separately as `img_mlp.gate_layer` and `img_mlp.proj` -- tela binds the halves, so both spellings
+  land where they belong. A tensor naming no linear of the model is refused outright rather than
+  dropped, so a misnamed adapter fails loudly instead of rendering as if it had applied.
+- **VRAM.** The bf16 transformer and the bf16 text encoder are 30 GB together, which leaves a 24 GB
+  card no room to render. When they do not both fit, `tela` opens the text encoder per render and
+  releases it the moment the prompt is encoded, so the peak is the larger of the two plus the
+  autoencoder and the render's own working set. `tela render` logs which of the two it chose.
+
+Refused rather than silently ignored: `--frames` above 1, `--audio`, `--guide`/`--ref` with a video,
+`--first-frame/--last-frame`, `--canvas`/`--mask`/`--denoise`, and `--request`. The family has no
+RefMod, storyboard, inpainting, or `--image-vae` path -- its autoencoder is already 2D.
+
+---
+
 ## RefMod, Storyboards & Localized Inpainting
 
 ### Reusable Latent Modules (`tela refmod` & `--refmod`)

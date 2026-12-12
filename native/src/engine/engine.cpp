@@ -507,6 +507,8 @@ void set(tela_engine& e, const char* const* options, int count) {
     select_device(next.device);
   }
 
+  if (!target->create)
+    throw std::runtime_error(std::string(target->name ? target->name : "?") + ": family registers no pipeline");
   auto next_pipe = target->create();
   next_pipe->set_cancel_flag(&e.cancelled);
   try {

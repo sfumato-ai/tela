@@ -345,8 +345,8 @@ int main(int argc, char** argv) {
 
     const __half dummy{};
     float out[4];
-    require(!check::error_of([&] { conv::stats(path, &dummy, {1, 1, 4, 4, 96}, groups, eps, out, nullptr); }).empty(),
-            "a row of 12 vectors must throw");
+    require(!check::error_of([&] { conv::stats(path, &dummy, {1, 1, 4, 4, 2056}, groups, eps, out, nullptr); }).empty(),
+            "a row of 257 vectors is past one vector per thread and must throw");
     require(!check::error_of([&] { conv::prepare(path, Format::fp16, &dummy, {1, 1, 1, 8, 8}, nullptr, nullptr, nullptr, groups, sheet, 8, nullptr, nullptr); })
                  .empty(),
             "reflect padding of a one-row frame must throw");

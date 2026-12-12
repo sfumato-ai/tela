@@ -209,6 +209,16 @@ void test_option_schema_completeness() {
     }
   }
 
+  // A family with no keyframes or no canvas declares neither role, and `/v1/images/edits` refuses
+  // the upload for it rather than assuming a key -- but every role still has to be served by one.
+  for (const engine::OptionRole role : {engine::OptionRole::first_frame, engine::OptionRole::last_frame,
+                                        engine::OptionRole::edit_canvas, engine::OptionRole::edit_mask}) {
+    bool served = false;
+    for (const engine::Family& fam : engine::families())
+      served = served || engine::find_option_by_role(role, &fam) != nullptr;
+    require(served, "upload role " + std::to_string(int(role)) + " is served by some family");
+  }
+
   TempDir tmp("tela_schema_policy");
   const fs::path presets_dir = tmp.dir / "presets";
   fs::create_directories(presets_dir);

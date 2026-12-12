@@ -1,5 +1,7 @@
 #include "models/h3/pack.h"
 
+#include "models/common/noise.h"
+
 #include "engine/inpaint.h"
 #include "models/h3/layout.h"
 
@@ -8,7 +10,6 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
-#include <numbers>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -32,38 +33,7 @@ constexpr std::size_t k_row_floats = std::size_t(latent_channels) * patch * patc
 
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error(what); }
 
-using Words = std::array<std::uint32_t, 4>;
-
-Words philox(std::uint64_t index, std::uint32_t stream, std::uint64_t seed) {
-  Words c = {std::uint32_t(index), std::uint32_t(index >> 32), stream, 0};
-  std::uint32_t k0 = std::uint32_t(seed), k1 = std::uint32_t(seed >> 32);
-  for (int round = 0; round < 10; ++round) {
-    const std::uint64_t p0 = std::uint64_t(0xD2511F53u) * c[0], p1 = std::uint64_t(0xCD9E8D57u) * c[2];
-    c = {std::uint32_t(p1 >> 32) ^ c[1] ^ k0, std::uint32_t(p1), std::uint32_t(p0 >> 32) ^ c[3] ^ k1, std::uint32_t(p0)};
-    k0 += 0x9E3779B9u, k1 += 0xBB67AE85u;
-  }
-  return c;
-}
-
-void box_muller(std::uint32_t radius_word, std::uint32_t angle_word, float* out) {
-  const float u = (float(radius_word >> 9) + 0.5f) * 0x1p-23f;
-  const float angle = float(angle_word >> 8) * 0x1p-24f * 2.f * std::numbers::pi_v<float>;
-  const float radius = std::sqrt(-2.f * std::log(u));
-  out[0] = radius * std::cos(angle), out[1] = radius * std::sin(angle);
-}
-
 enum Stream : std::uint32_t { noise_video_stream, noise_audio_stream, cond_video_stream, cond_audio_stream, step_noise_stream };
-
-std::vector<float> normal(std::size_t count, std::uint64_t seed, std::uint32_t stream) {
-  std::vector<float> out(count);
-  for (std::size_t i = 0; i < count; i += 4) {
-    const Words w = philox(i / 4, stream, seed);
-    float z[4];
-    box_muller(w[0], w[1], z), box_muller(w[2], w[3], z + 2);
-    for (std::size_t j = 0; j < 4 && i + j < count; ++j) out[i + j] = z[j];
-  }
-  return out;
-}
 
 struct Frame {
   int rows = 0, cols = 0;
@@ -178,7 +148,7 @@ std::vector<float> audio_rows(const std::vector<float>& latent, int steps) {
 
 void augment(std::span<float> rows, float aug, std::uint64_t seed, std::uint32_t stream) {
   if (aug >= 1.f) return;
-  const std::vector<float> noise = normal(rows.size(), seed, stream);
+  const std::vector<float> noise = tela::noise::normal(rows.size(), seed, stream);
   const float keep = aug, add = float(1.0 - double(aug));
   for (std::size_t i = 0; i < rows.size(); ++i) rows[i] = keep * rows[i] + add * noise[i];
 }
@@ -586,7 +556,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
            " ms) is at or past output duration (" + std::to_string(int(std::floor(output_duration_ms))) + " ms)");
   }
 
-  r.noise_video = normal(video_floats, seed, noise_video_stream);
+  r.noise_video = tela::noise::normal(video_floats, seed, noise_video_stream);
   if (!e.canvas.empty()) {
     r.clean_video = e.canvas.latent;
     if (!e.canvas.mask.empty()) r.mask_video = e.canvas.mask;
@@ -594,7 +564,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
     r.clean_video.assign(video_floats, 0.f);
   }
   if (audio_floats > 0) {
-    r.noise_audio = normal(audio_floats, seed, noise_audio_stream);
+    r.noise_audio = tela::noise::normal(audio_floats, seed, noise_audio_stream);
     if (eff_audio == AudioMode::forced) {
       r.clean_audio = e.sound.target.latent;
       for (float& value : r.clean_audio) value *= r.audio_scale;
@@ -641,8 +611,8 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   r.sampler = settings.sampler;
   const int noises = model::noise_count(settings.sampler, r.sigmas);
   for (int i = 0; i < noises; ++i) {
-    r.step_noise_video.push_back(normal(video_floats, seed, step_noise_stream + 2 * i));
-    if (audio_floats > 0) r.step_noise_audio.push_back(normal(audio_floats, seed, step_noise_stream + 2 * i + 1));
+    r.step_noise_video.push_back(tela::noise::normal(video_floats, seed, step_noise_stream + 2 * i));
+    if (audio_floats > 0) r.step_noise_audio.push_back(tela::noise::normal(audio_floats, seed, step_noise_stream + 2 * i + 1));
     else r.step_noise_audio.emplace_back();
   }
   if (allow_cfg) set_cfg_fields(r, e, inputs.cfg_scale);
