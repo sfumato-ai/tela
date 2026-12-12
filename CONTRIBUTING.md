@@ -5,7 +5,7 @@ Thank you for contributing to **Tela**! Both **human contributors and AI coding 
 ## Read First
 
 1. **[docs/CODING_STYLE.md](docs/CODING_STYLE.md)** — single source of truth for C++20/CUDA architecture, Code Judo, layer boundaries, RAII, comments, and Windows invariants.
-2. **[docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md)** — required for kernel, memory, or performance changes (`[tela:perf]`, `perf_lint.py`, `nsys`).
+2. **[docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md)** — required for kernel, memory, or performance changes (`[tela:perf]`, `perf_lint.py`, `nsys`, `ncu`).
 3. **[AGENTS.md](AGENTS.md)** — House personas and runbook index.
 4. **[docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md](docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md#canonical-visual-gate)** — full Canonical Visual Gate contract (required for any Visual PR).
 
@@ -33,9 +33,11 @@ python3 scripts/style_scan.py . --include-tests --strict
 python3 scripts/perf_lint.py --strict
 python3 scripts/verify_seppia_sync.py
 python3 scripts/test_profile_mem.py
+python3 scripts/test_style_scan.py
+python3 scripts/test_check_spills.py
 
 # 2. Full Release build (-j4: nvcc uses 2-4 GB RAM/TU; CUDA 12.8+ for compute_120, auto-enables
-#    sm_120f/sm_120a on tela_kernels_120a; include 75 when editing sm_75-capable kernels) + CPU tests
+#    sm_120f/sm_120a on tela_kernels_120a; include 75 as compile-only legacy guard when editing sm_75-capable kernels — sm_75 GPUs are unsupported per README.md) + CPU tests
 cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DTELA_TESTS=ON -DTELA_WARNINGS_AS_ERRORS=ON -DCMAKE_CUDA_ARCHITECTURES="86;89;120"
 cmake --build build --parallel 4
@@ -72,7 +74,7 @@ Required for any **Visual** PR as classified in **[GENERAL_OF_PRS.md](docs/HOUSE
 - **Non-Spark video / upscalers / stills:** Omit unsupported `--spark` and `--quant text=...`; run a `1 s` native-FPS canonical clip on that family's inputs (or standalone `tela render -i <clip|still> --upscaler <alias>[:quant=int8|bf16] --seed <n>`, or `--frames 1` PNGs for stills) + PyTorch reference parity proof for any new model family.
 - **Normalize & watch actual `.mp4`s:** Normalize via `ffmpeg -y -i in.mp4 -c:v libx264 -pix_fmt yuv420p -movflags +faststart -c:a aac out.mp4`, **watch every actual `.mp4` directly** (never PNG strips alone), and inspect start (`f0`), mid, and end 1:1 native face/detail crops.
 - **PR description only (NEVER commit media, NEVER use `/gh-check`):** Never commit `.mp4` or `.png` files to git, and external contributors **never** publish to the maintainer-only local `/gh-check` server — drag-and-drop `< 10 MB` normalized `.mp4`s / PNGs + 1:1 crops directly into the PR description (or link public HuggingFace URLs).
-- Explicitly note any proprietary LoRA or GPU architecture (`sm_75`/`sm_86`/`sm_89`/`sm_120`) you lack so maintainers run the missing matrix leg.
+- Explicitly note any proprietary LoRA or supported GPU architecture (`sm_86`/`sm_89`/`sm_120`) you lack so maintainers run the missing matrix leg.
 
 ## Open PR & Land
 
