@@ -37,9 +37,6 @@ void launch_latent(const float* z, const float* mean, const float* stddev, float
                    cudaStream_t stream);
 void launch_unnorm(const float* latent, const float* mean, const float* stddev, float* out, int steps,
                    cudaStream_t stream);
-void launch_upsample_snake(Act x, const float* filter, const float* alpha, const float* inv_beta, float* up,
-                           cudaStream_t stream);
-void launch_downsample(const float* up, const float* filter, Act y, cudaStream_t stream);
 void launch_alias_free_snake(Act x, const float* up_filter, const float* down_filter, const float* alpha,
                              const float* inv_beta, Act y, cudaStream_t stream);
 void launch_add_act(Act x, Act y, cudaStream_t stream);

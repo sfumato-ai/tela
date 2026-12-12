@@ -75,8 +75,8 @@ int current_graph_device(const Model& model) {
 WarmShapeKey make_warm_shape_key(const Model& model, int rows) {
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
-  return {current_graph_device(model), rows, b.qkv_chunk, resolve_out_chunk(b.qkv_chunk, b.head_groups),
-          b.head_groups, b.swiglu_chunk, b.swiglu_quant, p.weights, p.linear, p.dense, p.sparse};
+  return {current_graph_device(model), rows, b.qkv_chunk, b.head_groups, b.swiglu_chunk,
+          b.swiglu_quant, p.weights, p.linear, p.dense, p.sparse};
 }
 
 GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool has_lagged, cudaStream_t stream) {
@@ -86,7 +86,6 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .device = current_graph_device(model),
       .rows = layout.rows,
       .qkv_chunk = b.qkv_chunk,
-      .out_chunk = resolve_out_chunk(b.qkv_chunk, b.head_groups),
       .head_groups = b.head_groups,
       .swiglu_chunk = b.swiglu_chunk,
       .swiglu_quant = b.swiglu_quant,

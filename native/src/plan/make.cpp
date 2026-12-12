@@ -141,22 +141,10 @@ Resources::~Resources() = default;
 Resources::Resources(Resources&&) noexcept = default;
 Resources& Resources::operator=(Resources&&) noexcept = default;
 
-int resolve_qkv_chunk(const Settings& settings, int rows, int sms, std::size_t l2_bytes) {
-  (void)l2_bytes;
+int resolve_qkv_chunk(const Settings& settings, int rows, std::size_t) {
   if (settings.qkv_chunk == 0) return 0;
   if (settings.qkv_chunk > 0) return rows > settings.qkv_chunk ? settings.qkv_chunk : 0;
-  constexpr int k_chunk_threshold_rows = 32768;
-  constexpr int k_tile_m = 128;
-  constexpr int k_min_chunk_rows = 4096;
-  constexpr int k_max_chunk_rows = 8192;
-  if (rows <= k_chunk_threshold_rows) return 0;
-
-  const int eff_sms = sms > 0 ? sms : 80;
-  const int sm_tiles = std::max(k_min_chunk_rows / k_tile_m, round_up(div_up(eff_sms, 3), 2));
-  const int target = std::clamp(sm_tiles * k_tile_m, k_min_chunk_rows, k_max_chunk_rows);
-  const int chunks = std::max(2, div_up(rows, target));
-  const int balanced = round_up(div_up(rows, chunks), k_tile_m);
-  return std::clamp(balanced, k_min_chunk_rows, std::min(rows - 1, k_max_chunk_rows));
+  return rows > 32768 ? 4096 : 0;
 }
 
 bool is_dense_step(const Settings& settings, const Position& at) {

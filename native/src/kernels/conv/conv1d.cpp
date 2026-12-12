@@ -47,30 +47,6 @@ void validate_seq_pair(const Seq1d& x, const float* weight, const Conv1dParams& 
   TELA_CHECK(p.in_ch % p.groups == 0 && p.out_ch % p.groups == 0, std::string(op) + ": channels not divisible by groups");
 }
 
-void run_gemm(const float* w, const float* x, float* y, const float* bias, int m, int n, int k,
-              cublasComputeType_t compute, std::int64_t ldx, std::int64_t stride_x, std::int64_t ldy,
-              std::int64_t stride_y, int batches, float beta, void* ws, std::size_t ws_bytes, cudaStream_t stream) {
-  linear::DenseGemm g{};
-  g.w = w;
-  g.x = x;
-  g.y = y;
-  g.bias = bias;
-  g.m = m;
-  g.n = n;
-  g.k = k;
-  g.compute = compute;
-  g.ldx = ldx;
-  g.stride_x = stride_x;
-  g.ldy = ldy;
-  g.stride_y = stride_y;
-  g.batches = batches;
-  g.beta = beta;
-  g.min_align = k_gemm_align_bytes;
-  g.workspace = ws;
-  g.workspace_bytes = ws_bytes;
-  linear::dense_gemm(g, stream);
-}
-
 }
 
 void conv1d(const Seq1d& x, const float* weight, const float* bias, const Conv1dParams& p, const Seq1d& y,
@@ -92,48 +68,26 @@ void conv1d(const Seq1d& x, const float* weight, const float* bias, const Conv1d
   }
 
   const cublasComputeType_t compute = p.tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
-  constexpr std::size_t k_min_blas_ws = std::size_t(4) << 20;
-  constexpr std::size_t k_col_cap = std::size_t(16) << 20;
-  const std::size_t fused_w_bytes =
-      round_up(std::size_t(p.taps) * std::size_t(p.out_ch) * std::size_t(p.in_ch) * sizeof(float), std::size_t(256));
-  if (!p.tf32 && p.taps > 1 && workspace != nullptr && aligned16(workspace) &&
-      fused_w_bytes + k_min_blas_ws <= workspace_bytes) {
-    const int k_fused = p.taps * p.in_ch;
-    if (p.dilation == 1 && p.stride >= p.taps) {
-      auto* repacked_w = static_cast<float*>(workspace);
-      repack_conv1d_taps_f32(weight, repacked_w, p.out_ch, p.in_ch, 0, 1, p.taps, false, stream);
-      run_gemm(repacked_w, x.at(0) - std::ptrdiff_t(p.pad) * std::ptrdiff_t(x.cols), y.at(0), bias, y.rows, p.out_ch,
-               k_fused, compute, std::int64_t(p.stride) * x.cols, std::int64_t(x.stride()), y.cols,
-               std::int64_t(y.stride()), x.streams, p.accumulate ? 1.f : 0.f,
-               static_cast<std::byte*>(workspace) + fused_w_bytes, workspace_bytes - fused_w_bytes, stream);
-      return;
-    }
-    const std::size_t col_budget = std::min(workspace_bytes - fused_w_bytes - k_min_blas_ws, k_col_cap);
-    const std::size_t row_bytes = std::size_t(x.streams) * std::size_t(k_fused) * sizeof(float);
-    const int m_max = int(std::min<std::size_t>(std::size_t(y.rows), col_budget / std::max<std::size_t>(row_bytes, 1)));
-    if (m_max >= std::min(y.rows, 64)) {
-      auto* repacked_w = static_cast<float*>(workspace);
-      repack_conv1d_taps_f32(weight, repacked_w, p.out_ch, p.in_ch, 0, 1, p.taps, false, stream);
-      const std::size_t col_bytes = round_up(std::size_t(m_max) * row_bytes, std::size_t(256));
-      auto* col_buf = reinterpret_cast<float*>(static_cast<std::byte*>(workspace) + fused_w_bytes);
-      void* blas_ws = static_cast<std::byte*>(workspace) + fused_w_bytes + col_bytes;
-      const std::size_t blas_ws_bytes = workspace_bytes - fused_w_bytes - col_bytes;
-      for (int r0 = 0; r0 < y.rows; r0 += m_max) {
-        const int mc = std::min(m_max, y.rows - r0);
-        im2col_conv1d_f32(x, r0, mc, p.taps, p.stride, p.dilation, p.pad, col_buf, stream);
-        run_gemm(repacked_w, col_buf, y.at(0, r0), bias, mc, p.out_ch, k_fused, compute, k_fused,
-                 std::int64_t(mc) * k_fused, y.cols, std::int64_t(y.stride()), x.streams, p.accumulate ? 1.f : 0.f,
-                 blas_ws, blas_ws_bytes, stream);
-      }
-      return;
-    }
-  }
   for (int tap = 0; tap < p.taps; ++tap) {
-    run_gemm(weight + std::size_t(tap) * std::size_t(p.out_ch) * std::size_t(p.in_ch),
-             x.at(0) + std::ptrdiff_t(tap * p.dilation - p.pad) * std::ptrdiff_t(x.cols), y.at(0),
-             tap == 0 ? bias : nullptr, y.rows, p.out_ch, p.in_ch, compute, std::int64_t(p.stride) * x.cols,
-             std::int64_t(x.stride()), y.cols, std::int64_t(y.stride()), x.streams, (tap > 0 || p.accumulate) ? 1.f : 0.f,
-             workspace, workspace_bytes, stream);
+    linear::DenseGemm g{};
+    g.w = weight + std::size_t(tap) * std::size_t(p.out_ch) * std::size_t(p.in_ch);
+    g.x = x.at(0) + std::ptrdiff_t(tap * p.dilation - p.pad) * std::ptrdiff_t(x.cols);
+    g.y = y.at(0);
+    g.bias = tap == 0 ? bias : nullptr;
+    g.m = y.rows;
+    g.n = p.out_ch;
+    g.k = p.in_ch;
+    g.compute = compute;
+    g.ldx = std::int64_t(p.stride) * x.cols;
+    g.stride_x = std::int64_t(x.stride());
+    g.ldy = y.cols;
+    g.stride_y = std::int64_t(y.stride());
+    g.batches = x.streams;
+    g.beta = (tap > 0 || p.accumulate) ? 1.f : 0.f;
+    g.min_align = k_gemm_align_bytes;
+    g.workspace = workspace;
+    g.workspace_bytes = workspace_bytes;
+    linear::dense_gemm(g, stream);
   }
 }
 
@@ -164,60 +118,6 @@ void conv_transpose1d(const Seq1d& x, const float* weight, const float* bias, co
   }
 
   const cublasComputeType_t compute = p.tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
-  constexpr std::size_t k_min_blas_ws = std::size_t(4) << 20;
-  constexpr std::size_t k_col_cap = std::size_t(16) << 20;
-  const std::size_t max_phase_taps = std::size_t(div_up(p.taps, p.stride));
-  const std::size_t phase_w_bytes =
-      round_up(max_phase_taps * std::size_t(p.out_ch) * std::size_t(p.in_ch) * sizeof(float), std::size_t(256));
-  const std::size_t max_row_bytes = std::size_t(x.streams) * max_phase_taps * std::size_t(p.in_ch) * sizeof(float);
-  const std::size_t avail_col =
-      (phase_w_bytes + k_min_blas_ws < workspace_bytes) ? (workspace_bytes - phase_w_bytes - k_min_blas_ws) : 0;
-  const std::size_t col_budget = std::min(avail_col, k_col_cap);
-  const std::size_t max_rows_fit = col_budget / std::max<std::size_t>(max_row_bytes, 1);
-  const bool fuse_phases = !p.tf32 && (max_phase_taps > 1) && workspace != nullptr && aligned16(workspace) &&
-                           max_rows_fit >= std::size_t(std::min(div_up(y.rows, p.stride), 64)) && max_rows_fit >= 1;
-  if (fuse_phases) {
-    int phase_first[k_max_transpose_stride];
-    int phase_count[k_max_transpose_stride] = {};
-    int phase_delta_max[k_max_transpose_stride] = {};
-    for (int r = 0; r < p.stride; ++r) phase_first[r] = -1;
-    for (int tap = 0; tap < p.taps; ++tap) {
-      const auto [delta, r] = transpose_phase(tap, p.pad, p.stride);
-      if (phase_first[r] < 0) phase_first[r] = tap;
-      ++phase_count[r];
-      phase_delta_max[r] = delta;
-    }
-    auto* repacked_w = static_cast<float*>(workspace);
-    auto* col_buf = reinterpret_cast<float*>(static_cast<std::byte*>(workspace) + phase_w_bytes);
-    for (int r = 0; r < p.stride; ++r) {
-      if (r >= y.rows || phase_count[r] == 0) continue;
-      const int cnt = phase_count[r];
-      const int m_r = div_up(y.rows - r, p.stride);
-      if (cnt == 1) {
-        run_gemm(weight + std::size_t(phase_first[r]) * std::size_t(p.out_ch) * std::size_t(p.in_ch),
-                 x.at(0) - std::ptrdiff_t(phase_delta_max[r]) * std::ptrdiff_t(x.cols),
-                 y.at(0) + std::ptrdiff_t(r) * std::ptrdiff_t(p.out_ch), bias, m_r, p.out_ch, p.in_ch, compute,
-                 x.cols, std::int64_t(x.stride()), std::int64_t(p.stride) * y.cols, std::int64_t(y.stride()),
-                 x.streams, p.accumulate ? 1.f : 0.f, workspace, workspace_bytes, stream);
-        continue;
-      }
-      repack_conv1d_taps_f32(weight, repacked_w, p.out_ch, p.in_ch, phase_first[r], p.stride, cnt, true, stream);
-      const int k_fused = cnt * p.in_ch;
-      const std::size_t row_bytes = std::size_t(x.streams) * std::size_t(k_fused) * sizeof(float);
-      const int m_max = int(std::min<std::size_t>(std::size_t(m_r), col_budget / std::max<std::size_t>(row_bytes, 1)));
-      const std::size_t col_bytes = round_up(std::size_t(m_max) * row_bytes, std::size_t(256));
-      void* blas_ws = static_cast<std::byte*>(workspace) + phase_w_bytes + col_bytes;
-      const std::size_t blas_ws_bytes = workspace_bytes - phase_w_bytes - col_bytes;
-      for (int m0 = 0; m0 < m_r; m0 += m_max) {
-        const int mc = std::min(m_max, m_r - m0);
-        im2col_transpose1d_f32(x, m0, mc, phase_delta_max[r], cnt, col_buf, stream);
-        run_gemm(repacked_w, col_buf, y.at(0) + std::ptrdiff_t(r + m0 * p.stride) * std::ptrdiff_t(p.out_ch), bias, mc,
-                 p.out_ch, k_fused, compute, k_fused, std::int64_t(mc) * k_fused, std::int64_t(p.stride) * y.cols,
-                 std::int64_t(y.stride()), x.streams, p.accumulate ? 1.f : 0.f, blas_ws, blas_ws_bytes, stream);
-      }
-    }
-    return;
-  }
   bool phase_seen[k_max_transpose_stride] = {};
   for (int tap = 0; tap < p.taps; ++tap) {
     const auto [delta, r] = transpose_phase(tap, p.pad, p.stride);
@@ -225,11 +125,26 @@ void conv_transpose1d(const Seq1d& x, const float* weight, const float* bias, co
     const int m_r = div_up(y.rows - r, p.stride);
     const bool first = !phase_seen[r];
     phase_seen[r] = true;
-    run_gemm(weight + std::size_t(tap) * std::size_t(p.out_ch) * std::size_t(p.in_ch),
-             x.at(0) - std::ptrdiff_t(delta) * std::ptrdiff_t(x.cols),
-             y.at(0) + std::ptrdiff_t(r) * std::ptrdiff_t(p.out_ch), first ? bias : nullptr, m_r, p.out_ch, p.in_ch,
-             compute, x.cols, std::int64_t(x.stride()), std::int64_t(p.stride) * y.cols, std::int64_t(y.stride()),
-             x.streams, (first && !p.accumulate) ? 0.f : 1.f, workspace, workspace_bytes, stream);
+
+    linear::DenseGemm g{};
+    g.w = weight + std::size_t(tap) * std::size_t(p.out_ch) * std::size_t(p.in_ch);
+    g.x = x.at(0) - std::ptrdiff_t(delta) * std::ptrdiff_t(x.cols);
+    g.y = y.at(0) + std::ptrdiff_t(r) * std::ptrdiff_t(p.out_ch);
+    g.bias = first ? bias : nullptr;
+    g.m = m_r;
+    g.n = p.out_ch;
+    g.k = p.in_ch;
+    g.compute = compute;
+    g.ldx = x.cols;
+    g.stride_x = std::int64_t(x.stride());
+    g.ldy = std::int64_t(p.stride) * y.cols;
+    g.stride_y = std::int64_t(y.stride());
+    g.batches = x.streams;
+    g.beta = (first && !p.accumulate) ? 0.f : 1.f;
+    g.min_align = k_gemm_align_bytes;
+    g.workspace = workspace;
+    g.workspace_bytes = workspace_bytes;
+    linear::dense_gemm(g, stream);
   }
 }
 

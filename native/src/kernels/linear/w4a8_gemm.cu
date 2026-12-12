@@ -1,5 +1,3 @@
-#include "kernels/common/pdl.cuh"
-#include "kernels/linear/blas.h"
 #include "kernels/linear/int4_common.cuh"
 
 #include <stdexcept>
@@ -43,7 +41,6 @@ struct GemmArgs {
   Gate gate;
   int M, N, K, s_x_stride, w_scale_stride, rank;
   bool n_serpentine;
-  bool m_major;
 };
 
 template <bool IsDualSwiGLU>
@@ -104,7 +101,7 @@ __device__ __forceinline__ void add_svd_generic(SmemSvd& svd, const __nv_bfloat1
 }
 
 template <EpilogueKind Epilogue, int GroupSize, bool HasBias = false, int StagesA = 3>
-__global__ void __launch_bounds__(kThreads, 1) gemm_kernel(TELA_GRID_CONSTANT GemmArgs a) {
+__global__ void __launch_bounds__(kThreads, 1) gemm_kernel(GemmArgs a) {
   constexpr bool kDual = (Epilogue == EpilogueKind::DualSwiGLU);
   extern __shared__ std::uint8_t smem_raw[];
   SmemUnionT<StagesA>& sm = *reinterpret_cast<SmemUnionT<StagesA>*>(smem_raw);
@@ -113,11 +110,8 @@ __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(TELA_GRID_CONSTANT Ge
   const int n_tiles = kDual ? ((n_half + 127) / 128) : ((a.N + kBN - 1) / kBN);
   const int m_tiles = (a.M + kBM - 1) / kBM;
   int tile_m = 0, tile_n = 0;
-  if (a.m_major) map_cta(blockIdx.x, n_tiles, m_tiles, a.n_serpentine, tile_n, tile_m);
-  else map_cta(blockIdx.x, m_tiles, n_tiles, a.n_serpentine, tile_m, tile_n);
+  map_cta(blockIdx.x, m_tiles, n_tiles, a.n_serpentine, tile_m, tile_n);
   const std::uint32_t tm_tn = (static_cast<std::uint32_t>(tile_m) << 16) | static_cast<std::uint32_t>(tile_n);
-
-  kernels::pdl_wait();
 
   float acc[4][8][4];
   run_mainloop<kDual, GroupSize, StagesA>(sm.main, a.q_x, a.s_x, a.q_w, a.w_scale, a.M, a.N, a.K, a.s_x_stride,
@@ -134,7 +128,6 @@ __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(TELA_GRID_CONSTANT Ge
   const auto [tid, warp, lane, wm, wn, gid, t4] = warp_coord<2>();
   store_epilogue_256<kDual, Epilogue == EpilogueKind::Gate, HasBias, StagesA == 2>(
       sm.epi.buf, acc, a.bias, a.y, a.gate, a.M, a.N, bm, bn, tid, wm, wn, gid, t4);
-  kernels::pdl_launch_dependents();
 }
 
 template <EpilogueKind Epilogue, int GroupSize, bool HasBias>
@@ -145,19 +138,14 @@ void dispatch_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate,
   const int grid = m_tiles * n_tiles;
   if (grid <= 0) return;
 
-  const std::size_t a_bytes = std::size_t(x.rows) * std::size_t(w.cols);
-  const std::size_t b_bytes = std::size_t(w.rows) * std::size_t(w.cols) / 2;
-  const bool m_major = (b_bytes <= device_l2_bytes()) && (a_bytes > b_bytes) && (m_tiles > n_tiles);
-  const bool pdl = kernels::device_supports_pdl();
-
   auto run = [&]<int StagesA>(std::size_t smem_bytes) {
     const int dev = configure_smem<gemm_kernel<Epilogue, GroupSize, HasBias, StagesA>>(int(smem_bytes));
     GemmArgs args{static_cast<const std::int8_t*>(x.codes), x.group_scale, x.lora_t,
                   static_cast<const std::uint8_t*>(w.codes), w.w_scale, w.lora_up, w.bias, y, gate,
                   x.rows, w.rows, w.cols, x.scale_stride, w.scale_stride > 0 ? w.scale_stride : w.rows, w.rank,
-                  use_n_serpentine_swizzle(dev), m_major};
-    CUDA_CHECK(kernels::pdl_launch(gemm_kernel<Epilogue, GroupSize, HasBias, StagesA>, dim3(grid), dim3(kThreads),
-                                   smem_bytes, stream, pdl, args));
+                  use_n_serpentine_swizzle(dev)};
+    gemm_kernel<Epilogue, GroupSize, HasBias, StagesA><<<grid, kThreads, smem_bytes, stream>>>(args);
+    CUDA_CHECK(cudaGetLastError());
   };
   if (kernels::device_smem_per_block_optin() < int(kSmemBytes)) run.template operator()<2>(kSmemBytes2);
   else run.template operator()<3>(kSmemBytes);

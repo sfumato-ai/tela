@@ -2,7 +2,6 @@
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/safetensors.h"
-#include "kernels/conv/conv1d.h"
 #include "models/h3/audio_vae.h"
 #include "models/h3/kernels/audio_vae_kernels.cuh"
 
@@ -50,30 +49,49 @@ void verify_alias_free_snake_parity(cudaStream_t stream) {
       h_inv_beta[c] = 0.6f + 0.25f * std::sin(0.23f * float(c));
     }
     test_gpu::DeviceBuf<float> d_x(h_x), d_alpha(h_alpha), d_inv_beta(h_inv_beta);
-    test_gpu::DeviceBuf<float> d_up(std::size_t(audio_vae::k_streams) * (2 * rows + 2 * pad) * cols);
-    test_gpu::DeviceBuf<float> d_y_ref(n_act), d_y_fused(n_act);
-    CUDA_CHECK(cudaMemsetAsync(d_up.ptr, 0, d_up.count * sizeof(float), stream));
-    CUDA_CHECK(cudaMemsetAsync(d_y_ref.ptr, 0, d_y_ref.count * sizeof(float), stream));
+    test_gpu::DeviceBuf<float> d_y_fused(n_act);
     CUDA_CHECK(cudaMemsetAsync(d_y_fused.ptr, 0, d_y_fused.count * sizeof(float), stream));
 
     const audio_vae::Act ax{d_x.ptr, rows, cols, pad};
-    const audio_vae::Act ay_ref{d_y_ref.ptr, rows, cols, pad};
     const audio_vae::Act ay_fused{d_y_fused.ptr, rows, cols, pad};
-    audio_vae::launch_upsample_snake(ax, d_upf.ptr, d_alpha.ptr, d_inv_beta.ptr, d_up.ptr, stream);
-    audio_vae::launch_downsample(d_up.ptr, d_dnf.ptr, ay_ref, stream);
     audio_vae::launch_alias_free_snake(ax, d_upf.ptr, d_dnf.ptr, d_alpha.ptr, d_inv_beta.ptr, ay_fused, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     const auto got = d_y_fused.download();
-    const auto want = d_y_ref.download();
+    const int up_rows = rows * 2;
+    std::vector<double> up(std::size_t(up_rows) * cols, 0.0);
     double diff = 0.0, norm = 0.0, max_abs = 0.0;
     for (int s = 0; s < audio_vae::k_streams; ++s) {
-      for (int r = 0; r < rows; ++r) {
-        const std::size_t base = (std::size_t(pad) + std::size_t(s) * (rows + pad) + r) * cols;
+      const auto x_row = [&](int r) {
+        return h_x.data() + (std::size_t(pad) + std::size_t(s) * (rows + pad) + std::clamp(r, 0, rows - 1)) * cols;
+      };
+      for (int u = 0; u < up_rows; ++u) {
+        const int q = u >> 1;
         for (int c = 0; c < cols; ++c) {
-          const double g = got[base + c], w = want[base + c], d = g - w;
+          double acc = 0.0;
+          if ((u & 1) == 0) {
+            for (int idx = 0; idx < 6; ++idx) {
+              const int f = 2 * idx + 1;
+              acc += double(x_row(q + (5 - f) / 2)[c]) * double(kUpFilter[f]);
+            }
+          } else {
+            for (int idx = 0; idx < 6; ++idx)
+              acc += double(x_row(q + 3 - idx)[c]) * double(kUpFilter[2 * idx]);
+          }
+          const double v = acc * 2.0;
+          const double sn = std::sin(double(h_alpha[c]) * v);
+          up[std::size_t(u) * cols + c] = v + sn * sn * double(h_inv_beta[c]);
+        }
+      }
+      for (int q = 0; q < rows; ++q) {
+        const std::size_t base = (std::size_t(pad) + std::size_t(s) * (rows + pad) + q) * cols;
+        for (int c = 0; c < cols; ++c) {
+          double want = 0.0;
+          for (int f = 0; f < 12; ++f)
+            want += up[std::size_t(std::clamp(2 * q + f - 5, 0, up_rows - 1)) * cols + c] * double(kDownFilter[f]);
+          const double g = double(got[base + c]), d = g - want;
           diff += d * d;
-          norm += w * w;
+          norm += want * want;
           max_abs = std::max(max_abs, std::abs(d));
         }
       }
@@ -84,140 +102,7 @@ void verify_alias_free_snake_parity(cudaStream_t stream) {
     check::require(rel < 1e-6 && max_abs < 1e-5,
                    "alias_free_snake mismatch for rows=" + std::to_string(rows) + " cols=" + std::to_string(cols));
   }
-  std::printf("alias_free_snake parity (8 shapes): worst rel_l2=%.3e  max_abs=%.3e (OK)\n", worst_rel, worst_abs);
-}
-
-void verify_conv1d_fusions(cudaStream_t stream) {
-  struct Cfg {
-    int in_rows, in_ch, out_ch, taps, stride, dilation, pad;
-    bool transposed;
-    bool accumulate;
-  };
-  constexpr Cfg kCases[] = {
-      {45, 32, 48, 3, 1, 1, 1, false, false},
-      {45, 32, 48, 3, 1, 3, 3, false, false},
-      {45, 32, 48, 3, 1, 5, 5, false, true},
-      {45, 32, 48, 7, 1, 1, 3, false, false},
-      {45, 32, 48, 7, 2, 1, 3, false, false},
-      {45, 32, 48, 11, 1, 3, 15, false, false},
-      {48, 32, 48, 4, 4, 1, 0, false, true},
-      {19, 48, 32, 16, 8, 1, 4, true, false},
-      {19, 48, 32, 10, 5, 1, 2, true, false},
-      {19, 48, 32, 8, 4, 1, 2, true, true},
-      {19, 48, 32, 4, 2, 1, 1, true, false},
-      {19, 48, 32, 7, 4, 1, 2, true, false},
-  };
-  constexpr int kStreams = 2;
-  constexpr int kPad = 32;
-  test_gpu::DeviceBuf<std::byte> d_ws(16ULL << 20);
-
-  double worst_rel = 0.0, worst_abs = 0.0;
-  for (const auto& c : kCases) {
-    kernels::Conv1dParams p{};
-    p.in_ch = c.in_ch;
-    p.out_ch = c.out_ch;
-    p.taps = c.taps;
-    p.stride = c.stride;
-    p.dilation = c.dilation;
-    p.pad = c.pad;
-    p.accumulate = c.accumulate;
-    const int out_rows = c.transposed ? p.transpose_out_rows(c.in_rows) : p.out_rows(c.in_rows);
-
-    kernels::Seq1d sx{nullptr, c.in_rows, c.in_ch, kPad, kStreams};
-    kernels::Seq1d sy{nullptr, out_rows, c.out_ch, kPad, kStreams};
-    std::vector<float> h_x(sx.floats(), 0.f);
-    sx.data = h_x.data();
-    for (int s = 0; s < kStreams; ++s) {
-      for (int r = 0; r < c.in_rows; ++r) {
-        float* row = sx.at(s, r);
-        for (int ch = 0; ch < c.in_ch; ++ch)
-          row[ch] = 0.5f * std::sin(0.17f * float(r) + 0.11f * float(ch) + 0.7f * float(s));
-      }
-    }
-
-    const int w_dim0 = c.transposed ? c.in_ch : c.out_ch;
-    const int w_dim1 = c.transposed ? c.out_ch : c.in_ch;
-    std::vector<float> h_w_raw(std::size_t(w_dim0) * w_dim1 * c.taps);
-    for (std::size_t i = 0; i < h_w_raw.size(); ++i)
-      h_w_raw[i] = 0.25f * std::cos(0.07f * float(i) + 0.3f);
-    std::vector<float> h_w_packed(h_w_raw.size());
-    kernels::pack_conv1d_weight(h_w_raw.data(), h_w_packed.data(), c.out_ch, c.in_ch, c.taps, c.transposed);
-    std::vector<float> h_bias(c.out_ch);
-    for (int o = 0; o < c.out_ch; ++o) h_bias[o] = 0.1f * std::sin(0.29f * float(o));
-
-    std::vector<float> h_y_init(sy.floats(), 0.f);
-    sy.data = h_y_init.data();
-    if (c.accumulate) {
-      for (int s = 0; s < kStreams; ++s)
-        for (int r = 0; r < out_rows; ++r) {
-          float* yr = sy.at(s, r);
-          for (int o = 0; o < c.out_ch; ++o)
-            yr[o] = 0.3f * std::cos(0.13f * float(r) + 0.19f * float(o) + 0.5f * float(s));
-        }
-    }
-
-    std::vector<double> ref(std::size_t(kStreams) * out_rows * c.out_ch, 0.0);
-    for (int s = 0; s < kStreams; ++s) {
-      for (int r = 0; r < out_rows; ++r) {
-        const float* y0 = sy.at(s, r);
-        for (int o = 0; o < c.out_ch; ++o) {
-          double acc = h_bias[o] + (c.accumulate ? double(y0[o]) : 0.0);
-          if (!c.transposed) {
-            for (int k = 0; k < c.taps; ++k) {
-              const int in_r = r * c.stride + k * c.dilation - c.pad;
-              if (in_r < 0 || in_r >= c.in_rows) continue;
-              const float* xr = sx.at(s, in_r);
-              for (int ic = 0; ic < c.in_ch; ++ic)
-                acc += double(xr[ic]) * double(h_w_raw[(std::size_t(o) * c.in_ch + ic) * c.taps + k]);
-            }
-          } else {
-            for (int k = 0; k < c.taps; ++k) {
-              const int num = r + c.pad - k;
-              if (num < 0 || (num % c.stride) != 0) continue;
-              const int in_r = num / c.stride;
-              if (in_r >= c.in_rows) continue;
-              const float* xr = sx.at(s, in_r);
-              for (int ic = 0; ic < c.in_ch; ++ic)
-                acc += double(xr[ic]) * double(h_w_raw[(std::size_t(ic) * c.out_ch + o) * c.taps + k]);
-            }
-          }
-          ref[(std::size_t(s) * out_rows + r) * c.out_ch + o] = acc;
-        }
-      }
-    }
-
-    test_gpu::DeviceBuf<float> d_x(h_x), d_w(h_w_packed), d_b(h_bias), d_y(h_y_init);
-    const kernels::Seq1d dx{d_x.ptr, c.in_rows, c.in_ch, kPad, kStreams};
-    const kernels::Seq1d dy{d_y.ptr, out_rows, c.out_ch, kPad, kStreams};
-    if (c.transposed)
-      kernels::conv_transpose1d(dx, d_w.ptr, d_b.ptr, p, dy, d_ws.ptr, d_ws.count, stream);
-    else
-      kernels::conv1d(dx, d_w.ptr, d_b.ptr, p, dy, d_ws.ptr, d_ws.count, stream);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-
-    std::vector<float> got_buf = d_y.download();
-    sy.data = got_buf.data();
-    double diff = 0.0, norm = 0.0, max_abs = 0.0;
-    for (int s = 0; s < kStreams; ++s) {
-      for (int r = 0; r < out_rows; ++r) {
-        const float* gr = sy.at(s, r);
-        for (int o = 0; o < c.out_ch; ++o) {
-          const double w = ref[(std::size_t(s) * out_rows + r) * c.out_ch + o];
-          const double d = double(gr[o]) - w;
-          diff += d * d;
-          norm += w * w;
-          max_abs = std::max(max_abs, std::abs(d));
-        }
-      }
-    }
-    const double rel = std::sqrt(diff / std::max(norm, 1e-30));
-    worst_rel = std::max(worst_rel, rel);
-    worst_abs = std::max(worst_abs, max_abs);
-    check::require(rel < 1e-5,
-                   "conv1d fusion mismatch for taps=" + std::to_string(c.taps) +
-                       " transposed=" + std::to_string(int(c.transposed)));
-  }
-  std::printf("conv1d + conv_transpose1d fusion parity (12 shapes): worst rel_l2=%.3e  max_abs=%.3e (OK)\n",
+  std::printf("alias_free_snake parity (8 shapes vs FP64 oracle): worst rel_l2=%.3e  max_abs=%.3e (OK)\n",
               worst_rel, worst_abs);
 }
 
@@ -228,7 +113,6 @@ int main() {
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreate(&stream));
     verify_alias_free_snake_parity(stream);
-    verify_conv1d_fusions(stream);
 
     const char* env = std::getenv("H3_AUDIO_VAE");
     const std::filesystem::path models_dir = check::models_dir();

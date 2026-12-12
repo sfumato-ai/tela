@@ -105,76 +105,6 @@ __device__ __forceinline__ float snake_eval(float val, float a, float ib) {
   return fmaf(kernels::sin_sq_fast(a * val), ib, val);
 }
 
-__global__ void __launch_bounds__(k_audio_block)
-upsample_snake_vec4_kernel(Act x, const float* __restrict__ filter, const float* __restrict__ alpha,
-                           const float* __restrict__ inv_beta, float* __restrict__ up) {
-  const int vcols = x.cols >> 2;
-  const int out_rows = x.rows * 2;
-  const std::size_t vi = std::size_t(blockIdx.x) * k_audio_block + threadIdx.x;
-  if (vi >= std::size_t(k_streams) * out_rows * vcols) return;
-  const int vc = int(vi % vcols);
-  const std::size_t ru = vi / vcols;
-  const int u = int(ru % out_rows);
-  const int s = int(ru / out_rows);
-  const auto* base = reinterpret_cast<const uint4*>(x.at(s));
-  const int q = u >> 1;
-  float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
-  if ((u & 1) == 0) {
-#pragma unroll
-    for (int idx = 0; idx < 6; ++idx) {
-      const int f = 2 * idx + 1;
-      const float w = filter[f];
-      const int row = min(max(q + (5 - f) / 2, 0), x.rows - 1);
-      const float4 v = as_f4(__ldg(base + std::size_t(row) * vcols + vc));
-      sum.x = fmaf(v.x, w, sum.x);
-      sum.y = fmaf(v.y, w, sum.y);
-      sum.z = fmaf(v.z, w, sum.z);
-      sum.w = fmaf(v.w, w, sum.w);
-    }
-  } else {
-#pragma unroll
-    for (int idx = 0; idx < 6; ++idx) {
-      const float w = filter[2 * idx];
-      const int row = min(max(q + 3 - idx, 0), x.rows - 1);
-      const float4 v = as_f4(__ldg(base + std::size_t(row) * vcols + vc));
-      sum.x = fmaf(v.x, w, sum.x);
-      sum.y = fmaf(v.y, w, sum.y);
-      sum.z = fmaf(v.z, w, sum.z);
-      sum.w = fmaf(v.w, w, sum.w);
-    }
-  }
-  const float4 a = __ldg(reinterpret_cast<const float4*>(alpha) + vc);
-  const float4 ib = __ldg(reinterpret_cast<const float4*>(inv_beta) + vc);
-  const float4 out = make_float4(snake_eval(sum.x * 2.f, a.x, ib.x), snake_eval(sum.y * 2.f, a.y, ib.y),
-                                 snake_eval(sum.z * 2.f, a.z, ib.z), snake_eval(sum.w * 2.f, a.w, ib.w));
-  l2::st16<l2::Evict::first>(reinterpret_cast<uint4*>(up) + vi, as_u4(out), l2::policy<l2::Evict::first>());
-}
-
-__global__ void __launch_bounds__(k_audio_block)
-downsample_vec4_kernel(const float* __restrict__ up, const float* __restrict__ filter, Act y) {
-  const int vcols = y.cols >> 2;
-  const int up_rows = y.rows * 2;
-  const std::size_t vi = std::size_t(blockIdx.x) * k_audio_block + threadIdx.x;
-  if (vi >= std::size_t(k_streams) * y.rows * vcols) return;
-  const int vc = int(vi % vcols);
-  const std::size_t rq = vi / vcols;
-  const int q = int(rq % y.rows);
-  const int s = int(rq / y.rows);
-  const auto* base = reinterpret_cast<const uint4*>(up + std::size_t(s) * up_rows * y.cols);
-  float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
-#pragma unroll
-  for (int f = 0; f < 12; ++f) {
-    const float w = filter[f];
-    const int row = min(max(2 * q + f - 5, 0), up_rows - 1);
-    const float4 v = as_f4(__ldg(base + std::size_t(row) * vcols + vc));
-    sum.x = fmaf(v.x, w, sum.x);
-    sum.y = fmaf(v.y, w, sum.y);
-    sum.z = fmaf(v.z, w, sum.z);
-    sum.w = fmaf(v.w, w, sum.w);
-  }
-  l2::st16<l2::Evict::first>(reinterpret_cast<uint4*>(y.at(s, q)) + vc, as_u4(sum), l2::policy<l2::Evict::first>());
-}
-
 template <int kVcTile, int kTTile>
 __global__ void __launch_bounds__(k_audio_block, 4)
 alias_free_snake_vec4_kernel(Act x, const float* __restrict__ up_filter, const float* __restrict__ down_filter,
@@ -356,23 +286,6 @@ void launch_unnorm(const float* latent, const float* mean, const float* stddev, 
                    cudaStream_t stream) {
   unnorm_kernel<<<blocks_for(std::size_t(k_streams) * steps * k_channels, k_audio_block), k_audio_block, 0, stream>>>(
       latent, mean, stddev, out, steps);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void launch_upsample_snake(Act x, const float* filter, const float* alpha, const float* inv_beta, float* up,
-                           cudaStream_t stream) {
-  if ((x.cols & 3) != 0 || !aligned16(x.at(0)) || !aligned16(alpha) || !aligned16(inv_beta) || !aligned16(up))
-    throw std::invalid_argument("audio_vae::upsample_snake: cols must be divisible by 4 and pointers 16-byte aligned");
-  upsample_snake_vec4_kernel<<<blocks_for(std::size_t(k_streams) * x.rows * 2 * (x.cols >> 2), k_audio_block),
-                               k_audio_block, 0, stream>>>(x, filter, alpha, inv_beta, up);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void launch_downsample(const float* up, const float* filter, Act y, cudaStream_t stream) {
-  if ((y.cols & 3) != 0 || !aligned16(up) || !aligned16(y.at(0)))
-    throw std::invalid_argument("audio_vae::downsample: cols must be divisible by 4 and pointers 16-byte aligned");
-  downsample_vec4_kernel<<<blocks_for(std::size_t(k_streams) * y.rows * (y.cols >> 2), k_audio_block), k_audio_block,
-                           0, stream>>>(up, filter, y);
   CUDA_CHECK(cudaGetLastError());
 }
 

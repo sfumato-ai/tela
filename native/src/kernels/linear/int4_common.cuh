@@ -75,7 +75,6 @@ struct SwiGLUQuantArgs {
   int branch_count;
   int M, N_half, K, s_x_stride, fc2_s_stride, fc1_rank;
   bool n_serpentine;
-  bool m_major = false;
 };
 
 template <class QElem>
@@ -135,7 +134,6 @@ inline SwiGLUQuantPlan<QElem> plan_swiglu_quant(const Coded& x, const Weight& fc
       .fc2_s_stride = stride,
       .fc1_rank = fc1.rank,
       .n_serpentine = false,
-      .m_major = false,
   };
   for (int i = 0; i < branch_count; ++i) args.branches[i] = branches[i];
   return {args, Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, fc2.rank, grp}, lora_t, cols / grp, ok_128};

@@ -69,12 +69,6 @@ void grouped_conv1d_f32(const Seq1d& x, const float* weight, const float* bias, 
                         const Seq1d& y, cudaStream_t stream);
 void transpose1d_f32(const Seq1d& x, const float* weight, const float* bias, const Conv1dParams& p, const Seq1d& y,
                      cudaStream_t stream);
-void repack_conv1d_taps_f32(const float* src, float* dst, int out_ch, int in_ch, int tap_start, int tap_step,
-                            int count, bool reverse, cudaStream_t stream);
-void im2col_conv1d_f32(const Seq1d& x, int r0, int m_chunk, int taps, int stride, int dilation, int pad, float* col,
-                       cudaStream_t stream);
-void im2col_transpose1d_f32(const Seq1d& x, int m0, int m_chunk, int delta_max, int count, float* col,
-                            cudaStream_t stream);
 
 void weight_norm_fold(const float* g, const float* v, int dim0, int dim1, int dim2, int norm_dim, float* out);
 void pack_conv1d_weight(const float* src, float* dst, int out_ch, int in_per_group, int taps, bool transposed);

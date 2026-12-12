@@ -442,50 +442,9 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
   }
 }
 
-int resolve_swiglu_chunk(int rows, int sms, std::size_t l2_bytes, int qkv_chunk) noexcept {
-  constexpr int k_tile_m = 128;
-  constexpr int k_min_chunk = 4096;
-  constexpr int k_max_chunk = 8192;
-  constexpr int k_fc2_n_tiles = div_up(hidden, 256);
-  if (rows <= 0) return 0;
-  const int cap = qkv_chunk > 0 ? std::min(rows, std::min(qkv_chunk, k_max_chunk)) : std::min(rows, k_max_chunk);
-  if (cap <= k_min_chunk) return cap;
-  if (rows <= cap) return rows;
-
-  const std::size_t l2_fit = l2_bytes > 0 ? ((l2_bytes * 5u / 4u) / std::size_t(ffn)) : 0;
-  const int target_cap = (l2_fit >= std::size_t(k_min_chunk))
-                             ? std::min(cap, int(std::min<std::size_t>(l2_fit, std::size_t(k_max_chunk))))
-                             : cap;
-  const int chunks = div_up(rows, target_cap);
-  const int min_rows = std::max(k_min_chunk, round_up(div_up(rows, chunks), k_tile_m));
-  const int max_mt = std::max(k_min_chunk / k_tile_m, target_cap / k_tile_m);
-  const int min_mt = std::min(max_mt, min_rows / k_tile_m);
-  const int eff_sms = sms > 0 ? sms : 80;
-
-  int best_mt = min_mt;
-  double best_eff = -1.0;
-  for (int mt = min_mt; mt <= max_mt; ++mt) {
-    const int ctas = mt * k_fc2_n_tiles;
-    const int waves = div_up(ctas, eff_sms);
-    const double eff = double(ctas) / double(waves * eff_sms);
-    if (eff > best_eff + 1e-6) {
-      best_eff = eff;
-      best_mt = mt;
-    }
-  }
-  return std::min(cap, best_mt * k_tile_m);
-}
-
-struct CrossBlockMlp {
-  const float* prev_gate = nullptr;
-  bool defer_out = false;
-  int adaln_slot = 0;
-};
-
 void run_block_impl(Model& model, const Block& block_in, const plan::Position& at, const Modulation& mod,
                     const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
-                    const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base,
-                    const CrossBlockMlp* cross = nullptr);
+                    const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base);
 
 void run_dit_blocks_eager(Model& model, const Request& request, int eval_idx, int eval_count, float sigma,
                           const Modulation& mod, const plan::Settings& attention, bool allow_block_progress,
@@ -507,22 +466,14 @@ void run_dit_blocks_eager(Model& model, const Request& request, int eval_idx, in
     ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, ring_up);
     ring->prefetch();
   }
-  const bool defer_mlp_gate = !linear::is_quantized(model.profile.precision.weights) && b.y != nullptr &&
-                              !control && plan::reuse_max_blocks(attention, layout.plan, block_count) == 0 &&
-                              model.ref_lora == nullptr;
-  const std::size_t adaln_slot_floats = std::size_t(b.timesteps) * modalities * 6 * hidden;
-  const float* pending_mlp_gate = nullptr;
   gpu::PaceWindow pace_window;
   for (int block = 0; block < block_count; ++block) {
     const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};
-    const bool defer_this = defer_mlp_gate && (block + 1 < block_count);
-    const int adaln_slot = defer_mlp_gate ? (block & 1) : 0;
-    const CrossBlockMlp cross{.prev_gate = pending_mlp_gate, .defer_out = defer_this, .adaln_slot = adaln_slot};
     if (block < model.resident_blocks) {
-      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, nullptr, 0, &cross);
+      run_block(model, w.blocks[block], at, mod, attention, b.h, stream, &layout);
     } else if (linear_2slot) {
       const int p_base = (block - model.resident_blocks) * 4;
-      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base, &cross);
+      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base);
     } else {
       auto guard = ring->lease(block - model.resident_blocks);
       Block local =
@@ -534,9 +485,8 @@ void run_dit_blocks_eager(Model& model, const Request& request, int eval_idx, in
         for (int j = 0; j < 4; ++j)
           local.branch[j] = rebase_branch_span(w.blocks[block].branch[j], br_old, br_new, model.branch_rebase_buf);
       }
-      run_block_impl(model, local, at, mod, attention, b.h, stream, &layout, nullptr, 0, &cross);
+      run_block(model, local, at, mod, attention, b.h, stream, &layout);
     }
-    pending_mlp_gate = defer_this ? (b.adaln + std::size_t(adaln_slot) * adaln_slot_floats + 5 * hidden) : nullptr;
     if (control) controlnet::inject(model, request, block, at, mod, layout, stream);
     gpu::pace(stream);
     if (allow_block_progress && model.progress && model.progress->on_block &&
@@ -643,9 +593,9 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
   out.needs_full_y = !fuse_gate;
   out.qkv_chunk = fused_quant ? mode.qkv_chunk : 0;
   out.head_groups = (out.qkv_chunk > 0 && fused_quant) ? std::max(1, mode.head_groups) : 1;
-  out.swiglu_chunk = fused_quant
-                         ? resolve_swiglu_chunk(rows, model.profile.facts.sms, model.profile.facts.l2, out.qkv_chunk)
-                         : std::min(mlp_rows, rows);
+  out.swiglu_chunk = fused_quant ? std::min(rows, model.profile.facts.l2 >= (32ull << 20) ? 6144 : 8192)
+                                 : std::min(mlp_rows, rows);
+  if (out.qkv_chunk > 0) out.swiglu_chunk = std::min(out.swiglu_chunk, out.qkv_chunk);
   out.swiglu_quant = attention.swiglu_quant;
 
   const int g_heads = heads / out.head_groups;
@@ -742,7 +692,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
     });
     scoped(oc, [&] {
       nn::Linear out_lin = make_linear(sized_weight(blk.out, hidden, k_inner), format, lin_path, blk.branch[1]);
-      out_lin.chunk_rows = resolve_out_chunk(out.qkv_chunk, out.head_groups);
+      out_lin.chunk_rows = out.qkv_chunk;
       if (fuse_gate) out_lin.add_to(oc, attn_full, gate);
       else out_lin.forward(oc, attn_full, h_full);
     });
@@ -998,8 +948,7 @@ namespace {
 
 void run_block_impl(Model& model, const Block& block_in, const plan::Position& at, const Modulation& mod,
                     const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
-                    const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base,
-                    const CrossBlockMlp* cross) {
+                    const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base) {
   Buffers& b = model.buffers;
   const Weights& w = model.weights;
   const gpu::Precision& precision = model.profile.precision;
@@ -1045,18 +994,13 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   }
 
   constexpr int stride = 6 * hidden;
-  const std::size_t adaln_slot_floats = std::size_t(b.timesteps) * modalities * stride;
-  float* block_adaln = (cross && cross->adaln_slot > 0) ? (b.adaln + std::size_t(cross->adaln_slot) * adaln_slot_floats)
-                                                        : b.adaln;
-  norm::project_adaln(curve, num_timesteps, block.adaln, block.adaln_bias, modalities * stride, block_adaln, stream);
-  const float* table = block_adaln;
+  norm::project_adaln(curve, num_timesteps, block.adaln, block.adaln_bias, modalities * stride, b.adaln, stream);
+  const float* table = b.adaln;
   const bool fused_quant = linear::is_quantized(precision.weights);
 
   const nn::Tensor<__nv_bfloat16> h_t{h, n, hidden}, attn_t{b.attn, n, k_inner}, y_t{b.y, n, hidden};
-  nn::AdaNorm norm1{.weight = block.norm1, .eps = eps, .shift = table, .scale = table + hidden,
-                    .stride = stride, .ranges = ranges, .count = count, .row_mod = row_mod};
-  if (cross && cross->prev_gate != nullptr)
-    norm1.residual = linear::Residual{.y = b.y, .gate = cross->prev_gate};
+  const nn::AdaNorm norm1{.weight = block.norm1, .eps = eps, .shift = table, .scale = table + hidden,
+                          .stride = stride, .ranges = ranges, .count = count, .row_mod = row_mod};
   nn::AdaNorm norm2{.weight = block.norm2, .eps = eps, .shift = table + 3 * hidden, .scale = table + 4 * hidden,
                     .stride = stride, .ranges = ranges, .count = count, .row_mod = row_mod};
   const nn::Gate attn_gate = nn::Gate::ranged(h_t, table + 2 * hidden, stride, ranges, count, 0, row_mod);
@@ -1090,9 +1034,8 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
 
   const bool fuse_gate = should_fuse_gate(model.profile);
   const char* gate_off = !fused_quant ? "bf16" : "small_l2";
-  const bool mlp_gate_fused = fuse_gate || (cross && (cross->defer_out || cross->prev_gate));
   perf::state().attn_gate.hit(fuse_gate, gate_off, false);
-  perf::state().mlp_gate.hit(mlp_gate_fused, gate_off, false);
+  perf::state().mlp_gate.hit(fuse_gate, gate_off, false);
 
   {
     Ring::Guard g1;
@@ -1102,7 +1045,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       bind_slot(1, block.out, block_in.out, g1.ptr, 0);
     }
     nn::Linear out_lin = make_linear(block.out, precision.weights, precision.linear, block.branch[1]);
-    out_lin.chunk_rows = resolve_out_chunk(b.qkv_chunk, b.head_groups);
+    out_lin.chunk_rows = b.qkv_chunk;
     const nn::LinearHooks out_hooks{.tap_slot = 1, .post = ref_active ? &post_ref_out : nullptr,
                                     .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
     perf::Range nvtx_lin("linear");
@@ -1135,7 +1078,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       mlp.add_to(mc, norm2, mlp_gate, mlp_hooks);
     } else {
       mlp.forward(mc, norm2, h_t, y_t, mlp_hooks);
-      if (!cross || !cross->defer_out) nn::add_gated(mc, mlp_gate, y_t);
+      nn::add_gated(mc, mlp_gate, y_t);
     }
     g23.release();
   }

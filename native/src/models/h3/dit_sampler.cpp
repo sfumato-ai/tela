@@ -611,8 +611,7 @@ bool model_has_block_branch(const Weights& w) noexcept {
 std::vector<H3Mode> build_h3_modes(const Model& model, int rows, const plan::Settings& attention,
                                    bool has_block_branch, bool record_notes) {
   const bool fused_quant = linear::is_quantized(model.profile.precision.weights);
-  const int l2_default =
-      fused_quant ? plan::resolve_qkv_chunk(attention, rows, model.profile.facts.sms, model.profile.facts.l2) : 0;
+  const int l2_default = fused_quant ? plan::resolve_qkv_chunk(attention, rows, model.profile.facts.l2) : 0;
   const bool auto_qkv = attention.qkv_chunk < 0;
 
   auto can_head_group = [&](int g) -> bool {
@@ -804,16 +803,14 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.control_c, has_control ? std::size_t(s.rows) * hidden : 0, inputs, head);
   slots.add(b.video_rows, s.video_floats, inputs, inputs);
   slots.add(b.audio_rows, s.audio_floats, inputs, inputs);
-  const std::size_t adaln_slots = sc.needs_full_y ? 2 : 1;
-  slots.add(b.adaln, adaln_slots * std::size_t(s.timesteps) * modalities * 6 * hidden, attention_in, mlp);
+  slots.add(b.adaln, std::size_t(s.timesteps) * modalities * 6 * hidden, attention_in, mlp);
   if (request) {
     slots.add(b.plan_scratch,
               max_over_layouts(*request, s.has_cfg, [&](const layout::Layout& l) { return plan::scratch_bytes(mode_attn, l.plan, heads); }),
               attention_in, attend);
   }
   slots.add(b.attn, std::size_t(s.rows) * inner, attend, attention_out);
-  slots.add(b.y, std::size_t(sc.needs_full_y ? s.rows : s.text) * hidden,
-            sc.needs_full_y ? attention_in : attention_out, mlp);
+  slots.add(b.y, std::size_t(sc.needs_full_y ? s.rows : s.text) * hidden, attention_out, mlp);
   slots.add(b.attn_scratch, std::max<std::size_t>(b.attn_scratch_bytes, 256), inputs, attend);
   slots.add(b.out_scratch, std::max<std::size_t>(b.out_scratch_bytes, 256), attention_out, attention_out);
   slots.add(b.mlp_scratch, std::max<std::size_t>(b.mlp_scratch_bytes, 256), mlp, mlp);

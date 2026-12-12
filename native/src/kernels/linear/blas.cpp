@@ -1,7 +1,6 @@
 #include "kernels/linear/blas.h"
 
 #include "core/check.h"
-#include "core/cuda_raii.h"
 
 #include <cuda_fp16.h>
 
@@ -92,30 +91,6 @@ bool is_fp8(cudaDataType t) {
 #endif
 }
 
-struct SharedAlgoCache {
-  std::mutex mu;
-  std::unordered_map<AlgoKey, cublasLtMatmulAlgo_t, AlgoKeyHash> map;
-
-  bool lookup(const AlgoKey& key, cublasLtMatmulAlgo_t& out) {
-    std::lock_guard<std::mutex> lk(mu);
-    const auto it = map.find(key);
-    if (it == map.end()) return false;
-    out = it->second;
-    return true;
-  }
-
-  void store(const AlgoKey& key, const cublasLtMatmulAlgo_t& algo) {
-    std::lock_guard<std::mutex> lk(mu);
-    if (map.size() >= k_max_cached_algos) map.clear();
-    map[key] = algo;
-  }
-};
-
-SharedAlgoCache& shared_algo_cache() {
-  static SharedAlgoCache cache;
-  return cache;
-}
-
 bool try_pin_config(cublasLtHandle_t lt, const Descs& d, const cublasLtMatmulHeuristicResult_t* heur, int found,
                     std::size_t ws_bytes, int tile, int stages, cublasLtMatmulAlgo_t& out) {
   for (int i = 0; i < found; ++i) {
@@ -152,23 +127,30 @@ cublasLtHandle_t lt_handle(int device) {
   static std::mutex init_mu;
   std::lock_guard<std::mutex> lock(init_mu);
   if (cublasLtHandle_t h = table[device].load(std::memory_order_relaxed)) return h;
-  gpu::DeviceGuard guard(device);
+  int prev = -1;
+  const bool switched = (cudaGetDevice(&prev) == cudaSuccess && prev != device);
+  if (switched) CUDA_CHECK(cudaSetDevice(device));
   cublasLtHandle_t created = nullptr;
-  check_lt(cublasLtCreate(&created), "cublasLtCreate");
+  try {
+    check_lt(cublasLtCreate(&created), "cublasLtCreate");
+  } catch (...) {
+    if (switched) (void)cudaSetDevice(prev);
+    throw;
+  }
+  if (switched) {
+    try {
+      CUDA_CHECK(cudaSetDevice(prev));
+    } catch (...) {
+      if (created) cublasLtDestroy(created);
+      throw;
+    }
+  }
   table[device].store(created, std::memory_order_release);
   return created;
 }
 
-bool select_algo(cublasLtHandle_t lt, int sm, const AlgoKey& key, const DenseGemm& g, const Descs& d,
-                 std::size_t ws_bytes, cublasLtMatmulAlgo_t& out) {
-  if (shared_algo_cache().lookup(key, out)) {
-    cublasLtMatmulHeuristicResult_t chk{};
-    if (cublasLtMatmulAlgoCheck(lt, d.op, d.w, d.x, d.y, d.y, &out, &chk) == CUBLAS_STATUS_SUCCESS &&
-        chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= ws_bytes) {
-      return true;
-    }
-  }
-
+bool select_algo(cublasLtHandle_t lt, int sm, const DenseGemm& g, const Descs& d, std::size_t ws_bytes,
+                 cublasLtMatmulAlgo_t& out) {
   PrefGuard pg;
   check_lt(cublasLtMatmulPreferenceCreate(&pg.pref), "cublasLtMatmulPreferenceCreate");
   if (ws_bytes > 0) {
@@ -201,21 +183,21 @@ bool select_algo(cublasLtHandle_t lt, int sm, const AlgoKey& key, const DenseGem
   out = heur[first_ok].algo;
 
   const bool large = (g.m >= 1024 && g.n >= 1024 && g.k >= 1024 && g.batches == 1);
-  if (large) {
-    if (sm == 86 && g.ab_type == CUDA_R_8I) {
-      if (!try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_64x5, out) &&
-          !try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_64x6, out)) {
-        try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_64x64, CUBLASLT_MATMUL_STAGES_128x5, out);
-      }
-    } else if (sm == 89) {
-      if (g.ab_type == CUDA_R_16BF) {
-        try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_32x5, out);
-      } else if (is_fp8(g.ab_type)) {
-        try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_64x3, out);
-      }
+  if (!large) return true;
+
+  if (sm == 86 && g.ab_type == CUDA_R_8I) {
+    if (try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_64x5, out))
+      return true;
+    if (try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_64x6, out))
+      return true;
+    try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_64x64, CUBLASLT_MATMUL_STAGES_128x5, out);
+  } else if (sm == 89) {
+    if (g.ab_type == CUDA_R_16BF) {
+      try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_32x5, out);
+    } else if (is_fp8(g.ab_type)) {
+      try_pin_config(lt, d, heur, found, ws_bytes, CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_64x3, out);
     }
   }
-  shared_algo_cache().store(key, out);
   return true;
 }
 
@@ -313,7 +295,7 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
     const cublasOperation_t op_x = g.trans_x ? CUBLAS_OP_T : CUBLAS_OP_N;
     check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_w, sizeof(op_w)), "TRANSA");
     check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_x, sizeof(op_x)), "TRANSB");
-    if (sm >= 89 && is_fp8(g.ab_type)) {
+    if (sm == 89 && is_fp8(g.ab_type)) {
       const std::int8_t fast_accum = 1;
       check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)),
                "FAST_ACCUM");
@@ -344,7 +326,7 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
     make_layout(&d.x, g.ab_type, x_rows, x_cols, ldx, g.stride_x);
     make_layout(&d.y, g.cd_type, g.n, g.m, ldy, g.stride_y);
 
-    created->found = select_algo(lt, sm, key, g, d, ws_bytes, created->algo);
+    created->found = select_algo(lt, sm, g, d, ws_bytes, created->algo);
     if (algo_cache.size() >= k_max_cached_algos) algo_cache.clear();
     entry = created.get();
     algo_cache.emplace(key, std::move(created));

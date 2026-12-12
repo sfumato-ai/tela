@@ -252,7 +252,7 @@ struct PvInt8 {
   __device__ static float2 v_scale2(const DenseOperands&, int, int) { return make_float2(1.f / 127.f, 1.f / 127.f); }
 };
 
-template <class Pv, int warps, int stages>
+template <class Pv, int stages>
 struct Smem {
   static constexpr int stage = k_bytes + Pv::v_bytes;
   static constexpr int scales = stages * stage;
@@ -262,7 +262,7 @@ struct Smem {
 };
 
 template <class Pv, int warps, int stages>
-constexpr int min_ctas = (2 * (Smem<Pv, warps, stages>::total_bytes + 1024) <= 100 * 1024 && 2 * warps <= 8) ? 2 : 1;
+constexpr int min_ctas = (2 * (Smem<Pv, stages>::total_bytes + 1024) <= 100 * 1024 && 2 * warps <= 8) ? 2 : 1;
 
 struct Params {
   Source src;
@@ -461,7 +461,7 @@ __device__ __forceinline__ void reduce_top(float (&top)[2], const float (&qs)[2]
   }
 }
 
-template <int warps, bool no_unroll_q, bool no_unroll_src = false>
+template <int warps, bool no_unroll_q>
 __device__ __forceinline__ bool load_q_stage(const Params& p, unsigned char* smem, int h, int row0, int warp, int lane,
                                              int gid, uint32_t (&qa)[4][4], float (&qs)[2]) {
   constexpr int block_rows = warps * 16;
@@ -487,9 +487,6 @@ __device__ __forceinline__ bool load_q_stage(const Params& p, unsigned char* sme
       if (lane == 0) qscale[i] = qs_i;
     }
   } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-#pragma unroll(no_unroll_src ? 1 : 16)
-#endif
     for (int i = 0; i < 16; ++i) {
       const int r = row0 + i, e = r < p.rows ? (p.order ? p.order[std::size_t(h) * p.rows + r] : r) : -1;
       float x[4] = {0.f, 0.f, 0.f, 0.f};
@@ -518,7 +515,7 @@ __device__ __forceinline__ bool load_q_stage(const Params& p, unsigned char* sme
 
 template <class Pv, int warps, int stages>
 __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) attend_dense(const Params p) {
-  using S = Smem<Pv, warps, stages>;
+  using S = Smem<Pv, stages>;
   constexpr int threads = warps * 32, block_rows = warps * 16;
   constexpr bool k_fp8 = std::is_same_v<Pv, PvFp8>;
   constexpr bool k_pair = (warps <= 8);
@@ -752,7 +749,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
 
 template <class Pv, int warps, int stages>
 void launch(Params p, cudaStream_t stream) {
-  constexpr int bytes = Smem<Pv, warps, stages>::total_bytes;
+  constexpr int bytes = Smem<Pv, stages>::total_bytes;
   configure_smem<attend_dense<Pv, warps, stages>>(bytes);
   p.q_blocks = div_up(p.rows, warps * 16);
   p.total_tiles = p.q_blocks * p.heads;
@@ -796,12 +793,12 @@ void repack_dense_int8_to_fp4_120a(const DenseOperands&, int, int, cudaStream_t)
 Shape pick_shape(Path path, const Device& device) {
   switch (path) {
     case Path::mma_int8_f16:
-      return device.smem_per_sm >= Smem<PvF16, 12, 3>::total_bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
+      return device.smem_per_sm >= Smem<PvF16, 3>::total_bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
     case Path::mma_fp8:
-      if (device.smem_per_sm >= 2 * (Smem<PvFp8, 4, 2>::total_bytes + 1024)) return Shape{4, 2};
-      return device.smem_per_sm >= Smem<PvFp8, 8, 3>::total_bytes + 1024 ? Shape{8, 3} : Shape{4, 2};
+      if (device.smem_per_sm >= 2 * (Smem<PvFp8, 2>::total_bytes + 1024)) return Shape{4, 2};
+      return device.smem_per_sm >= Smem<PvFp8, 3>::total_bytes + 1024 ? Shape{8, 3} : Shape{4, 2};
     case Path::mma_int8:
-      return device.smem_per_sm >= Smem<PvInt8, 12, 3>::total_bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
+      return device.smem_per_sm >= Smem<PvInt8, 3>::total_bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
     case Path::mma_fp4:
       return pick_fp4_shape_120a(device, k_default_fp4_pv_mode);
   }

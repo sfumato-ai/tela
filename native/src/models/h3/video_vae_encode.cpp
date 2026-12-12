@@ -445,31 +445,11 @@ struct Encoder::Impl {
     const int per_tile_rows = d_lat_chunk * (p.th / k_vae_ratio) * (p.tw / k_vae_ratio);
     const std::size_t per_tile_lat = std::size_t(per_tile_rows) * 48;
     const std::size_t chunk_lat_elems = std::size_t(total_tiles) * per_tile_lat;
-    const int d2h_slots = (num_chunks > 1) ? 2 : 1;
-    __half* host_chunk_out = ensure_pinned_out(std::size_t(d2h_slots) * chunk_lat_elems * sizeof(__half));
+    __half* host_chunk_out = ensure_pinned_out(chunk_lat_elems * sizeof(__half));
     uploader.upload(act.coords, all_coords.data(), all_coords.size() * sizeof(TileCoord), stream);
     std::vector<std::vector<__half>> raw_tiles(static_cast<std::size_t>(total_tiles));
-    std::array<gpu::Event, 2> slot_ev{gpu::Event::create(), gpu::Event::create()};
-    struct PendingChunk {
-      int ch = -1;
-      conv::Shape out_s{};
-    };
-    std::array<PendingChunk, 2> pending{};
-    auto drain_slot = [&](int slot) {
-      const PendingChunk& pc = pending[std::size_t(slot)];
-      if (pc.ch < 0) return;
-      slot_ev[std::size_t(slot)].sync();
-      const __half* src_slot = host_chunk_out + std::size_t(slot) * chunk_lat_elems;
-      for (int ti = 0; ti < total_tiles; ++ti)
-        raw_tiles[std::size_t(ti)] =
-            ndhwc_to_cdhw(src_slot + std::size_t(ti) * per_tile_lat, pc.out_s.d, pc.out_s.h, pc.out_s.w, 48);
-      stitch_chunk(raw_tiles, p, pc.ch, d_lat_chunk, total_lat_t, latents_mean, latents_std, latent);
-      pending[std::size_t(slot)].ch = -1;
-    };
 
     for (int ch = 0; ch < num_chunks; ++ch) {
-      const int slot = ch % d2h_slots;
-      drain_slot(slot);
       const int f0_idx = ch * k_clip_length, valid_t = std::min(p.d_chunk, count - f0_idx);
       if constexpr (!IsModelIn) {
         const auto* rgb = static_cast<const std::uint8_t*>(src);
@@ -498,13 +478,14 @@ struct Encoder::Impl {
         CUDA_CHECK(cudaMemcpyAsync(act.chunk_out.row(t0 * per_tile_rows), act.a.data,
                                    std::size_t(n) * per_tile_lat * sizeof(__half), cudaMemcpyDeviceToDevice, stream));
       }
-      CUDA_CHECK(cudaMemcpyAsync(host_chunk_out + std::size_t(slot) * chunk_lat_elems, act.chunk_out.data,
-                                 chunk_lat_elems * sizeof(__half), cudaMemcpyDeviceToHost, stream));
-      slot_ev[std::size_t(slot)].record(stream);
-      pending[std::size_t(slot)] = {ch, out_s};
-      if (ch > 0) drain_slot((ch - 1) % d2h_slots);
+      CUDA_CHECK(cudaMemcpyAsync(host_chunk_out, act.chunk_out.data, chunk_lat_elems * sizeof(__half),
+                                 cudaMemcpyDeviceToHost, stream));
+      gpu::sync_download(stream);
+      for (int ti = 0; ti < total_tiles; ++ti)
+        raw_tiles[std::size_t(ti)] =
+            ndhwc_to_cdhw(host_chunk_out + std::size_t(ti) * per_tile_lat, out_s.d, out_s.h, out_s.w, 48);
+      stitch_chunk(raw_tiles, p, ch, d_lat_chunk, total_lat_t, latents_mean, latents_std, latent);
     }
-    for (int s = 0; s < d2h_slots; ++s) drain_slot(s);
     uploader.drain();
     stream_guard.dismiss();
     return latent;

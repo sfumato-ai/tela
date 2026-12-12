@@ -2,7 +2,6 @@
 #include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
 #include "kernels/common/pdl.cuh"
-#include "kernels/linear/blas.h"
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/int4_common.cuh"
 #include "kernels/linear/nvfp4_format.h"
@@ -890,7 +889,7 @@ void launch_typed(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, 
                                    k_smem_a8_bytes, stream, pdl, args));
   } else {
     const int sm_count = kernels::device_sm_count();
-    const std::size_t l2_bytes = device_l2_bytes();
+    const std::size_t l2_bytes = kernels::device_l2_bytes();
     const std::size_t b_bytes = std::size_t(w.rows) * std::size_t(w.cols) / 2;
     const int m_tiles = (x.rows + k_bm - 1) / k_bm;
     const int n_tiles =

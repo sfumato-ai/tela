@@ -2,7 +2,6 @@
 #include "core/math.h"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
-#include "kernels/common/pdl.cuh"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/convrot.cuh"
 #include "kernels/linear/input.cuh"
@@ -142,21 +141,16 @@ __device__ __forceinline__ std::uint32_t pack_s8x4_fast(float a, float b, float 
   return __byte_perm(lo, hi, 0x5410);
 }
 
-template <bool StreamStore>
-__device__ __forceinline__ void store_q16(const float (&v)[16], float inv_scale, std::int8_t* dst) {
+__device__ __forceinline__ void store_q16_cs(const float (&v)[16], float inv_scale, std::int8_t* dst) {
   const uint4 packed = make_uint4(
       pack_s8x4_fast(v[0] * inv_scale, v[1] * inv_scale, v[2] * inv_scale, v[3] * inv_scale),
       pack_s8x4_fast(v[4] * inv_scale, v[5] * inv_scale, v[6] * inv_scale, v[7] * inv_scale),
       pack_s8x4_fast(v[8] * inv_scale, v[9] * inv_scale, v[10] * inv_scale, v[11] * inv_scale),
       pack_s8x4_fast(v[12] * inv_scale, v[13] * inv_scale, v[14] * inv_scale, v[15] * inv_scale));
-  if constexpr (StreamStore) {
-    l2::store_f32x4_cs(reinterpret_cast<float*>(dst), *reinterpret_cast<const float4*>(&packed));
-  } else {
-    *reinterpret_cast<uint4*>(dst) = packed;
-  }
+  l2::store_f32x4_cs(reinterpret_cast<float*>(dst), *reinterpret_cast<const float4*>(&packed));
 }
 
-template <int Passes, int Warps = warps, bool Stochastic = false, bool StreamStore = true, class Load>
+template <int Passes, int Warps = warps, bool Stochastic = false, class Load>
 __global__ void __launch_bounds__(Warps * 32, Passes <= 2 ? 4 : (Passes <= 6 ? 2 : 1))
     quantize_rows(Load load, std::int8_t* codes, float* scale, int cols, std::uint64_t seed) {
   constexpr int k_hw = Warps * 2;
@@ -166,7 +160,6 @@ __global__ void __launch_bounds__(Warps * 32, Passes <= 2 ? 4 : (Passes <= 6 ? 2
   const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub;
   const unsigned half_mask = sub == 0 ? 0x0000ffffu : 0xffff0000u;
   float* sm = scratch + hw * smem_group_stride;
-  kernels::pdl_wait();
   float v[Passes][16];
   float peak = 0.f;
 #pragma unroll
@@ -188,14 +181,13 @@ __global__ void __launch_bounds__(Warps * 32, Passes <= 2 ? 4 : (Passes <= 6 ? 2
   for (int w = 0; w < Warps; ++w) peak = fmaxf(peak, warp_peak[w]);
   const float top = fmaxf(peak, 1e-30f), inverse = 127.f / top;
   if (threadIdx.x == 0) scale[row] = top / 127.f;
-  kernels::pdl_launch_dependents();
 #pragma unroll
   for (int p = 0; p < Passes; ++p) {
     const int g = hw + p * k_hw;
     if (g >= n_groups) continue;
     const std::size_t at = std::size_t(row) * cols + g * group + 16 * t;
     if constexpr (!Stochastic) {
-      store_q16<StreamStore>(v[p], inverse, codes + at);
+      store_q16_cs(v[p], inverse, codes + at);
     } else {
       auto q1 = [&](int j) -> std::uint32_t {
         const float r = floorf(v[p][j] * inverse + noise(at + j, seed));
@@ -207,16 +199,11 @@ __global__ void __launch_bounds__(Warps * 32, Passes <= 2 ? 4 : (Passes <= 6 ? 2
         return __byte_perm(lo, hi, 0x5410);
       };
       const uint4 packed = make_uint4(pack4(0), pack4(4), pack4(8), pack4(12));
-      if constexpr (StreamStore) {
-        l2::store_f32x4_cs(reinterpret_cast<float*>(codes + at), *reinterpret_cast<const float4*>(&packed));
-      } else {
-        *reinterpret_cast<uint4*>(codes + at) = packed;
-      }
+      l2::store_f32x4_cs(reinterpret_cast<float*>(codes + at), *reinterpret_cast<const float4*>(&packed));
     }
   }
 }
 
-template <bool StreamStore>
 __global__ void __launch_bounds__(warps * 32, 4)
     quantize_rows_pair_g21(const __nv_bfloat16* __restrict__ x, int rows, std::int8_t* __restrict__ codes,
                            float* __restrict__ scale, int cols) {
@@ -229,14 +216,12 @@ __global__ void __launch_bounds__(warps * 32, 4)
   const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub;
   const unsigned half_mask = sub == 0 ? 0x0000ffffu : 0xffff0000u;
   float* sm = scratch + hw * smem_group_stride;
-  constexpr l2::Evict kEv = StreamStore ? l2::Evict::first : l2::Evict::none;
-  const std::uint64_t pol = l2::policy<kEv>();
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
 
-  kernels::pdl_wait();
   auto load_vec16 = [&](int r, int g, float (&dst)[16]) {
     const __nv_bfloat16* p = x + std::size_t(r) * cols + g * group + 16 * t;
-    unpack_bf16_ptr(l2::ld_stream<kEv>(p, pol), dst);
-    unpack_bf16_ptr(l2::ld_stream<kEv>(p + 8, pol), dst + 8);
+    unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(p, pol), dst);
+    unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(p + 8, pol), dst + 8);
   };
 
   float va[16], vb[16];
@@ -262,9 +247,8 @@ __global__ void __launch_bounds__(warps * 32, 4)
   for (int w = 0; w < warps; ++w) peak0 = fmaxf(peak0, warp_peak[0][w]);
   const float top0 = fmaxf(peak0, 1e-30f), inv0 = 127.f / top0;
   if (tid == 0) scale[idx0] = top0 / 127.f;
-  if (!has1) kernels::pdl_launch_dependents();
-  store_q16<StreamStore>(va, inv0, codes + std::size_t(idx0) * cols + hw * group + 16 * t);
-  if (b_is_row0) store_q16<StreamStore>(vb, inv0, codes + std::size_t(idx0) * cols + (14 + hw) * group + 16 * t);
+  store_q16_cs(va, inv0, codes + std::size_t(idx0) * cols + hw * group + 16 * t);
+  if (b_is_row0) store_q16_cs(vb, inv0, codes + std::size_t(idx0) * cols + (14 + hw) * group + 16 * t);
 
   if (has1) {
     load_vec16(idx1, 7 + hw, va);
@@ -284,32 +268,26 @@ __global__ void __launch_bounds__(warps * 32, 4)
     for (int w = 0; w < warps; ++w) peak1 = fmaxf(peak1, warp_peak[1][w]);
     const float top1 = fmaxf(peak1, 1e-30f), inv1 = 127.f / top1;
     if (tid == 0) scale[idx1] = top1 / 127.f;
-    kernels::pdl_launch_dependents();
-    store_q16<StreamStore>(va, inv1, codes + std::size_t(idx1) * cols + (7 + hw) * group + 16 * t);
-    if (!b_is_row0) store_q16<StreamStore>(vb, inv1, codes + std::size_t(idx1) * cols + (hw - 7) * group + 16 * t);
+    store_q16_cs(va, inv1, codes + std::size_t(idx1) * cols + (7 + hw) * group + 16 * t);
+    if (!b_is_row0) store_q16_cs(vb, inv1, codes + std::size_t(idx1) * cols + (hw - 7) * group + 16 * t);
   }
 }
 
 template <int Passes = 1, bool AllowStochastic = true, class Load>
 void launch_quantize_rows(int passes, Load load, std::int8_t* codes, float* scale, int rows, int cols, bool is_stochastic,
-                          std::uint64_t seed, bool stream_store, cudaStream_t stream) {
-  const bool pdl_on = kernels::device_supports_pdl();
+                          std::uint64_t seed, cudaStream_t stream) {
   if (passes <= Passes) {
-    kernels::dispatch_bool(stream_store, [&](auto stream_tag) {
-      constexpr bool kS = decltype(stream_tag)::value;
-      if constexpr (AllowStochastic) {
-        if (is_stochastic) {
-          CUDA_CHECK(kernels::pdl_launch(quantize_rows<Passes, warps, true, kS, Load>, dim3(rows), dim3(warps * 32), 0,
-                                         stream, pdl_on, load, codes, scale, cols, seed));
-          return;
-        }
+    if constexpr (AllowStochastic) {
+      if (is_stochastic) {
+        quantize_rows<Passes, warps, true><<<rows, warps * 32, 0, stream>>>(load, codes, scale, cols, seed);
+        CUDA_CHECK(cudaGetLastError());
+        return;
       }
-      CUDA_CHECK(kernels::pdl_launch(quantize_rows<Passes, warps, false, kS, Load>, dim3(rows), dim3(warps * 32), 0,
-                                     stream, pdl_on, load, codes, scale, cols, seed));
-    });
+    }
+    quantize_rows<Passes, warps, false><<<rows, warps * 32, 0, stream>>>(load, codes, scale, cols, seed);
+    CUDA_CHECK(cudaGetLastError());
   } else if constexpr (Passes < max_passes) {
-    launch_quantize_rows<Passes + 1, AllowStochastic>(passes, load, codes, scale, rows, cols, is_stochastic, seed,
-                                                      stream_store, stream);
+    launch_quantize_rows<Passes + 1, AllowStochastic>(passes, load, codes, scale, rows, cols, is_stochastic, seed, stream);
   } else {
     throw std::runtime_error("int8 rows: " + std::to_string(cols) + " columns exceed the quantizer's " + std::to_string(group * half_warps * max_passes));
   }
@@ -320,31 +298,23 @@ void quantize_to(Load load, std::int8_t* codes, float* scale, int rows, int cols
   if (cols % group != 0) throw std::runtime_error("int8 rows: " + std::to_string(cols) + " columns are not a multiple of " + std::to_string(group));
   if (rows == 0) return;
   const int n_groups = cols / group;
-  const bool stream_store = (std::size_t(rows) * std::size_t(cols) * 3ull) > kernels::device_l2_bytes();
-  const bool pdl_on = kernels::device_supports_pdl();
   if constexpr (std::is_same_v<Load, Activations<Input::plain>>) {
     if (n_groups == 21 && !is_stochastic) {
-      kernels::dispatch_bool(stream_store, [&](auto stream_tag) {
-        constexpr bool kS = decltype(stream_tag)::value;
-        CUDA_CHECK(kernels::pdl_launch(quantize_rows_pair_g21<kS>, dim3(div_up(rows, 2)), dim3(warps * 32), 0,
-                                       stream, pdl_on, load.x, rows, codes, scale, cols));
-      });
+      quantize_rows_pair_g21<<<div_up(rows, 2), warps * 32, 0, stream>>>(load.x, rows, codes, scale, cols);
+      CUDA_CHECK(cudaGetLastError());
       return;
     }
   }
   auto run_fixed = [&]<int P, int W>() {
-    kernels::dispatch_bool(stream_store, [&](auto stream_tag) {
-      constexpr bool kS = decltype(stream_tag)::value;
-      if constexpr (AllowStochastic) {
-        if (is_stochastic) {
-          CUDA_CHECK(kernels::pdl_launch(quantize_rows<P, W, true, kS, Load>, dim3(rows), dim3(W * 32), 0, stream,
-                                         pdl_on, load, codes, scale, cols, seed));
-          return;
-        }
+    if constexpr (AllowStochastic) {
+      if (is_stochastic) {
+        quantize_rows<P, W, true><<<rows, W * 32, 0, stream>>>(load, codes, scale, cols, seed);
+        CUDA_CHECK(cudaGetLastError());
+        return;
       }
-      CUDA_CHECK(kernels::pdl_launch(quantize_rows<P, W, false, kS, Load>, dim3(rows), dim3(W * 32), 0, stream, pdl_on,
-                                     load, codes, scale, cols, seed));
-    });
+    }
+    quantize_rows<P, W, false><<<rows, W * 32, 0, stream>>>(load, codes, scale, cols, seed);
+    CUDA_CHECK(cudaGetLastError());
   };
   if (n_groups == 6) { run_fixed.template operator()<1, 3>(); return; }
   if (n_groups == 8) { run_fixed.template operator()<1, 4>(); return; }
@@ -353,8 +323,7 @@ void quantize_to(Load load, std::int8_t* codes, float* scale, int rows, int cols
   if (n_groups == 16) { run_fixed.template operator()<1, 8>(); return; }
   if (n_groups == 30 || n_groups == 32) { run_fixed.template operator()<2, 8>(); return; }
   if (n_groups == 48) { run_fixed.template operator()<3, 8>(); return; }
-  launch_quantize_rows<1, AllowStochastic>(div_up(n_groups, half_warps), load, codes, scale, rows, cols, is_stochastic,
-                                           seed, stream_store, stream);
+  launch_quantize_rows<1, AllowStochastic>(div_up(n_groups, half_warps), load, codes, scale, rows, cols, is_stochastic, seed, stream);
 }
 
 __global__ void __launch_bounds__(warps * 32) dequantize_rows(const std::int8_t* codes, const float* scale, float* out, int cols) {
@@ -451,7 +420,6 @@ __device__ __forceinline__ void unpack_u4_to_f16(uint4 r0, uint4 r1, float (&dst
   }
 }
 
-template <bool StreamStore>
 __global__ void __launch_bounds__(norm_warps * 32, 4)
     quantize_norm_rows_pair_g21(NormArgs a, const __nv_bfloat16* x, int begin, int rows, std::int8_t* codes,
                                 float* scale, int cols) {
@@ -474,10 +442,8 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
   const std::size_t base0 = std::size_t(row0) * cols;
   const std::size_t base1 = std::size_t(row1) * cols;
 
-  constexpr l2::Evict kEv = StreamStore ? l2::Evict::first : l2::Evict::none;
-  const std::uint64_t pf = l2::policy<kEv>();
+  const std::uint64_t pf = l2::policy<l2::Evict::first>();
   const std::uint64_t pl = l2::policy<l2::Evict::last>();
-  kernels::pdl_wait();
   uint4 held0[3], held1[3];
   float sum0 = 0.f, sum1 = 0.f;
 #pragma unroll
@@ -485,7 +451,7 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
     const int g = warp + g0 * norm_warps;
     if (g >= n_groups) continue;
     const int c = g * group + 8 * lane;
-    held0[g0] = l2::ld_stream<kEv>(x + base0 + c, pf);
+    held0[g0] = l2::ld_stream<l2::Evict::first>(x + base0 + c, pf);
     const auto* hp0 = reinterpret_cast<const __nv_bfloat162*>(&held0[g0]);
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
@@ -494,7 +460,7 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
       sum0 = fmaf(hv.y, hv.y, sum0);
     }
     if (has1) {
-      held1[g0] = l2::ld_stream<kEv>(x + base1 + c, pf);
+      held1[g0] = l2::ld_stream<l2::Evict::first>(x + base1 + c, pf);
       const auto* hp1 = reinterpret_cast<const __nv_bfloat162*>(&held1[g0]);
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
@@ -593,10 +559,9 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
     smem.staged[warp * 32 + st_lane] = rem1[0];
     if (14 + warp < n_groups) smem.staged[(7 + warp) * 32 + st_lane] = rem1[1];
   }
-  if (!has1) kernels::pdl_launch_dependents();
-  store_q16<StreamStore>(va, inv_s0, codes + std::size_t(idx0) * cols + hw * group + 16 * t);
+  store_q16_cs(va, inv_s0, codes + std::size_t(idx0) * cols + hw * group + 16 * t);
   if (b_is_row0 && b_valid) {
-    store_q16<StreamStore>(vb, inv_s0, codes + std::size_t(idx0) * cols + (14 + hw) * group + 16 * t);
+    store_q16_cs(vb, inv_s0, codes + std::size_t(idx0) * cols + (14 + hw) * group + 16 * t);
   }
 
   if (has1) {
@@ -624,13 +589,12 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
     for (int w = 0; w < norm_warps; ++w) peak1 = fmaxf(peak1, warp_peak[w]);
     const float top1 = fmaxf(peak1, 1e-30f), inv_s1 = 127.f / top1;
     if (tid == 0) scale[idx1] = top1 / 127.f;
-    kernels::pdl_launch_dependents();
-    if (c_valid) store_q16<StreamStore>(va, inv_s1, codes + std::size_t(idx1) * cols + g1 * group + 16 * t);
-    if (!b_is_row0) store_q16<StreamStore>(vb, inv_s1, codes + std::size_t(idx1) * cols + (hw - 7) * group + 16 * t);
+    if (c_valid) store_q16_cs(va, inv_s1, codes + std::size_t(idx1) * cols + g1 * group + 16 * t);
+    if (!b_is_row0) store_q16_cs(vb, inv_s1, codes + std::size_t(idx1) * cols + (hw - 7) * group + 16 * t);
   }
 }
 
-template <int Passes, int StridedPasses, bool StreamStore>
+template <int Passes, int StridedPasses>
 __global__ void __launch_bounds__(norm_warps * 32, StridedPasses <= 3 ? 4 : 3)
     quantize_norm_rows_pair(NormArgs a, const __nv_bfloat16* x, int begin, int rows, std::int8_t* codes, float* scale,
                             int cols) {
@@ -653,10 +617,8 @@ __global__ void __launch_bounds__(norm_warps * 32, StridedPasses <= 3 ? 4 : 3)
   const int mod1 = norm::find_mod(a.ranges, a.count, a.row_mod, row1);
   const std::size_t base0 = std::size_t(row0) * cols;
   const std::size_t base1 = std::size_t(row1) * cols;
-  constexpr l2::Evict kEv = StreamStore ? l2::Evict::first : l2::Evict::none;
-  const std::uint64_t pol = l2::policy<kEv>();
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
 
-  kernels::pdl_wait();
   uint4 held0[StridedPasses], held1[StridedPasses];
   float sum0 = 0.f, sum1 = 0.f;
 #pragma unroll
@@ -664,7 +626,7 @@ __global__ void __launch_bounds__(norm_warps * 32, StridedPasses <= 3 ? 4 : 3)
     const int g = warp + g0 * norm_warps;
     if (g >= n_groups) continue;
     const int c = g * group + 8 * lane;
-    held0[g0] = l2::ld_stream<kEv>(x + base0 + c, pol);
+    held0[g0] = l2::ld_stream<l2::Evict::first>(x + base0 + c, pol);
     const auto* hp0 = reinterpret_cast<const __nv_bfloat162*>(&held0[g0]);
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
@@ -673,7 +635,7 @@ __global__ void __launch_bounds__(norm_warps * 32, StridedPasses <= 3 ? 4 : 3)
       sum0 = fmaf(hv.y, hv.y, sum0);
     }
     if (has1) {
-      held1[g0] = l2::ld_stream<kEv>(x + base1 + c, pol);
+      held1[g0] = l2::ld_stream<l2::Evict::first>(x + base1 + c, pol);
       const auto* hp1 = reinterpret_cast<const __nv_bfloat162*>(&held1[g0]);
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
@@ -735,7 +697,7 @@ __global__ void __launch_bounds__(norm_warps * 32, StridedPasses <= 3 ? 4 : 3)
   }
   __syncthreads();
 
-  auto finish_staged_row = [&](int out_idx, bool is_last) {
+  auto finish_staged_row = [&](int out_idx) {
     float v[Passes][16];
     float peak = 0.f;
 #pragma unroll
@@ -760,16 +722,15 @@ __global__ void __launch_bounds__(norm_warps * 32, StridedPasses <= 3 ? 4 : 3)
     for (int w = 0; w < norm_warps; ++w) peak = fmaxf(peak, warp_peak[w]);
     const float top = fmaxf(peak, 1e-30f), inv_scale = 127.f / top;
     if (tid == 0) scale[out_idx] = top / 127.f;
-    if (is_last) kernels::pdl_launch_dependents();
 #pragma unroll
     for (int p = 0; p < Passes; ++p) {
       const int g = hw + p * norm_half_warps;
       if (g >= n_groups) continue;
-      store_q16<StreamStore>(v[p], inv_scale, codes + std::size_t(out_idx) * cols + g * group + 16 * t);
+      store_q16_cs(v[p], inv_scale, codes + std::size_t(out_idx) * cols + g * group + 16 * t);
     }
   };
 
-  finish_staged_row(idx0, !has1);
+  finish_staged_row(idx0);
   if (has1) {
     __syncthreads();
 #pragma unroll
@@ -778,7 +739,7 @@ __global__ void __launch_bounds__(norm_warps * 32, StridedPasses <= 3 ? 4 : 3)
       if (g < n_groups) smem.staged[g * 32 + st_lane] = held1[g0];
     }
     __syncthreads();
-    finish_staged_row(idx1, true);
+    finish_staged_row(idx1);
   }
 }
 
@@ -801,7 +762,6 @@ __global__ void __launch_bounds__(norm_warps * 32, (Passes <= 2 && !HasResidual)
   const std::size_t base = std::size_t(row) * cols;
   const float *row_shift = a.shift + std::size_t(mod) * a.stride, *row_scale = a.scale + std::size_t(mod) * a.stride;
 
-  kernels::pdl_wait();
   uint4 held[Passes][2];
   float sum = 0.f;
   if constexpr (Passes <= 2) {
@@ -947,7 +907,6 @@ __global__ void __launch_bounds__(norm_warps * 32, (Passes <= 2 && !HasResidual)
   for (int w = 0; w < norm_warps; ++w) peak = fmaxf(peak, warp_peak[w]);
   const float top = fmaxf(peak, 1e-30f), inv_scale = 127.f / top;
   if (tid == 0) scale[index] = top / 127.f;
-  kernels::pdl_launch_dependents();
 #pragma unroll
   for (int p = 0; p < Passes; ++p) {
     const int g = hw + p * norm_half_warps;
@@ -962,52 +921,36 @@ __global__ void __launch_bounds__(norm_warps * 32, (Passes <= 2 && !HasResidual)
 
 template <int Passes, int StridedPasses>
 void launch_quantize_norm_exact(const NormArgs& a, bool has_residual, __nv_bfloat16* x, int begin, int rows,
-                                std::int8_t* codes, float* scale, int cols, bool stream_store, cudaStream_t stream) {
-  const bool pdl_on = kernels::device_supports_pdl();
+                                std::int8_t* codes, float* scale, int cols, cudaStream_t stream) {
   if (has_residual) {
-    CUDA_CHECK(kernels::pdl_launch(quantize_norm_rows<Passes, StridedPasses, true>, dim3(rows), dim3(norm_warps * 32),
-                                   0, stream, pdl_on, a, x, begin, rows, codes, scale, cols));
+    quantize_norm_rows<Passes, StridedPasses, true><<<rows, norm_warps * 32, 0, stream>>>(a, x, begin, rows, codes, scale, cols);
   } else if constexpr (Passes <= 2) {
-    if (stream_store) {
-      CUDA_CHECK(kernels::pdl_launch(quantize_norm_rows_pair<Passes, StridedPasses, true>, dim3(div_up(rows, 2)),
-                                     dim3(norm_warps * 32), 0, stream, pdl_on, a, x, begin, rows, codes, scale, cols));
-    } else {
-      CUDA_CHECK(kernels::pdl_launch(quantize_norm_rows_pair<Passes, StridedPasses, false>, dim3(div_up(rows, 2)),
-                                     dim3(norm_warps * 32), 0, stream, pdl_on, a, x, begin, rows, codes, scale, cols));
-    }
+    quantize_norm_rows_pair<Passes, StridedPasses><<<div_up(rows, 2), norm_warps * 32, 0, stream>>>(a, x, begin, rows, codes, scale, cols);
   } else {
-    CUDA_CHECK(kernels::pdl_launch(quantize_norm_rows<Passes, StridedPasses, false>, dim3(rows), dim3(norm_warps * 32),
-                                   0, stream, pdl_on, a, x, begin, rows, codes, scale, cols));
+    quantize_norm_rows<Passes, StridedPasses, false><<<rows, norm_warps * 32, 0, stream>>>(a, x, begin, rows, codes, scale, cols);
   }
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_quantize_norm(int n_groups, const NormArgs& a, bool has_residual, __nv_bfloat16* x, int begin, int rows,
                           std::int8_t* codes, float* scale, int cols, cudaStream_t stream) {
-  const bool stream_store =
-      (std::size_t(rows) * std::size_t(cols) * (has_residual ? 5ull : 3ull)) > kernels::device_l2_bytes();
-  const bool pdl_on = kernels::device_supports_pdl();
   if (n_groups <= norm_warps) {
-    launch_quantize_norm_exact<1, 1>(a, has_residual, x, begin, rows, codes, scale, cols, stream_store, stream);
+    launch_quantize_norm_exact<1, 1>(a, has_residual, x, begin, rows, codes, scale, cols, stream);
   } else if (n_groups <= norm_half_warps) {
-    launch_quantize_norm_exact<1, 2>(a, has_residual, x, begin, rows, codes, scale, cols, stream_store, stream);
+    launch_quantize_norm_exact<1, 2>(a, has_residual, x, begin, rows, codes, scale, cols, stream);
   } else if (n_groups <= norm_warps * 3) {
     if (!has_residual) {
-      if (stream_store) {
-        CUDA_CHECK(kernels::pdl_launch(quantize_norm_rows_pair_g21<true>, dim3(div_up(rows, 2)), dim3(norm_warps * 32),
-                                       0, stream, pdl_on, a, x, begin, rows, codes, scale, cols));
-      } else {
-        CUDA_CHECK(kernels::pdl_launch(quantize_norm_rows_pair_g21<false>, dim3(div_up(rows, 2)), dim3(norm_warps * 32),
-                                       0, stream, pdl_on, a, x, begin, rows, codes, scale, cols));
-      }
+      quantize_norm_rows_pair_g21<<<div_up(rows, 2), norm_warps * 32, 0, stream>>>(a, x, begin, rows, codes, scale, cols);
+      CUDA_CHECK(cudaGetLastError());
     } else {
-      launch_quantize_norm_exact<2, 3>(a, has_residual, x, begin, rows, codes, scale, cols, stream_store, stream);
+      launch_quantize_norm_exact<2, 3>(a, has_residual, x, begin, rows, codes, scale, cols, stream);
     }
   } else if (n_groups <= norm_half_warps * 2) {
-    launch_quantize_norm_exact<2, 4>(a, has_residual, x, begin, rows, codes, scale, cols, stream_store, stream);
+    launch_quantize_norm_exact<2, 4>(a, has_residual, x, begin, rows, codes, scale, cols, stream);
   } else if (n_groups <= norm_half_warps * 3) {
-    launch_quantize_norm_exact<3, 1>(a, has_residual, x, begin, rows, codes, scale, cols, stream_store, stream);
+    launch_quantize_norm_exact<3, 1>(a, has_residual, x, begin, rows, codes, scale, cols, stream);
   } else if (n_groups <= norm_half_warps * 4) {
-    launch_quantize_norm_exact<4, 1>(a, has_residual, x, begin, rows, codes, scale, cols, stream_store, stream);
+    launch_quantize_norm_exact<4, 1>(a, has_residual, x, begin, rows, codes, scale, cols, stream);
   } else {
     throw std::runtime_error("int8 quantize_norm: " + std::to_string(cols) + " columns exceed its " + std::to_string(group * norm_half_warps * max_norm_passes));
   }
@@ -1199,7 +1142,6 @@ dual_swiglu_kernel(int m, int h, int k,
   DualSwiGLU::IteratorB iter_b(params_b, const_cast<std::int8_t*>(ptr_b), cutlass::MatrixCoord(k, 2 * h), tid,
                                cutlass::MatrixCoord(0, bn * 128));
 
-  kernels::pdl_wait();
   DualSwiGLU::Mma mma(smem.main_loop, tid, warp, lane);
   DualSwiGLU::Mma::FragmentC accum;
   accum.clear();
@@ -1244,7 +1186,6 @@ dual_swiglu_kernel(int m, int h, int k,
                                                               float(d[3]) * xs1 * ws1[ni] + b1[ni]};
     }
     __syncthreads();
-    if (mi == 3) kernels::pdl_launch_dependents();
 #pragma unroll
     for (int w = 0; w < 2; ++w) {
       const int r_loc = w * 16 + row_in_step;
@@ -1296,7 +1237,7 @@ struct DirectGemm {
   static_assert(sizeof(EpiStorage) <= sizeof(typename Mma::SharedStorage));
 };
 
-template <bool IsGate, int SwizzleN, bool StreamStore>
+template <bool IsGate, int SwizzleN>
 __global__ void __launch_bounds__(256, 1)
 direct_gemm_kernel(int m, int n, int k,
                    const std::int8_t* __restrict__ a, const float* __restrict__ x_scale,
@@ -1322,7 +1263,6 @@ direct_gemm_kernel(int m, int n, int k,
   DirectGemm::IteratorB iter_b(params_b, const_cast<std::int8_t*>(w), cutlass::MatrixCoord(k, n), tid,
                                cutlass::MatrixCoord(0, bn * 256));
 
-  kernels::pdl_wait();
   DirectGemm::Mma mma(smem.main_loop, tid, warp, lane);
   DirectGemm::Mma::FragmentC accum;
   accum.clear();
@@ -1353,8 +1293,7 @@ direct_gemm_kernel(int m, int n, int k,
   }
 
   const std::int32_t* acc = reinterpret_cast<const std::int32_t*>(accum.data());
-  constexpr l2::Evict kEv = StreamStore ? l2::Evict::first : l2::Evict::none;
-  const std::uint64_t pol = l2::policy<kEv>();
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
   const int c_glob = bn * 256 + lane * 8;
 #pragma unroll
   for (int mi = 0; mi < 4; ++mi) {
@@ -1374,7 +1313,6 @@ direct_gemm_kernel(int m, int n, int k,
           __fadd_rn(__fmul_rn(__fmul_rn(float(d[3]), xs1), ws1[ni]), b1[ni]));
     }
     __syncthreads();
-    if (mi == 3) kernels::pdl_launch_dependents();
 #pragma unroll
     for (int step = 0; step < 4; ++step) {
       const int r_loc = warp + step * 8;
@@ -1383,19 +1321,15 @@ direct_gemm_kernel(int m, int n, int k,
       if (r_glob < m && c_glob < n) {
         const uint4 vo = *reinterpret_cast<const uint4*>(&smem.epi.bf16[r_loc][lane * 8]);
         if constexpr (!IsGate) {
-          __nv_bfloat16* y_ptr = y + std::size_t(r_glob) * n + c_glob;
-          if constexpr (StreamStore) {
-            l2::store_f32x4_cs(reinterpret_cast<float*>(y_ptr), *reinterpret_cast<const float4*>(&vo));
-          } else {
-            *reinterpret_cast<uint4*>(y_ptr) = vo;
-          }
+          l2::store_f32x4_cs(reinterpret_cast<float*>(y + std::size_t(r_glob) * n + c_glob),
+                             *reinterpret_cast<const float4*>(&vo));
         } else {
           const int h_row = gate.begin + r_glob;
           int mod = 0;
           if (lane == 0) mod = norm::find_mod(gate.ranges, gate.count, gate.row_mod, h_row);
           mod = __shfl_sync(all_lanes, mod, 0);
           __nv_bfloat16* h_ptr = gate.h + std::size_t(h_row) * n + c_glob;
-          const uint4 h_raw = l2::ld_kv<kEv>(h_ptr, pol);
+          const uint4 h_raw = l2::ld_kv<l2::Evict::first>(h_ptr, pol);
           const float* g_ptr = gate.table + std::size_t(mod) * gate.stride + c_glob;
           const float4 g0 = __ldg(reinterpret_cast<const float4*>(g_ptr));
           const float4 g1 = __ldg(reinterpret_cast<const float4*>(g_ptr + 4));
@@ -1415,11 +1349,7 @@ direct_gemm_kernel(int m, int n, int k,
             const float2 y3 = __bfloat1622float2(yp[3]), h3 = __bfloat1622float2(hp[3]);
             op[3] = __floats2bfloat162_rn(fmaf(y3.x, g1.z, h3.x), fmaf(y3.y, g1.w, h3.y));
           }
-          if constexpr (StreamStore) {
-            l2::store_f32x4_cs(reinterpret_cast<float*>(h_ptr), *reinterpret_cast<const float4*>(&out_u));
-          } else {
-            *reinterpret_cast<uint4*>(h_ptr) = out_u;
-          }
+          l2::store_f32x4_cs(reinterpret_cast<float*>(h_ptr), *reinterpret_cast<const float4*>(&out_u));
         }
       }
     }
@@ -1495,7 +1425,6 @@ dual_swiglu_quant_kernel(int m, int h, int k,
   __nv_bfloat16* sx0_cta = sx0_slots + std::size_t(blockIdx.x) * (128 * 128);
   const std::uint64_t pl = l2::policy<l2::Evict::last>();
   const std::uint64_t pf = l2::policy<l2::Evict::first>();
-  kernels::pdl_wait();
 
 #pragma unroll 1
   for (int tile_id = int(blockIdx.x); tile_id < total_tiles; tile_id += int(gridDim.x)) {
@@ -1579,12 +1508,9 @@ dual_swiglu_quant_kernel(int m, int h, int k,
               *reinterpret_cast<uint4*>(&smem.epi.sX1[r_tile * 128 + col_vec]) = vo;
             }
             if constexpr (EmitAct) {
-              __nv_bfloat16* act_dst = act_out + std::size_t(r_glob) * h + tg * 256 + sub * 128 + col_vec;
-              if constexpr (StreamStore) {
-                l2::store_f32x4_cs(reinterpret_cast<float*>(act_dst), *reinterpret_cast<const float4*>(&vo));
-              } else {
-                *reinterpret_cast<uint4*>(act_dst) = vo;
-              }
+              l2::store_f32x4_cs(
+                  reinterpret_cast<float*>(act_out + std::size_t(r_glob) * h + tg * 256 + sub * 128 + col_vec),
+                  *reinterpret_cast<const float4*>(&vo));
             }
           }
           __syncthreads();
@@ -1592,7 +1518,6 @@ dual_swiglu_quant_kernel(int m, int h, int k,
       }
     }
 
-    if (tile_id + int(gridDim.x) >= total_tiles) kernels::pdl_launch_dependents();
 #pragma unroll 1
     for (int ri = 0; ri < 8; ++ri) {
       const int r_tile = ri * 16 + hw;
@@ -1640,11 +1565,9 @@ finalize_swiglu_quant_kernel(int rows, int h, std::int8_t* __restrict__ codes, f
   const int row = int(blockIdx.x);
   if (row >= rows) return;
   const int tid = int(threadIdx.x);
-  kernels::pdl_wait();
   const float r_peak = __uint_as_float(row_peak_u32[row]);
   const float top = fmaxf(r_peak, 1e-30f);
   if (tid == 0) scale[row] = top / 127.f;
-  kernels::pdl_launch_dependents();
   if (!(r_peak > 0.f)) return;
   const float inv_r = 1.f / r_peak;
   const int n_groups = h >> 8;
@@ -1744,26 +1667,17 @@ void launch_direct_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, const
                         cudaStream_t stream) {
   const int m = x.rows, n = w.rows, k = w.cols;
   constexpr std::size_t smem_bytes = sizeof(DirectGemm::SharedStorage);
-  const std::size_t working_bytes = std::size_t(m) * std::size_t(k) + std::size_t(n) * std::size_t(k) +
-                                    std::size_t(m) * std::size_t(n) * sizeof(__nv_bfloat16) * (IsGate ? 2ull : 1ull);
-  const bool stream_store = working_bytes > kernels::device_l2_bytes();
-  const bool pdl_on = kernels::device_supports_pdl();
-  auto run = [&]<int Swz, bool StreamS>() {
-    kernels::configure_smem<direct_gemm_kernel<IsGate, Swz, StreamS>>(int(smem_bytes));
+  auto run = [&]<int Swz>() {
+    kernels::configure_smem<direct_gemm_kernel<IsGate, Swz>>(int(smem_bytes));
     cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<Swz> swizzle;
     const cutlass::gemm::GemmCoord grid_shape = swizzle.get_tiled_shape({m, n, k}, {128, 256, 64}, 1);
-    CUDA_CHECK(kernels::pdl_launch(direct_gemm_kernel<IsGate, Swz, StreamS>, swizzle.get_grid_shape(grid_shape),
-                                   dim3(256), smem_bytes, stream, pdl_on, m, n, k,
-                                   static_cast<const std::int8_t*>(x.codes), x.scale,
-                                   static_cast<const std::int8_t*>(w.codes), w.scale, w.bias, y, gate,
-                                   swizzle.get_log_tile(grid_shape)));
+    direct_gemm_kernel<IsGate, Swz><<<swizzle.get_grid_shape(grid_shape), 256, smem_bytes, stream>>>(
+        m, n, k, static_cast<const std::int8_t*>(x.codes), x.scale, static_cast<const std::int8_t*>(w.codes), w.scale,
+        w.bias, y, gate, swizzle.get_log_tile(grid_shape));
+    CUDA_CHECK(cudaGetLastError());
   };
-  auto run_swz = [&]<int Swz>() {
-    if (stream_store) run.template operator()<Swz, true>();
-    else run.template operator()<Swz, false>();
-  };
-  if (small_l2 && m >= 4096) run_swz.template operator()<4>();
-  else run_swz.template operator()<8>();
+  if (small_l2 && m >= 8192) run.template operator()<4>();
+  else run.template operator()<8>();
 }
 
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
@@ -1773,12 +1687,9 @@ void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t st
     int8_sm75::multiply(x, w, y, stream);
     return;
   }
-  const bool small_l2 = kernels::device_l2_bytes() < (32ull << 20);
-  const bool direct_ok = (w.rows >= 16384) && (w.rows % 8 == 0) && (w.cols % 16 == 0) &&
-                         kernels::is_aligned16(x.codes) && kernels::is_aligned16(w.codes) &&
-                         kernels::is_aligned16(y) && (reinterpret_cast<std::uintptr_t>(w.scale) % 8 == 0) &&
-                         (!w.bias || (reinterpret_cast<std::uintptr_t>(w.bias) % 4 == 0));
-  if (direct_ok) {
+  const bool small_l2 = device_l2_bytes() < (32ull << 20);
+  if (w.rows >= 16384 && (w.rows % 8 == 0) && (w.cols % 16 == 0) &&
+      (reinterpret_cast<std::uintptr_t>(y) % 16 == 0)) {
     launch_direct_gemm<false>(x, w, y, Gate{}, small_l2, stream);
     return;
   }
@@ -1799,7 +1710,7 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
   }
   const int m = x.rows, n = w.rows, k = w.cols;
   if (k % 16 == 0) {
-    launch_direct_gemm<true>(x, w, nullptr, gate, kernels::device_l2_bytes() < (32ull << 20), stream);
+    launch_direct_gemm<true>(x, w, nullptr, gate, device_l2_bytes() < (32ull << 20), stream);
     return;
   }
   using Epilogue = GemmGate::Epilogue;
@@ -1830,15 +1741,14 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
   }
   const int m = x.rows, h = w.rows / 2, k = w.cols;
   constexpr std::size_t smem_bytes = sizeof(DualSwiGLU::SharedStorage);
-  const bool pdl_on = kernels::device_supports_pdl();
+  kernels::configure_smem<dual_swiglu_kernel>(int(smem_bytes));
   DualSwiGLU::Swizzle swizzle;
   const cutlass::gemm::GemmCoord grid_shape = swizzle.get_tiled_shape({m, h, k}, {128, 128, 64}, 1);
   const dim3 grid = swizzle.get_grid_shape(grid_shape);
   const int log_tile = swizzle.get_log_tile(grid_shape);
-  kernels::configure_smem<dual_swiglu_kernel>(int(smem_bytes));
-  CUDA_CHECK(kernels::pdl_launch(dual_swiglu_kernel, grid, dim3(256), smem_bytes, stream, pdl_on, m, h, k,
-                                 static_cast<const std::int8_t*>(x.codes), x.scale,
-                                 static_cast<const std::int8_t*>(w.codes), w.scale, w.bias, y, log_tile));
+  dual_swiglu_kernel<<<grid, 256, smem_bytes, stream>>>(m, h, k, static_cast<const std::int8_t*>(x.codes), x.scale,
+                                                        static_cast<const std::int8_t*>(w.codes), w.scale, w.bias, y, log_tile);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 std::size_t swiglu_quant_scratch_bytes(int rows, int h) {
@@ -1867,15 +1777,13 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_
   constexpr std::size_t smem_bytes = sizeof(DualSwiGLUQuant::SharedStorage);
   const int total_tiles = ((m + 127) >> 7) * (h >> 8);
   const int grid = std::min(total_tiles, std::min(kernels::device_sm_count(), DualSwiGLUQuant::max_persistent_ctas));
-  const bool small_l2 = kernels::device_l2_bytes() < (32ull << 20);
-  const bool stream_store = (std::size_t(m) * h * 2ull) > kernels::device_l2_bytes();
-  const bool pdl_on = kernels::device_supports_pdl();
+  const bool small_l2 = device_l2_bytes() < (32ull << 20);
+  const bool stream_store = (std::size_t(m) * h * 2ull) > device_l2_bytes();
   auto launch = [&]<bool EmitA, bool StreamS>() {
     kernels::configure_smem<dual_swiglu_quant_kernel<EmitA, StreamS>>(int(smem_bytes));
-    CUDA_CHECK(kernels::pdl_launch(dual_swiglu_quant_kernel<EmitA, StreamS>, dim3(grid), dim3(256), smem_bytes, stream,
-                                   pdl_on, m, h, k, static_cast<const std::int8_t*>(x.codes), x.scale,
-                                   static_cast<const std::int8_t*>(w.codes), w.scale, w.bias, out.codes, row_peak_u32,
-                                   group_peak, sx0_slots, act_out, small_l2));
+    dual_swiglu_quant_kernel<EmitA, StreamS><<<grid, 256, smem_bytes, stream>>>(
+        m, h, k, static_cast<const std::int8_t*>(x.codes), x.scale, static_cast<const std::int8_t*>(w.codes),
+        w.scale, w.bias, out.codes, row_peak_u32, group_peak, sx0_slots, act_out, small_l2);
   };
   auto run_s = [&]<bool EmitA>() {
     if (stream_store) launch.template operator()<EmitA, true>();
@@ -1883,8 +1791,9 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_
   };
   if (act_out) run_s.template operator()<true>();
   else run_s.template operator()<false>();
-  CUDA_CHECK(kernels::pdl_launch(finalize_swiglu_quant_kernel, dim3(m), dim3(256), 0, stream, pdl_on, m, h, out.codes,
-                                 out.scale, row_peak_u32, group_peak));
+  CUDA_CHECK(cudaGetLastError());
+  finalize_swiglu_quant_kernel<<<m, 256, 0, stream>>>(m, h, out.codes, out.scale, row_peak_u32, group_peak);
+  CUDA_CHECK(cudaGetLastError());
   return out.view();
 }
 
