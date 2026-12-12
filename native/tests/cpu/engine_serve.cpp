@@ -18,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <mutex>
 #include <set>
@@ -970,7 +971,10 @@ void test_video_job_failure_logging() {
       backend.work_dir = tmp.dir / ("work_" + log_fmt);
       backend.log_format = log_fmt;
       backend.initially_ready = true;
-      backend.render = [](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
+      std::promise<void> render_invoked;
+      auto render_future = render_invoked.get_future();
+      backend.render = [&render_invoked](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
+        render_invoked.set_value();
         throw std::runtime_error("boom_gpu_oom");
       };
       cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
@@ -979,17 +983,12 @@ void test_video_job_failure_logging() {
       const auto post = c.Post("/v1/videos", R"({"prompt":"boom"})", "application/json");
       require(post && post->status == 202, "enqueue failing video job");
       const std::string vid = nlohmann::json::parse(post->body).at("id").get<std::string>();
-      bool failed = false;
-      for (int i = 0; i < 200; ++i) {
-        const auto get = c.Get("/v1/videos/" + vid);
-        if (get && get->status == 200 && nlohmann::json::parse(get->body).at("status") == "failed") {
-          failed = true;
-          break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-      }
+      require(render_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+              "failing video job invoked render callback");
+      const auto sse = c.Get("/v1/videos/" + vid + "/events");
       server.stop();
-      require(failed, "failing video job reached failed status");
+      require(sse && sse->status == 200 && sse->body.find("event: failed") != std::string::npos,
+              "failing video job reached failed status");
     } catch (...) {
       std::fflush(stderr);
       fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
