@@ -21,7 +21,7 @@ Classify **strictly by touched paths — NEVER by PR label** ("bug fix" / "refac
 ## The Four Mandatory Gates (Gates 0–3)
 
 ### Gate 0 — Worth Carrying? & Model-Agnostic Boundary
-**Decide FIRST whether we even want this PR (roadmap fit, scope, real value) BEFORE building, GPU testing, or scoring — if No or uncertain, stop immediately and escalate/close rather than wasting compute on a full review.**
+**Decide FIRST whether we even want this PR (roadmap fit, scope, real value) BEFORE building, GPU testing, or scoring — if No or uncertain, stop immediately and escalate/close rather than wasting compute on a full review. If Yes and the PR is Visual/Model/Audio/Kernel, immediately verify (or request from the contributor) canonical renders + Before/After proof per the Canonical Visual Gate before moving into deep review.**
 - **Worth Carrying?:** Auto-close (`REJECT / CLOSE`) obvious junk, one-off personal scripts, untestable legacy GPUs (e.g. Volta `sm_70`), GPL/LGPL violations, or duplicate knobs. Escalate borderline roadmap calls early to Francesco (Outcome 4).
 - **Model-Agnostic Placement:** Enforce **[CONTRIBUTING.md Step 1](../../CONTRIBUTING.md#step-1--scope--model-agnostic-placement)** verbatim.
 
