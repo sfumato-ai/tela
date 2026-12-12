@@ -55,12 +55,136 @@ bool has_tool(const char* name) {
   }
 }
 
+fs::path make_stub_tool(const fs::path& path, bool executable = true) {
+  check::write_text(path, "#!/bin/sh\necho stub\n");
+  if constexpr (!os::k_is_windows) {
+    std::error_code ec;
+    const fs::perms p = executable ? (fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec)
+                                   : (fs::perms::owner_read | fs::perms::owner_write);
+    fs::permissions(path, p, fs::perm_options::replace, ec);
+  }
+  return path;
+}
+
+void test_media_tool_resolver(const fs::path& dir) {
+  const fs::path root = dir / "resolver";
+  const fs::path override_dir = root / "override";
+  const fs::path path_dir = root / (os::k_is_windows ? "path_bin" : "path;semi");
+  const fs::path home_dir = root / "home";
+  const fs::path local_bin = home_dir / ".local" / "bin";
+  const fs::path cwd_dir = root / "cwd";
+  fs::create_directories(override_dir);
+  fs::create_directories(path_dir);
+  fs::create_directories(local_bin);
+  fs::create_directories(cwd_dir / ".local" / "bin");
+
+  const std::string ext = os::k_is_windows ? ".exe" : "";
+  const fs::path ov_ff = make_stub_tool(override_dir / ("custom_ffmpeg" + ext));
+  const fs::path ov_fp = make_stub_tool(override_dir / ("custom_ffprobe" + ext));
+  const fs::path path_ff = make_stub_tool(path_dir / ("ffmpeg" + ext));
+  const fs::path path_fp = make_stub_tool(path_dir / ("ffprobe" + ext));
+  const fs::path local_ff = make_stub_tool(local_bin / ("ffmpeg" + ext));
+  make_stub_tool(cwd_dir / ("ffmpeg" + ext));
+  make_stub_tool(cwd_dir / ".local" / "bin" / ("ffmpeg" + ext));
+
+  {
+    check::EnvGuard g_ff("TELA_FFMPEG", parse::utf8_from_path(ov_ff));
+    check::EnvGuard g_fp("TELA_FFPROBE", parse::utf8_from_path(ov_fp));
+    check::EnvGuard g_path("PATH", parse::utf8_from_path(path_dir));
+    check::EnvGuard g_home("HOME", parse::utf8_from_path(home_dir));
+    check::require(engine::find_media_tool("ffmpeg") == parse::utf8_from_path(ov_ff), "TELA_FFMPEG wins over PATH");
+    check::require(engine::require_media_tool("ffmpeg", "unit") == parse::utf8_from_path(ov_ff), "require returns TELA_FFMPEG");
+    check::require(engine::find_media_tool("ffprobe") == parse::utf8_from_path(ov_fp), "TELA_FFPROBE wins over PATH");
+    check::require(engine::require_media_tool("ffprobe", "unit") == parse::utf8_from_path(ov_fp), "require returns TELA_FFPROBE");
+  }
+
+  {
+    check::EnvGuard g_path("PATH", parse::utf8_from_path(path_dir));
+    check::EnvGuard g_home("HOME", parse::utf8_from_path(home_dir));
+    const fs::path missing = root / "does_not_exist";
+    check::EnvGuard g_ff("TELA_FFMPEG", parse::utf8_from_path(missing));
+    check::require(!engine::find_media_tool("ffmpeg").has_value(), "invalid TELA_FFMPEG returns nullopt without PATH fallback");
+    const std::string err = check::error_of([] { (void)engine::require_media_tool("ffmpeg", "out.mp4"); });
+    check::require(err.find("TELA_FFMPEG") != std::string::npos && err.find("not an executable") != std::string::npos,
+                   "invalid TELA_FFMPEG throws loudly: " + err);
+
+    os::set_env("TELA_FFMPEG", parse::utf8_from_path(override_dir).c_str());
+    check::require(!engine::find_media_tool("ffmpeg").has_value(), "directory TELA_FFMPEG rejected");
+    check::require(!check::error_of([] { (void)engine::require_media_tool("ffmpeg", "out.mp4"); }).empty(),
+                   "directory TELA_FFMPEG throws");
+
+    if constexpr (!os::k_is_windows) {
+      const fs::path non_exec = make_stub_tool(override_dir / "non_exec_ffmpeg", false);
+      os::set_env("TELA_FFMPEG", parse::utf8_from_path(non_exec).c_str());
+      check::require(!engine::find_media_tool("ffmpeg").has_value(), "non-executable TELA_FFMPEG rejected");
+      check::require(check::error_of([] { (void)engine::require_media_tool("ffmpeg", "out.mp4"); }).find("TELA_FFMPEG") !=
+                         std::string::npos,
+                     "non-executable TELA_FFMPEG throws");
+    }
+
+    check::EnvGuard g_fp("TELA_FFPROBE", parse::utf8_from_path(missing));
+    check::require(!engine::find_media_tool("ffprobe").has_value(), "invalid TELA_FFPROBE returns nullopt");
+    check::require(check::error_of([] { (void)engine::require_media_tool("ffprobe", "probe"); }).find("TELA_FFPROBE") !=
+                       std::string::npos,
+                   "invalid TELA_FFPROBE throws");
+  }
+
+  {
+    check::EnvGuard g_ff("TELA_FFMPEG");
+    check::EnvGuard g_fp("TELA_FFPROBE");
+    check::EnvGuard g_home("HOME", parse::utf8_from_path(home_dir));
+    check::EnvGuard g_path("PATH", parse::utf8_from_path(path_dir));
+    check::require(engine::find_media_tool("ffmpeg") == parse::utf8_from_path(path_ff),
+                   "single-entry PATH lookup works (POSIX ';' / Windows ':')");
+    check::require(engine::find_media_tool("ffprobe") == parse::utf8_from_path(path_fp), "single-entry PATH finds ffprobe");
+
+    const char sep = os::k_is_windows ? ';' : ':';
+    const std::string padded = std::string(2, sep) + parse::utf8_from_path(path_dir) + sep;
+    os::set_env("PATH", padded.c_str());
+    check::require(engine::find_media_tool("ffmpeg") == parse::utf8_from_path(path_ff), "empty PATH segments skipped");
+
+    if constexpr (os::k_is_windows) {
+      const std::string quoted = "\"" + parse::utf8_from_path(path_dir) + "\"";
+      os::set_env("PATH", quoted.c_str());
+      check::require(engine::find_media_tool("ffmpeg") == parse::utf8_from_path(path_ff), "quoted Windows PATH entry works");
+      make_stub_tool(path_dir / "ffmpeg");
+      check::require(engine::find_media_tool("ffmpeg") == parse::utf8_from_path(path_ff), "Windows prefers .exe over bare name");
+    } else {
+      os::unset_env("PATH");
+      check::require(engine::find_media_tool("ffmpeg") == parse::utf8_from_path(local_ff),
+                     "POSIX falls back to ~/.local/bin when PATH is empty");
+    }
+  }
+
+  {
+    const fs::path prev_cwd = fs::current_path();
+    struct CwdGuard {
+      fs::path prev;
+      ~CwdGuard() noexcept { std::error_code ec; fs::current_path(prev, ec); }
+    } cwd_guard{prev_cwd};
+    fs::current_path(cwd_dir);
+
+    check::EnvGuard g_ff("TELA_FFMPEG");
+    check::EnvGuard g_fp("TELA_FFPROBE");
+    check::EnvGuard g_path("PATH");
+    check::EnvGuard g_home("HOME");
+    check::EnvGuard g_up("USERPROFILE");
+    check::require(!engine::find_media_tool("ffmpeg").has_value(),
+                   "empty PATH and unset HOME must never match ./ffmpeg or ./.local/bin/ffmpeg in CWD");
+    const std::string err = check::error_of([] { (void)engine::require_media_tool("ffmpeg", "-o clip.mp4"); });
+    check::require(err.find("ffmpeg") != std::string::npos && err.find("TELA_FFMPEG") != std::string::npos,
+                   "missing ffmpeg error mentions ffmpeg and TELA_FFMPEG: " + err);
+  }
+}
+
 }  // namespace
 
 int main() {
   return check::run("engine_media", [] {
     check::ScratchDir scratch("media");
     const fs::path& dir = scratch.dir;
+
+    test_media_tool_resolver(dir);
 
     {
       const engine::VideoEncodeOptions def{};

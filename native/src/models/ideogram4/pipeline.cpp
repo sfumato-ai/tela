@@ -539,7 +539,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
       dit_.evaluate_step(s, z_dev, v_dev, cuda_graph_, stream);
       kernels::euler_step_f32(z_dev, v_dev, step_deltas[static_cast<std::size_t>(s)], z_elems, stream);
       step_done.record(stream);
-      step_done.sync();
+      gpu::sync_diagnostic(step_done);
       const double ms = elapsed_ms(t_s0);
       res.step_ms.push_back(ms);
       sample_peak();

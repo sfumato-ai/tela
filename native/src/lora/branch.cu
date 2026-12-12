@@ -168,9 +168,10 @@ lora_down_multi_kernel(DownArgs args) {
 #pragma unroll
   for (int ni = 0; ni < kN8; ++ni) acc[ni][0] = acc[ni][1] = acc[ni][2] = acc[ni][3] = 0.f;
 
+  if (num_k > 0) load_a_stage(0, 0);
+  kernels::pdl_wait();
   if (num_k > 0) {
     load_x_stage(0, 0);
-    load_a_stage(0, 0);
     cp_async_commit();
     cp_async_wait<0>();
     __syncthreads();

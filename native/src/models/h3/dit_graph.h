@@ -54,6 +54,8 @@ struct GraphKey {
   std::size_t attn_ws_bytes = 0;
   std::uintptr_t rope_ptr = 0;
   std::uintptr_t plan_state_ptr = 0;
+  std::uintptr_t plan_scratch_ptr = 0;
+  std::uintptr_t ref_branch_scratch_ptr = 0;
   std::uintptr_t step_curve_ptr = 0;
   std::uintptr_t step_ranges_ptr = 0;
   std::uintptr_t step_row_mod_ptr = 0;
@@ -69,6 +71,7 @@ struct GraphPerfSnapshot {
   perf::Fusion attn_gate;
   perf::Fusion swiglu_quant;
   perf::Fusion mlp_gate;
+  std::size_t pdl_launches = 0;
 };
 
 using GraphEntry = GraphCacheEntry<GraphKey, GraphPerfSnapshot>;

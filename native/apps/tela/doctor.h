@@ -3,6 +3,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "engine/banner.h"
+#include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "gpu/profile.h"
@@ -72,17 +73,20 @@ struct DoctorReport {
   }
 };
 
-inline std::string probe_command_line(const char* cmd) {
-  std::FILE* fp = os::popen_cmd(cmd, "r");
-  if (!fp) return {};
-  char buf[256] = {};
-  std::string line;
-  if (std::fgets(buf, sizeof(buf), fp)) {
-    line = buf;
-    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+inline std::string probe_media_tool_version(std::string_view name) {
+  const std::optional<std::string> bin = engine::find_media_tool(name);
+  if (!bin) return {};
+  try {
+    os::Process proc({*bin, "-version"}, false, true, true);
+    const std::vector<std::uint8_t> out = proc.read_all(5000);
+    if (proc.finish(5000) != 0) return {};
+    std::string_view sv(reinterpret_cast<const char*>(out.data()), out.size());
+    if (const std::size_t nl = sv.find('\n'); nl != std::string_view::npos) sv = sv.substr(0, nl);
+    while (!sv.empty() && sv.back() == '\r') sv.remove_suffix(1);
+    return std::string(sv);
+  } catch (...) {
+    return {};
   }
-  while (std::fgets(buf, sizeof(buf), fp)) {}
-  return os::pclose_cmd(fp) == 0 ? line : std::string{};
 }
 
 inline bool is_dir_writable(const std::filesystem::path& dir) {
@@ -214,12 +218,13 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
   r.ram_total_bytes = budget.total_bytes, r.ram_avail_bytes = budget.avail_bytes;
   r.pin_free_bytes = budget.pin_free_bytes, r.allow_pin = budget.allow_pin;
   r.ram_budget_bytes = os::host_ram_budget_bytes();
-  for (const char* env_name : {"TELA_VRAM_BUDGET", "TELA_RAM_BUDGET", "TELA_SPILL_DIR", "TELA_PRELOAD_CODECS"}) {
+  for (const char* env_name :
+       {"TELA_VRAM_BUDGET", "TELA_RAM_BUDGET", "TELA_SPILL_DIR", "TELA_PRELOAD_CODECS", "TELA_FFMPEG", "TELA_FFPROBE"}) {
     if (const std::string val = os::env_var(env_name); !val.empty()) r.env_overrides.emplace(env_name, val);
   }
-  r.ffmpeg_version = probe_command_line("ffmpeg -version 2>&1");
+  r.ffmpeg_version = probe_media_tool_version("ffmpeg");
   r.ffmpeg_ok = !r.ffmpeg_version.empty();
-  r.ffprobe_ok = !probe_command_line("ffprobe -version 2>&1").empty();
+  r.ffprobe_ok = !probe_media_tool_version("ffprobe").empty();
   const fs::path exe_dir = os::executable_dir();
   r.preset_path = engine::find_default_preset(exe_dir);
   r.presets = engine::list_presets(exe_dir);

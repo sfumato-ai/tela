@@ -76,7 +76,6 @@ struct EncodeAct {
   __half* short_buf = nullptr;
   void* prep = nullptr;
   float* stats = nullptr;
-  float* moments = nullptr;
   nn::Tensor<__half> tile_in{};
   std::byte* chunk_in = nullptr;
   TileCoord* coords = nullptr;
@@ -141,7 +140,6 @@ EncodeAct carve_act(nn::Ctx& c, const EncodePlan& p, conv::Format f0) {
                     : nullptr;
 
   s.stats = static_cast<float*>(c.alloc_ws(conv::stats_bytes(s0, k_groups)).data);
-  s.moments = static_cast<float*>(c.alloc_ws(conv::moments_bytes(p.batch_max * p.d_chunk, k_groups)).data);
   s.tile_in = c.alloc<__half>(ab_rows, k_rgb_channels);
   s.chunk_in = static_cast<std::byte*>(
       c.alloc_ws(std::size_t(p.d_chunk) * p.height * p.width * k_rgb_channels * sizeof(__half)).data);
@@ -204,27 +202,19 @@ void blend_tile_x(const std::vector<__half>& prev, std::vector<__half>& cur, int
 
 void run_conv(const DevConv& dc, const __half* x, conv::Shape shape, const DevNorm* norm, conv::Pad pad, int stride_t,
               int stride_hw, const __half* residual, __half* y, const EncodeAct& act, cudaStream_t stream,
-              bool has_stats = false, bool emit_next_stats = false, bool use_fast_conv_path = false) {
+              bool use_fast_conv_path = false) {
   const bool is_int8 = dc.format == conv::Format::int8_rot;
   const bool needs_prep = norm != nullptr || is_int8 || pad.front > 0 || pad.top > 0 || pad.bottom > 0 ||
                           pad.left > 0 || pad.right > 0 || dc.w.c != shape.c;
   conv::Input in{.codes = x, .scale = nullptr, .shape = shape};
   if (needs_prep) {
-    if (norm != nullptr && !has_stats)
-      conv::stats(conv::Path::base, x, shape, k_groups, k_gn_eps, act.stats, stream);
+    if (norm != nullptr) conv::stats(conv::Path::base, x, shape, k_groups, k_gn_eps, act.stats, stream);
     in = conv::prepare(is_int8 ? conv::Path::fast : conv::Path::base, dc.format, x, shape,
                        norm ? act.stats : nullptr, norm ? norm->gamma : nullptr, norm ? norm->beta : nullptr,
                        k_groups, pad, dc.w.c, act.prep, stream);
   }
   conv::convolve(use_fast_conv_path ? conv::Path::fast : conv::Path::base, dc.format, in, dc.w, stride_t, stride_hw,
-                 residual, y, stream, emit_next_stats ? act.moments : nullptr, emit_next_stats ? k_groups : 0);
-  if (emit_next_stats) {
-    const int oz = (in.shape.d - dc.w.t) / stride_t + 1;
-    const int op = (in.shape.h - dc.w.r) / stride_hw + 1;
-    const int oq = (in.shape.w - dc.w.s) / stride_hw + 1;
-    conv::finalize_moments(act.moments, in.shape.n * oz, k_groups, op * oq * (dc.w.k / k_groups), k_gn_eps,
-                           act.stats, stream);
-  }
+                 residual, y, stream);
 }
 
 void stitch_chunk(const std::vector<std::vector<__half>>& raw_tiles, const EncodePlan& p, int ch, int d_lat_chunk,
@@ -377,8 +367,7 @@ struct Encoder::Impl {
     const conv::Pad pad_same{front, 1, 1, 1, 1}, pad_down{front, 0, 1, 0, 1}, pad_zero{};
     const bool use_int8_path = (precision == EncodePrecision::int8_levels01);
 
-    run_conv(dc[conv_in_idx], x_in, cur, nullptr, pad_same, 1, 1, nullptr, act.a.data, act, stream, false,
-             use_int8_path, use_int8_path);
+    run_conv(dc[conv_in_idx], x_in, cur, nullptr, pad_same, 1, 1, nullptr, act.a.data, act, stream, use_int8_path);
     cur.c = 128;
     if (taps) taps->push_back(capture_tap("conv_in", act.a.data, cur, stream));
 
@@ -386,19 +375,15 @@ struct Encoder::Impl {
     for (int lvl = 0; lvl < k_levels; ++lvl) {
       for (int blk = 0; blk < k_blocks; ++blk) {
         const int c1 = block_conv1[lvl][blk], c2 = block_conv2[lvl][blk], sc = block_short[lvl][blk];
-        run_conv(dc[c1], x, cur, &dn[block_norm1[lvl][blk]], pad_same, 1, 1, nullptr, h, act, stream, use_int8_path,
-                 use_int8_path, use_int8_path);
+        run_conv(dc[c1], x, cur, &dn[block_norm1[lvl][blk]], pad_same, 1, 1, nullptr, h, act, stream, use_int8_path);
         conv::Shape mid = cur;
         mid.c = dc[c1].w.k;
         const __half* residual = x;
         if (sc >= 0) {
-          run_conv(dc[sc], x, cur, nullptr, pad_zero, 1, 1, nullptr, act.short_buf, act, stream, false, false,
-                   use_int8_path);
+          run_conv(dc[sc], x, cur, nullptr, pad_zero, 1, 1, nullptr, act.short_buf, act, stream, use_int8_path);
           residual = act.short_buf;
         }
-        const bool c2_feeds_norm = use_int8_path && ((blk + 1 < k_blocks) || (down_conv[lvl] < 0));
-        run_conv(dc[c2], h, mid, &dn[block_norm2[lvl][blk]], pad_same, 1, 1, residual, x, act, stream, use_int8_path,
-                 c2_feeds_norm, use_int8_path);
+        run_conv(dc[c2], h, mid, &dn[block_norm2[lvl][blk]], pad_same, 1, 1, residual, x, act, stream, use_int8_path);
         cur = mid;
         if (taps)
           taps->push_back(capture_tap("down" + std::to_string(lvl) + ".block" + std::to_string(blk), x, cur, stream));
@@ -406,7 +391,7 @@ struct Encoder::Impl {
       if (down_conv[lvl] >= 0) {
         const int ds = down_conv[lvl], st = k_time_down[lvl], shw = k_space_down[lvl];
         run_conv(dc[ds], x, cur, nullptr, shw == 2 ? pad_down : conv::Pad{front, 0, 0, 0, 0}, st, shw, nullptr, h,
-                 act, stream, false, use_int8_path, use_int8_path);
+                 act, stream, use_int8_path);
         cur.d = (cur.d + front - dc[ds].w.t) / st + 1;
         cur.h = (cur.h + (shw == 2 ? 1 : 0) - dc[ds].w.r) / shw + 1;
         cur.w = (cur.w + (shw == 2 ? 1 : 0) - dc[ds].w.s) / shw + 1;
@@ -415,8 +400,7 @@ struct Encoder::Impl {
       }
     }
 
-    run_conv(dc[conv_out_idx], x, cur, &dn[norm_out_idx], pad_same, 1, 1, nullptr, h, act, stream, use_int8_path,
-             false);
+    run_conv(dc[conv_out_idx], x, cur, &dn[norm_out_idx], pad_same, 1, 1, nullptr, h, act, stream);
     cur.c = 48;
     if (taps) taps->push_back(capture_tap("conv_out", h, cur, stream));
     run_conv(dc[quant_conv_idx], h, cur, nullptr, pad_zero, 1, 1, nullptr, act.a.data, act, stream);

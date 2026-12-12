@@ -33,7 +33,7 @@ tela render \
 
 - [ ] Signed the [CLA](https://github.com/sfumato-ai/tela/blob/main/CLA.md) (or ready to sign on the CLA bot comment)
 - [ ] `python3 scripts/perf_lint.py --strict` passes (`0` issues)
-- [ ] `python3 scripts/style_scan.py . --strict` passes (`0` issues)
+- [ ] `python3 scripts/style_scan.py . --include-tests --strict` passes (`0` issues)
 - [ ] `python3 scripts/check_spills.py build --strict-hot` passes (`0` hot spills — required for `.cu`/`.cuh` changes)
 - [ ] `ctest --test-dir build -L cpu --output-on-failure` passes (+ relevant L0 GPU tests for CUDA changes)
 - [ ] Audited with [BIG_CHIEF_UNSLOP](https://github.com/sfumato-ai/tela/blob/main/docs/HOUSE/BIG_CHIEF_UNSLOP.md) against [docs/CODING_STYLE.md](https://github.com/sfumato-ai/tela/blob/main/docs/CODING_STYLE.md) (zero prose/stale comments, crisp zero-stutter names, zero dead wrappers, clean git tree)

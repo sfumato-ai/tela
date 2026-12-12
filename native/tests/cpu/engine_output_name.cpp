@@ -238,5 +238,22 @@ int main() {
       const std::uint64_t s = random_seed();
       check::require(s >= 1 && s <= 0xFFFFFFFFull, "random_seed clamped to 32-bit 1..4294967295");
     }
+
+    check::require(!output_needs_ffmpeg(fs::path("out.png")), ".png does not need ffmpeg");
+    check::require(!output_needs_ffmpeg(fs::path("out.PNG")), ".PNG does not need ffmpeg");
+    check::require(!output_needs_ffmpeg(fs::path("latent.safetensors")), ".safetensors does not need ffmpeg");
+    check::require(!output_needs_ffmpeg(fs::path("latent.SAFETENSORS")), ".SAFETENSORS does not need ffmpeg");
+    check::require(output_needs_ffmpeg(fs::path("out.mp4")), ".mp4 needs ffmpeg");
+    check::require(output_needs_ffmpeg(fs::path("out.mov")), ".mov needs ffmpeg");
+    check::require(output_needs_ffmpeg(fs::path("out.jpg")), ".jpg needs ffmpeg");
+    check::require(output_needs_ffmpeg(fs::path("out.jpeg")), ".jpeg needs ffmpeg");
+    check::require(output_needs_ffmpeg(fs::path("out.webp")), ".webp needs ffmpeg");
+    check::require(output_needs_ffmpeg(fs::path{}), "empty path needs ffmpeg");
+    check::require(!output_needs_ffmpeg(on::preview(on::Spec{{}, "", root / "ffchk"}, on::Fields{.frames = 1})),
+                   "default output with --frames 1 resolves to .png and does not need ffmpeg");
+    check::require(output_needs_ffmpeg(on::preview(on::Spec{{}, "", root / "ffchk"}, on::Fields{.frames = 22})),
+                   "default output with --frames 22 resolves to .mp4 and needs ffmpeg");
+    check::require(output_needs_ffmpeg(on::preview(on::Spec{{}, "shot_%counter%.jpg", root / "ffchk"}, on::Fields{.frames = 1})),
+                   "template with .jpg needs ffmpeg even for --frames 1");
   });
 }

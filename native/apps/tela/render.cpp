@@ -630,6 +630,11 @@ void run_clips(const RenderCli& cli) {
 
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
   const output_name::Spec out_spec{cli.output, eff_name, {}, is_batch, output_name::overwrite_enabled()};
+  const fs::path planned_out = output_name::preview(out_spec, output_name::Fields{.frames = est_frames});
+  if (output_needs_ffmpeg(planned_out))
+    engine::require_media_tool("ffmpeg", cli.output.empty()
+                                             ? "output " + parse::utf8_from_path(planned_out.filename())
+                                             : "-o " + parse::utf8_from_path(cli.output));
   const std::vector<std::string> refmods = collect_asset_values(cli.spec.options, "refmods");
 
   auto make_fields = [&](std::size_t idx, const engine::RenderMeta& meta, int w, int h, int frames) {
@@ -758,6 +763,7 @@ void run_shots(const RenderCli& cli) {
     throw std::runtime_error("--shots cannot be combined with --" + lkey);
   if (is_decode_disabled(cli.spec.options))
     throw std::runtime_error("--shots cannot be combined with --decode=off");
+  engine::require_media_tool("ffmpeg", "--shots");
   check_refs_exist(cli.refs);
   validate_local_media_inputs(cli.spec);
 

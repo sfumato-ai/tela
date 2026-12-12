@@ -248,8 +248,16 @@ void run_case(const Case& c, bool is_small, bool bench, const std::vector<std::p
       worst_mean = std::max(worst_mean, std::fabs(double(got[2 * i]) - o.mean[i]) * o.rstd[i]);
       worst_rstd = std::max(worst_rstd, std::fabs(double(got[2 * i + 1]) - o.rstd[i]) / o.rstd[i]);
     }
-    std::printf("  %-10s stats: worst mean error %.2e std, worst rstd error %.2e (bar %.0e)\n", c.name, worst_mean, worst_rstd, stats_bar);
+    test_gpu::DeviceBuf<float> again(conv::stats_bytes(c.x, groups) / sizeof(float));
+    again.fill_byte(0xFF);
+    conv::stats(path, d.x.ptr, c.x, groups, eps, again.ptr, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const std::vector<float> got_again = again.download(frames * groups * 2);
+    std::printf("  %-10s stats: worst mean error %.2e std, worst rstd error %.2e (bar %.0e)%s\n", c.name, worst_mean,
+                worst_rstd, stats_bar, got == got_again ? ", two launches byte-identical" : ", TWO LAUNCHES DIFFER");
     require(worst_mean <= stats_bar && worst_rstd <= stats_bar, std::string(c.name) + ": statistics off the oracle");
+    require(std::memcmp(got.data(), got_again.data(), got.size() * sizeof(float)) == 0,
+            std::string(c.name) + ": statistics changed between two launches of the same work");
     lock(got.data(), got.size() * sizeof(float));
   }
 

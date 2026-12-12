@@ -6,6 +6,7 @@ import collections
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 CPP_EXTS = {".h", ".hpp", ".cuh", ".cpp", ".cc", ".cu"}
@@ -607,6 +608,17 @@ def main() -> int:
         strict_cosmetic=args.strict_cosmetic,
         diff_base=args.diff_base,
     )
+    scanned = sum(v for k, v in report["totals"].items() if k.endswith("_total_files"))
+    if not scanned:
+        # An empty scan surface is indistinguishable from a clean repo in the totals above:
+        # a mistyped path, an empty checkout, or a `--diff` tree with nothing checked out all
+        # print "0 / 0 dirty files" and exit 0 under --strict. Refuse to call that clean.
+        print(
+            f"style-scan SELF-CHECK FAILED: scanned 0 files under '{report['repo']}' "
+            f"(no file matched slices {report['slices_order']}); refusing to report this as clean.",
+            file=sys.stderr,
+        )
+        return 1
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(report, indent=2))
     if args.markdown:
