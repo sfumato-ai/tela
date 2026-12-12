@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace tela::engine {
@@ -76,5 +78,8 @@ void write_image(const tela_outputs& outputs, const std::filesystem::path& image
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,
                   const VideoEncodeOptions& encode = {});
 bool convert_openai_rgba_mask(const std::filesystem::path& src, const std::filesystem::path& dst);
+
+std::optional<std::string> find_media_tool(std::string_view name);
+std::string require_media_tool(std::string_view name, std::string_view purpose);
 
 }
