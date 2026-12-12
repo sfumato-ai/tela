@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <optional>
 #include <random>
 #include <vector>
@@ -302,6 +303,78 @@ void test_attn_d256_case(int L, int H, std::uint32_t seed, bool check_full_oracl
   }
   require(cosine_sim(got_sub, ref_sub) > 0.9998, "attn_d256 FP64 oracle cosine > 0.9998");
   require(max_abs < 0.025f, "attn_d256 FP64 oracle max_abs < 0.025");
+
+  if (kernels::fp8_attn_supported()) {
+    Arena d_ws;
+    const std::size_t ws_bytes = kernels::fp8_attn_workspace_bytes(L, H);
+    d_ws.resize(ws_bytes);
+    CUDA_CHECK(cudaMemsetAsync(d_out.at(0), 0, static_cast<std::size_t>(L) * H * D * sizeof(__nv_bfloat16), st.get()));
+    kernels::attn_d256_fp8(reinterpret_cast<const __half*>(d_qkv_f16.at(0)),
+                           reinterpret_cast<__nv_bfloat16*>(d_out.at(0)), d_ws.at(0), ws_bytes, L, H, st.get());
+    std::vector<__nv_bfloat16> fp8_bf16(static_cast<std::size_t>(L) * H * D);
+    CUDA_CHECK(cudaMemcpyAsync(fp8_bf16.data(), d_out.at(0), fp8_bf16.size() * sizeof(__nv_bfloat16),
+                               cudaMemcpyDeviceToHost, st.get()));
+    CUDA_CHECK(cudaStreamSynchronize(st.get()));
+
+    std::vector<float> fp8_sub;
+    fp8_sub.reserve(ref_sub.size());
+    float fp8_max_abs = 0.0f;
+    std::size_t idx = 0;
+    for (int r = 0; r < check_rows; ++r) {
+      const int qi = check_full_oracle ? r : ((r * (L - 1)) / std::max(1, check_rows - 1));
+      for (int h = 0; h < H; ++h) {
+        const std::size_t o_base = (static_cast<std::size_t>(qi) * H + h) * D;
+        for (int d = 0; d < D; ++d) {
+          const float gf = __bfloat162float(fp8_bf16[o_base + d]);
+          require(std::isfinite(gf), "attn_d256_fp8 output finite");
+          fp8_sub.push_back(gf);
+          fp8_max_abs = std::max(fp8_max_abs, std::abs(gf - ref_sub[idx++]));
+        }
+      }
+    }
+    const double fp8_cos = cosine_sim(fp8_sub, ref_sub);
+    std::printf("attn_d256_fp8 L=%d H=%d cos=%.6f max_abs=%.5f\n", L, H, fp8_cos, fp8_max_abs);
+    require(fp8_cos >= 0.999, "attn_d256_fp8 FP64 oracle cosine >= 0.999");
+    require(fp8_max_abs < 0.08f, "attn_d256_fp8 FP64 oracle max_abs < 0.08");
+  }
+}
+
+void test_attn_d256_fp8_adversarial() {
+  if (!kernels::fp8_attn_supported()) return;
+  constexpr int L = 193;
+  constexpr int H = 2;
+  constexpr int D = 256;
+  std::vector<__half> qkv_f16_h(static_cast<std::size_t>(L) * 3u * H * D);
+  for (int t = 0; t < L; ++t) {
+    for (int h = 0; h < H; ++h) {
+      const std::size_t q_base = ((static_cast<std::size_t>(t) * 3u + 0u) * H + h) * D;
+      const std::size_t k_base = ((static_cast<std::size_t>(t) * 3u + 1u) * H + h) * D;
+      const std::size_t v_base = ((static_cast<std::size_t>(t) * 3u + 2u) * H + h) * D;
+      for (int d = 0; d < D; ++d) {
+        qkv_f16_h[q_base + d] = __float2half_rn(0.05f * kernels::k_attn_d256_scale_log2);
+        qkv_f16_h[k_base + d] = __float2half_rn(1.0f + ((d == 0) ? 20.0f : 0.0f));
+        qkv_f16_h[v_base + d] = __float2half_rn(3.5f + ((t == 0 && d == 1) ? 40.0f : 0.05f * float(t % 7)));
+      }
+    }
+  }
+  Arena d_qkv, d_out, d_ws;
+  d_qkv.resize(qkv_f16_h.size() * sizeof(__half));
+  d_out.resize(static_cast<std::size_t>(L) * H * D * sizeof(__nv_bfloat16));
+  const std::size_t ws_bytes = kernels::fp8_attn_workspace_bytes(L, H);
+  d_ws.resize(ws_bytes);
+  gpu::Stream st;
+  CUDA_CHECK(cudaMemcpyAsync(d_qkv.at(0), qkv_f16_h.data(), qkv_f16_h.size() * sizeof(__half),
+                             cudaMemcpyHostToDevice, st.get()));
+  kernels::attn_d256_fp8(reinterpret_cast<const __half*>(d_qkv.at(0)),
+                         reinterpret_cast<__nv_bfloat16*>(d_out.at(0)), d_ws.at(0), ws_bytes, L, H, st.get());
+  std::vector<__nv_bfloat16> got(static_cast<std::size_t>(L) * H * D);
+  CUDA_CHECK(cudaMemcpyAsync(got.data(), d_out.at(0), got.size() * sizeof(__nv_bfloat16),
+                             cudaMemcpyDeviceToHost, st.get()));
+  CUDA_CHECK(cudaStreamSynchronize(st.get()));
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    const float v = __bfloat162float(got[i]);
+    require(std::isfinite(v), "attn_d256_fp8 adversarial all-equal/outlier output finite (no FP16 overflow)");
+  }
 }
 
 }
@@ -314,5 +387,7 @@ int main() {
   test_attn_d256_case(129, 2, 103, true);
   test_attn_d256_case(1024, 2, 104, false);
   test_attn_d256_case(4200, 1, 105, false);
+  test_attn_d256_case(16450, 1, 106, false);
+  test_attn_d256_fp8_adversarial();
   return 0;
 }

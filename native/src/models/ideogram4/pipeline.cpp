@@ -7,6 +7,7 @@
 #include "core/parse.h"
 #include "core/perf.h"
 #include "core/safetensors.h"
+#include "models/common/codec_retain.h"
 #include "models/common/tokenizer.h"
 #include "models/common/vram.h"
 #include "models/ideogram4/config.h"
@@ -156,7 +157,9 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     vae_.set_cancel_flag(flag);
   }
 
-  std::size_t vram_mapped_bytes() const noexcept override { return dit_.vram_mapped_bytes() + vae_.vram_bytes(); }
+  std::size_t vram_mapped_bytes() const noexcept override {
+    return dit_.vram_mapped_bytes() + vae_.vram_bytes() + (text_enc_ ? text_encoder::vram_bytes(*text_enc_) : 0);
+  }
 
   engine::ResidencyStatus residency_status() const noexcept override {
     engine::ResidencyStatus st{};
@@ -167,6 +170,9 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     st.host_resident_bytes =
         dit_.host_shadow_bytes() + (text_enc_ ? text_encoder::host_allocated_bytes(*text_enc_) : 0);
     st.spill_bytes = dit_.spill_bytes() + (text_enc_ ? text_encoder::host_spill_bytes(*text_enc_) : 0);
+    st.aux_evictions = aux_evictions_;
+    st.heap_parks = heap_parks_;
+    st.degraded_reason = degraded_reason_;
     return st;
   }
 
@@ -247,12 +253,16 @@ class Ideogram4Pipeline final : public engine::Pipeline {
       is_oneshot_ = plan.is_oneshot;
       preload_aux_ = plan.preload_aux;
       spill_dir_ = plan.spill_dir;
+      if (text_enc_) text_encoder::set_vram_cache(*text_enc_, !is_oneshot_);
       return;
     }
 
     if (plan.action == WeightAction::rebudget) {
+      if (text_enc_) {
+        text_encoder::set_vram_cache(*text_enc_, !plan.is_oneshot);
+        text_encoder::set_vram_budget(*text_enc_, plan.vram_budget_bytes);
+      }
       if (dit_.is_loaded()) dit_.rebudget(plan.vram_budget_bytes, stream);
-      if (text_enc_) text_encoder::set_vram_budget(*text_enc_, plan.vram_budget_bytes);
       vram_budget_bytes_ = plan.vram_budget_bytes;
       opts_ = plan.opts;
       cuda_graph_ = plan.cuda_graph;
@@ -372,6 +382,10 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     const int l_img = grid_h * grid_w;
     const int steps = opts_.steps;
 
+    const int saved_gpu_limit = perf::state().gpu_limit.load(std::memory_order_acquire);
+    perf::state().reset();
+    perf::state().gpu_limit.store(saved_gpu_limit, std::memory_order_release);
+
     const auto t_total0 = Clock::now();
     engine::RenderResult res{};
     std::size_t peak_vram = 0;
@@ -388,96 +402,126 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     emit_progress(fn, ctx, TELA_STAGE_ENCODE_START, 0, steps, 0, arch_.num_layers, final_w, final_h, 1, pm);
 
     const auto t_enc0 = Clock::now();
-    if (!text_enc_) {
-      text_encoder::OpenOptions te_opts{};
-      te_opts.precision = te_precision_;
-      te_opts.allow_pin = !is_oneshot_;
-      te_opts.load_vision = false;
-      te_opts.vram_budget_bytes = vram_budget_bytes_;
-      te_opts.spill_dir = spill_dir_;
-      text_enc_ = text_encoder::open(te_path_, tok_path_, te_opts);
-    }
-
-    const std::string formatted = format_prompt(raw_prompt, !refs.empty());
-    const std::vector<std::int32_t> token_ids = text_encoder::tokenizer(*text_enc_).encode(formatted);
-    if (token_ids.empty()) {
-      throw parse::ValidationError("ideogram4: formatted prompt produced zero tokens");
-    }
-    if (static_cast<int>(token_ids.size()) > k_max_text_tokens) {
-      throw parse::ValidationError(
-          std::format("ideogram4: prompt tokenized to {} tokens (max {})", token_ids.size(), k_max_text_tokens));
-    }
-    const int l_text = static_cast<int>(token_ids.size());
-
-    if (dit_.is_loaded() && (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < (std::size_t(3) << 30))) {
-      dit_.free_vram(stream);
-    }
-
-    text_encoder::TapBatch tap_batch{};
-    tap_batch.ids = token_ids;
-    tap_batch.tap_layers = k_qwen3vl_tap_layers;
-    tap_batch.apply_final_norm_on_last = false;
-    const std::vector<__nv_bfloat16> tapped_stacked = text_encoder::encode_taps(*text_enc_, tap_batch, stream);
-    sample_peak();
-    text_encoder::release_scratch(*text_enc_);
-    if (is_oneshot_ || !preload_aux_) text_enc_.reset();
-
-    constexpr int k_tap_count = static_cast<int>(k_qwen3vl_tap_layers.size());
-    const int te_hidden = arch_.llm_features_dim / k_tap_count;
-    const std::vector<__nv_bfloat16> llm_features_host =
-        interleave_taps_channel_major(tapped_stacked, k_tap_count, l_text, te_hidden);
-
+    int l_text = 0;
+    std::vector<__nv_bfloat16> llm_features_host;
     Arena ref_tokens_arena;
-    if (!refs.empty()) {
-      throw_if_cancelled(cancel_flag_);
-      const Safetensors vae_st(vae_path_);
-      vae_.load_encoder(vae_st, stream);
-      Arena norm_stats_arena;
-      norm_stats_arena.resize(2u * k_latent_shift.size() * sizeof(float));
-      auto* shift_dev = reinterpret_cast<float*>(norm_stats_arena.at(0));
-      auto* scale_dev = shift_dev + k_latent_shift.size();
-      {
-        gpu::StreamSyncGuard sg(stream);
-        CUDA_CHECK(cudaMemcpyAsync(shift_dev, k_latent_shift.data(), k_latent_shift.size() * sizeof(float),
-                                   cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(scale_dev, k_latent_scale.data(), k_latent_scale.size() * sizeof(float),
-                                   cudaMemcpyHostToDevice, stream));
+    {
+      perf::Range nvtx_encode("encode");
+      if (!text_enc_) {
+        text_encoder::OpenOptions te_opts{};
+        te_opts.precision = te_precision_;
+        te_opts.allow_pin = !is_oneshot_;
+        te_opts.load_vision = false;
+        te_opts.vram_budget_bytes = vram_budget_bytes_;
+        te_opts.spill_dir = spill_dir_;
+        te_opts.peer_host_need_bytes = dit_.host_shadow_bytes();
+        te_opts.allow_vram_cache = !is_oneshot_;
+        text_enc_ = text_encoder::open(te_path_, tok_path_, te_opts);
       }
 
-      ref_tokens_arena.resize(static_cast<std::size_t>(total_ref_tokens) * static_cast<std::size_t>(arch_.ref_in_channels) *
-                              sizeof(__nv_bfloat16));
-      auto* ref_dst = reinterpret_cast<__nv_bfloat16*>(ref_tokens_arena.at(0));
+      const std::string formatted = format_prompt(raw_prompt, !refs.empty());
+      const std::vector<std::int32_t> token_ids = text_encoder::tokenizer(*text_enc_).encode(formatted);
+      if (token_ids.empty()) {
+        throw parse::ValidationError("ideogram4: formatted prompt produced zero tokens");
+      }
+      if (static_cast<int>(token_ids.size()) > k_max_text_tokens) {
+        throw parse::ValidationError(
+            std::format("ideogram4: prompt tokenized to {} tokens (max {})", token_ids.size(), k_max_text_tokens));
+      }
+      l_text = static_cast<int>(token_ids.size());
 
-      Arena lat_tmp;
-      int token_cursor = 0;
-      for (std::size_t i = 0; i < refs.size(); ++i) {
-        throw_if_cancelled(cancel_flag_);
-        const auto [rw, rh] = snapped_ref_sizes[i];
-        std::vector<std::uint8_t> resized;
-        const std::uint8_t* src_rgb = refs[i].rgb;
-        if (refs[i].width != rw || refs[i].height != rh) {
-          resized = resize_rgb_bicubic(refs[i].rgb, refs[i].width, refs[i].height, rw, rh);
-          src_rgb = resized.data();
+      if (dit_.is_loaded() &&
+          (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < (std::size_t(3) << 30))) {
+        dit_.free_vram(stream);
+        ++heap_parks_;
+      }
+
+      text_encoder::TapBatch tap_batch{};
+      tap_batch.ids = token_ids;
+      tap_batch.tap_layers = k_qwen3vl_tap_layers;
+      tap_batch.apply_final_norm_on_last = false;
+      const std::vector<__nv_bfloat16> tapped_stacked = text_encoder::encode_taps(*text_enc_, tap_batch, stream);
+      sample_peak();
+      text_encoder::release_scratch(*text_enc_);
+      if (is_oneshot_) {
+        text_enc_.reset();
+      } else {
+        const std::size_t te_ram = text_encoder::host_allocated_bytes(*text_enc_);
+        const std::size_t peer_ram = dit_.host_shadow_bytes();
+        const std::size_t extra_ram =
+            (te_ram > 0) ? peer_ram : vram::sat_add(text_encoder::estimate_host_bytes(te_path_, te_precision_), peer_ram);
+        os::HostBudget hb = vram::probe_host_budget(device_);
+        if (hb.total_bytes > 0) {
+          const std::size_t k_hyst = std::min(std::size_t(256) << 20, os::host_reserve_bytes(hb.total_bytes) / 2);
+          hb.avail_bytes = vram::sat_add(hb.avail_bytes, k_hyst);
         }
-        const int ae_ch = arch_.ae_channels();
-        const int lat_h = rh / k_ae_scale_factor;
-        const int lat_w = rw / k_ae_scale_factor;
-        const std::vector<float> z_host = vae_.encode(src_rgb, rh, rw, vram_budget_bytes_, stream);
-        const std::size_t lat_bytes = z_host.size() * sizeof(float);
-        if (lat_bytes > lat_tmp.capacity()) lat_tmp.resize(lat_bytes);
-        auto* z_chw = reinterpret_cast<float*>(lat_tmp.at(0));
+        const std::size_t usable_vram = vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_);
+        const vram::CodecRetain retain = vram::eval_codec_retention(extra_ram, hb, usable_vram, preload_aux_);
+        if (retain != vram::CodecRetain::keep) {
+          text_enc_.reset();
+          ++aux_evictions_;
+          perf::state().text_evictions.fetch_add(1, std::memory_order_relaxed);
+          degraded_reason_ = (retain == vram::CodecRetain::vram_tight) ? "vram_tight" : "host_ram_insufficient";
+        } else {
+          degraded_reason_ = "";
+        }
+      }
+
+      constexpr int k_tap_count = static_cast<int>(k_qwen3vl_tap_layers.size());
+      const int te_hidden = arch_.llm_features_dim / k_tap_count;
+      llm_features_host = interleave_taps_channel_major(tapped_stacked, k_tap_count, l_text, te_hidden);
+
+      if (!refs.empty()) {
+        throw_if_cancelled(cancel_flag_);
+        const Safetensors vae_st(vae_path_);
+        vae_.load_encoder(vae_st, stream);
+        Arena norm_stats_arena;
+        norm_stats_arena.resize(2u * k_latent_shift.size() * sizeof(float));
+        auto* shift_dev = reinterpret_cast<float*>(norm_stats_arena.at(0));
+        auto* scale_dev = shift_dev + k_latent_shift.size();
         {
           gpu::StreamSyncGuard sg(stream);
-          CUDA_CHECK(cudaMemcpyAsync(z_chw, z_host.data(), lat_bytes, cudaMemcpyHostToDevice, stream));
+          CUDA_CHECK(cudaMemcpyAsync(shift_dev, k_latent_shift.data(), k_latent_shift.size() * sizeof(float),
+                                     cudaMemcpyHostToDevice, stream));
+          CUDA_CHECK(cudaMemcpyAsync(scale_dev, k_latent_scale.data(), k_latent_scale.size() * sizeof(float),
+                                     cudaMemcpyHostToDevice, stream));
         }
-        kernels::ref_latent_norm_patchify(z_chw, shift_dev, scale_dev,
-                                          ref_dst + static_cast<std::size_t>(token_cursor) * arch_.ref_in_channels,
-                                          lat_h, lat_w, ae_ch, stream);
-        token_cursor += ref_grids[i].first * ref_grids[i].second;
+
+        ref_tokens_arena.resize(static_cast<std::size_t>(total_ref_tokens) *
+                                static_cast<std::size_t>(arch_.ref_in_channels) * sizeof(__nv_bfloat16));
+        auto* ref_dst = reinterpret_cast<__nv_bfloat16*>(ref_tokens_arena.at(0));
+
+        Arena lat_tmp;
+        int token_cursor = 0;
+        for (std::size_t i = 0; i < refs.size(); ++i) {
+          throw_if_cancelled(cancel_flag_);
+          const auto [rw, rh] = snapped_ref_sizes[i];
+          std::vector<std::uint8_t> resized;
+          const std::uint8_t* src_rgb = refs[i].rgb;
+          if (refs[i].width != rw || refs[i].height != rh) {
+            resized = resize_rgb_bicubic(refs[i].rgb, refs[i].width, refs[i].height, rw, rh);
+            src_rgb = resized.data();
+          }
+          const int ae_ch = arch_.ae_channels();
+          const int lat_h = rh / k_ae_scale_factor;
+          const int lat_w = rw / k_ae_scale_factor;
+          const std::vector<float> z_host = vae_.encode(src_rgb, rh, rw, vram_budget_bytes_, stream);
+          const std::size_t lat_bytes = z_host.size() * sizeof(float);
+          if (lat_bytes > lat_tmp.capacity()) lat_tmp.resize(lat_bytes);
+          auto* z_chw = reinterpret_cast<float*>(lat_tmp.at(0));
+          {
+            gpu::StreamSyncGuard sg(stream);
+            CUDA_CHECK(cudaMemcpyAsync(z_chw, z_host.data(), lat_bytes, cudaMemcpyHostToDevice, stream));
+          }
+          kernels::ref_latent_norm_patchify(z_chw, shift_dev, scale_dev,
+                                            ref_dst + static_cast<std::size_t>(token_cursor) * arch_.ref_in_channels,
+                                            lat_h, lat_w, ae_ch, stream);
+          token_cursor += ref_grids[i].first * ref_grids[i].second;
+        }
+        gpu::sync_setup(stream);
+        sample_peak();
+        vae_.release_encoder();
       }
-      gpu::sync_setup(stream);
-      sample_peak();
-      vae_.release_encoder();
     }
 
     res.encode_ms = elapsed_ms(t_enc0);
@@ -488,6 +532,12 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     throw_if_cancelled(cancel_flag_);
     const auto t_pack0 = Clock::now();
     if (!dit_.is_loaded()) {
+      const std::size_t est_dit =
+          (target_format_ == linear::Format::int8) ? (std::size_t(10) << 30) : (std::size_t(19) << 30);
+      if (text_enc_ && text_encoder::vram_bytes(*text_enc_) > 0 &&
+          vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < est_dit + (std::size_t(2) << 30)) {
+        text_encoder::release_vram(*text_enc_);
+      }
       auto dit_st = std::make_shared<const Safetensors>(ckpt_path_);
       dit_.load(dit_st, arch_, target_format_, loras_, vram_budget_bytes_, spill_dir_, stream);
     }
@@ -516,7 +566,8 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     ref_tokens_arena.release();
     res.pack_ms = elapsed_ms(t_pack0);
 
-    pm.resident_blocks = dit_.resident_blocks();
+    const int resident_blocks = dit_.resident_blocks();
+    pm.resident_blocks = resident_blocks;
     pm.stage_ms = 0.0;
     emit_progress(fn, ctx, TELA_STAGE_SAMPLE_START, 0, steps, 0, arch_.num_layers, final_w, final_h, 1, pm);
 
@@ -536,10 +587,13 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     for (int s = 0; s < steps; ++s) {
       throw_if_cancelled(cancel_flag_);
       const auto t_s0 = Clock::now();
-      dit_.evaluate_step(s, z_dev, v_dev, cuda_graph_, stream);
-      kernels::euler_step_f32(z_dev, v_dev, step_deltas[static_cast<std::size_t>(s)], z_elems, stream);
-      step_done.record(stream);
-      gpu::sync_diagnostic(step_done);
+      {
+        perf::Range nvtx_step("dit_step");
+        dit_.evaluate_step(s, z_dev, v_dev, cuda_graph_, stream);
+        kernels::euler_step_f32(z_dev, v_dev, step_deltas[static_cast<std::size_t>(s)], z_elems, stream);
+        step_done.record(stream);
+        gpu::sync_diagnostic(step_done);
+      }
       const double ms = elapsed_ms(t_s0);
       res.step_ms.push_back(ms);
       sample_peak();
@@ -566,24 +620,35 @@ class Ideogram4Pipeline final : public engine::Pipeline {
 
     const std::size_t est_dec_need =
         std::size_t(gen_h) * std::size_t(gen_w) * std::size_t(128) * 12u + (std::size_t(512) << 20);
+    if (text_enc_ && text_encoder::vram_bytes(*text_enc_) > 0 &&
+        vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < est_dec_need) {
+      text_encoder::release_vram(*text_enc_);
+    }
     if (vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < est_dec_need) {
       gpu::sync_setup(stream);
       z_arena.release();
-      if (is_oneshot_) dit_.release_vram();
-      else dit_.free_vram(stream);
+      if (is_oneshot_) {
+        dit_.release_vram();
+      } else {
+        dit_.free_vram(stream);
+        ++heap_parks_;
+      }
     }
 
-    if (!vae_.has_decoder()) {
-      const Safetensors vae_st(vae_path_);
-      vae_.load_decoder(vae_st, stream);
-    }
-    std::vector<std::uint8_t> gen_rgb =
-        vae_.decode_device(dec_lat_dev, dec_lat_h, dec_lat_w, vram_budget_bytes_, stream);
-    sample_peak();
-    z_arena.release();
-    dec_lat_arena.release();
-    if (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < (std::size_t(1) << 30)) {
-      vae_.release_decoder();
+    std::vector<std::uint8_t> gen_rgb;
+    {
+      perf::Range nvtx_vae("vae_decode");
+      if (!vae_.has_decoder()) {
+        const Safetensors vae_st(vae_path_);
+        vae_.load_decoder(vae_st, stream);
+      }
+      gen_rgb = vae_.decode_device(dec_lat_dev, dec_lat_h, dec_lat_w, vram_budget_bytes_, stream);
+      sample_peak();
+      z_arena.release();
+      dec_lat_arena.release();
+      if (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < (std::size_t(1) << 30)) {
+        vae_.release_decoder();
+      }
     }
 
     std::vector<std::uint8_t> final_rgb = std::move(gen_rgb);
@@ -601,8 +666,19 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     res.height = final_h;
     res.peak_bytes = peak_vram;
 
+    const double total_ms = elapsed_ms(t_total0);
+    if (!perf::state().pdl.seen.load(std::memory_order_acquire)) {
+      perf::state().pdl.record_off(cc_ < 90 ? "sm<90" : "not_applicable", false);
+    }
+    if (!perf::state().l2_pin.seen.load(std::memory_order_acquire)) {
+      perf::state().l2_pin.record_off("not_applicable");
+    }
+    perf::state().set_vram_plan(std::format("resident={}/{}", resident_blocks, arch_.num_layers));
+    perf::state().emit(arch_.num_layers - resident_blocks, arch_.num_layers, res.encode_ms, res.sample_ms,
+                       res.decode_ms, total_ms);
+
     pm.decode_ms = res.decode_ms;
-    pm.stage_ms = elapsed_ms(t_total0);
+    pm.stage_ms = total_ms;
     emit_progress(fn, ctx, TELA_STAGE_DECODE_DONE, steps, steps, 0, arch_.num_layers, final_w, final_h, 1, pm);
     emit_progress(fn, ctx, TELA_STAGE_DONE, steps, steps, 0, arch_.num_layers, final_w, final_h, 1, pm);
     return res;
@@ -613,7 +689,15 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     gpu::DeviceGuard dg(device_);
     dit_.free_vram(stream);
     vae_.release_vram();
-    if (text_enc_) text_encoder::release_scratch(*text_enc_);
+    if (text_enc_) {
+      text_encoder::release_vram(*text_enc_);
+      text_encoder::release_scratch(*text_enc_);
+    }
+  }
+
+  void release_vram(cudaStream_t stream) noexcept override {
+    (void)stream;
+    release_vram_impl();
   }
 
  private:
@@ -643,6 +727,9 @@ class Ideogram4Pipeline final : public engine::Pipeline {
   plan::CudaGraph cuda_graph_ = plan::CudaGraph::auto_;
   bool is_oneshot_ = false;
   bool preload_aux_ = false;
+  std::uint64_t aux_evictions_ = 0;
+  std::uint64_t heap_parks_ = 0;
+  const char* degraded_reason_ = "";
 
   Ideogram4Dit dit_;
   flux2_vae::AutoEncoder vae_;

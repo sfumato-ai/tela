@@ -86,6 +86,7 @@ struct WarmShapeKey {
   int intermediate_size = 0;
   int linear_chunk_rows = 0;
   linear::Format format = linear::Format::bf16;
+  bool use_fp8_attn = false;
 
   bool operator==(const WarmShapeKey&) const = default;
 };

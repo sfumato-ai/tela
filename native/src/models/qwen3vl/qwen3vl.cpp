@@ -56,9 +56,13 @@ struct Encoder {
   Nvfp4Mode nvfp4_mode = Nvfp4Mode::native;
   std::size_t vram_budget = 0;
   std::size_t peer_host_need_bytes = 0;
+  bool allow_vram_cache = false;
   std::array<int, 2> saliency_layers = {24, 40};
   std::optional<PlatoKey> plato_key;
   Arena arena;
+  Arena lm_vram;
+  std::vector<std::size_t> lm_vram_offsets;
+  int lm_vram_layers = 0;
   detail::ActObserver act_observer{};
   mutable std::unique_ptr<Pinned> d2h_stage;
   mutable std::unique_ptr<PinnedUploader> uploader;
@@ -74,6 +78,7 @@ struct Encoder {
         nvfp4_mode(emulate ? Nvfp4Mode::emulate : Nvfp4Mode::native),
         vram_budget(opts.vram_budget_bytes),
         peer_host_need_bytes(opts.peer_host_need_bytes),
+        allow_vram_cache(opts.allow_vram_cache),
         saliency_layers(opts.saliency_layers) {
     file.emplace(checkpoint);
     embed = detail::read_embed_meta(*file);
@@ -1167,7 +1172,13 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
     on_layer_done(layer);
   };
 
-  if (pinned_ring) {
+  if (e.lm_vram_layers >= num_layers && e.lm_vram.capacity() > 0) {
+    gpu::PaceWindow pace_window;
+    for (int layer = 0; layer < num_layers; ++layer) {
+      exec_layer(layer, e.lm_vram.at(e.lm_vram_offsets[static_cast<std::size_t>(layer)]));
+      gpu::pace(stream);
+    }
+  } else if (pinned_ring) {
     gpu::PaceWindow pace_window;
     for (int layer = 0; layer < num_layers; ++layer) {
       auto slot = pinned_ring->lease(lm_piece_offset + layer);
@@ -1608,13 +1619,34 @@ const Config& config(const Encoder& encoder) noexcept { return encoder.cfg; }
 
 const Tokenizer& tokenizer(const Encoder& encoder) noexcept { return encoder.tokenizer; }
 
-void set_vram_budget(Encoder& encoder, std::size_t bytes) { encoder.vram_budget = bytes; }
+void set_vram_budget(Encoder& encoder, std::size_t bytes) {
+  encoder.vram_budget = bytes;
+  if (encoder.lm_vram.capacity() > 0 && bytes > 0 &&
+      bytes < vram::sat_add(encoder.lm_vram.capacity(), std::size_t(3) << 30)) {
+    release_vram(encoder);
+  }
+}
+
+void set_vram_cache(Encoder& encoder, bool enable) {
+  encoder.allow_vram_cache = enable;
+  if (!enable) release_vram(encoder);
+}
+
+void release_vram(Encoder& encoder) noexcept {
+  encoder.lm_vram.release();
+  encoder.lm_vram_offsets.clear();
+  encoder.lm_vram_layers = 0;
+}
 
 void release_scratch(Encoder& encoder) {
   encoder.arena.release();
   if (encoder.plato_key) encoder.plato_key->release_gpu();
   if (encoder.uploader) encoder.uploader->release_gpu();
   encoder.d2h_stage.reset();
+}
+
+std::size_t vram_bytes(const Encoder& encoder) noexcept {
+  return encoder.arena.capacity() + encoder.lm_vram.capacity();
 }
 
 std::size_t host_allocated_bytes(const Encoder& encoder) noexcept {
@@ -1769,10 +1801,77 @@ std::vector<__nv_bfloat16> encode_taps(Encoder& e, const TapBatch& batch, cudaSt
   }
   s.rope = rope(pos_span, rows, cfg);
 
+  const int layer_limit = batch.tap_layers.back() + 1;
   const std::size_t cap_bytes = resolve_vram_budget(e.vram_budget);
+
+  auto try_populate_lm_vram = [&]() -> bool {
+    if (e.lm_vram_layers >= layer_limit && e.lm_vram.capacity() > 0) return true;
+    if (!e.allow_vram_cache) return false;
+    if (static_cast<std::size_t>(e.host.vision_piece_count + layer_limit) > e.host.pieces.copies.size()) return false;
+
+    std::vector<std::size_t> offsets(static_cast<std::size_t>(layer_limit), 0);
+    std::size_t total_lm = 0;
+    for (int layer = 0; layer < layer_limit; ++layer) {
+      offsets[static_cast<std::size_t>(layer)] = total_lm;
+      const auto& copies = e.host.pieces.copies[static_cast<std::size_t>(e.host.vision_piece_count + layer)];
+      std::size_t piece_end = 0;
+      for (const Copy& c : copies) piece_end = std::max(piece_end, c.offset + c.bytes);
+      total_lm += round_up(piece_end, 256);
+    }
+    constexpr std::size_t k_vram_cache_headroom = std::size_t(3) << 30;
+    const std::size_t usable_all = query_text_usable_bytes(e.arena.capacity() + e.lm_vram.capacity(), cap_bytes);
+    if (usable_all < vram::sat_add(total_lm, k_vram_cache_headroom)) {
+      if (e.lm_vram.capacity() > 0) release_vram(e);
+      return false;
+    }
+
+    try {
+      release_vram(e);
+      e.lm_vram.resize(total_lm);
+      const bool from_mmap = e.file.has_value();
+      if (!e.host.is_pinned() && !e.uploader) e.uploader = std::make_unique<PinnedUploader>();
+      std::vector<DevCopy> dev_batch;
+      for (int layer = 0; layer < layer_limit; ++layer) {
+        std::byte* const dst = e.lm_vram.at(offsets[static_cast<std::size_t>(layer)]);
+        const auto& copies = e.host.pieces.copies[static_cast<std::size_t>(e.host.vision_piece_count + layer)];
+        if (e.host.is_pinned()) {
+          for (const Copy& c : copies) {
+            CUDA_CHECK(cudaMemcpyAsync(dst + c.offset, c.host, c.bytes, cudaMemcpyHostToDevice, stream));
+          }
+        } else {
+          dev_batch.clear();
+          dev_batch.reserve(copies.size());
+          for (const Copy& c : copies) {
+            if (c.file) {
+              const auto off = c.file->offset_of(c.host, c.bytes);
+              if (!off) throw std::invalid_argument("qwen3vl: copy outside mapped file");
+              dev_batch.push_back({dst + c.offset, {c.host, c.bytes, c.file, *off}});
+            } else if (from_mmap) {
+              dev_batch.push_back({dst + c.offset, e.file->slice(c.host, c.bytes)});
+            } else {
+              dev_batch.push_back({dst + c.offset, {c.host, c.bytes, nullptr, 0}});
+            }
+          }
+          e.uploader->upload_batch(dev_batch, stream);
+        }
+      }
+      if (!e.host.is_pinned() && e.uploader) e.uploader->drain();
+      e.lm_vram_offsets = std::move(offsets);
+      e.lm_vram_layers = layer_limit;
+      log("text_weights",
+          std::format("vram=resident gb={:.2f} layers={}", double(total_lm) / 1e9, layer_limit));
+      return true;
+    } catch (const std::exception&) {
+      release_vram(e);
+      return false;
+    }
+  };
+
+  const bool use_lm_vram = try_populate_lm_vram();
   const std::size_t usable = query_text_usable_bytes(e.arena.capacity(), cap_bytes);
-  const PassPlan plan = make_pass_plan(cfg, e.host.precision, e.host.pieces.slot_bytes, s.rows, 0, 0, 0, 1, false,
-                                       usable, e.nvfp4_mode);
+  PassPlan plan = make_pass_plan(cfg, e.host.precision, e.host.pieces.slot_bytes, s.rows, 0, 0, 0, 1, false, usable,
+                                 e.nvfp4_mode);
+  if (use_lm_vram) plan.ring_slots = 0;
   const Layout l = lay_out(e, s, 0, plan, batch.apply_final_norm_on_last);
   if (e.arena.capacity() < l.placed.peak || (cap_bytes > 0 && e.arena.capacity() > l.placed.peak)) {
     e.arena.resize(l.placed.peak);
@@ -1786,8 +1885,7 @@ std::vector<__nv_bfloat16> encode_taps(Encoder& e, const TapBatch& batch, cudaSt
   std::unique_ptr<Ring> pinned_ring;
   std::unique_ptr<Pieces> lm_only_pieces;
   int lm_piece_offset = e.host.vision_piece_count;
-  const int layer_limit = batch.tap_layers.back() + 1;
-  if (e.host.is_pinned()) {
+  if (!use_lm_vram && e.host.is_pinned()) {
     const auto begin_it = e.host.pieces.copies.begin() + e.host.vision_piece_count;
     lm_only_pieces = std::make_unique<Pieces>(
         Pieces{{begin_it, begin_it + layer_limit}, e.host.pieces.slot_bytes});

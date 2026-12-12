@@ -3,10 +3,13 @@
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "core/perf.h"
 #include "core/safetensors.h"
+#include "engine/pipeline.h"
 #include "models/ideogram4/config.h"
 #include "models/ideogram4/dit.h"
 #include "models/ideogram4/options.h"
+#include "models/ideogram4/pipeline.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -227,7 +230,10 @@ void test_dit_graph_streaming_and_lora() {
     CUDA_CHECK(cudaStreamSynchronize(st.get()));
     require(cosine_bf16(eager_s1, stream_s1) > 0.99999, "streaming matches resident");
 
+    perf::state().reset();
     dit.free_vram(st.get());
+    require(perf::state().heap_parks.load() == 1, "free_vram parks DiT heap once");
+    require(dit.host_shadow_bytes() > 0, "free_vram retains host shadow for warm restore");
     dit.prepare_conditioning(cond, st.get());
     dit.prepare_timesteps(ts, st.get());
     dit.evaluate_step(1, reinterpret_cast<const float*>(d_z.at(0)), reinterpret_cast<__nv_bfloat16*>(d_v.at(0)),
@@ -236,8 +242,40 @@ void test_dit_graph_streaming_and_lora() {
     CUDA_CHECK(cudaMemcpyAsync(restored_s1.data(), d_v.at(0), restored_s1.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, st.get()));
     CUDA_CHECK(cudaStreamSynchronize(st.get()));
     require(cosine_bf16(eager_s1, restored_s1) > 0.99999, "restore after free_vram matches");
+
+    perf::state().reset();
     dit.release_vram();
     require(dit.vram_mapped_bytes() == 0, "release_vram leaves 0 mapped bytes");
+    require(dit.host_shadow_bytes() == 0, "release_vram drops host shadow without parking");
+    require(perf::state().heap_parks.load() == 0, "release_vram performs 0 heap parks");
+  }
+
+  {
+    std::size_t free_before = 0, total_vram = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_before, &total_vram));
+    {
+      Ideogram4Dit dit_rel;
+      dit_rel.load(st_owner, arch, linear::Format::int8, {}, 0, dir, st.get());
+      require(dit_rel.vram_mapped_bytes() > 0, "loaded DiT maps VRAM");
+      perf::state().reset();
+      dit_rel.release_vram();
+      require(perf::state().heap_parks.load() == 0, "direct release_vram performs 0 heap parks");
+      require(dit_rel.host_shadow_bytes() == 0, "direct release_vram leaves 0 host shadow bytes");
+      require(dit_rel.vram_mapped_bytes() == 0, "direct release_vram leaves 0 mapped bytes");
+    }
+    {
+      std::unique_ptr<engine::Pipeline> pipe = family().create();
+      require(pipe != nullptr, "ideogram4 family creates pipeline");
+      perf::state().reset();
+      pipe->release_vram(st.get());
+      require(perf::state().heap_parks.load() == 0, "Ideogram4Pipeline::release_vram performs 0 heap parks");
+      require(pipe->vram_mapped_bytes() == 0, "Ideogram4Pipeline::release_vram leaves 0 mapped bytes");
+    }
+    CUDA_CHECK(cudaStreamSynchronize(st.get()));
+    std::size_t free_after = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_after, &total_vram));
+    const std::size_t leak_bytes = (free_before > free_after) ? (free_before - free_after) : 0;
+    require(leak_bytes <= (std::size_t(4) << 20), "release_vram leaves 0 MiB VRAM leak");
   }
 
   {

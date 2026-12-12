@@ -117,6 +117,7 @@ struct OpenOptions {
   std::filesystem::path plato_key;
   int target_hidden = 0;
   std::size_t peer_host_need_bytes = 0;
+  bool allow_vram_cache = false;
 };
 
 inline constexpr std::array<int, 2> resolve_saliency_layers(int layers,
@@ -342,7 +343,10 @@ const Config& config(const Encoder& encoder) noexcept;
 const Tokenizer& tokenizer(const Encoder& encoder) noexcept;
 
 void set_vram_budget(Encoder& encoder, std::size_t bytes);
+void set_vram_cache(Encoder& encoder, bool enable);
+void release_vram(Encoder& encoder) noexcept;
 void release_scratch(Encoder& encoder);
+std::size_t vram_bytes(const Encoder& encoder) noexcept;
 std::size_t host_allocated_bytes(const Encoder& encoder) noexcept;
 std::size_t host_spill_bytes(const Encoder& encoder) noexcept;
 os::HostTier host_tier(const Encoder& encoder) noexcept;

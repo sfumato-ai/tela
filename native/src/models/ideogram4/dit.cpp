@@ -142,7 +142,10 @@ void Ideogram4Dit::free_vram(cudaStream_t stream) {
   adaln_all_dev_ = final_silu_all_dev_ = adaln_slot_dev_ = final_silu_slot_dev_ = nullptr;
   prepared_steps_ = 0;
   if (loaded_ && !parked_) {
-    if (!heap_.is_parked()) heap_.park(stream, HostPin::unpinned);
+    if (!heap_.is_parked()) {
+      heap_.park(stream, HostPin::unpinned);
+      perf::state().record_heap_park("ideogram4_dit_park");
+    }
     parked_ = true;
   }
 }
@@ -358,6 +361,7 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat
       (arch_.intermediate_size % 256 == 0) && (l_total <= chunk_rows) &&
       linear::swiglu_quant_supported(linear::Format::int8, linear::Path::base);
   const bool bf16_fuse_ok = (d % 8 == 0) && (d <= 8192);
+  const bool use_fp8_attn = kernels::fp8_attn_supported() && (l_total >= 256);
 
   auto h = c.alloc<__nv_bfloat16>(l_total, d);
   if (!c.is_measuring() && l_cond > 0) {
@@ -405,6 +409,14 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat
     }
     return false;
   }();
+  if (c.is_measuring()) {
+    const char* i8_off = (format_ == linear::Format::int8) ? "shape" : "bf16";
+    perf::state().qkv_chunk.hit(false, "not_applicable", false);
+    perf::state().quant_norm.hit(any_fused_int8, i8_off, false);
+    perf::state().attn_gate.hit(any_fused_int8 || bf16_fuse_ok, "shape", false);
+    perf::state().swiglu_quant.hit(any_fused_int8, i8_off, false);
+    perf::state().mlp_gate.hit(any_fused_int8 || bf16_fuse_ok, "shape", false);
+  }
   auto pre_qkv_ws = any_fused_int8 ? c.alloc_ws(linear::int8::coded_bytes(linear::Input::plain, l_total, d))
                                    : nn::Workspace{};
   bool has_pre_qkv = false;
@@ -450,13 +462,20 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat
         {
           auto qkv_sc = c.scope();
           auto qkv_f16 = c.alloc<__half>(l_total, 3 * d);
+          auto attn_ws = use_fp8_attn ? c.alloc_ws(kernels::fp8_attn_workspace_bytes(l_total, arch_.num_heads))
+                                      : nn::Workspace{};
           if (!c.is_measuring()) {
             const linear::int8::QkvRopeD256 rope{
                 norm_q, norm_k, rope_cos_dev_, rope_sin_dev_, arch_.num_heads, k_block_rms_eps,
                 kernels::k_attn_d256_scale_log2,
             };
             linear::int8::multiply_qkv_rope_d256_f16(qkv_in.view(), qkv_lin.w, rope, qkv_f16.data, c.stream);
-            kernels::attn_d256(qkv_f16.data, attn_out.data, l_total, arch_.num_heads, c.stream);
+            if (use_fp8_attn) {
+              kernels::attn_d256_fp8(qkv_f16.data, attn_out.data, attn_ws.data, attn_ws.bytes, l_total, arch_.num_heads,
+                                     c.stream);
+            } else {
+              kernels::attn_d256(qkv_f16.data, attn_out.data, l_total, arch_.num_heads, c.stream);
+            }
           }
         }
         auto proj_out = c.alloc<__nv_bfloat16>(l_total, d);
@@ -521,12 +540,19 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat
       {
         auto qkv_sc = c.scope();
         auto qkv_buf = c.alloc<__nv_bfloat16>(l_total, 3 * d);
+        auto attn_ws = use_fp8_attn ? c.alloc_ws(kernels::fp8_attn_workspace_bytes(l_total, arch_.num_heads))
+                                    : nn::Workspace{};
         qkv_lin.forward(c, x_norm, qkv_buf);
         if (!c.is_measuring()) {
           auto* qkv_f16 = reinterpret_cast<__half*>(qkv_buf.data);
           kernels::qk_norm_rope_d256_to_f16(qkv_buf.data, qkv_f16, norm_q, norm_k, rope_cos_dev_, rope_sin_dev_,
                                             l_total, arch_.num_heads, k_block_rms_eps, c.stream);
-          kernels::attn_d256(qkv_f16, attn_out.data, l_total, arch_.num_heads, c.stream);
+          if (use_fp8_attn) {
+            kernels::attn_d256_fp8(qkv_f16, attn_out.data, attn_ws.data, attn_ws.bytes, l_total, arch_.num_heads,
+                                   c.stream);
+          } else {
+            kernels::attn_d256(qkv_f16, attn_out.data, l_total, arch_.num_heads, c.stream);
+          }
         }
       }
       auto proj_out = c.alloc<__nv_bfloat16>(l_total, d);
@@ -653,17 +679,22 @@ void Ideogram4Dit::evaluate_step(int step_idx, const float* z_f32_dev, __nv_bflo
   if (!allow_graph) {
     if (!logged_graph_disabled_ && on_block == nullptr) {
       logged_graph_disabled_ = true;
-      perf::state().cuda_graph.record_off(!all_resident ? "streaming_blocks" : "disabled_by_option");
-      perf::state().note("ideogram4_cuda_graph_disabled",
-                         !all_resident ? "streaming blocks (not all resident)" : "disabled by --cuda-graph off");
+      if (graph_mode == plan::CudaGraph::off) {
+        perf::state().cuda_graph.record_off("user");
+      } else {
+        perf::state().cuda_graph.record_off("streaming_blocks");
+        perf::state().note("ideogram4_cuda_graph_disabled", "streaming blocks (not all resident)");
+      }
     }
     run_body(z_f32_dev, v_bf16_dev, all_resident, stream, on_block, on_block_ctx);
     return;
   }
 
+  const int l_total = cond_l_text_ + cond_l_ref_ + cond_l_img_;
   const WarmShapeKey warm{
       device_, cond_l_text_, cond_l_ref_, cond_l_img_, arch_.num_layers, arch_.emb_dim, arch_.num_heads,
       arch_.intermediate_size, linear_chunk_rows(format_), format_,
+      kernels::fp8_attn_supported() && (l_total >= 256),
   };
   if (!graph_cache_.is_warmed(warm)) {
     run_body(z_f32_dev, v_bf16_dev, true, stream, nullptr, nullptr);
@@ -686,12 +717,15 @@ void Ideogram4Dit::evaluate_step(int step_idx, const float* z_f32_dev, __nv_bflo
       scratch_.capacity(),
       stream,
   };
+  model::GraphCacheEntry<GraphKey, std::monostate>* entry = nullptr;
   const model::GraphCaptureResult res = model::capture_or_replay(
-      graph_cache_, key, stream, [&] { run_body(z_f32_dev, v_bf16_dev, true, stream, nullptr, nullptr); });
+      graph_cache_, key, stream, [&] { run_body(z_f32_dev, v_bf16_dev, true, stream, nullptr, nullptr); },
+      [] { return std::monostate{}; }, &entry);
+  const int nodes = entry ? entry->node_count : 0;
   if (res.status == model::GraphReplay::captured) {
-    perf::state().cuda_graph.record_capture();
+    perf::state().cuda_graph.record_capture(nodes);
   } else if (res.status == model::GraphReplay::hit) {
-    perf::state().cuda_graph.record_replay();
+    perf::state().cuda_graph.record_replay(nodes);
   } else if (res.status == model::GraphReplay::fallback) {
     if (!logged_graph_disabled_) {
       logged_graph_disabled_ = true;
