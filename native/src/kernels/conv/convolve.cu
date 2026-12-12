@@ -247,16 +247,80 @@ void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const 
   CUDA_CHECK(cudaGetLastError());
 }
 
+template <Format format, bool Fp16Acc, int bm, int bn, int bk, int wm, int wn, int stages, bool legacy>
+constexpr int tile_smem_bytes() {
+  using T = Tile<format, Fp16Acc, bm, bn, bk, wm, wn, stages, legacy>;
+  using Kernel = typename T::Kernel;
+  constexpr int main_smem = int(sizeof(typename Kernel::SharedStorage));
+  constexpr int epi_smem = int(Kernel::Mma::WarpCount::kCount) * 16 * (Kernel::WarpShape::kN + 4) * int(sizeof(float));
+  return main_smem > epi_smem ? main_smem : epi_smem;
+}
+
 template <Format format, bool Fp16Acc = false>
 void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, const __half* residual, __half* y,
               cudaStream_t stream) {
   constexpr int bk = format == Format::int8 ? 64 : 32;
   const Shape in = x.shape;
+  TELA_CHECK(stride_t > 0 && stride_hw > 0 && in.d >= w.t && in.h >= w.r && in.w >= w.s,
+             "convolve: invalid stride or spatial extent smaller than filter");
   const int z = (in.d - w.t) / stride_t + 1, p = (in.h - w.r) / stride_hw + 1, q = (in.w - w.s) / stride_hw + 1;
+  const int k = w.k;
+  if (in.n <= 0 || z <= 0 || p <= 0 || q <= 0 || k <= 0) return;
   const std::size_t m = std::size_t(in.n) * z * p * q;
-  const int k = w.k, c = in.c;
-  const bool wide = kernels::device_sm_count() >= 100;
+  const int sms = std::max(1, kernels::device_sm_count());
+  const int smem_per_sm = std::max(49152, kernels::device_smem_per_sm());
+  const int smem_optin = std::max(49152, kernels::device_smem_per_block_optin());
   const bool legacy_sm75 = kernels::device_cc() < 80;
+
+  struct Candidate {
+    int bm, bn, wm, wn, smem, smem_legacy;
+  };
+  static constexpr Candidate k_tiles[] = {
+      {32, 64, 32, 32, tile_smem_bytes<format, Fp16Acc, 32, 64, bk, 32, 32, 3, false>(),
+       tile_smem_bytes<format, Fp16Acc, 32, 64, bk, 32, 32, 2, true>()},
+      {64, 64, 32, 32, tile_smem_bytes<format, Fp16Acc, 64, 64, bk, 32, 32, 4, false>(),
+       tile_smem_bytes<format, Fp16Acc, 64, 64, bk, 32, 32, 2, true>()},
+      {64, 128, 32, 64, tile_smem_bytes<format, Fp16Acc, 64, 128, bk, 32, 64, 3, false>(),
+       tile_smem_bytes<format, Fp16Acc, 64, 128, bk, 32, 64, 2, true>()},
+      {128, 128, 32, 64, tile_smem_bytes<format, Fp16Acc, 128, 128, bk, 32, 64, 3, false>(),
+       tile_smem_bytes<format, Fp16Acc, 128, 128, bk, 32, 64, 2, true>()},
+      {128, 128, 64, 64, tile_smem_bytes<format, Fp16Acc, 128, 128, bk, 64, 64, 3, false>(),
+       tile_smem_bytes<format, Fp16Acc, 128, 128, bk, 64, 64, 2, true>()},
+      {64, 256, 32, 64, tile_smem_bytes<format, Fp16Acc, 64, 256, bk, 32, 64, 3, false>(),
+       tile_smem_bytes<format, Fp16Acc, 64, 256, bk, 32, 64, 2, true>()},
+      {128, 256, 64, 64, tile_smem_bytes<format, Fp16Acc, 128, 256, bk, 64, 64, 3, false>(),
+       tile_smem_bytes<format, Fp16Acc, 128, 256, bk, 64, 64, 2, true>()},
+      {256, 128, 64, 64, tile_smem_bytes<format, Fp16Acc, 256, 128, bk, 64, 64, 3, false>(),
+       tile_smem_bytes<format, Fp16Acc, 256, 128, bk, 64, 64, 2, true>()},
+  };
+
+  int best = 0;
+  double best_score = -1.0;
+  for (int i = 0; i < int(sizeof(k_tiles) / sizeof(k_tiles[0])); ++i) {
+    const Candidate& t = k_tiles[i];
+    const int smem = legacy_sm75 ? t.smem_legacy : t.smem;
+    if (smem > smem_optin) continue;
+    const int warps = (t.bm / t.wm) * (t.bn / t.wn);
+    const int max_by_smem = std::max(1, smem_per_sm / std::max(smem, 1));
+    const int ctas_per_sm = std::min(max_by_smem, warps <= 4 ? 2 : 1);
+    const std::size_t gm = div_up(m, std::size_t(t.bm));
+    const std::size_t gn = div_up(std::size_t(k), std::size_t(t.bn));
+    const std::size_t ctas = gm * gn;
+    const std::size_t cap = std::size_t(sms) * std::size_t(ctas_per_sm);
+    const std::size_t waves = div_up(ctas, cap);
+    const double wave_eff = double(ctas) / double(waves * cap);
+    const double pad_eff = (double(m) / double(gm * std::size_t(t.bm))) *
+                           (double(k) / double(gn * std::size_t(t.bn)));
+    const double ai = (2.0 * double(t.bm) * double(t.bn)) / double(t.bm + t.bn);
+    const double tile_eff = ai / (ai + 48.0);
+    const double warp_factor = warps >= 8 ? 1.02 : (warps >= 4 ? 1.0 : 0.94);
+    const double score = wave_eff * pad_eff * tile_eff * warp_factor;
+    if (score > best_score) {
+      best_score = score;
+      best = i;
+    }
+  }
+
   auto run = [&]<int bm, int bn, int wm, int wn, int stages>() {
     if (legacy_sm75) {
       launch<format, Tile<format, Fp16Acc, bm, bn, bk, wm, wn, 2, true>>(
@@ -265,54 +329,16 @@ void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, cons
     }
     launch<format, Tile<format, Fp16Acc, bm, bn, bk, wm, wn, stages, false>>(x, w, stride_t, stride_hw, residual, y, stream);
   };
-
-  if (k < 64 || (m <= 256 && k >= 1024 && wide)) return run.template operator()<32, 64, 32, 32, 3>();
-  if (m <= 1024) return run.template operator()<64, 64, 32, 32, 4>();
-  if (m <= 1280) {
-    if (stride_hw == 1 && ((k <= 512 && (format == Format::int8 || !wide)) || (wide && format == Format::int8)))
-      return run.template operator()<64, 64, 32, 32, 4>();
-    if (!wide && k >= 1024) return run.template operator()<128, 128, 32, 64, 3>();
-    if (wide && k >= 1024 && format == Format::fp16) return run.template operator()<64, 256, 32, 64, 3>();
-    return run.template operator()<64, 128, 32, 64, 3>();
+  switch (best) {
+    case 0: return run.template operator()<32, 64, 32, 32, 3>();
+    case 1: return run.template operator()<64, 64, 32, 32, 4>();
+    case 2: return run.template operator()<64, 128, 32, 64, 3>();
+    case 3: return run.template operator()<128, 128, 32, 64, 3>();
+    case 4: return run.template operator()<128, 128, 64, 64, 3>();
+    case 5: return run.template operator()<64, 256, 32, 64, 3>();
+    case 6: return run.template operator()<128, 256, 64, 64, 3>();
+    default: return run.template operator()<256, 128, 64, 64, 3>();
   }
-  if (m <= 2560) {
-    if (wide && format == Format::int8 && k >= 1024) return run.template operator()<64, 64, 32, 32, 4>();
-    if (k >= 1024) return run.template operator()<128, 256, 64, 64, 3>();
-    if (wide && format == Format::fp16) return run.template operator()<64, 256, 32, 64, 3>();
-    if (!wide && format == Format::int8) return run.template operator()<128, 128, 32, 64, 3>();
-    return run.template operator()<64, 128, 32, 64, 3>();
-  }
-  if (m <= 10240) {
-    if (k <= 256 || (wide && m >= 10240)) {
-      if (wide && format == Format::fp16) return run.template operator()<64, 256, 32, 64, 3>();
-      return run.template operator()<128, 128, 32, 64, 3>();
-    }
-    return run.template operator()<128, 256, 64, 64, 3>();
-  }
-  if (k <= 128) {
-    if (c <= 16) {
-      if (wide) return run.template operator()<128, 128, 64, 64, 3>();
-      return run.template operator()<64, 128, 32, 64, 3>();
-    }
-    if (stride_hw > 1) {
-      if (wide && format == Format::fp16) return run.template operator()<256, 128, 64, 64, 3>();
-      if (wide) return run.template operator()<128, 128, 64, 64, 3>();
-      return run.template operator()<64, 128, 32, 64, 3>();
-    }
-    if ((m >= 1000000 && (!wide || format == Format::int8)) || (wide && m <= 70000 && format == Format::fp16))
-      return run.template operator()<256, 128, 64, 64, 3>();
-    return run.template operator()<128, 128, 64, 64, 3>();
-  }
-  if (w.t == 1 && stride_hw == 1 && m > 100000 && c == 128) return run.template operator()<128, 128, 64, 64, 3>();
-  if (wide && m <= 40000) {
-    if (w.t == 1 && stride_hw == 1 && format == Format::fp16) return run.template operator()<256, 128, 64, 64, 3>();
-    if (w.t == 1 && stride_hw == 1 && format == Format::int8) return run.template operator()<128, 256, 64, 64, 3>();
-    if (stride_hw == 1) return run.template operator()<128, 128, 32, 64, 3>();
-    if (format == Format::fp16) return run.template operator()<64, 256, 32, 64, 3>();
-    return run.template operator()<128, 128, 32, 64, 3>();
-  }
-  if (wide && format == Format::fp16 && c >= 256) return run.template operator()<64, 256, 32, 64, 3>();
-  run.template operator()<128, 256, 64, 64, 3>();
 }
 
 template <Format format>
