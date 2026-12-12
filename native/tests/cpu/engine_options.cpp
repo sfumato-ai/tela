@@ -1993,6 +1993,31 @@ int main() {
 
             const cli::DoctorReport drep = cli::collect_doctor_report(0, scratch / "no_models_here");
             require(drep.os_name == (tela::os::k_is_windows ? "windows" : "linux"), "doctor reports OS");
+            {
+              const fs::path bad_ff = scratch / "no_such_ffmpeg";
+              check::EnvGuard g_bad_ff("TELA_FFMPEG", bad_ff.string()), g_bad_fp("TELA_FFPROBE", bad_ff.string());
+              const cli::DoctorReport bad_doc = cli::collect_doctor_report(0, scratch / "no_models_here");
+              require(!bad_doc.ffmpeg_ok && bad_doc.ffmpeg_version.empty() && !bad_doc.ffprobe_ok,
+                      "doctor handles invalid TELA_FFMPEG/TELA_FFPROBE without crashing");
+              require(bad_doc.env_overrides.count("TELA_FFMPEG") == 1 && bad_doc.env_overrides.count("TELA_FFPROBE") == 1,
+                      "doctor records TELA_FFMPEG/TELA_FFPROBE overrides");
+              if (const auto real_ff = engine::find_media_tool("ffmpeg"); !real_ff.has_value()) {
+                tela::os::unset_env("TELA_FFMPEG");
+                if (const auto sys_ff = engine::find_media_tool("ffmpeg")) {
+                  const fs::path space_dir = scratch / "bin with spaces";
+                  fs::create_directories(space_dir);
+                  const fs::path copied_ff = space_dir / (tela::os::k_is_windows ? "ffmpeg.exe" : "ffmpeg");
+                  std::error_code cp_ec;
+                  fs::copy_file(tela::parse::path_from_utf8(*sys_ff), copied_ff, fs::copy_options::overwrite_existing, cp_ec);
+                  if (!cp_ec) {
+                    tela::os::set_env("TELA_FFMPEG", tela::parse::utf8_from_path(copied_ff).c_str());
+                    const cli::DoctorReport sp_doc = cli::collect_doctor_report(0, scratch / "no_models_here");
+                    require(sp_doc.ffmpeg_ok && !sp_doc.ffmpeg_version.empty(),
+                            "doctor probes TELA_FFMPEG with spaces via os::Process directly");
+                  }
+                }
+              }
+            }
             require(drep.spill_dir == doc_spill && drep.spill_writable && drep.spill_free_bytes > 0,
                     "doctor probes spill_dir writable and free bytes");
             require(drep.ram_budget_bytes == (std::size_t(12) << 30), "doctor reports TELA_RAM_BUDGET");

@@ -689,7 +689,7 @@ void stage_phase1_step_noise(const Buffers& b, const Request& base, const Window
       base.step_noise_video[step].size() < ctx.total_v_floats)
     throw std::runtime_error("sampler: missing step_noise_video for phase 1 step " + std::to_string(step));
   const int slot = step & 1;
-  if (st.step_busy[slot]) st.step_ev[slot].sync();
+  if (st.step_busy[slot]) gpu::sync_stage(st.step_ev[slot]);
   copy_video(base.step_noise_video[step].data(), base.video_t, win.video_begin, st.step_nv[slot], ctx.win_t, 0, ctx.win_t, ctx.hw);
   CUDA_CHECK(cudaMemcpyAsync(b.latents.step_noise, st.step_nv[slot], ctx.win_v_floats * sizeof(float),
                              cudaMemcpyHostToDevice, stream));
@@ -748,7 +748,7 @@ void run_phase1_steps(Model& model, const Request& base, const WindowContext& ct
       marks[std::size_t(step + 1)].record(stream);
     } else {
       marks[1].record(stream);
-      marks[1].sync();
+      gpu::sync_diagnostic(marks[1]);
       float ms_f = 0.f;
       CUDA_CHECK(cudaEventElapsedTime(&ms_f, marks[0], marks[1]));
       result.step_ms.push_back(double(ms_f));
@@ -974,7 +974,7 @@ void stage_joint_window(const Buffers& b, const Request& base, const WindowConte
                         std::size_t wi, const std::vector<float>& x_video, const std::vector<float>& x_audio,
                         std::size_t clean_a_slot, std::size_t mask_a_slot, std::size_t mask_v_slot, WinSlot& sl,
                         cudaStream_t stream) {
-  if (sl.h2d_busy) sl.h2d_ev.sync();
+  if (sl.h2d_busy) gpu::sync_stage(sl.h2d_ev);
   copy_video(x_video.data(), base.video_t, win.video_begin, sl.x_v, ctx.win_t, 0, ctx.win_t, ctx.hw);
   copy_audio(x_audio.data(), base.audio_t, win.audio_begin, sl.x_a, ctx.win_audio_t, 0, ctx.win_audio_t);
   if (clean_a_slot > 0 && base.clean_audio.size() >= ctx.total_a_floats)
@@ -1042,7 +1042,7 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
     auto retire = [&](std::size_t r_wi, int r_slot) {
       const ContextWindow& rw = windows[r_wi];
       WinSlot& rsl = slots.s[r_slot];
-      rsl.d2h_ev.sync();
+      gpu::sync_download(rsl.d2h_ev);
       if (r_wi > 0) {
         const double l1 = overlap_rel_l1(prev_den_v.data(), windows[r_wi - 1].video_begin, ctx.win_t, rsl.den_v, rw.video_begin, ctx.win_t, ctx.hw);
         seam_sum += l1; seam_max = std::max(seam_max, l1); ++seam_pairs;

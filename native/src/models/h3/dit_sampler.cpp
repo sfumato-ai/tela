@@ -173,7 +173,7 @@ struct StepNoiseStage {
   ~StepNoiseStage() noexcept {
     if (!pinned) return;
     for (int i = 0; i < 2; ++i) {
-      if (busy[i]) done[i].sync_nothrow();
+      if (busy[i]) gpu::drain_teardown(done[i]);
     }
   }
 };
@@ -194,7 +194,7 @@ void stage_step_noise(const Request& request, const Latents& latents, int step, 
     throw std::runtime_error("step_sampler: step_noise_audio[" + std::to_string(step) + "] size mismatch");
   if (stage && stage->pinned) {
     const int slot = step & 1;
-    if (stage->busy[slot]) stage->done[slot].sync();
+    if (stage->busy[slot]) gpu::sync_stage(stage->done[slot]);
     float* dst = stage->slots[slot];
     std::memcpy(dst, nv.data(), latents.video_floats * sizeof(float));
     if (audio_floats > 0)
@@ -271,7 +271,7 @@ struct TimerEvents {
     begin.record(stream);
     work();
     end.record(stream);
-    end.sync();
+    gpu::sync_diagnostic(end);
     float ms = 0.f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, begin, end));
     return double(ms);
@@ -1131,7 +1131,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
                                    request.video_t, request.video_h, request.video_w, 0.0, stream);
       }
     }
-    marks[std::size_t(run_steps)].sync();
+    gpu::sync_diagnostic(marks[std::size_t(run_steps)]);
     result.step_ms.reserve(std::size_t(run_steps));
     for (int step = 0; step < run_steps; ++step) {
       float ms = 0.f;

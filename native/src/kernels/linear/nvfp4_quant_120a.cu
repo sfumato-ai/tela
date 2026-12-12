@@ -261,7 +261,6 @@ __global__ void __launch_bounds__(256, 1)
 
   const int tid = int(threadIdx.x);
   const int wid = tid >> 5, lane = tid & 31;
-  kernels::pdl_wait();
   const int wk = wid >> 2, wn = wid & 3;
   const int num_g = cols / kBKQ;
 
@@ -276,6 +275,7 @@ __global__ void __launch_bounds__(256, 1)
   const std::size_t roff = std::size_t(grow) * cols;
   const std::uint64_t pf = l2::policy<l2::Evict::first>();
   const std::uint64_t pl = l2::policy<l2::Evict::last>();
+  kernels::pdl_wait();
 
   std::size_t mod_off = 0;
   float inv_rms = 0.f;
@@ -479,7 +479,6 @@ void launch_quantize_120a(Input input, const __nv_bfloat16* x, int rows, int col
   const bool has_lora = (w.rank > 0 && w.lora_down != nullptr);
   const bool h16 = (w.hadamard == k_block_elems);
   const bool write_swiglu = (input == Input::swiglu && has_lora);
-  const bool pdl = kernels::device_supports_pdl();
   auto* codes = static_cast<std::uint8_t*>(const_cast<void*>(out.codes));
   auto* bs = const_cast<std::uint8_t*>(out.block_scale);
   const bool fused_r32 =
@@ -494,7 +493,7 @@ void launch_quantize_120a(Input input, const __nv_bfloat16* x, int rows, int col
       kernels::configure_smem<fused_nvfp4_lora_down_r32_120a_kernel<H16, false, false, false>>(int(smem_bytes));
       CUDA_CHECK(kernels::pdl_launch(
           fused_nvfp4_lora_down_r32_120a_kernel<H16, false, false, false>, dim3((rows + 7) / 8), dim3(256), smem_bytes,
-          stream, pdl, const_cast<__nv_bfloat16*>(x), w.smooth_scale, w.lora_down, codes,
+          stream, true, const_cast<__nv_bfloat16*>(x), w.smooth_scale, w.lora_down, codes,
           reinterpret_cast<std::uint32_t*>(bs), const_cast<float*>(out.scale), const_cast<__nv_bfloat16*>(out.lora_t),
           dummy, 0, rows, cols, out.scale_stride, static_cast<__nv_bfloat16*>(nullptr)));
     });
@@ -520,7 +519,7 @@ void launch_quantize_120a(Input input, const __nv_bfloat16* x, int rows, int col
         blocks_per_row,
         [&]<int T, int B>() {
           CUDA_CHECK(kernels::pdl_launch(quantize_activations_fast_120a_kernel<H16, T, B, WS>, dim3(rows), dim3(T), 0,
-                                         stream, pdl, input, x, w.smooth_scale, swiglu_buf, codes, bs_u32, row_s2,
+                                         stream, true, input, x, w.smooth_scale, swiglu_buf, codes, bs_u32, row_s2,
                                          rows, cols, out.scale_stride));
         },
         [&]() {
@@ -542,7 +541,6 @@ void launch_quantize_norm_120a(const NormArgs& args, bool has_res, __nv_bfloat16
   const bool has_lora = (w.rank > 0 && w.lora_down != nullptr);
   const bool h16 = (w.hadamard == k_block_elems);
   const bool write_norm = (norm_out != nullptr);
-  const bool pdl = kernels::device_supports_pdl();
   auto* codes = static_cast<std::uint8_t*>(const_cast<void*>(out.codes));
   auto* bs = const_cast<std::uint8_t*>(out.block_scale);
   const bool fused_r32 = !is_a8 && has_lora && w.rank == k_default_rank && (cols % 256) == 0 && cols <= 5376;
@@ -555,7 +553,7 @@ void launch_quantize_norm_120a(const NormArgs& args, bool has_res, __nv_bfloat16
       kernels::configure_smem<fused_nvfp4_lora_down_r32_120a_kernel<H16, true, Res, WN>>(int(smem_bytes));
       CUDA_CHECK(kernels::pdl_launch(
           fused_nvfp4_lora_down_r32_120a_kernel<H16, true, Res, WN>, dim3((rows + 7) / 8), dim3(256), smem_bytes,
-          stream, pdl, x, w.smooth_scale, w.lora_down, codes, reinterpret_cast<std::uint32_t*>(bs),
+          stream, true, x, w.smooth_scale, w.lora_down, codes, reinterpret_cast<std::uint32_t*>(bs),
           const_cast<float*>(out.scale), const_cast<__nv_bfloat16*>(out.lora_t), args, begin, rows, cols,
           out.scale_stride, WN ? norm_out : static_cast<__nv_bfloat16*>(nullptr)));
     });
@@ -568,7 +566,7 @@ void launch_quantize_norm_120a(const NormArgs& args, bool has_res, __nv_bfloat16
     dispatch_bool(has_res, h16, write_norm, [&]<bool Res, bool H16, bool WN>() {
       auto launch_fast = [&]<int T>() {
         CUDA_CHECK(kernels::pdl_launch(quantize_norm_mxfp8_fast_120a_kernel<Res, H16, T, WN>, dim3(rows), dim3(T), 0,
-                                       stream, pdl, args, x, w.smooth_scale, norm_out, begin, rows, codes, bs_u16,
+                                       stream, true, args, x, w.smooth_scale, norm_out, begin, rows, codes, bs_u16,
                                        cols, out.scale_stride));
       };
       if (blocks_per_row <= 256) launch_fast.template operator()<256>();
@@ -590,7 +588,7 @@ void launch_quantize_norm_120a(const NormArgs& args, bool has_res, __nv_bfloat16
         blocks_per_row,
         [&]<int T, int B>() {
           CUDA_CHECK(kernels::pdl_launch(quantize_norm_fast_120a_kernel<Res, H16, T, B, WN>, dim3(rows), dim3(T), 0,
-                                         stream, pdl, args, x, w.smooth_scale, norm_out, begin, rows, codes, bs_u32,
+                                         stream, true, args, x, w.smooth_scale, norm_out, begin, rows, codes, bs_u32,
                                          row_s2, cols, out.scale_stride));
         },
         [&]() {

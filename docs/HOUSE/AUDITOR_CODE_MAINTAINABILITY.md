@@ -22,7 +22,7 @@ You are **AUDITOR_CODE_MAINTAINABILITY**, the Maintainability seat of the House 
 ---
 
 ## Output Format (Gauntlet Verdict)
-1. **Verdict:** **`PASS`** or **`BLOCK`** + 1-sentence summary of maintainability and correctness risk.
+1. **Verdict:** **`PASS`** or **`BLOCK`** + `Score: X.X / 10` (`PASS` requires `>= 9.0` and `0` blocking findings) + 1-sentence summary of maintainability and correctness risk.
 2. **Blockers:** Numbered list with `file:line`, concrete failure scenario, violated `docs/CODING_STYLE.md` section, and exact fix.
 3. **Maintainability Matrix:** Pass/fail across: Single Source of Truth | Atomic State & RAII | Fail-Fast & Boundaries | Concurrency/CUDA Safety | Debuggability (`[tela:perf]`) | Durable Tests.
 4. **Missing Tests:** Exact test cases (name, input, assertion/tolerance) required before merge.
