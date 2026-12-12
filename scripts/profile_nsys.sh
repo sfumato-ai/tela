@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Linux/WSL bash wrapper for Nsight Systems profiling.
 set -euo pipefail
 
 usage() {
@@ -20,6 +21,8 @@ while [[ $# -gt 0 ]]; do
     *) break ;;
   esac
 done
+
+OUT="${OUT%.nsys-rep}"
 
 if [[ $# -eq 0 ]]; then
   usage
@@ -54,8 +57,14 @@ echo "==> Nsight Systems Summary (top GPU kernels, memory copy stalls, CUDA API,
 echo ""
 echo "==> CUDA Graph & Sync Sanity Check"
 if command -v python3 >/dev/null 2>&1; then
-  API_CSV="$("$NSYS" stats --quiet --format csv --output - --report cuda_api_sum "${OUT}.nsys-rep" 2>/dev/null || true)"
-  printf '%s\n' "$API_CSV" | python3 -c '
+  STATS_INPUT="${OUT}.nsys-rep"
+  if [[ -f "${OUT}.sqlite" ]]; then
+    STATS_INPUT="${OUT}.sqlite"
+  fi
+  API_ERR_FILE="$(mktemp)"
+  trap 'rm -f "$API_ERR_FILE"' EXIT
+  if API_CSV="$("$NSYS" stats --format csv --output - --report cuda_api_sum "$STATS_INPUT" 2>"$API_ERR_FILE")"; then
+    printf '%s\n' "$API_CSV" | python3 -c '
 import csv
 import io
 import sys
@@ -80,7 +89,7 @@ if time_col:
     low_t = time_col.lower()
     if "(ms)" in low_t:
         time_scale_to_ms = 1.0
-    elif "(us)" in low_t or "(µs)" in low_t:
+    elif "(us)" in low_t or "(\u00b5s)" in low_t or "(\u03bcs)" in low_t:
         time_scale_to_ms = 1e-3
     elif "(s)" in low_t:
         time_scale_to_ms = 1e3
@@ -161,6 +170,12 @@ if dev_sync_calls > 0:
         f"({dev_sync_ms:.2f} ms) — check for full-device stalls!"
     )
 '
+  else
+    rc=$?
+    echo "  error: nsys stats cuda_api_sum failed (exit $rc):" >&2
+    cat "$API_ERR_FILE" >&2
+    exit "$rc"
+  fi
 else
   echo "  (python3 not found; inspect cuda_api_sum table above)"
 fi

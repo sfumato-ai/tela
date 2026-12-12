@@ -39,9 +39,9 @@ Every generation run writes one structured summary line to `stderr` right after 
 `tela` emits a `[tela:perf:warn]` line automatically whenever any of the following occur:
 
 - Any DiT fusion (`qkv_chunk`, `quant_norm`, `attn_gate`, `swiglu_quant`, `mlp_gate`) unexpectedly drops to `OFF`.
-- `cuda_graph` unexpectedly drops to `OFF` (any reason other than `user`, `not_applicable`, or explicit `--cuda-graph off`).
+- `cuda_graph` unexpectedly drops to `OFF` (or partially falls back via `cuda_graph=ON(partial=<reason>)`) for any reason other than `user`, `not_applicable`, `disabled`, `single_step`, `gpu_limit`, or `hessian_capture`.
 - `pdl` is `OFF` on `sm >= 90` (any reason other than `sm<90` or `user`).
-- `l2_pin` unexpectedly fails or stays disabled when hardware supports it (any reason other than `small_l2`, `not_applicable`, or `user`).
+- `l2_pin` unexpectedly fails or stays disabled when hardware supports persisting L2 (`persistingL2CacheMaxSize > 0`; any reason other than `unsupported`, `small_l2`, `not_applicable`, or `user`).
 - `text_evictions > 0`, `heap_parks > 0`, or any `perf::state().note(...)` fallback fires.
 
 ### Adding a New Fallback Hook

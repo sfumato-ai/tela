@@ -1261,7 +1261,7 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
   if (!perf::state().pdl.seen.load(std::memory_order_acquire))
     perf::state().pdl.record_off(model.profile.facts.cc < 90 ? "sm<90" : "not_enabled");
   if (!perf::state().l2_pin.seen.load(std::memory_order_acquire))
-    perf::state().l2_pin.record_off(model.profile.facts.l2 < (32ull << 20) ? "small_l2" : "not_enabled");
+    perf::state().l2_pin.record_off(model.profile.facts.persisting_l2_max == 0 ? "unsupported" : "not_enabled");
 
   const float* out_src = (request.stop_after_step > 0) ? b.denoised : b.x;
   result.video.resize(video_floats);

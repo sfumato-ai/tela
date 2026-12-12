@@ -64,11 +64,15 @@ namespace detail {
 
 inline void latch_off(std::atomic<const char*>& slot, std::atomic<bool>& warn_slot, const char* reason,
                       bool is_warn) noexcept {
-  const char* cur = slot.load(std::memory_order_acquire);
-  const bool was_warn = warn_slot.load(std::memory_order_acquire);
-  if (!cur || (is_warn && !was_warn)) {
-    slot.store(reason ? reason : "unknown", std::memory_order_relaxed);
-    if (is_warn) warn_slot.store(true, std::memory_order_release);
+  const char* val = reason ? reason : "unknown";
+  if (!is_warn) {
+    const char* expected = nullptr;
+    (void)slot.compare_exchange_strong(expected, val, std::memory_order_release, std::memory_order_relaxed);
+    return;
+  }
+  if (!warn_slot.load(std::memory_order_acquire)) {
+    slot.store(val, std::memory_order_release);
+    warn_slot.store(true, std::memory_order_release);
   }
 }
 
@@ -94,26 +98,27 @@ struct CudaGraphStats {
   static bool is_expected_off(const char* reason) noexcept {
     if (!reason) return false;
     const std::string_view r(reason);
-    return r == "user" || r == "not_applicable";
+    return r == "user" || r == "not_applicable" || r == "disabled" || r == "single_step" || r == "gpu_limit" ||
+           r == "hessian_capture";
   }
 
   void record_off(const char* reason, bool is_warn) noexcept {
-    seen.store(true, std::memory_order_release);
     detail::latch_off(off_reason, warn_off, reason, is_warn);
+    seen.store(true, std::memory_order_release);
   }
 
   void record_off(const char* reason) noexcept { record_off(reason, !is_expected_off(reason)); }
 
   void record_capture(int graph_nodes = 0) noexcept {
-    seen.store(true, std::memory_order_release);
     if (graph_nodes > 0) nodes.store(graph_nodes, std::memory_order_relaxed);
-    captures.fetch_add(1, std::memory_order_relaxed);
+    captures.fetch_add(1, std::memory_order_release);
+    seen.store(true, std::memory_order_release);
   }
 
   void record_replay(int graph_nodes = 0) noexcept {
-    seen.store(true, std::memory_order_release);
     if (graph_nodes > 0) nodes.store(graph_nodes, std::memory_order_relaxed);
-    replays.fetch_add(1, std::memory_order_relaxed);
+    replays.fetch_add(1, std::memory_order_release);
+    seen.store(true, std::memory_order_release);
   }
 };
 
@@ -137,13 +142,13 @@ struct PdlStats {
   }
 
   void record_launch(std::size_t count = 1) noexcept {
+    launches.fetch_add(count, std::memory_order_release);
     seen.store(true, std::memory_order_release);
-    launches.fetch_add(count, std::memory_order_relaxed);
   }
 
   void record_off(const char* reason, bool is_warn) noexcept {
-    seen.store(true, std::memory_order_release);
     detail::latch_off(off_reason, warn_off, reason, is_warn);
+    seen.store(true, std::memory_order_release);
   }
 
   void record_off(const char* reason) noexcept { record_off(reason, !is_expected_off(reason)); }
@@ -167,18 +172,18 @@ struct L2PinStats {
   static bool is_expected_off(const char* reason) noexcept {
     if (!reason) return false;
     const std::string_view r(reason);
-    return r == "small_l2" || r == "not_applicable" || r == "user";
+    return r == "unsupported" || r == "small_l2" || r == "not_applicable" || r == "user";
   }
 
   void record_on(std::size_t pinned, std::size_t l2) noexcept {
-    pinned_bytes.store(pinned, std::memory_order_relaxed);
     l2_bytes.store(l2, std::memory_order_relaxed);
+    pinned_bytes.store(pinned, std::memory_order_release);
     seen.store(true, std::memory_order_release);
   }
 
   void record_off(const char* reason, bool is_warn) noexcept {
-    seen.store(true, std::memory_order_release);
     detail::latch_off(off_reason, warn_off, reason, is_warn);
+    seen.store(true, std::memory_order_release);
   }
 
   void record_off(const char* reason) noexcept { record_off(reason, !is_expected_off(reason)); }

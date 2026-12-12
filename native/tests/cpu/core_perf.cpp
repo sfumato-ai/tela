@@ -68,7 +68,21 @@ void test_cuda_graph_formatting_and_warnings() {
           "partial graph replay summary mismatch: " + st.cuda_graph_summary());
   require(st.format_warnings().empty(), "non-warn partial reason must not warn");
 
-  for (const char* expected_off : {"user", "not_applicable"}) {
+  st.reset();
+  st.cuda_graph.record_replay(256);
+  st.cuda_graph.record_off("capture_failed");
+  require(st.cuda_graph_summary() == "ON(nodes=256,replays=1,partial=capture_failed)",
+          "warn partial graph replay summary mismatch: " + st.cuda_graph_summary());
+  {
+    const std::string warns = st.format_warnings();
+    require(contains(warns, "cuda_graph=ON(partial=capture_failed)"),
+            "partial replay warning must report cuda_graph=ON(partial=capture_failed), got '" + warns + "'");
+    require(!contains(warns, "cuda_graph=OFF("),
+            "partial replay warning must not contradict ON summary with OFF, got '" + warns + "'");
+  }
+
+  for (const char* expected_off :
+       {"user", "not_applicable", "disabled", "single_step", "gpu_limit", "hessian_capture"}) {
     st.reset();
     st.cuda_graph.record_off(expected_off);
     require(st.cuda_graph_summary() == std::string("OFF(") + expected_off + ")",
@@ -76,11 +90,6 @@ void test_cuda_graph_formatting_and_warnings() {
     require(st.format_warnings().empty(),
             std::string("cuda_graph=OFF(") + expected_off + ") must not warn, got " + st.format_warnings());
   }
-
-  st.reset();
-  st.cuda_graph.record_off("disabled", false);
-  require(st.cuda_graph_summary() == "OFF(disabled)", "explicit disabled summary mismatch");
-  require(st.format_warnings().empty(), "explicit non-warn disabled must not warn");
 
   for (const char* unexpected_off :
        {"tokens_above_auto", "streamed_branch", "spark_reblock", "capture_failed", "streamed_blocks"}) {
@@ -144,7 +153,7 @@ void test_l2_pin_formatting_and_warnings() {
   st.l2_pin.record_on((9ull << 19), 6ull << 20);
   require(st.l2_pin_summary() == "ON(4.5/6.0MiB)", "expected fractional ON(4.5/6.0MiB), got " + st.l2_pin_summary());
 
-  for (const char* expected_off : {"small_l2", "not_applicable", "user"}) {
+  for (const char* expected_off : {"unsupported", "small_l2", "not_applicable", "user"}) {
     st.reset();
     st.l2_pin.record_off(expected_off);
     require(st.l2_pin_summary() == std::string("OFF(") + expected_off + ")",
@@ -153,7 +162,7 @@ void test_l2_pin_formatting_and_warnings() {
             std::string("l2_pin=OFF(") + expected_off + ") must not warn, got " + st.format_warnings());
   }
 
-  for (const char* unexpected_off : {"not_enabled", "unsupported"}) {
+  for (const char* unexpected_off : {"not_enabled", "set_limit_failed"}) {
     st.reset();
     st.l2_pin.record_off(unexpected_off);
     const std::string want = std::string("l2_pin=OFF(") + unexpected_off + ")";
@@ -195,13 +204,13 @@ void test_full_summary_and_combined_warnings() {
   st.reset();
   st.cuda_graph.record_off("spark_reblock");
   st.pdl.record_off("not_enabled");
-  st.l2_pin.record_off("unsupported");
+  st.l2_pin.record_off("not_enabled");
   st.text_evictions.store(1);
   st.record_heap_park("dwd_vram");
   const std::string warns = st.format_warnings();
   require(contains(warns, "cuda_graph=OFF(spark_reblock)"), "missing cuda_graph warning: " + warns);
   require(contains(warns, "pdl=OFF(not_enabled)"), "missing pdl warning: " + warns);
-  require(contains(warns, "l2_pin=OFF(unsupported)"), "missing l2_pin warning: " + warns);
+  require(contains(warns, "l2_pin=OFF(not_enabled)"), "missing l2_pin warning: " + warns);
   require(contains(warns, "text_evictions=1"), "missing text_evictions warning: " + warns);
   require(contains(warns, "heap_parks=1 (dwd_vram)"), "missing heap_parks warning: " + warns);
 }

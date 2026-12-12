@@ -69,7 +69,7 @@ void State::note(const char* tag, const char* reason) {
 
 std::string State::cuda_graph_summary() const {
   if (!cuda_graph.seen.load(std::memory_order_acquire)) return "N/A";
-  const int reps = cuda_graph.replays.load(std::memory_order_relaxed);
+  const int reps = cuda_graph.replays.load(std::memory_order_acquire);
   const int node_count = cuda_graph.nodes.load(std::memory_order_relaxed);
   const char* reason = cuda_graph.off_reason.load(std::memory_order_acquire);
   if (reps > 0) {
@@ -81,7 +81,7 @@ std::string State::cuda_graph_summary() const {
 
 std::string State::pdl_summary() const {
   if (!pdl.seen.load(std::memory_order_acquire)) return "N/A";
-  const std::size_t count = pdl.launches.load(std::memory_order_relaxed);
+  const std::size_t count = pdl.launches.load(std::memory_order_acquire);
   if (count > 0) return std::format("ON(launches={})", count);
   const char* reason = pdl.off_reason.load(std::memory_order_acquire);
   return std::format("OFF({})", reason ? reason : "not_enabled");
@@ -89,9 +89,9 @@ std::string State::pdl_summary() const {
 
 std::string State::l2_pin_summary() const {
   if (!l2_pin.seen.load(std::memory_order_acquire)) return "N/A";
-  const std::size_t pinned = l2_pin.pinned_bytes.load(std::memory_order_relaxed);
-  const std::size_t l2 = l2_pin.l2_bytes.load(std::memory_order_relaxed);
+  const std::size_t pinned = l2_pin.pinned_bytes.load(std::memory_order_acquire);
   if (pinned > 0) {
+    const std::size_t l2 = l2_pin.l2_bytes.load(std::memory_order_relaxed);
     constexpr double k_mib = double(std::size_t(1) << 20);
     return std::format("ON({:.1f}/{:.1f}MiB)", double(pinned) / k_mib, double(l2) / k_mib);
   }
@@ -144,14 +144,16 @@ std::string State::format_warnings() const {
     }
   }
   if (cuda_graph.warn_off.load(std::memory_order_acquire)) {
+    const int reps = cuda_graph.replays.load(std::memory_order_acquire);
     const char* reason = cuda_graph.off_reason.load(std::memory_order_acquire);
-    add_warn(std::format("cuda_graph=OFF({})", reason ? reason : "unknown"));
+    if (reps > 0) add_warn(std::format("cuda_graph=ON(partial={})", reason ? reason : "unknown"));
+    else add_warn(std::format("cuda_graph=OFF({})", reason ? reason : "unknown"));
   }
-  if (pdl.warn_off.load(std::memory_order_acquire) && pdl.launches.load(std::memory_order_relaxed) == 0) {
+  if (pdl.warn_off.load(std::memory_order_acquire) && pdl.launches.load(std::memory_order_acquire) == 0) {
     const char* reason = pdl.off_reason.load(std::memory_order_acquire);
     add_warn(std::format("pdl=OFF({})", reason ? reason : "unknown"));
   }
-  if (l2_pin.warn_off.load(std::memory_order_acquire) && l2_pin.pinned_bytes.load(std::memory_order_relaxed) == 0) {
+  if (l2_pin.warn_off.load(std::memory_order_acquire) && l2_pin.pinned_bytes.load(std::memory_order_acquire) == 0) {
     const char* reason = l2_pin.off_reason.load(std::memory_order_acquire);
     add_warn(std::format("l2_pin=OFF({})", reason ? reason : "unknown"));
   }

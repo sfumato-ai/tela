@@ -217,8 +217,7 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
                          const plan::Settings& attention, cudaStream_t stream, EagerBlocksFn run_eager, void* ctx) {
   const GraphGate gate = check_graph_gate(model, request, step, steps, sigma, attention, stream);
   if (!gate.eligible) {
-    const bool warn = attention.cuda_graph != plan::CudaGraph::off && !perf::CudaGraphStats::is_expected_off(gate.reason);
-    perf::state().cuda_graph.record_off(gate.reason, warn);
+    perf::state().cuda_graph.record_off(gate.reason);
     run_eager(ctx, true);
     return;
   }
@@ -234,7 +233,7 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
   if (chunked_qkv && !has_lagged) {
     run_eager(ctx, true);
     cache.mark_warmed(shape);
-    if (steps < 2) perf::state().cuda_graph.record_off("single_step", false);
+    if (steps < 2) perf::state().cuda_graph.record_off("single_step");
     return;
   }
 
@@ -244,11 +243,11 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
     if (!cache.is_warmed(shape)) {
       run_eager(ctx, true);
       cache.mark_warmed(shape);
-      if (steps < 2) perf::state().cuda_graph.record_off("single_step", false);
+      if (steps < 2) perf::state().cuda_graph.record_off("single_step");
       return;
     }
     if (attention.cuda_graph == plan::CudaGraph::auto_ && steps < 2) {
-      perf::state().cuda_graph.record_off("single_step", false);
+      perf::state().cuda_graph.record_off("single_step");
       run_eager(ctx, true);
       return;
     }
@@ -291,7 +290,7 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
   }
 
   merge_perf_snapshot(entry->payload);
-  const int graph_nodes = entry ? entry->node_count : 0;
+  const int graph_nodes = entry->node_count;
   if (res.status == GraphReplay::captured) perf::state().cuda_graph.record_capture(graph_nodes);
   perf::state().cuda_graph.record_replay(graph_nodes);
 }

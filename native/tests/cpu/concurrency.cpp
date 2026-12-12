@@ -308,10 +308,21 @@ void test_perf_and_log_stress() {
         (void)perf::state().ref_cache_summary();
         (void)perf::state().format_warnings();
       } else {
-        perf::state().qkv_chunk.hit((i & 1) == 0, "mixed", true);
-        perf::state().record_heap_park("mixed_park");
-        perf::state().set_ref_cache({.active = (i & 1) == 0, .steps = "0..2", .ref_pct = 40});
-        perf::state().note("mixed_note", "reason");
+        auto& st = perf::state();
+        st.qkv_chunk.hit((i & 1) == 0, "mixed", true);
+        if ((i & 1) == 0) {
+          st.cuda_graph.record_capture(64);
+          st.cuda_graph.record_replay(64);
+          st.pdl.record_launch();
+          st.l2_pin.record_on(24ull << 20, 72ull << 20);
+        } else {
+          st.cuda_graph.record_off((t & 1) == 0 ? "user" : "capture_failed");
+          st.pdl.record_off((t & 1) == 0 ? "sm<90" : "not_enabled");
+          st.l2_pin.record_off((t & 1) == 0 ? "unsupported" : "not_enabled");
+        }
+        st.record_heap_park("mixed_park");
+        st.set_ref_cache({.active = (i & 1) == 0, .steps = "0..2", .ref_pct = 40});
+        st.note("mixed_note", "reason");
         if ((i & 7) == 0) log("tsan_log", "t=" + std::to_string(t) + " i=" + std::to_string(i));
       }
     }
