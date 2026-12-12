@@ -226,7 +226,7 @@ struct Codecs::Impl {
     text_est_bytes = paths.text_encoder.empty()
                          ? 0
                          : text_encoder::estimate_host_bytes(paths.text_encoder, paths.text_precision);
-    if (can_keep_resident()) preload_all();
+    if (can_preload()) preload_all();
   }
 
   ~Impl() {
@@ -295,12 +295,16 @@ struct Codecs::Impl {
     return prompt_stream;
   }
 
-  bool can_keep_resident() const noexcept {
-    const bool preload = is_preload_codecs.load(std::memory_order_acquire);
-    if (!preload) {
+  bool can_preload() const noexcept {
+    if (!is_preload_codecs.load(std::memory_order_acquire)) {
       degraded_reason.store("preload_disabled", std::memory_order_release);
       return false;
     }
+    return can_keep_resident();
+  }
+
+  bool can_keep_resident() const noexcept {
+    const bool preload = is_preload_codecs.load(std::memory_order_acquire);
     bool warm = false;
     std::size_t text_owned_ram = 0;
     {
@@ -315,13 +319,20 @@ struct Codecs::Impl {
       const std::size_t k_hyst = std::min(std::size_t(256) << 20, os::host_reserve_bytes(b.total_bytes) / 2);
       b.avail_bytes = vram::sat_add(b.avail_bytes, k_hyst);
     }
-    if (os::plan_host_tier(extra_ram, 0, b) != os::HostTier::disk) {
+    const std::size_t usable_vram =
+        preload ? 0 : vram::usable_bytes_or_fallback(device, 0, vram_budget.load(std::memory_order_acquire));
+    const vram::CodecRetain retain = vram::eval_codec_retention(extra_ram, b, usable_vram, preload);
+    if (retain == vram::CodecRetain::keep) {
       degraded_reason.store("", std::memory_order_release);
       logged_degraded.store(false, std::memory_order_release);
       return true;
     }
+    if (retain == vram::CodecRetain::vram_tight) {
+      degraded_reason.store("vram_tight", std::memory_order_release);
+      return false;
+    }
     degraded_reason.store("host_ram_insufficient", std::memory_order_release);
-    if (!logged_degraded.exchange(true, std::memory_order_acq_rel)) {
+    if (preload && !logged_degraded.exchange(true, std::memory_order_acq_rel)) {
       log("codecs",
           std::format("preload_codecs degraded to disk (reason=host_ram_insufficient need_gib={:.2f} avail_gib={:.2f} "
                       "total_gib={:.2f})",
@@ -351,7 +362,7 @@ struct Codecs::Impl {
     }
     const text_encoder::OpenOptions opts{
         .precision = paths.text_precision,
-        .allow_pin = can_keep_resident(),
+        .allow_pin = can_preload(),
         .load_vision = true,
         .vram_budget_bytes = vram_budget.load(std::memory_order_acquire),
         .added_tokens = model::prompt_format::added_tokens(),
@@ -479,9 +490,9 @@ struct Codecs::Impl {
       if (video_dec) video_dec->set_vram_budget(budget);
       if (image_dec) image_dec->set_vram_budget(budget);
     }
-    if (can_keep_resident()) {
+    if (can_preload()) {
       preload_all();
-    } else {
+    } else if (!can_keep_resident()) {
       std::lock_guard<std::mutex> lock(state_mu);
       text.reset();
       video_enc.reset();

@@ -5,6 +5,8 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/launch.cuh"
+#include "kernels/common/pdl.cuh"
 #include "kernels/common/reduce.cuh"
 
 #include <algorithm>
@@ -93,17 +95,19 @@ __global__ void project_kernel(const float* __restrict__ curve, int n, const uin
                                const float* __restrict__ bias, int outputs, float* __restrict__ out) {
   const int column = blockIdx.x * blockDim.x + threadIdx.x;
   if (column >= outputs) return;
+  kernels::pdl_wait();
   const Floats8 weights = unpack(w[column]);
   const double b = bias[column];
   for (int row = 0; row < n; ++row) {
     const Floats8 c = load_floats(curve + std::size_t(row) * vector_width);
     double sum = b;
     for (int k = 0; k < vector_width; ++k) sum = fma(double(c.v[k]), double(weights.v[k]), sum);
+    if (row + 1 == n) kernels::pdl_launch_dependents();
     out[std::size_t(row) * outputs + column] = __double2float_rn(sum);
   }
 }
 
-template <bool PerRow, int Threads, int MaxPerThread>
+template <bool PerRow, int Threads, int MaxPerThread, l2::Evict E>
 __global__ void __launch_bounds__(Threads)
 modulate_cta_kernel(const uint4* __restrict__ x, const uint4* __restrict__ weight, float eps, const float* shift,
                     const float* scale, int stride,
@@ -114,7 +118,8 @@ modulate_cta_kernel(const uint4* __restrict__ x, const uint4* __restrict__ weigh
   [[maybe_unused]] __shared__ int s_mod[2];
   const int vectors = width / vector_width;
   const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  const std::uint64_t pol = l2::policy<E>();
+  kernels::pdl_wait();
   int buf = 0;
   for (int r = 0; r < (PerRow ? 1 : count_or_rows); ++r) {
     int begin = 0, end = count_or_rows;
@@ -136,7 +141,7 @@ modulate_cta_kernel(const uint4* __restrict__ x, const uint4* __restrict__ weigh
       for (int i = 0; i < MaxPerThread; ++i) {
         const int v = tid + i * Threads;
         if (v < vectors) {
-          held[i] = l2::ld_stream<l2::Evict::first>(in + v, pol);
+          held[i] = l2::ld_stream<E>(in + v, pol);
           const Floats8 a = unpack(held[i]);
 #pragma unroll
           for (int k = 0; k < vector_width; ++k) sum = fmaf(a.v[k], a.v[k], sum);
@@ -162,6 +167,7 @@ modulate_cta_kernel(const uint4* __restrict__ x, const uint4* __restrict__ weigh
       buf ^= 1;
       const float inverse = rsqrtf(total_ss / float(width) + eps);
       uint4* dst = out + std::size_t(row) * vectors;
+      if ((PerRow || r + 1 == count_or_rows) && row + int(gridDim.x) >= end) kernels::pdl_launch_dependents();
 #pragma unroll
       for (int i = 0; i < MaxPerThread; ++i) {
         const int v = tid + i * Threads;
@@ -172,13 +178,14 @@ modulate_cta_kernel(const uint4* __restrict__ x, const uint4* __restrict__ weigh
           Floats8 result;
 #pragma unroll
           for (int k = 0; k < vector_width; ++k) result.v[k] = fmaf(a.v[k] * inverse * g.v[k], 1.f + sc.v[k], sh.v[k]);
-          l2::st16<l2::Evict::first>(dst + v, pack(result), pol);
+          l2::st16<E>(dst + v, pack(result), pol);
         }
       }
     }
   }
 }
 
+template <l2::Evict E>
 __global__ void __launch_bounds__(block_threads)
 gate_rows_kernel(uint4* __restrict__ x, const uint4* __restrict__ y, const float* gate, int stride,
                  const std::int32_t* __restrict__ row_mod, int rows, int width) {
@@ -186,18 +193,20 @@ gate_rows_kernel(uint4* __restrict__ x, const uint4* __restrict__ y, const float
   const std::size_t total = std::size_t(rows) * vectors;
   const std::size_t thread = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t threads = std::size_t(gridDim.x) * blockDim.x;
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  const std::uint64_t pol = l2::policy<E>();
+  kernels::pdl_wait();
   for (std::size_t i = thread; i < total; i += threads) {
     const int row = int(i / vectors);
     const std::size_t v = i % vectors;
     const float* row_gate = gate + std::size_t(row_mod[row]) * stride;
-    const Floats8 a = unpack(l2::ld_kv<l2::Evict::first>(x + i, pol));
-    const Floats8 b = unpack(l2::ld_stream<l2::Evict::first>(y + i, pol));
+    const Floats8 a = unpack(l2::ld_kv<E>(x + i, pol));
+    const Floats8 b = unpack(l2::ld_stream<E>(y + i, pol));
     const Floats8 g = load_floats(row_gate + v * vector_width);
     Floats8 result;
 #pragma unroll
     for (int k = 0; k < vector_width; ++k) result.v[k] = fmaf(b.v[k], g.v[k], a.v[k]);
-    l2::st16<l2::Evict::first>(x + i, pack(result), pol);
+    if (i + threads >= total) kernels::pdl_launch_dependents();
+    l2::st16<E>(x + i, pack(result), pol);
   }
 }
 
@@ -207,24 +216,26 @@ gate_kernel(uint4* __restrict__ x, const uint4* __restrict__ y, const float* gat
   const std::size_t vectors = width / vector_width;
   const std::size_t thread = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t threads = std::size_t(gridDim.x) * blockDim.x;
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  const std::uint64_t pol = l2::policy<l2::Evict::none>();
+  kernels::pdl_wait();
   for (int r = 0; r < count; ++r) {
     const Range range = ranges[r];
     const float* row_gate = gate + std::size_t(range.mod) * stride;
-    for (std::size_t i = std::size_t(range.begin) * vectors + thread; i < std::size_t(range.end) * vectors;
-         i += threads) {
-      const Floats8 a = unpack(l2::ld_kv<l2::Evict::first>(x + i, pol));
-      const Floats8 b = unpack(l2::ld_stream<l2::Evict::first>(y + i, pol));
+    const std::size_t end_i = std::size_t(range.end) * vectors;
+    for (std::size_t i = std::size_t(range.begin) * vectors + thread; i < end_i; i += threads) {
+      const Floats8 a = unpack(l2::ld_kv<l2::Evict::none>(x + i, pol));
+      const Floats8 b = unpack(l2::ld_stream<l2::Evict::none>(y + i, pol));
       const Floats8 g = load_floats(row_gate + (i % vectors) * vector_width);
       Floats8 result;
 #pragma unroll
       for (int k = 0; k < vector_width; ++k) result.v[k] = fmaf(b.v[k], g.v[k], a.v[k]);
-      l2::st16<l2::Evict::first>(x + i, pack(result), pol);
+      if (r + 1 == count && i + threads >= end_i) kernels::pdl_launch_dependents();
+      l2::st16<l2::Evict::none>(x + i, pack(result), pol);
     }
   }
 }
 
-template <class ActT, class WeightT, bool CenterMean, int Threads, int VecsPerThread>
+template <class ActT, class WeightT, bool CenterMean, int Threads, int VecsPerThread, l2::Evict E>
 __global__ void __launch_bounds__(Threads)
 row_norm_vec8_kernel(const uint4* x, const WeightT* __restrict__ weight, const WeightT* __restrict__ bias,
                      int rows, int cols, float eps, uint4* out) {
@@ -232,10 +243,11 @@ row_norm_vec8_kernel(const uint4* x, const WeightT* __restrict__ weight, const W
   if (row >= rows) return;
   const int vectors = cols / vector_width;
   const int tid = int(threadIdx.x);
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  const std::uint64_t pol = l2::policy<E>();
   const uint4* xr = x + std::size_t(row) * vectors;
   uint4* yr = out + std::size_t(row) * vectors;
   __shared__ float shared[Threads / warp_size];
+  kernels::pdl_wait();
 
   uint4 held[VecsPerThread];
   float sum = 0.f;
@@ -244,7 +256,7 @@ row_norm_vec8_kernel(const uint4* x, const WeightT* __restrict__ weight, const W
   for (int i = 0; i < VecsPerThread; ++i) {
     const int v = tid + i * Threads;
     if (v < vectors) {
-      held[i] = l2::ld_kv<l2::Evict::first>(xr + v, pol);
+      held[i] = l2::ld_kv<E>(xr + v, pol);
       const Floats8 a = unpack_16x8<ActT>(held[i]);
       if constexpr (CenterMean) {
 #pragma unroll
@@ -273,6 +285,7 @@ row_norm_vec8_kernel(const uint4* x, const WeightT* __restrict__ weight, const W
     }
   }
   const float inv = rsqrtf(kernels::block_reduce_sum<Threads>(ss, shared) / float(cols) + eps);
+  kernels::pdl_launch_dependents();
 
 #pragma unroll
   for (int i = 0; i < VecsPerThread; ++i) {
@@ -289,7 +302,7 @@ row_norm_vec8_kernel(const uint4* x, const WeightT* __restrict__ weight, const W
 #pragma unroll
         for (int k = 0; k < vector_width; ++k) res.v[k] = a.v[k] * inv * w.v[k];
       }
-      l2::st16<l2::Evict::first>(yr + v, pack_16x8<ActT>(res), pol);
+      l2::st16<E>(yr + v, pack_16x8<ActT>(res), pol);
     }
   }
 }
@@ -329,17 +342,20 @@ row_norm_kernel(const ActT* x, const WeightT* __restrict__ weight, const WeightT
   }
 }
 
+template <l2::Evict E>
 __global__ void __launch_bounds__(block_threads)
 add_inplace_bf16_vec8_kernel(uint4* __restrict__ dst, const uint4* __restrict__ src, std::size_t n_vecs) {
   const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
   if (i >= n_vecs) return;
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
-  const Floats8 a = unpack(l2::ld_kv<l2::Evict::first>(dst + i, pol));
-  const Floats8 b = unpack(l2::ld_stream<l2::Evict::first>(src + i, pol));
+  const std::uint64_t pol = l2::policy<E>();
+  kernels::pdl_wait();
+  const Floats8 a = unpack(l2::ld_kv<E>(dst + i, pol));
+  const Floats8 b = unpack(l2::ld_stream<E>(src + i, pol));
   Floats8 r;
 #pragma unroll
   for (int k = 0; k < vector_width; ++k) r.v[k] = a.v[k] + b.v[k];
-  l2::st16<l2::Evict::first>(dst + i, pack(r), pol);
+  kernels::pdl_launch_dependents();
+  l2::st16<E>(dst + i, pack(r), pol);
 }
 
 __global__ void __launch_bounds__(block_threads)
@@ -418,6 +434,7 @@ ada_norm_slice_vec8_kernel(uint4* __restrict__ h, const uint4* __restrict__ res_
   const int vectors = width / vector_width, lane = int(threadIdx.x) & 31;
   const int warp = (int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x)) >> 5;
   const int warps = (int(gridDim.x) * int(blockDim.x)) >> 5;
+  kernels::pdl_wait();
   for (int local = warp; local < row_count; local += warps) {
     const int row = row_begin + local;
     int mod = 0;
@@ -448,6 +465,7 @@ ada_norm_slice_vec8_kernel(uint4* __restrict__ h, const uint4* __restrict__ res_
 #pragma unroll
     for (int offset = warp_size / 2; offset > 0; offset >>= 1) sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, offset);
     const float inv = rsqrtf(sum_sq / float(width) + eps);
+    if (local + warps >= row_count) kernels::pdl_launch_dependents();
 #pragma unroll
     for (int i = 0; i < k_max_norm_vecs; ++i) {
       const int v = lane + i * warp_size;
@@ -464,19 +482,21 @@ ada_norm_slice_vec8_kernel(uint4* __restrict__ h, const uint4* __restrict__ res_
   }
 }
 
+template <l2::Evict E>
 __global__ void __launch_bounds__(block_threads)
 gate_broadcast_vec8_kernel(uint4* __restrict__ h, const uint4* __restrict__ y, const float* __restrict__ scale,
                            int stride, const Range* __restrict__ ranges, int count,
                            const std::int32_t* __restrict__ row_mod, int row_begin, int rows, int vec_cols) {
   const int vc = int(blockIdx.x) * block_threads + threadIdx.x;
   if (vc >= vec_cols) return;
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  const std::uint64_t pol = l2::policy<E>();
+  kernels::pdl_wait();
   for (int local = int(blockIdx.y); local < rows; local += int(gridDim.y)) {
     const std::size_t mod_off =
         (row_mod || (ranges && count > 0)) ? (std::size_t(find_mod(ranges, count, row_mod, row_begin + local)) * stride) : 0;
     const std::size_t idx = std::size_t(local) * vec_cols + vc;
-    const Floats8 hv = unpack(l2::ld_kv<l2::Evict::first>(h + idx, pol));
-    const Floats8 yv = unpack(l2::ld_stream<l2::Evict::first>(y + idx, pol));
+    const Floats8 hv = unpack(l2::ld_kv<E>(h + idx, pol));
+    const Floats8 yv = unpack(l2::ld_stream<E>(y + idx, pol));
     Floats8 res;
     if (scale) {
       const Floats8 gv = load_floats(scale + mod_off + vc * vector_width);
@@ -486,7 +506,8 @@ gate_broadcast_vec8_kernel(uint4* __restrict__ h, const uint4* __restrict__ y, c
 #pragma unroll
       for (int k = 0; k < vector_width; ++k) res.v[k] = yv.v[k] + hv.v[k];
     }
-    l2::st16<l2::Evict::first>(h + idx, pack(res), pol);
+    if (local + int(gridDim.y) >= rows) kernels::pdl_launch_dependents();
+    l2::st16<E>(h + idx, pack(res), pol);
   }
 }
 
@@ -521,42 +542,50 @@ __device__ __forceinline__ float apply_act(float x) {
   }
 }
 
-template <ActKind Kind>
+template <ActKind Kind, l2::Evict E>
 __global__ void __launch_bounds__(block_threads)
 act_inplace_bf16_vec8_kernel(__nv_bfloat16* __restrict__ x, std::size_t count) {
   const std::size_t n_vecs = count >> 3;
   const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  kernels::pdl_wait();
   if (i < n_vecs) {
-    const std::uint64_t pol = l2::policy<l2::Evict::first>();
+    const std::uint64_t pol = l2::policy<E>();
     uint4* xv = reinterpret_cast<uint4*>(x);
-    Floats8 v = unpack(l2::ld_kv<l2::Evict::first>(xv + i, pol));
+    Floats8 v = unpack(l2::ld_kv<E>(xv + i, pol));
 #pragma unroll
     for (int k = 0; k < vector_width; ++k) v.v[k] = apply_act<Kind, true>(v.v[k]);
-    l2::st16<l2::Evict::first>(xv + i, pack(v), pol);
+    kernels::pdl_launch_dependents();
+    l2::st16<E>(xv + i, pack(v), pol);
   } else if (i < n_vecs + (count & 7u)) {
     const std::size_t idx = (n_vecs << 3) + (i - n_vecs);
-    x[idx] = __float2bfloat16_rn(apply_act<Kind, true>(__bfloat162float(x[idx])));
+    const float out_v = apply_act<Kind, true>(__bfloat162float(x[idx]));
+    kernels::pdl_launch_dependents();
+    x[idx] = __float2bfloat16_rn(out_v);
   }
 }
 
-template <ActKind Kind>
+template <ActKind Kind, l2::Evict E>
 __global__ void __launch_bounds__(block_threads)
 act_inplace_f32_vec4_kernel(float* __restrict__ x, std::size_t count) {
   const std::size_t n_vecs = count >> 2;
   const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  kernels::pdl_wait();
   if (i < n_vecs) {
-    const std::uint64_t pol = l2::policy<l2::Evict::first>();
+    const std::uint64_t pol = l2::policy<E>();
     uint4* xv = reinterpret_cast<uint4*>(x);
-    const uint4 raw = l2::ld_kv<l2::Evict::first>(xv + i, pol);
+    const uint4 raw = l2::ld_kv<E>(xv + i, pol);
     float4 v = *reinterpret_cast<const float4*>(&raw);
     v.x = apply_act<Kind, false>(v.x);
     v.y = apply_act<Kind, false>(v.y);
     v.z = apply_act<Kind, false>(v.z);
     v.w = apply_act<Kind, false>(v.w);
-    l2::st16<l2::Evict::first>(xv + i, *reinterpret_cast<const uint4*>(&v), pol);
+    kernels::pdl_launch_dependents();
+    l2::st16<E>(xv + i, *reinterpret_cast<const uint4*>(&v), pol);
   } else if (i < n_vecs + (count & 3u)) {
     const std::size_t idx = (n_vecs << 2) + (i - n_vecs);
-    x[idx] = apply_act<Kind, false>(x[idx]);
+    const float out_v = apply_act<Kind, false>(x[idx]);
+    kernels::pdl_launch_dependents();
+    x[idx] = out_v;
   }
 }
 
@@ -609,6 +638,7 @@ template <bool CenterMean, class ActT, class WeightT>
 void launch_row_norm(const ActT* x, const WeightT* weight, const WeightT* bias, int rows, int cols,
                      float eps, ActT* out, cudaStream_t stream) {
   if (rows <= 0 || cols <= 0) return;
+  const bool pdl_on = kernels::device_supports_pdl();
   if constexpr (std::is_same_v<ActT, __nv_bfloat16> || std::is_same_v<ActT, __half>) {
     const bool aligned16 = (cols % vector_width == 0) && (cols <= 8192) &&
                            (reinterpret_cast<std::uintptr_t>(x) % 16 == 0) &&
@@ -619,20 +649,23 @@ void launch_row_norm(const ActT* x, const WeightT* weight, const WeightT* bias, 
       const int vecs = cols / vector_width;
       const auto* xv = reinterpret_cast<const uint4*>(x);
       auto* ov = reinterpret_cast<uint4*>(out);
-      if (vecs <= 128) {
-        row_norm_vec8_kernel<ActT, WeightT, CenterMean, 128, 1><<<rows, 128, 0, stream>>>(
-            xv, weight, bias, rows, cols, eps, ov);
-      } else if (vecs <= 256) {
-        row_norm_vec8_kernel<ActT, WeightT, CenterMean, 256, 1><<<rows, 256, 0, stream>>>(
-            xv, weight, bias, rows, cols, eps, ov);
-      } else if (vecs <= 512) {
-        row_norm_vec8_kernel<ActT, WeightT, CenterMean, 256, 2><<<rows, 256, 0, stream>>>(
-            xv, weight, bias, rows, cols, eps, ov);
-      } else {
-        row_norm_vec8_kernel<ActT, WeightT, CenterMean, 256, 4><<<rows, 256, 0, stream>>>(
-            xv, weight, bias, rows, cols, eps, ov);
-      }
-      CUDA_CHECK(cudaGetLastError());
+      const std::size_t working_bytes = std::size_t(rows) * std::size_t(cols) * sizeof(ActT) * 2u;
+      l2::dispatch_evict(working_bytes > kernels::device_l2_bytes(), [&](auto evict_tag) {
+        constexpr l2::Evict kE = decltype(evict_tag)::value;
+        if (vecs <= 128) {
+          CUDA_CHECK(kernels::pdl_launch(row_norm_vec8_kernel<ActT, WeightT, CenterMean, 128, 1, kE>, dim3(rows),
+                                         dim3(128), 0, stream, pdl_on, xv, weight, bias, rows, cols, eps, ov));
+        } else if (vecs <= 256) {
+          CUDA_CHECK(kernels::pdl_launch(row_norm_vec8_kernel<ActT, WeightT, CenterMean, 256, 1, kE>, dim3(rows),
+                                         dim3(256), 0, stream, pdl_on, xv, weight, bias, rows, cols, eps, ov));
+        } else if (vecs <= 512) {
+          CUDA_CHECK(kernels::pdl_launch(row_norm_vec8_kernel<ActT, WeightT, CenterMean, 256, 2, kE>, dim3(rows),
+                                         dim3(256), 0, stream, pdl_on, xv, weight, bias, rows, cols, eps, ov));
+        } else {
+          CUDA_CHECK(kernels::pdl_launch(row_norm_vec8_kernel<ActT, WeightT, CenterMean, 256, 4, kE>, dim3(rows),
+                                         dim3(256), 0, stream, pdl_on, xv, weight, bias, rows, cols, eps, ov));
+        }
+      });
       return;
     }
   }
@@ -644,19 +677,29 @@ void launch_row_norm(const ActT* x, const WeightT* weight, const WeightT* bias, 
 template <class T, ActKind Kind>
 void launch_act(T* x, std::size_t count, cudaStream_t stream) {
   if (count == 0) return;
+  const bool pdl_on = kernels::device_supports_pdl();
   if (reinterpret_cast<std::uintptr_t>(x) % 16 == 0) {
+    const std::size_t working_bytes = count * sizeof(T);
     if constexpr (std::is_same_v<T, __nv_bfloat16>) {
       if (count >= 8) {
         const std::size_t total = (count >> 3) + (count & 7u);
-        act_inplace_bf16_vec8_kernel<Kind><<<blocks_for(total, block_threads), block_threads, 0, stream>>>(x, count);
-        CUDA_CHECK(cudaGetLastError());
+        l2::dispatch_evict(working_bytes > kernels::device_l2_bytes(), [&](auto evict_tag) {
+          constexpr l2::Evict kE = decltype(evict_tag)::value;
+          CUDA_CHECK(kernels::pdl_launch(act_inplace_bf16_vec8_kernel<Kind, kE>,
+                                         dim3(blocks_for(total, block_threads)), dim3(block_threads), 0, stream, pdl_on,
+                                         x, count));
+        });
         return;
       }
     } else if constexpr (std::is_same_v<T, float>) {
       if (count >= 4) {
         const std::size_t total = (count >> 2) + (count & 3u);
-        act_inplace_f32_vec4_kernel<Kind><<<blocks_for(total, block_threads), block_threads, 0, stream>>>(x, count);
-        CUDA_CHECK(cudaGetLastError());
+        l2::dispatch_evict(working_bytes > kernels::device_l2_bytes(), [&](auto evict_tag) {
+          constexpr l2::Evict kE = decltype(evict_tag)::value;
+          CUDA_CHECK(kernels::pdl_launch(act_inplace_f32_vec4_kernel<Kind, kE>,
+                                         dim3(blocks_for(total, block_threads)), dim3(block_threads), 0, stream, pdl_on,
+                                         x, count));
+        });
         return;
       }
     }
@@ -669,9 +712,15 @@ template <bool PerRow, int Threads, int MaxPerThread>
 void dispatch_modulate(const uint4* x, const uint4* weight, float eps, const float* shift, const float* scale,
                        int stride, const std::conditional_t<PerRow, std::int32_t, Range>* spec, int count_or_rows,
                        int width, uint4* out, cudaStream_t stream) {
-  auto k = modulate_cta_kernel<PerRow, Threads, MaxPerThread>;
-  k<<<resident_blocks_cached<Threads>(k), Threads, 0, stream>>>(
-      x, weight, eps, shift, scale, stride, spec, count_or_rows, width, out);
+  const bool pdl_on = kernels::device_supports_pdl();
+  const bool evict = PerRow && (std::size_t(count_or_rows) * std::size_t(width) * 2u * sizeof(__nv_bfloat16) >
+                                kernels::device_l2_bytes());
+  l2::dispatch_evict(evict, [&](auto evict_tag) {
+    constexpr l2::Evict kE = decltype(evict_tag)::value;
+    auto k = modulate_cta_kernel<PerRow, Threads, MaxPerThread, kE>;
+    CUDA_CHECK(kernels::pdl_launch(k, dim3(resident_blocks_cached<Threads>(k)), dim3(Threads), 0, stream, pdl_on,
+                                   x, weight, eps, shift, scale, stride, spec, count_or_rows, width, out));
+  });
 }
 
 template <bool PerRow>
@@ -719,9 +768,9 @@ void project_adaln(const float* curve, int n, const __nv_bfloat16* w, const floa
                    cudaStream_t stream) {
   require_vectors(curve, "curve", vector_width);
   require_vectors(w, "w", vector_width);
-  project_kernel<<<blocks_for(outputs, block_threads), block_threads, 0, stream>>>(
-      curve, n, reinterpret_cast<const uint4*>(w), bias, outputs, out);
-  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(kernels::pdl_launch(project_kernel, dim3(blocks_for(outputs, block_threads)), dim3(block_threads), 0,
+                                 stream, kernels::device_supports_pdl(), curve, n,
+                                 reinterpret_cast<const uint4*>(w), bias, outputs, out));
 }
 
 void modulate(const __nv_bfloat16* x, const __nv_bfloat16* weight, float eps, const float* shift,
@@ -741,9 +790,9 @@ void gate(__nv_bfloat16* x, const __nv_bfloat16* y, const float* gate, int strid
   require_vectors(x, "x", width);
   require_vectors(y, "y", width);
   require_vectors(gate, "gate", width);
-  gate_kernel<<<resident_blocks_cached(gate_kernel), block_threads, 0, stream>>>(
-      reinterpret_cast<uint4*>(x), reinterpret_cast<const uint4*>(y), gate, stride, ranges, count, width);
-  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(kernels::pdl_launch(gate_kernel, dim3(resident_blocks_cached(gate_kernel)), dim3(block_threads), 0, stream,
+                                 kernels::device_supports_pdl(), reinterpret_cast<uint4*>(x),
+                                 reinterpret_cast<const uint4*>(y), gate, stride, ranges, count, width));
 }
 
 void gate_rows(__nv_bfloat16* x, const __nv_bfloat16* y, const float* gate, int stride,
@@ -752,9 +801,15 @@ void gate_rows(__nv_bfloat16* x, const __nv_bfloat16* y, const float* gate, int 
   require_vectors(x, "x", width);
   require_vectors(y, "y", width);
   require_vectors(gate, "gate", width);
-  gate_rows_kernel<<<resident_blocks_cached(gate_rows_kernel), block_threads, 0, stream>>>(
-      reinterpret_cast<uint4*>(x), reinterpret_cast<const uint4*>(y), gate, stride, row_mod, rows, width);
-  CUDA_CHECK(cudaGetLastError());
+  const std::size_t working_bytes = std::size_t(rows) * std::size_t(width) * 2u * sizeof(__nv_bfloat16);
+  const bool pdl_on = kernels::device_supports_pdl();
+  l2::dispatch_evict(working_bytes > kernels::device_l2_bytes(), [&](auto evict_tag) {
+    constexpr l2::Evict kE = decltype(evict_tag)::value;
+    auto k = gate_rows_kernel<kE>;
+    CUDA_CHECK(kernels::pdl_launch(k, dim3(resident_blocks_cached(k)), dim3(block_threads), 0, stream, pdl_on,
+                                   reinterpret_cast<uint4*>(x), reinterpret_cast<const uint4*>(y), gate, stride,
+                                   row_mod, rows, width));
+  });
 }
 
 #define TELA_DEFINE_RMS_NORM(ActT, WeightT)                                                           \
@@ -791,8 +846,15 @@ void add_inplace(__nv_bfloat16* dst, const __nv_bfloat16* src, std::size_t count
                          (reinterpret_cast<std::uintptr_t>(src) % 16 == 0) && ((count & 7u) == 0);
   if (aligned16) {
     const std::size_t n_vecs = count >> 3;
-    add_inplace_bf16_vec8_kernel<<<blocks_for(n_vecs, block_threads), block_threads, 0, stream>>>(
-        reinterpret_cast<uint4*>(dst), reinterpret_cast<const uint4*>(src), n_vecs);
+    const std::size_t working_bytes = count * sizeof(__nv_bfloat16) * 2u;
+    const bool pdl_on = kernels::device_supports_pdl();
+    l2::dispatch_evict(working_bytes > kernels::device_l2_bytes(), [&](auto evict_tag) {
+      constexpr l2::Evict kE = decltype(evict_tag)::value;
+      CUDA_CHECK(kernels::pdl_launch(add_inplace_bf16_vec8_kernel<kE>, dim3(blocks_for(n_vecs, block_threads)),
+                                     dim3(block_threads), 0, stream, pdl_on, reinterpret_cast<uint4*>(dst),
+                                     reinterpret_cast<const uint4*>(src), n_vecs));
+    });
+    return;
   } else {
     const bool aligned4 = (reinterpret_cast<std::uintptr_t>(dst) % 4 == 0) &&
                           (reinterpret_cast<std::uintptr_t>(src) % 4 == 0) && ((count & 1u) == 0);
@@ -819,16 +881,21 @@ void ada_norm_slice(__nv_bfloat16* h, const __nv_bfloat16* res_y, const float* r
                          (!res_y || (res_gate != nullptr && aligned16(res_y) && aligned16(res_gate)));
   if (fast_vec8) {
     const int grid = std::min(1024, std::max(1, div_up(row_count, block_threads / warp_size)));
+    const bool pdl_on = kernels::device_supports_pdl();
     if (res_y) {
-      ada_norm_slice_vec8_kernel<true><<<grid, block_threads, 0, stream>>>(
-          reinterpret_cast<uint4*>(h), reinterpret_cast<const uint4*>(res_y), res_gate,
-          reinterpret_cast<const uint4*>(weight), eps, shift, scale, stride, ranges, count, row_mod, row_begin,
-          row_count, cols, reinterpret_cast<uint4*>(out));
+      CUDA_CHECK(kernels::pdl_launch(ada_norm_slice_vec8_kernel<true>, dim3(grid), dim3(block_threads), 0, stream,
+                                     pdl_on, reinterpret_cast<uint4*>(h), reinterpret_cast<const uint4*>(res_y),
+                                     res_gate, reinterpret_cast<const uint4*>(weight), eps, shift, scale, stride,
+                                     ranges, count, row_mod, row_begin, row_count, cols,
+                                     reinterpret_cast<uint4*>(out)));
     } else {
-      ada_norm_slice_vec8_kernel<false><<<grid, block_threads, 0, stream>>>(
-          reinterpret_cast<uint4*>(h), nullptr, nullptr, reinterpret_cast<const uint4*>(weight), eps, shift, scale,
-          stride, ranges, count, row_mod, row_begin, row_count, cols, reinterpret_cast<uint4*>(out));
+      CUDA_CHECK(kernels::pdl_launch(ada_norm_slice_vec8_kernel<false>, dim3(grid), dim3(block_threads), 0, stream,
+                                     pdl_on, reinterpret_cast<uint4*>(h), static_cast<const uint4*>(nullptr),
+                                     static_cast<const float*>(nullptr), reinterpret_cast<const uint4*>(weight), eps,
+                                     shift, scale, stride, ranges, count, row_mod, row_begin, row_count, cols,
+                                     reinterpret_cast<uint4*>(out)));
     }
+    return;
   } else if (center_mean) {
     ada_norm_kernel<true><<<row_count, block_threads, 0, stream>>>(
         h, res_y, res_gate, weight, eps, shift, scale, stride, ranges, count, row_mod, row_begin, row_count, cols, out);
@@ -863,9 +930,15 @@ void gate_broadcast(__nv_bfloat16* h, const __nv_bfloat16* y, const float* scale
     const int vec_cols = cols / vector_width;
     const dim3 grid(static_cast<unsigned>(blocks_for(vec_cols, block_threads)),
                     static_cast<unsigned>(std::min(rows, 65535)));
-    gate_broadcast_vec8_kernel<<<grid, block_threads, 0, stream>>>(
-        reinterpret_cast<uint4*>(h), reinterpret_cast<const uint4*>(y), scale, stride, ranges, count, row_mod,
-        row_begin, rows, vec_cols);
+    const std::size_t working_bytes = std::size_t(rows) * std::size_t(cols) * 2u * sizeof(__nv_bfloat16);
+    const bool pdl_on = kernels::device_supports_pdl();
+    l2::dispatch_evict(working_bytes > kernels::device_l2_bytes(), [&](auto evict_tag) {
+      constexpr l2::Evict kE = decltype(evict_tag)::value;
+      CUDA_CHECK(kernels::pdl_launch(gate_broadcast_vec8_kernel<kE>, grid, dim3(block_threads), 0, stream, pdl_on,
+                                     reinterpret_cast<uint4*>(h), reinterpret_cast<const uint4*>(y), scale, stride,
+                                     ranges, count, row_mod, row_begin, rows, vec_cols));
+    });
+    return;
   } else {
     const std::size_t total = std::size_t(rows) * cols;
     gate_broadcast_kernel<<<blocks_for(total, block_threads), block_threads, 0, stream>>>(

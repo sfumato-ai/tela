@@ -5,12 +5,14 @@
 #include "test_gpu_utils.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -190,6 +192,92 @@ void check_bit_lock() {
     require(hash == k_bit_lock_86, "the bits changed against the locked build (a change of numbers, not a bug fix, rewrites the lock)");
 }
 
+void check_cublaslt_autotune_capture_beta() {
+  {
+    constexpr Shape s{"capture_fresh", 640, 640, false};
+    const Case c(s, 640, 41u);
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+    const Coded coded = tela::linear::bf16::quantize(Input::plain, c.x.ptr, c.rows, s.k, nullptr, stream);
+    tela::linear::bf16::multiply(coded, c.weight, c.y.ptr, stream);
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaGraphLaunch(exec, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaGraphExecDestroy(exec));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    const oracle::Errors e = oracle::compare(c.x.ptr, c.w.ptr, nullptr, c.y.ptr, nullptr, c.rows, s.n, s.k);
+    require(e.a.rel <= e.b.rel + e.b.spread, "cublaslt_autotune_capture_beta: capture GEMM accuracy mismatch");
+  }
+
+  {
+    constexpr Shape s{"beta_fresh", 576, 576, false};
+    const Case c(s, 576, 51u);
+    DeviceBuf<__nv_bfloat16> y_init(c.y.count), y_plain(c.y.count);
+    fill(c.y.ptr, c.y.count, 55u, 1.5f);
+    CUDA_CHECK(cudaMemcpy(y_init.ptr, c.y.ptr, c.y.count * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice));
+    const Coded coded = tela::linear::bf16::quantize(Input::plain, c.x.ptr, c.rows, s.k, nullptr, nullptr);
+    tela::linear::bf16::multiply_add(coded, c.weight, c.y.ptr, nullptr);
+    tela::linear::bf16::multiply(coded, c.weight, y_plain.ptr, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto got = c.y.download(), base = y_init.download(), prod = y_plain.download();
+    double diff_sq = 0.0, ref_sq = 0.0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      const double want = double(__bfloat162float(base[i])) + double(__bfloat162float(prod[i]));
+      const double d = double(__bfloat162float(got[i])) - want;
+      diff_sq += d * d;
+      ref_sq += want * want;
+    }
+    const double rel = std::sqrt(diff_sq / std::max(ref_sq, 1e-30));
+    require(rel < 1e-2,
+            "cublaslt_autotune_capture_beta: beta=1 live y corrupted by autotune (rel=" + std::to_string(rel) + ")");
+  }
+
+  {
+    constexpr int k_threads = 4;
+    constexpr int k_iters = 5;
+    constexpr Shape s{"mt_autotune", 512, 512, false};
+    const Case ref_case(s, 512, 61u);
+    ref_case.multiply();
+    const auto ref_y = ref_case.y.download();
+
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+    for (int tid = 0; tid < k_threads; ++tid) {
+      workers.emplace_back([&, tid] {
+        CUDA_CHECK(cudaSetDevice(0));
+        cudaStream_t st = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        DeviceBuf<__nv_bfloat16> y(ref_case.y.count);
+        for (int it = 0; it < k_iters; ++it) {
+          const Coded coded = tela::linear::bf16::quantize(Input::plain, ref_case.x.ptr, ref_case.rows, s.k, nullptr, st);
+          if ((tid + it) & 1) {
+            CUDA_CHECK(cudaMemsetAsync(y.ptr, 0, y.count * sizeof(__nv_bfloat16), st));
+            tela::linear::bf16::multiply_add(coded, ref_case.weight, y.ptr, st);
+          } else {
+            tela::linear::bf16::multiply(coded, ref_case.weight, y.ptr, st);
+          }
+          CUDA_CHECK(cudaStreamSynchronize(st));
+          const auto got = y.download();
+          double max_diff = 0.0;
+          for (std::size_t i = 0; i < got.size(); ++i)
+            max_diff = std::max(max_diff, std::fabs(double(__bfloat162float(got[i])) - double(__bfloat162float(ref_y[i]))));
+          if (!(max_diff <= 1e-2)) failed.store(true, std::memory_order_relaxed);
+        }
+        CUDA_CHECK(cudaStreamDestroy(st));
+      });
+    }
+    for (auto& w : workers) w.join();
+    require(!failed.load(std::memory_order_relaxed), "cublaslt_autotune_capture_beta: concurrent autotune mismatch");
+  }
+  std::printf("  cublaslt_autotune_capture_beta  capture + beta!=0 + 4x5 MT  ok\n");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -212,5 +300,6 @@ int main(int argc, char** argv) {
     check_weight_conversion();
     check_errors();
     check_bit_lock();
+    check_cublaslt_autotune_capture_beta();
   });
 }

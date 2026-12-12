@@ -11,10 +11,15 @@
 
 namespace tela::model {
 
+inline constexpr int resolve_out_chunk(int qkv_chunk, int head_groups) noexcept {
+  return head_groups > 1 ? qkv_chunk : 0;
+}
+
 struct WarmShapeKey {
   int device = 0;
   int rows = 0;
   int qkv_chunk = 0;
+  int out_chunk = 0;
   int head_groups = 1;
   int swiglu_chunk = 0;
   bool swiglu_quant = true;
@@ -29,6 +34,7 @@ struct GraphKey {
   int device = 0;
   int rows = 0;
   int qkv_chunk = 0;
+  int out_chunk = 0;
   int head_groups = 1;
   int swiglu_chunk = 0;
   bool swiglu_quant = true;
@@ -54,6 +60,8 @@ struct GraphKey {
   std::size_t attn_ws_bytes = 0;
   std::uintptr_t rope_ptr = 0;
   std::uintptr_t plan_state_ptr = 0;
+  std::uintptr_t plan_scratch_ptr = 0;
+  std::uintptr_t ref_branch_scratch_ptr = 0;
   std::uintptr_t step_curve_ptr = 0;
   std::uintptr_t step_ranges_ptr = 0;
   std::uintptr_t step_row_mod_ptr = 0;
@@ -69,6 +77,7 @@ struct GraphPerfSnapshot {
   perf::Fusion attn_gate;
   perf::Fusion swiglu_quant;
   perf::Fusion mlp_gate;
+  std::size_t pdl_launches = 0;
 };
 
 using GraphEntry = GraphCacheEntry<GraphKey, GraphPerfSnapshot>;

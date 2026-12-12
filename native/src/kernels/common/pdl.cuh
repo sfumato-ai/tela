@@ -1,5 +1,9 @@
 #pragma once
 
+#ifndef TELA_W4A4_BUILDING_SHARED
+#include "core/perf.h"
+#endif
+
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -90,7 +94,11 @@ cudaError_t pdl_launch(void (*kernel)(Params...), dim3 grid, dim3 block, std::si
     cfg.attrs = attr;
     cfg.numAttrs = 1;
   }
-  return cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
+  const cudaError_t err = cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
+#ifndef TELA_W4A4_BUILDING_SHARED
+  if (enable_pdl && err == cudaSuccess) perf::state().pdl.record_launch();
+#endif
+  return err;
 }
 
 }

@@ -1,6 +1,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/launch.cuh"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/linear.h"
@@ -15,15 +16,16 @@ namespace {
 constexpr int block = 256;
 constexpr std::uint32_t alignment = 16;
 
+template <l2::Evict E>
 __global__ void __launch_bounds__(block)
 swiglu_vec8_kernel(const uint4* __restrict__ x, uint4* __restrict__ out, int rows, int vec_cols) {
   const int vc = int(blockIdx.x) * block + threadIdx.x;
   if (vc >= vec_cols) return;
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  const std::uint64_t pol = l2::policy<E>();
   for (int row = int(blockIdx.y); row < rows; row += int(gridDim.y)) {
     const uint4* r = x + std::size_t(row) * 2 * vec_cols;
-    const uint4 g_raw = l2::ld_stream<l2::Evict::first>(r + vc, pol);
-    const uint4 u_raw = l2::ld_stream<l2::Evict::first>(r + vec_cols + vc, pol);
+    const uint4 g_raw = l2::ld_stream<E>(r + vc, pol);
+    const uint4 u_raw = l2::ld_stream<E>(r + vec_cols + vc, pol);
     const auto* gp = reinterpret_cast<const __nv_bfloat162*>(&g_raw);
     const auto* up = reinterpret_cast<const __nv_bfloat162*>(&u_raw);
     uint4 dst;
@@ -34,7 +36,7 @@ swiglu_vec8_kernel(const uint4* __restrict__ x, uint4* __restrict__ out, int row
       const float2 u = __bfloat1622float2(up[k]);
       op[k] = __floats2bfloat162_rn(swiglu(g.x, u.x), swiglu(g.y, u.y));
     }
-    l2::st16<l2::Evict::first>(out + std::size_t(row) * vec_cols + vc, dst, pol);
+    l2::st16<E>(out + std::size_t(row) * vec_cols + vc, dst, pol);
   }
 }
 
@@ -77,8 +79,12 @@ Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* me
       const int vec_cols = cols >> 3;
       const dim3 grid(static_cast<unsigned>(blocks_for(vec_cols, block)),
                       static_cast<unsigned>(std::min(rows, 65535)));
-      swiglu_vec8_kernel<<<grid, block, 0, stream>>>(reinterpret_cast<const uint4*>(x),
-                                                     reinterpret_cast<uint4*>(out), rows, vec_cols);
+      const std::size_t working_bytes = std::size_t(rows) * std::size_t(cols) * 3u * sizeof(__nv_bfloat16);
+      l2::dispatch_evict(working_bytes > kernels::device_l2_bytes(), [&](auto evict_tag) {
+        constexpr l2::Evict kE = decltype(evict_tag)::value;
+        swiglu_vec8_kernel<kE><<<grid, block, 0, stream>>>(reinterpret_cast<const uint4*>(x),
+                                                           reinterpret_cast<uint4*>(out), rows, vec_cols);
+      });
     } else {
       swiglu_kernel<<<blocks_for(std::size_t(rows) * cols, block), block, 0, stream>>>(x, out, rows, cols);
     }

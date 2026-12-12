@@ -99,6 +99,11 @@ inline int device_smem_per_sm(int dev = -1) { return device_attr<cudaDevAttrMaxS
 
 inline int device_smem_per_block_optin(int dev = -1) { return device_attr<cudaDevAttrMaxSharedMemoryPerBlockOptin>(dev); }
 
+inline std::size_t device_l2_bytes(int dev = -1) {
+  const int bytes = device_attr<cudaDevAttrL2CacheSize>(dev);
+  return bytes > 0 ? std::size_t(bytes) : 0;
+}
+
 inline int device_cc(int dev = -1) {
   if (dev < 0) CUDA_CHECK(cudaGetDevice(&dev));
   return device_attr<cudaDevAttrComputeCapabilityMajor>(dev) * 10 + device_attr<cudaDevAttrComputeCapabilityMinor>(dev);
