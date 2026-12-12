@@ -645,6 +645,55 @@ void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeO
   if (is_sound) fs::remove(sound);
 }
 
+void remux_video_with_audio(const fs::path& src_video, const float* pcm, int samples, int rate,
+                            const fs::path& out_path) {
+  if (!pcm || samples <= 0 || rate <= 0) fail("remux_video_with_audio: missing stereo audio PCM");
+  if (!out_path.parent_path().empty()) fs::create_directories(out_path.parent_path());
+
+  const std::string ext = parse::ascii_lower(out_path.extension().string());
+  const bool audio_only =
+      (ext == ".wav" || ext == ".flac" || ext == ".mp3" || ext == ".aac" || ext == ".m4a" || ext == ".ogg");
+  if (!audio_only) check_file(src_video, "v2a source video");
+
+  fs::path sound = out_path;
+  sound.concat(".f32");
+  const std::size_t audio_bytes = std::size_t(samples) * 2 * sizeof(float);
+  std::FILE* file = os::open_file_write(sound);
+  const bool ok = file != nullptr && std::fwrite(pcm, 1, audio_bytes, file) == audio_bytes;
+  const bool closed = file == nullptr || std::fclose(file) == 0;
+  if (!ok || !closed) {
+    std::error_code ec;
+    fs::remove(sound, ec);
+    fail("cannot write " + sound.string());
+  }
+
+  Args args;
+  if (audio_only) {
+    args = {"ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", std::to_string(rate), "-ac", "2", "-i",
+            sound.string(), out_path.string()};
+  } else {
+    args = {"ffmpeg", "-v", "error", "-y", "-i", src_video.string(), "-f", "f32le", "-ar", std::to_string(rate),
+            "-ac", "2", "-i", sound.string(), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a",
+            "192k", "-shortest"};
+    if (ext == ".mp4" || ext == ".mov" || ext == ".m4v") args.insert(args.end(), {"-movflags", "+faststart"});
+    args.push_back(out_path.string());
+  }
+
+  int rc = 1;
+  try {
+    os::Process proc(args, false, true);
+    (void)proc.read_all();
+    rc = proc.finish();
+  } catch (...) {
+    std::error_code ec;
+    fs::remove(sound, ec);
+    throw;
+  }
+  std::error_code ec;
+  fs::remove(sound, ec);
+  if (rc != 0) fail("ffmpeg remux failed (status " + std::to_string(rc) + ")");
+}
+
 void write_image(const tela_outputs& out, const fs::path& image) {
   if (!out.frames || out.frame_count < 1 || out.width <= 0 || out.height <= 0)
     fail("no image frame to write");

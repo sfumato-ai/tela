@@ -159,6 +159,7 @@ struct PackSettings {
   int resume_step = 0;
   DiffDiffusion diff_diffusion = DiffDiffusion::auto_;
   bool is_facefix = false;
+  bool is_lock_video = false;
   std::vector<float> dial_shift;
 
   bool is_prompt_sheet(std::size_t i) const noexcept {
@@ -371,10 +372,11 @@ class Codecs {
                                    bool need_sound, bool need_keyframes = false) const;
   [[nodiscard]] PrefetchGuard prefetch(std::span<const Stage> stages, int threads = 4) const;
   std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced,
-                                   AudioWindow audio_window = {}) const;
+                                   AudioWindow audio_window = {}, bool lock_video = false) const;
   Decoded decode(const model::Result& result, const model::Request& request, const tela_inputs& inputs,
                  const Geometry& geometry, Arena& arena, cudaStream_t stream,
-                 AudioMode audio_mode = AudioMode::forced, AudioWindow audio_window = {}) const;
+                 AudioMode audio_mode = AudioMode::forced, AudioWindow audio_window = {},
+                 bool lock_video = false) const;
 
  private:
   friend class PrefetchGuard;

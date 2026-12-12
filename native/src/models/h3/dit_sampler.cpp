@@ -442,7 +442,7 @@ void upload_request_inputs(Model& model, const Request& request, cudaStream_t st
 }
 
 struct StepCacheRunner {
-  bool use_tea = false, use_taylor = false, active = false, cache_audio = false;
+  bool use_tea = false, use_taylor = false, active = false, cache_audio = false, video_locked = false;
   float* prev_dev = nullptr;
   float* prev2_dev = nullptr;
   double* sums_dev = nullptr;
@@ -471,6 +471,7 @@ struct StepCacheRunner {
 
     sums_dev = reinterpret_cast<double*>(prev_dev + round_up(total_floats, std::size_t(2)));
     cache_audio = !detail::is_audio_forced(request) && audio_floats > 0;
+    video_locked = detail::is_video_locked(request);
     active_floats = cache_audio ? total_floats : video_floats;
   }
 
@@ -513,7 +514,10 @@ struct StepCacheRunner {
   void finish_snapshot() {
     if (!pending_metric) return;
     last_rel_l1 = float(h_sums[0] / (h_sums[1] + 1e-8));
-    if (cache_audio) last_audio_rel_l1 = float(h_sums[2] / (h_sums[3] + 1e-8));
+    if (cache_audio) {
+      last_audio_rel_l1 = float(h_sums[2] / (h_sums[3] + 1e-8));
+      if (video_locked) last_rel_l1 = last_audio_rel_l1;
+    }
     have_metric = true;
     pending_metric = false;
   }

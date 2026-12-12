@@ -589,7 +589,8 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   r.noise_video = normal(video_floats, seed, noise_video_stream);
   if (!e.canvas.empty()) {
     r.clean_video = e.canvas.latent;
-    if (!e.canvas.mask.empty()) r.mask_video = e.canvas.mask;
+    if (settings.is_lock_video) r.mask_video.assign(video_floats, 0.f);
+    else if (!e.canvas.mask.empty()) r.mask_video = e.canvas.mask;
   } else {
     r.clean_video.assign(video_floats, 0.f);
   }
@@ -632,7 +633,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
                    ? inpaint::denoise_sigmas(settings.knots, settings.denoise, settings.shift_video)
                    : settings.knots;
   }
-  r.diff_diffusion = !r.mask_video.empty() &&
+  r.diff_diffusion = !settings.is_lock_video && !r.mask_video.empty() &&
                      (settings.diff_diffusion == DiffDiffusion::on ||
                       (settings.diff_diffusion == DiffDiffusion::auto_ && inpaint::has_soft_mask(r.mask_video)));
   r.video = noise_scaling(r.sigmas.front(), r.noise_video, r.clean_video);

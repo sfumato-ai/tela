@@ -1204,12 +1204,17 @@ void splice_audio_window(std::vector<float>& decoded_stereo, int decoded_rate, c
 }
 
 std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, AudioMode audio_mode,
-                                         AudioWindow audio_window) const {
+                                         AudioWindow audio_window, bool lock_video) const {
   impl_->release_text_scratch();
   impl_->release_transient_video_enc();
-  std::size_t need = impl_->use_image_vae(t)
-                         ? vae::ImageDecoder::scratch_bytes(impl_->paths.image_vae, h, w, impl_->vram_budget.load(std::memory_order_acquire))
-                         : vae::Decoder::scratch_bytes(t, h, w, impl_->paths.vae_decode_precision, impl_->vram_budget.load(std::memory_order_acquire));
+  std::size_t need = 0;
+  if (!lock_video) {
+    need = impl_->use_image_vae(t)
+               ? vae::ImageDecoder::scratch_bytes(impl_->paths.image_vae, h, w,
+                                                  impl_->vram_budget.load(std::memory_order_acquire))
+               : vae::Decoder::scratch_bytes(t, h, w, impl_->paths.vae_decode_precision,
+                                             impl_->vram_budget.load(std::memory_order_acquire));
+  }
   if (needs_audio_decode(audio_mode, audio_window) && audio_t > 0)
     need = std::max(need, audio_vae::decode_scratch_bytes(audio_t));
   return need;
@@ -1217,11 +1222,17 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
 
 Decoded Codecs::decode(const model::Result& result, const model::Request& request, const tela_inputs& in,
                        const Geometry& g, Arena& arena, cudaStream_t stream, AudioMode audio_mode,
-                       AudioWindow audio_window) const {
+                       AudioWindow audio_window, bool lock_video) const {
   impl_->release_text_scratch();
   impl_->release_transient_video_enc();
   Decoded out;
-  if (!result.dwd_frames.empty()) {
+  if (lock_video) {
+    out.frame_count = g.frames;
+    out.width = g.width;
+    out.height = g.height;
+    out.vae_label = "video-locked (remux)";
+    log("decode", "video_vae: skipped (video-locked remux)");
+  } else if (!result.dwd_frames.empty()) {
     out.frame_count = result.dwd_frame_count;
     out.width = result.dwd_width;
     out.height = result.dwd_height;

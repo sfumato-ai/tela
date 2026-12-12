@@ -72,6 +72,8 @@ ControlFrames load_control_frames(const std::filesystem::path& path, int target_
 
 void write_clip(const tela_outputs& outputs, const std::filesystem::path& mp4,
                 const VideoEncodeOptions& encode = {}, double fps = 24.0);
+void remux_video_with_audio(const std::filesystem::path& src_video, const float* pcm, int samples, int rate,
+                            const std::filesystem::path& out_path);
 void write_image(const tela_outputs& outputs, const std::filesystem::path& image);
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,
                   const VideoEncodeOptions& encode = {});

@@ -1215,6 +1215,24 @@ int main() {
         require(engine::parse(os_on).is_oneshot, "one-shot=on sets is_oneshot");
         require(!engine::parse(os_off).is_oneshot, "oneshot=off clears is_oneshot");
 
+        cli::RenderSpec v2a_spec{};
+        cli::apply_spec_field(v2a_spec, "v2a", "clip.mp4", cli::SpecPolicy::local_fs);
+        require(cli::v2a_source_video(v2a_spec.options) == fs::path("clip.mp4"),
+                "--v2a expands to canvas + lock-video + audio=generate");
+        require(std::find(v2a_spec.options.begin(), v2a_spec.options.end(), "audio=generate") !=
+                    v2a_spec.options.end(),
+                "--v2a sets default audio=generate");
+        require(!check::error_of([&] {
+                  cli::apply_spec_field(v2a_spec, "canvas", "other.mp4", cli::SpecPolicy::local_fs);
+                }).empty(),
+                "--v2a rejects explicit --canvas");
+        cli::RenderSpec canvas_first{};
+        cli::apply_spec_field(canvas_first, "canvas", "other.mp4", cli::SpecPolicy::local_fs);
+        require(!check::error_of([&] {
+                  cli::apply_spec_field(canvas_first, "v2a", "clip.mp4", cli::SpecPolicy::local_fs);
+                }).empty(),
+                "explicit --canvas rejects --v2a");
+
         cli::DoctorReport dr{};
         dr.cuda_ok = true;
         dr.gpu_name = "RTX 4090";

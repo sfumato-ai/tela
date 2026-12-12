@@ -538,18 +538,24 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
   }
   norm::project_adaln(curve, int(mod.timesteps.size()), w.io.head_adaln, w.io.head_adaln_bias, 2 * hidden, b.head_adaln,
                       stream);
-  const int v_rows = video->end - video->begin;
-  const bool per_row_head = (b.video_head_t != nullptr && b.video_head_stride == v_rows);
-  const float* shift = per_row_head ? b.head_adaln : (b.head_adaln + std::size_t(mod.video_t) * 2 * hidden);
-  const std::int32_t* head_row_t = per_row_head ? (b.video_head_t + std::size_t(eval_idx) * b.video_head_stride) : nullptr;
-  const StepInterval v_iv{sigma, sigma_next, request.shift_video, request.shift_video};
-  const HeadView vh = select_head(w.head, false, v_iv, b.head_scratch, stream);
-  embed::run_head(b.h + std::size_t(layout.engine_row[video->begin]) * hidden, v_rows, w.head_norm,
-                  eps, shift, shift + hidden, vh.weight, vh.bias, video_in, b.head_rows, stream, head_row_t);
-  const float* vel_mask = (!request.diff_diffusion && b.latents.mask != nullptr && !request.mask_video.empty())
-                              ? b.latents.mask
-                              : nullptr;
-  embed::denoise(b.head_rows, request.video_t, request.video_h, request.video_w, x_in, sigma, denoised, stream, vel_mask);
+  const bool video_locked = !request.mask_video.empty() &&
+                            std::all_of(request.mask_video.begin(), request.mask_video.end(), [](float m) { return m == 0.f; });
+  if (video_locked) {
+    CUDA_CHECK(cudaMemcpyAsync(denoised, x_in, b.latents.video_floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+  } else {
+    const int v_rows = video->end - video->begin;
+    const bool per_row_head = (b.video_head_t != nullptr && b.video_head_stride == v_rows);
+    const float* shift = per_row_head ? b.head_adaln : (b.head_adaln + std::size_t(mod.video_t) * 2 * hidden);
+    const std::int32_t* head_row_t = per_row_head ? (b.video_head_t + std::size_t(eval_idx) * b.video_head_stride) : nullptr;
+    const StepInterval v_iv{sigma, sigma_next, request.shift_video, request.shift_video};
+    const HeadView vh = select_head(w.head, false, v_iv, b.head_scratch, stream);
+    embed::run_head(b.h + std::size_t(layout.engine_row[video->begin]) * hidden, v_rows, w.head_norm,
+                    eps, shift, shift + hidden, vh.weight, vh.bias, video_in, b.head_rows, stream, head_row_t);
+    const float* vel_mask = (!request.diff_diffusion && b.latents.mask != nullptr && !request.mask_video.empty())
+                                ? b.latents.mask
+                                : nullptr;
+    embed::denoise(b.head_rows, request.video_t, request.video_h, request.video_w, x_in, sigma, denoised, stream, vel_mask);
+  }
   if (request.audio_t <= 0) return;
 
   const float* x_audio = x_in + b.latents.video_floats;

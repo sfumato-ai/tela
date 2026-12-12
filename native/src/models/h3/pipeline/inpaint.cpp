@@ -93,6 +93,24 @@ CanvasState read_latent_canvas(const model::Options& opts, const tela_inputs& ef
 }
 
 void check_canvas_options(const model::Options& opts) {
+  if (opts.pack.is_lock_video) {
+    if (opts.canvas.empty())
+      throw engine::ValidationError("v2a: --lock-video requires --canvas <video> (or --v2a <video>)", "lock-video");
+    if (engine::inpaint::is_image_path(opts.canvas))
+      throw engine::ValidationError("v2a: --lock-video requires a video --canvas, not a still image", "lock-video");
+    if (!opts.mask.empty())
+      throw engine::ValidationError("v2a: --lock-video cannot be combined with --mask", "lock-video");
+    if (opts.pack.is_facefix)
+      throw engine::ValidationError("v2a: --lock-video cannot be combined with --facefix", "lock-video");
+    if (opts.pack.denoise < 1.f - 1e-6f)
+      throw engine::ValidationError("v2a: --lock-video cannot be combined with --denoise < 1.0", "lock-video");
+    if (opts.pack.audio_mode == engine::AudioMode::none)
+      throw engine::ValidationError("v2a: --lock-video cannot be combined with --audio none", "lock-video");
+    if (opts.pack.audio_mode == engine::AudioMode::forced && !opts.pack.has_audio_window())
+      throw engine::ValidationError(
+          "v2a: --lock-video cannot be combined with full --audio forced; use --audio generate or --audio <path>:START-END",
+          "lock-video");
+  }
   if (opts.canvas.empty()) {
     if (!opts.mask.empty() || opts.pack.is_facefix)
       throw engine::ValidationError("inpaint: --mask and --facefix require --canvas <image|video>",

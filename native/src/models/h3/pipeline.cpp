@@ -617,7 +617,7 @@ class H3Pipeline final : public engine::Pipeline {
     auto start_decode_prefetch = [&]() -> engine::Codecs::PrefetchGuard {
       if (in.request || skip_decode) return {};
       std::vector<engine::Stage> stages;
-      if (s.request.dwd_adapter.empty() && options_.dwd_adapter.empty())
+      if (!s.eff_pack.is_lock_video && s.request.dwd_adapter.empty() && options_.dwd_adapter.empty())
         stages.push_back((s.request.video_t == 1 && !options_.image_vae.empty()) ? engine::Stage::image_dec
                                                                                 : engine::Stage::video_dec);
       if (s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) stages.push_back(engine::Stage::audio_dec);
@@ -915,7 +915,8 @@ class H3Pipeline final : public engine::Pipeline {
          options_.stop_after_step > 0 || s.two_stage.active)
             ? 0
             : ensure_codecs().decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
-                                                   s.request.audio_t, s.eff_pack.audio_mode, s.eff_pack.audio_window);
+                                                   s.request.audio_t, s.eff_pack.audio_mode, s.eff_pack.audio_window,
+                                                   s.eff_pack.is_lock_video);
     if (!s.wplan.is_windowed())
       model::prepare(model_, s.request, s.eff_attn, stage_bytes, stream);
     else
@@ -954,7 +955,7 @@ class H3Pipeline final : public engine::Pipeline {
     const std::size_t decode_scratch =
         dit_res.dwd_frames.empty()
             ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t,
-                                          s.eff_pack.audio_mode, s.eff_pack.audio_window)
+                                          s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video)
             : ((s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
     if (decode_scratch > model_.arena.capacity()) {
       const std::size_t budget = models::h3::effective_budget_bytes(model_, options_.device, options_.vram_budget_bytes);
@@ -981,9 +982,9 @@ class H3Pipeline final : public engine::Pipeline {
     {
       perf::Range nvtx_vae("vae_decode");
       decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode,
-                              s.eff_pack.audio_window);
+                              s.eff_pack.audio_window, s.eff_pack.is_lock_video);
     }
-    models::h3::composite_canvas(s.canvas, options_.mask, decoded);
+    if (!s.eff_pack.is_lock_video) models::h3::composite_canvas(s.canvas, options_.mask, decoded);
     out.decode_ms = since_ms(mark);
     if (s.relay.fn) {
       s.relay.base.decode_ms = out.decode_ms;

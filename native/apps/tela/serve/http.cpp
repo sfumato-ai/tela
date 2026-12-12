@@ -161,7 +161,8 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   tela_output_spec ospec{};
   tela_get_output_spec(st.engine, &ospec);
   const auto io0 = Clock::now();
-  write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps));
+  write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps),
+                     v2a_source_video(job.options));
   double dit_ms = 0.0;
   for (int i = 0; i < out.steps; ++i) dit_ms += out.step_ms[i];
   return RenderResult{job.out, since_ms(t0), dit_ms, out.encode_ms, out.pack_ms, out.restore_ms, out.sample_ms,

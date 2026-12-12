@@ -538,6 +538,13 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
       if (s.eff_pack.pins[i] >= 0) s.keyframes.pinned.push_back(sheets[i]);
   }
   s.geometry = engine::geometry(s.eff, s.eff_pack, s.keyframes.empty() ? nullptr : &s.keyframes);
+  if (s.eff_pack.is_lock_video) {
+    if (!model.weights.has_audio)
+      throw engine::ValidationError("v2a: --lock-video is not supported on image-only checkpoints without audio",
+                                    "lock-video");
+    if (s.geometry.frames <= 1 || s.geometry.audio_t <= 0)
+      throw engine::ValidationError("v2a: --lock-video requires a multi-frame video (--frames >= 5)", "lock-video");
+  }
   if (s.geometry.frames == 1) {
     s.eff_pack.audio_mode = engine::AudioMode::none;
     strip_audio(s);
@@ -588,7 +595,8 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
   const bool need_audio = s.geometry.has_any_vae_audio() ||
                           (!skip_decode && s.eff_pack.needs_audio_decode() && s.geometry.audio_t > 0) ||
                           (s.geometry.is_remake && s.geometry.audio_t > 0 && s.geometry.target_audio_samples > 0);
-  codecs.check_required(need_video_enc, !skip_decode && !use_dwd && !need_image_dec, need_image_dec, need_audio);
+  codecs.check_required(need_video_enc, !skip_decode && !use_dwd && !need_image_dec && !s.eff_pack.is_lock_video,
+                        need_image_dec, need_audio);
 
   ScopeGuard finish_codecs{[&] { codecs.finish_encode(); }};
   const std::size_t enc_need =

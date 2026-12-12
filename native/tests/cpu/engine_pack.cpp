@@ -1403,6 +1403,43 @@ int main() {
     }
 
     {
+      engine::PackSettings lv;
+      lv.megapixels = 0.5, lv.audio_mode = engine::AudioMode::generate, lv.is_lock_video = true;
+      lv.knots = {1.f, 0.5f, 0.f};
+      tela_inputs in{};
+      in.width = 256, in.height = 256, in.frames = 22, in.seed = 7;
+      const engine::Geometry g = engine::geometry(in, lv);
+      engine::Encoded e;
+      e.prompt.tags.assign(8, 1), e.prompt.states.resize(std::size_t(8) * model::text_dim, __nv_bfloat16(0.f));
+      const int vt = g.video_t, vh = g.height / 16, vw = g.width / 16;
+      e.canvas.t = vt, e.canvas.h = vh, e.canvas.w = vw;
+      e.canvas.latent.assign(std::size_t(24) * vt * vh * vw, 0.35f);
+      const model::Request r_lv = engine::pack(e, in, lv);
+      check::require(r_lv.mask_video.size() == e.canvas.latent.size() &&
+                         std::all_of(r_lv.mask_video.begin(), r_lv.mask_video.end(), [](float m) { return m == 0.f; }),
+                     "lock_video packs all-zero mask_video");
+      check::require(!r_lv.diff_diffusion, "lock_video forces diff_diffusion off");
+      check::require(r_lv.clean_video == e.canvas.latent, "lock_video preserves clean_video from canvas");
+      check::require(r_lv.mask_audio.empty(), "lock_video with audio=generate leaves mask_audio open");
+
+      lv.audio_mode = engine::AudioMode::forced;
+      lv.audio_window = {100, 400};
+      float dummy_pcm[2] = {};
+      in.audio = dummy_pcm, in.audio_samples = 32000, in.audio_rate = 32000, in.audio_channels = 2;
+      const engine::Geometry g_win = engine::geometry(in, lv);
+      e.sound.target = {std::vector<float>(std::size_t(64) * g_win.audio_t, 0.2f), g_win.audio_t};
+      const int rt = g_win.forced_audio().reference_t;
+      e.sound.standalone_refs = {{std::vector<float>(std::size_t(64) * rt, 0.2f), rt}};
+      const model::Request r_win = engine::pack(e, in, lv);
+      check::require(r_win.mask_video.size() == e.canvas.latent.size() &&
+                         std::all_of(r_win.mask_video.begin(), r_win.mask_video.end(), [](float m) { return m == 0.f; }),
+                     "lock_video + audio_window keeps mask_video all-zero");
+      const bool has_zero_a = std::any_of(r_win.mask_audio.begin(), r_win.mask_audio.end(), [](float m) { return m == 0.f; });
+      const bool has_one_a = std::any_of(r_win.mask_audio.begin(), r_win.mask_audio.end(), [](float m) { return m == 1.f; });
+      check::require(has_zero_a && has_one_a, "lock_video + audio_window preserves partial mask_audio");
+    }
+
+    {
       engine::PackSettings ts;
       ts.megapixels = 0.5;
       ts.audio_mode = engine::AudioMode::none;

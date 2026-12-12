@@ -222,7 +222,8 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     } else if (norm == "dry-run" || norm == "explain") {
       cli.dry_run = eq ? parse::toggle(key, *eq) : true;
     } else if (norm == "cfg" || norm == "size" || norm == "seed" || norm == "width" || norm == "height" ||
-               norm == "frames" || norm == "seconds" || norm == "crf" || norm == "pix-fmt" || norm == "model") {
+               norm == "frames" || norm == "seconds" || norm == "crf" || norm == "pix-fmt" || norm == "model" ||
+               norm == "v2a") {
       try {
         apply_spec_field(cli.spec, norm, cur.need(key, eq), SpecPolicy::local_fs);
       } catch (const std::exception& e) {
@@ -714,18 +715,19 @@ void run_clips(const RenderCli& cli) {
         write_latent_output(engine.handle, out, out_meta, dst);
         reserved->commit();
       } else {
-        if (!out.frames && out.latent)
+        if (!out.frames && !(out.audio && out.audio_samples > 0) && out.latent)
           throw std::runtime_error(
               "render produced latents without decoded frames; pass -o <path.safetensors> or remove --decode=off");
+        const fs::path remux_src = v2a_source_video(cli.spec.options);
         if (i + 1 < run_count) {
           auto owned = std::make_shared<OwnedOutput>(copy_output(out));
           const engine::VideoEncodeOptions encode = cli.spec.video_encode;
-          pending_write = std::async(std::launch::async, [owned, reserved, encode, fps] {
-            write_output_media(owned->view(), reserved->path(), encode, fps);
+          pending_write = std::async(std::launch::async, [owned, reserved, encode, fps, remux_src] {
+            write_output_media(owned->view(), reserved->path(), encode, fps, remux_src);
             reserved->commit();
           });
         } else {
-          write_output_media(out, dst, cli.spec.video_encode, fps);
+          write_output_media(out, dst, cli.spec.video_encode, fps, remux_src);
           reserved->commit();
         }
       }

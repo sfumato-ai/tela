@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <numeric>
@@ -241,6 +242,62 @@ void test_mask_spec_and_options() {
                    (void)model::parse(bad);
                  }).empty(),
                  "denoise>1 throws");
+
+  {
+    const std::vector<std::string_view> lv_on = {"lock-video=on", "audio=generate"};
+    const model::Options lv_opts = model::parse(lv_on);
+    check::require(lv_opts.pack.is_lock_video, "options parses lock-video=on");
+    check::require(!check::error_of([&] { pipeline::check_canvas_options(lv_opts); }).empty(),
+                   "lock-video without canvas throws");
+
+    const check::ScratchDir td("v2a_lock_video");
+    const std::filesystem::path vid = td.dir / "clip.mp4";
+    const std::filesystem::path img = td.dir / "frame.png";
+    const std::filesystem::path msk = td.dir / "mask.png";
+    std::ofstream(vid) << "stub";
+    std::ofstream(img) << "stub";
+    std::ofstream(msk) << "stub";
+
+    model::Options ok_lv = lv_opts;
+    ok_lv.canvas = vid;
+    pipeline::check_canvas_options(ok_lv);
+
+    model::Options partial_lv = ok_lv;
+    partial_lv.pack.audio_mode = AudioMode::forced;
+    partial_lv.pack.audio_window = {500, 1500};
+    pipeline::check_canvas_options(partial_lv);
+
+    model::Options bad_img = ok_lv;
+    bad_img.canvas = img;
+    check::require(!check::error_of([&] { pipeline::check_canvas_options(bad_img); }).empty(),
+                   "lock-video rejects image canvas");
+
+    model::Options bad_none = ok_lv;
+    bad_none.pack.audio_mode = AudioMode::none;
+    check::require(!check::error_of([&] { pipeline::check_canvas_options(bad_none); }).empty(),
+                   "lock-video rejects audio=none");
+
+    model::Options bad_forced = ok_lv;
+    bad_forced.pack.audio_mode = AudioMode::forced;
+    bad_forced.pack.audio_window = {};
+    check::require(!check::error_of([&] { pipeline::check_canvas_options(bad_forced); }).empty(),
+                   "lock-video rejects full audio=forced");
+
+    model::Options bad_mask = ok_lv;
+    bad_mask.mask.path = msk;
+    check::require(!check::error_of([&] { pipeline::check_canvas_options(bad_mask); }).empty(),
+                   "lock-video rejects --mask");
+
+    model::Options bad_ff = ok_lv;
+    bad_ff.pack.is_facefix = true;
+    check::require(!check::error_of([&] { pipeline::check_canvas_options(bad_ff); }).empty(),
+                   "lock-video rejects --facefix");
+
+    model::Options bad_den = ok_lv;
+    bad_den.pack.denoise = 0.7f;
+    check::require(!check::error_of([&] { pipeline::check_canvas_options(bad_den); }).empty(),
+                   "lock-video rejects --denoise < 1.0");
+  }
 }
 
 void test_mask_ops_and_latent_reduction() {
