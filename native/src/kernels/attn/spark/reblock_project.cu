@@ -19,7 +19,13 @@ namespace {
 
 constexpr int k_leaf = tile;
 constexpr int k_gram_threads = 1024;
-constexpr int k_gram_stride = head_dim + 1;
+
+__host__ __device__ constexpr int gram_offset(int row) {
+  const int group = row / 4;
+  return 8 * group * (group + 1) + (row % 4) * 4 * (group + 1);
+}
+
+constexpr int k_gram_elements = gram_offset(head_dim);
 constexpr int k_project_warps = 7;
 constexpr int k_project_threads = k_project_warps * 32;
 constexpr int k_project_rows = k_project_warps * 16;
@@ -63,17 +69,16 @@ __global__ void __launch_bounds__(k_gram_threads)
     factor_kernel(const Source src, const __nv_bfloat16* q_samples, const Domain domain, __nv_bfloat16* factor) {
   extern __shared__ __align__(16) float smem[];
   float* m = smem;
-  float* batch = smem + head_dim * k_gram_stride;
+  float* batch = smem + k_gram_elements;
   float* mean = batch + 32 * head_dim;
   __shared__ float ridge, diagonal;
   const int h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int count = domain.video_tokens / k_leaf;
   const int i = threadIdx.x >> 3, group = threadIdx.x & 7;
+  float* gram = m + gram_offset(i);
   float sum_col = 0.f;
-#pragma unroll
-  for (int quarter = 0; quarter < 4; ++quarter)
-#pragma unroll
-    for (int e = 0; e < 4; ++e) m[i * k_gram_stride + quarter * 32 + group * 4 + e] = 0.f;
+  for (int col = group * 4; col <= i; col += 32)
+    *reinterpret_cast<float4*>(gram + col) = make_float4(0.f, 0.f, 0.f, 0.f);
   for (int first = 0; first < count; first += 32) {
     if (first + warp < count) {
       float x[4];
@@ -91,17 +96,17 @@ __global__ void __launch_bounds__(k_gram_threads)
     if (threadIdx.x < head_dim) {
       for (int r = 0; r < n_rows; ++r) sum_col += batch[r * head_dim + threadIdx.x];
     }
-    for (int quarter = 0; quarter < 4; ++quarter) {
+    for (int col = group * 4; col <= i; col += 32) {
       float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
       for (int r = 0; r < n_rows; ++r) {
         const float xi = batch[r * head_dim + i];
-        const float4 xj = *reinterpret_cast<const float4*>(&batch[r * head_dim + quarter * 32 + group * 4]);
+        const float4 xj = *reinterpret_cast<const float4*>(&batch[r * head_dim + col]);
         p0 = fmaf(xi, xj.x, p0);
         p1 = fmaf(xi, xj.y, p1);
         p2 = fmaf(xi, xj.z, p2);
         p3 = fmaf(xi, xj.w, p3);
       }
-      float* dst = m + i * k_gram_stride + quarter * 32 + group * 4;
+      float* dst = gram + col;
       dst[0] += p0;
       dst[1] += p1;
       dst[2] += p2;
@@ -113,10 +118,8 @@ __global__ void __launch_bounds__(k_gram_threads)
   if (threadIdx.x < head_dim) mean[threadIdx.x] = sum_col * inv_count;
   __syncthreads();
   const float mi = mean[i];
-#pragma unroll
-  for (int quarter = 0; quarter < 4; ++quarter) {
-    const int col = quarter * 32 + group * 4;
-    float* dst = m + i * k_gram_stride + col;
+  for (int col = group * 4; col <= i; col += 32) {
+    float* dst = gram + col;
     const float4 mj = *reinterpret_cast<const float4*>(mean + col);
     dst[0] = fmaf(-mi, mj.x, dst[0] * inv_count);
     dst[1] = fmaf(-mi, mj.y, dst[1] * inv_count);
@@ -124,34 +127,36 @@ __global__ void __launch_bounds__(k_gram_threads)
     dst[3] = fmaf(-mi, mj.w, dst[3] * inv_count);
   }
   __syncthreads();
-  if (threadIdx.x < head_dim)
-    m[threadIdx.x * k_gram_stride + threadIdx.x] = fmaxf(m[threadIdx.x * k_gram_stride + threadIdx.x], 0.f);
+  const int row = threadIdx.x;
+  if (row < head_dim) {
+    float& diag = m[gram_offset(row) + row];
+    diag = fmaxf(diag, 0.f);
+  }
   __syncthreads();
   if (threadIdx.x == 0) {
     float trace = 0.f;
-    for (int k = 0; k < head_dim; ++k) trace += m[k * k_gram_stride + k];
+    for (int k = 0; k < head_dim; ++k) trace += m[gram_offset(k) + k];
     ridge = fmaxf(1e-3f * (trace / float(head_dim)), 1e-6f);
   }
   __syncthreads();
-  if (threadIdx.x < head_dim) m[threadIdx.x * k_gram_stride + threadIdx.x] += ridge;
-  const int row = threadIdx.x;
+  if (row < head_dim) m[gram_offset(row) + row] += ridge;
   for (int j = 0; j < head_dim; ++j) {
     float s = 0.f;
     if (row >= j && row < head_dim) {
       float dot = 0.f;
-      for (int k = 0; k < j; ++k) dot = fmaf(m[row * k_gram_stride + k], m[j * k_gram_stride + k], dot);
-      s = m[row * k_gram_stride + j] - dot;
+      for (int k = 0; k < j; ++k) dot = fmaf(m[gram_offset(row) + k], m[gram_offset(j) + k], dot);
+      s = m[gram_offset(row) + j] - dot;
       if (row == j) diagonal = sqrtf(fmaxf(s, 1e-12f));
     }
     __syncthreads();
-    if (row > j && row < head_dim) m[row * k_gram_stride + j] = __fdiv_rn(s, diagonal);
-    if (row == j) m[j * k_gram_stride + j] = diagonal;
+    if (row > j && row < head_dim) m[gram_offset(row) + j] = __fdiv_rn(s, diagonal);
+    if (row == j) m[gram_offset(j) + j] = diagonal;
     __syncthreads();
   }
   if (row < head_dim)
     for (int j = 0; j < head_dim; j += 2) {
-      const __nv_bfloat162 pair = __floats2bfloat162_rn(j <= row ? m[row * k_gram_stride + j] : 0.f,
-                                                        j + 1 <= row ? m[row * k_gram_stride + j + 1] : 0.f);
+      const __nv_bfloat162 pair = __floats2bfloat162_rn(j <= row ? m[gram_offset(row) + j] : 0.f,
+                                                        j + 1 <= row ? m[gram_offset(row) + j + 1] : 0.f);
       *reinterpret_cast<__nv_bfloat162*>(&factor[(std::size_t(h) * head_dim + row) * head_dim + j]) = pair;
     }
 }
@@ -293,7 +298,7 @@ void fit_factor(const Source& src, const Domain& domain, __nv_bfloat16* factor, 
 namespace detail {
 
 std::size_t factor_smem_bytes() noexcept {
-  return (head_dim * k_gram_stride + 32 * head_dim + head_dim) * sizeof(float);
+  return (k_gram_elements + 32 * head_dim + head_dim) * sizeof(float);
 }
 
 std::size_t project_smem_bytes() noexcept {
