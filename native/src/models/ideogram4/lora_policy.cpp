@@ -51,6 +51,9 @@ std::optional<lora::Alias> lora_alias(const ArchConfig& arch, std::string_view r
   };
   const TailMap k_tails[] = {
       {".attention.qkv", ".attention.qkv", 0},
+      {".attention.qkv.q_slice", ".attention.qkv", 0},
+      {".attention.qkv.k_slice", ".attention.qkv", arch.emb_dim},
+      {".attention.qkv.v_slice", ".attention.qkv", 2 * arch.emb_dim},
       {".attention.to_q", ".attention.qkv", 0},
       {".attention.to_k", ".attention.qkv", arch.emb_dim},
       {".attention.to_v", ".attention.qkv", 2 * arch.emb_dim},

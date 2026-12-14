@@ -12,6 +12,7 @@
 #include "models/ideogram4/snapback.h"
 #include "models/qwen3vl/qwen3vl.h"
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -258,6 +259,53 @@ void test_lora_policy() {
   require(o && o->target_key == "layers.5.attention.o" && o->row_offset == 0, "to_out.0 alias");
   require(w1 && w1->target_key == "layers.5.feed_forward.w13" && w1->row_offset == 0, "w1 alias");
   require(w3 && w3->target_key == "layers.5.feed_forward.w13" && w3->row_offset == 6144, "w3 dynamic offset");
+
+  const auto qs = pol.alias(pol.ctx, "transformer.layers.18.attention.qkv.q_slice");
+  const auto ks = pol.alias(pol.ctx, "lycoris_layers_18_attention_qkv_k_slice");
+  const auto vs = pol.alias(pol.ctx, "transformer.layers.18.attention.qkv.v_slice");
+  const auto vsu = pol.alias(pol.ctx, "lora_unet_layers_18_attention_qkv_v_slice");
+  require(qs && qs->target_key == "layers.18.attention.qkv" && qs->row_offset == 0, "qkv.q_slice alias");
+  require(ks && ks->target_key == "layers.18.attention.qkv" && ks->row_offset == 2048, "qkv.k_slice dynamic offset");
+  require(vs && vs->target_key == "layers.18.attention.qkv" && vs->row_offset == 4096, "qkv.v_slice dynamic offset");
+  require(vsu && vsu->target_key == "layers.18.attention.qkv" && vsu->row_offset == 4096, "underscore qkv_v_slice alias");
+}
+
+void test_lora_preciselock_layout() {
+  TempDir td("ideogram4_preciselock");
+  const fs::path lp = td.dir / "preciselock_skillbank.safetensors";
+  write_pack(lp, {
+      dummy("transformer.layers.18.attention.qkv.v_slice.lora_A", Dtype::bf16, {16, 256}),
+      dummy("transformer.layers.18.attention.qkv.v_slice.lora_B", Dtype::bf16, {256, 16}),
+      dummy("transformer.layers.20.attention.o.lora_A", Dtype::bf16, {8, 256}),
+      dummy("transformer.layers.20.attention.o.lora_B", Dtype::bf16, {256, 8}),
+      dummy("transformer.layers.20.feed_forward.w2.lora_A", Dtype::bf16, {8, 512}),
+      dummy("transformer.layers.20.feed_forward.w2.lora_B", Dtype::bf16, {256, 8}),
+  });
+  ArchConfig small{};
+  small.emb_dim = 256;
+  small.intermediate_size = 512;
+  const std::vector<lora::Linear> lins = {
+      {"layers.18.attention.qkv", 3 * 256, 256, 3 * 256, lora::BranchKind::kernel, false},
+      {"layers.20.attention.o", 256, 256, 256, lora::BranchKind::kernel, false},
+      {"layers.20.feed_forward.w2", 256, 512, 256, lora::BranchKind::kernel, false},
+  };
+  for (lora::Apply apply : {lora::Apply::fold, lora::Apply::branch}) {
+    const lora::Stack stack = lora::open(std::array{lora::File{lp, 0.75f, apply}}, lins, lora_policy(small));
+    require(stack.stats.size() == 1 && stack.stats[0].matched_adapters == 3 && stack.stats[0].skipped_tensors == 0,
+            "preciselock skillbank matches 3/3 with 0 skipped");
+    const auto qkv = lora::read_host(stack, apply, "layers.18.attention.qkv");
+    const auto ao = lora::read_host(stack, apply, "layers.20.attention.o");
+    const auto w2 = lora::read_host(stack, apply, "layers.20.feed_forward.w2");
+    require(qkv.items.size() == 1 && qkv.items[0].row_offset == 512 && qkv.items[0].out_rows == 256 &&
+                qkv.items[0].lora.rank == 16 && std::abs(qkv.items[0].scale - 0.75f) < 1e-6f,
+            "v_slice row_offset and default alpha=rank");
+    require(ao.items.size() == 1 && ao.items[0].row_offset == 0 && ao.items[0].lora.rank == 8 &&
+                std::abs(ao.items[0].scale - 0.75f) < 1e-6f,
+            "attention.o bare lora_A/B");
+    require(w2.items.size() == 1 && w2.items[0].row_offset == 0 && w2.items[0].lora.rank == 8 &&
+                std::abs(w2.items[0].scale - 0.75f) < 1e-6f,
+            "feed_forward.w2 bare lora_A/B");
+  }
 }
 
 void test_snapback_and_bicubic() {
@@ -373,6 +421,7 @@ int main() {
   test_probe_and_options();
   test_schedule_and_sinusoidal();
   test_lora_policy();
+  test_lora_preciselock_layout();
   test_snapback_and_bicubic();
   test_convrot_and_embed_dequant();
   return 0;
