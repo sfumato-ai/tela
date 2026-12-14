@@ -31,12 +31,22 @@ std::string_view compiled_cuda_architectures() noexcept {
 }
 
 KernelProbe probe_kernel_image(int device) noexcept {
-  if (device < 0) {
-    return {.ok = false,
-            .error_code = int(cudaErrorInvalidDevice),
-            .error_name = cudaGetErrorName(cudaErrorInvalidDevice),
-            .missing_image = false};
+  auto fail = [](cudaError_t err, bool missing = false) noexcept {
+    (void)cudaGetLastError();
+    const char* name = cudaGetErrorName(err);
+    return KernelProbe{.ok = false, .error_code = int(err), .error_name = name ? name : "cuda_error", .missing_image = missing};
+  };
+
+  if (device < 0) return fail(cudaErrorInvalidDevice);
+  int count = 0;
+  cudaError_t err = cudaGetDeviceCount(&count);
+  if (err == cudaSuccess && count <= 0) err = cudaErrorNoDevice;
+  if (err == cudaSuccess && device >= count) err = cudaErrorInvalidDevice;
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    return fail(err);
   }
+
   int prev = -1;
   const bool have_prev = cudaGetDevice(&prev) == cudaSuccess;
   if (!have_prev) (void)cudaGetLastError();
@@ -44,19 +54,17 @@ KernelProbe probe_kernel_image(int device) noexcept {
     if (have_prev && cudaSetDevice(prev) != cudaSuccess) (void)cudaGetLastError();
   });
 
-  const cudaError_t set_err = cudaSetDevice(device);
-  if (set_err != cudaSuccess) {
+  if (const cudaError_t set_err = cudaSetDevice(device); set_err != cudaSuccess) {
     (void)cudaGetLastError();
-    return {.ok = false, .error_code = int(set_err), .error_name = cudaGetErrorName(set_err), .missing_image = false};
+    return fail(set_err);
   }
 
   cudaFuncAttributes attr{};
-  const cudaError_t err = cudaFuncGetAttributes(&attr, kernel_image_probe);
+  err = cudaFuncGetAttributes(&attr, kernel_image_probe);
   if (err == cudaSuccess) return {.ok = true};
-  (void)cudaGetLastError();
   const bool missing = err == cudaErrorNoKernelImageForDevice || err == cudaErrorInvalidPtx ||
                        err == cudaErrorUnsupportedPtxVersion;
-  return {.ok = false, .error_code = int(err), .error_name = cudaGetErrorName(err), .missing_image = missing};
+  return fail(err, missing);
 }
 
 }

@@ -213,6 +213,25 @@ inline std::string l2_hints_off_reason(int cuda_toolkit_ver, const std::string& 
 }
 
 inline void probe_gpu_device(DoctorReport& r, int device) {
+  auto fail = [&](cudaError_t err) {
+    (void)cudaGetLastError();
+    const char* name = cudaGetErrorName(err);
+    r.cuda_ok = false;
+    r.kernel_image_ok = false;
+    r.kernel_image_error = name ? name : "cuda_error";
+    r.support_status = "cuda_error";
+  };
+
+  int count = 0;
+  cudaError_t err = cudaGetDeviceCount(&count);
+  if (err == cudaSuccess && count <= 0) err = cudaErrorNoDevice;
+  if (err == cudaSuccess && (device < 0 || device >= count)) err = cudaErrorInvalidDevice;
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    fail(err);
+    return;
+  }
+
   int prev_dev = -1;
   const bool have_prev = cudaGetDevice(&prev_dev) == cudaSuccess;
   if (!have_prev) (void)cudaGetLastError();
@@ -220,19 +239,12 @@ inline void probe_gpu_device(DoctorReport& r, int device) {
     if (have_prev && cudaSetDevice(prev_dev) != cudaSuccess) (void)cudaGetLastError();
   });
 
-  int count = 0;
-  cudaError_t err = cudaGetDeviceCount(&count);
-  if (err == cudaSuccess && count <= 0) err = cudaErrorNoDevice;
-  if (err == cudaSuccess && (device < 0 || device >= count)) err = cudaErrorInvalidDevice;
-  if (err == cudaSuccess) err = cudaSetDevice(device);
+  err = cudaSetDevice(device);
   cudaDeviceProp prop{};
   if (err == cudaSuccess) err = cudaGetDeviceProperties(&prop, device);
   if (err != cudaSuccess) {
     (void)cudaGetLastError();
-    r.cuda_ok = false;
-    r.kernel_image_ok = false;
-    r.kernel_image_error = cudaGetErrorName(err);
-    r.support_status = "cuda_error";
+    fail(err);
     return;
   }
 
