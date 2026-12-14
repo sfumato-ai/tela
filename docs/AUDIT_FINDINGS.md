@@ -4,6 +4,48 @@ Exhaustive 5-pass cold-read audit across `origin/main` (`7adeef8`), converged to
 
 **Bar:** Only real bugs (crashes, UB, CUDA/thread races, silent corruption, OOMs, leaks) or verified `≥ 5%` / multi-hundred-MB wall-time/memory/PCIe wastes — zero style or naming nits.
 
+**3-Auditor Verdict (`Simplicity` + `Maintainability/Test Rigor` + `Extensibility`):**
+- **6 `CLEAN REWRITE` clusters** (`20` items, estimated **`−220` to `−300 LOC` net** — patching these individually is a band-aid trap)
+- **33 `SURGICAL FIX` items** (`1–40` lines each on sound abstractions)
+- **Zero C ABI v5 (`TELA_ABI_VERSION 5u`) breaks** (subject to the 6 guardrails below)
+- **Iron Proof Gate:** Every PR MUST include a deterministic test proven to **FAIL** on `origin/main` (`7adeef8`) and **PASS** after the fix, plus sanitizers (`ASan+UBSan`, `5× TSan`, `compute-sanitizer`), `0` hot spills, and canonical RTX 4090/3090 metrics.
+
+---
+
+## Clean Rewrite vs. Surgical Fix Split (6 Mandatory Rewrites)
+
+| Batch | Cluster (Items) | Clean Rewrite Seam | Net LOC | Why Patching Individually Is a Band-Aid Trap |
+| :---: | :--- | :--- | :---: | :--- |
+| **B5** | **DiT Residency (`#40, #41, #42, #47, #48`)** | Promote ONE flat, zero-`virtual` `quant::BlockResidency` in `models/common/block_residency.{h,cpp}` for `ideogram4`, `seedvr2`, `relayvsr` (3 models = Rule of Two): always `align_granularity()` per block, always `set_resident()` (never `heap_.restore()`), cast FP16 over `[was_parked ? 0 : old_res, target)` without ever clearing borrowed `f16_ranges`, honor `max(1, ring_slots)`. Keep `h3` separate. | `−180 to −240` | Copy-pasted 3× with 3 different residency bug subsets; patching 3 copies guarantees the 4th DiT repeats them. |
+| **B3** | **`tela serve` Job / Cancel / SSE State Machine (`#20, #21, #22, #23`)** | Rewrite `serve/{internal.h,jobs.cpp,http.cpp}` around ONE `stopping` flag, ONE `active_render_job_id` published only while holding `render_mu` (lock order `render_mu → jobs_mu`), unified `fail_job_locked()` for queued+active deletes, and 1 s SSE `: keepalive\n\n` liveness probe. | `−20 to +15` | 4 unsynchronized booleans (`draining`, `worker_stop`, `rec->cancelled`, `e.cancelled`) + inverted teardown (`http.stop()` deadlocks on SSE waiting for `worker_stop`). |
+| **B4** | **H3 Plan-Then-Evict Encode & `qwen3vl` VRAM Cache (`#26, #27, #28, #30b, #32`)** | Plan all prompts upfront (pos / `N` window beats / CFG neg) → probe disk `prompt_store` BEFORE calling `ensure_vram()` → batch misses into ONE `qwen3vl` multi-clip pass + ONE pinned `token_refiner` pass; hoist `ensure_lm_vram()` inside `qwen3vl.cpp` (shared by `h3` + `ideogram4`); defer CLI `is_oneshot` H3 DiT load post-encode. | `−40 to +20` | Patching around `Cache::refresh()` adds flag soup; plan-then-evict deletes all 5 wastes together. |
+| **B4** | **Persistent `Ring` + Block-First CFG/SLG (`#31, #33`)** | Persistent `Ring` (`copy_`, events, `RingFeeder`, fallback `PinnedUploader`) + lightweight `begin_pass(pieces, compute, skip_mask)`; invert H3 `dit_sampler` loop to `span<BranchEval>` so each streamed block is leased ONCE per step across cond/uncond/SLG, skipping `skip_blk`. | `+10 to +40` | Rebuilds stream + 401 events + `jthread` + hard-syncs every NFE; cannot stop 2×–3× PCIe streaming without inverting `branch → block` to `block → branch`. |
+| **B3** | **`O(1)` RAM Audio Resampler (`#24`)** | Rewrite `models/common/resample.cpp` in-place to evaluate windowed sinc directly (or fixed 256-phase `16 KB` LUT) with `int64_t` overflow guard + `in_rate == out_rate` fast path. **Keep file** (public C ABI accepts raw in-memory PCM without FFmpeg). | `~0` (`~55 LOC`) | Patching the `[neu × (2*width+orig)]` table still OOMs on coprime rates (`192001 Hz → 24.6 GB`). |
+| **B2** | **Single Reuse Depth Policy (`#9`, + `#8` surgical)** | Extract ONE `effective_reuse_depth(settings, at, cache, ab)` in `plan/make.cpp` shared by `decide_rows`, `begin_block`, and `plan::make`; copy `h_tail` on `compute` stream in `cache.cu` (deletes `h_ready_`/`h_done_`). | `−26` | Depth policy is duplicated 3× with `plan::make` forgetting `!have_ab` promotion. |
+
+*All remaining **33 findings** (including Batch 1 H3 Quant where `build_av_act_scales`, `search_smooth_alpha`, and Schur-Replay GPTQ already exist) are true **`SURGICAL FIX`** items.*
+
+### Mandatory Architectural Guardrails Before Implementation
+1. **C ABI v5 Lifetime (`#19`):** Deep-copy `tela_outputs::frames` + `audio` into a request-local buffer **before** releasing `st.render_mu` in `serve/http.cpp`.
+2. **Multi-Block Quant Probe (`#6`):** Scan `blocks.0..49.attn.qkv_proj` (never `blocks.0`-only) and infer `Block::format` strictly from tensor keys (metadata informational only); dispatch kept-INT8 blocks with `Path::base` under `nvfp4a8`/`w4a8`.
+3. **Zero CLI Flag Bloat (`#1–#6, #19`):** Zero new `tela render` flags for mixed-precision quant; at most 2 offline `tela quantize` flags (`--keep-int8-blocks`, `--av-lambda`, `HttpPolicy::deny`) and 2 orthogonal media flags (`--video-codec`, `--video-preset`, zero colon-soup).
+4. **Windows MSVC Commit-Charge Trap (`#46`):** After in-place `std::memmove` compaction + `resize()` in `SeedVr2Vae::decode()`, **never call `shrink_to_fit()`** (MSVC allocates a second `6.95 GiB` buffer before freeing).
+5. **Win32 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (`#51`):** Deduplicate `hStdOutput == hStdError` when `merge_stderr == true`, skip attribute list when empty, guard with RAII + spawn mutex, and keep all `#ifdef _WIN32` strictly inside `core/os*`.
+6. **Batch 1 `dit_quantize.cpp` Size:** Already `1,021 LOC` — delete the stale `act_file` branch under `--hessians` instead of stacking another `if`.
+
+---
+
+## Reproducible Proof Gate (Every Batch PR = `BLOCK` Until Proven)
+
+Every PR fixing a batch MUST add and run its deterministic failing-before / passing-after tests + hardware metrics:
+- **Global Harness:** `style_scan.py . --include-tests --strict` (`0`), `perf_lint.py --strict` (`0`), `check_spills.py build --strict-hot` (`0`), `ctest -L cpu` Release + ASan/UBSan + `5×` TSan (`test_concurrency`, `test_engine_serve`), `ctest -L l0` (`delta_free == 0`) + `compute-sanitizer --tool memcheck|racecheck|synccheck`.
+- **Batch 1 (`#1–#6`):** `l0` `test_kernels_hessian_gptq` (50× audio channel AV `act_scales`, clamped outlier `alpha*`, post-SVD `s2`, stratified `128v+128a` reservoir, 22-cand Schur-Replay, `rows=65536` under `memcheck`), `cpu` `test_model_w4a4_checkpoint` + `l0` `test_model_cuda_graph` (mixed `NVFP4+INT8`), + canonical Scene 4 (`Cara`) `ΔdBFS ≤ ±1.0 dB` vs INT8 ref.
+- **Batch 2 (`#7–#17`):** `compute-sanitizer` on `test_text_encoder_kernels` (`prefix_kv` multi-clip OOB), `test_plan_cache_war` (`store_boundary` 50× overwrite), `test_kernels_linear_nvfp4` (`hadamard=16` `racecheck` on `sm_120` + non-`sm_120` `norm_out=nullptr`), `test_kernels_linear_{bf16,int4,w4a8,nvfp4}` (`Input::gelu_tanh`), `test_guidance_kernels` (`cfg_zero_star` fixed point `1.0` & `init_zero == x`), `test_preview_defer_sync` (ASan null-stream UAF), `test_plan_make` (`have_ab=false`), `test_engine_failfast_guards` (`--latent-upscaler` × `--canvas`/`--mask`/`--controlnet`), `test_cli_combinations` (`--shots` 3-shot isolation).
+- **Batch 3 (`#18–#25`):** `5×` TSan on `test_engine_serve` + `test_concurrency` (unlocked MP4 mux barrier, `stop()` starts `0` queued jobs, `DELETE` never cross-cancels sync image render & runs `0` GPU steps, queued `DELETE` closes SSE + unlinks temps, 40 closed SSE sockets never exhaust 32-worker pool, `stop()` with open SSE never deadlocks), `test_engine_switch_cpu` (cancel during `tela_set` + `needs_reconfigure`), ASan+UBSan `test_audio_vae_resample` (`44100→32000` `< 15 ms`, `192001 Hz` `< 4 MiB`, `in_rate=1, count=100k` throws), multi-process `test_core_fetch` (8 concurrent downloaders, `0` `.part` corruption).
+- **Batch 4 (`#26–#39`):** `l0` + canonical RTX 4090/3090 `[tela:perf]` & `nsys` (`pass_count == 1` CFG/windowed, `heap_parks == 0` on prompt cache hit & `is_oneshot`, `lm_vram_layers > 0`, `prep_calls == 2`/layer, BF16 vision + 1 pinned refiner upload, `≤ 0.5×` CFG/SLG streaming H2D, persistent `Ring`, `0` Step-1 Spark captures, `WeightAction::rebudget` `0` disk reads + GPU AdaLN `< 0.3 s`, 1080p `D2hStager` `0` pageable copies, H3-Image `-2 GiB` RSS & `copy_stream`, Video VAE enc `prepare_count == 1`).
+- **Batch 5 (`#40–#48`):** `l0` `test_seedvr2_dit_and_graph`, `test_relayvsr_dit_and_flash_vae`, `test_ideogram4` (partial-resident `park`→`ensure_restored`, parked `rebudget` FP16 cast, per-block VMM alignment, `ring_slots == 1`, nested scratch `-870 MiB`), `SeedVr2Vae` (tile coords `% 8 == 0`, tight-budget fallback never jumps to `ti=256`, in-place crop RSS `-7 GiB`).
+- **Batch 6 (`#49–#53`):** Windows MSVC CI `test_core_os` + `test_engine_media` (CJK/Cyrillic/accented UTF-8 paths, VT console mode, 8-thread concurrent `os::Process` EOF `< 500 ms` alongside 5 s sibling), `scripts/test_style_scan.py` (checkout under `/builds/tela` + `build_*.sh`), `check_spills.py --strict-hot` (`0` spills on NVFP4 `swiglu_quant` & INT8 `:branch`).
+
 ---
 
 ## Batch 1 — Final H3 Quantization & Audio Quality (`6` items — Issue `#101`)
