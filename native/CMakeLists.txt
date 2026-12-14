@@ -236,6 +236,7 @@ target_compile_definitions(tela_engine_util PRIVATE TELA_STATIC TELA_ASSETS_DIR=
 tela_apply_warnings(tela_engine_util)
 
 add_library(tela_h3_dit STATIC
+  src/models/h3/adaln_prune.cpp
   src/models/h3/controlnet.cpp
   src/models/h3/layout.cpp
   src/models/h3/lora_policy.cpp
@@ -626,6 +627,7 @@ if(TELA_TESTS)
   tela_add_test(cpu model_pih3_adapter tests/cpu/model_pih3_adapter.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_refmod tests/cpu/model_refmod.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_w4a4_checkpoint tests/cpu/model_w4a4_checkpoint.cpp tela_h3_dit)
+  tela_add_test(cpu h3_unpruned_adaln tests/cpu/h3_unpruned_adaln.cpp tela_h3_dit)
   tela_add_test(cpu plan_make tests/cpu/plan_make.cpp tela_plan tela_engine)
   tela_add_test(cpu plato_key tests/cpu/plato_key.cpp tela_common tela_qwen3vl tela_engine)
   tela_add_test(cpu text_encoder_nvfp4 tests/cpu/text_encoder_nvfp4.cpp tela_qwen3vl tela_engine)

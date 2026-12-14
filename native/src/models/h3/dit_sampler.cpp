@@ -1085,6 +1085,9 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
                       DwdCapture& dwd_capture, Result& result, const TimerEvents& timer, cudaStream_t stream) {
   if (has_dwd && has_cfg)
     throw std::runtime_error("dwd_adapter: --dwd-adapter does not support CFG (--cfg > 1.0); use --cfg 1.0 or omit --dwd-adapter");
+  if (has_dwd && model.weights.adaln_unpruned)
+    throw std::runtime_error(
+        "dwd_adapter: --dwd-adapter requires a pruned H3 checkpoint; use a pruned checkpoint or convert via `tela quantize`");
   Buffers& b = model.buffers;
   b.video_locked = detail::is_video_locked(request);
   const int steps = int(request.sigmas.size()) - 1;

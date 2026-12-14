@@ -13,6 +13,7 @@
 #include "lora/lora.h"
 #include "models/common/sampler.h"
 #include "models/common/vram.h"
+#include "models/h3/adaln_prune.h"
 #include "models/h3/controlnet.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/dwd_head.h"
@@ -539,6 +540,11 @@ class H3Pipeline final : public engine::Pipeline {
     }
     const Safetensors ckpt_probe(next.checkpoint);
     model::validate_head_compat(ckpt_probe, next.checkpoint, next_eff, next.dwd_adapter, next_overlay);
+    if (!next.controlnet.empty() && model::is_unpruned_adaln_checkpoint(ckpt_probe))
+      throw engine::ValidationError(
+          "controlnet: --controlnet requires a pruned H3 checkpoint whose adaln_t_table matches the ControlNet's "
+          "adaln_basis; use a pruned checkpoint or convert via `tela quantize`",
+          "controlnet");
 
     const ConfigurePlan plan = plan_configure(next, profile.precision, cur_eff, next_eff);
     next.image_vae = plan.effective_image_vae;
@@ -1033,8 +1039,15 @@ void validate_options(const engine::Options& common) {
   check_files(opts, true);
   std::error_code ec;
   if (fs::file_size(opts.checkpoint, ec) >= 8 && !ec) {
+    const Safetensors ckpt_probe(opts.checkpoint);
     const std::vector<lora::File> eff_loras = effective_loras(opts, model::has_dit_adapter_tensors(opts.dwd_adapter));
-    model::validate_head_compat(opts.checkpoint, eff_loras, opts.dwd_adapter, model::resolve_adapter_overlay(opts));
+    model::validate_head_compat(ckpt_probe, opts.checkpoint, eff_loras, opts.dwd_adapter,
+                                model::resolve_adapter_overlay(opts));
+    if (!opts.controlnet.empty() && model::is_unpruned_adaln_checkpoint(ckpt_probe))
+      throw engine::ValidationError(
+          "controlnet: --controlnet requires a pruned H3 checkpoint whose adaln_t_table matches the ControlNet's "
+          "adaln_basis; use a pruned checkpoint or convert via `tela quantize`",
+          "controlnet");
   }
 }
 

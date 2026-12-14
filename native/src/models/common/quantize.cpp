@@ -115,6 +115,10 @@ bool matches_probe_layer(const Safetensors& file, Format format, std::string_vie
          file.at(base + ".weight_scale_2").dtype == Dtype::f32;
 }
 
+bool is_power_of_four(std::int64_t n) noexcept {
+  return n >= 4 && (n & (n - 1)) == 0 && (n & 0x5555555555555555LL) != 0;
+}
+
 }
 
 namespace detail {
@@ -293,12 +297,11 @@ std::size_t sweep_stale_temps(const std::filesystem::path& cache_dir, std::strin
   return removed;
 }
 
-void verify_convrot_256(const Safetensors& st, std::string_view prefix, int cols) {
+int read_int8_convrot_groupsize(const Safetensors& st, std::string_view prefix, int cols) {
   constexpr std::size_t k_max_comfy_quant_bytes = 4096;
-  constexpr int k_convrot_group_size = 256;
-  if (cols <= 0 || (cols % k_convrot_group_size) != 0)
-    throw std::runtime_error(std::string(prefix) + ": INT8-ConvRot requires cols > 0 and divisible by 256 (got " +
-                             std::to_string(cols) + ")");
+  if (cols <= 0)
+    throw std::runtime_error(std::string(prefix) + ": INT8-ConvRot requires cols > 0 (got " + std::to_string(cols) +
+                             ")");
   const std::string key = std::string(prefix) + ".comfy_quant";
   if (!st.has(key)) throw std::runtime_error(st.path().string() + ": missing " + key);
   const TensorView& cq = st.at(key);
@@ -321,17 +324,50 @@ void verify_convrot_256(const Safetensors& st, std::string_view prefix, int cols
   if (fmt != "int8_tensorwise")
     throw std::runtime_error(st.path().string() + ": " + key + " has unsupported format '" + fmt +
                              "' (expected 'int8_tensorwise')");
-  if (!j.contains("convrot") || !j["convrot"].is_boolean() || !j["convrot"].get<bool>())
-    throw std::runtime_error(st.path().string() + ": " + key + " requires convrot=true");
+  if (!j.contains("convrot")) return 0;
+  if (!j["convrot"].is_boolean())
+    throw std::runtime_error(st.path().string() + ": " + key + " requires boolean 'convrot'");
+  if (!j["convrot"].get<bool>()) return 0;
   if (!j.contains("convrot_groupsize") || !j["convrot_groupsize"].is_number_integer() ||
-      j["convrot_groupsize"].get<std::int64_t>() != k_convrot_group_size)
-    throw std::runtime_error(st.path().string() + ": " + key + " requires convrot_groupsize=256");
+      j["convrot_groupsize"].is_boolean())
+    throw std::runtime_error(st.path().string() + ": " + key + " requires integer 'convrot_groupsize'");
+  const auto& gs_node = j["convrot_groupsize"];
+  std::uint64_t gs_u64 = 0;
+  if (gs_node.is_number_unsigned()) {
+    gs_u64 = gs_node.get<std::uint64_t>();
+  } else {
+    const std::int64_t gs_i64 = gs_node.get<std::int64_t>();
+    if (gs_i64 <= 0)
+      throw std::runtime_error(st.path().string() + ": " + key + " has unsupported convrot_groupsize=" +
+                               std::to_string(gs_i64) + " for cols=" + std::to_string(cols) +
+                               " (must be a power of 4 >= 4 dividing cols)");
+    gs_u64 = static_cast<std::uint64_t>(gs_i64);
+  }
+  if (gs_u64 > static_cast<std::uint64_t>(cols) || !is_power_of_four(static_cast<std::int64_t>(gs_u64)) ||
+      (static_cast<std::uint64_t>(cols) % gs_u64) != 0)
+    throw std::runtime_error(st.path().string() + ": " + key + " has unsupported convrot_groupsize=" +
+                             std::to_string(gs_u64) + " for cols=" + std::to_string(cols) +
+                             " (must be a power of 4 >= 4 dividing cols)");
+  return static_cast<int>(gs_u64);
 }
 
-void convrot_256_inplace(float* x, int cols) {
-  constexpr int k_group = 256;
-  if (!x || cols <= 0 || (cols % k_group) != 0)
-    throw std::invalid_argument("convrot_256_inplace: requires non-null x and positive cols divisible by 256");
+void verify_convrot_256(const Safetensors& st, std::string_view prefix, int cols) {
+  constexpr int k_convrot_group_size = 256;
+  if (cols <= 0 || (cols % k_convrot_group_size) != 0)
+    throw std::runtime_error(std::string(prefix) + ": INT8-ConvRot requires cols > 0 and divisible by 256 (got " +
+                             std::to_string(cols) + ")");
+  const int gs = read_int8_convrot_groupsize(st, prefix, cols);
+  if (gs == 0)
+    throw std::runtime_error(st.path().string() + ": " + std::string(prefix) + ".comfy_quant requires convrot=true");
+  if (gs != k_convrot_group_size)
+    throw std::runtime_error(st.path().string() + ": " + std::string(prefix) +
+                             ".comfy_quant requires convrot_groupsize=256");
+}
+
+void convrot_inplace(float* x, int cols, int group_size) {
+  if (!x || !is_power_of_four(group_size) || cols <= 0 || (cols % group_size) != 0)
+    throw std::invalid_argument(
+        "convrot_inplace: requires non-null x, power-of-4 group_size >= 4, and positive cols divisible by group_size");
   auto h4 = [](float& a0, float& a1, float& a2, float& a3, float scale) noexcept {
     const float s = (a0 + a1) + (a2 + a3);
     const float r0 = (s - 2.0f * a3) * scale;
@@ -343,17 +379,23 @@ void convrot_256_inplace(float* x, int cols) {
     a2 = r2;
     a3 = r3;
   };
-  for (int base = 0; base < cols; base += k_group) {
+  const float final_scale = 1.0f / std::sqrt(static_cast<float>(group_size));
+  for (int base = 0; base < cols; base += group_size) {
     float* b = x + base;
-    for (int i = 0; i < 64; ++i) h4(b[i], b[i + 64], b[i + 128], b[i + 192], 1.0f);
-    for (int j = 0; j < k_group; j += 64) {
-      for (int i = 0; i < 16; ++i) h4(b[j + i], b[j + i + 16], b[j + i + 32], b[j + i + 48], 1.0f);
+    for (int stride = group_size / 4; stride >= 1; stride /= 4) {
+      const float scale = (stride == 1) ? final_scale : 1.0f;
+      const int block = stride * 4;
+      for (int j = 0; j < group_size; j += block) {
+        for (int i = 0; i < stride; ++i) {
+          h4(b[j + i], b[j + i + stride], b[j + i + 2 * stride], b[j + i + 3 * stride], scale);
+        }
+      }
     }
-    for (int j = 0; j < k_group; j += 16) {
-      for (int i = 0; i < 4; ++i) h4(b[j + i], b[j + i + 4], b[j + i + 8], b[j + i + 12], 1.0f);
-    }
-    for (int j = 0; j < k_group; j += 4) h4(b[j], b[j + 1], b[j + 2], b[j + 3], 0.0625f);
   }
+}
+
+void convrot_256_inplace(float* x, int cols) {
+  convrot_inplace(x, cols, 256);
 }
 
 void read_int8_row_scales(const Safetensors& st, std::string_view prefix, int rows, float* dst) {

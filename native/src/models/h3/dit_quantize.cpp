@@ -841,6 +841,12 @@ ExportPrefix prepare_export_prefix(const Load& l, const H3Linears& linears, bool
   }
   auto append_bf16 = [&](std::span<const lora::Linear> span) {
     for (const lora::Linear& lin : span) {
+      if (l.unpruned_adaln && is_adaln_key(lin.key)) {
+        const std::string rel = strip_diffusion_prefix(lin.key);
+        validate_unpruned_adaln(l, rel, lin.rows);
+        out.projected_adalns.push_back({rel, lin.rows});
+        continue;
+      }
       scan_linear(lin, false);
       out.bf16_linears.push_back(lin);
     }
@@ -853,8 +859,9 @@ ExportPrefix prepare_export_prefix(const Load& l, const H3Linears& linears, bool
 
   const std::vector<std::string> verbatim_rel = verbatim_non_block_rel_names();
   out.verbatim.reserve(verbatim_rel.size() + out.bf16_linears.size());
-  out.specs.reserve(verbatim_rel.size() + out.bf16_linears.size() * 2);
+  out.specs.reserve(verbatim_rel.size() + out.bf16_linears.size() * 2 + out.projected_adalns.size() * 2 + 1);
   for (const std::string& rel : verbatim_rel) {
+    if (l.unpruned_adaln && rel == "adaln_t_table") continue;
     ResolvedTensor res = resolve_tensor(l, rel);
     const TensorView& v = res.file->at(res.name);
     out.specs.push_back({std::string(root) + rel, dtype_name(v.dtype), v.shape, v.bytes});
@@ -882,6 +889,16 @@ ExportPrefix prepare_export_prefix(const Load& l, const H3Linears& linears, bool
   for (const lora::Linear& lin : out.bf16_linears) {
     out.specs.push_back({"model." + lin.key + ".weight", "BF16", {lin.rows, lin.cols},
                          std::uint64_t(lin.rows) * lin.cols * sizeof(bf16)});
+  }
+  if (l.unpruned_adaln) {
+    out.specs.push_back({std::string(root) + "adaln_t_table", "F32", {curve_rows, curve_dim},
+                         std::uint64_t(curve_rows) * curve_dim * sizeof(float)});
+    for (const ExportProjectedAdaln& pa : out.projected_adalns) {
+      out.specs.push_back({std::string(root) + pa.rel_prefix + ".weight", "BF16", {pa.rows, curve_dim},
+                           std::uint64_t(pa.rows) * curve_dim * sizeof(bf16)});
+      out.specs.push_back({std::string(root) + pa.rel_prefix + ".bias", "F32", {pa.rows},
+                           std::uint64_t(pa.rows) * sizeof(float)});
+    }
   }
   return out;
 }
@@ -918,6 +935,15 @@ void write_export_prefix(Load& l, const ExportPrefix& prefix, void* d_ref_out, S
     if (m.kind == Bf16Source::raw_host) writer.write_host(m.raw.ptr(), m.raw.bytes);
     else if (m.kind == Bf16Source::host_buf) writer.write_host(conv.data(), m.bytes);
     else writer.write_dev(m.dev_codes, m.bytes, l.stream);
+  }
+  if (l.unpruned_adaln) {
+    writer.write_host(l.unpruned_adaln->table.data(), l.unpruned_adaln->table.size() * sizeof(float));
+    for (const ExportProjectedAdaln& pa : prefix.projected_adalns) {
+      const ProjectedAdaln proj =
+          project_unpruned_adaln(*l.unpruned_adaln, l.file, l.path, std::string(l.root) + pa.rel_prefix, pa.rows);
+      writer.write_host(proj.weight.data(), proj.weight.size() * sizeof(bf16));
+      writer.write_host(proj.bias.data(), proj.bias.size() * sizeof(float));
+    }
   }
 }
 

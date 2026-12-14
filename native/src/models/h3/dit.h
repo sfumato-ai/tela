@@ -141,6 +141,7 @@ struct Weights {
   const float* inv_freq = nullptr;
   const __nv_bfloat16* head_norm = nullptr;
   bool has_audio = true;
+  bool adaln_unpruned = false;
   StepHead head;
   std::vector<lora::Factors> branch_factors;
   std::uint64_t branch_generation = 0;
