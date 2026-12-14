@@ -31,6 +31,7 @@ Every new CLI/HTTP flag is permanent public API — bounce sloppy flag design at
 - **One intent = one plain-English flag:** Never ship two overlapping flags or internal engine jargon (`--lock-video` + `--v2a`, `mode=cond|mask`) when one user-facing verb expresses the intent.
 - **Collapse related knobs into one composable flag (never 4–7 top-level flags):** Sub-knobs belong as named modifiers on one feature flag, and every feature-specific flag MUST share its feature prefix (never leak unprefixed or stale flag names in error messages).
 - **No unreadable colon/`@`/`=` soup:** Default to the 99% use case cleanly (`--extend clip.mp4`), keeping optional overrides short and human-readable.
+- **Docs & skill parity:** Every PR adding a user-facing CLI flag MUST add a runnable example in `docs/cli.md` and update the relevant `skills/tela/` task doc before merge.
 
 | Pattern | Bad (Reject at Gate 0) | Good (Ship This) |
 | :--- | :--- | :--- |

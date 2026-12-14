@@ -76,6 +76,8 @@ Override version or prefix with `TELA_VERSION` (default `latest`) and `TELA_INST
 
 `minimax_h3_video_vae_fp16.safetensors` is optional and saves 5.2 GB. `minimax_h3_video_vae_int8_convrot.safetensors` already bundles full F16/F32 encoder weights, so `tela` falls back to it automatically whenever the FP16 file is absent. Pure text-to-video with `--dwd-adapter` requires no Video VAE file at all.
 
+Unpruned Comfy-Org H3 checkpoints (`minimax_h3_{fl2va,ref2va}_{bf16,int8_convrot}.safetensors`) also load directly: `tela` projects their AdaLN layers to rank-8 on the fly at load time with zero extra runtime VRAM or latency (`--controlnet` and AdaLN-targeting LoRAs still require a pruned checkpoint or `tela quantize`).
+
 Download the default **INT8** stack, 2D Image VAE, and optional adapters or 4-bit weights with `huggingface-cli`:
 
 ```bash
@@ -425,6 +427,18 @@ tela render --window-frames 124 --window-overlap 22 --window-blend warmup:4:5 --
   --ref sheet.png:0.92mp --ref intro_clip.mp4:0.23mp:w0 --frames 209 --audio generate \
   --prompt "Beat 0 matching <Video 1> || Beat 1 continuation of <Picture 1>" -o long_scoped.mp4
 
+# 9b. Seamless Multi-Frame Video+Audio Continuation (--extend)
+# Defaults to locked mask-bridge at frame 0 with audio; optional :<frames>, :at=<idx>, :no-audio, :soft (--extend off clears).
+tela render \
+  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 --spark on \
+  --lora minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors:1.0:fold \
+  --sampler euler --cfg 1.0 --shift 6/3 \
+  --knots 1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0 \
+  --extend intro.mp4:39 --frames 124 --audio generate --seed 42 \
+  --prompt "She turns toward the window as rain clears and footsteps fade down the corridor." \
+  -o continued.mp4
+
 # 10a. Viggle Remake 6-Step Character-Sheet Swap at 0.57 MP (--ref guide.mp4:0.28mp cuts wall time by 27.5% vs 1:1 guide)
 tela render --preset viggle-remake \
   --checkpoint viggle_remake_swap_pruned_int8_convrot.safetensors \
@@ -571,6 +585,16 @@ tela render \
   --prompt "Sharp natural skin texture and eyes matching <Picture 1>." \
   -o portrait_facefix.png
 
+# 13d. Lossless Video-to-Audio Dubbing (--dub; skips Video VAE decode, remuxes -c:v copy)
+# Defaults to --audio generate; audio-only -o (e.g. dubbed.wav) writes audio directly; --dub off clears.
+tela render \
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold \
+  --dub silent_clip.mp4 --seed 42 \
+  --prompt "Steady rain on cobblestones, distant traffic hum, soft leather footsteps." \
+  -o dubbed.mp4
+
 # 14. Alternative Flow-Matching Samplers (res_2s, er_sde, dpmpp_2m, dpmpp_2m_sde, dpmpp_3m_sde, euler_ancestral, res_multistep)
 tela render \
   --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
@@ -578,6 +602,16 @@ tela render \
   --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold \
   --sampler res_2s --ref face.png:0.5mp --size 736x1312 --frames 73 --audio generate --seed 42 \
   --prompt @whisper_prompt.txt -o whisper_res_2s.mp4
+
+# 14b. Composable Guidance (--guidance) & Skip-Layer Guidance (--slg) on Base H3 (--cfg > 1.0)
+# --guidance accepts comma-separated stages (zero-star[:zero-init], apg, tcfg, norm=<f>[:pre|:post]); --slg skips blocks 0..49.
+tela render \
+  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on --lora none \
+  --sampler euler --steps 25 --shift 6/3 --cfg 4.5 \
+  --guidance zero-star,tcfg,norm=1.0 --slg 7,8,9:scale=2.5:range=0.1..0.5 \
+  --size 1280x704 --frames 73 --audio generate --seed 42 \
+  --prompt @t2v_prompt.txt -o t2v_guided.mp4
 
 # 15. Optional Low-VRAM / 4-Bit Quantization (W4A8 universal or Blackwell NVFP4; requires :branch LoRAs)
 tela render \
