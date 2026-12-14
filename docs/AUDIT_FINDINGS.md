@@ -227,7 +227,7 @@ Every finding PR MUST include:
 
 ## Suggested Shippable PR Batches (Ranked by Real Impact)
 
-1. **Batch 1 — Final H3 Quantization (`#1–#5, #34`):** Wire `build_av_act_scales()`, `search_smooth_alpha()`, post-SVD NVFP4 `s2`, fix `sample_reservoir` GPU heap overflow + stratified `128v+128a` sampling, 22-cand Schur-Replay, and per-block `--keep-int8-blocks` (see [final_h3_quant_blueprint.md](file:///home/lurenss/.gemini/antigravity-cli/brain/df46130f-e291-4831-94d1-d815010ce455/final_h3_quant_blueprint.md)).
+1. **Batch 1 — Final H3 Quantization (`#1–#5, #34`):** Wire `build_av_act_scales()`, `search_smooth_alpha()`, post-SVD NVFP4 `s2`, fix `sample_reservoir` GPU heap overflow + stratified `128v+128a` sampling, 22-cand Schur-Replay, and per-block `--keep-int8-blocks` (see `final_h3_quant_blueprint.md`).
 2. **Batch 2 — Critical CUDA Races, Crashes & Wrong Math (`#6, #25, #28–#33, #40–#42`):** Fix `prefix_kv` 50× GPU overflow, `ReuseCache::store_boundary` WAR race, `AdaptiveBoundary` fallback, `nvfp4_quant_120a` `__syncwarp()`, `nvfp4::quantize_norm` non-sm120 null deref, `gelu_tanh` OOB, `cfg_zero_star` velocity-vs-`x0` math, `PreviewHud` UAF on `seedvr2`/`relayvsr`, `--latent-upscaler` + `--canvas`/`--mask`/`--controlnet`, and `--shots` option leak.
 3. **Batch 3 — Engine & `tela serve` Concurrency / Hardening (`#18, #23, #24, #26, #27, #47, #51, #52`):** Fix sticky `e.cancelled` brick, release `render_mu` before MP4 encode + add codec/preset/NVENC knobs, fix `SIGTERM` hang + `DELETE` cross-cancel + SSE thread-pool DoS/deadlock, fix `resample.cpp` 27× waste / remote OOM / `int` overflow, and per-process `.part` files in `fetch.cpp`.
 4. **Batch 4 — H3 End-to-End Speed & Memory (`#7–#16, #19–#22`):** Defer CLI `is_oneshot` DiT load + check prompt cache before DiT eviction, batch CFG & windowed Qwen3-VL / DiT streaming (skip SLG blocks), wire `allow_vram_cache` to H3 + hoist MLP `prep()` + BF16 vision tower, fix 1080p `D2hStager` (6 lines), H3-Image preload/streaming/re-parse, Video VAE enc weight reuse, `Ring` persistent uploader, Spark Step-1 throwaway graph, `WeightAction::rebudget`, and GPU AdaLN projection.
@@ -236,7 +236,7 @@ Every finding PR MUST include:
 
 ---
 
-## Repo-Wide Cold-Verified `-LOC` Deletion & Unification TODOs (`origin/main` `7adeef8`)
+## Repo-Wide Cold-Verified `-LOC` Deletion & Unification Checklist (`origin/main` `7adeef8`)
 
 > **Iron Proof & Stacking Bar:** Every item below was cold-verified via `git grep` / `git show` against **BOTH `origin/main` (`7adeef8`) AND `feat/vidu-s3`**. False positives & stacked-branch symbols were explicitly rejected before entry:
 > - **REJECTED / SPARED:** `search_smooth_alpha` (`hessian_gptq.cu` — wired in Batch 1 for Issue `#101`), `Capture::x_rms_fp64` (`hessian.cu:598` — Batch 1 companion), `Geometry::has_guides()` (`h3/stages.h:233` — 4 active callers on `feat/vidu-s3`), `pack_e2m1x4` / `decode_e2m1x4` / `float_order_key` (internal/MoE callers), and inflated counts (`decode_impl`, `BlockCb`, `output_name.h`).
@@ -252,7 +252,7 @@ Every finding PR MUST include:
 | **GRAND TOTAL (26 Verified Cuts)** | **`−1,968 .. −2,479 LOC`** | **100% `feat/vidu-s3` safe** | **Zero C ABI v5 breaks · Zero benchmark regressions** |
 | **Zero/Low-Risk Core Subset** | **`−1,783 .. −2,189 LOC`** | `NONE` / `LOW` | Zero hot-kernel risk |
 
-### Verified `-LOC` TODO Checklist (Scored on Maintainability `1–5`, Scalability `1–5`, Net `-LOC`, Risk)
+### Verified `-LOC` Checklist Checklist (Scored on Maintainability `1–5`, Scalability `1–5`, Net `-LOC`, Risk)
 
 | Done | ID | Candidate & Scope (`origin/main` `7adeef8`) | Verified Net `-LOC` | Maint (1–5) | Scale (1–5) | Risk | Folds Into |
 | :---: | :---: | :--- | :---: | :--- | :--- | :--- | :--- |
@@ -276,10 +276,10 @@ Every finding PR MUST include:
 | [ ] | **C5** | Canonical `os::read_file_bytes`/`write_file` + `ScopeGuard` (15+ guards) + `media.cpp` cleanup | **`−65..−85`** | **4** — Replaces 15+ ad-hoc RAII guards | **5** — Repo-wide `core/` I/O primitive | `NONE` | **Batch 3** |
 | [ ] | **C6** | Simplify `engine/engine.cpp` (`StageTransfer`, upscaler probe, `set()`, delete dead `probe_family`) | **`−55..−75`** | **4** — Kills dead `probe_family` & dup probe | **4** — Cleaner multi-upscaler engine | `LOW` | **Batch 3** |
 | [ ] | **C7** | Collapse payload-building & PNG data-URI boilerplate in `comfyui/tela_nodes.py` | **`−45..−60`** | **3** — Removes PNG/payload copy-paste | **3** — Easier ComfyUI node additions | `NONE` | **Batch 6** |
-| [ ] | **C9** | Deduplicate `core/heap.cpp` move/`unmap_range` + `pinned_uploader.cpp` upload loop (verify 5× TSan) | **`−40..−50`** | **4** — Single VMM move/unmap path | **3** — Hardens core GPU heap/DMA | `LOW` | **Batch 6** |
+| [~] | **C9** (HOLD: owner keep-as-is) | Deduplicate `core/heap.cpp` move/`unmap_range` + `pinned_uploader.cpp` upload loop (verify 5× TSan) | **`−40..−50`** | **4** — Single VMM move/unmap path | **3** — Hardens core GPU heap/DMA | `LOW` | **Batch 6** |
 | [ ] | **B3b** | Relocate 3 test-only Cholesky/inverse oracles out of prod `hessian_gptq.cu` to `tests/l0/` | **`−20..−54`** *(54L prod)* | **3** — Keeps test oracles out of prod | **2** — Cleaner `hessian_gptq.h` API | `LOW` | **Batch 6** |
 | [ ] | **B5** | `int8.cu` quantize dispatch + `Int8MmaBase` CUTLASS tile typedef dedup | **`−55..−75`** | **4** — Single `Int8MmaBase` across 3 kernels | **3** — New INT8 kernels inherit tile | `LOW` *(0-spill)* | **Batch 6 (GPU)** |
-| [ ] | **B7** | Shared BF16 attn `compute_qk` & `accumulate_pv_interleaved` (`window2d` + `flash`) | **`−45..−55`** | **4** — Kills 2× MMA QK/PV copies | **4** — Reusable BF16 MMA helpers | `MED` *(0-spill+bench)* | **Batch 6 (GPU)** |
-| [ ] | **B6** | Shared SignMag inner loop & epilogue (`w4a8_signmag.cu` + `moe/wgemm.cu`) | **`−50..−70`** | **4** — Single SignMag MMA loop | **3** — Helps future W4A8 kernels | `HIGH` *(0-spill+bench)* | **Batch 6 (GPU)** |
-| [ ] | **B2** | FP4/FP8 attn softmax+PV, KV-loop & host launch dedup (`fp4_exact_120a`, `fp4_dense_120a`, `spark/exact`) | **`−160..−220`** *(host-only `−70..−90`)* | **4** — Unifies 3× SM120a/SM89 skeletons | **4** — Shared wave-eff launcher | `HIGH` (dev) / `LOW` (host) | **Batch 6 (GPU)** |
+| [~] | **B7** (HOLD: owner keep-as-is) | Shared BF16 attn `compute_qk` & `accumulate_pv_interleaved` (`window2d` + `flash`) | **`−45..−55`** | **4** — Kills 2× MMA QK/PV copies | **4** — Reusable BF16 MMA helpers | `MED` *(0-spill+bench)* | **Batch 6 (GPU)** |
+| [~] | **B6** (HOLD: owner keep-as-is) | Shared SignMag inner loop & epilogue (`w4a8_signmag.cu` + `moe/wgemm.cu`) | **`−50..−70`** | **4** — Single SignMag MMA loop | **3** — Helps future W4A8 kernels | `HIGH` *(0-spill+bench)* | **Batch 6 (GPU)** |
+| [~] | **B2** (HOLD: owner keep-as-is) | FP4/FP8 attn softmax+PV, KV-loop & host launch dedup (`fp4_exact_120a`, `fp4_dense_120a`, `spark/exact`) | **`−160..−220`** *(host-only `−70..−90`)* | **4** — Unifies 3× SM120a/SM89 skeletons | **4** — Shared wave-eff launcher | `HIGH` (dev) / `LOW` (host) | **Batch 6 (GPU)** |
 
