@@ -200,7 +200,8 @@ model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& o
                                       model::CalibrateProgress on_cal = {}) {
   return {.act_scales = o.act_scales, .hessians_dir = o.hessians, .adapter_overlay = overlay,
           .explicit_models_dir = o.has_explicit_models ? o.models : fs::path{}, .spill_dir = o.spill_dir,
-          .vram_budget = o.vram_budget_bytes, .nvfp4_hadamard = o.is_nvfp4_hadamard, .on_calibrate = std::move(on_cal),
+          .vram_budget = o.vram_budget_bytes, .force_host_refiner = o.force_host_refiner,
+          .nvfp4_hadamard = o.is_nvfp4_hadamard, .on_calibrate = std::move(on_cal),
           .dial_condition_bias = o.dial_condition_bias};
 }
 
@@ -710,6 +711,7 @@ class H3Pipeline final : public engine::Pipeline {
       st.degraded_reason = options_.is_preload_codecs ? "" : "preload_disabled";
     }
     st.host_resident_bytes += model_.heap.host_shadow_bytes() + model_.branch_heap.host_shadow_bytes() +
+                              (model_.refiner_pinned ? model_.refiner_pinned->size() : 0) +
                               (model_.controlnet ? model_.controlnet->heap.host_shadow_bytes() : 0);
     st.spill_bytes += model_.heap.spill_bytes() + model_.branch_heap.spill_bytes() +
                       (model_.controlnet ? model_.controlnet->heap.spill_bytes() : 0);
@@ -1211,6 +1213,7 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
   return !is_ready || next.checkpoint != cur.checkpoint || next.device != cur.device ||
          next.dwd_adapter != cur.dwd_adapter || resolve_adapter_overlay(next) != resolve_adapter_overlay(cur) ||
          next.vram_budget_bytes != cur.vram_budget_bytes || next.ram_budget_bytes != cur.ram_budget_bytes ||
+         next.force_host_refiner != cur.force_host_refiner ||
          next.spill_dir != cur.spill_dir || next.act_scales != cur.act_scales ||
          next.hessians != cur.hessians || next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard ||
          next.dial_bias_key != cur.dial_bias_key || next_precision.weights != cur_precision.weights ||

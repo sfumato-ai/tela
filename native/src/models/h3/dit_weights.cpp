@@ -140,7 +140,8 @@ const float* upload_bias_with_fold(const Load& l, const std::string& rel_name, s
 
 namespace {
 
-void load_refiner_pinned(Model& model, const Load& l, const H3Linears& h3_lin, void* out_stage) {
+void load_refiner_pinned(Model& model, const Load& l, const H3Linears& h3_lin, void* out_stage,
+                         bool force_host) {
   using bf16 = __nv_bfloat16;
   const auto ref_lins = h3_lin.refiner_gemms();
   const lora::Linear& cond_lin = h3_lin.condition();
@@ -155,6 +156,8 @@ void load_refiner_pinned(Model& model, const Load& l, const H3Linears& h3_lin, v
       measure.alloc<std::byte>(linear::weight_bytes(Format::bf16, ref_lins[idx].rows, ref_lins[idx].cols));
   }
   measure.alloc<std::byte>(linear::weight_bytes(Format::bf16, cond_lin.rows, cond_lin.cols));
+  if (force_host && os::plan_host_tier(measure.bytes(), 0, vram::probe_host_budget(model.heap.device())) == os::HostTier::disk)
+    throw std::runtime_error("refiner-residency=host requires more available RAM. Use refiner-residency=auto.");
   model.refiner_pinned = Pinned::unpinned(measure.bytes());
   Bump host = Bump::over(model.refiner_pinned->data(), model.refiner_pinned->size());
   auto alloc_host = [&](std::size_t b) { return host.alloc<std::byte>(b); };
@@ -771,7 +774,7 @@ ResidencyPlan plan_dit_residency(const Model& model, const detail::Load& l, cons
   for (const lora::Linear& lin : h3_lin.head_io()) scan_non_block(lin, false);
 
   const std::size_t arena_floor = detail::load_arena_floor_bytes(model);
-  plan.offload_refiner =
+  plan.offload_refiner = w4a4.force_host_refiner ||
       (total_blocks_est + refiner_cond_bytes + plan.expected_branch_bytes + arena_floor) > plan.effective_budget_bytes;
   return plan;
 }
@@ -841,7 +844,7 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
   if (plan.offload_refiner || resident < block_count) {
     log("dit_load",
         std::format("budget_mib={:.0f} refiner={} resident={}/{} heap_mapped_mib={:.1f} heap_used_mib={:.1f} checkpoint_tail_bytes={}",
-                    double(plan.effective_budget_bytes) / (1024.0 * 1024.0), plan.offload_refiner ? "pinned" : "gpu",
+                    double(plan.effective_budget_bytes) / (1024.0 * 1024.0), plan.offload_refiner ? "host" : "gpu",
                     resident, block_count, double(model.heap.mapped()) / (1024.0 * 1024.0),
                     double(model.heap.used()) / (1024.0 * 1024.0), model.heap.borrowed_bytes()));
   }
@@ -908,7 +911,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
 
   const auto ref_lins = h3_lin.refiner_gemms();
   if (plan.offload_refiner) {
-    detail::load_refiner_pinned(model, l, h3_lin, ref_out_stage);
+    detail::load_refiner_pinned(model, l, h3_lin, ref_out_stage, w4a4.force_host_refiner);
   } else {
     std::size_t ridx = 0;
     for (int i = 0; i < refiner_block_count; ++i) {

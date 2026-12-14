@@ -135,6 +135,12 @@ const engine::Family* find_h3_family() {
 void run() {
   const engine::Family* h3_fam = find_h3_family();
   require(h3_fam != nullptr && h3_fam->validate != nullptr, "h3 family registered with validate");
+  const auto* residency = engine::find_option("refiner-residency", h3_fam);
+  require(residency && residency->kind == engine::OptionKind::text && residency->http == engine::HttpPolicy::deny,
+          "H3 refiner placement is a local load option");
+  const auto host = parse_eng({"refiner-residency=host"});
+  require(model::parse(host).force_host_refiner && !model::parse(parse_eng({"reset=on"}, host)).force_host_refiner,
+          "engine reset restores automatic refiner placement");
 
   const engine::Options univ = parse_eng({
       "checkpoint=model.safetensors",
@@ -663,6 +669,21 @@ int main(int argc, char** argv) {
                 parse({"qkv-chunk=4096"}).attention.qkv_chunk == 4096,
             "qkv-chunk parses through engine options");
     expect_rejected("qkv-chunk=100", "qkv-chunk");
+    {
+      const auto host = parse({"refiner-residency=host"});
+      const auto automatic = parse({"refiner-residency=auto"}, host);
+      require(!base.force_host_refiner && host.force_host_refiner && !automatic.force_host_refiner,
+              "H3 refiner placement defaults to auto and can be reset");
+      require(host.attention.qkv_chunk == base.attention.qkv_chunk && host.vram_budget_bytes == base.vram_budget_bytes,
+              "refiner placement preserves chunk and VRAM settings");
+      const std::vector<lora::File> branch = {{"test.safetensors", 1.f, lora::Apply::branch}};
+      require(model::needs_weight_reload(true, automatic, host, {}, {}, {}, {}) &&
+                  model::needs_weight_reload(true, host, automatic, {}, {}, {}, {}),
+              "changing H3 refiner placement in either direction must reload weights");
+      require(!model::needs_weight_reload(true, host, host, {}, {}, {}, branch),
+              "same-placement branch swaps must reuse weights");
+      expect_rejected("refiner-residency=gpu", "refiner-residency");
+    }
     require(base.attention.swiglu_quant && !parse({"swiglu-quant=off"}).attention.swiglu_quant &&
                 !parse({"swiglu_quant=off"}).attention.swiglu_quant &&
                 parse({"swiglu-quant=off", "swiglu-quant=on"}).attention.swiglu_quant,

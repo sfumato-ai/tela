@@ -406,6 +406,9 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.pack.resume_step = parse_nonneg_int(key, value);
   } else if (key == "plato-key") {
     set_opt_path(options.plato_key, key, value);
+  } else if (key == "refiner-residency") {
+    static constexpr std::pair<std::string_view, bool> k_residency[] = {{"auto", false}, {"host", true}};
+    options.force_host_refiner = named(key, value, k_residency, ascii_lower(value));
   } else if (key == "window-frames") {
     options.window_frames = parse_nonneg_int(key, value);
   } else if (key == "window-overlap") {
@@ -669,6 +672,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"step-cache", K::text, H::allow},
       {"step-cache-thresh", K::number, H::allow},
       {"step-cache-alpha", K::number, H::allow},
+      {"refiner-residency", K::text, H::deny},
       {"qkv-chunk", K::text, H::deny},
       {"swiglu-quant", K::flag, H::allow},
       {"reuse-schedule", K::text, H::allow},

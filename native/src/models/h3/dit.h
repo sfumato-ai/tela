@@ -289,6 +289,7 @@ struct W4A4LoadOptions {
   std::filesystem::path explicit_models_dir;
   std::filesystem::path spill_dir;
   std::size_t vram_budget = 0;
+  bool force_host_refiner = false;
   bool nvfp4_hadamard = false;
   CalibrateProgress on_calibrate;
   std::vector<float> dial_condition_bias;

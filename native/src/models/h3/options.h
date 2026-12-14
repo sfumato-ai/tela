@@ -62,6 +62,7 @@ struct Options : engine::Options {
   std::vector<refmod::Spec> refmods;
   std::vector<float> dial_condition_bias;
   std::string dial_bias_key;
+  bool force_host_refiner = false;
   bool is_vae_encode_int8 = true;
   vae::DecodePrecision vae_decode_precision = vae::DecodePrecision::int8;
   text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;
