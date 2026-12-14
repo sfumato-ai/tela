@@ -221,8 +221,9 @@ void apply_text_quant(Options& options, std::string_view raw_value, std::string_
   static constexpr TextQuantSpec k_specs[] = {
       {"auto", text_encoder::WeightPrecision::int8, k_text_int8_file, false},
       {"int8", text_encoder::WeightPrecision::int8, k_text_int8_file, true},
-      {"int4", text_encoder::WeightPrecision::int4, k_text_int8_file, true},
+      {"int4", text_encoder::WeightPrecision::w4a8, k_text_w4a8_file, true},
       {"w4a8", text_encoder::WeightPrecision::w4a8, k_text_w4a8_file, true},
+      {"w4a16", text_encoder::WeightPrecision::int4, k_text_int8_file, true},
       {"nvfp4", text_encoder::WeightPrecision::nvfp4, k_text_nvfp4_file, true},
       {"nvfp4a8", text_encoder::WeightPrecision::nvfp4a8, k_text_nvfp4_file, true},
       {"bf16", text_encoder::WeightPrecision::bf16, k_text_bf16_file, true},
@@ -234,7 +235,7 @@ void apply_text_quant(Options& options, std::string_view raw_value, std::string_
     if (!options.has_explicit_text_encoder) options.text_encoder = sp.default_file;
     return;
   }
-  fail("quant", raw_value, "text must be one of auto int8 int4 w4a8 nvfp4 nvfp4a8 bf16");
+  fail("quant", raw_value, "text must be one of auto int8 int4 w4a8 w4a16 nvfp4 nvfp4a8 bf16");
 }
 
 void apply_h3_quant(Options& options, std::string_view value) {
@@ -814,13 +815,17 @@ std::filesystem::path find_default_text_encoder(std::span<const parse::ModelRoot
 }
 
 text_encoder::WeightPrecision resolve_text_precision(const Options& options, bool has_fp4) {
-  if (options.has_explicit_text_precision) return options.text_precision;
   std::error_code ec;
   if (!options.text_encoder.empty() && std::filesystem::exists(options.text_encoder, ec) && !ec) {
     std::optional<Safetensors> st;
     try {
       st.emplace(options.text_encoder);
     } catch (const std::exception&) {
+      return options.text_precision;
+    }
+    if (options.has_explicit_text_precision) {
+      if (!text_encoder::is_nvfp4_precision(options.text_precision) && text_encoder::is_w4a8_checkpoint(*st))
+        return text_encoder::WeightPrecision::w4a8;
       return options.text_precision;
     }
     if (text_encoder::is_nvfp4_checkpoint(*st)) {
@@ -831,6 +836,24 @@ text_encoder::WeightPrecision resolve_text_precision(const Options& options, boo
     return text_encoder::WeightPrecision::int8;
   }
   return options.text_precision;
+}
+
+void resolve_text_encoder(Options& opts, std::span<const parse::ModelRoot> roots, bool has_fp4, bool emit_log) {
+  namespace fs = std::filesystem;
+  if (!opts.has_explicit_text_encoder) {
+    if (!opts.has_explicit_text_precision) {
+      opts.text_encoder = find_default_text_encoder(roots, has_fp4);
+    } else if (text_encoder::is_nvfp4_precision(opts.text_precision)) {
+      std::error_code ec;
+      if (!fs::is_regular_file(parse::resolve_model(opts.text_encoder, "text_encoders", roots, "text_encoder", false, false),
+                               ec)) {
+        const fs::path awq = parse::resolve_model(k_text_nvfp4_awq_file, "text_encoders", roots, "text_encoder", false, false);
+        if (fs::is_regular_file(awq, ec)) opts.text_encoder = awq;
+      }
+    }
+  }
+  opts.text_encoder = parse::resolve_model(opts.text_encoder, "text_encoders", roots, "text_encoder", false, emit_log);
+  opts.text_precision = resolve_text_precision(opts, has_fp4);
 }
 
 std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> roots) {

@@ -241,19 +241,7 @@ model::Options resolve_options(model::Options options, bool query_gpu = true, bo
                                  ? "remake mode requires an explicit --checkpoint (e.g. viggle_remake_swap_*)"
                                  : "the checkpoint is not set (--checkpoint, or a preset that names it)");
   options.checkpoint = parse::resolve_model(options.checkpoint, "diffusion_models", roots, "checkpoint", true, emit_log);
-  if (!options.has_explicit_text_encoder) {
-    if (!options.has_explicit_text_precision) {
-      options.text_encoder = model::find_default_text_encoder(roots, has_fp4);
-    } else if (text_encoder::is_nvfp4_precision(options.text_precision)) {
-      std::error_code ec;
-      if (!fs::is_regular_file(parse::resolve_model(options.text_encoder, "text_encoders", roots, "text_encoder", false, false), ec)) {
-        const fs::path awq = parse::resolve_model(model::k_text_nvfp4_awq_file, "text_encoders", roots, "text_encoder", false, false);
-        if (fs::is_regular_file(awq, ec)) options.text_encoder = awq;
-      }
-    }
-  }
-  options.text_encoder = parse::resolve_model(options.text_encoder, "text_encoders", roots, "text_encoder", false, emit_log);
-  options.text_precision = model::resolve_text_precision(options, has_fp4);
+  model::resolve_text_encoder(options, roots, has_fp4, emit_log);
   if (!options.plato_key.empty())
     options.plato_key = parse::resolve_model(options.plato_key, "plato_keys", roots, "plato_key", true, emit_log);
   model::resolve_vae_paths(options, roots, true, emit_log);

@@ -79,6 +79,16 @@ struct Encoder {
         peer_host_need_bytes(opts.peer_host_need_bytes),
         allow_vram_cache(opts.allow_vram_cache),
         saliency_layers(opts.saliency_layers) {
+    if (opts.precision == WeightPrecision::w4a8) {
+      std::error_code ec;
+      if (!std::filesystem::exists(checkpoint, ec) || ec) {
+        throw std::runtime_error(
+            checkpoint.string() +
+            ": prebuilt W4A8 INT4 text encoder checkpoint not found (--quant text=int4/w4a8); install the prebuilt "
+            "INT4 text encoder, omit --quant text=... to auto-detect, or pass --quant text=w4a16 for on-the-fly CPU "
+            "W4A16 repacking");
+      }
+    }
     file.emplace(checkpoint);
     embed = detail::read_embed_meta(*file);
     cfg = Config::load(*file);
@@ -118,8 +128,9 @@ struct Encoder {
       host = load_w4a8(*file, cfg, load_vis, opts.allow_pin, opts.peer_host_need_bytes);
     } else if (opts.precision == WeightPrecision::w4a8) {
       throw std::runtime_error(checkpoint.string() +
-                               ": --quant text=w4a8 requires a W4A8 INT4 text encoder checkpoint; export one via "
-                               "`tela quantize --format int4 --in <int8_ckpt> -o <out.safetensors>`");
+                               ": --quant text=int4/w4a8 requires a prebuilt W4A8 INT4 text encoder checkpoint; export "
+                               "one via `tela quantize --format int4 --in <int8_ckpt> -o <out.safetensors>` or pass "
+                               "`--quant text=w4a16` for on-the-fly CPU W4A16 repacking");
     } else if (opts.precision == WeightPrecision::bf16 ||
                (ckpt_is_bf16 && opts.precision == WeightPrecision::int8)) {
       host = load_bf16(*file, cfg, load_vis, opts.allow_pin, opts.peer_host_need_bytes);

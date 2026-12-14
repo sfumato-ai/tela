@@ -639,9 +639,12 @@ int main(int argc, char** argv) {
             "step-cache=off resets reuse_blocks to 0");
     require(base.text_precision == tela::text_encoder::WeightPrecision::int8 &&
                 !base.has_explicit_text_precision &&
-                parse({"quant=text=int4"}).text_precision == tela::text_encoder::WeightPrecision::int4 &&
+                parse({"quant=text=int4"}).text_precision == tela::text_encoder::WeightPrecision::w4a8 &&
+                parse({"quant=text=int4"}).text_encoder == model::k_text_w4a8_file &&
                 parse({"quant=text=w4a8"}).text_precision == tela::text_encoder::WeightPrecision::w4a8 &&
                 parse({"quant=text=w4a8"}).text_encoder == model::k_text_w4a8_file &&
+                parse({"quant=text=w4a16"}).text_precision == tela::text_encoder::WeightPrecision::int4 &&
+                parse({"quant=text=w4a16"}).text_encoder == model::k_text_int8_file &&
                 parse({"quant=text=nvfp4"}).text_precision == tela::text_encoder::WeightPrecision::nvfp4 &&
                 parse({"quant=text=nvfp4"}).text_encoder == model::k_text_nvfp4_file &&
                 parse({"quant=text=nvfp4a8"}).text_precision == tela::text_encoder::WeightPrecision::nvfp4a8 &&
@@ -649,10 +652,115 @@ int main(int argc, char** argv) {
                 parse({"quant=text=bf16"}).text_precision == tela::text_encoder::WeightPrecision::bf16 &&
                 parse({"quant=text=bf16"}).text_encoder == model::k_text_bf16_file &&
                 !parse({"quant=text=nvfp4", "quant=text=auto"}).has_explicit_text_precision &&
+                parse({"text-encoder=custom.safetensors", "quant=text=int4"}).text_encoder == "custom.safetensors" &&
                 parse({"text-encoder=custom.safetensors", "quant=text=w4a8"}).text_encoder == "custom.safetensors" &&
+                parse({"text-encoder=custom.safetensors", "quant=text=w4a16"}).text_encoder == "custom.safetensors" &&
                 parse({"text-encoder=custom.safetensors", "quant=text=nvfp4"}).text_encoder == "custom.safetensors" &&
-                parse({"quant=text=int4", "quant=text=int8"}).text_precision == tela::text_encoder::WeightPrecision::int8,
-            "quant=text=auto|int8|int4|w4a8|nvfp4|nvfp4a8 toggles text precision and default checkpoint");
+                parse({"quant=text=int4", "quant=text=int8"}).text_precision == tela::text_encoder::WeightPrecision::int8 &&
+                parse({"quant=text=w4a16", "quant=text=int8"}).text_precision == tela::text_encoder::WeightPrecision::int8,
+            "quant=text=auto|int8|int4|w4a8|w4a16|nvfp4|nvfp4a8|bf16 toggles text precision and default checkpoint");
+    {
+      check::ScratchDir scratch("engine_options_text_int4_ux");
+      const fs::path te_dir = scratch.dir / "text_encoders";
+      fs::create_directories(te_dir);
+      const fs::path w4_file = te_dir / model::k_text_w4a8_file;
+      const fs::path i8_file = te_dir / model::k_text_int8_file;
+
+      const std::vector<std::uint8_t> zeros(4 * 256 * 2, 0);
+      const tela::TensorView tv_bf16{tela::Dtype::bf16, {4, 256}, reinterpret_cast<const std::byte*>(zeros.data()),
+                                     zeros.size()};
+      const tela::TensorView tv_1d{tela::Dtype::bf16, {256}, reinterpret_cast<const std::byte*>(zeros.data()), 256 * 2};
+      const tela::TensorView tv_qkn{tela::Dtype::bf16, {128}, reinterpret_cast<const std::byte*>(zeros.data()), 128 * 2};
+      const tela::TensorView tv_u8{tela::Dtype::u8, {4}, reinterpret_cast<const std::byte*>(zeros.data()), 4};
+      const tela::TensorView tv_f16{tela::Dtype::f16, {4}, reinterpret_cast<const std::byte*>(zeros.data()), 8};
+      const std::vector<std::uint8_t> qkv_buf(512 * 256, 0);
+      const tela::TensorView tv_qkv{tela::Dtype::i8, {384, 256}, reinterpret_cast<const std::byte*>(qkv_buf.data()),
+                                    384 * 256};
+      const tela::TensorView tv_o{tela::Dtype::i8, {256, 128}, reinterpret_cast<const std::byte*>(qkv_buf.data()),
+                                  256 * 128};
+      const tela::TensorView tv_gu{tela::Dtype::i8, {512, 256}, reinterpret_cast<const std::byte*>(qkv_buf.data()),
+                                   512 * 256};
+      const tela::TensorView tv_dn{tela::Dtype::i8, {256, 256}, reinterpret_cast<const std::byte*>(qkv_buf.data()),
+                                   256 * 256};
+      const std::vector<std::pair<std::string, tela::TensorView>> i8_tensors = {
+          {"model.embed_tokens.weight", tv_bf16},
+          {"model.layers.0.input_layernorm.weight", tv_1d},
+          {"model.layers.0.self_attn.q_norm.weight", tv_qkn},
+          {"model.layers.0.self_attn.k_norm.weight", tv_qkn},
+          {"model.layers.0.self_attn.qkv_proj.weight", tv_qkv},
+          {"model.layers.0.self_attn.o_proj.weight", tv_o},
+          {"model.layers.0.mlp.gate_up_proj.weight", tv_gu},
+          {"model.layers.0.mlp.down_proj.weight", tv_dn},
+      };
+      tela::write_safetensors(i8_file, i8_tensors);
+      const tela::parse::ModelRoot root{scratch.dir, "explicit"};
+      const fs::path tok_dir = check::repo("native/assets/qwen2-tokenizer");
+
+      model::Options missing_int4 = parse({"quant=text=int4"});
+      model::resolve_text_encoder(missing_int4, std::span(&root, 1), false, false);
+      require(missing_int4.text_precision == tela::text_encoder::WeightPrecision::w4a8 &&
+                  missing_int4.text_encoder == w4_file,
+              "quant=text=int4 without prebuilt int4 file still targets k_text_w4a8_file instead of INT8 repack");
+      const std::string miss_err = check::error_of([&] {
+        (void)tela::text_encoder::open(missing_int4.text_encoder, tok_dir,
+                                       {.precision = missing_int4.text_precision, .load_vision = false});
+      });
+      require(miss_err.find("w4a16") != std::string::npos,
+              "missing prebuilt int4 file must fail fast naming w4a16 opt-in, got: " + miss_err);
+
+      const std::string explicit_i8_arg = "text-encoder=" + i8_file.string();
+      model::Options mismatch_int4 = parse({explicit_i8_arg, "quant=text=int4"});
+      model::resolve_text_encoder(mismatch_int4, std::span(&root, 1), false, false);
+      require(mismatch_int4.text_precision == tela::text_encoder::WeightPrecision::w4a8 &&
+                  mismatch_int4.text_encoder == i8_file,
+              "explicit INT8 text-encoder with quant=text=int4 keeps explicit path and w4a8 precision");
+      const std::string mismatch_err = check::error_of([&] {
+        (void)tela::text_encoder::open(mismatch_int4.text_encoder, tok_dir,
+                                       {.precision = mismatch_int4.text_precision, .load_vision = false});
+      });
+      require(mismatch_err.find("w4a16") != std::string::npos,
+              "explicit INT8 text-encoder with quant=text=int4 must fail fast naming w4a16, got: " + mismatch_err);
+
+      const std::vector<std::pair<std::string, tela::TensorView>> w4_tensors = {
+          {"model.embed_tokens.weight", tv_u8},
+          {"model.layers.0.input_layernorm.weight", tv_1d},
+          {"model.layers.0.self_attn.qkv_proj.q_weight", tv_u8},
+          {"model.layers.0.self_attn.qkv_proj.w_scale", tv_f16},
+      };
+      tela::write_safetensors(w4_file, w4_tensors);
+
+      model::Options opt_int4 = parse({"quant=text=int4"});
+      model::resolve_text_encoder(opt_int4, std::span(&root, 1), false, false);
+      require(opt_int4.text_precision == tela::text_encoder::WeightPrecision::w4a8 && opt_int4.text_encoder == w4_file,
+              "quant=text=int4 with prebuilt int4 file on disk selects WeightPrecision::w4a8 and int4 file");
+
+      model::Options opt_w4a8 = parse({"quant=text=w4a8"});
+      model::resolve_text_encoder(opt_w4a8, std::span(&root, 1), false, false);
+      require(opt_w4a8.text_precision == tela::text_encoder::WeightPrecision::w4a8 && opt_w4a8.text_encoder == w4_file,
+              "quant=text=w4a8 selects WeightPrecision::w4a8 and int4 file");
+
+      model::Options opt_w4a16 = parse({"quant=text=w4a16"});
+      model::resolve_text_encoder(opt_w4a16, std::span(&root, 1), false, false);
+      require(opt_w4a16.text_precision == tela::text_encoder::WeightPrecision::int4 && opt_w4a16.text_encoder == i8_file,
+              "quant=text=w4a16 selects legacy WeightPrecision::int4 repack on k_text_int8_file");
+
+      model::Options opt_int8 = parse({"quant=text=int8"});
+      model::resolve_text_encoder(opt_int8, std::span(&root, 1), false, false);
+      require(opt_int8.text_precision == tela::text_encoder::WeightPrecision::int8 && opt_int8.text_encoder == i8_file,
+              "quant=text=int8 selects INT8 file even when prebuilt int4 file is present");
+
+      model::Options opt_auto = parse({"quant=text=auto"});
+      model::resolve_text_encoder(opt_auto, std::span(&root, 1), false, false);
+      require(opt_auto.text_precision == tela::text_encoder::WeightPrecision::w4a8 && opt_auto.text_encoder == w4_file,
+              "quant=text=auto selects prebuilt int4 file as w4a8");
+
+      const std::string explicit_w4_arg = "text-encoder=" + w4_file.string();
+      model::Options w4_with_w4a16 = parse({explicit_w4_arg, "quant=text=w4a16"});
+      model::resolve_text_encoder(w4_with_w4a16, std::span(&root, 1), false, false);
+      require(w4_with_w4a16.text_precision == tela::text_encoder::WeightPrecision::w4a8 &&
+                  w4_with_w4a16.text_encoder == w4_file,
+              "explicit prebuilt w4a8 file with quant=text=w4a16 resolves to w4a8 instead of CPU repack");
+    }
     require(base.codec_opsd.mode == engine::RefTokensMode::full && !base.codec_opsd.is_enabled, "ref-tokens defaults to full");
     {
       const model::Options c1 = parse({"ref-tokens=codec:0.5"});

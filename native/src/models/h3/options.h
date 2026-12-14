@@ -106,6 +106,7 @@ inline std::filesystem::path find_default_text_encoder(const std::filesystem::pa
 }
 
 text_encoder::WeightPrecision resolve_text_precision(const Options& options, bool has_fp4);
+void resolve_text_encoder(Options& opts, std::span<const parse::ModelRoot> roots, bool has_fp4, bool emit_log = true);
 
 std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> roots);
 inline std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir) {
