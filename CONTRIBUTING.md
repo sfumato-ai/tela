@@ -36,7 +36,7 @@ python3 scripts/test_style_scan.py
 python3 scripts/test_check_spills.py
 
 # 2. Full Release build (-j4: nvcc uses 2-4 GB RAM/TU; CUDA 12.8+ for compute_120, auto-enables
-#    sm_120f/sm_120a on tela_kernels_120a; include 75 as compile-only legacy guard when editing sm_75-capable kernels — sm_75 GPUs are unsupported per README.md) + CPU tests
+#    sm_120f/sm_120a on tela_kernels_120a; include 75 when editing sm_75-capable kernels — sm_75 is supported for self-builds per README.md; release fatbins stay 86;89;120) + CPU tests
 cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DTELA_TESTS=ON -DTELA_WARNINGS_AS_ERRORS=ON -DCMAKE_CUDA_ARCHITECTURES="86;89;120"
 cmake --build build --parallel 4

@@ -14,7 +14,7 @@ Bare-metal C++20 and CUDA inference for MiniMax-H3 video &amp; audio, Ideogram 4
 | <a href="#about"><b>Why tela</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#ideogram-46-dev-t2i--multi-ref-image-editing"><b>Ideogram 4.6</b></a> | <a href="#native-2d3d-upscaling---upscaler--relayvsr--seedvr2"><b>Upscalers</b></a> | <a href="#plato-keys---plato-key--small-qwen3-vl-2b--4b--8b-encoders"><b>Plato Keys</b></a> | <a href="#controlnet---controlnet--control"><b>ControlNet</b></a> | <a href="#visual-showcase"><b>Showcase</b></a> | <a href="#getting-started"><b>Quickstart</b></a> | <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><b>INT4 Weights</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4"><b>NVFP4 Weights</b></a> | <a href="skills/tela/SKILL.md"><b>Agent Skill</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
 </p>
 
-> **Supported GPUs:** **NVIDIA RTX 30 / 40 / 50 series only** (`sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` / `sm_121` Blackwell, RTX PRO 6000, and DGX Spark). Older architectures (`sm_75` Turing / RTX 20xx, `sm_80` A100/H100) are not supported.
+> **Supported GPUs:** **NVIDIA RTX 20 / 30 / 40 / 50 series** (`sm_75` Turing / Tesla T4, `sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` / `sm_121` Blackwell, RTX PRO 6000, and DGX Spark). Release installers ship `sm_86`/`sm_89`/`sm_120` fatbins — build from source with `-DCMAKE_CUDA_ARCHITECTURES=75` (or `native`) for Turing / T4. `sm_80` (A100) is not supported.
 
 *We are shipping like crazy, we will introduce bugs, regression and fix them on the clock - we are in beta, till we hit v1.0.0 do not consider it stable but workable - love you guys 💝*
 

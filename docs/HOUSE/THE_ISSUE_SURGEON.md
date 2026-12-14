@@ -29,7 +29,7 @@ Read the full issue body, every comment, linked PRs, and the owning code paths o
 - **Close immediately (politely, citing the exact commit SHA or duplicate `#N`)** when the issue is:
   - A duplicate of an existing open or closed issue;
   - Already fixed on `origin/main` (verify in live code, cite commit SHA + release/fix); or
-  - Out-of-scope / non-bug noise (e.g., cross-hardware or cross-run bit-exact determinism noise, unsupported `sm_75`/`sm_80` GPUs, or pure user misconfiguration with no engine defect).
+  - Out-of-scope / non-bug noise (e.g., cross-hardware or cross-run bit-exact determinism noise, unsupported `sm_80` GPUs, or pure user misconfiguration with no engine defect).
 
 ### Step 2 — Cold Reproduction
 Attempt a real reproduction on `origin/main` using the actual runtime path (real GPU, CPU suite, Linux cgroup v2 `MemoryMax`/`MemorySwapMax=0`, or Windows path) — maintainers follow [PROFESSOR_LOOP_PROMPT.md](PROFESSOR_LOOP_PROMPT.md) Step 2 (`sfumato-guard build`/`gpu`, `/mnt/stash4t/tmp-tela/<wt>/build`, `ssh 3090 'flock /tmp/rtx3090.lock bash -lc "..."'`).
