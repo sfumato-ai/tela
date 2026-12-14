@@ -150,11 +150,7 @@ int resolve_qkv_chunk(const Settings& settings, int rows, std::size_t) {
 bool is_dense_step(const Settings& settings, const Position& at) {
   if (settings.variant == Variant::dense || at.step < warmup_steps(settings, at.steps) || at.layout->rows < settings.min_rows)
     return true;
-  if (!spark_rows_in_range(*at.layout)) {
-    if (at.block == 0 && at.step == warmup_steps(settings, at.steps)) log_spark_fallback(*at.layout);
-    return true;
-  }
-  return false;
+  return !spark_rows_in_range(*at.layout);
 }
 
 std::size_t dense_state_bytes(const plan::Layout& layout, int heads) {
@@ -320,6 +316,7 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
       used += spark::state_bytes(layout, dims.heads);
     } else {
       log_spark_fallback(layout);
+      perf::state().note("spark_fallback", "dense");
     }
   }
   const int max_blocks = reuse_max_blocks(settings, layout, dims.blocks);

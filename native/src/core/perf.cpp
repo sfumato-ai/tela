@@ -173,9 +173,9 @@ std::string State::format_warnings() const {
 
 void State::emit(int streamed_blocks, int total_blocks, double enc_ms, double dit_ms, double vae_ms,
                  double total_ms) const {
-  log(format_summary(streamed_blocks, total_blocks, enc_ms, dit_ms, vae_ms, total_ms), {});
+  notice(format_summary(streamed_blocks, total_blocks, enc_ms, dit_ms, vae_ms, total_ms));
   const std::string warns = format_warnings();
-  if (!warns.empty()) log("[tela:perf:warn] " + warns, {});
+  if (!warns.empty()) notice("[tela:perf:warn] " + warns);
 }
 
 }

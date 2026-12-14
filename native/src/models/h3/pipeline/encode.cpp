@@ -292,17 +292,16 @@ std::vector<engine::Prompt> window_prompts(const model::Options& opts, model::Mo
   const engine::PromptBeats beats = engine::split_prompt_for_windows(prompt_sv, s.wplan, !opts.is_window_rope_global);
   const int n_win = int(s.wplan.windows.size());
   if (!beats.had_separator && prompt_sv.find("||") != std::string_view::npos) {
-    std::fprintf(stderr,
-                 "tela: warning: prompt contains `||` without surrounding whitespace; using the full prompt for all %d windows (put spaces or newlines around `||` to split beats).\n",
-                 n_win);
+    warn("prompt", std::format("contains `||` without surrounding whitespace; using the full prompt for all {} "
+                               "windows (put spaces or newlines around `||` to split beats).",
+                               n_win));
   } else if (beats.had_separator && beats.beat_count < 2) {
-    std::fprintf(stderr,
-                 "tela: warning: prompt beat separator produced only %d non-empty beat; using the full prompt for all %d windows.\n",
-                 beats.beat_count, n_win);
+    warn("prompt", std::format("beat separator produced only {} non-empty beat; using the full prompt for all {} windows.",
+                               beats.beat_count, n_win));
   } else if (beats.beat_count > 0 && beats.beat_count != n_win) {
-    std::fprintf(stderr, "tela: warning: prompt has %d beats for %d context windows (%s).\n", beats.beat_count, n_win,
-                 beats.beat_count > n_win ? "trailing beats will be dropped"
-                                          : "last beat will repeat for remaining windows");
+    warn("prompt", std::format("has {} beats for {} context windows ({}).", beats.beat_count, n_win,
+                               beats.beat_count > n_win ? "trailing beats will be dropped"
+                                                        : "last beat will repeat for remaining windows"));
   }
   const bool has_beats = beats.texts.size() == s.wplan.windows.size();
   const bool has_scoped_refs =
@@ -364,13 +363,16 @@ void encode_guide_clips(const model::Options& opts, model::Model& model, engine:
     const engine::Clip clip = engine::read_clip(spec.path, spec.max_frames, 24.0);
     if (clip.count <= 0) throw std::runtime_error("extend: video has no frames");
     const int raw_frames = spec.max_frames > 0 ? std::min(clip.count, spec.max_frames) : clip.count;
-    if (clip.width != g.width || clip.height != g.height)
-      std::fprintf(stderr, "tela: warning: extend: rescaling %s from %dx%d to %dx%d\n",
-                   parse::utf8_from_path(spec.path.filename()).c_str(), clip.width, clip.height, g.width, g.height);
+    if (clip.width != g.width || clip.height != g.height) {
+      warn("extend", std::format("rescaling {} from {}x{} to {}x{}",
+                                 parse::utf8_from_path(spec.path.filename()), clip.width, clip.height, g.width,
+                                 g.height));
+    }
     const int snapped = engine::snap_guide_frames(raw_frames);
-    if (snapped != raw_frames)
-      std::fprintf(stderr, "tela: warning: extend: snapping %s from %d to %d frames (1 or 5+17k VAE grid)\n",
-                   parse::utf8_from_path(spec.path.filename()).c_str(), raw_frames, snapped);
+    if (snapped != raw_frames) {
+      warn("extend", std::format("snapping {} from {} to {} frames (1 or 5+17k VAE grid)",
+                                 parse::utf8_from_path(spec.path.filename()), raw_frames, snapped));
+    }
     const int resolved = engine::resolve_guide_frame_index(spec.frame_index, g.frames, snapped);
     const engine::AudioMode eff_audio =
         model.weights.has_audio ? s.eff_pack.audio_mode : engine::AudioMode::none;
@@ -441,10 +443,9 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
   }
   if (!s.wplan.is_windowed()) {
     if (opts.window_frames > 0) {
-      std::fprintf(stderr,
-                   "tela: --window-frames %d collapses to a single pass for this %d-frame clip (window covers the "
-                   "full clip); rendering single-pass.\n",
-                   opts.window_frames, s.geometry.frames);
+      warn("window", std::format("--window-frames {} collapses to a single pass for this {}-frame clip (window covers "
+                                 "the full clip); rendering single-pass.",
+                                 opts.window_frames, s.geometry.frames));
     }
     model::Options pack_opts = opts;
     pack_opts.pack = s.eff_pack;
@@ -473,16 +474,19 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
                   s.wplan.windows.size(), opts.is_window_rope_global ? "global" : "local", blend_label,
                   s.window_schedule.seq_steps, steps, carry_tok, carry_f));
   if (s.wplan.auto_windowed) {
-    const double need_gb = double(s.wplan.est_single_pass_bytes) / double(std::size_t(1) << 30);
-    const double bud_gb = double(eff_budget_bytes) / double(std::size_t(1) << 30);
+    const double need_gib = double(s.wplan.est_single_pass_bytes) / double(std::size_t(1) << 30);
+    const double bud_gib = double(eff_budget_bytes) / double(std::size_t(1) << 30);
     const bool is_int4 = model.profile.precision.weights == linear::Format::int4 ||
                          model.profile.precision.weights == linear::Format::nvfp4;
-    std::fprintf(stderr,
-                 "tela: context windowing enabled (single-pass needs ~%.1f GiB > %.1f GiB VRAM budget; %zu windows of %df, blend=%s). Tip: separate per-window prompt beats with `||` (or `|`) so each window gets its own prompt.%s\n",
-                 need_gb, bud_gb, s.wplan.windows.size(), engine::window_pixel_frames(s.wplan.window_t),
-                 blend_label.c_str(),
-                 is_int4 ? " Lower --size/--frames or raise --vram-budget for single-pass."
-                         : " Consider --quant dit=w4a8 with an INT4/W4A4 checkpoint (~11.8 GB) or lower --size/--frames for single-pass.");
+    warn("context_window",
+         std::format("auto-windowing enabled (single-pass needs ~{:.1f} GiB > {:.1f} GiB VRAM budget; {} windows of "
+                     "{}f, blend={}). Tip: separate per-window prompt beats with `||` (or `|`) so each window gets "
+                     "its own prompt.{}",
+                     need_gib, bud_gib, s.wplan.windows.size(), engine::window_pixel_frames(s.wplan.window_t),
+                     blend_label,
+                     is_int4 ? " Lower --size/--frames or raise --vram-budget for single-pass."
+                             : " Consider --quant dit=w4a8 with an INT4/W4A4 checkpoint (~11.0 GiB) or lower "
+                               "--size/--frames for single-pass."));
   }
 
   const std::vector<engine::WindowPins> pins = engine::plan_window_pins(s.wplan, s.window_schedule);

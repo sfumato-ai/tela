@@ -330,6 +330,49 @@ void test_perf_and_log_stress() {
   perf::state().reset();
 }
 
+void test_scoped_log_sink_stress() {
+  const TempDir tmp("tela_log_sink_tsan");
+  std::atomic<std::uint64_t> total_hits{0};
+  (void)check::capture_stderr(tmp.dir / "stderr.log", [&] {
+    run_parallel(16, [&](int t) {
+      if (t < 8) {
+        for (int i = 0; i < 64; ++i) {
+          int canary_a = 0x1000 + t * 100 + i;
+          int canary_b = 0x2000 + t * 100 + i;
+          auto sa = std::make_unique<ScopedLogSink>([&, expected = canary_a](LogLevel, std::string_view, std::string_view) {
+            require(canary_a == expected, "ScopedLogSink drained before stack frame invalidated");
+            if ((total_hits.fetch_add(1, std::memory_order_relaxed) & 31u) == 0u) log("reenter", "nested");
+          });
+          auto sb = std::make_unique<ScopedLogSink>([&, expected = canary_b](LogLevel, std::string_view, std::string_view) {
+            require(canary_b == expected, "ScopedLogSink non-LIFO canary intact");
+            total_hits.fetch_add(1, std::memory_order_relaxed);
+          });
+          notice("churn notice");
+          if ((i & 1) == 0) {
+            sa.reset();
+            canary_a = -1;
+            warn("churn", "after non-lifo pop");
+            sb.reset();
+            canary_b = -1;
+          } else {
+            sb.reset();
+            canary_b = -1;
+            sa.reset();
+            canary_a = -1;
+          }
+        }
+      } else {
+        for (int i = 0; i < 256; ++i) {
+          if ((i % 3) == 0) log("writer", "msg");
+          else if ((i % 3) == 1) notice("[tela:perf] iter");
+          else warn("writer", "careful");
+        }
+      }
+    });
+  });
+  require(total_hits.load(std::memory_order_relaxed) > 0, "ScopedLogSink stress exercised active callbacks");
+}
+
 void test_c_api_tls_and_registry_stress() {
   constexpr int k_threads = 16;
   constexpr int k_iters = 64;
@@ -630,7 +673,6 @@ cli::RenderBackend make_stub_backend(const fs::path& root_dir, StubBackendState&
     st.free_calls.fetch_add(1, std::memory_order_relaxed);
     return std::pair<std::uint64_t, std::uint64_t>{12288, 16384};
   };
-  backend.warn_sink = [](std::string_view) {};
   backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn& on_progress) -> cli::RenderResult {
     const int id = st.render_calls.fetch_add(1, std::memory_order_relaxed);
     if (job.frames > 1) {
@@ -1097,6 +1139,7 @@ void test_ring_feeder_stress() {
 int main() {
   return check::run("concurrency", [] {
     test_perf_and_log_stress();
+    test_scoped_log_sink_stress();
     test_c_api_tls_and_registry_stress();
     test_pin_budget_and_ring_window_stress();
     test_async_prefaulter_and_mapped_file_stress();

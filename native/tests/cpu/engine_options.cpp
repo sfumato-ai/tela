@@ -1455,7 +1455,7 @@ int main(int argc, char** argv) {
         dr.cache_writable = true;
         dr.cache_keys = {{"e38f4820c0320894", "", "W4A4", 10ull << 30}};
         const std::string doc_plain = cli::format_doctor_text(dr, false);
-        require(doc_plain.find("sfumato - tela doctor") != std::string::npos && doc_plain.find("1 keys (10.0 GB)") != std::string::npos &&
+        require(doc_plain.find("sfumato - tela doctor") != std::string::npos && doc_plain.find("1 keys (10.0 GiB)") != std::string::npos &&
                     doc_plain.find("CUDA 13.4 | l2_hints=on") != std::string::npos && doc_plain.find('\x1b') == std::string::npos,
                 "doctor plain text has no ANSI and reports build info");
         const std::string doc_col = cli::format_doctor_text(dr, true);
@@ -1518,10 +1518,24 @@ int main(int argc, char** argv) {
         require(cli::checkpoint_format_label("minimax-h3-ref2va-int4.safetensors") == "INT4", "int4 checkpoint tag");
         {
           cli::DoctorReport h{};
-          h.cuda_ok = h.ffmpeg_ok = h.ffprobe_ok = true;
+          h.cuda_ok = h.kernel_image_ok = h.ffmpeg_ok = h.ffprobe_ok = true;
+          h.support_status = "supported";
+          h.cache_writable = h.spill_writable = true;
           h.models_dir = "/m";
           h.checkpoints = {{"minimax-h3.safetensors", "h3", "INT4", 1, "", {}, true, true}};
           require(h.is_healthy(), "complete doctor report is healthy");
+          h.kernel_image_ok = false;
+          require(!h.is_healthy(), "missing kernel image is unhealthy");
+          h.kernel_image_ok = true;
+          h.support_status = "unsupported";
+          require(!h.is_healthy(), "unsupported GPU is unhealthy");
+          h.support_status = "supported";
+          h.cache_writable = false;
+          require(!h.is_healthy(), "read-only cache is unhealthy");
+          h.cache_writable = true;
+          h.spill_writable = false;
+          require(!h.is_healthy(), "read-only spill is unhealthy");
+          h.spill_writable = true;
           h.ffprobe_ok = false;
           require(!h.is_healthy(), "missing ffprobe is unhealthy");
           h.ffprobe_ok = true;
@@ -1536,7 +1550,8 @@ int main(int argc, char** argv) {
           require(rep.checkpoints.size() == 1 && rep.checkpoints[0].family == "h3" &&
                       rep.checkpoints[0].supports_video && rep.checkpoints[0].supports_audio,
                   "doctor probes checkpoint family and capabilities");
-          rep.cuda_ok = rep.ffmpeg_ok = rep.ffprobe_ok = true;
+          rep.cuda_ok = rep.kernel_image_ok = rep.ffmpeg_ok = rep.ffprobe_ok = true;
+          rep.support_status = "supported";
           require(rep.is_healthy(), "doctor is healthy with probed checkpoint");
         }
       }
@@ -2289,14 +2304,105 @@ int main(int argc, char** argv) {
             require(rich_txt.find("driver=12.8/rt=12.8") != std::string::npos &&
                         rich_txt.find("te=0 vae=0 lora=0") != std::string::npos &&
                         rich_txt.find("missing=text_encoders,vae") != std::string::npos &&
-                        rich_txt.find("free=50.0 GB") != std::string::npos &&
+                        rich_txt.find("free=50.0 GiB") != std::string::npos &&
                         rich_txt.find("codec_gazer=on") != std::string::npos &&
                         rich_txt.find("os=" + rich.os_name) != std::string::npos &&
-                        rich_txt.find("TELA_RAM_BUDGET=12.0 GB") != std::string::npos &&
+                        rich_txt.find("TELA_RAM_BUDGET=12.0 GiB") != std::string::npos &&
                         rich_txt.find("spill") != std::string::npos &&
                         rich_txt.find("presets=[default.txt, viggle-remake.txt]") != std::string::npos &&
                         rich_txt.find("nvfp4=1") != std::string::npos,
                     "doctor text renders all upgraded diagnostics cleanly:\n" + rich_txt);
+
+            {
+              cli::DoctorReport no_img = rich;
+              no_img.kernel_image_ok = false;
+              no_img.kernel_image_error = "cudaErrorNoKernelImageForDevice";
+              no_img.compiled_archs = "86,89";
+              no_img.cc = 120;
+              no_img.support_status = "no_kernel_image";
+              no_img.checkpoints = {{"m.safetensors", "h3", "INT4", 1, "", {}, true, true}};
+              require(!no_img.is_healthy(), "no_kernel_image marks doctor unhealthy");
+              const std::string no_img_txt = cli::format_doctor_text(no_img, false);
+              require(no_img_txt.find("no_kernel_image (built for [86,89]; rebuild with -DCMAKE_CUDA_ARCHITECTURES=120)") !=
+                          std::string::npos &&
+                          no_img_txt.find("archs=86,89") != std::string::npos,
+                      "no_kernel_image doctor text explains arch mismatch: " + no_img_txt);
+              const auto no_img_j = cli::doctor::to_json(no_img);
+              require(no_img_j["gpu"]["kernel_image_ok"] == false &&
+                          no_img_j["gpu"]["kernel_image_error"] == "cudaErrorNoKernelImageForDevice" &&
+                          no_img_j["gpu"]["support"] == "no_kernel_image" &&
+                          no_img_j["build"]["cuda_architectures"] == "86,89",
+                      "doctor json exposes kernel_image_ok, kernel_image_error, and cuda_architectures");
+
+              cli::DoctorReport cuda_err{};
+              cuda_err.cuda_ok = false;
+              cuda_err.kernel_image_error = "cudaErrorInsufficientDriver";
+              require(cli::format_doctor_text(cuda_err, false).find("cudaErrorInsufficientDriver") != std::string::npos,
+                      "doctor text prints exact CUDA error name when device probe fails");
+            }
+
+#ifndef _WIN32
+            if (::geteuid() != 0) {
+              const fs::path ro_cache = scratch / "ro_cache";
+              fs::create_directories(ro_cache / "w4a4");
+              fs::permissions(ro_cache / "w4a4", fs::perms::owner_read | fs::perms::owner_exec,
+                              fs::perm_options::replace);
+              const tela::ScopeGuard restore_ro{[&] {
+                std::error_code pec;
+                fs::permissions(ro_cache / "w4a4", fs::perms::owner_all, fs::perm_options::replace, pec);
+              }};
+              check::EnvGuard g_ro_cache("TELA_CACHE", ro_cache.string());
+              const cli::DoctorReport ro_doc = cli::collect_doctor_report(0, scratch / "no_models_here");
+              require(!ro_doc.cache_writable && !ro_doc.is_healthy(),
+                      "read-only w4a4 cache is detected as non-writable and unhealthy");
+              require(cli::doctor::to_json(ro_doc)["cache"]["writable"] == false &&
+                          cli::format_doctor_text(ro_doc, false).find("read-only") != std::string::npos,
+                      "read-only cache reported in doctor JSON and text");
+            }
+#endif
+
+            {
+              const fs::path diag_models = scratch / "diag_models";
+              fs::create_directories(diag_models / "text_encoders" / "qwen3_sharded");
+              fs::create_directories(diag_models / "loras" / "pack_a");
+              fs::create_directories(diag_models / "vae");
+              std::ofstream(diag_models / "text_encoders" / "qwen3_sharded" / "model.safetensors.index.json") << "{}";
+              std::ofstream(diag_models / "loras" / "pack_a" / "style.safetensors") << "stub";
+              std::error_code sym_ec;
+              fs::create_symlink(scratch / "nonexistent_target.safetensors",
+                                 diag_models / "loras" / "broken_link.safetensors", sym_ec);
+              const cli::DoctorReport scan_doc = cli::collect_doctor_report(0, diag_models);
+              require(scan_doc.text_encoders == std::vector<std::string>{"qwen3_sharded"} &&
+                          scan_doc.loras == std::vector<std::string>{"pack_a/style.safetensors"},
+                      "doctor detects sharded text_encoders and depth-2 loras while skipping broken symlinks");
+            }
+
+            {
+              const fs::path doc_home = scratch / "doc_env_home";
+              const fs::path missing_models = scratch / "missing_tela_models";
+              fs::create_directories(doc_home);
+              check::EnvGuard g_h("HOME", doc_home.string()), g_u("USERPROFILE", doc_home.string()),
+                  g_tm("TELA_MODELS", missing_models.string()), g_cm("COMFYUI_MODELS", (scratch / "comfy_env").string()),
+                  g_c("TELA_CACHE", (scratch / "cache_env").string()), g_gl("TELA_GPU_LIMIT", "80%"),
+                  g_od("TELA_OUTPUT_DIR", (scratch / "out_env").string()), g_crf("TELA_CRF", "19"),
+                  g_pp("TELA_PREVIEW_PROTO", "halfblock"), g_key("TELA_API_KEY", "sk-secret-never-leak");
+              const cli::DoctorReport env_doc = cli::collect_doctor_report(0);
+              for (const char* k : {"TELA_MODELS", "COMFYUI_MODELS", "TELA_CACHE", "TELA_GPU_LIMIT",
+                                    "TELA_OUTPUT_DIR", "TELA_CRF", "TELA_PREVIEW_PROTO"}) {
+                require(env_doc.env_overrides.count(k) == 1, std::string("doctor env_overrides includes ") + k);
+              }
+              require(env_doc.env_overrides.count("TELA_API_KEY") == 0, "doctor never exposes TELA_API_KEY");
+              const std::string env_txt = cli::format_doctor_text(env_doc, false);
+              const std::string env_j = cli::doctor::to_json(env_doc).dump();
+              require(env_txt.find("sk-secret-never-leak") == std::string::npos &&
+                          env_txt.find("TELA_API_KEY") == std::string::npos &&
+                          env_j.find("sk-secret-never-leak") == std::string::npos &&
+                          env_j.find("TELA_API_KEY") == std::string::npos,
+                      "TELA_API_KEY must not leak in doctor text or JSON");
+              require(env_txt.find("(missing)") != std::string::npos &&
+                          env_txt.find("create ~/.tela/models/") != std::string::npos,
+                      "missing TELA_MODELS root shows (missing) and setup hint: " + env_txt);
+            }
 
             const CliResult hlp_env = run_h3(h3_bin, {"--help"});
             require(hlp_env.code == 0 && hlp_env.output.find("TELA_RAM_BUDGET") != std::string::npos &&

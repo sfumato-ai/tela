@@ -982,9 +982,9 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
       if (pk < best_peak) { best_peak = pk; chosen_idx = int(i); }
     }
     resident = plan.has_blocks ? 0 : block_count;
-    log("dit_stream",
-        std::format("warning: tight VRAM even at resident=0 (peak_mib={:.1f} usable_mib={:.1f})",
-                    double(best_peak) / (1024.0 * 1024.0), double(plan.budget) / (1024.0 * 1024.0)));
+    warn("dit_stream",
+         std::format("tight VRAM even at resident=0 (peak_mib={:.1f} usable_mib={:.1f})",
+                     double(best_peak) / (1024.0 * 1024.0), double(plan.budget) / (1024.0 * 1024.0)));
   }
 
   const bool streaming = plan.has_blocks && resident < block_count;

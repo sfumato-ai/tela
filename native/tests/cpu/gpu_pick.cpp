@@ -90,6 +90,10 @@ int main() {
     check::require(gpu::pick(h100, {}).support == gpu::Support::untested &&
                        gpu::pick(b200, {}).support == gpu::Support::untested,
                    "sm_90 / sm_100 stay untested");
+    check::require(gpu::pick(facts(80, 108, 40, 40), {}).support == gpu::Support::unsupported &&
+                       gpu::pick(facts(70, 80, 6, 16), {}).support == gpu::Support::unsupported &&
+                       gpu::pick(facts(61, 28, 3, 11), {}).support == gpu::Support::unsupported,
+                   "sm_80 and < sm_75 report Support::unsupported");
     for (const Row& row : rows) {
       const gpu::Profile profile = gpu::pick(row.facts, {});
       check::require(profile.support == row.support, std::string(row.gpu) + " support");

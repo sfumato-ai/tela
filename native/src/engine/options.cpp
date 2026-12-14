@@ -469,12 +469,12 @@ void dedupe_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_
   };
 
   std::vector<std::uint8_t> keep(loras.size(), 1);
-  std::vector<std::uint8_t> warn(loras.size(), 0);
+  std::vector<std::uint8_t> warn_dup(loras.size(), 0);
   for (std::size_t i = 0; i < loras.size(); ++i) {
     for (std::size_t j = i + 1; j < loras.size(); ++j) {
       if (!same_file(loras[i].path, loras[j].path)) continue;
       keep[i] = 0;
-      if (i >= preset_n) warn[j] = 1;
+      if (i >= preset_n) warn_dup[j] = 1;
       break;
     }
   }
@@ -483,12 +483,12 @@ void dedupe_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_
   std::size_t kept_preset = 0;
   for (std::size_t i = 0; i < loras.size(); ++i) {
     if (!keep[i]) continue;
-    if (emit_warnings && warn[i]) {
+    if (emit_warnings && warn_dup[i]) {
       const std::filesystem::path fn = loras[i].path.filename();
       const std::string name = parse::utf8_from_path(fn.empty() ? loras[i].path : fn);
-      log("warning:", std::format("duplicate LoRA '{}' skipped (already loaded); to increase strength use "
-                                  "--lora {}:<strength>, e.g. :2.0",
-                                  name, name));
+      tela::warn("", std::format("duplicate LoRA '{}' skipped (already loaded); to increase strength use "
+                                 "--lora {}:<strength>, e.g. :2.0",
+                                 name, name));
     }
     if (i < preset_n) ++kept_preset;
     if (write != i) loras[write] = std::move(loras[i]);

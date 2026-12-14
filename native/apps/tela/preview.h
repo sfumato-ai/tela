@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/cuda_raii.h"
+#include "core/log.h"
 #include "core/ring.h"
 #include "tela/engine.h"
 
@@ -167,6 +168,12 @@ class PreviewHud {
   std::string kitty_apc_;
   std::vector<std::vector<std::uint8_t>> preview_frames_;
   std::size_t anim_idx_ = 0;
+
+  static constexpr std::size_t k_max_buffered_logs = 256;
+  std::mutex log_mu_;
+  std::vector<std::string> buffered_logs_;
+  std::size_t dropped_logs_ = 0;
+  std::unique_ptr<ScopedLogSink> log_sink_;
 };
 
 }

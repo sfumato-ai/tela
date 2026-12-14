@@ -501,7 +501,7 @@ std::array<std::string, 5> format_hud_lines(const HudSnapshot& s) {
                                : (s.last_step_ms > 0.0 && s.stream_bytes > 0
                                       ? std::format("ring {:.1f} GB/s", (double(s.stream_bytes) / 1e9) / (s.last_step_ms / 1000.0))
                                       : "ring active");
-  std::string line3 = std::format("{}{:<10}{} {}{:.1f} / {:.1f} GB{}{}{}/{} res{}{}{}{}",
+  std::string line3 = std::format("{}{:<10}{} {}{:.1f} / {:.1f} GiB{}{}{}/{} res{}{}{}{}",
                                   pal::smoke500, "vram", pal::reset, pal::bone100, double(s.vram_used_bytes) / k_gib, cap_gb,
                                   sep, pal::smoke300, s.resident_blocks, s.total_blocks, sep, pal::smoke500, ring, pal::reset);
 
@@ -594,6 +594,22 @@ PreviewHud::PreviewHud(std::string output_name, float scale) : scale_(scale) {
       TELA_CLOSE(devnull);
     }
   }
+  log_sink_ = std::make_unique<ScopedLogSink>([this](LogLevel level, std::string_view tag, std::string_view msg) {
+    if (level == LogLevel::info) return;
+    std::string line;
+    if (level == LogLevel::warn) {
+      line = "tela: warning: ";
+      if (!tag.empty()) {
+        line.append(tag);
+        line += ": ";
+      }
+    }
+    line.append(msg);
+    if (line.empty() || line.back() != '\n') line += '\n';
+    std::lock_guard<std::mutex> lk(log_mu_);
+    if (buffered_logs_.size() < k_max_buffered_logs) buffered_logs_.push_back(std::move(line));
+    else ++dropped_logs_;
+  });
   std::string boot = std::format("{} {}loading{}    {}starting\xe2\x80\xa6{}", pal::sfumato_mark, pal::bone100, pal::reset,
                                  pal::smoke500, pal::reset);
   if (term_cols_ > 0) boot = clip_ansi(boot, term_cols_);
@@ -705,6 +721,19 @@ void PreviewHud::restore_terminal() {
   restore_signal_handlers();
   if (tty_) { std::fclose(tty_); tty_ = nullptr; }
   if (saved_stderr_fd_ >= 0) { TELA_CLOSE(saved_stderr_fd_); saved_stderr_fd_ = -1; }
+
+  log_sink_.reset();
+
+  std::vector<std::string> lines;
+  std::size_t dropped = 0;
+  {
+    std::lock_guard<std::mutex> lk(log_mu_);
+    lines.swap(buffered_logs_);
+    dropped = std::exchange(dropped_logs_, 0);
+  }
+  for (const std::string& ln : lines) write_stderr_locked(ln);
+  if (dropped > 0)
+    write_stderr_locked(std::format("tela: warning: {} log line(s) dropped during preview HUD\n", dropped));
 }
 
 void PreviewHud::finish() {

@@ -768,9 +768,7 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
     return;
   }
   check_serving_ready(s);
-  static constexpr std::string_view k_msg = "POST /render is deprecated; use /v1/videos or /v1/images/generations";
-  if (s.backend.warn_sink) s.backend.warn_sink(k_msg);
-  else { std::fprintf(stderr, "%.*s\n", int(k_msg.size()), k_msg.data()); std::fflush(stderr); }
+  warn("serve", "POST /render is deprecated; use /v1/videos or /v1/images/generations");
   res.set_header("Deprecation", "true");
   try {
     RenderSpec spec;
@@ -821,9 +819,10 @@ void dispatch_guarded(serve_detail::ServerCore& s, const httplib::Request& req, 
   if (s.backend.log_format == "json") {
     const std::string line = nlohmann::json{{"ts", unix_now()}, {"req_id", req_id}, {"method", req.method},
                                             {"path", req.path}, {"status", res.status},
-                                            {"wall_ms", std::round(since_ms(t0) * 100.0) / 100.0}}.dump() + "\n";
-    std::fwrite(line.data(), 1, line.size(), stderr);
-    std::fflush(stderr);
+                                            {"wall_ms", std::round(since_ms(t0) * 100.0) / 100.0}}
+                                 .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) +
+                             "\n";
+    write_stderr_locked(line);
   }
 }
 

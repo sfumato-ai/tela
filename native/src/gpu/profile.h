@@ -28,6 +28,7 @@ struct Facts {
 enum class Support : std::uint8_t {
   tested,
   untested,
+  unsupported,
 };
 
 enum class Residency : std::uint8_t {

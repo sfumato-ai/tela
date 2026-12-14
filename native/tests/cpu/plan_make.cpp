@@ -1,5 +1,6 @@
 #include "check.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "kernels/attn/attn.h"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/reblock.h"
@@ -9,7 +10,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -237,8 +240,13 @@ void test_plan_spark_range() {
                                   make_lay(attn::k_spark_max_rows, 64),
                                   make_lay(attn::k_spark_max_rows + 64, 0)}) {
     const plan::Position at{0, 6, 0, k_blocks, &lay};
-    check::require(plan::is_dense_step(spark, at),
-                   "Spark must fall back to dense at rows=" + std::to_string(lay.rows));
+    bool dense = false;
+    const std::string logged = check::capture_stderr(
+        std::filesystem::temp_directory_path() / ("tela_plan_make_" + std::to_string(os::process_id()) + ".log"),
+        [&] { dense = plan::is_dense_step(spark, at); });
+    check::require(logged.find("spark_fallback") == std::string::npos,
+                   "is_dense_step must not emit duplicate spark_fallback log: " + logged);
+    check::require(dense, "Spark must fall back to dense at rows=" + std::to_string(lay.rows));
     check::require(plan::scratch_bytes(spark, lay, heads) == 0, "dense fallback needs zero spark scratch");
     check::require(plan::state_bytes(spark, lay, k_dims) == plan::dense_state_bytes(lay, heads),
                    "dense fallback needs only dense state");

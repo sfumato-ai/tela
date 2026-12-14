@@ -87,7 +87,9 @@ attn::Device device(const Facts& facts) { return {.sms = facts.sms, .smem_per_sm
 Profile pick(const Facts& facts, const Overrides& overrides) {
   // sm_75: Tesla T4 / RTX 20xx e2e + Spark verified on #365 after the #361 SMEM fit.
   const bool tested = facts.cc == 75 || facts.cc == 86 || facts.cc == 89 || facts.has_fp4;
-  Profile profile{.facts = facts, .support = tested ? Support::tested : Support::untested};
+  const bool unsupported = facts.cc == 80 || facts.cc < 75;
+  const Support support = tested ? Support::tested : (unsupported ? Support::unsupported : Support::untested);
+  Profile profile{.facts = facts, .support = support};
   Precision& p = profile.precision;
   p.weights = choose("weights", overrides.weights, linear::Format::int8, facts);
   const linear::Path default_linear = p.weights == linear::Format::int4 ? linear::Path::w4a8 : linear::Path::base;

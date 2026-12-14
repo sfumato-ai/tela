@@ -129,18 +129,18 @@ void report_progress(const CalibrateProgress& cb, std::string_view tag, std::str
 }
 
 void log_load_summary(const QuantConfig& cfg, std::string_view label, const std::filesystem::path& path,
-                      std::string_view cache_key, std::span<const LayerPayload> views, double gb, double secs,
+                      std::string_view cache_key, std::span<const LayerPayload> views, double gib, double secs,
                       int resident) {
   const std::string fname = path.filename().string();
   if (cfg.is_nvfp4()) {
     const bool smoothed = !views.empty() && !views[0].smooth.empty();
     const int rank = views.empty() ? 0 : views[0].rank;
-    log(cfg.tag, std::format("{} ({:.2f} GB · {:.2f} s · r={} · hadamard={} · smooth={} · resident={}/{} · {})", label,
-                             gb, secs, rank, cfg.hadamard_label(), smoothed ? "on" : "off", resident, block_count, fname));
+    log(cfg.tag, std::format("{} ({:.2f} GiB · {:.2f} s · r={} · hadamard={} · smooth={} · resident={}/{} · {})", label,
+                             gib, secs, rank, cfg.hadamard_label(), smoothed ? "on" : "off", resident, block_count, fname));
   } else if (cache_key.empty()) {
-    log(cfg.tag, std::format("{} ({:.1f} GB · loaded in {:.2f} s · {})", label, gb, secs, fname));
+    log(cfg.tag, std::format("{} ({:.1f} GiB · loaded in {:.2f} s · {})", label, gib, secs, fname));
   } else {
-    log(cfg.tag, std::format("{} (key={} · {:.1f} GB · loaded in {:.2f} s · {})", label, cache_key, gb, secs, fname));
+    log(cfg.tag, std::format("{} (key={} · {:.1f} GiB · loaded in {:.2f} s · {})", label, cache_key, gib, secs, fname));
   }
 }
 
@@ -156,15 +156,15 @@ void log_cache_miss(const QuantConfig& cfg, std::string_view cache_key, int resi
 }
 
 void log_export_summary(const QuantConfig& cfg, const std::filesystem::path& out_path,
-                        const std::filesystem::path& act_scales_path, const lora::Stack& stack, double gb, double secs) {
+                        const std::filesystem::path& act_scales_path, const lora::Stack& stack, double gib, double secs) {
   if (cfg.is_nvfp4()) {
     const auto folded = static_cast<std::size_t>(std::count_if(
         stack.files.begin(), stack.files.end(), [](const lora::File& lf) { return lf.apply == lora::Apply::fold; }));
-    log(cfg.tag, std::format("exported self-contained ({:.2f} GB · {} · r={} · hadamard={} · act_scales={} · folded_loras={} · {:.2f} s · {})",
-                             gb, cfg.cal_name, cfg.max_rank, cfg.hadamard_label(), act_scales_path.filename().string(),
+    log(cfg.tag, std::format("exported self-contained ({:.2f} GiB · {} · r={} · hadamard={} · act_scales={} · folded_loras={} · {:.2f} s · {})",
+                             gib, cfg.cal_name, cfg.max_rank, cfg.hadamard_label(), act_scales_path.filename().string(),
                              folded, secs, out_path.string()));
   } else {
-    log(cfg.tag, std::format("exported self-contained ({:.2f} GB · g={} · r={} · {:.2f} s · {})", gb, cfg.group_size,
+    log(cfg.tag, std::format("exported self-contained ({:.2f} GiB · g={} · r={} · {:.2f} s · {})", gib, cfg.group_size,
                              cfg.max_rank, secs, out_path.string()));
   }
 }
@@ -651,8 +651,8 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l,
     os::trim_working_set(std::size_t(256) << 20);
   }
   const double secs = std::chrono::duration<double>(Clock::now() - t_load_start).count();
-  const double gb = double(std::filesystem::file_size(src_path)) / 1e9;
-  log_load_summary(cfg, label, src_path, cache_key, views, gb, secs, resident);
+  const double gib = double(std::filesystem::file_size(src_path)) / double(std::size_t(1) << 30);
+  log_load_summary(cfg, label, src_path, cache_key, views, gib, secs, resident);
   return resident;
 }
 
@@ -732,8 +732,8 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
   gpu::sync_setup(stream);
   writer.finish();
   const double secs = std::chrono::duration<double>(Clock::now() - t0).count();
-  const double gb = double(std::filesystem::file_size(out_path)) / 1e9;
-  log_export_summary(cfg, out_path, act_scales_path, stack, gb, secs);
+  const double gib = double(std::filesystem::file_size(out_path)) / double(std::size_t(1) << 30);
+  log_export_summary(cfg, out_path, act_scales_path, stack, gib, secs);
 }
 
 std::vector<std::string> verbatim_non_block_rel_names() {
@@ -1010,8 +1010,8 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
   detail::drain_uploader(l);
   gpu::sync_setup(l.stream);
   const double secs = std::chrono::duration<double>(Clock::now() - t_cal).count();
-  const double gb = double(std::filesystem::file_size(cache.path)) / 1e9;
-  log(cfg.tag, std::format("calibrated & cached (key={} · {:.2f} GB · {:.2f} s · {})", cache.key, gb, secs,
+  const double gib = double(std::filesystem::file_size(cache.path)) / double(std::size_t(1) << 30);
+  log(cfg.tag, std::format("calibrated & cached (key={} · {:.2f} GiB · {:.2f} s · {})", cache.key, gib, secs,
                            cache.path.string()));
   return resident;
 }

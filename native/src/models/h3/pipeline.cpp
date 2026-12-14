@@ -10,6 +10,7 @@
 #include "engine/banner.h"
 #include "engine/media.h"
 #include "engine/options.h"
+#include "kernels/common/l2.h"
 #include "lora/lora.h"
 #include "models/common/sampler.h"
 #include "models/common/vram.h"
@@ -66,11 +67,6 @@ struct ConfigureStage {
   std::optional<engine::Cache> next_cache;
   std::optional<std::unique_ptr<model::ControlNet>> next_controlnet;
 };
-
-void write_text(const std::string& text) {
-  const std::string line = text + "\n";
-  std::fwrite(line.data(), 1, line.size(), stderr);
-}
 
 std::string meta_quant_name(const gpu::Precision& p) {
   return p.weights == linear::Format::int8 ? "int8" : parse::ascii_lower(model::quant_label(p));
@@ -376,10 +372,10 @@ void warn_multistage_sampler_compat(const model::Options& opts, const model::Wei
   const std::string_view name = parse::name_of(model::sampler_names, opts.pack.sampler);
   if (weights.head.kind != model::HeadKind::plain) {
     const char* head_label = weights.head.kind == model::HeadKind::pdd ? "PDD" : "AnyFlow 2.0 / horizon-basis";
-    write_text(std::format(
-        "tela: warning: --sampler {} is a 2-stage RK solver (2 NFEs/step) paired with a single-stage {} head; "
-        "prefer --sampler euler or --sampler lcm unless explicitly testing.",
-        name, head_label));
+    warn("", std::format(
+                 "--sampler {} is a 2-stage RK solver (2 NFEs/step) paired with a single-stage {} head; "
+                 "prefer --sampler euler or --sampler lcm unless explicitly testing.",
+                 name, head_label));
     return;
   }
   static constexpr std::string_view k_single_stage_tags[] = {"turbo", "distill", "piflow", "pi_flow", "pi-flow",
@@ -389,10 +385,10 @@ void warn_multistage_sampler_compat(const model::Options& opts, const model::Wei
     const std::string fname = parse::ascii_lower(lf.path.filename().string());
     for (const std::string_view tag : k_single_stage_tags) {
       if (fname.find(tag) != std::string::npos) {
-        write_text(std::format(
-            "tela: warning: --sampler {} is a 2-stage RK solver (2 NFEs/step) paired with single-stage distilled/turbo "
-            "LoRA {}; prefer --sampler euler or --sampler lcm unless explicitly testing.",
-            name, lf.path.filename().string()));
+        warn("", std::format(
+                     "--sampler {} is a 2-stage RK solver (2 NFEs/step) paired with single-stage distilled/turbo "
+                     "LoRA {}; prefer --sampler euler or --sampler lcm unless explicitly testing.",
+                     name, lf.path.filename().string()));
         return;
       }
     }
@@ -407,9 +403,9 @@ void log_head_config(const ConfigurePlan& plan, const model::Options& opts, cons
                            opts.pack.audio_mode == engine::AudioMode::none ? "none" : "on",
                            opts.image_vae.empty() ? "off" : opts.image_vae.filename().string()));
     if (!weights.has_audio && opts.image_vae.empty() && !opts.has_explicit_image_vae)
-      write_text("tela: hint: no 2D Image VAE found in models/vae/ (falling back to 3D video VAE); "
-                 "download minimax_h3_image_vae_fp16.safetensors from Comfy-Org/MiniMax-H3-Image "
-                 "(vae/minimax_h3_image_vae_fp16.safetensors)");
+      notice("tela: hint: no 2D Image VAE found in models/vae/ (falling back to 3D video VAE); "
+             "download minimax_h3_image_vae_fp16.safetensors from Comfy-Org/MiniMax-H3-Image "
+             "(vae/minimax_h3_image_vae_fp16.safetensors)");
   } else if (weights.head.kind == model::HeadKind::horizon_basis &&
              (plan.reloads_weights() || plan.weights == WeightAction::rebranch)) {
     log("anyflow2", std::format("active config: steps={} sampler={} cfg={:.1f} shift={:g}/{:g} final_step={:g}",
@@ -476,7 +472,7 @@ void emit_summary(const model::Model& model, const tela_inputs& in, RenderState&
                           .megapixels = double(s.request.video_h) * 16 * s.request.video_w * 16 / (1024.0 * 1024.0),
                           .total_s = total_ms / 1000.0, .dit_s = dit_ms / 1000.0, .frames = frames};
   if (!in.request) line.encode_s = out.encode_ms / 1000.0, line.decode_s = out.decode_ms / 1000.0, line.vae = decoded.vae_label;
-  write_text(engine::render_line(line));
+  notice(engine::render_line(line));
   perf::state().emit(model::block_count - model.resident_blocks, model::block_count,
                      in.request ? 0.0 : out.encode_ms, dit_ms, in.request ? 0.0 : out.decode_ms, total_ms);
 }
@@ -892,17 +888,28 @@ class H3Pipeline final : public engine::Pipeline {
 
   void write_banner(double ready_s) const {
     const engine::PackSettings& pack = options_.pack;
-    write_text(engine::banner({.model = options_.checkpoint.stem().string(), .preset = engine::preset_label(options_),
-                               .ready_s = ready_s, .gpu = gpu_name_,
-                               .profile = model_.profile, .power_limit_w = {}, .loras = options_.loras,
-                               .attention = options_.attention,
-                               .dense_steps = pack.knots.size() > 1
-                                                  ? plan::warmup_steps(options_.attention, model::nfe_count(pack.sampler, pack.knots))
-                                                  : 0,
-                               .weights_bytes = model_.heap.used(), .arena_bytes = model_.arena.capacity(),
-                               .peak_bytes = mapped_vram_bytes(model_),
-                               .vram_bytes = model_.profile.facts.vram, .is_colour = engine::has_colour(2),
-                               .resident_blocks = model_.resident_blocks, .total_blocks = model::block_count}));
+    const plan::Settings attn = effective_attention(options_);
+    const std::size_t weights_bytes =
+        model_.heap.used() + model_.branch_heap.used() + model::controlnet::used_bytes(model_);
+    notice(engine::banner({.model = options_.checkpoint.stem().string(),
+                           .preset = engine::preset_label(options_),
+                           .ready_s = ready_s,
+                           .gpu = gpu_name_,
+                           .profile = model_.profile,
+                           .power_limit_w = {},
+                           .loras = effective_loras(options_, model::has_dit_adapter_tensors(options_.dwd_adapter)),
+                           .attention = attn,
+                           .dense_steps = pack.knots.size() > 1
+                                              ? plan::warmup_steps(attn, model::nfe_count(pack.sampler, pack.knots))
+                                              : 0,
+                           .weights_bytes = weights_bytes,
+                           .arena_bytes = model_.arena.capacity(),
+                           .peak_bytes = mapped_vram_bytes(model_),
+                           .vram_bytes = model_.profile.facts.vram,
+                           .is_colour = engine::has_colour(2),
+                           .kernel_image_ok = l2::probe_kernel_image(options_.device).ok,
+                           .resident_blocks = model_.resident_blocks,
+                           .total_blocks = model::block_count}));
   }
 
   model::Result run_dit(RenderState& s, const tela_inputs& in, cudaStream_t stream, engine::RenderResult& out) {

@@ -1,4 +1,5 @@
 #include "check.h"
+#include "core/log.h"
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "engine/media.h"
@@ -950,24 +951,7 @@ void test_prod_lifecycle_and_tsan_concurrency() {
 void test_video_job_failure_logging() {
   TempDir tmp("serve_video_err_log");
   auto run_mode = [&](std::string log_fmt) {
-    const fs::path log_file = tmp.dir / ("err_" + log_fmt + ".log");
-#ifdef _WIN32
-    auto fd_dup = _dup;
-    auto fd_dup2 = _dup2;
-    auto fd_close = _close;
-    auto fd_fileno = _fileno;
-#else
-    auto fd_dup = ::dup;
-    auto fd_dup2 = ::dup2;
-    auto fd_close = ::close;
-    auto fd_fileno = ::fileno;
-#endif
-    std::fflush(stderr);
-    const int saved = fd_dup(2);
-    std::FILE* out = std::fopen(log_file.string().c_str(), "w");
-    require(out != nullptr && saved >= 0, "stderr capture open");
-    fd_dup2(fd_fileno(out), 2);
-    try {
+    return check::capture_stderr(tmp.dir / ("err_" + log_fmt + ".log"), [&] {
       cli::RenderBackend backend;
       backend.work_dir = tmp.dir / ("work_" + log_fmt);
       backend.log_format = log_fmt;
@@ -990,15 +974,7 @@ void test_video_job_failure_logging() {
       server.stop();
       require(sse && sse->status == 200 && sse->body.find("event: failed") != std::string::npos,
               "failing video job reached failed status");
-    } catch (...) {
-      std::fflush(stderr);
-      fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
-      throw;
-    }
-    std::fflush(stderr);
-    fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
-    std::ifstream in(log_file);
-    return std::string((std::istreambuf_iterator<char>(in)), {});
+    });
   };
 
   const std::string text_log = run_mode("text");
@@ -1010,6 +986,154 @@ void test_video_job_failure_logging() {
   require(json_log.find("\"event\":\"video_job_failed\"") != std::string::npos &&
               json_log.find("boom_gpu_oom") != std::string::npos,
           "json log-format logs video_job_failed JSON: " + json_log);
+}
+
+void test_serve_json_log_sink_and_lifecycle() {
+  TempDir tmp("serve_json_log_sink");
+
+  {
+    const auto cfg_json = cli::parse_serve_args({"--log-format", "JSON"});
+    require(cfg_json.log_format == "json", "parse_serve_args normalizes --log-format JSON");
+    const auto cfg_text = cli::parse_serve_args({"--log-format=text"});
+    require(cfg_text.log_format == "text", "parse_serve_args accepts --log-format=text");
+    require(!check::error_of([] { (void)cli::parse_serve_args({"--log-format", "yaml"}); }).empty(),
+            "--log-format rejects invalid values");
+    require(cli::install_serve_log_sink("text") == nullptr, "text log-format installs no sink");
+  }
+
+  auto split_lines = [](std::string_view text) {
+    std::vector<std::string> lines;
+    for (std::size_t pos = 0; pos < text.size();) {
+      const std::size_t nl = text.find('\n', pos);
+      std::string_view line = (nl == std::string_view::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+      if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+      if (!line.empty()) lines.emplace_back(line);
+      if (nl == std::string_view::npos) break;
+      pos = nl + 1;
+    }
+    return lines;
+  };
+
+  {
+    const std::string inj_msg = "bad\"quote\nline2\r\t\x01end";
+    const auto lines = split_lines(check::capture_stderr(tmp.dir / "sink_json.log", [&] {
+      {
+        const auto sink = cli::install_serve_log_sink("json");
+        require(sink != nullptr, "json log-format installs ScopedLogSink");
+        log("serve", "started");
+        notice("\x1b[38;2;244;239;231mclean_notice\x1b[0m");
+        warn("h3", inj_msg);
+      }
+      log("serve", "after_sink_plain");
+    }));
+    require(lines.size() == 4, "expected 3 JSON lines + 1 plain line, got " + std::to_string(lines.size()));
+    const auto j0 = nlohmann::json::parse(lines[0]);
+    const auto j1 = nlohmann::json::parse(lines[1]);
+    const auto j2 = nlohmann::json::parse(lines[2]);
+    require(j0["level"] == "info" && j0["tag"] == "serve" && j0["msg"] == "started" && j0["ts"].is_number_integer(),
+            "info JSON entry valid");
+    require(j1["level"] == "notice" && j1["msg"] == "clean_notice", "notice JSON strips ANSI escapes");
+    require(j2["level"] == "warn" && j2["tag"] == "h3" && j2["msg"] == inj_msg,
+            "warn JSON safely escapes quotes and control characters");
+    require(lines[3] == "serve after_sink_plain", "stderr reverts to plain log text after sink pops");
+  }
+
+  {
+    const std::string raw = check::capture_stderr(tmp.dir / "legacy_render.log", [&] {
+      const auto sink = cli::install_serve_log_sink("json");
+      cli::RenderBackend backend;
+      backend.work_dir = tmp.dir / "work_legacy";
+      backend.allow_legacy_render = true;
+      backend.log_format = "json";
+      backend.initially_ready = true;
+      backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+        write_bytes(spec.out, "PNG");
+        return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.1, 0.0, 0.2, 0.1, 0.0, false, 1, 64, 64, 0, 0};
+      };
+      cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
+      server.start();
+      httplib::Client c("127.0.0.1", server.port());
+      const fs::path legacy_out = tmp.dir / "legacy_out.png";
+      const std::string body = nlohmann::json{{"prompt", "hi"}, {"out", legacy_out.string()}}.dump();
+      const auto r = c.Post("/render", body, "application/json");
+      server.stop();
+      require(r && r->status == 200, "legacy POST /render returns 200 when enabled");
+    });
+    bool saw_dep = false;
+    for (const std::string& ln : split_lines(raw)) {
+      const auto j = nlohmann::json::parse(ln);
+      if (j.value("level", "") == "warn" &&
+          j.value("msg", "").find("/render is deprecated") != std::string::npos) {
+        saw_dep = true;
+      }
+    }
+    require(saw_dep, "POST /render emits deprecation warning in JSON serve logs");
+  }
+
+  {
+    const std::string err_payload = "oom\"\n{\"injected\":true}\r\t\x01tail";
+    const std::string raw = check::capture_stderr(tmp.dir / "video_inj.log", [&] {
+      cli::RenderBackend backend;
+      backend.work_dir = tmp.dir / "work_inj";
+      backend.log_format = "json";
+      backend.initially_ready = true;
+      backend.render = [&err_payload](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
+        throw std::runtime_error(err_payload);
+      };
+      cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
+      server.start();
+      httplib::Client c("127.0.0.1", server.port());
+      const auto post = c.Post("/v1/videos", R"({"prompt":"boom"})", "application/json");
+      require(post && post->status == 202, "enqueue injected failure video job");
+      const std::string vid = nlohmann::json::parse(post->body).at("id").get<std::string>();
+      const auto sse = c.Get("/v1/videos/" + vid + "/events");
+      server.stop();
+      require(sse && sse->status == 200 && sse->body.find("event: failed") != std::string::npos,
+              "injected failure job finishes cleanly");
+    });
+    bool saw_vid_fail = false;
+    for (const std::string& ln : split_lines(raw)) {
+      const auto j = nlohmann::json::parse(ln);
+      if (j.value("event", "") == "video_job_failed") {
+        require(!j.contains("injected") && j["error"] == err_payload,
+                "video_job_failed escapes control chars without JSON injection");
+        saw_vid_fail = true;
+      }
+    }
+    require(saw_vid_fail, "found escaped video_job_failed JSON event");
+  }
+
+  {
+    const fs::path empty_models = tmp.dir / "empty_models";
+    fs::create_directories(empty_models);
+    std::string err_msg;
+    const auto lines = split_lines(check::capture_stderr(tmp.dir / "cli_serve_lifecycle.log", [&] {
+      cli::ServeConfig cfg;
+      cfg.host = "127.0.0.1";
+      cfg.port = 0;
+      cfg.log_format = "json";
+      cfg.api_key = "sk-test-json-serve";
+      cfg.work_dir = tmp.dir / "serve_work";
+      cfg.engine_options = {"models=" + empty_models.string(), "checkpoint=missing_serve_ckpt.safetensors"};
+      err_msg = check::error_of([&] { (void)cli::serve(cfg); });
+      log("serve", "post_unwind_plain");
+    }));
+    require(!err_msg.empty(), "cli::serve fails cleanly when startup checkpoint is missing");
+    bool saw_listen = false, saw_api = false, saw_plain_unwind = false;
+    for (const std::string& ln : lines) {
+      if (ln == "serve post_unwind_plain") {
+        saw_plain_unwind = true;
+        continue;
+      }
+      const auto j = nlohmann::json::parse(ln);
+      if (j["tag"] == "serve" && j["msg"].get<std::string>().find("listening on 127.0.0.1:") != std::string::npos) {
+        saw_listen = true;
+      }
+      if (j["tag"] == "serve" && j["msg"] == "API key required on /v1/* routes") saw_api = true;
+    }
+    require(saw_listen && saw_api && saw_plain_unwind,
+            "cli::serve emits JSON logs during startup/loader failure and unwinds ScopedLogSink cleanly");
+  }
 }
 
 void test_controlnet_http_preflight() {
@@ -1250,6 +1374,7 @@ int main() {
     test_http_smuggling_fail_closed();
     test_prod_lifecycle_and_tsan_concurrency();
     test_video_job_failure_logging();
+    test_serve_json_log_sink_and_lifecycle();
     test_controlnet_http_preflight();
     test_structured_refs_inpaint_and_refmods();
   });
