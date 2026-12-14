@@ -382,14 +382,10 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     const int l_img = grid_h * grid_w;
     const int steps = opts_.steps;
 
-    const int saved_gpu_limit = perf::state().gpu_limit.load(std::memory_order_acquire);
-    perf::state().reset();
-    perf::state().gpu_limit.store(saved_gpu_limit, std::memory_order_release);
-
     const auto t_total0 = Clock::now();
     engine::RenderResult res{};
     std::size_t peak_vram = 0;
-    auto sample_peak = [&] { peak_vram = std::max(peak_vram, engine::current_vram_used_bytes()); };
+    auto sample_peak = [&] { peak_vram = std::max(peak_vram, engine::current_vram_used_bytes(device_)); };
 
     engine::ProgressMeta pm{
         .gpu_name = gpu_name_.empty() ? nullptr : gpu_name_.c_str(),
@@ -432,8 +428,10 @@ class Ideogram4Pipeline final : public engine::Pipeline {
 
       if (dit_.is_loaded() &&
           (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < (std::size_t(3) << 30))) {
-        dit_.free_vram(stream);
-        ++heap_parks_;
+        if (dit_.free_vram(stream)) {
+          ++heap_parks_;
+          perf::state().record_heap_park("vae_vram");
+        }
       }
 
       text_encoder::TapBatch tap_batch{};
@@ -460,7 +458,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
         if (retain != vram::CodecRetain::keep) {
           text_enc_.reset();
           ++aux_evictions_;
-          perf::state().text_evictions.fetch_add(1, std::memory_order_relaxed);
+          perf::state().record_text_eviction();
           degraded_reason_ = (retain == vram::CodecRetain::vram_tight) ? "vram_tight" : "host_ram_insufficient";
         } else {
           degraded_reason_ = "";
@@ -629,9 +627,9 @@ class Ideogram4Pipeline final : public engine::Pipeline {
       z_arena.release();
       if (is_oneshot_) {
         dit_.release_vram();
-      } else {
-        dit_.free_vram(stream);
+      } else if (dit_.free_vram(stream)) {
         ++heap_parks_;
+        perf::state().record_heap_park("vae_vram");
       }
     }
 
@@ -667,15 +665,18 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     res.peak_bytes = peak_vram;
 
     const double total_ms = elapsed_ms(t_total0);
-    if (!perf::state().pdl.seen.load(std::memory_order_acquire)) {
-      perf::state().pdl.record_off(cc_ < 90 ? "sm<90" : "not_applicable", false);
-    }
-    if (!perf::state().l2_pin.seen.load(std::memory_order_acquire)) {
-      perf::state().l2_pin.record_off("not_applicable");
-    }
-    perf::state().set_vram_plan(std::format("resident={}/{}", resident_blocks, arch_.num_layers));
-    perf::state().emit(arch_.num_layers - resident_blocks, arch_.num_layers, res.encode_ms, res.sample_ms,
-                       res.decode_ms, total_ms);
+    perf::state().set_field("vram_plan", std::format("resident={}/{}", resident_blocks, arch_.num_layers));
+    perf::state().emit({
+        .streamed_blocks = arch_.num_layers - resident_blocks,
+        .total_blocks = arch_.num_layers,
+        .cc = cc_,
+        .enc_ms = res.encode_ms,
+        .dit_ms = res.sample_ms,
+        .vae_ms = res.decode_ms,
+        .total_ms = total_ms,
+        .load_ms = res.restore_ms,
+        .peak_vram_bytes = peak_vram,
+    });
 
     pm.decode_ms = res.decode_ms;
     pm.stage_ms = total_ms;

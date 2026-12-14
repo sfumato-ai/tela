@@ -893,14 +893,16 @@ PieceLayout measure_pieces(const Config& cfg, int v_pieces, WalkLayer&& walk_lay
   return out;
 }
 
-void try_pin_table(LayerTable& store, bool allow_pin) {
+void try_pin_table(Host& host, bool allow_pin) {
+  LayerTable& store = host.store;
   if (store.spilled() || !allow_pin) return;
   if (should_pin_host(0, store.total_bytes())) {
     if (!store.pin(0, "text_weights_unpinned")) {
+      host.unpinned_reason = "pinned_alloc_failed_pageable";
       log("[tela:perf]", "event=text_weights_pin_fallback reason=pinned_alloc_failed impact=pageable_bounce");
     }
   } else {
-    perf::state().note("text_weights_unpinned", "host_ram_budget_pageable");
+    host.unpinned_reason = "host_ram_budget_pageable";
     log("[tela:perf]", "event=text_weights_pin_fallback reason=host_ram_budget impact=pageable_bounce");
   }
   if (!store.is_pinned()) {
@@ -932,11 +934,11 @@ AllocatedHost allocate_host(const Config& cfg, WeightPrecision precision, int v_
     out.host.region = try_pin(out.total, pin_headroom);
     if (out.host.region && !out.host.region->is_pinned()) {
       out.host.region.reset();
-      perf::state().note("text_weights_unpinned", "pinned_alloc_failed_mmap");
+      out.host.unpinned_reason = "pinned_alloc_failed_mmap";
       log("[tela:perf]", "event=text_weights_pin_fallback reason=pinned_alloc_failed impact=mmap_stream");
     }
   } else {
-    perf::state().note("text_weights_unpinned", "host_ram_budget_mmap");
+    out.host.unpinned_reason = "host_ram_budget_mmap";
     log("[tela:perf]", "event=text_weights_pin_fallback reason=host_ram_budget impact=mmap_stream");
   }
 
@@ -1216,7 +1218,7 @@ bool load_packed_layers(const Safetensors& checkpoint, const Config& cfg, int v_
     release_checkpoint_pages(checkpoint);
     if (!host.store.spilled()) PackedLayerCache::save_ram(spec, host.store.ram()->data(), lay.total);
   }
-  try_pin_table(host.store, allow_pin);
+  try_pin_table(host, allow_pin);
   host.pieces = host.store.pieces();
   return hit;
 }

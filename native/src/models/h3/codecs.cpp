@@ -649,7 +649,7 @@ void Codecs::finish_encode() {
     impl_->audio.reset();
     if (had_text) {
       impl_->aux_evictions.fetch_add(1, std::memory_order_relaxed);
-      perf::state().text_evictions.fetch_add(1, std::memory_order_relaxed);
+      perf::state().record_text_eviction();
       log("codecs", "evicted text_encoder after encode");
     }
   }

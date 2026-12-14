@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/heap.h"
+#include "core/perf.h"
 #include "core/ring.h"
 #include "engine/options.h"
 #include "gpu/profile.h"
@@ -33,6 +34,11 @@
 #include <vector>
 
 namespace tela::model {
+
+inline constexpr perf::OffReason k_off_rows_le_32k{"rows<=32k", false}, k_off_ref_lora{"ref_lora", false},
+    k_off_slg{"slg", false}, k_off_controlnet{"controlnet", false}, k_off_reuse_cache{"reuse_cache", false};
+inline constexpr perf::OffReason k_off_spark_reblock{"spark_reblock", true},
+    k_off_streamed_branch{"streamed_branch", true};
 
 inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidden};
 

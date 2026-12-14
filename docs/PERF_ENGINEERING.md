@@ -14,7 +14,7 @@
 Every generation run writes one structured summary line to `stderr` right after the render line:
 
 ```text
-[tela:perf] qkv_chunk=OFF(rows<=32k) quant_norm=ON attn_gate=ON swiglu_quant=ON mlp_gate=ON cuda_graph=ON(nodes=412,replays=5) pdl=ON(launches=250) l2_pin=ON(48.0/72.0MiB) ref_cache=OFF text_evictions=1 heap_parks=0 streamed_blocks=0/50 overlap_encode=OFF enc=1.42s dit=0.85s vae=0.21s total=2.55s vram_plan=resident=50/50
+[tela:perf] qkv_chunk=OFF(rows<=32k) quant_norm=ON attn_gate=ON swiglu_quant=ON mlp_gate=ON cuda_graph=ON(nodes=412,replays=5) pdl=ON(launches=250) text_evictions=1 streamed_blocks=0/50 enc=1.42s dit=0.85s vae=0.21s total=2.55s peak_vram=18.42GiB vram_plan=resident=50/50
 [tela:perf:warn] text_evictions=1 (text_encoder evicted after encode_prompt)
 ```
 
@@ -22,27 +22,24 @@ Every generation run writes one structured summary line to `stderr` right after 
 
 | Field | Meaning |
 |---|---|
-| `qkv_chunk`, `quant_norm`, `attn_gate`, `swiglu_quant`, `mlp_gate` | Status of the 5 DiT block fusions: `ON`, `OFF(<reason>)` (e.g. `user`, `branch_lora`, `ref_lora`, `bf16`, `mode`, `small_l2`, `group_rank`, `rows<=32k`), or `N/A`. |
-| `cuda_graph` | CUDA Graph capture/replay status: `ON(nodes=<N>,replays=<M>)`, `ON(nodes=<N>,replays=<M>,partial=<reason>)`, `OFF(<reason>)` (e.g. `user`, `disabled`, `tokens_above_auto`, `streamed_branch`, `spark_reblock`, `capture_failed`, `not_applicable`), or `N/A`. |
-| `pdl` | Programmatic Dependent Launch (PDL) status: `ON(launches=<N>)`, `OFF(<reason>)` (e.g. `sm<90`, `not_enabled`, `user`, `unsupported_driver`), or `N/A`. |
-| `l2_pin` | L2 cache persistence pinning status: `ON(<MiB>/<l2_MiB>MiB)`, `OFF(<reason>)` (e.g. `small_l2`, `not_enabled`, `user`, `unsupported`, `not_applicable`), or `N/A`. |
-| `ref_cache` | Reference token KV cache status: `ON(steps=<list>,ref=<pct>%)` or `OFF`. |
-| `text_evictions` | Number of times `text_encoder` was evicted after `encode_prompt()` (`0` is ideal; `> 0` reloads 25.9 GB on repeat/CFG/windowed prompts). |
-| `heap_parks` | Mid-render DiT weight evictions to host RAM (`0` is ideal; `> 0` triggers a multi-second D2H/H2D roundtrip). |
+| `qkv_chunk`, `quant_norm`, `attn_gate`, `swiglu_quant`, `mlp_gate` | Capability-scoped DiT fusion status: `ON` or `OFF(<reason>)` (emitted only by models that execute each fusion; zero `N/A` spam). |
+| `cuda_graph` | CUDA Graph capture/replay status owned by `model::capture_or_replay()`: `ON(nodes=<N>,replays=<R>)` (where `R = captures + replays`), `ON(nodes=<N>,replays=<R>,partial=<reason>)`, or `OFF(<reason>)` (e.g. `user`, `single_step`, `short_run`, `gpu_limit`, `streamed_blocks`, `capture_failed`). |
+| `pdl` | Programmatic Dependent Launch (PDL) status: `ON(launches=<N>)` or auto-finalized `OFF(sm<90)` / `OFF(not_applicable)` / `OFF(user)`. |
+| `text_evictions` | Number of times `text_encoder` was evicted after `encode_prompt()` (omitted when `0`). |
+| `heap_parks` | Mid-render DiT weight evictions to host RAM (omitted when `0`). |
 | `streamed_blocks` | DiT blocks streamed over PCIe per step (`0/50` = all 50 blocks resident in VRAM). |
-| `overlap_encode` | `ON` when prompt encoding overlapped with Video/Audio VAE encoding on a separate CUDA stream. |
-| `gpu_limit` | Active GPU duty-cycle ceiling percentage (printed when `< 100%`, e.g., `gpu_limit=60%`). |
-| `enc`, `dit`, `vae`, `total` | Wall-clock stage durations in seconds (lower is better). |
-| `vram_plan` | Active VRAM residency plan summary selected by the planner (omitted when unset). |
+| `gpu_limit` | Active GPU duty-cycle ceiling percentage from `gpu::active_pacer()` (printed when `< 100%`, e.g., `gpu_limit=60%`). |
+| `load`, `enc`, `dit`, `vae`, `total` | Wall-clock stage durations in seconds (`load` emitted when lazy load/restore >= 5 ms). |
+| `peak_vram` | Process-scoped NVML peak VRAM in GiB (`vram::self_used_bytes()`, with `cudaMemGetInfo` fallback). |
+| `vram_plan`, `ref_cache`, `overlap_encode` | Optional model-specific fields attached via `perf::state().set_field(key, value)` (omitted when unset). |
 
 ### Automatic `[tela:perf:warn]` Triggers
 
-`tela` emits a `[tela:perf:warn]` line automatically whenever any of the following occur:
+Per-render isolation is enforced via RAII `perf::RunScope` (resetting on entry and exit, including exception unwind), with separate scopes for Stage 1 generation and Stage 2 external upscaling. `tela` emits a `[tela:perf:warn]` line automatically whenever any of the following occur:
 
-- Any DiT fusion (`qkv_chunk`, `quant_norm`, `attn_gate`, `swiglu_quant`, `mlp_gate`) unexpectedly drops to `OFF`.
-- `cuda_graph` unexpectedly drops to `OFF` (or partially falls back via `cuda_graph=ON(partial=<reason>)`) for any reason other than `user`, `not_applicable`, `disabled`, `single_step`, `gpu_limit`, or `hessian_capture`.
-- `pdl` is `OFF` on `sm >= 90` (any reason other than `sm<90` or `user`).
-- `l2_pin` unexpectedly fails or stays disabled when hardware supports persisting L2 (`persistingL2CacheMaxSize > 0`; any reason other than `unsupported`, `small_l2`, `not_applicable`, or `user`).
+- Any DiT fusion (`qkv_chunk`, `quant_norm`, `attn_gate`, `swiglu_quant`, `mlp_gate`) records a typed `perf::OffReason` with `warn == true`.
+- `cuda_graph` records an unexpected `OffReason` (`warn == true`, e.g. `capture_failed`, `low_vram`, `streamed_blocks`, `dynamic_layout`, `default_stream`, `no_staging`, `spark_reblock`, `streamed_branch`), either as `cuda_graph=OFF(<reason>)` or `cuda_graph=ON(partial=<reason>)`.
+- `pdl` records a warning `OffReason` while `launches == 0`.
 - `text_evictions > 0`, `heap_parks > 0`, or any `perf::state().note(...)` fallback fires.
 
 ### Adding a New Fallback Hook
@@ -85,6 +82,8 @@ python3 scripts/perf_lint.py --report
 - `silent-fusion-bypass` / `branch-fusion-fallback`: DiT fusion gates (`branch[i].empty()`, `can_swiglu`, `can_fuse_*`, `can_chunk_qkv`) missing telemetry or still bypassing fusions.
 - `magic-eviction-heuristic` / `per-encode-eviction`: hardcoded frame thresholds (e.g. `guide_frames > 80`) and per-encode codec evictions (`codecs.cpp`).
 - `unguarded-optional-data`: passing `.data()` of optional request vectors (`noise_video`, `clean_audio`, etc.) to `slice_*` / `memcpy` without checking `.empty()` / `.size()`.
+- `note-shadowing-perf-field`: calling `perf::state().note("<field>", ...)` with a top-level `[tela:perf]` field name (`cuda_graph`, `pdl`, `qkv_chunk`, etc.) instead of using the typed recorder or a suffixed tag (`cuda_graph_error`).
+- `raw-tela-perf-log`: raw `log("[tela:perf]", ...)` or `notice("[tela:perf]...")` inside DiT / `models/common/` / `nn/` code instead of `perf::state()`.
 
 ### Annotating Justified Exceptions
 

@@ -414,8 +414,11 @@ void* load_nvml_library() noexcept {
       return static_cast<void*>(LoadLibraryW(path.c_str()));
     }
   } catch (...) {}
-#endif
   return nullptr;
+#else
+  if (void* lib = ::dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL)) return lib;
+  return ::dlopen("libnvidia-ml.so", RTLD_LAZY | RTLD_LOCAL);
+#endif
 }
 
 void* load_library(const char* name) noexcept {

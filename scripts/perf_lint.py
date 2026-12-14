@@ -30,8 +30,31 @@ PIN_DIRS = (
     "native/src/nn/",
     "native/src/core/pinned_uploader.",
 )
-DIT_PREFIXES = ("native/src/models/h3/dit", "native/src/models/common/", "native/src/nn/")
+DIT_FILE_RE = re.compile(r"^native/src/models/[^/]+/dit")
+DIT_PREFIXES = ("native/src/models/common/", "native/src/nn/")
 LAYER_BOUNDARY_DIRS = ("native/src/kernels/", "native/src/nn/")
+
+PERF_SHADOW_FIELDS = (
+    "cuda_graph",
+    "pdl",
+    "qkv_chunk",
+    "quant_norm",
+    "attn_gate",
+    "swiglu_quant",
+    "mlp_gate",
+    "ref_cache",
+    "vram_plan",
+    "overlap_encode",
+    "text_evictions",
+    "heap_parks",
+    "streamed_blocks",
+    "gpu_limit",
+    "peak_vram",
+)
+NOTE_SHADOW_RE = re.compile(
+    r'\bnote\s*\(\s*"(' + "|".join(re.escape(f) for f in PERF_SHADOW_FIELDS) + r')"'
+)
+RAW_PERF_LOG_RE = re.compile(r'\b(?:log|notice)\s*\(\s*"\[tela:perf(?::warn)?\]')
 
 ALLOW_RE = re.compile(r"//\s*(?:perf-lint-ok:\s*(.+)|perf-lint:\s*allow\s*\(([^)]+)\))")
 INLINE_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/")
@@ -524,7 +547,9 @@ def scan_file(
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     out: list[Finding] = []
     in_block = in_encode = False
-    is_hot, is_dit, is_pin = rel.startswith(HOT_DIRS), rel.startswith(DIT_PREFIXES), rel.startswith(PIN_DIRS)
+    is_hot = rel.startswith(HOT_DIRS)
+    is_dit = bool(DIT_FILE_RE.match(rel)) or rel.startswith(DIT_PREFIXES)
+    is_pin = rel.startswith(PIN_DIRS)
     is_layer_core = rel.startswith(LAYER_BOUNDARY_DIRS)
     is_codecs = rel == "native/src/models/h3/codecs.cpp"
     dev_spans = device_ranges or []
@@ -621,12 +646,30 @@ def scan_file(
             guard = re.compile(rf"\b{re.escape(vec)}\.(?:empty|size)\s*\(")
             if not any(guard.search(lines[j]) for j in range(max(0, idx - 15), idx + 1)):
                 out.append(Finding(rel, ln, "unguarded-optional-data", f"{vec}.data() read without .empty()/.size() guard"))
+        if m := NOTE_SHADOW_RE.search(no_comment):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "note-shadowing-perf-field",
+                    f'perf note("{m.group(1)}", ...) shadows top-level [tela:perf] field; use a typed recorder or suffixed tag (e.g. "{m.group(1)}_error")',
+                )
+            )
+        if is_dit and RAW_PERF_LOG_RE.search(no_comment):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "raw-tela-perf-log",
+                    "raw [tela:perf] log inside DiT/common/nn code; route through perf::state()",
+                )
+            )
     return out
 
 
 def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
     counts = {
-        "h3_dit_files": 0,
+        "dit_files": 0,
         "nn_files": 0,
         "kernel_files": 0,
         "common_files": 0,
@@ -659,8 +702,8 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
 
     findings: list[Finding] = []
     for path, rel in files:
-        if rel.startswith("native/src/models/h3/dit"):
-            counts["h3_dit_files"] += 1
+        if DIT_FILE_RE.match(rel):
+            counts["dit_files"] += 1
         if rel.startswith("native/src/nn/"):
             counts["nn_files"] += 1
         if rel.startswith("native/src/kernels/"):

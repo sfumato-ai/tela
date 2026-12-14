@@ -273,7 +273,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
     }
   }
 
-  perf::state().qkv_chunk.hit(true);
+  perf::state().record_fusion("qkv_chunk", true);
   std::array<std::vector<lora::Factors>, 3> br_sub;
   const attn::Shape dense_shape = attn::pick_shape(precision.dense, gpu::device(model.profile.facts));
   const auto* dense_order = is_dense ? static_cast<const std::int32_t*>(b.plan_state) : nullptr;
@@ -369,7 +369,10 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
   const gpu::Precision& precision = model.profile.precision;
   const Buffers& b = model.buffers;
   const cudaStream_t stream = ac.stream;
-  perf::state().qkv_chunk.hit(false, b.qkv_chunk <= 0 ? "rows<=32k" : "bf16", false);
+  const perf::OffReason qkv_off = !linear::is_quantized(precision.weights) ? nn::k_off_bf16
+                                  : attention.qkv_chunk == 0               ? perf::k_off_user
+                                                                           : k_off_rows_le_32k;
+  perf::state().record_fusion("qkv_chunk", false, qkv_off);
 
   auto qkv_full = ac.alloc<__nv_bfloat16>(at.layout->rows, 3 * k_inner);
   {
@@ -1042,9 +1045,9 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   g0.release();
 
   const bool fuse_gate = should_fuse_gate(model.profile);
-  const char* gate_off = !fused_quant ? "bf16" : "small_l2";
-  perf::state().attn_gate.hit(fuse_gate, gate_off, false);
-  perf::state().mlp_gate.hit(fuse_gate, gate_off, false);
+  const perf::OffReason gate_off = !fused_quant ? nn::k_off_bf16 : nn::k_off_small_l2;
+  perf::state().record_fusion("attn_gate", fuse_gate, gate_off);
+  perf::state().record_fusion("mlp_gate", fuse_gate, gate_off);
 
   {
     Ring::Guard g1;

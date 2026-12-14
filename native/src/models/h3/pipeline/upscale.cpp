@@ -259,7 +259,8 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
                                               exec, stream);
   }
   s.upscale_ms = since_ms(up_t0);
-  s.dit_peak_bytes = std::max(s.dit_peak_bytes, model.heap.mapped() + model.branch_heap.mapped() + model.arena.capacity());
+  s.dit_peak_bytes = std::max({s.dit_peak_bytes, model.heap.mapped() + model.branch_heap.mapped() + model.arena.capacity(),
+                               engine::current_vram_used_bytes(opts.device)});
   log("latent_upscaler", std::format("src={}x{} dst={}x{} t={} ms={:.1f}", w1 * 16, h1 * 16, w2 * 16, h2 * 16, t,
                                      s.upscale_ms));
 
@@ -327,7 +328,9 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
       const std::size_t kf_need = codecs.encode_scratch_bytes(s.geometry, false, false, false, false, true);
       ensure_vram(model, opts.device, opts.vram_budget_bytes, stream, kf_need, std::size_t(256) << 20,
                   "stage2_keyframes");
+      const auto kf_t0 = Clock::now();
       enc2.keyframes = codecs.encode_keyframes(s.keyframes, s.geometry, model.arena, stream);
+      out.encode_ms += since_ms(kf_t0);
     }
     if (!drop_kf && !opts.guide_clips.empty())
       encode_guide_clips(opts, model, codecs, s, stream, out);

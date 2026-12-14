@@ -4,6 +4,7 @@
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "gpu/profile.h"
+#include "models/common/vram.h"
 #include "tela/engine.h"
 
 #include <cuda_runtime.h>
@@ -204,10 +205,8 @@ inline MediaInputView require_media_input(const tela_inputs& in, std::string_vie
   throw parse::ValidationError(std::string(tag) + ": requires -i / --ref <image|video> input");
 }
 
-inline std::size_t current_vram_used_bytes() noexcept {
-  std::size_t free_b = 0, total_b = 0;
-  if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= free_b) return total_b - free_b;
-  return 0;
+inline std::size_t current_vram_used_bytes(int device = -1) noexcept {
+  return vram::self_used_bytes(device);
 }
 
 }

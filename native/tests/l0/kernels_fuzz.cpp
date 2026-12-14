@@ -479,11 +479,7 @@ void run_cublaslt_sweep(const gpu::Facts& facts, cudaStream_t stream, Rng& rng) 
     }
   }
 
-  std::size_t note_count = 0;
-  {
-    std::lock_guard<std::mutex> lk(perf::state().notes_mu);
-    note_count = perf::state().notes.size();
-  }
+  const std::size_t note_count = perf::state().snapshot().notes.size();
   const std::string warns = perf::state().format_warnings();
   require(note_count == 0 && warns.empty(), "unexpected cuBLASLt fallback warnings: " + warns);
   std::printf("PASS kernels_fuzz part B: cuBLASLt sweep (bf16=%zu, fp8=%d, int8=%d, sm_%d)\n", k_bf16_shapes.size(),

@@ -1,9 +1,13 @@
 #include "check.h"
+#include "core/duty.h"
+#include "core/log.h"
 #include "core/perf.h"
 
 #include <cstddef>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -18,210 +22,234 @@ void test_reset_and_defaults() {
   perf::State st;
   require(st.cuda_graph_summary() == "N/A", "fresh cuda_graph must be N/A");
   require(st.pdl_summary() == "N/A", "fresh pdl must be N/A");
-  require(st.l2_pin_summary() == "N/A", "fresh l2_pin must be N/A");
-  require(st.ref_cache_summary() == "OFF", "fresh ref_cache must be OFF");
   require(st.format_warnings().empty(), "fresh state must have zero warnings");
 
-  st.qkv_chunk.hit(true);
-  st.cuda_graph.record_capture(412);
-  st.cuda_graph.record_replay(412);
+  st.record_fusion("qkv_chunk", true);
+  st.record_graph_capture(412);
+  st.record_graph_replay(412);
   st.pdl.record_launch(250);
-  st.l2_pin.record_on(48ull << 20, 72ull << 20);
-  st.text_evictions.store(2);
+  st.record_text_eviction();
+  st.record_text_eviction();
   st.record_heap_park("vram_cap");
-  st.overlap_encode.store(true);
-  st.gpu_limit.store(60);
-  st.set_ref_cache({.active = true, .steps = "1..5", .ref_pct = 33});
-  st.set_vram_plan("resident=50/50");
+  st.set_field("ref_cache", "ON(steps=1..5,ref=33%)");
+  st.set_field("vram_plan", "resident=50/50");
   st.note("test_tag", "test_reason");
 
   st.reset();
+  const perf::Snapshot snap = st.snapshot();
   require(st.cuda_graph_summary() == "N/A", "reset must clear cuda_graph");
-  require(st.cuda_graph.captures.load() == 0 && st.cuda_graph.replays.load() == 0 && st.cuda_graph.nodes.load() == 0,
+  require(snap.graph.captures == 0 && snap.graph.replays == 0 && snap.graph.nodes == 0,
           "reset must zero cuda_graph counters");
-  require(st.pdl_summary() == "N/A" && st.pdl.launches.load() == 0, "reset must clear pdl");
-  require(st.l2_pin_summary() == "N/A" && st.l2_pin.pinned_bytes.load() == 0 && st.l2_pin.l2_bytes.load() == 0,
-          "reset must clear l2_pin");
-  require(st.ref_cache_summary() == "OFF", "reset must clear ref_cache");
-  require(st.gpu_limit.load() == 100 && !st.overlap_encode.load(), "reset must restore gpu_limit and overlap_encode");
-  require(st.format_warnings().empty(), "reset must clear all warnings and notes");
+  require(st.pdl_summary() == "N/A" && snap.pdl_launches == 0, "reset must clear pdl");
+  require(snap.fusions.empty() && snap.fields.empty() && snap.notes.empty(), "reset must clear fusions, fields, notes");
+  require(snap.text_evictions == 0 && snap.heap_parks == 0 && snap.heap_park_reason == nullptr,
+          "reset must clear evictions and heap parks");
+  require(st.format_warnings().empty(), "reset must clear all warnings");
+}
+
+void test_run_scope_isolation_and_unwind() {
+  perf::state().reset();
+  perf::state().record_fusion("qkv_chunk", false, perf::k_off_fallback);
+  perf::state().note("stale_note", "must_be_cleared");
+  {
+    perf::RunScope scope;
+    require(perf::state().snapshot().fusions.empty() && perf::state().snapshot().notes.empty(),
+            "RunScope entry must reset stale perf state");
+    perf::state().record_graph_capture(200);
+    perf::state().note("inner_note", "active");
+    require(perf::state().snapshot().note_count("inner_note") == 1, "inner state visible inside RunScope");
+  }
+  require(perf::state().snapshot().notes.empty() && perf::state().cuda_graph_summary() == "N/A",
+          "RunScope exit must clean up perf state");
+
+  bool caught = false;
+  try {
+    perf::RunScope scope;
+    perf::state().record_heap_park("oom_before_throw");
+    perf::state().note("failed_run_note", "exploded");
+    throw std::runtime_error("simulated render failure");
+  } catch (const std::runtime_error&) {
+    caught = true;
+  }
+  require(caught, "simulated exception must propagate");
+  require(perf::state().snapshot().heap_parks == 0 && perf::state().snapshot().notes.empty(),
+          "RunScope must reset perf state on exception unwind");
 }
 
 void test_cuda_graph_formatting_and_warnings() {
   perf::State st;
-  st.cuda_graph.record_capture(412);
-  for (int i = 0; i < 5; ++i) st.cuda_graph.record_replay(412);
+  st.record_graph_capture(412);
+  require(st.cuda_graph_summary() == "ON(nodes=412,replays=1)",
+          "capture-only 2-step run must report ON(nodes=412,replays=1), got " + st.cuda_graph_summary());
+  require(st.format_warnings().empty(), "capture-only run must not warn");
+
+  for (int i = 0; i < 4; ++i) st.record_graph_replay(412);
   require(st.cuda_graph_summary() == "ON(nodes=412,replays=5)",
-          "expected ON(nodes=412,replays=5), got " + st.cuda_graph_summary());
+          "1 capture + 4 replays must report replays=5, got " + st.cuda_graph_summary());
   require(st.format_warnings().empty(), "active cuda_graph must not warn");
 
   st.reset();
-  st.cuda_graph.record_replay(320);
-  st.cuda_graph.record_replay(320);
+  st.record_graph_replay(320);
+  st.record_graph_replay(320);
   require(st.cuda_graph_summary() == "ON(nodes=320,replays=2)",
-          "warm replay without capture must still report nodes, got " + st.cuda_graph_summary());
+          "warm replay without capture must report nodes and replays, got " + st.cuda_graph_summary());
 
   st.reset();
-  st.cuda_graph.record_off("partial_step", false);
-  st.cuda_graph.record_replay(128);
+  st.record_graph_off(perf::OffReason{"partial_step", false});
+  st.record_graph_replay(128);
   require(st.cuda_graph_summary() == "ON(nodes=128,replays=1,partial=partial_step)",
           "partial graph replay summary mismatch: " + st.cuda_graph_summary());
   require(st.format_warnings().empty(), "non-warn partial reason must not warn");
 
   st.reset();
-  st.cuda_graph.record_replay(256);
-  st.cuda_graph.record_off("capture_failed");
+  st.record_graph_replay(256);
+  st.record_graph_off(perf::k_off_capture_failed);
   require(st.cuda_graph_summary() == "ON(nodes=256,replays=1,partial=capture_failed)",
           "warn partial graph replay summary mismatch: " + st.cuda_graph_summary());
   {
     const std::string warns = st.format_warnings();
     require(contains(warns, "cuda_graph=ON(partial=capture_failed)"),
-            "partial replay warning must report cuda_graph=ON(partial=capture_failed), got '" + warns + "'");
-    require(!contains(warns, "cuda_graph=OFF("),
-            "partial replay warning must not contradict ON summary with OFF, got '" + warns + "'");
+            "partial replay warning mismatch: '" + warns + "'");
+    require(!contains(warns, "cuda_graph=OFF("), "partial replay warning must not contradict ON with OFF");
   }
 
-  for (const char* expected_off :
-       {"user", "not_applicable", "disabled", "single_step", "gpu_limit", "hessian_capture"}) {
+  for (perf::OffReason expected_off :
+       {perf::k_off_user, perf::k_off_not_applicable, perf::k_off_single_step, perf::k_off_gpu_limit,
+        perf::k_off_short_run}) {
     st.reset();
-    st.cuda_graph.record_off(expected_off);
-    require(st.cuda_graph_summary() == std::string("OFF(") + expected_off + ")",
-            std::string("cuda_graph expected off summary mismatch: ") + st.cuda_graph_summary());
+    st.record_graph_off(expected_off);
+    require(st.cuda_graph_summary() == std::string("OFF(") + expected_off.label + ")",
+            std::string("cuda_graph expected off mismatch: ") + st.cuda_graph_summary());
     require(st.format_warnings().empty(),
-            std::string("cuda_graph=OFF(") + expected_off + ") must not warn, got " + st.format_warnings());
+            std::string("cuda_graph=OFF(") + expected_off.label + ") must not warn, got " + st.format_warnings());
   }
 
-  for (const char* unexpected_off :
-       {"tokens_above_auto", "streamed_branch", "spark_reblock", "capture_failed", "streamed_blocks"}) {
+  for (perf::OffReason unexpected_off :
+       {perf::k_off_capture_failed, perf::k_off_low_vram, perf::k_off_streamed_blocks, perf::k_off_dynamic_layout,
+        perf::k_off_default_stream, perf::k_off_no_staging}) {
     st.reset();
-    st.cuda_graph.record_off(unexpected_off);
-    const std::string want = std::string("cuda_graph=OFF(") + unexpected_off + ")";
-    require(st.cuda_graph_summary() == std::string("OFF(") + unexpected_off + ")",
+    st.record_graph_off(unexpected_off);
+    const std::string want = std::string("cuda_graph=OFF(") + unexpected_off.label + ")";
+    require(st.cuda_graph_summary() == std::string("OFF(") + unexpected_off.label + ")",
             "unexpected off summary mismatch: " + st.cuda_graph_summary());
     require(contains(st.format_warnings(), want),
             "expected warning '" + want + "', got '" + st.format_warnings() + "'");
   }
 
   st.reset();
-  st.cuda_graph.record_off("user");
+  st.record_graph_off(perf::k_off_user);
   require(st.format_warnings().empty(), "initial user off must not warn");
-  st.cuda_graph.record_off("capture_failed");
+  st.record_graph_off(perf::k_off_capture_failed);
   require(contains(st.format_warnings(), "cuda_graph=OFF(capture_failed)"),
-          "unexpected off must upgrade prior non-warn reason");
+          "warn off must upgrade prior non-warn reason");
 }
 
-void test_pdl_formatting_and_warnings() {
+void test_pdl_formatting_and_finalize() {
   perf::State st;
   st.pdl.record_launch(100);
   st.pdl.record_launch(150);
   require(st.pdl_summary() == "ON(launches=250)", "expected ON(launches=250), got " + st.pdl_summary());
   require(st.format_warnings().empty(), "active pdl must not warn");
 
-  for (const char* expected_off : {"sm<90", "user"}) {
-    st.reset();
-    st.pdl.record_off(expected_off);
-    require(st.pdl_summary() == std::string("OFF(") + expected_off + ")",
-            "pdl expected off summary mismatch: " + st.pdl_summary());
-    require(st.format_warnings().empty(),
-            std::string("pdl=OFF(") + expected_off + ") must not warn, got " + st.format_warnings());
-  }
-
-  for (const char* unexpected_off : {"not_enabled", "unsupported_driver"}) {
-    st.reset();
-    st.pdl.record_off(unexpected_off);
-    const std::string want = std::string("pdl=OFF(") + unexpected_off + ")";
-    require(st.pdl_summary() == std::string("OFF(") + unexpected_off + ")",
-            "pdl unexpected off summary mismatch: " + st.pdl_summary());
-    require(contains(st.format_warnings(), want),
-            "expected warning '" + want + "', got '" + st.format_warnings() + "'");
-  }
+  st.reset();
+  st.finalize_pdl(89);
+  require(st.pdl_summary() == "OFF(sm<90)", "cc=89 finalize_pdl must report OFF(sm<90), got " + st.pdl_summary());
+  require(st.format_warnings().empty(), "pdl=OFF(sm<90) must not warn");
 
   st.reset();
-  st.pdl.record_off("not_enabled");
+  st.finalize_pdl(120);
+  require(st.pdl_summary() == "OFF(not_applicable)",
+          "cc=120 with 0 launches must report OFF(not_applicable), got " + st.pdl_summary());
+  require(st.format_warnings().empty(), "pdl=OFF(not_applicable) must not warn");
+
+  st.reset();
+  st.pdl.force_off.store(true);
+  st.finalize_pdl(120);
+  require(st.pdl_summary() == "OFF(user)", "force_off finalize_pdl must report OFF(user), got " + st.pdl_summary());
+  require(st.format_warnings().empty(), "pdl=OFF(user) must not warn");
+  st.pdl.force_off.store(false);
   st.pdl.record_launch(12);
   require(st.pdl_summary() == "ON(launches=12)", "recorded launches must take precedence over prior off");
   require(st.format_warnings().empty(), "active pdl launches must suppress pdl=OFF warning");
 }
 
-void test_l2_pin_formatting_and_warnings() {
+void test_summary_no_na_spam_and_emit() {
   perf::State st;
-  st.l2_pin.record_on(48ull << 20, 72ull << 20);
-  require(st.l2_pin_summary() == "ON(48.0/72.0MiB)", "expected ON(48.0/72.0MiB), got " + st.l2_pin_summary());
-  require(st.format_warnings().empty(), "active l2_pin must not warn");
+  st.record_graph_off(perf::k_off_single_step);
+  st.finalize_pdl(89);
+  const std::string minimal = st.format_summary({
+      .streamed_blocks = 0,
+      .total_blocks = 24,
+      .cc = 89,
+      .enc_ms = 10.0,
+      .dit_ms = 350.0,
+      .vae_ms = 190.0,
+      .total_ms = 1370.0,
+      .load_ms = 820.0,
+      .peak_vram_bytes = std::size_t(6) << 30,
+  });
+  require(!contains(minimal, "N/A"), "minimal upscaler summary must contain zero N/A spam: " + minimal);
+  require(!contains(minimal, "l2_pin"), "dead l2_pin must never appear: " + minimal);
+  require(contains(minimal, "load=0.82s"), "load_ms >= 5ms must emit load=: " + minimal);
+  require(contains(minimal, "enc=0.01s dit=0.35s vae=0.19s total=1.37s"), "timings mismatch: " + minimal);
+  require(contains(minimal, "peak_vram=6.00GiB"), "peak_vram mismatch: " + minimal);
 
   st.reset();
-  st.l2_pin.record_on((9ull << 19), 6ull << 20);
-  require(st.l2_pin_summary() == "ON(4.5/6.0MiB)", "expected fractional ON(4.5/6.0MiB), got " + st.l2_pin_summary());
-
-  for (const char* expected_off : {"unsupported", "small_l2", "not_applicable", "user"}) {
-    st.reset();
-    st.l2_pin.record_off(expected_off);
-    require(st.l2_pin_summary() == std::string("OFF(") + expected_off + ")",
-            "l2_pin expected off summary mismatch: " + st.l2_pin_summary());
-    require(st.format_warnings().empty(),
-            std::string("l2_pin=OFF(") + expected_off + ") must not warn, got " + st.format_warnings());
-  }
-
-  for (const char* unexpected_off : {"not_enabled", "set_limit_failed"}) {
-    st.reset();
-    st.l2_pin.record_off(unexpected_off);
-    const std::string want = std::string("l2_pin=OFF(") + unexpected_off + ")";
-    require(st.l2_pin_summary() == std::string("OFF(") + unexpected_off + ")",
-            "l2_pin unexpected off summary mismatch: " + st.l2_pin_summary());
-    require(contains(st.format_warnings(), want),
-            "expected warning '" + want + "', got '" + st.format_warnings() + "'");
-  }
-
-  st.reset();
-  st.l2_pin.record_off("not_enabled");
-  st.l2_pin.record_on(32ull << 20, 96ull << 20);
-  require(st.l2_pin_summary() == "ON(32.0/96.0MiB)", "recorded l2_pin must take precedence over prior off");
-  require(st.format_warnings().empty(), "active l2_pin must suppress l2_pin=OFF warning");
-}
-
-void test_full_summary_and_combined_warnings() {
-  perf::State st;
-  st.qkv_chunk.hit(false, "rows<=32k", false);
-  st.quant_norm.hit(true);
-  st.attn_gate.hit(true);
-  st.swiglu_quant.hit(true);
-  st.mlp_gate.hit(true);
-  st.cuda_graph.record_capture(412);
-  for (int i = 0; i < 5; ++i) st.cuda_graph.record_replay(412);
+  st.record_fusion("qkv_chunk", false, perf::OffReason{"rows<=32k", false});
+  st.record_fusion("quant_norm", true);
+  st.record_fusion("attn_gate", true);
+  st.record_fusion("swiglu_quant", true);
+  st.record_fusion("mlp_gate", true);
+  st.record_graph_capture(412);
+  for (int i = 0; i < 4; ++i) st.record_graph_replay(412);
   st.pdl.record_launch(250);
-  st.l2_pin.record_on(48ull << 20, 72ull << 20);
-  st.set_vram_plan("resident=50/50");
-
-  const std::string line = st.format_summary(0, 50, 1420.0, 850.0, 210.0, 2550.0);
-  const std::string expected =
-      "[tela:perf] qkv_chunk=OFF(rows<=32k) quant_norm=ON attn_gate=ON swiglu_quant=ON mlp_gate=ON "
-      "cuda_graph=ON(nodes=412,replays=5) pdl=ON(launches=250) l2_pin=ON(48.0/72.0MiB) ref_cache=OFF "
-      "text_evictions=0 heap_parks=0 streamed_blocks=0/50 overlap_encode=OFF "
-      "enc=1.42s dit=0.85s vae=0.21s total=2.55s vram_plan=resident=50/50";
-  require(line == expected, "summary line mismatch:\n  got:  " + line + "\n  want: " + expected);
+  st.set_field("vram_plan", "resident=50/50");
+  {
+    tela::gpu::DutyScope duty(70);
+    const std::string line = st.format_summary({
+        .streamed_blocks = 0,
+        .total_blocks = 50,
+        .cc = 120,
+        .enc_ms = 1420.0,
+        .dit_ms = 850.0,
+        .vae_ms = 210.0,
+        .total_ms = 2550.0,
+    });
+    const std::string expected =
+        "[tela:perf] qkv_chunk=OFF(rows<=32k) quant_norm=ON attn_gate=ON swiglu_quant=ON mlp_gate=ON "
+        "cuda_graph=ON(nodes=412,replays=5) pdl=ON(launches=250) streamed_blocks=0/50 gpu_limit=70% "
+        "enc=1.42s dit=0.85s vae=0.21s total=2.55s vram_plan=resident=50/50";
+    require(line == expected, "summary line mismatch:\n  got:  " + line + "\n  want: " + expected);
+  }
   require(st.format_warnings().empty(), "healthy summary must emit zero warnings");
 
-  st.reset();
-  st.cuda_graph.record_off("spark_reblock");
-  st.pdl.record_off("not_enabled");
-  st.l2_pin.record_off("not_enabled");
-  st.text_evictions.store(1);
-  st.record_heap_park("dwd_vram");
-  const std::string warns = st.format_warnings();
-  require(contains(warns, "cuda_graph=OFF(spark_reblock)"), "missing cuda_graph warning: " + warns);
-  require(contains(warns, "pdl=OFF(not_enabled)"), "missing pdl warning: " + warns);
-  require(contains(warns, "l2_pin=OFF(not_enabled)"), "missing l2_pin warning: " + warns);
-  require(contains(warns, "text_evictions=1"), "missing text_evictions warning: " + warns);
-  require(contains(warns, "heap_parks=1 (dwd_vram)"), "missing heap_parks warning: " + warns);
+  std::vector<std::string> emitted;
+  {
+    tela::ScopedLogSink sink([&](tela::LogLevel level, std::string_view, std::string_view msg) {
+      if (level == tela::LogLevel::notice) emitted.emplace_back(msg);
+    });
+    st.reset();
+    st.record_graph_off(perf::k_off_streamed_blocks);
+    st.record_text_eviction();
+    st.record_heap_park("dwd_vram");
+    st.emit({.streamed_blocks = 2, .total_blocks = 50, .cc = 89, .enc_ms = 100.0, .dit_ms = 200.0, .vae_ms = 50.0,
+             .total_ms = 350.0});
+  }
+  require(emitted.size() == 2, "emit with warnings must produce 2 notice lines");
+  require(contains(emitted[0], "[tela:perf] ") && contains(emitted[0], "pdl=OFF(sm<90)"),
+          "emit must auto-finalize pdl for cc<90: " + emitted[0]);
+  require(contains(emitted[1], "[tela:perf:warn] ") && contains(emitted[1], "cuda_graph=OFF(streamed_blocks)") &&
+              contains(emitted[1], "text_evictions=1") && contains(emitted[1], "heap_parks=1 (dwd_vram)"),
+          "emit warning line mismatch: " + emitted[1]);
 }
 
 }
 
 int main() {
   test_reset_and_defaults();
+  test_run_scope_isolation_and_unwind();
   test_cuda_graph_formatting_and_warnings();
-  test_pdl_formatting_and_warnings();
-  test_l2_pin_formatting_and_warnings();
-  test_full_summary_and_combined_warnings();
+  test_pdl_formatting_and_finalize();
+  test_summary_no_na_spam_and_emit();
   return 0;
 }
