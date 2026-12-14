@@ -30,6 +30,17 @@ Override version or prefix with `TELA_VERSION` (default `latest`) and `TELA_INST
 2. `$COMFYUI_MODELS` is an optional read-only fallback. When unset, `tela` auto-discovers `~/ComfyUI/models` (and `%USERPROFILE%\Documents\ComfyUI\models` on Windows). Set `COMFYUI_MODELS` to a `models/` directory, a ComfyUI root (`~/ComfyUI`), or a Windows Portable root (`D:\ComfyUI_windows_portable`), or set `COMFYUI_MODELS=off` to disable fallback.
 3. Passing `--models <dir>` enforces strict single-root isolation with no ComfyUI fallback.
 4. Explicit paths (`/abs/file.safetensors`, `./local.safetensors`, `../file.safetensors`, `C:\file.safetensors`) bypass root search and load directly with zero fallback. Bare filenames (`--checkpoint foo.safetensors`, `--lora bar.safetensors`, `--refmod hero`) search the active roots in order and log the winning path and source.
+5. **Direct HuggingFace & Civitai URLs:** Any model flag (`--checkpoint`, `--lora`, `--upscaler`, `--video-vae`, `--text-encoder`, `--refmod`, `--controlnet`, `--dial`, etc.) accepts a direct `https://huggingface.co/...`, `hf://<owner>/<repo>[@<rev>]/<path>`, or `https://civitai.com/models/<id>[?modelVersionId=<vid>]` (`civitai.red` and `/api/download/models/<vid>` also work) URL. `tela` downloads it once into `<models>/<folder>/<filename>` (resumable `.part` + atomic rename, SHA256-verified on Civitai) and reuses the local cache on every subsequent run:
+
+```bash
+tela render \
+  --checkpoint https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --lora hf://sfumato-ai/AnyFlow2-H3-safetensors/anyflow2_h3_ref2va_33b_4step_bf16.safetensors:1.0:fold \
+  --lora https://civitai.com/models/2890588:0.7 \
+  --prompt "..." -o out.mp4
+```
+
+Set `HF_TOKEN` (or `HUGGING_FACE_HUB_TOKEN`) for gated HuggingFace repos, `CIVITAI_TOKEN` for gated Civitai models, and pass `--offline` (or `TELA_OFFLINE=1`) to forbid remote downloads while still resolving already-cached URLs. `tela serve` never triggers outbound downloads on HTTP requests.
 
 ```text
 ~/.tela/models/

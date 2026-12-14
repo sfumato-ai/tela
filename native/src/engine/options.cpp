@@ -40,8 +40,7 @@ void apply_lora(Options& opts, std::string_view key, std::string_view value, boo
     has_loras = true;
     return;
   }
-  const std::size_t sep = value.find_last_of("/\\");
-  const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;
+  const std::size_t base_start = parse::path_modifier_start(value);
   const std::vector<std::string_view> tail = split(value.substr(base_start), ':');
   if (tail[0].empty() || tail.size() > 3) fail(key, value, "wanted file[:strength[:fold|branch|ref]]");
   const std::string_view path_sv = value.substr(0, base_start + tail[0].size());
@@ -596,9 +595,7 @@ UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value) {
 }
 
 ControlSpec parse_control_spec(std::string_view key, std::string_view value) {
-  const std::size_t sep = value.find_last_of("/\\");
-  std::size_t base_begin = (sep == std::string_view::npos) ? 0 : sep + 1;
-  if (base_begin == 0 && parse::has_drive_prefix(value)) base_begin = 2;
+  const std::size_t base_begin = parse::path_modifier_start(value, true);
   const std::vector<std::string_view> tail = split(value.substr(base_begin), ':');
   if (tail.empty() || tail[0].empty() || tail.size() > 4) fail(key, value, "wanted file[:strength[:start[:end]]]");
   ControlSpec spec{.path = parse::path_from_utf8(value.substr(0, base_begin + tail[0].size()))};

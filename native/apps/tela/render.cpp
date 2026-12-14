@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "core/fetch.h"
 #include "core/log.h"
 #include "core/safetensors.h"
 #include "engine/media.h"
@@ -270,6 +271,8 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       catch (const std::exception& e) { usage(e.what()); }
     } else if (norm == "dry-run" || norm == "explain") {
       cli.dry_run = eq ? parse::toggle(key, *eq) : true;
+    } else if (norm == "offline") {
+      fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
     } else if (norm == "cfg" || norm == "size" || norm == "seed" || norm == "width" || norm == "height" ||
                norm == "frames" || norm == "seconds" || norm == "crf" || norm == "pix-fmt" || norm == "model") {
       try {
@@ -388,6 +391,7 @@ struct ProbedCliTarget {
 };
 
 ProbedCliTarget probe_cli_target(const std::vector<std::string>& options) {
+  const fetch::ScopedOffline no_fetch;
   ProbedCliTarget out;
   std::vector<std::string_view> views;
   views.reserve(options.size());
@@ -423,6 +427,7 @@ ProbedCliTarget probe_cli_target(const std::vector<std::string>& options) {
 }
 
 void run_dry_run(const RenderCli& cli) {
+  const fetch::ScopedOffline no_fetch;
   const ProbedCliTarget target = probe_cli_target(cli.spec.options);
   const bool need_prompt = target.probed ? target.probed->spec.requires_prompt : !target.standalone_upscaler;
 

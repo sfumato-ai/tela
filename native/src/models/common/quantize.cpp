@@ -679,10 +679,7 @@ std::filesystem::path resolve_vae_asset(const std::filesystem::path& explicit_va
                                         std::span<const parse::ModelRoot> roots, std::string_view log_tag,
                                         std::span<const std::string_view> preferred, std::string_view primary_a,
                                         std::string_view primary_b, std::string_view fallback_a, bool emit_log) {
-  if (!explicit_vae.empty()) {
-    if (!parse::is_bare_filename(explicit_vae)) return explicit_vae;
-    return parse::resolve_model(explicit_vae, "vae", roots, log_tag, true, emit_log);
-  }
+  if (!explicit_vae.empty()) return parse::resolve_model(explicit_vae, "vae", roots, log_tag, true, emit_log);
   const std::vector<parse::ModelRoot> search = vae_search_roots(roots, checkpoint);
   static constexpr std::string_view k_folders[] = {"vae", "."};
   const std::filesystem::path found = find_matching_safetensors(search, k_folders, preferred, primary_a, primary_b);

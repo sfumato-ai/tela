@@ -119,6 +119,7 @@ set(_tela_os_sources
 add_library(tela_core STATIC
   src/core/arena.cpp
   src/core/check.cpp
+  src/core/fetch.cpp
   src/core/heap.cpp
   src/core/log.cpp
   ${_tela_os_sources}
@@ -583,6 +584,7 @@ if(TELA_TESTS)
   tela_add_test(cpu concurrency tests/cpu/concurrency.cpp tela_cli_support)
   tela_add_test(cpu core_arena tests/cpu/core_arena.cpp tela_core)
   tela_add_test(cpu core_duty tests/cpu/core_duty.cpp tela_core)
+  tela_add_test(cpu core_fetch tests/cpu/core_fetch.cpp tela_core)
   tela_add_test(cpu core_oom_report tests/cpu/core_oom_report.cpp tela_core)
   tela_add_test(cpu core_os tests/cpu/core_os.cpp tela_core)
   add_test(NAME os_cgroup_mem_info COMMAND test_core_os --cgroup-only)

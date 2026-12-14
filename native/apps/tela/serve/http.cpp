@@ -1,5 +1,6 @@
 #include "serve/internal.h"
 
+#include "core/fetch.h"
 #include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
@@ -111,6 +112,7 @@ void relay_progress(void* raw, const tela_progress_event* ev) {
 }
 
 RenderResult execute_render(ServerState& st, const RenderSpec& job, const ProgressFn& on_progress) {
+  const fetch::ScopedOffline no_remote_fetch;
   const auto t0 = Clock::now();
   if (output_needs_ffmpeg(parse::path_from_utf8(job.out)))
     engine::require_media_tool("ffmpeg", "the served output " + job.out);
@@ -413,6 +415,7 @@ ServeConfig parse_serve_args(const std::vector<std::string>& args) {
     else if (key == "log-format") { cfg.log_format = ascii_lower(cur.need(key, eq)); if (cfg.log_format != "text" && cfg.log_format != "json") usage("--log-format must be text or json"); }
     else if (key == "allow-local-paths") cfg.allow_local_paths = eq ? parse::toggle(key, *eq) : true;
     else if (key == "allow-legacy-render") cfg.allow_legacy_render = eq ? parse::toggle(key, *eq) : true;
+    else if (key == "offline") fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
     else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, has_crf)) push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
   cfg.api_key = auth::resolve_key(has_api_key, raw_api_key, has_api_key_file, api_key_file, os::env_var("TELA_API_KEY"));

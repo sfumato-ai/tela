@@ -62,9 +62,11 @@ Universal `tela render` flags:
 | `-o <path>` / `--name <tmpl>` / `--seed <N\|-1>` | Output file or folder (auto-created; omit `-o` for `~/tela-output/`); `--seed` defaults to `0` (`-1` or `random` picks a random 32-bit seed) |
 | `--metadata <embed\|sidecar\|none>` / `--from <file>` | Control replayable `RenderSpec` metadata (`embed` default inside PNG/MP4/safetensors, `sidecar` `<out>.json`, or `none` for clean uploads); `--from <file>` recreates a render 1:1 with any explicit CLI flags overriding loaded fields |
 
-## Model roots (zero symlinks)
+## Model roots & direct URL downloads
 
-`tela` never auto-downloads weights. Bare filenames resolve in order:
+Pass bare filenames, explicit paths, or direct HuggingFace (`https://huggingface.co/...`, `hf://<owner>/<repo>[@<rev>]/<path>`) and Civitai (`https://civitai.com/models/<id>[?modelVersionId=<vid>]`, `/api/download/models/<vid>`, `civitai.red`) URLs to any model flag (`--checkpoint`, `--lora`, `--upscaler`, `--video-vae`, `--text-encoder`, `--refmod`, `--controlnet`). URLs download once into `<models>/<folder>/<filename>` and hit the local cache thereafter; pass `--offline` or `TELA_OFFLINE=1` to forbid remote downloads (and `tela serve` never downloads on HTTP requests).
+
+Bare filenames resolve in order:
 
 1. `--models <dir>` — strict single-root override (disables fallback).
 2. `$TELA_MODELS` (default `~/.tela/models`) — primary root and the only write target (`tela refmod` writes to `refmods/`).
@@ -94,4 +96,4 @@ Environment variables (CLI flags always override env):
 
 - `TELA_MODELS` (`~/.tela/models`), `COMFYUI_MODELS` (`~/ComfyUI/models`, `off` disables), `TELA_CACHE` (`~/.cache/tela`)
 - `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME` (`%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%`), `TELA_OVERWRITE` (`0`)
-- `TELA_CRF` (`16`, `libx264` `0..51`), `TELA_VRAM_BUDGET` (`auto`), `TELA_RAM_BUDGET` (`auto`), `TELA_SPILL_DIR`, `TELA_GPU_LIMIT` (`100`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto`), `TELA_API_KEY` (optional `tela serve` auth key), `NO_COLOR`
+- `TELA_CRF` (`16`, `libx264` `0..51`), `TELA_VRAM_BUDGET` (`auto`), `TELA_RAM_BUDGET` (`auto`), `TELA_SPILL_DIR`, `TELA_GPU_LIMIT` (`100`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto`), `TELA_API_KEY` (optional `tela serve` auth key), `TELA_OFFLINE` (`0`, disable URL downloads), `HF_TOKEN` / `CIVITAI_TOKEN` (optional gated URL auth), `NO_COLOR`

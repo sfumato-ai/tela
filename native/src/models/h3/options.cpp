@@ -330,8 +330,7 @@ void apply_ref_lora(Options& options, std::string_view key, std::string_view val
     options.codec_opsd.lora.clear();
     return;
   }
-  const std::size_t sep = value.find_last_of("/\\");
-  const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;
+  const std::size_t base_start = parse::path_modifier_start(value);
   const std::vector<std::string_view> tail = split(value.substr(base_start), ':');
   if (tail[0].empty() || tail.size() != 3 || ascii_lower(tail[2]) != "ref")
     fail(key, value, "wanted file[:strength[:fold|branch|ref]]");

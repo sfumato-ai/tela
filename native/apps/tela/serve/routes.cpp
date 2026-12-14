@@ -1,5 +1,6 @@
 #include "serve/internal.h"
 
+#include "core/fetch.h"
 #include "engine/pipeline.h"
 #include "serve/auth.h"
 
@@ -665,6 +666,7 @@ std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s
 
 template <class Fn>
 void dispatch_guarded(serve_detail::ServerCore& s, const httplib::Request& req, httplib::Response& res, Fn&& fn) {
+  const fetch::ScopedOffline no_fetch;
   const auto t0 = Clock::now();
   s.requests_total.fetch_add(1, std::memory_order_relaxed);
   apply_cors(s, res);

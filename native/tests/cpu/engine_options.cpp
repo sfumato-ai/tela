@@ -148,6 +148,48 @@ void run() {
       "lora=a.safetensors:0.8:branch",
   });
   require(univ.checkpoint == "model.safetensors" && univ.steps == 20, "checkpoint and steps");
+
+  {
+    const engine::Options url_loras = parse_eng({
+        "lora=https://huggingface.co/org/repo/resolve/main/foo.safetensors:0.7:branch",
+        "lora=hf://org/repo/bar.safetensors:0.6",
+        "lora=https://civitai.com/models/2890588?modelVersionId=12345:0.5",
+        "lora=https://civitai.com/models/2890588/:0.4",
+    });
+    require(url_loras.loras.size() == 4, "4 URL LoRAs parsed");
+    require(parse::utf8_from_path(url_loras.loras[0].path) ==
+                "https://huggingface.co/org/repo/resolve/main/foo.safetensors" &&
+                std::fabs(url_loras.loras[0].strength - 0.7f) < 1e-5f &&
+                url_loras.loras[0].apply == lora::Apply::branch,
+            "HF URL LoRA with strength and branch");
+    require(parse::utf8_from_path(url_loras.loras[1].path) == "hf://org/repo/bar.safetensors" &&
+                std::fabs(url_loras.loras[1].strength - 0.6f) < 1e-5f,
+            "hf:// URL LoRA with strength");
+    require(parse::utf8_from_path(url_loras.loras[2].path) ==
+                "https://civitai.com/models/2890588?modelVersionId=12345" &&
+                std::fabs(url_loras.loras[2].strength - 0.5f) < 1e-5f,
+            "Civitai URL LoRA with query and strength");
+    require(parse::utf8_from_path(url_loras.loras[3].path) == "https://civitai.com/models/2890588/" &&
+                std::fabs(url_loras.loras[3].strength - 0.4f) < 1e-5f,
+            "Civitai URL LoRA with trailing slash and strength");
+
+    const engine::UpscalerSpec url_up = engine::parse_upscaler_spec(
+        "upscaler",
+        "https://huggingface.co/org/repo/resolve/main/up.safetensors:x2:vae=hf://org/repo/vae.safetensors");
+    require(parse::utf8_from_path(url_up.checkpoint) == "https://huggingface.co/org/repo/resolve/main/up.safetensors" &&
+                url_up.scale.has_value() && std::fabs(*url_up.scale - 2.0f) < 1e-5f &&
+                parse::utf8_from_path(url_up.vae) == "hf://org/repo/vae.safetensors",
+            "Upscaler URL with :x2 and :vae=hf://");
+
+    TempFiles up_tmp("url_upscaler_resolve");
+    const fs::path cached_up = up_tmp.dir / "diffusion_models" / "up.safetensors";
+    fs::create_directories(cached_up.parent_path());
+    write_h3_stub(cached_up, false);
+    const std::vector<parse::ModelRoot> up_roots = {{up_tmp.dir, "explicit"}};
+    const fetch::ScopedOffline offline(true);
+    const fs::path resolved_up = engine::resolve_upscaler_path(url_up.checkpoint, up_roots, false);
+    require(resolved_up == cached_up, "resolve_upscaler_path routes HF URL through resolve_model");
+  }
   require(std::fabs(univ.cfg_scale - 0.5f) < 1e-6f && univ.has_explicit_cfg, "cfg=0.5 is NOT clamped");
   require(std::fabs(parse_eng({"cfg=1.0"}).cfg_scale - 1.0f) < 1e-6f, "cfg=1.0 is NOT clamped");
   require(univ.prompt_neg == "blurry" && univ.sampler_name == "flowmatch" && univ.has_explicit_sampler,
