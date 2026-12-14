@@ -43,6 +43,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run perf_lint --strict
         run: python3 scripts/perf_lint.py --strict
+      - name: Run perf_lint self-test (dit regex, note-shadowing, raw-log, fail-closed)
+        run: python3 scripts/test_perf_lint.py
       - name: Run style_scan --strict
         run: python3 scripts/style_scan.py . --include-tests --strict
       - name: Run style_scan self-test (empty scan surface fails closed)

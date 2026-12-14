@@ -473,8 +473,17 @@ void emit_summary(const model::Model& model, const tela_inputs& in, RenderState&
                           .total_s = total_ms / 1000.0, .dit_s = dit_ms / 1000.0, .frames = frames};
   if (!in.request) line.encode_s = out.encode_ms / 1000.0, line.decode_s = out.decode_ms / 1000.0, line.vae = decoded.vae_label;
   notice(engine::render_line(line));
-  perf::state().emit(model::block_count - model.resident_blocks, model::block_count,
-                     in.request ? 0.0 : out.encode_ms, dit_ms, in.request ? 0.0 : out.decode_ms, total_ms);
+  perf::state().emit({
+      .streamed_blocks = model::block_count - model.resident_blocks,
+      .total_blocks = model::block_count,
+      .cc = model.profile.facts.cc,
+      .enc_ms = in.request ? 0.0 : out.encode_ms,
+      .dit_ms = dit_ms,
+      .vae_ms = in.request ? 0.0 : out.decode_ms,
+      .total_ms = total_ms,
+      .load_ms = out.restore_ms,
+      .peak_vram_bytes = out.peak_bytes,
+  });
 }
 
 class H3Pipeline final : public engine::Pipeline {
@@ -619,6 +628,7 @@ class H3Pipeline final : public engine::Pipeline {
         engine::Codecs& codecs = ensure_codecs(stream);
         stop_text_prefault();
         models::h3::run_conditioning_and_pack(options_, model_, codecs, cache_, stream, s, out);
+        s.dit_peak_bytes = std::max(s.dit_peak_bytes, engine::current_vram_used_bytes(options_.device));
       }
     }
 
@@ -655,7 +665,7 @@ class H3Pipeline final : public engine::Pipeline {
     engine::Decoded decoded;
     if (!in.request && !skip_decode) decoded = decode_outputs(s, dit_result, stream, out);
 
-    out.peak_bytes = std::max(s.dit_peak_bytes, mapped_vram_bytes(model_));
+    out.peak_bytes = std::max({s.dit_peak_bytes, mapped_vram_bytes(model_), engine::current_vram_used_bytes(options_.device)});
     if (!options_.is_oneshot && model_.profile.residency == gpu::Residency::park) park_heaps(model_, stream);
 
     out.frames = std::move(decoded.frames), out.frame_count = decoded.frame_count;
@@ -967,7 +977,7 @@ class H3Pipeline final : public engine::Pipeline {
       hessian_cap->finalize();
       log("hessian", std::format("finalized Hessians in {}", options_.capture_hessians.string()));
     }
-    s.dit_peak_bytes = std::max(s.dit_peak_bytes, mapped_vram_bytes(model_));
+    s.dit_peak_bytes = std::max({s.dit_peak_bytes, mapped_vram_bytes(model_), engine::current_vram_used_bytes(options_.device)});
     return dit_res;
   }
 
@@ -1007,6 +1017,7 @@ class H3Pipeline final : public engine::Pipeline {
       decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode,
                               s.eff_pack.audio_window, s.eff_pack.is_lock_video);
     }
+    s.dit_peak_bytes = std::max(s.dit_peak_bytes, engine::current_vram_used_bytes(options_.device));
     if (!s.eff_pack.is_lock_video) models::h3::composite_canvas(s.canvas, options_.mask, decoded);
     out.decode_ms = since_ms(mark);
     if (s.relay.fn) {

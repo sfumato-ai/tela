@@ -685,7 +685,7 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, const std::uint8_t
               detail_bits,
               stream,
           };
-          const model::GraphCaptureResult cap = model::capture_or_replay(graph_cache_, gkey, stream, exec_frame);
+          const model::GraphCaptureResult cap = model::capture_or_replay(graph_cache_, gkey, stream, exec_frame, false);
           if (cap.status == model::GraphReplay::fallback) {
             const std::string reason = std::string("OFF(") + (cap.error ? cap.error : "capture_failed") + ")";
             perf::state().note("flash_vae_graph", reason.c_str());

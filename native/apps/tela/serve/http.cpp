@@ -185,8 +185,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   const auto io0 = Clock::now();
   write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps),
                      {}, dub_source_video(eff));
-  double dit_ms = 0.0;
-  for (int i = 0; i < out.steps; ++i) dit_ms += out.step_ms[i];
+  const double dit_ms = out.sample_ms;
   return RenderResult{job.out, since_ms(t0), dit_ms, out.encode_ms, out.pack_ms, out.restore_ms, out.sample_ms,
                       out.decode_ms, since_ms(io0), out.is_cache_hit != 0, out.frame_count, out.width, out.height,
                       out.audio_samples, out.audio_rate};

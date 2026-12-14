@@ -210,13 +210,11 @@ void test_perf_notes_uaf() {
   std::vector<std::string> churn(32, std::string(72, 'Z'));
   tela::perf::state().note(nullptr, nullptr);
   {
-    std::lock_guard<std::mutex> lk(tela::perf::state().notes_mu);
-    const auto it = tela::perf::state().notes.find(expected_tag);
-    require(it != tela::perf::state().notes.end(), "perf::State::notes preserved owned key after tag freed");
-    require(it->second.first == 2, "perf::State::notes counted repeated note");
-    require(it->second.second == expected_reason, "perf::State::notes preserved owned reason after reason freed");
-    const auto unk = tela::perf::state().notes.find("unknown");
-    require(unk != tela::perf::state().notes.end() && unk->second.first == 1 && unk->second.second.empty(),
+    const tela::perf::Snapshot snap = tela::perf::state().snapshot();
+    require(snap.note_count(expected_tag) == 2, "perf::State::notes preserved owned key and counted repeated note");
+    require(snap.note_reason(expected_tag) == expected_reason,
+            "perf::State::notes preserved owned reason after reason freed");
+    require(snap.note_count("unknown") == 1 && snap.note_reason("unknown").empty(),
             "perf::State::note(nullptr, nullptr) recorded under unknown with empty reason");
   }
   (void)churn;

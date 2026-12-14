@@ -207,11 +207,18 @@ void test_dit_graph_streaming_and_lora() {
     CUDA_CHECK(cudaMemcpyAsync(eager_s1.data(), d_v.at(0), eager_s1.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, st.get()));
     CUDA_CHECK(cudaStreamSynchronize(st.get()));
 
+    perf::state().reset();
     dit.evaluate_step(0, reinterpret_cast<const float*>(d_z.at(0)), reinterpret_cast<__nv_bfloat16*>(d_v.at(0)),
                       plan::CudaGraph::auto_, st.get());
     dit.evaluate_step(1, reinterpret_cast<const float*>(d_z.at(0)), reinterpret_cast<__nv_bfloat16*>(d_v.at(0)),
                       plan::CudaGraph::auto_, st.get());
     require(dit.graph_cache_size() == 1, "graph captured on step 1");
+    {
+      const std::string cg = perf::state().cuda_graph_summary();
+      require(cg.rfind("ON(", 0) == 0 && cg.find(",replays=1)") != std::string::npos,
+              "2-step Ideogram4 capture must report ON(nodes=...,replays=1), got " + cg);
+      require(!perf::state().snapshot().fusion("qkv_chunk").seen, "Ideogram4 must not emit bogus qkv_chunk fusion");
+    }
     std::vector<__nv_bfloat16> graph_s1(z_h.size());
     CUDA_CHECK(cudaMemcpyAsync(graph_s1.data(), d_v.at(0), graph_s1.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, st.get()));
     CUDA_CHECK(cudaStreamSynchronize(st.get()));
@@ -231,8 +238,9 @@ void test_dit_graph_streaming_and_lora() {
     require(cosine_bf16(eager_s1, stream_s1) > 0.99999, "streaming matches resident");
 
     perf::state().reset();
-    dit.free_vram(st.get());
-    require(perf::state().heap_parks.load() == 1, "free_vram parks DiT heap once");
+    require(dit.free_vram(st.get()), "free_vram parks DiT heap once");
+    require(!dit.free_vram(st.get()), "second free_vram is a no-op");
+    require(perf::state().snapshot().heap_parks == 0, "standalone free_vram does not mutate heap_parks");
     require(dit.host_shadow_bytes() > 0, "free_vram retains host shadow for warm restore");
     dit.prepare_conditioning(cond, st.get());
     dit.prepare_timesteps(ts, st.get());
@@ -247,7 +255,7 @@ void test_dit_graph_streaming_and_lora() {
     dit.release_vram();
     require(dit.vram_mapped_bytes() == 0, "release_vram leaves 0 mapped bytes");
     require(dit.host_shadow_bytes() == 0, "release_vram drops host shadow without parking");
-    require(perf::state().heap_parks.load() == 0, "release_vram performs 0 heap parks");
+    require(perf::state().snapshot().heap_parks == 0, "release_vram performs 0 heap parks");
   }
 
   {
@@ -259,7 +267,7 @@ void test_dit_graph_streaming_and_lora() {
       require(dit_rel.vram_mapped_bytes() > 0, "loaded DiT maps VRAM");
       perf::state().reset();
       dit_rel.release_vram();
-      require(perf::state().heap_parks.load() == 0, "direct release_vram performs 0 heap parks");
+      require(perf::state().snapshot().heap_parks == 0, "direct release_vram performs 0 heap parks");
       require(dit_rel.host_shadow_bytes() == 0, "direct release_vram leaves 0 host shadow bytes");
       require(dit_rel.vram_mapped_bytes() == 0, "direct release_vram leaves 0 mapped bytes");
     }
@@ -268,7 +276,7 @@ void test_dit_graph_streaming_and_lora() {
       require(pipe != nullptr, "ideogram4 family creates pipeline");
       perf::state().reset();
       pipe->release_vram(st.get());
-      require(perf::state().heap_parks.load() == 0, "Ideogram4Pipeline::release_vram performs 0 heap parks");
+      require(perf::state().snapshot().heap_parks == 0, "Ideogram4Pipeline::release_vram performs 0 heap parks");
       require(pipe->vram_mapped_bytes() == 0, "Ideogram4Pipeline::release_vram leaves 0 mapped bytes");
     }
     CUDA_CHECK(cudaStreamSynchronize(st.get()));

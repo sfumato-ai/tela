@@ -161,7 +161,7 @@ int main() {
       require(pipe != nullptr, std::string("family ") + f.name + " creates pipeline");
       pipe->release_vram(nullptr);
       require(pipe->vram_mapped_bytes() == 0, std::string("family ") + f.name + " release_vram leaves 0 mapped bytes");
-      require(perf::state().heap_parks.load() == 0,
+      require(perf::state().snapshot().heap_parks == 0,
               std::string("family ") + f.name + " release_vram performs 0 heap parks");
     }
   });

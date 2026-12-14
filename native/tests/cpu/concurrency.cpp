@@ -250,49 +250,42 @@ void test_perf_and_log_stress() {
   run_parallel(k_threads, [&](int t) {
     for (int i = 0; i < k_iters; ++i) {
       auto& st = perf::state();
-      st.qkv_chunk.hit((i & 1) == 0, "rows<=32k", false);
-      st.quant_norm.hit(true);
-      st.attn_gate.hit((t & 1) == 0, "gate_off", (i & 3) == 0);
-      st.swiglu_quant.hit(false, "fallback", true);
-      st.mlp_gate.hit(true);
-      st.cuda_graph.record_capture(128);
-      st.cuda_graph.record_replay(128);
-      if ((i & 7) == 0) st.cuda_graph.record_off("partial_reason", false);
+      st.record_fusion("qkv_chunk", (i & 1) == 0, perf::OffReason{"rows<=32k", false});
+      st.record_fusion("quant_norm", true);
+      st.record_fusion("attn_gate", (t & 1) == 0, perf::OffReason{"gate_off", (i & 3) == 0});
+      st.record_fusion("swiglu_quant", false, perf::k_off_fallback);
+      st.record_fusion("mlp_gate", true);
+      st.record_graph_capture(128);
+      st.record_graph_replay(128);
+      if ((i & 7) == 0) st.record_graph_off(perf::OffReason{"partial_reason", false});
       st.pdl.record_launch();
-      if ((i & 7) == 0) st.pdl.record_off("sm<90");
-      st.l2_pin.record_on(32ull << 20, 72ull << 20);
-      if ((i & 7) == 0) st.l2_pin.record_off("small_l2");
+      if ((i & 7) == 0) st.finalize_pdl(89);
       st.record_heap_park("vram_cap");
-      st.text_evictions.fetch_add(1, std::memory_order_relaxed);
-      st.overlap_encode.store((t & 1) == 0, std::memory_order_release);
-      st.gpu_limit.store(50 + (t % 50), std::memory_order_release);
-      st.set_ref_cache({.active = true, .steps = "1..4", .ref_pct = 25 + (t % 50)});
+      st.record_text_eviction();
+      st.set_field("overlap_encode", (t & 1) == 0 ? "ON" : "OFF");
+      st.set_field("ref_cache", "ON(steps=1..4,ref=" + std::to_string(25 + (t % 50)) + "%)");
       const std::string dyn_tag = "tag_" + std::to_string(t % 4);
       st.note(dyn_tag.c_str(), "tsan_stress");
       (void)st.cuda_graph_summary();
       (void)st.pdl_summary();
-      (void)st.l2_pin_summary();
-      (void)st.ref_cache_summary();
     }
   });
 
-  const auto& st = perf::state();
-  require(st.heap_parks.load() == k_threads * k_iters, "perf heap_parks exact total");
-  require(st.text_evictions.load() == k_threads * k_iters, "perf text_evictions exact total");
-  require(st.cuda_graph.captures.load() == k_threads * k_iters, "perf cuda_graph captures exact total");
-  require(st.cuda_graph.replays.load() == k_threads * k_iters, "perf cuda_graph replays exact total");
-  require(st.cuda_graph.nodes.load() == 128, "perf cuda_graph nodes preserved");
-  require(st.pdl.launches.load() == std::size_t(k_threads * k_iters), "perf pdl launches exact total");
-  require(st.l2_pin.pinned_bytes.load() == (32ull << 20), "perf l2_pin pinned_bytes preserved");
-  require(st.heap_park_reason.load() != nullptr && std::string_view(st.heap_park_reason.load()) == "vram_cap",
+  const perf::Snapshot snap = perf::state().snapshot();
+  require(snap.heap_parks == k_threads * k_iters, "perf heap_parks exact total");
+  require(snap.text_evictions == k_threads * k_iters, "perf text_evictions exact total");
+  require(snap.graph.captures == k_threads * k_iters, "perf cuda_graph captures exact total");
+  require(snap.graph.replays == k_threads * k_iters, "perf cuda_graph replays exact total");
+  require(snap.graph.nodes == 128, "perf cuda_graph nodes preserved");
+  require(snap.pdl_launches == std::size_t(k_threads * k_iters), "perf pdl launches exact total");
+  require(snap.heap_park_reason != nullptr && std::string_view(snap.heap_park_reason) == "vram_cap",
           "perf heap_park_reason preserved");
   {
-    std::lock_guard<std::mutex> lk(st.notes_mu);
     std::size_t sum = 0;
     for (int g = 0; g < 4; ++g) {
-      const auto it = st.notes.find("tag_" + std::to_string(g));
-      require(it != st.notes.end() && it->second.first == std::size_t(4 * k_iters), "perf notes bucket count");
-      sum += it->second.first;
+      const std::size_t c = snap.note_count("tag_" + std::to_string(g));
+      require(c == std::size_t(4 * k_iters), "perf notes bucket count");
+      sum += c;
     }
     require(sum == std::size_t(k_threads * k_iters), "perf notes total count");
   }
@@ -304,24 +297,21 @@ void test_perf_and_log_stress() {
       } else if (t == 1 && (i & 3) == 0) {
         (void)perf::state().cuda_graph_summary();
         (void)perf::state().pdl_summary();
-        (void)perf::state().l2_pin_summary();
-        (void)perf::state().ref_cache_summary();
+        (void)perf::state().format_summary({.total_blocks = 50, .cc = 89});
         (void)perf::state().format_warnings();
       } else {
         auto& st = perf::state();
-        st.qkv_chunk.hit((i & 1) == 0, "mixed", true);
+        st.record_fusion("qkv_chunk", (i & 1) == 0, perf::OffReason{"mixed", true});
         if ((i & 1) == 0) {
-          st.cuda_graph.record_capture(64);
-          st.cuda_graph.record_replay(64);
+          st.record_graph_capture(64);
+          st.record_graph_replay(64);
           st.pdl.record_launch();
-          st.l2_pin.record_on(24ull << 20, 72ull << 20);
         } else {
-          st.cuda_graph.record_off((t & 1) == 0 ? "user" : "capture_failed");
-          st.pdl.record_off((t & 1) == 0 ? "sm<90" : "not_enabled");
-          st.l2_pin.record_off((t & 1) == 0 ? "unsupported" : "not_enabled");
+          st.record_graph_off((t & 1) == 0 ? perf::k_off_user : perf::k_off_capture_failed);
+          st.finalize_pdl((t & 1) == 0 ? 89 : 120);
         }
         st.record_heap_park("mixed_park");
-        st.set_ref_cache({.active = (i & 1) == 0, .steps = "0..2", .ref_pct = 40});
+        st.set_field("ref_cache", (i & 1) == 0 ? "ON(steps=0..2,ref=40%)" : "OFF");
         st.note("mixed_note", "reason");
         if ((i & 7) == 0) log("tsan_log", "t=" + std::to_string(t) + " i=" + std::to_string(i));
       }

@@ -134,7 +134,7 @@ class Ideogram4Dit {
             const std::filesystem::path& spill_dir, cudaStream_t stream);
   void set_resident(int resident_blocks, cudaStream_t stream, int ring_slots = 2);
   void rebudget(std::size_t vram_budget_bytes, cudaStream_t stream);
-  void free_vram(cudaStream_t stream);
+  bool free_vram(cudaStream_t stream);
   void release_vram() noexcept;
 
   bool is_loaded() const noexcept { return loaded_; }
@@ -209,7 +209,6 @@ class Ideogram4Dit {
 
   Arena scratch_;
   model::GraphCache<GraphKey, std::monostate, 4, WarmShapeKey, 16> graph_cache_;
-  bool logged_graph_disabled_ = false;
 };
 
 }

@@ -1073,11 +1073,13 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
   }
 
   const std::size_t peak_mib =
-      (keep_bytes + branch_keep + model.arena.capacity() + plan.extra_vram[std::size_t(chosen_idx)] + vram::k_ctx_overhead_bytes) >> 20;
-  perf::state().set_vram_plan(std::format(
-      "resident={}/{},ring={},qkv_chunk={},head_groups={},branch_stream={},peak_mib={}",
-      resident, block_count, k_ring_names[int(model.buffers.ring_mode)], model.buffers.qkv_chunk,
-      model.buffers.head_groups, model.buffers.branch_streamed ? "on" : "off", peak_mib));
+      (keep_bytes + branch_keep + controlnet::mapped_bytes(model) + model.arena.capacity() +
+       plan.extra_vram[std::size_t(chosen_idx)] + vram::k_ctx_overhead_bytes) >> 20;
+  perf::state().set_field(
+      "vram_plan",
+      std::format("resident={}/{},ring={},qkv_chunk={},head_groups={},branch_stream={},peak_mib={}",
+                  resident, block_count, k_ring_names[int(model.buffers.ring_mode)], model.buffers.qkv_chunk,
+                  model.buffers.head_groups, model.buffers.branch_streamed ? "on" : "off", peak_mib));
 }
 
 void run_denoise_loop(Model& model, const Request& request, const plan::Settings& attention,
@@ -1274,13 +1276,12 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
     out.reuse_adaptive = false;
     if (out.step_cache == plan::StepCache::reuse) out.step_cache = plan::StepCache::off;
     if (log_disable && dropped)
-      log("[tela:perf]", "event=dynamic_layout_cache_disable reason=keyframe_until impact=ref_cache_and_reuse_off");
+      perf::state().note("dynamic_layout_cache_disable", "keyframe_until disables ref_cache and reuse");
   }
   if (stage_count(request.sampler) > 1 &&
       (out.step_cache == plan::StepCache::tea || out.step_cache == plan::StepCache::taylor)) {
     out.step_cache = plan::StepCache::off;
     if (log_disable) {
-      log("[tela:perf]", "event=multistage_step_cache_disable reason=res_2s impact=tea_taylor_step_cache_off");
       perf::state().note("step_cache_off", "res_2s 2-stage RK disables tea/taylor step-cache");
     }
   }
@@ -1369,10 +1370,6 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
   DwdCapture dwd_capture{};
   run_denoise_loop(model, request, eff_attn, evals, has_cfg, has_dwd, cfg, dwd_cap_arena, dwd_capture, result, timer,
                    stream);
-  if (!perf::state().pdl.seen.load(std::memory_order_acquire))
-    perf::state().pdl.record_off(model.profile.facts.cc < 90 ? "sm<90" : "not_enabled");
-  if (!perf::state().l2_pin.seen.load(std::memory_order_acquire))
-    perf::state().l2_pin.record_off(model.profile.facts.persisting_l2_max == 0 ? "unsupported" : "not_enabled");
 
   const float* out_src = (request.stop_after_step > 0) ? b.denoised : b.x;
   result.video.resize(video_floats);

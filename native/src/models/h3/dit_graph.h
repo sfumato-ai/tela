@@ -65,24 +65,15 @@ struct GraphKey {
   bool operator==(const GraphKey&) const = default;
 };
 
-struct GraphPerfSnapshot {
-  perf::Fusion qkv_chunk;
-  perf::Fusion quant_norm;
-  perf::Fusion attn_gate;
-  perf::Fusion swiglu_quant;
-  perf::Fusion mlp_gate;
-  std::size_t pdl_launches = 0;
-};
+using GraphEntry = GraphCacheEntry<GraphKey, perf::FusionList>;
 
-using GraphEntry = GraphCacheEntry<GraphKey, GraphPerfSnapshot>;
-
-struct DitGraphCache : GraphCache<GraphKey, GraphPerfSnapshot, k_max_graph_entries, WarmShapeKey> {
+struct DitGraphCache : GraphCache<GraphKey, perf::FusionList, k_max_graph_entries, WarmShapeKey> {
   void evict_branch(int cfg_branch) noexcept;
 };
 
 struct GraphGate {
   bool eligible = false;
-  const char* reason = nullptr;
+  perf::OffReason reason = perf::k_off_none;
 };
 
 GraphGate check_graph_gate(const Model& model, const Request& request, int step, int steps, float sigma,
