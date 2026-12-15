@@ -552,14 +552,15 @@ OwnedOutput copy_output(const tela_outputs& out) {
 }
 
 void write_output_media(const tela_outputs& outputs, const fs::path& path, const engine::VideoEncodeOptions& encode,
-                        double fps, std::string_view metadata_json, const fs::path& remux_video) {
+                        double fps, std::string_view metadata_json, const fs::path& remux_video,
+                        int image_compression) {
   if (!outputs.frames && outputs.audio && outputs.audio_samples > 0) {
     if (is_image_output_ext(path))
       throw std::runtime_error("dub: cannot write audio-only output to image path " + parse::utf8_from_path(path));
     engine::remux_video_with_audio(remux_video, outputs.audio, outputs.audio_samples, outputs.audio_rate, path,
                                    metadata_json);
   } else if (is_image_output_ext(path)) {
-    engine::write_image(outputs, path, metadata_json);
+    engine::write_image(outputs, path, metadata_json, image_compression);
   } else {
     engine::write_clip(outputs, path, encode, fps, metadata_json);
   }

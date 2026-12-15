@@ -189,7 +189,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     owned = copy_output(out);
   }
   const auto io0 = Clock::now();
-  write_output_media(owned.view(), job.out, encode, fps, {}, dub_source_video(eff));
+  write_output_media(owned.view(), job.out, encode, fps, {}, dub_source_video(eff), job.output_compression);
   const tela_outputs& out = owned.meta;
   const double dit_ms = out.sample_ms;
   return RenderResult{job.out, since_ms(t0), dit_ms, out.encode_ms, out.pack_ms, out.restore_ms, out.sample_ms,
