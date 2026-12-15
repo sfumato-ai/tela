@@ -842,6 +842,24 @@ Multistep solvers (`history >= 1`) require `--window-blend pin` when windowing; 
 | **Bake Custom Folded INT4** | `tela quantize --in base_int8.safetensors --lora pika.safetensors:1.0 -o my_int4.safetensors` | ~30 s on RTX 4090; `0 ms` LoRA cost and `1.02 s` load |
 | **Bake Custom Folded NVFP4** | `tela quantize --format nvfp4 --in base_int8.safetensors --lora pika.safetensors:1.0 -o my_nvfp4.safetensors` | SmoothQuant + AWQ alpha/clip search + coupled `T=2` rank-32 BF16 SVDQuant + weighted `{6, 5, 4, 3.5}` scale search; stores `.weight`, `.weight_scale`, `.weight_scale_2`, `.smooth_scale`, `.lora_up`, and `.lora_down`; add `--hessians <dir>` for Full-Hessian Schur-Replay GPTQ or `--hadamard 16` opt-in |
 
+#### Mixed-Precision `tela quantize` (`K=4` / `K=8` Sensitive Blocks in INT8)
+
+To retain the most sensitive DiT blocks in ConvRot-256 INT8 while quantizing the remaining blocks to INT4 or NVFP4, pass `--hessians` (pre-captured empirical Hessians from [`sfumato-ai/tela-calibration-suite`](https://huggingface.co/datasets/sfumato-ai/tela-calibration-suite) or `--capture-hessians`), `--av-lambda`, and `--keep-int8-blocks`:
+
+```bash
+# INT4 + K=4 sensitive blocks kept in INT8 (0,1,48,49)
+tela quantize --format int4 --in base_int8.safetensors \
+  --hessians ./hessians --av-lambda 0.25 --keep-int8-blocks 0,1,48,49 \
+  -o minimax-h3-ref2va-int4-k4.safetensors
+
+# NVFP4 + K=8 sensitive blocks kept in INT8 (0,1,2,13,26,39,48,49)
+tela quantize --format nvfp4 --in base_int8.safetensors \
+  --hessians ./hessians --av-lambda 0.35 --keep-int8-blocks 0,1,2,13,26,39,48,49 \
+  -o minimax-h3-ref2va-nvfp4-k8.safetensors
+```
+
+**Zero render-time flags needed:** `tela` auto-detects per-block formats directly from the `.safetensors` checkpoint and runs each block in its stored precision (including under `--cuda-graph`).
+
 > **On INT8, a `:branch` LoRA also drops the fused `quant_norm` and `swiglu_quant` kernels.** The telemetry then reports `quant_norm=OFF(branch_lora)` and `swiglu_quant=OFF(branch_lora)`, while `:fold` keeps both `ON`. This is INT8-specific: with a branch LoRA on the default INT4 layout (`g=256`, `r=32`, W4A4 and W4A8) both stay `ON`, and NVFP4 reports `quant_norm=ON` with `swiglu_quant=OFF(mode)` regardless of the LoRA. `OFF` here only means the fused norm+quant and SwiGLU+quant kernels are skipped — activations are still quantized in the separate `linear::quantize()` pass, and INT4/NVFP4 always quantize activations, so only `--quant dit=bf16` runs the MLP activations unquantized. `:branch` vs `:fold` on INT8 is therefore a three-way change (LoRA placement, fused RMSNorm quant, fused SwiGLU quant); to vary only the LoRA, compare `:fold` with `--lora none`.
 
 ---

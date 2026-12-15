@@ -38,17 +38,32 @@ cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build --parallel 4
 
 # 3. Single-command pre-merge gate:
-#    --mode cpu : lint + 0-skip ctest -L cpu (CUDA_VISIBLE_DEVICES="", incl. c_abi_smoke/abi_exports) + 5x ctest -L mt
+#    --mode cpu : lint + 0-skip ctest -L cpu (CUDA_VISIBLE_DEVICES="", incl. c_abi_smoke/abi_exports/fuzz_corpus_replay/engine_serve) + 5x ctest -L mt
 #    --mode gpu : cpu + check_spills --strict-hot + ctest -L l0 + CUDA sanitizers
 python3 scripts/premerge_gate.py --build build --mode cpu
 python3 scripts/premerge_gate.py --build build --mode gpu
 
-# 4. Roofline & memory profiling (when touching CUDA kernels, precision, loaders, or pipeline)
+# 4. Standalone GPU sanitizers & SASS spill baseline (when iterating on CUDA kernels or GPU runtime)
+python3 scripts/check_cuda_sanitizers.py --build build                  # memcheck+synccheck+racecheck across all -L l0 tests (--full adds initcheck + --leak-check full; --filter <regex>)
+python3 scripts/check_spills.py build --strict-hot --baseline scripts/spills_baseline.json
+
+# 5. Host sanitizers (when editing parsers, HTTP server, C ABI, RAII, or concurrency)
+cmake -S native -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTELA_TESTS=ON -DTELA_SANITIZER=asan
+cmake --build build-asan --parallel 4
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:protect_shadow_gap=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+  CUDA_VISIBLE_DEVICES="" ctest --test-dir build-asan -L cpu --output-on-failure
+
+cmake -S native -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTELA_TESTS=ON -DTELA_SANITIZER=tsan
+cmake --build build-tsan --parallel 4
+TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
+  CUDA_VISIBLE_DEVICES="" ctest --test-dir build-tsan -L mt --repeat until-fail:5 --output-on-failure
+
+# 6. Roofline & memory profiling (when touching CUDA kernels, precision, loaders, or pipeline)
 ctest --test-dir build -L bench -V --output-on-failure      # prints Silicon Ceilings & Cold-L2 % SOL (test_kernels_roofline + family harnesses; labeled `bench`, not `l0`)
 python3 scripts/profile_mem.py --repeat 2 -- <cmd>          # Linux: host RAM, warm SSD writes, 0.00 MiB VRAM leak
 ```
 
-- **Fast dev iteration:** Build narrow targets (`cmake --build build --parallel 4 --target tela-cli test_<touched>`; `tela-cli` builds `./build/tela`) and run `compute-sanitizer --tool synccheck` / `--tool racecheck` directly on built `test_kernels_*` binaries (`--tool memcheck` for lifecycle tests). Note: `l0` is a CTest label, not a CMake target — run `cmake --build build --parallel 4` before `python3 scripts/check_cuda_sanitizers.py --build build`.
+- **Fast dev iteration:** Build narrow targets (`cmake --build build --parallel 4 --target tela-cli test_<touched>`; `tela-cli` builds `./build/tela`) and run `python3 scripts/check_cuda_sanitizers.py --build build --filter <regex>` (or `--fast` for `sanitizer_fast`-labeled L0 tests). Note: `l0` is a CTest label, not a CMake target — run `cmake --build build --parallel 4` before running `check_cuda_sanitizers.py` or `premerge_gate.py --mode gpu`.
 - **Windows MSVC checklist:** Keep `#ifdef _WIN32` strictly inside `core/os*`, route file I/O through `os::open_file_write()`/`os::atomic_replace()`, avoid VLAs/POSIX headers, and keep C++20 `/W4`-clean.
 - **Optional (H3 `--ref-tokens codec` only):** Build the patched LGPL-2.1+ FFmpeg 5.1 gazer and rebuild before testing:
   ```bash

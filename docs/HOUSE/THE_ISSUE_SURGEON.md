@@ -58,13 +58,12 @@ Before writing any fix, explicitly classify the issue into one of four buckets:
 Implement the fix under `docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md`:
 1. Work strictly in an **isolated git worktree off `origin/main`** (never touch active feature checkouts); maintainers follow [PROFESSOR_LOOP_PROMPT.md](PROFESSOR_LOOP_PROMPT.md) Step 2 (`sfumato-guard build`/`gpu`, `/mnt/stash4t/tmp-tela/<wt>/build`, `ssh 3090 'flock /tmp/rtx3090.lock bash -lc "..."'`).
 2. Add a **permanent, general, zero-skip regression test** covering the full failure class — prove it FAILS before the fix, PASSES after, and has `0` silent skips in `-L cpu` on Linux and Windows.
-3. Pass every matching **live hardware & static proof gate**:
-   - `python3 scripts/style_scan.py . --include-tests --strict` (`0` violations)
-   - `python3 scripts/perf_lint.py --strict` (`0` violations)
-   - `python3 scripts/check_spills.py <build_dir> --strict-hot` (`0` hot spills on `.cu`/`.cuh` edits)
-   - `python3 scripts/check_cuda_sanitizers.py --build <build_dir>` (`0` hazards on GPU kernel edits)
+3. Pass every matching **live hardware & static proof gate** (see **[AGENTS.md SOTA Verification Matrix](../../AGENTS.md#sota-verification--test-suite-matrix)**):
+   - `python3 scripts/premerge_gate.py --build <build_dir> --mode cpu` (or `--mode gpu` on GPU/kernel edits: runs `style_scan --strict`, `perf_lint --strict`, Python self-tests, 0-skip `-L cpu` incl. C11 ABI & `fuzz_corpus_replay`, `5×` `-L mt`, spills, `-L l0`, and CUDA sanitizers)
+   - `-DTELA_SANITIZER=asan` (`protect_shadow_gap=0`) and `-DTELA_SANITIZER=tsan` (`5×` `-L mt`) on parser, HTTP/server, C ABI, RAII, or concurrency fixes
+   - `python3 scripts/check_spills.py <build_dir> --strict-hot --baseline scripts/spills_baseline.json` (`0` hot spills on `.cu`/`.cuh` edits)
+   - `python3 scripts/check_cuda_sanitizers.py --build <build_dir>` (`0` hazards on GPU kernel edits; `--full` adds `initcheck` + `--leak-check full`)
    - `python3 scripts/profile_mem.py --repeat 2 -- <cmd>` (RAM/VRAM/warm-SSD proof on memory/loader/cache edits)
-   - `ctest --test-dir <build_dir> --output-on-failure -L cpu` (and `-L l0` on GPU edits)
 4. **MANDATORY Draft PR (`gh pr create --draft`) until ALL 4 real-hardware proofs are attached & directly inspected** (zero paper-only bug fixes): (a) **BEFORE** repro on `origin/main` using the exact failing command/input, (b) **Upstream 1:1 reference verification** (ComfyUI / PyTorch / author code), (c) **AFTER** real-hardware proof (`.mp4` + 1:1 crops via `read_file`, plus decoded `.wav` spectrogram PNG via `ffmpeg showspectrumpic` + `astats` for audio/AV bugs), and (d) **adjacent-mode no-regression proof**.
 5. Run **`BIG_CHIEF_UNSLOP`** when triggered (`>= 250 L` / arch / multi-file) → **Undraft** → **CI green** → **Merge** (after `/gh-check` sign-off if visual/audio).
 

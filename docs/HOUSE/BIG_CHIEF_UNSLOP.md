@@ -29,7 +29,7 @@ Run in **Audit Mode (read-only)** by default. Switch to **Execution Mode** only 
 
 ### Mode 2 — Execution (Surgical Refactor)
 1. Apply approved structural and hygiene cuts while preserving behavior, parity, and throughput.
-2. Re-verify all gates in **[CONTRIBUTING.md Step 2](../../CONTRIBUTING.md#step-2--build--local-gates)** (`0` warnings/hot spills/linter hits, `100%` CPU/L0/sanitizer tests passing with zero throughput regression) and confirm clean Git and HuggingFace file trees (zero stray scripts, prompt dumps, committed `.mp4`/`.png`, temp artifacts, or redundant JSONs).
+2. Re-verify all gates in **[CONTRIBUTING.md Step 2](../../CONTRIBUTING.md#step-2--build--local-gates)** (`python3 scripts/premerge_gate.py --build build --mode cpu|gpu`, `-DTELA_SANITIZER=asan|tsan` on host/concurrency changes, `python3 scripts/check_cuda_sanitizers.py --build build`, and `python3 scripts/check_spills.py build --strict-hot --baseline scripts/spills_baseline.json` — `0` warnings/hot spills/linter hits, `100%` CPU/L0/sanitizer tests passing with zero throughput regression) and confirm clean Git and HuggingFace file trees (zero stray scripts, prompt dumps, committed `.mp4`/`.png`, temp artifacts, or redundant JSONs).
 3. Report exact before/after `git diff --shortstat` (`-LOC` achieved).
 
 ---
